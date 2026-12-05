@@ -280,3 +280,263 @@ fn check_qsa_extra_knobs(g: &Graph, sz: &[(DimName, u64)], tc_def: &Device, ex_d
         32,
     );
 }
+
+use tessera_lower::form::U32_FORM;
+use tessera_lower::{
+    Arg, ByBackend, Kernel, KernelRef, Launch, Output, Plan, Shape, Slot, Source, Step,
+};
+
+#[derive(Clone, Copy, Debug)]
+struct QsaTopkProbe(&'static str, &'static str, [usize; 4]);
+
+impl Kernel for QsaTopkProbe {
+    fn name(&self) -> &'static str {
+        "qsa_topk_probe"
+    }
+    fn source(&self) -> Source {
+        let t = self.0;
+        Source::Fixed {
+            text: ByBackend::from_fn(move |_| t),
+            entry: self.1,
+        }
+    }
+    fn launches(&self, step: &Step) -> Vec<Launch> {
+        let ([r, mb, pk, tk], sc, pos) = (self.2, step.read(0), step.read(1));
+        let mut args: Vec<Arg> = [0, 0, 0, 1, 1]
+            .map(|i| step.read(i))
+            .into_iter()
+            .chain([step.out(), sc.clone(), sc])
+            .collect();
+        args.extend(
+            [
+                1,
+                0,
+                r,
+                r,
+                1,
+                r,
+                mb,
+                4,
+                128,
+                pk,
+                tk,
+                4,
+                1,
+                0,
+                0,
+                0,
+                mb * 4,
+                0,
+            ]
+            .map(Arg::count),
+        );
+        args.push(Arg::value(&0u64));
+        let shape = Shape::Grid {
+            across: r,
+            down: 1,
+            threads: 256,
+        };
+        let _ = pos;
+        vec![Launch { args, shape }]
+    }
+}
+
+fn ref_qsa_topk(scores: &[f32], pos: &[u32], mb: usize, picks: usize, topk: usize) -> Vec<usize> {
+    let ord = |v: f32| {
+        let (b, mag) = (v.to_bits(), v.to_bits() & 0x7FFF_FFFF);
+        match (mag > 0x7F80_0000 || b == 0xFF80_0000, mag == 0, b >> 31) {
+            (true, _, _) => 0,
+            (_, true, _) => 0x8000_0000,
+            (_, _, 1) => !b,
+            _ => b ^ 0x8000_0000,
+        }
+    };
+    let mut out = vec![u32::MAX as usize; pos.len() * picks];
+    for (row, &p) in pos.iter().enumerate() {
+        let dst = &mut out[row * picks..(row + 1) * picks];
+        let done = if p == u32::MAX {
+            mb
+        } else {
+            ((p as usize + 1) / 4).min(mb)
+        };
+        if done <= topk {
+            for (i, d) in dst.iter_mut().enumerate() {
+                *d = if i <= p as usize {
+                    i
+                } else {
+                    u32::MAX as usize
+                };
+            }
+            continue;
+        }
+        let sc = &scores[row * mb..(row + 1) * mb];
+        let mut ps: Vec<_> = (0..done).map(|g| (ord(sc[g]), g)).collect();
+        ps.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let (bt, tl) = (topk * 4, (p.wrapping_add(1) as usize) % 4);
+        for (i, d) in dst.iter_mut().enumerate() {
+            if i < bt {
+                *d = ps[i / 4].1 * 4 + (i % 4);
+            } else if i < bt + tl {
+                *d = done * 4 + (i - bt);
+            }
+        }
+    }
+    out
+}
+
+fn make_topk_plan(text: &'static str, entry: &'static str, dims: [usize; 4]) -> Plan {
+    let [rows, mb, picks, _] = dims;
+    let u32_s = |buffer, len, d, shape| Slot {
+        buffer,
+        offset: 0,
+        len,
+        form: U32_FORM,
+        dims: d,
+        shape,
+    };
+    let s_sc = Slot::floats(0, rows * mb);
+    let s_pos = u32_s(1, rows, 1, [rows as u32, 0, 0, 0]);
+    let s_out = u32_s(2, rows * picks, 2, [rows as u32, picks as u32, 0, 0]);
+    Plan {
+        id: Plan::fresh(),
+        buffers: vec![s_sc.bytes(), s_pos.bytes(), s_out.bytes()],
+        steps: vec![Step {
+            kernel: KernelRef::new(QsaTopkProbe(text, entry, dims)),
+            rule: "qsa_topk_probe",
+            site: None,
+            reads: vec![s_sc, s_pos],
+            write: s_out,
+            also: Vec::new(),
+            covers: Vec::new(),
+            zone: 0,
+            lane: 0,
+            table: None,
+            index_table: None,
+        }],
+        inputs: vec![s_sc, s_pos],
+        outputs: vec![Output {
+            slot: s_out,
+            shape: vec![rows, picks],
+        }],
+        batch_rows: Some(rows as u64),
+        ..Plan::default()
+    }
+}
+
+type TopkCase = (Vec<f32>, Vec<u32>, usize, usize, &'static str);
+
+fn gen_topk_cases() -> Vec<TopkCase> {
+    let mut cases = Vec::new();
+    // Spiky and Gaussian rows at 8K, 32K, and 128K contexts.
+    for &(mb, label) in &[(2048usize, "8k"), (8192, "32k"), (32768, "128k")] {
+        let mut st = 0x9E37_79B9u64 ^ (mb as u64);
+        let mut next = || {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((st >> 40) as f32) / (1u32 << 24) as f32
+        };
+        let mut sc = vec![0.0f32; 2 * mb];
+        for b in 0..mb {
+            let boost = if b < 4 || b + 64 >= mb || b % 137 == 0 {
+                4.0
+            } else {
+                0.0
+            };
+            sc[b] = boost + next() * 2.5;
+            sc[mb + b] = (next() + next() + next() - 1.5).max(0.0) * 3.0;
+        }
+        cases.push((
+            sc,
+            vec![(mb * 4 - 1) as u32, (mb * 4 - 2) as u32],
+            mb,
+            512,
+            label,
+        ));
+    }
+    // Unaligned stride, edge floats, ties, and low finite count.
+    let mb = 2051usize;
+    let mut sc = vec![0.0f32; 4 * mb];
+    for b in 0..mb {
+        sc[b] = [-0.0f32, 0.0f32][b & 1];
+        sc[mb + b] = match b % 7 {
+            0 => f32::NAN,
+            1 => f32::NEG_INFINITY,
+            2 if b < 20 => f32::INFINITY,
+            3 => -1e-40,
+            4 => -(b as f32) * 0.125,
+            _ => ((b * 97) % 503) as f32 * 0.01,
+        };
+        sc[2 * mb + b] = if b < 200 {
+            (b as f32) * 0.5
+        } else {
+            [f32::NAN, f32::NEG_INFINITY][b & 1]
+        };
+        sc[3 * mb + b] = 1.5;
+    }
+    let pos = [mb * 4 - 1, mb * 4 - 3, mb * 4 - 2, mb * 4]
+        .into_iter()
+        .map(|v| v as u32)
+        .collect();
+    cases.push((sc, pos, mb, 512, "edges_unaligned"));
+    // Overflow fallback: 3300 candidates inside one 12-bit bucket.
+    let ov: Vec<f32> = (0..4096usize)
+        .map(|b| match b {
+            0..300 => 4.0 + (b as f32) * 0.001,
+            300..3300 => f32::from_bits(0x4000_0000 | (((b * 2654435761) & 0xF_FFFF) as u32)),
+            _ => 0.25,
+        })
+        .collect();
+    cases.push((ov, vec![16383], 4096, 512, "overflow_12b"));
+    // Boundary block_topk=2048, 3, 1, complete<=topk, and u32::MAX pos.
+    let b_sc: Vec<f32> = (0..2500).map(|b| ((b * 131) % 2500) as f32 + 1.0).collect();
+    let mut t1 = b_sc[..64].to_vec();
+    t1[7] = 1e6;
+    cases.push((b_sc[..64].to_vec(), vec![253], 64, 3, "non_pow2_3"));
+    cases.push((t1, vec![u32::MAX], 64, 1, "topk1_maxpos"));
+    cases.push((b_sc[..16].to_vec(), vec![10], 16, 4, "short_all"));
+    cases.push((b_sc, vec![9999], 2500, 2048, "max_topk_2048"));
+    cases
+}
+
+#[test]
+fn qsa_topk_compact_parity() {
+    let (g, sz) = (
+        ragged_qsa(1, 2048, 8, 64),
+        [(Seqs, 1), (Context, 2048), (Rows, 8)],
+    );
+    let cases = gen_topk_cases();
+    for cfg in runs() {
+        if cfg.gpu() != Some(Backend::Cuda) {
+            continue;
+        }
+        let dev = Device::guess(&cfg);
+        let plan = lower(&g, 0, &sz, &dev).unwrap();
+        let Source::Fixed { text, entry } =
+            common::step_named(&plan, "fast_qsa_batch").kernel.source()
+        else {
+            panic!("expected fixed QSA source");
+        };
+        let entries: &[&str] = if dev.platform.bf16_tile().is_some() {
+            &[entry, "tessera_qsa_batch_tc_v2"]
+        } else {
+            &[entry]
+        };
+        for (sc, pos, mb, topk, label) in &cases {
+            let (rows, picks) = (pos.len(), topk * 4 + 3);
+            let want = ref_qsa_topk(sc, pos, *mb, picks, *topk);
+            let (t_sc, t_pos) = (
+                Tensor::f32(vec![sc.len()], sc.clone()),
+                Tensor::u32(vec![rows], pos.clone()),
+            );
+            for &kn in entries {
+                let p = make_topk_plan(text[Backend::Cuda], kn, [rows, *mb, picks, *topk]);
+                let got = open(p, &cfg)
+                    .unwrap()
+                    .run(&[t_sc.view(), t_pos.view()])
+                    .unwrap()[0]
+                    .indices()
+                    .unwrap();
+                assert_eq!(got, want, "qsa topk mismatch ({kn}): {label}");
+            }
+        }
+    }
+}

@@ -377,14 +377,12 @@ struct alignas(16) qsa_score_smem {
 };
 
 struct alignas(16) qsa_topk_smem {
+    u32 buf[2u * QSA_MAX_TOPK];
     u32 hist[256];
     u32 scan[8];
-    u32 keys[QSA_MAX_TOPK];
-    u32 idxs[QSA_MAX_TOPK];
-    u32 prefix;
-    u32 rem;
-    u32 total_fin;
+    u32 prefix, rem, total_fin, cand_cnt;
 };
+static_assert(sizeof(qsa_topk_smem) == 17456u, "qsa_topk_smem");
 
 struct alignas(16) qsa_score_tc_smem {
     u16 q[64][40], k[64][40];
@@ -737,36 +735,112 @@ static __device__ __forceinline__ bool qsa_better(u32 k0, u32 i0, u32 k1, u32 i1
 
 template <int MODE>
 static __device__ __forceinline__ u32 qsa_gather_pass(
-    const float* sc, u32 complete, u32 thr, u32 block_topk, u32 cnt,
+    const float* sc, u32 complete, u32 thr, u32 limit, u32 cnt,
     u32 tid, u32 warp, u32 lane, qsa_topk_smem& sm) {
-    for (u32 g0 = 0u; g0 < complete && (MODE == 0 || cnt < block_topk); g0 += 256u) {
+    for (u32 g0 = 0u; g0 < complete && (MODE == 0 || cnt < limit); g0 += 256u) {
         u32 g = g0 + tid;
         u32 k = (g < complete) ? qsa_f32_order(sc[g]) : 0u;
         u32 hit = 0u;
         if (g < complete) {
             if constexpr (MODE == 0) hit = (k > thr) ? 1u : 0u;
             else if constexpr (MODE == 1) hit = (k != 0u && k == thr) ? 1u : 0u;
-            else hit = (k == 0u) ? 1u : 0u;
+            else if constexpr (MODE == 2) hit = (k == 0u) ? 1u : 0u;
+            else hit = (k != 0u && (k >> 20u) >= thr) ? 1u : 0u;
         }
         u32 bmask = __ballot_sync(0xFFFFFFFFu, hit != 0u);
+        if (__syncthreads_or(bmask != 0u) == 0) continue;
         u32 w_off = __popc(bmask & ((1u << lane) - 1u));
         if (lane == 31u) sm.scan[warp] = __popc(bmask);
         prim::block_sync();
         u32 w_base = 0u;
-        for (u32 w = 0u; w < warp; w++) w_base += sm.scan[w];
         u32 tile_tot = 0u;
-        for (u32 w = 0u; w < 8u; w++) tile_tot += sm.scan[w];
+#pragma unroll
+        for (u32 w = 0u; w < 8u; w++) {
+            if (w < warp) w_base += sm.scan[w];
+            tile_tot += sm.scan[w];
+        }
         if (hit != 0u) {
             u32 slot_i = cnt + w_base + w_off;
-            if (slot_i < block_topk) {
-                sm.keys[slot_i] = (MODE == 2) ? 0u : k;
-                sm.idxs[slot_i] = g;
+            if (slot_i < limit) {
+                sm.buf[slot_i] = (MODE == 2) ? 0u : k;
+                sm.buf[QSA_MAX_TOPK + slot_i] = g;
             }
         }
         cnt += tile_tot;
         prim::block_sync();
     }
     return cnt;
+}
+
+static __device__ __forceinline__ void qsa_hist12_pick(
+    const float* sc, u32 complete, u32 block_topk, u32 tid, u32 warp, u32 lane, qsa_topk_smem& sm) {
+#pragma unroll
+    for (u32 i = 0u; i < 16u; i++) sm.buf[tid + i * 256u] = 0u;
+    prim::block_sync();
+    if ((reinterpret_cast<u64>(sc) & 15ull) == 0ull) {
+        u32 comp4 = complete >> 2u;
+        for (u32 g4 = tid; g4 < comp4; g4 += 256u) {
+            float x, y, z, w;
+            asm("ld.global.v4.f32 {%0,%1,%2,%3}, [%4];"
+                : "=f"(x), "=f"(y), "=f"(z), "=f"(w) : "l"(sc + (g4 << 2u)));
+            u32 k0 = qsa_f32_order(x), k1 = qsa_f32_order(y);
+            u32 k2 = qsa_f32_order(z), k3 = qsa_f32_order(w);
+            if (k0 != 0u) atomicAdd(&sm.buf[k0 >> 20u], 1u);
+            if (k1 != 0u) atomicAdd(&sm.buf[k1 >> 20u], 1u);
+            if (k2 != 0u) atomicAdd(&sm.buf[k2 >> 20u], 1u);
+            if (k3 != 0u) atomicAdd(&sm.buf[k3 >> 20u], 1u);
+        }
+        if (tid < (complete & 3u)) {
+            u32 k = qsa_f32_order(sc[(comp4 << 2u) + tid]);
+            if (k != 0u) atomicAdd(&sm.buf[k >> 20u], 1u);
+        }
+    } else {
+        for (u32 g = tid; g < complete; g += 256u) {
+            u32 k = qsa_f32_order(sc[g]);
+            if (k != 0u) atomicAdd(&sm.buf[k >> 20u], 1u);
+        }
+    }
+    prim::block_sync();
+    u32 my_sum = 0u;
+    u32 b_start = tid << 4u;
+#pragma unroll
+    for (u32 i = 0u; i < 16u; i++) my_sum += sm.buf[b_start + i];
+    u32 wsum = my_sum;
+#pragma unroll
+    for (u32 off = 1u; off < 32u; off <<= 1u) {
+        u32 up = __shfl_down_sync(0xFFFFFFFFu, wsum, off);
+        if (lane + off < 32u) wsum += up;
+    }
+    if (lane == 0u) sm.scan[warp] = wsum;
+    prim::block_sync();
+    u32 above_warp = 0u;
+#pragma unroll
+    for (u32 w = 7u; w > warp; w--) above_warp += sm.scan[w];
+    u32 grp_hi = above_warp + wsum;
+    u32 grp_lo = grp_hi - my_sum;
+    if (tid == 0u) {
+        sm.total_fin = grp_hi;
+        if (grp_hi < block_topk || block_topk == 0u) {
+            sm.prefix = 0u;
+            sm.rem = block_topk;
+            sm.cand_cnt = 0u;
+        }
+    }
+    if (block_topk > 0u && grp_lo < block_topk && block_topk <= grp_hi) {
+        u32 rem = block_topk - grp_lo;
+        for (int sub = 15; sub >= 0; sub--) {
+            u32 b = b_start + u32(sub);
+            u32 c = sm.buf[b];
+            if (rem <= c) {
+                sm.prefix = b << 20u;
+                sm.rem = rem;
+                sm.cand_cnt = (block_topk - rem) + c;
+                break;
+            }
+            rem -= c;
+        }
+    }
+    prim::block_sync();
 }
 
 static __device__ __forceinline__ void qsa_topk_expand_body(
@@ -788,60 +862,54 @@ static __device__ __forceinline__ void qsa_topk_expand_body(
         return;
     }
     const float* sc = scores + u64(lm) * u64(max_blocks);
-    if (tid == 0u) {
-        sm.prefix = 0u;
-        sm.rem = block_topk;
-        sm.total_fin = 0u;
-    }
-    prim::block_sync();
-    for (u32 pass = 0u; pass < 4u; pass++) {
-        u32 shift = 24u - pass * 8u;
-        u32 mask = (pass == 0u) ? 0u : (~0u << (shift + 8u));
-        sm.hist[tid] = 0u;
-        prim::block_sync();
-        u32 pref = sm.prefix;
-        for (u32 g = tid; g < complete; g += 256u) {
-            u32 k = qsa_f32_order(sc[g]);
-            if (k != 0u && (k & mask) == pref) atomicAdd(&sm.hist[(k >> shift) & 0xFFu], 1u);
-        }
-        prim::block_sync();
-        if (tid == 0u) {
-            if (pass == 0u) {
-                u32 tot = 0u;
-                for (u32 b = 0u; b < 256u; b++) tot += sm.hist[b];
-                sm.total_fin = tot;
-            }
-            if (sm.total_fin >= block_topk) {
-                u32 rem = sm.rem;
-                for (int b = 255; b >= 0; b--) {
-                    u32 c = sm.hist[b];
-                    if (rem <= c) {
-                        sm.prefix = pref | (u32(b) << shift);
-                        sm.rem = rem;
-                        break;
-                    }
-                    rem -= c;
-                }
-            }
-        }
-        prim::block_sync();
-        if (sm.total_fin < block_topk) break;
-    }
-    u32 thr = (sm.total_fin >= block_topk) ? sm.prefix : 0u;
     u32 warp = tid >> 5u;
     u32 lane = tid & 31u;
-    u32 cnt = qsa_gather_pass<0>(sc, complete, thr, block_topk, 0u, tid, warp, lane, sm);
-    if (thr != 0u && cnt < block_topk) {
-        cnt = qsa_gather_pass<1>(sc, complete, thr, block_topk, cnt, tid, warp, lane, sm);
+    qsa_hist12_pick(sc, complete, block_topk, tid, warp, lane, sm);
+    u32 sort_cnt = block_topk;
+    if (block_topk > 0u && sm.total_fin >= block_topk && sm.cand_cnt <= QSA_MAX_TOPK) {
+        sort_cnt = sm.cand_cnt;
+        qsa_gather_pass<3>(sc, complete, sm.prefix >> 20u, sort_cnt, 0u, tid, warp, lane, sm);
+    } else {
+        bool has_thr = (block_topk > 0u) && (sm.total_fin >= block_topk);
+        if (has_thr) {
+            for (u32 pass = 0u; pass < 3u; pass++) {
+                u32 shift = (pass == 0u) ? 12u : ((pass == 1u) ? 4u : 0u);
+                u32 wmask = (pass < 2u) ? 0xFFu : 0xFu;
+                u32 pmask = (pass == 0u) ? 0xFFF00000u : ((pass == 1u) ? 0xFFFFF000u : 0xFFFFFFF0u);
+                sm.hist[tid] = 0u;
+                prim::block_sync();
+                u32 pref = sm.prefix;
+                for (u32 g = tid; g < complete; g += 256u) {
+                    u32 k = qsa_f32_order(sc[g]);
+                    if (k != 0u && (k & pmask) == pref) atomicAdd(&sm.hist[(k >> shift) & wmask], 1u);
+                }
+                prim::block_sync();
+                if (tid == 0u) {
+                    u32 rem = sm.rem;
+                    for (int b = (pass < 2u) ? 255 : 15; b >= 0; b--) {
+                        u32 c = sm.hist[b];
+                        if (rem <= c) { sm.prefix = pref | (u32(b) << shift); sm.rem = rem; break; }
+                        rem -= c;
+                    }
+                }
+                prim::block_sync();
+            }
+        }
+        u32 thr = has_thr ? sm.prefix : 0u;
+        u32 cnt = qsa_gather_pass<0>(sc, complete, thr, block_topk, 0u, tid, warp, lane, sm);
+        if (thr != 0u && cnt < block_topk) {
+            cnt = qsa_gather_pass<1>(sc, complete, thr, block_topk, cnt, tid, warp, lane, sm);
+        }
+        if (cnt < block_topk) {
+            cnt = qsa_gather_pass<2>(sc, complete, 0u, block_topk, cnt, tid, warp, lane, sm);
+        }
     }
-    if (cnt < block_topk) {
-        cnt = qsa_gather_pass<2>(sc, complete, 0u, block_topk, cnt, tid, warp, lane, sm);
-    }
-    u32 sort_n = 1u;
-    while (sort_n < block_topk) sort_n <<= 1u;
-    for (u32 i = block_topk + tid; i < sort_n; i += 256u) {
-        sm.keys[i] = 0u;
-        sm.idxs[i] = QSA_SKIP;
+    u32* keys = sm.buf;
+    u32* idxs = sm.buf + QSA_MAX_TOPK;
+    u32 sort_n = qsa_next_pow2(sort_cnt);
+    for (u32 i = sort_cnt + tid; i < sort_n; i += 256u) {
+        keys[i] = 0u;
+        idxs[i] = QSA_SKIP;
     }
     prim::block_sync();
     u32 half_n = sort_n >> 1u;
@@ -852,15 +920,15 @@ static __device__ __forceinline__ void qsa_topk_expand_body(
                 u32 rem = p - grp * j_step;
                 u32 i = grp * (j_step << 1u) + rem;
                 u32 ixj = i + j_step;
-                u32 ki = sm.keys[i], ii = sm.idxs[i];
-                u32 kj = sm.keys[ixj], ij = sm.idxs[ixj];
+                u32 ki = keys[i], ii = idxs[i];
+                u32 kj = keys[ixj], ij = idxs[ixj];
                 bool asc = (i & k_stage) == 0u;
                 bool swap = asc ? qsa_better(kj, ij, ki, ii) : qsa_better(ki, ii, kj, ij);
                 if (swap) {
-                    sm.keys[i] = kj;
-                    sm.idxs[i] = ij;
-                    sm.keys[ixj] = ki;
-                    sm.idxs[ixj] = ii;
+                    keys[i] = kj;
+                    idxs[i] = ij;
+                    keys[ixj] = ki;
+                    idxs[ixj] = ii;
                 }
             }
             prim::block_sync();
@@ -870,7 +938,7 @@ static __device__ __forceinline__ void qsa_topk_expand_body(
     u32 tail_len = (pos + 1u) % compress;
     for (u32 i = tid; i < picks; i += QSA_BATCH_THREADS) {
         if (i < block_tokens) {
-            u32 b = sm.idxs[i / compress];
+            u32 b = idxs[i / compress];
             dst[i] = b * compress + (i % compress);
         } else if (i < block_tokens + tail_len) {
             dst[i] = complete * compress + (i - block_tokens);
@@ -890,11 +958,15 @@ static __device__ __forceinline__ void qsa_topk_expand_body(
         __shared__ SMEM_T sm;                                                                      \
         float* scores = scores_buf + score_off;                                                    \
         if (mode == 0u) {                                                                          \
+            if (threadIdx.x == 0u) sm.sc.max_comp = 0u;                                            \
+            prim::block_sync();                                                                    \
             SCORE_FN(                                                                              \
                 q, bk, slots, positions, scores, page_table, bk_host, m0, nm, live_rows, seqs,     \
                 queries, max_blocks, heads, dim, compress, block_topk, ragged, q_bf16, bk_bf16,    \
                 cached, ctx_param, page_shift, sm.sc);                                             \
         } else {                                                                                   \
+            if (threadIdx.x == 0u) sm.tk.prefix = 0u;                                              \
+            prim::block_sync();                                                                    \
             qsa_topk_expand_body(                                                                  \
                 scores, positions, out, m0, nm, live_rows, queries, max_blocks, picks, block_topk, \
                 compress, ragged, sm.tk);                                                          \
