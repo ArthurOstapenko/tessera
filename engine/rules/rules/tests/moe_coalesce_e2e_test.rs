@@ -1,11 +1,11 @@
 use tessera_graph::{
-    Composite, DType, Dim, DimExpr, DimName::*, Entry, EntryKind, Graph, Node, NodeId, Numerics,
-    Op, Output, Placement, Port, Region, Role, Row, Shape, Stage, TensorType, View,
-    coalesce_moe_sums, verify,
+    Act, Composite, DType, Dim, DimExpr, DimName::*, Entry, EntryKind, Graph, Node, NodeId,
+    Numerics, Op, Output, Parts, PathSeg, Placement, Port, Region, Role, Row, Shape, Stage,
+    TensorType, View, Weight, coalesce_moe_sums, shard_aligned, verify,
 };
-use tessera_interp::Tensor;
+use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM};
-use tessera_lower::{Cluster, Device, Pins, Site, lower};
+use tessera_lower::{Cluster, Device, Pins, Site, ZoneKind, lower};
 use tessera_rules as _;
 use tessera_run::{Loopback, testing::host};
 
@@ -124,4 +124,111 @@ fn router_pin_loopback() {
     let b = eval(&c);
     assert_eq!(a, b);
     assert_eq!(b, vec![1.0 / 256.0; 8]);
+}
+
+#[test]
+fn summed_k_loopback() {
+    let sh_h = [DimExpr::Dim(Rows), DimExpr::Dim(Hidden)];
+    let sh_f = [DimExpr::Dim(Rows), DimExpr::Dim(Ffn)];
+    let w_ty = |s: [tessera_graph::DimName; 2]| TensorType::new(s, DType::F32);
+    let shapes = [[Ffn, Hidden], [Hidden, Ffn], [Hidden, Hidden]];
+    let weights = shapes
+        .into_iter()
+        .enumerate()
+        .map(|(i, s)| Weight {
+            path: vec![PathSeg::Index(i as u32)],
+            ty: w_ty(s),
+        })
+        .collect();
+    let rep = Placement::Replicated;
+    let num = Some(Numerics::default());
+    let mut nodes = vec![node(Op::Input { entry: 0, port: 0 }, &[], &sh_h, rep, None)];
+    for (i, s) in shapes.into_iter().enumerate() {
+        nodes.push(Node {
+            op: Op::Weight(i as u32),
+            args: vec![],
+            ty: w_ty(s),
+            numerics: None,
+        });
+    }
+    let ops = [
+        (Op::Matmul, &[0, 1][..], &sh_f[..], num),
+        (Op::Row(Row(vec![Stage::Act(Act::Silu)])), &[4], &sh_f, None),
+        (Op::Matmul, &[5, 2], &sh_h, num),
+        (
+            Op::Row(Row(vec![Stage::Rms { eps: 1e-6 }])),
+            &[0],
+            &sh_h,
+            num,
+        ),
+        (Op::Matmul, &[7, 3], &sh_h, num),
+        (Op::Row(Row(vec![Stage::Add])), &[8, 6], &sh_h, None),
+    ];
+    nodes.extend(
+        ops.into_iter()
+            .map(|(op, a, sh, n)| node(op, a, sh, rep, n)),
+    );
+    let g = Graph {
+        version: tessera_graph::VERSION,
+        dims: vec![
+            Dim::fixed(Rows, 2),
+            Dim::fixed(Hidden, 14),
+            Dim::fixed(Ffn, 12),
+        ],
+        weights,
+        kept: vec![],
+        nodes,
+        entries: vec![Entry {
+            kind: EntryKind::Forward,
+            inputs: vec![Port {
+                role: Role::Logits,
+                ty: w_ty([Rows, Hidden]),
+            }],
+            outputs: vec![Output {
+                role: Role::Logits,
+                node: NodeId(9),
+            }],
+        }],
+        regions: vec![],
+    };
+    let align = |_: u32, _: &[usize], _: usize, c: usize| c.is_multiple_of(2);
+    let sh = shard_aligned(&g, &Parts::even(6), &align)
+        .unwrap()
+        .graph
+        .wired(DType::F32);
+    assert_eq!(
+        sh.weights[2].ty.placement,
+        Placement::Split { axis: 1, groups: 7 }
+    );
+    let fill = |shape: &[usize], seed: f32| {
+        let data = (0..shape.iter().product())
+            .map(|i| (i as f32 * 0.19 + seed).sin() * 0.25)
+            .collect();
+        Tensor::f32(shape.to_vec(), data)
+    };
+    let ws = vec![
+        fill(&[12, 14], 1.0),
+        fill(&[14, 12], 2.0),
+        fill(&[14, 14], 3.0),
+    ];
+    let x = fill(&[2, 14], 0.5);
+    let ref_out = run(&g, &ws, 0, std::slice::from_ref(&x)).unwrap();
+    let settings = host();
+    let dev = Device::guess(&settings)
+        .pinned(Pins::all(F32_FORM).activations(F32_FORM).outputs(F32_FORM))
+        .zoned(Cluster::mesh(6, ZoneKind::Cpu))
+        .ranked((0..6).collect());
+    let plans: Vec<_> = (0..6)
+        .map(|r| lower(&sh, 0, &[], &dev.clone().as_rank(r)).unwrap())
+        .collect();
+    let mut lb = Loopback::open(&plans, &settings).unwrap();
+    for (i, w) in ws.iter().enumerate() {
+        lb.load(i as u32, w.view()).unwrap();
+    }
+    let got = lb.run(&[x.view()]).unwrap()[0].view().to_f32().unwrap();
+    assert!(
+        got.iter()
+            .zip(ref_out[0].floats().unwrap())
+            .all(|(a, b)| (a - b).abs() < 1e-5)
+    );
 }

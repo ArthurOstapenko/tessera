@@ -260,6 +260,50 @@ pub(crate) fn slice_owned_args(
     }
 }
 
+/// Slices a replicated matmul input to match a K-split weight.
+pub(crate) fn slice_matmul_k(
+    tree: &mut Tree<'_>,
+    g: &Graph,
+    n: &tessera_graph::Node,
+    args: &mut [T],
+) {
+    if tree.parts.ranks() <= 1 || n.op != Op::Matmul || args.len() < 2 {
+        return;
+    }
+    let (x_ty, w_ty) = (&g.node(n.args[0]).ty, &g.node(n.args[1]).ty);
+    let Placement::Split { axis: 1, groups } = w_ty.placement else {
+        return;
+    };
+    if x_ty.placement != Placement::Replicated || w_ty.rank() != 2 {
+        return;
+    }
+    let x = tree.node(args[0]).clone();
+    let last = x.shape.len() - 1;
+    let whole = x.shape[last];
+    let Some((first, count)) = tree.parts.split_part(whole, groups, tree.rank as usize) else {
+        return;
+    };
+    if count == whole && first == 0 {
+        return;
+    }
+    let mut extents = x.extents;
+    extents[last] = Extent::Fixed(count);
+    let shape = extents.iter().map(Extent::most).collect();
+    let view = View::Slice {
+        axis: last as u32,
+        start: DimExpr::Const(first as u64),
+        len: DimExpr::Const(count as u64),
+    };
+    let node = Node::new(
+        Term::Op(Op::View(view)),
+        vec![args[0]],
+        (shape, extents),
+        x.form,
+        x.from,
+    );
+    args[0] = tree.add(node, None);
+}
+
 /// Sparse KV and dense index kept row widths.
 pub fn kept_row_widths(g: &Graph) -> (usize, usize) {
     let (sparse, rings) = kept_flags(g);

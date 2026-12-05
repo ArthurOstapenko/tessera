@@ -4,8 +4,10 @@ mod coalesce;
 #[cfg(test)]
 mod coalesce_test;
 mod ragged;
+mod summed_k;
 
 use coalesce::coalesce_moe_sums as coalesce_pass;
+use summed_k::{is_boundary, refresh_regions, split_summed_k};
 
 use crate::infer::{infer, keeps_zero, poly};
 use crate::node::{Graph, Node, NodeId, Op, Row, Select, View};
@@ -82,7 +84,8 @@ pub fn shard_mode(
         let Some(tried) = split(&out, id) else {
             continue;
         };
-        let tried = settle(tried, &out);
+        let head_in = out.node(id).args[0];
+        let tried = settle(tried, &out, Some(head_in));
         // The sum is the new node behind this one.
         if adopt(&mut out, tried, fit, 0, Some(&mut whole)) {
             at += 1;
@@ -103,7 +106,7 @@ pub fn shard_mode(
             let Some(tried) = split_moe(&out, id, fit.parts, grid) else {
                 continue;
             };
-            let tried = settle(tried, &out);
+            let tried = settle(tried, &out, None);
             if adopt(&mut out, tried, fit, 256, None) {
                 at += 1;
             }
@@ -111,6 +114,7 @@ pub fn shard_mode(
     }
     let routed = route(&out);
     adopt(&mut out, routed, fit, 0, Some(&mut whole));
+    split_summed_k(&mut out, fit);
     gather(&mut out, fit, &mut whole);
     if let Ok(merged) = retype(&merge(&out)) {
         out = merged;
@@ -125,11 +129,17 @@ pub fn coalesce_moe_sums(g: &Graph, ranks: usize) -> Graph {
 }
 
 /// Drops each split a failed op reads, until it types.
-fn settle(tried: Graph, was: &Graph) -> Graph {
+fn settle(tried: Graph, was: &Graph, need_split: Option<NodeId>) -> Graph {
     let first = tried.clone();
     let mut tried = tried;
     loop {
         let Err(at) = retype_at(&tried) else {
+            if let Some(head_in) = need_split
+                && retype(&tried)
+                    .is_ok_and(|g| g.node(head_in).ty.placement == Placement::Replicated)
+            {
+                return first;
+            }
             return tried;
         };
         let mut reverted = false;
@@ -630,11 +640,10 @@ fn gather_readers(g: &Graph, weight: NodeId) -> Option<Vec<NodeId>> {
     (!readers.is_empty()).then_some(readers)
 }
 
-/// Whether only `reader` reads `id`.
+/// Whether only `reader` reads `id`, with no boundary use.
 fn lone_use(g: &Graph, id: NodeId, reader: NodeId) -> bool {
-    let others = (g.nodes.iter().enumerate())
-        .filter(|(i, n)| *i != reader.0 as usize && n.args.contains(&id));
-    others.count() == 0
+    let other = |(i, n): (usize, &Node)| i != reader.0 as usize && n.args.contains(&id);
+    !is_boundary(g, id) && !g.nodes.iter().enumerate().any(other)
 }
 
 /// Whether `id` is a sum that only `reader` reads.
@@ -642,93 +651,85 @@ fn lone_sum(g: &Graph, id: NodeId, reader: NodeId) -> bool {
     g.node(id).op == Op::Row(Row(vec![Stage::AllReduce])) && lone_use(g, id, reader)
 }
 
+type SumBranch = (NodeId, Option<(NodeId, usize)>, NodeId);
+
 /// Partial operand inside `id`, walking linear replicated `Mul`/`Matmul` ops.
-fn sum_branch(g: &Graph, id: NodeId, reader: NodeId) -> Option<(NodeId, Option<(NodeId, usize)>)> {
+fn sum_branch(g: &Graph, id: NodeId, reader: NodeId) -> Option<SumBranch> {
     if lone_sum(g, id, reader) {
-        return Some((g.node(id).args[0], None));
+        return Some((g.node(id).args[0], None, id));
     }
-    let mut cur = id;
-    let mut parent = reader;
-    loop {
-        if !lone_use(g, cur, parent) {
-            return None;
-        }
+    let (mut cur, mut parent) = (id, reader);
+    while lone_use(g, cur, parent) {
         let node = g.node(cur);
+        let [x, y] = node.args[..] else {
+            return None;
+        };
         let (next, slot) = match &node.op {
-            Op::Row(r) if r.0 == [Stage::Mul] => {
-                let [x, y] = node.args[..] else {
-                    return None;
-                };
-                if g.node(y).ty.placement == Placement::Replicated {
-                    (x, 0)
-                } else if g.node(x).ty.placement == Placement::Replicated {
-                    (y, 1)
-                } else {
-                    return None;
-                }
-            }
-            Op::Matmul => {
-                let [x, w] = node.args[..] else {
-                    return None;
-                };
-                if g.node(w).ty.placement != Placement::Replicated {
-                    return None;
-                }
+            Op::Row(r)
+                if r.0 == [Stage::Mul] && g.node(y).ty.placement == Placement::Replicated =>
+            {
                 (x, 0)
             }
+            Op::Row(r)
+                if r.0 == [Stage::Mul] && g.node(x).ty.placement == Placement::Replicated =>
+            {
+                (y, 1)
+            }
+            Op::Matmul if g.node(y).ty.placement == Placement::Replicated => (x, 0),
             _ => return None,
         };
         if lone_sum(g, next, cur) {
-            return Some((g.node(next).args[0], Some((cur, slot))));
+            return Some((g.node(next).args[0], Some((cur, slot)), next));
         }
-        parent = cur;
-        cur = next;
+        (parent, cur) = (cur, next);
     }
+    None
 }
 
 /// Two sums an add reads become one, after any region.
 fn merge(g: &Graph) -> Graph {
     let mut g = g.clone();
-    let add = Op::Row(Row(vec![Stage::Add]));
-    let mut at = 0;
+    let (add, mut merged, mut at) = (Op::Row(Row(vec![Stage::Add])), false, 0);
     while at < g.nodes.len() {
         let id = NodeId(at as u32);
         at += 1;
-        let node = g.node(id);
-        let [a, b] = node.args[..] else {
+        let [a, b] = g.node(id).args[..] else {
             continue;
         };
-        if node.op != add || a == b {
+        if g.node(id).op != add || a == b {
             continue;
         }
-        let (Some((pa, ma)), Some((pb, mb))) = (sum_branch(&g, a, id), sum_branch(&g, b, id))
+        let (Some((pa, ma, ara)), Some((pb, mb, arb))) =
+            (sum_branch(&g, a, id), sum_branch(&g, b, id))
         else {
             continue;
         };
-        let arg_a = match ma {
+        let numerics = g.node(ara).numerics;
+        if numerics != g.node(arb).numerics {
+            continue;
+        }
+        let rewire = |g: &mut Graph, orig: NodeId, p: NodeId, m: Option<(NodeId, usize)>| match m {
             Some((op, slot)) => {
-                g.nodes[op.0 as usize].args[slot] = pa;
-                a
+                g.nodes[op.0 as usize].args[slot] = p;
+                orig
             }
-            None => pa,
+            None => p,
         };
-        let arg_b = match mb {
-            Some((op, slot)) => {
-                g.nodes[op.0 as usize].args[slot] = pb;
-                b
-            }
-            None => pb,
-        };
+        let (arg_a, arg_b) = (rewire(&mut g, a, pa, ma), rewire(&mut g, b, pb, mb));
         g.nodes[at - 1].args = vec![arg_a, arg_b];
         let sum = Node {
             op: Op::Row(Row(vec![Stage::AllReduce])),
             args: vec![id],
             ty: g.node(id).ty.clone(),
-            numerics: Some(Numerics::default()),
+            numerics,
         };
         insert(&mut g, id, sum);
         leave_region(&mut g, id);
+        merged = true;
         at += 1;
+    }
+    if merged {
+        refresh_regions(&mut g);
     }
     g
 }
@@ -736,8 +737,15 @@ fn merge(g: &Graph) -> Graph {
 /// Keeps the node after `id` outside regions ending there.
 fn leave_region(g: &mut Graph, id: NodeId) {
     let new = NodeId(id.0 + 1);
+    let end = NodeId(new.0 + 1);
+    let stuck: Vec<_> = g
+        .regions
+        .iter()
+        .filter(|r| r.end == end && r.outputs != [new])
+        .map(|r| r.start)
+        .collect();
     for r in &mut g.regions {
-        if r.outputs == [new] && r.end == NodeId(new.0 + 1) {
+        if r.outputs == [new] && r.end == end && !stuck.iter().any(|&s| r.start <= s) {
             r.outputs = vec![id];
             r.end = new;
         }

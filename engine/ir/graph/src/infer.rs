@@ -251,6 +251,7 @@ fn matmul(dims: &[Dim], x: &TensorType, w: &TensorType) -> Result<TensorType, Ty
                 groups: gw,
             },
         ) if axis == last && k == n + 1 && gx == gw => Partial,
+        (Replicated, Split { axis: 1, .. }) if lead == 0 => Partial,
         // Both split or owned along one shared batch axis.
         (
             Split { axis, groups: gx },

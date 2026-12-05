@@ -417,6 +417,23 @@ fn gather_rows(parts: &[Tensor]) -> Result<Tensor, Error> {
 }
 
 /// `args`, with whole ones cut to rank `r`'s rows.
+fn slice_k<'a>(
+    x_ty: &tessera_graph::TensorType,
+    w_ty: &tessera_graph::TensorType,
+    x: &'a Tensor,
+    parts: &Parts,
+    r: usize,
+) -> Cow<'a, Tensor> {
+    if let (Placement::Replicated, Placement::Split { axis: 1, groups }) =
+        (x_ty.placement, w_ty.placement)
+        && w_ty.rank() == 2
+        && let Some((s, c)) = parts.split_part(*x.shape.last().expect("rank"), groups, r)
+    {
+        return Cow::Owned(slice(x, x.shape.len() - 1, s, c));
+    }
+    Cow::Borrowed(x)
+}
+
 fn own_args<'a>(
     g: &Graph,
     n: &Node,
@@ -432,6 +449,13 @@ fn own_args<'a>(
     let lead = owned.map(|a| (&ty(a).shape.0[0], n.args.iter().position(|b| b == a)));
     let mut out = Vec::with_capacity(args.len());
     for (at, (a, t)) in n.args.iter().zip(args).enumerate() {
+        if at == 0 && n.op == Op::Matmul && n.args.len() >= 2 {
+            let k = slice_k(ty(a), ty(&n.args[1]), t, parts, r);
+            if matches!(k, Cow::Owned(_)) {
+                out.push(k);
+                continue;
+            }
+        }
         let whole = ty(a).placement == Placement::Replicated;
         let shared = lead.filter(|(rows, _)| whole && ty(a).shape.0.first() == Some(*rows));
         out.push(match shared {
@@ -574,7 +598,8 @@ fn run_on(
                 let gather = g.node(w);
                 let table = [value(&gather.args[0]), value(&gather.args[1])];
                 let first = first_row(g, gather, &sizes, parts, r)?;
-                outs.push(cpu::matmul_picked(&num, value(&x), table, first)?);
+                let x_cow = slice_k(&g.node(x).ty, &gather.ty, value(&x), parts, r);
+                outs.push(cpu::matmul_picked(&num, &x_cow, table, first)?);
                 continue;
             }
             let args: Vec<&Tensor> = n.args.iter().map(value).collect();

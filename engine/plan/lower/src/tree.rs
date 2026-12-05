@@ -486,6 +486,7 @@ impl<'a> Tree<'a> {
                 (n.args.iter().map(|a| at[a.0 as usize].ok_or_else(missing))).collect();
             let mut args = args?;
             own::slice_owned_args(&mut tree, g, n, &mut args, &mut sliced);
+            own::slice_matmul_k(&mut tree, g, n, &mut args);
             let form = match &n.op {
                 Op::Weight(w) => base_pins.form(&g.weights[*w as usize].path),
                 Op::Input { .. } => tessera_codegen::form::of(n.ty.dtype),
