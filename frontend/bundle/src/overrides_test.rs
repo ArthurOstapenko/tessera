@@ -29,3 +29,14 @@ fn reads_or_fails() {
     let none = Overrides::default().merged("config.json", absent);
     assert!(none.unwrap_err().to_string().contains("[config.\""));
 }
+
+#[test]
+fn generation_stops_overridden() {
+    let dir = tessera_testkit::Scratch::new("gen-stops");
+    std::fs::write(dir.join("generation_config.json"), r#"{"eos_token_id": 1}"#).unwrap();
+    let mut files = serde_json::Map::new();
+    let table = serde_json::json!({ "eos_token_id": [7, 8] });
+    files.insert("generation_config.json".into(), table);
+    let stops = crate::generation_stops(&dir, &Overrides::new(files)).unwrap();
+    assert_eq!(stops, [7, 8]);
+}

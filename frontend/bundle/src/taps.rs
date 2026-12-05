@@ -35,8 +35,8 @@ pub struct Tapped {
 }
 
 /// The tokenizer config's pad token, as an id.
-fn pad(dir: &Path, tokenizer: &Hf) -> Result<u32> {
-    let text = std::fs::read_to_string(dir.join("tokenizer_config.json"))?;
+fn pad(dir: &Path, tokenizer: &Hf, overrides: &Overrides) -> Result<u32> {
+    let text = overrides.merged("tokenizer_config.json", &dir.join("tokenizer_config.json"))?;
     let config: serde_json::Value = serde_json::from_str(&text)?;
     let token = config["pad_token"].as_str().ok_or("no pad token")?;
     Ok(tokenizer.id(token).ok_or("the pad token has no id")?)
@@ -67,7 +67,7 @@ pub fn tapped(
         graph,
         weights,
         pins,
-        pad: pad(words, &tokenizer)?,
+        pad: pad(words, &tokenizer, overrides)?,
         tokenizer,
     })
 }

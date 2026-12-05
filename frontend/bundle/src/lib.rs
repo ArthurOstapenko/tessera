@@ -882,6 +882,23 @@ pub fn forward(
     forward(arch, &arch::Ask::plain(dir, sizes, overrides, &json))
 }
 
+/// End ids from `generation_config.json` and its recipe table.
+fn generation_stops(dir: &Path, overrides: &Overrides) -> Result<Vec<u32>, Failure> {
+    const FILE: &str = "generation_config.json";
+    let path = dir.join(FILE);
+    if !path.is_file() && !overrides.files.contains_key(FILE) {
+        return Ok(Vec::new());
+    }
+    let text = overrides.merged(FILE, &path)?;
+    Ok(
+        match serde_json::from_str::<Generation>(&text)?.eos_token_id {
+            Some(Ids::One(id)) => vec![id],
+            Some(Ids::Many(ids)) => ids,
+            None => Vec::new(),
+        },
+    )
+}
+
 /// The graph and weights with `dir`'s tokenizer, template, stops.
 fn dressed(
     dir: &Path,
@@ -898,14 +915,7 @@ fn dressed(
         dir: dir.to_owned(),
         text: tok_cfg,
     };
-    let mut stop = match std::fs::read_to_string(dir.join("generation_config.json")) {
-        Ok(text) => match serde_json::from_str::<Generation>(&text)?.eos_token_id {
-            Some(Ids::One(id)) => vec![id],
-            Some(Ids::Many(ids)) => ids,
-            None => Vec::new(),
-        },
-        Err(_) => Vec::new(),
-    };
+    let mut stop = generation_stops(dir, overrides)?;
     // Without `generation_config.json`, stop on the config's end token.
     if stop.is_empty()
         && let Some(id) = tessera_chat::ChatSettings::read(dir, &chat.text)?
