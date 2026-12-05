@@ -704,10 +704,10 @@ struct PickedTrellisMetal {
 }
 
 fn picked_entry(p: &PickedTrellisMetal) -> &'static str {
-    if p.book == 2 && p.site.turned {
-        "tm_pickmix_pmcgx_t"
-    } else {
-        "tm_picked_gen"
+    match (p.site.turned, p.book) {
+        (true, 2) => "tm_pickmix_pmcgx_t",
+        (true, 4) => "tm_pickmix_pmul1x_t",
+        _ => "tm_picked_gen",
     }
 }
 
@@ -821,17 +821,20 @@ fn picked_pf_accepts(p: &PickedTrellisPfMetal, input: usize, form: &dyn Stored) 
 }
 
 fn picked_pf_fast(p: &PickedTrellisPfMetal) -> bool {
-    p.book == 2 && p.site.turned
+    matches!(p.book, 2 | 4) && p.site.turned
 }
 
 fn picked_pf_entry(p: &PickedTrellisPfMetal) -> &'static str {
-    match (picked_pf_fast(p), p.bm) {
-        (true, GRP_BM) => "tm_pickgrp_pmcgx_t",
-        (false, GRP_BM) => "tm_pickgrp_gen",
-        (true, 16) => "tm_pickmix_pf16_pmcgx_t",
-        (true, _) => "tm_pickmix_pf32_pmcgx_t",
-        (false, 16) => "tm_pick_pf16_gen",
-        (false, _) => "tm_pick_pf32_gen",
+    match (p.site.turned, p.book, p.bm) {
+        (true, 2, GRP_BM) => "tm_pickgrp_pmcgx_t",
+        (true, 4, GRP_BM) => "tm_pickgrp_pmul1x_t",
+        (_, _, GRP_BM) => "tm_pickgrp_gen",
+        (true, 2, 16) => "tm_pickmix_pf16_pmcgx_t",
+        (true, 4, 16) => "tm_pickmix_pf16_pmul1x_t",
+        (true, 2, _) => "tm_pickmix_pf32_pmcgx_t",
+        (true, 4, _) => "tm_pickmix_pf32_pmul1x_t",
+        (_, _, 16) => "tm_pick_pf16_gen",
+        _ => "tm_pick_pf32_gen",
     }
 }
 
@@ -976,7 +979,7 @@ fn propose_picked(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             Draft::new(group, [Read::Node(reads[2])], meta_len),
             Draft::new(grouped, grouped_reads, site.rows * site.n),
         ];
-        if prefill && book == 2 && site.turned {
+        if prefill && matches!(book, 2 | 4) && site.turned {
             drafts.extend(tensor_way(site, &node_reads, (bits, book)));
         }
         return Some(drafts);
@@ -985,13 +988,4 @@ fn propose_picked(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     Some(vec![Draft::new(kernel, reads, site.rows * site.n)])
 }
 
-fn picked_why(_: &Tree, _: T) -> Option<String> {
-    None
-}
-
-tessera_lower::rule!(
-    "picked_trellis_metal",
-    propose_picked,
-    why = picked_why,
-    lacks = LACKS
-);
+tessera_lower::rule!("picked_trellis_metal", propose_picked, lacks = LACKS);

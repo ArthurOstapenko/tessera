@@ -43,12 +43,6 @@ pub struct Trellis<const K2: u32> {
     pub codebook: Codebook,
 }
 
-/// Codes at one width for each matrix of a set.
-pub struct TrellisMix {
-    pub name: &'static str,
-    pub codebook: Codebook,
-}
-
 /// Expands `$each` over all codebooks.
 // Row: variant, name, suffix, state bits, pairs, weight function.
 #[macro_export]
@@ -59,6 +53,7 @@ macro_rules! codebooks {
             (Mul1, "mul1", ".mul1", 16, false, mul1),
             (Pmcgx, "pmcgx", ".pmcgx", 20, true, pmcgx),
             (Pmul1xF16, "pmul1x-f16", ".pmul1x-f16", 20, true, pmul1x_f16),
+            (Pmul1x, "pmul1x", ".pmul1x", 20, true, pmul1x),
         }
     };
 }
@@ -105,6 +100,18 @@ macro_rules! trellis_fns {
                 let b = if odd != 0 { y } else { y >> 16 };
                 let sum = (a & 0xFF) + ((a >> 8) & 0xFF) + (b & 0xFF) + ((b >> 8) & 0xFF);
                 (sum as f32 - 510.0) * MUL1_SCALE
+            }
+
+            /// Weight `odd` of a pmul1x pair: mul1's value, crossed bytes.
+            "trellis_pmul1x"
+            fn pmul1x(state: u32, odd: u32) -> f32 {
+                let w = state & 0xF_FFFF;
+                let x = w.wrapping_mul(PMUL1X_1);
+                let y = w.wrapping_mul(PMUL1X_2);
+                let lo = if odd != 0 { y } else { x };
+                let hi = if odd != 0 { x >> 16 } else { y >> 16 };
+                let sum = (lo & 0xFF) + ((lo >> 8) & 0xFF) + (hi & 0xFF) + ((hi >> 8) & 0xFF);
+                round_e4m3(round_f16((1024 + sum) as f32 * MUL1_SCALE + MUL1_OFFSET))
             }
 
             /// Stream position of tile element `(r, c)`.
@@ -608,203 +615,6 @@ fn read_u32(bytes: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_le_bytes(raw))
 }
 
-/// Checks tile and 128-channel entry geometry for mixed sets.
-fn mixed_shape_ok(shape: &Shape) -> bool {
-    if shape.inp == 0 || shape.out == 0 || shape.side > INPUT_SIDE {
-        return false;
-    }
-    let input_side = (shape.side & 0xFFFF) == INPUT_SIDE;
-    shape.inp.is_multiple_of(16)
-        && shape.out.is_multiple_of(16)
-        && (shape.inp <= 16 || shape.out.is_multiple_of(ENTRY))
-        && !(input_side && shape.out > ENTRY && !shape.inp.is_multiple_of(ENTRY))
-}
-
-/// A mixed set's table: each matrix's offset and width.
-fn table(bytes: &[u8]) -> Vec<(usize, usize)> {
-    let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes"));
-    let row = |m: usize| {
-        let at = MIX_TABLE + MIX_ROW * m;
-        let offset = u64::from(word(at)) | u64::from(word(at + 4)) << 32;
-        (offset as usize, word(at + 8) as usize)
-    };
-    (0..word(HEAD) as usize).map(row).collect()
-}
-
-/// Code `j` of a tile `k2 / 2` bits wide.
-fn code_at(book: Codebook, k2: usize, tile: &[u8], j: u32) -> f32 {
-    match k2 {
-        4 => code::<4>(book, tile, j),
-        6 => code::<6>(book, tile, j),
-        8 => code::<8>(book, tile, j),
-        _ => panic!("no mixed trellis codes are {k2}/2 bits wide"),
-    }
-}
-
-impl TrellisMix {
-    /// Start and half-bit width of `T[row][col]`'s tile.
-    fn place(shape: &Shape, table: &[(usize, usize)], row: usize, col: usize) -> (usize, usize) {
-        let (at, k) = table[col / shape.out];
-        (at + shape.local(row, col % shape.out) * 32 * k, 2 * k)
-    }
-}
-
-impl Form for TrellisMix {
-    coded_form!();
-    /// An upper bound: 4-bit codes, each tile a matrix.
-    fn bytes(&self, elements: usize) -> usize {
-        (MIX_TABLE + MIX_ROW * (elements / 256)).next_multiple_of(16) + elements / 2
-    }
-    fn checks_bytes(&self) -> bool {
-        true
-    }
-    fn count(&self, bytes: &[u8]) -> Option<usize> {
-        let shape = Shape::read_checked(bytes)?;
-        let n = read_u32(bytes, HEAD)? as usize;
-        let elements = n.checked_mul(shape.inp)?.checked_mul(shape.out)?;
-        self.fits(elements, bytes).then_some(elements)
-    }
-    fn fits_size(&self, elements: usize, bytes: usize) -> bool {
-        let min = MIX_TABLE.next_multiple_of(16) + elements / 4;
-        bytes >= min && bytes <= self.bytes(elements)
-    }
-    fn fits_shape(&self, shape: &[usize], bytes: &[u8]) -> bool {
-        let (count, out, inp) = match *shape {
-            [count, out, inp] => (count, out, inp),
-            [out, inp] => (1, out, inp),
-            _ => return false,
-        };
-        let Some(elements) = count.checked_mul(out).and_then(|n| n.checked_mul(inp)) else {
-            return false;
-        };
-        if !self.fits(elements, bytes) {
-            return false;
-        }
-        let hdr = Shape::read(bytes);
-        read_u32(bytes, HEAD).is_some_and(|n| n as usize == count)
-            && hdr.out == out
-            && hdr.inp == inp
-    }
-    fn fits(&self, elements: usize, bytes: &[u8]) -> bool {
-        (|| -> Option<()> {
-            let shape = self
-                .fits_size(elements, bytes.len())
-                .then(|| Shape::read(bytes))?;
-            let count = mixed_shape_ok(&shape).then(|| read_u32(bytes, HEAD))?? as usize;
-            let matrix_elems = shape.inp.checked_mul(shape.out)?;
-            (count > 0 && count.checked_mul(matrix_elems) == Some(elements)).then_some(())?;
-            let head = count
-                .checked_mul(MIX_ROW)?
-                .checked_add(MIX_TABLE)?
-                .checked_next_multiple_of(16)?;
-            (bytes.len() >= head).then_some(())?;
-            let tiles = matrix_elems / 256;
-            for m in 0..count {
-                let at = MIX_TABLE + MIX_ROW * m;
-                let (lo, hi, k) = (
-                    read_u32(bytes, at)?,
-                    read_u32(bytes, at + 4)?,
-                    read_u32(bytes, at + 8)?,
-                );
-                let offset = (2..=4)
-                    .contains(&k)
-                    .then(|| usize::try_from(u64::from(lo) | u64::from(hi) << 32).ok())??;
-                let end = offset.checked_add(tiles.checked_mul(32 * k as usize)?)?;
-                (offset >= head && offset.is_multiple_of(16) && end <= bytes.len()).then_some(())?;
-            }
-            Some(())
-        })()
-        .is_some()
-    }
-    fn offset(&self, index: usize) -> usize {
-        if index == 0 { 0 } else { self.bytes(index) }
-    }
-    fn elements(&self, offset: usize) -> usize {
-        offset.saturating_sub(MIX_TABLE.next_multiple_of(16)) * 16 / 9
-    }
-    fn element_bytes(&self) -> f64 {
-        0.5
-    }
-    fn unpack(&self, bytes: &[u8], index: usize) -> f32 {
-        let shape = Shape::read(bytes);
-        let (col, row) = (index / shape.inp, index % shape.inp);
-        let (at, k2) = Self::place(&shape, &table(bytes), row, col);
-        let j = position(row % 16, col % 16) as u32;
-        code_at(self.codebook, k2, &bytes[at..at + 16 * k2], j)
-    }
-    fn unpack_all(&self, bytes: &[u8]) -> Vec<f32> {
-        let (shape, table) = (Shape::read(bytes), table(bytes));
-        let n = table.len() * shape.inp * shape.out;
-        let place = |row, col| Self::place(&shape, &table, row, col);
-        decode_tiles(self.codebook, bytes, [shape.inp, n], place)
-    }
-    /// Whole matrices of a set, or whole entries of each.
-    fn share(
-        &self,
-        bytes: &[u8],
-        [outer, _, inner]: [usize; 3],
-        [first, count]: [usize; 2],
-    ) -> Option<Vec<u8>> {
-        self.count(bytes)?;
-        let (shape, table) = (Shape::read(bytes), table(bytes));
-        let widths = |t: &[(usize, usize)]| t.iter().map(|e| e.1 as u32).collect::<Vec<u32>>();
-        if (outer, inner) == (1, shape.inp * shape.out) {
-            let kept = table.get(first..first.checked_add(count)?)?;
-            let (mut out, at) = alloc_mixed(shape.inp, shape.out, shape.side, &widths(kept));
-            for (to, (from, k)) in at.iter().zip(kept) {
-                let len = shape.inp * shape.out * k / 8;
-                out[*to..to + len].copy_from_slice(&bytes[*from..from + len]);
-            }
-            return Some(out);
-        }
-        if !first.is_multiple_of(ENTRY) || !count.is_multiple_of(ENTRY) {
-            return None;
-        }
-        let outputs = match (outer, inner) {
-            (m, i) if i == shape.inp && m == table.len() => true,
-            (o, 1) if o == table.len() * shape.out => false,
-            _ => return None,
-        };
-        let limit = if outputs { shape.out } else { shape.inp };
-        if count == 0 || first.checked_add(count)? > limit {
-            return None;
-        }
-        let tiles = cut(&shape, outputs, [first, count]);
-        let part = narrowed(shape, outputs, count);
-        let (mut out, _) = alloc_mixed(part.inp, part.out, part.side, &widths(&table));
-        out.truncate(MIX_TABLE + MIX_ROW * table.len());
-        out.resize(out.len().next_multiple_of(16), 0);
-        for (from, k) in table {
-            runs(&mut out, bytes, from, 32 * k, tiles);
-        }
-        Some(out)
-    }
-}
-
-/// Byte size of a mixed-width expert set.
-pub fn mixed_bytes(inp: usize, out: usize, widths: &[u32]) -> usize {
-    let bits: usize = widths.iter().map(|&k| k as usize).sum();
-    (MIX_TABLE + MIX_ROW * widths.len()).next_multiple_of(16) + inp * out / 8 * bits
-}
-
-/// A mixed set's buffer, and each matrix's offset.
-pub fn alloc_mixed(inp: usize, out: usize, side: u32, widths: &[u32]) -> (Vec<u8>, Vec<usize>) {
-    let mut end = (MIX_TABLE + MIX_ROW * widths.len()).next_multiple_of(16);
-    let mut at = Vec::with_capacity(widths.len());
-    for &k in widths {
-        at.push(end);
-        end += inp * out * k as usize / 8;
-    }
-    let mut bytes = alloc_packed(inp, out, side, end - HEAD);
-    bytes[HEAD..HEAD + 4].copy_from_slice(&(widths.len() as u32).to_le_bytes());
-    for (m, (&off, &k)) in at.iter().zip(widths).enumerate() {
-        let row = MIX_TABLE + MIX_ROW * m;
-        bytes[row..row + 8].copy_from_slice(&(off as u64).to_le_bytes());
-        bytes[row + 8..row + 12].copy_from_slice(&k.to_le_bytes());
-    }
-    (bytes, at)
-}
-
 /// The header, then the entries in the release's layout.
 pub fn packed(inp: usize, out: usize, side: u32, entries: &[u8]) -> Vec<u8> {
     let mut bytes = alloc_packed(inp, out, side, entries.len());
@@ -840,6 +650,11 @@ macro_rules! trellis_forms {
             (Pmcgx, "_pmcgx", 5, "2p5", TRELLIS_K2P5_PMCGX, TRELLIS_K2P5_PMCGX_ROT, 28),
             (Pmul1xF16, "_pmul1x_f16", 3, "1p5", TRELLIS_K1P5_PMUL1X_F16, TRELLIS_K1P5_PMUL1X_F16_ROT, 29),
             (Pmul1xF16, "_pmul1x_f16", 5, "2p5", TRELLIS_K2P5_PMUL1X_F16, TRELLIS_K2P5_PMUL1X_F16_ROT, 30),
+            (Pmul1x, "_pmul1x", 4, "2", TRELLIS_K2_PMUL1X, TRELLIS_K2_PMUL1X_ROT, 33),
+            (Pmul1x, "_pmul1x", 6, "3", TRELLIS_K3_PMUL1X, TRELLIS_K3_PMUL1X_ROT, 34),
+            (Pmul1x, "_pmul1x", 8, "4", TRELLIS_K4_PMUL1X, TRELLIS_K4_PMUL1X_ROT, 35),
+            (Pmul1x, "_pmul1x", 3, "1p5", TRELLIS_K1P5_PMUL1X, TRELLIS_K1P5_PMUL1X_ROT, 36),
+            (Pmul1x, "_pmul1x", 5, "2p5", TRELLIS_K2P5_PMUL1X, TRELLIS_K2P5_PMUL1X_ROT, 37),
         }
     };
 }
@@ -918,32 +733,46 @@ pub fn rotated(t: &[f32], inp: usize, out: usize, suh: &[f32], svh: &[f32]) -> V
     back
 }
 
-/// Parses `trellis_k{2,3,4}[_{mul1,pmcgx}]` for legacy GPU decoders.
+/// Parses `trellis_k{2,3,4}[_{mul1,pmcgx,pmul1x}]` for whole-width E4M3 decoders.
 pub fn parse_form(name: &str) -> Option<(u32, u32)> {
     let (k2, book) = parse_form_half(name)?;
-    (k2 % 2 == 0 && book <= 2).then_some((k2 / 2, book))
+    (k2 % 2 == 0 && (book <= 2 || book == 4)).then_some((k2 / 2, book))
 }
 
-/// Parses `trellis_k{1p5,2,2p5,3,4}[_{mul1,pmcgx,pmul1x_f16}]` as `(2*k, book)`.
+/// Parses `trellis_k{1p5,2,2p5,3,4}[_{mul1,pmcgx,pmul1x_f16,pmul1x}]` as `(2*k, book)`.
 pub fn parse_form_half(name: &str) -> Option<(u32, u32)> {
     let rest = name.strip_prefix("trellis_k")?;
-    let (k, book) = [("_pmul1x_f16", 3), ("_pmcgx", 2), ("_mul1", 1)]
-        .into_iter()
-        .find_map(|(s, b)| rest.strip_suffix(s).map(|k| (k, b)))
-        .unwrap_or((rest, 0));
+    let (k, book) = [
+        ("_pmul1x_f16", 3),
+        ("_pmul1x", 4),
+        ("_pmcgx", 2),
+        ("_mul1", 1),
+    ]
+    .into_iter()
+    .find_map(|(s, b)| rest.strip_suffix(s).map(|k| (k, b)))
+    .unwrap_or((rest, 0));
     let k2 = [("1p5", 3), ("2", 4), ("2p5", 5), ("3", 6), ("4", 8)]
         .into_iter()
         .find_map(|(s, v)| (s == k && (v % 2 == 0 || book >= 2)).then_some(v))?;
     Some((k2, book))
 }
 
-/// Parses `trellis_mix[_{mul1,pmcgx}]` for legacy GPU decoders.
+/// Parses `trellis_mix[_{mul1,pmcgx,pmul1x}]` for E4M3 GPU decoders.
 pub fn parse_mix_form(name: &str) -> Option<u32> {
     match name.strip_prefix("trellis_mix")? {
         "" => Some(0),
         "_mul1" => Some(1),
         "_pmcgx" => Some(2),
+        "_pmul1x" => Some(4),
         _ => None,
+    }
+}
+
+/// Parses `trellis_mix[_{mul1,pmcgx,pmul1x_f16,pmul1x}]` as its book.
+pub fn parse_mix_half(name: &str) -> Option<u32> {
+    match name {
+        "trellis_mix_pmul1x_f16" => Some(3),
+        _ => parse_mix_form(name),
     }
 }
 
@@ -962,37 +791,7 @@ macro_rules! define_trellis {
 
 crate::trellis_forms!(define_trellis);
 
-/// The mixed-width forms for `$each`, each with its `form_kind`.
-#[macro_export]
-macro_rules! trellis_mixes {
-    ($each:ident) => {
-        $each! {
-            (Mcg, "", TRELLIS_MIX, 19),
-            (Mul1, "_mul1", TRELLIS_MIX_MUL1, 20),
-            (Pmcgx, "_pmcgx", TRELLIS_MIX_PMCGX, 21),
-            (Pmul1xF16, "_pmul1x_f16", TRELLIS_MIX_PMUL1X_F16, 26),
-        }
-    };
-}
-
-macro_rules! define_mixes {
-    ($(($book:ident, $suffix:literal, $mix:ident, $kind:literal),)*) => {
-        $(
-            #[doc = concat!("exlr8 at a width for each matrix, ", stringify!($book), ".")]
-            pub const $mix: TrellisMix = TrellisMix {
-                name: concat!("trellis_mix", $suffix),
-                codebook: Codebook::$book,
-            };
-            form!($mix);
-        )*
-
-        /// The mixed-width form in `codebook`.
-        pub fn mixed_for(codebook: Codebook) -> Option<&'static dyn Form> {
-            match codebook {
-                $(Codebook::$book => Some(&$mix),)*
-            }
-        }
-    };
-}
-
-crate::trellis_mixes!(define_mixes);
+mod mix;
+pub use mix::*;
+#[cfg(test)]
+mod mix_test;

@@ -312,10 +312,11 @@ fn fill_f32(shape: Vec<usize>, draws: &mut Noise) -> Tensor {
 }
 
 /// Packs `count` expert matrices, mixed or uniform.
-fn pack_experts(
+fn pack_experts_book(
     count: usize,
     side: u32,
     mixed: bool,
+    pmul1x: bool,
     draws: &mut Noise,
 ) -> (&'static str, Vec<u8>) {
     if mixed {
@@ -327,11 +328,21 @@ fn pack_experts(
                 *b = (draws.draw() * 256.0) as u8;
             }
         }
-        return ("trellis_mix_pmcgx", bytes);
+        let name = if pmul1x {
+            "trellis_mix_pmul1x"
+        } else {
+            "trellis_mix_pmcgx"
+        };
+        return (name, bytes);
     }
     let len = count * OUT * INP * 3 / 8;
     let codes: Vec<u8> = (0..len).map(|_| (draws.draw() * 256.0) as u8).collect();
-    ("trellis_k3_pmcgx", packed(INP, OUT, side, &codes))
+    let name = if pmul1x {
+        "trellis_k3_pmul1x"
+    } else {
+        "trellis_k3_pmcgx"
+    };
+    (name, packed(INP, OUT, side, &codes))
 }
 
 #[test]
@@ -519,8 +530,40 @@ fn metal_picked_matches_cpu() {
                 0,
                 vec!["tm_pick_group", "tm_pick_pf32_gen"],
             ),
+            (COUNT, true, true, 2, 2, 5, 0, vec!["tm_pickmix_pmul1x_t"]),
+            (
+                GRP_COUNT,
+                true,
+                true,
+                1,
+                1,
+                32,
+                2,
+                vec!["tm_pick_group", "tm_pickgrp_pmul1x_t"],
+            ),
+            (
+                COUNT,
+                true,
+                true,
+                0,
+                1,
+                64,
+                0,
+                vec!["tm_pick_group", "tm_pickmix_pf16_pmul1x_t"],
+            ),
+            (
+                COUNT,
+                true,
+                true,
+                2,
+                2,
+                40,
+                1,
+                vec!["tm_pick_group", "tm_pickmix_pf32_pmul1x_t"],
+            ),
         ] {
-            let (form_name, bytes) = pack_experts(count, side, mixed, &mut draws);
+            let pmul1x = want_entries.iter().any(|e| e.contains("pmul1x"));
+            let (form_name, bytes) = pack_experts_book(count, side, mixed, pmul1x, &mut draws);
             let form = named(form_name).unwrap();
             let g = picked_graph_experts(count, rotated, post, repeat);
             let x = fill_f32(vec![rows, INP], &mut draws);
@@ -575,7 +618,12 @@ fn metal_picked_matches_cpu() {
             let fast_pf = want_entries.iter().any(|e| e.starts_with("tm_pickmix_pf"));
             if device.platform.limits.tensor_ops && fast_pf {
                 let classic = device.without(form.suffixed("picked_metal_pf_t"));
-                legs.push((classic, TENSOR.to_vec()));
+                let tx = if pmul1x {
+                    vec!["tm_pick_group", "tm_pick_turn_x", "tm_picktx_pmul1x_t"]
+                } else {
+                    TENSOR.to_vec()
+                };
+                legs.push((classic, tx));
             }
             for (device, want_entries) in legs {
                 let plan = lower(&g, 0, &[(Rows, rows as u64)], &device).unwrap();

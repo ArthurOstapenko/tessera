@@ -15,7 +15,7 @@ use tessera_lower::sites::{Coded, group_launch};
 use tessera_lower::{
     Arg, Compute, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Tree,
 };
-use tessera_mem::trellis::{parse_form_half, parse_mix_form};
+use tessera_mem::trellis::{parse_form_half, parse_mix_half};
 
 pub(crate) const BLOCK: usize = 128;
 pub(crate) const THREADS: usize = 256;
@@ -72,6 +72,9 @@ macro_rules! pf_entry {
             (false, 1, 4) => concat!("ptr_pf", $tile, "_k2_mul1"),
             (false, 1, 6) => concat!("ptr_pf", $tile, "_k3_mul1"),
             (false, 1, 8) => concat!("ptr_pf", $tile, "_k4_mul1"),
+            (false, 4, 4) => concat!("ptr_pf", $tile, "_k2_pmul1x"),
+            (false, 4, 6) => concat!("ptr_pf", $tile, "_k3_pmul1x"),
+            (false, 4, 8) => concat!("ptr_pf", $tile, "_k4_pmul1x"),
             (false, _, _) => concat!("ptr_pf", $tile, "_gen"),
         }
     };
@@ -92,8 +95,28 @@ fn entry_name(k: &PickedTrellis) -> &'static str {
             (false, 1, 4) => "ptr_k2_mul1_t",
             (false, 1, 6) => "ptr_k3_mul1_t",
             (false, 1, 8) => "ptr_k4_mul1_t",
+            (false, 4, 4) => "ptr_k2_pmul1x_t",
+            (false, 4, 6) => "ptr_k3_pmul1x_t",
+            (false, 4, 8) => "ptr_k4_pmul1x_t",
             (false, _, _) => "ptr_gen",
         },
+    }
+}
+
+/// Defines that build only the pmul1x hand entry of `mma.cu`.
+pub(crate) fn pmul1x_only(
+    defs: &mut Vec<(&'static str, usize)>,
+    site: &Coded,
+    bits: u32,
+    book: u32,
+) {
+    if site.turned && book == 4 && matches!(bits, 4 | 6 | 8) {
+        let k2 = bits as usize;
+        defs.extend([
+            ("MMA_ONLY_BOOK", 4),
+            ("MMA_ONLY_K", k2 / 2),
+            ("MMA_ONLY_K2", k2),
+        ]);
     }
 }
 
@@ -103,6 +126,15 @@ fn picked_source(k: &PickedTrellis) -> Source {
     defs.push(("MMA_ONLY_KIND", if k.bm.is_some() { 3 } else { 2 }));
     if is_k2_form(k.bits, k.book) {
         defs.push(("MMA_ONLY_K2_GEN", 1));
+    }
+    pmul1x_only(&mut defs, &k.site, k.bits, k.book);
+    if let Some(bm) = k.bm {
+        let nt = match bm {
+            8 => 1,
+            16 => 2,
+            _ => 4,
+        };
+        defs.push(("MMA_ONLY_NT", nt));
     }
     let s = &k.site;
     trellis_source_with(entry, io_defs(defs, s.x_bf16, s.y_bf16, s.o_bf16))
@@ -391,12 +423,16 @@ macro_rules! pre_rows {
     ($nt:literal, $k:expr, $k2:expr) => {
         match ($k2, $k.site.turned, $k.book, $k.bits) {
             (true, _, 3, _) => pre_row!("ptr_pre", $nt, "_pmul_k2"),
+            (true, _, 4, _) => pre_row!("ptr_pre", $nt, "_pmul1x_k2"),
             (true, _, 2, _) => pre_row!("ptr_pre", $nt, "_pmcgx_k2"),
             (true, _, 1, _) => pre_row!("ptr_pre", $nt, "_mul1_f16"),
             (true, _, _, _) => pre_row!("ptr_pre", $nt, "_mcg_f16"),
             (false, true, 1, 4) => pre_row!("ptr_pre", $nt, "_k2_mul1_t"),
             (false, true, 1, 6) => pre_row!("ptr_pre", $nt, "_k3_mul1_t"),
             (false, true, 1, 8) => pre_row!("ptr_pre", $nt, "_k4_mul1_t"),
+            (false, true, 4, 4) => pre_row!("ptr_pre", $nt, "_k2_pmul1x_t"),
+            (false, true, 4, 6) => pre_row!("ptr_pre", $nt, "_k3_pmul1x_t"),
+            (false, true, 4, 8) => pre_row!("ptr_pre", $nt, "_k4_pmul1x_t"),
             (false, true, 2, 6) => pre_row!("ptr_pre", $nt, "_t"),
             (false, true, 2, 8) => pre_row!("ptr_pre", $nt, "_k4_t"),
             (false, true, 2, _) => pre_row!("ptr_pre", $nt, "_pmcgx_t"),
@@ -427,7 +463,7 @@ fn pre_source(k: &PickedPrefill) -> Source {
     let (k2, s) = (pre_uses_k2(k), &k.site);
     let entry = pre_entry(k, mix_bf16);
     let only_pmcgx = !k2 && s.turned && k.book == 2;
-    let only_mul1 = !k2 && s.turned && k.book == 1 && matches!(k.bits, 4 | 6 | 8);
+    let only_mul1 = !k2 && s.turned && matches!(k.book, 1 | 4) && matches!(k.bits, 4 | 6 | 8);
     let blk_def = match (k.bm, only_pmcgx || only_mul1) {
         (128, true) => "DTR_T16_BLK",
         (128, false) => "DTR_GEN16_BLK",
@@ -448,6 +484,7 @@ fn pre_source(k: &PickedPrefill) -> Source {
         defs.push(("PTR_PRE_ONLY_MUL1", 1));
         defs.push(("PRE_ONLY_NT", if k.bm == 128 { 16 } else { 8 }));
         defs.push(("PRE_ONLY_K2", k.bits as usize));
+        defs.push(("PRE_ONLY_BOOK", k.book as usize));
     } else if !only_pmcgx {
         defs.push(("PTR_PRE_ONLY_GEN", 1));
         defs.push(("PRE_ONLY_NT", if k.bm == 128 { 16 } else { 8 }));
@@ -617,9 +654,7 @@ fn pre_load(k: &PickedPrefill, _: usize) -> Option<Load> {
 
 pub(crate) fn parse_trellis(site: &Coded) -> Option<(u32, u32)> {
     let name = site.form.name();
-    parse_form_half(name)
-        .or_else(|| parse_mix_form(name).map(|b| (0, b)))
-        .or_else(|| (name == "trellis_mix_pmul1x_f16").then_some((0, 3)))
+    parse_form_half(name).or_else(|| parse_mix_half(name).map(|b| (0, b)))
 }
 
 pub(crate) fn coded_compute(tree: &Tree, at: T, skip: Option<T>) -> Option<Compute> {

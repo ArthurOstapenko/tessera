@@ -23,6 +23,9 @@ using namespace tessera;
 #ifndef DTR_RED_BLK
 #define DTR_RED_BLK 4
 #endif
+// Names a pmul1x hand entry from `MMA_ONLY_K`.
+#define MMA_CAT3(a, b, c) a##b##c
+#define MMA_NAME3(a, b, c) MMA_CAT3(a, b, c)
 #ifndef PTR_CHUNK
 #define PTR_CHUNK 4u
 #endif
@@ -107,6 +110,7 @@ static __device__ void trellis_k2_by_bits(u32 k2, A&&... a) {
 template <template <u32, u32> class Run, class... A>
 static __device__ void trellis_dispatch(u32 k2, u32 book, A&&... a) {
     if (book == trellis::BOOK_PMCGX) { trellis_by_bits<Run, trellis::BOOK_PMCGX>(k2, static_cast<A&&>(a)...); return; }
+    if (book == trellis::BOOK_PMUL1X) { trellis_by_bits<Run, trellis::BOOK_PMUL1X>(k2, static_cast<A&&>(a)...); return; }
     if (book == trellis::BOOK_MUL1) { trellis_by_bits<Run, trellis::BOOK_MUL1>(k2, static_cast<A&&>(a)...); return; }
     if (book == trellis::BOOK_MCG) trellis_by_bits<Run, trellis::BOOK_MCG>(k2, static_cast<A&&>(a)...);
 }
@@ -115,6 +119,7 @@ static __device__ void trellis_dispatch(u32 k2, u32 book, A&&... a) {
 template <template <u32, u32> class Run, class... A>
 static __device__ void trellis_k2_dispatch(u32 k2, u32 book, A&&... a) {
     if (book == trellis::BOOK_PMUL1X_F16) { trellis_k2_by_bits<Run, trellis::BOOK_PMUL1X_F16>(k2, static_cast<A&&>(a)...); return; }
+    if (book == trellis::BOOK_PMUL1X) { trellis_k2_by_bits<Run, trellis::BOOK_PMUL1X>(k2, static_cast<A&&>(a)...); return; }
     if (book == trellis::BOOK_PMCGX) trellis_k2_by_bits<Run, trellis::BOOK_PMCGX>(k2, static_cast<A&&>(a)...);
 }
 
@@ -525,6 +530,9 @@ static __device__ __noinline__ void ptr_pmcgx_split_call(
         ptr_split_body<K2, BOOK, true>(x, w, mat, su, part, n, k, repeat, ks, raw, ob, p, r, sm); \
     }
 
+#if defined(MMA_ONLY_BOOK) && MMA_ONLY_BOOK == 4
+PTR_BOOK_SK_DEF(MMA_NAME3(ptr_k, MMA_ONLY_K, _pmul1x_sk), MMA_ONLY_K2, trellis::BOOK_PMUL1X)
+#else
 PTR_BOOK_SK_DEF(ptr_k3_pmcgx_sk_t, 6u, trellis::BOOK_PMCGX)
 PTR_BOOK_SK_DEF(ptr_k4_pmcgx_sk_t, 8u, trellis::BOOK_PMCGX)
 PTR_BOOK_SK_DEF(ptr_k2_mul1_sk, 4u, trellis::BOOK_MUL1)
@@ -562,6 +570,7 @@ extern "C" __global__ __launch_bounds__(256, PTR_SK_GEN_BLK) void ptr_gen_sk(
     trellis_dispatch<ptr_split_run>(ek, book, x, w, mat, su, part, n, k, repeat, turned, ks, raw,
                                     ob, p, r, sm);
 }
+#endif
 
 #else // !PTR_ONLY_SPLIT
 
@@ -608,7 +617,9 @@ static __device__ __noinline__ void ptr_pmcgx_call(
 #define PTR_PMCGX_DEF(NAME, K) PTR_BOOK_DEF(NAME, K, trellis::BOOK_PMCGX)
 
 #if !defined(MMA_ONLY_KIND) || MMA_ONLY_KIND == 2
-#if !defined(MMA_ONLY_K2_GEN)
+#if defined(MMA_ONLY_BOOK) && MMA_ONLY_BOOK == 4
+PTR_BOOK_DEF(MMA_NAME3(ptr_k, MMA_ONLY_K, _pmul1x_t), MMA_ONLY_K2, trellis::BOOK_PMUL1X)
+#elif !defined(MMA_ONLY_K2_GEN)
 // Specialized rotated picked expert matmuls.
 PTR_PMCGX_DEF(ptr_k3_pmcgx_t, 6u)
 PTR_PMCGX_DEF(ptr_k4_pmcgx_t, 8u)
@@ -884,7 +895,10 @@ static __device__ void ptr_pf_pmcgx_go(
     }
 
 #if !defined(MMA_ONLY_KIND) || MMA_ONLY_KIND == 3
-#if !defined(MMA_ONLY_K2_GEN)
+#if defined(MMA_ONLY_BOOK) && MMA_ONLY_BOOK == 4
+PTR_PF_BOOK(MMA_NAME3(ptr_pf, MMA_ONLY_NT, MMA_NAME3(_k, MMA_ONLY_K, _pmul1x)), MMA_ONLY_K2,
+            trellis::BOOK_PMUL1X, MMA_ONLY_NT, MMA_NAME3(DTR_T, MMA_ONLY_NT, _BLK))
+#elif !defined(MMA_ONLY_K2_GEN)
 PTR_PF_FAST(ptr_pf1_t, 6u, 1u, DTR_T1_BLK)
 PTR_PF_FAST(ptr_pf2_t, 6u, 2u, DTR_T2_BLK)
 PTR_PF_FAST(ptr_pf4_t, 6u, 4u, DTR_T4_BLK)

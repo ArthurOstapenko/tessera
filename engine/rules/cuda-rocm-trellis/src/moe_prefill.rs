@@ -1,9 +1,7 @@
 //! Fused CUDA prefill rotated trellis MoE.
 
 use super::moe::{BLOCK, THREADS, group_draft};
-use super::{
-    PtrCastBf16, dtr_needs, elem, is_k2_form, max_tiles, meta_len, mx8_codes, pre_len, pre_needs,
-};
+use super::{PtrCastBf16, dtr_needs, elem, max_tiles, meta_len, mx8_codes, pre_len, pre_needs};
 use crate::{cuda_rule, f32_only};
 use tessera_graph::Order;
 use tessera_linear::io::x_accepts;
@@ -171,62 +169,87 @@ fn prep2_load(p: &PfPrep2, _: usize) -> Option<Load> {
     })
 }
 
-fn fc1_entry(k: &PfFc1) -> (&'static str, bool, usize) {
-    let ((gk2, gbook), (uk2, ubook)) = (k.gate_code, k.up_code);
-    if is_k2_form(gk2, gbook) || is_k2_form(uk2, ubook) {
-        return ("pf_fc1_k2", true, FC1_K4_SMEM);
+/// Hand entries by code: MX8 and f16 names, shared memory.
+macro_rules! pf_fast {
+    ($(($book:literal, $k2:literal, $tag:literal, $smem:ident)),*) => {
+        [$((
+            ($book, $k2),
+            [
+                pf_fast!(@two "pf_fc1_", $tag),
+                pf_fast!(@two "pf_dn1_", $tag),
+                pf_fast!(@two "pf_dn2_", $tag),
+            ],
+            $smem,
+        )),*]
+    };
+    (@two $pre:literal, $tag:literal) => {
+        [concat!($pre, $tag), concat!($pre, $tag, "_f16")]
+    };
+}
+
+type PfFast = ((u32, u32), [[&'static str; 2]; 3], usize);
+
+const PF_FAST: [PfFast; 8] = pf_fast![
+    (1, 4, "k2_mul1", FC1_K3_SMEM),
+    (1, 6, "k3_mul1", FC1_K3_SMEM),
+    (1, 8, "k4_mul1", FC1_K4_SMEM),
+    (2, 6, "k3", FC1_K3_SMEM),
+    (2, 8, "k4", FC1_K4_SMEM),
+    (4, 4, "k2_pmul1x", FC1_K3_SMEM),
+    (4, 6, "k3_pmul1x", FC1_K3_SMEM),
+    (4, 8, "k4_pmul1x", FC1_K4_SMEM)
+];
+
+/// Entry `slot` (fc1, dn1, dn2) for `codes`.
+fn pf_pick(slot: usize, codes: &[(u32, u32)], mx8: bool) -> (&'static str, bool, usize) {
+    let pick = |pair: [&'static str; 2]| if mx8 { pair[0] } else { pair[1] };
+    if !mx8_codes(codes) {
+        return (
+            ["pf_fc1_k2", "pf_dn1_k2", "pf_dn2_k2"][slot],
+            true,
+            FC1_K4_SMEM,
+        );
     }
-    let pick = |mx, f16| if k.mx8 { mx } else { f16 };
-    if gbook == 1 && ubook == 1 {
-        match (gk2, uk2) {
-            (4, 4) => {
-                return (
-                    pick("pf_fc1_k2_mul1", "pf_fc1_k2_mul1_f16"),
-                    false,
-                    FC1_K3_SMEM,
-                );
+    let (k2, book) = codes[0];
+    if codes.iter().all(|&c| c == (k2, book)) {
+        for (code, names, smem) in PF_FAST {
+            if code == (book, k2) {
+                return (pick(names[slot]), false, smem);
             }
-            (6, 6) => {
-                return (
-                    pick("pf_fc1_k3_mul1", "pf_fc1_k3_mul1_f16"),
-                    false,
-                    FC1_K3_SMEM,
-                );
-            }
-            (8, 8) => {
-                return (
-                    pick("pf_fc1_k4_mul1", "pf_fc1_k4_mul1_f16"),
-                    false,
-                    FC1_K4_SMEM,
-                );
-            }
-            _ => {}
         }
     }
-    if gbook == 2 && ubook == 2 {
-        return match (gk2, uk2) {
-            (6, 6) => (pick("pf_fc1_k3", "pf_fc1_k3_f16"), false, FC1_K3_SMEM),
-            (8, 8) => (pick("pf_fc1_k4", "pf_fc1_k4_f16"), false, FC1_K4_SMEM),
-            _ => (pick("pf_fc1_pmcgx", "pf_fc1_pmcgx_f16"), false, FC1_K4_SMEM),
-        };
-    }
-    (pick("pf_fc1_gen", "pf_fc1_gen_f16"), false, FC1_K4_SMEM)
+    let names = if codes.iter().all(|&(_, b)| b == 2) {
+        [
+            ["pf_fc1_pmcgx", "pf_fc1_pmcgx_f16"],
+            ["pf_dn1_pmcgx", "pf_dn1_pmcgx_f16"],
+            ["pf_dn2_pmcgx", "pf_dn2_pmcgx_f16"],
+        ]
+    } else {
+        [
+            ["pf_fc1_gen", "pf_fc1_gen_f16"],
+            ["pf_dn1_gen", "pf_dn1_gen_f16"],
+            ["pf_dn2_gen", "pf_dn2_gen_f16"],
+        ]
+    };
+    (pick(names[slot]), false, FC1_K4_SMEM)
+}
+
+fn fc1_entry(k: &PfFc1) -> (&'static str, bool, usize) {
+    pf_pick(0, &[k.gate_code, k.up_code], k.mx8)
 }
 
 fn push_pf_prune(defs: &mut Vec<(&'static str, usize)>, entry: &str) {
     let base = entry.strip_suffix("_f16").unwrap_or(entry);
-    let (book, k2) = match base {
-        "pf_fc1_k3" | "pf_dn1_k3" | "pf_dn2_k3" => (2, Some(6)),
-        "pf_fc1_k4" | "pf_dn1_k4" | "pf_dn2_k4" => (2, Some(8)),
-        "pf_fc1_k2_mul1" | "pf_dn1_k2_mul1" | "pf_dn2_k2_mul1" => (1, Some(4)),
-        "pf_fc1_k3_mul1" | "pf_dn1_k3_mul1" | "pf_dn2_k3_mul1" => (1, Some(6)),
-        "pf_fc1_k4_mul1" | "pf_dn1_k4_mul1" | "pf_dn2_k4_mul1" => (1, Some(8)),
-        "pf_fc1_pmcgx" | "pf_dn1_pmcgx" | "pf_dn2_pmcgx" => (2, None),
-        _ => (0, None),
+    let fast = PF_FAST.iter().find(|f| f.1.iter().any(|n| n[0] == base));
+    let (book, k2) = match fast {
+        Some(&((book, k2), ..)) => (book as usize, Some(k2 as usize)),
+        None if base.ends_with("_pmcgx") => (2, None),
+        None => (0, None),
     };
     defs.push(("PF_ONLY_BOOK", book));
     if let Some(k2) = k2 {
         defs.push(("PF_ONLY_K2", k2));
+        defs.push(("PF_ONLY_K", k2 / 2));
     }
 }
 
@@ -365,51 +388,7 @@ fn fc1_load(k: &PfFc1, _: usize) -> Option<Load> {
 }
 
 fn down_entry(k: &PfDown) -> (&'static str, bool, usize) {
-    if is_k2_form(k.dk2, k.dbook) {
-        let name = if k.dual_ob { "pf_dn2_k2" } else { "pf_dn1_k2" };
-        return (name, true, FC1_K4_SMEM);
-    }
-    let pick = |mx, f16| if k.mx8 { mx } else { f16 };
-    match (k.dual_ob, k.dbook, k.dk2) {
-        (false, 1, 4) => (
-            pick("pf_dn1_k2_mul1", "pf_dn1_k2_mul1_f16"),
-            false,
-            FC1_K3_SMEM,
-        ),
-        (false, 1, 6) => (
-            pick("pf_dn1_k3_mul1", "pf_dn1_k3_mul1_f16"),
-            false,
-            FC1_K3_SMEM,
-        ),
-        (false, 1, 8) => (
-            pick("pf_dn1_k4_mul1", "pf_dn1_k4_mul1_f16"),
-            false,
-            FC1_K4_SMEM,
-        ),
-        (false, 2, 6) => (pick("pf_dn1_k3", "pf_dn1_k3_f16"), false, FC1_K3_SMEM),
-        (false, 2, 8) => (pick("pf_dn1_k4", "pf_dn1_k4_f16"), false, FC1_K4_SMEM),
-        (false, 2, _) => (pick("pf_dn1_pmcgx", "pf_dn1_pmcgx_f16"), false, FC1_K4_SMEM),
-        (false, _, _) => (pick("pf_dn1_gen", "pf_dn1_gen_f16"), false, FC1_K4_SMEM),
-        (true, 1, 4) => (
-            pick("pf_dn2_k2_mul1", "pf_dn2_k2_mul1_f16"),
-            false,
-            FC1_K3_SMEM,
-        ),
-        (true, 1, 6) => (
-            pick("pf_dn2_k3_mul1", "pf_dn2_k3_mul1_f16"),
-            false,
-            FC1_K3_SMEM,
-        ),
-        (true, 1, 8) => (
-            pick("pf_dn2_k4_mul1", "pf_dn2_k4_mul1_f16"),
-            false,
-            FC1_K4_SMEM,
-        ),
-        (true, 2, 6) => (pick("pf_dn2_k3", "pf_dn2_k3_f16"), false, FC1_K3_SMEM),
-        (true, 2, 8) => (pick("pf_dn2_k4", "pf_dn2_k4_f16"), false, FC1_K4_SMEM),
-        (true, 2, _) => (pick("pf_dn2_pmcgx", "pf_dn2_pmcgx_f16"), false, FC1_K4_SMEM),
-        (true, _, _) => (pick("pf_dn2_gen", "pf_dn2_gen_f16"), false, FC1_K4_SMEM),
-    }
+    pf_pick(1 + usize::from(k.dual_ob), &[(k.dk2, k.dbook)], k.mx8)
 }
 
 fn down_source(k: &PfDown) -> Source {

@@ -14,6 +14,8 @@ constant uint TM_MIX_ROW = 16u;
 constant uint TM_MCG = 0xCBAC1FEDu;
 constant uint TM_MUL1 = 0x83DCD12Du;
 constant uint TM_PMCG2 = 0xBCA14C51u;
+constant uint TM_PMUL1X_1 = 0x13755EC1u;
+constant uint TM_PMUL1X_2 = 0xF8D9B559u;
 constant float TM_INV_SQRT128 = 0.08838834764831844f;
 constant uint TM_XS_STRIDE = 132u;
 constant uint TM_WS_STRIDE = 20u;
@@ -24,7 +26,12 @@ enum TmBook : uint {
     TM_BOOK_MCG = 0u,
     TM_BOOK_MUL1 = 1u,
     TM_BOOK_PMCGX = 2u,
+    TM_BOOK_PMUL1X = 4u,
 };
+
+static inline constexpr bool tm_is_pair(uint book) {
+    return book == TM_BOOK_PMCGX || book == TM_BOOK_PMUL1X;
+}
 
 // Rounds four half values (|v| < 448) to E4M3.
 static inline half4 tm_round_e4m3_4(half4 v) {
@@ -76,6 +83,24 @@ static inline half4 tm_decode_pmcgx2(uint w0, uint w1) {
     return tm_round_e4m3_4(as_type<half4>(x) + as_type<half4>(y).yxwz);
 }
 
+static inline half4 tm_decode_pmul1x2(uint w0, uint w1) {
+    uint2 w = uint2(w0, w1);
+    uint2 x1 = w * TM_PMUL1X_1;
+    uint2 x2 = w * TM_PMUL1X_2;
+    uint2 s0 = (x1 & 255u) + ((x1 >> 8u) & 255u) + ((x2 >> 16u) & 255u) + (x2 >> 24u);
+    uint2 s1 = ((x1 >> 16u) & 255u) + (x1 >> 24u) + (x2 & 255u) + ((x2 >> 8u) & 255u);
+    uint4 s = uint4(s0.x, s1.x, s0.y, s1.y);
+    half4 sc = half4(as_type<half>(ushort(0x1EEEu)));
+    half4 of = half4(as_type<half>(ushort(0xC931u)));
+    return tm_round_e4m3_4(fma(half4(1024u + s), sc, of));
+}
+
+template <uint BOOK>
+static inline half4 tm_decode_pair2(uint w0, uint w1) {
+    if constexpr (BOOK == TM_BOOK_PMUL1X) return tm_decode_pmul1x2(w0, w1);
+    return tm_decode_pmcgx2(w0, w1);
+}
+
 struct TmWordMap {
     ushort i0;
     ushort i1;
@@ -86,8 +111,8 @@ template <uint K, uint BOOK>
 static inline TmWordMap tm_word_map(uint lane) {
     constexpr uint ring = 256u * K;
     constexpr uint words = 8u * K;
-    uint b0 = (BOOK == TM_BOOK_PMCGX) ? (2u * K * (4u * lane + 1u) + ring - 20u) % ring
-                                      : ((8u * lane + 1u) * K + ring - 16u) % ring;
+    uint b0 = tm_is_pair(BOOK) ? (2u * K * (4u * lane + 1u) + ring - 20u) % ring
+                               : ((8u * lane + 1u) * K + ring - 16u) % ring;
     uint i0 = b0 >> 5u;
     return {ushort(i0), ushort((i0 + 1u) % words), b0 & 31u};
 }
@@ -108,7 +133,7 @@ static inline uint tm_extract(uint hi, uint lo) {
 template <uint K, uint BOOK>
 static inline void tm_decode_words(
     uint w0, uint w1, uint sh, uint rsh, uint rsh3, thread half4 &wa, thread half4 &wb) {
-    if constexpr (BOOK == TM_BOOK_PMCGX) {
+    if constexpr (tm_is_pair(BOOK)) {
         // Four 20-bit fields, `2 * K` bits apart.
         uint e0, e1, e2, e3;
         if constexpr (K == 4u) {
@@ -130,8 +155,8 @@ static inline void tm_decode_words(
             e2 = extract_bits(hi, 4u, 20u);
             e3 = hi & 0xFFFFFu;
         }
-        wa = tm_decode_pmcgx2(e0, e1);
-        wb = tm_decode_pmcgx2(e2, e3);
+        wa = tm_decode_pair2<BOOK>(e0, e1);
+        wb = tm_decode_pair2<BOOK>(e2, e3);
     } else {
         uint hi = (sh == 0u) ? w0 : ((w0 << sh) | (w1 >> rsh));
         uint lo = w1 << sh;
@@ -174,15 +199,15 @@ static inline void tm_load_pmcgx_hilo(
     }
 }
 
-// Decodes two PMCGX quads from direct L1 bit window.
-template <uint K>
+// Decodes two pair-book quads from direct L1 bit window.
+template <uint K, uint BOOK>
 static inline void tm_decode_pmcgx_hilo(uint hi, uint lo, thread half4 &wa, thread half4 &wb) {
     if constexpr (K == 2u) {
-        wa = tm_decode_pmcgx2(hi >> 12u, extract_bits(hi, 8u, 20u));
-        wb = tm_decode_pmcgx2(extract_bits(hi, 4u, 20u), hi & 0xFFFFFu);
+        wa = tm_decode_pair2<BOOK>(hi >> 12u, extract_bits(hi, 8u, 20u));
+        wb = tm_decode_pair2<BOOK>(extract_bits(hi, 4u, 20u), hi & 0xFFFFFu);
     } else {
-        wa = tm_decode_pmcgx2(hi >> 12u, extract_bits(hi, 6u, 20u));
-        wb = tm_decode_pmcgx2(hi & 0xFFFFFu, ((hi << 6u) | (lo >> 26u)) & 0xFFFFFu);
+        wa = tm_decode_pair2<BOOK>(hi >> 12u, extract_bits(hi, 6u, 20u));
+        wb = tm_decode_pair2<BOOK>(hi & 0xFFFFFu, ((hi << 6u) | (lo >> 26u)) & 0xFFFFFu);
     }
 }
 
@@ -191,10 +216,10 @@ template <uint K, uint BOOK>
 static inline void tm_decode_tile_direct(
     device const uchar *tp, TmWordMap wm, uint rsh, uint lswap, uint pswap,
     thread half4 &wa, thread half4 &wb) {
-    if constexpr (BOOK == TM_BOOK_PMCGX && (K == 2u || K == 3u)) {
+    if constexpr (tm_is_pair(BOOK) && (K == 2u || K == 3u)) {
         uint hi, lo;
         tm_load_pmcgx_hilo<K>(tp, wm, rsh, lswap, pswap, hi, lo);
-        tm_decode_pmcgx_hilo<K>(hi, lo, wa, wb);
+        tm_decode_pmcgx_hilo<K, BOOK>(hi, lo, wa, wb);
     } else {
         device const uint *t32 = (device const uint *)tp;
         uint sh = (K == 4u) ? 20u : wm.sh;
@@ -554,22 +579,22 @@ static inline void tm_decM_swiz_body(
             h1[r] = half2(0.0h);
         }
         device const half4 *xb = xh4 + ulong((walk.first + b) * M) * 32u + rr;
-        if constexpr (BOOK == TM_BOOK_PMCGX && (K == 2u || K == 3u) && M <= 2u) {
+        if constexpr (tm_is_pair(BOOK) && (K == 2u || K == 3u) && M <= 2u) {
             #pragma unroll
             for (uint u = 0u; u < 8u; u++) {
                 uint hi, lo;
                 tm_load_pmcgx_hilo<K>(gb + (u * 8u + simd) * tb, wm, rsh, lswap, pswap, hi, lo);
                 half4 wa, wb;
-                tm_decode_pmcgx_hilo<K>(hi, lo, wa, wb);
+                tm_decode_pmcgx_hilo<K, BOOK>(hi, lo, wa, wb);
                 tm_dec_fma<M>(xb, u, wa, wb, h0, h1);
             }
-        } else if constexpr (BOOK == TM_BOOK_PMCGX && K == 2u && M == 3u) {
+        } else if constexpr (tm_is_pair(BOOK) && K == 2u && M == 3u) {
             #pragma unroll(4)
             for (uint u = 0u; u < 8u; u++) {
                 uint hi, lo;
                 tm_load_pmcgx_hilo<2u>(gb + (u * 8u + simd) * tb, wm, rsh, lswap, pswap, hi, lo);
                 half4 wa, wb;
-                tm_decode_pmcgx_hilo<2u>(hi, lo, wa, wb);
+                tm_decode_pmcgx_hilo<2u, BOOK>(hi, lo, wa, wb);
                 tm_dec_fma<3u>(xb, u, wa, wb, h0, h1);
             }
         } else {
@@ -836,6 +861,8 @@ TM_PF_DEF(tm_pmcgx_k4_pf64, 4u, TM_BOOK_PMCGX, 8u, true)
         threadgroup float os[(M##u) < 4u ? (M##u) : 4u][128];                                \
         if (book == TM_BOOK_PMCGX) {                                                         \
             TM_DISPATCH_K_DM(TM_BOOK_PMCGX, M##u)                                            \
+        } else if (book == TM_BOOK_PMUL1X) {                                                 \
+            TM_DISPATCH_K_DM(TM_BOOK_PMUL1X, M##u)                                           \
         } else if (book == TM_BOOK_MUL1) {                                                   \
             TM_DISPATCH_K_DM(TM_BOOK_MUL1, M##u)                                             \
         } else {                                                                             \
@@ -870,6 +897,8 @@ TM_GEN_DM(8)
         threadgroup half ws[8][16 * TM_PF_WS_STRIDE];                                        \
         if (book == TM_BOOK_PMCGX) {                                                         \
             TM_DISPATCH_PF(TM_BOOK_PMCGX, TM, HI)                                            \
+        } else if (book == TM_BOOK_PMUL1X) {                                                 \
+            TM_DISPATCH_PF(TM_BOOK_PMUL1X, TM, HI)                                           \
         } else if (book == TM_BOOK_MUL1) {                                                   \
             TM_DISPATCH_PF(TM_BOOK_MUL1, TM, HI)                                             \
         } else {                                                                             \

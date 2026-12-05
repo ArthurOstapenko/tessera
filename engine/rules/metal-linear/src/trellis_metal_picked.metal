@@ -145,11 +145,20 @@ kernel void tm_pickmix_pmcgx_t(TM_PICKED_ARGS) {
     TM_PICKED_K(TM_BOOK_PMCGX, true, post)
 }
 
+// Rotated PMUL1X experts, each at its own width.
+kernel void tm_pickmix_pmul1x_t(TM_PICKED_ARGS) {
+    (void)book; (void)turned;
+    TM_PICKED_START
+    TM_PICKED_K(TM_BOOK_PMUL1X, true, post)
+}
+
 // Picked experts of any width, book and rotation.
 kernel void tm_picked_gen(TM_PICKED_ARGS) {
     TM_PICKED_START
     if (book == TM_BOOK_PMCGX) {
         TM_PICKED_BOOK(TM_BOOK_PMCGX)
+    } else if (book == TM_BOOK_PMUL1X) {
+        TM_PICKED_BOOK(TM_BOOK_PMUL1X)
     } else if (book == TM_BOOK_MUL1) {
         TM_PICKED_BOOK(TM_BOOK_MUL1)
     } else {
@@ -270,8 +279,8 @@ static inline void tm_pickmix_pf_out(
     }
 }
 
-// One rotated PMCGX tile with pipelined transposed weights.
-template <uint K, uint TM, uint MAX_TM>
+// One rotated pair-book tile with pipelined transposed weights.
+template <uint K, uint BOOK, uint TM, uint MAX_TM>
 static inline void tm_pickmix_pf_body(
     device const float *x, device const uchar *w, device const uchar *mat,
     device const float *su, device const float *sv,
@@ -284,7 +293,7 @@ static inline void tm_pickmix_pf_body(
     constexpr uint tw = 8u * K;
     uint simd = tid >> 5u, lane = tid & 31u, cc = lane >> 2u, rr = lane & 3u;
     TmWalk walk = tm_picked_walk<K>(w, mat, n, k, ob);
-    TmWordMap wm = tm_word_map<K, TM_BOOK_PMCGX>(lane);
+    TmWordMap wm = tm_word_map<K, BOOK>(lane);
     threadgroup half *wown = ws[simd];
     uint wrt0 = cc * TM_PF_WST_STRIDE + (rr << 1u);
     uint sh = (K == 4u) ? 20u : wm.sh;
@@ -316,14 +325,14 @@ static inline void tm_pickmix_pf_body(
         tm_pf_stage<TM, true, half, 128u>(
             x, sue, k, b, 0u, nr, repeat, true, simd, 4u, lane, xs, row_ids);
         half4 wa0, wb0;
-        tm_decode_words<K, TM_BOOK_PMCGX>(p0, p1, sh, rsh, rsh3, wa0, wb0);
+        tm_decode_words<K, BOOK>(p0, p1, sh, rsh, rsh3, wa0, wb0);
         tm_wst_put(wown + wrt0, wa0, wb0);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         device const uint *tiles = (device const uint *)gb;
         for (uint u = 0u; u < 8u; u++) {
             half4 wa1, wb1;
-            tm_decode_words<K, TM_BOOK_PMCGX>(q0, q1, sh, rsh, rsh3, wa1, wb1);
+            tm_decode_words<K, BOOK>(q0, q1, sh, rsh, rsh3, wa1, wb1);
             tm_wst_put(wown + 16u * TM_PF_WST_STRIDE + wrt0, wa1, wb1);
             if (u + 1u < 8u) {
                 uint nat = ((u + 1u) * 8u + simd * 2u) * tw;
@@ -363,7 +372,7 @@ static inline void tm_pickmix_pf_body(
             simdgroup_barrier(mem_flags::mem_threadgroup);
 
             if (u + 1u < 8u) {
-                tm_decode_words<K, TM_BOOK_PMCGX>(p0, p1, sh, rsh, rsh3, wa0, wb0);
+                tm_decode_words<K, BOOK>(p0, p1, sh, rsh, rsh3, wa0, wb0);
                 tm_wst_put(wown + wrt0, wa0, wb0);
             }
             {
@@ -620,27 +629,33 @@ static inline void tm_pick_grp_body(
 #define TM_PICK_GRP_GEN_M(M, KB)                                                             \
     if (book == TM_BOOK_PMCGX) {                                                             \
         TM_PICK_GRP_BOOK(TM_BOOK_PMCGX, M, KB)                                               \
+    } else if (book == TM_BOOK_PMUL1X) {                                                     \
+        TM_PICK_GRP_BOOK(TM_BOOK_PMUL1X, M, KB)                                              \
     } else if (book == TM_BOOK_MUL1) {                                                       \
         TM_PICK_GRP_BOOK(TM_BOOK_MUL1, M, KB)                                                \
     } else {                                                                                 \
         TM_PICK_GRP_BOOK(TM_BOOK_MCG, M, KB)                                                 \
     }
 
-// Grouped decode for rotated PMCGX mixed-width experts.
-kernel void tm_pickgrp_pmcgx_t(TM_PICKED_ARGS) {
-    (void)book; (void)turned;
-    threadgroup float xs[8][128];
-    TM_PICK_TILE_START_EX(4u, true)
-    if (nr == 1u) {
-        TM_PICK_GRP_K(TM_BOOK_PMCGX, 1u, 8u, true, post)
-    } else if (nr == 2u) {
-        TM_PICK_GRP_K(TM_BOOK_PMCGX, 2u, 4u, true, post)
-    } else if (nr == 3u) {
-        TM_PICK_GRP_K(TM_BOOK_PMCGX, 3u, 2u, true, post)
-    } else {
-        TM_PICK_GRP_K(TM_BOOK_PMCGX, 4u, 2u, true, post)
+#define TM_PICK_GRP_PAIR_KERNEL(NAME, BOOK)                                                  \
+    kernel void NAME(TM_PICKED_ARGS) {                                                       \
+        (void)book; (void)turned;                                                            \
+        threadgroup float xs[8][128];                                                        \
+        TM_PICK_TILE_START_EX(4u, true)                                                      \
+        if (nr == 1u) {                                                                      \
+            TM_PICK_GRP_K(BOOK, 1u, 8u, true, post)                                          \
+        } else if (nr == 2u) {                                                               \
+            TM_PICK_GRP_K(BOOK, 2u, 4u, true, post)                                          \
+        } else if (nr == 3u) {                                                               \
+            TM_PICK_GRP_K(BOOK, 3u, 2u, true, post)                                          \
+        } else {                                                                             \
+            TM_PICK_GRP_K(BOOK, 4u, 2u, true, post)                                          \
+        }                                                                                    \
     }
-}
+
+// Grouped decode for rotated pair-book mixed-width experts.
+TM_PICK_GRP_PAIR_KERNEL(tm_pickgrp_pmcgx_t, TM_BOOK_PMCGX)
+TM_PICK_GRP_PAIR_KERNEL(tm_pickgrp_pmul1x_t, TM_BOOK_PMUL1X)
 
 // Grouped decode for any width, book and rotation.
 kernel void tm_pickgrp_gen(TM_PICKED_ARGS) {
@@ -673,34 +688,34 @@ kernel void tm_pickgrp_gen(TM_PICKED_ARGS) {
         TM_PICK_PF_K(BOOK, TM, false, 0u)                                                    \
     }
 
-#define TM_PICKMIX_PF_DISPATCH(TM, MAX_TM)                                                   \
+#define TM_PICKMIX_PF_DISPATCH(BOOK, TM, MAX_TM)                                             \
     if (ek == 2u)                                                                            \
-        tm_pickmix_pf_body<2u, TM, MAX_TM>(                                                  \
+        tm_pickmix_pf_body<2u, BOOK, TM, MAX_TM>(                                            \
             x, w, mat, su, sv, extra, out, n, k, repeat, post, e, ob, nr, tid, xs, ws,       \
             row_ids);                                                                        \
     else if (ek == 3u)                                                                       \
-        tm_pickmix_pf_body<3u, TM, MAX_TM>(                                                  \
+        tm_pickmix_pf_body<3u, BOOK, TM, MAX_TM>(                                            \
             x, w, mat, su, sv, extra, out, n, k, repeat, post, e, ob, nr, tid, xs, ws,       \
             row_ids);                                                                        \
     else                                                                                     \
-        tm_pickmix_pf_body<4u, TM, MAX_TM>(                                                  \
+        tm_pickmix_pf_body<4u, BOOK, TM, MAX_TM>(                                            \
             x, w, mat, su, sv, extra, out, n, k, repeat, post, e, ob, nr, tid, xs, ws,       \
             row_ids);
 
-#define TM_PICKMIX_PF_KERNEL(NAME, MAX_TM)                                                   \
+#define TM_PICKMIX_PF_KERNEL(NAME, BOOK, MAX_TM)                                             \
     kernel void NAME(TM_PICKED_ARGS) {                                                       \
         (void)book; (void)turned;                                                            \
         threadgroup half xs[MAX_TM * 8u][128];                                               \
         threadgroup half ws[4][32 * TM_PF_WST_STRIDE];                                       \
         TM_PICK_TILE_START(MAX_TM * 8u)                                                      \
         if (MAX_TM > 2u && nr > 24u) {                                                       \
-            TM_PICKMIX_PF_DISPATCH(MAX_TM, MAX_TM)                                           \
+            TM_PICKMIX_PF_DISPATCH(BOOK, MAX_TM, MAX_TM)                                     \
         } else if (MAX_TM > 2u && nr > 16u) {                                                \
-            TM_PICKMIX_PF_DISPATCH(((MAX_TM > 2u) ? 3u : MAX_TM), MAX_TM)                    \
+            TM_PICKMIX_PF_DISPATCH(BOOK, ((MAX_TM > 2u) ? 3u : MAX_TM), MAX_TM)              \
         } else if (nr > 8u) {                                                                \
-            TM_PICKMIX_PF_DISPATCH(2u, MAX_TM)                                               \
+            TM_PICKMIX_PF_DISPATCH(BOOK, 2u, MAX_TM)                                         \
         } else {                                                                             \
-            TM_PICKMIX_PF_DISPATCH(1u, MAX_TM)                                               \
+            TM_PICKMIX_PF_DISPATCH(BOOK, 1u, MAX_TM)                                         \
         }                                                                                    \
     }
 
@@ -711,6 +726,8 @@ kernel void tm_pickgrp_gen(TM_PICKED_ARGS) {
         TM_PICK_TILE_START(TM * 8u)                                                          \
         if (book == TM_BOOK_PMCGX) {                                                         \
             TM_PICK_PF_BOOK(TM_BOOK_PMCGX, TM)                                               \
+        } else if (book == TM_BOOK_PMUL1X) {                                                 \
+            TM_PICK_PF_BOOK(TM_BOOK_PMUL1X, TM)                                              \
         } else if (book == TM_BOOK_MUL1) {                                                   \
             TM_PICK_PF_BOOK(TM_BOOK_MUL1, TM)                                                \
         } else {                                                                             \
@@ -718,7 +735,9 @@ kernel void tm_pickgrp_gen(TM_PICKED_ARGS) {
         }                                                                                    \
     }
 
-TM_PICKMIX_PF_KERNEL(tm_pickmix_pf16_pmcgx_t, 2u)
-TM_PICKMIX_PF_KERNEL(tm_pickmix_pf32_pmcgx_t, 4u)
+TM_PICKMIX_PF_KERNEL(tm_pickmix_pf16_pmcgx_t, TM_BOOK_PMCGX, 2u)
+TM_PICKMIX_PF_KERNEL(tm_pickmix_pf32_pmcgx_t, TM_BOOK_PMCGX, 4u)
+TM_PICKMIX_PF_KERNEL(tm_pickmix_pf16_pmul1x_t, TM_BOOK_PMUL1X, 2u)
+TM_PICKMIX_PF_KERNEL(tm_pickmix_pf32_pmul1x_t, TM_BOOK_PMUL1X, 4u)
 TM_PICK_PF_GEN_KERNEL(tm_pick_pf16_gen, 2u)
 TM_PICK_PF_GEN_KERNEL(tm_pick_pf32_gen, 4u)

@@ -280,6 +280,14 @@ fn picked_splitk_parity() {
             "split_k=4",
         ),
         (
+            "trellis_k2_pmul1x",
+            None,
+            [true, true, false],
+            [0, 1, 1],
+            "ptr_k2_pmul1x_sk",
+            "split_k=2",
+        ),
+        (
             "trellis_mix_pmcgx",
             Some(&MIX_W),
             [true, true, true],
@@ -438,7 +446,7 @@ fn picked_k2_smem_lower() {
 }
 
 #[test]
-fn picked_k2_prefill_parity() {
+fn picked_book_prefill_parity() {
     let Some((settings, plat)) = live_cuda() else {
         return;
     };
@@ -446,65 +454,71 @@ fn picked_k2_prefill_parity() {
         return;
     }
     let mut rng = Noise(0x2E11_4B07);
-    for (side, post, m, bf16_out) in [
-        (1u32, 0u32, 53usize, false),
-        (2, 0, 192, false),
-        (1, 2, 53, false),
-        (2, 1, 64, true),
+    for (form, tag) in [
+        ("trellis_k2_mul1", "k2_mul1"),
+        ("trellis_k2_pmul1x", "k2_pmul1x"),
+        ("trellis_k4_pmul1x", "k4_pmul1x"),
     ] {
-        let case = PickedCase {
-            side,
-            post,
-            ..PickedCase::plain(DIMS, "trellis_k2_mul1")
-        };
-        let (graph, fix) = (case.graph(), case.fixture(&mut rng));
-        // Skew ids to exercise partial and multi-tile paths.
-        let ids: Vec<u32> = (0..m * DIMS[1])
-            .map(|i| ((i * 3 + (i / 17)) % DIMS[0]) as u32)
-            .collect();
-        let args = case.inputs(m, Some(ids), &mut rng);
-        let expected = fix.want(&graph, &args);
-        let want = if bf16_out {
-            BF16_FORM.roundtrip(&expected)
-        } else {
-            expected
-        };
-        let mut runs_out = Vec::new();
-        for (bm, base_entry) in [(64, "ptr_pre8_k2_mul1_t"), (128, "ptr_pre16_k2_mul1_t")] {
-            let want_entry = if bf16_out {
-                format!("{base_entry}_yb")
-            } else {
-                base_entry.to_string()
-            };
-            let dev = dev_with(
-                plat.clone(),
-                "trellis_k2_mul1",
-                bf16_out,
-                &format!("pre_bm={bm}"),
-            )
+        for (side, post, m, bf16_out) in [
+            (1u32, 0u32, 53usize, false),
+            (2, 0, 192, false),
+            (1, 2, 53, false),
+            (2, 1, 64, true),
+        ] {
+            let spec = (form, tag, side, post, m, bf16_out);
+            check_prefill(&plat, &settings, spec, &mut rng);
+        }
+    }
+}
+
+fn check_prefill(
+    plat: &Platform,
+    settings: &Settings,
+    (form, tag, side, post, m, bf16_out): (&str, &str, u32, u32, usize, bool),
+    rng: &mut Noise,
+) {
+    let case = PickedCase {
+        side,
+        post,
+        ..PickedCase::plain(DIMS, form)
+    };
+    let (graph, fix) = (case.graph(), case.fixture(rng));
+    // Skew ids to exercise partial and multi-tile paths.
+    let ids: Vec<u32> = (0..m * DIMS[1])
+        .map(|i| ((i * 3 + (i / 17)) % DIMS[0]) as u32)
+        .collect();
+    let args = case.inputs(m, Some(ids), rng);
+    let expected = fix.want(&graph, &args);
+    let want = if bf16_out {
+        BF16_FORM.roundtrip(&expected)
+    } else {
+        expected
+    };
+    let mut runs_out = Vec::new();
+    for (bm, nt) in [(64, 8), (128, 16)] {
+        let yb = if bf16_out { "_yb" } else { "" };
+        let want_entry = format!("ptr_pre{nt}_{tag}_t{yb}");
+        let dev = dev_with(plat.clone(), form, bf16_out, &format!("pre_bm={bm}"))
             .with_compute(Compute::Bf16)
             .favoring("picked_trellis_prefill");
-            let plan = lower(&graph, 0, &[(Rows, m as u64)], &dev).unwrap();
-            let pre = plan
-                .steps
-                .iter()
-                .find(|s| {
-                    s.rule == "picked_trellis_prefill" && s.kernel.name().contains("picked_pre")
-                })
-                .unwrap();
-            assert_eq!(entry_of(pre), want_entry);
-            let got_f = fix.run(plan, &settings, &args);
-            let cos = cosine_f32(&got_f, &want);
-            assert!(
-                cos >= 0.995,
-                "k2_mul1 prefill side={side} post={post} m={m} bm={bm} bf16={bf16_out}: cos={cos}"
-            );
-            runs_out.push(got_f);
-        }
-        assert_eq!(
-            max_abs_diff(&runs_out[0], &runs_out[1]),
-            0.0,
-            "bm=64 vs bm=128 exact parity side={side} post={post} m={m} bf16={bf16_out}"
+        let plan = lower(&graph, 0, &[(Rows, m as u64)], &dev).unwrap();
+        let pre = plan
+            .steps
+            .iter()
+            .find(|s| s.rule == "picked_trellis_prefill" && s.kernel.name().contains("picked_pre"))
+            .unwrap();
+        assert_eq!(entry_of(pre), want_entry);
+        let got_f = fix.run(plan, settings, &args);
+        let cos = cosine_f32(&got_f, &want);
+        assert!(
+            cos >= 0.995,
+            "{tag} prefill side={side} post={post} m={m} bm={bm} bf16={bf16_out}: cos={cos}"
         );
+        runs_out.push(got_f);
     }
+    assert_eq!(
+        max_abs_diff(&runs_out[0], &runs_out[1]),
+        0.0,
+        "{tag} bm=64 vs bm=128 side={side} post={post} m={m} bf16={bf16_out}"
+    );
 }

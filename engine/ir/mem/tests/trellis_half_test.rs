@@ -123,6 +123,7 @@ fn half_width_tiles() {
         ("trellis_k2_pmul1x_f16", Some((4, 3))),
         ("trellis_k3_pmul1x_f16", Some((6, 3))),
         ("trellis_k4_pmul1x_f16", Some((8, 3))),
+        ("trellis_k2p5_pmul1x", Some((5, 4))),
         ("trellis_k1p5", None),
         ("trellis_k2p5_mul1", None),
         ("trellis_k5_pmul1x_f16", None),

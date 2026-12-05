@@ -208,6 +208,13 @@ fn pf_select_rules() {
     let mut d_f32 = pf_device(&plat, "trellis_mix_pmcgx", false, Compute::Exact);
     let p_f16 = lower(&g_f32, 0, &[(Rows, 128)], &d_f32).unwrap();
     assert_entries("exact_f16", &p_f16, &["ptr_prep2_f16", "ptr_pre8_pmcgx_k2"]);
+    let d_pmul1x = pf_device(&plat, "trellis_k3_pmul1x", false, Compute::Exact);
+    let p_pmul1x = lower(&g_f32, 0, &[(Rows, 128)], &d_pmul1x).unwrap();
+    assert_entries(
+        "exact_pmul1x",
+        &p_pmul1x,
+        &["ptr_prep2_f16", "ptr_pre8_pmul1x_k2"],
+    );
     assert!(!p_f16.steps.iter().any(|s| s.kernel.order() == Order::Any));
     d_f32
         .knobs
@@ -284,12 +291,31 @@ fn pf_select_rules() {
             "pf_fc1_k2",
             "pf_dn2_k2",
         ),
+        (
+            "trellis_k2p5_pmul1x",
+            "pf_prep2_f16",
+            "pf_fc1_k2",
+            "pf_dn2_k2",
+        ),
     ] {
         let d = pf_device(&plat, fname, true, Compute::Bf16);
         assert_entries(
             fname,
             &lower(&g, 0, &[(Rows, 128)], &d).unwrap(),
             &[prep, fc1, dn],
+        );
+    }
+    // Whole pmul1x widths stay on MXFP8 tiles.
+    for k in [2, 3, 4] {
+        let fname = format!("trellis_k{k}_pmul1x");
+        let d = pf_device(&plat, &fname, true, Compute::Bf16);
+        let p = lower(&g, 0, &[(Rows, 2048)], &d).unwrap();
+        let [fc1, dn] = ["fc1", "dn2"].map(|s| format!("pf_{s}_k{k}_pmul1x"));
+        assert_entries(&fname, &p, &["pf_prep2", &fc1, &dn]);
+        let got = entries(&p, |_| true);
+        assert!(
+            !got.iter().any(|e| e.ends_with("_f16") || *e == "pf_fc1_k2"),
+            "{got:?}"
         );
     }
     let mut plat86 = plat.clone();
@@ -314,6 +340,11 @@ fn pf_select_rules() {
             "pf_dn2_k4_mul1_f16",
         ),
         ("trellis_k3_pmcgx", "pf_fc1_k3_f16", "pf_dn2_k3_f16"),
+        (
+            "trellis_k4_pmul1x",
+            "pf_fc1_k4_pmul1x_f16",
+            "pf_dn2_k4_pmul1x_f16",
+        ),
     ] {
         let d86 = pf_device(&plat86, fname, true, Compute::Bf16);
         let p86 = lower(&g, 0, &[(Rows, 128)], &d86).unwrap();
@@ -382,6 +413,10 @@ fn pf_cuda_parity() {
         "trellis_k3_mul1",
         "trellis_k2p5_pmcgx",
         "trellis_k3_pmul1x_f16",
+        "trellis_k3_pmul1x",
+        "trellis_k4_pmul1x",
+        "trellis_mix_pmul1x",
+        "trellis_k2p5_pmul1x",
     ]
     .into_iter()
     .enumerate()
@@ -473,7 +508,11 @@ fn pf_cuda_exact_chain() {
     };
     let rows = 73usize;
     let (picks, wts) = skewed(rows);
-    for (fname, softcap) in [("trellis_mix_pmcgx", Some(25.0)), ("trellis_k3_mul1", None)] {
+    for (fname, softcap) in [
+        ("trellis_mix_pmcgx", Some(25.0)),
+        ("trellis_k3_mul1", None),
+        ("trellis_k3_pmul1x", None),
+    ] {
         let spec = MoeSpec {
             experts: 6,
             top_k: 3,

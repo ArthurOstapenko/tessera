@@ -2737,6 +2737,7 @@ dependencies = [
 name = "tessera-mem"
 version = "0.1.0"
 dependencies = [
+ "ring",
  "scattered-collect",
  "tessera-graph",
  "thiserror",

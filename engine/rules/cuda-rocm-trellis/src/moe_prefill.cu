@@ -11,6 +11,11 @@ using namespace tessera;
 #else
 #define PF_FN(base) base
 #endif
+// Names a hand entry from `PF_ONLY_K`, as `pf_fc1_k4_pmul1x`.
+#define PF_CAT3(a, b, c) a##b##c
+#define PF_NAME3(a, b, c) PF_CAT3(a, b, c)
+#define PF_XFN(base) PF_FN(base)
+#define PF_DN_EMITX(S, K2, B, W) PF_DN_EMIT(S, K2, B, W)
 #if !defined(PF_FORCE_FP16) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 #define PF_MX8 1
 constexpr u32 PF_TILE = trellis::MX8_TILE;
@@ -72,17 +77,6 @@ static __device__ __forceinline__ void pf_store_frag(
 #endif
 }
 
-template <u32 K2, u32 BOOK>
-static __device__ __forceinline__ trellis::word_map pf_map(u32 lane) {
-#if PF_MX8
-    return trellis::map_word<K2 / 2u>(lane);
-#else
-    if constexpr (BOOK == trellis::BOOK_PMCGX || BOOK == trellis::BOOK_PMUL1X_F16)
-        return trellis::map_word_pair<K2>(lane);
-    else return trellis::map_word<K2 / 2u>(lane);
-#endif
-}
-
 static __device__ __forceinline__ const u8* pf_mat(
     const u8* w, u32 n, u32 k, u32 k2, u32 e, u32& ek) {
     if (k2 == 0u) {
@@ -135,17 +129,6 @@ static __device__ __forceinline__ void pf_ld_w(
     const u8* base, u32 tid, bool aligned, bool keep_l2, u32 pref[8]) {
     if (keep_l2) trellis::blk_load_k2<K2, false>(base, tid, aligned, pref);
     else trellis::blk_load_k2<K2, true>(base, tid, aligned, pref);
-}
-
-template <u32 BOOK>
-static __device__ __forceinline__ void pf_scale_acc(float acc[8][4]) {
-    if constexpr (BOOK == trellis::BOOK_PMUL1X_F16) {
-        constexpr float s = trellis::book_scale<BOOK>();
-#pragma unroll
-        for (u32 ti = 0u; ti < 8u; ti++) {
-            acc[ti][0] *= s; acc[ti][1] *= s; acc[ti][2] *= s; acc[ti][3] *= s;
-        }
-    }
 }
 
 #if !defined(PF_ONLY_KIND) || PF_ONLY_KIND == 1
@@ -446,7 +429,7 @@ static __device__ __forceinline__ void pf_fc1_interleaved(
     const u8* u_base = pt.u_mat + (u_in ? (u64(pt.c) * 64u) : (u64(pt.c) * (hidden >> 1u))) * TB;
     bool g_aln = (reinterpret_cast<u64>(pt.g_mat) & 15ull) == 0ull;
     bool u_aln = (reinterpret_cast<u64>(pt.u_mat) & 15ull) == 0ull;
-    trellis::word_map wm = pf_map<K2, BOOK>(lane);
+    trellis::word_map wm = trellis::book_map<K2, BOOK, PF_MX8 != 0>(lane);
 
     float ag[8][4] = {}, au[8][4] = {};
     u32 pref[8];
@@ -498,8 +481,8 @@ static __device__ __forceinline__ void pf_fc1_interleaved(
         }
         bs = bs_ng;
     }
-    pf_scale_acc<BOOK>(ag);
-    pf_scale_acc<BOOK>(au);
+    trellis::scale_acc<BOOK, 8u>(ag);
+    trellis::scale_acc<BOOK, 8u>(au);
     pf_fc1_epilogue(ag, au, gate_sv, up_sv, down_su, down_pre, pt, ffn, flags, up_cap, gate_cap,
                     tid, j, lane, sm);
 }
@@ -514,7 +497,7 @@ static __device__ __forceinline__ void pf_fc1_half(
     u64 stride = (in_side ? u64(ffn >> 1u) : 64ull) * u64(TB);
     const u8* base = mat + (in_side ? (u64(c) * 64u) : (u64(c) * (hidden >> 1u))) * TB;
     bool aln = (reinterpret_cast<u64>(mat) & 15ull) == 0ull;
-    trellis::word_map wm = pf_map<K2, BOOK>(lane);
+    trellis::word_map wm = trellis::book_map<K2, BOOK, PF_MX8 != 0>(lane);
 
     u32 pref[8];
     pf_cp_btab(sm.k.btab[0], xslot + u64(slot_id) * PF_STRIDE, tid, active_ti);
@@ -537,7 +520,7 @@ static __device__ __forceinline__ void pf_fc1_half(
         pf_run_mma<K2, BOOK>(wt, sm.k.btab[cur], j, lane, active_ti, wm, acc);
         if (blk + 1u < nblk) prim::block_sync();
     }
-    pf_scale_acc<BOOK>(acc);
+    trellis::scale_acc<BOOK, 8u>(acc);
 }
 
 #define PF_HALF_P const u32* xslot, const u8* w, const u8* mat, u32 hidden, u32 ffn, u32 c, \
@@ -593,6 +576,9 @@ PF_FC1_FAST(PF_FN(pf_fc1_k3_mul1), 6u, trellis::BOOK_MUL1, 1536u)
 #if !defined(PF_ONLY_BOOK) || (PF_ONLY_BOOK == 1 && (!defined(PF_ONLY_K2) || PF_ONLY_K2 == 8))
 PF_FC1_FAST(PF_FN(pf_fc1_k4_mul1), 8u, trellis::BOOK_MUL1, 2048u)
 #endif
+#if defined(PF_ONLY_BOOK) && PF_ONLY_BOOK == 4
+PF_FC1_FAST(PF_XFN(PF_NAME3(pf_fc1_k, PF_ONLY_K, _pmul1x)), PF_ONLY_K2, trellis::BOOK_PMUL1X, 256u * PF_ONLY_K2)
+#endif
 #if !defined(PF_ONLY_BOOK) || (PF_ONLY_BOOK == 2 && !defined(PF_ONLY_K2))
 // Fused gate+up+SwiGLU for mixed-bit PMCGX experts.
 extern "C" __global__ __launch_bounds__(PF_THREADS, PF_FC1_BLK) void PF_FN(pf_fc1_pmcgx)(PF_FC1_ARGS) {
@@ -620,6 +606,7 @@ extern "C" __global__ __launch_bounds__(PF_THREADS, PF_FC1_BLK) void PF_FN(pf_fc
 #if !defined(PF_ONLY_BOOK) || PF_ONLY_BOOK == 0
 static __device__ __forceinline__ void pf_fc1_book(u32 book, PF_HALF_P) {
     if (book == trellis::BOOK_PMCGX) pf_fc1_bits<trellis::BOOK_PMCGX>(xslot, w, mat, hidden, ffn, c, slot_id, k2, active_ti, tid, j, lane, sm, acc);
+    else if (book == trellis::BOOK_PMUL1X) pf_fc1_bits<trellis::BOOK_PMUL1X>(xslot, w, mat, hidden, ffn, c, slot_id, k2, active_ti, tid, j, lane, sm, acc);
     else if (book == trellis::BOOK_MUL1) pf_fc1_bits<trellis::BOOK_MUL1>(xslot, w, mat, hidden, ffn, c, slot_id, k2, active_ti, tid, j, lane, sm, acc);
     else pf_fc1_bits<trellis::BOOK_MCG>(xslot, w, mat, hidden, ffn, c, slot_id, k2, active_ti, tid, j, lane, sm, acc);
 }
@@ -650,6 +637,7 @@ static __device__ __noinline__ void pf_fc1_k2b(PF_HALF_P) {
 static __device__ __forceinline__ void pf_fc1_k2d(u32 book, PF_HALF_P) {
     if (book == trellis::BOOK_PMUL1X_F16) pf_fc1_k2b<trellis::BOOK_PMUL1X_F16>(xslot, w, mat, hidden, ffn, c, slot_id, k2, active_ti, tid, j, lane, sm, acc);
     else if (book == trellis::BOOK_PMCGX) pf_fc1_k2b<trellis::BOOK_PMCGX>(xslot, w, mat, hidden, ffn, c, slot_id, k2, active_ti, tid, j, lane, sm, acc);
+    else if (book == trellis::BOOK_PMUL1X) pf_fc1_k2b<trellis::BOOK_PMUL1X>(xslot, w, mat, hidden, ffn, c, slot_id, k2, active_ti, tid, j, lane, sm, acc);
     else if (book == trellis::BOOK_MUL1) pf_fc1_bits<trellis::BOOK_MUL1>(xslot, w, mat, hidden, ffn, c, slot_id, k2, active_ti, tid, j, lane, sm, acc);
     else pf_fc1_bits<trellis::BOOK_MCG>(xslot, w, mat, hidden, ffn, c, slot_id, k2, active_ti, tid, j, lane, sm, acc);
 }
@@ -791,7 +779,7 @@ static __device__ __forceinline__ void pf_down_body(
     u64 ob_step = (in_side ? 64ull : u64(ffn >> 1u)) * u64(TB);
     const u8* base0 = pt.mat + u64(pt.ob0) * ob_step;
     bool aln = (reinterpret_cast<u64>(pt.mat) & 15ull) == 0ull;
-    trellis::word_map wm = pf_map<K2, BOOK>(lane);
+    trellis::word_map wm = trellis::book_map<K2, BOOK, PF_MX8 != 0>(lane);
 
     float acc0[8][4] = {}, acc1[8][4] = {};
     u32 pref[8];
@@ -851,9 +839,9 @@ static __device__ __forceinline__ void pf_down_body(
         }
         bs = bs_nxt;
     }
-    pf_scale_acc<BOOK>(acc0);
+    trellis::scale_acc<BOOK, 8u>(acc0);
     if constexpr (DUAL) {
-        if (pt.has1) pf_scale_acc<BOOK>(acc1);
+        if (pt.has1) trellis::scale_acc<BOOK, 8u>(acc1);
     }
     prim::block_sync();
     if (tid < pt.nr) {
@@ -922,6 +910,7 @@ static __device__ __forceinline__ void pf_down_bits(PF_DN_P) {
         PF_DOWN_PROLOGUE(DUAL, dk2)                                                               \
         __shared__ pf_down_smem<2048u> sm;                                                        \
         if (dbook == trellis::BOOK_PMCGX) pf_down_bits<trellis::BOOK_PMCGX, DUAL>(PF_DN_A);       \
+        else if (dbook == trellis::BOOK_PMUL1X) pf_down_bits<trellis::BOOK_PMUL1X, DUAL>(PF_DN_A); \
         else if (dbook == trellis::BOOK_MUL1) pf_down_bits<trellis::BOOK_MUL1, DUAL>(PF_DN_A);    \
         else pf_down_bits<trellis::BOOK_MCG, DUAL>(PF_DN_A);                                      \
     }
@@ -955,6 +944,9 @@ PF_DN_EMIT(k3_mul1, 6u, trellis::BOOK_MUL1, 1536u)
 #if !defined(PF_ONLY_BOOK) || (PF_ONLY_BOOK == 1 && (!defined(PF_ONLY_K2) || PF_ONLY_K2 == 8))
 PF_DN_EMIT(k4_mul1, 8u, trellis::BOOK_MUL1, 2048u)
 #endif
+#if defined(PF_ONLY_BOOK) && PF_ONLY_BOOK == 4
+PF_DN_EMITX(PF_NAME3(k, PF_ONLY_K, _pmul1x), PF_ONLY_K2, trellis::BOOK_PMUL1X, 256u * PF_ONLY_K2)
+#endif
 #if !defined(PF_ONLY_BOOK) || (PF_ONLY_BOOK == 2 && !defined(PF_ONLY_K2))
 PF_DN_EMIT_P
 #endif
@@ -978,6 +970,7 @@ static __device__ __forceinline__ void pf_down_k2(PF_DN_P) {
         __shared__ pf_down_smem<2048u> sm;                                                        \
         if (dbook == trellis::BOOK_PMUL1X_F16) pf_down_k2<trellis::BOOK_PMUL1X_F16, DUAL>(PF_DN_A); \
         else if (dbook == trellis::BOOK_PMCGX) pf_down_k2<trellis::BOOK_PMCGX, DUAL>(PF_DN_A);    \
+        else if (dbook == trellis::BOOK_PMUL1X) pf_down_k2<trellis::BOOK_PMUL1X, DUAL>(PF_DN_A);  \
         else if (dbook == trellis::BOOK_MUL1) pf_down_bits<trellis::BOOK_MUL1, DUAL>(PF_DN_A);    \
         else pf_down_bits<trellis::BOOK_MCG, DUAL>(PF_DN_A);                                      \
     }

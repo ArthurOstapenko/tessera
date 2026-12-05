@@ -759,7 +759,15 @@ fn single_file_prefix() {
 /// Half-integer routed width (`k1p5`) with distinct shared FFN at `k2`.
 #[test]
 fn half_width_shared_ffn() {
-    let dir = tessera_testkit::scratch(&format!("{}-exlr8-kimi", std::process::id()));
+    for book in ["pmul1x-f16", "pmul1x"] {
+        half_width_book(book);
+    }
+}
+
+/// `half_width_shared_ffn` with codes in `book`.
+fn half_width_book(book: &str) {
+    let form = |k: &str| format!("trellis_{k}_{}", book.replace('-', "_"));
+    let dir = tessera_testkit::scratch(&format!("{}-exlr8-kimi-{book}", std::process::id()));
     let lm = "language_model.model.layers.";
     write(
         &dir.join("dense/exlr8-vocab.safetensors"),
@@ -778,7 +786,7 @@ fn half_width_shared_ffn() {
     let write_codes = |tag: &str, pre: &str, bytes: &[u8]| {
         let names: Vec<(String, Vec<u8>)> = ["gate", "up", "down"]
             .into_iter()
-            .map(|p| (format!("{pre}trellis.{p}.pmul1x-f16"), bytes.to_vec()))
+            .map(|p| (format!("{pre}trellis.{p}.{book}"), bytes.to_vec()))
             .collect();
         let stored: Vec<Tensor> = names
             .iter()
@@ -798,8 +806,8 @@ fn half_width_shared_ffn() {
     write_manifest(
         &dir,
         "k1p5",
-        r#"{
-            "requires": {"trellis": ["k1p5 pmul1x-f16", "k2 pmul1x-f16"]},
+        &r#"{
+            "requires": {"trellis": ["k1p5 BOOK", "k2 BOOK"]},
             "layers": {
                 "1": {
                     "gate": 1.5,
@@ -808,13 +816,14 @@ fn half_width_shared_ffn() {
                     "shared": {"gate": 2, "up": 2, "down": 2}
                 }
             }
-        }"#,
+        }"#
+        .replace("BOOK", book),
     );
     write_manifest(
         &dir,
         "k2p5",
-        r#"{
-            "requires": {"trellis": ["k2p5 pmul1x-f16", "k2 pmul1x-f16"]},
+        &r#"{
+            "requires": {"trellis": ["k2p5 BOOK", "k2 BOOK"]},
             "layers": {
                 "1": {
                     "gate": 2.5,
@@ -823,15 +832,19 @@ fn half_width_shared_ffn() {
                     "shared": {"gate": 2, "up": 2, "down": 2}
                 }
             }
-        }"#,
+        }"#
+        .replace("BOOK", book),
     );
     write_manifest(
         &dir,
         "bad-req",
-        r#"{"requires": {"trellis": ["k9 pmul1x-f16"]}, "layers": {}}"#,
+        &format!(r#"{{"requires": {{"trellis": ["k9 {book}"]}}, "layers": {{}}}}"#),
     );
     let err = Release::open(&dir).manifest("bad-req").err().unwrap();
-    assert!(err.to_string().contains("needs trellis k9 pmul1x-f16"));
+    assert!(
+        err.to_string()
+            .contains(&format!("needs trellis k9 {book}"))
+    );
     let r = Release::open(&dir).manifest("k1p5").unwrap();
     let l1 = format!("{lm}1.mlp.");
     let slices = r.slices();
@@ -856,11 +869,11 @@ fn half_width_shared_ffn() {
     );
     assert_eq!(
         form_name(&r, &format!("{l1}experts.gate.weight")),
-        "trellis_k1p5_pmul1x_f16"
+        form("k1p5")
     );
     assert_eq!(
         form_name(&r, &format!("{l1}shared_experts.gate_proj.weight")),
-        "trellis_k2_pmul1x_f16_rot"
+        form("k2") + "_rot"
     );
     assert_eq!(
         r.packed(&format!("{l1}experts.gate.weight"), None).unwrap(),
@@ -888,7 +901,7 @@ fn half_width_shared_ffn() {
     let r2 = Release::open(&dir).manifest("k2p5").unwrap();
     assert_eq!(
         form_name(&r2, &format!("{l1}experts.gate.weight")),
-        "trellis_k2p5_pmul1x_f16"
+        form("k2p5")
     );
     assert_eq!(
         r2.packed(&format!("{l1}experts.gate.weight"), None)

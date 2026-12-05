@@ -1,6 +1,6 @@
 //! Split-K decode kernels and knob helpers for `picked_trellis`.
 
-use super::moe::{BLOCK, SMEM, THREADS, picked_needs};
+use super::moe::{BLOCK, SMEM, THREADS, picked_needs, pmul1x_only};
 use super::{arg_bits, elem, is_k2_form, trellis_source_with};
 use crate::{Backend, f32_only, io_defs, needs};
 use tessera_graph::Order;
@@ -95,6 +95,9 @@ fn split_entry_name(k: &PickedTrellisSplit) -> &'static str {
         (1, 4) => "ptr_k2_mul1_sk",
         (1, 6) => "ptr_k3_mul1_sk",
         (1, 8) => "ptr_k4_mul1_sk",
+        (4, 4) => "ptr_k2_pmul1x_sk",
+        (4, 6) => "ptr_k3_pmul1x_sk",
+        (4, 8) => "ptr_k4_pmul1x_sk",
         (_, _) => "ptr_gen_sk",
     }
 }
@@ -103,6 +106,7 @@ fn split_source(k: &PickedTrellisSplit) -> Source {
     let entry = split_entry_name(k);
     let mut defs = vec![("PTR_ONLY_SPLIT", 1)];
     k.dk.push_plain(&mut defs, entry == "ptr_gen_sk");
+    pmul1x_only(&mut defs, &k.site, k.bits, k.book);
     trellis_source_with(entry, io_defs(defs, k.site.x_bf16, false, false))
 }
 

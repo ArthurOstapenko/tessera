@@ -349,6 +349,9 @@ TESSERA_FN void rocm_pf_e4m3_body(rocm_pf_e4m3_smem& sm, const u32* row_ids, con
     if (BOOK_VAR == trellis::BOOK_PMCGX) {                                 \
         if (TURNED_VAR) CALL(trellis::BOOK_PMCGX, true, post);             \
         else CALL(trellis::BOOK_PMCGX, false, 0u);                         \
+    } else if (BOOK_VAR == trellis::BOOK_PMUL1X) {                         \
+        if (TURNED_VAR) CALL(trellis::BOOK_PMUL1X, true, post);            \
+        else CALL(trellis::BOOK_PMUL1X, false, 0u);                        \
     } else if (BOOK_VAR == trellis::BOOK_MUL1) {                           \
         if (TURNED_VAR) CALL(trellis::BOOK_MUL1, true, post);              \
         else CALL(trellis::BOOK_MUL1, false, 0u);                          \

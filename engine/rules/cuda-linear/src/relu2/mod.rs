@@ -10,7 +10,7 @@ use tessera_lower::{
     Arg, Compute, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term, Tree,
     load_key,
 };
-use tessera_mem::trellis::{parse_form_half, parse_mix_form};
+use tessera_mem::trellis::{parse_form_half, parse_mix_half};
 
 const MOE_RELU2_GROUP: &str = include_str!("group.cu");
 pub(crate) const MOE_RELU2_PF: &str = include_str!("prefill.cu");
@@ -65,9 +65,7 @@ tessera_lower::knob_table! {
 
 fn parse_trellis(site: &Coded) -> Option<(u32, u32)> {
     let name = site.form.name();
-    parse_form_half(name)
-        .or_else(|| parse_mix_form(name).map(|b| (0, b)))
-        .or_else(|| (name == "trellis_mix_pmul1x_f16").then_some((0, 3)))
+    parse_form_half(name).or_else(|| parse_mix_half(name).map(|b| (0, b)))
 }
 
 /// Reports whether `(k2, book)` uses the generic 2-bit kernel.

@@ -488,14 +488,18 @@ TESSERA_FN wmma_frag decode_tile_dyn(const u32* tw, u32 lane, u32 bits, u32 book
     u32 a = tw[i0];
     u32 b = tw[i1];
     u32 fa[4];
-    if (book == trellis::BOOK_PMCGX) {
+    if (trellis::e4m3_pair(book)) {
         u32 sp = s0 - (4u - bits);
         u32 hi = trellis::shf_l(b, a, sp);
         u32 lo = b << sp;
-        fa[0] = trellis::decode_pmcgx(trellis::shf_l(lo, hi, 0u) >> 12u);
-        fa[2] = trellis::decode_pmcgx(trellis::shf_l(lo, hi, 2u * bits) >> 12u);
-        fa[1] = trellis::decode_pmcgx(trellis::shf_l(lo, hi, 4u * bits) >> 12u);
-        fa[3] = trellis::decode_pmcgx(trellis::shf_l(lo, hi, 6u * bits) >> 12u);
+        auto dec = [&](u32 st) {
+            return book == trellis::BOOK_PMUL1X ? trellis::decode_state<trellis::BOOK_PMUL1X>(st)
+                                                : trellis::decode_pmcgx(st);
+        };
+        fa[0] = dec(trellis::shf_l(lo, hi, 0u) >> 12u);
+        fa[2] = dec(trellis::shf_l(lo, hi, 2u * bits) >> 12u);
+        fa[1] = dec(trellis::shf_l(lo, hi, 4u * bits) >> 12u);
+        fa[3] = dec(trellis::shf_l(lo, hi, 6u * bits) >> 12u);
     } else {
         u32 hi = trellis::shf_l(b, a, s0);
         u32 lo = b << s0;

@@ -302,7 +302,7 @@ pub fn agreed<T: PartialEq + Copy>(parts: &[Option<T>], whole: T) -> Option<T> {
     one.or(parts.iter().all(Option::is_none).then_some(whole))
 }
 
-/// Trellis bits, codebook (0 mcg, 1 mul1, 2 pmcgx), rotation.
+/// Trellis bits, codebook (0..2, 4), and rotation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Trellis {
     pub k: u32,
@@ -315,11 +315,10 @@ pub fn trellis(form: &str) -> Option<Trellis> {
     let rest = form.strip_suffix("_rot");
     let rotated = rest.is_some();
     let rest = rest.unwrap_or(form).strip_prefix("trellis_k")?;
-    let (k, book) = match (rest.strip_suffix("_mul1"), rest.strip_suffix("_pmcgx")) {
-        (Some(k), _) => (k, 1),
-        (_, Some(k)) => (k, 2),
-        _ => (rest, 0),
-    };
+    let (k, book) = [("_pmul1x", 4), ("_pmcgx", 2), ("_mul1", 1)]
+        .into_iter()
+        .find_map(|(s, b)| rest.strip_suffix(s).map(|k| (k, b)))
+        .unwrap_or((rest, 0));
     let k: u32 = k.parse().ok()?;
     (2..=4).contains(&k).then_some(Trellis { k, book, rotated })
 }

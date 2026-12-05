@@ -33,6 +33,8 @@ fn weights_by_field() {
 fn trellis_and_agreed() {
     let t = trellis("trellis_k3_pmcgx_rot").unwrap();
     assert_eq!([t.k, t.book, t.rotated as u32], [3, 2, 1]);
+    let p = trellis("trellis_k4_pmul1x").unwrap();
+    assert_eq!([p.k, p.book, p.rotated as u32], [4, 4, 0]);
     assert!(trellis("trellis_k5").is_none() && trellis("trellis_k3_rot_mul1").is_none());
     assert_eq!(agreed(&[None, Some(2), Some(2)], 9), Some(2));
     assert_eq!(agreed(&[None, None], 9), Some(9));

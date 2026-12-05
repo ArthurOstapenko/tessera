@@ -1,4 +1,4 @@
-//! CUDA selection and parity tests for `pmul1x-f16` and half-width trellis.
+//! CUDA selection and parity: `pmul1x`, `pmul1x-f16`, half widths.
 
 mod common;
 
@@ -62,13 +62,8 @@ fn check_cuda_select(
             panic!("{fname}: expected fixed kernel");
         };
         assert!(entry.starts_with(prefix), "{fname}: got {entry}");
-        if need_fp16 {
-            let src = text[Backend::Cuda];
-            assert!(
-                src.contains("#define DTR_FORCE_FP16 1"),
-                "{fname} rows={rows} missing DTR_FORCE_FP16"
-            );
-        }
+        let fp16 = text[Backend::Cuda].contains("#define DTR_FORCE_FP16 1");
+        assert_eq!(fp16, need_fp16, "{fname} rows={rows} DTR_FORCE_FP16");
     }
 }
 fn assert_declined(tag: &str, plan: &Plan, rules: &[&str], prefix: &str) {
@@ -151,9 +146,13 @@ fn dense_pmul1x_cuda_select() {
         "trellis_k4_pmul1x_f16",
         "trellis_k1p5_pmcgx",
         "trellis_k2p5_pmcgx",
+        "trellis_k1p5_pmul1x",
+        "trellis_k2p5_pmul1x",
     ];
     check_cuda_select(&g, &fnames, 4, "trellis_mma", "dtr_k2_gen", false);
     check_cuda_select(&g, &fnames, 32, "trellis_mma", "dtr_pre_pm", true);
+    let whole = ["trellis_k3_pmul1x", "trellis_k4_pmul1x"];
+    check_cuda_select(&g, &whole, 32, "trellis_mma", "dtr_pre_gen4_k", false);
     check_cuda_exact_declined(&g, &fnames, 4);
     check_cuda_exact_declined(&g, &fnames, 32);
     check_rocm_fallback(&g, &fnames, &["trellis_mma", "trellis_turned"], "rocm_");
@@ -345,12 +344,19 @@ fn dense_pmul1x_cuda_parity() {
         (8, Codebook::Pmul1xF16),
         (3, Codebook::Pmcgx),
         (5, Codebook::Pmcgx),
+        (3, Codebook::Pmul1x),
+        (4, Codebook::Pmul1x),
+        (5, Codebook::Pmul1x),
+        (8, Codebook::Pmul1x),
     ];
     for (k2, book) in cases {
         let next = || draws.word() as u8;
         let (load, w_f32, weight) = make_dense_weight([INP, OUT], k2, book, next);
         for m in [4usize, 32, 37] {
             let x_data: Vec<f32> = (0..m * INP).map(|_| draws.draw() * 0.5).collect();
+            // Prefill rows of E4M3 whole widths run on FP8 activations.
+            let fp8 = book == Codebook::Pmul1x && k2 % 2 == 0 && m > 4;
+            let (max_off, min_cos) = if fp8 { (1.0, 0.998) } else { (5e-2, 0.9999) };
             run_dense_check(
                 &target,
                 &g,
@@ -363,8 +369,8 @@ fn dense_pmul1x_cuda_parity() {
                 OUT,
                 Compute::Bf16,
                 true,
-                5e-2,
-                0.9999,
+                max_off,
+                min_cos,
             );
         }
     }
@@ -428,13 +434,19 @@ fn check_picked_prefill(bm: u64) {
     let mut rng = Noise(0xC0DA_4B02 + bm);
     let m = 73usize;
     let mix_w = [2u32, 4, 3, 2, 4, 3, 2, 3];
-    let cases: [(&str, Option<&[u32]>); 4] = [
-        ("trellis_k1p5_pmul1x_f16", None),
-        ("trellis_k4_pmul1x_f16", None),
-        ("trellis_k2p5_pmcgx", None),
-        ("trellis_mix_pmul1x_f16", Some(&mix_w[..])),
+    // FP8 activations: E4M3 whole widths run on MXFP8 tiles.
+    let (f16, fp8) = ((5e-2, 0.9999), (0.15, 0.998));
+    type Case<'a> = (&'a str, Option<&'a [u32]>, (f32, f32));
+    let cases: [Case<'_>; 7] = [
+        ("trellis_k1p5_pmul1x_f16", None, f16),
+        ("trellis_k4_pmul1x_f16", None, f16),
+        ("trellis_k2p5_pmcgx", None, f16),
+        ("trellis_mix_pmul1x_f16", Some(&mix_w[..]), f16),
+        ("trellis_k1p5_pmul1x", None, f16),
+        ("trellis_k4_pmul1x", None, fp8),
+        ("trellis_mix_pmul1x", Some(&mix_w[..]), fp8),
     ];
-    for (fname, widths) in cases {
+    for (fname, widths, (max_off, min_cos)) in cases {
         let case = PickedCase {
             widths,
             ..PickedCase::plain(DIMS, fname)
@@ -466,8 +478,8 @@ fn check_picked_prefill(bm: u64) {
         );
         let off = max_abs_diff(&gf, &wf);
         let cos = cosine_f32(&gf, &wf);
-        assert!(off < 5e-2, "{fname} bm={bm} m={m}: off={off:e}");
-        assert!(cos > 0.9999, "{fname} bm={bm} m={m}: cos={cos}");
+        assert!(off < max_off, "{fname} bm={bm} m={m}: off={off:e}");
+        assert!(cos > min_cos, "{fname} bm={bm} m={m}: cos={cos}");
     }
 }
 

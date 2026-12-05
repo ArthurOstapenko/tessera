@@ -108,7 +108,7 @@ fn turn_launches(t: &PickTurn, step: &Step) -> Vec<Launch> {
     emits = crate::f32_only,
     needs = tx_needs(),
     order = Order::PerConfig,
-    source = source("tm_picktx_pmcgx_t"),
+    source = source(if self.book == 4 { "tm_picktx_pmul1x_t" } else { "tm_picktx_pmcgx_t" }),
     launches = tx_launches,
     load = tx_load,
 )]

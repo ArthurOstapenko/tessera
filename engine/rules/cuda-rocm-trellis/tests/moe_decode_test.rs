@@ -247,6 +247,12 @@ fn decode_moe_selection() {
             "dec_fc1_k2_gen_v2",
             "dec_down_s_k2_gen_v2",
         ),
+        (
+            "trellis_k4_pmul1x",
+            "dec_fc1_k4_pmul1x_v2",
+            "dec_down_s_k4_pmul1x_v2",
+        ),
+        ("trellis_mix_pmul1x", "dec_fc1_gen_v2", "dec_down_s_gen_v2"),
     ] {
         let d = mk_dev(Compute::Bf16, fname, false);
         assert_eq!(
@@ -388,6 +394,38 @@ fn decode_moe_cuda_parity() {
         (
             "k2p5",
             "trellis_k2p5_pmul1x_f16",
+            cfg([16, 4, 256, 256], [true, true], None, false),
+            &[1, 6],
+            1,
+            false,
+        ),
+        (
+            "k3_pmul1x",
+            "trellis_k3_pmul1x",
+            cfg([16, 4, 256, 512], [true, true], None, false),
+            &[1, 4],
+            1,
+            false,
+        ),
+        (
+            "k2_pmul1x",
+            "trellis_k2_pmul1x",
+            cfg([16, 4, 256, 256], [true, false], None, true),
+            &[1, 8],
+            1,
+            true,
+        ),
+        (
+            "mix_pmul1x",
+            "trellis_mix_pmul1x",
+            cfg([16, 4, 256, 256], [true, true], None, false),
+            &[1, 6],
+            2,
+            false,
+        ),
+        (
+            "k1p5_pmul1x",
+            "trellis_k1p5_pmul1x",
             cfg([16, 4, 256, 256], [true, true], None, false),
             &[1, 6],
             1,

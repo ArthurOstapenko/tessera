@@ -313,6 +313,8 @@ macro_rules! pre_k2_entry {
             (3, 5) => concat!("dtr_pre_pmul_k5_", $nt),
             (3, 6) => concat!("dtr_pre_pmul_k6_", $nt),
             (3, _) => concat!("dtr_pre_pmul_k8_", $nt),
+            (4, 3) => concat!("dtr_pre_pmul1x_k3_", $nt),
+            (4, _) => concat!("dtr_pre_pmul1x_k5_", $nt),
             (_, 3) => concat!("dtr_pre_pmcgx_k3_", $nt),
             (_, _) => concat!("dtr_pre_pmcgx_k5_", $nt),
         }
@@ -339,7 +341,11 @@ fn dtr_pre_entry(t: &TrellisPreMma) -> &'static str {
         (32, 8, 0, true, false, false) => "dtr_pre_k4_t4",
         (tile, ..) => {
             let (k2, book) = pgen_branch(t);
-            PGEN[pre_nt(tile).ilog2() as usize - 2][k2 as usize / 2 - 2][book as usize]
+            let at = PGEN_BOOKS
+                .iter()
+                .position(|&b| b == book)
+                .expect("a gen book");
+            PGEN[pre_nt(tile).ilog2() as usize - 2][k2 as usize / 2 - 2][at]
         }
     }
 }
@@ -356,20 +362,27 @@ fn pre_nt(tile: usize) -> usize {
 /// The `k2` and `book` gen branch for `t`.
 fn pgen_branch(t: &TrellisPreMma) -> (u32, u32) {
     let k2 = if matches!(t.bits, 4 | 6) { t.bits } else { 8 };
-    let book = if matches!(t.book, 1 | 2) { t.book } else { 0 };
+    let book = if matches!(t.book, 1 | 2 | 4) {
+        t.book
+    } else {
+        0
+    };
     (k2, book)
 }
 
 /// Gen entry names in `prefill.cu`, by `nt`, `k2` and `book`.
 macro_rules! pgen_names {
     ($($nt:literal),*) => { [$(pgen_names!(@k2 $nt, 4, 6, 8)),*] };
-    (@k2 $nt:literal, $($k:literal),*) => { [$(pgen_names!(@book $nt, $k, 0, 1, 2)),*] };
+    (@k2 $nt:literal, $($k:literal),*) => { [$(pgen_names!(@book $nt, $k, 0, 1, 2, 4)),*] };
     (@book $nt:literal, $k:literal, $($b:literal),*) => {
         [$(concat!("dtr_pre_gen", $nt, "_k", $k, "_b", $b)),*]
     };
 }
 
-const PGEN: [[[&str; 3]; 3]; 3] = pgen_names!(4, 8, 16);
+const PGEN: [[[&str; 4]; 3]; 3] = pgen_names!(4, 8, 16);
+
+/// The books of `PGEN`'s last index.
+const PGEN_BOOKS: [u32; 4] = [0, 1, 2, 4];
 
 fn rocm_pre_entry(t: &TrellisPreMma) -> &'static str {
     match (t.tile, t.bits, t.book, t.turned, t.ks > 1, t.rot_out) {

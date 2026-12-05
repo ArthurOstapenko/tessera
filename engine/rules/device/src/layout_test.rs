@@ -89,8 +89,9 @@ fn form_kinds_hold() {
     let trellis = |e: &&abi::Entry| e.0.starts_with("FORM_TRELLIS_K");
     let codes: Vec<u32> = FORM_KINDS.iter().filter(trellis).map(|e| e.1).collect();
     assert_eq!(codes[..9], [8, 9, 10, 11, 12, 13, 14, 15, 16]);
-    assert_eq!(codes[9..], [23, 24, 25, 27, 28, 29, 30]);
+    assert_eq!(codes[9..], [23, 24, 25, 27, 28, 29, 30, 33, 34, 35, 36, 37]);
     assert_eq!(form_kind("trellis_mix_pmul1x_f16"), 26);
+    assert_eq!(form_kind("trellis_mix_pmul1x"), 38);
     assert_eq!(
         form_kind("trellis_k4_pmul1x_f16_rot"),
         form_kind("trellis_k4_pmul1x_f16")

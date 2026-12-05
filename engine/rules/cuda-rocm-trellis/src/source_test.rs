@@ -14,9 +14,9 @@ fn trellis_entries() {
         "DTR_PRE_DEF(dtr_pre_k4_t16s,",
         "DTR_PRE_DEF(dtr_pre_k4_t16r,",
         "dtr_reduce_epi(",
-        "PTR_M1(k2_mul1_t, 4u)",
-        "PTR_M1(k3_mul1_t, 6u)",
-        "PTR_M1(k4_mul1_t, 8u)",
+        "PTR_M1(k2, 4u)",
+        "PTR_M1(k3, 6u)",
+        "PTR_M1(k4, 8u)",
     ] {
         assert!(prefill_source().contains(entry), "missing {entry}");
     }
