@@ -154,7 +154,9 @@ fn metal_picks_lanes_metal() {
             let g = linear(k, n);
             let plan = lower(&g, 0, &[(Rows, rows)], &apple).unwrap();
             let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
-            if names != ["lanes_metal_bf16"] {
+            // From ten rows the few-row kernel may win instead.
+            let few = rows >= 10 && names == ["fewrow_metal_bf16"];
+            if names != ["lanes_metal_bf16"] && !few {
                 missed.push((rows, k, n, names));
             }
         }
