@@ -271,6 +271,10 @@ impl Form for F32 {
     fn unpack(&self, bytes: &[u8], index: usize) -> f32 {
         f32::from_bits(word(bytes, index))
     }
+    fn unpack_all(&self, bytes: &[u8]) -> Vec<f32> {
+        let (words, _) = bytes.as_chunks::<4>();
+        words.iter().map(|w| f32::from_le_bytes(*w)).collect()
+    }
     fn pack(&self, data: &[f32]) -> Vec<u8> {
         data.iter().flat_map(|x| x.to_le_bytes()).collect()
     }
@@ -284,6 +288,10 @@ macro_rules! halves {
             fn unpack(&self, bytes: &[u8], index: usize) -> f32 {
                 let at = index * 2;
                 tessera_graph::$form(u16::from_le_bytes([bytes[at], bytes[at + 1]])).into()
+            }
+            fn unpack_all(&self, bytes: &[u8]) -> Vec<f32> {
+                let (halves, _) = bytes.as_chunks::<2>();
+                halves.iter().map(|h| tessera_graph::$form(u16::from_le_bytes(*h)).into()).collect()
             }
             fn pack(&self, data: &[f32]) -> Vec<u8> {
                 data.iter()
