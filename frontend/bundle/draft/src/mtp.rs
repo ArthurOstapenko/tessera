@@ -225,7 +225,8 @@ fn load_qwen35(args: &LoadArgs<'_>) -> Result<Mtp> {
 }
 
 pub(crate) fn qwen4_mtp_pins(graph: &Graph, offer: &dyn Offer, rules: &[&[Rule]]) -> Result<Pins> {
-    let quant = [Repack::mxfp8_body()];
+    // Expert sets too, matching `--weight-dtype mxfp8`.
+    let quant = [Repack::mxfp8_body().map(Repack::with_sets)];
     repack::pins(graph, offer, 1, rules, |path, dims| {
         let keep = matches!(path, [PathSeg::Field(f)] if f == "embed")
             || matches!(path.last(), Some(PathSeg::Field(f)) if f == "router");

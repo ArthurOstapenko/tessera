@@ -15,6 +15,8 @@ pub struct Repack {
     pub align: [usize; 2],
     /// Minimum column count for 2D weights.
     pub min_cols: usize,
+    /// Whether 3D expert sets may take this policy too.
+    pub sets: bool,
 }
 
 impl Repack {
@@ -23,6 +25,7 @@ impl Repack {
             form: named(name)?,
             align,
             min_cols,
+            sets: false,
         })
     }
 
@@ -48,12 +51,18 @@ impl Repack {
             form,
             align: [1, form.align().max(1)],
             min_cols: 0,
+            sets: false,
         })
     }
 
     /// First candidate policy whose alignment fits `dims`.
     pub fn first_fit(candidates: &[Option<Self>], dims: [usize; 2]) -> Option<Self> {
         candidates.iter().flatten().copied().find(|t| t.fits(dims))
+    }
+
+    /// This policy, also for 3D expert sets.
+    pub fn with_sets(self) -> Self {
+        Self { sets: true, ..self }
     }
 
     /// Whether a 2D `[rows, cols]` matrix satisfies this policy.
@@ -91,11 +100,13 @@ pub fn pins(
     for (c, w) in claims.iter().zip(&graph.weights) {
         let slice = slices.iter().find(|s| s.name == c.name).expect("resolved");
         let name = slice.stored.name();
-        let upgrade =
-            (matches!(name, "bf16" | "f32" | "f16") && c.parts.is_empty() && c.rows.is_none())
-                .then(|| fixed_shape(graph, &w.ty.shape.0).filter(|(e, _)| e.is_none()))
-                .flatten()
-                .and_then(|(_, d)| pick(&w.path, d).filter(|t| name != t.form.name() && t.fits(d)));
+        let upgrade = (matches!(name, "bf16" | "f32" | "f16")
+            && c.parts.is_empty()
+            && c.rows.is_none())
+        .then(|| fixed_shape(graph, &w.ty.shape.0))
+        .flatten()
+        .and_then(|(e, d)| pick(&w.path, d).filter(|t| t.fits(d) && (e.is_none() || t.sets)))
+        .filter(|t| name != t.form.name());
         match upgrade {
             Some(t) => forms.push(t.form),
             None => forms.push(crate::form(slice.stored, !c.parts.is_empty())?),
@@ -215,6 +226,7 @@ fn head_repack(form: &str) -> Result<Repack, Failure> {
                 form,
                 align: [1, form.align().max(1)],
                 min_cols: 0,
+                sets: false,
             })
         }
     }
