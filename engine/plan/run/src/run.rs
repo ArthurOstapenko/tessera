@@ -34,6 +34,8 @@ pub struct Base {
     pub budget: Option<u64>,
     /// Bytes the runner holds beside the plan's buffers.
     pub beside: u64,
+    /// Bytes of the device stage for state snapshots.
+    pub stage: u64,
     /// Whether weights past the budget may page from the host.
     pub streams: bool,
     /// Cold experts copy to VRAM ahead of their reader.
@@ -55,6 +57,11 @@ pub struct Base {
 
 /// Fixed per-slot recurrent state snapshot capacity (`0..STATE_SNAPS`).
 pub const STATE_SNAPS: usize = 4;
+
+/// Bytes of one slot's recurrent state, staged for host snapshots.
+pub fn stage_bytes(plan: &Plan) -> usize {
+    recurrent_slices(plan, 0).1
+}
 
 /// Byte slices of `slot`'s recurrent kept buffers and total bytes.
 pub fn recurrent_slices(plan: &Plan, slot: u32) -> (Vec<(Slot, usize, usize)>, usize) {
@@ -105,7 +112,7 @@ impl Base {
     /// Budget bytes in use: the plan and the expert cache.
     pub fn planned(&self) -> u64 {
         let buffers: u64 = self.plan.buffers.iter().map(|b| *b as u64).sum();
-        buffers + self.beside
+        buffers + self.beside + self.stage
     }
 
     /// Whether `weight` has a staged whole slot.

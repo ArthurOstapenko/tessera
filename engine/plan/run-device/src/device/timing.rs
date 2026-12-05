@@ -68,6 +68,7 @@ impl<D: Device> Runner<D> {
         std::mem::forget(self.stamps.take());
         std::mem::forget(self.pager.take());
         std::mem::forget(std::mem::take(&mut self.kv));
+        std::mem::forget(std::mem::take(&mut self.snaps));
         std::mem::forget(self.grid.get_mut().take());
     }
 }
@@ -88,6 +89,8 @@ impl<D: Device> Drop for Runner<D> {
             || self.stamps.is_some()
             || self.pager.is_some()
             || self.kv.stage.is_some()
+            || self.snaps.stage.is_some()
+            || !self.snaps.device.is_empty()
             || self.kv.host.is_some()
             || self.grid.get_mut().is_some();
         if !live {

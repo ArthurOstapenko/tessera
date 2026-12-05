@@ -7,7 +7,7 @@ use crate::marks;
 use crate::paged;
 use std::collections::HashSet;
 use std::time::Instant;
-use tessera_gpukit::device::{Device, cached_prefixed, cached_source};
+use tessera_gpukit::device::{Device, DeviceBuffer, cached_prefixed, cached_source};
 use tessera_gpukit::launch::Launch;
 use tessera_lower::Plan;
 use tessera_mem::Buffer;
@@ -157,11 +157,12 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             self.sync_grid();
             return Ok(());
         }
+        let stage = (tessera_run::run::stage_bytes(plan) as u64).max(self.base.stage);
         if self.pager.is_none()
             && self
                 .base
                 .budget
-                .is_some_and(|l| plan.buffers.iter().map(|&b| b as u64).sum::<u64>() > l)
+                .is_some_and(|l| plan.buffers.iter().map(|&b| b as u64).sum::<u64>() + stage > l)
             && let Some(g) = sum.as_deref_mut()
         {
             g.pause()?;
@@ -170,17 +171,29 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         let prev_ptrs = self.ptrs.clone();
         let prev_gen = (!self.dirty).then_some(self.base.held.generation());
         let prev_beside = self.base.beside;
-        let plan = paged::prepare(&mut self.pager, self.ctx, plan, &self.base)?;
+        let plan = paged::prepare(&mut self.pager, self.ctx, plan, &self.base, stage)?;
         let pager = self.pager.as_ref();
         let sized = |w, p| pager.and_then(|g| g.slot_bytes(w, p));
         let plan = self.base.held.reuse_weights(plan.as_ref(), sized);
         let plan = plan.as_ref();
-        let extra = paged::fit(&mut self.pager, self.ctx, plan, self.base.budget)?;
+        let budget = self.base.budget.map(|l| l.saturating_sub(stage));
+        let extra = paged::fit(&mut self.pager, self.ctx, plan, budget)?;
         self.base.beside = extra;
         if pending {
-            self.base.validate(plan, extra)?;
-        } else if !self.base.fresh_with(plan, extra)? {
+            self.base.validate(plan, extra + stage)?;
+        } else if !self.base.fresh_with(plan, extra + stage)? {
             return Ok(());
+        }
+        if stage > self.base.stage {
+            if let Some(g) = sum.as_deref_mut() {
+                g.pause()?;
+            }
+            // Pending scatters may read the old stage.
+            if self.snaps.stage.is_some() {
+                self.ctx.finish()?;
+            }
+            self.snaps.stage = Some(DeviceBuffer::alloc(self.ctx, stage as usize)?);
+            self.base.stage = stage;
         }
         let (ctx, unified) = (self.ctx, self.ctx.unified());
         let alloc_start = self.base.profile.is_some().then(Instant::now);

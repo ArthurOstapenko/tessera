@@ -253,9 +253,10 @@ pub(crate) fn download_pages<D: Device>(
 }
 
 pub(crate) struct StateSnaps<D: Device> {
-    pub(crate) device:
-        Vec<[Option<tessera_gpukit::device::DeviceBuffer<D>>; tessera_run::run::STATE_SNAPS]>,
+    pub(crate) device: Vec<[Option<DeviceBuffer<D>>; tessera_run::run::STATE_SNAPS]>,
     pub(crate) host: std::collections::HashMap<(u32, u32), Vec<u8>>,
+    /// One slot's state, staged for single host snapshot copies.
+    pub(crate) stage: Option<DeviceBuffer<D>>,
 }
 
 impl<D: Device> Default for StateSnaps<D> {
@@ -263,6 +264,7 @@ impl<D: Device> Default for StateSnaps<D> {
         Self {
             device: Vec::new(),
             host: std::collections::HashMap::new(),
+            stage: None,
         }
     }
 }
@@ -335,9 +337,17 @@ pub(crate) fn save_dev_state<D: Device>(
     }
     let s_idx = snap as usize;
     if s_idx >= tessera_run::run::STATE_SNAPS {
-        snaps
-            .host
-            .insert((slot, snap), save_host_snap(ctx, &slices, total, buf_of)?);
+        let bytes = match snaps.stage.as_ref().filter(|b| b.size() >= total) {
+            Some(stage) => {
+                copy_dev_snap(ctx, &slices, stage.device_ptr(), true, buf_of)?;
+                // A nonzero fill faults the pages in before the copy.
+                let mut bytes = vec![1u8; total];
+                stage.read_bytes(&mut bytes)?;
+                bytes
+            }
+            None => save_host_snap(ctx, &slices, total, buf_of)?,
+        };
+        snaps.host.insert((slot, snap), bytes);
         return Ok(true);
     }
     let idx = slot as usize;
@@ -350,7 +360,7 @@ pub(crate) fn save_dev_state<D: Device>(
         .as_ref()
         .is_none_or(|b| b.size() != total)
     {
-        snaps.device[idx][s_idx] = Some(tessera_gpukit::device::DeviceBuffer::alloc(ctx, total)?);
+        snaps.device[idx][s_idx] = Some(DeviceBuffer::alloc(ctx, total)?);
     }
     let base = snaps.device[idx][s_idx]
         .as_ref()
@@ -392,6 +402,12 @@ pub(crate) fn restore_dev_state<D: Device>(
     let Some(buf) = snaps.host.get(&(src, snap)).filter(|b| b.len() == total) else {
         return Ok(false);
     };
-    load_host_snap(ctx, &slices, buf, buf_of)?;
+    match snaps.stage.as_ref().filter(|b| b.size() >= total) {
+        Some(stage) => {
+            stage.write_bytes(buf)?;
+            copy_dev_snap(ctx, &slices, stage.device_ptr(), false, buf_of)?;
+        }
+        None => load_host_snap(ctx, &slices, buf, buf_of)?,
+    }
     Ok(true)
 }

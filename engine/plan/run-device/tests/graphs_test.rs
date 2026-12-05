@@ -6,17 +6,19 @@ use common::{CountTransport, TinyDevice, TinyKernel, graphed, lock_ctx, settings
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, MutexGuard};
+use tessera_engine_settings::{Backend, Pick, Settings};
 use tessera_gpukit::device::{Device, KernelAttrs};
 use tessera_gpukit::launch::{KernelArgs, Launch};
 use tessera_graph::DimName::{Context, Hidden, Rows, Segments};
 use tessera_graph::{Act, DType as GraphDType, Dim, TensorType};
 use tessera_lower::kernels::{AllGather, AllReduce, Map};
 use tessera_lower::{
-    Cache, Device as LowerDevice, Draft, KernelRef, Knobs, Plan, Slot, Step, T, Tree, Wants,
+    Cache, Device as LowerDevice, Draft, KeptInfo, KernelRef, Knobs, Plan, Slot, Step, T, Tree,
+    Wants,
 };
 use tessera_mem::{DType, Tensor};
 use tessera_run::testing::host;
-use tessera_run::{Error as RunError, Rank, Run, Sum};
+use tessera_run::{Error as RunError, Rank, Run, Sum, sizer};
 use tessera_run_device::testing::device;
 use tessera_trace::{EntryKind, Model, Port, Role};
 
@@ -737,4 +739,52 @@ fn replay_chunks_live_runners() {
     runner_a.bind_all(&bound_fixed_u);
     runner_a.submit(0..plan_fixed_u.steps.len()).unwrap();
     assert_eq!(ctx.state().last_chunks, Some((128, 1024)));
+}
+
+/// Two slots of `width`-float recurrent state in buffer 1.
+fn stateful_plan(width: u32) -> Plan {
+    Plan {
+        id: Plan::fresh(),
+        buffers: vec![256, 8 * width as usize],
+        zones: vec![0, 0],
+        kept: vec![(0, Slot::floats(1, 2 * width as usize))],
+        kept_info: vec![KeptInfo {
+            slots: 2,
+            context: 1,
+            width,
+            page_rows: 0,
+            interleaved: false,
+            sparse: false,
+        }],
+        ..Plan::default()
+    }
+}
+
+/// The state stage counts toward the budget, not paged memory.
+#[test]
+fn stage_budget_and_growth() {
+    let (_g, _ctx) = lock_ctx();
+    let mut runner = device::<TinyDevice>(stateful_plan(64), &settings(None)).unwrap();
+    assert_eq!((runner.base().stage, runner.base().beside), (256, 0));
+    runner.base_mut().budget = Some(256 + 1024 + 512 - 1);
+    let over = runner.replan(&stateful_plan(128));
+    assert!(matches!(over, Err(RunError::OverBudget { .. })), "{over:?}");
+    runner.base_mut().budget = Some(256 + 1024 + 512);
+    runner.replan(&stateful_plan(128)).unwrap();
+    assert_eq!(runner.base().planned(), 256 + 1024 + 512);
+}
+
+/// Dry-run sizing counts the state stage on GPUs only.
+#[test]
+fn sizer_stage_gpu_only() {
+    let kept = |settings: &Settings| {
+        let guard = sizer::sizing();
+        assert!(tessera_run::open(stateful_plan(64), settings).is_ok());
+        guard.sized().kept
+    };
+    let gpu = Settings {
+        backend: Pick::Gpu(Backend::Cuda),
+        ..host()
+    };
+    assert_eq!(kept(&gpu), kept(&host()) + 256);
 }

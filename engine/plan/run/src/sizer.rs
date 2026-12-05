@@ -230,6 +230,8 @@ struct Counter {
     tracked: Arc<Mutex<Tracked>>,
     at: usize,
     scratch: HashMap<u32, Vec<u64>>,
+    /// GPU runners hold a state stage.
+    staged: bool,
 }
 
 impl Counter {
@@ -268,6 +270,9 @@ impl Counter {
             }
         }
         sizes.scratch = self.scratch.values().flatten().sum();
+        if self.staged {
+            sizes.kept += crate::run::stage_bytes(plan) as u64;
+        }
         let largest = plan.weights.iter().map(|l| l.slot.bytes() as u64).max();
         sizes.largest = largest.unwrap_or(0);
         self.tracked.lock().expect("sizes").record(self.at, sizes);
@@ -300,6 +305,7 @@ impl Sizer {
             tracked,
             at,
             scratch: HashMap::new(),
+            staged: settings.gpu().is_some(),
         };
         Some(passive(plan, platform(settings), "sizing only", move |p| {
             counter.count(p);
