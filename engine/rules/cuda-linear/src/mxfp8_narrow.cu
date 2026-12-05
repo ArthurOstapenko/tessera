@@ -15,6 +15,9 @@
 #ifndef MN_UNROLL
 #define MN_UNROLL 8u
 #endif
+#ifndef MN_EPI
+#define MN_EPI 0u
+#endif
 #ifndef MM_WARPS
 #define MM_WARPS 8u
 #endif
@@ -169,7 +172,11 @@ TESSERA_FN void multi_run(const mma::x_t* x, const u8* w, mma::y_t* out, u32 row
 using namespace tessera;
 
 extern "C" __global__ __launch_bounds__(MN_WARPS * 32u, MN_BLK) void tessera_mxfp8_narrow(
-    const mma::x_t* x, const u8* w, mma::y_t* out, u32 n, u32 k) {
+    const mma::x_t* x, const u8* w, mma::y_t* out, u32 n, u32 k
+#if MN_EPI != 0
+    , float ep_a, float ep_b
+#endif
+) {
     __shared__ __align__(16) u32 sm_buf[MN_WARPS][268];
     __shared__ float part[MN_WARPS];
     u32 row = blockIdx.x;
@@ -207,6 +214,12 @@ extern "C" __global__ __launch_bounds__(MN_WARPS * 32u, MN_BLK) void tessera_mxf
         float s = 0.0f;
 #pragma unroll
         for (u32 wi = 0u; wi < MN_WARPS; wi++) s += part[wi];
+#if MN_EPI == 1
+        float v = ep_a * s;
+        s = v / (1.0f + expf(-v));
+#elif MN_EPI == 2
+        s = ep_b / (1.0f + expf(-(ep_a * s)));
+#endif
         mma::store_y(out, row, s);
     }
 }

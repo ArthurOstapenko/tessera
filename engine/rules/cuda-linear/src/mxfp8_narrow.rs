@@ -3,7 +3,8 @@
 use crate::{MatmulSite, match_matmul, plain_bf16};
 use tessera_device::{Backend, cuda_rule, needs};
 use tessera_graph::{Order, Stage};
-use tessera_lower::form::Load as Stored;
+use tessera_linear::gemv_epilogue;
+use tessera_lower::form::{Load as Stored, writable};
 use tessera_lower::module::Target;
 use tessera_lower::{
     Arg, Draft, GUESS, Kernel, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T, Term, Tree,
@@ -60,6 +61,7 @@ tessera_lower::knob_table! {
         self.k,
         self.x_bf16,
         self.y_bf16,
+        self.epi,
         self.warps,
         self.min_blocks,
         self.load_hint,
@@ -72,6 +74,9 @@ struct Mxfp8Gemv {
     k: usize,
     x_bf16: bool,
     y_bf16: bool,
+    epi: u8,
+    ep_a: f32,
+    ep_b: f32,
     warps: usize,
     min_blocks: usize,
     load_hint: usize,
@@ -86,21 +91,15 @@ impl Mxfp8Gemv {
 }
 
 fn kernel_needs(k: &Mxfp8Gemv) -> Needs {
-    let smem = if k.count == 1 {
-        k.warps * 268 * 4 + k.warps * 4
-    } else {
-        1024 * 4 + k.warps * 268 * 4
-    };
-    needs(Backend::Cuda, smem, k.warps * 32)
+    let extra = if k.count == 1 { k.warps * 4 } else { 4096 };
+    needs(Backend::Cuda, k.warps * 268 * 4 + extra, k.warps * 32)
 }
 
 fn kernel_accepts(k: &Mxfp8Gemv, input: usize, form: &dyn Stored) -> bool {
-    if input == 0 {
-        plain_bf16(form) == Some(k.x_bf16)
-    } else if input <= k.count as usize {
-        form.name() == k.form.name()
-    } else {
-        false
+    match input {
+        0 => plain_bf16(form) == Some(k.x_bf16),
+        i if i <= k.count as usize => form.name() == k.form.name(),
+        _ => false,
     }
 }
 
@@ -109,43 +108,29 @@ fn kernel_emits(k: &Mxfp8Gemv, form: &dyn Stored) -> bool {
 }
 
 fn kernel_emits_at(k: &Mxfp8Gemv, output: usize, form: &dyn Stored) -> bool {
-    if output < k.count as usize {
-        plain_bf16(form) == Some(k.y_bf16)
-    } else {
-        true
-    }
+    output >= k.count as usize || plain_bf16(form) == Some(k.y_bf16)
 }
 
 fn kernel_source(k: &Mxfp8Gemv) -> Source {
-    let (entry, mut defs) = match k.count {
-        1 => (
-            "tessera_mxfp8_narrow",
-            vec![
-                ("MN_WARPS", k.warps),
-                ("MN_BLK", k.min_blocks),
-                ("MN_LOAD", k.load_hint),
-                ("MN_UNROLL", k.unroll),
-            ],
-        ),
-        c => (
-            if c == 2 {
-                "tessera_mxfp8_multi2"
-            } else {
-                "tessera_mxfp8_multi3"
-            },
-            vec![
-                ("MM_WARPS", k.warps),
-                ("MM_BLK", k.min_blocks),
-                ("MN_LOAD", k.load_hint),
-                ("MM_UNROLL", k.unroll),
-            ],
-        ),
+    let (entry, w, b, u) = match k.count {
+        1 => ("tessera_mxfp8_narrow", "MN_WARPS", "MN_BLK", "MN_UNROLL"),
+        2 => ("tessera_mxfp8_multi2", "MM_WARPS", "MM_BLK", "MM_UNROLL"),
+        _ => ("tessera_mxfp8_multi3", "MM_WARPS", "MM_BLK", "MM_UNROLL"),
     };
+    let mut defs = vec![
+        (w, k.warps),
+        (b, k.min_blocks),
+        ("MN_LOAD", k.load_hint),
+        (u, k.unroll),
+    ];
     if k.x_bf16 {
         defs.push(("X_BF16", 1));
     }
     if k.y_bf16 {
         defs.push(("Y_BF16", 1));
+    }
+    if k.epi != 0 {
+        defs.push(("MN_EPI", usize::from(k.epi)));
     }
     cuda_source_with(entry, defs)
 }
@@ -173,6 +158,9 @@ fn kernel_launches(k: &Mxfp8Gemv, step: &Step) -> Vec<Launch> {
         args.push(Arg::count(k.ns[i]));
     }
     args.push(Arg::count(k.k));
+    if k.epi != 0 {
+        args.extend([Arg::value(&k.ep_a), Arg::value(&k.ep_b)]);
+    }
     vec![Launch {
         args,
         shape: kernel_shape(k),
@@ -230,7 +218,9 @@ fn row1<'a>(tree: &'a Tree<'_>) -> Target<'a> {
 }
 
 fn propose_narrow(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let site = match_matmul(tree, at, "mxfp8", 1024)?;
+    let y_bf16 = plain_bf16(writable(tree.node(at).form))?;
+    let (mat, mode, ep_a, ep_b) = gemv_epilogue(tree, at)?;
+    let site = match_matmul(tree, mat, "mxfp8", 1024)?;
     if site.m != 1 || site.n == 0 {
         return None;
     }
@@ -244,7 +234,10 @@ fn propose_narrow(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         ns: [site.n, 0, 0],
         k: site.k,
         x_bf16: site.x_bf16,
-        y_bf16: site.y_bf16,
+        y_bf16,
+        epi: mode as u8,
+        ep_a,
+        ep_b,
         warps: tune.warps().min(chunks).max(1),
         min_blocks: tune.min_blocks(),
         load_hint: tune.load_hint(),
@@ -272,33 +265,40 @@ fn feeds_epilogue(tree: &Tree, t: T) -> bool {
 
 type SiblingGroup = (MatmulSite, Vec<(T, T, usize)>);
 
-fn find_siblings(tree: &Tree, at: T, warps: usize) -> Option<SiblingGroup> {
+fn match_multi_head(tree: &Tree, at: T, warps: usize) -> Option<MatmulSite> {
     let first = match_matmul(tree, at, "mxfp8", 1024)?;
-    if first.m != 1 || first.n == 0 || !first.n.is_multiple_of(warps) || feeds_epilogue(tree, at) {
+    (first.m == 1 && first.n > 0 && first.n.is_multiple_of(warps) && !feeds_epilogue(tree, at))
+        .then_some(first)
+}
+
+fn pairable(tree: &Tree, first: &MatmulSite, at: T, t: T, warps: usize) -> Option<MatmulSite> {
+    let s = match_matmul(tree, t, "mxfp8", 1024)?;
+    if s.x_t != first.x_t
+        || s.m != 1
+        || s.k != first.k
+        || (s.x_bf16, s.y_bf16) != (first.x_bf16, first.y_bf16)
+        || s.n == 0
+        || !s.n.is_multiple_of(warps)
+        || tree.compute_at(t) != tree.compute_at(at)
+        || feeds_epilogue(tree, t)
+    {
         return None;
     }
-    let want_c = tree.compute_at(at);
-    let mut group = Vec::with_capacity(3);
-    group.push((at, first.w_t, first.n));
+    let (early, late) = if at.0 < t.0 { (at, t) } else { (t, at) };
+    if tree.outputs.iter().any(|(o, _)| *o == early)
+        || ((early.0 + 1)..late.0).any(|u| tree.node(T(u)).args.contains(&early))
+    {
+        return None;
+    }
+    Some(s)
+}
+
+fn find_siblings(tree: &Tree, at: T, warps: usize) -> Option<SiblingGroup> {
+    let first = match_multi_head(tree, at, warps)?;
+    let mut group = vec![(at, first.w_t, first.n)];
     for i in ((first.x_t.0 + 1)..at.0).rev() {
         let t = T(i);
-        let Some(s) = match_matmul(tree, t, "mxfp8", 1024) else {
-            continue;
-        };
-        if s.x_t == first.x_t
-            && s.m == 1
-            && s.k == first.k
-            && s.x_bf16 == first.x_bf16
-            && s.y_bf16 == first.y_bf16
-            && s.n > 0
-            && s.n.is_multiple_of(warps)
-            && tree.compute_at(t) == want_c
-            && !tree.outputs.iter().any(|(o, _)| *o == t)
-            && !((t.0 + 1)..at.0)
-                .map(T)
-                .any(|u| tree.node(u).args.contains(&t))
-            && !feeds_epilogue(tree, t)
-        {
+        if let Some(s) = pairable(tree, &first, at, t, warps) {
             group.push((t, s.w_t, s.n));
             if group.len() == 3 {
                 break;
@@ -306,52 +306,19 @@ fn find_siblings(tree: &Tree, at: T, warps: usize) -> Option<SiblingGroup> {
         }
     }
     let total_n: usize = group.iter().map(|&(_, _, n)| n).sum();
-    if group.len() < 2 || total_n < MIN_MULTI_N {
-        return None;
-    }
-    Some((first, group))
+    (group.len() >= 2 && total_n >= MIN_MULTI_N).then_some((first, group))
 }
 
 pub(crate) fn has_multi_sibling(tree: &Tree, at: T) -> bool {
     let warps = MultiTune::at(&tree.knobs, row1(tree)).warps();
-    let Some(first) = match_matmul(tree, at, "mxfp8", 1024) else {
+    let Some(first) = match_multi_head(tree, at, warps) else {
         return false;
     };
-    if first.m != 1 || first.n == 0 || !first.n.is_multiple_of(warps) || feeds_epilogue(tree, at) {
-        return false;
-    }
-    let want_c = tree.compute_at(at);
-    for i in (first.x_t.0 + 1)..tree.len() as u32 {
+    ((first.x_t.0 + 1)..tree.len() as u32).any(|i| {
         let t = T(i);
-        if t == at {
-            continue;
-        }
-        let Some(s) = match_matmul(tree, t, "mxfp8", 1024) else {
-            continue;
-        };
-        if s.x_t != first.x_t
-            || s.m != 1
-            || s.k != first.k
-            || s.x_bf16 != first.x_bf16
-            || s.y_bf16 != first.y_bf16
-            || s.n == 0
-            || !s.n.is_multiple_of(warps)
-            || tree.compute_at(t) != want_c
-            || feeds_epilogue(tree, t)
-            || first.n + s.n < MIN_MULTI_N
-        {
-            continue;
-        }
-        let (early, late) = if at.0 < t.0 { (at, t) } else { (t, at) };
-        if !tree.outputs.iter().any(|(o, _)| *o == early)
-            && !((early.0 + 1)..late.0)
-                .map(T)
-                .any(|u| tree.node(u).args.contains(&early))
-        {
-            return true;
-        }
-    }
-    false
+        t != at
+            && pairable(tree, &first, at, t, warps).is_some_and(|s| first.n + s.n >= MIN_MULTI_N)
+    })
 }
 
 fn propose_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
@@ -371,6 +338,9 @@ fn propose_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         k: first.k,
         x_bf16: first.x_bf16,
         y_bf16: first.y_bf16,
+        epi: 0,
+        ep_a: 1.0,
+        ep_b: 1.0,
         warps,
         min_blocks: tune.min_blocks(),
         load_hint: tune.load_hint(),
