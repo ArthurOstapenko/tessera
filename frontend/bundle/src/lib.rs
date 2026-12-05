@@ -862,11 +862,16 @@ pub fn load_module(
     let Some(graph) = module.graph(&json, sizes[0], Some(sizes[1]))? else {
         return Ok(None);
     };
-    let layers = graph.dims.iter().find(|d| d.name == DimName::Layers);
-    let layers = layers.map_or(0, |d| d.size.max());
+    let layers = layer_count(&graph);
     let ask = module_ask(dir, sizes, user, overrides, &json, manifest);
     let built = held(&ask, graph, layers, &[])?;
     dressed(dir, built, Some(json), None, None, None, overrides).map(Some)
+}
+
+/// The top of `graph`'s layers dim, or zero without one.
+pub(crate) fn layer_count(graph: &Graph) -> u64 {
+    let layers = graph.dims.iter().find(|d| d.name == DimName::Layers);
+    layers.map_or(0, |d| d.size.max())
 }
 
 /// `dir`'s whole-prompt graph, its weights and their forms.

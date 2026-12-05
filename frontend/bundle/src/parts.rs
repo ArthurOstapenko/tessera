@@ -6,7 +6,7 @@ use crate::names::Rule;
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use tessera_checkpoint::Offer;
-use tessera_engine::DimName::{self, Context, Layers, Seqs};
+use tessera_engine::DimName::{self, Context, Seqs};
 use tessera_engine::wasm::Module;
 use tessera_engine::{Graph, Pins, Weight, WeightShare};
 
@@ -233,11 +233,7 @@ pub fn open_with(dir: &Path, name: &str, spec: &Spec<'_>) -> Result<Part> {
         let seqs = (spec.size)(Seqs).unwrap_or(1);
         let context = (spec.size)(Context).unwrap_or(256);
         if let Some(graph) = module.graph(&json, seqs, Some(context))? {
-            let layers = graph
-                .dims
-                .iter()
-                .find(|d| d.name == Layers)
-                .map_or(0, |d| d.size.max());
+            let layers = crate::layer_count(&graph);
             return from_offer(
                 graph,
                 part_dir,
