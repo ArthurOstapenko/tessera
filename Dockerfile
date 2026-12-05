@@ -3,6 +3,8 @@
 # AMD HIP runtime on amd64. The binary selects CUDA, ROCm, or CPU at
 # run time.
 ARG ROCM_VERSION=7.2
+ARG CUDA_IMAGE=nvidia/cuda:13.0.1-base-ubuntu24.04
+ARG CUDA_PKG=13-0
 
 # The Rust version matches rust-toolchain.toml.
 FROM rust:1.99.1-bookworm AS builder
@@ -20,11 +22,12 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # The NVIDIA driver comes from the host through the container runtime.
 # The base image has no CUDA libraries, so this stage adds NVRTC and
 # InfiniBand verbs.
-FROM nvidia/cuda:13.0.1-base-ubuntu24.04 AS runtime-base
+FROM ${CUDA_IMAGE} AS runtime-base
+ARG CUDA_PKG
 
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        ca-certificates cuda-nvrtc-13-0 libibverbs1 ibverbs-providers \
+        ca-certificates cuda-nvrtc-${CUDA_PKG} libibverbs1 ibverbs-providers \
     && rm -rf /var/lib/apt/lists/*
 
 FROM runtime-base AS runtime-arm64
@@ -58,23 +61,24 @@ COPY --from=bin /tesserax /usr/local/bin/tesserax
 # GPU development image. release.yml builds it with --target dev and
 # --build-context bin=<dir>. A build without --target does not build it.
 FROM runtime-base AS dev
+ARG CUDA_PKG
 ARG NEXTEST_VERSION=0.9.152
 ARG SCCACHE_VERSION=0.20.1
 ARG HF_HUB_VERSION=2.5.0
 ARG REALMARK_REV=957f600d20005663b14461dfe9755a047e88e105
 
 LABEL org.opencontainers.image.title="tessera-dev" \
-    org.opencontainers.image.description="CUDA 13.0 toolkit, Nsight Compute, Nsight Systems, Rust, cargo-nextest, sccache, hf, realmark and tesserax for tessera GPU work" \
+    org.opencontainers.image.description="CUDA toolkit, Nsight Compute, Nsight Systems, Rust, cargo-nextest, sccache, hf, realmark and tesserax for tessera GPU work" \
     ai.kindling.tessera.hf-cache="/root/.cache/huggingface: mount a volume. The image has no model weights." \
     ai.kindling.tessera.kernel-cache="/root/.cache/tessera/kernels: mount a volume. It is empty in the image." \
     ai.kindling.tessera.sccache="/root/.cache/sccache: mount a volume to keep compiled crates."
 
-# The CUDA packages match the 13-0 release in runtime-base.
+# The CUDA packages match CUDA_PKG in runtime-base.
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         build-essential curl git jq less libssl-dev pkg-config python3 python3-venv \
-        cuda-nvcc-13-0 cuda-nvrtc-dev-13-0 cuda-cudart-dev-13-0 cuda-cuobjdump-13-0 \
-        cuda-nvdisasm-13-0 cuda-sanitizer-13-0 cuda-nsight-compute-13-0 cuda-nsight-systems-13-0 \
+        cuda-nvcc-${CUDA_PKG} cuda-nvrtc-dev-${CUDA_PKG} cuda-cudart-dev-${CUDA_PKG} cuda-cuobjdump-${CUDA_PKG} \
+        cuda-nvdisasm-${CUDA_PKG} cuda-sanitizer-${CUDA_PKG} cuda-nsight-compute-${CUDA_PKG} cuda-nsight-systems-${CUDA_PKG} \
     && rm -rf /var/lib/apt/lists/*
 
 # The Rust version matches rust-toolchain.toml.

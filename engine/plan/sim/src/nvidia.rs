@@ -295,9 +295,14 @@ impl Chip for Nvidia {
         // Busiest SM executes `per_sm` of `grid` groups.
         let share = per_sm * s.sms.value / grid;
         let tiled = l.threads as f64 * l.trips * (t.tile_flops * SPLIT + t.bf16_flops);
-        // Zero 8-bit flops never divide by a zero rate.
+        // Fall back to fp16 rate without fp8 tiles.
+        let fp8_rate = if s.fp8.value > 0.0 {
+            s.fp8.value
+        } else {
+            s.fp16.value
+        };
         let fp8 = match t.fp8_flops > 0.0 {
-            true => l.threads as f64 * l.trips * t.fp8_flops / s.fp8.value,
+            true => l.threads as f64 * l.trips * t.fp8_flops / fp8_rate,
             false => 0.0,
         };
         let compute = (tiled / s.fp16.value + fp8) * share;
