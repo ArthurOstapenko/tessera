@@ -1,4 +1,4 @@
-// Single-row fused CUDA causal conv with SiLU and RMS.
+// Fused CUDA decode causal conv with SiLU and RMS.
 
 #include <tessera/1/core>
 
@@ -37,6 +37,50 @@ TESSERA_FN float load_tap(const u8* w, u64 idx) {
     }
     return reinterpret_cast<const float*>(w)[idx];
 }
+
+// Four taps of channels c..c+3.
+template <bool W_BF16>
+struct Tap4;
+
+template <>
+struct Tap4<true> {
+    uint4 q0, q1;
+
+    TESSERA_FN void load(const u8* w, u32 c) {
+        const uint4* wp = reinterpret_cast<const uint4*>(w + (u64(c) << 3u));
+        q0 = wp[0];
+        q1 = wp[1];
+    }
+
+    TESSERA_FN float4 sum(float4 h0, float4 h1, float4 h2, float4 cur) const {
+        return make_float4(
+            dot4_bf16_u2(q0.x, q0.y, h0.x, h1.x, h2.x, cur.x),
+            dot4_bf16_u2(q0.z, q0.w, h0.y, h1.y, h2.y, cur.y),
+            dot4_bf16_u2(q1.x, q1.y, h0.z, h1.z, h2.z, cur.z),
+            dot4_bf16_u2(q1.z, q1.w, h0.w, h1.w, h2.w, cur.w));
+    }
+};
+
+template <>
+struct Tap4<false> {
+    float4 t0, t1, t2, t3;
+
+    TESSERA_FN void load(const u8* w, u32 c) {
+        const float4* wp = reinterpret_cast<const float4*>(w) + c;
+        t0 = wp[0];
+        t1 = wp[1];
+        t2 = wp[2];
+        t3 = wp[3];
+    }
+
+    TESSERA_FN float4 sum(float4 h0, float4 h1, float4 h2, float4 cur) const {
+        return make_float4(
+            fmaf(cur.x, t0.w, fmaf(h2.x, t0.z, fmaf(h1.x, t0.y, h0.x * t0.x))),
+            fmaf(cur.y, t1.w, fmaf(h2.y, t1.z, fmaf(h1.y, t1.y, h0.y * t1.x))),
+            fmaf(cur.z, t2.w, fmaf(h2.z, t2.z, fmaf(h1.z, t2.y, h0.z * t2.x))),
+            fmaf(cur.w, t3.w, fmaf(h2.w, t3.z, fmaf(h1.w, t3.y, h0.w * t3.x))));
+    }
+};
 
 TESSERA_FN float apply_silu(float v) {
     return v / (1.0f + expf(-v));
@@ -97,24 +141,9 @@ TESSERA_FN void row1_fused_impl(
             h1 = ld_f4(state + base + stride);
             h2 = ld_f4(state + base + 2ull * stride);
         }
-        if constexpr (W_BF16) {
-            const uint4* wp = reinterpret_cast<const uint4*>(w + (u64(c) << 3u));
-            uint4 q0 = wp[0];
-            uint4 q1 = wp[1];
-            sum = make_float4(
-                dot4_bf16_u2(q0.x, q0.y, h0.x, h1.x, h2.x, cur.x),
-                dot4_bf16_u2(q0.z, q0.w, h0.y, h1.y, h2.y, cur.y),
-                dot4_bf16_u2(q1.x, q1.y, h0.z, h1.z, h2.z, cur.z),
-                dot4_bf16_u2(q1.z, q1.w, h0.w, h1.w, h2.w, cur.w));
-        } else {
-            const float4* wp = reinterpret_cast<const float4*>(w) + c;
-            float4 t0 = wp[0], t1 = wp[1], t2 = wp[2], t3 = wp[3];
-            sum = make_float4(
-                fmaf(cur.x, t0.w, fmaf(h2.x, t0.z, fmaf(h1.x, t0.y, h0.x * t0.x))),
-                fmaf(cur.y, t1.w, fmaf(h2.y, t1.z, fmaf(h1.y, t1.y, h0.y * t1.x))),
-                fmaf(cur.z, t2.w, fmaf(h2.z, t2.z, fmaf(h1.z, t2.y, h0.z * t2.x))),
-                fmaf(cur.w, t3.w, fmaf(h2.w, t3.z, fmaf(h1.w, t3.y, h0.w * t3.x))));
-        }
+        Tap4<W_BF16> taps4;
+        taps4.load(w, c);
+        sum = taps4.sum(h0, h1, h2, cur);
         st_f4(out + c, finish_post<POST_RMS>(sum, eps, scale, rms_dim));
         if (dilation == 1u) {
             st_f4(keep + base, h1);
@@ -144,6 +173,79 @@ TESSERA_FN void row1_fused_impl(
     shift_history(state, keep, base, width, hist, pos, cur);
 }
 
+// Walks the rows of slot `s`. Repeats copy prior output.
+template <bool W_BF16, bool POST_RMS, bool COMMIT>
+TESSERA_FN void rows_fused_impl(
+    const float* __restrict__ x, const u8* __restrict__ w, const u32* __restrict__ slots,
+    const u32* __restrict__ positions, const float* state, float* __restrict__ out, float* keep,
+    float eps, float scale, u32 rows, u32 seqs, u32 width, u32 rms_dim, u32 cta_x, u32 s) {
+    if (s >= seqs) return;
+    u32 lane = threadIdx.x;
+    u32 c = (cta_x * WARP_SZ + lane) << 2u;
+    bool on = c < width;
+    u64 base = (u64(s) * 3ull) * width + c;
+    Tap4<W_BF16> taps4;
+    float4 h0 = zero4(), h1 = zero4(), h2 = zero4(), y = zero4();
+    u32 prev = 0u;
+    bool seen = false;
+    for (u64 b = 0ull; b < rows; b += WARP_SZ) {
+        bool hit = (b + lane < rows) && (slots[b + lane] == s);
+        u32 mask = __ballot_sync(0xFFFFFFFFu, hit);
+        while (mask != 0u) {
+            u64 r = b + u64(__ffs(mask) - 1);
+            mask &= mask - 1u;
+            u32 pos = positions[r];
+            u64 off = r * width + c;
+            if (seen && pos == prev) {
+                if (!COMMIT && on) st_f4(out + off, y);
+                continue;
+            }
+            // Idle slots skip the tap loads.
+            if constexpr (!COMMIT) {
+                if (!seen && on) taps4.load(w, c);
+            }
+            if (!seen && pos != 0u && on) {
+                h0 = ld_f4(state + base);
+                h1 = ld_f4(state + base + width);
+                h2 = ld_f4(state + base + 2ull * width);
+            }
+            if (pos == 0u) h0 = h1 = h2 = zero4();
+            float4 cur = on ? ld_f4(x + off) : zero4();
+            if constexpr (!COMMIT) {
+                y = finish_post<POST_RMS>(taps4.sum(h0, h1, h2, cur), eps, scale, rms_dim);
+                if (on) st_f4(out + off, y);
+            }
+            h0 = h1;
+            h1 = h2;
+            h2 = cur;
+            prev = pos;
+            seen = true;
+        }
+    }
+    if (!seen || !on) return;
+    st_f4(keep + base, h0);
+    st_f4(keep + base + width, h1);
+    st_f4(keep + base + 2ull * width, h2);
+}
+
+// Picks the single-row or the multi-row body.
+template <bool W_BF16, bool POST_RMS, bool ROWS>
+TESSERA_FN void fused_body(
+    const float* __restrict__ x, const u8* __restrict__ w, const u32* __restrict__ slots,
+    const u32* __restrict__ positions, const float* state, float* __restrict__ out, float* keep,
+    float eps, float scale, u32 rows, u32 seqs, u32 width, u32 taps, u32 dilation, u32 rms_dim,
+    u32 cta_x) {
+    if constexpr (ROWS) {
+        rows_fused_impl<W_BF16, POST_RMS, false>(
+            x, w, slots, positions, state, out, keep, eps, scale, rows, seqs, width, rms_dim,
+            cta_x, blockIdx.y);
+    } else {
+        row1_fused_impl<W_BF16, POST_RMS>(
+            x, w, slots, positions, state, out, keep, eps, scale, rows, seqs, width, taps,
+            dilation, rms_dim, cta_x);
+    }
+}
+
 }  // namespace
 
 extern "C" __global__ __launch_bounds__(32, 8) void cf_row1_commit(
@@ -159,23 +261,36 @@ extern "C" __global__ __launch_bounds__(32, 8) void cf_row1_commit(
     shift_history(state, keep, base, width, hist, pos, ld_f4(x + c));
 }
 
-#define CF_ROW1_ENTRY(NAME, W_BF16, POST_RMS)                                                      \
+extern "C" __global__ __launch_bounds__(32, 8) void cf_rows_commit(
+    const float* __restrict__ x, const u32* __restrict__ slots, const u32* __restrict__ positions,
+    const float* state, float* keep, u32 rows, u32 seqs, u32 width, u32 hist) {
+    (void)hist;
+    rows_fused_impl<false, false, true>(
+        x, nullptr, slots, positions, state, nullptr, keep, 0.0f, 1.0f, rows, seqs, width, 0u,
+        blockIdx.x, blockIdx.y);
+}
+
+#define CF_FUSED_ENTRY(NAME, W_BF16, POST_RMS, ROWS)                                               \
 extern "C" __global__ __launch_bounds__(32, 8) void NAME(                                          \
     const float* __restrict__ x, const u8* __restrict__ w, const u32* __restrict__ slots,          \
     const u32* __restrict__ positions, const float* state, float* __restrict__ out, float* keep,   \
     float eps, float scale, u32 rows, u32 seqs, u32 width, u32 taps, u32 dilation, u32 rms_dim) {  \
-    row1_fused_impl<W_BF16, POST_RMS>(                                                             \
+    fused_body<W_BF16, POST_RMS, ROWS>(                                                            \
         x, w, slots, positions, state, out, keep, eps, scale, rows, seqs, width, taps, dilation,   \
         rms_dim, blockIdx.x);                                                                      \
 }
 
-CF_ROW1_ENTRY(cf_row1_silu_f32, false, false)
-CF_ROW1_ENTRY(cf_row1_silu_bf16, true, false)
-CF_ROW1_ENTRY(cf_row1_rms_f32, false, true)
-CF_ROW1_ENTRY(cf_row1_rms_bf16, true, true)
+CF_FUSED_ENTRY(cf_row1_silu_f32, false, false, false)
+CF_FUSED_ENTRY(cf_row1_silu_bf16, true, false, false)
+CF_FUSED_ENTRY(cf_row1_rms_f32, false, true, false)
+CF_FUSED_ENTRY(cf_row1_rms_bf16, true, true, false)
+CF_FUSED_ENTRY(cf_rows_silu_f32, false, false, true)
+CF_FUSED_ENTRY(cf_rows_silu_bf16, true, false, true)
+CF_FUSED_ENTRY(cf_rows_rms_f32, false, true, true)
+CF_FUSED_ENTRY(cf_rows_rms_bf16, true, true, true)
 
-template <bool W_BF16>
-TESSERA_FN void row1_tri_impl(
+template <bool W_BF16, bool ROWS>
+TESSERA_FN void tri_impl(
     const u32* __restrict__ slots, const u32* __restrict__ positions,
     const float* __restrict__ x0, const u8* __restrict__ w0, float* st0,
     const float* __restrict__ x1, const u8* __restrict__ w1, float* st1,
@@ -199,15 +314,15 @@ TESSERA_FN void row1_tri_impl(
         x = x2; w = w2; st = st2; out = out2; eps = eps2; sc = sc2; wid = w_2; rms = r_2; lb = b - b0 - b1;
     }
     if (rms > 0u) {
-        row1_fused_impl<W_BF16, true>(
+        fused_body<W_BF16, true, ROWS>(
             x, w, slots, positions, st, out, st, eps, sc, rows, seqs, wid, taps, dilation, rms, lb);
     } else {
-        row1_fused_impl<W_BF16, false>(
+        fused_body<W_BF16, false, ROWS>(
             x, w, slots, positions, st, out, st, 0.0f, 1.0f, rows, seqs, wid, taps, dilation, 0u, lb);
     }
 }
 
-#define CF_TRI_ENTRY(NAME, W_BF16)                                                                 \
+#define CF_TRI_ENTRY(NAME, W_BF16, ROWS)                                                           \
 extern "C" __global__ __launch_bounds__(32, 8) void NAME(                                          \
     const u32* __restrict__ slots, const u32* __restrict__ positions,                              \
     const float* __restrict__ x0, const u8* __restrict__ w0, float* st0,                           \
@@ -217,13 +332,15 @@ extern "C" __global__ __launch_bounds__(32, 8) void NAME(                       
     float eps0, float sc0, float eps1, float sc1, float eps2, float sc2,                           \
     u32 rows, u32 seqs, u32 taps, u32 dilation,                                                    \
     u32 w_0, u32 w_1, u32 w_2, u32 r_0, u32 r_1, u32 r_2, u32 b0, u32 b1) {                        \
-    row1_tri_impl<W_BF16>(                                                                         \
+    tri_impl<W_BF16, ROWS>(                                                                        \
         slots, positions, x0, w0, st0, x1, w1, st1, x2, w2, st2, out0, out1, out2,                 \
         eps0, sc0, eps1, sc1, eps2, sc2, rows, seqs, taps, dilation,                               \
         w_0, w_1, w_2, r_0, r_1, r_2, b0, b1);                                                     \
 }
 
-CF_TRI_ENTRY(cf_row1_tri_f32, false)
-CF_TRI_ENTRY(cf_row1_tri_bf16, true)
+CF_TRI_ENTRY(cf_row1_tri_f32, false, false)
+CF_TRI_ENTRY(cf_row1_tri_bf16, true, false)
+CF_TRI_ENTRY(cf_rows_tri_f32, false, true)
+CF_TRI_ENTRY(cf_rows_tri_bf16, true, true)
 
 #endif

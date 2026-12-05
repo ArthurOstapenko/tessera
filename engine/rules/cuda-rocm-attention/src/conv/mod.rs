@@ -1,10 +1,10 @@
-//! Single-row fused CUDA conv with SiLU and per-head RMS.
+//! Fused CUDA decode conv with SiLU and per-head RMS.
 
 use tessera_device::{Backend, cuda_rule, f32_only, needs};
 use tessera_graph::{Act, Op, Order, Stage, View};
 use tessera_lower::form::{Load as Stored, plain};
 use tessera_lower::{
-    Arg, Draft, Extent, GUESS, Keeping, Kernel, KernelRef, Launch, Load, Needs, Read, Shape,
+    Arg, Draft, Extent, GUESS, Keeping, Kernel, KernelRef, Launch, Load, Needs, Ops, Read, Shape,
     Source, Step, T, Term, Tree, load_key,
 };
 
@@ -12,21 +12,77 @@ const KERNEL: &str = include_str!("conv_fused.cu");
 const MAX_HIST: usize = 16;
 const WARP_THREADS: usize = 32;
 const CHANNELS_PER_CTA: usize = WARP_THREADS * 4;
+/// GB10: from here a tiled span conv beats the walk.
+const WALK_ROWS: usize = 65;
+/// Rows pass to the kernel as a `u32`.
+const WALK_MOST: u64 = u32::MAX as u64;
+
+tessera_lower::knob_table! {
+    kernel "conv_silu_rms_cuda" as WalkTune;
+    walk_rows = WALK_ROWS, knob 2..=WALK_MOST;
+}
 
 tessera_device::device_module!(
     conv_fused_source,
     conv_fused_with = Cuda("conv_fused.kernel", KERNEL)
 );
 
-fn pick_entry(commit: bool, bf16: bool, rms: bool) -> &'static str {
-    if commit {
-        return "cf_row1_commit";
+fn pick_entry(multi: bool, commit: bool, bf16: bool, rms: bool) -> &'static str {
+    match (multi, commit, rms, bf16) {
+        (false, true, _, _) => "cf_row1_commit",
+        (false, false, false, false) => "cf_row1_silu_f32",
+        (false, false, false, true) => "cf_row1_silu_bf16",
+        (false, false, true, false) => "cf_row1_rms_f32",
+        (false, false, true, true) => "cf_row1_rms_bf16",
+        (true, true, _, _) => "cf_rows_commit",
+        (true, false, false, false) => "cf_rows_silu_f32",
+        (true, false, false, true) => "cf_rows_silu_bf16",
+        (true, false, true, false) => "cf_rows_rms_f32",
+        (true, false, true, true) => "cf_rows_rms_bf16",
     }
-    match (rms, bf16) {
-        (false, false) => "cf_row1_silu_f32",
-        (false, true) => "cf_row1_silu_bf16",
-        (true, false) => "cf_row1_rms_f32",
-        (true, true) => "cf_row1_rms_bf16",
+}
+
+/// Multi-row launches run one CTA row per slot.
+fn multi(rows: Extent) -> bool {
+    rows.most() > 1
+}
+
+/// CTA rows: one per slot when there are many rows.
+fn grid_down(rows: Extent, seqs: usize) -> usize {
+    if multi(rows) { seqs } else { 1 }
+}
+
+/// Each slot's CTA walks its rows. Idle slots only scan.
+fn walk_load(blocks: usize, rows: Extent, seqs: usize, reads: Vec<f64>, written: f64) -> Load {
+    let most = rows.most().max(1);
+    let (trip, flight) = if multi(rows) {
+        // Row math splits over slots. Every CTA scans each row.
+        let share = 1.0 / seqs.max(1) as f64;
+        let scan = most.div_ceil(WARP_THREADS) as f64 * 4.0 / most as f64;
+        let trip = Ops {
+            float: 48.0 * share,
+            int: 16.0 * share + scan,
+            special: 8.0 * share,
+            // One slot may hold every row, each awaiting a load.
+            loads: 1.0,
+            stores: share,
+            fresh: 1.0,
+            width: 16.0,
+            ..Ops::default()
+        };
+        (trip, 16.0)
+    } else {
+        (Ops::default(), 1024.0)
+    };
+    Load {
+        threads: blocks * grid_down(rows, seqs) * WARP_THREADS,
+        group: WARP_THREADS,
+        trips: most as f64,
+        trip,
+        reads,
+        written,
+        flight,
+        group_bytes: 0.0,
     }
 }
 
@@ -41,7 +97,7 @@ fn pick_entry(commit: bool, bf16: bool, rms: bool) -> &'static str {
         self.dilation,
         self.rms_dim,
     ],
-    work = self.width * self.taps,
+    work = self.rows.most() * self.width * self.taps,
     guess = GUESS * 0.2,
     order = Order::PerConfig,
     needs = fused_needs(self),
@@ -62,7 +118,7 @@ fn pick_entry(commit: bool, bf16: bool, rms: bool) -> &'static str {
     )),
     commit = fused_commit,
 )]
-struct Row1ConvFused {
+struct ConvFused {
     seqs: usize,
     rows: Extent,
     width: usize,
@@ -75,8 +131,9 @@ struct Row1ConvFused {
     w_form: &'static dyn Stored,
 }
 
-fn fused_source(k: &Row1ConvFused) -> Source {
+fn fused_source(k: &ConvFused) -> Source {
     let entry = pick_entry(
+        multi(k.rows),
         k.keeping == Keeping::Commits,
         k.w_form.name() == "bf16",
         k.rms_dim > 0,
@@ -84,43 +141,41 @@ fn fused_source(k: &Row1ConvFused) -> Source {
     conv_fused_with(entry, [])
 }
 
-fn fused_needs(_: &Row1ConvFused) -> Needs {
+fn fused_needs(_: &ConvFused) -> Needs {
     needs(Backend::Cuda, 0, WARP_THREADS)
 }
 
-fn fused_accepts(k: &Row1ConvFused, input: usize, form: &dyn Stored) -> bool {
+fn fused_accepts(k: &ConvFused, input: usize, form: &dyn Stored) -> bool {
     k.w_form.taken(input, 1, form)
 }
 
-fn fused_commit(k: &Row1ConvFused) -> Option<KernelRef> {
-    k.keeping.twin(|keeping| Row1ConvFused { keeping, ..*k })
+fn fused_commit(k: &ConvFused) -> Option<KernelRef> {
+    k.keeping.twin(|keeping| ConvFused { keeping, ..*k })
 }
 
-fn fused_load(k: &Row1ConvFused, _: usize) -> Option<Load> {
+fn fused_load(k: &ConvFused, _: usize) -> Option<Load> {
     let c_blocks = k.width.div_ceil(CHANNELS_PER_CTA);
     let hist = (k.taps - 1) * k.dilation;
-    let row_bytes = (4 * k.width) as f64;
-    let state_bytes = (4 * hist * k.width) as f64;
+    let row_bytes = (4 * k.rows.most() * k.width) as f64;
+    let state_bytes = (4 * hist * k.width * k.rows.most().min(k.seqs)) as f64;
     let w_bytes = k.w_form.bytes(k.width * k.taps) as f64;
-    Some(Load {
-        threads: c_blocks * WARP_THREADS,
-        group: WARP_THREADS,
-        trips: 1.0,
-        reads: vec![row_bytes + state_bytes, w_bytes],
-        written: row_bytes + state_bytes,
-        flight: 1024.0,
-        group_bytes: 0.0,
-        ..Load::default()
-    })
+    let reads = vec![row_bytes + state_bytes, w_bytes];
+    Some(walk_load(
+        c_blocks,
+        k.rows,
+        k.seqs,
+        reads,
+        row_bytes + state_bytes,
+    ))
 }
 
-fn fused_launches(k: &Row1ConvFused, step: &Step) -> Vec<Launch> {
+fn fused_launches(k: &ConvFused, step: &Step) -> Vec<Launch> {
     let rows = k.keeping.rows(k.rows);
     let state = step.read(step.reads.len() - 1);
     let across = k.width.div_ceil(CHANNELS_PER_CTA);
     let shape = Shape::Grid {
         across,
-        down: 1,
+        down: grid_down(k.rows, k.seqs),
         threads: WARP_THREADS,
     };
     if k.keeping == Keeping::Commits {
@@ -256,7 +311,7 @@ fn match_site(tree: &Tree, at: T) -> Option<FusedSite> {
         self.taps,
         self.dilation,
     ],
-    work = (self.widths[0] + self.widths[1] + self.widths[2]) * self.taps,
+    work = self.rows.most() * (self.widths[0] + self.widths[1] + self.widths[2]) * self.taps,
     guess = GUESS * 0.18,
     order = Order::PerConfig,
     needs = needs(Backend::Cuda, 0, WARP_THREADS),
@@ -276,7 +331,7 @@ fn match_site(tree: &Tree, at: T) -> Option<FusedSite> {
         self.w_form.name(),
     )),
 )]
-struct Row1ConvTri {
+struct ConvTri {
     seqs: usize,
     rows: Extent,
     widths: [usize; 3],
@@ -288,16 +343,17 @@ struct Row1ConvTri {
     w_form: &'static dyn Stored,
 }
 
-fn tri_source(k: &Row1ConvTri) -> Source {
-    let entry = if k.w_form.name() == "bf16" {
-        "cf_row1_tri_bf16"
-    } else {
-        "cf_row1_tri_f32"
+fn tri_source(k: &ConvTri) -> Source {
+    let entry = match (multi(k.rows), k.w_form.name() == "bf16") {
+        (false, false) => "cf_row1_tri_f32",
+        (false, true) => "cf_row1_tri_bf16",
+        (true, false) => "cf_rows_tri_f32",
+        (true, true) => "cf_rows_tri_bf16",
     };
     conv_fused_with(entry, [])
 }
 
-fn tri_accepts(k: &Row1ConvTri, input: usize, form: &dyn Stored) -> bool {
+fn tri_accepts(k: &ConvTri, input: usize, form: &dyn Stored) -> bool {
     match input {
         0 | 1 => !form.narrow(),
         3 | 6 | 9 => form.name() == k.w_form.name(),
@@ -306,30 +362,28 @@ fn tri_accepts(k: &Row1ConvTri, input: usize, form: &dyn Stored) -> bool {
     }
 }
 
-fn tri_emits_at(_: &Row1ConvTri, output: usize, form: &dyn Stored) -> bool {
+fn tri_emits_at(_: &ConvTri, output: usize, form: &dyn Stored) -> bool {
     output >= 3 || form.name() == "f32"
 }
 
-fn tri_load(k: &Row1ConvTri, _: usize) -> Option<Load> {
+fn tri_load(k: &ConvTri, _: usize) -> Option<Load> {
     let blocks: usize = k.widths.iter().map(|w| w.div_ceil(CHANNELS_PER_CTA)).sum();
     let total_w: usize = k.widths.iter().sum();
     let hist = (k.taps - 1) * k.dilation;
-    let row_bytes = (4 * total_w) as f64;
-    let state_bytes = (4 * hist * total_w) as f64;
+    let row_bytes = (4 * k.rows.most() * total_w) as f64;
+    let state_bytes = (4 * hist * total_w * k.rows.most().min(k.seqs)) as f64;
     let w_bytes = k.w_form.bytes(total_w * k.taps) as f64;
-    Some(Load {
-        threads: blocks * WARP_THREADS,
-        group: WARP_THREADS,
-        trips: 1.0,
-        reads: vec![row_bytes + state_bytes, w_bytes],
-        written: row_bytes + state_bytes,
-        flight: 1024.0,
-        group_bytes: 0.0,
-        ..Load::default()
-    })
+    let reads = vec![row_bytes + state_bytes, w_bytes];
+    Some(walk_load(
+        blocks,
+        k.rows,
+        k.seqs,
+        reads,
+        row_bytes + state_bytes,
+    ))
 }
 
-fn tri_launches(k: &Row1ConvTri, step: &Step) -> Vec<Launch> {
+fn tri_launches(k: &ConvTri, step: &Step) -> Vec<Launch> {
     let b0 = k.widths[0].div_ceil(CHANNELS_PER_CTA);
     let b1 = k.widths[1].div_ceil(CHANNELS_PER_CTA);
     let b2 = k.widths[2].div_ceil(CHANNELS_PER_CTA);
@@ -371,7 +425,7 @@ fn tri_launches(k: &Row1ConvTri, step: &Step) -> Vec<Launch> {
         args,
         shape: Shape::Grid {
             across: b0 + b1 + b2,
-            down: 1,
+            down: grid_down(k.rows, k.seqs),
             threads: WARP_THREADS,
         },
     }]
@@ -409,7 +463,7 @@ fn match_info(tree: &Tree, at: T) -> Option<ConvInfo> {
         return None;
     }
     let rows = tree.node(x).extents[0];
-    if rows.most() != 1 {
+    if rows.most() == 0 {
         return None;
     }
     let width = conv.shape[1];
@@ -430,6 +484,11 @@ fn match_info(tree: &Tree, at: T) -> Option<ConvInfo> {
     if hist == 0 || hist > MAX_HIST || taps > MAX_HIST {
         return None;
     }
+    // The multi-row body has four taps and no dilation.
+    let walk_rows = WalkTune::of(&tree.knobs).walk_rows();
+    if multi(rows) && (taps != 4 || dilation != 1 || rows.most() >= walk_rows) {
+        return None;
+    }
     let seqs = *tree.fixed_kept(state_idx)?.first()?;
     let c_blocks = width.div_ceil(CHANNELS_PER_CTA);
     u32::try_from(seqs).ok()?;
@@ -438,7 +497,9 @@ fn match_info(tree: &Tree, at: T) -> Option<ConvInfo> {
     u32::try_from(dilation).ok()?;
     u32::try_from(site.rms_dim).ok()?;
     u32::try_from(c_blocks.checked_mul(CHANNELS_PER_CTA)?).ok()?;
+    u32::try_from(rows.most()).ok()?;
     seqs.checked_mul(hist)?.checked_mul(width)?;
+    rows.most().checked_mul(width)?;
     Some(ConvInfo {
         out: at,
         x,
@@ -528,7 +589,7 @@ fn find_tri(tree: &Tree, first: &ConvInfo) -> Option<Draft> {
         return None;
     }
     let [s1, s2] = [sibs.remove(0), sibs.remove(0)];
-    let kernel = Row1ConvTri {
+    let kernel = ConvTri {
         seqs: first.seqs,
         rows: first.rows,
         widths: [first.width, s1.width, s2.width],
@@ -552,10 +613,11 @@ fn find_tri(tree: &Tree, first: &ConvInfo) -> Option<Draft> {
         Read::Node(s2.w),
         Read::Kept(s2.state_idx),
     ];
+    let rows = first.rows.most();
     Some(
-        Draft::new(kernel, reads, first.width)
-            .also(s1.out, s1.width)
-            .also(s2.out, s2.width),
+        Draft::new(kernel, reads, rows * first.width)
+            .also(s1.out, rows * s1.width)
+            .also(s2.out, rows * s2.width),
     )
 }
 
@@ -564,7 +626,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if let Some(tri) = find_tri(tree, &info) {
         return Some(vec![tri]);
     }
-    let kernel = Row1ConvFused {
+    let kernel = ConvFused {
         seqs: info.seqs,
         rows: info.rows,
         width: info.width,
@@ -583,7 +645,11 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         Read::Node(info.positions),
         Read::Kept(info.state_idx),
     ];
-    Some(vec![Draft::new(kernel, reads, info.width)])
+    Some(vec![Draft::new(
+        kernel,
+        reads,
+        info.rows.most() * info.width,
+    )])
 }
 
 cuda_rule!("conv_silu_rms_cuda", propose);
