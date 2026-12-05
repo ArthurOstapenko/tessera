@@ -299,7 +299,6 @@ static __device__ __forceinline__ void dec_fc1_arrive(
     float gate_cap, u32 c, u32 slot, u32 raw, u32 row0, u32 nr, u32* sm_btab, u32& sm_last) {
     u32 tid = threadIdx.x;
     u32 chunks = ffn >> 7u;
-    __threadfence();
     prim::block_sync();
     if (tid == 0u) {
         u32 cidx = slot * chunks + c;
