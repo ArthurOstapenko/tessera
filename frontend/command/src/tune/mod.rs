@@ -26,6 +26,8 @@ pub(crate) struct Args {
     pub guest: Option<PathBuf>,
     pub url: Option<String>,
     pub profile_only: bool,
+    pub target: String,
+    pub scope_rows: bool,
     pub prompt_tokens: usize,
     pub tokens: usize,
     pub streams: usize,
@@ -45,6 +47,8 @@ impl Default for Args {
             guest: None,
             url: None,
             profile_only: false,
+            target: "decode".into(),
+            scope_rows: false,
             prompt_tokens: 128,
             tokens: 32,
             streams: 1,
@@ -78,6 +82,16 @@ pub(crate) fn parse(rest: &[String]) -> Result<Args, Stop> {
             "--guest" => out.guest = Some(PathBuf::from(next_val(&mut it, arg)?)),
             "--url" => out.url = Some(next_val(&mut it, arg)?.clone()),
             "--profile-only" => out.profile_only = true,
+            "--target" => {
+                let raw = next_val(&mut it, arg)?;
+                if !matches!(raw.as_str(), "decode" | "prefill") {
+                    return Err(Stop::Failed(format!(
+                        "invalid --target {raw:?}: want decode or prefill"
+                    )));
+                }
+                out.target = raw.clone();
+            }
+            "--scope-rows" => out.scope_rows = true,
             "--prompt-tokens" => out.prompt_tokens = parse_usize(next_val(&mut it, arg)?, arg)?,
             "--tokens" => out.tokens = parse_usize(next_val(&mut it, arg)?, arg)?,
             "--streams" => out.streams = parse_usize(next_val(&mut it, arg)?, arg)?,
@@ -193,6 +207,8 @@ pub(crate) fn enable_tune(
 pub(crate) fn script_config(args: &Args) -> Value {
     json!({
         "profile_only": args.profile_only,
+        "target": args.target,
+        "scope_rows": args.scope_rows,
         "prompt_tokens": args.prompt_tokens,
         "tokens": args.tokens,
         "streams": args.streams,

@@ -63,7 +63,7 @@ const USAGE: &str = "usage: tesserax [--recipe <dir | git+<url>#<commit> | kindl
                  compact Linux host memory or inspect it without making changes
   check-kernels [--arch <sm_XX>] [--max-spills <bytes>] [--file <path>] [--json]
                  compile planned or standalone CUDA kernels offline with NVRTC and ptxas
-  tune [--script <file>] [--guest <file.wasm>] [--url <url>] [--profile-only] [--prompt-tokens <n>] [--tokens <n>] [--streams <n>] [--knobs <list>] [--max-trials <n>] [--no-abba] [--output <file>] [--json] [--arg <k=v>]
+  tune [--script <file>] [--guest <file.wasm>] [--url <url>] [--profile-only] [--target <decode|prefill>] [--scope-rows] [--prompt-tokens <n>] [--tokens <n>] [--streams <n>] [--knobs <list>] [--max-trials <n>] [--no-abba] [--output <file>] [--json] [--arg <k=v>]
                  profile kernels and sweep runtime tuning knobs via a script
   teleport [--from <dir>] [--root <dir>] [--host <user@host | local>] <user@host | local | command>...
                  copy this build to other machines, or run a command on --host

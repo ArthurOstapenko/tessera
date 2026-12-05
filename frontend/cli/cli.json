@@ -425,6 +425,14 @@
           "takes": false
         },
         {
+          "flag": "--target",
+          "takes": true
+        },
+        {
+          "flag": "--scope-rows",
+          "takes": false
+        },
+        {
           "flag": "--prompt-tokens",
           "takes": true
         },

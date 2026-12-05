@@ -23,7 +23,12 @@ impl Mock {
             .borrow()
             .iter()
             .rev()
-            .find_map(|p| (p[0] == "k:w").then(|| p[1].as_u64()).flatten())
+            .find_map(|p| {
+                p[0].as_str()
+                    .is_some_and(|s| s.starts_with("k:w"))
+                    .then(|| p[1].as_u64())
+                    .flatten()
+            })
             .unwrap_or(2)
     }
 }
@@ -32,7 +37,10 @@ impl Backend for Mock {
     fn schema(&self) -> Result<Value, String> {
         Ok(json!({
             "model": "toy", "device": "mock-gpu", "slots": 1, "prefill_rows": 128,
-            "knobs": [{ "kernel": "k", "name": "w", "least": 1, "most": 4, "default": 2 }],
+            "knobs": [
+                { "kernel": "k", "name": "w", "least": 1, "most": 5, "default": 2 },
+                { "kernel": "metal", "name": "x", "least": 1, "most": 2, "default": 1 },
+            ],
         }))
     }
 
@@ -46,12 +54,19 @@ impl Backend for Mock {
     fn explain(&self, ask: &Value) -> Result<Value, String> {
         let v = ask["recipe"]["shape"]
             .as_array()
-            .and_then(|a| a.iter().rev().find(|p| p[0] == "k:w"))
+            .and_then(|a| {
+                a.iter()
+                    .rev()
+                    .find(|p| p[0].as_str().is_some_and(|s| s.starts_with("k:w")))
+            })
             .and_then(|p| p[1].as_u64())
             .unwrap_or(self.val());
         Ok(json!({
             "decode": [{ "fallbacks": false, "kernels": [{"rule": "r", "kernel": "k", "count": 1}],
-                "values": [{ "kernel": "k", "name": "w", "rule": "r", "value": v, "from": "default" }] }],
+                "values": [
+                    { "kernel": "k", "name": "w", "rule": "r", "value": v, "from": "default", "chosen": true },
+                    { "kernel": "metal", "name": "x", "rule": "m", "value": 1, "from": "default", "chosen": false },
+                ] }],
             "prefill": { "fallbacks": false, "kernels": [], "values": [] },
         }))
     }
@@ -68,17 +83,24 @@ impl Backend for Mock {
 
     fn measure(&self, ask: &Value) -> Result<Value, String> {
         let tokens = ask["tokens"].as_u64().unwrap_or(32);
-        let (tps, local) = match self.val() {
-            1 => (90.0, 0),
-            3 => (125.0, 0),
-            4 => (140.0, 64),
-            _ => (100.0, 0),
+        let (tps, local, ids) = match self.val() {
+            1 => (90.0, 0, [1, 2]),
+            3 => (125.0, 0, [1, 2]),
+            4 => (140.0, 64, [1, 2]),
+            5 => (150.0, 0, [9, 9]),
+            _ => (100.0, 0, [1, 2]),
         };
         let dec = (tokens - 1) as f64 / tps;
         Ok(json!({
             "launches": 10, "prompt_tokens": 128, "tokens": tokens, "seconds": 0.05 + dec,
-            "spent": { "k 1x64 [r]": { "seconds": dec, "count": 10, "attrs": { "regs": 64, "local": local, "shared": 0, "ctas": 4 } } },
-            "ranks": [], "streams": [{ "prompt_tokens": 128, "tokens": tokens, "cached": 0, "first": 0.05, "last": 0.05 + dec, "seconds": 0.05 + dec }],
+            "spent": {
+                "engine: launch": { "seconds": 1.0, "count": 10, "attrs": null },
+                "plan: dec": { "seconds": 0.5, "count": 10, "attrs": null },
+                "k 1x64 [l0]": { "seconds": dec * 0.5, "count": 5, "attrs": { "regs": 64, "local": local, "shared": 0, "ctas": 4 } },
+                "k 1x64 [l1]": { "seconds": dec * 0.5, "count": 5, "attrs": { "regs": 64, "local": local, "shared": 0, "ctas": 4 } },
+                "other 1x64 [r]": { "seconds": 0.001, "count": 1, "attrs": { "regs": 32, "local": 8, "shared": 0, "ctas": 4 } },
+            },
+            "ranks": [], "streams": [{ "prompt_tokens": 128, "tokens": tokens, "cached": 0, "first": 0.05, "last": 0.05 + dec, "seconds": 0.05 + dec, "token_ids": ids }],
         }))
     }
 }
@@ -87,6 +109,9 @@ impl Backend for Mock {
 fn parse_and_toml() {
     let raw: Vec<String> = [
         "--profile-only",
+        "--target",
+        "prefill",
+        "--scope-rows",
         "--knobs",
         "k:w,m",
         "--no-abba",
@@ -97,8 +122,9 @@ fn parse_and_toml() {
     .map(String::from)
     .collect();
     let parsed = parse(&raw).unwrap();
-    assert!(parsed.profile_only && !parsed.abba && parsed.knobs == ["k:w", "m"]);
-    assert_eq!(parsed.extra["n"], json!(4));
+    assert!(parsed.profile_only && parsed.scope_rows && parsed.target == "prefill");
+    assert!(!parsed.abba && parsed.knobs == ["k:w", "m"] && parsed.extra["n"] == json!(4));
+    assert!(parse(&["--target".into(), "bogus".into()]).is_err());
     let shape = vec![json!(["k:w", 3]), json!(["q:b,rows=1..1", 2])];
     let toml = format_toml(&shape).unwrap();
     assert_eq!(
@@ -132,7 +158,11 @@ fn driver_tunes_knobs() {
     .unwrap();
     assert_eq!(prof["mode"], "profile");
     assert_eq!(*mock.applies.borrow(), 0);
+    assert_eq!(prof["top_kernels"][0]["name"], "k");
+    assert_eq!(prof["top_kernels"][0]["sites"], 2);
+    assert_eq!(prof["knobs"].as_array().unwrap().len(), 1);
     let tune_cfg = script_config(&Args {
+        scope_rows: true,
         json: true,
         ..Args::default()
     });
@@ -146,13 +176,9 @@ fn driver_tunes_knobs() {
         sink,
     )
     .unwrap();
-    assert_eq!(tuned["shape"], json!([["k:w", 3]]));
+    assert_eq!(tuned["shape"], json!([["k:w,rows=1..1", 3]]));
     assert_eq!(mock.val(), 3);
-    assert!(
-        tuned["trials"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|t| t["status"] == "spill")
-    );
+    let trials = tuned["trials"].as_array().unwrap();
+    assert!(trials.iter().any(|t| t["status"] == "spill"));
+    assert!(trials.iter().any(|t| t["status"] == "parity"));
 }
