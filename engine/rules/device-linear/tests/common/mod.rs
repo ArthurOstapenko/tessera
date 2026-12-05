@@ -90,3 +90,18 @@ pub fn cuda_plat(arch: &str, units: usize, bw: f64, dyn_bytes: usize) -> Platfor
     }
     p
 }
+
+/// Returns `(entry, preamble)` for a fixed CUDA kernel step.
+#[allow(dead_code)]
+pub fn fixed_meta(step: &tessera_lower::Step) -> (&str, &str) {
+    let tessera_lower::Source::Fixed { entry, text, .. } = step.kernel.source() else {
+        panic!("expected fixed source");
+    };
+    let pre = text
+        .0
+        .iter()
+        .find(|s| s.contains("TESSERA_CUDA"))
+        .and_then(|s| s.split("#line 1 ").next())
+        .unwrap_or("");
+    (entry, pre)
+}

@@ -1,9 +1,8 @@
 //! Grouped SYRK and deterministic expert sort kernels and CPU references.
 
 use tessera_device::{Backend, cuda_rule, needs};
-use tessera_graph::{Act, Bf16, DimName, Op, Order, Select, Stage};
+use tessera_graph::{Act, Bf16, Op, Order, Select, Stage};
 use tessera_lower::form::Load as Stored;
-use tessera_lower::module::Target;
 use tessera_lower::{
     Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term, Tree,
 };
@@ -163,13 +162,6 @@ fn bf16_needs(group_bytes: usize, group_threads: usize) -> Needs {
 fn sort_source(entry: &'static str, def: &'static str, min_blocks: Option<u32>) -> Source {
     let defs = min_blocks.map(|mb| (def, mb as usize));
     tessera_device::cuda_source_with(cuda_source(), entry, defs)
-}
-
-fn picked_target<'a>(tree: &'a Tree<'_>, fallback_rows: usize) -> Target<'a> {
-    Target {
-        rows: tree.size(DimName::Rows).unwrap_or(fallback_rows as u64),
-        chip: &tree.chip,
-    }
 }
 
 fn picked_bm(tune: Tune<'_>, rows: usize, count: usize) -> usize {
@@ -554,7 +546,7 @@ fn match_bf16_pick(tree: &Tree, mat: T, n_align: usize) -> Option<PickSite> {
     }
     let rows = tree.elements(ids);
     let x_rows = tree.elements(x) / k;
-    let tune = Tune::at(&tree.knobs, picked_target(tree, x_rows));
+    let tune = Tune::at(&tree.knobs, crate::plan_target(tree, x_rows));
     if rows < tune.min_rows()
         || rows < count.saturating_mul(tune.min_rows_per_expert())
         || x_rows == 0
@@ -582,7 +574,10 @@ fn build_drafts(
     out_form: &'static dyn Stored,
     w_up: Option<T>,
 ) -> Vec<Draft> {
-    let tune = Tune::at(&tree.knobs, picked_target(tree, site.rows / site.repeat));
+    let tune = Tune::at(
+        &tree.knobs,
+        crate::plan_target(tree, site.rows / site.repeat),
+    );
     let u = |v: Option<usize>| v.map(|x| x as u32);
     let sort_blocks = tune.sort_blocks();
     let tile_m = picked_bm(tune, site.rows, site.count);

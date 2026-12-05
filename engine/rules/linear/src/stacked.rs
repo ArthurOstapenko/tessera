@@ -290,7 +290,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     } else {
         MODE_SCALAR
     };
-    let ahead = Tune::of(&tree.knobs).ahead() as u32;
+    let ahead = Tune::at(&tree.knobs, crate::plan_target(tree, xs[1])).ahead() as u32;
     let kernel = Stacked {
         len: tree.elements(at),
         rows: xs[1],

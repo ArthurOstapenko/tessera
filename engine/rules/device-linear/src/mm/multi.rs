@@ -1,8 +1,7 @@
 //! Multi-output streaming MXFP8 matmul sharing one input activation.
 
 use super::mx8::{
-    MX8_R64_SMEM, MxIo, Mxfp8Prep, R64_KS, R64_WIDE_KS, mx_target, mx8_defs, mxfp8_pre_len,
-    r64_is_k512,
+    MX8_R64_SMEM, MxIo, Mxfp8Prep, R64_KS, R64_WIDE_KS, mx8_defs, mxfp8_pre_len, r64_is_k512,
 };
 use super::{linear_source_with, mx8_source_with};
 use crate::{io_defs, needs};
@@ -391,7 +390,7 @@ fn propose_mm_multi_for(tree: &Tree, at: T, r64_dbuf: bool) -> Option<Vec<Draft>
     if !r64_dbuf && tier != 3 {
         return None;
     }
-    let mx_tune = super::tune::Mxfp8Tune::of(&tree.knobs);
+    let mx_tune = super::tune::Mxfp8Tune::at(&tree.knobs, crate::plan_target(tree, first.m));
     let min_blocks = match tier {
         3 => mx_tune.tall_min_blocks(),
         1 | 2 => mx_tune.wide_min_blocks(),
@@ -465,7 +464,7 @@ fn draft_multi_mx8(tree: &Tree, at: T, wide: bool) -> Option<Vec<Draft>> {
         base_ks
     };
     let (ns, reads) = pack_group(Read::Draft(0), &group);
-    let mx_tune = super::mx8::Mx8Tune::at(&tree.knobs, mx_target(tree, first.m));
+    let mx_tune = super::mx8::Mx8Tune::at(&tree.knobs, crate::plan_target(tree, first.m));
     let evict = mx_tune.evict().map(|v| v as u32);
     let prep = Mxfp8Prep {
         m: first.m,

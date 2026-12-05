@@ -2,7 +2,6 @@
 
 use super::tune::{Mxfp8SkTune, Mxfp8Tune, fit_splits, sk_knobs};
 use super::*;
-use tessera_lower::module::Target;
 
 tessera_lower::knob_table! {
     kernel "fast_mm_mxfp8_mx8" as Mx8Tune;
@@ -453,16 +452,9 @@ fn draft_mx8(site: MmSite, epi: Epi, r64: bool) -> Vec<Draft> {
     drafts
 }
 
-pub(super) fn mx_target<'a>(tree: &'a Tree<'_>, rows: usize) -> Target<'a> {
-    Target {
-        rows: rows as u64,
-        chip: &tree.chip,
-    }
-}
-
 fn mx8_site(tree: &Tree, mat: T) -> Option<MmSite> {
     let mut site = mm_site_mx8(tree, mat)?;
-    let target = mx_target(tree, site.m);
+    let target = crate::plan_target(tree, site.m);
     let mx_tune = Mx8Tune::at(&tree.knobs, target);
     let sk_tune = Mx8SkTune::at(&tree.knobs, target);
     if site.form.name() != "mxfp8" || site.m < mx_tune.min_rows() {
@@ -502,7 +494,7 @@ fn mx8_wide_site(tree: &Tree, mat: T) -> Option<MmSite> {
     if !site.x_mx8 && tree.compute_at(mat) != Compute::Bf16 {
         return None;
     }
-    let target = mx_target(tree, site.m);
+    let target = crate::plan_target(tree, site.m);
     let sk_tune = Mx8SkTune::at(&tree.knobs, target);
     if fit_splits(sk_tune.splits(), site.k / 256).is_some()
         || fit_splits(Mxfp8SkTune::at(&tree.knobs, target).splits(), site.k / 256).is_some()
@@ -537,7 +529,7 @@ fn mx8_r64_site(tree: &Tree, mat: T) -> Option<MmSite> {
     let chunks = site.k / 256;
     let base = site.n.div_ceil(64) * site.m.div_ceil(64);
     site.ks = R64_KS.ks(chunks, base);
-    let target = mx_target(tree, site.m);
+    let target = crate::plan_target(tree, site.m);
     let mx_tune = Mx8Tune::at(&tree.knobs, target);
     site.min_blocks = None;
     site.prep_min_blocks = mx_tune.prep_min_blocks().map(|v| v as u32);
@@ -647,7 +639,7 @@ pub(super) fn mxfp8_small_load(
 
 fn mxfp8_wide_site(tree: &Tree, mat: T) -> Option<MmSite> {
     let mut site = mm_site(tree, mat)?;
-    let target = super::mm_target(tree, site.m);
+    let target = crate::plan_target(tree, site.m);
     let mx_tune = Mxfp8Tune::at(&tree.knobs, target);
     let tall_rows = mx_tune.tall_rows();
     if site.form.name() != "mxfp8"

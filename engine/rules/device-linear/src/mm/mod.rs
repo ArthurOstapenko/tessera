@@ -21,9 +21,8 @@ use mx8::{MxIo, Mxfp8Reduce};
 pub(crate) use mx8::{propose_mm_mxfp8_wide, propose_r64_mx8};
 use reduce::FastMmReduce;
 pub use reduce::mm_draft;
-use tessera_graph::{DimName, Order};
+use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
-use tessera_lower::module::Target;
 use tessera_lower::{Arg, Compute, Draft, Kernel, Launch, Load, Needs, Read, Shape, Step, T, Tree};
 
 const LINEAR: &str = include_str!("linear.cu");
@@ -488,7 +487,7 @@ impl MmDims for MmSite {
 
 impl MmSite {
     pub(super) fn rebind(&mut self, tree: &Tree, kind: MmKind, ks: usize) {
-        let target = mm_target(tree, self.m);
+        let target = crate::plan_target(tree, self.m);
         (self.kind, self.ks) = (kind, ks);
         self.min_blocks = kind.min_blocks(&tree.knobs, target);
         self.reduce_min_blocks = kind.reduce_min_blocks(&tree.knobs, target);
@@ -564,13 +563,6 @@ impl MmSite {
     }
 }
 
-pub(super) fn mm_target<'a>(tree: &'a Tree<'_>, rows: usize) -> Target<'a> {
-    Target {
-        rows: tree.size(DimName::Rows).unwrap_or(rows as u64),
-        chip: &tree.chip,
-    }
-}
-
 /// Validates a multi-row 2D matmul site or explains its rejection.
 fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, String>> {
     let MatmulBase {
@@ -587,7 +579,7 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
         Err(e) => return Some(Err(e)),
     };
     let mut rms_eps = None;
-    let target = mm_target(tree, m);
+    let target = crate::plan_target(tree, m);
     let bf16_tune = Bf16Tune::at(&tree.knobs, target);
     let split_groups = bf16_tune.split_groups();
     let (kind, ks) = match form.name() {
@@ -765,7 +757,7 @@ pub(crate) fn propose_mm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         (site.form.name() == "bf16").then_some(())?;
         let steps = site.k.div_ceil(32);
         let ks = fit_splits(
-            Bf16SkTune::at(&tree.knobs, mm_target(tree, site.m)).splits(),
+            Bf16SkTune::at(&tree.knobs, crate::plan_target(tree, site.m)).splits(),
             steps,
         )
         .unwrap_or_else(|| r64_ks(site.m, site.n, steps));

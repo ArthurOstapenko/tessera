@@ -314,11 +314,13 @@ pub(crate) fn fits(tree: &Tree, m: &Matmul) -> bool {
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let tune = Tune::of(&tree.knobs);
+    let (product, reads) = Product::find_if(tree, at, |m| fits(tree, m))?;
+    let tune = Tune::at(&tree.knobs, crate::plan_target(tree, product.m));
     let max_rows = tune.max_rows();
     let splits = tune.split().map_or(untiled(tree), |v| v != 0);
-    let keep = |m: &Matmul| fits(tree, m) && (splits || m.m <= max_rows);
-    let (product, reads) = Product::find_if(tree, at, keep)?;
+    if !splits && product.m > max_rows {
+        return None;
+    }
     let gap = product.form.pairs() as u32;
     let default_ahead = match (gap, product.form.heavy()) {
         (0, true) => 1,

@@ -12,6 +12,7 @@ pub(crate) use epi::{io_defs, trip};
 pub use gemv::rocm_gemv_source;
 pub use mm::mm_draft;
 pub(crate) use tessera_device::{Backend, cuda_rule, f32_only, needs, rocm_rule};
+pub(crate) use tessera_linear::plan_target;
 
 /// Files that kernels here and in ROCm crates include.
 pub const LOCAL: &[(&str, &str)] = &[("common.cuh", include_str!("common.cuh"))];

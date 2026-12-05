@@ -7,7 +7,6 @@ use tessera_codegen::prelude::*;
 use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::kernels::finish;
-use tessera_lower::sites::Matmul;
 use tessera_lower::{Backend, Draft, Kernel, Launch, Load, Needs, Shape, Step, T, Tree};
 
 /// Rows a thread sums: each row keeps one sum.
@@ -176,16 +175,21 @@ fn thin_launches(k: &Thin, step: &Step) -> Vec<Launch> {
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let tune = Tune::of(&tree.knobs);
-    let max_rows = tune.max_rows();
-    let knob = tune.split();
-    let keep = |m: &Matmul| {
+    let mut fallback = false;
+    let (product, reads) = Product::find_if(tree, at, |m| {
+        if m.picked.is_some() {
+            return false;
+        }
         // `lanes` splits rows faster where it fits.
-        let fallback = untiled(tree) && !lanes::fits(tree, m);
-        let splits = knob.map_or(fallback, |v| v != 0);
-        m.picked.is_none() && (splits || m.m <= max_rows)
-    };
-    let (product, reads) = Product::find_if(tree, at, keep)?;
+        fallback = untiled(tree) && !lanes::fits(tree, m);
+        true
+    })?;
+    let tune = Tune::at(&tree.knobs, crate::plan_target(tree, product.m));
+    let max_rows = tune.max_rows();
+    let splits = tune.split().map_or(fallback, |v| v != 0);
+    if !splits && product.m > max_rows {
+        return None;
+    }
     let len = product.outputs();
     let rows = Rows::of(product.m, max_rows, THIN_ROWS);
     if !product.indexed(rows, 1) {

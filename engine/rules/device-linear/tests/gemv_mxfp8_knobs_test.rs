@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::cuda_platform as live_cuda;
+use common::{cuda_plat, cuda_platform as live_cuda, fixed_meta};
 use tessera_device_linear as _;
 use tessera_gpukit::backend::Backend;
 use tessera_graph::DimName::Rows;
@@ -11,7 +11,7 @@ use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, Load as Stored, named};
-use tessera_lower::{Device, Limits, Pins, Plan, Platform, Shape, Source, Weight, lower};
+use tessera_lower::{Device, Pins, Plan, Platform, Shape, Weight, lower};
 use tessera_run::open;
 use tessera_run::overrides::{Overrides, Pending, entry as override_entry};
 use tessera_testkit::graphs::linear;
@@ -34,19 +34,10 @@ fn bf16_io_graph(k: u64, n: u64) -> Graph {
 }
 
 fn cuda_platform() -> Platform {
-    let limits = Limits {
-        group_bytes: 48 * 1024,
-        dynamic_group_bytes: 99 * 1024,
-        ..Limits::assumed()
-    };
-    Platform {
-        backend: "cuda".into(),
-        arch: "sm_121a".into(),
-        name: "NVIDIA GB10".into(),
-        units: 48,
-        bandwidth: 273e9,
-        ..Platform::host(limits)
-    }
+    let mut p = cuda_plat("sm_121a", 48, 273e9, 99 * 1024);
+    p.row.as_mut().unwrap().mxfp8_tile = None;
+    p.name = "NVIDIA GB10".into();
+    p
 }
 
 fn with_cuda(f: impl FnOnce(Platform, &dyn Fn(Plan, &Weight, &Tensor) -> Tensor)) {
@@ -61,45 +52,25 @@ fn with_cuda(f: impl FnOnce(Platform, &dyn Fn(Plan, &Weight, &Tensor) -> Tensor)
     f(plat, &eval);
 }
 
-fn fixed_meta(step: &tessera_lower::Step) -> (&str, &str) {
-    let Source::Fixed { entry, text, .. } = step.kernel.source() else {
-        panic!("expected fixed source");
-    };
-    let pre = text
-        .0
-        .iter()
-        .find(|s| s.contains("TESSERA_CUDA"))
-        .unwrap()
-        .split("#line 1 ")
-        .next()
-        .unwrap_or("");
-    (entry, pre)
-}
-
 #[test]
 fn mxfp8_knobs_lower() {
     let mut dev = mxfp8_dev(cuda_platform());
     let g_wide = linear(&[Dim::bounded(Rows, 64)], 2304, 3072);
     let plan_def = lower(&g_wide, 0, &[(Rows, 1)], &dev).unwrap();
     let step = &plan_def.steps[0];
-    let grid = |across, threads| {
-        Some(Shape::Grid {
-            across,
-            down: 1,
-            threads,
-        })
-    };
+    let grid = |across, threads| Some(Shape::grid((across, 1), threads));
     let (entry_def, p_def) = fixed_meta(step);
-    assert_eq!(step.kernel.name(), "fast_gemv_mxfp8");
+    assert_eq!(
+        (step.kernel.name(), entry_def),
+        ("fast_gemv_mxfp8", "tessera_gemv_mxfp8")
+    );
     assert_eq!(step.kernel.shape(), grid(3072 / 8, 256));
-    assert_eq!(entry_def, "tessera_gemv_mxfp8");
     for name in ["WARPS", "PREFETCH", "LOAD", "UNROLL"] {
         assert!(
             !p_def.contains(&format!("GEMV_MXFP8_{name}")),
             "got: {p_def}"
         );
     }
-
     for spec in [
         "warps=4",
         "narrow_max_n=1024",
@@ -111,12 +82,13 @@ fn mxfp8_knobs_lower() {
     ] {
         dev.knobs.parse(&format!("fast_gemv_mxfp8:{spec}")).unwrap();
     }
-
     let plan_wide = lower(&g_wide, 0, &[(Rows, 1)], &dev).unwrap();
     let sw = &plan_wide.steps[0];
     let (ew, pw) = fixed_meta(sw);
-    assert_eq!(sw.kernel.name(), "fast_gemv_mxfp8");
-    assert_eq!(ew, "tessera_gemv_mxfp8_w4_f32_f32");
+    assert_eq!(
+        (sw.kernel.name(), ew),
+        ("fast_gemv_mxfp8", "tessera_gemv_mxfp8_w4_f32_f32")
+    );
     assert_eq!(sw.kernel.shape(), grid(3072 / 4, 128));
     for (k, v) in [
         ("WARPS", 4),
@@ -130,13 +102,14 @@ fn mxfp8_knobs_lower() {
             "got: {pw}"
         );
     }
-
     let g_narrow = linear(&[Dim::bounded(Rows, 64)], 2304, 384);
     let plan_narrow = lower(&g_narrow, 0, &[(Rows, 1)], &dev).unwrap();
     let sn = &plan_narrow.steps[0];
     let (en, pn) = fixed_meta(sn);
-    assert_eq!(sn.kernel.name(), "fast_gemv_mxfp8");
-    assert_eq!(en, "tessera_gemv_mxfp8_w2_f32_f32");
+    assert_eq!(
+        (sn.kernel.name(), en),
+        ("fast_gemv_mxfp8", "tessera_gemv_mxfp8_w2_f32_f32")
+    );
     assert_eq!(sn.kernel.shape(), grid(384 / 2, 64));
     assert!(pn.contains("#define GEMV_MXFP8_WARPS 2"));
 
@@ -148,25 +121,23 @@ fn mxfp8_knobs_lower() {
     assert!(!pre8.contains("GEMV_MXFP8_WARPS"));
 
     let g_kv = linear(&[Dim::bounded(Rows, 64)], 8192, 256);
-    let p_kv = lower(&g_kv, 0, &[(Rows, 1)], &dev8).unwrap();
-    assert_eq!(p_kv.steps[0].kernel.name(), "fast_gemv_mxfp8");
-
+    assert_eq!(
+        lower(&g_kv, 0, &[(Rows, 1)], &dev8).unwrap().steps[0]
+            .kernel
+            .name(),
+        "fast_gemv_mxfp8"
+    );
     let g_pre = linear(&[Dim::bounded(Rows, 2048)], 2304, 3072);
-    let p_pre = lower(&g_pre, 0, &[(Rows, 2048)], &dev).unwrap();
     assert!(
-        p_pre
+        lower(&g_pre, 0, &[(Rows, 2048)], &dev)
+            .unwrap()
             .steps
             .iter()
             .all(|s| s.kernel.name() != "fast_gemv_mxfp8")
     );
 
-    let sm120 = Platform {
-        arch: "sm_120".into(),
-        name: "RTX PRO 6000".into(),
-        units: 188,
-        bandwidth: 1792e9,
-        ..cuda_platform()
-    };
+    let mut sm120 = cuda_plat("sm_120", 188, 1792e9, 99 * 1024);
+    sm120.row.as_mut().unwrap().mxfp8_tile = None;
     let mut bdev = Device::default().on(sm120).pinned(Pins::all(BF16_FORM));
     assert_eq!(
         fixed_meta(&lower(&g_kv, 0, &[(Rows, 1)], &bdev).unwrap().steps[0]).0,

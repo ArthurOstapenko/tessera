@@ -6,7 +6,6 @@ use tessera_codegen::prelude::*;
 use tessera_graph::Order;
 use tessera_lower::form::{BF16_FORM, Load as Stored, plain};
 use tessera_lower::kernels::finish;
-use tessera_lower::module::Target;
 use tessera_lower::sites::Near;
 use tessera_lower::{Compute, Draft, Kernel, Launch, Load, Needs, Read, Shape, Step, T, Tree};
 
@@ -868,11 +867,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         return None;
     }
     let (product, reads) = Product::find_if(tree, at, |m| m.picked.is_none())?;
-    let target = Target {
-        rows: product.m as u64,
-        chip: &tree.chip,
-    };
-    let tune = Tune::at(&tree.knobs, target);
+    let tune = Tune::at(&tree.knobs, crate::plan_target(tree, product.m));
     let band = tune.band() as u32;
     let lanes = tree.tile_lanes;
     let block_m = tune.block_m();

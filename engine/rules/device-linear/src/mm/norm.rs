@@ -1,6 +1,6 @@
 //! Fused CUDA RMS norm and add emitting OCP mxfp8.
 
-use super::{mm_target, mx8_source_with};
+use super::mx8_source_with;
 use crate::{Backend, cuda_rule, needs};
 use tessera_graph::{Order, Stage};
 use tessera_linear::io::x_accepts;
@@ -190,7 +190,7 @@ fn propose_norm_mx8(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         return None;
     }
     let rows = site.len / site.width;
-    let min_blocks = NormMx8Tune::at(&tree.knobs, mm_target(tree, rows))
+    let min_blocks = NormMx8Tune::at(&tree.knobs, crate::plan_target(tree, rows))
         .min_blocks()
         .map(|v| v as u32);
     let w = site.operand.map(|(o, _)| o);

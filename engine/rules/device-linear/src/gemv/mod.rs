@@ -419,7 +419,7 @@ type GemvPick = (GemvKind, T, bool, Option<f32>);
 fn cuda_kind(tree: &Tree, mat: T, n: usize, k: usize) -> Option<Result<GemvPick, String>> {
     let node = tree.node(mat);
     let (raw_x, w) = (node.args[0], node.args[1]);
-    let bf16_tune = Bf16Tune::of(&tree.knobs);
+    let bf16_tune = Bf16Tune::at(&tree.knobs, crate::plan_target(tree, 1));
     let narrow_max_n = bf16_tune.narrow_max_n();
     let (x, rms_eps) = if tree.node(w).form.name() == "f32"
         && k.is_multiple_of(4)
@@ -546,6 +546,7 @@ fn check_gemv(
         Err(e) => return Some(Err(e)),
     };
     let bf16 = kind.is_bf16();
+    let target = crate::plan_target(tree, 1);
     let u = |v: Option<usize>| v.map(|x| x as u32);
     let (mut prefetch, mut load_hint, mut unroll) = (None, None, None);
     let (warps, custom_warps, min_blocks) = if rocm {
@@ -556,7 +557,7 @@ fn check_gemv(
         };
         (threads / 32, false, None)
     } else if kind == GemvKind::Mxfp8 {
-        let t = Mxfp8Tune::of(&tree.knobs);
+        let t = Mxfp8Tune::at(&tree.knobs, target);
         let w = if t.narrow_max_n() > 0 && n <= t.narrow_max_n() {
             t.narrow_warps()
         } else {
@@ -565,15 +566,15 @@ fn check_gemv(
         (prefetch, load_hint, unroll) = (u(t.prefetch()), u(t.load_hint()), u(t.unroll()));
         (w, w != WARPS, u(t.min_blocks()))
     } else if kind == GemvKind::Int4 {
-        let t = Int4Tune::of(&tree.knobs);
+        let t = Int4Tune::at(&tree.knobs, target);
         let w = t.warps();
         (w, w != WARPS, u(t.min_blocks()))
     } else if matches!(kind, GemvKind::F32 | GemvKind::F32Narrow) {
-        let t = F32Tune::of(&tree.knobs);
+        let t = F32Tune::at(&tree.knobs, target);
         let w = t.warps(|| if n <= 16 && k >= 4096 { 16 } else { WARPS });
         (w, w != WARPS, u(t.min_blocks()))
     } else {
-        let t = Bf16Tune::of(&tree.knobs);
+        let t = Bf16Tune::at(&tree.knobs, target);
         let (w, custom) = match t.warps() {
             Some(w) if bf16 => (w, true),
             _ => (WARPS, false),
@@ -604,8 +605,11 @@ fn check_gemv(
     let bf16_narrow = !rocm
         && kind == GemvKind::Bf16
         && n <= 512
-        && k >= Bf16Tune::of(&tree.knobs).narrow_min_k()
-        && tree.knobs.get("fast_gemv_bf16", "narrow_max_n").is_none();
+        && k >= Bf16Tune::at(&tree.knobs, target).narrow_min_k()
+        && tree
+            .knobs
+            .at("fast_gemv_bf16", "narrow_max_n", &target)
+            .is_none();
     if bf16_narrow {
         drafts.push(
             Draft::new(

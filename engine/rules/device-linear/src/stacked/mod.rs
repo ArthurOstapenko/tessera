@@ -582,10 +582,15 @@ pub(crate) fn check_stacked(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, Str
         None => (None, false, vec![x, leaf]),
     };
     let len = batches * rows * out_w;
+    let target = crate::plan_target(tree, rows);
+    let (w, l) = (
+        WideTune::at(&tree.knobs, target),
+        LanesTune::at(&tree.knobs, target),
+    );
     let tiled64_min_rows = if wide {
-        WideTune::of(&tree.knobs).tiled64_min_rows()
+        w.tiled64_min_rows()
     } else {
-        LanesTune::of(&tree.knobs).tiled64_min_rows()
+        l.tiled64_min_rows()
     };
     let mut k = FastStacked {
         len,
@@ -607,7 +612,6 @@ pub(crate) fn check_stacked(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, Str
         o_bf16,
         form,
     };
-    let (w, l) = (WideTune::of(&tree.knobs), LanesTune::of(&tree.knobs));
     k.min_blocks = match (wide, k.tiled_64(), k.lanes_tc()) {
         (true, true, _) => w.w64_min_blocks().or_else(|| w.min_blocks()),
         (true, false, _) => w.min_blocks(),

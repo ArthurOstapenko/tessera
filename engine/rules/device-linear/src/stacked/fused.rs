@@ -540,10 +540,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if !counts.into_iter().all(fits_u32) {
         return None;
     }
-    let target = Target {
-        rows: rows as u64,
-        chip: &tree.chip,
-    };
+    let target = crate::plan_target(tree, rows);
     let mma_ok = tree.compute_at(mat) == Compute::Bf16 || x_form.name() == "bf16";
     let mma_u32 =
         n.checked_add(64).is_some_and(fits_u32) && k.checked_add(64).is_some_and(fits_u32);
