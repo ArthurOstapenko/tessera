@@ -77,7 +77,11 @@ pub fn weights_with(
 /// Random activations: the f32 reference and the tensor kernels read.
 pub fn x_pair(m: usize, k: usize, x_bf16: bool, rng: &mut Noise) -> (Tensor, Tensor) {
     let vals: Vec<f32> = (0..m * k).map(|_| rng.draw() * 0.5).collect();
-    let shape = vec![m, k];
+    x_pair_of(vec![m, k], vals, x_bf16)
+}
+
+/// `vals` as the f32 reference and the tensor kernels read.
+pub fn x_pair_of(shape: Vec<usize>, vals: Vec<f32>, x_bf16: bool) -> (Tensor, Tensor) {
     if !x_bf16 {
         let t = Tensor::f32(shape, vals);
         return (t.clone(), t);

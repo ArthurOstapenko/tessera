@@ -3,18 +3,17 @@
 mod common;
 
 use tessera_cuda_linear as _;
-use tessera_kernels as _;
-use tessera_linear as _;
 
-use common::{cuda_asked, step_entry, step_text, try_cuda_runner, with_knobs};
+use common::{assert_close, cuda_asked, gpu_out, names, rand_tensor, ref_out, step_entry};
+use common::{step_text, try_cuda_runner, with_knobs};
 use tessera_gpukit::platform::Platform;
 use tessera_graph::DimName::Rows;
 use tessera_graph::{Act, DType, Dim, DimExpr, Graph, PathSeg, TensorType};
-use tessera_interp::{Tensor, run};
+use tessera_interp::Tensor;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, named};
 use tessera_lower::{Compute, Device, Pins, Settings, explain, lower};
 use tessera_run::open;
-use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
+use tessera_testkit::{Noise, max_abs_diff};
 use tessera_trace::{EntryKind, Linear, Model, Port, Role};
 
 fn cuda_platform(arch: &str, name: &str) -> Platform {
@@ -103,12 +102,6 @@ fn cuda_live() -> Option<Settings> {
         .map(|(set, _)| set)
 }
 
-fn rand_tensor(rng: &mut Noise, shape: Vec<usize>, scale: f32, form: &dyn Stored) -> Tensor {
-    let n: usize = shape.iter().product();
-    let raw: Vec<f32> = (0..n).map(|_| rng.draw() * scale).collect();
-    Tensor::f32(shape, form.roundtrip(&raw))
-}
-
 #[allow(clippy::too_many_arguments)]
 fn run_k32_parity(
     settings: &Settings,
@@ -139,19 +132,9 @@ fn run_k32_parity(
         explain(g, 0, &[(Rows, m as u64)], &dev).unwrap()
     );
     assert_eq!(plan.steps[0].rule, rule, "wrong rule for {label}");
-    let ref_out = run(g, std::slice::from_ref(w_t), 0, ins)
-        .expect("interp k32")
-        .remove(0);
-    let mut runner = open(plan, settings).expect("open k32");
-    runner.load(0, w_t.view()).expect("load w");
-    let views: Vec<_> = ins.iter().map(Tensor::view).collect();
-    let gpu_out = runner.run(&views).expect("run k32").remove(0);
-    let (r, got) = (ref_out.floats().unwrap(), gpu_out.floats().unwrap());
-    let (max_abs, cos) = (max_abs_diff(r, got), cosine_f32(r, got));
-    assert!(
-        max_abs <= tols.0 && cos >= tols.1,
-        "{label} mismatch: max_abs={max_abs:e} cos={cos:.6}"
-    );
+    let want = ref_out(g, std::slice::from_ref(w_t), ins);
+    let got = gpu_out(plan, settings, &[w_t], ins);
+    assert_close(&want, &got, tols.1, tols.0, label);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -546,7 +529,7 @@ fn bench_qwen38_mxfp8_k32() {
             .pinned(pins)
             .with_compute(Compute::Bf16);
         let plan = lower(g, 0, &[(Rows, m as u64)], &dev).unwrap();
-        let names: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+        let names = names(&plan);
         let n = plan.steps.len();
         let mut r = open(plan, &settings).unwrap();
         r.load(0, w.view()).unwrap();

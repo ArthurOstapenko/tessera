@@ -3,22 +3,17 @@
 mod common;
 
 use tessera_cuda_linear as _;
-use tessera_device_linear as _;
-use tessera_kernels as _;
-use tessera_linear as _;
 
-use common::{cuda_host, cuda_settings, step_entry, step_text, with_knobs};
+use tessera_device_linear as _;
+
+use common::{act_in, assert_close, avoids, cuda_host, cuda_runner, exact_layer0, gpu_out, names};
+use common::{rand_tensor, ref_out, step_entry, step_text, with_knobs, with_matmul_layer};
 use tessera_graph::DimName::Rows;
-use tessera_graph::{
-    Composite, DType, Dim, DimExpr, Graph, NodeId, Op, PathSeg, Region, TensorType,
-};
-use tessera_interp::{Tensor, run};
+use tessera_graph::{DType, Dim, DimExpr, Graph, PathSeg, TensorType};
+use tessera_interp::Tensor;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
-use tessera_lower::{
-    Compute, Device, Pins, Platform, Recipe, Scoped, Settings, Shape, Site, explain, lower,
-};
-use tessera_run::open;
-use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
+use tessera_lower::{Compute, Device, Pins, Platform, Settings, Shape, Site, explain, lower};
+use tessera_testkit::Noise;
 use tessera_trace::{Act, EntryKind, Linear, Model, Port, Role};
 
 #[derive(Clone, Copy)]
@@ -120,9 +115,8 @@ fn check_selection() {
             for &epi in epis {
                 let g = bf_graph(n, k, epi, dt);
                 let plan = lower(&g, 0, &[(Rows, m)], &dev).expect("lower sk");
-                let names: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
                 assert_eq!(
-                    names,
+                    names(&plan),
                     vec!["cuda_mm_bf16_n256_sk", "cuda_mm_bf16_n256_reduce"],
                     "m={m} n={n} k={k} act={} compute={compute:?}: {}",
                     act.name(),
@@ -149,9 +143,8 @@ fn check_selection() {
             dt,
         );
         let plan_big = lower(&g_big, 0, &[(Rows, 6144)], &dev).expect("lower direct");
-        let names_big: Vec<_> = plan_big.steps.iter().map(|s| s.kernel.name()).collect();
         assert_eq!(
-            names_big,
+            names(&plan_big),
             vec!["cuda_mm_bf16_n256"],
             "m=6144 act={} compute={compute:?}: {}",
             act.name(),
@@ -177,11 +170,7 @@ fn check_guards() {
     )
     .expect("sm_90 lowers");
     assert_eq!(
-        plan_sm90
-            .steps
-            .iter()
-            .map(|s| s.kernel.name())
-            .collect::<Vec<_>>(),
+        names(&plan_sm90),
         vec!["cuda_mm_bf16_n256_sk", "cuda_mm_bf16_n256_reduce"]
     );
 
@@ -203,12 +192,7 @@ fn check_guards() {
             &dev_bad,
         )
         .expect("unsupported device lowers via fallback");
-        assert!(
-            plan_bad
-                .steps
-                .iter()
-                .all(|s| !s.kernel.name().starts_with("cuda_mm_bf16_n256"))
-        );
+        assert!(avoids(&plan_bad, "cuda_mm_bf16_n256"));
     }
 
     // Compute::Exact rejects F32 activation (device-wide and scoped).
@@ -218,48 +202,15 @@ fn check_guards() {
         .pinned(pins_bf(F32_FORM, F32_FORM))
         .with_compute(Compute::Exact)
         .favoring("cuda_mm_bf16_n256");
-    let mut g_f32 = bf_graph(256, 8192, EpiMode::Plain, DType::F32);
+    let g_f32 = with_matmul_layer(bf_graph(256, 8192, EpiMode::Plain, DType::F32));
     let p_exact = lower(&g_f32, 0, &[(Rows, 2048)], &dev_exact_f32).expect("exact f32 lowers");
-    assert!(
-        p_exact
-            .steps
-            .iter()
-            .all(|s| !s.kernel.name().starts_with("cuda_mm_bf16_n256"))
-    );
-
-    let mm_idx = g_f32
-        .nodes
-        .iter()
-        .position(|n| n.op == Op::Matmul)
-        .expect("matmul");
-    g_f32.regions.push(Region {
-        kind: Composite::Layer,
-        start: NodeId(mm_idx as u32),
-        end: NodeId(mm_idx as u32 + 1),
-        inputs: g_f32.nodes[mm_idx].args.clone(),
-        outputs: vec![NodeId(mm_idx as u32)],
-    });
-    let scoped = Recipe {
-        pins: pins_bf(F32_FORM, F32_FORM),
-        compute: Compute::Bf16,
-        scoped: vec![Scoped {
-            at: "layer.0".into(),
-            compute: Some(Compute::Exact),
-            ..Scoped::default()
-        }],
-        ..Recipe::default()
-    };
+    assert!(avoids(&p_exact, "cuda_mm_bf16_n256"));
     let dev_scoped = Device::guess(&settings)
         .on(plat.clone())
-        .with(&scoped)
+        .with(&exact_layer0(pins_bf(F32_FORM, F32_FORM)))
         .favoring("cuda_mm_bf16_n256");
     let p_scoped = lower(&g_f32, 0, &[(Rows, 2048)], &dev_scoped).expect("scoped exact lowers");
-    assert!(
-        p_scoped
-            .steps
-            .iter()
-            .all(|s| !s.kernel.name().starts_with("cuda_mm_bf16_n256"))
-    );
+    assert!(avoids(&p_scoped, "cuda_mm_bf16_n256"));
 
     // Pinned BF16 intermediates must decline epilogue fusion.
     let dev_bf_mid = Device::guess(&settings)
@@ -312,60 +263,20 @@ fn run_parity_case(settings: &Settings, spec: ParitySpec) {
     assert_eq!(got_entries, want_entries, "m={m} n={n} k={k}");
 
     let mut rng = Noise(7100 + m as u64 + n as u64 + k as u64);
-    let w_raw: Vec<f32> = (0..n * k).map(|_| rng.draw() * 0.25).collect();
+    let w_t = rand_tensor(&mut rng, vec![n, k], 0.25, BF16_FORM);
     let x_raw: Vec<f32> = (0..m * k).map(|_| rng.draw() * 0.5).collect();
-    let w_t = Tensor::f32(vec![n, k], BF16_FORM.roundtrip(&w_raw));
-    let x_ref = Tensor::f32(vec![m, k], BF16_FORM.roundtrip(&x_raw));
-    let x_in = if x_bf16 {
-        Tensor::from_bytes(vec![m, k], DType::Bf16, &BF16_FORM.pack(&x_raw))
-    } else {
-        Tensor::f32(vec![m, k], x_raw)
-    };
-
-    let ref_g = bf_graph(n as u64, k as u64, epi, DType::F32);
-    let mut rt = open(plan, settings).expect("open");
-    rt.load(0, w_t.view()).expect("load w");
-    let (expected, got) = if matches!(epi, EpiMode::Add) {
+    let mut refs = vec![Tensor::f32(vec![m, k], BF16_FORM.roundtrip(&x_raw))];
+    let mut ins = vec![act_in(vec![m, k], &x_raw, x_bf16)];
+    if matches!(epi, EpiMode::Add) {
         let r_raw: Vec<f32> = (0..m * n).map(|_| rng.draw() * 0.5).collect();
-        let r_t = Tensor::f32(vec![m, n], r_raw);
-        let exp = run(&ref_g, &[w_t], 0, &[x_ref, r_t.clone()])
-            .expect("interp")
-            .remove(0)
-            .floats()
-            .expect("f32")
-            .to_vec();
-        let out = rt
-            .run(&[x_in.view(), r_t.view()])
-            .expect("run")
-            .remove(0)
-            .view()
-            .to_f32()
-            .expect("to_f32");
-        (exp, out)
-    } else {
-        let exp = run(&ref_g, &[w_t], 0, &[x_ref])
-            .expect("interp")
-            .remove(0)
-            .floats()
-            .expect("f32")
-            .to_vec();
-        let out = rt
-            .run(&[x_in.view()])
-            .expect("run")
-            .remove(0)
-            .view()
-            .to_f32()
-            .expect("to_f32");
-        (exp, out)
-    };
-
-    assert!(got.iter().all(|v| v.is_finite()), "non-finite output");
-    let cos = cosine_f32(&expected, &got);
-    let diff = max_abs_diff(&expected, &got);
-    assert!(
-        cos > 0.9999 && diff < 1e-2,
-        "{want_entries:?} m={m} n={n} k={k} bf16={x_bf16}: cos={cos:.6} diff={diff:e}"
-    );
+        refs.push(Tensor::f32(vec![m, n], r_raw));
+        ins.push(refs[1].clone());
+    }
+    let ref_g = bf_graph(n as u64, k as u64, epi, DType::F32);
+    let expected = ref_out(&ref_g, std::slice::from_ref(&w_t), &refs);
+    let got = gpu_out(plan, settings, &[&w_t], &ins);
+    let label = format!("{want_entries:?} m={m} n={n} k={k} bf16={x_bf16}");
+    assert_close(&expected, &got, 0.9999, 1e-2, &label);
 }
 
 #[test]
@@ -439,17 +350,9 @@ fn bf16_knobs() {
 
 #[test]
 fn bf16_n256_cuda_parity() {
-    let Some(settings) = cuda_settings() else {
+    let Some((settings, platform)) = cuda_runner() else {
         return;
     };
-    let probe = lower(
-        &bf_graph(32, 32, EpiMode::Plain, DType::F32),
-        0,
-        &[(Rows, 1)],
-        &Device::guess(&settings),
-    )
-    .expect("lower cuda probe");
-    let platform = open(probe, &settings).expect("open cuda probe").platform();
     let supports_n256 =
         platform.bf16_tile().is_some() && platform.limits.dynamic_group_bytes >= 73_728;
     if !supports_n256 {
