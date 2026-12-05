@@ -3,6 +3,8 @@
 use tessera_device::{Backend, cuda_rule, f32_only, needs};
 use tessera_graph::{Act, DimName, Op, Order, Select, Stage};
 use tessera_linear::io::{BLOCK, THREADS, cuda_needs, x_accepts};
+use tessera_linear::trellis_form::find_matmul;
+pub use tessera_linear::trellis_form::{is_k2_form, max_tiles, meta_len};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
 use tessera_lower::sites::Coded;
@@ -66,40 +68,6 @@ tessera_lower::knob_table! {
 fn parse_trellis(site: &Coded) -> Option<(u32, u32)> {
     let name = site.form.name();
     parse_form_half(name).or_else(|| parse_mix_half(name).map(|b| (0, b)))
-}
-
-/// Reports whether `(k2, book)` uses the generic 2-bit kernel.
-pub fn is_k2_form(k2: u32, book: u32) -> bool {
-    book == 3 || !k2.is_multiple_of(2)
-}
-
-fn find_matmul(tree: &Tree, at: T, skip: Option<T>, depth: usize) -> Option<T> {
-    if Some(at) == skip || depth == 0 {
-        return None;
-    }
-    let node = tree.node(at);
-    if node.term == Term::Op(Op::Matmul) {
-        return Some(at);
-    }
-    if tree.leaf(at) || matches!(node.term, Term::Op(Op::Select(_))) {
-        return None;
-    }
-    for &arg in &node.args {
-        if let Some(mm) = find_matmul(tree, arg, skip, depth - 1) {
-            return Some(mm);
-        }
-    }
-    None
-}
-
-/// Upper bound on grouped expert tiles for `rows` routed picks.
-pub fn max_tiles(rows: usize, count: usize, bm: usize) -> usize {
-    (rows / bm + count + 1).min(rows)
-}
-
-/// Element count of the `r2_pf_group` metadata buffer.
-pub fn meta_len(rows: usize, count: usize, bm: usize) -> usize {
-    1 + 3 * max_tiles(rows, count, bm) + rows + 2 * (count + 1)
 }
 
 fn pre_needs(bytes: usize) -> Needs {

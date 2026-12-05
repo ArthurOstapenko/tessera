@@ -11,6 +11,7 @@ mod site;
 mod stacked;
 mod thin;
 mod tiled;
+pub mod trellis_form;
 mod turned;
 
 pub use dense::{Dense, launch_args};
