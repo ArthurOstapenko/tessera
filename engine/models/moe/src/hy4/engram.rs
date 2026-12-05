@@ -123,6 +123,9 @@ pub fn parse_engram_plan(eng: &super::Engram) -> Result<EngramPlan, String> {
     let row_dim = eng.head_dim as usize;
     let stride = (row_dim + 2).next_multiple_of(128);
     let t = &eng.tables;
+    if !t.fp8_embedding {
+        return Err("engram_fp8_embedding is false, but the tables hold E4M3 rows".into());
+    }
     if t.ids.len() != eng.layers.len() || t.vocab_sizes.len() != eng.layers.len() {
         return Err(format!(
             "engram tables do not match {} layers",

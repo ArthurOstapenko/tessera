@@ -36,6 +36,8 @@ pub struct EngramTables {
     pub seed: u64,
     pub max_ngram: u64,
     pub pad_token: i32,
+    /// Lookups round each row through per-row E4M3.
+    pub fp8_embedding: bool,
 }
 
 impl Engram {
@@ -148,6 +150,7 @@ impl Config {
                 seed: k.read(&at, "engram_seed"),
                 max_ngram: max_ng,
                 pad_token: k.read(&at, "engram_pad_id"),
+                fp8_embedding: k.read_or(&at, "engram_fp8_embedding", true),
                 ids: engram_ids.clone(),
             };
             Engram {

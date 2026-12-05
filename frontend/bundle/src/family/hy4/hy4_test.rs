@@ -128,4 +128,10 @@ fn engram_keys_split() {
         .map(|t| (t.layer_id, t.total_rows))
         .collect();
     assert_eq!((rows, plan.seed, plan.pad_token), (vec![(2, 96)], 9, 3));
+    v["text_config"]["engram_fp8_embedding"] = false.into();
+    let cfg = parse_config(&v.to_string(), [1, 16]).unwrap();
+    let err = parse_engram_plan(cfg.engram.as_ref().unwrap())
+        .err()
+        .unwrap();
+    assert!(err.contains("engram_fp8_embedding"), "{err}");
 }
