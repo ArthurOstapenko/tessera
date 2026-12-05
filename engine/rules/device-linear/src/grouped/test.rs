@@ -218,6 +218,9 @@ fn picked_bf16_selection() {
             assert_eq!(entry, want_entry);
             assert_eq!(src.contains("PBF16_W_MXFP8 1"), w_form.name() == "mxfp8");
             assert_eq!(drafts[3].kernel.needs().group_bytes, want_smem);
+            let load = drafts[3].kernel.load(0).expect("gemm_load");
+            assert!(load.trip.loads > 0.0 && load.trip.width == 16.0);
+            assert_eq!(load.trip.e4m3 > 0.0, w_form.name() == "mxfp8");
         }
     }
 }

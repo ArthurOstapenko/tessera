@@ -464,6 +464,8 @@ fn gemm_load(k: &PickedBf16, _: usize) -> Option<Load> {
         (w_factor * active * k.n * w_row_bytes) as f64,
         (x_bytes * (k.rows / k.repeat) * k.k) as f64,
     ];
+    let x_loads = (k.tile_m / BM_SMALL) as f64 * if k.x_f32 { 2.0 } else { 1.0 };
+    let w_loads = if k.w_mxfp8 { 1.0 } else { 2.0 };
     let mut load = Load {
         threads: groups * THREADS,
         group: THREADS,
@@ -473,7 +475,12 @@ fn gemm_load(k: &PickedBf16, _: usize) -> Option<Load> {
         flight: 1024.0,
         ..Load::default()
     };
+    load.trip.loads = x_loads + w_loads;
+    load.trip.width = 16.0;
     load.trip.fresh = 1.0;
+    if k.w_mxfp8 {
+        load.trip.e4m3 = 16.0;
+    }
     Some(load)
 }
 
