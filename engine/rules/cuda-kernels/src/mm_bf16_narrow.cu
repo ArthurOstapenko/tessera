@@ -4,6 +4,18 @@
 
 using namespace tessera;
 
+#ifndef NM_THREADS
+#define NM_THREADS 256
+#endif
+#ifndef NM_MIN_BLOCKS
+#define NM_MIN_BLOCKS 0
+#endif
+#if NM_MIN_BLOCKS > 0
+#define NM_BOUNDS __launch_bounds__(NM_THREADS, NM_MIN_BLOCKS)
+#else
+#define NM_BOUNDS __launch_bounds__(NM_THREADS)
+#endif
+
 #if defined(TESSERA_CUDA)
 
 namespace {
@@ -184,14 +196,14 @@ static __device__ __forceinline__ void nm_row_body(
 }  // namespace
 
 #define NM_ELEM_DEF(NAME, XB, YB)                                                                 \
-    extern "C" __global__ __launch_bounds__(NM_THREADS) void NAME(                                \
+    extern "C" __global__ NM_BOUNDS void NAME(                                                    \
         const void* xp, const u16* w, const void* other, void* out, u32 m, u32 n, u32 k,          \
         u32 mode, float a, float b, u32 flags) {                                                  \
         nm_elem_body<XB, YB>(xp, w, other, out, m, n, k, mode, a, b, flags);                      \
     }
 
 #define NM_ROW_DEF(NAME, XB, YB, MN)                                                              \
-    extern "C" __global__ __launch_bounds__(NM_THREADS) void NAME(                                \
+    extern "C" __global__ NM_BOUNDS void NAME(                                                    \
         const void* xp, const u16* w, const void* other, void* out, u32 m, u32 n, u32 k,          \
         u32 mode, float a, float b, u32 flags) {                                                  \
         nm_row_body<XB, YB, MN>(xp, w, other, out, m, n, k, mode, a, b, flags);                   \
@@ -214,5 +226,6 @@ NM_ROW_DEF(cuda_mm_bf16_narrow_row16_bf16_bf16, true, true, 16u)
 
 #undef NM_ELEM_DEF
 #undef NM_ROW_DEF
+#undef NM_BOUNDS
 
 #endif

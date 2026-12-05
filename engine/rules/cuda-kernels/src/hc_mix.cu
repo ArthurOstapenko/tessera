@@ -703,8 +703,12 @@ HC_DOWN_INJ_DEF(cuda_hc_down_inject_f32, false)
 HC_UP_DEF(cuda_hc_up_mix_f32, false)
 HC_UP_DEF(cuda_hc_up_mix_bf16, true)
 
+#ifndef HCM_DEC_GROUPS
+#define HCM_DEC_GROUPS HCM_GROUPS
+#endif
+
 #define HC_UP_DEC_M1_DEF(NAME, DB)                                                                \
-    extern "C" __global__ __launch_bounds__(HCM_THREADS, HCM_GROUPS) void NAME(                   \
+    extern "C" __global__ __launch_bounds__(HCM_THREADS, HCM_DEC_GROUPS) void NAME(               \
         const void* __restrict__ down_p, const u16* __restrict__ w_up,                            \
         const void* __restrict__ hn_p, void* __restrict__ out_p, u32 m, u32 hidden, u32 k,        \
         u32 flags) {                                                                              \
@@ -714,7 +718,7 @@ HC_UP_DEF(cuda_hc_up_mix_bf16, true)
     }
 
 #define HC_UP_DEC_DEF(NAME, DB, MR)                                                               \
-    extern "C" __global__ __launch_bounds__(HCM_THREADS, HCM_GROUPS) void NAME(                   \
+    extern "C" __global__ __launch_bounds__(HCM_THREADS, HCM_DEC_GROUPS) void NAME(               \
         const void* __restrict__ down_p, const u16* __restrict__ w_up,                            \
         const void* __restrict__ hn_p, void* __restrict__ out_p, u32 m, u32 hidden, u32 k,        \
         u32 flags) {                                                                              \

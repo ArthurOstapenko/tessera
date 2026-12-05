@@ -1,4 +1,5 @@
 //! Helpers the kernel tests share.
+#![allow(dead_code)]
 
 use std::borrow::Borrow;
 
@@ -16,7 +17,6 @@ use tessera_testkit::graphs::push_node;
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 
 /// `dev` with each `kernel:knob=value` of `knobs`.
-#[allow(dead_code)]
 pub fn tuned(dev: &Device, knobs: &[impl AsRef<str>]) -> Device {
     let mut dev = dev.clone();
     for knob in knobs {
@@ -26,22 +26,18 @@ pub fn tuned(dev: &Device, knobs: &[impl AsRef<str>]) -> Device {
 }
 
 /// The run settings of `backend`, when this build has them.
-#[allow(dead_code)]
 pub fn gpu_runs(backend: Backend) -> Option<Settings> {
     runs().into_iter().find(|s| s.gpu() == Some(backend))
 }
 
 /// `gpu_runs`, when `backend` is also the picked backend.
-#[allow(dead_code)]
 pub fn live_runs(backend: Backend) -> Option<Settings> {
-    if picked() != Some(backend) {
-        return None;
-    }
-    gpu_runs(backend)
+    (picked() == Some(backend))
+        .then(|| gpu_runs(backend))
+        .flatten()
 }
 
 /// The live `backend` device. Panics when `probe` cannot open.
-#[allow(dead_code)]
 pub fn live_platform(
     backend: Backend,
     probe: impl FnOnce(&Settings) -> Plan,
@@ -52,7 +48,6 @@ pub fn live_platform(
 }
 
 /// `live_platform`, as a guessed device on that platform.
-#[allow(dead_code)]
 pub fn live_device(
     backend: Backend,
     probe: impl FnOnce(&Settings) -> Plan,
@@ -63,7 +58,6 @@ pub fn live_device(
 }
 
 /// Opens `plan`, loads `weights` in order and runs `inputs`.
-#[allow(dead_code)]
 pub fn exec<T: Borrow<Tensor>>(
     plan: Plan,
     weights: &[Tensor],
@@ -79,13 +73,11 @@ pub fn exec<T: Borrow<Tensor>>(
 }
 
 /// Max abs difference and cosine of `got` against `want`.
-#[allow(dead_code)]
 pub fn diff_cos(got: &[f32], want: &[f32]) -> (f32, f32) {
     (max_abs_diff(got, want), cosine_f32(got, want))
 }
 
 /// Checks `outs`: the fused, parent and F32 outputs.
-#[allow(dead_code)]
 pub fn assert_fused(label: &str, outs: [&Tensor; 3], tol: [f32; 2], min_cos: f32) {
     let [got, parent, want] = outs;
     let (gv, pv, wv) = (to_f32(got), to_f32(parent), want.floats().unwrap());
@@ -102,7 +94,6 @@ pub fn assert_fused(label: &str, outs: [&Tensor; 3], tol: [f32; 2], min_cos: f32
 }
 
 /// Outputs of the fused plan, its parent and `g_ref`.
-#[allow(dead_code)]
 pub fn run_three(
     plans: [Plan; 2],
     g_ref: &Graph,
@@ -119,19 +110,16 @@ pub fn run_three(
 }
 
 /// The floats of an F32 or BF16 tensor.
-#[allow(dead_code)]
 pub fn to_f32(t: &Tensor) -> Vec<f32> {
     t.view().to_f32().unwrap()
 }
 
 /// `t` as an F32 tensor of the same shape.
-#[allow(dead_code)]
 pub fn widen(t: &Tensor) -> Tensor {
     Tensor::f32(t.shape.to_vec(), to_f32(t))
 }
 
 /// A tensor of `vals`, rounded to BF16 when `dt` asks.
-#[allow(dead_code)]
 pub fn typed(shape: Vec<usize>, dt: DType, vals: Vec<f32>) -> Tensor {
     if dt != DType::Bf16 {
         return Tensor::f32(shape, vals);
@@ -144,7 +132,6 @@ pub fn typed(shape: Vec<usize>, dt: DType, vals: Vec<f32>) -> Tensor {
 }
 
 /// A `dt` tensor of noise scaled by `amp`.
-#[allow(dead_code)]
 pub fn fill_typed(shape: Vec<usize>, dt: DType, amp: f32, rng: &mut Noise) -> Tensor {
     let n: usize = shape.iter().product();
     let vals = (0..n).map(|_| rng.draw() * amp).collect();
@@ -152,13 +139,11 @@ pub fn fill_typed(shape: Vec<usize>, dt: DType, amp: f32, rng: &mut Noise) -> Te
 }
 
 /// A tensor of noise scaled by `amp`.
-#[allow(dead_code)]
 pub fn fill_f32(shape: Vec<usize>, amp: f32, rng: &mut Noise) -> Tensor {
     fill_typed(shape, DType::F32, amp, rng)
 }
 
 /// Limits with `kb` KiB of group memory.
-#[allow(dead_code)]
 pub fn group_kb(kb: usize) -> Limits {
     Limits {
         group_bytes: kb * 1024,
@@ -167,7 +152,6 @@ pub fn group_kb(kb: usize) -> Limits {
 }
 
 /// A mock CUDA GPU. `ids` is arch and name.
-#[allow(dead_code)]
 pub fn cuda_plat(ids: [&str; 2], limits: Limits, units: usize, bandwidth: f64) -> Platform {
     let [arch, name] = ids;
     Platform::new(Asked {
@@ -184,7 +168,6 @@ pub fn cuda_plat(ids: [&str; 2], limits: Limits, units: usize, bandwidth: f64) -
 }
 
 /// A mock GB10 on the host platform.
-#[allow(dead_code)]
 pub fn gb10_host() -> Platform {
     Platform {
         backend: "cuda".into(),
@@ -202,7 +185,6 @@ pub fn gb10_host() -> Platform {
 }
 
 /// Pushes a node typed by `dims` and `dt`.
-#[allow(dead_code)]
 pub fn push_dims(
     g: &mut Graph,
     op: Op,
@@ -214,25 +196,20 @@ pub fn push_dims(
 }
 
 /// Pushes the input node of `port` of entry 0.
-#[allow(dead_code)]
 pub fn push_input(g: &mut Graph, port: u32, dims: &[DimExpr], dt: DType) -> NodeId {
     push_dims(g, Op::Input { entry: 0, port }, vec![], dims.to_vec(), dt)
 }
 
 /// Adds a forward entry: token inputs, logit outputs.
-#[allow(dead_code)]
 pub fn finish(mut g: Graph, ins: Vec<(Vec<DimExpr>, DType)>, outs: &[NodeId]) -> Graph {
-    let mut inputs = Vec::new();
-    for (dims, dt) in ins {
-        inputs.push(tok_port(dims, dt));
-    }
-    let mut outputs = Vec::new();
-    for &node in outs {
-        outputs.push(Output {
+    let inputs = ins.into_iter().map(|(d, dt)| tok_port(d, dt)).collect();
+    let outputs = outs
+        .iter()
+        .map(|&node| Output {
             role: Role::Logits,
             node,
-        });
-    }
+        })
+        .collect();
     g.entries.push(Entry {
         kind: EntryKind::Forward,
         inputs,
@@ -242,7 +219,6 @@ pub fn finish(mut g: Graph, ins: Vec<(Vec<DimExpr>, DType)>, outs: &[NodeId]) ->
 }
 
 /// A token port of shape `dims`.
-#[allow(dead_code)]
 pub fn tok_port(dims: impl Into<Shape>, dt: DType) -> Port {
     Port {
         role: Role::Tokens,
@@ -251,7 +227,6 @@ pub fn tok_port(dims: impl Into<Shape>, dt: DType) -> Port {
 }
 
 /// The fixed entry of `step`. Panics on a made source.
-#[allow(dead_code)]
 pub fn step_entry(step: &Step) -> &'static str {
     let Source::Fixed { entry, .. } = step.kernel.source() else {
         panic!("expected fixed source");
@@ -259,8 +234,15 @@ pub fn step_entry(step: &Step) -> &'static str {
     entry
 }
 
+/// Fixed CUDA source of `step`, or empty if made.
+pub fn step_text(step: &Step) -> &'static str {
+    match step.kernel.source() {
+        Source::Fixed { text, .. } => text[Backend::Cuda],
+        Source::Made(_) => "",
+    }
+}
+
 /// Asserts that `src` holds each of `entries`.
-#[allow(dead_code)]
 pub fn assert_entries(src: &str, entries: &[&str]) {
     for entry in entries {
         assert!(src.contains(entry), "missing {entry}");
@@ -268,16 +250,15 @@ pub fn assert_entries(src: &str, entries: &[&str]) {
 }
 
 /// Rows, hidden, then each `more` dim with a nonzero size.
-#[allow(dead_code)]
 pub fn step_dims(width: u64, more: &[(DimName, u64)]) -> Vec<Dim> {
     let mut dims = vec![
         Dim::bounded(DimName::Rows, 4096),
         Dim::fixed(DimName::Hidden, width),
     ];
-    for &(name, size) in more {
-        if size > 0 {
-            dims.push(Dim::fixed(name, size));
-        }
-    }
+    dims.extend(
+        more.iter()
+            .filter(|&&(_, s)| s > 0)
+            .map(|&(n, s)| Dim::fixed(n, s)),
+    );
     dims
 }

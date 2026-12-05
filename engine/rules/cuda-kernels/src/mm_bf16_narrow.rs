@@ -1,6 +1,6 @@
 //! Streaming multi-row narrow BF16 matmul rule on CUDA.
 
-use crate::kit::{LeafMm, form_bf16, kernel_file, leaf_mm, target};
+use crate::kit::{LeafMm, form_bf16, kernel_file, leaf_mm, plan_target};
 use tessera_graph::Order;
 use tessera_lower::form::{BF16_FORM, Load as Stored};
 use tessera_lower::{
@@ -15,6 +15,11 @@ const MAX_N: usize = 16;
 const MIN_K: usize = 64;
 const MAX_ROWS: usize = 1 << 24;
 const MAX_K: usize = 1 << 24;
+
+tessera_lower::knob_table! {
+    kernel "mm_bf16_narrow" as DispatchTune;
+    small_m_max = SMALL_M_MAX, knob 0..=256;
+}
 
 /// One launch tier. Entries index by input and output form.
 struct Tier {
@@ -40,8 +45,8 @@ const ELEM: Tier = nm_tier!("elem", 8 * 4);
 const ROW4: Tier = nm_tier!("row4", 8 * 4 * 4);
 const ROW16: Tier = nm_tier!("row16", 8 * 16 * 4);
 
-fn pick_tier(m: usize, n: usize) -> &'static Tier {
-    if m <= SMALL_M_MAX {
+fn pick_tier(m: usize, n: usize, small_m_max: usize) -> &'static Tier {
+    if m <= small_m_max {
         &ELEM
     } else if n <= 4 {
         &ROW4
@@ -50,8 +55,8 @@ fn pick_tier(m: usize, n: usize) -> &'static Tier {
     }
 }
 
-fn nm_grid(m: usize, n: usize) -> (usize, usize) {
-    if m <= SMALL_M_MAX { (n, m) } else { (m, 1) }
+fn nm_grid(m: usize, n: usize, small_m_max: usize) -> (usize, usize) {
+    if m <= small_m_max { (n, m) } else { (m, 1) }
 }
 
 /// Multi-row streaming narrow BF16 matmul with fused epilogues.
@@ -66,7 +71,7 @@ fn nm_grid(m: usize, n: usize) -> (usize, usize) {
     order = Order::PerConfig,
     source = nm_source(self),
     launches = nm_launches,
-    shape = Shape::grid(nm_grid(self.m, self.n), THREADS),
+    shape = Shape::grid(nm_grid(self.m, self.n, self.small_m_max), THREADS),
     load = nm_load,
     load_key = load_key((
         self.m,
@@ -78,6 +83,7 @@ fn nm_grid(m: usize, n: usize) -> (usize, usize) {
         self.x_bf16,
         self.y_bf16,
         self.flags,
+        self.small_m_max,
         self.tune,
     )),
     unproven,
@@ -92,6 +98,7 @@ struct NarrowMm {
     x_bf16: bool,
     y_bf16: bool,
     flags: u32,
+    small_m_max: usize,
     tune: base::Tune,
 }
 
@@ -109,16 +116,17 @@ fn nm_emits(k: &NarrowMm, form: &dyn Stored) -> bool {
 }
 
 fn nm_needs(k: &NarrowMm) -> Needs {
-    PORT.module.needs(pick_tier(k.m, k.n).smem, THREADS)
+    PORT.module
+        .needs(pick_tier(k.m, k.n, k.small_m_max).smem, THREADS)
 }
 
 fn nm_source(k: &NarrowMm) -> Source {
     let io = usize::from(k.x_bf16) * 2 + usize::from(k.y_bf16);
-    PORT.source(k.tune, pick_tier(k.m, k.n).entries[io])
+    PORT.source(k.tune, pick_tier(k.m, k.n, k.small_m_max).entries[io])
 }
 
 fn nm_load(k: &NarrowMm, _: usize) -> Option<Load> {
-    let (across, down) = nm_grid(k.m, k.n);
+    let (across, down) = nm_grid(k.m, k.n, k.small_m_max);
     let groups = across * down;
     let x_elem = if k.x_bf16 { 2 } else { 4 };
     let y_elem = if k.y_bf16 { 2 } else { 4 };
@@ -129,7 +137,7 @@ fn nm_load(k: &NarrowMm, _: usize) -> Option<Load> {
     } else if k.mode == 6 {
         reads.push((o_elem * k.m * k.n) as f64);
     }
-    let cols = if k.m <= SMALL_M_MAX { 1 } else { k.n };
+    let cols = if k.m <= k.small_m_max { 1 } else { k.n };
     let x_loads = if k.x_bf16 { 1 } else { 2 };
     let trip = Ops {
         float: (8 * cols) as f64,
@@ -201,6 +209,8 @@ fn propose(tree: &Tree, at: T, port: &'static base::Port) -> Option<Result<Vec<D
         .and_then(|o| form_bf16(tree.node(o).form))
         .unwrap_or(false);
     let flags = u32::from(o_bf16) | site.round_flags;
+    let target = plan_target(tree, m);
+    let small_m_max = DispatchTune::at(&tree.knobs, target).small_m_max();
     let kernel = NarrowMm {
         m,
         n,
@@ -211,7 +221,8 @@ fn propose(tree: &Tree, at: T, port: &'static base::Port) -> Option<Result<Vec<D
         x_bf16,
         y_bf16,
         flags,
-        tune: port.tune(&tree.knobs, &target(tree, m)),
+        small_m_max,
+        tune: port.tune(&tree.knobs, &target),
     };
     let reads = [x, w].into_iter().chain(site.other);
     Some(Ok(vec![Draft::new(kernel, reads, m * n)]))
@@ -223,5 +234,8 @@ kernel_file! {
     check = propose,
     concrete {
         threads: NM_THREADS = 256;
+    }
+    optional {
+        min_blocks: NM_MIN_BLOCKS = 0, knob 1..=5, unset;
     }
 }

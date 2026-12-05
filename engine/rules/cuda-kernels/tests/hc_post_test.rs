@@ -4,7 +4,7 @@ mod common;
 
 use common::{
     assert_entries, assert_fused, fill_typed, finish, gb10_host, live_platform, push_dims as push,
-    push_input, run_three,
+    push_input, run_three, step_text, tuned,
 };
 use tessera_cuda_kernels as _;
 use tessera_gpukit::{backend::Backend, platform::Platform};
@@ -445,11 +445,6 @@ fn hc_post_launch_knobs() {
     assert!(tessera_lower::knob_faults().is_empty());
 
     let dev = device_for(&Settings::default(), gb10_host(), false);
-    let src_of = |src: tessera_lower::Source| match src {
-        tessera_lower::Source::Fixed { text, .. } => text[Backend::Cuda],
-        tessera_lower::Source::Made(_) => "",
-    };
-
     for (with_norm, knob, def_define, ovr_define) in [
         (
             false,
@@ -470,27 +465,23 @@ fn hc_post_launch_knobs() {
         };
         let g = hc_graph(spec);
         let p_def = lower(&g, 0, &[(Rows, 16)], &dev).unwrap();
-        let s_def = src_of(p_def.steps[0].kernel.source());
+        let (s_def, k_def) = (
+            step_text(&p_def.steps[0]),
+            p_def.steps[0].kernel.load_key().unwrap(),
+        );
         assert!(s_def.contains(def_define));
-        let k_def = p_def.steps[0].kernel.load_key().unwrap();
 
-        let mut d_ovr = dev.clone();
-        d_ovr.knobs.parse(knob).unwrap();
-        let p_ovr = lower(&g, 0, &[(Rows, 16)], &d_ovr).unwrap();
-        let s_ovr = src_of(p_ovr.steps[0].kernel.source());
-        assert!(s_ovr.contains(ovr_define));
-        assert_ne!(s_def, s_ovr);
+        let p_ovr = lower(&g, 0, &[(Rows, 16)], &tuned(&dev, &[knob])).unwrap();
+        let s_ovr = step_text(&p_ovr.steps[0]);
+        assert!(s_ovr.contains(ovr_define) && s_def != s_ovr);
         assert_ne!(k_def, p_ovr.steps[0].kernel.load_key().unwrap());
 
         // Plan Rows=16 drives `rows=` scoping (not 32).
         let g2 = hc_graph_scaled(spec, 2);
         for (scope, hit) in [(16, true), (32, false)] {
-            let mut d = dev.clone();
-            d.knobs
-                .parse(&format!("{knob},rows={scope}..{scope}"))
-                .unwrap();
+            let d = tuned(&dev, &[format!("{knob},rows={scope}..{scope}")]);
             let p = lower(&g2, 0, &[(Rows, 16)], &d).unwrap();
-            assert_eq!(src_of(p.steps[0].kernel.source()).contains(ovr_define), hit);
+            assert_eq!(step_text(&p.steps[0]).contains(ovr_define), hit);
         }
     }
 }

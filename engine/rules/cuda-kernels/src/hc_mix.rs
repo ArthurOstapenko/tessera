@@ -1,6 +1,6 @@
 //! Fused CUDA HyperConn pre-mix kernels: down+inject and up-mix.
 
-use crate::kit::{flag_bf16, flag_bytes, form_bf16, kernel_file, leaf_mm, target};
+use crate::kit::{flag_bf16, flag_bytes, form_bf16, kernel_file, leaf_mm, plan_target};
 use tessera_device::{Backend, needs};
 use tessera_graph::{Act, Op, Order, Stage};
 use tessera_lower::form::{BF16_FORM, Load as Stored};
@@ -26,7 +26,8 @@ kernel_file! {
     check = check_hc_down_inject,
     concrete {
         hcm_threads: HCM_THREADS = 256;
-        hcm_groups: HCM_GROUPS = 2;
+        hcm_groups: HCM_GROUPS = 2, knob 1..=2;
+        hcm_dec_groups: HCM_DEC_GROUPS = 2, knob 1..=5;
     }
 }
 
@@ -224,7 +225,7 @@ fn check_hc_down_inject(
             s1_inj,
             s2_inj,
             flags,
-            tune: port.tune(&tree.knobs, &target(tree, rows)),
+            tune: port.tune(&tree.knobs, &plan_target(tree, rows)),
         };
         let draft =
             Draft::new(kernel, [hn_id, w_dn_id, w_inj_id], rows * n_inj).also(down_id, rows * n_dn);

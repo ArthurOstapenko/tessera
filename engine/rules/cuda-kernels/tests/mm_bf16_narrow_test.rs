@@ -5,7 +5,7 @@ mod common;
 use tessera_cuda_kernels as _;
 use tessera_linear as _;
 
-use common::{exec, group_kb, live_device, to_f32, tok_port};
+use common::{exec, group_kb, live_device, step_entry, step_text, to_f32, tok_port, tuned};
 use tessera_gpukit::backend::Backend;
 use tessera_gpukit::platform::Platform;
 use tessera_graph::DimName::{self, Hidden, Rows};
@@ -13,7 +13,7 @@ use tessera_graph::{Act, DType, Dim, EntryKind, Graph, PathSeg, Role};
 use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_lower::form::{BF16_FORM, F32_FORM};
-use tessera_lower::{Compute, Device, Pins, Settings, Source, lower};
+use tessera_lower::{Compute, Device, Pins, Settings, lower};
 use tessera_testkit::{Noise, max_abs_diff};
 use tessera_trace::{Linear, Model, Weights};
 
@@ -103,29 +103,20 @@ fn multi_consumer_graph(k: u64, n: u64) -> Graph {
 }
 
 fn entry_of(plan: &tessera_lower::Plan) -> Option<&str> {
-    plan.steps.iter().find_map(|s| {
-        if s.kernel.name() == "cuda_mm_bf16_narrow" {
-            match s.kernel.source() {
-                Source::Fixed { entry, .. } => Some(entry),
-                _ => None,
-            }
-        } else {
-            None
-        }
-    })
+    plan.steps
+        .iter()
+        .find(|s| s.kernel.name() == "cuda_mm_bf16_narrow")
+        .map(step_entry)
 }
 
 fn cosine(a: &[f32], b: &[f32]) -> f64 {
-    let mut dot = 0.0f64;
-    let mut na = 0.0f64;
-    let mut nb = 0.0f64;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        let xf = f64::from(x);
-        let yf = f64::from(y);
-        dot += xf * yf;
-        na += xf * xf;
-        nb += yf * yf;
-    }
+    let (dot, na, nb) = a
+        .iter()
+        .zip(b)
+        .fold((0.0, 0.0, 0.0), |(d, x, y), (&a, &b)| {
+            let (a, b) = (f64::from(a), f64::from(b));
+            (d + a * b, x + a * a, y + b * b)
+        });
     if na == 0.0 && nb == 0.0 {
         1.0
     } else {
@@ -346,19 +337,15 @@ fn narrow_live_fp32_range() {
         let mut x_vals = vec![0.0f32; rows * 64];
         let mut w_vals = vec![0.0f32; 4 * 64];
         for r in 0..rows {
-            x_vals[r * 64] = 131072.0f32;
-            x_vals[r * 64 + 1] = 2.0f32.powi(-25);
-            x_vals[r * 64 + 2] = 1.0e38f32;
-            x_vals[r * 64 + 3] = -1.0f32;
+            x_vals[r * 64..r * 64 + 4].copy_from_slice(&[131072.0, 2.0f32.powi(-25), 1.0e38, -1.0]);
         }
-        w_vals[0] = 1.0;
-        w_vals[1] = 1.0;
-        w_vals[64 + 1] = 1.0;
-        w_vals[2 * 64] = 1.0;
-        w_vals[2 * 64 + 3] = 1.0;
-        w_vals[3 * 64 + 2] = 1.0;
-        let x = Tensor::f32(vec![rows, 64], x_vals);
-        let w = Tensor::f32(vec![4, 64], w_vals);
+        for i in [0, 1, 65, 128, 131, 194] {
+            w_vals[i] = 1.0;
+        }
+        let (x, w) = (
+            Tensor::f32(vec![rows, 64], x_vals),
+            Tensor::f32(vec![4, 64], w_vals),
+        );
         let want = run(
             &g_plain,
             std::slice::from_ref(&w),
@@ -367,9 +354,13 @@ fn narrow_live_fp32_range() {
         )
         .unwrap();
         let got = exec(plan, std::slice::from_ref(&w), &[&x], &settings);
-        let g = got[0].floats().unwrap();
-        let e = want[0].floats().unwrap();
-        for (idx, (&gv, &ev)) in g.iter().zip(e.iter()).enumerate() {
+        for (idx, (&gv, &ev)) in got[0]
+            .floats()
+            .unwrap()
+            .iter()
+            .zip(want[0].floats().unwrap())
+            .enumerate()
+        {
             assert_eq!(
                 gv.to_bits(),
                 ev.to_bits(),
@@ -383,20 +374,20 @@ fn narrow_live_fp32_range() {
         let g = narrow_graph(64, 4, epi, false);
         let plan = lower(&g, 0, &[(Rows, 4)], &dev).unwrap();
         assert!(entry_of(&plan).is_some());
-        let mut x_vals = vec![0.0f32; 4 * 64];
-        for r in 0..4 {
-            x_vals[r * 64] = if r % 2 == 0 { 1.0e38 } else { -1.0e38 };
+        let (mut x_vals, mut w_vals) = (vec![0.0f32; 4 * 64], vec![0.0f32; 4 * 64]);
+        for i in 0..4 {
+            x_vals[i * 64] = if i % 2 == 0 { 1.0e38 } else { -1.0e38 };
+            w_vals[i * 64] = 1.0;
         }
-        let mut w_vals = vec![0.0f32; 4 * 64];
-        for c in 0..4 {
-            w_vals[c * 64] = 1.0;
-        }
-        let x = Tensor::f32(vec![4, 64], x_vals);
-        let w = Tensor::f32(vec![4, 64], w_vals);
+        let (x, w) = (
+            Tensor::f32(vec![4, 64], x_vals),
+            Tensor::f32(vec![4, 64], w_vals),
+        );
         let got = exec(plan, std::slice::from_ref(&w), &[&x], &settings);
-        for &v in got[0].floats().unwrap() {
-            assert!(!v.is_nan(), "NaN produced for extreme +/-1e38 input");
-        }
+        assert!(
+            got[0].floats().unwrap().iter().all(|v| !v.is_nan()),
+            "NaN produced for extreme +/-1e38 input"
+        );
     }
 }
 
@@ -456,5 +447,82 @@ fn narrow_live_bf16_round() {
             diff <= 1e-6 && cos >= 0.9999999,
             "bf16 intermediate rounding rows={rows} diff={diff:.3e} cos={cos:.7}"
         );
+    }
+}
+
+fn narrow_scaled_graph(k: u64, n: u64, factor: u64) -> Graph {
+    let m = Model::new(vec![
+        Dim::bounded(Rows, 4096),
+        Dim::fixed(Hidden, k),
+        Dim::fixed(OUT, n),
+        Dim::fixed(DimName::named("Factor"), factor),
+    ]);
+    let x_port = tok_port([DimName::named("Factor"), Rows, Hidden], DType::F32);
+    let mut path = vec![PathSeg::Field("w".into())];
+    let w = Linear::declare(&m, &mut path, &[Hidden.into(), OUT.into()]);
+    let [x] = m.entry(EntryKind::Step, [x_port]);
+    let out = x.matmul(&w).scale(0.25).act(Act::Sigmoid).scale(2.0);
+    m.finish([(Role::Logits, &out)])
+}
+
+#[test]
+fn narrow_knobs_and_scoping() {
+    assert_eq!(
+        tessera_lower::module::bare_bounds(include_str!("../src/mm_bf16_narrow.cu"), Backend::Cuda),
+        0
+    );
+    assert!(tessera_lower::knob_faults().is_empty());
+
+    let plat = cuda_plat("sm_121", "NVIDIA GB10", 48, 273.0);
+    let dev = Device::stored(plat, &Settings::default())
+        .unwrap()
+        .with_compute(Compute::Bf16)
+        .pinned(Pins::all(BF16_FORM).activations(BF16_FORM));
+    let inspect = |g: &Graph, rows: u64, d: &Device| -> (&'static str, &'static str, u64) {
+        let plan = lower(g, 0, &[(Rows, rows)], d).unwrap();
+        let step = plan
+            .steps
+            .iter()
+            .find(|s| s.rule == "cuda_mm_bf16_narrow")
+            .expect("cuda_mm_bf16_narrow step");
+        (
+            step_text(step),
+            step_entry(step),
+            step.kernel.load_key().unwrap(),
+        )
+    };
+
+    let (elem, row4) = (
+        "cuda_mm_bf16_narrow_elem_f32_f32",
+        "cuda_mm_bf16_narrow_row4_f32_f32",
+    );
+    let g = narrow_graph(256, 4, Epi::HcInject, false);
+    let (s_def, e_sm, k_sm) = inspect(&g, 16, &dev);
+    assert!(s_def.contains("#define NM_MIN_BLOCKS 0\n") && e_sm == elem);
+    assert_eq!(inspect(&g, 48, &dev).1, row4);
+
+    let (s_mb, _, k_mb) = inspect(&g, 16, &tuned(&dev, &["mm_bf16_narrow:min_blocks=5"]));
+    assert!(s_mb.contains("#define NM_MIN_BLOCKS 5\n") && k_mb != k_sm);
+
+    let (_, e_zero, k_zero) = inspect(&g, 16, &tuned(&dev, &["mm_bf16_narrow:small_m_max=0"]));
+    assert!(e_zero == row4 && k_zero != k_sm);
+    assert_eq!(
+        inspect(&g, 48, &tuned(&dev, &["mm_bf16_narrow:small_m_max=64"])).1,
+        elem
+    );
+
+    // Plan Rows=16 drives `rows=` scoping (not 2*Rows=32 operator extent).
+    let g2 = narrow_scaled_graph(256, 4, 2);
+    for (scope, hit) in [(16u64, true), (32, false)] {
+        let d = tuned(
+            &dev,
+            &[
+                format!("mm_bf16_narrow:min_blocks=4,rows={scope}..{scope}"),
+                format!("mm_bf16_narrow:small_m_max=0,rows={scope}..{scope}"),
+            ],
+        );
+        let (s, e, _) = inspect(&g2, 16, &d);
+        assert_eq!(s.contains("#define NM_MIN_BLOCKS 4\n"), hit);
+        assert_eq!(e, if hit { row4 } else { elem });
     }
 }

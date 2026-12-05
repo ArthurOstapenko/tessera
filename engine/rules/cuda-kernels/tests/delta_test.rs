@@ -5,7 +5,7 @@ mod common;
 use tessera_cuda_kernels as _;
 use tessera_kernels as _;
 
-use common::{exec, tuned};
+use common::{exec, step_text, tuned};
 use tessera_gpukit::platform::Platform;
 use tessera_graph::DimName::Rows;
 use tessera_graph::{DimExpr, Graph, TensorType};
@@ -179,13 +179,6 @@ fn cuda_delta_lowering() {
     assert_eq!(row_entry(&g128, 12, &row_dec), "cuda_delta_dec128");
 }
 
-fn source_text(src: Source) -> &'static str {
-    match src {
-        Source::Fixed { text, .. } => text[Backend::Cuda],
-        Source::Made(_) => "",
-    }
-}
-
 #[test]
 fn cuda_delta_launch_knobs() {
     assert!(tessera_lower::knob_faults().is_empty());
@@ -197,42 +190,41 @@ fn cuda_delta_launch_knobs() {
     let sm121 = Device::guess(&Settings::default()).on(cuda_plat("sm_121", "NVIDIA GB10", 99));
     let g128 = ragged_delta(2, [4, 2, 128, 128], 256);
     let g64 = ragged_delta(2, [4, 2, 64, 64], 128);
+    let src =
+        |g: &Graph, r: u64, d: &Device| step_text(&lower(g, 0, &[(Rows, r)], d).unwrap().steps[0]);
 
-    let dec_def = lower(&g128, 0, &[(Rows, 4)], &sm121).unwrap();
-    let dec_def_src = source_text(dec_def.steps[0].kernel.source());
-    assert!(dec_def_src.contains("#define CDL_DEC_GROUPS 2\n"));
-    assert!(dec_def_src.contains("#define CDL_C128_GROUPS 3\n"));
-    assert!(dec_def_src.contains("#define CDL_C64_GROUPS 4\n"));
-    assert!(dec_def_src.contains("#define DWY_GROUPS 1\n"));
-
-    let mut dec_ovr = sm121.clone();
-    dec_ovr.knobs.parse("delta:cdl_dec_groups=3").unwrap();
-    let dec_tuned = lower(&g128, 0, &[(Rows, 4)], &dec_ovr).unwrap();
-    let dec_tuned_src = source_text(dec_tuned.steps[0].kernel.source());
-    assert!(dec_tuned_src.contains("#define CDL_DEC_GROUPS 3\n"));
-    assert_ne!(dec_def_src, dec_tuned_src);
-
-    let mut c128_ovr = sm121.clone();
-    c128_ovr.knobs.parse("delta:cdl_c128_groups=4").unwrap();
-    let c128_def = lower(&g128, 0, &[(Rows, 64)], &sm121).unwrap();
-    let c128_tuned = lower(&g128, 0, &[(Rows, 64)], &c128_ovr).unwrap();
-    assert!(
-        source_text(c128_tuned.steps[0].kernel.source()).contains("#define CDL_C128_GROUPS 4\n")
-    );
-    assert_ne!(
-        source_text(c128_def.steps[0].kernel.source()),
-        source_text(c128_tuned.steps[0].kernel.source())
-    );
-
-    let mut c64_ovr = sm121.clone();
-    c64_ovr.knobs.parse("delta:cdl_c64_groups=7").unwrap();
-    let c64_def = lower(&g64, 0, &[(Rows, 64)], &sm121).unwrap();
-    let c64_tuned = lower(&g64, 0, &[(Rows, 64)], &c64_ovr).unwrap();
-    assert!(source_text(c64_tuned.steps[0].kernel.source()).contains("#define CDL_C64_GROUPS 7\n"));
-    assert_ne!(
-        source_text(c64_def.steps[0].kernel.source()),
-        source_text(c64_tuned.steps[0].kernel.source())
-    );
+    let dec_def_src = src(&g128, 4, &sm121);
+    for def in [
+        "#define CDL_DEC_GROUPS 2\n",
+        "#define CDL_C128_GROUPS 3\n",
+        "#define CDL_C64_GROUPS 4\n",
+        "#define DWY_GROUPS 1\n",
+    ] {
+        assert!(dec_def_src.contains(def));
+    }
+    for (g, r, knob, want) in [
+        (
+            &g128,
+            4u64,
+            "delta:cdl_dec_groups=3",
+            "#define CDL_DEC_GROUPS 3\n",
+        ),
+        (
+            &g128,
+            64,
+            "delta:cdl_c128_groups=4",
+            "#define CDL_C128_GROUPS 4\n",
+        ),
+        (
+            &g64,
+            64,
+            "delta:cdl_c64_groups=7",
+            "#define CDL_C64_GROUPS 7\n",
+        ),
+    ] {
+        let s_ovr = src(g, r, &tuned(&sm121, &[knob]));
+        assert!(s_ovr.contains(want) && s_ovr != src(g, r, &sm121));
+    }
 
     // Plan Rows drives `rows=` scoping (not 2*Rows).
     let mut g2x = ragged_delta(2, [4, 2, 128, 128], 128);
@@ -244,35 +236,27 @@ fn cuda_delta_launch_knobs() {
             }
         }
     };
-    for p in &mut g2x.entries[0].inputs {
-        double_rows(&mut p.ty);
-    }
-    for n in &mut g2x.nodes {
-        double_rows(&mut n.ty);
-    }
+    g2x.entries[0]
+        .inputs
+        .iter_mut()
+        .for_each(|p| double_rows(&mut p.ty));
+    g2x.nodes.iter_mut().for_each(|n| double_rows(&mut n.ty));
     for (scope, hit) in [(4, true), (8, false)] {
-        let mut d = sm121.clone();
-        d.knobs
-            .parse(&format!("delta:cdl_dec_groups=3,rows={scope}..{scope}"))
-            .unwrap();
-        let p = lower(&g2x, 0, &[(Rows, 4)], &d).unwrap();
-        assert_eq!(
-            source_text(p.steps[0].kernel.source()).contains("#define CDL_DEC_GROUPS 3\n"),
-            hit
+        let d = tuned(
+            &sm121,
+            &[format!("delta:cdl_dec_groups=3,rows={scope}..{scope}")],
         );
+        assert_eq!(src(&g2x, 4, &d).contains("#define CDL_DEC_GROUPS 3\n"), hit);
     }
+    let bf16 = sm121.with_compute(Compute::Bf16);
     for (scope, hit) in [(32, true), (64, false)] {
-        let mut d = sm121.clone().with_compute(Compute::Bf16);
-        d.knobs
-            .parse(&format!(
+        let d = tuned(
+            &bf16,
+            &[format!(
                 "cuda_delta_rows:wy_min_rows=100,rows={scope}..{scope}"
-            ))
-            .unwrap();
-        let p = lower(&g2x, 0, &[(Rows, 32)], &d).unwrap();
-        assert_eq!(
-            entry_of(&p.steps[0].kernel.source()) != "cuda_delta_wy128",
-            hit
+            )],
         );
+        assert_eq!(row_entry(&g2x, 32, &d) != "cuda_delta_wy128", hit);
     }
 }
 
