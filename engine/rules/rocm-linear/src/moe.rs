@@ -6,6 +6,7 @@ use tessera_device::{f32_only, rocm_rule};
 use tessera_graph::Order;
 use tessera_linear::io::{BLOCK, THREADS, rocm_needs};
 use tessera_lower::form::Load as Stored;
+use tessera_lower::module::Target;
 use tessera_lower::sites::{Coded, group_launch, group_load};
 use tessera_lower::{Arg, Draft, Kernel, Knobs, Launch, Load, Read, Shape, Source, Step, T, Tree};
 use tessera_mem::trellis::{parse_form, parse_mix_form};
@@ -44,8 +45,8 @@ pub(crate) fn meta_len(rows: usize, count: usize, bm: usize) -> usize {
 }
 
 /// K splits so that low-row decode fills the device.
-pub(crate) fn pick_ks(knobs: &Knobs, s: &Coded) -> usize {
-    let tune = Tune::of(knobs);
+pub(crate) fn pick_ks(knobs: &Knobs, target: Target<'_>, s: &Coded) -> usize {
+    let tune = Tune::at(knobs, target);
     let blocks = s.k / BLOCK;
     let groups = s.rows * (s.n / BLOCK);
     let most = tune.split_max_groups();
@@ -612,7 +613,8 @@ fn propose_rocm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if let Some(glu) = crate::moe_glu::propose_glu(tree, &site, &reads, bits, book) {
         return Some(glu);
     }
-    let tune = Tune::at(&tree.knobs, plan_target(tree, site.rows));
+    let target = plan_target(tree, site.rows);
+    let tune = Tune::at(&tree.knobs, target);
     let min_blocks = tune.waves_per_eu();
     let prep_blk = tune.prep_waves_per_eu();
     let red_blk = tune.reduce_waves_per_eu();
@@ -644,7 +646,7 @@ fn propose_rocm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             Draft::new(kernel, pf_reads, site.rows * site.n),
         ]);
     }
-    let ks = pick_ks(&tree.knobs, &site);
+    let ks = pick_ks(&tree.knobs, target, &site);
     let len = ks * site.rows * site.n;
     if site.count <= MAX_GROUP_EXPERTS && site.rows >= 16 {
         let kernel = RocmPickedGrouped {

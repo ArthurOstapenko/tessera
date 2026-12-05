@@ -1,5 +1,7 @@
-use crate::rocm_test::{GpuEnv, picked_trellis_graph, rocm_gpu_setup};
+use crate::rocm_test::{GpuEnv, picked_trellis_graph, rdna3_platform, rocm_gpu_setup};
+use crate::softcap_test::inkling_moe_graph;
 use tessera_graph::DimName::Rows;
+use tessera_graph::{DimExpr, Graph, Op, View};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::named;
 use tessera_lower::{Device, Pins, Weight, lower};
@@ -124,4 +126,146 @@ fn check_picked_trellis(
     let diff = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
     println!("{fname:18} p={post} s={side} m={m:2} {names:?} cos={cos:.6} max_abs={diff:.3e}");
     assert!(cos >= 0.9999, "{fname} m={m}: cos={cos} (max_abs={diff})");
+}
+
+fn subst_rows(expr: &mut DimExpr, rows: u64) {
+    match expr {
+        DimExpr::Dim(d) if *d == Rows => *expr = DimExpr::Const(rows),
+        DimExpr::Mul(a, b) | DimExpr::Add(a, b) => {
+            subst_rows(a, rows);
+            subst_rows(b, rows);
+        }
+        _ => {}
+    }
+}
+
+fn freeze_rows(mut g: Graph, rows: u64) -> Graph {
+    g.dims.retain(|d| d.name != Rows);
+    for node in &mut g.nodes {
+        for e in &mut node.ty.shape.0 {
+            subst_rows(e, rows);
+        }
+        match &mut node.op {
+            Op::View(View::Reshape(sh)) => {
+                for e in &mut sh.0 {
+                    subst_rows(e, rows);
+                }
+            }
+            Op::View(View::Expand { to, .. }) => subst_rows(to, rows),
+            _ => {}
+        }
+    }
+    for entry in &mut g.entries {
+        for p in &mut entry.inputs {
+            for e in &mut p.ty.shape.0 {
+                subst_rows(e, rows);
+            }
+        }
+    }
+    g
+}
+
+#[test]
+fn rocm_picked_ks_scoped() {
+    let rdna = rdna3_platform();
+    let form = named("trellis_k3_pmcgx").unwrap();
+    let g_moe = picked_trellis_graph([8, 4, 256, 256], true, true, 0);
+    let g_moe_fixed = freeze_rows(g_moe.clone(), 1);
+    let dev_moe = Device::default()
+        .on(rdna.clone())
+        .pinned(Pins::default().pin("w", form));
+    let g_glu = inkling_moe_graph([8, 4, 256, 256], 4.0, 25.0);
+    let g_glu_fixed = freeze_rows(g_glu.clone(), 1);
+    let dev_glu = Device::default().on(rdna).pinned(
+        Pins::default()
+            .pin("gate_w", form)
+            .pin("up_w", form)
+            .pin("down_w", form),
+    );
+    let has_reduce = |g: &Graph,
+                      sizes: &[(tessera_graph::DimName, u64)],
+                      base: &Device,
+                      prefix: &str,
+                      spec: Option<&str>| {
+        let mut d = base.clone();
+        if let Some(s) = spec {
+            d.knobs.parse(s).unwrap();
+        }
+        let plan = lower(g, 0, sizes, &d).unwrap();
+        assert!(
+            plan.steps
+                .iter()
+                .any(|s| s.kernel.name().starts_with(prefix)),
+            "expected {prefix} step in {:?}",
+            plan.steps
+                .iter()
+                .map(|s| s.kernel.name())
+                .collect::<Vec<_>>()
+        );
+        plan.steps
+            .iter()
+            .any(|s| s.kernel.name().contains("reduce"))
+    };
+    let named_rows = &[(Rows, 1)][..];
+    let no_rows = &[][..];
+    for (g, sizes, dev, prefix, hit_r, miss_r, tag) in [
+        (
+            &g_moe,
+            named_rows,
+            &dev_moe,
+            "rocm_picked_trellis",
+            1,
+            4,
+            "moe/named",
+        ),
+        (
+            &g_moe_fixed,
+            no_rows,
+            &dev_moe,
+            "rocm_picked_trellis",
+            4,
+            1,
+            "moe/fallback",
+        ),
+        (
+            &g_glu,
+            named_rows,
+            &dev_glu,
+            "rocm_picked_glu",
+            1,
+            4,
+            "glu/named",
+        ),
+        (
+            &g_glu_fixed,
+            no_rows,
+            &dev_glu,
+            "rocm_picked_glu",
+            4,
+            1,
+            "glu/fallback",
+        ),
+    ] {
+        assert!(
+            has_reduce(g, sizes, dev, prefix, None),
+            "{tag} base splits K"
+        );
+        let hit = format!("rocm_picked_trellis:split_goal=1,rows={hit_r}..{hit_r},chip=gfx1151");
+        let bad_rows =
+            format!("rocm_picked_trellis:split_goal=1,rows={miss_r}..{miss_r},chip=gfx1151");
+        let bad_chip =
+            format!("rocm_picked_trellis:split_goal=1,rows={hit_r}..{hit_r},chip=gfx1100");
+        assert!(
+            !has_reduce(g, sizes, dev, prefix, Some(&hit)),
+            "{tag} scoped hit disables K split"
+        );
+        assert!(
+            has_reduce(g, sizes, dev, prefix, Some(&bad_rows)),
+            "{tag} wrong rows misses"
+        );
+        assert!(
+            has_reduce(g, sizes, dev, prefix, Some(&bad_chip)),
+            "{tag} wrong chip misses"
+        );
+    }
 }

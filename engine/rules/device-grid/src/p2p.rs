@@ -85,6 +85,27 @@ tessera_lower::knob_table! {
     crossover = CROSS[0], knob 0..=MAX_BYTES as u64;
     scatter_crossover = CROSS[1], knob 0..=MAX_BYTES as u64;
 }
+
+/// Rank-local launch knobs and group-wide schedule thresholds.
+pub(crate) struct P2pKnobs {
+    pub threads: u32,
+    pub grid: Option<usize>,
+    pub min_blocks: Option<usize>,
+    pub cross: [usize; 2],
+}
+
+/// Resolves local launch knobs by `chip`, protocol thresholds group-wide.
+pub(crate) fn resolve_knobs(knobs: &Knobs, arch: &str) -> P2pKnobs {
+    let scoped = crate::chip_knobs(knobs, arch);
+    let local = Tune::of(&scoped);
+    let group = Tune::of(knobs);
+    P2pKnobs {
+        threads: local.threads() as u32,
+        grid: local.grid(),
+        min_blocks: local.min_blocks(),
+        cross: [group.crossover(), group.scatter_crossover()],
+    }
+}
 pub(crate) const LARGE_GRID: u32 = 16;
 const COLLECT_GRID_MAX: u32 = 64;
 const COLLECT_GRID_BYTES: usize = 1 << 20;
@@ -274,21 +295,20 @@ where
             let what = format!("p2p rank {rank} of {ranks} (supports 2..={MAX_RANKS})");
             return Err(Error::Comm(CommError::Fit(what)));
         }
-        let tune = Tune::of(knobs);
-        let most = tune.threads() as u32;
+        let resolved = resolve_knobs(knobs, &ctx.platform().arch);
         let limit = ctx.platform().limits.group_threads as u32;
-        let threads = (limit.min(most) & !31).max(32);
+        let threads = (limit.min(resolved.threads) & !31).max(32);
         let units = (ctx.platform().units as u32).max(1);
-        let grid_knob = tune.grid().map(|g| (g as u32).min(units));
+        let grid_knob = resolved.grid.map(|g| (g as u32).min(units));
         let large_grid = grid_knob.unwrap_or(LARGE_GRID.min(units));
         let collect_grid =
             grid_knob.unwrap_or((units / 2).clamp(LARGE_GRID, COLLECT_GRID_MAX).min(units));
-        let cross = [tune.crossover(), tune.scatter_crossover()];
+        let cross = resolved.cross;
         let (text, flags): (String, &[&str]) = if D::BACKEND == Gpu::Intel {
             (intel_source(), &["-cl-std=CL2.0"])
         } else {
             let options = Options::plain(backend::<D>()?);
-            let min_blocks = tune.min_blocks();
+            let min_blocks = resolved.min_blocks;
             let source = source();
             let flat = flatten("p2p.kernel", &source, &|_| None, &options)?.text;
             let text = match min_blocks {

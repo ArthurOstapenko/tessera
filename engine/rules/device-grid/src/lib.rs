@@ -10,6 +10,12 @@ pub mod whole;
 mod whole_test;
 
 use tessera_device::resident;
+use tessera_lower::Knobs;
+
+/// Binds device `chip` with no row scope for resident collectives.
+pub(crate) fn chip_knobs(knobs: &Knobs, chip: &str) -> Knobs {
+    knobs.for_plan(None, chip)
+}
 
 /// Bytes of `prim::Timing` (`enabled`, `waited`, `moved`, `t0`, `t1`).
 pub(crate) const TIMING_BYTES: usize = 40;

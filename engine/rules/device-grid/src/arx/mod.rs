@@ -22,15 +22,15 @@ pub fn source() -> (&'static str, &'static str, &'static str) {
 }
 const THREADS: u32 = 256;
 /// Byte threshold switching from one-shot to two-shot RS/AG.
-const TWO_SHOT_BYTES: usize = 512 << 10;
+pub(crate) const TWO_SHOT_BYTES: usize = 512 << 10;
 /// Single-lane inline-tail threshold for small one-shot mesh sums.
-const SINGLE_LANE_BYTES: usize = 128 << 10;
+pub(crate) const SINGLE_LANE_BYTES: usize = 128 << 10;
 /// Single-CTA threshold for tiny one-shot sums.
-const SINGLE_CTA_BYTES: usize = 16 << 10;
+pub(crate) const SINGLE_CTA_BYTES: usize = 16 << 10;
 /// Flag bit in `lanes` arg selecting single-lane small-message send.
 const LANES_SINGLE_BIT: u32 = 1 << 16;
 /// Wire-byte threshold switching gather_rows to 8-piece pipelining.
-const PIPE_GATHER_BYTES: usize = 1 << 20;
+pub(crate) const PIPE_GATHER_BYTES: usize = 1 << 20;
 /// Ranks may still load when the first sum starts.
 const TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -43,6 +43,33 @@ tessera_lower::knob_table! {
     single_cta_bytes = SINGLE_CTA_BYTES, knob 0..=128 << 20;
     pipe_gather_bytes = PIPE_GATHER_BYTES, knob 0..=128 << 20;
     min_blocks, knob 1..=16, unset;
+}
+
+/// Rank-local launch knobs and group-wide wire protocol thresholds.
+pub(crate) struct ArxKnobs {
+    pub min_blocks: Option<usize>,
+    pub max_grid_cap: u32,
+    pub gather_max_grid: u32,
+    pub single_cta_bytes: usize,
+    pub two_shot_bytes: usize,
+    pub single_lane_bytes: usize,
+    pub pipe_gather_bytes: usize,
+}
+
+/// Resolves local launch knobs by `chip`, protocol thresholds group-wide.
+pub(crate) fn resolve_knobs(knobs: &Knobs, arch: &str, default_grid: u32) -> ArxKnobs {
+    let scoped = crate::chip_knobs(knobs, arch);
+    let local = Tune::of(&scoped);
+    let group = Tune::of(knobs);
+    ArxKnobs {
+        min_blocks: local.min_blocks(),
+        max_grid_cap: local.max_grid(|| default_grid as usize) as u32,
+        gather_max_grid: local.gather_max_grid(|| default_grid as usize) as u32,
+        single_cta_bytes: local.single_cta_bytes(),
+        two_shot_bytes: group.two_shot_bytes(),
+        single_lane_bytes: group.single_lane_bytes(),
+        pipe_gather_bytes: group.pipe_gather_bytes(),
+    }
 }
 
 /// Index of `wire` in a bf16, f32, fp8 kernel array.
@@ -92,7 +119,7 @@ fn send_fit(wire: DType, ranks: usize) -> usize {
 }
 
 /// Computes `(step_elems, use_two_shot)` for the next `launch_sum` chunk.
-pub(super) fn sum_chunk(
+pub(crate) fn sum_chunk(
     rem: usize,
     wire: DType,
     ranks: usize,
@@ -119,7 +146,7 @@ pub(super) fn sum_chunk(
 }
 
 /// Whether one-shot mesh traffic uses the single-lane inline-tail path.
-pub(super) fn use_single_lane(mesh: bool, bytes: usize, single_lane_bytes: usize) -> bool {
+pub(crate) fn use_single_lane(mesh: bool, bytes: usize, single_lane_bytes: usize) -> bool {
     let fits = bytes
         .checked_next_multiple_of(8)
         .and_then(|tail| tail.checked_add(8))
@@ -133,7 +160,7 @@ pub(super) fn use_single_cta(bytes: usize, single_cta_bytes: usize) -> bool {
 }
 
 /// Whether `gather_rows` switches to 8-piece pipelining for `elems` on `wire`.
-pub(super) fn use_pipe_gather(wire: DType, elems: usize, pipe_gather_bytes: usize) -> bool {
+pub(crate) fn use_pipe_gather(wire: DType, elems: usize, pipe_gather_bytes: usize) -> bool {
     wire_bytes(wire, elems) > pipe_gather_bytes
 }
 
@@ -200,8 +227,9 @@ where
         .text;
         let mem = link.mem();
         let ring_rs = !mem.mesh && mem.ranks == 4;
-        let tune = Tune::of(knobs);
-        let mb_str = tune.min_blocks().map(|v| v.to_string());
+        let default_grid = (ctx.platform().units as u32).clamp(16, 48);
+        let resolved = resolve_knobs(knobs, &ctx.platform().arch, default_grid);
+        let mb_str = resolved.min_blocks.map(|v| v.to_string());
         let mut defs: Vec<(&str, &str)> = Vec::new();
         if let Some(v) = mb_str.as_deref() {
             defs.push(("ARX_MIN_BLOCKS", v));
@@ -213,13 +241,12 @@ where
             let prefix = tessera_lower::define_prefix(defs).expect("valid cuda define");
             text = format!("{prefix}{text}");
         }
-        let default_grid = (ctx.platform().units as u32).clamp(16, 48);
-        let max_grid_cap = tune.max_grid(|| default_grid as usize) as u32;
-        let gather_max_grid = tune.gather_max_grid(|| default_grid as usize) as u32;
-        let two_shot_bytes = tune.two_shot_bytes();
-        let single_lane_bytes = tune.single_lane_bytes();
-        let single_cta_bytes = tune.single_cta_bytes();
-        let pipe_gather_bytes = tune.pipe_gather_bytes();
+        let max_grid_cap = resolved.max_grid_cap;
+        let gather_max_grid = resolved.gather_max_grid;
+        let two_shot_bytes = resolved.two_shot_bytes;
+        let single_lane_bytes = resolved.single_lane_bytes;
+        let single_cta_bytes = resolved.single_cta_bytes;
+        let pipe_gather_bytes = resolved.pipe_gather_bytes;
         let wired = |base: &str| -> Result<[<D as Device>::Kernel; 3], Error> {
             let k = |w: &str| ctx.compile(&text, &format!("tessera_arx_{base}_{w}"));
             Ok([k("bf16")?, k("f32")?, k("fp8")?])

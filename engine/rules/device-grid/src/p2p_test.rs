@@ -1,8 +1,13 @@
+use crate::arx::{
+    PIPE_GATHER_BYTES, SINGLE_CTA_BYTES, SINGLE_LANE_BYTES, TWO_SHOT_BYTES,
+    resolve_knobs as arx_resolve_knobs, sum_chunk, use_pipe_gather, use_single_lane,
+};
 use crate::p2p::{
     CROSS, CROSSOVER, LARGE_GRID, SLOT_BYTES, Schedule, ack_offset, area_bytes, intel_source, pick,
-    source, wire_bytes,
+    resolve_knobs as p2p_resolve_knobs, source, wire_bytes,
 };
 use tessera_device::{Backend, Options, flatten};
+use tessera_lower::Knobs;
 use tessera_mem::DType;
 
 #[test]
@@ -78,4 +83,126 @@ fn p2p_layout_and_schedule() {
             "elems={elems} wire={wire:?}"
         );
     }
+}
+
+#[test]
+fn collective_chip_scoping() {
+    let mut knobs = Knobs::default();
+    // Rank-local launch knobs may vary by chip.
+    for spec in [
+        "grid_sum:threads=256,chip=sm_121",
+        "grid_sum:share=4,chip=sm_121",
+        "p2p_sum:threads=128,chip=sm_121",
+        "p2p_sum:grid=8,chip=sm_121",
+        "p2p_sum:min_blocks=4,chip=sm_121",
+        "arx_sum:single_cta_bytes=32768,chip=sm_121",
+        "arx_sum:max_grid=24,chip=sm_121",
+        "arx_sum:gather_max_grid=20,chip=sm_121",
+        "arx_sum:min_blocks=2,chip=sm_121",
+        // Peer-visible protocol switches stay group-wide across mixed chips.
+        "p2p_sum:crossover=131072,chip=sm_121",
+        "p2p_sum:scatter_crossover=16384,chip=sm_121",
+        "arx_sum:two_shot_bytes=4096,chip=sm_121",
+        "arx_sum:single_lane_bytes=4096,chip=sm_121",
+        "arx_sum:pipe_gather_bytes=4096,chip=sm_121",
+        // Row-scoped entries do not match rowless resident collectives.
+        "arx_sum:max_grid=12,rows=1..4,chip=sm_121",
+    ] {
+        knobs.parse(spec).unwrap();
+    }
+
+    let hit_k = crate::chip_knobs(&knobs, "sm_121");
+    let miss_k = crate::chip_knobs(&knobs, "sm_120");
+    let hit_grid = crate::sums::Tune::of(&hit_k);
+    let miss_grid = crate::sums::Tune::of(&miss_k);
+    assert_eq!((hit_grid.threads(), hit_grid.share()), (256, 4));
+    assert_eq!((miss_grid.threads(), miss_grid.share()), (512, 64));
+
+    let (p2p_a, p2p_b) = (
+        p2p_resolve_knobs(&knobs, "sm_121"),
+        p2p_resolve_knobs(&knobs, "sm_120"),
+    );
+    assert_eq!(
+        (p2p_a.threads, p2p_a.grid, p2p_a.min_blocks),
+        (128, Some(8), Some(4)),
+    );
+    assert_eq!(
+        (p2p_b.threads, p2p_b.grid, p2p_b.min_blocks),
+        (256, None, None),
+    );
+    assert_eq!((p2p_a.cross, p2p_b.cross), (CROSS, CROSS));
+    assert_eq!(
+        pick(64 << 10, 64 << 10, 4, Schedule::Auto, p2p_a.cross),
+        pick(64 << 10, 64 << 10, 4, Schedule::Auto, p2p_b.cross),
+    );
+
+    let (arx_a, arx_b) = (
+        arx_resolve_knobs(&knobs, "sm_121", 32),
+        arx_resolve_knobs(&knobs, "sm_120", 32),
+    );
+    assert_eq!(
+        (
+            arx_a.single_cta_bytes,
+            arx_a.max_grid_cap,
+            arx_a.gather_max_grid,
+            arx_a.min_blocks,
+        ),
+        (32768, 24, 20, Some(2)),
+    );
+    assert_eq!(
+        (
+            arx_b.single_cta_bytes,
+            arx_b.max_grid_cap,
+            arx_b.gather_max_grid,
+            arx_b.min_blocks,
+        ),
+        (SINGLE_CTA_BYTES, 32, 32, None),
+    );
+    assert_eq!(
+        (
+            arx_a.two_shot_bytes,
+            arx_a.single_lane_bytes,
+            arx_a.pipe_gather_bytes,
+        ),
+        (TWO_SHOT_BYTES, SINGLE_LANE_BYTES, PIPE_GATHER_BYTES),
+    );
+    assert_eq!(
+        (
+            arx_b.two_shot_bytes,
+            arx_b.single_lane_bytes,
+            arx_b.pipe_gather_bytes,
+        ),
+        (TWO_SHOT_BYTES, SINGLE_LANE_BYTES, PIPE_GATHER_BYTES),
+    );
+    assert_eq!(
+        sum_chunk(16384, DType::F32, 4, true, arx_a.two_shot_bytes),
+        sum_chunk(16384, DType::F32, 4, true, arx_b.two_shot_bytes),
+    );
+    assert_eq!(
+        use_single_lane(true, 64 << 10, arx_a.single_lane_bytes),
+        use_single_lane(true, 64 << 10, arx_b.single_lane_bytes),
+    );
+    assert_eq!(
+        use_pipe_gather(DType::Bf16, 64 << 10, arx_a.pipe_gather_bytes),
+        use_pipe_gather(DType::Bf16, 64 << 10, arx_b.pipe_gather_bytes),
+    );
+
+    // Unscoped protocol overrides shift every rank identically.
+    knobs.parse("p2p_sum:crossover=131072").unwrap();
+    knobs.parse("arx_sum:two_shot_bytes=4096").unwrap();
+    let (p2p_ga, p2p_gb) = (
+        p2p_resolve_knobs(&knobs, "sm_121"),
+        p2p_resolve_knobs(&knobs, "sm_120"),
+    );
+    assert_eq!(
+        pick(64 << 10, 64 << 10, 4, Schedule::Auto, p2p_ga.cross),
+        (0, 1),
+    );
+    assert_eq!(p2p_ga.cross, p2p_gb.cross);
+    let (arx_ga, arx_gb) = (
+        arx_resolve_knobs(&knobs, "sm_121", 32),
+        arx_resolve_knobs(&knobs, "sm_120", 32),
+    );
+    assert!(sum_chunk(16384, DType::F32, 4, true, arx_ga.two_shot_bytes).1);
+    assert_eq!(arx_ga.two_shot_bytes, arx_gb.two_shot_bytes);
 }

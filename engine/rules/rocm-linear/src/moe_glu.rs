@@ -311,7 +311,7 @@ pub(crate) fn propose_glu(
     }
     let grouped = gate.count <= MAX_GROUP_EXPERTS && gate.rows >= 16;
     let bm = if grouped { GROUPED_BM } else { 0 };
-    let ks = pick_ks(&tree.knobs, gate);
+    let ks = pick_ks(&tree.knobs, target, gate);
     let ids = if grouped {
         Read::Draft(0)
     } else {

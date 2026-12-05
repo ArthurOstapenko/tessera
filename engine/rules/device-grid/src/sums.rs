@@ -287,7 +287,8 @@ where
     L: Link + 'static,
 {
     let options = Options::plain(tessera_device::resident::backend::<D>()?);
-    let tune = Tune::of(knobs);
+    let scoped = crate::chip_knobs(knobs, &ctx.platform().arch);
+    let tune = Tune::of(&scoped);
     let most = tune.threads() as u32;
     let limit = ctx.platform().limits.group_threads as u32;
     let threads = (limit.min(most) & !31).max(32);
