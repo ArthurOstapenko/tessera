@@ -20,13 +20,13 @@ pub trait Interleave: Send {
 }
 
 /// Decode rounds follow each large prefill chunk.
-pub(crate) struct Cooldown {
+pub struct Cooldown {
     /// A prompt this near its end skips the wait.
-    pub quick: usize,
+    pub(crate) quick: usize,
     /// Prefill rows that earn one decode round.
-    pub rows: usize,
+    pub(crate) rows: usize,
     /// Most decode rounds after one chunk.
-    pub most: usize,
+    pub(crate) most: usize,
     wait: usize,
 }
 

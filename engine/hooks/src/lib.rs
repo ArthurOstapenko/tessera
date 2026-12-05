@@ -10,9 +10,15 @@ pub mod adaptive;
 #[cfg(test)]
 mod adaptive_test;
 pub mod dfly;
+pub mod draft_vocab;
+#[cfg(test)]
+mod draft_vocab_test;
 pub mod guide;
 #[cfg(test)]
 mod guide_test;
+pub mod interleave;
+#[cfg(test)]
+mod interleave_test;
 pub mod kept;
 #[cfg(test)]
 mod kept_test;
