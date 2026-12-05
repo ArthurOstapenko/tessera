@@ -236,10 +236,7 @@ fn nested(
         && mid_step.is_multiple_of(4)
         && upper_step.is_multiple_of(4)
         && outer_step.is_multiple_of(4);
-    let target = tessera_lower::module::Target {
-        rows: (len / inner.max(1)) as u64,
-        chip: &tree.chip,
-    };
+    let target = crate::plan_target(tree, len / inner.max(1));
     let tune = Tune::at(&tree.knobs, target);
     let tile = if !wide
         && inner_step == 1

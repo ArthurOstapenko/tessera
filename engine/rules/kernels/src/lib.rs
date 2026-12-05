@@ -32,6 +32,7 @@ pub use hadamard::{BLOCK, spin, spin_inline};
 pub use norm::rms_norm::RmsNorm;
 
 use tessera_lower::form::{Load as Stored, plain, writable};
+pub(crate) use tessera_lower::plan_target;
 use tessera_work::{Load, Ops};
 
 /// Coerces input and output forms to supported plain/writable float forms.

@@ -3,7 +3,6 @@
 use crate::argmax::u32_out;
 use tessera_graph::{Act, DimExpr, Op, Stage, View};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
-use tessera_lower::module::Target;
 use tessera_lower::{
     Arg, Draft, GUESS, Kernel, Launch, Load, Read, Shape, Step, T, Term, Tree, load_key, sites,
 };
@@ -236,10 +235,7 @@ pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft
         first,
         whole,
     } = tree.site(at)?;
-    let target = Target {
-        rows: rows as u64,
-        chip: &tree.chip,
-    };
+    let target = crate::plan_target(tree, rows);
     let tune = port.tune(&tree.knobs, &target);
     if top_k != 1 || rows == 0 || rows > tune.rows() || width < MIN_WIDTH {
         return None;

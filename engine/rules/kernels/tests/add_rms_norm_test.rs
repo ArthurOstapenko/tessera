@@ -30,41 +30,33 @@ fn gpu_device() -> Device {
     Device::default().on(gpu)
 }
 
-/// Two-output residual add and RMS norm graph.
-fn two_output_graph(width: u64, weighted: bool, add3: bool) -> Graph {
-    let m = Model::new(vec![Dim::bounded(Rows, 64), Dim::fixed(Hidden, width)]);
-    let nw: NormWeight = declare(&m);
-    let port = || Port {
+/// Logits f32 port for `[Rows, Hidden]`.
+fn logits_port() -> Port {
+    Port {
         role: Role::Logits,
         ty: TensorType::new([Rows, Hidden], DType::F32),
-    };
-    let [x, a, b] = m.entry(EntryKind::Forward, [port(), port(), port()]);
-    let h = if add3 { x.add(&a.add(&b)) } else { x.add(&a) };
-    let normed = if weighted {
-        h.rms_norm(&nw.w, 1e-5)
-    } else {
-        h.rms(1e-5)
-    };
-    // Both residual and normed values are live outputs.
-    m.finish([(Role::Logits, &normed), (Role::Logits, &h)])
+    }
 }
 
-/// One-output residual add and RMS norm graph.
-fn one_output_graph(width: u64, weighted: bool, add3: bool) -> Graph {
+/// Residual add and RMS norm graph with optional live residual.
+fn res_norm_graph(width: u64, weighted: bool, add3: bool, save_sum: bool) -> Graph {
     let m = Model::new(vec![Dim::bounded(Rows, 64), Dim::fixed(Hidden, width)]);
     let nw: NormWeight = declare(&m);
-    let port = || Port {
-        role: Role::Logits,
-        ty: TensorType::new([Rows, Hidden], DType::F32),
-    };
-    let [x, a, b] = m.entry(EntryKind::Forward, [port(), port(), port()]);
+    let [x, a, b] = m.entry(
+        EntryKind::Forward,
+        [logits_port(), logits_port(), logits_port()],
+    );
     let h = if add3 { x.add(&a.add(&b)) } else { x.add(&a) };
     let normed = if weighted {
         h.rms_norm(&nw.w, 1e-5)
     } else {
         h.rms(1e-5)
     };
-    m.finish([(Role::Logits, &normed)])
+    if save_sum {
+        m.finish([(Role::Logits, &normed), (Role::Logits, &h)])
+    } else {
+        m.finish([(Role::Logits, &normed)])
+    }
 }
 
 /// Runs `g` against `tessera_interp` and checks output parity.
@@ -108,67 +100,36 @@ fn assert_parity(
 #[test]
 fn two_output_parity() {
     let device = gpu_device();
-    // Single-row block mode at GLM-5.3 hidden width 6144.
-    let g_wide = two_output_graph(6144, true, false);
-    assert_parity(&g_wide, 1, &device, 1e-4, |plan| {
-        assert_eq!(
-            plan.steps.len(),
-            1,
-            "expected 1 fused launch: {:?}",
-            plan.steps
-        );
-        assert_eq!(plan.steps[0].rule, "add_rms_norm");
-        assert_eq!(plan.steps[0].kernel.name(), "block_add_norm_save");
-        assert_eq!(plan.steps[0].also.len(), 1);
-    });
-    // Multi-row block mode (4 rows x 1024).
-    let g_mid = two_output_graph(1024, true, false);
-    assert_parity(&g_mid, 4, &device, 1e-4, |plan| {
-        assert_eq!(plan.steps.len(), 1);
-        assert_eq!(plan.steps[0].kernel.name(), "block_add_norm_save");
-        assert_eq!(plan.steps[0].also.len(), 1);
-    });
-    // Multi-row lane mode (20 rows x 512).
-    let g_lane = two_output_graph(512, true, false);
-    assert_parity(&g_lane, 20, &device, 1e-4, |plan| {
-        assert_eq!(plan.steps.len(), 1);
-        assert_eq!(plan.steps[0].kernel.name(), "lane_add_norm_save");
-        assert_eq!(plan.steps[0].also.len(), 1);
-    });
-    // Small width lane mode, unweighted rms.
-    let g_small = two_output_graph(64, false, false);
-    assert_parity(&g_small, 1, &device, 1e-4, |plan| {
-        assert_eq!(plan.steps.len(), 1);
-        assert_eq!(plan.steps[0].kernel.name(), "lane_add_rms_save");
-        assert_eq!(plan.steps[0].also.len(), 1);
-    });
-    // Wide row exceeding register cache falls back cleanly.
-    let g_huge = two_output_graph(9216, true, false);
-    assert_parity(&g_huge, 1, &device, 1e-4, |plan| {
-        assert_eq!(plan.steps.len(), 1);
-        assert_eq!(plan.steps[0].kernel.name(), "block_add_norm_save");
-        assert_eq!(plan.steps[0].also.len(), 1);
-    });
+    for (width, rows, weighted, want) in [
+        (6144, 1, true, "block_add_norm_save"),
+        (1024, 4, true, "block_add_norm_save"),
+        (512, 20, true, "lane_add_norm_save"),
+        (64, 1, false, "lane_add_rms_save"),
+        (9216, 1, true, "block_add_norm_save"),
+    ] {
+        let g = res_norm_graph(width, weighted, false, true);
+        assert_parity(&g, rows, &device, 1e-4, |plan| {
+            assert_eq!(plan.steps.len(), 1, "expected 1 launch: {:?}", plan.steps);
+            assert_eq!(plan.steps[0].rule, "add_rms_norm");
+            assert_eq!(plan.steps[0].kernel.name(), want);
+            assert_eq!(plan.steps[0].also.len(), 1);
+        });
+    }
 }
 
 #[test]
 fn add3_norm_parity() {
     let device = gpu_device();
     // Three-addend two-output MoE residual pattern.
-    let g_moe = two_output_graph(1024, true, true);
+    let g_moe = res_norm_graph(1024, true, true, true);
     assert_parity(&g_moe, 2, &device, 1e-4, |plan| {
-        assert_eq!(
-            plan.steps.len(),
-            1,
-            "expected 1 fused add3 launch: {:?}",
-            plan.steps
-        );
+        assert_eq!(plan.steps.len(), 1, "expected 1 launch: {:?}", plan.steps);
         assert_eq!(plan.steps[0].rule, "add_rms_norm");
         assert_eq!(plan.steps[0].kernel.name(), "block_add3_norm_save");
         assert_eq!(plan.steps[0].also.len(), 1);
     });
     // Three-addend one-output final norm pattern.
-    let g_final = one_output_graph(1024, true, true);
+    let g_final = res_norm_graph(1024, true, true, false);
     assert_parity(&g_final, 1, &device, 1e-4, |plan| {
         assert_eq!(plan.steps.len(), 1);
         assert_eq!(plan.steps[0].kernel.name(), "block_add3_norm");
@@ -179,7 +140,7 @@ fn add3_norm_parity() {
 #[test]
 fn one_output_parity() {
     let device = gpu_device();
-    let g = one_output_graph(64, true, false);
+    let g = res_norm_graph(64, true, false, false);
     assert_parity(&g, 3, &device, 1e-4, |plan| {
         assert_eq!(plan.steps.len(), 1);
         assert_eq!(plan.steps[0].kernel.name(), "lane_add_norm");
@@ -189,28 +150,20 @@ fn one_output_parity() {
 
 #[test]
 fn narrow_form_parity() {
+    let g = res_norm_graph(512, true, false, true);
     // Mixed bf16 activations with f32 residual stream.
     let pins_mixed = Pins::all(BF16_FORM)
         .activations(BF16_FORM)
         .site(Site::Residual, F32_FORM);
-    let device_mixed = gpu_device().pinned(pins_mixed);
-    let g = two_output_graph(512, true, false);
-    assert_parity(&g, 2, &device_mixed, 2e-2, |plan| {
-        let fused = plan.steps.iter().find(|s| s.rule == "add_rms_norm");
-        assert!(fused.is_some(), "expected add_rms_norm in {:?}", plan.steps);
+    assert_parity(&g, 2, &gpu_device().pinned(pins_mixed), 2e-2, |plan| {
+        assert!(plan.steps.iter().any(|s| s.rule == "add_rms_norm"));
     });
     // All bf16 outputs so pass 2 recomputes in f32.
     let pins_bf16 = Pins::all(BF16_FORM)
         .activations(BF16_FORM)
         .outputs(BF16_FORM);
-    let device_bf16 = gpu_device().pinned(pins_bf16);
-    assert_parity(&g, 2, &device_bf16, 5e-2, |plan| {
-        assert_eq!(
-            plan.steps.len(),
-            1,
-            "expected 1 bf16 fused launch: {:?}",
-            plan.steps
-        );
+    assert_parity(&g, 2, &gpu_device().pinned(pins_bf16), 5e-2, |plan| {
+        assert_eq!(plan.steps.len(), 1);
         assert_eq!(plan.steps[0].rule, "add_rms_norm");
         assert_eq!(plan.steps[0].also.len(), 1);
     });
@@ -218,14 +171,8 @@ fn narrow_form_parity() {
     let pins_fp8 = Pins::all(BF16_FORM)
         .activations(FP8_FORM)
         .site(Site::Residual, F32_FORM);
-    let device_fp8 = gpu_device().pinned(pins_fp8);
-    assert_parity(&g, 2, &device_fp8, 2e-1, |plan| {
-        let fused = plan.steps.iter().find(|s| s.rule == "add_rms_norm");
-        assert!(
-            fused.is_some(),
-            "expected add_rms_norm for fp8 in {:?}",
-            plan.steps
-        );
+    assert_parity(&g, 2, &gpu_device().pinned(pins_fp8), 2e-1, |plan| {
+        assert!(plan.steps.iter().any(|s| s.rule == "add_rms_norm"));
     });
 }
 
@@ -234,22 +181,14 @@ fn early_reader_parity() {
     // An earlier outside reader of `h` blocks fusion safely.
     let m = Model::new(vec![Dim::bounded(Rows, 8), Dim::fixed(Hidden, 64)]);
     let nw: NormWeight = declare(&m);
-    let port = || Port {
-        role: Role::Logits,
-        ty: TensorType::new([Rows, Hidden], DType::F32),
-    };
-    let [x, a] = m.entry(EntryKind::Forward, [port(), port()]);
+    let [x, a] = m.entry(EntryKind::Forward, [logits_port(), logits_port()]);
     let h = x.add(&a);
     let early = h.act(Act::Silu);
     let normed = h.rms_norm(&nw.w, 1e-5);
     let g = m.finish([(Role::Logits, &early.add(&normed))]);
     let device = gpu_device();
     assert_parity(&g, 2, &device, 1e-4, |plan| {
-        assert!(
-            plan.steps.iter().all(|s| s.rule != "add_rms_norm"),
-            "must not absorb h past earlier reader: {:?}",
-            plan.steps
-        );
+        assert!(plan.steps.iter().all(|s| s.rule != "add_rms_norm"));
     });
 }
 
@@ -260,11 +199,7 @@ fn solo_norm_graph(max_rows: u64, width: u64, weighted: bool) -> Graph {
         Dim::fixed(Hidden, width),
     ]);
     let nw: NormWeight = declare(&m);
-    let port = Port {
-        role: Role::Logits,
-        ty: TensorType::new([Rows, Hidden], DType::F32),
-    };
-    let [x] = m.entry(EntryKind::Forward, [port]);
+    let [x] = m.entry(EntryKind::Forward, [logits_port()]);
     let normed = if weighted {
         x.rms_norm(&nw.w, 1e-5)
     } else {
@@ -292,11 +227,7 @@ fn cached_lane_norm_parity() {
     // Fused add_rms_norm still beats map + cached block_norm at 2048 rows.
     let m = Model::new(vec![Dim::bounded(Rows, 2048), Dim::fixed(Hidden, 6144)]);
     let nw: NormWeight = declare(&m);
-    let port = || Port {
-        role: Role::Logits,
-        ty: TensorType::new([Rows, Hidden], DType::F32),
-    };
-    let [x, a] = m.entry(EntryKind::Forward, [port(), port()]);
+    let [x, a] = m.entry(EntryKind::Forward, [logits_port(), logits_port()]);
     let h = x.add(&a);
     let g = m.finish([(Role::Logits, &h.rms_norm(&nw.w, 1e-5)), (Role::Logits, &h)]);
     let plan = lower(&g, 0, &[(Rows, 2048)], &device).unwrap();
@@ -316,17 +247,9 @@ fn plus_one_rms_parity() {
     for (width, rows, want) in [(128, 8, "lane_norm1"), (1536, 4, "block_norm1")] {
         let m = Model::new(vec![Dim::bounded(Rows, 64), Dim::fixed(Hidden, width)]);
         let nw: PlusOneWeight = declare(&m);
-        let ty = TensorType::new([Rows, Hidden], DType::F32);
-        let [x] = m.entry(
-            EntryKind::Forward,
-            [Port {
-                role: Role::Logits,
-                ty,
-            }],
-        );
+        let [x] = m.entry(EntryKind::Forward, [logits_port()]);
         let r = x.rms(1e-5);
-        let normed = r.add(&r.mul_vector(&nw.w));
-        let g = m.finish([(Role::Logits, &normed)]);
+        let g = m.finish([(Role::Logits, &r.add(&r.mul_vector(&nw.w)))]);
         assert_parity(&g, rows, &device, 1e-4, |plan| {
             assert_eq!(plan.steps.len(), 1);
             assert_eq!(plan.steps[0].kernel.name(), want);
@@ -335,15 +258,13 @@ fn plus_one_rms_parity() {
     // Fused residual add and (1 + w) RMS norm.
     let m = Model::new(vec![Dim::bounded(Rows, 64), Dim::fixed(Hidden, 1536)]);
     let nw: PlusOneWeight = declare(&m);
-    let port = || Port {
-        role: Role::Logits,
-        ty: TensorType::new([Rows, Hidden], DType::F32),
-    };
-    let [x, a] = m.entry(EntryKind::Forward, [port(), port()]);
+    let [x, a] = m.entry(EntryKind::Forward, [logits_port(), logits_port()]);
     let h = x.add(&a);
     let r = h.rms(1e-5);
-    let normed = r.add(&r.mul_vector(&nw.w));
-    let g = m.finish([(Role::Logits, &normed), (Role::Logits, &h)]);
+    let g = m.finish([
+        (Role::Logits, &r.add(&r.mul_vector(&nw.w))),
+        (Role::Logits, &h),
+    ]);
     assert_parity(&g, 4, &device, 1e-4, |plan| {
         assert_eq!(plan.steps.len(), 1);
         assert_eq!(plan.steps[0].kernel.name(), "block_add_norm1_save");
@@ -355,20 +276,17 @@ fn plus_one_rms_parity() {
         #[shape(Heads * Hidden)]
         w: tessera_trace::Vector,
     }
+    let grp_port = || Port {
+        role: Role::Logits,
+        ty: TensorType::new([Rows, Heads, Hidden], DType::F32),
+    };
     let m = Model::new(vec![
         Dim::bounded(Rows, 64),
         Dim::fixed(Heads, 4),
         Dim::fixed(Hidden, 128),
     ]);
     let gw: GroupedWeight = declare(&m);
-    let ty = TensorType::new([Rows, Heads, Hidden], DType::F32);
-    let [x] = m.entry(
-        EntryKind::Forward,
-        [Port {
-            role: Role::Logits,
-            ty: ty.clone(),
-        }],
-    );
+    let [x] = m.entry(EntryKind::Forward, [grp_port()]);
     let r = x.rms(1e-5).reshape(vec![Rows.into(), Heads * Hidden]);
     let g = m.finish([(Role::Logits, &r.add(&r.mul_vector(&gw.w)))]);
     assert_parity(&g, 4, &device, 1e-4, |plan| {
@@ -381,11 +299,7 @@ fn plus_one_rms_parity() {
         Dim::fixed(Hidden, 1536),
     ]);
     let gw: GroupedWeight = declare(&m);
-    let port = || Port {
-        role: Role::Logits,
-        ty: ty.clone(),
-    };
-    let [x, a] = m.entry(EntryKind::Forward, [port(), port()]);
+    let [x, a] = m.entry(EntryKind::Forward, [grp_port(), grp_port()]);
     let h = x.add(&a);
     let r = h.rms(1e-5).reshape(vec![Rows.into(), Heads * Hidden]);
     let g = m.finish([

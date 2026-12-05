@@ -2,7 +2,6 @@
 
 use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
-use tessera_lower::module::Target;
 use tessera_lower::{
     Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Tree, load_key, sites,
 };
@@ -279,10 +278,7 @@ pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft
         first,
         whole,
     } = tree.site(at)?;
-    let target = Target {
-        rows: rows as u64,
-        chip: &tree.chip,
-    };
+    let target = crate::plan_target(tree, rows);
     let text = Text {
         port,
         tune: port.tune(&tree.knobs, &target),
@@ -290,7 +286,7 @@ pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft
     if !(MIN_K..=text.tune.max_k()).contains(&k) || rows == 0 || width <= k {
         return None;
     }
-    let plan = PlanTune::of(&tree.knobs);
+    let plan = PlanTune::at(&tree.knobs, target);
     if width < plan.min_width() {
         return None;
     }

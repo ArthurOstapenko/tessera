@@ -4,7 +4,7 @@ use crate::io_name;
 use tessera_codegen::prelude::*;
 use tessera_graph::{DType, Op, Order, Pairs, Stage, View};
 use tessera_lower::form::{F32_FORM, Load as Stored, plain, writable};
-use tessera_lower::module::{LANES, Target};
+use tessera_lower::module::LANES;
 use tessera_lower::{
     Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term, ToArg, Tree,
     load_key, sites,
@@ -740,13 +740,15 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let xf = plain(tree.node(x).form);
     let of = writable(tree.node(at).form);
     let form = if xf.name() == of.name() { of } else { F32_FORM };
-    let threads = RopeTune::of(&tree.knobs).threads().unwrap_or(0);
-    let (a_draft, positions, adjacent) = match stage {
+    let (a_draft, positions, adjacent, threads) = match stage {
         Stage::Rope {
             theta,
             pairs,
             turned,
         } => {
+            let threads = RopeTune::at(&tree.knobs, crate::plan_target(tree, op_len))
+                .threads()
+                .unwrap_or(0);
             let angles = Angles {
                 count: op_len,
                 width,
@@ -758,6 +760,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 Draft::new(angles, [op], op_len * width),
                 op_len,
                 pairs == Pairs::Adjacent,
+                threads,
             )
         }
         Stage::Mrope {
@@ -768,6 +771,9 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         } => {
             let axes = *tree.node(op).shape.last()?;
             let positions = op_len / axes.max(1);
+            let threads = RopeTune::at(&tree.knobs, crate::plan_target(tree, positions))
+                .threads()
+                .unwrap_or(0);
             let angles = MropeAngles {
                 count: positions,
                 width,
@@ -782,6 +788,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 Draft::new(angles, [op], positions * width),
                 positions,
                 pairs == Pairs::Adjacent,
+                threads,
             )
         }
         _ => return None,
@@ -949,10 +956,7 @@ pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft
     if heads == 0 {
         return None;
     }
-    let target = Target {
-        rows: positions as u64,
-        chip: &tree.chip,
-    };
+    let target = crate::plan_target(tree, positions);
     let kernel = Ported {
         port,
         tune: port.tune(&tree.knobs, &target),

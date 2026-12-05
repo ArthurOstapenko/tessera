@@ -2,7 +2,6 @@
 
 use tessera_codegen::prelude::*;
 use tessera_graph::{Op, Order};
-use tessera_lower::module::Target;
 use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Shape, Step, T, Term, Tree};
 
 const GROUP: usize = 32;
@@ -257,10 +256,7 @@ pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft
     } else {
         return None;
     };
-    let target = Target {
-        rows: m as u64,
-        chip: &tree.chip,
-    };
+    let target = crate::plan_target(tree, m);
     let kernel = Ported {
         port,
         tune: port.tune(&tree.knobs, &target),

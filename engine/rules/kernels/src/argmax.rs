@@ -38,8 +38,8 @@ struct ArgmaxCfg {
 }
 
 impl ArgmaxCfg {
-    fn of(knobs: &Knobs) -> Option<Self> {
-        let tune = ArgmaxTune::of(knobs);
+    fn at(knobs: &Knobs, target: Target<'_>) -> Option<Self> {
+        let tune = ArgmaxTune::at(knobs, target);
         let cfg = Self {
             parts: tune.parts(),
             chunk_min_width: tune.chunk_min_width(),
@@ -530,7 +530,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         first,
         whole,
     } = tree.site(at)?;
-    let cfg = ArgmaxCfg::of(&tree.knobs)?;
+    let cfg = ArgmaxCfg::at(&tree.knobs, crate::plan_target(tree, rows))?;
     let parts = cfg.parts.min(width);
     let first_peaks = |parts: usize| {
         if width >= parts * 16 && rows <= (1 << 25) / parts.div_ceil(4) {
@@ -900,10 +900,7 @@ pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft
     if port.bf16 && !bf16 && form != F32_FORM.name() {
         return Some(Err(format!("{} unsupported form {form}", port.row.name)));
     }
-    let target = Target {
-        rows: rows as u64,
-        chip: &tree.chip,
-    };
+    let target = crate::plan_target(tree, rows);
     let tune = port.tune(&tree.knobs, &target);
     let pick = |stage, entry: &'static Entry, parts| {
         let (threads, group_bytes) = entry.size(tune);

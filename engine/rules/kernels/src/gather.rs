@@ -13,10 +13,7 @@ tessera_lower::knob_table! {
 }
 
 fn vector_width(tree: &Tree, rows: usize, width: usize) -> u32 {
-    let target = tessera_lower::module::Target {
-        rows: rows as u64,
-        chip: &tree.chip,
-    };
+    let target = crate::plan_target(tree, rows);
     match Tune::at(&tree.knobs, target).vector() {
         n @ (2 | 4) if width.is_multiple_of(n) => n as u32,
         _ => 1,

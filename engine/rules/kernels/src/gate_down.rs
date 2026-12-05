@@ -202,16 +202,16 @@ fn rms_warps(cfg: RowCfg, rows: usize, width: usize) -> u32 {
     }
 }
 
-fn rms_tree_changed(tree: &Tree, rows: usize, w_a: usize, w_b: usize) -> bool {
+fn rms_tree_changed(tree: &Tree, target: Target<'_>, rows: usize, w_a: usize, w_b: usize) -> bool {
     let def = RowCfg::default();
-    let lane = RowCfg::of(&tree.knobs, "lane_norm");
+    let lane = RowCfg::at(&tree.knobs, "lane_norm", target);
     if rms_warps(lane, rows, w_a) != rms_warps(def, rows, w_a)
         || rms_warps(lane, rows, w_b) != rms_warps(def, rows, w_b)
     {
         return true;
     }
     if w_a == w_b {
-        let pair = RowCfg::of(&tree.knobs, "pair_rms_concat");
+        let pair = RowCfg::at(&tree.knobs, "pair_rms_concat", target);
         if rms_warps(pair, rows * 2, w_a) != rms_warps(def, rows * 2, w_a)
             || rms_warps(def, rows * 2, w_a) != rms_warps(def, rows, w_a)
         {
@@ -289,18 +289,15 @@ pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft
     }
     let (a, stride_a, off_a) = peel_slice(tree, a_in, rows, w_a);
     let (b, stride_b, off_b) = peel_slice(tree, b_in, rows, w_b);
+    let target = crate::plan_target(tree, rows);
     if !stride_a.is_multiple_of(4)
         || !off_a.is_multiple_of(4)
         || !stride_b.is_multiple_of(4)
         || !off_b.is_multiple_of(4)
-        || rms_tree_changed(tree, rows, w_a, w_b)
+        || rms_tree_changed(tree, target, rows, w_a, w_b)
     {
         return None;
     }
-    let target = Target {
-        rows: rows as u64,
-        chip: &tree.chip,
-    };
     let plan = PlanTune::at(&tree.knobs, target);
     let small_max = plan.small_max_rows();
     let large_min = plan.large_min_rows();

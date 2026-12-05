@@ -92,10 +92,10 @@ fn softmax_launches(k: &Softmax, step: &Step) -> Vec<Launch> {
     )]
 }
 
-tessera_lower::stage_rule!("softmax", knobs: |site, knobs| {
+tessera_lower::stage_rule!("softmax", knobs: |site, knobs, target| {
     (site.stage == Stage::Softmax).then(|| Softmax {
         rows: site.len / site.width,
         width: site.width,
-        threads: Tune::of(knobs).threads().unwrap_or(0),
+        threads: Tune::at(knobs, target).threads().unwrap_or(0),
     })
 });

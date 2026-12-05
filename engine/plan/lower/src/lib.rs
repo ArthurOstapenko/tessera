@@ -28,7 +28,7 @@ pub use recipe::{
     Compute, Dtype, KNOB_TABLES, KNOBS, Knob, KnobRead, KnobTable, Knobs, Launching, Recipe, SITES,
     Scoped, Wires, find_knob, idle_knobs, knob_faults, knobs, labels, register_knob,
 };
-pub use rule::{Attn, Draft, Propose, Read, Rule, linked, rules};
+pub use rule::{Attn, Draft, Propose, Read, Rule, linked, plan_target, rules};
 pub use schedule::{peak, schedule, schedule_waves};
 pub use select::report_to;
 pub use select::{Home, Op, Rejection, Report, Selected, Val, Value, select};

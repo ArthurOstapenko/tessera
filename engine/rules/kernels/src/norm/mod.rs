@@ -10,6 +10,7 @@ pub(crate) mod rms_norm;
 use crate::AHEAD;
 use tessera_graph::{Op, View};
 use tessera_lower::form::{Load as Stored, plain};
+use tessera_lower::module::Target;
 use tessera_lower::{Knobs, T, Term, Tree};
 
 /// SIMD groups sharing one wide row in block mode.
@@ -101,12 +102,12 @@ macro_rules! read_row_cfg {
 }
 
 impl RowCfg {
-    /// Reads shape knobs for `kernel`, keeping defaults when unset.
-    pub(crate) fn of(knobs: &Knobs, kernel: &str) -> Self {
+    /// Reads shape knobs for `kernel` at `target`.
+    pub(crate) fn at(knobs: &Knobs, kernel: &str, target: Target<'_>) -> Self {
         match kernel {
-            "lane_norm" => read_row_cfg!(LaneNormTune::of(knobs)),
-            "add_rms_norm" => read_row_cfg!(AddRmsTune::of(knobs)),
-            "pair_rms_concat" => read_row_cfg!(PairRmsTune::of(knobs)),
+            "lane_norm" => read_row_cfg!(LaneNormTune::at(knobs, target)),
+            "add_rms_norm" => read_row_cfg!(AddRmsTune::at(knobs, target)),
+            "pair_rms_concat" => read_row_cfg!(PairRmsTune::at(knobs, target)),
             _ => Self::default(),
         }
     }

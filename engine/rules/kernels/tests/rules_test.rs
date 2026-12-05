@@ -17,6 +17,24 @@ use tessera_trace::{Act, EntryKind, Model, Pairs, Role};
 
 const SIZES: [(DimName, u64); 3] = [(Seqs, 2), (Rows, 3), (Context, 5)];
 
+/// GPU platform for cost-based lowering tests.
+fn cuda_gpu(arch: &str) -> Platform {
+    Platform {
+        backend: "cuda".into(),
+        arch: arch.into(),
+        name: "Test GPU".into(),
+        units: 128,
+        bandwidth: 1e12,
+        ..Platform::assumed(Limits::assumed())
+    }
+}
+
+/// Random f32 tensor drawn from `noise`.
+fn rand_f32(shape: Vec<usize>, noise: &mut Noise) -> Tensor {
+    let n: usize = shape.iter().product();
+    Tensor::f32(shape, (0..n).map(|_| noise.draw()).collect())
+}
+
 /// The bounds every shared graph here is built with.
 fn dims() -> Vec<Dim> {
     vec![
@@ -249,15 +267,8 @@ fn limits_bar_kernels() {
     let norm = plan.steps.iter().find(|s| s.kernel.name() == "lane_norm");
     assert_eq!(norm.unwrap().kernel.needs().lanes, 64);
     // An uncalibrated GPU picks lane_norm on wide rows.
-    let gpu = Platform {
-        backend: "cuda".into(),
-        name: "Test GPU".into(),
-        units: 128,
-        bandwidth: 1e12,
-        ..Platform::assumed(Limits::assumed())
-    };
     let wide_rows = graphs::rows(&dims(), 600);
-    let plan = lower(&wide_rows, 0, &SIZES, &Device::default().on(gpu)).unwrap();
+    let plan = lower(&wide_rows, 0, &SIZES, &Device::default().on(cuda_gpu(""))).unwrap();
     assert!(names(&plan).contains(&"lane_norm"));
 }
 
@@ -401,19 +412,13 @@ fn wide_kept_join_matches() {
         (7, 5, true, false),
     ] {
         let g = build(left, right, both);
-        let a = Tensor::f32(
-            vec![64, left as usize],
-            (0..64 * left as usize).map(|_| noise.draw()).collect(),
-        );
+        let a = rand_f32(vec![64, left as usize], &mut noise);
         let b_shape = if both {
             vec![64, right as usize]
         } else {
             vec![2, 32, right as usize]
         };
-        let b = Tensor::f32(
-            b_shape,
-            (0..64 * right as usize).map(|_| noise.draw()).collect(),
-        );
+        let b = rand_f32(b_shape, &mut noise);
         let slots: Vec<u32> = (0..2u32).flat_map(|s| vec![s; 32]).collect();
         let pos: Vec<u32> = (0..2).flat_map(|_| 0..32u32).collect();
         let inputs = [
@@ -574,14 +579,7 @@ fn kernel_launch_knobs() {
     knobs.parse("lane_norm:block_rows=64").unwrap();
     knobs.parse("lane_norm:ahead=2").unwrap();
     knobs.parse("softmax:threads=64").unwrap();
-    let gpu = Platform {
-        backend: "cuda".into(),
-        arch: "sm_90".into(),
-        name: "GPU".into(),
-        units: 128,
-        bandwidth: 1e12,
-        ..Platform::assumed(Limits::assumed())
-    };
+    let gpu = cuda_gpu("sm_90");
     let wide = graphs::rows(&dims(), 600);
     let base = lower(&wide, 0, &SIZES, &Device::default().on(gpu.clone())).unwrap();
     let mut tuned_dev = Device::default().on(gpu.clone());
@@ -653,12 +651,7 @@ fn gelu_and_mrope() {
                 .mrope(&coords, theta, sections, interleaved);
         let g = m.finish([(Role::Logits, &out)]);
         let rows = 5usize;
-        let x_val = Tensor::f32(
-            vec![rows, 2, width as usize],
-            (0..rows * 2 * width as usize)
-                .map(|_| noise.draw())
-                .collect(),
-        );
+        let x_val = rand_f32(vec![rows, 2, width as usize], &mut noise);
         let c_val = Tensor::u32(
             vec![rows, axes as usize],
             (0..rows * axes as usize)
@@ -722,19 +715,13 @@ fn fused_layer_norm() {
     let mut noise = Noise(29);
     let rows = 3usize;
     let width = 1152usize;
-    let a_val = Tensor::f32(
-        vec![rows, width],
-        (0..rows * width).map(|_| noise.draw()).collect(),
-    );
-    let b_val = Tensor::f32(
-        vec![rows, width],
-        (0..rows * width).map(|_| noise.draw()).collect(),
-    );
+    let a_val = rand_f32(vec![rows, width], &mut noise);
+    let b_val = rand_f32(vec![rows, width], &mut noise);
     let w_val = Tensor::f32(
         vec![width],
         (0..width).map(|_| 0.5 + noise.draw()).collect(),
     );
-    let bias_val = Tensor::f32(vec![width], (0..width).map(|_| noise.draw()).collect());
+    let bias_val = rand_f32(vec![width], &mut noise);
     let weights = [w_val, bias_val];
     let want = run(&g, &weights, 0, &[a_val.clone(), b_val.clone()]).unwrap();
     let views = [a_val.view(), b_val.view()];
@@ -752,14 +739,7 @@ fn fused_layer_norm() {
         }
     }
     // Wide rows above 2048 still stay in single-pass block mode.
-    let gpu = Platform {
-        backend: "cuda".into(),
-        name: "Test GPU".into(),
-        units: 128,
-        bandwidth: 1e12,
-        ..Platform::assumed(Limits::assumed())
-    };
-    let big = lower(&g, 0, &[(Rows, 4096)], &Device::default().on(gpu)).unwrap();
+    let big = lower(&g, 0, &[(Rows, 4096)], &Device::default().on(cuda_gpu(""))).unwrap();
     assert_eq!(names(&big), ["block_add_ln_bsave"]);
 }
 
@@ -815,26 +795,17 @@ fn fused_slice_ln() {
     ]);
     let mut noise = Noise(41);
     let rows = 5usize;
-    let qkv_v = Tensor::f32(
-        vec![rows, 432],
-        (0..rows * 432).map(|_| noise.draw()).collect(),
-    );
+    let qkv_v = rand_f32(vec![rows, 432], &mut noise);
     let rot_v = Tensor::u32(
         vec![rows, 2],
         (0..rows * 2).map(|i| (i % 7) as u32).collect(),
     );
-    let res_v = Tensor::f32(
-        vec![rows, 144],
-        (0..rows * 144).map(|_| noise.draw()).collect(),
-    );
-    let raw_v = Tensor::f32(
-        vec![rows, 144],
-        (0..rows * 144).map(|_| noise.draw()).collect(),
-    );
+    let res_v = rand_f32(vec![rows, 144], &mut noise);
+    let raw_v = rand_f32(vec![rows, 144], &mut noise);
     let ws = [
-        Tensor::f32(vec![144], (0..144).map(|_| noise.draw()).collect()),
+        rand_f32(vec![144], &mut noise),
         Tensor::f32(vec![144], (0..144).map(|_| 0.5 + noise.draw()).collect()),
-        Tensor::f32(vec![144], (0..144).map(|_| noise.draw()).collect()),
+        rand_f32(vec![144], &mut noise),
     ];
     let want = run(
         &g,

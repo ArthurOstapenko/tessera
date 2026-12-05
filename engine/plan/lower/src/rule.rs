@@ -396,7 +396,7 @@ macro_rules! stage_rule {
     ($name:literal, knobs: $kernel:expr) => {
         fn propose(tree: &$crate::Tree, at: $crate::T) -> Option<Vec<$crate::Draft>> {
             let site: $crate::sites::Stage = tree.site(at)?;
-            let kernel = $crate::rule::at_stage(&site, &tree.knobs, $kernel)?;
+            let kernel = $crate::rule::at_stage(tree, &site, $kernel)?;
             Some(vec![$crate::Draft::new(kernel, site.reads(), site.len)])
         }
 
@@ -420,13 +420,24 @@ pub fn at_site<R>(site: &crate::sites::Stage, f: impl FnOnce(&crate::sites::Stag
     f(site)
 }
 
-/// Types `f` for stage `site` and `knobs`.
+/// Knob target resolved against plan `Rows`, falling back to `fallback`.
+pub fn plan_target<'a>(tree: &'a crate::Tree<'_>, fallback: usize) -> crate::module::Target<'a> {
+    crate::module::Target {
+        rows: tree
+            .size(tessera_graph::DimName::Rows)
+            .unwrap_or(fallback as u64),
+        chip: &tree.chip,
+    }
+}
+
+/// Types `f` for stage `site`, `knobs`, and target.
 pub fn at_stage<R>(
+    tree: &crate::Tree,
     site: &crate::sites::Stage,
-    knobs: &crate::Knobs,
-    f: impl FnOnce(&crate::sites::Stage, &crate::Knobs) -> R,
+    f: impl FnOnce(&crate::sites::Stage, &crate::Knobs, crate::module::Target<'_>) -> R,
 ) -> R {
-    f(site, knobs)
+    let target = plan_target(tree, site.len / site.width.max(1));
+    f(site, &tree.knobs, target)
 }
 
 /// Every registered rule, in name order.

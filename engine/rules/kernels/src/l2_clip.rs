@@ -504,10 +504,7 @@ fn build_clip_drafts(
     eps: f32,
     log: Option<(T, usize, f32, f32)>,
 ) -> Option<Vec<Draft>> {
-    let target = tessera_lower::module::Target {
-        rows: rows as u64,
-        chip: &tree.chip,
-    };
+    let target = crate::plan_target(tree, rows);
     let min = Tune::at(&tree.knobs, target).lane_min();
     if width < min || !width.is_multiple_of(WIDE as usize) {
         return None;

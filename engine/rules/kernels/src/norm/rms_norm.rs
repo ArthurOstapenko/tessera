@@ -403,7 +403,11 @@ fn propose_pair(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let a_form = plain(tree.node(*a_raw).form);
     let b_form = plain(tree.node(*b_raw).form);
     let out_form = writable(node.form);
-    let cfg = RowCfg::of(&tree.knobs, "pair_rms_concat");
+    let cfg = RowCfg::at(
+        &tree.knobs,
+        "pair_rms_concat",
+        crate::plan_target(tree, rows),
+    );
     let block = cfg.use_block(rows * 2, width);
     let base = PairRmsConcat {
         lanes: tree.lanes,

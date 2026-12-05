@@ -216,7 +216,7 @@ mod lanes {
         if !width.is_multiple_of(WIDE as usize) {
             return None;
         }
-        let ahead = Tune::of(&tree.knobs).ahead() as u32;
+        let ahead = Tune::at(&tree.knobs, crate::plan_target(tree, rows)).ahead() as u32;
         let kernel = LaneSum {
             rows,
             width,

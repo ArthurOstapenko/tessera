@@ -3,7 +3,6 @@
 use tessera_codegen::prelude::*;
 use tessera_graph::{Op, Order};
 use tessera_lower::form::{Load as Stored, plain, writable};
-use tessera_lower::module::Target;
 use tessera_lower::sites::Near;
 use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Shape, Step, T, Term, Tree};
 
@@ -249,10 +248,7 @@ pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft
     if rows == 0 || cout == 0 {
         return None;
     }
-    let target = Target {
-        rows: rows as u64,
-        chip: &tree.chip,
-    };
+    let target = crate::plan_target(tree, rows);
     let k = Ported {
         port,
         tune: port.tune(&tree.knobs, &target),
