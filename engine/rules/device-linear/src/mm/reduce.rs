@@ -16,7 +16,7 @@ use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Step, 
     sizes = [self.m, self.n, self.ks],
     work = self.m * self.n * self.ks,
     accepts = mm_red_accepts,
-    emits = mm_red_emits,
+    emits = x_accepts(self.y_bf16, form),
     needs = mm_red_needs(self.rocm.is_some()),
     order = Order::PerConfig,
     source = red_source(self),
@@ -61,10 +61,6 @@ fn mm_red_accepts(r: &FastMmReduce, input: usize, form: &dyn Stored) -> bool {
     } else {
         form.name() == "f32"
     }
-}
-
-fn mm_red_emits(r: &FastMmReduce, form: &dyn Stored) -> bool {
-    x_accepts(r.y_bf16, form)
 }
 
 fn mm_red_needs(rocm: bool) -> Needs {

@@ -1,6 +1,6 @@
 //! CUDA BF16 stacked matmul with fused input/output view strides.
 
-use crate::needs;
+use crate::{WARPS, cuda_rule, needs};
 use tessera_graph::{Op, Order, View};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
@@ -13,7 +13,6 @@ const KERNEL: &str = include_str!("fused.cu");
 const BLOCK: usize = 128;
 const THREADS: usize = 256;
 const MMA16_THREADS: usize = 128;
-const WARPS: usize = 8;
 const MAX_GRID_Y: usize = 65_535;
 const P64_SMEM: usize = 2 * 64 * 36 * 4;
 const P16_SMEM: usize = (16 + 32) * 36 * 4;
@@ -633,4 +632,4 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     Some(drafts)
 }
 
-tessera_lower::rule!("stacked_fused", propose);
+cuda_rule!("stacked_fused", propose);

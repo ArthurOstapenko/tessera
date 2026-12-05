@@ -130,7 +130,7 @@ fn warped_entry(
     x_bf16: bool,
     y_bf16: bool,
 ) -> &'static str {
-    if warps == WARPS || !(1..=16).contains(&warps) {
+    if warps == WARPS {
         return base;
     }
     let io = usize::from(x_bf16) * 2 + usize::from(y_bf16);
@@ -142,7 +142,7 @@ fn int4_entry(k: usize, warps: usize, x_bf16: bool, y_bf16: bool) -> &'static st
         return warped_entry("tessera_gemv_int4", &INT4_ENTRIES, warps, x_bf16, y_bf16);
     }
     let io = usize::from(x_bf16) * 2 + usize::from(y_bf16);
-    INT4_K256_ENTRIES[warps.clamp(1, 16) - 1][io]
+    INT4_K256_ENTRIES[warps - 1][io]
 }
 
 fn spec(k: &FastGemv) -> Spec {
@@ -257,7 +257,7 @@ fn blk_def(kind: GemvKind) -> &'static str {
     sizes = [1, self.n, self.k],
     work = self.n * self.k,
     accepts = gemv_accepts,
-    emits = gemv_emits,
+    emits = x_accepts(self.y_bf16, form),
     needs = gemv_needs(self),
     order = Order::PerConfig,
     source = gemv_source(self),
@@ -311,10 +311,6 @@ fn gemv_accepts(k: &FastGemv, input: usize, form: &dyn Stored) -> bool {
         return form.name() == "f32";
     }
     weight_x_accepts(input, k.x_bf16, k.form, form)
-}
-
-fn gemv_emits(k: &FastGemv, form: &dyn Stored) -> bool {
-    x_accepts(k.y_bf16, form)
 }
 
 fn gemv_needs(k: &FastGemv) -> Needs {
@@ -420,13 +416,7 @@ pub(crate) fn peel_rms(tree: &Tree, raw_x: T, k: usize) -> Option<(T, f32)> {
 type GemvPick = (GemvKind, T, bool, Option<f32>);
 
 /// CUDA kind, peeled input, bf16 flag, and RMS eps.
-fn cuda_kind(
-    tree: &Tree,
-    mat: T,
-    n: usize,
-    k: usize,
-    _mode: u32,
-) -> Option<Result<GemvPick, String>> {
+fn cuda_kind(tree: &Tree, mat: T, n: usize, k: usize) -> Option<Result<GemvPick, String>> {
     let node = tree.node(mat);
     let (raw_x, w) = (node.args[0], node.args[1]);
     let bf16_tune = Bf16Tune::of(&tree.knobs);
@@ -549,7 +539,7 @@ fn check_gemv(
     let picked = if rocm {
         rocm_kind(tree, mat, n, k, mode).map(|r| r.map(|(k, b)| (k, x, b, None)))
     } else {
-        cuda_kind(tree, mat, n, k, mode)
+        cuda_kind(tree, mat, n, k)
     };
     let (kind, x, x_bf16, rms_eps) = match picked? {
         Ok(v) => v,

@@ -54,7 +54,7 @@ pub(crate) struct RopeTail {
     ],
     work = self.len * self.k,
     accepts = stacked_accepts,
-    emits = stacked_emits,
+    emits = x_accepts(self.y_bf16, form),
     needs = stacked_needs(self),
     order = Order::PerConfig,
     source = stacked_source_for(self),
@@ -127,10 +127,6 @@ fn stacked_accepts(k: &FastStacked, input: usize, form: &dyn Stored) -> bool {
         3 => form.name() == "u32",
         _ => form.name() == "f32",
     }
-}
-
-fn stacked_emits(k: &FastStacked, form: &dyn Stored) -> bool {
-    x_accepts(k.y_bf16, form)
 }
 
 pub(crate) fn stacked_needs(k: &FastStacked) -> Needs {

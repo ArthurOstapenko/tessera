@@ -329,7 +329,7 @@ fn bf16_ks(m: usize, n: usize, k: usize, target: usize) -> usize {
     sizes = [self.m, self.n, self.k],
     work = self.m * self.n * self.k,
     accepts = mm_accepts,
-    emits = mm_emits,
+    emits = x_accepts(self.y_bf16, form),
     needs = mm_needs(self),
     order = Order::PerConfig,
     source = self.kind.source(
@@ -368,10 +368,6 @@ fn mm_accepts(k: &FastMm, input: usize, form: &dyn Stored) -> bool {
         return epi_accepts(k.mode, input, 2, k.o_bf16, form);
     }
     weight_x_accepts(input, k.x_bf16, k.form, form)
-}
-
-fn mm_emits(k: &FastMm, form: &dyn Stored) -> bool {
-    x_accepts(k.y_bf16, form)
 }
 
 fn mm_needs(k: &FastMm) -> Needs {

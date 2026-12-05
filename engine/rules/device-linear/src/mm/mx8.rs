@@ -664,7 +664,7 @@ fn mxfp8_wide_site(tree: &Tree, mat: T) -> Option<MmSite> {
     let mut site = mm_site(tree, mat)?;
     let target = super::mm_target(tree, site.m);
     let mx_tune = Mxfp8Tune::at(&tree.knobs, target);
-    let tall_rows = mx_tune.tall_rows().min(32);
+    let tall_rows = mx_tune.tall_rows();
     if site.form.name() != "mxfp8"
         || site.m > 64
         || fit_splits(Mxfp8SkTune::at(&tree.knobs, target).splits(), site.k / 256).is_some()

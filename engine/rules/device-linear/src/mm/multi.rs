@@ -19,8 +19,8 @@ use tessera_lower::{
     sizes = [self.m, self.total_n(), self.k],
     work = self.m * self.total_n() * self.k,
     accepts = multi_accepts,
-    emits = multi_emits,
-    emits_at = multi_emits_at,
+    emits = x_accepts(self.y_bf16, form),
+    emits_at = output >= self.count as usize || x_accepts(self.y_bf16, form),
     needs = multi_needs(self),
     order = Order::PerConfig,
     source = multi_source,
@@ -133,14 +133,6 @@ fn multi_accepts(k: &FastMmMulti, input: usize, form: &dyn Stored) -> bool {
         (0, false) => x_accepts(k.x_bf16, form),
         _ => form.name() == k.form.name(),
     }
-}
-
-fn multi_emits(k: &FastMmMulti, form: &dyn Stored) -> bool {
-    x_accepts(k.y_bf16, form)
-}
-
-fn multi_emits_at(k: &FastMmMulti, output: usize, form: &dyn Stored) -> bool {
-    output >= k.count as usize || x_accepts(k.y_bf16, form)
 }
 
 fn multi_source(k: &FastMmMulti) -> Source {
