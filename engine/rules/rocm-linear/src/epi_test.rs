@@ -3,9 +3,9 @@
 use crate::rocm_test::{GpuEnv, check_epi_gpu, check_epi_scaled, rdna3_platform, rocm_gpu_setup};
 use tessera_gpukit::Platform;
 use tessera_graph::DimName::Rows;
-use tessera_graph::{Act, Dim, Graph, Stage};
+use tessera_graph::{Act, DType, Dim, Graph, Op, Stage};
 use tessera_lower::form::{BF16_FORM, named};
-use tessera_lower::{Device, Pins, Settings, Shape, Source, lower};
+use tessera_lower::{Device, Pins, Settings, Shape, Source, explain, lower};
 use tessera_testkit::Noise;
 use tessera_testkit::graphs::{linear, with_stage};
 
@@ -159,6 +159,23 @@ fn rocm_epi_gpu_parity() {
         }
         check_epi_gpu(&g, bf16_pins(), m, &shapes, 0.99999, &mut env);
     }
+    if platform.arch.starts_with("gfx12") {
+        let mxfp8 = Pins::all(named("mxfp8").unwrap());
+        let dev_mx = Device::default().on(platform.clone()).pinned(mxfp8.clone());
+        for (k, n, mul) in [
+            (2048u64, 128u64, true),
+            (1056, 300, true),
+            (1024, 512, false),
+            (1024, 4096, true),
+        ] {
+            let g = check_select(&dev_mx, (k, n, 1, Act::Sigmoid, mul, "rocm_gemv_mxfp8"));
+            let mut shapes = vec![vec![1, k as usize]];
+            if mul {
+                shapes.push(vec![1, n as usize]);
+            }
+            check_epi_gpu(&g, mxfp8.clone(), 1, &shapes, 0.999, &mut env);
+        }
+    }
 }
 
 #[test]
@@ -281,4 +298,56 @@ fn rocm_rdna4_selection() {
             );
         }
     }
+    for (fname, k, n, want) in [
+        ("int4_g32", 4096u64, 128u64, "rocm_g12_int4_narrow"),
+        ("int4_g32", 5120, 2048, "rocm_g12_int4_r2"),
+        ("int4_g32", 5120, 12288, "rocm_g12_int4_r4"),
+        ("int4_g32", 17408, 5120, "rocm_g12_int4"),
+        ("q4_0", 4096, 2048, "rocm_g12_q40_r2"),
+        ("mxfp8", 4096, 128, "rocm_g12_mxfp8_narrow"),
+        ("mxfp8", 5120, 2048, "rocm_g12_mxfp8_r2"),
+        ("mxfp8", 4096, 4096, "rocm_g12_mxfp8_r4"),
+        ("mxfp8", 17408, 5120, "rocm_g12_mxfp8"),
+    ] {
+        let dev = Device::default()
+            .on(rdna4.clone())
+            .pinned(Pins::all(named(fname).unwrap()));
+        let plan = lower(&linear(&rows, k, n), 0, &[(Rows, 1)], &dev).unwrap();
+        let kernel = &plan.steps[0].kernel;
+        let Source::Fixed { entry, .. } = kernel.source() else {
+            panic!("{fname} {k}x{n}: not fixed");
+        };
+        assert_eq!(entry, want, "{fname} {k}x{n}");
+        let load = kernel.load(0).expect("gemv load");
+        assert_eq!(load.trip.special, 0.0, "{fname} {k}x{n} special ops");
+        assert_eq!(load.trip.loads, 1.0, "{fname} {k}x{n} load ops");
+        assert!(load.trip.shared > 0.0, "{fname} {k}x{n} shared ops");
+        if fname == "mxfp8" {
+            assert!(load.trip.e4m3 > 0.0, "{fname} {k}x{n} e4m3 ops");
+        }
+    }
+    let mxfp8 = named("mxfp8").unwrap();
+    let dev_mx = Device::default()
+        .on(rdna4.clone())
+        .pinned(Pins::default().pin("w", mxfp8));
+    check_select(
+        &dev_mx,
+        (2048, 128, 1, Act::Sigmoid, true, "rocm_gemv_mxfp8"),
+    );
+    check_select(
+        &dev_mx,
+        (4096, 4096, 1, Act::Sigmoid, true, "rocm_gemv_mxfp8"),
+    );
+    let mut g_bf = linear(&rows, 512, 256);
+    g_bf.entries[0].inputs[0].ty.dtype = DType::Bf16;
+    for node in &mut g_bf.nodes {
+        if !matches!(node.op, Op::Weight(_)) {
+            node.ty.dtype = DType::Bf16;
+        }
+    }
+    let why = explain(&g_bf, 0, &[(Rows, 1)], &dev_mx).unwrap().format(10);
+    assert!(
+        why.contains("rocm_gemv_g12") && why.contains("requires f32 io and leaf weight"),
+        "missing rocm_gemv_g12 why: {why}"
+    );
 }

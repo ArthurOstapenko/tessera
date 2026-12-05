@@ -485,7 +485,11 @@ fn rocm_kind(
     if node.form.name() != "f32" || tree.node(x).form.name() != "f32" || !tree.leaf(w) {
         return Some(Err("rocm_gemv requires f32 io and leaf weight".into()));
     }
-    let kind = match tree.node(w).form.name() {
+    let w_form = tree.node(w).form.name();
+    if tree.chip.starts_with("gfx12") && matches!(w_form, "int4_g32" | "q4_0" | "mxfp8") {
+        return None;
+    }
+    let kind = match w_form {
         "bf16" if k.is_multiple_of(8) && n <= 128 && k >= 1024 => GemvKind::Bf16Narrow,
         "bf16" if k.is_multiple_of(8) && n <= 512 && k >= 1024 => GemvKind::Bf16Narrow4,
         "bf16" if k.is_multiple_of(8) && k >= 1024 && n <= 4096 => GemvKind::Bf16R4,
@@ -512,7 +516,7 @@ fn rocm_kind(
 }
 
 /// Matmul, mode, scales, and the optional other operand.
-type GemvSite = (T, u32, f32, f32, Option<T>);
+pub type GemvSite = (T, u32, f32, f32, Option<T>);
 
 fn check_gemv(
     tree: &Tree,
@@ -626,17 +630,17 @@ fn check_gemv(
     Some(Ok(drafts))
 }
 
-fn propose_with(tree: &Tree, at: T, rocm: bool) -> Option<Vec<Draft>> {
+fn propose_with<const ROCM: bool>(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let y_name = tree.node(at).form.name();
-    if !matches!(y_name, "f32" | "bf16") || (rocm && y_name != "f32") {
+    if !matches!(y_name, "f32" | "bf16") || (ROCM && y_name != "f32") {
         return None;
     }
     let site = gemv_epi(tree, at)?;
-    check_gemv(tree, site, y_name == "bf16", rocm)?.ok()
+    check_gemv(tree, site, y_name == "bf16", ROCM)?.ok()
 }
 
 /// Shared epilogues, `tanh`, and gated `sigmoid` or `tanh`.
-fn gemv_epi(tree: &Tree, at: T) -> Option<GemvSite> {
+pub fn gemv_epi(tree: &Tree, at: T) -> Option<GemvSite> {
     let node = tree.node(at);
     if node.term == Term::Stage(Stage::Mul)
         && let Some(&b) = node.args.get(1)
@@ -671,26 +675,10 @@ fn gemv_epi(tree: &Tree, at: T) -> Option<GemvSite> {
     Some((mat, mode, a, b, None))
 }
 
-fn why_with(tree: &Tree, at: T, rocm: bool) -> Option<String> {
-    let y_bf16 = !rocm && tree.node(at).form.name() == "bf16";
-    check_gemv(tree, (at, 0, 1.0, 1.0, None), y_bf16, rocm)?.err()
+fn why_with<const ROCM: bool>(tree: &Tree, at: T) -> Option<String> {
+    let y_bf16 = !ROCM && tree.node(at).form.name() == "bf16";
+    check_gemv(tree, (at, 0, 1.0, 1.0, None), y_bf16, ROCM)?.err()
 }
 
-fn propose_gemv(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    propose_with(tree, at, false)
-}
-
-fn why_gemv(tree: &Tree, at: T) -> Option<String> {
-    why_with(tree, at, false)
-}
-
-fn propose_rocm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    propose_with(tree, at, true)
-}
-
-fn why_rocm(tree: &Tree, at: T) -> Option<String> {
-    why_with(tree, at, true)
-}
-
-cuda_rule!("fast_gemv", propose_gemv, why = why_gemv);
-rocm_rule!("rocm_gemv", propose_rocm, why = why_rocm);
+cuda_rule!("fast_gemv", propose_with::<false>, why = why_with::<false>);
+rocm_rule!("rocm_gemv", propose_with::<true>, why = why_with::<true>);
