@@ -773,7 +773,15 @@ pub(super) fn repack_target(
         .into_iter()
         .partition(|s| s.apply != tessera_bundle::Apply::Graph);
     let bundle = tessera_bundle::apply_overlays(bundle, &pre).map_err(|e| e.to_string())?;
-    let bundle = tessera_bundle::repack_weights(bundle, wd, hd, load.options.ranks.count())
+    let parts = if load.options.ranks.alone() {
+        tessera_engine::Parts::even(1)
+    } else {
+        match load.options.ranks.parts() {
+            [] => tessera_engine::Parts::even(load.options.ranks.count()),
+            p => tessera_engine::Parts(p.to_vec()),
+        }
+    };
+    let bundle = tessera_bundle::repack_weights(bundle, wd, hd, &parts, load.options.ranks.moe())
         .map_err(|e| e.to_string())?;
     tessera_bundle::apply_overlays(bundle, &post).map_err(|e| e.to_string())
 }

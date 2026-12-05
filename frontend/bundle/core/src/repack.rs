@@ -5,7 +5,10 @@ use crate::{Bundle, Failure, Stream, Weights, numbered};
 use tessera_checkpoint::Offer;
 use tessera_engine::form::{BF16_FORM, Load, named};
 use tessera_engine::mxfp8::{pack_f32_row, pack_mxfp8_scalar, pack_u16_row, widen_f16};
-use tessera_engine::{DimExpr, Graph, PathSeg, Pins, Reads, Weight, WeightShare};
+use tessera_engine::{
+    DimExpr, Graph, MoeShard, Outer, Parts, PathSeg, Pins, Placement, Reads, Weight, WeightShare,
+    shard_mode,
+};
 
 /// Target form and 2D matrix alignment for load-time repacking.
 #[derive(Clone, Copy)]
@@ -220,17 +223,210 @@ fn head_repack(form: &str) -> Result<Repack, Failure> {
     }
 }
 
+/// Checks one sharded axis of `dims` against `target`.
+fn axis_fits(
+    target: Repack,
+    dims: MatrixDims,
+    (axis, groups): (usize, u32),
+    parts: &Parts,
+) -> bool {
+    let (outer, [r, c]) = dims;
+    let shape: &[usize] = match outer {
+        Some(e) => &[e, r, c],
+        None => &[r, c],
+    };
+    let Some(&whole) = shape.get(axis) else {
+        return false;
+    };
+    let Some(counts) = parts.split_counts(whole, groups) else {
+        return false;
+    };
+    let align = match axis.checked_sub(usize::from(outer.is_some())) {
+        Some(0) => target.align[0].max(1),
+        Some(1) => target.align[1].max(1),
+        None => 1,
+        _ => return false,
+    };
+    counts
+        .into_iter()
+        .all(|n| n > 0 && n.is_multiple_of(align) && target.form.shares(shape, axis, n))
+}
+
+/// Whether `target` fits `dims` under its sharded `placement`.
+fn fits_placement(target: Repack, dims: MatrixDims, placement: Placement, parts: &Parts) -> bool {
+    let (outer, [r, c]) = dims;
+    if (outer.is_some() && target.form.name() != "mxfp8") || !target.fits([r, c]) {
+        return false;
+    }
+    if parts.ranks() <= 1 {
+        return true;
+    }
+    match placement {
+        Placement::Replicated => true,
+        Placement::Split { axis, groups } => {
+            axis_fits(target, dims, (axis as usize, groups), parts)
+        }
+        Placement::Group {
+            axis,
+            tp,
+            outer: outer_mode,
+            groups,
+        } => {
+            let Some((ep, _, _)) = parts.group(tp, 0) else {
+                return false;
+            };
+            let tp_parts = Parts::even(tp as usize);
+            if !axis_fits(target, dims, (axis as usize, groups), &tp_parts) {
+                return false;
+            }
+            if outer_mode == Outer::Split {
+                let ep_parts = Parts::even(ep);
+                if outer.is_none() || !axis_fits(target, dims, (0, 0), &ep_parts) {
+                    return false;
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+type Upgrade = (Repack, MatrixDims, &'static dyn Load);
+
+fn is_ragged(placement: Placement) -> bool {
+    matches!(
+        placement,
+        Placement::Split { groups, .. } | Placement::Group { groups, .. } if groups > 0
+    )
+}
+
+fn degraded_split(before: Placement, after: Placement) -> bool {
+    match (before, after) {
+        (Placement::Replicated, _) => false,
+        (_, Placement::Replicated) => true,
+        (
+            Placement::Split {
+                axis: a0,
+                groups: g0,
+            },
+            Placement::Split {
+                axis: a1,
+                groups: g1,
+            },
+        ) => a0 != a1 || (g0 == 0 && g1 > 0),
+        (
+            Placement::Group {
+                axis: a0,
+                tp: t0,
+                outer: o0,
+                groups: g0,
+            },
+            Placement::Group {
+                axis: a1,
+                tp: t1,
+                outer: o1,
+                groups: g1,
+            },
+        ) => a0 != a1 || t0 != t1 || o0 != o1 || (g0 == 0 && g1 > 0),
+        (Placement::Group { .. }, Placement::Split { .. }) => true,
+        _ => false,
+    }
+}
+
+/// Reverts upgrades that degrade sharding or violate final alignment.
+fn settle_upgrades(
+    graph: &Graph,
+    base: &Graph,
+    (pins, layers): (&Pins, u64),
+    (parts, moe): (&Parts, MoeShard),
+    (forms, upgrades): (&mut [&'static dyn Load], &mut [Option<Upgrade>]),
+) {
+    let needs_check = upgrades
+        .iter()
+        .enumerate()
+        .any(|(i, u)| u.is_some() && is_ragged(base.weights[i].ty.placement));
+    if !needs_check {
+        return;
+    }
+    let revert_all = |forms: &mut [&'static dyn Load], upgrades: &mut [Option<Upgrade>]| {
+        for (i, slot) in upgrades.iter_mut().enumerate() {
+            if let Some((_, _, src)) = slot.take() {
+                forms[i] = src;
+            }
+        }
+    };
+    loop {
+        let rebuilt = crate::names::pins(graph, forms, layers);
+        let mut cand = pins.clone();
+        cand.weights = rebuilt.weights;
+        cand.named = rebuilt.named;
+        let Ok(after) = shard_mode(graph, parts, &cand.shares(graph), moe) else {
+            revert_all(forms, upgrades);
+            return;
+        };
+        let any_degraded = base
+            .weights
+            .iter()
+            .zip(&after.graph.weights)
+            .any(|(b, a)| degraded_split(b.ty.placement, a.ty.placement));
+        let bad = |i: usize, target: Repack, dims: MatrixDims| {
+            let before_p = base.weights[i].ty.placement;
+            let after_p = after.graph.weights[i].ty.placement;
+            degraded_split(before_p, after_p) || !fits_placement(target, dims, after_p, parts)
+        };
+        let bad_ragged = upgrades.iter().enumerate().any(|(i, u)| {
+            u.is_some_and(|(t, d, _)| is_ragged(base.weights[i].ty.placement) && bad(i, t, d))
+        });
+        let mut reverted = false;
+        for (i, slot) in upgrades.iter_mut().enumerate() {
+            let Some((target, dims, src)) = *slot else {
+                continue;
+            };
+            if bad(i, target, dims) && (!bad_ragged || is_ragged(base.weights[i].ty.placement)) {
+                forms[i] = src;
+                *slot = None;
+                reverted = true;
+            }
+        }
+        if !reverted {
+            if !any_degraded {
+                return;
+            }
+            for (i, slot) in upgrades.iter_mut().enumerate() {
+                let Some((_, _, src)) = *slot else {
+                    continue;
+                };
+                if after.graph.weights[i].ty.placement != base.weights[i].ty.placement {
+                    forms[i] = src;
+                    *slot = None;
+                    reverted = true;
+                }
+            }
+            if !reverted {
+                revert_all(forms, upgrades);
+                return;
+            }
+        }
+    }
+}
+
 /// Repacks matching float 2D weights using `pick`.
 fn repack_matching(
     mut bundle: crate::Bundle,
-    ranks: usize,
+    parts: &Parts,
+    moe: MoeShard,
     pick: impl Fn(usize, &[PathSeg]) -> Option<Repack>,
 ) -> Result<crate::Bundle, Failure> {
-    let ranks = ranks.max(1);
+    let single = Parts::even(1);
+    let parts = if parts.ranks() == 0 { &single } else { parts };
     let mut pins = bundle
         .pins
         .unwrap_or_else(|| Pins::all(tessera_engine::form::BF16_FORM));
+    let base = (parts.ranks() > 1)
+        .then(|| shard_mode(&bundle.graph, parts, &pins.shares(&bundle.graph), moe).ok())
+        .flatten();
     let mut forms: Vec<&'static dyn Load> = Vec::with_capacity(bundle.graph.weights.len());
+    let mut upgrades: Vec<Option<Upgrade>> = vec![None; bundle.graph.weights.len()];
     let mut layers = 0u64;
     for (idx, w) in bundle.graph.weights.iter().enumerate() {
         for seg in &w.path {
@@ -239,20 +435,39 @@ fn repack_matching(
             }
         }
         let src = pins.form(&w.path);
-        let next = pick(idx, &w.path)
-            .filter(|t| {
-                matches!(src.name(), "bf16" | "f32" | "f16")
-                    && src.name() != t.form.name()
-                    && fixed_shape(&bundle.graph, &w.ty.shape.0).is_some_and(|(outer, [r, c])| {
-                        let block = t.form.block();
-                        (outer.is_none() || t.form.name() == "mxfp8")
-                            && t.fits([r, c])
-                            && r.is_multiple_of(t.align[0] * ranks)
-                            && (block <= 1 || c.is_multiple_of(block * ranks))
-                    })
-            })
-            .map_or(src, |target| target.form);
-        forms.push(next);
+        let placement = base.as_ref().map(|s| s.graph.weights[idx].ty.placement);
+        let picked = pick(idx, &w.path).and_then(|t| {
+            if !matches!(src.name(), "bf16" | "f32" | "f16") || src.name() == t.form.name() {
+                return None;
+            }
+            let dims = fixed_shape(&bundle.graph, &w.ty.shape.0)?;
+            let fits = match (parts.ranks() > 1, placement) {
+                (false, _) => fits_placement(t, dims, Placement::Replicated, parts),
+                // Defer ragged splits so sharder can pick aligned groups.
+                (true, Some(p)) if is_ragged(p) => {
+                    (dims.0.is_none() || t.form.name() == "mxfp8") && t.fits(dims.1)
+                }
+                (true, Some(p)) => fits_placement(t, dims, p, parts),
+                (true, None) => false,
+            };
+            fits.then_some((t, dims))
+        });
+        match picked {
+            Some((target, dims)) => {
+                forms.push(target.form);
+                upgrades[idx] = Some((target, dims, src));
+            }
+            None => forms.push(src),
+        }
+    }
+    if let Some(base) = base.as_ref() {
+        settle_upgrades(
+            &bundle.graph,
+            &base.graph,
+            (&pins, layers),
+            (parts, moe),
+            (&mut forms, &mut upgrades),
+        );
     }
     let rebuilt = crate::names::pins(&bundle.graph, &forms, layers);
     pins.weights = rebuilt.weights;
@@ -281,7 +496,8 @@ pub fn repack_weights(
     bundle: crate::Bundle,
     weight: Option<&str>,
     head: Option<&str>,
-    ranks: usize,
+    parts: &Parts,
+    moe: MoeShard,
 ) -> Result<crate::Bundle, Failure> {
     if weight.is_none() && head.is_none() {
         return Ok(bundle);
@@ -289,7 +505,7 @@ pub fn repack_weights(
     let weight = weight.map(weight_repack).transpose()?;
     let head = head.map(head_repack).transpose()?;
     let matmuls = weight.map(|_| bundle.graph.matmul_weights());
-    repack_matching(bundle, ranks, |idx, path| {
+    repack_matching(bundle, parts, moe, |idx, path| {
         if is_head(path) {
             return head.or_else(|| weight.filter(|_| matmuls.as_ref().is_some_and(|m| m[idx])));
         }
@@ -303,7 +519,13 @@ pub fn repack_head(
     form: &str,
     ranks: usize,
 ) -> Result<crate::Bundle, Failure> {
-    repack_weights(bundle, None, Some(form), ranks)
+    repack_weights(
+        bundle,
+        None,
+        Some(form),
+        &Parts::even(ranks.max(1)),
+        MoeShard::Ep,
+    )
 }
 
 /// Source view for row-parallel unpacking into f32 batches.
