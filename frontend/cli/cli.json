@@ -106,6 +106,10 @@
           "takes": true
         },
         {
+          "flag": "--sampling-defaults",
+          "takes": true
+        },
+        {
           "flag": "--task",
           "takes": true
         },

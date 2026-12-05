@@ -273,3 +273,37 @@ fn pluggable_store_errors() {
         500
     );
 }
+
+/// `--sampling-defaults model` values fill knobs a request leaves out.
+#[test]
+fn model_sampling_fills() {
+    let generator = Arc::new(MockGenerator {
+        pieces: vec!["Yes.<|end_message|>".into()],
+        ..MockGenerator::default()
+    });
+    let mut slot = crate::mocks::inkling(&generator, "none", None);
+    let model = Arc::get_mut(&mut slot).and_then(|s| s.get_mut()).unwrap();
+    model.default_sampling = tessera_tasks::api::SamplingDefaults {
+        temperature: Some(0.6),
+        top_p: Some(0.9),
+        top_k: Some(20),
+        min_p: Some(0.05),
+    };
+    let heard = |path: &str, body: Value| {
+        assert_eq!(crate::mocks::call(&slot, path, Some(body)).0, 200, "{path}");
+        let s = generator.asked.lock().unwrap().take().unwrap().sampling;
+        (s.temperature, s.top_p, s.top_k, s.min_p)
+    };
+    let said = json!([{"role": "user", "content": "hi"}]);
+    let routes = [
+        ("/v1/completions", json!({"prompt": "hi"})),
+        ("/v1/chat/completions", json!({"messages": said})),
+        ("/v1/responses", json!({"input": "hi"})),
+        ("/v1/messages", json!({"max_tokens": 4, "messages": said})),
+    ];
+    for (path, mut body) in routes {
+        assert_eq!(heard(path, body.clone()), (0.6, 0.9, 20, 0.05));
+        (body["temperature"], body["top_k"]) = (json!(0), json!(-1));
+        assert_eq!(heard(path, body), (0.0, 0.9, 0, 0.05));
+    }
+}

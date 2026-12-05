@@ -13,7 +13,7 @@ use tessera_chat::{
     FunctionCall, Message, MessagePart, RenderOptions, ResponseEvent, ResponseParser, ToolCall,
 };
 use tessera_engine::Sampling;
-use tessera_tasks::api::{Finish, Params, Refused, Step, watch};
+use tessera_tasks::api::{Finish, Params, Refused, SamplingDefaults, Step, watch};
 use tessera_tasks::vision::decode_uri;
 
 /// Anthropic error payload with HTTP status.
@@ -356,17 +356,17 @@ fn tool_schemas(tools: Option<Vec<ToolDef>>, choice: Option<&Choice>) -> Result<
     Ok(out)
 }
 
-/// Validates Anthropic sampling knobs into engine `Sampling`.
-fn sampling(input: &Input) -> Result<Sampling, Fail> {
-    let temperature = input.temperature.unwrap_or(0.0);
+/// Validates Anthropic sampling knobs. `model` fills unset ones.
+fn sampling(input: &Input, model: &SamplingDefaults) -> Result<Sampling, Fail> {
+    let temperature = input.temperature.or(model.temperature).unwrap_or(0.0);
     if !temperature.is_finite() || temperature < 0.0 {
         return Err(Fail::bad("temperature must be non-negative"));
     }
-    let top_p = input.top_p.unwrap_or(1.0);
+    let top_p = input.top_p.or(model.top_p).unwrap_or(1.0);
     if !top_p.is_finite() || top_p <= 0.0 || top_p > 1.0 {
         return Err(Fail::bad("top_p must be in (0, 1]"));
     }
-    let top_k = match input.top_k {
+    let top_k = match input.top_k.or(model.top_k) {
         None | Some(-1) | Some(0) => 0,
         Some(k) if k > 0 => k as usize,
         Some(_) => return Err(Fail::bad("top_k must be non-negative")),
@@ -375,6 +375,7 @@ fn sampling(input: &Input) -> Result<Sampling, Fail> {
         temperature,
         top_p,
         top_k,
+        min_p: model.min_p.unwrap_or(0.0),
         ..Sampling::default()
     })
 }
@@ -448,7 +449,7 @@ fn start(model: &Model, body: &[u8]) -> Result<Started, Fail> {
         None => None,
     };
     let (think, effort) = tessera_chat::choose_effort(think, None, model.default_effort.as_deref());
-    let sampling = sampling(&input)?;
+    let sampling = sampling(&input, &model.default_sampling)?;
     let (msgs, images) = convert(input.system, input.messages)?;
     let options = RenderOptions {
         think,

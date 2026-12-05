@@ -466,6 +466,15 @@ pub trait Tune: Send + Sync {
     ) -> Result<serde_json::Value, String>;
 }
 
+/// The model's own values for unset request knobs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Deserialize)]
+pub struct SamplingDefaults {
+    pub temperature: Option<f32>,
+    pub top_p: Option<f32>,
+    pub top_k: Option<i64>,
+    pub min_p: Option<f32>,
+}
+
 /// A loaded model: each trait it serves.
 pub struct Model {
     pub info: Info,
@@ -475,6 +484,8 @@ pub struct Model {
     pub default_effort: Option<String>,
     /// The served `--default-thinking-budget`.
     pub default_thinking_budget: Option<u32>,
+    /// The model's own values under `--sampling-defaults model`.
+    pub default_sampling: SamplingDefaults,
     pub generator: Option<Arc<dyn Generator>>,
     pub embed: Option<Arc<dyn Embed>>,
     pub image: Option<Arc<dyn GenerateImage>>,

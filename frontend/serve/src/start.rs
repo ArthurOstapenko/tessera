@@ -17,12 +17,12 @@ use tessera_engine::progress::{Open, Progress, Unit};
 use tessera_engine::turns::{Rules, Turns};
 use tessera_engine::wasm::Module;
 use tessera_engine::{Memory, Recipe};
-use tessera_tasks::api::Info;
+use tessera_tasks::api::{Info, SamplingDefaults};
 
 /// The flags for `Options::flag` and `Options::switch`.
 pub fn flags() -> String {
     let head = "[--host <addr>] [--port <n>] [--port-file <path>] [--max-model-len <tokens>] [--slots <n>] \
-[--max-batch-rows <n>] [--layers <n>] [--kv-dtype <f32|bf16|fp8|int4>] [--head-dtype <form>] [--dtype <spot>=<dtype>]... [--shape <kernel>:<knob>=<n>[,rows=<first>..<last>][,chip=<arch>]]... [--kv-cache-tokens <tokens>] [--kv-store <spec>]... [--kv-keep <system|sessions|all>] [--kv-system-after <n>] [--served-model-name <name>] [--default-reasoning-effort <effort>] [--default-thinking-budget <tokens>]";
+[--max-batch-rows <n>] [--layers <n>] [--kv-dtype <f32|bf16|fp8|int4>] [--head-dtype <form>] [--dtype <spot>=<dtype>]... [--shape <kernel>:<knob>=<n>[,rows=<first>..<last>][,chip=<arch>]]... [--kv-cache-tokens <tokens>] [--kv-store <spec>]... [--kv-keep <system|sessions|all>] [--kv-system-after <n>] [--served-model-name <name>] [--default-reasoning-effort <effort>] [--default-thinking-budget <tokens>] [--sampling-defaults <model|greedy>]";
     let tail = "[--max-connections <n>] [--api-key <key>] [--cors-origin <origin>] [--reject-unknown-fields] [--require-favored] [--explain-lowering] [--require-fast-path] [--allow-weight-streaming] [--no-host-embed] [--trust-chat-template] [--attic] [--kernel-cache <dir|off>] \
 [--priority <n>] [--swap-quantum <x>] [--also <model and its flags>]...";
     format!("{head} {} {tail}", task::usage())
@@ -60,6 +60,8 @@ pub struct Options {
     pub default_effort: Option<String>,
     /// The `--default-thinking-budget` value.
     pub default_thinking_budget: Option<u32>,
+    /// Requests take unset sampling values from `generation_config.json`.
+    pub model_sampling: bool,
     pub name: Option<String>,
     /// The `--task` value, one the registry lists.
     pub(crate) task: &'static str,
@@ -130,6 +132,7 @@ impl Default for Options {
             kv_system_after: None,
             default_effort: None,
             default_thinking_budget: None,
+            model_sampling: false,
             name: None,
             task: "generate",
             given: BTreeMap::new(),
@@ -280,6 +283,13 @@ impl Options {
                 self.default_effort = Some((!value.is_empty()).then_some(value)?);
             }
             "--default-thinking-budget" => self.default_thinking_budget = Some(value.parse().ok()?),
+            "--sampling-defaults" => {
+                self.model_sampling = match value.as_str() {
+                    "model" => true,
+                    "greedy" => false,
+                    _ => return None,
+                }
+            }
             "--priority" => self.priority = value.parse().ok()?,
             "--swap-quantum" => self.quantum = value.parse().ok().filter(|q| *q >= 0.0)?,
             "--task" => self.task = task::names().into_iter().find(|t| *t == value)?,
@@ -591,7 +601,32 @@ fn load(mut options: Options, slot: Slot, turns: &Arc<Turns>) -> Result<(), Stri
     let name = options.name.as_deref().unwrap_or("model");
     let step = (options.progress).step(format!("load {name}"), Unit::Items, None);
     options.progress = step.progress();
-    let load = Load::new(&options, info, &slot, step, settings.asks.clone(), turns);
+    let mut load = Load::new(&options, info, &slot, step, settings.asks.clone(), turns);
+    if options.model_sampling && options.ranks.rank() == 0 {
+        load.sampling = model_sampling(&options)?;
+    }
     let picked = task::pick(&options).and_then(|e| task::hooks(&options, e).map(|_| e));
     picked.and_then(|entry| (entry.open)(&load, settings))
+}
+
+/// The model's `generation_config.json` sampling values, checked like a request's.
+pub(crate) fn model_sampling(o: &Options) -> Result<SamplingDefaults, String> {
+    const FILE: &str = "generation_config.json";
+    // A checkpoint file keeps the config beside it.
+    let path = match o.model.is_file() {
+        true => o.model.with_file_name(FILE),
+        false => o.model.join(FILE),
+    };
+    let at = |e: String| format!("--sampling-defaults model: {}: {e}", path.display());
+    let text = o
+        .config
+        .merged(FILE, &path)
+        .map_err(|e| at(e.to_string()))?;
+    let file: serde_json::Map<_, _> = serde_json::from_str(&text).map_err(|e| at(e.to_string()))?;
+    let values = serde_json::from_value(file.into()).map_err(|e| at(e.to_string()));
+    let mut values: SamplingDefaults = values?;
+    // A missing temperature means 1.0, as in vLLM.
+    values.temperature = values.temperature.or(Some(1.0));
+    crate::answer::sampling(&values, None, None, None, None, None).map_err(|e| at(e.message))?;
+    Ok(values)
 }
