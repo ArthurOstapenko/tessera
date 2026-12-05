@@ -1,17 +1,26 @@
 //! Helpers that tests in every crate share.
 
+mod attn_res;
 mod compare;
 mod epi;
 mod fill;
 mod gate;
+mod gate_blend;
+mod gate_down;
+mod hc_mix;
+mod hc_post;
 mod hyper;
 mod matvec;
 mod mix;
+mod narrow;
 mod net;
 mod noise;
+mod norm_gate;
 mod picked;
 mod reference;
+mod route;
 mod scratch;
+mod shared_mlp;
 mod tools;
 
 pub use compare::{argmax, cosine_f32, max_abs_diff};

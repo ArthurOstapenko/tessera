@@ -7,8 +7,10 @@ use tessera_lower::form::{Load, named};
 use tessera_lower::{Backend, Compute, Device, Limits, Pins, Platform};
 use tessera_run_device::testing::host;
 use tessera_testkit::graphs::{
-    Gate, GdnAb, Hyper, Multi, Near, PickedRows, RmsMix, Swiglu, gdn_ab, hyper, multi, near,
-    picked_rows, resid_gate, rms_mix, swiglu,
+    AttnRes, Gate, GateBlend, GateDown, GdnAb, HcMix, HcPost, Hyper, Multi, Narrow, Near, NormGate,
+    PickedRows, RmsMix, Route, SharedMlp, Swiglu, WideTopK, attn_res, gate_blend, gate_down,
+    gdn_ab, hc_mix, hc_post, hyper, multi, narrow, near, norm_gate, picked_rows, resid_gate,
+    rms_mix, route, shared_mlp, swiglu, wide_top_k,
 };
 
 /// One graph, its sizes, one device, one expected plan.
@@ -24,7 +26,7 @@ pub struct Case {
     pub compute: Compute,
     pub knobs: Vec<String>,
     pub gain: Gain,
-    /// Weight paths whose noise has its own offset and gain.
+    /// Noise offset and gain by weight path or `input:<port>`.
     pub spread: Vec<(String, f32, f32)>,
     pub want: Want,
     /// Parity bound. Required when the want picks a step.
@@ -59,6 +61,16 @@ pub enum Graph {
     Near(Near),
     Hyper(Hyper),
     RmsMix(RmsMix),
+    Route(Route),
+    WideTopK(WideTopK),
+    GateDown(GateDown),
+    GateBlend(GateBlend),
+    HcMix(HcMix),
+    HcPost(HcPost),
+    Narrow(Narrow),
+    SharedMlp(SharedMlp),
+    AttnRes(AttnRes),
+    NormGate(NormGate),
 }
 
 /// The device the pick check lowers for.
@@ -81,12 +93,16 @@ pub struct Mock {
     pub units: usize,
     /// Bytes a second.
     pub bandwidth: f64,
+    /// Replaces the base `lanes`.
+    pub lanes: Option<usize>,
     /// Replaces the base `group_threads`.
     pub group_threads: Option<usize>,
     /// Replaces the base `group_bytes`.
     pub group_bytes: Option<usize>,
     /// The bf16 matrix tile, if the device has one.
     pub bf16_tile: Option<[usize; 3]>,
+    /// The block-scaled mxfp8 tile, if the device has one.
+    pub mxfp8_tile: Option<[usize; 3]>,
 }
 
 /// Forms of weights, activations and outputs, by name.
@@ -118,6 +134,17 @@ pub enum Want {
     All(Vec<Want>),
 }
 
+/// `spec` as text, with `fields` zeroed unless `sized`.
+macro_rules! sizeless {
+    ($spec:expr, $sized:expr, $($field:ident),+) => {{
+        let mut spec = $spec.clone();
+        if !$sized {
+            $(spec.$field = 0;)+
+        }
+        format!("{spec:?}")
+    }};
+}
+
 impl Graph {
     pub fn build(&self) -> tessera_graph::Graph {
         match self {
@@ -129,6 +156,16 @@ impl Graph {
             Graph::Near(spec) => near(spec),
             Graph::Hyper(spec) => hyper(spec),
             Graph::RmsMix(spec) => rms_mix(spec),
+            Graph::Route(spec) => route(spec),
+            Graph::WideTopK(spec) => wide_top_k(spec),
+            Graph::GateDown(spec) => gate_down(spec),
+            Graph::GateBlend(spec) => gate_blend(spec),
+            Graph::HcMix(spec) => hc_mix(spec),
+            Graph::HcPost(spec) => hc_post(spec),
+            Graph::Narrow(spec) => narrow(spec),
+            Graph::SharedMlp(spec) => shared_mlp(spec),
+            Graph::AttnRes(spec) => attn_res(spec),
+            Graph::NormGate(spec) => norm_gate(spec),
         }
     }
 
@@ -192,6 +229,16 @@ impl Graph {
                 }
                 format!("{spec:?}")
             }
+            Graph::Route(spec) => sizeless!(spec, sized, width, top_k, max_rows),
+            Graph::WideTopK(spec) => sizeless!(spec, sized, max_rows, max_width, top_k),
+            Graph::GateDown(spec) => sizeless!(spec, sized, rank, max_rows),
+            Graph::GateBlend(spec) => sizeless!(spec, sized, width, rank, max_rows),
+            Graph::HcMix(spec) => sizeless!(spec, sized, hidden, rank, inject, max_rows),
+            Graph::HcPost(spec) => sizeless!(spec, sized, hc, hidden, max_rows),
+            Graph::Narrow(spec) => sizeless!(spec, sized, k, n, max_rows),
+            Graph::SharedMlp(spec) => sizeless!(spec, sized, k, n, max_rows),
+            Graph::AttnRes(spec) => sizeless!(spec, sized, prev, width, max_rows),
+            Graph::NormGate(spec) => sizeless!(spec, sized, heads, width, max_rows),
         }
     }
 }
@@ -237,12 +284,21 @@ impl Tol {
 }
 
 impl Case {
+    /// Offset and gain of `name`, else `gain`. Last match wins.
+    pub fn spread_of(&self, name: &str, gain: f32) -> (f32, f32) {
+        match self.spread.iter().rev().find(|(n, _, _)| n == name) {
+            Some((_, offset, gain)) => (*offset, *gain),
+            None => (0.0, gain),
+        }
+    }
+
     /// Whether a live device of `arch` is this case's chip.
     pub fn own_chip(&self, arch: &str) -> bool {
         match &self.platform {
             Target::Host => true,
             Target::Mock(m) => {
-                m.arch == arch && m.group_threads.is_none() && m.group_bytes.is_none()
+                let limits = [m.lanes, m.group_threads, m.group_bytes];
+                m.arch == arch && limits.iter().all(Option::is_none)
             }
         }
     }
@@ -304,6 +360,9 @@ impl Mock {
         let mut limits = Limits::assumed();
         limits.group_bytes = 48 * 1024;
         limits.dynamic_group_bytes = 99 * 1024;
+        if let Some(lanes) = self.lanes {
+            limits.lanes = lanes;
+        }
         if let Some(threads) = self.group_threads {
             limits.group_threads = threads;
         }
@@ -318,6 +377,7 @@ impl Mock {
         plat.bandwidth = self.bandwidth;
         if let Some(row) = plat.row.as_mut() {
             row.bf16_tile = self.bf16_tile;
+            row.mxfp8_tile = self.mxfp8_tile;
         }
         Ok(plat)
     }

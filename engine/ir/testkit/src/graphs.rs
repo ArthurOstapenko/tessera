@@ -1,11 +1,20 @@
 //! Small graphs that reach every rule, for tests and calibrate.
 
+pub use crate::attn_res::{AttnRes, attn_res};
 pub use crate::epi::with_epi;
 pub use crate::gate::{Branch, Gate, Out, Rms, resid_gate, trace_gate};
+pub use crate::gate_blend::{GateBlend, gate_blend};
+pub use crate::gate_down::{GateDown, gate_down};
+pub use crate::hc_mix::{HcMix, HcPart, hc_mix};
+pub use crate::hc_post::{HcPost, hc_post};
 pub use crate::hyper::{Hyper, hyper};
 pub use crate::matvec::{GdnAb, Multi, Swiglu, gdn_ab, multi, swiglu};
 pub use crate::mix::{RmsMix, rms_mix};
+pub use crate::narrow::{Narrow, NarrowEpi, narrow};
+pub use crate::norm_gate::{NormGate, norm_gate};
 pub use crate::picked::{PickedRows, picked_ffn, picked_rows};
+pub use crate::route::{Bias, Gates, Route, WideTopK, route, wide_top_k};
+pub use crate::shared_mlp::{MlpPart, SharedMlp, shared_mlp};
 use tessera_graph::DimName::*;
 use tessera_graph::{
     Composite, DType, Dim, DimExpr, DimName, Entry, Graph, Node, NodeId, Op, Output, PathSeg, Port,

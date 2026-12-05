@@ -1,0 +1,170 @@
+//! Hyper-connection down, inject and up-mix matmul chains.
+
+use crate::graphs::push_node;
+use serde::Deserialize;
+use tessera_graph::DimName::Rows;
+use tessera_graph::{
+    Act, DType, Dim, DimExpr, Entry, EntryKind, Graph, NodeId, Op, Output, Port, Role, Row, Shape,
+    Stage, TensorType, View, Weight,
+};
+
+/// The part of the chain in the graph.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HcPart {
+    /// Down and inject matmuls with their row stages.
+    DownInject,
+    /// The up matmul, sigmoid gate and mean of four.
+    UpMix,
+    /// Down and inject, then up-mix.
+    Pre,
+}
+
+/// One hyper-connection mix graph.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HcMix {
+    pub part: HcPart,
+    /// Four times this is the input width.
+    pub hidden: u64,
+    /// Width of the down matmul.
+    pub rank: u64,
+    /// Width of the inject matmul. `up_mix` needs zero.
+    pub inject: u64,
+    /// A leading batch dim. Zero adds none.
+    pub batch: u64,
+    pub bf16_down: bool,
+    pub bf16_hn: bool,
+    pub bf16_weights: bool,
+    pub max_rows: u64,
+}
+
+fn dt(bf16: bool) -> DType {
+    if bf16 { DType::Bf16 } else { DType::F32 }
+}
+
+/// Graph state while the chain builds.
+struct Build {
+    g: Graph,
+    batch: Vec<DimExpr>,
+    ports: Vec<Port>,
+}
+
+impl Build {
+    fn with(&self, last: u64) -> Vec<DimExpr> {
+        let mut dims = self.batch.clone();
+        dims.push(last.into());
+        dims
+    }
+
+    fn push(&mut self, op: Op, args: Vec<NodeId>, dims: Vec<DimExpr>) -> NodeId {
+        push_node(&mut self.g, op, args, TensorType::new(dims, DType::F32))
+    }
+
+    fn input(&mut self, dims: Vec<DimExpr>, dt: DType) -> NodeId {
+        let port = self.ports.len() as u32;
+        let ty = TensorType::new(dims, dt);
+        self.ports.push(Port {
+            role: Role::Tokens,
+            ty: ty.clone(),
+        });
+        push_node(&mut self.g, Op::Input { entry: 0, port }, vec![], ty)
+    }
+
+    fn weight(&mut self, dims: [u64; 2], dt: DType) -> NodeId {
+        let i = self.g.weights.len() as u32;
+        let ty = TensorType::new(dims.map(DimExpr::from).to_vec(), dt);
+        self.g.weights.push(Weight {
+            path: vec![],
+            ty: ty.clone(),
+        });
+        push_node(&mut self.g, Op::Weight(i), vec![], ty)
+    }
+
+    fn stage(&mut self, stage: Stage, arg: NodeId, dims: &[DimExpr]) -> NodeId {
+        self.push(Op::Row(Row(vec![stage])), vec![arg], dims.to_vec())
+    }
+
+    /// Down and inject outputs of `hn`.
+    fn down_inject(&mut self, hn: NodeId, w: [NodeId; 2], widths: [u64; 2]) -> [NodeId; 2] {
+        let (dd, id) = (self.with(widths[0]), self.with(widths[1]));
+        let dn = self.push(Op::Matmul, vec![hn, w[0]], dd.clone());
+        let dn = self.stage(Stage::Scale(0.25), dn, &dd);
+        let down = self.stage(Stage::Act(Act::Silu), dn, &dd);
+        let inj = self.push(Op::Matmul, vec![hn, w[1]], id.clone());
+        let inj = self.stage(Stage::Scale(0.25), inj, &id);
+        let inj = self.stage(Stage::Act(Act::Sigmoid), inj, &id);
+        [down, self.stage(Stage::Scale(2.0), inj, &id)]
+    }
+
+    /// The mean of four gated up rows.
+    fn up_mix(&mut self, down: NodeId, hn: NodeId, w_up: NodeId, hidden: u64) -> NodeId {
+        let hd = self.with(4 * hidden);
+        let mat = self.push(Op::Matmul, vec![down, w_up], hd.clone());
+        let sig = self.stage(Stage::Act(Act::Sigmoid), mat, &hd);
+        let mul = self.push(Op::Row(Row(vec![Stage::Mul])), vec![hn, sig], hd);
+        let mut split = self.with(4);
+        split.push(hidden.into());
+        let view = Op::View(View::Reshape(Shape(split.clone())));
+        let rsh = self.push(view, vec![mul], split);
+        let axis = self.batch.len() as u32;
+        let out = self.with(hidden);
+        self.push(Op::Mean(axis), vec![rsh], out)
+    }
+}
+
+/// The graph `spec` names.
+pub fn hc_mix(spec: &HcMix) -> Graph {
+    let mut batch: Vec<DimExpr> = Vec::new();
+    if spec.batch > 0 {
+        batch.push(spec.batch.into());
+    }
+    batch.push(Rows.into());
+    let mut b = Build {
+        g: Graph::new(vec![Dim::bounded(Rows, spec.max_rows)]),
+        batch,
+        ports: Vec::new(),
+    };
+    let (k, rank, wt) = (4 * spec.hidden, spec.rank, dt(spec.bf16_weights));
+    let outs = match spec.part {
+        HcPart::UpMix => {
+            assert_eq!(spec.inject, 0, "up_mix has no inject matmul");
+            let down = b.input(b.with(rank), dt(spec.bf16_down));
+            let hn = b.input(b.with(k), dt(spec.bf16_hn));
+            let w_up = b.weight([k, rank], wt);
+            vec![b.up_mix(down, hn, w_up, spec.hidden)]
+        }
+        HcPart::Pre => {
+            assert!(!spec.bf16_down, "pre computes its down rows");
+            let hn = b.input(b.with(k), dt(spec.bf16_hn));
+            let w = [b.weight([rank, k], wt), b.weight([spec.inject, k], wt)];
+            let w_up = b.weight([k, rank], wt);
+            let [down, inj] = b.down_inject(hn, w, [rank, spec.inject]);
+            vec![b.up_mix(down, hn, w_up, spec.hidden), inj]
+        }
+        HcPart::DownInject => {
+            assert!(
+                !spec.bf16_down && spec.batch == 0,
+                "down_inject reads one row"
+            );
+            let hn = b.input(b.with(k), dt(spec.bf16_hn));
+            let w = [b.weight([rank, k], wt), b.weight([spec.inject, k], wt)];
+            let [down, inj] = b.down_inject(hn, w, [rank, spec.inject]);
+            let dd = b.with(rank);
+            vec![b.stage(Stage::Scale(1.0), down, &dd), inj]
+        }
+    };
+    let outputs = outs
+        .into_iter()
+        .map(|node| Output {
+            role: Role::Logits,
+            node,
+        })
+        .collect();
+    b.g.entries.push(Entry {
+        kind: EntryKind::Forward,
+        inputs: b.ports,
+        outputs,
+    });
+    b.g
+}

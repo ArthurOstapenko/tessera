@@ -449,19 +449,6 @@ impl Module {
         }
         out
     }
-
-    /// The first and last rows of each entry's range.
-    pub fn row_ends(&'static self) -> Vec<u64> {
-        let mut out = Vec::new();
-        for e in self.entries.iter().copied().flatten() {
-            if let Some((from, to)) = e.rows {
-                out.extend([from, to]);
-            }
-        }
-        out.sort_unstable();
-        out.dedup();
-        out
-    }
 }
 
 /// The file that implements `key` on `backend`.

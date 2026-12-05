@@ -2,7 +2,7 @@
 
 use crate::testing::case::{Case, Tol, Want, form};
 use tessera_graph::Graph;
-use tessera_graph::{DType, Op, PathSeg};
+use tessera_graph::{DType, PathSeg};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::Load;
 use tessera_lower::{Device, Plan, Settings, Source, Weight, lower};
@@ -172,12 +172,18 @@ fn feed(case: &Case, g: &Graph) -> Result<Feeds, String> {
     // Each weight is packed in its pinned form.
     let mut packed = Vec::new();
     let mut ws = Vec::new();
+    let mut names: Vec<String> = g.weights.iter().map(|w| PathSeg::dotted(&w.path)).collect();
+    names.extend((0..g.entries[0].inputs.len()).map(|i| format!("input:{i}")));
+    for (name, _, _) in &case.spread {
+        if !names.contains(name) {
+            return Err(format!(
+                "spread names {name}: no weight or input has this name"
+            ));
+        }
+    }
     let spread = |w: &tessera_graph::Weight| {
         let name = PathSeg::dotted(&w.path);
-        let hit = case.spread.iter().rev().find(|(p, _, _)| *p == name);
-        hit.map_or((0.0, case.gain.weights), |(_, offset, gain)| {
-            (*offset, *gain)
-        })
+        case.spread_of(&name, case.gain.weights)
     };
     for (w, t) in g.weights.iter().zip(weights_with(g, &mut noise, spread)) {
         let form = pins.form(&w.path);
@@ -192,11 +198,12 @@ fn feed(case: &Case, g: &Graph) -> Result<Feeds, String> {
     // Float inputs take the pinned activation form.
     let act = case.pins.activations.as_deref().map(form).transpose()?;
     let (mut inputs, mut wide) = (Vec::new(), Vec::new());
-    for port in &g.entries[0].inputs {
+    for (i, port) in g.entries[0].inputs.iter().enumerate() {
         let t = fill(g, &port.ty, &sizes, &mut noise).ok_or("an unsized input")?;
+        let (offset, gain) = case.spread_of(&format!("input:{i}"), case.gain.inputs);
         let t = match t.floats() {
             Ok(vals) => {
-                let scaled = vals.iter().map(|v| v * case.gain.inputs).collect();
+                let scaled = vals.iter().map(|v| offset + gain * v).collect();
                 Tensor::f32(t.shape.to_vec(), scaled)
             }
             Err(_) => t,
@@ -223,23 +230,22 @@ fn feed(case: &Case, g: &Graph) -> Result<Feeds, String> {
     })
 }
 
-/// `g` with each bf16 input port read as f32.
+/// `g` with each bf16 port, weight and node as f32.
 fn widened(g: &Graph) -> Graph {
     let mut g = g.clone();
-    let ports = &mut g.entries[0].inputs;
-    let mut wide = Vec::new();
-    for (i, port) in ports.iter_mut().enumerate() {
-        if port.ty.dtype == DType::Bf16 {
-            port.ty.dtype = DType::F32;
-            wide.push(i as u32);
+    let wide = |dtype: &mut DType| {
+        if *dtype == DType::Bf16 {
+            *dtype = DType::F32;
         }
+    };
+    for port in &mut g.entries[0].inputs {
+        wide(&mut port.ty.dtype);
+    }
+    for w in &mut g.weights {
+        wide(&mut w.ty.dtype);
     }
     for n in &mut g.nodes {
-        if let Op::Input { entry: 0, port } = n.op
-            && wide.contains(&port)
-        {
-            n.ty.dtype = DType::F32;
-        }
+        wide(&mut n.ty.dtype);
     }
     g
 }
