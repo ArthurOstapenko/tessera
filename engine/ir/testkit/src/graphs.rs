@@ -7,7 +7,7 @@ pub use crate::gate::{Branch, Gate, Out, Rms, resid_gate, trace_gate};
 pub use crate::gate_blend::{GateBlend, gate_blend};
 pub use crate::gate_down::{GateDown, gate_down};
 pub use crate::hc_mix::{HcMix, HcPart, hc_mix};
-pub use crate::hc_post::{HcPost, hc_post};
+pub use crate::hc_post::{HcInject, HcPost, hc_post};
 pub use crate::hyper::{Hyper, hyper};
 pub use crate::matvec::{GdnAb, Multi, Swiglu, gdn_ab, multi, swiglu};
 pub use crate::mix::{RmsMix, rms_mix};
