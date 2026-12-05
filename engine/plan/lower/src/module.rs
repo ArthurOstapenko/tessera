@@ -723,6 +723,7 @@ macro_rules! kernel_base {
                             true => None,
                             false => Some($default as u64),
                         },
+                        legacy_env: None,
                     };
                 }
             };

@@ -504,8 +504,17 @@ pub(super) fn plain_entries(tables: &[KnobTable], kernel: &str, name: &str) -> V
 }
 
 /// A knob as JSON, with any kernel base values.
-fn knob_row(kernel: &str, name: &str, range: (u64, u64), default: Option<u64>) -> Value {
+fn knob_row(
+    kernel: &str,
+    name: &str,
+    range: (u64, u64),
+    default: Option<u64>,
+    legacy_env: Option<&str>,
+) -> Value {
     let mut row = json!({"kernel": kernel, "name": name, "least": range.0, "most": range.1});
+    if let Some(env) = legacy_env {
+        row["legacy_env"] = json!(env);
+    }
     let held = BASES.iter().find_map(|b| {
         let d = b.defines.iter().find(|d| d.name == name)?;
         (b.kernel() == kernel).then_some((b, d))
@@ -724,7 +733,13 @@ impl Tune for Tuner {
         }
         let mut knobs = Vec::new();
         for k in tessera_engine::knobs() {
-            knobs.push(knob_row(k.kernel, k.name, (k.least, k.most), k.default));
+            knobs.push(knob_row(
+                k.kernel,
+                k.name,
+                (k.least, k.most),
+                k.default,
+                k.legacy_env,
+            ));
         }
         let mut weights = Vec::new();
         for w in &probe.graph().weights {

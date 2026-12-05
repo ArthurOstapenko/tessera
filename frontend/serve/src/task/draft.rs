@@ -558,11 +558,13 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         o.slots,
     );
     let kv_on = attach_kv(o, &settings, &mut engine)?;
-    check_lowering(
-        o,
-        &mut engine,
-        Some((o.slots * (pair.draft_k + 1)).min(settings.own_rows)),
-    )?;
+    let own = recipe
+        .shape
+        .with_legacy(&settings.legacy_knobs)
+        .rank_thresholds()
+        .0;
+    let max_rows = (o.slots * (pair.draft_k + 1)).min(own);
+    check_lowering(o, &mut engine, Some(max_rows))?;
     warm_drafter(o, &engine, &mut drafter)?;
     let batched = o.slots > 1;
     let served = serving(

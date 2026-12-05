@@ -210,6 +210,14 @@
           "takes": false
         },
         {
+          "flag": "--stage-weights",
+          "takes": false
+        },
+        {
+          "flag": "--reads",
+          "takes": true
+        },
+        {
           "flag": "--no-host-embed",
           "takes": false
         },
@@ -482,6 +490,14 @@
         {
           "flag": "--allow-weight-streaming",
           "takes": false
+        },
+        {
+          "flag": "--stage-weights",
+          "takes": false
+        },
+        {
+          "flag": "--reads",
+          "takes": true
         },
         {
           "flag": "--no-host-embed",
@@ -822,6 +838,14 @@
           "takes": false
         },
         {
+          "flag": "--stage-weights",
+          "takes": false
+        },
+        {
+          "flag": "--reads",
+          "takes": true
+        },
+        {
           "flag": "--no-host-embed",
           "takes": false
         },
@@ -1150,6 +1174,14 @@
           "takes": false
         },
         {
+          "flag": "--stage-weights",
+          "takes": false
+        },
+        {
+          "flag": "--reads",
+          "takes": true
+        },
+        {
           "flag": "--no-host-embed",
           "takes": false
         },
@@ -1321,11 +1353,9 @@
     "TESSERA_MEMORY",
     "TESSERA_NAMES",
     "TESSERA_NVRTC",
-    "TESSERA_OWN_ROWS",
     "TESSERA_PROFILE",
     "TESSERA_READS",
     "TESSERA_RECIPES",
-    "TESSERA_SPLIT_ROWS",
     "TESSERA_STAGE_WEIGHTS",
     "TESSERA_VERBS",
     "TESSERA_VISION_PATH"

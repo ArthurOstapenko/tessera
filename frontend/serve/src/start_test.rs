@@ -279,4 +279,10 @@ fn sampling_defaults_flag() {
     o.model = dir.join("m.gguf");
     std::fs::write(&o.model, b"").unwrap();
     assert_eq!(model_sampling(&o).map(|d| d.top_p), Ok(Some(0.5)));
+    assert!(o.switch("--stage-weights") && o.stage_weights);
+    assert!(o.flag("--reads", "direct".into()).is_some());
+    assert_eq!(o.reads, Some(tessera_engine::Reads::Direct));
+    assert!(o.flag("--reads", "cached".into()).is_some());
+    assert_eq!(o.reads, Some(tessera_engine::Reads::Cached));
+    assert!(o.flag("--reads", "bogus".into()).is_none());
 }

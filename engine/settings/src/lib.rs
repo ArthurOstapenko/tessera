@@ -257,10 +257,8 @@ pub struct Settings {
     pub device: Option<usize>,
     /// Display-carveout lender settings. `None` turns borrowing off.
     pub attic: Option<Attic>,
-    /// Minimum batch rows for split-batch comm/compute overlap. `0` disables.
-    pub split_rows: usize,
-    /// Minimum batch rows for row ownership across ranks. `0` disables.
-    pub own_rows: usize,
+    /// Deprecated env vars mapped to `(kernel:knob, value)`.
+    pub legacy_knobs: Vec<(String, u64)>,
     /// Optional sidecar vision checkpoint path override.
     pub vision_path: Option<PathBuf>,
 }
@@ -295,8 +293,7 @@ impl Default for Settings {
             lower_report: None,
             device: None,
             attic: None,
-            split_rows: 4096,
-            own_rows: 64,
+            legacy_knobs: Vec::new(),
             vision_path: None,
         }
     }

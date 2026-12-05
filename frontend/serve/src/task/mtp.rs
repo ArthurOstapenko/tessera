@@ -181,7 +181,12 @@ fn open_hy4_dfly(load: &Load, settings: Settings, depth: usize) -> Result<(), St
         o.progress,
         "{dev}: loaded hy4 + dfly (k={dk}, slots {slots}) in {secs:.1} s"
     );
-    let max_rows = (slots * (depth + 1)).min(settings.own_rows);
+    let own = recipe
+        .shape
+        .with_legacy(&settings.legacy_knobs)
+        .rank_thresholds()
+        .0;
+    let max_rows = (slots * (depth + 1)).min(own);
     check_lowering(o, &mut engine, Some(max_rows))?;
     let served = serving(
         load,
@@ -418,7 +423,12 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         o.progress,
         "{dev}: loaded target + mtp (layer {lyr}, depth {depth}, slots {slots}) in {secs:.1} s"
     );
-    let max_decode = (slots * (depth + 1)).min(settings.own_rows);
+    let own = recipe
+        .shape
+        .with_legacy(&settings.legacy_knobs)
+        .rank_thresholds()
+        .0;
+    let max_decode = (slots * (depth + 1)).min(own);
     check_lowering(o, &mut engine, Some(max_decode))?;
     warm_mtp(o, &mut drafter, max_decode)?;
     let (batched, tuned) = (slots > 1, load.on("--tune") && !o.ranks.follows());
@@ -524,7 +534,12 @@ fn open_dual(load: &Load, settings: Settings) -> Result<(), String> {
         engine.device(),
         o.slots,
     );
-    let max_decode = (o.slots * (drafter.draft_k() + 1)).min(settings.own_rows);
+    let own = recipe
+        .shape
+        .with_legacy(&settings.legacy_knobs)
+        .rank_thresholds()
+        .0;
+    let max_decode = (o.slots * (drafter.draft_k() + 1)).min(own);
     check_lowering(o, &mut engine, Some(max_decode))?;
     super::draft::warm_drafter(o, &engine, &mut drafter)?;
     warm_mtp(o, &mut mtp, max_decode)?;

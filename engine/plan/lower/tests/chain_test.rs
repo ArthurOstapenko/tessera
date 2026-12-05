@@ -521,12 +521,21 @@ fn knobs_and_prefixes() {
         least: 8,
         most: 64,
         default: Some(16),
+        legacy_env: None,
     });
     assert!(find_knob("guest_test_k", "tile").is_some());
     let mut k = Knobs::default();
     k.parse("guest_test_k:tile=16").unwrap();
     assert_eq!(k.get("guest_test_k", "tile"), Some(16));
     assert!(k.parse("guest_test_k:tile=128").is_err());
+
+    let mut explicit = Knobs::default();
+    explicit.parse("ranks:own_rows=12").unwrap();
+    let merged = explicit.with_legacy(&[
+        ("ranks:own_rows".into(), 16),
+        ("ranks:split_rows".into(), 32),
+    ]);
+    assert_eq!(merged.rank_thresholds(), (12, 32));
 
     let def = define_prefix([("BLK_N", "16"), ("USE_X", "1")]).unwrap();
     assert!(def.contains("#define BLK_N 16\n#define USE_X 1\n#line 1\n"));
@@ -547,6 +556,7 @@ fn scoped_plain_knobs() {
             least: 1,
             most: 64,
             default: None,
+            legacy_env: None,
         });
     }
     let mut knobs = Knobs::default();
@@ -624,6 +634,7 @@ fn unbound_rank_uniform() {
         least: 0,
         most: 1 << 20,
         default: None,
+        legacy_env: None,
     });
     let mut chip_only = Knobs::default();
     chip_only

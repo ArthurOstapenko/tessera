@@ -77,6 +77,9 @@ pub struct Device {
     /// Kernel shape values the recipe set.
     #[serde(skip)]
     pub knobs: Knobs,
+    /// Legacy env knob values applied beneath recipe shape.
+    #[serde(skip)]
+    legacy: Vec<(String, u64)>,
     /// Where kept rows lie.
     #[serde(skip, default = "dense")]
     pub kept: &'static dyn Layout,
@@ -188,6 +191,7 @@ impl Default for Device {
             pins: Pins::default(),
             compute: Compute::default(),
             knobs: Knobs::default(),
+            legacy: Vec::new(),
             kept: dense(),
             kept_rows: None,
             kept_alloc_rows: None,
@@ -233,9 +237,13 @@ impl Device {
             Pick::Cpu => Cluster::cpu("cpu"),
             _ => Cluster::default(),
         };
+        let legacy = settings.legacy_knobs.clone();
+        let knobs = Knobs::default().with_legacy(&legacy);
         let device = |platform| Self {
             platform,
             cluster,
+            knobs: knobs.clone(),
+            legacy: legacy.clone(),
             ..Self::default()
         };
         let Some(b) = settings.gpu() else {
@@ -277,7 +285,7 @@ impl Device {
     pub fn with(mut self, recipe: &Recipe) -> Self {
         self.pins = recipe.pins.clone();
         self.compute = recipe.compute;
-        self.knobs = recipe.shape.clone();
+        self.knobs = recipe.shape.with_legacy(&self.legacy);
         self.favor = recipe.favor.clone();
         self.require_favored = recipe.require_favored;
         self.barred = recipe.barred.clone();

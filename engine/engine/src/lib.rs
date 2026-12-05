@@ -406,18 +406,18 @@ impl Engine {
         let recurrent = graph.nodes.iter().any(|n| n.op.recurrent());
         let stateful = recurrent || ring_chunk > 0;
         let own_src = uncoalesced.as_ref().unwrap_or(&graph);
+        let (own_rows, split_rows) = device.knobs.rank_thresholds();
         let (owned, used_attn) = match place {
-            Some(_) if settings.own_rows > 0 => owned::stage_owned(
+            Some(_) => owned::stage_owned(
                 own_src,
                 full,
-                (slots, context, settings.own_rows),
+                (slots, context, own_rows),
                 &device,
                 runner.as_mut(),
             )?,
-            Some(_) => (ranks::build_owned(own_src, settings.own_rows, false), false),
             None => (None, false),
         };
-        let split = place.and_then(|_| ranks::build_split(own_src, full, settings.split_rows));
+        let split = place.and_then(|_| ranks::build_split(own_src, full, split_rows));
         let split_owned = split
             .as_ref()
             .zip(owned.as_ref())

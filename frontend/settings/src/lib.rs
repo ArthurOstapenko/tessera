@@ -121,10 +121,6 @@ struct Env {
     attic: Option<String>,
     /// Key file for the display-carveout lender.
     attic_key_file: Option<PathBuf>,
-    /// Minimum batch rows for split-batch overlap, or `0`.
-    split_rows: Option<usize>,
-    /// Minimum batch rows for row ownership, or `0`.
-    own_rows: Option<usize>,
     /// Sidecar vision checkpoint path override.
     vision_path: Option<PathBuf>,
 }
@@ -234,6 +230,35 @@ pub fn current_reads() -> Reads {
         .map_or(Reads::Cached, |s| s.reads)
 }
 
+/// Overrides active `Reads` from a serve or recipe flag.
+pub fn set_reads(reads: Reads) {
+    let mut current = CURRENT.write().unwrap_or_else(|e| e.into_inner());
+    current.get_or_insert_with(|| parse(&[])).reads = reads;
+}
+
+/// Reads deprecated env vars declared by `knob_table!` entries.
+fn legacy_knobs(set: &[(String, String)]) -> Vec<(String, u64)> {
+    let mut out = Vec::new();
+    for k in tessera_engine::knobs() {
+        let Some(var) = k.legacy_env else { continue };
+        let Some((_, raw)) = set.iter().rev().find(|(name, _)| name == var) else {
+            continue;
+        };
+        let val: u64 = raw
+            .parse()
+            .unwrap_or_else(|e| panic!("{var}={raw}: want an integer: {e}"));
+        if !(k.least..=k.most).contains(&val) {
+            panic!("{var}={val}: want {}..={}", k.least, k.most);
+        }
+        let spot = format!("{}:{}", k.kernel, k.name);
+        eprintln!(
+            "tesserax: warning: {var} is deprecated; use --shape {spot}={val} or [lower] shape"
+        );
+        out.push((spot, val));
+    }
+    out
+}
+
 /// Sets knobs over the environment. `[]` clears all knobs.
 pub fn knobs(knobs: &[(String, String)]) -> Result<(), String> {
     for (name, value) in knobs {
@@ -261,6 +286,7 @@ fn parse(knobs: &[(String, String)]) -> Settings {
         set.retain(|(k, _)| *k != var);
         set.push((var, value.clone()));
     }
+    let legacy_knobs = legacy_knobs(&set);
     let env: Env = envy::prefixed("TESSERA_")
         .from_iter(set)
         .unwrap_or_else(|e| panic!("TESSERA_ environment: {e}"));
@@ -307,6 +333,16 @@ fn parse(knobs: &[(String, String)]) -> Settings {
     let hub = (var("HF_HUB_CACHE"))
         .or_else(|| var("HF_HOME").map(|h| h.join("hub")))
         .or_else(|| Some(std::env::home_dir()?.join(".cache/huggingface/hub")));
+    if env.stage_weights.is_some() {
+        eprintln!(
+            "tesserax: warning: TESSERA_STAGE_WEIGHTS is deprecated; use --stage-weights or [serve] stage_weights"
+        );
+    }
+    if env.reads.is_some() {
+        eprintln!(
+            "tesserax: warning: TESSERA_READS is deprecated; use --reads <cached|direct> or [serve] reads"
+        );
+    }
     // The update fills only the feature-gated fields.
     let mut settings = Settings {
         host_lanes: env.lanes.unwrap_or(32),
@@ -336,8 +372,7 @@ fn parse(knobs: &[(String, String)]) -> Settings {
             .attic
             .as_deref()
             .and_then(|v| parse_attic(v, env.attic_key_file, &var, kindling_host())),
-        split_rows: env.split_rows.unwrap_or(4096),
-        own_rows: env.own_rows.unwrap_or(64),
+        legacy_knobs,
         vision_path: env.vision_path,
         ..Settings::default()
     };

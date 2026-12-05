@@ -150,21 +150,23 @@ fn multimodal_mla_ranks() {
     let hidden = c.stack.hidden as usize;
     let g = mla::stepper::<mla::RotatedMoe>(&c);
     let open = |g: tessera_graph::Graph, links: Option<[tessera_engine_comm::Sockets; 2]>, on| {
-        let mut settings = host_settings();
+        let settings = host_settings();
+        let mut recipe = Recipe::default();
         if on {
-            (settings.own_rows, settings.split_rows) = (4, 8);
+            recipe.shape.parse("ranks:own_rows=4").unwrap();
+            recipe.shape.parse("ranks:split_rows=8").unwrap();
         }
         let stored = float_weights(&g, 3);
         let mut eng = match links {
             Some([s, c]) => Engine::open_ranked(
                 g,
                 64,
-                (&Recipe::default(), &settings),
+                (&recipe, &settings),
                 two_place(true),
                 s,
                 Box::new(c) as Box<dyn Transport>,
             ),
-            None => Engine::open(g, 64, &Recipe::default(), &settings),
+            None => Engine::open(g, 64, &recipe, &settings),
         }
         .unwrap();
         eng.load(&stored).unwrap();

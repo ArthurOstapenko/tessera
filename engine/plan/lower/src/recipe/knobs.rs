@@ -15,6 +15,7 @@ pub struct Knob {
     pub least: u64,
     pub most: u64,
     pub default: Option<u64>,
+    pub legacy_env: Option<&'static str>,
 }
 
 gather! {
@@ -167,14 +168,14 @@ macro_rules! knob_table {
     (kernel $kernel:literal as $ty:ident; $($lines:tt)*) => {
         $crate::knob_table!(@split [$kernel, $ty] [] [] $($lines)*);
     };
-    (@split $head:tt [$($decl:tt)*] $entries:tt $name:ident = $default:expr, knob $range:expr; $($rest:tt)*) => {
-        $crate::knob_table!(@split $head [$($decl)* { fixed $name = $default, $range }] $entries $($rest)*);
+    (@split $head:tt [$($decl:tt)*] $entries:tt $name:ident = $default:expr, knob $range:expr $(, env $env:literal)?; $($rest:tt)*) => {
+        $crate::knob_table!(@split $head [$($decl)* { fixed $name = $default, $range, [$($env)?] }] $entries $($rest)*);
     };
-    (@split $head:tt [$($decl:tt)*] $entries:tt $name:ident, knob $range:expr, unset; $($rest:tt)*) => {
-        $crate::knob_table!(@split $head [$($decl)* { unset $name, $range }] $entries $($rest)*);
+    (@split $head:tt [$($decl:tt)*] $entries:tt $name:ident, knob $range:expr, unset $(, env $env:literal)?; $($rest:tt)*) => {
+        $crate::knob_table!(@split $head [$($decl)* { unset $name, $range, [$($env)?] }] $entries $($rest)*);
     };
-    (@split $head:tt [$($decl:tt)*] $entries:tt $name:ident, knob $range:expr, dynamic; $($rest:tt)*) => {
-        $crate::knob_table!(@split $head [$($decl)* { dynamic $name, $range }] $entries $($rest)*);
+    (@split $head:tt [$($decl:tt)*] $entries:tt $name:ident, knob $range:expr, dynamic $(, env $env:literal)?; $($rest:tt)*) => {
+        $crate::knob_table!(@split $head [$($decl)* { dynamic $name, $range, [$($env)?] }] $entries $($rest)*);
     };
     (@split $head:tt $decl:tt [$($entry:tt)*] $name:ident = $value:expr $(, rows $rows:expr)? $(, chip $chip:expr)?; $($rest:tt)*) => {
         $crate::knob_table!(@split $head $decl [$($entry)* { $name = $value, [$($rows)?], [$($chip)?] }] $($rest)*);
@@ -182,23 +183,39 @@ macro_rules! knob_table {
     (@split [$kernel:literal, $ty:ident] [$($decl:tt)*] [$($entry:tt)*]) => {
         $crate::knob_table!(@emit $kernel, $ty, [$($decl)*], [$($entry)*]);
     };
-    (@knob_val $kernel:literal, { fixed $name:ident = $default:expr, $range:expr }) => {
-        $crate::Knob { kernel: $kernel, name: stringify!($name), least: *$range.start(), most: *$range.end(), default: Some($default as u64) }
+    (@env) => { None };
+    (@env $env:literal) => { Some($env) };
+    (@knob_val $kernel:literal, { fixed $name:ident = $default:expr, $range:expr, [$($env:literal)?] }) => {
+        $crate::Knob {
+            kernel: $kernel,
+            name: stringify!($name),
+            least: *$range.start(),
+            most: *$range.end(),
+            default: Some($default as u64),
+            legacy_env: $crate::knob_table!(@env $($env)?),
+        }
     };
-    (@knob_val $kernel:literal, { $kind:ident $name:ident, $range:expr }) => {
-        $crate::Knob { kernel: $kernel, name: stringify!($name), least: *$range.start(), most: *$range.end(), default: None }
+    (@knob_val $kernel:literal, { $kind:ident $name:ident, $range:expr, [$($env:literal)?] }) => {
+        $crate::Knob {
+            kernel: $kernel,
+            name: stringify!($name),
+            least: *$range.start(),
+            most: *$range.end(),
+            default: None,
+            legacy_env: $crate::knob_table!(@env $($env)?),
+        }
     };
-    (@getter { fixed $name:ident = $default:expr, $range:expr }) => {
+    (@getter { fixed $name:ident = $default:expr, $range:expr, [$($env:literal)?] }) => {
         pub(crate) fn $name(&self) -> usize {
             self.knobs.read_default(Self::KERNEL, stringify!($name), self.target.as_ref(), Self::ENTRIES, $default)
         }
     };
-    (@getter { unset $name:ident, $range:expr }) => {
+    (@getter { unset $name:ident, $range:expr, [$($env:literal)?] }) => {
         pub(crate) fn $name(&self) -> Option<usize> {
             self.knobs.read_opt(Self::KERNEL, stringify!($name), self.target.as_ref(), Self::ENTRIES)
         }
     };
-    (@getter { dynamic $name:ident, $range:expr }) => {
+    (@getter { dynamic $name:ident, $range:expr, [$($env:literal)?] }) => {
         pub(crate) fn $name(&self, fallback: impl FnOnce() -> usize) -> usize {
             self.knobs.read_or(Self::KERNEL, stringify!($name), self.target.as_ref(), Self::ENTRIES, fallback)
         }
@@ -628,9 +645,33 @@ impl Knobs {
         }
     }
 
+    /// Applies legacy env pairs beneath `self`.
+    pub fn with_legacy(&self, pairs: &[(String, u64)]) -> Knobs {
+        if pairs.is_empty() {
+            return self.clone();
+        }
+        let mut base = Knobs::default();
+        for (spot, val) in pairs {
+            let _ = base.set(spot, *val);
+        }
+        base.then(self)
+    }
+
+    /// Resolved `(own_rows, split_rows)` rank thresholds.
+    pub fn rank_thresholds(&self) -> (usize, usize) {
+        let tune = RankKnobs::of(self);
+        (tune.own_rows(), tune.split_rows())
+    }
+
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
+}
+
+knob_table! {
+    kernel "ranks" as RankKnobs;
+    split_rows = 4096, knob 0..=(u32::MAX as u64), env "TESSERA_SPLIT_ROWS";
+    own_rows = 64, knob 0..=(u32::MAX as u64), env "TESSERA_OWN_ROWS";
 }
 
 impl TryFrom<Vec<(String, u64)>> for Knobs {

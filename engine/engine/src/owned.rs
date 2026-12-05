@@ -13,51 +13,46 @@ pub(crate) fn stage_owned(
     device: &Device,
     runner: &mut dyn Run,
 ) -> Result<(ranks::Variant, bool), Error> {
+    if min == 0 {
+        return Ok((ranks::build_owned(base, 0, false), false));
+    }
     let Some((g, min)) = ranks::build_owned(base, min, true) else {
         return Ok((None, false));
     };
-    let extra: Vec<u32> = g
-        .weights
-        .iter()
-        .enumerate()
-        .filter(|(i, w)| w.ty.placement != base.weights[*i].ty.placement)
-        .map(|(i, _)| i as u32)
-        .collect();
+    let mut extra = Vec::new();
+    for (i, w) in g.weights.iter().enumerate() {
+        if w.ty.placement != base.weights[i].ty.placement {
+            extra.push(i as u32);
+        }
+    }
     if extra.is_empty() {
         return Ok((Some((g, min)), false));
     }
-    let ranks = device.division().ranks();
-    let probe = vec![
-        Row {
-            slot: 0,
-            token: 0,
-            position: 0,
-        };
-        ranks
-    ];
-    let (sizes, _) = launch_of(&probe, &[0], slots, context);
+    let row = Row {
+        slot: 0,
+        token: 0,
+        position: 0,
+    };
+    let (sizes, _) = launch_of(&vec![row; device.division().ranks()], &[0], slots, context);
     let mut tmp = Cache::default();
     let Ok(plan) = tmp.lower(&g, full, &sizes, device) else {
         return Ok((ranks::build_owned(base, min, false), false));
     };
     let mut extra_bufs = vec![false; plan.buffers.len()];
+    let mut extra_bytes = 0u64;
     for l in &plan.weights {
-        if extra.contains(&l.weight) {
-            extra_bufs[l.slot.buffer as usize] = true;
+        let b = l.slot.buffer as usize;
+        if extra.contains(&l.weight) && !std::mem::replace(&mut extra_bufs[b], true) {
+            extra_bytes += plan.buffers[b] as u64;
         }
     }
-    let extra_bytes: u64 = extra_bufs
-        .iter()
-        .enumerate()
-        .filter_map(|(b, &hit)| hit.then_some(plan.buffers[b] as u64))
-        .sum();
     // Held covers paged kept KV alongside planned cache bytes.
     let base_bytes = runner.held().total().max(runner.base().planned());
-    let fits = runner
+    if runner
         .base()
         .budget()
-        .is_none_or(|b| base_bytes.saturating_add(extra_bytes) <= b);
-    if !fits {
+        .is_some_and(|b| base_bytes.saturating_add(extra_bytes) > b)
+    {
         return Ok((ranks::build_owned(base, min, false), false));
     }
     runner.stage_weights(&plan)?;

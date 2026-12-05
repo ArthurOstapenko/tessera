@@ -14,6 +14,8 @@ fn reads_variables() {
         std::env::set_var("TESSERA_DUMP_SITES", "/tmp/sites.jsonl");
         std::env::set_var("TESSERA_ATTIC", "/tmp/attic.sock");
         std::env::set_var("TESSERA_ATTIC_KEY_FILE", "/tmp/attic.key");
+        std::env::set_var("TESSERA_SPLIT_ROWS", "2048");
+        std::env::set_var("TESSERA_OWN_ROWS", "32");
     }
     let s = crate::read();
     assert_eq!(s.host_lanes, 8);
@@ -21,6 +23,12 @@ fn reads_variables() {
     assert_eq!(s.gpu(), None);
     assert_eq!(s.memory, tessera_engine::Memory::Bytes(24 << 30));
     assert_eq!(s.reads, tessera_engine::Reads::Direct);
+    assert_eq!(crate::current_reads(), tessera_engine::Reads::Direct);
+    assert!(s.legacy_knobs.contains(&("ranks:split_rows".into(), 2048)));
+    assert!(s.legacy_knobs.contains(&("ranks:own_rows".into(), 32)));
+    crate::set_reads(tessera_engine::Reads::Cached);
+    assert_eq!(crate::current_reads(), tessera_engine::Reads::Cached);
+    crate::set_reads(tessera_engine::Reads::Direct);
     assert_eq!(crate::current_reads(), tessera_engine::Reads::Direct);
     assert_eq!(s.check, Some(std::path::PathBuf::from("/shared/check")));
     assert_eq!(

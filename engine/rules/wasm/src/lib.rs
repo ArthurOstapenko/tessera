@@ -330,6 +330,7 @@ impl Module {
                 least: k.least,
                 most: k.most,
                 default: k.default,
+                legacy_env: None,
             });
         }
         let mut kernels = Vec::with_capacity(manifest.kernels.len());
