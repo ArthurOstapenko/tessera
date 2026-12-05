@@ -147,8 +147,7 @@ impl<E: LatentExperts> LatentMoe<E> {
     ) -> (Tensor, Tensor) {
         let h = h_in.rms_norm(&self.post_attn_norm, c.eps);
         let probs = h.matmul(&self.router).act(Act::Sigmoid);
-        let scores = probs.add_vector(&self.router_bias);
-        let ids = scores.top_k(TopK);
+        let ids = probs.add_vector(&self.router_bias).top_k(TopK);
         let gates = probs.take(&ids).unit_sum().scale(c.route_scale);
         taps.note(CalibTap::RouterIds, &ids);
         taps.note(CalibTap::RouterGates, &gates);
@@ -162,7 +161,7 @@ impl<E: LatentExperts> LatentMoe<E> {
         taps.note(CalibTap::SharedDownIn, &sh_in);
         (
             y_routed.add(&y_shared).rms_norm(&self.combine_norm, c.eps),
-            scores,
+            ids,
         )
     }
 
@@ -170,14 +169,13 @@ impl<E: LatentExperts> LatentMoe<E> {
         self.apply_inner(m, c, h_in, taps).0
     }
 
-    pub(super) fn apply_with_top1_u32(
+    pub(super) fn apply_with_top_ids(
         &self,
         m: &Model,
         c: &Config,
         h_in: &Tensor,
         taps: &CalibTaps,
     ) -> (Tensor, Tensor) {
-        let (out, scores) = self.apply_inner(m, c, h_in, taps);
-        (out, scores.top_k(1u64).reshape(vec![Rows.into()]))
+        self.apply_inner(m, c, h_in, taps)
     }
 }

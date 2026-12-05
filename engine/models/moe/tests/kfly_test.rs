@@ -124,10 +124,6 @@ fn kfly_l3_exact_taps() {
     let h128 = hadamard_128();
     // Experts [0, 2] -> bucket 0, [1,
     let bmap: [usize; 4] = [0, 1, 0, 1];
-    let keep_tbl: Vec<f32> = bmap
-        .iter()
-        .map(|&b| if b == 0 { 1.0 } else { 0.0 })
-        .collect();
     let swap_tbl: Vec<f32> = bmap
         .iter()
         .map(|&b| if b == 1 { 1.0 } else { 0.0 })
@@ -173,9 +169,6 @@ fn kfly_l3_exact_taps() {
             "kfly.hid_in_signs" => {
                 let comb: Vec<f32> = s_head.iter().zip(&signs_hid).map(|(a, b)| a * b).collect();
                 Tensor::f32(vec![256], comb)
-            }
-            "kfly.hid_keep_table" | "kfly.kv.0.keep_table" => {
-                Tensor::f32(vec![4, 1], keep_tbl.clone())
             }
             "kfly.hid_swap_table" | "kfly.kv.0.swap_table" => {
                 Tensor::f32(vec![4, 1], swap_tbl.clone())

@@ -358,16 +358,16 @@ pub fn stepper(c: &DflyConfig) -> Graph {
                 let (la, pe) = (kv.slice(1, 0u64, LATENT), kv.slice(1, LATENT, ROPE));
                 let latent = la.rms_norm(&layer.attn.kv_norm, c.eps);
                 let k_pe = pe.rope(&rope_pos, c.rope_theta, Pairs::Adjacent);
-                let kv_hist_raw = ctx_kv.slice(1, l as u64 * kv_dim, kv_dim);
                 let kv_hist = if let Some(ad) = &w.kfly_ad {
                     let ka = &ad.kv[l];
-                    let lat = kv_hist_raw.slice(1, 0u64, LATENT);
-                    let pe = kv_hist_raw.slice(1, LATENT, ROPE);
+                    let off = l as u64 * kv_dim;
+                    let lat = ctx_kv.slice(1, off, LATENT);
+                    let pe = ctx_kv.slice(1, off + c.kv_lora, ROPE);
                     let ln = lat.clone().rms_norm(&ka.norm, c.eps);
                     let g = ln.matmul(&ka.gate).act(Act::Silu).mul(&lat.matmul(&ka.up));
                     lat.add(&g.matmul(&ka.down)).concat(&pe)
                 } else {
-                    kv_hist_raw
+                    ctx_kv.slice(1, l as u64 * kv_dim, kv_dim)
                 };
                 let kv_both = join_rows(&kv_hist, &latent.concat(&k_pe)).reshape(vec![
                     DimExpr::Dim(Rows) + queries.clone(),

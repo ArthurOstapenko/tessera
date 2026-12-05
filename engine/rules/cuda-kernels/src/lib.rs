@@ -8,6 +8,7 @@ mod gate_down;
 mod gate_mm;
 mod hc_mix;
 mod hc_post;
+mod kfly_meld;
 mod kit;
 mod mhc;
 mod mm_bf16_narrow;

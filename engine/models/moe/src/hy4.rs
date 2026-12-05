@@ -688,11 +688,15 @@ fn run<E: LatentExperts>(
                 None
             };
             let kfly_need_hid_r1 = step.is_some()
+                && c.kfly_meld.as_ref().is_some_and(|kc| {
+                    kc.mode.uses_hid_router() && kc.hid_router_layer() == l as u64
+                })
+                && (l as u64) >= c.dense_layers;
+            let kfly_need_kv_r1 = kfly_kv_ti.is_some()
                 && c.kfly_meld
                     .as_ref()
-                    .is_some_and(|kc| kc.hid_router_layer() == l as u64)
-                && (l as u64) >= c.dense_layers;
-            let need_kfly_r1 = kfly_kv_ti.is_some() || kfly_need_hid_r1;
+                    .is_some_and(|kc| kc.mode.uses_kv_router());
+            let need_kfly_r1 = kfly_need_kv_r1 || kfly_need_hid_r1;
             let want_layer_tap = want_kv || want_router;
             let mut layer_body = || {
                 let mut h = hyper.clone();
@@ -773,25 +777,21 @@ fn run<E: LatentExperts>(
                     mi += 1;
                     if need_kfly_r1 || want_router {
                         let [mo, r_u32] = m.composite(Composite::Moe, || {
-                            let (mo, r_u32) = moe.apply_with_top1_u32(m, c, &m_in, calib);
+                            let (mo, r_u32) = moe.apply_with_top_ids(m, c, &m_in, calib);
                             [mo, r_u32]
                         });
-                        let rt = want_router.then(|| {
-                            r_u32
-                                .reshape(vec![Rows.into(), 1u64.into()])
-                                .cast(DType::F32)
-                        });
+                        let rt = want_router.then(|| r_u32.cast(DType::F32).slice(1, 0u64, 1u64));
                         (mo, rt, need_kfly_r1.then_some(r_u32))
                     } else {
                         let [mo] = m.composite(Composite::Moe, || [moe.apply(m, c, &m_in, calib)]);
                         (mo, None, None)
                     }
                 };
-                let kv_tap = match (kv_tap, kfly_kv_ti, &top1_u32, &w.kfly, &c.kfly_meld) {
-                    (Some(kt), Some(ti), Some(r_u32), Some(kw), Some(kc)) => {
-                        Some(kw.apply_kv(m, c, kc.mode, &kt, r_u32, ti))
+                let kv_tap = match (kv_tap, kfly_kv_ti, &w.kfly, &c.kfly_meld) {
+                    (Some(kt), Some(ti), Some(kw), Some(kc)) => {
+                        Some(kw.apply_kv(m, c, kc.mode, &kt, top1_u32.as_ref(), ti))
                     }
-                    (kt, _, _, _, _) => kt,
+                    (kt, _, _, _) => kt,
                 };
                 let merged_tap = match (kv_tap, router_tap) {
                     (Some(kt), Some(rt)) => Some(kt.concat(&rt)),
@@ -844,8 +844,10 @@ fn run<E: LatentExperts>(
         if let Some(st) = step
             && st.taps.contains(&(c.stack.layers + 1))
         {
-            let h_tap = match (&w.kfly, &c.kfly_meld, &kfly_hid_top1) {
-                (Some(kw), Some(kc), Some(r_u32)) => kw.apply_hid(m, c, kc.mode, &hidden, r_u32),
+            let h_tap = match (&w.kfly, &c.kfly_meld) {
+                (Some(kw), Some(kc)) => {
+                    kw.apply_hid(m, c, kc.mode, &hidden, kfly_hid_top1.as_ref())
+                }
                 _ => hidden.clone(),
             };
             tapped.push(h_tap);
