@@ -967,11 +967,11 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         .site::<sites::Attend>(at)
         .filter(|s| s.packed.is_none())?;
     check_flash(&site).ok()?;
-    let w = site.sizes.width;
+    let (a, w) = (&site.sizes, site.sizes.width);
     if site.rows.is_some() {
-        return site.ragged(crate::flash_rows::FlashRows(site.sizes));
+        return site.ragged(crate::flash_rows::FlashRows(*a));
     }
-    let tune = Tune::of(&tree.knobs);
+    let tune = Tune::at(&tree.knobs, crate::plan_target(tree, a.seqs * a.queries));
     let want_bk = tune.bk().map(|v| v as u32);
     let want_held = tune.held().map(|v| v != 0);
     // Each way: scaling, then flash. Held queries need one slice.

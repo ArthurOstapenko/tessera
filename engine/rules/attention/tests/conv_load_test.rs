@@ -1,66 +1,30 @@
 //! Analytical load model and Spark selection checks for ragged conv.
 
+#[allow(dead_code)]
+mod common;
+
 use tessera_attention as _;
 use tessera_kernels as _;
 
-use tessera_gpukit::backend::{Backend as GpuBackend, picked};
-use tessera_graph::DimName::{self, Hidden, Rows, Seqs};
+use common::{conv_graph, cuda_settings, dev, noise, port, run_of, sizes};
+use tessera_graph::DimName::{Hidden, Rows, Seqs};
 use tessera_graph::{Act, DType, Dim, DimExpr, Graph, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::BF16_FORM;
-use tessera_lower::{Backend, Device, Limits, PEEK, Pins, Platform, Shape, Source, lower};
+use tessera_lower::{Backend, Device, PEEK, Pins, Shape, Source, lower};
 use tessera_run::open;
-use tessera_run_device::testing::{host, runs};
+use tessera_run_device::testing::host;
 use tessera_testkit::{Noise, max_abs_diff};
-use tessera_trace::{EntryKind, Model, Port, Role};
+use tessera_trace::{EntryKind, Model, Role};
 
 const RULE: &str = "conv_span";
 
 fn spark_dev() -> Device {
-    Device::guess(&host()).on(Platform {
-        backend: "cuda".into(),
-        arch: "sm_121".into(),
-        units: 48,
-        bandwidth: 273e9,
-        ..Platform::assumed(Limits::assumed())
-    })
-}
-
-fn port(role: Role, shape: Vec<DimExpr>, dtype: DType) -> Port {
-    Port {
-        role,
-        ty: TensorType::new(shape, dtype),
-    }
+    dev("cuda", "sm_121", 48, 273e9)
 }
 
 fn dynamic_conv_graph(width: u64, max_rows: u64, taps: u64) -> Graph {
-    let m = Model::new(vec![
-        Dim::bounded(Seqs, 4),
-        Dim::bounded(Rows, max_rows),
-        Dim::fixed(Hidden, width),
-    ]);
-    let rows: DimExpr = Rows.into();
-    let [x, w, s, p, res] = m.entry(
-        EntryKind::Step,
-        [
-            port(Role::Tokens, vec![rows.clone(), Hidden.into()], DType::F32),
-            port(
-                Role::Tokens,
-                vec![rows.clone(), Hidden.into(), taps.into()],
-                DType::F32,
-            ),
-            port(Role::Slots, vec![rows.clone()], DType::U32),
-            port(Role::Positions, vec![rows.clone()], DType::U32),
-            port(Role::Tokens, vec![rows, Hidden.into()], DType::F32),
-        ],
-    );
-    let state = TensorType::new(
-        vec![Seqs.into(), (taps - 1).into(), Hidden.into()],
-        DType::F32,
-    );
-    let y = x.conv_rows_dynamic(&w, 1, &m.kept(state), [&s, &p]);
-    let out = res.add(&x.add(&y).scale(5f32.sqrt().recip()));
-    m.finish([(Role::Logits, &out)])
+    conv_graph(width, max_rows, taps, 1, true, 2, false)
 }
 
 #[test]
@@ -115,18 +79,6 @@ fn cuda_src(src: Source) -> (&'static str, &'static str) {
         panic!("expected fixed cuda source")
     };
     (entry, text[Backend::Cuda])
-}
-
-macro_rules! cuda_settings {
-    () => {{
-        let ok = picked() == Some(GpuBackend::Cuda);
-        ok.then(|| {
-            runs()
-                .into_iter()
-                .find(|s| s.gpu() == Some(GpuBackend::Cuda))
-        })
-        .flatten()
-    }};
 }
 
 #[test]
@@ -192,9 +144,50 @@ fn conv_knobs_lower() {
     let (_, rwt) = src(&gsh, 32, &["conv_rows_cuda:min_blocks=4"], "conv_rows_cuda");
     assert!(rwt.contains("#define CC_ROWS_BLK 4"));
     assert!(step(&gsh, 32, &["conv_span_cuda:span_rows=16"], "conv_span_cuda").is_some());
+
+    // Scoped knobs honor plan Rows and chip, ignoring mismatches.
+    let s1 = "conv_span_cuda:span_rows=16,rows=32..32,chip=sm_121";
+    let s2 = "conv_span_cuda:span_rows=16,rows=32..32,chip=sm_120";
+    assert!(step(&gsh, 32, &[s1], "conv_span_cuda").is_some());
+    assert!(step(&gsh, 24, &[s1], "conv_span_cuda").is_none());
+    assert!(step(&gsh, 32, &[s2], "conv_span_cuda").is_none());
+    let has = |g, r, sp, nm, def| {
+        cuda_src(step(g, r, &[sp], nm).unwrap().kernel.source())
+            .1
+            .contains(def)
+    };
+    let m1 = "conv_span_cuda:min_blocks=4,rows=2048..2048,chip=sm_121";
+    let m2 = "conv_span_cuda:min_blocks=4,rows=2048..2048,chip=sm_120";
+    assert!(has(
+        &gs,
+        2048,
+        m1,
+        "conv_span_cuda",
+        "#define CC_SPAN_BLK 4"
+    ));
+    assert!(!has(
+        &gs,
+        2048,
+        m2,
+        "conv_span_cuda",
+        "#define CC_SPAN_BLK 4"
+    ));
+    let r1 = "conv_rows_cuda:min_blocks=4,rows=32..32,chip=sm_121";
+    let r2 = "conv_rows_cuda:min_blocks=4,rows=16..16,chip=sm_121";
+    assert!(has(&gsh, 32, r1, "conv_rows_cuda", "#define CC_ROWS_BLK 4"));
+    assert!(!has(
+        &gsh,
+        32,
+        r2,
+        "conv_rows_cuda",
+        "#define CC_ROWS_BLK 4"
+    ));
 }
 
 fn static_conv_graph(width: u64, taps: u64, dil: u32, mode: u8) -> Graph {
+    if mode == 0 {
+        return conv_graph(width, 512, taps, dil, false, 0, false);
+    }
     let m = Model::new(vec![
         Dim::bounded(Seqs, 4),
         Dim::bounded(Rows, 512),
@@ -206,21 +199,6 @@ fn static_conv_graph(width: u64, taps: u64, dil: u32, mode: u8) -> Graph {
     let r2 = vec![rows.clone(), Hidden.into()];
     let w2 = vec![Hidden.into(), taps.into()];
     let r1 = vec![rows.clone()];
-    if mode == 0 {
-        let [x, w, s, p] = m.entry(
-            EntryKind::Step,
-            [
-                port(Role::Tokens, r2, DType::F32),
-                port(Role::Tokens, w2, DType::F32),
-                port(Role::Slots, r1.clone(), DType::U32),
-                port(Role::Positions, r1, DType::U32),
-            ],
-        );
-        return m.finish([(
-            Role::Logits,
-            &x.conv_rows_dynamic(&w, dil, &m.kept(st), [&s, &p]),
-        )]);
-    }
     let r3 = vec![rows, 4u64.into(), (width / 4).into()];
     let [x, w, s, p, res, id] = m.entry(
         EntryKind::Step,
@@ -248,31 +226,19 @@ fn static_conv_graph(width: u64, taps: u64, dil: u32, mode: u8) -> Graph {
 
 fn feeds(at: &[(u32, u32)], width: usize, taps: usize, extra: bool, d: &mut Noise) -> Vec<Tensor> {
     let n = at.len();
-    let f = |sh: Vec<usize>, d: &mut Noise| {
-        Tensor::f32(
-            sh.clone(),
-            (0..sh.iter().product()).map(|_| d.draw()).collect(),
-        )
-    };
     let mut v = vec![
-        f(vec![n, width], d),
-        f(vec![width, taps], d),
+        noise(vec![n, width], d),
+        noise(vec![width, taps], d),
         Tensor::u32(vec![n], at.iter().map(|&(s, _)| s).collect()),
         Tensor::u32(vec![n], at.iter().map(|&(_, p)| p).collect()),
     ];
     if extra {
-        v.push(f(vec![n, 4, width / 4], d));
+        v.push(noise(vec![n, 4, width / 4], d));
         v.push(Tensor::u32(vec![n], (0..n as u32).collect()));
     }
     v
 }
 
-fn sizes(rows: usize) -> [(DimName, u64); 2] {
-    [(Seqs, 4), (Rows, rows as u64)]
-}
-fn run_of(s: u32, start: u32, n: usize) -> Vec<(u32, u32)> {
-    (0..n).map(|i| (s, start + i as u32)).collect()
-}
 fn interleaved(n: usize) -> Vec<(u32, u32)> {
     (0..n).map(|i| ((i % 2) as u32, (i / 2) as u32)).collect()
 }
@@ -329,7 +295,7 @@ fn conv_knobs_bf16_parity() {
         }
     }
 
-    let Some(settings) = cuda_settings!() else {
+    let Some(settings) = cuda_settings() else {
         return;
     };
     let s0 = [
@@ -419,7 +385,7 @@ fn conv_knobs_bf16_parity() {
 
 #[test]
 fn conv_bf16_intermediate_cancel() {
-    let Some(settings) = cuda_settings!() else {
+    let Some(settings) = cuda_settings() else {
         return;
     };
     let dev = Device::guess(&settings).pinned(Pins::default().activations(BF16_FORM));

@@ -272,10 +272,7 @@ fn check(s: &Sizes, lanes: usize, max_rows: usize, min_keys: usize) -> Result<()
 /// Parts of each list in their own groups, then merged.
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (sizes, reads) = site(tree, at)?;
-    let target = tessera_lower::module::Target {
-        rows: (sizes.lists() / sizes.heads) as u64,
-        chip: &tree.chip,
-    };
+    let target = crate::plan_target(tree, sizes.lists() / sizes.heads);
     let tune = Tune::at(&tree.knobs, target);
     check(&sizes, tree.lanes, tune.row_cap(), tune.min_keys()).ok()?;
     let splits = tune.splits() as u32;

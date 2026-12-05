@@ -248,14 +248,14 @@ fn attend_indexed<const KEPT: bool, const CAUSAL: bool, const TIERED: bool>(
     order = Order::PerConfig,
     sizes = self.0.sizes(),
     work = self.0.heads * self.0.queries * self.0.queries * self.0.width,
-    needs = group_needs(THREADS),
+    needs = group_needs(self.1),
     accepts = packed_accepts,
     emits = packed_emits,
     source = packed_source,
     launches = packed_launches,
-    shape = Shape::grid((self.0.queries * self.0.heads, 1), THREADS as usize),
+    shape = Shape::grid((self.0.queries * self.0.heads, 1), self.1 as usize),
 )]
-pub(crate) struct AttendPacked(pub Attn);
+pub(crate) struct AttendPacked(pub Attn, pub u32);
 
 fn packed_accepts(k: &AttendPacked, input: usize, form: &dyn Stored) -> bool {
     match input {
@@ -269,17 +269,25 @@ fn packed_emits(k: &AttendPacked, form: &dyn Stored) -> bool {
     form.name() == k.0.out_form.name()
 }
 
+fn thread_tag(threads: u32) -> String {
+    if threads == THREADS {
+        String::new()
+    } else {
+        format!("_t{threads}")
+    }
+}
+
 fn packed_source(k: &AttendPacked) -> Source {
-    let a = &k.0;
+    let (a, threads) = (&k.0, k.1);
     let causal = a.mask.causal();
-    let (steps, half) = (THREADS.trailing_zeros(), THREADS / 2);
+    let (steps, half) = (threads.trailing_zeros(), threads / 2);
     let mut body = if causal {
         attend_indexed_ir::<false, true, false>(
-            a.k_form, a.v_form, a.out_form, THREADS, steps, half,
+            a.k_form, a.v_form, a.out_form, threads, steps, half,
         )
     } else {
         attend_indexed_ir::<false, false, false>(
-            a.k_form, a.v_form, a.out_form, THREADS, steps, half,
+            a.k_form, a.v_form, a.out_form, threads, steps, half,
         )
     };
     body.params.retain(|p| {
@@ -288,10 +296,11 @@ fn packed_source(k: &AttendPacked) -> Source {
             "slots" | "positions" | "k_host" | "v_host" | "keys" | "back"
         )
     });
+    let tag = thread_tag(threads);
     let kind = if causal { "causal" } else { "full" };
     let entry = match (a.k_form.name(), a.v_form.name(), a.out_form.name()) {
-        ("f32", "f32", "f32") => format!("plan_attend_packed_{kind}"),
-        (kf, vf, of) => format!("plan_attend_packed_{kind}_{kf}_{vf}_{of}"),
+        ("f32", "f32", "f32") => format!("plan_attend_packed_{kind}{tag}"),
+        (kf, vf, of) => format!("plan_attend_packed_{kind}_{kf}_{vf}_{of}{tag}"),
     };
     Source::named(body, entry)
 }
@@ -366,11 +375,7 @@ fn rows_source(k: &AttendRows) -> Source {
     raw.params
         .retain(|p| p.name() != "bounds" && (tiered || !matches!(p.name(), "k_host" | "v_host")));
     let body = kept::attach(raw, a.kept);
-    let tag = if threads == THREADS {
-        String::new()
-    } else {
-        format!("_t{threads}")
-    };
+    let tag = thread_tag(threads);
     let entry = match (a.k_form.name(), a.v_form.name(), a.out_form.name()) {
         ("f32", "f32", "f32") => format!("plan_attend_rows_{}{tag}", a.kept.name()),
         (kf, vf, of) => format!("plan_attend_rows_{}_{kf}_{vf}_{of}{tag}", a.kept.name()),
@@ -409,11 +414,7 @@ fn attend_emits(k: &Attend, form: &dyn Stored) -> bool {
 
 fn attend_source(k: &Attend) -> Source {
     let t = k.1;
-    let tag = if t == THREADS {
-        String::new()
-    } else {
-        format!("_t{t}")
-    };
+    let tag = thread_tag(t);
     let entry = match k.0.out_form.name() {
         "f32" => format!("plan_attend{tag}"),
         of => format!("plan_attend_{of}{tag}"),
@@ -452,12 +453,17 @@ fn group_needs(threads: u32) -> Needs {
 /// Scale the queries, join keys with values, then attend.
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let site: sites::Attend = tree.site(at)?;
-    let threads = Tune::of(&tree.knobs).threads() as u32;
+    let fallback = if site.rows.is_some() {
+        site.sizes.queries
+    } else {
+        site.sizes.seqs * site.sizes.queries
+    };
+    let threads = Tune::at(&tree.knobs, crate::plan_target(tree, fallback)).threads() as u32;
     if !threads.is_power_of_two() || site.sizes.width > 2 * threads as usize {
         return None;
     }
     if site.packed.is_some() {
-        return site.packed_draft(AttendPacked(site.sizes));
+        return site.packed_draft(AttendPacked(site.sizes, threads));
     }
     // Ragged rows read the kept keys and values in place.
     if site.rows.is_some() {

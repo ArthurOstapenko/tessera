@@ -52,27 +52,31 @@ fn check_parity(g: &Graph, inputs: &[Tensor], tag: &str) -> Vec<f32> {
     want_f
 }
 
-#[test]
-fn attend_sinks_parity() {
+fn sinks_base(win: Option<usize>) -> (Vec<Dim>, Port, Tensor, Tensor) {
     let (seqs, ctx, heads, kv_heads, dim) = (2, 6, 4, 2, 8);
-    let scale = (dim as f32).sqrt().recip();
-    let base_dims = vec![
+    let mut dims = vec![
         fixed(Seqs, seqs),
         fixed(Context, ctx),
         fixed(Heads, heads),
         fixed(KvHeads, kv_heads),
         fixed(HeadDim, dim),
     ];
+    if let Some(w) = win {
+        dims.push(fixed(DimName::named("RelWin"), w));
+    }
     let kv_p = port([Seqs, Context, KvHeads, HeadDim], DType::F32);
+    let kv_n = seqs * ctx * kv_heads * dim;
+    let kt = Tensor::f32(vec![seqs, ctx, kv_heads, dim], fill(kv_n, 37, 0.1));
+    let vt = Tensor::f32(vec![seqs, ctx, kv_heads, dim], fill(kv_n, 37, -0.05));
+    (dims, kv_p, kt, vt)
+}
+
+#[test]
+fn attend_sinks_parity() {
+    let (seqs, ctx, heads, dim) = (2, 6, 4, 8);
+    let scale = (dim as f32).sqrt().recip();
+    let (base_dims, kv_p, kt, vt) = sinks_base(None);
     let s_p = port([Heads], DType::F32);
-    let kt = Tensor::f32(
-        vec![seqs, ctx, kv_heads, dim],
-        fill(seqs * ctx * kv_heads * dim, 37, 0.1),
-    );
-    let vt = Tensor::f32(
-        vec![seqs, ctx, kv_heads, dim],
-        fill(seqs * ctx * kv_heads * dim, 37, -0.05),
-    );
 
     // Whole-sequence causal and sliding-window attention with sinks.
     let q_whole = port([Seqs, Context, Heads, HeadDim], DType::F32);
@@ -125,63 +129,40 @@ fn attend_sinks_parity() {
     let slt = Tensor::u32(vec![rows], vec![0, 1, 0]);
     let pot = Tensor::u32(vec![rows], vec![0, 4, 5]);
     let st_rag = Tensor::f32(vec![heads], vec![-1.0, 2.5, 0.0, f32::NEG_INFINITY]);
+    let inputs = [
+        qt_rag,
+        kt,
+        vt,
+        slt,
+        pot,
+        Tensor::u32(vec![rows, 3], vec![0, 9, 9, 1, 3, 4, 2, 4, 5]),
+        st_rag,
+    ];
     for picked in [false, true] {
         let mut dims = base_dims.clone();
-        dims.push(fixed(Rows, rows));
-        if picked {
-            dims.push(fixed(pick_dim, 3));
-        }
+        dims.extend([fixed(Rows, rows), fixed(pick_dim, 3)]);
         let m = Model::new(dims);
-        let g = if picked {
-            let id_p = port([Rows, pick_dim], DType::U32);
-            let [q, k, v, sl, po, ids, si] = m.entry(
-                EntryKind::Forward,
-                [
-                    q_rag.clone(),
-                    kv_p.clone(),
-                    kv_p.clone(),
-                    u_p.clone(),
-                    u_p.clone(),
-                    id_p,
-                    s_p.clone(),
-                ],
-            );
-            let out = m.attend_rows_sinks(
-                Mask::Back(3),
-                scale,
-                [&q, &k, &v],
-                [&sl, &po],
-                Some(&ids),
-                &si,
-            );
-            m.finish([(Role::Tokens, &out)])
-        } else {
-            let [q, k, v, sl, po, si] = m.entry(
-                EntryKind::Forward,
-                [
-                    q_rag.clone(),
-                    kv_p.clone(),
-                    kv_p.clone(),
-                    u_p.clone(),
-                    u_p.clone(),
-                    s_p.clone(),
-                ],
-            );
-            let out =
-                m.attend_rows_sinks(Mask::Back(3), scale, [&q, &k, &v], [&sl, &po], None, &si);
-            m.finish([(Role::Tokens, &out)])
-        };
-        let mut inputs = vec![
-            qt_rag.clone(),
-            kt.clone(),
-            vt.clone(),
-            slt.clone(),
-            pot.clone(),
-        ];
-        if picked {
-            inputs.push(Tensor::u32(vec![rows, 3], vec![0, 9, 9, 1, 3, 4, 2, 4, 5]));
-        }
-        inputs.push(st_rag.clone());
+        let [q, k, v, sl, po, ids, si] = m.entry(
+            EntryKind::Forward,
+            [
+                q_rag.clone(),
+                kv_p.clone(),
+                kv_p.clone(),
+                u_p.clone(),
+                u_p.clone(),
+                port([Rows, pick_dim], DType::U32),
+                s_p.clone(),
+            ],
+        );
+        let out = m.attend_rows_sinks(
+            Mask::Back(3),
+            scale,
+            [&q, &k, &v],
+            [&sl, &po],
+            picked.then_some(&ids),
+            &si,
+        );
+        let g = m.finish([(Role::Tokens, &out)]);
         check_parity(&g, &inputs, &format!("ragged picked={picked}"));
     }
 }
@@ -196,21 +177,10 @@ fn token_sinks(shape: Vec<usize>) -> Tensor {
 
 #[test]
 fn token_sinks_parity() {
-    let (seqs, ctx, heads, kv_heads, dim, win) = (2, 6, 4, 2, 8, 3);
+    let (seqs, ctx, heads, dim, win) = (2, 6, 4, 8, 3);
     let scale = (dim as f32).sqrt().recip();
     let rel_win = DimName::named("RelWin");
-    let base_dims = vec![
-        fixed(Seqs, seqs),
-        fixed(Context, ctx),
-        fixed(Heads, heads),
-        fixed(KvHeads, kv_heads),
-        fixed(HeadDim, dim),
-        fixed(rel_win, win),
-    ];
-    let kv_p = port([Seqs, Context, KvHeads, HeadDim], DType::F32);
-    let kv_n = seqs * ctx * kv_heads * dim;
-    let kt = Tensor::f32(vec![seqs, ctx, kv_heads, dim], fill(kv_n, 37, 0.1));
-    let vt = Tensor::f32(vec![seqs, ctx, kv_heads, dim], fill(kv_n, 37, -0.05));
+    let (base_dims, kv_p, kt, vt) = sinks_base(Some(win));
 
     // Whole sequences: one sink and bias row per query head.
     let q_p = port([Seqs, Context, Heads, HeadDim], DType::F32);
@@ -273,52 +243,42 @@ fn token_sinks_parity() {
     let rows = 3;
     let pick_dim = DimName::named("SinkPicks");
     let u_p = port([Rows], DType::U32);
-    let qt = Tensor::f32(vec![rows, heads, dim], fill(rows * heads * dim, 23, 0.0));
-    let slt = Tensor::u32(vec![rows], vec![0, 1, 0]);
-    let pot = Tensor::u32(vec![rows], vec![0, 4, 5]);
-    let st = token_sinks(vec![rows, heads]);
-    let rt = Tensor::f32(vec![rows, heads, win], fill(rows * heads * win, 17, 0.3));
-    let idt = Tensor::u32(vec![rows, 3], vec![0, 9, 9, 1, 3, 4, 2, 4, 5]);
-    for (mask, picked) in [
-        (Mask::Causal, false),
-        (Mask::Back(3), false),
-        (Mask::Causal, true),
-        (Mask::Back(3), true),
-    ] {
-        let mut dims = base_dims.clone();
-        dims.push(fixed(Rows, rows));
-        dims.push(fixed(pick_dim, 3));
-        let m = Model::new(dims);
-        let ports = [
-            port([Rows, Heads, HeadDim], DType::F32),
-            kv_p.clone(),
-            kv_p.clone(),
-            u_p.clone(),
-            u_p.clone(),
-            port([Rows, pick_dim], DType::U32),
-            port([Rows, Heads], DType::F32),
-            port([Rows, Heads, rel_win], DType::F32),
-        ];
-        let [q, k, v, sl, po, ids, si, rel] = m.entry(EntryKind::Forward, ports);
-        let out = m.attend_rows_biased(
-            mask,
-            scale,
-            [&q, &k, &v],
-            [&sl, &po],
-            picked.then_some(&ids),
-            [Some(&si), Some(&rel)],
-        );
-        let g = m.finish([(Role::Tokens, &out)]);
-        let inputs = [
-            qt.clone(),
-            kt.clone(),
-            vt.clone(),
-            slt.clone(),
-            pot.clone(),
-            idt.clone(),
-            st.clone(),
-            rt.clone(),
-        ];
-        check_parity(&g, &inputs, &format!("ragged {mask:?} picked={picked}"));
+    let inputs = [
+        Tensor::f32(vec![rows, heads, dim], fill(rows * heads * dim, 23, 0.0)),
+        kt,
+        vt,
+        Tensor::u32(vec![rows], vec![0, 1, 0]),
+        Tensor::u32(vec![rows], vec![0, 4, 5]),
+        Tensor::u32(vec![rows, 3], vec![0, 9, 9, 1, 3, 4, 2, 4, 5]),
+        token_sinks(vec![rows, heads]),
+        Tensor::f32(vec![rows, heads, win], fill(rows * heads * win, 17, 0.3)),
+    ];
+    for mask in [Mask::Causal, Mask::Back(3)] {
+        for picked in [false, true] {
+            let mut dims = base_dims.clone();
+            dims.extend([fixed(Rows, rows), fixed(pick_dim, 3)]);
+            let m = Model::new(dims);
+            let ports = [
+                port([Rows, Heads, HeadDim], DType::F32),
+                kv_p.clone(),
+                kv_p.clone(),
+                u_p.clone(),
+                u_p.clone(),
+                port([Rows, pick_dim], DType::U32),
+                port([Rows, Heads], DType::F32),
+                port([Rows, Heads, rel_win], DType::F32),
+            ];
+            let [q, k, v, sl, po, ids, si, rel] = m.entry(EntryKind::Forward, ports);
+            let out = m.attend_rows_biased(
+                mask,
+                scale,
+                [&q, &k, &v],
+                [&sl, &po],
+                picked.then_some(&ids),
+                [Some(&si), Some(&rel)],
+            );
+            let g = m.finish([(Role::Tokens, &out)]);
+            check_parity(&g, &inputs, &format!("ragged {mask:?} picked={picked}"));
+        }
     }
 }

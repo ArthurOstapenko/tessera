@@ -1,7 +1,12 @@
 //! Attention rules against the interpreter, and the rule plans pick.
 
+#[allow(dead_code)]
+mod common;
+
 use tessera_attention as _;
 use tessera_kernels as _;
+
+use common::{noise, ragged_kept, run_step as step_plan};
 
 use tessera_graph::DimName::{Context, HeadDim, Heads, Hidden, KvHeads, Rows, Segments, Seqs};
 use tessera_graph::{DType, Dim, Graph, Size, TensorType};
@@ -34,11 +39,6 @@ fn attention(mask: Mask, heads: u64, width: u64) -> Graph {
     );
     let out = m.attend(mask, 0.125, [&q, &k, &v], None);
     m.finish([(Role::Logits, &out)])
-}
-
-fn noise(shape: Vec<usize>, noise: &mut Noise) -> Tensor {
-    let data = (0..shape.iter().product()).map(|_| noise.draw()).collect();
-    Tensor::f32(shape, data)
 }
 
 #[test]
@@ -104,34 +104,7 @@ fn flash_matches_cpu() {
 
 /// Ragged rows over kept keys: `heads` query heads over `kv_heads`.
 fn ragged(mask: Mask, heads: u64, kv_heads: u64, width: u64) -> Graph {
-    let dim = |name, size| Dim { name, size };
-    let bounded = [(Seqs, 4), (Rows, 128), (Context, 256)];
-    let mut dims: Vec<Dim> = bounded.map(|(n, max)| dim(n, Size::Bounded(max))).into();
-    dims.extend([
-        dim(Heads, Size::Fixed(heads)),
-        dim(KvHeads, Size::Fixed(kv_heads)),
-        dim(HeadDim, Size::Fixed(width)),
-    ]);
-    let m = Model::new(dims);
-    let floats = |heads| TensorType::new([Rows, heads, HeadDim], DType::F32);
-    let port = |role, ty| Port { role, ty };
-    let ids = TensorType::new([Rows], DType::U32);
-    let [q, k, v, slots, positions] = m.entry(
-        EntryKind::Step,
-        [
-            port(Role::Tokens, floats(Heads)),
-            port(Role::Tokens, floats(KvHeads)),
-            port(Role::Tokens, floats(KvHeads)),
-            port(Role::Slots, ids.clone()),
-            port(Role::Positions, ids),
-        ],
-    );
-    let kept = TensorType::new([Seqs, Context, KvHeads, HeadDim], DType::F32);
-    let (keys, values) = (m.kept(kept.clone()), m.kept(kept));
-    let by = [&slots, &positions];
-    let (k, v) = (k.append(&keys, by), v.append(&values, by));
-    let out = m.attend_rows(mask, 0.125, [&q, &k, &v], by, None);
-    m.finish([(Role::Logits, &out)])
+    ragged_kept([4, 128, 256], mask, [heads, kv_heads, width], false)
 }
 
 /// Rows for `runs` of (slot, first position, count).
@@ -141,35 +114,6 @@ fn rows(runs: &[(u32, u32, u32)]) -> (Vec<u32>, Vec<u32>) {
         .iter()
         .flat_map(|(_, p, n)| (0..*n).map(move |i| p + i));
     (slots.collect(), positions.collect())
-}
-
-/// Runs one plan on the runner.
-fn step_plan(
-    runner: &mut Option<Box<dyn Run>>,
-    plan: tessera_lower::Plan,
-    settings: &Settings,
-    inputs: &[Tensor],
-) -> Tensor {
-    let r = match runner {
-        Some(r) => {
-            r.replan(&plan).unwrap();
-            r
-        }
-        None => {
-            let table = plan.table;
-            let r = runner.insert(open(plan, settings).unwrap());
-            if let Some(table) = table {
-                let pages: Vec<u8> = (0..table.len as u32)
-                    .rev()
-                    .flat_map(u32::to_le_bytes)
-                    .collect();
-                r.held_mut().upload(table, &pages).unwrap();
-            }
-            r
-        }
-    };
-    let views: Vec<_> = inputs.iter().map(|t| t.view()).collect();
-    r.run(&views).unwrap().remove(0)
 }
 
 #[test]

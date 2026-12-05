@@ -1,8 +1,12 @@
 //! Parity tests for fused MLA Q and KV prep.
 
+#[allow(dead_code)]
+mod common;
+
 use tessera_attention as _;
 use tessera_kernels as _;
 
+use common::run_step_w;
 use tessera_graph::DimName::{self, Context, Heads, Hidden, Rows, Seqs};
 use tessera_graph::{DType, Dim, DimExpr, Graph, TensorType};
 use tessera_interp::{Store, Tensor, run, run_kept};
@@ -93,27 +97,7 @@ fn run_step(
     norm_w: &Tensor,
     inputs: &[Tensor],
 ) -> Tensor {
-    let r = match runner {
-        Some(r) => {
-            r.replan(&plan).unwrap();
-            r
-        }
-        None => {
-            let table = plan.table;
-            let r = runner.insert(open(plan, settings).unwrap());
-            r.load(0, norm_w.view()).unwrap();
-            if let Some(table) = table {
-                let pages: Vec<u8> = (0..table.len as u32)
-                    .rev()
-                    .flat_map(u32::to_le_bytes)
-                    .collect();
-                r.held_mut().upload(table, &pages).unwrap();
-            }
-            r
-        }
-    };
-    let views: Vec<View> = inputs.iter().map(Tensor::view).collect();
-    r.run(&views).unwrap().remove(0)
+    run_step_w(runner, plan, settings, Some(norm_w), inputs)
 }
 
 #[test]

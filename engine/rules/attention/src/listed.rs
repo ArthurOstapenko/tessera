@@ -634,10 +634,7 @@ impl Sizes {
     }
 
     fn check_slots(&self, tree: &Tree) -> Result<(), String> {
-        let target = tessera_lower::module::Target {
-            rows: (self.lists() / self.heads) as u64,
-            chip: &tree.chip,
-        };
+        let target = crate::plan_target(tree, self.lists() / self.heads);
         let slots = Tune::at(&tree.knobs, target).reg_slots();
         self.check_fused_cap(tree.lanes, slots)
     }
@@ -980,8 +977,10 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 
 fn propose_fused(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (sizes, reads) = site(tree, at)?;
-    let warps = Tune::of(&tree.knobs).warps() as u32;
-    sizes.check_slots(tree).ok()?;
+    let target = crate::plan_target(tree, sizes.lists() / sizes.heads);
+    let tune = Tune::at(&tree.knobs, target);
+    sizes.check_fused_cap(tree.lanes, tune.reg_slots()).ok()?;
+    let warps = tune.warps() as u32;
     Some(vec![Draft::new(
         ListedAttend(sizes, warps, 1, tree.lanes),
         reads,

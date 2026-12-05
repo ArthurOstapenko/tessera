@@ -20,9 +20,19 @@ mod packed;
 pub mod qsa;
 mod slots;
 
+use tessera_graph::DimName;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::kernels::Map;
+use tessera_lower::module::Target;
 use tessera_lower::{Draft, T, Tree, sites};
+
+/// Knob target resolved against plan `Rows`, falling back to `fallback`.
+pub(crate) fn plan_target<'a>(tree: &'a Tree<'_>, fallback: usize) -> Target<'a> {
+    Target {
+        rows: tree.size(DimName::Rows).unwrap_or(fallback as u64),
+        chip: &tree.chip,
+    }
+}
 
 /// Checks a two-float-input kernel's accepted input forms.
 pub(crate) fn pair_accepts(forms: [&dyn Stored; 2], input: usize, form: &dyn Stored) -> bool {

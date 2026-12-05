@@ -391,10 +391,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
     let base_src = peel_base(tree, base_raw);
     let (delta_src, delta_sides, delta_side) = peel_delta(tree, delta_raw, pb_max, taps, groups);
-    let target = tessera_lower::module::Target {
-        rows: pb_max as u64,
-        chip: &tree.chip,
-    };
+    let target = crate::plan_target(tree, pb_max);
     let wide =
         Tune::at(&tree.knobs, target).vec() == WIDE as usize && gs.is_multiple_of(WIDE as usize);
     let kernel = DFlashConv {

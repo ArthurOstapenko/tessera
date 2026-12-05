@@ -664,17 +664,14 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (sizes, reads) = find_site(tree, at)?;
     let out = sizes.out_len();
     let mut drafts = Vec::new();
-    let target = tessera_lower::module::Target {
-        rows: sizes.rows as u64,
-        chip: &tree.chip,
-    };
+    let target = crate::plan_target(tree, sizes.rows);
     let tune = Tune::at(&tree.knobs, target);
     let cap = tune.max_grid_warps();
     let slots = tune.reg_slots();
     let fits_warp = sizes.dim.is_multiple_of(WIDE as usize)
         && sizes.dim <= slots * tree.lanes
         && sizes.rows <= cap;
-    let warps = Tune::of(&tree.knobs).warps() as u32;
+    let warps = tune.warps() as u32;
     if fits_warp {
         drafts.push(
             Draft::new(

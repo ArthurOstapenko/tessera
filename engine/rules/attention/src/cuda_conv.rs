@@ -352,7 +352,8 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     {
         return None;
     }
-    let span_tune = SpanTune::of(&tree.knobs);
+    let target = crate::plan_target(tree, rows.most());
+    let span_tune = SpanTune::at(&tree.knobs, target);
     let span = rows.most() >= span_tune.span_rows();
     let x_bf16 = form_bf16(tree.node(x).form)?;
     let out_bf16 = form_bf16(tree.node(at).form)?;
@@ -391,7 +392,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let req_blk = if span {
         span_tune.min_blocks()
     } else {
-        RowsTune::of(&tree.knobs).min_blocks()
+        RowsTune::at(&tree.knobs, target).min_blocks()
     };
     if req_blk.is_some_and(|mb| mb > max_blk) {
         return None;

@@ -234,7 +234,11 @@ fn propose(zone: ZoneKind, tree: &Tree, at: T) -> Option<Vec<Draft>> {
         Some(_) => tree.keeping(),
         None => Keeping::Stores,
     };
-    let threads = Tune::of(&tree.knobs).threads();
+    let rows = match site.state {
+        Some(_) => site.rows.most(),
+        None => site.seqs * site.rows.most(),
+    };
+    let threads = Tune::at(&tree.knobs, crate::plan_target(tree, rows)).threads();
     let kernel = Delta {
         site,
         zone,

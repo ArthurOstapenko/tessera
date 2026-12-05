@@ -1,76 +1,30 @@
 //! End-to-end `TIER_HOST` parity across codegen attention kernels.
 
+#[allow(dead_code)]
+mod common;
+
 use tessera_attention as _;
 use tessera_kernels as _;
 
+use common::{noise, ragged_kept};
 use std::collections::HashMap;
 use tessera_codegen::Precision;
 use tessera_codegen::ir::{Param, Ty};
-use tessera_graph::DimName::{Context, HeadDim, Heads, KvHeads, Rows, Seqs};
-use tessera_graph::{DType, Dim, Graph, Size, TensorType};
+use tessera_graph::DimName::{Context, Rows, Seqs};
+use tessera_graph::Graph;
 use tessera_host::exec::{self, ArgVal, Grid};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::kept::{self, Layout};
 use tessera_lower::{Arg, Device, Extent, Pick, Plan, Settings, Shape, Slot, Source, lower};
 use tessera_run_device::testing::host;
 use tessera_testkit::{Noise, max_abs_diff};
-use tessera_trace::{EntryKind, Mask, Model, Port, Role};
+use tessera_trace::Mask;
 
 const HOST_BIT: u32 = 1 << 30;
 const PAGE: usize = 16;
 
 fn ragged_graph(heads: u64, kv_heads: u64, width: u64, sinks: bool) -> Graph {
-    let dim = |name, size| Dim { name, size };
-    let dims = vec![
-        dim(Seqs, Size::Bounded(2)),
-        dim(Rows, Size::Bounded(32)),
-        dim(Context, Size::Bounded(64)),
-        dim(Heads, Size::Fixed(heads)),
-        dim(KvHeads, Size::Fixed(kv_heads)),
-        dim(HeadDim, Size::Fixed(width)),
-    ];
-    let m = Model::new(dims);
-    let floats = |h| TensorType::new([Rows, h, HeadDim], DType::F32);
-    let ids = TensorType::new([Rows], DType::U32);
-    let port = |role, ty| Port { role, ty };
-    let kept_ty = TensorType::new([Seqs, Context, KvHeads, HeadDim], DType::F32);
-    let (keys, values) = (m.kept(kept_ty.clone()), m.kept(kept_ty));
-    let out = if sinks {
-        let [q, k, v, slots, positions, sink] = m.entry(
-            EntryKind::Step,
-            [
-                port(Role::Tokens, floats(Heads)),
-                port(Role::Tokens, floats(KvHeads)),
-                port(Role::Tokens, floats(KvHeads)),
-                port(Role::Slots, ids.clone()),
-                port(Role::Positions, ids),
-                port(Role::Tokens, TensorType::new([Heads], DType::F32)),
-            ],
-        );
-        let by = [&slots, &positions];
-        let (k, v) = (k.append(&keys, by), v.append(&values, by));
-        m.attend_rows_sinks(Mask::Causal, 0.125, [&q, &k, &v], by, None, &sink)
-    } else {
-        let [q, k, v, slots, positions] = m.entry(
-            EntryKind::Step,
-            [
-                port(Role::Tokens, floats(Heads)),
-                port(Role::Tokens, floats(KvHeads)),
-                port(Role::Tokens, floats(KvHeads)),
-                port(Role::Slots, ids.clone()),
-                port(Role::Positions, ids),
-            ],
-        );
-        let by = [&slots, &positions];
-        let (k, v) = (k.append(&keys, by), v.append(&values, by));
-        m.attend_rows(Mask::Causal, 0.125, [&q, &k, &v], by, None)
-    };
-    m.finish([(Role::Logits, &out)])
-}
-
-fn noise(shape: Vec<usize>, draws: &mut Noise) -> Tensor {
-    let data = (0..shape.iter().product()).map(|_| draws.draw()).collect();
-    Tensor::f32(shape, data)
+    ragged_kept([2, 32, 64], Mask::Causal, [heads, kv_heads, width], sinks)
 }
 
 fn write_slot(bufs: &mut [Vec<u8>], slot: Slot, bytes: &[u8]) {
@@ -291,29 +245,15 @@ fn check_tiered(
 #[test]
 fn attention_reads_tier_host() {
     let mut draws = Noise(91);
-    let plain = ragged_graph(4, 2, 16, false);
-    check_tiered(&plain, "attend", "attend_rows", false, 16, 4, &mut draws);
-    check_tiered(&plain, "flash", "flash_rows", false, 16, 16, &mut draws);
-    check_tiered(
-        &plain,
-        "cpu_attend",
-        "cpu_attend_rows",
-        false,
-        16,
-        4,
-        &mut draws,
-    );
-
-    let sunk = ragged_graph(4, 2, 16, true);
-    check_tiered(
-        &sunk,
-        "listed_fused",
-        "listed_attend",
-        true,
-        16,
-        4,
-        &mut draws,
-    );
-    check_tiered(&sunk, "listed", "listed_scores", true, 16, 4, &mut draws);
-    check_tiered(&sunk, "flash_sunk", "flash_sunk", true, 16, 16, &mut draws);
+    let (plain, sunk) = (ragged_graph(4, 2, 16, false), ragged_graph(4, 2, 16, true));
+    for (g, rule, step, sinks, dec) in [
+        (&plain, "attend", "attend_rows", false, 4),
+        (&plain, "flash", "flash_rows", false, 16),
+        (&plain, "cpu_attend", "cpu_attend_rows", false, 4),
+        (&sunk, "listed_fused", "listed_attend", true, 4),
+        (&sunk, "listed", "listed_scores", true, 4),
+        (&sunk, "flash_sunk", "flash_sunk", true, 16),
+    ] {
+        check_tiered(g, rule, step, sinks, 16, dec, &mut draws);
+    }
 }
