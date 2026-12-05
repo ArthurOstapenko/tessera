@@ -2,7 +2,7 @@
 
 use crate::bf16_n256;
 use tessera_device::epilogue::{self, EPI_ROW_SCALE_ADD, EPI_SIGMOID, has_bias2, has_other};
-use tessera_device::{Backend, cuda_rule, io_defs, needs};
+use tessera_device::{Backend, cuda_rule, f32_only, io_defs, needs};
 use tessera_graph::Order;
 use tessera_linear::io::{epi_accepts, push_epi_reads, x_accepts};
 use tessera_linear::{Epi, MatmulBase, MmDims, check_mm_base_with, match_mm_site};
@@ -83,7 +83,7 @@ pub(crate) fn mm_prefill_launches(
     sizes = [self.m, self.n, self.ks],
     work = self.m * self.n * self.ks,
     accepts = split_red_accepts,
-    emits = split_red_emits,
+    emits = x_accepts(self.y_bf16, form),
     needs = Needs {
         bf16_tile: !self.mxfp8,
         mxfp8_tile: self.mxfp8,
@@ -136,10 +136,6 @@ fn split_red_accepts(r: &CudaSplitReduce, input: usize, form: &dyn Stored) -> bo
         0 => form.name() == "f32",
         _ => epi_accepts(r.mode, input, 1, r.o_bf16, form),
     }
-}
-
-fn split_red_emits(r: &CudaSplitReduce, form: &dyn Stored) -> bool {
-    x_accepts(r.y_bf16, form)
 }
 
 fn split_red_launches(r: &CudaSplitReduce, step: &Step) -> Vec<Launch> {
@@ -281,7 +277,7 @@ pub(crate) fn check_bounds(m: usize, n: usize, k: usize, ks: usize) -> Option<()
     name = "cuda_mm_mxfp8_prep",
     sizes = [self.m, self.k],
     work = self.m * self.k,
-    accepts = prep_accepts,
+    accepts = x_accepts(self.x_bf16, form),
     emits = f32_only,
     needs = Needs {
         mxfp8_tile: true,
@@ -313,19 +309,8 @@ fn prep_source(p: &CudaMxfp8Prep) -> Source {
     mxfp8_prefill_source_with("cuda_mxfp8_prep", io_defs(defs, p.x_bf16, false, false))
 }
 
-fn prep_accepts(p: &CudaMxfp8Prep, _: usize, form: &dyn Stored) -> bool {
-    x_accepts(p.x_bf16, form)
-}
-
-fn f32_only<K>(_: &K, form: &dyn Stored) -> bool {
-    form.name() == "f32"
-}
-
 fn prep_launches(p: &CudaMxfp8Prep, step: &Step) -> Vec<Launch> {
-    vec![Launch {
-        args: vec![step.read(0), step.out(), Arg::count(p.m), Arg::count(p.k)],
-        shape: p.shape().expect("a grid"),
-    }]
+    vec![Launch::plain(step, &[p.m, p.k], p.shape().expect("a grid"))]
 }
 
 fn prep_load(p: &CudaMxfp8Prep, _: usize) -> Option<Load> {
@@ -353,7 +338,7 @@ fn prep_load(p: &CudaMxfp8Prep, _: usize) -> Option<Load> {
     sizes = [self.m, self.n, self.k],
     work = self.m * self.n * self.k,
     accepts = mm_accepts,
-    emits = mm_emits,
+    emits = x_accepts(self.y_bf16, form),
     needs = mm_needs(self),
     order = Order::PerConfig,
     source = mxfp8_prefill_source_with(
@@ -428,10 +413,6 @@ fn mm_accepts(k: &CudaMxfp8Mm, input: usize, form: &dyn Stored) -> bool {
         1 => form.name() == k.form.name(),
         _ => epi_accepts(k.mode, input, 2, k.o_bf16, form),
     }
-}
-
-fn mm_emits(k: &CudaMxfp8Mm, form: &dyn Stored) -> bool {
-    x_accepts(k.y_bf16, form)
 }
 
 fn mm_launches(k: &CudaMxfp8Mm, step: &Step) -> Vec<Launch> {

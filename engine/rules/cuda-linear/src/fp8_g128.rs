@@ -1,8 +1,9 @@
 //! Streaming CUDA and ROCm decode matmul for `fp8_g128` weights.
 
-use crate::{match_matmul, plain_bf16};
+use crate::{flag, match_matmul};
 use tessera_device::{Backend, cuda_rule, needs, rocm_rule};
 use tessera_graph::Order;
+use tessera_linear::io::{weight_x_accepts, x_accepts};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
 use tessera_lower::{
@@ -44,8 +45,8 @@ fn entry_for(m: usize) -> &'static str {
     guess = GUESS * 0.15,
     order = Order::PerConfig,
     needs = kernel_needs(self),
-    accepts = kernel_accepts,
-    emits = kernel_emits,
+    accepts = weight_x_accepts(input, self.flags & FLAG_X_BF16 != 0, self.form, form),
+    emits = x_accepts(self.flags & FLAG_Y_BF16 != 0, form),
     source = kernel_source(self),
     launches = kernel_launches,
     shape = kernel_shape(self),
@@ -68,18 +69,6 @@ fn kernel_needs(k: &Fp8G128Mv) -> Needs {
     needs(backend, LUT_SMEM, k.warps * 32)
 }
 
-fn kernel_accepts(k: &Fp8G128Mv, input: usize, form: &dyn Stored) -> bool {
-    match input {
-        0 => plain_bf16(form) == Some((k.flags & FLAG_X_BF16) != 0),
-        1 => form.name() == k.form.name(),
-        _ => false,
-    }
-}
-
-fn kernel_emits(k: &Fp8G128Mv, form: &dyn Stored) -> bool {
-    plain_bf16(form) == Some((k.flags & FLAG_Y_BF16) != 0)
-}
-
 fn kernel_source(k: &Fp8G128Mv) -> Source {
     let defs = [("FG128_WARPS", k.warps), ("FG128_RN", k.rn)];
     let entry = entry_for(k.m);
@@ -99,18 +88,9 @@ fn kernel_shape(k: &Fp8G128Mv) -> Shape {
 }
 
 fn kernel_launches(k: &Fp8G128Mv, step: &Step) -> Vec<Launch> {
-    vec![Launch {
-        args: vec![
-            step.read(0),
-            step.read(1),
-            step.out(),
-            Arg::count(k.m),
-            Arg::count(k.n),
-            Arg::count(k.k),
-            Arg::value(&k.flags),
-        ],
-        shape: kernel_shape(k),
-    }]
+    let mut launch = Launch::plain(step, &[k.m, k.n, k.k], kernel_shape(k));
+    launch.args.push(Arg::value(&k.flags));
+    vec![launch]
 }
 
 fn kernel_load(k: &Fp8G128Mv, _: usize) -> Option<Load> {
@@ -145,13 +125,7 @@ fn propose(tree: &Tree, at: T, rocm: bool) -> Option<Vec<Draft>> {
     if site.m == 0 || site.m > 8 {
         return None;
     }
-    let mut flags = 0u32;
-    if site.x_bf16 {
-        flags |= FLAG_X_BF16;
-    }
-    if site.y_bf16 {
-        flags |= FLAG_Y_BF16;
-    }
+    let flags = flag(site.x_bf16, FLAG_X_BF16) | flag(site.y_bf16, FLAG_Y_BF16);
     let target = Target {
         rows: site.m as u64,
         chip: &tree.chip,

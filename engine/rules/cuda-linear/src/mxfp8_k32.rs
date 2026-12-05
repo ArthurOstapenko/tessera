@@ -1,8 +1,9 @@
 //! Fused MXFP8 HyperConn up-mix and K%32 linear CUDA rules.
 
-use crate::{match_matmul, plain_bf16};
+use crate::{flag, match_matmul, plain_bf16};
 use tessera_device::{Backend, cuda_rule, needs};
 use tessera_graph::{Act, DimName, Op, Order, Stage, View};
+use tessera_linear::io::{weight_x_accepts, x_accepts};
 use tessera_lower::form::{Load as Stored, writable};
 use tessera_lower::module::Target;
 use tessera_lower::{
@@ -244,7 +245,7 @@ pub(crate) fn check_bounds(m: usize, out_cols: usize, k: usize, hc: usize) -> Op
         ..needs(Backend::Cuda, self.mode.smem(true), self.mode.threads(true))
     },
     accepts = hc_accepts,
-    emits = hc_emits,
+    emits = x_accepts(self.flags & FLAG_Y_BF16 != 0, form),
     source = PORT.source(self.tune, self.mode.entry(true)),
     launches = hc_launches,
     shape = self.mode.grid(self.m, self.h, true),
@@ -271,25 +272,10 @@ fn hc_accepts(k: &HcUpMixMx8, input: usize, form: &dyn Stored) -> bool {
     }
 }
 
-fn hc_emits(k: &HcUpMixMx8, form: &dyn Stored) -> bool {
-    plain_bf16(form) == Some((k.flags & FLAG_Y_BF16) != 0)
-}
-
 fn hc_launches(k: &HcUpMixMx8, step: &Step) -> Vec<Launch> {
-    vec![Launch {
-        args: vec![
-            step.read(0),
-            step.read(1),
-            step.read(2),
-            step.out(),
-            Arg::count(k.m),
-            Arg::count(k.h),
-            Arg::count(k.k),
-            Arg::count(k.hc),
-            Arg::value(&k.flags),
-        ],
-        shape: k.shape().expect("a grid"),
-    }]
+    let mut launch = Launch::plain(step, &[k.m, k.h, k.k, k.hc], k.shape().expect("a grid"));
+    launch.args.push(Arg::value(&k.flags));
+    vec![launch]
 }
 
 fn shared_load(
@@ -402,8 +388,8 @@ fn hc_load(k: &HcUpMixMx8, _: usize) -> Option<Load> {
         bf16_tile: true,
         ..needs(Backend::Cuda, self.mode.smem(false), self.mode.threads(false))
     },
-    accepts = mm_accepts,
-    emits = mm_emits,
+    accepts = weight_x_accepts(input, self.flags & FLAG_X_BF16 != 0, self.form, form),
+    emits = x_accepts(self.flags & FLAG_Y_BF16 != 0, form),
     source = PORT.source(self.tune, self.mode.entry(false)),
     launches = mm_launches,
     shape = self.mode.grid(self.m, self.n, false),
@@ -420,31 +406,10 @@ struct MmMx8K32 {
     tune: base::Tune,
 }
 
-fn mm_accepts(k: &MmMx8K32, input: usize, form: &dyn Stored) -> bool {
-    match input {
-        0 => plain_bf16(form) == Some((k.flags & FLAG_X_BF16) != 0),
-        1 => form.name() == k.form.name(),
-        _ => false,
-    }
-}
-
-fn mm_emits(k: &MmMx8K32, form: &dyn Stored) -> bool {
-    plain_bf16(form) == Some((k.flags & FLAG_Y_BF16) != 0)
-}
-
 fn mm_launches(k: &MmMx8K32, step: &Step) -> Vec<Launch> {
-    vec![Launch {
-        args: vec![
-            step.read(0),
-            step.read(1),
-            step.out(),
-            Arg::count(k.m),
-            Arg::count(k.n),
-            Arg::count(k.k),
-            Arg::value(&k.flags),
-        ],
-        shape: k.shape().expect("a grid"),
-    }]
+    let mut launch = Launch::plain(step, &[k.m, k.n, k.k], k.shape().expect("a grid"));
+    launch.args.push(Arg::value(&k.flags));
+    vec![launch]
 }
 
 fn mm_load(k: &MmMx8K32, _: usize) -> Option<Load> {
@@ -561,25 +526,12 @@ fn propose_hc_up(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Dr
             continue;
         };
         check_bounds(m, h, k, hc)?;
-        let mut flags = 0u32;
-        if x_bf16 {
-            flags |= FLAG_X_BF16;
-        }
-        if hn_bf16 {
-            flags |= FLAG_HN_BF16;
-        }
-        if y_bf16 {
-            flags |= FLAG_Y_BF16;
-        }
-        if mm_bf16 {
-            flags |= FLAG_R_MM;
-        }
-        if sig_bf16 {
-            flags |= FLAG_R_SIG;
-        }
-        if mul_bf16 || r_bf16 {
-            flags |= FLAG_R_MUL;
-        }
+        let flags = flag(x_bf16, FLAG_X_BF16)
+            | flag(hn_bf16, FLAG_HN_BF16)
+            | flag(y_bf16, FLAG_Y_BF16)
+            | flag(mm_bf16, FLAG_R_MM)
+            | flag(sig_bf16, FLAG_R_SIG)
+            | flag(mul_bf16 || r_bf16, FLAG_R_MUL);
         let allow_tc = tree.compute_at(mm_t) == Compute::Bf16;
         let target = plan_target(tree, m);
         let dispatch = DispatchTune::at(&tree.knobs, target);
@@ -605,13 +557,7 @@ fn propose_mm_k32(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         return None;
     }
     check_bounds(site.m, site.n, site.k, 1)?;
-    let mut flags = 0u32;
-    if site.x_bf16 {
-        flags |= FLAG_X_BF16;
-    }
-    if site.y_bf16 {
-        flags |= FLAG_Y_BF16;
-    }
+    let flags = flag(site.x_bf16, FLAG_X_BF16) | flag(site.y_bf16, FLAG_Y_BF16);
     let allow_tc = tree.compute_at(at) == Compute::Bf16;
     let target = plan_target(tree, site.m);
     let dispatch = DispatchTune::at(&tree.knobs, target);

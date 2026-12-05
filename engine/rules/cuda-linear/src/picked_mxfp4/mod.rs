@@ -2,12 +2,13 @@
 
 use crate::gemv_mxfp8::match_relu2;
 use crate::plain_bf16;
-use tessera_device::{Backend, cuda_rule, needs};
+use tessera_device::{Backend, cuda_rule, io_defs, needs};
 use tessera_graph::Order;
+use tessera_linear::io::x_accepts;
 use tessera_lower::form::{Load as Stored, writable};
 use tessera_lower::sites;
 use tessera_lower::{
-    Arg, Draft, Kernel, Launch, Load, Ops, Read, Shape, Source, Step, T, Tree, load_key,
+    Draft, Kernel, Launch, Load, Ops, Read, Shape, Source, Step, T, Tree, load_key,
 };
 
 const SRC: &str = include_str!("picked_mxfp4.cu");
@@ -140,20 +141,15 @@ pub(crate) fn check_bounds(
     Some(())
 }
 
-fn push_common_defs(
-    defs: &mut Vec<(&'static str, usize)>,
+fn common_defs(
+    base: Vec<(&'static str, usize)>,
     k: usize,
     x_bf16: bool,
     y_bf16: bool,
     relu2: bool,
     mid_bf16: bool,
-) {
-    if x_bf16 {
-        defs.push(("X_BF16", 1));
-    }
-    if y_bf16 {
-        defs.push(("Y_BF16", 1));
-    }
+) -> Vec<(&'static str, usize)> {
+    let mut defs = io_defs(base, x_bf16, y_bf16, false);
     if relu2 {
         defs.push(("MX4_RELU2", 1));
         if mid_bf16 {
@@ -166,6 +162,7 @@ fn push_common_defs(
     if k.is_multiple_of(1024) {
         defs.push(("MX4_K1024", 1));
     }
+    defs
 }
 
 /// Direct warp-cooperative CUDA picked MXFP4 kernel (thin rows / ungrouped).
@@ -175,7 +172,7 @@ fn push_common_defs(
     sizes = [self.rows, self.n, self.k],
     work = self.rows * self.n * self.k,
     accepts = dec_accepts,
-    emits = dec_emits,
+    emits = x_accepts(self.y_bf16, form),
     needs = needs(Backend::Cuda, self.kind.smem(), self.kind.threads()),
     order = Order::PerConfig,
     source = dec_source(self),
@@ -215,32 +212,19 @@ fn dec_accepts(k: &CudaPickedMxfp4Dec, input: usize, form: &dyn Stored) -> bool 
     }
 }
 
-fn dec_emits(k: &CudaPickedMxfp4Dec, form: &dyn Stored) -> bool {
-    plain_bf16(form) == Some(k.y_bf16)
-}
-
-fn pick_launch(step: &Step, counts: &[usize], shape: Shape) -> Vec<Launch> {
-    let mut args = vec![step.read(0), step.read(1), step.read(2), step.out()];
-    args.extend(counts.iter().copied().map(Arg::count));
-    vec![Launch { args, shape }]
-}
-
 fn dec_source(k: &CudaPickedMxfp4Dec) -> Source {
     let (entry, kind, blk_def, _) = k.kind.meta();
     let mut defs = vec![("MX4_ONLY_KIND", kind)];
     if let Some(mb) = k.min_blocks {
         defs.push((blk_def, mb as usize));
     }
-    push_common_defs(&mut defs, k.k, k.x_bf16, k.y_bf16, k.relu2, k.mid_bf16);
+    let defs = common_defs(defs, k.k, k.x_bf16, k.y_bf16, k.relu2, k.mid_bf16);
     picked_mxfp4_source_with(entry, defs)
 }
 
 fn dec_launches(k: &CudaPickedMxfp4Dec, step: &Step) -> Vec<Launch> {
-    pick_launch(
-        step,
-        &[k.n, k.k, k.count, k.stride, k.offset, k.repeat, k.first],
-        k.shape().expect("a grid"),
-    )
+    let counts = [k.n, k.k, k.count, k.stride, k.offset, k.repeat, k.first];
+    vec![Launch::plain(step, &counts, k.shape().expect("a grid"))]
 }
 
 fn mx4_trip_ops(float: f64, held: f64) -> Ops {
@@ -317,17 +301,8 @@ fn u32_only<K>(_: &K, form: &dyn Stored) -> bool {
 }
 
 fn grp_meta_launches(g: &CudaPickedMxfp4Group, step: &Step) -> Vec<Launch> {
-    vec![Launch {
-        args: vec![
-            step.read(0),
-            step.out(),
-            Arg::count(g.rows),
-            Arg::count(g.count),
-            Arg::count(g.first),
-            Arg::count(GRP_BM),
-        ],
-        shape: g.shape().expect("a grid"),
-    }]
+    let counts = [g.rows, g.count, g.first, GRP_BM];
+    vec![Launch::plain(step, &counts, g.shape().expect("a grid"))]
 }
 
 fn grp_meta_load(g: &CudaPickedMxfp4Group, _: usize) -> Option<Load> {
@@ -351,7 +326,7 @@ fn grp_meta_load(g: &CudaPickedMxfp4Group, _: usize) -> Option<Load> {
     sizes = [self.rows, self.n, self.k],
     work = self.rows * self.n * self.k,
     accepts = grp_accepts,
-    emits = grp_emits,
+    emits = x_accepts(self.y_bf16, form),
     needs = needs(Backend::Cuda, WIDE_SMEM, WIDE_WARPS * 32),
     order = Order::PerConfig,
     source = grp_source(self),
@@ -390,25 +365,18 @@ fn grp_accepts(k: &CudaPickedMxfp4Grp, input: usize, form: &dyn Stored) -> bool 
     }
 }
 
-fn grp_emits(k: &CudaPickedMxfp4Grp, form: &dyn Stored) -> bool {
-    plain_bf16(form) == Some(k.y_bf16)
-}
-
 fn grp_source(k: &CudaPickedMxfp4Grp) -> Source {
     let mut defs = vec![("MX4_ONLY_KIND", 5usize)];
     if let Some(mb) = k.min_blocks {
         defs.push(("MX4_GRP_BLK", mb as usize));
     }
-    push_common_defs(&mut defs, k.k, k.x_bf16, k.y_bf16, k.relu2, k.mid_bf16);
+    let defs = common_defs(defs, k.k, k.x_bf16, k.y_bf16, k.relu2, k.mid_bf16);
     picked_mxfp4_source_with("cuda_picked_mxfp4_grp4", defs)
 }
 
 fn grp_launches(k: &CudaPickedMxfp4Grp, step: &Step) -> Vec<Launch> {
-    pick_launch(
-        step,
-        &[k.n, k.k, k.count, k.stride, k.offset, k.repeat, k.max_tiles],
-        k.shape().expect("a grid"),
-    )
+    let counts = [k.n, k.k, k.count, k.stride, k.offset, k.repeat, k.max_tiles];
+    vec![Launch::plain(step, &counts, k.shape().expect("a grid"))]
 }
 
 fn grp_load(k: &CudaPickedMxfp4Grp, _: usize) -> Option<Load> {

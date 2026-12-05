@@ -1,9 +1,10 @@
 //! Warp-split-K narrow and multi-output MXFP8 CUDA decode GEMV.
 
 use crate::{MatmulSite, match_matmul, plain_bf16};
-use tessera_device::{Backend, cuda_rule, needs};
+use tessera_device::{Backend, cuda_rule, io_defs, needs};
 use tessera_graph::{Order, Stage};
 use tessera_linear::gemv_epilogue;
+use tessera_linear::io::x_accepts;
 use tessera_lower::form::{Load as Stored, writable};
 use tessera_lower::module::Target;
 use tessera_lower::{
@@ -49,8 +50,8 @@ tessera_lower::knob_table! {
     order = Order::PerConfig,
     needs = kernel_needs(self),
     accepts = kernel_accepts,
-    emits = kernel_emits,
-    emits_at = kernel_emits_at,
+    emits = x_accepts(self.y_bf16, form),
+    emits_at = output >= self.count as usize || x_accepts(self.y_bf16, form),
     source = kernel_source(self),
     launches = kernel_launches,
     shape = kernel_shape(self),
@@ -103,32 +104,19 @@ fn kernel_accepts(k: &Mxfp8Gemv, input: usize, form: &dyn Stored) -> bool {
     }
 }
 
-fn kernel_emits(k: &Mxfp8Gemv, form: &dyn Stored) -> bool {
-    plain_bf16(form) == Some(k.y_bf16)
-}
-
-fn kernel_emits_at(k: &Mxfp8Gemv, output: usize, form: &dyn Stored) -> bool {
-    output >= k.count as usize || plain_bf16(form) == Some(k.y_bf16)
-}
-
 fn kernel_source(k: &Mxfp8Gemv) -> Source {
     let (entry, w, b, u) = match k.count {
         1 => ("tessera_mxfp8_narrow", "MN_WARPS", "MN_BLK", "MN_UNROLL"),
         2 => ("tessera_mxfp8_multi2", "MM_WARPS", "MM_BLK", "MM_UNROLL"),
         _ => ("tessera_mxfp8_multi3", "MM_WARPS", "MM_BLK", "MM_UNROLL"),
     };
-    let mut defs = vec![
+    let base = [
         (w, k.warps),
         (b, k.min_blocks),
         ("MN_LOAD", k.load_hint),
         (u, k.unroll),
     ];
-    if k.x_bf16 {
-        defs.push(("X_BF16", 1));
-    }
-    if k.y_bf16 {
-        defs.push(("Y_BF16", 1));
-    }
+    let mut defs = io_defs(base, k.x_bf16, k.y_bf16, false);
     if k.epi != 0 {
         defs.push(("MN_EPI", usize::from(k.epi)));
     }

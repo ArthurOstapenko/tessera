@@ -126,7 +126,7 @@ pub(crate) fn check_bounds(m: usize, n: usize, k: usize) -> Option<()> {
     sizes = self.dims,
     work = self.dims[0] * self.dims[1] * self.dims[2],
     accepts = dec_accepts,
-    emits = dec_emits,
+    emits = x_accepts(self.bf16[1], form),
     needs = dec_needs(self),
     order = Order::PerConfig,
     source = dec_source(self),
@@ -191,10 +191,6 @@ fn dec_accepts(k: &CudaMxfp8Decode, input: usize, form: &dyn Stored) -> bool {
         return epi_accepts(k.mode, input, 2, k.bf16[2], form);
     }
     weight_x_accepts(input, k.bf16[0], k.form, form)
-}
-
-fn dec_emits(k: &CudaMxfp8Decode, form: &dyn Stored) -> bool {
-    x_accepts(k.bf16[1], form)
 }
 
 fn dec_launches(k: &CudaMxfp8Decode, step: &Step) -> Vec<Launch> {

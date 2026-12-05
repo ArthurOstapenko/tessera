@@ -1,11 +1,12 @@
 //! ReLU^2-fused MXFP8 decode GEMV rule.
 
 use crate::plain_bf16;
-use tessera_device::{Backend, cuda_rule, needs};
+use tessera_device::{Backend, cuda_rule, io_defs, needs};
 use tessera_graph::{Act, Op, Order, Stage};
+use tessera_linear::io::{weight_x_accepts, x_accepts};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
-    Arg, Draft, Kernel, Launch, Load, Ops, Shape, Source, Step, T, Term, Tree, load_key,
+    Draft, Kernel, Launch, Load, Ops, Shape, Source, Step, T, Term, Tree, load_key,
 };
 
 const MXFP8_GEMV: &str = include_str!("mxfp8_gemv.cu");
@@ -50,8 +51,8 @@ tessera_lower::knob_table! {
     name = "fast_gemv_mxfp8_relu2",
     sizes = [1, self.n, self.k],
     work = self.n * self.k,
-    accepts = relu2_accepts,
-    emits = relu2_emits,
+    accepts = weight_x_accepts(input, self.x_bf16, self.form, form),
+    emits = x_accepts(self.y_bf16, form),
     needs = needs(Backend::Cuda, RELU2_SMEM, WARPS * 32),
     order = Order::PerConfig,
     source = relu2_source(self),
@@ -80,18 +81,6 @@ struct Mxfp8GemvRelu2 {
     form: &'static dyn Stored,
 }
 
-fn relu2_accepts(k: &Mxfp8GemvRelu2, input: usize, form: &dyn Stored) -> bool {
-    match input {
-        0 => plain_bf16(form) == Some(k.x_bf16),
-        1 => form.name() == k.form.name(),
-        _ => false,
-    }
-}
-
-fn relu2_emits(k: &Mxfp8GemvRelu2, form: &dyn Stored) -> bool {
-    plain_bf16(form) == Some(k.y_bf16)
-}
-
 fn relu2_source(k: &Mxfp8GemvRelu2) -> Source {
     let mut defs = Vec::new();
     if let Some(mb) = k.min_blocks {
@@ -103,12 +92,7 @@ fn relu2_source(k: &Mxfp8GemvRelu2) -> Source {
     if let Some(u) = k.unroll {
         defs.push(("GEMV_MXFP8_RELU2_UNROLL", u as usize));
     }
-    if k.x_bf16 {
-        defs.push(("X_BF16", 1));
-    }
-    if k.y_bf16 {
-        defs.push(("Y_BF16", 1));
-    }
+    let mut defs = io_defs(defs, k.x_bf16, k.y_bf16, false);
     if k.mid_bf16 {
         defs.push(("MID_BF16", 1));
     }
@@ -147,16 +131,7 @@ fn relu2_load(k: &Mxfp8GemvRelu2, _: usize) -> Option<Load> {
 }
 
 fn relu2_launches(k: &Mxfp8GemvRelu2, step: &Step) -> Vec<Launch> {
-    vec![Launch {
-        args: vec![
-            step.read(0),
-            step.read(1),
-            step.out(),
-            Arg::count(k.n),
-            Arg::count(k.k),
-        ],
-        shape: k.shape().expect("a grid"),
-    }]
+    vec![Launch::plain(step, &[k.n, k.k], k.shape().expect("a grid"))]
 }
 
 /// Matches `ReLU^2` over an unshared matmul, returning `(mat, mid_bf16)`.

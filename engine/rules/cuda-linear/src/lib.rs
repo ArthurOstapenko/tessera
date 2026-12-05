@@ -39,6 +39,10 @@ pub(crate) fn plain_bf16(form: &dyn Stored) -> Option<bool> {
     }
 }
 
+pub(crate) fn flag(cond: bool, bit: u32) -> u32 {
+    if cond { bit } else { 0 }
+}
+
 pub(crate) fn match_matmul(
     tree: &Tree,
     at: T,

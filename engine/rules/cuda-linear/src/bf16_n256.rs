@@ -120,7 +120,7 @@ pub(crate) fn check_bounds(
     sizes = [self.m, self.n, self.k],
     work = self.m * self.n * self.k,
     accepts = bf_accepts,
-    emits = bf_emits,
+    emits = x_accepts(self.y_bf16, form),
     needs = Needs {
         bf16_tile: true,
         dynamic_shared: SMEM_BYTES,
@@ -177,10 +177,6 @@ fn bf_accepts(k: &CudaBf16N256, input: usize, form: &dyn Stored) -> bool {
         return epi_accepts(k.mode, input, 2, k.o_bf16, form);
     }
     weight_x_accepts(input, k.x_bf16, k.form, form)
-}
-
-fn bf_emits(k: &CudaBf16N256, form: &dyn Stored) -> bool {
-    x_accepts(k.y_bf16, form)
 }
 
 fn bf_launches(k: &CudaBf16N256, step: &Step) -> Vec<Launch> {

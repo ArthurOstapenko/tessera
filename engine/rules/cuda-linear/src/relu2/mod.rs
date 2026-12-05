@@ -1,5 +1,6 @@
 //! Fused CUDA prefill 2-projection ReLU^2 rotated trellis MoE.
 
+use crate::flag;
 use tessera_device::{Backend, cuda_rule, f32_only, needs};
 use tessera_graph::{Act, DimName, Op, Order, Select, Stage};
 use tessera_linear::io::{BLOCK, THREADS, cuda_needs, x_accepts};
@@ -289,14 +290,8 @@ fn pf_group_emits(_: &Relu2PfGroup, form: &dyn Stored) -> bool {
 
 fn pf_group_launches(g: &Relu2PfGroup, step: &Step) -> Vec<Launch> {
     let d = g.d;
-    let args = count_args(
-        vec![step.read(0), step.out()],
-        &[d.rows, d.count, d.first, d.bm],
-    );
-    vec![Launch {
-        args,
-        shape: Shape::grid((1, 1), THREADS),
-    }]
+    let counts = [d.rows, d.count, d.first, d.bm];
+    vec![Launch::plain(step, &counts, Shape::grid((1, 1), THREADS))]
 }
 
 /// Rotates routed prefill inputs into a single MXFP8 slot.
@@ -481,18 +476,18 @@ fn pf_up_accepts(k: &Relu2PfUp, input: usize, form: &dyn Stored) -> bool {
 }
 
 fn pf_up_launches(k: &Relu2PfUp, step: &Step) -> Vec<Launch> {
-    let base = (0..5).map(|i| step.read(i)).chain([step.out()]).collect();
-    let mut args = count_args(base, &[k.d.rows, k.d.k, k.d.n, k.d.count, k.d.first]);
-    args.extend([
-        Arg::value(&k.uk2),
-        Arg::value(&k.ubook),
-        Arg::value(&k.flags),
-    ]);
     let shape = Shape::grid(
         (k.d.n / BLOCK, max_tiles(k.d.rows, k.d.count, k.d.bm)),
         THREADS,
     );
-    vec![Launch { args, shape }]
+    let counts = [k.d.rows, k.d.k, k.d.n, k.d.count, k.d.first];
+    let mut launch = Launch::plain(step, &counts, shape);
+    launch.args.extend([
+        Arg::value(&k.uk2),
+        Arg::value(&k.ubook),
+        Arg::value(&k.flags),
+    ]);
+    vec![launch]
 }
 
 fn pf_up_load(k: &Relu2PfUp, _: usize) -> Option<Load> {
@@ -549,7 +544,7 @@ fn pf_dn_source(k: &Relu2PfDown) -> Source {
     order = Order::PerConfig,
     needs = pre_needs(pf_dn_entry(self).1),
     accepts = pf_dn_accepts,
-    emits = pf_dn_emits,
+    emits = x_accepts(self.flags & R2_OUT_BF16 != 0, form),
     sizes = [self.d.rows, self.d.n, self.d.k, self.d.bm],
     work = self.d.rows * self.d.n * self.d.k,
     source = pf_dn_source(self),
@@ -579,10 +574,6 @@ fn pf_dn_accepts(k: &Relu2PfDown, input: usize, form: &dyn Stored) -> bool {
         }
         _ => false,
     }
-}
-
-fn pf_dn_emits(k: &Relu2PfDown, form: &dyn Stored) -> bool {
-    x_accepts((k.flags & R2_OUT_BF16) != 0, form)
 }
 
 fn pf_dn_launches(k: &Relu2PfDown, step: &Step) -> Vec<Launch> {
@@ -706,10 +697,6 @@ fn whole_experts(tree: &Tree, table: T, count: usize) -> usize {
             s.outer_axis.map_or(count, |[_, _, w]| w)
         }
     })
-}
-
-fn flag(cond: bool, bit: u32) -> u32 {
-    if cond { bit } else { 0 }
 }
 
 /// Builds a shared tile-grouping draft for routed ReLU^2 MoE picks.
