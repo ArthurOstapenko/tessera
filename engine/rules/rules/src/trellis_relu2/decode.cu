@@ -26,6 +26,15 @@ using namespace tessera;
 #else
 #define R2_DEC_K2_GEN_BLK R2_DEC_GEN_BLK
 #endif
+#ifndef R2_DEC_K2_EVICT
+#ifdef R2_DEC_EVICT
+#define R2_DEC_K2_EVICT R2_DEC_EVICT
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1210
+#define R2_DEC_K2_EVICT 0
+#else
+#define R2_DEC_K2_EVICT 1
+#endif
+#endif
 #ifndef R2_DEC_EVICT
 #define R2_DEC_EVICT 1
 #endif
@@ -174,7 +183,7 @@ static __device__ __forceinline__ void r2_stage_acc(
 }
 
 static __device__ __forceinline__ u64 r2_evict_pol() {
-#if R2_DEC_EVICT && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if R2_DEC_K2_EVICT && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     u64 pol; asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol)); return pol;
 #else
     return 0ull;
@@ -183,7 +192,7 @@ static __device__ __forceinline__ u64 r2_evict_pol() {
 
 static __device__ __forceinline__ void r2_ld_k2_evict(
     const u8* p, bool aligned, u64 pol, u32 dst[4]) {
-#if R2_DEC_EVICT && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if R2_DEC_K2_EVICT && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     if (aligned) {
         asm("ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
             : "=r"(dst[0]), "=r"(dst[1]), "=r"(dst[2]), "=r"(dst[3]) : "l"(p), "l"(pol));
