@@ -230,6 +230,9 @@ pub struct U8;
 /// 416-byte INT4 MLA latent plus BF16 rope row.
 pub struct MlaInt4;
 
+#[derive(Clone, Copy, Debug)]
+pub struct MlaInt4NoPe;
+
 /// Elements of an MLA latent, rope tail, and whole row.
 pub const MLA_LATENT: usize = 512;
 pub const MLA_ROPE: usize = 64;
@@ -238,6 +241,7 @@ pub const MLA_WIDTH: usize = MLA_LATENT + MLA_ROPE;
 const MLA_INT4_SCALES: usize = MLA_LATENT / 2;
 const MLA_INT4_ROPE: usize = MLA_INT4_SCALES + (MLA_LATENT / 32) * 2;
 const MLA_INT4_BYTES: usize = MLA_INT4_ROPE + MLA_ROPE * 2;
+const MLA_INT4_NOPE_BYTES: usize = MLA_INT4_ROPE;
 
 /// The methods naming a form and its element.
 macro_rules! element {
@@ -390,6 +394,18 @@ fn pack_mla_row(row: &[f32], dst: &mut [u8]) {
     }
 }
 
+fn block_bytes(elements: usize, width: usize, row_bytes: usize) -> usize {
+    elements.div_ceil(width) * row_bytes
+}
+
+fn block_offset(index: usize, width: usize, row_bytes: usize) -> usize {
+    (index / width) * row_bytes
+}
+
+fn block_elements(offset: usize, width: usize, row_bytes: usize) -> usize {
+    (offset / row_bytes) * width
+}
+
 impl Form for MlaInt4 {
     element!("int4", F32, Decode);
     fn narrow(&self) -> bool {
@@ -399,13 +415,13 @@ impl Form for MlaInt4 {
         MLA_WIDTH
     }
     fn bytes(&self, elements: usize) -> usize {
-        elements.div_ceil(MLA_WIDTH) * MLA_INT4_BYTES
+        block_bytes(elements, MLA_WIDTH, MLA_INT4_BYTES)
     }
     fn offset(&self, index: usize) -> usize {
-        (index / MLA_WIDTH) * MLA_INT4_BYTES
+        block_offset(index, MLA_WIDTH, MLA_INT4_BYTES)
     }
     fn elements(&self, offset: usize) -> usize {
-        (offset / MLA_INT4_BYTES) * MLA_WIDTH
+        block_elements(offset, MLA_WIDTH, MLA_INT4_BYTES)
     }
     fn element_bytes(&self) -> f64 {
         MLA_INT4_BYTES as f64 / MLA_WIDTH as f64
@@ -446,3 +462,71 @@ form!(F16);
 form!(Fp8);
 form!(U32);
 form!(MlaInt4);
+
+/// Packs a 512-element NoPE MLA row into 288 bytes.
+fn pack_mla_nope_row(row: &[f32], dst: &mut [u8]) {
+    for g in 0..(MLA_LATENT / 32) {
+        let group = &row[g * 32..(g + 1) * 32];
+        let raw = tessera_graph::F16::from(mla_scale(group));
+        let sc_at = MLA_INT4_SCALES + g * 2;
+        dst[sc_at..sc_at + 2].copy_from_slice(&raw.0.to_le_bytes());
+        let stored: f32 = raw.into();
+        let inv = if stored == 0.0 { 0.0 } else { 1.0 / stored };
+        let code_at = g * 16;
+        for k in 0..16 {
+            let q0 = (group[2 * k] * inv + 8.5).clamp(0.0, 15.0) as u8;
+            let q1 = (group[2 * k + 1] * inv + 8.5).clamp(0.0, 15.0) as u8;
+            dst[code_at + k] = q0 | (q1 << 4);
+        }
+    }
+}
+
+impl Form for MlaInt4NoPe {
+    element!("int4_512", F32, Decode);
+    fn narrow(&self) -> bool {
+        true
+    }
+    fn block(&self) -> usize {
+        MLA_LATENT
+    }
+    fn bytes(&self, elements: usize) -> usize {
+        block_bytes(elements, MLA_LATENT, MLA_INT4_NOPE_BYTES)
+    }
+    fn offset(&self, index: usize) -> usize {
+        block_offset(index, MLA_LATENT, MLA_INT4_NOPE_BYTES)
+    }
+    fn elements(&self, offset: usize) -> usize {
+        block_elements(offset, MLA_LATENT, MLA_INT4_NOPE_BYTES)
+    }
+    fn element_bytes(&self) -> f64 {
+        MLA_INT4_NOPE_BYTES as f64 / MLA_LATENT as f64
+    }
+    fn unpack(&self, bytes: &[u8], index: usize) -> f32 {
+        let (row, col) = (index / MLA_LATENT, index % MLA_LATENT);
+        let base = row * MLA_INT4_NOPE_BYTES;
+        let sc_at = base + MLA_INT4_SCALES + (col / 32) * 2;
+        let sc: f32 =
+            tessera_graph::F16(u16::from_le_bytes([bytes[sc_at], bytes[sc_at + 1]])).into();
+        let byte = bytes[base + col / 2];
+        let nib = (byte >> ((col & 1) * 4)) & 0x0f;
+        sc * (f32::from(nib) - 8.0)
+    }
+    fn pack(&self, data: &[f32]) -> Vec<u8> {
+        let mut out = vec![0u8; self.bytes(data.len())];
+        for (chunk, dst) in data
+            .chunks(MLA_LATENT)
+            .zip(out.chunks_mut(MLA_INT4_NOPE_BYTES))
+        {
+            if chunk.len() == MLA_LATENT {
+                pack_mla_nope_row(chunk, dst);
+            } else {
+                let mut padded = [0.0f32; MLA_LATENT];
+                padded[..chunk.len()].copy_from_slice(chunk);
+                pack_mla_nope_row(&padded, dst);
+            }
+        }
+        out
+    }
+}
+
+form!(MlaInt4NoPe);

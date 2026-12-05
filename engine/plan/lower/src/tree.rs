@@ -492,9 +492,12 @@ impl<'a> Tree<'a> {
                 Op::View(View::Reshape(_)) => tree.node(args[0]).form,
                 _ if !n.ty.dtype.is_float() => tessera_codegen::form::of(n.ty.dtype),
                 Op::Append(k) if pins.kept.name() == "int4" => {
-                    let is_mla = mla_int4.mla_kept.get(*k as usize).copied().unwrap_or(false);
-                    let fp8 = mla_int4.has_mla_kept && !is_mla;
-                    if fp8 { FP8_FORM } else { INT4_FORM }
+                    match mla_int4.mla_kept.get(*k as usize).copied().unwrap_or(0) as usize {
+                        tessera_mem::form::MLA_WIDTH => INT4_FORM,
+                        tessera_mem::form::MLA_LATENT => crate::form::INT4_512_FORM,
+                        _ if mla_int4.has_mla_kept => FP8_FORM,
+                        _ => INT4_FORM,
+                    }
                 }
                 _ if exact[i] => F32_FORM,
                 Op::View(View::Concat) if n.ty.placement == Placement::Partial => {

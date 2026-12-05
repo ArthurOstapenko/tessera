@@ -195,7 +195,10 @@ tessera_mem::block_forms!(block_kinds);
 tessera_mem::trellis_mixes!(mix_kinds);
 tessera_mem::trellis_forms!(trellis_kinds);
 
-const KV_KINDS: &[Kind] = &[("FORM_INT4", &tessera_mem::form::MlaInt4, 22)];
+const KV_KINDS: &[Kind] = &[
+    ("FORM_INT4", &tessera_mem::form::MlaInt4, 22),
+    ("FORM_INT4_512", &tessera_mem::form::MlaInt4NoPe, 32),
+];
 
 fn kinds() -> impl Iterator<Item = &'static Kind> {
     BLOCK_KINDS

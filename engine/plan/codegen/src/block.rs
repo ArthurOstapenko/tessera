@@ -7,7 +7,7 @@ use crate::ir::{Expr, Helper};
 use crate::prelude::{Bits, Buf, F32x4, U8, device, helper, kernel};
 use tessera_graph::{E2M1, E4M3, E8M0, F16};
 use tessera_mem::block::{Block, Crumb, Encode, F32Scale, I8, Nibble, Scale};
-use tessera_mem::form::MlaInt4;
+use tessera_mem::form::{MlaInt4, MlaInt4NoPe};
 
 /// A code, typed for kernel text.
 pub trait LoadCode: Encode {
@@ -226,6 +226,50 @@ impl Load for MlaInt4 {
 }
 
 form!(MlaInt4);
+
+/// Element `i` of an `int4_512` NoPE MLA KV buffer.
+#[helper("form_int4_512")]
+fn mla_int4_512_elem(p: Buf<U8>, i: u64) -> f32 {
+    let row = i / 512u64;
+    let col = i % 512u64;
+    let base = p + row * 288u64;
+    let sc = base.half((256u64 + (col / 32u64) * 2u64) as u32).f16(0);
+    let sh = ((col & 1u64) * 4u64) as u32;
+    let nib = (base[col / 2u64] as u32).bits(sh, 4);
+    sc * (nib as f32 - 8.0)
+}
+
+/// Elements `i..i+4` of an `int4_512` NoPE MLA KV buffer.
+#[helper("form_int4_512_x4")]
+fn mla_int4_512_four(p: Buf<U8>, i: u64) -> F32x4 {
+    let row = i / 512u64;
+    let col = i % 512u64;
+    let base = p + row * 288u64;
+    let sc = base.half((256u64 + (col / 32u64) * 2u64) as u32).f16(0);
+    let w = base.half((col / 2u64) as u32);
+    let a = sc * (w.bits(0, 4) as f32 - 8.0);
+    let b = sc * (w.bits(4, 4) as f32 - 8.0);
+    let c = sc * (w.bits(8, 4) as f32 - 8.0);
+    let d = sc * (w.bits(12, 4) as f32 - 8.0);
+    F32x4::new(a, b, c, d)
+}
+
+impl Load for MlaInt4NoPe {
+    fn ty(&self) -> &'static str {
+        "u8"
+    }
+    fn load(&self, name: &str, index: &str) -> String {
+        format!("form_int4_512({name}, {index})")
+    }
+    fn load4(&self, name: &str, index: &str) -> String {
+        format!("form_int4_512_x4({name}, {index})")
+    }
+    fn header(&self) -> Vec<Helper> {
+        vec![mla_int4_512_elem_ir(), mla_int4_512_four_ir()]
+    }
+}
+
+form!(MlaInt4NoPe);
 
 macro_rules! register_blocks {
     ($(($name:ident, $($rest:tt)*),)*) => {

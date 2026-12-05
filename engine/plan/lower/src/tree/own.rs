@@ -594,7 +594,7 @@ impl<'a> Tree<'a> {
 /// Precomputed INT4 MLA caches and Hadamard rotation sites.
 #[derive(Default)]
 pub(crate) struct MlaInt4Plan {
-    pub mla_kept: Vec<bool>,
+    pub mla_kept: Vec<u16>,
     pub has_mla_kept: bool,
     pub rot_arg0: Vec<bool>,
     pub rot_prefix_arg0: Vec<bool>,
@@ -625,13 +625,13 @@ pub(crate) fn mla_int4_plan(
         expr.value(&g.dims, &size).map(|v| v as usize)
     };
     let last_dim = |idx: usize| g.nodes[idx].ty.shape.0.last().and_then(dim_val);
-    let shape_ok: Vec<bool> = g
+    let mla_dim = |b| dim_val(b).filter(|&w| w == MLA_WIDTH || w == MLA_LATENT);
+    let shape_w: Vec<u16> = g
         .kept
         .iter()
-        .map(|k| {
-            k.shape.0.len() == 4
-                && dim_val(&k.shape.0[2]) == Some(1)
-                && dim_val(&k.shape.0[3]) == Some(MLA_WIDTH)
+        .map(|k| match k.shape.0.as_slice() {
+            [_, _, a, b] if dim_val(a) == Some(1) => mla_dim(b).unwrap_or(0) as u16,
+            _ => 0,
         })
         .collect();
     let mut kept_of: Vec<Option<u32>> = vec![None; n_nodes];
@@ -663,16 +663,13 @@ pub(crate) fn mla_int4_plan(
             }
         }
     }
-    let mla_kept: Vec<bool> = (0..n_kept)
-        .map(|k| shape_ok[k] && found[k] && !bad[k])
+    let mla_kept: Vec<u16> = (0..n_kept)
+        .map(|k| if found[k] && !bad[k] { shape_w[k] } else { 0 })
         .collect();
-    let has_mla_kept = mla_kept.iter().any(|&v| v);
+    let width_of = |k: u32| mla_kept.get(k as usize).copied().unwrap_or(0) as usize;
+    let has_mla_kept = mla_kept.iter().any(|&w| w != 0);
     if !has_mla_kept {
-        return MlaInt4Plan {
-            mla_kept,
-            has_mla_kept,
-            ..MlaInt4Plan::default()
-        };
+        return MlaInt4Plan::default();
     }
     let mut readers = vec![0usize; n_nodes];
     let mut is_out = vec![false; n_nodes];
@@ -704,12 +701,16 @@ pub(crate) fn mla_int4_plan(
     let mut rot_prefix_arg0 = vec![false; n_nodes];
     let mut rot_out = vec![false; n_nodes];
     let mut rot_prefix_out = vec![false; n_nodes];
-    for (i, n) in g.nodes.iter().enumerate() {
-        if !needed[i] {
-            continue;
+    let att_width = |n: &tessera_graph::Node| match &n.op {
+        Op::Attend(a) if a.ragged && n.args.len() >= 3 && n.args[1] == n.args[2] => {
+            kept_of[n.args[1].0 as usize].map_or(0, width_of)
         }
-        match &n.op {
-            Op::Append(k) if mla_kept.get(*k as usize).copied().unwrap_or(false) => {
+        _ => 0,
+    };
+    for (i, n) in g.nodes.iter().enumerate().filter(|&(i, _)| needed[i]) {
+        match (&n.op, att_width(n)) {
+            (Op::Append(k), _) if width_of(*k) == MLA_LATENT => rot_arg0[i] = true,
+            (Op::Append(k), _) if width_of(*k) == MLA_WIDTH => {
                 let raw = n.args[0].0 as usize;
                 let cat = match &g.nodes[raw].op {
                     Op::View(View::Reshape(_)) if readers[raw] == 1 => {
@@ -723,13 +724,11 @@ pub(crate) fn mla_int4_plan(
                     rot_prefix_arg0[i] = true;
                 }
             }
-            Op::Attend(att)
-                if att.ragged
-                    && n.args.len() >= 3
-                    && n.args[1] == n.args[2]
-                    && kept_of[n.args[1].0 as usize]
-                        .is_some_and(|k| mla_kept.get(k as usize).copied().unwrap_or(false)) =>
-            {
+            (_, MLA_LATENT) => {
+                rot_arg0[i] = true;
+                rot_out[i] = true;
+            }
+            (_, MLA_WIDTH) => {
                 let q = n.args[0].0 as usize;
                 if is_mla_concat(q) {
                     let q_lat = g.nodes[q].args[0].0 as usize;

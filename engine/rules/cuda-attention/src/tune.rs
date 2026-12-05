@@ -81,7 +81,9 @@ impl<'a> AttendTune<'a> {
         };
         match kind {
             AttendKind::Mla => Self::Mla(MlaTune::at(&tree.knobs, target)),
-            AttendKind::Mla64 => Self::Mla64(Mla64Tune::at(&tree.knobs, target)),
+            AttendKind::Mla64 | AttendKind::Mla64NoPe => {
+                Self::Mla64(Mla64Tune::at(&tree.knobs, target))
+            }
             AttendKind::Gqa => Self::Gqa(GqaTune::at(&tree.knobs, target)),
         }
     }

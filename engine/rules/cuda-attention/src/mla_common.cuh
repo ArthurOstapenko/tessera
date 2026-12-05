@@ -238,22 +238,23 @@ static __device__ __forceinline__ mla_stage mla_stage_for(const mla_args& a) {
     return {nullptr, nullptr};
 }
 
-template <u32 STEP>
+template <u32 STEP, u32 K_DIM = 576u>
 static __device__ __forceinline__ void mla_stage_bf16(
     const u16* kv, const u16* kv_host, const void* stage_kv, const u32* pt, u32 slot, u32 j,
     u32 ctx, u32 sh, u32 lane, u16* dst) {
+    constexpr u32 Q8 = K_DIM >> 3u;
     bool is_host = false;
     const u16* row_p = (j != 0xFFFFFFFFu)
-        ? reinterpret_cast<const u16*>(kv_row_ptr(kv, kv_host, stage_kv, pt, slot, j, ctx, sh, 576ull * 2ull, is_host))
+        ? reinterpret_cast<const u16*>(kv_row_ptr(kv, kv_host, stage_kv, pt, slot, j, ctx, sh, u64(K_DIM) * 2ull, is_host))
         : kv;
     if (is_host) {
 #pragma unroll
-        for (u32 q8 = lane; q8 < 72u; q8 += STEP)
+        for (u32 q8 = lane; q8 < Q8; q8 += STEP)
             *reinterpret_cast<uint4*>(dst + q8 * 8u) = *reinterpret_cast<const uint4*>(row_p + u64(q8) * 8ull);
     } else {
         u32 bytes = (j != 0xFFFFFFFFu) ? 16u : 0u;
 #pragma unroll
-        for (u32 q8 = lane; q8 < 72u; q8 += STEP)
+        for (u32 q8 = lane; q8 < Q8; q8 += STEP)
             attn_cp_async16(dst + q8 * 8u, row_p + u64(q8) * 8ull, bytes);
     }
 }
@@ -310,9 +311,10 @@ static __device__ __forceinline__ void mla_set_mask(
     }
 }
 
-template <bool USE_BF16>
+template <bool USE_BF16, u32 K_DIM = 576u>
 static __device__ __forceinline__ void mla_load_q(
-    const mla_args& a, u32 row, u32 h0, u32 wl, u32 g, u32 t, u32 q_reg[9][4]) {
+    const mla_args& a, u32 row, u32 h0, u32 wl, u32 g, u32 t, u32 q_reg[K_DIM >> 6u][4]) {
+    constexpr u32 K_STEPS = K_DIM >> 6u;
     bool ok0 = h0 + g < a.heads, ok8 = h0 + g + 8u < a.heads;
     u64 n_off = u64(row) * a.q_nope_rs + u64(h0 + g) * a.q_nope_hs;
     const mma::x_t* q0 = ok0 ? (a.q + n_off) : nullptr;
@@ -321,9 +323,9 @@ static __device__ __forceinline__ void mla_load_q(
     const mma::x_t* qr0 = ok0 ? (a.q_rope + r_off) : nullptr;
     const mma::x_t* qr8 = ok8 ? (a.q_rope + r_off + u64(8u) * a.q_rope_hs) : nullptr;
 #pragma unroll
-    for (u32 s = 0u; s < 9u; s++) {
-        u32 step = wl * 9u + s;
-        bool rope = step >= 32u;
+    for (u32 s = 0u; s < K_STEPS; s++) {
+        u32 step = wl * K_STEPS + s;
+        bool rope = (K_DIM > 512u) && (step >= 32u);
         u32 off = rope ? ((step - 32u) * 16u + (t << 1)) : (step * 16u + (t << 1));
         const mma::x_t* p0 = ok0 ? ((rope ? qr0 : q0) + off) : nullptr;
         const mma::x_t* p8 = ok8 ? ((rope ? qr8 : q8) + off) : nullptr;
@@ -364,10 +366,10 @@ static __device__ __forceinline__ void mla_pv_half(
     }
 }
 
-template <u32 HEAD_SHIFT, u32 NTH, u32 OUT_W, bool USE_BF16, u32 NT, typename SM>
+template <u32 HEAD_SHIFT, u32 NTH, u32 OUT_W, bool USE_BF16, u32 NT, u32 K_DIM = 576u, typename SM>
 static __device__ __forceinline__ bool mla_attend_init(
     const mla_args& a, SM& sm, u32 h_off, u32 wl, u32 g, u32 t,
-    u32 q_reg[9][4], float o[NT][4], mla_window& win) {
+    u32 q_reg[K_DIM >> 6u][4], float o[NT][4], mla_window& win) {
     constexpr u32 NH = 1u << HEAD_SHIFT;
     constexpr u32 OUT_STRIDE = OUT_W + 4u;
     u32 split = blockIdx.x, hgroups = (a.heads + NH - 1u) >> HEAD_SHIFT;
@@ -379,7 +381,7 @@ static __device__ __forceinline__ bool mla_attend_init(
             a.part, a.sinks, a.has_sinks, win.row, a.heads, win.h0, nh, split, a.splits, threadIdx.x);
         return false;
     }
-    mla_load_q<USE_BF16>(a, win.row, win.h0 + h_off, wl, g, t, q_reg);
+    mla_load_q<USE_BF16, K_DIM>(a, win.row, win.h0 + h_off, wl, g, t, q_reg);
 #pragma unroll
     for (u32 nt = 0u; nt < NT; nt++) o[nt][0] = o[nt][1] = o[nt][2] = o[nt][3] = 0.0f;
     return true;

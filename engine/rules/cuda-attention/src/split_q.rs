@@ -45,6 +45,7 @@ pub(super) fn push_args(
     args: &mut Vec<Arg>,
     rows: usize,
     heads: usize,
+    q_width: usize,
     split: Option<(bool, bool)>,
     has_stage: bool,
     step: &Step,
@@ -52,10 +53,10 @@ pub(super) fn push_args(
     let (q_rope, n_rs, n_hs, r_rs, r_hs, r_off) = match split {
         None => (
             step.read(0),
-            heads * MLA_WIDTH,
-            MLA_WIDTH,
-            heads * MLA_WIDTH,
-            MLA_WIDTH,
+            heads * q_width,
+            q_width,
+            heads * q_width,
+            q_width,
             NOPE,
         ),
         Some((n_swap, r_swap)) => (

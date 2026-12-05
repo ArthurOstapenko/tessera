@@ -53,7 +53,7 @@ fn scatter(
     }
 }
 
-/// Quantizes 576-wide MLA rows into 416-byte INT4 kept rows.
+/// Quantizes MLA rows into 416-byte or 288-byte INT4 kept rows.
 #[kernel]
 fn scatter_int4(
     #[form(in_form)] x: Buf<Dyn>,
@@ -62,14 +62,16 @@ fn scatter_int4(
     mut out: BufMut<U8>,
     rows: u32,
     #[build] in_form: &'static dyn Stored,
+    #[build] rope: bool,
 ) {
     if gid() >= rows * 16u32 {
         return;
     }
     let r = gid() >> 4u32;
     let g = gid() & 15u32;
-    let src_row = r as u64 * 576u64;
-    let dst_row = kept_row(slots[r as u64], positions[r as u64]) as u64 * 416u64;
+    let src_row = r as u64 * if rope { 576u64 } else { 512u64 };
+    let dst_row =
+        kept_row(slots[r as u64], positions[r as u64]) as u64 * if rope { 416u64 } else { 288u64 };
     let lat_at = src_row + g as u64 * 32u64;
     let mut vals = [0.0f32; 32];
     let mut neg_lo = 0.0f32;
@@ -105,18 +107,17 @@ fn scatter_int4(
         ) as u32;
         out[c_at + j as u64] = (q0 & 0xfu32) | ((q1 & 0xfu32) << 4u32);
     }
-    let r_src = src_row + 512u64 + g as u64 * 4u64;
-    let p0 = bf16_pair(x[r_src + 1u64], x[r_src]);
-    let p1 = bf16_pair(x[r_src + 3u64], x[r_src + 2u64]);
-    let r_dst = dst_row + 288u64 + g as u64 * 8u64;
-    out[r_dst] = p0 & 0xffu32;
-    out[r_dst + 1u64] = (p0 >> 8u32) & 0xffu32;
-    out[r_dst + 2u64] = (p0 >> 16u32) & 0xffu32;
-    out[r_dst + 3u64] = (p0 >> 24u32) & 0xffu32;
-    out[r_dst + 4u64] = p1 & 0xffu32;
-    out[r_dst + 5u64] = (p1 >> 8u32) & 0xffu32;
-    out[r_dst + 6u64] = (p1 >> 16u32) & 0xffu32;
-    out[r_dst + 7u64] = (p1 >> 24u32) & 0xffu32;
+    if rope {
+        let r_src = src_row + 512u64 + g as u64 * 4u64;
+        let r_dst = dst_row + 288u64 + g as u64 * 8u64;
+        for w in 0..2u32 {
+            let s = r_src + w as u64 * 2u64;
+            let p = bf16_pair(x[s + 1u64], x[s]);
+            for b in 0..4u32 {
+                out[r_dst + w as u64 * 4u64 + b as u64] = (p >> (b * 8u32)) & 0xffu32;
+            }
+        }
+    }
 }
 
 /// `rows` of `width` elements into `slots` of `context` rows.
@@ -165,7 +166,8 @@ impl Scatter {
             "u32" if sf.name() == "u32" => (sf, nf),
             "u32" => return None,
             "int4" if width == 576 => (plain(sf), nf),
-            "int4" => return None,
+            "int4_512" if width == 512 => (plain(sf), nf),
+            "int4" | "int4_512" => return None,
             _ => (plain(sf), writable(nf)),
         };
         let wide = width.is_multiple_of(4)
@@ -197,9 +199,11 @@ fn scatter_emits(k: &Scatter, form: &dyn Stored) -> bool {
 }
 
 fn scatter_source(k: &Scatter) -> Source {
-    if k.output.name() == "int4" {
-        let body = kept::attach(scatter_int4_ir(k.input), k.kept);
-        let entry = format!("plan_scatter_int4_{}_{}", k.kept.name(), k.input.name());
+    if k.output.name() == "int4" || k.output.name() == "int4_512" {
+        let rope = k.output.name() == "int4";
+        let body = kept::attach(scatter_int4_ir(k.input, rope), k.kept);
+        let (o, kn, i) = (k.output.name(), k.kept.name(), k.input.name());
+        let entry = format!("plan_scatter_{o}_{kn}_{i}");
         return Source::named(body, entry);
     }
     let shift = k.shift();
@@ -221,14 +225,14 @@ fn scatter_launches(k: &Scatter, step: &Step) -> Vec<Launch> {
     let kept = values.into_iter().map(|v| Arg::count(v as usize));
     let args = [step.read(0), step.read(1), step.read(2), step.out()];
     let table = step.kept_for(k.kept, !k.sparse);
-    if k.output.name() == "int4" {
+    if matches!(k.output.name(), "int4" | "int4_512") {
+        let a = args
+            .into_iter()
+            .chain(table)
+            .chain([Arg::count(k.rows)])
+            .chain(kept);
         return vec![Launch {
-            args: args
-                .into_iter()
-                .chain(table)
-                .chain([Arg::count(k.rows)])
-                .chain(kept)
-                .collect(),
+            args: a.collect(),
             shape: Shape::Line(k.rows * 16),
         }];
     }
