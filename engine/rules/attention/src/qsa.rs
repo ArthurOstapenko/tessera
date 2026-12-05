@@ -607,7 +607,8 @@ fn expand_launches(k: &QsaExpand, step: &Step) -> Vec<Launch> {
     vec![Launch { args, shape }]
 }
 
-fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+/// QSA drafts: block keys, scores, top-k, expansion.
+pub fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     use Read::{Draft as Rd, Kept as Rk, Node as Rn};
     let node = tree.node(at);
     let Term::Op(Op::Qsa(op)) = node.term else {
