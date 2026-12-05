@@ -6,6 +6,7 @@ mod ergo;
 mod ernie55;
 mod gemma4;
 mod glm53;
+mod glm53f;
 mod granite;
 mod hy4;
 mod inkling2;

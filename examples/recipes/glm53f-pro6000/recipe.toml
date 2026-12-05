@@ -1,0 +1,27 @@
+# GLM-5.3-Flash on 1x RTX PRO 6000 (96 GB).
+# - Default bit201-k4sh fits resident with 1,048,640 INT4 KV tokens and 262K max context.
+# - FP8 KV halves pool capacity to 524,288 tokens (thrashing above ~256K active multi-stream context).
+# - Higher-bpw manifests (bit248-opt, k3-k4sh) require allow_weight_streaming = true over host RAM.
+name = "glm53f-pro6000"
+about = "GLM-5.3-Flash exlr8 bit201-k4sh with INT4 KV, MXFP8 head, and DFlash2 speculative decoding for 1x RTX PRO 6000 (96 GB)"
+
+[weights]
+hf = "kindlingai/glm-5.3-flash-exlr8-k2-k3-k4@901ad084f0afd2400820504910d3e684133ce183"
+extra = { draft = "incoai/GLM-5.3-Flash-DFlash2@6cc6c481eee930a5139619ed919f78726371adbc" }
+
+[lower]
+compute = "bf16"
+
+[lower.pins]
+activations = "bf16"
+
+[serve]
+task = "generate"
+manifest = "bit201-k4sh"
+head_dtype = "mxfp8"
+kv_dtype = "int4"
+max_model_len = 262144
+kv_cache_tokens = 1000000
+slots = 4
+spec_adaptive = true
+reuse_prefix = true

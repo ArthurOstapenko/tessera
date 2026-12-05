@@ -76,6 +76,7 @@ Run recipes with `tessera --recipe <recipe>`. Recipes include a pinned set of hu
 | `qwen3.8-27b` | [Qwen/Qwen3.8-27B@3756181](https://huggingface.co/Qwen/Qwen3.8-27B/tree/37561816e66b5b9153b1b64c10968c18c1e6f4a0) | Qwen3.8 27B in BF16: a large chat model |
 | `examples/recipes/flux2-klein-script` | [black-forest-labs/FLUX.2-klein-4B@e7b7dc2](https://huggingface.co/black-forest-labs/FLUX.2-klein-4B/tree/e7b7dc27f91deacad38e78976d1f2b499d76a294) | FLUX.2 klein 4B: pictures from a text prompt, with a step script |
 | `examples/recipes/glm53-gb10x4` | [kindlingai/glm-5.3-exlr8-k2-k3-k4@9e25c28](https://huggingface.co/kindlingai/glm-5.3-exlr8-k2-k3-k4/tree/9e25c28a2e8808d8b2599d780521fd6af24e7558) | GLM-5.3 exlr8 (bit280) for four GB10 ranks with fused routed MoE |
+| `examples/recipes/glm53f-pro6000` | [kindlingai/glm-5.3-flash-exlr8-k2-k3-k4@901ad08](https://huggingface.co/kindlingai/glm-5.3-flash-exlr8-k2-k3-k4/tree/901ad084f0afd2400820504910d3e684133ce183) | GLM-5.3-Flash exlr8 bit201-k4sh with INT4 KV, MXFP8 head, and DFlash2 speculative decoding for 1x RTX PRO 6000 (96 GB) |
 | `examples/recipes/hy4-flash` | [kindlingai/Hy4-flash-exlr8-k2-k3-k4@e423a85](https://huggingface.co/kindlingai/Hy4-flash-exlr8-k2-k3-k4/tree/e423a8517d2ea804d40bece8ec4929e6ff7f73b9) | Hy4-flash exlr8 (MXFP8, BF16 compute, INT4 KV, DFly2) with profiles: gb10x1, gb10x2, pro6000 |
 | `examples/recipes/qwen3-graph` | [Qwen/Qwen3-0.6B@c1899de](https://huggingface.co/Qwen/Qwen3-0.6B/tree/c1899de289a04d12100db370d81485cdf75e47ca) | Qwen3 0.6B, with its step graph built by a wasm recipe module |
 | `examples/recipes/smollm2` | [HuggingFaceTB/SmolLM2-1.7B-Instruct@31b70e2](https://huggingface.co/HuggingFaceTB/SmolLM2-1.7B-Instruct/tree/31b70e2e869a7173562077fd711b654946d38674) | SmolLM2 1.7B Instruct: chat with OpenAI tool calling |
@@ -90,6 +91,7 @@ Other weights can be automatically loaded with `tessera --model hf:<owner>/<name
 | `ernie55` | `ernie5_5_moe` | `Ernie5_5_MoeForCausalLM` |
 | `flux2` |  | `Flux2Transformer2DModel` |
 | `gemma4` | `gemma4`, `gemma4_unified` |  |
+| `glm53f` | `glm5_next_text`, `glm5_next` | `Glm5NextForConditionalGeneration`, `Glm5NextForCausalLM` |
 | `granite` | `granite` |  |
 | `granitemoe` | `granitemoe` |  |
 | `hy4` | `hy_v4_flash` | `HYV4FlashForCausalLM`, `HYV4FlashForConditionalGeneration` |
