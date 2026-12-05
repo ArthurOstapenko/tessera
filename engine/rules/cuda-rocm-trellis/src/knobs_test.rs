@@ -142,7 +142,7 @@ fn prefill_moe_knobs() {
     let shifted = tree_with(&g, "trellis_pre_sk", &[("mid_base", 4), ("cap", 4)]);
     assert_eq!(pks(&shifted, 64, 1024, 64), 4);
 
-    assert_eq!(moe::prefill_min_rows(&base, 8), 192);
+    assert_eq!(moe::prefill_min_rows(&base, 64, 8), 192);
     assert_eq!(
         (
             moe::prefill_bm(&base, 767, 8, true),
@@ -163,7 +163,7 @@ fn prefill_moe_knobs() {
             ("group_bm16_per_expert", 2),
         ],
     );
-    assert_eq!(moe::prefill_min_rows(&ratios, 8), 128);
+    assert_eq!(moe::prefill_min_rows(&ratios, 64, 8), 128);
     assert_eq!(moe::prefill_bm(&ratios, 256, 8, true), 128);
     assert_eq!(
         (moe::group_bm(&ratios, 16, 8), moe::group_bm(&ratios, 64, 8)),
@@ -180,6 +180,62 @@ fn prefill_moe_knobs() {
             ("pre_bm", 64),
         ],
     );
-    assert_eq!(moe::prefill_min_rows(&overrides, 8), 512);
+    assert_eq!(moe::prefill_min_rows(&overrides, 64, 8), 512);
     assert_eq!(moe::prefill_bm(&overrides, 512, 8, true), 64);
+}
+
+fn scoped_tree<'a>(g: &'a Graph, rows: u64, chip: &str, specs: &[&str]) -> Tree<'a> {
+    let mut knobs = Knobs::default();
+    for spec in specs {
+        knobs
+            .parse(spec)
+            .unwrap_or_else(|e| panic!("parse {spec} failed: {e}"));
+    }
+    let mut tree = Tree::new(g, 0, &[(Rows, rows)], &Pins::default(), &Dense).unwrap();
+    tree.knobs = knobs;
+    tree.chip = chip.into();
+    tree
+}
+
+#[test]
+fn scoped_trellis_knobs() {
+    let g = base_graph();
+    // Plan Rows=16 drives scoping even when op rows differ.
+    let pairs = [
+        ("trellis_turned:splits=2", 4),
+        ("trellis_mma:tile8_max_rows=2", 4),
+        ("trellis_turned:prefill_tile=64", 24),
+        ("trellis_pre_sk:splits=2", 64),
+        ("picked_trellis:pre_min_rows=512", 64),
+        ("picked_trellis:pre_bm=128", 64),
+        ("picked_trellis:group_bm32_per_expert=2", 32),
+    ];
+    let hit_s: Vec<_> = pairs
+        .iter()
+        .map(|(k, _)| format!("{k},rows=16..16,chip=sm_120"))
+        .collect();
+    let miss_s: Vec<_> = pairs
+        .iter()
+        .map(|(k, r)| format!("{k},rows={r}..{r},chip=sm_120"))
+        .collect();
+    let hit_r: Vec<&str> = hit_s.iter().map(String::as_str).collect();
+    let miss_r: Vec<&str> = miss_s.iter().map(String::as_str).collect();
+    let hit = scoped_tree(&g, 16, "sm_120", &hit_r);
+    let miss_rows = scoped_tree(&g, 16, "sm_120", &miss_r);
+    let miss_chip = scoped_tree(&g, 16, "sm_121", &hit_r);
+    let eval = |t: &Tree| {
+        (
+            dtr_ks(4, 1024, 4096, t, "trellis_turned"),
+            dtr_tile(t, "trellis_mma", 4),
+            resolve_tile(t, "trellis_turned", 24, 1024, false),
+            cuda_pre_ks(t, "trellis_turned", 64, 1024, 4096, 64),
+            moe::prefill_min_rows(t, 64, 8),
+            moe::prefill_bm(t, 64, 8, true),
+            moe::group_bm(t, 32, 8),
+        )
+    };
+    let miss_want = (16, 8, Ok(32), 8, 192, 64, 16);
+    assert_eq!(eval(&hit), (2, 16, Ok(64), 2, 512, 128, 32));
+    assert_eq!(eval(&miss_rows), miss_want);
+    assert_eq!(eval(&miss_chip), miss_want);
 }

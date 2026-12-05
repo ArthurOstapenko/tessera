@@ -2,10 +2,11 @@
 
 mod common;
 
-use common::{PickedCase, live_cuda, sm120};
+use common::{MoeSpec, PickedCase, entries, live_cuda, moe_graph, moe_pins, sm120};
 use tessera_cuda_rocm_trellis as _;
 use tessera_device_linear as _;
 use tessera_graph::DimName::Rows;
+use tessera_graph::{DimExpr, Graph};
 use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, named};
@@ -521,4 +522,178 @@ fn check_prefill(
         0.0,
         "{tag} bm=64 vs bm=128 side={side} post={post} m={m} bf16={bf16_out}"
     );
+}
+
+#[test]
+fn picked_scoped_knobs() {
+    let plat = cuda_platform();
+    let g = picked_trellis([128, 8, 2304, 1152], true, true, 0);
+    // Plan Rows=1 drives scoping (not site.rows=8).
+    for (spec, hit) in [
+        ("picked_trellis:evict=0,rows=1..1,chip=sm_120", true),
+        ("picked_trellis:evict=0,rows=8..8,chip=sm_120", false),
+        ("picked_trellis:evict=0,rows=1..1,chip=sm_121", false),
+    ] {
+        let mut dev = dev_with(plat.clone(), "trellis_k3_pmcgx", false, "");
+        dev.knobs.parse(spec).unwrap();
+        let plan = lower(&g, 0, &[(Rows, 1)], &dev).unwrap();
+        let step = plan
+            .steps
+            .iter()
+            .find(|s| s.rule == "picked_trellis")
+            .unwrap();
+        assert_eq!(
+            preamble(step).contains("#define PTR_EVICT 0"),
+            hit,
+            "{spec}"
+        );
+    }
+    // Prefill path (Rows=64, site.rows=512): scope by plan Rows=64.
+    let g_pf = picked_trellis([8, 8, 256, 256], true, true, 0);
+    for (spec, hit) in [
+        (
+            "picked_trellis:pre_min_blocks=3,rows=64..64,chip=sm_120",
+            true,
+        ),
+        (
+            "picked_trellis:pre_min_blocks=3,rows=512..512,chip=sm_120",
+            false,
+        ),
+        (
+            "picked_trellis:pre_min_blocks=3,rows=64..64,chip=sm_121",
+            false,
+        ),
+    ] {
+        let mut dev = dev_with(plat.clone(), "trellis_k3_pmcgx", false, "")
+            .with_compute(Compute::Bf16)
+            .favoring("picked_trellis_prefill");
+        dev.knobs.parse(spec).unwrap();
+        let plan = lower(&g_pf, 0, &[(Rows, 64)], &dev).unwrap();
+        let pre = plan
+            .steps
+            .iter()
+            .find(|s| s.rule == "picked_trellis_prefill" && s.kernel.name().contains("picked_pre"))
+            .unwrap();
+        assert_eq!(
+            preamble(pre).contains("#define DTR_T8_BLK 3"),
+            hit,
+            "{spec}"
+        );
+    }
+}
+
+fn subst_rows(d: &mut DimExpr, n: u64) {
+    match d {
+        DimExpr::Dim(Rows) => *d = DimExpr::Const(n),
+        DimExpr::Dim(_) | DimExpr::Const(_) => {}
+        DimExpr::Mul(a, b) | DimExpr::Add(a, b) => {
+            subst_rows(a, n);
+            subst_rows(b, n);
+        }
+    }
+}
+
+fn freeze_rows(g: &mut Graph, n: u64) {
+    g.dims.retain(|d| d.name != Rows);
+    for node in &mut g.nodes {
+        for d in &mut node.ty.shape.0 {
+            subst_rows(d, n);
+        }
+    }
+    for entry in &mut g.entries {
+        for p in &mut entry.inputs {
+            for d in &mut p.ty.shape.0 {
+                subst_rows(d, n);
+            }
+        }
+    }
+}
+
+fn test_moe_spec(dims: [usize; 4], signs: bool) -> MoeSpec {
+    MoeSpec {
+        experts: dims[0],
+        top_k: dims[1],
+        hidden: dims[2],
+        ffn: dims[3],
+        out_dim: dims[2],
+        signs_in: signs,
+        signs_out: signs,
+        bf16_io: false,
+        bf16_w: false,
+        ..MoeSpec::default()
+    }
+}
+
+#[test]
+fn picked_mix_no_rows() {
+    let plat = cuda_platform();
+    // Fixed 64 mix rows (down.rows=256), no named Rows.
+    let mut g = moe_graph(test_moe_spec([8, 4, 256, 256], false), None);
+    freeze_rows(&mut g, 64);
+    let lower_mix = |specs: &[&str]| {
+        let mut dev = Device::default()
+            .on(plat.clone())
+            .with_compute(Compute::Bf16)
+            .pinned(moe_pins("trellis_k3_pmcgx", false))
+            .without("picked_trellis_moe_prefill")
+            .favoring("picked_trellis_prefill");
+        for s in specs {
+            dev.knobs.parse(s).unwrap();
+        }
+        let plan = lower(&g, 0, &[], &dev).unwrap();
+        let pre = plan
+            .steps
+            .iter()
+            .find(|s| s.rule == "picked_trellis_prefill" && s.kernel.name().contains("picked_pre"))
+            .expect("expected fused picked_trellis_prefill step");
+        entry_of(pre)
+    };
+    let base = lower_mix(&[]);
+    assert!(base.contains("ptr_pre8_"), "default bm=64: {base}");
+    // One target (fallback mix.rows=64) governs pre_min_rows and pre_bm alike.
+    let hit = lower_mix(&[
+        "picked_trellis:pre_min_rows=256,rows=64..64,chip=sm_120",
+        "picked_trellis:pre_bm=128,rows=64..64,chip=sm_120",
+    ]);
+    assert!(hit.contains("ptr_pre16_"), "rows=64 hit bm=128: {hit}");
+    // Expanded down.rows=256 misses when mix.rows=64 is fallback.
+    let miss_down = lower_mix(&["picked_trellis:pre_bm=128,rows=256..256,chip=sm_120"]);
+    assert_eq!(miss_down, base, "rows=256 must miss: {miss_down}");
+    let miss_chip = lower_mix(&["picked_trellis:pre_bm=128,rows=64..64,chip=sm_121"]);
+    assert_eq!(miss_chip, base, "chip miss: {miss_chip}");
+}
+
+#[test]
+fn decode_scoped_knobs() {
+    let g = moe_graph(test_moe_spec([512, 10, 2560, 512], true), None);
+    let base = Device::default()
+        .on(sm120("NVIDIA sm_120", 170, 1792e9))
+        .with_compute(Compute::Bf16)
+        .pinned(moe_pins("trellis_k3_pmcgx", false));
+    // Plan Rows=1 drives scoping (not total_rows=10).
+    for (spec, want_dual) in [
+        (
+            "picked_trellis_decode:dual_ob_min_rows=1,rows=1..1,chip=sm_120",
+            true,
+        ),
+        (
+            "picked_trellis_decode:dual_ob_min_rows=1,rows=10..10,chip=sm_120",
+            false,
+        ),
+        (
+            "picked_trellis_decode:dual_ob_min_rows=1,rows=1..1,chip=sm_121",
+            false,
+        ),
+    ] {
+        let mut dev = base.clone();
+        dev.knobs.parse(spec).unwrap();
+        let es = entries(&lower(&g, 0, &[(Rows, 1)], &dev).unwrap(), |r| {
+            r == "picked_trellis_decode"
+        });
+        assert_eq!(
+            es.iter().any(|e| e.starts_with("dec_down_d_")),
+            want_dual,
+            "{spec}"
+        );
+    }
 }

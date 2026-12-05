@@ -1,5 +1,14 @@
 use super::TARGET_GROUPS;
-use tessera_lower::Knobs;
+use tessera_graph::DimName;
+use tessera_lower::module::Target;
+use tessera_lower::{Knobs, Tree};
+
+pub fn plan_target<'a>(tree: &'a Tree<'_>, fallback: usize) -> Target<'a> {
+    Target {
+        rows: tree.size(DimName::Rows).unwrap_or(fallback as u64),
+        chip: &tree.chip,
+    }
+}
 
 #[derive(Clone, Copy)]
 enum DtrTuneInner<'a> {
@@ -103,9 +112,17 @@ impl<'a> DtrTune<'a> {
             Self(DtrTuneInner::Mma(MmaTune::of(knobs)))
         }
     }
+
+    pub fn at(knobs: &'a Knobs, target: Target<'a>, rule: &str) -> Self {
+        if rule == "trellis_turned" {
+            Self(DtrTuneInner::Turned(TurnedTune::at(knobs, target)))
+        } else {
+            Self(DtrTuneInner::Mma(MmaTune::at(knobs, target)))
+        }
+    }
 }
 
 /// Prefill split-K override from `trellis_pre_sk` knobs.
-pub fn pre_sk_splits(knobs: &Knobs) -> Option<usize> {
-    PreSkTune::of(knobs).splits()
+pub fn pre_sk_splits(knobs: &Knobs, target: Target<'_>) -> Option<usize> {
+    PreSkTune::at(knobs, target).splits()
 }

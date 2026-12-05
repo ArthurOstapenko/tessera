@@ -847,7 +847,7 @@ pub(crate) fn match_moe_chain(tree: &Tree, at: T) -> Option<MoeChain> {
     if compute != Compute::Bf16 || (down.n, down.rows) != (out_dim, total_rows) {
         return None;
     }
-    let pre_min = prefill_min_rows(tree, down.count);
+    let pre_min = prefill_min_rows(tree, rows, down.count);
     let (x_in, x_bf16, signs_in) = match match_signs_in(tree, gate_reads[0], gate.k) {
         Some((src, src_bf16, vec, vec_bf16)) => (src, src_bf16, Some((vec, vec_bf16))),
         None => (gate_reads[0], gate.x_bf16, None),
@@ -879,10 +879,10 @@ pub(crate) fn match_moe_chain(tree: &Tree, at: T) -> Option<MoeChain> {
 
 /// Fuses decode rotated trellis MoE stages through Mix.
 fn propose_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let tune = DecodeMoeTune::of(&tree.knobs);
     let Some(m) = match_moe_chain(tree, at) else {
-        return propose_plain_decode(tree, at, &tune);
+        return propose_plain_decode(tree, at);
     };
+    let tune = DecodeMoeTune::at(&tree.knobs, crate::plan_target(tree, m.rows));
     if m.rows > tune.max_rows() || m.total_rows >= m.pre_min {
         return None;
     }

@@ -231,3 +231,49 @@ fn plain_relu2_decode_parity() {
         }
     }
 }
+
+#[test]
+fn plain_decode_scoped() {
+    let g = plain_relu2_graph([16, 4, 256, 256]);
+    let form = named("trellis_k3_pmcgx").unwrap();
+    let f32_f = named("f32").unwrap();
+    let pins = Pins::all(f32_f)
+        .pin("w", form)
+        .pin("w_d", form)
+        .pin("su", f32_f)
+        .pin("sv", f32_f)
+        .pin("su_d", f32_f)
+        .pin("sv_d", f32_f);
+    let base = Device::default()
+        .on(common::sm120("NVIDIA sm_120", 170, 1792e9))
+        .with_compute(Compute::Bf16)
+        .pinned(pins);
+    // Plan Rows=1 drives scoping (not total_rows=4).
+    for (spec, want_dual) in [
+        (
+            "picked_trellis_decode:dual_ob_min_rows=1,rows=1..1,chip=sm_120",
+            true,
+        ),
+        (
+            "picked_trellis_decode:dual_ob_min_rows=1,rows=4..4,chip=sm_120",
+            false,
+        ),
+        (
+            "picked_trellis_decode:dual_ob_min_rows=1,rows=1..1,chip=sm_121",
+            false,
+        ),
+    ] {
+        let mut dev = base.clone();
+        dev.knobs.parse(spec).unwrap();
+        let plan = lower(&g, 0, &[(Rows, 1)], &dev).unwrap();
+        let down = plan
+            .steps
+            .iter()
+            .find(|s| s.kernel.name() == "picked_trellis_dec_down")
+            .unwrap();
+        let tessera_lower::Source::Fixed { entry, .. } = down.kernel.source() else {
+            panic!("expected fixed source");
+        };
+        assert_eq!(entry.starts_with("dec_down_d_"), want_dual, "{spec}");
+    }
+}

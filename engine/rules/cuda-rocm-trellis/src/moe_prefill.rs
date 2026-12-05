@@ -547,7 +547,7 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
     let fp8_cost = sm120(&tree.chip);
     let mx8 = fp8_cost && mx8_codes(&[(m.gk2, m.gbook), (m.uk2, m.ubook), (m.dk2, m.dbook)]);
-    let tune = PrefillMoeTune::of(&tree.knobs);
+    let tune = PrefillMoeTune::at(&tree.knobs, crate::plan_target(tree, m.rows));
 
     let mut prep_flags = if m.x_bf16 { PF_X_BF16 } else { 0 };
     let mut prep_reads = vec![

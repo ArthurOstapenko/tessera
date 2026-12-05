@@ -33,7 +33,7 @@ pub(crate) use tessera_linear::trellis_form::{
 pub use tessera_linear::trellis_form::{dense_pick, find_matmul};
 use tessera_linear::{Epi, match_cuda_site};
 use tessera_lower::{Arg, Compute, Draft, Kernel, Launch, Load, Needs, Shape, Step, T, Tree};
-pub use tune::{DtrTune, pre_sk_splits};
+pub use tune::{DtrTune, plan_target, pre_sk_splits};
 
 const TRELLIS: &str = include_str!("mma.cu");
 const PREFILL: &str = include_str!("prefill.cu");
@@ -46,7 +46,7 @@ tessera_device::device_module!(pub(crate) prefill_source, pub(crate) prefill_sou
 pub(crate) const TARGET_GROUPS: usize = 288;
 
 pub fn dtr_ks(m: usize, n: usize, k: usize, tree: &Tree, rule: &str) -> usize {
-    let tune = DtrTune::of(&tree.knobs, rule);
+    let tune = DtrTune::at(&tree.knobs, plan_target(tree, m), rule);
     let ibs = k / BLOCK;
     if let Some(want) = tune.splits() {
         let cap = ibs.clamp(1, 16);
@@ -76,7 +76,7 @@ pub fn dtr_ks(m: usize, n: usize, k: usize, tree: &Tree, rule: &str) -> usize {
 }
 
 pub(crate) fn dtr_pre_tile(tree: &Tree, rule: &str, m: usize, n: usize) -> usize {
-    let tune = DtrTune::of(&tree.knobs, rule);
+    let tune = DtrTune::at(&tree.knobs, plan_target(tree, m), rule);
     let tile32_max = tune.prefill_tile32_max_rows();
     let wide_rows = tune.prefill_wide_rows();
     let wide_cols = tune.prefill_wide_cols();
@@ -101,8 +101,9 @@ pub(crate) fn cuda_pre_ks(
     k: usize,
     tile: usize,
 ) -> usize {
-    let pre = PreSkTune::of(&tree.knobs);
-    let dtr = DtrTune::of(&tree.knobs, rule);
+    let target = plan_target(tree, m);
+    let pre = PreSkTune::at(&tree.knobs, target);
+    let dtr = DtrTune::at(&tree.knobs, target, rule);
     let ibs = k / BLOCK;
     if let Some(want) = pre.splits().or_else(|| dtr.splits()) {
         let cap = want.min((ibs / 2).max(1));
@@ -127,7 +128,7 @@ pub(crate) fn cuda_pre_ks(
 }
 
 pub fn dtr_tile(tree: &Tree, rule: &str, m: usize) -> usize {
-    let tune = DtrTune::of(&tree.knobs, rule);
+    let tune = DtrTune::at(&tree.knobs, plan_target(tree, m), rule);
     if m <= tune.tile8_max_rows() {
         8
     } else if m <= tune.tile16_max_rows() {
@@ -177,7 +178,7 @@ fn trellis_drafts(tree: &Tree, at: T, d: &Dense, epi: Epi) -> Option<Result<Vec<
     } else {
         "trellis_mma"
     };
-    let tune = DtrTune::of(&tree.knobs, rule);
+    let tune = DtrTune::at(&tree.knobs, plan_target(tree, m), rule);
     if m >= tune.prefill_min_rows() {
         let mm = find_matmul(tree, at, None, 12).unwrap_or(at);
         let cfg = prep_fuse::PrepCfg {

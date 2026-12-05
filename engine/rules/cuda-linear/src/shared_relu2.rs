@@ -1,15 +1,14 @@
 //! Fused CUDA shared-expert ReLU^2 K4 trellis kernels and rule.
 
 use tessera_cuda_rocm_trellis::{
-    DtrTune, TrellisPrep, dense_pick, dtr_ks, dtr_needs, dtr_tile, find_matmul, pre_sk_splits,
-    resolve_tile,
+    DtrTune, TrellisPrep, dense_pick, dtr_ks, dtr_needs, dtr_tile, find_matmul, plan_target,
+    pre_sk_splits, resolve_tile,
 };
 use tessera_device::{cuda_rule, io_defs};
 use tessera_graph::{Act, Order, Stage};
 use tessera_linear::Dense;
 use tessera_linear::io::{BLOCK, RocmSource, THREADS, weight_x_accepts, x_accepts};
 use tessera_lower::form::Load as Stored;
-use tessera_lower::module::Target;
 use tessera_lower::{
     Arg, Compute, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term, Tree,
 };
@@ -266,7 +265,8 @@ fn pre_blk(tune: DtrTune<'_>, tile: usize) -> Option<u32> {
 }
 
 fn sr2_ks(m: usize, n: usize, k: usize, tree: &Tree, wave_ctas: usize) -> usize {
-    let (tune, ibs) = (DtrTune::of(&tree.knobs, RULE), k / BLOCK);
+    let tune = DtrTune::at(&tree.knobs, plan_target(tree, m), RULE);
+    let ibs = k / BLOCK;
     let gb10 = tree.chip.starts_with("sm_121") && tune.splits().is_none();
     if gb10 && m <= tune.tile8_max_rows() && ibs > 1 {
         return (wave_ctas / (n / BLOCK)).clamp(1, tune.split_cap_mid().min(ibs));
@@ -274,13 +274,9 @@ fn sr2_ks(m: usize, n: usize, k: usize, tree: &Tree, wave_ctas: usize) -> usize 
     dtr_ks(m, n, k, tree, RULE)
 }
 
-fn plan_decode(
-    tree: &Tree,
-    up: &Dense,
-    down: Option<&Dense>,
-    rf: u8,
-) -> Result<Vec<Draft>, String> {
-    let tune = DtrTune::of(&tree.knobs, RULE);
+fn plan_decode(tree: &Tree, up: &Dense, dn: Option<&Dense>, rf: u8) -> Result<Vec<Draft>, String> {
+    let tgt = plan_target(tree, up.m);
+    let tune = DtrTune::at(&tree.knobs, tgt, RULE);
     let [su_u, sv_u] = up.turn.ok_or("shared_up missing rotation")?;
     let tile = match tune.tile_rows() {
         Some(v @ (8 | 16 | 32)) => v,
@@ -288,16 +284,12 @@ fn plan_decode(
         None => dtr_tile(tree, RULE, up.m),
     };
     let blk = tune.min_blocks().map(|v| v as u32);
-    let tgt = Target {
-        rows: up.m as u64,
-        chip: &tree.chip,
-    };
     let evict = SharedRelu2Tune::at(&tree.knobs, tgt)
         .evict()
         .map(|v| v as u32);
     let cfg = (sr2_ks(up.m, up.n, up.k, tree, 240), tile, blk);
     let uf = rf | if up.x_bf16 { F_X } else { 0 };
-    let Some(dn) = down else {
+    let Some(dn) = dn else {
         let r = [up.x, up.w, su_u, sv_u].map(Read::Node);
         return Ok(vec![sr2_draft(
             up,
@@ -321,9 +313,10 @@ fn plan_decode(
 }
 
 fn sr2_pre_ks(d: &Dense, tile: usize, blk: Option<u32>, is_down: bool, tree: &Tree) -> usize {
+    let target = plan_target(tree, d.m);
     let (ibs, base) = (d.k / BLOCK, (d.n / BLOCK) * d.m.div_ceil(tile));
-    let pinned = pre_sk_splits(&tree.knobs).is_some()
-        || DtrTune::of(&tree.knobs, RULE).splits().is_some()
+    let pinned = pre_sk_splits(&tree.knobs, target).is_some()
+        || DtrTune::at(&tree.knobs, target, RULE).splits().is_some()
         || blk.is_some();
     if pinned || !tree.chip.starts_with("sm_121") || ibs < 8 || base == 0 {
         return 1;
@@ -337,13 +330,8 @@ fn sr2_pre_ks(d: &Dense, tile: usize, blk: Option<u32>, is_down: bool, tree: &Tr
     1
 }
 
-fn plan_prefill(
-    tree: &Tree,
-    up: &Dense,
-    down: Option<&Dense>,
-    rf: u8,
-) -> Result<Vec<Draft>, String> {
-    let tune = DtrTune::of(&tree.knobs, RULE);
+fn plan_prefill(tree: &Tree, up: &Dense, dn: Option<&Dense>, rf: u8) -> Result<Vec<Draft>, String> {
+    let tune = DtrTune::at(&tree.knobs, plan_target(tree, up.m), RULE);
     let [su_u, sv_u] = up.turn.ok_or("shared_up missing rotation")?;
     let (min_blocks, rocm) = (tune.prep_min_blocks().map(|v| v as u32), RocmSource(None));
     let prep = TrellisPrep {
@@ -357,7 +345,7 @@ fn plan_prefill(
     };
     let pr = [Read::Node(up.x), Read::Node(su_u)];
     let mut out = vec![Draft::new(prep, pr, pre_len(up.m, up.k))];
-    let dn_turn = down
+    let dn_turn = dn
         .map(|d| d.turn.ok_or("shared_down missing rotation"))
         .transpose()?;
     let tile = resolve_tile(tree, RULE, up.m, up.n, false)?;
@@ -370,7 +358,7 @@ fn plan_prefill(
     let ublk = pre_blk(tune, tile);
     let cfg = (sr2_pre_ks(up, tile, ublk, false, tree), tile, ublk);
     out.push(sr2_draft(up, kind, cfg, rf, None, reads, len));
-    if let (Some(dn), Some([_, sv_d])) = (down, dn_turn) {
+    if let (Some(dn), Some([_, sv_d])) = (dn, dn_turn) {
         let dt = resolve_tile(tree, RULE, dn.m, dn.n, false)?;
         let df = if dn.y_bf16 { F_Y } else { 0 };
         let dr = [Read::Draft(1), Read::Node(dn.w), Read::Node(sv_d)];
@@ -387,9 +375,10 @@ fn dispatch(
     dn: Option<&Dense>,
     rf: u8,
 ) -> Option<Result<Vec<Draft>, String>> {
-    let tune = DtrTune::of(&tree.knobs, RULE);
+    let target = plan_target(tree, up.m);
+    let tune = DtrTune::at(&tree.knobs, target, RULE);
     if up.m >= tune.prefill_min_rows() {
-        let split = pre_sk_splits(&tree.knobs).is_some_and(|s| s > 1)
+        let split = pre_sk_splits(&tree.knobs, target).is_some_and(|s| s > 1)
             || tune.splits().is_some_and(|s| s > 1);
         if split || !sm120(&tree.chip) {
             return None;

@@ -502,7 +502,7 @@ pub fn resolve_tile(
     if rocm {
         return Ok(rocm_pre_tile(m, n));
     }
-    match crate::tune::DtrTune::of(&tree.knobs, rule).prefill_tile() {
+    match crate::tune::DtrTune::at(&tree.knobs, crate::plan_target(tree, m), rule).prefill_tile() {
         Some(32) => Ok(32),
         Some(64) => Ok(64),
         Some(128) => Ok(128),
@@ -515,7 +515,7 @@ fn resolve_blk(tree: &Tree, rule: &str, tile: usize, d: &Dense, rocm: bool) -> O
     if rocm {
         return None;
     }
-    let tune = crate::tune::DtrTune::of(&tree.knobs, rule);
+    let tune = crate::tune::DtrTune::at(&tree.knobs, crate::plan_target(tree, d.m), rule);
     match (tile, d.bits, d.book, d.turned()) {
         (128, 4, 0, true) => tune.t16_min_blocks().or_else(|| tune.min_blocks()),
         (64, 4, 0, true) => tune.t8_min_blocks().or_else(|| tune.min_blocks()),

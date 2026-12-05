@@ -661,13 +661,12 @@ pub(crate) fn coded_compute(tree: &Tree, at: T, skip: Option<T>) -> Option<Compu
     find_matmul(tree, at, skip, 12).map(|mm| tree.compute_at(mm))
 }
 
-pub(crate) fn prefill_min_rows(tree: &Tree, count: usize) -> usize {
-    let tune = PickedTune::of(&tree.knobs);
+pub(crate) fn prefill_min_rows(tree: &Tree, rows: usize, count: usize) -> usize {
+    let tune = PickedTune::at(&tree.knobs, crate::plan_target(tree, rows));
     tune.pre_min_rows(|| count.saturating_mul(tune.pre_min_rows_per_expert()))
 }
 
-pub(crate) fn prefill_bm(tree: &Tree, rows: usize, count: usize, mx8: bool) -> usize {
-    let tune = PickedTune::of(&tree.knobs);
+pub(crate) fn prefill_bm_with(tune: PickedTune<'_>, rows: usize, count: usize, mx8: bool) -> usize {
     let per = tune.pre_bm_rows_per_expert();
     match tune.pre_bm() {
         Some(v) if v >= 128 => 128,
@@ -677,8 +676,13 @@ pub(crate) fn prefill_bm(tree: &Tree, rows: usize, count: usize, mx8: bool) -> u
     }
 }
 
+pub(crate) fn prefill_bm(tree: &Tree, rows: usize, count: usize, mx8: bool) -> usize {
+    let tune = PickedTune::at(&tree.knobs, crate::plan_target(tree, rows));
+    prefill_bm_with(tune, rows, count, mx8)
+}
+
 pub(crate) fn group_bm(tree: &Tree, rows: usize, count: usize) -> usize {
-    let tune = PickedTune::of(&tree.knobs);
+    let tune = PickedTune::at(&tree.knobs, crate::plan_target(tree, rows));
     if rows >= count.saturating_mul(tune.group_bm32_per_expert()) {
         32
     } else if rows >= count.saturating_mul(tune.group_bm16_per_expert()) {
@@ -705,18 +709,20 @@ fn try_fuse_moe_prefill(tree: &Tree, down_at: T, mix: Option<&MixSite>) -> Optio
         ubook,
         compute,
     } = walk_chain(tree, down_at)?;
-    if down.rows < prefill_min_rows(tree, down.count) || gate.rows <= gate.repeat {
+    let fallback_rows = mix.map_or(down.rows, |mx| mx.rows);
+    let tune = PickedTune::at(&tree.knobs, crate::plan_target(tree, fallback_rows));
+    let pre_min = tune.pre_min_rows(|| down.count.saturating_mul(tune.pre_min_rows_per_expert()));
+    if down.rows < pre_min || gate.rows <= gate.repeat {
         return None;
     }
     let k2 = !mx8_codes(&[(gk2, gbook), (uk2, ubook), (dk2, dbook)]);
-    let tune = PickedTune::of(&tree.knobs);
     // Exact fuses only chains with the grouped path's rounding.
     let declined = k2 || mix.is_some() || down.x_bf16 || down.rows < tune.group_min_rows();
     if compute == Compute::Exact && declined {
         return None;
     }
     let mx8 = compute == Compute::Bf16 && !k2;
-    let bm = prefill_bm(tree, down.rows, down.count, mx8);
+    let bm = prefill_bm_with(tune, down.rows, down.count, mx8);
     let prep_blk = tune.prep_min_blocks().map(|v| v as u32);
     let pre_blk = tune.pre_min_blocks().map(|v| v as u32);
 
@@ -854,7 +860,7 @@ fn propose_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
     let (site, reads) = Coded::find_capped(tree, at, BLOCK)?;
     let (bits, book) = parse_trellis(&site)?;
-    let pre_min = prefill_min_rows(tree, site.count);
+    let pre_min = prefill_min_rows(tree, site.rows, site.count);
     if site.rows <= site.repeat || site.rows < pre_min {
         return None;
     }
@@ -864,7 +870,7 @@ fn propose_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
     let mx8 = !is_k2_form(bits, book);
     let bm = prefill_bm(tree, site.rows, site.count, mx8);
-    let tune = PickedTune::of(&tree.knobs);
+    let tune = PickedTune::at(&tree.knobs, crate::plan_target(tree, site.rows));
     let prep = PickedPrep {
         rows: site.rows,
         k: site.k,
@@ -906,10 +912,11 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             return None;
         }
     }
-    let min_rows = PickedTune::of(&tree.knobs).group_min_rows();
+    let target = crate::plan_target(tree, site.rows);
+    let min_rows = PickedTune::at(&tree.knobs, target).group_min_rows();
     let grouped = site.rows > site.repeat && site.rows >= min_rows;
     let bm = grouped.then(|| group_bm(tree, site.rows, site.count));
-    let dk = DecodeKnobs::read(&tree.knobs);
+    let dk = DecodeKnobs::read(&tree.knobs, target);
     if let Some(bm) = bm {
         let kernel = PickedTrellis {
             site,
@@ -933,7 +940,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         dk,
     };
     let base = Draft::new(unsplit, reads.clone(), site.rows * site.n);
-    if let Some(split_drafts) = propose_split(&tree.knobs, site, bits, book, dk, &reads, base) {
+    if let Some(split_drafts) = propose_split(tree, site, bits, book, dk, &reads, base) {
         return Some(split_drafts);
     }
     Some(vec![Draft::new(unsplit, reads, site.rows * site.n)])

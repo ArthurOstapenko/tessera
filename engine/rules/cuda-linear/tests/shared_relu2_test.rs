@@ -645,6 +645,37 @@ fn sr2_evict_knob() {
             .load_key()
     };
     assert_ne!(key(&base), key(&ov));
+    let dyn_g = r2_graph(2048, 2048, true);
+    let mut fix_g = dyn_g.clone();
+    fix_g.dims.retain(|d| d.name != Rows);
+    fix_g.entries[0].inputs[0].ty.shape.0[0] = 32.into();
+    for n in &mut fix_g.nodes {
+        if n.ty.shape.0[0] == Rows.into() {
+            n.ty.shape.0[0] = 32.into();
+        }
+    }
+    let (t4, t8) = (("dtr_sr2_pre_mul1_t4rs", 11), ("dtr_sr2_pre_mul1_t8r", 8));
+    for (gr, dims) in [(&fix_g, &[][..]), (&dyn_g, &[(Rows, 32)][..])] {
+        for (sfx, want) in [
+            ("!", t4),
+            ("", t8),
+            (",rows=32..32,chip=sm_121a", t8),
+            (",rows=16..16,chip=sm_121a", t4),
+            (",rows=32..32,chip=sm_120a", t4),
+        ] {
+            let mut d = base.clone();
+            if sfx != "!" {
+                for k in ["trellis_turned:prefill_tile=64", "trellis_pre_sk:splits=1"] {
+                    d.knobs.parse(&format!("{k}{sfx}")).unwrap();
+                }
+            }
+            let st = &lower(gr, 0, dims, &d).unwrap().steps[1];
+            let ok = matches!(st.kernel.source(), Source::Fixed { entry, .. } if entry == want.0);
+            assert!(
+                ok && st.rule == "trellis_shared_relu2" && st.launches()[0].args.len() == want.1
+            );
+        }
+    }
 }
 
 #[test]

@@ -680,3 +680,46 @@ fn pf_cuda_odd_tails() {
         assert_parity(tag, &got, &want, 0.998);
     }
 }
+
+#[test]
+fn pf_scoped_knobs() {
+    let spec = MoeSpec {
+        experts: 8,
+        top_k: 4,
+        hidden: 256,
+        ffn: 256,
+        ..MoeSpec::default()
+    };
+    let g = moe_graph(spec, None);
+    let (_, base) = synth_device("trellis_k3_pmcgx", false, Compute::Bf16);
+    // Plan Rows=64 drives scoping (not total_rows=256).
+    for (knob, hit) in [
+        (
+            "picked_trellis_moe_prefill:fc1_min_blocks=3,rows=64..64,chip=sm_120",
+            true,
+        ),
+        (
+            "picked_trellis_moe_prefill:fc1_min_blocks=3,rows=256..256,chip=sm_120",
+            false,
+        ),
+        (
+            "picked_trellis_moe_prefill:fc1_min_blocks=3,rows=64..64,chip=sm_121",
+            false,
+        ),
+    ] {
+        let mut dev = base.clone();
+        dev.knobs.parse(knob).unwrap();
+        let plan = lower(&g, 0, &[(Rows, 64)], &dev).unwrap();
+        let fc1 = plan
+            .steps
+            .iter()
+            .find(|s| s.kernel.name() == "picked_trellis_pf_fc1")
+            .unwrap();
+        let Source::Fixed { text, .. } = fc1.kernel.source() else {
+            panic!("expected fixed source");
+        };
+        let cuda = text.0.iter().find(|s| s.contains("TESSERA_CUDA")).unwrap();
+        let pre = cuda.split("#line 1 ").next().unwrap_or("");
+        assert_eq!(pre.contains("#define PF_FC1_BLK 3\n"), hit, "{knob}");
+    }
+}
