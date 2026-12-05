@@ -13,10 +13,12 @@ pub mod repack;
 mod repack_test;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
+mod twin;
 
 pub use arch::architectures;
 pub use repack::{apply_overlays, repack_head, repack_weights};
 pub use tessera_overlay::{Apply, LoraSpec, OverlayConfig};
+pub use twin::screen_head;
 
 use names::Rule;
 use serde::Deserialize;
@@ -931,6 +933,9 @@ fn dressed(
     audio: Option<DecoderAudio>,
     overrides: &Overrides,
 ) -> Result<Bundle, Box<dyn Error + Send + Sync>> {
+    if graph.weights.iter().any(|w| w.is_twin()) {
+        return Err("the graph declares a head twin, reserved for --head-screen".into());
+    }
     let tokenizer = Hf::open_dir(dir)?;
     let tok_cfg = overrides.merged("tokenizer_config.json", &dir.join("tokenizer_config.json"))?;
     let chat = ChatConfig {

@@ -16,7 +16,7 @@ use tessera_engine::{Engine, Pins, PleStore, Recipe, Row, Steps};
 type Failure = Box<dyn std::error::Error + Send + Sync>;
 
 const USAGE: &str = "usage: tessera-eval --model <path> [--recipe <json>] [--require-favored] [--explain-lowering] [--require-fast-path] [--allow-weight-streaming] [--m <list>] [--new <n>] \
-[--prompt <text>] [--reference <dir>] [--context <rows>] [--slices <json>] [--head-dtype <form>] \
+[--prompt <text>] [--reference <dir>] [--context <rows>] [--slices <json>] [--head-dtype <form>] [--head-screen <form>] \
 [--embed <texts.json> [--vectors <file>]] [--embed-bench <list>] [--warmup <n>] [--iters <n>] [--dimensions <n>] [--forward <texts.json>]";
 
 /// A checkpoint's slices, as a manifest for the model tests.
@@ -70,6 +70,8 @@ struct Args {
     allow_weight_streaming: bool,
     /// Repacks the untied head projection into this form.
     head_dtype: Option<String>,
+    /// The form of a head twin for screened picks.
+    head_screen: Option<String>,
 }
 
 fn args() -> Option<Args> {
@@ -95,6 +97,7 @@ fn args() -> Option<Args> {
         require_fast_path: false,
         allow_weight_streaming: false,
         head_dtype: None,
+        head_screen: None,
     };
     let mut given = std::env::args().skip(1);
     while let Some(flag) = given.next() {
@@ -145,6 +148,7 @@ fn args() -> Option<Args> {
                 }
                 args.head_dtype = Some(form.name().into());
             }
+            "--head-screen" => args.head_screen = Some(value),
             _ => return None,
         }
     }
@@ -256,8 +260,25 @@ fn evaluate(args: &Args) -> Result<Report, Failure> {
     if let Some(form) = args.head_dtype.as_deref() {
         loaded = tessera_bundle::repack_head(loaded, form, 1)?;
     }
+    if let Some(form) = args.head_screen.as_deref() {
+        let cuda = tessera_frontend_settings::read().gpu() == Some(tessera_engine::Backend::Cuda);
+        let reads = tessera_frontend_settings::current_reads();
+        loaded = tessera_bundle::screen_head(loaded, form, 1, cuda, reads)?;
+    }
+    let named = loaded
+        .pins
+        .as_ref()
+        .map(|p| p.named.clone())
+        .unwrap_or_default();
     let mut recipe = match &args.recipe {
-        Some(path) => Recipe::load(path)?,
+        // A recipe keeps the twin's form.
+        Some(path) => named
+            .iter()
+            .filter(|(pat, _)| pat.rsplit('.').next() == Some(tessera_engine::TWIN))
+            .fold(Recipe::load(path)?, |mut r, (pat, form)| {
+                r.pins = r.pins.pin(pat, *form);
+                r
+            }),
         None => Recipe {
             pins: loaded
                 .pins
@@ -265,6 +286,11 @@ fn evaluate(args: &Args) -> Result<Report, Failure> {
             ..Recipe::default()
         },
     };
+    // The screen reads a bf16 head.
+    let head = [tessera_engine::PathSeg::Field("head".into())];
+    if args.head_screen.is_some() && recipe.pins.form(&head).name() != "bf16" {
+        return Err("--head-screen needs a recipe that keeps the head bf16".into());
+    }
     if args.require_favored {
         recipe.require_favored = true;
     }

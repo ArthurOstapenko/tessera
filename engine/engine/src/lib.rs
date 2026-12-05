@@ -85,7 +85,7 @@ macro_rules! metric {
 }
 pub use tessera_graph::{
     Bf16, DType, DimExpr, DimName, E4M3, F16, Graph, GraphOverlay, MoeShard, Op, PathSeg, Shape,
-    apply_overlays, layers,
+    TWIN, apply_overlays, layers,
 };
 pub use tessera_interp::{Tensor, bind, fold};
 pub use tessera_kv as kv;

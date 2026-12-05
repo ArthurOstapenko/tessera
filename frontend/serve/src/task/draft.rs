@@ -85,6 +85,7 @@ pub(super) fn open_target(
 ) -> Result<(Engine, Bundle, Recipe), String> {
     let target = repack_target(load, target)?;
     let recipe = target_recipe(load.options, settings, &target);
+    load.screen_kept(&recipe)?;
     let parts = (&target.graph, &target.weights, target.ple.as_ref());
     let engine = open_engine(load.options, links, parts, &recipe, settings)?;
     Ok((engine, target, recipe))

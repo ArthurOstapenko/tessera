@@ -226,6 +226,10 @@ fn repack_matching(
     ranks: usize,
     pick: impl Fn(usize, &[PathSeg]) -> Option<Repack>,
 ) -> Result<crate::Bundle, Failure> {
+    // A twin keeps the head bytes from before repacks.
+    if bundle.graph.weights.iter().any(|w| w.is_twin()) {
+        return Err("repacks after --head-screen".into());
+    }
     let ranks = ranks.max(1);
     let mut pins = bundle
         .pins
@@ -513,6 +517,10 @@ pub fn apply_overlays(
 ) -> Result<Bundle, Failure> {
     if specs.is_empty() {
         return Ok(bundle);
+    }
+    // A twin keeps the head bytes from before overlays.
+    if bundle.graph.weights.iter().any(|w| w.is_twin()) {
+        return Err("overlays after --head-screen".into());
     }
     let orig_count = bundle.graph.weights.len();
     let pins = bundle.pins.unwrap_or_else(|| Pins::all(BF16_FORM));

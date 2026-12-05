@@ -121,6 +121,13 @@ pub fn apply_overlays(g: &Graph, overlays: &[GraphOverlay]) -> Result<Graph, Ver
         return Ok(g.clone());
     }
     let top = |error| VerifyError { node: None, error };
+    // A twin holds the head as packed before any overlay.
+    need(
+        !g.weights.iter().any(Weight::is_twin),
+        ErrorKind::Value,
+        || "overlays after --head-screen".into(),
+    )
+    .map_err(top)?;
     let mut out = Graph {
         version: g.version,
         dims: g.dims.clone(),

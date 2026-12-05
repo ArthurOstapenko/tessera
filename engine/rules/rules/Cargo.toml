@@ -19,6 +19,7 @@ tessera-cuda-linear = { workspace = true }
 tessera-rocm-kernels = { workspace = true }
 tessera-cuda-rocm-attention = { workspace = true }
 tessera-cuda-rocm-trellis = { workspace = true }
+tessera-cuda-screen = { workspace = true }
 tessera-device-linear = { workspace = true }
 tessera-intel-linear = { workspace = true }
 tessera-kernels = { workspace = true }

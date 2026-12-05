@@ -35,6 +35,7 @@ super::entry!(Entry {
         Flag::switch("--tune"),
         Flag::text("--manifest", "<name>"),
         Flag::text("--weight-dtype", "<form>"),
+        Flag::text("--head-screen", "<form>"),
         VISION_PATH,
     ],
     open,
@@ -274,7 +275,7 @@ pub(crate) fn lowering(options: &Options, pins: Option<Pins>) -> Recipe {
         recipe.pins.spots.extend(over.spots);
     } else {
         for (pat, form) in base.named {
-            if pat.contains("overlay") {
+            if pat.contains("overlay") || pat.rsplit('.').next() == Some(tessera_engine::TWIN) {
                 recipe.pins = recipe.pins.pin(&pat, form);
             }
         }
@@ -766,7 +767,8 @@ pub(super) fn repack_target(
     let wd = load.given("--weight-dtype");
     let hd = load.options.head_dtype.as_deref();
     if wd.is_none() && hd.is_none() {
-        return tessera_bundle::apply_overlays(bundle, &cfg.overlays).map_err(|e| e.to_string());
+        let bundle = tessera_bundle::apply_overlays(bundle, &cfg.overlays);
+        return load.screened(bundle.map_err(|e| e.to_string())?);
     }
     let (pre, post): (Vec<_>, Vec<_>) = cfg
         .overlays
@@ -775,7 +777,8 @@ pub(super) fn repack_target(
     let bundle = tessera_bundle::apply_overlays(bundle, &pre).map_err(|e| e.to_string())?;
     let bundle = tessera_bundle::repack_weights(bundle, wd, hd, load.options.ranks.count())
         .map_err(|e| e.to_string())?;
-    tessera_bundle::apply_overlays(bundle, &post).map_err(|e| e.to_string())
+    let bundle = tessera_bundle::apply_overlays(bundle, &post).map_err(|e| e.to_string())?;
+    load.screened(bundle)
 }
 
 /// Model config overrides with any `--vision-path` or `TESSERA_VISION_PATH`.
@@ -854,6 +857,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let loaded = repack_target(load, loaded)?;
     let scores = loaded.graph.entries.len() > 1;
     let mut recipe = lowering(o, loaded.pins);
+    load.screen_kept(&recipe)?;
     if wants_paged(o, &settings) && recipe.kept.page().is_none() {
         recipe.kept = Engine::paged_layout();
     }

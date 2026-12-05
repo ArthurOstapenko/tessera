@@ -98,6 +98,16 @@ pub struct Weight {
     pub ty: TensorType,
 }
 
+/// The last path field of a head's screen twin.
+pub const TWIN: &str = "@screen";
+
+impl Weight {
+    /// Whether this weight is a head's screen twin.
+    pub fn is_twin(&self) -> bool {
+        matches!(self.path.last(), Some(PathSeg::Field(f)) if f == TWIN)
+    }
+}
+
 /// One step of a weight's path in the description.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum PathSeg {

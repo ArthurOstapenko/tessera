@@ -288,6 +288,20 @@ fn needed(g: &Graph, outputs: &[usize]) -> Vec<bool> {
     needed
 }
 
+/// Unread screen twin nodes. Rules pair each with its head.
+fn unread(g: &Graph) -> Vec<usize> {
+    let mut read = vec![false; g.nodes.len()];
+    for n in &g.nodes {
+        for a in &n.args {
+            read[a.0 as usize] = true;
+        }
+    }
+    let twin = |op: &Op| matches!(op, Op::Weight(w) if g.weights[*w as usize].is_twin());
+    (0..g.nodes.len())
+        .filter(|&i| !read[i] && twin(&g.nodes[i].op))
+        .collect()
+}
+
 /// Whether `ids` is a causal `top_k` covering every key.
 fn all_causal(tree: &Tree, args: &[T]) -> bool {
     let [_, k, _, _, positions, ids] = *args else {
@@ -406,6 +420,8 @@ impl<'a> Tree<'a> {
             let full = needed(g, &all);
             roots.extend((0..g.nodes.len()).filter(|&i| full[i] && g.nodes[i].op.keeps()));
         }
+        let unread = unread(g);
+        roots.extend(&unread);
         let needed = needed(g, &roots);
         let roles = output_roles(g, entry);
         let in_moe = moe_nodes(g);
@@ -468,7 +484,9 @@ impl<'a> Tree<'a> {
         let base_pins = pins;
         let labels = (!pins.spots.is_empty()).then(|| crate::recipe::labels(g));
         let mut spotted: HashMap<&str, Pins> = HashMap::new();
-        for i in (0..g.nodes.len()).filter(|i| needed[*i]) {
+        // Unread weights lead, so a later node may read each.
+        let rest = (0..g.nodes.len()).filter(|i| needed[*i] && !unread.contains(i));
+        for i in unread.iter().copied().chain(rest) {
             let pins: &Pins = match &labels {
                 Some(l) => spotted
                     .entry(l[i].as_str())

@@ -4,9 +4,9 @@ use crate::start::Options;
 use crate::{Model, Slot};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
-use tessera_engine::Settings;
 use tessera_engine::progress::{Progress, Step, Unit};
 use tessera_engine::turns::{Seated, Turns};
+use tessera_engine::{Backend, Settings};
 use tessera_tasks::api::{GenerateImage, Info, SamplingDefaults, Tokens};
 
 pub(crate) mod draft;
@@ -182,6 +182,36 @@ impl<'a> Load<'a> {
             .get(flag)
             .and_then(|v| v.last())
             .map(String::as_str)
+    }
+
+    /// `bundle` with a head twin, when `--head-screen` names one.
+    pub fn screened(
+        &self,
+        bundle: tessera_bundle::Bundle,
+    ) -> Result<tessera_bundle::Bundle, String> {
+        match self.given("--head-screen") {
+            // The screen skips masked picks.
+            Some(_) if self.on("--guided") => Err("--head-screen skips --guided picks".into()),
+            Some(form) => {
+                let cuda = tessera_frontend_settings::read().gpu() == Some(Backend::Cuda);
+                let ranks = self.options.ranks.count();
+                let reads = tessera_frontend_settings::current_reads();
+                tessera_bundle::screen_head(bundle, form, ranks, cuda, reads)
+                    .map_err(|e| e.to_string())
+            }
+            None => Ok(bundle),
+        }
+    }
+
+    /// Fails when `recipe` leaves the screened head off bf16.
+    pub fn screen_kept(&self, recipe: &tessera_engine::Recipe) -> Result<(), String> {
+        let head = [tessera_engine::PathSeg::Field("head".into())];
+        match self.given("--head-screen") {
+            Some(_) if recipe.pins.form(&head).name() != "bf16" => {
+                Err("--head-screen needs a recipe that keeps the head bf16".into())
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Whether a switch is given.

@@ -146,6 +146,10 @@
           "takes": true
         },
         {
+          "flag": "--head-screen",
+          "takes": true
+        },
+        {
           "flag": "--vision-path",
           "takes": true
         },
@@ -425,6 +429,10 @@
         },
         {
           "flag": "--weight-dtype",
+          "takes": true
+        },
+        {
+          "flag": "--head-screen",
           "takes": true
         },
         {
@@ -774,6 +782,10 @@
           "takes": true
         },
         {
+          "flag": "--head-screen",
+          "takes": true
+        },
+        {
           "flag": "--vision-path",
           "takes": true
         },
@@ -1111,6 +1123,10 @@
         },
         {
           "flag": "--weight-dtype",
+          "takes": true
+        },
+        {
+          "flag": "--head-screen",
           "takes": true
         },
         {
