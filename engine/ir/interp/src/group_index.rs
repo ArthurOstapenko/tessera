@@ -52,16 +52,10 @@ fn pool_group(
 }
 
 /// Scores complete groups and emits candidate token indices.
-#[allow(clippy::too_many_arguments)]
 fn pick_groups(
-    q: &[f32],
-    hw: &[f32],
-    grp: &[f32],
+    [q, hw, grp]: [&[f32]; 3],
     gi: GroupIndex,
-    heads: usize,
-    dim: usize,
-    pos: usize,
-    max_groups: usize,
+    (heads, dim, pos, max_groups): (usize, usize, usize, usize),
     out: &mut [u32],
 ) {
     let ratio = gi.ratio as usize;
@@ -153,14 +147,13 @@ pub(crate) fn group_index(gi: GroupIndex, a: [&Tensor; 7]) -> Result<Tensor, Err
         for t in 0..ctx {
             let row = s * ctx + t;
             pick_groups(
-                &q[row * heads * dim..(row + 1) * heads * dim],
-                &hw[row * heads..(row + 1) * heads],
-                &grp,
+                [
+                    &q[row * heads * dim..(row + 1) * heads * dim],
+                    &hw[row * heads..(row + 1) * heads],
+                    &grp,
+                ],
                 gi,
-                heads,
-                dim,
-                pos[row],
-                groups,
+                (heads, dim, pos[row], groups),
                 &mut out[row * c_keep..(row + 1) * c_keep],
             );
         }
@@ -169,7 +162,6 @@ pub(crate) fn group_index(gi: GroupIndex, a: [&Tensor; 7]) -> Result<Tensor, Err
 }
 
 /// Ragged compressed group DSA indexer updating kept state and cache.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn group_index_rows(
     gi: GroupIndex,
     a: [&Tensor; 8],
@@ -227,14 +219,13 @@ pub(crate) fn group_index_rows(
         let s = slots[r];
         let grp = &grp_cache[s * grp_slot..s * grp_slot + max_groups * dim];
         pick_groups(
-            &q[r * heads * dim..(r + 1) * heads * dim],
-            &hw[r * heads..(r + 1) * heads],
-            grp,
+            [
+                &q[r * heads * dim..(r + 1) * heads * dim],
+                &hw[r * heads..(r + 1) * heads],
+                grp,
+            ],
             gi,
-            heads,
-            dim,
-            pos[r],
-            max_groups,
+            (heads, dim, pos[r], max_groups),
             &mut out[r * c_keep..(r + 1) * c_keep],
         );
     }

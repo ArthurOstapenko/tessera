@@ -191,19 +191,30 @@ struct RelayWork {
     scatter: bool,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn post_ring_rs(
-    engine: &mut Engine,
+struct RingHop {
     op: u64,
-    seq: u64,
-    piece: u64,
+    flag: u64,
     par: usize,
     slice: usize,
     lo: usize,
     len: usize,
     slot: usize,
+}
+
+fn post_ring_rs(
+    engine: &mut Engine,
+    hop: RingHop,
     (from, to): (usize, usize),
 ) -> Result<(), Error> {
+    let RingHop {
+        op,
+        flag,
+        par,
+        slice,
+        lo,
+        len,
+        slot,
+    } = hop;
     let rank = engine.rank;
     let (pair_ch, cross_ch) = if rank.is_multiple_of(2) {
         (to, from)
@@ -212,7 +223,6 @@ fn post_ring_rs(
     };
     let pair_peer = engine.wiring.channels[pair_ch].peer;
     let cross_peer = engine.wiring.channels[cross_ch].peer;
-    let flag = flag_val(seq, piece);
     if op == MODE_RS_RING_HOP1 {
         let opp = ((rank + 2) % engine.ranks) as usize;
         let opp_src = opp * slice + lo;
@@ -266,7 +276,16 @@ fn post_work(
     if matches!(op, MODE_RS_RING_HOP1 | MODE_RS_RING_HOP2)
         && let Some(relay) = engine.wiring.relay
     {
-        post_ring_rs(engine, op, seq, piece, par, slice, lo, len, slot, relay)?;
+        let hop = RingHop {
+            op,
+            flag,
+            par,
+            slice,
+            lo,
+            len,
+            slot,
+        };
+        post_ring_rs(engine, hop, relay)?;
         if poll {
             engine.poll()?;
         }
