@@ -10,6 +10,7 @@ use crate::{
     VisualPrompt, ends, launch_of,
 };
 use std::collections::VecDeque;
+use tessera_engine_hooks::{CoalesceCfg, CoalesceCuts, CoalesceLeader, pick_waiting};
 use tessera_engine_settings::progress::Progress;
 use tessera_graph::DimName::{Context, Segments};
 use tessera_graph::Role;
@@ -284,6 +285,8 @@ pub struct Batch<'a> {
     closed: bool,
     /// Saved prompt prefixes, when asked.
     marks: Option<marks::Marks>,
+    /// Coalesced prefix cut targets per slot, ascending.
+    coalesce_cuts: CoalesceCuts,
 }
 
 impl Engine {
@@ -416,6 +419,7 @@ impl<'a> Batch<'a> {
         if let Some(lanes) = &mut engine.lanes {
             lanes.reset();
         }
+        let cuts = CoalesceCuts::new(engine.slots, engine.knob_reader());
         let policy = Box::new(Hold::new(policy, engine.decode_steps()));
         let mut batch = Self {
             engine,
@@ -430,6 +434,7 @@ impl<'a> Batch<'a> {
             budget: None,
             closed: false,
             marks: None,
+            coalesce_cuts: cuts,
         };
         if shared {
             batch.init_kept();
@@ -544,58 +549,58 @@ impl<'a> Batch<'a> {
         }
     }
 
-    /// Slot, kept rows, limit and snapshot restore for next answer.
-    fn place(&mut self) -> Option<(ExactAdopt, usize)> {
-        let front_len = self.waiting.front()?.0.tokens.len();
-        if let Some(need) = self
-            .kept
-            .as_ref()
-            .and_then(|k| k.grow_needed_for_admit(front_len))
-        {
+    /// Picks the next waiting request, coalescing shared cold prefixes.
+    fn place_coalesced(&mut self) -> Option<(usize, ExactAdopt, usize)> {
+        let (exact, st) = (self.exact_reuse(), self.engine.stateful());
+        let on = !self.waiting.is_empty()
+            && self.engine.rank().is_none()
+            && (exact || (!st && self.reuse_exact));
+        for pregrow in [true, false] {
+            let mut ls = Vec::new();
+            for s in self.active.iter() {
+                if on && s.request.visual.is_none() && s.request.reads.is_empty() {
+                    let d = (s.prompt_len, s.fed, s.fed);
+                    let l = CoalesceLeader::of(s.slot, &s.request.tokens, d, Some(&s.snaps));
+                    ls.push(if s.pending() > 0 { l } else { l.fixed() });
+                }
+            }
+            let cfg = CoalesceCfg::batch(on, exact, st).with_pregrow(pregrow);
+            let q = (self.kept.as_mut(), &mut self.free, &self.waiting, 0);
+            let cuts = &mut self.coalesce_cuts;
+            let (r, need) = pick_waiting(q, &ls, cuts, cfg, !st || exact, |_, _| true);
+            if r.is_some() || need == 0 || !pregrow {
+                return r;
+            }
             let _ = self.grow_kv_pool(need);
         }
-        let exact = self.exact_reuse();
-        let request = &self.waiting.front()?.0;
-        // A read feeds its first read row at least.
-        let fed = request.reads.first().map(|r| r.row as usize);
-        let limit = if (self.engine.stateful() && !exact) || request.visual.is_some() {
-            0
-        } else {
-            fed.unwrap_or(request.tokens.len() - 1)
-        };
-        let adopt = match &mut self.kept {
-            Some(kept) if exact => kept.admit_exact_snap(&request.tokens, limit)?,
-            Some(kept) => kept
-                .admit(&request.tokens, limit)
-                .map(|(s, k)| ExactAdopt::plain(s, k))?,
-            None => ExactAdopt::plain(self.free.pop()?, 0),
-        };
-        Some((adopt, limit))
+        None
     }
 
     /// Restores adopted slot state and pages, then seeds PLE history.
     fn adopt(&mut self, ad: &ExactAdopt, tokens: &[u32]) -> Result<usize, Error> {
-        self.engine.clear_state_snaps(ad.slot, &ad.keep());
-        let (skip, restored) = self.load_mark(ad.slot, tokens, (ad.skip, ad.restored))?;
-        if let Some(id) = restored
-            && !self.engine.restore_state(ad.slot, ad.source_slot, id)?
-        {
-            return Err(Error::RowPlace);
+        let res = (|| {
+            self.engine.clear_state_snaps(ad.slot, &ad.keep());
+            let (skip, restored) = self.load_mark(ad.slot, tokens, (ad.skip, ad.restored))?;
+            if let Some(id) = restored
+                && !self.engine.restore_state(ad.slot, ad.source_slot, id)?
+            {
+                return Err(Error::RowPlace);
+            }
+            let skip = if self.engine.stateful() {
+                skip
+            } else {
+                self.engine
+                    .restore_kv(self.kept.as_mut(), ad.slot, tokens, skip, true)?
+            };
+            if skip > 0 {
+                self.engine.seed_ple(ad.slot, &tokens[..skip]);
+            }
+            Ok(skip)
+        })();
+        if res.is_err() {
+            self.release_slot(ad.slot, Vec::new(), Vec::new(), 0);
         }
-        let skip = self.restore_disk(ad.slot, tokens, skip)?;
-        if skip > 0 {
-            self.engine.seed_ple(ad.slot, &tokens[..skip]);
-        }
-        Ok(skip)
-    }
-
-    /// Restores extra prefix pages from the KV store past `skip`.
-    fn restore_disk(&mut self, slot: u32, tokens: &[u32], skip: usize) -> Result<usize, Error> {
-        if self.engine.stateful() {
-            return Ok(skip);
-        }
-        self.engine
-            .restore_kv(self.kept.as_mut(), slot, tokens, skip, true)
+        res
     }
 
     /// Resumes paused answers, then admits waiting ones.
@@ -633,6 +638,7 @@ impl<'a> Batch<'a> {
             seq.pending = tokens[skip..].iter().copied().collect();
             seq.fed = skip;
             seq.marks = self.plan_marks(&tokens, skip, &seq.request);
+            self.coalesce_cuts[ad.slot as usize].clear();
             self.engine
                 .set_slot_visual(ad.slot, seq.request.visual.clone());
             self.active.push(seq);
@@ -640,8 +646,9 @@ impl<'a> Batch<'a> {
         if self.closed {
             return Ok(());
         }
-        while let Some((ad, limit)) = self.place() {
-            let (request, sink) = self.waiting.pop_front().expect("a waiting answer");
+        while let Some((idx, ad, limit)) = self.place_coalesced() {
+            self.coalesce_cuts[ad.slot as usize].clear();
+            let (request, sink) = self.waiting.remove(idx).expect("a waiting answer");
             let skip = self.adopt(&ad, &request.tokens[..limit])?;
             let marks = self.plan_marks(&request.tokens, skip, &request);
             PROMPT.add(request.tokens.len() as u64);
@@ -907,6 +914,8 @@ impl<'a> Batch<'a> {
                 }
                 let n = rows.iter().filter(|r| r.slot == seq.slot).count();
                 seq.advance(n, Target::Ids(&[]), None);
+            }
+            for &(at, _) in &owners {
                 self.save_points(at, true)?;
             }
             return Ok(true);
@@ -959,32 +968,30 @@ impl<'a> Batch<'a> {
             (false, false, None) => Picked::Ids(self.engine.last(&rows)?),
         };
         self.launched(&owners);
-        // Each answer takes its rows and its last pick.
-        let mut i = 0;
-        while i < self.active.len() {
-            let slot = self.active[i].slot;
-            let n = rows.iter().filter(|r| r.slot == slot).count();
-            let mine = ends.iter().position(|e| rows[*e as usize].slot == slot);
-            match mine {
-                None => i += 1,
-                Some(k) => {
-                    let at_prefill = self.active[i].fed + n <= self.active[i].prompt_len;
-                    let lp = picked.take_lp(k);
-                    match self.active[i].advance(n, picked.target(k), lp) {
-                        Some(reason) => {
-                            (self.active[i].sink)(Event::Done(reason));
-                            // A boundary due on the last pick still saves.
-                            self.save_points(i, false)?;
-                            self.finish(i);
-                        }
-                        None => {
-                            self.save_points(i, at_prefill)?;
-                            i += 1;
-                        }
-                    }
-                }
+        // Advance every slot before optional checkpoint saves.
+        let (mut done, mut save) = (Vec::new(), Vec::new());
+        for (i, seq) in self.active.iter_mut().enumerate() {
+            let n = rows.iter().filter(|r| r.slot == seq.slot).count();
+            let Some(k) = ends.iter().position(|e| rows[*e as usize].slot == seq.slot) else {
+                continue;
+            };
+            let at_prefill = seq.fed + n <= seq.prompt_len;
+            let lp = picked.take_lp(k);
+            if let Some(reason) = seq.advance(n, picked.target(k), lp) {
+                (seq.sink)(Event::Done(reason));
+                done.push(i);
+            } else {
+                save.push((i, at_prefill));
             }
         }
-        Ok(true)
+        let mut err = None;
+        for (i, at_prefill) in save {
+            err = err.or_else(|| self.save_points(i, at_prefill).err());
+        }
+        for i in done.into_iter().rev() {
+            err = err.or_else(|| self.save_points(i, false).err());
+            self.finish(i);
+        }
+        err.map_or(Ok(true), Err)
     }
 }

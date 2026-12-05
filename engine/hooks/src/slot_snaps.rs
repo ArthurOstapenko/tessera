@@ -90,6 +90,11 @@ impl SlotSnaps {
         Ok(())
     }
 
+    /// Checkpoint tracker currently held by `slot`.
+    pub fn track(&self, slot: u32) -> &SnapTrack {
+        &self.0[slot as usize]
+    }
+
     /// When `on`, saves `slot` state at `end` of `n` rows.
     pub fn save(
         &mut self,
@@ -98,12 +103,43 @@ impl SlotSnaps {
         slot: u32,
         (end, n): (usize, usize),
     ) -> Result<(), Error> {
+        self.save_forced(on, target, slot, (end, n), false)
+    }
+
+    /// Saves `slot` state, treating forced coalesce cuts as best-effort.
+    pub fn save_cut(
+        &mut self,
+        on: bool,
+        target: &mut dyn Hooks,
+        slot: u32,
+        pos: (usize, usize),
+        cuts: &mut Vec<usize>,
+        has_waiting: bool,
+    ) -> Result<(), Error> {
+        let forced = crate::take_cut(cuts, pos.0) && has_waiting;
+        self.save_forced(on, target, slot, pos, forced)
+    }
+
+    /// Saves `slot` state, forcing a durable host landmark when `forced`.
+    pub fn save_forced(
+        &mut self,
+        on: bool,
+        target: &mut dyn Hooks,
+        slot: u32,
+        (end, n): (usize, usize),
+        forced: bool,
+    ) -> Result<(), Error> {
         let track = &mut self.0[slot as usize];
         if !on || end == 0 {
             return Ok(());
         }
-        let id = track.pick_id(end, n);
-        if target.copy_state(slot, id, true)? {
+        let id = track.pick_or_force(end, n, forced);
+        let saved = if forced {
+            target.copy_state(slot, id, true).unwrap_or(false)
+        } else {
+            target.copy_state(slot, id, true)?
+        };
+        if saved {
             track.record(end, id);
         }
         Ok(())

@@ -5,7 +5,7 @@ use tessera_kv::{
     EVICT_COLD, EVICT_PINNED, Move, Oldest, PageCopy, Pool, Prefixes, RunId, Spot, Stats, Tag,
 };
 
-const TAG: Tag = Tag(0);
+pub(crate) const TAG: Tag = Tag(0);
 
 tessera_engine_settings::declare_registry!(KV = "kv");
 tessera_engine_settings::declare_metric!(SIZE in KV = Gauge "vllm:kv_cache_size_tokens", "Rows in the kept-row pool.");
@@ -34,9 +34,9 @@ pub const EXACT_TAIL_SPLIT: usize = 64;
 pub const EXACT_SPLIT_MIN_PROMPT: usize = 512;
 
 /// Long prompt ends take this host ID or the next.
-const PROMPT_END: u32 = 4;
+pub(crate) const PROMPT_END: u32 = 4;
 /// Bucket landmarks take host IDs from here up.
-const FIRST_BUCKET: u32 = 6;
+pub(crate) const FIRST_BUCKET: u32 = 6;
 
 /// Result of adopting an exact-tail or checkpointed slot.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -64,7 +64,7 @@ impl ExactAdopt {
 /// Tracks per-slot recurrent snapshots without clobbering an adopted ID.
 #[derive(Clone, Debug, Default)]
 pub struct SnapTrack {
-    snaps: Vec<(usize, u32)>,
+    pub(crate) snaps: Vec<(usize, u32)>,
     pinned: Option<u32>,
     next_chunk: u32,
 }
@@ -110,7 +110,7 @@ impl SnapTrack {
         }
     }
 
-    fn landmark_bucket(pos: usize) -> usize {
+    pub(crate) fn landmark_bucket(pos: usize) -> usize {
         if pos < 4096 {
             0
         } else if pos < 16384 {
@@ -122,7 +122,7 @@ impl SnapTrack {
         }
     }
 
-    fn next_landmark(&self) -> u32 {
+    pub(crate) fn next_landmark(&self) -> u32 {
         let next = self
             .snaps
             .iter()
@@ -224,22 +224,22 @@ fn match_exact(
 /// Dense: each slot is one page of `context` rows.
 pub struct Kept {
     pub(crate) pool: Pool,
-    index: Prefixes,
-    context: usize,
+    pub(crate) index: Prefixes,
+    pub(crate) context: usize,
     /// Rows per page when paged, zero when dense.
-    page: usize,
+    pub(crate) page: usize,
     /// Each slot's live run.
     pub(crate) runs: Vec<Option<RunId>>,
     /// Retained exact-tail runs pinned to their physical slots.
     pub(crate) exact: Vec<Option<ExactSlot>>,
     /// Max tokens past a prompt boundary before sliding rings wrap.
-    ring_slack: usize,
+    pub(crate) ring_slack: usize,
     /// Paged: the free slots.
-    free: Vec<u32>,
+    pub(crate) free: Vec<u32>,
     /// Paged: the pages each slot's lane names.
-    laned: Option<Vec<usize>>,
+    pub(crate) laned: Option<Vec<usize>>,
     /// Paged: slots share fewer physical pages than full capacity.
-    shared: bool,
+    pub(crate) shared: bool,
     /// The last exact tail a miss evicted, if held.
     evicted: Option<(u32, Vec<u32>)>,
     holds_evicted: bool,
@@ -480,26 +480,36 @@ impl Kept {
                     });
                 }
             }
-            let entry = self.take_tail(src).expect("matched exact slot");
-            if let Ok(adopted) = self.pool.adopt(entry.run, skip, need) {
-                self.free.remove(idx);
-                self.runs[src as usize] = Some(adopted);
-                if let Some(laned) = &mut self.laned {
-                    laned[src as usize] = 0;
+            let run = self.exact[src as usize]
+                .as_ref()
+                .expect("matched exact slot")
+                .run;
+            match self.pool.adopt(run, skip, need) {
+                Ok(adopted) => {
+                    let entry = self.take_tail(src).expect("matched exact slot");
+                    self.free.remove(idx);
+                    self.runs[src as usize] = Some(adopted);
+                    if let Some(laned) = &mut self.laned {
+                        laned[src as usize] = 0;
+                    }
+                    self.count(skip);
+                    let snaps = entry
+                        .snaps
+                        .into_iter()
+                        .filter(|&(p, _)| p <= skip)
+                        .collect();
+                    return Some(ExactAdopt {
+                        slot: src,
+                        source_slot: src,
+                        skip,
+                        restored,
+                        snaps,
+                    });
                 }
-                self.count(skip);
-                let snaps = entry
-                    .snaps
-                    .into_iter()
-                    .filter(|&(p, _)| p <= skip)
-                    .collect();
-                return Some(ExactAdopt {
-                    slot: src,
-                    source_slot: src,
-                    skip,
-                    restored,
-                    snaps,
-                });
+                Err(tessera_kv::Error::NoRoom(_)) => return None,
+                Err(_) => {
+                    self.take_tail(src);
+                }
             }
         }
         let idx = self.pick_miss_slot();
@@ -521,7 +531,7 @@ impl Kept {
         })
     }
 
-    fn best_exact_dense(
+    pub(crate) fn best_exact_dense(
         &self,
         prompt: &[u32],
         limit: usize,
@@ -542,7 +552,7 @@ impl Kept {
         best
     }
 
-    fn best_exact_paged(
+    pub(crate) fn best_exact_paged(
         &self,
         prompt: &[u32],
         limit: usize,
@@ -582,7 +592,7 @@ impl Kept {
     }
 
     /// Drops `slot`'s exact tail, keeping its tokens for `take_evicted`.
-    fn evict(&mut self, slot: u32) {
+    pub(crate) fn evict(&mut self, slot: u32) {
         if let Some(old) = self.take_tail(slot) {
             let _ = self.pool.release(old.run);
             self.evicted = self.holds_evicted.then_some((slot, old.tail));
@@ -600,7 +610,7 @@ impl Kept {
     }
 
     /// Prefers an unused slot over a warm exact tail.
-    fn pick_miss_slot(&self) -> usize {
+    pub(crate) fn pick_miss_slot(&self) -> usize {
         for idx in (0..self.free.len()).rev() {
             if self.exact[self.free[idx] as usize].is_none() {
                 return idx;
@@ -664,7 +674,7 @@ impl Kept {
         Some((slot, skip))
     }
 
-    fn count(&mut self, skip: usize) {
+    pub(crate) fn count(&mut self, skip: usize) {
         match skip {
             0 => (self.misses += 1, MISSES.add(1)),
             _ => (self.hits += 1, HITS.add(1)),

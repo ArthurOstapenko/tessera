@@ -10,8 +10,8 @@ use std::collections::VecDeque;
 use tessera_engine_hooks::sample::{Sampler, Target, accept, commit_tokens};
 use tessera_engine_hooks::{
     EXACT_TAIL_SPLIT, Error, ExactAdopt, Hooks, Kept, Pick, Reason, Request, Row, Sink, SlotSnaps,
-    TapsBuf, TapsIn, TokenLogprob, VerifyOut, VerifyRows, VisualPrompt, release_snaps,
-    spec_len::LoadDepth, split_len,
+    TapsBuf, TapsIn, TokenLogprob, VerifyOut, VerifyRows, VisualPrompt, coalesce_len,
+    release_snaps, replay_mtp_admit, spec_len::LoadDepth, split_len,
 };
 use tessera_lower::Wants;
 
@@ -33,7 +33,7 @@ pub(crate) mod tuned;
 mod tuned_test;
 mod wire;
 use preempt::{PausedActive, PausedPrefill, ResumeState};
-pub use preempt::{notify_kept, queue_request};
+pub use tessera_engine_hooks::{notify_kept, queue_request};
 pub use wire::{RoundHost, drive_follow, drive_step};
 
 /// Boundary checkpoints and peak rows of a kept tail.
@@ -185,8 +185,8 @@ impl<'a> BatchCore<'a> {
         pick(kept, front)
     }
 
-    pub(crate) fn pop_admitted(&mut self, slot: u32, adopt: ExactAdopt) -> Admitted {
-        let (mut request, sink) = self.waiting.pop_front().expect("waiting request");
+    pub(crate) fn pop_admitted(&mut self, idx: usize, slot: u32, adopt: ExactAdopt) -> Admitted {
+        let (mut request, sink) = self.waiting.remove(idx).expect("waiting request");
         request.sampling = request.sampling.seeded();
         Admitted {
             slot,
@@ -442,6 +442,7 @@ pub struct BatchMtp<'a> {
     pub(crate) mode: mode::Lone,
     /// Recurrent state checkpoints per slot for exact reuse.
     pub(crate) snaps: SlotSnaps,
+    pub(crate) coalesce_cuts: tessera_engine_hooks::CoalesceCuts,
     pub(crate) load: Option<LoadDepth>,
 }
 
@@ -486,6 +487,7 @@ impl<'a> BatchMtp<'a> {
             reuse: false,
             mode: mode::Lone::default(),
             snaps: SlotSnaps::new(slots),
+            coalesce_cuts: tessera_engine_hooks::CoalesceCuts::new(slots, |_, _| None),
         })
     }
 
@@ -578,52 +580,7 @@ impl<'a> RoundHost<'a> for BatchMtp<'a> {
             .collect()
     }
     fn admit_local(&mut self) -> Vec<Admitted> {
-        if self.active.iter().any(|s| s.cancelled) || self.has_paused() {
-            return Vec::new();
-        }
-        let (mut out, can_reuse, paged) = (
-            Vec::new(),
-            self.can_reuse(),
-            self.core.target.lanes().is_some(),
-        );
-        let exact = self.exact();
-        while let Some((front_len, front_vis)) = self
-            .core
-            .waiting
-            .front()
-            .map(|(r, _)| (r.tokens.len(), r.visual.is_some()))
-        {
-            if let Some(need) = self
-                .core
-                .kept
-                .as_ref()
-                .and_then(|k| k.grow_needed_for_admit(front_len))
-            {
-                let _ = self.grow_kv_pool(need);
-            }
-            let busy = !self.active.is_empty() || !self.prefilling.is_empty() || !out.is_empty();
-            let extra = match (&mut self.core.kept, self.core.waiting.front()) {
-                (Some(k), Some((req, _))) => {
-                    let reuse_req = can_reuse && !front_vis;
-                    let limit = if reuse_req {
-                        front_len.saturating_sub(1)
-                    } else {
-                        0
-                    };
-                    k.admit_need(&req.tokens, limit, usize::from(reuse_req))
-                }
-                _ => front_len,
-            };
-            let Some((slot, adopt)) = self.core.admit_front((paged, busy, extra), |kept, req| {
-                let reuse = can_reuse && req.visual.is_none();
-                kept.admit_mtp(&req.tokens, reuse, exact)
-                    .map(|a| (a.slot, a))
-            }) else {
-                break;
-            };
-            out.push(self.core.pop_admitted(slot, adopt));
-        }
-        out
+        self.admit_coalesced()
     }
     fn retire_slots(&mut self, slots: &[u32]) {
         for s in retire_from(&mut self.active, slots, |s| s.slot) {
@@ -668,19 +625,38 @@ impl BatchMtp<'_> {
                 && !self.can_batch_dflash()
                 && self.mode.solo(self.flight(), admitted.len());
             let (can_reuse, exact) = (self.can_reuse(), self.exact());
-            for mut item in admitted {
-                let item_reuse = can_reuse && !self.core.target.has_slot_visual(item.slot);
-                if follower && let Some(kept) = &mut self.core.kept {
-                    let adopt = kept.admit_mtp(&item.request.tokens, item_reuse, exact);
-                    item.adopt = adopt.ok_or(Error::RowPlace)?;
-                    debug_assert_eq!(item.adopt.slot, item.slot);
-                }
-                let tokens = &item.request.tokens;
-                let skip =
-                    self.restore_store_mtp(item.slot, tokens, item.adopt.skip, item_reuse)?;
-                let adopt = std::mem::take(&mut item.adopt);
-                self.snaps
-                    .adopt(self.core.target, item.slot, adopt, &tokens[..skip])?;
+            let mut pending = admitted.into_iter();
+            while let Some(mut item) = pending.next() {
+                let reuse = can_reuse && !self.core.target.has_slot_visual(item.slot);
+                let mut owned = !follower;
+                let res = replay_mtp_admit(
+                    self.core.kept.as_mut(),
+                    self.core.target,
+                    (item.slot, &item.request.tokens, item.adopt.skip),
+                    (follower, reuse, exact),
+                )
+                .and_then(|r| {
+                    if let Some(r) = r {
+                        item.adopt = r;
+                    }
+                    owned = true;
+                    let (t, ad) = (&item.request.tokens, std::mem::take(&mut item.adopt));
+                    let s = self.restore_store_mtp(item.slot, t, ad.skip, reuse)?;
+                    self.snaps.adopt(self.core.target, item.slot, ad, &t[..s])?;
+                    Ok(s)
+                });
+                let skip = match res {
+                    Ok(s) => s,
+                    Err(e) => {
+                        if owned {
+                            self.core.retire(item.slot, Vec::new(), None);
+                        }
+                        for r in pending.filter(|_| !follower) {
+                            self.core.retire(r.slot, Vec::new(), None);
+                        }
+                        return Err(e);
+                    }
+                };
                 notify_kept(&mut item.sink, skip);
                 let n = item.request.tokens.len();
                 let win = solo_admit
@@ -693,18 +669,13 @@ impl BatchMtp<'_> {
                 } else {
                     skip
                 };
-                self.prefilling.push_back(PrefillSeq {
-                    slot: item.slot,
-                    request: item.request,
-                    sink: item.sink,
-                    pos: skip,
-                    mtp_valid: skip,
-                    solo_mode: solo_admit,
-                    drop_before,
-                    d_ctx_pos: 0,
-                    d_buf: Vec::new(),
-                    resumed: None,
-                });
+                self.prefilling.push_back(PrefillSeq::fresh(
+                    item.slot,
+                    item.request,
+                    item.sink,
+                    (skip, drop_before, solo_admit),
+                    None,
+                ));
             }
         }
         self.resume_paused()?;
@@ -745,6 +716,7 @@ impl BatchMtp<'_> {
         let split = usize::from(self.exact()) * EXACT_TAIL_SPLIT;
         let len = prefill_len(n, pos0, self.core.prefill_chunk, seq.request.fast_greedy());
         let len = split_len(n, pos0, len, split);
+        let len = coalesce_len(&self.coalesce_cuts[seq.slot as usize], pos0, len);
         let dual_widths = self.dual.as_ref().map(|p| (p.d_width, p.m_width));
         let mut rows = Vec::with_capacity(len);
         let chunk = &seq.request.tokens[pos0..pos0 + len];
@@ -818,12 +790,21 @@ impl BatchMtp<'_> {
                     true,
                 )?;
                 seq.mtp_valid = pos0 + len;
-                let on = self.exact();
-                self.snaps
-                    .save(on, self.core.target, seq.slot, (pos0 + len, n))?;
             }
-            seq.pos = pos0 + len;
+            let (slot, end, on) = (seq.slot, pos0 + len, self.exact());
+            seq.pos = end;
             self.prefilling.push_front(seq);
+            if dual_widths.is_none() {
+                let c = &mut self.coalesce_cuts[slot as usize];
+                self.snaps.save_cut(
+                    on,
+                    self.core.target,
+                    slot,
+                    (end, n),
+                    c,
+                    !self.core.waiting.is_empty(),
+                )?;
+            }
             return Ok(());
         }
         let (mut act, taps, ended) = self.core.finish_prefill(
@@ -841,8 +822,13 @@ impl BatchMtp<'_> {
             self.retire_slot(act.slot, act.history, act.mtp_valid);
             return Ok(());
         }
-        self.snaps
-            .save(self.exact(), self.core.target, act.slot, (n, n))?;
+        if let Err(e) = self
+            .snaps
+            .save(self.exact(), self.core.target, act.slot, (n, n))
+        {
+            self.retire_slot(act.slot, Vec::new(), 0);
+            return Err(e);
+        }
         act.spec = self.spec_len.fresh();
         act.draft_vocab = DraftVocabState::new(&act.history, self.core.target.draft_vocab_cap());
         if seq.solo_mode {

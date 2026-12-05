@@ -9,6 +9,7 @@ use tessera_run::{Profile, Run};
 pub mod adaptive;
 #[cfg(test)]
 mod adaptive_test;
+pub mod coalesce;
 pub mod dfly;
 pub mod draft_vocab;
 #[cfg(test)]
@@ -36,6 +37,10 @@ mod taps;
 mod taps_test;
 pub mod visual;
 
+pub use coalesce::{
+    CoalesceCfg, CoalesceCuts, CoalesceLeader, coalesce_len, pick_waiting, replay_mtp_admit,
+    take_cut, trim_slot_rows,
+};
 pub use guide::{Allowed, Edit, Guide, Rules};
 pub use kept::{EXACT_SPLIT_MIN_PROMPT, EXACT_TAIL_SPLIT, ExactAdopt, Kept, SnapTrack};
 pub use lanes::Lanes;
@@ -165,6 +170,33 @@ pub fn split_len(n: usize, pos0: usize, len: usize, tail_split: usize) -> usize 
     } else {
         len
     }
+}
+
+/// Emits a prefix-reuse event when `skip` rows were kept.
+pub fn notify_kept(sink: &mut Option<Sink>, skip: usize) {
+    if skip > 0
+        && let Some(cb) = sink
+    {
+        let _ = cb(Event::Kept(skip));
+    }
+}
+
+/// Validates and appends `request` to `waiting`, or finishes at once.
+pub fn queue_request(
+    waiting: &mut std::collections::VecDeque<(Request, Sink)>,
+    max_ctx: usize,
+    request: Request,
+    mut sink: Sink,
+) {
+    if request.tokens.is_empty() || request.tokens.len() > max_ctx {
+        sink(Event::Done(Reason::Context));
+        return;
+    }
+    if request.max_tokens == 0 {
+        sink(Event::Done(Reason::Length));
+        return;
+    }
+    waiting.push_back((request, sink));
 }
 
 /// Removes items matching `slots` and returns them.

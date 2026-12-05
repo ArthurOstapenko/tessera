@@ -136,37 +136,21 @@ impl Batch<'_> {
         Ok(got > cur)
     }
 
-    /// Trims near-end prompt rows so a checkpoint lands before `prompt_len`.
+    /// Trims rows before exact-tail splits and coalesce cuts.
     pub(super) fn split_exact_tail(&self, rows: &mut Vec<Row>) {
-        if !self.exact_reuse() {
+        let exact = self.exact_reuse();
+        if !exact && !self.reuse_exact {
             return;
         }
         for seq in &self.active {
-            if seq.prompt_len < 2 {
-                continue;
-            }
             let off = if seq.prompt_len >= EXACT_SPLIT_MIN_PROMPT {
                 EXACT_TAIL_SPLIT
             } else {
                 1
             };
-            let target = seq.prompt_len - off;
-            if seq.fed >= target {
-                continue;
-            }
-            let mine = rows.iter().filter(|r| r.slot == seq.slot).count();
-            let over = (seq.fed + mine).saturating_sub(target);
-            if over > 0 {
-                let mut drop = over;
-                let mut i = rows.len();
-                while i > 0 && drop > 0 {
-                    i -= 1;
-                    if rows[i].slot == seq.slot {
-                        rows.remove(i);
-                        drop -= 1;
-                    }
-                }
-            }
+            let cut = (exact && seq.prompt_len >= 2).then_some(seq.prompt_len.saturating_sub(off));
+            let cuts = &self.coalesce_cuts[seq.slot as usize];
+            tessera_engine_hooks::trim_slot_rows(rows, seq.slot, seq.fed, cut, cuts);
         }
     }
 
@@ -182,8 +166,17 @@ impl Batch<'_> {
         if fed == 0 || fed > prompt_len {
             return Ok(());
         }
-        let id = self.active[idx].snaps.pick_id(fed, prompt_len);
-        if self.engine.copy_state(slot, id, true)? {
+        let forced = tessera_engine_hooks::take_cut(&mut self.coalesce_cuts[slot as usize], fed)
+            && !self.waiting.is_empty();
+        let id = self.active[idx]
+            .snaps
+            .pick_or_force(fed, prompt_len, forced);
+        let saved = if forced {
+            self.engine.copy_state(slot, id, true).unwrap_or(false)
+        } else {
+            self.engine.copy_state(slot, id, true)?
+        };
+        if saved {
             self.active[idx].snaps.record(fed, id);
         }
         Ok(())
@@ -197,6 +190,7 @@ impl Batch<'_> {
         mut snaps: Vec<(usize, u32)>,
         written: usize,
     ) {
+        self.coalesce_cuts[slot as usize].clear();
         self.engine.set_slot_visual(slot, None);
         let exact = self.exact_reuse();
         if exact && history.len() < written {

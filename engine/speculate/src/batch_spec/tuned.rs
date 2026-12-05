@@ -50,6 +50,7 @@ impl BatchMtp<'_> {
     /// Takes runtime knobs. `--max-batch-rows` goes after.
     pub fn with_knobs(mut self, knob: impl Fn(&str, &str) -> Option<usize>) -> Self {
         self.core.tune(&knob);
+        self.coalesce_cuts.tune(&knob);
         self.mode = lone(&knob);
         let probe = knob("spec", "depth_probe").unwrap_or(LoadDepth::DEFAULT_PROBE);
         if let Some(load) = &mut self.load {

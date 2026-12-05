@@ -245,7 +245,7 @@ pub fn admit_dual_queue<T: Default>(
         }) else {
             break;
         };
-        out.push((core.pop_admitted(slot, ExactAdopt::plain(slot, 0)), meta));
+        out.push((core.pop_admitted(0, slot, ExactAdopt::plain(slot, 0)), meta));
     }
     out
 }
