@@ -44,6 +44,8 @@ pub struct DflyConfig {
     pub max_context: u64,
     /// DFly2 KV ring window (`0` = causal).
     pub window: u64,
+    /// Whether DFly attention layers include `post_proj_norm`.
+    pub post_proj_norm: bool,
     /// Optional KFly nonlinear hidden adapter width (`0` = disabled).
     pub kfly_hid_ffn: u64,
     /// Optional KFly nonlinear KV adapter width (`0` = disabled).
@@ -51,7 +53,7 @@ pub struct DflyConfig {
 }
 
 impl DflyConfig {
-    /// Parses DFly2 fields from a Hy4-flash `config.json`.
+    /// Parses DFly2 fields from a Hy4 `config.json`.
     pub fn read(k: &mut Keys, target: &TargetConfig, draft_k: u64) -> Option<Self> {
         let top = At::top();
         let layers: u64 = k.read_or(&top, "dfly_num_hidden_layers", 0);
@@ -75,7 +77,7 @@ impl DflyConfig {
             nope: target.nope,
             rope: target.rope,
             v_head: target.stack.head_dim,
-            intermediate: k.read_or(&top, "dfly_intermediate_size", 9_216u64),
+            intermediate: k.read_or(&top, "dfly_intermediate_size", 3 * target.stack.hidden),
             hc_intermediate: k.read_or(&top, "dfly_hc_intermediate_size", target.stack.hidden),
             rope_theta: target.rope_theta_dsa,
             eps: target.eps,
@@ -85,6 +87,7 @@ impl DflyConfig {
             slots: target.stack.max_seqs,
             max_context: target.stack.max_context,
             window,
+            post_proj_norm: target.post_proj_norm,
             kfly_hid_ffn: 0,
             kfly_kv_ffn: 0,
         })
@@ -112,6 +115,7 @@ impl DflyConfig {
             slots: 2,
             max_context: 32,
             window: 2048,
+            post_proj_norm: true,
             kfly_hid_ffn: 0,
             kfly_kv_ffn: 0,
         }
@@ -171,11 +175,11 @@ struct DflyLayer {
     mlp: Swiglu,
 }
 
-impl Weights for DflyLayer {
-    fn declare(m: &Model, p: &mut Vec<PathSeg>, _: &[DimExpr]) -> Self {
+impl DflyLayer {
+    fn declare_mode(m: &Model, p: &mut Vec<PathSeg>, post_norm: bool) -> Self {
         let hid: DimExpr = Hidden.into();
         Self {
-            attn: super::GatedMla::declare_with(m, p, Q_LORA.into()),
+            attn: super::GatedMla::declare_with(m, p, Q_LORA.into(), post_norm),
             post_attn_norm: part(m, p, "post_attn_norm", std::slice::from_ref(&hid)),
             mlp: part(m, p, "mlp", &[]),
         }
@@ -248,17 +252,21 @@ struct DflyWeights {
 }
 
 impl DflyWeights {
-    fn declare(m: &Model, has_kfly_ad: bool) -> Self {
+    fn declare(m: &Model, c: &DflyConfig, has_kfly_ad: bool) -> Self {
         let mut p = Vec::new();
         let [hid, hid2, hc] = [Hidden.into(), Hidden * 2u64, HC_FFN.into()];
         let norm = |p: &mut Vec<PathSeg>, n| part(m, p, n, std::slice::from_ref(&hid));
+        let layers =
+            tessera_models_core::shared::each_part(&mut p, "layers", c.layers as usize, |p| {
+                DflyLayer::declare_mode(m, p, c.post_proj_norm)
+            });
         Self {
             embed: part(m, &mut p, "embed", &[Vocab.into(), hid.clone()]),
             mtp_enorm: norm(&mut p, "mtp_enorm"),
             mtp_hnorm: norm(&mut p, "mtp_hnorm"),
             mtp_eh_proj: part(m, &mut p, "mtp_eh_proj", &[hid2.clone(), hid.clone()]),
             mtp_gate: part(m, &mut p, "mtp_gate", std::slice::from_ref(&hid)),
-            layers: each(m, "layers", Layers, |_| Vec::new()),
+            layers,
             final_norm: norm(&mut p, "final_norm"),
             hc_hidden_norm: norm(&mut p, "hc_hidden_norm"),
             hc_embed_norm: norm(&mut p, "hc_embed_norm"),
@@ -275,7 +283,7 @@ impl DflyWeights {
 pub fn stepper(c: &DflyConfig) -> Graph {
     let m = Model::new(c.dims());
     let has_kfly_ad = c.kfly_hid_ffn > 0 && c.kfly_kv_ffn > 0;
-    let w = DflyWeights::declare(&m, has_kfly_ad);
+    let w = DflyWeights::declare(&m, c, has_kfly_ad);
     let queries: DimExpr = DimExpr::Dim(Picks) * DimExpr::Dim(BLOCK);
     let kv_rows: DimExpr = DimExpr::Dim(Rows) + queries.clone();
     let p = |role, s: Vec<DimExpr>, dt| Port {
@@ -401,11 +409,14 @@ pub fn stepper(c: &DflyConfig) -> Graph {
                     .matmul_rows(&set().slice(1, NOPE, HeadDim))
                     .permute(&swap);
                 let gate = x.matmul(&layer.attn.linear_gate).act(Act::Sigmoid);
-                [attn
+                let proj = attn
                     .reshape(vec![queries.clone(), Heads * HeadDim])
                     .mul(&gate)
-                    .matmul(&layer.attn.o)
-                    .rms_norm(&layer.attn.post_proj_norm, c.eps)]
+                    .matmul(&layer.attn.o);
+                [match &layer.attn.post_proj_norm {
+                    Some(norm) => proj.rms_norm(norm, c.eps),
+                    None => proj,
+                }]
             });
             h = h.add(&a_out);
             let [m_out] = m.composite(Composite::Mlp, || {

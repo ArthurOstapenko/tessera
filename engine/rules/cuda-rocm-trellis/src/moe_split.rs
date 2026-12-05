@@ -233,7 +233,7 @@ fn reduce_accepts(k: &PickedTrellisReduce, input: usize, form: &dyn Stored) -> b
         0 => form.name() == "f32",
         1 => form.name() == "u32",
         2 if s.turned => form.name() == "f32",
-        i if i == ex_idx && matches!(s.post, 1 | 2 | 4) => x_accepts(s.o_bf16, form),
+        i if i == ex_idx && s.has_extra() => x_accepts(s.o_bf16, form),
         _ => false,
     }
 }
@@ -245,7 +245,7 @@ pub(super) fn reduce_load(k: &PickedTrellisReduce, _: usize) -> Option<Load> {
     let o_bytes = elem(s.o_bf16);
     let extra = match s.post {
         1 => Some(o_bytes * s.n),
-        2 | 4 => Some(o_bytes * out),
+        2 | 4 | 7 => Some(o_bytes * out),
         _ => None,
     };
     let sv = s.turned.then_some(4 * out);
@@ -274,11 +274,7 @@ fn reduce_launches(k: &PickedTrellisReduce, step: &Step) -> Vec<Launch> {
     };
     let sv = step.read(if s.turned { 2 } else { 0 });
     let ex_idx = 2 + usize::from(s.turned);
-    let extra = step.read(if matches!(s.post, 1 | 2 | 4) {
-        ex_idx
-    } else {
-        0
-    });
+    let extra = step.read(if s.has_extra() { ex_idx } else { 0 });
     let args = vec![
         step.read(0),
         step.read(1),
@@ -360,7 +356,7 @@ fn make_split(
     if site.turned {
         red_reads.push(Read::Node(reads[4]));
     }
-    if matches!(site.post, 1 | 2 | 4) {
+    if site.has_extra() {
         red_reads.push(Read::Node(reads[5]));
     }
     [

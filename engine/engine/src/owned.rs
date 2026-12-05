@@ -40,14 +40,19 @@ pub(crate) fn stage_owned(
     let Ok(plan) = tmp.lower(&g, full, &sizes, device) else {
         return Ok((ranks::build_owned(base, min, false), false));
     };
-    let extra_bytes: u64 = plan
-        .weights
+    let mut extra_bufs = vec![false; plan.buffers.len()];
+    for l in &plan.weights {
+        if extra.contains(&l.weight) {
+            extra_bufs[l.slot.buffer as usize] = true;
+        }
+    }
+    let extra_bytes: u64 = extra_bufs
         .iter()
-        .filter(|l| extra.contains(&l.weight))
-        .map(|l| l.slot.bytes() as u64)
+        .enumerate()
+        .filter_map(|(b, &hit)| hit.then_some(plan.buffers[b] as u64))
         .sum();
-    // A paged runner's expert cache fills the budget.
-    let base_bytes = runner.base().planned();
+    // Held covers paged kept KV alongside planned cache bytes.
+    let base_bytes = runner.held().total().max(runner.base().planned());
     let fits = runner
         .base()
         .budget()

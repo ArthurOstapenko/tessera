@@ -638,9 +638,6 @@ pub(crate) fn mla_int4_plan(
     let mut found = vec![false; n_kept];
     let mut bad = vec![false; n_kept];
     for (i, n) in g.nodes.iter().enumerate() {
-        if !needed[i] {
-            continue;
-        }
         if let Op::Append(k) = n.op {
             kept_of[i] = Some(k);
         }

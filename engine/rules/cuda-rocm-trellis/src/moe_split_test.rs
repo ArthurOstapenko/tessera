@@ -77,11 +77,20 @@ fn split_reduce_load_stages() {
         )
         .unwrap()
     };
-    let (r0, r2) = (red(turned_post0), red(turned_post2));
-    assert_eq!((r0.reads.len(), r2.reads.len()), (3, 4));
+    let (r0, r2, r7) = (
+        red(turned_post0),
+        red(turned_post2),
+        red(sample_site(true, 7, true, true, true)),
+    );
+    assert_eq!((r0.reads.len(), r2.reads.len(), r7.reads.len()), (3, 4, 4));
     assert_eq!(
-        (r0.written, r2.written),
-        ((4 * 8 * 1024) as f64, (2 * 8 * 1024) as f64)
+        (r0.written, r2.written, r7.written),
+        (
+            (4 * 8 * 1024) as f64,
+            (2 * 8 * 1024) as f64,
+            (2 * 8 * 1024) as f64,
+        )
     );
     assert_eq!(r2.reads[3], (2 * 8 * 1024) as f64);
+    assert_eq!(r7.reads[3], (2 * 8 * 1024) as f64);
 }

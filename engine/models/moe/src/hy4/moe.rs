@@ -2,10 +2,10 @@
 
 use super::{Config, ROUTED_HIDDEN};
 use tessera_models_core::shared::CalibTaps;
-use tessera_models_core::shared::{Dense, ROTATION, Swiglu, cat, swiglu_tapped};
+use tessera_models_core::shared::{Dense, ROTATION, Swiglu, cat, part, swiglu_tapped};
 use tessera_trace::DimName::*;
 use tessera_trace::{
-    Act, CalibTap, DimExpr, Embed, Linear, Linears, Model, Norm, Tensor, Vector, Weights,
+    Act, CalibTap, DimExpr, Embed, Linear, Linears, Model, Norm, PathSeg, Tensor, Vector, Weights,
 };
 
 /// Clamps `gate <= limit` and `-limit <= up <= limit`.
@@ -113,31 +113,39 @@ impl LatentExperts for RotatedLatent {
         let [g, u] = clamp_swiglu(g, u, limit);
         let inner = g.act(Act::Silu).mul(&u);
         let out = turn(&inner, &self.ex_down, &self.ex_down_su, &self.ex_down_sv);
-        out.mix(picks, gates).mul_vector(&self.signs_out)
+        out.mul_vector(&self.signs_out).mix(picks, gates)
     }
 }
 
-/// LatentMoE block with shared expert and combine norm.
-#[derive(Weights)]
+/// MoE block supporting latent and direct routed experts.
 pub(super) struct LatentMoe<E: LatentExperts> {
-    #[shape(Hidden)]
     post_attn_norm: Norm,
-    #[shape(Hidden, Experts)]
     router: Linear,
-    #[shape(Experts)]
     router_bias: Vector,
-    #[shape(Hidden, ROUTED_HIDDEN)]
-    routed_down: Linear,
+    routed_down: Option<Linear>,
     routed: E,
-    #[shape(ROUTED_HIDDEN, Hidden)]
-    routed_up: Linear,
-    #[shape(Hidden, Ffn)]
+    routed_up: Option<Linear>,
     shared: Swiglu<E::Shared>,
-    #[shape(Hidden)]
-    combine_norm: Norm,
+    combine_norm: Option<Norm>,
 }
 
 impl<E: LatentExperts> LatentMoe<E> {
+    pub(super) fn declare_mode(m: &Model, path: &mut Vec<PathSeg>, latent: bool) -> Self {
+        let hid: DimExpr = Hidden.into();
+        let r_hid: DimExpr = ROUTED_HIDDEN.into();
+        Self {
+            post_attn_norm: part(m, path, "post_attn_norm", std::slice::from_ref(&hid)),
+            router: part(m, path, "router", &[hid.clone(), Experts.into()]),
+            router_bias: part(m, path, "router_bias", &[Experts.into()]),
+            routed_down: latent
+                .then(|| part(m, path, "routed_down", &[hid.clone(), r_hid.clone()])),
+            routed: part(m, path, "routed", &[]),
+            routed_up: latent.then(|| part(m, path, "routed_up", &[r_hid, hid.clone()])),
+            shared: part(m, path, "shared", &[hid.clone(), Ffn.into()]),
+            combine_norm: latent.then(|| part(m, path, "combine_norm", std::slice::from_ref(&hid))),
+        }
+    }
+
     fn apply_inner(
         &self,
         m: &Model,
@@ -151,18 +159,26 @@ impl<E: LatentExperts> LatentMoe<E> {
         let gates = probs.take(&ids).unit_sum().scale(c.route_scale);
         taps.note(CalibTap::RouterIds, &ids);
         taps.note(CalibTap::RouterGates, &gates);
-        let x_lat = h.matmul(&self.routed_down);
-        let y_lat = self
-            .routed
-            .apply_routed(m, &x_lat, [&ids, &gates], c.swiglu_limit);
-        let y_routed = y_lat.matmul(&self.routed_up);
+        let y_routed = match (&self.routed_down, &self.routed_up) {
+            (Some(dn), Some(up)) => {
+                let x_lat = h.matmul(dn);
+                self.routed
+                    .apply_routed(m, &x_lat, [&ids, &gates], c.swiglu_limit)
+                    .matmul(up)
+            }
+            _ => self
+                .routed
+                .apply_routed(m, &h, [&ids, &gates], c.swiglu_limit),
+        };
         let [y_shared, sh_in] =
             swiglu_tapped(&h, [&self.shared.gate, &self.shared.up, &self.shared.down]);
         taps.note(CalibTap::SharedDownIn, &sh_in);
-        (
-            y_routed.add(&y_shared).rms_norm(&self.combine_norm, c.eps),
-            ids,
-        )
+        let sum = y_routed.add(&y_shared);
+        let out = match &self.combine_norm {
+            Some(norm) => sum.rms_norm(norm, c.eps),
+            None => sum,
+        };
+        (out, ids)
     }
 
     pub(super) fn apply(&self, m: &Model, c: &Config, h_in: &Tensor, taps: &CalibTaps) -> Tensor {

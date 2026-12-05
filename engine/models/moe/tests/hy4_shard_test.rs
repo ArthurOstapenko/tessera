@@ -62,3 +62,129 @@ fn hy4_tp2_parity() {
         assert!(diff < 1e-4, "{mode:?} diff={diff:.3e}");
     }
 }
+
+#[test]
+fn hy4_full_tp4_sharding() {
+    let g = stepper::<RotatedLatent>(&Config::hy4_full(1, 2048));
+    for (name, mode) in [("EP", MoeShard::Ep), ("TP", MoeShard::Tp)] {
+        let sh = shard_mode(&g, &Parts::even(4), &|_, _, _, _| true, mode).unwrap();
+        let split = |f: &dyn Fn(&str) -> bool| {
+            sh.graph
+                .weights
+                .iter()
+                .filter(|w| w.ty.placement != Placement::Replicated && f(&PathSeg::dotted(&w.path)))
+                .count()
+        };
+        assert_eq!(
+            split(&|p| p.contains("dsa.") && p.contains(".o")),
+            78,
+            "{name}"
+        );
+        assert_eq!(split(&|p| p.contains("dense.")), 3, "{name}");
+        assert_eq!(live_all_reduces(&sh.graph), 156, "{name}");
+    }
+    let small = program::<PlainLatent>(&Config::hy4_full_small());
+    let w = weights(&small, &mut Noise(774));
+    let toks = Tensor::u32(vec![1, 8], vec![1, 4, 2, 7, 5, 3, 6, 2]);
+    let pos = Tensor::u32(vec![1, 8], (0..8).collect());
+    let want = run(&small, &w, 0, &[toks.clone(), pos.clone()]).unwrap();
+    let parts = Parts::even(4);
+    for mode in [MoeShard::Ep, MoeShard::Tp] {
+        let sh = shard_mode(&small, &parts, &|_, _, _, _| true, mode).unwrap();
+        let got = run_parts(&sh.graph, &w, 0, &[toks.clone(), pos.clone()], &parts).unwrap();
+        let diff = max_abs_diff(got[0].floats().unwrap(), want[0].floats().unwrap());
+        assert!(diff < 1e-4, "hy4_full {mode:?} diff={diff:.3e}");
+    }
+    let mut rot_cfg = Config::hy4_full_small();
+    rot_cfg.stack.hidden = 128;
+    rot_cfg.stack.ffn = 128;
+    rot_cfg.routed_hidden = 128;
+    rot_cfg.dense_ffn = 128;
+    let rot = program::<RotatedLatent>(&rot_cfg);
+    let rw = weights(&rot, &mut Noise(775));
+    let rwant = run(&rot, &rw, 0, &[toks.clone(), pos.clone()]).unwrap();
+    for mode in [MoeShard::Ep, MoeShard::Tp] {
+        let sh = shard_mode(&rot, &parts, &|_, _, _, _| true, mode).unwrap();
+        let got = run_parts(&sh.graph, &rw, 0, &[toks.clone(), pos.clone()], &parts).unwrap();
+        let diff = max_abs_diff(got[0].floats().unwrap(), rwant[0].floats().unwrap());
+        assert!(diff < 1e-3, "hy4_full rotated {mode:?} diff={diff:.3e}");
+    }
+}
+
+#[test]
+fn int4_kept_headless() {
+    use tessera_graph::DimName::*;
+    use tessera_lower::{Cache, Compute, Device, Pins, Platform, Recipe, Wants, kept};
+    use tessera_rules as _;
+
+    let g = stepper::<PlainLatent>(&Config::hy4_full(4, 1_048_576));
+    let sh = shard_mode(&g, &Parts::even(4), &|_, _, _, _| true, MoeShard::Ep)
+        .unwrap()
+        .graph;
+    let plat = Platform::preset("cuda", "sm_121").unwrap();
+    let r = Recipe {
+        compute: Compute::Bf16,
+        pins: Pins::default().kept(tessera_lower::form::named("int4").unwrap()),
+        kept: kept::named("paged").unwrap(),
+        kept_rows: Some(1_048_576),
+        ..Default::default()
+    };
+    let dev = Device::stored(plat, &Default::default()).unwrap().with(&r);
+    let mut cache = Cache::default();
+    let s1 = [
+        (Seqs, 4),
+        (Rows, 1),
+        (Context, 1),
+        (Picks, 1),
+        (Segments, 1),
+    ];
+    let p1 = cache.lower(&sh, 0, &s1, &dev).unwrap();
+    let s32 = [
+        (Seqs, 4),
+        (Rows, 32),
+        (Context, 32),
+        (Picks, 0),
+        (Segments, 1),
+    ];
+    let p32 = cache
+        .wanting(&sh, 0, Wants::NONE, &s32, &[Context, Segments], &dev)
+        .unwrap()
+        .0
+        .clone();
+    assert_eq!(p1.kept.len(), p32.kept.len());
+    for (a, b) in p1.kept.iter().zip(p32.kept.iter()) {
+        assert_eq!(
+            (a.0, a.1.offset, a.1.form.name()),
+            (b.0, b.1.offset, b.1.form.name())
+        );
+    }
+    assert_eq!(
+        p1.buffers[p1.kept[0].1.buffer as usize],
+        p32.buffers[p32.kept[0].1.buffer as usize]
+    );
+}
+
+#[test]
+fn pcg64_multipliers_match_hy4() {
+    use tessera_models_moe::hy4::pcg64_odd_multipliers;
+    for (id, want) in [
+        (
+            2,
+            [81_853_575_799_317, 39_690_085_502_883, 24_229_915_018_165],
+        ),
+        (
+            12,
+            [19_457_948_045_719, 44_729_556_510_419, 84_779_352_922_315],
+        ),
+        (
+            22,
+            [72_974_230_057_307, 21_530_602_121_221, 55_998_057_243_097],
+        ),
+        (
+            32,
+            [29_128_509_562_787, 16_745_155_128_523, 22_474_588_302_733],
+        ),
+    ] {
+        assert_eq!(pcg64_odd_multipliers(10_007 * id, 3, 92_620), want);
+    }
+}

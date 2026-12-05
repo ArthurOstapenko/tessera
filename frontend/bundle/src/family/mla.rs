@@ -34,7 +34,9 @@ fn probe(json: &str) -> bool {
     };
     if matches!(
         v["model_type"].as_str(),
-        Some("ernie5_5_moe" | "glm5_next" | "glm5_next_text")
+        Some(
+            "ernie5_5_moe" | "glm5_next" | "glm5_next_text" | "hy_v4" | "hy_v4_vl" | "hy_v4_flash"
+        )
     ) || v.get("compress_ratios").is_some()
     {
         return false;

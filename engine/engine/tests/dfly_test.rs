@@ -71,6 +71,7 @@ fn dfly_pair_win(
         slots: 1,
         max_context,
         window,
+        post_proj_norm: cfg.post_proj_norm,
         kfly_hid_ffn: 0,
         kfly_kv_ffn: 0,
     };

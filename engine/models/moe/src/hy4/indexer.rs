@@ -1,12 +1,147 @@
-//! Compressed group DSA indexer block for Hy4-flash.
+//! DSA indexer blocks for Hy4-flash and Hy4.
 
 use super::{Config, IDX_DIM, IDX_HEADS, IDX_NOPE, IDX_RATIO, Q_LATENT};
-use tessera_models_core::shared::{ROPE, cat, part};
+use tessera_models_core::keys::{At, Keys};
+use tessera_models_core::shared::{Indexer, ROPE, cat, layer_norm, part};
 use tessera_trace::DimName::Hidden;
 use tessera_trace::{
     DType, DimExpr, GroupIndex, Kept, Linear, Model, Norm, Pairs, PathSeg, Tensor, TensorType,
     Vector,
 };
+
+/// Compressed group DSA indexer dimensions.
+#[derive(Clone, Copy, Debug)]
+pub struct CompressedIndex {
+    pub heads: u64,
+    pub dim: u64,
+    pub ratio: u64,
+    pub group_topk: u64,
+    pub candidate_topk: u64,
+}
+
+/// Standard DSA indexer with per-layer full/shared mask.
+#[derive(Clone, Debug)]
+pub struct StandardIndex {
+    pub heads: u64,
+    pub dim: u64,
+    pub keep: u64,
+    /// True for full indexer layers, false for shared.
+    pub full_layers: Vec<bool>,
+}
+
+/// Sparse indexer configuration for Hy4-flash or Hy4.
+#[derive(Clone, Debug)]
+pub enum IndexKind {
+    Compressed(CompressedIndex),
+    Standard(StandardIndex),
+}
+
+pub(super) fn read_standard(k: &mut Keys, at: &At, layers: u64) -> Option<IndexKind> {
+    let heads: u64 = k.read_or(at, "index_n_heads", 0);
+    if heads == 0 {
+        return None;
+    }
+    let dim: u64 = k.read_or(at, "index_head_dim", 128);
+    let keep: u64 = k.read_or(at, "index_topk", 2048);
+    let raw: Option<Vec<String>> = k.read_or(at, "indexer_types", None);
+    let full_layers = match raw {
+        Some(list) => {
+            if list.len() != layers as usize {
+                k.misfit(
+                    &at.paths("indexer_types")[0],
+                    format!("indexer_types len {} != layers {layers}", list.len()),
+                );
+            }
+            let mut mask = Vec::with_capacity(list.len());
+            for (i, s) in list.iter().enumerate() {
+                match s.as_str() {
+                    "full" => mask.push(true),
+                    "shared" => mask.push(false),
+                    other => {
+                        k.misfit(
+                            &at.paths("indexer_types")[0],
+                            format!("layer {i}: unknown indexer_type {other}"),
+                        );
+                        mask.push(false);
+                    }
+                }
+            }
+            if mask.first() == Some(&false) {
+                k.misfit(
+                    &at.paths("indexer_types")[0],
+                    "layer 0 cannot have shared indexer",
+                );
+            }
+            mask
+        }
+        None => vec![true; layers as usize],
+    };
+    Some(IndexKind::Standard(StandardIndex {
+        heads,
+        dim,
+        keep,
+        full_layers,
+    }))
+}
+
+fn turn_tail(
+    t: Tensor,
+    c: &Config,
+    positions: &Tensor,
+    mrope: Option<&Tensor>,
+    dim: u64,
+) -> Tensor {
+    let turn = |x: Tensor| match mrope {
+        Some(mr) => x.mrope_pairs(mr, c.rope_theta_dsa, c.mrope_section, true, Pairs::Adjacent),
+        None => x.rope(positions, c.rope_theta_dsa, Pairs::Adjacent),
+    };
+    if c.rope == 0 || c.rope >= dim {
+        return turn(t);
+    }
+    let last = t.ty().rank() as u32 - 1;
+    t.slice(last, 0u64, IDX_NOPE)
+        .concat(&turn(t.slice(last, IDX_NOPE, ROPE)))
+}
+
+/// Standard DSA top-k pick with tail RoPE for Hy4.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn pick_standard(
+    w: &Indexer,
+    c: &Config,
+    [qr, h, positions]: [&Tensor; 3],
+    k_proj: Tensor,
+    mrope: Option<&Tensor>,
+    lead: &[DimExpr],
+    step: Option<(&Tensor, &Kept)>,
+) -> Tensor {
+    let Some(IndexKind::Standard(ix)) = &c.index else {
+        panic!("standard indexer configured");
+    };
+    let q = turn_tail(
+        qr.matmul(&w.wq)
+            .reshape(cat(lead, [IDX_HEADS.into(), IDX_DIM.into()])),
+        c,
+        positions,
+        mrope,
+        ix.dim,
+    );
+    let mut k = turn_tail(
+        layer_norm(&k_proj, &w.k_norm, &w.k_bias, c.eps),
+        c,
+        positions,
+        mrope,
+        ix.dim,
+    );
+    if let Some((slots, kept)) = step {
+        k = k.append(kept, [slots, positions]).gather(slots);
+    }
+    let scale = 1.0 / ((ix.heads * ix.dim) as f32).sqrt();
+    let by_head = h
+        .matmul(&w.weights)
+        .scale(scale)
+        .reshape(cat(lead, [1u64.into(), IDX_HEADS.into()]));
+    crate::kimi_k31::score_index_keys(&q, &k, &by_head, lead, positions, step.is_some())
+}
 
 pub(super) struct CompressedIndexer {
     q_proj: Linear,
@@ -52,21 +187,13 @@ impl CompressedIndexer {
         slots: Option<&Tensor>,
         caches: Option<(&Kept, &Kept)>,
     ) -> Tensor {
-        let ix = c.index.expect("indexer configured");
+        let Some(IndexKind::Compressed(ix)) = &c.index else {
+            panic!("compressed indexer configured");
+        };
         let q_raw = qr
             .matmul(&self.q_proj)
             .reshape(cat(lead, [IDX_HEADS.into(), IDX_DIM.into()]));
-        let last = lead.len() as u32 + 1;
-        let turn = |t: Tensor| match mrope {
-            Some(mr) => t.mrope_pairs(mr, c.rope_theta_dsa, c.mrope_section, true, Pairs::Adjacent),
-            None => t.rope(positions, c.rope_theta_dsa, Pairs::Adjacent),
-        };
-        let q = if c.rope == 0 || c.rope >= ix.dim {
-            turn(q_raw)
-        } else {
-            let front = q_raw.slice(last, 0u64, IDX_NOPE);
-            front.concat(&turn(q_raw.slice(last, IDX_NOPE, ROPE)))
-        };
+        let q = turn_tail(q_raw, c, positions, mrope, ix.dim);
         let hw_scale = 1.0 / ((ix.heads * ix.dim) as f32).sqrt();
         let hw = h.matmul(&self.head_w).scale(hw_scale);
         let tk = h.matmul(&self.tk_proj).rms_norm(&self.tk_norm, c.eps);

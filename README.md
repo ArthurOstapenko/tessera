@@ -94,7 +94,7 @@ Other weights can be automatically loaded with `tessera --model hf:<owner>/<name
 | `glm53f` | `glm5_next_text`, `glm5_next` | `Glm5NextForConditionalGeneration`, `Glm5NextForCausalLM` |
 | `granite` | `granite` |  |
 | `granitemoe` | `granitemoe` |  |
-| `hy4` | `hy_v4_flash` | `HYV4FlashForCausalLM`, `HYV4FlashForConditionalGeneration` |
+| `hy4` | `hy_v4`, `hy_v4_vl`, `hy_v4_flash` | `HYV4ForCausalLM`, `HYV4ForConditionalGeneration`, `HYV4VLForConditionalGeneration`, `HYV4FlashForCausalLM`, `HYV4FlashForConditionalGeneration` |
 | `inkling2` | `inkling2`, `inkling2_loop` | `Inkling2ForConditionalGeneration`, `Inkling2LoopForConditionalGeneration` |
 | `kimi_k31` | `kimi_k31`, `kimi_linear` | `KimiK31ForConditionalGeneration`, `KimiLinearForCausalLM` |
 | `llama` | `llama` |  |
