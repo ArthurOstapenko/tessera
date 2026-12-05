@@ -59,6 +59,7 @@ tessera_lower::knob_table! {
     fc1_k3_min_blocks, knob 1..=16, unset;
     pmcgx_min_blocks, knob 1..=16, unset;
     gen_min_blocks, knob 1..=16, unset;
+    group_min_rows = 2, chip "sm_121";
 }
 
 /// Decode kernel defines that knobs set.

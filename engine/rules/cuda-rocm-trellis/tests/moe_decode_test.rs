@@ -165,6 +165,15 @@ fn decode_moe_selection() {
     }
     assert!(plan_entries(&lower(&g, 0, &[(Rows, 9)], &dev).unwrap()).is_empty());
 
+    let mut d121 = dev.clone();
+    d121.platform.arch = "sm_121".into();
+    for (m, want) in [(1u64, &k3_u[..]), (2, &k3_g[..]), (3, &k3_g[..])] {
+        assert_eq!(
+            plan_entries(&lower(&g, 0, &[(Rows, m)], &d121).unwrap()),
+            want
+        );
+    }
+
     // BF16 outputs come from the mix, with no cast.
     let dev_bf = mk_dev(Compute::Bf16, "trellis_k3_pmcgx", true);
     let p_bf = lower(&g, 0, &[(Rows, 1)], &dev_bf).unwrap();
@@ -339,101 +348,92 @@ fn decode_moe_cuda_parity() {
         return;
     };
     let mut rng = Noise(0xDEC0_DE42);
-    let cases = [
+    let spec = |ffn, signs, softcap, clamp, bf| MoeSpec {
+        clamp,
+        ..cfg([16, 4, 256, ffn], signs, softcap, bf)
+    };
+    let cases: &[(&str, &str, MoeSpec, &[usize], u32)] = &[
         (
             "k3_f32",
             "trellis_k3_pmcgx",
-            cfg([16, 4, 256, 512], [true, true], None, false),
-            &[1usize, 2, 4, 8][..],
-            1u32,
-            false,
+            spec(512, [true, true], None, None, false),
+            &[1, 2, 4, 8],
+            1,
         ),
         (
             "k3_bf16",
             "trellis_k3_pmcgx",
-            cfg([16, 4, 256, 512], [true, true], None, true),
+            spec(512, [true, true], None, None, true),
             &[1, 4, 8],
             1,
-            true,
         ),
         (
             "k4_soft",
             "trellis_k4_pmcgx",
-            cfg([16, 4, 256, 256], [false, false], Some(7.0), false),
+            spec(256, [false, false], Some(7.0), None, false),
             &[1, 5],
             1,
-            false,
         ),
         (
             "k4_clamp",
             "trellis_k4_pmcgx",
-            MoeSpec {
-                clamp: Some(7.0),
-                ..cfg([16, 4, 256, 256], [true, false], None, true)
-            },
+            spec(256, [true, false], None, Some(7.0), true),
             &[1, 4],
             1,
-            true,
         ),
         (
             "mix_in",
             "trellis_mix_pmcgx",
-            cfg([16, 4, 256, 256], [true, true], None, false),
+            spec(256, [true, true], None, None, false),
             &[1, 6],
             2,
-            false,
         ),
         (
             "k3_gen",
             "trellis_k3_mul1",
-            cfg([16, 4, 256, 256], [true, false], None, false),
+            spec(256, [true, false], None, None, false),
             &[1, 4],
             1,
-            false,
         ),
         (
             "k2p5",
             "trellis_k2p5_pmul1x_f16",
-            cfg([16, 4, 256, 256], [true, true], None, false),
+            spec(256, [true, true], None, None, false),
             &[1, 6],
             1,
-            false,
         ),
         (
             "k3_pmul1x",
             "trellis_k3_pmul1x",
-            cfg([16, 4, 256, 512], [true, true], None, false),
+            spec(512, [true, true], None, None, false),
             &[1, 4],
             1,
-            false,
         ),
         (
             "k2_pmul1x",
             "trellis_k2_pmul1x",
-            cfg([16, 4, 256, 256], [true, false], None, true),
+            spec(256, [true, false], None, None, true),
             &[1, 8],
             1,
-            true,
         ),
         (
             "mix_pmul1x",
             "trellis_mix_pmul1x",
-            cfg([16, 4, 256, 256], [true, true], None, false),
+            spec(256, [true, true], None, None, false),
             &[1, 6],
             2,
-            false,
         ),
         (
             "k1p5_pmul1x",
             "trellis_k1p5_pmul1x",
-            cfg([16, 4, 256, 256], [true, true], None, false),
+            spec(256, [true, true], None, None, false),
             &[1, 6],
             1,
-            false,
         ),
     ];
 
-    for (label, fname, cfg, row_list, side, bf16) in cases {
+    for &(label, fname, cfg, row_list, side) in cases {
+        let bf16 = cfg.bf16_io;
         let g = decode_moe_graph(cfg);
         let (e, tk, h) = (cfg.experts, cfg.top_k, cfg.hidden);
         let weights = MoeWeights::make(cfg, fname, side, &mut rng);

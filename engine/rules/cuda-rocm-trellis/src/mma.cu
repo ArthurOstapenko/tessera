@@ -774,7 +774,7 @@ extern "C" __global__ __launch_bounds__(256) void ptr_group(
     if (tid == 0u) meta[0] = t_carry;
     prim::block_sync();
     // Warps place runs of rows, so bucket rows keep order.
-    if (buckets > 1024u) {
+    if (buckets > 1024u || rows <= 64u) {
         if (warp == 0u) ptr_place(ids, order, cursor, 0u, rows, count, first, lane);
         return;
     }
