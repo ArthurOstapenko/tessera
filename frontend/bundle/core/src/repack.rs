@@ -18,6 +18,8 @@ pub struct Repack {
     pub align: [usize; 2],
     /// Minimum column count for 2D weights.
     pub min_cols: usize,
+    /// Whether 3D expert sets may take this policy (MXFP8 only).
+    pub sets: bool,
 }
 
 impl Repack {
@@ -26,6 +28,7 @@ impl Repack {
             form: named(name)?,
             align,
             min_cols,
+            sets: false,
         })
     }
 
@@ -51,17 +54,17 @@ impl Repack {
 
     /// Repack into Q4_0 with its native 32-element block alignment.
     pub fn q4_0() -> Option<Self> {
-        let form = named("q4_0")?;
-        Some(Self {
-            form,
-            align: [1, form.align().max(1)],
-            min_cols: 0,
-        })
+        Self::named("q4_0", [1, named("q4_0")?.align().max(1)], 0)
     }
 
     /// First candidate policy whose alignment fits `dims`.
     pub fn first_fit(candidates: &[Option<Self>], dims: [usize; 2]) -> Option<Self> {
         candidates.iter().flatten().copied().find(|t| t.fits(dims))
+    }
+
+    /// This policy, also for 3D expert sets.
+    pub fn with_sets(self) -> Self {
+        Self { sets: true, ..self }
     }
 
     /// Whether a 2D `[rows, cols]` matrix satisfies this policy.
@@ -109,12 +112,12 @@ pub fn pins(
         let slice = slices.iter().find(|s| s.name == c.name).expect("resolved");
         let name = slice.stored.name();
         let upgrade = (c.parts.is_empty() && c.rows.is_none())
-            .then(|| fixed_shape(graph, &w.ty.shape.0).filter(|(e, _)| e.is_none()))
+            .then(|| fixed_shape(graph, &w.ty.shape.0))
             .flatten()
-            .and_then(|(_, d)| {
+            .and_then(|(e, d)| {
                 pick(&w.path, d)
                     .filter(|t| is_repackable_into(name, t.form.name()) && name != t.form.name())
-                    .filter(|t| t.fits(d))
+                    .filter(|t| t.fits(d) && (e.is_none() || (t.sets && t.form.name() == "mxfp8")))
             });
         match upgrade {
             Some(t) => forms.push(t.form),
@@ -238,16 +241,10 @@ fn head_repack(form: &str) -> Result<Repack, Failure> {
         "int4_g32" => Repack::int4_g32().ok_or("int4_g32 weight form unavailable".into()),
         "mxfp8" => Repack::body("mxfp8").ok_or("mxfp8 weight form unavailable".into()),
         "ec_mxfp8" => Repack::ec_mxfp8().ok_or("ec_mxfp8 weight form unavailable".into()),
-        other => {
-            let form = named(other)
-                .filter(|f| f.packs())
-                .ok_or_else(|| format!("unsupported --head-dtype `{other}`"))?;
-            Ok(Repack {
-                form,
-                align: [1, form.align().max(1)],
-                min_cols: 0,
-            })
-        }
+        other => named(other)
+            .filter(|f| f.packs())
+            .and_then(|f| Repack::named(other, [1, f.align().max(1)], 0))
+            .ok_or_else(|| format!("unsupported --head-dtype `{other}`").into()),
     }
 }
 
