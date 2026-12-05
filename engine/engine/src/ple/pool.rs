@@ -398,45 +398,6 @@ impl StoreState {
     }
 }
 
-impl super::TableReader {
-    pub(super) fn prepare_warm(&mut self, jobs: &[(u64, usize)]) -> bool {
-        self.misses.clear();
-        self.spans.clear();
-        for &(row_id, _) in jobs {
-            let idx = self.slot_index(row_id);
-            if self.tags[idx] != row_id {
-                self.misses.push((row_id, 0));
-            }
-        }
-        self.build_spans();
-        !self.spans.is_empty()
-    }
-
-    pub(super) fn finish_warm(&mut self) {
-        if self.spans.is_empty() {
-            return;
-        }
-        let rb = self.disk_bytes as u64;
-        for s in &self.spans {
-            let sp = &s.span;
-            let r0 = self.misses[sp.start].0;
-            let mut prev_cached = u64::MAX;
-            for k in sp.start..sp.end {
-                let row_id = self.misses[k].0;
-                if row_id != prev_cached {
-                    let rel = sp.buf_off + ((row_id - r0) * rb) as usize;
-                    let src = &self.read_buf[rel..rel + self.cache_bytes];
-                    let idx = self.slot_index(row_id);
-                    let at = idx * self.cache_bytes;
-                    self.data[at..at + self.cache_bytes].copy_from_slice(src);
-                    self.tags[idx] = row_id;
-                    prev_cached = row_id;
-                }
-            }
-        }
-    }
-}
-
 impl super::PleInner {
     /// Computes n-gram row IDs and miss spans without mutating `tokens`.
     pub(super) fn prepare_warm_rows(&mut self, rows: &[crate::Row]) -> bool {
@@ -492,32 +453,9 @@ impl super::PleInner {
         }
         let mut any = false;
         for (table, jobs) in self.tables.iter_mut().zip(&self.jobs) {
-            any |= table.prepare_warm(jobs);
+            any |= table.prepare(jobs, None);
         }
         any
-    }
-
-    /// Reads prepared warm spans from disk into the cache.
-    pub(super) fn execute_warm(&mut self) -> io::Result<()> {
-        self.multi.clear();
-        for table in &mut self.tables {
-            for s in &table.spans {
-                self.multi.push(MultiSpan {
-                    file: &*table.files[s.file_idx],
-                    at: s.span.at,
-                    bytes: s.span.bytes,
-                    // SAFETY: Each span covers a disjoint slice of `table.read_buf`.
-                    dst: unsafe { table.read_buf.as_mut_ptr().add(s.span.buf_off) },
-                });
-            }
-        }
-        if !self.multi.is_empty() {
-            read_multi(&mut self.pool, &self.multi)?;
-            for table in &mut self.tables {
-                table.finish_warm();
-            }
-        }
-        Ok(())
     }
 }
 
@@ -534,7 +472,7 @@ impl super::PleStore {
         }
         let mut inner = self.state.take_idle();
         self.state = StoreState::Warm(std::thread::spawn(move || {
-            let _ = inner.execute_warm();
+            let _ = inner.run_spans(None);
             inner
         }));
     }

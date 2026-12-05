@@ -495,29 +495,33 @@ impl TableReader {
         (row_id.wrapping_mul(0x9E37_79B9_7F4A_7C15) as usize) & self.mask
     }
 
-    fn prepare_fetch(&mut self, jobs: &[(u64, usize)], out: &mut [f32]) {
+    #[inline(always)]
+    fn prepare(&mut self, jobs: &[(u64, usize)], mut out: Option<&mut [f32]>) -> bool {
         let dim = self.row_dim;
         self.misses.clear();
         self.spans.clear();
         for &(row_id, dst_off) in jobs {
             let idx = self.slot_index(row_id);
             if self.tags[idx] == row_id {
-                let off = idx * self.cache_bytes;
-                let scale = if self.has_shard_scales {
-                    self.shards[self.shard_for(row_id)].fp8_scale
-                } else {
-                    self.uniform_scale
-                };
-                self.decode(
-                    &self.data[off..off + self.cache_bytes],
-                    scale,
-                    &mut out[dst_off..dst_off + dim],
-                );
+                if let Some(out) = out.as_deref_mut() {
+                    let off = idx * self.cache_bytes;
+                    let scale = if self.has_shard_scales {
+                        self.shards[self.shard_for(row_id)].fp8_scale
+                    } else {
+                        self.uniform_scale
+                    };
+                    self.decode(
+                        &self.data[off..off + self.cache_bytes],
+                        scale,
+                        &mut out[dst_off..dst_off + dim],
+                    );
+                }
             } else {
                 self.misses.push((row_id, dst_off));
             }
         }
         self.build_spans();
+        !self.spans.is_empty()
     }
 
     fn build_spans(&mut self) {
@@ -564,7 +568,8 @@ impl TableReader {
         }
     }
 
-    fn finish_fetch(&mut self, out: &mut [f32]) {
+    #[inline(always)]
+    fn finish(&mut self, mut out: Option<&mut [f32]>) {
         if self.spans.is_empty() {
             return;
         }
@@ -577,10 +582,16 @@ impl TableReader {
             let mut prev_cached = u64::MAX;
             for k in sp.start..sp.end {
                 let (row_id, dst_off) = self.misses[k];
+                let need_cache = row_id != prev_cached;
+                if out.is_none() && !need_cache {
+                    continue;
+                }
                 let rel = sp.buf_off + ((row_id - r0) * rb) as usize;
                 let src = &self.read_buf[rel..rel + self.cache_bytes];
-                self.decode(src, scale, &mut out[dst_off..dst_off + dim]);
-                if row_id != prev_cached {
+                if let Some(out) = out.as_deref_mut() {
+                    self.decode(src, scale, &mut out[dst_off..dst_off + dim]);
+                }
+                if need_cache {
                     let idx = self.slot_index(row_id);
                     let at = idx * self.cache_bytes;
                     self.data[at..at + self.cache_bytes].copy_from_slice(src);
@@ -645,10 +656,9 @@ struct PleInner {
 }
 
 impl PleInner {
-    fn fetch_all(&mut self, out: &mut [f32]) -> io::Result<()> {
+    fn run_spans(&mut self, mut out: Option<&mut [f32]>) -> io::Result<()> {
         self.multi.clear();
-        for (table, jobs) in self.tables.iter_mut().zip(&self.jobs) {
-            table.prepare_fetch(jobs, out);
+        for table in &mut self.tables {
             for s in &table.spans {
                 self.multi.push(MultiSpan {
                     file: &*table.files[s.file_idx],
@@ -662,10 +672,17 @@ impl PleInner {
         if !self.multi.is_empty() {
             read_multi(&mut self.pool, &self.multi)?;
             for table in &mut self.tables {
-                table.finish_fetch(out);
+                table.finish(out.as_deref_mut());
             }
         }
         Ok(())
+    }
+
+    fn fetch_all(&mut self, out: &mut [f32]) -> io::Result<()> {
+        for (table, jobs) in self.tables.iter_mut().zip(&self.jobs) {
+            table.prepare(jobs, Some(out));
+        }
+        self.run_spans(Some(out))
     }
 }
 
