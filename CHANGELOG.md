@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.5.11](https://github.com/kindlingai/tessera/compare/v0.5.10...v0.5.11) (2026-12-05)
+
+
+### Features
+
+* **attention:** add int4_512 NoPE KV format and Mla64NoPe rule ([#1682](https://github.com/kindlingai/tessera/issues/1682)) ([6a831ab](https://github.com/kindlingai/tessera/commit/6a831ab68dc4d168f93ddce309cac7fc6dd9eb8f))
+* **models,bundle,recipes,parity:** add GLM-5.3-Flash model family and pro6000 recipe ([#1688](https://github.com/kindlingai/tessera/issues/1688)) ([0fddd78](https://github.com/kindlingai/tessera/commit/0fddd78899fdb6588de0889713d90414d8a8b77a))
+* **qwen4,dflash:** add KFly target-tap melding and BF16 KflyTapAdapter ([#2012](https://github.com/kindlingai/tessera/issues/2012)) ([0d047b0](https://github.com/kindlingai/tessera/commit/0d047b0ff94256bce6b233b2f61629f0d43a00a7))
+
+
+### Bug Fixes
+
+* **speculate:** end BatchMtp exact tails at the last delivered token ([#2006](https://github.com/kindlingai/tessera/issues/2006)) ([751f844](https://github.com/kindlingai/tessera/commit/751f8445670240c1d8fb957fc420e62640d14d8b))
+
+
+### Performance
+
+* **run-device:** copy landmark state snapshots in one transfer ([#1992](https://github.com/kindlingai/tessera/issues/1992)) ([fd60478](https://github.com/kindlingai/tessera/commit/fd6047846ed72856ba9b8caabc1f7a8852178b01))
+
 ## [0.5.10](https://github.com/kindlingai/tessera/compare/v0.5.9...v0.5.10) (2026-12-05)
 
 
