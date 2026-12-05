@@ -89,7 +89,11 @@ TESSERA_FN void sunk_qk(const _Float16 (&s_q)[BQ][D], const _Float16 (&s_k)[BK][
     for (u32 nt = 0u; nt < NT_K; nt++) sc[nt] = (f32x8){0, 0, 0, 0, 0, 0, 0, 0};
     if (!on) return;
     u32 col16 = lane & 15u;
+#if defined(__GFX12__)
+    #pragma unroll 4
+#else
     #pragma nounroll
+#endif
     for (u32 ks = 0u; ks < D / 16u; ks++) {
         wmma_frag qf = sunk_frag<BQ, D>(s_q, q_local, ks, lane);
         #pragma unroll
@@ -114,9 +118,36 @@ TESSERA_FN void sunk_stage(
     u32 k0,
     u32 kv_end,
     u32 tid) {
+    u32 kt = (k0 < kv_end) ? ((kv_end - k0 < BK) ? (kv_end - k0) : BK) : 0u;
+#if defined(__GFX12__)
+    if constexpr (D == 256u && (KV_FMT == 1u || KV_FMT == 2u)) {
+        // Four warps stage four D=256 rows per step.
+        u32 warp = tid >> 5u;
+        u32 lane = tid & 31u;
+        u32 kc = lane << 3u;
+        #pragma unroll 2
+        for (u32 r0 = 0u; r0 < BK; r0 += 4u) {
+            u32 kr = r0 + warp;
+            uint4 kp = make_uint4(0u, 0u, 0u, 0u);
+            uint4 vp = make_uint4(0u, 0u, 0u, 0u);
+            if (kr < kt) {
+                u64 off = (u64(kept.row(slot, k0 + kr)) * kv_heads + hkv) * 256ull + kc;
+                if constexpr (DO_K) kp = flash_load8_f16<KV_FMT>(k_buf, off);
+                if constexpr (DO_V) vp = flash_load8_f16<KV_FMT>(v_buf, off);
+            }
+            if constexpr (DO_K) {
+                *reinterpret_cast<uint4*>(&s_k[kr][sunk_swiz_d<D>(kr, kc)]) = kp;
+            }
+            if constexpr (DO_V) {
+                flash_store_vt<D, BK>(s_vt, kr, kc, vp.x, vp.y);
+                flash_store_vt<D, BK>(s_vt, kr, kc + 4u, vp.z, vp.w);
+            }
+        }
+        return;
+    }
+#endif
     constexpr u32 VECS = D / 4u;
     constexpr u32 TOT = BK * VECS;
-    u32 kt = (k0 < kv_end) ? ((kv_end - k0 < BK) ? (kv_end - k0) : BK) : 0u;
     #pragma nounroll
     for (u32 idx = tid; idx < TOT; idx += SUNK_THREADS) {
         u32 kr = idx / VECS;
@@ -129,13 +160,14 @@ TESSERA_FN void sunk_stage(
             if constexpr (DO_V) vf = flash_load4<KV_FMT>(v_buf, off);
         }
         if constexpr (DO_K) {
-            u32 k01 = flash_pack_f16(kf.x, kf.y);
-            u32 k23 = flash_pack_f16(kf.z, kf.w);
+            u32 k01 = (KV_FMT == 2u) ? flash_pack_f16_fp8(kf.x, kf.y) : flash_pack_f16(kf.x, kf.y);
+            u32 k23 = (KV_FMT == 2u) ? flash_pack_f16_fp8(kf.z, kf.w) : flash_pack_f16(kf.z, kf.w);
             *reinterpret_cast<uint2*>(&s_k[kr][sunk_swiz_d<D>(kr, kc)]) = make_uint2(k01, k23);
         }
         if constexpr (DO_V) {
-            flash_store_vt<D, BK>(
-                s_vt, kr, kc, flash_pack_f16(vf.x, vf.y), flash_pack_f16(vf.z, vf.w));
+            u32 v01 = (KV_FMT == 2u) ? flash_pack_f16_fp8(vf.x, vf.y) : flash_pack_f16(vf.x, vf.y);
+            u32 v23 = (KV_FMT == 2u) ? flash_pack_f16_fp8(vf.z, vf.w) : flash_pack_f16(vf.z, vf.w);
+            flash_store_vt<D, BK>(s_vt, kr, kc, v01, v23);
         }
     }
 }

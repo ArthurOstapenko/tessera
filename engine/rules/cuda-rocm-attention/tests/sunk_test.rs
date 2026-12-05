@@ -622,6 +622,36 @@ fn cuda_sunk_selection() {
 }
 
 #[test]
+fn rocm_rdna4_bk_smem() {
+    let r3 = rocm_rdna3();
+    let mut r4 = rocm_rdna3();
+    r4.arch = "gfx1201".into();
+    r4.name = "gfx1201".into();
+    let g256 = sunk_graph(1024, 16, 4, 256, Mask::Causal, 0, false);
+    for (plat, want) in [
+        (r3.clone(), (49_152.0, 64.0)),
+        (r4.clone(), (65_536.0, 32.0)),
+    ] {
+        let dev = Device::default().on(plat);
+        let plan = lower(&g256, 0, &[(Context, 1024), (Rows, 64)], &dev).unwrap();
+        let load = plan.steps[0].kernel.load(0).unwrap();
+        assert_eq!((load.group_bytes, load.trips), want);
+        assert_eq!(plan.steps[0].kernel.needs().group_bytes, want.0 as usize);
+    }
+    let gk256 = common::kept_graph_sunk_dim(Mask::Causal, 1024, 64, 256, false);
+    for (plat, want_smem) in [(r3, 42_240), (r4, 50_688)] {
+        let dev = Device::default().on(plat);
+        let plan = lower(&gk256, 0, &[(Context, 1024), (Rows, 8)], &dev).unwrap();
+        let step = plan
+            .steps
+            .iter()
+            .find(|s| s.kernel.name().starts_with("rocm_decode"))
+            .unwrap();
+        assert_eq!(step.kernel.needs().group_bytes, want_smem);
+    }
+}
+
+#[test]
 fn cuda_sunk_parity() {
     run_sunk_parity(
         Backend::Cuda,

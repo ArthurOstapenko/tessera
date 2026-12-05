@@ -14,8 +14,8 @@ const KERNEL: &str = include_str!("decode.cu");
 const WARPS: usize = 4;
 const THREADS: usize = WARPS * 32;
 const REL_DIM: usize = 16;
-const GRP_THREADS: usize = 64;
-const GRP_BQ: usize = 32;
+const GRP_THREADS: usize = 128;
+const GRP_BQ: usize = 64;
 const GRP_BR: usize = 8;
 const LONG_VERIFY_SEEN: usize = 512;
 const TC_BK: usize = 32;
@@ -30,8 +30,8 @@ fn tc_row_step(gqa: usize) -> usize {
 }
 
 /// Key rows per ROCm WMMA tile at head `width`.
-pub(crate) fn rocm_bk(width: usize) -> usize {
-    if width >= 256 { 16 } else { 32 }
+pub(crate) fn rocm_bk(width: usize, rdna4: bool) -> usize {
+    if !rdna4 && width >= 256 { 16 } else { 32 }
 }
 
 /// Plan-scoped knob lookup target for ragged attention rules.
@@ -78,15 +78,18 @@ fn slot_decode(tree: &Tree, m: &RaggedMeta) -> bool {
     decodes && entry && dense && narrow && short && few
 }
 
-/// WMMA verify entry for f32 or bf16 KV.
+/// WMMA verify entry for f32, bf16, or fp8 KV.
 fn grp_entry(m: &RaggedMeta) -> Option<&'static str> {
     match (m.width, m.kv_form.name()) {
         (64, "f32") => Some("rocm_dec_grp_64_f32"),
         (64, "bf16") => Some("rocm_dec_grp_64_bf16"),
+        (64, "fp8") => Some("rocm_dec_grp_64_fp8"),
         (128, "f32") => Some("rocm_dec_grp_128_f32"),
         (128, "bf16") => Some("rocm_dec_grp_128_bf16"),
+        (128, "fp8") => Some("rocm_dec_grp_128_fp8"),
         (256, "f32") => Some("rocm_dec_grp_256_f32"),
         (256, "bf16") => Some("rocm_dec_grp_256_bf16"),
+        (256, "fp8") => Some("rocm_dec_grp_256_fp8"),
         _ => None,
     }
 }
@@ -103,7 +106,7 @@ tessera_lower::knob_table! {
 
 tessera_lower::knob_table! {
     kernel "rocm_decode_sunk" as RocmTune;
-    splits, knob 1..=32, dynamic;
+    splits, knob 1..=64, dynamic;
     max_rows = 16, knob 1..=65;
     grp_max_rows = 33, knob 1..=65;
 }
@@ -158,17 +161,30 @@ pub(crate) fn kept_mode(
     }
 }
 
-fn pick_splits(rows: usize, kv_heads: usize, seen: usize, cuda: bool) -> usize {
+fn pick_splits(
+    rows: usize,
+    kv_heads: usize,
+    seen: usize,
+    cuda: bool,
+    rdna4: bool,
+    path: Path,
+) -> usize {
     if seen < 256 {
         return 1;
     }
-    let goal = match (cuda, seen >= 2048) {
-        (true, true) => 192usize,
-        (true, false) => 128usize,
-        (false, true) => 128usize,
-        (false, false) => 80usize,
+    let (goal, max_cap) = if cuda {
+        (if seen >= 2048 { 192usize } else { 128usize }, 32usize)
+    } else if rdna4 && path == Path::Single && seen >= 8192 {
+        // Higher split target for single-row long decode on RDNA4.
+        (256usize, 64usize)
+    } else if path == Path::Single && seen >= 2048 {
+        (128usize, 32usize)
+    } else if seen >= 2048 {
+        (128usize, 16usize)
+    } else {
+        (80usize, 16usize)
     };
-    let cap = (seen / 64).clamp(1, if cuda { 32 } else { 16 });
+    let cap = (seen / 64).clamp(1, max_cap);
     goal.div_ceil((rows * kv_heads).max(1)).clamp(1, cap)
 }
 
@@ -193,6 +209,7 @@ pub(crate) struct RaggedMeta {
     pub x_bf16: bool,
     pub y_bf16: bool,
     pub picks: usize,
+    pub rdna4: bool,
 }
 
 impl RaggedMeta {
@@ -420,6 +437,7 @@ fn parse_ragged_with(
         x_bf16,
         y_bf16,
         picks,
+        rdna4: tree.chip.starts_with("gfx12"),
     };
     Some(Ok((meta, [q, k, v, slots, positions, sinks, rel_a, rel_b])))
 }
@@ -466,8 +484,8 @@ impl DecodeSpec {
             Path::Single => 4 * (WARPS * w + 2 * WARPS),
             Path::Verify => 4 * (2 * WARPS * w + 2 * WARPS),
             Path::Grouped => {
-                let bk = rocm_bk(w);
-                let stage = (2 * bk * (w + 8)).max(2 * w * bk).max(2 * 16 * bk * 4);
+                let bk = rocm_bk(w, self.m.rdna4);
+                let stage = (2 * bk * (w + 8)).max(2 * w * bk).max(4 * 16 * bk * 4);
                 2 * GRP_BQ * (w + 8) + stage
             }
             Path::VerifyTc => TC_VERIFY_SMEM,
@@ -532,6 +550,7 @@ impl DecodeSpec {
         self.0.splits,
         self.0.m.kv_form.name(),
         self.0.cuda,
+        self.0.m.rdna4,
         self.0.path,
     )),
 )]
@@ -581,7 +600,7 @@ fn sunk_load(k: &DecodeSunk, _: usize) -> Option<Load> {
     let seen = m.seen();
     let groups = rblocks * m.kv_heads * s.splits;
     let span = match s.path {
-        Path::Grouped => rocm_bk(m.width),
+        Path::Grouped => rocm_bk(m.width, m.rdna4),
         Path::VerifyTc => TC_BK,
         Path::Single | Path::Verify => WARPS,
     };
@@ -720,10 +739,10 @@ fn build_decode_drafts(
             true => m.seen().div_ceil(tune.split_keys()).min(32),
             false => 1,
         };
-        tune.splits(|| pick_splits(rblocks, m.kv_heads, m.seen(), true).max(least))
+        tune.splits(|| pick_splits(rblocks, m.kv_heads, m.seen(), true, false, path).max(least))
     } else {
         RocmTune::at(&tree.knobs, target)
-            .splits(|| pick_splits(rblocks, m.kv_heads, m.seen(), false))
+            .splits(|| pick_splits(rblocks, m.kv_heads, m.seen(), false, m.rdna4, path))
     };
     let splits = spec.splits;
     let lists = rows_n * m.heads;

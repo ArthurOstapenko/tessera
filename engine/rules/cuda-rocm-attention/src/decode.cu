@@ -289,21 +289,20 @@ TESSERA_FN void dec_step_global(
         slot, t, a.kept_mode, a.kept_param, a.page_shift, a.page_mask, a.page_table);
     u64 kv_base = (u64(kv_row) * a.kv_heads + kvh) * u64(D);
     float kv[NC][CW];
+    float vv[NC][CW];
     #pragma unroll
     for (u32 c = 0u; c < NC; c++) {
         dec_load<CW, KV_FMT>(a.k_buf, kv_base + u64(c * 128u + lane * CW), kv[c]);
+    }
+    #pragma unroll
+    for (u32 c = 0u; c < NC; c++) {
+        dec_load<CW, KV_FMT>(a.v_buf, kv_base + u64(c * 128u + lane * CW), vv[c]);
     }
     float corr_g[GC];
     float wt_g[GC];
     dec_score_k<GC, NC, CW>(
         qv, rv, kv, a.rel_a, a.rel_b, row, pos, t, kvh, g0, gn, gqa, a.heads,
         a.rel_win, a.rel_mode, lane, m_g, l_g, corr_g, wt_g);
-
-    float vv[NC][CW];
-    #pragma unroll
-    for (u32 c = 0u; c < NC; c++) {
-        dec_load<CW, KV_FMT>(a.v_buf, kv_base + u64(c * 128u + lane * CW), vv[c]);
-    }
     dec_accum_v<GC, NC, CW>(vv, gn, corr_g, wt_g, acc);
 }
 
@@ -351,41 +350,56 @@ TESSERA_FN void dec_sunk_body(const DecArgs& a) {
     }
 
     float qscale = a.scale * DEC_LOG2E;
-    for (u32 g0 = 0u; g0 < gqa; g0 += Dim::GC) {
-        u32 gn = (gqa - g0 < Dim::GC) ? (gqa - g0) : Dim::GC;
-        float qv[Dim::GC][Dim::NC][Dim::CW];
-        float acc[Dim::GC][Dim::NC][Dim::CW];
-        float rv[Dim::GC];
-        float m_g[Dim::GC];
-        float l_g[Dim::GC];
-        dec_init_group<D, Dim::GC, Dim::NC, Dim::CW>(
+#if defined(__GFX12__)
+    // Hold 8 GQA heads in one KV pass.
+    constexpr u32 SUNK_GC = (D == 256u) ? 8u : Dim::GC;
+#else
+    constexpr u32 SUNK_GC = Dim::GC;
+#endif
+    for (u32 g0 = 0u; g0 < gqa; g0 += SUNK_GC) {
+        u32 gn = (gqa - g0 < SUNK_GC) ? (gqa - g0) : SUNK_GC;
+        float qv[SUNK_GC][Dim::NC][Dim::CW];
+        float acc[SUNK_GC][Dim::NC][Dim::CW];
+        float rv[SUNK_GC];
+        float m_g[SUNK_GC];
+        float l_g[SUNK_GC];
+        dec_init_group<D, SUNK_GC, Dim::NC, Dim::CW>(
             a.q, a.rel_a, row, kvh, g0, gn, gqa, a.heads, a.rel_mode, lane, qscale,
             qv, acc, rv, m_g, l_g);
 
         for (u32 p = k_start + warp; p < k_end; p += DEC_WARPS) {
             u32 t = (a.picks > 0u) ? ids[u64(row) * a.picks + p] : p;
             if (a.picks == 0u || (t >= from && t < to)) {
-                dec_step_global<D, KV_FMT, Dim::GC, Dim::NC, Dim::CW>(
+                dec_step_global<D, KV_FMT, SUNK_GC, Dim::NC, Dim::CW>(
                     a, qv, rv, slot, row, pos, t, kvh, g0, gn, gqa, lane, m_g, l_g, acc);
             }
         }
 
         for (u32 g = 0u; g < gn; g++) {
-            u32 qh = kvh * gqa + g0 + g;
-            if (lane == 0u) {
-                sm_m[warp] = m_g[g];
-                sm_l[warp] = l_g[g];
-            }
+            float mv = 0.0f;
+            float lv = 0.0f;
             #pragma unroll
-            for (u32 c = 0u; c < Dim::NC; c++) {
-                u32 base_d = c * 128u + lane * Dim::CW;
-                #pragma unroll
-                for (u32 i = 0u; i < Dim::CW; i++) {
-                    sm_o[warp][base_d + i] = acc[g][c][i];
+            for (u32 gi = 0u; gi < SUNK_GC; gi++) {
+                if (gi == g) {
+                    mv = m_g[gi];
+                    lv = l_g[gi];
+                    #pragma unroll
+                    for (u32 c = 0u; c < Dim::NC; c++) {
+                        u32 base_d = c * 128u + lane * Dim::CW;
+                        #pragma unroll
+                        for (u32 i = 0u; i < Dim::CW; i++) {
+                            sm_o[warp][base_d + i] = acc[gi][c][i];
+                        }
+                    }
                 }
             }
+            if (lane == 0u) {
+                sm_m[warp] = mv;
+                sm_l[warp] = lv;
+            }
             dec_finish<D>(
-                a.sinks, a.out, row, qh, a.heads, a.splits, sp, a.sink_mode, tid, sm_o, sm_m, sm_l);
+                a.sinks, a.out, row, kvh * gqa + g0 + g, a.heads, a.splits, sp, a.sink_mode, tid,
+                sm_o, sm_m, sm_l);
         }
     }
 }
@@ -760,12 +774,15 @@ ROCM_DEC_ENTRY(rocm_dec_verify_256_bf16, dec_verify_body, 256u, 1u)
 ROCM_DEC_ENTRY(rocm_dec_verify_256_fp8, dec_verify_body, 256u, 2u)
 
 #if defined(TESSERA_HIP)
-ROCM_DEC_ENTRY_AT(rocm_dec_grp_64_f32, dec_grp_body, 64u, 0u, __launch_bounds__(64))
-ROCM_DEC_ENTRY_AT(rocm_dec_grp_64_bf16, dec_grp_body, 64u, 1u, __launch_bounds__(64))
-ROCM_DEC_ENTRY_AT(rocm_dec_grp_128_f32, dec_grp_body, 128u, 0u, __launch_bounds__(64))
-ROCM_DEC_ENTRY_AT(rocm_dec_grp_128_bf16, dec_grp_body, 128u, 1u, __launch_bounds__(64))
-ROCM_DEC_ENTRY_AT(rocm_dec_grp_256_f32, dec_grp_body, 256u, 0u, __launch_bounds__(64))
-ROCM_DEC_ENTRY_AT(rocm_dec_grp_256_bf16, dec_grp_body, 256u, 1u, __launch_bounds__(64))
+ROCM_DEC_ENTRY_AT(rocm_dec_grp_64_f32, dec_grp_body, 64u, 0u, __launch_bounds__(128))
+ROCM_DEC_ENTRY_AT(rocm_dec_grp_64_bf16, dec_grp_body, 64u, 1u, __launch_bounds__(128))
+ROCM_DEC_ENTRY_AT(rocm_dec_grp_64_fp8, dec_grp_body, 64u, 2u, __launch_bounds__(128))
+ROCM_DEC_ENTRY_AT(rocm_dec_grp_128_f32, dec_grp_body, 128u, 0u, __launch_bounds__(128))
+ROCM_DEC_ENTRY_AT(rocm_dec_grp_128_bf16, dec_grp_body, 128u, 1u, __launch_bounds__(128))
+ROCM_DEC_ENTRY_AT(rocm_dec_grp_128_fp8, dec_grp_body, 128u, 2u, __launch_bounds__(128))
+ROCM_DEC_ENTRY_AT(rocm_dec_grp_256_f32, dec_grp_body, 256u, 0u, __launch_bounds__(128))
+ROCM_DEC_ENTRY_AT(rocm_dec_grp_256_bf16, dec_grp_body, 256u, 1u, __launch_bounds__(128))
+ROCM_DEC_ENTRY_AT(rocm_dec_grp_256_fp8, dec_grp_body, 256u, 2u, __launch_bounds__(128))
 #endif
 
 #if defined(TESSERA_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800

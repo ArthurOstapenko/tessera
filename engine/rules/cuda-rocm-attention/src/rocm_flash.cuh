@@ -32,9 +32,20 @@ TESSERA_FN float flash_exp2(float x) {
 }
 
 TESSERA_FN u32 flash_pack_f16(float a, float b) {
+#if defined(__GFX12__)
+    float ca = __builtin_amdgcn_fmed3f(a, -65504.0f, 65504.0f);
+    float cb = __builtin_amdgcn_fmed3f(b, -65504.0f, 65504.0f);
+#else
     float ca = fminf(fmaxf(a, -65504.0f), 65504.0f);
     float cb = fminf(fmaxf(b, -65504.0f), 65504.0f);
+#endif
     auto h = __builtin_amdgcn_cvt_pkrtz(ca, cb);
+    return __builtin_bit_cast(u32, h);
+}
+
+TESSERA_FN u32 flash_pack_f16_fp8(float a, float b) {
+    // FP8 E4M3 max magnitude is 448.0, always within FP16 range.
+    auto h = __builtin_amdgcn_cvt_pkrtz(a, b);
     return __builtin_bit_cast(u32, h);
 }
 
@@ -95,14 +106,56 @@ TESSERA_FN void flash_store_vt(_Float16 (&s_vt)[D][BK], u32 kr, u32 kc, u32 p01,
     s_vt[kc + 3u][kr ^ flash_swiz<BK>(kc + 3u)] = v23[1];
 }
 
+template <u32 KV_FMT>
+TESSERA_FN uint4 flash_load8_f16(const u8* buf, u64 off) {
+    if constexpr (KV_FMT == 2u) {
+        uint2 raw = *reinterpret_cast<const uint2*>(buf + off);
+        float4 f0 = prim::from_e4m3x4(raw.x);
+        float4 f1 = prim::from_e4m3x4(raw.y);
+        return make_uint4(flash_pack_f16_fp8(f0.x, f0.y), flash_pack_f16_fp8(f0.z, f0.w),
+                          flash_pack_f16_fp8(f1.x, f1.y), flash_pack_f16_fp8(f1.z, f1.w));
+    } else {
+        uint4 w = *reinterpret_cast<const uint4*>(buf + (off << 1u));
+        return make_uint4(
+            flash_pack_f16(__uint_as_float(w.x << 16u), __uint_as_float(w.x & 0xffff0000u)),
+            flash_pack_f16(__uint_as_float(w.y << 16u), __uint_as_float(w.y & 0xffff0000u)),
+            flash_pack_f16(__uint_as_float(w.z << 16u), __uint_as_float(w.z & 0xffff0000u)),
+            flash_pack_f16(__uint_as_float(w.w << 16u), __uint_as_float(w.w & 0xffff0000u)));
+    }
+}
+
 // Stages one KV tile as f16 K or swizzled V^T.
 template <u32 D, u32 BK, u32 THREADS, u32 KV_FMT, bool IS_V>
 TESSERA_FN void flash_stage(_Float16 (&s_k)[BK][D + 8u], _Float16 (&s_vt)[D][BK], const u8* buf,
                             const FlashKept& kept, u32 slot, u32 hkv, u32 kv_heads, u32 k0,
                             u32 kv_end, u32 tid) {
+    u32 kt = (k0 < kv_end) ? ((kv_end - k0 < BK) ? (kv_end - k0) : BK) : 0u;
+#if defined(__GFX12__)
+    if constexpr (D == 256u && THREADS == 128u && (KV_FMT == 1u || KV_FMT == 2u)) {
+        // Four warps stage four D=256 rows per step.
+        u32 warp = tid >> 5u;
+        u32 lane = tid & 31u;
+        u32 kc = lane << 3u;
+#pragma unroll 2
+        for (u32 r0 = 0u; r0 < BK; r0 += 4u) {
+            u32 kr = r0 + warp;
+            uint4 p = make_uint4(0u, 0u, 0u, 0u);
+            if (kr < kt) {
+                u64 off = (u64(kept.row(slot, k0 + kr)) * kv_heads + hkv) * 256ull + kc;
+                p = flash_load8_f16<KV_FMT>(buf, off);
+            }
+            if constexpr (IS_V) {
+                flash_store_vt<D, BK>(s_vt, kr, kc, p.x, p.y);
+                flash_store_vt<D, BK>(s_vt, kr, kc + 4u, p.z, p.w);
+            } else {
+                *reinterpret_cast<uint4*>(&s_k[kr][kc]) = p;
+            }
+        }
+        return;
+    }
+#endif
     constexpr u32 VECS = D / 4u;
     constexpr u32 TOT = BK * VECS;
-    u32 kt = (k0 < kv_end) ? ((kv_end - k0 < BK) ? (kv_end - k0) : BK) : 0u;
     #pragma nounroll
     for (u32 idx = tid; idx < TOT; idx += THREADS) {
         u32 kr = idx / VECS;
@@ -112,8 +165,8 @@ TESSERA_FN void flash_stage(_Float16 (&s_k)[BK][D + 8u], _Float16 (&s_vt)[D][BK]
             u64 off = (u64(kept.row(slot, k0 + kr)) * kv_heads + hkv) * u64(D) + kc;
             f = flash_load4<KV_FMT>(buf, off);
         }
-        u32 p01 = flash_pack_f16(f.x, f.y);
-        u32 p23 = flash_pack_f16(f.z, f.w);
+        u32 p01 = (KV_FMT == 2u) ? flash_pack_f16_fp8(f.x, f.y) : flash_pack_f16(f.x, f.y);
+        u32 p23 = (KV_FMT == 2u) ? flash_pack_f16_fp8(f.z, f.w) : flash_pack_f16(f.z, f.w);
         if constexpr (IS_V) {
             flash_store_vt<D, BK>(s_vt, kr, kc, p01, p23);
         } else {
@@ -279,6 +332,42 @@ TESSERA_FN void flash_write(float* op, const flash_f32x8 o_acc[DT], float inv, u
     }
 }
 
+template <class Soft>
+TESSERA_FN flash_frag flash_prob_frag(flash_f32x8 sv, float m_safe, u32 sel0, u32 sel1,
+                                      float& rsum) {
+    float p0 = Soft::prob(sv[0], m_safe);
+    float p1 = Soft::prob(sv[1], m_safe);
+    float p2 = Soft::prob(sv[2], m_safe);
+    float p3 = Soft::prob(sv[3], m_safe);
+    float p4 = Soft::prob(sv[4], m_safe);
+    float p5 = Soft::prob(sv[5], m_safe);
+    float p6 = Soft::prob(sv[6], m_safe);
+    float p7 = Soft::prob(sv[7], m_safe);
+    rsum += ((p0 + p1) + (p2 + p3)) + ((p4 + p5) + (p6 + p7));
+    u32 u0 = __builtin_bit_cast(u32, __builtin_amdgcn_cvt_pkrtz(p0, p1));
+    u32 u1 = __builtin_bit_cast(u32, __builtin_amdgcn_cvt_pkrtz(p2, p3));
+    u32 u2 = __builtin_bit_cast(u32, __builtin_amdgcn_cvt_pkrtz(p4, p5));
+    u32 u3 = __builtin_bit_cast(u32, __builtin_amdgcn_cvt_pkrtz(p6, p7));
+#if defined(__GFX12__)
+    (void)sel0;
+    (void)sel1;
+    flash_u32x4 pw = {u0, u1, u2, u3};
+    return __builtin_bit_cast(flash_frag, pw);
+#else
+    u32 q0p = __shfl_xor(u0, 16);
+    u32 q1p = __shfl_xor(u1, 16);
+    u32 q2p = __shfl_xor(u2, 16);
+    u32 q3p = __shfl_xor(u3, 16);
+    flash_u32x8 pw = {
+        __builtin_amdgcn_perm(q0p, u0, sel0), __builtin_amdgcn_perm(q0p, u0, sel1),
+        __builtin_amdgcn_perm(q1p, u1, sel0), __builtin_amdgcn_perm(q1p, u1, sel1),
+        __builtin_amdgcn_perm(q2p, u2, sel0), __builtin_amdgcn_perm(q2p, u2, sel1),
+        __builtin_amdgcn_perm(q3p, u3, sel0), __builtin_amdgcn_perm(q3p, u3, sel1),
+    };
+    return __builtin_bit_cast(flash_frag, pw);
+#endif
+}
+
 // Online softmax and P.V WMMA. `Soft` holds per-kernel math.
 template <u32 NT_K, u32 DT, class Soft, class Src>
 TESSERA_FN void rocm_flash_pv(const flash_f32x8 sc[NT_K], flash_f32x8 o_acc[DT], float& m_max,
@@ -305,24 +394,8 @@ TESSERA_FN void rocm_flash_pv(const flash_f32x8 sc[NT_K], flash_f32x8 o_acc[DT],
     if constexpr (DT >= 16u && NT_K == 2u) {
 #pragma nounroll
         for (u32 nt = 0u; nt < 2u; nt++) {
-            flash_f32x8 sv = (nt == 0u) ? sc[0] : sc[1];
-            float p0 = Soft::prob(sv[0], m_safe);
-            float p1 = Soft::prob(sv[1], m_safe);
-            float p2 = Soft::prob(sv[2], m_safe);
-            float p3 = Soft::prob(sv[3], m_safe);
-            float p4 = Soft::prob(sv[4], m_safe);
-            float p5 = Soft::prob(sv[5], m_safe);
-            float p6 = Soft::prob(sv[6], m_safe);
-            float p7 = Soft::prob(sv[7], m_safe);
-            rsum += ((p0 + p1) + (p2 + p3)) + ((p4 + p5) + (p6 + p7));
-            u32 u0 = __builtin_bit_cast(u32, __builtin_amdgcn_cvt_pkrtz(p0, p1));
-            u32 u1 = __builtin_bit_cast(u32, __builtin_amdgcn_cvt_pkrtz(p2, p3));
-            u32 u2 = __builtin_bit_cast(u32, __builtin_amdgcn_cvt_pkrtz(p4, p5));
-            u32 u3 = __builtin_bit_cast(u32, __builtin_amdgcn_cvt_pkrtz(p6, p7));
-            (void)sel0;
-            (void)sel1;
-            flash_u32x4 pw = {u0, u1, u2, u3};
-            flash_frag pf = __builtin_bit_cast(flash_frag, pw);
+            flash_frag pf =
+                flash_prob_frag<Soft>((nt == 0u) ? sc[0] : sc[1], m_safe, sel0, sel1, rsum);
             flash_frag vf0 = Soft::load_v(src, 0u, nt, lane);
 #pragma unroll
             for (u32 dt = 0u; dt < DT; dt++) {
@@ -336,58 +409,28 @@ TESSERA_FN void rocm_flash_pv(const flash_f32x8 sc[NT_K], flash_f32x8 o_acc[DT],
 #endif
     {
 #pragma unroll
-    for (u32 nt = 0u; nt < NT_K; nt++) {
-        float p0 = Soft::prob(sc[nt][0], m_safe);
-        float p1 = Soft::prob(sc[nt][1], m_safe);
-        float p2 = Soft::prob(sc[nt][2], m_safe);
-        float p3 = Soft::prob(sc[nt][3], m_safe);
-        float p4 = Soft::prob(sc[nt][4], m_safe);
-        float p5 = Soft::prob(sc[nt][5], m_safe);
-        float p6 = Soft::prob(sc[nt][6], m_safe);
-        float p7 = Soft::prob(sc[nt][7], m_safe);
-        rsum += ((p0 + p1) + (p2 + p3)) + ((p4 + p5) + (p6 + p7));
-        u32 u0 = __builtin_bit_cast(u32, __builtin_amdgcn_cvt_pkrtz(p0, p1));
-        u32 u1 = __builtin_bit_cast(u32, __builtin_amdgcn_cvt_pkrtz(p2, p3));
-        u32 u2 = __builtin_bit_cast(u32, __builtin_amdgcn_cvt_pkrtz(p4, p5));
-        u32 u3 = __builtin_bit_cast(u32, __builtin_amdgcn_cvt_pkrtz(p6, p7));
-#if defined(__GFX12__)
-        (void)sel0;
-        (void)sel1;
-        flash_u32x4 pw = {u0, u1, u2, u3};
-        flash_frag pf = __builtin_bit_cast(flash_frag, pw);
-#else
-        u32 q0p = __shfl_xor(u0, 16);
-        u32 q1p = __shfl_xor(u1, 16);
-        u32 q2p = __shfl_xor(u2, 16);
-        u32 q3p = __shfl_xor(u3, 16);
-        flash_u32x8 pw = {
-            __builtin_amdgcn_perm(q0p, u0, sel0), __builtin_amdgcn_perm(q0p, u0, sel1),
-            __builtin_amdgcn_perm(q1p, u1, sel0), __builtin_amdgcn_perm(q1p, u1, sel1),
-            __builtin_amdgcn_perm(q2p, u2, sel0), __builtin_amdgcn_perm(q2p, u2, sel1),
-            __builtin_amdgcn_perm(q3p, u3, sel0), __builtin_amdgcn_perm(q3p, u3, sel1),
-        };
-        flash_frag pf = __builtin_bit_cast(flash_frag, pw);
-#endif
-        if constexpr (Soft::V_PREFETCH) {
-            flash_frag vf0 = Soft::load_v(src, 0u, nt, lane);
+        for (u32 nt = 0u; nt < NT_K; nt++) {
+            flash_frag pf = flash_prob_frag<Soft>(sc[nt], m_safe, sel0, sel1, rsum);
+            if constexpr (Soft::V_PREFETCH) {
+                flash_frag vf0 = Soft::load_v(src, 0u, nt, lane);
 #pragma unroll
-            for (u32 dt = 0u; dt < DT; dt++) {
-                flash_frag vf_next;
-                if (dt + 1u < DT) vf_next = Soft::load_v(src, dt + 1u, nt, lane);
-                o_acc[dt] = prim::mma_f16(o_acc[dt], vf0, pf);
-                vf0 = vf_next;
-            }
-        } else {
-            // Compiler barriers stop the scheduler from hoisting all V loads.
-            asm volatile("" ::: "memory");
-#pragma unroll
-            for (u32 dt = 0u; dt < DT; dt++) {
-                flash_frag vf = Soft::load_v(src, dt, nt, lane);
-                o_acc[dt] = prim::mma_f16(o_acc[dt], vf, pf);
+                for (u32 dt = 0u; dt < DT; dt++) {
+                    flash_frag vf_next;
+                    if (dt + 1u < DT) vf_next = Soft::load_v(src, dt + 1u, nt, lane);
+                    o_acc[dt] = prim::mma_f16(o_acc[dt], vf0, pf);
+                    vf0 = vf_next;
+                }
+            } else {
+                // Compiler barriers stop the scheduler from hoisting all V loads.
                 asm volatile("" ::: "memory");
+#pragma unroll
+                for (u32 dt = 0u; dt < DT; dt++) {
+                    flash_frag vf = Soft::load_v(src, dt, nt, lane);
+                    o_acc[dt] = prim::mma_f16(o_acc[dt], vf, pf);
+                    asm volatile("" ::: "memory");
+                }
             }
         }
-    }
     }
     rsum += prim::wave_xor_f32(rsum, 16u);
     l_sum = Soft::lsum(l_sum, alpha, rsum);

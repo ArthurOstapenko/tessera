@@ -157,6 +157,7 @@ fn rocm_decode_entries() {
         "rocm_dec_grp_64_f32",
         "rocm_dec_grp_128_bf16",
         "rocm_dec_grp_256_bf16",
+        "rocm_dec_grp_256_fp8",
     ];
     for entry in DEC_ENTRIES.iter().chain(&grp) {
         assert!(src.contains(entry), "missing {entry}");
@@ -263,30 +264,29 @@ fn check_selection(platform: Platform, prefix: &str) {
     // Kept KV cache: ring and causal, f32/fp8 and verify.
     let dev_fp8 = dev.clone().pinned(Pins::default().kept(FP8_FORM));
     let dev_fp8_bf16 = dev_fp8.clone().with_compute(Compute::Bf16);
+    let v_fp8 = if cuda {
+        "rocm_dec_verify_128_fp8"
+    } else {
+        "rocm_dec_grp_128_fp8"
+    };
+    let v_tc = if cuda {
+        "cuda_dec_verify_tc_128_fp8"
+    } else {
+        "rocm_dec_grp_128_fp8"
+    };
+    let v_f32 = if cuda {
+        "rocm_dec_verify_128_f32"
+    } else {
+        "rocm_dec_grp_128_f32"
+    };
     for mask in [Mask::Back(63), Mask::Causal] {
         let gk = common::kept_graph(mask, 512, 16);
         for (d, rows, want_entry) in [
             (&dev, 1u64, "rocm_dec_sunk_128_f32"),
             (&dev_fp8, 1, "rocm_dec_sunk_128_fp8"),
-            (&dev_fp8, 8, "rocm_dec_verify_128_fp8"),
-            (
-                &dev_fp8_bf16,
-                8,
-                if cuda {
-                    "cuda_dec_verify_tc_128_fp8"
-                } else {
-                    "rocm_dec_verify_128_fp8"
-                },
-            ),
-            (
-                &dev,
-                8,
-                if cuda {
-                    "rocm_dec_verify_128_f32"
-                } else {
-                    "rocm_dec_grp_128_f32"
-                },
-            ),
+            (&dev_fp8, 8, v_fp8),
+            (&dev_fp8_bf16, 8, v_tc),
+            (&dev, 8, v_f32),
         ] {
             let pk = lower(&gk, 0, &[(Context, 512), (Rows, rows)], d).unwrap();
             let hit = pk
@@ -342,6 +342,7 @@ fn cuda_decode_sm75_fallback() {
 #[test]
 fn rocm_decode_selection() {
     check_selection(test_platform("rocm", "gfx1151", 64 * 1024), "rocm_decode");
+    check_selection(test_platform("rocm", "gfx1201", 64 * 1024), "rocm_decode");
 }
 
 fn check_gpu_parity(backend: Backend, prefix: &str) {
