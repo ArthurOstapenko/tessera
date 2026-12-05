@@ -113,6 +113,7 @@ fn target_platform(target: &str) -> Result<Platform, Error> {
         compiler: true,
         pdl: false,
         msl_bfloat: false,
+        tensor_ops: false,
     };
     Ok(Platform::new(Asked {
         backend: Backend::Cuda.name(),

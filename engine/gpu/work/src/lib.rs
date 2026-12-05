@@ -23,6 +23,8 @@ pub struct Ops {
     pub bf16_flops: f64,
     /// Flops done on the matrix unit, in block-scaled fp8.
     pub fp8_flops: f64,
+    /// Flops done by tensor ops (`matmul2d`) on 16-bit operands.
+    pub tensor_flops: f64,
     /// Floats loaded from group memory into tiles.
     pub shared: f64,
     /// Registers each thread holds for tiles. Zero: unknown.

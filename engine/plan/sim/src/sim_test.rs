@@ -140,7 +140,15 @@ fn known_chips_stream() {
         known("rocm Radeon 8060S Graphics").unwrap().name(),
         "rocm Radeon 8060S Graphics"
     );
-    assert!(generic("metal", "apple9", "metal Apple M4 Pro", 20, 2.73e11, 32768).is_some());
+    let m4_pro = generic("metal", "apple9", "metal Apple M4 Pro", 20, 2.73e11, 32768).unwrap();
+    assert_eq!(constant(&*m4_pro, "tensor").value, 0.0);
+    // Family 17 runs tensor ops well past its 16-bit tiles.
+    let m5 = generic("metal", "applegpu_g17s", "metal M5", 40, 6.14e11, 32768).unwrap();
+    let mut tiled = stream(1e3, 40 * 1024);
+    (tiled.trips, tiled.trip.bf16_flops) = (1024.0, 4096.0);
+    let mut tensor = tiled.clone();
+    (tensor.trip.bf16_flops, tensor.trip.tensor_flops) = (0.0, 4096.0);
+    assert!(m5.estimate(&tensor).seconds * 2.0 < m5.estimate(&tiled).seconds);
     assert!(known("rocm HIP device 0").is_none());
     let gpu = generic("cuda", "sm_90", "cuda Test", 188, 1.79e12, 48 * 1024).unwrap();
     assert_eq!(gpu.name(), "cuda Test");

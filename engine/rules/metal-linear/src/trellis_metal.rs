@@ -1,5 +1,6 @@
 //! Metal tile-streaming trellis matmul for decode and prefill.
 
+use crate::trellis_tensor::tensor_way;
 use tessera_graph::Order;
 use tessera_linear::Dense;
 use tessera_lower::Backend;
@@ -11,7 +12,7 @@ use tessera_lower::{
 };
 use tessera_mem::trellis::{parse_form, parse_mix_form};
 
-const BLOCK: usize = 128;
+pub(crate) const BLOCK: usize = 128;
 const THREADS: usize = 256;
 const LACKS: &[Backend] = Backend::Metal.others();
 const SOURCE: &str = concat!(
@@ -27,7 +28,7 @@ const MAX_GROUP_EXPERTS: usize = 1024;
 const GROUP_SMEM: usize = 2 * (MAX_GROUP_EXPERTS + 1) * 4;
 const GRP_BM: usize = 4;
 const GRP_SMEM: usize = 8 * BLOCK * 4 + GRP_BM * 4;
-const GUESS: f64 = 2.0e-11;
+pub(crate) const GUESS: f64 = 2.0e-11;
 
 tessera_lower::knob_table! {
     kernel "trellis_metal" as TrellisTune;
@@ -746,11 +747,11 @@ fn picked_launches(p: &PickedTrellisMetal, step: &Step) -> Vec<Launch> {
     launches = pick_group_launches,
     load = pick_group_load,
 )]
-struct MetalPickGroup {
-    rows: usize,
-    count: usize,
-    first: usize,
-    bm: usize,
+pub(crate) struct MetalPickGroup {
+    pub(crate) rows: usize,
+    pub(crate) count: usize,
+    pub(crate) first: usize,
+    pub(crate) bm: usize,
 }
 
 fn pick_group_accepts(_: &MetalPickGroup, _: usize, form: &dyn Stored) -> bool {
@@ -768,7 +769,7 @@ fn pick_group_needs() -> Needs {
     }
 }
 
-fn max_pick_tiles(rows: usize, count: usize, bm: usize) -> usize {
+pub(crate) fn max_pick_tiles(rows: usize, count: usize, bm: usize) -> usize {
     rows.min(rows / bm + count + 1)
 }
 
@@ -890,7 +891,7 @@ fn picked_pf_load(p: &PickedTrellisPfMetal, _: usize) -> Option<Load> {
         2 => reads.push((4 * out) as f64),
         _ => {}
     }
-    Some(Load {
+    let mut load = Load {
         threads: groups * picked_pf_threads(p),
         group: picked_pf_threads(p),
         trips: (s.k / BLOCK) as f64,
@@ -899,7 +900,16 @@ fn picked_pf_load(p: &PickedTrellisPfMetal, _: usize) -> Option<Load> {
         flight: if p.bm == GRP_BM { 512.0 } else { 1024.0 },
         group_bytes: picked_pf_smem(p) as f64,
         ..Load::default()
-    })
+    };
+    // The fast path's last tile multiplies its rows by eights.
+    let step = if picked_pf_fast(p) { 8 } else { p.bm };
+    let flops = crate::trellis_tensor::mma_flops(&s, p.bm, step, &load);
+    match (p.bm == GRP_BM, picked_pf_fast(p)) {
+        (true, _) => {}
+        (false, true) => load.trip.bf16_flops = flops,
+        (false, false) => load.trip.tile_flops = flops,
+    }
+    Some(load)
 }
 
 fn picked_pf_launches(p: &PickedTrellisPfMetal, step: &Step) -> Vec<Launch> {
@@ -960,11 +970,16 @@ fn propose_picked(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             bm,
         };
         let mut grouped_reads: Vec<Read> = reads.iter().copied().map(Read::Node).collect();
+        let node_reads = grouped_reads.clone();
         grouped_reads[2] = Read::Draft(0);
-        return Some(vec![
+        let mut drafts = vec![
             Draft::new(group, [Read::Node(reads[2])], meta_len),
             Draft::new(grouped, grouped_reads, site.rows * site.n),
-        ]);
+        ];
+        if prefill && book == 2 && site.turned {
+            drafts.extend(tensor_way(site, &node_reads, (bits, book)));
+        }
+        return Some(drafts);
     }
     let kernel = PickedTrellisMetal { site, bits, book };
     Some(vec![Draft::new(kernel, reads, site.rows * site.n)])

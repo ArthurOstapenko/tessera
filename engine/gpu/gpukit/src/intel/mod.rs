@@ -229,6 +229,7 @@ fn platform(
             compiler: true,
             pdl: false,
             msl_bfloat: false,
+            tensor_ops: false,
         },
         units: props.slices as usize * props.subslices as usize,
         bandwidth: intel_bandwidth(props.device_id, &memories),

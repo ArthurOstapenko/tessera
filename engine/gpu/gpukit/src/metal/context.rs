@@ -16,10 +16,9 @@ use objc2::runtime::ProtocolObject;
 use objc2_foundation::{NSError, NSString};
 use objc2_metal::{
     MTLBarrierScope, MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandEncoder,
-    MTLCommandQueue, MTLCompileOptions, MTLComputeCommandEncoder, MTLComputePipelineDescriptor,
-    MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDevice, MTLDispatchType,
-    MTLGPUFamily, MTLLibrary, MTLMathMode, MTLPipelineOption, MTLResource, MTLResourceOptions,
-    MTLResourceUsage, MTLSize,
+    MTLCommandQueue, MTLComputeCommandEncoder, MTLComputePipelineState,
+    MTLCreateSystemDefaultDevice, MTLDevice, MTLDispatchType, MTLGPUFamily, MTLLibrary,
+    MTLResource, MTLResourceOptions, MTLResourceUsage, MTLSize,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -252,6 +251,7 @@ struct Inner {
     pipelines: Arc<Pipelines>,
     allocs: Mutex<Allocs>,
     msl_bfloat: OnceLock<bool>,
+    tensor_ops: OnceLock<bool>,
 }
 
 // SAFETY: Metal objects are thread-safe, and the buffers are locked.
@@ -322,39 +322,28 @@ impl Context {
             pipelines: Pipelines::shared(),
             allocs: Mutex::new(Allocs::default()),
             msl_bfloat: OnceLock::new(),
+            tensor_ops: OnceLock::new(),
         })))
+    }
+
+    /// Whether `source` compiles into a pipeline for kernel `p`.
+    fn supports(&self, source: &str) -> bool {
+        let lib = self.compile_library(source);
+        lib.is_ok_and(|lib| disk::builds(&self.0.device, &lib))
     }
 
     /// Whether the compiler supports MSL 3.1 bfloat tiles.
     fn supports_msl_bfloat(&self) -> bool {
-        const PROBE: &str = "\
-#include <metal_stdlib>
-using namespace metal;
-kernel void p(device bfloat *a [[buffer(0)]]) {
-    simdgroup_bfloat8x8 t;
-    simdgroup_load(t, a, 8);
-    simdgroup_float8x8 c = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    simdgroup_multiply_accumulate(c, t, t, c);
-}
-";
-        *self.0.msl_bfloat.get_or_init(|| {
-            let Ok(lib) = self.compile_library(PROBE) else {
-                return false;
-            };
-            let Some(func) = lib.newFunctionWithName(&NSString::from_str("p")) else {
-                return false;
-            };
-            let desc = MTLComputePipelineDescriptor::new();
-            desc.setComputeFunction(Some(&func));
-            self.0
-                .device
-                .newComputePipelineStateWithDescriptor_options_reflection_error(
-                    &desc,
-                    MTLPipelineOption::empty(),
-                    None,
-                )
-                .is_ok()
-        })
+        *self
+            .0
+            .msl_bfloat
+            .get_or_init(|| self.supports(disk::BFLOAT_PROBE))
+    }
+
+    /// Whether MSL 4.0 tensor ops run on matrix units.
+    fn supports_tensor_ops(&self) -> bool {
+        let probe = || disk::tensor_probe(&self.0.arch).is_some_and(|p| self.supports(p));
+        *self.0.tensor_ops.get_or_init(probe)
     }
 
     /// Apple GPUs run 32 lanes together. The rest is asked.
@@ -368,6 +357,7 @@ kernel void p(device bfloat *a [[buffer(0)]]) {
             compiler: true,
             pdl: false,
             msl_bfloat: self.supports_msl_bfloat(),
+            tensor_ops: self.supports_tensor_ops(),
         }
     }
 
@@ -387,11 +377,7 @@ kernel void p(device bfloat *a [[buffer(0)]]) {
             return Ok(lib);
         }
         let ns_source = NSString::from_str(&expanded);
-        let opts = expanded.contains("tessera:safe_math").then(|| {
-            let o = MTLCompileOptions::new();
-            o.setMathMode(MTLMathMode::Safe);
-            o
-        });
+        let opts = disk::options(&expanded);
         let lib = self
             .0
             .device

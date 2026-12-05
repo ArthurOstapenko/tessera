@@ -44,6 +44,7 @@ fn m3_pro_fit() -> Fit {
         scan: 8.5e10,
         write: 1.15e11,
         tile: 3.9e12,
+        tensor: 0.0,
         cores: 14.0,
         store: 320e3,
         resident: 1024.0,
@@ -118,6 +119,12 @@ fn capability(arch: &str) -> u32 {
     digits.parse().unwrap_or(0)
 }
 
+/// The first Apple GPU family with tensor ops.
+const TENSOR_FAMILY: u32 = 17;
+
+/// Half `matmul2d` flops per second per core, on trellis tiles.
+const TENSOR_PER_CORE: f64 = 0.78e12;
+
 /// GA10x pairs about 75 KB of L2 with each SM.
 fn ga10x_l2(sms: usize) -> f64 {
     sms as f64 * 75e3
@@ -156,6 +163,9 @@ pub fn generic(
             fit.cached = (fit.cached * scale).max(bandwidth * 2.0);
             fit.rate *= scale;
             fit.tile *= scale;
+            if backend == "metal" && capability(arch) >= TENSOR_FAMILY {
+                fit.tensor = TENSOR_PER_CORE * units as f64;
+            }
             if matches!(backend, "rocm" | "intel") && group_bytes > 0 {
                 fit.store = 256e3 + group_bytes as f64;
             }

@@ -29,6 +29,9 @@ pub struct Limits {
     /// Whether the compiler supports MSL 3.1 bfloat tiles.
     #[serde(default)]
     pub msl_bfloat: bool,
+    /// Whether MSL 4.0 tensor ops (`matmul2d`) run on matrix units.
+    #[serde(default)]
+    pub tensor_ops: bool,
 }
 
 fn yes() -> bool {
@@ -46,6 +49,7 @@ impl Limits {
             compiler: true,
             pdl: false,
             msl_bfloat: false,
+            tensor_ops: false,
         }
     }
 
@@ -59,6 +63,7 @@ impl Limits {
             compiler: false,
             pdl: false,
             msl_bfloat: false,
+            tensor_ops: false,
         }
     }
 }

@@ -168,7 +168,7 @@ fn probes_fit_pools() {
     assert!(near(fit.wait, 300e-9) && near(fit.near, 40e-9));
     assert!(near(fit.read, 100e9) && near(fit.scan, 80e9));
     assert!(near(fit.write, 90e9) && near(fit.tile, 1e13), "{fit:?}");
-    assert_eq!(fit.pool("a made-up chip").constants().len(), 21);
+    assert_eq!(fit.pool("a made-up chip").constants().len(), 22);
 }
 
 #[test]

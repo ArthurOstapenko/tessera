@@ -8,6 +8,7 @@ mod moe_metal;
 mod stacked_metal;
 mod tiled_metal;
 mod trellis_metal;
+mod trellis_tensor;
 
 /// Emits only f32 values.
 pub(crate) fn f32_only<K>(_: &K, form: &dyn tessera_lower::form::Load) -> bool {
