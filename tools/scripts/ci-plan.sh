@@ -335,7 +335,7 @@ def crate_tests($c):
       full: ["tessera-models-dense", "tessera-models"],
       targeted: [
         {pkg: "tessera-parity", expr: "test(/^(eg2|ergo|gemma4|granite|nanogpt|qwen2|qwen3|qwen35|qwen3_asr|qwen4_dense|qwen4_moe|smollm2)::/)"},
-        {pkg: "tessera-engine", expr: "(binary_id(tessera-engine::engine_test) & (test(=engine_matches_interpreter) | test(=engine_lowering_report)))"}
+        {pkg: "tessera-engine", expr: "((binary_id(tessera-engine::engine_test) & test(=engine_matches_interpreter)) | (binary_id(tessera-engine) & test(=target_test::engine_lowering_report)))"}
       ]
     }
   elif $c == "tessera-models-moe" then
@@ -343,7 +343,7 @@ def crate_tests($c):
       full: ["tessera-models-moe", "tessera-models"],
       targeted: [
         {pkg: "tessera-parity", expr: "test(/^(deepseek|ergo|ernie55|glm53|hy4|inkling2|kimi_k31)::/)"},
-        {pkg: "tessera-engine", expr: "(binary_id(tessera-engine::engine_test) & (test(=engine_matches_interpreter) | test(=engine_lowering_report)))"}
+        {pkg: "tessera-engine", expr: "((binary_id(tessera-engine::engine_test) & test(=engine_matches_interpreter)) | (binary_id(tessera-engine) & test(=target_test::engine_lowering_report)))"}
       ]
     }
   elif $c == "tessera-models-diffusion" then
@@ -351,7 +351,7 @@ def crate_tests($c):
       full: ["tessera-models-diffusion", "tessera-models"],
       targeted: [
         {pkg: "tessera-bundle", expr: "test(/^sprite::sprite_test::/)"},
-        {pkg: "tessera-engine", expr: "(binary_id(tessera-engine::engine_test) & (test(=engine_matches_interpreter) | test(=engine_lowering_report)))"}
+        {pkg: "tessera-engine", expr: "((binary_id(tessera-engine::engine_test) & test(=engine_matches_interpreter)) | (binary_id(tessera-engine) & test(=target_test::engine_lowering_report)))"}
       ]
     }
   elif $c == "tessera-models-encoders" then
@@ -359,7 +359,7 @@ def crate_tests($c):
       full: ["tessera-models-encoders", "tessera-models"],
       targeted: [
         {pkg: "tessera-parity", expr: "test(/^(nemotron_parse|qwen3_vl|tagger)::/)"},
-        {pkg: "tessera-engine", expr: "(binary_id(tessera-engine::engine_test) & (test(=engine_matches_interpreter) | test(=engine_lowering_report)))"}
+        {pkg: "tessera-engine", expr: "((binary_id(tessera-engine::engine_test) & test(=engine_matches_interpreter)) | (binary_id(tessera-engine) & test(=target_test::engine_lowering_report)))"}
       ]
     }
   else
