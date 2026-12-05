@@ -133,7 +133,12 @@ impl Pins {
         let &[count, out, inp] = shape else {
             return None;
         };
-        let first = share.and_then(|s| s.outer_axis).map_or(0, |[f, _, _]| f);
+        // First expert of an axis-0 split or slice.
+        let first = match share {
+            Some(s) if s.axis == 0 => s.first,
+            Some(s) => s.outer_axis.map_or(0, |[f, _, _]| f),
+            None => 0,
+        };
         let picked = widths.get(first..first + count)?;
         Some(tessera_mem::trellis::mixed_bytes(inp, out, picked))
     }
