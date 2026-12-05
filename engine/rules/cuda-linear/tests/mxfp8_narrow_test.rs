@@ -6,7 +6,7 @@ use tessera_cuda_linear as _;
 
 use tessera_device_linear as _;
 
-use common::{assert_close, cuda_settings, gpu_out, names, rand_tensor, ref_out};
+use common::{assert_close, cuda_settings, gpu_out, names, rand_tensor, ref_out, without_prefix};
 use tessera_graph::DimName::Rows;
 use tessera_graph::{
     Act, DType, Dim, DimExpr, Graph, Node, NodeId, Op, PathSeg, Row, Stage, TensorType,
@@ -196,7 +196,7 @@ fn check_parity(
         } else {
             Compute::Exact
         });
-    let plan = lower(&g, 0, &[(Rows, 1)], &dev).expect("lower");
+    let plan = without_prefix(&g, 1, &dev, "fast_gemv");
     let label = format!("1x{ns:?}x{k} x_bf16={x_bf16} y_bf16={y_bf16}");
     let got = names(&plan);
     assert!(got.contains(&want_kernel), "{label} lowered to {got:?}");
