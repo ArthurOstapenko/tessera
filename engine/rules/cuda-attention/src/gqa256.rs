@@ -55,10 +55,7 @@ struct GqaKnobs {
 
 impl GqaKnobs {
     fn at(tree: &Tree, rows: usize, exact: bool) -> Self {
-        let target = tessera_lower::module::Target {
-            rows: rows as u64,
-            chip: &tree.chip,
-        };
+        let target = super::tune::plan_target(tree, rows);
         if exact {
             let t = ExactTune::at(&tree.knobs, target);
             Self {

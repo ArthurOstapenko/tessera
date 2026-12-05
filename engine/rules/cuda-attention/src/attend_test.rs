@@ -7,6 +7,17 @@ use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, INT4_FORM};
 use tessera_lower::kept;
 use tessera_lower::{Device, Pins, Tree, Wants};
 
+fn push_node(g: &mut Graph, op: Op, args: Vec<NodeId>, ty: TensorType) -> NodeId {
+    let id = NodeId(g.nodes.len() as u32);
+    g.nodes.push(Node {
+        op,
+        args,
+        ty,
+        numerics: None,
+    });
+    id
+}
+
 fn ring_graph(heads: u64, kv_heads: u64, width: u64, mla: bool) -> Graph {
     let mut g = Graph::new(vec![
         Dim::bounded(Seqs, 2),
@@ -20,69 +31,38 @@ fn ring_graph(heads: u64, kv_heads: u64, width: u64, mla: bool) -> Graph {
     let kv_ty = TensorType::new([Rows, KvHeads, HeadDim], DType::F32);
     let kept_ty = TensorType::new([Seqs, Context, KvHeads, HeadDim], DType::F32);
     let ids_ty = TensorType::new([Rows], DType::U32);
-    let push = |g: &mut Graph, op: Op, args: Vec<NodeId>, ty: TensorType| -> NodeId {
-        let id = NodeId(g.nodes.len() as u32);
-        g.nodes.push(Node {
-            op,
-            args,
-            ty,
-            numerics: None,
-        });
-        id
-    };
     let inp = |port| Op::Input { entry: 0, port };
-    let q = push(&mut g, inp(0), vec![], q_ty.clone());
-    let k_in = push(&mut g, inp(1), vec![], kv_ty.clone());
+    let pt = |role, ty| Port { role, ty };
+    let q = push_node(&mut g, inp(0), vec![], q_ty.clone());
+    let k_in = push_node(&mut g, inp(1), vec![], kv_ty.clone());
     let (v_in, s_i, p_i, mut ports) = if mla {
         (
             k_in,
             2,
             3,
-            vec![
-                Port {
-                    role: Role::Tokens,
-                    ty: q_ty.clone(),
-                },
-                Port {
-                    role: Role::Tokens,
-                    ty: kv_ty,
-                },
-            ],
+            vec![pt(Role::Tokens, q_ty.clone()), pt(Role::Tokens, kv_ty)],
         )
     } else {
-        let v = push(&mut g, inp(2), vec![], kv_ty.clone());
+        let v = push_node(&mut g, inp(2), vec![], kv_ty.clone());
         (
             v,
             3,
             4,
             vec![
-                Port {
-                    role: Role::Tokens,
-                    ty: q_ty.clone(),
-                },
-                Port {
-                    role: Role::Tokens,
-                    ty: kv_ty.clone(),
-                },
-                Port {
-                    role: Role::Tokens,
-                    ty: kv_ty,
-                },
+                pt(Role::Tokens, q_ty.clone()),
+                pt(Role::Tokens, kv_ty.clone()),
+                pt(Role::Tokens, kv_ty),
             ],
         )
     };
-    ports.push(Port {
-        role: Role::Slots,
-        ty: ids_ty.clone(),
-    });
-    ports.push(Port {
-        role: Role::Positions,
-        ty: ids_ty.clone(),
-    });
-    let slots = push(&mut g, inp(s_i), vec![], ids_ty.clone());
-    let pos = push(&mut g, inp(p_i), vec![], ids_ty);
+    ports.extend([
+        pt(Role::Slots, ids_ty.clone()),
+        pt(Role::Positions, ids_ty.clone()),
+    ]);
+    let slots = push_node(&mut g, inp(s_i), vec![], ids_ty.clone());
+    let pos = push_node(&mut g, inp(p_i), vec![], ids_ty);
     g.kept.push(kept_ty.clone());
-    let k = push(
+    let k = push_node(
         &mut g,
         Op::Append(0),
         vec![k_in, slots, pos],
@@ -92,7 +72,7 @@ fn ring_graph(heads: u64, kv_heads: u64, width: u64, mla: bool) -> Graph {
         k
     } else {
         g.kept.push(kept_ty.clone());
-        push(&mut g, Op::Append(1), vec![v_in, slots, pos], kept_ty)
+        push_node(&mut g, Op::Append(1), vec![v_in, slots, pos], kept_ty)
     };
     let op = Op::Attend(Attend {
         mask: Mask::Back(511),
@@ -102,7 +82,7 @@ fn ring_graph(heads: u64, kv_heads: u64, width: u64, mla: bool) -> Graph {
         sinks: false,
         rel_bias: false,
     });
-    let out = push(&mut g, op, vec![q, k, v, slots, pos], q_ty);
+    let out = push_node(&mut g, op, vec![q, k, v, slots, pos], q_ty);
     g.entries.push(Entry {
         kind: EntryKind::Step,
         inputs: ports,
@@ -369,55 +349,46 @@ fn indexer_graph() -> Graph {
     let kept_ty = TensorType::new([Seqs, Context, HeadDim], DType::F32);
     let w_ty = TensorType::new([Rows, KvHeads, Heads], DType::F32);
     let ids_ty = TensorType::new([Rows], DType::U32);
-    let push = |g: &mut Graph, op: Op, args: Vec<NodeId>, ty: TensorType| -> NodeId {
-        let id = NodeId(g.nodes.len() as u32);
-        g.nodes.push(Node {
-            op,
-            args,
-            ty,
-            numerics: None,
-        });
-        id
-    };
     let inp = |port| Op::Input { entry: 0, port };
-    let q = push(&mut g, inp(0), vec![], q_ty.clone());
-    let k_in = push(&mut g, inp(1), vec![], k_in_ty.clone());
-    let w = push(&mut g, inp(2), vec![], w_ty.clone());
-    let slots = push(&mut g, inp(3), vec![], ids_ty.clone());
-    let pos = push(&mut g, inp(4), vec![], ids_ty.clone());
+    let pt = |role, ty| Port { role, ty };
+    let q = push_node(&mut g, inp(0), vec![], q_ty.clone());
+    let k_in = push_node(&mut g, inp(1), vec![], k_in_ty.clone());
+    let w = push_node(&mut g, inp(2), vec![], w_ty.clone());
+    let slots = push_node(&mut g, inp(3), vec![], ids_ty.clone());
+    let pos = push_node(&mut g, inp(4), vec![], ids_ty.clone());
     g.kept.push(kept_ty.clone());
-    let k_app = push(&mut g, Op::Append(0), vec![k_in, slots, pos], kept_ty);
-    let k_gath = push(
+    let k_app = push_node(&mut g, Op::Append(0), vec![k_in, slots, pos], kept_ty);
+    let k_gath = push_node(
         &mut g,
         Op::Select(Select::Gather),
         vec![k_app, slots],
         TensorType::new([Rows, Context, HeadDim], DType::F32),
     );
-    let hits = push(
+    let hits = push_node(
         &mut g,
         Op::Matmul,
         vec![q, k_gath],
         TensorType::new([Rows, Heads, Context], DType::F32),
     );
-    let relu = push(
+    let relu = push_node(
         &mut g,
         Op::Row(tessera_graph::Row(vec![Stage::Act(Act::Relu)])),
         vec![hits],
         TensorType::new([Rows, Heads, Context], DType::F32),
     );
-    let perm = push(
+    let perm = push_node(
         &mut g,
         Op::View(View::Permute(vec![0, 2, 1])),
         vec![relu],
         TensorType::new([Rows, Context, Heads], DType::F32),
     );
-    let scored = push(
+    let scored = push_node(
         &mut g,
         Op::Matmul,
         vec![perm, w],
         TensorType::new([Rows, Context], DType::F32),
     );
-    let out = push(
+    let out = push_node(
         &mut g,
         Op::Row(tessera_graph::Row(vec![Stage::Causal])),
         vec![scored, pos],
@@ -426,26 +397,11 @@ fn indexer_graph() -> Graph {
     g.entries.push(Entry {
         kind: EntryKind::Step,
         inputs: vec![
-            Port {
-                role: Role::Tokens,
-                ty: q_ty,
-            },
-            Port {
-                role: Role::Tokens,
-                ty: k_in_ty,
-            },
-            Port {
-                role: Role::Tokens,
-                ty: w_ty,
-            },
-            Port {
-                role: Role::Slots,
-                ty: ids_ty.clone(),
-            },
-            Port {
-                role: Role::Positions,
-                ty: ids_ty,
-            },
+            pt(Role::Tokens, q_ty),
+            pt(Role::Tokens, k_in_ty),
+            pt(Role::Tokens, w_ty),
+            pt(Role::Slots, ids_ty.clone()),
+            pt(Role::Positions, ids_ty),
         ],
         outputs: vec![Output {
             role: Role::Logits,
@@ -621,4 +577,139 @@ fn reducer_override_storage() {
         std::fs::remove_file(files.path(f32_key)).unwrap();
     }
     std::fs::remove_dir(dir).unwrap();
+}
+
+fn double_rows_in(g: &mut Graph) {
+    use tessera_graph::DimExpr;
+    let two = DimExpr::Mul(Box::new(Rows.into()), Box::new(2.into()));
+    let it = g.entries[0]
+        .inputs
+        .iter_mut()
+        .map(|p| &mut p.ty.shape.0)
+        .chain(g.nodes.iter_mut().map(|n| &mut n.ty.shape.0));
+    for s in it {
+        for d in s {
+            if *d == DimExpr::Dim(Rows) {
+                *d = two.clone();
+            }
+        }
+    }
+}
+
+fn draft_cuda_text(d: &Draft) -> &'static str {
+    match d.kernel.source() {
+        Source::Fixed { text, .. } => text[Backend::Cuda],
+        Source::Made(_) => "",
+    }
+}
+
+fn check_stage_knobs() {
+    use super::stage::STAGE_KERNEL;
+    use super::stage_test::{cuda_dev, paged_tree, sparse_mla};
+    type Check = fn(&Tree, T) -> Option<Result<Vec<Draft>, String>>;
+
+    assert!(tessera_lower::knob_faults().is_empty());
+    assert_eq!(
+        tessera_lower::module::bare_bounds(STAGE_KERNEL, Backend::Cuda),
+        0
+    );
+    let (sg, sdev) = (sparse_mla(64, 2048), cuda_dev());
+    for (rule, check) in [
+        ("fast_mla_attend", check_mla as Check),
+        ("fast_mla_attend_64", check_mla64 as Check),
+    ] {
+        for bad in [0, 7] {
+            assert!(
+                sdev.clone()
+                    .knobs
+                    .parse(&format!("{rule}:host_stage_min_blocks={bad}"))
+                    .is_err()
+            );
+        }
+        let t_def = paged_tree(&sg, &sdev, 64);
+        let d_def = check(&t_def, t_def.outputs[0].0).unwrap().unwrap();
+        let mut ovr = sdev.clone();
+        ovr.knobs
+            .parse(&format!("{rule}:host_stage_min_blocks=6"))
+            .unwrap();
+        let t_ovr = paged_tree(&sg, &ovr, 64);
+        let d_ovr = check(&t_ovr, t_ovr.outputs[0].0).unwrap().unwrap();
+        assert!(!draft_cuda_text(&d_def[0]).starts_with("#define MLA_STAGE_MIN_BLOCKS"));
+        assert!(draft_cuda_text(&d_ovr[0]).starts_with("#define MLA_STAGE_MIN_BLOCKS 6\n"));
+        assert_ne!(d_def[0].kernel.load_key(), d_ovr[0].kernel.load_key());
+    }
+    let mut sg2 = sparse_mla(64, 2048);
+    double_rows_in(&mut sg2);
+    for (scope, hit) in [(16, true), (32, false)] {
+        let mut d = sdev.clone();
+        d.knobs
+            .parse(&format!(
+                "fast_mla_attend_64:host_stage_min_blocks=6,rows={scope}..{scope}"
+            ))
+            .unwrap();
+        let t = paged_tree(&sg2, &d, 16);
+        let drafts = check_mla64(&t, t.outputs[0].0).unwrap().unwrap();
+        assert_eq!(
+            draft_cuda_text(&drafts[0]).starts_with("#define MLA_STAGE_MIN_BLOCKS 6\n"),
+            hit
+        );
+    }
+}
+
+fn check_attend_scoping() {
+    type Check = fn(&Tree, T) -> Option<Result<Vec<Draft>, String>>;
+    let base = Device::default().pinned(Pins::default().kept(FP8_FORM));
+    let mut g_mla = ring_graph(64, 1, MLA_WIDTH as u64, true);
+    let mut g_gqa = ring_graph(16, 4, GQA_WIDTH as u64, false);
+    let mut g_idx = indexer_graph();
+    for g in [&mut g_mla, &mut g_gqa, &mut g_idx] {
+        g.dims[1] = Dim::bounded(Rows, 64);
+        double_rows_in(g);
+    }
+    for (g, check, spec, needle) in [
+        (
+            &g_mla,
+            check_mla as Check,
+            "fast_mla_attend:min_blocks=3",
+            "#define MLA_MIN_BLOCKS 3\n",
+        ),
+        (
+            &g_mla,
+            check_mla64 as Check,
+            "fast_mla_attend_64:min_blocks=2",
+            "#define MLA64_MIN_BLOCKS 2\n",
+        ),
+        (
+            &g_gqa,
+            check_gqa as Check,
+            "fast_gqa_attend:min_blocks=3",
+            "#define GQA_MIN_BLOCKS 3\n",
+        ),
+        (
+            &g_idx,
+            check_indexer as Check,
+            "fast_indexer:qt_min_blocks=3",
+            "#define IDX_QT_MIN_BLOCKS 3\n",
+        ),
+    ] {
+        for (scope, hit) in [(2, true), (4, false)] {
+            let mut d = base.clone();
+            d.knobs
+                .parse(&format!("{spec},rows={scope}..{scope}"))
+                .unwrap();
+            let t = ring_tree(g, &d, 2);
+            let drafts = check(&t, t.outputs[0].0).unwrap().unwrap();
+            assert_eq!(
+                draft_cuda_text(&drafts[0]).starts_with(needle),
+                hit,
+                "{spec} scope={scope}"
+            );
+        }
+    }
+}
+
+#[test]
+fn plan_rows_scoping() {
+    check_stage_knobs();
+    check_attend_scoping();
 }

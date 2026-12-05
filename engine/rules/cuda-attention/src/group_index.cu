@@ -160,7 +160,14 @@ static __device__ __forceinline__ void gi_pool_write_group(
     gi_norm_rope_group(s_pool, s_sum, grp, dst, kn, tid, dim, start, rope, base_p, kn_bf16, g_bf16, eps, theta, local_sq);
 }
 
-extern "C" __global__ __launch_bounds__(128) void tessera_group_pool(
+#define GI_POOL_THREADS 128
+#ifdef GI_POOL_MIN_BLOCKS
+#define GI_POOL_BOUNDS __launch_bounds__(GI_POOL_THREADS, GI_POOL_MIN_BLOCKS)
+#else
+#define GI_POOL_BOUNDS __launch_bounds__(GI_POOL_THREADS)
+#endif
+
+extern "C" __global__ GI_POOL_BOUNDS void tessera_group_pool(
     const void* kv, const void* kg, const void* ape, const void* kn,
     const u32* slots, const u32* positions, const float* raw_in, float* raw_out, void* grp,
     const u32* page_table, u32 mode, u32 seqs, u32 rows, u32 max_groups,
@@ -685,7 +692,8 @@ static __device__ __forceinline__ void gi_topk_body(
     }
 }
 
-extern "C" __global__ __launch_bounds__(256) void tessera_group_batch(
+#define GI_BATCH_THREADS 256
+extern "C" __global__ __launch_bounds__(GI_BATCH_THREADS) void tessera_group_batch(
     const void* q, const void* hw, const void* grp,
     const u32* slots, const u32* positions, float* scores, u32* out,
     const u32* page_table, u32 mode, u32 m0, u32 nm, u32 max_groups,

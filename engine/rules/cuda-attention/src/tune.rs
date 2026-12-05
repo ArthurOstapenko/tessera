@@ -1,5 +1,13 @@
 use super::{AttendKind, Tree};
+use tessera_graph::DimName;
 use tessera_lower::module::Target;
+
+pub(super) fn plan_target<'a>(tree: &'a Tree<'_>, fallback: usize) -> Target<'a> {
+    Target {
+        rows: tree.size(DimName::Rows).unwrap_or(fallback as u64),
+        chip: &tree.chip,
+    }
+}
 
 tessera_lower::knob_table! {
     kernel "fast_mla_attend" as MlaTune;
@@ -14,6 +22,7 @@ tessera_lower::knob_table! {
     i4_wide_min_heads = 32, knob 32..=128;
     host_stage_min_rows = 16, knob 0..=4096;
     host_stage_mb = 48, knob 1..=512;
+    host_stage_min_blocks, knob 1..=6, unset;
 }
 
 tessera_lower::knob_table! {
@@ -26,6 +35,7 @@ tessera_lower::knob_table! {
     reduce_threads = 160, knob 32..=1024;
     host_stage_min_rows = 16, knob 0..=4096;
     host_stage_mb = 48, knob 1..=512;
+    host_stage_min_blocks, knob 1..=6, unset;
 }
 
 tessera_lower::knob_table! {
@@ -75,10 +85,7 @@ macro_rules! dispatch {
 
 impl<'a> AttendTune<'a> {
     pub(super) fn at(tree: &'a Tree, kind: AttendKind, rows: usize) -> Self {
-        let target = Target {
-            rows: rows as u64,
-            chip: &tree.chip,
-        };
+        let target = plan_target(tree, rows);
         match kind {
             AttendKind::Mla => Self::Mla(MlaTune::at(&tree.knobs, target)),
             AttendKind::Mla64 | AttendKind::Mla64NoPe => {
@@ -143,12 +150,16 @@ impl<'a> AttendTune<'a> {
             Self::Gqa(_) => 48,
         }
     }
+
+    pub(super) fn host_stage_min_blocks(self) -> Option<usize> {
+        match self {
+            Self::Mla(t) => t.host_stage_min_blocks(),
+            Self::Mla64(t) => t.host_stage_min_blocks(),
+            Self::Gqa(_) => None,
+        }
+    }
 }
 
 pub(super) fn indexer<'a>(tree: &'a Tree<'_>, rows: usize) -> IndexerTune<'a> {
-    let target = Target {
-        rows: rows as u64,
-        chip: &tree.chip,
-    };
-    IndexerTune::at(&tree.knobs, target)
+    IndexerTune::at(&tree.knobs, plan_target(tree, rows))
 }

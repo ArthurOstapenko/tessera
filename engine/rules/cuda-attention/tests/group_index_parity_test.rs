@@ -3,6 +3,8 @@
 use tessera_attention as _;
 use tessera_cuda_attention as _;
 
+mod common;
+
 use std::collections::BTreeSet;
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_gpukit::platform::{Asked, Platform};
@@ -400,5 +402,42 @@ fn check_candidates(
     assert!(
         overlap >= min_overlap,
         "{tag}: candidate overlap {overlap:.4} ({matched}/{total_valid}) below {min_overlap}"
+    );
+}
+
+#[test]
+fn group_index_pool_knob() {
+    assert!(tessera_lower::knob_faults().is_empty());
+    assert_eq!(
+        tessera_lower::module::bare_bounds(include_str!("../src/group_index.cu"), Backend::Cuda),
+        0
+    );
+    let (g, dev, sz) = (
+        index_graph(2, 256, 8, 32),
+        cuda_sm120(),
+        [(Rows, 16), (Seqs, 2), (Context, 256)],
+    );
+    common::assert_min_blocks_knob(
+        &g,
+        &sz,
+        &dev,
+        ("fast_group_pool", &["fast_group_index"]),
+        "fast_group_index:pool_min_blocks=12",
+        &[
+            "fast_group_index:pool_min_blocks=0",
+            "fast_group_index:pool_min_blocks=13",
+        ],
+        ("GI_POOL_MIN_BLOCKS", 12),
+    );
+    let mut g2 = index_graph(2, 256, 8, 32);
+    common::double_rows(&mut g2);
+    common::assert_rows_scope(
+        &g2,
+        &sz,
+        &dev,
+        "fast_group_pool",
+        &["fast_group_index:pool_min_blocks=12"],
+        "#define GI_POOL_MIN_BLOCKS 12\n",
+        16,
     );
 }

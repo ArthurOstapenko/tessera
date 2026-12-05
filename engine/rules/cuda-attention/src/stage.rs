@@ -125,8 +125,9 @@ const STAGE_MIN_CAP: usize = 256;
 
 tessera_device::device_module!(pub(super) stage_text = Cuda("stage.cu", STAGE_KERNEL, LOCAL));
 
-fn stage_source() -> Source {
-    let text = stage_text();
+fn stage_source(k: &StageHost) -> Source {
+    let def = k.min_blocks.map(|v| ("MLA_STAGE_MIN_BLOCKS", v as usize));
+    let text = tessera_device::cuda_prefixed(stage_text(), def);
     Source::Fixed {
         text: ByBackend::from_fn(|_| text),
         entry: STAGE_ENTRY,
@@ -157,10 +158,10 @@ pub(super) fn stage_cap(rows: usize, picks: usize, row_bytes: usize, budget_byte
     emits = stage_emits,
     needs = stage_needs(),
     order = Order::PerConfig,
-    source = stage_source(),
+    source = stage_source(self),
     launches = stage_launches,
     load = stage_load,
-    load_key = tessera_lower::load_key((self.rows, self.picks, self.cap, self.row_bytes, self.context, self.kept.name())),
+    load_key = tessera_lower::load_key((self.rows, self.picks, self.cap, self.row_bytes, self.context, self.kept.name(), self.min_blocks)),
     unproven,
 )]
 pub(super) struct StageHost {
@@ -175,6 +176,7 @@ pub(super) struct StageHost {
     pub(super) ids_off: usize,
     pub(super) kv_off: usize,
     pub(super) kv_form: &'static dyn Stored,
+    pub(super) min_blocks: Option<u32>,
 }
 
 impl StageHost {
@@ -220,6 +222,7 @@ impl StageHost {
             ids_off,
             kv_off,
             kv_form,
+            min_blocks: tune.host_stage_min_blocks().map(|v| v as u32),
         };
         Some((kernel, total_words))
     }

@@ -6,7 +6,7 @@ use tessera_lower::kept;
 use tessera_lower::{Arg, Device, Limits, Pins, Platform, Read, Tree, Wants};
 use tessera_trace::{DType, Dim, EntryKind, Graph, Mask, Model, Port, Role, TensorType};
 
-fn sparse_mla(heads: u64, picks: u64) -> Graph {
+pub(super) fn sparse_mla(heads: u64, picks: u64) -> Graph {
     let m = Model::new(vec![
         Dim::bounded(Seqs, 2),
         Dim::bounded(Rows, 256),
@@ -48,7 +48,7 @@ fn sparse_mla(heads: u64, picks: u64) -> Graph {
     m.finish([(Role::Logits, &out)])
 }
 
-fn paged_tree<'a>(g: &'a Graph, dev: &Device, rows: u64) -> Tree<'a> {
+pub(super) fn paged_tree<'a>(g: &'a Graph, dev: &Device, rows: u64) -> Tree<'a> {
     let mut t = Tree::upto(
         g,
         0,
@@ -65,7 +65,7 @@ fn paged_tree<'a>(g: &'a Graph, dev: &Device, rows: u64) -> Tree<'a> {
     t
 }
 
-fn cuda_dev() -> Device {
+pub(super) fn cuda_dev() -> Device {
     let mut plat = Platform::host(Limits {
         lanes: 32,
         group_bytes: 48 * 1024,

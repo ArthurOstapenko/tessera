@@ -20,6 +20,7 @@ tessera_lower::knob_table! {
     kernel "fast_group_index";
     score_batch, knob 1..=2048, dynamic;
     tile_groups, knob 32..=8192, dynamic;
+    pool_min_blocks, knob 1..=12, unset;
 }
 
 /// Wide loads each pool thread moves per row.
@@ -29,9 +30,10 @@ const POOL_ROW_EXPONENTS: f64 = 2.0;
 
 tessera_device::device_module!(gi_text = Cuda("group_index.cu", KERNEL_GI, LOCAL));
 
-fn gi_source(entry: &'static str) -> Source {
+fn gi_source(entry: &'static str, def: Option<(&'static str, usize)>) -> Source {
+    let text = tessera_device::cuda_prefixed(gi_text(), def);
     Source::Fixed {
-        text: ByBackend::from_fn(|_| gi_text()),
+        text: ByBackend::from_fn(|_| text),
         entry,
     }
 }
@@ -70,11 +72,11 @@ fn g_bytes(fmt: u8) -> usize {
     emits = gpool_emits,
     needs = gpool_needs(),
     order = Order::PerConfig,
-    source = gi_source("tessera_group_pool"),
+    source = gi_source("tessera_group_pool", self.min_blocks.map(|v| ("GI_POOL_MIN_BLOCKS", v as usize))),
     launches = gpool_launches,
     commit = gpool_commit,
     load = gpool_load,
-    load_key = tessera_lower::load_key(((self.seqs, self.rows, self.context, self.max_groups, self.ratio, self.dim, self.rope, self.keeping as u8), (self.kept.name(), self.kv_bf16, self.kg_bf16, self.ape_bf16, self.kn_bf16, self.g_fmt))),
+    load_key = tessera_lower::load_key(((self.seqs, self.rows, self.context, self.max_groups, self.ratio, self.dim, self.rope, self.keeping as u8), (self.kept.name(), self.kv_bf16, self.kg_bf16, self.ape_bf16, self.kn_bf16, self.g_fmt, self.min_blocks))),
     unproven,
 )]
 struct FastGroupPool {
@@ -94,6 +96,7 @@ struct FastGroupPool {
     ape_bf16: bool,
     kn_bf16: bool,
     g_fmt: u8,
+    min_blocks: Option<u32>,
 }
 
 fn gpool_needs() -> Needs {
@@ -228,7 +231,7 @@ fn gpool_launches(k: &FastGroupPool, step: &Step) -> Vec<Launch> {
     emits = gbatch_emits,
     needs = gbatch_needs(self),
     order = Order::PerConfig,
-    source = gi_source("tessera_group_batch"),
+    source = gi_source("tessera_group_batch", None),
     launches = gbatch_launches,
     load = gbatch_load,
     load_key = tessera_lower::load_key(((self.rows, self.max_groups, self.context, self.ratio, self.heads, self.dim, self.tile_groups), (self.group_topk, self.cand_topk, self.kept.name(), self.q_bf16, self.hw_bf16, self.g_fmt, self.tc))),
@@ -389,11 +392,7 @@ fn check_group_index(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         && site.heads.is_multiple_of(16)
         && site.dim == 128
         && (128usize / ratio).is_multiple_of(8);
-    let target = tessera_lower::module::Target {
-        rows: rows as u64,
-        chip: &tree.chip,
-    };
-    let tune = Tune::at(&tree.knobs, target);
+    let tune = Tune::at(&tree.knobs, super::tune::plan_target(tree, rows));
     let auto_batch = {
         let b = (SCRATCH_FLOATS / max_groups).clamp(1, rows);
         if b >= 8 { (b / 8) * 8 } else { b }
@@ -423,6 +422,7 @@ fn check_group_index(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         ape_bf16,
         kn_bf16,
         g_fmt,
+        min_blocks: tune.pool_min_blocks().map(|v| v as u32),
     };
     let d0 = Draft::new(
         pool,

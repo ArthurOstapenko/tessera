@@ -319,7 +319,13 @@ static __device__ __forceinline__ void qsa_pool_and_finish(
     }
 }
 
-extern "C" __global__ __launch_bounds__(QSA_KEY_THREADS) void tessera_qsa_keys(
+#ifdef QSA_KEY_MIN_BLOCKS
+#define QSA_KEY_BOUNDS __launch_bounds__(QSA_KEY_THREADS, QSA_KEY_MIN_BLOCKS)
+#else
+#define QSA_KEY_BOUNDS __launch_bounds__(QSA_KEY_THREADS)
+#endif
+
+extern "C" __global__ QSA_KEY_BOUNDS void tessera_qsa_keys(
     const void* k_ptr, const void* kn_ptr, float* out, const u32* page_table,
     const void* k_host, float theta, float eps, u32 seqs, u32 max_blocks,
     u32 live_keys, u32 dim, u32 compress, u32 rotary, u32 ctx_param, u32 page_shift,
@@ -338,7 +344,7 @@ extern "C" __global__ __launch_bounds__(QSA_KEY_THREADS) void tessera_qsa_keys(
         kn_bf16, 0u, has_mrope, interleaved, axes, s0, s1, s2, mrope_stride);
 }
 
-extern "C" __global__ __launch_bounds__(QSA_KEY_THREADS) void tessera_qsa_keys_inc(
+extern "C" __global__ QSA_KEY_BOUNDS void tessera_qsa_keys_inc(
     const void* k_ptr, const void* kn_ptr, const u32* slots, const u32* positions,
     void* bk_ptr, const u32* page_table, const void* k_host, void* bk_host,
     float theta, float eps, u32 seqs, u32 max_blocks, u32 live_rows,
@@ -895,7 +901,12 @@ static __device__ __forceinline__ void qsa_topk_expand_body(
         }                                                                                          \
     }
 
-QSA_BATCH_KERNEL(tessera_qsa_batch_v2, __launch_bounds__(QSA_BATCH_THREADS), qsa_batch_smem, qsa_score_body)
+#ifdef QSA_BATCH_MIN_BLOCKS
+#define QSA_BATCH_BOUNDS __launch_bounds__(QSA_BATCH_THREADS, QSA_BATCH_MIN_BLOCKS)
+#else
+#define QSA_BATCH_BOUNDS __launch_bounds__(QSA_BATCH_THREADS)
+#endif
+QSA_BATCH_KERNEL(tessera_qsa_batch_v2, QSA_BATCH_BOUNDS, qsa_batch_smem, qsa_score_body)
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 QSA_BATCH_KERNEL(

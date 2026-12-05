@@ -5,7 +5,7 @@
 use tessera_device::Backend;
 use tessera_gpukit::platform::{Asked, Platform};
 use tessera_graph::DimName::{Context, HeadDim, Heads, KvHeads, Picks, Rows, Seqs};
-use tessera_graph::{DType, Dim, EntryKind, Graph, Mask, PathSeg, Port, Role, TensorType};
+use tessera_graph::{DType, Dim, DimExpr, EntryKind, Graph, Mask, PathSeg, Port, Role, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::Load;
 use tessera_lower::{Arg, Compute, Device, Limits, Pins, Plan, kept, lower};
@@ -376,4 +376,84 @@ pub fn cuda_dev(arch: &str, compute: Compute) -> Device {
             memory: 128 << 30,
         }))
         .with_compute(compute)
+}
+
+pub fn double_rows(g: &mut Graph) {
+    let two = DimExpr::Mul(Box::new(Rows.into()), Box::new(2.into()));
+    let shapes = g.entries[0]
+        .inputs
+        .iter_mut()
+        .map(|p| &mut p.ty.shape.0)
+        .chain(g.nodes.iter_mut().map(|n| &mut n.ty.shape.0));
+    for s in shapes {
+        for d in s {
+            if *d == DimExpr::Dim(Rows) {
+                *d = two.clone();
+            }
+        }
+    }
+}
+
+pub fn cuda_text(s: &tessera_lower::Step) -> &'static str {
+    match s.kernel.source() {
+        tessera_lower::Source::Fixed { text, .. } => text[Backend::Cuda],
+        tessera_lower::Source::Made(_) => "",
+    }
+}
+
+pub fn step_named<'a>(p: &'a Plan, name: &str) -> &'a tessera_lower::Step {
+    p.steps.iter().find(|s| s.kernel.name() == name).unwrap()
+}
+
+pub fn assert_rows_scope(
+    g: &Graph,
+    sz: &[(tessera_graph::DimName, u64)],
+    base: &Device,
+    step: &str,
+    specs: &[&str],
+    needle: &str,
+    plan_rows: u64,
+) {
+    for (scope, hit) in [(plan_rows, true), (plan_rows * 2, false)] {
+        let mut d = base.clone();
+        for spec in specs {
+            d.knobs
+                .parse(&format!("{spec},rows={scope}..{scope}"))
+                .unwrap();
+        }
+        let p = lower(g, 0, sz, &d).unwrap();
+        assert_eq!(
+            cuda_text(step_named(&p, step)).starts_with(needle),
+            hit,
+            "{step} scope={scope}"
+        );
+    }
+}
+
+pub fn assert_min_blocks_knob(
+    g: &Graph,
+    sz: &[(tessera_graph::DimName, u64)],
+    dev: &Device,
+    target: (&str, &[&str]),
+    spec: &str,
+    bad: &[&str],
+    expect: (&str, u32),
+) {
+    let (step, untouched) = target;
+    let prefix = format!("#define {}", expect.0);
+    let needle = format!("{prefix} {}\n", expect.1);
+    for b in bad {
+        assert!(dev.clone().knobs.parse(b).is_err(), "{b} should fail");
+    }
+    let p_def = lower(g, 0, sz, dev).unwrap();
+    let mut ovr = dev.clone();
+    ovr.knobs.parse(spec).unwrap();
+    let p_ovr = lower(g, 0, sz, &ovr).unwrap();
+    let (s_def, s_ovr) = (step_named(&p_def, step), step_named(&p_ovr, step));
+    assert!(!cuda_text(s_def).starts_with(&prefix));
+    assert!(cuda_text(s_ovr).starts_with(&needle));
+    assert_ne!(s_def.kernel.load_key(), s_ovr.kernel.load_key());
+    for other in untouched {
+        assert!(!cuda_text(step_named(&p_ovr, other)).starts_with(&prefix));
+    }
 }

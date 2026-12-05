@@ -539,3 +539,35 @@ fn gqa256_r3_regressions() {
         );
     }
 }
+
+#[test]
+fn gqa256_plan_rows_scoping() {
+    let mut g = ragged_gqa256_graph(2, 128, 64, 24, 2, 32, false);
+    common::double_rows(&mut g);
+    let sz = [(Seqs, 2), (Context, 128), (Rows, 16)];
+    for (compute, rule, needle) in [
+        (
+            Compute::Bf16,
+            "fast_gqa256_attend",
+            "#define GQA256_MIN_BLOCKS 4\n",
+        ),
+        (
+            Compute::Exact,
+            "fast_gqa256_f32_attend",
+            "#define GQA256_F32_MIN_BLOCKS 4\n",
+        ),
+    ] {
+        let base = cuda_dev("sm_121")
+            .pinned(Pins::all(F32_FORM))
+            .with_compute(compute);
+        common::assert_rows_scope(
+            &g,
+            &sz,
+            &base,
+            rule,
+            &[&format!("{rule}:min_blocks=4")],
+            needle,
+            16,
+        );
+    }
+}

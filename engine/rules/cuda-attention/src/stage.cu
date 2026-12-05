@@ -2,6 +2,13 @@
 
 #if defined(TESSERA_CUDA)
 
+#ifndef MLA_STAGE_THREADS
+#define MLA_STAGE_THREADS 256
+#endif
+#ifndef MLA_STAGE_MIN_BLOCKS
+#define MLA_STAGE_MIN_BLOCKS 4
+#endif
+
 using namespace tessera;
 
 static __device__ __forceinline__ u32 stage_hash(u32 x) {
@@ -109,7 +116,7 @@ static __device__ __forceinline__ void stage_copy(
 }
 
 // Stages unique host KV rows into transient VRAM.
-extern "C" __global__ __launch_bounds__(256, 4) void tessera_mla_stage(
+extern "C" __global__ __launch_bounds__(MLA_STAGE_THREADS, MLA_STAGE_MIN_BLOCKS) void tessera_mla_stage(
     const void* kv_host, const u32* ids, const u32* slots, const u32* positions,
     const u32* page_table, u32* out, u32 phase, u32 rows, u32 keys, u32 context, u32 picks,
     u32 before, u32 after, u32 page_shift, u32 cap, u32 row_bytes, u32 stage_ids_off,
