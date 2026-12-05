@@ -222,7 +222,7 @@ fn run() -> Result<(), Failure> {
     (loaded.weights).each(|at, w| engine.load_weight(at, w))?;
     engine.ready()?;
     eprintln!(
-        "[kfly-capture] Hy4-flash manifest={:?} ready on {} in {:.1}s",
+        "[kfly-capture] manifest={:?} ready on {} in {:.1}s",
         manifest,
         engine.device(),
         t_load.elapsed().as_secs_f64()

@@ -179,7 +179,7 @@ fn open_hy4_dfly(load: &Load, settings: Settings, depth: usize) -> Result<(), St
     let (dev, dk, slots) = (engine.device(), pair.draft_k, o.slots);
     note!(
         o.progress,
-        "{dev}: loaded hy4 + dfly (k={dk}, slots {slots}) in {secs:.1} s"
+        "{dev}: loaded target + dfly (k={dk}, slots {slots}) in {secs:.1} s"
     );
     let own = recipe
         .shape

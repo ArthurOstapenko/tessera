@@ -160,12 +160,10 @@ pub(crate) fn budget(
 }
 
 /// Starts the answer to `prompt` on the model's generator.
-#[allow(clippy::too_many_arguments)]
 fn start(
     model: &Model,
     kind: Kind,
-    prompt: Vec<u32>,
-    images: Vec<Vec<u8>>,
+    (prompt, images): (Vec<u32>, Vec<Vec<u8>>),
     asked: Option<usize>,
     common: Common,
     parsing: Parsing,
@@ -265,8 +263,7 @@ fn complete(model: &Model, body: &[u8], ask: Option<Ask>) -> Result<Started, Ref
     start(
         model,
         Kind::Text,
-        prompt,
-        Vec::new(),
+        (prompt, Vec::new()),
         c.common.max_tokens,
         c.common,
         Parsing::default(),
@@ -331,8 +328,7 @@ fn chat(model: &Model, body: &[u8], ask: Option<Ask>) -> Result<Started, Refusal
     start(
         model,
         Kind::Chat,
-        prompt,
-        images,
+        (prompt, images),
         asked,
         c.common,
         parsing,
