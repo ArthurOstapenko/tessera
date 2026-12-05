@@ -1,5 +1,8 @@
 //! Chat templates, and parsers for the replies a model writes.
 
+mod config;
+#[cfg(test)]
+mod config_test;
 mod marks;
 #[cfg(test)]
 mod marks_test;
@@ -9,6 +12,7 @@ mod template;
 #[cfg(test)]
 mod template_test;
 
+pub use config::ChatSettings;
 pub use marks::{EDGE_MARK, PLAIN_MARK};
 pub use response::{Markers, ResponseEvent, ResponseParser, ResponseStream, repair_tool_args};
 pub use template::{FunctionCall, Message, MessagePart, RenderOptions, Template, ToolCall};

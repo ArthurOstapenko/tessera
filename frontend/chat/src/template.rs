@@ -146,30 +146,6 @@ pub struct RenderOptions<'a> {
     pub tools: &'a [serde_json::Value],
 }
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum SpecialToken {
-    Text(String),
-    Object { content: String },
-}
-
-impl SpecialToken {
-    fn text(self) -> String {
-        match self {
-            SpecialToken::Text(s) | SpecialToken::Object { content: s } => s,
-        }
-    }
-}
-
-/// Chat settings from `tokenizer_config.json`.
-#[derive(Deserialize)]
-struct TokenizerConfig {
-    chat_template: Option<String>,
-    bos_token: Option<SpecialToken>,
-    eos_token: Option<SpecialToken>,
-    tokenizer_class: Option<serde_json::Value>,
-}
-
 /// The time `strftime_now` reads. Tests and replays supply their own.
 pub type Clock = Arc<dyn Fn() -> jiff::Zoned + Send + Sync>;
 
@@ -639,24 +615,13 @@ impl Template {
         dir: &Path,
         text: &str,
     ) -> Result<Option<Self>, Box<dyn Error + Send + Sync>> {
-        let config: TokenizerConfig = serde_json::from_str(text)?;
-        // Newer repositories keep the template in its own file.
-        let source = match config.chat_template {
-            Some(source) => Some(source),
-            None => std::fs::read_to_string(dir.join("chat_template.jinja"))
-                .ok()
-                .or_else(|| {
-                    std::fs::read_to_string(
-                        dir.join("tokenizer-compat").join("chat_template.jinja"),
-                    )
-                    .ok()
-                }),
-        };
-        let bos = config.bos_token.map(SpecialToken::text);
-        let eos = config.eos_token.map(SpecialToken::text);
-        let class = config.tokenizer_class.as_ref().and_then(|c| c.as_str());
-        Ok(match source {
-            Some(source) => Some(Self::new(source)?.with_tokens(bos, eos).marking(class)),
+        let c = crate::ChatSettings::read(dir, text)?;
+        Ok(match c.source {
+            Some(source) => Some(
+                Self::new(source)?
+                    .with_tokens(c.bos_token, c.eos_token)
+                    .marking(c.class.as_deref()),
+            ),
             None => None,
         })
     }

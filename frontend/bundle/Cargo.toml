@@ -11,11 +11,11 @@ tessera-engine = { workspace = true }
 tessera-checkpoint = { workspace = true }
 tessera-overlay = { workspace = true }
 tessera-tokenize = { workspace = true }
+tessera-chat = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 rmp-serde = "1"
 scattered-collect = "0.22"
 
 [dev-dependencies]
-tessera-chat = { workspace = true }
 tessera-testkit = { workspace = true }

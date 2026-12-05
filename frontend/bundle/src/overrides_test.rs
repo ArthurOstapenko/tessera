@@ -1,6 +1,6 @@
 //! Config reads: file, recipe table, or a named failure.
 
-use crate::{ChatConfig, Overrides};
+use crate::Overrides;
 use std::path::Path;
 
 #[test]
@@ -28,17 +28,4 @@ fn reads_or_fails() {
     assert_eq!(read(&Overrides::new(files)).unwrap(), 2560);
     let none = Overrides::default().merged("config.json", absent);
     assert!(none.unwrap_err().to_string().contains("[config.\""));
-}
-
-#[test]
-fn compat_eos_token() {
-    let scratch = tessera_testkit::Scratch::new("chat-compat");
-    let file = scratch.join("tokenizer-compat/chat_template.jinja");
-    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-    let text = r#"{"eos_token": "<|im_end|>"}"#.into();
-    let dir = scratch.to_path_buf();
-    let cfg = ChatConfig { dir, text };
-    assert_eq!(cfg.eos_token().unwrap(), None);
-    std::fs::write(&file, "{{ eos_token }}").unwrap();
-    assert_eq!(cfg.eos_token().unwrap().as_deref(), Some("<|im_end|>"));
 }

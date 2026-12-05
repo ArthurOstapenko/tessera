@@ -251,20 +251,6 @@ pub struct ChatConfig {
     pub text: String,
 }
 
-impl ChatConfig {
-    /// The end token, when a chat template is also given.
-    fn eos_token(&self) -> Result<Option<String>, Failure> {
-        let config: serde_json::Value = serde_json::from_str(&self.text)?;
-        let file = |p| self.dir.join(p).is_file();
-        let templated = config.get("chat_template").is_some_and(|t| !t.is_null())
-            || file("chat_template.jinja")
-            || file("tokenizer-compat/chat_template.jinja");
-        let eos = &config["eos_token"];
-        let eos = eos.as_str().or_else(|| eos["content"].as_str());
-        Ok(eos.filter(|_| templated).map(str::to_owned))
-    }
-}
-
 /// Config values a recipe sets, by the file they override.
 #[derive(Clone, Debug, Default)]
 pub struct Overrides {
@@ -922,7 +908,9 @@ fn dressed(
     };
     // Without `generation_config.json`, stop on the config's end token.
     if stop.is_empty()
-        && let Some(id) = chat.eos_token()?.and_then(|t| tokenizer.id(&t))
+        && let Some(id) = tessera_chat::ChatSettings::read(dir, &chat.text)?
+            .templated_eos()
+            .and_then(|t| tokenizer.id(t))
     {
         stop.push(id);
     }
