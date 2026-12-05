@@ -311,7 +311,7 @@ fn chat(model: &Model, body: &[u8], ask: Option<Ask>) -> Result<Started, Refusal
     )?;
     let prompt = model
         .tokens
-        .encode(&prompt)
+        .encode_chat(&prompt)
         .map_err(|e| bad(e.to_string(), "messages"))?;
     let asked = c.max_completion_tokens.or(c.common.max_tokens);
     let parsing = Parsing {
@@ -745,6 +745,7 @@ pub(crate) fn force_prefix(
     let open = parser
         .and_then(|p| p.call_prefix(name))
         .ok_or_else(|| bad("this model cannot force a tool call", "tool_choice"))?;
+    let shown = crate::data_prefix(model, parser, name, &open)?;
     if *thinking {
         let close = parser
             .and_then(|p| p.markers().think_close.into_iter().next())
@@ -754,7 +755,7 @@ pub(crate) fn force_prefix(
         prompt.push_str("\n\n");
         *thinking = false;
     }
-    prompt.push_str(&open);
+    prompt.push_str(&shown);
     Ok((open, ToolChoice::Auto))
 }
 

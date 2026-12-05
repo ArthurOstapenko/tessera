@@ -48,13 +48,13 @@ fn compat_fallback() {
 #[test]
 fn reads_marks() {
     let mut doc: Value = serde_json::from_str(&bpe_json(
-        json!({"a": 0, "b": 1, "ab": 2, "<": 3, "|": 4, "e": 5, ">": 6}),
+        json!({"a": 0, "b": 1, "ab": 2, "<": 3, "|": 4, "e": 5, ">": 6, "\u{FDD0}": 7}),
         false,
     ))
     .unwrap();
     doc["model"]["merges"] = json!([["a", "b"]]);
     let flags = ["single_word", "lstrip", "rstrip", "normalized"].map(|f| (f, false));
-    let mut control = json!({"id": 7, "content": "<|e|>", "special": true});
+    let mut control = json!({"id": 8, "content": "<|e|>", "special": true});
     control
         .as_object_mut()
         .unwrap()
@@ -63,7 +63,9 @@ fn reads_marks() {
     let mut hf = Hf::from_json(doc.to_string().as_bytes()).unwrap();
     hf.read_marks('\u{FDD0}', '\u{FDD1}').unwrap();
     assert_eq!(hf.added(), ["<|e|>"]);
-    assert_eq!(hf.encode("ab<|e|>").unwrap(), [2, 7]);
-    let marked = hf.encode("a\u{FDD1}b<\u{FDD0}|e|>").unwrap();
+    assert_eq!(hf.encode_marked("ab<|e|>").unwrap(), [2, 8]);
+    let marked = hf.encode_marked("a\u{FDD1}b<\u{FDD0}|e|>").unwrap();
     assert_eq!(marked, [0, 1, 3, 4, 5, 4, 6]);
+    // Plain encoding keeps the marks as text.
+    assert_eq!(hf.encode("<\u{FDD0}|").unwrap(), [3, 7, 4]);
 }

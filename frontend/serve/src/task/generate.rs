@@ -851,7 +851,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     }
     apply_host_tier(o, &settings, &loaded.graph, &mut recipe, !o.ranks.alone());
     if recipe.config.is_none() {
-        recipe.config = loaded.config;
+        recipe.config = loaded.config.clone();
     }
     let mut source = Source {
         o,
@@ -880,7 +880,8 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         vision,
         audio,
     };
-    generate.keep_data().map_err(|e| e.to_string())?;
+    let config = loaded.config.as_deref();
+    generate.mark_data(config).map_err(|e| e.to_string())?;
     let tuner = match load.on("--tune") {
         true => {
             let (name, chunk) = (&load.info.name, engine.chunk(o.max_batch_rows));

@@ -419,7 +419,7 @@ pub(crate) fn tool_guide(
         .call_prefix(name)
         .ok_or_else(|| Refused("this model cannot force a tool call".into(), "tool_choice"))?;
     let prefix = tokenizer
-        .encode(&text)
+        .encode_marked(&text)
         .map_err(|e| Refused(e.to_string(), "tool_choice"))?;
     if prefix.is_empty() {
         return Err(Refused(

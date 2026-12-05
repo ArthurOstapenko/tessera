@@ -460,7 +460,9 @@ impl Session {
                     print.text(t);
                 }
             };
-            model.answer(&text, max, format, &mut each).map_err(failed)
+            model
+                .answer_chat(&text, max, format, &mut each)
+                .map_err(failed)
         });
         if let Some(step) = step {
             self.scope.clear();

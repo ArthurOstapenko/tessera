@@ -468,7 +468,7 @@ fn start(model: &Model, body: &[u8]) -> Result<Started, Fail> {
         .is_some_and(|p| p.starts_thinking(&rendered));
     let prompt = model
         .tokens
-        .encode(&rendered)
+        .encode_chat(&rendered)
         .map_err(|e| Fail::bad(e.to_string()))?;
     let (prompt, visual) = if images.is_empty() {
         (prompt, None)

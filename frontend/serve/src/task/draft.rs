@@ -220,7 +220,10 @@ pub(super) fn front(
         vision,
         audio,
     };
-    generate.keep_data().map_err(|e| e.to_string())?;
+    if !load.options.ranks.follows() {
+        let config = target.config.as_deref();
+        generate.mark_data(config).map_err(|e| e.to_string())?;
+    }
     Ok(generate)
 }
 
