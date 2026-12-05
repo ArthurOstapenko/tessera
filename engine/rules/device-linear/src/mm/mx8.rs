@@ -627,6 +627,12 @@ pub(super) fn mxfp8_tile_ops(load: &mut Load, rows: usize, m: usize, x_bf16: boo
         16 => 96.0,
         _ => 80.0,
     };
+    if rows == 32 {
+        load.group_bytes = 17_920.0;
+        load.trip.fresh = 0.0;
+        load.trip.float = 32.0;
+        load.trip.shared = 20.0;
+    }
     load.trip.bf16_flops = (2 * 2 * 16 * rows * 256 / 128) as f64;
     load.trip.loads = loads;
     load.trip.width = bytes / loads;

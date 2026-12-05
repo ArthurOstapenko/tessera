@@ -211,19 +211,28 @@ fn multi_load(k: &FastMmMulti, _: usize) -> Option<Load> {
         load.trip.fp8_flops = if k512 { 16_384.0 } else { 4_096.0 };
         load.trip.loads = if k512 { 10.25 } else { 3.0 };
         load.trip.width = 16.0;
-    } else if k.tier == 3 && k.dbuf {
-        load.trip.held = 80.0;
-        load.trip.bf16_flops = (2 * 64 * 64 * 256 / 256) as f64;
-        load.trip.loads = 20.25;
-        load.trip.width = 16.0;
-        load.trip.e4m3 = 128.0;
     } else if k.tier == 3 {
-        load.trip.held = 80.0;
-        load.trip.bf16_flops = (2 * 64 * 64 * 256 / 256) as f64;
-        load.trip.loads = 20.25;
-        load.trip.width = 16.0;
-        load.trip.float = 128.0;
-        load.trip.e4m3 = 256.0;
+        let (fl, e4, sh) = if k.dbuf {
+            (192.0, 128.0, 32.0)
+        } else {
+            (320.0, 256.0, 48.0)
+        };
+        load.group_bytes = if k.dbuf {
+            super::MX64_DBUF_SMEM as f64
+        } else {
+            super::MX64_SMEM as f64
+        };
+        let t = &mut load.trip;
+        t.fresh = 0.0;
+        (
+            t.held,
+            t.bf16_flops,
+            t.loads,
+            t.width,
+            t.float,
+            t.e4m3,
+            t.shared,
+        ) = (133.0, 8192.0, 20.25, 16.0, fl, e4, sh);
     } else {
         let rows = match k.tier {
             0 => 8,

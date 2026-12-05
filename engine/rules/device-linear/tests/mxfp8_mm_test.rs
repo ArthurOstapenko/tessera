@@ -616,6 +616,32 @@ fn mxfp8_wide_sm_split() {
         (mx8_sk, 144),
         "rtx5090 prefill wr"
     );
+    let mut bf16_pins = Pins::all(form);
+    bf16_pins.activations = BF16_FORM;
+    bf16_pins.outputs = BF16_FORM;
+    let spark_bf16 = Device::default()
+        .on(spark.clone())
+        .pinned(bf16_pins)
+        .with_compute(Compute::Bf16);
+    for (bm, bn, bk, want) in [
+        (16, 65536, 8192, r16),
+        (24, 65536, 8192, r64_mx8),
+        (32, 65536, 8192, r64_mx8),
+        (32, 32768, 8192, r64_mx8),
+    ] {
+        let g = tessera_testkit::graphs::with_bf16_x(linear(&rows, bk, bn));
+        let p = lower(&g, 0, &[(Rows, bm)], &spark_bf16).expect("spark bf16");
+        let st = p
+            .steps
+            .iter()
+            .find(|s| s.kernel.name() != "fast_mm_mxfp8_prep")
+            .unwrap();
+        assert_eq!(
+            st.kernel.source().entry(),
+            want,
+            "spark bf16 m={bm} n={bn} k={bk}"
+        );
+    }
 
     let mut g = mxfp8_graph(&rows, 256, 16_384, 2, false, false);
     let biased = g.entries[0].outputs[0].node;
