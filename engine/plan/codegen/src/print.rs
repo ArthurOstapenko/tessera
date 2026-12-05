@@ -4,6 +4,11 @@ use crate::form::{Load, U8_FORM};
 use crate::ir::{Expr, Intrinsic, Param, Stmt, Ty, element};
 use std::collections::HashMap;
 
+/// Names C dialects keep that Rust lets kernels use.
+const C_RESERVED: &str = "auto bool case char constant default double float global goto half inline int \
+    kernel local long private read_only read_write register restrict short signed sizeof switch \
+    typedef uchar uint ulong union unsigned ushort void volatile write_only";
+
 /// Every name in scope and what it is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -116,9 +121,13 @@ impl<'a> Printer<'a> {
         last.insert(name.into(), (kind, text));
     }
 
-    /// `name`, with a suffix where WGSL reserves it.
+    /// `name`, with a suffix where the dialect reserves it.
     fn safe(&self, name: &str) -> String {
-        match self.wgsl && crate::wgsl::reserved(name) {
+        let kept = match self.wgsl {
+            true => crate::wgsl::reserved(name),
+            false => C_RESERVED.split_whitespace().any(|w| w == name),
+        };
+        match kept {
             true => format!("{name}_"),
             false => name.into(),
         }

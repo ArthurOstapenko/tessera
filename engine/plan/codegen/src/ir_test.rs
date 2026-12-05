@@ -237,3 +237,19 @@ fn narrow_assign_panics() {
     };
     let _ = body.text();
 }
+
+/// Copies through names that OpenCL keeps for address spaces.
+#[kernel]
+fn spaces(x: Buf<F32>, mut out: BufMut<F32>) {
+    let local = gid();
+    let global = local + 1;
+    out[local as u64] = x[global as u64];
+}
+
+#[test]
+fn opencl_keeps_spaces() {
+    let cl = spaces_ir().text().render(Dialect::OpenCl);
+    for word in ["local", "global"] {
+        assert!(!cl.contains(&format!(" {word} =")), "{cl}");
+    }
+}
