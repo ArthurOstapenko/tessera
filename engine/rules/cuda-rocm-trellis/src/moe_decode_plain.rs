@@ -9,8 +9,10 @@ use super::moe_decode::{
     DEC_X_BF16, DEC_X_ROUND_BF16, DecDown, DecFc1, DecKnobs, DecodeMoeTune, MoeChain,
     btab_chunk_words, decode_slots, match_signs_in,
 };
+use tessera_kernels::mean::Mean;
+use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::sites::Coded;
-use tessera_lower::{Compute, Draft, Read, T, Tree};
+use tessera_lower::{Compute, Draft, Extent, Read, T, Tree};
 
 pub(crate) struct DecodeChain {
     pub(crate) chain: MoeChain,
@@ -59,7 +61,8 @@ pub(crate) fn emit_decode_drafts(dc: DecodeChain, tune: &DecodeMoeTune<'_>) -> V
         fc1_flags |= DEC_INNER_BF16;
     }
 
-    let mut down_flags = if plain { DEC_NO_MIX } else { 0 };
+    let atomic = !plain && tune.atomic_mix() != 0;
+    let mut down_flags = if atomic { 0 } else { DEC_NO_MIX };
     if dc.grouped {
         down_flags |= DEC_GROUPED;
     }
@@ -71,19 +74,33 @@ pub(crate) fn emit_decode_drafts(dc: DecodeChain, tune: &DecodeMoeTune<'_>) -> V
     }
     if c.down.y_bf16 {
         down_flags |= DEC_DOWN_Y_BF16;
-        if plain {
+        if !atomic {
             down_flags |= DEC_OUT_BF16;
         }
     }
-    let (cast_bf16, out_len) = match dc.mix {
-        Some((w_bf16, out_bf16)) => {
-            if w_bf16 {
-                down_flags |= DEC_W_BF16;
-            }
-            (out_bf16, c.rows * c.out_dim)
-        }
-        None => (false, c.total_rows * c.out_dim),
+    if let Some((true, _)) = dc.mix {
+        down_flags |= DEC_W_BF16;
+    }
+    let form = |bf16: bool| if bf16 { BF16_FORM } else { F32_FORM };
+    // Write rows once, then sum over k in order.
+    let mix = dc.mix.filter(|_| !atomic).map(|(w_bf16, out_bf16)| Mean {
+        outer: Extent::Fixed(c.rows),
+        count: Extent::Fixed(c.k_top),
+        count_b: 0,
+        inner: c.out_dim,
+        weighted: true,
+        joined: false,
+        x_form: form(c.down.y_bf16),
+        w_form: form(w_bf16),
+        out_form: form(out_bf16),
+    });
+    // BF16 pick rows fill half the f32 words.
+    let out_len = match (atomic, mix.is_some() && c.down.y_bf16) {
+        (true, _) => c.rows * c.out_dim,
+        (false, true) => (c.total_rows * c.out_dim).div_ceil(2),
+        (false, false) => c.total_rows * c.out_dim,
     };
+    let cast_bf16 = atomic && matches!(dc.mix, Some((_, true)));
 
     let mut base_fc1_reads = vec![
         Read::Node(c.x_in),
@@ -180,15 +197,16 @@ pub(crate) fn emit_decode_drafts(dc: DecodeChain, tune: &DecodeMoeTune<'_>) -> V
         down_reads[1] = ids_read;
         drafts.push(Draft::new(down_k, down_reads, out_len).choice(way));
 
+        if let Some(mean) = mix {
+            let rows = [down_idx, down_idx].map(Read::Draft);
+            let reads = [rows[0], rows[1], Read::Node(c.w_t)];
+            let mixed = Draft::new(mean, reads, c.rows * c.out_dim);
+            drafts.push(mixed.choice(way));
+        }
         if cast_bf16 {
-            drafts.push(
-                Draft::new(
-                    PtrCastBf16 { len: out_len },
-                    [Read::Draft(down_idx)],
-                    out_len,
-                )
-                .choice(way),
-            );
+            let cast = PtrCastBf16 { len: out_len };
+            let draft = Draft::new(cast, [Read::Draft(down_idx)], out_len);
+            drafts.push(draft.choice(way));
         }
     }
     drafts

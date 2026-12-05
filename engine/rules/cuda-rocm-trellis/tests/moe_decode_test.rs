@@ -143,12 +143,12 @@ fn decode_moe_selection() {
     let k3_u = ["dec_fc1_k3_pmcgx_v2", "dec_down_s_k3_pmcgx_v2"];
     let k3_g = ["ptr_group", "dec_fc1_k3_pmcgx_v2", "dec_down_s_k3_pmcgx_v2"];
 
-    // Ungrouped rows=1 with fused signs_in and Order::Any on down.
+    // Ungrouped rows=1: fused signs_in, fixed-order mix.
     let p1 = lower(&g, 0, &[(Rows, 1)], &dev).unwrap();
     assert_eq!(plan_entries(&p1), k3_u);
-    assert_eq!(p1.steps.len(), 2);
-    assert_eq!(p1.steps[0].kernel.order(), Order::PerConfig);
-    assert_eq!(p1.steps[1].kernel.order(), Order::Any);
+    assert_eq!(p1.steps.len(), 3);
+    assert_eq!(p1.steps[2].kernel.name(), "mix");
+    assert_ne!(p1.order(), Order::Any);
     assert!(!explain(&g, 0, &[(Rows, 1)], &dev).unwrap().has_fallbacks());
 
     // Ungrouped for rows=2..3, grouped for rows=4..8.
@@ -161,20 +161,18 @@ fn decode_moe_selection() {
     ] {
         let p = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
         assert_eq!(plan_entries(&p), want, "m={m}");
-        assert_eq!(p.steps.len(), want.len(), "m={m}");
+        assert_eq!(p.steps.len(), want.len() + 1, "m={m}");
     }
     assert!(plan_entries(&lower(&g, 0, &[(Rows, 9)], &dev).unwrap()).is_empty());
 
-    // BF16 outputs append ptr_cast_bf16.
+    // BF16 outputs come from the mix, with no cast.
     let dev_bf = mk_dev(Compute::Bf16, "trellis_k3_pmcgx", true);
-    assert_eq!(
-        plan_entries(&lower(&g, 0, &[(Rows, 1)], &dev_bf).unwrap()),
-        vec![
-            "dec_fc1_k3_pmcgx_v2",
-            "dec_down_s_k3_pmcgx_v2",
-            "ptr_cast_bf16"
-        ]
-    );
+    let p_bf = lower(&g, 0, &[(Rows, 1)], &dev_bf).unwrap();
+    assert_eq!(plan_entries(&p_bf), k3_u);
+    assert_eq!(p_bf.steps.len(), 3);
+    // BF16 pick rows take 2 bytes each, not 4.
+    let picks = p_bf.steps[1].write;
+    assert_eq!(picks.form.bytes(picks.len), 2 * 10 * 2560);
 
     // Exact compute declines fusion for all forms.
     for fname in ["trellis_k3_pmcgx", "trellis_k2p5_pmul1x_f16"] {
@@ -296,6 +294,18 @@ fn decode_moe_knobs() {
         );
     }
 
+    // Atomic mix adds in the down kernel, no Mean.
+    let atomic = lower(
+        &g,
+        0,
+        &[(Rows, 1)],
+        &dev_knobs(&[("picked_trellis_decode:atomic_mix", 1)]),
+    );
+    let atomic = atomic.unwrap();
+    assert_eq!(plan_entries(&atomic), s_u);
+    assert_eq!(atomic.steps.len(), 2);
+    assert_eq!(atomic.steps[1].kernel.order(), Order::Any);
+
     let dev = dev_knobs(&[
         ("picked_trellis_decode:chunk", 2),
         ("picked_trellis_decode:fc1_k3_min_blocks", 2),
@@ -416,6 +426,12 @@ fn decode_moe_cuda_parity() {
             weights.load_into(&mut *runner);
             let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
             let got = runner.run(&views).unwrap().remove(0);
+            let again = runner.run(&views).unwrap().remove(0);
+            assert_eq!(
+                got.floats().unwrap(),
+                again.floats().unwrap(),
+                "{label} m={m}"
+            );
 
             let cos = cosine_f32(got.floats().unwrap(), want[0].floats().unwrap());
             let diff = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());

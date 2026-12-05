@@ -526,6 +526,7 @@ extern "C" __global__ __launch_bounds__(DEC_THREADS, DEC_GEN_BLK) void dec_fc1_k
 
 #if !defined(DEC_ONLY_KIND) || DEC_ONLY_KIND == 2 || DEC_ONLY_KIND == 3
 
+// Atomic mix: first launch zeroes the token rows.
 static __device__ __forceinline__ bool dec_maybe_zero(
     float* out, u32 total_rows, u32 k_top, u32 out_dim, u32 flags) {
     if ((flags & DEC_ZERO_PHASE) == 0u) return false;
@@ -541,6 +542,41 @@ static __device__ __forceinline__ bool dec_maybe_zero(
 #endif
     }
     return true;
+}
+
+// Off-rank picks get zero rows, so the sum skips them.
+template <bool DUAL>
+static __device__ __forceinline__ void dec_zero_off(
+    const u32* meta, float* out, u32 total_rows, u32 out_dim, u32 count, u32 first, u32 flags) {
+    u32 n_ob = out_dim >> 7u;
+    u32 ob0 = DUAL ? (blockIdx.x << 1u) : blockIdx.x;
+    u32 slot = blockIdx.y;
+    if ((flags & DEC_NO_MIX) == 0u || ob0 >= n_ob) return;
+    u32 nr = 1u;
+    const u32* rids = nullptr;
+    if ((flags & DEC_GROUPED) != 0u) {
+        if (slot >= meta[0]) return;
+        u32 max_t = min(total_rows, (total_rows >> 3u) + count + 1u);
+        const u32* td = meta + 1u + 3u * slot;
+        if (td[0] < count) return;
+        rids = meta + 1u + 3u * max_t + td[1];
+        nr = td[2];
+    } else {
+        if (slot >= total_rows) return;
+        u32 raw = meta[slot];
+        if (raw >= first && raw - first < count) return;
+    }
+    u32 cols = (DUAL && ob0 + 1u < n_ob) ? 256u : 128u;
+    bool bf16 = (flags & DEC_OUT_BF16) != 0u;
+    for (u32 i = threadIdx.x; i < nr * cols; i += DEC_THREADS) {
+        u32 rid = rids != nullptr ? rids[i / cols] : slot;
+        u64 off = u64(rid) * out_dim + (ob0 << 7u) + i % cols;
+        if (bf16) {
+            reinterpret_cast<u16*>(out)[off] = 0u;
+        } else {
+            out[off] = 0.0f;
+        }
+    }
 }
 
 template <u32 K2, u32 BOOK>
@@ -751,7 +787,10 @@ static __device__ __forceinline__ bool dec_down_setup(
     __shared__ dec_down_smem<WW> sm; __shared__ u32 sm_rids[8];                                  \
     u32 ob0, slot; bool has1; dec_slot ds;                                                       \
     if (!dec_down_setup<DUAL>(meta, down_w, total_rows, out_dim, ffn, count, first, K2ARG,       \
-                              flags, ob0, has1, slot, sm_rids, ds)) return;
+                              flags, ob0, has1, slot, sm_rids, ds)) {                            \
+        dec_zero_off<DUAL>(meta, out, total_rows, out_dim, count, first, flags);                 \
+        return;                                                                                  \
+    }
 
 #define DEC_DOWN_FAST(NAME, K2, BOOK, DUAL, WT_WORDS)                                            \
     extern "C" __global__ __launch_bounds__(DEC_THREADS, DEC_K3_BLK) void NAME(DEC_DOWN_ARGS) {  \

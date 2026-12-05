@@ -53,6 +53,7 @@ tessera_lower::knob_table! {
     group_min_rows = 4, knob 2..=33;
     dual_ob_min_rows = 33, knob 1..=33;
     fc1_split_k = 0, knob 0..=8;
+    atomic_mix = 0, knob 0..=1;
     chunk, knob 1..=4, unset;
     k3_min_blocks, knob 1..=16, unset;
     fc1_k3_min_blocks, knob 1..=16, unset;
@@ -434,12 +435,12 @@ fn down_source(k: &DecDown) -> Source {
     moe_decode_source_with(entry, defs)
 }
 
-/// Fused decode rotated trellis down projection and Mix scatter-add.
+/// Fused decode trellis down projection, rows or atomic mix.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = "picked_trellis_dec_down",
     source = down_source(self),
-    order = Order::Any,
+    order = if (self.flags & DEC_NO_MIX) != 0 { Order::PerConfig } else { Order::Any },
     launches = down_launches,
     load = down_load,
     needs = dtr_needs(down_smem(self)),
@@ -584,7 +585,6 @@ fn down_load(k: &DecDown, _: usize) -> Option<Load> {
     } else {
         4 * k.total_rows
     };
-    let w_elem = elem((k.flags & DEC_W_BF16) != 0);
     let mut reads = vec![
         k.down_form.bytes(k.max_slots * k.out_dim * k.ffn) as f64,
         (4 * k.max_slots * chunks * btab_chunk_words(grouped)) as f64,
@@ -592,7 +592,7 @@ fn down_load(k: &DecDown, _: usize) -> Option<Load> {
         (4 * k.max_slots * k.out_dim) as f64,
     ];
     if !no_mix {
-        reads.push((w_elem * k.total_rows) as f64);
+        reads.push((elem((k.flags & DEC_W_BF16) != 0) * k.total_rows) as f64);
     }
     if (k.flags & DEC_HAS_SIGNS_OUT) != 0 {
         let sg_elem = elem((k.flags & DEC_SIGNS_OUT_BF16) != 0);
