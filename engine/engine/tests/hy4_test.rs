@@ -13,6 +13,7 @@ fn step_matches_forward_engram() {
         layers: vec![0, 1],
         heads: 4,
         head_dim: 4,
+        tables: Default::default(),
     });
     let ple_cfg = engram_tables(&dir, 2);
     let fwd = program::<PlainLatent>(&cfg);

@@ -7,6 +7,7 @@ fn engram_traces() {
         layers: vec![1],
         heads: 2,
         head_dim: 4,
+        tables: Default::default(),
     });
     let fwd = program::<PlainLatent>(&cfg);
     let stp = stepper::<PlainLatent>(&cfg);

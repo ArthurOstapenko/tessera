@@ -99,7 +99,7 @@ impl EngramBlock {
     }
 }
 
-/// Per-layer Engram table sizing parsed from config JSON.
+/// Per-layer Engram table sizing.
 pub struct EngramTablePlan {
     pub layer_idx: u64,
     pub layer_id: u64,
@@ -118,38 +118,21 @@ pub struct EngramPlan {
     pub stride: usize,
 }
 
-/// Parses Engram PLE table dimensions from `config.json`.
-pub fn parse_engram_plan(json: &str, eng: &super::Engram) -> Result<EngramPlan, String> {
-    let root: serde_json::Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
-    let sec = root.get("text_config").unwrap_or(&root);
-    let ids: Vec<u64> = sec["engram_layer_ids"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|v| v.as_u64())
-        .collect();
-    if ids.len() != eng.layers.len() {
-        let (have, want) = (ids.len(), eng.layers.len());
-        return Err(format!(
-            "engram_layer_ids beside the engram keys has {have} layers, want {want}"
-        ));
-    }
-    let map = sec["engram_layer_head_vocab_sizes"].as_object();
+/// Engram PLE table sizes from the configured keys.
+pub fn parse_engram_plan(eng: &super::Engram) -> Result<EngramPlan, String> {
     let row_dim = eng.head_dim as usize;
     let stride = (row_dim + 2).next_multiple_of(128);
+    let t = &eng.tables;
+    if t.ids.len() != eng.layers.len() || t.vocab_sizes.len() != eng.layers.len() {
+        return Err(format!(
+            "engram tables do not match {} layers",
+            eng.layers.len()
+        ));
+    }
     let mut tables = Vec::with_capacity(eng.layers.len());
-    for (&layer_idx, &layer_id) in eng.layers.iter().zip(&ids) {
-        let key = layer_id.to_string();
-        let groups = map
-            .and_then(|m| m.get(&key))
-            .and_then(|v| v.as_array())
-            .ok_or_else(|| format!("missing engram_layer_head_vocab_sizes[{key}]"))?;
-        let vocab_sizes: Vec<i64> = groups
-            .iter()
-            .filter_map(|g| g.as_array())
-            .flatten()
-            .filter_map(|v| v.as_i64())
-            .collect();
+    for at in 0..eng.layers.len() {
+        let (layer_idx, layer_id) = (eng.layers[at], t.ids[at]);
+        let vocab_sizes = t.vocab_sizes[at].clone();
         if vocab_sizes.len() != eng.heads as usize {
             return Err(format!(
                 "engram layer {layer_id}: {} != {}",
@@ -172,9 +155,9 @@ pub fn parse_engram_plan(json: &str, eng: &super::Engram) -> Result<EngramPlan, 
     }
     Ok(EngramPlan {
         tables,
-        seed: sec["engram_seed"].as_u64().unwrap_or(0),
-        max_ngram: sec["engram_max_ngram_size"].as_u64().unwrap_or(3) as usize,
-        pad_token: sec["engram_pad_id"].as_i64().unwrap_or(120_002) as i32,
+        seed: t.seed,
+        max_ngram: t.max_ngram as usize,
+        pad_token: t.pad_token,
         row_dim,
         stride,
     })

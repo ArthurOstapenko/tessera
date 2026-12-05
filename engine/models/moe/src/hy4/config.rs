@@ -23,6 +23,19 @@ pub struct Engram {
     pub layers: Vec<u64>,
     pub heads: u64,
     pub head_dim: u64,
+    pub tables: EngramTables,
+}
+
+/// Engram lookup table keys, in `Engram::layers` order.
+#[derive(Clone, Debug, Default)]
+pub struct EngramTables {
+    /// One-based layer ids from the config.
+    pub ids: Vec<u64>,
+    /// Head vocabulary sizes of each layer.
+    pub vocab_sizes: Vec<Vec<i64>>,
+    pub seed: u64,
+    pub max_ngram: u64,
+    pub pad_token: i32,
 }
 
 impl Engram {
@@ -124,13 +137,24 @@ impl Config {
             let orders = max_ng.saturating_sub(1).max(1);
             let heads = per_ng * orders;
             let head_dim = (embed_per_ng * orders) / heads.max(1);
+            let mut vocab_sizes = Vec::with_capacity(engram_ids.len());
+            for id in &engram_ids {
+                let key = format!("engram_layer_head_vocab_sizes.{id}");
+                let groups: Vec<Vec<i64>> = k.read(&at, key.as_str());
+                vocab_sizes.push(groups.concat());
+            }
+            let tables = EngramTables {
+                vocab_sizes,
+                seed: k.read(&at, "engram_seed"),
+                max_ngram: max_ng,
+                pad_token: k.read(&at, "engram_pad_id"),
+                ids: engram_ids.clone(),
+            };
             Engram {
-                layers: engram_ids
-                    .into_iter()
-                    .map(|id| id.saturating_sub(1))
-                    .collect(),
+                layers: engram_ids.iter().map(|id| id.saturating_sub(1)).collect(),
                 heads,
                 head_dim,
+                tables,
             }
         });
         let ratio: u64 = k.read_or(&at, "compressed_indexer_compress_ratio", 0);
@@ -222,6 +246,7 @@ impl Config {
                 layers: vec![1, 11, 21, 31],
                 heads: 16,
                 head_dim: 96,
+                tables: EngramTables::default(),
             }),
             index: Some(IndexKind::Compressed(CompressedIndex {
                 heads: 16,

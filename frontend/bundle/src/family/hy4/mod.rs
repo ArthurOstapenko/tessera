@@ -267,7 +267,7 @@ pub(crate) fn ple(ask: &Ask, weights: &Weights) -> Result<Option<PleConfig>> {
     let Some(eng) = &cfg.engram else {
         return Ok(None);
     };
-    let plan = parse_engram_plan(ask.json, eng)?;
+    let plan = parse_engram_plan(eng)?;
     let Weights::Streamed(release) = weights else {
         return Err("Hy4 Engram lookup tables need the open release".into());
     };

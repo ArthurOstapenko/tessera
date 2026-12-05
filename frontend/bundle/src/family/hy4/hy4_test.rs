@@ -75,6 +75,7 @@ fn sparse_rules_resolve() {
         layers: vec![1],
         heads: 2,
         head_dim: 4,
+        tables: Default::default(),
     });
     let (g, r) = (program::<RotatedLatent>(&cfg), rules(&cfg, true));
     assert_eq!(
@@ -113,12 +114,18 @@ fn vision_path_override_validated() {
 }
 
 #[test]
-fn engram_ids_mismatch() {
+fn engram_keys_split() {
     let mut v: serde_json::Value = serde_json::from_str(HY4).unwrap();
     v["engram_layer_ids"] = serde_json::json!([2]);
-    let json = v.to_string();
-    let ov = crate::Overrides::default();
-    let ask = Ask::plain(std::path::Path::new("."), [1, 16], &ov, &json);
-    let err = ple(&ask, &Weights::Held(Vec::new())).unwrap_err();
-    assert!(err.to_string().contains("engram_layer_ids"), "{err}");
+    let tc = &mut v["text_config"];
+    tc["engram_layer_head_vocab_sizes"] = serde_json::json!({"2": [vec![5; 8], vec![7; 8]]});
+    (tc["engram_seed"], tc["engram_pad_id"]) = (9.into(), 3.into());
+    let cfg = parse_config(&v.to_string(), [1, 16]).unwrap();
+    let plan = parse_engram_plan(cfg.engram.as_ref().unwrap()).unwrap();
+    let rows: Vec<_> = plan
+        .tables
+        .iter()
+        .map(|t| (t.layer_id, t.total_rows))
+        .collect();
+    assert_eq!((rows, plan.seed, plan.pad_token), (vec![(2, 96)], 9, 3));
 }
