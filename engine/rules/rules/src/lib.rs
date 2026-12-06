@@ -24,6 +24,7 @@ mod bf16_multi;
 mod gdn_ab;
 mod hadamard_scale;
 mod hc;
+mod kda_ab;
 mod kv_norm_scatter;
 mod near_bf16;
 mod picked_bf16;

@@ -1,0 +1,617 @@
+//! Fused CUDA KDA vector-decay and `b + f_a` decode kernels.
+
+use crate::plan_target;
+use tessera_device::{Backend, cuda_rule, needs};
+use tessera_graph::{Act, Op, Order, Stage, View};
+use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, plain, writable};
+use tessera_lower::{
+    Arg, Draft, GUESS, Kernel, Launch, Load, Ops, Read, Shape, Step, T, Term, Tree, load_key,
+};
+
+pub(crate) const SRC: &str = include_str!("kda_ab.cu");
+/// Tuning cap for unrolled `KDA_BFA_ROWS`.
+const MAX_AB_ROWS: usize = 8;
+
+tessera_device::device_module!(kda_text, kda_source_with = Cuda("kda_ab.kernel", SRC, &[]));
+
+tessera_knobs::knob_table! {
+    kernel "cuda_kda_decay" as DecayTune;
+    // Grid-Y holds up to 65535 blocks of 8 rows.
+    max_rows = 32, knob 0..=524280;
+    warps = 2, knob 1..=8;
+    min_blocks = 4, knob 1..=16;
+}
+
+tessera_knobs::knob_table! {
+    kernel "cuda_kda_ab" as AbTune;
+    max_rows = MAX_AB_ROWS, knob 0..=8;
+    warps, knob 1..=8, dynamic;
+    min_blocks, knob 1..=16, dynamic;
+}
+
+const KD_X_BF16: u32 = 1;
+const KD_BIAS_BF16: u32 = 2;
+const KD_ALOG_BF16: u32 = 4;
+const KD_OUT_BF16: u32 = 8;
+const KD_R_EXP: u32 = 16;
+const KB_RATE_BF16: u32 = 1;
+const KB_R_FA: u32 = 2;
+
+fn is_bf16(form: &dyn Stored) -> Option<bool> {
+    let n = form.name();
+    (n == BF16_FORM.name() || n == F32_FORM.name()).then(|| n == BF16_FORM.name())
+}
+fn w_kind(form: &dyn Stored) -> Option<bool> {
+    match form.name() {
+        "mxfp8" => Some(true),
+        n if n == BF16_FORM.name() => Some(false),
+        _ => None,
+    }
+}
+fn bf16_flag(form: &dyn Stored, flags: u32, mask: u32) -> bool {
+    is_bf16(form) == Some((flags & mask) != 0)
+}
+fn decay_rm(m: usize) -> usize {
+    *[1, 1, 4, 4, 4].get(m).unwrap_or(&8)
+}
+fn decay_grid(m: usize, n: usize, warps: usize) -> Shape {
+    Shape::grid((n.div_ceil(warps * 8), m.div_ceil(decay_rm(m))), warps * 32)
+}
+fn sm_threads(chip: &str) -> usize {
+    let wide = chip.starts_with("sm_80") || chip.starts_with("sm_90") || chip.starts_with("sm_10");
+    let cap = if wide { 2048 } else { 1536 };
+    if chip.starts_with("sm_75") { 1024 } else { cap }
+}
+
+/// Fused KDA `f_b` projection and vector-decay epilogue.
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    name = "cuda_kda_decay",
+    sizes = [self.m, self.n, self.k, self.head_dim],
+    work = self.m * self.n * self.k,
+    guess = GUESS * 0.12,
+    order = Order::PerConfig,
+    needs = needs(Backend::Cuda, decay_rm(self.m) * 576, self.warps * 32),
+    accepts = dec_accepts,
+    emits = dec_emits,
+    source = dec_source(self),
+    launches = dec_launches,
+    shape = decay_grid(self.m, self.n, self.warps),
+    load = dec_load,
+    load_key = load_key((self.m, self.n, self.k, self.head_dim, self.w_mxfp8, self.flags, self.warps, self.min_blocks)),
+)]
+struct KdaDecay {
+    m: usize,
+    n: usize,
+    k: usize,
+    head_dim: usize,
+    w_mxfp8: bool,
+    flags: u32,
+    scale: f32,
+    warps: usize,
+    min_blocks: usize,
+}
+
+fn dec_accepts(k: &KdaDecay, input: usize, form: &dyn Stored) -> bool {
+    match input {
+        0 => bf16_flag(form, k.flags, KD_X_BF16),
+        1 => w_kind(form) == Some(k.w_mxfp8),
+        2 => bf16_flag(form, k.flags, KD_BIAS_BF16),
+        3 => bf16_flag(form, k.flags, KD_ALOG_BF16),
+        _ => false,
+    }
+}
+fn dec_emits(k: &KdaDecay, form: &dyn Stored) -> bool {
+    bf16_flag(form, k.flags, KD_OUT_BF16)
+}
+fn dec_source(k: &KdaDecay) -> tessera_lower::Source {
+    let entry = match (k.w_mxfp8, decay_rm(k.m)) {
+        (true, 1) => "cuda_kda_dec_mx8_m1",
+        (true, 4) => "cuda_kda_dec_mx8_m4",
+        (true, _) => "cuda_kda_dec_mx8_m8",
+        (false, 1) => "cuda_kda_dec_bf16_m1",
+        (false, 4) => "cuda_kda_dec_bf16_m4",
+        (false, _) => "cuda_kda_dec_bf16_m8",
+    };
+    let defs = [("KDA_DEC_WARPS", k.warps), ("KDA_DEC_BLK", k.min_blocks)];
+    kda_source_with(entry, defs)
+}
+fn dec_launches(k: &KdaDecay, s: &Step) -> Vec<Launch> {
+    let mut args = vec![s.read(0), s.read(1), s.read(2), s.read(3), s.out()];
+    args.extend([k.m, k.n, k.k, k.head_dim].map(Arg::count));
+    args.extend([Arg::value(&k.scale), Arg::count(k.flags as usize)]);
+    vec![Launch {
+        args,
+        shape: decay_grid(k.m, k.n, k.warps),
+    }]
+}
+
+fn kda_ops(w_mxfp8: bool, x_bf16: bool, w_unit: f64, x_ld: f64, share: f64, c: [f64; 6]) -> Ops {
+    let (e4m3, w_ld, w_b) = if w_mxfp8 {
+        (8.0 * w_unit, 1.03125 * w_unit, 8.25 * w_unit)
+    } else {
+        (0.0, w_unit, 16.0 * w_unit)
+    };
+    let (loads, x_b) = (w_ld + x_ld, if x_bf16 { 8.0 } else { 16.0 });
+    Ops {
+        float: c[0] + e4m3,
+        int: c[1],
+        special: c[2],
+        e4m3,
+        loads,
+        stores: c[3],
+        width: (w_b + (x_ld * x_b) / share) / loads,
+        fresh: w_ld / loads,
+        shared: c[4],
+        held: c[5],
+        ..Ops::default()
+    }
+}
+
+fn dec_load(k: &KdaDecay, _: usize) -> Option<Load> {
+    let (rm, threads, trips) = (decay_rm(k.m), k.warps * 32, k.k.div_ceil(128) as f64);
+    let (gx, gy, r) = (
+        k.n.div_ceil(k.warps * 8),
+        k.m.div_ceil(rm),
+        rm.min(k.m) as f64,
+    );
+    let eb = |mask| if (k.flags & mask) != 0 { 2 } else { 4 };
+    let x_ld = (r * 32.0) / (threads as f64);
+    let reads = vec![
+        (k.n * if k.w_mxfp8 { (k.k / 32) * 33 } else { 2 * k.k }) as f64,
+        (k.m * k.k * eb(KD_X_BF16)) as f64,
+        (k.n * eb(KD_BIAS_BF16)) as f64,
+        ((k.n / k.head_dim) * eb(KD_ALOG_BF16)) as f64,
+    ];
+    let counts = [
+        32.0 * r + (2.0 * r) / trips,
+        16.0 + (2.0 * r) / trips,
+        (1.0 + r) / (4.0 * trips),
+        r / (4.0 * trips),
+        32.0 * r + 4.0 * x_ld,
+        64.0,
+    ];
+    let x_bf = (k.flags & KD_X_BF16) != 0;
+    Some(Load {
+        threads: gx * gy * threads,
+        group: threads,
+        trips,
+        trip: kda_ops(k.w_mxfp8, x_bf, 4.0, x_ld, gx as f64, counts),
+        reads,
+        written: (k.m * k.n * eb(KD_OUT_BF16)) as f64,
+        flight: 256.0,
+        group_bytes: (rm * 576) as f64,
+    })
+}
+
+/// Fused KDA `h @ w.f_a` and `sigmoid(h @ w.b)` decode GEMV.
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    name = "cuda_kda_bfa",
+    sizes = [self.rows, self.n_fa + self.n_b, self.k],
+    work = self.rows * (self.n_fa + self.n_b) * self.k,
+    guess = GUESS * 0.1,
+    order = Order::PerConfig,
+    needs = needs(Backend::Cuda, self.warps * self.rows * 4, self.warps * 32),
+    accepts = bfa_accepts,
+    emits = bfa_emits,
+    emits_at = bfa_emits_at,
+    source = bfa_source(self),
+    launches = bfa_launches,
+    shape = Shape::grid((self.n_fa + self.n_b, 1), self.warps * 32),
+    load = bfa_load,
+    load_key = load_key((self.rows, self.n_fa, self.n_b, self.k, self.x_bf16, self.w_mxfp8, self.flags, self.warps, self.min_blocks)),
+)]
+struct KdaBfa {
+    rows: usize,
+    n_fa: usize,
+    n_b: usize,
+    k: usize,
+    x_bf16: bool,
+    w_mxfp8: bool,
+    flags: u32,
+    warps: usize,
+    min_blocks: usize,
+}
+
+fn bfa_accepts(k: &KdaBfa, input: usize, form: &dyn Stored) -> bool {
+    match input {
+        0 => is_bf16(form) == Some(k.x_bf16),
+        1 | 2 => w_kind(form) == Some(k.w_mxfp8),
+        _ => false,
+    }
+}
+fn bfa_emits(_: &KdaBfa, form: &dyn Stored) -> bool {
+    form.name() == F32_FORM.name()
+}
+fn bfa_emits_at(k: &KdaBfa, output: usize, form: &dyn Stored) -> bool {
+    output > 1
+        || (output == 0 && form.name() == F32_FORM.name())
+        || (output == 1 && bf16_flag(form, k.flags, KB_RATE_BF16))
+}
+fn bfa_source(k: &KdaBfa) -> tessera_lower::Source {
+    let entry = match (k.w_mxfp8, k.x_bf16) {
+        (true, true) => "cuda_kda_bfa_mx8_bf16",
+        (true, false) => "cuda_kda_bfa_mx8_f32",
+        (false, true) => "cuda_kda_bfa_bf16_bf16",
+        (false, false) => "cuda_kda_bfa_bf16_f32",
+    };
+    let mut defs = vec![("KDA_BFA_WARPS", k.warps), ("KDA_BFA_BLK", k.min_blocks)];
+    if k.rows != 1 {
+        defs.push(("KDA_BFA_ROWS", k.rows));
+    }
+    kda_source_with(entry, defs)
+}
+fn bfa_launches(k: &KdaBfa, s: &Step) -> Vec<Launch> {
+    let mut args = vec![s.read(0), s.read(1), s.read(2), s.out(), s.out_at(1)];
+    args.extend([k.n_fa, k.n_b, k.k, k.flags as usize].map(Arg::count));
+    let shape = Shape::grid((k.n_fa + k.n_b, 1), k.warps * 32);
+    vec![Launch { args, shape }]
+}
+
+fn bfa_load(k: &KdaBfa, _: usize) -> Option<Load> {
+    let (cols, group, r) = (k.n_fa + k.n_b, k.warps * 32, k.rows as f64);
+    let trips = (k.k as f64 / (k.warps * 256) as f64).max(0.25);
+    let w_stride = if k.w_mxfp8 { (k.k / 32) * 33 } else { 2 * k.k };
+    let rate_w = if (k.flags & KB_RATE_BF16) != 0 { 2 } else { 4 };
+    let held = match (k.w_mxfp8, k.rows) {
+        (true, 1) => 48.0,
+        (true, 2..=4) => 72.0,
+        (false, 1) => 64.0,
+        _ => 96.0,
+    };
+    let reads = vec![
+        (k.n_fa * w_stride) as f64,
+        (k.n_b * w_stride) as f64,
+        (k.rows * k.k * if k.x_bf16 { 2 } else { 4 }) as f64,
+    ];
+    let epi = r / ((group as f64) * trips);
+    let counts = [
+        8.0 * r + (5.0 * r) / trips,
+        8.0 + (2.0 * r) / trips,
+        epi,
+        epi,
+        r / (32.0 * trips),
+        held,
+    ];
+    Some(Load {
+        threads: cols * group,
+        group,
+        trips,
+        trip: kda_ops(k.w_mxfp8, k.x_bf16, 1.0, 0.25 * r, cols as f64, counts),
+        reads,
+        written: (k.rows * (k.n_fa * 4 + k.n_b * rate_w)) as f64,
+        flight: 512.0,
+        group_bytes: (k.warps * k.rows * 4) as f64,
+    })
+}
+
+fn same_regions(tree: &Tree, a: T, b: T) -> bool {
+    let (na, nb) = (tree.node(a).from.0, tree.node(b).from.0);
+    tree.g
+        .regions
+        .iter()
+        .all(|r| (na >= r.start.0 && na < r.end.0) == (nb >= r.start.0 && nb < r.end.0))
+}
+
+fn peel_views(tree: &Tree, mut cur: T, at: T) -> Option<(T, Vec<T>)> {
+    let mut chain = Vec::new();
+    while !tree.leaf(cur)
+        && matches!(
+            tree.node(cur).term,
+            Term::Op(Op::View(View::Expand { .. } | View::Reshape(_)))
+        )
+    {
+        same_regions(tree, cur, at).then_some(())?;
+        chain.push(cur);
+        cur = tree.node(cur).args[0];
+    }
+    Some((cur, chain))
+}
+
+/// Peels form-preserving leading row broadcasts off a length-`n` vector.
+fn peel_row_vec(tree: &Tree, start: T, at: T, rows: usize, n: usize) -> Option<T> {
+    let (cur, chain) = peel_views(tree, start, at)?;
+    (tree.elements(cur) == n).then_some(())?;
+    let base_form = plain(tree.node(cur).form).name();
+    let mut outer = 1usize;
+    for &v in chain.iter().rev() {
+        let node = tree.node(v);
+        (node.form.name() == base_form).then_some(())?;
+        if let Term::Op(Op::View(View::Expand { axis, .. })) = node.term {
+            let (src, ax) = (&tree.node(node.args[0]).shape, axis as usize);
+            let after: usize = src.get(ax + 1..)?.iter().product();
+            (*src.get(ax)? == 1 && after == n).then_some(())?;
+            outer = outer.checked_mul(node.shape[ax])?;
+        }
+    }
+    (outer == 1 || outer == rows).then_some(cur)
+}
+
+/// Peels form-preserving `Exp(a_log)` broadcasts to `[rows, heads * head_dim]`.
+fn match_a_exp(
+    tree: &Tree,
+    start: T,
+    at: T,
+    rows: usize,
+    n: usize,
+) -> Option<(T, usize, bool, bool)> {
+    let (cur, chain) = peel_views(tree, start, at)?;
+    let exp_node = tree.node(cur);
+    (same_regions(tree, cur, at) && exp_node.term == Term::Stage(Stage::Act(Act::Exp)))
+        .then_some(())?;
+    let (exp_bf16, exp_form, heads) = (
+        is_bf16(exp_node.form)?,
+        exp_node.form.name(),
+        tree.elements(cur),
+    );
+    (heads > 0 && n.is_multiple_of(heads)).then_some(())?;
+    let (mut outer, mut inner) = (1usize, 1usize);
+    for &v in chain.iter().rev() {
+        let node = tree.node(v);
+        (node.form.name() == exp_form).then_some(())?;
+        if let Term::Op(Op::View(View::Expand { axis, .. })) = node.term {
+            let (src, ax) = (&tree.node(node.args[0]).shape, axis as usize);
+            (*src.get(ax)? == 1).then_some(())?;
+            let (before, after): (usize, usize) =
+                (src[..ax].iter().product(), src[ax + 1..].iter().product());
+            if after == 1 && before == outer.checked_mul(heads)? && inner == 1 {
+                inner = node.shape[ax];
+            } else if after == heads.checked_mul(inner)? {
+                outer = outer.checked_mul(node.shape[ax])?;
+            } else {
+                return None;
+            }
+        }
+    }
+    (heads.checked_mul(inner)? == n && (outer == 1 || outer == rows)).then_some(())?;
+    let (mut a_log, mut sub) = (exp_node.args[0], Vec::new());
+    while !tree.leaf(a_log) && matches!(tree.node(a_log).term, Term::Op(Op::View(View::Reshape(_))))
+    {
+        same_regions(tree, a_log, at).then_some(())?;
+        sub.push(a_log);
+        a_log = tree.node(a_log).args[0];
+    }
+    let af = plain(tree.node(a_log).form);
+    let same = sub.iter().all(|&v| tree.node(v).form.name() == af.name());
+    (tree.elements(a_log) == heads && same).then_some(())?;
+    Some((a_log, inner, is_bf16(af)?, exp_bf16))
+}
+
+pub(crate) fn check_decay_bounds(m: usize, n: usize, k: usize, hd: usize, w: usize) -> Option<()> {
+    (m > 0 && n > 0 && k > 0 && hd > 0 && w > 0 && n.is_multiple_of(hd)).then_some(())?;
+    let (gx, gy) = (n.div_ceil(w * 8), m.div_ceil(decay_rm(m)));
+    let fits = [m, n, k, hd, gx].iter().all(|&v| u32::try_from(v).is_ok());
+    (fits && i32::try_from(gx).is_ok() && u16::try_from(gy).is_ok()).then_some(())?;
+    for (a, b, c) in [(m, n, k), (m, k, 4), (m, n, 4), (n, k, 2), (n, k / 32, 33)] {
+        a.checked_mul(b)?.checked_mul(c)?;
+    }
+    Some(())
+}
+
+pub(crate) fn check_bfa_bounds(rows: usize, n_fa: usize, n_b: usize, k: usize) -> Option<()> {
+    let tn = n_fa.checked_add(n_b)?;
+    let ok = rows > 0 && rows <= MAX_AB_ROWS && n_fa > 0 && n_b > 0 && k > 0;
+    let fits = [n_fa, n_b, k].iter().all(|&v| u32::try_from(v).is_ok());
+    (ok && fits && i32::try_from(tn).is_ok()).then_some(())?;
+    for (a, b, c) in [(rows, tn, k), (rows, k, 4), (tn, k, 2), (tn, k / 32, 33)] {
+        a.checked_mul(b)?.checked_mul(c)?;
+    }
+    Some(())
+}
+
+fn leaf_w(tree: &Tree, w: T) -> Option<(bool, usize, usize)> {
+    let w_mxfp8 = tree.leaf(w).then(|| w_kind(tree.node(w).form)).flatten()?;
+    let [n, k] = tree.node(w).shape[..] else {
+        return None;
+    };
+    (n > 0 && k > 0 && k.is_multiple_of(if w_mxfp8 { 32 } else { 8 })).then_some((w_mxfp8, n, k))
+}
+
+fn matmul_of(tree: &Tree, t: T, at: T) -> Option<(T, T, bool)> {
+    let n = tree.node(t);
+    (!tree.root(t) && same_regions(tree, t, at) && n.term == Term::Op(Op::Matmul)).then_some(())?;
+    let [x, w] = n.args[..] else { return None };
+    Some((x, w, is_bf16(n.form)?))
+}
+
+fn stage_args<'a>(tree: &'a Tree<'_>, t: T, at: T, want: Stage) -> Option<&'a [T]> {
+    let n = tree.node(t);
+    let ok = !tree.root(t) && same_regions(tree, t, at) && n.term == Term::Stage(want);
+    (ok && is_bf16(n.form).is_some()).then_some(&n.args[..])
+}
+
+struct DecayMatch {
+    reads: [T; 4],
+    mat: T,
+    kernel: KdaDecay,
+}
+
+fn match_decay_pair(
+    tree: &Tree,
+    at: T,
+    out_bf16: bool,
+    scale: f32,
+    add_t: T,
+    exp_raw: T,
+) -> Option<DecayMatch> {
+    let [a0, a1] = *stage_args(tree, add_t, at, Stage::Add)? else {
+        return None;
+    };
+    let (mat, bias_raw) = match (&tree.node(a0).term, &tree.node(a1).term) {
+        (Term::Op(Op::Matmul), _) => (a0, a1),
+        (_, Term::Op(Op::Matmul)) => (a1, a0),
+        _ => return None,
+    };
+    let (f_a, w_fb, _) = matmul_of(tree, mat, at)?;
+    let (w_mxfp8, n, k) = leaf_w(tree, w_fb)?;
+    let (x_bf16, total_x) = (is_bf16(tree.node(f_a).form)?, tree.elements(f_a));
+    let m = total_x.checked_div(k)?;
+    (m > 0 && total_x == m * k && tree.elements(at) == m.checked_mul(n)?).then_some(())?;
+    let dt_bias = peel_row_vec(tree, bias_raw, at, m, n)?;
+    let bias_bf16 = is_bf16(plain(tree.node(dt_bias).form))?;
+    let (a_log, head_dim, alog_bf16, exp_bf16) = match_a_exp(tree, exp_raw, at, m, n)?;
+    let tune = DecayTune::at(&tree.knobs, plan_target(tree, m));
+    let (warps, min_blocks) = (tune.warps(), tune.min_blocks());
+    (m <= tune.max_rows() && warps * 32 * min_blocks <= sm_threads(&tree.chip)).then_some(())?;
+    check_decay_bounds(m, n, k, head_dim, warps)?;
+    let flags = (u32::from(x_bf16) * KD_X_BF16)
+        | (u32::from(bias_bf16) * KD_BIAS_BF16)
+        | (u32::from(alog_bf16) * KD_ALOG_BF16)
+        | (u32::from(out_bf16) * KD_OUT_BF16)
+        | (u32::from(exp_bf16) * KD_R_EXP);
+    let kernel = KdaDecay {
+        m,
+        n,
+        k,
+        head_dim,
+        w_mxfp8,
+        flags,
+        scale,
+        warps,
+        min_blocks,
+    };
+    Some(DecayMatch {
+        reads: [f_a, w_fb, dt_bias, a_log],
+        mat,
+        kernel,
+    })
+}
+
+fn match_decay(tree: &Tree, at: T) -> Option<DecayMatch> {
+    let at_node = tree.node(at);
+    let Term::Stage(Stage::Scale(scale)) = at_node.term else {
+        return None;
+    };
+    let out_bf16 = scale
+        .is_finite()
+        .then(|| is_bf16(writable(at_node.form)))??;
+    let [sig_t] = at_node.args[..] else {
+        return None;
+    };
+    let [mul_t] = *stage_args(tree, sig_t, at, Stage::Act(Act::Sigmoid))? else {
+        return None;
+    };
+    let [m0, m1] = *stage_args(tree, mul_t, at, Stage::Mul)? else {
+        return None;
+    };
+    match_decay_pair(tree, at, out_bf16, scale, m0, m1)
+        .or_else(|| match_decay_pair(tree, at, out_bf16, scale, m1, m0))
+}
+
+fn propose_decay(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    let d = match_decay(tree, at)?;
+    Some(vec![Draft::new(d.kernel, d.reads, d.kernel.m * d.kernel.n)])
+}
+
+/// Follows a single unshared reshape alias under `limit`.
+fn follow_reshape(tree: &Tree, t: T, limit: T) -> T {
+    let mut found = None;
+    for u in ((t.0 + 1)..limit.0)
+        .map(T)
+        .filter(|&u| tree.node(u).args.contains(&t))
+    {
+        let n = tree.node(u);
+        let ok = found.is_none()
+            && matches!(n.term, Term::Op(Op::View(View::Reshape(_))))
+            && n.args.len() == 1
+            && n.form.name() == tree.node(t).form.name()
+            && tree.elements(u) == tree.elements(t);
+        if !ok {
+            return t;
+        }
+        found = Some(u);
+    }
+    found.unwrap_or(t)
+}
+
+/// Whether `u` is a matching sibling rate on `h`.
+fn is_rate_on(tree: &Tree, u: T, h: T, w_form: &str, k: usize) -> bool {
+    let n = tree.node(u);
+    let (Term::Stage(Stage::Act(Act::Sigmoid)), [mat]) = (&n.term, &n.args[..]) else {
+        return false;
+    };
+    let Some((mx, mw, _)) = matmul_of(tree, *mat, u) else {
+        return false;
+    };
+    mx == h
+        && tree.leaf(mw)
+        && tree.node(mw).form.name() == w_form
+        && matches!(tree.node(mw).shape[..], [rows, wk] if rows > 0 && wk == k)
+}
+
+fn propose_ab(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    let (Term::Stage(Stage::Act(Act::Sigmoid)), [mat_b]) =
+        (&tree.node(at).term, &tree.node(at).args[..])
+    else {
+        return None;
+    };
+    let rate_bf16 = is_bf16(writable(tree.node(at).form))?;
+    let (h, w_b, _) = matmul_of(tree, *mat_b, at)?;
+    let (w_mxfp8, n_b, k) = leaf_w(tree, w_b)?;
+    let w_form = tree.node(w_b).form.name();
+    let (x_bf16, rows) = (
+        is_bf16(tree.node(h).form)?,
+        tree.elements(h).checked_div(k)?,
+    );
+    let tune = AbTune::at(&tree.knobs, plan_target(tree, rows));
+    let warps = tune.warps(|| if rows <= 4 { 8 } else { 4 });
+    let min_blocks = tune.min_blocks(|| if rows <= 4 { 2 } else { 4 });
+    let ok = rows > 0
+        && rows <= tune.max_rows().min(MAX_AB_ROWS)
+        && warps * 32 * min_blocks <= sm_threads(&tree.chip)
+        && tree.elements(h) == rows.checked_mul(k)?
+        && tree.elements(at) == rows.checked_mul(n_b)?;
+    ok.then_some(())?;
+    let want_c = tree.compute_at(*mat_b);
+    let (decay_out, mut d, w_fa, n_fa, fa_bf16) = ((h.0 + 1)..at.0).rev().map(T).find_map(|t| {
+        let d = match_decay(tree, t)?;
+        let m_ok = d.kernel.m == rows && d.kernel.w_mxfp8 == w_mxfp8;
+        (m_ok && tree.compute_at(d.mat) == want_c).then_some(())?;
+        let fa_t = d.reads[0];
+        let (fa_x, w_fa, fa_bf16) = matmul_of(tree, fa_t, at)?;
+        let (_, n_fa, fa_k) = leaf_w(tree, w_fa)?;
+        let fa_ok = tree.compute_at(fa_t) == want_c
+            && fa_x == h
+            && tree.node(w_fa).form.name() == w_form
+            && n_fa == d.kernel.k
+            && fa_k == k;
+        fa_ok.then_some(())?;
+        let out_t = follow_reshape(tree, t, at);
+        let reg_ok = same_regions(tree, t, at) && same_regions(tree, out_t, at);
+        let live = tree.outputs.iter().any(|(o, _)| *o == t || *o == out_t);
+        let used = ((out_t.0 + 1)..at.0).any(|u| tree.node(T(u)).args.contains(&out_t));
+        let twin = ((t.0 + 1)..at.0)
+            .any(|u| same_regions(tree, T(u), at) && is_rate_on(tree, T(u), h, w_form, k));
+        (reg_ok && !live && !used && !twin).then_some((out_t, d, w_fa, n_fa, fa_bf16))
+    })?;
+    check_bfa_bounds(rows, n_fa, n_b, k)?;
+    let flags = (u32::from(rate_bf16) * KB_RATE_BF16) | (u32::from(fa_bf16) * KB_R_FA);
+    let bfa = KdaBfa {
+        rows,
+        n_fa,
+        n_b,
+        k,
+        x_bf16,
+        w_mxfp8,
+        flags,
+        warps,
+        min_blocks,
+    };
+    d.kernel.flags &= !KD_X_BF16;
+    let r0 = [Read::Node(h), Read::Node(w_fa), Read::Node(w_b)];
+    let d0 = Draft::new(bfa, r0, rows * n_fa).also(at, rows * n_b);
+    let [_, w_fb, dt_bias, a_log] = d.reads;
+    let r1 = [
+        Read::Draft(0),
+        Read::Node(w_fb),
+        Read::Node(dt_bias),
+        Read::Node(a_log),
+    ];
+    let mut d1 = Draft::new(d.kernel, r1, rows * d.kernel.n);
+    d1.writes = Some(decay_out);
+    Some(vec![d0, d1])
+}
+
+cuda_rule!("cuda_kda_decay", propose_decay);
+cuda_rule!("cuda_kda_ab", propose_ab);

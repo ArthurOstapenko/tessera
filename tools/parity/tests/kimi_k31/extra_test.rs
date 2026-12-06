@@ -104,11 +104,14 @@ fn release_ep_rows(rows: u64) {
     for r in [0, 5] {
         let p = lower(&rel, 0, &ds, &d6.clone().as_rank(r)).unwrap();
         let n = |k| p.steps.iter().filter(|s| s.kernel.name() == k).count();
-        let got = (n("shared_situ_cuda_mxfp8"), n("shared_down_add_cuda_mxfp8"));
-        assert_eq!(
-            got,
-            (usize::from(rows <= 8) * 93, usize::from(rows == 1) * 92)
-        );
+        let (a, b) = (usize::from(rows <= 8), usize::from(rows == 1));
+        let ks = [
+            "shared_situ_cuda_mxfp8",
+            "shared_down_add_cuda_mxfp8",
+            "cuda_kda_bfa",
+            "cuda_kda_decay",
+        ];
+        assert_eq!(ks.map(n), [a * 93, b * 92, a * 69, 69]);
     }
 }
 
