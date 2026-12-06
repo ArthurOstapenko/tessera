@@ -188,7 +188,7 @@ fn compare(exe: &mut dyn Run, feeds: &CallFeeds, tol: Tol) -> Result<(f32, f32),
 }
 
 /// Writes each page table in reverse, against identity pages.
-fn reverse_pages(exe: &mut dyn Run) -> Result<(), String> {
+pub fn reverse_pages(exe: &mut dyn Run) -> Result<(), String> {
     let plan = exe.plan();
     let tables: Vec<_> = [plan.table, plan.index_table]
         .into_iter()

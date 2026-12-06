@@ -7,16 +7,11 @@ use tessera_graph::DimName::{Heads, Hidden, Rows};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
 use tessera_lower::{Device, Pins, lower};
-use tessera_run::open;
+use tessera_rule_cases::testing::{gap, names};
 use tessera_run_device::testing::runs;
+use tessera_testkit::Noise;
 use tessera_testkit::graphs::{floats, ids};
-use tessera_testkit::{Noise, max_abs_diff};
 use tessera_trace::{Act, EntryKind, Model, Role};
-
-fn draw(shape: Vec<usize>, noise: &mut Noise) -> Tensor {
-    let data = (0..shape.iter().product()).map(|_| noise.draw()).collect();
-    Tensor::f32(shape, data)
-}
 
 #[test]
 fn mean_mix_wide_match() {
@@ -47,8 +42,8 @@ fn mean_mix_wide_match() {
                     (
                         model.finish([(Role::Logits, &fin)]),
                         vec![
-                            draw(vec![rows, count, inner], &mut noise),
-                            draw(vec![rows, count], &mut noise),
+                            noise.tensor(vec![rows, count, inner]),
+                            noise.tensor(vec![rows, count]),
                         ],
                     )
                 } else {
@@ -56,7 +51,7 @@ fn mean_mix_wide_match() {
                     let fin = wrap(wrap(x).mean(1));
                     (
                         model.finish([(Role::Logits, &fin)]),
-                        vec![draw(vec![rows, count, inner], &mut noise)],
+                        vec![noise.tensor(vec![rows, count, inner])],
                     )
                 };
                 let want = run(&g, &[], 0, &inputs).unwrap();
@@ -69,16 +64,13 @@ fn mean_mix_wide_match() {
                 for settings in runs() {
                     let device = Device::guess(&settings).pinned(pins.clone());
                     let plan = lower(&g, 0, &[(Rows, rows as u64)], &device).unwrap();
-                    let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+                    let names = names(&plan);
                     let expect = if weighted { "mix" } else { "mean" };
                     assert!(names.contains(&expect), "{names:?}");
                     if form.name() == "bf16" {
                         assert!(!names.contains(&"widen"), "unexpected widen: {names:?}");
                     }
-                    let mut runner = open(plan, &settings).unwrap();
-                    let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
-                    let got = runner.run(&views).unwrap().remove(0);
-                    let diff = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
+                    let diff = gap(plan, &settings, &[], &inputs, &want);
                     assert!(
                         diff < tol,
                         "{expect} r={rows} c={count} i={inner} {}: diff={diff:e}",
@@ -116,19 +108,16 @@ fn mix_join_expand() {
         .reshape(vec![Rows.into(), Heads.into(), Hidden.into()]);
     let g = m.finish([(Role::Logits, &u.mix(1, &w))]);
     let inputs = vec![
-        draw(vec![rows, ca * inner], &mut noise),
-        draw(vec![rows, inner], &mut noise),
-        draw(vec![rows, ca + cb], &mut noise),
+        noise.tensor(vec![rows, ca * inner]),
+        noise.tensor(vec![rows, inner]),
+        noise.tensor(vec![rows, ca + cb]),
     ];
     let want = run(&g, &[], 0, &inputs).unwrap();
     for settings in runs() {
         let plan = lower(&g, 0, &[(Rows, rows as u64)], &Device::guess(&settings)).unwrap();
-        let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+        let names = names(&plan);
         assert!(names.contains(&"mix_join"), "{names:?}");
-        let mut runner = open(plan, &settings).unwrap();
-        let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
-        let got = runner.run(&views).unwrap().remove(0);
-        let diff = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
+        let diff = gap(plan, &settings, &[], &inputs, &want);
         assert!(diff < 1e-4, "mix_join diff={diff:e}");
     }
 
@@ -159,19 +148,16 @@ fn mix_join_expand() {
         .reshape(vec![Rows.into(), Hidden.into()]);
     let g2 = m2.finish([(Role::Logits, &sliced.rms(1e-5))]);
     let inputs2 = vec![
-        draw(vec![rows, 2, inner], &mut noise),
-        draw(vec![rows, queries, 2], &mut noise),
+        noise.tensor(vec![rows, 2, inner]),
+        noise.tensor(vec![rows, queries, 2]),
     ];
     let want2 = run(&g2, &[], 0, &inputs2).unwrap();
     for settings in runs() {
         let plan = lower(&g2, 0, &[(Rows, rows as u64)], &Device::guess(&settings)).unwrap();
-        let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+        let names = names(&plan);
         assert!(names.contains(&"mix_expand"), "{names:?}");
         assert!(!names.contains(&"strided"), "expected zero-copy: {names:?}");
-        let mut runner = open(plan, &settings).unwrap();
-        let views: Vec<_> = inputs2.iter().map(Tensor::view).collect();
-        let got = runner.run(&views).unwrap().remove(0);
-        let diff = max_abs_diff(got.floats().unwrap(), want2[0].floats().unwrap());
+        let diff = gap(plan, &settings, &[], &inputs2, &want2);
         assert!(diff < 1e-4, "mix_expand + strided norm diff={diff:e}");
     }
 }
@@ -215,7 +201,7 @@ fn l2_clip_fused() {
                 let [x] = m.entry(EntryKind::Forward, [x_p]);
                 (
                     m.finish([(Role::Logits, &x.l2_clip(1.0, 1e-3))]),
-                    vec![draw(vec![rows, heads, width], &mut noise)],
+                    vec![noise.tensor(vec![rows, heads, width])],
                 )
             }
             (true, false) => {
@@ -223,8 +209,8 @@ fn l2_clip_fused() {
                 (
                     m.finish([(Role::Logits, &x.mul(&w).l2_clip(1.0, 1e-3))]),
                     vec![
-                        draw(vec![rows, heads, width], &mut noise),
-                        draw(vec![heads, width], &mut noise),
+                        noise.tensor(vec![rows, heads, width]),
+                        noise.tensor(vec![heads, width]),
                     ],
                 )
             }
@@ -235,8 +221,8 @@ fn l2_clip_fused() {
                 (
                     m.finish([(Role::Logits, &out)]),
                     vec![
-                        draw(vec![rows, heads, width], &mut noise),
-                        draw(vec![heads, width], &mut noise),
+                        noise.tensor(vec![rows, heads, width]),
+                        noise.tensor(vec![heads, width]),
                         Tensor::u32(vec![rows], pos_data),
                     ],
                 )
@@ -253,13 +239,10 @@ fn l2_clip_fused() {
             let dev = Device::guess(&settings);
             let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
             if settings.gpu().is_some() {
-                let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+                let names = names(&plan);
                 assert!(names.contains(&expect), "w={width} got {names:?}");
             }
-            let mut runner = open(plan, &settings).unwrap();
-            let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
-            let got = runner.run(&views).unwrap().remove(0);
-            let diff = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
+            let diff = gap(plan, &settings, &[], &inputs, &want);
             assert!(
                 diff < 1e-4,
                 "r={rows} h={heads} w={width} s={with_scale} l={with_log}: {diff:e}"

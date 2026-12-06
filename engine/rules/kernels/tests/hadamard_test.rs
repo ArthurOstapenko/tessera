@@ -4,12 +4,12 @@ use tessera_kernels as _;
 
 use tessera_graph::DimName::{Hidden, Rows};
 use tessera_graph::{DType, Dim, Graph, TensorType};
-use tessera_interp::{Tensor, run};
+use tessera_interp::run;
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, Load as Stored};
 use tessera_lower::{Device, Pins, lower};
-use tessera_run::open;
+use tessera_rule_cases::testing::{gap, names};
 use tessera_run_device::testing::runs;
-use tessera_testkit::{Noise, max_abs_diff};
+use tessera_testkit::Noise;
 use tessera_trace::{EntryKind, Model, Port, Role};
 
 fn hadamard_graph(width: u64) -> Graph {
@@ -31,9 +31,8 @@ fn hadamard_graph(width: u64) -> Graph {
 fn hadamard_narrow_matches_cpu() {
     let g = hadamard_graph(512);
     let mut noise = Noise(42);
-    let x = Tensor::f32(vec![4, 512], (0..4 * 512).map(|_| noise.draw()).collect());
+    let x = noise.tensor(vec![4, 512]);
     let want = run(&g, &[], 0, std::slice::from_ref(&x)).unwrap();
-    let want = want[0].floats().unwrap();
     let forms: [(&'static dyn Stored, f32); 3] =
         [(F32_FORM, 1e-4), (BF16_FORM, 5e-2), (FP8_FORM, 5e-1)];
     for settings in runs() {
@@ -41,13 +40,11 @@ fn hadamard_narrow_matches_cpu() {
             let pins = Pins::default().activations(form);
             let dev = Device::guess(&settings).pinned(pins);
             let plan = lower(&g, 0, &[(Rows, 4)], &dev).unwrap();
-            let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+            let names = names(&plan);
             if settings.gpu().is_some() {
                 assert_eq!(names, ["hadamard", "hadamard"], "{form:?}: {names:?}");
             }
-            let mut runner = open(plan, &settings).unwrap();
-            let got = runner.run(&[x.view()]).unwrap();
-            let diff = max_abs_diff(got[0].floats().unwrap(), want);
+            let diff = gap(plan, &settings, &[], std::slice::from_ref(&x), &want);
             assert!(diff < tol, "{form:?} {:?}: diff={diff}", settings.backend);
         }
     }
@@ -70,6 +67,6 @@ fn hadamard_fp8_input_lowers() {
     let pins = Pins::default().activations(FP8_FORM);
     let dev = Device::default().pinned(pins);
     let plan = lower(&g, 0, &[(Rows, 2)], &dev).unwrap();
-    let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+    let names = names(&plan);
     assert!(names.contains(&"hadamard"), "{names:?}");
 }

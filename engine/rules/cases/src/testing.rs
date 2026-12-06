@@ -2,6 +2,10 @@
 
 mod case;
 mod check;
+mod parity;
+
+pub use check::reverse_pages;
+pub use parity::{cuda_gpu, gap, names};
 
 use case::Case;
 

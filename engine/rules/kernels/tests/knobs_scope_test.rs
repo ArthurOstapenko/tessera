@@ -4,7 +4,8 @@ use tessera_kernels as _;
 
 use tessera_graph::DimName::{HeadDim, Heads, Hidden, Rows, Seqs};
 use tessera_graph::{DType, Dim, DimName, Graph, Shape as GraphShape, TensorType};
-use tessera_lower::{Device, Limits, Plan, Platform, Shape, Source, lower};
+use tessera_lower::{Device, Plan, Shape, Source, lower};
+use tessera_rule_cases::testing::cuda_gpu;
 use tessera_testkit::graphs::{self, floats};
 use tessera_trace::{EntryKind, Model, Port, Role};
 
@@ -15,14 +16,7 @@ fn dims() -> Vec<Dim> {
 }
 
 fn gpu_dev(rule: Option<&str>, spec: Option<&str>) -> Device {
-    let mut dev = Device::default().on(Platform {
-        backend: "cuda".into(),
-        arch: "sm_120".into(),
-        name: "Test GPU".into(),
-        units: 128,
-        bandwidth: 1e12,
-        ..Platform::assumed(Limits::assumed())
-    });
+    let mut dev = Device::default().on(cuda_gpu("sm_120"));
     if let Some(r) = rule {
         dev = dev.favoring(r);
     }

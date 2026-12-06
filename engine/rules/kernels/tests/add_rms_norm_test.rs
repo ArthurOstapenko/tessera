@@ -6,10 +6,10 @@ use tessera_graph::DimName::{Hidden, Rows, Seqs};
 use tessera_graph::{DType, Dim, Graph, TensorType};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM};
-use tessera_lower::{Device, Limits, Pins, Platform, Site, View, lower};
-use tessera_run::open;
+use tessera_lower::{Device, Pins, Site, lower};
+use tessera_rule_cases::testing::{cuda_gpu, gap};
 use tessera_run_device::testing::runs;
-use tessera_testkit::{Noise, fill, max_abs_diff};
+use tessera_testkit::{Noise, fill};
 use tessera_trace::{Act, EntryKind, Model, Norm, Port, Role, Weights, declare};
 
 #[derive(Weights)]
@@ -20,14 +20,7 @@ struct NormWeight {
 
 /// GPU platform with a chip model for cost-based lowering.
 fn gpu_device() -> Device {
-    let gpu = Platform {
-        backend: "cuda".into(),
-        name: "Test GPU".into(),
-        units: 128,
-        bandwidth: 1e12,
-        ..Platform::assumed(Limits::assumed())
-    };
-    Device::default().on(gpu)
+    Device::default().on(cuda_gpu(""))
 }
 
 /// Logits f32 port for `[Rows, Hidden]`.
@@ -80,20 +73,11 @@ fn assert_parity(
         .map(|p| fill(g, &p.ty, &sizes, &mut noise).unwrap())
         .collect();
     let want = run(g, &weights, 0, &inputs).unwrap();
-    let feeds: Vec<View> = inputs.iter().map(Tensor::view).collect();
     let plan = lower(g, 0, &sizes, device).unwrap();
     check_plan(&plan);
     for settings in runs() {
-        let mut runner = open(plan.clone(), &settings).unwrap();
-        for (i, w) in weights.iter().enumerate() {
-            runner.load(i as u32, w.view()).unwrap();
-        }
-        let got = runner.run(&feeds).unwrap();
-        assert_eq!(got.len(), want.len());
-        for (idx, (g_out, w_out)) in got.iter().zip(&want).enumerate() {
-            let diff = max_abs_diff(g_out.floats().unwrap(), w_out.floats().unwrap());
-            assert!(diff < tol, "output {idx} off by {diff:e} (tol {tol:e})");
-        }
+        let diff = gap(plan.clone(), &settings, &weights, &inputs, &want);
+        assert!(diff < tol, "off by {diff:e} (tol {tol:e})");
     }
 }
 

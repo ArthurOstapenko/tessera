@@ -7,6 +7,7 @@ use tessera_graph::{DType, Dim, DimExpr, Graph, Mask, TensorType};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
 use tessera_lower::{Device, Pins, lower};
+use tessera_rule_cases::testing::names;
 use tessera_run::open;
 use tessera_run_device::testing::runs;
 use tessera_testkit::Noise;
@@ -60,10 +61,7 @@ fn allow_mask_parity() {
         let stride = words + edit_words;
         let g = allow_graph(vocab, words as u64, edit_words as u64);
         let rows = 3usize;
-        let x = Tensor::f32(
-            vec![rows, vocab as usize],
-            (0..rows * vocab as usize).map(|_| noise.draw()).collect(),
-        );
+        let x = noise.tensor(vec![rows, vocab as usize]);
         let mut mask = vec![0u32; rows * stride];
         let pats = [0x0000_0001u32, 0xFFFF_FFFFu32, 0xA5A5_5A5Au32];
         for r in 0..rows {
@@ -87,7 +85,7 @@ fn allow_mask_parity() {
             for (form, tol) in forms {
                 let dev = Device::guess(&settings).pinned(Pins::default().activations(form));
                 let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
-                let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+                let names = names(&plan);
                 assert!(names.contains(&"allow"), "{names:?}");
                 if settings.gpu().is_some() {
                     assert!(!names.contains(&"widen"), "{form:?}: {names:?}");
@@ -141,10 +139,7 @@ fn mask_wide_narrow_parity() {
     for &keys in &[16u64, 19u64] {
         for kind in kinds {
             let g = mask_graph(2, 6, keys, kind);
-            let x = Tensor::f32(
-                vec![2, 6, keys as usize],
-                (0..2 * 6 * keys as usize).map(|_| noise.draw()).collect(),
-            );
+            let x = noise.tensor(vec![2, 6, keys as usize]);
             let want = run(&g, &[], 0, std::slice::from_ref(&x)).unwrap();
             let want = want[0].floats().unwrap();
             for settings in runs() {
@@ -152,7 +147,7 @@ fn mask_wide_narrow_parity() {
                     let pins = Pins::default().activations(form);
                     let dev = Device::guess(&settings).pinned(pins);
                     let plan = lower(&g, 0, &[(Rows, 6)], &dev).unwrap();
-                    let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+                    let names = names(&plan);
                     assert!(names.contains(&"mask"), "{names:?}");
                     if settings.gpu().is_some() {
                         assert!(!names.contains(&"widen"), "{form:?}: {names:?}");
@@ -177,10 +172,7 @@ fn causal_wide_narrow_parity() {
     let forms: [(&'static dyn Stored, f32); 2] = [(F32_FORM, 1e-5), (BF16_FORM, 2e-2)];
     for &width in &[24u64, 21u64] {
         let g = causal_graph(3, 5, width);
-        let x = Tensor::f32(
-            vec![5, 3, width as usize],
-            (0..5 * 3 * width as usize).map(|_| noise.draw()).collect(),
-        );
+        let x = noise.tensor(vec![5, 3, width as usize]);
         let pos = Tensor::u32(vec![5], vec![0, 3, 7, 15, width as u32]);
         let want = run(&g, &[], 0, &[x.clone(), pos.clone()]).unwrap();
         let want = want[0].floats().unwrap();
@@ -189,7 +181,7 @@ fn causal_wide_narrow_parity() {
                 let pins = Pins::default().activations(form);
                 let dev = Device::guess(&settings).pinned(pins);
                 let plan = lower(&g, 0, &[(Rows, 5)], &dev).unwrap();
-                let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+                let names = names(&plan);
                 assert!(names.contains(&"causal"), "{names:?}");
                 if settings.gpu().is_some() {
                     assert!(!names.contains(&"widen"), "{form:?}: {names:?}");

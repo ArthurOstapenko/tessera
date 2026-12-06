@@ -9,15 +9,11 @@ use tessera_interp::{Store, Tensor, run, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, Load as Stored, named};
 use tessera_lower::kept::{self, Layout};
 use tessera_lower::{Device, Pins, lower};
+use tessera_rule_cases::testing::{gap, reverse_pages};
 use tessera_run::open;
 use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, max_abs_diff};
 use tessera_trace::{EntryKind, Model, Port, Role};
-
-fn draw(shape: Vec<usize>, noise: &mut Noise) -> Tensor {
-    let data = (0..shape.iter().product()).map(|_| noise.draw()).collect();
-    Tensor::f32(shape, data)
-}
 
 fn port(role: Role, ty: TensorType) -> Port {
     Port { role, ty }
@@ -50,7 +46,7 @@ fn gather_wide_matches_cpu() {
     ];
     for &(vocab, width, rows) in &[(16usize, 64usize, 7usize), (12, 7, 5)] {
         let g = embed_graph(vocab as u64, width as u64, Dim::bounded(Rows, 32));
-        let w_raw = draw(vec![vocab, width], &mut noise);
+        let w_raw = noise.tensor(vec![vocab, width]);
         // Include an out-of-bounds id to verify zero-fill.
         let id_vals = (0..rows)
             .map(|r| if r + 1 == rows { vocab + 2 } else { (r * 3) % vocab } as u32)
@@ -66,10 +62,7 @@ fn gather_wide_matches_cpu() {
             for settings in runs() {
                 let device = Device::guess(&settings).pinned(Pins::all(form));
                 let plan = lower(&g, 0, &[(Rows, rows as u64)], &device).unwrap();
-                let mut runner = open(plan, &settings).unwrap();
-                runner.load(0, w_ref.view()).unwrap();
-                let got = runner.run(&[ids_t.view()]).unwrap().remove(0);
-                let diff = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
+                let diff = gap(plan, &settings, from_ref(&w_ref), from_ref(&ids_t), &want);
                 assert!(diff < 1e-4, "gather w={width} {}: {diff:e}", form.name());
             }
         }
@@ -123,7 +116,7 @@ fn kept_gather_wide_matches() {
                 for settings in runs() {
                     let mut store = Store::default();
                     let inputs = [
-                        draw(vec![6, feat], &mut noise),
+                        noise.tensor(vec![6, feat]),
                         Tensor::u32(vec![6], vec![0, 0, 0, 1, 1, 2]),
                         Tensor::u32(vec![6], vec![0, 1, 2, 0, 1, 0]),
                     ];
@@ -149,15 +142,9 @@ fn kept_gather_wide_matches() {
                         (f, true) => format!("plan_kept_gather{suf}_{lnm}_{f}_bf16"),
                     };
                     assert_eq!(body.entry, want_entry);
-                    let table = plan.table;
+                    assert!(plan.index_table.is_none());
                     let mut runner = open(plan, &settings).unwrap();
-                    if let Some(slot) = table {
-                        let raw: Vec<u8> = (0..slot.len as u32)
-                            .rev()
-                            .flat_map(u32::to_le_bytes)
-                            .collect();
-                        runner.held_mut().upload(slot, &raw).unwrap();
-                    }
+                    reverse_pages(&mut *runner).unwrap();
                     let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
                     let got = runner.run(&views).unwrap().remove(0);
                     let diff = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());

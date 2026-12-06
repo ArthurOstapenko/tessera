@@ -4,11 +4,13 @@ use tessera_attention as _;
 use tessera_kernels as _;
 use tessera_linear as _;
 
+use std::slice::from_ref;
 use tessera_graph::DimName::{Context, HeadDim, Heads, Rows, Seqs};
 use tessera_graph::{DType, Dim, DimName, Graph, NodeId, cut, verify};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::{Device, Limits, Pins, Plan, Platform, Settings, View, lower, rules};
+use tessera_rule_cases::testing::{self, cuda_gpu, names, reverse_pages};
 use tessera_run::open;
 use tessera_run_device::testing::{host, lockstep, runs};
 use tessera_testkit::graphs::{self, floats, ids};
@@ -16,24 +18,6 @@ use tessera_testkit::{Noise, fill, max_abs_diff};
 use tessera_trace::{Act, EntryKind, Model, Pairs, Role};
 
 const SIZES: [(DimName, u64); 3] = [(Seqs, 2), (Rows, 3), (Context, 5)];
-
-/// GPU platform for cost-based lowering tests.
-fn cuda_gpu(arch: &str) -> Platform {
-    Platform {
-        backend: "cuda".into(),
-        arch: arch.into(),
-        name: "Test GPU".into(),
-        units: 128,
-        bandwidth: 1e12,
-        ..Platform::assumed(Limits::assumed())
-    }
-}
-
-/// Random f32 tensor drawn from `noise`.
-fn rand_f32(shape: Vec<usize>, noise: &mut Noise) -> Tensor {
-    let n: usize = shape.iter().product();
-    Tensor::f32(shape, (0..n).map(|_| noise.draw()).collect())
-}
 
 /// The bounds every shared graph here is built with.
 fn dims() -> Vec<Dim> {
@@ -214,10 +198,6 @@ fn count(plan: &Plan, kernel: &str) -> usize {
     plan.steps.iter().filter(named).count()
 }
 
-fn names(plan: &Plan) -> Vec<&'static str> {
-    plan.steps.iter().map(|s| s.kernel.name()).collect()
-}
-
 #[test]
 fn rotations_share_angles() {
     let plan = lower(&rotations(), 0, &SIZES, &Device::guess(&host())).unwrap();
@@ -328,9 +308,7 @@ fn cast_wide_narrow_match() {
                     panic!("expected Made source");
                 };
                 assert_eq!(body.entry.contains("_x4"), width.is_multiple_of(4));
-                let mut r_f = open(p_f, &settings).unwrap();
-                let got_f = r_f.run(&[inp_u.view()]).unwrap();
-                let diff = max_abs_diff(got_f[0].floats().unwrap(), want_f[0].floats().unwrap());
+                let diff = testing::gap(p_f, &settings, &[], from_ref(&inp_u), &want_f);
                 assert!(diff <= tol, "{} w={width}: {diff:e}", body.entry);
             }
         }
@@ -412,13 +390,13 @@ fn wide_kept_join_matches() {
         (7, 5, true, false),
     ] {
         let g = build(left, right, both);
-        let a = rand_f32(vec![64, left as usize], &mut noise);
+        let a = noise.tensor(vec![64, left as usize]);
         let b_shape = if both {
             vec![64, right as usize]
         } else {
             vec![2, 32, right as usize]
         };
-        let b = rand_f32(b_shape, &mut noise);
+        let b = noise.tensor(b_shape);
         let slots: Vec<u32> = (0..2u32).flat_map(|s| vec![s; 32]).collect();
         let pos: Vec<u32> = (0..2).flat_map(|_| 0..32u32).collect();
         let inputs = [
@@ -448,14 +426,9 @@ fn wide_kept_join_matches() {
                         panic!("expected Made source");
                     };
                     assert_eq!(body.entry.contains("_x4_"), expect_x4, "{}", body.entry);
-                    let mut runner = open(plan.clone(), &settings).unwrap();
-                    if let Some(tbl) = plan.table {
-                        let rev: Vec<u8> = (0..tbl.len as u32)
-                            .rev()
-                            .flat_map(u32::to_le_bytes)
-                            .collect();
-                        runner.held_mut().upload(tbl, &rev).unwrap();
-                    }
+                    assert!(plan.index_table.is_none());
+                    let mut runner = open(plan, &settings).unwrap();
+                    reverse_pages(&mut *runner).unwrap();
                     let got = runner.run(&views).unwrap();
                     let diff = max_abs_diff(got[0].floats().unwrap(), want[0].floats().unwrap());
                     assert!(diff < tol, "{left}+{right} {}: {diff:e}", body.entry);
@@ -517,9 +490,7 @@ fn wide_strided_narrow_forms() {
     let inp = fill(&g, &g.entries[0].inputs[0].ty, &[(Rows, 4)], &mut noise).unwrap();
     let want = run(&g, &[], 0, std::slice::from_ref(&inp)).unwrap();
     for settings in runs() {
-        let mut runner = open(plan.clone(), &settings).unwrap();
-        let got = runner.run(&[inp.view()]).unwrap();
-        let diff = max_abs_diff(got[0].floats().unwrap(), want[0].floats().unwrap());
+        let diff = testing::gap(plan.clone(), &settings, &[], from_ref(&inp), &want);
         assert!(diff < 2e-2, "diff={diff:e}");
     }
 }
@@ -564,9 +535,7 @@ fn tiled_strided_unaligned() {
         let inp = fill(&g, &g.entries[0].inputs[0].ty, &[(Rows, rows)], &mut noise).unwrap();
         let want = run(&g, &[], 0, std::slice::from_ref(&inp)).unwrap();
         for settings in runs() {
-            let mut runner = open(plan.clone(), &settings).unwrap();
-            let got = runner.run(&[inp.view()]).unwrap();
-            let diff = max_abs_diff(got[0].floats().unwrap(), want[0].floats().unwrap());
+            let diff = testing::gap(plan.clone(), &settings, &[], from_ref(&inp), &want);
             assert_eq!(diff, 0.0, "start={start} width={width} diff={diff:e}");
         }
     }
@@ -651,7 +620,7 @@ fn gelu_and_mrope() {
                 .mrope(&coords, theta, sections, interleaved);
         let g = m.finish([(Role::Logits, &out)]);
         let rows = 5usize;
-        let x_val = rand_f32(vec![rows, 2, width as usize], &mut noise);
+        let x_val = noise.tensor(vec![rows, 2, width as usize]);
         let c_val = Tensor::u32(
             vec![rows, axes as usize],
             (0..rows * axes as usize)
@@ -715,28 +684,22 @@ fn fused_layer_norm() {
     let mut noise = Noise(29);
     let rows = 3usize;
     let width = 1152usize;
-    let a_val = rand_f32(vec![rows, width], &mut noise);
-    let b_val = rand_f32(vec![rows, width], &mut noise);
+    let a_val = noise.tensor(vec![rows, width]);
+    let b_val = noise.tensor(vec![rows, width]);
     let w_val = Tensor::f32(
         vec![width],
         (0..width).map(|_| 0.5 + noise.draw()).collect(),
     );
-    let bias_val = rand_f32(vec![width], &mut noise);
+    let bias_val = noise.tensor(vec![width]);
     let weights = [w_val, bias_val];
-    let want = run(&g, &weights, 0, &[a_val.clone(), b_val.clone()]).unwrap();
-    let views = [a_val.view(), b_val.view()];
+    let inputs = [a_val, b_val];
+    let want = run(&g, &weights, 0, &inputs).unwrap();
     for settings in runs() {
         let device = Device::guess(&settings);
         let plan = lower(&g, 0, &[(Rows, rows as u64)], &device).unwrap();
         assert_eq!(names(&plan), ["block_add_ln_bsave"]);
-        let mut runner = open(plan, &settings).unwrap();
-        runner.load(0, weights[0].view()).unwrap();
-        runner.load(1, weights[1].view()).unwrap();
-        let got = runner.run(&views).unwrap();
-        for idx in 0..2 {
-            let off = max_abs_diff(got[idx].floats().unwrap(), want[idx].floats().unwrap());
-            assert!(off < 1e-4, "out {idx} {:?}: {off:e}", settings.backend);
-        }
+        let off = testing::gap(plan, &settings, &weights, &inputs, &want);
+        assert!(off < 1e-4, "{:?}: {off:e}", settings.backend);
     }
     // Wide rows above 2048 still stay in single-pass block mode.
     let big = lower(&g, 0, &[(Rows, 4096)], &Device::default().on(cuda_gpu(""))).unwrap();
@@ -795,17 +758,17 @@ fn fused_slice_ln() {
     ]);
     let mut noise = Noise(41);
     let rows = 5usize;
-    let qkv_v = rand_f32(vec![rows, 432], &mut noise);
+    let qkv_v = noise.tensor(vec![rows, 432]);
     let rot_v = Tensor::u32(
         vec![rows, 2],
         (0..rows * 2).map(|i| (i % 7) as u32).collect(),
     );
-    let res_v = rand_f32(vec![rows, 144], &mut noise);
-    let raw_v = rand_f32(vec![rows, 144], &mut noise);
+    let res_v = noise.tensor(vec![rows, 144]);
+    let raw_v = noise.tensor(vec![rows, 144]);
     let ws = [
-        rand_f32(vec![144], &mut noise),
+        noise.tensor(vec![144]),
         Tensor::f32(vec![144], (0..144).map(|_| 0.5 + noise.draw()).collect()),
-        rand_f32(vec![144], &mut noise),
+        noise.tensor(vec![144]),
     ];
     let want = run(
         &g,
@@ -888,15 +851,12 @@ fn lane_clip_matches() {
         let inputs = [Tensor::f32(vec![5, width], x)];
         let g = clip_rows(width as u64);
         let want = run(&g, &[], 0, &inputs).unwrap();
-        let want = want[0].floats().unwrap();
-        assert!(want[..width].iter().all(|v| *v == 0.0));
+        assert!(want[0].floats().unwrap()[..width].iter().all(|v| *v == 0.0));
         for settings in runs() {
             let device = Device::guess(&settings).favoring("lane_l2_clip");
             let plan = lower(&g, 0, &[(Rows, 5)], &device).unwrap();
             assert_eq!(plan.steps[0].rule, "lane_l2_clip");
-            let mut runner = open(plan, &settings).unwrap();
-            let got = runner.run(&[inputs[0].view()]).unwrap();
-            let off = max_abs_diff(got[0].floats().unwrap(), want);
+            let off = testing::gap(plan, &settings, &[], &inputs, &want);
             assert!(off < 1e-6, "width {width} is off by {off:e}");
         }
     }

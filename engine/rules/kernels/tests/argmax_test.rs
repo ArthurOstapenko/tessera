@@ -7,11 +7,12 @@ use tessera_linear as _;
 use tessera_graph::DimName::{Context, Rows, Seqs, TopK};
 use tessera_graph::{Dim, Graph, Placement};
 use tessera_interp::{Tensor, run};
-use tessera_lower::{Device, Dialect, Limits, Platform, Source, View, lower};
+use tessera_lower::{Device, Dialect, Limits, Platform, Source, lower};
+use tessera_rule_cases::testing::gap;
 use tessera_run::open;
 use tessera_run_device::testing::{host, runs};
 use tessera_testkit::graphs::{self, floats};
-use tessera_testkit::{Noise, fill, max_abs_diff};
+use tessera_testkit::{Noise, fill};
 use tessera_trace::{EntryKind, Model, Role};
 
 fn top_k_graph(rows: u64, width: u64, k: u64, split: bool) -> Graph {
@@ -244,10 +245,7 @@ fn radix_indexed_attention() {
     for settings in runs() {
         let plan = lower(&g, 0, &sizes, &Device::guess(&settings)).unwrap();
         assert!(plan.steps.iter().any(|s| s.kernel.name() == "radix_top_k"));
-        let mut runner = open(plan, &settings).unwrap();
-        let feeds: Vec<View> = inputs.iter().map(Tensor::view).collect();
-        let got = runner.run(&feeds).unwrap().remove(0);
-        let diff = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
+        let diff = gap(plan, &settings, &[], &inputs, &want);
         assert!(diff < 1e-4, "off by {diff:e}");
     }
 }
@@ -298,7 +296,8 @@ fn take_narrow_parity() {
             })
             .collect();
         let ids = Tensor::u32(vec![rows, picks], ids_vec);
-        let want = run(&g, &[], 0, &[x.clone(), ids.clone()]).unwrap();
+        let inputs = [x, ids];
+        let want = run(&g, &[], 0, &inputs).unwrap();
         let dev = Device::guess(&host()).pinned(Pins::all(act).activations(act).outputs(out_form));
         let plan = lower(&g, 0, &sizes, &dev).unwrap();
         let step = plan
@@ -315,11 +314,8 @@ fn take_narrow_parity() {
             };
             assert_eq!(body.entry, want_entry);
         }
-        let feeds = [x.view(), ids.view()];
         for settings in runs() {
-            let mut runner = open(plan.clone(), &settings).unwrap();
-            let got = runner.run(&feeds).unwrap();
-            let diff = max_abs_diff(got[0].floats().unwrap(), want[0].floats().unwrap());
+            let diff = gap(plan.clone(), &settings, &[], &inputs, &want);
             assert!(
                 diff < tol,
                 "picks={picks} {}->{} diff={diff:e}",

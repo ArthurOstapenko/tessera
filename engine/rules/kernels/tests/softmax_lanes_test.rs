@@ -7,9 +7,9 @@ use tessera_graph::{DType, Dim, Graph, TensorType};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, Load as Stored};
 use tessera_lower::{Device, Pins, lower};
-use tessera_run::open;
+use tessera_rule_cases::testing::{gap, names};
 use tessera_run_device::testing::{host, runs};
-use tessera_testkit::{Noise, fill, max_abs_diff};
+use tessera_testkit::{Noise, fill};
 use tessera_trace::{Act, EntryKind, Model, Port, Role};
 
 fn softmax_graph(width: usize, silu: bool) -> Graph {
@@ -52,15 +52,16 @@ fn lane_softmax_parity() {
         assert!(
             plan.steps.iter().any(|s| s.kernel.name() == want_kernel),
             "rows={rows} width={width}: expected {want_kernel}, got {:?}",
-            plan.steps
-                .iter()
-                .map(|s| s.kernel.name())
-                .collect::<Vec<_>>()
+            names(&plan)
         );
         for settings in runs() {
-            let mut runner = open(plan.clone(), &settings).unwrap();
-            let got = runner.run(&[inp.view()]).unwrap();
-            let diff = max_abs_diff(got[0].floats().unwrap(), want[0].floats().unwrap());
+            let diff = gap(
+                plan.clone(),
+                &settings,
+                &[],
+                std::slice::from_ref(&inp),
+                &want,
+            );
             assert!(diff < 1e-5, "rows={rows} width={width} diff={diff:e}");
         }
     }
@@ -95,9 +96,13 @@ fn lane_softmax_parity() {
                 out_form.name()
             );
             for settings in runs() {
-                let mut runner = open(plan.clone(), &settings).unwrap();
-                let got = runner.run(&[inp.view()]).unwrap();
-                let diff = max_abs_diff(got[0].floats().unwrap(), want[0].floats().unwrap());
+                let diff = gap(
+                    plan.clone(),
+                    &settings,
+                    &[],
+                    std::slice::from_ref(&inp),
+                    &want,
+                );
                 assert!(
                     diff < tol,
                     "form {}->{} width={width} diff={diff:e}",
@@ -124,9 +129,13 @@ fn lane_softmax_neg_inf() {
         let dev = Device::guess(&host()).favoring("lane_softmax");
         let plan = lower(&g, 0, &sizes, &dev).unwrap();
         for settings in runs() {
-            let mut runner = open(plan.clone(), &settings).unwrap();
-            let got = runner.run(&[inp.view()]).unwrap();
-            let diff = max_abs_diff(got[0].floats().unwrap(), want[0].floats().unwrap());
+            let diff = gap(
+                plan.clone(),
+                &settings,
+                &[],
+                std::slice::from_ref(&inp),
+                &want,
+            );
             assert!(diff < 1e-6, "neg_inf width={width} diff={diff:e}");
         }
     }
