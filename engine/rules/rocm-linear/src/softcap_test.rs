@@ -105,8 +105,8 @@ fn rocm_softcap_selection() {
         .pinned(mix_pins());
     let g = inkling_moe_graph([128, 8, 2304, 1152], 4.0, 25.0);
     for (m, want_n, want_prep, want_red, want_glu, want_down) in [
-        (1u64, 4usize, 0usize, 2usize, "glu_sk_t", "trellis_sk_t"),
-        (2, 4, 0, 1, "glu_grp_sk_t", "trellis_grp_t"),
+        (1u64, 2usize, 0usize, 0usize, "glu_sk_t", "trellis_t"),
+        (2, 3, 0, 0, "glu_grp_t", "trellis_grp_t"),
         (4, 3, 0, 0, "glu_grp_t", "trellis_grp_t"),
         (8, 3, 0, 0, "glu_grp_t", "trellis_grp_t"),
         (32, 3, 0, 0, "glu_grp_t", "trellis_grp_t"),

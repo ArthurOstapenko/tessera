@@ -969,7 +969,7 @@ fn rocm_launch_bounds_knobs() {
     k_glu
         .parse("rocm_picked_glu:reduce_waves_per_eu=4")
         .unwrap();
-    let plan_glu = lower(&g_glu, 0, &[(Rows, 1)], &with_knobs(dev_glu_base, k_glu)).unwrap();
+    let plan_glu = lower(&g_glu, 0, &[(Rows, 4)], &with_knobs(dev_glu_base, k_glu)).unwrap();
     assert!(plan_glu.steps.iter().any(|s| {
         fixed_text(s.kernel.source()).is_some_and(|t| t.starts_with("#define ROCM_GLU_WAVES 8\n"))
     }));

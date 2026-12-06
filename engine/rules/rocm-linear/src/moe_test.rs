@@ -202,9 +202,7 @@ fn rocm_picked_ks_scoped() {
                 .map(|s| s.kernel.name())
                 .collect::<Vec<_>>()
         );
-        plan.steps
-            .iter()
-            .any(|s| s.kernel.name().contains("reduce"))
+        plan.steps.iter().any(|s| s.kernel.name().contains("_sk_"))
     };
     let named_rows = &[(Rows, 1)][..];
     let no_rows = &[][..];

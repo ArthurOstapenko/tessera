@@ -182,6 +182,14 @@ fn glu_launches(k: &RocmPickGlu, step: &Step) -> Vec<Launch> {
     if k.bm <= GROUPED_BM {
         args.push(Arg::count(k.ks));
     }
+    if k.bm == 0 {
+        let (part, cnt) = if k.ks > 1 {
+            (step.out_at(1), step.out_at(2))
+        } else {
+            (step.out(), step.out())
+        };
+        args.extend([part, cnt]);
+    }
     let down = if k.bm == 0 {
         g.rows
     } else {
@@ -364,13 +372,20 @@ pub(crate) fn propose_glu(
     if grouped {
         drafts.push(group_draft(gate, greads[2], GROUPED_BM));
     }
+    let fused_sk = !grouped && ks > 1;
     let part = drafts.len();
-    drafts.push(Draft::new(
+    let mut main = Draft::new(
         glu(bm, ks),
         reads,
-        if ks > 1 { 2 * ks } else { 1 } * len,
-    ));
-    if ks > 1 {
+        if grouped && ks > 1 { 2 * ks } else { 1 } * len,
+    );
+    if fused_sk {
+        main = main
+            .scratch(2 * ks * len)
+            .counters(gate.rows * (gate.n / BLOCK));
+    }
+    drafts.push(main);
+    if grouped && ks > 1 {
         let reduce = RocmPickGluReduce {
             gate: *gate,
             up,
