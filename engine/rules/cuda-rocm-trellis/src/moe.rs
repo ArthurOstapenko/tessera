@@ -4,7 +4,7 @@ use super::moe_decode::{CodedChain, MixSite, match_mix, walk_chain};
 use super::moe_split::{DecodeKnobs, apply_decode_trip, propose_split};
 use super::{
     arg_bits, cast_kernel, elem, find_matmul, is_k2_form, k2_l2_ok, max_tiles, meta_len, mx8_codes,
-    pre_len, pre_name, pre_needs, pre_smem, prefill_defs, prefill_source_with, prep_entry,
+    pre_len, pre_name, pre_needs, pre_smem, prefill_defs, prefill_source_with, prep_entry, sm120,
     trellis_source_with,
 };
 use crate::{Backend, cuda_rule, f32_only, io_defs, needs};
@@ -707,8 +707,8 @@ pub(crate) fn group_bm(tree: &Tree, rows: usize, count: usize) -> usize {
 }
 
 /// Prep: two scaled slots, or one rotated slot.
-fn prep_draft(prep: PickedPrep, x: T, su: [T; 2], bm: usize) -> Draft {
-    let len = pre_len(prep.rows, prep.count, prep.k, bm);
+fn prep_draft(prep: PickedPrep, x: T, su: [T; 2], bm: usize, mx8_tile: bool) -> Draft {
+    let len = pre_len(prep.rows, prep.count, prep.k, bm, mx8_tile);
     let mut reads = vec![Read::Node(x), Read::Draft(0), Read::Node(su[0])];
     if prep.dual {
         reads.push(Read::Node(su[1]));
@@ -839,10 +839,17 @@ fn try_fuse_moe_prefill(tree: &Tree, down_at: T, mix: Option<&MixSite>) -> Optio
         Read::Draft(0),
         Read::Node(up_reads[4]),
     ];
-    let down_len = pre_len(down.rows, down.count, down.k, bm);
+    let mx8_tile = mx8 && sm120(&tree.chip);
+    let down_len = pre_len(down.rows, down.count, down.k, bm, mx8_tile);
     let mut drafts = vec![
         group_draft(tree, &down, down_reads[2], bm),
-        prep_draft(prep2, gate_reads[0], [up_reads[3], gate_reads[3]], bm),
+        prep_draft(
+            prep2,
+            gate_reads[0],
+            [up_reads[3], gate_reads[3]],
+            bm,
+            mx8_tile,
+        ),
         Draft::new(up_k, up_pre_reads, up.rows * up.n),
         Draft::new(gate_k, gate_pre_reads, down_len),
         Draft::new(down_k, down_pre_reads, out_len),
@@ -907,9 +914,14 @@ fn propose_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         su_firsts: [0, 0],
     };
     let [prep_reads, pre_reads] = site.prep_pf_reads(&reads);
+    let mx8_tile = mx8 && sm120(&tree.chip);
     Some(vec![
         group_draft(tree, &site, reads[2], bm),
-        Draft::new(prep, prep_reads, pre_len(site.rows, site.count, site.k, bm)),
+        Draft::new(
+            prep,
+            prep_reads,
+            pre_len(site.rows, site.count, site.k, bm, mx8_tile),
+        ),
         Draft::new(pre, pre_reads, site.rows * site.n),
     ])
 }

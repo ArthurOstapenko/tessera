@@ -302,7 +302,12 @@ pub(crate) fn warm_prefill_rows(chunk: usize) -> Vec<usize> {
 }
 
 /// Distinct decode row buckets to warm at boot.
+#[cfg(test)]
 pub(crate) fn warm_rows(slots: usize, extra_rows: Option<usize>) -> Vec<usize> {
+    warm_rows_with(slots, extra_rows, tessera_engine::row_bucket)
+}
+
+fn warm_rows_with(slots: usize, extra: Option<usize>, f: impl Fn(usize) -> usize) -> Vec<usize> {
     let mut rows = vec![1];
     let mut push = |b| {
         if !rows.contains(&b) {
@@ -311,17 +316,16 @@ pub(crate) fn warm_rows(slots: usize, extra_rows: Option<usize>) -> Vec<usize> {
     };
     let mut n = 2usize;
     while n < slots {
-        push(tessera_engine::row_bucket(n));
+        push(f(n));
         n = n.saturating_mul(2);
     }
     if slots > 1 {
-        push(tessera_engine::row_bucket(slots));
+        push(f(slots));
     }
-    if let Some(extra) = extra_rows.filter(|&r| r > 1) {
-        let cap = tessera_engine::row_bucket(extra);
+    if let Some(cap) = extra.filter(|&r| r > 1).map(&f) {
         let mut r = 2usize;
         while r <= cap {
-            let b = tessera_engine::row_bucket(r);
+            let b = f(r);
             push(b);
             r = b.saturating_add(1);
         }
@@ -461,7 +465,7 @@ pub(super) fn check_lowering(
             return Err("lowering fell off fast path and --require-fast-path is set".into());
         }
     }
-    let decode = warm_rows(o.slots, extra_rows);
+    let decode = warm_rows_with(o.slots, extra_rows, |r| engine.launch_bucket(r));
     let mut buckets: Vec<_> = warm_prefill_rows(chunk)
         .into_iter()
         .map(|r| ("prefill", r, true, r))

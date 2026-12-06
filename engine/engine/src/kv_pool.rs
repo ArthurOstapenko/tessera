@@ -39,7 +39,13 @@ impl Engine {
             token: 0,
             position: 0,
         }];
-        let (sizes, _) = launch_of(&first, &[0], self.slots, self.context);
+        let (sizes, _) = launch_of(
+            &first,
+            &[0],
+            self.slots,
+            self.context,
+            self.row_bucket_ctx(),
+        );
         let res = self
             .plans
             .wanting(

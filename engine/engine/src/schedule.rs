@@ -393,7 +393,8 @@ impl Engine {
         peek: bool,
         visit: &mut Visit<'_>,
     ) -> Result<(), Error> {
-        let (mut sizes, [filled, _]) = launch_of(sample, picks, self.slots, self.context);
+        let b = self.row_bucket_ctx();
+        let (mut sizes, [filled, _]) = launch_of(sample, picks, self.slots, self.context, b);
         let peek = self.stateful && peek;
         if peek {
             sizes.push((PEEK, 1));

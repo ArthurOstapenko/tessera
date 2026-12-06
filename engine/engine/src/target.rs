@@ -161,9 +161,10 @@ impl Engine {
         headless: Wants,
         with_head: Wants,
     ) -> (usize, usize, Wants, Wants, u64) {
+        let (ranks, cap) = self.row_bucket_ctx();
         (
-            tessera_engine_hooks::row_bucket(rows.len()),
-            tessera_engine_hooks::row_bucket(picks.len()),
+            crate::ranks::row_bucket_capped(rows.len(), ranks, cap),
+            crate::ranks::row_bucket_capped(picks.len(), ranks, cap),
             headless,
             with_head,
             self.device.generation(),
@@ -481,7 +482,7 @@ impl Engine {
     }
 
     fn can_slice_taps(&mut self, rows: &[Row], wants: Wants, slices: usize) -> bool {
-        let (sizes, _) = launch_of(rows, &[], self.slots, self.context);
+        let (sizes, _) = launch_of(rows, &[], self.slots, self.context, self.row_bucket_ctx());
         let dyn_dims = [DimName::Context, DimName::Segments];
         self.plans
             .wanting(

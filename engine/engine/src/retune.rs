@@ -225,7 +225,13 @@ impl Engine {
         {
             return Ok(false);
         }
-        let (sizes, _) = launch_of(&FIRST, &[0], self.slots, self.context);
+        let (sizes, _) = launch_of(
+            &FIRST,
+            &[0],
+            self.slots,
+            self.context,
+            self.row_bucket_ctx(),
+        );
         let next_device = self.device.clone().with(&settled);
         let next_device =
             tessera_engine_hooks::resolve_engine(&next_device, &self.graph, self.full, &sizes)?;

@@ -35,6 +35,91 @@ pub(crate) type Variant = Option<(Graph, usize)>;
 /// Graph variants selected per launch: base, owned, split, split-owned.
 pub(crate) type Variants<'a> = (&'a Graph, &'a Variant, &'a Variant, &'a Variant);
 
+fn gcd(mut a: usize, mut b: usize) -> usize {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
+}
+
+fn lcm(a: usize, b: usize) -> usize {
+    a / gcd(a, b) * b
+}
+
+/// Rounds launch rows up to rank-aligned buckets above 64.
+pub(crate) fn row_bucket_for(n: usize, ranks: usize) -> usize {
+    if ranks <= 1
+        || ranks.is_power_of_two()
+        || ranks > 24
+        || (ranks >> ranks.trailing_zeros()) != 3
+        || n <= 64
+    {
+        return crate::row_bucket(n);
+    }
+    let s32 = lcm(32, ranks);
+    let lim32 = 256usize.div_ceil(s32) * s32;
+    if n <= lim32 {
+        return n.div_ceil(s32) * s32;
+    }
+    let s64 = lcm(64, ranks);
+    let lim64 = (768 / s64) * s64;
+    if n <= lim64 {
+        return n.div_ceil(s64) * s64;
+    }
+    let s128 = lcm(128, ranks);
+    let lim128 = tessera_engine_settings::FAST_MAX_ROWS.div_ceil(s128) * s128;
+    if n <= lim128 {
+        return n.div_ceil(s128) * s128;
+    }
+    let s256 = lcm(256, ranks);
+    n.div_ceil(s256)
+        .checked_next_power_of_two()
+        .and_then(|p| p.checked_mul(s256))
+        .unwrap_or(n)
+}
+
+/// Rank alignment and own-rows floor (`1` legacy).
+pub(crate) fn bucket_ranks(device: &Device) -> (usize, usize) {
+    let r = device.ranks();
+    let min_own = device.knobs.rank_thresholds().0;
+    if r <= 1 || r.is_power_of_two() || r > 24 || (r >> r.trailing_zeros()) != 3 || min_own == 0 {
+        return (1, 0);
+    }
+    let w = device.division().0;
+    if w.first().copied().unwrap_or(0) > 0 && w.windows(2).all(|p| p[0] == p[1]) {
+        (r, crate::row_bucket(min_own))
+    } else {
+        (1, 0)
+    }
+}
+
+/// Launch row cap from slots, context, ring, graph.
+pub(crate) fn graph_row_cap(
+    graph: &Graph,
+    slots: usize,
+    context: usize,
+    ring_chunk: usize,
+) -> usize {
+    let base = slots.max(1).saturating_mul(context.max(1));
+    let ring = (ring_chunk > 0).then_some(ring_chunk);
+    let g = graph
+        .dims
+        .iter()
+        .find(|d| d.name == tessera_graph::DimName::Rows);
+    base.min(ring.unwrap_or(usize::MAX))
+        .min(g.map_or(usize::MAX, |d| d.size.max() as usize))
+}
+
+/// Rank-aligned bucket up to `cap`, else legacy `row_bucket`.
+pub(crate) fn row_bucket_capped(n: usize, (ranks, floor): (usize, usize), cap: usize) -> usize {
+    let b = row_bucket_for(n, ranks);
+    if b >= floor && b <= cap {
+        b
+    } else {
+        crate::row_bucket(n)
+    }
+}
+
 fn even_rows(device: &Device, rows: usize) -> bool {
     let parts = device.division();
     let ranks = parts.ranks();

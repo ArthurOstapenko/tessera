@@ -252,8 +252,16 @@ fn eval_trellis(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     trellis_drafts(tree, at, &d, epi)
 }
 
-pub(crate) fn pre_len(rows: usize, count: usize, k: usize, bm: usize) -> usize {
-    max_tiles(rows, count, bm) * (k / BLOCK) * (bm / 8) * 512
+pub(crate) fn sm120(chip: &str) -> bool {
+    let s = chip.strip_prefix("sm_").unwrap_or("");
+    s.trim_end_matches(|c: char| !c.is_ascii_digit())
+        .parse::<u32>()
+        .is_ok_and(|v| v >= 120)
+}
+
+pub(crate) fn pre_len(rows: usize, count: usize, k: usize, bm: usize, mx8: bool) -> usize {
+    let tile = if mx8 { 272 } else { 512 };
+    max_tiles(rows, count, bm) * (k / BLOCK) * (bm / 8) * tile
 }
 
 pub(crate) fn pre_needs(bytes: usize) -> Needs {

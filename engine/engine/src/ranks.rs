@@ -12,8 +12,11 @@ use tessera_run::{Profile, Ranks, Run};
 
 mod variants;
 
+#[cfg(test)]
+pub(crate) use variants::row_bucket_for;
 pub(crate) use variants::{
-    Variant, Variants, build_owned, build_split, order_free, pick_graph, zigzag_order,
+    Variant, Variants, bucket_ranks, build_owned, build_split, graph_row_cap, order_free,
+    pick_graph, row_bucket_capped, zigzag_order,
 };
 
 /// Profile state preserved while an engine is evicted.

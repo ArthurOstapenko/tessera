@@ -1,5 +1,6 @@
 //! Owned attention graphs and their staged weights.
 
+use crate::ranks::{bucket_ranks, graph_row_cap, row_bucket_capped};
 use crate::{Engine, Error, Row, launch_of, ranks};
 use tessera_engine_settings::FAST_MAX_ROWS;
 use tessera_graph::DimName::{Context, Picks, Rows, Segments};
@@ -74,11 +75,11 @@ fn probe_shapes(
     };
     let reserve = (max_k("reserve_mib") as u64).saturating_mul(1 << 20);
     let held_reserve = (max_k("held_mib") as u64).saturating_mul(1 << 20);
-    let ranks = device.division().ranks();
-    let cap = slots.max(1).saturating_mul(context.max(1)).max(ranks);
+    let ranks = bucket_ranks(device);
+    let cap = graph_row_cap(g, slots, context, crate::schedule::ring_chunk(g));
     let bucket_clamped = |raw: usize| {
         let clamped = raw.clamp(1, cap.max(1));
-        let bucket = crate::row_bucket(clamped);
+        let bucket = row_bucket_capped(clamped, ranks, cap);
         if bucket <= cap { bucket } else { clamped }
     };
     let prefill = bucket_clamped(batch.max(max_k("probe_rows")));
@@ -139,7 +140,11 @@ pub(crate) fn stage_owned(
             .collect()
     };
     let upto = &[Context, Segments];
-    let (mut seed_sz, _) = launch_of(&make_rows(r0), &[0], slots, context);
+    let bctx = (
+        bucket_ranks(device),
+        graph_row_cap(&g, slots, context, crate::schedule::ring_chunk(&g)),
+    );
+    let (mut seed_sz, _) = launch_of(&make_rows(r0), &[0], slots, context, bctx);
     seed_sz.iter_mut().for_each(|(k, v)| match *k {
         Rows => *v = r0 as u64,
         Picks => *v = (*v).min(r0 as u64),
@@ -183,29 +188,29 @@ pub(crate) fn stage_owned(
     };
     let mut r = 1usize;
     while r <= hi {
-        let filled = crate::row_bucket(r);
+        let filled = row_bucket_capped(r, bctx.0, bctx.1);
         r = filled.saturating_add(1);
         let picks: Vec<u32> = (0..filled as u32).collect();
         let rows = make_rows(filled);
-        let (mut sizes, _) = launch_of(&rows, &picks, slots, context);
+        let (mut sizes, _) = launch_of(&rows, &picks, slots, context, bctx);
         let gr = ranks::pick_graph(variants, device, true, filled, &mut sizes);
         if !check(gr, &sizes) {
             return fb();
         }
         // Agreed threshold can rise, falling back to base or split.
-        let (mut fb_sz, _) = launch_of(&rows, &picks, slots, context);
+        let (mut fb_sz, _) = launch_of(&rows, &picks, slots, context, bctx);
         let fb_gr = ranks::pick_graph(fb_variants, device, true, filled, &mut fb_sz);
         if !std::ptr::eq(fb_gr, gr) && !check(fb_gr, &fb_sz) {
             return fb();
         }
-        if stateful && filled <= crate::row_bucket(verify) {
-            let (mut sizes, _) = launch_of(&rows, &picks, slots, context);
+        if stateful && filled <= row_bucket_capped(verify, bctx.0, bctx.1) {
+            let (mut sizes, _) = launch_of(&rows, &picks, slots, context, bctx);
             sizes.push((tessera_lower::PEEK, 1));
             let gr = ranks::pick_graph(variants, device, false, filled, &mut sizes);
             if !check(gr, &sizes) {
                 return fb();
             }
-            let (mut fb_sz, _) = launch_of(&rows, &picks, slots, context);
+            let (mut fb_sz, _) = launch_of(&rows, &picks, slots, context, bctx);
             fb_sz.push((tessera_lower::PEEK, 1));
             let fb_gr = ranks::pick_graph(fb_variants, device, false, filled, &mut fb_sz);
             if !std::ptr::eq(fb_gr, gr) && !check(fb_gr, &fb_sz) {
@@ -288,7 +293,13 @@ impl Engine {
             token: 0,
             position: 0,
         };
-        let (sizes, _) = launch_of(&[row], &[0], self.slots, self.context);
+        let (sizes, _) = launch_of(
+            &[row],
+            &[0],
+            self.slots,
+            self.context,
+            self.row_bucket_ctx(),
+        );
         let (base, _) = self.plans.wanting(
             &self.graph,
             self.full,

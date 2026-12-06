@@ -1,7 +1,9 @@
 //! Fused CUDA prefill rotated trellis MoE.
 
 use super::moe::{BLOCK, THREADS, group_draft};
-use super::{cast_kernel, dtr_needs, elem, max_tiles, meta_len, mx8_codes, pre_len, pre_needs};
+use super::{
+    cast_kernel, dtr_needs, elem, max_tiles, meta_len, mx8_codes, pre_len, pre_needs, sm120,
+};
 use crate::{cuda_rule, f32_only};
 use tessera_graph::Order;
 use tessera_linear::io::x_accepts;
@@ -65,7 +67,11 @@ fn prep_smem(mx8: bool, bm: usize) -> usize {
 fn pf_smem(slot: usize, mx8: bool, bm: usize, ww: usize) -> usize {
     let nt = bm / 8;
     let tile = if mx8 { 272 } else { 512 };
-    let w_bufs = if mx8 || nt <= 4 { 2 } else { 1 };
+    let w_bufs = if mx8 || nt <= 4 || (2 * nt * tile + 2 * ww) * 4 + 1024 <= 40960 {
+        2
+    } else {
+        1
+    };
     let k_bytes = 2 * nt * tile * 4 + w_bufs * ww * 4;
     if slot == 0 {
         let ep_bytes = nt * tile * 4 + 2 * (8 * if nt <= 2 { 1 } else { 2 }) * 132 * 4;
@@ -81,11 +87,12 @@ fn exp_tiles(rows: usize, count: usize, bm: usize) -> usize {
     (rem * (q + 1).div_ceil(bm) + (active - rem) * q.div_ceil(bm)).max(1)
 }
 
-fn sm120(chip: &str) -> bool {
-    let s = chip.strip_prefix("sm_").unwrap_or("");
-    s.trim_end_matches(|c: char| !c.is_ascii_digit())
-        .parse::<u32>()
-        .is_ok_and(|v| v >= 120)
+fn global_experts(tree: &Tree, w: T, local: usize) -> usize {
+    match tree.share(w) {
+        Some(s) if s.axis == 0 => s.whole.max(local),
+        Some(s) => s.outer_axis.map_or(local, |a| a[2].max(local)),
+        None => local,
+    }
 }
 
 fn pf_needs(mx8: bool, bytes: usize) -> Needs {
@@ -366,6 +373,7 @@ fn fc1_source(k: &PfFc1) -> Source {
             self.hidden,
             self.ffn,
             self.count,
+            self.ep_total,
             self.bm,
             self.mx8,
             self.fp8_cost,
@@ -395,6 +403,7 @@ struct PfFc1 {
     hidden: usize,
     ffn: usize,
     count: usize,
+    ep_total: usize,
     first: usize,
     scale_firsts: [usize; 3],
 }
@@ -442,11 +451,13 @@ fn fc1_launches(k: &PfFc1, step: &Step) -> Vec<Launch> {
 }
 
 fn fc1_load(k: &PfFc1, _: usize) -> Option<Load> {
-    let tiles = exp_tiles(k.rows, k.count, k.bm);
+    let local_rows = k.rows.saturating_mul(k.count).div_ceil(k.ep_total.max(1));
+    let packed_rows = exp_tiles(local_rows, k.count, 8) * 8;
+    let tiles = exp_tiles(local_rows, k.count, k.bm);
     let elem = if k.mx8 { 1 } else { 2 };
     let mut load = Load {
         reads: vec![
-            (2 * elem * k.rows * k.hidden) as f64,
+            (2 * elem * packed_rows * k.hidden) as f64,
             (4 * meta_len(k.rows, k.count, k.bm)) as f64,
             k.forms.0.bytes(tiles * k.ffn * k.hidden) as f64,
             (4 * tiles * k.ffn) as f64,
@@ -454,7 +465,7 @@ fn fc1_load(k: &PfFc1, _: usize) -> Option<Load> {
             (4 * tiles * k.ffn) as f64,
             (4 * tiles * k.ffn) as f64,
         ],
-        written: (elem * k.rows * k.ffn) as f64,
+        written: (elem * packed_rows * k.ffn) as f64,
         threads: (k.ffn / BLOCK) * tiles * THREADS,
         group: THREADS,
         trips: (k.hidden / BLOCK) as f64,
@@ -512,7 +523,12 @@ fn down_source(k: &PfDown) -> Source {
             self.fp8_cost,
             self.dual_ob,
         ),
-        (self.flags, self.min_blocks, self.down_form.name()),
+        (
+            self.flags,
+            self.min_blocks,
+            self.ep_total,
+            self.down_form.name(),
+        ),
     )),
     needs = pf_needs(self.mx8, down_entry(self).2),
     accepts = down_accepts,
@@ -536,6 +552,7 @@ struct PfDown {
     out_dim: usize,
     ffn: usize,
     count: usize,
+    ep_total: usize,
     k_top: usize,
     first: usize,
     sv_first: usize,
@@ -608,16 +625,18 @@ fn down_launches(k: &PfDown, step: &Step) -> Vec<Launch> {
 }
 
 fn down_load(k: &PfDown, _: usize) -> Option<Load> {
-    let tiles = exp_tiles(k.rows, k.count, k.bm);
+    let local_rows = k.rows.saturating_mul(k.count).div_ceil(k.ep_total.max(1));
+    let packed_rows = exp_tiles(local_rows, k.count, 8) * 8;
+    let tiles = exp_tiles(local_rows, k.count, k.bm);
     let n_ob = k.out_dim / BLOCK;
     let across = if k.dual_ob { n_ob.div_ceil(2) } else { n_ob };
     let bpe = |mask: u32| elem((k.flags & mask) != 0);
     let mut reads = vec![
-        (if k.mx8 { 1 } else { 2 } * k.rows * k.ffn) as f64,
+        (if k.mx8 { 1 } else { 2 } * packed_rows * k.ffn) as f64,
         (4 * meta_len(k.rows, k.count, k.bm)) as f64,
         k.down_form.bytes(tiles * k.out_dim * k.ffn) as f64,
         (4 * tiles * k.out_dim) as f64,
-        (bpe(PF_W_BF16) * k.rows) as f64,
+        (bpe(PF_W_BF16) * local_rows) as f64,
     ];
     if (k.flags & PF_HAS_SIGNS_OUT) != 0 {
         reads.push((bpe(PF_SIGNS_OUT_BF16) * k.out_dim) as f64);
@@ -706,11 +725,12 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         down_flags |= PF_ORDER;
     }
     let dual_ob = tune.dual_ob().map_or(!order, |v| v != 0);
+    let total_experts = global_experts(tree, m.down_reads[1], m.down.count);
     let bm = match tune.bm() {
         Some(v) if v <= 16 => 16,
         Some(v) if v <= 32 => 32,
         Some(_) => 64,
-        None if !mx8 && m.total_rows <= m.down.count.saturating_mul(32) => 32,
+        None if !mx8 && m.total_rows <= total_experts.saturating_mul(32) => 32,
         None => PF_BM_DEFAULT,
     };
     let fc1_min_blocks = tune.fc1_min_blocks().map(|v| v as u32).or((!mx8
@@ -746,7 +766,7 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 min_blocks: tune.prep_min_blocks().map(|v| v as u32),
             },
             prep_reads,
-            2 * pre_len(m.total_rows, m.down.count, m.gate.k, bm),
+            2 * pre_len(m.total_rows, m.down.count, m.gate.k, bm, mx8),
         ),
         Draft::new(
             PfFc1 {
@@ -763,6 +783,7 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 hidden: m.gate.k,
                 ffn: m.gate.n,
                 count: m.down.count,
+                ep_total: total_experts,
                 first: m.down.first,
                 scale_firsts: [m.gate.sv_first, m.up.sv_first, m.down.su_first],
             },
@@ -775,7 +796,7 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 Read::Node(m.up_reads[4]),
                 Read::Node(m.down_reads[3]),
             ],
-            pre_len(m.total_rows, m.down.count, m.down.k, bm),
+            pre_len(m.total_rows, m.down.count, m.down.k, bm, mx8),
         ),
         Draft::new(
             PfDown {
@@ -783,6 +804,7 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 out_dim: m.out_dim,
                 ffn: m.down.k,
                 count: m.down.count,
+                ep_total: total_experts,
                 k_top: m.k_top,
                 first: m.down.first,
                 sv_first: m.down.sv_first,

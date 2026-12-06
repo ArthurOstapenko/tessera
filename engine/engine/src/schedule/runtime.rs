@@ -2,8 +2,9 @@
 
 use super::{Batch, Policy, Seq};
 use crate::kept::Kept;
+use crate::ranks::{bucket_ranks, graph_row_cap, row_bucket_capped};
 use crate::{Engine, Error, Event, Reason, Row};
-use tessera_engine_hooks::{EXACT_SPLIT_MIN_PROMPT, EXACT_TAIL_SPLIT, row_bucket};
+use tessera_engine_hooks::{EXACT_SPLIT_MIN_PROMPT, EXACT_TAIL_SPLIT};
 use tessera_lower::module::Target;
 
 tessera_registry::knob_table! {
@@ -75,14 +76,25 @@ impl Engine {
         KvKnobs::at(&self.device.knobs, self.target(0)).keep_percent()
     }
 
+    /// Rank alignment and row cap for `row_bucket_capped`.
+    pub(crate) fn row_bucket_ctx(&self) -> ((usize, usize), usize) {
+        (
+            bucket_ranks(&self.device),
+            graph_row_cap(&self.graph, self.slots, self.context, self.ring_chunk),
+        )
+    }
+
+    /// Padded row count this engine launches for `rows`.
+    pub fn launch_bucket(&self, rows: usize) -> usize {
+        let (ranks, cap) = self.row_bucket_ctx();
+        row_bucket_capped(rows, ranks, cap)
+    }
+
     /// Upper bound on rows a folded prefill step launches.
     pub(super) fn fold_cap(&self) -> usize {
-        let (dims, rows) = (&self.graph.dims, tessera_graph::DimName::Rows);
-        let g = dims.iter().find(|d| d.name == rows);
-        let ring = (self.ring_chunk > 0).then_some(self.ring_chunk);
-        let cap = self.context.min(tessera_engine_settings::FAST_MAX_ROWS);
-        let cap = cap.min(ring.unwrap_or(usize::MAX));
-        cap.min(g.map_or(usize::MAX, |d| d.size.max() as usize))
+        let (ranks, cap) = self.row_bucket_ctx();
+        let fast = row_bucket_capped(tessera_engine_settings::FAST_MAX_ROWS, ranks, cap);
+        self.context.min(fast).min(cap)
     }
 
     /// As `knob` with no answers decoding, apart from the engine.
@@ -207,8 +219,10 @@ impl Batch<'_> {
         let target = self.engine.target(self.decoding());
         let k = BatchKnobs::at(&self.engine.device.knobs, target);
         let cap = budget.saturating_add(budget.saturating_mul(k.tail_fold()) / 100);
-        let bucket = (next > budget && next <= cap.min(max_rows)).then(|| row_bucket(next))?;
-        let pad = bucket.saturating_sub(row_bucket(budget));
+        let (ranks, rcap) = self.engine.row_bucket_ctx();
+        let bucket = (next > budget && next <= cap.min(max_rows))
+            .then(|| row_bucket_capped(next, ranks, rcap))?;
+        let pad = bucket.saturating_sub(row_bucket_capped(budget, ranks, rcap));
         let r = k.tail_fold_pad();
         let fits = r == 0 || (next - budget).saturating_mul(r) >= pad;
         (bucket <= max_rows && fits).then_some(next)

@@ -87,8 +87,17 @@ impl Lowering<'_> {
             Launch::Prefill(rows) => (rows, true),
         };
         let (sample, picks) = sample(rows, prefill, self.slots, self.context);
-        let (mut sizes, [filled, _]) = launch_of(&sample, &picks, self.slots, self.context);
         let (base, ..) = self.graphs;
+        let bctx = (
+            crate::ranks::bucket_ranks(self.device),
+            crate::ranks::graph_row_cap(
+                base,
+                self.slots,
+                self.context,
+                crate::schedule::ring_chunk(base),
+            ),
+        );
+        let (mut sizes, [filled, _]) = launch_of(&sample, &picks, self.slots, self.context, bctx);
         let wants = match self.taps {
             true => Wants::roles(base, self.full, &[Role::Tokens, Role::Taps]),
             false => Wants::role(base, self.full, Role::Tokens),
@@ -151,7 +160,13 @@ pub struct Probe {
 impl Probe {
     /// Lowers `launch` as `recipe` would, on this device.
     pub fn explain(&self, recipe: &Recipe, launch: Launch) -> Result<Lowered, Error> {
-        let (sizes, _) = launch_of(&crate::retune::FIRST, &[0], self.slots, self.context);
+        let (sizes, _) = launch_of(
+            &crate::retune::FIRST,
+            &[0],
+            self.slots,
+            self.context,
+            ((1, 0), usize::MAX),
+        );
         let device = self.cost.clone().with(recipe);
         let device = resolve_engine(&device, &self.graph, self.full, &sizes)?;
         let view = Lowering {

@@ -263,13 +263,14 @@ pub(crate) fn launch_of(
     picks: &[u32],
     slots: usize,
     max_context: usize,
+    (align, cap): ((usize, usize), usize),
 ) -> (Vec<(tessera_graph::DimName, u64)>, [usize; 2]) {
     let furthest = rows.iter().map(|r| r.position).max().unwrap_or(0);
     let mut seen: Vec<u32> = rows.iter().map(|r| r.slot).collect();
     seen.sort_unstable();
     seen.dedup();
-    let filled = row_bucket(rows.len());
-    let wanted = row_bucket(picks.len());
+    let filled = ranks::row_bucket_capped(rows.len(), align, cap);
+    let wanted = ranks::row_bucket_capped(picks.len(), align, cap);
     let sizes = vec![
         (Seqs, slots as u64),
         (Rows, filled as u64),
@@ -361,7 +362,7 @@ impl Engine {
             Some(rows) => device.with_kept_alloc(Some(rows)),
             None => device,
         };
-        let (sizes, _) = launch_of(&retune::FIRST, &[0], slots, context);
+        let (sizes, _) = launch_of(&retune::FIRST, &[0], slots, context, ((1, 0), usize::MAX));
         let device = resolve_engine(&device, &graph, full, &sizes)?;
         let plan = plans.lower(&graph, full, &sizes, &device)?;
         let loaded = retune::Loaded::from_plan(&plan);
@@ -614,7 +615,8 @@ impl Engine {
         picks: &[u32],
         wants: Wants,
     ) -> Result<(&Graph, &Plan, &mut dyn Run), Error> {
-        let (mut sizes, [filled, _]) = launch_of(rows, picks, self.slots, self.context);
+        let (mut sizes, [filled, _]) =
+            launch_of(rows, picks, self.slots, self.context, self.row_bucket_ctx());
         let upto = &[Context, Segments];
         let graph = ranks::pick_graph(
             (&self.graph, &self.owned, &self.split, &self.split_owned),
@@ -788,7 +790,8 @@ impl Engine {
         self.pending_copies.clear();
         self.check_rows(rows)?;
         self.grow_solo_pool(rows)?;
-        let (mut sizes, [filled, wanted]) = launch_of(rows, picks, self.slots, self.context);
+        let (mut sizes, [filled, wanted]) =
+            launch_of(rows, picks, self.slots, self.context, self.row_bucket_ctx());
         // A stateful verify leaves its state for `commit`.
         let peek = self.stateful && peek;
         let entry = self.entry(&head)?;
@@ -949,7 +952,11 @@ impl Engine {
         self.runner.feed(&views)?;
         let fed = Instant::now();
         if let Some(ple) = &mut self.ple {
-            ple.start_hint(row_bucket);
+            let (ranks, cap) = (
+                ranks::bucket_ranks(&self.device),
+                ranks::graph_row_cap(&self.graph, self.slots, self.context, self.ring_chunk),
+            );
+            ple.start_hint(|n| ranks::row_bucket_capped(n, ranks, cap));
         }
         let out = tessera_run::slice::start_slice(&mut *self.runner, bound, outputs, slices)?;
         let ran = Instant::now();

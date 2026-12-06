@@ -25,8 +25,9 @@ constexpr u32 PF_TILE = trellis::MX8_TILE;
 constexpr u32 PF_TILE = 512u;
 #endif
 constexpr u32 PF_NT = PF_BM >> 3u, PF_STRIDE = PF_NT * PF_TILE;
-constexpr bool PF_WT_DB = (PF_MX8 != 0) || (PF_NT <= 4u);
-#define PF_K_SMEM(WW) struct { u32 btab[2][PF_STRIDE]; u32 wtiles[PF_WT_DB ? 2u : 1u][WW]; } k;
+template <u32 WW>
+constexpr bool pf_wt_db = (PF_MX8 != 0) || (PF_NT <= 4u) || ((2u * PF_STRIDE + 2u * WW) * 4u + 1024u <= 40960u);
+#define PF_K_SMEM(WW) struct { u32 btab[2][PF_STRIDE]; u32 wtiles[pf_wt_db<WW> ? 2u : 1u][WW]; } k;
 #ifndef PF_PREP_BLK
 #define PF_PREP_BLK (PF_MX8 ? 6 : 4)
 #endif
@@ -72,9 +73,8 @@ static __device__ __forceinline__ void pf_cp_btab(
 #else
     for (u32 i = tid; i < n_v4; i += 256u) matmul::cp16(dst + (i << 2u), src + (i << 2u), true);
     matmul::cp_commit();
-    if constexpr (!SPLIT_TI || PF_NT == 8u) {
-        u32 tot_ti = SPLIT_TI ? ((active_ti <= 1u) ? 1u : (active_ti <= 2u) ? 2u : (active_ti <= 4u) ? 4u : 8u) : PF_NT;
-        for (u32 i = n_v4 + tid; i < tot_ti * (PF_TILE >> 2u); i += 256u)
+    if constexpr (!SPLIT_TI) {
+        for (u32 i = n_v4 + tid; i < PF_NT * (PF_TILE >> 2u); i += 256u)
             reinterpret_cast<uint4*>(dst)[i] = make_uint4(0u, 0u, 0u, 0u);
     }
 #endif
@@ -111,7 +111,11 @@ static __device__ __forceinline__ void pf_run_mma(
         if (active_ti == 3u) trellis::blk_mma_k2<K2, BOOK, 3u>(wtiles, xb, 512u, j, wm, acc);
         else trellis::blk_mma_k2<K2, BOOK, 4u>(wtiles, xb, 512u, j, wm, acc);
     } else if constexpr (PF_NT == 8u) {
-        if (active_ti <= 4u) trellis::blk_mma_k2<K2, BOOK, 4u>(wtiles, xb, 512u, j, wm, acc);
+        if (active_ti == 3u) trellis::blk_mma_k2<K2, BOOK, 3u>(wtiles, xb, 512u, j, wm, acc);
+        else if (active_ti == 4u) trellis::blk_mma_k2<K2, BOOK, 4u>(wtiles, xb, 512u, j, wm, acc);
+        else if (active_ti == 5u) trellis::blk_mma_k2<K2, BOOK, 5u>(wtiles, xb, 512u, j, wm, acc);
+        else if (active_ti == 6u) trellis::blk_mma_k2<K2, BOOK, 6u>(wtiles, xb, 512u, j, wm, acc);
+        else if (active_ti == 7u) trellis::blk_mma_k2<K2, BOOK, 7u>(wtiles, xb, 512u, j, wm, acc);
         else trellis::blk_mma_k2<K2, BOOK, 8u>(wtiles, xb, 512u, j, wm, acc);
     }
 #endif
@@ -359,7 +363,7 @@ static __device__ __forceinline__ void pf_fc1_interleaved(
     u32 pref[8];
     pf_cp_btab(sm.k.btab[0], pt.xslot, tid, pt.active_ti);
     pf_ld_w<K2>(g_base, tid, g_aln, pt.keep_l2, pref);
-    if constexpr (PF_WT_DB) {
+    if constexpr (pf_wt_db<WW>) {
         trellis::blk_store_k2<K2>(pref, tid, sm.k.wtiles[0]);
         matmul::cp_wait0(); prim::block_sync();
         for (u32 blk = 0u; blk < nblk; blk++) {
@@ -641,7 +645,7 @@ static __device__ __forceinline__ void pf_down_body(
     bool two = DUAL && pt.has1;
     pf_cp_btab(sm.k.btab[0], dslot, tid, pt.active_ti);
     pf_ld_w<K2>(base0, tid, aln, pt.keep_l2, pref);
-    if constexpr (PF_WT_DB) {
+    if constexpr (pf_wt_db<WW>) {
         trellis::blk_store_k2<K2>(pref, tid, sm.k.wtiles[0]);
         matmul::cp_wait0(); prim::block_sync();
         for (u32 c = 0u; c < chunks; c++) {
