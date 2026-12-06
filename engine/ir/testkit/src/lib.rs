@@ -23,7 +23,7 @@ mod reference;
 mod route;
 mod scratch;
 mod shared_mlp;
-mod tools;
+pub mod tools;
 
 pub use compare::{argmax, cosine_f32, max_abs_diff};
 pub use fill::{Placed, fill, fill_port, unit_keys, weights, weights_with, x_pair, x_pair_of};
