@@ -220,24 +220,23 @@ fn top_k(x: Buf<F32>, mut out: BufMut<U32>, rows: u32, width: u32, k: u32, first
     let row = gid() / span;
     let t = gid() % span;
     let at = row as u64 * width as u64;
-    let v = if t < width {
-        x[at + t as u64]
-    } else {
-        f32::NEG_INFINITY
-    };
+    let mut v = 0u32;
+    if t < width {
+        v = crate::radix::float_key(x[at + t as u64]);
+    }
     // An entry's place counts the entries ahead of it.
     let mut place = 0u32;
     let mut finite = 0u32;
     for i in 0..width {
-        let w = x[at + i as u64];
-        if w > f32::NEG_INFINITY {
+        let w = crate::radix::float_key(x[at + i as u64]);
+        if w > 0u32 {
             finite += 1;
         }
         if w > v || (w == v && i < t) {
             place += 1;
         }
     }
-    if v > f32::NEG_INFINITY && place < k {
+    if v > 0u32 && place < k {
         out[(row * k + place) as u64] = first + t;
     }
     if t >= finite && t < k {
@@ -247,7 +246,7 @@ fn top_k(x: Buf<F32>, mut out: BufMut<U32>, rows: u32, width: u32, k: u32, first
 
 /// Best entry ends in slot 0. Lowest index wins ties.
 #[kernel]
-fn best_of(val_s: &mut Shared<f32>, idx_s: &mut Shared<u32>, steps: u32, half: u32) {
+fn best_of(val_s: &mut Shared<u32>, idx_s: &mut Shared<u32>, steps: u32, half: u32) {
     let l = lid();
     for shift in 0..steps {
         let s = half >> shift;
@@ -278,10 +277,11 @@ fn peaks(x: Buf<F32>, mut out: BufMut<U32>, rows: u32, width: u32, parts: u32) {
     };
     let at = (gid() / parts) as u64 * width as u64;
     let mut arg = width;
-    let mut best = f32::NEG_INFINITY;
+    let mut best = 0u32;
     for i in from..to {
-        if x[at + i as u64] > best {
-            best = x[at + i as u64];
+        let v = crate::radix::float_key(x[at + i as u64]);
+        if v > best {
+            best = v;
             arg = i;
         }
     }
@@ -302,7 +302,7 @@ fn peaks_chunk(x: Buf<F32>, mut out: BufMut<U32>, rows: u32, width: u32, parts: 
     let lane = l % 32;
     let p = (blk % groups) * 4 + warp;
     let mut arg = width;
-    let mut best = f32::NEG_INFINITY;
+    let mut best = 0u32;
     if p < parts {
         let span = (width + parts - 1) / parts;
         let from = p * span;
@@ -313,14 +313,14 @@ fn peaks_chunk(x: Buf<F32>, mut out: BufMut<U32>, rows: u32, width: u32, parts: 
         };
         let at = row as u64 * width as u64;
         for i in (from + lane..to).by(32) {
-            let v = x[at + i as u64];
+            let v = crate::radix::float_key(x[at + i as u64]);
             if v > best {
                 best = v;
                 arg = i;
             }
         }
     }
-    let mut val_s = shared::<f32>(128);
+    let mut val_s = shared::<u32>(128);
     let mut idx_s = shared::<u32>(128);
     val_s[l] = best;
     idx_s[l] = arg;
@@ -367,18 +367,18 @@ fn argmax(
     let l = lid();
     let at = row as u64 * width as u64;
     let mut arg = width;
-    let mut best = f32::NEG_INFINITY;
+    let mut best = 0u32;
     for p in (l..parts).by(threads) {
         let i = peaks[(row * parts + p) as u64];
         if i < width {
-            let v = x[at + i as u64];
+            let v = crate::radix::float_key(x[at + i as u64]);
             if v > best || (v == best && i < arg) {
                 best = v;
                 arg = i;
             }
         }
     }
-    let mut val_s = shared::<f32>(threads);
+    let mut val_s = shared::<u32>(threads);
     let mut idx_s = shared::<u32>(threads);
     val_s[l] = best;
     idx_s[l] = arg;
@@ -426,19 +426,19 @@ fn chunk_top(
         width
     };
     let at = row as u64 * width as u64;
-    let mut val_s = shared::<f32>(threads);
+    let mut val_s = shared::<u32>(threads);
     let mut idx_s = shared::<u32>(threads);
     if l == 0 {
         out[dst] = win;
     }
-    let mut cap = x[at + win as u64];
+    let mut cap = crate::radix::float_key(x[at + win as u64]);
     let mut prev = win;
     for p in 1..k {
         let mut arg = width;
-        let mut best = f32::NEG_INFINITY;
+        let mut best = 0u32;
         for i in (from + l..to).by(threads) {
-            let v = x[at + i as u64];
-            if v > f32::NEG_INFINITY {
+            let v = crate::radix::float_key(x[at + i as u64]);
+            if v > 0u32 {
                 let under = v < cap || (v == cap && i > prev);
                 if under && (v > best || (v == best && i < arg)) {
                     best = v;
@@ -481,16 +481,15 @@ fn merge_top(
     let l = lid();
     let at = row as u64 * width as u64;
     let base = (row * total) as u64;
-    let mut vals = shared::<f32>(merge_max);
+    let mut vals = shared::<u32>(merge_max);
     let mut idxs = shared::<u32>(merge_max);
     for m in (l..total).by(threads) {
         let idx = cands[base + m as u64];
         idxs[m] = idx;
-        vals[m] = if idx < width {
-            x[at + idx as u64]
-        } else {
-            f32::NEG_INFINITY
-        };
+        vals[m] = 0u32;
+        if idx < width {
+            vals[m] = crate::radix::float_key(x[at + idx as u64]);
+        }
     }
     barrier();
     for t in (l..total).by(threads) {
@@ -501,14 +500,14 @@ fn merge_top(
         for m in 0..total {
             let other = vals[m];
             let j = idxs[m];
-            if other > f32::NEG_INFINITY {
+            if other > 0u32 {
                 seen += 1;
             }
             if other > val || (other == val && j < idx) {
                 rank += 1;
             }
         }
-        if val > f32::NEG_INFINITY && rank < k {
+        if val > 0u32 && rank < k {
             out[(row * k + rank) as u64] = first + idx;
         }
         if t >= seen && t < k {

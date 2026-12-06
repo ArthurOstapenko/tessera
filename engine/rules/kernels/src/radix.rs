@@ -99,7 +99,7 @@ fn radix_work(k: &RadixTopK) -> usize {
 
 /// Order-preserving `u32` key for `v > -inf`, else `0`.
 #[kernel]
-fn float_key(v: f32) -> u32 {
+pub(crate) fn float_key(v: f32) -> u32 {
     let b = v.to_bits();
     let mag = b & 0x7fff_ffffu32;
     let valid = mag <= 0x7f80_0000u32 && b != 0xff80_0000u32;
