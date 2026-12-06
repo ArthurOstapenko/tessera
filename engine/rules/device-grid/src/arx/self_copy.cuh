@@ -33,6 +33,7 @@ constexpr u64 MODE_RS_RING_HOP1 = 6;
 constexpr u64 MODE_RS_RING_HOP2 = 7;
 constexpr u64 MODE_DIRECT_FULL = 8;
 constexpr u32 LANES_SINGLE_BIT = 1u << 16;
+constexpr u32 LANES_RING_BIT = 1u << 17;
 constexpr u64 TAIL_TAG = 0x7FF5D1A900000000ull;
 
 constexpr u64 DIRECT_OFF = 2ull * SEND_BYTES;
@@ -97,6 +98,9 @@ TESSERA_FN bool ranges_disjoint(u64 a, u64 a_len, u64 b, u64 b_len) {
     return (a <= b && a_len <= b - a) || (b <= a && b_len <= a - b);
 }
 
+TESSERA_FN uint4 load_cv4(const void* p);
+TESSERA_FN u64 recv_off(u64 par, u32 src, u32 nr);
+TESSERA_FN void piece_bounds(u64 slice, u32 p, u64& lo, u64& hi);
 TESSERA_FN uint4 pack_bf16x8(float4 a, float4 b);
 TESSERA_FN uint2 pack_bf16x4(float4 v);
 TESSERA_FN void unpack_bf16x8(uint4 pk, float4& a, float4& b);
@@ -217,26 +221,26 @@ TESSERA_FN void copy_self_one(const typename Local<LOCAL_BF16>::type* src_r,
     }
 }
 
-// Copies local rank columns directly for row-major all-gather.
+// Copies local rank columns at `col_off` in row-major `out`.
 template <bool LOCAL_BF16 = false>
-TESSERA_FN void copy_self_rows(const typename Local<LOCAL_BF16>::type* src,
-                               typename Local<LOCAL_BF16>::type* out, u32 rows, u32 width, u32 me,
-                               u32 nr) {
+TESSERA_FN void copy_self_rows_at(const typename Local<LOCAL_BF16>::type* src,
+                                  typename Local<LOCAL_BF16>::type* out, u32 rows, u32 width,
+                                  u32 col_off, u32 cols) {
     u32 tid = blockIdx.x * blockDim.x + threadIdx.x;
     u32 stride = gridDim.x * blockDim.x;
-    u32 cols = width * nr;
     u32 mask = LOCAL_BF16 ? 7u : 3u;
-    bool aligned = (width & mask) == 0u && (reinterpret_cast<u64>(src) & 15ull) == 0ull &&
+    bool aligned = (width & mask) == 0u && (col_off & mask) == 0u && (cols & mask) == 0u &&
+                   (reinterpret_cast<u64>(src) & 15ull) == 0ull &&
                    (reinterpret_cast<u64>(out) & 15ull) == 0ull;
     if (aligned) {
         u32 shift = LOCAL_BF16 ? 3u : 2u;
         u32 wv = width >> shift;
         u32 totv = rows * wv;
         for (u32 q = tid; q < totv; q += stride) {
-            u32 row = q / wv;
-            u32 cv = q - row * wv;
+            u32 row = rows == 1u ? 0u : (q / wv);
+            u32 cv = rows == 1u ? q : (q - row * wv);
             u64 s_off = u64(row) * width + (u64(cv) << shift);
-            u64 d_off = u64(row) * cols + u64(me) * width + (u64(cv) << shift);
+            u64 d_off = u64(row) * cols + col_off + (u64(cv) << shift);
             if constexpr (LOCAL_BF16) {
                 *reinterpret_cast<uint4*>(out + d_off) =
                     *reinterpret_cast<const uint4*>(src + s_off);
@@ -248,10 +252,106 @@ TESSERA_FN void copy_self_rows(const typename Local<LOCAL_BF16>::type* src,
     } else {
         u32 tot = rows * width;
         for (u32 i = tid; i < tot; i += stride) {
-            u32 row = i / width;
-            u32 j = i - row * width;
-            out[u64(row) * cols + u64(me) * width + j] = src[i];
+            u32 row = rows == 1u ? 0u : (i / width);
+            u32 j = rows == 1u ? i : (i - row * width);
+            out[u64(row) * cols + col_off + j] = src[i];
         }
+    }
+}
+
+// Copies local rank columns directly for uniform row-major all-gather.
+template <bool LOCAL_BF16 = false>
+TESSERA_FN void copy_self_rows(const typename Local<LOCAL_BF16>::type* src,
+                               typename Local<LOCAL_BF16>::type* out, u32 rows, u32 width, u32 me,
+                               u32 nr) {
+    copy_self_rows_at<LOCAL_BF16>(src, out, rows, width, me * width, width * nr);
+}
+
+// Stages one 16-byte-bounded byte slice [lo, hi) into `dst`.
+template <bool LOCAL_BF16>
+TESSERA_FN void stage_piece_bytes(const typename Local<LOCAL_BF16>::type* src, u8* dst, u64 lo,
+                                  u64 hi, bool src_aligned) {
+    using Elem = typename Local<LOCAL_BF16>::type;
+    u32 tid = blockIdx.x * blockDim.x + threadIdx.x;
+    u32 stride = gridDim.x * blockDim.x;
+    if (src_aligned) {
+        for (u32 q = u32(lo >> 4) + tid, v_hi = u32(hi >> 4); q < v_hi; q += stride) {
+            reinterpret_cast<uint4*>(dst)[q] = reinterpret_cast<const uint4*>(src)[q];
+        }
+    } else {
+        constexpr u64 EB = Local<LOCAL_BF16>::BYTES;
+        Elem* out = reinterpret_cast<Elem*>(dst);
+        for (u32 i = u32(lo / EB) + tid, e_hi = u32(hi / EB); i < e_hi; i += stride) {
+            out[i] = src[i];
+        }
+    }
+}
+
+// Unpacks one rank's slice into `out` at `col_off`.
+template <bool LOCAL_BF16>
+TESSERA_FN void unpack_rank_rows(const u8* rp, typename Local<LOCAL_BF16>::type* out, u32 rows,
+                                 u32 width, u32 col_off, u32 cols, bool is_me, bool aligned,
+                                 u32 lo, u32 hi) {
+    using Elem = typename Local<LOCAL_BF16>::type;
+    u32 tid = blockIdx.x * blockDim.x + threadIdx.x;
+    u32 stride = gridDim.x * blockDim.x;
+    if (aligned) {
+        u32 shift = LOCAL_BF16 ? 3u : 2u;
+        u32 wv = width >> shift;
+        for (u32 q = lo + tid; q < hi; q += stride) {
+            u32 row = rows == 1u ? 0u : (q / wv);
+            u32 cv = rows == 1u ? q : (q - row * wv);
+            u64 d_off = u64(row) * cols + col_off + (u64(cv) << shift);
+            if constexpr (LOCAL_BF16) {
+                const u8* sp = rp + u64(q) * 16ull;
+                uint4 v = is_me ? *reinterpret_cast<const uint4*>(sp) : load_cv4(sp);
+                *reinterpret_cast<uint4*>(out + d_off) = v;
+            } else {
+                const float* sp = reinterpret_cast<const float*>(rp) + (u64(q) << 2);
+                float4 v = is_me ? *reinterpret_cast<const float4*>(sp) : prim::load_fresh4(sp);
+                *reinterpret_cast<float4*>(out + d_off) = v;
+            }
+        }
+    } else {
+        const Elem* sp = reinterpret_cast<const Elem*>(rp);
+        for (u32 i = lo + tid; i < hi; i += stride) {
+            u32 row = rows == 1u ? 0u : (i / width);
+            u32 j = rows == 1u ? i : (i - row * width);
+            out[u64(row) * cols + col_off + j] = is_me ? sp[i] : prim::load_fresh(sp + i);
+        }
+    }
+}
+
+// Unpacks one pipelined piece across all uneven peers.
+template <bool LOCAL_BF16>
+TESSERA_FN void unpack_uneven_piece(const u8* recv, u64 par, typename Local<LOCAL_BF16>::type* out,
+                                    u32 rows, const u32* w, const u32* off, u32 cols, u32 me,
+                                    u32 nr, u32 p, bool to_al) {
+    constexpr u64 EB = Local<LOCAL_BF16>::BYTES;
+    for (u32 src = 0u; src < nr; src++) {
+        if (src == me) continue;
+        u64 lo, hi;
+        piece_bounds(u64(rows) * u64(w[src]) * EB, p, lo, hi);
+        u32 r_lo = to_al ? u32(lo >> 4) : u32(lo / EB);
+        u32 r_hi = to_al ? u32(hi >> 4) : u32(hi / EB);
+        unpack_rank_rows<LOCAL_BF16>(recv + recv_off(par, src, nr), out, rows, w[src], off[src],
+                                     cols, false, to_al, r_lo, r_hi);
+    }
+}
+
+// Unpacks all ranks for one-shot uneven all-gather.
+template <bool LOCAL_BF16>
+TESSERA_FN void unpack_uneven_all(const u8* mine_b, const u8* recv, u64 par,
+                                  typename Local<LOCAL_BF16>::type* out, u32 rows, const u32* w,
+                                  const u32* off, u32 cols, u32 me, u32 nr, bool direct_self,
+                                  bool to_al) {
+    u32 shift = LOCAL_BF16 ? 3u : 2u;
+    for (u32 src = 0u; src < nr; src++) {
+        if (src == me && direct_self) continue;
+        const u8* rp = src == me ? mine_b : recv + recv_off(par, src, nr);
+        u32 hi = to_al ? (rows * (w[src] >> shift)) : (rows * w[src]);
+        unpack_rank_rows<LOCAL_BF16>(rp, out, rows, w[src], off[src], cols, src == me, to_al, 0u,
+                                     hi);
     }
 }
 

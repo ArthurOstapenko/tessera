@@ -329,8 +329,15 @@ impl<'a> Cover<'a> {
                     (AllReduce::NAME, Draft::new(sum, [src], len), bytes)
                 }
                 Stage::AllGather => {
-                    let rows = len / n.shape.last().copied().unwrap_or(1).max(1);
-                    let gather = AllGather { len, rows, bf16 };
+                    let cols = n.shape.last().copied().unwrap_or(1).max(1);
+                    let rows = len / cols;
+                    let widths = self.tree.gather_widths(src, t, cols);
+                    let gather = AllGather {
+                        len,
+                        rows,
+                        bf16,
+                        widths,
+                    };
                     let bytes = moved(&gather, len, self.tree.bytes(t));
                     (AllGather::NAME, Draft::new(gather, [src], len), bytes)
                 }

@@ -774,6 +774,10 @@ where
         self.gather_typed(from, to, part, total, rows, true)
     }
 
+    fn gather_parts(&mut self, op: tessera_run::GatherOp<'_>) -> Result<bool, tessera_run::Error> {
+        self.gather_typed(op.from, op.to, op.part, op.total, op.rows, op.bf16)
+    }
+
     fn reduce_scatter(&mut self, op: tessera_run::SliceOp) -> Result<bool, tessera_run::Error> {
         self.check_wire(op.wire)?;
         if op.total == 0 {

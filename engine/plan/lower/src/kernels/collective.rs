@@ -25,18 +25,27 @@ impl AllReduce {
 }
 
 /// Joins each rank's part of `rows` rows into `len` values.
-#[derive(Clone, Copy, Debug, Kernel)]
-#[launch(crate = crate, name = "all_gather", sizes = [self.rows], crosses, work = self.len,
+#[derive(Clone, Debug, Kernel)]
+#[launch(crate = crate, name = "all_gather", sizes = self.size_list(), crosses, work = self.len,
     source = Map::plain(Vec::new()).source(), launches = Vec::new(),
     accepts = io_ok(self.bf16, form), emits = io_ok(self.bf16, form))]
 pub struct AllGather {
     pub len: usize,
     pub rows: usize,
     pub bf16: bool,
+    /// Per-rank column widths when uneven, empty when uniform.
+    pub widths: Vec<usize>,
 }
 impl AllGather {
     /// Its kernel name. Runners find gathers by it.
     pub const NAME: &'static str = "all_gather";
+
+    fn size_list(&self) -> Vec<usize> {
+        let mut out = Vec::with_capacity(1 + self.widths.len());
+        out.push(self.rows);
+        out.extend_from_slice(&self.widths);
+        out
+    }
 }
 
 /// Sums `total` partials across ranks, keeping `len` at `start`.

@@ -531,7 +531,7 @@ fn bf16_collectives_dispatch() {
     use tessera_graph::{Act, Node, NodeId, Numerics, Op, Placement, Row, Stage};
     use tessera_lower::form::BF16_FORM;
     use tessera_run::rank::grid_cross;
-    use tessera_run::{Error, SliceOp, Sum};
+    use tessera_run::{Error, GatherOp, SliceOp, Sum};
 
     let m = Model::new(vec![Dim::fixed(Rows, 4), Dim::fixed(Hidden, 16)]);
     let (role, ty) = (Role::Logits, TensorType::new([Rows, Hidden], DType::F32));
@@ -600,7 +600,7 @@ fn bf16_collectives_dispatch() {
     );
 
     #[derive(Default)]
-    struct Rec(usize, usize, usize, usize);
+    struct Rec(usize, usize, usize, usize, usize);
     impl Sum for Rec {
         fn sum(&mut self, _: u64, _: u64, _: usize, _: DType) -> Result<(), Error> {
             Ok(())
@@ -620,6 +620,14 @@ fn bf16_collectives_dispatch() {
         ) -> Result<bool, Error> {
             assert!(part * 2 == total && rows == 4);
             self.3 += 1;
+            Ok(true)
+        }
+        fn gather_parts(&mut self, op: GatherOp<'_>) -> Result<bool, Error> {
+            assert_eq!(op.widths, &[27296, 27312]);
+            assert!(
+                op.part == 4 * 27296 && op.total == 4 * (27296 + 27312) && op.rows == 4 && op.bf16
+            );
+            self.4 += 1;
             Ok(true)
         }
         fn reduce_scatter(&mut self, op: SliceOp) -> Result<bool, Error> {
@@ -650,9 +658,101 @@ fn bf16_collectives_dispatch() {
         len: 64,
         rows: 4,
         bf16: true,
+        widths: Vec::new(),
     });
     ag_step.reads[0].len = 32;
     ag_step.write.len = 64;
     assert!(grid_cross(&ag_step, 0x200, 0x300, &mut rec).unwrap());
-    assert_eq!((rec.0, rec.1, rec.2, rec.3), (1, 1, 1, 1));
+    ag_step.kernel = tessera_lower::KernelRef::new(tessera_lower::kernels::AllGather {
+        len: 4 * (27296 + 27312),
+        rows: 4,
+        bf16: true,
+        widths: vec![27296, 27312],
+    });
+    ag_step.reads[0].len = 4 * 27296;
+    ag_step.write.len = 4 * (27296 + 27312);
+    assert!(grid_cross(&ag_step, 0x200, 0x300, &mut rec).unwrap());
+    assert_eq!((rec.0, rec.1, rec.2, rec.3, rec.4), (1, 1, 1, 1, 1));
+}
+
+#[test]
+fn uneven_allgather_dispatches() {
+    use tessera_graph::{Act, Node, NodeId, Numerics, Op, Placement, Row, Stage};
+    use tessera_lower::form::BF16_FORM;
+    use tessera_run::rank::grid_cross;
+    use tessera_run::{Error, GatherOp, Sum};
+
+    let m = Model::new(vec![Dim::fixed(Rows, 4), Dim::fixed(Hidden, 163_840)]);
+    let role = Role::Logits;
+    let ty_out = TensorType::new([Rows, Hidden], DType::F32);
+    let mut ty_split = ty_out.clone();
+    ty_split.placement = Placement::Split {
+        axis: 1,
+        groups: 10_240,
+    };
+    let [x] = m.entry(EntryKind::Forward, [Port { role, ty: ty_split }]);
+    let mut g = m.finish([(role, &x.act(Act::Silu))]);
+    let src_id = g.entries[0].outputs[0].node;
+    let ag_id = NodeId(g.nodes.len() as u32);
+    g.nodes.push(Node {
+        op: Op::Row(Row(vec![Stage::AllGather])),
+        args: vec![src_id],
+        ty: ty_out,
+        numerics: Some(Numerics::default()),
+    });
+    g.entries[0].outputs[0].node = ag_id;
+
+    let pins = Pins::default().activations(BF16_FORM).outputs(BF16_FORM);
+    let dev = Device::guess(&host())
+        .pinned(pins)
+        .ranked(vec![0; 6])
+        .as_rank(0);
+    let plan = lower(&g, 0, &[], &dev).unwrap();
+    let step = plan
+        .steps
+        .iter()
+        .find(|s| s.kernel.name() == "all_gather")
+        .unwrap();
+    let want = [4, 27_296, 27_312, 27_312, 27_296, 27_312, 27_312];
+    assert_eq!(step.kernel.sizes(), want);
+
+    struct Cap(Vec<usize>, usize, bool);
+    impl Sum for Cap {
+        fn sum(&mut self, _: u64, _: u64, _: usize, _: DType) -> Result<(), Error> {
+            Ok(())
+        }
+        fn gather_parts(&mut self, op: GatherOp<'_>) -> Result<bool, Error> {
+            assert_eq!((op.part, op.total), (4 * 27_296, 4 * 163_840));
+            self.0 = op.widths.to_vec();
+            self.1 = op.rows;
+            self.2 = op.bf16;
+            Ok(true)
+        }
+    }
+    let mut cap = Cap(Vec::new(), 0, false);
+    assert!(grid_cross(step, 0x100, 0x200, &mut cap).unwrap());
+    assert_eq!(cap.0, &want[1..]);
+    assert_eq!((cap.1, cap.2), (4, true));
+
+    // Declined uneven gathers must not call uniform `gather_bf16`.
+    struct Declined(usize);
+    impl Sum for Declined {
+        fn sum(&mut self, _: u64, _: u64, _: usize, _: DType) -> Result<(), Error> {
+            Ok(())
+        }
+        fn gather_bf16(
+            &mut self,
+            _: u64,
+            _: u64,
+            _: usize,
+            _: usize,
+            _: usize,
+        ) -> Result<bool, Error> {
+            self.0 += 1;
+            Ok(true)
+        }
+    }
+    let mut dec = Declined(0);
+    assert!(!grid_cross(step, 0x100, 0x200, &mut dec).unwrap());
+    assert_eq!(dec.0, 0);
 }

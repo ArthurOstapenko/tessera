@@ -9,7 +9,7 @@ use tessera_gpukit::device::{Device, DeviceBuffer, cached_context};
 use tessera_gpukit::launch::{KernelArgs, Launch};
 use tessera_lower::Knobs;
 use tessera_mem::DType;
-use tessera_run::{AddNorm, DirectStage, SliceOp, Sum};
+use tessera_run::{AddNorm, DirectStage, GatherOp, SliceOp, Sum};
 
 const KERNEL: &str = include_str!("arx.cu");
 const SELF_COPY: &str = include_str!("self_copy.cuh");
@@ -31,8 +31,12 @@ pub(crate) const MULTI_LANE_BYTES: usize = 64 << 10;
 const TWO_RANK_BYTES: usize = 32 << 10;
 /// Single-CTA threshold for tiny one-shot sums.
 pub(crate) const SINGLE_CTA_BYTES: usize = 16 << 10;
+/// Maximum ranks supported by arx kernels.
+const MAX_RANKS: usize = 8;
 /// Flag bit in `lanes` arg selecting single-lane small-message send.
 const LANES_SINGLE_BIT: u32 = 1 << 16;
+/// Flag bit padding uneven gather sends for ring relay.
+const LANES_RING_BIT: u32 = 1 << 17;
 /// Wire-byte threshold switching gather_rows to 8-piece pipelining.
 pub(crate) const PIPE_GATHER_BYTES: usize = 1 << 20;
 /// Ranks may still load when the first sum starts.
@@ -253,6 +257,8 @@ pub struct Arx<D: Device> {
     gr1_bf16: [D::Kernel; 3],
     allgather: D::Kernel,
     allgather_bf16: D::Kernel,
+    allgather_uneven: D::Kernel,
+    allgather_uneven_bf16: D::Kernel,
     move_fwd: D::Kernel,
     state: DeviceBuffer<D>,
     blocks: DeviceBuffer<D>,
@@ -347,6 +353,8 @@ where
         let gr1_bf16 = wired("gr1_bf16io")?;
         let allgather = ctx.compile(&text, "tessera_arx_allgather")?;
         let allgather_bf16 = ctx.compile(&text, "tessera_arx_allgather_bf16io")?;
+        let allgather_uneven = ctx.compile(&text, "tessera_arx_allgather_uneven")?;
+        let allgather_uneven_bf16 = ctx.compile(&text, "tessera_arx_allgather_uneven_bf16io")?;
         let move_fwd = ctx.compile(&text, "tessera_arx_move_fwd")?;
         let state = DeviceBuffer::alloc(ctx, 48 + crate::TIMING_BYTES)?;
         let blocks = DeviceBuffer::alloc(ctx, 256)?;
@@ -372,6 +380,8 @@ where
             gr1_bf16,
             allgather,
             allgather_bf16,
+            allgather_uneven,
+            allgather_uneven_bf16,
             move_fwd,
             state,
             blocks,
@@ -613,6 +623,86 @@ where
         Ok(true)
     }
 
+    fn launch_gather_parts(&mut self, op: GatherOp<'_>) -> Result<bool, Error> {
+        let GatherOp {
+            from,
+            to,
+            part,
+            total,
+            widths,
+            rows,
+            bf16,
+        } = op;
+        let ranks = self.mem.ranks as usize;
+        let me = self.mem.rank as usize;
+        if self.broken
+            || rows == 0
+            || widths.len() != ranks
+            || !(2..=MAX_RANKS).contains(&ranks)
+            || widths.iter().any(|&w| w == 0 || u32::try_from(w).is_err())
+        {
+            return Ok(false);
+        }
+        let my_width = widths[me];
+        let Some(cols) = widths.iter().try_fold(0usize, |a, &w| a.checked_add(w)) else {
+            return Ok(false);
+        };
+        if my_width.checked_mul(rows) != Some(part) || cols.checked_mul(rows) != Some(total) {
+            return Ok(false);
+        }
+        if widths.iter().all(|&w| w == my_width) {
+            return self.launch_gather(from, to, part, total, rows, bf16);
+        }
+        let max_width = *widths.iter().max().unwrap_or(&0);
+        let elem_bytes = if bf16 { 2 } else { 4 };
+        if max_width
+            .checked_mul(elem_bytes)
+            .is_none_or(|b| b > ArxLink::SLOT_BYTES)
+        {
+            return Ok(false);
+        }
+        let step_rows = (ArxLink::SLOT_BYTES / elem_bytes / max_width).max(1);
+        let mut packed = [0u64; 4];
+        for (r, &w) in widths.iter().enumerate() {
+            packed[r / 2] |= (w as u64) << ((r % 2) * 32);
+        }
+        let ring_bit = if self.mem.mesh { 0 } else { LANES_RING_BIT };
+        let (vec_w, mut rem) = (if bf16 { 8 } else { 4 }, rows);
+        let kernel = if bf16 {
+            &self.allgather_uneven_bf16
+        } else {
+            &self.allgather_uneven
+        };
+        while rem > 0 {
+            let r_cnt = rem.min(step_rows);
+            let r0 = rem - r_cnt;
+            let f = from + (r0 * my_width * elem_bytes) as u64;
+            let t = to + (r0 * cols * elem_bytes) as u64;
+            let max_bytes = r_cnt * max_width * elem_bytes;
+            let single = use_single_lane(self.mem.mesh, max_bytes, self.single_lane_bytes);
+            let lanes = self.mem.lanes | ring_bit | if single { LANES_SINGLE_BIT } else { 0 };
+            let mut args = self.base_args();
+            args.u64(f).u64(t).u32(r_cnt as u32);
+            for p in packed {
+                args.u64(p);
+            }
+            self.finish_args_with(&mut args, lanes);
+            let grid = if use_single_cta(max_bytes, self.single_cta_bytes) {
+                1
+            } else {
+                self.grid(
+                    (r_cnt * cols).div_ceil((THREADS * vec_w) as usize) as u32,
+                    self.gather_max_grid,
+                )
+            };
+            self.ctx.programmatic(self.pdl);
+            self.ctx
+                .launch(kernel, (grid, 1, 1), (THREADS, 1, 1), 0, &mut args)?;
+            rem = r0;
+        }
+        Ok(true)
+    }
+
     fn launch_rs(&mut self, op: SliceOp) -> Result<bool, Error> {
         let (from, to, start, len, total, wire, local_bf16) =
             (op.from, op.to, op.start, op.len, op.total, op.wire, op.bf16);
@@ -837,6 +927,10 @@ where
         rows: usize,
     ) -> Result<bool, tessera_run::Error> {
         arx_err(self.launch_gather(from, to, part, total, rows, true))
+    }
+
+    fn gather_parts(&mut self, op: GatherOp<'_>) -> Result<bool, tessera_run::Error> {
+        arx_err(self.launch_gather_parts(op))
     }
 
     fn reduce_scatter(&mut self, op: SliceOp) -> Result<bool, tessera_run::Error> {

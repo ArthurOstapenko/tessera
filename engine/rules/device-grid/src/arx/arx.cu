@@ -865,42 +865,51 @@ ARX_GR_DEF(tessera_arx_gr1_bf16io_bf16, gather_rows_one_body, Bf16, true)
 ARX_GR_DEF(tessera_arx_gr1_bf16io_f32, gather_rows_one_body, F32, true)
 ARX_GR_DEF(tessera_arx_gr1_bf16io_fp8, gather_rows_one_body, Fp8, true)
 
-// Even-width row-major all-gather over F32 or BF16.
+// Uneven-width row-major all-gather over 4-byte or 2-byte elements.
 template <bool LOCAL_BF16>
-TESSERA_FN void allgather_body(u64 send_p, u64 recv_p, u64 flag_p, u64 ctl_p, u64* state,
-                               u32* blocks, u64 from_p, u64 to_p, u32 rows, u32 width, u32 me,
-                               u32 nr, u32 lanes_arg, u64 timeout) {
+TESSERA_FN void allgather_uneven_body(u64 send_p, u64 recv_p, u64 flag_p, u64 ctl_p, u64* state,
+                                      u32* blocks, u64 from_p, u64 to_p, u32 rows, u64 p01, u64 p23,
+                                      u64 p45, u64 p67, u32 me, u32 nr, u32 lanes_arg,
+                                      u64 timeout) {
     using Elem = typename arx::Local<LOCAL_BF16>::type;
     constexpr arx::Wire AG_WIRE = LOCAL_BF16 ? arx::Wire::Bf16 : arx::Wire::F32;
+    constexpr u64 EB = arx::Local<LOCAL_BF16>::BYTES;
     if (prim::leader()) prim::timing_begin(arx::timing_of(state));
+    __shared__ u32 w[arx::MAX_RANKS], off[arx::MAX_RANKS];
+    if (prim::leader_thread()) {
+        w[0] = u32(p01); w[1] = u32(p01 >> 32); w[2] = u32(p23); w[3] = u32(p23 >> 32);
+        w[4] = u32(p45); w[5] = u32(p45 >> 32); w[6] = u32(p67); w[7] = u32(p67 >> 32);
+        u32 c_off = 0u;
+        for (u32 r = 0u; r < nr; r++) { off[r] = c_off; c_off += w[r]; }
+    }
+    prim::block_sync();
+    u32 cols = 0u, max_w = 0u, min_w = 0xFFFFFFFFu, mask = LOCAL_BF16 ? 7u : 3u;
+    bool all_w_al = true;
+    for (u32 r = 0u; r < nr; r++) {
+        u32 wr = w[r]; cols += wr;
+        if (wr > max_w) max_w = wr;
+        if (wr < min_w) min_w = wr;
+        if ((wr & mask) != 0u) all_w_al = false;
+    }
     bool single_lane = (lanes_arg & arx::LANES_SINGLE_BIT) != 0u;
+    bool is_ring = (lanes_arg & arx::LANES_RING_BIT) != 0u;
     u32 lanes = lanes_arg & 0xFFFFu;
-    u64 seq = state[arx::ST_SEQ] + 1ull;
-    u64 par = seq & 1ull;
+    u64 seq = state[arx::ST_SEQ] + 1ull, par = seq & 1ull;
     u8* mine_b = reinterpret_cast<u8*>(send_p) + par * arx::SEND_BYTES;
     const u8* recv = reinterpret_cast<const u8*>(recv_p);
     arx::ctl* c = reinterpret_cast<arx::ctl*>(ctl_p);
-    u32 n = rows * width;
     const Elem* src_e = reinterpret_cast<const Elem*>(from_p);
     Elem* out = reinterpret_cast<Elem*>(to_p);
-    u64 src_bytes = u64(n) * arx::Local<LOCAL_BF16>::BYTES;
-    u64 dst_bytes = u64(rows) * u64(width) * u64(nr) * arx::Local<LOCAL_BF16>::BYTES;
-    bool direct_self = arx::ranges_disjoint(to_p, dst_bytes, from_p, src_bytes);
-    u32 cols = width * nr;
-    u32 tid = blockIdx.x * blockDim.x + threadIdx.x;
-    u32 stride = gridDim.x * blockDim.x;
-    u32 mask = LOCAL_BF16 ? 7u : 3u;
-    bool aligned = (width & mask) == 0u && (reinterpret_cast<u64>(out) & 15ull) == 0ull;
-    bool pipe = !single_lane && src_bytes > arx::ONE_PIECE_SLICE && aligned &&
-                (from_p & 15ull) == 0ull;
-    if (pipe) {
-        u32 shift = LOCAL_BF16 ? 3u : 2u, wv = width >> shift;
+    u32 my_w = w[me], my_off = off[me], n = rows * my_w;
+    u64 my_bytes = u64(n) * EB, max_bytes = u64(rows) * u64(max_w) * EB;
+    bool direct_self = arx::ranges_disjoint(to_p, u64(rows) * cols * EB, from_p, my_bytes);
+    bool to_al = all_w_al && (to_p & 15ull) == 0ull;
+    if (!is_ring && !single_lane && u64(rows) * u64(min_w) * EB > arx::ONE_PIECE_SLICE && all_w_al) {
+        bool from_al = (from_p & 15ull) == 0ull;
         for (u32 p = 0u; p < arx::PIECES; p++) {
-            u64 lo, hi; arx::piece_bounds(src_bytes, p, lo, hi);
-            for (u32 q = u32(lo >> 4) + tid, v_hi = u32(hi >> 4); q < v_hi; q += stride) {
-                reinterpret_cast<uint4*>(mine_b)[q] = reinterpret_cast<const uint4*>(src_e)[q];
-            }
-            arx::publish_piece(c, blocks, state, p, arx::MODE_GATHER_PIECE, seq, p, src_bytes, lo, hi);
+            u64 lo, hi; arx::piece_bounds(my_bytes, p, lo, hi);
+            arx::stage_piece_bytes<LOCAL_BF16>(src_e, mine_b, lo, hi, from_al);
+            arx::publish_piece(c, blocks, state, p, arx::MODE_GATHER_PIECE, seq, p, my_bytes, lo, hi);
         }
         if (!direct_self && prim::blocks() > 1u) {
             if (prim::leader_thread()) {
@@ -910,55 +919,45 @@ TESSERA_FN void allgather_body(u64 send_p, u64 recv_p, u64 flag_p, u64 ctl_p, u6
             }
             prim::block_sync();
         }
+        const Elem* self_src = direct_self ? src_e : reinterpret_cast<const Elem*>(mine_b);
+        arx::copy_self_rows_at<LOCAL_BF16>(self_src, out, rows, my_w, my_off, cols);
         for (u32 p = 0u; p < arx::PIECES; p++) {
-            u64 lo, hi; arx::piece_bounds(src_bytes, p, lo, hi);
-            for (u32 q = u32(lo >> 4) + tid, v_hi = u32(hi >> 4); q < v_hi; q += stride) {
-                u32 row = rows == 1u ? 0u : (q / wv), cv = rows == 1u ? q : (q - row * wv);
-                u64 d = u64(row) * cols + u64(me) * width + (u64(cv) << shift);
-                *reinterpret_cast<uint4*>(out + d) = reinterpret_cast<const uint4*>(mine_b)[q];
-            }
-        }
-        for (u32 p = 0u; p < arx::PIECES; p++) {
-            u64 lo, hi; arx::piece_bounds(src_bytes, p, lo, hi);
             if (!arx::wait_flags(c, reinterpret_cast<const u64*>(flag_p), state,
                                  arx::flag_of(seq, p), me, nr, lanes, timeout))
                 return;
-            arx::allgather_unpack_aligned<LOCAL_BF16>(mine_b, recv, par, out, rows, width, cols, me, nr, true, u32(lo >> 4), u32(hi >> 4));
+            arx::unpack_uneven_piece<LOCAL_BF16>(recv, par, out, rows, w, off, cols, me, nr, p, to_al);
         }
         arx::finish_seq(blocks, state, seq);
         return;
     }
     arx::stage_in<AG_WIRE, LOCAL_BF16>(src_e, mine_b, n);
-    u64 tail_off = (src_bytes + 7ull) & ~7ull;
+    if (is_ring && max_bytes > my_bytes) {
+        u32 tid = blockIdx.x * blockDim.x + threadIdx.x, st = gridDim.x * blockDim.x;
+        for (u64 i = my_bytes + tid; i < max_bytes; i += st) mine_b[i] = 0u;
+    }
+    u32 pt = threadIdx.x < nr ? w[threadIdx.x] : 0u;
+    u64 tail_off = (u64(rows) * u64(pt) * EB + 7ull) & ~7ull;
     u64 op = single_lane ? arx::MODE_FULL_SINGLE : arx::MODE_GATHER;
     arx::publish_piece(c, blocks, state, arx::BLK_ONE, op, seq, arx::PIECES - 1u, 0ull, 0ull,
-                       src_bytes);
-    if (direct_self) arx::copy_self_rows<LOCAL_BF16>(src_e, out, rows, width, me, nr);
+                       is_ring ? max_bytes : my_bytes);
+    if (direct_self) arx::copy_self_rows_at<LOCAL_BF16>(src_e, out, rows, my_w, my_off, cols);
     if (!arx::wait_flags(c, reinterpret_cast<const u64*>(flag_p), state,
                          arx::flag_of(seq, arx::PIECES - 1u), me, nr, lanes, timeout, single_lane,
                          recv, par, tail_off))
         return;
-    if (aligned) {
-        u32 shift = LOCAL_BF16 ? 3u : 2u;
-        arx::allgather_unpack_aligned<LOCAL_BF16>(mine_b, recv, par, out, rows, width, cols, me, nr,
-                                             direct_self, 0u, rows * (width >> shift));
-    } else {
-        const Elem* mine = reinterpret_cast<const Elem*>(mine_b);
-        u32 tot = rows * cols;
-        for (u32 i = tid; i < tot; i += stride) {
-            u32 row = i / cols;
-            u32 col = i - row * cols;
-            u32 src = col / width;
-            if (src == me && direct_self) continue;
-            u32 j = col - src * width;
-            const Elem* sp = src == me ? mine
-                                       : reinterpret_cast<const Elem*>(
-                                             recv + arx::recv_off(par, src, nr));
-            u64 off = u64(row) * width + j;
-            out[i] = src == me ? sp[off] : prim::load_fresh(sp + off);
-        }
-    }
+    arx::unpack_uneven_all<LOCAL_BF16>(mine_b, recv, par, out, rows, w, off, cols, me, nr,
+                                       direct_self, to_al);
     arx::finish_seq(blocks, state, seq);
+}
+
+// Even-width row-major all-gather over 4-byte or 2-byte elements.
+template <bool LOCAL_BF16>
+TESSERA_FN void allgather_body(u64 send_p, u64 recv_p, u64 flag_p, u64 ctl_p, u64* state,
+                               u32* blocks, u64 from_p, u64 to_p, u32 rows, u32 width, u32 me,
+                               u32 nr, u32 lanes_arg, u64 timeout) {
+    u64 pw = u64(width) | (u64(width) << 32);
+    allgather_uneven_body<LOCAL_BF16>(send_p, recv_p, flag_p, ctl_p, state, blocks, from_p, to_p,
+                                      rows, pw, pw, pw, pw, me, nr, lanes_arg, timeout);
 }
 
 #define ARX_AG_DEF(NAME, LOCAL_BF16)                                                              \
@@ -969,8 +968,20 @@ TESSERA_FN void allgather_body(u64 send_p, u64 recv_p, u64 flag_p, u64 ctl_p, u6
                                    blocks, from_p, to_p, rows, width, me, nr, lanes, timeout);    \
     }
 
+#define ARX_AGU_DEF(NAME, LOCAL_BF16)                                                             \
+    extern "C" __global__ ARX_BOUNDS void NAME(                                                   \
+        u64 send_p, u64 recv_p, u64 flag_p, u64 ctl_p, u64* state, u32* blocks, u64 from_p,       \
+        u64 to_p, u32 rows, u64 p01, u64 p23, u64 p45, u64 p67, u32 me, u32 nr, u32 lanes,        \
+        u64 timeout) {                                                                            \
+        TESSERA_PDL_WAIT(); allgather_uneven_body<LOCAL_BF16>(                                    \
+            send_p, recv_p, flag_p, ctl_p, state, blocks, from_p, to_p, rows, p01, p23, p45, p67, \
+            me, nr, lanes, timeout);                                                              \
+    }
+
 ARX_AG_DEF(tessera_arx_allgather, false)
 ARX_AG_DEF(tessera_arx_allgather_bf16io, true)
+ARX_AGU_DEF(tessera_arx_allgather_uneven, false)
+ARX_AGU_DEF(tessera_arx_allgather_uneven_bf16io, true)
 
 extern "C" __global__ ARX_BOUNDS void tessera_arx_move_fwd(u64 src_p, u64 dst_p, u64 bytes) {
     TESSERA_PDL(); constexpr u64 TILE = 8192ull;

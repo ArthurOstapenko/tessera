@@ -27,7 +27,9 @@ pub use grid::{FormMeta, Grid, Item, ItemKind, KeptDesc, Layout};
 pub use held::Held;
 pub use loopback::Loopback;
 pub use overrides::{set_flattener, text as kernel_text};
-pub use rank::{AddNorm, Rank, RankRun, SharedSum, SharedTransport, SliceOp, Sum, sum_wire};
+pub use rank::{
+    AddNorm, GatherOp, Rank, RankRun, SharedSum, SharedTransport, SliceOp, Sum, sum_wire,
+};
 
 /// Epilogue-direct staging slots inside the RDMA send region.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

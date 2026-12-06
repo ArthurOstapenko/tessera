@@ -237,6 +237,10 @@ fn arx_cuda_parity() {
         .unwrap();
     let k_ag_f32 = ctx.compile(&text, "tessera_arx_allgather").unwrap();
     let k_ag_bf16 = ctx.compile(&text, "tessera_arx_allgather_bf16io").unwrap();
+    let k_agu_f32 = ctx.compile(&text, "tessera_arx_allgather_uneven").unwrap();
+    let k_agu_bf16 = ctx
+        .compile(&text, "tessera_arx_allgather_uneven_bf16io")
+        .unwrap();
 
     let arenas = [RankArena::new(ctx, 2), RankArena::new(ctx, 2)];
     ctx.finish().unwrap();
@@ -443,25 +447,29 @@ fn arx_cuda_parity() {
         }
     }
 
-    // One-shot and pipelined (disjoint and aliased) F32/BF16 all_gather.
+    // One-shot, pipelined, and uneven F32/BF16 all_gather.
     let run_ag2 = |kernel: &_,
                    rows: usize,
-                   width: usize,
+                   w: [usize; 2],
                    grid: u32,
                    elem: usize,
+                   lanes: u32,
                    aliased: bool,
+                   uneven: bool,
                    b0: &[u8],
                    b1: &[u8]| {
         let in_b = [upload_bytes(ctx, b0), upload_bytes(ctx, b1)];
+        let tot = rows * (w[0] + w[1]) * elem;
         let mut out_b = [
-            DeviceBuffer::alloc(ctx, b0.len() * 2).unwrap(),
-            DeviceBuffer::alloc(ctx, b1.len() * 2).unwrap(),
+            DeviceBuffer::alloc(ctx, tot).unwrap(),
+            DeviceBuffer::alloc(ctx, tot).unwrap(),
         ];
         if aliased {
             out_b[0].upload(0, b0).unwrap();
             out_b[1].upload(0, b1).unwrap();
         }
         ctx.finish().unwrap();
+        let p01 = (w[0] as u64) | ((w[1] as u64) << 32);
         for r in 0..2 {
             ctx.set_lane(1 + r as u8);
             let mut args = base_args(r);
@@ -470,63 +478,82 @@ fn arx_cuda_parity() {
             } else {
                 in_b[r].device_ptr()
             };
-            args.u64(from_p)
-                .u64(out_b[r].device_ptr())
-                .u32(rows as u32)
-                .u32(width as u32)
-                .u32(r as u32)
-                .u32(2)
-                .u32(1)
-                .u64(timeout);
+            args.u64(from_p).u64(out_b[r].device_ptr()).u32(rows as u32);
+            if uneven {
+                args.u64(p01).u64(0).u64(0).u64(0);
+            } else {
+                args.u32(w[0] as u32);
+            }
+            args.u32(r as u32).u32(2).u32(lanes).u64(timeout);
             ctx.launch(kernel, (grid, 1, 1), (256, 1, 1), 0, &mut args)
                 .unwrap();
         }
         ctx.set_lane(0);
         ctx.synchronize().unwrap();
-        let row_b = width * elem;
-        let stride_b = row_b * 2;
-        let mut raw = vec![0u8; rows * stride_b];
+        let (r0, r1, stride_b) = (w[0] * elem, w[1] * elem, (w[0] + w[1]) * elem);
+        let mut raw = vec![0u8; tot];
         for (r, ob) in out_b.iter().enumerate() {
             ob.download(0, &mut raw).unwrap();
             for row in 0..rows {
-                let want0 = &b0[row * row_b..(row + 1) * row_b];
-                let want1 = &b1[row * row_b..(row + 1) * row_b];
                 assert_eq!(
-                    &raw[row * stride_b..row * stride_b + row_b],
-                    want0,
+                    &raw[row * stride_b..row * stride_b + r0],
+                    &b0[row * r0..(row + 1) * r0],
                     "ag r={r} row={row} s=0"
                 );
                 assert_eq!(
-                    &raw[row * stride_b + row_b..(row + 1) * stride_b],
-                    want1,
+                    &raw[row * stride_b + r0..(row + 1) * stride_b],
+                    &b1[row * r1..(row + 1) * r1],
                     "ag r={r} row={row} s=1"
                 );
             }
         }
     };
-    for (rows, width, grid, aliased) in [
+    for (rows, w, grid, aliased) in [
         (2, 64, 1, false),
         (4, 20_480, 4, false),
         (4, 20_480, 4, true),
     ] {
-        let n = rows * width;
-        let b0: Vec<u8> = (0..n)
+        let b0: Vec<u8> = (0..rows * w)
             .flat_map(|i| ((i % 97) as f32 * 0.25 + 1.0).to_le_bytes())
             .collect();
-        let b1: Vec<u8> = (0..n)
+        let b1: Vec<u8> = (0..rows * w)
             .flat_map(|i| (-((i % 89) as f32) * 0.125 - 0.5).to_le_bytes())
             .collect();
-        run_ag2(&k_ag_f32, rows, width, grid, 4, aliased, &b0, &b1);
+        run_ag2(
+            &k_ag_f32,
+            rows,
+            [w, w],
+            grid,
+            4,
+            1,
+            aliased,
+            false,
+            &b0,
+            &b1,
+        );
     }
-    for (rows, width, grid) in [(2, 64, 1), (4, 40_960, 4)] {
-        let n = rows * width;
-        let b0: Vec<u8> = (0..n)
+    for (rows, w, grid) in [(2, 64, 1), (4, 40_960, 4)] {
+        let b0: Vec<u8> = (0..rows * w)
             .flat_map(|i| f32_to_bf16((i % 73) as f32 * 0.25 + 0.5).to_le_bytes())
             .collect();
-        let b1: Vec<u8> = (0..n)
+        let b1: Vec<u8> = (0..rows * w)
             .flat_map(|i| f32_to_bf16((i % 67) as f32 * 0.125 - 1.0).to_le_bytes())
             .collect();
-        run_ag2(&k_ag_bf16, rows, width, grid, 2, false, &b0, &b1);
+        run_ag2(&k_ag_bf16, rows, [w, w], grid, 2, 1, false, false, &b0, &b1);
+    }
+    for (k, rows, w, grid, elem, lanes, aliased) in [
+        (&k_agu_f32, 3, [13, 19], 1, 4, sl, false),
+        (&k_agu_f32, 4, [27_296, 27_312], 4, 4, 1, true),
+        (&k_agu_bf16, 1, [27_296, 27_312], 1, 2, sl, false),
+        (&k_agu_bf16, 8, [27_296, 27_312], 4, 2, 1, false),
+    ] {
+        let b0: Vec<u8> = (0..rows * w[0] * elem)
+            .map(|i| (i * 31 + 7) as u8)
+            .collect();
+        let b1: Vec<u8> = (0..rows * w[1] * elem)
+            .map(|i| (i * 17 + 3) as u8)
+            .collect();
+        run_ag2(k, rows, w, grid, elem, lanes, aliased, true, &b0, &b1);
     }
 
     drop(guard);

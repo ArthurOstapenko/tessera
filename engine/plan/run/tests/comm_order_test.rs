@@ -224,6 +224,7 @@ fn gather_checks_elem() {
             len: 8,
             rows: 2,
             bf16: false,
+            widths: Vec::new(),
         })
     };
     // Reject packets that split F32 elements across rows.
@@ -276,11 +277,13 @@ fn allgather_checks_rows() {
         len: 8,
         rows: 2,
         bf16: false,
+        widths: Vec::new(),
     });
     let k1 = KernelRef::new(AllGather {
         len: 8,
         rows: 4,
         bf16: false,
+        widths: Vec::new(),
     });
     let p0 = single_cross(0, 2, &[4], 0, 8, k0, NodeId(7));
     let p1 = single_cross(1, 2, &[4], 0, 8, k1, NodeId(7));
@@ -295,6 +298,7 @@ fn allgather_checks_rows() {
             len: 8,
             rows: 2,
             bf16: false,
+            widths: Vec::new(),
         })
     };
     let q0 = single_cross(0, 2, &[6, 2], 0, 8, kg(), NodeId(8));

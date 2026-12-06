@@ -326,6 +326,7 @@ fn ranked_plan(scratch_bytes: usize) -> Plan {
                     len: 8,
                     rows: 1,
                     bf16: false,
+                    widths: Vec::new(),
                 }),
                 "all_gather",
                 vec![a],

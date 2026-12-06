@@ -43,6 +43,18 @@ pub struct SliceOp {
     pub bf16: bool,
 }
 
+/// Parameters for an uneven row-major all-gather.
+#[derive(Clone, Copy, Debug)]
+pub struct GatherOp<'a> {
+    pub from: u64,
+    pub to: u64,
+    pub part: usize,
+    pub total: usize,
+    pub widths: &'a [usize],
+    pub rows: usize,
+    pub bf16: bool,
+}
+
 /// A sum or gather across ranks between two device addresses.
 pub trait Sum {
     /// Queues `len` floats as `wire` parts. Zero starts the grid.
@@ -87,6 +99,10 @@ pub trait Sum {
         _total: usize,
         _rows: usize,
     ) -> Result<bool, Error> {
+        Ok(false)
+    }
+    /// Queues an uneven gather described by `op`.
+    fn gather_parts(&mut self, _op: GatherOp<'_>) -> Result<bool, Error> {
         Ok(false)
     }
     /// Queues a reduce-scatter writing `op.len` values at `op.start`.
@@ -217,11 +233,37 @@ pub fn grid_cross(step: &Step, from: u64, to: u64, grid: &mut dyn Sum) -> Result
             _ => Ok(false),
         },
         AllGather::NAME => {
-            let rows = step.kernel.sizes()[0];
-            match (src.form.name(), dst.form.name()) {
-                ("f32", "f32") => grid.gather(from, to, src.len, dst.len, rows),
-                ("bf16", "bf16") => grid.gather_bf16(from, to, src.len, dst.len, rows),
-                _ => Ok(false),
+            let sizes = step.kernel.sizes();
+            let rows = sizes[0];
+            let bf16 = match (src.form.name(), dst.form.name()) {
+                ("f32", "f32") | ("i32", "i32") | ("u32", "u32") => false,
+                ("bf16", "bf16") | ("f16", "f16") => true,
+                _ => return Ok(false),
+            };
+            if sizes.len() > 1 {
+                let widths = &sizes[1..];
+                let cols = widths.iter().try_fold(0usize, |a, &v| a.checked_add(v));
+                if rows == 0
+                    || !src.len.is_multiple_of(rows)
+                    || cols.and_then(|c| c.checked_mul(rows)) != Some(dst.len)
+                {
+                    return Ok(false);
+                }
+                let op = GatherOp {
+                    from,
+                    to,
+                    part: src.len,
+                    total: dst.len,
+                    widths,
+                    rows,
+                    bf16,
+                };
+                return grid.gather_parts(op);
+            }
+            if bf16 {
+                grid.gather_bf16(from, to, src.len, dst.len, rows)
+            } else {
+                grid.gather(from, to, src.len, dst.len, rows)
             }
         }
         ReduceScatter::NAME | GatherRows::NAME => {
@@ -701,6 +743,15 @@ impl<T: Transport> Rank<T> {
     }
 }
 
+macro_rules! fwd_run {
+    (mut $f:ident($($a:ident: $t:ty),*) -> $r:ty) => {
+        fn $f(&mut self, $($a: $t),*) -> $r { self.runner.run_mut().$f($($a),*) }
+    };
+    (ref $f:ident($($a:ident: $t:ty),*) -> $r:ty) => {
+        fn $f(&self, $($a: $t),*) -> $r { self.runner.run().$f($($a),*) }
+    };
+}
+
 impl<T: Transport> Run for Rank<T> {
     fn base(&self) -> &Base {
         self.runner.run().base()
@@ -745,17 +796,9 @@ impl<T: Transport> Run for Rank<T> {
         self.runner.run_mut().drop_extra_weights(base)
     }
 
-    fn upload_weight(&mut self, w: u32, s: tessera_lower::Slot, b: &[u8]) -> Result<(), Error> {
-        self.runner.run_mut().upload_weight(w, s, b)
-    }
-
-    fn download_kept_pages(&mut self, p: &[u32], g: usize, dst: &mut [u8]) -> Result<bool, Error> {
-        self.runner.run_mut().download_kept_pages(p, g, dst)
-    }
-
-    fn upload_kept_pages(&mut self, p: &[u32], g: usize, src: &[u8]) -> Result<bool, Error> {
-        self.runner.run_mut().upload_kept_pages(p, g, src)
-    }
+    fwd_run!(mut upload_weight(w: u32, s: tessera_lower::Slot, b: &[u8]) -> Result<(), Error>);
+    fwd_run!(mut download_kept_pages(p: &[u32], g: usize, dst: &mut [u8]) -> Result<bool, Error>);
+    fwd_run!(mut upload_kept_pages(p: &[u32], g: usize, src: &[u8]) -> Result<bool, Error>);
 
     fn open_host_kv(&mut self, pages: usize, page: usize, by: Backed) -> Result<HostPool, Error> {
         if let Some(grid) = &mut self.grid {
@@ -771,27 +814,11 @@ impl<T: Transport> Run for Rank<T> {
         self.runner.run_mut().take_host_kv()
     }
 
-    fn stash_host_kv(&mut self, pool: Option<SavedKv>) {
-        self.runner.run_mut().stash_host_kv(pool);
-    }
-
-    fn move_kv_pages(&mut self, kind: Move, pairs: &[(u32, u32)]) -> Result<bool, Error> {
-        self.runner.run_mut().move_kv_pages(kind, pairs)
-    }
-
-    fn copy_state(&mut self, slot: u32, snap: u32, save: bool) -> Result<bool, Error> {
-        self.runner.run_mut().copy_state(slot, snap, save)
-    }
-
-    fn restore_state(&mut self, dst_slot: u32, src_slot: u32, snap: u32) -> Result<bool, Error> {
-        self.runner
-            .run_mut()
-            .restore_state(dst_slot, src_slot, snap)
-    }
-
-    fn clear_state_snaps(&mut self, slot: u32, keep: &[u32]) {
-        self.runner.run_mut().clear_state_snaps(slot, keep)
-    }
+    fwd_run!(mut stash_host_kv(pool: Option<SavedKv>) -> ());
+    fwd_run!(mut move_kv_pages(kind: Move, pairs: &[(u32, u32)]) -> Result<bool, Error>);
+    fwd_run!(mut copy_state(slot: u32, snap: u32, save: bool) -> Result<bool, Error>);
+    fwd_run!(mut restore_state(dst_slot: u32, src_slot: u32, snap: u32) -> Result<bool, Error>);
+    fwd_run!(mut clear_state_snaps(slot: u32, keep: &[u32]) -> ());
 
     /// Runs these steps. Sums wait for every rank.
     fn submit(&mut self, steps: Range<usize>) -> Result<(), Error> {
@@ -891,18 +918,10 @@ impl<T: Transport> Run for Rank<T> {
         self.runner.run_mut().launching(how)
     }
 
-    fn knobs(&mut self, knobs: &tessera_lower::Knobs, chip: &str) {
-        self.runner.run_mut().knobs(knobs, chip)
-    }
-    fn persist(&mut self, grid: Box<dyn crate::Grid>) -> Result<(), Error> {
-        self.runner.run_mut().persist(grid)
-    }
-    fn profiling(&mut self, on: bool) {
-        self.runner.run_mut().profiling(on)
-    }
-    fn take_profile(&mut self) -> Option<crate::Profile> {
-        self.runner.run_mut().take_profile()
-    }
+    fwd_run!(mut knobs(knobs: &tessera_lower::Knobs, chip: &str) -> ());
+    fwd_run!(mut persist(grid: Box<dyn crate::Grid>) -> Result<(), Error>);
+    fwd_run!(mut profiling(on: bool) -> ());
+    fwd_run!(mut take_profile() -> Option<crate::Profile>);
     fn repeat(&mut self, step: usize, times: usize) -> Result<f64, Error> {
         if self.runner.run().plan().steps[step].kernel.crosses() {
             let start = Instant::now();
@@ -913,18 +932,6 @@ impl<T: Transport> Run for Rank<T> {
         }
         self.runner.run_mut().repeat(step, times)
     }
-    fn refresh(&mut self) -> Result<Vec<crate::Reload>, Error> {
-        self.runner.run_mut().refresh()
-    }
-    fn dump(&self) -> Result<Vec<std::path::PathBuf>, Error> {
-        self.runner.run().dump()
-    }
-    fn marks(&mut self, step: usize) -> Result<Option<crate::Marks>, Error> {
-        self.runner.run_mut().marks(step)
-    }
-    fn step_attrs(&self, step: usize) -> Option<tessera_gpukit::device::KernelAttrs> {
-        self.runner.run().step_attrs(step)
-    }
     fn clocked(&mut self, steps: Range<usize>) -> Result<Option<f64>, Error> {
         let has_cross = steps
             .clone()
@@ -934,18 +941,14 @@ impl<T: Transport> Run for Rank<T> {
         }
         self.submit(steps).map(|_| None)
     }
-    fn device(&self) -> String {
-        self.runner.run().device()
-    }
-    fn compiled(&self) -> (usize, usize) {
-        self.runner.run().compiled()
-    }
-    fn platform(&self) -> Platform {
-        self.runner.run().platform()
-    }
-    fn precision(&self) -> Precision {
-        self.runner.run().precision()
-    }
+    fwd_run!(mut refresh() -> Result<Vec<crate::Reload>, Error>);
+    fwd_run!(ref dump() -> Result<Vec<std::path::PathBuf>, Error>);
+    fwd_run!(mut marks(step: usize) -> Result<Option<crate::Marks>, Error>);
+    fwd_run!(ref step_attrs(step: usize) -> Option<tessera_gpukit::device::KernelAttrs>);
+    fwd_run!(ref device() -> String);
+    fwd_run!(ref compiled() -> (usize, usize));
+    fwd_run!(ref platform() -> Platform);
+    fwd_run!(ref precision() -> Precision);
 }
 
 macro_rules! fwd_sum {
@@ -985,6 +988,7 @@ impl Sum for SharedSum {
     fwd_sum!(ref shares_bus() -> bool);
     fwd_sum!(pdl gather(f: u64, t: u64, p: usize, n: usize, r: usize) -> Result<bool, Error>);
     fwd_sum!(pdl gather_bf16(f: u64, t: u64, p: usize, n: usize, r: usize) -> Result<bool, Error>);
+    fwd_sum!(pdl gather_parts(op: GatherOp<'_>) -> Result<bool, Error>);
     fwd_sum!(pdl reduce_scatter(op: SliceOp) -> Result<bool, Error>);
     fwd_sum!(pdl gather_rows(op: SliceOp) -> Result<bool, Error>);
     fwd_sum!(ref capturable() -> bool);
