@@ -39,6 +39,7 @@ fn grid_reaches_rules() {
         "group_index",
         "kv_norm_scatter",
         "listed_split",
+        "permute_join",
         "qsa",
         "resid_gate",
         "rms_gather_mix",
