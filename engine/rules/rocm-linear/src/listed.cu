@@ -80,17 +80,15 @@ TESSERA_FN void listed_stage(
         u32 kr = idx / VECS;
         u32 kc = (idx % VECS) * 4u;
         u32 row_id = w_rows[kr];
-        float4 f = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        uint2 p = make_uint2(0u, 0u);
         if (row_id != SUNK_NONE) {
             u64 off = (u64(row_id) * kv_heads + hkv) * u64(D) + dc_off + kc;
-            f = flash_load4<KV_FMT>(buf, off);
+            p = flash_load4_f16<KV_FMT>(buf, off);
         }
-        u32 p01 = (KV_FMT == 2u) ? flash_pack_f16_fp8(f.x, f.y) : flash_pack_f16(f.x, f.y);
-        u32 p23 = (KV_FMT == 2u) ? flash_pack_f16_fp8(f.z, f.w) : flash_pack_f16(f.z, f.w);
         if constexpr (IS_V) {
-            flash_store_vt<DC, 16u>(s_vt, kr, kc, p01, p23);
+            flash_store_vt<DC, 16u>(s_vt, kr, kc, p.x, p.y);
         } else {
-            *reinterpret_cast<uint2*>(&s_k[kr][sunk_swiz_d<DC>(kr, kc)]) = make_uint2(p01, p23);
+            *reinterpret_cast<uint2*>(&s_k[kr][sunk_swiz_d<DC>(kr, kc)]) = p;
         }
     }
 }
@@ -288,19 +286,15 @@ TESSERA_FN void listed_grp_stage(
     for (u32 idx = stid; idx < TOT; idx += SUNK_THREADS) {
         u32 kr = idx / VECS;
         u32 kc = (idx % VECS) * 4u;
-        float4 kf = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        float4 vf = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        uint2 kp = make_uint2(0u, 0u);
+        uint2 vp = make_uint2(0u, 0u);
         if (kr < n_tile) {
             u64 off = (u64(act_rows[kr]) * kv_heads + hkv) * u64(D) + kc;
-            kf = flash_load4<KV_FMT>(k_buf, off);
-            vf = flash_load4<KV_FMT>(v_buf, off);
+            kp = flash_load4_f16<KV_FMT>(k_buf, off);
+            vp = flash_load4_f16<KV_FMT>(v_buf, off);
         }
-        u32 k01 = (KV_FMT == 2u) ? flash_pack_f16_fp8(kf.x, kf.y) : flash_pack_f16(kf.x, kf.y);
-        u32 k23 = (KV_FMT == 2u) ? flash_pack_f16_fp8(kf.z, kf.w) : flash_pack_f16(kf.z, kf.w);
-        *reinterpret_cast<uint2*>(&s_k[kr][sunk_swiz_d<D>(kr, kc)]) = make_uint2(k01, k23);
-        u32 v01 = (KV_FMT == 2u) ? flash_pack_f16_fp8(vf.x, vf.y) : flash_pack_f16(vf.x, vf.y);
-        u32 v23 = (KV_FMT == 2u) ? flash_pack_f16_fp8(vf.z, vf.w) : flash_pack_f16(vf.z, vf.w);
-        flash_store_vt<D, GRP_BK>(s_vt, kr, kc, v01, v23);
+        *reinterpret_cast<uint2*>(&s_k[kr][sunk_swiz_d<D>(kr, kc)]) = kp;
+        flash_store_vt<D, GRP_BK>(s_vt, kr, kc, vp.x, vp.y);
     }
 }
 

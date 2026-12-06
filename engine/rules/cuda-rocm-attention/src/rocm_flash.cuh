@@ -43,10 +43,20 @@ TESSERA_FN u32 flash_pack_f16(float a, float b) {
     return __builtin_bit_cast(u32, h);
 }
 
-TESSERA_FN u32 flash_pack_f16_fp8(float a, float b) {
-    // FP8 E4M3 max magnitude is 448.0, always within FP16 range.
-    auto h = __builtin_amdgcn_cvt_pkrtz(a, b);
-    return __builtin_bit_cast(u32, h);
+// Expands two finite OCP E4M3 bytes directly to packed FP16x2.
+TESSERA_FN u32 flash_e4m3x2_to_f16x2(u32 p, bool hi) {
+#if defined(__GFX12__)
+    typedef float v2f __attribute__((ext_vector_type(2)));
+    v2f v = __builtin_amdgcn_cvt_pk_f32_fp8(p, hi);
+    return __builtin_bit_cast(u32, __builtin_amdgcn_cvt_pkrtz(v[0], v[1]));
+#else
+    u32 sel = hi ? 0x04030402u : 0x04010400u;
+    u32 u = __builtin_amdgcn_perm(0u, p, sel);
+    u32 h = ((u << 8u) & 0x80008000u) | ((u << 7u) & 0x3FFF3FFFu);
+    flash_f16x2 v = __builtin_bit_cast(flash_f16x2, h) *
+                    (flash_f16x2){static_cast<_Float16>(256.0f), static_cast<_Float16>(256.0f)};
+    return __builtin_bit_cast(u32, v);
+#endif
 }
 
 template <u32 BK>
@@ -107,13 +117,22 @@ TESSERA_FN void flash_store_vt(_Float16 (&s_vt)[D][BK], u32 kr, u32 kc, u32 p01,
 }
 
 template <u32 KV_FMT>
+TESSERA_FN uint2 flash_load4_f16(const u8* buf, u64 off) {
+    if constexpr (KV_FMT == 2u) {
+        u32 raw = *reinterpret_cast<const u32*>(buf + off);
+        return make_uint2(flash_e4m3x2_to_f16x2(raw, false), flash_e4m3x2_to_f16x2(raw, true));
+    }
+    float4 f = flash_load4<KV_FMT>(buf, off);
+    return make_uint2(flash_pack_f16(f.x, f.y), flash_pack_f16(f.z, f.w));
+}
+
+template <u32 KV_FMT>
 TESSERA_FN uint4 flash_load8_f16(const u8* buf, u64 off) {
     if constexpr (KV_FMT == 2u) {
         uint2 raw = *reinterpret_cast<const uint2*>(buf + off);
-        float4 f0 = prim::from_e4m3x4(raw.x);
-        float4 f1 = prim::from_e4m3x4(raw.y);
-        return make_uint4(flash_pack_f16_fp8(f0.x, f0.y), flash_pack_f16_fp8(f0.z, f0.w),
-                          flash_pack_f16_fp8(f1.x, f1.y), flash_pack_f16_fp8(f1.z, f1.w));
+        return make_uint4(
+            flash_e4m3x2_to_f16x2(raw.x, false), flash_e4m3x2_to_f16x2(raw.x, true),
+            flash_e4m3x2_to_f16x2(raw.y, false), flash_e4m3x2_to_f16x2(raw.y, true));
     } else {
         uint4 w = *reinterpret_cast<const uint4*>(buf + (off << 1u));
         return make_uint4(
@@ -160,17 +179,15 @@ TESSERA_FN void flash_stage(_Float16 (&s_k)[BK][D + 8u], _Float16 (&s_vt)[D][BK]
     for (u32 idx = tid; idx < TOT; idx += THREADS) {
         u32 kr = idx / VECS;
         u32 kc = (idx % VECS) * 4u;
-        float4 f = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        uint2 p = make_uint2(0u, 0u);
         if (kr < kt) {
             u64 off = (u64(kept.row(slot, k0 + kr)) * kv_heads + hkv) * u64(D) + kc;
-            f = flash_load4<KV_FMT>(buf, off);
+            p = flash_load4_f16<KV_FMT>(buf, off);
         }
-        u32 p01 = (KV_FMT == 2u) ? flash_pack_f16_fp8(f.x, f.y) : flash_pack_f16(f.x, f.y);
-        u32 p23 = (KV_FMT == 2u) ? flash_pack_f16_fp8(f.z, f.w) : flash_pack_f16(f.z, f.w);
         if constexpr (IS_V) {
-            flash_store_vt<D, BK>(s_vt, kr, kc, p01, p23);
+            flash_store_vt<D, BK>(s_vt, kr, kc, p.x, p.y);
         } else {
-            *reinterpret_cast<uint2*>(&s_k[kr][kc]) = make_uint2(p01, p23);
+            *reinterpret_cast<uint2*>(&s_k[kr][kc]) = p;
         }
     }
 }

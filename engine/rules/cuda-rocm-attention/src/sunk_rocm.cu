@@ -96,28 +96,26 @@ TESSERA_FN void sunk_stage(
         return;
     }
 #endif
+    u32 stid = tid;
+    asm volatile("" : "+v"(stid));
     constexpr u32 VECS = D / 4u;
     constexpr u32 TOT = BK * VECS;
     #pragma nounroll
-    for (u32 idx = tid; idx < TOT; idx += SUNK_THREADS) {
+    for (u32 idx = stid; idx < TOT; idx += SUNK_THREADS) {
         u32 kr = idx / VECS;
         u32 kc = (idx % VECS) * 4u;
-        float4 kf = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        float4 vf = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        uint2 kp = make_uint2(0u, 0u);
+        uint2 vp = make_uint2(0u, 0u);
         if (kr < kt) {
             u64 off = (u64(kept.row(slot, k0 + kr)) * kv_heads + hkv) * u64(D) + kc;
-            if constexpr (DO_K) kf = flash_load4<KV_FMT>(k_buf, off);
-            if constexpr (DO_V) vf = flash_load4<KV_FMT>(v_buf, off);
+            if constexpr (DO_K) kp = flash_load4_f16<KV_FMT>(k_buf, off);
+            if constexpr (DO_V) vp = flash_load4_f16<KV_FMT>(v_buf, off);
         }
         if constexpr (DO_K) {
-            u32 k01 = (KV_FMT == 2u) ? flash_pack_f16_fp8(kf.x, kf.y) : flash_pack_f16(kf.x, kf.y);
-            u32 k23 = (KV_FMT == 2u) ? flash_pack_f16_fp8(kf.z, kf.w) : flash_pack_f16(kf.z, kf.w);
-            *reinterpret_cast<uint2*>(&s_k[kr][sunk_swiz_d<D>(kr, kc)]) = make_uint2(k01, k23);
+            *reinterpret_cast<uint2*>(&s_k[kr][sunk_swiz_d<D>(kr, kc)]) = kp;
         }
         if constexpr (DO_V) {
-            u32 v01 = (KV_FMT == 2u) ? flash_pack_f16_fp8(vf.x, vf.y) : flash_pack_f16(vf.x, vf.y);
-            u32 v23 = (KV_FMT == 2u) ? flash_pack_f16_fp8(vf.z, vf.w) : flash_pack_f16(vf.z, vf.w);
-            flash_store_vt<D, BK>(s_vt, kr, kc, v01, v23);
+            flash_store_vt<D, BK>(s_vt, kr, kc, vp.x, vp.y);
         }
     }
 }
@@ -376,25 +374,36 @@ TESSERA_FN void sunk_rocm_body(
             bool block_rel = HAS_REL && (rel_win > 0u) && (!contig || d_base < int(rel_win));
             bool warp_on = (w_lo < w_hi) && (k0 + BK > w_lo) && (k0 < w_hi);
 
-            if (!HAS_REL || (!use_toep && !block_rel)) {
-                // Fast 2-barrier path: stage K and V together.
+            if constexpr (!HAS_REL) {
                 sunk_stage<D, BK, KV_FMT, true, true>(
                     sm.stage.kv.s_k, sm.stage.kv.s_vt, k_buf, v_buf, kept, slot, hkv, kv_heads, k0,
                     kv_end, tid);
                 flash_sync();
-            } else if constexpr (HAS_REL) {
-                sunk_stage<D, BK, KV_FMT, true, false>(
-                    sm.stage.rel.lo.s_k, sm.stage.kv.s_vt, k_buf, v_buf, kept, slot, hkv, kv_heads,
-                    k0, kv_end, tid);
-                sunk_stage_kr<BK>(sm.stage.rel.kr, rel_b, use_toep, d_base, rel_win, rel_mode, tid);
-                flash_sync();
-            }
-
-            f32x8 sc[NT_K];
-            sunk_qk<D, NT_K, SUNK_BQ, BK>(sm.s_q, sm.stage.kv.s_k, q_local, lane, warp_on, sc);
-
-            if (HAS_REL && (use_toep || block_rel)) {
-                if constexpr (HAS_REL) {
+                if (warp_on) {
+                    f32x8 sc[NT_K];
+                    sunk_qk<D, NT_K, SUNK_BQ, BK>(sm.s_q, sm.stage.kv.s_k, q_local, lane, true, sc);
+                    bool all_in = (k0 >= w_max_f) && (k0 + BK <= w_min_t);
+                    if (!all_in || !my_active) flash_mask<NT_K>(sc, row, k0, kv_end, half);
+                    rocm_flash_pv<NT_K, DT, FlashSoft>(
+                        sc, o_acc, m_max, l_sum, sel0, sel1, sm.stage.kv.s_vt, lane);
+                }
+            } else {
+                if (!use_toep && !block_rel) {
+                    sunk_stage<D, BK, KV_FMT, true, true>(
+                        sm.stage.kv.s_k, sm.stage.kv.s_vt, k_buf, v_buf, kept, slot, hkv, kv_heads,
+                        k0, kv_end, tid);
+                    flash_sync();
+                } else {
+                    sunk_stage<D, BK, KV_FMT, true, false>(
+                        sm.stage.rel.lo.s_k, sm.stage.kv.s_vt, k_buf, v_buf, kept, slot, hkv,
+                        kv_heads, k0, kv_end, tid);
+                    sunk_stage_kr<BK>(
+                        sm.stage.rel.kr, rel_b, use_toep, d_base, rel_win, rel_mode, tid);
+                    flash_sync();
+                }
+                f32x8 sc[NT_K];
+                sunk_qk<D, NT_K, SUNK_BQ, BK>(sm.s_q, sm.stage.kv.s_k, q_local, lane, warp_on, sc);
+                if (use_toep || block_rel) {
                     flash_sync();
                     if (warp_on) {
                         bool all_in = (k0 >= w_max_f) && (k0 + BK <= w_min_t);
@@ -413,15 +422,14 @@ TESSERA_FN void sunk_rocm_body(
                         sm.stage.kv.s_k, sm.stage.kv.s_vt, k_buf, v_buf, kept, slot, hkv, kv_heads,
                         k0, kv_end, tid);
                     flash_sync();
+                } else if (warp_on) {
+                    bool all_in = (k0 >= w_max_f) && (k0 + BK <= w_min_t);
+                    if (!all_in || !my_active) flash_mask<NT_K>(sc, row, k0, kv_end, half);
                 }
-            } else if (warp_on) {
-                bool all_in = (k0 >= w_max_f) && (k0 + BK <= w_min_t);
-                if (!all_in || !my_active) flash_mask<NT_K>(sc, row, k0, kv_end, half);
-            }
-
-            if (warp_on) {
-                rocm_flash_pv<NT_K, DT, FlashSoft>(
-                    sc, o_acc, m_max, l_sum, sel0, sel1, sm.stage.kv.s_vt, lane);
+                if (warp_on) {
+                    rocm_flash_pv<NT_K, DT, FlashSoft>(
+                        sc, o_acc, m_max, l_sum, sel0, sel1, sm.stage.kv.s_vt, lane);
+                }
             }
             if (k0 + BK < kv_end) flash_sync();
         }
