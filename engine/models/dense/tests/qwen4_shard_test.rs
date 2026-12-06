@@ -411,6 +411,26 @@ fn bf16_store_forms() {
         .unwrap()
         .to_vec();
     assert!(want.iter().all(|&id| id == 777 || id == 779));
+    // Verify shortlist Markov lowers to walk and conf on sm_121.
+    let sm121 = Device::default()
+        .on(tessera_gpukit::platform::Platform::preset("cuda", "sm_121").unwrap())
+        .pinned(pins.clone())
+        .with_compute(tessera_lower::Compute::Bf16);
+    let mut cu_cache = Cache::default();
+    let check_cu = |g: &tessera_graph::Graph,
+                    dims: &[(tessera_graph::DimName, u64)],
+                    dev: &Device,
+                    cc: &mut Cache| {
+        let w = Wants::roles(g, 0, &[Role::Tokens, Role::Taps]);
+        let (p, _) = cc.wanting(g, 0, w, dims, &[], dev).unwrap();
+        let ns: Vec<_> = p.steps.iter().map(|s| s.kernel.name()).collect();
+        assert!(
+            ns.contains(&"cuda_dspark_shortlist_walk")
+                && ns.contains(&"cuda_dspark_shortlist_conf")
+                && !ns.contains(&"cuda_dspark_step_peaks")
+        );
+    };
+    check_cu(&mk_g, &mk_dims, &sm121, &mut cu_cache);
     let wants = Wants::role(&mk_g, 0, Role::Tokens);
     for settings in runs() {
         let dev = Device::guess(&settings).pinned(pins.clone());

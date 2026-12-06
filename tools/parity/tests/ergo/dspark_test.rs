@@ -142,4 +142,8 @@ fn dspark_tp6_kimi() {
     let mut c = dspark_cfg(&spec(192, 96), (12, 6, 8, 192), 24);
     (c.block_size, c.mask_token, c.sliding_window) = (7, 191, Some(4));
     dspark_tp_parity("kimi", &c, 6, 109);
+    let g = dflash::markov::branch_graph(16, 4, 8, 2, true, 1.0, None);
+    let cs: Vec<u32> = (0..8).collect();
+    let s = dflash::markov::score_branch(&cs, &[1.0; 8], &[0.1; 32], &[0.1; 4], 16, 1.0, None);
+    assert!(g.nodes.len() > 2 && dflash::markov::top_children(&cs, &s, 16, 2).len() == 2);
 }

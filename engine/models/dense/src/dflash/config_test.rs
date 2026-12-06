@@ -1,5 +1,5 @@
 use super::{Config, MarkovConfig, TargetSpec, stepper, stepper_host_embed};
-use tessera_graph::{Parts, Placement};
+use tessera_graph::{Op, Parts, Placement, Role, Stage};
 use tessera_models_core::dflash_shard;
 use tessera_models_core::keys::{Keys, Offered};
 use tessera_trace::{Norm, PathSeg};
@@ -130,6 +130,8 @@ fn speculators_dspark() {
         assert!(parse(&bad, &kimi).is_err(), "{bad}");
     }
 
+    assert_eq!(cfg.active_shortlist(), Some(256));
+
     for g in [stepper::<Norm>(&cfg), stepper_host_embed::<Norm>(&cfg)] {
         let sharded =
             dflash_shard::shard(&g, &Parts::even(6), &|_, _, _, c| c.is_multiple_of(32)).unwrap();
@@ -156,5 +158,38 @@ fn speculators_dspark() {
                 .unwrap();
             assert_ne!(w.ty.placement, Placement::Replicated, "{dot}");
         }
+        // Greedy decode keeps one top-k gather and one reduce.
+        let head_w = sh
+            .weights
+            .iter()
+            .position(|w| PathSeg::dotted(&w.path) == "head")
+            .unwrap() as u32;
+        let head_mm = sh
+            .nodes
+            .iter()
+            .position(|n| n.op == Op::Matmul && sh.node(n.args[1]).op == Op::Weight(head_w))
+            .unwrap();
+        let mut live = vec![false; sh.nodes.len()];
+        for o in &sh.entries[0].outputs {
+            if matches!(o.role, Role::Tokens | Role::Taps) {
+                live[o.node.0 as usize] = true;
+            }
+        }
+        for i in (0..sh.nodes.len()).rev() {
+            if live[i] {
+                for a in &sh.nodes[i].args {
+                    live[a.0 as usize] = true;
+                }
+            }
+        }
+        let after = |st: Stage| {
+            sh.nodes
+                .iter()
+                .enumerate()
+                .skip(head_mm + 1)
+                .filter(|&(i, n)| live[i] && matches!(&n.op, Op::Row(r) if r.0.contains(&st)))
+                .count()
+        };
+        assert_eq!((after(Stage::AllGather), after(Stage::AllReduce)), (1, 1));
     }
 }

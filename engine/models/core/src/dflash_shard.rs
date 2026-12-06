@@ -179,10 +179,12 @@ fn shard_topk_from(out: &mut Graph, parts: &Parts, shares: &Shares, start: usize
             (u.op == Op::Select(Select::Take) && u.args == [gather_id, cands_id])
                 .then_some(NodeId(j as u32))
         });
-        found = Some((local_id, gather_id, cands_id, unary_id, n_expr, k_val));
+        found = Some((
+            local_id, gather_id, cands_id, unary_id, n_expr, k_val, vocab,
+        ));
         break;
     }
-    let (local_id, gather_id, cands_id, unary_id, n_expr, k_val) = found?;
+    let (local_id, gather_id, cands_id, unary_id, n_expr, k_val, vocab) = found?;
     let mut tried = out.clone();
     let pos = cands_id.0 as usize;
     let mut built: Vec<Node> = Vec::with_capacity(16);
@@ -201,8 +203,24 @@ fn shard_topk_from(out: &mut Graph, parts: &Parts, shares: &Shares, start: usize
     let pair_in = Shape(vec![n_expr.clone(), rk.clone(), DimExpr::Const(1)]);
     let flat = Shape(vec![n_expr, rk.clone()]);
     let local_idx = push(Op::Select(Select::TopK { k: rk }), vec![local_id], false);
-    let local_val = push(Op::Select(Select::Take), vec![local_id, local_idx], false);
+    let raw_val = push(Op::Select(Select::Take), vec![local_id, local_idx], false);
     let local_idx_f = push(Op::Cast(DType::F32), vec![local_idx], false);
+    let pad = push(
+        Op::Row(GraphRow(vec![
+            Stage::Shift(-((vocab - 1) as f32)),
+            Stage::Max(0.0),
+            Stage::Min(1.0),
+            Stage::Scale(-1e30),
+            Stage::Scale(1e10),
+        ])),
+        vec![local_idx_f],
+        false,
+    );
+    let local_val = push(
+        Op::Row(GraphRow(vec![Stage::Add])),
+        vec![raw_val, pad],
+        false,
+    );
     let val_3 = push(
         Op::View(View::Reshape(pair_in.clone())),
         vec![local_val],
@@ -243,7 +261,28 @@ fn shard_topk_from(out: &mut Graph, parts: &Parts, shares: &Shares, start: usize
         vec![all_val],
         false,
     );
-    let global_idx_f = push(Op::Select(Select::Take), vec![all_idx_f, pick], false);
+    let bits = (vocab as f32).to_bits();
+    let pad_id = f32::from_bits(if bits & 0xffff == 0 {
+        bits
+    } else {
+        (bits & !0xffff) + 0x1_0000
+    });
+    let first_idx = push(
+        Op::View(View::Slice {
+            axis: 1,
+            start: 0u64.into(),
+            len: 1u64.into(),
+        }),
+        vec![all_idx_f],
+        false,
+    );
+    let pad_col = push(
+        Op::Row(GraphRow(vec![Stage::Scale(0.0), Stage::Shift(pad_id)])),
+        vec![first_idx],
+        false,
+    );
+    let idx_ext = push(Op::View(View::Concat), vec![all_idx_f, pad_col], false);
+    let global_idx_f = push(Op::Select(Select::Take), vec![idx_ext, pick], false);
     let global_cands = push(Op::Cast(DType::U32), vec![global_idx_f], false);
     let new_unary = unary_id.map(|_| push(Op::Select(Select::Take), vec![all_val, pick], false));
     let shift = built.len() as u32;
@@ -332,6 +371,59 @@ fn insert_stage_topk(g: &mut Graph, at: NodeId, stage: Stage) {
     }
 }
 
+/// Shards shortlist Markov head with batched gather and reduce.
+fn split_shortlist_markov(tried: &mut Graph, w2_gathers: &[NodeId]) -> bool {
+    let mut from_gather = vec![false; tried.nodes.len()];
+    for &g in w2_gathers {
+        from_gather[g.0 as usize] = true;
+    }
+    for i in 0..tried.nodes.len() {
+        if !from_gather[i]
+            && tried.nodes[i]
+                .args
+                .iter()
+                .any(|a| from_gather[a.0 as usize])
+        {
+            from_gather[i] = true;
+        }
+    }
+    let logits_out = tried
+        .entries
+        .iter()
+        .flat_map(|e| &e.outputs)
+        .find(|o| o.role == tessera_graph::Role::Logits)
+        .map(|o| o.node);
+    let mut actions: Vec<(NodeId, u8)> = Vec::new();
+    for &g in w2_gathers {
+        actions.push((g, 0));
+    }
+    for n in &tried.nodes {
+        if let Op::Select(Select::TopK { .. }) = n.op
+            && let Some(&src) = n.args.first()
+            && !from_gather[src.0 as usize]
+            && Some(src) != logits_out
+        {
+            actions.push((src, 1));
+        }
+    }
+    if let Some(lo) = logits_out {
+        actions.push((lo, 2));
+    }
+    if actions.len() <= w2_gathers.len() {
+        return false;
+    }
+    actions.sort_unstable_by_key(|&(id, _)| std::cmp::Reverse(id.0));
+    actions.dedup_by_key(|a| a.0);
+    for (id, kind) in actions {
+        match kind {
+            0 => insert_stage(tried, id, Stage::AllReduce),
+            1 => insert_stage_topk(tried, id, Stage::AllGather),
+            _ => insert_stage(tried, id, Stage::AllGather),
+        }
+    }
+    true
+}
+
 /// Splits vocab-sharded `head` + `markov_head.markov_w2` together for DSpark.
 fn split_markov_head(tried: &mut Graph, head_w: NodeId) -> bool {
     let Some(w2_idx) = tried.weights.iter().position(|wt| {
@@ -350,6 +442,19 @@ fn split_markov_head(tried: &mut Graph, head_w: NodeId) -> bool {
         return false;
     }
     w2_ty.placement = Placement::split(0);
+    let w2_u32 = w2_idx as u32;
+    let w2_gathers: Vec<NodeId> = tried
+        .nodes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, n)| {
+            (n.op == Op::Select(Select::Gather) && tried.node(n.args[0]).op == Op::Weight(w2_u32))
+                .then_some(NodeId(i as u32))
+        })
+        .collect();
+    if !w2_gathers.is_empty() {
+        return split_shortlist_markov(tried, &w2_gathers);
+    }
     let mut ats: Vec<NodeId> = tried
         .nodes
         .iter()

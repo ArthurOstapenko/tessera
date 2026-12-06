@@ -5,12 +5,16 @@ mod config;
 mod config_test;
 #[cfg(test)]
 mod dflash_test;
+pub mod markov;
+#[cfg(test)]
+mod markov_test;
 
 pub use config::{
     BridgeConfig, Config, ConvConfig, DraftQuant, MarkovConfig, MixAsk, SelectorConfig, TargetSpec,
     TieredHeadConfig, default_layers,
 };
 use config::{KFLY_TAP_FFN, VALID_VOCAB};
+use markov::MarkovWeights;
 
 use crate::decoder::{HeadNorm, Layer, Mlp};
 use tessera_models_core::shared::Swiglu;
@@ -192,7 +196,7 @@ fn f32_wt(m: &Model, path: &[PathSeg], dims: impl Into<Vec<DimExpr>>) -> Tensor 
     m.weight(path, TensorType::new(dims.into(), DType::F32))
 }
 
-fn pair_wt(m: &Model, group: &str, leaf: &str, dims: impl Into<Vec<DimExpr>>) -> Tensor {
+pub(super) fn pair_wt(m: &Model, group: &str, leaf: &str, dims: impl Into<Vec<DimExpr>>) -> Tensor {
     let p = [PathSeg::Field(group.into()), PathSeg::Field(leaf.into())];
     f32_wt(m, &p, dims)
 }
@@ -604,123 +608,6 @@ impl BridgeWeights {
             .reshape(vec![pn, k.into(), h.into()]);
         let scores = refined.matmul_rows(&head_rows);
         (cands_flat, scores)
-    }
-}
-
-/// Weights for the DSpark sequential Markov and confidence heads.
-struct MarkovWeights {
-    w1: Tensor,
-    w2: Linear,
-    conf: Option<(Linear, Vector)>,
-}
-
-impl MarkovWeights {
-    fn declare(m: &Model, mk: MarkovConfig, vocab: DimName, hidden: u64) -> Self {
-        let w1 = pair_wt(
-            m,
-            "markov_head",
-            "markov_w1",
-            [Vocab.into(), mk.rank.into()],
-        );
-        let w2 = Linear::of(pair_wt(
-            m,
-            "markov_head",
-            "markov_w2",
-            [vocab.into(), mk.rank.into()],
-        ));
-        let conf = mk.confidence.map(|with_markov| {
-            let in_dim = if with_markov {
-                hidden + mk.rank
-            } else {
-                hidden
-            };
-            let proj = Linear::of(pair_wt(
-                m,
-                "confidence_head",
-                "proj",
-                [1u64.into(), in_dim.into()],
-            ));
-            let bias = Vector::of(pair_wt(m, "confidence_head", "bias", [1u64.into()]));
-            (proj, bias)
-        });
-        Self { w1, w2, conf }
-    }
-
-    fn walk(
-        &self,
-        c: &Config,
-        mk: MarkovConfig,
-        vocab: DimName,
-        draft: &Tensor,
-        logits: &Tensor,
-        block_tokens: &Tensor,
-    ) -> (Tensor, Option<Tensor>, Tensor) {
-        let n = c.draft_len();
-        let base3 = logits.reshape(vec![Picks.into(), n.into(), vocab.into()]);
-        let anchor_emb = self
-            .w1
-            .gather(block_tokens)
-            .reshape(vec![Picks.into(), c.block_size.into(), mk.rank.into()])
-            .slice(1, 0u64, 1u64)
-            .reshape(vec![Picks.into(), mk.rank.into()]);
-        let mut prev: Option<Tensor> = None;
-        let mut toks = Vec::with_capacity(n as usize);
-        let mut embs = Vec::with_capacity(n as usize);
-        let mut out_logits = Vec::with_capacity(n as usize);
-        for step in 0..n {
-            let base = base3
-                .slice(1, step, 1u64)
-                .reshape(vec![Picks.into(), vocab.into()]);
-            let emb = match &prev {
-                None => anchor_emb.clone(),
-                Some(tok) => self
-                    .w1
-                    .gather(tok)
-                    .reshape(vec![Picks.into(), mk.rank.into()]),
-            };
-            let bias = emb.matmul(&self.w2);
-            let mut cur = base.add(&bias);
-            if c.output_multiplier != 1.0 {
-                cur = cur.scale(c.output_multiplier);
-            }
-            if let Some(cap) = c.logit_softcap {
-                cur = cur.scale(1.0 / cap).act(Act::Tanh).scale(cap);
-            }
-            let tok = cur.top_k(1u64);
-            toks.push(tok.cast(DType::F32));
-            prev = Some(tok);
-            embs.push(emb.reshape(vec![Picks.into(), 1u64.into(), mk.rank.into()]));
-            out_logits.push(cur.reshape(vec![Picks.into(), 1u64.into(), vocab.into()]));
-        }
-        let ids = toks
-            .into_iter()
-            .reduce(|a, b| a.concat(&b))
-            .expect("at least one draft step")
-            .reshape(vec![Picks * n])
-            .cast(DType::U32);
-        let corrected = out_logits
-            .into_iter()
-            .reduce(|a, b| join(&a, &b))
-            .expect("at least one draft step")
-            .reshape(vec![Picks * n, vocab.into()]);
-        let conf = self.conf.as_ref().map(|(proj, bias)| {
-            let with_markov = mk.confidence.unwrap_or(false);
-            let feat = if with_markov {
-                let stacked = embs
-                    .into_iter()
-                    .reduce(|a, b| join(&a, &b))
-                    .expect("at least one draft step")
-                    .reshape(vec![Picks * n, mk.rank.into()]);
-                draft.concat(&stacked)
-            } else {
-                draft.clone()
-            };
-            feat.matmul(proj)
-                .add_vector(bias)
-                .act(Act::Sigmoid)
-                .reshape(vec![Picks * n])
-        });
-        (ids, conf, corrected)
     }
 }
 

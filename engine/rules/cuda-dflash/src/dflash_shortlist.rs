@@ -1,0 +1,307 @@
+//! Fused CUDA DSpark Top-K shortlist Markov and branch scorer rules.
+
+use crate::kit::{form_bf16, plan_target};
+use crate::shortlist_match::{match_branch, match_conf, match_walk};
+use tessera_device::{Backend, cuda_rule, needs};
+use tessera_graph::Order;
+use tessera_lower::form::Load as Stored;
+use tessera_lower::{
+    Arg, Draft, GUESS, Kernel, Launch, Load, Needs, Ops, Shape, Source, Step, T, Tree, load_key,
+};
+
+pub const SHORTLIST_RULE: &str = "cuda_dspark_shortlist";
+const SRC: &str = include_str!("dflash_shortlist.cu");
+
+pub(crate) const DS_THREADS: usize = 512;
+const DS_WARPS: usize = DS_THREADS / 32;
+const DS_SMEM_RANK: usize = 1024;
+
+pub const SHORTLIST_ENTRIES: [&str; 3] = [
+    "cuda_dspark_shortlist_walk",
+    "cuda_dspark_shortlist_conf",
+    "cuda_dspark_branch_score",
+];
+
+tessera_device::device_module!(
+    shortlist_source,
+    shortlist_source_with = Cuda("dflash_shortlist.kernel", SRC, &[])
+);
+
+tessera_lower::knob_table! {
+    kernel "dspark_shortlist" as ShortlistTune;
+    enabled = 1, knob 0..=1;
+    walk_min_blocks, knob 1..=1, unset;
+    conf_min_blocks, knob 1..=2, unset;
+    branch_min_blocks, knob 1..=2, unset;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Kind {
+    Walk,
+    Conf,
+    Branch,
+}
+
+impl Kind {
+    fn entry(self) -> &'static str {
+        SHORTLIST_ENTRIES[self as usize]
+    }
+
+    fn blk_macro(self) -> &'static str {
+        match self {
+            Self::Walk => "DS_WALK_BLK",
+            Self::Conf => "DS_CONF_BLK",
+            Self::Branch => "DS_BRANCH_BLK",
+        }
+    }
+
+    fn smem_bytes(self) -> usize {
+        match self {
+            Self::Walk => DS_SMEM_RANK * 4 + DS_WARPS * 8 + 4,
+            Self::Conf => DS_WARPS * 4,
+            Self::Branch => DS_SMEM_RANK * 4,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    name = self.kind.entry(),
+    sizes = [self.dims[0], self.dims[1], self.dims[2], self.dims[3]],
+    work = self.work_elems(),
+    guess = GUESS * 0.05,
+    order = Order::PerConfig,
+    accepts = ds_accepts,
+    emits = ds_emits,
+    needs = ds_needs(self),
+    source = ds_source(self),
+    launches = ds_launches,
+    load = ds_load,
+    load_key = load_key((
+        self.kind,
+        self.dims,
+        self.strides,
+        self.flags,
+        self.mult_bits,
+        self.cap_bits,
+        self.min_blocks,
+    )),
+)]
+pub(crate) struct DSparkShortlist {
+    pub kind: Kind,
+    pub dims: [usize; 6],
+    pub strides: [usize; 2],
+    pub flags: u16,
+    pub mult_bits: u32,
+    pub cap_bits: u32,
+    pub min_blocks: Option<u32>,
+}
+
+impl DSparkShortlist {
+    fn work_elems(&self) -> usize {
+        let [d0, d1, d2, d3, d4, _] = self.dims;
+        match self.kind {
+            Kind::Walk => d0 * d2 * d3 * d4,
+            Kind::Conf => d0 * d2 * (d3 + d4),
+            Kind::Branch => d0 * d1 * d2,
+        }
+    }
+
+    fn grid_x(&self) -> usize {
+        match self.kind {
+            Kind::Walk => self.dims[0],
+            Kind::Conf => self.dims[0] * self.dims[2],
+            Kind::Branch => self.dims[0],
+        }
+    }
+}
+
+fn ds_needs(k: &DSparkShortlist) -> Needs {
+    needs(Backend::Cuda, k.kind.smem_bytes(), DS_THREADS)
+}
+
+fn ds_source(k: &DSparkShortlist) -> Source {
+    shortlist_source_with(
+        k.kind.entry(),
+        k.min_blocks.map(|v| (k.kind.blk_macro(), v as usize)),
+    )
+}
+
+fn ds_bf16(flags: u16, bit: u8) -> bool {
+    (flags & (1u16 << bit)) != 0
+}
+
+fn ds_bytes(flags: u16, bit: u8, elems: usize) -> f64 {
+    (if ds_bf16(flags, bit) { 2 } else { 4 } * elems) as f64
+}
+
+fn ds_accepts(k: &DSparkShortlist, i: usize, f: &dyn Stored) -> bool {
+    match k.kind {
+        Kind::Walk => match i {
+            0 | 4 => f.name() == "u32",
+            1 => form_bf16(f) == Some(ds_bf16(k.flags, 0)),
+            2 => form_bf16(f) == Some(ds_bf16(k.flags, 1)),
+            3 => form_bf16(f) == Some(ds_bf16(k.flags, 2)),
+            _ => false,
+        },
+        Kind::Conf => match i {
+            0 => form_bf16(f) == Some(ds_bf16(k.flags, 0)),
+            1 => form_bf16(f) == Some(ds_bf16(k.flags, 2)),
+            2 => form_bf16(f) == Some(ds_bf16(k.flags, 3)),
+            3 => form_bf16(f) == Some(ds_bf16(k.flags, 1)),
+            4 | 5 => f.name() == "u32",
+            _ => false,
+        },
+        Kind::Branch => match i {
+            0 => f.name() == "u32",
+            1 => form_bf16(f) == Some(ds_bf16(k.flags, 0)),
+            2 => form_bf16(f) == Some(ds_bf16(k.flags, 1)),
+            3 => form_bf16(f) == Some(ds_bf16(k.flags, 2)),
+            _ => false,
+        },
+    }
+}
+
+fn ds_emits(k: &DSparkShortlist, f: &dyn Stored) -> bool {
+    match k.kind {
+        Kind::Walk => f.name() == "u32",
+        Kind::Conf | Kind::Branch => form_bf16(f) == Some(ds_bf16(k.flags, 4)),
+    }
+}
+
+fn ds_launches(k: &DSparkShortlist, step: &Step) -> Vec<Launch> {
+    let [d0, d1, d2, d3, d4, d5] = k.dims;
+    let args = match k.kind {
+        Kind::Walk => vec![
+            step.read(0),
+            step.read(1),
+            step.read(2),
+            step.read(3),
+            step.read(4),
+            step.out(),
+            Arg::count(d0),
+            Arg::count(d1),
+            Arg::count(d2),
+            Arg::count(d3),
+            Arg::count(d4),
+            Arg::count(d5),
+            Arg::count(usize::from(k.flags)),
+            Arg::count(k.mult_bits as usize),
+            Arg::count(k.cap_bits as usize),
+        ],
+        Kind::Conf => vec![
+            step.read(0),
+            step.read(1),
+            step.read(2),
+            step.read(3),
+            step.read(4),
+            step.read(5),
+            step.out(),
+            Arg::count(d0),
+            Arg::count(d1),
+            Arg::count(d2),
+            Arg::count(d3),
+            Arg::count(d4),
+            Arg::count(d5),
+            Arg::count(usize::from(k.flags)),
+        ],
+        Kind::Branch => vec![
+            step.read(0),
+            step.read(1),
+            step.read(2),
+            step.read(3),
+            step.out(),
+            Arg::count(d0),
+            Arg::count(d1),
+            Arg::count(d2),
+            Arg::count(d3),
+            Arg::count(k.strides[0]),
+            Arg::count(k.strides[1]),
+            Arg::count(usize::from(k.flags)),
+            Arg::count(k.mult_bits as usize),
+            Arg::count(k.cap_bits as usize),
+        ],
+    };
+    vec![Launch {
+        args,
+        shape: Shape::grid((k.grid_x(), 1), DS_THREADS),
+    }]
+}
+
+fn ds_load(k: &DSparkShortlist, _: usize) -> Option<Load> {
+    let [d0, d1, d2, d3, d4, _] = k.dims;
+    let b = |bit, n| ds_bytes(k.flags, bit, n);
+    let (reads, written, trips) = match k.kind {
+        Kind::Walk => (
+            vec![
+                (d0 * 4) as f64,
+                b(0, d0 * d2 * d4),
+                b(1, d0 * d2 * d3 * d4),
+                b(2, d0 * d2 * d3),
+                (d0 * d2 * d3 * 4) as f64,
+            ],
+            (d0 * d2 * 4) as f64,
+            (d2 * d3.div_ceil(DS_WARPS) * d4.div_ceil(256)) as f64,
+        ),
+        Kind::Conf => (
+            vec![
+                b(0, d0 * d2 * d3),
+                b(2, d3 + d4),
+                b(3, 1),
+                b(1, d0 * d2 * d4),
+                (d0 * 4) as f64,
+                (d0 * d2 * 4) as f64,
+            ],
+            b(4, d0 * d2),
+            (d3 + d4).div_ceil(DS_THREADS) as f64,
+        ),
+        Kind::Branch => {
+            let w2_rows = if k.strides[1] == 0 { 1 } else { d0 };
+            let b_rows = if k.strides[0] == 0 { 1 } else { d0 };
+            (
+                vec![
+                    (d0 * 4) as f64,
+                    b(0, d0 * d2),
+                    b(1, w2_rows * d1 * d2),
+                    b(2, b_rows * d1),
+                ],
+                b(4, d0 * d1),
+                (d1.div_ceil(DS_WARPS) * d2.div_ceil(256)) as f64,
+            )
+        }
+    };
+    Some(Load {
+        threads: k.grid_x() * DS_THREADS,
+        group: DS_THREADS,
+        group_bytes: k.kind.smem_bytes() as f64,
+        trips,
+        trip: Ops {
+            float: 16.0,
+            loads: 1.0,
+            fresh: 1.0,
+            width: 16.0,
+            ..Ops::default()
+        },
+        reads,
+        written,
+        flight: 32.0,
+    })
+}
+
+fn opt_u32(v: Option<usize>) -> Option<u32> {
+    v.and_then(|x| u32::try_from(x).ok())
+}
+
+fn check_shortlist(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    let rows_hint = tree.node(at).shape.first().copied().unwrap_or(1).max(1);
+    let target = plan_target(tree, rows_hint);
+    let st = ShortlistTune::at(&tree.knobs, target);
+    if st.enabled() == 0 {
+        return None;
+    }
+    match_walk(tree, at, opt_u32(st.walk_min_blocks()))
+        .or_else(|| match_conf(tree, at, opt_u32(st.conf_min_blocks())))
+        .or_else(|| match_branch(tree, at, opt_u32(st.branch_min_blocks())))
+}
+
+cuda_rule!("cuda_dspark_shortlist", check_shortlist);

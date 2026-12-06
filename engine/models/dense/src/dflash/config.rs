@@ -61,6 +61,9 @@ pub struct MarkovConfig {
     pub confidence: Option<bool>,
 }
 
+/// Default top-k shortlist width for fast Markov decoding.
+pub(super) const DEFAULT_MARKOV_SHORTLIST: u64 = 256;
+
 const DF: &str = "dflash_config";
 const BRIDGE: &str = "dflash_config.selected_prefix_code_bridge";
 
@@ -203,6 +206,8 @@ pub struct Config {
     pub bridge: Option<BridgeConfig>,
     /// Optional sequential Markov and confidence heads (DSpark).
     pub markov: Option<MarkovConfig>,
+    /// Top-k shortlist width for Markov decoding (`0` = exact).
+    pub markov_shortlist: u64,
     /// Whether the anchor query position also predicts a draft token.
     pub sample_from_anchor: bool,
     /// Optional tiered Act-PCA vocab head (4b+2b).
@@ -381,6 +386,14 @@ impl Config {
         };
         let bridge = BridgeConfig::read(k, eps);
         let markov = MarkovConfig::read(k);
+        let markov_shortlist: u64 = k.or(
+            &[
+                "dflash_config.markov_shortlist",
+                "dspark_config.markov_shortlist",
+                "markov_shortlist",
+            ],
+            DEFAULT_MARKOV_SHORTLIST,
+        );
         let sample_from_anchor: bool = k.or(
             &[
                 "dflash_config.sample_from_anchor",
@@ -487,6 +500,7 @@ impl Config {
             selector,
             bridge,
             markov,
+            markov_shortlist,
             sample_from_anchor,
             tiered_head,
             shared_tap_gauge,
@@ -538,6 +552,17 @@ impl Config {
         } else {
             self.block_size - 1
         }
+    }
+
+    /// Active Markov shortlist width when smaller than vocab.
+    pub fn active_shortlist(&self) -> Option<u64> {
+        let vocab = self.valid_vocab.unwrap_or(self.stack.vocab);
+        (self.markov_shortlist >= 2
+            && self.markov_shortlist < vocab
+            && self.stack.vocab <= (1u64 << 24)
+            && self.output_multiplier.is_finite()
+            && self.output_multiplier > 0.0)
+            .then_some(self.markov_shortlist)
     }
 
     /// Grants next-mix taps where the target exports them (`mixes`).
