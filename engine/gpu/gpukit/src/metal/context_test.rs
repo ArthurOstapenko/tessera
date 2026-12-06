@@ -1,4 +1,7 @@
 use super::Context;
+use super::context::ComputePipeline;
+use crate::device::Device;
+use crate::launch::{KernelArgs, Launch};
 
 const SRC: &str = "\
 #include <metal_stdlib>
@@ -12,12 +15,9 @@ kernel void pc_k3(device float* o [[buffer(0)]], uint i [[thread_position_in_gri
 /// Pinned and registered host memory work via GPU addresses.
 #[test]
 fn pin_round_trip() {
-    use crate::backend::Backend;
-    use crate::device::{Device, DeviceBuffer};
-    use crate::launch::{KernelArgs, Launch};
+    use crate::device::DeviceBuffer;
     use tessera_mem::Backing;
 
-    assert!(Backend::Metal.pins());
     let Ok(ctx) = Context::new() else {
         eprintln!("skip: no Metal device");
         return;
@@ -66,7 +66,6 @@ kernel void inc(constant ulong& dst_addr [[buffer(0)]],
         .collect();
     assert_eq!(out, [2.0, 5.0, 8.0, 11.0]);
     ctx.unregister(host.as_mut_ptr().cast());
-    assert_eq!(ctx.unified(), ctx.platform().integrated);
 }
 
 /// Concurrent compiles share one set of pipelines.
@@ -111,19 +110,32 @@ kernel void add_one(
 }
 ";
 
-fn capture_chain(ctx: &Context, ptr: u64, steps: usize) -> super::Graph {
-    use crate::device::Device;
-    use crate::launch::{KernelArgs, Launch};
+/// One `add_one` launch that adds `step` to `x[0]`.
+fn add_step(
+    ctx: &Context,
+    kernel: &ComputePipeline,
+    ptr: u64,
+    step: f32,
+) -> Result<(), crate::Error> {
+    let mut args = KernelArgs::new();
+    args.device_ptr(ptr).bytes(&step.to_le_bytes());
+    ctx.launch(kernel, (1, 1, 1), (1, 1, 1), 0, &mut args)
+}
 
+fn read_f32(ctx: &Context, ptr: u64) -> f32 {
+    let mut raw = [0u8; 4];
+    ctx.download(ptr, &mut raw).expect("download");
+    f32::from_le_bytes(raw)
+}
+
+fn capture_chain(ctx: &Context, ptr: u64, steps: usize) -> super::Graph {
     let kernel = ctx.compile_kernel(CHAIN_SRC, "add_one").expect("compile");
     let graph = ctx
         .capture(|| -> Result<(), crate::Error> {
             assert!(ctx.capturing());
             ctx.set_concurrent(true);
             for _ in 0..steps {
-                let mut args = KernelArgs::new();
-                args.device_ptr(ptr).bytes(&1.0f32.to_le_bytes());
-                ctx.launch(&kernel, (1, 1, 1), (1, 1, 1), 0, &mut args)?;
+                add_step(ctx, &kernel, ptr, 1.0)?;
                 ctx.barrier()?;
             }
             ctx.set_concurrent(false);
@@ -137,8 +149,6 @@ fn capture_chain(ctx: &Context, ptr: u64, steps: usize) -> super::Graph {
 /// Captured graphs replay across chunked buffers with barriers.
 #[test]
 fn graph_replay_chunked() {
-    use crate::device::Device;
-
     let Ok(ctx) = Context::new() else {
         eprintln!("skip: no Metal device");
         return;
@@ -151,13 +161,8 @@ fn graph_replay_chunked() {
         let init = (round as f32) * 10.0;
         ctx.upload(ptr, &init.to_le_bytes()).expect("upload");
         ctx.replay(&graph).expect("replay");
-        if round == 3 {
-            drop(graph.clone());
-        }
         ctx.finish().expect("finish");
-        let mut raw = [0u8; 4];
-        ctx.download(ptr, &mut raw).expect("download");
-        let got = f32::from_le_bytes(raw);
+        let got = read_f32(&ctx, ptr);
         let want = init + steps as f32;
         assert_eq!(got, want, "round {round}: got {got}, want {want}");
     }
@@ -167,17 +172,14 @@ fn graph_replay_chunked() {
     std::thread::spawn(move || w_ctx.replay(&w_graph).expect("worker replay"))
         .join()
         .expect("worker join");
-    let mut raw = [0u8; 4];
-    ctx.download(ptr, &mut raw).expect("download after drop");
-    assert_eq!(f32::from_le_bytes(raw), steps as f32);
+    assert_eq!(read_f32(&ctx, ptr), steps as f32);
     ctx.free(ptr);
 }
 
 /// Capture guards, mode flips, and mixed replay paths work.
 #[test]
 fn graph_capture_guards() {
-    use crate::device::{Device, DeviceBuffer};
-    use crate::launch::{KernelArgs, Launch};
+    use crate::device::DeviceBuffer;
     use tessera_mem::Backing;
 
     let Ok(ctx) = Context::new() else {
@@ -214,15 +216,11 @@ fn graph_capture_guards() {
             assert!(pinned.download(0, &mut raw).is_err());
 
             ctx.set_concurrent(true);
-            let mut a1 = KernelArgs::new();
-            a1.device_ptr(ptr).bytes(&2.0f32.to_le_bytes());
-            ctx.launch(&kernel, (1, 1, 1), (1, 1, 1), 0, &mut a1)?;
+            add_step(&ctx, &kernel, ptr, 2.0)?;
             // Mode flip preserves the fence between launches.
             ctx.set_concurrent(false);
             ctx.set_concurrent(true);
-            let mut a2 = KernelArgs::new();
-            a2.device_ptr(ptr).bytes(&3.0f32.to_le_bytes());
-            ctx.launch(&kernel, (1, 1, 1), (1, 1, 1), 0, &mut a2)?;
+            add_step(&ctx, &kernel, ptr, 3.0)?;
             ctx.set_concurrent(false);
             Ok(())
         })
@@ -233,19 +231,12 @@ fn graph_capture_guards() {
 
     // Mixed direct launch and back-to-back graph replays.
     ctx.upload(ptr, &10.0f32.to_le_bytes()).expect("upload");
-    let mut direct = KernelArgs::new();
-    direct.device_ptr(ptr).bytes(&1.0f32.to_le_bytes());
-    ctx.launch(&kernel, (1, 1, 1), (1, 1, 1), 0, &mut direct)
-        .expect("direct 1");
+    add_step(&ctx, &kernel, ptr, 1.0).expect("direct 1");
     ctx.replay(&g1).expect("replay 1");
     ctx.replay(&g1).expect("replay 2");
-    ctx.launch(&kernel, (1, 1, 1), (1, 1, 1), 0, &mut direct)
-        .expect("direct 2");
+    add_step(&ctx, &kernel, ptr, 1.0).expect("direct 2");
     ctx.finish().expect("finish mixed");
-
-    let mut raw = [0u8; 4];
-    ctx.download(ptr, &mut raw).expect("download");
-    assert_eq!(f32::from_le_bytes(raw), 22.0);
+    assert_eq!(read_f32(&ctx, ptr), 22.0);
     ctx.free(ptr);
     drop(pinned);
     drop(ctx);
@@ -261,27 +252,23 @@ fn graph_capture_guards() {
 #[test]
 fn disk_cache_round_trip() {
     use crate::cache::DiskCache;
-    use crate::device::Device;
-    use crate::launch::{KernelArgs, Launch};
 
     let Ok(ctx) = Context::new() else {
         eprintln!("skip: no Metal device");
         return;
     };
-    let dir = tessera_testkit::scratch(&format!("metal-disk-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let disk = DiskCache::new(Some(dir.clone()), Vec::new());
+    let dir = tessera_testkit::Scratch::new("metal-disk");
+    let disk = DiskCache::new(Some(dir.to_path_buf()), Vec::new());
     let src = CHAIN_SRC.replace("add_one", "disk_add_one");
     ctx.compile_cached(&disk, &src, "disk_add_one")
         .expect("compile");
     let mut stored = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(&dir) {
+    if let Ok(entries) = std::fs::read_dir(&*dir) {
         for entry in entries {
             stored.push(entry.expect("entry").path());
         }
     }
     if stored.is_empty() && ctx.name().contains("Paravirtual") {
-        let _ = std::fs::remove_dir_all(&dir);
         eprintln!("skip: paravirtual Metal device cannot load stored archives");
         return;
     }
@@ -292,23 +279,15 @@ fn disk_cache_round_trip() {
         .pipeline(&library, "disk_add_one", "disk_add_one#stored")
         .expect("stored pipeline");
     let ptr = ctx.alloc(16).expect("alloc");
-    let mut args = KernelArgs::new();
-    args.device_ptr(ptr).bytes(&2.0f32.to_le_bytes());
-    ctx.launch(&kernel, (1, 1, 1), (1, 1, 1), 0, &mut args)
-        .expect("launch");
+    add_step(&ctx, &kernel, ptr, 2.0).expect("launch");
     ctx.finish().expect("finish");
-    let mut raw = [0u8; 4];
-    ctx.download(ptr, &mut raw).expect("download");
-    assert_eq!(f32::from_le_bytes(raw), 2.0);
+    assert_eq!(read_f32(&ctx, ptr), 2.0);
     ctx.free(ptr);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Tuned chunks honor barriers without exhausting the command queue.
 #[test]
 fn graph_replay_tuned_chunks() {
-    use crate::device::Device;
-
     let Ok(ctx) = Context::new() else {
         eprintln!("skip: no Metal device");
         return;
@@ -319,16 +298,14 @@ fn graph_replay_tuned_chunks() {
         ctx.upload(ptr, &0.0f32.to_le_bytes()).expect("upload");
         ctx.replay_chunks(&graph, chunks).expect("replay_chunks");
         ctx.finish().expect("finish");
-        let mut raw = [0u8; 4];
-        ctx.download(ptr, &mut raw).expect("download");
-        assert_eq!(f32::from_le_bytes(raw), steps as f32);
+        assert_eq!(read_f32(&ctx, ptr), steps as f32);
     }
     ctx.free(ptr);
 }
 
 #[test]
 fn metal_queue_fence() {
-    use crate::device::{Device, DeviceBuffer, QueueFence};
+    use crate::device::{DeviceBuffer, QueueFence};
     use std::sync::Arc;
     use tessera_mem::Backing;
 

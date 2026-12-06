@@ -10,7 +10,6 @@ mod graph;
 mod pipeline_cache;
 
 pub use context::Context;
-pub use expand::expand;
 pub use graph::Graph;
 
 use std::cell::RefCell;

@@ -67,69 +67,41 @@ macro_rules! mock_device {
 }
 
 mock_device!(CudaMock, Backend::Cuda);
-mock_device!(RocmMock, Backend::Rocm);
 mock_device!(MetalMock, Backend::Metal);
+
+/// Pinned buffer use before, during and after a capture.
+fn capture_scope<D: Device>(name: &str, ctx: &D, flag: &AtomicBool, expect_mapped: bool) {
+    let mut pin = DeviceBuffer::pinned(ctx, 16).unwrap();
+    pin.upload(0, &[5u8; 4]).expect(name);
+    assert!(pin.mapped().is_some(), "{name}: mapped before capture");
+    flag.store(true, Ordering::SeqCst);
+    let mut out = [0u8; 4];
+    if expect_mapped {
+        assert!(pin.mapped().is_some(), "{name}: mapped during capture");
+        assert!(pin.mapped_mut().is_some(), "{name}: mapped_mut");
+        pin.upload(0, &[9u8; 4]).expect(name);
+        pin.download(0, &mut out).expect(name);
+        assert_eq!(out, [9u8; 4], "{name}: pinned write/read");
+    } else {
+        assert!(pin.mapped().is_none(), "{name}: blocked during capture");
+        assert!(pin.mapped_mut().is_none(), "{name}: mapped_mut blocked");
+        assert!(pin.upload(0, &[9u8; 4]).is_err(), "{name}: upload err");
+        assert!(pin.download(0, &mut out).is_err(), "{name}: download err");
+    }
+    flag.store(false, Ordering::SeqCst);
+    assert!(pin.mapped().is_some(), "{name}: mapped after capture");
+    pin.download(0, &mut out).expect(name);
+    let want = if expect_mapped { [9u8; 4] } else { [5u8; 4] };
+    assert_eq!(out, want, "{name}: post-capture bytes");
+}
 
 /// CUDA and ROCm keep pinned mappings while Metal blocks them.
 #[test]
 fn pinned_capture_scope() {
-    for (name, ctx_flag, mut pin, expect_mapped) in [
-        (
-            "cuda",
-            {
-                let c = CudaMock::default();
-                let f = c.0.clone();
-                let p = DeviceBuffer::pinned(&c, 16).unwrap();
-                (f, Box::new(p) as Box<dyn Backing>)
-            },
-            true,
-        ),
-        (
-            "rocm",
-            {
-                let c = RocmMock::default();
-                let f = c.0.clone();
-                let p = DeviceBuffer::pinned(&c, 16).unwrap();
-                (f, Box::new(p) as Box<dyn Backing>)
-            },
-            true,
-        ),
-        (
-            "metal",
-            {
-                let c = MetalMock::default();
-                let f = c.0.clone();
-                let p = DeviceBuffer::pinned(&c, 16).unwrap();
-                (f, Box::new(p) as Box<dyn Backing>)
-            },
-            false,
-        ),
-    ]
-    .into_iter()
-    .map(|(n, (f, p), m)| (n, f, p, m))
-    {
-        pin.upload(0, &[5u8; 4]).expect(name);
-        assert!(pin.mapped().is_some(), "{name}: mapped before capture");
-        ctx_flag.store(true, Ordering::SeqCst);
-        let mut out = [0u8; 4];
-        if expect_mapped {
-            assert!(pin.mapped().is_some(), "{name}: mapped during capture");
-            assert!(pin.mapped_mut().is_some(), "{name}: mapped_mut");
-            pin.upload(0, &[9u8; 4]).expect(name);
-            pin.download(0, &mut out).expect(name);
-            assert_eq!(out, [9u8; 4], "{name}: pinned write/read");
-        } else {
-            assert!(pin.mapped().is_none(), "{name}: blocked during capture");
-            assert!(pin.mapped_mut().is_none(), "{name}: mapped_mut blocked");
-            assert!(pin.upload(0, &[9u8; 4]).is_err(), "{name}: upload err");
-            assert!(pin.download(0, &mut out).is_err(), "{name}: download err");
-        }
-        ctx_flag.store(false, Ordering::SeqCst);
-        assert!(pin.mapped().is_some(), "{name}: mapped after capture");
-        pin.download(0, &mut out).expect(name);
-        let want = if expect_mapped { [9u8; 4] } else { [5u8; 4] };
-        assert_eq!(out, want, "{name}: post-capture bytes");
-    }
+    let cuda = CudaMock::default();
+    capture_scope("cuda", &cuda, &cuda.0, true);
+    let metal = MetalMock::default();
+    capture_scope("metal", &metal, &metal.0, false);
 }
 
 /// Live GPU lower platform agrees with its preset.

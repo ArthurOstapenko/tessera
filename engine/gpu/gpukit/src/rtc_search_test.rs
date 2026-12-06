@@ -1,13 +1,10 @@
 use crate::rtc_search::{Root, Search, expand, versions};
 use std::path::Path;
-
-fn scratch(tag: &str) -> std::path::PathBuf {
-    tessera_testkit::scratch(&format!("rtc-search-{tag}-{}", std::process::id()))
-}
+use tessera_testkit::Scratch;
 
 #[test]
 fn sorts_newest_first() {
-    let root = scratch("ver");
+    let root = Scratch::new("rtc-search-ver");
     for name in [
         "cuda-12.9",
         "cuda-13.0",
@@ -19,7 +16,6 @@ fn sorts_newest_first() {
         std::fs::create_dir_all(root.join(name)).unwrap();
     }
     let found = versions(&root, "cuda-");
-    std::fs::remove_dir_all(&root).unwrap();
     let names: Vec<_> = found
         .iter()
         .map(|p| p.file_name().unwrap().to_str().unwrap())
@@ -35,8 +31,7 @@ fn expands_arch_folders() {
 
 #[test]
 fn pairs_builtins() {
-    let dir = scratch("pair");
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = Scratch::new("rtc-search-pair");
     for name in [
         "libnvrtc.so.12",
         "libnvrtc.so.13",
@@ -54,7 +49,6 @@ fn pairs_builtins() {
         builtins: "libnvrtc-builtins.so.",
     };
     let pair = search.pair(&dir).unwrap();
-    std::fs::remove_dir_all(&dir).unwrap();
     assert!(pair.library.ends_with("libnvrtc.so.13"));
     assert!(pair.builtins.ends_with("libnvrtc-builtins.so.13.0"));
     assert!(search.pair(Path::new("/none")).is_none());

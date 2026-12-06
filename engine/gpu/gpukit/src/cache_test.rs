@@ -1,10 +1,10 @@
 use crate::cache::{CacheKey, DiskCache, portable_key};
+use tessera_testkit::Scratch;
 
 #[test]
 fn caches_compiled_images() {
-    let dir = tessera_testkit::scratch(&format!("gpukit-cache-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let plain = DiskCache::new(Some(dir.clone()), Vec::new());
+    let dir = Scratch::new("gpukit-cache");
+    let plain = DiskCache::new(Some(dir.to_path_buf()), Vec::new());
     let base = ["--gpu-architecture=compute_121", "--std=c++17"];
     let make = |compiler, unit| CacheKey {
         backend: "cuda",
@@ -31,17 +31,15 @@ fn caches_compiled_images() {
     assert_ne!(plain.key(key), plain.key(other));
     assert_eq!(build(&plain, other, b"PTX_B", &mut builds), b"PTX_B");
     assert_eq!(builds, 2);
-    let tuned = DiskCache::new(Some(dir.clone()), vec!["--maxrregcount=128".into()]);
+    let tuned = DiskCache::new(Some(dir.to_path_buf()), vec!["--maxrregcount=128".into()]);
     assert_ne!(plain.key(key), tuned.key(key));
     assert_eq!(build(&tuned, key, b"PTX_TUNED", &mut builds), b"PTX_TUNED");
     assert_eq!(builds, 3);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn portable_pack_lookup() {
-    let dir = tessera_testkit::scratch(&format!("gpukit-pack-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = Scratch::new("gpukit-pack");
     let base = ["--gpu-architecture=sm_121a", "--std=c++17"];
     let src = "extern \"C\" __global__ void k() {}";
     let key = portable_key("cuda", "sm_121a", &base, src);
@@ -49,10 +47,9 @@ fn portable_pack_lookup() {
     assert_ne!(key, portable_key("cuda", "sm_89", &base, src));
     assert_ne!(key, portable_key("cuda", "sm_121a", &base, "other"));
 
-    let pack = DiskCache::new(None, Vec::new()).with_pack(Some(dir.clone()));
+    let pack = DiskCache::new(None, Vec::new()).with_pack(Some(dir.to_path_buf()));
     assert!(!pack.has_pack("cuda", "sm_121a", &base, src, "cubin"));
 
-    std::fs::create_dir_all(&dir).unwrap();
     let flat = dir.join(format!("{key}.cubin"));
     std::fs::write(&flat, b"FLAT").unwrap();
     assert_eq!(
@@ -70,15 +67,11 @@ fn portable_pack_lookup() {
         Some(&b"NESTED"[..])
     );
 
-    let flagged = DiskCache::new(None, vec!["-use_fast_math".into()]).with_pack(Some(dir.clone()));
+    let flagged =
+        DiskCache::new(None, vec!["-use_fast_math".into()]).with_pack(Some(dir.to_path_buf()));
     assert!(!flagged.has_pack("cuda", "sm_121a", &base, src, "cubin"));
-    assert!(!pack.has_pack(
-        "cuda",
-        "sm_121a",
-        &base,
-        "const char* f = __FILE__;",
-        "cubin"
-    ));
-
-    let _ = std::fs::remove_dir_all(&dir);
+    let file_src = "const char* f = __FILE__;";
+    let file_key = portable_key("cuda", "sm_121a", &base, file_src);
+    std::fs::write(dir.join(format!("{file_key}.cubin")), b"FILE").unwrap();
+    assert!(!pack.has_pack("cuda", "sm_121a", &base, file_src, "cubin"));
 }

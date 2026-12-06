@@ -328,14 +328,12 @@ fn plans_and_keys() {
     assert!(key_ok("abc_123-XYZ"));
     assert!(!key_ok("") && !key_ok("bad key") && !key_ok("bad\"key") && !key_ok("bad\\key"));
 
-    let dir = tessera_testkit::scratch(&format!("attic-key-{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&dir);
+    let dir = tessera_testkit::Scratch::new("attic-key");
     let key_path = dir.join("k");
     std::fs::write(&key_path, "  secret_key_1\n").unwrap();
     assert_eq!(read_key(&key_path).unwrap(), "secret_key_1");
     std::fs::write(&key_path, vec![b'a'; 4097]).unwrap();
     assert!(read_key(&key_path).is_err());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[cfg(target_os = "linux")]
@@ -343,8 +341,7 @@ fn plans_and_keys() {
 fn borrow_failopen_and_release() {
     use fake_lender::{Mode, Server};
     use std::sync::atomic::Ordering;
-    let dir = tessera_testkit::scratch(&format!("at-{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&dir);
+    let dir = tessera_testkit::Scratch::new("at");
     let sock = dir.join("a.sock");
     let key_path = dir.join("key");
     std::fs::write(&key_path, "testkey_42\n").unwrap();
@@ -394,7 +391,6 @@ fn borrow_failopen_and_release() {
     retry.release_all(&vmm);
     srv2.wait_free(cap / 2);
     drop((va2, srv, srv2));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[cfg(target_os = "linux")]
@@ -402,8 +398,7 @@ fn borrow_failopen_and_release() {
 fn dispram_and_fallback() {
     use fake_lender::{Mode, Server};
     use std::sync::atomic::Ordering;
-    let dir = tessera_testkit::scratch(&format!("dp-{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&dir);
+    let dir = tessera_testkit::Scratch::new("dp");
     let dsock = dir.join("dispram.sock");
     let asock = dir.join("attic.sock");
     let key_path = dir.join("key");
@@ -500,5 +495,4 @@ fn dispram_and_fallback() {
     };
     assert_eq!(Session::default().alloc(Some(&bad), &vmm, 2 * SLICE), None);
     drop((dsrv, asrv, fsrv, rsrv));
-    let _ = std::fs::remove_dir_all(&dir);
 }

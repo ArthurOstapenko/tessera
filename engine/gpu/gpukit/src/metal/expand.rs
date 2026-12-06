@@ -36,7 +36,7 @@ fn write_resume(out: &mut String, line_num: u32, prefix: &str, label: &str) {
 }
 
 /// Expand quoted includes, with `#line` so errors name files.
-pub fn expand(source: &str, includes: &[(&str, &str)]) -> String {
+pub(crate) fn expand(source: &str, includes: &[(&str, &str)]) -> String {
     let Some(first) = find_needle(source) else {
         let mut out = String::with_capacity(source.len() + 32);
         write_header(&mut out, "", "kernel.metal");

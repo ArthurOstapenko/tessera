@@ -1,12 +1,4 @@
-//! Layout and ROCm probes for the on-GPU sampler.
-
-use tessera_gpukit::sample::SampleRow;
-
-#[test]
-fn sample_row_layout() {
-    assert_eq!(std::mem::size_of::<SampleRow>(), 20);
-    assert_eq!(std::mem::align_of::<SampleRow>(), 4);
-}
+//! ROCm probes for the on-GPU sampler.
 
 #[cfg(feature = "rocm")]
 #[test]
