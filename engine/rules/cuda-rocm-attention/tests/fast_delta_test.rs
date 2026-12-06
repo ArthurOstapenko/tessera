@@ -510,3 +510,23 @@ fn fast_delta_wy_parity() {
         chk(&gu, &wu, wu.len(), (5e-3, 0.9995), "wy_underflow");
     }
 }
+
+#[test]
+fn fast_delta_multislot_selection() {
+    let g = delta_graph(8, [64, 64, 128, 128], 1, DType::Bf16);
+    let mut plat = common::test_platform("cuda", "sm_121", 96 * 1024);
+    plat.bandwidth = 273e9;
+    let dev = Device::default().on(plat).with_compute(Compute::Bf16);
+    for rows in [1u64, 4, 8, 16, 32, 64] {
+        let plan = lower(&g, 0, &[(Rows, rows)], &dev).expect("lower");
+        let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+        assert!(
+            names.contains(&"fast_delta_rows") || names.contains(&"fast_delta_rec"),
+            "rows={rows}: expected fast_delta kernel on GB10 8-slot, got {names:?}"
+        );
+        assert!(
+            !names.contains(&"delta_rows"),
+            "rows={rows}: unexpected delta_rows fallback on GB10 8-slot: {names:?}"
+        );
+    }
+}

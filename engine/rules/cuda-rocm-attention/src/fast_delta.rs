@@ -164,7 +164,8 @@ fn delta_load(k: &FastDeltaRows, _: usize) -> Option<Load> {
         &k.site,
         |i: u32| if ((k.bf16_mask >> i) & 1) != 0 { 2 } else { 4 },
     );
-    let state_bytes = (d.seqs * d.heads * d.key_width * d.width * 4) as f64;
+    let active = d.seqs.min(d.rows.most().max(1));
+    let state_bytes = (active * d.heads * d.key_width * d.width * 4) as f64;
     let rows = d.rows.most().max(1) as f64;
     let qkd_bytes = rows
         * (d.kv_heads * d.key_width * (b(0) + b(1)) + d.heads * d.key_width * b(3)) as f64
@@ -357,7 +358,8 @@ fn rec_load(k: &FastDeltaRec, _: usize) -> Option<Load> {
     let d = &k.site;
     let n_chunks = d.rows.most().div_ceil(32).max(1) as f64;
     let scratch_bytes = (n_chunks as usize * d.heads * CHUNK_WORDS * 4) as f64;
-    let state_bytes = (d.seqs * d.heads * d.key_width * d.width * 4) as f64;
+    let active = d.seqs.min(d.rows.most().max(1));
+    let state_bytes = (active * d.heads * d.key_width * d.width * 4) as f64;
     Some(Load {
         threads: d.seqs * d.heads * d.width.div_ceil(32).max(1) * 128,
         group: 128,

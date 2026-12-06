@@ -3,7 +3,8 @@
 use crate::slots::slot_scan;
 use tessera_codegen::prelude::*;
 use tessera_lower::{
-    Arg, Draft, Keeping, Kernel, KernelRef, Launch, Read, Shape, Step, T, Tree, ZoneKind, sites,
+    Arg, Draft, Keeping, Kernel, KernelRef, Launch, Load, Ops, Read, Shape, Step, T, Tree,
+    ZoneKind, load_key, sites,
 };
 use tessera_lower::{GUESS, small, source};
 
@@ -153,6 +154,19 @@ slot_scan!(
     runs_on = self.zone,
     source = source(self.name(), self.body()),
     launches = launches,
+    load = delta_load,
+    load_key = load_key((
+        self.zone as u8,
+        self.site.seqs,
+        self.site.rows,
+        self.site.heads,
+        self.site.kv_heads,
+        self.site.key_width,
+        self.site.width,
+        self.site.vector_decay,
+        self.site.state.is_some(),
+        self.threads,
+    )),
     commit = commit,
 )]
 pub(crate) struct Delta {
@@ -214,6 +228,40 @@ fn launches(k: &Delta, step: &Step) -> Vec<Launch> {
     launch.args.insert(at, Arg::value(&k.site.scale));
     launch.args.push(Arg::size(k.keeping.rows(k.site.rows)));
     vec![launch]
+}
+
+/// F32 state and input traffic for vector-decay fallback delta.
+fn delta_load(k: &Delta, _: usize) -> Option<Load> {
+    if k.zone != ZoneKind::Gpu || !k.site.vector_decay {
+        return None;
+    }
+    let d = &k.site;
+    let rows = d.rows.most().max(1) as f64;
+    let state_bytes = if d.state.is_some() {
+        let active = d.seqs.min(d.rows.most().max(1));
+        (active * d.heads * d.key_width * d.width * 4) as f64
+    } else {
+        0.0
+    };
+    let blocks_per_head = d.width.div_ceil(k.threads).max(1) as f64;
+    let decay_elems = if d.vector_decay { d.key_width } else { 1 };
+    let qkd_bytes =
+        rows * (d.kv_heads * d.key_width * 8 + d.heads * decay_elems * 4) as f64 * blocks_per_head;
+    let vo_bytes = rows * (d.heads * d.width * 4) as f64;
+    Some(Load {
+        threads: k.jobs(),
+        group: k.threads,
+        trips: rows,
+        trip: Ops {
+            float: (d.key_width * 4) as f64,
+            special: d.key_width as f64,
+            ..Ops::default()
+        },
+        reads: vec![state_bytes + vo_bytes + qkd_bytes],
+        written: state_bytes + vo_bytes,
+        flight: 4.0,
+        ..Load::default()
+    })
 }
 
 fn commit(k: &Delta) -> Option<KernelRef> {
