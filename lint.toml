@@ -171,14 +171,14 @@ map_verbs = { define = "mentions", register = "registers", implement = "implemen
 extensions = ["rs", "metal", "cu", "cuh", "h", "hpp", "c", "cc", "cpp", "wgsl", "hip", "kernel"]
 
 # Files with `#` comments, read by the semicolon rule alone.
-hash_comment_files = ["*.toml", "*.yml", "*.yaml", "*.sh", ".githooks/*"]
+hash_comment_files = ["*.toml", "*.yml", "*.yaml", "*.sh", ".githooks/*", "tools/scripts/ci-plan.jq"]
 
 # File types the repository may hold, as `hash_comment_files` patterns.
 # The code is pure Rust, apart from GPU kernels.
 file_types = [
     "*.rs", "*.metal", "*.cu", "*.cuh", "*.h", "*.kernel", "*.js",
     "*.toml", "*.lock", "*.md", "*.txt", "*.json", "*.yml", "*.yaml",
-    "*.sh", ".githooks/*", ".gitignore", "LICENSE",
+    "*.sh", ".githooks/*", ".gitignore", "LICENSE", "tools/scripts/ci-plan.jq",
     "tools/inspect/src/page.css", "tools/inspect/src/pump.js", "tools/publish/npm/tesserax.js",
 ]
 
