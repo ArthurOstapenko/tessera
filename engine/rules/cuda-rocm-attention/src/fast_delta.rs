@@ -4,8 +4,8 @@ use tessera_device::{Backend, cuda_rule, needs};
 use tessera_graph::{DimName, Order};
 use tessera_lower::form::{Load as Stored, writable};
 use tessera_lower::{
-    Arg, ByBackend, Draft, GUESS, Keeping, Kernel, KernelRef, Launch, Load, Needs, Ops, Read,
-    Shape, Source, Step, T, Tree, load_key, module::Target, sites,
+    Arg, ByBackend, Compute, Draft, GUESS, Keeping, Kernel, KernelRef, Launch, Load, Needs, Ops,
+    Read, Shape, Source, Step, T, Tree, load_key, module::Target, sites,
 };
 
 const KERNEL_DELTA: &str = include_str!("fast_delta.cu");
@@ -16,12 +16,74 @@ tessera_knobs::knob_table! {
     kernel "fast_delta_rows";
     wy_min_rows = 64, knob 32..=512;
     wy_min_blocks, knob 1..=4, unset;
+    v_split, knob 1..=16, dynamic;
+    dec_min_blocks, knob 1..=8, unset;
 }
 
 tessera_device::device_module!(delta_text = Cuda("fast_delta.cu", KERNEL_DELTA, LOCAL));
 
-fn delta_source(entry: &'static str, wy_min_blocks: Option<usize>) -> Source {
-    let defs = wy_min_blocks.map(|v| ("FAST_DELTA_WY_BLK", v));
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct DecCfg {
+    v_tiles: usize,
+    warps: usize,
+    vec: usize,
+    min_blocks: Option<usize>,
+}
+
+impl DecCfg {
+    fn from_site(d: &sites::Delta, v_split: usize, min_blocks: Option<usize>) -> Self {
+        let v_cols = d.width.div_ceil(v_split.clamp(1, d.width.max(1)));
+        let (warps, vec, max_blk) = match v_cols {
+            0..=8 => (1, 1, 8),
+            9..=16 => (2, 1, 6),
+            17..=32 => (2, 2, 4),
+            33..=64 => (4, 2, 2),
+            _ => (8, 2, 1),
+        };
+        Self {
+            v_tiles: d.width.div_ceil(v_cols).max(1),
+            warps,
+            vec,
+            min_blocks: min_blocks.map(|b| b.min(max_blk)),
+        }
+    }
+
+    fn threads(self) -> usize {
+        self.warps * 32
+    }
+
+    fn smem(self) -> usize {
+        if self.warps > 1 { 3168 } else { 1584 }
+    }
+
+    fn defs(self) -> Vec<(&'static str, usize)> {
+        let mut out = Vec::new();
+        if self.warps != 2 {
+            out.push(("FAST_DELTA_DEC_WARPS", self.warps));
+        }
+        if self.vec != 1 {
+            out.push(("FAST_DELTA_DEC_VEC", self.vec));
+        }
+        if let Some(blk) = self.min_blocks {
+            out.push(("FAST_DELTA_DEC_BLK", blk));
+        }
+        out
+    }
+}
+
+fn default_v_split(d: &sites::Delta) -> usize {
+    let want = match d.seqs.saturating_mul(d.heads) {
+        0..=32 => 8,
+        33..=64 => 4,
+        _ => 2,
+    };
+    want.min(d.width.div_ceil(8).max(1))
+}
+
+fn delta_source(
+    entry: &'static str,
+    defs: impl IntoIterator<Item = (&'static str, usize)>,
+) -> Source {
     let text = tessera_device::cuda_prefixed(delta_text(), defs);
     Source::Fixed {
         text: ByBackend::from_fn(|_| text),
@@ -38,10 +100,7 @@ fn plain_bf16(form: &dyn Stored) -> Option<bool> {
 }
 
 fn matches_io(bf16: bool, form: &dyn Stored) -> bool {
-    match bf16 {
-        true => form.name() == "bf16",
-        false => form.name() == "f32",
-    }
+    form.name() == if bf16 { "bf16" } else { "f32" }
 }
 
 #[derive(Clone, Copy, Debug, Kernel)]
@@ -53,26 +112,42 @@ fn matches_io(bf16: bool, form: &dyn Stored) -> bool {
     order = Order::PerConfig,
     accepts = delta_accepts,
     emits = delta_emits,
-    needs = needs(Backend::Cuda, 4608, 512),
-    source = delta_source("tessera_fast_delta_rows", None),
+    needs = delta_needs(self.cfg.smem(), self.cfg.threads()),
+    source = delta_source("tessera_fast_delta_rows", self.cfg.defs()),
     launches = delta_launches,
     commit = delta_commit,
     load = delta_load,
-    load_key = rec_load_key(&self.site, self.keeping, self.bf16_mask, None),
+    load_key = rec_load_key(self.site.seqs, &self.site, self.keeping, self.bf16_mask, self.cfg),
 )]
 struct FastDeltaRows {
     site: sites::Delta,
     keeping: Keeping,
     bf16_mask: u32,
+    cfg: DecCfg,
+}
+
+fn io_accepts(mask: u32, f32_end: usize, input: usize, form: &dyn Stored) -> bool {
+    match input {
+        0..=4 => matches_io(((mask >> input) & 1) != 0, form),
+        5 | 6 => form.name() == "u32",
+        i if i >= 7 && i <= f32_end => form.name() == "f32",
+        _ => false,
+    }
+}
+
+fn delta_needs(smem: usize, threads: usize) -> Needs {
+    Needs {
+        bf16_tile: true,
+        ..needs(Backend::Cuda, smem, threads)
+    }
+}
+
+fn wy_source(entry: &'static str, wy_min_blocks: Option<usize>) -> Source {
+    delta_source(entry, wy_min_blocks.map(|v| ("FAST_DELTA_WY_BLK", v)))
 }
 
 fn delta_accepts(k: &FastDeltaRows, input: usize, form: &dyn Stored) -> bool {
-    match input {
-        0..=4 => matches_io_slot(k.bf16_mask, input, form),
-        5 | 6 => form.name() == "u32",
-        7 => form.name() == "f32",
-        _ => false,
-    }
+    io_accepts(k.bf16_mask, 7, input, form)
 }
 
 fn delta_emits(k: &FastDeltaRows, form: &dyn Stored) -> bool {
@@ -84,34 +159,40 @@ fn delta_commit(k: &FastDeltaRows) -> Option<KernelRef> {
 }
 
 fn delta_load(k: &FastDeltaRows, _: usize) -> Option<Load> {
-    let d = &k.site;
+    let (d, b) = (
+        &k.site,
+        |i: u32| if ((k.bf16_mask >> i) & 1) != 0 { 2 } else { 4 },
+    );
     let state_bytes = (d.seqs * d.heads * d.key_width * d.width * 4) as f64;
     let rows = d.rows.most().max(1) as f64;
-    let qkv_bytes = rows * (d.heads * d.width * 2) as f64;
+    let qkd_bytes = rows
+        * (d.kv_heads * d.key_width * (b(0) + b(1)) + d.heads * d.key_width * b(3)) as f64
+        * k.cfg.v_tiles as f64;
     Some(Load {
-        threads: d.seqs * d.heads * 512,
-        group: 512,
+        threads: d.seqs * d.heads * k.cfg.v_tiles * k.cfg.threads(),
+        group: k.cfg.threads(),
         trips: rows,
         trip: Ops {
-            float: (d.key_width * 4) as f64,
-            special: 1.0,
+            float: (d.key_width * k.cfg.vec) as f64,
+            special: (d.key_width as f64) / (k.cfg.threads() as f64),
             ..Ops::default()
         },
-        reads: vec![state_bytes + qkv_bytes],
-        written: state_bytes + qkv_bytes,
+        reads: vec![state_bytes + rows * (d.heads * d.width * b(2)) as f64 + qkd_bytes],
+        written: state_bytes + rows * (d.heads * d.width * b(5)) as f64,
         flight: 32.0,
         ..Load::default()
     })
 }
 
-fn rec_load_key(
+fn rec_load_key<K: std::hash::Hash>(
+    seqs: usize,
     d: &sites::Delta,
     keeping: Keeping,
     mask: u32,
-    wy_min_blocks: Option<usize>,
+    extra: K,
 ) -> u64 {
     load_key((
-        d.seqs,
+        seqs,
         d.rows,
         d.heads,
         d.kv_heads,
@@ -120,7 +201,7 @@ fn rec_load_key(
         d.vector_decay,
         keeping as u8,
         mask,
-        wy_min_blocks,
+        extra,
     ))
 }
 
@@ -129,10 +210,10 @@ fn common_reads(step: &Step) -> Vec<Arg> {
 }
 
 fn common_dims(d: &sites::Delta, keeping: Keeping) -> Vec<Arg> {
-    let (decay_stride, decay_step) = if d.vector_decay {
-        (d.key_width, 1usize)
+    let (ds, st) = if d.vector_decay {
+        (d.key_width, 1)
     } else {
-        (1usize, 0usize)
+        (1, 0)
     };
     vec![
         Arg::count(d.seqs),
@@ -141,13 +222,9 @@ fn common_dims(d: &sites::Delta, keeping: Keeping) -> Vec<Arg> {
         Arg::count(d.kv_heads),
         Arg::count(d.key_width),
         Arg::count(d.width),
-        Arg::count(decay_stride),
-        Arg::count(decay_step),
+        Arg::count(ds),
+        Arg::count(st),
     ]
-}
-
-fn matches_io_slot(mask: u32, slot: usize, form: &dyn Stored) -> bool {
-    matches_io(((mask >> slot) & 1) != 0, form)
 }
 
 fn rec_args(
@@ -155,21 +232,19 @@ fn rec_args(
     keeping: Keeping,
     step: &Step,
     scratch: Option<Arg>,
-    kept_idx: usize,
-    bf16_mask: u32,
+    kept: usize,
+    mask: u32,
 ) -> Vec<Arg> {
     let mut args = common_reads(step);
-    if let Some(s) = scratch {
-        args.push(s);
-    }
+    args.extend(scratch);
     args.extend([
-        step.read(kept_idx),
+        step.read(kept),
         step.out(),
         keeping.keep(step),
         Arg::value(&d.scale),
     ]);
     args.extend(common_dims(d, keeping));
-    args.push(Arg::count(bf16_mask as usize));
+    args.push(Arg::count(mask as usize));
     args
 }
 
@@ -179,8 +254,8 @@ fn delta_launches(k: &FastDeltaRows, step: &Step) -> Vec<Launch> {
         args: rec_args(d, k.keeping, step, None, 7, k.bf16_mask),
         shape: Shape::Grid {
             across: (d.seqs * d.heads).max(1),
-            down: 1,
-            threads: 512,
+            down: k.cfg.v_tiles,
+            threads: k.cfg.threads(),
         },
     }]
 }
@@ -194,21 +269,11 @@ fn delta_launches(k: &FastDeltaRows, step: &Step) -> Vec<Launch> {
     order = Order::PerConfig,
     accepts = prep_accepts,
     emits = prep_emits,
-    needs = needs(Backend::Cuda, 0, 128),
-    source = delta_source("tessera_fast_delta_prep", self.wy_min_blocks),
+    needs = delta_needs(41092, 128),
+    source = wy_source("tessera_fast_delta_prep", self.wy_min_blocks),
     launches = prep_launches,
     load = prep_load,
-    load_key = load_key((
-        self.site.rows,
-        self.site.heads,
-        self.site.kv_heads,
-        self.site.key_width,
-        self.site.width,
-        self.site.vector_decay,
-        self.keeping as u8,
-        self.bf16_mask,
-        self.wy_min_blocks,
-    )),
+    load_key = rec_load_key(0, &self.site, self.keeping, self.bf16_mask, self.wy_min_blocks),
 )]
 struct FastDeltaPrep {
     site: sites::Delta,
@@ -218,11 +283,7 @@ struct FastDeltaPrep {
 }
 
 fn prep_accepts(k: &FastDeltaPrep, input: usize, form: &dyn Stored) -> bool {
-    match input {
-        0..=4 => matches_io(((k.bf16_mask >> input) & 1) != 0, form),
-        5 | 6 => form.name() == "u32",
-        _ => false,
-    }
+    io_accepts(k.bf16_mask, 6, input, form)
 }
 
 fn prep_emits(_: &FastDeltaPrep, form: &dyn Stored) -> bool {
@@ -270,11 +331,11 @@ fn prep_launches(k: &FastDeltaPrep, step: &Step) -> Vec<Launch> {
     order = Order::PerConfig,
     accepts = rec_accepts,
     emits = rec_emits,
-    needs = Needs { bf16_tile: true, ..needs(Backend::Cuda, 0, 128) },
-    source = delta_source("tessera_fast_delta_rec", self.wy_min_blocks),
+    needs = delta_needs(37376, 128),
+    source = wy_source("tessera_fast_delta_rec", self.wy_min_blocks),
     launches = rec_launches,
     load = rec_load,
-    load_key = rec_load_key(&self.site, self.keeping, self.bf16_mask, self.wy_min_blocks),
+    load_key = rec_load_key(self.site.seqs, &self.site, self.keeping, self.bf16_mask, self.wy_min_blocks),
 )]
 struct FastDeltaRec {
     site: sites::Delta,
@@ -284,12 +345,7 @@ struct FastDeltaRec {
 }
 
 fn rec_accepts(k: &FastDeltaRec, input: usize, form: &dyn Stored) -> bool {
-    match input {
-        0..=4 => matches_io(((k.bf16_mask >> input) & 1) != 0, form),
-        5 | 6 => form.name() == "u32",
-        7 | 8 => form.name() == "f32",
-        _ => false,
-    }
+    io_accepts(k.bf16_mask, 8, input, form)
 }
 
 fn rec_emits(k: &FastDeltaRec, form: &dyn Stored) -> bool {
@@ -347,43 +403,39 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         chip: &tree.chip,
     };
     let tune = Tune::at(&tree.knobs, target);
-    let wy_min_rows = tune.wy_min_rows();
-    if site.rows.most() >= wy_min_rows && matches!(tree.keeping(), Keeping::Stores) {
-        let wy_min_blocks = tune.wy_min_blocks();
-        let n_chunks = site.rows.most().div_ceil(32).max(1);
-        let scratch_len = n_chunks * site.heads * CHUNK_WORDS;
-        let mut prep_reads: Vec<Read> = site.reads.into_iter().map(Read::Node).collect();
-        prep_reads.extend([Read::Node(slots), Read::Node(positions)]);
-        let d0 = Draft::new(
-            FastDeltaPrep {
-                site,
-                keeping: tree.keeping(),
-                bf16_mask,
-                wy_min_blocks,
-            },
-            prep_reads.clone(),
-            scratch_len,
-        );
-        let mut rec_reads = prep_reads;
-        rec_reads.extend([Read::Draft(0), Read::Kept(idx)]);
-        let d1 = Draft::new(
-            FastDeltaRec {
-                site,
-                keeping: tree.keeping(),
-                bf16_mask,
-                wy_min_blocks,
-            },
-            rec_reads,
-            site.out(),
-        );
-        return Some(vec![d0, d1]);
-    }
     let mut reads: Vec<Read> = site.reads.into_iter().map(Read::Node).collect();
-    reads.extend([Read::Node(slots), Read::Node(positions), Read::Kept(idx)]);
+    reads.extend([Read::Node(slots), Read::Node(positions)]);
+    let keeping = tree.keeping();
+    if site.rows.most() >= tune.wy_min_rows()
+        && matches!(keeping, Keeping::Stores)
+        && tree.compute_at(at) == Compute::Bf16
+    {
+        let wy_min_blocks = tune.wy_min_blocks();
+        let scratch = site.rows.most().div_ceil(32).max(1) * site.heads * CHUNK_WORDS;
+        let prep = FastDeltaPrep {
+            site,
+            keeping,
+            bf16_mask,
+            wy_min_blocks,
+        };
+        let d0 = Draft::new(prep, reads.clone(), scratch);
+        reads.extend([Read::Draft(0), Read::Kept(idx)]);
+        let rec = FastDeltaRec {
+            site,
+            keeping,
+            bf16_mask,
+            wy_min_blocks,
+        };
+        return Some(vec![d0, Draft::new(rec, reads, site.out())]);
+    }
+    reads.push(Read::Kept(idx));
+    let v_split = tune.v_split(|| default_v_split(&site));
+    let cfg = DecCfg::from_site(&site, v_split, tune.dec_min_blocks());
     let kernel = FastDeltaRows {
         site,
-        keeping: tree.keeping(),
+        keeping,
         bf16_mask,
+        cfg,
     };
     Some(vec![Draft::new(kernel, reads, site.out())])
 }
