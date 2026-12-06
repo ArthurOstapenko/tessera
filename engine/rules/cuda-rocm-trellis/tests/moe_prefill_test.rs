@@ -117,10 +117,14 @@ fn run_on(ctx: &GpuCtx, c: PfCase<'_>, mut dev: Device, rule: &str) -> (Vec<f32>
     let g = moe_graph(spec, None);
     let (up_n, gate_n) = fname.split_once('+').unwrap_or((fname, fname));
     let fnames = [up_n, gate_n, up_n];
+    let block_su = knob_specs.iter().any(|k| k.contains("one_slot="));
     for ks in knob_specs {
-        dev.knobs
-            .parse(&format!("picked_trellis_moe_prefill:{ks}"))
-            .unwrap();
+        let full = if ks.contains(':') {
+            (*ks).to_string()
+        } else {
+            format!("picked_trellis_moe_prefill:{ks}")
+        };
+        dev.knobs.parse(&full).unwrap();
     }
     let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
     assert!(
@@ -128,6 +132,11 @@ fn run_on(ctx: &GpuCtx, c: PfCase<'_>, mut dev: Device, rule: &str) -> (Vec<f32>
         "{fname}: {:?}",
         plan.steps.iter().map(|s| s.rule).collect::<Vec<_>>()
     );
+    if knob_specs.iter().any(|k| k.ends_with("one_slot=1")) {
+        let names: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+        let single = |n: &&str| n.starts_with("picked_trellis_prep") && !n.contains("prep2");
+        assert!(names.iter().any(single), "{fname}: {names:?}");
+    }
     if rule == "picked_trellis_moe_prefill" && spec.signs_in && !spec.bf16_w {
         assert!(!plan.steps.iter().any(|s| s.rule == "map"));
     }
@@ -143,7 +152,16 @@ fn run_on(ctx: &GpuCtx, c: PfCase<'_>, mut dev: Device, rule: &str) -> (Vec<f32>
     for (idx, (in_d, out_d)) in dims.into_iter().enumerate() {
         let f = named(fnames[idx]).unwrap();
         let packed = pack_cycled([spec.experts, in_d, out_d], fnames[idx], side, &mut rng);
-        let su = fill_f32(vec![spec.experts, in_d], 1.0, &mut rng);
+        let su = if block_su && idx < 2 {
+            let mut v = Vec::with_capacity(spec.experts * in_d);
+            for _ in 0..spec.experts * in_d / 128 {
+                let s = -(0.005 + rng.draw().abs() * 0.025);
+                v.extend(std::iter::repeat_n(s, 128));
+            }
+            Tensor::f32(vec![spec.experts, in_d], v)
+        } else {
+            fill_f32(vec![spec.experts, in_d], 1.0, &mut rng)
+        };
         let sv = fill_f32(vec![spec.experts, out_d], 0.25, &mut rng);
         let base = (idx * 3) as u32;
         runner
@@ -725,5 +743,47 @@ fn pf_scoped_knobs() {
         let cuda = text.0.iter().find(|s| s.contains("TESSERA_CUDA")).unwrap();
         let pre = cuda.split("#line 1 ").next().unwrap_or("");
         assert_eq!(pre.contains("#define PF_FC1_BLK 3\n"), hit, "{knob}");
+    }
+}
+
+#[test]
+fn pf_one_slot() {
+    let spec = MoeSpec::default();
+    let (e, rows) = (spec.experts, 300usize);
+    let (_, base) = synth_device("trellis_k2_mul1", true, Compute::Bf16);
+    let g = moe_graph(spec, None);
+    let mut on_dev = base.clone().favoring("picked_trellis_prefill");
+    let off = lower(&g, 0, &[(Rows, rows as u64)], &on_dev).unwrap();
+    on_dev.knobs.parse("picked_trellis:one_slot=1").unwrap();
+    let on = lower(&g, 0, &[(Rows, rows as u64)], &on_dev).unwrap();
+    let has = |p: &tessera_lower::Plan, nm: &str| p.steps.iter().any(|s| s.kernel.name() == nm);
+    assert!(has(&off, "picked_trellis_prep2") && !has(&off, "picked_trellis_prep"));
+    assert!(has(&on, "picked_trellis_prep") && !has(&on, "picked_trellis_prep2"));
+    let Some(ctx) = live_gpu() else {
+        return;
+    };
+    let picks: Vec<u32> = (0..rows * 4)
+        .map(|i| ((i * 3 + i / 4) % e) as u32)
+        .collect();
+    let wts = vec![0.25f32; rows * 4];
+    for fname in [
+        "trellis_k2_mul1",
+        "trellis_k4_pmcgx",
+        "trellis_k3_pmul1x_f16",
+    ] {
+        let run_arm = |knobs: &[&str]| {
+            let dev =
+                pf_device(&ctx.1, fname, true, Compute::Bf16).favoring("picked_trellis_prefill");
+            let c = pf_case(spec, fname, knobs, picks.clone(), wts.clone(), None, 0x51A7);
+            run_on(&ctx, c, dev, "picked_trellis_prefill")
+        };
+        let (stock, want) = run_arm(&["picked_trellis:one_slot=0"]);
+        let (one, _) = run_arm(&["picked_trellis:one_slot=1"]);
+        let (c_stock, c_one) = (cosine_f32(&stock, &want), cosine_f32(&one, &want));
+        assert!(one.iter().all(|v| v.is_finite()), "{fname}: non-finite");
+        assert!(
+            c_stock >= 0.99 && c_one >= c_stock - 2e-4,
+            "{fname}: one {c_one} stock {c_stock}"
+        );
     }
 }

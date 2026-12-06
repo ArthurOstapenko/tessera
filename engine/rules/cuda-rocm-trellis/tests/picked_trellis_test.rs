@@ -171,72 +171,30 @@ fn cuda_picked_softcap_selection() {
 #[test]
 fn cuda_picked_prefill_selection() {
     let cuda = cuda_platform();
-    let cases: [(&str, bool, u64, Compute, &[&str]); 9] = [
-        (
-            "trellis_mix_pmcgx",
-            true,
-            512,
-            Compute::Bf16,
-            &["ptr_group", "ptr_prep", "ptr_pre8_pmcgx_t"],
-        ),
-        (
-            "trellis_mix_pmcgx",
-            true,
-            2048,
-            Compute::Bf16,
-            &["ptr_group", "ptr_prep", "ptr_pre16_pmcgx_t"],
-        ),
-        (
-            "trellis_mix_pmcgx",
-            true,
-            2048,
-            Compute::Exact,
-            &["ptr_group", "ptr_pf4_pmcgx_t"],
-        ),
-        (
-            "trellis_k3_pmcgx",
-            true,
-            512,
-            Compute::Bf16,
-            &["ptr_group", "ptr_prep", "ptr_pre8_t"],
-        ),
-        (
-            "trellis_k4_pmcgx",
-            true,
-            2048,
-            Compute::Bf16,
-            &["ptr_group", "ptr_prep", "ptr_pre16_k4_t"],
-        ),
-        (
-            "trellis_mix_pmcgx",
-            false,
-            512,
-            Compute::Bf16,
-            &["ptr_group", "ptr_prep", "ptr_pre8_gen"],
-        ),
-        (
-            "trellis_mix",
-            true,
-            2048,
-            Compute::Bf16,
-            &["ptr_group", "ptr_prep", "ptr_pre16_gen"],
-        ),
+    let cases = [
+        ("trellis_mix_pmcgx", true, 512u64, true, "ptr_pre8_pmcgx_t"),
+        ("trellis_mix_pmcgx", true, 2048, true, "ptr_pre16_pmcgx_t"),
+        ("trellis_mix_pmcgx", true, 2048, false, "ptr_pf4_pmcgx_t"),
+        ("trellis_k3_pmcgx", true, 512, true, "ptr_pre8_t"),
+        ("trellis_k4_pmcgx", true, 2048, true, "ptr_pre16_k4_t"),
+        ("trellis_mix_pmcgx", false, 512, true, "ptr_pre8_gen"),
+        ("trellis_mix", true, 2048, true, "ptr_pre16_gen"),
         (
             "trellis_k4_pmul1x",
             true,
             2048,
-            Compute::Bf16,
-            &["ptr_group", "ptr_prep", "ptr_pre16_k4_pmul1x_t"],
-        ),
-        (
-            "trellis_k4_pmul1x",
             true,
-            2048,
-            Compute::Exact,
-            &["ptr_group", "ptr_pf4_k4_pmul1x"],
+            "ptr_pre16_k4_pmul1x_t",
         ),
+        ("trellis_k4_pmul1x", true, 2048, false, "ptr_pf4_k4_pmul1x"),
     ];
-    for (fname, turned, m, compute, want_entries) in cases {
+    for (fname, turned, m, bf16, last) in cases {
+        let compute = if bf16 { Compute::Bf16 } else { Compute::Exact };
+        let want: Vec<&str> = if bf16 {
+            vec!["ptr_group", "ptr_prep", last]
+        } else {
+            vec!["ptr_group", last]
+        };
         let g = picked_trellis([128, 8, 2304, 1152], turned, true, 0);
         let form = named(fname).unwrap();
         let dev = Device::default()
@@ -245,10 +203,7 @@ fn cuda_picked_prefill_selection() {
             .pinned(Pins::default().pin("w", form));
         let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
         let got = entries(&plan, |rule| rule.starts_with("picked_trellis"));
-        assert_eq!(
-            got, want_entries,
-            "{fname} turned={turned} m={m} compute={compute:?}"
-        );
+        assert_eq!(got, want, "{fname} turned={turned} m={m} {compute:?}");
         let r = explain(&g, 0, &[(Rows, m)], &dev).unwrap();
         assert!(!r.has_fallbacks(), "{fname} m={m}: {}", r.format(10));
     }
@@ -364,27 +319,19 @@ fn cuda_prefill_mix_axis0() {
         ..Recipe::default()
     });
     for bf_w in [false, true] {
-        let p = lower(
-            &moe_mix_graph(8, 4, 1, true, bf_w),
-            0,
-            &[(Rows, 512)],
-            &dev_bf,
-        )
-        .unwrap();
+        let g = moe_mix_graph(8, 4, 1, true, bf_w);
+        let p = lower(&g, 0, &[(Rows, 512)], &dev_bf).unwrap();
         assert_eq!(p.steps.last().unwrap().rule, "picked_trellis_prefill");
         assert!(
             p.steps
                 .iter()
                 .any(|s| s.rule == "picked_trellis_prefill" && s.kernel.order() == Any)
         );
-        assert!(p.steps.iter().any(|s| matches!(
-            s.kernel.source(),
-            Source::Fixed { entry, .. } if entry.ends_with("_mwb")
-        )));
+        assert!(entries(&p, |_| true).iter().any(|e| e.ends_with("_mwb")));
     }
 
     // GPU 512-term F32 accum and parent-override isolation check.
-    let Some((base_settings, platform)) = live_cuda() else {
+    let Some((mut settings, platform)) = live_cuda() else {
         return;
     };
     if platform.row.as_ref().is_none_or(|r| r.mxfp8_tile.is_none()) {
@@ -393,24 +340,18 @@ fn cuda_prefill_mix_axis0() {
     let dir = tessera_testkit::scratch(&format!("trellis-r2-iso-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    for p in [
-        "ptr_prep",
-        "ptr_prep2",
-        "ptr_prep_f16",
-        "ptr_prep2_f16",
-        "ptr_pre8_t",
-        "ptr_pre16_t",
-        "ptr_pre8_pmcgx_t",
-        "ptr_pre16_pmcgx_t",
-        "ptr_pre8_k4_t",
-        "ptr_pre16_k4_t",
-        "ptr_pre8_gen",
-        "ptr_pre16_gen",
-    ] {
-        std::fs::write(dir.join(format!("{p}.cu")), "INVALID;").unwrap();
-        std::fs::write(dir.join(format!("{p}.launch.toml")), "threads = 999999\n").unwrap();
+    for p in ["prep", "prep2", "prep_f16", "prep2_f16"]
+        .into_iter()
+        .chain(["pre8_t", "pre16_t", "pre8_pmcgx_t", "pre16_pmcgx_t"])
+        .chain(["pre8_k4_t", "pre16_k4_t", "pre8_gen", "pre16_gen"])
+    {
+        std::fs::write(dir.join(format!("ptr_{p}.cu")), "INVALID;").unwrap();
+        std::fs::write(
+            dir.join(format!("ptr_{p}.launch.toml")),
+            "threads = 999999\n",
+        )
+        .unwrap();
     }
-    let mut settings = base_settings;
     settings.kernels = Some(dir.clone());
     let (experts, m, form_k3) = (4usize, 2usize, named("trellis_k3_pmcgx").unwrap());
     let mut rng = Noise(0xF32A_CC51);
@@ -428,12 +369,10 @@ fn cuda_prefill_mix_axis0() {
             ]
         })
         .collect();
-    let x_in = Tensor::f32(
-        vec![m, 128],
-        (0..m * 128)
-            .map(|i| 0.5 + 0.005 * (i % 128) as f32)
-            .collect(),
-    );
+    let x_vals: Vec<f32> = (0..m * 128)
+        .map(|i| 0.5 + 0.005 * (i % 128) as f32)
+        .collect();
+    let x_in = Tensor::f32(vec![m, 128], x_vals);
     let dev_gpu = Device::default().on(platform).with(&Recipe {
         pins: moe_pins("trellis_k3_pmcgx", true),
         compute: Compute::Bf16,
@@ -592,31 +531,14 @@ fn cuda_picked_trellis_parity() {
     // Cover bm=8 (ptr_pf1_*): count=16, m=8 -> rows=32.
     let pf1_dims = [16, DIMS[1], DIMS[2], DIMS[3]];
     let mix16 = [2u32, 3, 4, 3, 2, 4, 3, 4, 3, 2, 4, 2, 3, 4, 2, 3];
+    let m16 = Some(&mix16[..]);
     let pf1_cases = [
-        (
-            "trellis_mix_pmcgx",
-            Some(&mix16[..]),
-            true,
-            0u32,
-            "ptr_pf1_pmcgx_t",
-        ),
-        (
-            "trellis_mix_pmcgx",
-            Some(&mix16[..]),
-            false,
-            2,
-            "ptr_pf1_pmcgx_t",
-        ),
-        (
-            "trellis_mix_pmcgx",
-            Some(&mix16[..]),
-            true,
-            4,
-            "ptr_pf1_pmcgx_t",
-        ),
+        ("trellis_mix_pmcgx", m16, true, 0u32, "ptr_pf1_pmcgx_t"),
+        ("trellis_mix_pmcgx", m16, false, 2, "ptr_pf1_pmcgx_t"),
+        ("trellis_mix_pmcgx", m16, true, 4, "ptr_pf1_pmcgx_t"),
         ("trellis_k3_pmcgx", None, true, 0, "ptr_pf1_t"),
         ("trellis_k4_pmcgx", None, true, 0, "ptr_pf1_k4_t"),
-        ("trellis_mix", Some(&mix16[..]), true, 0, "ptr_pf1_gen"),
+        ("trellis_mix", m16, true, 0, "ptr_pf1_gen"),
         ("trellis_k2_pmul1x", None, true, 0, "ptr_pf1_k2_pmul1x"),
         ("trellis_k4_pmul1x", None, true, 0, "ptr_pf1_k4_pmul1x"),
     ];

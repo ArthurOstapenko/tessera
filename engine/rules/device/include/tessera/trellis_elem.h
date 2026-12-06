@@ -425,10 +425,10 @@ TESSERA_FN void run_mma_k2_mul1_mx8(const u8* wg_nxt, bool has_nxt, u64 pol, con
 
 #if defined(TESSERA_CAP_MATMUL)
 // L2-streamed K-loop for k2 mul1 MXFP8.
-template <u32 NT, typename LoadX>
+template <u32 NT, typename LoadX, typename PreMma>
 TESSERA_FN void kloop_k2_mul1_mx8(const u8* gb, u64 sG, u32 blk_per, u32 active_ti, u32 j,
                                   u32 lane, bool keep_l2, u32 btab[2][NT * MX8_TILE],
-                                  float acc[NT][4], LoadX load_x) {
+                                  float acc[NT][4], LoadX load_x, PreMma&& pre) {
 #pragma unroll
     for (u32 ti = 0u; ti < NT; ti++) acc[ti][0] = acc[ti][1] = acc[ti][2] = acc[ti][3] = 0.0f;
     u32 w_off = (j << 6u) + ((lane >> 4u) << 9u) + ((lane & 15u) << 2u);
@@ -451,12 +451,48 @@ TESSERA_FN void kloop_k2_mul1_mx8(const u8* gb, u64 sG, u32 blk_per, u32 active_
             matmul::cp_commit();
             wg += sG;
         }
+        pre(c0, acc);
         run_mma_k2_mul1_mx8<NT>(wg, has_nxt, pol, btab[bst], lane, i0, i1, sh, active_ti, raw, acc);
     }
 }
 #endif
 
 #endif
+
+// Keeps accumulators in units of the block's scale ratio.
+template <u32 NT>
+struct block_rescale {
+    const float* su;
+    const float* sd;
+    u32 blocks;
+    float cur = 1.0f, nxt = 1.0f;
+    TESSERA_FN float at(u32 c) const { return su[c << 7u] / sd[c << 7u]; }
+    TESSERA_FN block_rescale(const float* p, const float* d, u32 n) : su(p), sd(d), blocks(n) {
+        if (su != nullptr) nxt = at(0u);
+    }
+    TESSERA_FN void operator()(u32 c0, float acc[NT][4]) {
+        if (su == nullptr) return;
+        float s = nxt;
+        if (c0 + 1u < blocks) nxt = at(c0 + 1u);
+        s = (s == 0.0f) ? 1e-20f : s;
+        float r = cur / s;
+        cur = s;
+#pragma unroll
+        for (u32 ti = 0u; ti < NT; ti++) {
+            acc[ti][0] *= r; acc[ti][1] *= r; acc[ti][2] *= r; acc[ti][3] *= r;
+        }
+    }
+    TESSERA_FN void finish(float acc[NT][4]) {
+        if (su == nullptr) return;
+#pragma unroll
+        for (u32 ti = 0u; ti < NT; ti++) {
+            acc[ti][0] *= cur; acc[ti][1] *= cur; acc[ti][2] *= cur; acc[ti][3] *= cur;
+        }
+    }
+};
+
+template <u32 NT>
+TESSERA_FN void no_rescale(u32, float[NT][4]) {}
 
 }  // namespace trellis
 }  // namespace tessera
