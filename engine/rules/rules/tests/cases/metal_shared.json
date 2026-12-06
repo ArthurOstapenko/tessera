@@ -1,0 +1,47 @@
+[
+  {
+    "name": "metal_hc_block_m4",
+    "graph": {"hyper": {"rows": 4, "count": 4, "hidden": 64, "bounded": false, "head": false}},
+    "sizes": {},
+    "platform": {"mock": {"backend": "metal", "arch": "applegpu_g16g", "name": "Apple M4", "units": 10, "bandwidth": 120000000000.0, "msl_bfloat": true, "tensor_ops": true}},
+    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"all": [{"kernel": "hc_pre_mix"}, {"kernel": "hc_post"}]},
+    "tol": {"abs": 0.0001, "peak": 0.0}
+  },
+  {
+    "name": "metal_resid_gate_m4",
+    "graph": {"gate": {"branch": "add", "weights": false, "scaled": false, "width": 256, "max_rows": 64, "eps": 1e-06, "post_norm": "weighted", "out_norm": "weighted", "swap_add": false, "outputs": ["out", "x"]}},
+    "sizes": {"Rows": 8},
+    "platform": {"mock": {"backend": "metal", "arch": "applegpu_g16g", "name": "Apple M4", "units": 10, "bandwidth": 120000000000.0, "msl_bfloat": true, "tensor_ops": true}},
+    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 0.5, "weights": 0.5},
+    "spread": [],
+    "want": {"kernel": "add_norm_resid_gate"},
+    "tol": {"abs": 0.0005, "peak": 0.0}
+  },
+  {
+    "name": "metal_rms_gather_mix_m4",
+    "graph": {"rms_mix": {"top_k": 4, "experts": 8, "width": 64, "max_rows": 8, "table_weight": false}},
+    "sizes": {"Rows": 4},
+    "platform": {"mock": {"backend": "metal", "arch": "applegpu_g16g", "name": "Apple M4", "units": 10, "bandwidth": 120000000000.0, "msl_bfloat": true, "tensor_ops": true}},
+    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"kernel": "rms_gather_mix"},
+    "tol": {"abs": 0.0001, "peak": 0.0}
+  }
+]

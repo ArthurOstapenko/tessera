@@ -1,0 +1,46 @@
+[
+  {
+    "name": "tiled_bf16_prefill_m4",
+    "graph": {"narrow": {"k": 256, "n": 256, "epi": "plain", "prep": false, "batch": 0, "keep_product": false, "max_rows": 128}},
+    "sizes": {"Rows": 32},
+    "platform": {"mock": {"backend": "metal", "arch": "applegpu_g16g", "name": "Apple M4", "units": 10, "bandwidth": 120000000000.0, "msl_bfloat": true, "tensor_ops": true}},
+    "pins": {"weights": "bf16", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "bf16",
+    "knobs": [],
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 0.5, "weights": 0.5},
+    "spread": [],
+    "want": {"kernel": "tiled_metal_bf16"},
+    "tol": {"abs": 0.25, "peak": 0.02}
+  },
+  {
+    "name": "tiled_bf16_swiglu_m4",
+    "graph": {"swiglu": {"k": 256, "n": 256, "max_rows": 128, "flip": false}},
+    "sizes": {"Rows": 32},
+    "platform": {"mock": {"backend": "metal", "arch": "applegpu_g16g", "name": "Apple M4", "units": 10, "bandwidth": 120000000000.0, "msl_bfloat": true, "tensor_ops": true}},
+    "pins": {"weights": "bf16", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "bf16",
+    "knobs": [],
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 0.5, "weights": 0.5},
+    "spread": [],
+    "want": {"kernel": "tiled_metal_bf16"},
+    "tol": {"abs": 0.3, "peak": 0.02}
+  },
+  {
+    "name": "tiled_no_bfloat_declines_m1",
+    "graph": {"narrow": {"k": 256, "n": 256, "epi": "plain", "prep": false, "batch": 0, "keep_product": false, "max_rows": 128}},
+    "sizes": {"Rows": 32},
+    "platform": {"mock": {"backend": "metal", "arch": "applegpu_g13g", "name": "Apple M1", "units": 8, "bandwidth": 68250000000.0, "msl_bfloat": false}},
+    "pins": {"weights": "bf16", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "bf16",
+    "knobs": [],
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 0.5, "weights": 0.5},
+    "spread": [],
+    "want": {"decline": "tiled_metal"}
+  }
+]

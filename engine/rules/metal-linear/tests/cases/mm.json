@@ -1,0 +1,62 @@
+[
+  {
+    "name": "mm_f16_prefill_m4",
+    "graph": {"narrow": {"k": 128, "n": 128, "epi": "plain", "prep": false, "batch": 0, "keep_product": false, "max_rows": 128}},
+    "sizes": {"Rows": 71},
+    "platform": {"mock": {"backend": "metal", "arch": "applegpu_g16g", "name": "Apple M4", "units": 10, "bandwidth": 120000000000.0, "msl_bfloat": true, "tensor_ops": true}},
+    "pins": {"weights": "f16", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 0.5, "weights": 0.5},
+    "spread": [],
+    "want": {"kernel": "mm_metal"},
+    "tol": {"abs": 0.05, "peak": 0.005}
+  },
+  {
+    "name": "mm_int4_g32_prefill_m4",
+    "graph": {"narrow": {"k": 128, "n": 128, "epi": "plain", "prep": false, "batch": 0, "keep_product": false, "max_rows": 128}},
+    "sizes": {"Rows": 37},
+    "platform": {"mock": {"backend": "metal", "arch": "applegpu_g16g", "name": "Apple M4", "units": 10, "bandwidth": 120000000000.0, "msl_bfloat": true, "tensor_ops": true}},
+    "pins": {"weights": "int4_g32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 0.5, "weights": 0.5},
+    "spread": [],
+    "want": {"kernel": "mm_metal"},
+    "tol": {"abs": 0.5, "peak": 0.01}
+  },
+  {
+    "name": "mm_mxfp8_prefill_m4",
+    "graph": {"narrow": {"k": 128, "n": 128, "epi": "plain", "prep": false, "batch": 0, "keep_product": false, "max_rows": 128}},
+    "sizes": {"Rows": 37},
+    "platform": {"mock": {"backend": "metal", "arch": "applegpu_g16g", "name": "Apple M4", "units": 10, "bandwidth": 120000000000.0, "msl_bfloat": true, "tensor_ops": true}},
+    "pins": {"weights": "mxfp8", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 0.5, "weights": 0.5},
+    "spread": [],
+    "want": {"kernel": "mm_metal"},
+    "tol": {"abs": 0.4, "peak": 0.01}
+  },
+  {
+    "name": "mm_q8_0_prefill_m4",
+    "graph": {"narrow": {"k": 128, "n": 128, "epi": "plain", "prep": false, "batch": 0, "keep_product": false, "max_rows": 128}},
+    "sizes": {"Rows": 37},
+    "platform": {"mock": {"backend": "metal", "arch": "applegpu_g16g", "name": "Apple M4", "units": 10, "bandwidth": 120000000000.0, "msl_bfloat": true, "tensor_ops": true}},
+    "pins": {"weights": "q8_0", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 0.5, "weights": 0.5},
+    "spread": [],
+    "want": {"kernel": "mm_metal"},
+    "tol": {"abs": 0.15, "peak": 0.005}
+  }
+]

@@ -27,6 +27,6 @@ const KERNELS: &[&str] = &[
 
 #[test]
 fn cuda_kernels_cases_match() {
-    let cases_dir = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/cases"));
-    tessera_rule_cases::testing::check_dir(cases_dir, KERNELS);
+    let cases_dir = tessera_rule_cases::testing::cases_dir(env!("CARGO_MANIFEST_DIR"));
+    tessera_rule_cases::testing::check_dir(&cases_dir, KERNELS);
 }

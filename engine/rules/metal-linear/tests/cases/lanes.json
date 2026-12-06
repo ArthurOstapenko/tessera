@@ -1,0 +1,32 @@
+[
+  {
+    "name": "lanes_bf16_wide_m4",
+    "graph": {"narrow": {"k": 1024, "n": 1024, "epi": "plain", "prep": false, "batch": 0, "keep_product": false, "max_rows": 64}},
+    "sizes": {"Rows": 1},
+    "platform": {"mock": {"backend": "metal", "arch": "applegpu_g16g", "name": "Apple M4", "units": 10, "bandwidth": 120000000000.0, "msl_bfloat": true, "tensor_ops": true}},
+    "pins": {"weights": "bf16", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "bf16",
+    "knobs": [],
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 0.5, "weights": 0.5},
+    "spread": [],
+    "want": {"kernel": "lanes_metal_bf16"},
+    "tol": {"abs": 0.05, "peak": 0.005}
+  },
+  {
+    "name": "lanes_f32_decode_m4",
+    "graph": {"narrow": {"k": 512, "n": 512, "epi": "plain", "prep": false, "batch": 0, "keep_product": false, "max_rows": 64}},
+    "sizes": {"Rows": 4},
+    "platform": {"mock": {"backend": "metal", "arch": "applegpu_g16g", "name": "Apple M4", "units": 10, "bandwidth": 120000000000.0, "msl_bfloat": true, "tensor_ops": true}},
+    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 0.5, "weights": 0.5},
+    "spread": [],
+    "want": {"kernel": "lanes_metal"},
+    "tol": {"abs": 0.001, "peak": 0.001}
+  }
+]

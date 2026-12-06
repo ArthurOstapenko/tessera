@@ -109,7 +109,7 @@ pub enum Graph {
 pub enum Target {
     /// The host this test runs on.
     Host,
-    Mock(Mock),
+    Mock(Box<Mock>),
 }
 
 /// A GPU platform the pick check imitates.
@@ -129,10 +129,21 @@ pub struct Mock {
     pub group_threads: Option<usize>,
     /// Replaces the base `group_bytes`.
     pub group_bytes: Option<usize>,
+    /// The fp16 matrix tile, if the device has one.
+    #[serde(default)]
+    pub fp16_tile: Option<[usize; 3]>,
     /// The bf16 matrix tile, if the device has one.
+    #[serde(default)]
     pub bf16_tile: Option<[usize; 3]>,
     /// The block-scaled mxfp8 tile, if the device has one.
+    #[serde(default)]
     pub mxfp8_tile: Option<[usize; 3]>,
+    /// Whether the Metal compiler supports MSL 3.1 bfloat tiles.
+    #[serde(default)]
+    pub msl_bfloat: bool,
+    /// Whether MSL 4.0 tensor ops run on matrix units.
+    #[serde(default)]
+    pub tensor_ops: bool,
 }
 
 /// Forms of weights, activations, kept rows and outputs, by name.
@@ -468,8 +479,15 @@ impl Mock {
     /// The shared base limits, then this case's limits.
     fn limits(&self) -> Limits {
         let mut limits = Limits::assumed();
-        limits.group_bytes = 48 * 1024;
-        limits.dynamic_group_bytes = 99 * 1024;
+        if self.backend == "metal" {
+            limits.group_bytes = 32 * 1024;
+            limits.dynamic_group_bytes = 0;
+        } else {
+            limits.group_bytes = 48 * 1024;
+            limits.dynamic_group_bytes = 99 * 1024;
+        }
+        limits.msl_bfloat = self.msl_bfloat;
+        limits.tensor_ops = self.tensor_ops;
         if let Some(lanes) = self.lanes {
             limits.lanes = lanes;
         }
@@ -498,7 +516,9 @@ impl Mock {
         plat.name.clone_from(&self.name);
         plat.units = self.units;
         plat.bandwidth = self.bandwidth;
+        plat.integrated = self.backend == "metal";
         if let Some(row) = plat.row.as_mut() {
+            row.fp16_tile = self.fp16_tile;
             row.bf16_tile = self.bf16_tile;
             row.mxfp8_tile = self.mxfp8_tile;
         }
