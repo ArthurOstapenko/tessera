@@ -6,8 +6,8 @@ use tessera_cuda_linear as _;
 
 use tessera_device_linear as _;
 
-use common::{act_in, assert_close, avoids, cuda_gb10, cuda_settings, gpu_out, names, rand_tensor};
-use common::{ref_out, step_entry, step_text, with_knobs};
+use common::{act_in, assert_close, avoids, cuda_gb10, cuda_settings, cuda_sized, gpu_out, names};
+use common::{rand_tensor, ref_out, step_entry, step_text, with_knobs};
 use tessera_graph::DimName::Rows;
 use tessera_graph::{DType, Dim, DimExpr, Graph, PathSeg, TensorType};
 use tessera_interp::Tensor;
@@ -54,13 +54,26 @@ fn linear_graph(n: u64, k: u64, bf16_in: bool, relu2: bool) -> Graph {
 #[test]
 fn mxfp8_decode_wins_gb10() {
     let gb10 = cuda_gb10("sm_121a");
+    let sm120 = cuda_sized("sm_120", "NVIDIA RTX 5090", 170, 1792e9, Some(true));
 
-    // Wide decode (C=1..4): Q, O, L0, and head.
+    // GB10 M=1 picks fast_gemv_mxfp8 while sm_120 keeps cuda_mxfp8_decode.
+    for bf16 in [false, true] {
+        let (dev_gb10, dev_120) = (mxfp8_dev(&gb10, bf16), mxfp8_dev(&sm120, bf16));
+        for (n, k) in [(2048u64, 8192u64), (8192, 2048), (8192, 8192)] {
+            let g = linear_graph(n, k, bf16, false);
+            let p_gb10 = lower(&g, 0, &[(Rows, 1)], &dev_gb10).expect("lowers");
+            assert_eq!(p_gb10.steps[0].kernel.name(), "fast_gemv_mxfp8");
+            let p_120 = lower(&g, 0, &[(Rows, 1)], &dev_120).expect("lowers");
+            assert_eq!(
+                (p_120.steps[0].kernel.name(), step_entry(&p_120.steps[0])),
+                ("cuda_mxfp8_decode", "cuda_mxfp8_dec_wide_m1")
+            );
+        }
+    }
+
+    // Wide decode (C=2..4) keeps cuda_mxfp8_decode on GB10.
     let wide_cases = [
-        (1u64, 2048u64, 8192u64, "cuda_mxfp8_dec_wide_m1", 512usize),
-        (1, 8192, 2048, "cuda_mxfp8_dec_wide_m1", 2048),
-        (1, 8192, 8192, "cuda_mxfp8_dec_wide_m1", 2048),
-        (2, 2048, 8192, "cuda_mxfp8_dec_wide_m2", 512),
+        (2u64, 2048u64, 8192u64, "cuda_mxfp8_dec_wide_m2", 512usize),
         (3, 2048, 8192, "cuda_mxfp8_dec_wide_m3", 512),
         (4, 2048, 8192, "cuda_mxfp8_dec_wide_m4", 512),
         (4, 8192, 2048, "cuda_mxfp8_dec_wide_m4", 2048),
@@ -74,19 +87,16 @@ fn mxfp8_decode_wins_gb10() {
             let plan = lower(&g, 0, &[(Rows, rows)], &dev).expect("lowers");
             assert_eq!(plan.steps.len(), 1, "bf16={bf16} {rows}x{n}x{k}");
             let step = &plan.steps[0];
-            assert_eq!(step.kernel.name(), "cuda_mxfp8_decode");
-            assert_eq!(step_entry(step), want_entry);
+            assert_eq!(
+                (step.kernel.name(), step_entry(step)),
+                ("cuda_mxfp8_decode", want_entry)
+            );
             assert_eq!(
                 step.kernel.shape(),
-                Some(Shape::Grid {
-                    across: want_across,
-                    down: 1,
-                    threads: 128,
-                })
+                Some(Shape::grid((want_across, 1), 128))
             );
             let launches = step.kernel.launches(step);
-            assert_eq!(launches.len(), 1);
-            assert_eq!(launches[0].args.len(), 7);
+            assert_eq!((launches.len(), launches[0].args.len()), (1, 7));
         }
     }
 
@@ -106,15 +116,13 @@ fn mxfp8_decode_wins_gb10() {
             let plan = lower(&g, 0, &[(Rows, rows)], &dev).expect("lowers");
             assert_eq!(plan.steps.len(), 1, "bf16={bf16} {rows}x{n}x{k}");
             let step = &plan.steps[0];
-            assert_eq!(step.kernel.name(), "cuda_mxfp8_decode_narrow");
-            assert_eq!(step_entry(step), want_entry);
+            assert_eq!(
+                (step.kernel.name(), step_entry(step)),
+                ("cuda_mxfp8_decode_narrow", want_entry)
+            );
             assert_eq!(
                 step.kernel.shape(),
-                Some(Shape::Grid {
-                    across: n as usize,
-                    down: 1,
-                    threads: want_threads,
-                })
+                Some(Shape::grid((n as usize, 1), want_threads))
             );
         }
     }
@@ -122,80 +130,52 @@ fn mxfp8_decode_wins_gb10() {
 
 #[test]
 fn mxfp8_decode_keeps_rules() {
-    let gb10 = cuda_gb10("sm_121a");
-    let dev = mxfp8_dev(&gb10, false);
-
-    // m=1 narrow (64x8192) keeps cuda_gemv_mxfp8_narrow, and 256x8192 stays off cuda_mxfp8_decode.
-    let g_thin = linear_graph(64, 8192, false, false);
-    let p_thin = lower(&g_thin, 0, &[(Rows, 1)], &dev).expect("lowers");
-    assert_eq!(p_thin.steps[0].kernel.name(), "cuda_gemv_mxfp8_narrow");
-    let g_nar = linear_graph(256, 8192, false, false);
-    let p_nar = lower(&g_nar, 0, &[(Rows, 1)], &dev).expect("lowers");
-    assert!(avoids(&p_nar, "cuda_mxfp8_decode"));
-
-    // m=1 ReLU^2 (8192x8192) keeps fast_gemv_mxfp8_relu2.
-    let g_r2 = linear_graph(8192, 8192, false, true);
-    let p_r2 = lower(&g_r2, 0, &[(Rows, 1)], &dev).expect("lowers");
-    assert_eq!(p_r2.steps[0].kernel.name(), "fast_gemv_mxfp8_relu2");
-
-    // Prefill (m=256) never selects cuda_mxfp8_decode.
-    let g_pre = linear_graph(2048, 8192, false, false);
-    let p_pre = lower(&g_pre, 0, &[(Rows, 256)], &dev).expect("lowers");
-    assert!(avoids(&p_pre, "cuda_mxfp8_decode"));
-
-    // Explicit fast_gemv_mxfp8 knob yields back to fast_gemv_mxfp8.
-    let mut dev_k1 = dev.clone();
+    let dev = mxfp8_dev(&cuda_gb10("sm_121a"), false);
+    let run = |m, n, k, r2, d: &Device| {
+        lower(&linear_graph(n, k, false, r2), 0, &[(Rows, m)], d).expect("lowers")
+    };
+    let name = |m, n, k, r2, d: &Device| run(m, n, k, r2, d).steps[0].kernel.name();
+    let off = |m, n, d: &Device| assert!(avoids(&run(m, n, 8192, false, d), "cuda_mxfp8_decode"));
+    assert_eq!(name(1, 64, 8192, false, &dev), "cuda_gemv_mxfp8_narrow");
+    off(1, 256, &dev);
+    assert_eq!(name(1, 8192, 8192, true, &dev), "fast_gemv_mxfp8_relu2");
+    off(256, 2048, &dev);
+    // Explicit fast_gemv_mxfp8 knob yields back on sm_120.
+    let mut dev_k1 = mxfp8_dev(
+        &cuda_sized("sm_120", "NVIDIA RTX 5090", 170, 1792e9, Some(true)),
+        false,
+    );
     dev_k1.knobs.parse("fast_gemv_mxfp8:warps=8").unwrap();
-    let g_q = linear_graph(2048, 8192, false, false);
-    let p_k1 = lower(&g_q, 0, &[(Rows, 1)], &dev_k1).expect("lowers");
-    assert_eq!(p_k1.steps[0].kernel.name(), "fast_gemv_mxfp8");
-
-    // Explicit fast_mm_mxfp8 knob yields back from cuda_mxfp8_decode on m=4.
+    assert_eq!(name(1, 2048, 8192, false, &dev_k1), "fast_gemv_mxfp8");
+    // Explicit fast_mm_mxfp8 knob yields back on m=4.
     let mut dev_k4 = dev;
     dev_k4.knobs.parse("fast_mm_mxfp8_sk:splits=4").unwrap();
-    let p_k4 = lower(&g_q, 0, &[(Rows, 4)], &dev_k4).expect("lowers");
-    assert!(avoids(&p_k4, "cuda_mxfp8_decode"));
+    off(4, 2048, &dev_k4);
 }
 
 #[test]
 fn decode_rejects_bf16_mid() {
-    let gb10 = cuda_gb10("sm_121a");
-    let mx8 = named("mxfp8").expect("mxfp8 form");
-    let bf16_mid = Pins::default()
-        .pin("w", mx8)
-        .activations(BF16_FORM)
-        .outputs(F32_FORM);
-    let f32_mid = Pins::default()
-        .pin("w", mx8)
-        .activations(F32_FORM)
-        .outputs(BF16_FORM);
-
+    let (gb10, mx8) = (cuda_gb10("sm_121a"), named("mxfp8").expect("mxfp8 form"));
+    let pins = |a, o| Pins::default().pin("w", mx8).activations(a).outputs(o);
+    let (bf16_mid, f32_mid) = (pins(BF16_FORM, F32_FORM), pins(F32_FORM, BF16_FORM));
+    let plan = |n, bf, p: &Pins, rule| {
+        let dev = Device::default()
+            .on(gb10.clone())
+            .pinned(p.clone())
+            .favoring(rule);
+        lower(&linear_graph(n, 8192, bf, true), 0, &[(Rows, 2)], &dev).expect("lowers")
+    };
     for (n, want_rule) in [
         (2048u64, "cuda_mxfp8_decode"),
         (256, "cuda_mxfp8_decode_narrow"),
     ] {
-        // Pinned BF16 intermediates must stay unfused.
-        let g_mid = linear_graph(n, 8192, true, true);
-        let dev_mid = Device::default()
-            .on(gb10.clone())
-            .pinned(bf16_mid.clone())
-            .favoring(want_rule);
-        let p_mid = lower(&g_mid, 0, &[(Rows, 2)], &dev_mid).expect("lowers");
-        assert!(
-            p_mid.steps.len() > 1,
-            "n={n} must keep BF16 intermediate unfused, got {:?}",
-            names(&p_mid)
+        let p_mid = plan(n, true, &bf16_mid, want_rule);
+        assert!(p_mid.steps.len() > 1, "n={n} got {:?}", names(&p_mid));
+        let p_f32 = plan(n, false, &f32_mid, want_rule);
+        assert_eq!(
+            (p_f32.steps.len(), p_f32.steps[0].kernel.name()),
+            (1, want_rule)
         );
-
-        // F32 intermediates with BF16 output fuse cleanly.
-        let g_f32 = linear_graph(n, 8192, false, true);
-        let dev_f32 = Device::default()
-            .on(gb10.clone())
-            .pinned(f32_mid.clone())
-            .favoring(want_rule);
-        let p_f32 = lower(&g_f32, 0, &[(Rows, 2)], &dev_f32).expect("lowers");
-        assert_eq!(p_f32.steps.len(), 1, "n={n} F32 mid should fuse");
-        assert_eq!(p_f32.steps[0].kernel.name(), want_rule);
     }
 }
 
@@ -211,12 +191,11 @@ fn case_rule(entry: &str) -> &'static str {
 
 fn cuda_run_case(settings: &Settings, bf16: bool, c: Case, w_t: &Tensor, x: &[f32]) -> Vec<f32> {
     let (rows, n, k, entry) = c;
-    let rule = case_rule(entry);
     let mx8 = named("mxfp8").expect("mxfp8 form");
     let act = if bf16 { BF16_FORM } else { F32_FORM };
     let dev = Device::guess(settings)
         .pinned(Pins::default().pin("w", mx8).activations(act).outputs(act))
-        .favoring(rule);
+        .favoring(case_rule(entry));
     let g = linear_graph(n as u64, k as u64, bf16, false);
     let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).expect("lower");
     assert_eq!(plan.steps.len(), 1, "bf16={bf16} {rows}x{n}x{k}");
@@ -282,14 +261,15 @@ fn decode_knobs() {
             .next()
             .unwrap()
     };
-    let p0 = run(1, 2048, 8192, None, &[]);
-    let p1 = run(1, 2048, 8192, None, &["evict=0", "wide_m1_min_blocks=12"]);
+    let fav = Some("cuda_mxfp8_decode");
+    let p0 = run(1, 2048, 8192, fav, &[]);
+    let p1 = run(1, 2048, 8192, fav, &["evict=0", "wide_m1_min_blocks=12"]);
     assert!(!head(&p0).contains("MXD_EVICT") && !head(&p0).contains("MXD_WIDE_"));
     assert!(head(&p1).contains("#define MXD_EVICT 0"));
     assert!(head(&p1).contains("#define MXD_WIDE_M1_BLK 12"));
     assert_ne!(p0.steps[0].kernel.load_key(), p1.steps[0].kernel.load_key());
     let w8 = &["wide_warps=8", "wide_m1_min_blocks=12"];
-    let pw8 = run(1, 2048, 8192, None, w8);
+    let pw8 = run(1, 2048, 8192, fav, w8);
     assert!(head(&pw8).contains("#define MXD_WIDE_WARPS 8"));
     assert!(head(&pw8).contains("#define MXD_WIDE_M1_BLK 6"));
     assert_eq!(
@@ -315,39 +295,26 @@ fn decode_knobs() {
 #[test]
 fn mxfp8_decode_scale_finite() {
     let mx8 = named("mxfp8").expect("mxfp8 form");
-    let w_val = 2.0f32.powi(-96);
-    let x_val = 2.0f32.powi(125);
-    let want = 2.0f32.powi(29);
+    let (w_val, x_val, want) = (2.0f32.powi(-96), 2.0f32.powi(125), 2.0f32.powi(29));
     // Tiny weight times huge activation stays finite when pre-scaled.
     assert_eq!(mx8.roundtrip(&[w_val; 32])[0], w_val);
     let Some(settings) = cuda_settings() else {
         return;
     };
-    let cases: [Case; 4] = [
-        (1, 1024, 2048, "cuda_mxfp8_dec_wide_m1"),
-        (2, 1024, 2048, "cuda_mxfp8_dec_wide_m2"),
-        (2, 256, 2048, "cuda_mxfp8_dec_nar4_m2"),
-        (2, 256, 4096, "cuda_mxfp8_dec_nar8_m2"),
-    ];
     for bf16 in [false, true] {
-        for c in cases {
+        for c in [
+            (1, 1024, 2048, "cuda_mxfp8_dec_wide_m1"),
+            (2, 1024, 2048, "cuda_mxfp8_dec_wide_m2"),
+            (2, 256, 2048, "cuda_mxfp8_dec_nar4_m2"),
+            (2, 256, 4096, "cuda_mxfp8_dec_nar8_m2"),
+        ] {
             let (rows, n, k, entry) = c;
-            let mut w_raw = vec![0.0f32; n * k];
+            let (mut w_raw, mut x_raw) = (vec![0.0f32; n * k], vec![0.0f32; rows * k]);
             w_raw[0] = w_val;
-            let mut x_raw = vec![0.0f32; rows * k];
-            for r in 0..rows {
-                x_raw[r * k] = x_val;
-            }
+            (0..rows).for_each(|r| x_raw[r * k] = x_val);
             let w_t = Tensor::f32(vec![n, k], mx8.roundtrip(&w_raw));
             let got = cuda_run_case(&settings, bf16, c, &w_t, &x_raw);
-            for r in 0..rows {
-                assert_eq!(
-                    got[r * n],
-                    want,
-                    "{entry} bf16={bf16} row={r}: got={}",
-                    got[r * n]
-                );
-            }
+            (0..rows).for_each(|r| assert_eq!(got[r * n], want, "{entry} bf16={bf16} row={r}"));
         }
     }
 }

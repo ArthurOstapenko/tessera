@@ -137,14 +137,8 @@ pub(crate) fn check_bounds(m: usize, n: usize, k: usize) -> Option<()> {
     ),
     load = dec_load,
     load_key = load_key((
-        self.kind,
-        self.dims,
-        self.mode,
-        self.bf16,
-        self.form.name(),
-        self.wide_warps,
-        self.evict,
-        self.min_blocks,
+        (self.kind, self.dims, self.mode, self.bf16, self.gb10),
+        (self.form.name(), self.wide_warps, self.evict, self.min_blocks),
     )),
     unproven,
 )]
@@ -157,6 +151,7 @@ struct CudaMxfp8Decode {
     wide_warps: usize,
     evict: Option<u32>,
     min_blocks: Option<u32>,
+    gb10: bool,
 }
 
 fn dec_source(k: &CudaMxfp8Decode) -> Source {
@@ -228,6 +223,12 @@ fn dec_load(k: &CudaMxfp8Decode, _: usize) -> Option<Load> {
         DecKind::Nar8 => (2, 4096.0),
     };
     let held = HELD[ki][(m - 1).min(3) * 2 + usize::from(!x_bf16)];
+    let gb10_m1 = k.gb10 && m == 1;
+    let x_loads = if gb10_m1 {
+        if x_bf16 { 2.0 } else { 4.0 }
+    } else {
+        0.03125 * (m as f64)
+    };
     Some(Load {
         threads: groups * threads,
         group: threads,
@@ -235,9 +236,9 @@ fn dec_load(k: &CudaMxfp8Decode, _: usize) -> Option<Load> {
         trip: Ops {
             float: (20 * m) as f64,
             int: 16.0,
-            loads: 1.03125 + 0.03125 * (m as f64),
+            loads: 1.03125 + x_loads,
             width: 16.0,
-            fresh: 1.0,
+            fresh: if gb10_m1 { 0.9 } else { 1.0 },
             shared: 1.0,
             held,
             e4m3: 16.0,
@@ -338,6 +339,7 @@ fn propose_m1_wide(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         wide_warps,
         evict: tune.evict().map(|v| v as u32),
         min_blocks: clamp_blk(tune.wide_m1_min_blocks(), 48, wide_warps),
+        gb10: tree.chip.starts_with("sm_121"),
     };
     Some(vec![Draft::new(kernel, [x, w], n)])
 }
@@ -409,6 +411,7 @@ fn draft_mm(
         wide_warps,
         evict: tune.evict().map(|v| v as u32),
         min_blocks,
+        gb10: tree.chip.starts_with("sm_121"),
     };
     let reads = [base.x, base.w].into_iter().chain(epi.other);
     Some(vec![Draft::new(kernel, reads, base.m * base.n)])

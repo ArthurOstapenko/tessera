@@ -144,10 +144,13 @@ fn mxfp8_narrow_lower() {
         );
     }
 
-    for (tag, p) in [("sm_120", sm120), ("gb10", gb10)] {
+    for (tag, p, want) in [
+        ("sm_120", sm120, "cuda_mxfp8_decode"),
+        ("gb10", gb10, "fast_gemv_mxfp8"),
+    ] {
         let wide = lower_names(p, 1, &[2048], 8192, true, 0);
         assert!(
-            wide.contains(&"cuda_mxfp8_decode") && !wide.contains(&"cuda_gemv_mxfp8_narrow"),
+            wide.contains(&want) && !wide.contains(&"cuda_gemv_mxfp8_narrow"),
             "{tag} wide {wide:?}"
         );
         let batch = lower_names(p, 2, &[256], 8192, true, 0);
