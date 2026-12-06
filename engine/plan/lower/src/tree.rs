@@ -1,10 +1,11 @@
 //! An entry as trees: values with one reader join it.
 
 mod own;
+mod pin;
 
 use crate::Extent;
 use crate::Share;
-use crate::form::{F32_FORM, FP8_FORM, INT4_FORM, Load, Pins, Site};
+use crate::form::{F32_FORM, FP8_FORM, INT4_FORM, Load, Pins};
 use crate::kernels::MapStage;
 use crate::recipe::{Compute, Knobs};
 use crate::rule::Rule;
@@ -15,7 +16,7 @@ pub use own::{kept_row_widths, sliding_ring, sliding_ring_slack};
 use std::collections::HashMap;
 use tessera_codegen::kept::Layout;
 use tessera_graph::{
-    Composite, DType, DimName, Graph, Lower, NodeId, Op, Parts, Pin, Placement, Region, Role,
+    Composite, DType, DimName, Graph, Lower, NodeId, Op, Parts, Placement, Region, Role, Select,
     Shape, Stage, View,
 };
 
@@ -122,6 +123,10 @@ pub struct Tree<'a> {
     roots: Vec<bool>,
     /// The entry's outputs, with each one's graph shape.
     pub outputs: Vec<(T, Vec<usize>)>,
+    /// Pinned storage form for each entry output slot.
+    pub(crate) output_forms: Vec<&'static dyn Load>,
+    /// Gather stages whose wire stays f32 for masked top-k.
+    f32_wires: Vec<T>,
     /// Elements, shape and type of each input port.
     pub ports: Vec<(usize, Vec<usize>, DType)>,
     /// The sizes this tree was viewed at.
@@ -196,70 +201,6 @@ macro_rules! map_arm {
 }
 
 tessera_graph::stages!(map_stages);
-
-/// The pinned form for a float node or stage.
-fn pinned_form(
-    pins: &Pins,
-    op: &Op,
-    stage: Option<&Stage>,
-    role: Option<Role>,
-    in_moe: bool,
-) -> &'static dyn Load {
-    if matches!(op, Op::Append(_)) {
-        return pins.kept;
-    }
-    if let Some(role) = role {
-        if role == Role::Logits
-            && let Some(form) = pins.site_form(Site::Logits)
-        {
-            return form;
-        }
-        return pins.outputs;
-    }
-    let facts = stage.map(Stage::facts);
-    if facts.is_some_and(|f| f.lower == Lower::Crossing) {
-        return if pins.activations.name() == "bf16" {
-            pins.activations
-        } else {
-            F32_FORM
-        };
-    }
-    let routed = in_moe && pins.site_form(Site::Router).is_some();
-    let pin = facts.map(|f| f.pin).filter(|p| *p != Pin::Plain);
-    let site = match pin.unwrap_or(op.facts().pin) {
-        Pin::Norm => Some(Site::Norm),
-        Pin::Prob if routed => Some(Site::Router),
-        Pin::Prob => Some(Site::Softmax),
-        Pin::Residual if routed => Some(Site::Router),
-        Pin::Residual => Some(Site::Residual),
-        Pin::Router => Some(Site::Router),
-        Pin::Attention => Some(Site::Attention),
-        Pin::Matmul => Some(Site::Matmul),
-        Pin::Plain if in_moe => Some(Site::Router),
-        Pin::Plain => None,
-    };
-    site.and_then(|s| pins.site_form(s))
-        .unwrap_or(pins.activations)
-}
-
-/// Output role per graph node, propagated back through reshapes.
-fn output_roles(g: &Graph, entry: usize) -> Vec<Option<Role>> {
-    let mut roles = vec![None; g.nodes.len()];
-    for o in &g.entries[entry].outputs {
-        if matches!(o.role, Role::Calib(_)) {
-            continue;
-        }
-        let mut id = o.node.0 as usize;
-        loop {
-            roles[id] = Some(o.role);
-            let Op::View(View::Reshape(_)) = g.nodes[id].op else {
-                break;
-            };
-            id = g.nodes[id].args[0].0 as usize;
-        }
-    }
-    roles
-}
 
 /// Which graph nodes lie inside a MoE region.
 fn moe_nodes(g: &Graph) -> Vec<bool> {
@@ -400,18 +341,26 @@ impl<'a> Tree<'a> {
             return Err(Unsupported::Wants(entry).into());
         }
         let wanted = e.outputs.iter().enumerate().filter(|(i, _)| wants.has(*i));
-        let outputs: Vec<usize> = wanted.map(|(_, o)| o.node.0 as usize).collect();
+        let outputs: Vec<usize> = wanted.clone().map(|(_, o)| o.node.0 as usize).collect();
+        let all: Vec<usize> = e.outputs.iter().map(|o| o.node.0 as usize).collect();
+        let full = needed(g, &all);
         let mut roots = outputs.clone();
         if wants != Wants::ALL {
             // Keep every append a full launch would make.
-            let all: Vec<usize> = e.outputs.iter().map(|o| o.node.0 as usize).collect();
-            let full = needed(g, &all);
             roots.extend((0..g.nodes.len()).filter(|&i| full[i] && g.nodes[i].op.keeps()));
         }
-        let needed = needed(g, &roots);
-        let roles = output_roles(g, entry);
+        let needed = match wants == Wants::ALL {
+            true => full.clone(),
+            false => needed(g, &roots),
+        };
+        let base_pins = pins;
+        let labels = (!pins.spots.is_empty()).then(|| crate::recipe::labels(g));
+        let mut spotted: HashMap<&str, Pins> = HashMap::new();
+        let (roles, role_clash) =
+            pin::output_roles(g, entry, base_pins, labels.as_deref(), &mut spotted);
         let in_moe = moe_nodes(g);
         let exact = own::exact_f32(g);
+        let masked_topk = pin::masked_topk_f32(g, &full, parts.ranks());
         let wants_int4 = pins.kept.name() == "int4"
             || pins
                 .spots
@@ -430,6 +379,8 @@ impl<'a> Tree<'a> {
             is_output: Vec::new(),
             roots: Vec::new(),
             outputs: Vec::new(),
+            output_forms: Vec::new(),
+            f32_wires: Vec::new(),
             ports: Vec::new(),
             sizes: sizes.to_vec(),
             kept,
@@ -467,10 +418,6 @@ impl<'a> Tree<'a> {
         let mut turned: Vec<Option<[T; 3]>> = vec![None; g.nodes.len()];
         // Sliced views of replicated nodes for owned readers.
         let mut sliced: HashMap<(T, usize, usize), T> = HashMap::new();
-        // Spot pins, built once per label.
-        let base_pins = pins;
-        let labels = (!pins.spots.is_empty()).then(|| crate::recipe::labels(g));
-        let mut spotted: HashMap<&str, Pins> = HashMap::new();
         for i in (0..g.nodes.len()).filter(|i| needed[*i]) {
             let pins: &Pins = match &labels {
                 Some(l) => spotted
@@ -503,7 +450,13 @@ impl<'a> Tree<'a> {
                         _ => INT4_FORM,
                     }
                 }
-                _ if exact[i] => F32_FORM,
+                Op::Append(_) => pins.kept,
+                _ if exact[i] || role_clash[i] => F32_FORM,
+                Op::Mask(_) | Op::View(_) | Op::Select(Select::Gather | Select::Take)
+                    if masked_topk[i].is_some() =>
+                {
+                    F32_FORM
+                }
                 Op::View(View::Concat) if n.ty.placement == Placement::Partial => {
                     let f = tree.node(args[0]).form;
                     let same = |&a| tree.node(a).form.name() == f.name();
@@ -511,19 +464,13 @@ impl<'a> Tree<'a> {
                 }
                 Op::View(View::Slice { .. }) if roles[i].is_none() => match tree.node(args[0]) {
                     s if s.term == Term::Stage(Stage::AllReduce) => s.form,
-                    _ => pinned_form(pins, &n.op, None, None, in_moe[i]),
+                    _ => pin::pinned_form(pins, &n.op, None, None, in_moe[i]),
                 },
-                op => pinned_form(pins, op, None, roles[i], in_moe[i]),
+                op => pin::pinned_form(pins, op, None, roles[i], in_moe[i]),
             };
             // Kernels read whole blocks, so a row holds whole ones.
-            if !shape.last().is_none_or(|k| k.is_multiple_of(form.align())) {
-                let (form, align) = (form.name(), form.align());
-                return Err(Unsupported::Align {
-                    node: i,
-                    form,
-                    align,
-                }
-                .into());
+            if !matches!(n.op, Op::Row(_)) {
+                pin::check_align(i, &shape, form)?;
             }
             let rotated = |a: &NodeId| turned[a.0 as usize].is_some();
             let read = |(j, a): (usize, &NodeId)| rotated(a) && (n.op != Op::Matmul || j != 1);
@@ -572,23 +519,29 @@ impl<'a> Tree<'a> {
                     let (mut cur, mut rest) = (args[0], args[1..].iter());
                     // One rank holds the whole value already.
                     let crossing = |s: &Stage| s.facts().lower == Lower::Crossing;
-                    let stages: Vec<&Stage> =
-                        r.0.iter().filter(|s| ranks > 1 || !crossing(s)).collect();
+                    let stages: Vec<(usize, &Stage)> =
+                        r.0.iter()
+                            .enumerate()
+                            .filter(|(_, s)| ranks > 1 || !crossing(s))
+                            .collect();
                     let wired = n.numerics.and_then(|num| num.wire).is_some();
                     let needs_wire = stages
                         .iter()
-                        .any(|s| matches!(s, Stage::AllReduce | Stage::ReduceScatter));
+                        .any(|(_, s)| matches!(s, Stage::AllReduce | Stage::ReduceScatter));
                     if needs_wire && !wired {
                         return Err(Unsupported::Wire { node: i }.into());
                     }
-                    let has_cross = stages.iter().any(|s| crossing(s));
+                    let has_cross = stages.iter().any(|(_, s)| crossing(s));
                     let mut crossed = !has_cross;
                     let (in_shape, in_extents) = (
                         tree.node(args[0]).shape.clone(),
                         tree.node(args[0]).extents.clone(),
                     );
-                    let last = stages.len().saturating_sub(1);
-                    for (idx, stage) in stages.into_iter().enumerate() {
+                    let last_emit = stages
+                        .iter()
+                        .rposition(|(_, s)| !matches!(s, Stage::OwnRows));
+                    let keep_from = masked_topk[i];
+                    for (idx, (orig_idx, stage)) in stages.into_iter().enumerate() {
                         if matches!(stage, Stage::OwnRows) {
                             crossed = true;
                             let whole = tree.node(cur).shape[0];
@@ -604,19 +557,28 @@ impl<'a> Tree<'a> {
                         let operand = (stage.operands() == 1).then(|| rest.next());
                         let operand = operand.flatten().copied();
                         let stage_args = [cur].into_iter().chain(operand).collect();
-                        let stage_role = (idx == last).then_some(roles[i]).flatten();
+                        let is_last = Some(idx) == last_emit;
+                        let stage_role = is_last.then_some(roles[i]).flatten();
+                        let masked = keep_from.is_some_and(|k| orig_idx >= k);
+                        let keep_f32 = masked || (is_last && role_clash[i]);
                         let stage_form = match n.ty.dtype.is_float() {
-                            true if exact[i] => F32_FORM,
-                            true => pinned_form(pins, &n.op, Some(stage), stage_role, in_moe[i]),
+                            true if exact[i] || keep_f32 => F32_FORM,
+                            true => {
+                                pin::pinned_form(pins, &n.op, Some(stage), stage_role, in_moe[i])
+                            }
                             false => tessera_codegen::form::of(n.ty.dtype),
                         };
                         let (sh, ex) = match crossed {
                             true => (shape.clone(), extents.clone()),
                             false => (in_shape.clone(), in_extents.clone()),
                         };
+                        pin::check_align(i, &sh, stage_form)?;
                         let term = Term::Stage(stage.clone());
                         let node = Node::new(term, stage_args, (sh, ex), stage_form, from);
                         cur = tree.add(node, None);
+                        if masked && matches!(stage, Stage::GatherRows) {
+                            tree.f32_wires.push(cur);
+                        }
                     }
                     cur
                 }
@@ -651,13 +613,17 @@ impl<'a> Tree<'a> {
             }
         }
         tree.index_kept();
-        for o in outputs {
+        for (_, out) in wanted {
+            let o = out.node.0 as usize;
             let t = tree.at[o].expect("outputs are needed");
-            tree.readers[t.0 as usize] += 1;
-            tree.is_output[t.0 as usize] = true;
+            (tree.readers[t.0 as usize], tree.is_output[t.0 as usize]) =
+                (tree.readers[t.0 as usize] + 1, true);
             let shape = sized(g, sizes, upto, &g.nodes[o].ty.shape)?;
+            let ps = (base_pins, labels.as_deref(), &spotted);
+            let f = pin::output_form(&tree, out, &role_clash, &masked_topk, &exact, ps)?;
             tree.outputs
                 .push((t, shape.iter().map(Extent::most).collect()));
+            tree.output_forms.push(f);
         }
         tree.roots = (0..len)
             .map(|i| {
@@ -763,9 +729,14 @@ impl<'a> Tree<'a> {
         self.node(t).form.bytes(self.elements(t))
     }
 
-    /// The wire dtype of the cross-rank sum at `t`.
+    /// Wire dtype for collectives, f32 for masked top-k gathers.
     pub fn wire(&self, t: T) -> Option<DType> {
-        self.g.node(self.node(t).from).numerics?.wire
+        let wire = self.g.node(self.node(t).from).numerics?.wire?;
+        Some(if self.f32_wires.contains(&t) {
+            DType::F32
+        } else {
+            wire
+        })
     }
 
     /// The INT4 records beside screened BF16 rows `t`.

@@ -1,7 +1,7 @@
 //! Model graph trimming and rule-fusion lowering checks.
 
 use tessera_graph::DimName::{Context, Rows, Seqs};
-use tessera_graph::{DType, Op, Parts, shard_mode};
+use tessera_graph::{DType, Dim, Mask, Op, Parts, Role, TensorType, shard_mode};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{BF16_FORM, INT4_FORM, named};
 use tessera_lower::{Cluster, Device, Limits, Pins, Plan, Platform, Recipe, Settings, lower};
@@ -15,7 +15,7 @@ use tessera_rules as _;
 use tessera_run_device::testing::{host, runs};
 use tessera_testkit::{Noise, weights};
 use tessera_trace::DimName::Picks;
-use tessera_trace::Norm;
+use tessera_trace::{EntryKind, Model, Norm, Port};
 
 fn step_feeds(rows: &[(u32, u32, u32)]) -> Vec<Tensor> {
     let n = rows.len();
@@ -524,8 +524,8 @@ fn bf16_edges_stay() {
         ..Platform::assumed(Limits::assumed())
     };
     for (tag, g, recipe, rows, want_casts) in [
-        ("glm53 m=1", &g_mla, &r_mla, 1u64, 2usize),
-        ("glm53 m=64", &g_mla, &r_mla, 64u64, 2usize),
+        ("glm53 m=1", &g_mla, &r_mla, 1u64, 0usize),
+        ("glm53 m=64", &g_mla, &r_mla, 64u64, 0usize),
         ("qwen3 m=1", &g_qwen, &r_qwen, 1u64, 0usize),
         ("qwen3 m=64", &g_qwen, &r_qwen, 64u64, 0usize),
     ] {
@@ -706,4 +706,54 @@ fn mla_int4_runs() {
             }
         }
     }
+}
+
+#[test]
+fn masked_topk_plans() {
+    use tessera_lower::{Cache, Site, Wants};
+    use {DType::*, EntryKind::Step, Role::*};
+    let (all, sz, rw) = (Wants::ALL, &[(Rows, 4)], |g: &_, r| Wants::role(g, 0, r));
+    let mk = || Model::new(vec![Dim::bounded(Rows, 8)]);
+    let ty = |d, k: u64| TensorType::new(vec![Rows.into(), k.into()], d);
+    let p = |role, d, k| Port { role, ty: ty(d, k) };
+    let af = |q: &Plan| (q.steps[0].rule, q.steps[0].write.form.name());
+    let of = |q: &Plan| q.outputs.last().unwrap().slot.form.name();
+    let d = |pins: Pins| Device::guess(&host()).pinned(pins);
+    let pl = |f| d(Pins::default().site(Site::Logits, f));
+    let (dl, do_) = (pl(BF16_FORM), d(Pins::default().outputs(BF16_FORM)));
+    let ag = |n: u64, tk: bool, sh: bool| {
+        let m = mk();
+        let [x, b] = m.entry(Step, [p(Tokens, F32, n), p(Allowed, U32, n.div_ceil(32))]);
+        let k = x.allow(&b);
+        let i = k.top_k(1u64);
+        let o = [(Keys, &i), (Logits, &k), (Tokens, &k)];
+        m.finish_many(&o[usize::from(!tk)..2 + usize::from(sh)])
+    };
+    for (tk, sh) in [(true, false), (false, false), (false, true), (true, true)] {
+        let (g, mut c) = (ag(16, tk, sh), Cache::default());
+        let (k, dev) = (usize::from(tk), if sh { &do_ } else { &dl });
+        for w in [all, rw(&g, Logits)] {
+            let q = c.wanting(&g, 0, w, sz, &[], dev).unwrap().0;
+            assert_eq!((af(q), of(q)), (("allow", ["bf16", "f32"][k]), "bf16"));
+            let same = w != all || !sh || q.outputs[k].slot.buffer == q.outputs[k + 1].slot.buffer;
+            assert!(w != all || (count(q, "narrow") == k && same));
+        }
+    }
+    let (dm, m, mut cm) = (pl(named("mxfp8").unwrap()), mk(), Cache::default());
+    assert!(lower(&ag(17, true, false), 0, sz, &dm).is_err());
+    let s = m.entry(Step, [p(Tokens, F32, 32)])[0].mask(Mask::Causal);
+    let r = s.reshape(vec![Rows * 2u64, 16u64.into()]);
+    let lo = r.reshape(vec![Rows.into(), 32u64.into()]);
+    let mid = m.finish([(Keys, &s.top_k(1u64)), (Logits, &lo)]);
+    let mut mo = |w| of(cm.wanting(&mid, 0, w, sz, &[], &dm).unwrap().0);
+    assert_eq!((mo(all), mo(rw(&mid, Logits))), ("mxfp8", "mxfp8"));
+    let (m, mut ca) = (mk(), Cache::default());
+    let da = d(Pins::default().activations(BF16_FORM));
+    let ins = [p(Tokens, F32, 16), p(Allowed, U32, 1), p(Positions, U32, 8)];
+    let [x, b, i] = m.entry(Step, ins);
+    let k = x.allow(&b);
+    let (t, s) = (k.take(&i), k.slice(1, 0u64, 8u64));
+    let g = m.finish([(Keys, &t.top_k(1u64)), (Tokens, &s.top_k(1u64))]);
+    let mut aw = |r| af(ca.wanting(&g, 0, rw(&g, r), sz, &[], &da).unwrap().0);
+    assert_eq!((aw(Keys), aw(Tokens)), (("allow", "f32"), ("allow", "f32")));
 }

@@ -365,11 +365,13 @@ fn select_with(
         };
         vals[t.0 as usize] = Some(made);
     }
-    for (t, shape) in &tree.outputs {
+    let mut cast = HashMap::new();
+    for ((t, shape), &want) in tree.outputs.iter().zip(&tree.output_forms) {
         let val = vals[t.0 as usize].expect("outputs have values");
         let val = e.bring(val, EDGE);
-        let want = tree.node(*t).form;
-        let val = e.as_form(val, want);
+        let val = *cast
+            .entry((val, want.name()))
+            .or_insert_with(|| e.as_form(val, want));
         e.out.outputs.push((val, shape.clone()));
     }
     if let Some(favor) = device.required_favor()

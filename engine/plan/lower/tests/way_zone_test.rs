@@ -440,3 +440,186 @@ fn knob_explain_trace() {
         && r.from == "entry"));
     assert!(lower(&g, 0, &[(Rows, 8)], &dev).is_ok());
 }
+
+/// Masked scores feeding top-k stay f32 regardless of narrow pins.
+#[test]
+fn masked_topk_f32() {
+    use Stage::{Allow, Causal, GatherRows, OwnRows, Scale, Softmax};
+    use tessera_graph::{Mask, Numerics, Parts, Select, View, verify};
+    use tessera_lower::form::{BF16_FORM, F32_FORM};
+    use tessera_lower::{Site, Unsupported::Align};
+
+    let (f32_n, bf16_n, all) = (F32_FORM.name(), BF16_FORM.name(), Wants::ALL);
+    let (n0, n1, n2, n3) = (NodeId(0), NodeId(1), NodeId(2), NodeId(3));
+    let f2 = |k: u64| TensorType::new(vec![Rows.into(), k.into()], DType::F32);
+    let u2 = |k: u64| TensorType::new(vec![Rows.into(), k.into()], DType::U32);
+    let own = |mut t: TensorType| {
+        t.placement = Placement::Owned { axis: 0 };
+        t
+    };
+    let push = |g: &mut Graph, op: Op, args, ty| {
+        let numerics = op.reduces().then(Numerics::default);
+        g.nodes.push(Node {
+            op,
+            args,
+            ty,
+            numerics,
+        });
+        NodeId(g.nodes.len() as u32 - 1)
+    };
+    let row = |s: &[Stage]| Op::Row(Row(s.to_vec()));
+    let tk = || Op::Select(Select::TopK { k: 4u64.into() });
+    let add_in = |g: &mut Graph, role, ty: TensorType| {
+        let port = g.entries[0].inputs.len() as u32;
+        g.entries[0].inputs.push(Port {
+            role,
+            ty: ty.clone(),
+        });
+        push(g, Op::Input { entry: 0, port }, vec![], ty)
+    };
+    let add_out = |g: &mut Graph, role, node| g.entries[0].outputs.push(Output { role, node });
+    let set_tk = |g: &mut Graph, x, ty| g.entries[0].outputs[0].node = push(g, tk(), vec![x], ty);
+    let build = |c: bool, r: bool, t: bool, cols: u64| {
+        let (mut g, ft) = (Graph::new(vec![Dim::bounded(Rows, 8)]), f2(cols));
+        g.entries.push(Entry {
+            kind: EntryKind::Step,
+            inputs: vec![],
+            outputs: vec![],
+        });
+        let mut a = vec![add_in(&mut g, Role::Tokens, ft.clone())];
+        if c {
+            let pt = TensorType::new([Rows], DType::U32);
+            a.push(add_in(&mut g, Role::Positions, pt));
+        }
+        let mop = if c {
+            row(&[Causal])
+        } else {
+            Op::Mask(Mask::Causal)
+        };
+        let mut cur = push(&mut g, mop, a, ft.clone());
+        if r {
+            let rop = Op::View(View::Reshape(ft.shape.clone()));
+            cur = push(&mut g, rop, vec![cur], ft.clone());
+        }
+        let s1 = row(&[Scale(1.0)]);
+        let (op, ot, role) = if t {
+            (tk(), u2(4), Role::Keys)
+        } else {
+            (s1, ft, Role::Tokens)
+        };
+        let out = push(&mut g, op, vec![cur], ot);
+        add_out(&mut g, role, out);
+        g
+    };
+    let (one, two) = (Parts::even(1), Parts::even(2));
+    let p_bf = Pins::default().activations(BF16_FORM);
+    let p_sm = Pins::default().site(Site::Softmax, BF16_FORM);
+    let p_out = Pins::default().outputs(BF16_FORM);
+    fn upto<'a>(g: &'a Graph, w: Wants, p: &Pins, r: &Parts) -> Result<Tree<'a>, Error> {
+        let k = Device::default().kept;
+        Tree::upto(g, 0, w, &[(Rows, 4)], &[], p, k, r, 0)
+    }
+    fn ok<'a>(g: &'a Graph, p: &Pins, r: &Parts) -> Tree<'a> {
+        upto(g, Wants::ALL, p, r).unwrap()
+    }
+    let st = |t: &Tree<'_>, s| {
+        let m = Term::Stage(s);
+        T((0..t.len())
+            .find(|&i| t.node(T(i as u32)).term == m)
+            .unwrap() as u32)
+    };
+    let sf = |t: &Tree<'_>, s| t.node(st(t, s)).form.name();
+    let mf = |g: &Graph, w, p: &Pins, r: &Parts| {
+        let t = upto(g, w, p, r).unwrap();
+        let is_m = |n: &Term| matches!(n, Term::Op(Op::Mask(_)) | Term::Stage(Causal | Allow));
+        let i = (0..t.len()).find(|&i| is_m(&t.node(T(i as u32)).term));
+        t.node(T(i.unwrap() as u32)).form.name()
+    };
+    for c in [false, true] {
+        for r in [false, true] {
+            let g = build(c, r, true, 16);
+            assert_eq!(mf(&g, all, &p_bf, &one), f32_n);
+            assert_eq!(mf(&g, all, &p_sm, &one), f32_n);
+        }
+        let b = build(c, false, false, 16);
+        assert_eq!(mf(&b, all, &p_bf, &one), bf16_n);
+        assert_eq!(mf(&b, all, &p_sm, &one), f32_n);
+    }
+    // Earlier row stages keep their own site pins.
+    let mut g = build(true, false, true, 16);
+    g.nodes[2].op = row(&[Softmax, Causal]);
+    g.nodes[2].numerics = Some(Numerics::default());
+    let t = ok(&g, &p_sm, &one);
+    assert_eq!((sf(&t, Softmax), sf(&t, Causal)), (bf16_n, f32_n));
+    // Trailing OwnRows keeps causal f32 on single and multi rank.
+    let mut el = build(true, false, true, 16);
+    el.nodes[2].op = row(&[Causal, OwnRows]);
+    (el.nodes[2].ty, el.nodes[3].ty) = (own(f2(16)), own(u2(4)));
+    add_out(&mut el, Role::Logits, n2);
+    for (w, p, r) in [
+        (all, &p_bf, &one),
+        (all, &p_bf, &two),
+        (Wants::role(&el, 0, Role::Logits), &p_out, &two),
+        (all, &p_out, &two),
+    ] {
+        assert_eq!(mf(&el, w, p, r), f32_n);
+    }
+    // Standalone OwnRows, empty Row, and GatherRows keep f32 and wire.
+    let mut sep = build(true, false, true, 16);
+    sep.nodes.pop();
+    let own_id = push(&mut sep, row(&[OwnRows]), vec![n2], own(f2(16)));
+    set_tk(&mut sep, own_id, own(u2(4)));
+    assert_eq!(mf(&sep, all, &p_bf, &one), f32_n);
+    assert_eq!(mf(&sep, all, &p_bf, &two), f32_n);
+    sep.nodes[3].op = row(&[]);
+    assert_eq!(mf(&sep, all, &p_bf, &one), f32_n);
+    (sep.nodes[2].op, sep.nodes[2].ty) = (row(&[OwnRows, Causal]), own(f2(16)));
+    (sep.nodes[3].op, sep.nodes[3].ty) = (row(&[GatherRows]), f2(16));
+    sep.nodes[3].numerics = Some(Numerics {
+        wire: Some(DType::Bf16),
+        ..Default::default()
+    });
+    sep.nodes.pop();
+    let bits = add_in(&mut sep, Role::Allowed, u2(1));
+    let al = push(&mut sep, row(&[Allow]), vec![n3, bits], f2(16));
+    set_tk(&mut sep, al, u2(4));
+    verify(&sep).unwrap();
+    let gt = ok(&sep, &p_bf, &two);
+    assert_eq!(gt.wire(st(&gt, GatherRows)), Some(DType::F32));
+    assert_eq!([Causal, GatherRows, Allow].map(|s| sf(&gt, s)), [f32_n; 3]);
+    (sep.nodes[2].op, sep.nodes[2].args) = (row(&[OwnRows, Scale(1.0)]), vec![n0]);
+    verify(&sep).unwrap();
+    let ug = ok(&sep, &Pins::default(), &two);
+    assert_eq!(ug.wire(st(&ug, GatherRows)), Some(DType::Bf16));
+    assert_eq!(sf(&ug, Allow), f32_n);
+    // Fused consecutive masks stay f32 while earlier stages stay narrow.
+    let mut fused = build(true, false, true, 16);
+    let bf = add_in(&mut fused, Role::Allowed, u2(1));
+    let fop = row(&[Scale(0.5), Causal, Allow]);
+    let fid = push(&mut fused, fop, vec![n0, n1, bf], f2(16));
+    set_tk(&mut fused, fid, u2(4));
+    verify(&fused).unwrap();
+    for r in [&one, &two] {
+        let ft = ok(&fused, &p_bf, r);
+        let got = [Scale(0.5), Causal, Allow].map(|s| sf(&ft, s));
+        assert_eq!(got, [bf16_n, f32_n, f32_n]);
+    }
+    // OwnRows logits pin does not round a separate top-k input.
+    let mut og = build(false, false, true, 16);
+    og.nodes[1].op = row(&[Scale(2.0)]);
+    let own_n = push(&mut og, row(&[OwnRows]), vec![n1], own(f2(16)));
+    add_out(&mut og, Role::Logits, own_n);
+    verify(&og).unwrap();
+    let pl = Pins::default().site(Site::Logits, BF16_FORM);
+    assert_eq!(sf(&ok(&og, &pl, &one), Scale(2.0)), f32_n);
+    // Unaligned earlier stage in multi-stage row still fails align.
+    let mut bad = build(true, false, true, 17);
+    bad.nodes[2].op = row(&[Softmax, Causal]);
+    bad.nodes[2].numerics = Some(Numerics::default());
+    let pm = Pins::default().activations(named("mxfp8").unwrap());
+    let err = upto(&bad, all, &pm, &one);
+    assert!(matches!(
+        err,
+        Err(Error::Unsupported(Align { form: "mxfp8", .. }))
+    ));
+}
