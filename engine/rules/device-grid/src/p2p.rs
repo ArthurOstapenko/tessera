@@ -86,6 +86,7 @@ tessera_knobs::knob_table! {
     min_blocks, knob 1..=16, unset;
     crossover = CROSS[0], knob 0..=MAX_BYTES as u64;
     scatter_crossover = CROSS[1], knob 0..=MAX_BYTES as u64;
+    intel_spins = INTEL_SPINS, knob 1..=usize::MAX as u64;
 }
 
 /// Rank-local launch knobs and group-wide schedule thresholds.
@@ -94,6 +95,7 @@ pub(crate) struct P2pKnobs {
     pub grid: Option<usize>,
     pub min_blocks: Option<usize>,
     pub cross: [usize; 2],
+    pub intel_spins: usize,
 }
 
 /// Resolves local launch knobs by `chip`, protocol thresholds group-wide.
@@ -106,6 +108,7 @@ pub(crate) fn resolve_knobs(knobs: &Knobs, arch: &str) -> P2pKnobs {
         grid: local.grid(),
         min_blocks: local.min_blocks(),
         cross: [group.crossover(), group.scatter_crossover()],
+        intel_spins: local.intel_spins(),
     }
 }
 pub(crate) const LARGE_GRID: u32 = 16;
@@ -113,6 +116,17 @@ const COLLECT_GRID_MAX: u32 = 64;
 const COLLECT_GRID_BYTES: usize = 1 << 20;
 /// Ranks may still load when the first sum starts.
 const TIMEOUT: Duration = Duration::from_secs(120);
+/// Default Intel spin budget per wait.
+pub(crate) const INTEL_SPINS: usize = 5_000_000;
+
+/// Kernel timeout units: Intel counts spins, others count timer ticks.
+pub(crate) fn spin_limit(intel: bool, ticks: f64, spins: u64) -> u64 {
+    if intel {
+        spins
+    } else {
+        (TIMEOUT.as_secs_f64() * ticks) as u64
+    }
+}
 
 /// Schedule choice for P2P transfers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -407,7 +421,11 @@ where
         let seq = DeviceBuffer::alloc(ctx, size_of::<u64>() + crate::TIMING_BYTES)?;
         seq.zero()?;
         ctx.upload(seq.device_ptr(), &BASE.to_ne_bytes())?;
-        let timeout_ticks = (TIMEOUT.as_secs_f64() * ctx.ticks()) as u64;
+        let timeout_ticks = spin_limit(
+            D::BACKEND == Gpu::Intel,
+            ctx.ticks(),
+            resolved.intel_spins as u64,
+        );
 
         Ok(P2p {
             ctx: ctx.clone(),
