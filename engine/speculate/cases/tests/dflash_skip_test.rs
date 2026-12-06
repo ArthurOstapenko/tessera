@@ -196,3 +196,9 @@ fn dflash_staged_d2d_parity() {
 fn dflash_online_ttt() {
     tessera_speculate_cases::testing::run_ttt_checks();
 }
+
+#[test]
+fn dflash_adaptive_no_drift() {
+    tessera_speculate_cases::testing::drift::kimi_prose_calibration();
+    tessera_speculate_cases::testing::drift::kimi_concave_no_drift();
+}

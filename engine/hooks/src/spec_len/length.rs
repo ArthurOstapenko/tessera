@@ -20,10 +20,16 @@ pub(super) const SKIP_MAX: usize = 16;
 /// Wire tag for mid-request timing sync across ranks.
 const TIMING_SYNC_TAG: u32 = 3;
 
-const EWMA_ALPHA: f64 = 0.2;
+const EWMA_ALPHA: f64 = 0.15;
 const MAX_VALID_MS: f64 = 10_000.0;
 const OUTLIER_RESEED: u8 = 3;
 const MAX_PACKED_DRAFT_US: u32 = (1 << 22) - 1;
+const STALE_HALF_LIFE: f64 = 32.0;
+const FRESH_WINDOW: u32 = 64;
+const EXPIRE_TICKS: u32 = 512;
+const DEFAULT_GAMMA: f64 = 0.75;
+const GAMMAS: [f64; 6] = [0.55, 0.65, 0.75, 0.85, 0.92, 1.0];
+const ZERO_STREAK_SKIP: u8 = 5;
 
 /// Chooses draft lengths. Ranks name a choice by its index.
 pub(super) trait Length: Sync {
@@ -169,49 +175,46 @@ struct TimedSample {
     ewma: f64,
     prev_ms: f64,
     count: u32,
+    last_tick: u32,
     outliers: u8,
 }
 
 impl TimedSample {
-    fn observe(&mut self, ms: f64) -> bool {
+    fn observe(&mut self, ms: f64, tick: u32) -> bool {
         if !ms.is_finite() || ms <= 0.0 || ms > MAX_VALID_MS {
             return false;
         }
         if self.count == 0 {
-            self.prev_ms = ms;
-            self.count = 1;
-            self.outliers = 0;
+            (self.prev_ms, self.count, self.outliers) = (ms, 1, 0);
             return false;
         }
         if self.count == 1 {
-            if ms >= 0.25 * self.prev_ms && ms <= 4.0 * self.prev_ms {
-                self.ewma = ms;
-                self.prev_ms = ms;
-                self.count = 2;
-                self.outliers = 0;
+            if ms >= 0.5 * self.prev_ms && ms <= 2.0 * self.prev_ms {
+                (self.ewma, self.prev_ms) = (self.prev_ms.min(ms), ms);
+                (self.count, self.last_tick, self.outliers) = (2, tick, 0);
                 return true;
             }
             self.prev_ms = ms;
             return false;
         }
-        if ms > 3.0 * self.ewma + 5.0 || ms < 0.25 * self.ewma {
-            if self.outliers > 0 && ms >= 0.25 * self.prev_ms && ms <= 4.0 * self.prev_ms {
-                self.outliers = self.outliers.saturating_add(1);
+        if ms > 1.5 * self.ewma + 5.0 || ms < 0.5 * self.ewma {
+            let steady = self.outliers > 0 && ms >= 0.5 * self.prev_ms && ms <= 2.0 * self.prev_ms;
+            self.outliers = if steady {
+                self.outliers.saturating_add(1)
             } else {
-                self.outliers = 1;
-            }
+                1
+            };
             self.prev_ms = ms;
-            if self.outliers >= OUTLIER_RESEED {
-                self.ewma = ms;
-                self.outliers = 0;
-                self.count = self.count.saturating_add(1);
-                return true;
+            if self.outliers < OUTLIER_RESEED {
+                return false;
             }
-            return false;
+            (self.ewma, self.outliers, self.last_tick) = (ms, 0, tick);
+            self.count = self.count.saturating_add(1);
+            return true;
         }
-        self.outliers = 0;
-        self.ewma += EWMA_ALPHA * (ms - self.ewma);
-        self.prev_ms = ms;
+        let cap = 0.25 * self.ewma;
+        self.ewma += EWMA_ALPHA * (ms - self.ewma).clamp(-cap, cap);
+        (self.prev_ms, self.outliers, self.last_tick) = (ms, 0, tick);
         self.count = self.count.saturating_add(1);
         true
     }
@@ -220,16 +223,16 @@ impl TimedSample {
         (self.count >= 2 && self.ewma.is_finite() && self.ewma > 0.0).then_some(self.ewma)
     }
 
-    fn from_wire(ms: f64) -> Self {
-        if ms.is_finite() && ms > 0.0 {
-            Self {
-                ewma: ms,
-                prev_ms: ms,
-                count: 2,
-                outliers: 0,
-            }
-        } else {
-            Self::default()
+    fn from_wire(ms: f64, last_tick: u32) -> Self {
+        if !ms.is_finite() || ms <= 0.0 {
+            return Self::default();
+        }
+        Self {
+            ewma: ms,
+            prev_ms: ms,
+            count: 2,
+            last_tick,
+            outliers: 0,
         }
     }
 
@@ -243,11 +246,26 @@ impl TimedSample {
         if self.count < 2 || other.count > self.count {
             *self = other;
         } else if other.count == self.count && other.outliers > self.outliers {
-            self.outliers = other.outliers;
-            self.prev_ms = other.prev_ms;
+            (self.outliers, self.prev_ms) = (other.outliers, other.prev_ms);
         } else {
             self.ewma += EWMA_ALPHA * (other.ewma - self.ewma);
         }
+    }
+}
+
+/// Enforces non-decreasing order via weighted pool-adjacent-violators regression.
+fn pava(vals: &mut [f64], wts: &[f64]) {
+    let (mut blk, mut n) = ([(0usize, 0usize, 0.0f64, 0.0f64); MAX_K + 2], 0usize);
+    for i in 0..vals.len() {
+        (blk[n], n) = ((i, i, vals[i], wts[i]), n + 1);
+        while n >= 2 && blk[n - 2].2 > blk[n - 1].2 {
+            let ((s1, _, v1, w1), (_, e2, v2, w2)) = (blk[n - 2], blk[n - 1]);
+            let tw = w1 + w2;
+            (blk[n - 2], n) = ((s1, e2, (v1 * w1 + v2 * w2) / tw, tw), n - 1);
+        }
+    }
+    for &(s, e, val, _) in &blk[..n] {
+        vals[s..=e].fill(val);
     }
 }
 
@@ -256,60 +274,77 @@ impl TimedSample {
 pub struct StepTiming {
     verify: [TimedSample; MAX_K + 2],
     draft: TimedSample,
+    tick: u32,
 }
 
 impl StepTiming {
+    fn age(&self, s: TimedSample) -> u32 {
+        self.tick.saturating_sub(s.last_tick)
+    }
+
+    fn freshness(&self, s: TimedSample) -> f64 {
+        0.5f64.powf(self.age(s) as f64 / STALE_HALF_LIFE)
+    }
+
+    fn evict_stale(&mut self) {
+        let fresh = (1..=MAX_K + 1)
+            .filter(|&r| {
+                self.verify[r].value().is_some() && self.age(self.verify[r]) <= FRESH_WINDOW / 2
+            })
+            .count();
+        let (lim, keep1) = if fresh >= 2 {
+            (FRESH_WINDOW, false)
+        } else {
+            (EXPIRE_TICKS, true)
+        };
+        for r in 1..=MAX_K + 1 {
+            if self.verify[r].value().is_some()
+                && (!keep1 || r > 1)
+                && self.age(self.verify[r]) > lim
+            {
+                self.verify[r] = TimedSample::default();
+            }
+        }
+    }
+
+    fn anchors(&self) -> [Option<f64>; MAX_K + 2] {
+        let (mut rs, mut av, mut aw) = ([0usize; MAX_K + 1], [0.0; MAX_K + 1], [0.0; MAX_K + 1]);
+        let mut na = 0usize;
+        for r in 1..=MAX_K + 1 {
+            if let Some(v) = self.verify[r].value() {
+                (rs[na], av[na], aw[na]) = (r, v, self.freshness(self.verify[r]).max(1e-4));
+                na += 1;
+            }
+        }
+        pava(&mut av[..na], &aw[..na]);
+        let mut out = [None; MAX_K + 2];
+        (0..na).for_each(|i| out[rs[i]] = Some(av[i]));
+        out
+    }
+
     /// Records one measured target verify step for `rows`.
     pub fn observe_verify(&mut self, rows: usize, ms: f64) -> bool {
-        if rows == 0 {
-            return false;
-        }
         let b = row_bucket(rows);
-        if b > MAX_K + 1 {
+        if rows == 0 || b > MAX_K + 1 || !self.verify[b].observe(ms, self.tick.saturating_add(1)) {
             return false;
         }
-        self.verify[b].observe(ms)
+        self.tick = self.tick.saturating_add(1);
+        self.evict_stale();
+        true
     }
 
     /// Records one measured drafter launch duration in ms.
     pub fn observe_draft(&mut self, ms: f64) -> bool {
-        self.draft.observe(ms)
+        self.draft.observe(ms, self.tick)
     }
 
     /// Monotonic measured verify latency EWMA for `rows`, if warmed.
     pub fn verify_ms(&self, rows: usize) -> Option<f64> {
-        if rows == 0 {
-            return None;
-        }
         let b = row_bucket(rows);
-        if b > MAX_K + 1 {
+        if rows == 0 || b > MAX_K + 1 || self.verify[b].value().is_none() {
             return None;
         }
-        let mut out = self.verify[b].value()?;
-        for r in 1..b {
-            if let Some(prev) = self.verify[r].value() {
-                out = out.max(prev);
-            }
-        }
-        Some(out)
-    }
-
-    /// Measured lower and upper monotonic bounds around bucket `b`.
-    pub(super) fn verify_bounds(&self, b: usize) -> (Option<f64>, Option<f64>) {
-        let mut lo: Option<f64> = None;
-        for r in 1..b.min(MAX_K + 2) {
-            if let Some(v) = self.verify_ms(r) {
-                lo = Some(lo.map_or(v, |cur| cur.max(v)));
-            }
-        }
-        let mut hi: Option<f64> = None;
-        for r in (b + 1)..=MAX_K + 1 {
-            if let Some(v) = self.verify_ms(r) {
-                hi = Some(v);
-                break;
-            }
-        }
-        (lo, hi)
+        self.anchors()[b]
     }
 
     /// Measured draft latency EWMA, if warmed.
@@ -324,35 +359,47 @@ impl StepTiming {
 
     /// Merges measurements from `other` into `self`.
     pub fn absorb(&mut self, other: &Self) {
+        let newer = other.tick > self.tick;
         self.draft.absorb(other.draft);
         for r in 1..=MAX_K + 1 {
-            self.verify[r].absorb(other.verify[r]);
+            let o = other.verify[r];
+            if newer && (o.count < 2 || o.last_tick > self.verify[r].last_tick) {
+                self.verify[r] = o;
+            } else {
+                self.verify[r].absorb(o);
+            }
         }
+        self.tick = self.tick.max(other.tick);
+        self.evict_stale();
     }
 
     /// Encodes warmed timing buckets for rank broadcast.
     pub(super) fn encode(&self, w: &mut Writer) {
-        let mut vals = [0.0f64; MAX_K + 2];
-        vals[0] = self.draft.value().unwrap_or(0.0);
-        for (dst, src) in vals[1..].iter_mut().zip(&self.verify[1..]) {
-            *dst = src.value().unwrap_or(0.0);
+        let (mut vals, mut ages) = ([0.0f64; MAX_K + 2], [0u32; MAX_K + 2]);
+        (vals[0], ages[0]) = (self.draft.value().unwrap_or(0.0), self.tick);
+        for r in 1..=MAX_K + 1 {
+            (vals[r], ages[r]) = (
+                self.verify[r].value().unwrap_or(0.0),
+                self.age(self.verify[r]),
+            );
         }
-        w.f64s(&vals);
+        w.f64s(&vals).u32s(&ages);
     }
 
     /// Decodes warmed timing buckets sent by rank 0.
     pub(super) fn decode(r: &mut Reader) -> Option<Self> {
-        let vals = r.f64s()?;
-        if vals.len() != MAX_K + 2 {
+        let (vals, ages) = (r.f64s()?, r.u32s()?);
+        if vals.len() != MAX_K + 2 || ages.len() != MAX_K + 2 {
             return None;
         }
-        let mut verify = [TimedSample::default(); MAX_K + 2];
-        for (dst, &ms) in verify[1..].iter_mut().zip(&vals[1..]) {
-            *dst = TimedSample::from_wire(ms);
-        }
+        let (tick, mut verify) = (ages[0], [TimedSample::default(); MAX_K + 2]);
+        (1..=MAX_K + 1).for_each(|i| {
+            verify[i] = TimedSample::from_wire(vals[i], tick.saturating_sub(ages[i]))
+        });
         Some(Self {
             verify,
-            draft: TimedSample::from_wire(vals[0]),
+            draft: TimedSample::from_wire(vals[0], tick),
+            tick,
         })
     }
 
@@ -374,8 +421,10 @@ impl StepTiming {
             && draft_us >= 1.0
             && draft_us <= MAX_PACKED_DRAFT_US as f64
         {
-            let tag = VERIFY_TAG | DRAFT_TAG | ((draft_us as u32) << 8) | (rows as u32);
-            return (tag, verify_ms);
+            return (
+                VERIFY_TAG | DRAFT_TAG | ((draft_us as u32) << 8) | (rows as u32),
+                verify_ms,
+            );
         }
         (rows as u32, verify_ms + draft_ms)
     }
@@ -384,11 +433,9 @@ impl StepTiming {
     pub fn apply_tagged(&mut self, tag: u32, ms: f64) -> (bool, Option<(usize, f64)>) {
         match split_tag(tag) {
             SplitTag::Both(raw) => {
-                let rows = (raw & 0xFF) as usize;
-                let draft_ms = ((raw >> 8) as f64) / 1000.0;
-                let cv = self.observe_verify(rows, ms);
-                let cd = self.observe_draft(draft_ms);
-                (cv || cd, Some((rows, ms + draft_ms)))
+                let (rows, dm) = ((raw & 0xFF) as usize, ((raw >> 8) as f64) / 1000.0);
+                let (cv, cd) = (self.observe_verify(rows, ms), self.observe_draft(dm));
+                (cv || cd, Some((rows, ms + dm)))
             }
             SplitTag::Draft => (self.observe_draft(ms), None),
             SplitTag::Verify(rows) => (self.observe_verify(rows as usize, ms), None),
@@ -396,65 +443,115 @@ impl StepTiming {
         }
     }
 
-    /// Fits a calibrated `CostModel` from measured buckets and `seed`.
-    pub fn fit_cost(&self, seed: CostModel, block_draft: bool) -> CostModel {
-        let mut out = seed;
-        let mut pts: [(usize, f64); MAX_K + 1] = [(0, 0.0); MAX_K + 1];
-        let mut n = 0usize;
+    /// Fits concave power-law `(base_ms, slope_ms, gamma)` across warmed buckets.
+    pub(super) fn fit_curve(&self, seed: CostModel) -> (f64, f64, f64) {
+        let (mut pts, mut n) = ([(0usize, 0.0, 0.0); MAX_K + 1], 0usize);
         for r in 1..=MAX_K + 1 {
             if let Some(v) = self.verify[r].value() {
-                pts[n] = (r, v);
-                n += 1;
+                (pts[n], n) = ((r, v, self.freshness(self.verify[r]).max(1e-4)), n + 1);
             }
         }
+        if n == 0 {
+            return (seed.base_ms, seed.per_row_ms, 1.0);
+        }
         if n == 1 {
-            let (m0, v0) = pts[0];
-            let scale = (v0 / seed.verify_ms(m0).max(1e-6)).clamp(0.02, 50.0);
-            out.base_ms = (seed.base_ms * scale).max(0.05);
-            out.per_row_ms = (seed.per_row_ms * scale).max(0.0);
-        } else if n >= 2 {
-            if let Some(v1) = self.verify_ms(1) {
-                let base = v1.max(0.05);
-                let (mut num, mut den) = (0.0, 0.0);
-                for &(r, v) in &pts[..n] {
-                    if r > 1 {
-                        let dx = (r - 1) as f64;
-                        num += dx * (v - base);
-                        den += dx * dx;
-                    }
-                }
-                out.base_ms = base;
-                out.per_row_ms = if den > 0.0 { (num / den).max(0.0) } else { 0.0 };
+            let (m0, v0, _) = pts[0];
+            let s = (v0 / seed.verify_ms(m0).max(1e-6)).clamp(0.02, 50.0);
+            return (
+                (seed.base_ms * s).max(0.05),
+                (seed.per_row_ms * s).max(0.0),
+                1.0,
+            );
+        }
+        let grid = if n == 2 {
+            &GAMMAS[2..3]
+        } else if pts[0].0 == 1 {
+            &GAMMAS[..]
+        } else {
+            &GAMMAS[2..]
+        };
+        let mut best = (f64::INFINITY, seed.base_ms, seed.per_row_ms, 1.0);
+        for &g in grid {
+            let (mut sw, mut sx, mut sy, mut min_v) = (0.0, 0.0, 0.0, f64::INFINITY);
+            for &(r, v, w) in &pts[..n] {
+                let x = ((r - 1) as f64).powf(g);
+                (sw, sx, sy, min_v) = (sw + w, sx + w * x, sy + w * v, min_v.min(v));
+            }
+            let ((mx, my), mut sxx, mut sxy) = ((sx / sw, sy / sw), 0.0, 0.0);
+            for &(r, v, w) in &pts[..n] {
+                let dx = ((r - 1) as f64).powf(g) - mx;
+                (sxx, sxy) = (sxx + w * dx * dx, sxy + w * dx * (v - my));
+            }
+            let mut slope = if sxx > 1e-12 {
+                (sxy / sxx).max(0.0)
             } else {
-                let (mut sx, mut sy, mut min_v) = (0.0, 0.0, f64::INFINITY);
-                for &(r, v) in &pts[..n] {
-                    sx += (r - 1) as f64;
-                    sy += v;
-                    min_v = min_v.min(v);
+                0.0
+            };
+            let (floor, mut base) = ((0.4 * min_v).max(1e-6), my - slope * mx);
+            if base < floor {
+                base = floor;
+                let (mut num, mut den) = (0.0, 0.0);
+                for &(r, v, w) in &pts[..n] {
+                    let x = ((r - 1) as f64).powf(g);
+                    (num, den) = (num + w * x * (v - base), den + w * x * x);
                 }
-                let (mx, my) = (sx / n as f64, sy / n as f64);
-                let (mut sxx, mut sxy) = (0.0, 0.0);
-                for &(r, v) in &pts[..n] {
-                    let dx = (r - 1) as f64 - mx;
-                    sxx += dx * dx;
-                    sxy += dx * (v - my);
-                }
-                let slope = if sxx > 1e-12 {
-                    (sxy / sxx).max(0.0)
+                slope = if den > 1e-12 {
+                    (num / den).max(0.0)
                 } else {
                     0.0
                 };
-                out.base_ms = (my - slope * mx).max(0.1 * min_v).max(0.05);
-                out.per_row_ms = slope;
             }
+            let err: f64 = pts[..n]
+                .iter()
+                .map(|&(r, v, w)| w * (v - (base + slope * ((r - 1) as f64).powf(g))).powi(2))
+                .sum();
+            let score = err * (1.0 + 1e-6 * (g - DEFAULT_GAMMA).abs());
+            if score < best.0 {
+                best = (score, base, slope, g);
+            }
+        }
+        (best.1, best.2, best.3)
+    }
+
+    /// Builds monotonic, anchored verify latencies for buckets `1..=16`.
+    pub(super) fn verify_table(&self, seed: CostModel) -> [f64; MAX_K + 2] {
+        let ((base, slope, gamma), anchor) = (self.fit_curve(seed), self.anchors());
+        let mut vals = [0.0; MAX_K + 2];
+        for r in 1..=MAX_K + 1 {
+            if let Some(a) = anchor[r] {
+                vals[r] = a;
+                continue;
+            }
+            let xr = ((r - 1) as f64).powf(gamma);
+            let lo = (1..r).rev().find_map(|k| anchor[k].map(|v| (k, v)));
+            let hi = ((r + 1)..=MAX_K + 1).find_map(|k| anchor[k].map(|v| (k, v)));
+            vals[r] = match (lo, hi) {
+                (Some((_, lv)), Some((_, hv))) => (base + slope * xr).clamp(lv, hv),
+                (Some((lk, lv)), None) => lv + slope * (xr - ((lk - 1) as f64).powf(gamma)),
+                (None, Some((hk, hv))) => {
+                    let xh = ((hk - 1) as f64).powf(gamma);
+                    (hv - slope * (xh - xr)).max(0.4 * hv).min(hv)
+                }
+                (None, None) => base + slope * xr,
+            };
+        }
+        vals
+    }
+
+    /// Fits a calibrated `CostModel` from measured buckets and `seed`.
+    pub fn fit_cost(&self, seed: CostModel, block_draft: bool) -> CostModel {
+        let mut out = seed;
+        if (1..=MAX_K + 1).any(|r| self.verify[r].value().is_some()) {
+            let tbl = self.verify_table(seed);
+            (out.base_ms, out.per_row_ms) = (tbl[1].max(0.05), ((tbl[8] - tbl[1]) / 7.0).max(0.0));
         }
         if let Some(d) = self.draft.value() {
             if block_draft {
                 out.draft_round_ms = d.max(0.01);
             } else {
-                let scale = (d / seed.draft_round_ms.max(1e-6)).clamp(0.02, 50.0);
-                out.draft_round_ms = (seed.draft_round_ms * scale).max(0.01);
-                out.draft_each_ms = (seed.draft_each_ms * scale).max(0.0);
+                let s = (d / seed.draft_round_ms.max(1e-6)).clamp(0.02, 50.0);
+                out.draft_round_ms = (seed.draft_round_ms * s).max(0.01);
+                out.draft_each_ms = (seed.draft_each_ms * s).max(0.0);
             }
         }
         out
@@ -479,14 +576,24 @@ pub struct SkipCooldown {
     cooldown: usize,
     remaining: usize,
     in_cooldown: bool,
+    zero_streak: u8,
+    probe_hits: u8,
 }
 
 impl SkipCooldown {
     /// Resets cooldown state back to active drafting.
     pub fn reset(&mut self) {
-        self.cooldown = 0;
-        self.remaining = 0;
-        self.in_cooldown = false;
+        *self = Self::default();
+    }
+
+    /// Clears consecutive local zero-draft streak without altering cooldown.
+    pub fn clear_zero_streak(&mut self) {
+        self.zero_streak = 0;
+    }
+
+    fn arm(&mut self, cd: usize, rem: usize, hits: u8) {
+        (self.cooldown, self.remaining, self.in_cooldown) = (cd, rem, true);
+        (self.zero_streak, self.probe_hits) = (0, hits);
     }
 
     /// Chooses whether to run, skip, or probe before drafting.
@@ -503,9 +610,7 @@ impl SkipCooldown {
             return DraftAction::Probe;
         }
         if spec.choose(None, avail, 0) == 0 {
-            self.cooldown = SKIP_MIN;
-            self.remaining = SKIP_MIN - 1;
-            self.in_cooldown = true;
+            self.arm(SKIP_MIN, SKIP_MIN - 1, 0);
             return DraftAction::Skip;
         }
         DraftAction::Run
@@ -524,24 +629,32 @@ impl SkipCooldown {
             self.reset();
             return;
         }
+        if action == DraftAction::Run {
+            self.probe_hits = 0;
+            if verified_k == 0 {
+                self.zero_streak = self.zero_streak.saturating_add(1);
+                if self.zero_streak >= ZERO_STREAK_SKIP {
+                    self.arm(SKIP_MIN, SKIP_MIN, 0);
+                }
+            } else {
+                self.zero_streak = 0;
+            }
+            return;
+        }
         if action != DraftAction::Probe {
             return;
         }
         if verified_k == 0 {
-            self.remaining = self.cooldown.max(SKIP_MIN);
-            self.in_cooldown = true;
-            return;
-        }
-        if spec.choose(None, avail, 0) > 0 {
+            self.arm(self.cooldown, self.cooldown.max(SKIP_MIN), 0);
+        } else if accepted > 0 && spec.choose(None, avail, 0) > 0 {
             self.reset();
         } else if accepted > 0 {
-            self.cooldown = SKIP_MIN;
-            self.remaining = 0;
-            self.in_cooldown = true;
+            let hits = self.probe_hits.saturating_add(1);
+            let (rem, next) = if hits >= 2 { (SKIP_MIN, 0) } else { (0, hits) };
+            self.arm(SKIP_MIN, rem, next);
         } else {
-            self.cooldown = (self.cooldown.max(SKIP_MIN) * 2).min(SKIP_MAX);
-            self.remaining = self.cooldown;
-            self.in_cooldown = true;
+            let cd = (self.cooldown.max(SKIP_MIN) * 2).min(SKIP_MAX);
+            self.arm(cd, cd, 0);
         }
     }
 }
@@ -674,14 +787,12 @@ impl DFlashState {
         avail: usize,
     ) -> Result<Option<usize>, Error> {
         if remaining == 1 || !fits || avail == 0 {
-            self.last_lp = None;
-            self.last_action = DraftAction::Skip;
+            (self.last_lp, self.last_action) = (None, DraftAction::Skip);
             self.taps.clear(stage);
             return Ok(None);
         }
-        let action = self.cooldown.decide(&self.spec, avail);
-        self.last_action = action;
-        if action == DraftAction::Skip {
+        self.last_action = self.cooldown.decide(&self.spec, avail);
+        if self.last_action == DraftAction::Skip {
             self.taps.materialize(stage, target, width)?;
             self.last_lp = None;
             return Ok(None);

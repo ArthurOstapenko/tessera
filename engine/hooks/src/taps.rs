@@ -119,6 +119,7 @@ pub struct BatchSkip {
     pub staged: StagedTaps,
     pub cooldown: SkipCooldown,
     pub last_action: DraftAction,
+    pub batch_throttled: bool,
 }
 
 impl BatchSkip {
@@ -129,6 +130,7 @@ impl BatchSkip {
             staged: StagedTaps::new(slot, max_stage_rows),
             cooldown: SkipCooldown::default(),
             last_action: DraftAction::Run,
+            batch_throttled: false,
         }
     }
 
@@ -181,8 +183,13 @@ impl BatchSkip {
         target: &dyn Run,
         (off, commit, width): (usize, usize, usize),
     ) -> Result<Option<(usize, bool)>, Error> {
-        self.cooldown
-            .on_step_result(spec, avail, self.last_action, k, accepted);
+        let throttled = std::mem::take(&mut self.batch_throttled);
+        if throttled && k == 0 && self.last_action == DraftAction::Run {
+            self.cooldown.clear_zero_streak();
+        } else {
+            self.cooldown
+                .on_step_result(spec, avail, self.last_action, k, accepted);
+        }
         if !fits || avail == 0 {
             self.staged.release(stage);
             return Ok(None);

@@ -226,6 +226,7 @@ pub struct SpecLen {
     pub cost: CostModel,
     seed_cost: CostModel,
     timing: StepTiming,
+    verify_tbl: [f64; MAX_K + 2],
     pub seed: [f64; MAX_K + 1],
     pn: [f64; MAX_K + 1],
     pk: [f64; MAX_K + 1],
@@ -249,13 +250,16 @@ impl SpecLen {
     /// Fixed draft length policy capped at `max_k`.
     pub fn fixed(max_k: usize) -> Self {
         let cap = max_k.clamp(1, MAX_K);
+        let cost = CostModel::default();
+        let timing = StepTiming::default();
         Self {
             length: FIXED,
             max_k: cap,
             levels: LENGTHS[FIXED].levels(cap),
-            cost: CostModel::default(),
-            seed_cost: CostModel::default(),
-            timing: StepTiming::default(),
+            cost,
+            seed_cost: cost,
+            timing,
+            verify_tbl: timing.verify_table(cost),
             seed: DEFAULT_SEEDS,
             pn: [0.0; MAX_K + 1],
             pk: [0.0; MAX_K + 1],
@@ -278,6 +282,7 @@ impl SpecLen {
         s.levels = LENGTHS[ADAPTIVE].levels(cap);
         s.cost = cost;
         s.seed_cost = cost;
+        s.refresh_timing();
         s
     }
 
@@ -318,6 +323,7 @@ impl SpecLen {
         self.cost = cost;
         self.seed_cost = cost;
         self.timing = StepTiming::default();
+        self.refresh_timing();
         self
     }
 
@@ -378,19 +384,25 @@ impl SpecLen {
 
     /// Monotonic effective verify latency for `rows` target rows.
     pub fn verify_ms(&self, rows: usize) -> f64 {
-        if let Some(v) = self.timing.verify_ms(rows) {
-            return v;
-        }
         let b = crate::row_bucket(rows);
-        let mut v = self.cost.verify_ms(b);
-        let (lo, hi) = self.timing.verify_bounds(b);
-        if let Some(l) = lo {
-            v = v.max(l);
+        if b == 0 {
+            return self.cost.verify_ms(0);
         }
-        if let Some(h) = hi {
-            v = v.min(h);
+        if b <= MAX_K + 1 {
+            return self.verify_tbl[b];
         }
-        v
+        let (base, slope, gamma) = self.timing.fit_curve(self.seed_cost);
+        let tail = base + slope * ((b - 1) as f64).powf(gamma);
+        tail.max(self.verify_tbl[MAX_K + 1])
+    }
+
+    fn refresh_timing(&mut self) {
+        self.cost = if self.timing.has_measurements() {
+            self.timing.fit_cost(self.seed_cost, self.block_draft)
+        } else {
+            self.seed_cost
+        };
+        self.verify_tbl = self.timing.verify_table(self.seed_cost);
     }
 
     /// Effective drafting latency for `drafted` tokens.
@@ -409,7 +421,7 @@ impl SpecLen {
     /// Records a verify duration for `rows` and refits `cost`.
     pub fn observe_verify(&mut self, rows: usize, ms: f64) -> bool {
         if self.timing.observe_verify(rows, ms) {
-            self.cost = self.timing.fit_cost(self.seed_cost, self.block_draft);
+            self.refresh_timing();
             return true;
         }
         false
@@ -418,7 +430,7 @@ impl SpecLen {
     /// Records a drafter duration and refits `cost`.
     pub fn observe_draft(&mut self, ms: f64) -> bool {
         if self.timing.observe_draft(ms) {
-            self.cost = self.timing.fit_cost(self.seed_cost, self.block_draft);
+            self.refresh_timing();
             return true;
         }
         false
@@ -427,19 +439,13 @@ impl SpecLen {
     /// Merges timing measurements from `other` and refits `cost`.
     pub fn absorb_timing(&mut self, other: &StepTiming) {
         self.timing.absorb(other);
-        if self.timing.has_measurements() {
-            self.cost = self.timing.fit_cost(self.seed_cost, self.block_draft);
-        }
+        self.refresh_timing();
     }
 
     /// Applies shared timing state and refits `cost`.
     pub fn sync_timing(&mut self, timing: &StepTiming) {
         self.timing = *timing;
-        self.cost = if self.timing.has_measurements() {
-            self.timing.fit_cost(self.seed_cost, self.block_draft)
-        } else {
-            self.seed_cost
-        };
+        self.refresh_timing();
     }
 
     /// Minimum non-zero draft length used during cooldown probes.
@@ -674,6 +680,7 @@ impl SpecLen {
         s.conf_prior = (flags & 1) != 0;
         s.allow_zero = (flags & 2) != 0;
         s.block_draft = (flags & 4) != 0;
+        s.verify_tbl = s.timing.verify_table(s.seed_cost);
         Some(s)
     }
 }

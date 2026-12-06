@@ -486,6 +486,7 @@ impl<'a> BatchDFlash<'a> {
         if jobs.len() == 1 && fixed_slots == 0 {
             let (job, (mut drafts, lp)) = jobs.iter().zip(raw).next().unwrap();
             let item = &mut self.active[job.active_idx];
+            item.skip.batch_throttled = false;
             let k = item.spec.choose_for(
                 item.skip.last_action,
                 lp.as_deref(),
@@ -514,6 +515,7 @@ impl<'a> BatchDFlash<'a> {
             if item.skip.last_action == DraftAction::Probe && k == 0 {
                 k = item.spec.probe_floor(drafts.len().min(job.avail));
             }
+            item.skip.batch_throttled = k == 0;
             drafts.truncate(k);
             (item.seq.drafts, item.last_lp) = (drafts, lp);
         }

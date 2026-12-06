@@ -3,6 +3,7 @@
 mod build;
 mod case;
 pub mod d2d;
+pub mod drift;
 mod drive;
 mod gumbel;
 mod helpers;
