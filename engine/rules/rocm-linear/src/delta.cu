@@ -1,6 +1,7 @@
 // RDNA 3/3.5 HIP Gated DeltaNet ragged recurrence kernels.
 
 #include <tessera/1/core>
+#include "delta_wy.cuh"
 
 using namespace tessera;
 
