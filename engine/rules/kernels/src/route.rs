@@ -17,6 +17,9 @@ tessera_lower::kernel_base! {
         // Entries: wave F32/BF16, wave512, wide F32/BF16.
         entries: [&'static str; 5],
     }
+    default {
+        standalone: bool = true;
+    }
     concrete {
         // One lane writes each picked entry.
         max_k: ROUTE_MAX_K = 32;
@@ -192,12 +195,10 @@ fn route_load(k: &Route, _: usize) -> Option<Load> {
     if s.has_bias {
         reads.push((if s.bias_bf16 { 2 } else { 4 } * s.width) as f64);
     }
-    let gate_b = if s.route_mode == 0 {
-        0
-    } else if s.out_bf16 {
-        2
-    } else {
-        4
+    let gate_b = match (s.route_mode, s.out_bf16) {
+        (0, _) => 0,
+        (_, true) => 2,
+        (_, false) => 4,
     };
     let total_threads = s.rows
         * if k.wave512() && !k.wave512_block() {
@@ -320,16 +321,17 @@ fn match_fused_route(tree: &Tree, at: T, port: &'static Port, tune: Tune) -> Opt
         return None;
     }
     let top: sites::Top = tree.site(ids)?;
-    let bad = top.rows == 0
-        || top.width == 0
-        || top.k == 0
-        || top.k > tune.max_k()
-        || top.k > top.width
+    let (rows, width, k) = (top.rows, top.width, top.k);
+    let bad = rows == 0
+        || width == 0
+        || k == 0
+        || k > tune.max_k()
+        || k > width
         || top.first != 0
-        || top.whole != top.width;
+        || top.whole != width;
     if bad
-        || tree.elements(scores) != top.rows * top.width
-        || tree.node(scores).shape.last() != Some(&top.width)
+        || tree.elements(scores) != rows * width
+        || tree.node(scores).shape.last() != Some(&width)
     {
         return None;
     }
@@ -392,7 +394,7 @@ pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft
     if let Some(drafts) = match_fused_route(tree, at, port, tune) {
         return Some(Ok(drafts));
     }
-    let top: sites::Top = tree.site(at)?;
+    let top: sites::Top = port.standalone.then(|| tree.site(at))??;
     if top.rows == 0 || top.width == 0 || top.k == 0 {
         return Some(Err("empty top_k dimensions".into()));
     }

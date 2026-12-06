@@ -6,10 +6,12 @@ use tessera_metal_kernels as _;
 use tessera_graph::DimName::{Context, Rows, TopK};
 use tessera_graph::{DType, Dim, Placement, TensorType};
 use tessera_interp::{Tensor, run};
-use tessera_lower::{Backend, Device, Settings, lower};
+use tessera_lower::form::BF16_FORM;
+use tessera_lower::{Backend, Device, Pins, Settings, Source, lower};
 use tessera_run::open;
 use tessera_run_device::testing::runs;
-use tessera_testkit::Noise;
+use tessera_testkit::graphs::{Bias, Gates, Route, route};
+use tessera_testkit::{Noise, max_abs_diff};
 use tessera_trace::{EntryKind, Model, Port, Role};
 
 fn metal_settings() -> Option<Settings> {
@@ -151,5 +153,167 @@ fn argmax_metal_matches_cpu() {
             .collect();
         assert_eq!(idx[0], (half + 10) as u32, "width={width} k={k}");
         assert_eq!(idx[local_k], width as u32, "row 1 all -inf should be whole");
+    }
+}
+
+fn route_tensor(bf16: bool, shape: Vec<usize>, vals: Vec<f32>) -> Tensor {
+    if bf16 {
+        let bytes = BF16_FORM.pack(&vals);
+        Tensor::from_bytes(shape, DType::Bf16, &bytes)
+    } else {
+        Tensor::f32(shape, vals)
+    }
+}
+
+fn as_f32(t: &Tensor) -> Vec<f32> {
+    if let Ok(fs) = t.floats() {
+        return fs.to_vec();
+    }
+    let n: usize = t.shape.iter().product();
+    (0..n).map(|i| BF16_FORM.unpack(t.bytes(), i)).collect()
+}
+
+#[test]
+fn metal_route_parity() {
+    let Some(settings) = metal_settings() else {
+        return;
+    };
+    let mut rng = Noise(0x2026_1206);
+    // flags: bit0=bf16, bit1=input bias, bit2=softmax gates.
+    let cases: &[(usize, u64, u64, u8, f32, &str)] = &[
+        (1, 256, 8, 4, 1.0, "metal_route_wave"),
+        (4, 256, 8, 4, 1.0, "metal_route_wave"),
+        (2, 128, 8, 2, 2.5, "metal_route_wave"),
+        (2, 256, 8, 5, 1.0, "metal_route_wave_bf16"),
+        (4, 512, 10, 4, 1.0, "metal_route_wave512"),
+        (40, 512, 10, 3, 1.0, "metal_route_wave512"),
+        (2, 576, 8, 0, 1.0, "metal_route_wide"),
+        (2, 576, 8, 3, 2.5, "metal_route_wide_bf16"),
+    ];
+    for &(rows, width, top_k, flags, scale, want_entry) in cases {
+        let bf16 = (flags & 1) != 0;
+        let bias = if (flags & 2) != 0 {
+            Bias::Input
+        } else {
+            Bias::None
+        };
+        let gates = if (flags & 4) != 0 {
+            Gates::Softmax
+        } else {
+            Gates::Picked
+        };
+        let spec = Route {
+            width,
+            top_k,
+            max_rows: 64,
+            bf16,
+            bias,
+            gates,
+            scale,
+        };
+        let g = route(&spec);
+        let pins = if bf16 {
+            Pins::all(BF16_FORM)
+                .activations(BF16_FORM)
+                .outputs(BF16_FORM)
+        } else {
+            Pins::default()
+        };
+        let dev = Device::guess(&settings).pinned(pins);
+        let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
+        let entries: Vec<_> = plan
+            .steps
+            .iter()
+            .filter_map(|s| match s.kernel.source() {
+                Source::Fixed { entry, .. } => Some(entry),
+                Source::Made(_) => None,
+            })
+            .collect();
+        assert!(
+            entries.contains(&want_entry),
+            "{rows}x{width}x{top_k} bf16={bf16}: got {entries:?}"
+        );
+        let w = width as usize;
+        let mut s_vals: Vec<f32> = (0..rows * w).map(|_| rng.draw() * 2.0).collect();
+        if matches!(gates, Gates::Picked) {
+            for v in &mut s_vals {
+                *v = v.abs() + 0.05;
+            }
+        }
+        let scores = route_tensor(bf16, vec![rows, w], s_vals);
+        let wide_s = Tensor::f32(scores.shape.to_vec(), as_f32(&scores));
+        let mut ins = vec![scores];
+        let mut f32_ins = vec![wide_s];
+        if !matches!(bias, Bias::None) {
+            let b_vals: Vec<f32> = (0..w).map(|_| rng.draw() * 0.5).collect();
+            let b = route_tensor(bf16, vec![w], b_vals);
+            let wide_b = Tensor::f32(b.shape.to_vec(), as_f32(&b));
+            ins.push(b);
+            f32_ins.push(wide_b);
+        }
+        let f32_spec = Route {
+            bf16: false,
+            ..spec
+        };
+        let want = run(&route(&f32_spec), &[], 0, &f32_ins).unwrap();
+        let mut runner = open(plan, &settings).unwrap();
+        let views: Vec<_> = ins.iter().map(Tensor::view).collect();
+        let got = runner.run(&views).unwrap();
+        assert_eq!(got.len(), want.len());
+        let tol = if bf16 { 2e-2 } else { 1e-4 };
+        for (i, (g_t, w_t)) in got.iter().zip(&want).enumerate() {
+            if let Ok(wu) = w_t.indices() {
+                if !bf16 {
+                    assert_eq!(
+                        g_t.indices().unwrap(),
+                        wu,
+                        "ids[{i}] {rows}x{width}x{top_k}"
+                    );
+                }
+            } else {
+                let gf = as_f32(g_t);
+                let off = max_abs_diff(&gf, w_t.floats().unwrap());
+                assert!(
+                    off < tol,
+                    "gates[{i}] {rows}x{width}x{top_k} bf16={bf16}: off {off:e}"
+                );
+            }
+        }
+    }
+    let dev = Device::guess(&settings);
+    for width in [256u64, 512, 576] {
+        let spec = Route {
+            width,
+            top_k: 8,
+            max_rows: 4,
+            bf16: false,
+            bias: Bias::None,
+            gates: Gates::Softmax,
+            scale: 1.0,
+        };
+        let g = route(&spec);
+        let plan = lower(&g, 0, &[(Rows, 2)], &dev).unwrap();
+        let w = width as usize;
+        let mut vals = vec![-1.0f32; 2 * w];
+        for i in [5, 17, 33, 64, 128, 200, 210, 250] {
+            vals[i] = 2.0;
+        }
+        vals[w + 3] = f32::NAN;
+        let x = Tensor::f32(vec![2, w], vals);
+        let want = run(&g, &[], 0, std::slice::from_ref(&x)).unwrap();
+        let mut runner = open(plan, &settings).unwrap();
+        let got = runner.run(&[x.view()]).unwrap();
+        let (gg, wg) = (as_f32(&got[0]), want[0].floats().unwrap());
+        let (gi, wi) = (got[1].indices().unwrap(), want[1].indices().unwrap());
+        for i in 0..wg.len() {
+            assert_eq!(gg[i].is_nan(), wg[i].is_nan(), "w={width} slot {i}");
+            assert!(
+                wg[i].is_nan() || (gg[i] - wg[i]).abs() < 1e-5,
+                "w={width} slot {i}: {} vs {}",
+                gg[i],
+                wg[i]
+            );
+            assert_eq!(gi[i], wi[i], "w={width} id {i}");
+        }
     }
 }

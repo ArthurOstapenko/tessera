@@ -8,6 +8,7 @@ mod hc_post_metal;
 mod neighbours;
 mod norm_gate_metal;
 mod rope;
+mod route;
 
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
 use tessera_lower::module::included_text as kernel_text;
