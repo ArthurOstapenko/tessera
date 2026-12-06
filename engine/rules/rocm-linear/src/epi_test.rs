@@ -106,7 +106,8 @@ fn rocm_bf16_decode_grid() {
         (2304, 3072, 64, "rocm_mm_bf16_r64", 48),
         (2304, 3072, 256, "rocm_mm_bf16_r64x128_db", 24),
         (3072, 2304, 916, "rocm_mm_bf16_r64x128_db", 18),
-        (2304, 3072, 2048, "rocm_mm_bf16_r128_db", 24),
+        (2304, 3072, 2048, "rocm_mm_bf16_r128", 24),
+        (2048, 8192, 2048, "rocm_mm_bf16_r128x256", 32),
     ] {
         let plan = lower(&linear(&rows, k, n), 0, &[(Rows, m)], &dev).unwrap();
         let kernel = &plan.steps[0].kernel;
@@ -262,6 +263,32 @@ fn rocm_bf16_wmma_parity() {
         }
         check_epi_scaled(&g, bf16_pins(), m, &shapes, scale, 0.99995, &mut env);
     }
+    let wide = linear(&rows, 512, 512);
+    let mut knobs = tessera_lower::Knobs::default();
+    knobs.set("rocm_mm:wide_n_min", 512).unwrap();
+    knobs.set("rocm_mm:nt_min_elems", 1024).unwrap();
+    let mut wide_dev = Device::default().on(platform.clone()).pinned(bf16_pins());
+    wide_dev.knobs = knobs;
+    let plan = lower(&wide, 0, &[(Rows, 1024)], &wide_dev).unwrap();
+    let Source::Fixed { entry, .. } = plan.steps[0].kernel.source() else {
+        panic!("wide_n_min: not fixed");
+    };
+    assert_eq!(entry, "rocm_mm_bf16_r128x256");
+    let x = tessera_interp::Tensor::f32(
+        vec![1024, 512],
+        (0..1024 * 512).map(|_| env.draws.draw()).collect(),
+    );
+    let w = tessera_interp::Tensor::f32(
+        vec![512, 512],
+        (0..512 * 512).map(|_| env.draws.draw() * 0.5).collect(),
+    );
+    let want =
+        tessera_interp::run(&wide, std::slice::from_ref(&w), 0, std::slice::from_ref(&x)).unwrap();
+    let mut run = tessera_run::open(plan, env.settings).unwrap();
+    run.load(0, w.view()).unwrap();
+    let got = run.run(&[x.view()]).unwrap().remove(0);
+    let cos = tessera_testkit::cosine_f32(got.floats().unwrap(), want[0].floats().unwrap());
+    assert!(cos > 0.99995, "rocm_mm_bf16_r128x256 nt cos={cos}");
 }
 
 pub(crate) fn rdna4_platform() -> Platform {

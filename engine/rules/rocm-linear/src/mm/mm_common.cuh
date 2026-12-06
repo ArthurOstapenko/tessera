@@ -53,29 +53,53 @@ TESSERA_FN void store_tile_act(v8f a, const float* other, const u8* bias_p, floa
     }
 }
 
-template <u32 WM, u32 WN, bool SPLIT>
+#ifndef ROCM_MM_NT_MIN_ELEMS
+#define ROCM_MM_NT_MIN_ELEMS 0u
+#endif
+
+template <bool NT>
+TESSERA_FN void store_y_f32(float* y, u64 idx, float v) {
+    if constexpr (NT) __builtin_nontemporal_store(v, &y[idx]);
+    else y[idx] = v;
+}
+
+template <u32 WM, u32 WN, bool SPLIT, bool NT>
+TESSERA_FN void store_wmma_plain(const v8f acc[WM][WN], float* y, u32 r0, u32 c0, u32 wm_id,
+                                 u32 wn_id, u32 m, u32 n, u32 split, u32 half_r, u32 lane16) {
+    u64 base = SPLIT ? u64(split) * m : 0ull;
+#pragma unroll
+    for (u32 mi = 0u; mi < WM; mi++) {
+#pragma unroll
+        for (u32 ni = 0u; ni < WN; ni++) {
+            u32 col = c0 + (wn_id * WN + ni) * 16u + lane16;
+            if (col < n) {
+                u32 rm = r0 + (wm_id * WM + mi) * 16u;
+#pragma unroll
+                for (u32 e = 0u; e < 8u; e++) {
+                    u32 row = rm + prim::wmma_row(half_r, e);
+                    if (row < m) store_y_f32<NT>(y, (base + row) * n + col, acc[mi][ni][e]);
+                }
+            }
+        }
+    }
+}
+
+template <u32 WM, u32 WN, bool SPLIT, bool ALLOW_NT = false>
 TESSERA_FN void store_wmma_grid(const v8f acc[WM][WN], const float* other, const u8* bias_p,
                                 float* y, u32 r0, u32 c0, u32 wm_id, u32 wn_id, u32 m, u32 n,
                                 u32 mode, u32 split, u32 lane) {
     u32 half_r = lane >> 4u;
     u32 lane16 = lane & 15u;
     if (SPLIT || mode == 0u) {
-        u64 base = SPLIT ? u64(split) * m : 0ull;
-#pragma unroll
-        for (u32 mi = 0u; mi < WM; mi++) {
-#pragma unroll
-            for (u32 ni = 0u; ni < WN; ni++) {
-                u32 col = c0 + (wn_id * WN + ni) * 16u + lane16;
-                if (col < n) {
-                    u32 rm = r0 + (wm_id * WM + mi) * 16u;
-#pragma unroll
-                    for (u32 e = 0u; e < 8u; e++) {
-                        u32 row = rm + prim::wmma_row(half_r, e);
-                        if (row < m) y[(base + row) * n + col] = acc[mi][ni][e];
-                    }
-                }
+        if constexpr (ALLOW_NT && !SPLIT) {
+            if ((ROCM_MM_NT_MIN_ELEMS > 0u) && (u64(m) * n >= u64(ROCM_MM_NT_MIN_ELEMS))) {
+                store_wmma_plain<WM, WN, false, true>(acc, y, r0, c0, wm_id, wn_id, m, n, split,
+                                                      half_r, lane16);
+                return;
             }
         }
+        store_wmma_plain<WM, WN, SPLIT, false>(acc, y, r0, c0, wm_id, wn_id, m, n, split, half_r,
+                                               lane16);
         return;
     }
 #pragma unroll

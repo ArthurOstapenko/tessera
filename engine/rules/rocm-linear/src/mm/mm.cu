@@ -196,7 +196,7 @@ TESSERA_FN void rocm_mm_bf16_run(const float* __restrict__ x, const u16* __restr
     u32 step1 = SPLIT ? ((split + 1u) * k_chunks) / ks : k_chunks;
 
     constexpr u32 WARPS = NT / 32u;
-    constexpr u32 WN_W = (BM <= 32u || BN == 128u) ? 4u : 2u;
+    constexpr u32 WN_W = (BN == 256u) ? 8u : ((BM <= 32u || BN == 128u) ? 4u : 2u);
     constexpr u32 WM_W = WARPS / WN_W;
     constexpr u32 WM = BM / (WM_W * 16u);
     constexpr u32 WN = BN / (WN_W * 16u);
@@ -239,8 +239,8 @@ TESSERA_FN void rocm_mm_bf16_run(const float* __restrict__ x, const u16* __restr
         }
     }
 
-    store_wmma_grid<WM, WN, SPLIT>(acc, other, bias_p, y, r0, c0, wm_id, wn_id, m, n, mode, split,
-                                   lane);
+    store_wmma_grid<WM, WN, SPLIT, (!SPLIT && BM >= 64u && BN >= 128u)>(
+        acc, other, bias_p, y, r0, c0, wm_id, wn_id, m, n, mode, split, lane);
 }
 
 template <u32 WM, u32 WN, u32 BM, u32 BN, bool HI_LO>
@@ -756,6 +756,8 @@ ROCM_MM_BF16_DEF(rocm_mm_bf16_r128, 128u, 128u, 64u, 256u, false, false, 3u, 4)
 ROCM_MM_BF16_DEF(rocm_mm_bf16_r128_sk, 128u, 128u, 64u, 256u, true, false, 3u, 4)
 ROCM_MM_BF16_DEF(rocm_mm_bf16_r128_db, 128u, 128u, 64u, 256u, false, true, 3u, 2)
 ROCM_MM_BF16_DEF(rocm_mm_bf16_r128_db_sk, 128u, 128u, 64u, 256u, true, true, 3u, 2)
+ROCM_MM_BF16_DEF(rocm_mm_bf16_r128x256, 128u, 256u, 64u, 512u, false, false, 3u, 4)
+ROCM_MM_BF16_DEF(rocm_mm_bf16_r128x256_sk, 128u, 256u, 64u, 512u, true, false, 3u, 4)
 #undef ROCM_MM_BF16_DEF
 
 #define ROCM_MM_BLK_DEF(NAME, MX8, BM, BN, NT, SPLIT, Q4_0, MINW)                         \
