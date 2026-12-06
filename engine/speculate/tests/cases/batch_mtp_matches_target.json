@@ -1,0 +1,16 @@
+[
+  {
+    "name": "four_prompts",
+    "model": { "indexed": true, "ffn": 16, "seqs": 3 },
+    "seeds": [83, 89],
+    "depths": [2],
+    "modes": ["batch", "single"],
+    "side": { "chunk": { "rows": 3 } },
+    "asks": [
+      { "prompt": [3, 9, 4, 11, 2], "max_tokens": 7 },
+      { "prompt": [7, 1, 5], "max_tokens": 6 },
+      { "prompt": [2, 8, 12, 6], "max_tokens": 5 },
+      { "prompt": [5, 4], "max_tokens": 6 }
+    ]
+  }
+]

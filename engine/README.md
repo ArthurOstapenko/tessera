@@ -68,4 +68,6 @@ and tokens.
 <tr><td>&emsp;<a href="rules/wasm">wasm/</a></td><td>tessera-wasm</td><td>Lowering rules a sandboxed wasm module proposes, over JSON</td></tr>
 <tr><td><a href="settings">settings/</a></td><td>tessera-engine-settings</td><td>Knobs the front end sets once and the engine reads</td></tr>
 <tr><td><a href="speculate">speculate/</a></td><td>tessera-speculate</td><td>Speculative decoders that draft tokens and verify them on a target</td></tr>
+<tr><td colspan="3"><a href="speculate"><b>speculate/</b></a></td></tr>
+<tr><td>&emsp;<a href="speculate/cases">cases/</a></td><td>tessera-speculate-cases</td><td>Runs JSON speculative decoding cases against greedy target answers</td></tr>
 </table>

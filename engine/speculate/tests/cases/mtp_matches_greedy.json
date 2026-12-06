@@ -1,0 +1,68 @@
+[
+  {
+    "name": "plain",
+    "model": { "indexed": false, "ffn": 16 },
+    "seeds": [11, 29],
+    "depths": [1, 2, 3],
+    "modes": ["single"],
+    "asks": [
+      { "prompt": [3, 9, 4, 11], "max_tokens": 10 },
+      { "prompt": [3, 9, 4, 11], "max_tokens": 10, "stop_at": 4 },
+      { "prompt": [3, 9, 4, 11], "max_tokens": 30 }
+    ]
+  },
+  {
+    "name": "plain_chunked",
+    "model": { "indexed": false, "ffn": 16 },
+    "seeds": [11, 29],
+    "depths": [1, 2, 3],
+    "modes": ["single"],
+    "side": { "chunk": { "rows": 2 } },
+    "asks": [{ "prompt": [3, 9, 4, 11], "max_tokens": 8 }]
+  },
+  {
+    "name": "indexed",
+    "model": { "indexed": true, "ffn": 16 },
+    "seeds": [12, 30],
+    "depths": [1, 2, 3],
+    "modes": ["single"],
+    "asks": [
+      { "prompt": [3, 9, 4, 11], "max_tokens": 10 },
+      { "prompt": [3, 9, 4, 11], "max_tokens": 10, "stop_at": 4 },
+      { "prompt": [3, 9, 4, 11], "max_tokens": 30 }
+    ]
+  },
+  {
+    "name": "indexed_chunked",
+    "model": { "indexed": true, "ffn": 16 },
+    "seeds": [12, 30],
+    "depths": [1, 2, 3],
+    "modes": ["single"],
+    "side": { "chunk": { "rows": 2 } },
+    "asks": [{ "prompt": [3, 9, 4, 11], "max_tokens": 8 }]
+  },
+  {
+    "name": "zeroed",
+    "model": { "indexed": true, "ffn": 16 },
+    "seeds": [41, 43],
+    "zeroed": true,
+    "depths": [3],
+    "modes": ["single"],
+    "asks": [
+      { "prompt": [3, 9, 4, 11], "max_tokens": 10 },
+      { "prompt": [3, 9, 4, 11], "max_tokens": 10, "stop_at": 4 },
+      { "prompt": [3, 9, 4, 11], "max_tokens": 30 }
+    ],
+    "want": { "accepted": true }
+  },
+  {
+    "name": "zeroed_chunked",
+    "model": { "indexed": true, "ffn": 16 },
+    "seeds": [41, 43],
+    "zeroed": true,
+    "depths": [3],
+    "modes": ["single"],
+    "side": { "chunk": { "rows": 2 } },
+    "asks": [{ "prompt": [3, 9, 4, 11], "max_tokens": 8 }]
+  }
+]

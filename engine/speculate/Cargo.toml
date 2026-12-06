@@ -19,6 +19,7 @@ tessera-models = { workspace = true }
 tessera-run = { workspace = true }
 
 [dev-dependencies]
+tessera-speculate-cases = { workspace = true }
 tessera-engine = { workspace = true }
 tessera-run-device = { workspace = true }
 tessera-testkit = { workspace = true }

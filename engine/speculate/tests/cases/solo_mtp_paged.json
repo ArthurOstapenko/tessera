@@ -1,0 +1,16 @@
+[
+  {
+    "name": "paged",
+    "model": { "indexed": true, "ffn": 16, "seqs": 2, "context": { "pages": 3 } },
+    "seeds": [157, 163],
+    "depths": [2],
+    "modes": ["single"],
+    "host_only": true,
+    "paged": 4,
+    "side": { "chunk": { "pages": 1 } },
+    "asks": [
+      { "prompt": { "len": { "pages": 1, "rows": 5 }, "mul": 5, "add": 1 }, "max_tokens": 8 },
+      { "prompt": { "len": { "pages": 3, "rows": 1 }, "mul": 1, "add": 0 }, "max_tokens": 4 }
+    ]
+  }
+]

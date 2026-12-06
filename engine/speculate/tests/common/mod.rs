@@ -1,37 +1,16 @@
 #![allow(dead_code)]
 //! Helpers for speculative decoding tests.
 
+pub use tessera_speculate_cases::testing::*;
+
 use tessera_engine::comm::Transport;
 pub use tessera_engine::testing::*;
-use tessera_engine::{Engine, Error, Event, Reason, Recipe, Request};
+use tessera_engine::{Engine, Event, Reason, Recipe, Request};
 use tessera_graph::DimName::{Context, Picks, Rows, Segments, Seqs};
 use tessera_graph::{DimName, Graph, Parts, PathSeg};
 use tessera_interp::{Tensor, run, run_ranks};
 use tessera_lower::{Cache, Cluster, Device, Settings, Wants, Weight};
-use tessera_models::{mla, mtp};
 use tessera_speculate::{Drafter, MtpDrafter, SpecStats};
-
-pub fn kept_count(events: &[Event]) -> usize {
-    events
-        .iter()
-        .find_map(|e| match *e {
-            Event::Kept(n) => Some(n),
-            _ => None,
-        })
-        .unwrap_or(0)
-}
-
-pub fn spec_events(
-    run: impl FnOnce(&mut dyn FnMut(Event) -> bool) -> Result<SpecStats, Error>,
-) -> (Vec<Event>, SpecStats) {
-    let mut out = Vec::new();
-    let stats = run(&mut |e| {
-        out.push(e);
-        true
-    })
-    .unwrap();
-    (out, stats)
-}
 
 pub fn zero_weight(g: &Graph, w: &mut [Tensor], field: &str) {
     let at = g
@@ -244,22 +223,6 @@ pub fn check_spec(
     );
     assert_eq!(ctx_got.last(), Some(&Event::Done(Reason::Context)));
     stats
-}
-
-pub fn mla_cfg(indexed: bool, ffn: u64) -> mla::Config {
-    let mut cfg = mla::Config::deepseek_small();
-    cfg.stack.max_seqs = 1;
-    cfg.stack.max_context = 24;
-    cfg.stack.ffn = ffn;
-    cfg.index = indexed.then_some(mla::Index {
-        heads: 2,
-        dim: 16,
-        keep: 8,
-        every: 1,
-        rope_interleave: true,
-    });
-    cfg.stack.taps = vec![mtp::tap_layer(&cfg)];
-    cfg
 }
 
 pub fn greedy_answers(base: &mut Engine, prompts: &[(Vec<u32>, usize)]) -> Vec<Vec<u32>> {

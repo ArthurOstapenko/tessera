@@ -3365,8 +3365,25 @@ dependencies = [
  "tessera-models",
  "tessera-run",
  "tessera-run-device",
+ "tessera-speculate-cases",
  "tessera-testkit",
  "tessera-trace",
+]
+
+[[package]]
+name = "tessera-speculate-cases"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tessera-engine",
+ "tessera-graph",
+ "tessera-interp",
+ "tessera-lower",
+ "tessera-models",
+ "tessera-run-device",
+ "tessera-speculate",
+ "tessera-testkit",
 ]
 
 [[package]]
