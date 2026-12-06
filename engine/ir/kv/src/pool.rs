@@ -164,6 +164,11 @@ impl Pool {
         self.free.len() + self.reclaimable
     }
 
+    /// Whether the pool has a free page.
+    pub fn has_free(&self) -> bool {
+        !self.free.is_empty()
+    }
+
     /// Pages live runs may take before their worst case.
     pub fn promised(&self) -> usize {
         let live = self.slots.iter().filter_map(|s| s.run.as_ref());
