@@ -7,7 +7,7 @@ use tessera_engine_hooks::{CoalesceCfg, CoalesceLeader, pick_waiting};
 impl BatchMtp<'_> {
     /// Admits waiting requests, coalescing shared cold prefixes.
     pub(crate) fn admit_coalesced(&mut self) -> Vec<Admitted> {
-        if self.active.iter().any(|s| s.cancelled) || self.has_paused() {
+        if self.active.iter().any(|s| s.cancelled) || self.has_paused() || self.has_sliced() {
             return Vec::new();
         }
         let mut out: Vec<Admitted> = Vec::new();

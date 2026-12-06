@@ -159,11 +159,17 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             return Ok(());
         }
         let stage = (tessera_run::run::stage_bytes(plan) as u64).max(self.base.stage);
+        let plan_bytes: u64 = plan.buffers.iter().map(|&b| b as u64).sum();
+        if self
+            .base
+            .budget
+            .is_some_and(|l| plan_bytes + stage + self.stash.alloc_bytes() > l)
+        {
+            self.stash.clear();
+        }
+        let reserve = stage + self.stash.alloc_bytes();
         if self.pager.is_none()
-            && self
-                .base
-                .budget
-                .is_some_and(|l| plan.buffers.iter().map(|&b| b as u64).sum::<u64>() + stage > l)
+            && self.base.budget.is_some_and(|l| plan_bytes + reserve > l)
             && let Some(g) = sum.as_deref_mut()
         {
             g.pause()?;
@@ -172,17 +178,24 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         let prev_ptrs = self.ptrs.clone();
         let prev_gen = (!self.dirty).then_some(self.base.held.generation());
         let prev_beside = self.base.beside;
-        let plan = paged::prepare(&mut self.pager, self.ctx, plan, &self.base, stage)?;
+        let plan = paged::prepare(&mut self.pager, self.ctx, plan, &self.base, reserve)?;
         let pager = self.pager.as_ref();
         let sized = |w, p| pager.and_then(|g| g.slot_bytes(w, p));
         let plan = self.base.held.reuse_weights(plan.as_ref(), sized);
         let plan = plan.as_ref();
-        let budget = self.base.budget.map(|l| l.saturating_sub(stage));
+        let expanded: u64 = plan.buffers.iter().map(|&b| b as u64).sum();
+        let mut reserve = reserve;
+        if self.stash.alloc_bytes() > 0 && self.base.budget.is_some_and(|l| expanded + reserve > l)
+        {
+            self.stash.clear();
+            reserve = stage;
+        }
+        let budget = self.base.budget.map(|l| l.saturating_sub(reserve));
         let extra = paged::fit(&mut self.pager, self.ctx, plan, budget)?;
         self.base.beside = extra;
         if pending {
-            self.base.validate(plan, extra + stage)?;
-        } else if !self.base.fresh_with(plan, extra + stage)? {
+            self.base.validate(plan, extra + reserve)?;
+        } else if !self.base.fresh_with(plan, extra + reserve)? {
             return Ok(());
         }
         if stage > self.base.stage {
@@ -218,17 +231,27 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         };
         let bound = match bind_once(self, &mut sum) {
             Ok(r) => Ok(r),
-            Err(_) if self.base.held.grows_large_scratch(plan) => {
-                // Free large scratch before retrying to avoid peak overlap.
+            Err(_) if self.stash.alloc_bytes() > 0 || self.base.held.grows_large_scratch(plan) => {
+                // Free scratch or stash before retrying bind.
                 if let Some(pager) = &mut self.pager {
                     pager.unlend(self.ctx, None)?;
                 }
-                self.base.held.drop_scratch(&mut self.retired);
+                if self.base.held.grows_large_scratch(plan) {
+                    self.base.held.drop_scratch(&mut self.retired);
+                }
+                self.stash.clear();
                 self.retire(sum.as_deref_mut(), true)?;
                 bind_once(self, &mut sum)
             }
             Err(e) => Err(e),
         };
+        if self.stash.alloc_bytes() > 0
+            && self.base.budget.is_some_and(|l| {
+                self.base.held.total() + extra + stage + self.stash.alloc_bytes() > l
+            })
+        {
+            self.stash.clear();
+        }
         let replaced = match bound {
             Ok(r) => r,
             Err(e) => {
@@ -237,7 +260,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 return Err(e);
             }
         };
-        let retired_count = self.retired.len() - before;
+        let retired_count = self.retired.len().saturating_sub(before);
         if replaced || !self.retired.is_empty() || !self.evicted.is_empty() {
             self.retire(sum.as_deref_mut(), false)?;
         }

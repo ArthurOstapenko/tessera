@@ -458,6 +458,19 @@ pub trait Run {
         snaps.retain(|&(s, id), _| s != slot || keep.contains(&id));
     }
 
+    /// Copies transient `(buffer, offset, bytes)` spans into a stash.
+    fn stash_spans(&mut self, _spans: &[(u32, usize, usize)]) -> Result<Option<u64>, Error> {
+        Ok(None)
+    }
+
+    /// Restores spans stashed under `token` into active plan buffers.
+    fn restore_spans(&mut self, _token: u64, _spans: &[(u32, usize, usize)]) -> Result<(), Error> {
+        Err(Error::Sizing)
+    }
+
+    /// Invalidates any suspended slice frame held by this runner.
+    fn clear_stash(&mut self) {}
+
     /// Takes up another plan. Weights and kept rows stay loaded.
     fn replan(&mut self, plan: &Plan) -> Result<(), Error>;
     /// Adds the uncached kernels of `plan` to `jobs`.

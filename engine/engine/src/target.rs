@@ -3,29 +3,16 @@
 use crate::kept::Kept;
 use crate::lanes::Lanes;
 use crate::sample::{Sampler, Sampling};
-use crate::{Allowed, Edit, Engine, Error, Head, Hooks, Row};
+use crate::{Allowed, Edit, Engine, Error, Head, Hooks, Row, launch_of};
 use tessera_engine_comm::Transport;
-use tessera_engine_hooks::{Pick, Rules, TapsBuf, VerifyOut, VisualPrompt, row_bucket};
-use tessera_graph::{DimName, EntryKind, Graph, Role};
+pub(crate) use tessera_engine_hooks::unembed_meta;
+use tessera_engine_hooks::{
+    Pick, Rules, TapsBuf, TapsSlice, VerifyOut, VisualPrompt, copy_pad_rows, row_bucket, top1_lp,
+};
+use tessera_graph::{DimName, Role};
 use tessera_interp::Tensor;
 use tessera_lower::{COMMIT, Slot, Step, Wants};
 use tessera_run::{Error as RunError, Held, Profile, Run};
-
-/// Locates the standalone unembed entry and optional `DraftVocab` cap.
-pub(crate) fn unembed_meta(graph: &Graph) -> (Option<usize>, Option<usize>) {
-    let unembed = graph.entries.iter().position(|e| {
-        e.kind == EntryKind::Forward
-            && e.inputs.len() == 1
-            && e.inputs[0].role == Role::Taps
-            && e.outputs.iter().any(|o| o.role == Role::Tokens)
-    });
-    let draft_vocab_cap = graph
-        .dims
-        .iter()
-        .find(|d| d.name == DimName::named("DraftVocab"))
-        .map(|d| d.size.max() as usize);
-    (unembed, draft_vocab_cap)
-}
 
 /// State recorded from a stateful verify awaiting commit.
 pub(crate) struct Verified {
@@ -371,15 +358,16 @@ impl Engine {
                 let base = slot.start();
                 for (r, &id) in ids.iter().enumerate() {
                     let lo = base + r * row_v * 4;
-                    let hi = lo + row_v * 4;
-                    out.push(top1_lp_bytes(&mapped[lo..hi], id as usize));
+                    let (chunks, _) = mapped[lo..lo + row_v * 4].as_chunks::<4>();
+                    let best = chunks.get(id as usize).map(|b| f32::from_le_bytes(*b));
+                    out.push(top1_lp(best, chunks.iter().map(|b| f32::from_le_bytes(*b))));
                 }
             } else {
                 let raw = self.runner.read(slot)?;
                 let floats = raw.floats().map_err(RunError::from)?;
                 for (r, &id) in ids.iter().enumerate() {
                     let row = &floats[r * row_v..(r + 1) * row_v];
-                    out.push(top1_lp(row, id as usize));
+                    out.push(top1_lp(row.get(id as usize).copied(), row.iter().copied()));
                 }
             }
             Some(out)
@@ -456,69 +444,56 @@ impl Engine {
         }
         Some((experts?, top_k?))
     }
-}
-
-/// Top-1 softmax log-probability over a row of f32 logits.
-fn top1_lp(logits: &[f32], best_id: usize) -> f32 {
-    let Some(&max_v) = logits.get(best_id) else {
-        return f32::NAN;
-    };
-    if !max_v.is_finite() {
-        return f32::NAN;
-    }
-    let cutoff = max_v - 12.0;
-    let mut sum = 0.0f32;
-    for &v in logits {
-        if v > cutoff {
-            sum += (v - max_v).exp();
+    /// Runs `rows` on this rank without control broadcast.
+    pub(crate) fn run_local(
+        &mut self,
+        rows: &[Row],
+        picks: &[u32],
+        head: Head,
+        wants: Wants,
+        peek: bool,
+    ) -> Result<Vec<Slot>, Error> {
+        match self.run_sliced(rows, picks, head, wants, peek, 1)? {
+            tessera_run::SliceOut::Done(out) => Ok(out),
+            tessera_run::SliceOut::Pending(_) => unreachable!("single slice never suspends"),
         }
     }
-    if sum > 0.0 { -sum.ln() } else { f32::NAN }
-}
 
-/// Zero-copy little-endian byte slice top-1 log-probability.
-fn top1_lp_bytes(bytes: &[u8], best_id: usize) -> f32 {
-    let (chunks, _) = bytes.as_chunks::<4>();
-    let Some(&best_bytes) = chunks.get(best_id) else {
-        return f32::NAN;
-    };
-    let max_v = f32::from_le_bytes(best_bytes);
-    if !max_v.is_finite() {
-        return f32::NAN;
-    }
-    let cutoff = max_v - 12.0;
-    let mut sum = 0.0f32;
-    for &c in chunks {
-        let v = f32::from_le_bytes(c);
-        if v > cutoff {
-            sum += (v - max_v).exp();
+    /// Uploads pending page table updates for `tables`.
+    pub(crate) fn upload_tables(
+        &mut self,
+        tables: (Option<Slot>, Option<Slot>),
+    ) -> Result<(), Error> {
+        let Some(lanes) = &mut self.lanes else {
+            return Ok(());
+        };
+        if let Some(table) = tables.0 {
+            for (offset, bytes) in lanes.take_dirty() {
+                self.runner.held_mut().upload_at(table, offset, &bytes)?;
+            }
         }
+        if let Some(idx) = tables.1 {
+            for (offset, bytes) in lanes.take_index_dirty() {
+                self.runner.held_mut().upload_at(idx, offset, &bytes)?;
+            }
+        }
+        Ok(())
     }
-    if sum > 0.0 { -sum.ln() } else { f32::NAN }
-}
 
-/// Copies device rows into `dst` and pads tail to `pad_to`.
-fn copy_pad_rows(
-    runner: &mut dyn Run,
-    dst: Slot,
-    src: u64,
-    (dst_row, rows, pad_to, width): (usize, usize, usize, usize),
-) -> Result<(), Error> {
-    let row_bytes = width * 4;
-    runner.copy_from(dst, dst_row * row_bytes, src, rows * row_bytes)?;
-    let end = dst_row + rows;
-    if pad_to > end {
-        let base = runner.address(dst).ok_or(RunError::Unaddressed(0))?;
-        let tail = end - 1;
-        let tail_addr = base + (tail * row_bytes) as u64;
-        let mut have = 1usize;
-        while tail + have < pad_to {
-            let chunk = have.min(pad_to - (tail + have));
-            runner.copy_from(dst, (tail + have) * row_bytes, tail_addr, chunk * row_bytes)?;
-            have += chunk;
-        }
+    fn can_slice_taps(&mut self, rows: &[Row], wants: Wants, slices: usize) -> bool {
+        let (sizes, _) = launch_of(rows, &[], self.slots, self.context);
+        let dyn_dims = [DimName::Context, DimName::Segments];
+        self.plans
+            .wanting(
+                &self.graph,
+                self.full,
+                wants,
+                &sizes,
+                &dyn_dims,
+                &self.device,
+            )
+            .is_ok_and(|(p, _)| tessera_run::slice::can_plan(p, slices))
     }
-    Ok(())
 }
 
 impl Hooks for Engine {
@@ -820,19 +795,61 @@ impl Hooks for Engine {
     }
 
     fn step_taps_only(&mut self, rows: &[Row]) -> Result<TapsBuf, Error> {
+        match self.start_slice(rows, 1)? {
+            TapsSlice::Done(buf) => Ok(buf),
+            TapsSlice::Pending(_) => unreachable!("single slice never suspends"),
+        }
+    }
+
+    fn start_slice(&mut self, rows: &[Row], slices: usize) -> Result<TapsSlice, Error> {
         self.check_rows(rows)?;
         let width = self.taps.ok_or(Error::Taps)?;
         let wants = Wants::role(&self.graph, self.full, Role::Taps);
         let both = Wants::roles(&self.graph, self.full, &[Role::Tokens, Role::Taps]);
         let last = [rows.len() as u32 - 1];
-        if self.prefer_head(rows, &last, wants, both, true)? {
+        let slices = if self.control.is_some() { 1 } else { slices };
+        let use_slice = slices > 1 && self.can_slice_taps(rows, wants, slices);
+        if !use_slice && self.prefer_head(rows, &last, wants, both, true)? {
             let (_, buf) = self.launch_local(rows, &last, Head::Full(None), true, false)?;
-            return Ok(buf.expect("taps were asked for"));
+            return Ok(TapsSlice::Done(buf.expect("taps were asked for")));
         }
-        let outputs = self.run_local(rows, &[], Head::Full(None), wants, false)?;
-        let buf = self.taps_buf(outputs[0], rows.len(), width)?;
+        let s = if use_slice { slices } else { 1 };
+        match self.run_sliced(rows, &[], Head::Full(None), wants, false, s)? {
+            tessera_run::SliceOut::Done(outputs) => {
+                let buf = self.taps_buf(outputs[0], rows.len(), width)?;
+                self.report();
+                Ok(TapsSlice::Done(buf))
+            }
+            tessera_run::SliceOut::Pending(mut state) => {
+                state.set_epoch(self.pool_gen);
+                Ok(TapsSlice::Pending(state))
+            }
+        }
+    }
+
+    fn resume_slice(
+        &mut self,
+        state: &mut tessera_run::SlicedPlan,
+        rows: usize,
+        finish: bool,
+    ) -> Result<Option<TapsBuf>, Error> {
+        if state.epoch() != self.pool_gen {
+            return Err(Error::Run(tessera_run::Error::Sizing));
+        }
+        let width = self.taps.ok_or(Error::Taps)?;
+        self.runner.replan(state.plan())?;
+        self.upload_tables((state.plan().table, state.plan().index_table))?;
+        let Some(outputs) = tessera_run::slice::next_slice(&mut *self.runner, state, finish)?
+        else {
+            return Ok(None);
+        };
+        let buf = self.taps_buf(outputs[0], rows, width)?;
         self.report();
-        Ok(buf)
+        Ok(Some(buf))
+    }
+
+    fn clear_slice(&mut self) {
+        self.runner.clear_stash();
     }
 
     fn step_verify_rows(

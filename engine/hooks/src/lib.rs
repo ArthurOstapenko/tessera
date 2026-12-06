@@ -25,6 +25,7 @@ pub mod kept;
 #[cfg(test)]
 mod kept_test;
 pub mod lanes;
+pub use admit::mode;
 mod place;
 pub mod ple;
 #[cfg(test)]
@@ -616,6 +617,21 @@ pub trait Hooks {
     fn warm_ple(&mut self, _rows: Vec<Row>) {}
     /// Local launch returning only taps without the head.
     fn step_taps_only(&mut self, rows: &[Row]) -> Result<TapsBuf, Error>;
+    /// Starts a sliced tap prefill, or finishes in one step.
+    fn start_slice(&mut self, rows: &[Row], _slices: usize) -> Result<TapsSlice, Error> {
+        self.step_taps_only(rows).map(TapsSlice::Done)
+    }
+    /// Advances a suspended tap prefill slice.
+    fn resume_slice(
+        &mut self,
+        _state: &mut tessera_run::SlicedPlan,
+        _rows: usize,
+        _finish: bool,
+    ) -> Result<Option<TapsBuf>, Error> {
+        Err(Error::Rows)
+    }
+    /// Drops any suspended slice frame held on the target runner.
+    fn clear_slice(&mut self) {}
     /// Runs batched verify, each row picking by `picks`.
     fn step_verify_rows(
         &mut self,
@@ -700,6 +716,95 @@ pub trait Hooks {
             _ => Head::Full(None),
         })
     }
+}
+
+/// Pads each non-empty candidate list to power-of-two width `k`.
+pub fn pad_candidates(lists: &[Vec<u32>]) -> (Vec<u32>, usize) {
+    let k = lists
+        .iter()
+        .map(Vec::len)
+        .max()
+        .unwrap_or(1)
+        .next_power_of_two();
+    let mut flat = Vec::with_capacity(lists.len() * k);
+    for list in lists {
+        // Repeats of the first id never win over it.
+        flat.extend(list.iter().chain(std::iter::repeat(&list[0])).take(k));
+    }
+    (flat, k)
+}
+
+/// Locates the standalone unembed entry and optional `DraftVocab` cap.
+pub fn unembed_meta(graph: &tessera_graph::Graph) -> (Option<usize>, Option<usize>) {
+    let unembed = graph.entries.iter().position(|e| {
+        e.kind == tessera_graph::EntryKind::Forward
+            && e.inputs.len() == 1
+            && e.inputs[0].role == tessera_graph::Role::Taps
+            && e.outputs
+                .iter()
+                .any(|o| o.role == tessera_graph::Role::Tokens)
+    });
+    let draft_vocab_cap = graph
+        .dims
+        .iter()
+        .find(|d| d.name == tessera_graph::DimName::named("DraftVocab"))
+        .map(|d| d.size.max() as usize);
+    (unembed, draft_vocab_cap)
+}
+
+/// Top-1 softmax log-probability over a row of f32 logits.
+pub fn top1_lp(best: Option<f32>, vals: impl Iterator<Item = f32>) -> f32 {
+    let Some(max_v) = best.filter(|v| v.is_finite()) else {
+        return f32::NAN;
+    };
+    let cutoff = max_v - 12.0;
+    let mut sum = 0.0f32;
+    for v in vals {
+        if v > cutoff {
+            sum += (v - max_v).exp();
+        }
+    }
+    if sum > 0.0 { -sum.ln() } else { f32::NAN }
+}
+
+/// Copies device rows into `dst` and pads tail to `pad_to`.
+pub fn copy_pad_rows(
+    runner: &mut dyn Run,
+    dst: Slot,
+    src: u64,
+    (dst_row, rows, pad_to, width): (usize, usize, usize, usize),
+) -> Result<(), Error> {
+    let row_bytes = width * 4;
+    runner.copy_from(dst, dst_row * row_bytes, src, rows * row_bytes)?;
+    let end = dst_row + rows;
+    if pad_to > end {
+        let base = runner
+            .address(dst)
+            .ok_or(tessera_run::Error::Unaddressed(0))?;
+        let tail = end - 1;
+        let tail_addr = base + (tail * row_bytes) as u64;
+        let mut have = 1usize;
+        while tail + have < pad_to {
+            let chunk = have.min(pad_to - (tail + have));
+            runner.copy_from(dst, (tail + have) * row_bytes, tail_addr, chunk * row_bytes)?;
+            have += chunk;
+        }
+    }
+    Ok(())
+}
+
+/// Result of starting a sliced tap prefill step.
+pub enum TapsSlice {
+    Done(TapsBuf),
+    Pending(Box<tessera_run::SlicedPlan>),
+}
+
+/// Suspended multi-slice prefill state carried across decode rounds.
+pub struct SlicedPrefill {
+    pub state: Box<tessera_run::SlicedPlan>,
+    pub pos0: usize,
+    pub len: usize,
+    pub rows_len: usize,
 }
 
 #[cfg(test)]

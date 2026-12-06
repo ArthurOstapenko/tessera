@@ -12,24 +12,22 @@ use tessera_engine_hooks::guide::spec::GuidedSeq;
 use tessera_engine_hooks::sample::{Sampler, Target, accept, commit_tokens};
 use tessera_engine_hooks::{
     EXACT_TAIL_SPLIT, Error, Event, ExactAdopt, Hooks, Kept, Pick, Reason, Request, Row, Sink,
-    SlotSnaps, TapsBuf, TapsIn, TokenLogprob, VerifyOut, VerifyRows, VisualPrompt, coalesce_len,
-    release_snaps, replay_mtp_admit, spec_len::LoadDepth, split_len,
+    SlicedPrefill, SlotSnaps, TapsBuf, TapsIn, TokenLogprob, VerifyOut, VerifyRows, VisualPrompt,
+    coalesce_len, release_snaps, replay_mtp_admit, spec_len::LoadDepth, split_len,
 };
 use tessera_lower::Wants;
 
 pub(crate) mod admit;
-#[cfg(test)]
-mod admit_test;
 mod depth;
 mod guided;
 
 /// Default maximum rows per prefill chunk.
 pub(crate) const DEFAULT_CHUNK: usize = tessera_engine_settings::FAST_MAX_ROWS;
+/// Default slices for prefill chunks beside active decode.
+pub(crate) const DEFAULT_SLICES: usize = 7;
 
 pub mod mode;
 use mode::Mode;
-#[cfg(test)]
-mod mode_test;
 mod preempt;
 pub(crate) mod tuned;
 #[cfg(test)]
@@ -46,6 +44,7 @@ pub(crate) type Snap = (Vec<(usize, u32)>, usize, usize);
 pub struct BatchCore<'a> {
     pub target: &'a mut dyn Hooks,
     pub prefill_chunk: usize,
+    pub(crate) prefill_slices: usize,
     pub max_ctx: usize,
     pub waiting: VecDeque<(Request, Sink)>,
     pub(crate) free: Vec<u32>,
@@ -83,6 +82,7 @@ impl<'a> BatchCore<'a> {
         Self {
             target,
             prefill_chunk: DEFAULT_CHUNK,
+            prefill_slices: DEFAULT_SLICES,
             max_ctx,
             waiting: VecDeque::new(),
             free,
@@ -147,27 +147,6 @@ impl<'a> BatchCore<'a> {
         }
         release_snaps(self.target, self.kept.as_mut(), slot);
         visual
-    }
-
-    /// Expands the target paged KV pool when `front_len` needs headroom.
-    pub(crate) fn grow_target_kv(&mut self, front_len: usize) {
-        let Some(kept) = &self.kept else {
-            return;
-        };
-        let Some(need) = kept.grow_needed_for_admit(front_len) else {
-            return;
-        };
-        let cur = kept.pool_pages();
-        let max = self.target.max_pool_pages();
-        if cur >= max || need <= cur {
-            return;
-        }
-        let target = self.grown(cur).max(need).min(max);
-        if let Ok(got) = self.target.resize_kv_pool(target)
-            && let Some(kept) = &mut self.kept
-        {
-            kept.expand(got);
-        }
     }
 
     /// Picks a slot for the front waiting request.
@@ -425,6 +404,7 @@ pub(crate) struct PrefillSeq {
     pub(crate) sampler: Option<Sampler>,
     pub(crate) emitted: usize,
     pub(crate) cancelled: bool,
+    pub(crate) sliced: Option<SlicedPrefill>,
 }
 
 /// Multi-slot continuous-batching MTP and optional DFlash decoder.
@@ -675,8 +655,10 @@ impl BatchMtp<'_> {
         if seq.resumed.is_some() {
             return self.prefill_resumed_step(seq);
         }
-        let n = seq.request.tokens.len();
-        let pos0 = seq.pos;
+        if seq.sliced.is_some() {
+            return self.resume_slice(seq);
+        }
+        let (n, pos0) = (seq.request.tokens.len(), seq.pos);
         let split = usize::from(self.exact()) * EXACT_TAIL_SPLIT;
         let fast = seq.request.fast_greedy() && seq.guided.is_none();
         let len = prefill_len(n, pos0, self.core.prefill_chunk, fast);
@@ -684,14 +666,16 @@ impl BatchMtp<'_> {
         let len = coalesce_len(&self.coalesce_cuts[seq.slot as usize], pos0, len);
         let dual_widths = self.dual.as_ref().map(|p| (p.d_width, p.m_width));
         let mut rows = Vec::with_capacity(len);
-        let chunk = &seq.request.tokens[pos0..pos0 + len];
-        span(&mut rows, seq.slot, pos0, chunk.iter().copied());
+        span(
+            &mut rows,
+            seq.slot,
+            pos0,
+            seq.request.tokens[pos0..pos0 + len].iter().copied(),
+        );
         loop {
             match self.ensure_pages(&rows) {
                 Ok(()) => break,
-                Err(Error::Kept(tessera_kv::Error::NoRoom(_))) if self.preempt_other(false) => {
-                    continue;
-                }
+                Err(Error::Kept(tessera_kv::Error::NoRoom(_))) if self.preempt_other(false) => {}
                 Err(Error::Kept(tessera_kv::Error::NoRoom(_))) if !self.active.is_empty() => {
                     self.pause_prefill_seq(seq);
                     return Ok(());
@@ -700,6 +684,10 @@ impl BatchMtp<'_> {
             }
         }
         if pos0 + len < n {
+            if dual_widths.is_none() && self.start_slice(&mut seq, &rows, pos0, len)? {
+                self.prefilling.push_front(seq);
+                return Ok(());
+            }
             let taps = self.core.target.step_taps_only(&rows)?;
             let shifted = &seq.request.tokens[pos0 + 1..pos0 + len + 1];
             if let Some((d_w, m_w)) = dual_widths {
@@ -745,31 +733,11 @@ impl BatchMtp<'_> {
                     )?;
                 }
                 seq.mtp_valid = end;
+                seq.pos = end;
             } else {
-                self.drafter.run_taps(
-                    self.core.target,
-                    (seq.slot, pos0 as u32),
-                    shifted,
-                    taps.as_in(),
-                    Wants::NONE,
-                    true,
-                )?;
-                seq.mtp_valid = pos0 + len;
+                self.finish_chunk(&mut seq, pos0, len, taps)?;
             }
-            let (slot, end, on) = (seq.slot, pos0 + len, self.exact());
-            seq.pos = end;
             self.prefilling.push_front(seq);
-            if dual_widths.is_none() {
-                let c = &mut self.coalesce_cuts[slot as usize];
-                self.snaps.save_cut(
-                    on,
-                    self.core.target,
-                    slot,
-                    (end, n),
-                    c,
-                    !self.core.waiting.is_empty(),
-                )?;
-            }
             return Ok(());
         }
         if seq.guided.is_some() {

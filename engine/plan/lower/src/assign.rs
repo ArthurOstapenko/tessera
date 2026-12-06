@@ -151,8 +151,26 @@ fn assign_with(s: &Selected, order: &[usize], waves: bool) -> Plan {
         b.kept_bufs[slot.buffer as usize] = true;
     }
     b.pack_control();
+    let mut defined = vec![false; s.values.len()];
+    for &v in &s.inputs {
+        defined[v.0 as usize] = true;
+    }
+    let mut prev_layer: Option<&str> = None;
     for (at, &i) in order.iter().enumerate() {
+        let cur_layer = Step::layer_tag(s.ops[i].site.as_deref());
+        if let (Some(a), Some(c)) = (prev_layer, cur_layer)
+            && a != c
+        {
+            b.record_layer_live(at, &defined);
+        }
+        if cur_layer.is_some() {
+            prev_layer = cur_layer;
+        }
         b.step(at, i);
+        defined[s.ops[i].write.0 as usize] = true;
+        for &v in &s.ops[i].also {
+            defined[v.0 as usize] = true;
+        }
     }
     b.flush_wave();
     b.commits();
@@ -482,6 +500,39 @@ impl Buffers<'_> {
 
     fn is_kept_slot(&self, slot: Slot) -> bool {
         self.kept_bufs.get(slot.buffer as usize) == Some(&true)
+    }
+
+    /// Records exact SSA-live transient spans before step `at`.
+    fn record_layer_live(&mut self, at: usize, defined: &[bool]) {
+        let step_idx = self.plan.steps.len();
+        let mut raw: Vec<(u32, usize, usize)> = Vec::new();
+        for (v, val) in self.s.values.iter().enumerate() {
+            if !defined[v] || self.last[v] < at {
+                continue;
+            }
+            if !matches!(val.home, Home::Temp | Home::Input(_)) {
+                continue;
+            }
+            if let Some(slot) = self.slots[v]
+                && slot.bytes() > 0
+            {
+                raw.push((slot.buffer, slot.offset, slot.offset + slot.bytes()));
+            }
+        }
+        raw.sort_unstable();
+        let mut merged: Vec<(u32, usize, usize)> = Vec::with_capacity(raw.len());
+        for (buf, lo, hi) in raw {
+            if let Some(last) = merged.last_mut()
+                && last.0 == buf
+                && lo <= last.1 + last.2
+            {
+                let end = (last.1 + last.2).max(hi);
+                last.2 = end - last.1;
+            } else {
+                merged.push((buf, lo, hi - lo));
+            }
+        }
+        self.plan.layer_live.push((step_idx, merged));
     }
 
     /// True when `op` cannot share the active wave.

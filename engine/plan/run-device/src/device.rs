@@ -57,7 +57,7 @@ pub(crate) fn replay_chunks_for(knobs: &Knobs, chip: &str, rows: u64) -> (usize,
 }
 
 pub(crate) struct Runner<D: Device> {
-    ctx: &'static D,
+    pub(crate) ctx: &'static D,
     base: Base,
     /// Each step's running kernel: a file's, else the plan's.
     kernels: Vec<D::Kernel>,
@@ -81,7 +81,7 @@ pub(crate) struct Runner<D: Device> {
     /// Inactive plans' compiled tables, for fast switching.
     plans: HashMap<u64, Prepared<D::Kernel>>,
     /// Active plan's bound device addresses, in buffer order.
-    ptrs: Vec<u64>,
+    pub(crate) ptrs: Vec<u64>,
     /// Recorded step ranges per `(plan, bound)`, bounded by LRU.
     graphs: Lru<GraphKey, GraphSet<D::Graph>>,
     /// Drained graphs waiting on stream sync before drop.
@@ -118,11 +118,13 @@ pub(crate) struct Runner<D: Device> {
     /// Spilling kernel entries already reported on load.
     spills: HashSet<String>,
     /// Hot-cold expert weight pager, opened on VRAM overflow.
-    pager: Option<Pager<D>>,
+    pub(crate) pager: Option<Pager<D>>,
     /// Pinned host staging and `TIER_HOST` KV pool.
     kv: KvMem<D>,
     /// Per-slot device and host-landmark snapshots of recurrent kept state.
     snaps: crate::kv::StateSnaps<D>,
+    /// Reusable device stash for suspended prefill slice spans.
+    pub(crate) stash: crate::frame::FrameStash<D>,
     /// The token sampler, or `Some(None)` where it cannot compile.
     sampler: Option<Option<tessera_gpukit::sample::DeviceSampler<D>>>,
     /// Per-runner recipe knobs for runtime execution policies.
@@ -211,6 +213,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             pager: None,
             kv: KvMem::default(),
             snaps: crate::kv::StateSnaps::default(),
+            stash: crate::frame::FrameStash::default(),
             sampler: None,
             knobs: Knobs::default(),
             chip: String::new(),
@@ -955,33 +958,32 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
             return self.restore_state(slot, slot, snap);
         }
         let held = &self.base.held;
-        crate::kv::save_dev_state(
-            self.ctx,
-            &self.base.plan,
-            slot,
-            snap,
-            &mut self.snaps,
-            |s| device_buf::<D>(held.get(s)).device_ptr(),
-        )
+        let ptr = |s| device_buf::<D>(held.get(s)).device_ptr();
+        crate::kv::save_dev_state(self.ctx, &self.base.plan, slot, snap, &mut self.snaps, ptr)
     }
 
     fn restore_state(&mut self, dst: u32, src: u32, snap: u32) -> Result<bool, Error> {
         self.check_ready()?;
         let held = &self.base.held;
-        crate::kv::restore_dev_state(
-            self.ctx,
-            &self.base.plan,
-            dst,
-            src,
-            snap,
-            &self.snaps,
-            |s| device_buf::<D>(held.get(s)).device_ptr(),
-        )
+        let ptr = |s| device_buf::<D>(held.get(s)).device_ptr();
+        crate::kv::restore_dev_state(self.ctx, &self.base.plan, dst, src, snap, &self.snaps, ptr)
     }
 
     fn clear_state_snaps(&mut self, slot: u32, keep: &[u32]) {
         let host = &mut self.snaps.host;
         host.retain(|&(s, id), _| s != slot || keep.contains(&id));
+    }
+
+    fn stash_spans(&mut self, spans: &[(u32, usize, usize)]) -> Result<Option<u64>, Error> {
+        self.stash_frame(spans)
+    }
+
+    fn restore_spans(&mut self, token: u64, spans: &[(u32, usize, usize)]) -> Result<(), Error> {
+        self.restore_frame(token, spans)
+    }
+
+    fn clear_stash(&mut self) {
+        self.stash.clear();
     }
 
     fn submit(&mut self, steps: Range<usize>) -> Result<(), Error> {
