@@ -69,4 +69,43 @@ if [ ! -x "$bin" ]; then
     mv "$part" "$dir"
     trap - EXIT
 fi
+
+# lint also prints headroom for the crates its diff touches.
+case "${1:-} ${2:-}" in
+"lint comments" | "lint tables" | "lint --help") ;;
+"lint "*)
+    json='' base='' head='' staged=false
+    args=("$@")
+    for ((i = 1; i < ${#args[@]}; i++)); do
+        case "${args[i]}" in
+        --json) json=${args[i + 1]:-} ;;
+        --base) base=${args[i + 1]:-} ;;
+        --head) head=${args[i + 1]:-} ;;
+        --staged) staged=true ;;
+        esac
+    done
+    if [ -z "$json" ]; then
+        json=$(mktemp)
+        trap 'rm -f "$json"' EXIT
+        set -- "$@" --json "$json"
+    fi
+    if [ -z "$base" ]; then
+        for base in origin/main main HEAD; do
+            git rev-parse -q --verify "$base^{commit}" >/dev/null && break
+        done
+    fi
+    range=(--merge-base "$base" ${head:+"$head"})
+    if $staged; then
+        range=(--cached)
+    fi
+    status=0
+    "$bin" "$@" || status=$?
+    if [ -s "$json" ]; then
+        git -c core.quotePath=false diff --numstat --no-renames "${range[@]}" |
+            "$root/tools/scripts/crate-headroom.sh" "$json" ||
+            echo "stickler.sh: could not compute crate headroom" >&2
+    fi
+    exit "$status"
+    ;;
+esac
 exec "$bin" "$@"

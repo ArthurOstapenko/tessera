@@ -116,6 +116,18 @@ if [ "$CI_EVENT" = pull_request ] && [ -n "$pr" ]; then
         if [ -e "$1" ]; then
             if stickler render "$@" --markdown "$tmp/checks.md" \
                 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$CI_SHA" >>"$log" 2>&1; then
+                gh api --paginate "$repo/pulls/$pr/files" \
+                    --jq '.[] | "\(.additions)\t\(.deletions)\t\(.filename)",
+                        (.previous_filename // empty | "0\t0\t\(.)")' |
+                    tools/scripts/crate-headroom.sh "$@" >"$tmp/headroom" ||
+                    echo "Could not compute crate headroom." >>"$log"
+                if [ -s "$tmp/headroom" ]; then
+                    {
+                        printf '\n### Crate headroom\n\n```\n'
+                        cat "$tmp/headroom"
+                        printf '```\n'
+                    } >>"$tmp/checks.md"
+                fi
                 PR="$pr" tools/scripts/pr-comment.sh "$tmp/checks.md" >>"$log" 2>&1 || true
             else
                 echo "Could not render check reports." >>"$log"
