@@ -7,6 +7,7 @@ pub mod drift;
 mod drive;
 mod gumbel;
 mod helpers;
+pub mod sampling;
 mod ttt;
 
 pub use gumbel::{open_dflash, open_tp_pair, run_gumbel_checks};

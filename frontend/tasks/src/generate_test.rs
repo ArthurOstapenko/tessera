@@ -2,10 +2,10 @@ use crate::Error;
 use crate::api::{Finish, Format, Generator, Params, Refused, Step, ToolChoice};
 use crate::generate::{Generate, Queued, Steer};
 use crate::guided::Guides;
-use crate::scopes::think_limit;
+use crate::scopes::{think_limit, think_phase};
 use std::sync::{Arc, Mutex, mpsc};
 use tessera_chat::ResponseParser;
-use tessera_engine::{Event, Guide, Prefix, Reason, ThinkLimit};
+use tessera_engine::{Event, Guide, Prefix, Reason, ThinkLimit, ThinkPhase};
 use tessera_tokenize::hf::Hf;
 
 struct Open;
@@ -68,6 +68,11 @@ fn speculative_engine_gate() {
             "tool_choice",
         ),
         (&solo, with(|p| p.sampling.temperature = 0.8), "temperature"),
+        (
+            &solo,
+            with(|p| p.sampling.think_temperature = Some(0.9)),
+            "think_temperature",
+        ),
     ] {
         let error = queued
             .generate(vec![0], params, Box::new(|_| true))
@@ -148,6 +153,69 @@ fn think_limit_markers() {
     for parser in [None, long.as_ref()] {
         let refused = think_limit(parser, &tok, &params).unwrap_err();
         assert_eq!(refused.1, "thinking_budget");
+    }
+    let mut phase_params = Params {
+        starts_thinking: true,
+        ..Params::default()
+    };
+    phase_params.sampling.think_temperature = Some(0.9);
+    let phase = ThinkPhase {
+        open: 1,
+        close: 2,
+        inside: true,
+    };
+    assert_eq!(
+        think_phase(p.as_ref(), &tok, &phase_params).unwrap(),
+        Some(phase)
+    );
+    assert_eq!(
+        think_phase(p.as_ref(), &tok, &Params::default()).unwrap(),
+        None
+    );
+    for parser in [None, long.as_ref()] {
+        let refused = think_phase(parser, &tok, &phase_params).unwrap_err();
+        assert_eq!(refused.1, "think_temperature");
+    }
+}
+
+#[test]
+fn think_temp_defaults() {
+    let defaults = crate::api::SamplingDefaults {
+        temperature: Some(0.6),
+        think_temperature: Some(0.9),
+        top_p: Some(0.95),
+        top_k: Some(20),
+        min_p: Some(0.0),
+    };
+    let inherited = defaults
+        .resolve(None, None, None, None, None, None)
+        .unwrap();
+    assert_eq!(
+        (inherited.temperature, inherited.think_temperature),
+        (0.6, Some(0.9))
+    );
+    for explicit in [0.0, 0.7] {
+        let s = defaults
+            .resolve(Some(explicit), None, None, None, None, None)
+            .unwrap();
+        assert_eq!((s.temperature, s.think_temperature), (explicit, None));
+    }
+    let both = defaults
+        .resolve(Some(0.6), Some(1.0), None, None, None, None)
+        .unwrap();
+    assert_eq!((both.temperature, both.think_temperature), (0.6, Some(1.0)));
+    let only = defaults
+        .resolve(None, Some(1.0), None, None, None, None)
+        .unwrap();
+    assert_eq!((only.temperature, only.think_temperature), (0.6, Some(1.0)));
+    for bad in [-0.1, f32::NAN] {
+        assert_eq!(
+            defaults
+                .resolve(None, Some(bad), None, None, None, None)
+                .unwrap_err()
+                .1,
+            "think_temperature"
+        );
     }
 }
 

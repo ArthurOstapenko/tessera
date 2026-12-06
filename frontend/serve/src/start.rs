@@ -670,6 +670,7 @@ pub(crate) fn model_sampling(o: &Options) -> Result<SamplingDefaults, String> {
     let mut values: SamplingDefaults = values?;
     // A missing temperature means 1.0, as in vLLM.
     values.temperature = values.temperature.or(Some(1.0));
-    crate::answer::sampling(&values, None, None, None, None, None).map_err(|e| at(e.message))?;
+    crate::answer::sampling(&values, None, None, None, None, None, None)
+        .map_err(|e| at(e.message))?;
     Ok(values)
 }

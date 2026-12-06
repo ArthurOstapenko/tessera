@@ -285,14 +285,14 @@ fn model_sampling_fills() {
     let model = Arc::get_mut(&mut slot).and_then(|s| s.get_mut()).unwrap();
     model.default_sampling = tessera_tasks::api::SamplingDefaults {
         temperature: Some(0.6),
+        think_temperature: Some(0.9),
         top_p: Some(0.9),
         top_k: Some(20),
         min_p: Some(0.05),
     };
-    let heard = |path: &str, body: Value| {
-        assert_eq!(crate::mocks::call(&slot, path, Some(body)).0, 200, "{path}");
-        let s = generator.asked.lock().unwrap().take().unwrap().sampling;
-        (s.temperature, s.top_p, s.top_k, s.min_p)
+    let heard = |s: &Slot, path: &str, body: Value| {
+        assert_eq!(crate::mocks::call(s, path, Some(body)).0, 200, "{path}");
+        generator.asked.lock().unwrap().take().unwrap()
     };
     let said = json!([{"role": "user", "content": "hi"}]);
     let routes = [
@@ -302,8 +302,31 @@ fn model_sampling_fills() {
         ("/v1/messages", json!({"max_tokens": 4, "messages": said})),
     ];
     for (path, mut body) in routes {
-        assert_eq!(heard(path, body.clone()), (0.6, 0.9, 20, 0.05));
+        let s = heard(&slot, path, body.clone()).sampling;
+        assert_eq!(
+            (s.temperature, s.think_temperature, s.top_p),
+            (0.6, Some(0.9), 0.9)
+        );
+        assert_eq!((s.top_k, s.min_p), (20, 0.05));
         (body["temperature"], body["top_k"]) = (json!(0), json!(-1));
-        assert_eq!(heard(path, body), (0.0, 0.9, 0, 0.05));
+        let s = heard(&slot, path, body.clone()).sampling;
+        assert_eq!(
+            (s.temperature, s.think_temperature, s.top_k),
+            (0.0, None, 0)
+        );
+        body["think_temperature"] = json!(1.0);
+        assert_eq!(
+            heard(&slot, path, body.clone()).sampling.think_temperature,
+            Some(1.0)
+        );
+        body["think_temperature"] = json!(-0.1);
+        assert_eq!(crate::mocks::call(&slot, path, Some(body)).0, 400, "{path}");
+    }
+    let cfg = r#"{"response_template":{"fields":{"thinking":{"open":"<think>","close":"</think>","content":"text"}}}}"#;
+    let p = tessera_chat::ResponseParser::from_config(cfg).unwrap();
+    let tslot = crate::mocks::loaded_with(&generator, true, p);
+    for (text, want) in [("hi", false), ("hi\n<think>\n", true)] {
+        let b = json!({"prompt": text, "think_temperature": 0.9});
+        assert_eq!(heard(&tslot, "/v1/completions", b).starts_thinking, want);
     }
 }

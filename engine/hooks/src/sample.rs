@@ -16,6 +16,9 @@ use tessera_run::{Drawn, SampleRow};
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Sampling {
     pub temperature: f32,
+    /// Optional temperature applied while inside a think block.
+    #[serde(default)]
+    pub think_temperature: Option<f32>,
     pub top_p: f32,
     pub top_k: usize,
     pub min_p: f32,
@@ -26,6 +29,7 @@ impl Default for Sampling {
     fn default() -> Self {
         Self {
             temperature: 0.0,
+            think_temperature: None,
             top_p: 1.0,
             top_k: 0,
             min_p: 0.0,
@@ -37,7 +41,15 @@ impl Default for Sampling {
 impl Sampling {
     /// Whether this request uses greedy argmax decoding.
     pub fn greedy(&self) -> bool {
-        self.temperature <= 0.0
+        self.temperature <= 0.0 && self.think_temperature.is_none_or(|t| t <= 0.0)
+    }
+
+    /// Active temperature for the given `inside` think phase.
+    pub fn temp_for(&self, inside: bool) -> f32 {
+        inside
+            .then_some(self.think_temperature)
+            .flatten()
+            .unwrap_or(self.temperature)
     }
 
     /// Resolves an omitted seed once so all ranks sample alike.
@@ -55,6 +67,8 @@ impl Sampling {
     pub fn encode(&self, w: &mut Writer) {
         let seed = self.seed.unwrap_or(0);
         w.u32(self.temperature.to_bits())
+            .u32(u32::from(self.think_temperature.is_some()))
+            .u32(self.think_temperature.unwrap_or(0.0).to_bits())
             .u32(self.top_p.to_bits())
             .u32(self.top_k.min(u32::MAX as usize) as u32)
             .u32(self.min_p.to_bits())
@@ -66,14 +80,15 @@ impl Sampling {
     /// Deserializes sampling settings from a rank broadcast.
     pub fn decode(r: &mut Reader) -> Option<Self> {
         let temperature = f32::from_bits(r.u32()?);
+        let think_temperature = (r.u32()? != 0).then_some(f32::from_bits(r.u32()?));
         let top_p = f32::from_bits(r.u32()?);
         let top_k = r.u32()? as usize;
         let min_p = f32::from_bits(r.u32()?);
         let has_seed = r.u32()? != 0;
-        let lo = r.u32()? as u64;
-        let hi = r.u32()? as u64;
+        let (lo, hi) = (r.u32()? as u64, r.u32()? as u64);
         Some(Self {
             temperature,
+            think_temperature,
             top_p,
             top_k,
             min_p,
@@ -82,14 +97,18 @@ impl Sampling {
     }
 }
 
+pub use crate::taps::{ThinkLimit, ThinkPhase, Thought};
+
 /// Per-sequence deterministic PRNG and token sampler.
 pub struct Sampler {
-    cfg: Sampling,
+    pub(crate) cfg: Sampling,
     state: u64,
     /// Optional `(seed, pos)` for Philox Gumbel-Max coupled sampling.
     pub(crate) gumbel: Option<(u64, u64)>,
     /// The thinking limit, and where the answer stands.
     pub(crate) think: Option<(ThinkLimit, Thought)>,
+    /// Think block phase tracker for phase-aware temperature.
+    pub(crate) think_phase: Option<(ThinkPhase, bool)>,
     /// Stop ids, banned right after a forced close.
     pub(crate) stop: Vec<u32>,
 }
@@ -101,6 +120,7 @@ impl Sampler {
             state: cfg.seed.unwrap_or_else(fresh_seed),
             gumbel: None,
             think: None,
+            think_phase: None,
             stop: Vec::new(),
         }
     }
@@ -116,10 +136,22 @@ impl Sampler {
         self.gumbel.is_some()
     }
 
+    /// Whether the sampler is inside a think block.
+    pub fn in_think(&self) -> bool {
+        self.think_phase.is_some_and(|(_, inside)| inside)
+    }
+
+    /// Active temperature for the next pick.
+    pub fn active_temp(&self) -> f32 {
+        self.cfg.temp_for(self.in_think())
+    }
+
     /// Current Gumbel coupling key at `offset` tokens ahead.
     pub fn gumbel_key(&self, offset: u64) -> Option<GumbelKey> {
-        self.gumbel.map(|(seed, pos)| GumbelKey {
+        let (seed, pos) = self.gumbel?;
+        Some(GumbelKey {
             sampling: self.cfg,
+            think_phase: self.think_phase,
             seed,
             pos: pos + offset,
         })
@@ -136,10 +168,19 @@ impl Sampler {
         w.draw(u)
     }
 
-    /// The sampler for `request`, with its thinking limit.
+    /// The sampler for `request`, with its thinking limit and phase.
     pub fn of(request: &Request) -> Self {
+        let phase = request.think_phase.or_else(|| {
+            let l = request.think?;
+            Some(ThinkPhase {
+                open: l.open,
+                close: l.close,
+                inside: l.inside,
+            })
+        });
         Self {
             think: request.think.map(|l| (l, l.start())),
+            think_phase: phase.map(|p| (p, p.inside)),
             stop: request
                 .think
                 .map_or_else(Vec::new, |_| request.stop.clone()),
@@ -147,10 +188,13 @@ impl Sampler {
         }
     }
 
-    /// Moves the thinking limit past taken `ids`.
+    /// Moves the thinking limit and phase past taken `ids`.
     pub fn saw(&mut self, ids: &[u32]) {
         if let Some((limit, at)) = &mut self.think {
             *at = ids.iter().fold(*at, |t, &id| limit.after(t, id));
+        }
+        if let Some((p, inside)) = &mut self.think_phase {
+            *inside = ids.iter().fold(*inside, |x, &id| p.after(x, id));
         }
     }
 
@@ -172,11 +216,22 @@ impl Sampler {
         allowed: Option<&Allowed>,
         edits: &[Edit],
     ) -> Weights {
+        self.weights_with_temp(self.active_temp(), logits, allowed, edits)
+    }
+
+    /// Candidate weights at `temp`, after `edits` and filters.
+    pub(crate) fn weights_with_temp(
+        &self,
+        temp: f32,
+        logits: &mut [f32],
+        allowed: Option<&Allowed>,
+        edits: &[Edit],
+    ) -> Weights {
         edit(logits, edits);
         if let Some(Allowed::One(id)) = allowed {
             return Weights::one(*id);
         }
-        if self.cfg.greedy() {
+        if temp <= 0.0 {
             return Weights::one(argmax(logits, allowed));
         }
         let open = matches!(allowed, None | Some(Allowed::Any));
@@ -191,7 +246,6 @@ impl Sampler {
         if !max.is_finite() {
             return Weights::one(argmax(logits, allowed));
         }
-        let temp = self.cfg.temperature;
         let mut floor = max - 20.0 * temp;
         if self.cfg.min_p > 0.0 {
             floor = floor.max(max + temp * self.cfg.min_p.ln());
@@ -290,8 +344,11 @@ impl Sampler {
         rules: &[Rules],
         fixed: usize,
     ) -> (usize, u32) {
-        let (n, mut ahead) = (drafts.len(), self.think);
-        let build = |ah: &mut Option<(ThinkLimit, Thought)>, i: usize, row: &mut [f32]| {
+        let (n, mut ahead, mut phase) = (drafts.len(), self.think, self.think_phase);
+        let build = |ah: &mut Option<(ThinkLimit, Thought)>,
+                     ph: &mut Option<(ThinkPhase, bool)>,
+                     i: usize,
+                     row: &mut [f32]| {
             if i < fixed {
                 return Weights::one(drafts[i]);
             }
@@ -299,9 +356,13 @@ impl Sampler {
                 .get(i)
                 .map_or((None, &[][..]), |(a, e)| (Some(a), &e[..]));
             let nar = ah.and_then(|(l, t)| l.narrow(t, al, None, &self.stop));
-            let w = self.weights(row, nar.as_ref().or(al), ed);
+            let temp = self.cfg.temp_for(ph.is_some_and(|(_, inside)| inside));
+            let w = self.weights_with_temp(temp, row, nar.as_ref().or(al), ed);
             if let (Some((l, t)), Some(&d)) = (ah, drafts.get(i)) {
                 *t = l.after(*t, d);
+            }
+            if let (Some((p, inside)), Some(&d)) = (ph, drafts.get(i)) {
+                *inside = p.after(*inside, d);
             }
             w
         };
@@ -312,8 +373,8 @@ impl Sampler {
                     drafts[i]
                 } else {
                     drawn += 1;
-                    build(&mut ahead, i, &mut logits[i * vocab..(i + 1) * vocab])
-                        .draw_gumbel(seed, pos + drawn - 1)
+                    let row = &mut logits[i * vocab..(i + 1) * vocab];
+                    build(&mut ahead, &mut phase, i, row).draw_gumbel(seed, pos + drawn - 1)
                 };
                 if i == n || id != drafts[i] {
                     self.gumbel = Some((seed, pos + drawn));
@@ -322,7 +383,10 @@ impl Sampler {
             }
         }
         let rows: Vec<Weights> = (0..=n)
-            .map(|i| build(&mut ahead, i, &mut logits[i * vocab..(i + 1) * vocab]))
+            .map(|i| {
+                let row = &mut logits[i * vocab..(i + 1) * vocab];
+                build(&mut ahead, &mut phase, i, row)
+            })
             .collect();
         let units: Vec<f32> = (0..=n).map(|_| self.unit()).collect();
         accept(drafts, Target::Drawn(&rows, &units))
@@ -355,10 +419,15 @@ impl Sampler {
 
     /// Device settings with the uniform `ahead` draws on.
     pub fn ahead_row(&self, ahead: usize) -> SampleRow {
+        self.ahead_row_temp(ahead, self.active_temp())
+    }
+
+    /// Device settings at `temp` with uniform `ahead` on.
+    pub fn ahead_row_temp(&self, ahead: usize, temp: f32) -> SampleRow {
         let c = self.cfg;
         // A top_k past `u32` keeps every candidate, like the host.
         let top_k = c.top_k.min(u32::MAX as usize) as u32;
-        SampleRow::new(c.temperature, c.top_p, c.min_p, self.unit_at(ahead), top_k)
+        SampleRow::new(temp, c.top_p, c.min_p, self.unit_at(ahead), top_k)
     }
 }
 
@@ -372,6 +441,7 @@ pub fn host_draws(logits: &mut [f32], vocab: usize, params: &[SampleRow]) -> Vec
             top_k: p.top_k as usize,
             min_p: p.min_p,
             seed: Some(0),
+            ..Sampling::default()
         });
         sampler.weights(row, None, &[]).draw(p.unit)
     };
@@ -562,78 +632,6 @@ pub fn accept(drafts: &[u32], target: Target) -> (usize, u32) {
             }
             (n, rows[n].draw_gumbel(seed, start_pos + n as u64))
         }
-    }
-}
-
-/// At most `budget` tokens between `open` and `close` ids.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ThinkLimit {
-    pub open: u32,
-    pub close: u32,
-    pub budget: u32,
-    /// Whether the answer starts inside a block.
-    pub inside: bool,
-}
-
-/// Where an answer stands against its limit.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Thought {
-    pub inside: bool,
-    /// Tokens strictly inside blocks so far.
-    pub spent: u32,
-    /// Whether the last id closed a block past the budget.
-    pub cut: bool,
-}
-
-impl ThinkLimit {
-    /// The place before the first answer token.
-    pub fn start(&self) -> Thought {
-        Thought {
-            inside: self.inside,
-            spent: 0,
-            cut: false,
-        }
-    }
-
-    /// The place after `id`.
-    pub fn after(&self, t: Thought, id: u32) -> Thought {
-        let (inside, spent, cut) = match t.inside {
-            false => (id == self.open, t.spent, false),
-            true if id == self.close => (false, t.spent, t.spent >= self.budget),
-            true => (true, t.spent + 1, false),
-        };
-        Thought { inside, spent, cut }
-    }
-
-    /// The place after `reply`.
-    pub fn of(&self, reply: &[u32]) -> Thought {
-        reply.iter().fold(self.start(), |t, &id| self.after(t, id))
-    }
-
-    /// Whether the limit holds back ids at `t`.
-    pub fn binds(&self, t: Thought) -> bool {
-        t.spent >= self.budget
-    }
-
-    /// Bound: `close` inside, else no `open`, nor `stop` after cuts.
-    pub fn narrow(
-        &self,
-        t: Thought,
-        allowed: Option<&Allowed>,
-        words: Option<usize>,
-        stop: &[u32],
-    ) -> Option<Allowed> {
-        if !self.binds(t) {
-            return None;
-        }
-        let base = allowed.unwrap_or(&Allowed::Any);
-        // A guide that forbids `close` keeps its set.
-        Some(match t.inside {
-            true if base.allows(self.close) => Allowed::One(self.close),
-            true => base.clone(),
-            false if t.cut => base.ban(&[self.open], words).ban(stop, words),
-            false => base.ban(&[self.open], words),
-        })
     }
 }
 

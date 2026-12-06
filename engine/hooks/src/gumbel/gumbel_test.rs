@@ -35,6 +35,7 @@ fn philox_exact_kl() {
             top_k,
             min_p,
             seed: Some(seed),
+            ..Sampling::default()
         };
         let w = Sampler::new(cfg).weights(&mut logits.clone(), allowed.as_ref(), &[]);
         let (mut counts, rows) = (vec![0usize; logits.len()], [w.clone(), w.clone()]);
@@ -64,6 +65,7 @@ fn lattice_couples() {
     (cfg.temperature, cfg.top_p, cfg.seed) = (0.9, 0.95, Some(314));
     let key = GumbelKey {
         sampling: cfg,
+        think_phase: None,
         seed: 314,
         pos: 10,
     };
@@ -88,6 +90,7 @@ fn lattice_couples() {
     (tie.temperature, tie.top_k, tie.seed) = (1.0, 1, Some(9));
     let tkey = GumbelKey {
         sampling: tie,
+        think_phase: None,
         seed: 9,
         pos: 0,
     };

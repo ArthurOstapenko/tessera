@@ -247,9 +247,10 @@ fn sampling_defaults_flag() {
         model_sampling(&o)
     };
     // `do_sample` is ignored, as in vLLM and SGLang.
-    let text = r#"{"do_sample": false, "temperature": 0.6, "top_k": 20, "eos_token_id": 1}"#;
+    let text = r#"{"do_sample": false, "temperature": 0.6, "think_temperature": 0.9, "top_k": 20, "eos_token_id": 1}"#;
     let want = SamplingDefaults {
         temperature: Some(0.6),
+        think_temperature: Some(0.9),
         top_k: Some(20),
         ..SamplingDefaults::default()
     };
@@ -263,6 +264,7 @@ fn sampling_defaults_flag() {
     for bad in [
         r#"{"top_p": 1.5}"#,
         r#"{"temperature": "hot"}"#,
+        r#"{"think_temperature": -0.1}"#,
         "{",
         "[0.6, 0.9]",
     ] {

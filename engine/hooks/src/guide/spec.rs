@@ -705,14 +705,18 @@ impl Sampler {
         let words = Some(vocab.div_ceil(32));
         let mut lps = Vec::new();
         let mut ahead = self.think;
+        let mut phase = self.think_phase;
         let mut at = 0usize;
         let mut drawn = 0u64;
         for i in 0..=n {
             if i < n && plan.forced[i] {
-                if i >= fixed
-                    && let Some((l, t)) = &mut ahead
-                {
-                    *t = l.after(*t, plan.tokens[i]);
+                if i >= fixed {
+                    if let Some((l, t)) = &mut ahead {
+                        *t = l.after(*t, plan.tokens[i]);
+                    }
+                    if let Some((p, inside)) = &mut phase {
+                        *inside = p.after(*inside, plan.tokens[i]);
+                    }
                 }
                 continue;
             }
@@ -721,7 +725,8 @@ impl Sampler {
             let (allowed, edits) = (&plan.rules[i].0, plan.rules[i].1.as_slice());
             let left = hold.1.saturating_sub(i.saturating_sub(fixed));
             let limited = self.narrow_then_ban(ahead, Some(allowed), hold.0, left, words);
-            let weights = self.weights(row, limited.as_ref(), edits);
+            let temp = self.cfg.temp_for(phase.is_some_and(|(_, inside)| inside));
+            let weights = self.weights_with_temp(temp, row, limited.as_ref(), edits);
             let id = match self.gumbel {
                 Some((seed, base)) => weights.draw_gumbel(seed, base + drawn),
                 None => weights.draw(self.unit()),
@@ -737,6 +742,9 @@ impl Sampler {
             if i < n && id == plan.tokens[i] {
                 if let Some((l, t)) = &mut ahead {
                     *t = l.after(*t, id);
+                }
+                if let Some((p, inside)) = &mut phase {
+                    *inside = p.after(*inside, id);
                 }
                 continue;
             }

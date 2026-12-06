@@ -2,7 +2,9 @@
 
 use crate::api::{Params, Refused, ToolChoice};
 use tessera_chat::{Markers, ResponseParser};
-use tessera_engine::{Allowed, Guide, Move, Penalties, Program, Scoped, Term, ThinkLimit};
+use tessera_engine::{
+    Allowed, Guide, Move, Penalties, Program, Scoped, Term, ThinkLimit, ThinkPhase,
+};
 use tessera_tokenize::hf::Hf;
 
 const ANSWER: u8 = 0;
@@ -225,6 +227,16 @@ fn marks(parser: &ResponseParser, tokenizer: &Hf) -> Marks {
     }
 }
 
+/// Single-token `(think_open, think_close)` markers, if both exist.
+fn think_markers(parser: Option<&ResponseParser>, tokenizer: &Hf) -> Option<(u32, u32)> {
+    let one = |ids: Option<Vec<u32>>| match ids.as_deref() {
+        Some(&[id]) => Some(id),
+        _ => None,
+    };
+    let m = marks(parser?, tokenizer);
+    Some((one(m.think_open)?, one(m.think_close)?))
+}
+
 /// The engine's limit for `params.thinking_budget`, if set.
 pub(crate) fn think_limit(
     parser: Option<&ResponseParser>,
@@ -234,21 +246,38 @@ pub(crate) fn think_limit(
     let Some(budget) = params.thinking_budget else {
         return Ok(None);
     };
-    let one = |ids: Option<Vec<u32>>| match ids.as_deref() {
-        Some(&[id]) => Some(id),
-        _ => None,
-    };
-    let marks = parser.map(|p| marks(p, tokenizer));
-    match marks.map(|m| (one(m.think_open), one(m.think_close))) {
-        Some((Some(open), Some(close))) => Ok(Some(ThinkLimit {
+    match think_markers(parser, tokenizer) {
+        Some((open, close)) => Ok(Some(ThinkLimit {
             open,
             close,
             budget,
             inside: params.starts_thinking,
         })),
-        _ => Err(Refused(
+        None => Err(Refused(
             "thinking_budget needs think markers that are one token each".into(),
             "thinking_budget",
+        )),
+    }
+}
+
+/// The engine's phase tracker for `params.sampling.think_temperature`, if set.
+pub(crate) fn think_phase(
+    parser: Option<&ResponseParser>,
+    tokenizer: &Hf,
+    params: &Params,
+) -> Result<Option<ThinkPhase>, Refused> {
+    if params.sampling.think_temperature.is_none() {
+        return Ok(None);
+    }
+    match think_markers(parser, tokenizer) {
+        Some((open, close)) => Ok(Some(ThinkPhase {
+            open,
+            close,
+            inside: params.starts_thinking,
+        })),
+        None => Err(Refused(
+            "think_temperature needs think markers that are one token each".into(),
+            "think_temperature",
         )),
     }
 }

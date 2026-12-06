@@ -11,15 +11,11 @@ fn completion_whole() {
     let body =
         json!({"model": "m", "prompt": "abcd", "stop": "x", "min_tokens": 2, "temperature": 0});
     let (status, got) = json(&slot, "/v1/completions", Some(body));
-    assert_eq!(status, 200);
-    assert_eq!(got["object"], "text_completion");
-    assert_eq!(got["choices"][0]["text"], "hello");
-    assert_eq!(got["choices"][0]["finish_reason"], "stop");
-    assert_eq!(
-        got["usage"],
-        json!({"prompt_tokens": 4, "completion_tokens": 2, "total_tokens": 6,
-            "prompt_tokens_details": {"cached_tokens": 3}})
-    );
+    assert!(status == 200 && got["object"] == "text_completion");
+    assert!(got["choices"][0]["text"] == "hello" && got["choices"][0]["finish_reason"] == "stop");
+    let usage = json!({"prompt_tokens": 4, "completion_tokens": 2, "total_tokens": 6,
+        "prompt_tokens_details": {"cached_tokens": 3}});
+    assert_eq!(got["usage"], usage);
     let asked = mock.asked.lock().unwrap().clone().unwrap();
     // The room the 16-token context leaves.
     assert_eq!(
@@ -37,8 +33,7 @@ fn chat_streamed() {
         "stream_options": {"include_usage": true},
     });
     let (status, text) = call(&slot, "/v1/chat/completions", Some(body));
-    assert_eq!(status, 200);
-    assert!(text.ends_with("data: [DONE]\n\n"));
+    assert!(status == 200 && text.ends_with("data: [DONE]\n\n"));
     let chunks = events(&text);
     let deltas: Vec<&Value> = chunks.iter().map(|c| &c["choices"][0]["delta"]).collect();
     assert_eq!(

@@ -180,6 +180,8 @@ struct Input {
     #[serde(default)]
     temperature: Option<f32>,
     #[serde(default)]
+    think_temperature: Option<f32>,
+    #[serde(default)]
     top_p: Option<f32>,
     #[serde(default)]
     top_k: Option<i64>,
@@ -358,26 +360,16 @@ fn tool_schemas(tools: Option<Vec<ToolDef>>, choice: Option<&Choice>) -> Result<
 
 /// Validates Anthropic sampling knobs. `model` fills unset ones.
 fn sampling(input: &Input, model: &SamplingDefaults) -> Result<Sampling, Fail> {
-    let temperature = input.temperature.or(model.temperature).unwrap_or(0.0);
-    if !temperature.is_finite() || temperature < 0.0 {
-        return Err(Fail::bad("temperature must be non-negative"));
-    }
-    let top_p = input.top_p.or(model.top_p).unwrap_or(1.0);
-    if !top_p.is_finite() || top_p <= 0.0 || top_p > 1.0 {
-        return Err(Fail::bad("top_p must be in (0, 1]"));
-    }
-    let top_k = match input.top_k.or(model.top_k) {
-        None | Some(-1) | Some(0) => 0,
-        Some(k) if k > 0 => k as usize,
-        Some(_) => return Err(Fail::bad("top_k must be non-negative")),
-    };
-    Ok(Sampling {
-        temperature,
-        top_p,
-        top_k,
-        min_p: model.min_p.unwrap_or(0.0),
-        ..Sampling::default()
-    })
+    model
+        .resolve(
+            input.temperature,
+            input.think_temperature,
+            input.top_p,
+            input.top_k,
+            None,
+            None,
+        )
+        .map_err(|(msg, _)| Fail::bad(msg))
 }
 
 /// Maps engine finish state to Anthropic `stop_reason`.

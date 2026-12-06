@@ -2,7 +2,8 @@
 
 use crate::sample::Sampler;
 use crate::spec_len::{DraftAction, SkipCooldown, SpecLen};
-use crate::{Error, Request};
+use crate::{Allowed, Error, Request};
+use serde::{Deserialize, Serialize};
 use std::ops::Range;
 use tessera_run::{Drawn, NO_DRAFT, Run, VerifyRow};
 
@@ -23,16 +24,28 @@ impl Pick {
         if request.fast_greedy() {
             return vec![Pick::Top; n];
         }
-        let finite = request.sampling.temperature.is_finite();
+        let finite = request.sampling.temperature.is_finite()
+            && request
+                .sampling
+                .think_temperature
+                .is_none_or(f32::is_finite);
         // The device draws plain sampling. The rest reads logits.
         if !finite || request.logprobs.is_some() || request.think.is_some() || sampler.is_gumbel() {
             return vec![Pick::Host; n];
         }
         // Every row redraws with the last of the request's uniforms.
-        let sample = sampler.ahead_row(drafts.len());
-        let draft = |r: usize| drafts.get(r).copied().unwrap_or(NO_DRAFT);
-        let row = |r| Pick::Draw(VerifyRow::new(sample, draft(r), (at + r) as u32));
-        (0..n).map(row).collect()
+        let mut phase = sampler.think_phase;
+        let mut picks = Vec::with_capacity(n);
+        for r in 0..n {
+            let inside = phase.is_some_and(|(_, inside)| inside);
+            let sample = sampler.ahead_row_temp(drafts.len(), request.sampling.temp_for(inside));
+            let draft = drafts.get(r).copied().unwrap_or(NO_DRAFT);
+            picks.push(Pick::Draw(VerifyRow::new(sample, draft, (at + r) as u32)));
+            if let (Some((p, inside)), Some(&d)) = (&mut phase, drafts.get(r)) {
+                *inside = p.after(*inside, d);
+            }
+        }
+        picks
     }
 
     /// Whether the row reads logits, once device draws are `drew`.
@@ -217,5 +230,96 @@ impl BatchSkip {
     /// Returns and resets `(d2d_copies, host_fallbacks)` counters.
     pub fn take_stats(&mut self) -> (u64, u64) {
         self.staged.take_stats()
+    }
+}
+
+/// Think block markers and initial state for phase-aware sampling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThinkPhase {
+    pub open: u32,
+    pub close: u32,
+    /// Whether the answer starts inside a think block.
+    pub inside: bool,
+}
+
+impl ThinkPhase {
+    /// Whether the answer is inside a think block after `id`.
+    pub fn after(&self, inside: bool, id: u32) -> bool {
+        match inside {
+            false => id == self.open,
+            true => id != self.close,
+        }
+    }
+}
+
+/// At most `budget` tokens between `open` and `close` ids.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThinkLimit {
+    pub open: u32,
+    pub close: u32,
+    pub budget: u32,
+    /// Whether the answer starts inside a block.
+    pub inside: bool,
+}
+
+/// Where an answer stands against its limit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Thought {
+    pub inside: bool,
+    /// Tokens strictly inside blocks so far.
+    pub spent: u32,
+    /// Whether the last id closed a block past the budget.
+    pub cut: bool,
+}
+
+impl ThinkLimit {
+    /// The place before the first answer token.
+    pub fn start(&self) -> Thought {
+        Thought {
+            inside: self.inside,
+            spent: 0,
+            cut: false,
+        }
+    }
+
+    /// The place after `id`.
+    pub fn after(&self, t: Thought, id: u32) -> Thought {
+        let (inside, spent, cut) = match t.inside {
+            false => (id == self.open, t.spent, false),
+            true if id == self.close => (false, t.spent, t.spent >= self.budget),
+            true => (true, t.spent + 1, false),
+        };
+        Thought { inside, spent, cut }
+    }
+
+    /// The place after `reply`.
+    pub fn of(&self, reply: &[u32]) -> Thought {
+        reply.iter().fold(self.start(), |t, &id| self.after(t, id))
+    }
+
+    /// Whether the limit holds back ids at `t`.
+    pub fn binds(&self, t: Thought) -> bool {
+        t.spent >= self.budget
+    }
+
+    /// Bound: `close` inside, else no `open`, nor `stop` after cuts.
+    pub fn narrow(
+        &self,
+        t: Thought,
+        allowed: Option<&Allowed>,
+        words: Option<usize>,
+        stop: &[u32],
+    ) -> Option<Allowed> {
+        if !self.binds(t) {
+            return None;
+        }
+        let base = allowed.unwrap_or(&Allowed::Any);
+        // A guide that forbids `close` keeps its set.
+        Some(match t.inside {
+            true if base.allows(self.close) => Allowed::One(self.close),
+            true => base.clone(),
+            false if t.cut => base.ban(&[self.open], words).ban(stop, words),
+            false => base.ban(&[self.open], words),
+        })
     }
 }

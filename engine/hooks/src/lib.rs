@@ -55,7 +55,7 @@ pub use kept::{EXACT_SPLIT_MIN_PROMPT, EXACT_TAIL_SPLIT, ExactAdopt, Kept, SnapT
 pub use lanes::Lanes;
 pub use place::{Place, open_rank, resolve_activations, resolve_engine, stored_device};
 pub use ple::{PleConfig, PleRowFormat, PleShard, PleStore, PleTable};
-pub use sample::{Sampler, ThinkLimit, Thought};
+pub use sample::{Sampler, ThinkLimit, ThinkPhase, Thought};
 pub use slot_snaps::{SlotSnaps, release_snaps};
 pub use taps::{Pick, TapsBuf, TapsIn, VerifyOut, VerifyRows};
 
@@ -154,6 +154,9 @@ pub struct Request {
     /// A cap on tokens inside think blocks.
     #[serde(default)]
     pub think: Option<ThinkLimit>,
+    /// Think block phase markers for phase-aware sampling.
+    #[serde(default)]
+    pub think_phase: Option<ThinkPhase>,
 }
 
 /// Chunks `n` prompt tokens within `chunk`, holding non-greedy finals.
@@ -236,10 +239,14 @@ impl Request {
         let think = self.think.map_or_else(Vec::new, |t| {
             vec![t.open, t.close, t.budget, u32::from(t.inside)]
         });
+        let think_phase = self
+            .think_phase
+            .map_or_else(Vec::new, |p| vec![p.open, p.close, u32::from(p.inside)]);
         w.u32(self.max_tokens as u32)
             .u32s(&self.tokens)
             .u32s(&self.stop)
-            .u32s(&think);
+            .u32s(&think)
+            .u32s(&think_phase);
         // Logprobs choose the verify path, so followers need them.
         let logprobs = self.logprobs.map_or_else(Vec::new, |n| vec![n as u32]);
         w.u32s(&logprobs);
@@ -259,6 +266,15 @@ impl Request {
             }),
             _ => return None,
         };
+        let think_phase = match r.u32s()?[..] {
+            [] => None,
+            [open, close, inside] => Some(ThinkPhase {
+                open,
+                close,
+                inside: inside != 0,
+            }),
+            _ => return None,
+        };
         let logprobs = match r.u32s()?[..] {
             [] => None,
             [n] => Some(n as usize),
@@ -269,6 +285,7 @@ impl Request {
             tokens,
             stop,
             think,
+            think_phase,
             logprobs,
             sampling: sample::Sampling::decode(r)?,
             ..Self::default()

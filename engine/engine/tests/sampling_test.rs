@@ -58,6 +58,7 @@ fn sampling_respects_seed() {
         top_k: 4,
         min_p: 0.05,
         seed: Some(seed),
+        ..Sampling::default()
     };
     let a = gen_ids(&mut engine, request(sampling(42), None));
     let b = gen_ids(&mut engine, request(sampling(42), None));
@@ -171,6 +172,7 @@ fn seeded_paths_agree() {
         top_k: 12,
         min_p: 0.01,
         seed: Some(seed),
+        ..Sampling::default()
     };
     let plain = |seed| Sampling {
         temperature: 2.0,
@@ -211,6 +213,7 @@ mod device {
             top_k,
             min_p,
             seed: Some(0),
+            ..Sampling::default()
         }
     }
 

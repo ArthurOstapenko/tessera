@@ -68,6 +68,7 @@ pub fn run_gumbel_checks() {
         top_k: 8,
         min_p: 0.0,
         seed: Some(777),
+        ..Sampling::default()
     };
     let prompt = [2u32, 5, 1, 4, 3];
     let knob_on = |_: &str, k: &str| (k == "gumbel_coupled").then_some(1);

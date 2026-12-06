@@ -163,6 +163,8 @@ struct Create {
     #[serde(default)]
     temperature: Option<f32>,
     #[serde(default)]
+    think_temperature: Option<f32>,
+    #[serde(default)]
     top_p: Option<f32>,
     #[serde(default)]
     top_k: Option<i64>,
@@ -713,6 +715,7 @@ fn start(
     let sampling = sampling(
         &model.default_sampling,
         req.temperature,
+        req.think_temperature,
         req.top_p,
         req.top_k,
         req.min_p,

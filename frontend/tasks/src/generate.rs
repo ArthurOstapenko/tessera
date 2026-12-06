@@ -270,8 +270,13 @@ impl Generator for Queued {
             }
         }
         if !params.sampling.greedy() && !self.generate.sampling {
+            let field = if params.sampling.temperature > 0.0 {
+                "temperature"
+            } else {
+                "think_temperature"
+            };
             let why = "this model was loaded for greedy decoding only";
-            return Err(Box::new(Refused(why.into(), "temperature")));
+            return Err(Box::new(Refused(why.into(), field)));
         }
         if key.is_some() {
             let parser = self.generate.response.as_ref();
@@ -303,6 +308,7 @@ impl Generator for Queued {
         }
         let response = self.generate.response.as_ref();
         let think = scopes::think_limit(response, &self.generate.tokenizer, &params)?;
+        let think_phase = scopes::think_phase(response, &self.generate.tokenizer, &params)?;
         let request = Request {
             tokens: prompt,
             max_tokens: params.max_tokens,
@@ -312,6 +318,7 @@ impl Generator for Queued {
             sampling: params.sampling,
             logprobs: params.logprobs,
             think,
+            think_phase,
             visual,
             ..Request::default()
         };

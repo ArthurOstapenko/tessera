@@ -15,35 +15,15 @@ use tessera_tasks::api::{Finish, Params, Refused, Step, StepLogprob, ToolChoice,
 pub(crate) fn sampling(
     model: &tessera_tasks::api::SamplingDefaults,
     temperature: Option<f32>,
+    think_temperature: Option<f32>,
     top_p: Option<f32>,
     top_k: Option<i64>,
     min_p: Option<f32>,
     seed: Option<i64>,
 ) -> Result<Sampling, Refusal> {
-    let temperature = temperature.or(model.temperature).unwrap_or(0.0);
-    if !temperature.is_finite() || temperature < 0.0 {
-        return Err(bad("temperature must be non-negative", "temperature"));
-    }
-    let top_p = top_p.or(model.top_p).unwrap_or(1.0);
-    if !top_p.is_finite() || top_p <= 0.0 || top_p > 1.0 {
-        return Err(bad("top_p must be in (0, 1]", "top_p"));
-    }
-    let top_k = match top_k.or(model.top_k) {
-        None | Some(-1) | Some(0) => 0,
-        Some(k) if k > 0 => k as usize,
-        Some(_) => return Err(bad("top_k must be -1 or non-negative", "top_k")),
-    };
-    let min_p = min_p.or(model.min_p).unwrap_or(0.0);
-    if !min_p.is_finite() || !(0.0..=1.0).contains(&min_p) {
-        return Err(bad("min_p must be in [0, 1]", "min_p"));
-    }
-    Ok(Sampling {
-        temperature,
-        top_p,
-        top_k,
-        min_p,
-        seed: seed.map(|s| s as u64),
-    })
+    model
+        .resolve(temperature, think_temperature, top_p, top_k, min_p, seed)
+        .map_err(|(msg, field)| bad(msg, field))
 }
 
 /// An answer's OpenAI shape.
@@ -178,6 +158,7 @@ fn start(
     let sampling = sampling(
         &model.default_sampling,
         common.temperature,
+        common.think_temperature,
         common.top_p,
         common.top_k,
         common.min_p,
@@ -250,13 +231,18 @@ fn start(
 
 fn complete(model: &Model, body: &[u8], ask: Option<Ask>) -> Result<Started, Refusal> {
     let c: Completion = wire::parse(model, body)?;
+    let mut parsing = Parsing::default();
     let prompt = match c.prompt {
         Prompt::Ids(ids) => ids,
         Prompt::Text(texts) => match texts.list().as_slice() {
-            [text] => model
-                .tokens
-                .encode(text)
-                .map_err(|e| bad(e.to_string(), "prompt"))?,
+            [text] => {
+                let parser = model.chat.as_ref().and_then(|ch| ch.response());
+                parsing.thinking = parser.is_some_and(|p| p.starts_thinking(text));
+                model
+                    .tokens
+                    .encode(text)
+                    .map_err(|e| bad(e.to_string(), "prompt"))?
+            }
             _ => return Err(bad("give one prompt per request", "prompt")),
         },
     };
@@ -266,7 +252,7 @@ fn complete(model: &Model, body: &[u8], ask: Option<Ask>) -> Result<Started, Ref
         (prompt, Vec::new()),
         c.common.max_tokens,
         c.common,
-        Parsing::default(),
+        parsing,
         ask,
     )
 }

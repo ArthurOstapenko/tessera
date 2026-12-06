@@ -148,6 +148,7 @@ fn verify_plan_sparse_lps() {
         top_k: 0,
         min_p: 0.0,
         seed: Some(0),
+        ..Sampling::default()
     };
     let eq_plan = WalkPlan {
         tokens: vec![1, 2],

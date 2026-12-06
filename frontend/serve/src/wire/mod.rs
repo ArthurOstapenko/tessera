@@ -253,6 +253,7 @@ pub(crate) struct Common {
     pub(crate) stop: Option<Strings>,
     pub(crate) response_format: Option<ResponseFormat>,
     pub(crate) temperature: Option<f32>,
+    pub(crate) think_temperature: Option<f32>,
     pub(crate) top_p: Option<f32>,
     pub(crate) top_k: Option<i64>,
     pub(crate) min_p: Option<f32>,

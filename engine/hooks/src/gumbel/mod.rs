@@ -3,7 +3,9 @@
 #[cfg(test)]
 mod gumbel_test;
 
-use crate::sample::{Sampler, Sampling, argmax, filter_top, fixed, fixed_scale, weight};
+use crate::sample::{
+    Sampler, Sampling, ThinkPhase, argmax, filter_top, fixed, fixed_scale, weight,
+};
 
 const PHILOX_M0: u32 = 0xD251_1F53;
 const PHILOX_M1: u32 = 0xCD9E_8D57;
@@ -49,8 +51,22 @@ pub fn noise(seed: u64, pos: u64, id: u32) -> f64 {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GumbelKey {
     pub sampling: Sampling,
+    pub think_phase: Option<(ThinkPhase, bool)>,
     pub seed: u64,
     pub pos: u64,
+}
+
+impl GumbelKey {
+    /// Temperature for the given `inside` think phase.
+    pub fn temp_for(&self, inside: bool) -> f32 {
+        self.sampling.temp_for(inside)
+    }
+
+    /// Active temperature at the start of this draft.
+    pub fn active_temp(&self) -> f32 {
+        self.sampling
+            .temp_for(self.think_phase.is_some_and(|(_, inside)| inside))
+    }
 }
 
 /// Exact Gumbel-Max draw over filtered `(id, weight)` candidates.
@@ -160,13 +176,15 @@ fn draw_logits(
     let mut out = Vec::with_capacity(n);
     match key {
         Some(k) => {
-            let sampler = Sampler::new(k.sampling);
+            let mut sampler = Sampler::new(k.sampling);
+            sampler.think_phase = k.think_phase;
             for slot in 0..n {
                 scratch.clear();
                 scratch.extend_from_slice(&logits[slot * vocab..(slot + 1) * vocab]);
                 let id = sampler
                     .weights(scratch, None, &[])
                     .draw_gumbel(k.seed, k.pos + slot as u64);
+                sampler.saw(&[id]);
                 out.push(id);
                 if markov_greedy.is_some_and(|g| id != g[slot]) {
                     break;
@@ -193,6 +211,7 @@ fn walk_lattice(
     let mut out = Vec::with_capacity(n);
     let mut lp = Vec::with_capacity(n);
     let mut pred = 0usize;
+    let mut phase = key.and_then(|k| k.think_phase);
     for slot in 0..n {
         let base = (slot * k + pred) * k;
         let row = &scores[base..base + k];
@@ -212,7 +231,10 @@ fn walk_lattice(
             if !max_v.is_finite() {
                 break;
             }
-            best = pick_lattice_slot(ids, row, max_v, gk, slot);
+            let temp = gk.temp_for(phase.is_some_and(|(_, inside)| inside));
+            if temp > 0.0 {
+                best = pick_lattice_slot(ids, row, max_v, gk, temp, slot);
+            }
         }
         let any_nan = row.iter().any(|v| v.is_nan());
         let mut sum = 0.0f32;
@@ -230,7 +252,11 @@ fn walk_lattice(
             f32::NAN
         };
         lp.push(logp);
-        out.push(ids[best]);
+        let id = ids[best];
+        if let Some((p, inside)) = &mut phase {
+            *inside = p.after(*inside, id);
+        }
+        out.push(id);
         pred = best;
     }
     (out, lp)
@@ -242,10 +268,10 @@ fn pick_lattice_slot(
     scores: &[f32],
     max_v: f32,
     key: GumbelKey,
+    temp: f32,
     slot: usize,
 ) -> usize {
     let cfg = key.sampling;
-    let temp = cfg.temperature;
     let mut floor = max_v - 20.0 * temp;
     if cfg.min_p > 0.0 {
         floor = floor.max(max_v + temp * cfg.min_p.ln());
