@@ -59,6 +59,7 @@ fn policy_sends_depth_probe() {
             min_len: 5,
             max_k: 12,
         },
+        gumbel: false,
     };
     let mut w = Writer(Vec::new());
     sent.encode(&mut w);

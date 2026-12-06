@@ -53,6 +53,7 @@ pub struct BatchCore<'a> {
     /// KV pool growth, then idle pool size, as percents.
     pub(crate) pool: [usize; 2],
     pub(crate) suffix: SuffixCfg,
+    pub(crate) gumbel_coupled: bool,
     pub hash: u32,
 }
 
@@ -90,6 +91,7 @@ impl<'a> BatchCore<'a> {
             admit: Box::new(admit::Headroom::default()),
             pool: [200, 200],
             suffix: SuffixCfg::default(),
+            gumbel_coupled: false,
             hash: FNV_SEED,
         }
     }

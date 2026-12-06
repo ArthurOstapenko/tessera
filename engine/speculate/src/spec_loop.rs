@@ -8,39 +8,16 @@ use std::time::Instant;
 use tessera_engine_comm::{Error as CommError, Transport};
 pub(crate) use tessera_engine_hooks::dfly::DflyCopy as D2dCopy;
 pub(crate) use tessera_engine_hooks::spec_wire::{
-    FNV_SEED, SpecReq, fnv_u32, follow_loop, run_speculate, run_speculate_timed, span, start_req,
+    FNV_SEED, SpecReq, fill_d2d, fnv_u32, follow_loop, run_speculate, run_speculate_timed, span,
+    start_req,
 };
-use tessera_engine_hooks::{Error, Hooks, PleRowFormat, PleStore, Request, TapsBuf};
+use tessera_engine_hooks::{Error, GumbelKey, Hooks, PleRowFormat, PleStore, Request, TapsBuf};
 use tessera_graph::DimName::Vocab;
 use tessera_graph::{Bf16, DType, E4M3, Graph, Role};
 use tessera_interp::Tensor;
+use tessera_lower::Device;
 use tessera_lower::form::writable;
-use tessera_lower::{Device, Slot};
-use tessera_run::{AddNorm, Error as RunError, Run, SliceOp, Sum};
-
-/// Copies `rows` at `dst_row` and pads tail to `pad_to`.
-pub(crate) fn fill_d2d(runner: &mut dyn Run, dst: Slot, copy: D2dCopy) -> Result<(), Error> {
-    let row_bytes = copy.width * 4;
-    runner.copy_from(
-        dst,
-        copy.dst_row * row_bytes,
-        copy.src,
-        copy.rows * row_bytes,
-    )?;
-    let end = copy.dst_row + copy.rows;
-    if copy.pad_to > end {
-        let base = runner.address(dst).ok_or(RunError::Unaddressed(0))?;
-        let tail = end - 1;
-        let tail_addr = base + (tail * row_bytes) as u64;
-        let mut have = 1usize;
-        while tail + have < copy.pad_to {
-            let chunk = have.min(copy.pad_to - (tail + have));
-            runner.copy_from(dst, (tail + have) * row_bytes, tail_addr, chunk * row_bytes)?;
-            have += chunk;
-        }
-    }
-    Ok(())
-}
+use tessera_run::{AddNorm, Error as RunError, SliceOp, Sum};
 
 /// Expected `(vocab, hidden)` for a graph with a `Role::Ple` input.
 pub(crate) fn ple_shape(graph: &Graph) -> Result<Option<(usize, usize)>, Error> {
@@ -144,40 +121,30 @@ pub(crate) fn round_ple(ple: Tensor, fmt: PleRowFormat, mode: PleRound) -> Tenso
     {
         return ple;
     }
-    let out: Vec<f32> = match mode {
-        PleRound::Bf16Hw => src.iter().map(|&v| f32::from(Bf16::from(v))).collect(),
-        PleRound::Bf16Cuda => src
-            .iter()
-            .map(|&v| {
-                if v.is_nan() {
-                    f32::from(Bf16(0x7fff))
-                } else {
-                    f32::from(Bf16::from(v))
-                }
-            })
-            .collect(),
-        PleRound::Bf16Soft => src
-            .iter()
-            .map(|&v| {
+    let out: Vec<f32> = src
+        .iter()
+        .map(|&v| match mode {
+            PleRound::Bf16Hw => f32::from(Bf16::from(v)),
+            PleRound::Bf16Cuda if v.is_nan() => f32::from(Bf16(0x7fff)),
+            PleRound::Bf16Cuda => f32::from(Bf16::from(v)),
+            PleRound::Bf16Soft => {
                 let b = v.to_bits();
-                let h = (b.wrapping_add(0x7fff).wrapping_add((b >> 16) & 1) >> 16) as u16;
-                f32::from(Bf16(h))
-            })
-            .collect(),
-        PleRound::Fp8Hw => src.iter().map(|&v| f32::from(E4M3::from(v))).collect(),
-        PleRound::Fp8Soft => src
-            .iter()
-            .map(|&v| {
+                f32::from(Bf16(
+                    (b.wrapping_add(0x7fff).wrapping_add((b >> 16) & 1) >> 16) as u16,
+                ))
+            }
+            PleRound::Fp8Hw => f32::from(E4M3::from(v)),
+            PleRound::Fp8Soft => {
                 let b = E4M3::from(v).0;
                 if (b & 0x7f) == 0x7f {
                     if b & 0x80 != 0 { -480.0 } else { 480.0 }
                 } else {
                     f32::from(E4M3(b))
                 }
-            })
-            .collect(),
-        PleRound::None => return ple,
-    };
+            }
+            PleRound::None => v,
+        })
+        .collect();
     Tensor::f32(ple.shape, out)
 }
 
@@ -384,80 +351,38 @@ impl Transport for SharedTransport {
 /// One persistent sum grid shared by target and drafter.
 pub(crate) struct SharedSum(pub(crate) Rc<RefCell<Box<dyn Sum>>>);
 
+macro_rules! fwd_sum {
+    (mut $f:ident($($a:ident: $t:ty),*) -> $r:ty) => {
+        fn $f(&mut self, $($a: $t),*) -> $r { self.0.borrow_mut().$f($($a),*) }
+    };
+    (ref $f:ident($($a:ident: $t:ty),*) -> $r:ty) => {
+        fn $f(&self, $($a: $t),*) -> $r { self.0.borrow().$f($($a),*) }
+    };
+}
+
 impl Sum for SharedSum {
-    fn sum(&mut self, from: u64, to: u64, len: usize, wire: DType) -> Result<(), RunError> {
-        self.0.borrow_mut().sum(from, to, len, wire)
-    }
-
-    fn sum_bf16(&mut self, from: u64, to: u64, len: usize, wire: DType) -> Result<bool, RunError> {
-        self.0.borrow_mut().sum_bf16(from, to, len, wire)
-    }
-
-    fn sum_add_norm(&mut self, args: AddNorm) -> Result<bool, RunError> {
-        self.0.borrow_mut().sum_add_norm(args)
-    }
-
-    fn wire(&self) -> DType {
-        self.0.borrow().wire()
-    }
-
-    fn carries(&self, wire: DType) -> bool {
-        self.0.borrow().carries(wire)
-    }
-
-    fn shares_bus(&self) -> bool {
-        self.0.borrow().shares_bus()
-    }
-
-    fn gather(&mut self, f: u64, t: u64, p: usize, n: usize, r: usize) -> Result<bool, RunError> {
-        self.0.borrow_mut().gather(f, t, p, n, r)
-    }
-
-    fn gather_bf16(
-        &mut self,
-        f: u64,
-        t: u64,
-        p: usize,
-        n: usize,
-        r: usize,
-    ) -> Result<bool, RunError> {
-        self.0.borrow_mut().gather_bf16(f, t, p, n, r)
-    }
-
-    fn reduce_scatter(&mut self, op: SliceOp) -> Result<bool, RunError> {
-        self.0.borrow_mut().reduce_scatter(op)
-    }
-
-    fn gather_rows(&mut self, op: SliceOp) -> Result<bool, RunError> {
-        self.0.borrow_mut().gather_rows(op)
-    }
-
-    fn capturable(&self) -> bool {
-        self.0.borrow().capturable()
-    }
-
-    fn pause(&mut self) -> Result<(), RunError> {
-        self.0.borrow_mut().pause()
-    }
-
-    fn check(&mut self) -> Result<(), RunError> {
-        self.0.borrow_mut().check()
-    }
-
-    fn timing(&mut self, on: bool) {
-        self.0.borrow_mut().timing(on);
-    }
-
-    fn spent(&mut self) -> Result<Option<[f64; 2]>, RunError> {
-        self.0.borrow_mut().spent()
-    }
+    fwd_sum!(mut sum(from: u64, to: u64, len: usize, wire: DType) -> Result<(), RunError>);
+    fwd_sum!(mut sum_bf16(from: u64, to: u64, len: usize, wire: DType) -> Result<bool, RunError>);
+    fwd_sum!(mut sum_add_norm(args: AddNorm) -> Result<bool, RunError>);
+    fwd_sum!(ref wire() -> DType);
+    fwd_sum!(ref carries(wire: DType) -> bool);
+    fwd_sum!(ref shares_bus() -> bool);
+    fwd_sum!(mut gather(f: u64, t: u64, p: usize, n: usize, r: usize) -> Result<bool, RunError>);
+    fwd_sum!(mut gather_bf16(f: u64, t: u64, p: usize, n: usize, r: usize) -> Result<bool, RunError>);
+    fwd_sum!(mut reduce_scatter(op: SliceOp) -> Result<bool, RunError>);
+    fwd_sum!(mut gather_rows(op: SliceOp) -> Result<bool, RunError>);
+    fwd_sum!(ref capturable() -> bool);
+    fwd_sum!(mut pause() -> Result<(), RunError>);
+    fwd_sum!(mut check() -> Result<(), RunError>);
+    fwd_sum!(mut timing(on: bool) -> ());
+    fwd_sum!(mut spent() -> Result<Option<[f64; 2]>, RunError>);
 }
 
 macro_rules! spec_entry {
     (
         $ty:ty,
         $policy:ty,
-        $field:ident $(=> $setter:ident)?,
+        $field:ident $(=> $setter:ident)? $(, gumbel = $gumbel:ident)?,
         |$this:ident, $target:ident, $req:ident, $p:ident, $emit:ident| $body:expr
     ) => {
         impl<'a> $ty {
@@ -503,9 +428,13 @@ macro_rules! spec_entry {
             ) -> Result<$crate::SpecStats, tessera_engine_hooks::Error> {
                 let $this = self;
                 let $p = $this.$field.fresh();
+                #[allow(unused_mut, unused_assignments)]
+                let mut gumbel = false;
+                $(gumbel = $this.$gumbel;)?
                 let mut $req = $crate::spec_loop::SpecReq {
                     request,
                     chunk: $this.prefill_chunk,
+                    gumbel,
                 };
                 $this.target.settle()?;
                 if !$crate::spec_loop::start_req($this.target, &mut $req, emit, |w| $p.encode(w))? {
@@ -570,14 +499,18 @@ impl DFlashCtx {
         dr: &mut Drafter,
         st: &mut DFlashState,
         (start, anchor, rem): (usize, u32, usize),
+        gkey: Option<GumbelKey>,
     ) -> Result<Option<Vec<u32>>, Error> {
         let [block, tap_w, max_ctx, d_ctx, drop] = self.dims;
-        let (d_start, w) = (start - drop, dr.draft_wants());
+        let (d_start, w) = (
+            start - drop,
+            dr.draft_wants_for(gkey.is_some(), gkey.is_none()),
+        );
         let fits = start + block <= max_ctx && d_start + block <= d_ctx;
         if rem == 0 {
             if d_start > st.taps.ctx_pos() && fits {
                 let _ = st.taps.flush_with(t.runner(), tap_w, d_start, |c, x| {
-                    dr.run_taps(0, anchor, d_start, c, x, w)
+                    dr.run_taps(0, anchor, d_start, c, x, dr.draft_wants())
                 })?;
             } else if !fits {
                 st.taps.clear();
@@ -599,7 +532,10 @@ impl DFlashCtx {
         let (out, flushed) = st.taps.flush_with(t.runner(), tap_w, d_start, |c, x| {
             dr.run_taps(0, anchor, d_start, c, x, w)
         })?;
-        let (drafts, lp) = dr.read_draft(&out)?;
+        let (drafts, lp) = dr
+            .read_draft_coupled(&out, &[gkey])?
+            .pop()
+            .expect("one draft");
         if flushed <= block {
             self.timing
                 .observe_draft(&mut st.spec, t0.elapsed().as_secs_f64() * 1e3);

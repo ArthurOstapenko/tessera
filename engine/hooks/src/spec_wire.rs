@@ -1,15 +1,44 @@
 //! Shared speculative wire helpers, device copies, and rank transport wrappers.
 
+use crate::dfly::DflyCopy;
 use crate::guide::spec::{GuidedSeq, MAX_FF_BLOCK, WalkPlan};
+use crate::gumbel::GumbelKey;
 use crate::lanes::{Lanes, decode_patches, encode_patches};
 use crate::sample::{Sampler, Target, accept, take_lp};
 use crate::spec_len::SpecStats;
 use crate::{Error, Event, Head, Hooks, Reason, Request, Row, TapsBuf, TokenLogprob};
 use std::time::Instant;
 use tessera_engine_comm::{Reader, Writer};
+use tessera_lower::Slot;
+use tessera_run::{Error as RunError, Run};
+
+/// Copies `rows` at `dst_row` and pads tail to `pad_to`.
+pub fn fill_d2d(runner: &mut dyn Run, dst: Slot, copy: DflyCopy) -> Result<(), Error> {
+    let row_bytes = copy.width * 4;
+    runner.copy_from(
+        dst,
+        copy.dst_row * row_bytes,
+        copy.src,
+        copy.rows * row_bytes,
+    )?;
+    let end = copy.dst_row + copy.rows;
+    if copy.pad_to > end {
+        let base = runner.address(dst).ok_or(RunError::Unaddressed(0))?;
+        let (tail, mut have) = (end - 1, 1usize);
+        let tail_addr = base + (tail * row_bytes) as u64;
+        while tail + have < copy.pad_to {
+            let chunk = have.min(copy.pad_to - (tail + have));
+            runner.copy_from(dst, (tail + have) * row_bytes, tail_addr, chunk * row_bytes)?;
+            have += chunk;
+        }
+    }
+    Ok(())
+}
 
 /// Wire tag identifying an SPMD speculative request header.
 const SPEC_REQ_TAG: u32 = 1;
+/// Wire tag identifying an SPMD Gumbel-coupled request header.
+const SPEC_REQ_GUMBEL_TAG: u32 = 2;
 
 /// Rounds between cross-rank FNV-1a determinism and stop checks.
 const SYNC_EVERY: usize = 64;
@@ -35,10 +64,11 @@ pub fn span(rows: &mut Vec<Row>, slot: u32, start: usize, tokens: impl IntoItera
     }
 }
 
-/// Speculative request paired with an optional prefill chunk limit.
+/// Speculative request paired with chunk limit and coupling mode.
 pub struct SpecReq {
     pub request: Request,
     pub chunk: Option<usize>,
+    pub gumbel: bool,
 }
 
 /// Maps slot zero for a shared paged pool.
@@ -76,7 +106,12 @@ pub fn start_req(
     if target.rank() == Some(0) {
         let patches = target.lanes().map(Lanes::pending).unwrap_or_default();
         let mut w = Writer(Vec::new());
-        w.u32(SPEC_REQ_TAG).u32(spec_req.chunk.unwrap_or(0) as u32);
+        let tag = if spec_req.gumbel {
+            SPEC_REQ_GUMBEL_TAG
+        } else {
+            SPEC_REQ_TAG
+        };
+        w.u32(tag).u32(spec_req.chunk.unwrap_or(0) as u32);
         request.encode(&mut w);
         encode_patches(&mut w, &patches);
         extra(&mut w);
@@ -92,9 +127,12 @@ fn decode_req<T>(
     extra: impl FnOnce(&mut Reader) -> Option<T>,
 ) -> Option<DecodedReq<T>> {
     let mut r = Reader(bytes);
-    if r.u32()? != SPEC_REQ_TAG {
-        return None;
-    }
+    let tag = r.u32()?;
+    let gumbel = match tag {
+        SPEC_REQ_TAG => false,
+        SPEC_REQ_GUMBEL_TAG => true,
+        _ => return None,
+    };
     let chunk = r.u32()? as usize;
     let request = Request::decode(&mut r)?;
     let patches = decode_patches(&mut r)?;
@@ -102,6 +140,7 @@ fn decode_req<T>(
     let req = SpecReq {
         request,
         chunk: (chunk > 0).then_some(chunk),
+        gumbel,
     };
     Some((req, patches, policy))
 }
@@ -163,7 +202,7 @@ pub fn run_speculate<D, S>(
     emit: &mut dyn FnMut(Event) -> bool,
     on_chunk: impl FnMut(&mut dyn Hooks, &mut D, usize, &[u32], usize, TapsBuf) -> Result<(), Error>,
     init: impl FnOnce(&mut dyn Hooks, &mut D, usize, &[u32], u32, TapsBuf) -> Result<S, Error>,
-    draft: impl FnMut(
+    mut draft: impl FnMut(
         &mut dyn Hooks,
         &mut D,
         &mut S,
@@ -191,7 +230,7 @@ pub fn run_speculate<D, S>(
         (
             on_chunk,
             init,
-            draft,
+            |t, d, s, st, a, r, _| draft(t, d, s, st, a, r),
             |t: &mut dyn Hooks,
              d: &mut D,
              s: &mut S,
@@ -217,7 +256,15 @@ pub fn run_speculate_timed<D, S, C, I, F, A>(
 where
     C: FnMut(&mut dyn Hooks, &mut D, usize, &[u32], usize, TapsBuf) -> Result<(), Error>,
     I: FnOnce(&mut dyn Hooks, &mut D, usize, &[u32], u32, TapsBuf) -> Result<S, Error>,
-    F: FnMut(&mut dyn Hooks, &mut D, &mut S, usize, u32, usize) -> Result<Option<Vec<u32>>, Error>,
+    F: FnMut(
+        &mut dyn Hooks,
+        &mut D,
+        &mut S,
+        usize,
+        u32,
+        usize,
+        Option<GumbelKey>,
+    ) -> Result<Option<Vec<u32>>, Error>,
     A: FnMut(
         &mut dyn Hooks,
         &mut D,
@@ -239,7 +286,7 @@ where
         sim_emitted: 0,
         stopped: false,
         hash: FNV_SEED,
-        sampler: Sampler::of(&request),
+        sampler: Sampler::of(&request).with_gumbel(spec_req.gumbel),
     };
     let sampling = !request.fast_greedy();
     let mut prompt = std::mem::take(&mut request.tokens);
@@ -357,7 +404,7 @@ where
                 && g.queue().len() > q_cap
             {
                 if remaining > 1 {
-                    let _ = draft(target, drafter, &mut state, start, anchor, 0)?;
+                    let _ = draft(target, drafter, &mut state, start, anchor, 0, None)?;
                 }
                 let take_n = q_cap.min(g.queue().len() - 1).max(1);
                 let chunk = g.drain_front(take_n);
@@ -400,7 +447,8 @@ where
             } else {
                 1
             };
-            let drafts = draft(target, drafter, &mut state, start, anchor, draft_rem)?;
+            let gkey = st.sampler.gumbel_key(0);
+            let drafts = draft(target, drafter, &mut state, start, anchor, draft_rem, gkey)?;
             let max_block = remaining
                 .saturating_sub(1)
                 .min(target.context().saturating_sub(start + 1))

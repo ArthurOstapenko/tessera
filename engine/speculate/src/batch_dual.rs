@@ -825,7 +825,6 @@ pub(crate) fn run_dflash_chunks_with<'a, T>(
     make_job: impl Fn(&T) -> TapJob<'a>,
     mut after_launch: impl FnMut(&[T]) -> Result<(), Error>,
 ) -> Result<DraftBatch, Error> {
-    let wants = drafter.draft_wants();
     let max_rows = draft_ctx.max(drafter.slots() * block);
     let mut raw = Vec::with_capacity(jobs.len());
     let mut i = 0;
@@ -842,9 +841,14 @@ pub(crate) fn run_dflash_chunks_with<'a, T>(
             end += 1;
         }
         let tap_jobs: Vec<TapJob<'_>> = jobs[i..end].iter().map(&make_job).collect();
+        let keys: Vec<_> = tap_jobs.iter().map(|j| j.gumbel).collect();
+        let wants = drafter.draft_wants_for(
+            keys.iter().any(Option::is_some),
+            keys.iter().any(Option::is_none),
+        );
         let outs = drafter.run_taps_batch(&tap_jobs, wants)?;
         after_launch(&jobs[i..end])?;
-        raw.extend(drafter.read_draft_batch(&outs, end - i)?);
+        raw.extend(drafter.read_draft_coupled(&outs, &keys)?);
         i = end;
     }
     Ok(raw)

@@ -3,6 +3,9 @@
 mod build;
 mod case;
 mod drive;
+mod gumbel;
+
+pub use gumbel::{open_dflash, open_tp_pair, run_gumbel_checks};
 
 use build::{Built, build, open_drafters, open_ranked, open_target};
 use case::{Case, GuideName, Mode, Prompt, Used, Variant};
@@ -354,6 +357,11 @@ fn guide(name: GuideName, prompt: &[u32]) -> Option<Box<dyn Guide>> {
             Box::new(Scoped::new(sequence(), prompt, 0)),
         ]),
     }
+}
+
+/// `Thirds` guide for forced-span and mask tests.
+pub(super) fn thirds_guide() -> Box<dyn Guide> {
+    Box::new(Thirds(0))
 }
 
 /// Bans 0 every third token and forces 1 every fifth.

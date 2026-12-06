@@ -1,0 +1,300 @@
+//! Permutation-invariant Philox4x32 Gumbel-Max coupled speculative sampling.
+
+#[cfg(test)]
+mod gumbel_test;
+
+use crate::sample::{Sampler, Sampling, argmax, filter_top, fixed, fixed_scale, weight};
+
+const PHILOX_M0: u32 = 0xD251_1F53;
+const PHILOX_M1: u32 = 0xCD9E_8D57;
+const PHILOX_W0: u32 = 0x9E37_79B9;
+const PHILOX_W1: u32 = 0xBB67_AE85;
+
+/// Deterministic 10-round Philox4x32 counter-based PRNG block.
+fn philox4x32(mut ctr: [u32; 4], mut key: [u32; 2]) -> [u32; 4] {
+    for _ in 0..10 {
+        let p0 = u64::from(PHILOX_M0) * u64::from(ctr[0]);
+        let p1 = u64::from(PHILOX_M1) * u64::from(ctr[2]);
+        ctr = [
+            ((p1 >> 32) as u32) ^ ctr[1] ^ key[0],
+            p1 as u32,
+            ((p0 >> 32) as u32) ^ ctr[3] ^ key[1],
+            p0 as u32,
+        ];
+        key[0] = key[0].wrapping_add(PHILOX_W0);
+        key[1] = key[1].wrapping_add(PHILOX_W1);
+    }
+    ctr
+}
+
+/// Converts 52-bit integer `bits` to open-interval uniform in `(0, 1)`.
+fn bits_to_uniform(bits: u64) -> f64 {
+    ((bits & ((1u64 << 52) - 1)) as f64 + 0.5) * (1.0 / ((1u64 << 52) as f64))
+}
+
+/// Stateless open-interval uniform in `(0, 1)` for `(seed, pos, id)`.
+pub fn uniform(seed: u64, pos: u64, id: u32) -> f64 {
+    let ctr = [id, pos as u32, (pos >> 32) as u32, 0];
+    let key = [seed as u32, (seed >> 32) as u32];
+    let out = philox4x32(ctr, key);
+    bits_to_uniform((u64::from(out[0]) << 20) ^ (u64::from(out[1]) >> 12))
+}
+
+/// Exact i.i.d. `Gumbel(0, 1)` variate for `(seed, pos, id)`.
+pub fn noise(seed: u64, pos: u64, id: u32) -> f64 {
+    -(-uniform(seed, pos, id).ln()).ln()
+}
+
+/// Shared coupling key synchronizing drafter and target Gumbel draws.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GumbelKey {
+    pub sampling: Sampling,
+    pub seed: u64,
+    pub pos: u64,
+}
+
+impl GumbelKey {
+    /// Shifts the coupling position forward by `offset` tokens.
+    pub fn offset(self, offset: u64) -> Self {
+        Self {
+            pos: self.pos + offset,
+            ..self
+        }
+    }
+}
+
+/// Exact Gumbel-Max draw over filtered `(id, weight)` candidates.
+pub(crate) fn draw_cands(cands: &[(u32, f32)], scale: f32, seed: u64, pos: u64) -> u32 {
+    if cands.is_empty() {
+        return 0;
+    }
+    if cands.len() == 1 {
+        return cands[0].0;
+    }
+    let mut best_id = cands[0].0;
+    let mut best_score = f64::NEG_INFINITY;
+    let mut found = false;
+    for &(id, w) in cands {
+        let q = fixed(w, scale);
+        if q == 0 {
+            continue;
+        }
+        let score = (q as f64).ln() + noise(seed, pos, id);
+        if !found || score > best_score || (score == best_score && id < best_id) {
+            best_score = score;
+            best_id = id;
+            found = true;
+        }
+    }
+    best_id
+}
+
+/// Decoded draft token ids with optional log-probabilities.
+pub type DraftRow = (Vec<u32>, Option<Vec<f32>>);
+
+/// Decodes batched DFlash logits with optional token and confidence slots.
+pub fn decode_logits(
+    logits: &[f32],
+    tokens: Option<&[u32]>,
+    probs: Option<&[f32]>,
+    (n, markov): (usize, bool),
+    keys: &[Option<GumbelKey>],
+) -> Option<Vec<DraftRow>> {
+    let stride = keys.len().checked_mul(n)?;
+    if stride == 0 || logits.is_empty() || !logits.len().is_multiple_of(stride) {
+        return None;
+    }
+    if tokens.is_some_and(|t| t.len() < stride) || probs.is_some_and(|p| p.len() < stride) {
+        return None;
+    }
+    let vocab = logits.len() / stride;
+    let mut row = Vec::new();
+    let mut out = Vec::with_capacity(keys.len());
+    for (i, &gk) in keys.iter().enumerate() {
+        let greedy = tokens.map(|t| &t[i * n..(i + 1) * n]);
+        let ids = match (gk, greedy) {
+            (None, Some(toks)) => toks.to_vec(),
+            _ => {
+                let slice = &logits[i * n * vocab..(i + 1) * n * vocab];
+                let stop = if markov { greedy } else { None };
+                draw_logits(slice, vocab, n, gk, stop, &mut row)
+            }
+        };
+        let lp = conf_lps(probs, i, n).map(|mut v| {
+            v.truncate(ids.len());
+            v
+        });
+        out.push((ids, lp));
+    }
+    Some(out)
+}
+
+/// Decodes batched lattice candidates with optional Gumbel coupling.
+pub fn decode_lattice(
+    cands: &[u32],
+    scores: &[f32],
+    n: usize,
+    k: usize,
+    keys: &[Option<GumbelKey>],
+) -> Vec<DraftRow> {
+    keys.iter()
+        .enumerate()
+        .map(|(i, &gk)| {
+            let c = &cands[i * n * k..(i + 1) * n * k];
+            let s = &scores[i * n * k * k..(i + 1) * n * k * k];
+            let (ids, lp) = walk_lattice(c, s, n, k, gk);
+            (ids, Some(lp))
+        })
+        .collect()
+}
+
+/// Converts per-position confidence probabilities into log-probabilities.
+pub fn conf_lps(probs: Option<&[f32]>, idx: usize, n: usize) -> Option<Vec<f32>> {
+    probs.map(|p| {
+        p[idx * n..(idx + 1) * n]
+            .iter()
+            .map(|&v| v.clamp(1e-6, 1.0).ln())
+            .collect()
+    })
+}
+
+/// Draws `n` coupled or greedy draft tokens from `logits`.
+fn draw_logits(
+    logits: &[f32],
+    vocab: usize,
+    n: usize,
+    key: Option<GumbelKey>,
+    markov_greedy: Option<&[u32]>,
+    scratch: &mut Vec<f32>,
+) -> Vec<u32> {
+    let mut out = Vec::with_capacity(n);
+    match key {
+        Some(k) => {
+            let sampler = Sampler::new(k.sampling);
+            for slot in 0..n {
+                scratch.clear();
+                scratch.extend_from_slice(&logits[slot * vocab..(slot + 1) * vocab]);
+                let id = sampler
+                    .weights(scratch, None, &[])
+                    .draw_gumbel(k.seed, k.pos + slot as u64);
+                out.push(id);
+                if markov_greedy.is_some_and(|g| id != g[slot]) {
+                    break;
+                }
+            }
+        }
+        None => {
+            for slot in 0..n {
+                out.push(argmax(&logits[slot * vocab..(slot + 1) * vocab], None));
+            }
+        }
+    }
+    out
+}
+
+/// Walks a candidate lattice greedily or with Gumbel-Max coupling.
+fn walk_lattice(
+    cands: &[u32],
+    scores: &[f32],
+    n: usize,
+    k: usize,
+    key: Option<GumbelKey>,
+) -> (Vec<u32>, Vec<f32>) {
+    let mut out = Vec::with_capacity(n);
+    let mut lp = Vec::with_capacity(n);
+    let mut pred = 0usize;
+    for slot in 0..n {
+        let base = (slot * k + pred) * k;
+        let row = &scores[base..base + k];
+        let ids = &cands[slot * k..(slot + 1) * k];
+        let mut best = 0usize;
+        let mut max_v = f32::NEG_INFINITY;
+        for (c, &v) in row.iter().enumerate() {
+            if key.is_some() && !v.is_finite() {
+                continue;
+            }
+            if v > max_v || (key.is_some() && v == max_v && ids[c] < ids[best]) {
+                max_v = v;
+                best = c;
+            }
+        }
+        if let Some(gk) = key {
+            if !max_v.is_finite() {
+                break;
+            }
+            best = pick_lattice_slot(ids, row, max_v, gk, slot);
+        }
+        let any_nan = row.iter().any(|v| v.is_nan());
+        let mut sum = 0.0f32;
+        if max_v.is_finite() && !any_nan {
+            for &v in row {
+                if v.is_finite() {
+                    sum += (v - max_v).exp();
+                }
+            }
+        }
+        let chosen = row[best];
+        let logp = if sum > 0.0 && chosen.is_finite() && !any_nan {
+            (chosen - max_v) - sum.ln()
+        } else {
+            f32::NAN
+        };
+        lp.push(logp);
+        out.push(ids[best]);
+        pred = best;
+    }
+    (out, lp)
+}
+
+/// Coupled Gumbel-Max pick among one lattice slot's candidates.
+fn pick_lattice_slot(
+    ids: &[u32],
+    scores: &[f32],
+    max_v: f32,
+    key: GumbelKey,
+    slot: usize,
+) -> usize {
+    let cfg = key.sampling;
+    let temp = cfg.temperature;
+    let mut floor = max_v - 20.0 * temp;
+    if cfg.min_p > 0.0 {
+        floor = floor.max(max_v + temp * cfg.min_p.ln());
+    }
+    // Rank and deduplicate by real token ID, keeping column index.
+    let mut pairs: Vec<(u32, f32, usize)> = scores
+        .iter()
+        .enumerate()
+        .filter(|&(_, &v)| v.is_finite() && (temp.is_infinite() || v >= floor))
+        .map(|(c, &v)| (ids[c], v, c))
+        .collect();
+    if pairs.is_empty() {
+        return 0;
+    }
+    pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.total_cmp(&a.1)));
+    pairs.dedup_by_key(|p| p.0);
+    let mut kept: Vec<(u32, f32)> = pairs.iter().map(|&(tid, v, _)| (tid, v)).collect();
+    if kept.len() > 1 {
+        let scale = fixed_scale(kept.len());
+        filter_top(&mut kept, cfg.top_k, cfg.top_p, |v| {
+            fixed(weight(v, max_v, temp), scale)
+        });
+    }
+    let scale = fixed_scale(kept.len().max(1));
+    let pos = key.pos + slot as u64;
+    let mut best_id = kept[0].0;
+    let mut best_score = f64::NEG_INFINITY;
+    let mut found = false;
+    for &(tid, v) in &kept {
+        let q = fixed(weight(v, max_v, temp), scale);
+        if q == 0 {
+            continue;
+        }
+        let s = (q as f64).ln() + noise(key.seed, pos, tid);
+        if !found || s > best_score || (s == best_score && tid < best_id) {
+            best_score = s;
+            best_id = tid;
+            found = true;
+        }
+    }
+    pairs.iter().find(|p| p.0 == best_id).map_or(0, |p| p.2)
+}

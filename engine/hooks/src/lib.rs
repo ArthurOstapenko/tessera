@@ -18,6 +18,7 @@ mod draft_vocab_test;
 pub mod guide;
 #[cfg(test)]
 mod guide_test;
+pub mod gumbel;
 pub mod interleave;
 #[cfg(test)]
 mod interleave_test;
@@ -49,6 +50,7 @@ pub use coalesce::{
     take_cut, trim_slot_rows,
 };
 pub use guide::{Allowed, Edit, Guide, Rules};
+pub use gumbel::GumbelKey;
 pub use kept::{EXACT_SPLIT_MIN_PROMPT, EXACT_TAIL_SPLIT, ExactAdopt, Kept, SnapTrack};
 pub use lanes::Lanes;
 pub use place::{Place, open_rank, resolve_activations, resolve_engine, stored_device};

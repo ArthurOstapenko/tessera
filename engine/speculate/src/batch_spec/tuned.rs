@@ -17,6 +17,7 @@ tessera_knobs::knob_table! {
     suffix_min = SuffixCfg::DEFAULT_MIN, knob 0..=64;
     suffix_max = SuffixCfg::DEFAULT_MAX, knob 0..=u64::MAX;
     prefill_slices = DEFAULT_SLICES, knob 1..=64;
+    gumbel_coupled = 0, knob 0..=1;
 }
 
 /// Reads `kernel:name` from the recipe of the target.
@@ -37,6 +38,7 @@ impl BatchCore<'_> {
             self.admit = Box::new(Headroom { rows });
         }
         self.suffix = SuffixCfg::from_knob(knob);
+        self.gumbel_coupled = knob("spec", "gumbel_coupled").unwrap_or(0) != 0;
     }
 
     /// `pages` grown by `kv:grow_percent`, doubled by default.
@@ -77,6 +79,7 @@ pub(crate) struct Policy {
     /// The MTP depth probe interval, zero when off or absent.
     pub probe: usize,
     pub suffix: SuffixCfg,
+    pub gumbel: bool,
 }
 
 impl Policy {
@@ -91,6 +94,7 @@ impl Policy {
             lone,
             probe,
             suffix: core.suffix,
+            gumbel: core.gumbel_coupled,
         }
     }
 
@@ -106,34 +110,42 @@ impl Policy {
         core.prefill_chunk = self.chunk;
         core.pool = self.pool;
         core.suffix = self.suffix;
+        core.gumbel_coupled = self.gumbel;
     }
 
     pub(crate) fn encode(&self, w: &mut Writer) {
         let [grow, keep] = self.pool;
-        let words = [
-            self.chunk,
-            grow,
-            keep,
-            self.lone.least,
-            self.lone.near,
-            self.probe,
-            self.suffix.min_len,
-            self.suffix.max_k,
+        let mut words = vec![
+            self.chunk as u64,
+            grow as u64,
+            keep as u64,
+            self.lone.least as u64,
+            self.lone.near as u64,
+            self.probe as u64,
+            self.suffix.min_len as u64,
+            self.suffix.max_k as u64,
         ];
-        w.u64s(&words.map(|v| v as u64));
+        if self.gumbel {
+            words.push(1);
+        }
+        w.u64s(&words);
     }
 
     pub(crate) fn decode(r: &mut Reader) -> Option<Self> {
-        let [chunk, grow, keep, least, near, probe, min_len, max_k] =
-            <[u64; 8]>::try_from(r.u64s()?.as_slice())
-                .ok()?
-                .map(|v| v as usize);
+        let raw = r.u64s()?;
+        let (base, gumbel) = match raw.as_slice() {
+            [a, b, c, d, e, f, g, h] => ([*a, *b, *c, *d, *e, *f, *g, *h], false),
+            [a, b, c, d, e, f, g, h, x] => ([*a, *b, *c, *d, *e, *f, *g, *h], *x != 0),
+            _ => return None,
+        };
+        let [chunk, grow, keep, least, near, probe, min_len, max_k] = base.map(|v| v as usize);
         Some(Self {
             chunk,
             pool: [grow, keep],
             lone: Lone { least, near },
             probe,
             suffix: SuffixCfg { min_len, max_k },
+            gumbel,
         })
     }
 }

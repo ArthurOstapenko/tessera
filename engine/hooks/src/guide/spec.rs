@@ -682,7 +682,7 @@ impl Sampler {
         let words = Some(logits.len().div_ceil(32));
         let limited = self.narrow_then_ban(self.think, allowed, hold.0, hold.1, words);
         let weights = self.weights(logits, limited.as_ref(), edits);
-        let id = weights.draw(self.unit());
+        let id = self.draw_next(&weights);
         let lp = top_n.and_then(|top| {
             TokenLogprob::score_rows(&[id], logits, logits.len(), top)
                 .pop()
@@ -706,6 +706,7 @@ impl Sampler {
         let mut lps = Vec::new();
         let mut ahead = self.think;
         let mut at = 0usize;
+        let mut drawn = 0u64;
         for i in 0..=n {
             if i < n && plan.forced[i] {
                 if i >= fixed
@@ -721,7 +722,11 @@ impl Sampler {
             let left = hold.1.saturating_sub(i.saturating_sub(fixed));
             let limited = self.narrow_then_ban(ahead, Some(allowed), hold.0, left, words);
             let weights = self.weights(row, limited.as_ref(), edits);
-            let id = weights.draw(self.unit());
+            let id = match self.gumbel {
+                Some((seed, base)) => weights.draw_gumbel(seed, base + drawn),
+                None => weights.draw(self.unit()),
+            };
+            drawn += 1;
             if let Some(top) = top_n {
                 lps.push(
                     TokenLogprob::score_rows(&[id], row, vocab, top)
@@ -734,6 +739,9 @@ impl Sampler {
                     *t = l.after(*t, id);
                 }
                 continue;
+            }
+            if let Some((seed, base)) = self.gumbel {
+                self.gumbel = Some((seed, base + drawn));
             }
             return (i, id, lps);
         }

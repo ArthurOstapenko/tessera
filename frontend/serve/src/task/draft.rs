@@ -594,9 +594,11 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     if batched {
         return serve_batch(load, &mut engine, &mut drafter, served, sl, kv_on);
     }
+    let knob = engine.knob_reader();
     let mut spec = Speculate::new(&mut engine, &mut drafter)
         .map_err(|e| e.to_string())?
-        .with_spec_len(sl);
+        .with_spec_len(sl)
+        .with_knobs(knob);
     if let Some(rows) = o.max_batch_rows {
         spec = spec.with_prefill_chunk(rows);
     }

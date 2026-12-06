@@ -1,42 +1,18 @@
 //! Integration tests for DFlash skip-drafting, tap alignment, and TP lockstep.
 
-use tessera_engine::comm::Transport;
+use tessera_engine::Prefix;
 use tessera_engine::testing::{
-    collect_ids, float_weights, gen_ids, host_settings, loopback_links, open_ranked_target,
-    open_target, req, two_place,
+    collect_ids, gen_ids, host_settings, loopback_links, open_target, req,
 };
-use tessera_engine::{Engine, Prefix, Recipe, Settings, Weight};
-use tessera_graph::Graph;
-use tessera_interp::Tensor;
 use tessera_models::decoder::{Config, stepper};
 use tessera_models::dflash;
 use tessera_models::shared::Swiglu;
-use tessera_speculate::{BatchDFlash, CostModel, Drafter, SpecLen, Speculate};
-use tessera_speculate_cases::testing::{dflash2_cfg, spec_events, target_spec};
+use tessera_speculate::{BatchDFlash, CostModel, SpecLen, Speculate};
+use tessera_speculate_cases::testing::{
+    dflash2_cfg, open_dflash as open_dr, open_tp_pair, spec_events, target_spec,
+};
 use tessera_testkit::{Noise, weights};
 use tessera_trace::Norm;
-
-fn open_dr(g: &Graph, w: &[Tensor], ctx: usize, s: &Settings) -> Drafter {
-    let mut dr = Drafter::open(g.clone(), ctx, 4, 0, &Recipe::default(), s).unwrap();
-    let ws: Vec<Weight> = w.iter().cloned().map(Weight::Floats).collect();
-    dr.load(&ws).unwrap();
-    dr
-}
-
-fn open_tp_pair<C: Transport + 'static>(
-    (tg, ts): (&Graph, u64),
-    (dg, ds): (&Graph, u64),
-    s: &Settings,
-    (sums, ctl): (Box<dyn Transport>, C),
-) -> (Engine, Drafter) {
-    let [t_sum, d_sum] = Drafter::share_transport(sums);
-    let p = || two_place(false);
-    let te = open_ranked_target(tg.clone(), 48, s, p(), (t_sum, ctl), &float_weights(tg, ts));
-    let r = (&Recipe::default(), s);
-    let mut dr = Drafter::open_ranked(dg.clone(), 48, 4, 0, r, p(), d_sum, None).unwrap();
-    dr.load(&float_weights(dg, ds)).unwrap();
-    (te, dr)
-}
 
 fn fast_skip_policy(max_k: usize, allow_zero: bool) -> SpecLen {
     let cost = CostModel {
@@ -221,4 +197,9 @@ fn dflash_batch_skip() {
     };
     tp_run(true);
     tp_run(false);
+}
+
+#[test]
+fn dflash_gumbel_coupled() {
+    tessera_speculate_cases::testing::run_gumbel_checks();
 }

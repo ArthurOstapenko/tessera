@@ -78,7 +78,7 @@ impl Pick {
         }
         let finite = request.sampling.temperature.is_finite();
         // The device draws plain sampling. The rest reads logits.
-        if !finite || request.logprobs.is_some() || request.think.is_some() {
+        if !finite || request.logprobs.is_some() || request.think.is_some() || sampler.is_gumbel() {
             return vec![Pick::Host; n];
         }
         // Every row redraws with the last of the request's uniforms.

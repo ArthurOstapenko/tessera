@@ -82,6 +82,7 @@ fn warm_drafter_plans() {
             start: 4,
             ctx_pos: 0,
             taps: TapsIn::Host(&taps4),
+            gumbel: None,
         })
         .collect();
     dr.run_taps_batch(&jobs, wants).unwrap();
@@ -277,6 +278,7 @@ fn host_embed_drafter_parity() {
                         start: 10,
                         ctx_pos: 8,
                         taps: TapsIn::Host(&taps[..2 * w]),
+                        gumbel: None,
                     },
                     TapJob {
                         slot: 1,
@@ -284,13 +286,14 @@ fn host_embed_drafter_parity() {
                         start: 6,
                         ctx_pos: 0,
                         taps: TapsIn::Host(&taps[..6 * w]),
+                        gumbel: None,
                     },
                 ];
                 let bd = d_dev.run_taps_batch(&jobs, wants).unwrap();
                 let bh = d_host.run_taps_batch(&jobs, wants).unwrap();
                 assert_eq!(
-                    d_host.read_draft_batch(&bh, 2).unwrap(),
-                    d_dev.read_draft_batch(&bd, 2).unwrap()
+                    d_host.read_draft_coupled(&bh, &[None, None]).unwrap(),
+                    d_dev.read_draft_coupled(&bd, &[None, None]).unwrap()
                 );
             }
         }

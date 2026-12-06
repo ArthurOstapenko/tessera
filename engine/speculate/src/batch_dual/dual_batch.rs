@@ -609,6 +609,7 @@ impl BatchMtp<'_> {
                         d_w,
                         total,
                     ),
+                    gumbel: None,
                 },
                 |chunk| {
                     for job in chunk {
@@ -746,6 +747,7 @@ impl BatchMtp<'_> {
                 start: job.d_new,
                 ctx_pos: job.d_old,
                 taps: dual_d_taps(raw_taps, host_d, job.tap_row_off, job.commit, d_w, total),
+                gumbel: None,
             })?
         };
         self.assign_dual_df_drafts(jobs, raw, finished);

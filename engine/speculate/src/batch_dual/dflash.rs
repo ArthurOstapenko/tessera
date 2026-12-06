@@ -18,8 +18,8 @@ use tessera_engine_hooks::Sink;
 use tessera_engine_hooks::adaptive::{BatchAdaptive, ModeTokens, SlotRates};
 use tessera_engine_hooks::sample::Sampler;
 use tessera_engine_hooks::{
-    EXACT_TAIL_SPLIT, Error, ExactAdopt, Hooks, Request, Row, SlotSnaps, TapsBuf, TapsIn,
-    TokenLogprob,
+    EXACT_TAIL_SPLIT, Error, ExactAdopt, GumbelKey, Hooks, Request, Row, SlotSnaps, TapsBuf,
+    TapsIn, TokenLogprob,
 };
 
 struct DFlashPrefill {
@@ -60,6 +60,7 @@ struct DFlashJob {
     commit: usize,
     avail: usize,
     use_pending: bool,
+    gumbel: Option<GumbelKey>,
 }
 
 /// Multi-slot continuous-batching DFlash decoder.
@@ -275,7 +276,7 @@ impl<'a> BatchDFlash<'a> {
             d_base = tap_start;
         }
         let active_idx = self.active.len();
-        let (slot, anchor) = (act.slot, act.anchor);
+        let (slot, anchor, gumbel) = (act.slot, act.anchor, act.sampler.gumbel_key(0));
         let mut rates = self.adaptive.new_slot();
         rates.scan(self.adaptive.tokens(), &[anchor]);
         self.active.push(DFlashSeq {
@@ -298,6 +299,7 @@ impl<'a> BatchDFlash<'a> {
             commit,
             avail,
             use_pending: false,
+            gumbel,
         }))
     }
 
@@ -331,6 +333,7 @@ impl<'a> BatchDFlash<'a> {
                 start: j.d_new,
                 ctx_pos: j.d_old,
                 taps,
+                gumbel: j.gumbel,
             }
         })?;
         for job in &jobs {
@@ -434,7 +437,7 @@ impl<'a> BatchDFlash<'a> {
             let pos0 = seq.pos;
             let tap_start = pos0.max(seq.d_base);
             let commit = usize::from(tap_start == pos0);
-            let mut sampler = Sampler::of(&seq.request);
+            let mut sampler = Sampler::of(&seq.request).with_gumbel(self.core.gumbel_coupled);
             let top_n = seq.request.logprobs;
             let anchor = sampler.draw_lp(&mut logits[i * vocab..(i + 1) * vocab], None, &[], top_n);
             if let Some(job) =
@@ -531,7 +534,7 @@ impl<'a> BatchDFlash<'a> {
             } else {
                 let anchor = ids[pick_i];
                 pick_i += 1;
-                let sampler = Sampler::of(&s.seq.request);
+                let sampler = Sampler::of(&s.seq.request).with_gumbel(self.core.gumbel_coupled);
                 let tap_start = s.pos0.max(s.seq.d_base);
                 let skip = tap_start - s.pos0;
                 if let Some(job) = self.accept_dflash_prefill(
@@ -605,6 +608,7 @@ impl<'a> BatchDFlash<'a> {
                     commit,
                     avail,
                     use_pending,
+                    gumbel: item.seq.sampler.gumbel_key(0),
                 });
             } else {
                 item.seq.drafts.clear();

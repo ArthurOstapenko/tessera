@@ -2,6 +2,7 @@
 
 use crate::guide::Rules;
 use crate::guide::{Edit, edit};
+use crate::gumbel::{GumbelKey, draw_cands};
 use crate::{Allowed, Event, Reason, Request, TokenLogprob};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
@@ -85,6 +86,8 @@ impl Sampling {
 pub struct Sampler {
     cfg: Sampling,
     state: u64,
+    /// Optional `(seed, pos)` for Philox Gumbel-Max coupled sampling.
+    pub(crate) gumbel: Option<(u64, u64)>,
     /// The thinking limit, and where the answer stands.
     pub(crate) think: Option<(ThinkLimit, Thought)>,
     /// Stop ids, banned right after a forced close.
@@ -96,9 +99,41 @@ impl Sampler {
         Self {
             cfg,
             state: cfg.seed.unwrap_or_else(fresh_seed),
+            gumbel: None,
             think: None,
             stop: Vec::new(),
         }
+    }
+
+    /// Enables or disables Philox Gumbel-Max coupled sampling.
+    pub fn with_gumbel(mut self, on: bool) -> Self {
+        self.gumbel = (on && !self.cfg.greedy()).then_some((self.state, 0));
+        self
+    }
+
+    /// Whether this sampler uses Philox Gumbel-Max coupling.
+    pub fn is_gumbel(&self) -> bool {
+        self.gumbel.is_some()
+    }
+
+    /// Current Gumbel coupling key at `offset` tokens ahead.
+    pub fn gumbel_key(&self, offset: u64) -> Option<GumbelKey> {
+        self.gumbel.map(|(seed, pos)| GumbelKey {
+            sampling: self.cfg,
+            seed,
+            pos: pos + offset,
+        })
+    }
+
+    /// Draws one token from `w`, advancing the active PRNG stream.
+    pub(crate) fn draw_next(&mut self, w: &Weights) -> u32 {
+        if let Some((seed, pos)) = &mut self.gumbel {
+            let id = w.draw_gumbel(*seed, *pos);
+            *pos += 1;
+            return id;
+        }
+        let u = self.unit();
+        w.draw(u)
     }
 
     /// The sampler for `request`, with its thinking limit.
@@ -145,14 +180,13 @@ impl Sampler {
             return Weights::one(argmax(logits, allowed));
         }
         let open = matches!(allowed, None | Some(Allowed::Any));
-        let mut max = f32::NEG_INFINITY;
-        match open {
-            true => max = finite_max(logits),
-            false => each_allowed(logits, allowed, |_, v| {
-                if v > max {
-                    max = v;
-                }
-            }),
+        let mut max = if open {
+            finite_max(logits)
+        } else {
+            f32::NEG_INFINITY
+        };
+        if !open {
+            each_allowed(logits, allowed, |_, v| max = max.max(v));
         }
         if !max.is_finite() {
             return Weights::one(argmax(logits, allowed));
@@ -165,12 +199,13 @@ impl Sampler {
         let mut cands = Vec::new();
         let mut keep = |id, v| {
             if v >= floor {
-                cands.push((id, v));
+                cands.push((id, v))
             }
         };
-        match open {
-            true => each_above(logits, floor, keep),
-            false => each_allowed(logits, allowed, &mut keep),
+        if open {
+            each_above(logits, floor, keep);
+        } else {
+            each_allowed(logits, allowed, &mut keep);
         }
         if cands.is_empty() {
             return Weights::one(argmax(logits, allowed));
@@ -214,15 +249,17 @@ impl Sampler {
     ) -> (u32, Option<TokenLogprob>) {
         let narrowed = self.narrow(allowed, None);
         let allowed = narrowed.as_ref().or(allowed);
-        let u = self.unit();
         let w = self.weights(logits, allowed, edits);
-        match top_n {
-            Some(n) => {
-                let lp = TokenLogprob::drawn(&w, u, logits, n);
-                (lp.token, Some(lp))
+        let id = self.draw_next(&w);
+        let lp = top_n.map(|n| {
+            let (logprob, top) = top_logprobs(logits, id, n);
+            TokenLogprob {
+                token: id,
+                logprob,
+                top,
             }
-            None => (w.draw(u), None),
-        }
+        });
+        (id, lp)
     }
 
     /// Verifies `drafts`, returning accepted count, bonus token, and optional logprobs.
@@ -253,26 +290,40 @@ impl Sampler {
         rules: &[Rules],
         fixed: usize,
     ) -> (usize, u32) {
-        let n = drafts.len();
-        let mut rows = Vec::with_capacity(n + 1);
-        // Fixed drafts are taken already. Later rows see earlier drafts.
-        let mut ahead = self.think;
-        for i in 0..=n {
+        let (n, mut ahead) = (drafts.len(), self.think);
+        let build = |ah: &mut Option<(ThinkLimit, Thought)>, i: usize, row: &mut [f32]| {
             if i < fixed {
-                rows.push(Weights::one(drafts[i]));
-            } else {
-                let row = &mut logits[i * vocab..(i + 1) * vocab];
-                let (allowed, edits) = match rules.get(i) {
-                    Some((a, e)) => (Some(a), e.as_slice()),
-                    None => (None, &[][..]),
+                return Weights::one(drafts[i]);
+            }
+            let (al, ed) = rules
+                .get(i)
+                .map_or((None, &[][..]), |(a, e)| (Some(a), &e[..]));
+            let nar = ah.and_then(|(l, t)| l.narrow(t, al, None, &self.stop));
+            let w = self.weights(row, nar.as_ref().or(al), ed);
+            if let (Some((l, t)), Some(&d)) = (ah, drafts.get(i)) {
+                *t = l.after(*t, d);
+            }
+            w
+        };
+        if let Some((seed, pos)) = self.gumbel {
+            let mut drawn = 0u64;
+            for i in 0..=n {
+                let id = if i < fixed {
+                    drafts[i]
+                } else {
+                    drawn += 1;
+                    build(&mut ahead, i, &mut logits[i * vocab..(i + 1) * vocab])
+                        .draw_gumbel(seed, pos + drawn - 1)
                 };
-                let narrowed = ahead.and_then(|(l, t)| l.narrow(t, allowed, None, &self.stop));
-                rows.push(self.weights(row, narrowed.as_ref().or(allowed), edits));
-                if let (Some((l, t)), Some(&d)) = (&mut ahead, drafts.get(i)) {
-                    *t = l.after(*t, d);
+                if i == n || id != drafts[i] {
+                    self.gumbel = Some((seed, pos + drawn));
+                    return (i, id);
                 }
             }
         }
+        let rows: Vec<Weights> = (0..=n)
+            .map(|i| build(&mut ahead, i, &mut logits[i * vocab..(i + 1) * vocab]))
+            .collect();
         let units: Vec<f32> = (0..=n).map(|_| self.unit()).collect();
         accept(drafts, Target::Drawn(&rows, &units))
     }
@@ -395,6 +446,11 @@ impl Weights {
         self.target(unit) < on.map(|c| fixed(c.1, self.scale)).sum::<u64>()
     }
 
+    /// Permutation-invariant Gumbel-Max draw for `(seed, pos)`.
+    pub fn draw_gumbel(&self, seed: u64, pos: u64) -> u32 {
+        draw_cands(&self.cands, self.scale, seed, pos)
+    }
+
     /// The id at `unit` of the weight, walking ids upward.
     pub fn draw(&self, unit: f32) -> u32 {
         let target = self.target(unit);
@@ -440,21 +496,21 @@ pub(crate) fn exp_f32(x: f32) -> f32 {
 }
 
 /// A candidate's weight, `e^((v - max) / temp)`.
-fn weight(v: f32, max: f32, temp: f32) -> f32 {
-    if v == max {
+pub(crate) fn weight(v: f32, max: f32, temp: f32) -> f32 {
+    if v == max || temp.is_infinite() {
         return 1.0;
     }
     exp_f32((v - max) / temp)
 }
 
 /// The fixed-point unit: `width` weights of one fit 63 bits.
-fn fixed_scale(width: usize) -> f32 {
+pub(crate) fn fixed_scale(width: usize) -> f32 {
     let bits = usize::BITS - width.leading_zeros();
     2f32.powi(63 - bits as i32)
 }
 
 /// A weight of at most one in fixed point.
-fn fixed(w: f32, scale: f32) -> u64 {
+pub(crate) fn fixed(w: f32, scale: f32) -> u64 {
     (w * scale) as u64
 }
 
@@ -467,6 +523,8 @@ pub enum Target<'a> {
     Drawn(&'a [Weights], &'a [f32]),
     /// Each row's device verify answer, and one uniform a row.
     Held(&'a [Drawn], &'a [f32]),
+    /// Each row's weights, Philox seed, and starting token position.
+    Gumbel(&'a [Weights], u64, u64),
 }
 
 /// The count of held drafts, and the next token.
@@ -493,6 +551,16 @@ pub fn accept(drafts: &[u32], target: Target) -> (usize, u32) {
             let held = |&(r, &u): &(&Drawn, &f32)| goal(u, r.total) < r.held;
             let n = rows.iter().zip(units).take(n).take_while(held).count();
             (n, rows[n].id)
+        }
+        Target::Gumbel(rows, seed, start_pos) => {
+            assert_eq!(rows.len(), n + 1);
+            for (i, &draft) in drafts.iter().enumerate() {
+                let pick = rows[i].draw_gumbel(seed, start_pos + i as u64);
+                if pick != draft {
+                    return (i, pick);
+                }
+            }
+            (n, rows[n].draw_gumbel(seed, start_pos + n as u64))
         }
     }
 }
@@ -790,7 +858,12 @@ fn by_logit(a: &(u32, f32), b: &(u32, f32)) -> Ordering {
 }
 
 /// Top-k, then top-p by `fix`'s weights, keeping id order.
-fn filter_top(cands: &mut Vec<(u32, f32)>, top_k: usize, top_p: f32, fix: impl Fn(f32) -> u64) {
+pub(crate) fn filter_top(
+    cands: &mut Vec<(u32, f32)>,
+    top_k: usize,
+    top_p: f32,
+    fix: impl Fn(f32) -> u64,
+) {
     let parted = top_k > 0 && cands.len() > top_k;
     if parted {
         cands.select_nth_unstable_by(top_k - 1, by_logit);
