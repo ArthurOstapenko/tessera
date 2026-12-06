@@ -6,8 +6,8 @@ use tessera_checkpoint::Offer;
 use tessera_engine::form::{BF16_FORM, Load, named};
 use tessera_engine::mxfp8::{pack_f32_row, pack_mxfp8_scalar, pack_u16_row, widen_f16};
 use tessera_engine::{
-    DimExpr, Graph, MoeShard, Outer, Parts, PathSeg, Pins, Placement, Reads, Weight, WeightShare,
-    shard_mode,
+    DimExpr, E4M3, Graph, MoeShard, Outer, Parts, PathSeg, Pins, Placement, Reads, Weight,
+    WeightShare, shard_mode,
 };
 
 /// Target form and 2D matrix alignment for load-time repacking.
@@ -80,6 +80,11 @@ fn fixed_shape(graph: &Graph, shape: &[DimExpr]) -> Option<MatrixDims> {
     }
 }
 
+/// Whether weights stored in `name` may be repacked on load.
+fn is_repackable_source(name: &str) -> bool {
+    matches!(name, "bf16" | "f32" | "f16" | "fp8_g128")
+}
+
 /// Resolves checkpoint pins, upgrading selected float weights.
 pub fn pins(
     graph: &Graph,
@@ -94,11 +99,10 @@ pub fn pins(
     for (c, w) in claims.iter().zip(&graph.weights) {
         let slice = slices.iter().find(|s| s.name == c.name).expect("resolved");
         let name = slice.stored.name();
-        let upgrade =
-            (matches!(name, "bf16" | "f32" | "f16") && c.parts.is_empty() && c.rows.is_none())
-                .then(|| fixed_shape(graph, &w.ty.shape.0).filter(|(e, _)| e.is_none()))
-                .flatten()
-                .and_then(|(_, d)| pick(&w.path, d).filter(|t| name != t.form.name() && t.fits(d)));
+        let upgrade = (is_repackable_source(name) && c.parts.is_empty() && c.rows.is_none())
+            .then(|| fixed_shape(graph, &w.ty.shape.0).filter(|(e, _)| e.is_none()))
+            .flatten()
+            .and_then(|(_, d)| pick(&w.path, d).filter(|t| name != t.form.name() && t.fits(d)));
         match upgrade {
             Some(t) => forms.push(t.form),
             None => forms.push(crate::form(slice.stored, !c.parts.is_empty())?),
@@ -445,7 +449,7 @@ fn repack_matching(
         let src = pins.form(&w.path);
         let placement = base.as_ref().map(|s| s.graph.weights[idx].ty.placement);
         let picked = pick(idx, &w.path).and_then(|t| {
-            if !matches!(src.name(), "bf16" | "f32" | "f16") || src.name() == t.form.name() {
+            if !is_repackable_source(src.name()) || src.name() == t.form.name() {
                 return None;
             }
             let dims = fixed_shape(&bundle.graph, &w.ty.shape.0)?;
@@ -541,8 +545,25 @@ pub fn repack_head(
 enum Source<'a> {
     Bf16(&'a [u8]),
     F16(&'a [u8]),
+    Fp8G128(&'a [u8]),
     Floats(&'a [f32]),
     Form(&'static dyn Load, &'a [u8]),
+}
+
+/// Decodes `dst.len()` contiguous elements starting at `first` from `fp8_g128` bytes.
+fn unpack_fp8_g128_slice(bytes: &[u8], mut first: usize, mut dst: &mut [f32]) {
+    while !dst.is_empty() {
+        let blk = first / 128;
+        let off = first % 128;
+        let take = (128 - off).min(dst.len());
+        let raw = &bytes[blk * 132..blk * 132 + 132];
+        let scale = f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+        for (o, &code) in dst[..take].iter_mut().zip(&raw[4 + off..4 + off + take]) {
+            *o = E4M3(code).to_f32() * scale;
+        }
+        first += take;
+        dst = &mut dst[take..];
+    }
 }
 
 impl Source<'_> {
@@ -558,6 +579,7 @@ impl Source<'_> {
         match *self {
             Source::Bf16(b) => widen(b, dst, |h| f32::from_bits(u32::from(h) << 16)),
             Source::F16(b) => widen(b, dst, widen_f16),
+            Source::Fp8G128(b) => unpack_fp8_g128_slice(b, first, dst),
             Source::Floats(vals) => dst.copy_from_slice(&vals[first..first + dst.len()]),
             Source::Form(form, bytes) => {
                 for (i, o) in dst.iter_mut().enumerate() {
@@ -574,6 +596,16 @@ impl Source<'_> {
         match *self {
             Source::Bf16(b) => pack_u16_row(&b[first * 2..(first + c_cnt) * 2], blocks, false),
             Source::F16(b) => pack_u16_row(&b[first * 2..(first + c_cnt) * 2], blocks, true),
+            Source::Fp8G128(b) => {
+                let mut vals = [0.0f32; 128];
+                let mut elem = first;
+                for chunk in blocks.chunks_mut(4) {
+                    let n = chunk.len() * 32;
+                    unpack_fp8_g128_slice(b, elem, &mut vals[..n]);
+                    pack_f32_row(&vals[..n], chunk);
+                    elem += n;
+                }
+            }
             Source::Floats(vals) => pack_f32_row(&vals[first..first + c_cnt], blocks),
             Source::Form(form, bytes) => {
                 let mut vals = [0.0f32; 32];
@@ -625,6 +657,7 @@ pub(crate) fn repack_weight(
     let (src, len_elems) = match &held {
         Weight::Packed(f, b) if f.name() == "bf16" => (Source::Bf16(b), b.len() / 2),
         Weight::Packed(f, b) if f.name() == "f16" => (Source::F16(b), b.len() / 2),
+        Weight::Packed(f, b) if f.name() == "fp8_g128" => (Source::Fp8G128(b), f.elements(b.len())),
         Weight::Packed(f, b) => (Source::Form(*f, b), f.elements(b.len())),
         Weight::Floats(t) => {
             let v = t.floats().map_err(|e| e.to_string())?;

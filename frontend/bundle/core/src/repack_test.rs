@@ -155,9 +155,18 @@ fn repacks_mxfp8_edges() {
     let vals: Vec<f32> = (0..rows * cols)
         .map(|i| (if i % 2 == 0 { 1.0 } else { -1.0 }) * (((i * 29) % 1000) as f32 / 128.0))
         .collect();
-    let bytes = f16.pack(&vals);
-    let f16s = f16.unpack_all(&bytes);
-    check_slices(|| Weight::Packed(f16, bytes.clone()), dims, &f16s);
+    for src in [f16, named("fp8_g128").unwrap()] {
+        let bytes = src.pack(&vals);
+        let unpacked = src.unpack_all(&bytes);
+        check_slices(|| Weight::Packed(src, bytes.clone()), dims, &unpacked);
+        if src.name() == "fp8_g128" {
+            let cross = Some(WeightShare::axis(1, 64, 128));
+            assert_eq!(
+                pack_bytes(Weight::Packed(src, bytes), (None, dims), cross, mxfp8),
+                mxfp8.pack(&col_slice(&unpacked, rows, cols, 64, 128))
+            );
+        }
+    }
 
     // Edge values through the whole `Floats` path.
     let mut edge = [448.0, -0.0, f32::NAN, 1.5 / 512.0].repeat(8);
@@ -230,6 +239,19 @@ fn repacks_head_and_body() {
         let b = toy_sized(32, 512, 4, 384);
         let out = repack_weights(b, Some(form), None, &uneven, ep).unwrap();
         assert_eq!(out.pins.as_ref().unwrap().form(&dn).name(), want);
+    }
+    let fp8 = named("fp8_g128").unwrap();
+    for want in ["mxfp8", "int4_g32"] {
+        let mut b = toy();
+        let hi = b.graph.weights.iter().position(|w| w.path == head).unwrap();
+        if let Weights::Held(ws) = &mut b.weights
+            && let Weight::Packed(_, raw) = &ws[hi]
+        {
+            ws[hi] = Weight::Packed(fp8, fp8.pack(&BF16_FORM.unpack_all(raw)));
+        }
+        b.pins.as_mut().unwrap().named.push(("head".into(), fp8));
+        let out = repack_weights(b, None, Some(want), &p1, ep).unwrap();
+        assert_eq!(out.pins.as_ref().unwrap().form(&head).name(), want);
     }
 }
 

@@ -276,6 +276,13 @@ fn mxfp8_quant() {
     );
     let all_mx = draft_pins(&g, &ov, cfg.stack.layers, &[&extra], DraftQuant::MxFp8All).unwrap();
     assert_eq!(all_mx.form(&g.weights[1].path).name(), "mxfp8");
+    // Shared fp8_g128 head repacks to int4_g32.
+    let (d2, mut t2) = mxfp8_slices();
+    t2[1].stored = Stored::Form(tessera_engine::form::named("fp8_g128").unwrap());
+    let (a2, b2) = (Mock(d2), Mock(t2));
+    let fp8_ov = Overlay::new(&a2, &b2);
+    let fp8_p = draft_pins(&g, &fp8_ov, cfg.stack.layers, &[&extra], DraftQuant::MxFp8).unwrap();
+    assert_eq!(pin_form(&g, &fp8_p, "head"), Some("int4_g32"));
 }
 
 fn rotated_slices() -> Vec<Slice> {
