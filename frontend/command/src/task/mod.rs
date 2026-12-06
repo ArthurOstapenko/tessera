@@ -269,8 +269,14 @@ fn call_entry<T: Task, O: Target<T>>(
     args: &[String],
     sink: &mut dyn Sink,
 ) -> Result<(), Stop> {
-    let task = T::parse(args, &O::takes);
-    let task = task.map_err(|e| Stop::Tasks(Some(format!("{}: {e}", T::NAME))))?;
+    let task = match T::parse(args, &O::takes) {
+        Ok(task) => task,
+        Err(e) if e.is_help() => {
+            sink.text(&T::help(&O::extra()));
+            return Ok(());
+        }
+        Err(e) => return Err(Stop::Tasks(Some(format!("{}: {e}", T::NAME)))),
+    };
     O::call(task, origin, sink)
 }
 

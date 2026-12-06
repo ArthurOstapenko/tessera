@@ -240,7 +240,7 @@ impl Keeping {
 }
 
 /// A persistent grid. Buffers become table items, u32s values.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Resident {
     pub threads: u32,
     /// Bytes of dynamic shared memory per block.
@@ -251,7 +251,7 @@ pub struct Resident {
 }
 
 /// One collective lane's operation and element type.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Collective {
     Sum,
     SumBf16,

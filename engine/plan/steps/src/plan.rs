@@ -1,11 +1,12 @@
 //! A plan: kernel launches over buffers that stay on device.
 
 use crate::abi::{Arg, Launch};
-use crate::kernel::KernelRef;
+use crate::kernel::{KernelRef, Needs};
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use tessera_codegen::form::{F32_FORM, Load};
 use tessera_codegen::kept::Layout;
-use tessera_graph::{NodeId, Order};
+use tessera_graph::{DType, NodeId, Order};
 
 /// `len` elements of one buffer, `offset` bytes in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -157,7 +158,7 @@ impl Step {
 }
 
 /// A rank's part of a split weight, `count` from `first`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Share {
     pub axis: u32,
     pub first: usize,
@@ -302,7 +303,7 @@ impl Loaded {
 }
 
 /// Geometry of one kept-row buffer in `Plan::kept`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct KeptInfo {
     pub slots: u32,
     pub context: u32,
@@ -482,6 +483,166 @@ impl Plan {
         }
         total
     }
+
+    /// Deterministic digest of compiled kernels, launches, and buffers.
+    pub fn fingerprint(&self) -> u64 {
+        let mut h = Digest(0xcbf2_9ce4_8422_2325);
+        self.buffers.hash(&mut h);
+        self.zones.hash(&mut h);
+        (
+            self.ranks,
+            self.rank,
+            self.commits,
+            self.promotes,
+            self.batch_rows,
+            self.pool_pages,
+            self.index_pool_pages,
+        )
+            .hash(&mut h);
+        hash_opt(&mut h, self.table.as_ref());
+        hash_opt(&mut h, self.index_table.as_ref());
+        hash_opt(&mut h, self.counters.as_ref());
+        self.weights.len().hash(&mut h);
+        for w in &self.weights {
+            w.weight.hash(&mut h);
+            hash_slot(&mut h, &w.slot);
+            (w.share, w.part, w.bytes).hash(&mut h);
+        }
+        self.kept.len().hash(&mut h);
+        for (id, s) in &self.kept {
+            id.hash(&mut h);
+            hash_slot(&mut h, s);
+        }
+        self.kept_info.hash(&mut h);
+        hash_slots(&mut h, &self.inputs);
+        self.outputs.len().hash(&mut h);
+        for o in &self.outputs {
+            hash_slot(&mut h, &o.slot);
+            o.shape.hash(&mut h);
+        }
+        self.steps.len().hash(&mut h);
+        for step in &self.steps {
+            hash_step(&mut h, step);
+        }
+        self.staged.len().hash(&mut h);
+        for (at, step) in &self.staged {
+            at.hash(&mut h);
+            hash_step(&mut h, step);
+        }
+        h.finish()
+    }
+}
+
+struct Digest(u64);
+
+impl Hasher for Digest {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+}
+
+fn hash_slot(h: &mut Digest, s: &Slot) {
+    (s.buffer, s.offset, s.len, s.form.name(), s.dims, s.shape).hash(h);
+}
+
+fn hash_slots(h: &mut Digest, slots: &[Slot]) {
+    slots.len().hash(h);
+    for s in slots {
+        hash_slot(h, s);
+    }
+}
+
+fn hash_opt(h: &mut Digest, opt: Option<&Slot>) {
+    match opt {
+        Some(s) => {
+            1u8.hash(h);
+            hash_slot(h, s);
+        }
+        None => 0u8.hash(h),
+    }
+}
+
+fn hash_arg(h: &mut Digest, arg: &Arg) {
+    match arg {
+        Arg::Buffer(slot, ext) => {
+            0u8.hash(h);
+            hash_slot(h, slot);
+            ext.hash(h);
+        }
+        Arg::KeptHost(slot) => {
+            1u8.hash(h);
+            hash_slot(h, slot);
+        }
+        Arg::Value(bytes) => {
+            2u8.hash(h);
+            bytes.hash(h);
+        }
+        Arg::Size(ext) => {
+            3u8.hash(h);
+            ext.hash(h);
+        }
+    }
+}
+
+fn hash_needs(h: &mut Digest, n: &Needs) {
+    (
+        n.lanes,
+        n.group_bytes,
+        n.dynamic_shared,
+        n.group_threads,
+        n.compiler,
+        n.tile,
+        n.fp16_tile,
+        n.bf16_tile,
+        n.mxfp8_tile,
+        n.msl_bfloat,
+        n.tensor_ops,
+    )
+        .hash(h);
+}
+
+fn hash_step(h: &mut Digest, step: &Step) {
+    let (entry, src_hash) = step.kernel.identity();
+    (step.rule, step.kernel.name(), entry.as_ref(), src_hash).hash(h);
+    hash_needs(h, &step.kernel.needs());
+    (
+        step.kernel.resident(),
+        step.kernel.staged(),
+        step.kernel.crosses(),
+        step.kernel.overwrites(),
+        step.kernel.no_spare(),
+        step.kernel.wire().map(DType::name),
+        step.kernel.sizes(),
+    )
+        .hash(h);
+    match step.kernel.commit() {
+        Some(twin) => {
+            let (te, th) = twin.identity();
+            (1u8, twin.name(), te.as_ref(), th).hash(h);
+        }
+        None => 0u8.hash(h),
+    }
+    let launches = step.launches();
+    launches.len().hash(h);
+    for launch in &launches {
+        launch.shape.hash(h);
+        launch.args.len().hash(h);
+        for arg in &launch.args {
+            hash_arg(h, arg);
+        }
+    }
+    hash_slots(h, &step.reads);
+    hash_slot(h, &step.write);
+    hash_slots(h, &step.also);
+    (step.zone, step.lane).hash(h);
+    hash_opt(h, step.table.as_ref());
+    hash_opt(h, step.index_table.as_ref());
 }
 
 /// Byte alignment for every sub-allocated slot.

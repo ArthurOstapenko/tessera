@@ -241,11 +241,20 @@ function withKnob(shape, spot, value) {
 }
 
 function planSignature(explained) {
-  const strip = (rep) => ({
-    fallbacks: rep ? Boolean(rep.fallbacks) : false,
-    kernels: rep ? rep.kernels : null,
-    values: rep ? rep.values : null,
-  });
+  const strip = (rep) => {
+    if (!rep) return null;
+    if (typeof rep.fingerprint === "string" && rep.fingerprint.length > 0) {
+      return {
+        fallbacks: Boolean(rep.fallbacks),
+        fingerprint: rep.fingerprint,
+      };
+    }
+    return {
+      fallbacks: Boolean(rep.fallbacks),
+      kernels: rep.kernels,
+      values: rep.values,
+    };
+  };
   const dec = Array.isArray(explained.decode)
     ? explained.decode.map(strip)
     : strip(explained.decode);
@@ -596,6 +605,7 @@ export function run(config) {
   let bestShape = baseShape.slice();
   let bestExplain = baseExplain;
   let bestSig = planSignature(baseExplain);
+  const seenSigs = new Set([bestSig]);
   let bestMetrics = baseMetrics;
   let bestGuards = guardBaselines;
   let bestFallbacks = fallbackInfo(baseExplain).count;
@@ -632,10 +642,11 @@ export function run(config) {
         continue;
       }
       const sig = planSignature(explained);
-      if (sig === bestSig) {
+      if (sig === bestSig || seenSigs.has(sig)) {
         trials.push({ knob: spot, value: val, status: "noop" });
         continue;
       }
+      seenSigs.add(sig);
 
       evaluated += 1;
       const applied = applyAndWarm(shape, config, applyExtra);
