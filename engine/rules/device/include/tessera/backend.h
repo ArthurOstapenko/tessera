@@ -414,6 +414,14 @@ TESSERA_FN u8 to_e4m3(float x) {
 
 // Widens one OCP E4M3 byte to FP32.
 TESSERA_FN float from_e4m3(u8 b) {
+#if defined(TESSERA_HIP) && !defined(__GFX12__)
+    u32 u = static_cast<u32>(b);
+    u32 h = ((u << 8u) & 0x8000u) | ((u << 7u) & 0x3FFFu);
+    u32 nan = ((h & 0x3FFFu) + 0x0080u) & 0x4000u;
+    h |= nan | (nan >> 1u);
+    return static_cast<float>(__builtin_bit_cast(_Float16, static_cast<u16>(h)) *
+                              static_cast<_Float16>(256.0f));
+#else
     u32 sign = u32(b & 0x80u) << 24;
     u32 exp = (b >> 3) & 0xFu;
     u32 man = b & 7u;
@@ -424,6 +432,7 @@ TESSERA_FN float from_e4m3(u8 b) {
     }
     if (exp == 15u && man == 7u) return from_bits(sign | 0x7FC00000u);
     return from_bits(sign | ((exp + 120u) << 23) | (man << 20));
+#endif
 }
 
 TESSERA_FN float clamp_e4m3(float x) {
@@ -463,6 +472,20 @@ TESSERA_FN float4 from_e4m3x4(u32 p) {
     v2f lo = __builtin_amdgcn_cvt_pk_f32_fp8(p, false);
     v2f hi = __builtin_amdgcn_cvt_pk_f32_fp8(p, true);
     return make_float4(lo[0], lo[1], hi[0], hi[1]);
+#elif defined(TESSERA_HIP)
+    typedef _Float16 v2h __attribute__((ext_vector_type(2)));
+    auto unpack2 = [](u32 w, u32 sel) {
+        u32 u = __builtin_amdgcn_perm(0u, w, sel);
+        u32 h = ((u << 8u) & 0x80008000u) | ((u << 7u) & 0x3FFF3FFFu);
+        u32 nan = ((h & 0x3FFF3FFFu) + 0x00800080u) & 0x40004000u;
+        h |= nan | (nan >> 1u);
+        return __builtin_bit_cast(v2h, h) *
+               (v2h){static_cast<_Float16>(256.0f), static_cast<_Float16>(256.0f)};
+    };
+    v2h lo = unpack2(p, 0x04010400u);
+    v2h hi = unpack2(p, 0x04030402u);
+    return make_float4(static_cast<float>(lo[0]), static_cast<float>(lo[1]),
+                       static_cast<float>(hi[0]), static_cast<float>(hi[1]));
 #elif defined(TESSERA_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     u32 h0, h1;
     asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h0) : "h"(static_cast<u16>(p)));
