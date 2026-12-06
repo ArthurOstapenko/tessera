@@ -15,8 +15,8 @@ use tessera_run::kernel_text;
 use tessera_run_device::testing::host;
 use tessera_testkit::tools::{
     CacheConfig, CompileJob, JobOutcome, Sha256, assemble_ptx, cache_config, compile_jobs,
-    compiler_id, job_digest, known_digests, parse_cache_config, ptx_digest, read_cache,
-    resolve_jobs, run_jobs, sha256_hex, sha256_parts, tool_version,
+    compiler_id, cuda_arch_groups, job_digest, known_digests, parse_cache_config, ptx_digest,
+    read_cache, resolve_jobs, run_jobs, sha256_hex, sha256_parts, tool_version,
 };
 use tessera_testkit::{run, scratch, toolkit};
 use tessera_trace::DimName::{Context, Rows, Seqs};
@@ -156,31 +156,57 @@ struct BackendSpec<'a> {
     ptx_tag: Option<&'a str>,
     ext: &'a str,
     each: bool,
+    group_cuda: bool,
     version_cmd: (&'a str, &'a [&'a str]),
     flags: String,
     header: Option<&'a str>,
+}
+
+fn cuda_sm(target: &str) -> String {
+    let version = target.trim_start_matches("sm_");
+    let major: u32 = version[..version.len() - 1].parse().unwrap();
+    let suffix = if major >= CUDA_SUFFIX_MIN { "a" } else { "" };
+    format!("sm_{version}{suffix}")
+}
+
+fn build_jobs(
+    planned: BTreeMap<String, BTreeSet<String>>,
+    each: bool,
+    group_cuda: bool,
+) -> Vec<CompileJob> {
+    let mut jobs = Vec::new();
+    for (text, targets) in planned {
+        if group_cuda {
+            for mut group in cuda_arch_groups(&text, &targets, CUDA_SUFFIX_MIN) {
+                let target = group.remove(0);
+                jobs.push(CompileJob {
+                    text: text.clone(),
+                    target,
+                    extras: group,
+                });
+            }
+            continue;
+        }
+        for target in targets.into_iter().take(if each { usize::MAX } else { 1 }) {
+            jobs.push(CompileJob {
+                text: text.clone(),
+                target,
+                extras: Vec::new(),
+            });
+        }
+    }
+    jobs
 }
 
 /// Compiles planned texts in parallel, per target when `each`.
 fn compile_all(
     spec: BackendSpec<'_>,
     keep: impl Fn(&str) -> bool,
-    step: impl Fn(&Path, &str, &CompileJob, &dyn Fn(&str) -> bool) -> JobOutcome + Sync,
+    step: impl Fn(&Path, &str, &CompileJob, &[&str], &dyn Fn(&str) -> bool) -> Vec<JobOutcome> + Sync,
 ) {
     let dir = scratch(&format!("compiles-{}", spec.tag));
     std::fs::create_dir_all(&dir).unwrap();
-    let mut jobs = Vec::new();
-    for (text, targets) in planned(spec.backend, keep) {
-        for target in targets
-            .into_iter()
-            .take(if spec.each { usize::MAX } else { 1 })
-        {
-            jobs.push(CompileJob {
-                text: text.clone(),
-                target,
-            });
-        }
-    }
+    let jobs = build_jobs(planned(spec.backend, keep), spec.each, spec.group_cuda);
     let width = compile_jobs();
     for w in 0..width.max(1).min(jobs.len()) {
         let wdir = dir.join(format!("w{w}"));
@@ -199,16 +225,17 @@ fn compile_all(
         compiler.as_deref(),
         cache.as_ref(),
         width,
-        |worker, job, has_ptx| {
+        |worker, job, targets, has_ptx| {
             let wdir = dir.join(format!("w{worker}"));
             std::fs::write(wdir.join(&file), &job.text).unwrap();
-            step(&wdir, &file, job, has_ptx)
+            step(&wdir, &file, job, targets, has_ptx)
         },
     );
     println!(
-        "{}: {} compiled, {} cached, {} ptx-cached, {} retried -O3, {} failed",
+        "{}: {} compiled ({} builds), {} cached, {} ptx-cached, {} retried -O3, {} failed",
         spec.ext,
         stats.compiled,
+        stats.ptx_builds,
         stats.cached,
         stats.ptx_cached,
         stats.retried,
@@ -223,10 +250,15 @@ fn compile_cmd(
     keep: impl Fn(&str) -> bool,
     command: impl Fn(&str, &str) -> Vec<String> + Sync,
 ) {
-    compile_all(spec, keep, |wdir, file, job, _| {
-        let args = command(file, &job.target);
-        let rest: Vec<&str> = args[1..].iter().map(String::as_str).collect();
-        JobOutcome::plain(run(&args[0], &rest, wdir))
+    compile_all(spec, keep, |wdir, file, _, targets, _| {
+        targets
+            .iter()
+            .map(|target| {
+                let args = command(file, target);
+                let rest: Vec<&str> = args[1..].iter().map(String::as_str).collect();
+                JobOutcome::plain(run(&args[0], &rest, wdir))
+            })
+            .collect()
     });
 }
 
@@ -260,23 +292,21 @@ fn compile_cuda(tag: &str, keep: impl Fn(&str) -> bool) {
         ptx_tag: Some(&ptx_tag),
         ext: "cu",
         each: true,
+        group_cuda: true,
         version_cmd: ("nvcc", &["--version"]),
         flags: format!(
-            "{CUDA_FLAGS} --gpu-architecture=sm_{{v}}{{a>={CUDA_SUFFIX_MIN}}} | {ptxas_flags}"
+            "{CUDA_FLAGS} --gpu-architecture=sm_{{v}}{{a>={CUDA_SUFFIX_MIN}}} grouped | {ptxas_flags}"
         ),
         header: Some(&ptxas_id),
     };
     compile_all(
         spec,
         |a| keep(a) && known(a.trim_start_matches("sm_")),
-        |wdir, file, job, has_ptx| {
-            let version = job.target.trim_start_matches("sm_");
-            let major: u32 = version[..version.len() - 1].parse().unwrap();
-            let suffix = if major >= CUDA_SUFFIX_MIN { "a" } else { "" };
-            let sm = format!("sm_{version}{suffix}");
+        |wdir, file, job, targets, has_ptx| {
+            let ptx_sm = cuda_sm(&job.target);
             let mut args = words(CUDA_FLAGS);
             args.extend([
-                format!("--gpu-architecture={sm}"),
+                format!("--gpu-architecture={ptx_sm}"),
                 "-o".into(),
                 "kernel.ptx".into(),
                 file.into(),
@@ -284,17 +314,26 @@ fn compile_cuda(tag: &str, keep: impl Fn(&str) -> bool) {
             let rest: Vec<&str> = args[1..].iter().map(String::as_str).collect();
             let (ok, log) = run(&args[0], &rest, wdir);
             if !ok {
-                return JobOutcome::plain((false, log));
+                return targets
+                    .iter()
+                    .map(|_| JobOutcome::plain((false, log.clone())))
+                    .collect();
             }
             let ptx = std::fs::read_to_string(wdir.join("kernel.ptx")).unwrap();
-            let pd = Some(ptx_digest(&ptxas_id, &job.target, &ptx));
-            assemble_ptx(pd, has_ptx, |opt| {
-                run(
-                    "ptxas",
-                    &["--gpu-name", &sm, opt, "-o", "/dev/null", "kernel.ptx"],
-                    wdir,
-                )
-            })
+            targets
+                .iter()
+                .map(|target| {
+                    let sm = cuda_sm(target);
+                    let pd = Some(ptx_digest(&ptxas_id, target, &ptx));
+                    assemble_ptx(pd, has_ptx, |opt| {
+                        run(
+                            "ptxas",
+                            &["--gpu-name", &sm, opt, "-o", "/dev/null", "kernel.ptx"],
+                            wdir,
+                        )
+                    })
+                })
+                .collect()
         },
     );
 }
@@ -327,6 +366,7 @@ fn rocm_kernels_compile() {
         ptx_tag: None,
         ext: "hip",
         each: true,
+        group_cuda: false,
         version_cmd: ("clang++", &["--version"]),
         flags: format!("{ROCM_FLAGS} --offload-arch={{target}}"),
         header: Some(HIPRTC_H),
@@ -354,6 +394,7 @@ fn metal_kernels_compile() {
         ptx_tag: None,
         ext: "metal",
         each: false,
+        group_cuda: false,
         version_cmd: ("xcrun", &["-sdk", "macosx", "metal", "--version"]),
         flags: METAL_FLAGS.into(),
         header: None,
@@ -387,7 +428,55 @@ fn make_job(target: &str, text: &str) -> CompileJob {
     CompileJob {
         text: text.into(),
         target: target.into(),
+        extras: Vec::new(),
     }
+}
+
+fn check_arch_groups() {
+    let set = |xs: &[&str]| xs.iter().map(|s| (*s).to_string()).collect::<BTreeSet<_>>();
+    let sm8 = set(&["sm_75", "sm_80", "sm_86", "sm_89"]);
+    let sm9 = set(&["sm_90", "sm_100", "sm_120"]);
+    assert_eq!(
+        cuda_arch_groups("#if defined(__CUDA_ARCH__)\nvoid k(){}\n#endif", &sm8, 12),
+        vec![vec!["sm_75", "sm_80", "sm_86", "sm_89"]]
+    );
+    assert_eq!(
+        cuda_arch_groups("#if __CUDA_ARCH__ >= 800\n#endif", &sm8, 12),
+        vec![vec!["sm_75"], vec!["sm_80", "sm_86", "sm_89"]]
+    );
+    assert_eq!(
+        cuda_arch_groups(
+            "#if __CUDA_ARCH__ >= 800\n#if __CUDA_ARCH__ >= 890\n#endif\n#endif",
+            &sm8,
+            12
+        ),
+        vec![vec!["sm_75"], vec!["sm_80", "sm_86"], vec!["sm_89"]]
+    );
+    assert_eq!(
+        cuda_arch_groups("#if __CUDA_ARCH__ >= 1200\n#endif", &sm9, 12),
+        vec![vec!["sm_90", "sm_100"], vec!["sm_120"]]
+    );
+    assert_eq!(
+        cuda_arch_groups("#if defined(__CUDA_ARCH_SPECIFIC__)\n#endif", &sm9, 12),
+        vec![vec!["sm_90", "sm_100"], vec!["sm_120"]]
+    );
+    assert_eq!(
+        cuda_arch_groups("#if __CUDA_ARCH__ == 900\n#endif", &sm9, 12),
+        vec![vec!["sm_90"], vec!["sm_100", "sm_120"]]
+    );
+    assert_eq!(
+        cuda_arch_groups("#include <cuda_fp16.h>\nvoid k(){}", &sm9, 12),
+        vec![vec!["sm_90"], vec!["sm_100"], vec!["sm_120"]]
+    );
+    assert_eq!(
+        cuda_arch_groups("int x = __CUDA_ARCH__ / 10;", &sm9, 12),
+        vec![vec!["sm_90"], vec!["sm_100"], vec!["sm_120"]]
+    );
+    // Comments mentioning __CUDA_ARCH__ do not split groups.
+    assert_eq!(
+        cuda_arch_groups("// __CUDA_ARCH__ / 10\nvoid k(){}", &sm9, 12),
+        vec![vec!["sm_90", "sm_100", "sm_120"]]
+    );
 }
 
 fn jobs_for(pairs: &[(&str, &str)], fallback: usize) -> usize {
@@ -450,6 +539,7 @@ fn digest_tracks_inputs() {
         ptx_digest(&id, "sm_80", p1),
         ptx_digest(&id, "sm_80", "bra;\n")
     );
+    check_arch_groups();
 }
 
 fn check_ptx_cache(path: &Path, v2: &str, ro: &CacheConfig, rw: &CacheConfig) {
@@ -463,16 +553,21 @@ fn check_ptx_cache(path: &Path, v2: &str, ro: &CacheConfig, rw: &CacheConfig) {
             Some(v2),
             Some(cfg),
             1,
-            |_, j, has_ptx| {
-                let pd = Some(ptx_digest(&ptx_id, &j.target, ".version 8.5\nret;\n"));
-                assemble_ptx(pd, has_ptx, |opt| {
-                    ptx_calls.fetch_add(1, Ordering::Relaxed);
-                    if fail_o1 && opt == "-O1" {
-                        (false, "too many registers".into())
-                    } else {
-                        (true, String::new())
-                    }
-                })
+            |_, _, targets, has_ptx| {
+                targets
+                    .iter()
+                    .map(|t| {
+                        let pd = Some(ptx_digest(&ptx_id, t, ".version 8.5\nret;\n"));
+                        assemble_ptx(pd, has_ptx, |opt| {
+                            ptx_calls.fetch_add(1, Ordering::Relaxed);
+                            if fail_o1 && opt == "-O1" {
+                                (false, "too many registers".into())
+                            } else {
+                                (true, String::new())
+                            }
+                        })
+                    })
+                    .collect()
             },
         )
     };
@@ -505,13 +600,25 @@ fn check_ptx_cache(path: &Path, v2: &str, ro: &CacheConfig, rw: &CacheConfig) {
     // Same-run PTX deduplication without external cache.
     let local_calls = AtomicUsize::new(0);
     let pair = vec![make_job("sm_80", "k1"), make_job("sm_80", "k2")];
-    let r4 = run_jobs(&pair, ("cu-sm8", None, "cu"), None, None, 1, |_, j, has| {
-        let pd = Some(ptx_digest(&ptx_id, &j.target, ".version 8.5\nret;\n"));
-        assemble_ptx(pd, has, |_| {
-            local_calls.fetch_add(1, Ordering::Relaxed);
-            (true, String::new())
-        })
-    });
+    let r4 = run_jobs(
+        &pair,
+        ("cu-sm8", None, "cu"),
+        None,
+        None,
+        1,
+        |_, _, targets, has| {
+            targets
+                .iter()
+                .map(|t| {
+                    let pd = Some(ptx_digest(&ptx_id, t, ".version 8.5\nret;\n"));
+                    assemble_ptx(pd, has, |_| {
+                        local_calls.fetch_add(1, Ordering::Relaxed);
+                        (true, String::new())
+                    })
+                })
+                .collect()
+        },
+    );
     assert_eq!(
         (
             r4.compiled,
@@ -520,6 +627,59 @@ fn check_ptx_cache(path: &Path, v2: &str, ro: &CacheConfig, rw: &CacheConfig) {
         ),
         (1, 1, 1)
     );
+
+    // Grouped job compiles PTX once for multiple equivalent arches.
+    let grouped = vec![CompileJob {
+        text: "shared".into(),
+        target: "sm_90".into(),
+        extras: vec!["sm_100".into(), "sm_120".into()],
+    }];
+    let rg = run_jobs(
+        &grouped,
+        ("cu-sm9", Some("ptx-sm9"), "cu"),
+        Some(v2),
+        Some(ro),
+        1,
+        |_, job, targets, _| {
+            assert_eq!(job.target, "sm_90");
+            assert_eq!(targets, &["sm_90", "sm_100", "sm_120"]);
+            targets
+                .iter()
+                .map(|_| JobOutcome::plain((true, String::new())))
+                .collect()
+        },
+    );
+    assert_eq!((rg.compiled, rg.ptx_builds), (3, 1));
+}
+
+fn run_step(
+    list: &[CompileJob],
+    tag: &str,
+    id: &str,
+    cfg: &CacheConfig,
+    ok: bool,
+) -> (usize, usize, usize, usize) {
+    let calls = AtomicUsize::new(0);
+    let res = run_jobs(
+        list,
+        (tag, None, "cu"),
+        Some(id),
+        Some(cfg),
+        2,
+        |_, _, targets, _| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            targets
+                .iter()
+                .map(|_| JobOutcome::plain((ok, if ok { String::new() } else { "err".into() })))
+                .collect()
+        },
+    );
+    (
+        res.compiled,
+        res.cached,
+        res.failed.len(),
+        calls.into_inner(),
+    )
 }
 
 #[test]
@@ -537,41 +697,21 @@ fn cache_round_trip() {
     };
     let v1 = compiler_id("v1", CUDA_FLAGS, None);
     let jobs = vec![make_job("sm_80", "kernel a"), make_job("sm_86", "kernel b")];
-    let step = |list: &[CompileJob], tag: &str, id: &str, cfg: &CacheConfig, ok: bool| {
-        let calls = AtomicUsize::new(0);
-        let res = run_jobs(
-            list,
-            (tag, None, "cu"),
-            Some(id),
-            Some(cfg),
-            2,
-            |_, _, _| {
-                calls.fetch_add(1, Ordering::Relaxed);
-                JobOutcome::plain((ok, if ok { String::new() } else { "err".into() }))
-            },
-        );
-        (
-            res.compiled,
-            res.cached,
-            res.failed.len(),
-            calls.into_inner(),
-        )
-    };
-    assert_eq!(step(&jobs, "cu-sm8", &v1, &rw, true), (2, 0, 0, 2));
-    assert_eq!(step(&jobs, "cu-sm8", &v1, &ro, true), (0, 2, 0, 0));
+    assert_eq!(run_step(&jobs, "cu-sm8", &v1, &rw, true), (2, 0, 0, 2));
+    assert_eq!(run_step(&jobs, "cu-sm8", &v1, &ro, true), (0, 2, 0, 0));
 
     let before = std::fs::read_to_string(&path).unwrap();
     let mut edited = jobs.clone();
     edited[1].text.push('!');
-    assert_eq!(step(&edited, "cu-sm8", &v1, &ro, true), (1, 1, 0, 1));
+    assert_eq!(run_step(&edited, "cu-sm8", &v1, &ro, true), (1, 1, 0, 1));
     assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
 
     let bad = vec![make_job("sm_80", "bad kernel")];
-    assert_eq!(step(&bad, "cu-sm8", &v1, &rw, false), (0, 0, 1, 1));
+    assert_eq!(run_step(&bad, "cu-sm8", &v1, &rw, false), (0, 0, 1, 1));
     assert!(!known_digests(&read_cache(&path)).contains(&job_digest(&v1, "sm_80", "bad kernel")));
 
     let v2 = compiler_id("v2", CUDA_FLAGS, None);
-    assert_eq!(step(&jobs[..1], "cu-sm8", &v2, &rw, true), (1, 0, 0, 1));
+    assert_eq!(run_step(&jobs[..1], "cu-sm8", &v2, &rw, true), (1, 0, 0, 1));
     assert_eq!(
         read_cache(&path)["cu-sm8"],
         BTreeSet::from([job_digest(&v2, "sm_80", "kernel a")])
@@ -589,7 +729,12 @@ fn cache_round_trip() {
                     Some(id),
                     Some(rw),
                     1,
-                    |_, _, _| JobOutcome::plain((true, String::new())),
+                    |_, _, targets, _| {
+                        targets
+                            .iter()
+                            .map(|_| JobOutcome::plain((true, String::new())))
+                            .collect()
+                    },
                 );
                 assert_eq!((res.compiled, res.cached, res.failed.len()), (1, 0, 0));
             });

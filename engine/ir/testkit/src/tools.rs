@@ -393,6 +393,201 @@ pub fn tool_version(program: &str, args: &[&str]) -> String {
 pub struct CompileJob {
     pub text: String,
     pub target: String,
+    pub extras: Vec<String>,
+}
+
+#[derive(Clone, Copy)]
+enum ArchCmp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+impl ArchCmp {
+    fn eval(self, arch: u32, rhs: u32) -> bool {
+        match self {
+            Self::Eq => arch == rhs,
+            Self::Ne => arch != rhs,
+            Self::Lt => arch < rhs,
+            Self::Le => arch <= rhs,
+            Self::Gt => arch > rhs,
+            Self::Ge => arch >= rhs,
+        }
+    }
+}
+
+fn is_ident(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn skip_space(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+    }
+    i
+}
+
+/// Extracts `__CUDA_ARCH*` predicates, or `None` when ungrouped.
+fn scan_cuda_arch(text: &str) -> Option<(bool, Vec<(ArchCmp, u32)>)> {
+    let bytes = text.as_bytes();
+    let (mut i, mut uses_specific) = (0, false);
+    let mut preds = Vec::new();
+    let mut prev = 0u8; // 0 = other, 1 = defined, 2 = defined(
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            let q = b;
+            i += 1;
+            while i < bytes.len() && bytes[i] != q {
+                i += if bytes[i] == b'\\' { 2 } else { 1 };
+            }
+            i = (i + 1).min(bytes.len());
+            prev = 0;
+            continue;
+        }
+        if b == b'#' {
+            let j = skip_space(bytes, i + 1);
+            if bytes[j..].starts_with(b"include")
+                && !bytes.get(j + 7).copied().is_some_and(is_ident)
+            {
+                return None;
+            }
+            prev = 0;
+            i += 1;
+            continue;
+        }
+        if b == b'(' {
+            prev = if prev == 1 { 2 } else { 0 };
+            i += 1;
+            continue;
+        }
+        if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < bytes.len() && is_ident(bytes[i]) {
+                i += 1;
+            }
+            let tok = &text[start..i];
+            if tok == "defined" {
+                prev = 1;
+                continue;
+            }
+            if tok.starts_with("__CUDA_ARCH") {
+                if prev != 0 {
+                    match tok {
+                        "__CUDA_ARCH__" => {}
+                        "__CUDA_ARCH_SPECIFIC__" => uses_specific = true,
+                        _ => return None,
+                    }
+                    prev = 0;
+                    continue;
+                }
+                if tok != "__CUDA_ARCH__" {
+                    return None;
+                }
+                let j = skip_space(bytes, i);
+                let (op, step) = if bytes[j..].starts_with(b"==") {
+                    (ArchCmp::Eq, 2)
+                } else if bytes[j..].starts_with(b"!=") {
+                    (ArchCmp::Ne, 2)
+                } else if bytes[j..].starts_with(b"<=") {
+                    (ArchCmp::Le, 2)
+                } else if bytes[j..].starts_with(b">=") {
+                    (ArchCmp::Ge, 2)
+                } else if bytes.get(j) == Some(&b'<') {
+                    (ArchCmp::Lt, 1)
+                } else if bytes.get(j) == Some(&b'>') {
+                    (ArchCmp::Gt, 1)
+                } else {
+                    return None;
+                };
+                let k = skip_space(bytes, j + step);
+                let mut end = k;
+                while end < bytes.len() && bytes[end].is_ascii_digit() {
+                    end += 1;
+                }
+                if end == k {
+                    return None;
+                }
+                let val: u32 = text[k..end].parse().ok()?;
+                let mut suf = end;
+                while suf < bytes.len() && matches!(bytes[suf], b'u' | b'U' | b'l' | b'L') {
+                    suf += 1;
+                }
+                if bytes.get(suf).copied().is_some_and(is_ident) {
+                    return None;
+                }
+                preds.push((op, val));
+                i = suf;
+                prev = 0;
+                continue;
+            }
+            prev = 0;
+            continue;
+        }
+        prev = 0;
+        i += 1;
+    }
+    Some((uses_specific, preds))
+}
+
+fn sm_parts(target: &str, suffix_min: u32) -> (u32, bool) {
+    let raw = target.trim_start_matches("sm_");
+    let has_suf = raw.ends_with('a') || raw.ends_with('f');
+    let digits = raw.trim_end_matches(['a', 'f']);
+    let num: u32 = digits.parse().unwrap_or(0);
+    let major = num / 10;
+    (num * 10, has_suf || major >= suffix_min)
+}
+
+/// Partitions CUDA targets with identical `__CUDA_ARCH*` behavior.
+pub fn cuda_arch_groups(
+    text: &str,
+    targets: &BTreeSet<String>,
+    suffix_min: u32,
+) -> Vec<Vec<String>> {
+    let mut ordered: Vec<String> = targets.iter().cloned().collect();
+    ordered.sort_by_key(|t| (sm_parts(t, suffix_min).0, t.clone()));
+    let Some((uses_specific, preds)) = scan_cuda_arch(text) else {
+        return ordered.into_iter().map(|t| vec![t]).collect();
+    };
+    let mut keys: Vec<(bool, Vec<bool>)> = Vec::new();
+    let mut groups: Vec<Vec<String>> = Vec::new();
+    for target in ordered {
+        let (val, specific) = sm_parts(&target, suffix_min);
+        let key = (
+            uses_specific && specific,
+            preds.iter().map(|&(op, n)| op.eval(val, n)).collect(),
+        );
+        if let Some(pos) = keys.iter().position(|k| k == &key) {
+            groups[pos].push(target);
+        } else {
+            keys.push(key);
+            groups.push(vec![target]);
+        }
+    }
+    groups
 }
 
 pub struct JobOutcome {
@@ -417,6 +612,7 @@ impl JobOutcome {
 
 pub struct RunStats {
     pub compiled: usize,
+    pub ptx_builds: usize,
     pub cached: usize,
     pub ptx_cached: usize,
     pub retried: usize,
@@ -470,10 +666,11 @@ pub fn run_jobs(
     compiler: Option<&str>,
     cache: Option<&CacheConfig>,
     width: usize,
-    compile: impl Fn(usize, &CompileJob, &dyn Fn(&str) -> bool) -> JobOutcome + Sync,
+    compile: impl Fn(usize, &CompileJob, &[&str], &dyn Fn(&str) -> bool) -> Vec<JobOutcome> + Sync,
 ) -> RunStats {
     let known = cache.map_or_else(HashSet::new, |cfg| known_digests(&read_cache(&cfg.path)));
     let compiled = AtomicUsize::new(0);
+    let ptx_builds = AtomicUsize::new(0);
     let cached = AtomicUsize::new(0);
     let ptx_cached = AtomicUsize::new(0);
     let retried = AtomicUsize::new(0);
@@ -488,40 +685,43 @@ pub fn run_jobs(
         for worker in 0..threads {
             let (known, ptx_active) = (&known, &ptx_active);
             let (failed, active) = (&failed, &active);
-            let (compiled, cached, ptx_cached, retried, next) =
-                (&compiled, &cached, &ptx_cached, &retried, &next);
+            let (compiled, ptx_builds, cached, ptx_cached, retried, next) = (
+                &compiled,
+                &ptx_builds,
+                &cached,
+                &ptx_cached,
+                &retried,
+                &next,
+            );
             s.spawn(move || {
                 loop {
                     let idx = next.fetch_add(1, Ordering::Relaxed);
                     let Some(job) = jobs.get(idx) else {
                         break;
                     };
-                    let digest = compiler.map(|id| job_digest(id, &job.target, &job.text));
-                    if let Some(ref d) = digest
-                        && known.contains(d)
+                    let mut pending: Vec<(&str, Option<String>)> = Vec::new();
+                    for target in std::iter::once(job.target.as_str())
+                        .chain(job.extras.iter().map(String::as_str))
                     {
-                        cached.fetch_add(1, Ordering::Relaxed);
-                        active.lock().unwrap().insert(d.clone());
+                        let digest = compiler.map(|id| job_digest(id, target, &job.text));
+                        if let Some(ref d) = digest
+                            && known.contains(d)
+                        {
+                            cached.fetch_add(1, Ordering::Relaxed);
+                            active.lock().unwrap().insert(d.clone());
+                        } else {
+                            pending.push((target, digest));
+                        }
+                    }
+                    if pending.is_empty() {
                         continue;
                     }
+                    ptx_builds.fetch_add(1, Ordering::Relaxed);
+                    let targets: Vec<&str> = pending.iter().map(|(t, _)| *t).collect();
                     let has_ptx =
                         |d: &str| known.contains(d) || ptx_active.lock().unwrap().contains(d);
-                    let out = compile(worker, job, &has_ptx);
-                    if !out.ok {
-                        failed
-                            .lock()
-                            .unwrap()
-                            .push(format!("k{idx}.{ext} {}:\n{}", job.target, out.log));
-                        continue;
-                    }
-                    if out.ptx_cached {
-                        ptx_cached.fetch_add(1, Ordering::Relaxed);
-                    } else {
-                        compiled.fetch_add(1, Ordering::Relaxed);
-                    }
-                    if out.retried {
-                        retried.fetch_add(1, Ordering::Relaxed);
-                    }
+                    let outcomes = compile(worker, job, &targets, &has_ptx);
+                    assert_eq!(outcomes.len(), pending.len());
                     let keep = |slot: &Mutex<BTreeSet<String>>, t: &str, d: String| {
                         if let Some(cfg) = cache
                             && cfg.write
@@ -530,14 +730,31 @@ pub fn run_jobs(
                         }
                         slot.lock().unwrap().insert(d);
                     };
-                    if let Some(d) = digest {
-                        keep(active, tag, d);
-                    }
-                    if let Some(pd) = out.ptx_digest {
-                        if let Some(pt) = ptx_tag {
-                            keep(ptx_active, pt, pd);
+                    for ((target, digest), out) in pending.into_iter().zip(outcomes) {
+                        if !out.ok {
+                            failed
+                                .lock()
+                                .unwrap()
+                                .push(format!("k{idx}.{ext} {target}:\n{}", out.log));
+                            continue;
+                        }
+                        if out.ptx_cached {
+                            ptx_cached.fetch_add(1, Ordering::Relaxed);
                         } else {
-                            ptx_active.lock().unwrap().insert(pd);
+                            compiled.fetch_add(1, Ordering::Relaxed);
+                        }
+                        if out.retried {
+                            retried.fetch_add(1, Ordering::Relaxed);
+                        }
+                        if let Some(d) = digest {
+                            keep(active, tag, d);
+                        }
+                        if let Some(pd) = out.ptx_digest {
+                            if let Some(pt) = ptx_tag {
+                                keep(ptx_active, pt, pd);
+                            } else {
+                                ptx_active.lock().unwrap().insert(pd);
+                            }
                         }
                     }
                 }
@@ -561,6 +778,7 @@ pub fn run_jobs(
     }
     RunStats {
         compiled: compiled.into_inner(),
+        ptx_builds: ptx_builds.into_inner(),
         cached,
         ptx_cached: ptx_cached.into_inner(),
         retried: retried.into_inner(),
