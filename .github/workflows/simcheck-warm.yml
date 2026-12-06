@@ -21,7 +21,7 @@ jobs:
     runs-on: [cpu, x64, md]
     steps:
       - uses: actions/checkout@v4
-      - uses: kindlingai/tessera-stickler@v0.4.23
+      - uses: kindlingai/tessera-stickler@v0.4.25
         with:
           include: simcheck
           artifact-name: checks-simcheck
