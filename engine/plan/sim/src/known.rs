@@ -13,6 +13,9 @@ const M4: &str = "metal Apple M4";
 const RADEON_8060S: &str = "rocm Radeon 8060S";
 const RADEON_8060S_GFX: &str = "rocm Radeon 8060S Graphics";
 
+/// Intel Arc Pro B70 name, reported by the oneAPI driver.
+const ARC_B70: &str = "intel Intel(R) Arc(TM) Pro B70 Graphics";
+
 /// An Apple M3 Pro, through Metal. Its step varies twofold.
 pub fn m3_pro() -> Pool {
     m3_pro_fit().pool(M3_PRO)
@@ -26,6 +29,11 @@ pub(crate) fn m4() -> Pool {
 /// A Radeon 8060S (Strix Halo `gfx1151`), through ROCm.
 pub(crate) fn strix_halo() -> Pool {
     strix_halo_fit().pool(RADEON_8060S)
+}
+
+/// An Intel Arc Pro B70 (`0xe223`), through the oneAPI driver.
+pub(crate) fn arc_b70() -> Pool {
+    arc_b70_fit().pool(ARC_B70)
 }
 
 /// Registers and group memory share one store per core.
@@ -85,12 +93,26 @@ fn strix_halo_fit() -> Fit {
     )
 }
 
+/// Arc Pro B70 (`0xe223`) constants from measured Flash-Next sweeps.
+fn arc_b70_fit() -> Fit {
+    let mut f = tuned_fit(
+        [2.4352e-6, 1.0e-11, 1.4631e-10, 2.9648e-8],
+        [2.0e13, 5.2054e-8, 4.7858e-8, 4.2941e12],
+        [4.2846e11, 2.8318e11, 3.8570e11, 8.64e13, 32.0],
+        [1.6626e-8, 4.0e-10],
+    );
+    (f.cache, f.store, f.resident, f.held) = (1.5903e7, 3.3713e5, 666.71, 80.134);
+    (f.banked, f.spill) = (4.0225e10, 1.8599e-8);
+    f
+}
+
 /// The table's constants for a pool device, if any.
 pub(crate) fn fit(device: &str) -> Option<Fit> {
     match device {
         M3_PRO => Some(m3_pro_fit()),
         M4 => Some(m4_fit()),
         RADEON_8060S | RADEON_8060S_GFX => Some(strix_halo_fit()),
+        ARC_B70 => Some(arc_b70_fit()),
         _ => None,
     }
 }
@@ -100,11 +122,12 @@ pub fn known(device: &str) -> Option<Box<dyn Chip>> {
     if device == RADEON_8060S_GFX {
         return Some(Box::new(strix_halo_fit().pool(device)));
     }
-    let chips: [Box<dyn Chip>; 4] = [
+    let chips: [Box<dyn Chip>; 5] = [
         Box::new(gb10()),
         Box::new(m3_pro()),
         Box::new(m4()),
         Box::new(strix_halo()),
+        Box::new(arc_b70()),
     ];
     chips.into_iter().find(|c| c.name() == device)
 }
