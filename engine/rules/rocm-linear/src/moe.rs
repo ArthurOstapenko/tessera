@@ -3,12 +3,14 @@
 use crate::trellis::DOT_CUH;
 use crate::{plan_target, reduce_accepts, rocm_source};
 use tessera_device::{f32_only, rocm_rule};
-use tessera_graph::Order;
+use tessera_graph::{Op, Order};
 use tessera_linear::io::{BLOCK, THREADS, rocm_needs};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
 use tessera_lower::sites::{Coded, group_launch, group_load};
-use tessera_lower::{Arg, Draft, Kernel, Knobs, Launch, Load, Read, Shape, Source, Step, T, Tree};
+use tessera_lower::{
+    Arg, Draft, Kernel, Knobs, Launch, Load, Read, Shape, Source, Step, T, Term, Tree,
+};
 use tessera_mem::trellis::{parse_form, parse_mix_form};
 
 pub(crate) const MAX_GROUP_EXPERTS: usize = 2047;
@@ -219,6 +221,80 @@ fn decode_load(k: &RocmPickedDecode, _: usize) -> Option<Load> {
     let mut load = k.site.load(BLOCK, THREADS);
     load.group_bytes = DECODE_SMEM as f64;
     Some(split_load(load, &k.site, k.ks))
+}
+
+/// Fused picked trellis decode and weighted expert Mix.
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    name = self.site.form.suffixed("rocm_picked_trellis_mix_t"),
+    sizes = [self.site.rows, self.site.n, self.site.k, self.k_top],
+    work = self.site.rows * self.site.n * self.site.k,
+    accepts = mix_accepts,
+    emits = self.site.emits(form),
+    needs = rocm_needs(DECODE_SMEM, THREADS, false),
+    order = Order::PerConfig,
+    source = rocm_source(
+        rocm_moe_source(),
+        "ROCM_MOE_WAVES",
+        self.min_blocks,
+        if self.book == 1 { "rocm_pick_mix_mul1t" } else { "rocm_pick_mix_pmcgxt" },
+    ),
+    launches = mix_launches,
+    load = mix_load,
+    load_key = tessera_lower::load_key((tile_key(&self.site, 0, 1), self.k_top, self.book)),
+    unproven,
+)]
+struct RocmPickedMix {
+    site: Coded,
+    bits: u32,
+    book: u32,
+    k_top: usize,
+    min_blocks: Option<usize>,
+}
+
+fn mix_accepts(k: &RocmPickedMix, input: usize, form: &dyn Stored) -> bool {
+    if input >= 5 {
+        form.name() == "f32"
+    } else {
+        k.site.accepts(input, form)
+    }
+}
+
+fn mix_load(k: &RocmPickedMix, _: usize) -> Option<Load> {
+    let mut load = k.site.load(BLOCK, THREADS);
+    load.group_bytes = DECODE_SMEM as f64;
+    load.reads.push((4 * k.site.rows) as f64);
+    load.written = (4 * (k.site.rows / k.k_top) * k.site.n) as f64;
+    Some(load)
+}
+
+fn mix_launches(k: &RocmPickedMix, step: &Step) -> Vec<Launch> {
+    let s = k.site;
+    let args = vec![
+        step.read(0),
+        step.read(1),
+        step.read(2),
+        s.su_arg(step, 3),
+        s.sv_arg(step, 4),
+        step.read(5),
+        step.read(if s.post == 1 { 6 } else { 0 }),
+        step.out(),
+        step.out_at(1),
+        step.out_at(2),
+        Arg::count(s.rows),
+        Arg::count(s.n),
+        Arg::count(s.k),
+        Arg::count(s.count),
+        Arg::count(s.repeat),
+        Arg::count(s.first),
+        Arg::value(&k.bits),
+        Arg::count(k.k_top),
+        Arg::value(&s.post),
+    ];
+    vec![Launch {
+        args,
+        shape: tile_shape(&s, s.rows, 1),
+    }]
 }
 
 /// Expert-grouped picked trellis decode, eight rows per tile.
@@ -616,8 +692,77 @@ pub(crate) fn prefill_bm(site: &Coded) -> Option<usize> {
     })
 }
 
+/// Matches rotated ungrouped picked trellis decode feeding an expert Mix.
+fn propose_mix(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    let node = tree.node(at);
+    let Term::Op(Op::Mix(axis)) = node.term else {
+        return None;
+    };
+    if node.form.name() != "f32" {
+        return None;
+    }
+    let &[down_at, w_t] = node.args.as_slice() else {
+        return None;
+    };
+    if tree.root(down_at) || tree.node(w_t).form.name() != "f32" {
+        return None;
+    }
+    let ax = axis as usize;
+    let xs = &tree.node(down_at).shape;
+    if xs.len() < 2 || ax + 2 != xs.len() {
+        return None;
+    }
+    let k_top = xs[ax];
+    let toks: usize = xs[..ax].iter().product();
+    let out_dim = xs[ax + 1];
+    if toks == 0
+        || k_top <= 1
+        || tree.elements(w_t) != toks * k_top
+        || tree.elements(at) != toks * out_dim
+    {
+        return None;
+    }
+    let (site, reads) = Coded::find_capped(tree, down_at, BLOCK)?;
+    if !site.turned
+        || site.any_bf16()
+        || !matches!(site.post, 0 | 1)
+        || site.rows != toks * k_top
+        || site.n != out_dim
+    {
+        return None;
+    }
+    let name = site.form.name();
+    let (bits, book) = parse_form(name).or_else(|| parse_mix_form(name).map(|b| (0, b)))?;
+    if !matches!(book, 1 | 2) {
+        return None;
+    }
+    let target = plan_target(tree, site.rows);
+    let tune = Tune::at(&tree.knobs, target);
+    if site.rows >= tune.group_min_rows() || pick_ks(&tree.knobs, target, &site) != 1 {
+        return None;
+    }
+    let kernel = RocmPickedMix {
+        site,
+        bits,
+        book,
+        k_top,
+        min_blocks: tune.waves_per_eu(),
+    };
+    let mut mix_reads = vec![reads[0], reads[1], reads[2], reads[3], reads[4], w_t];
+    if site.post == 1 {
+        mix_reads.push(reads[5]);
+    }
+    let draft = Draft::new(kernel, mix_reads, toks * site.n)
+        .scratch(site.rows * site.n)
+        .counters(toks * (site.n / BLOCK));
+    Some(vec![draft])
+}
+
 /// Matches rotated or plain picked trellis matmuls on ROCm.
 fn propose_rocm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    if let Some(mixed) = propose_mix(tree, at) {
+        return Some(mixed);
+    }
     let (site, reads) = Coded::find_capped(tree, at, BLOCK)?;
     if site.any_bf16() {
         return None;

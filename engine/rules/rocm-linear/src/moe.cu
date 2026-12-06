@@ -392,6 +392,92 @@ extern "C" __global__ ROCM_MOE_BOUNDS void rocm_pick_pmcgx_t(
     ROCM_BY_WIDTH(ek, rocm_ptr_body, trellis::BOOK_PMCGX, true, sm, nullptr, x, w, mat, su, sv, extra, out, rows, n, k, repeat, post, cap, e, ob, 1u, ks, split)
 }
 
+// Fused rotated decode and weighted expert Mix via counter barrier.
+template <u32 BOOK>
+TESSERA_FN void rocm_pick_mix_body(
+    const float* x, const u8* w, const u32* ids, const float* su, const float* sv,
+    const float* mix_w, const float* extra, float* out, float* part, u32* cnt, u32 rows, u32 n,
+    u32 k, u32 count, u32 repeat, u32 first, u32 bits, u32 k_top, u32 post) {
+    __shared__ rocm_ptr_smem<1u> sm;
+    u32 ob = blockIdx.x, r = blockIdx.y;
+    if (ob >= (n >> 7u) || r >= rows) return;
+    u32 j = threadIdx.x >> 5u, lane = threadIdx.x & 31u;
+    u32 base = (ob << 7u) + (lane << 2u), raw = ids[r];
+    if (raw < first || raw - first >= count) {
+        if (j == 0u) {
+            *reinterpret_cast<float4*>(part + u64(r) * n + base) =
+                make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+    } else {
+        u32 e = raw - first, ek;
+        if (bits != 0u && threadIdx.x == 0u && ob == 0u) trellis::note_hit(w, e);
+        const u8* mat = rocm_picked_mat(w, n, k, bits, e, ek);
+        float acc0[1], acc1[1];
+        ROCM_BY_WIDTH(ek, rocm_ptr_acc, BOOK, true, sm, nullptr, x, w, mat, su + u64(e) * k, n, k,
+                      repeat, ob, 1u, 1u, 0u, acc0, acc1)
+        rocm_ptr_stage<1u>(sm, 1u, acc0, acc1);
+        if (j == 0u) {
+            float v[4], sc[4];
+            trellis::load4(sm.out[0] + (lane << 2u), v);
+            trellis::load4(sv + u64(e) * n + base, sc);
+            trellis::wht128(v, trellis::INV_SQRT128);
+            float wt = mix_w[r];
+#pragma unroll
+            for (u32 i = 0u; i < 4u; i++) v[i] = v[i] * sc[i] * wt;
+            *reinterpret_cast<float4*>(part + u64(r) * n + base) =
+                make_float4(v[0], v[1], v[2], v[3]);
+        }
+    }
+    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+    prim::block_sync();
+    u32 tok = r / k_top;
+    if (threadIdx.x == 0u) {
+        u32 cidx = tok * (n >> 7u) + ob;
+        u32 last = (prim::fetch_add_gpu(cnt + cidx, 1u) + 1u == k_top) ? 1u : 0u;
+        if (last) prim::store_relaxed_gpu(cnt + cidx, 0u);
+        sm.out[0][0] = last ? 1.0f : 0.0f;
+    }
+    prim::block_sync();
+    if (sm.out[0][0] == 0.0f) return;
+    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+    if (j == 0u) {
+        u32 r0 = tok * k_top;
+        float sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (u32 i = 0u; i < k_top; i++) {
+            float p[4];
+            trellis::load4(part + u64(r0 + i) * n + base, p);
+#pragma unroll
+            for (u32 c = 0u; c < 4u; c++) sum[c] += p[c];
+        }
+        if (post == 1u) {
+            float ex1[4];
+            trellis::load4(extra + base, ex1);
+#pragma unroll
+            for (u32 c = 0u; c < 4u; c++) sum[c] *= ex1[c];
+        }
+        *reinterpret_cast<float4*>(out + u64(tok) * n + base) =
+            make_float4(sum[0], sum[1], sum[2], sum[3]);
+    }
+}
+
+extern "C" __global__ ROCM_MOE_BOUNDS void rocm_pick_mix_pmcgxt(
+    const float* x, const u8* w, const u32* ids, const float* su, const float* sv,
+    const float* mix_w, const float* extra, float* out, float* part, u32* cnt, u32 rows, u32 n,
+    u32 k, u32 count, u32 repeat, u32 first, u32 bits, u32 k_top, u32 post) {
+    rocm_pick_mix_body<trellis::BOOK_PMCGX>(
+        x, w, ids, su, sv, mix_w, extra, out, part, cnt, rows, n, k, count, repeat, first, bits,
+        k_top, post);
+}
+
+extern "C" __global__ ROCM_MOE_BOUNDS void rocm_pick_mix_mul1t(
+    const float* x, const u8* w, const u32* ids, const float* su, const float* sv,
+    const float* mix_w, const float* extra, float* out, float* part, u32* cnt, u32 rows, u32 n,
+    u32 k, u32 count, u32 repeat, u32 first, u32 bits, u32 k_top, u32 post) {
+    rocm_pick_mix_body<trellis::BOOK_MUL1>(
+        x, w, ids, su, sv, mix_w, extra, out, part, cnt, rows, n, k, count, repeat, first, bits,
+        k_top, post);
+}
+
 // Rotated MUL1 picked experts, uniform or mixed width.
 extern "C" __global__ ROCM_MOE_BOUNDS void rocm_pick_mul1_t(
     const float* x, const u8* w, const u32* ids, const float* su, const float* sv,

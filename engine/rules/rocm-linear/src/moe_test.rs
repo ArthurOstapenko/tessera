@@ -1,7 +1,7 @@
 use crate::rocm_test::{GpuEnv, picked_trellis_graph, rdna3_platform, rocm_gpu_setup};
 use crate::softcap_test::inkling_moe_graph;
 use tessera_graph::DimName::Rows;
-use tessera_graph::{DimExpr, Graph, Op, View};
+use tessera_graph::{DType, DimExpr, Graph, Op, Output, Port, Role, TensorType, View};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::named;
 use tessera_lower::{Device, Pins, Weight, lower};
@@ -264,6 +264,101 @@ fn rocm_picked_ks_scoped() {
         assert!(
             has_reduce(g, sizes, dev, prefix, Some(&bad_chip)),
             "{tag} wrong chip misses"
+        );
+    }
+}
+
+#[test]
+fn rocm_picked_mix_parity() {
+    let rdna = rdna3_platform();
+    let [experts, top_k, inp, out] = [16usize, 8, 512, 2048];
+    let form = named("trellis_k4_pmcgx").unwrap();
+    let dev = Device::default()
+        .on(rdna)
+        .pinned(Pins::default().pin("w", form));
+    let gpu = rocm_gpu_setup();
+    let mut rng = Noise(99);
+    for post in [0u32, 1u32] {
+        let mut g = picked_trellis_graph(
+            [experts as u64, top_k as u64, inp as u64, out as u64],
+            true,
+            false,
+            post,
+        );
+        let down = g.entries[0].outputs[0].node;
+        let w_ty = TensorType::new(
+            vec![DimExpr::from(Rows), DimExpr::Const(top_k as u64)],
+            DType::F32,
+        );
+        let port_idx = g.entries[0].inputs.len() as u32;
+        g.entries[0].inputs.push(Port {
+            role: Role::Tokens,
+            ty: w_ty.clone(),
+        });
+        let w_in = tessera_testkit::graphs::push_node(
+            &mut g,
+            Op::Input {
+                entry: 0,
+                port: port_idx,
+            },
+            Vec::new(),
+            w_ty,
+        );
+        let out_ty = TensorType::new(
+            vec![DimExpr::from(Rows), DimExpr::Const(out as u64)],
+            DType::F32,
+        );
+        let mixed =
+            tessera_testkit::graphs::push_node(&mut g, Op::Mix(1), vec![down, w_in], out_ty);
+        g.entries[0].outputs = vec![Output {
+            role: Role::Logits,
+            node: mixed,
+        }];
+        let plan = lower(&g, 0, &[(Rows, 1)], &dev).unwrap();
+        assert_eq!(plan.steps.len(), 1);
+        assert_eq!(
+            plan.steps[0].kernel.name(),
+            "rocm_picked_trellis_mix_t_trellis_k4_pmcgx"
+        );
+        let Some((settings, platform)) = gpu.as_ref() else {
+            continue;
+        };
+        let entries: Vec<u8> = (0..experts * out * inp * 4 / 8)
+            .map(|_| (rng.word() & 0xFF) as u8)
+            .collect();
+        let bytes = trellis::packed(inp, out, 1, &entries);
+        let mut draw = |n: usize| -> Vec<f32> { (0..n).map(|_| rng.draw() * 0.5).collect() };
+        let mut weights = vec![
+            Tensor::f32(vec![experts, out, inp], form.unpack_all(&bytes)),
+            Tensor::f32(vec![experts, inp], draw(experts * inp)),
+            Tensor::f32(vec![experts, out], draw(experts * out)),
+        ];
+        if post == 1 {
+            weights.push(Tensor::f32(vec![out], draw(out)));
+        }
+        let inputs = vec![
+            Tensor::f32(vec![1, top_k, inp], draw(top_k * inp)),
+            Tensor::u32(vec![1, top_k], (0..top_k as u32).collect()),
+            Tensor::f32(vec![1, top_k], draw(top_k)),
+        ];
+        let want = run(&g, &weights, 0, &inputs).unwrap();
+        let live_dev = Device::default()
+            .on(platform.clone())
+            .pinned(Pins::default().pin("w", form));
+        let live_plan = lower(&g, 0, &[(Rows, 1)], &live_dev).unwrap();
+        assert_eq!(live_plan.steps.len(), 1);
+        let mut runner = open(live_plan, settings).unwrap();
+        runner.load_weight(0, &Weight::Packed(form, bytes)).unwrap();
+        for (i, w) in weights.iter().enumerate().skip(1) {
+            runner.load(i as u32, w.view()).unwrap();
+        }
+        let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
+        let got = runner.run(&views).unwrap().remove(0);
+        let cos = cosine_f32(got.floats().unwrap(), want[0].floats().unwrap());
+        let diff = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
+        assert!(
+            cos >= 0.9999 && diff < 1e-2,
+            "post={post} cos={cos} diff={diff}"
         );
     }
 }
