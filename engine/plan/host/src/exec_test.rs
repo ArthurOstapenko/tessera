@@ -244,17 +244,23 @@ fn helpers_read_exact_bytes() {
         if header.is_empty() || form.codes().is_some() {
             continue;
         }
+        let ec = form.name() == "ec_mxfp8";
         // An entry spans 128 channels of its side.
-        let shapes: &[(usize, usize, u32)] = match form.packs() {
-            true => &[(256, 4, 1)],
-            false => &[(16, 128, 1), (128, 128, INPUT_SIDE)],
+        let shapes: &[(usize, usize, u32)] = match (form.packs(), ec) {
+            (true, _) => &[(256, 4, 1)],
+            (false, true) => &[(512, 2, 0)],
+            (false, false) => &[(16, 128, 1), (128, 128, INPUT_SIDE)],
         };
         for &(inp, out, side) in shapes {
             let n = inp * out;
             let mixed = form.name().starts_with("trellis_mix");
-            let mut bytes = if form.packs() {
+            let mut bytes = if form.packs() || ec {
                 let data: Vec<f32> = (0..n).map(|_| draw() as f32 / 4e9 - 0.5).collect();
-                form.pack(&data)
+                if ec {
+                    form.pack_shape(&[out, inp], &data)
+                } else {
+                    form.pack(&data)
+                }
             } else if mixed {
                 // Three matrices, each at its own width.
                 let (mut set, at) = alloc_mixed(inp, out, side, &[3, 2, 4]);
@@ -267,7 +273,7 @@ fn helpers_read_exact_bytes() {
                 packed(inp, out, side, &entries)
             };
             let n = if mixed { 3 * n } else { n };
-            assert!(bytes.len() == form.bytes(n) || mixed, "{form:?}");
+            assert!(bytes.len() == form.bytes(n) || mixed || ec, "{form:?}");
             let want: Vec<f32> = (0..n).map(|i| form.unpack(&bytes, i)).collect();
             // Large shapes: every eighth element, and the last four.
             let step = (n / 2048).max(1);

@@ -571,3 +571,20 @@ pub fn gemv_epilogue(tree: &Tree, mut at: T) -> Option<(T, u32, f32, f32)> {
     }
     (mode == 0 || !tree.root(at)).then_some((at, mode, a, b))
 }
+
+/// Checks whether a fused epilogue rounds its matmul to BF16.
+pub fn epi_mid_bf16(tree: &Tree, at: T, skip: [Option<T>; 3]) -> Option<bool> {
+    let keep = |a: &T| !skip.contains(&Some(*a));
+    let mut mid = false;
+    let mut stack: Vec<T> = tree.node(at).args.iter().copied().filter(keep).collect();
+    while let Some(u) = stack.pop() {
+        let n = tree.node(u);
+        match (n.term == Term::Op(Op::Matmul), n.form.name()) {
+            (true, "f32") => {}
+            (true, "bf16") => mid = true,
+            (false, "f32") => stack.extend(n.args.iter().copied().filter(keep)),
+            _ => return None,
+        }
+    }
+    Some(mid)
+}

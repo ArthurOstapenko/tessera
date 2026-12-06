@@ -48,7 +48,7 @@ pub(crate) fn load_extra_packed<R: Run + ?Sized>(
                 let form = into.name();
                 return Err(Error::WeightSize { weight, form });
             }
-            r.held_mut().upload_held(weight, l.part, data)?;
+            r.held_mut().upload_held(weight, l.part, l.bytes(), data)?;
         }
         return Ok(());
     }
@@ -60,11 +60,11 @@ pub(crate) fn load_extra_packed<R: Run + ?Sized>(
             return Err(Error::WeightInto { weight, form, into });
         }
         if same {
-            if form.bytes(slot.len) != bytes.len() {
+            if !fits_slot(form, slot, bytes) || bytes.len() > l.bytes() {
                 let form = form.name();
                 return Err(Error::WeightSize { weight, form });
             }
-            r.held_mut().upload_held(weight, None, bytes)?;
+            r.held_mut().upload_held(weight, None, l.bytes(), bytes)?;
             continue;
         }
         let floats = form.unpack_all(bytes);
@@ -72,8 +72,13 @@ pub(crate) fn load_extra_packed<R: Run + ?Sized>(
             let form = form.name();
             return Err(Error::WeightSize { weight, form });
         }
-        let packed = slot.form.pack(&floats);
-        r.held_mut().upload_held(weight, None, &packed)?;
+        let (axes, dims) = slot.axes();
+        let packed = slot.form.pack_shape(&axes[..dims], &floats);
+        if packed.len() > l.bytes() {
+            let form = slot.form.name();
+            return Err(Error::WeightSize { weight, form });
+        }
+        r.held_mut().upload_held(weight, None, l.bytes(), &packed)?;
     }
     Ok(())
 }

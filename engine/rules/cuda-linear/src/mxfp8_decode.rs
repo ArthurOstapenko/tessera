@@ -5,13 +5,13 @@ use tessera_device::epilogue::{
     self, EPI_BIAS_ADD, EPI_GELU, EPI_GELU_TANH, EPI_ROW_SCALE_ADD, has_bias2, has_other,
 };
 use tessera_device::{Backend, cuda_rule, io_defs, needs};
-use tessera_graph::{Op, Order};
+use tessera_graph::Order;
 use tessera_linear::io::{epi_accepts, push_epi_reads, weight_x_accepts, x_accepts};
-use tessera_linear::{Epi, MmDims, match_cuda_site};
+use tessera_linear::{Epi, MmDims, epi_mid_bf16, match_cuda_site};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
 use tessera_lower::{
-    Arg, Draft, Kernel, Launch, Load, Ops, Shape, Source, Step, T, Term, Tree, load_key,
+    Arg, Draft, Kernel, Launch, Load, Ops, Shape, Source, Step, T, Tree, load_key,
 };
 
 pub(crate) const SRC: &str = include_str!("mxfp8_decode.cu");
@@ -286,22 +286,6 @@ fn pick_mm_site(tree: &Tree, mat: T) -> Option<DecSite> {
     (!has_blocking_knobs(tree, s.m)).then_some(())?;
     check_bounds(s.m, s.n, s.k)?;
     Some(DecSite(s))
-}
-
-fn epi_mid_bf16(tree: &Tree, at: T, skip: [Option<T>; 3]) -> Option<bool> {
-    let keep = |a: &T| !skip.contains(&Some(*a));
-    let mut mid = false;
-    let mut stack: Vec<T> = tree.node(at).args.iter().copied().filter(keep).collect();
-    while let Some(u) = stack.pop() {
-        let n = tree.node(u);
-        match (n.term == Term::Op(Op::Matmul), n.form.name()) {
-            (true, "f32") => {}
-            (true, "bf16") => mid = true,
-            (false, "f32") => stack.extend(n.args.iter().copied().filter(keep)),
-            _ => return None,
-        }
-    }
-    Some(mid)
 }
 
 fn draft_mm(

@@ -386,6 +386,7 @@ impl Held {
         &mut self,
         weight: u32,
         part: Option<u8>,
+        slot_bytes: usize,
         bytes: &[u8],
     ) -> Result<(), Error> {
         let Some(places) = self.weights.get(&(weight, part)) else {
@@ -394,7 +395,7 @@ impl Held {
         let targets: Vec<Place> = places
             .iter()
             .copied()
-            .filter(|p| p.bytes == bytes.len())
+            .filter(|p| p.bytes == slot_bytes && bytes.len() <= p.bytes)
             .collect();
         for p in targets {
             self.all[p.buffer].backing_mut().upload(p.offset, bytes)?;

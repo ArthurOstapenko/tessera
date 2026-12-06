@@ -124,12 +124,15 @@ impl Base {
     /// Records weight slots of `plan` absent from `self.plan`.
     pub fn record_extra_weights(&mut self, plan: &Plan) {
         for &l in &plan.weights {
-            let present = self.plan.weights.iter().any(|b| {
-                b.weight == l.weight && b.part == l.part && b.slot.bytes() == l.slot.bytes()
-            });
-            let dup = self.extra_weights.iter().any(|e| {
-                e.weight == l.weight && e.part == l.part && e.slot.bytes() == l.slot.bytes()
-            });
+            let present = self
+                .plan
+                .weights
+                .iter()
+                .any(|b| b.weight == l.weight && b.part == l.part && b.bytes() == l.bytes());
+            let dup = self
+                .extra_weights
+                .iter()
+                .any(|e| e.weight == l.weight && e.part == l.part && e.bytes() == l.bytes());
             if !present && !dup {
                 self.extra_weights.push(l);
             }
@@ -643,9 +646,11 @@ pub trait Run {
             // A file stored whole loads into other forms decoded.
             let whole = form.split(bytes).is_some();
             // Bytes a reader already cut fill the slot.
-            let cut = loaded
-                .first()
-                .is_some_and(|l| fits_slot(*form, l.slot, bytes));
+            let has_share = loaded.first().is_some_and(|l| l.share.is_some());
+            let cut = !has_share
+                || loaded
+                    .first()
+                    .is_some_and(|l| fits_slot(*form, l.slot, bytes));
             let shared = loaded
                 .first()
                 .filter(|_| !cut)
@@ -675,6 +680,9 @@ pub trait Run {
                 }
             };
             let slice_bytes = part.as_deref().unwrap_or(bytes);
+            let cut_axes = part
+                .as_ref()
+                .and_then(|_| loaded.first().map(|l| l.slot.axes()));
             for l in &loaded {
                 let slot = l.slot;
                 let same = slot.form.name() == form.name();
@@ -682,7 +690,11 @@ pub trait Run {
                     let (form, into) = (form.name(), slot.form.name());
                     return Err(Error::WeightInto { weight, form, into });
                 }
-                if !whole && !fits_slot(*form, slot, slice_bytes) {
+                let need_fit = cut_axes != Some(slot.axes());
+                if !whole
+                    && ((need_fit && !fits_slot(*form, slot, slice_bytes))
+                        || (same && slice_bytes.len() > l.bytes()))
+                {
                     let form = form.name();
                     return Err(Error::WeightSize { weight, form });
                 }
@@ -706,20 +718,20 @@ pub trait Run {
     /// Uploads one weight already in its form's bytes.
     fn load_packed(&mut self, weight: u32, bytes: &[u8]) -> Result<(), Error> {
         self.check_ready()?;
-        let slots: Vec<Slot> = (self.plan().weights.iter())
+        let loaded: Vec<Loaded> = (self.plan().weights.iter())
             .filter(|l| l.weight == weight)
-            .map(|l| l.slot)
+            .copied()
             .collect();
-        for slot in &slots {
-            if !fits_slot(slot.form, *slot, bytes) {
+        for l in &loaded {
+            if !fits_slot(l.slot.form, l.slot, bytes) || bytes.len() > l.bytes() {
                 return Err(Error::WeightSize {
                     weight,
-                    form: slot.form.name(),
+                    form: l.slot.form.name(),
                 });
             }
         }
-        for slot in slots {
-            self.upload_weight(weight, slot, bytes)?;
+        for l in loaded {
+            self.upload_weight(weight, l.slot, bytes)?;
         }
         Ok(())
     }
@@ -738,7 +750,8 @@ pub trait Run {
         if plain {
             return Ok(copy(src, &mut self.held_mut().view_mut(slot))?);
         }
-        let packed = slot.form.pack(&src.to_f32()?);
+        let (axes, dims) = slot.axes();
+        let packed = slot.form.pack_shape(&axes[..dims], &src.to_f32()?);
         self.held_mut().upload(slot, &packed)
     }
 
@@ -772,15 +785,31 @@ pub trait Run {
             return Err(Error::WeightParts { weight, form, why });
         }
         let cut = self.share(weight, data.clone())?;
-        let slots: Vec<Slot> = (self.plan().weights.iter())
+        let loaded: Vec<Loaded> = (self.plan().weights.iter())
             .filter(|l| l.weight == weight)
-            .map(|l| l.slot)
+            .copied()
             .collect();
-        for slot in slots {
-            if slot.len != cut.len() {
+        for l in loaded {
+            if l.slot.len != cut.len() {
                 return Err(Error::WeightLen(weight));
             }
-            self.write(slot, cut.clone())?;
+            let slot = l.slot;
+            let plain = slot.form.block() == 1
+                && cut.dtype() == slot.form.dtype()
+                && slot.form.bytes(1) == cut.dtype().bytes();
+            if plain {
+                self.write(slot, cut.clone())?;
+                continue;
+            }
+            let (axes, dims) = slot.axes();
+            let packed = slot.form.pack_shape(&axes[..dims], &cut.to_f32()?);
+            if packed.len() > l.bytes() {
+                return Err(Error::WeightSize {
+                    weight,
+                    form: slot.form.name(),
+                });
+            }
+            self.held_mut().upload(slot, &packed)?;
         }
         let extra: Vec<Loaded> = (self.base().extra_weights.iter())
             .filter(|l| l.weight == weight)
@@ -794,8 +823,16 @@ pub trait Run {
             if l.slot.len != data.len() {
                 return Err(Error::WeightLen(weight));
             }
-            let packed = l.slot.form.pack(&data.to_f32()?);
-            self.held_mut().upload_held(weight, None, &packed)?;
+            let (axes, dims) = l.slot.axes();
+            let packed = l.slot.form.pack_shape(&axes[..dims], &data.to_f32()?);
+            if packed.len() > l.bytes() {
+                return Err(Error::WeightSize {
+                    weight,
+                    form: l.slot.form.name(),
+                });
+            }
+            self.held_mut()
+                .upload_held(weight, None, l.bytes(), &packed)?;
         }
         Ok(())
     }

@@ -31,6 +31,20 @@ pub trait Form: Sync {
     /// `data` as the bytes of this form.
     fn pack(&self, data: &[f32]) -> Vec<u8>;
 
+    /// `data` with tensor `shape` as bytes of this form.
+    fn pack_shape(&self, _shape: &[usize], data: &[f32]) -> Vec<u8> {
+        self.pack(data)
+    }
+
+    /// Byte size upper bound for `shape`. Defaults to flat `bytes`.
+    fn bytes_shape(&self, shape: &[usize]) -> usize {
+        let elements = shape
+            .iter()
+            .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+            .unwrap_or(usize::MAX);
+        self.bytes(elements)
+    }
+
     /// Element `index` of `bytes`, with every bit. Integer forms only.
     fn word(&self, _bytes: &[u8], _index: usize) -> u32 {
         panic!("{} does not hold integers", self.name())

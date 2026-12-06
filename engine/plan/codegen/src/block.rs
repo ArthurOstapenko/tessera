@@ -7,6 +7,7 @@ use crate::ir::{Expr, Helper};
 use crate::prelude::{Bits, Buf, F32x4, U8, device, helper, kernel};
 use tessera_graph::{E2M1, E4M3, E8M0, F16};
 use tessera_mem::block::{Block, Crumb, Encode, F32Scale, I8, Nibble, Scale};
+use tessera_mem::ec_mxfp8::EcMxfp8;
 use tessera_mem::form::{MlaInt4, MlaInt4NoPe};
 use tessera_mem::screen::{Int4Bf16, Screen};
 
@@ -320,6 +321,92 @@ impl Load for Int4Bf16 {
     }
 }
 
+/// Element `i` of an `ec_mxfp8` buffer, for generic reads.
+#[helper("form_ec_mxfp8")]
+fn ec_mxfp8_elem(p: Buf<U8>, i: u64) -> f32 {
+    let cols = p.word(8) as u64;
+    let tile_k = p.word(12) as u64;
+    let fixed_off = p.word(16) as u64 | ((p.word(20) as u64) << 32);
+    let exp_off = p.word(24) as u64 | ((p.word(28) as u64) << 32);
+    let row = i / cols;
+    let col = i % cols;
+    let chunks = cols / 512;
+    let ch = col / 512;
+    let in_ch = col % 512;
+    let step = in_ch / 256;
+    let in_step = in_ch % 256;
+    let lane = (in_step / 8) as u32;
+    let idx = (in_step % 8) as u32;
+
+    let cf = p + fixed_off + (row * chunks + ch) * 272;
+    let eb = cf[step * 8 + (lane >> 2) as u64] as u32;
+    let sc = f32::from_bits(if eb == 0 {
+        0x0040_0000
+    } else if eb == 255 {
+        0x7FC0_0000
+    } else {
+        eb << 23
+    });
+    let nibs = cf.word((16 + step * 128 + (lane as u64) * 4) as u32);
+    let n4 = (nibs >> (idx * 4)) & 15;
+
+    let n_tiles = (cols + tile_k - 1) / tile_k;
+    let ti = col / tile_k;
+    let in_tile = col % tile_k;
+    let tidx = row * n_tiles + ti;
+    let e_start = ((p + 320 + tidx * 4).word(0) as u64) * 16;
+    let tile = p + exp_off + e_start;
+    let mut exp = 0u32;
+    if tile[0] as u32 == 255 {
+        let local_step = in_tile / 256;
+        let word = tile.word((32 + local_step * 128 + (lane as u64) * 4) as u32);
+        exp = (word >> (idx * 4)) & 15;
+    } else {
+        let mut off = 32u32;
+        for l in 0..lane {
+            off += tile[l as u64] as u32;
+        }
+        let target = ((in_tile / 256) as u32) * 8 + idx + 1;
+        let mut bit_pos = 0u32;
+        for _s in 0..target {
+            let byte_at = off + (bit_pos >> 3);
+            let shift = bit_pos & 7;
+            let lo = tile[byte_at as u64] as u32;
+            let hi = tile[(byte_at + 1) as u64] as u32;
+            let peek = ((lo | (hi << 8)) >> shift) & 255;
+            let ent = p[64 + peek as u64] as u32;
+            exp = ent >> 4;
+            bit_pos += ent & 15;
+        }
+    }
+    let q = ((n4 & 8) << 4) | (exp << 3) | (n4 & 7);
+    sc * q.e4m3(0)
+}
+
+/// Elements `i..i+4` of an `ec_mxfp8` buffer.
+#[helper("form_ec_mxfp8_x4")]
+fn ec_mxfp8_four(p: Buf<U8>, i: u64) -> F32x4 {
+    F32x4::new(
+        ec_mxfp8_elem(p, i),
+        ec_mxfp8_elem(p, i + 1),
+        ec_mxfp8_elem(p, i + 2),
+        ec_mxfp8_elem(p, i + 3),
+    )
+}
+
+impl Load for EcMxfp8 {
+    fn ty(&self) -> &'static str {
+        "u8"
+    }
+    fn load(&self, name: &str, index: &str) -> String {
+        format!("form_ec_mxfp8({name}, {index})")
+    }
+    fn header(&self) -> Vec<Helper> {
+        vec![ec_mxfp8_elem_ir(), ec_mxfp8_four_ir()]
+    }
+}
+
+form!(EcMxfp8);
 form!(Int4Bf16);
 form!(Screen);
 
