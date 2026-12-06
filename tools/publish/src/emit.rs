@@ -110,6 +110,7 @@ pub(crate) fn emit(
     write_included(out, &included, keep)?;
     if out.kind == Kind::Lint {
         lint::write(meta, &dir, &mod_items(&mods, lint::LIBS)?, keep)?;
+        lint::write_sources(meta, out, &dir, keep)?;
     } else if !mods.is_empty() {
         write_root(out, &mods, &dir.join("src/lib.rs"), keep)?;
     }

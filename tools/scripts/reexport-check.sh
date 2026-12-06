@@ -3,6 +3,7 @@
 # `tessera-publish --lint` makes each crate a private module, so CI
 # then flags the name as `unused_imports`.
 # Checks `pub use` lines the diff changes, and those of names it removes.
+# A name in a file that the diff does not change only gives a warning.
 # No arguments: the staged diff. Else a range, as for `git diff`.
 # A use names the module, the crate or an alias of either, or reaches
 # it through `super`, `self` or a glob. A glob `pub use` is a use.
@@ -287,6 +288,7 @@ cut -f 2 "$work/table" | sort -u >"$work/names"
     paths -e 'pub use .*[*]'
 } | grep -v -E '(^|/)benches/' | sort -u >"$work/files"
 dump "$work/files" | scan uses "$work/table" | sort -u >"$work/used"
+git diff --name-only "$range" >"$work/changed"
 fail=0
 cut -f 1,2 "$work/table" | sort -u | comm -23 - "$work/used" >"$work/unused"
 while IFS="$(printf '\t')" read -r f n; do
@@ -294,8 +296,12 @@ while IFS="$(printf '\t')" read -r f n; do
         echo "$name: $f: \`$n\` is a trait, method calls do not name it, not checked"
         continue
     fi
-    echo "$name: $f: no workspace file uses \`pub use\` name \`$n\`"
-    fail=1
+    if grep -qxF "$f" "$work/changed"; then
+        echo "$name: $f: no workspace file uses \`pub use\` name \`$n\`"
+        fail=1
+    else
+        echo "$name: $f: no workspace file uses \`pub use\` name \`$n\` (advisory: file not in this change)"
+    fi
 done <"$work/unused"
 if [ "$fail" = 0 ]; then
     echo "$name: $(wc -l <"$work/table" | tr -d ' ') re-exported names checked"
@@ -303,5 +309,5 @@ if [ "$fail" = 0 ]; then
 fi
 echo "$name: remove these re-exports, or check with the merged lint as CI does:"
 echo "  cargo run -q -p tessera-publish -- --lint"
-echo "  cargo check --manifest-path target/publish-lint/Cargo.toml --workspace --tests"
+echo "  tools/scripts/merged-lint.sh"
 exit 1

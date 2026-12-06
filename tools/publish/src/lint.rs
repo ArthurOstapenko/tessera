@@ -81,6 +81,33 @@ pub(crate) fn append_root(text: &mut String) {
     text.push('\n');
 }
 
+/// Maps member directories to package directories in `sources.tsv`.
+pub(crate) fn write_sources(
+    meta: &Meta,
+    out: &Out,
+    dir: &Path,
+    keep: &mut BTreeSet<PathBuf>,
+) -> Result<()> {
+    let mut rows = BTreeSet::new();
+    for m in &out.members {
+        let from = meta.packages[m.pkg]
+            .dir()
+            .strip_prefix(&meta.workspace_root)?;
+        let from = match from.as_os_str().is_empty() {
+            true => String::new(),
+            false => format!("{}/", from.display()),
+        };
+        let isolated = Path::new("src").join(LIBS).join(&m.module);
+        for to in [&m.to, &isolated] {
+            rows.insert(format!("{}/\t{from}\n", to.display()));
+        }
+    }
+    let path = dir.join("sources.tsv");
+    sync_file(&path, rows.into_iter().collect::<String>().as_bytes())?;
+    keep.insert(path);
+    Ok(())
+}
+
 /// Writes `src/main.rs` with the member modules, and `build.rs`.
 pub(crate) fn write(
     meta: &Meta,
@@ -89,7 +116,9 @@ pub(crate) fn write(
     keep: &mut BTreeSet<PathBuf>,
 ) -> Result<()> {
     let libs = format_ident!("{LIBS}");
+    // Overrides `-D warnings`. tools/scripts/merged-lint.sh decides.
     let main = quote! {
+        #![warn(warnings)]
         mod #libs {
             #(#items)*
         }

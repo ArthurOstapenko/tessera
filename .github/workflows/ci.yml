@@ -286,6 +286,9 @@ jobs:
       CARGO_BUILD_JOBS: 4
     steps:
       - uses: actions/checkout@v4
+        with:
+          # merged-lint.sh diffs a pull request against its base.
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
       # rustc needs a C toolchain to link build scripts.
       - if: runner.environment == 'self-hosted'
         run: command -v cc >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends build-essential; }
@@ -313,10 +316,10 @@ jobs:
           cargo run -q -p tessera-publish
           cargo clippy --manifest-path target/publish/Cargo.toml --workspace --features cuda
           cargo run -q -p tessera-publish -- --lint
-          cargo check --manifest-path target/publish-lint/Cargo.toml --workspace --tests --features cuda
+          tools/scripts/merged-lint.sh cuda
           cargo clippy --workspace --all-targets --features rocm
           cargo clippy --manifest-path target/publish/Cargo.toml --workspace --features rocm
-          cargo check --manifest-path target/publish-lint/Cargo.toml --workspace --tests --features rocm
+          tools/scripts/merged-lint.sh rocm
       - if: matrix.features != 'all'
         env:
           MATRIX_FEAT: ${{ matrix.features }}
@@ -337,9 +340,11 @@ jobs:
           (matrix.features == 'rocm' && !contains(fromJSON(needs.changes.outputs.features_legs || '[]'), 'cuda'))
         env:
           LINT_FEAT: ${{ matrix.features == 'cuda' && contains(fromJSON(needs.changes.outputs.features_legs || '[]'), 'rocm') && 'cuda,rocm' || matrix.features }}
+          # The pull request merge commit: its first parent is the base.
+          MERGED_LINT_DIFF: HEAD^1 HEAD
         run: |
           cargo run -q -p tessera-publish -- --lint
-          cargo check --manifest-path target/publish-lint/Cargo.toml --workspace --tests --features "$LINT_FEAT"
+          tools/scripts/merged-lint.sh "$LINT_FEAT"
       - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: ./.github/actions/rust-cache
         with:
