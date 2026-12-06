@@ -327,10 +327,6 @@ macro_rules! draft_methods {
             pub fn slots(&self) -> usize {
                 self.core.slots
             }
-
-            pub fn device(&self) -> String {
-                self.core.runner.device()
-            }
         }
     };
 }
@@ -396,6 +392,11 @@ pub(crate) struct TapJob<'a> {
 }
 
 impl Drafter {
+    /// Returns the name of the backend device running this drafter.
+    pub fn device(&self) -> String {
+        self.core.runner.device()
+    }
+
     /// Splits one transport into `N` alternating handles.
     pub fn share_transports<const N: usize>(
         transport: Box<dyn Transport>,
