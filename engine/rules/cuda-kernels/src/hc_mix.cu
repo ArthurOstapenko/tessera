@@ -753,6 +753,8 @@ HC_UP_DEF(cuda_hc_up_mix_bf16, true)
 #define HCM_DEC_GROUPS HCM_GROUPS
 #endif
 #define HC_UP_DEC_BOUNDS __launch_bounds__(HCM_THREADS, HCM_DEC_GROUPS)
+#elif defined(HCM_DEC_WAVES)
+#define HC_UP_DEC_BOUNDS __launch_bounds__(HCM_THREADS) __attribute__((amdgpu_waves_per_eu(HCM_DEC_WAVES, 16)))
 #else
 #define HC_UP_DEC_BOUNDS __launch_bounds__(HCM_THREADS)
 #endif

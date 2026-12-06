@@ -48,6 +48,7 @@ tessera_knobs::knob_table! {
     max_groups = 192, chip "gfx1100";
     max_groups = 120, chip "gfx1101";
     max_groups = 128, chip "gfx1201";
+    waves_per_eu, knob 1..=16, unset;
 }
 
 const GEMV: &str = include_str!("gemv.cu");
@@ -342,7 +343,11 @@ fn gemv_needs(k: &FastGemv) -> Needs {
 fn gemv_source(k: &FastGemv) -> Source {
     let entry = k.spec().entry;
     if k.rocm {
-        return Source::rocm(rocm_gemv_source(), entry);
+        let text = tessera_device::cuda_prefixed(
+            rocm_gemv_source(),
+            k.min_blocks.map(|v| ("ROCM_GEMV_WAVES", v as usize)),
+        );
+        return Source::rocm(text, entry);
     }
     let mut defs = Vec::new();
     if k.custom_warps {
@@ -588,7 +593,12 @@ fn check_gemv(
             GemvKind::Bf16Narrow4 | GemvKind::Bf16R2 | GemvKind::F32 => 128,
             _ => 64,
         };
-        (threads / 32, false, None)
+        let waves = if bf16 {
+            u(RocmBf16Tune::at(&tree.knobs, target).waves_per_eu())
+        } else {
+            None
+        };
+        (threads / 32, false, waves)
     } else if kind == GemvKind::Mxfp8 {
         let t = Mxfp8Tune::at(&tree.knobs, target);
         let w = if t.narrow_max_n() > 0 && n <= t.narrow_max_n() {

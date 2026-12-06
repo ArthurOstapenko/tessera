@@ -26,6 +26,7 @@ tessera_knobs::knob_table! {
     kernel "rocm_picked_trellis";
     split_goal = 400, knob 1..=4096;
     split_max_groups = 256, knob 1..=4096;
+    group_min_rows = 16, knob 1..=256;
     waves_per_eu, knob 1..=16, unset;
     prep_waves_per_eu, knob 1..=16, unset;
     reduce_waves_per_eu, knob 1..=16, unset;
@@ -661,7 +662,7 @@ fn propose_rocm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
     let ks = pick_ks(&tree.knobs, target, &site);
     let len = ks * site.rows * site.n;
-    if site.count <= MAX_GROUP_EXPERTS && site.rows >= 16 {
+    if site.count <= MAX_GROUP_EXPERTS && site.rows >= tune.group_min_rows() {
         let kernel = RocmPickedGrouped {
             site,
             bits,

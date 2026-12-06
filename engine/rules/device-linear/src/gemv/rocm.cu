@@ -149,7 +149,14 @@ TESSERA_FN void gemv_coop_run(const float* __restrict__ x, const W* __restrict__
 
 }  // namespace
 
-extern "C" __global__ __launch_bounds__(64) void rocm_gemv_bf16(
+#ifdef ROCM_GEMV_WAVES
+#define ROCM_GEMV_BOUNDS(TH) \
+    __launch_bounds__((TH)) __attribute__((amdgpu_waves_per_eu(ROCM_GEMV_WAVES, 16)))
+#else
+#define ROCM_GEMV_BOUNDS(TH) __launch_bounds__((TH))
+#endif
+
+extern "C" __global__ ROCM_GEMV_BOUNDS(64) void rocm_gemv_bf16(
     const float* x, const u16* w, const float* other, float* y, u32 n, u32 k, u32 mode, float a,
     float b) {
     constexpr u32 RN = 4u, WG_ROWS = 2u * RN;
@@ -183,7 +190,7 @@ extern "C" __global__ __launch_bounds__(64) void rocm_gemv_bf16(
 }
 
 #define ROCM_COOP_DEF(NAME, WT, G, NW, U)                                                       \
-    extern "C" __global__ __launch_bounds__((G) * (NW) * 32) void NAME(                         \
+    extern "C" __global__ ROCM_GEMV_BOUNDS((G) * (NW) * 32) void NAME(                          \
         const float* x, const WT* w, const float* other, float* y, u32 n, u32 k, u32 mode,      \
         float a, float b) {                                                                     \
         gemv_coop_run<G, NW, U>(x, w, other, y, n, k, mode, a, b);                              \

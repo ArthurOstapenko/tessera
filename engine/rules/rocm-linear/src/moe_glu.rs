@@ -19,6 +19,7 @@ tessera_device::device_module!(pub(crate) rocm_glu_source = Rocm("rocm_glu.kerne
 
 tessera_knobs::knob_table! {
     kernel "rocm_picked_glu";
+    group_min_rows = 16, knob 1..=256;
     waves_per_eu, knob 1..=16, unset;
     reduce_waves_per_eu, knob 1..=16, unset;
 }
@@ -341,7 +342,7 @@ pub(crate) fn propose_glu(
             Draft::new(glu(bm, 1), reads, len),
         ]);
     }
-    let grouped = gate.count <= MAX_GROUP_EXPERTS && gate.rows >= 16;
+    let grouped = gate.count <= MAX_GROUP_EXPERTS && gate.rows >= tune.group_min_rows();
     let bm = if grouped { GROUPED_BM } else { 0 };
     let ks = pick_ks(&tree.knobs, target, gate);
     let ids = if grouped {

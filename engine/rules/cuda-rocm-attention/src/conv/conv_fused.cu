@@ -6,7 +6,9 @@ using namespace tessera;
 
 #if defined(TESSERA_CUDA) || defined(TESSERA_HIP)
 
-#if defined(TESSERA_HIP)
+#if defined(TESSERA_HIP) && defined(CF_WAVES)
+#define CF_BOUNDS __launch_bounds__(32) __attribute__((amdgpu_waves_per_eu(CF_WAVES, 16)))
+#elif defined(TESSERA_HIP)
 #define CF_BOUNDS __launch_bounds__(32)
 #else
 #define CF_BOUNDS __launch_bounds__(32, 8)

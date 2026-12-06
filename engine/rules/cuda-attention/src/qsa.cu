@@ -320,7 +320,9 @@ static __device__ __forceinline__ void qsa_pool_and_finish(
     }
 }
 
-#ifdef QSA_KEY_MIN_BLOCKS
+#if defined(TESSERA_HIP) && defined(QSA_KEY_MIN_BLOCKS)
+#define QSA_KEY_BOUNDS __launch_bounds__(QSA_KEY_THREADS) __attribute__((amdgpu_waves_per_eu(QSA_KEY_MIN_BLOCKS, 16)))
+#elif defined(QSA_KEY_MIN_BLOCKS)
 #define QSA_KEY_BOUNDS __launch_bounds__(QSA_KEY_THREADS, QSA_KEY_MIN_BLOCKS)
 #else
 #define QSA_KEY_BOUNDS __launch_bounds__(QSA_KEY_THREADS)
@@ -979,18 +981,18 @@ static __device__ __forceinline__ void qsa_topk_expand_body(
         }                                                                                          \
     }
 
-#ifdef QSA_BATCH_MIN_BLOCKS
+#if defined(TESSERA_HIP) && defined(QSA_BATCH_MIN_BLOCKS)
+#define QSA_BATCH_BOUNDS __launch_bounds__(QSA_BATCH_THREADS) __attribute__((amdgpu_waves_per_eu(QSA_BATCH_MIN_BLOCKS, 16)))
+#elif defined(QSA_BATCH_MIN_BLOCKS)
 #define QSA_BATCH_BOUNDS __launch_bounds__(QSA_BATCH_THREADS, QSA_BATCH_MIN_BLOCKS)
 #else
 #define QSA_BATCH_BOUNDS __launch_bounds__(QSA_BATCH_THREADS)
 #endif
 QSA_BATCH_KERNEL(tessera_qsa_batch_v2, QSA_BATCH_BOUNDS, qsa_batch_smem, qsa_score_body)
-
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 QSA_BATCH_KERNEL(
     tessera_qsa_batch_tc_v2, __launch_bounds__(QSA_BATCH_THREADS, QSA_TC_MIN_BLOCKS),
     qsa_batch_tc_smem, qsa_score_tc_body)
 #endif
 #undef QSA_BATCH_KERNEL
-
 #endif

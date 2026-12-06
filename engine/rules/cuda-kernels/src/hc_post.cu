@@ -8,7 +8,9 @@
 #ifndef HCP_MIN_BLOCKS
 #define HCP_MIN_BLOCKS 0
 #endif
-#if defined(TESSERA_HIP)
+#if defined(TESSERA_HIP) && defined(HCP_WAVES)
+#define HCP_BOUNDS __launch_bounds__(HCP_THREADS) __attribute__((amdgpu_waves_per_eu(HCP_WAVES, 16)))
+#elif defined(TESSERA_HIP)
 #define HCP_BOUNDS __launch_bounds__(HCP_THREADS)
 #elif HCP_MIN_BLOCKS > 0
 #define HCP_BOUNDS __launch_bounds__(HCP_THREADS, HCP_MIN_BLOCKS)
@@ -22,7 +24,9 @@
 #ifndef HCP_NORM_MIN_BLOCKS
 #define HCP_NORM_MIN_BLOCKS 0
 #endif
-#if defined(TESSERA_HIP)
+#if defined(TESSERA_HIP) && defined(HCP_NORM_WAVES)
+#define HCP_NORM_BOUNDS __launch_bounds__(HCP_NORM_THREADS) __attribute__((amdgpu_waves_per_eu(HCP_NORM_WAVES, 16)))
+#elif defined(TESSERA_HIP)
 #define HCP_NORM_BOUNDS __launch_bounds__(HCP_NORM_THREADS)
 #elif HCP_NORM_MIN_BLOCKS > 0
 #define HCP_NORM_BOUNDS __launch_bounds__(HCP_NORM_THREADS, HCP_NORM_MIN_BLOCKS)
@@ -32,7 +36,9 @@
 #ifndef HCP_NORM_INJ_MIN_BLOCKS
 #define HCP_NORM_INJ_MIN_BLOCKS 3
 #endif
-#if defined(TESSERA_HIP)
+#if defined(TESSERA_HIP) && defined(HCP_NORM_INJ_WAVES)
+#define HCP_NORM_INJ_BOUNDS __launch_bounds__(HCP_NORM_THREADS) __attribute__((amdgpu_waves_per_eu(HCP_NORM_INJ_WAVES, 16)))
+#elif defined(TESSERA_HIP)
 #define HCP_NORM_INJ_BOUNDS __launch_bounds__(HCP_NORM_THREADS)
 #else
 #define HCP_NORM_INJ_BOUNDS __launch_bounds__(HCP_NORM_THREADS, HCP_NORM_INJ_MIN_BLOCKS)
@@ -60,17 +66,25 @@ TESSERA_FN float4 hc_ld4(const void* p, u64 o, bool bf16) {
     return *reinterpret_cast<const float4*>(static_cast<const float*>(p) + o);
 }
 
+#if defined(TESSERA_HIP)
+#define hc_ldcs(p) (*(p))
+#define hc_stcs(p, v) (*(p) = (v))
+#else
+#define hc_ldcs(p) __ldcs(p)
+#define hc_stcs(p, v) __stcs((p), (v))
+#endif
+
 template <bool CS = false>
 TESSERA_FN void hc_ld8(const void* p, u64 o, bool bf16, float4& a, float4& b) {
     if (bf16) {
         const uint4* q = reinterpret_cast<const uint4*>(static_cast<const u16*>(p) + o);
-        uint4 u = CS ? __ldcs(q) : *q;
+        uint4 u = CS ? hc_ldcs(q) : *q;
         a = hc_unpack4(u.x, u.y);
         b = hc_unpack4(u.z, u.w);
     } else {
         const float4* f = reinterpret_cast<const float4*>(static_cast<const float*>(p) + o);
-        a = CS ? __ldcs(&f[0]) : f[0];
-        b = CS ? __ldcs(&f[1]) : f[1];
+        a = CS ? hc_ldcs(&f[0]) : f[0];
+        b = CS ? hc_ldcs(&f[1]) : f[1];
     }
 }
 
@@ -108,15 +122,15 @@ TESSERA_FN void hc_st8_round(void* p, u64 o, bool bf16, float4& a, float4& b) {
             prim::to_bf16x2(a.x, a.y), prim::to_bf16x2(a.z, a.w),
             prim::to_bf16x2(b.x, b.y), prim::to_bf16x2(b.z, b.w));
         uint4* q = reinterpret_cast<uint4*>(static_cast<u16*>(p) + o);
-        if constexpr (CS) __stcs(q, u);
+        if constexpr (CS) hc_stcs(q, u);
         else *q = u;
         a = hc_unpack4(u.x, u.y);
         b = hc_unpack4(u.z, u.w);
     } else {
         float4* f = reinterpret_cast<float4*>(static_cast<float*>(p) + o);
         if constexpr (CS) {
-            __stcs(&f[0], a);
-            __stcs(&f[1], b);
+            hc_stcs(&f[0], a);
+            hc_stcs(&f[1], b);
         } else {
             f[0] = a;
             f[1] = b;

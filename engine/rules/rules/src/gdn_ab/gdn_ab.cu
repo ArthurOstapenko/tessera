@@ -16,7 +16,11 @@ using namespace tessera;
 #define GAB_BLK 4
 #endif
 #if defined(TESSERA_HIP)
+#if defined(GAB_WAVES)
+#define GAB_BOUNDS __launch_bounds__(GAB_THREADS) __attribute__((amdgpu_waves_per_eu(GAB_WAVES, 16)))
+#else
 #define GAB_BOUNDS __launch_bounds__(GAB_THREADS)
+#endif
 #define gab_ldg(p) (*(p))
 #define gab_fshr(a, b, sh) ((sh) == 0u ? (a) : (((a) >> (sh)) | ((b) << (32u - (sh)))))
 #else

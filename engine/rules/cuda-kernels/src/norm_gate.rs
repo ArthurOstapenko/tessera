@@ -1,7 +1,7 @@
 //! Fused CUDA/ROCm RMSNorm with output activation gate.
 
 use crate::kit::{flag_bf16, flag_bytes, form_bf16, kernel_file, target};
-use tessera_device::{Backend, needs, rocm_rule};
+use tessera_device::{Backend, cuda_prefixed, needs, rocm_rule};
 use tessera_graph::{Act, Op, Order, Stage, View};
 use tessera_lower::form::{Load as Stored, plain, writable};
 use tessera_lower::{
@@ -12,6 +12,12 @@ use tessera_lower::{
 tessera_device::device_module!(
     rocm_text = Rocm("norm_gate.kernel", include_str!("norm_gate.cu"), &[])
 );
+
+tessera_lower::knob_table! {
+    kernel "norm_gate_rocm" as RocmTune;
+    small_row_limit = SMALL_ROW_LIMIT, knob 0..=4096;
+    waves_per_eu, knob 1..=16, unset;
+}
 
 const WARP_LANES: usize = 32;
 pub(crate) const SMALL_ROW_LIMIT: usize = 256;
@@ -66,6 +72,7 @@ fn kernel_name(rocm: bool, flags: u8) -> &'static str {
         self.flags,
         self.tune,
         self.rocm,
+        self.rocm_waves,
     )),
     row_slice = (rows, 1, 1, 5, 0, 0), stream_io = (if self.width == 128 { 5 } else { 4 }, 0),
 )]
@@ -77,8 +84,9 @@ struct NormGateCuda {
     silu: bool,
     /// Bitmask: bit0=x, bit1=w, bit2=z, bit3=out BF16 flags.
     flags: u8,
-    tune: base::Tune,
+    tune: Option<base::Tune>,
     rocm: bool,
+    rocm_waves: Option<usize>,
 }
 
 fn ng_needs(k: &NormGateCuda) -> Needs {
@@ -103,10 +111,12 @@ fn ng_emits(k: &NormGateCuda, form: &dyn Stored) -> bool {
 
 fn ng_source(k: &NormGateCuda) -> Source {
     let entry = pick_entry(k.warps, k.flags);
-    if k.rocm {
-        Source::rocm(rocm_text(), entry)
-    } else {
-        PORT.source(k.tune, entry)
+    match k.tune {
+        Some(t) => PORT.source(t, entry),
+        None => Source::rocm(
+            cuda_prefixed(rocm_text(), k.rocm_waves.map(|v| ("NG_WAVES", v))),
+            entry,
+        ),
     }
 }
 
@@ -201,7 +211,7 @@ struct NgSite {
     flags: u8,
 }
 
-fn match_site(tree: &Tree, at: T) -> Option<NgSite> {
+fn match_site(tree: &Tree, at: T, rocm: bool) -> Option<NgSite> {
     let node = tree.node(at);
     if node.term != Term::Stage(Stage::Mul) {
         return None;
@@ -263,8 +273,14 @@ fn match_site(tree: &Tree, at: T) -> Option<NgSite> {
             continue;
         }
         let rows = len / width;
-        let Some(warps) = check_bounds(rows, width) else {
+        let Some(base_warps) = check_bounds(rows, width) else {
             continue;
+        };
+        let warps = if rocm {
+            let limit = RocmTune::at(&tree.knobs, target(tree, rows)).small_row_limit();
+            if rows <= limit { 1 } else { 4 }
+        } else {
+            base_warps
         };
         let flags = u8::from(x_bf16)
             | (u8::from(w_bf16) << 1)
@@ -291,7 +307,13 @@ fn propose_with(
     port: &'static base::Port,
     rocm: bool,
 ) -> Option<Result<Vec<Draft>, String>> {
-    let site = match_site(tree, at)?;
+    let site = match_site(tree, at, rocm)?;
+    let tgt = target(tree, site.rows);
+    let (tune, rocm_waves) = if rocm {
+        (None, RocmTune::at(&tree.knobs, tgt).waves_per_eu())
+    } else {
+        (Some(port.tune(&tree.knobs, &tgt)), None)
+    };
     let kernel = NormGateCuda {
         rows: site.rows,
         width: site.width,
@@ -299,8 +321,9 @@ fn propose_with(
         eps: site.eps,
         silu: site.silu,
         flags: site.flags,
-        tune: port.tune(&tree.knobs, &target(tree, site.rows)),
+        tune,
         rocm,
+        rocm_waves,
     };
     Some(Ok(vec![Draft::new(
         kernel,

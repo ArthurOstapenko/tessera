@@ -9,11 +9,17 @@ using namespace tessera;
 #if defined(TESSERA_HIP)
 #define NG_W1_THREADS 32
 #define NG_W4_THREADS 128
+#if defined(NG_WAVES)
+#define NG_BOUNDS(TH, MG) __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(NG_WAVES, 16)))
+#else
 #define NG_BOUNDS(TH, MG) __launch_bounds__(TH)
+#endif
 #define ng_ldg(p) (*(p))
+#define ng_ldcs(p) (*(p))
 #else
 #define NG_BOUNDS(TH, MG) __launch_bounds__(TH, MG)
 #define ng_ldg(p) __ldg(p)
+#define ng_ldcs(p) __ldcs(p)
 #endif
 
 namespace {
@@ -65,9 +71,9 @@ TESSERA_FN float4 ng_unpack_bf16x4(uint2 packed) {
 
 TESSERA_FN float4 ng_load4(const void* p, u64 off, bool bf16, bool cs = false) {
     if (bf16) {
-        return ng_unpack_bf16x4(cs ? __ldcs(reinterpret_cast<const uint2*>(static_cast<const u16*>(p) + off)) : *reinterpret_cast<const uint2*>(static_cast<const u16*>(p) + off));
+        return ng_unpack_bf16x4(cs ? ng_ldcs(reinterpret_cast<const uint2*>(static_cast<const u16*>(p) + off)) : *reinterpret_cast<const uint2*>(static_cast<const u16*>(p) + off));
     }
-    return cs ? __ldcs(reinterpret_cast<const float4*>(static_cast<const float*>(p) + off)) : *reinterpret_cast<const float4*>(static_cast<const float*>(p) + off);
+    return cs ? ng_ldcs(reinterpret_cast<const float4*>(static_cast<const float*>(p) + off)) : *reinterpret_cast<const float4*>(static_cast<const float*>(p) + off);
 }
 
 TESSERA_FN float4 ng_load_w4(const void* w, u32 col, bool bf16) {

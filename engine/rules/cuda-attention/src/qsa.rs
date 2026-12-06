@@ -27,6 +27,13 @@ tessera_knobs::knob_table! {
     tc_min_blocks, knob 1..=5, unset;
 }
 
+tessera_lower::knob_table! {
+    kernel "rocm_fast_qsa" as RocmTune;
+    score_batch = SCORE_BATCH, knob 1..=1024;
+    keys_waves_per_eu, knob 1..=16, unset;
+    waves_per_eu, knob 1..=16, unset;
+}
+
 const QSA_LOCAL: &[(&str, &str)] = &[
     ("mla_common.cuh", COMMON),
     ("qsa_compat.cuh", include_str!("qsa_compat.cuh")),
@@ -669,20 +676,28 @@ fn check_qsa_mode(
         )));
     }
     let picks = budget.checked_add(compress)?.checked_sub(1)?;
-    let tune = Tune::at(&tree.knobs, super::tune::plan_target(tree, span.rows));
-    let batch = span.rows.clamp(1, tune.score_batch());
-    let keys_min_blocks = if rocm {
-        None
+    let target = super::tune::plan_target(tree, span.rows);
+    let (score_batch, keys_min_blocks, min_blocks) = if rocm {
+        let rt = RocmTune::at(&tree.knobs, target);
+        (
+            rt.score_batch(),
+            rt.keys_waves_per_eu().map(|v| v as u32),
+            rt.waves_per_eu(),
+        )
     } else {
-        tune.keys_min_blocks().map(|v| v as u32)
+        let tune = Tune::at(&tree.knobs, target);
+        let mb = if tc_bf16 {
+            tune.tc_min_blocks()
+        } else {
+            tune.min_blocks()
+        };
+        (
+            tune.score_batch(),
+            tune.keys_min_blocks().map(|v| v as u32),
+            mb,
+        )
     };
-    let min_blocks = if rocm {
-        None
-    } else if tc_bf16 {
-        tune.tc_min_blocks()
-    } else {
-        tune.min_blocks()
-    };
+    let batch = span.rows.clamp(1, score_batch);
     if ![
         seqs,
         span.rows,

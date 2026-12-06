@@ -9,12 +9,12 @@ use tessera_lower::{
 };
 
 use super::{
-    MAX_INJ, NORM_INJ_SMEM, NORM_THREADS, PORT, base, flag_bf16, flag_bytes, flag_form, form_bf16,
-    hc_source, match_hc_post_norm,
+    MAX_INJ, NORM_INJ_SMEM, NORM_THREADS, PORT, RocmTune, base, flag_bf16, flag_bytes, flag_form,
+    form_bf16, hc_source, match_hc_post_norm,
 };
 
 /// Minimum rows where 1 block/row beats parallel small-M kernels.
-const INJECT_MIN_ROWS: usize = 33;
+pub(super) const INJECT_MIN_ROWS: usize = 33;
 
 fn inject_entry(gated: bool, flags: u8, n_inj: usize) -> &'static str {
     match (gated, flags, n_inj <= 4) {
@@ -38,12 +38,12 @@ fn inject_entry(gated: bool, flags: u8, n_inj: usize) -> &'static str {
     emits = pni_emits,
     emits_at = pni_emits_at,
     needs = needs(if self.rocm { Backend::Rocm } else { Backend::Cuda }, NORM_INJ_SMEM, NORM_THREADS),
-    source = hc_source(self.rocm, self.tune, inject_entry(self.gated, self.flags, self.n_inj)),
+    source = hc_source(self.tune, "HCP_NORM_INJ_WAVES", self.rocm_waves, inject_entry(self.gated, self.flags, self.n_inj)),
     launches = pni_launches,
     load = pni_load,
     load_key = load_key((
         self.rows, self.hc, self.hidden, self.n_inj, self.flags, self.inj_flags,
-        self.gated, self.s1.to_bits(), self.s2.to_bits(), self.tune, self.rocm,
+        self.gated, self.s1.to_bits(), self.s2.to_bits(), (self.tune, self.rocm, self.rocm_waves),
     )),
     row_slice = (rows, 1, 33, 0b110_0111, 0, 0),
     stream_io = (
@@ -62,8 +62,9 @@ struct HcPostNormInject {
     flags: u8,
     inj_flags: u8,
     gated: bool,
-    tune: base::Tune,
+    tune: Option<base::Tune>,
     rocm: bool,
+    rocm_waves: Option<usize>,
 }
 
 fn pni_accepts(k: &HcPostNormInject, i: usize, f: &dyn Stored) -> bool {
@@ -188,7 +189,13 @@ fn check_pni_with(tree: &Tree, at: T, rocm: bool) -> Option<Result<Vec<Draft>, S
         return None;
     }
     let m = match_hc_post_norm(tree, hn_id)?;
-    if m.pm.rows < INJECT_MIN_ROWS
+    let target = plan_target(tree, m.pm.rows);
+    let min_rows = if rocm {
+        RocmTune::at(&tree.knobs, target).inject_min_rows()
+    } else {
+        INJECT_MIN_ROWS
+    };
+    if m.pm.rows < min_rows
         || m.pm.hc.checked_mul(m.pm.hidden) != Some(k_dim)
         || u32::try_from(k_dim).is_err()
         || n_inj.checked_mul(k_dim).is_none()
@@ -214,7 +221,14 @@ fn check_pni_with(tree: &Tree, at: T, rocm: bool) -> Option<Result<Vec<Draft>, S
     if let Some((y2, gate, _, _)) = m.pm.gated {
         reads.extend([y2, gate]);
     }
-    let target = plan_target(tree, m.pm.rows);
+    let (tune, rocm_waves) = if rocm {
+        (
+            None,
+            RocmTune::at(&tree.knobs, target).norm_inj_waves_per_eu(),
+        )
+    } else {
+        (Some(PORT.tune(&tree.knobs, &target)), None)
+    };
     let kernel = HcPostNormInject {
         rows: m.pm.rows,
         hc: m.pm.hc,
@@ -226,8 +240,9 @@ fn check_pni_with(tree: &Tree, at: T, rocm: bool) -> Option<Result<Vec<Draft>, S
         flags: m.flags,
         inj_flags,
         gated: m.gated,
-        tune: PORT.tune(&tree.knobs, &target),
+        tune,
         rocm,
+        rocm_waves,
     };
     Some(Ok(vec![
         Draft::new(kernel, reads, m.pm.rows * n_inj)

@@ -2,7 +2,7 @@
 
 use super::{HC_STREAMS, MAX_DIM, MAX_ROWS, PORT, THREADS, UP_MIX_SMEM, base};
 use crate::kit::{flag_bf16, flag_bytes, form_bf16, plan_target};
-use tessera_device::{Backend, cuda_rule, needs, rocm_rule};
+use tessera_device::{Backend, cuda_prefixed, cuda_rule, needs, rocm_rule};
 use tessera_graph::{Act, Op, Order, Stage, View};
 use tessera_lower::form::{BF16_FORM, Load as Stored};
 use tessera_lower::{
@@ -13,6 +13,11 @@ use tessera_lower::{
 tessera_device::device_module!(
     rocm_text = Rocm("hc_mix.kernel", include_str!("../hc_mix.cu"), &[])
 );
+
+tessera_lower::knob_table! {
+    kernel "rocm_hc_up_mix" as RocmTune;
+    waves_per_eu, knob 1..=16, unset;
+}
 
 const DEC_M1_COL_TILE: usize = 2;
 const DEC_COL_TILE: usize = 8;
@@ -48,7 +53,7 @@ fn dec_mr(rows: usize, down_bf16: bool) -> Option<usize> {
     source = hc_up_mix_source(self),
     launches = hc_up_mix_launches,
     load = hc_up_mix_load,
-    load_key = load_key((self.rows, self.hidden, self.k, self.flags, self.tune, self.rocm)),
+    load_key = load_key((self.rows, self.hidden, self.k, self.flags, self.tune, self.rocm, self.rocm_waves)),
 )]
 struct HcUpMix {
     rows: usize,
@@ -56,8 +61,9 @@ struct HcUpMix {
     k: usize,
     /// Bitmask: bit0=down_bf16, bit1=hn_bf16, bit2=out_bf16.
     flags: u8,
-    tune: base::Tune,
+    tune: Option<base::Tune>,
     rocm: bool,
+    rocm_waves: Option<usize>,
 }
 
 fn hc_up_mix_needs(k: &HcUpMix) -> Needs {
@@ -81,10 +87,12 @@ fn hc_up_mix_source(k: &HcUpMix) -> Source {
         (None, true) => "cuda_hc_up_mix_bf16",
         (None, false) => "cuda_hc_up_mix_f32",
     };
-    if k.rocm {
-        Source::rocm(rocm_text(), sym)
-    } else {
-        PORT.source(k.tune, sym)
+    match k.tune {
+        Some(t) => PORT.source(t, sym),
+        None => Source::rocm(
+            cuda_prefixed(rocm_text(), k.rocm_waves.map(|v| ("HCM_DEC_WAVES", v))),
+            sym,
+        ),
     }
 }
 
@@ -264,13 +272,20 @@ fn check_with(tree: &Tree, at: T, rocm: bool) -> Option<Result<Vec<Draft>, Strin
             continue;
         }
         let flags = u8::from(d_bf16) | (u8::from(h_bf16) << 1) | (u8::from(o_bf16) << 2);
+        let target = plan_target(tree, rows);
+        let (tune, rocm_waves) = if rocm {
+            (None, RocmTune::at(&tree.knobs, target).waves_per_eu())
+        } else {
+            (Some(PORT.tune(&tree.knobs, &target)), None)
+        };
         let kernel = HcUpMix {
             rows,
             hidden,
             k,
             flags,
-            tune: PORT.tune(&tree.knobs, &plan_target(tree, rows)),
+            tune,
             rocm,
+            rocm_waves,
         };
         return Some(Ok(vec![Draft::new(
             kernel,
