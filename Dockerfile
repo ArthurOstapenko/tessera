@@ -134,3 +134,90 @@ CMD ["bash"]
 FROM runtime-arch AS runtime
 
 COPY --from=builder /usr/local/bin/tesserax /usr/local/bin/tesserax
+
+# Prebuilt hardware test runner images. Built via --target hwtest-<backend>
+# with --build-context bin=<dir> and --build-context archive=<dir>.
+FROM runtime-base AS hwtest-cuda
+ARG NEXTEST_VERSION=0.9.152
+ARG TESSERA_COMMIT
+
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends curl jq \
+    && rm -rf /var/lib/apt/lists/* \
+    && arch=$(uname -m) \
+    && nextest="cargo-nextest-${NEXTEST_VERSION}-${arch}-unknown-linux-gnu" \
+    && url="https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${NEXTEST_VERSION}/${nextest}" \
+    && curl -fsSLO "$url.tar.gz" \
+    && curl -fsSL "$url.b2" | b2sum -c \
+    && tar -xzf "${nextest}.tar.gz" -C /usr/local/bin cargo-nextest \
+    && rm -f "${nextest}.tar.gz"
+
+COPY --from=bin /tesserax /usr/local/bin/tesserax
+COPY --from=archive /tests.tar.zst /opt/tessera/tests.tar.zst
+COPY . /src
+COPY --chmod=755 tools/scripts/hwtest-run.sh /usr/local/bin/tessera-hwtest
+
+ENV TERN_TSP=0 \
+    TESSERA_COMMIT=${TESSERA_COMMIT} \
+    TESSERA_HWTEST_BACKEND=cuda
+WORKDIR /src
+ENTRYPOINT ["/usr/local/bin/tessera-hwtest"]
+
+FROM runtime-amd64 AS hwtest-rocm
+ARG NEXTEST_VERSION=0.9.152
+ARG TESSERA_COMMIT
+
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends curl jq \
+    && rm -rf /var/lib/apt/lists/* \
+    && arch=$(uname -m) \
+    && nextest="cargo-nextest-${NEXTEST_VERSION}-${arch}-unknown-linux-gnu" \
+    && url="https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${NEXTEST_VERSION}/${nextest}" \
+    && curl -fsSLO "$url.tar.gz" \
+    && curl -fsSL "$url.b2" | b2sum -c \
+    && tar -xzf "${nextest}.tar.gz" -C /usr/local/bin cargo-nextest \
+    && rm -f "${nextest}.tar.gz"
+
+COPY --from=bin /tesserax /usr/local/bin/tesserax
+COPY --from=archive /tests.tar.zst /opt/tessera/tests.tar.zst
+COPY . /src
+COPY --chmod=755 tools/scripts/hwtest-run.sh /usr/local/bin/tessera-hwtest
+
+ENV TERN_TSP=0 \
+    TESSERA_COMMIT=${TESSERA_COMMIT} \
+    TESSERA_HWTEST_BACKEND=rocm
+WORKDIR /src
+ENTRYPOINT ["/usr/local/bin/tessera-hwtest"]
+
+FROM ubuntu:24.04 AS hwtest-intel
+ARG NEXTEST_VERSION=0.9.152
+ARG TESSERA_COMMIT
+
+ADD --chmod=644 https://repositories.intel.com/gpu/intel-graphics.key /etc/apt/keyrings/intel-graphics.asc
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        ca-certificates curl jq \
+    && echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/intel-graphics.asc] https://repositories.intel.com/gpu/ubuntu noble unified" \
+        > /etc/apt/sources.list.d/intel-gpu.list \
+    && apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        libze1 libze-intel-gpu1 intel-ocloc \
+    && rm -rf /var/lib/apt/lists/* \
+    && arch=$(uname -m) \
+    && nextest="cargo-nextest-${NEXTEST_VERSION}-${arch}-unknown-linux-gnu" \
+    && url="https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${NEXTEST_VERSION}/${nextest}" \
+    && curl -fsSLO "$url.tar.gz" \
+    && curl -fsSL "$url.b2" | b2sum -c \
+    && tar -xzf "${nextest}.tar.gz" -C /usr/local/bin cargo-nextest \
+    && rm -f "${nextest}.tar.gz"
+
+COPY --from=bin /tesserax /usr/local/bin/tesserax
+COPY --from=archive /tests.tar.zst /opt/tessera/tests.tar.zst
+COPY . /src
+COPY --chmod=755 tools/scripts/hwtest-run.sh /usr/local/bin/tessera-hwtest
+
+ENV TERN_TSP=0 \
+    TESSERA_COMMIT=${TESSERA_COMMIT} \
+    TESSERA_HWTEST_BACKEND=intel
+WORKDIR /src
+ENTRYPOINT ["/usr/local/bin/tessera-hwtest"]
