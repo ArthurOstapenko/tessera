@@ -18,6 +18,10 @@ fn picks_builtin_format() {
             "{{ '<tool_call:opensource><arg_key:opensource>' }}",
             Some("hy4"),
         ),
+        (
+            "{{ '<|open|>call tool=\"' + name + '<|open|>argument key=\"' }}",
+            Some("kimi_k31"),
+        ),
         ("no tools", None),
     ];
     let mut tested = BTreeSet::new();
