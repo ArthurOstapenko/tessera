@@ -225,8 +225,19 @@ TESSERA_FN void rdl_chunk_body(
 
 }  // namespace
 
+#ifdef ROCM_DELTA_WAVES
+#define RDL_BOUNDS_MIN(MINW) \
+    __launch_bounds__(RDL_THREADS) __attribute__((amdgpu_waves_per_eu(ROCM_DELTA_WAVES, 16)))
+#define RDL_BOUNDS \
+    __launch_bounds__(RDL_THREADS) __attribute__((amdgpu_waves_per_eu(ROCM_DELTA_WAVES, 16)))
+#else
+#define RDL_BOUNDS_MIN(MINW) \
+    __launch_bounds__(RDL_THREADS) __attribute__((amdgpu_waves_per_eu(MINW, 16)))
+#define RDL_BOUNDS __launch_bounds__(RDL_THREADS)
+#endif
+
 // Coalesced float4 decode kernel for 128-wide keys (rows <= 16).
-extern "C" __global__ __launch_bounds__(128, 2) void rocm_delta_dec_128(
+extern "C" __global__ RDL_BOUNDS_MIN(2) void rocm_delta_dec_128(
     const float* q, const float* k, const float* v, const float* decay, const float* rate,
     const u32* slots, const u32* positions, const float* state, float* out, float* keep,
     float scale, u32 seqs, u32 heads, u32 kv_heads, u32 width, u32 rows, u32 store) {
@@ -326,7 +337,7 @@ extern "C" __global__ __launch_bounds__(128, 2) void rocm_delta_dec_128(
     }
 }
 
-extern "C" __global__ __launch_bounds__(128, 3) void rocm_delta_128(
+extern "C" __global__ RDL_BOUNDS_MIN(3) void rocm_delta_128(
     const float* q, const float* k, const float* v, const float* decay, const float* rate,
     const u32* slots, const u32* positions, const float* state, float* out, float* keep,
     float scale, u32 seqs, u32 heads, u32 kv_heads, u32 width, u32 rows, u32 store) {
@@ -335,7 +346,7 @@ extern "C" __global__ __launch_bounds__(128, 3) void rocm_delta_128(
         scale, seqs, heads, kv_heads, width, rows, store);
 }
 
-extern "C" __global__ __launch_bounds__(128) void rocm_delta_64(
+extern "C" __global__ RDL_BOUNDS void rocm_delta_64(
     const float* q, const float* k, const float* v, const float* decay, const float* rate,
     const u32* slots, const u32* positions, const float* state, float* out, float* keep,
     float scale, u32 seqs, u32 heads, u32 kv_heads, u32 width, u32 rows, u32 store) {

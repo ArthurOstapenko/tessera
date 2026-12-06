@@ -1,6 +1,6 @@
 use crate::{
-    mm::rocm_mm_source, moe::rocm_moe_source, moe_glu::rocm_glu_source,
-    softcap_test::inkling_moe_graph, trellis::rocm_trellis_source,
+    conv::rocm_conv_source, delta::rocm_delta_source, mm::rocm_mm_source, moe::rocm_moe_source,
+    moe_glu::rocm_glu_source, softcap_test::inkling_moe_graph, trellis::rocm_trellis_source,
 };
 use tessera_device_linear::rocm_gemv_source;
 use tessera_gpukit::backend::{Backend, picked};
@@ -841,6 +841,8 @@ fn with_knobs(mut dev: Device, knobs: Knobs) -> Device {
 #[test]
 fn rocm_launch_bounds_knobs() {
     for src in [
+        rocm_conv_source(),
+        rocm_delta_source(),
         rocm_mm_source(),
         rocm_trellis_source(),
         rocm_moe_source(),

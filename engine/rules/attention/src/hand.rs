@@ -36,7 +36,7 @@ pub struct DeltaKernels {
     emits = f32_only,
     needs = delta_needs(self),
     order = Order::PerConfig,
-    source = (self.kernels.source)(self.entry),
+    source = delta_source(self),
     launches = delta_launches,
     commit = delta_commit,
     no_spare,
@@ -46,7 +46,14 @@ struct HandDelta {
     keeping: Keeping,
     entry: &'static str,
     dec_f4: bool,
+    waves: Option<usize>,
+    source_with: Option<fn(&'static str, Option<usize>) -> Source>,
     kernels: &'static DeltaKernels,
+}
+
+fn delta_source(k: &HandDelta) -> Source {
+    k.source_with
+        .map_or_else(|| (k.kernels.source)(k.entry), |f| f(k.entry, k.waves))
 }
 
 fn delta_accepts(_: &HandDelta, input: usize, form: &dyn Stored) -> bool {
@@ -87,10 +94,11 @@ fn delta_launches(k: &HandDelta, step: &Step) -> Vec<Launch> {
         Arg::size(k.keeping.rows(d.rows)),
         Arg::count(usize::from(k.keeping != Keeping::Peeks)),
     ]);
+    let across = d.seqs * d.heads * d.width.div_ceil(cols);
     vec![Launch {
         args,
         shape: Shape::Grid {
-            across: d.seqs * d.heads * d.width.div_ceil(cols),
+            across,
             down: 1,
             threads,
         },
@@ -103,30 +111,39 @@ fn delta_commit(k: &HandDelta) -> Option<KernelRef> {
 
 /// The delta rule at `at` on f32 rows, with `kernels`.
 pub fn propose_delta(kernels: &'static DeltaKernels, tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    propose_delta_with(kernels, tree, at, |_| (16, None), None)
+}
+
+/// Delta rule with matched-site knob lookup and source override.
+pub fn propose_delta_with(
+    kernels: &'static DeltaKernels,
+    tree: &Tree,
+    at: T,
+    tune: impl FnOnce(usize) -> (usize, Option<usize>),
+    source_with: Option<fn(&'static str, Option<usize>) -> Source>,
+) -> Option<Vec<Draft>> {
     let site: sites::Delta = tree.site(at)?;
-    if site.vector_decay {
+    let (idx, [slots, positions]) = (!site.vector_decay).then_some(site.state)??;
+    if !matches!(site.key_width, 64 | 128)
+        || !site.width.is_multiple_of(8)
+        || site.width == 0
+        || site.kv_heads == 0
+        || tree.node(at).form.name() != "f32"
+        || site
+            .reads
+            .iter()
+            .any(|&r| tree.node(r).form.name() != "f32")
+    {
         return None;
     }
-    let (idx, [slots, positions]) = site.state?;
-    let dec_f4 = site.rows.most() <= 16 && site.key_width == 128 && site.width.is_multiple_of(16);
+    let (dec_max_rows, waves) = tune(site.rows.most());
+    let dec_f4 =
+        site.rows.most() <= dec_max_rows && site.key_width == 128 && site.width.is_multiple_of(16);
     let entry = match (site.key_width, dec_f4) {
         (128, true) => kernels.entries[0],
         (128, false) => kernels.entries[1],
-        (64, _) => kernels.entries[2],
-        _ => return None,
+        _ => kernels.entries[2],
     };
-    if !site.width.is_multiple_of(8) || site.width == 0 || site.kv_heads == 0 {
-        return None;
-    }
-    if tree.node(at).form.name() != "f32" {
-        return None;
-    }
-    for r in site.reads {
-        if tree.node(r).form.name() != "f32" {
-            return None;
-        }
-    }
-    let len = site.out();
     let mut reads: Vec<Read> = site.reads.into_iter().map(Read::Node).collect();
     reads.extend([Read::Node(slots), Read::Node(positions), Read::Kept(idx)]);
     let kernel = HandDelta {
@@ -134,9 +151,11 @@ pub fn propose_delta(kernels: &'static DeltaKernels, tree: &Tree, at: T) -> Opti
         keeping: tree.keeping(),
         entry,
         dec_f4,
+        waves,
+        source_with,
         kernels,
     };
-    Some(vec![Draft::new(kernel, reads, len)])
+    Some(vec![Draft::new(kernel, reads, site.out())])
 }
 
 /// One backend's causal conv kernels over ragged rows.
@@ -167,19 +186,9 @@ pub struct ConvKernels {
     launches = conv_launches,
     load = conv_load,
     load_key = load_key((
-        self.seqs,
-        self.rows,
-        self.width,
-        self.taps,
-        self.dilation,
-        self.w_bf16,
-        match self.keeping {
-            Keeping::Stores => 0u8,
-            Keeping::Peeks => 1,
-            Keeping::Commits => 2,
-        },
-        self.post_mode,
-        self.kernels.name,
+        (self.seqs, self.rows, self.width, self.taps, self.dilation),
+        (self.w_bf16, self.keeping as u8, self.post_mode),
+        (self.decode_max_rows, self.threads_override, self.kernels.name),
     )),
     commit = conv_commit,
     no_spare,
@@ -195,6 +204,8 @@ pub(crate) struct HandConv {
     pub(crate) entry: &'static str,
     pub(crate) post_mode: u32,
     pub(crate) post_scale: f32,
+    pub(crate) decode_max_rows: usize,
+    pub(crate) threads_override: Option<usize>,
     pub(crate) kernels: &'static ConvKernels,
 }
 
@@ -207,7 +218,8 @@ fn conv_accepts(k: &HandConv, input: usize, form: &dyn Stored) -> bool {
 }
 
 fn conv_threads(k: &HandConv) -> usize {
-    CONV_THREADS[usize::from(k.rows.most() <= 16)]
+    k.threads_override
+        .unwrap_or(CONV_THREADS[usize::from(k.rows.most() <= k.decode_max_rows)])
 }
 
 fn conv_needs(k: &HandConv) -> Needs {
@@ -223,34 +235,24 @@ fn conv_needs(k: &HandConv) -> Needs {
 
 fn conv_launches(k: &HandConv, step: &Step) -> Vec<Launch> {
     let threads = conv_threads(k);
-    let make = |mode: usize, down: usize| Launch {
-        args: vec![
-            step.read(0),
-            step.read(1),
-            step.read(2),
-            step.read(3),
-            step.read(5),
-            step.read(4),
-            step.out(),
-            k.keeping.keep(step),
-            Arg::count(k.seqs),
-            Arg::count(k.width),
-            Arg::count(k.taps),
-            Arg::count(k.dilation),
-            Arg::size(k.keeping.rows(k.rows)),
-            Arg::count(mode),
-            Arg::count(usize::from(k.w_bf16)),
-            Arg::count(k.post_mode as usize),
+    let make = |mode: usize, down: usize| {
+        let mut args: Vec<Arg> = [0, 1, 2, 3, 5, 4].map(|i| step.read(i)).into();
+        args.extend([step.out(), k.keeping.keep(step)]);
+        args.extend([k.seqs, k.width, k.taps, k.dilation].map(Arg::count));
+        args.push(Arg::size(k.keeping.rows(k.rows)));
+        args.extend([mode, usize::from(k.w_bf16), k.post_mode as usize].map(Arg::count));
+        args.extend([
             Arg::value(&k.post_scale),
             Arg::count(usize::from(k.keeping != Keeping::Peeks)),
-        ],
-        shape: Shape::Grid {
+        ]);
+        let shape = Shape::Grid {
             across: (k.width / 4).div_ceil(threads),
             down,
             threads,
-        },
+        };
+        Launch { args, shape }
     };
-    if k.rows.most() <= 16 {
+    if k.rows.most() <= k.decode_max_rows {
         return vec![make(2, k.seqs)];
     }
     let scan = make(0, k.rows.most().div_ceil(CONV_ROWS));
@@ -268,7 +270,8 @@ fn conv_load(k: &HandConv, _len: usize) -> Option<Load> {
     let state_bytes = (4 * k.seqs * hist * k.width) as f64;
     let vec_w = (k.width / 4).max(1);
     let group = conv_threads(k);
-    if rows > 16 && k.keeping == Keeping::Commits {
+    let is_scan = rows > k.decode_max_rows;
+    if is_scan && k.keeping == Keeping::Commits {
         let mut load = Load {
             threads: k.seqs * vec_w,
             group,
@@ -278,55 +281,41 @@ fn conv_load(k: &HandConv, _len: usize) -> Option<Load> {
             flight: 16.0,
             ..Load::default()
         };
-        load.trip.loads = 1.0;
-        load.trip.stores = 1.0;
-        load.trip.width = 16.0;
+        (load.trip.loads, load.trip.stores, load.trip.width) = (1.0, 1.0, 16.0);
         return Some(load);
     }
     let w_bytes = (if k.w_bf16 { 2 } else { 4 } * k.width * k.taps) as f64;
-    let mut reads = vec![row_bytes, w_bytes, state_bytes];
+    let writes_state = k.keeping != Keeping::Peeks;
+    let (mut reads, mut load) = (
+        vec![row_bytes, w_bytes, state_bytes],
+        Load {
+            threads: if is_scan {
+                rows.div_ceil(CONV_ROWS) * vec_w
+            } else {
+                k.seqs * vec_w
+            },
+            group,
+            trips: if is_scan {
+                CONV_ROWS.min(rows) as f64 + if writes_state { hist as f64 } else { 0.0 }
+            } else {
+                (rows / k.seqs.max(1)).max(1) as f64
+            },
+            written: row_bytes + if writes_state { state_bytes } else { 0.0 },
+            flight: 64.0,
+            ..Load::default()
+        },
+    );
     if k.post_mode == 2 {
         reads.push(row_bytes);
     }
-    let is_scan = rows > 16;
-    let writes_state = k.keeping != Keeping::Peeks;
     if is_scan && writes_state {
         // Stores emits scan and commit launches.
-        reads.push(state_bytes);
-        reads.push((8 * rows) as f64);
-    }
-    let threads = if is_scan {
-        rows.div_ceil(CONV_ROWS) * vec_w
-    } else {
-        k.seqs * vec_w
-    };
-    let trips = if is_scan {
-        let scan_trips = CONV_ROWS.min(rows) as f64;
-        if writes_state {
-            scan_trips + hist as f64
-        } else {
-            scan_trips
-        }
-    } else {
-        (rows / k.seqs.max(1)).max(1) as f64
-    };
-    let mut load = Load {
-        threads,
-        group,
-        trips,
-        reads,
-        written: if writes_state {
-            row_bytes + state_bytes
-        } else {
-            row_bytes
-        },
-        flight: 64.0,
-        ..Load::default()
-    };
-    if is_scan && writes_state {
-        let scan_tt = (threads * CONV_ROWS.min(rows)) as f64;
-        let commit_tt = (k.seqs * vec_w * hist) as f64;
-        let total_tt = threads as f64 * trips;
+        reads.extend([state_bytes, (8 * rows) as f64]);
+        let (scan_tt, commit_tt) = (
+            (load.threads * CONV_ROWS.min(rows)) as f64,
+            (k.seqs * vec_w * hist) as f64,
+        );
+        let total_tt = load.threads as f64 * load.trips;
         load.trip.loads = (scan_tt * (1 + k.taps) as f64 + commit_tt) / total_tt;
         load.trip.stores = (scan_tt + commit_tt) / total_tt;
         load.trip.float = (scan_tt * (8 * k.taps) as f64) / total_tt;
@@ -335,6 +324,7 @@ fn conv_load(k: &HandConv, _len: usize) -> Option<Load> {
         load.trip.stores = 1.0;
         load.trip.float = (8 * k.taps) as f64;
     }
+    load.reads = reads;
     load.trip.width = 16.0;
     Some(load)
 }
@@ -346,9 +336,6 @@ fn conv_commit(k: &HandConv) -> Option<KernelRef> {
 /// Matches `Scale(scale, Add(x, Conv(x, ...)))` where the add is unshared.
 fn match_sconv(tree: &Tree, at: T) -> Option<(T, f32)> {
     let node = tree.node(at);
-    if node.form.name() != "f32" {
-        return None;
-    }
     let Term::Stage(Stage::Scale(scale)) = node.term else {
         return None;
     };
@@ -356,7 +343,7 @@ fn match_sconv(tree: &Tree, at: T) -> Option<(T, f32)> {
     let &[a, b] = tree.inner(add_id, &Term::Stage(Stage::Add))? else {
         return None;
     };
-    if tree.node(add_id).form.name() != "f32" {
+    if node.form.name() != "f32" || tree.node(add_id).form.name() != "f32" {
         return None;
     }
     for (x, conv_id) in [(a, b), (b, a)] {
@@ -403,34 +390,45 @@ fn conv_post(kernels: &ConvKernels, tree: &Tree, at: T) -> Option<(T, u32, f32, 
 
 /// The stateful f32 conv ending at `at`, with `kernels`.
 pub fn propose_conv(kernels: &'static ConvKernels, tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    propose_conv_with(kernels, tree, at, |_| (16, None))
+}
+
+/// Stateful f32 conv with matched-site knob lookup.
+pub fn propose_conv_with(
+    kernels: &'static ConvKernels,
+    tree: &Tree,
+    at: T,
+    tune: impl FnOnce(usize) -> (usize, Option<usize>),
+) -> Option<Vec<Draft>> {
     let (conv_id, post_mode, post_scale, res_id) = conv_post(kernels, tree, at)?;
     let node = tree.node(conv_id);
     let Term::Op(Op::Conv(c)) = node.term else {
         return None;
     };
-    let idx = c.state?;
-    let [x, w, slots, positions] = node.args[..] else {
-        return None;
-    };
+    let (idx, [x, w, slots, positions]) = (c.state?, node.args.as_slice().try_into().ok()?);
     let w_bf16 = match tree.node(w).form.name() {
         "f32" => false,
         "bf16" => true,
         _ => return None,
     };
-    if node.form.name() != "f32" || tree.node(x).form.name() != "f32" {
-        return None;
-    }
-    let rows = tree.node(x).extents[0];
-    let width = *node.shape.last()?;
+    let (rows, width) = (tree.node(x).extents[0], *node.shape.last()?);
     let &[_, taps] = &tree.node(w).shape[..] else {
         return None;
     };
     let dilation = c.dilation as usize;
-    if width == 0 || !width.is_multiple_of(4) || taps < 2 {
+    if node.form.name() != "f32"
+        || tree.node(x).form.name() != "f32"
+        || width == 0
+        || !width.is_multiple_of(4)
+        || taps < 2
+    {
         return None;
     }
-    let entry = (kernels.entry)(taps, dilation)?;
-    let seqs = *tree.fixed_kept(idx)?.first()?;
+    let (entry, seqs) = (
+        (kernels.entry)(taps, dilation)?,
+        *tree.fixed_kept(idx)?.first()?,
+    );
+    let (decode_max_rows, threads_override) = tune(rows.most());
     let conv = HandConv {
         seqs,
         rows,
@@ -442,6 +440,8 @@ pub fn propose_conv(kernels: &'static ConvKernels, tree: &Tree, at: T) -> Option
         entry,
         post_mode,
         post_scale,
+        decode_max_rows,
+        threads_override,
         kernels,
     };
     let reads = [

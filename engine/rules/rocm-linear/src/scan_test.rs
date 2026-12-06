@@ -2,10 +2,11 @@
 
 use crate::epi_test::rdna4_platform;
 use crate::rocm_test::{rdna3_platform, rocm_gpu_setup};
+use tessera_gpukit::backend::Backend;
 use tessera_graph::DimName::{Hidden, Rows, Seqs};
 use tessera_graph::{Act, DType, Dim, DimExpr, Graph, Role};
 use tessera_interp::{Store, Tensor, run_kept};
-use tessera_lower::{Device, Knobs, PEEK, Settings, Source, lower};
+use tessera_lower::{Device, Knobs, PEEK, Settings, Shape, Source, lower};
 use tessera_run::open;
 use tessera_testkit::graphs::ragged_delta;
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff, unit_keys};
@@ -78,6 +79,65 @@ fn rocm_delta_selection() {
     }
 }
 
+fn delta_graph(
+    dk: u64,
+    vec_decay: bool,
+    static_rows: Option<u64>,
+    extra_rows: bool,
+    tail_silu: bool,
+) -> Graph {
+    let mut dims = vec![Dim::fixed(Seqs, 8)];
+    if static_rows.is_none() || extra_rows {
+        dims.push(Dim::bounded(Rows, 2048));
+    }
+    let m = Model::new(dims);
+    let r = static_rows.map_or_else(|| DimExpr::from(Rows), DimExpr::Const);
+    let f = |s: &[u64]| {
+        let mut d = vec![r.clone()];
+        d.extend(s.iter().copied().map(DimExpr::Const));
+        Port {
+            role: Role::Tokens,
+            ty: TensorType::new(d, DType::F32),
+        }
+    };
+    let ids = TensorType::new(vec![r.clone()], DType::U32);
+    let g_dims: &[u64] = if vec_decay { &[48, dk] } else { &[48] };
+    let [q, k, v, g, b, slots, pos] = m.entry(
+        EntryKind::Step,
+        [
+            f(&[16, dk]),
+            f(&[16, dk]),
+            f(&[48, 128]),
+            f(g_dims),
+            f(&[48]),
+            Port {
+                role: Role::Slots,
+                ty: ids.clone(),
+            },
+            Port {
+                role: Role::Positions,
+                ty: ids,
+            },
+        ],
+    );
+    let kept = m.kept(TensorType::new(
+        vec![
+            DimExpr::from(Seqs),
+            DimExpr::Const(48),
+            DimExpr::Const(dk),
+            DimExpr::Const(128),
+        ],
+        DType::F32,
+    ));
+    let out = m.delta_rows(0.125, &kept, [&q, &k, &v], [&g, &b], [&slots, &pos]);
+    let out = if tail_silu {
+        out.reshape(vec![DimExpr::Const(24576)]).act(Act::Silu)
+    } else {
+        out
+    };
+    m.finish([(Role::Logits, &out)])
+}
+
 /// Scalar hand rule declines KDA vector decay.
 #[test]
 fn rocm_delta_declines_kda() {
@@ -86,47 +146,13 @@ fn rocm_delta_declines_kda() {
         let scalar = ragged_delta(8, [48, 16, dk, 128], 2048);
         let sp = lower(&scalar, 0, &[(Rows, rows)], &dev).unwrap();
         assert_eq!(sp.steps[0].kernel.name(), "rocm_delta_rows");
-
-        let m = Model::new(vec![Dim::fixed(Seqs, 8), Dim::bounded(Rows, 2048)]);
-        let f = |s: &[u64]| {
-            let mut dims: Vec<DimExpr> = vec![Rows.into()];
-            dims.extend(s.iter().copied().map(DimExpr::Const));
-            Port {
-                role: Role::Tokens,
-                ty: TensorType::new(dims, DType::F32),
-            }
-        };
-        let ids = TensorType::new([Rows], DType::U32);
-        let [q, k, v, g, b, slots, pos] = m.entry(
-            EntryKind::Step,
-            [
-                f(&[16, dk]),
-                f(&[16, dk]),
-                f(&[48, 128]),
-                f(&[48, dk]),
-                f(&[48]),
-                Port {
-                    role: Role::Slots,
-                    ty: ids.clone(),
-                },
-                Port {
-                    role: Role::Positions,
-                    ty: ids,
-                },
-            ],
-        );
-        let kept = m.kept(TensorType::new(
-            vec![
-                DimExpr::from(Seqs),
-                DimExpr::Const(48),
-                DimExpr::Const(dk),
-                DimExpr::Const(128),
-            ],
-            DType::F32,
-        ));
-        let out = m.delta_rows(0.125, &kept, [&q, &k, &v], [&g, &b], [&slots, &pos]);
-        let vec_g = m.finish([(Role::Logits, &out)]);
-        let vp = lower(&vec_g, 0, &[(Rows, rows)], &dev).unwrap();
+        let vp = lower(
+            &delta_graph(dk, true, None, false, false),
+            0,
+            &[(Rows, rows)],
+            &dev,
+        )
+        .unwrap();
         assert_eq!(vp.steps[0].kernel.name(), "delta_rows");
     }
 }
@@ -219,16 +245,24 @@ fn rocm_delta_parity() {
 }
 
 /// A 4-tap ragged conv, weights as input, then `post`.
-fn conv_graph(seqs: u64, width: u64, dilation: u32, post: &str) -> Graph {
-    let m = Model::new(vec![
-        Dim::fixed(Seqs, seqs),
-        Dim::fixed(Hidden, width),
-        Dim::bounded(Rows, 2048),
-    ]);
+fn conv_graph_rows(
+    seqs: u64,
+    width: u64,
+    dilation: u32,
+    post: &str,
+    static_rows: Option<u64>,
+    extra_rows_dim: bool,
+) -> Graph {
+    let mut dims = vec![Dim::fixed(Seqs, seqs), Dim::fixed(Hidden, width)];
+    if static_rows.is_none() || extra_rows_dim {
+        dims.push(Dim::bounded(Rows, 2048));
+    }
+    let m = Model::new(dims);
     let port = |role, ty| Port { role, ty };
-    let x_ty = TensorType::new([Rows, Hidden], DType::F32);
+    let r = static_rows.map_or_else(|| DimExpr::from(Rows), DimExpr::Const);
+    let x_ty = TensorType::new(vec![r.clone(), DimExpr::from(Hidden)], DType::F32);
     let w_ty = TensorType::new(vec![DimExpr::from(Hidden), DimExpr::Const(4)], DType::F32);
-    let id_ty = TensorType::new([Rows], DType::U32);
+    let id_ty = TensorType::new(vec![r], DType::U32);
     let hist = DimExpr::Const(3 * u64::from(dilation));
     let state = m.kept(TensorType::new(
         vec![DimExpr::from(Seqs), hist, DimExpr::from(Hidden)],
@@ -249,7 +283,12 @@ fn conv_graph(seqs: u64, width: u64, dilation: u32, post: &str) -> Graph {
         res.add(&x.add(&conv).scale(0.5))
     } else {
         let [x, w, slots, pos] = m.entry(EntryKind::Step, ports);
-        let conv = x.conv_rows_dynamic(&w, dilation, &state, [&slots, &pos]);
+        let w_in = if post == "w_silu" {
+            w.act(Act::Silu)
+        } else {
+            w
+        };
+        let conv = x.conv_rows_dynamic(&w_in, dilation, &state, [&slots, &pos]);
         if post == "silu" {
             conv.act(Act::Silu)
         } else {
@@ -257,6 +296,10 @@ fn conv_graph(seqs: u64, width: u64, dilation: u32, post: &str) -> Graph {
         }
     };
     m.finish([(Role::Logits, &out)])
+}
+
+fn conv_graph(seqs: u64, width: u64, dilation: u32, post: &str) -> Graph {
+    conv_graph_rows(seqs, width, dilation, post, None, false)
 }
 
 #[test]
@@ -333,4 +376,291 @@ fn rocm_conv_parity() {
             );
         }
     }
+}
+
+fn fixed_rocm(src: Source) -> (&'static str, &'static str) {
+    match src {
+        Source::Fixed { entry, text } => (entry, text[Backend::Rocm]),
+        Source::Made(_) => panic!("expected fixed ROCm source"),
+    }
+}
+
+fn dev_knobs(plat: tessera_gpukit::platform::Platform, specs: &[&str]) -> Device {
+    let mut kn = Knobs::default();
+    for s in specs {
+        kn.parse(s).unwrap();
+    }
+    let mut dev = Device::guess(&Settings::default()).on(plat);
+    dev.knobs = kn;
+    dev
+}
+
+#[test]
+fn rocm_delta_knobs() {
+    let mut bad = Knobs::default();
+    for spec in [
+        "rocm_delta_rows:dec_max_rows=17",
+        "rocm_delta_rows:waves_per_eu=0",
+        "rocm_delta_rows:waves_per_eu=8",
+    ] {
+        assert!(bad.parse(spec).is_err(), "{spec}");
+    }
+    let g = ragged_delta(8, [48, 16, 128, 128], 2048);
+    // Defaults preserve decode entry and omit waves macro.
+    let base = lower(&g, 0, &[(Rows, 8)], &dev_knobs(rdna3_platform(), &[])).unwrap();
+    let (base_ent, base_txt) = fixed_rocm(base.steps[0].kernel.source());
+    assert_eq!(base_ent, "rocm_delta_dec_128");
+    assert!(!base_txt.starts_with("#define ROCM_DELTA_WAVES "));
+
+    // dec_max_rows switches rows=8 to chunk kernel while rows=4 stays decode.
+    let dev_dec = dev_knobs(rdna3_platform(), &["rocm_delta_rows:dec_max_rows=4"]);
+    assert_eq!(
+        fixed_rocm(
+            lower(&g, 0, &[(Rows, 8)], &dev_dec).unwrap().steps[0]
+                .kernel
+                .source()
+        )
+        .0,
+        "rocm_delta_128"
+    );
+    assert_eq!(
+        fixed_rocm(
+            lower(&g, 0, &[(Rows, 4)], &dev_dec).unwrap().steps[0]
+                .kernel
+                .source()
+        )
+        .0,
+        "rocm_delta_dec_128"
+    );
+
+    // waves_per_eu=7 emits 7 on gfx1151, clamps to 5 on gfx1201.
+    let dev_r3 = dev_knobs(
+        rdna3_platform(),
+        &["rocm_delta_rows:waves_per_eu=7,rows=1..8,chip=gfx1151"],
+    );
+    let p_r3 = lower(&g, 0, &[(Rows, 8), (PEEK, 1)], &dev_r3).unwrap();
+    assert!(
+        fixed_rocm(p_r3.steps[0].kernel.source())
+            .1
+            .starts_with("#define ROCM_DELTA_WAVES 7\n")
+    );
+    let commit = p_r3.steps[0].kernel.commit().expect("commit");
+    assert!(
+        fixed_rocm(commit.source())
+            .1
+            .starts_with("#define ROCM_DELTA_WAVES 7\n")
+    );
+    let p_miss = lower(&g, 0, &[(Rows, 16)], &dev_r3).unwrap();
+    assert!(
+        !fixed_rocm(p_miss.steps[0].kernel.source())
+            .1
+            .starts_with("#define ROCM_DELTA_WAVES ")
+    );
+
+    let dev_r4 = dev_knobs(
+        rdna4_platform(),
+        &["rocm_delta_rows:waves_per_eu=7,rows=1..8,chip=gfx1201"],
+    );
+    let p_r4 = lower(&g, 0, &[(Rows, 8)], &dev_r4).unwrap();
+    assert!(
+        fixed_rocm(p_r4.steps[0].kernel.source())
+            .1
+            .starts_with("#define ROCM_DELTA_WAVES 5\n")
+    );
+    let p_chip_miss = lower(
+        &g,
+        0,
+        &[(Rows, 8)],
+        &dev_knobs(
+            rdna4_platform(),
+            &["rocm_delta_rows:waves_per_eu=4,chip=gfx1151"],
+        ),
+    )
+    .unwrap();
+    assert!(
+        !fixed_rocm(p_chip_miss.steps[0].kernel.source())
+            .1
+            .starts_with("#define ROCM_DELTA_WAVES ")
+    );
+
+    // Plan Rows=9 overrides static 4 rows.
+    let dev_r4_scope = dev_knobs(
+        rdna3_platform(),
+        &["rocm_delta_rows:waves_per_eu=6,rows=4..4,chip=gfx1151"],
+    );
+    let dev_r9_scope = dev_knobs(
+        rdna3_platform(),
+        &["rocm_delta_rows:waves_per_eu=6,rows=9..9,chip=gfx1151"],
+    );
+    let p_abs = lower(
+        &delta_graph(128, false, Some(4), false, false),
+        0,
+        &[],
+        &dev_r4_scope,
+    )
+    .unwrap();
+    assert!(
+        fixed_rocm(p_abs.steps[0].kernel.source())
+            .1
+            .starts_with("#define ROCM_DELTA_WAVES 6\n")
+    );
+    let g_div = delta_graph(128, false, Some(4), true, false);
+    let p_div_hit = lower(&g_div, 0, &[(Rows, 9)], &dev_r9_scope).unwrap();
+    assert!(
+        fixed_rocm(p_div_hit.steps[0].kernel.source())
+            .1
+            .starts_with("#define ROCM_DELTA_WAVES 6\n")
+    );
+    let p_div_miss = lower(&g_div, 0, &[(Rows, 9)], &dev_r4_scope).unwrap();
+    assert!(
+        !fixed_rocm(p_div_miss.steps[0].kernel.source())
+            .1
+            .starts_with("#define ROCM_DELTA_WAVES ")
+    );
+
+    // Unrelated trailing nodes must not pollute explain knob traces.
+    let g_tail = delta_graph(128, false, Some(4), false, true);
+    let dev_tail = dev_knobs(
+        rdna3_platform(),
+        &["rocm_delta_rows:waves_per_eu=7,rows=24576..24576,chip=gfx1151"],
+    );
+    let p_tail = lower(&g_tail, 0, &[], &dev_tail).unwrap();
+    let d_step = p_tail
+        .steps
+        .iter()
+        .find(|s| s.kernel.name() == "rocm_delta_rows")
+        .unwrap();
+    assert!(
+        !fixed_rocm(d_step.kernel.source())
+            .1
+            .starts_with("#define ROCM_DELTA_WAVES ")
+    );
+    let rep = tessera_lower::explain(&g_tail, 0, &[], &dev_tail).unwrap();
+    assert!(!rep.knobs.iter().any(|k| {
+        k.kernel == "rocm_delta_rows" && k.name == "waves_per_eu" && k.chosen && k.value == Some(7)
+    }));
+}
+
+#[test]
+fn rocm_conv_knobs() {
+    let mut bad = Knobs::default();
+    for spec in [
+        "rocm_conv_rows:decode_max_rows=65",
+        "rocm_conv_rows:warps=0",
+        "rocm_conv_rows:warps=9",
+    ] {
+        assert!(bad.parse(spec).is_err(), "{spec}");
+    }
+    let check = |plan: &tessera_lower::Plan, n: usize, across, down, threads| {
+        let step = &plan.steps[0];
+        assert_eq!(step.kernel.name(), "rocm_conv_rows");
+        let ls = step.kernel.launches(step);
+        assert_eq!(
+            (ls.len(), ls[0].shape),
+            (
+                n,
+                Shape::Grid {
+                    across,
+                    down,
+                    threads
+                }
+            )
+        );
+    };
+    let g = conv_graph(8, 1024, 1, "silu");
+    let base_dec = lower(&g, 0, &[(Rows, 8)], &dev_knobs(rdna3_platform(), &[])).unwrap();
+    check(&base_dec, 1, 4, 8, 64);
+    let base_dec_key = base_dec.steps[0].kernel.load_key();
+
+    // warps=4 overrides threads to 128 and updates grid + load_key.
+    let dev_w = dev_knobs(
+        rdna3_platform(),
+        &["rocm_conv_rows:warps=4,rows=8..8,chip=gfx1151"],
+    );
+    let p_w = lower(&g, 0, &[(Rows, 8)], &dev_w).unwrap();
+    check(&p_w, 1, 2, 8, 128);
+    assert_ne!(p_w.steps[0].kernel.load_key(), base_dec_key);
+    assert_eq!(p_w.steps[0].kernel.load(8 * 1024).unwrap().group, 128);
+
+    // Chip miss keeps defaults.
+    let p_miss = lower(
+        &g,
+        0,
+        &[(Rows, 8)],
+        &dev_knobs(rdna3_platform(), &["rocm_conv_rows:warps=4,chip=gfx1201"]),
+    )
+    .unwrap();
+    assert_eq!(p_miss.steps[0].kernel.load_key(), base_dec_key);
+
+    // decode_max_rows=32 keeps rows=24 in single-launch decode mode (down=seqs=8, threads=64).
+    let base_24 = lower(&g, 0, &[(Rows, 24)], &dev_knobs(rdna3_platform(), &[])).unwrap();
+    check(&base_24, 2, 1, 2, 256);
+    let dev_d32 = dev_knobs(
+        rdna3_platform(),
+        &["rocm_conv_rows:decode_max_rows=32,rows=24..24,chip=gfx1151"],
+    );
+    let p_d32 = lower(&g, 0, &[(Rows, 24)], &dev_d32).unwrap();
+    check(&p_d32, 1, 4, 8, 64);
+    assert_ne!(
+        p_d32.steps[0].kernel.load_key(),
+        base_24.steps[0].kernel.load_key()
+    );
+
+    // decode_max_rows=0 routes rows=8 to prefill scan (down=1, threads=256).
+    let dev_d0 =
+        dev_knobs(rdna3_platform(), &["rocm_conv_rows:decode_max_rows=0"]).favoring("rocm_conv1d");
+    let p_d0 = lower(&g, 0, &[(Rows, 8)], &dev_d0).unwrap();
+    check(&p_d0, 2, 1, 1, 256);
+    assert_ne!(p_d0.steps[0].kernel.load_key(), base_dec_key);
+
+    // Plan Rows=9 overrides static 4 rows.
+    let dev_c4 = dev_knobs(
+        rdna3_platform(),
+        &["rocm_conv_rows:warps=4,rows=4..4,chip=gfx1151"],
+    );
+    let dev_c9 = dev_knobs(
+        rdna3_platform(),
+        &["rocm_conv_rows:warps=4,rows=9..9,chip=gfx1151"],
+    );
+    let p_abs = lower(
+        &conv_graph_rows(8, 1024, 1, "silu", Some(4), false),
+        0,
+        &[],
+        &dev_c4,
+    )
+    .unwrap();
+    check(&p_abs, 1, 2, 8, 128);
+    let g_cdiv = conv_graph_rows(8, 1024, 1, "silu", Some(4), true);
+    check(
+        &lower(&g_cdiv, 0, &[(Rows, 9)], &dev_c9).unwrap(),
+        1,
+        2,
+        8,
+        128,
+    );
+    check(
+        &lower(&g_cdiv, 0, &[(Rows, 9)], &dev_c4).unwrap(),
+        1,
+        4,
+        8,
+        64,
+    );
+
+    // Unrelated weight SiLU must not pollute explain traces.
+    let g_ws = conv_graph_rows(8, 1024, 1, "w_silu", Some(4), false);
+    let dev_ws = dev_knobs(
+        rdna3_platform(),
+        &["rocm_conv_rows:warps=8,rows=1024..1024,chip=gfx1151"],
+    );
+    let p_ws = lower(&g_ws, 0, &[], &dev_ws).unwrap();
+    let c_step = p_ws
+        .steps
+        .iter()
+        .find(|s| s.kernel.name() == "rocm_conv_rows")
+        .unwrap();
+    assert_eq!(c_step.kernel.needs().group_threads, 64);
+    let rep = tessera_lower::explain(&g_ws, 0, &[], &dev_ws).unwrap();
+    assert!(!rep.knobs.iter().any(|k| {
+        k.kernel == "rocm_conv_rows" && k.name == "warps" && k.chosen && k.value == Some(8)
+    }));
 }

@@ -10,6 +10,7 @@ namespace {
 
 constexpr u32 RCV_BR = 16u;
 constexpr u32 RCV_MAX_H = 16u;
+constexpr u32 RCV_THREADS = 256u;
 
 TESSERA_FN int rcv_warp_max(int v) {
     return prim::wave_max_i32(v);
@@ -291,7 +292,7 @@ TESSERA_FN void rcv_fixed_body(
 
 // Entries fix taps and dilation, so skip those arguments.
 #define RCV_ENTRY(NAME, DIL)                                                          \
-    extern "C" __global__ __launch_bounds__(256) void NAME(                          \
+    extern "C" __global__ __launch_bounds__(RCV_THREADS) void NAME(                   \
         const float* x, const u8* w_raw, const u32* slots, const u32* positions,      \
         const float* state, const float* res, float* out, float* keep, u32 seqs,      \
         u32 width, u32, u32, u32 rows, u32 mode, u32 w_bf16, u32 post_mode,           \

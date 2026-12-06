@@ -1,7 +1,7 @@
 //! Native ROCm wave32 Gated DeltaNet ragged recurrence and WY rules.
 
-use crate::plan_target;
-use tessera_attention::hand::{DeltaKernels, propose_delta};
+use crate::{plan_target, rocm_source};
+use tessera_attention::hand::{DeltaKernels, propose_delta_with};
 use tessera_device::{ROCM_LACKS, f32_only, rocm_rule};
 use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
@@ -17,15 +17,27 @@ const WY_THREADS: usize = 256;
 const WY_MIN_ROWS: usize = 32;
 const WY128_SMEM: usize = 60_096;
 
-tessera_device::device_module!(rocm_delta_source = Rocm("rocm_delta.kernel", KERNEL, DELTA_LOCAL));
+tessera_device::device_module!(
+    pub(crate) rocm_delta_source = Rocm("rocm_delta.kernel", KERNEL, DELTA_LOCAL)
+);
 
 tessera_knobs::knob_table! {
     kernel "rocm_delta_rows";
+    dec_max_rows = 16, knob 0..=16;
     wy_min_rows = WY_MIN_ROWS, knob 17..=65536;
+    waves_per_eu, knob 1..=7, unset;
+}
+
+fn rocm_delta_waves_cap(chip: &str) -> usize {
+    if chip.starts_with("gfx11") { 7 } else { 5 }
 }
 
 fn rocm_delta(entry: &'static str) -> Source {
     Source::rocm(rocm_delta_source(), entry)
+}
+
+fn rocm_delta_with(entry: &'static str, waves: Option<usize>) -> Source {
+    rocm_source(rocm_delta_source(), "ROCM_DELTA_WAVES", waves, entry)
 }
 
 static ROCM_DELTA: DeltaKernels = DeltaKernels {
@@ -103,7 +115,19 @@ fn wy_commit(k: &RocmDeltaWy) -> Option<KernelRef> {
 }
 
 fn propose_rocm_delta(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    propose_delta(&ROCM_DELTA, tree, at)
+    propose_delta_with(
+        &ROCM_DELTA,
+        tree,
+        at,
+        |rows| {
+            let tune = Tune::at(&tree.knobs, plan_target(tree, rows));
+            let waves = tune
+                .waves_per_eu()
+                .map(|w| w.min(rocm_delta_waves_cap(&tree.chip)));
+            (tune.dec_max_rows(), waves)
+        },
+        Some(rocm_delta_with),
+    )
 }
 
 fn propose_rocm_delta_wy(tree: &Tree, at: T) -> Option<Vec<Draft>> {
