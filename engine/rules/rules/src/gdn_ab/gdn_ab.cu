@@ -1,7 +1,7 @@
-// Fused CUDA GDN decay/rate BF16 decode GEMV.
+// Fused CUDA/HIP GDN decay/rate BF16 decode GEMV.
 #include <tessera/1/core>
 
-#if defined(TESSERA_CUDA)
+#if defined(TESSERA_CUDA) || defined(TESSERA_HIP)
 
 namespace {
 using namespace tessera;
@@ -14,6 +14,15 @@ using namespace tessera;
 #endif
 #ifndef GAB_BLK
 #define GAB_BLK 4
+#endif
+#if defined(TESSERA_HIP)
+#define GAB_BOUNDS __launch_bounds__(GAB_THREADS)
+#define gab_ldg(p) (*(p))
+#define gab_fshr(a, b, sh) ((sh) == 0u ? (a) : (((a) >> (sh)) | ((b) << (32u - (sh)))))
+#else
+#define GAB_BOUNDS __launch_bounds__(GAB_THREADS, GAB_BLK)
+#define gab_ldg(p) __ldg(p)
+#define gab_fshr(a, b, sh) __funnelshift_r((a), (b), (sh))
 #endif
 
 constexpr u32 GAB_THREADS = GAB_WARPS * 32u;
@@ -48,7 +57,7 @@ TESSERA_FN float gab_dot8(const float xv[8], uint4 wv) {
 
 TESSERA_FN void gab_load_mx8(const u8* row_p, u32 i, bool safe_word, float4& w0, float4& w1) {
     const u8* gp = row_p + u64(i >> 5u) * 33ull;
-    u32 eb = __ldg(gp);
+    u32 eb = gab_ldg(gp);
     float sc = __uint_as_float(eb == 0u ? 0x00400000u : (eb == 0xFFu ? 0x7fc00000u : (eb << 23u)));
     const u8* q = gp + 1u + (i & 31u);
     u32 q0, q1;
@@ -56,14 +65,14 @@ TESSERA_FN void gab_load_mx8(const u8* row_p, u32 i, bool safe_word, float4& w0,
         u64 addr = reinterpret_cast<u64>(q);
         const u32* ap = reinterpret_cast<const u32*>(addr & ~3ull);
         u32 sh = static_cast<u32>(addr & 3ull) * 8u;
-        u32 t1 = __ldg(ap + 1u);
-        q0 = __funnelshift_r(__ldg(ap), t1, sh);
-        q1 = __funnelshift_r(t1, __ldg(ap + 2u), sh);
+        u32 t1 = gab_ldg(ap + 1u);
+        q0 = gab_fshr(gab_ldg(ap), t1, sh);
+        q1 = gab_fshr(t1, gab_ldg(ap + 2u), sh);
     } else {
-        q0 = u32(__ldg(q)) | (u32(__ldg(q + 1u)) << 8u) | (u32(__ldg(q + 2u)) << 16u) |
-             (u32(__ldg(q + 3u)) << 24u);
-        q1 = u32(__ldg(q + 4u)) | (u32(__ldg(q + 5u)) << 8u) | (u32(__ldg(q + 6u)) << 16u) |
-             (u32(__ldg(q + 7u)) << 24u);
+        q0 = u32(gab_ldg(q)) | (u32(gab_ldg(q + 1u)) << 8u) | (u32(gab_ldg(q + 2u)) << 16u) |
+             (u32(gab_ldg(q + 3u)) << 24u);
+        q1 = u32(gab_ldg(q + 4u)) | (u32(gab_ldg(q + 5u)) << 8u) | (u32(gab_ldg(q + 6u)) << 16u) |
+             (u32(gab_ldg(q + 7u)) << 24u);
     }
     w0 = prim::from_e4m3x4(q0);
     w1 = prim::from_e4m3x4(q1);
@@ -104,11 +113,15 @@ TESSERA_FN void gab_load_x8(const u8* __restrict__ x, u64 off, float xv[8]) {
 }
 
 TESSERA_FN float gab_warp_sum(float v) {
+#if defined(TESSERA_CUDA)
 #pragma unroll
     for (u32 off = 16u; off > 0u; off >>= 1u) {
         v += __shfl_down_sync(0xFFFFFFFFu, v, off);
     }
     return v;
+#else
+    return prim::wave_sum_f32(v);
+#endif
 }
 
 TESSERA_FN void gab_emit(bool is_b, u8* rate_out, u8* decay_out, const u8* dt_bias,
@@ -219,7 +232,7 @@ using tessera::u16;
 using tessera::u32;
 using tessera::u8;
 
-extern "C" __global__ __launch_bounds__(GAB_THREADS, GAB_BLK) void cuda_gdn_ab_f32(
+extern "C" __global__ GAB_BOUNDS void cuda_gdn_ab_f32(
     const u8* __restrict__ x, const u16* __restrict__ wa, const u16* __restrict__ wb,
     const u8* __restrict__ dt_bias, const u8* __restrict__ a_log, u8* __restrict__ rate_out,
     u8* __restrict__ decay_out, u32 n, u32 k, float decay_scale, u32 flags) {
@@ -227,7 +240,7 @@ extern "C" __global__ __launch_bounds__(GAB_THREADS, GAB_BLK) void cuda_gdn_ab_f
                           dt_bias, a_log, rate_out, decay_out, n, k, decay_scale, flags);
 }
 
-extern "C" __global__ __launch_bounds__(GAB_THREADS, GAB_BLK) void cuda_gdn_ab_bf16(
+extern "C" __global__ GAB_BOUNDS void cuda_gdn_ab_bf16(
     const u8* __restrict__ x, const u16* __restrict__ wa, const u16* __restrict__ wb,
     const u8* __restrict__ dt_bias, const u8* __restrict__ a_log, u8* __restrict__ rate_out,
     u8* __restrict__ decay_out, u32 n, u32 k, float decay_scale, u32 flags) {
@@ -235,18 +248,22 @@ extern "C" __global__ __launch_bounds__(GAB_THREADS, GAB_BLK) void cuda_gdn_ab_b
                          dt_bias, a_log, rate_out, decay_out, n, k, decay_scale, flags);
 }
 
-extern "C" __global__ __launch_bounds__(GAB_THREADS, GAB_BLK) void cuda_gdn_ab_mxfp8_f32(
+extern "C" __global__ GAB_BOUNDS void gdn_ab_mxfp8_f32(
     const u8* __restrict__ x, const u8* __restrict__ wa, const u8* __restrict__ wb,
     const u8* __restrict__ dt_bias, const u8* __restrict__ a_log, u8* __restrict__ rate_out,
     u8* __restrict__ decay_out, u32 n, u32 k, float decay_scale, u32 flags) {
     gab_run<false, true>(x, wa, wb, dt_bias, a_log, rate_out, decay_out, n, k, decay_scale, flags);
 }
 
-extern "C" __global__ __launch_bounds__(GAB_THREADS, GAB_BLK) void cuda_gdn_ab_mxfp8_bf16(
+extern "C" __global__ GAB_BOUNDS void gdn_ab_mxfp8_bf16(
     const u8* __restrict__ x, const u8* __restrict__ wa, const u8* __restrict__ wb,
     const u8* __restrict__ dt_bias, const u8* __restrict__ a_log, u8* __restrict__ rate_out,
     u8* __restrict__ decay_out, u32 n, u32 k, float decay_scale, u32 flags) {
     gab_run<true, true>(x, wa, wb, dt_bias, a_log, rate_out, decay_out, n, k, decay_scale, flags);
 }
+
+#undef GAB_BOUNDS
+#undef gab_ldg
+#undef gab_fshr
 
 #endif

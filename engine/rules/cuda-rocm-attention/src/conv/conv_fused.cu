@@ -1,10 +1,16 @@
-// Fused CUDA decode causal conv with SiLU and RMS.
+// Fused CUDA/HIP decode causal conv with SiLU and RMS.
 
 #include <tessera/1/core>
 
 using namespace tessera;
 
-#if defined(TESSERA_CUDA)
+#if defined(TESSERA_CUDA) || defined(TESSERA_HIP)
+
+#if defined(TESSERA_HIP)
+#define CF_BOUNDS __launch_bounds__(32)
+#else
+#define CF_BOUNDS __launch_bounds__(32, 8)
+#endif
 
 namespace {
 
@@ -95,7 +101,11 @@ TESSERA_FN float4 finish_post(float4 sum, float eps, float scale, u32 rms_dim) {
     }
     float ss = fmaf(y.x, y.x, fmaf(y.y, y.y, fmaf(y.z, y.z, y.w * y.w)));
     for (u32 off = rms_dim >> 3u; off > 0u; off >>= 1u) {
+#if defined(TESSERA_CUDA)
         ss += __shfl_xor_sync(0xFFFFFFFFu, ss, int(off));
+#else
+        ss += prim::wave_xor_f32(ss, off);
+#endif
     }
     float inv = rsqrtf(ss / float(rms_dim) + eps);
     return make_float4(
@@ -190,7 +200,11 @@ TESSERA_FN void rows_fused_impl(
     bool seen = false;
     for (u64 b = 0ull; b < rows; b += WARP_SZ) {
         bool hit = (b + lane < rows) && (slots[b + lane] == s);
+#if defined(TESSERA_CUDA)
         u32 mask = __ballot_sync(0xFFFFFFFFu, hit);
+#else
+        u32 mask = u32(__ballot(hit));
+#endif
         while (mask != 0u) {
             u64 r = b + u64(__ffs(mask) - 1);
             mask &= mask - 1u;
@@ -248,7 +262,7 @@ TESSERA_FN void fused_body(
 
 }  // namespace
 
-extern "C" __global__ __launch_bounds__(32, 8) void cf_row1_commit(
+extern "C" __global__ CF_BOUNDS void cf_row1_commit(
     const float* __restrict__ x, const u32* __restrict__ slots, const u32* __restrict__ positions,
     const float* state, float* keep, u32 rows, u32 seqs, u32 width, u32 hist) {
     if (rows == 0u) return;
@@ -261,7 +275,7 @@ extern "C" __global__ __launch_bounds__(32, 8) void cf_row1_commit(
     shift_history(state, keep, base, width, hist, pos, ld_f4(x + c));
 }
 
-extern "C" __global__ __launch_bounds__(32, 8) void cf_rows_commit(
+extern "C" __global__ CF_BOUNDS void cf_rows_commit(
     const float* __restrict__ x, const u32* __restrict__ slots, const u32* __restrict__ positions,
     const float* state, float* keep, u32 rows, u32 seqs, u32 width, u32 hist) {
     (void)hist;
@@ -271,7 +285,7 @@ extern "C" __global__ __launch_bounds__(32, 8) void cf_rows_commit(
 }
 
 #define CF_FUSED_ENTRY(NAME, W_BF16, POST_RMS, ROWS)                                               \
-extern "C" __global__ __launch_bounds__(32, 8) void NAME(                                          \
+extern "C" __global__ CF_BOUNDS void NAME(                                                         \
     const float* __restrict__ x, const u8* __restrict__ w, const u32* __restrict__ slots,          \
     const u32* __restrict__ positions, const float* state, float* __restrict__ out, float* keep,   \
     float eps, float scale, u32 rows, u32 seqs, u32 width, u32 taps, u32 dilation, u32 rms_dim) {  \
@@ -323,7 +337,7 @@ TESSERA_FN void tri_impl(
 }
 
 #define CF_TRI_ENTRY(NAME, W_BF16, ROWS)                                                           \
-extern "C" __global__ __launch_bounds__(32, 8) void NAME(                                          \
+extern "C" __global__ CF_BOUNDS void NAME(                                                         \
     const u32* __restrict__ slots, const u32* __restrict__ positions,                              \
     const float* __restrict__ x0, const u8* __restrict__ w0, float* st0,                           \
     const float* __restrict__ x1, const u8* __restrict__ w1, float* st1,                           \
@@ -342,5 +356,9 @@ CF_TRI_ENTRY(cf_row1_tri_f32, false, false)
 CF_TRI_ENTRY(cf_row1_tri_bf16, true, false)
 CF_TRI_ENTRY(cf_rows_tri_f32, false, true)
 CF_TRI_ENTRY(cf_rows_tri_bf16, true, true)
+
+#undef CF_BOUNDS
+#undef CF_FUSED_ENTRY
+#undef CF_TRI_ENTRY
 
 #endif

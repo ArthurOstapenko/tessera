@@ -1,14 +1,18 @@
-//! Fused CUDA HyperConn up-mix projection kernel rule.
+//! Fused CUDA/ROCm HyperConn up-mix projection kernel rule.
 
 use super::{HC_STREAMS, MAX_DIM, MAX_ROWS, PORT, THREADS, UP_MIX_SMEM, base};
 use crate::kit::{flag_bf16, flag_bytes, form_bf16, plan_target};
-use tessera_device::{Backend, cuda_rule, needs};
+use tessera_device::{Backend, cuda_rule, needs, rocm_rule};
 use tessera_graph::{Act, Op, Order, Stage, View};
 use tessera_lower::form::{BF16_FORM, Load as Stored};
 use tessera_lower::{
     Arg, Compute, Draft, GUESS, Kernel, Launch, Load, Needs, Ops, Shape, Source, Step, T, Term,
     Tree, load_key,
 };
+
+tessera_device::device_module!(
+    rocm_text = Rocm("hc_mix.kernel", include_str!("../hc_mix.cu"), &[])
+);
 
 const DEC_M1_COL_TILE: usize = 2;
 const DEC_COL_TILE: usize = 8;
@@ -30,10 +34,10 @@ fn dec_mr(rows: usize, down_bf16: bool) -> Option<usize> {
     }
 }
 
-/// Fused CUDA `mean_hc(hn * sigmoid(down @ w_up))` for 4-stream HyperConn.
+/// Fused `mean_hc(hn * sigmoid(down @ w_up))` for 4-stream HyperConn.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = "cuda_hc_up_mix",
+    name = if self.rocm { "rocm_hc_up_mix" } else { "cuda_hc_up_mix" },
     sizes = [self.rows, self.hidden, self.k],
     work = self.rows * HC_STREAMS * self.hidden * self.k,
     guess = GUESS * 0.25,
@@ -44,7 +48,7 @@ fn dec_mr(rows: usize, down_bf16: bool) -> Option<usize> {
     source = hc_up_mix_source(self),
     launches = hc_up_mix_launches,
     load = hc_up_mix_load,
-    load_key = load_key((self.rows, self.hidden, self.k, self.flags, self.tune)),
+    load_key = load_key((self.rows, self.hidden, self.k, self.flags, self.tune, self.rocm)),
 )]
 struct HcUpMix {
     rows: usize,
@@ -53,14 +57,16 @@ struct HcUpMix {
     /// Bitmask: bit0=down_bf16, bit1=hn_bf16, bit2=out_bf16.
     flags: u8,
     tune: base::Tune,
+    rocm: bool,
 }
 
 fn hc_up_mix_needs(k: &HcUpMix) -> Needs {
     let smem = dec_mr(k.rows, flag_bf16(k.flags, 0))
         .map_or(UP_MIX_SMEM, |mr| mr * HC_STREAMS * dec_col_tile(mr) * 4);
+    let backend = if k.rocm { Backend::Rocm } else { Backend::Cuda };
     Needs {
-        bf16_tile: true,
-        ..needs(Backend::Cuda, smem, THREADS)
+        bf16_tile: !k.rocm,
+        ..needs(backend, smem, THREADS)
     }
 }
 
@@ -75,7 +81,11 @@ fn hc_up_mix_source(k: &HcUpMix) -> Source {
         (None, true) => "cuda_hc_up_mix_bf16",
         (None, false) => "cuda_hc_up_mix_f32",
     };
-    PORT.source(k.tune, sym)
+    if k.rocm {
+        Source::rocm(rocm_text(), sym)
+    } else {
+        PORT.source(k.tune, sym)
+    }
 }
 
 fn hc_up_mix_accepts(k: &HcUpMix, i: usize, f: &dyn Stored) -> bool {
@@ -165,7 +175,7 @@ fn hc_up_mix_load(k: &HcUpMix, _: usize) -> Option<Load> {
     })
 }
 
-fn check_hc_up_mix(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
+fn check_with(tree: &Tree, at: T, rocm: bool) -> Option<Result<Vec<Draft>, String>> {
     let node = tree.node(at);
     let Term::Op(Op::Mean(axis)) = node.term else {
         return None;
@@ -247,6 +257,9 @@ fn check_hc_up_mix(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         ) else {
             continue;
         };
+        if rocm && dec_mr(rows, d_bf16).is_none() {
+            continue;
+        }
         if dec_mr(rows, d_bf16).is_none() && !d_bf16 && tree.compute_at(mat_id) != Compute::Bf16 {
             continue;
         }
@@ -257,6 +270,7 @@ fn check_hc_up_mix(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
             k,
             flags,
             tune: PORT.tune(&tree.knobs, &plan_target(tree, rows)),
+            rocm,
         };
         return Some(Ok(vec![Draft::new(
             kernel,
@@ -267,4 +281,13 @@ fn check_hc_up_mix(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     None
 }
 
+fn check_hc_up_mix(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
+    check_with(tree, at, false)
+}
+
+fn check_rocm(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
+    check_with(tree, at, true)
+}
+
 cuda_rule!("cuda_hc_up_mix", check = check_hc_up_mix);
+rocm_rule!("rocm_hc_up_mix", check = check_rocm);

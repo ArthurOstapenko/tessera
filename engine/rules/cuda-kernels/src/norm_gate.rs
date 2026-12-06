@@ -1,12 +1,17 @@
-//! Fused CUDA RMSNorm with output activation gate.
+//! Fused CUDA/ROCm RMSNorm with output activation gate.
 
 use crate::kit::{flag_bf16, flag_bytes, form_bf16, kernel_file, target};
+use tessera_device::{Backend, needs, rocm_rule};
 use tessera_graph::{Act, Op, Order, Stage, View};
 use tessera_lower::form::{Load as Stored, plain, writable};
 use tessera_lower::{
     Arg, Draft, GUESS, Kernel, Launch, Load, Needs, Ops, Shape, Source, Step, T, Term, Tree,
     load_key,
 };
+
+tessera_device::device_module!(
+    rocm_text = Rocm("norm_gate.kernel", include_str!("norm_gate.cu"), &[])
+);
 
 const WARP_LANES: usize = 32;
 pub(crate) const SMALL_ROW_LIMIT: usize = 256;
@@ -26,18 +31,22 @@ fn pick_entry(warps: usize, flags: u8) -> &'static str {
     }
 }
 
-fn kernel_name(flags: u8) -> &'static str {
-    match flags {
-        0b0000 => "norm_gate_cuda",
-        0b0010 => "norm_gate_cuda_wbf16",
-        0b1111 => "norm_gate_cuda_bf16",
-        _ => "norm_gate_cuda_mixed",
+fn kernel_name(rocm: bool, flags: u8) -> &'static str {
+    match (rocm, flags) {
+        (true, 0b0000) => "norm_gate_rocm",
+        (true, 0b0010) => "norm_gate_rocm_wbf16",
+        (true, 0b1111) => "norm_gate_rocm_bf16",
+        (true, _) => "norm_gate_rocm_mixed",
+        (false, 0b0000) => "norm_gate_cuda",
+        (false, 0b0010) => "norm_gate_cuda_wbf16",
+        (false, 0b1111) => "norm_gate_cuda_bf16",
+        (false, _) => "norm_gate_cuda_mixed",
     }
 }
 
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = kernel_name(self.flags),
+    name = kernel_name(self.rocm, self.flags),
     sizes = [self.rows, self.width, usize::from(self.silu)],
     work = self.rows * self.width,
     guess = GUESS * 0.2,
@@ -56,6 +65,7 @@ fn kernel_name(flags: u8) -> &'static str {
         self.silu,
         self.flags,
         self.tune,
+        self.rocm,
     )),
     row_slice = (rows, 1, 1, 5, 0, 0), stream_io = (if self.width == 128 { 5 } else { 4 }, 0),
 )]
@@ -68,10 +78,15 @@ struct NormGateCuda {
     /// Bitmask: bit0=x, bit1=w, bit2=z, bit3=out BF16 flags.
     flags: u8,
     tune: base::Tune,
+    rocm: bool,
 }
 
 fn ng_needs(k: &NormGateCuda) -> Needs {
-    PORT.module.needs(0, k.warps * WARP_LANES)
+    if k.rocm {
+        needs(Backend::Rocm, 0, k.warps * WARP_LANES)
+    } else {
+        PORT.module.needs(0, k.warps * WARP_LANES)
+    }
 }
 
 fn ng_accepts(k: &NormGateCuda, input: usize, form: &dyn Stored) -> bool {
@@ -87,7 +102,12 @@ fn ng_emits(k: &NormGateCuda, form: &dyn Stored) -> bool {
 }
 
 fn ng_source(k: &NormGateCuda) -> Source {
-    PORT.source(k.tune, pick_entry(k.warps, k.flags))
+    let entry = pick_entry(k.warps, k.flags);
+    if k.rocm {
+        Source::rocm(rocm_text(), entry)
+    } else {
+        PORT.source(k.tune, entry)
+    }
 }
 
 fn ng_load(k: &NormGateCuda, _: usize) -> Option<Load> {
@@ -265,7 +285,12 @@ fn match_site(tree: &Tree, at: T) -> Option<NgSite> {
     None
 }
 
-fn propose(tree: &Tree, at: T, port: &'static base::Port) -> Option<Result<Vec<Draft>, String>> {
+fn propose_with(
+    tree: &Tree,
+    at: T,
+    port: &'static base::Port,
+    rocm: bool,
+) -> Option<Result<Vec<Draft>, String>> {
     let site = match_site(tree, at)?;
     let kernel = NormGateCuda {
         rows: site.rows,
@@ -275,12 +300,21 @@ fn propose(tree: &Tree, at: T, port: &'static base::Port) -> Option<Result<Vec<D
         silu: site.silu,
         flags: site.flags,
         tune: port.tune(&tree.knobs, &target(tree, site.rows)),
+        rocm,
     };
     Some(Ok(vec![Draft::new(
         kernel,
         [site.x, site.w, site.z],
         site.rows * site.width,
     )]))
+}
+
+fn propose(tree: &Tree, at: T, port: &'static base::Port) -> Option<Result<Vec<Draft>, String>> {
+    propose_with(tree, at, port, false)
+}
+
+fn propose_rocm(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
+    propose_with(tree, at, &PORT, true)
 }
 
 kernel_file! {
@@ -294,3 +328,5 @@ kernel_file! {
         w4_min_groups: NG_W4_MIN_GROUPS = 4;
     }
 }
+
+rocm_rule!("norm_gate_rocm", check = propose_rocm);

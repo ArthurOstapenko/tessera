@@ -66,11 +66,13 @@ pub(crate) fn pick_ks(knobs: &Knobs, target: Target<'_>, s: &Coded) -> usize {
 }
 
 fn decode_entry(s: &Coded, book: u32, grouped: bool) -> &'static str {
-    match (grouped, s.turned && book == 2) {
-        (false, true) => "rocm_pick_pmcgx_t",
-        (false, false) => "rocm_pick_gen",
-        (true, true) => "rocm_pick_grp_pmcgxt",
-        (true, false) => "rocm_pick_grp_gen",
+    match (grouped, s.turned, book) {
+        (false, true, 2) => "rocm_pick_pmcgx_t",
+        (false, true, 1) => "rocm_pick_mul1_t",
+        (false, _, _) => "rocm_pick_gen",
+        (true, true, 2) => "rocm_pick_grp_pmcgxt",
+        (true, true, 1) => "rocm_pick_grp_mul1t",
+        (true, _, _) => "rocm_pick_grp_gen",
     }
 }
 
@@ -88,15 +90,19 @@ fn decode_name(s: &Coded, grouped: bool, ks: usize) -> &'static str {
 }
 
 fn prefill_entry(k: &RocmPickedPrefill) -> &'static str {
-    match (k.site.turned && k.book == 2, k.bm) {
-        (true, 16) => "rocm_pick_pf16_pmcgx",
-        (true, 32) => "rocm_pick_pf32_pmcgx",
-        (true, 64) => "rocm_pick_pf64_pmcgx",
-        (true, _) => "rocm_pick_pf128_pmcgx",
-        (false, 16) => "rocm_pick_pf16_gen",
-        (false, 32) => "rocm_pick_pf32_gen",
-        (false, 64) => "rocm_pick_pf64_gen",
-        (false, _) => "rocm_pick_pf128_gen",
+    match (k.site.turned, k.book, k.bm) {
+        (true, 2, 16) => "rocm_pick_pf16_pmcgx",
+        (true, 2, 32) => "rocm_pick_pf32_pmcgx",
+        (true, 2, 64) => "rocm_pick_pf64_pmcgx",
+        (true, 2, _) => "rocm_pick_pf128_pmcgx",
+        (true, 1, 16) => "rocm_pick_pf16_mul1",
+        (true, 1, 32) => "rocm_pick_pf32_mul1",
+        (true, 1, 64) => "rocm_pick_pf64_mul1",
+        (true, 1, _) => "rocm_pick_pf128_mul1",
+        (_, _, 16) => "rocm_pick_pf16_gen",
+        (_, _, 32) => "rocm_pick_pf32_gen",
+        (_, _, 64) => "rocm_pick_pf64_gen",
+        _ => "rocm_pick_pf128_gen",
     }
 }
 

@@ -33,11 +33,15 @@ fn glu_name(bm: usize, ks: usize) -> &'static str {
     }
 }
 
-fn glu_entry(bm: usize) -> &'static str {
-    match bm {
-        0 => "rocm_pick_glu_pmcgxt",
-        GROUPED_BM => "rocm_pick_glu_grpt",
-        16 => "rocm_pick_glu_pf16_pmcgx",
+fn glu_entry(bm: usize, book: u32) -> &'static str {
+    match (book, bm) {
+        (1, 0) => "rocm_pick_glu_mul1t",
+        (1, GROUPED_BM) => "rocm_pick_glu_grpm1",
+        (1, 16) => "rocm_glu_pf16_mul1",
+        (1, _) => "rocm_glu_pf32_mul1",
+        (_, 0) => "rocm_pick_glu_pmcgxt",
+        (_, GROUPED_BM) => "rocm_pick_glu_grpt",
+        (_, 16) => "rocm_pick_glu_pf16_pmcgx",
         _ => "rocm_pick_glu_pf32_pmcgx",
     }
 }
@@ -60,7 +64,7 @@ fn glu_smem(bm: usize) -> usize {
         rocm_glu_source(),
         "ROCM_GLU_WAVES",
         self.min_blocks,
-        glu_entry(self.bm),
+        glu_entry(self.bm, self.book),
     ),
     launches = glu_launches,
     load = glu_load,
@@ -72,7 +76,7 @@ fn glu_smem(bm: usize) -> usize {
         self.gate.repeat,
         (self.gate.post, self.up.post),
         (self.gate.form.name(), self.up.form.name()),
-        (self.bm, self.ks),
+        (self.bm, self.ks, self.book),
     )),
     unproven,
 )]
@@ -81,6 +85,7 @@ struct RocmPickGlu {
     up: Coded,
     gbits: u32,
     ubits: u32,
+    book: u32,
     bm: usize,
     ks: usize,
     min_blocks: Option<usize>,
@@ -249,7 +254,7 @@ fn glu_red_launches(r: &RocmPickGluReduce, step: &Step) -> Vec<Launch> {
 }
 
 /// The up site of `gate` with shared inputs and routing.
-fn up_site(tree: &Tree, gate: &Coded, greads: &[T]) -> Option<(Coded, Vec<T>, u32)> {
+fn up_site(tree: &Tree, gate: &Coded, greads: &[T], gbook: u32) -> Option<(Coded, Vec<T>, u32)> {
     let other = *greads.get(5)?;
     if tree.root(other) {
         return None;
@@ -260,7 +265,7 @@ fn up_site(tree: &Tree, gate: &Coded, greads: &[T]) -> Option<(Coded, Vec<T>, u3
     }
     let name = up.form.name();
     let (ubits, ubook) = parse_form(name).or_else(|| parse_mix_form(name).map(|b| (0, b)))?;
-    let same = ubook == 2
+    let same = ubook == gbook
         && greads[0] == ureads[0]
         && greads[2] == ureads[2]
         && (gate.rows, gate.n, gate.k) == (up.rows, up.n, up.k)
@@ -268,7 +273,7 @@ fn up_site(tree: &Tree, gate: &Coded, greads: &[T]) -> Option<(Coded, Vec<T>, u3
     same.then_some((up, ureads, ubits))
 }
 
-/// Fuses a rotated PMCGX gate, SwiGLU and up matmul.
+/// Fuses rotated gate, SwiGLU and up matmuls.
 pub(crate) fn propose_glu(
     tree: &Tree,
     gate: &Coded,
@@ -276,10 +281,10 @@ pub(crate) fn propose_glu(
     gbits: u32,
     gbook: u32,
 ) -> Option<Vec<Draft>> {
-    if !gate.turned || gbook != 2 || !matches!(gate.post, 2 | 4 | 7) {
+    if !gate.turned || !matches!(gbook, 1 | 2) || !matches!(gate.post, 2 | 4 | 7) {
         return None;
     }
-    let (up, ureads, ubits) = up_site(tree, gate, greads)?;
+    let (up, ureads, ubits) = up_site(tree, gate, greads, gbook)?;
     let target = plan_target(tree, gate.rows);
     let tune = Tune::at(&tree.knobs, target);
     let min_blocks = tune.waves_per_eu();
@@ -291,6 +296,7 @@ pub(crate) fn propose_glu(
         up,
         gbits,
         ubits,
+        book: gbook,
         bm,
         ks,
         min_blocks,

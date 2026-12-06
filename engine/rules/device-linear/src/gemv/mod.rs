@@ -45,6 +45,9 @@ tessera_lower::knob_table! {
     narrow4_max_n = 512, knob 1..=2048;
     coop_min_k = 1024, knob 256..=8192;
     max_groups = 80, knob 40..=65535;
+    max_groups = 192, chip "gfx1100";
+    max_groups = 120, chip "gfx1101";
+    max_groups = 128, chip "gfx1201";
 }
 
 const GEMV: &str = include_str!("gemv.cu");

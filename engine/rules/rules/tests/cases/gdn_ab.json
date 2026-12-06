@@ -211,7 +211,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.25},
     "spread": [],
-    "want": {"pick": {"kernel": "cuda_gdn_ab", "entry": "cuda_gdn_ab_mxfp8_bf16"}},
+    "want": {"pick": {"kernel": "cuda_gdn_ab", "entry": "gdn_ab_mxfp8_bf16"}},
     "tol": {"abs": 0.04, "peak": 0.0}
   },
   {
@@ -226,7 +226,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.25},
     "spread": [],
-    "want": {"pick": {"kernel": "cuda_gdn_ab", "entry": "cuda_gdn_ab_mxfp8_bf16"}},
+    "want": {"pick": {"kernel": "cuda_gdn_ab", "entry": "gdn_ab_mxfp8_bf16"}},
     "tol": {"abs": 0.04, "peak": 0.0}
   },
   {
@@ -241,7 +241,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.25},
     "spread": [],
-    "want": {"pick": {"kernel": "cuda_gdn_ab", "entry": "cuda_gdn_ab_mxfp8_bf16"}},
+    "want": {"pick": {"kernel": "cuda_gdn_ab", "entry": "gdn_ab_mxfp8_bf16"}},
     "tol": {"abs": 0.04, "peak": 0.0}
   },
   {
@@ -256,7 +256,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.25},
     "spread": [],
-    "want": {"pick": {"kernel": "cuda_gdn_ab", "entry": "cuda_gdn_ab_mxfp8_f32"}},
+    "want": {"pick": {"kernel": "cuda_gdn_ab", "entry": "gdn_ab_mxfp8_f32"}},
     "tol": {"abs": 0.0001, "peak": 0.0}
   },
   {
@@ -271,7 +271,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.25},
     "spread": [],
-    "want": {"pick": {"kernel": "cuda_gdn_ab", "entry": "cuda_gdn_ab_mxfp8_f32"}},
+    "want": {"pick": {"kernel": "cuda_gdn_ab", "entry": "gdn_ab_mxfp8_f32"}},
     "tol": {"abs": 0.04, "peak": 0.0}
   },
   {
@@ -286,7 +286,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.25},
     "spread": [],
-    "want": {"pick": {"kernel": "cuda_gdn_ab", "entry": "cuda_gdn_ab_mxfp8_f32"}},
+    "want": {"pick": {"kernel": "cuda_gdn_ab", "entry": "gdn_ab_mxfp8_f32"}},
     "tol": {"abs": 0.0001, "peak": 0.0}
   },
   {
@@ -302,7 +302,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.25},
     "spread": [],
-    "want": {"pick": {"kernel": "cuda_gdn_ab", "entry": "cuda_gdn_ab_mxfp8_bf16"}},
+    "want": {"pick": {"kernel": "cuda_gdn_ab", "entry": "gdn_ab_mxfp8_bf16"}},
     "tol": {"abs": 0.04, "peak": 0.0}
   },
   {
@@ -318,7 +318,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.25},
     "spread": [],
-    "want": {"pick": {"kernel": "cuda_gdn_ab", "entry": "cuda_gdn_ab_mxfp8_bf16"}},
+    "want": {"pick": {"kernel": "cuda_gdn_ab", "entry": "gdn_ab_mxfp8_bf16"}},
     "tol": {"abs": 0.04, "peak": 0.0}
   },
   {
@@ -334,7 +334,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.25},
     "spread": [],
-    "want": {"pick": {"kernel": "cuda_gdn_ab", "entry": "cuda_gdn_ab_mxfp8_bf16"}},
+    "want": {"pick": {"kernel": "cuda_gdn_ab", "entry": "gdn_ab_mxfp8_bf16"}},
     "tol": {"abs": 0.04, "peak": 0.0}
   },
   {
@@ -350,7 +350,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.25},
     "spread": [],
-    "want": {"pick": {"kernel": "cuda_gdn_ab", "entry": "cuda_gdn_ab_mxfp8_f32"}},
+    "want": {"pick": {"kernel": "cuda_gdn_ab", "entry": "gdn_ab_mxfp8_f32"}},
     "tol": {"abs": 0.0001, "peak": 0.0}
   },
   {
@@ -366,7 +366,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.25},
     "spread": [],
-    "want": {"pick": {"kernel": "cuda_gdn_ab", "entry": "cuda_gdn_ab_mxfp8_f32"}},
+    "want": {"pick": {"kernel": "cuda_gdn_ab", "entry": "gdn_ab_mxfp8_f32"}},
     "tol": {"abs": 0.04, "peak": 0.0}
   },
   {
@@ -382,7 +382,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.25},
     "spread": [],
-    "want": {"pick": {"kernel": "cuda_gdn_ab", "entry": "cuda_gdn_ab_mxfp8_f32"}},
+    "want": {"pick": {"kernel": "cuda_gdn_ab", "entry": "gdn_ab_mxfp8_f32"}},
     "tol": {"abs": 0.0001, "peak": 0.0}
   }
 ]

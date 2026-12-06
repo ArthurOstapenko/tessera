@@ -1,11 +1,11 @@
 //! Fused CUDA HyperConn residual injection and grouped RMSNorm.
 
 use crate::kit::{flag_bf16, flag_bytes, form_bf16, kernel_file, plan_target, strip_reshapes};
-use tessera_device::{Backend, cuda_rule, needs};
+use tessera_device::{Backend, cuda_rule, needs, rocm_rule};
 use tessera_graph::{Act, Op, Order, Stage, View};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
-    Arg, Draft, GUESS, Kernel, Launch, Load, Shape, Step, T, Term, Tree, load_key,
+    Arg, Draft, GUESS, Kernel, Launch, Load, Shape, Source, Step, T, Term, Tree, load_key,
 };
 
 const THREADS: usize = 256;
@@ -16,6 +16,8 @@ const MAX_HC: usize = 16;
 pub(super) const MAX_INJ: usize = 16;
 
 mod inject;
+
+tessera_device::device_module!(rocm_text = Rocm("hc_post.kernel", include_str!("hc_post.cu"), &[]));
 
 kernel_file! {
     file = "hc_post.cu",
@@ -52,18 +54,18 @@ fn post_items(rows: usize, hidden: usize) -> usize {
 /// Fused CUDA HyperConn stream residual injection without materialized expands.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = "cuda_hc_post",
+    name = if self.rocm { "rocm_hc_post" } else { "cuda_hc_post" },
     sizes = [self.rows, self.hc, self.hidden],
     work = self.rows * self.hc * self.hidden,
     guess = GUESS * 0.25,
     order = Order::PerConfig,
     accepts = hc_post_accepts,
     emits = hc_post_emits,
-    needs = needs(Backend::Cuda, 0, THREADS),
-    source = PORT.source(self.tune, entry_name(false, self.gated, self.flags)),
+    needs = needs(if self.rocm { Backend::Rocm } else { Backend::Cuda }, 0, THREADS),
+    source = hc_source(self.rocm, self.tune, entry_name(false, self.gated, self.flags)),
     launches = hc_post_launches,
     load = hc_post_load,
-    load_key = load_key((self.rows, self.hc, self.hidden, self.flags, self.gated, self.tune)),
+    load_key = load_key((self.rows, self.hc, self.hidden, self.flags, self.gated, self.tune, self.rocm)),
 )]
 struct HcPost {
     rows: usize,
@@ -73,6 +75,15 @@ struct HcPost {
     flags: u8,
     gated: bool,
     tune: base::Tune,
+    rocm: bool,
+}
+
+fn hc_source(rocm: bool, tune: base::Tune, entry: &'static str) -> Source {
+    if rocm {
+        Source::rocm(rocm_text(), entry)
+    } else {
+        PORT.source(tune, entry)
+    }
 }
 
 fn entry_name(norm: bool, gated: bool, flags: u8) -> &'static str {
@@ -322,10 +333,11 @@ fn match_hc_post(tree: &Tree, at: T) -> Option<PostMatch> {
     None
 }
 
-fn check_hc_post(
+fn check_post_with(
     tree: &Tree,
     at: T,
     port: &'static base::Port,
+    rocm: bool,
 ) -> Option<Result<Vec<Draft>, String>> {
     let m = match_hc_post(tree, at)?;
     let items = m.rows.checked_mul(row_items(m.hidden))?;
@@ -347,14 +359,27 @@ fn check_hc_post(
         flags,
         gated,
         tune: port.tune(&tree.knobs, &plan_target(tree, m.rows)),
+        rocm,
     };
     Some(Ok(vec![Draft::new(k, reads, m.total)]))
 }
 
-/// Fused CUDA `hyper_next = hyper + expand(y) * expand(inj)` + `grouped_norm(hyper_next, gain, eps)`.
+fn check_hc_post(
+    tree: &Tree,
+    at: T,
+    port: &'static base::Port,
+) -> Option<Result<Vec<Draft>, String>> {
+    check_post_with(tree, at, port, false)
+}
+
+fn check_post_rocm(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
+    check_post_with(tree, at, &PORT, true)
+}
+
+/// Fused HyperConn residual injection and grouped RMSNorm.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = "cuda_hc_post_norm",
+    name = if self.rocm { "rocm_hc_post_norm" } else { "cuda_hc_post_norm" },
     sizes = [self.rows, self.hc, self.hidden],
     work = self.rows * self.hc * self.hidden,
     guess = GUESS * 0.15,
@@ -362,11 +387,11 @@ fn check_hc_post(
     accepts = hc_pn_accepts,
     emits = hc_pn_emits,
     emits_at = hc_pn_emits_at,
-    needs = needs(Backend::Cuda, NORM_SMEM, NORM_THREADS),
-    source = PORT.source(self.tune, entry_name(true, self.gated, self.flags)),
+    needs = needs(if self.rocm { Backend::Rocm } else { Backend::Cuda }, NORM_SMEM, NORM_THREADS),
+    source = hc_source(self.rocm, self.tune, entry_name(true, self.gated, self.flags)),
     launches = hc_pn_launches,
     load = hc_pn_load,
-    load_key = load_key((self.rows, self.hc, self.hidden, self.flags, self.gated, self.tune)),
+    load_key = load_key((self.rows, self.hc, self.hidden, self.flags, self.gated, self.tune, self.rocm)),
     row_slice = (rows, 1, 1, 0b11_0111, 0, 0), stream_io = (if (self.hidden & 7) == 0 && self.hidden <= 2560 { 0b01_0011 } else { 0 }, if (self.hidden & 7) == 0 && self.hidden <= 2560 { 2 } else { 0 }),
 )]
 struct HcPostNorm {
@@ -378,6 +403,7 @@ struct HcPostNorm {
     flags: u8,
     gated: bool,
     tune: base::Tune,
+    rocm: bool,
 }
 
 fn hc_pn_accepts(k: &HcPostNorm, i: usize, f: &dyn Stored) -> bool {
@@ -541,7 +567,7 @@ fn match_hc_post_norm(tree: &Tree, at: T) -> Option<PostNormMatch> {
     None
 }
 
-fn check_hc_post_norm(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
+fn check_pn_with(tree: &Tree, at: T, rocm: bool) -> Option<Result<Vec<Draft>, String>> {
     let m = match_hc_post_norm(tree, at)?;
     let reads = match m.pm.gated {
         Some((y2, gate, _, _)) => vec![m.pm.hyper, m.pm.y, m.pm.inj, m.gain_id, y2, gate],
@@ -555,9 +581,20 @@ fn check_hc_post_norm(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> 
         flags: m.flags,
         gated: m.gated,
         tune: PORT.tune(&tree.knobs, &plan_target(tree, m.pm.rows)),
+        rocm,
     };
     let draft = Draft::new(kernel, reads, m.pm.total).also(m.post_id, m.pm.total);
     Some(Ok(vec![draft]))
 }
 
+fn check_hc_post_norm(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
+    check_pn_with(tree, at, false)
+}
+
+fn check_pn_rocm(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
+    check_pn_with(tree, at, true)
+}
+
 cuda_rule!("cuda_hc_post_norm", check = check_hc_post_norm);
+rocm_rule!("rocm_hc_post", check = check_post_rocm);
+rocm_rule!("rocm_hc_post_norm", check = check_pn_rocm);

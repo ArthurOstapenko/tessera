@@ -1,6 +1,6 @@
-//! Fused CUDA decode conv with SiLU and per-head RMS.
+//! Fused CUDA/ROCm decode conv with SiLU and per-head RMS.
 
-use tessera_device::{Backend, cuda_rule, f32_only, needs};
+use tessera_device::{Backend, cuda_rule, f32_only, needs, rocm_rule};
 use tessera_graph::{Act, Op, Order, Stage, View};
 use tessera_lower::form::{Load as Stored, plain};
 use tessera_lower::{
@@ -26,6 +26,7 @@ tessera_device::device_module!(
     conv_fused_source,
     conv_fused_with = Cuda("conv_fused.kernel", KERNEL)
 );
+tessera_device::device_module!(rocm_conv_source = Rocm("conv_fused.kernel", KERNEL));
 
 fn pick_entry(multi: bool, commit: bool, bf16: bool, rms: bool) -> &'static str {
     match (multi, commit, rms, bf16) {
@@ -88,7 +89,12 @@ fn walk_load(blocks: usize, rows: Extent, seqs: usize, reads: Vec<f64>, written:
 
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = self.w_form.suffixed(if self.rms_dim > 0 { "conv_silu_rms_cuda" } else { "conv_silu_cuda" }),
+    name = self.w_form.suffixed(match (self.rocm, self.rms_dim > 0) {
+        (true, true) => "conv_silu_rms_rocm",
+        (true, false) => "conv_silu_rocm",
+        (false, true) => "conv_silu_rms_cuda",
+        (false, false) => "conv_silu_cuda",
+    }),
     sizes = [
         self.seqs,
         self.rows.most(),
@@ -115,6 +121,7 @@ fn walk_load(blocks: usize, rows: Extent, seqs: usize, reads: Vec<f64>, written:
         self.dilation,
         self.rms_dim,
         self.w_form.name(),
+        self.rocm,
     )),
     commit = fused_commit,
 )]
@@ -129,6 +136,7 @@ struct ConvFused {
     scale: f32,
     keeping: Keeping,
     w_form: &'static dyn Stored,
+    rocm: bool,
 }
 
 fn fused_source(k: &ConvFused) -> Source {
@@ -138,11 +146,16 @@ fn fused_source(k: &ConvFused) -> Source {
         k.w_form.name() == "bf16",
         k.rms_dim > 0,
     );
-    conv_fused_with(entry, [])
+    if k.rocm {
+        Source::rocm(rocm_conv_source(), entry)
+    } else {
+        conv_fused_with(entry, [])
+    }
 }
 
-fn fused_needs(_: &ConvFused) -> Needs {
-    needs(Backend::Cuda, 0, WARP_THREADS)
+fn fused_needs(k: &ConvFused) -> Needs {
+    let backend = if k.rocm { Backend::Rocm } else { Backend::Cuda };
+    needs(backend, 0, WARP_THREADS)
 }
 
 fn fused_accepts(k: &ConvFused, input: usize, form: &dyn Stored) -> bool {
@@ -303,7 +316,7 @@ fn match_site(tree: &Tree, at: T) -> Option<FusedSite> {
 
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = self.w_form.suffixed("conv_silu_tri_cuda"),
+    name = self.w_form.suffixed(if self.rocm { "conv_silu_tri_rocm" } else { "conv_silu_tri_cuda" }),
     sizes = [
         self.seqs,
         self.rows.most(),
@@ -314,7 +327,7 @@ fn match_site(tree: &Tree, at: T) -> Option<FusedSite> {
     work = self.rows.most() * (self.widths[0] + self.widths[1] + self.widths[2]) * self.taps,
     guess = GUESS * 0.18,
     order = Order::PerConfig,
-    needs = needs(Backend::Cuda, 0, WARP_THREADS),
+    needs = needs(if self.rocm { Backend::Rocm } else { Backend::Cuda }, 0, WARP_THREADS),
     accepts = tri_accepts,
     emits = f32_only,
     emits_at = tri_emits_at,
@@ -329,6 +342,7 @@ fn match_site(tree: &Tree, at: T) -> Option<FusedSite> {
         self.dilation,
         self.rms_dims,
         self.w_form.name(),
+        self.rocm,
     )),
 )]
 struct ConvTri {
@@ -341,6 +355,7 @@ struct ConvTri {
     eps: [f32; 3],
     scales: [f32; 3],
     w_form: &'static dyn Stored,
+    rocm: bool,
 }
 
 fn tri_source(k: &ConvTri) -> Source {
@@ -350,7 +365,11 @@ fn tri_source(k: &ConvTri) -> Source {
         (true, false) => "cf_rows_tri_f32",
         (true, true) => "cf_rows_tri_bf16",
     };
-    conv_fused_with(entry, [])
+    if k.rocm {
+        Source::rocm(rocm_conv_source(), entry)
+    } else {
+        conv_fused_with(entry, [])
+    }
 }
 
 fn tri_accepts(k: &ConvTri, input: usize, form: &dyn Stored) -> bool {
@@ -540,7 +559,7 @@ fn feeds_post(tree: &Tree, t: T) -> bool {
     }
 }
 
-fn find_tri(tree: &Tree, first: &ConvInfo) -> Option<Draft> {
+fn find_tri(tree: &Tree, first: &ConvInfo, rocm: bool) -> Option<Draft> {
     if tree.keeping() != Keeping::Stores || feeds_post(tree, first.out) {
         return None;
     }
@@ -599,6 +618,7 @@ fn find_tri(tree: &Tree, first: &ConvInfo) -> Option<Draft> {
         eps: [first.eps, s1.eps, s2.eps],
         scales: [first.scale, s1.scale, s2.scale],
         w_form: first.w_form,
+        rocm,
     };
     let reads = vec![
         Read::Node(first.slots),
@@ -621,9 +641,9 @@ fn find_tri(tree: &Tree, first: &ConvInfo) -> Option<Draft> {
     )
 }
 
-fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+fn propose_with(tree: &Tree, at: T, rocm: bool) -> Option<Vec<Draft>> {
     let info = match_info(tree, at)?;
-    if let Some(tri) = find_tri(tree, &info) {
+    if let Some(tri) = find_tri(tree, &info, rocm) {
         return Some(vec![tri]);
     }
     let kernel = ConvFused {
@@ -637,6 +657,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         scale: info.scale,
         keeping: tree.keeping(),
         w_form: info.w_form,
+        rocm,
     };
     let reads = vec![
         Read::Node(info.x),
@@ -652,4 +673,13 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     )])
 }
 
+fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    propose_with(tree, at, false)
+}
+
+fn propose_rocm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    propose_with(tree, at, true)
+}
+
 cuda_rule!("conv_silu_rms_cuda", propose);
+rocm_rule!("conv_silu_rms_rocm", propose_rocm);

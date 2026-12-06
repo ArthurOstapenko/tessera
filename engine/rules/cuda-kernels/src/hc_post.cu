@@ -8,7 +8,9 @@
 #ifndef HCP_MIN_BLOCKS
 #define HCP_MIN_BLOCKS 0
 #endif
-#if HCP_MIN_BLOCKS > 0
+#if defined(TESSERA_HIP)
+#define HCP_BOUNDS __launch_bounds__(HCP_THREADS)
+#elif HCP_MIN_BLOCKS > 0
 #define HCP_BOUNDS __launch_bounds__(HCP_THREADS, HCP_MIN_BLOCKS)
 #else
 #define HCP_BOUNDS __launch_bounds__(HCP_THREADS)
@@ -20,7 +22,9 @@
 #ifndef HCP_NORM_MIN_BLOCKS
 #define HCP_NORM_MIN_BLOCKS 0
 #endif
-#if HCP_NORM_MIN_BLOCKS > 0
+#if defined(TESSERA_HIP)
+#define HCP_NORM_BOUNDS __launch_bounds__(HCP_NORM_THREADS)
+#elif HCP_NORM_MIN_BLOCKS > 0
 #define HCP_NORM_BOUNDS __launch_bounds__(HCP_NORM_THREADS, HCP_NORM_MIN_BLOCKS)
 #else
 #define HCP_NORM_BOUNDS __launch_bounds__(HCP_NORM_THREADS)
@@ -28,8 +32,12 @@
 #ifndef HCP_NORM_INJ_MIN_BLOCKS
 #define HCP_NORM_INJ_MIN_BLOCKS 3
 #endif
+#if defined(TESSERA_HIP)
+#define HCP_NORM_INJ_BOUNDS __launch_bounds__(HCP_NORM_THREADS)
+#else
 #define HCP_NORM_INJ_BOUNDS __launch_bounds__(HCP_NORM_THREADS, HCP_NORM_INJ_MIN_BLOCKS)
-#if defined(TESSERA_CUDA)
+#endif
+#if defined(TESSERA_CUDA) || defined(TESSERA_HIP)
 using namespace tessera;
 namespace {
 constexpr u32 HCP_NORM_WARPS = HCP_NORM_THREADS >> 5u;
@@ -135,26 +143,44 @@ TESSERA_FN float hc_dot8_bf16(float4 n0, float4 n1, uint4 wv) {
 }
 
 TESSERA_FN float hc_block_sum(float v, float* ws, u32 warp, u32 lane) {
+#if defined(TESSERA_CUDA)
 #pragma unroll
     for (u32 off = 16u; off > 0u; off >>= 1u) v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
+#else
+    v = prim::wave_sum_f32(v);
+#endif
     if (lane == 0u) ws[warp] = v;
     prim::block_sync();
     float tot = (lane < HCP_NORM_WARPS) ? ws[lane] : 0.0f;
     prim::block_sync();
+#if defined(TESSERA_CUDA)
 #pragma unroll
     for (u32 off = 16u; off > 0u; off >>= 1u) tot += __shfl_xor_sync(0xFFFFFFFFu, tot, off);
+#else
+    tot = prim::wave_sum_f32(tot);
+#endif
     return tot;
 }
 
 TESSERA_FN float hc_block_max(float v, float* ws, u32 warp, u32 lane) {
+#if defined(TESSERA_CUDA)
 #pragma unroll
     for (u32 off = 16u; off > 0u; off >>= 1u) v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, off));
+#else
+#pragma unroll
+    for (u32 off = 16u; off > 0u; off >>= 1u) v = fmaxf(v, __shfl_xor(v, int(off)));
+#endif
     if (lane == 0u) ws[warp] = v;
     prim::block_sync();
     float mx = (lane < HCP_NORM_WARPS) ? ws[lane] : 0.0f;
     prim::block_sync();
+#if defined(TESSERA_CUDA)
 #pragma unroll
     for (u32 off = 16u; off > 0u; off >>= 1u) mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, off));
+#else
+#pragma unroll
+    for (u32 off = 16u; off > 0u; off >>= 1u) mx = fmaxf(mx, __shfl_xor(mx, int(off)));
+#endif
     return mx;
 }
 
@@ -264,9 +290,13 @@ TESSERA_FN void hc_inj_accum1(float4& acc, float nv, const u16* __restrict__ w, 
     if (cnt > 3u) acc.w = fmaf(prim::from_bf16(__ldg(w + b + u64(k) * 3u)), nv, acc.w);
 }
 TESSERA_FN float hc_wr_sum(float v) {
+#if defined(TESSERA_CUDA)
 #pragma unroll
     for (u32 off = 16u; off > 0u; off >>= 1u) v += __shfl_down_sync(0xFFFFFFFFu, v, off);
     return v;
+#else
+    return prim::wave_sum_f32(v);
+#endif
 }
 TESSERA_FN void hc_inj_reduce_store(float4 acc, float* ws, void* __restrict__ io, u64 dst, u32 cnt, float s1, float s2, u32 ifl, u32 tid, u32 warp, u32 lane) {
     if (cnt > 0u) { float v = hc_wr_sum(acc.x); if (lane == 0u) ws[warp * 4u + 0u] = v; }
