@@ -13,7 +13,7 @@ use tessera_lower::{
 
 use crate::tiled_metal::matmul_node;
 
-tessera_lower::knob_table! {
+tessera_knobs::knob_table! {
     kernel "lanes_metal";
     max_rows, knob 1..=32, dynamic;
     small_k = SMALL_K, knob 32..=1024;

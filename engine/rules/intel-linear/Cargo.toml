@@ -13,6 +13,7 @@ tessera-device = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-linear = { workspace = true }
 tessera-lower = { workspace = true }
+tessera-knobs = { workspace = true }
 
 [dev-dependencies]
 tessera-gpukit = { workspace = true }

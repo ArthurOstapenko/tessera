@@ -10,6 +10,7 @@ description = "CUDA MLA, GQA, QSA, and indexer kernels, registered as lowering r
 tessera-device = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-lower = { workspace = true }
+tessera-knobs = { workspace = true }
 
 [dev-dependencies]
 tessera-run-device = { workspace = true }

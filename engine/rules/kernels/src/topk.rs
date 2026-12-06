@@ -22,7 +22,7 @@ const SPLIT_WIDTH: usize = 2048;
 /// Tie words the load estimate counts.
 const TIE_WORDS: usize = 2048;
 
-tessera_lower::knob_table! {
+tessera_knobs::knob_table! {
     kernel "fast_top_k" as PlanTune;
     target_ctas = TARGET_GROUPS, knob 1..=1024;
     splits, knob 1..=MAX_SPLITS as u64, dynamic;

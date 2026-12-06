@@ -23,14 +23,14 @@ fn cuda_bk(width: usize, fp8_mma: bool) -> usize {
     if width < 256 || fp8_mma { 64 } else { 16 }
 }
 
-tessera_lower::knob_table! {
+tessera_knobs::knob_table! {
     kernel "flash_sunk_cuda" as FlashTune;
     // Spread slots of a shared query block over extra blocks.
     spread = 1, knob 0..=1;
     fp8_min_blocks, knob 1..=3, unset;
 }
 
-tessera_lower::knob_table! {
+tessera_knobs::knob_table! {
     kernel "listed_gqa_rocm" as ListedTune;
     min_rows = 16, knob 1..=65;
 }

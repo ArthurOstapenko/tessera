@@ -47,7 +47,7 @@ tessera_device::device_module!(
     moe_decode_source_with = Cuda("moe_decode.kernel", MOE_DECODE)
 );
 
-tessera_lower::knob_table! {
+tessera_knobs::knob_table! {
     kernel "picked_trellis_decode" as DecodeMoeTune;
     max_rows = 8, knob 1..=32;
     group_min_rows = 4, knob 2..=33;

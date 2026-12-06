@@ -18,6 +18,7 @@ tessera-device-linear = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-linear = { workspace = true }
 tessera-lower = { workspace = true }
+tessera-knobs = { workspace = true }
 tessera-mem = { workspace = true }
 
 [dev-dependencies]

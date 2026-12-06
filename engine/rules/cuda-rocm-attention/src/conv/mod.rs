@@ -17,7 +17,7 @@ const WALK_ROWS: usize = 65;
 /// Rows pass to the kernel as a `u32`.
 const WALK_MOST: u64 = u32::MAX as u64;
 
-tessera_lower::knob_table! {
+tessera_knobs::knob_table! {
     kernel "conv_silu_rms_cuda" as WalkTune;
     walk_rows = WALK_ROWS, knob 2..=WALK_MOST;
 }

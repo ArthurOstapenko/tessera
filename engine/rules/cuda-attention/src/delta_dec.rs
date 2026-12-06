@@ -16,7 +16,7 @@ const DEC_FAST_SMEM: usize = 1_280;
 const MIN_SEQS_GATE: usize = 5;
 const MIN_HEADS_GATE: usize = 8;
 
-tessera_lower::knob_table! {
+tessera_knobs::knob_table! {
     kernel "cuda_delta_dec_fast";
     dec_max_rows = DEC_MAX_ROWS, knob 0..=16;
 }

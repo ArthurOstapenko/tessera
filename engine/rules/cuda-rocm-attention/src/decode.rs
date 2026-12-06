@@ -94,7 +94,7 @@ fn grp_entry(m: &RaggedMeta) -> Option<&'static str> {
     }
 }
 
-tessera_lower::knob_table! {
+tessera_knobs::knob_table! {
     kernel "cuda_decode_sunk" as CudaTune;
     splits, knob 1..=32, dynamic;
     slot_rows = 1, knob 0..=64;
@@ -104,7 +104,7 @@ tessera_lower::knob_table! {
     split_keys = 1024, knob 64..=8192;
 }
 
-tessera_lower::knob_table! {
+tessera_knobs::knob_table! {
     kernel "rocm_decode_sunk" as RocmTune;
     splits, knob 1..=64, dynamic;
     max_rows = 16, knob 1..=65;

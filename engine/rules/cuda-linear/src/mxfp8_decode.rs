@@ -31,7 +31,7 @@ tessera_device::device_module!(
     mxfp8_decode_source_with = Cuda("mxfp8_decode.kernel", SRC, crate::LINEAR_UTIL)
 );
 
-tessera_lower::knob_table! {
+tessera_knobs::knob_table! {
     kernel "cuda_mxfp8_decode" as DecodeTune;
     evict, knob 0..=1, unset;
     wide_warps = WIDE_WARPS, knob 1..=8;

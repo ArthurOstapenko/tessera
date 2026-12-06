@@ -16,7 +16,7 @@ const CHUNK128_SMEM: usize = 8_352;
 const CHUNK64_SMEM: usize = 4_256;
 const WY128_SMEM: usize = 99_872;
 
-tessera_lower::knob_table! {
+tessera_knobs::knob_table! {
     kernel "cuda_delta_rows";
     dec_max_rows = DEC_MAX_ROWS, knob 0..=16;
     one_row = 1, knob 0..=1;

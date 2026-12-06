@@ -3,12 +3,8 @@
 mod include;
 #[cfg(test)]
 mod include_test;
-pub mod table;
-#[cfg(test)]
-mod table_test;
-
-pub use table::{Entry, Target};
 pub use tessera_codegen::guards::bare_bounds;
+pub use tessera_knobs::table::{self, Entry, Target};
 
 use crate::rule::gather;
 use crate::{Backend, Knobs, Needs, Source, define_prefix, prefixed};
@@ -527,7 +523,9 @@ pub fn faults() -> Vec<String> {
         for (layer, on) in [(0, None), (1, Some(backend))] {
             for e in m.entries[layer] {
                 let fault = format!("{key}: chip {:?} is outside the platform tables", e.chip);
-                let known = e.chip.is_none_or(|chip| table::tabled(chip, on));
+                let known = e
+                    .chip
+                    .is_none_or(|chip| table::tabled(chip, on.map(Backend::name)));
                 if !known && !out.contains(&fault) {
                     out.push(fault);
                 }
@@ -612,29 +610,6 @@ macro_rules! kernel_base {
         pub fn $cname(&self) -> usize {
             const SLOT: usize = $crate::module::at(&DEFINES, stringify!($cname));
             self.0.0[SLOT].expect(concat!("the text reads `", stringify!($define), "`"))
-        }
-    };
-    (@rows) => {
-        None
-    };
-    (@rows $rows:expr) => {
-        Some($crate::module::table::span($rows))
-    };
-    (@chip) => {
-        None
-    };
-    (@chip $chip:expr) => {
-        Some($chip)
-    };
-    (@entry $name:ident = $value:expr, [$($rows:expr)?], [$($chip:expr)?]) => {
-        $crate::module::Entry {
-            name: stringify!($name),
-            value: $value,
-            rows: $crate::kernel_base!(@rows $($rows)?),
-            chip: $crate::kernel_base!(@chip $($chip)?),
-            fault: concat!(
-                "the `", stringify!($name), " = ", stringify!($value), "` entry changes nothing",
-            ),
         }
     };
     (abstract $abstract:tt concrete { $($lines:tt)* }) => {
@@ -733,7 +708,7 @@ macro_rules! kernel_base {
 
         /// Values of concrete names for some plans.
         pub const ENTRIES: &[$crate::module::Entry<'static>] =
-            &[$($crate::kernel_base!(@entry $($entry)*)),*];
+            &[$($crate::knob_table!(@entry $($entry)*)),*];
 
         const _: () = {
             if let Some(fault) = $crate::module::idle(&DEFINES, &[], ENTRIES) {
@@ -860,7 +835,7 @@ macro_rules! kernel_module {
         $($key:ident = $value:expr),* $(,)?
     ) => {
         const OVERS: &[$crate::module::Entry<'static>] = &[$(
-            $crate::kernel_base!(@entry $oname = $ovalue, [$($orows)?], [$($ochip)?])
+            $crate::knob_table!(@entry $oname = $ovalue, [$($orows)?], [$($ochip)?])
         ),*];
 
         pub(crate) static MODULE: $crate::module::Module = $crate::module::Module {

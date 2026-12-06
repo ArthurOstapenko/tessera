@@ -9,7 +9,7 @@ use tessera_lower::{
     Arg, Draft, Extent, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term, Tree,
 };
 
-tessera_lower::knob_table! {
+tessera_knobs::knob_table! {
     kernel "qsa_metal";
     wide_rows = 4, knob 1..=64;
 }

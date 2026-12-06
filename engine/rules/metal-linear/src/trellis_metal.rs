@@ -30,7 +30,7 @@ const GRP_BM: usize = 4;
 const GRP_SMEM: usize = 8 * BLOCK * 4 + GRP_BM * 4;
 pub(crate) const GUESS: f64 = 2.0e-11;
 
-tessera_lower::knob_table! {
+tessera_knobs::knob_table! {
     kernel "trellis_metal" as TrellisTune;
     splits, knob 1..=16, unset;
     split_max_rows = 8, knob 1..=8;
@@ -40,7 +40,7 @@ tessera_lower::knob_table! {
     pf32_max_rows = 32, knob 16..=2048;
 }
 
-tessera_lower::knob_table! {
+tessera_knobs::knob_table! {
     kernel "picked_trellis_metal" as PickedTune;
     group_min_rows = 16, knob 1..=512;
     pf_min_rows = 64, knob 1..=2048;

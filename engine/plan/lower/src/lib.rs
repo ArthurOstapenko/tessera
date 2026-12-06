@@ -26,7 +26,7 @@ pub use error::{Size, Uncovered, Unsupported};
 pub use form::{ActMode, Filed, Pins, Site, Weight};
 pub use recipe::{
     Compute, Dtype, KNOB_TABLES, KNOBS, Knob, KnobRead, KnobTable, Knobs, Launching, Recipe, SITES,
-    Scoped, Wires, find_knob, idle_knobs, knob_faults, knobs, labels, register_knob,
+    Scoped, Wires, find_knob, knob_faults, knobs, labels, register_knob,
 };
 pub use rule::{Attn, Draft, Propose, Read, Rule, linked, plan_target, rules};
 pub use schedule::{peak, schedule, schedule_waves};
@@ -36,6 +36,7 @@ pub use tessera_codegen::kept;
 pub use tessera_codegen::{Dialect, Terms, hip_tiles, terms};
 pub use tessera_engine_settings::{Backend, ByBackend, Pick, Reads, Settings};
 pub use tessera_kernel_macro::Kernel;
+pub use tessera_knobs::knob_table;
 pub use tessera_mem::{Buffer, DType, Tensor, View};
 pub use tessera_platform::{Limits, LowerPlatform, Platform};
 pub use tessera_sim::{Cluster, Fit, Link, Tag, Zone, ZoneKind};

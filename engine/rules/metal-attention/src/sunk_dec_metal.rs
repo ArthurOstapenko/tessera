@@ -11,7 +11,7 @@ use tessera_lower::{
     Arg, Draft, Kernel, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T, Tree,
 };
 
-tessera_lower::knob_table! {
+tessera_knobs::knob_table! {
     kernel "sunk_dec_metal";
     splits, knob 1..=32, unset;
     min_keys = MIN_KEYS, knob 64..=4096;

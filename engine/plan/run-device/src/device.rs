@@ -43,7 +43,7 @@ mod timing;
 const METAL_FIRST_CHUNK: usize = 64;
 const METAL_NEXT_CHUNK: usize = 512;
 
-tessera_lower::knob_table! {
+tessera_knobs::knob_table! {
     kernel "metal_replay" as ReplayKnobs;
     first_chunk = METAL_FIRST_CHUNK, knob 8..=256;
     next_chunk = METAL_NEXT_CHUNK, knob 32..=2048;

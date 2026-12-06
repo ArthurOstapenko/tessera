@@ -9,7 +9,7 @@ use tessera_lower::{
     Arg, Draft, Extent, Kernel, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T, Term, Tree,
 };
 
-tessera_lower::knob_table! {
+tessera_knobs::knob_table! {
     kernel "attn_metal";
     splits, knob 1..=64, unset;
     split_goal, knob 1..=256, dynamic;

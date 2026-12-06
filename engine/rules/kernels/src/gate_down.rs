@@ -18,7 +18,7 @@ const LARGE_MIN_ROWS: usize = 128;
 const MAX_SK_H: usize = 9;
 const TARGET_CTAS: usize = 144;
 
-tessera_lower::knob_table! {
+tessera_knobs::knob_table! {
     kernel "gate_down" as PlanTune;
     small_max_rows = SMALL_F32_MAX_ROWS, knob 8..=64;
     large_min_rows = LARGE_MIN_ROWS, knob 9..=4096;

@@ -17,6 +17,7 @@ tessera-graph = { workspace = true }
 tessera-linear = { workspace = true }
 tessera-mem = { workspace = true }
 tessera-lower = { workspace = true }
+tessera-knobs = { workspace = true }
 
 [dev-dependencies]
 tessera-cuda-rocm-trellis = { workspace = true }

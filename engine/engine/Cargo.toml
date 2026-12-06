@@ -26,6 +26,7 @@ tessera-turns = { workspace = true }
 tessera-rules = { workspace = true }
 tessera-wasm = { workspace = true }
 tessera-lower = { workspace = true }
+tessera-knobs = { workspace = true }
 tessera-mem = { workspace = true }
 tessera-models = { workspace = true }
 tessera-run = { workspace = true }

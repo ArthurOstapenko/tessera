@@ -21,7 +21,7 @@ tessera_device::device_module!(
 );
 tessera_device::device_module!(rocm_text = Rocm("rocm_fp8_g128.kernel", SRC, &[]));
 
-tessera_lower::knob_table! {
+tessera_knobs::knob_table! {
     kernel "fp8_g128_mv" as Tune;
     warps = 4, knob 1..=8;
     rn = 4, knob 1..=4;

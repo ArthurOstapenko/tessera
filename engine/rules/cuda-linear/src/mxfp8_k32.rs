@@ -55,7 +55,7 @@ mod base {
     }
 }
 
-tessera_lower::knob_table! {
+tessera_knobs::knob_table! {
     kernel "mxfp8_k32" as DispatchTune;
     m128_min_rows = 65, knob 33..=4096;
 }

@@ -10,7 +10,7 @@ use tessera_lower::{GUESS, small, source};
 /// Keys wider than this do not fit a thread's column.
 const WIDEST: usize = 128;
 
-tessera_lower::knob_table! {
+tessera_knobs::knob_table! {
     kernel "delta";
     // Threads in a GPU group.
     threads = 128, knob 32..=1024;

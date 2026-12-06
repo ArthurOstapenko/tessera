@@ -11,6 +11,7 @@ tessera-attention = { workspace = true }
 tessera-codegen = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-lower = { workspace = true }
+tessera-knobs = { workspace = true }
 
 [dev-dependencies]
 tessera-run-device = { workspace = true }

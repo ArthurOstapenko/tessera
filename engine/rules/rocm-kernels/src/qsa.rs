@@ -20,7 +20,7 @@ const KEY_SMEM: usize = MAX_KEY_DIM * 4 + 32;
 const SCORE_TILE_SMEM: usize = (32 + 64) * 17 * 4 + 64 * 8 + 64 * 4;
 const TOP_SMEM: usize = 4096 * 4 + 64;
 
-tessera_lower::knob_table! {
+tessera_knobs::knob_table! {
     kernel "rocm_qsa_score" as QsaTune;
     tile_min_rows = 8, knob 1..=64;
 }

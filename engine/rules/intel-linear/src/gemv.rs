@@ -17,7 +17,7 @@ const INTEL_LACKS: &[Backend] = Backend::Intel.others();
 const GUESS: f64 = 1.0e-12;
 const SG_COUNT: usize = 8;
 
-tessera_lower::knob_table! {
+tessera_knobs::knob_table! {
     kernel "intel_gemv";
     max_m = 8, knob 1..=16;
     narrow_max_n = 512, knob 0..=2048;

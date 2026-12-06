@@ -1,10 +1,15 @@
 //! Plain knob registration, scoped lookup, and explain tracing.
 
-use crate::module::table::{acts, tabled, value};
-use crate::module::{Entry, Target};
-use crate::rule::gather;
+pub mod table;
+#[cfg(test)]
+mod table_test;
+
+pub use scattered_collect::declarative::{gather, scatter};
+pub use table::{Entry, Target};
+
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex, OnceLock};
+use table::{acts, tabled, value};
 use tessera_graph::same_text;
 
 /// One shape number a kernel reads, with its legal range.
@@ -183,6 +188,21 @@ macro_rules! knob_table {
     (@split [$kernel:literal, $ty:ident] [$($decl:tt)*] [$($entry:tt)*]) => {
         $crate::knob_table!(@emit $kernel, $ty, [$($decl)*], [$($entry)*]);
     };
+    (@rows) => { None };
+    (@rows $rows:expr) => { Some($crate::table::span($rows)) };
+    (@chip) => { None };
+    (@chip $chip:expr) => { Some($chip) };
+    (@entry $name:ident = $value:expr, [$($rows:expr)?], [$($chip:expr)?]) => {
+        $crate::Entry {
+            name: stringify!($name),
+            value: $value,
+            rows: $crate::knob_table!(@rows $($rows)?),
+            chip: $crate::knob_table!(@chip $($chip)?),
+            fault: concat!(
+                "the `", stringify!($name), " = ", stringify!($value), "` entry changes nothing",
+            ),
+        }
+    };
     (@env) => { None };
     (@env $env:literal) => { Some($env) };
     (@knob_val $kernel:literal, { fixed $name:ident = $default:expr, $range:expr, [$($env:literal)?] }) => {
@@ -226,20 +246,20 @@ macro_rules! knob_table {
         #[derive(Clone, Copy)]
         pub(crate) struct $ty<'a> {
             knobs: &'a $crate::Knobs,
-            target: Option<$crate::module::Target<'a>>,
+            target: Option<$crate::Target<'a>>,
         }
 
         #[allow(dead_code)]
         impl<'a> $ty<'a> {
             const KERNEL: &'static str = $kernel;
-            const ENTRIES: &'static [$crate::module::Entry<'static>] =
-                &[$($crate::kernel_base!(@entry $($entry)*)),*];
+            const ENTRIES: &'static [$crate::Entry<'static>] =
+                &[$($crate::knob_table!(@entry $($entry)*)),*];
 
             pub(crate) fn of(knobs: &'a $crate::Knobs) -> Self {
                 Self { knobs, target: None }
             }
 
-            pub(crate) fn at(knobs: &'a $crate::Knobs, target: $crate::module::Target<'a>) -> Self {
+            pub(crate) fn at(knobs: &'a $crate::Knobs, target: $crate::Target<'a>) -> Self {
                 Self { knobs, target: Some(target) }
             }
 
@@ -251,7 +271,7 @@ macro_rules! knob_table {
             if let Some(fault) = $crate::idle_knobs(DECLS, $ty::ENTRIES) {
                 panic!("{}", fault);
             }
-            $crate::rule::scatter! {
+            $crate::scatter! {
                 #[scatter($crate::KNOB_TABLES)]
                 static TABLE: $crate::KnobTable = $crate::KnobTable {
                     kernel: $kernel,
@@ -262,7 +282,7 @@ macro_rules! knob_table {
         };
         $(
             const _: () = {
-                $crate::rule::scatter! {
+                $crate::scatter! {
                     #[scatter($crate::KNOBS)]
                     static KNOB: $crate::Knob = $crate::knob_table!(@knob_val $kernel, $decl);
                 }
@@ -427,7 +447,7 @@ impl Knobs {
     }
 
     /// As `for_plan`, recording plain knob reads during explain.
-    pub(crate) fn for_plan_traced(&self, rows: Option<u64>, chip: &str) -> Self {
+    pub fn for_plan_traced(&self, rows: Option<u64>, chip: &str) -> Self {
         Self {
             entries: self.entries.clone(),
             scope: Some(Scope {
@@ -443,7 +463,7 @@ impl Knobs {
     }
 
     /// Names the rule currently proposing under a traced scope.
-    pub(crate) fn set_rule(&self, rule: &'static str) {
+    pub fn set_rule(&self, rule: &'static str) {
         if let Some(trace) = &self.trace
             && let Ok(mut guard) = trace.lock()
         {
@@ -452,7 +472,7 @@ impl Knobs {
     }
 
     /// Stops tracing and returns every recorded plain knob read.
-    pub(crate) fn take_reads(&self) -> Vec<KnobRead> {
+    pub fn take_reads(&self) -> Vec<KnobRead> {
         let Some(trace) = &self.trace else {
             return Vec::new();
         };
@@ -465,7 +485,7 @@ impl Knobs {
     }
 
     /// Untraced lookup at `target`, used by kernel base modules.
-    pub(crate) fn lookup_at(&self, kernel: &str, knob: &str, target: &Target) -> Option<usize> {
+    pub fn lookup_at(&self, kernel: &str, knob: &str, target: &Target) -> Option<usize> {
         value(knob, None, [&[], &self.set_for(kernel)], None, target)
     }
 

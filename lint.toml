@@ -242,7 +242,7 @@ timing_exempt = ["tools/calibrate/"]
 layers = [
     ["engine/ir/"],
     ["engine/gpu/", "engine/settings/"],
-    ["engine/plan/sim/", "engine/plan/kernel-macro/"],
+    ["engine/plan/sim/", "engine/plan/kernel-macro/", "engine/plan/knobs/"],
     ["engine/plan/codegen/"],
     ["engine/plan/steps/"],
     ["engine/plan/lower/", "engine/plan/comm/", "engine/plan/host/"],

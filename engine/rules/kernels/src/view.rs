@@ -7,7 +7,7 @@ use tessera_lower::form::{Load as Stored, plain, writable};
 use tessera_lower::kernels::Join;
 use tessera_lower::{Arg, Draft, Extent, Home, Kernel, Launch, Shape, Source, Step, T, Term, Tree};
 
-tessera_lower::knob_table! {
+tessera_knobs::knob_table! {
     kernel "view";
     contiguous_tile = 128, knob 64..=256;
     dispatch_min_inner = 128, knob 32..=512;

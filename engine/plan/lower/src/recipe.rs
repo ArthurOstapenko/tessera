@@ -1,20 +1,18 @@
 //! The choices lowering takes, as data a search can edit.
 
-mod knobs;
-
 use crate::form::{
     Load, Pins, Site, Spot, float_store as store, in_scope, kept_store as plain_store, matches,
 };
 use crate::rule::Rule;
-pub use knobs::{
-    KNOB_TABLES, KNOBS, Knob, KnobRead, KnobTable, Knobs, find_knob, idle_knobs, knob_faults,
-    knobs, register_knob,
-};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::BTreeMap;
 use std::path::Path;
 use tessera_codegen::kept::{self, Layout};
 use tessera_graph::{DType, Graph, NodeId, Op, PathSeg, Region, layers, sums_ranks};
+pub use tessera_knobs::{
+    KNOB_TABLES, KNOBS, Knob, KnobRead, KnobTable, Knobs, find_knob, knob_faults, knobs,
+    register_knob,
+};
 
 /// Operand precision a matrix unit may round to.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
