@@ -279,6 +279,10 @@ impl Stream for Streamed {
     fn i64s(&self, name: &str) -> Result<Vec<i64>> {
         Ok(self.offer.i64s(name)?)
     }
+
+    fn offer(&self) -> Option<&dyn Offer> {
+        Some(self.offer.as_ref())
+    }
 }
 
 /// Parses `config.json` through `Keys` and checks reads.

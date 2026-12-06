@@ -39,6 +39,16 @@ impl Stored {
     }
 }
 
+/// On-disk location, dtype and shape for an unquantized tensor.
+#[derive(Clone, Debug)]
+pub struct RawSpan {
+    pub path: std::path::PathBuf,
+    pub offset: u64,
+    pub bytes: u64,
+    pub dtype: String,
+    pub shape: Vec<usize>,
+}
+
 /// One tensor on offer, by name, shape and storage.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Slice {
@@ -73,6 +83,11 @@ pub trait Offer: Send + Sync {
     fn filed(&self, name: &str) -> Option<Arc<dyn Filed>> {
         let _ = name;
         None
+    }
+    /// On-disk span, dtype and shape for an unquantized slice.
+    fn raw_span(&self, name: &str) -> Result<Option<RawSpan>, Error> {
+        let _ = name;
+        Ok(None)
     }
     /// Rows `first..first + count` of a packed slice.
     fn packed_rows(&self, name: &str, rows: (usize, usize)) -> Result<Vec<u8>, Error> {
@@ -198,6 +213,9 @@ impl Offer for OfferOverlay {
     }
     fn filed(&self, name: &str) -> Option<std::sync::Arc<dyn tessera_engine::Filed>> {
         self.pick(name).filed(name)
+    }
+    fn raw_span(&self, name: &str) -> Result<Option<RawSpan>, Error> {
+        self.pick(name).raw_span(name)
     }
     fn packed_rows(&self, name: &str, rows: (usize, usize)) -> Result<Vec<u8>, Error> {
         self.pick(name).packed_rows(name, rows)

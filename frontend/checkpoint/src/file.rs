@@ -567,6 +567,21 @@ impl Offer for File {
         }))
     }
 
+    fn raw_span(&self, name: &str) -> Result<Option<crate::RawSpan>, Error> {
+        let (Some((p, offset, bytes)), Some(dt), Some(sh)) =
+            (self.location(name), self.dtype(name), self.shape(name))
+        else {
+            return Ok(None);
+        };
+        Ok(Some(crate::RawSpan {
+            path: p.to_path_buf(),
+            offset,
+            bytes,
+            dtype: dt.to_string(),
+            shape: sh.to_vec(),
+        }))
+    }
+
     fn origin(&self) -> Option<String> {
         Some(match &self.backing {
             Backing::Disk(disk) => disk.path().display().to_string(),
@@ -662,6 +677,13 @@ impl Offer for Shards {
 
     fn filed(&self, name: &str) -> Option<Arc<dyn Filed>> {
         self.holding(name).ok()?.filed(name)
+    }
+
+    fn raw_span(&self, name: &str) -> Result<Option<crate::RawSpan>, Error> {
+        match self.holding(name) {
+            Ok(file) => file.raw_span(name),
+            Err(_) => Ok(None),
+        }
     }
 
     fn origin(&self) -> Option<String> {

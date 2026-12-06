@@ -725,19 +725,17 @@ fn serve(
     }
 }
 
-/// Model config overrides with any `--vision-path` or `TESSERA_VISION_PATH`.
-pub(crate) fn config_with_vision(o: &Options, settings: &Settings) -> tessera_bundle::Overrides {
-    let mut config = o.config.clone();
-    if let Some(path) = o
-        .given
-        .get("--vision-path")
-        .and_then(|v| v.last())
-        .map(std::path::PathBuf::from)
-        .or_else(|| settings.vision_path.clone())
-    {
-        config.set_vision_path(path);
+/// Model overrides with vision path and embed-overlay fallback.
+pub(crate) fn config_with_vision(o: &Options, s: &Settings) -> tessera_bundle::Overrides {
+    let mut cfg = o.config.clone();
+    let v = o.given.get("--vision-path").and_then(|v| v.last());
+    let p = v.map(Into::into).or_else(|| s.vision_path.clone());
+    p.into_iter().for_each(|p| cfg.set_vision_path(p));
+    let hit = |c: tessera_bundle::OverlayConfig| tessera_bundle::overlays_touch_embed(&c.overlays);
+    if o.overlay_config().is_ok_and(hit) {
+        cfg.device_embed();
     }
-    config
+    cfg
 }
 
 /// Opens a multimodal tower on rank 0 when present.

@@ -165,12 +165,12 @@ pub fn has_vision(
 }
 
 /// Host cache capacity in rows for token embeddings.
-const EMBED_CACHE_ROWS: usize = 8192;
+pub const EMBED_CACHE_ROWS: usize = 8192;
 
-fn direct_format(dtype: &str) -> Option<PleRowFormat> {
+fn direct_format(dtype: &str) -> Option<(PleRowFormat, u64)> {
     match dtype {
-        "BF16" => Some(PleRowFormat::Bf16),
-        "F32" => Some(PleRowFormat::F32),
+        "BF16" => Some((PleRowFormat::Bf16, 2)),
+        "F32" => Some((PleRowFormat::F32, 4)),
         _ => None,
     }
 }
@@ -185,14 +185,21 @@ pub fn host_embed_named(
     if !user.is_empty() || dir.is_file() {
         return Ok(None);
     }
-    let shape_ok = |s: &[usize]| s.len() == 2 && want.is_none_or(|w| s == w);
+    let span_ok = |s: &[usize], bytes: u64, elem: u64| {
+        s.len() == 2
+            && want.is_none_or(|w| s == w)
+            && (s[0] as u64)
+                .checked_mul(s[1] as u64)
+                .and_then(|n| n.checked_mul(elem))
+                == Some(bytes)
+    };
     let direct = |p, o, f, s: &[usize]| PleConfig::direct(p, o, f, s[0], s[1], EMBED_CACHE_ROWS);
     if exlr8::is_release(dir) {
         let release = exlr8::open_manifest(dir, manifest)?;
         for stem in stems {
             if let Some(sp) = release.raw_location(&format!("{stem}.weight"))?
-                && shape_ok(&sp.shape)
-                && let Some(fmt) = direct_format(&sp.dtype)
+                && let Some((fmt, elem)) = direct_format(&sp.dtype)
+                && span_ok(&sp.shape, sp.bytes, elem)
             {
                 return Ok(Some(direct(sp.path, sp.offset, fmt, &sp.shape)));
             }
@@ -202,10 +209,10 @@ pub fn host_embed_named(
     let shards = Shards::open(dir)?;
     for stem in stems {
         let name = format!("{stem}.weight");
-        if let Some((path, offset, _)) = shards.location(&name)
-            && let Some(fmt) = shards.dtype(&name).and_then(direct_format)
+        if let Some((path, offset, bytes)) = shards.location(&name)
+            && let Some((fmt, elem)) = shards.dtype(&name).and_then(direct_format)
             && let Some(shape) = shards.shape(&name)
-            && shape_ok(shape)
+            && span_ok(shape, bytes, elem)
         {
             return Ok(Some(direct(path.to_path_buf(), offset, fmt, shape)));
         }

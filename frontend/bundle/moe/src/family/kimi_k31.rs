@@ -5,12 +5,15 @@ use std::collections::HashSet;
 use std::error::Error;
 use std::path::Path;
 use std::sync::Arc;
-use tessera_bundle_core::arch::{Spot, mlp_shared_layers};
+use tessera_bundle_core::Weights;
+use tessera_bundle_core::arch::{Arch, Ask, Built, Spot, mlp_shared_layers, streamed};
 use tessera_bundle_core::names::Rule;
 use tessera_bundle_core::parts::Family;
-use tessera_checkpoint::{Offer, Slice, Stored};
-use tessera_engine::kimi_k31::{Config, Index, Mixing, Moe, RotatedMoe, program, stepper};
-use tessera_engine::{Filed, Stack};
+use tessera_checkpoint::{Offer, RawSpan, Slice, Stored};
+use tessera_engine::kimi_k31::{
+    Config, Index, Mixing, Moe, RotatedMoe, program, stepper, stepper_host_embed,
+};
+use tessera_engine::{Filed, PleConfig, PleRowFormat, Stack};
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 type Read<T> = std::result::Result<T, tessera_checkpoint::Error>;
@@ -119,6 +122,13 @@ impl Offer for KimiOffer {
             .flatten()
     }
 
+    fn raw_span(&self, name: &str) -> Read<Option<RawSpan>> {
+        match self.padded.contains(name) {
+            true => Ok(None),
+            false => self.inner.raw_span(name),
+        }
+    }
+
     fn i64s(&self, name: &str) -> Read<Vec<i64>> {
         self.inner.i64s(name)
     }
@@ -170,6 +180,105 @@ const FAMILY: Family<Config> = Family {
     part_context: 256,
 };
 
+fn embed_stem(slices: &[Slice]) -> &'static str {
+    if prefix_of(slices) == VLM {
+        "language_model.model.embed_tokens"
+    } else {
+        "model.embed_tokens"
+    }
+}
+
+/// Opens the file-backed token embedding table from `offer`.
+pub(crate) fn host_embed(
+    dir: &Path,
+    user: &[Rule],
+    cfg: &Config,
+    offer: &dyn Offer,
+    slices: &[Slice],
+) -> Result<Option<PleConfig>> {
+    if !user.is_empty() || dir.is_file() {
+        return Ok(None);
+    }
+    let stem = embed_stem(slices);
+    let weight = format!("{stem}.weight");
+    let want = [cfg.stack.vocab as usize, cfg.stack.hidden as usize];
+    let mut matching = slices.iter().filter(|s| s.name == stem || s.name == weight);
+    let (Some(slice), None) = (matching.next(), matching.next()) else {
+        return Ok(None);
+    };
+    let (want_dt, fmt, elem) = if slice.stored == Stored::BF16 {
+        ("BF16", PleRowFormat::Bf16, 2u64)
+    } else if slice.stored == Stored::F32 {
+        ("F32", PleRowFormat::F32, 4u64)
+    } else {
+        return Ok(None);
+    };
+    if slice.name != weight || slice.shape != want {
+        return Ok(None);
+    }
+    let Some(sp) = offer.raw_span(&weight)? else {
+        return Ok(None);
+    };
+    let need = (want[0] as u64)
+        .checked_mul(want[1] as u64)
+        .and_then(|n| n.checked_mul(elem));
+    if sp.dtype != want_dt || sp.shape != want || need != Some(sp.bytes) {
+        return Ok(None);
+    }
+    Ok(Some(PleConfig::direct(
+        sp.path,
+        sp.offset,
+        fmt,
+        want[0],
+        want[1],
+        tessera_bundle_core::family::EMBED_CACHE_ROWS,
+    )))
+}
+
+fn ask_host_embed(
+    ask: &Ask,
+    cfg: &Config,
+    offer: &dyn Offer,
+    slices: &[Slice],
+) -> Result<Option<PleConfig>> {
+    if ask.overrides.uses_device_embed() || !ask.user.is_empty() || ask.dir.is_file() {
+        return Ok(None);
+    }
+    host_embed(ask.dir, ask.user, cfg, offer, slices)
+}
+
+pub(crate) fn ple(ask: &Ask, weights: &Weights) -> Result<Option<PleConfig>> {
+    if ask.overrides.uses_device_embed() || !ask.user.is_empty() || ask.dir.is_file() {
+        return Ok(None);
+    }
+    let cfg = parse_config(ask.json, ask.sizes)?;
+    if let Some(offer) = weights.offer() {
+        let slices = offer.slices();
+        return ask_host_embed(ask, &cfg, offer, &slices);
+    }
+    let offer = tessera_bundle_core::offer(ask.dir, ask.manifest)?;
+    let slices = offer.slices();
+    ask_host_embed(ask, &cfg, offer.as_ref(), &slices)
+}
+
+fn step(_: &Arch, ask: &Ask) -> Result<Built> {
+    let cfg = parse_config(ask.json, ask.sizes)?;
+    let offer = open_kimi(ask.dir, ask.manifest, cfg.stack.heads as usize)?;
+    let slices = offer.slices();
+    let make = (FAMILY.rules)(&slices);
+    let traces = if ask_host_embed(ask, &cfg, offer.as_ref(), &slices)?.is_some() {
+        [
+            program::<Moe>,
+            stepper_host_embed::<Moe>,
+            program::<RotatedMoe>,
+            stepper_host_embed::<RotatedMoe>,
+        ]
+    } else {
+        FAMILY.traces
+    };
+    streamed(offer, ask, true, cfg, FAMILY.stack, make, traces)
+}
+
 tessera_bundle_core::arch!(
     "kimi_k31",
     [
@@ -178,9 +287,10 @@ tessera_bundle_core::arch!(
         Spot::Class("KimiK31ForConditionalGeneration"),
         Spot::Class("KimiLinearForCausalLM"),
     ],
-    step: |_, ask| FAMILY.build(ask, true),
+    step: step,
     forward: |_, ask| FAMILY.build(ask, false),
     part: |_, cut| FAMILY.part(cut),
+    ple: ple,
 );
 
 #[derive(Deserialize)]

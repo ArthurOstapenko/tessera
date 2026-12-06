@@ -944,7 +944,8 @@ impl Engine {
         let planned = Instant::now();
         self.upload_tables(tables)?;
         self.runner.bind_all(&bound);
-        let ple_dt = self.fill_ple_feeds(&ple_feeds, rows, filled, &mut feeds)?;
+        let perm = order.as_ref().map(|(p, _)| p.as_slice());
+        let ple_dt = self.fill_ple_feeds(&ple_feeds, rows, filled, perm, &mut feeds)?;
         let views: Vec<_> = feeds.iter().map(Tensor::view).collect();
         self.runner.feed(&views)?;
         let fed = Instant::now();

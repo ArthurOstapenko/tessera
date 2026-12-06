@@ -361,7 +361,7 @@ fn parse_entry(entry: &str, default_mode: Mode, flag: &str) -> Result<OverlaySpe
 }
 
 /// Glob match where `*` matches any run of characters.
-pub(crate) fn glob_match(pattern: &str, text: &str) -> bool {
+pub fn glob_match(pattern: &str, text: &str) -> bool {
     let (p, t) = (pattern.as_bytes(), text.as_bytes());
     let (mut pi, mut ti) = (0usize, 0usize);
     let (mut star, mut match_ti) = (None, 0usize);

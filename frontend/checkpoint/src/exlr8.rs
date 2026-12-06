@@ -30,14 +30,7 @@ enum Layout {
     Groups(Groups),
 }
 
-/// On-disk location and shape for a plain tensor.
-#[derive(Clone, Debug)]
-pub struct RawSpan {
-    pub path: PathBuf,
-    pub offset: u64,
-    pub dtype: String,
-    pub shape: Vec<usize>,
-}
+pub use crate::RawSpan;
 
 /// An exlr8 release, read by HF tensor name.
 pub struct Release {
@@ -549,44 +542,47 @@ impl Release {
     /// Byte offset, dtype and shape for a plain tensor.
     pub fn raw_location(&self, name: &str) -> Result<Option<RawSpan>, Error> {
         let (file, local) = self.place(name);
-        let matrix = local.strip_suffix(".weight").unwrap_or(&local).to_string();
-        let opened = self.view(&file, |f| {
+        match self.with(&file, |_| Ok(())) {
+            Ok(()) => {}
+            Err(Error::Missing(_)) => return Ok(None),
+            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        }
+        self.view(&file, |f| {
             let find = |tensor: &str| -> Result<Option<RawSpan>, Error> {
-                let Some((path, offset, _)) = f.location(tensor)? else {
-                    return Ok(None);
-                };
-                let (Some(dtype), Some(shape)) = (f.dtype(tensor), f.shape(tensor)) else {
+                let (Some((p, offset, bytes)), Some(dt), Some(sh)) =
+                    (f.location(tensor)?, f.dtype(tensor), f.shape(tensor))
+                else {
                     return Ok(None);
                 };
                 Ok(Some(RawSpan {
-                    path: path.to_path_buf(),
+                    path: p.to_path_buf(),
                     offset,
-                    dtype: dtype.to_string(),
-                    shape: shape.to_vec(),
+                    bytes,
+                    dtype: dt.to_string(),
+                    shape: sh.to_vec(),
                 }))
             };
-            if let Some(found) = find(&local)? {
-                return Ok(Some(found));
-            }
-            if let Ok(r) = record(f, &matrix) {
-                let suffix = match r.format {
-                    BF16 => Some("bf16"),
-                    FP32 => Some("fp32"),
-                    _ => None,
-                };
-                if let Some(ext) = suffix
-                    && let Some(found) = find(&format!("{matrix}.{ext}"))?
-                {
-                    return Ok(Some(found));
+            let (matrix, part) = match local.rsplit_once('.') {
+                Some((m, p)) if ["weight", "codes", "suh", "svh"].contains(&p) => (m, p),
+                _ => (local.as_str(), "weight"),
+            };
+            if f.shape(&format!("{matrix}.record")).is_some() {
+                f.verify_matrix(matrix)?;
+                let r = record(f, matrix)?;
+                if part != "weight" {
+                    return Ok(None);
                 }
+                let (ext, dt) = match r.format {
+                    BF16 => ("bf16", "BF16"),
+                    FP32 => ("fp32", "F32"),
+                    _ => return Ok(None),
+                };
+                return Ok(find(&format!("{matrix}.{ext}"))?
+                    .filter(|s| s.dtype == dt && s.shape == [r.out, r.inp]));
             }
-            Ok(None)
-        });
-        match opened {
-            Ok(found) => Ok(found),
-            Err(Error::Missing(_)) => Ok(None),
-            Err(e) => Err(e),
-        }
+            find(&local)
+        })
     }
 
     /// Packed bytes of `name`, or `range` rows `(first, count)`.
@@ -980,6 +976,10 @@ impl Offer for Release {
             false => experts::Cut::default(),
         };
         self.expert_codes(layer, local, cut)
+    }
+
+    fn raw_span(&self, name: &str) -> Result<Option<RawSpan>, Error> {
+        self.raw_location(name)
     }
 
     fn origin(&self) -> Option<String> {

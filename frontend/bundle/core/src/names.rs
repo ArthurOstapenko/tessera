@@ -487,6 +487,21 @@ pub fn repo(model: &str) -> Option<Vec<Rule>> {
     arch.rules.is_some().then(|| arch.rules())
 }
 
+/// Whether overlay `stem` targets the root `embed` weight.
+pub(crate) fn is_embed_stem(stem: &str) -> bool {
+    let clean = stem.strip_suffix(".weight").unwrap_or(stem);
+    if clean == "embed" {
+        return true;
+    }
+    let parsed = words(stem);
+    parsed.index.is_none()
+        && holds(parsed.ending, None)
+        && ROLES
+            .iter()
+            .find(|(k, _)| *k == "embed")
+            .is_some_and(|(_, s)| s.contains(&parsed.words.as_slice()))
+}
+
 /// Finds the graph weight index matching overlay `stem`.
 pub(crate) fn match_weight(g: &Graph, stem: &str) -> Option<usize> {
     let clean = stem.strip_suffix(".weight").unwrap_or(stem);

@@ -4,7 +4,7 @@ use tessera_engine::comm::{Sockets, Transport};
 use tessera_engine::testing::{
     collect_ids, float_weights, host_settings, loopback_links, req, row, two_place,
 };
-use tessera_engine::{Asks, Batch, Engine, Event, Fair, Sink};
+use tessera_engine::{Asks, Batch, Engine, Event, Fair, PleConfig, PleRowFormat, PleStore, Sink};
 use tessera_graph::Graph;
 use tessera_lower::{Recipe, Settings, kept};
 use tessera_models::decoder::{Config, stepper};
@@ -54,14 +54,15 @@ fn with_ranks(
     recipe: &Recipe,
     context: usize,
     moe_tp: bool,
-    tune: impl Fn(&mut Engine) + Send + Copy + 'static,
+    tune: impl Fn(&mut Engine) + Send + Clone + 'static,
     body: impl FnOnce(&mut Engine, &mut Engine),
 ) -> Engine {
     let [[s0, s1], [c0, c1]] = loopback_links();
     let theirs = recipe.clone();
+    let tune_f = tune.clone();
     let follower = std::thread::spawn(move || {
         let mut e = opened(graph, Some([s1, c1]), &theirs, context, moe_tp);
-        tune(&mut e);
+        tune_f(&mut e);
         e.follow().unwrap();
     });
     let mut lead = opened(graph, Some([s0, c0]), recipe, context, moe_tp);
@@ -81,10 +82,18 @@ fn glm53() -> Graph {
     mla::stepper::<mla::RotatedMoe>(&mla::Config::glm53_small())
 }
 
-fn wide_glm53() -> Graph {
+fn wide_glm53_cfg() -> mla::Config {
     let mut c = mla::Config::glm53_small();
     c.stack.ffn = 512;
-    mla::stepper::<mla::RotatedMoe>(&c)
+    c
+}
+
+fn wide_glm53() -> Graph {
+    mla::stepper::<mla::RotatedMoe>(&wide_glm53_cfg())
+}
+
+fn wide_glm53_ple() -> Graph {
+    mla::stepper_host_embed::<mla::RotatedMoe>(&wide_glm53_cfg())
 }
 
 const MODELS: [(fn() -> Graph, bool); 3] = [(qwen3, false), (glm53, false), (wide_glm53, true)];
@@ -254,28 +263,35 @@ fn split_owned_matches_one() {
 
 #[test]
 fn zigzag_matches_one() {
-    let tune = |e: &mut Engine| {
-        e.set_split_rows(8);
-        e.set_own_rows(4);
-    };
-    with_ranks(
-        wide_glm53,
-        &Recipe::default(),
-        16,
-        true,
-        tune,
-        |lead, alone| {
+    let raw: Vec<u8> = (0..64 * 128)
+        .flat_map(|i| (((i as f32) * 0.013).sin() * 0.25).to_le_bytes())
+        .collect();
+    let path = tessera_testkit::stage("zigzag-ple.f32", &raw);
+    let ple = PleConfig::direct(path, 0, PleRowFormat::F32, 64, 128, 16);
+    for (graph, host) in [(wide_glm53 as fn() -> _, None), (wide_glm53_ple, Some(ple))] {
+        let cfg = host.clone();
+        let tune = move |e: &mut Engine| {
+            e.set_split_rows(8);
+            e.set_own_rows(4);
+            if let Some(c) = &cfg {
+                e.set_ple(PleStore::open(c.clone()).unwrap());
+            }
+        };
+        with_ranks(graph, &Recipe::default(), 16, true, tune, |lead, alone| {
+            if let Some(c) = &host {
+                alone.set_ple(PleStore::open(c.clone()).unwrap());
+            }
             // 8 rows activate zigzag across both halves and ranks.
             let first: Vec<_> = (0..8).map(|i| row(0, (i * 3 + 1) % 32, i)).collect();
             lead.fill(&first).unwrap();
             alone.fill(&first).unwrap();
-            // 7 rows pad to 8 and remap every pick.
-            let next: Vec<_> = (8..15).map(|i| row(0, (i * 5 + 2) % 32, i)).collect();
+            // 13 rows pad to 16 and remap every pick.
+            let next: Vec<_> = (0..13).map(|i| row(1, (i * 5 + 2) % 32, i)).collect();
             assert_eq!(lead.step(&next).unwrap(), alone.step(&next).unwrap());
-            let decode = [row(0, 7, 15)];
+            let decode = [row(0, 7, 8)];
             assert_eq!(lead.last(&decode).unwrap(), alone.last(&decode).unwrap());
-        },
-    );
+        });
+    }
 }
 
 #[test]

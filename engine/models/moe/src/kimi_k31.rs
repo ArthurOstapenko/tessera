@@ -7,8 +7,8 @@ use tessera_models_core::shared::{CodedExperts, ExpertSet, Indexer, PlainExperts
 use tessera_trace::DimName::*;
 use tessera_trace::{
     Act, Composite, DType, Dim, DimExpr, DimName, Embed, Graph, Kept, Linear, Mask, Model, Norm,
-    Pairs, PathSeg, Role, Size, Taps, Tensor, TensorType, Vector, Weights, pick, step_ports,
-    tokens,
+    Pairs, PathSeg, Port, Role, Size, Taps, Tensor, TensorType, Vector, Weights, pick,
+    step_ports_with, tokens,
 };
 
 const Q_LATENT: DimName = DimName::named("QLatent");
@@ -312,7 +312,7 @@ pub struct Layer<R: Routed> {
 
 /// Full Kimi-K3.1-Pro weights.
 pub struct KimiK31<R: Routed> {
-    pub embed: Embed,
+    pub embed: Option<Embed>,
     pub layers: Vec<Layer<R>>,
     pub out_res: Option<AttnRes>,
     pub norm: Norm,
@@ -321,8 +321,13 @@ pub struct KimiK31<R: Routed> {
 
 impl<R: Routed> KimiK31<R> {
     pub fn declare(m: &Model, c: &Config) -> Self {
+        Self::declare_with(m, c, true)
+    }
+
+    /// Declares weights, omitting `embed` for host-backed token lookup.
+    fn declare_with(m: &Model, c: &Config, with_embed: bool) -> Self {
         let mut root = Vec::new();
-        let embed = part(m, &mut root, "embed", &[Vocab.into(), Hidden.into()]);
+        let embed = with_embed.then(|| part(m, &mut root, "embed", &[Vocab.into(), Hidden.into()]));
         let use_res = c.attn_res_block > 0;
         let mut layers = Vec::with_capacity(c.layers.len());
         for (i, kind) in c.layers.iter().enumerate() {
@@ -540,7 +545,7 @@ impl Pass<'_> {
     }
 
     fn logits<R: Routed>(&self, w: &KimiK31<R>, tokens: &Tensor) -> Tensor {
-        self.logits_taps(w, tokens, &[]).0
+        self.logits_taps(w, tokens, None, &[]).0
     }
 
     /// Logits, and joined 1-based layer taps when requested.
@@ -548,11 +553,15 @@ impl Pass<'_> {
         &self,
         w: &KimiK31<R>,
         tokens: &Tensor,
+        ple: Option<&Tensor>,
         layers: &[u64],
     ) -> (Tensor, Option<Tensor>) {
         let (m, c) = (self.m, self.c);
         let run = |tap: &mut dyn FnMut(u64, &Tensor)| -> Tensor {
-            let mut prefix = m.embed(tokens, &w.embed);
+            let mut prefix = match ple {
+                Some(p) => p.clone(),
+                None => m.embed(tokens, w.embed.as_ref().expect("embed")),
+            };
             let mut bank: Vec<Tensor> = Vec::new();
             for (l, layer) in w.layers.iter().enumerate() {
                 let writes = c.attn_res_block > 0 && (l as u64).is_multiple_of(c.attn_res_block);
@@ -724,14 +733,29 @@ pub fn program<R: Routed>(c: &Config) -> Graph {
 
 /// One step entry: ragged rows in, tokens and logits out.
 pub fn stepper<R: Routed>(c: &Config) -> Graph {
+    stepper_of::<R>(c, false)
+}
+
+/// Step entry reading token embeddings from host `Role::Ple`.
+pub fn stepper_host_embed<R: Routed>(c: &Config) -> Graph {
+    stepper_of::<R>(c, true)
+}
+
+/// Builds a step graph with device or host `Role::Ple` embeddings.
+fn stepper_of<R: Routed>(c: &Config, host_embed: bool) -> Graph {
     let mut dims = c.dims();
     dims.push(Dim {
         name: Rows,
         size: Size::Bounded(c.stack.max_context),
     });
     let m = Model::new(dims);
-    let w: KimiK31<R> = KimiK31::declare(&m, c);
-    let ([tok, pos, slots], allowed) = step_ports(&m, c.stack.steps == Steps::Masked);
+    let w: KimiK31<R> = KimiK31::declare_with(&m, c, !host_embed);
+    let ple_port = host_embed.then(|| Port {
+        role: Role::Ple,
+        ty: TensorType::new([Rows, Hidden], DType::F32),
+    });
+    let ([tok, pos, slots], ple, allowed) =
+        step_ports_with(&m, c.stack.steps == Steps::Masked, ple_port);
     let kv_ty = TensorType::new(rows([DimExpr::Const(1), LATENT + ROPE]), DType::F32);
     let idx_ty = TensorType::new(rows([INDEX_DIM.into()]), DType::F32);
     let conv_ty = TensorType::new(
@@ -759,7 +783,7 @@ pub fn stepper<R: Routed>(c: &Config) -> Graph {
         positions: &pos,
         step: Some((&slots, caches)),
     };
-    let (logits, taps) = pass.logits_taps(&w, &tok, &c.stack.taps);
+    let (logits, taps) = pass.logits_taps(&w, &tok, ple.as_ref(), &c.stack.taps);
     pick(&m, &logits, allowed.as_ref(), taps.as_ref())
 }
 

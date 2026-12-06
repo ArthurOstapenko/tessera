@@ -36,6 +36,7 @@ impl crate::Engine {
         ple_feeds: &[usize],
         rows: &[crate::Row],
         filled: usize,
+        perm: Option<&[usize]>,
         feeds: &mut [tessera_mem::Tensor],
     ) -> Result<std::time::Duration, crate::Error> {
         if ple_feeds.is_empty() {
@@ -43,7 +44,16 @@ impl crate::Engine {
         }
         let t0 = std::time::Instant::now();
         let ple = self.ple.as_mut().expect("ple store checked");
-        let out = ple.fill(rows, filled)?;
+        let mut out = ple.fill(rows, filled)?;
+        if let Some(perm) = perm {
+            let src = out.floats().expect("ple fill returns f32");
+            let width = src.len() / filled.max(1);
+            let mut reordered = Vec::with_capacity(perm.len() * width);
+            for &i in perm {
+                reordered.extend_from_slice(&src[i * width..(i + 1) * width]);
+            }
+            out = tessera_mem::Tensor::f32(vec![perm.len(), width], reordered);
+        }
         let dt = t0.elapsed();
         self.runner.note("engine: ple", dt.as_secs_f64());
         for &idx in &ple_feeds[1..] {

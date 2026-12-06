@@ -38,7 +38,7 @@ mod zip;
 pub use file::{Error, File, Shards};
 pub use gguf::{Gguf, GgufType, Meta};
 pub use gguf_write::{GgufTensor, write_gguf};
-pub use offer::{Offer, OfferOverlay, Slice, Stored};
+pub use offer::{Offer, OfferOverlay, RawSpan, Slice, Stored};
 pub(crate) use scattered_collect::declarative::{gather, scatter};
 pub use torch::Torch;
 

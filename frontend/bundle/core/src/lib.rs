@@ -18,7 +18,7 @@ mod stream_test;
 pub mod testing;
 
 pub use arch::architectures;
-pub use repack::{apply_overlays, prepare_bundle, repack_head};
+pub use repack::{apply_overlays, overlays_touch_embed, prepare_bundle, repack_head};
 use stream::RawData;
 pub use stream::{Loaded, Pager};
 pub use tessera_overlay::{LoraSpec, OverlayConfig};
@@ -65,6 +65,11 @@ pub trait Stream: Send + Sync {
     fn i64s(&self, name: &str) -> Result<Vec<i64>, Failure> {
         Err(format!("{name}: integer tensors need an open release").into())
     }
+
+    /// Underlying checkpoint offer, when streamed from one.
+    fn offer(&self) -> Option<&dyn Offer> {
+        None
+    }
 }
 
 /// A model's weights: held, or read as they load.
@@ -82,6 +87,13 @@ impl Weights {
         }
     }
 
+    /// Underlying checkpoint offer, when streamed from one.
+    pub fn offer(&self) -> Option<&dyn Offer> {
+        match self {
+            Weights::Held(_) => None,
+            Weights::Streamed(s) => s.offer(),
+        }
+    }
     /// Each weight in graph order, one held at a time.
     pub fn each<E: Into<Box<dyn Error + Send + Sync>>>(
         &self,
@@ -816,6 +828,10 @@ impl Stream for Staged {
             shares,
             take,
         )
+    }
+
+    fn offer(&self) -> Option<&dyn Offer> {
+        Some(self.offer.as_ref())
     }
 }
 

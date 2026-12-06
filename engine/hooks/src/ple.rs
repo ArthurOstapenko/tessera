@@ -340,8 +340,16 @@ fn hash_table_token(
     let m = &cfg.multipliers;
     if m.is_empty() {
         let raw = history.last().copied().unwrap_or(pad_token);
-        let tok = compress(raw);
-        ids[0] = (tok.rem_euclid(cfg.vocab_sizes[0]) + cfg.offsets[0]) as u64;
+        let tok = match &cfg.token_map {
+            Some(_) => compress(raw),
+            None => i64::from(raw as u32),
+        };
+        let size = cfg.vocab_sizes[0];
+        ids[0] = if (0..size).contains(&tok) {
+            (tok + cfg.offsets[0]) as u64
+        } else {
+            u64::MAX
+        };
         return;
     }
     let per = cfg.heads() / (m.len() - 1);
@@ -780,6 +788,9 @@ impl PleInner {
         for (ti, table) in self.tables.iter().enumerate() {
             let heads = table.cfg.heads();
             for (h, &id) in ids[h_off..h_off + heads].iter().enumerate() {
+                if id == u64::MAX {
+                    continue;
+                }
                 let dst_off = row_base.map_or(0, |b| b + (h_off + h) * dim);
                 self.jobs[ti].push((id, dst_off));
             }

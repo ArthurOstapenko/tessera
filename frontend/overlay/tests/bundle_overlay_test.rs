@@ -92,33 +92,21 @@ fn merges_and_rewrites() {
     );
     let specs = [OverlaySpec::new(&ov, 1.0)];
     assert_eq!(OverlayFile::open(&specs[0]).unwrap().entries().len(), 2);
-
-    let merged =
-        apply_overlays(toy(graph.clone(), make_f32(), Pins::all(F32_FORM)), &specs).unwrap();
+    let mk = |w, p| toy(graph.clone(), w, p);
+    let parse = |s: &str| OverlaySpec::parse(s).unwrap();
+    let merged = apply_overlays(mk(make_f32(), Pins::all(F32_FORM)), &specs).unwrap();
     assert_eq!(merged.graph.weights.len(), graph.weights.len());
-
-    let forced_graph = OverlaySpec::parse(&format!("path={},apply=graph", ov.display())).unwrap();
-    let on_f32 = apply_overlays(
-        toy(graph.clone(), make_f32(), Pins::all(F32_FORM)),
-        &[forced_graph],
-    )
-    .unwrap();
+    let forced_graph = parse(&format!("path={},apply=graph", ov.display()));
+    let on_f32 = apply_overlays(mk(make_f32(), Pins::all(F32_FORM)), &[forced_graph]).unwrap();
     assert_eq!(on_f32.graph.weights.len(), graph.weights.len() + 4);
-
     let mut q_pins = Pins::all(F32_FORM);
     for w in &graph.weights {
         if w.ty.shape.rank() == 2 {
             q_pins = q_pins.pin(&PathSeg::dotted(&w.path), q_form);
         }
     }
-    let forced_merge = OverlaySpec::parse(&format!("path={},apply=merge", ov.display())).unwrap();
-    assert!(
-        apply_overlays(
-            toy(graph.clone(), make_q(), q_pins.clone()),
-            &[forced_merge]
-        )
-        .is_err()
-    );
+    let forced_merge = parse(&format!("path={},apply=merge", ov.display()));
+    assert!(apply_overlays(mk(make_q(), q_pins.clone()), &[forced_merge]).is_err());
     let rep = tessera_testkit::scratch("bundle_overlay_rep.safetensors");
     write_st(
         &rep,
@@ -129,17 +117,15 @@ fn merges_and_rewrites() {
         )],
     );
     let cleared = apply_overlays(
-        toy(graph.clone(), make_q(), q_pins.clone()),
+        mk(make_q(), q_pins.clone()),
         &[specs[0].clone(), OverlaySpec::new(&rep, 1.0)],
     )
     .unwrap();
     // Replace on layer 1 clears prior LoRA graph ops.
     assert_eq!(cleared.graph.weights.len(), graph.weights.len() + 2);
-
-    let plain = toy(graph.clone(), make_q(), q_pins.clone());
-    let rewritten = apply_overlays(toy(graph.clone(), make_q(), q_pins), &specs).unwrap();
+    let plain = mk(make_q(), q_pins.clone());
+    let rewritten = apply_overlays(mk(make_q(), q_pins), &specs).unwrap();
     assert_eq!(rewritten.graph.weights.len(), graph.weights.len() + 4);
-
     let run = |b: Bundle| -> Vec<f32> {
         let recipe = Recipe {
             pins: b.pins.unwrap(),
@@ -151,24 +137,41 @@ fn merges_and_rewrites() {
         };
         let mut eng = Engine::open(b.graph, 8, &recipe, &settings).unwrap();
         b.weights.each(|at, w| eng.load_weight(at, w)).unwrap();
-        eng.last_logits(&[Row {
+        let r = Row {
             slot: 0,
             token: 1,
             position: 0,
-        }])
-        .unwrap()
-        .0
+        };
+        eng.last_logits(&[r]).unwrap().0
     };
     let (lhs, rhs, base) = (run(merged), run(rewritten), run(plain));
-    assert!(
-        cosine_f32(&lhs, &rhs) > 0.998,
-        "cos={}",
-        cosine_f32(&lhs, &rhs)
-    );
+    let cos = cosine_f32(&lhs, &rhs);
+    assert!(cos > 0.998, "cos={cos}");
     let delta = rhs
         .iter()
         .zip(&base)
         .map(|(x, y)| (x - y).abs())
         .fold(0.0f32, f32::max);
     assert!(delta > 0.05, "overlay had no effect: max delta={delta}");
+}
+
+#[test]
+fn host_embed_overlay() {
+    use tessera_engine::{PleConfig, PleRowFormat, kimi_k31};
+    let c = kimi_k31::Config::kimi_k31_small();
+    let g = kimi_k31::stepper_host_embed::<kimi_k31::Moe>(&c);
+    let (v, h) = (c.stack.vocab as usize, c.stack.hidden as usize);
+    let ov = tessera_testkit::scratch("bundle_host_embed_ov.safetensors");
+    write_st(&ov, &[("embed.weight", &[v, h], &vec![0.1f32; v * h])]);
+    let ple = PleConfig::direct(ov.clone(), 0, PleRowFormat::F32, v, h, 4);
+    for extra in ["", ",tensor=embed"] {
+        let held = weights(&g, &mut Noise(7))
+            .into_iter()
+            .map(Weight::Floats)
+            .collect();
+        let mut b = toy(g.clone(), held, Pins::all(F32_FORM));
+        b.ple = Some(ple.clone());
+        let s = OverlaySpec::parse(&format!("path={},mode=replace{extra}", ov.display())).unwrap();
+        assert!(apply_overlays(b, &[s]).is_err());
+    }
 }

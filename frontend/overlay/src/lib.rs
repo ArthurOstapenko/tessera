@@ -9,10 +9,9 @@ mod spec;
 
 pub use flux2::flux2_targets;
 pub use offer::{LoraOffer, OverlayOffer};
-pub use spec::{Apply, LoraSpec, Mode, OverlayConfig, OverlaySpec};
+pub use spec::{Apply, LoraSpec, Mode, OverlayConfig, OverlaySpec, glob_match};
 
 use merge::{LoadedTerm, LowRankData, Side, SliceOp, source_row, transpose_2d};
-use spec::glob_match;
 use std::collections::HashMap;
 use std::error::Error;
 use std::path::Path;
@@ -308,12 +307,10 @@ pub fn plan(
         for entry in file.entries() {
             let mut targets = resolve(&entry.stem);
             if let Some(pat) = spec.tensor.as_deref() {
+                targets
+                    .retain(|(at, _)| glob_match(pat, &PathSeg::dotted(&graph.weights[*at].path)));
                 if targets.is_empty() && single_explicit {
                     targets = resolve(pat);
-                } else {
-                    targets.retain(|(at, _)| {
-                        glob_match(pat, &PathSeg::dotted(&graph.weights[*at].path))
-                    });
                 }
                 if targets.is_empty() {
                     continue;

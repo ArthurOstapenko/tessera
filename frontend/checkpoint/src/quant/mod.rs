@@ -805,6 +805,13 @@ impl Offer for Quant {
         self.shards.filed(name)
     }
 
+    fn raw_span(&self, name: &str) -> Result<Option<crate::RawSpan>, Error> {
+        if self.recipes.contains_key(name) {
+            return Ok(None);
+        }
+        self.shards.raw_span(name)
+    }
+
     fn origin(&self) -> Option<String> {
         self.shards.origin()
     }
