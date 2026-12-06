@@ -41,16 +41,16 @@ pub use batch_dfly::BatchDfly;
 pub use guide::{
     Allowed, Edit, FEW, Fault, Guide, Move, Penalties, Prefix, Program, Scoped, Stacked, Term,
 };
-pub use model::Model;
+pub use model::{Model, trim_heap};
+pub use owned::draft_knobs;
 pub use probe::{Launch, Probe};
 pub use sample::Sampling;
 pub use schedule::{Batch, Fair, Parked};
-pub(crate) use tessera_engine_hooks::Hooks;
-pub(crate) use tessera_engine_hooks::TokenLogprob;
 pub use tessera_engine_hooks::{
     Error, Event, Place, Read, Reason, Request, Row, Sink, ThinkLimit, VisualPrompt, VisualSpan,
     row_bucket,
 };
+pub(crate) use tessera_engine_hooks::{Hooks, TokenLogprob};
 pub use tessera_engine_hooks::{PleConfig, PleRowFormat, PleShard, PleStore, PleTable};
 pub use tessera_speculate::{
     BatchDFlash, BatchMtp, CostModel, DflyDrafter, DflySpeculate, Drafter, DualSelector,
@@ -94,14 +94,13 @@ pub use tessera_lower::{
     Report, SITES, Settings, Site, Tag, Weight, WeightShare, form, kept_row_widths, knobs, labels,
     rules,
 };
-pub use tessera_mem::form as storage;
-pub use tessera_mem::{block, mxfp8, trellis};
+pub use tessera_mem::{block, form as storage, mxfp8, trellis};
 // The front end's name for `mtp`.
 pub use tessera_models::mtp as mtp_model;
 pub use tessera_models::*;
 pub use tessera_run::{
-    Grid, Profile, Ranks, SavedKv, built, check, close_gpu, configure, gpu, missing, pinning,
-    pressure, select, sizer, unbuilt,
+    CompactOptions, Grid, HostStats, Profile, Ranks, SavedKv, built, check, close_gpu,
+    compact_memory, configure, gpu, missing, pinning, pressure, select, sizer, unbuilt,
 };
 pub use tessera_trace::{Linear, Norm, Vector};
 pub use tessera_turns as turns;
@@ -164,6 +163,7 @@ pub struct Engine {
     pub(crate) owned: Option<(Graph, usize)>,
     pub(crate) split: Option<(Graph, usize)>,
     pub(crate) split_owned: Option<(Graph, usize)>,
+    owned_sync: Option<(ranks::Variant, ranks::Variant, Option<Plan>, u64)>,
     used_attn: bool,
     runner: Box<dyn Run>,
     device: Device,
@@ -393,26 +393,32 @@ impl Engine {
         let stateful = recurrent || ring_chunk > 0;
         let own_src = uncoalesced.as_ref().unwrap_or(&graph);
         let (own_rows, split_rows) = device.knobs.rank_thresholds();
-        let (owned, used_attn) = match place {
+        let split = place.and_then(|_| ranks::build_split(own_src, full, split_rows));
+        let defer = !runner.device().contains("sizing");
+        let (owned, used_attn, pending, host_need) = match place {
             Some(_) => owned::stage_owned(
-                own_src,
+                (&graph, own_src, &split),
                 full,
                 (slots, context, own_rows),
                 &device,
                 runner.as_mut(),
+                defer,
             )?,
-            None => (None, false),
+            None => (None, false, None, 0),
         };
-        let split = place.and_then(|_| ranks::build_split(own_src, full, split_rows));
         let split_owned = split
             .as_ref()
             .zip(owned.as_ref())
             .and_then(|((sg, smin), _)| ranks::build_owned(sg, *smin, used_attn));
+        let owned_sync = place.and_then(|_| {
+            owned::fallback_pair(own_src, &split, own_rows, used_attn, pending, host_need)
+        });
         Ok(Self {
             graph,
             owned,
             split,
             split_owned,
+            owned_sync,
             used_attn,
             runner,
             device,
@@ -473,16 +479,9 @@ impl Engine {
         Ok(())
     }
 
-    /// This rank's slice of `at`, if split.
-    pub fn share(&self, at: u32) -> Option<WeightShare> {
-        if self.runner.base().has_extra_weight(at) {
-            return None;
-        }
-        self.runner.plan().share(at)
-    }
-
     /// Uploads weight `at` of the graph.
     pub fn load_weight(&mut self, at: u32, w: &Weight) -> Result<(), Error> {
+        self.cancel_pending_stage();
         Ok(self.runner.load_weight(at, w)?)
     }
 
@@ -978,5 +977,3 @@ impl Engine {
         Ok(())
     }
 }
-
-pub use tessera_run::{CompactOptions, HostStats, compact_memory};

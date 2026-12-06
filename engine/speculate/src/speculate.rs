@@ -235,6 +235,11 @@ impl DraftCore {
         }
         Ok(outputs)
     }
+
+    pub(crate) fn peak_bytes(&self, wants: Wants, block: usize, pre: Option<usize>) -> u64 {
+        let (r, g, d) = (self.runner.as_ref(), &self.graph, &self.device);
+        tessera_run::sizer::probe_draft_peak(r, g, wants, d, (self.slots, self.context, block, pre))
+    }
 }
 
 macro_rules! draft_methods {
@@ -253,24 +258,6 @@ macro_rules! draft_methods {
                 self.core.graph.weights.len() as u32
             }
 
-            /// Whether the active plan launches kernel `name`.
-            pub fn has_kernel(&self, name: &str) -> bool {
-                self.core
-                    .runner
-                    .plan()
-                    .steps
-                    .iter()
-                    .any(|s| s.kernel.name() == name)
-            }
-
-            /// Uploads the drafter's weights, in graph order.
-            pub fn load(&mut self, weights: &[Weight]) -> Result<(), Error> {
-                for (at, w) in weights.iter().enumerate() {
-                    self.load_weight(at as u32, w)?;
-                }
-                Ok(())
-            }
-
             /// Uploads weight `at` of the drafter graph.
             pub fn load_weight(&mut self, at: u32, w: &Weight) -> Result<(), Error> {
                 Ok(self.core.runner.load_weight(at, w)?)
@@ -282,6 +269,28 @@ macro_rules! draft_methods {
 
             pub fn slots(&self) -> usize {
                 self.core.slots
+            }
+
+            pub fn held_bytes(&self) -> u64 {
+                self.core.runner.held().total()
+            }
+        }
+    };
+    ($ty:ty, full) => {
+        draft_methods!($ty);
+        impl $ty {
+            /// Whether the active plan launches kernel `name`.
+            pub fn has_kernel(&self, name: &str) -> bool {
+                let steps = &self.core.runner.plan().steps;
+                steps.iter().any(|s| s.kernel.name() == name)
+            }
+
+            /// Uploads the drafter's weights, in graph order.
+            pub fn load(&mut self, weights: &[Weight]) -> Result<(), Error> {
+                for (at, w) in weights.iter().enumerate() {
+                    self.load_weight(at as u32, w)?;
+                }
+                Ok(())
             }
         }
     };
@@ -312,7 +321,7 @@ pub struct Drafter {
     pub(crate) ttt: TttState,
 }
 
-draft_methods!(Drafter);
+draft_methods!(Drafter, full);
 
 /// Drafted token ids and optional selector log-probabilities for one slot.
 pub(crate) type DraftOut = (Vec<u32>, Option<Vec<f32>>);
@@ -588,8 +597,9 @@ impl Drafter {
 
     /// Warms drafter plans across solo and batched row buckets.
     pub fn warm(&mut self, max_prefill: usize) -> Result<(), Error> {
-        let (wants, block) = (self.draft_wants(), self.block);
-        let max_rows = self.core.context.max(self.core.slots * block);
+        let wants = self.draft_wants();
+        let (block, slots) = (self.block, self.core.slots);
+        let max_rows = self.core.context.max(slots * block);
         // Warm largest bucket first to allocate scratch once.
         let buckets_desc = |hi: usize| -> Vec<usize> {
             let cap = Self::tap_bucket(block, hi, max_rows);
@@ -605,32 +615,32 @@ impl Drafter {
             rows
         };
         let mut replan = |filled: usize, jobs: usize, end: usize| -> Result<(), Error> {
-            let sizes = [
-                (Seqs, self.core.slots as u64),
+            let c = &mut self.core;
+            let s = [
+                (Seqs, c.slots as u64),
                 (Rows, filled as u64),
-                (Context, context_bucket(end, self.core.context)),
+                (Context, context_bucket(end, c.context)),
                 (Segments, jobs as u64),
                 (Picks, jobs as u64),
             ];
-            let (plan, _) = self.core.plans.wanting(
-                &self.core.graph,
-                0,
-                wants,
-                &sizes,
-                &VARY,
-                &self.core.device,
-            )?;
-            Ok(self.core.runner.replan(plan)?)
+            let (p, _) = c.plans.wanting(&c.graph, 0, wants, &s, &VARY, &c.device)?;
+            Ok(c.runner.replan(p)?)
         };
         for filled in buckets_desc(max_prefill.clamp(block, max_rows)) {
             replan(filled, 1, filled.saturating_add(block))?;
         }
-        for jobs in 2..=self.core.slots {
+        for jobs in 2..=slots {
             for filled in buckets_desc(jobs * block) {
                 replan(filled, jobs, block * 2)?;
             }
         }
         Ok(())
+    }
+
+    /// Peak bytes this drafter needs across solo and batched launches.
+    pub fn peak_bytes(&self, max_prefill: Option<usize>) -> u64 {
+        let (w, b) = (self.draft_wants(), self.block);
+        self.core.peak_bytes(w, b, max_prefill)
     }
 
     /// Total compiled drafter plans cached so far.

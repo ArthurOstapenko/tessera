@@ -3,12 +3,12 @@
 use crate::SpecStats;
 use crate::spec_len::{CostModel, SpecLen};
 use crate::spec_loop::{SpecReq, run_speculate, spec_entry};
-use crate::speculate::DraftCore;
+use crate::speculate::{DraftCore, draft_methods};
 use tessera_engine_comm::Transport;
 use tessera_engine_hooks::dfly::{DflyBatchArgs, DflySeq, pack_step_batch, prepare_graph};
 use tessera_engine_hooks::{Error, Event, Hooks, Lanes, Place, TapsBuf, open_rank};
 use tessera_graph::{Graph, Role};
-use tessera_lower::{Recipe, Settings, Wants, Weight, WeightShare};
+use tessera_lower::{Recipe, Settings, Wants, Weight};
 use tessera_run::{Run, open};
 
 /// Runs Hy4-flash's 5-layer DFly2 drafter with kept KV.
@@ -19,6 +19,8 @@ pub struct DflyDrafter {
     kv_width: usize,
     hidden: usize,
 }
+
+draft_methods!(DflyDrafter);
 
 impl DflyDrafter {
     /// Opens a single-rank Hy4 DFly2 stepper graph.
@@ -75,28 +77,6 @@ impl DflyDrafter {
         })
     }
 
-    pub fn share(&self, at: u32) -> Option<WeightShare> {
-        (!self.core.runner.base().has_extra_weight(at))
-            .then(|| self.core.runner.plan().share(at))
-            .flatten()
-    }
-
-    pub fn weight_count(&self) -> u32 {
-        self.core.graph.weights.len() as u32
-    }
-
-    pub fn load_weight(&mut self, at: u32, w: &Weight) -> Result<(), Error> {
-        Ok(self.core.runner.load_weight(at, w)?)
-    }
-
-    pub fn context(&self) -> usize {
-        self.core.context
-    }
-
-    pub fn slots(&self) -> usize {
-        self.core.slots
-    }
-
     pub fn lanes(&self) -> Option<&Lanes> {
         self.core.lanes.as_ref()
     }
@@ -123,6 +103,12 @@ impl DflyDrafter {
 
     pub fn draft_wants(&self) -> Wants {
         Wants::roles(&self.core.graph, 0, &[Role::Tokens])
+    }
+
+    /// Peak bytes this DFly2 drafter needs across launches.
+    pub fn peak_bytes(&self, max_prefill: Option<usize>) -> u64 {
+        self.core
+            .peak_bytes(self.draft_wants(), self.draft_k + 1, max_prefill)
     }
 
     /// Draft tokens produced per DFly2 launch (`Block - 1`).

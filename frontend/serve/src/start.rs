@@ -178,7 +178,11 @@ impl Options {
     /// The recipe's kernel shape values, then the flags'.
     pub fn knobs(&self) -> tessera_engine::Knobs {
         let filed = self.lower.as_ref().map(|r| r.shape.clone());
-        filed.unwrap_or_default().then(&self.shapes)
+        let mut knobs = filed.unwrap_or_default().then(&self.shapes);
+        if let Some(rows) = self.max_batch_rows {
+            let _ = knobs.set("batch:rows", rows as u64);
+        }
+        knobs
     }
 
     /// Lowering choices from recipe, flags and model `pins`.

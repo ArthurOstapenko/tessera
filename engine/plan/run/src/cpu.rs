@@ -136,6 +136,10 @@ impl Runner {
     }
 }
 
+fn host_buf(zone: u32, bytes: usize, _: crate::held::Holds) -> Result<Buffer, Error> {
+    Ok(Buffer::new(zone, Host::new(bytes)))
+}
+
 impl Run for Runner {
     fn base(&self) -> &Base {
         &self.base
@@ -164,13 +168,11 @@ impl Run for Runner {
         if !fresh {
             return Ok(());
         }
-        self.base.held.bind(plan, |zone, bytes, _| {
-            Ok(Buffer::new(zone, Host::new(bytes)))
-        })?;
+        self.base.held.bind(plan, host_buf)?;
         if !self.stash.is_empty()
             && self
                 .base
-                .budget
+                .budget()
                 .is_some_and(|l| self.base.held.total() + self.stash.len() as u64 > l)
         {
             self.clear_stash();
@@ -208,13 +210,71 @@ impl Run for Runner {
     }
 
     fn stage_weights(&mut self, plan: &Plan) -> Result<(), Error> {
-        self.base.held.stage_weights(plan, |zone, bytes, _| {
-            Ok(Buffer::new(zone, Host::new(bytes)))
-        })?;
-        self.base.record_extra_weights(plan);
+        self.base.validate_stage(plan)?;
+        if !self.base.held.weights_loaded() {
+            let mut dropped = Vec::new();
+            self.base.held.release_subset_weights(plan, &mut dropped);
+            drop(dropped);
+        }
+        let (budget, mut used) = (
+            self.base.budget(),
+            self.base
+                .held
+                .total()
+                .saturating_add(self.base.beside)
+                .saturating_add(self.base.stage),
+        );
+        let staged = self.base.held.stage_weights(plan, |zone, bytes, h| {
+            let next = crate::held::check_repack_alloc(used, bytes, budget, true)?;
+            let buf = host_buf(zone, bytes, h)?;
+            used = next;
+            Ok(buf)
+        });
         let mut base = (*self.base.plan).clone();
         base.id = Plan::fresh();
+        if let Err(err) = staged {
+            let mut dropped = Vec::new();
+            self.base.held.compact(&mut dropped);
+            drop(dropped);
+            self.replan(&base)
+                .map_err(|e| Error::fatal("stage weights", e))?;
+            return Err(err);
+        }
         self.replan(&base)
+            .map_err(|e| Error::fatal("stage weights", e))?;
+        self.base.record_extra_weights(plan);
+        Ok(())
+    }
+
+    fn drop_extra_weights(&mut self, base: &Plan) -> Result<(), Error> {
+        if self.base.extra_weights.is_empty() {
+            return Ok(());
+        }
+        let extra = self.base.extra_weights.clone();
+        let mut base = base.clone();
+        base.id = Plan::fresh();
+        let mut dropped = Vec::new();
+        let (budget, mut used) = (
+            self.base.budget(),
+            self.base
+                .held
+                .total()
+                .saturating_add(self.base.beside)
+                .saturating_add(self.base.stage),
+        );
+        self.base
+            .held
+            .drop_extra_weights(&base, &extra, &mut dropped, |zone, bytes, h| {
+                let next = crate::held::check_repack_alloc(used, bytes, budget, true)?;
+                let buf = host_buf(zone, bytes, h)?;
+                used = next;
+                Ok(buf)
+            })?;
+        drop(dropped);
+        self.replan(&base)
+            .map_err(|e| Error::fatal("drop extra weights", e))?;
+        self.base.extra_weights.clear();
+        Ok(())
     }
 
     fn submit(&mut self, steps: Range<usize>) -> Result<(), Error> {

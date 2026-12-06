@@ -35,6 +35,8 @@ pub struct Base {
     pub budget: Option<u64>,
     /// Bytes the runner holds beside the plan's buffers.
     pub beside: u64,
+    /// Bytes reserved for other co-resident runners during sizing.
+    pub reserve: u64,
     /// Bytes of the device stage for state snapshots.
     pub stage: u64,
     /// Whether weights past the budget may page from the host.
@@ -124,16 +126,9 @@ impl Base {
     /// Records weight slots of `plan` absent from `self.plan`.
     pub fn record_extra_weights(&mut self, plan: &Plan) {
         for &l in &plan.weights {
-            let present = self
-                .plan
-                .weights
-                .iter()
-                .any(|b| b.weight == l.weight && b.part == l.part && b.bytes() == l.bytes());
-            let dup = self
-                .extra_weights
-                .iter()
-                .any(|e| e.weight == l.weight && e.part == l.part && e.bytes() == l.bytes());
-            if !present && !dup {
+            let same =
+                |w: &Loaded| w.weight == l.weight && w.part == l.part && w.bytes() == l.bytes();
+            if !(self.plan.weights.iter().chain(&self.extra_weights)).any(same) {
                 self.extra_weights.push(l);
             }
         }
@@ -166,18 +161,30 @@ impl Base {
         self.fresh_with(plan, 0)
     }
 
+    /// Validates staging `plan` against budget before mutating buffers.
+    pub fn validate_stage(&self, plan: &Plan) -> Result<(), Error> {
+        let extra = self.beside + self.stage;
+        let held = self
+            .held
+            .total()
+            .saturating_add(self.held.stage_delta(plan));
+        let planned = held.max(crate::sizer::reused_plan_bytes(&self.plan, plan)) + extra;
+        match self.budget {
+            Some(budget) if planned > budget => Err(Error::OverBudget { planned, budget }),
+            _ => self.validate(plan, extra),
+        }
+    }
+
     /// Checks `plan`'s zone and memory budget with `extra` bytes.
     pub fn validate(&self, plan: &Plan, extra: u64) -> Result<(), Error> {
         if plan.zoned() {
             return Err(Error::Zones);
         }
-        let planned: u64 = plan.buffers.iter().map(|b| *b as u64).sum::<u64>() + extra;
-        if let Some(budget) = self.budget
-            && planned > budget
-        {
-            return Err(Error::OverBudget { planned, budget });
+        let planned = plan.buffers.iter().map(|b| *b as u64).sum::<u64>() + extra;
+        match self.budget {
+            Some(budget) if planned > budget => Err(Error::OverBudget { planned, budget }),
+            _ => Ok(()),
         }
-        Ok(())
     }
 
     /// As `fresh`, counting `extra` bytes held beside `plan`'s buffers.
@@ -516,6 +523,10 @@ pub trait Run {
     }
     /// Stages extra weight arenas from `plan` before loading.
     fn stage_weights(&mut self, _plan: &Plan) -> Result<(), Error> {
+        Ok(())
+    }
+    /// Releases staged extra weights no longer used by the engine.
+    fn drop_extra_weights(&mut self, _base: &Plan) -> Result<(), Error> {
         Ok(())
     }
     /// Gives a runtime dimension its value for the next launches.

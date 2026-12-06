@@ -601,14 +601,16 @@ impl Source<'_> {
             o.ranks.open(links, self.graph.clone(), o.max_model_len, at)
         })?;
         engine.building(progress.root());
+        let sizing = engine.device().contains("sizing");
         if let Some(ple) = self.ple.clone() {
             let mut store = PleStore::open(ple).map_err(|e| format!("ple store: {e}"))?;
-            if !engine.device().contains("sizing") {
-                let _ = store.prewarm_direct();
-            }
+            let _ = (!sizing).then(|| store.prewarm_direct());
             engine.set_ple(store);
         }
         if !lazy {
+            if !o.ranks.alone() && !sizing {
+                engine.ready().map_err(|e| e.to_string())?;
+            }
             self.weights
                 .load_engine(&mut engine, progress, count)
                 .map_err(|e| e.to_string())?;

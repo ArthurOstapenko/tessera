@@ -79,6 +79,9 @@ impl Engine {
     /// Waits for every rank to finish loading.
     pub fn ready(&mut self) -> Result<(), Error> {
         crate::model::trim_heap();
+        if self.owned_sync.is_some() {
+            return self.sync_owned_attn();
+        }
         if let Some(control) = self.control.as_mut() {
             control.exchange(&[1]).map_err(tessera_run::Error::from)?;
         }
@@ -290,6 +293,7 @@ impl Engine {
 
     /// One exchange. Rank 0 prints its held profile.
     fn round(&mut self, mine: &[u8]) -> Result<Vec<u8>, Error> {
+        self.sync_owned_attn()?;
         let Some(control) = &mut self.control else {
             return Ok(Vec::new());
         };

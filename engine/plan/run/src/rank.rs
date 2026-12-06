@@ -731,26 +731,22 @@ impl<T: Transport> Run for Rank<T> {
     }
 
     fn build(&mut self, jobs: Vec<crate::kernels::Pending>) -> Result<(), Error> {
-        if let Some(grid) = &mut self.grid {
-            grid.pause()?;
-        }
+        self.grid.as_mut().map_or(Ok(()), |g| g.pause())?;
         self.runner.run_mut().build(jobs)
     }
 
     fn stage_weights(&mut self, plan: &Plan) -> Result<(), Error> {
-        if let Some(grid) = &mut self.grid {
-            let _ = grid.pause();
-        }
+        self.grid.as_mut().map_or(Ok(()), |g| g.pause())?;
         self.runner.run_mut().stage_weights(plan)
     }
 
-    fn upload_weight(
-        &mut self,
-        weight: u32,
-        slot: tessera_lower::Slot,
-        bytes: &[u8],
-    ) -> Result<(), Error> {
-        self.runner.run_mut().upload_weight(weight, slot, bytes)
+    fn drop_extra_weights(&mut self, base: &Plan) -> Result<(), Error> {
+        self.grid.as_mut().map_or(Ok(()), |g| g.pause())?;
+        self.runner.run_mut().drop_extra_weights(base)
+    }
+
+    fn upload_weight(&mut self, w: u32, s: tessera_lower::Slot, b: &[u8]) -> Result<(), Error> {
+        self.runner.run_mut().upload_weight(w, s, b)
     }
 
     fn download_kept_pages(&mut self, p: &[u32], g: usize, dst: &mut [u8]) -> Result<bool, Error> {

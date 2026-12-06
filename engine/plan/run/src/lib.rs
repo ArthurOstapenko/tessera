@@ -348,3 +348,10 @@ pub fn open(plan: Plan, settings: &Settings) -> Result<Box<dyn Run>, Error> {
 }
 
 pub use tessera_gpukit::pressure::{CompactOptions, HostStats, compact_memory};
+
+impl Error {
+    /// Wraps a non-recoverable rebind or retire failure.
+    pub fn fatal(what: &str, err: Self) -> Self {
+        Self::Launch(0, what.into(), Box::new(err))
+    }
+}

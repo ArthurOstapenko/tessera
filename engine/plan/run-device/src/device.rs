@@ -719,17 +719,11 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
     }
 
     fn stage_weights(&mut self, plan: &Plan) -> Result<(), Error> {
-        let (ctx, uni, fence) = (self.ctx, self.ctx.unified(), &self.fence);
-        self.base.held.stage_weights(plan, |zone, bytes, h| {
-            Ok(Buffer::new(
-                zone,
-                crate::kv::alloc_buf(ctx, uni, bytes, h, fence)?,
-            ))
-        })?;
-        self.base.record_extra_weights(plan);
-        let mut base = (*self.base.plan).clone();
-        base.id = Plan::fresh();
-        self.replan_shared(Arc::new(base))
+        self.stage_weights_impl(plan)
+    }
+
+    fn drop_extra_weights(&mut self, base: &Plan) -> Result<(), Error> {
+        self.drop_extra_weights_impl(base)
     }
 
     fn refresh(&mut self) -> Result<Vec<Reload>, Error> {
@@ -847,6 +841,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
             "copy_from past slot"
         );
         let at = self.buffer(dst).device_ptr() + (dst.at(0) + dst_byte_off) as u64;
+        self.base.held.mark_slot_written(dst);
         self.ctx.copy_d2d(at, src_addr, bytes)?;
         if bytes > 0 && at != src_addr {
             self.fence.mark(self.ctx, self.ctx.note_queued());
@@ -908,6 +903,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
 
     fn upload_weight(&mut self, weight: u32, slot: Slot, bytes: &[u8]) -> Result<(), Error> {
         self.check_ready()?;
+        self.base.held.mark_weights_loaded();
         let desc_ptr = self.buffer(slot).device_ptr() + slot.at(0) as u64;
         if let Some(pager) = &mut self.pager
             && pager.upload(self.ctx, weight, slot, desc_ptr, bytes, &mut self.base.held)?

@@ -9,7 +9,7 @@ use tessera_lower::module::Target;
 tessera_registry::knob_table! {
     kernel "batch" as BatchKnobs;
     // Each step's row budget. Decodes always run, as with `Fair`.
-    rows = tessera_engine_settings::FAST_MAX_ROWS, knob 1..=65_536;
+    rows = tessera_engine_settings::FAST_MAX_ROWS, knob 1..=usize::MAX as u64;
     // Prompt rows beside decodes. Reads keep `batch:rows` chunks.
     prefill_rows, knob 1..=65_536, unset;
     // Steps feeding answers alone after each prompt chunk.
@@ -18,6 +18,14 @@ tessera_registry::knob_table! {
     tail_fold = 25, knob 0..=100;
     // Bucket padding rows allowed per folded row.
     tail_fold_pad = 4, knob 0..=usize::MAX as u64;
+    // Maximum speculative verification rows across active slots.
+    verify_rows = 0, knob 0..=usize::MAX as u64;
+    // Minimum prefill row count probed for weight staging.
+    probe_rows = 0, knob 0..=usize::MAX as u64;
+    // Device memory MiB reserved for co-resident drafters at peak.
+    reserve_mib = 0, knob 0..=usize::MAX as u64;
+    // Portion of `reserve_mib` already resident in host RAM.
+    held_mib = 0, knob 0..=usize::MAX as u64;
 }
 
 tessera_registry::knob_table! {

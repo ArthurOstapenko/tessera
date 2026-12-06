@@ -508,4 +508,69 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         }
         Ok(written)
     }
+    /// Stages alternate weight arenas, rolling back on alloc failure.
+    pub(super) fn stage_weights_impl(&mut self, plan: &Plan) -> Result<(), Error> {
+        let fatal = |e| Error::fatal("stage weights", e);
+        self.base.validate_stage(plan)?;
+        if !self.base.held.weights_loaded() {
+            self.dirty = true;
+            self.base
+                .held
+                .release_subset_weights(plan, &mut self.retired);
+            self.retire(None, false).map_err(fatal)?;
+        }
+        let (ctx, uni, fence) = (self.ctx, self.ctx.unified(), &self.fence);
+        let staged = self.base.held.stage_weights(plan, |zone, bytes, h| {
+            Ok(Buffer::new(
+                zone,
+                crate::kv::alloc_buf(ctx, uni, bytes, h, fence)?,
+            ))
+        });
+        let mut base = (*self.base.plan).clone();
+        base.id = Plan::fresh();
+        if let Err(err) = staged {
+            self.base.held.compact(&mut self.retired);
+            self.retire(None, false)
+                .and_then(|_| tessera_run::Run::replan_shared(self, Arc::new(base)))
+                .map_err(fatal)?;
+            return Err(err);
+        }
+        tessera_run::Run::replan_shared(self, Arc::new(base)).map_err(fatal)?;
+        self.base.record_extra_weights(plan);
+        Ok(())
+    }
+
+    /// Drops unused staged extra weights and rebinds base arenas.
+    pub(super) fn drop_extra_weights_impl(&mut self, base: &Plan) -> Result<(), Error> {
+        let fatal = |e| Error::fatal("drop extra weights", e);
+        tessera_run::Run::check_ready(self)?;
+        if self.base.extra_weights.is_empty() {
+            return Ok(());
+        }
+        let extra = self.base.extra_weights.clone();
+        let mut base = base.clone();
+        base.id = Plan::fresh();
+        let (ctx, uni, fence) = (self.ctx, self.ctx.unified(), &self.fence);
+        let (budget, mut used) = (
+            self.base.budget(),
+            self.base
+                .held
+                .total()
+                .saturating_add(self.base.beside)
+                .saturating_add(self.base.stage),
+        );
+        self.base
+            .held
+            .drop_extra_weights(&base, &extra, &mut self.retired, |zone, bytes, h| {
+                let next = tessera_run::held::check_repack_alloc(used, bytes, budget, uni)?;
+                let buf = Buffer::new(zone, crate::kv::alloc_buf(ctx, uni, bytes, h, fence)?);
+                used = next;
+                Ok(buf)
+            })?;
+        self.dirty = true;
+        self.retire(None, false).map_err(fatal)?;
+        tessera_run::Run::replan_shared(self, Arc::new(base)).map_err(fatal)?;
+        self.base.extra_weights.clear();
+        Ok(())
+    }
 }

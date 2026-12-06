@@ -25,7 +25,7 @@ enum Executor {
 
 /// Releases unused glibc heap pages back to Linux.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
-pub(crate) fn trim_heap() {
+pub fn trim_heap() {
     unsafe extern "C" {
         fn malloc_trim(pad: usize) -> std::ffi::c_int;
     }
@@ -37,7 +37,7 @@ pub(crate) fn trim_heap() {
 
 /// Non-glibc targets have no `malloc_trim`.
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
-pub(crate) fn trim_heap() {}
+pub fn trim_heap() {}
 
 pub struct Model {
     graph: Graph,

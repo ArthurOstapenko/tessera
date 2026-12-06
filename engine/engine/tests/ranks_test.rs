@@ -443,3 +443,92 @@ fn ranked_profile_survives_park() {
     check_seg(3);
     close(eng3, f3);
 }
+
+#[test]
+fn stage_owned_budget() {
+    use tessera_engine::{Memory, sizer};
+    let mut cfg = mla::Config::glm53_small();
+    cfg.stack.layers = 2;
+    cfg.stack.max_context = 4096;
+    let g = mla::stepper::<mla::RotatedMoe>(&cfg);
+    let mut r = Recipe::default();
+    r.shape.set("ranks:own_rows", 4).unwrap();
+    // Sequential single-thread open of two ranks must not block.
+    let open = |context, memory| {
+        let guard = sizer::sizing();
+        let [[s0, s1], [c0, c1]] = loopback_links();
+        let s_cfg = Settings {
+            memory,
+            ..host_settings()
+        };
+        let _e0 = Engine::open_ranked(
+            g.clone(),
+            context,
+            (&r, &s_cfg),
+            two_place(false),
+            s0,
+            Box::new(c0),
+        )
+        .unwrap();
+        let _e1 = Engine::open_ranked(
+            g.clone(),
+            context,
+            (&r, &s_cfg),
+            two_place(false),
+            s1,
+            Box::new(c1),
+        )
+        .unwrap();
+        let s = guard.sized();
+        (
+            s.weights / 2,
+            s.weights / 2 + s.kept / 2 + s.scratch / 2 + s.largest,
+        )
+    };
+    let (staged, need_16) = open(16, Memory::Off);
+    let (skipped, _) = open(16, Memory::Bytes(1));
+    assert!(staged > skipped);
+    // Exact 16-token threshold rejects 4096-token growth.
+    let (mut lo, mut hi) = (0u64, need_16 + 64 * 1024 * 1024);
+    assert_eq!(open(16, Memory::Bytes(hi)).0, staged);
+    while hi - lo > 32 * 1024 {
+        let mid = lo + (hi - lo) / 2;
+        if open(16, Memory::Bytes(mid)).0 == staged {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    assert_eq!(open(16, Memory::Bytes(hi)).0, staged);
+    assert_eq!(open(4096, Memory::Bytes(hi)).0, skipped);
+    let tight = lo;
+    assert_eq!(open(16, Memory::Bytes(tight)).0, skipped);
+    let [[s0, s1], [c0, c1]] = loopback_links();
+    let stored = float_weights(&g, 5);
+    let g1 = g.clone();
+    let r1 = r.clone();
+    let peer = std::thread::spawn(move || {
+        let cfg = Settings {
+            memory: Memory::Bytes(tight),
+            ..host_settings()
+        };
+        let w1 = float_weights(&g1, 5);
+        let mut e1 =
+            Engine::open_ranked(g1, 16, (&r1, &cfg), two_place(false), s1, Box::new(c1)).unwrap();
+        e1.ready().unwrap();
+        e1.load(&w1).unwrap();
+        e1.follow().unwrap();
+    });
+    let cfg0 = Settings {
+        memory: Memory::Off,
+        ..host_settings()
+    };
+    let mut e0 =
+        Engine::open_ranked(g, 16, (&r, &cfg0), two_place(false), s0, Box::new(c0)).unwrap();
+    e0.ready().unwrap();
+    e0.load(&stored).unwrap();
+    let rows: Vec<_> = (0..4u32).map(|p| row(0, p + 1, p)).collect();
+    assert!(!e0.last_logits(&rows).unwrap().0.is_empty());
+    e0.dismiss().unwrap();
+    peer.join().unwrap();
+}

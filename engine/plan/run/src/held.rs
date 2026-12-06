@@ -6,6 +6,9 @@ use std::collections::HashMap;
 use tessera_lower::{Loaded, Plan, Slot};
 use tessera_mem::{Buffer, View, ViewMut};
 
+mod stage;
+pub use stage::check_repack_alloc;
+
 /// Bytes a buffer holds at least, as zero-byte allocations fail.
 const LEAST: usize = 4;
 
@@ -35,9 +38,23 @@ fn copy_span(
             .backing_mut()
             .upload(dst_at, &bytes[src_at..src_at + len])?);
     }
-    let mut tmp = vec![0u8; len];
-    src.backing().download(src_at, &mut tmp)?;
-    Ok(dst.backing_mut().upload(dst_at, &tmp)?)
+    const CHUNK: usize = 16 << 20;
+    let chunk = len.min(CHUNK);
+    let mut tmp = Vec::new();
+    tmp.try_reserve_exact(chunk)
+        .map_err(|_| Error::OverBudget {
+            planned: chunk as u64,
+            budget: 0,
+        })?;
+    tmp.resize(chunk, 0);
+    let mut done = 0;
+    while done < len {
+        let take = (len - done).min(chunk);
+        src.backing().download(src_at + done, &mut tmp[..take])?;
+        dst.backing_mut().upload(dst_at + done, &tmp[..take])?;
+        done += take;
+    }
+    Ok(())
 }
 
 /// The contents of a new buffer.
@@ -71,11 +88,23 @@ pub struct Held {
     bound: Vec<usize>,
     /// Bumped whenever `all` allocates, replaces, or compacts a buffer.
     generation: u64,
+    /// True once any weight bytes have been uploaded into `all`.
+    weights_loaded: bool,
 }
 
 impl Held {
     pub fn get(&self, slot: Slot) -> &Buffer {
         &self.all[self.bound[slot.buffer as usize]]
+    }
+
+    /// Whether any weight bytes have been uploaded into held buffers.
+    pub fn weights_loaded(&self) -> bool {
+        self.weights_loaded
+    }
+
+    /// Marks that weight bytes have been uploaded into held buffers.
+    pub fn mark_weights_loaded(&mut self) {
+        self.weights_loaded = true;
     }
 
     /// Current buffer-layout generation for cached-plan reuse.
@@ -132,11 +161,25 @@ impl Held {
             .unwrap_or_else(|| slot.bytes())
     }
 
+    /// Marks weights loaded when `slot` targets a weight buffer.
+    pub fn mark_slot_written(&mut self, slot: Slot) {
+        self.mark_if_weight(self.bound[slot.buffer as usize]);
+    }
+
+    /// Marks weights loaded when `at` belongs to a weight buffer.
+    fn mark_if_weight(&mut self, at: usize) {
+        if !self.weights_loaded && self.weights.values().flatten().any(|p| p.buffer == at) {
+            self.weights_loaded = true;
+        }
+    }
+
     /// Disjoint byte slices `(buffer, start, len)` for the host.
     pub fn mapped_mut(&mut self, slices: &[(u32, usize, usize)]) -> Vec<&mut [u8]> {
         let mut by_buf: Vec<Vec<(usize, usize, usize)>> = vec![Vec::new(); self.all.len()];
         for (i, &(buf, start, len)) in slices.iter().enumerate() {
-            by_buf[self.bound[buf as usize]].push((i, start, start + len));
+            let at = self.bound[buf as usize];
+            self.mark_if_weight(at);
+            by_buf[at].push((i, start, start + len));
         }
         let mut out: Vec<Option<&mut [u8]>> = (0..slices.len()).map(|_| None).collect();
         for (at, (buffer, reqs)) in self.all.iter_mut().zip(&mut by_buf).enumerate() {
@@ -206,7 +249,9 @@ impl Held {
         let span = self.span(slot);
         let ok = offset <= span && bytes.len() <= span - offset;
         assert!(ok, "upload_at past slot");
-        let back = self.all[self.bound[slot.buffer as usize]].backing_mut();
+        let at = self.bound[slot.buffer as usize];
+        self.mark_if_weight(at);
+        let back = self.all[at].backing_mut();
         Ok(back.upload(slot.start() + offset, bytes)?)
     }
 
@@ -306,12 +351,16 @@ impl Held {
     /// The slot's bytes in place, when the host addresses them.
     pub fn mapped_slot(&mut self, slot: Slot) -> Option<&mut [u8]> {
         let (at, span) = (self.bound[slot.buffer as usize], self.span(slot));
-        let all = self.all[at].backing_mut().mapped_mut()?;
-        all.get_mut(slot.start()..slot.start() + span)
+        self.mark_if_weight(at);
+        self.all[at]
+            .backing_mut()
+            .mapped_mut()?
+            .get_mut(slot.start()..slot.start() + span)
     }
 
     pub fn view_mut(&mut self, slot: Slot) -> ViewMut<'_> {
         let at = self.bound[slot.buffer as usize];
+        self.mark_if_weight(at);
         self.all[at].view_mut(slot.start(), slot.form.dtype(), vec![slot.len])
     }
 
@@ -333,33 +382,37 @@ impl Held {
             let Some(places) = self.weights.get(&first) else {
                 continue;
             };
-            let hit = places.iter().find_map(|p| {
-                let buf = &self.all[p.buffer];
-                if buf.zone != zone {
-                    return None;
-                }
-                let mut moved = Vec::with_capacity(entries.len());
-                let mut shifted = false;
-                for l in entries {
-                    let bytes = sized(l.weight, l.part).unwrap_or_else(|| l.bytes());
-                    let q = self
-                        .weights
-                        .get(&(l.weight, l.part))?
-                        .iter()
-                        .find(|q| q.buffer == p.buffer && q.bytes == bytes)?;
-                    shifted |= q.offset != l.slot.offset;
-                    moved.push((l.slot.offset, q.offset));
-                }
-                shifted.then_some((buf.bytes(), moved))
-            });
-            if let Some((buf_bytes, moved)) = hit {
+            let hit = places
+                .iter()
+                .filter_map(|p| {
+                    let buf = &self.all[p.buffer];
+                    if buf.zone != zone {
+                        return None;
+                    }
+                    let mut moved = Vec::with_capacity(entries.len());
+                    let mut shifted = false;
+                    for l in entries {
+                        let bytes = sized(l.weight, l.part).unwrap_or_else(|| l.bytes());
+                        let q = self
+                            .weights
+                            .get(&(l.weight, l.part))?
+                            .iter()
+                            .find(|q| q.buffer == p.buffer && q.bytes == bytes)?;
+                        shifted |= q.offset != l.slot.offset;
+                        moved.push((l.slot.offset, q.offset));
+                    }
+                    let changed = shifted || buf.bytes() != plan.buffers[b as usize];
+                    Some((changed, buf.bytes(), moved))
+                })
+                .min_by_key(|&(changed, bytes, _)| (changed, bytes));
+            if let Some((true, buf_bytes, moved)) = hit {
                 sizes.insert(b, buf_bytes);
                 for (old_off, new_off) in moved {
                     remap.insert((b, old_off), new_off);
                 }
             }
         }
-        if remap.is_empty() {
+        if sizes.is_empty() && remap.is_empty() {
             return Cow::Borrowed(plan);
         }
         let mut out = plan.clone();
@@ -389,6 +442,7 @@ impl Held {
         slot_bytes: usize,
         bytes: &[u8],
     ) -> Result<(), Error> {
+        self.weights_loaded = true;
         let Some(places) = self.weights.get(&(weight, part)) else {
             return Ok(());
         };
@@ -399,72 +453,6 @@ impl Held {
             .collect();
         for p in targets {
             self.all[p.buffer].backing_mut().upload(p.offset, bytes)?;
-        }
-        Ok(())
-    }
-
-    /// Stages missing weight arenas from `plan` without rebinding.
-    pub fn stage_weights(
-        &mut self,
-        plan: &Plan,
-        mut alloc: impl FnMut(u32, usize, Holds) -> Result<Buffer, Error>,
-    ) -> Result<(), Error> {
-        let count = plan.buffers.len();
-        let mut weights: Vec<Vec<(WeightKey, usize, usize)>> = vec![Vec::new(); count];
-        for l in &plan.weights {
-            let entry = ((l.weight, l.part), l.slot.start(), l.bytes());
-            weights[l.slot.buffer as usize].push(entry);
-        }
-        for (b, entries) in weights.iter().enumerate() {
-            if entries.is_empty() {
-                continue;
-            }
-            let zone = plan.zone(b as u32);
-            let covered = self.weights.get(&entries[0].0).is_some_and(|places| {
-                places.iter().any(|p| {
-                    self.all[p.buffer].zone == zone
-                        && entries.iter().all(|&(key, _, bytes)| {
-                            self.weights.get(&key).is_some_and(|list| {
-                                list.iter()
-                                    .any(|q| q.buffer == p.buffer && q.bytes == bytes)
-                            })
-                        })
-                })
-            });
-            if covered {
-                continue;
-            }
-            let fresh = self.bind_weights(zone, plan.buffers[b], entries, &mut alloc)?;
-            // Drop smaller weight arenas wholly covered by `fresh`.
-            let mut old_bufs = Vec::new();
-            for &(key, _, bytes) in entries {
-                if let Some(list) = self.weights.get(&key) {
-                    for p in list {
-                        if p.buffer != fresh
-                            && p.bytes == bytes
-                            && self.all[p.buffer].zone == zone
-                            && !old_bufs.contains(&p.buffer)
-                        {
-                            old_bufs.push(p.buffer);
-                        }
-                    }
-                }
-            }
-            for ob in old_bufs {
-                let subset = self.weights.iter().all(|(key, list)| {
-                    !list.iter().any(|p| p.buffer == ob)
-                        || list.iter().filter(|p| p.buffer == ob).all(|p| {
-                            self.weights.get(key).is_some_and(|l| {
-                                l.iter().any(|q| q.buffer == fresh && q.bytes == p.bytes)
-                            })
-                        })
-                });
-                if subset {
-                    for list in self.weights.values_mut() {
-                        list.retain(|p| p.buffer != ob);
-                    }
-                }
-            }
         }
         Ok(())
     }
@@ -617,7 +605,7 @@ impl Held {
     }
 
     /// Moves unreferenced buffers in `all` into `retired`.
-    fn compact(&mut self, retired: &mut Vec<Buffer>) {
+    pub fn compact(&mut self, retired: &mut Vec<Buffer>) {
         let mut keep = vec![false; self.all.len()];
         for places in self.weights.values() {
             for p in places {
@@ -859,6 +847,15 @@ impl Held {
 
 const SCRATCH_STEP_AT: usize = 256 << 20;
 
+/// Groups `plan`'s weight entries by buffer index.
+fn plan_weight_entries(plan: &Plan) -> Vec<Vec<(WeightKey, usize, usize)>> {
+    let mut weights = vec![Vec::new(); plan.buffers.len()];
+    for l in &plan.weights {
+        weights[l.slot.buffer as usize].push(((l.weight, l.part), l.slot.start(), l.bytes()));
+    }
+    weights
+}
+
 /// Whether plan buffer `b` holds host inputs.
 fn is_control(plan: &Plan, b: usize) -> bool {
     plan.inputs.iter().any(|s| s.buffer as usize == b)
@@ -878,15 +875,11 @@ pub(crate) fn scratch_size(bytes: usize) -> usize {
 /// Computes each kept entry's byte span within its arena.
 fn kept_spans(items: &mut [(u32, usize)], total: usize) -> Vec<(u32, usize, usize)> {
     items.sort_unstable_by_key(|&(_, offset)| offset);
-    let mut out = Vec::with_capacity(items.len());
-    for i in 0..items.len() {
-        let (index, offset) = items[i];
-        let end = if i + 1 < items.len() {
-            items[i + 1].1
-        } else {
-            total
-        };
-        out.push((index, offset, end - offset));
-    }
-    out
+    (0..items.len())
+        .map(|i| {
+            let (index, offset) = items[i];
+            let end = items.get(i + 1).map_or(total, |x| x.1);
+            (index, offset, end - offset)
+        })
+        .collect()
 }

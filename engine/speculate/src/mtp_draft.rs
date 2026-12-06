@@ -66,7 +66,7 @@ pub struct MtpDrafter {
     conf_k: Option<usize>,
 }
 
-draft_methods!(MtpDrafter);
+draft_methods!(MtpDrafter, full);
 
 impl MtpDrafter {
     /// Opens a compiled runner for an MTP stepper graph.
@@ -237,27 +237,30 @@ impl MtpDrafter {
                     1
                 };
                 for picks in mtp_buckets(cap_p) {
+                    let c = &mut self.core;
                     let sizes = [
-                        (Seqs, self.core.slots as u64),
+                        (Seqs, c.slots as u64),
                         (Rows, filled as u64),
-                        (Context, context_bucket(filled, self.core.context)),
+                        (Context, context_bucket(filled, c.context)),
                         (Segments, 1),
                         (Picks, picks as u64),
                     ];
-                    let n_dim = if self.has_head { 5 } else { 4 };
-                    let (plan, _) = self.core.plans.wanting(
-                        &self.core.graph,
-                        0,
-                        wants,
-                        &sizes[..n_dim],
-                        &[Context, Segments],
-                        &self.core.device,
-                    )?;
-                    self.core.runner.replan(plan)?;
+                    let sz = &sizes[..if self.has_head { 5 } else { 4 }];
+                    let (p, _) =
+                        c.plans
+                            .wanting(&c.graph, 0, wants, sz, &[Context, Segments], &c.device)?;
+                    c.runner.replan(p)?;
                 }
             }
         }
         Ok(())
+    }
+
+    /// Peak bytes this MTP drafter needs across launches.
+    pub fn peak_bytes(&self, depth: usize, pre: Option<usize>) -> u64 {
+        let p = self.core.peak_bytes(self.wants(), depth + 1, pre);
+        self.wants_conf()
+            .map_or(p, |(w, _)| p.max(self.core.peak_bytes(w, depth + 1, pre)))
     }
 
     pub(crate) fn wants(&self) -> Wants {

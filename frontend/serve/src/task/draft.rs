@@ -9,7 +9,6 @@ use super::tune::{Asked, Served, Tuner};
 use super::{Entry, Flag, Load, Pick, phase};
 use crate::ranks::{Grids, Links};
 use crate::start::Options;
-use std::collections::HashMap;
 use std::time::Instant;
 use tessera_bundle::dflash::DFlash;
 use tessera_bundle::{Bundle, Weights};
@@ -49,26 +48,26 @@ pub(super) const SPEC_LEN: Flag = Flag {
 /// Default adaptive spec length for multi-slot sparse MoE.
 pub(super) fn auto_batch_adaptive(
     slots: usize,
-    explicit_len: bool,
+    explicit: bool,
     moe: Option<(usize, usize)>,
 ) -> bool {
-    slots > 1 && auto_sparse_adaptive(explicit_len, moe)
+    slots > 1 && auto_sparse_adaptive(explicit, moe)
 }
 
 /// Adaptive spec length for DFlash on sparse MoE.
-pub(super) fn auto_sparse_adaptive(explicit_len: bool, moe: Option<(usize, usize)>) -> bool {
+pub(super) fn auto_sparse_adaptive(explicit: bool, moe: Option<(usize, usize)>) -> bool {
     // Full fixed blocks verify more rows than tokens repay.
-    !explicit_len && moe.is_some_and(|(e, k)| k > 0 && k < e)
+    !explicit && moe.is_some_and(|(e, k)| k > 0 && k < e)
 }
 
 /// Default adaptive spec length for DFlash and confidence-head drafters.
 pub(super) fn auto_dflash_adaptive(
     slots: usize,
-    explicit_len: bool,
+    explicit: bool,
     moe: Option<(usize, usize)>,
     has_conf: bool,
 ) -> bool {
-    (!explicit_len && has_conf) || auto_batch_adaptive(slots, explicit_len, moe)
+    (!explicit && has_conf) || auto_batch_adaptive(slots, explicit, moe)
 }
 
 /// The draft-length policy, at most `limit` tokens.
@@ -76,12 +75,11 @@ pub(super) fn spec_len(
     load: &Load,
     limit: usize,
     cost: CostModel,
-    mtp_seeds: bool,
-    auto_adaptive: bool,
+    mtp: bool,
+    auto: bool,
 ) -> SpecLen {
     let cap = load.count("--spec-len", limit).min(limit);
-    let adaptive = load.on("--spec-adaptive") || auto_adaptive;
-    SpecLen::configured(cap, cost, adaptive, mtp_seeds)
+    SpecLen::configured(cap, cost, load.on("--spec-adaptive") || auto, mtp)
 }
 
 /// Opens a ranked target engine and loads its sharded weights.
@@ -90,11 +88,24 @@ pub(super) fn open_target(
     links: Option<Links>,
     target: Bundle,
     settings: &Settings,
+    (verify, held, peak): (usize, u64, impl FnOnce(Option<usize>) -> u64),
 ) -> Result<(Engine, Bundle, Recipe), String> {
-    let target = repack_target(load, target)?;
-    let recipe = target_recipe(load.options, settings, &target);
+    let (o, target) = (load.options, repack_target(load, target)?);
+    let mut recipe = target_recipe(o, settings, &target);
+    let budgeted = settings.memory != tessera_engine::Memory::Off;
+    let defaults = tessera_engine::draft_knobs(
+        !o.ranks.alone(),
+        budgeted,
+        o.max_batch_rows,
+        verify,
+        held,
+        peak,
+    );
+    if !defaults.is_empty() {
+        recipe.shape = defaults.then(&recipe.shape);
+    }
     let parts = (&target.graph, &target.weights, target.ple.as_ref());
-    let engine = open_engine(load.options, links, parts, &recipe, settings)?;
+    let engine = open_engine(o, links, parts, &recipe, settings)?;
     Ok((engine, target, recipe))
 }
 
@@ -152,17 +163,19 @@ pub(super) fn open_engine(
     recipe: &Recipe,
     settings: &Settings,
 ) -> Result<Engine, String> {
-    let count = graph.weights.len() as u32;
+    let (n, max) = (graph.weights.len() as u32, o.max_model_len);
     let mut engine = phase(&o.progress, "target", |progress| {
-        let mut engine = phase(progress, "compile", |_| {
-            o.ranks
-                .open(links, graph.clone(), o.max_model_len, (recipe, settings))
+        let mut e = phase(progress, "compile", |_| {
+            o.ranks.open(links, graph.clone(), max, (recipe, settings))
         })?;
-        if let Some(store) = open_ple(ple, &engine.device())? {
-            engine.set_ple(store);
+        if let Some(store) = open_ple(ple, &e.device())? {
+            e.set_ple(store);
         }
-        load_weights!(engine, weights, progress, count, "target weights")?;
-        Ok(engine)
+        if !o.ranks.alone() && !e.device().contains("sizing") {
+            e.ready().map_err(|err| err.to_string())?;
+        }
+        load_weights!(e, weights, progress, n, "target weights")?;
+        Ok(e)
     })?;
     ready_ranks(o, &mut engine, &o.progress)?;
     Ok(engine)
@@ -226,14 +239,16 @@ pub(super) fn front(
         Some(mode) => Steer::Unguided(mode),
         None => Steer::Guided(guides(load, engine, &target.tokenizer, &target.stop)?),
     };
+    let o = load.options;
+    let effort = o.default_effort.as_deref();
     let chat = tessera_tasks::open_chat(
         target.chat.as_ref(),
-        load.options.default_effort.as_deref(),
-        load.options.default_thinking_budget,
+        effort,
+        o.default_thinking_budget,
         &target.tokenizer,
     )?;
-    let (vision, audio) = open_towers(load.options, target.vision, target.audio, settings)?;
-    let mut generate = Generate {
+    let (vision, audio) = open_towers(o, target.vision, target.audio, settings)?;
+    let mut g = Generate {
         tokenizer: target.tokenizer,
         template: chat.template,
         response: chat.response,
@@ -243,11 +258,11 @@ pub(super) fn front(
         vision,
         audio,
     };
-    if !load.options.ranks.follows() {
-        let config = target.config.as_deref();
-        generate.mark_data(config).map_err(|e| e.to_string())?;
+    if !o.ranks.follows() {
+        g.mark_data(target.config.as_deref())
+            .map_err(|e| e.to_string())?;
     }
-    Ok(generate)
+    Ok(g)
 }
 
 /// As `front`. Under `--tune`, rank 0 tunes `engine` at `recipe`.
@@ -256,14 +271,18 @@ pub(super) fn serving(
     mode: Option<&'static str>,
     engine: &mut Engine,
     (target, recipe): (Bundle, &Recipe),
-    settings: &Settings,
+    s: &Settings,
     batched: bool,
 ) -> Result<Served, String> {
-    let tuned = load.on("--tune") && !load.options.ranks.follows();
-    let graph = tuned.then(|| target.graph.clone());
-    let generate = front(load, mode, engine, target, settings)?;
-    let at = graph.as_ref().map(|g| (g, recipe));
-    Ok(Served::new(load, generate, engine, at, batched))
+    let graph = (load.on("--tune") && !load.options.ranks.follows()).then(|| target.graph.clone());
+    let generate = front(load, mode, engine, target, s)?;
+    Ok(Served::new(
+        load,
+        generate,
+        engine,
+        graph.as_ref().map(|g| (g, recipe)),
+        batched,
+    ))
 }
 
 /// Transport, optional sum grid, and link speed for a drafter.
@@ -322,31 +341,24 @@ pub(super) fn open_drafter(
     let recipe = super::generate::draft_recipe(o, pair.pins.clone(), base);
     phase(&o.progress, "dflash", |progress| {
         let mut drafter = phase(progress, "compile", |_| {
+            let (g, ctx, blk, mask) = (
+                pair.graph.clone(),
+                pair.context,
+                pair.block,
+                pair.mask_token,
+            );
             match links {
                 Some((sums, grid, link)) => {
-                    let gpu = settings.gpu().is_some();
-                    let place = Place::mesh(sums.ranks() as usize, o.ranks.parts().to_vec(), gpu)
-                        .with_link(link.latency, link.rate, link.tag)
-                        .with_wire(o.ranks.sum_wire());
-                    Drafter::open_ranked(
-                        pair.graph.clone(),
-                        pair.context,
-                        pair.block,
-                        pair.mask_token,
-                        (&recipe, settings),
-                        place,
-                        sums,
-                        grid,
+                    let place = Place::mesh(
+                        sums.ranks() as usize,
+                        o.ranks.parts().to_vec(),
+                        settings.gpu().is_some(),
                     )
+                    .with_link(link.latency, link.rate, link.tag)
+                    .with_wire(o.ranks.sum_wire());
+                    Drafter::open_ranked(g, ctx, blk, mask, (&recipe, settings), place, sums, grid)
                 }
-                None => Drafter::open(
-                    pair.graph.clone(),
-                    pair.context,
-                    pair.block,
-                    pair.mask_token,
-                    &recipe,
-                    settings,
-                ),
+                None => Drafter::open(g, ctx, blk, mask, &recipe, settings),
             }
             .map_err(|e| e.to_string())
         })?;
@@ -354,25 +366,15 @@ pub(super) fn open_drafter(
         if let Some(store) = open_ple(pair.ple.as_ref(), &drafter.device())? {
             drafter.set_ple(store).map_err(|e| e.to_string())?;
         }
-        let count = drafter.weight_count();
-        load_weights!(
-            drafter,
-            pair.weights,
-            progress,
-            count,
-            "DFlash drafter weights"
-        )?;
+        let n = drafter.weight_count();
+        load_weights!(drafter, pair.weights, progress, n, "DFlash drafter weights")?;
         Ok(drafter)
     })
 }
 
 /// Drives a single-slot speculative decoder loop.
 pub(super) trait SpecRun {
-    fn generate(
-        &mut self,
-        request: Request,
-        sink: &mut Sink,
-    ) -> Result<SpecStats, tessera_engine::Error>;
+    fn generate(&mut self, r: Request, s: &mut Sink) -> Result<SpecStats, tessera_engine::Error>;
     fn settle(&mut self) -> Result<(), tessera_engine::Error>;
     fn follow(&mut self) -> Result<(), tessera_engine::Error>;
 }
@@ -380,19 +382,9 @@ pub(super) trait SpecRun {
 macro_rules! impl_spec_run {
     ($($ty:ty),+ $(,)?) => {$(
         impl $crate::task::draft::SpecRun for $ty {
-            fn generate(
-                &mut self,
-                request: tessera_engine::Request,
-                sink: &mut tessera_engine::Sink,
-            ) -> Result<tessera_engine::SpecStats, tessera_engine::Error> {
-                self.generate(request, sink)
-            }
-            fn settle(&mut self) -> Result<(), tessera_engine::Error> {
-                self.settle()
-            }
-            fn follow(&mut self) -> Result<(), tessera_engine::Error> {
-                self.follow()
-            }
+            fn generate(&mut self, r: tessera_engine::Request, s: &mut tessera_engine::Sink) -> Result<tessera_engine::SpecStats, tessera_engine::Error> { self.generate(r, s) }
+            fn settle(&mut self) -> Result<(), tessera_engine::Error> { self.settle() }
+            fn follow(&mut self) -> Result<(), tessera_engine::Error> { self.follow() }
         }
     )+};
 }
@@ -414,8 +406,8 @@ macro_rules! impl_spec_batch {
             fn busy(&self) -> bool {
                 self.busy()
             }
-            fn submit(&mut self, request: tessera_engine::Request, sink: tessera_engine::Sink) {
-                self.submit(request, sink);
+            fn submit(&mut self, r: tessera_engine::Request, s: tessera_engine::Sink) {
+                self.submit(r, s);
             }
             fn step(&mut self) -> Result<bool, tessera_engine::Error> {
                 self.step()
@@ -475,29 +467,24 @@ pub(crate) fn drive_tuned(
 /// Collects backtick and tool-call marker tokens for adaptive mode tracking.
 pub(super) fn mode_tokens(generate: &Generate) -> ModeTokens {
     let tok = &generate.tokenizer;
-    let mut backticks = HashMap::new();
-    for id in tok.matching(|t| t.contains('`')) {
-        backticks.insert(id, tok.decode(&[id]));
-    }
-    let mut tool_open = Vec::new();
-    let mut tool_close = Vec::new();
-    if let Some(resp) = &generate.response {
-        let m = resp.markers();
-        for s in m.call_open {
-            if let Some(id) = tok.id(s.trim()) {
-                tool_open.push(id);
-            }
-        }
-        for s in m.call_close {
-            if let Some(id) = tok.id(s.trim()) {
-                tool_close.push(id);
-            }
-        }
-    }
-    tool_open.sort_unstable();
-    tool_open.dedup();
-    tool_close.sort_unstable();
-    tool_close.dedup();
+    let backticks = tok
+        .matching(|t| t.contains('`'))
+        .into_iter()
+        .map(|id| (id, tok.decode(&[id])))
+        .collect();
+    let ids = |list: &[&str]| {
+        let mut out: Vec<_> = list.iter().filter_map(|s| tok.id(s.trim())).collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    };
+    let (tool_open, tool_close) = generate
+        .response
+        .as_ref()
+        .map_or_else(Default::default, |r| {
+            let m = r.markers();
+            (ids(&m.call_open), ids(&m.call_close))
+        });
     ModeTokens {
         backticks,
         tool_open,
@@ -562,26 +549,29 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let (start, rules, manifest) = (b.start, b.rules, b.manifest);
     let at = [o.slots as u64, o.max_model_len as u64];
     let config = config_with_vision(o, &settings);
-    let p = [&o.model, draft_dir];
-    let pair = phase(&o.progress, "read model", |_| {
-        tessera_bundle::dflash::load(p, (at, b.steps), &rules, &config, manifest)
-            .map_err(|e| e.to_string())
-    })?;
-    let mut drafter = open_drafter(o, draft_links, &pair, &settings)?;
-    let (mut engine, target, recipe) = open_target(load, target_links, pair.target, &settings)?;
-    let (sec, dev, blk, slt) = (
-        start.elapsed().as_secs_f64(),
-        engine.device(),
-        pair.block,
-        o.slots,
-    );
+    let (mut drafter, target, block, draft_k) = {
+        let p = [&o.model, draft_dir];
+        let pair = phase(&o.progress, "read model", |_| {
+            tessera_bundle::dflash::load(p, (at, b.steps), &rules, &config, manifest)
+                .map_err(|e| e.to_string())
+        })?;
+        let d = open_drafter(o, draft_links, &pair, &settings)?;
+        (d, pair.target, pair.block, pair.draft_k)
+    };
+    tessera_engine::trim_heap();
+    let v = o.slots * (load.count("--spec-len", draft_k).min(draft_k) + 1);
+    let res = (v, drafter.held_bytes(), |p| drafter.peak_bytes(p));
+    let (mut engine, mut target, recipe) = open_target(load, target_links, target, &settings, res)?;
+    target.weights = Weights::Held(Vec::new());
+    tessera_engine::trim_heap();
+    let (sec, dev, slt) = (start.elapsed().as_secs_f64(), engine.device(), o.slots);
     note!(
         o.progress,
-        "{dev}: loaded target + dflash (block {blk}, slots {slt}) in {sec:.1} s"
+        "{dev}: loaded target + dflash (block {block}, slots {slt}) in {sec:.1} s"
     );
     let kv_on = attach_kv(o, &settings, &mut engine)?;
     let shape = recipe.shape.with_legacy(&settings.legacy_knobs);
-    let max_rows = (o.slots * (pair.draft_k + 1)).min(shape.rank_thresholds().0);
+    let max_rows = (o.slots * (draft_k + 1)).min(shape.rank_thresholds().0);
     check_lowering(o, &mut engine, Some(max_rows))?;
     warm_drafter(o, &engine, &mut drafter)?;
     let (batched, s) = (o.slots > 1, &settings);
@@ -590,7 +580,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let auto =
         auto_sparse_adaptive(explicit, engine.moe_shape()) || (!explicit && drafter.has_conf());
     let cost = CostModel::dual_dflash();
-    let sl = fine_conf(spec_len(load, pair.draft_k, cost, false, auto));
+    let sl = fine_conf(spec_len(load, draft_k, cost, false, auto));
     if batched {
         return serve_batch(load, &mut engine, &mut drafter, served, sl, kv_on);
     }
@@ -644,21 +634,16 @@ pub(super) fn serve_tuned(
         }
         for (request, mut sink) in started {
             let t0 = Instant::now();
-            let stats = spec
+            let s = spec
                 .generate(request, &mut sink)
                 .map_err(|e| e.to_string())?;
-            if settings.profile.is_some() && stats.steps > 0 {
-                let ms = t0.elapsed().as_secs_f64() * 1e3;
+            if settings.profile.is_some() && s.steps > 0 {
+                let (ms, mean) = (t0.elapsed().as_secs_f64() * 1e3, s.mean_step());
+                let (em, st, df, mt, sw) =
+                    (s.emitted, s.steps, s.dflash_steps, s.mtp_steps, s.switches);
+                let per = ms / st as f64;
                 eprintln!(
-                    "{label}: {} tok in {} steps ({:.2} tok/step, {:.1} ms/step, {:.1} ms, dflash {}, mtp {}, sw {})",
-                    stats.emitted,
-                    stats.steps,
-                    stats.mean_step(),
-                    ms / stats.steps as f64,
-                    ms,
-                    stats.dflash_steps,
-                    stats.mtp_steps,
-                    stats.switches,
+                    "{label}: {em} tok in {st} steps ({mean:.2} tok/step, {per:.1} ms/step, {ms:.1} ms, dflash {df}, mtp {mt}, sw {sw})"
                 );
             }
         }

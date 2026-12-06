@@ -174,28 +174,28 @@ fn open_hy4_dfly(load: &Load, settings: Settings, depth: usize) -> Result<(), St
         load_weights!(d, pair.weights, progress, count, "DFly2 weights")?;
         Ok(d)
     })?;
-    let (mut engine, target, recipe) = open_target(load, target_links, pair.target, &settings)?;
-    let secs = b.start.elapsed().as_secs_f64();
-    let (dev, dk, slots) = (engine.device(), pair.draft_k, o.slots);
+    let (o, s) = (load.options, &settings);
+    let res = (o.slots * (pair.draft_k + 1), drafter.held_bytes(), |p| {
+        drafter.peak_bytes(p)
+    });
+    let (mut engine, target, recipe) = open_target(load, target_links, pair.target, s, res)?;
+    let (secs, dev, dk, slots) = (
+        b.start.elapsed().as_secs_f64(),
+        engine.device(),
+        pair.draft_k,
+        o.slots,
+    );
     note!(
         o.progress,
         "{dev}: loaded target + dfly (k={dk}, slots {slots}) in {secs:.1} s"
     );
     let own = recipe
         .shape
-        .with_legacy(&settings.legacy_knobs)
+        .with_legacy(&s.legacy_knobs)
         .rank_thresholds()
         .0;
-    let max_rows = (slots * (depth + 1)).min(own);
-    check_lowering(o, &mut engine, Some(max_rows))?;
-    let served = serving(
-        load,
-        b.mode,
-        &mut engine,
-        (target, &recipe),
-        &settings,
-        false,
-    )?;
+    check_lowering(o, &mut engine, Some((slots * (depth + 1)).min(own)))?;
+    let served = serving(load, b.mode, &mut engine, (target, &recipe), s, false)?;
     let adp = auto_batch_adaptive(slots, load.on("--spec-len"), engine.moe_shape());
     let sl = spec_len(load, dk, CostModel::mtp(), false, adp);
     let err = |e: tessera_engine::Error| e.to_string();
@@ -417,7 +417,12 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     })?;
     let (layer, target) = Layer::split(pair);
     let mut drafter = open_mtp(o, draft_links, &layer, &settings, None)?;
-    let (mut engine, mut target, recipe) = open_target(load, target_links, target, &settings)?;
+    let res = (
+        o.slots.saturating_mul(depth + 1),
+        drafter.held_bytes(),
+        |pre| drafter.peak_bytes(depth, pre),
+    );
+    let (mut engine, mut target, recipe) = open_target(load, target_links, target, &settings, res)?;
     if attach_kv(o, &settings, &mut engine)? && o.slots > 1 {
         attach_mtp_kv(o, &settings, &engine, &mut drafter)?;
     }
@@ -492,22 +497,13 @@ fn open_dual(load: &Load, settings: Settings) -> Result<(), String> {
     let at_batch = [o.slots as u64, o.max_model_len as u64];
     let config = config_with_vision(o, &settings);
     let (mut drafter, dflash_block, mut taps) = {
+        let p = [&o.model, draft_dir];
         let pair = phase(&o.progress, "read dflash", |_| {
-            tessera_bundle::dflash::load(
-                [&o.model, draft_dir],
-                (at_batch, b.steps),
-                &b.rules,
-                &config,
-                b.manifest,
-            )
-            .map_err(|e| e.to_string())
+            tessera_bundle::dflash::load(p, (at_batch, b.steps), &b.rules, &config, b.manifest)
+                .map_err(|e| e.to_string())
         })?;
-        let taps = pair.taps.clone();
-        (
-            open_drafter(o, dflash_links, &pair, &settings)?,
-            pair.block,
-            taps,
-        )
+        let d = open_drafter(o, dflash_links, &pair, &settings)?;
+        (d, pair.block, pair.taps)
     };
     let (mut mtp, mtp_layer) = {
         let pair = phase(&o.progress, "read mtp", |_| {
@@ -522,12 +518,25 @@ fn open_dual(load: &Load, settings: Settings) -> Result<(), String> {
     };
     taps.push(mtp_layer + 1);
     let combined = phase(&o.progress, "read model", |_| {
-        tessera_bundle::load_tapped(
-            &o.model, at_batch, &b.rules, b.steps, &config, b.manifest, &taps,
-        )
-        .map_err(|e| e.to_string())
+        let a = (at_batch, &b.rules, b.steps, &config, b.manifest);
+        tessera_bundle::load_tapped(&o.model, a.0, a.1, a.2, a.3, a.4, &taps)
+            .map_err(|e| e.to_string())
     })?;
-    let (mut engine, target, recipe) = open_target(load, target_links, combined, &settings)?;
+    let dk = drafter.draft_k();
+    let max_k = load.count("--spec-len", dk).min(dk).max(depth);
+    let (v, solo) = (
+        o.slots * (max_k + 1),
+        (o.slots == 1).then_some(o.max_model_len),
+    );
+    let held = drafter.held_bytes().saturating_add(mtp.held_bytes());
+    let peak = |pre| {
+        let cap = solo.or(pre);
+        drafter
+            .peak_bytes(cap.map(|c| c.max(v)))
+            .saturating_add(mtp.peak_bytes(max_k, cap))
+    };
+    let (mut engine, target, recipe) =
+        open_target(load, target_links, combined, &settings, (v, held, peak))?;
     if attach_kv(o, &settings, &mut engine)? && o.slots > 1 {
         attach_mtp_kv(o, &settings, &engine, &mut mtp)?;
     }
