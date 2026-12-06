@@ -289,11 +289,7 @@ pub(crate) struct LaneSoftmax {
 
 fn softmax_shape(k: &LaneSoftmax) -> Shape {
     if k.block {
-        Shape::Grid {
-            across: k.rows,
-            down: 1,
-            threads: block_threads(k.lanes),
-        }
+        Shape::grid((k.rows, 1), block_threads(k.lanes))
     } else {
         Shape::Line(k.rows * k.lanes)
     }

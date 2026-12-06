@@ -94,11 +94,7 @@ fn part_launches(k: &LmheadPart, s: &Step) -> Vec<Launch> {
         Arg::count(usize::from(k.x_bf16)),
         Arg::value(&cap),
     ];
-    let shape = Shape::Grid {
-        across: k.parts,
-        down: 1,
-        threads: k.threads(),
-    };
+    let shape = Shape::grid((k.parts, 1), k.threads());
     vec![Launch { args, shape }]
 }
 
@@ -161,11 +157,7 @@ fn accepts_fin(_: &LmheadFin, input: usize, form: &dyn Stored) -> bool {
 
 fn fin_launches(k: &LmheadFin, s: &Step) -> Vec<Launch> {
     let counts = [k.rows, k.width, k.parts, k.first, k.whole];
-    let shape = Shape::Grid {
-        across: k.rows,
-        down: 1,
-        threads: k.threads(),
-    };
+    let shape = Shape::grid((k.rows, 1), k.threads());
     vec![Launch::plain(s, &counts, shape)]
 }
 

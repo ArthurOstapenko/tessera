@@ -130,11 +130,7 @@ fn rms_concat_launches(k: &RmsConcat, step: &Step) -> Vec<Launch> {
         Arg::count(s.stride_b),
         Arg::count(s.off_b),
     ];
-    let shape = Shape::Grid {
-        across: s.rows * 2,
-        down: 1,
-        threads,
-    };
+    let shape = Shape::grid((s.rows * 2, 1), threads);
     vec![Launch { args, shape }]
 }
 
@@ -274,11 +270,7 @@ fn gate_launches(k: &Gate, step: &Step) -> Vec<Launch> {
     } else {
         (s.rows * s.width).div_ceil(threads)
     };
-    let shape = Shape::Grid {
-        across,
-        down: 1,
-        threads,
-    };
+    let shape = Shape::grid((across, 1), threads);
     vec![Launch { args, shape }]
 }
 

@@ -169,11 +169,7 @@ impl AttnResSpec {
     }
 
     pub fn launches(self, step: &Step, threads: usize) -> Vec<Launch> {
-        let shape = Shape::Grid {
-            across: self.outer.most(),
-            down: 1,
-            threads,
-        };
+        let shape = Shape::grid((self.outer.most(), 1), threads);
         let flags = usize::from(self.rms_last) | (usize::from(self.q_bf16) << 1);
         vec![Launch {
             args: vec![

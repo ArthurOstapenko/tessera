@@ -127,11 +127,7 @@ pub(super) fn grid_launch(
     across: usize,
     threads: u32,
 ) -> Vec<Launch> {
-    let shape = Shape::Grid {
-        across,
-        down: 1,
-        threads: threads as usize,
-    };
+    let shape = Shape::grid((across, 1), threads as usize);
     vec![Launch::plain(step, sizes, shape)]
 }
 
@@ -828,11 +824,7 @@ fn picked_launches(p: &Picked, step: &Step) -> Vec<Launch> {
     if p.port.bf16 {
         counts.push(usize::from(p.bf16));
     }
-    let shape = Shape::Grid {
-        across,
-        down,
-        threads: p.threads,
-    };
+    let shape = Shape::grid((across, down), p.threads);
     vec![Launch::plain(step, &counts, shape)]
 }
 

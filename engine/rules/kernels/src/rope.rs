@@ -22,11 +22,7 @@ tessera_registry::knob_table! {
 fn line_or_grid(len: usize, threads: usize) -> Shape {
     match threads {
         0 => Shape::Line(len),
-        t => Shape::Grid {
-            across: len.div_ceil(t),
-            down: 1,
-            threads: t,
-        },
+        t => Shape::grid((len.div_ceil(t), 1), t),
     }
 }
 
@@ -910,11 +906,7 @@ fn ported_load(k: &Ported, _: usize) -> Option<Load> {
 
 fn ported_launches(k: &Ported, step: &Step) -> Vec<Launch> {
     let hpg = heads_per_group(k.positions, k.heads);
-    let shape = Shape::Grid {
-        across: k.heads.div_ceil(hpg),
-        down: k.positions,
-        threads: k.group(),
-    };
+    let shape = Shape::grid((k.heads.div_ceil(hpg), k.positions), k.group());
     let args = vec![
         step.out(),
         step.read(1),

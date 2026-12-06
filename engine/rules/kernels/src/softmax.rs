@@ -55,11 +55,7 @@ pub(crate) fn launch_grouped(
     let args = [x, out].into_iter().chain(sizes);
     let shape = match threads {
         0 => Shape::Line(rows),
-        t => Shape::Grid {
-            across: rows.div_ceil(t),
-            down: 1,
-            threads: t,
-        },
+        t => Shape::grid((rows.div_ceil(t), 1), t),
     };
     Launch {
         args: args.chain([Arg::value(&scale)]).collect(),

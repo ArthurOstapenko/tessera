@@ -254,11 +254,7 @@ fn route_launches(k: &Route, step: &Step) -> Vec<Launch> {
     };
     vec![Launch {
         args,
-        shape: Shape::Grid {
-            across,
-            down: 1,
-            threads: k.threads(),
-        },
+        shape: Shape::grid((across, 1), k.threads()),
     }]
 }
 

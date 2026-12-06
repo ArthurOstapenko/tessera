@@ -167,11 +167,7 @@ fn gate_mm_norm_launches(k: &GateMmNorm, step: &Step) -> Vec<Launch> {
         usize::from(s.w_bf16),
     ];
     args.extend(counts.into_iter().map(Arg::count));
-    let shape = Shape::Grid {
-        across: s.rows.div_ceil(k.tune.warps()),
-        down: 1,
-        threads: threads(k.tune),
-    };
+    let shape = Shape::grid((s.rows.div_ceil(k.tune.warps()), 1), threads(k.tune));
     vec![Launch { args, shape }]
 }
 

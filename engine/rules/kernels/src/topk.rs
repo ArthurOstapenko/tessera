@@ -160,11 +160,7 @@ impl Text {
     }
 
     fn launch(&self, step: &Step, across: usize, down: usize, counts: &[usize]) -> Vec<Launch> {
-        let shape = Shape::Grid {
-            across,
-            down,
-            threads: self.threads(),
-        };
+        let shape = Shape::grid((across, down), self.threads());
         vec![Launch::plain(step, counts, shape)]
     }
 

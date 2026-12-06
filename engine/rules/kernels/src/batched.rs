@@ -229,11 +229,7 @@ fn ported_launches(k: &Ported, step: &Step) -> Vec<Launch> {
             Arg::count(k.x_div),
             Arg::count(k.batches),
         ],
-        shape: Shape::Grid {
-            across,
-            down: down * k.batches,
-            threads: k.threads(),
-        },
+        shape: Shape::grid((across, down * k.batches), k.threads()),
     }]
 }
 

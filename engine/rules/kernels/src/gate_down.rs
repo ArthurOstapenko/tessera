@@ -186,11 +186,7 @@ fn gate_down_launches(k: &GateDown, step: &Step) -> Vec<Launch> {
         Arg::count(s.off_b),
         Arg::count(s.sk_h),
     ];
-    let shape = Shape::Grid {
-        across: n_tiles * total_z,
-        down: m_tiles,
-        threads: threads(k.tune),
-    };
+    let shape = Shape::grid((n_tiles * total_z, m_tiles), threads(k.tune));
     vec![Launch { args, shape }]
 }
 

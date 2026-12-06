@@ -554,11 +554,7 @@ impl LaneNorm {
 /// Launch grid for `rows` in block or lane mode.
 pub(crate) fn row_shape(rows: usize, block: bool, warps: u32, lanes: usize) -> Shape {
     if block {
-        Shape::Grid {
-            across: rows,
-            down: 1,
-            threads: block_threads(warps, lanes) as usize,
-        }
+        Shape::grid((rows, 1), block_threads(warps, lanes) as usize)
     } else {
         Shape::Line(rows * lanes)
     }

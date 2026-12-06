@@ -206,11 +206,7 @@ fn ported_launches(k: &Ported, step: &Step) -> Vec<Launch> {
     let o_fmt = code(k.out_form, false).expect("verified out_form");
     let flags = x_fmt | (w_fmt << 2) | (o_fmt << 4);
     let (across, down) = k.grid();
-    let shape = Shape::Grid {
-        across,
-        down,
-        threads: THREADS,
-    };
+    let shape = Shape::grid((across, down), THREADS);
     let args = vec![
         step.read(0),
         step.read(1),
