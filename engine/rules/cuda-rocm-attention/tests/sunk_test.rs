@@ -13,7 +13,7 @@ use tessera_graph::{
     EntryKind, Graph, Mask, Op, PathSeg, Port, Role, TensorType,
 };
 use tessera_interp::{Store, Tensor, run_kept};
-use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, Load, Pins, Site};
+use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, INT4_FORM, Load, Pins, Site};
 use tessera_lower::{Arg, Compute, Device, Settings, Shape, Source, lower};
 use tessera_run::{open, overrides};
 use tessera_run_device::testing::runs;
@@ -301,7 +301,7 @@ fn rocm_sunk_parity() {
         "flash_sunk_rocm",
         0.9999,
         2e-3,
-        &[(F32_FORM, 0.9999, 2e-3)],
+        &[(F32_FORM, 0.9999, 2e-3), (INT4_FORM, 0.98, 1.5e-1)],
     );
 }
 

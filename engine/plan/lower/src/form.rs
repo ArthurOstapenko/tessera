@@ -9,7 +9,7 @@ use tessera_mem::Tensor;
 
 pub(crate) use tessera_codegen::form::INT4_512_FORM;
 pub use tessera_codegen::form::{
-    BF16_FORM, F32_FORM, FP8_FORM, INT4_FORM, LOADS, Load, U32_FORM, named,
+    BF16_FORM, F32_FORM, FP8_FORM, INT4_FORM, INT4_G32_FORM, LOADS, Load, U32_FORM, named,
 };
 pub use tessera_registry::module::{E4M3_TABLE, METAL_HEAD};
 
@@ -304,7 +304,10 @@ pub fn plain(form: &'static dyn Load) -> &'static dyn Load {
 
 /// `form` if a readable KV form, else `F32_FORM`.
 pub fn kv_read(form: &'static dyn Load) -> &'static dyn Load {
-    if form.name() == INT4_FORM.name() || form.name() == INT4_512_FORM.name() {
+    if form.name() == INT4_FORM.name()
+        || form.name() == INT4_512_FORM.name()
+        || form.name() == INT4_G32_FORM.name()
+    {
         form
     } else {
         plain(form)

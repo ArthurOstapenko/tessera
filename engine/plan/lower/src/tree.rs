@@ -449,7 +449,10 @@ impl<'a> Tree<'a> {
                     match mla_int4.mla_kept.get(*k as usize).copied().unwrap_or(0) as usize {
                         tessera_mem::form::MLA_WIDTH => INT4_FORM,
                         tessera_mem::form::MLA_LATENT => crate::form::INT4_512_FORM,
-                        _ if mla_int4.has_mla_kept => FP8_FORM,
+                        _ if mla_int4.gqa_kept.get(*k as usize).copied().unwrap_or(false) => {
+                            crate::form::INT4_G32_FORM
+                        }
+                        _ if mla_int4.has_mla_kept || mla_int4.has_gqa_kept => FP8_FORM,
                         _ => INT4_FORM,
                     }
                 }

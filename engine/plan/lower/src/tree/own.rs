@@ -707,18 +707,20 @@ impl<'a> Tree<'a> {
     }
 }
 
-/// Precomputed INT4 MLA caches and Hadamard rotation sites.
+/// Precomputed INT4 MLA/GQA caches and Hadamard rotation sites.
 #[derive(Default)]
 pub(crate) struct MlaInt4Plan {
     pub mla_kept: Vec<u16>,
     pub has_mla_kept: bool,
+    pub gqa_kept: Vec<bool>,
+    pub has_gqa_kept: bool,
     pub rot_arg0: Vec<bool>,
     pub rot_prefix_arg0: Vec<bool>,
     pub rot_out: Vec<bool>,
     pub rot_prefix_out: Vec<bool>,
 }
 
-/// Finds MLA caches and Hadamard sites for INT4 KV.
+/// Finds MLA/GQA caches and Hadamard sites for INT4 KV.
 pub(crate) fn mla_int4_plan(
     g: &Graph,
     sizes: &[(DimName, u64)],
@@ -750,8 +752,17 @@ pub(crate) fn mla_int4_plan(
             _ => 0,
         })
         .collect();
+    let gqa_ok: Vec<bool> = g
+        .kept
+        .iter()
+        .map(|k| match k.shape.0.as_slice() {
+            [_, _, _, b] | [_, _, b] => dim_val(b).is_some_and(|w| w > 0 && w.is_multiple_of(32)),
+            _ => false,
+        })
+        .collect();
     let mut kept_of: Vec<Option<u32>> = vec![None; n_nodes];
     let mut found = vec![false; n_kept];
+    let mut gqa_found = vec![false; n_kept];
     let mut bad = vec![false; n_kept];
     for (i, n) in g.nodes.iter().enumerate() {
         if let Op::Append(k) = n.op {
@@ -771,6 +782,14 @@ pub(crate) fn mla_int4_plan(
                     {
                         found[k as usize] = true;
                     }
+                    Op::Attend(att)
+                        if att.ragged
+                            && n.args.len() >= 3
+                            && n.args[1] != n.args[2]
+                            && (pos == 1 || pos == 2) =>
+                    {
+                        gqa_found[k as usize] = true;
+                    }
                     _ => bad[k as usize] = true,
                 }
             }
@@ -779,10 +798,18 @@ pub(crate) fn mla_int4_plan(
     let mla_kept: Vec<u16> = (0..n_kept)
         .map(|k| if found[k] && !bad[k] { shape_w[k] } else { 0 })
         .collect();
+    let gqa_kept: Vec<bool> = (0..n_kept)
+        .map(|k| gqa_found[k] && !found[k] && !bad[k] && gqa_ok[k])
+        .collect();
     let width_of = |k: u32| mla_kept.get(k as usize).copied().unwrap_or(0) as usize;
     let has_mla_kept = mla_kept.iter().any(|&w| w != 0);
+    let has_gqa_kept = gqa_kept.iter().any(|&ok| ok);
     if !has_mla_kept {
-        return MlaInt4Plan::default();
+        return MlaInt4Plan {
+            gqa_kept,
+            has_gqa_kept,
+            ..MlaInt4Plan::default()
+        };
     }
     let mut readers = vec![0usize; n_nodes];
     let mut is_out = vec![false; n_nodes];
@@ -882,6 +909,8 @@ pub(crate) fn mla_int4_plan(
     MlaInt4Plan {
         mla_kept,
         has_mla_kept,
+        gqa_kept,
+        has_gqa_kept,
         rot_arg0,
         rot_prefix_arg0,
         rot_out,

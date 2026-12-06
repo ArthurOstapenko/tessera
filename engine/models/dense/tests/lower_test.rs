@@ -599,9 +599,27 @@ fn mla_int4_runs() {
     let pins = Pins::default().activations(BF16_FORM).kept(INT4_FORM);
     let sizes = [(Seqs, 2), (Rows, 2), (Context, 16)];
 
-    // Non-MLA models reject INT4 KV cleanly.
+    // GQA lowers 32-aligned heads to int4_g32 and rejects others.
     let g_gqa = stepper::<Norm, Swiglu>(&Config::qwen3_small());
-    assert!(lower(&g_gqa, 0, &sizes, &Device::default().pinned(pins.clone())).is_err());
+    let gqa_plan = lower(&g_gqa, 0, &sizes, &Device::default().pinned(pins.clone())).unwrap();
+    assert!(
+        !gqa_plan.kept.is_empty()
+            && gqa_plan
+                .kept
+                .iter()
+                .all(|(_, s)| s.form.name() == "int4_g32")
+    );
+    let mut bad_gqa = Config::qwen3_small();
+    bad_gqa.stack.head_dim = 16;
+    assert!(
+        lower(
+            &stepper::<Norm, Swiglu>(&bad_gqa),
+            0,
+            &sizes,
+            &Device::default().pinned(pins.clone())
+        )
+        .is_err()
+    );
 
     // CUDA GB10 lowers INT4 MLA and keeps indexers FP8.
     let mut sm121 = sm121_plat();

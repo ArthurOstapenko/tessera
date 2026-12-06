@@ -10,7 +10,9 @@ use tessera_gpukit::platform::{Asked, Platform};
 use tessera_graph::DimName::{self, Context, HeadDim, Heads, KvHeads, Picks, Rows, Seqs};
 use tessera_graph::{DType, Dim, EntryKind, Graph, Mask, PathSeg, Port, Qsa, Role, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
-use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, Load as Stored};
+use tessera_lower::form::{
+    BF16_FORM, F32_FORM, FP8_FORM, INT4_FORM, INT4_G32_FORM, Load as Stored,
+};
 use tessera_lower::{Device, Limits, Pins, Source, lower};
 use tessera_run::open;
 use tessera_run_device::testing::runs;
@@ -167,7 +169,12 @@ fn rocm_listed_selection() {
     let plat = rdna35_plat();
     let plain = build_listed_graph(2, 256, 96, None);
     let qsa = build_listed_graph(2, 160, 0, Some(32));
-    for (kv_form, suffix) in [(F32_FORM, "f32"), (BF16_FORM, "bf16"), (FP8_FORM, "fp8")] {
+    for (kv_form, suffix) in [
+        (F32_FORM, "f32"),
+        (BF16_FORM, "bf16"),
+        (FP8_FORM, "fp8"),
+        (INT4_FORM, "int4"),
+    ] {
         let dev = Device::default()
             .on(plat.clone())
             .pinned(Pins::default().kept(kv_form));
@@ -194,25 +201,36 @@ fn rocm_listed_selection() {
     }
 }
 
-#[test]
-fn rocm_listed_parity() {
-    let Some(settings) = (picked() == Some(Backend::Rocm))
+const PARITY_CASES: [(&dyn Stored, &dyn Stored, &dyn Stored, f32); 4] = [
+    (F32_FORM, F32_FORM, F32_FORM, 3e-2),
+    (BF16_FORM, BF16_FORM, BF16_FORM, 4e-2),
+    (FP8_FORM, FP8_FORM, FP8_FORM, 8e-2),
+    (INT4_FORM, INT4_G32_FORM, FP8_FORM, 1.5e-1),
+];
+
+fn rocm_live(g: &Graph, rows: u64) -> Option<(tessera_lower::Settings, Platform)> {
+    let settings = (picked() == Some(Backend::Rocm))
         .then(|| runs().into_iter().find(|s| s.gpu() == Some(Backend::Rocm)))
-        .flatten()
-    else {
-        return;
-    };
-    let g = build_listed_graph(2, 256, 96, None);
+        .flatten()?;
     let probe = lower(
-        &g,
+        g,
         0,
-        &[(Context, 160), (Rows, 24)],
+        &[(Context, 160), (Rows, rows)],
         &Device::guess(&settings),
     )
     .unwrap();
     let live = open(probe, &settings).unwrap().platform();
+    Some((settings, live))
+}
+
+#[test]
+fn rocm_listed_parity() {
+    let g = build_listed_graph(2, 256, 96, None);
+    let Some((settings, live)) = rocm_live(&g, 24) else {
+        return;
+    };
     let mut rng = Noise(0x95A0_E256);
-    for (kv_form, tol) in [(F32_FORM, 3e-2f32), (BF16_FORM, 4e-2), (FP8_FORM, 8e-2)] {
+    for (kv_form, q_form, _, tol) in PARITY_CASES {
         let dev = Device::default()
             .on(live.clone())
             .pinned(Pins::default().kept(kv_form));
@@ -234,8 +252,8 @@ fn rocm_listed_parity() {
             }
             let inputs = [
                 draw_quant(vec![rows, 16, 256], &mut rng, F32_FORM),
-                draw_quant(vec![rows, 2, 256], &mut rng, kv_form),
-                draw_quant(vec![rows, 2, 256], &mut rng, kv_form),
+                draw_quant(vec![rows, 2, 256], &mut rng, q_form),
+                draw_quant(vec![rows, 2, 256], &mut rng, q_form),
                 Tensor::u32(vec![rows], slots),
                 Tensor::u32(vec![rows], pos),
                 Tensor::u32(vec![rows, 96], ids),
@@ -251,24 +269,13 @@ fn rocm_listed_parity() {
 
 #[test]
 fn rocm_listed_grp_parity() {
-    let Some(settings) = (picked() == Some(Backend::Rocm))
-        .then(|| runs().into_iter().find(|s| s.gpu() == Some(Backend::Rocm)))
-        .flatten()
-    else {
+    let g = build_listed_graph(2, 160, 0, Some(32));
+    let Some((settings, live)) = rocm_live(&g, 20) else {
         return;
     };
-    let g = build_listed_graph(2, 160, 0, Some(32));
-    let probe = lower(
-        &g,
-        0,
-        &[(Context, 160), (Rows, 20)],
-        &Device::guess(&settings),
-    )
-    .unwrap();
-    let live = open(probe, &settings).unwrap().platform();
     let mut rng = Noise(0x95A0_6256);
     let kn_t = draw_quant(vec![128], &mut rng, F32_FORM);
-    for (kv_form, tol) in [(F32_FORM, 3e-2f32), (BF16_FORM, 4e-2), (FP8_FORM, 8e-2)] {
+    for (kv_form, q_form, idx_form, tol) in PARITY_CASES {
         let dev = Device::default()
             .on(live.clone())
             .pinned(Pins::default().kept(kv_form));
@@ -293,12 +300,12 @@ fn rocm_listed_grp_parity() {
                 };
                 let inputs = [
                     draw_quant(vec![rows, 16, 256], &mut rng, F32_FORM),
-                    draw_quant(vec![rows, 2, 256], &mut rng, kv_form),
-                    draw_quant(vec![rows, 2, 256], &mut rng, kv_form),
+                    draw_quant(vec![rows, 2, 256], &mut rng, q_form),
+                    draw_quant(vec![rows, 2, 256], &mut rng, q_form),
                     Tensor::u32(vec![rows], slots),
                     Tensor::u32(vec![rows], pos),
                     draw_quant(vec![rows, 4, 128], &mut rng, F32_FORM),
-                    draw_quant(vec![rows, 128], &mut rng, kv_form),
+                    draw_quant(vec![rows, 128], &mut rng, idx_form),
                 ];
                 let want =
                     run_kept(&g, std::slice::from_ref(&kn_t), &mut store, 0, &inputs).unwrap();

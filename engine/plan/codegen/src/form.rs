@@ -360,5 +360,6 @@ pub const BF16_FORM: &dyn Load = &Bf16;
 pub const FP8_FORM: &dyn Load = &Fp8;
 pub const INT4_FORM: &dyn Load = &MlaInt4;
 pub const INT4_512_FORM: &dyn Load = &MlaInt4NoPe;
+pub const INT4_G32_FORM: &dyn Load = &tessera_mem::block::INT4_G32;
 pub const U32_FORM: &dyn Load = &U32;
 pub(crate) const U8_FORM: &dyn Load = &U8;

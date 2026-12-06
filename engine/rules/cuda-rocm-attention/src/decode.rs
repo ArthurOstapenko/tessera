@@ -2,7 +2,7 @@
 
 use tessera_device::{Backend, cuda_prefixed, cuda_rule, f32_only, needs, rocm_rule};
 use tessera_graph::{DimName, Op, Order};
-use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, plain};
+use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, kv_read};
 use tessera_lower::kept::{Dense, Layout};
 use tessera_lower::{
     Arg, Compute, Draft, Extent, GUESS, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T,
@@ -82,18 +82,21 @@ fn slot_decode(tree: &Tree, m: &RaggedMeta) -> bool {
     decodes && entry && dense && narrow && short && few
 }
 
-/// WMMA verify entry for f32, bf16, or fp8 KV.
+/// WMMA verify entry for f32, bf16, fp8, or int4_g32 KV.
 fn grp_entry(m: &RaggedMeta) -> Option<&'static str> {
     match (m.width, m.kv_form.name()) {
         (64, "f32") => Some("rocm_dec_grp_64_f32"),
         (64, "bf16") => Some("rocm_dec_grp_64_bf16"),
         (64, "fp8") => Some("rocm_dec_grp_64_fp8"),
+        (64, "int4_g32") => Some("rocm_dec_grp_64_int4"),
         (128, "f32") => Some("rocm_dec_grp_128_f32"),
         (128, "bf16") => Some("rocm_dec_grp_128_bf16"),
         (128, "fp8") => Some("rocm_dec_grp_128_fp8"),
+        (128, "int4_g32") => Some("rocm_dec_grp_128_int4"),
         (256, "f32") => Some("rocm_dec_grp_256_f32"),
         (256, "bf16") => Some("rocm_dec_grp_256_bf16"),
         (256, "fp8") => Some("rocm_dec_grp_256_fp8"),
+        (256, "int4_g32") => Some("rocm_dec_grp_256_int4"),
         _ => None,
     }
 }
@@ -139,21 +142,27 @@ fn decode_entry(width: usize, kv_form: &str, verify: bool) -> Option<&'static st
         (false, 64, "f32") => Some("rocm_dec_sunk_64_f32"),
         (false, 64, "bf16") => Some("rocm_dec_sunk_64_bf16"),
         (false, 64, "fp8") => Some("rocm_dec_sunk_64_fp8"),
+        (false, 64, "int4_g32") => Some("rocm_dec_sunk_64_int4"),
         (false, 128, "f32") => Some("rocm_dec_sunk_128_f32"),
         (false, 128, "bf16") => Some("rocm_dec_sunk_128_bf16"),
         (false, 128, "fp8") => Some("rocm_dec_sunk_128_fp8"),
+        (false, 128, "int4_g32") => Some("rocm_dec_sunk_128_int4"),
         (false, 256, "f32") => Some("rocm_dec_sunk_256_f32"),
         (false, 256, "bf16") => Some("rocm_dec_sunk_256_bf16"),
         (false, 256, "fp8") => Some("rocm_dec_sunk_256_fp8"),
+        (false, 256, "int4_g32") => Some("rocm_dec_sunk_256_int4"),
         (true, 64, "f32") => Some("rocm_dec_verify_64_f32"),
         (true, 64, "bf16") => Some("rocm_dec_verify_64_bf16"),
         (true, 64, "fp8") => Some("rocm_dec_verify_64_fp8"),
+        (true, 64, "int4_g32") => Some("rocm_dec_verify_64_int4"),
         (true, 128, "f32") => Some("rocm_dec_verify_128_f32"),
         (true, 128, "bf16") => Some("rocm_dec_verify_128_bf16"),
         (true, 128, "fp8") => Some("rocm_dec_verify_128_fp8"),
+        (true, 128, "int4_g32") => Some("rocm_dec_verify_128_int4"),
         (true, 256, "f32") => Some("rocm_dec_verify_256_f32"),
         (true, 256, "bf16") => Some("rocm_dec_verify_256_bf16"),
         (true, 256, "fp8") => Some("rocm_dec_verify_256_fp8"),
+        (true, 256, "int4_g32") => Some("rocm_dec_verify_256_int4"),
         _ => None,
     }
 }
@@ -408,8 +417,8 @@ pub fn parse_ragged_with(
     }
     let x_bf16 = qf == "bf16";
     let y_bf16 = yf == "bf16";
-    let k_form = plain(tree.node(k).form);
-    let v_form = plain(tree.node(v).form);
+    let k_form = kv_read(tree.node(k).form);
+    let v_form = kv_read(tree.node(v).form);
     if k_form.name() != v_form.name() {
         return Some(Err("mismatched k/v forms".into()));
     }

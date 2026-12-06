@@ -10,7 +10,7 @@ use tessera_gpukit::platform::Platform;
 use tessera_graph::DimName::{self, Context, HeadDim, Heads, KvHeads, Rows, Seqs};
 use tessera_graph::{DType, Dim, EntryKind, Graph, Mask, PathSeg, Port, Role, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
-use tessera_lower::form::{BF16_FORM, FP8_FORM};
+use tessera_lower::form::{BF16_FORM, FP8_FORM, INT4_FORM};
 use tessera_lower::{Compute, Device, Pins, Settings, Source, Step, lower};
 use tessera_run::open;
 use tessera_run_device::testing::runs;
@@ -142,6 +142,8 @@ fn rocm_decode_entries() {
         "rocm_dec_grp_128_bf16",
         "rocm_dec_grp_256_bf16",
         "rocm_dec_grp_256_fp8",
+        "rocm_dec_grp_256_int4",
+        "rocm_dec_sunk_256_int4",
     ];
     for entry in dec_entries().iter().map(String::as_str).chain(grp) {
         assert!(src.contains(entry), "missing {entry}");
@@ -406,8 +408,13 @@ fn check_gpu_parity(backend: Backend, prefix: &str) {
 
     // Multi-step kept KV parity on ring and causal layouts.
     let dev_fp8 = dev.clone().pinned(Pins::default().kept(FP8_FORM));
-    for (use_fp8, rows, tol) in [(false, 2usize, 1e-4f32), (true, 8usize, 6e-2f32)] {
-        let d = if use_fp8 { &dev_fp8 } else { &dev };
+    let dev_int4 = dev.clone().pinned(Pins::default().kept(INT4_FORM));
+    for (tag, d, rows, tol) in [
+        ("f32", &dev, 2usize, 1e-4f32),
+        ("fp8", &dev_fp8, 8usize, 6e-2f32),
+        ("int4", &dev_int4, 2usize, 1.5e-1f32),
+        ("int4", &dev_int4, 8usize, 1.5e-1f32),
+    ] {
         for mask in [Mask::Back(63), Mask::Causal] {
             let gk = common::kept_graph(mask, 512, 16);
             let mut store = Store::default();
@@ -435,7 +442,7 @@ fn check_gpu_parity(backend: Backend, prefix: &str) {
                 let diff = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
                 assert!(
                     diff < tol,
-                    "kept fp8={use_fp8} rows={rows} {mask:?} step={step}: {diff:.3e}"
+                    "kept kv={tag} rows={rows} {mask:?} step={step}: {diff:.3e}"
                 );
             }
         }

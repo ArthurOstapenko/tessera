@@ -74,10 +74,19 @@ constexpr u32 flash_bk() {
 #endif
 }
 
-// KV_FMT: 0 = f32, 1 = bf16, 2 = fp8 e4m3.
+// KV_FMT: 0 = f32, 1 = bf16, 2 = fp8 e4m3, 3 = int4_g32.
 template <u32 KV_FMT>
 TESSERA_FN float4 flash_load4(const u8* buf, u64 off) {
-    if constexpr (KV_FMT == 2u) {
+    if constexpr (KV_FMT == 3u) {
+        const u8* p = buf + (off >> 5u) * 18ull;
+        float sc = prim::from_fp16(*reinterpret_cast<const u16*>(p));
+        u16 w = *reinterpret_cast<const u16*>(p + 2u + (static_cast<u32>(off & 31u) >> 1u));
+        return make_float4(
+            float(int(w & 0xfu) - 8) * sc,
+            float(int((w >> 4u) & 0xfu) - 8) * sc,
+            float(int((w >> 8u) & 0xfu) - 8) * sc,
+            float(int(w >> 12u) - 8) * sc);
+    } else if constexpr (KV_FMT == 2u) {
         return prim::from_e4m3x4(*reinterpret_cast<const u32*>(buf + off));
     } else if constexpr (KV_FMT == 1u) {
         uint2 w = *reinterpret_cast<const uint2*>(buf + (off << 1u));

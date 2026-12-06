@@ -53,25 +53,28 @@ fn scatter(
     }
 }
 
-/// Quantizes MLA rows into 416-byte or 288-byte INT4 kept rows.
+/// Quantizes rows into MLA INT4 or group-32 INT4 kept rows.
 #[kernel]
+#[allow(clippy::too_many_arguments)]
 fn scatter_int4(
     #[form(in_form)] x: Buf<Dyn>,
     slots: Buf<U32>,
     positions: Buf<U32>,
     mut out: BufMut<U8>,
     rows: u32,
+    groups: u32,
     #[build] in_form: &'static dyn Stored,
     #[build] rope: bool,
+    #[build] interleaved: bool,
 ) {
-    if gid() >= rows * 16u32 {
+    if gid() >= rows * groups {
         return;
     }
-    let r = gid() >> 4u32;
-    let g = gid() & 15u32;
-    let src_row = r as u64 * if rope { 576u64 } else { 512u64 };
-    let dst_row =
-        kept_row(slots[r as u64], positions[r as u64]) as u64 * if rope { 416u64 } else { 288u64 };
+    let r = gid() / groups;
+    let g = gid() % groups;
+    let src_row = r as u64 * (groups as u64 * 32u64 + if rope { 64u64 } else { 0u64 });
+    let dst_row = kept_row(slots[r as u64], positions[r as u64]) as u64
+        * (groups as u64 * 18u64 + if rope { 128u64 } else { 0u64 });
     let lat_at = src_row + g as u64 * 32u64;
     let mut vals = [0.0f32; 32];
     let mut neg_lo = 0.0f32;
@@ -94,10 +97,18 @@ fn scatter_int4(
     } else {
         1.0f32 / scale
     };
-    let s_at = dst_row + 256u64 + g as u64 * 2u64;
+    let s_at = if interleaved {
+        dst_row + g as u64 * 18u64
+    } else {
+        dst_row + groups as u64 * 16u64 + g as u64 * 2u64
+    };
     out[s_at] = s_bits & 0xffu32;
     out[s_at + 1u64] = (s_bits >> 8u32) & 0xffu32;
-    let c_at = dst_row + g as u64 * 16u64;
+    let c_at = if interleaved {
+        dst_row + g as u64 * 18u64 + 2u64
+    } else {
+        dst_row + g as u64 * 16u64
+    };
     for j in 0..16u32 {
         let q0 = clamp(vals[(j * 2u32) as usize] * inv + 8.5f32, 0.0f32, 15.0f32) as u32;
         let q1 = clamp(
@@ -167,7 +178,8 @@ impl Scatter {
             "u32" => return None,
             "int4" if width == 576 => (plain(sf), nf),
             "int4_512" if width == 512 => (plain(sf), nf),
-            "int4" | "int4_512" => return None,
+            "int4_g32" if width > 0 && width.is_multiple_of(32) => (plain(sf), nf),
+            "int4" | "int4_512" | "int4_g32" => return None,
             _ => (plain(sf), writable(nf)),
         };
         let wide = width.is_multiple_of(4)
@@ -199,9 +211,10 @@ fn scatter_emits(k: &Scatter, form: &dyn Stored) -> bool {
 }
 
 fn scatter_source(k: &Scatter) -> Source {
-    if k.output.name() == "int4" || k.output.name() == "int4_512" {
+    if matches!(k.output.name(), "int4" | "int4_512" | "int4_g32") {
         let rope = k.output.name() == "int4";
-        let body = kept::attach(scatter_int4_ir(k.input, rope), k.kept);
+        let interleaved = k.output.name() == "int4_g32";
+        let body = kept::attach(scatter_int4_ir(k.input, rope, interleaved), k.kept);
         let (o, kn, i) = (k.output.name(), k.kept.name(), k.input.name());
         let entry = format!("plan_scatter_{o}_{kn}_{i}");
         return Source::named(body, entry);
@@ -225,15 +238,20 @@ fn scatter_launches(k: &Scatter, step: &Step) -> Vec<Launch> {
     let kept = values.into_iter().map(|v| Arg::count(v as usize));
     let args = [step.read(0), step.read(1), step.read(2), step.out()];
     let table = step.kept_for(k.kept, !k.sparse);
-    if matches!(k.output.name(), "int4" | "int4_512") {
+    if matches!(k.output.name(), "int4" | "int4_512" | "int4_g32") {
+        let groups = if k.output.name() == "int4" {
+            16
+        } else {
+            k.width / 32
+        };
         let a = args
             .into_iter()
             .chain(table)
-            .chain([Arg::count(k.rows)])
+            .chain([Arg::count(k.rows), Arg::count(groups)])
             .chain(kept);
         return vec![Launch {
             args: a.collect(),
-            shape: Shape::Line(k.rows * 16),
+            shape: Shape::Line(k.rows * groups),
         }];
     }
     let sizes = [k.rows, k.width].map(Arg::count);
