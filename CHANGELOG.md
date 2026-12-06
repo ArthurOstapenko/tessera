@@ -1,5 +1,32 @@
 # Changelog
 
+## [0.6.1](https://github.com/kindlingai/tessera/compare/v0.6.0...v0.6.1) (2026-12-06)
+
+
+### Features
+
+* **command,gpukit:** emit device_arch and driver in tesserax machine ([#2189](https://github.com/kindlingai/tessera/issues/2189)) ([14e3d7e](https://github.com/kindlingai/tessera/commit/14e3d7e5c47af2fcb74d092b35692ed845266864))
+* **device:** add Volta sm_70 MMA, software ldmatrix, Sm70Acc, and cp16_bf16 ([#2114](https://github.com/kindlingai/tessera/issues/2114)) ([48629aa](https://github.com/kindlingai/tessera/commit/48629aa307e7bd96bf885df853881c35a77b25ab))
+* **docker:** add Intel Level Zero and ocloc image variant ([#1955](https://github.com/kindlingai/tessera/issues/1955)) ([9dbabb6](https://github.com/kindlingai/tessera/commit/9dbabb63266bd0f4debb83ce4b3ce5f8ee68c5e8))
+* **rule-cases,metal:** Metal mock limits, JSONL report, and 36 Metal JSON rule cases ([#2190](https://github.com/kindlingai/tessera/issues/2190)) ([9be2724](https://github.com/kindlingai/tessera/commit/9be27243beb5b1ca6037c70371c94a37a31a82c6))
+* **rules:** exact BF16 head argmax behind an INT4 screen ([#2009](https://github.com/kindlingai/tessera/issues/2009)) ([0eb6a4d](https://github.com/kindlingai/tessera/commit/0eb6a4d32890104126c07df2f70f4407846c0911))
+* **speculate:** fast-forward guided spans and support guided BatchMtp ([#2136](https://github.com/kindlingai/tessera/issues/2136)) ([5c4f207](https://github.com/kindlingai/tessera/commit/5c4f207305cf291a2c9d078811eb3cd496575806))
+
+
+### Bug Fixes
+
+* **deps:** build without a C compiler ([#2183](https://github.com/kindlingai/tessera/issues/2183)) ([574005b](https://github.com/kindlingai/tessera/commit/574005ba81b80544413dddb7009d9a865dd9662d))
+
+
+### Performance
+
+* **checkpoint,bundle,serve:** add page-aligned mmap, progress readers, parallel streaming, and lazy serving ([#2191](https://github.com/kindlingai/tessera/issues/2191)) ([46b90ad](https://github.com/kindlingai/tessera/commit/46b90adb80ba0f6abcab089d242fb07cedc133a5))
+* **cuda-linear:** support non-1024 K in MXFP8 decode and narrow/multi GEMV ([#2185](https://github.com/kindlingai/tessera/issues/2185)) ([8789bea](https://github.com/kindlingai/tessera/commit/8789bea98915d948dc076f88a8b4684e4c2b0d0b))
+* **graph:** shard rank-2 per-expert scale tables under EP and 2D grid ([#2152](https://github.com/kindlingai/tessera/issues/2152)) ([568651c](https://github.com/kindlingai/tessera/commit/568651c40ff80ba3b1fc1330355e70e64be944a1))
+* **lower:** L2-resident row-strip lowering for CUDA prefill ([#2122](https://github.com/kindlingai/tessera/issues/2122)) ([a8dc158](https://github.com/kindlingai/tessera/commit/a8dc158224fee82b0f4f469818760bbcfe2200db))
+* **metal-linear:** add a few-row matmul on F32 simdgroup matrices ([#2154](https://github.com/kindlingai/tessera/issues/2154)) ([c803e6e](https://github.com/kindlingai/tessera/commit/c803e6e888c25c63d123544f75c6fb4c2e96103b))
+* **rocm-linear:** add 128x256 BF16 prefill tile and opt-in nontemporal stores ([#2194](https://github.com/kindlingai/tessera/issues/2194)) ([a3b76b7](https://github.com/kindlingai/tessera/commit/a3b76b7218c5c7bee6b80372f642cd1baa9d7203))
+
 ## [0.6.0](https://github.com/kindlingai/tessera/compare/v0.5.12...v0.6.0) (2026-12-06)
 
 
