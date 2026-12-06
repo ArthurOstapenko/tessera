@@ -185,116 +185,6 @@ pub(crate) fn read_key(path: &Path) -> Result<String, String> {
     Ok(key.to_string())
 }
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn trim_ws(s: &str) -> &str {
-    s.trim_start_matches([' ', '\t', '\r', '\n'])
-}
-
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn parse_str(s: &str) -> Option<(String, &str)> {
-    let bytes = s.as_bytes();
-    if bytes.first().copied() != Some(b'"') {
-        return None;
-    }
-    let mut out = String::new();
-    let mut i = 1usize;
-    while i < bytes.len() {
-        let ch = bytes[i];
-        if ch == b'"' {
-            return Some((out, &s[i + 1..]));
-        }
-        if ch == b'\\' {
-            i += 1;
-            let esc = *bytes.get(i)?;
-            match esc {
-                b'"' => out.push('"'),
-                b'\\' => out.push('\\'),
-                b'/' => out.push('/'),
-                b'n' => out.push('\n'),
-                b'r' => out.push('\r'),
-                b't' => out.push('\t'),
-                _ => out.push(esc as char),
-            }
-            i += 1;
-            continue;
-        }
-        let c = s[i..].chars().next()?;
-        out.push(c);
-        i += c.len_utf8();
-    }
-    None
-}
-
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn skip_val(s: &str) -> Option<&str> {
-    let s = trim_ws(s);
-    if s.starts_with('"') {
-        return parse_str(s).map(|(_, rest)| rest);
-    }
-    let end = s.find([',', '}', ' ', '\t', '\r', '\n']).unwrap_or(s.len());
-    (end > 0).then_some(&s[end..])
-}
-
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn json_value<'a>(body: &'a str, key: &str) -> Option<&'a str> {
-    let mut s = trim_ws(body).strip_prefix('{')?;
-    loop {
-        s = trim_ws(s);
-        if s.starts_with('}') {
-            return None;
-        }
-        let (name, rest) = parse_str(s)?;
-        let rest = trim_ws(rest).strip_prefix(':')?;
-        let val = trim_ws(rest);
-        if name == key {
-            return Some(val);
-        }
-        let after = trim_ws(skip_val(val)?);
-        s = after.strip_prefix(',')?;
-    }
-}
-
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn json_delim(rest: &str) -> bool {
-    matches!(trim_ws(rest).as_bytes().first(), Some(b',' | b'}'))
-}
-
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) fn json_bool(body: &str, key: &str) -> Option<bool> {
-    let val = json_value(body, key)?;
-    if let Some(rest) = val.strip_prefix("true")
-        && json_delim(rest)
-    {
-        return Some(true);
-    }
-    if let Some(rest) = val.strip_prefix("false")
-        && json_delim(rest)
-    {
-        return Some(false);
-    }
-    None
-}
-
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) fn json_u64(body: &str, key: &str) -> Option<u64> {
-    let val = json_value(body, key)?;
-    let digits = val.bytes().take_while(|b| b.is_ascii_digit()).count();
-    if digits == 0 || (digits > 1 && val.as_bytes()[0] == b'0') {
-        return None;
-    }
-    if !json_delim(&val[digits..]) {
-        return None;
-    }
-    val[..digits].parse::<u64>().ok()
-}
-
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) fn json_str(body: &str, key: &str) -> Option<String> {
-    let val = json_value(body, key)?;
-    let (text, rest) = parse_str(val)?;
-    json_delim(rest).then_some(text)
-}
-
 /// Capacity summary from a lender `info` reply.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Info {
@@ -315,7 +205,8 @@ pub(crate) enum AllocReply {
 
 #[cfg(target_os = "linux")]
 mod wire {
-    use super::{AllocReply, Info, REPLY_MAX, SLICE, json_bool, json_str, json_u64, key_ok};
+    use super::{AllocReply, Info, REPLY_MAX, SLICE, key_ok};
+    use serde_json::Value;
     use std::ffi::{c_int, c_void};
     use std::os::unix::ffi::OsStrExt;
     use std::path::Path;
@@ -479,7 +370,7 @@ mod wire {
             self.broken
         }
 
-        fn exchange(&mut self, req: &str, timeout_ms: i32) -> Result<(String, i32), String> {
+        fn exchange(&mut self, req: &str, timeout_ms: i32) -> Result<(Value, i32), String> {
             if self.fd < 0 || self.broken {
                 return Err("attic connection is closed".into());
             }
@@ -555,31 +446,30 @@ mod wire {
                 self.broken = true;
                 return Err(format!("{} closed or truncated reply", self.name));
             }
-            let Ok(text) = std::str::from_utf8(&buf[..n as usize]) else {
-                close_fd(got_fd);
-                self.broken = true;
-                return Err(format!("{} reply is not UTF-8", self.name));
-            };
-            Ok((text.to_string(), got_fd))
+            match serde_json::from_slice(&buf[..n as usize]) {
+                Ok(reply) => Ok((reply, got_fd)),
+                Err(why) => {
+                    close_fd(got_fd);
+                    self.broken = true;
+                    Err(format!("{} reply is not JSON: {why}", self.name))
+                }
+            }
         }
 
         pub(crate) fn info(&mut self, timeout_ms: i32) -> Result<Info, String> {
             let req = format!(r#"{{"key":"{}","op":"info"}}"#, self.key);
             let (reply, fd) = self.exchange(&req, timeout_ms)?;
             close_fd(fd);
-            if json_bool(&reply, "ok") == Some(false) {
-                let reason = json_str(&reply, "error").unwrap_or_else(|| "refused".into());
+            let error = reply["error"].as_str();
+            if reply["ok"] == false || error.is_some() {
+                let reason = error.unwrap_or("refused");
                 return Err(format!("{} refused: {reason}", self.name));
             }
-            if let Some(reason) = json_str(&reply, "error") {
-                return Err(format!("{} refused: {reason}", self.name));
-            }
-            let (Some(_size), Some(free)) = (json_u64(&reply, "size"), json_u64(&reply, "free"))
-            else {
+            let (Some(_size), Some(free)) = (reply["size"].as_u64(), reply["free"].as_u64()) else {
                 self.broken = true;
                 return Err(format!("{} info reply missing size or free", self.name));
             };
-            let largest = json_u64(&reply, "largest").unwrap_or(free);
+            let largest = reply["largest"].as_u64().unwrap_or(free);
             Ok(Info { free, largest })
         }
 
@@ -596,17 +486,17 @@ mod wire {
                 Ok(pair) => pair,
                 Err(why) => return AllocReply::Broken(why),
             };
-            let Some(ok) = json_bool(&reply, "ok") else {
+            let Some(ok) = reply["ok"].as_bool() else {
                 close_fd(fd);
                 self.broken = true;
                 return AllocReply::Broken(format!("{} alloc reply missing ok", self.name));
             };
             if !ok {
                 close_fd(fd);
-                let reason = json_str(&reply, "error").unwrap_or_else(|| "refused".into());
+                let reason = reply["error"].as_str().unwrap_or("refused");
                 return AllocReply::Refused(format!("{} refused: {reason}", self.name));
             }
-            if fd < 0 || json_u64(&reply, "size") != Some(bytes as u64) {
+            if fd < 0 || reply["size"].as_u64() != Some(bytes as u64) {
                 close_fd(fd);
                 self.broken = true;
                 return AllocReply::Broken(format!("{} alloc reply missing fd or size", self.name));

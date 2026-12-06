@@ -1,6 +1,4 @@
-use crate::attic::{
-    SLICE, SpanPlan, json_bool, json_str, json_u64, key_ok, lcm, plan_span, read_key,
-};
+use crate::attic::{SLICE, SpanPlan, key_ok, lcm, plan_span, read_key};
 #[cfg(target_os = "linux")]
 use crate::attic::{Session, Vmm, available};
 #[cfg(target_os = "linux")]
@@ -91,7 +89,6 @@ impl Vmm for MockVmm {
 
 #[cfg(target_os = "linux")]
 mod fake_lender {
-    use crate::attic::{json_str, json_u64};
     use std::ffi::{c_int, c_void};
     use std::os::unix::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
@@ -177,8 +174,9 @@ mod fake_lender {
             if n <= 0 {
                 break;
             }
-            let text = std::str::from_utf8(&buf[..n as usize]).unwrap_or("");
-            if json_str(text, "key").as_deref() != Some(key) {
+            let req: serde_json::Value =
+                serde_json::from_slice(&buf[..n as usize]).expect("a JSON request");
+            if req["key"].as_str() != Some(key) {
                 match mode {
                     Mode::Attic => {
                         send_reply(cfd, r#"{"ok":false,"error":"wrong key"}"#, -1);
@@ -196,10 +194,10 @@ mod fake_lender {
             }
             let cur = free.load(Ordering::Relaxed);
             let largest = cur.min(max_run);
-            match json_str(text, "op").as_deref() {
+            match req["op"].as_str() {
                 Some("info") => send_reply(cfd, &info_body(mode, total, cur, largest), -1),
                 Some("alloc") => {
-                    let want = json_u64(text, "size").unwrap_or(0);
+                    let want = req["size"].as_u64().expect("an alloc size");
                     if refuse_once.swap(false, Ordering::Relaxed) {
                         let next = cur / 2;
                         free.store(next, Ordering::Relaxed);
@@ -329,13 +327,6 @@ fn plans_and_keys() {
     );
     assert!(key_ok("abc_123-XYZ"));
     assert!(!key_ok("") && !key_ok("bad key") && !key_ok("bad\"key") && !key_ok("bad\\key"));
-    let json = r#"{"ok":true,"size":4194304,"free":2097152,"error":"no \"ok\":false"}"#;
-    assert_eq!(json_bool(json, "ok"), Some(true));
-    assert_eq!(json_u64(json, "free"), Some(2097152));
-    assert_eq!(json_str(json, "error").as_deref(), Some("no \"ok\":false"));
-    let dispram = r#"{"base": 10739515392, "size": 4194304, "free": 4194304, "largest": 2097152}"#;
-    assert_eq!(json_bool(dispram, "ok"), None);
-    assert_eq!(json_u64(dispram, "largest"), Some(2097152));
 
     let dir = tessera_testkit::scratch(&format!("attic-key-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
