@@ -1,10 +1,13 @@
 //! Native Metal coalesced matmul for picked MoE experts.
 
+mod tensor;
+
+use tensor::{MoeTxShape, tensor_way};
 use tessera_graph::Order;
 use tessera_lower::Backend;
-use tessera_lower::form::Load as Stored;
+use tessera_lower::form::{BF16_FORM, Load as Stored};
 use tessera_lower::sites::{Matmul, Picked};
-use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Shape, Step, T, Tree};
+use tessera_lower::{Arg, Compute, Draft, Kernel, Launch, Load, Needs, Shape, Step, T, Tree};
 
 const THREADS: usize = 128;
 const COLS_PER_TG: usize = 16;
@@ -141,6 +144,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if block && !site.k.is_multiple_of(BLOCK) {
         return None;
     }
+    let first = first.unwrap_or(0);
     let kernel = MetalMoe {
         rows: site.m,
         n: site.n,
@@ -149,11 +153,26 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         stride,
         offset,
         repeat,
-        first: first.unwrap_or(0),
+        first,
         form: site.form,
         entry,
     };
-    Some(vec![Draft::new(kernel, site.reads(), site.m * site.n)])
+    let reads = site.reads();
+    let mut drafts = vec![Draft::new(kernel, reads.clone(), site.m * site.n).choice(0)];
+    if site.form.name() == BF16_FORM.name() && tree.compute_at(at) == Compute::Bf16 {
+        let tx_shape = MoeTxShape {
+            rows: site.m,
+            n: site.n,
+            k: site.k,
+            count,
+            stride,
+            offset,
+            repeat,
+            first,
+        };
+        drafts.extend(tensor_way(tx_shape, &reads));
+    }
+    Some(drafts)
 }
 
 fn why(_: &Tree, _: T) -> Option<String> {

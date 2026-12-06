@@ -8,7 +8,7 @@ use tessera_graph::DimName::{Experts, Ffn, Hidden, Rows, Seqs, TopK};
 use tessera_graph::{DType, Dim, EntryKind, Graph, Role, TensorType};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::named;
-use tessera_lower::{Device, Pins, lower};
+use tessera_lower::{Compute, Device, Pins, lower};
 use tessera_run::open;
 use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, cosine_f32, fill, graphs, max_abs_diff, weights};
@@ -27,7 +27,7 @@ struct Bank {
 /// Bare picked matmul, optionally slicing `offset..offset + slice_n`.
 fn bare_picked(experts: u64, k: u64, stride: u64, slice: Option<(u64, u64)>, top_k: u64) -> Graph {
     let mut dims = vec![
-        Dim::bounded(Rows, 64),
+        Dim::bounded(Rows, 512),
         Dim::fixed(Experts, experts),
         Dim::fixed(Hidden, k),
         Dim::fixed(Ffn, stride),
@@ -163,6 +163,76 @@ fn edges_match_cpu() {
             let (got, want) = (got.floats().unwrap(), want[0].floats().unwrap());
             let off = max_abs_diff(got, want);
             assert!(off < 1e-3, "{name} k={k}: off {off:e}");
+        }
+    }
+}
+
+#[test]
+fn moe_tx_matches_cpu() {
+    let mut rng = Noise(91);
+    let cases = [
+        (32u64, 128u64, 512u64, 512u64, None, 4u64, true),
+        (8, 32, 136, 180, Some((12u64, 140u64)), 4, false),
+        (4, 80, 128, 256, Some((64, 192)), 1, false),
+    ];
+    for settings in runs() {
+        let device = Device::guess(&settings);
+        if device.platform.backend != "metal" || !device.platform.limits.tensor_ops {
+            continue;
+        }
+        let form = named("bf16").unwrap();
+        let base_dev = device
+            .clone()
+            .pinned(Pins::all(form))
+            .with_compute(Compute::Bf16);
+        for (experts, rows, k, stride, slice, top_k, unbarred) in cases {
+            let g = bare_picked(experts, k, stride, slice, top_k);
+            let raw_w = weights(&g, &mut rng);
+            let kept: Vec<Tensor> = raw_w
+                .iter()
+                .map(|t| Tensor::f32(t.shape.clone(), form.roundtrip(t.floats().unwrap())))
+                .collect();
+            let x = fill(&g, &g.entries[0].inputs[0].ty, &[(Rows, rows)], &mut rng).unwrap();
+            let id_count = (rows * top_k) as usize;
+            let id_vals: Vec<u32> = (0..id_count)
+                .map(|i| {
+                    if i % 17 == 16 {
+                        (experts + 1) as u32
+                    } else {
+                        ((i * 7 + 3) % experts as usize) as u32
+                    }
+                })
+                .collect();
+            let id_shape = if top_k > 1 {
+                vec![rows as usize, top_k as usize]
+            } else {
+                vec![rows as usize]
+            };
+            let ids = Tensor::u32(id_shape, id_vals);
+            let want = run(&g, &kept, 0, &[x.clone(), ids.clone()]).unwrap();
+            let dev = if unbarred {
+                base_dev.clone()
+            } else {
+                base_dev.clone().without("moe_metal_bf16")
+            };
+            let plan = lower(&g, 0, &[(Rows, rows)], &dev).unwrap();
+            assert!(
+                plan.steps
+                    .iter()
+                    .any(|s| s.kernel.name() == "moe_metal_tx_bf16"),
+                "experts={experts} rows={rows} k={k}: got {:?}",
+                plan.steps
+                    .iter()
+                    .map(|s| s.kernel.name())
+                    .collect::<Vec<_>>()
+            );
+            let mut runner = open(plan, &settings).unwrap();
+            runner.load(0, kept[0].view()).unwrap();
+            let got = runner.run(&[x.view(), ids.view()]).unwrap().remove(0);
+            let (got, want) = (got.floats().unwrap(), want[0].floats().unwrap());
+            let scale = want.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(1.0);
+            let (off, cos) = (max_abs_diff(got, want) / scale, cosine_f32(got, want));
+            assert!(off < 2e-2 && cos > 0.9999, "k={k}: off {off:e} cos {cos}");
         }
     }
 }
