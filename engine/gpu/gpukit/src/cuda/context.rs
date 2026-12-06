@@ -3,23 +3,26 @@
 use std::cell::Cell;
 use std::ffi::c_int;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use super::driver::{
     self, AccessPolicyWindow, CU_ACCESS_PROPERTY_NORMAL, CU_ACCESS_PROPERTY_PERSISTING,
     CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
-    CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH, CU_DEVICE_ATTRIBUTE_INTEGRATED,
+    CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH, CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID,
+    CU_DEVICE_ATTRIBUTE_HOST_NUMA_VMM, CU_DEVICE_ATTRIBUTE_INTEGRATED,
     CU_DEVICE_ATTRIBUTE_MAX_ACCESS_POLICY_WINDOW_SIZE,
     CU_DEVICE_ATTRIBUTE_MAX_PERSISTING_L2_CACHE_SIZE,
     CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK,
     CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN,
     CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK, CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE,
-    CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, CU_DEVICE_ATTRIBUTE_WARP_SIZE,
-    CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+    CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, CU_DEVICE_ATTRIBUTE_VMM_SUPPORTED,
+    CU_DEVICE_ATTRIBUTE_WARP_SIZE, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
     CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION, CU_LIMIT_PERSISTING_L2_CACHE_SIZE,
     CU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW, CU_STREAM_CAPTURE_MODE_RELAXED,
-    CU_STREAM_NON_BLOCKING, CUcontext, Driver, LaunchAttribute, LaunchConfig, StreamAttrValue,
+    CU_STREAM_NON_BLOCKING, CUcontext, Driver, HostNuma, LaunchAttribute, LaunchConfig,
+    StreamAttrValue,
 };
+use super::{HostNumaVmm, has_stranded, retain_stranded, retry_global_stranded};
 use crate::api::{self, Api, Call, Handle};
 use crate::backend::Backend;
 use crate::cache;
@@ -79,6 +82,11 @@ pub struct Own {
     device: c_int,
     compute_capability: (i32, i32),
     platform: Platform,
+    host_numa: Mutex<HostNuma>,
+    host_numa_enabled: AtomicBool,
+    host_numa_live: AtomicUsize,
+    host_numa_retired: AtomicUsize,
+    host_numa_apart: AtomicUsize,
     attic: Mutex<crate::attic::Session>,
     attic_live: AtomicUsize,
     max_persisting_l2: usize,
@@ -93,6 +101,7 @@ impl Context {
         driver.check(unsafe { (driver.cu_init)(0) }, "cuInit")?;
         let (count, ordinal) = (driver.cu_device_get_count, config.device_ordinal);
         driver.visible(count, "cuDeviceGetCount", ordinal, "CUDA")?;
+        let device_count = driver.int("cuDeviceGetCount", |n| unsafe { (count)(n) })?;
         let device = driver.int("cuDeviceGet", |d| unsafe {
             (driver.cu_device_get)(d, ordinal as c_int)
         })?;
@@ -156,17 +165,6 @@ impl Context {
             .ok()
             .filter(|&v| v > 0)
             .map_or(0, |v| v as usize);
-        let own = Own {
-            raw,
-            device,
-            compute_capability: (major, minor),
-            platform,
-            attic: Mutex::new(crate::attic::Session::default()),
-            attic_live: AtomicUsize::new(0),
-            max_persisting_l2,
-            max_access_window,
-            l2_persist: Mutex::new(L2PersistState::default()),
-        };
         let pci = driver
             .device_name(
                 driver.cu_device_get_pci_bus_id,
@@ -175,6 +173,36 @@ impl Context {
             )
             .ok();
         let numa = pci.as_deref().and_then(crate::numa::device_node);
+        let numa_id = attr(CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID)
+            .ok()
+            .filter(|&id| id >= 0)
+            .or_else(|| numa.map(|n| n as c_int));
+        let vmm_ok = attr(CU_DEVICE_ATTRIBUTE_VMM_SUPPORTED).is_ok_and(|v| v != 0);
+        let host_numa_ok = integrated
+            && device_count == 1
+            && vmm_ok
+            && numa_id.is_some()
+            && match attr(CU_DEVICE_ATTRIBUTE_HOST_NUMA_VMM) {
+                Ok(v) => v != 0,
+                Err(_) => true,
+            };
+        let host_numa_ready = host_numa_ok && driver::vmm_table().is_some();
+        let own = Own {
+            raw,
+            device,
+            compute_capability: (major, minor),
+            platform,
+            host_numa: Mutex::new(HostNuma::new(host_numa_ready, numa_id.unwrap_or(0))),
+            host_numa_enabled: AtomicBool::new(host_numa_ready),
+            host_numa_live: AtomicUsize::new(0),
+            host_numa_retired: AtomicUsize::new(0),
+            host_numa_apart: AtomicUsize::new(0),
+            attic: Mutex::new(crate::attic::Session::default()),
+            attic_live: AtomicUsize::new(0),
+            max_persisting_l2,
+            max_access_window,
+            l2_persist: Mutex::new(L2PersistState::default()),
+        };
         Ok(Self::made(driver, own, device, name, numa))
     }
 
@@ -195,6 +223,70 @@ thread_local! {
 }
 
 impl Driver {
+    pub(super) fn streams_not_capturing(&self, lanes: &[usize]) -> bool {
+        let all = std::iter::once(std::ptr::null_mut()).chain(lanes.iter().map(|&s| s as Handle));
+        for stream in all {
+            let mut status: c_int = 0;
+            let rc = unsafe { (self.cu_stream_is_capturing)(stream, &mut status) };
+            if rc != driver::CUDA_SUCCESS || status != driver::CU_STREAM_CAPTURE_STATUS_NONE {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn flush_retired_hosts(&self, own: &Own) {
+        if own.host_numa_retired.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let hosts = {
+            let mut pool = own.host_numa.lock().unwrap_or_else(|e| e.into_inner());
+            let hosts = pool.take_retired_hosts();
+            own.host_numa_retired
+                .store(pool.retired_count(), Ordering::Release);
+            hosts
+        };
+        let mut failed = Vec::new();
+        for host in hosts {
+            let rc = unsafe { (self.cu_mem_free_host)(host as *mut std::ffi::c_void) };
+            if rc != driver::CUDA_SUCCESS {
+                failed.push(host);
+            }
+        }
+        if !failed.is_empty() {
+            let mut pool = own.host_numa.lock().unwrap_or_else(|e| e.into_inner());
+            for host in failed {
+                pool.retire_host(host);
+            }
+            own.host_numa_retired
+                .store(pool.retired_count(), Ordering::Release);
+        }
+    }
+
+    fn sync_numa(own: &Own, pool: &HostNuma) {
+        own.host_numa_enabled
+            .store(pool.can_use(), Ordering::Release);
+        own.host_numa_live.store(pool.tracked(), Ordering::Release);
+        own.host_numa_retired
+            .store(pool.retired_count(), Ordering::Release);
+        own.host_numa_apart
+            .store(pool.apart_count(), Ordering::Release);
+    }
+
+    fn host_vmm<'a>(
+        &'a self,
+        table: &'static driver::VmmTable,
+        streams: &'a [usize],
+        can_sync: bool,
+    ) -> HostNumaVmm<'a> {
+        HostNumaVmm {
+            driver: self,
+            table,
+            streams,
+            can_sync,
+        }
+    }
+
     /// A launch that may overlap the kernel before it.
     fn overlap(&self, call: &Call) -> Result<(), Error> {
         let mut attr = LaunchAttribute {
@@ -336,8 +428,135 @@ impl Api for Driver {
         self.free(ptr);
     }
 
+    fn has_retired_pins(&self, own: &Own) -> bool {
+        own.host_numa_retired.load(Ordering::Acquire) > 0
+            || own.host_numa_apart.load(Ordering::Acquire) > 0
+            || has_stranded()
+    }
+
+    fn on_apart(&self, own: &Own, stream: Handle) -> Option<u64> {
+        if !own.host_numa_enabled.load(Ordering::Acquire)
+            && own.host_numa_live.load(Ordering::Acquire) == 0
+        {
+            return None;
+        }
+        let mut ev: Handle = std::ptr::null_mut();
+        let ok = unsafe {
+            (self.cu_event_create)(&mut ev, driver::CU_EVENT_DISABLE_TIMING) == driver::CUDA_SUCCESS
+                && !ev.is_null()
+                && (self.cu_event_record)(ev, stream) == driver::CUDA_SUCCESS
+        };
+        let mut pool = own.host_numa.lock().unwrap_or_else(|e| e.into_inner());
+        let untracked = match ok {
+            true => {
+                pool.track_apart(ev as usize);
+                None
+            }
+            false => {
+                if !ev.is_null() {
+                    unsafe { (self.cu_event_destroy)(ev) };
+                }
+                Some(pool.mark_apart_untracked())
+            }
+        };
+        own.host_numa_apart
+            .store(pool.apart_count(), Ordering::Release);
+        untracked
+    }
+
+    fn on_apart_done(&self, own: &Own, id: u64) {
+        let mut pool = own.host_numa.lock().unwrap_or_else(|e| e.into_inner());
+        pool.clear_apart_untracked(id);
+        own.host_numa_apart
+            .store(pool.apart_count(), Ordering::Release);
+    }
+
+    fn on_apart_drop(&self, own: &Own, id: u64, stream: Handle) {
+        let mut pool = own.host_numa.lock().unwrap_or_else(|e| e.into_inner());
+        pool.defer_apart_stream(id, stream as usize);
+        own.host_numa_apart
+            .store(pool.apart_count(), Ordering::Release);
+    }
+
+    fn pin_alloc(
+        &self,
+        own: &Own,
+        device: c_int,
+        size: usize,
+        lanes: &[usize],
+        can_sync: bool,
+    ) -> Result<(u64, u64), Error> {
+        let safe = can_sync && self.streams_not_capturing(lanes);
+        if safe {
+            self.flush_retired_hosts(own);
+        }
+        let active = own.host_numa_enabled.load(Ordering::Acquire) || self.has_retired_pins(own);
+        if active && let Some(table) = driver::vmm_table() {
+            let vmm = self.host_vmm(table, lanes, safe);
+            if safe {
+                retry_global_stranded(&vmm);
+            }
+            let mut pool = own.host_numa.lock().unwrap_or_else(|e| e.into_inner());
+            let allocated = pool.alloc(&vmm, device, size);
+            Self::sync_numa(own, &pool);
+            if let Some(va) = allocated {
+                return Ok((va, va));
+            }
+        }
+        self.host_alloc(size)
+    }
+
+    fn pin_free(&self, own: &Own, _device: c_int, host: u64, lanes: &[usize], can_sync: bool) {
+        let safe = can_sync && self.streams_not_capturing(lanes);
+        if !safe {
+            self.retire_pin(own, host);
+            return;
+        }
+        self.flush_retired_hosts(own);
+        let active = own.host_numa_live.load(Ordering::Acquire) > 0 || self.has_retired_pins(own);
+        if active && let Some(table) = driver::vmm_table() {
+            let vmm = self.host_vmm(table, lanes, true);
+            retry_global_stranded(&vmm);
+            let mut pool = own.host_numa.lock().unwrap_or_else(|e| e.into_inner());
+            let owned = pool.free(&vmm, host);
+            Self::sync_numa(own, &pool);
+            if owned {
+                return;
+            }
+        }
+        self.host_free(host);
+    }
+
+    fn retire_pin(&self, own: &Own, host: u64) {
+        let mut pool = own.host_numa.lock().unwrap_or_else(|e| e.into_inner());
+        if !pool.retire(host) {
+            pool.retire_host(host);
+        }
+        Self::sync_numa(own, &pool);
+    }
+
+    fn drain_pins(&self, own: &Own, lanes: &[usize]) {
+        if !self.has_retired_pins(own) {
+            return;
+        }
+        let safe = self.streams_not_capturing(lanes);
+        if safe {
+            self.flush_retired_hosts(own);
+        }
+        if let Some(table) = driver::vmm_table() {
+            let vmm = self.host_vmm(table, lanes, safe);
+            if safe {
+                retry_global_stranded(&vmm);
+            }
+            let mut pool = own.host_numa.lock().unwrap_or_else(|e| e.into_inner());
+            pool.poll_retired(&vmm);
+            Self::sync_numa(own, &pool);
+        }
+    }
+
     fn close(&self, own: &Own) {
-        if own.attic_live.load(Ordering::Relaxed) > 0 && self.set_current(own, own.device).is_ok() {
+        let current = self.set_current(own, own.device).is_ok();
+        if own.attic_live.load(Ordering::Relaxed) > 0 && current {
             let vmm = driver::CudaVmm {
                 driver: self,
                 table: driver::vmm_table(),
@@ -347,7 +566,54 @@ impl Api for Driver {
             session.release_all(&vmm);
             own.attic_live.store(0, Ordering::Relaxed);
         }
-        unsafe { (self.cu_ctx_destroy)(own.raw) };
+        if current {
+            self.flush_retired_hosts(own);
+        }
+        let table = driver::vmm_table();
+        let has_numa = own.host_numa_live.load(Ordering::Acquire) > 0
+            || own.host_numa_retired.load(Ordering::Acquire) > 0
+            || own.host_numa_apart.load(Ordering::Acquire) > 0;
+        if has_numa
+            && current
+            && let Some(table) = table
+        {
+            let vmm = self.host_vmm(table, &[], false);
+            let mut pool = own.host_numa.lock().unwrap_or_else(|e| e.into_inner());
+            pool.poll_retired(&vmm);
+            pool.destroy_events(&vmm);
+            Self::sync_numa(own, &pool);
+        }
+        let destroyed = unsafe { (self.cu_ctx_destroy)(own.raw) } == driver::CUDA_SUCCESS;
+        let left_hosts = {
+            let mut pool = own.host_numa.lock().unwrap_or_else(|e| e.into_inner());
+            let n = pool.take_retired_hosts().len();
+            Self::sync_numa(own, &pool);
+            if destroyed { 0 } else { n }
+        };
+        if left_hosts > 0 {
+            eprintln!("tessera: cuda: {left_hosts} deferred host pins retained on shutdown");
+        }
+        if own.host_numa_live.load(Ordering::Acquire) > 0
+            && let Some(table) = table
+        {
+            let vmm = self.host_vmm(table, &[], false);
+            let mut pool = own.host_numa.lock().unwrap_or_else(|e| e.into_inner());
+            match destroyed {
+                true => pool.release_all(&vmm, false),
+                false => pool.release_safe(&vmm),
+            }
+            let (stranded, pinned) = pool.take_stranded(destroyed);
+            if !stranded.is_empty() || pinned > 0 {
+                eprintln!(
+                    "tessera: cuda: {} host-numa VMM resources retained on shutdown",
+                    stranded.len() + pinned
+                );
+                if !stranded.is_empty() {
+                    retain_stranded(stranded);
+                }
+            }
+            Self::sync_numa(own, &pool);
+        }
     }
 
     fn set_current(&self, own: &Own, _: c_int) -> Result<(), Error> {

@@ -4,7 +4,7 @@ use crate::fabric::Fabric;
 use crate::ibv::{self, SendWr, Sge, Wc};
 use crate::link::{Link, Put, Span, fit};
 use crate::pin::Pinning;
-use crate::verbs::{Engine, Region};
+use crate::verbs::Engine;
 use crate::{Error, Transport};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -102,8 +102,7 @@ impl VerbsLink {
         let hidden = [SLOTS * bytes, SLOTS * HEAD, SLOTS * 8, SLOTS * HEAD];
         let all: Vec<usize> = regions.iter().copied().chain(hidden).collect();
         let pin = pinning.as_ref();
-        let made: Result<Vec<Region>, Error> = all.iter().map(|&n| Region::new(n, pin)).collect();
-        let engine = Engine::connect(rank, ranks, fabric, 0, made?, boot)?;
+        let engine = Engine::connect_regions(rank, ranks, fabric, 0, &all, pin, boot)?;
         // Every peer must describe the same regions on every lane.
         let alike = |p: &crate::fabric::Peer| {
             let lanes = p.channels.iter().flatten();

@@ -4,7 +4,7 @@ use crate::fabric::Fabric;
 use crate::pace::{Pace, Spinning, Step};
 use crate::pin::Pinning;
 use crate::pin_cpu;
-use crate::verbs::{Engine, Region};
+use crate::verbs::Engine;
 use crate::{Error, Transport};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -85,9 +85,8 @@ impl ArxLink {
             .as_ref()
             .ok_or_else(|| Error::Fit("arx needs GPU pinned memory".into()))?;
         let sizes = [2 * SEND_BYTES, 2 * ranks as usize * SLOT_BYTES, 4096, 4096];
-        let regions: Result<Vec<Region>, Error> =
-            sizes.iter().map(|&n| Region::new(n, Some(pin))).collect();
-        let engine = Engine::connect(rank, ranks, fabric, SLOT_BYTES, regions?, boot)?;
+        let engine =
+            Engine::connect_regions(rank, ranks, fabric, SLOT_BYTES, &sizes, Some(pin), boot)?;
         let dev = |i: usize| {
             engine.regions[i]
                 .device()

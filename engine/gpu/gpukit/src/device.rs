@@ -187,6 +187,11 @@ pub trait Device: Clone + Send + Sync + 'static {
         Err(Self::error("this device cannot pin host memory".into()))
     }
 
+    /// Pinned host memory via the legacy host allocator.
+    fn pin_fallback(&self, size: usize) -> Result<(u64, u64), Error> {
+        self.pin(size)
+    }
+
     fn unpin(&self, _host: u64) {}
 
     /// Whether pinned host memory serves kernels as device memory does.

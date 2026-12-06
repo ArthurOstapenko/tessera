@@ -284,6 +284,20 @@ impl<D: tessera_gpukit::device::Device> Pinning for Pin<D> {
         })
     }
 
+    fn pin_fallback(
+        &self,
+        len: usize,
+    ) -> Result<tessera_engine_comm::Pinned, tessera_engine_comm::Error> {
+        let (host, device) = self
+            .0
+            .pin_fallback(len)
+            .map_err(|e| tessera_engine_comm::Error::Link(e.to_string()))?;
+        Ok(tessera_engine_comm::Pinned {
+            host: host as *mut u8,
+            device,
+        })
+    }
+
     fn unpin(&self, pinned: tessera_engine_comm::Pinned) {
         self.0.unpin(pinned.host as u64);
     }

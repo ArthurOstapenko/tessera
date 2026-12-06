@@ -235,6 +235,44 @@ pub trait Api: Sync + Sized + 'static {
     /// Pinned host memory the device maps: (host, device).
     fn host_alloc(&self, size: usize) -> Result<(u64, u64), Error>;
     fn host_free(&self, host: u64);
+    /// Whether any retired VMM spans or apart fences need polling.
+    fn has_retired_pins(&self, _own: &Self::Own) -> bool {
+        false
+    }
+    /// Tracks a launch submitted on an apart stream.
+    fn on_apart(&self, _own: &Self::Own, _stream: Handle) -> Option<u64> {
+        None
+    }
+    /// Clears an untracked apart launch token after `Apart::wait`.
+    fn on_apart_done(&self, _own: &Self::Own, _id: u64) {}
+    /// Hands an untracked apart stream to the backend on drop.
+    fn on_apart_drop(&self, _own: &Self::Own, _id: u64, _stream: Handle) {}
+    /// Backend-specific pinned host allocation, defaulting to `host_alloc`.
+    fn pin_alloc(
+        &self,
+        _own: &Self::Own,
+        _device: c_int,
+        size: usize,
+        _lanes: &[usize],
+        _can_sync: bool,
+    ) -> Result<(u64, u64), Error> {
+        self.host_alloc(size)
+    }
+    /// Frees memory returned by `pin_alloc` without blocking.
+    fn pin_free(
+        &self,
+        _own: &Self::Own,
+        _device: c_int,
+        host: u64,
+        _lanes: &[usize],
+        _can_sync: bool,
+    ) {
+        self.host_free(host);
+    }
+    /// Marks a pinned span retired without driver calls.
+    fn retire_pin(&self, _own: &Self::Own, _host: u64) {}
+    /// Polls deferred pinned spans once streams complete.
+    fn drain_pins(&self, _own: &Self::Own, _lanes: &[usize]) {}
     /// Maps existing host memory for the device. Returns its address.
     fn register(&self, host: *mut c_void, size: usize) -> Result<u64, Error>;
     fn unregister(&self, host: *mut c_void);
@@ -456,19 +494,31 @@ impl<A: Api> Context<A> {
         f(self.0.api)
     }
 
-    /// Waits for the default stream and active lane streams.
-    pub fn synchronize(&self) -> Result<(), Error> {
-        let target = self.0.queued.load(Ordering::Acquire).min(u64::MAX - 1);
-        let extra: Vec<usize> = self
-            .0
+    fn lane_handles(&self) -> Vec<usize> {
+        self.0
             .lanes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clone();
+            .clone()
+    }
+
+    fn drain_if_retired(&self, api: &A) {
+        if A::capturing().with(Cell::get).is_null() && api.has_retired_pins(&self.0.own) {
+            api.drain_pins(&self.0.own, &self.lane_handles());
+        }
+    }
+
+    /// Waits for the default stream and active lane streams.
+    pub fn synchronize(&self) -> Result<(), Error> {
+        let target = self.0.queued.load(Ordering::Acquire).min(u64::MAX - 1);
         self.locked(|a| {
             a.synchronize()?;
-            for s in extra {
+            let extra = self.lane_handles();
+            for &s in &extra {
                 a.wait(s as Handle)?;
+            }
+            if A::capturing().with(Cell::get).is_null() && a.has_retired_pins(&self.0.own) {
+                a.drain_pins(&self.0.own, &extra);
             }
             Ok(())
         })?;
@@ -652,11 +702,12 @@ impl<A: Api> Context<A> {
         A::capturing().with(|c| c.set(std::ptr::null_mut()));
         // The capture ends either way, or the stream stays stuck.
         let ended = api.end_capture(guard.stream, &mut guard.graph);
+        self.drain_if_retired(api);
         recorded.and(ended.map_err(E::from))?;
         let exec = api.instantiate(guard.graph)?;
         // Drop template graph and capture stream after instantiation.
         drop(guard);
-        Ok(Graph { api, exec })
+        Ok(Graph::new(api, exec))
     }
 
     /// Runs a captured graph on the default stream, after copies.
@@ -689,6 +740,19 @@ impl<A: Api> Context<A> {
     pub fn pin(&self, size: usize) -> Result<(u64, u64), Error> {
         let _policy = crate::numa::prefer(self.0.numa_node);
         self.locked(|a| {
+            let can_sync = A::capturing().with(Cell::get).is_null();
+            let lanes = self.lane_handles();
+            let (host, dev) = a.pin_alloc(&self.0.own, self.0.device, size, &lanes, can_sync)?;
+            a.on_pin(&self.0.own, host, dev, size);
+            Ok((host, dev))
+        })
+    }
+
+    /// Pinned host memory via the legacy host allocator, bypassing VMM.
+    pub fn pin_fallback(&self, size: usize) -> Result<(u64, u64), Error> {
+        let _policy = crate::numa::prefer(self.0.numa_node);
+        self.locked(|a| {
+            self.drain_if_retired(a);
             let (host, dev) = a.host_alloc(size)?;
             a.on_pin(&self.0.own, host, dev, size);
             Ok((host, dev))
@@ -696,11 +760,17 @@ impl<A: Api> Context<A> {
     }
 
     pub fn unpin(&self, host: u64) {
+        let can_sync = A::capturing().with(Cell::get).is_null();
         let _hold = self.hold();
-        if self.set_current().is_ok() {
-            self.0.api.on_unpin(&self.0.own, host);
-            self.0.api.host_free(host);
+        if self.set_current().is_err() {
+            self.0.api.retire_pin(&self.0.own, host);
+            return;
         }
+        let lanes = self.lane_handles();
+        self.0.api.on_unpin(&self.0.own, host);
+        self.0
+            .api
+            .pin_free(&self.0.own, self.0.device, host, &lanes, can_sync);
     }
 
     /// Maps `size` bytes at `host` for the device.
@@ -812,10 +882,8 @@ impl<A: Api> Launch for Context<A> {
         args: &mut KernelArgs,
     ) -> Result<Box<dyn launch::Apart>, Error> {
         self.locked(|api| {
-            let stream = Stream {
-                api,
-                raw: api.stream()?,
-            };
+            self.drain_if_retired(api);
+            let stream = shared::Stream::new(api, api.stream()?);
             let mut params = args.pointers();
             api.launch(&Call {
                 kernel: kernel.raw,
@@ -825,37 +893,12 @@ impl<A: Api> Launch for Context<A> {
                 stream: stream.raw,
                 params: params.as_mut_ptr(),
             })?;
-            Ok(Box::new(Apart {
-                ctx: self.clone(),
-                stream,
-            }) as Box<dyn launch::Apart>)
+            let untracked_id = api.on_apart(&self.0.own, stream.raw);
+            Ok(
+                Box::new(shared::Apart::new(self.clone(), stream, untracked_id))
+                    as Box<dyn launch::Apart>,
+            )
         })
-    }
-}
-
-/// A stream of its own, destroyed on drop.
-struct Stream<A: Api> {
-    api: &'static A,
-    raw: Handle,
-}
-
-unsafe impl<A: Api> Send for Stream<A> {}
-
-impl<A: Api> Drop for Stream<A> {
-    fn drop(&mut self) {
-        self.api.destroy(Kind::Stream, self.raw);
-    }
-}
-
-/// A launch on its own stream, with its context.
-struct Apart<A: Api> {
-    ctx: Context<A>,
-    stream: Stream<A>,
-}
-
-impl<A: Api> launch::Apart for Apart<A> {
-    fn wait(&self) -> Result<(), Error> {
-        self.ctx.locked(|a| a.wait(self.stream.raw))
     }
 }
 
@@ -934,24 +977,8 @@ impl<A: Api> Clone for Kernel<A> {
 unsafe impl<A: Api> Send for Kernel<A> {}
 unsafe impl<A: Api> Sync for Kernel<A> {}
 
-/// Launches recorded once, replayed on the default stream.
-pub struct Graph<A: Api> {
-    api: &'static A,
-    exec: Handle,
-}
-
-unsafe impl<A: Api> Send for Graph<A> {}
-unsafe impl<A: Api> Sync for Graph<A> {}
-
-impl<A: Api> Drop for Graph<A> {
-    fn drop(&mut self) {
-        if !self.exec.is_null() {
-            self.api.destroy(Kind::Exec, self.exec);
-        }
-    }
-}
-
 mod shared;
+pub use shared::Graph;
 pub(crate) use shared::shared_api;
 
 /// Bytes a second from clock in kHz and bus bits.

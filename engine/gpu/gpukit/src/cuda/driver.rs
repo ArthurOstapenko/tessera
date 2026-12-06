@@ -19,6 +19,8 @@ pub(crate) type CUgraph = *mut c_void;
 pub(crate) type CUgraphExec = *mut c_void;
 
 pub(crate) const CUDA_SUCCESS: CUresult = 0;
+pub(crate) const CUDA_ERROR_INVALID_VALUE: CUresult = 1;
+pub(crate) const CUDA_ERROR_NOT_SUPPORTED: CUresult = 801;
 pub(crate) const CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK: c_int = 1;
 pub(crate) const CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK: c_int = 8;
 pub(crate) const CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN: c_int = 97;
@@ -29,13 +31,18 @@ pub(crate) const CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT: c_int = 16;
 pub(crate) const CU_DEVICE_ATTRIBUTE_INTEGRATED: c_int = 18;
 pub(crate) const CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE: c_int = 36;
 pub(crate) const CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH: c_int = 37;
+pub(crate) const CU_DEVICE_ATTRIBUTE_VMM_SUPPORTED: c_int = 102;
 pub(crate) const CU_DEVICE_ATTRIBUTE_MAX_PERSISTING_L2_CACHE_SIZE: c_int = 108;
 pub(crate) const CU_DEVICE_ATTRIBUTE_MAX_ACCESS_POLICY_WINDOW_SIZE: c_int = 109;
+pub(crate) const CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID: c_int = 134;
+pub(crate) const CU_DEVICE_ATTRIBUTE_HOST_NUMA_VMM: c_int = 141;
 pub(crate) const CU_LIMIT_PERSISTING_L2_CACHE_SIZE: c_int = 6;
 pub(crate) const CU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW: c_int = 1;
 pub(crate) const CU_ACCESS_PROPERTY_NORMAL: c_int = 0;
 pub(crate) const CU_ACCESS_PROPERTY_PERSISTING: c_int = 2;
 pub(crate) const CU_STREAM_NON_BLOCKING: u32 = 1;
+pub(crate) const CU_STREAM_CAPTURE_STATUS_NONE: c_int = 0;
+pub(crate) const CU_EVENT_DISABLE_TIMING: u32 = 2;
 pub(crate) const CU_MEMHOSTALLOC_DEVICEMAP: u32 = 2;
 pub(crate) const CU_MEMHOSTREGISTER_DEVICEMAP: u32 = 2;
 pub(crate) const CU_IPC_MEM_LAZY_ENABLE_PEER_ACCESS: u32 = 1;
@@ -93,6 +100,7 @@ type CuCtxSetLimit = unsafe extern "C" fn(c_int, usize) -> CUresult;
 type CuCtxResetPersistingL2Cache = unsafe extern "C" fn() -> CUresult;
 type CuStreamSetAttribute =
     unsafe extern "C" fn(CUstream, c_int, *const StreamAttrValue) -> CUresult;
+type CuStreamIsCapturing = unsafe extern "C" fn(CUstream, *mut c_int) -> CUresult;
 type CuMemcpyHtoD = unsafe extern "C" fn(CUdeviceptr, *const c_void, usize) -> CUresult;
 type CuMemcpyDtoH = unsafe extern "C" fn(*mut c_void, CUdeviceptr, usize) -> CUresult;
 type CuMemcpyHtoDAsync =
@@ -163,15 +171,18 @@ tessera_dl::library! {
         pub(crate) cu_ctx_stream_priority: entry::PriorityRange = "cuCtxGetStreamPriorityRange",
         pub(crate) cu_stream_destroy: entry::OnHandle = "cuStreamDestroy_v2",
         pub(crate) cu_stream_synchronize: entry::OnHandle = "cuStreamSynchronize",
+        pub(crate) cu_stream_query: entry::OnHandle = "cuStreamQuery",
         pub(crate) cu_stream_wait_event: entry::StreamWait = "cuStreamWaitEvent",
         pub(crate) cu_stream_begin_capture: entry::Capture = "cuStreamBeginCapture_v2",
         pub(crate) cu_stream_end_capture: entry::EndCapture = "cuStreamEndCapture",
+        pub(crate) cu_stream_is_capturing: CuStreamIsCapturing = "cuStreamIsCapturing",
         pub(crate) cu_graph_instantiate: CuGraphInstantiate = "cuGraphInstantiateWithFlags",
         pub(crate) cu_graph_launch: entry::Replay = "cuGraphLaunch",
         pub(crate) cu_graph_exec_destroy: entry::OnHandle = "cuGraphExecDestroy",
         pub(crate) cu_graph_destroy: entry::OnHandle = "cuGraphDestroy",
         pub(crate) cu_event_create: entry::Stream = "cuEventCreate",
         pub(crate) cu_event_record: entry::Replay = "cuEventRecord",
+        pub(crate) cu_event_query: entry::OnHandle = "cuEventQuery",
         pub(crate) cu_event_elapsed_time: entry::Elapsed = "cuEventElapsedTime",
         pub(crate) cu_event_destroy: entry::OnHandle = "cuEventDestroy_v2",
         pub(crate) cu_module_get_global: entry::Global = "cuModuleGetGlobal_v2",
@@ -249,6 +260,7 @@ pub(crate) static NVRTC: Rtc = Rtc {
 
 pub(crate) const CU_MEM_ALLOCATION_TYPE_PINNED: c_int = 1;
 pub(crate) const CU_MEM_LOCATION_TYPE_DEVICE: c_int = 1;
+pub(crate) const CU_MEM_LOCATION_TYPE_HOST_NUMA: c_int = 3;
 pub(crate) const CU_MEM_HANDLE_TYPE_NONE: c_int = 0;
 pub(crate) const CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR: c_int = 1;
 pub(crate) const CU_MEM_ACCESS_FLAGS_PROT_READWRITE: c_int = 3;
@@ -439,6 +451,8 @@ impl crate::attic::Vmm for CudaVmm<'_> {
         unsafe { (self.driver.cu_stream_synchronize)(std::ptr::null_mut()) };
     }
 }
+
+pub(crate) use crate::numa::host_vmm::*;
 
 /// Other processes on a CUDA device, from NVML.
 pub mod nvml {

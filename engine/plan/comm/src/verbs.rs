@@ -29,6 +29,14 @@ pub(crate) struct Region {
 
 impl Region {
     pub(crate) fn new(len: usize, pinning: Option<&Arc<dyn Pinning>>) -> Result<Self, Error> {
+        Self::new_with(len, pinning, false)
+    }
+
+    pub(crate) fn new_with(
+        len: usize,
+        pinning: Option<&Arc<dyn Pinning>>,
+        fallback: bool,
+    ) -> Result<Self, Error> {
         let Some(pinning) = pinning else {
             let layout = Layout::from_size_align(len.max(1), 4096).expect("a page");
             let base = unsafe { alloc_zeroed(layout) };
@@ -40,7 +48,10 @@ impl Region {
                 pinning: None,
             });
         };
-        let pinned = pinning.pin(len)?;
+        let pinned = match fallback {
+            true => pinning.pin_fallback(len)?,
+            false => pinning.pin(len)?,
+        };
         unsafe { std::ptr::write_bytes(pinned.host, 0, len) };
         Ok(Self {
             base: pinned.host,
@@ -126,13 +137,39 @@ fn failed(what: &str) -> Error {
     Error::Link(format!("{what}: {}", std::io::Error::last_os_error()))
 }
 
+enum OpenError {
+    RegMr(Error),
+    Other(Error),
+}
+
+impl From<OpenError> for Error {
+    fn from(err: OpenError) -> Self {
+        match err {
+            OpenError::RegMr(e) | OpenError::Other(e) => e,
+        }
+    }
+}
+
+fn close_opened(lib: &Lib, opened: Opened) {
+    for mr in opened.mrs {
+        unsafe { (lib.dereg_mr)(mr) };
+    }
+    unsafe { (lib.destroy_cq)(opened.cq) };
+    unsafe { (lib.dealloc_pd)(opened.pd) };
+    unsafe { (lib.close_device)(opened.ctx) };
+}
+
 impl Engine {
-    fn open(&self, device: &str, sgid: u32) -> Result<Opened, Error> {
+    fn open(&self, device: &str, sgid: u32) -> Result<Opened, OpenError> {
         let lib = self.lib;
-        let ctx = lib.device(device).map_err(Error::Link)?;
+        let ctx = lib
+            .device(device)
+            .map_err(|e| OpenError::Other(Error::Link(e)))?;
         let pd = unsafe { (lib.alloc_pd)(ctx) };
         if pd.is_null() {
-            return Err(failed("alloc_pd"));
+            let err = failed("alloc_pd");
+            unsafe { (lib.close_device)(ctx) };
+            return Err(OpenError::Other(err));
         }
         let access = (ibv::ACCESS_LOCAL_WRITE | ibv::ACCESS_REMOTE_WRITE) as i32;
         let mut mrs = Vec::with_capacity(self.regions.len());
@@ -140,22 +177,60 @@ impl Engine {
             let len = region.len.max(1);
             let mr = unsafe { (lib.reg_mr)(pd, region.base as *mut c_void, len, access) };
             if mr.is_null() {
-                return Err(failed("reg_mr"));
+                let err = failed("reg_mr");
+                for prev in mrs {
+                    unsafe { (lib.dereg_mr)(prev) };
+                }
+                unsafe { (lib.dealloc_pd)(pd) };
+                unsafe { (lib.close_device)(ctx) };
+                return Err(OpenError::RegMr(err));
             }
             mrs.push(mr);
         }
         let null = std::ptr::null_mut();
         let cq = unsafe { (lib.create_cq)(ctx, 4096, null, null, 0) };
         if cq.is_null() {
-            return Err(failed("create_cq"));
+            let err = failed("create_cq");
+            for mr in mrs {
+                unsafe { (lib.dereg_mr)(mr) };
+            }
+            unsafe { (lib.dealloc_pd)(pd) };
+            unsafe { (lib.close_device)(ctx) };
+            return Err(OpenError::Other(err));
         }
         let mut gid = Gid::default();
         if unsafe { (lib.query_gid)(ctx, 1, sgid as i32, &mut gid) } != 0 {
-            return Err(failed("query_gid"));
+            let err = failed("query_gid");
+            close_opened(
+                lib,
+                Opened {
+                    ctx,
+                    pd,
+                    cq,
+                    mrs,
+                    gid,
+                    mtu: 0,
+                    sgid,
+                },
+            );
+            return Err(OpenError::Other(err));
         }
         let mut port = ibv::PortAttr::default();
         if unsafe { (lib.query_port)(ctx, 1, &mut port) } != 0 {
-            return Err(failed("query_port"));
+            let err = failed("query_port");
+            close_opened(
+                lib,
+                Opened {
+                    ctx,
+                    pd,
+                    cq,
+                    mrs,
+                    gid,
+                    mtu: 0,
+                    sgid,
+                },
+            );
+            return Err(OpenError::Other(err));
         }
         Ok(Opened {
             ctx,
@@ -166,6 +241,21 @@ impl Engine {
             mtu: port.active_mtu,
             sgid,
         })
+    }
+
+    fn open_ports(&mut self, fabric: &Fabric) -> Result<(), OpenError> {
+        for port in fabric.ports() {
+            match self.open(&port.device, port.gid) {
+                Ok(opened) => self.opened.push(opened),
+                Err(err) => {
+                    for prev in self.opened.drain(..) {
+                        close_opened(self.lib, prev);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// A queue pair in its first state.
@@ -199,7 +289,10 @@ impl Engine {
             ..Default::default()
         };
         let bits = mask::STATE | mask::PKEY_INDEX | mask::PORT | mask::ACCESS_FLAGS;
-        self.modify(qp, &mut attr, bits)?;
+        if let Err(err) = self.modify(qp, &mut attr, bits) {
+            unsafe { (self.lib.destroy_qp)(qp) };
+            return Err(err);
+        }
         Ok(Link {
             qp,
             port,
@@ -516,6 +609,25 @@ impl Engine {
 }
 
 impl Engine {
+    /// Allocates `sizes`, falls back on `reg_mr` failure, wires QPs.
+    pub(crate) fn connect_regions(
+        rank: u32,
+        ranks: u32,
+        fabric: &Fabric,
+        capacity: usize,
+        sizes: &[usize],
+        pinning: Option<&Arc<dyn Pinning>>,
+        boot: &mut dyn Transport,
+    ) -> Result<Self, Error> {
+        let regions: Result<Vec<Region>, Error> = sizes
+            .iter()
+            .map(|&n| Region::new_with(n, pinning, false))
+            .collect();
+        Self::connect_with(
+            rank, ranks, fabric, capacity, regions?, sizes, pinning, boot,
+        )
+    }
+
     /// Opens `fabric`'s ports over `regions`, then wires every queue pair.
     pub(crate) fn connect(
         rank: u32,
@@ -523,6 +635,20 @@ impl Engine {
         fabric: &Fabric,
         capacity: usize,
         regions: Vec<Region>,
+        boot: &mut dyn Transport,
+    ) -> Result<Self, Error> {
+        Self::connect_with(rank, ranks, fabric, capacity, regions, &[], None, boot)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn connect_with(
+        rank: u32,
+        ranks: u32,
+        fabric: &Fabric,
+        capacity: usize,
+        regions: Vec<Region>,
+        sizes: &[usize],
+        pinning: Option<&Arc<dyn Pinning>>,
         boot: &mut dyn Transport,
     ) -> Result<Self, Error> {
         let lib = Lib::get().map_err(Error::Link)?;
@@ -546,16 +672,26 @@ impl Engine {
             relayed: 0,
             regions,
         };
-        for port in fabric.ports() {
-            let opened = engine.open(&port.device, port.gid)?;
-            engine.opened.push(opened);
+        if let Err(err) = engine.open_ports(fabric) {
+            match err {
+                OpenError::RegMr(_) if pinning.is_some() => {
+                    engine.regions.clear();
+                    let fallback: Result<Vec<Region>, Error> = sizes
+                        .iter()
+                        .map(|&n| Region::new_with(n, pinning, true))
+                        .collect();
+                    engine.regions = fallback?;
+                    engine.open_ports(fabric)?;
+                }
+                other => return Err(other.into()),
+            }
         }
         for c in 0..engine.wiring.channels.len() {
-            let mut links = Vec::new();
+            engine.links.push(Vec::new());
             for lane in 0..engine.wiring.channels[c].ports.len() {
-                links.push(engine.link(c, lane)?);
+                let link = engine.link(c, lane)?;
+                engine.links[c].push(link);
             }
-            engine.links.push(links);
         }
         let mine = engine.described();
         let all = boot.exchange(&mine.to_bytes())?;

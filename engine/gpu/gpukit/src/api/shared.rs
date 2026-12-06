@@ -144,7 +144,10 @@ macro_rules! shared_api {
             self.check(code, $host_label)?;
             let mut device = 0;
             let code = unsafe { (self.$map)(&mut device, host, 0) };
-            self.check(code, $map_label)?;
+            if let Err(e) = self.check(code, $map_label) {
+                self.host_free(host as u64);
+                return Err(e);
+            }
             Ok((host as u64, device))
         }
 
@@ -271,7 +274,7 @@ macro_rules! shared_api {
 }
 pub(crate) use shared_api;
 
-use super::{Api, Context, Graph, Kernel};
+use super::{Api, Context, Kernel};
 use crate::Error;
 use crate::backend::Backend;
 use crate::device::{Caches, Device, IpcHandle, KernelStats};
@@ -361,6 +364,10 @@ impl<A: Api> Device for Context<A> {
 
     fn pin(&self, size: usize) -> Result<(u64, u64), Error> {
         Context::pin(self, size)
+    }
+
+    fn pin_fallback(&self, size: usize) -> Result<(u64, u64), Error> {
+        Context::pin_fallback(self, size)
     }
 
     fn unpin(&self, host: u64) {
@@ -612,5 +619,96 @@ impl<A: Api> Context<A> {
         let _l2 = self.lock_l2();
         self.set_l2_persist(l2).map_err(E::from)?;
         f()
+    }
+}
+
+/// Launches recorded once, replayed on the default stream.
+pub struct Graph<A: Api> {
+    api: &'static A,
+    pub(super) exec: super::Handle,
+}
+
+impl<A: Api> Graph<A> {
+    pub(super) fn new(api: &'static A, exec: super::Handle) -> Self {
+        Self { api, exec }
+    }
+}
+
+unsafe impl<A: Api> Send for Graph<A> {}
+unsafe impl<A: Api> Sync for Graph<A> {}
+
+impl<A: Api> Drop for Graph<A> {
+    fn drop(&mut self) {
+        if !self.exec.is_null() {
+            self.api.destroy(super::Kind::Exec, self.exec);
+        }
+    }
+}
+
+/// A stream of its own, destroyed on drop.
+pub(super) struct Stream<A: Api> {
+    api: &'static A,
+    pub(super) raw: super::Handle,
+}
+
+impl<A: Api> Stream<A> {
+    pub(super) fn new(api: &'static A, raw: super::Handle) -> Self {
+        Self { api, raw }
+    }
+}
+
+unsafe impl<A: Api> Send for Stream<A> {}
+
+impl<A: Api> Drop for Stream<A> {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            self.api.destroy(super::Kind::Stream, self.raw);
+        }
+    }
+}
+
+/// A launch on its own stream, with its context.
+pub(super) struct Apart<A: Api> {
+    ctx: Context<A>,
+    stream: Stream<A>,
+    untracked_id: Option<u64>,
+    waited: std::sync::atomic::AtomicBool,
+}
+
+impl<A: Api> Apart<A> {
+    pub(super) fn new(ctx: Context<A>, stream: Stream<A>, untracked_id: Option<u64>) -> Self {
+        Self {
+            ctx,
+            stream,
+            untracked_id,
+            waited: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+}
+
+impl<A: Api> Drop for Apart<A> {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
+        if let Some(id) = self.untracked_id
+            && !self.waited.load(Ordering::Acquire)
+        {
+            let raw = std::mem::replace(&mut self.stream.raw, std::ptr::null_mut());
+            self.ctx.0.api.on_apart_drop(&self.ctx.0.own, id, raw);
+        }
+    }
+}
+
+impl<A: Api> crate::launch::Apart for Apart<A> {
+    fn wait(&self) -> Result<(), Error> {
+        use std::sync::atomic::Ordering;
+        self.ctx.locked(|a| {
+            a.wait(self.stream.raw)?;
+            self.waited.store(true, Ordering::Release);
+            if let Some(id) = self.untracked_id {
+                a.on_apart_done(&self.ctx.0.own, id);
+            }
+            self.ctx.drain_if_retired(a);
+            Ok(())
+        })
     }
 }
