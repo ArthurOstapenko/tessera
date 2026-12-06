@@ -124,7 +124,8 @@ pub struct Kernels<T> {
 #[derive(Clone)]
 pub struct Got<T> {
     pub kernel: T,
-    pub generated: bool,
+    /// Whether it waits on `griddepcontrol` first.
+    pub waits: bool,
     /// Equal for steps that share one build.
     pub id: usize,
     /// Whether the fixed text holds `TS_MARK`.
@@ -301,7 +302,7 @@ impl<T: Clone> Kernels<T> {
                 let id = self.fresh_id();
                 Got {
                     kernel,
-                    generated: false,
+                    waits: step.kernel.pdl(),
                     id,
                     marked,
                 }
@@ -322,7 +323,7 @@ impl<T: Clone> Kernels<T> {
                 };
                 Got {
                     kernel,
-                    generated: true,
+                    waits: true,
                     id,
                     marked: false,
                 }

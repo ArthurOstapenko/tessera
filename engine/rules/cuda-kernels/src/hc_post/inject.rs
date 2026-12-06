@@ -50,6 +50,7 @@ fn inject_entry(gated: bool, flags: u8, n_inj: usize) -> &'static str {
         if (self.hidden & 7) == 0 && self.hidden <= 2560 { 0b010_0011 } else { 0 },
         if (self.hidden & 7) == 0 && self.hidden <= 2560 { 4 } else { 0 },
     ),
+    pdl,
 )]
 struct HcPostNormInject {
     rows: usize,

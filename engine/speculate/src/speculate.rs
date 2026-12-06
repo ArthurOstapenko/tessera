@@ -389,7 +389,7 @@ impl Drafter {
     /// Splits one persistent sum grid into `N` alternating handles.
     pub fn share_sums<const N: usize>(grid: Box<dyn Sum>) -> [Box<dyn Sum>; N] {
         let shared = Rc::new(RefCell::new(grid));
-        std::array::from_fn(|_| Box::new(SharedSum(shared.clone())) as Box<dyn Sum>)
+        std::array::from_fn(|_| Box::new(SharedSum(shared.clone(), false)) as Box<dyn Sum>)
     }
 
     /// Splits one persistent sum grid into two alternating handles.

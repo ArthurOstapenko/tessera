@@ -871,7 +871,7 @@ TESSERA_FN void hc_up_mix_dec_body(
         const void* __restrict__ x, const u16* __restrict__ w_down,                               \
         const u16* __restrict__ w_inj, void* __restrict__ inj_out, void* __restrict__ down_out,   \
         u32 m, u32 k, u32 n_dn, u32 n_inj, float s1_dn, float s1_inj, float s2_inj, u32 flags) {  \
-        hc_down_inj_body<DB>(                                                                     \
+        TESSERA_PDL(); hc_down_inj_body<DB>(                                                      \
             x, w_down, w_inj, inj_out, down_out, m, k, n_dn, n_inj, s1_dn, s1_inj, s2_inj,        \
             flags);                                                                               \
     }
@@ -881,7 +881,7 @@ TESSERA_FN void hc_up_mix_dec_body(
         const void* __restrict__ down_p, const u16* __restrict__ w_up,                            \
         const void* __restrict__ hn_p, void* __restrict__ out_p, u32 m, u32 hidden, u32 k,        \
         u32 flags) {                                                                              \
-        __shared__ hum_smem sm;                                                                   \
+        TESSERA_PDL(); __shared__ hum_smem sm;                                                    \
         hc_up_mix_body<DB>(                                                                       \
             down_p, w_up, hn_p, out_p, m, hidden, k, (flags & 2u) != 0u, (flags & 4u) != 0u,      \
             sm);                                                                                  \
@@ -921,7 +921,7 @@ HC_UP_ROCM_DEF(cuda_hc_up_mix_bf16, true)
         const void* __restrict__ down_p, const u16* __restrict__ w_up,                            \
         const void* __restrict__ hn_p, void* __restrict__ out_p, u32 m, u32 hidden, u32 k,        \
         u32 flags) {                                                                              \
-        (void)m;                                                                                  \
+        TESSERA_PDL(); (void)m;                                                                   \
         hc_up_mix_dec_m1_body<DB>(                                                                \
             down_p, w_up, hn_p, out_p, hidden, k, (flags & 2u) != 0u, (flags & 4u) != 0u);        \
     }
@@ -931,7 +931,7 @@ HC_UP_ROCM_DEF(cuda_hc_up_mix_bf16, true)
         const void* __restrict__ down_p, const u16* __restrict__ w_up,                            \
         const void* __restrict__ hn_p, void* __restrict__ out_p, u32 m, u32 hidden, u32 k,        \
         u32 flags) {                                                                              \
-        hc_up_mix_dec_body<DB, MR>(                                                               \
+        TESSERA_PDL(); hc_up_mix_dec_body<DB, MR>(                                                \
             down_p, w_up, hn_p, out_p, m, hidden, k, (flags & 2u) != 0u, (flags & 4u) != 0u);     \
     }
 

@@ -86,7 +86,9 @@ pub(crate) struct Runner<D: Device> {
     launching: Launching,
     /// Whether the device overlaps dependent launches at all.
     overlaps: bool,
-    /// Which steps' kernels wait on the one before them.
+    /// Which planned steps' kernels wait on the previous launch.
+    planned_waits: Vec<bool>,
+    /// Which active steps wait after overrides.
     waits: Vec<bool>,
     /// Launches left before a closed gate opens. Zero when open.
     gated: Cell<usize>,
@@ -191,6 +193,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             launching: Launching::default(),
             // Asked once: asking may launch, and captures come later.
             overlaps: ctx.platform().limits.pdl,
+            planned_waits: Vec::new(),
             waits: Vec::new(),
             gated: Cell::new(0),
             grid: RefCell::new(None),
@@ -263,6 +266,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         self.gated.set(left.saturating_sub(1));
         let fired = match self.resident[step] {
             true => {
+                self.ctx.programmatic(false);
                 if self.override_launch(step).is_some_and(|o| !o.is_empty()) {
                     Err(Error::Grid(
                         "launch.toml overrides are unsupported on resident kernels".into(),
@@ -282,10 +286,15 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                     .is_some_and(|f| f.kernel(&self.entries[self.uses[step]].0).is_some());
                 let overlap =
                     self.launching.pdl && self.overlaps && self.waits[step] && !overridden;
+                struct Clear<'a, D: Device>(&'a D);
+                impl<D: Device> Drop for Clear<'_, D> {
+                    fn drop(&mut self) {
+                        self.0.programmatic(false);
+                    }
+                }
+                let _clear = Clear(self.ctx);
                 self.ctx.programmatic(overlap);
-                let res = self.fire(&self.kernels[step], shape, shared, &mut args);
-                self.ctx.programmatic(false);
-                res
+                self.fire(&self.kernels[step], shape, shared, &mut args)
             }
         };
         fired.map_err(|e| {
@@ -615,13 +624,13 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 if step.kernel.crosses()
                     && let Some(grid) = sums.as_deref_mut()
                 {
+                    grid.set_pdl(self.launching.pdl && self.overlaps);
                     if !sync.has_wait(at + 1)
                         && let Some((next_rel, args)) = fuse_ar::match_add_norm(self, &order, at)?
                         && grid.sum_add_norm(args)?
                     {
                         fused_next = Some(next_rel);
-                    }
-                    if fused_next.is_none() {
+                    } else {
                         let addr = |s: Slot| self.buffer(s).device_ptr() + s.at(0) as u64;
                         if !grid_cross(step, addr(step.reads[0]), addr(step.write), grid)? {
                             return Err(Capture::Split(i));
@@ -941,15 +950,13 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
         if !save {
             return self.restore_state(slot, slot, snap);
         }
-        let held = &self.base.held;
-        let ptr = |s| device_buf::<D>(held.get(s)).device_ptr();
+        let ptr = |s| device_buf::<D>(self.base.held.get(s)).device_ptr();
         crate::kv::save_dev_state(self.ctx, &self.base.plan, slot, snap, &mut self.snaps, ptr)
     }
 
     fn restore_state(&mut self, dst: u32, src: u32, snap: u32) -> Result<bool, Error> {
         self.check_ready()?;
-        let held = &self.base.held;
-        let ptr = |s| device_buf::<D>(held.get(s)).device_ptr();
+        let ptr = |s| device_buf::<D>(self.base.held.get(s)).device_ptr();
         crate::kv::restore_dev_state(self.ctx, &self.base.plan, dst, src, snap, &self.snaps, ptr)
     }
 

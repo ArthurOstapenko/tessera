@@ -218,7 +218,7 @@ impl Context {
 }
 
 thread_local! {
-    /// Whether this thread's next launches may overlap the last.
+    /// Whether this thread's next launch may overlap the last.
     static PROGRAMMATIC: Cell<bool> = const { Cell::new(false) };
 }
 

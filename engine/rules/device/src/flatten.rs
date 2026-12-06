@@ -5,6 +5,18 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fmt::{self, Write};
 
+/// Programmatic dependent launch wait and release macros for Hopper+.
+const PDL_MACROS: &str = "\
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#define TESSERA_PDL_WAIT() asm volatile(\"griddepcontrol.wait;\" ::: \"memory\")
+#define TESSERA_PDL_GO() asm volatile(\"griddepcontrol.launch_dependents;\" ::: \"memory\")
+#else
+#define TESSERA_PDL_WAIT() ((void)0)
+#define TESSERA_PDL_GO() ((void)0)
+#endif
+#define TESSERA_PDL() do { TESSERA_PDL_WAIT(); TESSERA_PDL_GO(); } while (0)
+";
+
 /// The engine's choices for one compile.
 #[derive(Clone, Copy, Debug)]
 pub struct Options {
@@ -195,9 +207,14 @@ pub fn flatten(
     for cap in headers.iter().filter_map(|h| h.cap) {
         define(cap);
     }
+    let needs_pdl =
+        backend != Backend::Metal && files.done.iter().any(|(_, t, _)| t.contains("TESSERA_PDL"));
     for (name, body) in &texts {
         line(&mut out, 1, name);
         out.push_str(body);
+    }
+    if needs_pdl {
+        out.push_str(PDL_MACROS);
     }
     for (file, text, found) in &files.done {
         line(&mut out, 1, file);

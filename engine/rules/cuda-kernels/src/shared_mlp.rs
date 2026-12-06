@@ -52,8 +52,11 @@ fn smlp_evict(knobs: &Knobs, target: Target<'_>) -> bool {
     DownTune::at(knobs, target).evict().unwrap_or(default) != 0
 }
 
-fn smlp_source(tune: base::Tune, entry: &'static str, evict: bool) -> Source {
-    let src = PORT.source(tune, entry);
+fn smlp_source(tune: base::Tune, entry: &'static str, evict: bool, early: bool) -> Source {
+    let mut src = PORT.source(tune, entry);
+    if early {
+        src = with_cuda_define(src, "SMLP_EARLY", 1);
+    }
     match evict {
         true => with_cuda_define(src, "SMLP_EVICT", 1),
         false => src,
@@ -205,6 +208,7 @@ fn smlp_load(n: usize, k: usize, kind: WeightKind, dual: bool, reads: Vec<f64>) 
     shape = Shape::grid((self.n.div_ceil(WARPS), 1), THREADS),
     load = swiglu_load,
     load_key = load_key((self.n, self.k, self.kind, self.tune)),
+    pdl,
 )]
 struct SharedSwigluCuda {
     n: usize,
@@ -263,14 +267,10 @@ pub(crate) fn situ_work(m: usize, n: usize, k: usize) -> f64 {
     launches = situ_launches,
     accepts = situ_accepts,
     emits = form_bf16(form) == Some((self.io_flags & 2) != 0),
-    source = smlp_source(
-        self.tune,
-        situ_entry(self.kind, self.m, self.k, (self.io_flags & 1) != 0),
-        self.evict,
-    ),
+    source = situ_source(self),
     load = situ_load,
     load_key = load_key((
-        (self.m, self.n, self.k, self.kind, self.evict),
+        (self.m, self.n, self.k, self.kind, self.evict, self.early),
         (
             self.io_flags,
             self.g_inv.to_bits(),
@@ -280,6 +280,7 @@ pub(crate) fn situ_work(m: usize, n: usize, k: usize) -> f64 {
             self.tune,
         ),
     )),
+    pdl,
 )]
 struct SharedSituCuda {
     m: usize,
@@ -292,9 +293,20 @@ struct SharedSituCuda {
     g_half: f32,
     u_inv: f32,
     u_cap: f32,
+    early: bool,
     form: &'static dyn Stored,
     tune: base::Tune,
     evict: bool,
+}
+
+fn situ_source(k: &SharedSituCuda) -> Source {
+    let early = k.early && k.kind == WeightKind::Mxfp8 && k.k.is_multiple_of(512);
+    smlp_source(
+        k.tune,
+        situ_entry(k.kind, k.m, k.k, (k.io_flags & 1) != 0),
+        k.evict,
+        early,
+    )
 }
 
 fn situ_accepts(k: &SharedSituCuda, input: usize, form: &dyn Stored) -> bool {
@@ -422,6 +434,7 @@ fn situ_launches(k: &SharedSituCuda, step: &Step) -> Vec<Launch> {
     shape = Shape::grid((self.n.div_ceil(WARPS), 1), THREADS),
     load = down_load,
     load_key = load_key((self.n, self.k, self.kind, self.has_residual, self.down_min_groups)),
+    pdl,
 )]
 struct SharedDownScaledCuda {
     n: usize,
@@ -478,7 +491,7 @@ fn down_launches(k: &SharedDownScaledCuda, step: &Step) -> Vec<Launch> {
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = "shared_down_add_cuda_mxfp8",
-    source = smlp_source(self.tune, down_add_entry(self.k, self.io_flags), self.evict),
+    source = down_add_source(self),
     shape = Shape::grid((self.n.div_ceil(WIDE_WARPS), 1), WIDE_THREADS),
     launches = down_add_launches,
     sizes = [1, self.n, self.k],
@@ -489,16 +502,34 @@ fn down_launches(k: &SharedDownScaledCuda, step: &Step) -> Vec<Launch> {
     accepts = down_add_accepts,
     emits = form_bf16(form) == Some((self.io_flags & 2) != 0),
     load = down_add_load,
-    load_key = load_key((self.n, self.k, self.io_flags, self.tune, self.evict)),
+    load_key = load_key((
+        self.n,
+        self.k,
+        self.io_flags,
+        self.tune,
+        self.evict,
+        self.early,
+    )),
+    pdl,
 )]
 struct SharedDownAddCuda {
     n: usize,
     k: usize,
     /// Bits: 0=x, 1=y, 2=res, 3=mid bf16.
     io_flags: u32,
+    early: bool,
     form: &'static dyn Stored,
     tune: base::Tune,
     evict: bool,
+}
+
+fn down_add_source(k: &SharedDownAddCuda) -> Source {
+    smlp_source(
+        k.tune,
+        down_add_entry(k.k, k.io_flags),
+        k.evict,
+        k.early && k.k.is_multiple_of(512),
+    )
 }
 
 fn down_add_accepts(k: &SharedDownAddCuda, input: usize, form: &dyn Stored) -> bool {
@@ -638,6 +669,7 @@ fn propose_situ(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Dra
         g_half: probe.g_half,
         u_inv: probe.u_inv,
         u_cap: probe.u_cap,
+        early: tree.weighed(probe.w_gate) && tree.weighed(probe.w_up),
         form: probe.form,
         tune: port.tune(&tree.knobs, &tgt),
         evict: probe.kind == WeightKind::Mxfp8
@@ -831,6 +863,7 @@ fn propose_down_scaled(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 n: s.n,
                 k: s.k,
                 io_flags: s.io_flags,
+                early: tree.weighed(s.w),
                 form: s.form,
                 tune,
                 evict: s.k.is_multiple_of(512) && evict,

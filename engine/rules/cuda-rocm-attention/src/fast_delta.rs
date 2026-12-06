@@ -119,6 +119,7 @@ fn matches_io(bf16: bool, form: &dyn Stored) -> bool {
     commit = delta_commit,
     load = delta_load,
     load_key = rec_load_key(self.site.seqs, &self.site, self.keeping, self.bf16_mask, self.cfg),
+    pdl,
 )]
 struct FastDeltaRows {
     site: sites::Delta,
@@ -276,6 +277,7 @@ fn delta_launches(k: &FastDeltaRows, step: &Step) -> Vec<Launch> {
     launches = prep_launches,
     load = prep_load,
     load_key = rec_load_key(0, &self.site, self.keeping, self.bf16_mask, self.wy_min_blocks),
+    pdl,
 )]
 struct FastDeltaPrep {
     site: sites::Delta,
@@ -338,6 +340,7 @@ fn prep_launches(k: &FastDeltaPrep, step: &Step) -> Vec<Launch> {
     launches = rec_launches,
     load = rec_load,
     load_key = rec_load_key(self.site.seqs, &self.site, self.keeping, self.bf16_mask, self.bound),
+    pdl,
 )]
 struct FastDeltaRec {
     site: sites::Delta,

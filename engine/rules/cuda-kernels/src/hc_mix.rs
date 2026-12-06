@@ -54,6 +54,7 @@ kernel_file! {
     launches = hc_di_launches,
     load = hc_di_load,
     load_key = load_key((self.rows, self.k, self.n_dn, self.n_inj, self.flags, self.tune)),
+    pdl,
 )]
 struct HcDownInject {
     rows: usize,

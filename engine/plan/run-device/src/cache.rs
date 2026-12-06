@@ -95,6 +95,7 @@ pub(crate) struct Prepared<K> {
     pub(crate) planned: Vec<K>,
     pub(crate) entries: Vec<(String, usize)>,
     pub(crate) uses: Vec<usize>,
+    pub(crate) planned_waits: Vec<bool>,
     pub(crate) waits: Vec<bool>,
     pub(crate) resident: Vec<bool>,
     pub(crate) planned_marked: Vec<bool>,

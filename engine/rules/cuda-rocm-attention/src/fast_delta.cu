@@ -309,6 +309,7 @@ TESSERA_FN void delta_tile_32x32(
 extern "C" __global__ __launch_bounds__(FAST_DELTA_DEC_THREADS, FAST_DELTA_DEC_BLK) void tessera_fast_delta_rows(
     DELTA_COMMON_IO, const float* state, void* out, float* keep, float scale,
     u32 seqs, u32 rows, u32 heads, u32 kv_heads, u32 key_width, u32 width, u32 decay_stride, u32 decay_step, u32 bf16_mask) {
+    TESSERA_PDL();
     constexpr u32 WARPS = u32(FAST_DELTA_DEC_WARPS), VEC = u32(FAST_DELTA_DEC_VEC);
     constexpr u32 THREADS = WARPS * 32u, NBUF = (WARPS > 1u) ? 2u : 1u;
     u32 sh = blockIdx.x;
@@ -427,6 +428,7 @@ extern "C" __global__ __launch_bounds__(FAST_DELTA_WY_THREADS, FAST_DELTA_WY_BLK
     DELTA_COMMON_IO, float* scratch,
     u32 rows, u32 heads, u32 kv_heads, u32 key_width, u32 width,
     u32 decay_stride, u32 decay_step, u32 bf16_mask) {
+    TESSERA_PDL();
     u32 c = blockIdx.x, h = blockIdx.y, r0 = c * 32u;
     if (r0 >= rows || h >= heads) return;
     u32 c_len = (rows - r0 < 32u) ? (rows - r0) : 32u;
@@ -658,6 +660,7 @@ extern "C" __global__ __launch_bounds__(FAST_DELTA_WY_THREADS, FAST_DELTA_REC_BL
     DELTA_COMMON_IO, const float* state, const float* scratch, void* out, float* keep, float scale,
     u32 seqs, u32 rows, u32 heads, u32 kv_heads, u32 key_width, u32 width,
     u32 decay_stride, u32 decay_step, u32 bf16_mask) {
+    TESSERA_PDL();
     u32 sh = blockIdx.x, v_tile = blockIdx.y, v_off = v_tile * 32u;
     if (sh >= seqs * heads || v_off >= width) return;
     u32 s = sh / heads, h = sh % heads, kh = h / (heads / kv_heads);

@@ -115,10 +115,11 @@ pub(crate) fn check_bounds(m: usize, n: usize, k: usize) -> Option<()> {
     ),
     load = dec_load,
     load_key = load_key((
-        (self.kind, self.dims, self.mode, self.bf16, self.gb10),
+        (self.kind, self.dims, self.mode, self.bf16, self.gb10, self.early),
         (self.mid_bf16, self.form.name(), self.wide_warps, self.evict, self.min_blocks),
     )),
     unproven,
+    pdl,
 )]
 struct CudaMxfp8Decode {
     kind: DecKind,
@@ -131,22 +132,24 @@ struct CudaMxfp8Decode {
     evict: Option<u32>,
     min_blocks: Option<u32>,
     gb10: bool,
+    early: bool,
 }
 
 fn dec_source(k: &CudaMxfp8Decode) -> Source {
-    let mut defs = Vec::new();
-    for (on, name) in [
+    let flags = [
         (k.mode == 0, "MXD_PLAIN"),
         (k.dims[2].is_multiple_of(512), "MXD_NO_T256"),
         (k.mid_bf16, "MXD_MID_BF16"),
-    ] {
-        defs.extend(on.then_some((name, 1)));
-    }
+        (k.early, "MXD_EARLY"),
+    ];
+    let mut defs: Vec<_> = flags
+        .into_iter()
+        .filter(|f| f.0)
+        .map(|f| (f.1, 1))
+        .collect();
     defs.extend(k.evict.map(|v| ("MXD_EVICT", v as usize)));
-    defs.extend(
-        (k.kind == DecKind::Wide && k.wide_warps != WIDE_WARPS)
-            .then_some(("MXD_WIDE_WARPS", k.wide_warps)),
-    );
+    let wide = k.kind == DecKind::Wide && k.wide_warps != WIDE_WARPS;
+    defs.extend(wide.then_some(("MXD_WIDE_WARPS", k.wide_warps)));
     if let Some(blk) = k.min_blocks {
         let name = match (k.kind, k.dims[0]) {
             (DecKind::Wide, 1) => "MXD_WIDE_M1_BLK",
@@ -156,15 +159,17 @@ fn dec_source(k: &CudaMxfp8Decode) -> Source {
         };
         defs.push((name, blk as usize));
     }
-    let io = io_defs(defs, k.bf16[0], k.bf16[1], k.bf16[2]);
-    mxfp8_decode_source_with(k.kind.entry(k.dims[0]), io)
+    mxfp8_decode_source_with(
+        k.kind.entry(k.dims[0]),
+        io_defs(defs, k.bf16[0], k.bf16[1], k.bf16[2]),
+    )
 }
 
 fn dec_accepts(k: &CudaMxfp8Decode, input: usize, form: &dyn Stored) -> bool {
-    if input >= 2 {
-        return epi_accepts(k.mode, input, 2, k.bf16[2], form);
+    match input >= 2 {
+        true => epi_accepts(k.mode, input, 2, k.bf16[2], form),
+        false => weight_x_accepts(input, k.bf16[0], k.form, form),
     }
-    weight_x_accepts(input, k.bf16[0], k.form, form)
 }
 
 fn dec_launches(k: &CudaMxfp8Decode, step: &Step) -> Vec<Launch> {
@@ -318,9 +323,7 @@ fn draft_mm(
     let mid_bf16 =
         epi.mode != 0 && epi_mid_bf16(tree, at, [Some(base.x_t), Some(base.w_t), epi.other])?;
     let wide_warps = [WIDE_WARPS, tune.wide_warps()][usize::from(kind == DecKind::Wide)];
-    if kind.groups(base.n, wide_warps) > i32::MAX as usize {
-        return None;
-    }
+    (kind.groups(base.n, wide_warps) <= i32::MAX as usize).then_some(())?;
     let min_blocks = match (kind, base.m) {
         (DecKind::Wide, 1) => clamp_blk(tune.wide_m1_min_blocks(), 48, wide_warps),
         (DecKind::Wide, _) => clamp_blk(tune.wide_mn_min_blocks(), 28, wide_warps),
@@ -338,6 +341,7 @@ fn draft_mm(
         evict: tune.evict().map(|v| v as u32),
         min_blocks,
         gb10: tree.chip.starts_with("sm_121"),
+        early: tree.weighed(base.w_t),
     };
     let reads = [base.x_t, base.w_t].into_iter().chain(epi.other);
     Some(vec![Draft::new(kernel, reads, base.m * base.n)])
@@ -346,23 +350,18 @@ fn draft_mm(
 fn propose_wide(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (site, epi) = match_cuda_site(tree, at, pick_mm_site)?;
     let (s, tune) = (&site.0, dec_tune(tree, site.0.m));
-    if (s.m == 1 && epi.mode != 0)
-        || (s.m > 1 && s.n <= tune.narrow_max_n() && s.k >= tune.narrow_min_k())
-    {
-        return None;
-    }
-    draft_mm(tree, at, site, epi, DecKind::Wide, tune)
+    let narrow = s.m > 1 && s.n <= tune.narrow_max_n() && s.k >= tune.narrow_min_k();
+    (!(s.m == 1 && epi.mode != 0) && !narrow)
+        .then(|| draft_mm(tree, at, site, epi, DecKind::Wide, tune))?
 }
 
 fn propose_narrow(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (site, epi) = match_cuda_site(tree, at, pick_mm_site)?;
     let (s, tune) = (&site.0, dec_tune(tree, site.0.m));
-    if s.m < 2 || s.n > tune.narrow_max_n() || s.k < tune.narrow_min_k() {
-        return None;
-    }
+    let narrow = s.m >= 2 && s.n <= tune.narrow_max_n() && s.k >= tune.narrow_min_k();
     let kind =
         [DecKind::Nar4, DecKind::Nar8][usize::from(s.n <= NARROW8_MAX_N && s.k >= NARROW8_MIN_K)];
-    draft_mm(tree, at, site, epi, kind, tune)
+    narrow.then(|| draft_mm(tree, at, site, epi, kind, tune))?
 }
 
 cuda_rule!("cuda_mxfp8_decode", propose_wide);

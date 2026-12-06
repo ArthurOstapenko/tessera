@@ -288,9 +288,10 @@ fn blk_def(kind: GemvKind) -> &'static str {
     load_key = tessera_lower::load_key((
         self.n, self.k, self.mode, self.a.to_bits(), self.b.to_bits(),
         self.warps, self.custom_warps, self.min_blocks, self.kind, self.form.name(),
-        (self.x_bf16, self.y_bf16, self.rocm, self.prefetch, self.load_hint, self.unroll, self.rms_eps.map(f32::to_bits), self.max_groups),
+        (self.x_bf16, self.y_bf16, self.rocm, self.early, self.prefetch, self.load_hint, self.unroll, self.rms_eps.map(f32::to_bits), self.max_groups),
     )),
     unproven,
+    pdl,
 )]
 struct FastGemv {
     n: usize,
@@ -310,6 +311,7 @@ struct FastGemv {
     x_bf16: bool,
     y_bf16: bool,
     rocm: bool,
+    early: bool,
     form: &'static dyn Stored,
 }
 
@@ -371,6 +373,7 @@ fn gemv_source(k: &FastGemv) -> Source {
         ("X_BF16", k.x_bf16.then_some(1)),
         ("Y_BF16", k.y_bf16.then_some(1)),
         ("RMS_EPS_BITS", k.rms_eps.map(f32::to_bits)),
+        ("GEMV_EARLY", k.early.then_some(1)),
     ] {
         if let Some(v) = val {
             defs.push((name, v as usize));
@@ -647,6 +650,7 @@ fn check_gemv(
         x_bf16,
         y_bf16,
         rocm,
+        early: tree.weighed(w),
         form: tree.node(w).form,
     };
     let reads = [x, w].into_iter().chain(other);

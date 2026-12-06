@@ -74,6 +74,7 @@ fn post_items(rows: usize, hidden: usize) -> usize {
     launches = hc_post_launches,
     load = hc_post_load,
     load_key = load_key((self.rows, self.hc, self.hidden, self.flags, self.gated, self.tune, self.rocm, self.rocm_waves)),
+    pdl,
 )]
 struct HcPost {
     rows: usize,
@@ -416,6 +417,7 @@ fn check_post_rocm(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     load = hc_pn_load,
     load_key = load_key((self.rows, self.hc, self.hidden, self.flags, self.gated, self.tune, self.rocm, self.rocm_waves)),
     row_slice = (rows, 1, 1, 0b11_0111, 0, 0), stream_io = (if (self.hidden & 7) == 0 && self.hidden <= 2560 { 0b01_0011 } else { 0 }, if (self.hidden & 7) == 0 && self.hidden <= 2560 { 2 } else { 0 }),
+    pdl,
 )]
 struct HcPostNorm {
     rows: usize,

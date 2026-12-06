@@ -171,7 +171,7 @@ extern "C" __global__ __launch_bounds__(MN_WARPS * 32u, MN_BLK) void tessera_mxf
     , float ep_a, float ep_b
 #endif
 ) {
-    __shared__ __align__(16) u32 sm_buf[MN_WARPS][268];
+    TESSERA_PDL(); __shared__ __align__(16) u32 sm_buf[MN_WARPS][268];
     __shared__ float part[MN_WARPS];
     u32 row = blockIdx.x, warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u, chunks = k >> 10u;
     if (row >= n) return;
@@ -222,11 +222,11 @@ extern "C" __global__ __launch_bounds__(MN_WARPS * 32u, MN_BLK) void tessera_mxf
 }
 extern "C" __global__ __launch_bounds__(MM_WARPS * 32u, MM_BLK) void tessera_mxfp8_multi2(
     const mma::x_t* x, const u8* w0, const u8* w1, mma::y_t* y0, mma::y_t* y1, u32 n0, u32 n1, u32 k) {
-    u32 row0 = blockIdx.x * MM_WARPS, warp = threadIdx.x >> 5u; bool a = row0 < n0;
+    TESSERA_PDL(); u32 row0 = blockIdx.x * MM_WARPS, warp = threadIdx.x >> 5u; bool a = row0 < n0;
     mn::multi_run<MM_WARPS>(x, a ? w0 : w1, a ? y0 : y1, (a ? row0 : row0 - n0) + warp, a ? n0 : n1, k);
 }
 extern "C" __global__ __launch_bounds__(MM_WARPS * 32u, MM_BLK) void tessera_mxfp8_multi3(
     const mma::x_t* x, const u8* w0, const u8* w1, const u8* w2, mma::y_t* y0, mma::y_t* y1, mma::y_t* y2, u32 n0, u32 n1, u32 n2, u32 k) {
-    u32 row0 = blockIdx.x * MM_WARPS, warp = threadIdx.x >> 5u; bool a = row0 < n0, b = !a && row0 < n0 + n1;
+    TESSERA_PDL(); u32 row0 = blockIdx.x * MM_WARPS, warp = threadIdx.x >> 5u; bool a = row0 < n0, b = !a && row0 < n0 + n1;
     mn::multi_run<MM_WARPS>(x, a ? w0 : (b ? w1 : w2), a ? y0 : (b ? y1 : y2), (a ? row0 : (b ? row0 - n0 : row0 - n0 - n1)) + warp, a ? n0 : (b ? n1 : n2), k);
 }

@@ -19,6 +19,9 @@ constexpr u32 SMLP_WARPS = 2u;
 constexpr u32 SMLP_THREADS = SMLP_WARPS * 32u;
 constexpr u32 SMLP_WIDE_WARPS = 4u;
 constexpr u32 SMLP_WIDE_THREADS = SMLP_WIDE_WARPS * 32u;
+#ifndef SMLP_EARLY
+#define SMLP_EARLY 0
+#endif
 
 TESSERA_FN float smlp_warp_sum(float v) {
 #pragma unroll
@@ -471,7 +474,10 @@ TESSERA_FN void smlp_situ_mxfp8_run(
         }
     };
 
-    prefetch(0u);
+    // Constant weights may load before the wait.
+    if (SMLP_EARLY) prefetch(0u);
+    TESSERA_PDL();
+    if (!SMLP_EARLY) prefetch(0u);
     for (u32 ch = 0u; ch < chunks; ch++) {
         *reinterpret_cast<uint4*>(sm_g[warp] + (lane << 2u)) = cg0;
         *reinterpret_cast<uint4*>(sm_u[warp] + (lane << 2u)) = cu0;
@@ -523,6 +529,7 @@ TESSERA_FN void smlp_situ_group_run(
     const u8* __restrict__ wu,
     void* __restrict__ out,
     SituCfg c) {
+    TESSERA_PDL();
     constexpr u64 GRP_BYTES = INT4 ? 18ull : 33ull;
     u32 warp = threadIdx.x >> 5u;
     u32 lane = threadIdx.x & 31u;
@@ -550,6 +557,7 @@ TESSERA_FN void smlp_situ_bf16_run(
     const u16* __restrict__ wu,
     void* __restrict__ out,
     SituCfg c) {
+    TESSERA_PDL();
     u32 warp = threadIdx.x >> 5u;
     u32 lane = threadIdx.x & 31u;
     u32 row = blockIdx.x * SMLP_WIDE_WARPS + warp;
@@ -633,34 +641,40 @@ TESSERA_FN void smlp_down_add_finish(
 
 extern "C" __global__ __launch_bounds__(SMLP_THREADS, SMLP_MIN_GROUPS) void smlp_swiglu_bf16(
     const float* x, const u16* w_gate, const u16* w_up, float* out, u32 n, u32 k) {
+    TESSERA_PDL();
     smlp_bf16_gemv<true>(x, w_gate, w_up, nullptr, nullptr, out, n, k, 0u);
 }
 
 extern "C" __global__ __launch_bounds__(SMLP_THREADS, SMLP_MIN_GROUPS) void smlp_swiglu_mxfp8(
     const float* x, const u8* w_gate, const u8* w_up, float* out, u32 n, u32 k) {
+    TESSERA_PDL();
     smlp_group_gemv<false, true>(x, w_gate, w_up, nullptr, nullptr, out, n, k, 0u);
 }
 
 extern "C" __global__ __launch_bounds__(SMLP_THREADS, SMLP_MIN_GROUPS) void smlp_swiglu_int4(
     const float* x, const u8* w_gate, const u8* w_up, float* out, u32 n, u32 k) {
+    TESSERA_PDL();
     smlp_group_gemv<true, true>(x, w_gate, w_up, nullptr, nullptr, out, n, k, 0u);
 }
 
 extern "C" __global__ __launch_bounds__(SMLP_THREADS, SMLP_DOWN_MIN_GROUPS) void smlp_down_bf16(
     const float* x, const u16* w, const float* scale, const float* residual,
     float* out, u32 n, u32 k, u32 has_res) {
+    TESSERA_PDL();
     smlp_bf16_gemv<false>(x, w, nullptr, scale, residual, out, n, k, has_res);
 }
 
 extern "C" __global__ __launch_bounds__(SMLP_THREADS, SMLP_DOWN_MIN_GROUPS) void smlp_down_mxfp8(
     const float* x, const u8* w, const float* scale, const float* residual,
     float* out, u32 n, u32 k, u32 has_res) {
+    TESSERA_PDL();
     smlp_group_gemv<false, false>(x, w, nullptr, scale, residual, out, n, k, has_res);
 }
 
 extern "C" __global__ __launch_bounds__(SMLP_THREADS, SMLP_DOWN_MIN_GROUPS) void smlp_down_int4(
     const float* x, const u8* w, const float* scale, const float* residual,
     float* out, u32 n, u32 k, u32 has_res) {
+    TESSERA_PDL();
     smlp_group_gemv<true, false>(x, w, nullptr, scale, residual, out, n, k, has_res);
 }
 
@@ -755,7 +769,10 @@ TESSERA_FN void smlp_down_add_mxfp8_run(
         cur0 = smlp_ld_w4(p + (lane << 4u), pol);
         if (lane == 0u) cur1 = smlp_ld_w4(p + 512u, pol);
     };
-    prefetch(0u);
+    // Constant weights may load before the wait.
+    if (SMLP_EARLY) prefetch(0u);
+    TESSERA_PDL();
+    if (!SMLP_EARLY) prefetch(0u);
     for (u32 ch = 0u; ch < chunks; ch++) {
         *reinterpret_cast<uint4*>(sm[warp] + (lane << 2u)) = cur0;
         if (lane == 0u) *reinterpret_cast<uint4*>(sm[warp] + 128u) = cur1;
@@ -797,6 +814,7 @@ extern "C" __global__ __launch_bounds__(SMLP_WIDE_THREADS, SMLP_DOWN_ADD_BLK) vo
     u32 n,
     u32 k,
     u32 io_flags) {
+    TESSERA_PDL();
     u32 warp = threadIdx.x >> 5u;
     u32 lane = threadIdx.x & 31u;
     u32 row = blockIdx.x * SMLP_WIDE_WARPS + warp;

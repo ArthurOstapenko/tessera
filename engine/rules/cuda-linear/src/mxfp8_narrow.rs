@@ -62,6 +62,7 @@ fn load_hint_for(hint: Option<usize>, chip: &str) -> usize {
     shape = kernel_shape(self),
     load = kernel_load,
     load_key = load_key(((self.count, self.ns, self.k), (self.x_bf16, self.y_bf16, self.epi.0, self.epi.1, self.cfg))),
+    pdl,
 )]
 struct Mxfp8Gemv {
     count: u8,

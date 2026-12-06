@@ -331,12 +331,14 @@ TESSERA_FN void attn_res_run(const float* joined, const float* partial, const fl
 extern "C" __global__ AR_BOUNDS_N1 void attn_res_n1(
     const float* joined, const float* partial, const float* query, float* out, u32 rows, u32 prev,
     u32 width, float eps, float scale, u32 flags) {
+    TESSERA_PDL();
     attn_res_run<1u>(joined, partial, query, out, rows, prev, width, eps, scale, flags);
 }
 
 extern "C" __global__ AR_BOUNDS_N3 void attn_res_n3(
     const float* joined, const float* partial, const float* query, float* out, u32 rows, u32 prev,
     u32 width, float eps, float scale, u32 flags) {
+    TESSERA_PDL();
     attn_res_run<3u>(joined, partial, query, out, rows, prev, width, eps, scale, flags);
 }
 

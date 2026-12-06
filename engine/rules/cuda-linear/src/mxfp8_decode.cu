@@ -6,6 +6,9 @@
 #ifndef MXD_EVICT
 #define MXD_EVICT 1
 #endif
+#ifndef MXD_EARLY
+#define MXD_EARLY 0
+#endif
 #ifndef MXD_WIDE_WARPS
 #define MXD_WIDE_WARPS 4
 #endif
@@ -148,7 +151,8 @@ TESSERA_FN void mxd_row_accum(float acc[M], u32* sm_u32, const mma::x_t* __restr
             const u8* p = w0_a + u64(ch) * 528ull; cur0 = stream.load4(p + (lane << 4));
             if (lane < tail_lanes) cur1 = stream.load4(p + 512u + (lane << 4));
         };
-        if (start_ch < chunks) prefetch(start_ch);
+        if (MXD_EARLY && start_ch < chunks) prefetch(start_ch);
+        TESSERA_PDL(); if (!MXD_EARLY && start_ch < chunks) prefetch(start_ch);
         for (u32 ch = start_ch; ch < chunks; ch += STRIDE) {
             *reinterpret_cast<uint4*>(sm_u32 + (lane << 2)) = cur0;
             if (lane < tail_lanes) *reinterpret_cast<uint4*>(sm_u32 + 128u + (lane << 2)) = cur1;
@@ -156,6 +160,7 @@ TESSERA_FN void mxd_row_accum(float acc[M], u32* sm_u32, const mma::x_t* __restr
             mxd_accum8<M, 2u, UNR>(acc, sm_m_u32, sm_m_u8, x, u64(ch) << 9, k, lane); __syncwarp();
         }
     } else {
+        TESSERA_PDL();
         for (u32 ch = start_ch; ch < chunks; ch += STRIDE) {
             const u8* p = w0_a + u64(ch) * 528ull; *reinterpret_cast<uint4*>(sm_u32 + (lane << 2)) = stream.load4(p + (lane << 4));
             if (lane < tail_lanes) *reinterpret_cast<uint4*>(sm_u32 + 128u + (lane << 2)) = stream.load4(p + 512u + (lane << 4));

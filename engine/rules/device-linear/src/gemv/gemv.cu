@@ -38,6 +38,9 @@
 #ifndef GEMV_F32_BLK
 #define GEMV_F32_BLK 2
 #endif
+#ifndef GEMV_EARLY
+#define GEMV_EARLY 0
+#endif
 
 #if defined(TESSERA_CUDA)
 
@@ -97,7 +100,7 @@ static __device__ __forceinline__ float fg_dot8_bf16(const mma::x_t* x, const u1
 extern "C" __global__ __launch_bounds__(GEMV_BF16_WARPS * 32, GEMV_BF16_BLK) void tessera_gemv_bf16(
     const mma::x_t* x, const u16* w, const float* other, mma::y_t* out, u32 n, u32 k,
     u32 mode, float a, float b) {
-    u32 row = blockIdx.x * GEMV_BF16_WARPS + (threadIdx.x >> 5);
+    TESSERA_PDL(); u32 row = blockIdx.x * GEMV_BF16_WARPS + (threadIdx.x >> 5);
     if (row >= n) return;
     u32 lane = threadIdx.x & 31u;
     float s = fg_dot8_bf16(x, w + u64(row) * k, k, lane);
@@ -108,7 +111,7 @@ extern "C" __global__ __launch_bounds__(GEMV_BF16_WARPS * 32, GEMV_BF16_BLK) voi
 extern "C" __global__ __launch_bounds__(GEMV_F32_WARPS * 32, GEMV_F32_BLK) void tessera_gemv_f32_narrow(
     const mma::x_t* x, const float* w, const float* other, mma::y_t* out, u32 n, u32 k,
     u32 mode, float a, float b) {
-    __shared__ float part[GEMV_F32_WARPS];
+    TESSERA_PDL(); __shared__ float part[GEMV_F32_WARPS];
 #ifdef RMS_EPS_BITS
     __shared__ float part_ss[GEMV_F32_WARPS];
 #endif
@@ -157,7 +160,7 @@ extern "C" __global__ __launch_bounds__(GEMV_F32_WARPS * 32, GEMV_F32_BLK) void 
 extern "C" __global__ __launch_bounds__(GEMV_BF16_WARPS * 32, GEMV_BF16_BLK) void tessera_gemv_bf16_narrow(
     const mma::x_t* x, const u16* w, const float* other, mma::y_t* out, u32 n, u32 k,
     u32 mode, float a, float b) {
-    __shared__ float part[GEMV_BF16_WARPS];
+    TESSERA_PDL(); __shared__ float part[GEMV_BF16_WARPS];
     u32 row = blockIdx.x;
     if (row >= n) return;
     u32 tid = threadIdx.x;
@@ -269,9 +272,10 @@ __device__ __forceinline__ void fg_gemv_blk(const mma::x_t* x, const u8* w,
             else if (lane < 8u) cur2 = fg_ld_nc4(w1 + off + 512u + ((lane - 4u) << 4));
         }
     };
-    if constexpr (USE_PREFETCH) {
-        if (live && chunks > 0u) prefetch(0u);
-    }
+    // Constant weights may load before the wait.
+    if (USE_PREFETCH && GEMV_EARLY && live && chunks > 0u) prefetch(0u);
+    TESSERA_PDL();
+    if (USE_PREFETCH && !GEMV_EARLY && live && chunks > 0u) prefetch(0u);
     for (u32 ch = 0u; ch < chunks; ch++) {
         fg_stage_chunk<BLK_THREADS>(x_h, x, ch << 10);
         if (live) {

@@ -19,7 +19,7 @@ impl Sum for StubSum {
 #[test]
 fn sum_add_norm() {
     let inner: Rc<RefCell<Box<dyn Sum>>> = Rc::new(RefCell::new(Box::new(StubSum)));
-    let mut shared = SharedSum(inner);
+    let mut shared = SharedSum(inner, false);
     let args = AddNorm {
         from: 0,
         resid: 0,

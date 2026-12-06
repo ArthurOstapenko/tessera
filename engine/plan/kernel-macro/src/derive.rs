@@ -39,7 +39,14 @@ const VALUES: [&str; 24] = [
 ];
 
 /// Keys that stand alone.
-const FLAGS: [&str; 5] = ["shared", "overwrites", "unproven", "crosses", "no_spare"];
+const FLAGS: [&str; 6] = [
+    "shared",
+    "overwrites",
+    "unproven",
+    "crosses",
+    "no_spare",
+    "pdl",
+];
 
 /// `key`, `key = expr` or `key(args)`. A kernel may take `::<..>`.
 struct Entry {
@@ -277,6 +284,7 @@ pub fn derive(input: DeriveInput) -> Result<Tokens, Error> {
     let overwrite = flag("overwrites", quote!(overwrites));
     let crosses = flag("crosses", quote!(crosses));
     let no_spare = flag("no_spare", quote!(no_spare));
+    let pdl = flag("pdl", quote!(pdl));
     let work = line
         .expr("work")
         .map(|e| quote!(fn work(&self, len: usize) -> f64 { let _ = len; (#e) as f64 }));
@@ -357,6 +365,7 @@ pub fn derive(input: DeriveInput) -> Result<Tokens, Error> {
             #overwrite
             #crosses
             #no_spare
+            #pdl
             #row_plan
             #slice_rows
         }

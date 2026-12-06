@@ -281,6 +281,7 @@ fn fc1_source(k: &DecFc1) -> Source {
     emits = f32_only,
     needs = dtr_needs(fc1_smem(self)),
     unproven,
+    pdl,
 )]
 pub(crate) struct DecFc1 {
     pub(crate) rows: usize,
@@ -472,6 +473,7 @@ fn down_source(k: &DecDown) -> Source {
         self.down_form.name(),
     )),
     unproven,
+    pdl,
 )]
 pub(crate) struct DecDown {
     pub(crate) rows: usize,

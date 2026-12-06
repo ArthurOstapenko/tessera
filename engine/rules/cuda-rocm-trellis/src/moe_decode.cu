@@ -421,7 +421,7 @@ static __device__ __forceinline__ bool dec_fc1_setup(
 #if !defined(DEC_ONLY_K2_GEN)
 #define DEC_FC1_FAST(NAME, K2, BOOK, WT_WORDS, BLK)                                              \
     extern "C" __global__ __launch_bounds__(DEC_THREADS, BLK) void NAME(DEC_FC1_ARGS) {          \
-        (void)gk2; (void)gbook; (void)uk2; (void)ubook;                                          \
+        TESSERA_PDL(); (void)gk2; (void)gbook; (void)uk2; (void)ubook;                           \
         __shared__ dec_fc1_smem<WT_WORDS> sm; __shared__ u32 sm_rids[8]; __shared__ u32 sm_last; \
         u32 c, mat_id, sk_idx, slot, book; const u8* w; const float* su; dec_slot ds;            \
         if (!dec_fc1_setup(meta, gate_w, gate_su, up_w, up_su, total_rows, hidden, ffn, count,   \
@@ -464,7 +464,7 @@ DEC_FC1_FAST(DEC_NAME3(dec_fc1_k, DEC_ONLY_K, _pmul1x_v3), DEC_ONLY_K2, trellis:
 // Fused decode split-K gate and up for mixed PMCGX.
 extern "C" __global__ __launch_bounds__(DEC_THREADS, DEC_PMCGX_BLK) void dec_fc1_pmcgx_v3(
     DEC_FC1_ARGS) {
-    (void)gbook; (void)ubook;
+    TESSERA_PDL(); (void)gbook; (void)ubook;
     __shared__ dec_fc1_smem<2048u> sm; __shared__ u32 sm_rids[8]; __shared__ u32 sm_last;
     u32 c, mat_id, sk_idx, slot, book; const u8* w; const float* su; dec_slot ds;
     if (!dec_fc1_setup(meta, gate_w, gate_su, up_w, up_su, total_rows, hidden, ffn, count, first,
@@ -483,7 +483,7 @@ extern "C" __global__ __launch_bounds__(DEC_THREADS, DEC_PMCGX_BLK) void dec_fc1
 // Generic fused decode split-K gate/up for integer-bit codebooks.
 extern "C" __global__ __launch_bounds__(DEC_THREADS, DEC_GEN_BLK) void dec_fc1_gen_v3(
     DEC_FC1_ARGS) {
-    __shared__ dec_fc1_smem<2048u> sm; __shared__ u32 sm_rids[8]; __shared__ u32 sm_last;
+    TESSERA_PDL(); __shared__ dec_fc1_smem<2048u> sm; __shared__ u32 sm_rids[8]; __shared__ u32 sm_last;
     u32 c, mat_id, sk_idx, slot, book; const u8* w; const float* su; dec_slot ds;
     if (!dec_fc1_setup(meta, gate_w, gate_su, up_w, up_su, total_rows, hidden, ffn, count, first,
                        sk, gk2, gbook, uk2, ubook, flags, c, mat_id, sk_idx, slot, book, w, su,
@@ -500,7 +500,7 @@ extern "C" __global__ __launch_bounds__(DEC_THREADS, DEC_GEN_BLK) void dec_fc1_g
 // Generic fused decode split-K gate/up for half-bit forms.
 extern "C" __global__ __launch_bounds__(DEC_THREADS, DEC_GEN_BLK) void dec_fc1_k2_gen_v3(
     DEC_FC1_ARGS) {
-    __shared__ dec_fc1_smem<2048u> sm; __shared__ u32 sm_rids[8]; __shared__ u32 sm_last;
+    TESSERA_PDL(); __shared__ dec_fc1_smem<2048u> sm; __shared__ u32 sm_rids[8]; __shared__ u32 sm_last;
     u32 c, mat_id, sk_idx, slot, book; const u8* w; const float* su; dec_slot ds;
     if (!dec_fc1_setup(meta, gate_w, gate_su, up_w, up_su, total_rows, hidden, ffn, count, first,
                        sk, gk2, gbook, uk2, ubook, flags, c, mat_id, sk_idx, slot, book, w, su,
@@ -779,7 +779,7 @@ static __device__ __forceinline__ bool dec_down_setup(
 
 #define DEC_DOWN_FAST(NAME, K2, BOOK, DUAL, WT_WORDS)                                            \
     extern "C" __global__ __launch_bounds__(DEC_THREADS, DEC_K3_BLK) void NAME(DEC_DOWN_ARGS) {  \
-        (void)k2; (void)book;                                                                    \
+        TESSERA_PDL(); (void)k2; (void)book;                                                     \
         DEC_DOWN_PROLOGUE(DUAL, K2, WT_WORDS)                                                    \
         dec_down_body<K2, BOOK, DUAL, WT_WORDS>(                                                 \
             down_btab, down_w, ds.mat, down_sv, wts, signs_out, out, out_dim, ffn, k_top, flags, \
@@ -788,7 +788,7 @@ static __device__ __forceinline__ bool dec_down_setup(
 
 #define DEC_DOWN_PMCGX(NAME, DUAL)                                                               \
     extern "C" __global__ __launch_bounds__(DEC_THREADS, DEC_PMCGX_BLK) void NAME(DEC_DOWN_ARGS) {\
-        (void)book;                                                                              \
+        TESSERA_PDL(); (void)book;                                                               \
         DEC_DOWN_PROLOGUE(DUAL, k2, 2048u)                                                       \
         dec_by_bits<dec_down_run<DUAL>::at, trellis::BOOK_PMCGX>(                                \
             ds.ek, down_btab, down_w, ds.mat, down_sv, wts, signs_out, out, out_dim, ffn, k_top, \
@@ -797,7 +797,7 @@ static __device__ __forceinline__ bool dec_down_setup(
 
 #define DEC_DOWN_GEN(NAME, DUAL)                                                                 \
     extern "C" __global__ __launch_bounds__(DEC_THREADS, DEC_GEN_BLK) void NAME(DEC_DOWN_ARGS) { \
-        DEC_DOWN_PROLOGUE(DUAL, k2, 2048u)                                                       \
+        TESSERA_PDL(); DEC_DOWN_PROLOGUE(DUAL, k2, 2048u)                                        \
         dec_dispatch<dec_down_run<DUAL>::at>(                                                    \
             ds.ek, book, down_btab, down_w, ds.mat, down_sv, wts, signs_out, out, out_dim, ffn,  \
             k_top, flags, ob0, has1, slot, ds.raw, ds.nr, sm_rids, sm);                          \
@@ -805,7 +805,7 @@ static __device__ __forceinline__ bool dec_down_setup(
 
 #define DEC_DOWN_K2_GEN(NAME, DUAL)                                                              \
     extern "C" __global__ __launch_bounds__(DEC_THREADS, DEC_GEN_BLK) void NAME(DEC_DOWN_ARGS) { \
-        DEC_DOWN_PROLOGUE(DUAL, k2, 2048u)                                                       \
+        TESSERA_PDL(); DEC_DOWN_PROLOGUE(DUAL, k2, 2048u)                                        \
         dec_k2_dispatch<dec_down_run<DUAL>::at>(                                                 \
             ds.ek, book, down_btab, down_w, ds.mat, down_sv, wts, signs_out, out, out_dim, ffn,  \
             k_top, flags, ob0, has1, slot, ds.raw, ds.nr, sm_rids, sm);                          \

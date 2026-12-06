@@ -55,6 +55,7 @@ fn dec_mr(rows: usize, down_bf16: bool) -> Option<usize> {
     launches = hc_up_mix_launches,
     load = hc_up_mix_load,
     load_key = load_key((self.rows, self.hidden, self.k, self.flags, self.tune, self.rocm, self.rocm_waves)),
+    pdl,
 )]
 struct HcUpMix {
     rows: usize,

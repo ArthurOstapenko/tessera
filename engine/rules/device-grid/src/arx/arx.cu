@@ -181,6 +181,7 @@ TESSERA_FN void finish_seq(u32* blocks, u64* state, u64 seq) {
         if (prim::blocks() > 1u) prim::store_relaxed_gpu(blocks + BLK_DONE, 0u);
         prim::timing_end(timing_of(state));
         state[ST_SEQ] = seq;
+        TESSERA_PDL_GO();
     }
 }
 
@@ -809,8 +810,9 @@ TESSERA_FN void gather_rows_one_body(u64 send_p, u64 recv_p, u64 flag_p, u64 ctl
     extern "C" __global__ ARX_BOUNDS void NAME(u64 send_p, u64 recv_p, u64 flag_p, u64 ctl_p,  \
                                                u64* state, u32* blocks, u64 from_p, u64 to_p,  \
                                                u32 n, u32 me, u32 nr, u32 lanes, u64 timeout) { \
-        arx::BODY<arx::Wire::WIRE, LOCAL_BF16>(send_p, recv_p, flag_p, ctl_p, state, blocks,   \
-                                               from_p, to_p, n, me, nr, lanes, timeout);       \
+        TESSERA_PDL_WAIT(); arx::BODY<arx::Wire::WIRE, LOCAL_BF16>(send_p, recv_p, flag_p,      \
+                                               ctl_p, state, blocks, from_p, to_p, n, me, nr,   \
+                                               lanes, timeout);                                 \
     }
 
 ARX_DEF(tessera_arx_one_bf16, one_body, Bf16, false)
@@ -825,7 +827,7 @@ ARX_DEF(tessera_arx_one_bf16io_fp8, one_body, Fp8, true)
         u64 send_p, u64 recv_p, u64 flag_p, u64 ctl_p, u64* state, u32* blocks, u64 from_p,        \
         u64 resid_p, u64 weight_p, u64 out_p, u64 save_p, u32 rows, u32 width, u32 eps_bits,       \
         u32 w_bf16_u, u32 me, u32 nr, u32 lanes, u64 timeout) {                                    \
-        arx::one_add_norm_body<arx::Wire::WIRE, LOCAL_BF16>(                                       \
+        TESSERA_PDL_WAIT(); arx::one_add_norm_body<arx::Wire::WIRE, LOCAL_BF16>(                   \
             send_p, recv_p, flag_p, ctl_p, state, blocks, from_p, resid_p, weight_p, out_p,        \
             save_p, rows, width, eps_bits, w_bf16_u, me, nr, lanes, timeout);                      \
     }
@@ -847,9 +849,9 @@ ARX_DEF(tessera_arx_two_bf16io_fp8, two_body, Fp8, true)
     extern "C" __global__ ARX_BOUNDS void NAME(                                                 \
         u64 send_p, u64 recv_p, u64 flag_p, u64 ctl_p, u64* state, u32* blocks, u64 from_p,     \
         u64 to_p, u32 part_stride, u32 n, u32 me, u32 nr, u32 lanes, u64 timeout) {             \
-        arx::BODY<arx::Wire::WIRE, LOCAL_BF16>(send_p, recv_p, flag_p, ctl_p, state, blocks,    \
-                                               from_p, to_p, part_stride, n, me, nr, lanes,     \
-                                               timeout);                                        \
+        TESSERA_PDL_WAIT(); arx::BODY<arx::Wire::WIRE, LOCAL_BF16>(send_p, recv_p, flag_p,      \
+                                               ctl_p, state, blocks, from_p, to_p, part_stride, \
+                                               n, me, nr, lanes, timeout);                      \
     }
 
 ARX_GR_DEF(tessera_arx_rs_bf16, rs_body, Bf16, false)
@@ -971,15 +973,15 @@ TESSERA_FN void allgather_body(u64 send_p, u64 recv_p, u64 flag_p, u64 ctl_p, u6
     extern "C" __global__ ARX_BOUNDS void NAME(                                                   \
         u64 send_p, u64 recv_p, u64 flag_p, u64 ctl_p, u64* state, u32* blocks, u64 from_p,       \
         u64 to_p, u32 rows, u32 width, u32 me, u32 nr, u32 lanes, u64 timeout) {                  \
-        allgather_body<LOCAL_BF16>(send_p, recv_p, flag_p, ctl_p, state, blocks, from_p, to_p,   \
-                                   rows, width, me, nr, lanes, timeout);                          \
+        TESSERA_PDL_WAIT(); allgather_body<LOCAL_BF16>(send_p, recv_p, flag_p, ctl_p, state,      \
+                                   blocks, from_p, to_p, rows, width, me, nr, lanes, timeout);    \
     }
 
 ARX_AG_DEF(tessera_arx_allgather, false)
 ARX_AG_DEF(tessera_arx_allgather_bf16io, true)
 
 extern "C" __global__ ARX_BOUNDS void tessera_arx_move_fwd(u64 src_p, u64 dst_p, u64 bytes) {
-    constexpr u64 TILE = 8192ull;
+    TESSERA_PDL(); constexpr u64 TILE = 8192ull;
     __shared__ u8 tile[TILE];
     const u8* src = reinterpret_cast<const u8*>(src_p);
     u8* dst = reinterpret_cast<u8*>(dst_p);

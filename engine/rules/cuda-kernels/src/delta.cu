@@ -512,7 +512,7 @@ TESSERA_FN void dwy_seq_chunk(
 
 #define CDL_ENTRY(NAME, MG, DK, CH, VL, DEC, ONE)                                               \
 extern "C" __global__ __launch_bounds__(CDL_THREADS, MG) void NAME(CDL_PARAMS) {                \
-    cdl_run<DK, CH, VL, DEC, ONE>(                                                              \
+    TESSERA_PDL(); cdl_run<DK, CH, VL, DEC, ONE>(                                               \
         q, k, v, decay, rate, slots, positions, state, out, keep,                               \
         scale, seqs, heads, kv_heads, width, rows, store);                                      \
 }
@@ -524,7 +524,7 @@ CDL_ENTRY(cuda_delta_64, CDL_C64_GROUPS, 64u, 8u, 2u, false, false)
 
 // Chunkwise WY BF16 tensor-core prefill with F32 state.
 extern "C" __global__ __launch_bounds__(DWY_THREADS, DWY_GROUPS) void cuda_delta_wy128(
-    CDL_PARAMS) {
+    CDL_PARAMS) { TESSERA_PDL();
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     u32 s, h, v_base;
     {

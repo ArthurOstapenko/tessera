@@ -113,6 +113,10 @@ pub trait Kernel: fmt::Debug + Send + Sync {
     fn no_spare(&self) -> bool {
         false
     }
+    /// Whether its fixed text opens with `TESSERA_PDL_WAIT`.
+    fn pdl(&self) -> bool {
+        false
+    }
     /// Row-stripping metadata when this kernel is row-independent.
     fn row_plan(&self) -> Option<RowPlan> {
         None

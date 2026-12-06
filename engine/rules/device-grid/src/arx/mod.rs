@@ -260,6 +260,8 @@ pub struct Arx<D: Device> {
     single_cta_bytes: usize,
     pipe_gather_bytes: usize,
     timeout_ticks: u64,
+    has_pdl: bool,
+    pdl: bool,
     timed: bool,
     last: [u64; 2],
     broken: bool,
@@ -374,6 +376,8 @@ where
             single_cta_bytes,
             pipe_gather_bytes,
             timeout_ticks,
+            has_pdl: ctx.platform().limits.pdl,
+            pdl: false,
             timed: false,
             last: [0; 2],
             broken: false,
@@ -437,7 +441,7 @@ where
             (false, true) => &self.one_bf16[slot(wire)],
             (false, false) => &self.one[slot(wire)],
         };
-        self.ctx.programmatic(false);
+        self.ctx.programmatic(self.pdl);
         Ok(self
             .ctx
             .launch(kernel, (grid, 1, 1), (THREADS, 1, 1), 0, &mut args)?)
@@ -488,7 +492,7 @@ where
         } else {
             &self.one_norm[slot(a.wire)]
         };
-        self.ctx.programmatic(false);
+        self.ctx.programmatic(self.pdl);
         self.ctx
             .launch(kernel, (grid, 1, 1), (THREADS, 1, 1), 0, &mut args)?;
         Ok(true)
@@ -497,7 +501,7 @@ where
     fn launch_move_fwd(&mut self, src: u64, dst: u64, bytes: u64) -> Result<(), Error> {
         let mut args = KernelArgs::new();
         args.u64(src).u64(dst).u64(bytes);
-        self.ctx.programmatic(false);
+        self.ctx.programmatic(self.pdl);
         Ok(self
             .ctx
             .launch(&self.move_fwd, (1, 1, 1), (THREADS, 1, 1), 0, &mut args)?)
@@ -591,7 +595,7 @@ where
             } else {
                 &self.allgather
             };
-            self.ctx.programmatic(false);
+            self.ctx.programmatic(self.pdl);
             self.ctx
                 .launch(kernel, (grid, 1, 1), (THREADS, 1, 1), 0, &mut args)?;
             r0 += r_cnt;
@@ -635,7 +639,7 @@ where
         } else {
             &self.rs[slot(wire)]
         };
-        self.ctx.programmatic(false);
+        self.ctx.programmatic(self.pdl);
         self.ctx
             .launch(kernel, (grid, 1, 1), (THREADS, 1, 1), 0, &mut args)?;
         Ok(true)
@@ -700,7 +704,7 @@ where
                 (false, true) => &self.gr1_bf16[slot(wire)],
                 (false, false) => &self.gr1[slot(wire)],
             };
-            self.ctx.programmatic(false);
+            self.ctx.programmatic(self.pdl);
             self.ctx
                 .launch(kernel, (grid, 1, 1), (THREADS, 1, 1), 0, &mut args)?;
             off += n;
@@ -738,6 +742,10 @@ where
             self.timed = on;
             crate::write_timed(&self.ctx, self.state.device_ptr() + 32, on);
         }
+    }
+
+    fn set_pdl(&mut self, on: bool) {
+        self.pdl = on && self.has_pdl;
     }
 
     fn spent(&mut self) -> Result<Option<[f64; 2]>, tessera_run::Error> {

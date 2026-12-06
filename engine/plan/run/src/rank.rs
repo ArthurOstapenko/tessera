@@ -111,6 +111,8 @@ pub trait Sum {
     }
     /// Gives later sums a barrier round, and times them.
     fn timing(&mut self, _on: bool) {}
+    /// Enables or disables PDL for collective launches.
+    fn set_pdl(&mut self, _on: bool) {}
     /// Seconds waiting and moving since the last call, if timed.
     fn spent(&mut self) -> Result<Option<[f64; 2]>, Error> {
         Ok(None)
@@ -291,6 +293,8 @@ pub struct Rank<T: Transport> {
     queued_sums: bool,
     /// Whether any device tap stage allocation succeeded across ranks.
     ever_staged: bool,
+    /// Whether crossing sums may request programmatic dependent launch.
+    pdl: bool,
 }
 
 impl<T: Transport> Drop for Rank<T> {
@@ -346,6 +350,7 @@ impl<T: Transport> Rank<T> {
             host_gathers: (0, Vec::new()),
             queued_sums: false,
             ever_staged: false,
+            pdl: Launching::default().pdl,
         })
     }
 
@@ -360,12 +365,16 @@ impl<T: Transport> Rank<T> {
             host_gathers: (0, Vec::new()),
             queued_sums: false,
             ever_staged: false,
+            pdl: Launching::default().pdl,
         })
     }
 
     /// Runs the sums through `grid` from now on.
-    pub fn with_grid(mut self, grid: Option<Box<dyn Sum>>) -> Result<Self, Error> {
+    pub fn with_grid(mut self, mut grid: Option<Box<dyn Sum>>) -> Result<Self, Error> {
         carried(self.runner.run().plan(), grid.as_deref())?;
+        if let Some(g) = &mut grid {
+            g.set_pdl(self.pdl);
+        }
         self.grid = grid;
         Ok(self)
     }
@@ -863,8 +872,10 @@ impl<T: Transport> Run for Rank<T> {
     }
 
     fn launching(&mut self, how: Launching) {
+        self.pdl = how.pdl;
         if let Some(grid) = &mut self.grid {
             let _ = grid.pause();
+            grid.set_pdl(how.pdl);
         }
         self.runner.run_mut().launching(how)
     }
@@ -929,11 +940,9 @@ impl<T: Transport> Run for Rank<T> {
     fn compiled(&self) -> (usize, usize) {
         self.runner.run().compiled()
     }
-
     fn platform(&self) -> Platform {
         self.runner.run().platform()
     }
-
     fn precision(&self) -> Precision {
         self.runner.run().precision()
     }
@@ -941,25 +950,25 @@ impl<T: Transport> Run for Rank<T> {
 
 /// One transport shared by target and drafter in alternation.
 pub struct SharedTransport(pub Rc<RefCell<Box<dyn Transport>>>);
-
 impl Transport for SharedTransport {
     fn rank(&self) -> u32 {
         self.0.borrow().rank()
     }
-
     fn ranks(&self) -> u32 {
         self.0.borrow().ranks()
     }
-
     fn exchange(&mut self, mine: &[u8]) -> Result<Vec<Vec<u8>>, tessera_engine_comm::Error> {
         self.0.borrow_mut().exchange(mine)
     }
 }
 
 /// One persistent sum grid shared by target and drafter.
-pub struct SharedSum(pub Rc<RefCell<Box<dyn Sum>>>);
+pub struct SharedSum(pub Rc<RefCell<Box<dyn Sum>>>, pub bool);
 
 macro_rules! fwd_sum {
+    (pdl $f:ident($($a:ident: $t:ty),*) -> $r:ty) => {
+        fn $f(&mut self, $($a: $t),*) -> $r { let mut g = self.0.borrow_mut(); g.set_pdl(self.1); g.$f($($a),*) }
+    };
     (mut $f:ident($($a:ident: $t:ty),*) -> $r:ty) => {
         fn $f(&mut self, $($a: $t),*) -> $r { self.0.borrow_mut().$f($($a),*) }
     };
@@ -969,16 +978,20 @@ macro_rules! fwd_sum {
 }
 
 impl Sum for SharedSum {
-    fwd_sum!(mut sum(from: u64, to: u64, len: usize, wire: DType) -> Result<(), Error>);
-    fwd_sum!(mut sum_bf16(from: u64, to: u64, len: usize, wire: DType) -> Result<bool, Error>);
-    fwd_sum!(mut sum_add_norm(args: AddNorm) -> Result<bool, Error>);
+    fn set_pdl(&mut self, on: bool) {
+        self.1 = on;
+        self.0.borrow_mut().set_pdl(on);
+    }
+    fwd_sum!(pdl sum(from: u64, to: u64, len: usize, wire: DType) -> Result<(), Error>);
+    fwd_sum!(pdl sum_bf16(from: u64, to: u64, len: usize, wire: DType) -> Result<bool, Error>);
+    fwd_sum!(pdl sum_add_norm(args: AddNorm) -> Result<bool, Error>);
     fwd_sum!(ref wire() -> DType);
     fwd_sum!(ref carries(wire: DType) -> bool);
     fwd_sum!(ref shares_bus() -> bool);
-    fwd_sum!(mut gather(f: u64, t: u64, p: usize, n: usize, r: usize) -> Result<bool, Error>);
-    fwd_sum!(mut gather_bf16(f: u64, t: u64, p: usize, n: usize, r: usize) -> Result<bool, Error>);
-    fwd_sum!(mut reduce_scatter(op: SliceOp) -> Result<bool, Error>);
-    fwd_sum!(mut gather_rows(op: SliceOp) -> Result<bool, Error>);
+    fwd_sum!(pdl gather(f: u64, t: u64, p: usize, n: usize, r: usize) -> Result<bool, Error>);
+    fwd_sum!(pdl gather_bf16(f: u64, t: u64, p: usize, n: usize, r: usize) -> Result<bool, Error>);
+    fwd_sum!(pdl reduce_scatter(op: SliceOp) -> Result<bool, Error>);
+    fwd_sum!(pdl gather_rows(op: SliceOp) -> Result<bool, Error>);
     fwd_sum!(ref capturable() -> bool);
     fwd_sum!(mut pause() -> Result<(), Error>);
     fwd_sum!(mut check() -> Result<(), Error>);

@@ -10,7 +10,6 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
-use tessera_codegen::Dialect;
 use tessera_gpukit::device::{Device, DeviceBuffer, cached_prefixed, cached_source};
 use tessera_gpukit::launch::Launch;
 use tessera_lower::Plan;
@@ -42,6 +41,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             planned: std::mem::take(&mut self.planned),
             entries: std::mem::take(&mut self.entries),
             uses: std::mem::take(&mut self.uses),
+            planned_waits: std::mem::take(&mut self.planned_waits),
             waits: std::mem::take(&mut self.waits),
             resident: std::mem::take(&mut self.resident),
             planned_marked: std::mem::take(&mut self.planned_marked),
@@ -75,6 +75,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             files.want(self.entries.iter().map(|(e, _)| e.as_str()));
         }
         self.uses = cached.uses;
+        self.planned_waits = cached.planned_waits;
         self.waits = cached.waits;
         self.resident = cached.resident;
         self.planned_marked = cached.planned_marked;
@@ -87,6 +88,30 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             self.base.beside = cached.beside;
         }
         cached.swaps != self.swaps
+    }
+
+    /// Gives each step its file's kernel, else the plan's.
+    pub(super) fn apply(&mut self) {
+        self.waits.clone_from(&self.planned_waits);
+        self.step_marked.clone_from(&self.planned_marked);
+        let Some(files) = &self.overrides else {
+            return;
+        };
+        let can_mark = tessera_codegen::Dialect::of(D::BACKEND) == tessera_codegen::Dialect::Cuda;
+        for (i, kernel) in self.kernels.iter_mut().enumerate() {
+            let entry = &self.entries[self.uses[i]].0;
+            let overridden = files.kernel(entry);
+            *kernel = overridden.unwrap_or(&self.planned[i]).clone();
+            if overridden.is_some() {
+                self.waits[i] = false;
+            }
+            if can_mark
+                && !self.resident[i]
+                && let Some(text) = files.text(entry)
+            {
+                self.step_marked[i] = text.contains("TS_MARK");
+            }
+        }
     }
 
     /// Reads each step's compiled resource counts.
@@ -383,10 +408,10 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                     }
                 };
             let made = |s: &str, e: &str| -> Result<_, Error> { Ok(ctx.compile(s, e)?) };
-            // Generated kernels wait on `griddepcontrol`. Fixed ones do not.
+            // Generated and `pdl` kernels wait on `griddepcontrol`.
             let got = self.compiled.get(step, D::BACKEND, fixed, made)?;
             kernels.push(got.kernel);
-            waits.push(got.generated);
+            waits.push(got.waits);
             ids.push(got.id);
             planned_marked.push(can_mark && !resident[i] && got.marked);
         }
@@ -400,7 +425,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             Vec::new()
         };
         self.kernels = kernels;
-        self.waits = waits;
+        self.planned_waits = waits;
         self.resident = resident;
         self.planned_marked = planned_marked;
         self.index(plan);
@@ -482,24 +507,5 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             written.extend(files.write(entry, &text)?);
         }
         Ok(written)
-    }
-
-    /// Gives each step its file's kernel, else the plan's.
-    pub(super) fn apply(&mut self) {
-        self.step_marked.clone_from(&self.planned_marked);
-        let Some(files) = &self.overrides else {
-            return;
-        };
-        let can_mark = Dialect::of(D::BACKEND) == Dialect::Cuda;
-        for (i, kernel) in self.kernels.iter_mut().enumerate() {
-            let entry = &self.entries[self.uses[i]].0;
-            *kernel = files.kernel(entry).unwrap_or(&self.planned[i]).clone();
-            if can_mark
-                && !self.resident[i]
-                && let Some(text) = files.text(entry)
-            {
-                self.step_marked[i] = text.contains("TS_MARK");
-            }
-        }
     }
 }

@@ -87,6 +87,7 @@ fn pick_tune(port: &'static Port, knobs: &Knobs, target: &Target, width: usize) 
     launches = attn_res_launches,
     load = attn_res_load,
     load_key = load_key((self.spec.load_key(), self.port.names, self.tune)),
+    pdl,
 )]
 struct AttnRes {
     spec: AttnResSpec,

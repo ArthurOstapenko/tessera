@@ -99,7 +99,7 @@ impl DeltaMode {
     source = PORT.source(self.tune, self.mode.entry()),
     launches = delta_launches,
     commit = delta_commit,
-    no_spare,
+    no_spare, pdl,
 )]
 struct CudaDelta {
     site: sites::Delta,
