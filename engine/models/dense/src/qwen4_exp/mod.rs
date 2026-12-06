@@ -540,6 +540,11 @@ fn run<R: Routed>(
         None => vec![Seqs.into(), Context.into()],
     };
     let axis = lead.len() as u32;
+    // A lone tap exports its node, so copy live activations.
+    let lone_copy = |x: &Tensor| match taps.len() {
+        1 => x.scale(1.0),
+        _ => x.clone(),
+    };
     let body = || {
         let mut sink = TapSink::new(taps);
         let base_x = m.embed(tokens, &w.embed);
@@ -566,6 +571,8 @@ fn run<R: Routed>(
             let plain_id = i as u64 + 1;
             let gauge_id = 1000 + plain_id;
             let router_id = 2000 + plain_id;
+            // SGLang's DFlash tap: this attention input, mixing layer i-1.
+            let mix_id = 3000 + i as u64;
             let kfly_ti = if step.is_some() && taps.contains(&plain_id) {
                 c.kfly_meld.as_ref().and_then(|kc| kc.tap_index(i))
             } else {
@@ -573,6 +580,7 @@ fn run<R: Routed>(
             };
             let want_router = step.is_some() && taps.contains(&router_id);
             let need_top1 = kfly_ti.is_some() || want_router;
+            let want_mix = step.is_some() && taps.contains(&mix_id);
             let run_attn = |h_in: &Tensor| {
                 let [mixed, inj] = l.attn_hc.pre(h_in, &lead, c.hc_count, c.eps);
                 let [attn_out] = m.composite(Composite::Attention, || {
@@ -602,7 +610,7 @@ fn run<R: Routed>(
                     };
                     [out]
                 });
-                hc_post(h_in, &attn_out, &inj, &lead, HC)
+                (hc_post(h_in, &attn_out, &inj, &lead, HC), mixed)
             };
             let prep_layer = || {
                 let mut h_in = hyper.clone();
@@ -613,31 +621,52 @@ fn run<R: Routed>(
                     let ple_step = step.map(|s| (&s.ple[slot], [s.slots, positions]));
                     h_in = ple.apply(c, &h_in, &ple_emb, &lead, ple_step);
                 }
-                let mid = run_attn(&h_in);
+                let (mid, mixed) = run_attn(&h_in);
                 let [mlp_in, mlp_inj] = l.mlp_hc.pre(&mid, &lead, c.hc_count, c.eps);
                 calib.note(CalibTap::MlpIn, &mlp_in);
-                (mid, mlp_in, mlp_inj)
-            };
-            let (next, top1_opt) = if need_top1 {
-                let [nxt, r1] = m.composite(Composite::Layer, || {
-                    let (mid, mlp_in, mlp_inj) = prep_layer();
-                    let [mlp_out, top1] = m.composite(R::KIND, || {
+                let (mlp_out, top1) = if need_top1 {
+                    let [mo, t1] = m.composite(R::KIND, || {
                         let (mo, t1) = l.ffn.apply_calib_top1(m, c, &mlp_in, calib);
                         [mo, t1.expect("top1 requires routed MoE layer")]
                     });
-                    [hc_post(&mid, &mlp_out, &mlp_inj, &lead, HC), top1]
-                });
-                (nxt, Some(r1))
-            } else {
-                let [nxt] = m.composite(Composite::Layer, || {
-                    let (mid, mlp_in, mlp_inj) = prep_layer();
-                    let [mlp_out] =
-                        m.composite(R::KIND, || [l.ffn.apply_calib(m, c, &mlp_in, calib)]);
-                    [hc_post(&mid, &mlp_out, &mlp_inj, &lead, HC)]
-                });
-                (nxt, None)
+                    (mo, Some(t1))
+                } else {
+                    let [mo] = m.composite(R::KIND, || [l.ffn.apply_calib(m, c, &mlp_in, calib)]);
+                    (mo, None)
+                };
+                (hc_post(&mid, &mlp_out, &mlp_inj, &lead, HC), top1, mixed)
+            };
+            let (next, top1_opt, mix_in) = match (need_top1, want_mix) {
+                (false, false) => {
+                    let [n] = m.composite(Composite::Layer, || [prep_layer().0]);
+                    (n, None, None)
+                }
+                (true, false) => {
+                    let [n, t] = m.composite(Composite::Layer, || {
+                        let (n, t, _) = prep_layer();
+                        [n, t.expect("top1 captured")]
+                    });
+                    (n, Some(t), None)
+                }
+                (false, true) => {
+                    let [n, x] = m.composite(Composite::Layer, || {
+                        let (n, _, x) = prep_layer();
+                        [n, x]
+                    });
+                    (n, None, Some(x))
+                }
+                (true, true) => {
+                    let [n, t, x] = m.composite(Composite::Layer, || {
+                        let (n, t, x) = prep_layer();
+                        [n, t.expect("top1 captured"), x]
+                    });
+                    (n, Some(t), Some(x))
+                }
             };
             hyper = next;
+            if let Some(x) = &mix_in {
+                sink.record(mix_id, &lone_copy(x));
+            }
             if !taps.is_empty() {
                 if taps.contains(&plain_id) {
                     let mean_h = hyper.mean(axis);
@@ -671,6 +700,10 @@ fn run<R: Routed>(
             let final_h_id = w.layers.len() as u64 + 2;
             if taps.contains(&final_h_id) {
                 sink.record(final_h_id, &h);
+            }
+            let final_mix_id = 3000 + w.layers.len() as u64;
+            if taps.contains(&final_mix_id) {
+                sink.record(final_mix_id, &lone_copy(&h));
             }
         }
         let h_head = match &w.kfly {

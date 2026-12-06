@@ -501,7 +501,7 @@ fn open_dual(load: &Load, settings: Settings) -> Result<(), String> {
             )
             .map_err(|e| e.to_string())
         })?;
-        let taps: Vec<u64> = pair.target_layers.iter().map(|&l| l + 1).collect();
+        let taps = pair.taps.clone();
         (
             open_drafter(o, dflash_links, &pair, &settings)?,
             pair.block,
