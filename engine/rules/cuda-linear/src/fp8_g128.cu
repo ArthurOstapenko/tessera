@@ -117,4 +117,5 @@ FG128_DEF(tessera_fp8_g128_r1, 1u)
 FG128_DEF(tessera_fp8_g128_r2, 2u)
 FG128_DEF(tessera_fp8_g128_r4, 4u)
 FG128_DEF(tessera_fp8_g128_r8, 8u)
+FG128_DEF(tessera_fp8_g128_r16, 16u)
 #undef FG128_DEF

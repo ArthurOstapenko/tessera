@@ -151,7 +151,7 @@ fn fp8_g128_lowers() {
 
     let form = named("fp8_g128").expect("fp8_g128 form");
     let m = Model::new(vec![
-        Dim::bounded(Rows, 8),
+        Dim::bounded(Rows, 16),
         Dim::fixed(Hidden, 256),
         Dim::fixed(Ffn, 64),
     ]);
@@ -169,7 +169,7 @@ fn fp8_g128_lowers() {
             ..Platform::assumed(Limits::assumed())
         };
         let dev = Device::default().on(plat).pinned(Pins::all(form));
-        for rows in [1u64, 2] {
+        for rows in [1u64, 2, 12, 16] {
             let r = explain(&g, 0, &[(Rows, rows)], &dev).unwrap();
             assert!(
                 !r.has_fallbacks(),

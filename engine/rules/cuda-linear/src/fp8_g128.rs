@@ -32,7 +32,8 @@ fn entry_for(m: usize) -> &'static str {
         1 => "tessera_fp8_g128_r1",
         2 => "tessera_fp8_g128_r2",
         3..=4 => "tessera_fp8_g128_r4",
-        _ => "tessera_fp8_g128_r8",
+        5..=8 => "tessera_fp8_g128_r8",
+        _ => "tessera_fp8_g128_r16",
     }
 }
 
@@ -122,7 +123,7 @@ fn kernel_load(k: &Fp8G128Mv, _: usize) -> Option<Load> {
 
 fn propose(tree: &Tree, at: T, rocm: bool) -> Option<Vec<Draft>> {
     let site = match_matmul(tree, at, "fp8_g128", 128)?;
-    if site.m == 0 || site.m > 8 {
+    if site.m == 0 || site.m > 16 {
         return None;
     }
     let flags = flag(site.x_bf16, FLAG_X_BF16) | flag(site.y_bf16, FLAG_Y_BF16);
