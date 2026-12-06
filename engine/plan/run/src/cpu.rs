@@ -150,15 +150,28 @@ impl Run for Runner {
     }
 
     fn replan(&mut self, plan: &Plan) -> Result<(), Error> {
-        let plan = self.base.held.reuse_weights(plan, |_, _| None);
+        let split = self.base.held.split_var_weights(plan, false);
+        let plan = self.base.held.reuse_weights(split.as_ref(), |_, _| None);
         let plan = plan.as_ref();
-        let plan_bytes: u64 = plan.buffers.iter().map(|&b| b as u64).sum();
+        let plan_bytes = self.base.held.plan_bytes(plan, |_, _| None);
         if self
             .base
             .budget
             .is_some_and(|l| plan_bytes + self.stash.len() as u64 > l)
         {
             self.clear_stash();
+        }
+        let drop_saves = self.base.held.scratch_reclaimable(plan);
+        if drop_saves > 0
+            && !plan.zoned()
+            && (plan.id == 0 || plan.id != self.base.plan.id)
+            && self
+                .base
+                .budget
+                .is_some_and(|l| plan_bytes > l && plan_bytes - drop_saves <= l)
+        {
+            let mut retired = Vec::new();
+            self.base.held.drop_scratch(&mut retired);
         }
         let fresh = if self.stash.is_empty() {
             self.base.fresh(plan)?
@@ -207,6 +220,82 @@ impl Run for Runner {
         self.compiled = compiled;
         self.base.adopt(plan);
         Ok(())
+    }
+
+    fn upload_weight(
+        &mut self,
+        weight: u32,
+        slot: tessera_lower::Slot,
+        bytes: &[u8],
+    ) -> Result<(), Error> {
+        self.check_ready()?;
+        self.base.held.mark_weights_loaded();
+        if crate::held::is_var_weight(slot.form.name()) && slot.start() == 0 {
+            let need = bytes.len().max(4);
+            if self.base.held.upload_var_in_place(weight, slot, bytes)? {
+                self.base.set_plan_buf(slot.buffer, need);
+                return Ok(());
+            }
+            let cur = self.base.held.get(slot).bytes();
+            let delta = if cur <= 4 {
+                need.saturating_sub(cur)
+            } else {
+                need
+            } as u64;
+            let planned = self
+                .base
+                .held
+                .total()
+                .saturating_add(self.stash.len() as u64)
+                .saturating_add(delta);
+            if let Some(budget) = self.base.budget
+                && planned > budget
+            {
+                return Err(Error::OverBudget { planned, budget });
+            }
+            let zone = self.base.plan.zone(slot.buffer);
+            let buf = Buffer::new(zone, Host::new(need));
+            self.base
+                .held
+                .replace_var_weight(weight, slot, buf, bytes)?;
+            self.base.set_plan_buf(slot.buffer, need);
+            return Ok(());
+        }
+        self.base.held.upload(slot, bytes)
+    }
+
+    fn upload_held_weight(
+        &mut self,
+        weight: u32,
+        part: Option<u8>,
+        slot: tessera_lower::Slot,
+        slot_bytes: usize,
+        bytes: &[u8],
+    ) -> Result<(), Error> {
+        self.base.held.mark_weights_loaded();
+        if part.is_none() && crate::held::is_var_weight(slot.form.name()) {
+            let need = bytes.len().max(4);
+            let delta = self.base.held.var_delta(weight, slot_bytes, need);
+            let planned = self
+                .base
+                .held
+                .total()
+                .saturating_add(self.stash.len() as u64)
+                .saturating_add(delta);
+            if let Some(budget) = self.base.budget
+                && planned > budget
+            {
+                return Err(Error::OverBudget { planned, budget });
+            }
+            self.base
+                .held
+                .replace_var_places(weight, slot_bytes, bytes, |zone, len| {
+                    Ok(Buffer::new(zone, Host::new(len)))
+                })?;
+            self.base.sync_var_plan(weight, slot_bytes, need);
+            return Ok(());
+        }
+        self.base.held.upload_held(weight, part, slot_bytes, bytes)
     }
 
     fn stage_weights(&mut self, plan: &Plan) -> Result<(), Error> {

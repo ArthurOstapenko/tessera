@@ -39,6 +39,11 @@ impl Repack {
         Self::named("mxfp8", [16, 32], 256)
     }
 
+    /// Repack 2D weights into lossless entropy-coded `ec_mxfp8`.
+    pub fn ec_mxfp8() -> Option<Self> {
+        Self::named("ec_mxfp8", [1, 512], 512)
+    }
+
     /// Repack into INT4_G32 with `fast_mm` and `fast_gemv` alignment.
     pub fn int4_g32() -> Option<Self> {
         Self::named("int4_g32", [16, 256], 0)
@@ -61,11 +66,15 @@ impl Repack {
 
     /// Whether a 2D `[rows, cols]` matrix satisfies this policy.
     pub(crate) fn fits(self, [rows, cols]: [usize; 2]) -> bool {
-        self.form.packs()
+        can_repack_into(self.form)
             && cols >= self.min_cols
             && rows.is_multiple_of(self.align[0].max(1))
             && cols.is_multiple_of(self.align[1].max(1))
     }
+}
+
+fn can_repack_into(form: &dyn Load) -> bool {
+    form.packs() || form.name() == "ec_mxfp8"
 }
 
 /// Fixed 2D or 3D expert matrix shape.
@@ -80,9 +89,9 @@ fn fixed_shape(graph: &Graph, shape: &[DimExpr]) -> Option<MatrixDims> {
     }
 }
 
-/// Whether weights stored in `name` may be repacked on load.
-fn is_repackable_source(name: &str) -> bool {
-    matches!(name, "bf16" | "f32" | "f16" | "fp8_g128")
+/// Whether weights stored in `name` may be repacked into `target`.
+fn is_repackable_into(name: &str, target: &str) -> bool {
+    matches!(name, "bf16" | "f32" | "f16" | "fp8_g128") || (name == "mxfp8" && target == "ec_mxfp8")
 }
 
 /// Resolves checkpoint pins, upgrading selected float weights.
@@ -99,10 +108,14 @@ pub fn pins(
     for (c, w) in claims.iter().zip(&graph.weights) {
         let slice = slices.iter().find(|s| s.name == c.name).expect("resolved");
         let name = slice.stored.name();
-        let upgrade = (is_repackable_source(name) && c.parts.is_empty() && c.rows.is_none())
+        let upgrade = (c.parts.is_empty() && c.rows.is_none())
             .then(|| fixed_shape(graph, &w.ty.shape.0).filter(|(e, _)| e.is_none()))
             .flatten()
-            .and_then(|(_, d)| pick(&w.path, d).filter(|t| name != t.form.name() && t.fits(d)));
+            .and_then(|(_, d)| {
+                pick(&w.path, d)
+                    .filter(|t| is_repackable_into(name, t.form.name()) && name != t.form.name())
+                    .filter(|t| t.fits(d))
+            });
         match upgrade {
             Some(t) => forms.push(t.form),
             None => forms.push(crate::form(slice.stored, !c.parts.is_empty())?),
@@ -211,10 +224,12 @@ fn is_head(path: &[PathSeg]) -> bool {
 fn weight_repack(form: &str) -> Result<Repack, Failure> {
     match form {
         "mxfp8" => Repack::mxfp8_body().ok_or("mxfp8 weight form unavailable".into()),
+        "ec_mxfp8" => Repack::ec_mxfp8().ok_or("ec_mxfp8 weight form unavailable".into()),
         "int4_g32" => Repack::int4_g32().ok_or("int4_g32 weight form unavailable".into()),
-        other => {
-            Err(format!("unsupported --weight-dtype `{other}` (use mxfp8 or int4_g32)").into())
-        }
+        other => Err(format!(
+            "unsupported --weight-dtype `{other}` (use mxfp8, ec_mxfp8, or int4_g32)"
+        )
+        .into()),
     }
 }
 
@@ -222,6 +237,7 @@ fn head_repack(form: &str) -> Result<Repack, Failure> {
     match form {
         "int4_g32" => Repack::int4_g32().ok_or("int4_g32 weight form unavailable".into()),
         "mxfp8" => Repack::mxfp8().ok_or("mxfp8 weight form unavailable".into()),
+        "ec_mxfp8" => Repack::ec_mxfp8().ok_or("ec_mxfp8 weight form unavailable".into()),
         other => {
             let form = named(other)
                 .filter(|f| f.packs())
@@ -329,7 +345,7 @@ fn fits_placement(target: Repack, dims: MatrixDims, placement: Placement, parts:
     }
 }
 
-type Upgrade = (Repack, MatrixDims, &'static dyn Load);
+type Upgrade = (Repack, Option<Repack>, MatrixDims, &'static dyn Load);
 
 fn is_ragged(placement: Placement) -> bool {
     matches!(
@@ -392,9 +408,21 @@ fn settle_upgrades(
     }
     let revert_all = |forms: &mut [&'static dyn Load], upgrades: &mut [Option<Upgrade>]| {
         for (i, slot) in upgrades.iter_mut().enumerate() {
-            if let Some((_, _, src)) = slot.take() {
+            if let Some((_, _, _, src)) = slot.take() {
                 forms[i] = src;
             }
+        }
+    };
+    let step_down = |forms: &mut [&'static dyn Load], i: usize, slot: &mut Option<Upgrade>| {
+        let Some((_, fallback, dims, src)) = *slot else {
+            return;
+        };
+        if let Some(fb) = fallback {
+            forms[i] = fb.form;
+            *slot = Some((fb, None, dims, src));
+        } else {
+            forms[i] = src;
+            *slot = None;
         }
     };
     loop {
@@ -417,16 +445,15 @@ fn settle_upgrades(
             degraded_split(before_p, after_p) || !fits_placement(target, dims, after_p, parts)
         };
         let bad_ragged = upgrades.iter().enumerate().any(|(i, u)| {
-            u.is_some_and(|(t, d, _)| is_ragged(base.weights[i].ty.placement) && bad(i, t, d))
+            u.is_some_and(|(t, _, d, _)| is_ragged(base.weights[i].ty.placement) && bad(i, t, d))
         });
         let mut reverted = false;
         for (i, slot) in upgrades.iter_mut().enumerate() {
-            let Some((target, dims, src)) = *slot else {
+            let Some((target, _, dims, _)) = *slot else {
                 continue;
             };
             if bad(i, target, dims) && (!bad_ragged || is_ragged(base.weights[i].ty.placement)) {
-                forms[i] = src;
-                *slot = None;
+                step_down(forms, i, slot);
                 reverted = true;
             }
         }
@@ -435,12 +462,10 @@ fn settle_upgrades(
                 return;
             }
             for (i, slot) in upgrades.iter_mut().enumerate() {
-                let Some((_, _, src)) = *slot else {
-                    continue;
-                };
-                if after.graph.weights[i].ty.placement != base.weights[i].ty.placement {
-                    forms[i] = src;
-                    *slot = None;
+                if slot.is_some()
+                    && after.graph.weights[i].ty.placement != base.weights[i].ty.placement
+                {
+                    step_down(forms, i, slot);
                     reverted = true;
                 }
             }
@@ -457,7 +482,7 @@ fn repack_matching(
     mut bundle: crate::Bundle,
     parts: &Parts,
     moe: MoeShard,
-    pick: impl Fn(usize, &[PathSeg]) -> Option<Repack>,
+    pick: impl Fn(usize, &[PathSeg]) -> [Option<Repack>; 2],
 ) -> Result<crate::Bundle, Failure> {
     let single = Parts::even(1);
     let parts = if parts.ranks() == 0 { &single } else { parts };
@@ -478,26 +503,34 @@ fn repack_matching(
         }
         let src = pins.form(&w.path);
         let placement = base.as_ref().map(|s| s.graph.weights[idx].ty.placement);
-        let picked = pick(idx, &w.path).and_then(|t| {
-            if !is_repackable_source(src.name()) || src.name() == t.form.name() {
-                return None;
-            }
-            let dims = fixed_shape(&bundle.graph, &w.ty.shape.0)?;
-            let fits = match (parts.ranks() > 1, placement) {
-                (false, _) => fits_placement(t, dims, Placement::Replicated, parts),
-                // Defer ragged splits so sharder can pick aligned groups.
-                (true, Some(p)) if is_ragged(p) => {
-                    (dims.0.is_none() || t.form.name() == "mxfp8") && t.fits(dims.1)
+        let dims = fixed_shape(&bundle.graph, &w.ty.shape.0);
+        let picked = dims.and_then(|dims| {
+            let cands = pick(idx, &w.path);
+            let eligible = |t: Repack| {
+                if !is_repackable_into(src.name(), t.form.name()) || src.name() == t.form.name() {
+                    return false;
                 }
-                (true, Some(p)) => fits_placement(t, dims, p, parts),
-                (true, None) => false,
+                match (parts.ranks() > 1, placement) {
+                    (false, _) => fits_placement(t, dims, Placement::Replicated, parts),
+                    // Defer ragged splits so sharder can pick aligned groups.
+                    (true, Some(p)) if is_ragged(p) => {
+                        (dims.0.is_none() || t.form.name() == "mxfp8") && t.fits(dims.1)
+                    }
+                    (true, Some(p)) => fits_placement(t, dims, p, parts),
+                    (true, None) => false,
+                }
             };
-            fits.then_some((t, dims))
+            if let Some(first) = cands[0].filter(|&t| eligible(t)) {
+                let fb = cands[1].filter(|&t| eligible(t));
+                Some((first, fb, dims))
+            } else {
+                cands[1].filter(|&t| eligible(t)).map(|t| (t, None, dims))
+            }
         });
         match picked {
-            Some((target, dims)) => {
+            Some((target, fb, dims)) => {
                 forms.push(target.form);
-                upgrades[idx] = Some((target, dims, src));
+                upgrades[idx] = Some((target, fb, dims, src));
             }
             None => forms.push(src),
         }
@@ -545,13 +578,21 @@ pub(crate) fn repack_weights(
         return Ok(bundle);
     }
     let weight = weight.map(weight_repack).transpose()?;
+    let fallback = weight
+        .filter(|w| w.form.name() == "ec_mxfp8")
+        .and_then(|_| Repack::mxfp8_body());
     let head = head.map(head_repack).transpose()?;
     let matmuls = weight.map(|_| bundle.graph.matmul_weights());
     repack_matching(bundle, parts, moe, |idx, path| {
         if is_head(path) {
-            return head.or_else(|| weight.filter(|_| matmuls.as_ref().is_some_and(|m| m[idx])));
+            if let Some(h) = head {
+                return [Some(h), None];
+            }
+            let ok = matmuls.as_ref().is_some_and(|m| m[idx]);
+            return [weight.filter(|_| ok), fallback.filter(|_| ok)];
         }
-        weight.filter(|_| matmuls.as_ref().is_some_and(|m| m[idx]) && !keep_float(path))
+        let ok = matmuls.as_ref().is_some_and(|m| m[idx]) && !keep_float(path);
+        [weight.filter(|_| ok), fallback.filter(|_| ok)]
     })
 }
 
@@ -661,7 +702,7 @@ pub(crate) fn repack_weight(
         Weight::Floats(_) => target.name() == "f32",
         Weight::Packed(src, _) | Weight::Filed(src, _) => src.name() == target.name(),
     };
-    if !target.packs() || same {
+    if !can_repack_into(target) || same {
         return Ok(w);
     }
     let held = match w.held(Reads::default())? {
@@ -737,6 +778,46 @@ pub(crate) fn run_chunks<S: Send>(
     });
 }
 
+/// Packs a `[r_cnt, c_cnt]` window into `ec_mxfp8` without f32 staging.
+fn repack_ec_mxfp8(src: Source<'_>, stride: usize, [r0, r_cnt, c0, c_cnt]: [usize; 4]) -> Vec<u8> {
+    let row_out = (c_cnt / 32) * 33;
+    if let Source::Form(f, b) = src
+        && f.name() == "mxfp8"
+        && c0.is_multiple_of(32)
+        && stride.is_multiple_of(32)
+    {
+        if r0 == 0 && c0 == 0 && c_cnt == stride && b.len() == r_cnt * row_out {
+            return tessera_engine::ec_mxfp8::pack_mxfp8(b, r_cnt, c_cnt);
+        }
+        let src_row = (stride / 32) * 33;
+        let col_off = (c0 / 32) * 33;
+        let mut raw = vec![0u8; r_cnt * row_out];
+        for r in 0..r_cnt {
+            let s = (r0 + r) * src_row + col_off;
+            raw[r * row_out..(r + 1) * row_out].copy_from_slice(&b[s..s + row_out]);
+        }
+        return tessera_engine::ec_mxfp8::pack_mxfp8(&raw, r_cnt, c_cnt);
+    }
+    let mut raw = vec![0u8; r_cnt * row_out];
+    let threads = std::thread::available_parallelism()
+        .map_or(4, |n| n.get())
+        .min(r_cnt);
+    let tile = (r_cnt / (threads * 4)).clamp(1, 64);
+    run_chunks(
+        &mut raw,
+        tile * row_out,
+        threads,
+        || (),
+        |_, ci, chunk| {
+            let start_r = r0 + ci * tile;
+            for (dr, row_dst) in chunk.chunks_exact_mut(row_out).enumerate() {
+                src.pack_mxfp8_row(start_r + dr, c0, stride, c_cnt, row_dst);
+            }
+        },
+    );
+    tessera_engine::ec_mxfp8::pack_mxfp8(&raw, r_cnt, c_cnt)
+}
+
 /// Packs a `[r_cnt, c_cnt]` window into `target` in parallel.
 fn repack_2d(
     src: Source<'_>,
@@ -746,6 +827,9 @@ fn repack_2d(
 ) -> Vec<u8> {
     if r_cnt == 0 || c_cnt == 0 {
         return Vec::new();
+    }
+    if target.name() == "ec_mxfp8" && c_cnt.is_multiple_of(tessera_engine::ec_mxfp8::CHUNK) {
+        return repack_ec_mxfp8(src, stride, [r0, r_cnt, c0, c_cnt]);
     }
     if target.bytes(0) != 0 || !c_cnt.is_multiple_of(target.block()) {
         let mut all = vec![0.0f32; r_cnt * c_cnt];

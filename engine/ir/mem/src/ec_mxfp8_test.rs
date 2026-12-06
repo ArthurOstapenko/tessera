@@ -201,3 +201,39 @@ fn rejects_malformed() {
     huge_hdr[64..320].fill(1);
     assert_eq!(EcMxfp8.count(&huge_hdr), None);
 }
+
+#[test]
+fn share_cols_and_par() {
+    assert!(EcMxfp8.shares(&[16, 8192], 1, 2048));
+    assert!(!EcMxfp8.shares(&[16, 8192], 1, 256));
+    let mut rng = 777u64;
+    let (rows, cols) = (4usize, 8192usize);
+    let data: Vec<f32> = (0..rows * cols).map(|_| gaussian_like(&mut rng)).collect();
+    let packed = pack_matrix(&data, rows, cols);
+    let whole = EcMxfp8.unpack_all(&packed);
+    for (first, count) in [(0usize, 2048usize), (512, 2048), (6144, 2048)] {
+        let part = EcMxfp8
+            .share(&packed, [rows, cols, 1], [first, count])
+            .expect("axis-1 slice");
+        assert!(EcMxfp8.fits_shape(&[rows, count], &part));
+        let got = EcMxfp8.unpack_all(&part);
+        for r in 0..rows {
+            for c in 0..count {
+                let want = whole[r * cols + first + c];
+                assert_eq!(got[r * count + c].to_bits(), want.to_bits());
+            }
+        }
+    }
+    // Exercise parallel multi-row packer (`>= 262_144` elements).
+    let (pr, pc) = (64usize, 4096usize);
+    let big: Vec<f32> = (0..pr * pc).map(|_| gaussian_like(&mut rng)).collect();
+    let raw = MXFP8.pack(&big);
+    let p_ec = pack_mxfp8(&raw, pr, pc);
+    assert!(EcMxfp8.fits_shape(&[pr, pc], &p_ec));
+    let want = MXFP8.unpack_all(&raw);
+    let got = EcMxfp8.unpack_all(&p_ec);
+    assert_eq!(want.len(), got.len());
+    for (i, (&a, &b)) in want.iter().zip(&got).enumerate() {
+        assert_eq!(a.to_bits(), b.to_bits(), "par mismatch at {i}");
+    }
+}

@@ -94,7 +94,7 @@ pub use tessera_lower::{
     Report, SITES, Settings, Site, Tag, Weight, WeightShare, form, kept_row_widths, knobs, labels,
     rules,
 };
-pub use tessera_mem::{block, form as storage, mxfp8, trellis};
+pub use tessera_mem::{block, ec_mxfp8, form as storage, mxfp8, trellis};
 // The front end's name for `mtp`.
 pub use tessera_models::mtp as mtp_model;
 pub use tessera_models::*;

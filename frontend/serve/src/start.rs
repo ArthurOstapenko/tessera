@@ -253,7 +253,7 @@ impl Options {
             }
             "--head-dtype" => {
                 let form = tessera_engine::form::named(&value)?;
-                if !form.packs() || form.name() == "int4" {
+                if (!form.packs() && form.name() != "ec_mxfp8") || form.name() == "int4" {
                     return None;
                 }
                 self.head_dtype = Some(form.name().into());

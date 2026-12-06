@@ -45,7 +45,7 @@ fn flags_pick_entries() {
     assert_eq!((kept(&o, bf16), kept(&o, Pins::default())), ("bf16", "fp8"));
     assert!(o.flag("--head-dtype", "bogus".into()).is_none());
     assert!(o.flag("--head-dtype", "int4".into()).is_none());
-    o.flag("--head-dtype", "int4_g32".into()).unwrap();
+    let _ = ["ec_mxfp8", "int4_g32"].map(|d| o.flag("--head-dtype", d.into()).unwrap());
     assert_eq!(o.head_dtype.as_deref(), Some("int4_g32"));
     let base = Pins::all(BF16_FORM).pin("*.down", BF16_FORM);
     let pinned = |pins| {

@@ -49,6 +49,7 @@ pub(crate) struct Pager<D: Device> {
     /// Whether cross-rank sums share the bus with copies.
     shared_bus: bool,
     lending: Lending,
+    stale_desc: bool,
 }
 
 impl<D: Device> Pager<D> {
@@ -56,27 +57,53 @@ impl<D: Device> Pager<D> {
     pub(crate) fn open(
         ctx: &D,
         plan: &Plan,
+        held: &tessera_run::held::Held,
         budget: u64,
         streams: bool,
         forecast: Box<dyn Forecast>,
     ) -> Result<Option<Self>, Error> {
-        let planned: u64 = plan.buffers.iter().map(|b| *b as u64).sum();
+        let min_plan = held.split_var_weights(plan, false);
+        let planned_min: u64 = min_plan.buffers.iter().map(|b| *b as u64).sum();
+        let planned_worst: u64 = plan.buffers.iter().map(|b| *b as u64).sum();
+        let planned = if streams { planned_worst } else { planned_min };
         if planned <= budget {
             return Ok(None);
         }
         let Some(layout) = Layout::build(plan) else {
             return Ok(None);
         };
-        let rewritten = layout.rewrite(plan);
-        let non_paged: u64 = rewritten.buffers.iter().map(|b| *b as u64).sum();
-        let reserve = RESERVE.min(budget / 8);
-        if non_paged.saturating_add(reserve) >= budget {
+        if layout.by_weight.keys().any(|&w| held.has_weight(w)) {
             return Ok(None);
         }
+        let rewritten = layout.rewrite(plan);
+        let non_paged_worst: u64 = rewritten.buffers.iter().map(|b| *b as u64).sum();
+        let non_paged_est: u64 = held
+            .split_var_weights(&rewritten, true)
+            .buffers
+            .iter()
+            .map(|b| *b as u64)
+            .sum();
+        let non_paged_min: u64 = held
+            .split_var_weights(&rewritten, false)
+            .buffers
+            .iter()
+            .map(|b| *b as u64)
+            .sum();
+        let reserve = RESERVE.min(budget / 8);
+        let non_paged = [non_paged_worst, non_paged_est, non_paged_min]
+            .into_iter()
+            .find(|&n| n.saturating_add(reserve) < budget);
+        let Some(non_paged) = non_paged else {
+            return Ok(None);
+        };
         if !streams {
-            return Err(Error::Streaming { planned, budget });
+            return Err(Error::Streaming {
+                planned: planned_min,
+                budget,
+            });
         }
         let avail = (budget - non_paged - reserve) as usize;
+        let ring_avail = budget.saturating_sub(non_paged_worst + reserve) as usize;
         let total_paged: usize = layout.specs.iter().map(|s| s.experts * s.stride).sum();
         let total_experts: usize = layout.specs.iter().map(|s| s.experts).sum();
         let hits_bytes = (total_experts * 4).max(16);
@@ -99,7 +126,7 @@ impl<D: Device> Pager<D> {
                 .max()
                 .unwrap_or(0);
             let need = forecast.parts() * slots * widest;
-            if need <= ring_bytes || need > avail {
+            if need <= ring_bytes || need > ring_avail {
                 break;
             }
             ring = Ring {
@@ -161,11 +188,17 @@ impl<D: Device> Pager<D> {
             sizes: HashMap::new(),
             shared_bus: false,
             lending: Lending::default(),
+            stale_desc: false,
         }))
     }
 
     pub(crate) fn vram_bytes(&self) -> u64 {
         self.vram_bytes
+    }
+
+    /// Non-shrinkable pager VRAM (hits table and staging ring).
+    pub(crate) fn fixed_vram_bytes(&self) -> u64 {
+        self.vram_bytes - self.vram_pool.as_ref().map_or(0, |p| p.size() as u64)
     }
 
     /// Drops retained metadata when a plan is evicted.
@@ -225,9 +258,15 @@ impl<D: Device> Pager<D> {
         ctx: &D,
         tail: Option<(u64, usize, usize)>,
     ) -> Result<(), Error> {
+        if self.stale_desc {
+            self.repair_host_descs(ctx)?;
+        }
         let mut lending = std::mem::take(&mut self.lending);
         let fitted = lending.fit(ctx, tail, |idx| self.source(idx));
         self.lending = lending;
+        if fitted.is_err() {
+            self.stale_desc = true;
+        }
         fitted
     }
 
@@ -345,9 +384,38 @@ impl<D: Device> Pager<D> {
         Ok(true)
     }
 
-    /// Gives up hot slots until `plan` fits in `budget`.
-    pub(crate) fn fit(&mut self, ctx: &D, plan: &Plan, budget: u64) -> Result<(), Error> {
-        let need: u64 = plan.buffers.iter().map(|b| *b as u64).sum();
+    /// Rewrites expert descriptors to host buffers after failed shrink.
+    fn repair_host_descs(&mut self, ctx: &D) -> Result<(), Error> {
+        ctx.finish()?;
+        self.moves.land();
+        for entry in &mut self.entries {
+            entry.slot_of.fill(None);
+            entry.resident = 0;
+            if entry.desc_ptr == 0 {
+                continue;
+            }
+            let stride = entry.spec.stride;
+            let mut deltas = Vec::with_capacity(entry.spec.experts * 8);
+            for m in 0..entry.spec.experts {
+                let at = entry.host_buf.device_ptr() + (m * stride) as u64;
+                deltas.extend(at.wrapping_sub(entry.desc_ptr).to_le_bytes());
+            }
+            ctx.upload(entry.desc_ptr + TABLE as u64, &deltas)?;
+        }
+        if let Some(pool) = self.vram_pool.take() {
+            self.vram_bytes = self.vram_bytes.saturating_sub(pool.size() as u64);
+        }
+        self.staging.reaim();
+        self.lending.reset();
+        self.stale_desc = false;
+        Ok(())
+    }
+
+    /// Shrinks the resident expert cache so `need + vram_bytes <= budget`.
+    pub(crate) fn fit_need(&mut self, ctx: &D, need: u64, budget: u64) -> Result<(), Error> {
+        if self.stale_desc {
+            self.repair_host_descs(ctx)?;
+        }
         let Some(pool) = &self.vram_pool else {
             return Ok(());
         };
@@ -371,10 +439,15 @@ impl<D: Device> Pager<D> {
         // Copies in flight target the old slots.
         ctx.finish()?;
         self.moves.land();
+        self.stale_desc = true;
         self.vram_pool = None;
-        let pool = match used > 0 {
-            true => Some(DeviceBuffer::alloc(ctx, used)?),
-            false => None,
+        self.vram_bytes = fixed;
+        let (pool, alloc_err, counts, used) = match used > 0 {
+            true => match DeviceBuffer::alloc(ctx, used) {
+                Ok(p) => (Some(p), None, counts, used),
+                Err(e) => (None, Some(e), vec![0; self.entries.len()], 0),
+            },
+            false => (None, None, counts, 0),
         };
         let base = pool.as_ref().map_or(0, DeviceBuffer::device_ptr);
         let mut offset = 0usize;
@@ -419,6 +492,10 @@ impl<D: Device> Pager<D> {
         self.vram_bytes = fixed + used as u64;
         self.staging.reaim();
         self.lending.reset();
+        self.stale_desc = false;
+        if let Some(err) = alloc_err {
+            return Err(err.into());
+        }
         let gib = |bytes: usize| bytes as f64 / (1u64 << 30) as f64;
         eprintln!(
             "tessera: expert VRAM cache {:.1} GiB -> {:.1} GiB for a larger plan",
@@ -566,7 +643,7 @@ pub(crate) fn prepare<'a, D: Device>(
             true => Box::new(Dense::default()),
             false => Box::new(Unknown),
         };
-        *pager = Pager::open(ctx, plan, limit, base.streams, forecast)?;
+        *pager = Pager::open(ctx, plan, &base.held, limit, base.streams, forecast)?;
     }
     match (pager.as_mut(), base.budget) {
         (Some(p), Some(_)) => {
@@ -577,16 +654,16 @@ pub(crate) fn prepare<'a, D: Device>(
     }
 }
 
-/// Fits `pager` to `plan` and `budget`, returning beside bytes.
+/// Fits `pager` to `need` and `budget`, returning beside bytes.
 pub(crate) fn fit<D: Device>(
     pager: &mut Option<Pager<D>>,
     ctx: &D,
-    plan: &Plan,
+    need: u64,
     budget: Option<u64>,
 ) -> Result<u64, Error> {
     match (pager.as_mut(), budget) {
         (Some(p), Some(limit)) => {
-            p.fit(ctx, plan, limit)?;
+            p.fit_need(ctx, need, limit)?;
             Ok(p.vram_bytes())
         }
         _ => Ok(0),

@@ -197,6 +197,10 @@ pub(crate) fn reused_plan_bytes(base: &Plan, plan: &Plan) -> u64 {
 
 /// Net extra weight bytes `plan` adds over `base`.
 pub fn stage_plan_delta(base: &Plan, plan: &Plan) -> u64 {
+    let held = crate::held::Held::default();
+    let base = held.split_var_weights(base, true);
+    let plan = held.split_var_weights(plan, true);
+    let (base, plan) = (base.as_ref(), plan.as_ref());
     type Key = (u32, Option<u8>, usize);
     let collect = |p: &Plan| -> Vec<(u32, usize, std::collections::HashSet<Key>)> {
         let mut by_buf: Vec<std::collections::HashSet<Key>> =
@@ -359,7 +363,8 @@ pub fn stage_fits(
     (fk, fc, fp): (u64, u64, u64),
     (knob_reserve, held_reserve): (u64, u64),
 ) -> Option<u64> {
-    if net_extra == 0 {
+    let pending = runner.held().pending_var_bytes();
+    if net_extra == 0 && pending == 0 {
         return Some(0);
     }
     let Some(budget) = runner.base().budget() else {
@@ -368,15 +373,16 @@ pub fn stage_fits(
     let platform = runner.platform();
     let beside = runner.base().beside.saturating_add(runner.base().stage);
     let (bw, bk, bc, bp) = plan_parts(runner.plan());
-    let rounded_base = [bw, bk, bc, bp, beside]
+    let rounded_base = [bw, pending, bk, bc, bp, beside]
         .into_iter()
         .fold(0u64, u64::saturating_add);
     let base_bytes = runner
         .held()
         .total()
+        .saturating_add(pending)
         .saturating_add(beside)
         .max(rounded_base)
-        .max(runner.base().planned());
+        .max(runner.base().planned().saturating_add(pending));
     // Growth allocates a replacement while old buffers stay live.
     let grow = |full: u64, base: u64| {
         if full > base {
@@ -568,6 +574,8 @@ impl Counter {
     }
 
     fn count(&mut self, plan: &Plan) {
+        let plan = crate::held::Held::default().split_var_weights(plan, true);
+        let plan = plan.as_ref();
         let mut owned = vec![0u8; plan.buffers.len()];
         for l in &plan.weights {
             owned[l.slot.buffer as usize] = 1;
@@ -610,7 +618,13 @@ impl Counter {
         let largest = plan
             .weights
             .iter()
-            .map(|l| l.bytes() as u64)
+            .map(|l| {
+                if l.part.is_none() && crate::held::is_var_weight(l.slot.form.name()) {
+                    crate::held::est_var_bytes(l.slot) as u64
+                } else {
+                    l.bytes() as u64
+                }
+            })
             .max()
             .unwrap_or(0);
         self.held_largest = self.held_largest.max(largest);
@@ -671,13 +685,17 @@ pub fn probe_draft_peak(
     (slots, context, block, max_prefill): (usize, usize, usize, Option<usize>),
 ) -> u64 {
     use tessera_graph::DimName::{Context, Picks, Rows, Segments, Seqs};
+    let pending = runner.held().pending_var_bytes();
     let beside = runner.base().beside + runner.base().stage;
-    let peak = runner
-        .base()
-        .planned()
-        .max(runner.held().total().saturating_add(beside));
+    let peak = runner.base().planned().saturating_add(pending).max(
+        runner
+            .held()
+            .total()
+            .saturating_add(pending)
+            .saturating_add(beside),
+    );
     let (bw, bk, bc, bp) = plan_parts(runner.plan());
-    let (mut max_w, mut max_k, mut max_c, mut max_p) = (bw, bk, bc, bp);
+    let (mut max_w, mut max_k, mut max_c, mut max_p) = (bw.saturating_add(pending), bk, bc, bp);
     let chip = &device.platform.arch;
     let knob_rows = (0..=slots)
         .map(|rows| {

@@ -143,3 +143,56 @@ fn release_subset_weights() {
         4096
     );
 }
+
+#[test]
+fn stage_var_disjoint() {
+    let ec = tessera_lower::form::named("ec_mxfp8").unwrap();
+    let mut comp = tessera_lower::Slot::floats(0, 64 * 512);
+    (comp.form, comp.dims, comp.shape) = (ec, 2, [64, 512, 0, 0]);
+    let mut plain = tessera_lower::Slot::floats(0, 4);
+    plain.offset = comp.bytes().next_multiple_of(256);
+    let mk = |weight, slot| tessera_lower::Loaded {
+        weight,
+        slot,
+        share: None,
+        part: None,
+        bytes: None,
+    };
+    let mixed = Plan {
+        weights: vec![mk(0, comp), mk(1, plain)],
+        buffers: vec![plain.offset + 256],
+        ..Plan::default()
+    };
+    let mut held = Held::default();
+    let alloc = |z, b, _| Ok(Buffer::new(z, Host::new(b)));
+    held.stage_weights(&mixed, alloc).unwrap();
+    let split = held.split_var_weights(&mixed, false);
+    let reuse = held.reuse_weights(split.as_ref(), |_, _| None).into_owned();
+    held.bind(&reuse, alloc).unwrap();
+    let [sa, sb] = [reuse.weights[0].slot, reuse.weights[1].slot];
+    assert_ne!(
+        held.bound_indices()[sa.buffer as usize],
+        held.bound_indices()[sb.buffer as usize]
+    );
+    let small = tessera_mem::ec_mxfp8::pack_matrix(&vec![1.0; 64 * 512], 64, 512);
+    let buf = Buffer::new(0, Host::new(small.len()));
+    held.replace_var_weight(0, sa, buf, &small).unwrap();
+    assert_eq!(held.span(sa), small.len());
+    held.upload(sb, &[0u8; 16]).unwrap();
+
+    // Staged whole weight must not overwrite active shard.
+    let mut whole = tessera_lower::Slot::floats(0, 128 * 512);
+    (whole.form, whole.dims, whole.shape) = (ec, 2, [128, 512, 0, 0]);
+    let extra = Plan {
+        weights: vec![mk(0, whole)],
+        buffers: vec![whole.bytes()],
+        ..Plan::default()
+    };
+    held.stage_weights(&extra, alloc).unwrap();
+    let big = tessera_mem::ec_mxfp8::pack_matrix(&vec![2.0; 128 * 512], 128, 512);
+    held.replace_var_places(0, whole.bytes(), &big, |z, n| {
+        Ok(Buffer::new(z, Host::new(n)))
+    })
+    .unwrap();
+    assert_eq!(held.bytes(sa).unwrap(), small);
+}

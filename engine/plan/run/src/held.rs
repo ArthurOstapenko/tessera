@@ -12,14 +12,17 @@ pub use stage::check_repack_alloc;
 /// Bytes a buffer holds at least, as zero-byte allocations fail.
 const LEAST: usize = 4;
 
+pub(crate) use crate::held_var::est_var_bytes;
+pub use crate::held_var::is_var_weight;
+
 type WeightKey = (u32, Option<u8>);
 
 /// One weight or kept entry's span inside a held buffer.
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Place {
-    buffer: usize,
-    offset: usize,
-    bytes: usize,
+pub(crate) struct Place {
+    pub(crate) buffer: usize,
+    pub(crate) offset: usize,
+    pub(crate) bytes: usize,
 }
 
 /// Copies `len` bytes from `src` at `src_at` into `dst`.
@@ -71,23 +74,29 @@ pub enum Holds {
 #[derive(Default)]
 pub struct Held {
     /// Every live buffer.
-    all: Vec<Buffer>,
+    pub(crate) all: Vec<Buffer>,
     /// Each weight's places in `all`, by `(weight, part)`.
-    weights: HashMap<WeightKey, Vec<Place>>,
+    pub(crate) weights: HashMap<WeightKey, Vec<Place>>,
+    /// Exact allocated bytes for uploaded variable-size weights.
+    pub(crate) var_weights: HashMap<(u32, Option<u8>, usize), usize>,
+    /// Estimated allocated bytes for bound variable-size weights.
+    pub(crate) var_est: HashMap<(u32, Option<u8>, usize), usize>,
+    /// Descriptor byte sizes for paged weights bound via `sized`.
+    pub(crate) paged_slots: HashMap<WeightKey, usize>,
     /// Each kept tensor's place in `all`, by kept index.
-    kept: HashMap<u32, Place>,
+    pub(crate) kept: HashMap<u32, Place>,
     /// Accessible bytes of each kept `(buffer, offset)`.
-    kept_spans: HashMap<(usize, usize), usize>,
+    pub(crate) kept_spans: HashMap<(usize, usize), usize>,
     /// The page table, when kept rows are paged.
-    table: Option<usize>,
+    pub(crate) table: Option<usize>,
     /// Zero-initialized counter buffer shared across split-K kernels.
-    counters: Option<usize>,
+    pub(crate) counters: Option<usize>,
     /// Grow-only scratch buffers in `all`, per zone and control flag.
-    scratch: HashMap<(u32, bool), Vec<usize>>,
+    pub(crate) scratch: HashMap<(u32, bool), Vec<usize>>,
     /// Where each of the plan's buffers lies in `all`.
-    bound: Vec<usize>,
+    pub(crate) bound: Vec<usize>,
     /// Bumped whenever `all` allocates, replaces, or compacts a buffer.
-    generation: u64,
+    pub(crate) generation: u64,
     /// True once any weight bytes have been uploaded into `all`.
     weights_loaded: bool,
 }
@@ -208,8 +217,9 @@ impl Held {
 
     /// Raw packed bytes of `slot`, copied onto the host.
     pub fn bytes(&self, slot: Slot) -> Result<Vec<u8>, Error> {
-        let (start, len) = (slot.start(), slot.bytes());
+        let start = slot.start();
         let backing = self.get(slot).backing();
+        let len = slot.bytes().min(backing.bytes().saturating_sub(start));
         if let Some(all) = backing.mapped() {
             return Ok(all[start..start + len].to_vec());
         }
@@ -431,6 +441,11 @@ impl Held {
                 }
             }
         }
+        for o in &mut out.outputs {
+            if let Some(&off) = remap.get(&(o.slot.buffer, o.slot.offset)) {
+                o.slot.offset = off;
+            }
+        }
         Cow::Owned(out)
     }
 
@@ -478,10 +493,26 @@ impl Held {
     ) -> Result<bool, Error> {
         let count = plan.buffers.len();
         let mut weights: Vec<Vec<(WeightKey, usize, usize)>> = vec![Vec::new(); count];
+        let mut var_only = vec![false; count];
         for l in &plan.weights {
-            let bytes = sized(l.weight, l.part).unwrap_or_else(|| l.bytes());
+            let custom = sized(l.weight, l.part);
+            if let Some(desc) = custom {
+                self.paged_slots.insert((l.weight, l.part), desc);
+            }
+            let bytes = custom.unwrap_or_else(|| l.bytes());
             let entry = ((l.weight, l.part), l.slot.start(), bytes);
-            weights[l.slot.buffer as usize].push(entry);
+            let b = l.slot.buffer as usize;
+            let is_var = l.part.is_none() && is_var_weight(l.slot.form.name());
+            if is_var {
+                self.var_est
+                    .insert((l.weight, l.part, bytes), est_var_bytes(l.slot));
+            }
+            if weights[b].is_empty() && is_var {
+                var_only[b] = true;
+            } else if !is_var {
+                var_only[b] = false;
+            }
+            weights[b].push(entry);
         }
         let mut kept: Vec<Vec<(u32, usize)>> = vec![Vec::new(); count];
         for &(index, slot) in &plan.kept {
@@ -496,7 +527,14 @@ impl Held {
             let is_table = plan.table.is_some_and(|s| s.buffer as usize == b);
             let is_counters = plan.counters.is_some_and(|s| s.buffer as usize == b);
             let at = if !weights[b].is_empty() {
-                self.bind_weights(zone, bytes, &weights[b], &mut alloc)?
+                let lazy = var_only[b]
+                    && weights[b].len() == 1
+                    && !self.var_weights.contains_key(&(
+                        weights[b][0].0.0,
+                        weights[b][0].0.1,
+                        weights[b][0].2,
+                    ));
+                self.bind_weights(zone, bytes, &weights[b], lazy, &mut alloc)?
             } else if !kept[b].is_empty() {
                 let entries = kept_spans(&mut kept[b], bytes);
                 self.bind_kept(zone, bytes, &entries, &mut alloc, &mut replaced)?
@@ -520,7 +558,9 @@ impl Held {
         }
         for list in self.weights.values() {
             for p in list {
-                self.kept_spans.insert((p.buffer, p.offset), p.bytes);
+                let avail = self.all[p.buffer].bytes().saturating_sub(p.offset);
+                self.kept_spans
+                    .insert((p.buffer, p.offset), p.bytes.min(avail));
             }
         }
         Ok(replaced)
@@ -667,35 +707,44 @@ impl Held {
         }
     }
 
+    /// Held weight arena matching `zone`, `need`, and `entries`.
+    pub(crate) fn match_weight_buf(
+        &self,
+        zone: u32,
+        need: usize,
+        entries: &[(WeightKey, usize, usize)],
+    ) -> Option<usize> {
+        self.weights.get(&entries[0].0)?.iter().find_map(|p| {
+            let buf = &self.all[p.buffer];
+            if buf.zone != zone || buf.bytes() < need {
+                return None;
+            }
+            let matches = entries.iter().all(|&(key, offset, bytes)| {
+                let want = Place {
+                    buffer: p.buffer,
+                    offset,
+                    bytes,
+                };
+                self.weights
+                    .get(&key)
+                    .is_some_and(|list| list.contains(&want))
+            });
+            matches.then_some(p.buffer)
+        })
+    }
+
     /// Reuses a matching weight arena, else allocates and copies.
     fn bind_weights(
         &mut self,
         zone: u32,
         plan_bytes: usize,
         entries: &[(WeightKey, usize, usize)],
+        lazy: bool,
         alloc: &mut impl FnMut(u32, usize, Holds) -> Result<Buffer, Error>,
     ) -> Result<usize, Error> {
-        let need = plan_bytes.max(LEAST);
-        if let Some(places) = self.weights.get(&entries[0].0) {
-            for p in places {
-                let buf = &self.all[p.buffer];
-                if buf.zone != zone || buf.bytes() < need {
-                    continue;
-                }
-                let matches = entries.iter().all(|&(key, offset, bytes)| {
-                    let want = Place {
-                        buffer: p.buffer,
-                        offset,
-                        bytes,
-                    };
-                    self.weights
-                        .get(&key)
-                        .is_some_and(|list| list.contains(&want))
-                });
-                if matches {
-                    return Ok(p.buffer);
-                }
-            }
+        let need = if lazy { LEAST } else { plan_bytes.max(LEAST) };
+        if let Some(at) = self.match_weight_buf(zone, need, entries) {
+            return Ok(at);
         }
         let mut buf = alloc(zone, need, Holds::Weights)?;
         for &(key, offset, bytes) in entries {
@@ -705,7 +754,9 @@ impl Held {
                 .and_then(|list| list.iter().find(|p| p.bytes == bytes))
                 .copied();
             if let Some(src) = found {
-                copy_span(&self.all[src.buffer], src.offset, &mut buf, offset, bytes)?;
+                let avail = self.all[src.buffer].bytes().saturating_sub(src.offset);
+                let len = bytes.min(avail).min(buf.bytes().saturating_sub(offset));
+                copy_span(&self.all[src.buffer], src.offset, &mut buf, offset, len)?;
             }
         }
         let at = self.all.len();
@@ -857,7 +908,7 @@ fn plan_weight_entries(plan: &Plan) -> Vec<Vec<(WeightKey, usize, usize)>> {
 }
 
 /// Whether plan buffer `b` holds host inputs.
-fn is_control(plan: &Plan, b: usize) -> bool {
+pub(crate) fn is_control(plan: &Plan, b: usize) -> bool {
     plan.inputs.iter().any(|s| s.buffer as usize == b)
 }
 
@@ -873,7 +924,7 @@ pub(crate) fn scratch_size(bytes: usize) -> usize {
 }
 
 /// Computes each kept entry's byte span within its arena.
-fn kept_spans(items: &mut [(u32, usize)], total: usize) -> Vec<(u32, usize, usize)> {
+pub(crate) fn kept_spans(items: &mut [(u32, usize)], total: usize) -> Vec<(u32, usize, usize)> {
     items.sort_unstable_by_key(|&(_, offset)| offset);
     (0..items.len())
         .map(|i| {

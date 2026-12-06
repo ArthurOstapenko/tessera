@@ -300,6 +300,7 @@ impl<D: Device> Staging<D> {
 
     /// Makes the next run rewrite every batch's deltas.
     pub(crate) fn reaim(&mut self) {
+        self.open = false;
         for deltas in self.deltas.iter_mut().flatten() {
             deltas.desc = 0;
         }

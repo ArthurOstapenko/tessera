@@ -6,6 +6,7 @@ pub mod grid;
 pub mod held;
 #[cfg(test)]
 mod held_test;
+mod held_var;
 pub mod kernels;
 mod loopback;
 pub mod open;

@@ -17,7 +17,7 @@ use tessera_graph::DimName;
 use tessera_kv::{Move, PageCopy};
 use tessera_lower::form::Load;
 use tessera_lower::{
-    Arg, Extent, Filed, Knobs, Launch, Launching, Loaded, Plan, Shape, Share, Slot, Weight,
+    Arg, Extent, Filed, Knobs, Launch, Launching, Loaded, Plan, Shape, Slot, Weight,
 };
 use tessera_mem::{Tensor, View, copy};
 use tessera_profile::Profile;
@@ -163,27 +163,66 @@ impl Base {
 
     /// Validates staging `plan` against budget before mutating buffers.
     pub fn validate_stage(&self, plan: &Plan) -> Result<(), Error> {
+        let split = self.held.split_var_weights(plan, true);
+        let base = self.held.split_var_weights(&self.plan, true);
         let extra = self.beside + self.stage;
-        let held = self
-            .held
-            .total()
-            .saturating_add(self.held.stage_delta(plan));
-        let planned = held.max(crate::sizer::reused_plan_bytes(&self.plan, plan)) + extra;
+        let held = self.held.total() + self.held.pending_var_bytes() + self.held.stage_delta(plan);
+        let planned = held.max(crate::sizer::reused_plan_bytes(&base, &split)) + extra;
+        let raw = split.buffers.iter().map(|b| *b as u64).sum::<u64>() + extra;
+        self.check_budget(&split, planned.max(raw))
+    }
+
+    /// Checks `plan`'s zone and `planned` bytes against `self.budget`.
+    pub fn check_budget(&self, plan: &Plan, planned: u64) -> Result<(), Error> {
+        if plan.zoned() {
+            return Err(Error::Zones);
+        }
         match self.budget {
             Some(budget) if planned > budget => Err(Error::OverBudget { planned, budget }),
-            _ => self.validate(plan, extra),
+            _ => Ok(()),
         }
     }
 
     /// Checks `plan`'s zone and memory budget with `extra` bytes.
     pub fn validate(&self, plan: &Plan, extra: u64) -> Result<(), Error> {
-        if plan.zoned() {
-            return Err(Error::Zones);
+        let split = self.held.split_var_weights(plan, false);
+        let reused = self.held.reuse_weights(&split, |_, _| None);
+        let planned = self.held.plan_bytes(&reused, |_, _| None) + extra;
+        self.check_budget(&reused, planned)
+    }
+
+    /// Updates active plan buffer size for a resized variable weight.
+    pub fn set_plan_buf(&mut self, buffer: u32, need: usize) {
+        let b = buffer as usize;
+        if self.plan.buffers.get(b).is_some_and(|&cur| cur != need) {
+            Arc::make_mut(&mut self.plan).buffers[b] = need;
         }
-        let planned = plan.buffers.iter().map(|b| *b as u64).sum::<u64>() + extra;
-        match self.budget {
-            Some(budget) if planned > budget => Err(Error::OverBudget { planned, budget }),
-            _ => Ok(()),
+    }
+
+    /// Syncs active plan buffer sizes for matching variable weight slots.
+    pub fn sync_var_plan(&mut self, weight: u32, slot_bytes: usize, need: usize) {
+        let bufs: Vec<usize> = self
+            .plan
+            .weights
+            .iter()
+            .filter(|l| {
+                l.weight == weight
+                    && l.part.is_none()
+                    && l.bytes() == slot_bytes
+                    && crate::held::is_var_weight(l.slot.form.name())
+            })
+            .map(|l| l.slot.buffer as usize)
+            .collect();
+        if bufs
+            .iter()
+            .any(|&b| self.plan.buffers.get(b).is_some_and(|&c| c != need))
+        {
+            let plan = Arc::make_mut(&mut self.plan);
+            for b in bufs {
+                if let Some(cur) = plan.buffers.get_mut(b) {
+                    *cur = need;
+                }
+            }
         }
     }
 
@@ -641,6 +680,18 @@ pub trait Run {
         self.held_mut().upload(slot, bytes)
     }
 
+    /// Uploads packed bytes into held places of `(weight, part)`.
+    fn upload_held_weight(
+        &mut self,
+        weight: u32,
+        part: Option<u8>,
+        _slot: Slot,
+        slot_bytes: usize,
+        bytes: &[u8],
+    ) -> Result<(), Error> {
+        self.held_mut().upload_held(weight, part, slot_bytes, bytes)
+    }
+
     /// Uploads a weight as stored, widened where a slot differs.
     fn load_weight(&mut self, weight: u32, w: &Weight) -> Result<(), Error> {
         self.check_ready()?;
@@ -691,7 +742,7 @@ pub trait Run {
                             return Err(Error::WeightParts { weight, form, why });
                         }
                         None => {
-                            unpacked(self, weight, *form, bytes, share)?;
+                            crate::weights::unpacked(self, weight, *form, bytes, share)?;
                             if has_extra {
                                 load_extra_packed(self, weight, *form, bytes)?;
                             }
@@ -707,7 +758,7 @@ pub trait Run {
             for l in &loaded {
                 let slot = l.slot;
                 let same = slot.form.name() == form.name();
-                if !same && !slot.form.packs() {
+                if !same && !crate::weights::can_pack_slot(slot) {
                     let (form, into) = (form.name(), slot.form.name());
                     return Err(Error::WeightInto { weight, form, into });
                 }
@@ -726,8 +777,13 @@ pub trait Run {
                     self.upload_weight(weight, slot, slice_bytes)?;
                     continue;
                 }
-                let floats = form.unpack_all(slice_bytes);
-                self.write(slot, Tensor::f32(vec![slot.len], floats).view())?;
+                if crate::held::is_var_weight(slot.form.name()) {
+                    let packed = crate::weights::pack_slot_from(*form, slice_bytes, slot);
+                    self.upload_weight(weight, slot, &packed)?;
+                } else {
+                    let floats = form.unpack_all(slice_bytes);
+                    self.write(slot, Tensor::f32(vec![slot.len], floats).view())?;
+                }
             }
         }
         if has_extra {
@@ -773,6 +829,11 @@ pub trait Run {
         }
         let (axes, dims) = slot.axes();
         let packed = slot.form.pack_shape(&axes[..dims], &src.to_f32()?);
+        if crate::held::is_var_weight(slot.form.name())
+            && let Some(l) = self.plan().weights.iter().find(|l| l.slot == slot)
+        {
+            return self.upload_weight(l.weight, slot, &packed);
+        }
         self.held_mut().upload(slot, &packed)
     }
 
@@ -830,7 +891,7 @@ pub trait Run {
                     form: slot.form.name(),
                 });
             }
-            self.held_mut().upload(slot, &packed)?;
+            self.upload_weight(weight, slot, &packed)?;
         }
         let extra: Vec<Loaded> = (self.base().extra_weights.iter())
             .filter(|l| l.weight == weight)
@@ -852,8 +913,7 @@ pub trait Run {
                     form: l.slot.form.name(),
                 });
             }
-            self.held_mut()
-                .upload_held(weight, None, l.bytes(), &packed)?;
+            self.upload_held_weight(weight, None, l.slot, l.bytes(), &packed)?;
         }
         Ok(())
     }
@@ -930,43 +990,4 @@ fn filed<R: Run + ?Sized>(
         r.held_mut().upload(l.slot, &bytes[..len])?;
     }
     Ok(true)
-}
-
-/// A split the form cannot cut, decoded before the cut.
-fn unpacked<R: Run + ?Sized>(
-    r: &mut R,
-    weight: u32,
-    form: &dyn Load,
-    bytes: &[u8],
-    share: Share,
-) -> Result<(), Error> {
-    let all = form.unpack_all(bytes);
-    let step = (share.whole * share.inner).max(1);
-    let part_tensor;
-    let part = if let Some([first0, count0, whole0]) = share.outer_axis {
-        let per0 = all.len() / whole0.max(1);
-        let outer_mid = per0 / step;
-        let floats = Tensor::f32(vec![whole0, outer_mid, share.whole, share.inner], all);
-        part_tensor = floats;
-        part_tensor
-            .view()
-            .slice(0, first0, count0)
-            .slice(2, share.first, share.count)
-    } else {
-        let outer = all.len() / step;
-        part_tensor = Tensor::f32(vec![outer, share.whole, share.inner], all);
-        part_tensor.view().slice(1, share.first, share.count)
-    };
-    let slots: Vec<Slot> = (r.plan().weights.iter())
-        .filter(|l| l.weight == weight)
-        .map(|l| l.slot)
-        .collect();
-    for slot in slots {
-        if !slot.form.packs() {
-            let (form, axis) = (form.name(), share.axis);
-            return Err(Error::WeightSplit { weight, form, axis });
-        }
-        r.write(slot, part.clone())?;
-    }
-    Ok(())
 }

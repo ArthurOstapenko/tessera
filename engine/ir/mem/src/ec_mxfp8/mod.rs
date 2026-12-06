@@ -1,19 +1,20 @@
 //! Entropy-coded OCP MXFP8 weights with canonical Huffman exponents.
 
 use crate::form::{Form, Read, form};
-use crate::mxfp8::pack_mxfp8_scalar;
+mod pack;
+pub use pack::{pack_matrix, pack_mxfp8};
 use tessera_graph::{DType, E4M3, E8M0};
 
 /// Form name in registries and plans.
 pub const NAME: &str = "ec_mxfp8";
 /// Magic header tag `"ECM8"` in little-endian.
-const MAGIC: u32 = 0x384D_4345;
+pub(super) const MAGIC: u32 = 0x384D_4345;
 /// Fixed header size in bytes (16-byte aligned).
-const HEAD_BYTES: usize = 320;
+pub(super) const HEAD_BYTES: usize = 320;
 /// Elements in one fixed chunk (16 MXFP8 blocks).
 pub const CHUNK: usize = 512;
 /// Fixed bytes per 512-element chunk.
-const FIXED_CHUNK: usize = 272;
+pub(super) const FIXED_CHUNK: usize = 272;
 /// Max elements in a single-tile row.
 const MAX_SINGLE_TILE: usize = 7168;
 /// Tile width for wider rows.
@@ -22,12 +23,12 @@ const MULTI_TILE: usize = 4096;
 pub(crate) const RAW_SENTINEL: u8 = 0xFF;
 
 /// Elements per exponent tile for row width `k`.
-fn tile_width(k: usize) -> usize {
+pub(super) fn tile_width(k: usize) -> usize {
     if k <= MAX_SINGLE_TILE { k } else { MULTI_TILE }
 }
 
 /// Number of exponent tiles per row of width `k`.
-fn tile_count(k: usize) -> usize {
+pub(super) fn tile_count(k: usize) -> usize {
     if k == 0 { 0 } else { k.div_ceil(tile_width(k)) }
 }
 
@@ -55,10 +56,10 @@ pub(crate) struct Header {
 
 /// Canonical 8-bit length-limited Huffman table for 4-bit exponents.
 #[derive(Clone, Copy, Debug)]
-struct HuffTable {
-    codes: [u16; 16],
-    lens: [u8; 16],
-    lut: [u8; 256],
+pub(super) struct HuffTable {
+    pub(super) codes: [u16; 16],
+    pub(super) lens: [u8; 16],
+    pub(super) lut: [u8; 256],
 }
 
 fn read_u32(bytes: &[u8], at: usize) -> Option<u32> {
@@ -71,120 +72,15 @@ fn read_u64(bytes: &[u8], at: usize) -> Option<u64> {
     Some(u64::from_le_bytes(slice.try_into().ok()?))
 }
 
-fn write_u32(dst: &mut [u8], at: usize, val: u32) {
+pub(super) fn write_u32(dst: &mut [u8], at: usize, val: u32) {
     dst[at..at + 4].copy_from_slice(&val.to_le_bytes());
 }
 
-fn write_u64(dst: &mut [u8], at: usize, val: u64) {
+pub(super) fn write_u64(dst: &mut [u8], at: usize, val: u64) {
     dst[at..at + 8].copy_from_slice(&val.to_le_bytes());
 }
 
-/// Builds an optimal 8-bit length-limited canonical Huffman table via Package-Merge.
-fn build_huff(hist: &[u64; 16]) -> HuffTable {
-    let mut lens = [0u8; 16];
-    let mut syms: Vec<(u64, usize)> = hist
-        .iter()
-        .enumerate()
-        .filter(|&(_, &c)| c > 0)
-        .map(|(i, &c)| (c, i))
-        .collect();
-    if syms.is_empty() {
-        lens[0] = 1;
-    } else if syms.len() == 1 {
-        lens[syms[0].1] = 1;
-    } else {
-        syms.sort_by_key(|&(w, s)| (w, s));
-        let mut prev: Vec<(u64, [u8; 16])> = Vec::new();
-        for _ in 0..8 {
-            let mut items = Vec::with_capacity(syms.len() + prev.len() / 2);
-            for &(w, s) in &syms {
-                let mut counts = [0u8; 16];
-                counts[s] = 1;
-                items.push((w, counts));
-            }
-            for pair in prev.as_chunks::<2>().0 {
-                let mut counts = pair[0].1;
-                for (dst, &src) in counts.iter_mut().zip(&pair[1].1) {
-                    *dst += src;
-                }
-                items.push((pair[0].0.saturating_add(pair[1].0), counts));
-            }
-            items.sort_by_key(|&(w, _)| w);
-            prev = items;
-        }
-        for (_, counts) in prev.iter().take(2 * syms.len() - 2) {
-            for (dst, &c) in lens.iter_mut().zip(counts) {
-                *dst += c;
-            }
-        }
-    }
-    canonical_from_lens(lens).expect("package-merge produces a valid 8-bit prefix code")
-}
-
-/// Derives canonical LSB-first codes and LUT from `lens`.
-fn canonical_from_lens(lens: [u8; 16]) -> Option<HuffTable> {
-    let mut active = 0usize;
-    let mut single = 0usize;
-    let mut kraft = 0u32;
-    let mut bl_count = [0u32; 9];
-    for (s, &l) in lens.iter().enumerate() {
-        if l > 8 {
-            return None;
-        }
-        if l > 0 {
-            active += 1;
-            single = s;
-            kraft += 256u32 >> u32::from(l);
-            bl_count[usize::from(l)] += 1;
-        }
-    }
-    if active == 0 {
-        return None;
-    }
-    if active == 1 {
-        if lens[single] != 1 {
-            return None;
-        }
-        let lut = [((single as u8) << 4) | 1; 256];
-        return Some(HuffTable {
-            codes: [0u16; 16],
-            lens,
-            lut,
-        });
-    }
-    if kraft != 256 {
-        return None;
-    }
-    let mut next_code = [0u32; 9];
-    let mut code = 0u32;
-    for b in 1..=8 {
-        code = (code + bl_count[b - 1]) << 1;
-        next_code[b] = code;
-    }
-    let mut codes = [0u16; 16];
-    let mut lut = [0u8; 256];
-    for s in 0..16 {
-        let l = usize::from(lens[s]);
-        if l == 0 {
-            continue;
-        }
-        let msb = next_code[l];
-        next_code[l] += 1;
-        let mut lsb = 0u32;
-        for i in 0..l {
-            lsb = (lsb << 1) | ((msb >> i) & 1);
-        }
-        codes[s] = lsb as u16;
-        let step = 1usize << l;
-        let entry = ((s as u8) << 4) | (l as u8);
-        let mut idx = lsb as usize;
-        while idx < 256 {
-            lut[idx] = entry;
-            idx += step;
-        }
-    }
-    Some(HuffTable { codes, lens, lut })
-}
+use pack::canonical_from_lens;
 
 /// Parses an `ec_mxfp8` header.
 pub(crate) fn parse_header(bytes: &[u8]) -> Option<Header> {
@@ -206,197 +102,6 @@ pub(crate) fn parse_header(bytes: &[u8]) -> Option<Header> {
         exp_off,
         lut,
     })
-}
-
-/// Encodes one exponent tile into `dst`.
-fn encode_tile(raw_row: &[u8], ch0: usize, ch_cnt: usize, huff: &HuffTable, dst: &mut Vec<u8>) {
-    let mut lanes: [Vec<u8>; 32] = std::array::from_fn(|_| Vec::new());
-    let mut bb = [0u64; 32];
-    let mut nb = [0u32; 32];
-    for lc in 0..ch_cnt {
-        let ch = ch0 + lc;
-        for step in 0..2 {
-            let b_base = ch * 16 + step * 8;
-            for lane in 0..32 {
-                let blk = b_base + (lane >> 2);
-                let q0 = (lane & 3) << 3;
-                let base = blk * 33 + 1 + q0;
-                for i in 0..8 {
-                    let e = usize::from((raw_row[base + i] >> 3) & 0xF);
-                    bb[lane] |= u64::from(huff.codes[e]) << nb[lane];
-                    nb[lane] += u32::from(huff.lens[e]);
-                    while nb[lane] >= 8 {
-                        lanes[lane].push((bb[lane] & 0xFF) as u8);
-                        bb[lane] >>= 8;
-                        nb[lane] -= 8;
-                    }
-                }
-            }
-        }
-    }
-    let mut total_huff = 0usize;
-    let mut max_lane = 0usize;
-    for lane in 0..32 {
-        if nb[lane] > 0 {
-            lanes[lane].push((bb[lane] & 0xFF) as u8);
-        }
-        total_huff += lanes[lane].len();
-        max_lane = max_lane.max(lanes[lane].len());
-    }
-    let raw_bytes = ch_cnt * 256;
-    let hdr_pos = dst.len();
-    dst.resize(hdr_pos + 32, 0);
-    if total_huff < raw_bytes && max_lane < usize::from(RAW_SENTINEL) {
-        for (lane, stream) in lanes.iter().enumerate() {
-            dst[hdr_pos + lane] = stream.len() as u8;
-            dst.extend_from_slice(stream);
-        }
-        while !(dst.len() - hdr_pos).is_multiple_of(16) {
-            dst.push(0);
-        }
-    } else {
-        dst[hdr_pos] = RAW_SENTINEL;
-        for lc in 0..ch_cnt {
-            let ch = ch0 + lc;
-            for step in 0..2 {
-                let b_base = ch * 16 + step * 8;
-                for lane in 0..32 {
-                    let blk = b_base + (lane >> 2);
-                    let q0 = (lane & 3) << 3;
-                    let base = blk * 33 + 1 + q0;
-                    let mut packed = 0u32;
-                    for i in 0..8 {
-                        let e = u32::from((raw_row[base + i] >> 3) & 0xF);
-                        packed |= e << (i * 4);
-                    }
-                    dst.extend_from_slice(&packed.to_le_bytes());
-                }
-            }
-        }
-    }
-}
-
-/// Losslessly repacks raw OCP `mxfp8` rows `[rows, cols]` into `ec_mxfp8`.
-pub fn pack_mxfp8(raw: &[u8], rows: usize, cols: usize) -> Vec<u8> {
-    if rows == 0 || cols == 0 {
-        assert!(
-            cols == 0 || cols.is_multiple_of(CHUNK),
-            "ec_mxfp8 cols {cols} must be a multiple of {CHUNK}"
-        );
-        assert!(raw.is_empty(), "empty ec_mxfp8 expects empty raw slice");
-        let tk = if cols == 0 { 0 } else { tile_width(cols) };
-        let mut out = vec![0u8; HEAD_BYTES];
-        write_u32(&mut out, 0, MAGIC);
-        write_u32(&mut out, 4, u32::try_from(rows).expect("rows fit u32"));
-        write_u32(&mut out, 8, u32::try_from(cols).expect("cols fit u32"));
-        write_u32(&mut out, 12, u32::try_from(tk).expect("tile_k fits u32"));
-        write_u64(&mut out, 16, HEAD_BYTES as u64);
-        write_u64(&mut out, 24, HEAD_BYTES as u64);
-        out[64..320].fill(1);
-        return out;
-    }
-    assert!(
-        cols.is_multiple_of(CHUNK),
-        "ec_mxfp8 cols {cols} must be a multiple of {CHUNK}"
-    );
-    let row_raw = (cols / 32) * 33;
-    assert_eq!(raw.len(), rows * row_raw, "mxfp8 buffer size mismatch");
-
-    let mut hist = [0u64; 16];
-    for blk in raw.as_chunks::<33>().0 {
-        for &q in &blk[1..] {
-            hist[usize::from((q >> 3) & 0xF)] += 1;
-        }
-    }
-    let huff = build_huff(&hist);
-    let chunks = cols / CHUNK;
-    let tk = tile_width(cols);
-    let n_tiles = tile_count(cols);
-    let total_tiles = rows * n_tiles;
-    let table_bytes = ((total_tiles + 1) * 4).next_multiple_of(16);
-    let fixed_off = HEAD_BYTES + table_bytes;
-    let fixed_bytes = rows * chunks * FIXED_CHUNK;
-    let exp_off = fixed_off + fixed_bytes;
-
-    let mut fixed = vec![0u8; fixed_bytes];
-    let mut tile_offs = vec![0u32; total_tiles + 1];
-    let mut exp = Vec::with_capacity(rows * (cols / 2));
-
-    for r in 0..rows {
-        let raw_row = &raw[r * row_raw..(r + 1) * row_raw];
-        let fix_row = &mut fixed[r * chunks * FIXED_CHUNK..(r + 1) * chunks * FIXED_CHUNK];
-        for ch in 0..chunks {
-            let cf = &mut fix_row[ch * FIXED_CHUNK..(ch + 1) * FIXED_CHUNK];
-            for step in 0..2 {
-                let b_base = ch * 16 + step * 8;
-                for sb in 0..8 {
-                    cf[step * 8 + sb] = raw_row[(b_base + sb) * 33];
-                }
-                let nib_dst = &mut cf[16 + step * 128..16 + (step + 1) * 128];
-                for lane in 0..32 {
-                    let blk = b_base + (lane >> 2);
-                    let q0 = (lane & 3) << 3;
-                    let base = blk * 33 + 1 + q0;
-                    let mut packed = 0u32;
-                    for i in 0..8 {
-                        let q = u32::from(raw_row[base + i]);
-                        let n4 = ((q >> 4) & 8) | (q & 7);
-                        packed |= n4 << (i * 4);
-                    }
-                    nib_dst[lane * 4..lane * 4 + 4].copy_from_slice(&packed.to_le_bytes());
-                }
-            }
-        }
-        let tile_ch = tk / CHUNK;
-        for ti in 0..n_tiles {
-            tile_offs[r * n_tiles + ti] =
-                u32::try_from(exp.len() >> 4).expect("ec_mxfp8 exp plane exceeds 64 GiB");
-            let ch0 = ti * tile_ch;
-            let ch_cnt = (chunks - ch0).min(tile_ch);
-            encode_tile(raw_row, ch0, ch_cnt, &huff, &mut exp);
-        }
-    }
-    tile_offs[total_tiles] =
-        u32::try_from(exp.len() >> 4).expect("ec_mxfp8 exp plane exceeds 64 GiB");
-    exp.resize(exp.len() + 16, 0);
-
-    let mut out = vec![0u8; exp_off + exp.len()];
-    write_u32(&mut out, 0, MAGIC);
-    write_u32(&mut out, 4, u32::try_from(rows).expect("rows fit u32"));
-    write_u32(&mut out, 8, u32::try_from(cols).expect("cols fit u32"));
-    write_u32(&mut out, 12, u32::try_from(tk).expect("tile_k fits u32"));
-    write_u64(&mut out, 16, fixed_off as u64);
-    write_u64(&mut out, 24, exp_off as u64);
-    out[32..48].copy_from_slice(&huff.lens);
-    out[64..320].copy_from_slice(&huff.lut);
-    for (i, &off) in tile_offs.iter().enumerate() {
-        write_u32(&mut out, HEAD_BYTES + i * 4, off);
-    }
-    out[fixed_off..fixed_off + fixed_bytes].copy_from_slice(&fixed);
-    out[exp_off..exp_off + exp.len()].copy_from_slice(&exp);
-    out
-}
-
-/// Packs f32 matrix `[rows, cols]` into `ec_mxfp8`.
-pub fn pack_matrix(data: &[f32], rows: usize, cols: usize) -> Vec<u8> {
-    assert_eq!(data.len(), rows * cols, "matrix element count mismatch");
-    if rows == 0 || cols == 0 {
-        return pack_mxfp8(&[], rows, cols);
-    }
-    assert!(
-        cols.is_multiple_of(CHUNK),
-        "ec_mxfp8 cols {cols} must be a multiple of {CHUNK}"
-    );
-    let mut raw = vec![0u8; (data.len() / 32) * 33];
-    for (chunk, dst) in data
-        .as_chunks::<32>()
-        .0
-        .iter()
-        .zip(raw.as_chunks_mut::<33>().0)
-    {
-        pack_mxfp8_scalar(chunk, dst);
-    }
-    pack_mxfp8(&raw, rows, cols)
 }
 
 /// Decodes one element's `(e8m0, e4m3)` pair from `bytes`.
@@ -870,14 +575,14 @@ impl Form for EcMxfp8 {
         [outer, whole, inner]: [usize; 3],
         [first, count]: [usize; 2],
     ) -> Option<Vec<u8>> {
-        if outer != 1 || !inner.is_multiple_of(CHUNK) {
-            return None;
-        }
         if first.checked_add(count)? > whole {
             return None;
         }
         let hdr = parse_header(bytes)?;
-        if hdr.rows != whole || hdr.cols != inner {
+        if inner == 1 {
+            return share_cols(bytes, &hdr, outer, whole, first, count);
+        }
+        if outer != 1 || !inner.is_multiple_of(CHUNK) || hdr.rows != whole || hdr.cols != inner {
             return None;
         }
         if count == 0 || inner == 0 {
@@ -944,9 +649,85 @@ impl Form for EcMxfp8 {
         Some(out)
     }
 
-    fn shares(&self, shape: &[usize], axis: usize, _count: usize) -> bool {
-        axis == 0 && shape.len() == 2 && shape[1].is_multiple_of(CHUNK)
+    fn shares(&self, shape: &[usize], axis: usize, count: usize) -> bool {
+        if shape.len() != 2 || !shape[1].is_multiple_of(CHUNK) {
+            return false;
+        }
+        axis == 0 || (axis == 1 && count.is_multiple_of(CHUNK))
     }
+}
+
+/// Losslessly slices columns `[first..first + count]` from `ec_mxfp8`.
+fn share_cols(
+    bytes: &[u8],
+    hdr: &Header,
+    rows: usize,
+    cols: usize,
+    first: usize,
+    count: usize,
+) -> Option<Vec<u8>> {
+    if !cols.is_multiple_of(CHUNK) || !first.is_multiple_of(CHUNK) || !count.is_multiple_of(CHUNK) {
+        return None;
+    }
+    if hdr.rows != rows || hdr.cols != cols {
+        return None;
+    }
+    let elems = rows.checked_mul(cols)?;
+    if !valid_buffer(bytes, Some(&[rows, cols]), elems) {
+        return None;
+    }
+    if rows == 0 || count == 0 {
+        return Some(pack_mxfp8(&[], rows, count));
+    }
+    let chunks = cols / CHUNK;
+    let tile_ch = hdr.tile_k / CHUNK;
+    let n_tiles = tile_count(cols);
+    let ch_start = first / CHUNK;
+    let ch_end = (first + count) / CHUNK;
+    let row_raw = (count / 32) * 33;
+    let mut raw = vec![0u8; rows * row_raw];
+    let mut exps = vec![0u8; hdr.tile_k];
+    for r in 0..rows {
+        let dst_row = &mut raw[r * row_raw..(r + 1) * row_raw];
+        for ti in (ch_start / tile_ch)..ch_end.div_ceil(tile_ch) {
+            let ch0 = ti * tile_ch;
+            let ch_cnt = tile_ch.min(chunks - ch0);
+            let tidx = r * n_tiles + ti;
+            let e_s = (read_u32(bytes, HEAD_BYTES + tidx * 4)? as usize) * 16;
+            let e_e = (read_u32(bytes, HEAD_BYTES + (tidx + 1) * 4)? as usize) * 16;
+            let tile = &bytes[hdr.exp_off + e_s..hdr.exp_off + e_e];
+            decode_tile_exps(tile, &hdr.lut, ch_cnt, &mut exps[..ch_cnt * CHUNK]);
+            let lo = ch0.max(ch_start);
+            let hi = (ch0 + ch_cnt).min(ch_end);
+            for ch in lo..hi {
+                let lc = ch - ch0;
+                let out_ch = ch - ch_start;
+                let cf = hdr.fixed_off + (r * chunks + ch) * FIXED_CHUNK;
+                for step in 0..2 {
+                    let b_base = out_ch * 16 + step * 8;
+                    for sb in 0..8 {
+                        dst_row[(b_base + sb) * 33] = bytes[cf + step * 8 + sb];
+                    }
+                    for lane in 0..32 {
+                        let nib_at = cf + 16 + step * 128 + lane * 4;
+                        let nibs = u32::from_le_bytes(
+                            bytes[nib_at..nib_at + 4].try_into().expect("4 bytes"),
+                        );
+                        let blk = b_base + (lane >> 2);
+                        let q0 = (lane & 3) << 3;
+                        let dst_q = &mut dst_row[blk * 33 + 1 + q0..blk * 33 + 1 + q0 + 8];
+                        let e_base = lc * CHUNK + step * 256 + lane * 8;
+                        for idx in 0..8 {
+                            let n4 = (nibs >> (idx * 4)) & 0xF;
+                            let e = u32::from(exps[e_base + idx]);
+                            dst_q[idx] = (((n4 & 8) << 4) | (e << 3) | (n4 & 7)) as u8;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Some(pack_mxfp8(&raw, rows, count))
 }
 
 form!(EcMxfp8);

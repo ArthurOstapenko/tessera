@@ -905,15 +905,18 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
     }
 
     fn upload_weight(&mut self, weight: u32, slot: Slot, bytes: &[u8]) -> Result<(), Error> {
-        self.check_ready()?;
-        self.base.held.mark_weights_loaded();
-        let desc_ptr = self.buffer(slot).device_ptr() + slot.at(0) as u64;
-        if let Some(pager) = &mut self.pager
-            && pager.upload(self.ctx, weight, slot, desc_ptr, bytes, &mut self.base.held)?
-        {
-            return Ok(());
-        }
-        self.held_mut().upload(slot, bytes)
+        self.upload_weight_impl(weight, slot, bytes)
+    }
+
+    fn upload_held_weight(
+        &mut self,
+        weight: u32,
+        part: Option<u8>,
+        slot: Slot,
+        slot_bytes: usize,
+        bytes: &[u8],
+    ) -> Result<(), Error> {
+        self.upload_held_weight_impl(weight, part, slot, slot_bytes, bytes)
     }
 
     fn download_kept_pages(&mut self, p: &[u32], g: usize, dst: &mut [u8]) -> Result<bool, Error> {

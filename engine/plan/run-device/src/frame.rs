@@ -36,6 +36,13 @@ impl<D: Device> FrameStash<D> {
         self.token = None;
     }
 
+    /// Drops the allocation when no slice token is active.
+    pub(crate) fn drop_idle(&mut self) {
+        if self.token.is_none() {
+            self.clear();
+        }
+    }
+
     /// Bytes currently held by this stash buffer on device.
     pub(crate) fn alloc_bytes(&self) -> u64 {
         self.buf.as_ref().map_or(0, |b| b.size() as u64)

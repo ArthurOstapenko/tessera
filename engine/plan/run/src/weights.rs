@@ -6,6 +6,28 @@ use std::borrow::Cow;
 use tessera_lower::form::Load;
 use tessera_lower::{Loaded, Share, Slot};
 
+/// Whether `slot`'s form can pack from another form.
+pub(crate) fn can_pack_slot(slot: Slot) -> bool {
+    if slot.form.packs() {
+        return true;
+    }
+    if crate::held::is_var_weight(slot.form.name()) {
+        let (axes, dims) = slot.axes();
+        return dims == 2 && axes[1].is_multiple_of(tessera_mem::ec_mxfp8::CHUNK);
+    }
+    false
+}
+
+/// Packs `bytes` into `slot`'s form, losslessly from `mxfp8`.
+pub(crate) fn pack_slot_from(form: &dyn Load, bytes: &[u8], slot: Slot) -> Vec<u8> {
+    let (axes, dims) = slot.axes();
+    if form.name() == "mxfp8" && crate::held::is_var_weight(slot.form.name()) && dims == 2 {
+        return tessera_mem::ec_mxfp8::pack_mxfp8(bytes, axes[0], axes[1]);
+    }
+    let floats = form.unpack_all(bytes);
+    slot.form.pack_shape(&axes[..dims], &floats)
+}
+
 /// Whether `bytes` match `slot`'s form and packed shape.
 pub(crate) fn fits_slot(form: &dyn Load, slot: Slot, bytes: &[u8]) -> bool {
     let (axes, dims) = slot.axes();
@@ -55,7 +77,7 @@ pub(crate) fn load_extra_packed<R: Run + ?Sized>(
     for l in extra {
         let slot = l.slot;
         let same = slot.form.name() == form.name();
-        if !same && !slot.form.packs() {
+        if !same && !can_pack_slot(slot) {
             let (form, into) = (form.name(), slot.form.name());
             return Err(Error::WeightInto { weight, form, into });
         }
@@ -64,21 +86,29 @@ pub(crate) fn load_extra_packed<R: Run + ?Sized>(
                 let form = form.name();
                 return Err(Error::WeightSize { weight, form });
             }
-            r.held_mut().upload_held(weight, None, l.bytes(), bytes)?;
+            r.upload_held_weight(weight, None, slot, l.bytes(), bytes)?;
             continue;
         }
-        let floats = form.unpack_all(bytes);
-        if floats.len() != slot.len {
-            let form = form.name();
-            return Err(Error::WeightSize { weight, form });
-        }
-        let (axes, dims) = slot.axes();
-        let packed = slot.form.pack_shape(&axes[..dims], &floats);
+        let packed = if crate::held::is_var_weight(slot.form.name()) {
+            if !fits_slot(form, slot, bytes) {
+                let form = form.name();
+                return Err(Error::WeightSize { weight, form });
+            }
+            pack_slot_from(form, bytes, slot)
+        } else {
+            let floats = form.unpack_all(bytes);
+            if floats.len() != slot.len {
+                let form = form.name();
+                return Err(Error::WeightSize { weight, form });
+            }
+            let (axes, dims) = slot.axes();
+            slot.form.pack_shape(&axes[..dims], &floats)
+        };
         if packed.len() > l.bytes() {
             let form = slot.form.name();
             return Err(Error::WeightSize { weight, form });
         }
-        r.held_mut().upload_held(weight, None, l.bytes(), &packed)?;
+        r.upload_held_weight(weight, None, slot, l.bytes(), &packed)?;
     }
     Ok(())
 }
@@ -113,6 +143,58 @@ pub(crate) fn parts<R: Run + ?Sized>(
             return Err(Error::WeightSize { weight, form });
         }
         r.held_mut().upload(l.slot, &data)?;
+    }
+    Ok(())
+}
+
+/// A split the form cannot cut, decoded before the cut.
+pub(crate) fn unpacked<R: Run + ?Sized>(
+    r: &mut R,
+    weight: u32,
+    form: &dyn Load,
+    bytes: &[u8],
+    share: Share,
+) -> Result<(), Error> {
+    let all = form.unpack_all(bytes);
+    let step = (share.whole * share.inner).max(1);
+    let part_tensor;
+    let part = if let Some([first0, count0, whole0]) = share.outer_axis {
+        let per0 = all.len() / whole0.max(1);
+        let outer_mid = per0 / step;
+        let floats =
+            tessera_mem::Tensor::f32(vec![whole0, outer_mid, share.whole, share.inner], all);
+        part_tensor = floats;
+        part_tensor
+            .view()
+            .slice(0, first0, count0)
+            .slice(2, share.first, share.count)
+    } else {
+        let outer = all.len() / step;
+        part_tensor = tessera_mem::Tensor::f32(vec![outer, share.whole, share.inner], all);
+        part_tensor.view().slice(1, share.first, share.count)
+    };
+    let slots: Vec<Slot> = r
+        .plan()
+        .weights
+        .iter()
+        .filter(|l| l.weight == weight)
+        .map(|l| l.slot)
+        .collect();
+    for slot in slots {
+        if !can_pack_slot(slot) {
+            return Err(Error::WeightSplit {
+                weight,
+                form: form.name(),
+                axis: share.axis,
+            });
+        }
+        if crate::held::is_var_weight(slot.form.name()) {
+            let (axes, dims) = slot.axes();
+            let packed = slot.form.pack_shape(&axes[..dims], &part.to_f32()?);
+            r.upload_weight(weight, slot, &packed)?;
+        } else {
+            r.write(slot, part.clone())?;
+        }
     }
     Ok(())
 }

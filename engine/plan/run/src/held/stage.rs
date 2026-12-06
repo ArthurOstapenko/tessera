@@ -93,7 +93,9 @@ impl Held {
     }
 
     /// Added bytes and supersedable unloaded weight buffers for `plan`.
-    fn stage_plan_diff(&self, plan: &Plan) -> (u64, Vec<usize>) {
+    fn stage_plan_diff(&self, plan: &Plan, estimate: bool) -> (u64, Vec<usize>) {
+        let split = self.split_var_weights(plan, estimate);
+        let plan = split.as_ref();
         let weights = plan_weight_entries(plan);
         let covered: Vec<_> = weights
             .iter()
@@ -124,7 +126,7 @@ impl Held {
 
     /// Extra bytes `stage_weights(plan)` adds, or peak if weights loaded.
     pub fn stage_delta(&self, plan: &Plan) -> u64 {
-        let (added, replaced) = self.stage_plan_diff(plan);
+        let (added, replaced) = self.stage_plan_diff(plan, true);
         let freed: u64 = replaced.iter().map(|&ob| self.all[ob].bytes() as u64).sum();
         added.saturating_sub(freed)
     }
@@ -139,7 +141,7 @@ impl Held {
 
     /// Retires unloaded weight arenas wholly superseded by `plan` before staging.
     pub fn release_subset_weights(&mut self, plan: &Plan, retired: &mut Vec<Buffer>) {
-        let (_, drop_bufs) = self.stage_plan_diff(plan);
+        let (_, drop_bufs) = self.stage_plan_diff(plan, false);
         if !drop_bufs.is_empty() {
             self.drop_weight_bufs(&drop_bufs);
             self.bound.clear();
@@ -153,14 +155,37 @@ impl Held {
         plan: &Plan,
         mut alloc: impl FnMut(u32, usize, Holds) -> Result<Buffer, Error>,
     ) -> Result<(), Error> {
+        let split = self.split_var_weights(plan, false);
+        let plan = split.as_ref();
         let weights = plan_weight_entries(plan);
+        let mut var_only = vec![false; plan.buffers.len()];
+        let mut seen = vec![false; plan.buffers.len()];
+        for l in &plan.weights {
+            let b = l.slot.buffer as usize;
+            let is_var = l.part.is_none() && super::is_var_weight(l.slot.form.name());
+            if is_var {
+                self.var_est
+                    .insert((l.weight, l.part, l.bytes()), super::est_var_bytes(l.slot));
+            }
+            if !seen[b] {
+                var_only[b] = is_var;
+                seen[b] = true;
+            } else if !is_var {
+                var_only[b] = false;
+            }
+        }
         let mut staged = Vec::new();
         for (b, entries) in weights.iter().enumerate() {
             let zone = plan.zone(b as u32);
             if entries.is_empty() || self.covered_weight_buffer(zone, entries).is_some() {
                 continue;
             }
-            match self.bind_weights(zone, plan.buffers[b], entries, &mut alloc) {
+            let lazy = var_only[b]
+                && entries.len() == 1
+                && !self
+                    .var_weights
+                    .contains_key(&(entries[0].0.0, entries[0].0.1, entries[0].2));
+            match self.bind_weights(zone, plan.buffers[b], entries, lazy, &mut alloc) {
                 Ok(fresh) => staged.push((b, zone, fresh)),
                 Err(err) => {
                     let added: Vec<_> = staged.iter().map(|&(_, _, id)| id).collect();
@@ -188,6 +213,8 @@ impl Held {
         if extra.is_empty() {
             return Ok(());
         }
+        let split_base = self.split_var_weights(base, false);
+        let base = split_base.as_ref();
         // Repack base weights out of oversized merged staged arenas.
         type ArenaGroup = (u32, Vec<(WeightKey, usize, usize)>);
         let mut by_ob: std::collections::HashMap<usize, Vec<ArenaGroup>> =
@@ -275,6 +302,8 @@ impl Held {
                 .any(|b| b.weight == l.weight && b.part == l.part && b.bytes() == l.bytes());
             if !in_base && let Some(list) = self.weights.get_mut(&(l.weight, l.part)) {
                 list.retain(|p| p.bytes != l.bytes());
+                self.var_weights.remove(&(l.weight, l.part, l.bytes()));
+                self.var_est.remove(&(l.weight, l.part, l.bytes()));
             }
         }
         self.weights.retain(|_, list| !list.is_empty());

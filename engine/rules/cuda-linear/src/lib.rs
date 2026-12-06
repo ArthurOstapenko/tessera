@@ -8,7 +8,7 @@ mod gemv_mxfp8;
 mod mxfp8_decode;
 mod mxfp8_k32;
 mod mxfp8_narrow;
-mod mxfp8_prefill;
+pub mod mxfp8_prefill;
 mod picked_mxfp4;
 pub mod relu2;
 mod shared_relu2;

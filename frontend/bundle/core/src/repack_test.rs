@@ -41,6 +41,19 @@ fn check_slices(wf: impl Fn() -> Weight, [r, c]: [usize; 2], v: &[f32]) -> (Vec<
     );
     assert_eq!(pack_bytes(wf(), sh, None, i4), i4.pack(v));
     assert_eq!(pack_bytes(wf(), sh, ax(0, r0, rn), i4), i4.pack(rows));
+    if c.is_multiple_of(512) {
+        let ec = named("ec_mxfp8").unwrap();
+        let efull = pack_bytes(wf(), sh, None, ec);
+        assert_eq!(ec.unpack_all(&efull), mx.unpack_all(&full));
+        assert_eq!(
+            pack_bytes(Weight::Packed(mx, full.clone()), sh, None, ec),
+            efull
+        );
+        assert_eq!(
+            pack_bytes(Weight::Packed(mx, full.clone()), sh, ax(0, r0, rn), ec),
+            pack_bytes(wf(), sh, ax(0, r0, rn), ec)
+        );
+    }
     (full, r_mx)
 }
 
@@ -184,8 +197,8 @@ fn repacks_mxfp8_edges() {
 fn repacks_head_and_body() {
     let f = |s: &str| PathSeg::Field(s.into());
     let (head, ep, p1) = ([f("head")], MoeShard::Ep, Parts::even(1));
-    let toy = || toy_sized(32, 256, 4, 256);
-    for want in ["int4_g32", "bf16", "f16"] {
+    let toy = || toy_sized(32, 512, 4, 512);
+    for want in ["int4_g32", "bf16", "f16", "ec_mxfp8"] {
         let out = repack_weights(toy(), Some("mxfp8"), Some(want), &p1, ep).unwrap();
         let pins = out.pins.as_ref().unwrap();
         assert_eq!(pins.form(&head).name(), want);

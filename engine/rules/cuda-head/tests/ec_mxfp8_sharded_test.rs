@@ -86,3 +86,63 @@ fn ec_sharded_raw() {
         assert!(a.is_finite() && b.is_finite() && rel <= 1e-4, "raw @{i}");
     }
 }
+
+#[test]
+fn ec_prefill_sizing() {
+    use tessera_lower::form::BF16_FORM;
+    use tessera_lower::{Compute, Pick, Platform, Settings};
+    let (ec, mxfp8) = (named("ec_mxfp8").unwrap(), named("mxfp8").unwrap());
+    let plat = Platform::preset("cuda", "sm_121").unwrap();
+    let pins = Pins::default()
+        .pin("w", ec)
+        .activations(BF16_FORM)
+        .outputs(BF16_FORM);
+    let mut bw = Device::default().on(plat).pinned(pins);
+    bw.compute = Compute::Bf16;
+    for (m, n, k) in [(64, 8192, 7168), (256, 8192, 7168), (512, 12288, 7168)] {
+        let g = linear(&[Dim::bounded(Rows, 2048)], k, n);
+        let plan = lower(&g, 0, &[(Rows, m)], &bw).unwrap();
+        let ns: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+        assert!(
+            ns.contains(&"cuda_ec_mxfp8_unpack")
+                && ns.iter().any(|s| s.starts_with("cuda_mm_mxfp8_"))
+        );
+    }
+    let g_lin = linear(&[Dim::bounded(Rows, 16)], 7168, 64);
+    let cpu = Settings {
+        backend: Pick::Cpu,
+        ..Settings::default()
+    };
+    let measure = |form| {
+        let d = Device::guess(&cpu).pinned(Pins::default().pin("w", form));
+        let plan = lower(&g_lin, 0, &[(Rows, 1)], &d).unwrap();
+        let guard = tessera_run::sizer::sizing();
+        let _r = open(plan, &cpu).unwrap();
+        guard.sized().weights
+    };
+    let (w_m8, w_ec) = (measure(mxfp8), measure(ec));
+    assert!(w_ec * 100 < w_m8 * 90, "sizer {w_ec} vs mxfp8 {w_m8}");
+    let (d_ec, x) = (
+        Device::guess(&cpu).pinned(Pins::default().pin("w", ec)),
+        tessera_mem::Tensor::f32(vec![1, 7168], vec![0.5; 7168]),
+    );
+    let p1 = lower(&g_lin, 0, &[(Rows, 1)], &d_ec).unwrap();
+    let p2 = lower(&g_lin, 0, &[(Rows, 4)], &d_ec).unwrap();
+    let mut r = open(p1.clone(), &cpu).unwrap();
+    let data: Vec<f32> = (0..64 * 7168)
+        .map(|i| ((i % 17) as f32 - 8.0) * 0.01)
+        .collect();
+    let packed = pack_matrix(&data, 64, 7168);
+    let packed_len = packed.len();
+    r.load_weight(0, &Weight::Packed(ec, packed)).unwrap();
+    assert_eq!(r.run(&[x.view()]).unwrap()[0].len(), 64);
+    r.replan(&p2).unwrap();
+    let gen1 = r.held().generation();
+    r.replan(&p1).unwrap();
+    assert_eq!(r.held().generation(), gen1);
+    assert_eq!(
+        r.held().bytes(r.plan().weights[0].slot).unwrap().len(),
+        packed_len
+    );
+    assert!((r.held().total() as usize) < mxfp8.bytes(64 * 7168) + 65_536);
+}

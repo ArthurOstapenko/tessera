@@ -756,6 +756,13 @@ impl<T: Transport> Rank<T> {
             }),
         }
     }
+
+    fn pause_if(&mut self, when: bool) -> Result<(), Error> {
+        if when && let Some(g) = &mut self.grid {
+            g.pause()?;
+        }
+        Ok(())
+    }
 }
 
 macro_rules! fwd_sum {

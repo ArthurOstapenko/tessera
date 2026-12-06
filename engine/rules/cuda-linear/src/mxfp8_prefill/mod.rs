@@ -35,7 +35,7 @@ impl MmDims for PrefillSite {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn pick_split_k(
+pub fn pick_split_k(
     base: usize,
     min_base: usize,
     target: usize,
@@ -173,7 +173,7 @@ fn split_red_load(r: &CudaSplitReduce, _: usize) -> Option<Load> {
     })
 }
 
-pub(crate) fn split_red_draft(
+pub fn split_red_draft(
     mxfp8: bool,
     m: usize,
     n: usize,
@@ -249,17 +249,17 @@ tessera_registry::knob_table! {
     red_min_blocks, knob 1..=8, unset;
 }
 
-pub(crate) struct PrefillKnobs {
-    pub(crate) min_rows_128: usize,
-    pub(crate) min_groups_128: usize,
-    pub(crate) target_sk_groups: usize,
-    pub(crate) evict: Option<u32>,
-    pub(crate) prep_blk: Option<u32>,
-    pub(crate) mm_blk: Option<u32>,
-    pub(crate) red_blk: Option<u32>,
+pub struct PrefillKnobs {
+    pub min_rows_128: usize,
+    pub min_groups_128: usize,
+    pub target_sk_groups: usize,
+    pub evict: Option<u32>,
+    pub prep_blk: Option<u32>,
+    pub mm_blk: Option<u32>,
+    pub red_blk: Option<u32>,
 }
 
-pub(crate) fn prefill_knobs(tree: &Tree, rows: usize) -> PrefillKnobs {
+pub fn prefill_knobs(tree: &Tree, rows: usize) -> PrefillKnobs {
     let t = Target {
         rows: rows as u64,
         chip: &tree.chip,
@@ -285,7 +285,7 @@ fn prep_grid(m: usize, k: usize) -> (usize, usize) {
     (k.div_ceil(128), m.div_ceil(128) * 4)
 }
 
-pub(crate) fn check_bounds(m: usize, n: usize, k: usize, ks: usize) -> Option<()> {
+pub fn check_bounds(m: usize, n: usize, k: usize, ks: usize) -> Option<()> {
     let ok = (1..=MAX_M).contains(&m)
         && (128..=MAX_N).contains(&n)
         && (1..=MAX_K).contains(&k)
@@ -391,23 +391,24 @@ fn prep_load(p: &CudaMxfp8Prep, _: usize) -> Option<Load> {
     launches = mm_launches,
     shape = mm_shape(self),
     load = mm_load,
-    load_key = load_key((self.big, self.m, self.n, self.k, self.ks, self.mode, [self.y_bf16, self.o_bf16], self.form.name(), self.min_blocks)),
-    row_plan = Some(tessera_lower::RowPlan { rows: self.m, align: if self.big { 256 } else { 128 }, min_rows: self.strip[0], row_reads: if self.ks == 1 && has_other(self.mode) && epilogue::per_out(self.mode) { 4 } else { 0 }, packed_reads: 1, packed_writes: u16::from(self.ks > 1), stream_reads: 0, stream_writes: 0 }),
+    load_key = load_key((self.big, self.m, self.n, self.k, self.ks, self.mode, [self.y_bf16, self.o_bf16, self.w_f32], self.form.name(), self.min_blocks)),
+    row_plan = (!self.w_f32).then_some(tessera_lower::RowPlan { rows: self.m, align: if self.big { 256 } else { 128 }, min_rows: self.strip[0], row_reads: if self.ks == 1 && has_other(self.mode) && epilogue::per_out(self.mode) { 4 } else { 0 }, packed_reads: 1, packed_writes: u16::from(self.ks > 1), stream_reads: 0, stream_writes: 0 }),
     slice_rows = { let ks = if self.ks > 1 { (self.ks * self.m.div_ceil(rows)).min(self.strip[1]) } else { 1 }; check_bounds(rows, self.n, self.k, ks).map(|()| (tessera_lower::KernelRef::new(Self { m: rows, ks, ..*self }), vec![ks * rows * self.n])) },
     unproven,
 )]
-struct CudaMxfp8Mm {
-    big: bool,
-    m: usize,
-    n: usize,
-    k: usize,
-    ks: usize,
-    strip: [usize; 2],
-    mode: u32,
-    y_bf16: bool,
-    o_bf16: bool,
-    form: &'static dyn Stored,
-    min_blocks: Option<u32>,
+pub struct CudaMxfp8Mm {
+    pub big: bool,
+    pub m: usize,
+    pub n: usize,
+    pub k: usize,
+    pub ks: usize,
+    pub strip: [usize; 2],
+    pub mode: u32,
+    pub y_bf16: bool,
+    pub o_bf16: bool,
+    pub w_f32: bool,
+    pub form: &'static dyn Stored,
+    pub min_blocks: Option<u32>,
 }
 
 pub(crate) fn mm128_source(
@@ -458,7 +459,7 @@ fn mm_shape(k: &CudaMxfp8Mm) -> Shape {
 fn mm_accepts(k: &CudaMxfp8Mm, input: usize, form: &dyn Stored) -> bool {
     match input {
         0 => form.name() == "f32",
-        1 => form.name() == k.form.name(),
+        1 => form.name() == if k.w_f32 { "f32" } else { k.form.name() },
         _ => epi_accepts(k.mode, input, 2, k.o_bf16, form),
     }
 }
@@ -584,7 +585,7 @@ fn pick_site(tree: &Tree, mat: T, big: bool) -> Option<PrefillSite> {
     })
 }
 
-pub(crate) fn epi_supported(tree: &Tree, at: T, mat: T, epi: &Epi) -> bool {
+pub fn epi_supported(tree: &Tree, at: T, mat: T, epi: &Epi) -> bool {
     if epi.y_mx8 || epi.o_mx8 || epilogue::code(epi.mode) == EPI_ROW_SCALE_ADD {
         return false;
     }
@@ -598,7 +599,7 @@ pub(crate) fn epi_supported(tree: &Tree, at: T, mat: T, epi: &Epi) -> bool {
             }))
 }
 
-pub(crate) fn prep_draft_for(
+pub fn prep_draft_for(
     x: T,
     m: usize,
     k: usize,
@@ -631,6 +632,7 @@ fn mm_kernel(s: &PrefillSite, big: bool, ks: usize, epi: Option<&Epi>) -> CudaMx
         mode: epi.map_or(0, |e| e.mode),
         y_bf16: epi.is_some_and(|e| e.y_bf16),
         o_bf16: epi.is_some_and(|e| e.o_bf16),
+        w_f32: false,
         form: s.b.form,
         min_blocks: s.mm_blk,
     }

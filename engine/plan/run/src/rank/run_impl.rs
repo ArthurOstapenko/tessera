@@ -50,35 +50,47 @@ impl<T: Transport> Run for Rank<T> {
     }
 
     fn build(&mut self, jobs: Vec<crate::kernels::Pending>) -> Result<(), Error> {
-        self.grid.as_mut().map_or(Ok(()), |g| g.pause())?;
+        self.pause_if(true)?;
         self.runner.run_mut().build(jobs)
     }
 
     fn stage_weights(&mut self, plan: &Plan) -> Result<(), Error> {
-        self.grid.as_mut().map_or(Ok(()), |g| g.pause())?;
+        self.pause_if(true)?;
         self.runner.run_mut().stage_weights(plan)
     }
 
     fn drop_extra_weights(&mut self, base: &Plan) -> Result<(), Error> {
-        self.grid.as_mut().map_or(Ok(()), |g| g.pause())?;
+        self.pause_if(true)?;
         self.runner.run_mut().drop_extra_weights(base)
     }
 
-    fwd_run!(mut upload_weight(w: u32, s: tessera_lower::Slot, b: &[u8]) -> Result<(), Error>);
+    fn upload_weight(&mut self, w: u32, s: tessera_lower::Slot, b: &[u8]) -> Result<(), Error> {
+        self.pause_if(crate::held::is_var_weight(s.form.name()))?;
+        self.runner.run_mut().upload_weight(w, s, b)
+    }
+
+    fn upload_held_weight(
+        &mut self,
+        w: u32,
+        p: Option<u8>,
+        s: tessera_lower::Slot,
+        n: usize,
+        b: &[u8],
+    ) -> Result<(), Error> {
+        self.pause_if(p.is_none() && crate::held::is_var_weight(s.form.name()))?;
+        self.runner.run_mut().upload_held_weight(w, p, s, n, b)
+    }
+
     fwd_run!(mut download_kept_pages(p: &[u32], g: usize, dst: &mut [u8]) -> Result<bool, Error>);
     fwd_run!(mut upload_kept_pages(p: &[u32], g: usize, src: &[u8]) -> Result<bool, Error>);
 
     fn open_host_kv(&mut self, pages: usize, page: usize, by: Backed) -> Result<HostPool, Error> {
-        if let Some(grid) = &mut self.grid {
-            let _ = grid.pause();
-        }
+        let _ = self.pause_if(true);
         self.runner.run_mut().open_host_kv(pages, page, by)
     }
 
     fn take_host_kv(&mut self) -> Option<SavedKv> {
-        if let Some(grid) = &mut self.grid {
-            let _ = grid.pause();
-        }
+        let _ = self.pause_if(true);
         self.runner.run_mut().take_host_kv()
     }
 

@@ -2393,6 +2393,7 @@ dependencies = [
 name = "tessera-cuda-head"
 version = "0.1.0"
 dependencies = [
+ "tessera-cuda-linear",
  "tessera-device",
  "tessera-gpukit",
  "tessera-graph",
