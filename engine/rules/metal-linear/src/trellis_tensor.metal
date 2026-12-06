@@ -109,23 +109,29 @@ static inline void tm_pickmix_tx_body(
     }
 }
 
-#define TM_PICKTX_KERNEL(NAME, BOOK)                                                         \
-    kernel void NAME(TM_PICKED_ARGS, device const half *xh [[buffer(17)]]) {                 \
-        (void)x; (void)su; (void)repeat; (void)book; (void)turned;                           \
-        threadgroup half ws[128u * TM_TX_WS];                                                \
-        threadgroup float os[TM_TX_OUT_ROWS * 128u];                                         \
-        TM_PICK_TILE_START(TM_TX_ROWS)                                                       \
-        if (ek == 2u)                                                                        \
-            tm_pickmix_tx_body<2u, BOOK>(                                                    \
-                xh, w, mat, sv, extra, out, n, k, post, e, ob, nr, t, tid, ws, os, row_ids); \
-        else if (ek == 3u)                                                                   \
-            tm_pickmix_tx_body<3u, BOOK>(                                                    \
-                xh, w, mat, sv, extra, out, n, k, post, e, ob, nr, t, tid, ws, os, row_ids); \
-        else                                                                                 \
-            tm_pickmix_tx_body<4u, BOOK>(                                                    \
-                xh, w, mat, sv, extra, out, n, k, post, e, ob, nr, t, tid, ws, os, row_ids); \
+#define TM_PICKTX_KERNEL(NAME, BOOK)                                                             \
+    kernel void NAME(TM_PICKED_ARGS, device const half *xh [[buffer(17)]]) {                     \
+        (void)x; (void)su; (void)repeat; (void)book; (void)turned;                               \
+        threadgroup union {                                                                      \
+            half ws[128u * TM_TX_WS];                                                            \
+            float os[TM_TX_OUT_ROWS * 128u];                                                     \
+        } scratch;                                                                               \
+        TM_PICK_TILE_START(TM_TX_ROWS)                                                           \
+        if (ek == 2u)                                                                            \
+            tm_pickmix_tx_body<2u, BOOK>(                                                        \
+                xh, w, mat, sv, extra, out, n, k, post, e, ob, nr, t, tid,                       \
+                scratch.ws, scratch.os, row_ids);                                                \
+        else if (ek == 3u)                                                                       \
+            tm_pickmix_tx_body<3u, BOOK>(                                                        \
+                xh, w, mat, sv, extra, out, n, k, post, e, ob, nr, t, tid,                       \
+                scratch.ws, scratch.os, row_ids);                                                \
+        else                                                                                     \
+            tm_pickmix_tx_body<4u, BOOK>(                                                        \
+                xh, w, mat, sv, extra, out, n, k, post, e, ob, nr, t, tid,                       \
+                scratch.ws, scratch.os, row_ids);                                                \
     }
 
+TM_PICKTX_KERNEL(tm_picktx_mul1_t, TM_BOOK_MUL1)
 TM_PICKTX_KERNEL(tm_picktx_pmcgx_t, TM_BOOK_PMCGX)
 TM_PICKTX_KERNEL(tm_picktx_pmul1x_t, TM_BOOK_PMUL1X)
 

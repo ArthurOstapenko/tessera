@@ -1,5 +1,6 @@
 //! Metal tile-streaming trellis matmul for decode and prefill.
 
+use crate::trellis_picked_sk::{PickedTrellisMetal, SplitConfig, split_k_picked, split_way};
 use crate::trellis_tensor::tensor_way;
 use tessera_graph::Order;
 use tessera_linear::Dense;
@@ -10,14 +11,14 @@ use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source
 use tessera_mem::trellis::{parse_form, parse_mix_form};
 
 pub(crate) const BLOCK: usize = 128;
-const THREADS: usize = 256;
-const LACKS: &[Backend] = Backend::Metal.others();
+pub(crate) const THREADS: usize = 256;
+pub(crate) const LACKS: &[Backend] = Backend::Metal.others();
 const SOURCE: &str = concat!(
     include_str!("trellis_metal.metal"),
     "\n",
     include_str!("trellis_metal_picked.metal")
 );
-const DEC_SMEM: usize = 4 * 128 * 4;
+pub(crate) const DEC_SMEM: usize = 4 * 128 * 4;
 const PF16_SMEM: usize = (16 * 132 + 8 * 16 * 18) * 2;
 const PF32_SMEM: usize = (32 * 132 + 8 * 16 * 18) * 2;
 const PF64_SMEM: usize = (64 * 132 + 8 * 16 * 18) * 2;
@@ -43,6 +44,10 @@ tessera_knobs::knob_table! {
     pf_min_rows = 64, knob 1..=2048;
     pf_density = 2, knob 1..=32;
     pf_bm32_per_expert = 16, knob 1..=1024;
+    dec_splits, knob 1..=16, unset;
+    dec_split_goal = 128, knob 1..=1024;
+    dec_split_min_k = 1024, knob 256..=8192;
+    dec_split_cap = 8, knob 1..=16;
 }
 
 fn split_k(tune: TrellisTune<'_>, m: usize, n: usize, k: usize) -> usize {
@@ -65,7 +70,7 @@ fn split_k(tune: TrellisTune<'_>, m: usize, n: usize, k: usize) -> usize {
         .unwrap_or(1)
 }
 
-fn fixed(entry: &'static str) -> Source {
+pub(crate) fn fixed(entry: &'static str) -> Source {
     tessera_lower::Source::metal(SOURCE, entry)
 }
 
@@ -661,66 +666,6 @@ fn why(tree: &Tree, at: T) -> Option<String> {
 
 tessera_lower::rule!("trellis_metal", propose, why = why, lacks = LACKS);
 
-/// Picked expert matmuls on Metal. Zero `bits` means mixed.
-#[derive(Clone, Copy, Debug, Kernel)]
-#[launch(
-    name = self.site.form.suffixed(if self.site.turned { "picked_metal_t" } else { "picked_metal" }),
-    sizes = [self.site.rows, self.site.n, self.site.k],
-    work = self.site.rows * self.site.n * self.site.k,
-    guess = GUESS,
-    accepts = self.site.accepts(input, form),
-    emits = crate::f32_only,
-    needs = picked_needs(),
-    order = Order::PerConfig,
-    source = fixed(picked_entry(self)),
-    launches = picked_launches,
-    load = Some(self.site.load(BLOCK, THREADS)),
-    load_key = tessera_lower::load_key((
-        self.site.rows,
-        self.site.n,
-        self.site.k,
-        self.site.repeat,
-        self.site.turned,
-        self.site.post,
-        self.site.form.name(),
-        (self.site.x_bf16, self.site.y_bf16, self.site.o_bf16),
-    )),
-)]
-struct PickedTrellisMetal {
-    site: Coded,
-    bits: u32,
-    book: u32,
-}
-
-fn picked_entry(p: &PickedTrellisMetal) -> &'static str {
-    match (p.site.turned, p.book) {
-        (true, 2) => "tm_pickmix_pmcgx_t",
-        (true, 4) => "tm_pickmix_pmul1x_t",
-        _ => "tm_picked_gen",
-    }
-}
-
-fn picked_needs() -> Needs {
-    Needs {
-        lanes: 32,
-        group_bytes: DEC_SMEM,
-        group_threads: THREADS,
-        compiler: true,
-        lacks: LACKS,
-        ..Needs::default()
-    }
-}
-
-fn picked_launches(p: &PickedTrellisMetal, step: &Step) -> Vec<Launch> {
-    let shape = Shape::Grid {
-        across: p.site.n / BLOCK,
-        down: p.site.rows,
-        threads: THREADS,
-    };
-    let args = p.site.args(step, p.bits, p.book);
-    vec![Launch { args, shape }]
-}
-
 /// Groups routed row indices by expert into work tiles.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
@@ -810,16 +755,19 @@ fn picked_pf_accepts(p: &PickedTrellisPfMetal, input: usize, form: &dyn Stored) 
 }
 
 fn picked_pf_fast(p: &PickedTrellisPfMetal) -> bool {
-    matches!(p.book, 2 | 4) && p.site.turned
+    matches!(p.book, 1 | 2 | 4) && p.site.turned
 }
 
 fn picked_pf_entry(p: &PickedTrellisPfMetal) -> &'static str {
     match (p.site.turned, p.book, p.bm) {
+        (true, 1, GRP_BM) => "tm_pickgrp_mul1_t",
         (true, 2, GRP_BM) => "tm_pickgrp_pmcgx_t",
         (true, 4, GRP_BM) => "tm_pickgrp_pmul1x_t",
         (_, _, GRP_BM) => "tm_pickgrp_gen",
+        (true, 1, 16) => "tm_pickmix_pf16_mul1_t",
         (true, 2, 16) => "tm_pickmix_pf16_pmcgx_t",
         (true, 4, 16) => "tm_pickmix_pf16_pmul1x_t",
+        (true, 1, _) => "tm_pickmix_pf32_mul1_t",
         (true, 2, _) => "tm_pickmix_pf32_pmcgx_t",
         (true, 4, _) => "tm_pickmix_pf32_pmul1x_t",
         (_, _, 16) => "tm_pick_pf16_gen",
@@ -964,10 +912,22 @@ fn propose_picked(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             Draft::new(group, [Read::Node(reads[2])], meta_len),
             Draft::new(grouped, grouped_reads, site.rows * site.n),
         ];
-        if prefill && matches!(book, 2 | 4) && site.turned {
+        if prefill && matches!(book, 1 | 2 | 4) && site.turned {
             drafts.extend(tensor_way(site, &node_reads, (bits, book)));
         }
         return Some(drafts);
+    }
+    if site.turned && matches!(book, 1 | 2 | 4) {
+        let cfg = SplitConfig {
+            splits: tune.dec_splits(),
+            goal: tune.dec_split_goal(),
+            min_k: tune.dec_split_min_k(),
+            cap: tune.dec_split_cap(),
+        };
+        let splits = split_k_picked(cfg, site.rows, site.n, site.k);
+        if splits > 1 {
+            return Some(split_way(site, &reads, (bits, book), splits));
+        }
     }
     let kernel = PickedTrellisMetal { site, bits, book };
     Some(vec![Draft::new(kernel, reads, site.rows * site.n)])

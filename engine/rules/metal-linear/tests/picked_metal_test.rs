@@ -655,3 +655,142 @@ fn metal_picked_matches_cpu() {
         }
     }
 }
+
+#[test]
+fn mul1_split_matches_cpu() {
+    let Some(settings) = runs()
+        .into_iter()
+        .find(|s| Device::guess(s).platform.backend == "metal")
+    else {
+        return;
+    };
+    let probe = Device::guess(&settings);
+    let form = named("trellis_k4_mul1").unwrap();
+    let mut draws = Noise(0x51a7_4001);
+    let check_case = |io: [usize; 2],
+                      count: usize,
+                      rows: usize,
+                      repeat: usize,
+                      post: u32,
+                      want_entries: &[&str],
+                      force_tensor: bool,
+                      draws: &mut Noise| {
+        let [k, n] = io;
+        let g = picked_graph_sized(io, count, true, post, repeat);
+        let len = count * n * k * 4 / 8;
+        let codes: Vec<u8> = (0..len).map(|_| (draws.draw() * 256.0) as u8).collect();
+        let bytes = packed(k, n, INPUT_SIDE, &codes);
+        let su = fill_f32(vec![count, k], draws);
+        let sv = fill_f32(vec![count, n], draws);
+        let signs = fill_f32(vec![n], draws);
+        let x = fill_f32(vec![rows, k], draws);
+        let total = rows * repeat;
+        let id_vals: Vec<u32> = (0..total).map(|i| ((i * 3 + 1) % count) as u32).collect();
+        let id_shape = if repeat > 1 {
+            vec![rows, repeat]
+        } else {
+            vec![rows]
+        };
+        let ids = Tensor::u32(id_shape, id_vals);
+        let extra = fill_f32(
+            if repeat > 1 {
+                vec![rows, repeat, n]
+            } else {
+                vec![rows, n]
+            },
+            draws,
+        );
+        let mut ins = vec![x.clone(), ids.clone()];
+        if post == 2 {
+            ins.push(extra.clone());
+        }
+        let unpacked = Tensor::f32(vec![count, n, k], form.unpack_all(&bytes));
+        let weights = [unpacked, su.clone(), sv.clone(), signs.clone()];
+        let want = run(&g, &weights, 0, &ins).unwrap();
+        let pins = Pins::default().pin("codes", form);
+        let mut device = Device::guess(&settings).pinned(pins);
+        if force_tensor {
+            device = device.without(form.suffixed("picked_metal_pf_t"));
+        } else {
+            device = device.without(TURN);
+        }
+        let plan = lower(&g, 0, &[(Rows, rows as u64)], &device).unwrap();
+        assert_eq!(entries(&plan), want_entries);
+        let mut runner = open(plan, &settings).unwrap();
+        runner.load_weight(0, &Weight::Packed(form, bytes)).unwrap();
+        runner.load_weight(1, &Weight::Floats(su)).unwrap();
+        runner.load_weight(2, &Weight::Floats(sv)).unwrap();
+        runner.load_weight(3, &Weight::Floats(signs)).unwrap();
+        let views: Vec<_> = ins.iter().map(Tensor::view).collect();
+        let got = runner.run(&views).unwrap().remove(0);
+        let (got, want) = (got.floats().unwrap(), want[0].floats().unwrap());
+        let cos = cosine_f32(got, want);
+        assert!(cos > 0.99999, "want={want_entries:?} cos={cos}");
+        let err: f32 = got.iter().zip(want).map(|(a, b)| (a - b) * (a - b)).sum();
+        let norm: f32 = want.iter().map(|b| b * b).sum();
+        assert!(
+            err <= 1e-4 * norm,
+            "want={want_entries:?} rel={}",
+            (err / norm).sqrt()
+        );
+    };
+    // Direct mul1 decode (small K, no split-K).
+    check_case(
+        [256, 256],
+        4,
+        2,
+        1,
+        0,
+        &["tm_pickmix_mul1_t"],
+        false,
+        &mut draws,
+    );
+    // Split-K mul1 decode across all post modes.
+    for post in [0, 1, 2] {
+        check_case(
+            [1024, 512],
+            8,
+            1,
+            8,
+            post,
+            &["tm_pick_sk_mul1_t", "tm_pick_reduce"],
+            false,
+            &mut draws,
+        );
+    }
+    // Grouped mul1 decode.
+    check_case(
+        [256, 256],
+        8,
+        4,
+        4,
+        0,
+        &["tm_pick_group", "tm_pickgrp_mul1_t"],
+        false,
+        &mut draws,
+    );
+    // Half-MMA mul1 prefill.
+    check_case(
+        [256, 256],
+        4,
+        64,
+        1,
+        2,
+        &["tm_pick_group", "tm_pickmix_pf16_mul1_t"],
+        false,
+        &mut draws,
+    );
+    // Metal 4 tensor-op mul1 prefill.
+    if probe.platform.limits.tensor_ops {
+        check_case(
+            [256, 256],
+            4,
+            64,
+            1,
+            2,
+            &["tm_pick_group", "tm_pick_turn_x", "tm_picktx_mul1_t"],
+            true,
+            &mut draws,
+        );
+    }
+}

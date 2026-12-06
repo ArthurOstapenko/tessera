@@ -17,8 +17,8 @@ const SOURCE: &str = concat!(
 /// Rows of one tile, as `TM_TX_ROWS` in the kernel.
 pub(crate) const ROWS: usize = 64;
 const THREADS: usize = 128;
-/// Group memory: padded weights, 16 output rows, row ids.
-const SMEM: usize = 128 * 72 * 2 + 16 * 128 * 4 + ROWS * 4;
+/// Group memory: shared weights/output union plus row ids.
+const SMEM: usize = 128 * 72 * 2 + ROWS * 4;
 
 fn source(entry: &'static str) -> Source {
     Source::metal(SOURCE, entry)
@@ -114,7 +114,11 @@ fn turn_launches(t: &PickTurn, step: &Step) -> Vec<Launch> {
     emits = crate::f32_only,
     needs = tx_needs(),
     order = Order::PerConfig,
-    source = source(if self.book == 4 { "tm_picktx_pmul1x_t" } else { "tm_picktx_pmcgx_t" }),
+    source = source(match self.book {
+        1 => "tm_picktx_mul1_t",
+        4 => "tm_picktx_pmul1x_t",
+        _ => "tm_picktx_pmcgx_t",
+    }),
     launches = tx_launches,
     load = tx_load,
 )]

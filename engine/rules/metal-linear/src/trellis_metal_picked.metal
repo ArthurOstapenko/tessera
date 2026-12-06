@@ -1,12 +1,22 @@
+// Picked matrix slice for output `ob` and split `p`.
+template <uint K>
+static inline TmWalk tm_picked_walk_sk(
+    device const uchar *w, device const uchar *mat, uint n, uint k, uint ks, uint ob, uint p) {
+    uint blocks = (k >> 7u) / ks;
+    uint first = p * blocks;
+    uint side = *(device const uint *)(w + 8u);
+    bool input_side = (side & TM_SIDE_MASK) == TM_INPUT_SIDE;
+    ulong local = input_side ? (ulong(first) * (n >> 1u) + ulong(ob) * 64u)
+                             : (ulong(ob) * (k >> 1u) + ulong(first) * 64u);
+    ulong stride = (input_side ? ulong(n >> 1u) : 64ull) * ulong(32u * K);
+    return {blocks, first, stride, mat + local * (32u * K)};
+}
+
 // Weight blocks of one picked matrix for output `ob`.
 template <uint K>
 static inline TmWalk tm_picked_walk(
     device const uchar *w, device const uchar *mat, uint n, uint k, uint ob) {
-    uint side = *(device const uint *)(w + 8u);
-    bool input_side = (side & TM_SIDE_MASK) == TM_INPUT_SIDE;
-    ulong local = input_side ? (ulong(ob) * 64u) : (ulong(ob) * (k >> 1u));
-    ulong stride = (input_side ? ulong(n >> 1u) : 64ull) * ulong(32u * K);
-    return {k >> 7u, 0u, stride, mat + local * (32u * K)};
+    return tm_picked_walk_sk<K>(w, mat, n, k, 1u, ob, 0u);
 }
 
 // Matrix `e` of a set, and its code width.
@@ -149,6 +159,140 @@ kernel void tm_pickmix_pmul1x_t(TM_PICKED_ARGS) {
     (void)book; (void)turned;
     TM_PICKED_START
     TM_PICKED_K(TM_BOOK_PMUL1X, true, post)
+}
+
+// Rotated MUL1 experts, each at its own width.
+kernel void tm_pickmix_mul1_t(TM_PICKED_ARGS) {
+    (void)book; (void)turned;
+    TM_PICKED_START
+    TM_PICKED_K(TM_BOOK_MUL1, true, post)
+}
+
+// Split-K partial product for one rotated picked matrix slice.
+template <uint K, uint BOOK>
+static inline void tm_picked_sk_body(
+    device const float *x,
+    device const uchar *w,
+    device const uchar *mat,
+    device const float *su,
+    device float *partial,
+    uint rows,
+    uint n,
+    uint k,
+    uint repeat,
+    uint ks,
+    uint e,
+    uint ob,
+    uint p,
+    uint r,
+    uint tid,
+    threadgroup float xs[4][128]) {
+    uint simd = tid >> 5u;
+    uint lane = tid & 31u;
+    uint cc = lane >> 2u;
+    uint rr = lane & 3u;
+    TmWalk walk = tm_picked_walk_sk<K>(w, mat, n, k, ks, ob, p);
+    TmWordMap wm = tm_word_map<K, BOOK>(lane);
+    ulong k_off = ulong(walk.first) << 7u;
+    device const float *xr = x + ulong(r / repeat) * k + k_off;
+
+    float acc0 = 0.0f, acc1 = 0.0f;
+    tm_dec1_run<K, BOOK>(xr, su + ulong(e) * k + k_off, true, walk, wm, simd, lane, xs, acc0, acc1);
+
+    acc0 += simd_shuffle_xor(acc0, ushort(1u));
+    acc0 += simd_shuffle_xor(acc0, ushort(2u));
+    acc1 += simd_shuffle_xor(acc1, ushort(1u));
+    acc1 += simd_shuffle_xor(acc1, ushort(2u));
+    if (rr == 0u) {
+        uint lcol = (simd << 4u) + cc;
+        device float *dst = partial + (ulong(p) * rows + r) * n + (ob << 7u);
+        dst[lcol] = acc0;
+        dst[lcol + 8u] = acc1;
+    }
+}
+
+#define TM_PICK_SK_KERNEL(NAME, BOOK)                                                        \
+    kernel void NAME(                                                                        \
+        device const float *x [[buffer(0)]],                                                 \
+        device const uchar *w [[buffer(1)]],                                                 \
+        device const uint *ids [[buffer(2)]],                                                \
+        device const float *su [[buffer(3)]],                                                \
+        device float *partial [[buffer(4)]],                                                 \
+        constant uint &rows [[buffer(5)]],                                                   \
+        constant uint &n [[buffer(6)]],                                                      \
+        constant uint &k [[buffer(7)]],                                                      \
+        constant uint &count [[buffer(8)]],                                                  \
+        constant uint &repeat [[buffer(9)]],                                                 \
+        constant uint &first [[buffer(10)]],                                                 \
+        constant uint &bits [[buffer(11)]],                                                  \
+        constant uint &ks [[buffer(12)]],                                                    \
+        uint3 tg [[threadgroup_position_in_grid]],                                           \
+        uint tid [[thread_index_in_threadgroup]]) {                                          \
+        threadgroup float xs[4][128];                                                        \
+        uint ob = tg.x / ks;                                                                 \
+        uint p = tg.x % ks;                                                                  \
+        uint r = tg.y;                                                                       \
+        if (ob >= (n >> 7u) || r >= rows) return;                                            \
+        uint raw_id = ids[r];                                                                \
+        if (raw_id < first || raw_id - first >= count) return;                               \
+        uint e = raw_id - first;                                                             \
+        uint ek;                                                                             \
+        device const uchar *mat = tm_picked_mat(w, n, k, bits, e, ek);                       \
+        if (ek == 2u)                                                                        \
+            tm_picked_sk_body<2u, BOOK>(                                                     \
+                x, w, mat, su, partial, rows, n, k, repeat, ks, e, ob, p, r, tid, xs);       \
+        else if (ek == 3u)                                                                   \
+            tm_picked_sk_body<3u, BOOK>(                                                     \
+                x, w, mat, su, partial, rows, n, k, repeat, ks, e, ob, p, r, tid, xs);       \
+        else                                                                                 \
+            tm_picked_sk_body<4u, BOOK>(                                                     \
+                x, w, mat, su, partial, rows, n, k, repeat, ks, e, ob, p, r, tid, xs);       \
+    }
+
+TM_PICK_SK_KERNEL(tm_pick_sk_mul1_t, TM_BOOK_MUL1)
+TM_PICK_SK_KERNEL(tm_pick_sk_pmcgx_t, TM_BOOK_PMCGX)
+TM_PICK_SK_KERNEL(tm_pick_sk_pmul1x_t, TM_BOOK_PMUL1X)
+
+// Split-K reduction, Hadamard rotation and post-op for picked experts.
+kernel void tm_pick_reduce(
+    device const float *partial [[buffer(0)]],
+    device const uint *ids [[buffer(1)]],
+    device const float *sv [[buffer(2)]],
+    device const float *extra [[buffer(3)]],
+    device float *out [[buffer(4)]],
+    constant uint &rows [[buffer(5)]],
+    constant uint &n [[buffer(6)]],
+    constant uint &count [[buffer(7)]],
+    constant uint &first [[buffer(8)]],
+    constant uint &ks [[buffer(9)]],
+    constant uint &post [[buffer(10)]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]]) {
+    uint ob = tg.x;
+    uint r = tg.y;
+    if (ob >= (n >> 7u) || r >= rows) return;
+    uint base = (ob << 7u) + (lane << 2u);
+    uint raw_id = ids[r];
+    if (raw_id < first || raw_id - first >= count) {
+        *(device float4 *)(out + ulong(r) * n + base) = float4(0.0f);
+        return;
+    }
+    uint e = raw_id - first;
+    float4 sum = float4(0.0f);
+    ulong stride = ulong(rows) * n;
+    ulong off = ulong(r) * n + base;
+    for (uint p = 0u; p < ks; p++) {
+        sum += *(device const float4 *)(partial + ulong(p) * stride + off);
+    }
+    float4 sc = *(device const float4 *)(sv + ulong(e) * n + base);
+    float4 y = tm_turn_out(sum, sc, lane);
+    if (post == 1u) {
+        y *= *(device const float4 *)(extra + base);
+    } else if (post == 2u) {
+        float4 ex = *(device const float4 *)(extra + off);
+        y = (y / (1.0f + exp(-y))) * ex;
+    }
+    *(device float4 *)(out + off) = y;
 }
 
 // Picked experts of any width, book and rotation.
@@ -652,7 +796,8 @@ static inline void tm_pick_grp_body(
         }                                                                                    \
     }
 
-// Grouped decode for rotated pair-book mixed-width experts.
+// Grouped decode for rotated mixed-width experts.
+TM_PICK_GRP_PAIR_KERNEL(tm_pickgrp_mul1_t, TM_BOOK_MUL1)
 TM_PICK_GRP_PAIR_KERNEL(tm_pickgrp_pmcgx_t, TM_BOOK_PMCGX)
 TM_PICK_GRP_PAIR_KERNEL(tm_pickgrp_pmul1x_t, TM_BOOK_PMUL1X)
 
@@ -734,6 +879,8 @@ kernel void tm_pickgrp_gen(TM_PICKED_ARGS) {
         }                                                                                    \
     }
 
+TM_PICKMIX_PF_KERNEL(tm_pickmix_pf16_mul1_t, TM_BOOK_MUL1, 2u)
+TM_PICKMIX_PF_KERNEL(tm_pickmix_pf32_mul1_t, TM_BOOK_MUL1, 4u)
 TM_PICKMIX_PF_KERNEL(tm_pickmix_pf16_pmcgx_t, TM_BOOK_PMCGX, 2u)
 TM_PICKMIX_PF_KERNEL(tm_pickmix_pf32_pmcgx_t, TM_BOOK_PMCGX, 4u)
 TM_PICKMIX_PF_KERNEL(tm_pickmix_pf16_pmul1x_t, TM_BOOK_PMUL1X, 2u)

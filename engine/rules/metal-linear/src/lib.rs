@@ -9,6 +9,7 @@ mod moe_metal;
 mod stacked_metal;
 mod tiled_metal;
 mod trellis_metal;
+mod trellis_picked_sk;
 mod trellis_tensor;
 
 /// Emits only f32 values.
