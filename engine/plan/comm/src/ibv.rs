@@ -11,6 +11,7 @@ const WR_RDMA_WRITE: u32 = 0;
 const RETRY_EXCEEDED: u32 = 12;
 pub(crate) const SEND_SIGNALED: u32 = 2;
 pub(crate) const SEND_INLINE: u32 = 8;
+pub(crate) const QPS_RESET: u32 = 0;
 pub(crate) const QPS_INIT: u32 = 1;
 pub(crate) const QPS_RTR: u32 = 2;
 pub(crate) const QPS_RTS: u32 = 3;
@@ -309,11 +310,22 @@ impl Lib {
 
     /// # Safety
     /// `qp` and each linked `wr` must be live.
-    pub(crate) unsafe fn post_send(&self, qp: *mut Qp, wr: &mut SendWr) -> c_int {
+    pub(crate) unsafe fn post_send_bad(
+        &self,
+        qp: *mut Qp,
+        wr: &mut SendWr,
+    ) -> (c_int, *mut SendWr) {
         let ops = unsafe { &(*(*qp).context).ops };
         let post: PostSend = unsafe { std::mem::transmute(ops[25]) };
         let mut bad = std::ptr::null_mut();
-        unsafe { post(qp, wr, &mut bad) }
+        let rc = unsafe { post(qp, wr, &mut bad) };
+        (rc, bad)
+    }
+
+    /// # Safety
+    /// `qp` and each linked `wr` must be live.
+    pub(crate) unsafe fn post_send(&self, qp: *mut Qp, wr: &mut SendWr) -> c_int {
+        unsafe { self.post_send_bad(qp, wr).0 }
     }
 
     pub(crate) fn status(&self, code: u32) -> String {

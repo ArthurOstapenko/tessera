@@ -9,7 +9,7 @@ use tessera_gpukit::device::{Device, DeviceBuffer, cached_context};
 use tessera_gpukit::launch::{KernelArgs, Launch};
 use tessera_lower::Knobs;
 use tessera_mem::DType;
-use tessera_run::{AddNorm, SliceOp, Sum};
+use tessera_run::{AddNorm, DirectStage, SliceOp, Sum};
 
 const KERNEL: &str = include_str!("arx.cu");
 const SELF_COPY: &str = include_str!("self_copy.cuh");
@@ -46,6 +46,7 @@ tessera_registry::knob_table! {
     single_lane_bytes, knob 0..=128 << 20, dynamic;
     single_cta_bytes = SINGLE_CTA_BYTES, knob 0..=128 << 20;
     pipe_gather_bytes = PIPE_GATHER_BYTES, knob 0..=128 << 20;
+    direct_stage, knob 0..=1, dynamic;
     min_blocks, knob 1..=16, unset;
 }
 
@@ -58,6 +59,7 @@ pub(crate) struct ArxKnobs {
     pub two_shot_bytes: usize,
     pub single_lane_bytes: usize,
     pub pipe_gather_bytes: usize,
+    pub direct_stage: bool,
 }
 
 /// Default two-shot threshold scaled by cross-rank bandwidth savings.
@@ -101,6 +103,7 @@ pub(crate) fn resolve_knobs(
         two_shot_bytes: group.two_shot_bytes(|| default_two_shot(ranks)),
         single_lane_bytes: group.single_lane_bytes(|| default_single_lane(ranks, lanes)),
         pipe_gather_bytes: group.pipe_gather_bytes(),
+        direct_stage: group.direct_stage(|| 0) != 0,
     }
 }
 
@@ -259,6 +262,7 @@ pub struct Arx<D: Device> {
     single_lane_bytes: usize,
     single_cta_bytes: usize,
     pipe_gather_bytes: usize,
+    direct_stage: bool,
     timeout_ticks: u64,
     has_pdl: bool,
     pdl: bool,
@@ -323,6 +327,8 @@ where
         let single_lane_bytes = resolved.single_lane_bytes;
         let single_cta_bytes = resolved.single_cta_bytes;
         let pipe_gather_bytes = resolved.pipe_gather_bytes;
+        let direct_stage =
+            resolved.direct_stage && (mem.ranks as usize).saturating_mul(mem.lanes as usize) <= 128;
         let wired = |base: &str| -> Result<[<D as Device>::Kernel; 3], Error> {
             let k = |w: &str| ctx.compile(&text, &format!("tessera_arx_{base}_{w}"));
             Ok([k("bf16")?, k("f32")?, k("fp8")?])
@@ -342,7 +348,7 @@ where
         let allgather = ctx.compile(&text, "tessera_arx_allgather")?;
         let allgather_bf16 = ctx.compile(&text, "tessera_arx_allgather_bf16io")?;
         let move_fwd = ctx.compile(&text, "tessera_arx_move_fwd")?;
-        let state = DeviceBuffer::alloc(ctx, 32 + crate::TIMING_BYTES)?;
+        let state = DeviceBuffer::alloc(ctx, 48 + crate::TIMING_BYTES)?;
         let blocks = DeviceBuffer::alloc(ctx, 256)?;
         state.zero()?;
         blocks.zero()?;
@@ -375,6 +381,7 @@ where
             single_lane_bytes,
             single_cta_bytes,
             pipe_gather_bytes,
+            direct_stage,
             timeout_ticks,
             has_pdl: ctx.platform().limits.pdl,
             pdl: false,
@@ -423,7 +430,9 @@ where
         let mut args = self.base_args();
         args.u64(from).u64(to).u32(n);
         let wbytes = wire_bytes(wire, n as usize);
-        let single = !two && use_single_lane(self.mem.mesh, wbytes, self.single_lane_bytes);
+        let single = !self.direct_stage
+            && !two
+            && use_single_lane(self.mem.mesh, wbytes, self.single_lane_bytes);
         let lanes = if single {
             self.mem.lanes | LANES_SINGLE_BIT
         } else {
@@ -469,7 +478,8 @@ where
         if !fits {
             return Ok(false);
         }
-        let single = use_single_lane(self.mem.mesh, wbytes, self.single_lane_bytes);
+        let single =
+            !self.direct_stage && use_single_lane(self.mem.mesh, wbytes, self.single_lane_bytes);
         let lanes = if single {
             self.mem.lanes | LANES_SINGLE_BIT
         } else {
@@ -841,6 +851,20 @@ where
             return Err(tessera_run::Error::Wire(args.wire));
         }
         arx_err(self.launch_sum_add_norm(args))
+    }
+
+    fn direct_stage(&self, bytes: usize, wire: DType, bf16: bool) -> Option<DirectStage> {
+        let identity = (bf16 && wire == DType::Bf16) || (!bf16 && wire == DType::F32);
+        let max_bytes = self.two_shot_bytes.min(ArxLink::DIRECT_SLOT_BYTES);
+        if !self.direct_stage || self.broken || !identity || bytes == 0 || bytes > max_bytes {
+            return None;
+        }
+        Some(DirectStage {
+            base: self.mem.send + (2 * ArxLink::SEND_BYTES) as u64,
+            stride: ArxLink::DIRECT_SLOT_BYTES as u64,
+            slots: ArxLink::DIRECT_SLOTS,
+            max_bytes,
+        })
     }
 }
 

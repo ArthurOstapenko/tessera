@@ -12,11 +12,13 @@ use tessera_gpukit::device::{Device, DeviceBuffer, cached_context};
 use tessera_gpukit::launch::{KernelArgs, Launch};
 use tessera_mem::Backing;
 
+const CTL_DIRECT_ACK: usize = 9;
 const CTL_RING: usize = 16;
 const RING_CAP: usize = 64;
 const WORK_WORDS: usize = 7;
 const MODE_SCATTER_PIECE: u64 = 3;
 const MODE_FULL_SINGLE: u64 = 5;
+const MODE_DIRECT_FULL: u64 = 8;
 const TAIL_TAG: u64 = 0x7FF5_D1A9_0000_0000;
 const FLAG_STRIDE: u64 = 32;
 const LANES_SINGLE_BIT: u32 = 1 << 16;
@@ -46,7 +48,9 @@ struct RankArena {
 
 impl RankArena {
     fn new(ctx: &Context, ranks: usize) -> Self {
-        let (send_h, send_d) = ctx.pin(2 * ArxLink::SEND_BYTES).unwrap();
+        let send_total =
+            2 * ArxLink::SEND_BYTES + ArxLink::DIRECT_SLOTS * ArxLink::DIRECT_SLOT_BYTES;
+        let (send_h, send_d) = ctx.pin(send_total).unwrap();
         let (recv_h, recv_d) = ctx.pin(2 * ranks * ArxLink::SLOT_BYTES).unwrap();
         let (flag_h, flag_d) = ctx.pin(4096).unwrap();
         let (ctl_h, ctl_d) = ctx.pin(8192).unwrap();
@@ -134,7 +138,11 @@ fn spawn_loopback(
                 let flag = seq * FLAG_STRIDE + piece + 1;
                 let peer = 1 - r;
                 let dst_slot = (par * 2 + r) * ArxLink::SLOT_BYTES + lo;
-                let src_off = if op == MODE_SCATTER_PIECE {
+                let direct = op == MODE_DIRECT_FULL;
+                let single = op == MODE_FULL_SINGLE;
+                let src_off = if direct {
+                    slice + lo
+                } else if op == MODE_SCATTER_PIECE {
                     par * ArxLink::SEND_BYTES + peer * slice + lo
                 } else {
                     par * ArxLink::SEND_BYTES + lo
@@ -145,7 +153,7 @@ fn spawn_loopback(
                         (peer_recv_h as *mut u8).add(dst_slot),
                         len,
                     );
-                    if op == MODE_FULL_SINGLE {
+                    if single {
                         let tail_off = (len + 7) & !7;
                         let tail_ptr =
                             (peer_recv_h as *mut u8).add(dst_slot + tail_off) as *const AtomicU64;
@@ -153,6 +161,9 @@ fn spawn_loopback(
                     } else {
                         let fptr = (peer_flag_h as *const AtomicU64).add(r);
                         (*fptr).store(flag, Ordering::Release);
+                    }
+                    if direct {
+                        (*ctl.add(CTL_DIRECT_ACK)).store(seq, Ordering::Release);
                     }
                 }
             }
@@ -264,11 +275,15 @@ fn arx_cuda_parity() {
         a
     };
 
-    // One-shot and two-shot BF16 all_reduce.
-    for (label, kernel, n, grid, lanes) in [
-        ("one-single", &k_one, 64usize, 1u32, 1 | LANES_SINGLE_BIT),
-        ("one-multi", &k_one, 256usize, 1u32, 1),
-        ("two-shot", &k_two, 2048usize, 2u32, 1),
+    // One-shot, direct-staged, and two-shot BF16 all_reduce.
+    let sl = 1 | LANES_SINGLE_BIT;
+    for (label, kernel, n, grid, lanes, direct) in [
+        ("one-single", &k_one, 64usize, 1u32, sl, None),
+        ("one-multi", &k_one, 256, 1, 1, None),
+        ("two-shot", &k_two, 2048, 2, 1, None),
+        ("direct-0", &k_one, 7168, 1, 1, Some(0usize)),
+        ("direct-1", &k_one, 4 * 7168, 4, 1, Some(1)),
+        ("direct-2", &k_one, 7168, 2, 1, Some(2)),
     ] {
         let v0: Vec<u16> = (0..n)
             .map(|i| f32_to_bf16((i % 31) as f32 * 0.25 + 1.0))
@@ -276,32 +291,36 @@ fn arx_cuda_parity() {
         let v1: Vec<u16> = (0..n)
             .map(|i| f32_to_bf16(0.5 - (i % 17) as f32 * 0.125))
             .collect();
-        let in_b = [upload_bf16(ctx, &v0), upload_bf16(ctx, &v1)];
-        let out_b = [
-            DeviceBuffer::alloc(ctx, n * 2).unwrap(),
-            DeviceBuffer::alloc(ctx, n * 2).unwrap(),
-        ];
+        let in_b = direct
+            .is_none()
+            .then(|| [upload_bf16(ctx, &v0), upload_bf16(ctx, &v1)]);
+        let off = direct.map(|s| 2 * ArxLink::SEND_BYTES + s * ArxLink::DIRECT_SLOT_BYTES);
+        if let Some(o) = off {
+            for (r, v) in [&v0, &v1].into_iter().enumerate() {
+                let dst = (guard.arenas[r].send_h as *mut u8).wrapping_add(o);
+                unsafe { std::ptr::copy_nonoverlapping(v.as_ptr() as *const u8, dst, n * 2) };
+            }
+        }
+        let out_b = [0, 1].map(|_| DeviceBuffer::alloc(ctx, n * 2).unwrap());
         ctx.finish().unwrap();
-        for r in 0..2 {
+        for (r, ob) in out_b.iter().enumerate() {
             ctx.set_lane(1 + r as u8);
             let mut args = base_args(r);
-            args.u64(in_b[r].device_ptr())
-                .u64(out_b[r].device_ptr())
-                .u32(n as u32)
-                .u32(r as u32)
-                .u32(2)
-                .u32(lanes)
-                .u64(timeout);
+            let from = off.map_or_else(
+                || in_b.as_ref().unwrap()[r].device_ptr(),
+                |o| guard.arenas[r].send_d + o as u64,
+            );
+            args.u64(from).u64(ob.device_ptr()).u32(n as u32);
+            args.u32(r as u32).u32(2).u32(lanes).u64(timeout);
             ctx.launch(kernel, (grid, 1, 1), (256, 1, 1), 0, &mut args)
                 .unwrap();
         }
         ctx.set_lane(0);
         ctx.synchronize().unwrap();
         for (r, ob) in out_b.iter().enumerate() {
-            let got = download_bf16(ob, n);
-            for i in 0..n {
+            for (i, g) in download_bf16(ob, n).into_iter().enumerate() {
                 let want = f32_to_bf16(bf16_to_f32(v0[i]) + bf16_to_f32(v1[i]));
-                assert_eq!(got[i], want, "{label} r={r} i={i}");
+                assert_eq!(g, want, "{label} r={r} i={i}");
             }
         }
     }

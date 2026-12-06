@@ -18,6 +18,80 @@ struct Local<true> {
     static constexpr u64 BYTES = 2ull;
 };
 
+constexpr u64 SEND_BYTES = 64ull << 20;
+constexpr u64 FAULT_BIT = 1ull << 63;
+constexpr u64 ONE_PIECE_SLICE = 256ull << 10;
+constexpr u64 FLAG_STRIDE = 32;
+constexpr u32 RING_CAP = 64;
+
+constexpr u64 MODE_FULL = 0;
+constexpr u64 MODE_GATHER = 2;
+constexpr u64 MODE_SCATTER_PIECE = 3;
+constexpr u64 MODE_GATHER_PIECE = 4;
+constexpr u64 MODE_FULL_SINGLE = 5;
+constexpr u64 MODE_RS_RING_HOP1 = 6;
+constexpr u64 MODE_RS_RING_HOP2 = 7;
+constexpr u64 MODE_DIRECT_FULL = 8;
+constexpr u32 LANES_SINGLE_BIT = 1u << 16;
+constexpr u64 TAIL_TAG = 0x7FF5D1A900000000ull;
+
+constexpr u64 DIRECT_OFF = 2ull * SEND_BYTES;
+constexpr u64 DIRECT_SLOTS = 3ull;
+constexpr u64 DIRECT_SLOT_BYTES = 256ull << 10;
+
+// State slots: 0..4=core, 4..9=Timing, 9=direct_seq, 10=fault.
+constexpr u32 ST_SEQ = 0;
+constexpr u32 ST_GO = 1;
+constexpr u32 ST_PUB = 2;
+constexpr u32 ST_WORK = 3;
+constexpr u32 ST_TIMING = 4;
+constexpr u32 ST_DIRECT_SEQ = 9;
+constexpr u32 ST_FAULT = 10;
+
+// Block counters: RS stage (0..16), AG publish (16..32), one-shot, finish.
+constexpr u32 BLK_ONE = 32;
+constexpr u32 BLK_DONE = 33;
+constexpr u32 BLK_HOP2 = 34;
+
+struct work {
+    u64 op;
+    u64 seq;
+    u64 piece;
+    u64 slice;
+    u64 lo;
+    u64 hi;
+    u64 tag;
+};
+
+struct ctl {
+    u64 seq;
+    u64 bytes[2];
+    u64 mode[2];
+    u64 stop;
+    u64 done;
+    u64 err;
+    u64 gpu_err;
+    u64 direct_ack;
+    u64 pad0;
+    u64 quiesced;
+    u64 pad[4];
+    work ring[RING_CAP];
+};
+
+TESSERA_FN u64 flag_of(u64 seq, u32 piece) {
+    return seq * FLAG_STRIDE + u64(piece) + 1ull;
+}
+
+// True for aligned direct-stage slots matching wire form.
+template <Wire W, bool LOCAL_BF16>
+TESSERA_FN bool is_direct_send(u64 send_p, u64 from_p, u64 bytes) {
+    u64 db = send_p + DIRECT_OFF;
+    return ((LOCAL_BF16 && W == Wire::Bf16) || (!LOCAL_BF16 && W == Wire::F32)) && from_p >= db &&
+           from_p < db + DIRECT_SLOTS * DIRECT_SLOT_BYTES &&
+           ((from_p - db) & (DIRECT_SLOT_BYTES - 1ull)) == 0ull &&
+           bytes <= DIRECT_SLOT_BYTES;
+}
+
 // True when two byte ranges have no overlap.
 TESSERA_FN bool ranges_disjoint(u64 a, u64 a_len, u64 b, u64 b_len) {
     return (a <= b && a_len <= b - a) || (b <= a && b_len <= a - b);

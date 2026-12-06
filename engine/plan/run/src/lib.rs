@@ -28,6 +28,15 @@ pub use held::Held;
 pub use loopback::Loopback;
 pub use overrides::{set_flattener, text as kernel_text};
 pub use rank::{AddNorm, Rank, RankRun, SharedSum, SharedTransport, SliceOp, Sum, sum_wire};
+
+/// Epilogue-direct staging slots inside the RDMA send region.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DirectStage {
+    pub base: u64,
+    pub stride: u64,
+    pub slots: usize,
+    pub max_bytes: usize,
+}
 pub use run::{Base, Outcome, Reload, Run};
 pub use slice::{SliceOut, SlicedPlan};
 pub use tap_stage::{

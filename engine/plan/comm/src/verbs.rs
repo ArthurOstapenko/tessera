@@ -406,7 +406,7 @@ impl Engine {
 
     /// Writes a region slice on one lane, then flags `seq`.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn post_lane(
+    fn post_lane_inner(
         &mut self,
         channel: usize,
         lane: usize,
@@ -415,7 +415,8 @@ impl Engine {
         slot: usize,
         source: u32,
         seq: u64,
-    ) -> Result<(), Error> {
+        wr_id: Option<u64>,
+    ) -> Result<(), (bool, Error)> {
         let (which, at) = from;
         let region = &self.regions[which];
         let c = &self.wiring.channels[channel];
@@ -429,7 +430,17 @@ impl Engine {
             lkey,
         };
         let to = peer.regions[RECV] + slot as u64;
-        let mut write = SendWr::write(&mut data, to, far.rkeys[RECV], 0);
+        let write_flags = if total > 0 && wr_id.is_some() {
+            ibv::SEND_SIGNALED
+        } else {
+            0
+        };
+        let mut write = SendWr::write(&mut data, to, far.rkeys[RECV], write_flags);
+        if total > 0
+            && let Some(id) = wr_id
+        {
+            write.wr_id = id;
+        }
         let mut seq_word = seq;
         let mut word = Sge {
             addr: &mut seq_word as *mut u64 as u64,
@@ -438,12 +449,17 @@ impl Engine {
         };
         link.posted += 1;
         let mut bits = ibv::SEND_INLINE;
-        if link.posted.is_multiple_of(32) {
+        if (total == 0 && wr_id.is_some()) || link.posted.is_multiple_of(32) {
             bits |= ibv::SEND_SIGNALED;
         }
         let flag_at = source as usize * self.lanes + lane;
         let to = peer.regions[FLAGS] + 8 * flag_at as u64;
         let mut flag = SendWr::write(&mut word, to, far.rkeys[FLAGS], bits);
+        if total == 0
+            && let Some(id) = wr_id
+        {
+            flag.wr_id = id;
+        }
         let head = match total {
             0 => &mut flag,
             _ => {
@@ -451,12 +467,32 @@ impl Engine {
                 &mut write
             }
         };
-        let e = unsafe { self.lib.post_send(link.qp, head) };
+        let (e, bad) = unsafe { self.lib.post_send_bad(link.qp, head) };
         if e != 0 {
+            let first_accepted = total > 0 && std::ptr::eq(bad, &raw mut flag);
             let why = std::io::Error::from_raw_os_error(e);
-            return Err(Error::Link(format!("post to rank {}: {why}", c.peer)));
+            return Err((
+                first_accepted,
+                Error::Link(format!("post to rank {}: {why}", c.peer)),
+            ));
         }
         Ok(())
+    }
+
+    /// Writes a region slice on one lane, then flags `seq`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn post_lane(
+        &mut self,
+        channel: usize,
+        lane: usize,
+        from: (usize, usize),
+        total: usize,
+        slot: usize,
+        source: u32,
+        seq: u64,
+    ) -> Result<(), Error> {
+        self.post_lane_inner(channel, lane, from, total, slot, source, seq, None)
+            .map_err(|(_, e)| e)
     }
 
     /// Writes a slice and inline tail in one WR.
@@ -520,6 +556,48 @@ impl Engine {
         Ok(())
     }
 
+    /// Writes a direct-staged slice with per-QP signaled completion tags.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn post_direct(
+        &mut self,
+        channel: usize,
+        from: (usize, usize),
+        total: usize,
+        slot: usize,
+        source: u32,
+        seq: u64,
+        tag_of: impl Fn(usize) -> u64,
+    ) -> Result<u128, (u128, Error)> {
+        let (which, at) = from;
+        let mut posted = 0u128;
+        for (lane, (start, len)) in parts(total, self.lanes).enumerate() {
+            let qp_idx = channel * self.lanes + lane;
+            if qp_idx >= 128 {
+                return Err((posted, Error::Fit("arx direct QP index overflow".into())));
+            }
+            let bit = 1u128 << qp_idx;
+            match self.post_lane_inner(
+                channel,
+                lane,
+                (which, at + start),
+                len,
+                slot + start,
+                source,
+                seq,
+                Some(tag_of(qp_idx)),
+            ) {
+                Ok(()) => posted |= bit,
+                Err((first_accepted, e)) => {
+                    if first_accepted {
+                        posted |= bit;
+                    }
+                    return Err((posted, e));
+                }
+            }
+        }
+        Ok(posted)
+    }
+
     /// This rank's round `seq` to every peer.
     fn publish(&mut self, seq: u64, bytes: usize) -> Result<(), Error> {
         let parity = (seq % 2) as usize;
@@ -539,17 +617,88 @@ impl Engine {
 
     /// Completions with errors stop the round.
     pub(crate) fn poll(&self) -> Result<(), Error> {
-        let mut wc = [unsafe { std::mem::zeroed::<Wc>() }; BATCH];
-        for opened in &self.opened {
-            let n = unsafe { self.lib.poll_cq(opened.cq, &mut wc) };
-            for c in wc.iter().take(n.max(0) as usize) {
-                if c.status != ibv::WC_SUCCESS {
-                    let what = format!("completion: {}", self.lib.status(c.status));
-                    return Err(Error::Link(what));
+        self.poll_with(|_| {})
+    }
+
+    /// Resets or destroys every queue pair to stop RNIC DMA.
+    pub(crate) fn quiesce(&mut self) -> (bool, u128) {
+        let mut all_ok = true;
+        let mut reset = 0u128;
+        let lib = self.lib;
+        for ch_i in 0..self.links.len() {
+            for lane_i in 0..self.links[ch_i].len() {
+                let qp_idx = ch_i * self.lanes + lane_i;
+                let qp = self.links[ch_i][lane_i].qp;
+                if qp.is_null() {
+                    if qp_idx < 128 {
+                        reset |= 1u128 << qp_idx;
+                    }
+                    continue;
+                }
+                let mut attr = QpAttr {
+                    qp_state: ibv::QPS_RESET,
+                    ..Default::default()
+                };
+                let mut stopped = self.modify(qp, &mut attr, mask::STATE).is_ok();
+                if !stopped && unsafe { (lib.destroy_qp)(qp) } == 0 {
+                    self.links[ch_i][lane_i].qp = std::ptr::null_mut();
+                    stopped = true;
+                }
+                if stopped {
+                    if qp_idx < 128 {
+                        reset |= 1u128 << qp_idx;
+                    }
+                } else {
+                    all_ok = false;
                 }
             }
         }
-        Ok(())
+        (all_ok, reset)
+    }
+
+    fn poll_cqs(&self, check_err: bool, mut on_id: impl FnMut(u64)) -> Result<(), Error> {
+        let mut wc = [unsafe { std::mem::zeroed::<Wc>() }; BATCH];
+        let mut err: Option<Error> = None;
+        for opened in &self.opened {
+            loop {
+                let n = unsafe { self.lib.poll_cq(opened.cq, &mut wc) };
+                if n < 0 {
+                    if check_err && err.is_none() {
+                        err = Some(Error::Link("poll_cq failed".into()));
+                    }
+                    break;
+                }
+                if n == 0 {
+                    break;
+                }
+                for c in wc.iter().take(n as usize) {
+                    if c.wr_id != 0 {
+                        on_id(c.wr_id);
+                    }
+                    if check_err && c.status != ibv::WC_SUCCESS && err.is_none() {
+                        let what = format!("completion: {}", self.lib.status(c.status));
+                        err = Some(Error::Link(what));
+                    }
+                }
+                if (n as usize) < BATCH {
+                    break;
+                }
+            }
+        }
+        match err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    /// Polls all CQs, forwarding tagged completion IDs to `on_id`.
+    pub(crate) fn poll_with(&self, on_id: impl FnMut(u64)) -> Result<(), Error> {
+        self.poll_cqs(true, on_id)
+    }
+
+    /// Drains all CQs during fault teardown, forwarding every tagged ID.
+    pub(crate) fn poll_drain(&self, on_id: impl FnMut(u64)) {
+        let _ = self.poll_cqs(false, on_id);
     }
 
     /// Forwards arrived rounds up to `seq`. True when one moved.
@@ -715,7 +864,9 @@ impl Drop for Engine {
         let lib = self.lib;
         for links in &self.links {
             for link in links {
-                unsafe { (lib.destroy_qp)(link.qp) };
+                if !link.qp.is_null() {
+                    unsafe { (lib.destroy_qp)(link.qp) };
+                }
             }
         }
         for opened in &self.opened {

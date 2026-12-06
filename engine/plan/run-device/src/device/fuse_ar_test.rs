@@ -1,8 +1,9 @@
-use super::fuse_ar::{check_add_norm, slot_dead_after};
+use super::fuse_ar::{bind_args, check_add_norm, direct_slot, slot_dead_after};
 use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::kernels::AllReduce;
 use tessera_lower::{
-    ByBackend, Kernel, KernelRef, Launch, Needs, Output, Plan, Resident, Slot, Source, Step,
+    Arg, ByBackend, Extent, Kernel, KernelRef, Launch, Needs, Output, Plan, Resident, Slot, Source,
+    Step,
 };
 use tessera_mem::DType;
 
@@ -129,4 +130,39 @@ fn fuse_ar_checks() {
     assert!(alias(8256, true, slot(5, 8256, true)).is_some());
     assert!(alias(8192, true, slot(2, 8192, true)).is_some());
     assert!(alias(8256, false, slot(2, 8256, false)).is_some());
+
+    // Three-slot direct schedule avoids consecutive and wrap-around reuse.
+    for count in [2usize, 3, 4, 5, 17, 278] {
+        let sched: Vec<usize> = (0..count).map(|i| direct_slot(i, count)).collect();
+        for w in sched.windows(2) {
+            assert_ne!(w[0], w[1]);
+        }
+        assert_ne!(sched[count - 1], sched[0]);
+        assert!(sched.iter().all(|&s| s < 3));
+    }
+    let target = Slot {
+        offset: 64,
+        form: BF16_FORM,
+        ..Slot::floats(1, 128)
+    };
+    let other = Slot::floats(2, 64);
+    let args = [
+        Arg::Buffer(other, Extent::Fixed(0)),
+        Arg::Buffer(target, Extent::Fixed(16)),
+    ];
+    let bound = bind_args(
+        &args,
+        Some((target, 0x8000_0000)),
+        |s| (s.buffer as u64 + 1) * 0x1000,
+        |s| s.buffer as u64,
+    )
+    .unwrap();
+    let ptrs: Vec<u64> = bound
+        .bound()
+        .map(|b| match b {
+            tessera_gpukit::launch::Bound::Pointer(p) => p,
+            _ => panic!("expected Pointer"),
+        })
+        .collect();
+    assert_eq!(ptrs, vec![0x3000, 0x8000_0000 + 32]);
 }

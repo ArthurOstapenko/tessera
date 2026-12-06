@@ -18,13 +18,13 @@ use tessera_gpukit::backend::{Backend, OnGpu};
 use tessera_gpukit::device::{Device, DeviceBuffer, KernelAttrs, QueueFence, cached_context};
 use tessera_gpukit::launch::{KernelArgs, Launch, launch_1d, launch_grid};
 use tessera_graph::DimName;
-use tessera_lower::{Arg, Extent, Knobs, Launch as Call, Launching, Plan, Shape, Slot, Step};
+use tessera_lower::{Arg, Knobs, Launch as Call, Launching, Plan, Shape, Slot, Step};
 use tessera_mem::{Buffer, DType};
 use tessera_profile::Marks;
 use tessera_run::grid::{self, Grid};
 use tessera_run::kernels::{self, Kernels};
 use tessera_run::overrides::{self, Overrides};
-use tessera_run::rank::{Capture, Sum, grid_cross};
+use tessera_run::rank::{Capture, Sum};
 use tessera_run::run::{Base, Reload, Run};
 use tessera_run::{
     Backed, Drawn, Error, HostPool, SampleRow, SavedKv, TapStageOp, TapStageOut, VerifyRow,
@@ -234,19 +234,12 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
 
     /// Each argument by position, in the device's form.
     fn bound(&self, args: &[Arg]) -> Result<KernelArgs, Error> {
-        let mut bound = KernelArgs::new();
-        for arg in args {
-            match arg {
-                Arg::Buffer(slot, Extent::Fixed(skip)) => {
-                    let at = slot.at(*skip) as u64;
-                    bound.device_ptr(self.buffer(*slot).device_ptr() + at)
-                }
-                Arg::KeptHost(slot) => bound.device_ptr(self.kv.host_ptr(*slot)),
-                Arg::Value(bytes) => bound.bytes(bytes),
-                Arg::Size(_) | Arg::Buffer(..) => return Err(tessera_lower::Error::Unbound.into()),
-            };
-        }
-        Ok(bound)
+        fuse_ar::bind_args(
+            args,
+            None,
+            |s| self.buffer(s).device_ptr(),
+            |k| self.kv.host_ptr(k),
+        )
     }
 
     fn fire(
@@ -261,6 +254,15 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
 
     /// Passes each argument by position, then enqueues.
     fn launch(&self, step: usize, launch: &Call) -> Result<(), Error> {
+        self.launch_with(step, launch, None)
+    }
+
+    fn launch_with(
+        &self,
+        step: usize,
+        launch: &Call,
+        sub: Option<(Slot, u64)>,
+    ) -> Result<(), Error> {
         let left = self.gated.get();
         if left == 1 {
             self.ctx.release();
@@ -281,7 +283,12 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 let base_shared = self.base.plan.steps[step].kernel.needs().dynamic_shared as u32;
                 let (shape, shared) =
                     overrides::apply_launch(launch.shape, base_shared, self.override_launch(step));
-                let mut args = self.bound(&launch.args)?;
+                let mut args = fuse_ar::bind_args(
+                    &launch.args,
+                    sub,
+                    |s| self.buffer(s).device_ptr(),
+                    |k| self.kv.host_ptr(k),
+                )?;
                 let overridden = self
                     .overrides
                     .as_ref()
@@ -602,6 +609,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         if waves.active() {
             self.ctx.set_concurrent(true);
         }
+        let direct = fuse_ar::plan_direct(self, &order, &sync, sums.as_deref().map(|g| g as _))?;
         let bar = |ok: bool| if ok { self.ctx.barrier() } else { Ok(()) };
         let run = (|| -> Result<(), Capture> {
             let mut at = 0usize;
@@ -627,21 +635,12 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                     && let Some(grid) = sums.as_deref_mut()
                 {
                     grid.set_pdl(self.launching.pdl && self.overlaps);
-                    if !sync.has_wait(at + 1)
-                        && let Some((next_rel, args)) = fuse_ar::match_add_norm(self, &order, at)?
-                        && grid.sum_add_norm(args)?
-                    {
-                        fused_next = Some(next_rel);
-                    } else {
-                        let addr = |s: Slot| self.buffer(s).device_ptr() + s.at(0) as u64;
-                        if !grid_cross(step, addr(step.reads[0]), addr(step.write), grid)? {
-                            return Err(Capture::Split(i));
-                        }
-                    }
+                    fused_next = fuse_ar::run_cross(self, &order, &sync, &direct, at, grid)?;
                 } else {
+                    let subst = direct.write_subst(at);
                     for (k, launch) in self.base.launches(i)?.iter().enumerate() {
                         bar(k > 0 && waves.reset(at))?;
-                        self.launch(i, launch)?;
+                        self.launch_with(i, launch, subst)?;
                     }
                 }
                 let advance = if fused_next.is_some() { 2 } else { 1 };

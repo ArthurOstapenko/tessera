@@ -1,6 +1,6 @@
 //! One process's rank of a plan, over a transport.
 
-use crate::{Backed, Base, Error, HostPool, Run, SavedKv, TapStageOp, TapStageOut};
+use crate::{Backed, Base, DirectStage, Error, HostPool, Run, SavedKv, TapStageOp, TapStageOut};
 use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
@@ -54,6 +54,10 @@ pub trait Sum {
     /// Queues a fused all-reduce, residual add, and RMS norm.
     fn sum_add_norm(&mut self, _args: AddNorm) -> Result<bool, Error> {
         Ok(false)
+    }
+    /// Direct-stage RDMA send slots when supported for `(bytes, wire, bf16)`.
+    fn direct_stage(&self, _bytes: usize, _wire: DType, _bf16: bool) -> Option<DirectStage> {
+        None
     }
     /// The wire dtype for sums the model leaves unpinned.
     fn wire(&self) -> DType {
@@ -948,23 +952,6 @@ impl<T: Transport> Run for Rank<T> {
     }
 }
 
-/// One transport shared by target and drafter in alternation.
-pub struct SharedTransport(pub Rc<RefCell<Box<dyn Transport>>>);
-impl Transport for SharedTransport {
-    fn rank(&self) -> u32 {
-        self.0.borrow().rank()
-    }
-    fn ranks(&self) -> u32 {
-        self.0.borrow().ranks()
-    }
-    fn exchange(&mut self, mine: &[u8]) -> Result<Vec<Vec<u8>>, tessera_engine_comm::Error> {
-        self.0.borrow_mut().exchange(mine)
-    }
-}
-
-/// One persistent sum grid shared by target and drafter.
-pub struct SharedSum(pub Rc<RefCell<Box<dyn Sum>>>, pub bool);
-
 macro_rules! fwd_sum {
     (pdl $f:ident($($a:ident: $t:ty),*) -> $r:ty) => {
         fn $f(&mut self, $($a: $t),*) -> $r { let mut g = self.0.borrow_mut(); g.set_pdl(self.1); g.$f($($a),*) }
@@ -977,6 +964,17 @@ macro_rules! fwd_sum {
     };
 }
 
+/// One transport shared by target and drafter in alternation.
+pub struct SharedTransport(pub Rc<RefCell<Box<dyn Transport>>>);
+impl Transport for SharedTransport {
+    fwd_sum!(ref rank() -> u32);
+    fwd_sum!(ref ranks() -> u32);
+    fwd_sum!(mut exchange(mine: &[u8]) -> Result<Vec<Vec<u8>>, tessera_engine_comm::Error>);
+}
+
+/// One persistent sum grid shared by target and drafter.
+pub struct SharedSum(pub Rc<RefCell<Box<dyn Sum>>>, pub bool);
+
 impl Sum for SharedSum {
     fn set_pdl(&mut self, on: bool) {
         self.1 = on;
@@ -985,6 +983,7 @@ impl Sum for SharedSum {
     fwd_sum!(pdl sum(from: u64, to: u64, len: usize, wire: DType) -> Result<(), Error>);
     fwd_sum!(pdl sum_bf16(from: u64, to: u64, len: usize, wire: DType) -> Result<bool, Error>);
     fwd_sum!(pdl sum_add_norm(args: AddNorm) -> Result<bool, Error>);
+    fwd_sum!(ref direct_stage(b: usize, w: DType, bf16: bool) -> Option<DirectStage>);
     fwd_sum!(ref wire() -> DType);
     fwd_sum!(ref carries(wire: DType) -> bool);
     fwd_sum!(ref shares_bus() -> bool);

@@ -6,62 +6,8 @@ using namespace tessera;
 
 namespace arx {
 
-constexpr u64 SEND_BYTES = 64ull << 20;
-constexpr u64 FAULT_BIT = 1ull << 63;
-constexpr u64 ONE_PIECE_SLICE = 256ull << 10;
-constexpr u64 FLAG_STRIDE = 32;
-constexpr u32 RING_CAP = 64;
-
-constexpr u64 MODE_FULL = 0;
-constexpr u64 MODE_GATHER = 2;
-constexpr u64 MODE_SCATTER_PIECE = 3;
-constexpr u64 MODE_GATHER_PIECE = 4;
-constexpr u64 MODE_FULL_SINGLE = 5;
-constexpr u64 MODE_RS_RING_HOP1 = 6;
-constexpr u64 MODE_RS_RING_HOP2 = 7;
-constexpr u32 LANES_SINGLE_BIT = 1u << 16;
-constexpr u64 TAIL_TAG = 0x7FF5D1A900000000ull;
-
-// State buffer slots: 0=seq_dev, 1=go, 2=pub, 3=work_next, 4..8=Timing.
-constexpr u32 ST_SEQ = 0;
-constexpr u32 ST_GO = 1;
-constexpr u32 ST_PUB = 2;
-constexpr u32 ST_WORK = 3;
-constexpr u32 ST_TIMING = 4;
-
 TESSERA_FN prim::Timing* timing_of(u64* state) {
     return reinterpret_cast<prim::Timing*>(state + ST_TIMING);
-}
-
-// Block counters: RS stage (0..16), AG publish (16..32), one-shot, finish.
-constexpr u32 BLK_ONE = 32;
-constexpr u32 BLK_DONE = 33;
-constexpr u32 BLK_HOP2 = 34;
-
-struct work {
-    u64 op;
-    u64 seq;
-    u64 piece;
-    u64 slice;
-    u64 lo;
-    u64 hi;
-    u64 tag;
-};
-
-struct ctl {
-    u64 seq;
-    u64 bytes[2];
-    u64 mode[2];
-    u64 stop;
-    u64 done;
-    u64 err;
-    u64 gpu_err;
-    u64 pad[7];
-    work ring[RING_CAP];
-};
-
-TESSERA_FN u64 flag_of(u64 seq, u32 piece) {
-    return seq * FLAG_STRIDE + u64(piece) + 1ull;
 }
 
 TESSERA_FN bool check_abort(ctl* c, u64 deadline, u32 spin) {
@@ -80,7 +26,7 @@ TESSERA_FN bool check_abort(ctl* c, u64 deadline, u32 spin) {
 
 TESSERA_FN bool poll_wait(ctl* c, const u64* flag, const u8* recv, u64 par, u64 tail_off, u64 want,
                           u32 me, u32 nr, u32 lanes, bool single_lane, u64 deadline,
-                          u32 peer_mask = 0u) {
+                          u32 peer_mask = 0u, u64 direct_prev = 0ull) {
     if (single_lane) {
         u32 peer = threadIdx.x;
         if (peer >= nr || peer == me) return true;
@@ -92,6 +38,13 @@ TESSERA_FN bool poll_wait(ctl* c, const u64* flag, const u8* recv, u64 par, u64 
         return true;
     }
     u32 idx = threadIdx.x;
+    if (direct_prev != 0ull && idx == nr * lanes) {
+        for (u32 spin = 1; prim::load_acquire_sys(&c->direct_ack) < direct_prev; spin++) {
+            if (check_abort(c, deadline, spin)) return false;
+            if (spin >= 4096u) prim::pause();
+        }
+        return true;
+    }
     if (idx >= nr * lanes) return true;
     u32 peer = idx / lanes;
     bool ok = (peer_mask == 0u) ? (peer != me) : (((peer_mask >> peer) & 1u) != 0u);
@@ -107,14 +60,14 @@ TESSERA_FN bool poll_wait(ctl* c, const u64* flag, const u8* recv, u64 par, u64 
 TESSERA_FN bool wait_flags(ctl* c, const u64* flag, u64* state, u64 want, u32 me, u32 nr,
                            u32 lanes, u64 timeout, bool single_lane = false,
                            const u8* recv = nullptr, u64 par = 0ull, u64 tail_off = 0ull,
-                           u32 peer_mask = 0u) {
+                           u32 peer_mask = 0u, u64 direct_prev = 0ull) {
     __shared__ int bad;
     if (prim::leader_thread()) bad = 0;
     prim::block_sync();
     u64 deadline = timeout != 0ull ? prim::clock_ticks() + timeout : 0ull;
     if (prim::blocks() == 1u) {
         if (!poll_wait(c, flag, recv, par, tail_off, want, me, nr, lanes, single_lane, deadline,
-                       peer_mask))
+                       peer_mask, direct_prev))
             atomicExch(&bad, 1);
         prim::block_sync();
         if (prim::leader_thread()) prim::timing_mark(timing_of(state));
@@ -122,7 +75,7 @@ TESSERA_FN bool wait_flags(ctl* c, const u64* flag, u64* state, u64 want, u32 me
     }
     if (prim::leader_block()) {
         if (!poll_wait(c, flag, recv, par, tail_off, want, me, nr, lanes, single_lane, deadline,
-                       peer_mask))
+                       peer_mask, direct_prev))
             atomicExch(&bad, 1);
         if (prim::leader_thread()) {
             for (u32 spin = 1; prim::load_acquire_gpu64(state + ST_PUB) < want; spin++) {
@@ -149,35 +102,30 @@ TESSERA_FN bool wait_flags(ctl* c, const u64* flag, u64* state, u64 want, u32 me
     return bad == 0;
 }
 
+TESSERA_FN void publish_work(ctl* c, u64* state, u64 op, u64 seq, u32 p, u64 slice, u64 lo,
+                             u64 hi) {
+    auto idx = atomicAdd(reinterpret_cast<unsigned long long*>(state + ST_WORK), 1ull);
+    work& w = c->ring[idx % RING_CAP];
+    w.op = op; w.seq = seq; w.piece = p; w.slice = slice; w.lo = lo; w.hi = hi;
+    prim::store_release_sys(&w.tag, u64(idx) + 1ull);
+    if (prim::blocks() > 1u) prim::store_release_gpu64(state + ST_PUB, flag_of(seq, p));
+}
+
 TESSERA_FN void publish_piece(ctl* c, u32* blocks, u64* state, u32 slot, u64 op, u64 seq, u32 p,
                               u64 slice, u64 lo, u64 hi) {
     prim::block_sync();
     if (!prim::leader_thread()) return;
     prim::fence_sys();
-    bool last = prim::blocks() == 1u ||
-                prim::fetch_add_gpu(blocks + slot, 1u) == prim::blocks() - 1u;
-    if (last) {
+    if (prim::blocks() == 1u || prim::fetch_add_gpu(blocks + slot, 1u) == prim::blocks() - 1u) {
         if (prim::blocks() > 1u) prim::store_relaxed_gpu(blocks + slot, 0u);
-        unsigned long long idx =
-            atomicAdd(reinterpret_cast<unsigned long long*>(state + ST_WORK), 1ull);
-        work& w = c->ring[idx % RING_CAP];
-        w.op = op;
-        w.seq = seq;
-        w.piece = p;
-        w.slice = slice;
-        w.lo = lo;
-        w.hi = hi;
-        prim::store_release_sys(&w.tag, u64(idx) + 1ull);
-        if (prim::blocks() > 1u) prim::store_release_gpu64(state + ST_PUB, flag_of(seq, p));
+        publish_work(c, state, op, seq, p, slice, lo, hi);
     }
 }
 
 TESSERA_FN void finish_seq(u32* blocks, u64* state, u64 seq) {
     prim::block_sync();
-    bool last = prim::leader_thread() &&
-                (prim::blocks() == 1u ||
-                 prim::fetch_add_gpu(blocks + BLK_DONE, 1u) == prim::blocks() - 1u);
-    if (last) {
+    if (prim::leader_thread() && (prim::blocks() == 1u ||
+        prim::fetch_add_gpu(blocks + BLK_DONE, 1u) == prim::blocks() - 1u)) {
         if (prim::blocks() > 1u) prim::store_relaxed_gpu(blocks + BLK_DONE, 0u);
         prim::timing_end(timing_of(state));
         state[ST_SEQ] = seq;
@@ -185,26 +133,80 @@ TESSERA_FN void finish_seq(u32* blocks, u64* state, u64 seq) {
     }
 }
 
+TESSERA_FN void wait_direct_ack(ctl* c, u64 prev) {
+    for (u32 spin = 1; prim::load_acquire_sys(&c->direct_ack) < prev &&
+                       prim::load_acquire_sys(&c->quiesced) == 0ull; spin++) {
+        if (spin >= 4096u) prim::pause();
+    }
+}
+
+template <Wire W, bool LOCAL_BF16>
+TESSERA_FN bool stage_publish_one(u64 send_p, u64 recv_p, u64 flag_p, u64 ctl_p, u64* state,
+                                  u32* blocks, u64 from_p, u32 n, u32 me, u32 nr, u32 lanes_arg,
+                                  u64 timeout, u64& seq, u64& par, u8*& mine) {
+    using Elem = typename Local<LOCAL_BF16>::type;
+    constexpr bool CAN_DIRECT = (LOCAL_BF16 && W == Wire::Bf16) || (!LOCAL_BF16 && W == Wire::F32);
+    if (prim::leader()) prim::timing_begin(timing_of(state));
+    seq = state[ST_SEQ] + 1ull; par = seq & 1ull;
+    u64 lbytes = u64(n) * Local<LOCAL_BF16>::BYTES;
+    bool single = (lanes_arg & LANES_SINGLE_BIT) != 0u;
+    bool direct = CAN_DIRECT && !single && is_direct_send<W, LOCAL_BF16>(send_p, from_p, lbytes);
+    mine = direct ? reinterpret_cast<u8*>(from_p)
+                  : (reinterpret_cast<u8*>(send_p) + par * SEND_BYTES);
+    ctl* c = reinterpret_cast<ctl*>(ctl_p);
+    u64 bytes = direct ? lbytes
+                       : stage_in<W, LOCAL_BF16>(reinterpret_cast<const Elem*>(from_p), mine, n);
+    u64 op = direct ? MODE_DIRECT_FULL : (single ? MODE_FULL_SINGLE : MODE_FULL);
+    u64 want_ack = 0ull, prev_direct = 0ull;
+    __shared__ u64 sm_prev;
+    if constexpr (CAN_DIRECT) {
+        if (direct) {
+            if (prim::leader()) {
+                u64 prev = state[ST_DIRECT_SEQ];
+                sm_prev = prev;
+                if (state[ST_FAULT] == 0ull) {
+                    state[ST_DIRECT_SEQ] = seq;
+                    want_ack = seq;
+                    prim::fence_sys();
+                    publish_work(c, state, op, seq, PIECES - 1u, from_p - send_p, 0ull, bytes);
+                } else if (prev != 0ull) {
+                    wait_direct_ack(c, prev);
+                }
+            }
+            if (prim::leader_block()) {
+                prim::block_sync();
+                prev_direct = sm_prev;
+            }
+        } else {
+            publish_piece(c, blocks, state, BLK_ONE, op, seq, PIECES - 1u, 0ull, 0ull, bytes);
+        }
+    } else {
+        publish_piece(c, blocks, state, BLK_ONE, op, seq, PIECES - 1u, 0ull, 0ull, bytes);
+    }
+    bool ok = wait_flags(c, reinterpret_cast<const u64*>(flag_p), state,
+                         flag_of(seq, PIECES - 1u), me, nr, lanes_arg & 0xFFFFu, timeout, single,
+                         reinterpret_cast<const u8*>(recv_p), par, (bytes + 7ull) & ~7ull, 0u,
+                         prev_direct);
+    if constexpr (CAN_DIRECT) {
+        if (!ok && direct && prim::leader()) {
+            state[ST_FAULT] = 1ull;
+            u64 need = want_ack != 0ull ? want_ack : prev_direct;
+            if (need != 0ull) wait_direct_ack(c, need);
+        }
+    }
+    return ok;
+}
+
 template <Wire W, bool LOCAL_BF16 = false>
 TESSERA_FN void one_body(u64 send_p, u64 recv_p, u64 flag_p, u64 ctl_p, u64* state, u32* blocks,
                          u64 from_p, u64 to_p, u32 n, u32 me, u32 nr, u32 lanes_arg, u64 timeout) {
     using Elem = typename Local<LOCAL_BF16>::type;
-    if (prim::leader()) prim::timing_begin(timing_of(state));
-    bool single_lane = (lanes_arg & LANES_SINGLE_BIT) != 0u;
-    u32 lanes = lanes_arg & 0xFFFFu;
-    u64 seq = state[ST_SEQ] + 1ull;
-    u64 par = seq & 1ull;
-    u8* mine = reinterpret_cast<u8*>(send_p) + par * SEND_BYTES;
-    const u8* recv = reinterpret_cast<const u8*>(recv_p);
-    ctl* c = reinterpret_cast<ctl*>(ctl_p);
-    u64 bytes = stage_in<W, LOCAL_BF16>(reinterpret_cast<const Elem*>(from_p), mine, n);
-    u64 tail_off = (bytes + 7ull) & ~7ull;
-    u64 op = single_lane ? MODE_FULL_SINGLE : MODE_FULL;
-    publish_piece(c, blocks, state, BLK_ONE, op, seq, PIECES - 1u, 0ull, 0ull, bytes);
-    if (!wait_flags(c, reinterpret_cast<const u64*>(flag_p), state, flag_of(seq, PIECES - 1u), me,
-                    nr, lanes, timeout, single_lane, recv, par, tail_off))
+    u64 seq, par; u8* mine;
+    if (!stage_publish_one<W, LOCAL_BF16>(send_p, recv_p, flag_p, ctl_p, state, blocks, from_p, n,
+                                          me, nr, lanes_arg, timeout, seq, par, mine))
         return;
-    reduce_range<W, LOCAL_BF16>(mine, recv, par, reinterpret_cast<Elem*>(to_p), n, me, nr,
+    reduce_range<W, LOCAL_BF16>(mine, reinterpret_cast<const u8*>(recv_p), par,
+                                reinterpret_cast<Elem*>(to_p), n, me, nr,
                                 reinterpret_cast<const Elem*>(from_p));
     finish_seq(blocks, state, seq);
 }
@@ -216,22 +218,11 @@ TESSERA_FN void one_add_norm_body(u64 send_p, u64 recv_p, u64 flag_p, u64 ctl_p,
                                   u64 save_p, u32 rows, u32 width, u32 eps_bits, u32 w_bf16_u,
                                   u32 me, u32 nr, u32 lanes_arg, u64 timeout) {
     using Elem = typename Local<LOCAL_BF16>::type;
-    if (prim::leader()) prim::timing_begin(timing_of(state));
-    bool single_lane = (lanes_arg & LANES_SINGLE_BIT) != 0u;
-    u32 lanes = lanes_arg & 0xFFFFu;
-    u32 n = rows * width;
-    u64 seq = state[ST_SEQ] + 1ull;
-    u64 par = seq & 1ull;
-    u8* mine = reinterpret_cast<u8*>(send_p) + par * SEND_BYTES;
-    const u8* recv = reinterpret_cast<const u8*>(recv_p);
-    ctl* c = reinterpret_cast<ctl*>(ctl_p);
-    u64 bytes = stage_in<W, LOCAL_BF16>(reinterpret_cast<const Elem*>(from_p), mine, n);
-    u64 tail_off = (bytes + 7ull) & ~7ull;
-    u64 op = single_lane ? MODE_FULL_SINGLE : MODE_FULL;
-    publish_piece(c, blocks, state, BLK_ONE, op, seq, PIECES - 1u, 0ull, 0ull, bytes);
-    if (!wait_flags(c, reinterpret_cast<const u64*>(flag_p), state, flag_of(seq, PIECES - 1u), me,
-                    nr, lanes, timeout, single_lane, recv, par, tail_off))
+    u32 n = rows * width; u64 seq, par; u8* mine;
+    if (!stage_publish_one<W, LOCAL_BF16>(send_p, recv_p, flag_p, ctl_p, state, blocks, from_p, n,
+                                          me, nr, lanes_arg, timeout, seq, par, mine))
         return;
+    const u8* recv = reinterpret_cast<const u8*>(recv_p);
     const u8* weight = reinterpret_cast<const u8*>(weight_p);
     bool w_bf16 = w_bf16_u != 0u;
     bool w_al = (reinterpret_cast<u64>(weight) & 15ull) == 0ull;

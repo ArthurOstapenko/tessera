@@ -1,8 +1,8 @@
 use super::{
     KERNEL, MULTI_LANE_BYTES, PIPE_GATHER_BYTES, SELF_COPY, SINGLE_CTA_BYTES, SINGLE_LANE_BYTES,
     TWO_SHOT_BYTES, Tune, WIRE, default_single_lane, default_two_shot, forward_overlap, pipe_align,
-    prefers_two_shot, send_fit, sum_chunk, use_pipe_gather, use_single_cta, use_single_lane,
-    wire_elems,
+    prefers_two_shot, resolve_knobs, send_fit, sum_chunk, use_pipe_gather, use_single_cta,
+    use_single_lane, wire_elems,
 };
 use tessera_engine_comm::{ArxLink, Fabric, Port, single_lane_for};
 use tessera_lower::{Knobs, knob_faults};
@@ -41,6 +41,12 @@ fn arx_kernel_flattens() {
             && text.contains("SEND_BYTES = 64ull << 20")
             && text.contains("PIECES = 16")
             && text.contains("direct_dst")
+            && text.contains("DIRECT_OFF")
+            && text.contains("MODE_DIRECT_FULL")
+            && text.contains("direct_ack")
+            && text.contains("ST_DIRECT_SEQ")
+            && text.contains("is_direct_send")
+            && text.contains("publish_work")
             && text.contains("for (u64 off = 0ull; off < u64(len);)")
             && text.contains("off += u64(chunk);")
     );
@@ -265,4 +271,11 @@ fn single_lane_balance() {
             .to_vec(),
     );
     assert_eq!(mesh.lanes(), 2);
+    let (mut scoped, mut on) = (Knobs::default(), Knobs::default());
+    scoped.parse("arx_sum:direct_stage=1,chip=sm_121").unwrap();
+    on.parse("arx_sum:direct_stage=1").unwrap();
+    assert!(!resolve_knobs(&Knobs::default(), "sm_121a", 20, 6, 2).direct_stage);
+    assert!(!resolve_knobs(&scoped, "sm_121a", 20, 6, 2).direct_stage);
+    assert!(resolve_knobs(&on, "sm_121a", 20, 6, 2).direct_stage);
+    assert!(resolve_knobs(&on, "sm_120a", 48, 4, 2).direct_stage);
 }
