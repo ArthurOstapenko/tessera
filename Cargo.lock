@@ -2930,6 +2930,7 @@ dependencies = [
  "tessera-interp",
  "tessera-kernels",
  "tessera-knobs",
+ "tessera-linear",
  "tessera-lower",
  "tessera-rule-cases",
  "tessera-run",
