@@ -1,7 +1,9 @@
 //! Load-aware MTP draft depth for batched rounds.
 
+use super::mode::Mode;
 use super::{BatchMtp, DraftJob, SpecLen, admit};
 use std::time::Instant;
+use tessera_engine_hooks::spec_len::ProbeHold;
 
 /// A round's start and its paused sequence count.
 pub(crate) type Mark = (Instant, usize);
@@ -20,7 +22,6 @@ impl BatchMtp<'_> {
 
     /// Configures adaptive or fixed draft length selection.
     pub fn with_spec_len(mut self, spec_len: SpecLen) -> Self {
-        self.load = self.load.take().filter(|_| !spec_len.is_adaptive());
         self.spec_len = spec_len;
         self
     }
@@ -36,34 +37,101 @@ impl BatchMtp<'_> {
         (Instant::now(), paused)
     }
 
-    /// Drafts to chain for `jobs`, capped by their room.
-    pub(crate) fn chain_for(&mut self, jobs: &[DraftJob]) -> usize {
-        let avail = jobs.iter().map(|j| j.avail).min().unwrap_or(0);
+    /// Per-slot draft caps for `jobs`, bounded by each slot's room.
+    pub(crate) fn depths_for(&mut self, jobs: &[DraftJob]) -> (Vec<usize>, ProbeHold) {
+        let avails: Vec<usize> = jobs.iter().map(|j| j.avail).collect();
+        if jobs.len() == 1 && self.spec_len.is_adaptive() {
+            return (avails, ProbeHold::None);
+        }
         let Some(load) = &mut self.load else {
-            return avail;
+            return (avails, ProbeHold::None);
         };
-        let specs = jobs.iter().map(|j| &self.active[j.active_idx].spec);
-        load.pick(specs, avail)
+        let slots: Vec<u32> = jobs.iter().map(|j| j.slot).collect();
+        let specs: Vec<&SpecLen> = jobs
+            .iter()
+            .map(|j| &self.active[j.active_idx].spec)
+            .collect();
+        load.pick_hetero(&slots, &specs, &avails, self.drafter.has_head())
     }
 
-    /// Times a round that verified and drafted `chain` drafts.
-    pub(crate) fn time_round(
+    /// Times split verify and draft phases for rank broadcast.
+    pub(crate) fn time_split_round(
         &mut self,
-        (start, paused): Mark,
-        spans: &[(usize, usize)],
-        chain: usize,
-        jobs: &[DraftJob],
+        (_, paused): Mark,
+        (verify_ms, verify_rows, streams, peek): (f64, usize, usize, bool),
+        depths: &[usize],
+        kept_any: bool,
+        draft_ms: Option<f64>,
     ) {
-        let drafted = jobs
-            .iter()
-            .all(|j| self.active[j.active_idx].drafts.len() == chain);
-        let steady = jobs.len() == spans.len()
-            && spans.iter().all(|&(_, k)| k == chain)
-            && drafted
-            && self.mark().1 == paused;
-        if let Some(load) = self.load.as_mut().filter(|l| steady && l.on()) {
-            load.time(jobs.len(), chain, start.elapsed().as_secs_f64() * 1e3);
+        if streams == 1 && self.spec_len.is_adaptive() {
+            return;
         }
+        let next_peek = self.exact() || (self.core.target.stateful() && kept_any);
+        let clean = draft_ms.filter(|_| !self.core.target.stateful() || peek == next_peek);
+        if self.mark().1 == paused
+            && streams > 0
+            && let Some(load) = self.load.as_mut().filter(|l| l.on())
+        {
+            load.time_split(streams, verify_rows, verify_ms, depths, clean);
+        }
+    }
+
+    /// Runs batched MTP drafting for `jobs`, returning ms and depths.
+    pub(crate) fn draft_surviving(
+        &mut self,
+        jobs: &[DraftJob],
+        raw_taps: &tessera_engine_hooks::TapsBuf,
+        rows_len: usize,
+        survivors: usize,
+        depths: &[usize],
+        hold: ProbeHold,
+    ) -> Result<(f64, Vec<usize>, bool), tessera_engine_hooks::Error> {
+        if let Some(peer) = &self.dual
+            && self.mode.tail(survivors + self.prefilling.len())
+        {
+            let d_all = self.read_dual_d_taps(raw_taps, rows_len)?;
+            for job in jobs {
+                let seq = &mut self.active[job.active_idx];
+                peer.push_rows(
+                    &mut seq.d_tail,
+                    &d_all,
+                    job.tap_row_off,
+                    job.committed.len(),
+                );
+            }
+        }
+        let d0 = Instant::now();
+        let cap = self.drafter.context();
+        let (mut executed, mut kept) = (
+            Vec::with_capacity(jobs.len()),
+            Vec::with_capacity(jobs.len()),
+        );
+        for r in tessera_engine_hooks::guide::spec::chunk_ranges(
+            jobs.iter().map(|j| j.committed.len()),
+            cap,
+        ) {
+            let (ex, kp) =
+                self.apply_batch_mtp(&jobs[r.clone()], raw_taps, &depths[r], hold, false, |j| {
+                    (
+                        j.active_idx,
+                        crate::mtp_draft::MtpJob {
+                            slot: j.slot,
+                            old_start: j.old_start,
+                            new_start: j.new_start,
+                            tokens: &j.committed,
+                            tap_row_off: j.tap_row_off,
+                        },
+                    )
+                })?;
+            executed.extend(ex);
+            kept.extend(kp);
+        }
+        let dms = d0.elapsed().as_secs_f64() * 1e3;
+        if let Some(load) = self.load.as_mut().filter(|l| l.on()) {
+            let slots: Vec<u32> = jobs.iter().map(|j| j.slot).collect();
+            load.record_kept(&slots, &kept);
+        }
+        Ok((dms, executed, kept.iter().any(|&d| d > 0)))
     }
 
     /// The round time rank 0 sends, DFlash first.

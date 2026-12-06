@@ -381,13 +381,24 @@ impl BatchMtp<'_> {
         if peek {
             self.core.target.commit_rows(&keep)?;
         }
+        let verify_ms = mark.0.elapsed().as_secs_f64() * 1e3;
         self.write_ends(ends, &raw_taps)?;
         self.flush_mtp_active(&mtp_flush, &raw_taps)?;
-        let chain_n = self.chain_for(&jobs);
+        let survivors = finished.iter().filter(|&&f| !f).count();
+        let (depths, hold) = self.depths_for(&jobs);
+        let (mut draft_ms, mut drafted_depths, mut kept_any) = (None, depths.clone(), false);
         if !jobs.is_empty() {
-            self.run_step_jobs(&jobs, &raw_taps, chain_n)?;
+            let (dms, exec_d, kept) =
+                self.draft_surviving(&jobs, &raw_taps, rows.len(), survivors, &depths, hold)?;
+            (draft_ms, drafted_depths, kept_any) = (Some(dms), exec_d, kept);
         }
-        self.time_round(mark, &spans, chain_n, &jobs);
+        self.time_split_round(
+            mark,
+            (verify_ms, rows.len(), spans.len(), peek),
+            &drafted_depths,
+            kept_any,
+            draft_ms,
+        );
         for seq in retire_finished(&mut self.active, &finished) {
             self.retire_slot(seq.slot, seq.history, seq.mtp_valid);
         }

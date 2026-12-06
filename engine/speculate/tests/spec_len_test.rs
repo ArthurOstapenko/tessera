@@ -66,15 +66,16 @@ fn spec_len_policy() {
     assert_eq!(SpecLen::bucket(f32::NEG_INFINITY), 0);
     assert_eq!(SpecLen::bucket(0.0), 7);
     assert_eq!(SpecLen::bucket((0.5f64).ln() as f32), 2);
-
     let mut high = SpecLen::adaptive(7, CostModel::dflash());
     assert_eq!(high.levels(), &[1, 2, 3, 5, 7]);
     assert_eq!(
         SpecLen::adaptive(15, CostModel::dflash()).levels(),
         &[1, 2, 3, 5, 7, 11, 15]
     );
-    let mut low = SpecLen::adaptive(7, CostModel::dflash());
-    let mut rank_b = SpecLen::adaptive(7, CostModel::dflash());
+    let (mut low, mut rank_b) = (
+        SpecLen::adaptive(7, CostModel::dflash()),
+        SpecLen::adaptive(7, CostModel::dflash()),
+    );
     let lps = [-0.01f32; 7];
     for _ in 0..40 {
         high.observe(7, 7, Some(&lps));
@@ -82,27 +83,23 @@ fn spec_len_policy() {
         low.observe(7, 0, None);
     }
     let kh = high.choose(Some(&lps), 7, 7);
-    assert_eq!(kh, rank_b.choose(Some(&lps), 7, 7));
-    assert_eq!(kh, 7);
-    assert_eq!(low.choose(None, 7, 7), 1);
-
+    assert_eq!(
+        (kh, kh, low.choose(None, 7, 7)),
+        (rank_b.choose(Some(&lps), 7, 7), 7, 1)
+    );
     let trunc = SpecLen::fixed(3);
-    assert_eq!(trunc.choose(None, 7, 7), 3);
-    assert_eq!(trunc.choose(None, 2, 7), 2);
-
+    assert_eq!((trunc.choose(None, 7, 7), trunc.choose(None, 2, 7)), (3, 2));
     let mut mtp_low = SpecLen::adaptive(3, CostModel::mtp()).with_mtp_seeds();
     for _ in 0..30 {
         mtp_low.observe(2, 0, None);
     }
     assert!(!mtp_low.more(None, 1));
-
     let metal = SpecLen::adaptive(5, CostModel::mtp_metal())
         .with_mtp_seeds()
         .with_levels(&[1, 2, 3, 4, 5])
         .with_conf_prior()
         .with_allow_zero();
-    assert!(metal.is_adaptive());
-    assert_eq!(metal.levels(), &[1, 2, 3, 4, 5]);
+    assert!(metal.is_adaptive() && metal.levels() == [1, 2, 3, 4, 5]);
     assert_eq!(metal.choose(Some(&[-3.0f32; 5]), 5, 1), 0);
     assert!(metal.choose(Some(&[-0.01f32; 5]), 5, 5) >= 3);
 }
@@ -134,25 +131,29 @@ fn dual_selector_switching() {
             sel.observe_dflash(7, 7, None, Some(1), 7);
         }
     }
-    assert!(probed);
-    assert!(!sel.use_mtp(), "expected switch back to DFlash on code");
+    assert!(
+        probed && !sel.use_mtp(),
+        "expected switch back to DFlash on code"
+    );
 }
 
 #[test]
 fn adaptive_and_dual_greedy() {
     let settings = host_settings();
     let (t_cfg, d_cfg) = toy_dual_cfgs(1, 24);
-    let m_cfg = mtp::config(&t_cfg, false);
-    let d_graph = dflash::stepper::<()>(&d_cfg);
-    let m_graph = mtp::stepper::<mla::Moe>(&m_cfg);
+    let (d_graph, m_graph) = (
+        dflash::stepper::<()>(&d_cfg),
+        mtp::stepper::<mla::Moe>(&mtp::config(&t_cfg, false)),
+    );
     let prompt = [3u32, 9, 4, 11];
-
     // Truncated and adaptive DFlash plus adaptive MTP.
     let mut d_tcfg = t_cfg.clone();
     d_tcfg.stack.taps = d_cfg.tap_layers();
     let dt_graph = mla::stepper::<mla::Moe>(&d_tcfg);
-    let dt_w = weights(&dt_graph, &mut Noise(11));
-    let d_w = weights(&d_graph, &mut Noise(13));
+    let (dt_w, d_w) = (
+        weights(&dt_graph, &mut Noise(11)),
+        weights(&d_graph, &mut Noise(13)),
+    );
     let want_d = gen_ids(
         &mut open_target(&dt_graph, &dt_w, 24, &settings),
         req(&prompt, 10),
@@ -169,19 +170,22 @@ fn adaptive_and_dual_greedy() {
         assert_eq!(collect_ids(&got), want_d);
         assert!(stats.dflash_steps > 0);
     }
-
     let mut m_tcfg = t_cfg.clone();
     m_tcfg.stack.taps = vec![mtp::tap_layer(&m_tcfg)];
     let mt_graph = mla::stepper::<mla::Moe>(&m_tcfg);
-    let mt_w = weights(&mt_graph, &mut Noise(17));
-    let m_w = weights(&m_graph, &mut Noise(19));
+    let (mt_w, m_w) = (
+        weights(&mt_graph, &mut Noise(17)),
+        weights(&m_graph, &mut Noise(19)),
+    );
     let want_m = gen_ids(
         &mut open_target(&mt_graph, &mt_w, 24, &settings),
         req(&prompt, 10),
     );
     {
-        let mut target = open_target(&mt_graph, &mt_w, 24, &settings);
-        let mut dr = open_mtp(&m_graph, &m_w, 24, &settings);
+        let (mut target, mut dr) = (
+            open_target(&mt_graph, &mt_w, 24, &settings),
+            open_mtp(&m_graph, &m_w, 24, &settings),
+        );
         let sl = SpecLen::adaptive(3, CostModel::mtp()).with_mtp_seeds();
         let (got, stats) = spec_events(|e| {
             MtpSpeculate::new(&mut target, &mut dr, 3)
@@ -192,27 +196,40 @@ fn adaptive_and_dual_greedy() {
         assert_eq!(collect_ids(&got), want_m);
         assert!(stats.mtp_steps > 0 && dr.plan_hits() > 0);
     }
-
     // Combined-tap target for single-rank DualSpeculate.
     let (dual_graph, _, _) = toy_dual_graphs(1, 24);
-    let mut dual_tw = weights(&dual_graph, &mut Noise(23));
-    let mut dual_mw = weights(&m_graph, &mut Noise(29));
+    let (mut dual_tw, mut dual_mw) = (
+        weights(&dual_graph, &mut Noise(23)),
+        weights(&m_graph, &mut Noise(29)),
+    );
     zero_last(&mut dual_tw);
     zero_last(&mut dual_mw);
     let mut base = open_target(&dual_graph, &dual_tw, 24, &settings);
-    let mut target = open_target(&dual_graph, &dual_tw, 24, &settings);
-    let mut dr = open_drafter(&d_graph, &d_w, 24, 4, 0, &settings);
-    let mut mtp_dr = open_mtp(&m_graph, &dual_mw, 24, &settings);
+    let (mut target, mut dr, mut mtp_dr) = (
+        open_target(&dual_graph, &dual_tw, 24, &settings),
+        open_drafter(&d_graph, &d_w, 24, 4, 0, &settings),
+        open_mtp(&m_graph, &dual_mw, 24, &settings),
+    );
     let mut dual = DualSpeculate::new(&mut target, &mut dr, &mut mtp_dr, 2)
         .unwrap()
         .with_selector(dual_sel());
     let (got, stats) = spec_events(|e| dual.generate(req(&prompt, 12), e));
-    assert_eq!(collect_ids(&got), gen_ids(&mut base, req(&prompt, 12)));
-    assert_eq!(got.last(), Some(&Event::Done(Reason::Length)));
+    assert_eq!(
+        (collect_ids(&got), got.last()),
+        (
+            gen_ids(&mut base, req(&prompt, 12)),
+            Some(&Event::Done(Reason::Length))
+        )
+    );
     assert!(stats.dflash_steps > 0 && stats.mtp_steps > 0 && stats.switches > 0);
     let (cg, _) = spec_events(|e| dual.generate(req(&prompt, 30), e));
-    assert_eq!(collect_ids(&cg), gen_ids(&mut base, req(&prompt, 30)));
-    assert_eq!(cg.last(), Some(&Event::Done(Reason::Context)));
+    assert_eq!(
+        (collect_ids(&cg), cg.last()),
+        (
+            gen_ids(&mut base, req(&prompt, 30)),
+            Some(&Event::Done(Reason::Context))
+        )
+    );
 }
 
 #[test]
@@ -260,6 +277,18 @@ fn dual_tp_matches_baseline() {
     follower.join().unwrap();
 }
 
+fn submit_req(batch: &mut BatchMtp<'_>, p: &[u32], max: usize) -> std::sync::mpsc::Receiver<Event> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    batch.submit(req(p, max), Box::new(move |e| tx.send(e).is_ok()));
+    rx
+}
+
+fn assert_done_len(rx: std::sync::mpsc::Receiver<Event>, want: &[u32]) {
+    let evs: Vec<_> = rx.try_iter().collect();
+    assert_eq!(collect_ids(&evs), want);
+    assert_eq!(evs.last(), Some(&Event::Done(Reason::Length)));
+}
+
 #[test]
 fn batch_dual_matches_target() {
     let settings = host_settings();
@@ -272,7 +301,7 @@ fn batch_dual_matches_target() {
         let reqs: [(&[u32], usize); 2] = [(&[2, 6, 1, 4], 6), (&[7, 3, 5], 16)];
         let wants: Vec<Vec<u32>> = reqs
             .iter()
-            .map(|&(p, max)| gen_ids(&mut base, req(p, max)))
+            .map(|&(p, m)| gen_ids(&mut base, req(p, m)))
             .collect();
         let mut target = open_target(&t_graph, &t_w, 32, &settings);
         let mut dr = open_drafter(&d_graph, &d_w, 32, 4, 0, &settings);
@@ -280,24 +309,13 @@ fn batch_dual_matches_target() {
         let mut batch = BatchMtp::new_dual(&mut target, &mut dr, &mut mtp_dr, 2, dual_sel())
             .unwrap()
             .with_prefill_chunk(3);
-        let (tx0, rx0) = std::sync::mpsc::channel();
-        batch.submit(
-            req(reqs[0].0, reqs[0].1),
-            Box::new(move |e| tx0.send(e).is_ok()),
-        );
+        let rx0 = submit_req(&mut batch, reqs[0].0, reqs[0].1);
         // Run solo DFlash rounds, then demote and promote tail.
-        assert!(batch.step().unwrap());
-        assert!(batch.step().unwrap());
-        let (tx1, rx1) = std::sync::mpsc::channel();
-        batch.submit(
-            req(reqs[1].0, reqs[1].1),
-            Box::new(move |e| tx1.send(e).is_ok()),
-        );
+        assert!(batch.step().unwrap() && batch.step().unwrap());
+        let rx1 = submit_req(&mut batch, reqs[1].0, reqs[1].1);
         while batch.step().unwrap() {}
         for (rx, want) in [rx0, rx1].into_iter().zip(&wants) {
-            let evs: Vec<_> = rx.try_iter().collect();
-            assert_eq!(&collect_ids(&evs), want);
-            assert_eq!(evs.last(), Some(&Event::Done(Reason::Length)));
+            assert_done_len(rx, want);
         }
     }
 }
@@ -310,35 +328,36 @@ fn batch_dual_streams_prefill() {
     let d_w = weights(&d_graph, &mut Noise(71));
     let m_w = weights(&m_graph, &mut Noise(73));
     let prompt: &[u32] = &[2, 6, 1, 4, 7, 3, 5, 2, 6];
-    let mut base = open_target(&t_graph, &t_w, 32, &settings);
-    let want = gen_ids(&mut base, req(prompt, 4));
-    let mut target = open_target(&t_graph, &t_w, 32, &settings);
-    let mut dr = open_drafter(&d_graph, &d_w, 32, 4, 0, &settings);
-    let mut mtp_dr = open_mtp(&m_graph, &m_w, 32, &settings);
-    let (tx, rx) = std::sync::mpsc::channel();
-    {
+    let want = gen_ids(
+        &mut open_target(&t_graph, &t_w, 32, &settings),
+        req(prompt, 4),
+    );
+    let (mut target, mut dr, mut mtp_dr) = (
+        open_target(&t_graph, &t_w, 32, &settings),
+        open_drafter(&d_graph, &d_w, 32, 4, 0, &settings),
+        open_mtp(&m_graph, &m_w, 32, &settings),
+    );
+    let _rx = {
         let mut batch = BatchMtp::new_dual(&mut target, &mut dr, &mut mtp_dr, 2, dual_sel())
             .unwrap()
             .with_prefill_chunk(3);
-        batch.submit(req(prompt, 4), Box::new(move |e| tx.send(e).is_ok()));
+        let rx = submit_req(&mut batch, prompt, 4);
         // Non-final chunks stream into DFlash before final prefill.
-        assert!(batch.step().unwrap());
-        assert!(batch.step().unwrap());
-    }
+        assert!(batch.step().unwrap() && batch.step().unwrap());
+        rx
+    };
     assert_eq!(dr.launches(), 2);
-    let mut target = open_target(&t_graph, &t_w, 32, &settings);
-    let mut dr = open_drafter(&d_graph, &d_w, 32, 4, 0, &settings);
-    let mut mtp_dr = open_mtp(&m_graph, &m_w, 32, &settings);
-    let (tx, rx2) = std::sync::mpsc::channel();
+    let (mut target, mut dr, mut mtp_dr) = (
+        open_target(&t_graph, &t_w, 32, &settings),
+        open_drafter(&d_graph, &d_w, 32, 4, 0, &settings),
+        open_mtp(&m_graph, &m_w, 32, &settings),
+    );
     let mut batch = BatchMtp::new_dual(&mut target, &mut dr, &mut mtp_dr, 2, dual_sel())
         .unwrap()
         .with_prefill_chunk(3);
-    batch.submit(req(prompt, 4), Box::new(move |e| tx.send(e).is_ok()));
+    let rx2 = submit_req(&mut batch, prompt, 4);
     while batch.step().unwrap() {}
-    drop(rx);
-    let evs: Vec<_> = rx2.try_iter().collect();
-    assert_eq!(collect_ids(&evs), want);
-    assert_eq!(evs.last(), Some(&Event::Done(Reason::Length)));
+    assert_done_len(rx2, &want);
 }
 
 #[test]
@@ -352,9 +371,11 @@ fn batch_dual_headless() {
     let t_graph = mla::stepper::<mla::Moe>(&t_cfg);
     let d_graph = dflash::stepper::<()>(&d_cfg);
     let m_graph = mtp::headless_stepper::<mla::Moe>(&mtp::config(&t_cfg, false));
-    let mut t_w = weights(&t_graph, &mut Noise(79));
-    let d_w = weights(&d_graph, &mut Noise(83));
-    let mut m_w = weights(&m_graph, &mut Noise(89));
+    let (mut t_w, d_w, mut m_w) = (
+        weights(&t_graph, &mut Noise(79)),
+        weights(&d_graph, &mut Noise(83)),
+        weights(&m_graph, &mut Noise(89)),
+    );
     zero_last(&mut t_w);
     zero_last(&mut m_w);
     let reqs: [(&[u32], usize); 2] = [(&[2, 6, 1, 4], 12), (&[7, 3, 5], 10)];
@@ -363,33 +384,25 @@ fn batch_dual_headless() {
         let mut base = open_target(&t_graph, &t_w, 32, &settings);
         let wants: Vec<Vec<u32>> = reqs
             .iter()
-            .map(|&(p, max)| gen_ids(&mut base, req(p, max)))
+            .map(|&(p, m)| gen_ids(&mut base, req(p, m)))
             .collect();
-        let mut target = open_target(&t_graph, &t_w, 32, &settings);
-        let mut dr = open_drafter(&d_graph, &d_w, 32, 4, 0, &settings);
-        let mut mtp_dr = open_mtp(&m_graph, &m_w, 32, &settings);
+        let (mut target, mut dr, mut mtp_dr) = (
+            open_target(&t_graph, &t_w, 32, &settings),
+            open_drafter(&d_graph, &d_w, 32, 4, 0, &settings),
+            open_mtp(&m_graph, &m_w, 32, &settings),
+        );
         let mut batch = BatchMtp::new_dual(&mut target, &mut dr, &mut mtp_dr, 2, sel.clone())
             .unwrap()
             .with_prefill_chunk(4);
-        let (tx0, rx0) = std::sync::mpsc::channel();
-        batch.submit(
-            req(reqs[0].0, reqs[0].1),
-            Box::new(move |e| tx0.send(e).is_ok()),
-        );
+        let rx0 = submit_req(&mut batch, reqs[0].0, reqs[0].1);
         // Advance slot 0 before slot 1 joins on DFlash.
         for _ in 0..3 {
             assert!(batch.step().unwrap());
         }
-        let (tx1, rx1) = std::sync::mpsc::channel();
-        batch.submit(
-            req(reqs[1].0, reqs[1].1),
-            Box::new(move |e| tx1.send(e).is_ok()),
-        );
+        let rx1 = submit_req(&mut batch, reqs[1].0, reqs[1].1);
         while batch.step().unwrap() {}
         for (rx, want) in [rx0, rx1].into_iter().zip(&wants) {
-            let evs: Vec<_> = rx.try_iter().collect();
-            assert_eq!(&collect_ids(&evs), want);
-            assert_eq!(evs.last(), Some(&Event::Done(Reason::Length)));
+            assert_done_len(rx, want);
         }
     }
 }

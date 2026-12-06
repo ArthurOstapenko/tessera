@@ -707,15 +707,12 @@ impl BatchMtp<'_> {
     }
 
     fn run_dual_mtp_jobs(&mut self, jobs: &[DualDfJob], raw_taps: &TapsBuf) -> Result<(), Error> {
-        let chain_n = jobs
-            .iter()
-            .map(|j| self.depth.min(j.avail))
-            .min()
-            .unwrap_or(0);
-        if chain_n == 0 {
+        let depths: Vec<usize> = jobs.iter().map(|j| self.depth.min(j.avail)).collect();
+        if depths.iter().all(|&d| d == 0) {
             return Ok(());
         }
-        self.apply_batch_mtp(jobs, raw_taps, chain_n, true, |j| {
+        let hold = tessera_engine_hooks::spec_len::ProbeHold::None;
+        let _ = self.apply_batch_mtp(jobs, raw_taps, &depths, hold, true, |j| {
             (
                 j.active_idx,
                 MtpJob {
@@ -726,7 +723,8 @@ impl BatchMtp<'_> {
                     tap_row_off: j.tap_row_off,
                 },
             )
-        })
+        })?;
+        Ok(())
     }
 
     fn run_dual_df_jobs(

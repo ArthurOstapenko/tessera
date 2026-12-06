@@ -3,7 +3,7 @@
 use crate::batch_dual::{BatchDfSeq, DualPeer};
 use crate::draft_vocab::DraftVocabState;
 use crate::dual::DualState;
-use crate::mtp_draft::{MtpDrafter, MtpJob};
+use crate::mtp_draft::MtpDrafter;
 use crate::spec_len::{CostModel, SpecLen, SpecStats};
 use crate::spec_loop::{FNV_SEED, fnv_u32, span};
 use crate::suffix::{SuffixCfg, SuffixState};
@@ -866,19 +866,23 @@ impl BatchMtp<'_> {
         if peek {
             self.core.target.commit_rows(&keep)?;
         }
+        let verify_ms = mark.0.elapsed().as_secs_f64() * 1e3;
         self.write_ends(ends, &raw_taps)?;
         let survivors = finished.iter().filter(|&&f| !f).count();
         let flight = mode::Flight {
             active: survivors,
             prefilling: self.prefilling.len(),
         };
-        let chain_n = self.chain_for(&jobs);
+        let (depths, hold) = self.depths_for(&jobs);
         let promote = jobs.len() == 1
             && dual_info.is_some_and(|(_, block)| {
                 let seq = &self.active[jobs[0].active_idx];
                 let left = seq.request.max_tokens.saturating_sub(seq.emitted);
                 seq.start + block <= self.core.max_ctx && self.mode.promote(flight, left)
             });
+        let mut draft_ms = None;
+        let mut drafted_depths = depths.clone();
+        let mut kept_any = false;
         if promote {
             let job = jobs.remove(0);
             let (d_all, m_all) = self.split_dual_taps(raw_taps, rows.len())?;
@@ -892,52 +896,21 @@ impl BatchMtp<'_> {
             );
             self.promote_solo(job, &m_all)?;
         } else if !jobs.is_empty() {
-            if let Some(peer) = &self.dual
-                && self.mode.tail(survivors + self.prefilling.len())
-            {
-                let d_all = self.read_dual_d_taps(&raw_taps, rows.len())?;
-                for job in &jobs {
-                    let seq = &mut self.active[job.active_idx];
-                    peer.push_rows(
-                        &mut seq.d_tail,
-                        &d_all,
-                        job.tap_row_off,
-                        job.committed.len(),
-                    );
-                }
-            }
-            self.run_step_jobs(&jobs, &raw_taps, chain_n)?;
+            let (dms, exec_d, kept) =
+                self.draft_surviving(&jobs, &raw_taps, rows.len(), survivors, &depths, hold)?;
+            draft_ms = Some(dms);
+            drafted_depths = exec_d;
+            kept_any = kept;
         }
-        self.time_round(mark, &spans, chain_n, &jobs);
+        self.time_split_round(
+            mark,
+            (verify_ms, rows.len(), spans.len(), peek),
+            &drafted_depths,
+            kept_any,
+            draft_ms,
+        );
         for seq in retire_finished(&mut self.active, &finished) {
             self.retire_slot(seq.slot, seq.history, seq.mtp_valid);
-        }
-        Ok(())
-    }
-
-    pub(super) fn run_step_jobs(
-        &mut self,
-        jobs: &[DraftJob],
-        raw_taps: &TapsBuf,
-        chain_n: usize,
-    ) -> Result<(), Error> {
-        let cap = self.drafter.context();
-        for r in tessera_engine_hooks::guide::spec::chunk_ranges(
-            jobs.iter().map(|j| j.committed.len()),
-            cap,
-        ) {
-            self.apply_batch_mtp(&jobs[r], raw_taps, chain_n, false, |j| {
-                (
-                    j.active_idx,
-                    MtpJob {
-                        slot: j.slot,
-                        old_start: j.old_start,
-                        new_start: j.new_start,
-                        tokens: &j.committed,
-                        tap_row_off: j.tap_row_off,
-                    },
-                )
-            })?;
         }
         Ok(())
     }

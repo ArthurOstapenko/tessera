@@ -352,8 +352,9 @@ impl<'a> BatchMtp<'a> {
         &mut self,
         jobs: &[MtpJob<'_>],
         taps: &TapsBuf,
-        depth: usize,
+        depths: &[usize],
         specs: &[SpecLen],
+        hold: tessera_engine_hooks::spec_len::ProbeHold,
         vocab: Option<usize>,
     ) -> Result<BatchDrafts, Error> {
         let stride = self
@@ -361,16 +362,34 @@ impl<'a> BatchMtp<'a> {
             .as_ref()
             .map(|p| (p.d_width, p.d_width + p.m_width));
         if !self.drafter.has_head() {
+            let load = self.load.as_ref().filter(|l| l.on());
             return draft_batch_headless(
                 self.core.target,
                 self.drafter,
                 jobs,
                 (taps, stride),
-                (depth, specs, vocab),
+                (depths, specs, vocab),
+                (load, hold),
             );
         }
-        let drafts = draft_mtp_batch(self.core.target, self.drafter, jobs, taps, stride, depth)?;
-        Ok((drafts, vec![Vec::new(); jobs.len()]))
+        let min_d = depths.iter().copied().min().unwrap_or(0);
+        let drafts = draft_mtp_batch(self.core.target, self.drafter, jobs, taps, stride, min_d)?;
+        Ok((
+            drafts,
+            vec![Vec::new(); jobs.len()],
+            vec![min_d; jobs.len()],
+        ))
+    }
+
+    fn fit_draft_cap(&mut self, slot: u32, start: usize, mut cap: usize) -> Result<usize, Error> {
+        while cap >= 2 {
+            match self.ensure_slot_pages(slot, start + cap - 1) {
+                Ok(()) => break,
+                Err(Error::Kept(tessera_kv::Error::NoRoom(_))) => cap -= 1,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(cap)
     }
 
     fn bump_peak(&mut self, rows: &[Row]) {
@@ -454,10 +473,11 @@ impl<'a> BatchMtp<'a> {
         &mut self,
         items: &'b [T],
         taps: &TapsBuf,
-        chain_n: usize,
+        depths: &[usize],
+        hold: tessera_engine_hooks::spec_len::ProbeHold,
         dual_spec: bool,
         project: impl Fn(&'b T) -> (usize, MtpJob<'b>),
-    ) -> Result<(), Error> {
+    ) -> Result<(Vec<usize>, Vec<usize>), Error> {
         let mut jobs = Vec::with_capacity(items.len());
         let mut active_idxs = Vec::with_capacity(items.len());
         for item in items {
@@ -466,19 +486,25 @@ impl<'a> BatchMtp<'a> {
             jobs.push(job);
         }
         if !dual_spec && self.try_direct_suffix(&active_idxs, &jobs, taps)? {
-            return Ok(());
+            let kept = active_idxs
+                .iter()
+                .map(|&i| self.active[i].drafts.len())
+                .collect();
+            return Ok((vec![0; active_idxs.len()], kept));
         }
-        let mut chain_n = chain_n;
-        if chain_n >= 2 && self.drafter.lanes().is_some() {
-            for j in &jobs {
-                match self.ensure_slot_pages(j.slot, j.new_start + chain_n - 1) {
-                    Ok(()) => {}
-                    Err(Error::Kept(tessera_kv::Error::NoRoom(_))) => {
-                        chain_n = 1;
-                        break;
-                    }
-                    Err(e) => return Err(e),
+        let mut depths = depths.to_vec();
+        let paged = self.drafter.lanes().is_some();
+        if self.drafter.has_head() {
+            let mut min_d = depths.iter().copied().min().unwrap_or(0);
+            if paged {
+                for j in &jobs {
+                    min_d = self.fit_draft_cap(j.slot, j.new_start, min_d)?;
                 }
+            }
+            depths.fill(min_d);
+        } else if paged {
+            for (j, cap) in jobs.iter().zip(depths.iter_mut()) {
+                *cap = self.fit_draft_cap(j.slot, j.new_start, *cap)?;
             }
         }
         let mut batch_specs = Vec::new();
@@ -497,12 +523,15 @@ impl<'a> BatchMtp<'a> {
             .iter()
             .filter_map(|&idx| self.active[idx].draft_vocab.limit())
             .max();
-        let (drafts_all, lps_all) = self.draft_jobs(&jobs, taps, chain_n, &batch_specs, vocab)?;
+        let (drafts_all, lps_all, executed) =
+            self.draft_jobs(&jobs, taps, &depths, &batch_specs, hold, vocab)?;
+        let mut kept = Vec::with_capacity(active_idxs.len());
         let mut extended = false;
         let n = active_idxs.len();
         for (((&idx, job), drafts), lps) in
             active_idxs.iter().zip(&jobs).zip(drafts_all).zip(lps_all)
         {
+            kept.push(drafts.len());
             let lim = self.suffix_room(&self.active[idx], n);
             let seq = &mut self.active[idx];
             seq.drafts = drafts;
@@ -525,7 +554,7 @@ impl<'a> BatchMtp<'a> {
                 .collect();
             warm_batch_ple(self.core.target, &jobs, Some(&all));
         }
-        Ok(())
+        Ok((executed, kept))
     }
 
     /// Drafts initial MTP tokens after a prompt's final prefill chunk.
@@ -575,8 +604,14 @@ impl<'a> BatchMtp<'a> {
         } else {
             &[]
         };
-        let (mut got, mut lps) =
-            self.draft_jobs(&jobs, &taps, avail, specs, act.draft_vocab.limit())?;
+        let (mut got, mut lps, _) = self.draft_jobs(
+            &jobs,
+            &taps,
+            &[avail],
+            specs,
+            tessera_engine_hooks::spec_len::ProbeHold::None,
+            act.draft_vocab.limit(),
+        )?;
         act.draft_lps = lps.pop().unwrap_or_default();
         act.mtp_valid = n;
         act.drafts = got.pop().unwrap_or_default();
