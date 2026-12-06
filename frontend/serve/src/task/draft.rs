@@ -52,7 +52,13 @@ pub(super) fn auto_batch_adaptive(
     explicit_len: bool,
     moe: Option<(usize, usize)>,
 ) -> bool {
-    slots > 1 && !explicit_len && moe.is_some_and(|(e, k)| k > 0 && k < e)
+    slots > 1 && auto_sparse_adaptive(explicit_len, moe)
+}
+
+/// Adaptive spec length for DFlash on sparse MoE.
+pub(super) fn auto_sparse_adaptive(explicit_len: bool, moe: Option<(usize, usize)>) -> bool {
+    // Full fixed blocks verify more rows than tokens repay.
+    !explicit_len && moe.is_some_and(|(e, k)| k > 0 && k < e)
 }
 
 /// The draft-length policy, at most `limit` tokens.
@@ -580,11 +586,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         &settings,
         batched,
     )?;
-    let auto = auto_batch_adaptive(
-        o.slots,
-        load.given("--spec-len").is_some(),
-        engine.moe_shape(),
-    );
+    let auto = auto_sparse_adaptive(load.given("--spec-len").is_some(), engine.moe_shape());
     let sl = fine_conf(spec_len(
         load,
         pair.draft_k,

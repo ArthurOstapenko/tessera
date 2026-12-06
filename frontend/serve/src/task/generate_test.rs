@@ -82,6 +82,9 @@ fn flags_pick_entries() {
     ] {
         assert_eq!(super::draft::auto_batch_adaptive(s, m, c), want);
     }
+    assert!(super::draft::auto_sparse_adaptive(false, Some((128, 8))));
+    assert!(!super::draft::auto_sparse_adaptive(true, Some((128, 8))));
+    assert!(!super::draft::auto_sparse_adaptive(false, Some((8, 8))));
     let (model, d) = (
         std::path::Path::new("/models/qwen"),
         std::path::Path::new("/d"),
