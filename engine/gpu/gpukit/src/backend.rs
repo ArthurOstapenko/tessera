@@ -139,11 +139,14 @@ fn intel_ready() -> bool {
 
 /// Parses a CUDA target into `(major, minor, suffix)`.
 pub fn cuda_arch(target: &str) -> Result<(u32, u32, &'static str), crate::Error> {
+    parse_cuda_arch(target)
+        .ok_or_else(|| crate::Error::Cuda(format!("invalid CUDA target {target:?}")))
+}
+
+fn parse_cuda_arch(target: &str) -> Option<(u32, u32, &'static str)> {
     let raw = target.trim();
     if raw.is_empty() || !raw.is_ascii() {
-        return Err(crate::Error::Cuda(format!(
-            "invalid CUDA target {target:?}"
-        )));
+        return None;
     }
     let stripped = raw
         .strip_prefix("compute_")
@@ -155,9 +158,7 @@ pub fn cuda_arch(target: &str) -> Result<(u32, u32, &'static str), crate::Error>
         _ => (stripped, ""),
     };
     if !body.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
-        return Err(crate::Error::Cuda(format!(
-            "invalid CUDA target {target:?}"
-        )));
+        return None;
     }
     let (major, minor) = match body.split_once('.') {
         Some((hi, lo)) => (hi.parse::<u32>(), lo.parse::<u32>()),
@@ -165,28 +166,20 @@ pub fn cuda_arch(target: &str) -> Result<(u32, u32, &'static str), crate::Error>
             let (hi, lo) = body.split_at(body.len() - 1);
             (hi.parse::<u32>(), lo.parse::<u32>())
         }
-        None => {
-            return Err(crate::Error::Cuda(format!(
-                "invalid CUDA target {target:?}"
-            )));
-        }
+        None => return None,
     };
     let (Ok(major), Ok(minor)) = (major, minor) else {
-        return Err(crate::Error::Cuda(format!(
-            "invalid CUDA target {target:?}"
-        )));
+        return None;
     };
     if major == 0 || minor > 9 {
-        return Err(crate::Error::Cuda(format!(
-            "invalid CUDA target {target:?}"
-        )));
+        return None;
     }
     // Blackwell targets require arch-specific PTX for MXFP8 MMA.
     let suffix = match suffix.is_empty() && major >= 12 {
         true => "a",
         false => suffix,
     };
-    Ok((major, minor, suffix))
+    Some((major, minor, suffix))
 }
 
 /// Whether a hosted CI runner is running this process.
