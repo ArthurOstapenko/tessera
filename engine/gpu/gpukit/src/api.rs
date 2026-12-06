@@ -14,8 +14,7 @@ use crate::gate::Gate;
 use crate::launch::{self, KernelArgs, Launch};
 use crate::{Error, Platform};
 
-/// A driver handle: a module, function, stream or graph.
-pub type Handle = *mut c_void;
+pub use crate::launch::{Handle, LaunchSpec};
 
 /// The launch entry point CUDA and HIP share.
 pub type LaunchFn = unsafe extern "C" fn(
@@ -123,15 +122,6 @@ pub unsafe fn plain(f: LaunchFn, call: &Call) -> c_int {
 pub struct ContextConfig {
     /// Zero-based. The backend's visible-devices variable still applies.
     pub device_ordinal: usize,
-}
-
-/// Grid, block, shared memory, and stream for one launch.
-#[derive(Clone, Copy)]
-pub struct LaunchSpec {
-    pub grid: [u32; 3],
-    pub block: [u32; 3],
-    pub shared_bytes: u32,
-    pub stream: Handle,
 }
 
 /// One backend's driver calls.

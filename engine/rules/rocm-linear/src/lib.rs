@@ -2,6 +2,7 @@
 
 mod conv;
 mod delta;
+mod e4m3;
 #[cfg(test)]
 mod epi_test;
 mod gemv;

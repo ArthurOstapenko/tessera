@@ -1,7 +1,82 @@
 //! Kernel arguments and launch helpers shared by CUDA and ROCm.
 
 use crate::Error;
+use crate::backend::Backend;
+use std::ffi::{CStr, c_void};
+use tessera_mem::form::{ScatteredSlice, gather};
 use tessera_platform::limits::GRID_DOWN;
+
+/// A raw driver handle.
+pub type Handle = *mut c_void;
+
+/// Grid, block, shared memory, and stream for one launch.
+#[derive(Clone, Copy)]
+pub struct LaunchSpec {
+    pub grid: [u32; 3],
+    pub block: [u32; 3],
+    pub shared_bytes: u32,
+    pub stream: Handle,
+}
+
+/// The runtime calls an interposer may make.
+pub trait Raw {
+    fn alloc(&self, size: usize) -> Result<u64, Error>;
+    fn free(&self, ptr: u64);
+    fn stream(&self) -> Result<Handle, Error>;
+    fn destroy_stream(&self, stream: Handle);
+    fn wait(&self, stream: Handle) -> Result<(), Error>;
+    fn download_async(&self, ptr: u64, out: &mut [u8], stream: Handle) -> Result<(), Error>;
+    /// Free and total device bytes.
+    fn mem_info(&self) -> Option<(u64, u64)>;
+    /// Whether this thread captures a graph now.
+    fn capturing(&self) -> bool;
+    fn function(&self, module: Handle, name: &CStr) -> Result<Handle, Error>;
+    fn launch(&self, kernel: Handle, spec: LaunchSpec, args: &mut KernelArgs) -> Result<(), Error>;
+}
+
+/// Watches device memory and may launch in place of kernels.
+pub trait Interposer: Send + Sync {
+    fn on_alloc(&self, ptr: u64, size: usize);
+    fn on_free(&self, raw: &dyn Raw, ptr: u64);
+    fn on_pin(&self, host: u64, dev: u64, size: usize);
+    fn on_unpin(&self, raw: &dyn Raw, host: u64);
+    fn on_write(&self, raw: &dyn Raw, ptr: u64, size: usize);
+    /// Runs before a graph replays.
+    fn before_replay(&self, raw: &dyn Raw) -> Result<(), Error>;
+    /// Runs after the modules unload.
+    fn close(&self, raw: &dyn Raw);
+    /// Launches in place of `name` from `module`, or returns false.
+    fn launch(
+        &self,
+        raw: &dyn Raw,
+        kernel: (&str, Handle),
+        spec: LaunchSpec,
+        args: &mut KernelArgs,
+    ) -> Result<bool, Error>;
+}
+
+/// An interposer one crate links in for one backend.
+pub struct Interposed {
+    pub backend: Backend,
+    pub make: fn() -> Box<dyn Interposer>,
+}
+
+gather! {
+    /// Every interposer linked into this binary.
+    #[gather]
+    pub static INTERPOSERS: ScatteredSlice<Interposed>;
+}
+
+/// The interposer linked for `backend`. Panics when two are linked.
+pub fn interposer(backend: Backend) -> Option<Box<dyn Interposer>> {
+    let mut found = INTERPOSERS.iter().filter(|i| i.backend == backend);
+    let first = found.next()?;
+    assert!(
+        found.next().is_none(),
+        "two interposers linked for {backend:?}"
+    );
+    Some((first.make)())
+}
 
 fn div_up(value: usize, group: usize) -> usize {
     value.div_ceil(group)
@@ -122,24 +197,21 @@ impl KernelArgs {
         self.args.iter_mut().map(Arg::as_mut_ptr).collect()
     }
 
-    #[cfg(feature = "rocm")]
-    pub(crate) fn ptr_at(&self, index: usize) -> Option<u64> {
+    pub fn ptr_at(&self, index: usize) -> Option<u64> {
         match self.args.get(index) {
             Some(Arg::Pointer(p)) => Some(*p),
             _ => None,
         }
     }
 
-    #[cfg(feature = "rocm")]
-    pub(crate) fn u32_at(&self, index: usize) -> Option<u32> {
+    pub fn u32_at(&self, index: usize) -> Option<u32> {
         match self.args.get(index) {
             Some(Arg::Value { words, len }) if *len == 4 => Some(words[0] as u32),
             _ => None,
         }
     }
 
-    #[cfg(feature = "rocm")]
-    pub(crate) fn set_ptr_at(&mut self, index: usize, ptr: u64) -> Option<u64> {
+    pub fn set_ptr_at(&mut self, index: usize, ptr: u64) -> Option<u64> {
         match self.args.get_mut(index) {
             Some(Arg::Pointer(slot)) => Some(std::mem::replace(slot, ptr)),
             _ => None,
