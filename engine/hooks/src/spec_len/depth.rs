@@ -1,7 +1,7 @@
 //! Draft depth from measured round times.
 
 use super::{MAX_K, SpecLen};
-use crate::row_bucket;
+use crate::{mtp_row_bucket, row_bucket};
 use std::collections::BTreeMap;
 
 /// Weight of a new round time in the running mean.
@@ -37,15 +37,6 @@ pub enum ProbeHold {
 /// Encodes `(verify_bucket, has_draft)` into the verify timing key.
 fn verify_key(vb: usize, has_draft: bool) -> usize {
     (vb << 1) | usize::from(has_draft)
-}
-
-/// Coarse drafter row bucket for 1-layer MTP launches.
-pub fn mtp_row_bucket(m: usize) -> usize {
-    if m <= 4 {
-        m.max(1)
-    } else {
-        m.next_power_of_two()
-    }
 }
 
 /// Encodes `(steps, job_bucket)` into the draft timing key.

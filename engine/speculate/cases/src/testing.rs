@@ -1,255 +1,50 @@
-//! Runs JSON MTP cases against the target's greedy answers.
+//! Runs JSON speculative decoding cases against the target's greedy answers.
 
-use serde::Deserialize;
-use std::sync::mpsc::{Receiver, channel};
-use tessera_engine::comm::Transport;
-use tessera_engine::testing::{
-    collect_ids, gen_events, gen_ids, host_settings, loopback_links, open_engine, two_place,
-    zero_last,
-};
+mod build;
+mod case;
+mod drive;
+
+use build::{Built, build, open_drafters, open_ranked, open_target};
+use case::{Case, GuideName, Mode, Prompt, Used, Variant};
+use drive::{Got, drive, follow};
+use tessera_engine::testing::{collect_ids, gen_events, gen_ids, host_settings, loopback_links};
 use tessera_engine::{
     Allowed, Engine, Error, Event, Fault, Guide, Penalties, Prefix, Program, Reason, Recipe,
-    Request, Scoped, Stacked, Steps, Term,
+    Request, Scoped, Stacked, Term,
 };
-use tessera_graph::{Graph, PathSeg};
-use tessera_interp::Tensor;
-use tessera_lower::{Settings, Weight};
+use tessera_graph::PathSeg;
+use tessera_lower::Settings;
+use tessera_models::dflash::{self, TargetSpec};
 use tessera_models::{mla, mtp};
 use tessera_run_device::testing::runs;
-use tessera_speculate::{BatchMtp, Drafter, MtpDrafter, MtpSpeculate, SpecStats};
-use tessera_testkit::{Noise, weights};
+use tessera_speculate::SpecStats;
 
-/// One model pair, one speculator setup, and its requests.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Case {
-    name: String,
-    model: Model,
-    /// Target seed, then MTP head seed.
-    seeds: [u64; 2],
-    #[serde(default)]
-    zeroed: bool,
-    depths: Vec<usize>,
-    modes: Vec<Mode>,
-    #[serde(default)]
-    host_only: bool,
-    #[serde(default)]
-    ranked: Option<Ranked>,
-    /// Pages in the shared kept pool. None keeps rows apart.
-    #[serde(default)]
-    paged: Option<u64>,
-    #[serde(default)]
-    side: Side,
-    #[serde(default)]
-    reuse: bool,
-    /// Batch only: run each request alone, in order.
-    #[serde(default)]
-    in_turn: bool,
-    asks: Vec<Ask>,
-    #[serde(default)]
-    want: Want,
+fn load(dir: &str, file: &str) -> Vec<Case> {
+    let text = std::fs::read_to_string(format!("{dir}/{file}.json")).unwrap();
+    serde_json::from_str(&text).unwrap()
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Model {
-    indexed: bool,
-    ffn: u64,
-    #[serde(default)]
-    vocab: Option<u64>,
-    #[serde(default)]
-    seqs: Option<u64>,
-    #[serde(default = "Rows::context")]
-    context: Rows,
-    #[serde(default)]
-    masked: bool,
+/// Runs the case called `name` in `<dir>/<file>.json`.
+pub fn run_named(dir: &str, file: &str, name: &str) {
+    let cases = load(dir, file);
+    let case = cases
+        .iter()
+        .find(|c| c.name == name)
+        .expect("a case of that name");
+    run_case(case);
 }
 
-/// `pages` kept pages plus `rows`.
-#[derive(Clone, Copy, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Rows {
-    #[serde(default)]
-    pages: usize,
-    #[serde(default)]
-    rows: usize,
-}
-
-impl Rows {
-    fn context() -> Self {
-        Rows { pages: 0, rows: 24 }
-    }
-
-    fn of(self, page: usize) -> usize {
-        self.pages * page + self.rows
-    }
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
-#[serde(rename_all = "snake_case")]
-enum Mode {
-    Single,
-    Batch,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Side {
-    #[serde(default)]
-    chunk: Option<Rows>,
-    #[serde(default)]
-    knobs: Vec<(String, String, usize)>,
-}
-
-/// Two ranks over loopback links.
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Ranked {
-    moe_tp: bool,
-    /// The follower's setup. None copies the leader's.
-    #[serde(default)]
-    follower: Option<Side>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Ask {
-    prompt: Prompt,
-    max_tokens: usize,
-    /// Stop at the greedy answer's token at this index.
-    #[serde(default)]
-    stop_at: Option<usize>,
-    /// Batch only: the sink refuses after this many tokens.
-    #[serde(default)]
-    cancel_after: Option<usize>,
-    #[serde(default)]
-    guide: Option<GuideName>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum Prompt {
-    Ids(Vec<u32>),
-    Ramp(Ramp),
-}
-
-/// Ids `(i * mul + add) % 16` over `len` rows.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Ramp {
-    len: Rows,
-    mul: u32,
-    add: u32,
-    /// Change the last id by one.
-    #[serde(default)]
-    bump: bool,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum GuideName {
-    Thirds,
-    Unforked,
-    Penalties,
-    Stacked,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Want {
-    /// Drafts were accepted and saved target steps.
-    #[serde(default)]
-    accepted: bool,
-    /// Whether some answer reused kept rows.
-    #[serde(default)]
-    kept: Option<bool>,
-    /// Every greedy answer differs from the first.
-    #[serde(default)]
-    distinct: bool,
-    #[serde(default)]
-    kernels: Vec<String>,
-    /// MTP weights that each rank holds a share of.
-    #[serde(default)]
-    sharded: Vec<String>,
-}
-
-/// Graphs, weights and pool sizes for one case.
-struct Built {
-    tg: Graph,
-    mg: Graph,
-    tw: Vec<Tensor>,
-    mw: Vec<Tensor>,
-    recipe: Recipe,
-    page: usize,
-    ctx: usize,
-}
-
-/// One answer's events, with stats from a single speculator.
-type Got = (Vec<Event>, Option<SpecStats>);
-
-/// Runs every case in `<dir>/<file>.json`.
-pub fn run_file(dir: &str, file: &str) {
-    let path = format!("{dir}/{file}.json");
-    let text = std::fs::read_to_string(&path).unwrap();
-    let cases: Vec<Case> = serde_json::from_str(&text).unwrap();
-    for case in &cases {
-        run_case(case);
-    }
-}
-
-/// The case files in `dir`, to check the listed tests.
-pub fn files(dir: &str) -> Vec<String> {
+/// Each case file in `dir` with its case names.
+pub fn listing(dir: &str) -> Vec<(String, Vec<String>)> {
     let mut out = Vec::new();
     for entry in std::fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
-        out.push(path.file_stem().unwrap().to_string_lossy().into_owned());
+        let file = path.file_stem().unwrap().to_string_lossy().into_owned();
+        let names = load(dir, &file).into_iter().map(|c| c.name).collect();
+        out.push((file, names));
     }
     out.sort();
     out
-}
-
-fn build(case: &Case) -> Built {
-    let mut recipe = Recipe::default();
-    let mut page = 0;
-    if let Some(pages) = case.paged {
-        recipe.share_kept(1);
-        page = recipe.kept.page().expect("paged layout");
-        recipe.share_kept(page * pages as usize);
-    }
-    let m = &case.model;
-    let ctx = m.context.of(page);
-    let mut cfg = mla_cfg(m.indexed, m.ffn);
-    cfg.stack.max_context = ctx as u64;
-    if let Some(vocab) = m.vocab {
-        cfg.stack.vocab = vocab;
-    }
-    if let Some(seqs) = m.seqs {
-        cfg.stack.max_seqs = seqs;
-    }
-    if m.masked {
-        cfg.stack.steps = Steps::Masked;
-    }
-    let tg = mla::stepper::<mla::Moe>(&cfg);
-    let mg = mtp::stepper::<mla::Moe>(&mtp::config(&cfg, m.indexed));
-    let tw = seeded(&tg, case.seeds[0], case.zeroed);
-    let mw = seeded(&mg, case.seeds[1], case.zeroed);
-    Built {
-        tg,
-        mg,
-        tw,
-        mw,
-        recipe,
-        page,
-        ctx,
-    }
-}
-
-fn seeded(g: &Graph, seed: u64, zeroed: bool) -> Vec<Tensor> {
-    let mut w = weights(g, &mut Noise(seed));
-    if zeroed {
-        zero_last(&mut w);
-    }
-    w
 }
 
 fn run_case(case: &Case) {
@@ -260,17 +55,79 @@ fn run_case(case: &Case) {
         runs()
     };
     for s in &settings {
-        let mut baseline = open_engine(&built.tg, &built.tw, built.ctx, &Recipe::default(), s);
+        let mut baseline = open_target(&built, &Recipe::default(), s);
         let (asks, wants) = greedy(case, &built, &mut baseline);
         for &mode in &case.modes {
             for &depth in &case.depths {
-                let got = match &case.ranked {
-                    None => run_local(case, &built, s, mode, depth, &asks),
-                    Some(r) => run_ranked(case, &built, s, (mode, depth), r, &asks),
+                let at = (built.page, depth, mode);
+                let got = match case.ranked {
+                    None => {
+                        let mut target = open_target(&built, &built.recipe, s);
+                        let mut d = open_drafters(case, &built, s);
+                        drive(case, at, (&mut target, &mut d), &asks)
+                    }
+                    Some(_) => run_ranked(case, &built, s, at, &asks),
                 };
                 check(case, mode, depth, &got, &wants);
             }
         }
+    }
+}
+
+/// Runs `asks` on rank 0 as rank 1 follows.
+fn run_ranked(
+    case: &Case,
+    built: &Built,
+    s: &Settings,
+    at: (usize, usize, Mode),
+    asks: &[Request],
+) -> Vec<Got> {
+    let [[s0, s1], [c0, c1]] = loopback_links();
+    let ranked = case.ranked.as_ref().unwrap();
+    let side = ranked.follower.clone().unwrap_or_else(|| case.side.clone());
+    let (case_f, s_f) = (case.clone(), s.clone());
+    let thread = std::thread::spawn(move || {
+        let built = build(&case_f);
+        let (mut te, mut d) = open_ranked(&case_f, &built, &s_f, (Box::new(s1), c1));
+        follow(&case_f, &side, at, &mut te, &mut d);
+    });
+    let (mut target, mut d) = open_ranked(case, built, s, (Box::new(s0), c0));
+    check_shards(case, built, &d);
+    let got = drive(case, at, (&mut target, &mut d), asks);
+    target.dismiss().unwrap();
+    thread.join().unwrap();
+    got
+}
+
+fn check_shards(case: &Case, built: &Built, d: &build::Drafters) {
+    let graph = built
+        .dflash
+        .as_ref()
+        .or(built.mtp.as_ref())
+        .map(|(g, _)| g)
+        .unwrap();
+    let at = |name: &str| {
+        let field = |w: &tessera_graph::Weight| matches!(w.path.last(), Some(PathSeg::Field(f)) if f == name);
+        graph.weights.iter().position(field).unwrap() as u32
+    };
+    let has = |name: &str| match (&d.dflash, &d.mtp) {
+        (Some(dr), _) => dr.has_kernel(name),
+        (None, Some(dr)) => dr.has_kernel(name),
+        _ => unreachable!(),
+    };
+    let shared = |at: u32| match (&d.dflash, &d.mtp) {
+        (Some(dr), _) => dr.share(at).is_some(),
+        (None, Some(dr)) => dr.share(at).is_some(),
+        _ => unreachable!(),
+    };
+    for name in &case.want.kernels {
+        assert!(has(name), "{}: no {name}", case.name);
+    }
+    for name in &case.want.sharded {
+        assert!(shared(at(name)), "{}: {name} should shard", case.name);
+    }
+    for name in &case.want.whole {
+        assert!(!shared(at(name)), "{}: {name} should stay whole", case.name);
     }
 }
 
@@ -311,219 +168,17 @@ fn prompt(p: &Prompt, page: usize) -> Vec<u32> {
         Prompt::Ids(ids) => ids.clone(),
         Prompt::Ramp(r) => {
             let len = r.len.of(page) as u32;
-            let mut ids: Vec<u32> = (0..len).map(|i| (i * r.mul + r.add) % 16).collect();
+            let mut ids: Vec<u32> = (0..len)
+                .map(|i| (i * r.mul + r.add) % r.modulo + r.base)
+                .collect();
             if r.bump {
                 let last = ids.last_mut().unwrap();
-                *last = (*last + 1) % 16;
+                *last = (*last + 1) % r.modulo;
             }
+            ids.extend(&r.then);
             ids
         }
     }
-}
-
-fn knob_fn(knobs: &[(String, String, usize)]) -> impl Fn(&str, &str) -> Option<usize> + use<> {
-    let knobs = knobs.to_vec();
-    move |kernel, name| {
-        let hit = knobs.iter().find(|(k, n, _)| k == kernel && n == name);
-        hit.map(|(_, _, v)| *v)
-    }
-}
-
-fn mtp_drafter(built: &Built, s: &Settings) -> MtpDrafter {
-    let mut dr = MtpDrafter::open(built.mg.clone(), built.ctx, &built.recipe, s).unwrap();
-    dr.load(&stored(&built.mw)).unwrap();
-    dr
-}
-
-fn stored(w: &[Tensor]) -> Vec<Weight> {
-    w.iter().cloned().map(Weight::Floats).collect()
-}
-
-fn run_local(
-    case: &Case,
-    built: &Built,
-    s: &Settings,
-    mode: Mode,
-    depth: usize,
-    asks: &[Request],
-) -> Vec<Got> {
-    let mut target = open_engine(&built.tg, &built.tw, built.ctx, &built.recipe, s);
-    let mut drafter = mtp_drafter(built, s);
-    drive(
-        case,
-        built,
-        (&mut target, &mut drafter),
-        (mode, depth),
-        asks,
-    )
-}
-
-/// Runs `asks` on rank 0 as rank 1 follows.
-fn run_ranked(
-    case: &Case,
-    built: &Built,
-    s: &Settings,
-    (mode, depth): (Mode, usize),
-    ranked: &Ranked,
-    asks: &[Request],
-) -> Vec<Got> {
-    let [[s0, s1], [c0, c1]] = loopback_links();
-    let follower = ranked.follower.clone().unwrap_or_else(|| case.side.clone());
-    let (tg, mg, s_f) = (built.tg.clone(), built.mg.clone(), s.clone());
-    let (recipe, ctx, page, moe_tp) = (built.recipe.clone(), built.ctx, built.page, ranked.moe_tp);
-    let (seeds, zeroed, reuse) = (case.seeds, case.zeroed, case.reuse);
-    let thread = std::thread::spawn(move || {
-        let open = (tg, mg, recipe, ctx, moe_tp);
-        let tw = seeded(&open.0, seeds[0], zeroed);
-        let mw = seeded(&open.1, seeds[1], zeroed);
-        let (mut te, mut dr) = open_ranked(&open, &s_f, (&tw, &mw), (Box::new(s1), c1));
-        let chunk = follower.chunk.map(|c| c.of(page));
-        let knobs = knob_fn(&follower.knobs);
-        match mode {
-            Mode::Single => {
-                let mut sp = MtpSpeculate::new(&mut te, &mut dr, depth).unwrap();
-                sp = sp.with_knobs(knobs);
-                if let Some(c) = chunk {
-                    sp = sp.with_prefill_chunk(c);
-                }
-                sp.follow().unwrap();
-            }
-            Mode::Batch => {
-                let mut b = BatchMtp::new(&mut te, &mut dr, depth).unwrap();
-                b = b.with_knobs(knobs);
-                if let Some(c) = chunk {
-                    b = b.with_prefill_chunk(c);
-                }
-                if reuse {
-                    b.reuse();
-                }
-                b.follow().unwrap();
-            }
-        }
-    });
-    let open = (
-        built.tg.clone(),
-        built.mg.clone(),
-        built.recipe.clone(),
-        ctx,
-        moe_tp,
-    );
-    let (mut target, mut drafter) =
-        open_ranked(&open, s, (&built.tw, &built.mw), (Box::new(s0), c0));
-    for name in &case.want.kernels {
-        assert!(drafter.has_kernel(name), "{}: no {name}", case.name);
-    }
-    for name in &case.want.sharded {
-        let field = |w: &tessera_graph::Weight| matches!(w.path.last(), Some(PathSeg::Field(f)) if f == name);
-        let at = built.mg.weights.iter().position(field).unwrap() as u32;
-        assert!(
-            drafter.share(at).is_some(),
-            "{}: {name} should shard",
-            case.name
-        );
-    }
-    let got = drive(
-        case,
-        built,
-        (&mut target, &mut drafter),
-        (mode, depth),
-        asks,
-    );
-    target.dismiss().unwrap();
-    thread.join().unwrap();
-    got
-}
-
-type Opened = (Graph, Graph, Recipe, usize, bool);
-
-fn open_ranked<C: Transport + 'static>(
-    (tg, mg, recipe, ctx, moe_tp): &Opened,
-    s: &Settings,
-    (tw, mw): (&[Tensor], &[Tensor]),
-    (sums, control): (Box<dyn Transport>, C),
-) -> (Engine, MtpDrafter) {
-    let [ts, ms] = Drafter::share_transport(sums);
-    let place = || two_place(*moe_tp);
-    let at = (recipe, s);
-    let mut te = Engine::open_ranked(tg.clone(), *ctx, at, place(), ts, Box::new(control)).unwrap();
-    te.load(&stored(tw)).unwrap();
-    let mut dr = MtpDrafter::open_ranked(mg.clone(), *ctx, at, place(), ms).unwrap();
-    dr.load(&stored(mw)).unwrap();
-    (te, dr)
-}
-
-/// Runs `asks` on one speculator with the leader's setup.
-fn drive(
-    case: &Case,
-    built: &Built,
-    (target, drafter): (&mut Engine, &mut MtpDrafter),
-    (mode, depth): (Mode, usize),
-    asks: &[Request],
-) -> Vec<Got> {
-    let chunk = case.side.chunk.map(|c| c.of(built.page));
-    let knobs = knob_fn(&case.side.knobs);
-    let mut out = Vec::new();
-    match mode {
-        Mode::Single => {
-            let mut sp = MtpSpeculate::new(target, drafter, depth).unwrap();
-            sp = sp.with_knobs(knobs);
-            if let Some(c) = chunk {
-                sp = sp.with_prefill_chunk(c);
-            }
-            for (ask, spec) in asks.iter().zip(&case.asks) {
-                let r = fresh(ask, spec);
-                let (evs, stats) = spec_events(|e| sp.generate(r, e));
-                out.push((evs, Some(stats)));
-            }
-        }
-        Mode::Batch => {
-            let mut b = BatchMtp::new(target, drafter, depth).unwrap();
-            b = b.with_knobs(knobs);
-            if let Some(c) = chunk {
-                b = b.with_prefill_chunk(c);
-            }
-            if case.reuse {
-                b.reuse();
-            }
-            let mut rxs = Vec::new();
-            for (ask, spec) in asks.iter().zip(&case.asks) {
-                rxs.push(submit(&mut b, fresh(ask, spec), spec.cancel_after));
-                if case.in_turn {
-                    while b.step().unwrap() {}
-                }
-            }
-            while b.step().unwrap() {}
-            for rx in rxs {
-                out.push((rx.try_iter().collect(), None));
-            }
-        }
-    }
-    out
-}
-
-/// A copy of `r` with a fresh guide for `ask`.
-fn fresh(r: &Request, ask: &Ask) -> Request {
-    Request {
-        tokens: r.tokens.clone(),
-        max_tokens: r.max_tokens,
-        stop: r.stop.clone(),
-        guide: ask.guide.and_then(|g| guide(g, &r.tokens)),
-        ..Request::default()
-    }
-}
-
-fn submit(b: &mut BatchMtp<'_>, r: Request, cancel: Option<usize>) -> Receiver<Event> {
-    let (tx, rx) = channel();
-    let mut seen = 0usize;
-    let sink = move |e: Event| {
-        if matches!(e, Event::Token(_)) {
-            seen += 1;
-        }
-        let _ = tx.send(e);
-        cancel.is_none_or(|n| seen < n)
-    };
-    b.submit(r, Box::new(sink));
-    rx
 }
 
 /// Events a greedy answer and a speculative one share.
@@ -539,9 +194,10 @@ fn plain(events: &[Event]) -> Vec<&Event> {
 
 fn check(case: &Case, mode: Mode, depth: usize, got: &[Got], wants: &[Vec<Event>]) {
     let at = |i: usize| format!("{} {mode:?} depth {depth} ask {i}", case.name);
-    let (mut kept, mut accepted, mut steps, mut emitted) = (false, 0, 0, 0);
+    let mut kept = Vec::new();
+    let mut sum = SpecStats::default();
     for (i, ((events, stats), want)) in got.iter().zip(wants).enumerate() {
-        kept |= kept_count(events) > 0;
+        kept.push(kept_count(events));
         if let Some(n) = case.asks[i].cancel_after {
             let ids = collect_ids(events);
             assert_eq!(ids[..n], collect_ids(want)[..n], "{}", at(i));
@@ -556,33 +212,145 @@ fn check(case: &Case, mode: Mode, depth: usize, got: &[Got], wants: &[Vec<Event>
                 "{}",
                 at(i)
             );
-            (accepted, steps, emitted) = (
-                accepted + stats.accepted,
-                steps + stats.steps,
-                emitted + stats.emitted,
-            );
+            sum.accepted += stats.accepted;
+            sum.steps += stats.steps;
+            sum.emitted += stats.emitted;
+            sum.dflash_steps += stats.dflash_steps;
+            sum.mtp_steps += stats.mtp_steps;
+            sum.switches += stats.switches;
         }
     }
+    let label = format!("{} {mode:?} depth {depth}", case.name);
     if let Some(want) = case.want.kept {
-        assert_eq!(kept, want, "{} {mode:?}: kept rows", case.name);
+        assert_eq!(kept.iter().any(|&k| k > 0), want, "{label}: kept rows");
+    }
+    if let Some(want) = &case.want.kept_counts {
+        assert_eq!(&kept, want, "{label}: kept rows");
     }
     if case.want.accepted {
-        assert!(
-            accepted > 0 && steps < emitted,
-            "{} depth {depth}: no drafts held",
-            case.name
-        );
+        let held = sum.accepted > 0 && sum.steps < sum.emitted;
+        assert!(held, "{label}: no drafts held");
     }
+    if mode == Mode::Single {
+        for used in &case.want.used {
+            let n = match used {
+                Used::Dflash => sum.dflash_steps,
+                Used::Mtp => sum.mtp_steps,
+                Used::Switches => sum.switches,
+            };
+            assert!(n > 0, "{label}: {used:?} unused");
+        }
+    }
+}
+
+pub fn kept_count(events: &[Event]) -> usize {
+    events
+        .iter()
+        .find_map(|e| match *e {
+            Event::Kept(n) => Some(n),
+            _ => None,
+        })
+        .unwrap_or(0)
+}
+
+pub fn spec_events(
+    run: impl FnOnce(&mut dyn FnMut(Event) -> bool) -> Result<SpecStats, Error>,
+) -> (Vec<Event>, SpecStats) {
+    let mut out = Vec::new();
+    let stats = run(&mut |e| {
+        out.push(e);
+        true
+    })
+    .unwrap();
+    (out, stats)
+}
+
+pub fn mla_cfg(indexed: bool, ffn: u64) -> mla::Config {
+    let mut cfg = mla::Config::deepseek_small();
+    cfg.stack.max_seqs = 1;
+    cfg.stack.max_context = 24;
+    cfg.stack.ffn = ffn;
+    cfg.index = indexed.then_some(mla::Index {
+        heads: 2,
+        dim: 16,
+        keep: 8,
+        every: 1,
+        rope_interleave: true,
+    });
+    cfg.stack.taps = vec![mtp::tap_layer(&cfg)];
+    cfg
+}
+
+pub fn target_spec(vocab: u64, hidden: u64, layers: u64, tied: bool) -> TargetSpec {
+    TargetSpec {
+        vocab,
+        hidden,
+        layers,
+        tied,
+    }
+}
+
+/// `cfg` with the parts one DFlash variant adds.
+fn dflash_variant(mut cfg: dflash::Config, variant: Variant) -> dflash::Config {
+    let conv = Some(dflash::ConvConfig {
+        taps: 2,
+        group_size: 4,
+    });
+    match variant {
+        Variant::Toy => {}
+        Variant::Dflash2 => {
+            (cfg.sliding_window, cfg.conv) = (Some(16), conv);
+            cfg.selector = Some(dflash::SelectorConfig {
+                rank: 8,
+                top_k: 4,
+                svd_rank: None,
+            });
+        }
+        Variant::Kfly => {
+            (cfg.stack.layers, cfg.causal, cfg.conv) = (2, true, conv);
+            cfg.bridge = Some(dflash::BridgeConfig {
+                code_size: 16,
+                rank: 8,
+                top_k: 4,
+                eps: 1e-6,
+            });
+        }
+        Variant::Dspark => {
+            (cfg.sliding_window, cfg.sample_from_anchor) = (Some(16), true);
+            cfg.markov = Some(dflash::MarkovConfig {
+                rank: 8,
+                confidence: Some(true),
+            });
+        }
+    }
+    cfg
+}
+
+fn one_slot(spec: &TargetSpec, ctx: u64, variant: Variant) -> dflash::Config {
+    dflash_variant(dflash::Config::toy(spec, 4, 0, 1, ctx), variant)
+}
+
+pub fn dflash2_cfg(spec: &TargetSpec, ctx: u64) -> dflash::Config {
+    one_slot(spec, ctx, Variant::Dflash2)
+}
+
+pub fn kfly_cfg(spec: &TargetSpec, ctx: u64) -> dflash::Config {
+    one_slot(spec, ctx, Variant::Kfly)
+}
+
+pub fn dspark_cfg(spec: &TargetSpec, ctx: u64) -> dflash::Config {
+    one_slot(spec, ctx, Variant::Dspark)
 }
 
 fn guide(name: GuideName, prompt: &[u32]) -> Option<Box<dyn Guide>> {
     match name {
         GuideName::Thirds => Some(Box::new(Thirds(0))),
         GuideName::Unforked => Some(Box::new(Unforked(Thirds(0)))),
-        GuideName::Penalties => penalties(prompt),
+        GuideName::Penalties => penalties(prompt, 4.0),
+        GuideName::LightPenalties => penalties(prompt, 2.0),
         GuideName::Stacked => Stacked::of(vec![
             Box::new(Prefix(vec![5, 0])),
-            penalties(prompt).unwrap(),
+            penalties(prompt, 4.0).unwrap(),
             Box::new(Scoped::new(sequence(), prompt, 0)),
         ]),
     }
@@ -649,48 +417,10 @@ fn sequence() -> Program {
     }
 }
 
-fn penalties(prompt: &[u32]) -> Option<Box<dyn Guide>> {
+fn penalties(prompt: &[u32], presence: f32) -> Option<Box<dyn Guide>> {
     let p = Penalties {
-        presence: 4.0,
+        presence,
         ..Penalties::default()
     };
     p.guide(prompt)
-}
-
-pub fn kept_count(events: &[Event]) -> usize {
-    events
-        .iter()
-        .find_map(|e| match *e {
-            Event::Kept(n) => Some(n),
-            _ => None,
-        })
-        .unwrap_or(0)
-}
-
-pub fn spec_events(
-    run: impl FnOnce(&mut dyn FnMut(Event) -> bool) -> Result<SpecStats, Error>,
-) -> (Vec<Event>, SpecStats) {
-    let mut out = Vec::new();
-    let stats = run(&mut |e| {
-        out.push(e);
-        true
-    })
-    .unwrap();
-    (out, stats)
-}
-
-pub fn mla_cfg(indexed: bool, ffn: u64) -> mla::Config {
-    let mut cfg = mla::Config::deepseek_small();
-    cfg.stack.max_seqs = 1;
-    cfg.stack.max_context = 24;
-    cfg.stack.ffn = ffn;
-    cfg.index = indexed.then_some(mla::Index {
-        heads: 2,
-        dim: 16,
-        keep: 8,
-        every: 1,
-        rope_interleave: true,
-    });
-    cfg.stack.taps = vec![mtp::tap_layer(&cfg)];
-    cfg
 }

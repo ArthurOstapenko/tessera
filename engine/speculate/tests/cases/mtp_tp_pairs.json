@@ -1,15 +1,12 @@
 [
   {
     "name": "dense_tp",
-    "model": { "indexed": true, "ffn": 512, "vocab": 128 },
+    "model": {"indexed": true, "ffn": 512, "vocab": 128},
     "seeds": [61, 67],
     "depths": [2],
     "modes": ["single"],
-    "ranked": { "moe_tp": false },
-    "asks": [
-      { "prompt": [2, 6, 1], "max_tokens": 8 },
-      { "prompt": [4, 1, 5, 3], "max_tokens": 8 }
-    ],
+    "ranked": {"moe_tp": false},
+    "asks": [{"prompt": [2, 6, 1], "max_tokens": 8}, {"prompt": [4, 1, 5, 3], "max_tokens": 8}],
     "want": {
       "kernels": ["all_reduce", "all_gather"],
       "sharded": ["eh_proj", "q_b", "kv_b", "o", "head"]
@@ -17,15 +14,12 @@
   },
   {
     "name": "moe_tp",
-    "model": { "indexed": true, "ffn": 512, "vocab": 128 },
+    "model": {"indexed": true, "ffn": 512, "vocab": 128},
     "seeds": [71, 73],
     "depths": [3],
     "modes": ["single"],
-    "ranked": { "moe_tp": true },
-    "asks": [
-      { "prompt": [2, 6, 1], "max_tokens": 8 },
-      { "prompt": [4, 1, 5, 3], "max_tokens": 8 }
-    ],
+    "ranked": {"moe_tp": true},
+    "asks": [{"prompt": [2, 6, 1], "max_tokens": 8}, {"prompt": [4, 1, 5, 3], "max_tokens": 8}],
     "want": {
       "kernels": ["all_reduce", "all_gather"],
       "sharded": ["eh_proj", "q_b", "kv_b", "o", "head"]

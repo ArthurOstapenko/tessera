@@ -1,37 +1,43 @@
 [
   {
     "name": "apart",
-    "model": { "indexed": true, "ffn": 16, "seqs": 3, "context": { "pages": 3 } },
+    "model": {"indexed": true, "ffn": 16, "seqs": 3, "context": {"pages": 3}},
     "seeds": [131, 137],
     "depths": [2],
     "modes": ["batch"],
     "host_only": true,
     "paged": 4,
-    "side": { "chunk": { "pages": 1, "rows": 3 } },
+    "side": {"chunk": {"pages": 1, "rows": 3}},
     "in_turn": true,
     "asks": [
-      { "prompt": { "len": { "pages": 2, "rows": 5 }, "mul": 7, "add": 3 }, "max_tokens": 8 },
-      { "prompt": [7, 1, 5, 2, 4], "max_tokens": 7 },
-      { "prompt": { "len": { "pages": 2, "rows": 5 }, "mul": 7, "add": 3, "bump": true }, "max_tokens": 8 }
+      {"prompt": {"len": {"pages": 2, "rows": 5}, "mul": 7, "add": 3}, "max_tokens": 8},
+      {"prompt": [7, 1, 5, 2, 4], "max_tokens": 7},
+      {
+        "prompt": {"len": {"pages": 2, "rows": 5}, "mul": 7, "add": 3, "bump": true},
+        "max_tokens": 8
+      }
     ],
-    "want": { "kept": false }
+    "want": {"kept": false}
   },
   {
     "name": "reused",
-    "model": { "indexed": true, "ffn": 16, "seqs": 3, "context": { "pages": 3 } },
+    "model": {"indexed": true, "ffn": 16, "seqs": 3, "context": {"pages": 3}},
     "seeds": [131, 137],
     "depths": [2],
     "modes": ["batch"],
     "host_only": true,
     "paged": 4,
-    "side": { "chunk": { "pages": 1, "rows": 3 } },
+    "side": {"chunk": {"pages": 1, "rows": 3}},
     "reuse": true,
     "in_turn": true,
     "asks": [
-      { "prompt": { "len": { "pages": 2, "rows": 5 }, "mul": 7, "add": 3 }, "max_tokens": 8 },
-      { "prompt": [7, 1, 5, 2, 4], "max_tokens": 7 },
-      { "prompt": { "len": { "pages": 2, "rows": 5 }, "mul": 7, "add": 3, "bump": true }, "max_tokens": 8 }
+      {"prompt": {"len": {"pages": 2, "rows": 5}, "mul": 7, "add": 3}, "max_tokens": 8},
+      {"prompt": [7, 1, 5, 2, 4], "max_tokens": 7},
+      {
+        "prompt": {"len": {"pages": 2, "rows": 5}, "mul": 7, "add": 3, "bump": true},
+        "max_tokens": 8
+      }
     ],
-    "want": { "kept": true }
+    "want": {"kept": true}
   }
 ]

@@ -1,0 +1,21 @@
+[
+  {
+    "name": "short_drafter",
+    "model": {"family": "decoder", "context": {"rows": 48}, "taps": [1, 2], "seqs": 2, "tied": false},
+    "drafter": {"kind": "dflash", "context": {"rows": 16}},
+    "seeds": [109, 113],
+    "modes": ["batch"],
+    "host_only": true,
+    "side": {"chunk": {"rows": 3}},
+    "asks": [
+      {
+        "prompt": {"len": {"rows": 22}, "mul": 1, "add": 0, "modulo": 7, "base": 1},
+        "max_tokens": 14
+      },
+      {
+        "prompt": {"len": {"rows": 18}, "mul": 3, "add": 0, "modulo": 7, "base": 1},
+        "max_tokens": 12
+      }
+    ]
+  }
+]

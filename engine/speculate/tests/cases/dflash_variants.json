@@ -1,0 +1,44 @@
+[
+  {
+    "name": "mla_zeroed",
+    "model": {},
+    "drafter": {"kind": "dflash", "unnormed": true},
+    "seeds": [31, 37],
+    "zeroed": ["target", "dflash"],
+    "modes": ["single"],
+    "asks": [{"prompt": [2, 6, 1], "max_tokens": 10}],
+    "want": {"accepted": true}
+  },
+  {
+    "name": "dflash2_mla",
+    "model": {"vocab": 600},
+    "drafter": {"kind": "dflash", "variant": "dflash2", "unnormed": true},
+    "seeds": [41, 43],
+    "modes": ["single"],
+    "asks": [{"prompt": [2, 6, 1], "max_tokens": 8}]
+  },
+  {
+    "name": "kfly",
+    "model": {"family": "decoder", "context": {"rows": 24}, "taps": [1, 2]},
+    "drafter": {"kind": "dflash", "variant": "kfly", "causal": true},
+    "seeds": [47, 53],
+    "modes": ["single"],
+    "asks": [{"prompt": [2, 6, 1], "max_tokens": 8}]
+  },
+  {
+    "name": "dspark",
+    "model": {"family": "decoder", "context": {"rows": 24}, "taps": [1, 2], "tied": false},
+    "drafter": {"kind": "dflash", "variant": "dspark"},
+    "seeds": [59, 61],
+    "modes": ["single"],
+    "asks": [{"prompt": [2, 6, 1], "max_tokens": 8}]
+  },
+  {
+    "name": "dspark_kimi",
+    "model": {"family": "kimi"},
+    "drafter": {"kind": "dflash", "variant": "dspark", "causal": true, "target_layers": [0, 3]},
+    "seeds": [67, 71],
+    "modes": ["single"],
+    "asks": [{"prompt": [2, 6, 1], "max_tokens": 8}]
+  }
+]

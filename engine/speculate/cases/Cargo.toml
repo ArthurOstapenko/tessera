@@ -10,6 +10,7 @@ description = "Runs JSON speculative decoding cases against greedy target answer
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tessera-engine = { workspace = true }
+tessera-engine-hooks = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-interp = { workspace = true }
 tessera-lower = { workspace = true }
@@ -17,3 +18,4 @@ tessera-models = { workspace = true }
 tessera-run-device = { workspace = true }
 tessera-speculate = { workspace = true }
 tessera-testkit = { workspace = true }
+tessera-trace = { workspace = true }

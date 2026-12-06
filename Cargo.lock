@@ -3377,6 +3377,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tessera-engine",
+ "tessera-engine-hooks",
  "tessera-graph",
  "tessera-interp",
  "tessera-lower",
@@ -3384,6 +3385,7 @@ dependencies = [
  "tessera-run-device",
  "tessera-speculate",
  "tessera-testkit",
+ "tessera-trace",
 ]
 
 [[package]]

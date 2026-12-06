@@ -1,19 +1,22 @@
 [
   {
     "name": "reused",
-    "model": { "indexed": true, "ffn": 512, "vocab": 128, "seqs": 2, "context": { "pages": 3 } },
+    "model": {"indexed": true, "ffn": 512, "vocab": 128, "seqs": 2, "context": {"pages": 3}},
     "seeds": [149, 151],
     "depths": [2],
     "modes": ["batch"],
-    "ranked": { "moe_tp": true },
+    "ranked": {"moe_tp": true},
     "paged": 3,
-    "side": { "chunk": { "pages": 1, "rows": 3 } },
+    "side": {"chunk": {"pages": 1, "rows": 3}},
     "reuse": true,
     "in_turn": true,
     "asks": [
-      { "prompt": { "len": { "pages": 2, "rows": 5 }, "mul": 5, "add": 2 }, "max_tokens": 7 },
-      { "prompt": { "len": { "pages": 2, "rows": 5 }, "mul": 5, "add": 2, "bump": true }, "max_tokens": 7 }
+      {"prompt": {"len": {"pages": 2, "rows": 5}, "mul": 5, "add": 2}, "max_tokens": 7},
+      {
+        "prompt": {"len": {"pages": 2, "rows": 5}, "mul": 5, "add": 2, "bump": true},
+        "max_tokens": 7
+      }
     ],
-    "want": { "kept": true }
+    "want": {"kept": true}
   }
 ]
