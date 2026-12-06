@@ -49,6 +49,7 @@ struct PickTurn {
     count: usize,
     repeat: usize,
     first: usize,
+    su_first: usize,
 }
 
 /// The MSL 4.0 source needs a tensor-op device.
@@ -78,7 +79,12 @@ fn turn_load(t: &PickTurn, _: usize) -> Option<Load> {
 
 fn turn_launches(t: &PickTurn, step: &Step) -> Vec<Launch> {
     let tiles = max_pick_tiles(t.rows, t.count, ROWS);
-    let mut args = vec![step.read(0), step.read(1), step.read(2), step.out()];
+    let mut args = vec![
+        step.read(0),
+        step.read(1),
+        Arg::at(step.reads[2], t.su_first * t.k),
+        step.out(),
+    ];
     for c in [t.rows, t.k, t.count, t.repeat, t.first] {
         args.push(Arg::count(c));
     }
@@ -205,6 +211,7 @@ pub(crate) fn tensor_way(site: Coded, reads: &[Read], (bits, book): (u32, u32)) 
         count: site.count,
         repeat: site.repeat,
         first: site.first,
+        su_first: site.su_first,
     };
     let tiles = max_pick_tiles(site.rows, site.count, ROWS);
     let meta = 1 + 3 * tiles + site.rows;

@@ -69,7 +69,7 @@ extern "C" __global__ __launch_bounds__(32, PTR_RED_MIN_BLOCKS) void ptr_split_r
         v[0] += w.x; v[1] += w.y; v[2] += w.z; v[3] += w.w;
     }
     if (turned != 0u) {
-        trellis::picked_post(v, sv, n, raw, r, base, post, cap,
+        trellis::picked_post(v, sv, n, raw - first, r, base, post, cap,
                              [&](u64 oe, float ex[4]) { trellis::load_o4(extra + oe, ex); });
     }
     trellis::store_y4(out + u64(r) * n + base, make_float4(v[0], v[1], v[2], v[3]));
@@ -376,7 +376,7 @@ static __device__ __forceinline__ bool ptr_start(
     }
     u32 e = raw - first;
     if (bits != 0u && tid == 0u && ob == 0u) trellis::note_hit(w, e);
-    mat = trellis::expert_mat(w, n, k, bits, e, ek);
+    mat = trellis::expert_mat(w, n, k, bits, e, ek); raw = e;
     return true;
 }
 
@@ -450,7 +450,7 @@ static __device__ __forceinline__ bool ptr_split_start(
     if (raw < first || raw - first >= count) return false;
     u32 e = raw - first;
     if (bits != 0u && threadIdx.x == 0u && ob == 0u && p == 0u) trellis::note_hit(w, e);
-    mat = trellis::expert_mat(w, n, k, bits, e, ek);
+    mat = trellis::expert_mat(w, n, k, bits, e, ek); raw = e;
     return true;
 }
 
@@ -815,7 +815,7 @@ static __device__ __forceinline__ bool ptr_pf_start(
         }
         return false;
     }
-    raw = first + b;
+    (void)first; raw = b;
     if (bits != 0u && tid == 0u && ob == 0u && (t == 0u || tiles[3u * (t - 1u)] != b)) {
         trellis::note_hit(w, b);
     }

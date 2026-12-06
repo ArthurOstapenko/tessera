@@ -35,6 +35,10 @@ const ROUTED: [&str; 13] = [
 const SHARED: [&str; 3] = ["shared.gate", "shared.up", "shared.down"];
 /// Expert codes: plain trellis, split by expert.
 const CODES: [&str; 3] = ["gate", "up", "down"];
+/// Hidden-dim scales, split by expert under EP.
+const OUTER_SCALES: [&str; 3] = ["gate_su", "up_su", "down_sv"];
+/// Inner-dim scales, split by expert under EP and grid.
+const INNER_SCALES: [&str; 3] = ["gate_sv", "up_sv", "down_su"];
 /// Weights a split of the inner width cuts.
 const INNER: [&str; 6] = ["gate", "gate_sv", "up", "up_sv", "down_su", "down"];
 
@@ -71,8 +75,8 @@ fn width(codes: &[Found]) -> Option<[u32; 2]> {
     (!t.rotated && t.book < 2).then_some([t.k, t.book])
 }
 
-/// Experts this rank holds: first and count.
-fn held(w: &Weights, experts: usize, ffn: usize) -> Option<[usize; 2]> {
+/// Local expert slice and outer/inner scale split flags.
+fn held(w: &Weights, experts: usize, ffn: usize) -> Option<([usize; 2], bool, bool)> {
     let share = |field: &str| w.get(field)?.share;
     let outer = |field: &str| w.get(field)?.outer;
     let whole_but = |split: &[&str]| {
@@ -80,10 +84,25 @@ fn held(w: &Weights, experts: usize, ffn: usize) -> Option<[usize; 2]> {
             .iter()
             .all(|f| split.contains(f) || (share(f).is_none() && outer(f).is_none()))
     };
-    if whole_but(&CODES) && CODES.iter().all(|f| outer(f).is_none()) {
+    let expert_split = |fields: [&str; 3], want: Option<[usize; 4]>| match same(fields.map(share))?
+    {
+        None => Some(false),
+        got if got == want => Some(true),
+        _ => None,
+    };
+    if matches!(share("gate"), None | Some([0, ..]))
+        && whole_but(&ROUTED[3..12])
+        && ROUTED[3..12].iter().all(|f| outer(f).is_none())
+    {
         return match same(CODES.map(share))? {
-            None => Some([0, experts]),
-            Some([0, first, count, whole]) if whole == experts => Some([first, count]),
+            None => (same(OUTER_SCALES.map(share))?.is_none()
+                && same(INNER_SCALES.map(share))?.is_none())
+            .then_some(([0, experts], false, false)),
+            want @ Some([0, first, count, whole]) if whole == experts => {
+                let outer_split = expert_split(OUTER_SCALES, want)?;
+                let inner_split = expert_split(INNER_SCALES, want)?;
+                Some(([first, count], outer_split, inner_split))
+            }
             Some(_) => None,
         };
     }
@@ -92,15 +111,21 @@ fn held(w: &Weights, experts: usize, ffn: usize) -> Option<[usize; 2]> {
     };
     let same_inner = |field: &str, axis: usize| share(field) == Some([axis, first, count, whole]);
     let cut = INNER[..5].iter().all(|f| same_inner(f, 1)) && same_inner("down", 2);
-    let no_scale_outer = ["gate_sv", "up_sv", "down_su"]
-        .iter()
-        .all(|f| outer(f).is_none());
-    if !(whole_but(&INNER) && count == ffn && cut && no_scale_outer) {
+    if !(whole_but(&INNER) && count == ffn && cut) {
         return None;
     }
     match same(CODES.map(outer))? {
-        None => Some([0, experts]),
-        Some([e_first, e_count, e_whole]) if e_whole == experts => Some([e_first, e_count]),
+        None => same(INNER_SCALES.map(outer))?
+            .is_none()
+            .then_some(([0, experts], false, false)),
+        want @ Some([e_first, e_count, e_whole]) if e_whole == experts => {
+            let inner_split = match same(INNER_SCALES.map(outer))? {
+                None => false,
+                got if got == want => true,
+                _ => return None,
+            };
+            Some(([e_first, e_count], false, inner_split))
+        }
         Some(_) => None,
     }
 }
@@ -145,10 +170,11 @@ fn offer(site: &Site) -> Option<Vec<Offer>> {
     if !(plain && turned && fits) {
         return None;
     }
-    let [experts, ffn] = *gate_sv.shape.as_slice() else {
+    let [_, ffn] = *gate_sv.shape.as_slice() else {
         return None;
     };
-    let [first, count] = held(&w, experts, ffn)?;
+    let experts = gate_sv.whole(0);
+    let ([first, count], outer_split, inner_split) = held(&w, experts, ffn)?;
     let [inner, wide] = shared_gate.parts?;
     let max_rows = r.knob(NAME, "max_rows").unwrap_or(MOST_ROWS);
     let max_slots = r.knob(NAME, "max_slots").unwrap_or(MAX_SLOTS);
@@ -351,6 +377,12 @@ fn offer(site: &Site) -> Option<Vec<Offer>> {
     }
     if r.knob(NAME, "route_pf64_rows").is_some() {
         shared_defs.push(("ROUTE_PF64_MIN_ROWS".into(), format!("{pf64_rows}u")));
+    }
+    if outer_split {
+        shared_defs.push(("GLM53_OUTER_SPLIT".into(), "1".into()));
+    }
+    if inner_split {
+        shared_defs.push(("GLM53_INNER_SPLIT".into(), "1".into()));
     }
     let defs_with = |extra: Option<(&str, usize)>| {
         let mut defs = shared_defs.clone();
@@ -599,7 +631,7 @@ fn offer(site: &Site) -> Option<Vec<Offer>> {
                     SWIGLU_PACK,
                     r_pack,
                     total_slots * chunks * 512,
-                    &[rows, ffn, wide, ks1],
+                    &[rows, ffn, wide, ks1, first],
                     (chunks, total_slots),
                     total_slots * ffn * max_col,
                     pack_defs,
@@ -653,7 +685,7 @@ fn offer(site: &Site) -> Option<Vec<Offer>> {
             z_src,
         ],
         len,
-        counts: fixed(&[rows, hidden, ffn, picks, wide, z_chunks]),
+        counts: fixed(&[rows, hidden, ffn, picks, wide, z_chunks, first]),
         shape: finish_shape,
         work: len as f64,
         defines: finish_defs,

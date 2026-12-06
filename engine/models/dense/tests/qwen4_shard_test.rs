@@ -70,7 +70,7 @@ fn qwen38_tp2_shard_clean() {
         ..base
     };
     let g = qwen4_exp::stepper::<RotatedMoe>(&cfg);
-    for (mode, want_split) in [(MoeShard::Ep, 769usize), (MoeShard::Tp, 913)] {
+    for (mode, want_split) in [(MoeShard::Ep, 1057usize), (MoeShard::Tp, 913)] {
         let sh = shard_mode(&g, &Parts::even(2), &|_, _, _, _| true, mode).unwrap();
         assert_clean_shard(&sh, 96, &format!("{mode:?}"));
         let split_w = sh
@@ -114,15 +114,11 @@ fn qwen4_35b_shard() {
     };
     let plain = qwen4_exp::stepper::<Moe>(&cfg);
     let rot = qwen4_exp::stepper::<RotatedMoe>(&cfg);
-    for (kind, g, tp_split) in [("plain", &plain, 641usize), ("rot", &rot, 761)] {
+    let p0 = Placement::split(0);
+    for (kind, g, ep_n, tp_n) in [("plain", &plain, 641, 641), ("rot", &rot, 881, 761)] {
         for (mode, want_split, gu, dn) in [
-            (MoeShard::Ep, 641, Placement::split(0), Placement::split(0)),
-            (
-                MoeShard::Tp,
-                tp_split,
-                Placement::split(1),
-                Placement::split(2),
-            ),
+            (MoeShard::Ep, ep_n, p0, p0),
+            (MoeShard::Tp, tp_n, Placement::split(1), Placement::split(2)),
         ] {
             let sh = shard_mode(g, &Parts::even(2), &|_, _, _, _| true, mode).unwrap();
             assert_clean_shard(&sh, 80, &format!("{kind}/{mode:?}"));
@@ -153,9 +149,12 @@ fn qwen4_35b_shard() {
         outer: Outer::Split,
         groups: 0,
     };
-    for (kind, g, grid_split) in [("plain", &plain, 601usize), ("rot", &rot, 721)] {
+    for (kind, g, ep4_split, grid_split) in [
+        ("plain", &plain, 601usize, 601usize),
+        ("rot", &rot, 841, 721),
+    ] {
         let ep = shard_mode(g, &Parts::even(4), &|_, _, _, _| true, MoeShard::Ep).unwrap();
-        assert_eq!((ep.whole.len(), splits(&ep)), (40, 601), "{kind}/ep4");
+        assert_eq!((ep.whole.len(), splits(&ep)), (40, ep4_split), "{kind}/ep4");
         assert_eq!(place(&ep, "layers.0.moe.gate"), Placement::split(0));
         let grid = shard_mode(g, &Parts::even(4), &|_, _, _, _| true, MoeShard::Grid(2)).unwrap();
         assert_eq!(
@@ -165,6 +164,10 @@ fn qwen4_35b_shard() {
         );
         assert_eq!(place(&grid, "layers.0.moe.gate"), grid_p(1));
         assert_eq!(place(&grid, "layers.0.moe.down"), grid_p(2));
+        if kind == "rot" {
+            assert_eq!(place(&ep, "layers.0.moe.gate_su"), Placement::split(0));
+            assert_eq!(place(&grid, "layers.0.moe.gate_sv"), grid_p(1));
+        }
     }
 }
 

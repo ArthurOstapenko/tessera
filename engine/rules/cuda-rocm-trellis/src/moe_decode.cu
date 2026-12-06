@@ -98,10 +98,7 @@ static __device__ __forceinline__ bool dec_resolve_slot(
         const u32* rids = meta + 1u + 3u * max_t + off;
         if (tid < nr) sm_rids[tid] = rids[tid];
         prim::block_sync();
-        ds.b = b;
-        ds.raw = first + b;
-        ds.row0 = off;
-        ds.nr = nr;
+        ds.b = b; ds.raw = b; ds.row0 = off; ds.nr = nr;
         if (k2 != 0u && mark_hit && tid == 0u && (slot == 0u || td[-3] != b)) {
             trellis::note_hit(w, b);
         }
@@ -110,10 +107,7 @@ static __device__ __forceinline__ bool dec_resolve_slot(
         u32 raw = meta[slot];
         if (raw < first || raw - first >= count) return false;
         u32 b = raw - first;
-        ds.b = b;
-        ds.raw = raw;
-        ds.row0 = slot;
-        ds.nr = 1u;
+        ds.b = b; ds.raw = b; ds.row0 = slot; ds.nr = 1u;
         if (k2 != 0u && mark_hit && tid == 0u) trellis::note_hit(w, b);
     }
     ds.mat = trellis::expert_mat(w, n, k, k2, ds.b, ds.ek);

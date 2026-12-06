@@ -138,8 +138,28 @@ fn glu_load(k: &RocmPickGlu, _: usize) -> Option<Load> {
 
 fn glu_launches(k: &RocmPickGlu, step: &Step) -> Vec<Launch> {
     let (g, u) = (k.gate, k.up);
-    let reads = if k.bm > GROUPED_BM { 7 } else { 8 };
-    let mut args: Vec<Arg> = (0..reads).map(|i| step.read(i)).collect();
+    let mut args = if k.bm > GROUPED_BM {
+        vec![
+            step.read(0),
+            step.read(1),
+            step.read(2),
+            step.read(3),
+            step.read(4),
+            g.sv_arg(step, 5),
+            u.sv_arg(step, 6),
+        ]
+    } else {
+        vec![
+            step.read(0),
+            step.read(1),
+            step.read(2),
+            step.read(3),
+            g.su_arg(step, 4),
+            g.sv_arg(step, 5),
+            u.su_arg(step, 6),
+            u.sv_arg(step, 7),
+        ]
+    };
     args.extend([
         step.out(),
         Arg::count(g.rows),
@@ -210,7 +230,12 @@ fn glu_red_load(r: &RocmPickGluReduce, _: usize) -> Option<Load> {
 
 fn glu_red_launches(r: &RocmPickGluReduce, step: &Step) -> Vec<Launch> {
     let (g, u) = (r.gate, r.up);
-    let mut args: Vec<Arg> = (0..4).map(|i| step.read(i)).collect();
+    let mut args = vec![
+        step.read(0),
+        step.read(1),
+        g.sv_arg(step, 2),
+        u.sv_arg(step, 3),
+    ];
     args.extend([step.out(), Arg::count(g.rows), Arg::count(g.n)]);
     args.extend([Arg::count(g.count), Arg::count(g.first), Arg::count(r.ks)]);
     args.extend([Arg::value(&g.post), Arg::value(&g.cap)]);
@@ -276,12 +301,13 @@ pub(crate) fn propose_glu(
         if bm > 32 {
             return None;
         }
-        let prep = |su: Read| {
+        let prep = |su: Read, su_first: usize| {
             let prep = RocmPickPrep {
                 rows: gate.rows,
                 k: gate.k,
                 count: gate.count,
                 repeat: gate.repeat,
+                su_first,
                 bm,
                 turned: true,
                 min_blocks: prep_blk,
@@ -304,8 +330,8 @@ pub(crate) fn propose_glu(
         ];
         return Some(vec![
             group_draft(gate, greads[2], bm),
-            prep(node(greads, 3)),
-            prep(node(&ureads, 3)),
+            prep(node(greads, 3), gate.su_first),
+            prep(node(&ureads, 3), up.su_first),
             Draft::new(glu(bm, 1), reads, len),
         ]);
     }

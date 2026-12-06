@@ -451,7 +451,7 @@ extern "C" __global__ ROCM_MOE_RED_BOUNDS void rocm_pick_reduce(
     }
     if (turned != 0u) {
         float sc[4], ex1[4];
-        trellis::load4(sv + u64(raw) * n + base, sc);
+        trellis::load4(sv + u64(raw - first) * n + base, sc);
         if (post == 1u) trellis::load4(extra + base, ex1);
         rocm_post_store<true>(v, sc, ex1, extra, out, n, post, cap, r, base);
     } else {

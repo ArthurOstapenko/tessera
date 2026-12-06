@@ -315,6 +315,7 @@ struct Relu2DecUp {
     flags: u32,
     opts: DecOpts,
     up_form: &'static dyn Stored,
+    scale_firsts: [usize; 3],
 }
 
 fn dec_up_accepts(k: &Relu2DecUp, input: usize, form: &dyn Stored) -> bool {
@@ -352,9 +353,9 @@ fn dec_up_launches(k: &Relu2DecUp, step: &Step) -> Vec<Launch> {
             step.read(0),
             step.read(1),
             step.read(2),
-            step.read(3),
-            step.read(4),
-            step.read(5),
+            Arg::at(step.reads[3], k.scale_firsts[0] * k.hidden),
+            Arg::at(step.reads[4], k.scale_firsts[1] * k.ffn),
+            Arg::at(step.reads[5], k.scale_firsts[2] * k.ffn),
             step.read(if has_sg { 6 } else { 0 }),
             step.out(),
             part,
@@ -476,6 +477,7 @@ struct Relu2DecDown {
     flags: u32,
     opts: DecOpts,
     down_form: &'static dyn Stored,
+    sv_first: usize,
 }
 
 fn dec_dn_accepts(k: &Relu2DecDown, input: usize, form: &dyn Stored) -> bool {
@@ -502,7 +504,7 @@ fn dec_dn_launches(k: &Relu2DecDown, step: &Step) -> Vec<Launch> {
             step.read(0),
             step.read(1),
             step.read(2),
-            step.read(3),
+            Arg::at(step.reads[3], k.sv_first * k.out_dim),
             step.read(if has_sg { 4 } else { 0 }),
             step.out(),
             Arg::count(k.total_rows),
@@ -700,6 +702,7 @@ fn propose_relu2_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 count: m.down.count,
                 repeat: m.up.repeat,
                 first: m.down.first,
+                scale_firsts: [m.up.su_first, m.up.sv_first, m.down.su_first],
                 max_slots,
                 active_slots,
                 split_k: sk,
@@ -743,6 +746,7 @@ fn propose_relu2_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 ffn: m.down.k,
                 count: m.down.count,
                 first: m.down.first,
+                sv_first: m.down.sv_first,
                 max_slots,
                 active_slots,
                 dual_ob: m.x_rows >= tune.dual_ob_min_rows(),

@@ -113,6 +113,7 @@ struct PfPrep2 {
     count: usize,
     repeat: usize,
     first: usize,
+    su_firsts: [usize; 2],
     mx8: bool,
     flags: u32,
     min_blocks: Option<u32>,
@@ -135,8 +136,8 @@ fn prep2_launches(p: &PfPrep2, step: &Step) -> Vec<Launch> {
         args: vec![
             step.read(0),
             step.read(1),
-            step.read(2),
-            step.read(3),
+            Arg::at(step.reads[2], p.su_firsts[0] * p.hidden),
+            Arg::at(step.reads[3], p.su_firsts[1] * p.hidden),
             step.read(if has_sg { 4 } else { 0 }),
             step.out(),
             Arg::count(p.rows),
@@ -343,6 +344,7 @@ struct PfFc1 {
     ffn: usize,
     count: usize,
     first: usize,
+    scale_firsts: [usize; 3],
 }
 
 fn fc1_accepts(k: &PfFc1, input: usize, form: &dyn Stored) -> bool {
@@ -361,10 +363,10 @@ fn fc1_launches(k: &PfFc1, step: &Step) -> Vec<Launch> {
             step.read(0),
             step.read(1),
             step.read(2),
-            step.read(3),
+            Arg::at(step.reads[3], k.scale_firsts[0] * k.ffn),
             step.read(4),
-            step.read(5),
-            step.read(6),
+            Arg::at(step.reads[5], k.scale_firsts[1] * k.ffn),
+            Arg::at(step.reads[6], k.scale_firsts[2] * k.ffn),
             step.out(),
             Arg::count(k.rows),
             Arg::count(k.hidden),
@@ -478,6 +480,7 @@ struct PfDown {
     count: usize,
     k_top: usize,
     first: usize,
+    sv_first: usize,
 }
 
 fn down_accepts(k: &PfDown, input: usize, form: &dyn Stored) -> bool {
@@ -506,7 +509,7 @@ fn down_launches(k: &PfDown, step: &Step) -> Vec<Launch> {
             step.read(0),
             step.read(1),
             step.read(2),
-            step.read(3),
+            Arg::at(step.reads[3], k.sv_first * k.out_dim),
             step.read(4),
             step.read(sg_slot),
             step.out(),
@@ -656,6 +659,7 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 count: m.down.count,
                 repeat: m.gate.repeat,
                 first: m.down.first,
+                su_firsts: [m.gate.su_first, m.up.su_first],
                 mx8,
                 flags: prep_flags,
                 min_blocks: tune.prep_min_blocks().map(|v| v as u32),
@@ -678,6 +682,7 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 ffn: m.gate.n,
                 count: m.down.count,
                 first: m.down.first,
+                scale_firsts: [m.gate.sv_first, m.up.sv_first, m.down.su_first],
             },
             [
                 Read::Draft(1),
@@ -698,6 +703,7 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 count: m.down.count,
                 k_top: m.k_top,
                 first: m.down.first,
+                sv_first: m.down.sv_first,
                 dk2: m.dk2,
                 dbook: m.dbook,
                 mx8,

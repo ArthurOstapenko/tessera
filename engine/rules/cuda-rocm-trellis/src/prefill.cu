@@ -591,7 +591,7 @@ static __device__ __forceinline__ void ptr_prep_body(
     u32 c0, t, max_t, b, nr, tid = threadIdx.x, nblk = k >> 7u;
     if (!ptr_prep_tile(meta, rows, k, count, repeat, bm, c0, t, max_t, b, nr, sm_rids)) return;
     u32 lane = tid & 31u, j = tid >> 5u, col = (c0 << 7u) + (lane << 2u), nt = bm >> 3u;
-    u64 su_off = u64(first + b) * k + col, slot_stride = u64(max_t) * nblk * (nt * DTR_TILE);
+    (void)first; u64 su_off = u64(b) * k + col, slot_stride = u64(max_t) * nblk * (nt * DTR_TILE);
     float sc0[4] = {1.0f, 1.0f, 1.0f, 1.0f}, sc1[4];
     if (DUAL || turned != 0u) trellis::load4(su0 + su_off, sc0);
     if constexpr (DUAL) trellis::load4(su1 + su_off, sc1);
@@ -698,7 +698,7 @@ static __device__ __forceinline__ bool ptr_pre_start(
         for (u32 r = tid >> 7u; r < pt.nr; r += 2u) trellis::store_y(out, u64(sm_rids[r]) * n + col, 0.0f);
         return false;
     }
-    pt.raw = first + b;
+    (void)first; pt.raw = b;
     pt.keep_l2 = (pt.t + 1u < num_t && td[3] == b);
     if (bits != 0u && tid == 0u && pt.ob == 0u && (pt.t == 0u || td[-3] != b)) trellis::note_hit(w, b);
     pt.mat = trellis::expert_mat(w, n, k, bits, b, pt.ek);

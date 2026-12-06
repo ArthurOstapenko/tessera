@@ -1,8 +1,8 @@
 //! Ragged group sizing for uneven tensor-parallel splits.
 
 use super::{Fit, Shares, misfit, retype};
-use crate::infer::poly;
-use crate::node::{Graph, Node, NodeId, Op, Row};
+use crate::infer::{poly, same};
+use crate::node::{Graph, Node, NodeId, Op, Row, Select};
 use crate::numerics::Numerics;
 use crate::parts::Parts;
 use crate::stages::Stage;
@@ -127,6 +127,7 @@ pub(crate) fn try_ragged(
             _ => {}
         }
     }
+    let has_3d = claimed.iter().any(|&w| typed.weights[w].ty.rank() == 3);
     let mut base_g = 0usize;
     let mut pref_g = 0usize;
     for (i, n) in typed.nodes.iter().enumerate() {
@@ -156,6 +157,7 @@ pub(crate) fn try_ragged(
             req = lcm(req, wa);
             pref = req;
             if wa == 1
+                && !has_3d
                 && sizes.len() == 2
                 && whole.is_multiple_of(16)
                 && whole / 16 >= split_ranks * 16
@@ -259,4 +261,19 @@ pub(crate) fn split_coupled(g: &mut Graph) {
         };
         sum_weight(g, w);
     }
+}
+
+/// Whether two weights share the same axis-0 length.
+pub(super) fn same_axis0(g: &Graph, a: u32, b: u32) -> bool {
+    let row = |w: u32| &g.weights[w as usize].ty.shape.0[0];
+    same(&g.dims, row(a), row(b)).unwrap_or(false)
+}
+
+/// Whether every reader of weight `w` is a matching gather.
+pub(super) fn only_gathers(g: &Graph, w: u32, ok: impl Fn(NodeId) -> bool) -> bool {
+    let is_w = |a: NodeId| g.node(a).op == Op::Weight(w);
+    g.nodes.iter().enumerate().all(|(j, n)| {
+        !n.args.iter().any(|&a| is_w(a))
+            || (n.op == Op::Select(Select::Gather) && is_w(n.args[0]) && ok(NodeId(j as u32)))
+    })
 }

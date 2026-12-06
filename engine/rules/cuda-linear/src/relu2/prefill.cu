@@ -230,7 +230,8 @@ extern "C" __global__ __launch_bounds__(R2_THREADS, R2_PF_PREP_BLK) void r2_pf_p
         sm_rids[tid] = ((repeat & (repeat - 1u)) == 0u) ? (oid >> (__ffs(repeat) - 1)) : (oid / repeat);
     }
     prim::block_sync();
-    float usu[4], sg[4]; trellis::load4(up_su + u64(first + b) * hidden + col, usu);
+    (void)first;
+    float usu[4], sg[4]; trellis::load4(up_su + u64(b) * hidden + col, usu);
     if (has_sg) {
         r2p_load4(signs_in, col, sg_bf16, sg);
         if (!x_rnd) {
@@ -294,7 +295,7 @@ template <u32 NT> static __device__ __forceinline__ bool r2p_up_start(
     u32 chunks = ffn >> 7u, num_t = meta[0]; pt.c = blockIdx.x; pt.t = blockIdx.y;
     if (pt.c >= chunks || pt.t >= num_t) return false; const u32* td = meta + 1u + 3u * pt.t;
     pt.b = td[0]; pt.nr = td[2];
-    if (pt.b >= count || pt.nr == 0u) return false; pt.raw = first + pt.b;
+    if (pt.b >= count || pt.nr == 0u) return false; (void)first; pt.raw = pt.b;
     pt.active_ti = (pt.nr + 7u) >> 3u; pt.keep_l2 = (pt.t + 1u < num_t && td[3] == pt.b);
     if (uk2 != 0u && threadIdx.x == 0u && pt.c == 0u && (pt.t == 0u || td[-3] != pt.b)) {
         trellis::note_hit(up_w, pt.b);
@@ -520,7 +521,7 @@ template <bool DUAL, u32 NT> static __device__ __forceinline__ u32 r2p_dn_start(
     u32 row_off = pt.half * (NT * 8u);
     if (tile_nr <= row_off) return 0u; pt.nr = min(NT * 8u, tile_nr - row_off);
     pt.rids = meta + 1u + 3u * max_t + off + row_off;
-    if (pt.b >= count) return ((flags & R2_SKIP_ZERO) != 0u) ? 0u : 1u; pt.raw = first + pt.b;
+    if (pt.b >= count) return ((flags & R2_SKIP_ZERO) != 0u) ? 0u : 1u; (void)first; pt.raw = pt.b;
     pt.active_ti = (pt.nr + 7u) >> 3u;
     pt.keep_l2 = (split && pt.half == 0u && tile_nr > (NT * 8u))
                  || (pt.t + 1u < num_t && td[3] == pt.b);

@@ -13,6 +13,8 @@ fn sample_site(turned: bool, post: u32, x_bf16: bool, y_bf16: bool, o_bf16: bool
         count: 8,
         repeat: 4,
         first: 0,
+        su_first: 0,
+        sv_first: 0,
         turned,
         post,
         cap: 0.0,

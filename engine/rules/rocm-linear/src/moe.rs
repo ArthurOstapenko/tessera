@@ -326,7 +326,7 @@ fn prefill_launches(k: &RocmPickedPrefill, step: &Step) -> Vec<Launch> {
         step.read(0),
         step.read(1),
         step.read(2),
-        read(s.turned, 3),
+        s.read_sv(step, 3),
         read(s.has_extra(), 4),
         step.out(),
         Arg::count(s.rows),
@@ -379,6 +379,7 @@ pub(crate) struct RocmPickPrep {
     pub(crate) k: usize,
     pub(crate) count: usize,
     pub(crate) repeat: usize,
+    pub(crate) su_first: usize,
     pub(crate) bm: usize,
     pub(crate) turned: bool,
     pub(crate) min_blocks: Option<usize>,
@@ -415,7 +416,11 @@ fn prep_launches(p: &RocmPickPrep, step: &Step) -> Vec<Launch> {
         down: max_pick_tiles(p.rows, p.count, p.bm),
         threads: THREADS,
     };
-    let su = step.read(if p.turned { 2 } else { 0 });
+    let su = if p.turned {
+        Arg::at(step.reads[2], p.su_first * p.k)
+    } else {
+        step.read(0)
+    };
     let args = vec![
         step.read(0),
         step.read(1),
@@ -484,7 +489,7 @@ fn reduce_launches(r: &RocmPickReduce, step: &Step) -> Vec<Launch> {
         down: s.rows,
         threads: 32,
     };
-    let sv = step.read(if s.turned { 2 } else { 0 });
+    let sv = s.read_sv(step, 2);
     let post = s.has_extra();
     let extra = step.read(if post { 2 + usize::from(s.turned) } else { 0 });
     let args = vec![
@@ -632,6 +637,7 @@ fn propose_rocm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             k: site.k,
             count: site.count,
             repeat: site.repeat,
+            su_first: site.su_first,
             bm,
             turned: site.turned,
             min_blocks: prep_blk,

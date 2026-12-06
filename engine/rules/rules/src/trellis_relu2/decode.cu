@@ -275,7 +275,7 @@ static __device__ __forceinline__ bool r2_up_setup(
         u32 b = td[0], off = td[1], nr = td[2];
         if (b >= count || nr == 0u) return false;
         if (lane < nr) rid_lane = (meta + 1u + 3u * max_t + off)[lane] / repeat;
-        ds.b = b; ds.raw = first + b; ds.row0 = off; ds.nr = nr;
+        ds.b = b; ds.raw = b; ds.row0 = off; ds.nr = nr;
         if (uk2 != 0u && c == 0u && sk_idx == 0u && tid == 0u && (slot == 0u || td[-3] != b)) {
             trellis::note_hit(up_w, b);
         }
@@ -284,7 +284,7 @@ static __device__ __forceinline__ bool r2_up_setup(
         u32 raw = meta[slot];
         if (raw < first || raw - first >= count) return false;
         u32 b = raw - first;
-        ds.b = b; ds.raw = raw; ds.row0 = slot; ds.nr = 1u;
+        ds.b = b; ds.raw = b; ds.row0 = slot; ds.nr = 1u;
         if (uk2 != 0u && c == 0u && sk_idx == 0u && tid == 0u) trellis::note_hit(up_w, b);
     }
     ds.mat = r2_mat(up_w, ffn, hidden, uk2, ds.b, ds.ek);
@@ -696,7 +696,7 @@ static __device__ __forceinline__ bool r2_dn_setup(
             if (j < nr) r2_dn_zero<DUAL>(out, meta[1u + 3u * max_t + off + j], out_dim, ob0, has1, lane, out_bf16);
             return false;
         }
-        ds.b = b; ds.raw = first + b; ds.row0 = off; ds.nr = nr;
+        ds.b = b; ds.raw = b; ds.row0 = off; ds.nr = nr;
         if (dk2 != 0u && ob0 == 0u && tid == 0u && (slot == 0u || td[-3] != b)) trellis::note_hit(down_w, b);
     } else {
         if (slot >= total_rows) return false;
@@ -706,7 +706,7 @@ static __device__ __forceinline__ bool r2_dn_setup(
             return false;
         }
         u32 b = raw - first;
-        ds.b = b; ds.raw = raw; ds.row0 = slot; ds.nr = 1u;
+        ds.b = b; ds.raw = b; ds.row0 = slot; ds.nr = 1u;
         if (dk2 != 0u && ob0 == 0u && tid == 0u) trellis::note_hit(down_w, b);
     }
     ds.mat = r2_mat(down_w, out_dim, ffn, dk2, ds.b, ds.ek);

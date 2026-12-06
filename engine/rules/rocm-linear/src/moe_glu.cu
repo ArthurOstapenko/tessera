@@ -200,7 +200,7 @@ extern "C" __global__ ROCM_GLU_BOUNDS void rocm_pick_glu_pmcgxt(
     g.gate.w = wg;
     g.gate.su = sug;
     g.gate.sv = svg;
-    rocm_glu_up(g, wu, suu, svu, n, k, ubits, e - first, ob, split);
+    rocm_glu_up(g, wu, suu, svu, n, k, ubits, e, ob, split);
     rocm_glu_dec<1u>(sm, nullptr, x, g, out, rows, n, k, repeat, gpost, gcap, upost, ucap, e, ob,
                      1u, ks, split);
 }
@@ -249,9 +249,10 @@ extern "C" __global__ ROCM_GLU_RED_BOUNDS void rocm_pick_glu_reduce(
             vu[i] += pu[i];
         }
     }
+    u32 e = raw - first;
     float sv_g[4], sv_u[4];
-    trellis::load4(svg + u64(raw) * n + base, sv_g);
-    trellis::load4(svu + u64(raw) * n + base, sv_u);
+    trellis::load4(svg + u64(e) * n + base, sv_g);
+    trellis::load4(svu + u64(e) * n + base, sv_u);
     rocm_glu_gate(vg, sv_g, gpost, gcap);
     rocm_glu_put(vu, vg, sv_u, upost, ucap, out, n, r, base);
 }

@@ -295,6 +295,7 @@ fn pf_group_launches(g: &Relu2PfGroup, step: &Step) -> Vec<Launch> {
 struct Relu2PfPrep {
     d: PfDims,
     repeat: usize,
+    su_first: usize,
     flags: u32,
     pre_cs: bool,
     min_blocks: Option<u32>,
@@ -321,7 +322,7 @@ fn pf_prep_launches(p: &Relu2PfPrep, step: &Step) -> Vec<Launch> {
     let base = vec![
         step.read(0),
         step.read(1),
-        step.read(2),
+        Arg::at(step.reads[2], p.su_first * p.d.k),
         step.read(sg),
         step.out(),
     ];
@@ -440,6 +441,8 @@ fn pf_up_source(k: &Relu2PfUp) -> Source {
 struct Relu2PfUp {
     d: PfDims,
     up_form: &'static dyn Stored,
+    sv_first: usize,
+    down_su_first: usize,
     uk2: u32,
     ubook: u32,
     flags: u32,
@@ -462,8 +465,9 @@ fn pf_up_launches(k: &Relu2PfUp, step: &Step) -> Vec<Launch> {
         (k.d.n / BLOCK, max_tiles(k.d.rows, k.d.count, k.d.bm)),
         THREADS,
     );
-    let counts = [k.d.rows, k.d.k, k.d.n, k.d.count, k.d.first];
-    let mut launch = Launch::plain(step, &counts, shape);
+    let mut launch = Launch::plain(step, &[k.d.rows, k.d.k, k.d.n, k.d.count, k.d.first], shape);
+    launch.args[3] = Arg::at(step.reads[3], k.sv_first * k.d.n);
+    launch.args[4] = Arg::at(step.reads[4], k.down_su_first * k.d.n);
     launch.args.extend([
         Arg::value(&k.uk2),
         Arg::value(&k.ubook),
@@ -537,6 +541,7 @@ fn pf_dn_source(k: &Relu2PfDown) -> Source {
 struct Relu2PfDown {
     d: PfDims,
     down_form: &'static dyn Stored,
+    sv_first: usize,
     dual_ob: bool,
     down_swizzle: u32,
     flags: u32,
@@ -564,10 +569,11 @@ fn pf_dn_launches(k: &Relu2PfDown, step: &Step) -> Vec<Launch> {
     let across = if k.dual_ob { n_ob.div_ceil(2) } else { n_ob };
     let down = max_tiles(k.d.rows, k.d.count, k.d.bm)
         * (1 + usize::from((k.flags & R2_DN_SPLIT_HALF) != 0));
-    let base = (0..4)
+    let mut base: Vec<_> = (0..4)
         .map(|i| step.read(i))
         .chain([step.read(sg), step.out()])
         .collect();
+    base[3] = Arg::at(step.reads[3], k.sv_first * k.d.n);
     let mut args = count_args(base, &[k.d.rows, k.d.n, k.d.k, k.d.count, k.d.first]);
     args.extend([
         Arg::value(&k.dk2),
@@ -764,6 +770,7 @@ fn propose_relu2_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let prep = Relu2PfPrep {
         d: up_dims,
         repeat: m.up.repeat,
+        su_first: m.up.su_first,
         flags: prep_flags,
         pre_cs,
         min_blocks: opt(tune.prep_min_blocks()),
@@ -774,6 +781,8 @@ fn propose_relu2_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let up = Relu2PfUp {
         d: up_dims,
         up_form: m.up.form,
+        sv_first: m.up.sv_first,
+        down_su_first: m.down.su_first,
         uk2: m.uk2,
         ubook: m.ubook,
         flags: up_flags,
@@ -784,6 +793,7 @@ fn propose_relu2_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let down = Relu2PfDown {
         d: dn_dims,
         down_form: m.down.form,
+        sv_first: m.down.sv_first,
         dual_ob,
         down_swizzle: tune.down_swizzle() as u32,
         flags: down_flags,

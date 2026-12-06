@@ -327,6 +327,7 @@ struct PickedPrep {
     count: usize,
     repeat: usize,
     first: usize,
+    su_firsts: [usize; 2],
     bm: usize,
     turned: bool,
     dual: bool,
@@ -344,21 +345,12 @@ fn prep_accepts(p: &PickedPrep, input: usize, form: &dyn Stored) -> bool {
 }
 
 fn prep_launches(p: &PickedPrep, step: &Step) -> Vec<Launch> {
+    let su = |i: usize| Arg::at(step.reads[i + 2], p.su_firsts[i] * p.k);
     let mut args = if p.dual {
-        vec![
-            step.read(0),
-            step.read(1),
-            step.read(2),
-            step.read(3),
-            step.out(),
-        ]
+        vec![step.read(0), step.read(1), su(0), su(1), step.out()]
     } else {
-        vec![
-            step.read(0),
-            step.read(1),
-            step.read(if p.turned { 2 } else { 0 }),
-            step.out(),
-        ]
+        let s0 = if p.turned { su(0) } else { step.read(0) };
+        vec![step.read(0), step.read(1), s0, step.out()]
     };
     for c in [p.rows, p.k, p.count, p.repeat, p.first, p.bm] {
         args.push(Arg::count(c));
@@ -534,6 +526,7 @@ struct PickedPrefill {
     min_blocks: Option<u32>,
     post_flags: u32,
     mix_k: u32,
+    aux_first: usize,
 }
 
 fn pre_accepts(k: &PickedPrefill, input: usize, form: &dyn Stored) -> bool {
@@ -559,13 +552,18 @@ fn pre_launches(k: &PickedPrefill, step: &Step) -> Vec<Launch> {
     let has_aux = (k.post_flags & (PTR_ROT_OUT | PTR_MIX_OUT)) != 0;
     let post_val = s.post | k.post_flags | (k.mix_k << 8);
     let make_args = |post_arg: u32| {
+        let aux = if (k.post_flags & PTR_ROT_OUT) != 0 {
+            Arg::at(step.reads[aux_idx], k.aux_first * s.n)
+        } else {
+            step.read(if has_aux { aux_idx } else { 0 })
+        };
         let mut args = vec![
             step.read(0),
             step.read(1),
             step.read(2),
-            step.read(if s.turned { 3 } else { 0 }),
+            s.read_sv(step, 3),
             step.read(if has_extra { extra_idx } else { 0 }),
-            step.read(if has_aux { aux_idx } else { 0 }),
+            aux,
             step.out(),
         ];
         for c in [s.rows, s.n, s.k, s.count, s.first] {
@@ -751,6 +749,7 @@ fn try_fuse_moe_prefill(tree: &Tree, down_at: T, mix: Option<&MixSite>) -> Optio
         count: gate.count,
         repeat: gate.repeat,
         first: gate.first,
+        su_firsts: [up.su_first, gate.su_first],
         bm,
         turned: true,
         dual: true,
@@ -758,36 +757,27 @@ fn try_fuse_moe_prefill(tree: &Tree, down_at: T, mix: Option<&MixSite>) -> Optio
         x_bf16: gate.x_bf16,
         min_blocks: prep_blk,
     };
-    let up_k = PickedPrefill {
-        site: up,
-        bits: uk2,
-        book: ubook,
+    let mk_pre = |site, bits, book, post_flags, mix_k, aux_first| PickedPrefill {
+        site,
+        bits,
+        book,
         bm,
         mx8,
         min_blocks: pre_blk,
-        post_flags: PTR_TILE_OUT,
-        mix_k: 0,
-    };
-    let gate_k = PickedPrefill {
-        site: gate,
-        bits: gk2,
-        book: gbook,
-        bm,
-        mx8,
-        min_blocks: pre_blk,
-        post_flags: PTR_XSLOT1 | PTR_TILE_EXTRA | PTR_ROT_OUT,
-        mix_k: 0,
-    };
-    let down_k = PickedPrefill {
-        site: down,
-        bits: dk2,
-        book: dbook,
-        bm,
-        mx8,
-        min_blocks: pre_blk,
-        post_flags: mix_flags,
+        post_flags,
         mix_k,
+        aux_first,
     };
+    let up_k = mk_pre(up, uk2, ubook, PTR_TILE_OUT, 0, 0);
+    let gate_k = mk_pre(
+        gate,
+        gk2,
+        gbook,
+        PTR_XSLOT1 | PTR_TILE_EXTRA | PTR_ROT_OUT,
+        0,
+        down.su_first,
+    );
+    let down_k = mk_pre(down, dk2, dbook, mix_flags, mix_k, 0);
 
     let mut down_pre_reads = vec![
         Read::Draft(3),
@@ -877,6 +867,7 @@ fn propose_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         count: site.count,
         repeat: site.repeat,
         first: site.first,
+        su_firsts: [site.su_first, 0],
         bm,
         turned: site.turned,
         dual: false,
@@ -893,6 +884,7 @@ fn propose_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         min_blocks: tune.pre_min_blocks().map(|v| v as u32),
         post_flags: 0,
         mix_k: 0,
+        aux_first: 0,
     };
     let [prep_reads, pre_reads] = site.prep_pf_reads(&reads);
     Some(vec![

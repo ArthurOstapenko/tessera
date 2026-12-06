@@ -150,7 +150,8 @@ kernel void tm_pick_turn_x(
     device const uint *order = ids + 1u + 3u * max_tiles;
     uint simd = tid >> 5u, lane = tid & 31u;
     uint col = (blk << 7u) + (lane << 2u);
-    float4 sc = *(device const float4 *)(su + ulong(first + b) * k + col);
+    (void)first;
+    float4 sc = *(device const float4 *)(su + ulong(b) * k + col);
     for (uint r = simd; r < TM_TX_ROWS; r += 4u) {
         float4 v = float4(0.0f);
         if (r < nr) {

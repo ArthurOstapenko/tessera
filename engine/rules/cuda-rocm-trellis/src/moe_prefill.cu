@@ -187,10 +187,11 @@ extern "C" __global__ __launch_bounds__(PF_THREADS, PF_PREP_BLK) void PF_FN(pf_p
     bool x_bf16 = (flags & PF_X_BF16) != 0u, has_sg = (flags & PF_HAS_SIGNS_IN) != 0u;
     bool x_rnd = has_sg && ((flags & PF_X_ROUND_BF16) != 0u);
     if (tid < nr) sm_rids[tid] = order[off + tid] / repeat;
+    (void)first;
 #if PF_MX8
     if (j == 0u) {
         float gsu[4], usu[4];
-        pf_load_su(gate_su, up_su, signs_in, first + b, hidden, col, flags, has_sg, x_rnd, gsu, usu);
+        pf_load_su(gate_su, up_su, signs_in, b, hidden, col, flags, has_sg, x_rnd, gsu, usu);
         *reinterpret_cast<float4*>(&sm_su[0][lane << 2u]) = make_float4(gsu[0], gsu[1], gsu[2], gsu[3]);
         *reinterpret_cast<float4*>(&sm_su[1][lane << 2u]) = make_float4(usu[0], usu[1], usu[2], usu[3]);
     }
@@ -198,7 +199,7 @@ extern "C" __global__ __launch_bounds__(PF_THREADS, PF_PREP_BLK) void PF_FN(pf_p
 #else
     prim::block_sync();
     float gsu[4], usu[4];
-    pf_load_su(gate_su, up_su, signs_in, first + b, hidden, col, flags, has_sg, x_rnd, gsu, usu);
+    pf_load_su(gate_su, up_su, signs_in, b, hidden, col, flags, has_sg, x_rnd, gsu, usu);
 #endif
 
     u32* base_out = reinterpret_cast<u32*>(out) + (u64(t) * nblk + c0) * 2ull * PF_STRIDE;
@@ -302,7 +303,7 @@ static __device__ __forceinline__ bool pf_fc1_start(
     const u32* td = meta + 1u + 3u * pt.t;
     u32 nr = td[2]; pt.b = td[0];
     if (pt.b >= count || nr == 0u) return false;
-    pt.raw = first + pt.b; pt.nr = u16(nr); pt.active_ti = u8((nr + 7u) >> 3u);
+    (void)first; pt.raw = pt.b; pt.nr = u16(nr); pt.active_ti = u8((nr + 7u) >> 3u);
     pt.keep_l2 = (pt.t + 1u < num_t && td[3] == pt.b);
     if (threadIdx.x == 0u && pt.c == 0u && (pt.t == 0u || td[-3] != pt.b)) {
         if (gk2 != 0u) trellis::note_hit(gate_w, pt.b);
@@ -685,7 +686,7 @@ static __device__ __forceinline__ bool pf_down_start(
     const u32* td = meta + 1u + 3u * pt.t;
     pt.b = td[0]; pt.nr = td[2]; pt.rids = meta + 1u + 3u * max_t + td[1];
     if ((pt.off = pt.b >= count) || pt.nr == 0u) return false;
-    pt.raw = first + pt.b; pt.active_ti = (pt.nr + 7u) >> 3u;
+    (void)first; pt.raw = pt.b; pt.active_ti = (pt.nr + 7u) >> 3u;
     pt.keep_l2 = (pt.t + 1u < num_t && td[3] == pt.b);
     if (dk2 != 0u && threadIdx.x == 0u && pt.ob0 == 0u && (pt.t == 0u || td[-3] != pt.b)) trellis::note_hit(down_w, pt.b);
     pt.mat = pf_mat(down_w, n, ffn, dk2, pt.b, pt.ek);
