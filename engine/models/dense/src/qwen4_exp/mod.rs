@@ -172,13 +172,12 @@ impl Pass<'_> {
     fn pick_qsa(
         &self,
         ix: &QsaIndexer,
-        h: &Tensor,
+        qk: Tensor,
         step: Option<(&Kept, Option<&Kept>, &Tensor)>,
     ) -> Tensor {
         let (c, cfg) = (self.c, self.c.qsa.expect("qsa configured"));
         let axis = self.lead.len() as u32;
         let q_width = INDEX_HEADS * INDEX_DIM;
-        let qk = h.matmul(&ix.qk);
         let q_raw = qk
             .slice(axis, 0u64, q_width.clone())
             .reshape(cat(self.lead, [INDEX_HEADS.into(), INDEX_DIM.into()]));
@@ -224,10 +223,12 @@ impl Pass<'_> {
         step: Option<(&Kept, &Kept, Option<&Kept>, Option<&Kept>, &Tensor)>,
     ) -> Tensor {
         let (f, c) = (&a.full, self.c);
-        let picked = a.indexer.as_ref().map(|ix| {
+        let qk_idx = a.indexer.as_ref().map(|ix| h.matmul(&ix.qk));
+        let (q_raw, k_raw, v_raw) = (h.matmul(&f.q), h.matmul(&f.k), h.matmul(&f.v));
+        let picked = a.indexer.as_ref().zip(qk_idx).map(|(ix, qk)| {
             self.pick_qsa(
                 ix,
-                h,
+                qk,
                 step.map(|(_, _, ik, bk, sl)| (ik.expect("qsa index"), bk, sl)),
             )
         });
@@ -236,16 +237,12 @@ impl Pass<'_> {
             self.lead.to_vec(),
             [Heads.into(), KvHeads.into(), HeadDim.into()],
         );
-        let both = heads.split(h.matmul(&f.q), Heads, HeadDim * 2u64);
+        let both = heads.split(q_raw, Heads, HeadDim * 2u64);
         let last = both.ty().rank() as u32 - 1;
         let q = norm(&both.slice(last, 0u64, HeadDim), &f.q_norm, c.eps);
         let gate = both.slice(last, HeadDim, HeadDim).act(Act::Sigmoid);
-        let k = norm(
-            &heads.split(h.matmul(&f.k), KvHeads, HeadDim),
-            &f.k_norm,
-            c.eps,
-        );
-        let v = heads.split(h.matmul(&f.v), KvHeads, HeadDim);
+        let k = norm(&heads.split(k_raw, KvHeads, HeadDim), &f.k_norm, c.eps);
+        let v = heads.split(v_raw, KvHeads, HeadDim);
         let nope = c.partial().then_some(NOPE);
         let (q, k) = (self.rot(q, nope), self.rot(k, nope));
         let scale = 1.0 / (c.stack.head_dim as f32).sqrt();
@@ -265,7 +262,12 @@ impl Pass<'_> {
 
     fn gdn(&self, d: &DeltaNet, h: &Tensor, step: Option<(&[Kept; 4], &Tensor)>) -> Tensor {
         let (c, lead) = (self.c, self.lead);
-        let (q_raw, k_raw, v_raw) = (h.matmul(&d.q), h.matmul(&d.k), h.matmul(&d.v));
+        let (q_raw, k_raw, v_raw, z_raw) = (
+            h.matmul(&d.q),
+            h.matmul(&d.k),
+            h.matmul(&d.v),
+            h.matmul(&d.z),
+        );
         let (q_m, k_m, v_m) = match step {
             Some(([cq, ck, cv, _], sl)) => {
                 let ids = [sl, self.pos];
@@ -307,7 +309,7 @@ impl Pass<'_> {
             ),
             None => self.m.delta(width.recip(), [&q, &k, &v], [&decay, &rate]),
         };
-        let z = h.matmul(&d.z).reshape(cat(lead, val));
+        let z = z_raw.reshape(cat(lead, val));
         let gated = out.rms_norm(&d.norm, c.eps).mul(&z.act(c.gate_act));
         gated
             .reshape(cat(lead, [VALUE_HEADS * VALUE_DIM]))
@@ -329,23 +331,30 @@ struct SharedMlp {
 }
 
 impl SharedMlp {
-    fn apply_tapped(&self, h: &Tensor) -> [Tensor; 2] {
+    fn apply_tapped(&self, h: &Tensor, gate: &Tensor) -> [Tensor; 2] {
         let last = h.ty().rank() as u32 - 1;
-        let g = h.matmul(&self.scale).act(Act::Sigmoid).expand(last, Hidden);
+        let g = gate.expand(last, Hidden);
         let [out, inner] = swiglu_tapped(h, [&self.gate, &self.up, &self.down]);
         [out.mul(&g), inner]
     }
 }
 
-/// Softmax top-k router, optionally normalized over selected experts.
-fn route(router: &Linear, h: &Tensor, norm_topk_prob: bool) -> [Tensor; 2] {
-    let probs = h.matmul(router).softmax();
+/// Softmax top-k router paired with shared gate.
+fn route_gated(
+    router: &Linear,
+    scale: &Linear,
+    h: &Tensor,
+    norm_topk_prob: bool,
+) -> ([Tensor; 2], Tensor) {
+    let scores = h.matmul(router);
+    let gate = h.matmul(scale).act(Act::Sigmoid);
+    let probs = scores.softmax();
     let ids = probs.top_k(TopK);
     let mut gates = probs.take(&ids);
     if norm_topk_prob {
         gates = gates.unit_sum();
     }
-    [ids, gates]
+    ([ids, gates], gate)
 }
 
 /// A layer's feed-forward block (dense MLP or routed MoE).
@@ -411,8 +420,8 @@ impl<E: ExpertSet> Routed for MoeOf<E> {
     const KIND: Composite = Composite::Moe;
 
     fn apply_calib(&self, m: &Model, c: &Config, h: &Tensor, taps: &CalibTaps) -> Tensor {
-        let picks = route(&self.router, h, c.norm_topk_prob);
-        let shared = || self.shared.apply_tapped(h);
+        let (picks, gate) = route_gated(&self.router, &self.shared.scale, h, c.norm_topk_prob);
+        let shared = || self.shared.apply_tapped(h, &gate);
         routed_calib(m, &self.experts, h, picks, shared, taps)
     }
 
@@ -423,9 +432,9 @@ impl<E: ExpertSet> Routed for MoeOf<E> {
         h: &Tensor,
         taps: &CalibTaps,
     ) -> (Tensor, Option<Tensor>) {
-        let picks = route(&self.router, h, c.norm_topk_prob);
+        let (picks, gate) = route_gated(&self.router, &self.shared.scale, h, c.norm_topk_prob);
         let top_ids = picks[0].clone();
-        let shared = || self.shared.apply_tapped(h);
+        let shared = || self.shared.apply_tapped(h, &gate);
         (
             routed_calib(m, &self.experts, h, picks, shared, taps),
             Some(top_ids),

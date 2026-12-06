@@ -229,16 +229,13 @@ impl Full {
         };
         let shape = [Heads.into(), KvHeads.into(), HeadDim.into()];
         let heads = Attend::new(&self.o, lead, shape);
-        let both = heads.split(h.matmul(&self.q), Heads, HeadDim * 2u64);
+        let (q_raw, k_raw, v_raw) = (h.matmul(&self.q), h.matmul(&self.k), h.matmul(&self.v));
+        let both = heads.split(q_raw, Heads, HeadDim * 2u64);
         let last = both.ty().rank() as u32 - 1;
         let q = norm(&both.slice(last, 0u64, HeadDim), &self.q_norm, c.eps);
         let gate = both.slice(last, HeadDim, HeadDim).act(Act::Sigmoid);
-        let k = norm(
-            &heads.split(h.matmul(&self.k), KvHeads, HeadDim),
-            &self.k_norm,
-            c.eps,
-        );
-        let v = heads.split(h.matmul(&self.v), KvHeads, HeadDim);
+        let k = norm(&heads.split(k_raw, KvHeads, HeadDim), &self.k_norm, c.eps);
+        let v = heads.split(v_raw, KvHeads, HeadDim);
         let nope = c.partial().then_some(NOPE);
         let mr = mrope.map(|t| (t, c.mrope_section, c.mrope_interleaved));
         let (q, k) = (
@@ -340,8 +337,13 @@ impl DeltaNet {
         let shape = |rest: &[DimExpr]| -> Vec<DimExpr> {
             lead.iter().cloned().chain(rest.iter().cloned()).collect()
         };
-        let filter = |proj: &Linear, taps: &Taps, idx: usize, pair: [DimExpr; 2]| {
-            let raw = h.matmul(proj);
+        let (q_raw, k_raw, v_raw, z_raw) = (
+            h.matmul(&self.q),
+            h.matmul(&self.k),
+            h.matmul(&self.v),
+            h.matmul(&self.z),
+        );
+        let filter = |raw: Tensor, taps: &Taps, idx: usize, pair: [DimExpr; 2]| {
             match step {
                 Some((conv_st, _, ids)) => raw.conv_rows(taps, 1, conv_st[idx], ids),
                 None => raw.conv(taps),
@@ -351,9 +353,9 @@ impl DeltaNet {
         };
         let key = [KEY_HEADS.into(), KEY_DIM.into()];
         let val = [VALUE_HEADS.into(), VALUE_DIM.into()];
-        let q = filter(&self.q, &self.conv_q, 0, key.clone());
-        let k = filter(&self.k, &self.conv_k, 1, key);
-        let v = filter(&self.v, &self.conv_v, 2, val.clone());
+        let q = filter(q_raw, &self.conv_q, 0, key.clone());
+        let k = filter(k_raw, &self.conv_k, 1, key);
+        let v = filter(v_raw, &self.conv_v, 2, val.clone());
         // Unit rows: rms over the width, eps per element.
         let width = linear.key_dim as f32;
         let q = q.rms(L2_EPS / width);
@@ -370,7 +372,7 @@ impl DeltaNet {
             }
             None => m.delta(width.recip(), [&q, &k, &v], [&decay, &rate]),
         };
-        let z = h.matmul(&self.z).reshape(shape(&val));
+        let z = z_raw.reshape(shape(&val));
         let gated = out.rms_norm(&self.norm, eps).mul(&z.act(gate));
         gated
             .reshape(shape(&[VALUE_HEADS * VALUE_DIM]))

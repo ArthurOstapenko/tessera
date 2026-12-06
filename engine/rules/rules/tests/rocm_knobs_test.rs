@@ -3,7 +3,7 @@
 use tessera_gpukit::backend::Backend;
 use tessera_gpukit::platform::{Asked, Platform};
 use tessera_graph::DimName::Rows;
-use tessera_graph::{Dim, Graph, Op, Output, PathSeg, Role, Row, Stage};
+use tessera_graph::{Act, Dim, Graph, Op, Output, PathSeg, Role, Row, Stage};
 use tessera_lower::form::BF16_FORM;
 use tessera_lower::{Device, Knobs, Limits, Pins, Shape, Source, lower};
 use tessera_rules as _;
@@ -108,4 +108,17 @@ fn rocm_knobs_lower() {
         run_plan(&g, &["rocm_bf16_multi:coop_max_n=0"]).2,
         "bm_wide_f32"
     );
+    let ty = g.nodes[y1.0 as usize].ty.clone();
+    let sig = push_node(
+        &mut g,
+        Op::Row(Row(vec![Stage::Act(Act::Sigmoid)])),
+        vec![y1],
+        ty.clone(),
+    );
+    let sum2 = push_node(&mut g, Op::Row(Row(vec![Stage::Add])), vec![mat, sig], ty);
+    g.entries[0].outputs = vec![Output {
+        role: Role::Logits,
+        node: sum2,
+    }];
+    assert_eq!(run_plan(&g, &[]).2, "bm_coop_f32");
 }

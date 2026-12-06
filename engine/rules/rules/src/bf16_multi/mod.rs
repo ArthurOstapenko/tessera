@@ -328,27 +328,6 @@ fn sole_reader(tree: &Tree, t: T) -> Option<T> {
         .find(|&u| tree.node(u).args.contains(&t))
 }
 
-fn feeds_epilogue(tree: &Tree, t: T) -> bool {
-    let Some(u) = sole_reader(tree, t) else {
-        return false;
-    };
-    match tree.node(u).term {
-        Term::Stage(Stage::Act(Act::Silu | Act::Sigmoid)) => true,
-        Term::Stage(Stage::Scale(_)) => {
-            if matches!(tree.node(t).term, Term::Stage(Stage::Act(Act::Sigmoid))) {
-                return true;
-            }
-            sole_reader(tree, u).is_some_and(|v| {
-                matches!(
-                    tree.node(v).term,
-                    Term::Stage(Stage::Act(Act::Silu | Act::Sigmoid))
-                )
-            })
-        }
-        _ => false,
-    }
-}
-
 fn match_site(tree: &Tree, at: T, want_x: Option<T>) -> Option<Site> {
     let y_bf16 = plain_bf16(tree.node(at).form)?;
     let (mat, mode, a, b) = gemv_epilogue(tree, at)?;
@@ -376,9 +355,6 @@ fn match_site(tree: &Tree, at: T, want_x: Option<T>) -> Option<Site> {
         || tree.elements(x) != rows * k
         || tree.elements(at) != rows * n
     {
-        return None;
-    }
-    if feeds_epilogue(tree, at) {
         return None;
     }
     let mut cur = at;
@@ -423,6 +399,7 @@ fn find_group(tree: &Tree, at: T) -> Option<Vec<Site>> {
         if s.rows != rows
             || s.k != k
             || s.x_bf16 != x_bf16
+            || group.iter().any(|g| g.mat == s.mat)
             || tree.compute_at(s.mat) != want_c
             || tree.outputs.iter().any(|(o, _)| *o == t)
             || ((t.0 + 1)..at.0)
