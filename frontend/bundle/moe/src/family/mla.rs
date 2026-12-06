@@ -19,6 +19,7 @@ const GLM53_HIDDEN: u64 = 6144;
 const GLM53_MERGER_FFN: u64 = 10_240;
 const GLM53_VISION_TENSORS: usize = 348;
 const GLM53_MAX_MERGED: u64 = 8_000;
+const GLM53_IMAGE_TOKEN: u32 = 154_854;
 const GLM53_VISION_SIDECARS: [&str; 4] = [
     "dense/vision-glm53-bf16.safetensors",
     "dense/vision-glm53-part1-bf16.safetensors",
@@ -438,6 +439,14 @@ pub(crate) fn vision_rules(depth: u64) -> Vec<Rule> {
     r
 }
 
+/// Reads `image_token_id` from `json`, defaulting to the GLM-5.3 token.
+pub(super) fn vision_image_token(json: &str) -> Result<u32, Box<dyn Error + Send + Sync>> {
+    let top = tessera_engine::keys::At::top();
+    parse_keys(json, |k| {
+        k.read_or(&top, "image_token_id", GLM53_IMAGE_TOKEN)
+    })
+}
+
 /// Describes the GLM-5.3 vision sidecar when present for `ask`.
 pub(crate) fn vision(ask: &Ask) -> Result<Option<DecoderVision>, Box<dyn Error + Send + Sync>> {
     let cfg = config(ask.json, 1, 1)?;
@@ -447,8 +456,7 @@ pub(crate) fn vision(ask: &Ask) -> Result<Option<DecoderVision>, Box<dyn Error +
     let Some((path, _)) = vision_offer(ask.dir, ask.overrides)? else {
         return Ok(None);
     };
-    let top = tessera_engine::keys::At::top();
-    let image_token: u32 = parse_keys(ask.json, |k| k.read(&top, "image_token_id"))?;
+    let image_token = vision_image_token(ask.json)?;
     Ok(Some(DecoderVision {
         kind: "glm53",
         dir: ask.dir.to_path_buf(),

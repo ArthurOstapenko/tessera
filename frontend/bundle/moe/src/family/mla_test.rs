@@ -1,4 +1,6 @@
-use super::mla::{config, host_embed, rules, validate_vision_slices, vision_rules};
+use super::mla::{
+    config, host_embed, rules, validate_vision_slices, vision_image_token, vision_rules,
+};
 use tessera_bundle_core::names::resolve;
 use tessera_bundle_core::testing::{St, shape_of, slice};
 use tessera_checkpoint::{Slice, Stored};
@@ -70,6 +72,12 @@ fn glm53_vision_rules_resolve() {
             .iter()
             .any(|c| c.name == "model.visual.row_break_embed")
     );
+    assert_eq!(vision_image_token(CONFIG).unwrap(), 154_854);
+    assert_eq!(
+        vision_image_token(r#"{"image_token_id": 154855}"#).unwrap(),
+        154_855
+    );
+    assert!(vision_image_token(r#"{"image_token_id": "bad"}"#).is_err());
 }
 
 #[test]
