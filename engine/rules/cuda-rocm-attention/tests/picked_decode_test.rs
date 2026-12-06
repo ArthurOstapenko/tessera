@@ -27,7 +27,7 @@ fn picked_kept_graph(
     let m = Model::new(vec![
         Dim::fixed(Seqs, seqs),
         Dim::bounded(Context, ctx),
-        Dim::bounded(Rows, 16),
+        Dim::bounded(Rows, 64),
         Dim::fixed(Heads, heads),
         Dim::fixed(KvHeads, kv_heads),
         Dim::fixed(HeadDim, dim),
@@ -105,6 +105,25 @@ fn draw_quant(shape: Vec<usize>, rng: &mut Noise, form: &'static dyn Stored) -> 
     Tensor::f32(shape, vals)
 }
 
+fn check_step(
+    g: &Graph,
+    store: &mut Store,
+    runner: &mut dyn tessera_run::Run,
+    inputs: &[Tensor; 6],
+    tol: f32,
+    tag: &str,
+) {
+    let want = run_kept(g, &[], store, 0, inputs).unwrap();
+    let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
+    let got = runner.run(&views).unwrap().remove(0);
+    let (gv, wv) = (got.floats().unwrap(), want[0].floats().unwrap());
+    let (diff, cos) = (max_abs_diff(gv, wv), cosine_f32(gv, wv));
+    assert!(
+        diff < tol && cos > 0.999,
+        "{tag}: diff={diff:.3e} cos={cos:.6}"
+    );
+}
+
 #[test]
 fn picked_decode_cuda_parity() {
     let Some(settings) = (picked() == Some(Backend::Cuda))
@@ -180,18 +199,76 @@ fn picked_decode_cuda_parity() {
                     Tensor::u32(vec![rows], pos),
                     Tensor::u32(vec![rows, 32], ids),
                 ];
-                let want = run_kept(&g, &[], &mut store, 0, &inputs).unwrap();
-                let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
-                let got = runner.run(&views).unwrap().remove(0);
-                let (gv, wv) = (got.floats().unwrap(), want[0].floats().unwrap());
-                let diff = max_abs_diff(gv, wv);
-                let cos = cosine_f32(gv, wv);
-                assert!(
-                    diff < tol && cos > 0.999,
-                    "kv={} rows={rows} splits={splits} step={step}: diff={diff:.3e} cos={cos:.6}",
+                let tag = format!(
+                    "kv={} rows={rows} splits={splits} step={step}",
                     kv_form.name()
                 );
+                check_step(&g, &mut store, &mut *runner, &inputs, tol, &tag);
             }
+        }
+    }
+}
+
+#[test]
+fn rocm_listed_parity() {
+    let plat = test_platform("rocm", "gfx1151", 64 << 10);
+    let g = picked_kept_graph(2, 256, 16, 2, 256, 96);
+    for kv_form in [F32_FORM, BF16_FORM, FP8_FORM] {
+        let dev = Device::default()
+            .on(plat.clone())
+            .pinned(Pins::default().kept(kv_form));
+        let plan = lower(&g, 0, &[(Context, 160), (Rows, 24)], &dev).unwrap();
+        assert!(
+            plan.steps.iter().any(|s| s.rule == "listed_gqa_rocm"),
+            "kv={} missing listed_gqa_rocm",
+            kv_form.name()
+        );
+    }
+    let Some(settings) = (picked() == Some(Backend::Rocm))
+        .then(|| runs().into_iter().find(|s| s.gpu() == Some(Backend::Rocm)))
+        .flatten()
+    else {
+        return;
+    };
+    let probe = lower(
+        &g,
+        0,
+        &[(Context, 160), (Rows, 24)],
+        &Device::guess(&settings),
+    )
+    .unwrap();
+    let live = open(probe, &settings).unwrap().platform();
+    let mut rng = Noise(0x95A0_E256);
+    for (kv_form, tol) in [(F32_FORM, 3e-2f32), (BF16_FORM, 4e-2), (FP8_FORM, 8e-2)] {
+        let dev = Device::default()
+            .on(live.clone())
+            .pinned(Pins::default().kept(kv_form));
+        let plan = lower(&g, 0, &[(Context, 160), (Rows, 24)], &dev).unwrap();
+        assert!(plan.steps.iter().any(|s| s.rule == "listed_gqa_rocm"));
+        let mut runner = open(plan, &settings).unwrap();
+        let mut store = Store::default();
+        for step in 0..5usize {
+            let rows = 24usize;
+            let slots: Vec<u32> = (0..rows).map(|r| (r % 2) as u32).collect();
+            let pos: Vec<u32> = (0..rows).map(|r| (step * 12 + r / 2) as u32).collect();
+            let mut ids = vec![u32::MAX; rows * 96];
+            for r in 0..rows {
+                let cur = pos[r] as usize;
+                let count = (cur + 1).min(96);
+                for p in 0..count {
+                    ids[r * 96 + p] = (cur + 1 - count + p) as u32;
+                }
+            }
+            let inputs = [
+                draw_quant(vec![rows, 16, 256], &mut rng, F32_FORM),
+                draw_quant(vec![rows, 2, 256], &mut rng, kv_form),
+                draw_quant(vec![rows, 2, 256], &mut rng, kv_form),
+                Tensor::u32(vec![rows], slots),
+                Tensor::u32(vec![rows], pos),
+                Tensor::u32(vec![rows, 96], ids),
+            ];
+            let tag = format!("rocm listed kv={} step={step}", kv_form.name());
+            check_step(&g, &mut store, &mut *runner, &inputs, tol, &tag);
         }
     }
 }
