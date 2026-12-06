@@ -40,6 +40,16 @@ pub struct DirectStage {
     pub slots: usize,
     pub max_bytes: usize,
 }
+
+/// Parameters for one split-phase all-reduce (`send` then `wait`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SplitSum {
+    pub from: u64,
+    pub to: u64,
+    pub len: usize,
+    pub wire: tessera_mem::DType,
+    pub bf16: bool,
+}
 pub use run::{Base, Outcome, Reload, Run};
 pub use slice::{SliceOut, SlicedPlan};
 pub use tap_stage::{

@@ -1,8 +1,8 @@
 use super::{
     KERNEL, MULTI_LANE_BYTES, PIPE_GATHER_BYTES, SELF_COPY, SINGLE_CTA_BYTES, SINGLE_LANE_BYTES,
-    TWO_SHOT_BYTES, Tune, WIRE, default_single_lane, default_two_shot, forward_overlap, pipe_align,
-    prefers_two_shot, resolve_knobs, send_fit, sum_chunk, use_pipe_gather, use_single_cta,
-    use_single_lane, wire_elems,
+    SPLIT, SPLIT_KERNEL, TWO_SHOT_BYTES, Tune, WIRE, default_single_lane, default_two_shot,
+    forward_overlap, pipe_align, prefers_two_shot, resolve_knobs, send_fit, sum_chunk,
+    use_pipe_gather, use_single_cta, use_single_lane, wire_elems,
 };
 use tessera_engine_comm::{ArxLink, Fabric, Port, single_lane_for};
 use tessera_lower::{Knobs, knob_faults};
@@ -11,18 +11,23 @@ use tessera_mem::DType;
 #[test]
 fn arx_kernel_flattens() {
     let options = tessera_device::Options::plain(tessera_device::Backend::Cuda);
-    let text = tessera_device::flatten(
-        "arx.cu",
-        KERNEL,
-        &|name| match name {
-            "self_copy.cuh" => Some(SELF_COPY.to_string()),
-            "arx_wire.cuh" => Some(WIRE.to_string()),
-            _ => None,
-        },
-        &options,
-    )
-    .unwrap()
-    .text;
+    let inc = |name: &str| match name {
+        "self_copy.cuh" => Some(SELF_COPY.to_string()),
+        "arx_wire.cuh" => Some(WIRE.to_string()),
+        "split.cuh" => Some(SPLIT.to_string()),
+        _ => None,
+    };
+    let text = tessera_device::flatten("arx.cu", KERNEL, &inc, &options)
+        .unwrap()
+        .text;
+    let split_text = tessera_device::flatten("arx_split.cu", SPLIT_KERNEL, &inc, &options)
+        .unwrap()
+        .text;
+    assert!(
+        split_text.contains("tessera_arx_one_send_bf16io_bf16")
+            && split_text.contains("tessera_arx_one_wait_bf16io_bf16")
+            && split_text.contains("tessera_arx_one_wait_norm_bf16io_bf16")
+    );
     assert!(
         text.contains("copy_self_one")
             && text.contains("copy_self_rows")

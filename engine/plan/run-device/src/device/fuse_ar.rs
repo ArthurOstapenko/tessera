@@ -1,6 +1,7 @@
 //! Peephole fusion of adjacent `AllReduce` and residual-add RMS norm steps.
 
 use super::Runner;
+use super::split_ar::SplitPlan;
 use crate::lanes::LaneSync;
 use std::collections::HashMap;
 use tessera_gpukit::device::Device;
@@ -10,7 +11,7 @@ use tessera_lower::{Arg, Extent, Plan, Slot, Step};
 use tessera_run::rank::{Sum, wire};
 use tessera_run::{AddNorm, Error};
 
-fn slot_overlaps(a: Slot, b: Slot) -> bool {
+pub(super) fn slot_overlaps(a: Slot, b: Slot) -> bool {
     a.buffer == b.buffer && a.start() < b.start() + b.bytes() && b.start() < a.start() + a.bytes()
 }
 
@@ -103,6 +104,7 @@ pub(super) fn plan_direct<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
     runner: &Runner<D>,
     order: &[(usize, Option<usize>, &Step)],
     sync: &LaneSync,
+    split: &SplitPlan,
     grid: Option<&dyn Sum>,
 ) -> Result<DirectPlan, Error> {
     let Some(grid) = grid else {
@@ -123,7 +125,8 @@ pub(super) fn plan_direct<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
         if ar.kernel.name() != AllReduce::NAME
             || ar.reads.len() != 1
             || prev.lane != 0
-            || ar.lane != 0
+            || split.lane_of(at + 1, ar) != 0
+            || split.wait_for(at + 1).is_some()
             || sync.has_wait(at + 1)
             || runner.resident[prev_i]
             || runner.step_marked[prev_i]
@@ -273,23 +276,33 @@ pub(super) fn match_add_norm<D: Device + Launch<Kernel = <D as Device>::Kernel>>
     order: &[(usize, Option<usize>, &Step)],
     at: usize,
 ) -> Result<Option<(usize, AddNorm)>, Error> {
-    let (_, Some(_), step) = order[at] else {
+    match_add_norm_pair(runner, order, at, at + 1, false)
+}
+
+/// Matches an `AllReduce` at `ar_at` with an add-RMS-norm at `norm_at`.
+pub(super) fn match_add_norm_pair<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
+    runner: &Runner<D>,
+    order: &[(usize, Option<usize>, &Step)],
+    ar_at: usize,
+    norm_at: usize,
+    split_lane0: bool,
+) -> Result<Option<(usize, AddNorm)>, Error> {
+    let (_, Some(_), step) = order[ar_at] else {
         return Ok(None);
     };
     if step.kernel.name() != AllReduce::NAME || step.reads.len() != 1 {
         return Ok(None);
     }
-    let Some(&(next_rel, Some(next_i), next)) = order.get(at + 1) else {
+    let Some(&(next_rel, Some(next_i), next)) = order.get(norm_at) else {
         return Ok(None);
     };
-    if next.lane != step.lane
+    if (!split_lane0 && next.lane != step.lane)
+        || (split_lane0 && next.lane != 0)
         || runner.resident[next_i]
         || runner.step_marked[next_i]
         || next.kernel.crosses()
         || next.kernel.staged().is_some()
-        || runner
-            .override_launch(next_i)
-            .is_some_and(|o| !o.is_empty())
+        || runner.has_override(next_i)
     {
         return Ok(None);
     }
@@ -335,7 +348,7 @@ pub(super) fn check_add_norm(
         } else {
             return None;
         };
-        if r.form.name() != io_name {
+        if r.form.name() != io_name || slot_overlaps(next.reads[2], ar_out) {
             return None;
         }
         (Some(r), next.reads[2])

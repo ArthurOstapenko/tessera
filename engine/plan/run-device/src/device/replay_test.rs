@@ -544,3 +544,270 @@ fn host_kv_reused() {
     drop(r3);
     assert_eq!(ctx.0.unpin_calls.load(Ordering::SeqCst), 2);
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NormLaunch(u32, u32, u32);
+
+impl Kernel for NormLaunch {
+    fn name(&self) -> &'static str {
+        "block_norm"
+    }
+    fn source(&self) -> Source {
+        Source::Fixed {
+            entry: "block_norm",
+            text: ByBackend::only(Backend::Cuda, "mock"),
+        }
+    }
+    fn launches(&self, step: &Step) -> Vec<Launch> {
+        let mut args: Vec<Arg> = step
+            .reads
+            .iter()
+            .chain(std::iter::once(&step.write))
+            .map(|&s| Arg::at(s, 0))
+            .collect();
+        args.push(Arg::value(&self.0));
+        args.push(Arg::value(&self.1));
+        args.push(Arg::value(&self.2));
+        vec![Launch {
+            args,
+            shape: Shape::Line(1),
+        }]
+    }
+}
+
+struct SplitMockSum {
+    ctx: LaneMock,
+    allow_split: bool,
+    allow_norm: bool,
+    direct: Option<tessera_run::DirectStage>,
+    events: Vec<(&'static str, u8, u64)>,
+}
+
+impl tessera_run::Sum for SplitMockSum {
+    fn sum(&mut self, from: u64, _: u64, _: usize, _: tessera_mem::DType) -> Result<(), RunError> {
+        self.events.push(("sum", self.ctx.active_lane(), from));
+        Ok(())
+    }
+    fn sum_bf16(
+        &mut self,
+        from: u64,
+        _: u64,
+        _: usize,
+        _: tessera_mem::DType,
+    ) -> Result<bool, RunError> {
+        self.events.push(("sum_bf16", self.ctx.active_lane(), from));
+        Ok(true)
+    }
+    fn direct_stage(
+        &self,
+        bytes: usize,
+        wire: tessera_mem::DType,
+        bf16: bool,
+    ) -> Option<tessera_run::DirectStage> {
+        let d = self.direct?;
+        (bf16 && wire == tessera_mem::DType::Bf16 && bytes <= d.max_bytes).then_some(d)
+    }
+    fn supports_split_sum(&self, _: usize, _: tessera_mem::DType, _: bool) -> bool {
+        self.allow_split
+    }
+    fn sum_send(&mut self, op: tessera_run::SplitSum) -> Result<bool, RunError> {
+        self.events
+            .push(("sum_send", self.ctx.active_lane(), op.from));
+        Ok(true)
+    }
+    fn sum_wait(&mut self, op: tessera_run::SplitSum) -> Result<bool, RunError> {
+        self.events
+            .push(("sum_wait", self.ctx.active_lane(), op.from));
+        Ok(true)
+    }
+    fn sum_wait_add_norm(&mut self, a: tessera_run::AddNorm) -> Result<bool, RunError> {
+        if !self.allow_norm {
+            return Ok(false);
+        }
+        self.events
+            .push(("sum_wait_norm", self.ctx.active_lane(), a.from));
+        Ok(true)
+    }
+}
+
+#[test]
+fn split_phase_overlap() {
+    use tessera_lower::form::BF16_FORM;
+    use tessera_lower::kernels::AllReduce;
+    use tessera_mem::DType;
+    use tessera_steps::hazard::COMM_LANE;
+
+    let _guard = MOCK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let bf = |buf, len| Slot {
+        form: BF16_FORM,
+        ..Slot::floats(buf, len)
+    };
+    let n = 4 * 3584;
+    let [
+        h,
+        routed,
+        ar_out,
+        w,
+        sh_mid,
+        sh_out,
+        norm_out,
+        final_in,
+        final_out,
+    ] = [0, 1, 2, 3, 4, 5, 6, 7, 8].map(|b| bf(b, if b == 3 { 3584 } else { n }));
+    let ar_k = || {
+        KernelRef::new(AllReduce {
+            len: n,
+            wire: DType::Bf16,
+            bf16: true,
+        })
+    };
+    let step_k = |lane, k, reads, write| Step {
+        kernel: k,
+        rule: "test",
+        site: None,
+        reads,
+        write,
+        also: Vec::new(),
+        covers: Vec::new(),
+        zone: 0,
+        lane,
+        table: None,
+        index_table: None,
+    };
+    // MoE diamond: routed, AR, shared, norm, up+add, final AR.
+    let plan = Plan {
+        id: Plan::fresh(),
+        buffers: vec![n * 2; 9],
+        zones: vec![0; 9],
+        steps: vec![
+            step_k(0, KernelRef::new(OneLaunch("routed")), vec![h], routed),
+            step_k(COMM_LANE, ar_k(), vec![routed], ar_out),
+            step_k(0, KernelRef::new(OneLaunch("sh_gate")), vec![h], sh_mid),
+            step_k(
+                0,
+                KernelRef::new(OneLaunch("sh_down")),
+                vec![sh_mid],
+                sh_out,
+            ),
+            step_k(
+                0,
+                KernelRef::new(NormLaunch(4, 3584, 1e-5f32.to_bits())),
+                vec![ar_out, w],
+                norm_out,
+            ),
+            step_k(
+                0,
+                KernelRef::new(OneLaunch("up_add")),
+                vec![norm_out, sh_out],
+                final_in,
+            ),
+            step_k(0, ar_k(), vec![final_in], final_out),
+        ],
+        ..Plan::default()
+    };
+    let r = Runner::<LaneMock>::new(plan.clone(), &Settings::default()).unwrap();
+    let ds = tessera_run::DirectStage {
+        base: 0x9000_0000,
+        stride: 256 << 10,
+        slots: 3,
+        max_bytes: 256 << 10,
+    };
+    // Split + fused routed_norm + direct_stage: zero lane-1 launches, norm skipped.
+    let mut sum = SplitMockSum {
+        ctx: r.ctx.clone(),
+        allow_split: true,
+        allow_norm: true,
+        direct: Some(ds),
+        events: Vec::new(),
+    };
+    r.ctx.reset(0, false);
+    r.launch_all(0..7, Some(&mut sum), false)
+        .map_err(tessera_run::rank::Capture::into_error)
+        .unwrap();
+    assert_eq!(
+        sum.events,
+        vec![
+            ("sum_send", 0, ds.base),
+            ("sum_wait_norm", 0, ds.base),
+            ("sum_bf16", 0, ds.base + 2 * ds.stride),
+        ]
+    );
+    let log = r.ctx.0.log.lock().unwrap().clone();
+    assert!(log.iter().all(|&(_, l)| l == 0));
+    assert_eq!(log.iter().filter(|&&(t, _)| t == "launch").count(), 4);
+
+    // Without norm fusion: sum_wait runs before standalone block_norm.
+    let r2 = Runner::<LaneMock>::new(plan.clone(), &Settings::default()).unwrap();
+    let mut sum2 = SplitMockSum {
+        ctx: r2.ctx.clone(),
+        allow_split: true,
+        allow_norm: false,
+        direct: None,
+        events: Vec::new(),
+    };
+    r2.ctx.reset(0, false);
+    r2.launch_all(0..7, Some(&mut sum2), false)
+        .map_err(tessera_run::rank::Capture::into_error)
+        .unwrap();
+    let kinds: Vec<_> = sum2.events.iter().map(|&(k, l, _)| (k, l)).collect();
+    assert_eq!(
+        kinds,
+        vec![("sum_send", 0), ("sum_wait", 0), ("sum_bf16", 0)]
+    );
+    let log2 = r2.ctx.0.log.lock().unwrap().clone();
+    assert!(log2.iter().all(|&(_, l)| l == 0));
+    assert_eq!(log2.iter().filter(|&&(t, _)| t == "launch").count(), 5);
+
+    // Split disabled: falls back to monolithic COMM_LANE AR.
+    let r3 = Runner::<LaneMock>::new(plan, &Settings::default()).unwrap();
+    let mut sum3 = SplitMockSum {
+        ctx: r3.ctx.clone(),
+        allow_split: false,
+        allow_norm: true,
+        direct: None,
+        events: Vec::new(),
+    };
+    r3.ctx.reset(0, false);
+    r3.launch_all(0..7, Some(&mut sum3), false)
+        .map_err(tessera_run::rank::Capture::into_error)
+        .unwrap();
+    let kinds3: Vec<_> = sum3.events.iter().map(|&(k, l, _)| (k, l)).collect();
+    assert_eq!(kinds3, vec![("sum_bf16", COMM_LANE), ("sum_bf16", 0)]);
+
+    // Cross-lane AR after a split window waits on join.
+    let s = |b| bf(b, n);
+    let ordered = [
+        step_k(0, KernelRef::new(OneLaunch("p")), vec![s(0)], s(1)),
+        step_k(COMM_LANE, ar_k(), vec![s(1)], s(2)),
+        step_k(0, KernelRef::new(OneLaunch("sh")), vec![s(0)], s(3)),
+        step_k(0, KernelRef::new(OneLaunch("j")), vec![s(2), s(3)], s(4)),
+        step_k(COMM_LANE, ar_k(), vec![s(4)], s(5)),
+    ];
+    let refs: Vec<&Step> = ordered.iter().collect();
+    let lanes = [0, 0, 0, 0, COMM_LANE];
+    let wait_of = [None, None, None, Some(1), None];
+    let sync = crate::lanes::LaneSync::plan_with(&refs, &lanes, &wait_of, false);
+    assert!(sync.records[1].is_none());
+    let join_ev = sync.records[3].expect("join records wait event");
+    assert!(sync.waits[4].contains(&join_ev));
+
+    // AddNorm whose weight aliases ar_out must not fuse.
+    let bad_norm = step_k(
+        0,
+        KernelRef::new(OneLaunch("block_add_norm")),
+        vec![s(2), s(3), s(2)],
+        s(4),
+    );
+    let bad_plan = Plan {
+        buffers: vec![n * 2; 6],
+        steps: vec![ordered[1].clone(), bad_norm.clone()],
+        ..Plan::default()
+    };
+    let vals = [1u32, n as u32, 1e-6f32.to_bits()];
+    assert!(
+        super::fuse_ar::check_add_norm(&bad_plan, &ordered[1], 1, &bad_norm, &vals, |sl| sl.buffer
+            as u64
+            * 4096)
+        .is_none()
+    );
+}

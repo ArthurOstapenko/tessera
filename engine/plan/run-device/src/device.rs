@@ -42,6 +42,7 @@ mod replan;
 #[cfg(test)]
 mod replay_test;
 mod sample;
+mod split_ar;
 mod tally;
 mod timing;
 
@@ -596,8 +597,16 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         }
         let ordered: Vec<&Step> = order.iter().map(|(.., s)| *s).collect();
         let turns = self.pager.as_ref().is_some_and(Pager::turns);
+        let grid_ref = sums.as_deref().map(|g| g as &dyn Sum);
+        let split = split_ar::plan_split(self, &order, turns, grid_ref);
+        let eff_lanes: Vec<u8> = ordered
+            .iter()
+            .enumerate()
+            .map(|(k, s)| split.lane_of(k, s))
+            .collect();
+        let wait_of: Vec<Option<usize>> = (0..ordered.len()).map(|k| split.wait_for(k)).collect();
         let sync = match self.ctx.has_lanes() {
-            true => LaneSync::plan(ordered.iter().copied(), turns),
+            true => LaneSync::plan_with(&ordered, &eff_lanes, &wait_of, turns),
             false => LaneSync::default(),
         };
         let mut waves = Waves::new(&self.base.plan, self.ctx.has_barriers() && !sync.active);
@@ -610,56 +619,49 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         if waves.active() {
             self.ctx.set_concurrent(true);
         }
-        let direct = fuse_ar::plan_direct(self, &order, &sync, sums.as_deref().map(|g| g as _))?;
+        let direct = fuse_ar::plan_direct(self, &order, &sync, &split, grid_ref)?;
         let bar = |ok: bool| if ok { self.ctx.barrier() } else { Ok(()) };
         let run = (|| -> Result<(), Capture> {
             let mut at = 0usize;
             while at < order.len() {
                 let (rel, i, step) = order[at];
-                sync.before(self.ctx, at, step.lane)?;
+                let lane = eff_lanes[at];
+                sync.before(self.ctx, at, lane)?;
                 let Some(i) = i else {
                     bar(waves.before(&ordered, at, true))?;
                     self.stage(step, stamps.map(|st| (st, rel)))?;
                     bar(waves.reset(at + 1))?;
-                    sync.after(self.ctx, at, step.lane)?;
+                    sync.after(self.ctx, at, lane)?;
                     at += 1;
                     continue;
                 };
-                if let Some(st) = stamps.filter(|_| sync.active) {
-                    st.emit(self.ctx, rel, marks::LANE_BEGIN)?;
-                }
-                let sp =
-                    step.kernel.crosses() || step.kernel.staged().is_some() || self.resident[i];
-                bar(waves.before(&ordered, at, sp))?;
-                let mut fused_next: Option<usize> = None;
-                if step.kernel.crosses()
-                    && let Some(grid) = sums.as_deref_mut()
-                {
-                    grid.set_pdl(self.launching.pdl && self.overlaps);
-                    fused_next = fuse_ar::run_cross(self, &order, &sync, &direct, at, grid)?;
-                } else {
-                    let subst = direct.write_subst(at);
-                    for (k, launch) in self.base.launches(i)?.iter().enumerate() {
-                        bar(k > 0 && waves.reset(at))?;
-                        self.launch_with(i, launch, subst)?;
-                    }
-                }
+                let (sp, fused_next, wait_fused) = split_ar::run_step(
+                    self,
+                    &order,
+                    &ordered,
+                    &sync,
+                    &split,
+                    &direct,
+                    &mut waves,
+                    stamps,
+                    at,
+                    i,
+                    sums.as_deref_mut(),
+                )?;
                 let advance = if fused_next.is_some() { 2 } else { 1 };
                 bar(sp && waves.reset(at + advance))?;
-                if let Some(st) = stamps {
-                    let mode = match (sync.active, rel + 1 == len) {
-                        (true, _) => marks::LANE_END,
-                        (false, true) => marks::LAST_STEP,
-                        (false, false) => marks::STEP,
-                    };
-                    st.emit(self.ctx, rel, mode)?;
-                    if !sync.active && fused_next.is_some_and(|n| n + 1 == len) {
-                        st.emit(self.ctx, len, marks::END)?;
-                    }
-                }
-                sync.after(self.ctx, at, step.lane)?;
+                split_ar::stamp_end(
+                    self.ctx,
+                    stamps,
+                    sync.active,
+                    wait_fused,
+                    fused_next,
+                    rel,
+                    len,
+                )?;
+                sync.after(self.ctx, at, lane)?;
                 if fused_next.is_some() {
-                    sync.after(self.ctx, at + 1, step.lane)?;
+                    sync.after(self.ctx, at + 1, lane)?;
                 }
                 at += advance;
             }

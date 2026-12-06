@@ -1,16 +1,15 @@
 //! One process's rank of a plan, over a transport.
 
-use crate::{Backed, Base, DirectStage, Error, HostPool, Run, SavedKv, TapStageOp, TapStageOut};
+mod run_impl;
+
+use crate::{DirectStage, Error, Run, SplitSum};
 use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
-use tessera_codegen::Precision;
 use tessera_engine_comm::{Transport, gathered, gathered_rows, summed, summed_slice};
 use tessera_engine_settings::Settings;
-use tessera_gpukit::Platform;
-use tessera_kv::Move;
 use tessera_lower::kernels::{AllGather, AllReduce, GatherRows, ReduceScatter};
 use tessera_lower::{Launching, Plan, Step};
 use tessera_mem::{DType, Tensor};
@@ -65,6 +64,22 @@ pub trait Sum {
     }
     /// Queues a fused all-reduce, residual add, and RMS norm.
     fn sum_add_norm(&mut self, _args: AddNorm) -> Result<bool, Error> {
+        Ok(false)
+    }
+    /// Whether split-phase send and wait handles this sum.
+    fn supports_split_sum(&self, _len: usize, _wire: DType, _bf16: bool) -> bool {
+        false
+    }
+    /// Queues one split send before one same-lane wait.
+    fn sum_send(&mut self, _op: SplitSum) -> Result<bool, Error> {
+        Ok(false)
+    }
+    /// Finishes the outstanding same-lane `sum_send` and advances sequence state.
+    fn sum_wait(&mut self, _op: SplitSum) -> Result<bool, Error> {
+        Ok(false)
+    }
+    /// Finishes the outstanding same-lane `sum_send` fused with norm.
+    fn sum_wait_add_norm(&mut self, _args: AddNorm) -> Result<bool, Error> {
         Ok(false)
     }
     /// Direct-stage RDMA send slots when supported for `(bytes, wire, bf16)`.
@@ -743,214 +758,6 @@ impl<T: Transport> Rank<T> {
     }
 }
 
-macro_rules! fwd_run {
-    (mut $f:ident($($a:ident: $t:ty),*) -> $r:ty) => {
-        fn $f(&mut self, $($a: $t),*) -> $r { self.runner.run_mut().$f($($a),*) }
-    };
-    (ref $f:ident($($a:ident: $t:ty),*) -> $r:ty) => {
-        fn $f(&self, $($a: $t),*) -> $r { self.runner.run().$f($($a),*) }
-    };
-}
-
-impl<T: Transport> Run for Rank<T> {
-    fn base(&self) -> &Base {
-        self.runner.run().base()
-    }
-
-    fn base_mut(&mut self) -> &mut Base {
-        self.runner.run_mut().base_mut()
-    }
-
-    fn replan(&mut self, plan: &Plan) -> Result<(), Error> {
-        let res = carried(plan, self.grid.as_deref()).and_then(|()| match &mut self.runner {
-            Inner::Device(dev) => dev.replan_with(plan, self.grid.as_deref_mut()),
-            Inner::Plain(r) => r.replan(plan),
-        });
-        self.agree_replan(res)
-    }
-
-    fn replan_shared(&mut self, plan: Arc<Plan>) -> Result<(), Error> {
-        let res = carried(&plan, self.grid.as_deref()).and_then(|()| match &mut self.runner {
-            Inner::Device(dev) => dev.replan_shared_with(plan, self.grid.as_deref_mut()),
-            Inner::Plain(r) => r.replan_shared(plan),
-        });
-        self.agree_replan(res)
-    }
-
-    fn gather(&mut self, plan: &Plan, jobs: &mut Vec<crate::kernels::Pending>) {
-        self.runner.run_mut().gather(plan, jobs)
-    }
-
-    fn build(&mut self, jobs: Vec<crate::kernels::Pending>) -> Result<(), Error> {
-        self.grid.as_mut().map_or(Ok(()), |g| g.pause())?;
-        self.runner.run_mut().build(jobs)
-    }
-
-    fn stage_weights(&mut self, plan: &Plan) -> Result<(), Error> {
-        self.grid.as_mut().map_or(Ok(()), |g| g.pause())?;
-        self.runner.run_mut().stage_weights(plan)
-    }
-
-    fn drop_extra_weights(&mut self, base: &Plan) -> Result<(), Error> {
-        self.grid.as_mut().map_or(Ok(()), |g| g.pause())?;
-        self.runner.run_mut().drop_extra_weights(base)
-    }
-
-    fwd_run!(mut upload_weight(w: u32, s: tessera_lower::Slot, b: &[u8]) -> Result<(), Error>);
-    fwd_run!(mut download_kept_pages(p: &[u32], g: usize, dst: &mut [u8]) -> Result<bool, Error>);
-    fwd_run!(mut upload_kept_pages(p: &[u32], g: usize, src: &[u8]) -> Result<bool, Error>);
-
-    fn open_host_kv(&mut self, pages: usize, page: usize, by: Backed) -> Result<HostPool, Error> {
-        if let Some(grid) = &mut self.grid {
-            let _ = grid.pause();
-        }
-        self.runner.run_mut().open_host_kv(pages, page, by)
-    }
-
-    fn take_host_kv(&mut self) -> Option<SavedKv> {
-        if let Some(grid) = &mut self.grid {
-            let _ = grid.pause();
-        }
-        self.runner.run_mut().take_host_kv()
-    }
-
-    fwd_run!(mut stash_host_kv(pool: Option<SavedKv>) -> ());
-    fwd_run!(mut move_kv_pages(kind: Move, pairs: &[(u32, u32)]) -> Result<bool, Error>);
-    fwd_run!(mut copy_state(slot: u32, snap: u32, save: bool) -> Result<bool, Error>);
-    fwd_run!(mut restore_state(dst_slot: u32, src_slot: u32, snap: u32) -> Result<bool, Error>);
-    fwd_run!(mut clear_state_snaps(slot: u32, keep: &[u32]) -> ());
-
-    /// Runs these steps. Sums wait for every rank.
-    fn submit(&mut self, steps: Range<usize>) -> Result<(), Error> {
-        self.run_steps(steps, true)
-    }
-
-    /// Queues steps without trailing sync when using a device grid.
-    fn queue(&mut self, steps: Range<usize>) -> Result<(), Error> {
-        self.run_steps(steps, false)
-    }
-
-    fn check_ready(&self) -> Result<(), Error> {
-        self.runner.run().check_ready()
-    }
-
-    fn address(&self, slot: tessera_lower::Slot) -> Option<u64> {
-        self.runner.run().address(slot)
-    }
-
-    fn copy_from(
-        &mut self,
-        dst: tessera_lower::Slot,
-        dst_byte_off: usize,
-        src_addr: u64,
-        bytes: usize,
-    ) -> Result<(), Error> {
-        self.runner
-            .run_mut()
-            .copy_from(dst, dst_byte_off, src_addr, bytes)
-    }
-
-    fn tap_stage(&mut self, op: TapStageOp<'_>) -> Result<TapStageOut, Error> {
-        match op {
-            TapStageOp::Alloc { slot, bytes } => {
-                let local = (|| {
-                    let hit = self.runner.run_mut().tap_stage(TapStageOp::Probe {
-                        slot,
-                        min_bytes: bytes,
-                    })?;
-                    if hit != TapStageOut::Done
-                        && let Some(grid) = &mut self.grid
-                    {
-                        grid.pause()?;
-                    }
-                    self.runner.run_mut().tap_stage(op)
-                })();
-                if self.transport.ranks() <= 1 {
-                    return local;
-                }
-                let tag = match &local {
-                    Ok(TapStageOut::Addr { .. }) => 1u8,
-                    Ok(_) | Err(Error::OverBudget { .. }) => 0,
-                    Err(_) => 2,
-                };
-                let votes = self.transport.exchange(&[tag])?;
-                if votes.iter().all(|v| v.first() == Some(&1)) {
-                    self.ever_staged = true;
-                    return local;
-                }
-                if tag == 1 {
-                    if let Some(grid) = &mut self.grid {
-                        let _ = grid.pause();
-                    }
-                    let _ = self.runner.run_mut().tap_stage(TapStageOp::Drop { slot });
-                }
-                if votes.iter().any(|v| v.first() == Some(&2)) {
-                    return match local {
-                        Err(e) if !matches!(e, Error::OverBudget { .. }) => Err(e),
-                        _ => Err(Error::RankOrder),
-                    };
-                }
-                return Ok(TapStageOut::Unsupported);
-            }
-            TapStageOp::Drop { slot } => {
-                let has = self
-                    .runner
-                    .run_mut()
-                    .tap_stage(TapStageOp::Probe { slot, min_bytes: 0 })?;
-                if has != TapStageOut::Done {
-                    return Ok(TapStageOut::Done);
-                }
-                if let Some(grid) = &mut self.grid {
-                    grid.pause()?;
-                }
-            }
-            _ => {}
-        }
-        self.runner.run_mut().tap_stage(op)
-    }
-
-    fn launching(&mut self, how: Launching) {
-        self.pdl = how.pdl;
-        if let Some(grid) = &mut self.grid {
-            let _ = grid.pause();
-            grid.set_pdl(how.pdl);
-        }
-        self.runner.run_mut().launching(how)
-    }
-
-    fwd_run!(mut knobs(knobs: &tessera_lower::Knobs, chip: &str) -> ());
-    fwd_run!(mut persist(grid: Box<dyn crate::Grid>) -> Result<(), Error>);
-    fwd_run!(mut profiling(on: bool) -> ());
-    fwd_run!(mut take_profile() -> Option<crate::Profile>);
-    fn repeat(&mut self, step: usize, times: usize) -> Result<f64, Error> {
-        if self.runner.run().plan().steps[step].kernel.crosses() {
-            let start = Instant::now();
-            for _ in 0..times {
-                self.submit(step..step + 1)?;
-            }
-            return Ok(start.elapsed().as_secs_f64() / times.max(1) as f64);
-        }
-        self.runner.run_mut().repeat(step, times)
-    }
-    fn clocked(&mut self, steps: Range<usize>) -> Result<Option<f64>, Error> {
-        let has_cross = steps
-            .clone()
-            .any(|i| self.runner.run().plan().steps[i].kernel.crosses());
-        if !has_cross {
-            return self.runner.run_mut().clocked(steps);
-        }
-        self.submit(steps).map(|_| None)
-    }
-    fwd_run!(mut refresh() -> Result<Vec<crate::Reload>, Error>);
-    fwd_run!(ref dump() -> Result<Vec<std::path::PathBuf>, Error>);
-    fwd_run!(mut marks(step: usize) -> Result<Option<crate::Marks>, Error>);
-    fwd_run!(ref step_attrs(step: usize) -> Option<tessera_gpukit::device::KernelAttrs>);
-    fwd_run!(ref device() -> String);
-    fwd_run!(ref compiled() -> (usize, usize));
-    fwd_run!(ref platform() -> Platform);
-    fwd_run!(ref precision() -> Precision);
-}
-
 macro_rules! fwd_sum {
     (pdl $f:ident($($a:ident: $t:ty),*) -> $r:ty) => {
         fn $f(&mut self, $($a: $t),*) -> $r { let mut g = self.0.borrow_mut(); g.set_pdl(self.1); g.$f($($a),*) }
@@ -982,6 +789,10 @@ impl Sum for SharedSum {
     fwd_sum!(pdl sum(from: u64, to: u64, len: usize, wire: DType) -> Result<(), Error>);
     fwd_sum!(pdl sum_bf16(from: u64, to: u64, len: usize, wire: DType) -> Result<bool, Error>);
     fwd_sum!(pdl sum_add_norm(args: AddNorm) -> Result<bool, Error>);
+    fwd_sum!(ref supports_split_sum(len: usize, wire: DType, bf16: bool) -> bool);
+    fwd_sum!(pdl sum_send(op: SplitSum) -> Result<bool, Error>);
+    fwd_sum!(pdl sum_wait(op: SplitSum) -> Result<bool, Error>);
+    fwd_sum!(pdl sum_wait_add_norm(args: AddNorm) -> Result<bool, Error>);
     fwd_sum!(ref direct_stage(b: usize, w: DType, bf16: bool) -> Option<DirectStage>);
     fwd_sum!(ref wire() -> DType);
     fwd_sum!(ref carries(wire: DType) -> bool);

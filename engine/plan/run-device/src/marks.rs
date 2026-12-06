@@ -148,6 +148,9 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Stamps<D> {
         };
         for (slot, i, step) in stamped {
             let now = u64::from_ne_bytes(words[slot]);
+            if now == self.last[slot] {
+                continue;
+            }
             let secs = now.wrapping_sub(self.last[slot]) as f64 / ticks;
             self.last[slot] = now;
             let attr = i.and_then(|i| attrs.get(i).copied().flatten());

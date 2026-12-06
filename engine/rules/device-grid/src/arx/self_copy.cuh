@@ -40,7 +40,7 @@ constexpr u64 DIRECT_OFF = 2ull * SEND_BYTES;
 constexpr u64 DIRECT_SLOTS = 3ull;
 constexpr u64 DIRECT_SLOT_BYTES = 256ull << 10;
 
-// State slots: 0..4=core, 4..9=Timing, 9=direct_seq, 10=fault.
+// State slots: 0..4=core, 4..9=Timing, 9=direct_seq, 10=fault, 11..13=split.
 constexpr u32 ST_SEQ = 0;
 constexpr u32 ST_GO = 1;
 constexpr u32 ST_PUB = 2;
@@ -48,6 +48,8 @@ constexpr u32 ST_WORK = 3;
 constexpr u32 ST_TIMING = 4;
 constexpr u32 ST_DIRECT_SEQ = 9;
 constexpr u32 ST_FAULT = 10;
+constexpr u32 ST_SPLIT_PREV = 11;
+constexpr u32 ST_SPLIT_OK = 12;
 
 // Block counters: RS stage (0..16), AG publish (16..32), one-shot, finish.
 constexpr u32 BLK_ONE = 32;
@@ -81,6 +83,17 @@ struct ctl {
 
 TESSERA_FN u64 flag_of(u64 seq, u32 piece) {
     return seq * FLAG_STRIDE + u64(piece) + 1ull;
+}
+
+template <Wire W>
+TESSERA_FN u64 wire_bytes_dev(u32 n) {
+    if constexpr (W == Wire::Fp8) {
+        return u64(n >> 10) * 1152ull + u64(n & 1023u) * 4ull;
+    } else if constexpr (W == Wire::Bf16) {
+        return u64(n) * 2ull;
+    } else {
+        return u64(n) * 4ull;
+    }
 }
 
 // True for aligned direct-stage slots matching wire form.

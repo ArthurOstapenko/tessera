@@ -1,0 +1,217 @@
+//! Split-phase async one-shot ARX send and wait-reduce launchers.
+
+use super::{
+    Arx, LANES_SINGLE_BIT, THREADS, pipe_step, prefers_two_shot, slot, sum_chunk, use_single_cta,
+    use_single_lane, wire_bytes, wire_elems,
+};
+use tessera_device::resident::Error;
+use tessera_engine_comm::ArxLink;
+use tessera_gpukit::device::Device;
+use tessera_gpukit::launch::{KernelArgs, Launch};
+use tessera_mem::DType;
+use tessera_run::{AddNorm, SplitSum};
+
+/// Compiled split-phase one-shot ARX send and wait-reduce kernels.
+pub(super) struct SplitKernels<D: Device> {
+    pub one_send: [D::Kernel; 3],
+    pub one_send_bf16: [D::Kernel; 3],
+    pub one_wait: [D::Kernel; 3],
+    pub one_wait_bf16: [D::Kernel; 3],
+    pub one_wait_norm: [D::Kernel; 3],
+    pub one_wait_norm_bf16: [D::Kernel; 3],
+}
+
+impl<D: Device> SplitKernels<D> {
+    pub(super) fn compile(ctx: &D, text: &str) -> Result<Self, Error> {
+        let wired = |base: &str| -> Result<[D::Kernel; 3], Error> {
+            let k = |w: &str| ctx.compile(text, &format!("tessera_arx_{base}_{w}"));
+            Ok([k("bf16")?, k("f32")?, k("fp8")?])
+        };
+        Ok(Self {
+            one_send: wired("one_send")?,
+            one_send_bf16: wired("one_send_bf16io")?,
+            one_wait: wired("one_wait")?,
+            one_wait_bf16: wired("one_wait_bf16io")?,
+            one_wait_norm: wired("one_wait_norm")?,
+            one_wait_norm_bf16: wired("one_wait_norm_bf16io")?,
+        })
+    }
+}
+
+/// True when `len` on `wire` fits one-shot split sum.
+pub(crate) fn can_split_sum(
+    split_phase: bool,
+    broken: bool,
+    mesh: bool,
+    ranks: usize,
+    two_shot_bytes: usize,
+    len: usize,
+    wire: DType,
+) -> bool {
+    if !split_phase || broken || len == 0 || !matches!(wire, DType::F32 | DType::Bf16 | DType::Fp8)
+    {
+        return false;
+    }
+    let two_shot = mesh || ranks == 4;
+    let (first, use_two) = sum_chunk(len, wire, ranks, two_shot, two_shot_bytes);
+    !use_two && first == len && u32::try_from(len).is_ok()
+}
+
+impl<D> Arx<D>
+where
+    D: Device + Launch<Kernel = <D as Device>::Kernel>,
+{
+    fn is_direct_addr(&self, from: u64, bytes: usize, wire: DType, bf16: bool) -> bool {
+        let identity = (bf16 && wire == DType::Bf16) || (!bf16 && wire == DType::F32);
+        let db = self.mem.send + (2 * ArxLink::SEND_BYTES) as u64;
+        let span = (ArxLink::DIRECT_SLOTS * ArxLink::DIRECT_SLOT_BYTES) as u64;
+        let mask = (ArxLink::DIRECT_SLOT_BYTES - 1) as u64;
+        self.direct_stage
+            && identity
+            && from >= db
+            && from - db < span
+            && ((from - db) & mask) == 0
+            && bytes <= ArxLink::DIRECT_SLOT_BYTES
+    }
+
+    pub(super) fn supports_split(&self, len: usize, wire: DType) -> bool {
+        self.split.is_some()
+            && can_split_sum(
+                self.split_phase,
+                self.broken,
+                self.mem.mesh,
+                self.mem.ranks as usize,
+                self.two_shot_bytes,
+                len,
+                wire,
+            )
+    }
+
+    pub(super) fn launch_sum_send(&mut self, op: SplitSum) -> Result<bool, Error> {
+        if !self.supports_split(op.len, op.wire) {
+            return Ok(false);
+        }
+        let Some(sp) = self.split.as_ref() else {
+            return Ok(false);
+        };
+        let elem_bytes = if op.bf16 { 2 } else { 4 };
+        let total_bytes = op
+            .len
+            .checked_mul(elem_bytes)
+            .ok_or_else(|| Error::Plan("arx split sum byte size overflow".into()))?;
+        let n = u32::try_from(op.len).map_err(|_| Error::Plan("arx split sum too long".into()))?;
+        let wbytes = wire_bytes(op.wire, op.len);
+        let single =
+            !self.direct_stage && use_single_lane(self.mem.mesh, wbytes, self.single_lane_bytes);
+        let lanes = if single {
+            self.mem.lanes | LANES_SINGLE_BIT
+        } else {
+            self.mem.lanes
+        };
+        let direct = !single && self.is_direct_addr(op.from, total_bytes, op.wire, op.bf16);
+        let cap = self
+            .max_grid_cap
+            .min((self.ctx.platform().units as u32).max(1));
+        let grid = if direct || use_single_cta(wbytes, self.single_cta_bytes) {
+            1
+        } else {
+            self.grid(n.div_ceil(pipe_step(op.wire)), cap)
+        };
+        let mut args = KernelArgs::new();
+        args.u64(self.mem.send)
+            .u64(self.mem.ctl)
+            .device_ptr(self.state.device_ptr())
+            .device_ptr(self.blocks.device_ptr())
+            .u64(op.from)
+            .u32(n)
+            .u32(lanes);
+        let kernel = if op.bf16 {
+            &sp.one_send_bf16[slot(op.wire)]
+        } else {
+            &sp.one_send[slot(op.wire)]
+        };
+        self.ctx.programmatic(self.pdl);
+        self.ctx
+            .launch(kernel, (grid, 1, 1), (THREADS, 1, 1), 0, &mut args)?;
+        Ok(true)
+    }
+
+    pub(super) fn launch_add_norm_inner(
+        &mut self,
+        a: AddNorm,
+        wait_only: bool,
+    ) -> Result<bool, Error> {
+        let Some(len) = a.rows.checked_mul(a.width) else {
+            return Ok(false);
+        };
+        let wbytes = wire_bytes(a.wire, len);
+        let max_elems = match a.wire {
+            DType::Fp8 => wire_elems(a.wire, ArxLink::SLOT_BYTES - 4096),
+            _ => wire_elems(a.wire, ArxLink::SLOT_BYTES),
+        };
+        let can_two = self.mem.mesh || self.mem.ranks == 4;
+        let want_two =
+            can_two && prefers_two_shot(len, a.wire, self.mem.ranks as usize, self.two_shot_bytes);
+        let fits = !self.broken
+            && a.rows > 0
+            && a.width > 0
+            && a.width.is_multiple_of(16)
+            && u32::try_from(len).is_ok()
+            && !want_two
+            && len <= max_elems;
+        if !fits {
+            return Ok(false);
+        }
+        let kernel = match (wait_only, a.io_bf16) {
+            (false, true) => &self.one_norm_bf16[slot(a.wire)],
+            (false, false) => &self.one_norm[slot(a.wire)],
+            (true, true) => match self.split.as_ref() {
+                Some(sp) => &sp.one_wait_norm_bf16[slot(a.wire)],
+                None => return Ok(false),
+            },
+            (true, false) => match self.split.as_ref() {
+                Some(sp) => &sp.one_wait_norm[slot(a.wire)],
+                None => return Ok(false),
+            },
+        };
+        let single =
+            !self.direct_stage && use_single_lane(self.mem.mesh, wbytes, self.single_lane_bytes);
+        let lanes = if single {
+            self.mem.lanes | LANES_SINGLE_BIT
+        } else {
+            self.mem.lanes
+        };
+        let mut args = self.base_args();
+        args.u64(a.from)
+            .u64(a.resid)
+            .u64(a.weight)
+            .u64(a.out)
+            .u64(a.save.unwrap_or(0))
+            .u32(a.rows as u32)
+            .u32(a.width as u32)
+            .u32(a.eps.to_bits())
+            .u32(u32::from(a.w_bf16));
+        self.finish_args_with(&mut args, lanes);
+        let cap = (self.ctx.platform().units as u32).max(1);
+        let grid = self.grid(a.rows as u32, cap);
+        self.ctx.programmatic(self.pdl);
+        self.ctx
+            .launch(kernel, (grid, 1, 1), (THREADS, 1, 1), 0, &mut args)?;
+        Ok(true)
+    }
+
+    pub(super) fn launch_sum_wait(&mut self, op: SplitSum) -> Result<bool, Error> {
+        if !self.supports_split(op.len, op.wire) {
+            return Ok(false);
+        }
+        self.launch_sum_dispatch(op, false, true)?;
+        Ok(true)
+    }
+
+    pub(super) fn launch_wait_norm(&mut self, a: AddNorm) -> Result<bool, Error> {
+        if !self.split_phase || self.split.is_none() {
+            return Ok(false);
+        }
+        self.launch_add_norm_inner(a, true)
+    }
+}

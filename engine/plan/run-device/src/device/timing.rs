@@ -36,6 +36,17 @@ impl<D: Device> Runner<D> {
         files.launch(&self.entries[idx].0)
     }
 
+    pub(super) fn has_override(&self, step: usize) -> bool {
+        let Some(files) = self.overrides.as_ref() else {
+            return false;
+        };
+        let Some(&idx) = self.uses.get(step) else {
+            return false;
+        };
+        let entry = &self.entries[idx].0;
+        files.text(entry).is_some() || files.launch(entry).is_some_and(|o| !o.is_empty())
+    }
+
     /// Passes profiling state and resident overrides to the grid.
     pub(super) fn sync_grid(&mut self) {
         let Some(grid) = self.grid.get_mut().as_mut() else {

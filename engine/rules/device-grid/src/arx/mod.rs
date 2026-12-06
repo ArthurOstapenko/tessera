@@ -9,16 +9,27 @@ use tessera_gpukit::device::{Device, DeviceBuffer, cached_context};
 use tessera_gpukit::launch::{KernelArgs, Launch};
 use tessera_lower::Knobs;
 use tessera_mem::DType;
-use tessera_run::{AddNorm, DirectStage, GatherOp, SliceOp, Sum};
+use tessera_run::{AddNorm, DirectStage, GatherOp, SliceOp, SplitSum, Sum};
+
+mod split;
+use split::SplitKernels;
 
 const KERNEL: &str = include_str!("arx.cu");
+const SPLIT_KERNEL: &str = include_str!("arx_split.cu");
 const SELF_COPY: &str = include_str!("self_copy.cuh");
 const WIRE: &str = include_str!("arx_wire.cuh");
+const SPLIT: &str = include_str!("split.cuh");
 
 /// Returns the ARX kernel source and its included headers.
 #[cfg(feature = "cuda")]
-pub fn source() -> (&'static str, &'static str, &'static str) {
-    (KERNEL, SELF_COPY, WIRE)
+pub fn source() -> (&'static str, &'static str, &'static str, &'static str) {
+    (KERNEL, SELF_COPY, WIRE, SPLIT)
+}
+
+/// Returns the split-phase ARX CUDA source.
+#[cfg(feature = "cuda")]
+pub fn split_source() -> &'static str {
+    SPLIT_KERNEL
 }
 const THREADS: u32 = 256;
 /// Byte threshold switching from one-shot to two-shot RS/AG.
@@ -51,6 +62,7 @@ tessera_registry::knob_table! {
     single_cta_bytes = SINGLE_CTA_BYTES, knob 0..=128 << 20;
     pipe_gather_bytes = PIPE_GATHER_BYTES, knob 0..=128 << 20;
     direct_stage, knob 0..=1, dynamic;
+    split_phase = 1, knob 0..=1;
     min_blocks, knob 1..=16, unset;
 }
 
@@ -64,6 +76,7 @@ pub(crate) struct ArxKnobs {
     pub single_lane_bytes: usize,
     pub pipe_gather_bytes: usize,
     pub direct_stage: bool,
+    pub split_phase: bool,
 }
 
 /// Default two-shot threshold scaled by cross-rank bandwidth savings.
@@ -108,6 +121,7 @@ pub(crate) fn resolve_knobs(
         single_lane_bytes: group.single_lane_bytes(|| default_single_lane(ranks, lanes)),
         pipe_gather_bytes: group.pipe_gather_bytes(),
         direct_stage: group.direct_stage(|| 0) != 0,
+        split_phase: group.split_phase() != 0,
     }
 }
 
@@ -260,6 +274,7 @@ pub struct Arx<D: Device> {
     allgather_uneven: D::Kernel,
     allgather_uneven_bf16: D::Kernel,
     move_fwd: D::Kernel,
+    split: Option<SplitKernels<D>>,
     state: DeviceBuffer<D>,
     blocks: DeviceBuffer<D>,
     max_grid_cap: u32,
@@ -269,6 +284,7 @@ pub struct Arx<D: Device> {
     single_cta_bytes: usize,
     pipe_gather_bytes: usize,
     direct_stage: bool,
+    split_phase: bool,
     timeout_ticks: u64,
     has_pdl: bool,
     pdl: bool,
@@ -294,17 +310,13 @@ where
             remote_kv: false,
             marks: false,
         };
-        let mut text = flatten(
-            "arx.cu",
-            KERNEL,
-            &|name| match name {
-                "self_copy.cuh" => Some(SELF_COPY.to_string()),
-                "arx_wire.cuh" => Some(WIRE.to_string()),
-                _ => None,
-            },
-            &options,
-        )?
-        .text;
+        let includes = |name: &str| match name {
+            "self_copy.cuh" => Some(SELF_COPY.to_string()),
+            "arx_wire.cuh" => Some(WIRE.to_string()),
+            "split.cuh" => Some(SPLIT.to_string()),
+            _ => None,
+        };
+        let mut text = flatten("arx.cu", KERNEL, &includes, &options)?.text;
         let mem = link.mem();
         let ring_rs = !mem.mesh && mem.ranks == 4;
         let default_grid = (ctx.platform().units as u32).clamp(16, 48);
@@ -323,16 +335,11 @@ where
         if ring_rs {
             defs.push(("ARX_RING_RS", "1"));
         }
+        let mut prefix = String::new();
         if !defs.is_empty() {
-            let prefix = tessera_lower::define_prefix(defs).expect("valid cuda define");
-            text = format!("{prefix}{text}");
+            prefix = tessera_lower::define_prefix(defs).expect("valid cuda define");
+            text.insert_str(0, &prefix);
         }
-        let max_grid_cap = resolved.max_grid_cap;
-        let gather_max_grid = resolved.gather_max_grid;
-        let two_shot_bytes = resolved.two_shot_bytes;
-        let single_lane_bytes = resolved.single_lane_bytes;
-        let single_cta_bytes = resolved.single_cta_bytes;
-        let pipe_gather_bytes = resolved.pipe_gather_bytes;
         let direct_stage =
             resolved.direct_stage && (mem.ranks as usize).saturating_mul(mem.lanes as usize) <= 128;
         let wired = |base: &str| -> Result<[<D as Device>::Kernel; 3], Error> {
@@ -356,7 +363,16 @@ where
         let allgather_uneven = ctx.compile(&text, "tessera_arx_allgather_uneven")?;
         let allgather_uneven_bf16 = ctx.compile(&text, "tessera_arx_allgather_uneven_bf16io")?;
         let move_fwd = ctx.compile(&text, "tessera_arx_move_fwd")?;
-        let state = DeviceBuffer::alloc(ctx, 48 + crate::TIMING_BYTES)?;
+        let split = if resolved.split_phase {
+            let mut split_text = flatten("arx_split.cu", SPLIT_KERNEL, &includes, &options)?.text;
+            if !prefix.is_empty() {
+                split_text = format!("{prefix}{split_text}");
+            }
+            Some(SplitKernels::compile(ctx, &split_text)?)
+        } else {
+            None
+        };
+        let state = DeviceBuffer::alloc(ctx, 64 + crate::TIMING_BYTES)?;
         let blocks = DeviceBuffer::alloc(ctx, 256)?;
         state.zero()?;
         blocks.zero()?;
@@ -383,15 +399,17 @@ where
             allgather_uneven,
             allgather_uneven_bf16,
             move_fwd,
+            split,
             state,
             blocks,
-            max_grid_cap,
-            gather_max_grid,
-            two_shot_bytes,
-            single_lane_bytes,
-            single_cta_bytes,
-            pipe_gather_bytes,
+            max_grid_cap: resolved.max_grid_cap,
+            gather_max_grid: resolved.gather_max_grid,
+            two_shot_bytes: resolved.two_shot_bytes,
+            single_lane_bytes: resolved.single_lane_bytes,
+            single_cta_bytes: resolved.single_cta_bytes,
+            pipe_gather_bytes: resolved.pipe_gather_bytes,
             direct_stage,
+            split_phase: resolved.split_phase,
             timeout_ticks,
             has_pdl: ctx.platform().limits.pdl,
             pdl: false,
@@ -428,18 +446,16 @@ where
         blocks.clamp(1, cap)
     }
 
-    fn launch_sum_kernel(
+    pub(super) fn launch_sum_dispatch(
         &mut self,
-        from: u64,
-        to: u64,
-        n: u32,
-        wire: DType,
+        op: SplitSum,
         two: bool,
-        bf16: bool,
+        wait_only: bool,
     ) -> Result<(), Error> {
+        let n = u32::try_from(op.len).map_err(|_| Error::Plan("arx sum too long".into()))?;
         let mut args = self.base_args();
-        args.u64(from).u64(to).u32(n);
-        let wbytes = wire_bytes(wire, n as usize);
+        args.u64(op.from).u64(op.to).u32(n);
+        let wbytes = wire_bytes(op.wire, op.len);
         let single = !self.direct_stage
             && !two
             && use_single_lane(self.mem.mesh, wbytes, self.single_lane_bytes);
@@ -449,73 +465,34 @@ where
             self.mem.lanes
         };
         self.finish_args_with(&mut args, lanes);
+        let units = (self.ctx.platform().units as u32).max(1);
+        let cap = if wait_only {
+            self.max_grid_cap.min(units)
+        } else {
+            self.max_grid_cap
+        };
         let grid = if !two && use_single_cta(wbytes, self.single_cta_bytes) {
             1
         } else {
-            self.grid(n.div_ceil(pipe_step(wire)), self.max_grid_cap)
+            self.grid(n.div_ceil(pipe_step(op.wire)), cap)
         };
-        let kernel = match (two, bf16) {
-            (true, true) => &self.two_bf16[slot(wire)],
-            (true, false) => &self.two[slot(wire)],
-            (false, true) => &self.one_bf16[slot(wire)],
-            (false, false) => &self.one[slot(wire)],
+        let kernel = match (wait_only, two, op.bf16) {
+            (false, true, true) => &self.two_bf16[slot(op.wire)],
+            (false, true, false) => &self.two[slot(op.wire)],
+            (false, false, true) => &self.one_bf16[slot(op.wire)],
+            (false, false, false) => &self.one[slot(op.wire)],
+            (true, false, true) => {
+                &self.split.as_ref().expect("split enabled").one_wait_bf16[slot(op.wire)]
+            }
+            (true, false, false) => {
+                &self.split.as_ref().expect("split enabled").one_wait[slot(op.wire)]
+            }
+            (true, true, _) => return Err(Error::Plan("two-shot split wait unsupported".into())),
         };
         self.ctx.programmatic(self.pdl);
         Ok(self
             .ctx
             .launch(kernel, (grid, 1, 1), (THREADS, 1, 1), 0, &mut args)?)
-    }
-
-    fn launch_sum_add_norm(&mut self, a: AddNorm) -> Result<bool, Error> {
-        let Some(len) = a.rows.checked_mul(a.width) else {
-            return Ok(false);
-        };
-        let wbytes = wire_bytes(a.wire, len);
-        let max_elems = match a.wire {
-            DType::Fp8 => wire_elems(a.wire, ArxLink::SLOT_BYTES - 4096),
-            _ => wire_elems(a.wire, ArxLink::SLOT_BYTES),
-        };
-        let can_two = self.mem.mesh || self.mem.ranks == 4;
-        let want_two =
-            can_two && prefers_two_shot(len, a.wire, self.mem.ranks as usize, self.two_shot_bytes);
-        let fits = !self.broken
-            && a.rows > 0
-            && a.width > 0
-            && a.width.is_multiple_of(16)
-            && u32::try_from(len).is_ok()
-            && !want_two
-            && len <= max_elems;
-        if !fits {
-            return Ok(false);
-        }
-        let single =
-            !self.direct_stage && use_single_lane(self.mem.mesh, wbytes, self.single_lane_bytes);
-        let lanes = if single {
-            self.mem.lanes | LANES_SINGLE_BIT
-        } else {
-            self.mem.lanes
-        };
-        let mut args = self.base_args();
-        args.u64(a.from)
-            .u64(a.resid)
-            .u64(a.weight)
-            .u64(a.out)
-            .u64(a.save.unwrap_or(0))
-            .u32(a.rows as u32)
-            .u32(a.width as u32)
-            .u32(a.eps.to_bits())
-            .u32(u32::from(a.w_bf16));
-        self.finish_args_with(&mut args, lanes);
-        let grid = self.grid(a.rows as u32, self.ctx.platform().units as u32);
-        let kernel = if a.io_bf16 {
-            &self.one_norm_bf16[slot(a.wire)]
-        } else {
-            &self.one_norm[slot(a.wire)]
-        };
-        self.ctx.programmatic(self.pdl);
-        self.ctx
-            .launch(kernel, (grid, 1, 1), (THREADS, 1, 1), 0, &mut args)?;
-        Ok(true)
     }
 
     fn launch_move_fwd(&mut self, src: u64, dst: u64, bytes: u64) -> Result<(), Error> {
@@ -556,8 +533,14 @@ where
                 sum_chunk(len - off, wire, ranks, two_shot, self.two_shot_bytes)
             };
             let off_b = (off * elem_bytes) as u64;
-            let n = u32::try_from(step).map_err(|_| Error::Plan("arx sum too long".into()))?;
-            self.launch_sum_kernel(src_base + off_b, to + off_b, n, wire, use_two, bf16)?;
+            let chunk = SplitSum {
+                from: src_base + off_b,
+                to: to + off_b,
+                len: step,
+                wire,
+                bf16,
+            };
+            self.launch_sum_dispatch(chunk, use_two, false)?;
             off += step;
         }
         Ok(())
@@ -944,7 +927,32 @@ where
         if !self.carries(args.wire) {
             return Err(tessera_run::Error::Wire(args.wire));
         }
-        arx_err(self.launch_sum_add_norm(args))
+        arx_err(self.launch_add_norm_inner(args, false))
+    }
+
+    fn supports_split_sum(&self, len: usize, wire: DType, _bf16: bool) -> bool {
+        self.supports_split(len, wire)
+    }
+
+    fn sum_send(&mut self, op: SplitSum) -> Result<bool, tessera_run::Error> {
+        if !self.carries(op.wire) {
+            return Err(tessera_run::Error::Wire(op.wire));
+        }
+        arx_err(self.launch_sum_send(op))
+    }
+
+    fn sum_wait(&mut self, op: SplitSum) -> Result<bool, tessera_run::Error> {
+        if !self.carries(op.wire) {
+            return Err(tessera_run::Error::Wire(op.wire));
+        }
+        arx_err(self.launch_sum_wait(op))
+    }
+
+    fn sum_wait_add_norm(&mut self, args: AddNorm) -> Result<bool, tessera_run::Error> {
+        if !self.carries(args.wire) {
+            return Err(tessera_run::Error::Wire(args.wire));
+        }
+        arx_err(self.launch_wait_norm(args))
     }
 
     fn direct_stage(&self, bytes: usize, wire: DType, bf16: bool) -> Option<DirectStage> {
@@ -983,3 +991,5 @@ pub fn open(gpu: Option<Gpu>, link: ArxLink, knobs: &Knobs) -> Result<Box<dyn Su
 
 #[cfg(test)]
 mod mod_test;
+#[cfg(test)]
+mod split_test;

@@ -32,9 +32,22 @@ pub(crate) struct LaneSync {
 
 impl LaneSync {
     /// Derives minimal cross-lane event records and waits for `steps`.
+    #[cfg(test)]
     pub(crate) fn plan<'a>(steps: impl IntoIterator<Item = &'a Step>, turns: bool) -> Self {
         let steps: Vec<&Step> = steps.into_iter().collect();
-        if !steps.iter().any(|s| s.lane != 0) {
+        let lanes: Vec<u8> = steps.iter().map(|s| s.lane).collect();
+        let wait_of = vec![None; steps.len()];
+        Self::plan_with(&steps, &lanes, &wait_of, turns)
+    }
+
+    /// Derives minimal cross-lane event records and waits from `lanes`.
+    pub(crate) fn plan_with(
+        steps: &[&Step],
+        lanes: &[u8],
+        wait_of: &[Option<usize>],
+        turns: bool,
+    ) -> Self {
+        if !lanes.iter().any(|&l| l != 0) {
             return Self::default();
         }
         let n = steps.len();
@@ -50,18 +63,18 @@ impl LaneSync {
         let mut synced_at = vec![[None::<usize>; MAX_LANES]; n];
 
         for i in 0..n {
-            let dst = steps[i].lane as usize;
+            let dst = lanes[i] as usize;
             assert!(dst < MAX_LANES, "lane {dst} exceeds {MAX_LANES}");
             let mut need = [None::<usize>; MAX_LANES];
             for j in (0..i).rev() {
-                let src = steps[j].lane as usize;
+                let src = lanes[j] as usize;
                 if src == dst || need[src].is_some() {
                     continue;
                 }
                 if synced[dst][src].is_some_and(|s| s >= j) {
                     continue;
                 }
-                if hazards(steps[j], steps[i], turns) {
+                if step_hazards(steps, wait_of, j, i, turns) {
                     need[src] = Some(j);
                 }
             }
@@ -178,6 +191,21 @@ impl LaneSync {
         ctx.set_lane(0);
         Ok(())
     }
+}
+
+fn step_hazards(
+    steps: &[&Step],
+    wait_of: &[Option<usize>],
+    j: usize,
+    i: usize,
+    turns: bool,
+) -> bool {
+    hazards(steps[j], steps[i], turns)
+        || wait_of[j].is_some_and(|sj| hazards(steps[sj], steps[i], turns))
+        || wait_of[i].is_some_and(|si| hazards(steps[j], steps[si], turns))
+        || wait_of[j]
+            .zip(wait_of[i])
+            .is_some_and(|(sj, si)| hazards(steps[sj], steps[si], turns))
 }
 
 /// Where one paged weight lies now.

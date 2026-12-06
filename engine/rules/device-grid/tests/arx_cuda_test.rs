@@ -2,8 +2,8 @@
 
 #![cfg(feature = "cuda")]
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use tessera_device_grid::arx;
 use tessera_engine_comm::ArxLink;
@@ -22,6 +22,7 @@ const MODE_DIRECT_FULL: u64 = 8;
 const TAIL_TAG: u64 = 0x7FF5_D1A9_0000_0000;
 const FLAG_STRIDE: u64 = 32;
 const LANES_SINGLE_BIT: u32 = 1 << 16;
+static GPU_LOCK: Mutex<()> = Mutex::new(());
 
 fn f32_to_bf16(v: f32) -> u16 {
     let bits = v.to_bits();
@@ -210,25 +211,71 @@ fn download_f32(buf: &DeviceBuffer<Context>, n: usize) -> Vec<f32> {
         .collect()
 }
 
-#[test]
-fn arx_cuda_parity() {
-    let Ok(ctx) = cached_context::<Context>() else {
-        return;
-    };
-    let (kernel_src, self_copy, wire) = arx::source();
+fn flatten_arx(file: &str, src: &str) -> String {
+    let (_, self_copy, wire, split) = arx::source();
     let options = tessera_device::Options::plain(tessera_device::Backend::Cuda);
-    let text = tessera_device::flatten(
-        "arx.cu",
-        kernel_src,
+    tessera_device::flatten(
+        file,
+        src,
         &|name| match name {
             "self_copy.cuh" => Some(self_copy.to_string()),
             "arx_wire.cuh" => Some(wire.to_string()),
+            "split.cuh" => Some(split.to_string()),
             _ => None,
         },
         &options,
     )
     .unwrap()
-    .text;
+    .text
+}
+
+fn open_loopback2(ctx: &Context) -> LoopbackGuard<'_> {
+    let arenas = [RankArena::new(ctx, 2), RankArena::new(ctx, 2)];
+    ctx.finish().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let info = std::array::from_fn(|r| {
+        (
+            arenas[r].send_h,
+            arenas[r].recv_h,
+            arenas[r].flag_h,
+            arenas[r].ctl_h,
+        )
+    });
+    let proxy = spawn_loopback(&info, stop.clone());
+    LoopbackGuard {
+        ctx,
+        arenas,
+        stop,
+        proxy: Some(proxy),
+    }
+}
+
+impl RankArena {
+    fn base_args(&self) -> KernelArgs {
+        let mut a = KernelArgs::new();
+        a.u64(self.send_d).u64(self.recv_d).u64(self.flag_d);
+        a.u64(self.ctl_d).device_ptr(self.state.device_ptr());
+        a.device_ptr(self.blocks.device_ptr());
+        a
+    }
+
+    fn send_args(&self, from: u64, n: usize) -> KernelArgs {
+        let mut a = KernelArgs::new();
+        a.u64(self.send_d).u64(self.ctl_d);
+        a.device_ptr(self.state.device_ptr());
+        a.device_ptr(self.blocks.device_ptr());
+        a.u64(from).u32(n as u32);
+        a
+    }
+}
+
+#[test]
+fn arx_cuda_parity() {
+    let _guard = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(ctx) = cached_context::<Context>() else {
+        return;
+    };
+    let text = flatten_arx("arx.cu", arx::source().0);
     let k_one = ctx.compile(&text, "tessera_arx_one_bf16io_bf16").unwrap();
     let k_two = ctx.compile(&text, "tessera_arx_two_bf16io_bf16").unwrap();
     let k_rs = ctx.compile(&text, "tessera_arx_rs_bf16io_bf16").unwrap();
@@ -242,42 +289,9 @@ fn arx_cuda_parity() {
         .compile(&text, "tessera_arx_allgather_uneven_bf16io")
         .unwrap();
 
-    let arenas = [RankArena::new(ctx, 2), RankArena::new(ctx, 2)];
-    ctx.finish().unwrap();
-    let stop = Arc::new(AtomicBool::new(false));
-    let info = [
-        (
-            arenas[0].send_h,
-            arenas[0].recv_h,
-            arenas[0].flag_h,
-            arenas[0].ctl_h,
-        ),
-        (
-            arenas[1].send_h,
-            arenas[1].recv_h,
-            arenas[1].flag_h,
-            arenas[1].ctl_h,
-        ),
-    ];
-    let proxy = spawn_loopback(&info, stop.clone());
-    let guard = LoopbackGuard {
-        ctx,
-        arenas,
-        stop,
-        proxy: Some(proxy),
-    };
+    let guard = open_loopback2(ctx);
     let timeout = (5.0 * ctx.ticks()) as u64;
-
-    let base_args = |r: usize| {
-        let mut a = KernelArgs::new();
-        a.u64(guard.arenas[r].send_d)
-            .u64(guard.arenas[r].recv_d)
-            .u64(guard.arenas[r].flag_d)
-            .u64(guard.arenas[r].ctl_d)
-            .device_ptr(guard.arenas[r].state.device_ptr())
-            .device_ptr(guard.arenas[r].blocks.device_ptr());
-        a
-    };
+    let base_args = |r: usize| guard.arenas[r].base_args();
 
     // One-shot, direct-staged, and two-shot BF16 all_reduce.
     let sl = 1 | LANES_SINGLE_BIT;
@@ -309,11 +323,11 @@ fn arx_cuda_parity() {
         ctx.finish().unwrap();
         for (r, ob) in out_b.iter().enumerate() {
             ctx.set_lane(1 + r as u8);
-            let mut args = base_args(r);
             let from = off.map_or_else(
                 || in_b.as_ref().unwrap()[r].device_ptr(),
                 |o| guard.arenas[r].send_d + o as u64,
             );
+            let mut args = base_args(r);
             args.u64(from).u64(ob.device_ptr()).u32(n as u32);
             args.u32(r as u32).u32(2).u32(lanes).u64(timeout);
             ctx.launch(kernel, (grid, 1, 1), (256, 1, 1), 0, &mut args)
@@ -709,23 +723,11 @@ fn spawn_ring4_loopback(
 
 #[test]
 fn arx_ring4_parity() {
+    let _guard = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Ok(ctx) = cached_context::<Context>() else {
         return;
     };
-    let (kernel_src, self_copy, wire) = arx::source();
-    let options = tessera_device::Options::plain(tessera_device::Backend::Cuda);
-    let flat = tessera_device::flatten(
-        "arx.cu",
-        kernel_src,
-        &|name| match name {
-            "self_copy.cuh" => Some(self_copy.to_string()),
-            "arx_wire.cuh" => Some(wire.to_string()),
-            _ => None,
-        },
-        &options,
-    )
-    .unwrap()
-    .text;
+    let flat = flatten_arx("arx.cu", arx::source().0);
     let text = format!("#define ARX_RING_RS 1\n{flat}");
     let k_rs_bf = ctx.compile(&text, "tessera_arx_rs_bf16io_bf16").unwrap();
     let k_rs_fp8 = ctx.compile(&text, "tessera_arx_rs_bf16io_fp8").unwrap();
@@ -869,4 +871,91 @@ fn arx_ring4_parity() {
             }
         }
     }
+}
+
+#[test]
+fn arx_split_parity() {
+    let _guard = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(ctx) = cached_context::<Context>() else {
+        return;
+    };
+    let sp_t = flatten_arx("arx_split.cu", arx::split_source());
+    let mn_t = flatten_arx("arx.cu", arx::source().0);
+    let c = |t: &str, name| ctx.compile(t, name).unwrap();
+    let k_s1 = c(&sp_t, "tessera_arx_one_send_bf16io_bf16");
+    let k_w1 = c(&sp_t, "tessera_arx_one_wait_bf16io_bf16");
+    let k_wn = c(&sp_t, "tessera_arx_one_wait_norm_bf16io_bf16");
+    let k_norm = c(&mn_t, "tessera_arx_one_norm_bf16io_bf16");
+    let g = open_loopback2(ctx);
+    let (timeout, sl) = ((5.0 * ctx.ticks()) as u64, 1 | LANES_SINGLE_BIT);
+    let go = |k, gr, a: &mut KernelArgs| ctx.launch(k, (gr, 1, 1), (256, 1, 1), 0, a).unwrap();
+
+    // One-shot split sum, direct-stage reuse, and wait-norm parity.
+    let (rows, w) = (4usize, 3584usize);
+    let n = rows * w;
+    let mk = |m, f: fn(usize) -> f32| (0..m).map(|i| f32_to_bf16(f(i))).collect::<Vec<u16>>();
+    let v0 = mk(n, |i| ((i % 31) as f32 - 14.0) * 0.05);
+    let v1 = mk(n, |i| ((i % 17) as f32 - 8.0) * 0.07);
+    let res = mk(n, |i| ((i % 19) as f32 - 9.0) * 0.03);
+    let wt = mk(w, |i| 0.5 + (i % 13) as f32 * 0.08);
+    let want = (0..n)
+        .map(|i| f32_to_bf16(bf16_to_f32(v0[i]) + bf16_to_f32(v1[i])))
+        .collect::<Vec<_>>();
+    let in_b = [upload_bf16(ctx, &v0), upload_bf16(ctx, &v1)];
+    let (rb, wb) = (upload_bf16(ctx, &res), upload_bf16(ctx, &wt));
+    let out_b = [0, 1].map(|_| DeviceBuffer::alloc(ctx, n * 2).unwrap());
+    let sav_b = [0, 1].map(|_| DeviceBuffer::alloc(ctx, n * 2).unwrap());
+    let off = 2 * ArxLink::SEND_BYTES;
+    for (r, v) in [&v0, &v1].into_iter().enumerate() {
+        let d = (g.arenas[r].send_h as *mut u8).wrapping_add(off);
+        unsafe { std::ptr::copy_nonoverlapping(v.as_ptr() as *const u8, d, n * 2) };
+    }
+    ctx.finish().unwrap();
+    for &(direct, lanes, sg) in &[(false, sl, 4u32), (true, 1, 1), (true, 1, 1), (true, 1, 1)] {
+        out_b.iter().for_each(|ob| ob.zero().unwrap());
+        ctx.finish().unwrap();
+        for (r, ob) in out_b.iter().enumerate() {
+            ctx.set_lane(1 + r as u8);
+            let ar = &g.arenas[r];
+            let p = if direct {
+                ar.send_d + off as u64
+            } else {
+                in_b[r].device_ptr()
+            };
+            go(&k_s1, sg, ar.send_args(p, n).u32(lanes));
+            let mut wa = ar.base_args();
+            wa.u64(p).u64(ob.device_ptr()).u32(n as u32);
+            go(&k_w1, 4, wa.u32(r as u32).u32(2).u32(lanes).u64(timeout));
+        }
+        ctx.set_lane(0);
+        ctx.synchronize().unwrap();
+        out_b
+            .iter()
+            .for_each(|ob| assert_eq!(download_bf16(ob, n), want));
+    }
+    let mut got_norm = Vec::new();
+    for split in [true, false] {
+        out_b.iter().chain(&sav_b).for_each(|b| b.zero().unwrap());
+        ctx.finish().unwrap();
+        for r in 0..2usize {
+            ctx.set_lane(1 + r as u8);
+            let (ar, p) = (&g.arenas[r], in_b[r].device_ptr());
+            if split {
+                go(&k_s1, 4, ar.send_args(p, n).u32(sl));
+            }
+            let mut a = ar.base_args();
+            a.u64(p).u64(rb.device_ptr()).u64(wb.device_ptr());
+            a.u64(out_b[r].device_ptr()).u64(sav_b[r].device_ptr());
+            a.u32(rows as u32)
+                .u32(w as u32)
+                .u32(1e-6f32.to_bits())
+                .u32(1);
+            let k = if split { &k_wn } else { &k_norm };
+            go(k, rows as u32, a.u32(r as u32).u32(2).u32(sl).u64(timeout));
+        }
+        ctx.set_lane(0);
+        ctx.synchronize().unwrap();
+        got_norm.push([0, 1].map(|r| (download_bf16(&out_b[r], n), download_bf16(&sav_b[r], n))));
+    }
+    assert_eq!(got_norm[0], got_norm[1]);
 }
