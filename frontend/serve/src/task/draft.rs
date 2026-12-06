@@ -1,8 +1,8 @@
 //! Generation with a DFlash drafter, when `--draft` is given.
 
 use super::generate::{
-    VISION_PATH, apply_host_tier, attach_kv, chat, check_lowering, config_with_vision, guides,
-    lowering, open_towers, ready_ranks, repack_target, user_rules, wants_paged,
+    VISION_PATH, apply_host_tier, attach_kv, check_lowering, config_with_vision, guides, lowering,
+    open_towers, ready_ranks, repack_target, user_rules, wants_paged,
 };
 use super::intake::Feed;
 use super::tune::{Asked, Served, Tuner};
@@ -208,7 +208,12 @@ pub(super) fn front(
         Some(mode) => Steer::Unguided(mode),
         None => Steer::Guided(guides(load, engine, &target.tokenizer, &target.stop)?),
     };
-    let chat = chat(target.chat.as_ref(), load.options, &target.tokenizer)?;
+    let chat = tessera_tasks::open_chat(
+        target.chat.as_ref(),
+        load.options.default_effort.as_deref(),
+        load.options.default_thinking_budget,
+        &target.tokenizer,
+    )?;
     let (vision, audio) = open_towers(load.options, target.vision, target.audio, settings)?;
     let mut generate = Generate {
         tokenizer: target.tokenizer,

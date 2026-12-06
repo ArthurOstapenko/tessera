@@ -492,7 +492,7 @@ fn repack_matching(
 }
 
 /// Repacks float 2D weights, giving `head` precedence over `weight`.
-pub fn repack_weights(
+pub(crate) fn repack_weights(
     bundle: crate::Bundle,
     weight: Option<&str>,
     head: Option<&str>,
@@ -763,4 +763,24 @@ pub fn apply_overlays(
         })),
     };
     Ok(bundle)
+}
+
+/// Applies overlays and optional weight dtype repacking.
+pub fn prepare_bundle(
+    bundle: Bundle,
+    overlays: Vec<tessera_overlay::OverlaySpec>,
+    weight_dtype: Option<&str>,
+    head_dtype: Option<&str>,
+    parts: &Parts,
+    moe: MoeShard,
+) -> Result<Bundle, Failure> {
+    if weight_dtype.is_none() && head_dtype.is_none() {
+        return apply_overlays(bundle, &overlays);
+    }
+    let (pre, post): (Vec<_>, Vec<_>) = overlays
+        .into_iter()
+        .partition(|s| s.apply != tessera_overlay::Apply::Graph);
+    let bundle = apply_overlays(bundle, &pre)?;
+    let bundle = repack_weights(bundle, weight_dtype, head_dtype, parts, moe)?;
+    apply_overlays(bundle, &post)
 }

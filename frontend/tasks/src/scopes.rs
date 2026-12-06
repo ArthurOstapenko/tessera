@@ -226,7 +226,7 @@ fn marks(parser: &ResponseParser, tokenizer: &Hf) -> Marks {
 }
 
 /// The engine's limit for `params.thinking_budget`, if set.
-pub fn think_limit(
+pub(crate) fn think_limit(
     parser: Option<&ResponseParser>,
     tokenizer: &Hf,
     params: &Params,

@@ -374,3 +374,26 @@ pub(crate) fn hooks(options: &Options, entry: &Entry) -> Result<(), String> {
     }
     Ok(())
 }
+
+/// Applies overlays, then repacks target weights for dtype overrides.
+pub(super) fn repack_target(
+    load: &Load,
+    bundle: tessera_bundle::Bundle,
+) -> Result<tessera_bundle::Bundle, String> {
+    let cfg = load.options.overlay_config()?;
+    if !cfg.overlays.is_empty() && !load.options.ranks.follows() {
+        tessera_engine::note!(load.options.progress, "overlays: {}", cfg.describe());
+    }
+    let r = &load.options.ranks;
+    let parts = match (r.alone(), r.parts()) {
+        (true, _) => tessera_engine::Parts::even(1),
+        (false, []) => tessera_engine::Parts::even(r.count()),
+        (false, p) => tessera_engine::Parts(p.to_vec()),
+    };
+    let (wd, hd) = (
+        load.given("--weight-dtype"),
+        load.options.head_dtype.as_deref(),
+    );
+    tessera_bundle::prepare_bundle(bundle, cfg.overlays, wd, hd, &parts, r.moe())
+        .map_err(|e| e.to_string())
+}

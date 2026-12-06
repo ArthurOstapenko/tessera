@@ -280,9 +280,14 @@ fn sampling_defaults_flag() {
     std::fs::write(&o.model, b"").unwrap();
     assert_eq!(model_sampling(&o).map(|d| d.top_p), Ok(Some(0.5)));
     assert!(o.switch("--stage-weights") && o.stage_weights);
-    assert!(o.flag("--reads", "direct".into()).is_some());
-    assert_eq!(o.reads, Some(tessera_engine::Reads::Direct));
-    assert!(o.flag("--reads", "cached".into()).is_some());
-    assert_eq!(o.reads, Some(tessera_engine::Reads::Cached));
+    for (arg, want) in [
+        ("direct", tessera_engine::Reads::Direct),
+        ("cached", tessera_engine::Reads::Cached),
+        ("mmap", tessera_engine::Reads::Mmap),
+    ] {
+        assert!(o.flag("--reads", arg.into()).is_some() && o.reads == Some(want));
+    }
     assert!(o.flag("--reads", "bogus".into()).is_none());
+    assert!(o.flag("--read-threads", "8".into()).is_some() && o.read_threads == Some(8));
+    assert!(o.flag("--read-threads", "0".into()).is_none());
 }

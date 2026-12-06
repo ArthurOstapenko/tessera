@@ -245,6 +245,11 @@ impl Step {
         self.end(State::Done);
     }
 
+    /// Ends a shared step as done.
+    pub fn done(&self) {
+        self.end(State::Done);
+    }
+
     /// Sends `Move` unless one went out in the last `EVERY`.
     fn moved(&self) {
         if self.to.is_none() {
@@ -288,6 +293,30 @@ impl Drop for Step {
     fn drop(&mut self) {
         self.end(State::Stopped);
     }
+}
+
+thread_local! {
+    static READ_STEP: std::cell::RefCell<Option<Arc<Step>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Restores the previous read-progress step on drop.
+pub struct ReadTrack(Option<Arc<Step>>);
+
+impl Drop for ReadTrack {
+    fn drop(&mut self) {
+        READ_STEP.with(|slot| *slot.borrow_mut() = self.0.take());
+    }
+}
+
+/// Routes disk read byte counts to `step` on this thread.
+pub fn track_reads(step: Arc<Step>) -> ReadTrack {
+    let prev = READ_STEP.with(|slot| slot.borrow_mut().replace(step));
+    ReadTrack(prev)
+}
+
+/// Active read-progress step for worker threads to inherit.
+pub fn read_step() -> Option<Arc<Step>> {
+    READ_STEP.with(|slot| slot.borrow().clone())
 }
 
 /// Keeps the open steps, oldest first, for a status answer.

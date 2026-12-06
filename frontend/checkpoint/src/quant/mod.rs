@@ -812,4 +812,8 @@ impl Offer for Quant {
     fn notes(&self) -> Vec<String> {
         self.shards.notes()
     }
+
+    fn max_readers(&self) -> usize {
+        self.shards.max_readers()
+    }
 }

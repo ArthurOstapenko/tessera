@@ -59,6 +59,8 @@ pub enum Reads {
     Cached,
     /// Past the file cache, where the file system can.
     Direct,
+    /// Memory-mapped, prefaulted and evicted per window.
+    Mmap,
 }
 
 type WakeFn = Arc<dyn Fn() + Send + Sync>;
@@ -228,6 +230,8 @@ pub struct Settings {
     /// Paged weights copy to VRAM ahead of their reader.
     pub weight_staging: bool,
     pub reads: Reads,
+    /// Reader threads per file, or `None` for mount defaults.
+    pub read_threads: Option<usize>,
     /// The Hugging Face hub cache.
     pub hub: Option<PathBuf>,
     /// The directory for short-lived files.
@@ -278,6 +282,7 @@ impl Default for Settings {
             weight_streaming: false,
             weight_staging: false,
             reads: Reads::Cached,
+            read_threads: None,
             hub: None,
             temp: None,
             hf_token: None,

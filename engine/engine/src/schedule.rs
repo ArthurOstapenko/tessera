@@ -985,4 +985,14 @@ impl<'a> Batch<'a> {
         }
         err.map_or(Ok(true), Err)
     }
+
+    /// Uploads one weight into the underlying engine.
+    pub fn load_weight(&mut self, at: u32, w: &crate::Weight) -> Result<(), Error> {
+        self.engine.load_weight(at, w)
+    }
+
+    /// Waits for every rank to be ready before stepping.
+    pub fn ready(&mut self) -> Result<(), Error> {
+        self.engine.ready()
+    }
 }

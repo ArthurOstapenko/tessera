@@ -1,5 +1,5 @@
-use crate::repack::{self, MatrixDims};
-use crate::{Bundle, Stream, Weights, repack_weights};
+use crate::repack::{self, MatrixDims, repack_weights};
+use crate::{Bundle, Stream, Weights};
 use tessera_engine::decoder::{Config, stepper};
 use tessera_engine::form::{BF16_FORM, Load, named};
 use tessera_engine::shared::Swiglu;
