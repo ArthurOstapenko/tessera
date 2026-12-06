@@ -36,7 +36,7 @@ pub fn configure(settings: &Settings) {
 }
 
 /// Whether runtime compiles take extra compiler flags.
-pub(crate) fn flagged() -> bool {
+pub fn flagged() -> bool {
     let current = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
     current.as_ref().is_some_and(|c| !c.flags.is_empty())
 }

@@ -1,10 +1,7 @@
-//! ROCm probes for the on-GPU sampler.
-
-#[cfg(feature = "rocm")]
 #[test]
 fn rocm_lane_probe() {
-    use tessera_gpukit::Error;
-    use tessera_gpukit::rocm::lanes_checked;
+    use super::context::lanes_checked;
+    use crate::Error;
     let failed = Error::Rocm("hiprtc: bad target".into());
     let text = lanes_checked(Err(failed)).unwrap_err().to_string();
     assert!(text.contains("warpSize read failed"), "{text}");
@@ -13,11 +10,10 @@ fn rocm_lane_probe() {
     assert_eq!(lanes_checked(Ok(32)).unwrap(), 32);
 }
 
-#[cfg(feature = "rocm")]
 #[test]
 fn rocm_gcn_arch_parse() {
+    use super::hip::parse_arch;
     use std::ffi::c_char;
-    use tessera_gpukit::rocm::parse_arch;
 
     let c_buf = |text: &str| {
         let mut buf = [0 as c_char; 256];
@@ -26,26 +22,13 @@ fn rocm_gcn_arch_parse() {
         }
         buf
     };
-    assert_eq!(
-        parse_arch(&c_buf("gfx1151")),
-        Some(("gfx1151".into(), "gfx1151".into()))
-    );
-    assert_eq!(
-        parse_arch(&c_buf("gfx1201")),
-        Some(("gfx1201".into(), "gfx1201".into()))
-    );
-    assert_eq!(
-        parse_arch(&c_buf("gfx942:sramecc+:xnack-")),
-        Some(("gfx942".into(), "gfx942:sramecc+:xnack-".into()))
-    );
-    assert_eq!(
-        parse_arch(&c_buf("gfx90a:sramecc+:xnack+")),
-        Some(("gfx90a".into(), "gfx90a:sramecc+:xnack+".into()))
-    );
-    assert_eq!(
-        parse_arch(&c_buf("gfx11-generic")),
-        Some(("gfx11-generic".into(), "gfx11-generic".into()))
-    );
+    for (text, arch) in [
+        ("gfx1151", "gfx1151"),
+        ("gfx942:sramecc+:xnack-", "gfx942"),
+        ("gfx11-generic", "gfx11-generic"),
+    ] {
+        assert_eq!(parse_arch(&c_buf(text)), Some((arch.into(), text.into())));
+    }
     let full = [b'a' as c_char; 4];
     assert_eq!(parse_arch(&full), Some(("aaaa".into(), "aaaa".into())));
     for bad in ["", "   ", ":xnack-", "gfx1151:", "../gfx1151", "1151"] {

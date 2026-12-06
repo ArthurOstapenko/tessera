@@ -2,10 +2,11 @@
 
 mod context;
 pub mod hip;
+#[cfg(test)]
+mod hip_test;
 
 pub use crate::launch::{KernelArgs, launch_1d};
-pub use context::{Context, ContextConfig, lanes_checked};
-pub use hip::parse_arch;
+pub use context::{Context, ContextConfig};
 
 crate::device::backend_api!(Context);
 

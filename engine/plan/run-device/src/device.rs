@@ -46,6 +46,7 @@ mod tally;
 mod timing;
 
 pub(crate) use l2::replay_chunks_for;
+pub use sample::DeviceSampler;
 
 pub(crate) struct Runner<D: Device> {
     pub(crate) ctx: &'static D,
@@ -121,7 +122,7 @@ pub(crate) struct Runner<D: Device> {
     /// Reusable per-slot device buffers for skipped target taps.
     pub(crate) tap_stage: crate::tap_stage::TapStage<D>,
     /// The token sampler, or `Some(None)` where it cannot compile.
-    sampler: Option<Option<tessera_gpukit::sample::DeviceSampler<D>>>,
+    sampler: Option<Option<sample::DeviceSampler<D>>>,
     /// Per-runner recipe knobs for runtime execution policies.
     knobs: Knobs,
     /// Per-runner chip arch for scoped knob resolution.

@@ -14,6 +14,7 @@ pub mod overrides;
 mod overrides_test;
 pub mod rank;
 pub mod run;
+mod sample;
 pub mod sizer;
 pub mod slice;
 #[cfg(test)]
@@ -60,8 +61,8 @@ impl SavedKv {
         self.0.downcast::<T>().ok().map(|b| *b)
     }
 }
+pub use sample::{Drawn, NO_DRAFT, SampleRow, VerifyRow};
 pub use tessera_gpukit::device::KernelAttrs;
-pub use tessera_gpukit::sample::{Drawn, NO_DRAFT, SampleRow, VerifyRow};
 pub use tessera_profile::{Marks, Profile, Ranks, Spent};
 
 /// A failure while loading or running a plan.

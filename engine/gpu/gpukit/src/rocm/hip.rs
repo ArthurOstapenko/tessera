@@ -193,7 +193,7 @@ impl Runtime {
 }
 
 /// Extracts `(arch, target)` from a NUL-terminated `gcnArchName` buffer.
-pub fn parse_arch(raw: &[c_char]) -> Option<(String, String)> {
+pub(crate) fn parse_arch(raw: &[c_char]) -> Option<(String, String)> {
     let len = raw.iter().position(|&c| c == 0).unwrap_or(raw.len());
     let mut bytes = Vec::with_capacity(len);
     for &c in &raw[..len] {

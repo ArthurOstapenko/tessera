@@ -165,7 +165,7 @@ fn limits_for(lanes: usize) -> Limits {
 }
 
 /// A failed or zero read is an error.
-pub fn lanes_checked(read: Result<i32, Error>) -> Result<usize, Error> {
+pub(super) fn lanes_checked(read: Result<i32, Error>) -> Result<usize, Error> {
     match read {
         Ok(0) => Err(Error::Rocm("warpSize read zero lanes".into())),
         Ok(lanes) if lanes < 0 => Err(Error::Rocm(format!("warpSize read {lanes} lanes"))),

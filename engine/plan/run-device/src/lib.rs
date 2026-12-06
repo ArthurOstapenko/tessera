@@ -19,6 +19,7 @@ mod rank;
 mod tap_stage;
 pub mod testing;
 
+pub use device::DeviceSampler;
 use tessera_engine_settings::Settings;
 use tessera_gpukit::backend::dispatch;
 use tessera_lower::Plan;

@@ -44,7 +44,6 @@ mod rtc;
 mod rtc_search;
 #[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
 mod rtc_search_test;
-pub mod sample;
 
 #[cfg(feature = "cuda")]
 pub mod cuda;
