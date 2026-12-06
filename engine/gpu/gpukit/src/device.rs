@@ -132,6 +132,11 @@ pub trait Device: Clone + Send + Sync + 'static {
         false
     }
 
+    /// Waits for every launch, then releases the queues.
+    fn close(&self) -> Result<(), Error> {
+        self.finish().map(drop)
+    }
+
     /// Lets this thread's launches overlap the one before.
     fn programmatic(&self, _on: bool) {}
 
@@ -354,6 +359,18 @@ pub fn cached_context<D: Device>() -> Result<&'static D, Error> {
         .ctx
         .get_or_init(|| D::open().map_err(|e| e.to_string()));
     ctx.as_ref().map_err(|msg| D::error(msg.clone()))
+}
+
+/// Closes the process-wide context if open, then drops cached kernels.
+pub fn close_cached<D: Device>() -> Result<(), Error> {
+    let caches = D::caches();
+    if let Some(Ok(ctx)) = caches.ctx.get() {
+        ctx.close()?;
+    }
+    if let Some(map) = caches.sources.get() {
+        map.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+    Ok(())
 }
 
 /// Keyed by address. Each embedded image builds once.

@@ -226,6 +226,27 @@ impl tessera_gpukit::backend::OnGpu for Free {
     }
 }
 
+struct Close;
+impl tessera_gpukit::backend::OnGpu for Close {
+    type Out = Result<(), tessera_gpukit::Error>;
+    fn on<D>(self) -> Self::Out
+    where
+        D: tessera_gpukit::device::Device
+            + tessera_gpukit::launch::Launch<Kernel = <D as tessera_gpukit::device::Device>::Kernel>,
+    {
+        tessera_gpukit::device::close_cached::<D>()
+    }
+}
+
+/// Drains and closes the queues of the GPU `settings` picks.
+pub fn close_gpu(settings: &Settings) -> Result<(), String> {
+    match tessera_gpukit::backend::dispatch(settings.gpu(), Close) {
+        Ok(closed) => closed.map_err(|e| e.to_string()),
+        // No GPU picked means nothing to close.
+        Err(_close) => Ok(()),
+    }
+}
+
 /// The platform a runner for `settings` would report.
 pub(crate) fn asked(settings: &Settings) -> Option<tessera_gpukit::Platform> {
     if let Some(platform) = check::platform() {

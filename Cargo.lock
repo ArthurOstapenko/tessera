@@ -2734,6 +2734,7 @@ name = "tessera-http"
 version = "0.1.0"
 dependencies = [
  "httparse",
+ "libc",
  "rustls",
  "rustls-graviola",
  "serde_json",

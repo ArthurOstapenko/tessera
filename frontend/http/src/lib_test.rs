@@ -1,7 +1,8 @@
-use crate::{Body, Capped, Gate, Limits, Request, Response, run};
+use crate::{Body, Capped, Drain, Gate, Limits, Request, Response, run};
 use serde_json::json;
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::sync::Arc;
 use std::sync::mpsc;
 use tessera_testkit::{TCP_TIMEOUT, tcp_bind, tcp_connect};
 
@@ -166,4 +167,60 @@ fn large_body_reads() {
     stream.read_to_string(&mut out).unwrap();
     assert!(out.contains(r#"{"len":524288}"#), "{out}");
     assert!(out.contains(r#"{"len":2}"#), "{out}");
+}
+
+#[test]
+fn drain_waits() {
+    let (l, drain) = (tcp_bind().unwrap(), Arc::new(Drain::default()));
+    let addr = l.local_addr().unwrap();
+    let lim = Limits {
+        drain: drain.clone(),
+        head_timeout: TCP_TIMEOUT,
+        ..Limits::default()
+    };
+    let ((tx, rx), (go, wait)) = (mpsc::channel(), mpsc::channel());
+    let (tx, wait) = (std::sync::Mutex::new(tx), std::sync::Mutex::new(wait));
+    std::thread::spawn(move || {
+        run(l, lim, move |r| {
+            if r.path == "/slow" {
+                let _ = tx.lock().unwrap().send(());
+                let _ = wait.lock().unwrap().recv_timeout(TCP_TIMEOUT);
+                return Response::json(200, &json!({"ok": true}));
+            }
+            stub(r)
+        })
+    });
+    let ask = move |p| {
+        let mut s = tcp_connect(addr).unwrap();
+        s.write_all(
+            format!(
+                "GET {p} HTTP/1.1
+Connection: close
+
+"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let mut o = String::new();
+        s.read_to_string(&mut o).unwrap();
+        o
+    };
+    assert!(ask("/health").starts_with("HTTP/1.1 200") && drain.idle());
+    let slow = std::thread::spawn(move || ask("/slow"));
+    rx.recv_timeout(TCP_TIMEOUT).unwrap();
+    assert!(
+        !drain.idle()
+            && drain.close()
+            && !drain.close()
+            && ask("/health").starts_with("HTTP/1.1 503")
+    );
+    let _ = go.send(());
+    assert!(slow.join().unwrap().starts_with("HTTP/1.1 200") && drain.idle());
+    #[cfg(unix)]
+    {
+        Drain::catch_stop();
+        unsafe { libc::raise(libc::SIGTERM) };
+        assert!(Drain::stopped());
+    }
 }

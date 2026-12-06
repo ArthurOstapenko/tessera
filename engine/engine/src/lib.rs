@@ -100,8 +100,8 @@ pub use tessera_mem::{block, mxfp8, trellis};
 pub use tessera_models::mtp as mtp_model;
 pub use tessera_models::*;
 pub use tessera_run::{
-    Grid, Profile, Ranks, built, check, configure, gpu, missing, pinning, pressure, select, sizer,
-    unbuilt,
+    Grid, Profile, Ranks, built, check, close_gpu, configure, gpu, missing, pinning, pressure,
+    select, sizer, unbuilt,
 };
 pub use tessera_trace::{Linear, Norm, Vector};
 pub use tessera_turns as turns;

@@ -497,7 +497,7 @@ fn spawn_all(mut options: Options) -> (Models, Receiver<String>) {
     )
 }
 
-/// Loads the models, then answers requests until killed.
+/// Loads the models, then answers requests until SIGTERM or SIGINT.
 pub fn run(mut options: Options) -> Result<(), String> {
     let (host, port) = (options.host.clone(), options.port);
     let port_file = options.port_file.take();
@@ -510,10 +510,13 @@ pub fn run(mut options: Options) -> Result<(), String> {
     if !options.also.is_empty() && !alone {
         return Err("--also cannot combine with ranks".into());
     }
+    let settings = tessera_frontend_settings::read();
     if options.ranks.follows() {
         let turns = Turns::new(options.seating());
-        return load(options, Slot::default(), &turns);
+        let followed = load(options, Slot::default(), &turns);
+        return followed.and(tessera_engine::close_gpu(&settings));
     }
+    tessera_http::Drain::catch_stop();
     let open = Arc::new(Open::default());
     options.progress = options.progress.also(open.clone());
     for more in &mut options.also {
@@ -522,7 +525,9 @@ pub fn run(mut options: Options) -> Result<(), String> {
     let key = options.api_key.take();
     let progress = options.progress.clone();
     let max_connections = options.max_connections;
+    let drain = limits.drain.clone();
     let (models, failed) = spawn_all(options);
+    let slots: Vec<Slot> = models.named.iter().map(|(_, s)| s.clone()).collect();
     let listener = TcpListener::bind((host.as_str(), port)).map_err(|e| e.to_string())?;
     let bound = listener.local_addr().map_err(|e| e.to_string())?;
     tessera_tasks::api::watch::bound(bound, max_connections);
@@ -543,8 +548,14 @@ pub fn run(mut options: Options) -> Result<(), String> {
             })
         })
         .map_err(|e| format!("spawn serve-http: {e}"))?;
-    if let Ok(e) = failed.recv() {
-        return Err(e);
+    if let Some(res) = drain.wait_stop(
+        Duration::from_millis(20),
+        &failed,
+        || !serving.is_finished(),
+        || slots.iter().all(|s| s.get().is_some()),
+        || tessera_engine::close_gpu(&settings),
+    ) {
+        return res;
     }
     serving
         .join()

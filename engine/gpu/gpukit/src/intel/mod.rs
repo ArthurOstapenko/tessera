@@ -74,21 +74,37 @@ impl Drop for StampSlab {
 }
 
 struct Queues {
-    work: Owned,
-    host: Owned,
+    /// The work list, then the host list. `None` once closed.
+    lists: Option<[Owned; 2]>,
     pending: Vec<Kernel>,
     replayed: Vec<Arc<GraphData>>,
     stamps: Vec<StampSlab>,
 }
 
 impl Queues {
+    fn list(&self, host: bool) -> Result<Handle, Error> {
+        match &self.lists {
+            Some(lists) => Ok(lists[host as usize].raw()),
+            None => Err(Error::Intel("the command lists are closed".into())),
+        }
+    }
+
     fn wait(&mut self, api: &Api) -> Result<(), Error> {
         check(
-            unsafe { (api.wait)(self.work.raw(), u64::MAX) },
+            unsafe { (api.wait)(self.list(false)?, u64::MAX) },
             "zeCommandListHostSynchronize",
         )?;
         self.pending.clear();
         self.replayed.clear();
+        Ok(())
+    }
+
+    /// Waits for the work list, then destroys both lists.
+    fn close(&mut self, api: &Api) -> Result<(), Error> {
+        if self.lists.is_some() {
+            self.wait(api)?;
+            self.lists = None;
+        }
         Ok(())
     }
 
@@ -285,8 +301,7 @@ impl Context {
             bits => (1u64 << bits) - 1,
         };
         let queues = Mutex::new(Queues {
-            work: queue(2)?,
-            host: queue(1)?,
+            lists: Some([queue(2)?, queue(1)?]),
             pending: Vec::new(),
             replayed: Vec::new(),
             stamps: Vec::new(),
@@ -318,9 +333,9 @@ impl Context {
         let mut queues = self.0.queues.lock().unwrap_or_else(|e| e.into_inner());
         let list = if host {
             queues.wait(api)?;
-            queues.host.raw()
+            queues.list(true)?
         } else {
-            active_list(&queues)
+            active_list(&queues)?
         };
         check(
             unsafe { (api.copy)(list, dst, src, size, NO_EVENT, 0, null()) },
@@ -405,11 +420,11 @@ fn build_log(api: &Api, log: Handle) -> Option<String> {
     )
 }
 
-fn active_list(queues: &Queues) -> Handle {
+fn active_list(queues: &Queues) -> Result<Handle, Error> {
     CAPTURING.with(|c| {
         c.borrow()
             .as_ref()
-            .map_or(queues.work.raw(), |cap| cap.list)
+            .map_or_else(|| queues.list(false), |cap| Ok(cap.list))
     })
 }
 
@@ -502,7 +517,7 @@ impl Device for Context {
             check(
                 unsafe {
                     (api.copy)(
-                        queues.work.raw(),
+                        queues.list(false)?,
                         ptr as *mut c_void,
                         bytes.as_ptr().cast(),
                         bytes.len(),
@@ -527,7 +542,7 @@ impl Device for Context {
             check(
                 unsafe {
                     (api.copy)(
-                        queues.work.raw(),
+                        queues.list(false)?,
                         bytes.as_mut_ptr().cast(),
                         *ptr as *const c_void,
                         bytes.len(),
@@ -554,7 +569,7 @@ impl Device for Context {
             return Ok(());
         }
         let queues = self.0.queues.lock().unwrap_or_else(|e| e.into_inner());
-        let list = active_list(&queues);
+        let list = active_list(&queues)?;
         check(
             unsafe {
                 (self.0.api.fill)(
@@ -608,12 +623,20 @@ impl Device for Context {
         Ok(None)
     }
 
+    fn close(&self) -> Result<(), Error> {
+        self.0
+            .queues
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .close(self.0.api)
+    }
+
     fn stamp(&self) -> Result<bool, Error> {
         let state = &self.0;
         let mut queues = state.queues.lock().unwrap_or_else(|e| e.into_inner());
         let dst = queues.stamp_slot(state.api, &state.context)?;
         check(
-            unsafe { (state.api.write_stamp)(queues.work.raw(), dst, NO_EVENT, 0, null()) },
+            unsafe { (state.api.write_stamp)(queues.list(false)?, dst, NO_EVENT, 0, null()) },
             "zeCommandListAppendWriteGlobalTimestamp",
         )?;
         Ok(true)
@@ -753,7 +776,7 @@ impl Device for Context {
         if queues.replayed.iter().any(|g| Arc::ptr_eq(g, &graph.0)) {
             queues.wait(api)?;
         }
-        let work = queues.work.raw();
+        let work = queues.list(false)?;
         let handle = graph.0.list.raw();
         check(
             unsafe { (api.barrier)(work, NO_EVENT, 0, null()) },
@@ -816,7 +839,7 @@ impl Launch for Context {
                 "zeKernelSetArgumentValue",
             )?;
         }
-        let list = active_list(&queues);
+        let list = active_list(&queues)?;
         check(
             unsafe { (api.launch)(list, k, &[grid.0, grid.1, grid.2], NO_EVENT, 0, null()) },
             "zeCommandListAppendLaunchKernel",
