@@ -2,9 +2,7 @@
 
 use serde::Deserialize;
 use tessera_graph::DimName;
-pub(crate) use tessera_guest::site::{
-    Ask, Input, Kept, Kind, Lane, Place, Scalar, Shape, Site, Unread,
-};
+pub(crate) use tessera_guest::site::{Input, Kept, Kind, Lane, Place, Scalar, Shape, Site, Unread};
 
 /// The version of this exchange the host reads.
 pub(crate) use tessera_guest::ABI;
@@ -96,7 +94,7 @@ pub(crate) enum Answer {
 }
 
 /// One entry `propose` offers. `null` offers none.
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(untagged)]
 pub(crate) enum Entry {
     Launch(Offer),
@@ -104,7 +102,7 @@ pub(crate) enum Entry {
 }
 
 /// Sums draft `all_reduce` across ranks, as a new draft.
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Sum {
     pub all_reduce: usize,

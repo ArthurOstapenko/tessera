@@ -512,10 +512,34 @@ impl Engine {
         ))
     }
 
+    /// Extracts any active or stashed host KV pool.
+    pub fn take_host_kv(&mut self) -> Option<tessera_run::SavedKv> {
+        self.runner.take_host_kv()
+    }
+
+    /// Runs `attach` with `saved` stashed, recovering it on error.
+    pub fn with_host_kv<T, E>(
+        &mut self,
+        saved: &mut Option<tessera_run::SavedKv>,
+        attach: impl FnOnce(&mut Self) -> Result<T, E>,
+    ) -> Result<T, E> {
+        self.runner.stash_host_kv(saved.take());
+        let res = attach(self);
+        if res.is_err() {
+            *saved = self.runner.take_host_kv();
+        } else {
+            self.runner.stash_host_kv(None);
+        }
+        res
+    }
+
     /// Opens the host KV pool one box's ranks share.
     fn open_host_pool(&mut self, pages: usize, page: usize) -> Result<bool, Error> {
         let open = |runner: &mut Box<dyn Run>, by| match pages {
-            0 => Ok(HostPool::None),
+            0 => {
+                runner.stash_host_kv(None);
+                Ok(HostPool::None)
+            }
             _ => runner.open_host_kv(pages, page, by),
         };
         let Some(control) = self.control.as_mut().filter(|c| c.ranks() > 1) else {
@@ -583,6 +607,7 @@ impl Engine {
     /// Attaches a tiered KV store from `cfg`.
     pub fn set_kv_store(&mut self, cfg: &KvConfig) -> Result<(), Error> {
         if cfg.disabled || cfg.tiers.is_empty() {
+            self.runner.stash_host_kv(None);
             self.disk = None;
             return Ok(());
         }
@@ -599,6 +624,7 @@ impl Engine {
             self.disk = None;
             return Ok(());
         }
+        self.runner.stash_host_kv(None);
         let (r, n) = (self.runner.plan().rank, self.runner.plan().ranks);
         let meta = self.runner.kept_page_meta(page).ok_or(Error::RowPlace)?;
         let d = DiskKv::open_config(cfg, r, n, page, &meta).ok_or(Error::RowPlace)?;

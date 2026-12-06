@@ -323,12 +323,13 @@ fn serve_mtp(
             break;
         };
         let start = Instant::now();
+        let mut saved = engine.take_host_kv();
         drop((engine, drafter));
         let open = |r: &Recipe| {
             let parts = (&kept.graph, &kept.weights, kept.ple.as_ref());
             let mut engine = open_engine(o, None, parts, r, settings)?;
             let mut drafter = open_mtp(o, None, kept.layer, settings, Some(&r.shape))?;
-            if attach_kv(o, settings, &mut engine)? && o.slots > 1 {
+            if engine.with_host_kv(&mut saved, |e| attach_kv(o, settings, e))? && o.slots > 1 {
                 attach_mtp_kv(o, settings, &engine, &mut drafter)?;
             }
             warm_mtp(o, &mut drafter, max_decode)?;

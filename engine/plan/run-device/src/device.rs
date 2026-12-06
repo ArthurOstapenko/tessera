@@ -26,7 +26,9 @@ use tessera_run::kernels::{self, Kernels};
 use tessera_run::overrides::{self, Overrides};
 use tessera_run::rank::{Capture, Sum, grid_cross};
 use tessera_run::run::{Base, Reload, Run};
-use tessera_run::{Backed, Error, HostPool, TapStageOp, TapStageOut};
+use tessera_run::{
+    Backed, Drawn, Error, HostPool, SampleRow, SavedKv, TapStageOp, TapStageOut, VerifyRow,
+};
 use tessera_steps::hazard::Waves;
 
 mod build;
@@ -889,20 +891,20 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
 
     fn sample_rows(
         &mut self,
-        slot: Slot,
-        vocab: usize,
-        rows: &[tessera_run::SampleRow],
+        s: Slot,
+        v: usize,
+        r: &[SampleRow],
     ) -> Result<Option<Vec<u32>>, Error> {
-        self.draw_rows(slot, vocab, rows)
+        self.draw_rows(s, v, r)
     }
 
     fn verify_rows(
         &mut self,
-        slot: Slot,
-        vocab: usize,
-        rows: &[tessera_run::VerifyRow],
-    ) -> Result<Option<Vec<tessera_run::Drawn>>, Error> {
-        self.verify_draws(slot, vocab, rows)
+        s: Slot,
+        v: usize,
+        r: &[VerifyRow],
+    ) -> Result<Option<Vec<Drawn>>, Error> {
+        self.verify_draws(s, v, r)
     }
 
     fn upload_weight(&mut self, weight: u32, slot: Slot, bytes: &[u8]) -> Result<(), Error> {
@@ -918,31 +920,32 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
 
     fn download_kept_pages(&mut self, p: &[u32], g: usize, dst: &mut [u8]) -> Result<bool, Error> {
         self.check_ready()?;
-        let (ctx, st, b) = (self.ctx, &mut self.kv.stage, &self.base);
-        crate::kv::download_pages(&b.held, ctx, st, &b.plan, p, g, dst)
+        self.kv.download(self.ctx, &self.base, p, g, dst)
     }
 
     fn upload_kept_pages(&mut self, p: &[u32], g: usize, src: &[u8]) -> Result<bool, Error> {
         self.check_ready()?;
-        let (ctx, st, b) = (self.ctx, &mut self.kv.stage, &mut self.base);
-        crate::kv::upload_pages(&mut b.held, ctx, st, &b.plan, p, g, src)
+        self.kv.upload(self.ctx, &mut self.base, p, g, src)
     }
 
     fn open_host_kv(&mut self, pages: usize, page: usize, by: Backed) -> Result<HostPool, Error> {
         self.check_ready()?;
-        self.kv.host = crate::paged::HostKv::open(self.ctx, &self.base.plan, pages, page, by);
-        let ok = self.kv.pool();
+        let ok = self.kv.open(self.ctx, &self.base.plan, pages, page, by);
         self.clear_graphs()?;
         Ok(ok)
     }
 
+    fn take_host_kv(&mut self) -> Option<SavedKv> {
+        self.kv.take()
+    }
+
+    fn stash_host_kv(&mut self, pool: Option<SavedKv>) {
+        self.kv.stash(pool);
+    }
+
     fn move_kv_pages(&mut self, kind: tessera_kv::Move, p: &[(u32, u32)]) -> Result<bool, Error> {
         self.check_ready()?;
-        let (h, pl) = (&self.base.held, &self.base.plan);
-        self.kv
-            .host
-            .as_mut()
-            .map_or(Ok(false), |k| k.copy(h, pl, kind, p))
+        self.kv.copy(&self.base.held, &self.base.plan, kind, p)
     }
 
     fn copy_state(&mut self, slot: u32, snap: u32, save: bool) -> Result<bool, Error> {

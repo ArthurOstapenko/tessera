@@ -14,7 +14,8 @@ use tessera_engine::note;
 use tessera_engine::progress::{Progress, Unit};
 use tessera_engine::turns::{Seated, Turn};
 use tessera_engine::{
-    Batch, Engine, Error, Fair, Graph, Parked, Pins, PleConfig, PleStore, Recipe, Settings, Steps,
+    Batch, Engine, Error, Fair, Graph, Parked, Pins, PleConfig, PleStore, Recipe, SavedKv,
+    Settings, Steps,
 };
 use tessera_tasks::api::{Score, Tune};
 use tessera_tasks::{AudioTower, Generate, Guides, Job, Queued, Steer, VisionTower};
@@ -143,31 +144,32 @@ pub(super) fn apply_host_tier(
 /// Resolves explicit `--kv-store` flags or default discrete-GPU RAM tier.
 pub(super) fn resolve_kv(
     o: &Options,
-    settings: &Settings,
+    s: &Settings,
     eng: &Engine,
 ) -> Result<Option<KvConfig>, String> {
-    if !o.kv_stores.is_empty() {
-        let mut cfg = KvConfig::parse_all(&o.kv_stores, o.kv_keep)?;
-        if let Some(n) = o.kv_system_after {
-            cfg.system_after = n;
+    let mut cfg = if !o.kv_stores.is_empty() {
+        let cfg = KvConfig::parse_all(&o.kv_stores, o.kv_keep)?;
+        if cfg.disabled || cfg.tiers.is_empty() {
+            return Ok(None);
         }
-        return Ok((!cfg.disabled && !cfg.tiers.is_empty()).then_some(cfg));
-    }
-    if settings.gpu().is_none() || eng.integrated() {
-        return Ok(None);
-    }
-    let [total, avail] = tessera_engine::sizer::host();
-    let floor = (8u64 << 30).min(total / 4);
-    let ranks = eng.rank_count().max(1) as u64;
-    let bytes = (avail.saturating_sub(floor) / (2 * ranks)).min(DEFAULT_RAM_CAP);
-    if bytes < (256u64 << 20) {
-        return Ok(None);
-    }
-    let mut cfg = KvConfig::default_ram(bytes);
-    if let Some(keep) = o.kv_keep {
-        cfg.keep = keep;
-        cfg.tiers[0].keep = Some(keep);
-    }
+        cfg
+    } else {
+        if s.gpu().is_none() || eng.integrated() {
+            return Ok(None);
+        }
+        let [total, avail] = tessera_engine::sizer::host();
+        let floor = (8u64 << 30).min(total / 4);
+        let ranks = eng.rank_count().max(1) as u64;
+        let bytes = (avail.saturating_sub(floor) / (2 * ranks)).min(DEFAULT_RAM_CAP);
+        if bytes < (256u64 << 20) {
+            return Ok(None);
+        }
+        let mut cfg = KvConfig::default_ram(bytes);
+        if let Some(keep) = o.kv_keep {
+            (cfg.keep, cfg.tiers[0].keep) = (keep, Some(keep));
+        }
+        cfg
+    };
     if let Some(n) = o.kv_system_after {
         cfg.system_after = n;
     }
@@ -302,28 +304,25 @@ pub(crate) fn warm_prefill_rows(chunk: usize) -> Vec<usize> {
 /// Distinct decode row buckets to warm at boot.
 pub(crate) fn warm_rows(slots: usize, extra_rows: Option<usize>) -> Vec<usize> {
     let mut rows = vec![1];
-    let mut n = 2usize;
-    while n < slots {
-        let b = tessera_engine::row_bucket(n);
+    let mut push = |b| {
         if !rows.contains(&b) {
             rows.push(b);
         }
+    };
+    let mut n = 2usize;
+    while n < slots {
+        push(tessera_engine::row_bucket(n));
         n = n.saturating_mul(2);
     }
     if slots > 1 {
-        let top = tessera_engine::row_bucket(slots);
-        if !rows.contains(&top) {
-            rows.push(top);
-        }
+        push(tessera_engine::row_bucket(slots));
     }
     if let Some(extra) = extra_rows.filter(|&r| r > 1) {
         let cap = tessera_engine::row_bucket(extra);
         let mut r = 2usize;
         while r <= cap {
             let b = tessera_engine::row_bucket(r);
-            if !rows.contains(&b) {
-                rows.push(b);
-            }
+            push(b);
             r = b.saturating_add(1);
         }
     }
@@ -332,11 +331,8 @@ pub(crate) fn warm_rows(slots: usize, extra_rows: Option<usize>) -> Vec<usize> {
 
 /// Propagates warm errors during offline checks, else warns.
 fn warm_bucket(
-    checking: bool,
-    show: bool,
-    phase: &str,
-    rows: usize,
-    context: usize,
+    (checking, show): (bool, bool),
+    (phase, rows, context): (&str, usize, usize),
     res: Result<(), tessera_engine::Error>,
 ) -> Result<(), String> {
     let Err(e) = res else {
@@ -466,20 +462,16 @@ pub(super) fn check_lowering(
         }
     }
     let decode = warm_rows(o.slots, extra_rows);
-    let mut buckets = Vec::new();
-    for r in warm_prefill_rows(chunk) {
-        buckets.push(("prefill", r, true, r));
-    }
-    for &rows in &decode {
-        buckets.push(("decode", rows, false, 1));
-    }
+    let mut buckets: Vec<_> = warm_prefill_rows(chunk)
+        .into_iter()
+        .map(|r| ("prefill", r, true, r))
+        .chain(decode.iter().map(|&r| ("decode", r, false, 1)))
+        .collect();
     if checking {
         let deep = engine.context().min(chunk.saturating_mul(2).max(4096));
         if deep > chunk {
             buckets.push(("prefill", chunk, true, deep));
-            for &rows in &decode {
-                buckets.push(("decode", rows, false, deep));
-            }
+            buckets.extend(decode.iter().map(|&r| ("decode", r, false, deep)));
         }
     }
     let warming = (o.progress).step("warm plans", Unit::Items, Some(buckets.len() as u64));
@@ -494,14 +486,8 @@ pub(super) fn check_lowering(
         let label = format!("warm {kind} {rows}");
         phase(&inner, label, |at| {
             engine.building(at.clone());
-            warm_bucket(
-                checking,
-                show,
-                kind,
-                rows,
-                context,
-                engine.warm_at(rows, prefill, context),
-            )
+            let res = engine.warm_at(rows, prefill, context);
+            warm_bucket((checking, show), (kind, rows, context), res)
         })?;
         warming.advance(1);
     }
@@ -596,7 +582,7 @@ struct Source<'a> {
 impl Source<'_> {
     /// Opens the engine, deferring weight paging when `lazy`.
     fn engine(&self, links: Option<Links>, p: &Progress, lazy: bool) -> Result<Opened, String> {
-        self.engine_as(&self.recipe, links, p, lazy)
+        self.engine_as(&self.recipe, links, p, lazy, &mut None)
     }
 
     /// As `engine`, under `recipe`. Checks `--prefix-marks`, so retunes roll back.
@@ -606,6 +592,7 @@ impl Source<'_> {
         links: Option<Links>,
         progress: &Progress,
         lazy: bool,
+        saved: &mut Option<SavedKv>,
     ) -> Result<Opened, String> {
         let o = self.o;
         let at = (recipe, &self.settings);
@@ -627,7 +614,7 @@ impl Source<'_> {
                 .map_err(|e| e.to_string())?;
         }
         // Any rank's KV failure fails every rank's sync.
-        let kv_on = kv_ready(o, &self.settings, &mut engine, progress)?;
+        let kv_on = engine.with_host_kv(saved, |e| kv_ready(o, &self.settings, e, progress))?;
         if lazy && o.ranks.follows() {
             self.weights
                 .load_engine(&mut engine, progress, count)
@@ -636,18 +623,23 @@ impl Source<'_> {
         }
         let reuse = o.given.contains_key("--reuse-prefix") || kv_on;
         if o.given.contains_key("--prefix-marks") && !(reuse && engine.marks_fit()) {
+            *saved = engine.take_host_kv();
             return Err("--prefix-marks needs --reuse-prefix and dense one-rank state".into());
         }
         Ok((engine, kv_on))
     }
 
     /// Opens under `recipe` over fresh links, else under the last.
-    fn reload(&self, recipe: Recipe) -> Result<(Opened, Recipe, Option<String>), String> {
+    fn reload(
+        &self,
+        recipe: Recipe,
+        mut saved: Option<SavedKv>,
+    ) -> Result<(Opened, Recipe, Option<String>), String> {
         let o = self.o;
         // A rank that fails drops its links, failing every rank.
         let open = |r: &Recipe| {
             let links = o.ranks.rejoin(&self.settings, r)?;
-            self.engine_as(r, links, &Progress::default(), false)
+            self.engine_as(r, links, &Progress::default(), false, &mut saved)
         };
         reopen(&self.recipe, recipe, open)
     }
@@ -910,12 +902,16 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
             },
             (stopped, _) => stopped,
         };
+        let saved = match &stopped {
+            Stopped::Retune(..) => engine.take_host_kv(),
+            Stopped::Left(_) => None,
+        };
         drop(engine);
         (engine, kv_on) = match (stopped, &tuner) {
             (Stopped::Retune(held, asked), Some(tuner)) => {
                 parked = held;
                 pending = false;
-                let (opened, now, failed) = source.reload(asked.recipe)?;
+                let (opened, now, failed) = source.reload(asked.recipe, saved)?;
                 let (seconds, engine) = (start.elapsed().as_secs_f64(), &opened.0);
                 tuner.loaded(engine, &now, seconds, failed);
                 seat.loaded(engine.bytes(), seconds, engine.memory());
@@ -953,8 +949,9 @@ fn follow(source: &mut Source, mut engine: Engine) -> Result<(), String> {
         let (Ok(recipe), Ok(())) = (tried, agreed) else {
             continue;
         };
+        let saved = engine.take_host_kv();
         drop(engine);
-        let ((opened, _), now, _) = source.reload(recipe)?;
+        let ((opened, _), now, _) = source.reload(recipe, saved)?;
         (engine, source.recipe) = (opened, now);
     }
     Ok(())

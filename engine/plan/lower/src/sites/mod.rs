@@ -74,20 +74,21 @@ impl Region {
 
     /// The innermost region met at `at`, of `kind` if given.
     pub fn of(tree: &Tree, at: T, kind: Option<Composite>) -> Option<Self> {
-        let met = |r: &&tessera_graph::Region| {
-            kind.is_none_or(|k| r.kind == k) && tree.anchor(r) == Some(at)
-        };
-        let region = tree.g.regions.iter().find(met)?;
+        let region = tree
+            .regions_at(at)
+            .iter()
+            .map(|&i| &tree.g.regions[i])
+            .find(|r| kind.is_none_or(|k| r.kind == k))?;
         let inputs: Option<Vec<T>> = region.inputs.iter().map(|i| tree.of(*i)).collect();
-        let inputs = inputs?;
         let outputs: Option<Vec<T>> = region.outputs.iter().map(|o| tree.of(*o)).collect();
-        let outputs = outputs?;
+        let (inputs, outputs) = (inputs?, outputs?);
         let inside = tree.inside(at, &inputs);
         // A cover computes only what lies below its node.
         if !outputs.iter().all(|o| inside.contains(o)) {
             return None;
         }
-        let (mut kept, mut parts, mut sums) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut kept, mut parts, mut sums): (_, Vec<(usize, [T; 2])>, _) =
+            (Vec::new(), Vec::new(), Vec::new());
         for n in inside {
             let node = tree.node(n);
             if node.term == Term::Stage(Step::AllReduce) {
@@ -106,13 +107,10 @@ impl Region {
                 }
                 // A rotated input brings its scales.
                 let (place, part) = scale(tree, &inputs, *a)?;
-                if !parts.iter().any(|(p, _)| *p == place) {
+                if let Some((_, scales)) = parts.iter_mut().find(|(p, _)| *p == place) {
+                    scales[part] = *a;
+                } else {
                     parts.push((place, [*a; 2]));
-                }
-                for (p, scales) in &mut parts {
-                    if *p == place {
-                        scales[part] = *a;
-                    }
                 }
             }
             if let Term::Op(Op::Append(index)) = node.term {
@@ -128,11 +126,10 @@ impl Region {
             }
         }
         kept.sort_by_key(|k| k.index);
-        let len = tree.elements(at);
         Some(Self {
             inputs,
             outputs,
-            len,
+            len: tree.elements(at),
             kept,
             parts,
             sums,

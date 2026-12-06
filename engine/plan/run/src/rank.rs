@@ -1,6 +1,6 @@
 //! One process's rank of a plan, over a transport.
 
-use crate::{Backed, Base, Error, HostPool, Run, TapStageOp, TapStageOut};
+use crate::{Backed, Base, Error, HostPool, Run, SavedKv, TapStageOp, TapStageOut};
 use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
@@ -764,6 +764,17 @@ impl<T: Transport> Run for Rank<T> {
         self.runner.run_mut().open_host_kv(pages, page, by)
     }
 
+    fn take_host_kv(&mut self) -> Option<SavedKv> {
+        if let Some(grid) = &mut self.grid {
+            let _ = grid.pause();
+        }
+        self.runner.run_mut().take_host_kv()
+    }
+
+    fn stash_host_kv(&mut self, pool: Option<SavedKv>) {
+        self.runner.run_mut().stash_host_kv(pool);
+    }
+
     fn move_kv_pages(&mut self, kind: Move, pairs: &[(u32, u32)]) -> Result<bool, Error> {
         self.runner.run_mut().move_kv_pages(kind, pairs)
     }
@@ -883,19 +894,15 @@ impl<T: Transport> Run for Rank<T> {
     fn knobs(&mut self, knobs: &tessera_lower::Knobs, chip: &str) {
         self.runner.run_mut().knobs(knobs, chip)
     }
-
     fn persist(&mut self, grid: Box<dyn crate::Grid>) -> Result<(), Error> {
         self.runner.run_mut().persist(grid)
     }
-
     fn profiling(&mut self, on: bool) {
         self.runner.run_mut().profiling(on)
     }
-
     fn take_profile(&mut self) -> Option<crate::Profile> {
         self.runner.run_mut().take_profile()
     }
-
     fn repeat(&mut self, step: usize, times: usize) -> Result<f64, Error> {
         if self.runner.run().plan().steps[step].kernel.crosses() {
             let start = Instant::now();
@@ -906,23 +913,18 @@ impl<T: Transport> Run for Rank<T> {
         }
         self.runner.run_mut().repeat(step, times)
     }
-
     fn refresh(&mut self) -> Result<Vec<crate::Reload>, Error> {
         self.runner.run_mut().refresh()
     }
-
     fn dump(&self) -> Result<Vec<std::path::PathBuf>, Error> {
         self.runner.run().dump()
     }
-
     fn marks(&mut self, step: usize) -> Result<Option<crate::Marks>, Error> {
         self.runner.run_mut().marks(step)
     }
-
     fn step_attrs(&self, step: usize) -> Option<tessera_gpukit::device::KernelAttrs> {
         self.runner.run().step_attrs(step)
     }
-
     fn clocked(&mut self, steps: Range<usize>) -> Result<Option<f64>, Error> {
         let has_cross = steps
             .clone()
@@ -932,11 +934,9 @@ impl<T: Transport> Run for Rank<T> {
         }
         self.submit(steps).map(|_| None)
     }
-
     fn device(&self) -> String {
         self.runner.run().device()
     }
-
     fn compiled(&self) -> (usize, usize) {
         self.runner.run().compiled()
     }

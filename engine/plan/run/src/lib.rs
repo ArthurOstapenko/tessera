@@ -34,6 +34,21 @@ pub use tap_stage::{
     DEFAULT_STAGE_ROWS, StagedTaps, TapAccum, TapStageOp, TapStageOut, TapsBuf, TapsIn,
 };
 pub use tessera_engine_comm::{Backed, HostPool};
+
+/// Opaque pinned host KV pool kept across reloads.
+pub struct SavedKv(Box<dyn std::any::Any + Send>);
+
+impl SavedKv {
+    /// Wraps a device-specific host KV pool.
+    pub fn new<T: std::any::Any + Send + 'static>(pool: T) -> Self {
+        Self(Box::new(pool))
+    }
+
+    /// Unwraps the pool if its concrete type matches.
+    pub fn downcast<T: std::any::Any + Send + 'static>(self) -> Option<T> {
+        self.0.downcast::<T>().ok().map(|b| *b)
+    }
+}
 pub use tessera_gpukit::device::KernelAttrs;
 pub use tessera_gpukit::sample::{Drawn, NO_DRAFT, SampleRow, VerifyRow};
 pub use tessera_profile::{Marks, Profile, Ranks, Spent};

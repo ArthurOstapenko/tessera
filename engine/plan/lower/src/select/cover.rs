@@ -408,17 +408,15 @@ impl<'a> Cover<'a> {
                     });
                 }
             }
-            let rules_len = if kind == ZoneKind::Gpu {
-                self.gpu_rules.len()
-            } else {
-                self.rules.len()
-            };
+            let (rules_len, has_region) = (
+                self.rules_in(kind).len(),
+                !self.tree.regions_at(t).is_empty(),
+            );
             for ri in 0..rules_len {
-                let rule = if kind == ZoneKind::Gpu {
-                    self.gpu_rules[ri]
-                } else {
-                    self.rules[ri]
-                };
+                let rule = self.rules_in(kind)[ri];
+                if rule.propose.regions() && !has_region {
+                    continue;
+                }
                 let drafts = if self.priced.is_some() {
                     self.tree.knobs.set_rule(rule.name);
                     let out = rule.propose.at(self.tree, t);
@@ -643,6 +641,9 @@ impl<'a> Cover<'a> {
             }
             let mut deeper = false;
             for rule in &self.rules {
+                if rule.propose.regions() && self.tree.regions_at(t).is_empty() {
+                    continue;
+                }
                 let Some(drafts) = rule.propose.at(self.tree, t) else {
                     continue;
                 };
@@ -748,8 +749,9 @@ impl<'a> Cover<'a> {
             return false;
         };
         let inside = self.tree.inside(t, &reads(drafts));
+        let regions = favorite.propose.regions();
         for n in inside {
-            if n == t {
+            if n == t || (regions && self.tree.regions_at(n).is_empty()) {
                 continue;
             }
             let Some(drafts) = favorite.propose.at(self.tree, n) else {

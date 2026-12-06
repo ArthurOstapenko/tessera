@@ -151,6 +151,19 @@ impl SharedPool {
         self.writes
     }
 
+    /// The pool's shared offer token and path.
+    pub fn offer(&self) -> &str {
+        &self.offer
+    }
+
+    /// Resets batch counters for reuse across reloads.
+    pub fn reset(&mut self) {
+        if self.writes {
+            self.map.word(DONE).store(0, Ordering::Release);
+        }
+        self.seen = 0;
+    }
+
     /// Ends a write batch. A reader waits for the writer's.
     pub fn pass(&mut self) -> Result<(), Error> {
         let (want, done) = (self.seen + 1, self.map.word(DONE));

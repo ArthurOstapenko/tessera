@@ -273,7 +273,7 @@ pub enum Count {
 }
 
 /// One launch. Its reads are all it depends on.
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Offer<K = &'static str, C = Count> {
     pub kernel: K,

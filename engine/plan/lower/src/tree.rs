@@ -164,6 +164,8 @@ pub struct Tree<'a> {
     at: Vec<Option<T>>,
     /// Per node: a region output a region rule claims.
     ends: Vec<bool>,
+    /// Graph region indices anchored at each tree node.
+    regions_at: HashMap<T, Vec<usize>>,
     /// First append node for each kept tensor.
     kept_appends: Vec<Option<T>>,
     /// Whether each kept tensor feeds only picked attention.
@@ -400,6 +402,7 @@ impl<'a> Tree<'a> {
             shares: Vec::with_capacity(g.nodes.len()),
             at: Vec::new(),
             ends: Vec::new(),
+            regions_at: HashMap::new(),
             kept_appends: Vec::new(),
             sparse_kept: Vec::new(),
             kept_rings: Vec::new(),
@@ -603,10 +606,14 @@ impl<'a> Tree<'a> {
             at[i] = Some(built);
         }
         tree.at = at;
+        for (i, r) in g.regions.iter().enumerate() {
+            if let Some(t) = tree.anchor(r) {
+                tree.regions_at.entry(t).or_default().push(i);
+            }
+        }
         let len = tree.nodes.len();
-        tree.ends = vec![false; len];
-        tree.readers = vec![0; len];
-        tree.is_output = vec![false; len];
+        (tree.ends, tree.readers, tree.is_output) =
+            (vec![false; len], vec![0; len], vec![false; len]);
         for n in &tree.nodes {
             for a in &n.args {
                 tree.readers[a.0 as usize] += 1;
@@ -724,11 +731,9 @@ impl<'a> Tree<'a> {
     pub fn elements(&self, t: T) -> usize {
         self.elements[t.0 as usize]
     }
-
     pub fn bytes(&self, t: T) -> usize {
         self.node(t).form.bytes(self.elements(t))
     }
-
     /// Wire dtype for collectives, f32 for masked top-k gathers.
     pub fn wire(&self, t: T) -> Option<DType> {
         let wire = self.g.node(self.node(t).from).numerics?.wire?;
@@ -738,16 +743,13 @@ impl<'a> Tree<'a> {
             wire
         })
     }
-
     /// The INT4 records beside screened BF16 rows `t`.
     pub fn screen(&self, t: T) -> Option<T> {
         self.screens.iter().find(|s| s.0 == t).map(|s| s.1)
     }
-
     pub fn leaf(&self, t: T) -> bool {
         matches!(self.node(t).term, Term::Leaf(_))
     }
-
     /// Whether `t` is a weight, or a view of one.
     pub fn weighed(&self, mut t: T) -> bool {
         loop {
@@ -759,7 +761,6 @@ impl<'a> Tree<'a> {
             }
         }
     }
-
     /// Bytes of every weight the tree reads.
     pub fn weight_bytes(&self) -> usize {
         let weight = |t: &T| self.leaf(*t) && self.weighed(*t);
@@ -769,43 +770,35 @@ impl<'a> Tree<'a> {
             .map(|t| self.bytes(t))
             .sum()
     }
-
     /// Whether `t` mutates kept rows or fixed state.
     pub fn appends(&self, t: T) -> bool {
         matches!(&self.node(t).term, Term::Op(op) if op.keeps())
     }
-
     pub(crate) fn output(&self, t: T) -> bool {
         self.is_output[t.0 as usize]
     }
-
     /// Whether the value must have a buffer of its own.
     pub fn root(&self, t: T) -> bool {
         self.roots[t.0 as usize]
     }
-
     /// `t`'s arguments if it is an unshared `term`.
     pub fn inner(&self, t: T, term: &Term) -> Option<&[T]> {
         let node = self.node(t);
         (node.term == *term && !self.root(t)).then_some(&node.args[..])
     }
-
     /// Whether a region rule claims `t` as an output.
     pub(crate) fn end(&self, t: T) -> bool {
         self.ends[t.0 as usize]
     }
-
     /// The pattern `P` at `t`, if the node shows it.
     pub fn site<P: Pattern>(&self, t: T) -> Option<P> {
         P::find(self, t)
     }
-
     /// Whether `t` is an elementwise stage only its reader needs.
     pub(crate) fn joins(&self, t: T) -> bool {
         let map = matches!(&self.node(t).term, Term::Stage(s) if map_stage(s).is_some());
         map && !self.root(t) && !self.closes_turn(t)
     }
-
     /// Map stage read twice by one square.
     pub fn joins_square(&self, t: T) -> bool {
         let map = matches!(&self.node(t).term, Term::Stage(s) if map_stage(s).is_some());
@@ -815,7 +808,6 @@ impl<'a> Tree<'a> {
             && self.readers[t.0 as usize] == 2
             && !self.closes_turn(t)
     }
-
     /// Region outputs a rule in `rules` covers become roots.
     pub(crate) fn end_regions(&mut self, rules: &[&Rule]) {
         let mut ends = Vec::new();
@@ -832,17 +824,18 @@ impl<'a> Tree<'a> {
             self.roots[t.0 as usize] = true;
         }
     }
-
     /// Where a cover of `region` sits: its last output.
     pub fn anchor(&self, region: &Region) -> Option<T> {
         self.of(*region.outputs.iter().max()?)
     }
-
+    /// Graph region indices anchored at `t`.
+    pub fn regions_at(&self, t: T) -> &[usize] {
+        self.regions_at.get(&t).map_or(&[], Vec::as_slice)
+    }
     /// The tree node holding graph node `id`'s value.
     pub fn of(&self, id: NodeId) -> Option<T> {
         self.at.get(id.0 as usize).copied().flatten()
     }
-
     /// A dimension's size in this view.
     pub fn size(&self, name: DimName) -> Option<u64> {
         lookup(&self.sizes, name)

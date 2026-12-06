@@ -10,7 +10,7 @@ use tessera_lower::{Plan, Slot};
 use tessera_mem::Backing;
 use tessera_run::held::Held;
 use tessera_run::run::Base;
-use tessera_run::{Backed, Error, HostPool};
+use tessera_run::{Backed, Error, HostPool, SavedKv};
 use tessera_steps::paging::{
     Decayed, Dense, Forecast, HEAD, Layout, Moves, Paged, Promote, Spec, TABLE, Unknown, aligned,
     shares,
@@ -598,6 +598,7 @@ pub(crate) struct HostKv<D: Device> {
     ctx: &'static D,
     host: u64,
     dev: u64,
+    bytes: usize,
     pages: usize,
     page_rows: usize,
     by_index: HashMap<u32, (usize, usize)>,
@@ -606,6 +607,8 @@ pub(crate) struct HostKv<D: Device> {
     busy: bool,
     /// The pool the box's ranks share, if any.
     shared: Option<SharedPool>,
+    /// Offer refused when this rank fell back to own RAM.
+    rejected: Option<String>,
 }
 
 impl<D: Device> Drop for HostKv<D> {
@@ -618,50 +621,95 @@ impl<D: Device> Drop for HostKv<D> {
     }
 }
 
+/// Per-kept-index byte offset and page byte stride in host RAM.
+type HostSpans = HashMap<u32, (usize, usize)>;
+
+/// Computes per-index byte offsets and total pool size.
+fn host_layout(plan: &Plan, pages: usize, page_rows: usize) -> Option<(HostSpans, usize)> {
+    if pages == 0 || page_rows == 0 {
+        return None;
+    }
+    let paged = |i: &tessera_lower::KeptInfo| i.context > 1 && i.page_rows as usize == page_rows;
+    let has_sparse = plan.kept_info.iter().any(|i| i.sparse && paged(i));
+    let (mut by_index, mut total) = (HashMap::new(), 0usize);
+    for (&(index, slot), info) in plan.kept.iter().zip(&plan.kept_info) {
+        if !paged(info) || (has_sparse && !info.sparse) {
+            continue;
+        }
+        let pbytes = slot.form.bytes(page_rows * info.width as usize);
+        if pbytes > 0 {
+            by_index.insert(index, (total, pbytes));
+            total += aligned(pages * pbytes);
+        }
+    }
+    (!by_index.is_empty() && total > 0).then_some((by_index, total))
+}
+
 impl<D: Device> HostKv<D> {
-    /// Opens a host-RAM pool for paged KV tensors.
+    /// Whether this pinned allocation matches `ctx`, `total`, and `by`.
+    fn matches(&self, ctx: &'static D, total: usize, by: Backed) -> bool {
+        if !std::ptr::eq(self.ctx, ctx) || self.bytes != total {
+            return false;
+        }
+        match (by, &self.shared) {
+            (Backed::Own, None) => true,
+            (Backed::Lead, Some(pool)) => pool.writes(),
+            (Backed::Lead, None) => true,
+            (Backed::Follow(offer), Some(pool)) => !pool.writes() && pool.offer() == offer,
+            (Backed::Follow(offer), None) => self.rejected.as_deref() == Some(offer),
+            _ => false,
+        }
+    }
+
+    /// Opens or reuses a host-RAM pool for paged KV tensors.
     pub(crate) fn open(
         ctx: &'static D,
         plan: &Plan,
         pages: usize,
         page_rows: usize,
         by: Backed,
+        saved: Option<Self>,
     ) -> Option<Self> {
-        if pages == 0 || page_rows == 0 || ctx.unified() {
+        if ctx.unified() {
             return None;
         }
-        let paged =
-            |i: &tessera_lower::KeptInfo| i.context > 1 && i.page_rows as usize == page_rows;
-        let has_sparse = plan.kept_info.iter().any(|i| i.sparse && paged(i));
-        let (mut by_index, mut total) = (HashMap::new(), 0usize);
-        for (&(index, slot), info) in plan.kept.iter().zip(&plan.kept_info) {
-            if !paged(info) || (has_sparse && !info.sparse) {
-                continue;
+        let (by_index, total) = host_layout(plan, pages, page_rows)?;
+        if let Some(mut prev) = saved {
+            if prev.matches(ctx, total, by) {
+                let _ = prev.settle();
+                if let Some(pool) = &mut prev.shared {
+                    pool.reset();
+                }
+                prev.pages = pages;
+                prev.page_rows = page_rows;
+                prev.by_index = by_index;
+                prev.bind(plan);
+                return Some(prev);
             }
-            let pbytes = slot.form.bytes(page_rows * info.width as usize);
-            if pbytes > 0 {
-                by_index.insert(index, (total, pbytes));
-                total += aligned(pages * pbytes);
-            }
-        }
-        if by_index.is_empty() || total == 0 {
-            return None;
+            // Free the old pool before pinning a different size.
+            drop(prev);
         }
         let shared = SharedPool::open(by, total, |base, len| ctx.register(base, len).ok());
         let (host, dev) = match &shared {
             Some(pool) => pool.at(),
             None => ctx.pin(total).ok()?,
         };
+        let rejected = match (by, &shared) {
+            (Backed::Follow(offer), None) => Some(offer.into()),
+            _ => None,
+        };
         let mut out = Self {
             ctx,
             host,
             dev,
+            bytes: total,
             pages,
             page_rows,
             by_index,
             by_slot: HashMap::new(),
             busy: false,
             shared,
+            rejected,
         };
         out.bind(plan);
         Some(out)
@@ -785,6 +833,8 @@ impl<D: Device> HostKv<D> {
 pub(crate) struct KvMem<D: Device> {
     pub(crate) stage: Option<crate::kv::KvStage<D>>,
     pub(crate) host: Option<HostKv<D>>,
+    /// Stashed host KV pool from a prior runner.
+    pub(crate) saved: Option<HostKv<D>>,
 }
 
 impl<D: Device> Default for KvMem<D> {
@@ -792,11 +842,69 @@ impl<D: Device> Default for KvMem<D> {
         Self {
             stage: None,
             host: None,
+            saved: None,
         }
     }
 }
 
 impl<D: Device> KvMem<D> {
+    pub(crate) fn download(
+        &mut self,
+        ctx: &'static D,
+        base: &Base,
+        p: &[u32],
+        g: usize,
+        dst: &mut [u8],
+    ) -> Result<bool, Error> {
+        crate::kv::download_pages(&base.held, ctx, &mut self.stage, &base.plan, p, g, dst)
+    }
+
+    pub(crate) fn upload(
+        &mut self,
+        ctx: &'static D,
+        base: &mut Base,
+        p: &[u32],
+        g: usize,
+        src: &[u8],
+    ) -> Result<bool, Error> {
+        crate::kv::upload_pages(&mut base.held, ctx, &mut self.stage, &base.plan, p, g, src)
+    }
+
+    pub(crate) fn open(
+        &mut self,
+        ctx: &'static D,
+        plan: &Plan,
+        pages: usize,
+        page: usize,
+        by: Backed,
+    ) -> HostPool {
+        let saved = self.saved.take().or_else(|| self.host.take());
+        self.host = HostKv::open(ctx, plan, pages, page, by, saved);
+        self.pool()
+    }
+
+    pub(crate) fn copy(
+        &mut self,
+        held: &Held,
+        plan: &Plan,
+        kind: Move,
+        pairs: &[(u32, u32)],
+    ) -> Result<bool, Error> {
+        self.host
+            .as_mut()
+            .map_or(Ok(false), |h| h.copy(held, plan, kind, pairs))
+    }
+
+    pub(crate) fn take(&mut self) -> Option<SavedKv> {
+        let mut pool = self.host.take().or_else(|| self.saved.take())?;
+        let _ = pool.settle();
+        Some(SavedKv::new(pool))
+    }
+
+    pub(crate) fn stash(&mut self, pool: Option<SavedKv>) {
+        self.saved = pool.and_then(SavedKv::downcast::<HostKv<D>>);
+    }
+
     pub(crate) fn bind(&mut self, plan: &Plan) {
         if let Some(h) = &mut self.host {
             h.bind(plan);

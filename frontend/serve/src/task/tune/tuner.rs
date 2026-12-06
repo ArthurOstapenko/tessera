@@ -852,7 +852,7 @@ impl Tune for Tuner {
 pub(crate) fn reopen<T>(
     current: &Recipe,
     recipe: Recipe,
-    open: impl Fn(&Recipe) -> Result<T, String>,
+    mut open: impl FnMut(&Recipe) -> Result<T, String>,
 ) -> Result<(T, Recipe, Option<String>), String> {
     let tried = catch_unwind(AssertUnwindSafe(|| open(&recipe)));
     let failed = match tried.map_err(panicked) {

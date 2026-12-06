@@ -934,3 +934,62 @@ fn dumped_knobs(region: bool, kind: &str, offers: &Value, rows: u64, chip: &str)
     let variant = if region { "region" } else { "matmul" };
     first["ask"]["site"][variant].get("knobs").cloned()
 }
+
+/// Declines on call 1, then errors if called again.
+fn once_declining_rule(site: &str) -> &'static Rule {
+    let (man, null, dup) = (
+        manifest(ABI, site).to_string(),
+        "null",
+        r#"{"unread":"called twice"}"#,
+    );
+    let p = |at: u64, t: &str| (at << 32) | t.len() as u64;
+    let wat = format!(
+        r#"(module (memory (export "memory") 1) (global $n (mut i32) (i32.const 0))
+  (data (i32.const 0) "{}") (data (i32.const 16384) "{}") (data (i32.const 24576) "{}")
+  (func (export "alloc") (param i32) (result i32) (i32.const 32768))
+  (func (export "manifest") (result i64) (i64.const {}))
+  (func (export "propose") (param i32 i32) (result i64)
+    (global.set $n (i32.add (global.get $n) (i32.const 1)))
+    (if (i32.eq (global.get $n) (i32.const 1)) (then (return (i64.const {}))))
+    (i64.const {})))"#,
+        quoted(&man),
+        quoted(null),
+        quoted(dup),
+        p(0, &man),
+        p(16384, null),
+        p(24576, dup),
+    );
+    let trace = tessera_wasm::Trace {
+        dump: None,
+        favor: Some(format!("wasm_{site}")),
+    };
+    tessera_wasm::Module::open_with(&wat::parse_str(wat).unwrap(), trace)
+        .unwrap()
+        .rules[0]
+}
+
+#[test]
+fn caches_declined_propose() {
+    let g = graph(true);
+    let dev = compiling()
+        .adding(once_declining_rule("mlp"))
+        .favoring("wasm_mlp")
+        .configured(r#"{"hidden": 64}"#);
+    // Repeated lowers and explains must reuse the cached answer.
+    let _ = lower(&g, 0, &[(Rows, 4)], &dev).unwrap();
+    let reasons = |d: &Device| {
+        let r = tessera_lower::explain(&g, 0, &[(Rows, 4)], d).unwrap();
+        assert_eq!(r.unused_favor.as_deref(), Some("wasm_mlp"));
+        r.findings
+            .into_iter()
+            .flat_map(|f| f.rejections)
+            .filter(|j| j.rule == "wasm_mlp")
+            .map(|j| j.reason)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(reasons(&dev), vec!["guest declined site"]);
+    // Unrelated knobs must not invalidate the cached wasm response.
+    let mut other = dev.clone();
+    other.knobs.parse("tiled:band=4").unwrap();
+    assert_eq!(reasons(&other), vec!["guest declined site"]);
+}

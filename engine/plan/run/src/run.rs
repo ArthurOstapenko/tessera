@@ -3,7 +3,7 @@
 use crate::held::Held;
 use crate::kernels::Pending;
 use crate::weights::{fits_slot, fits_whole, load_extra_packed, parts};
-use crate::{Backed, Error, HostPool, TapStageOp, TapStageOut};
+use crate::{Backed, Error, HostPool, SavedKv, TapStageOp, TapStageOut};
 use std::collections::HashMap;
 use std::fmt;
 use std::ops::Range;
@@ -376,6 +376,14 @@ pub trait Run {
     fn open_host_kv(&mut self, _n: usize, _page: usize, _by: Backed) -> Result<HostPool, Error> {
         Ok(HostPool::None)
     }
+
+    /// Extracts any active or stashed host KV pool.
+    fn take_host_kv(&mut self) -> Option<SavedKv> {
+        None
+    }
+
+    /// Stashes `pool` for reuse on the next `open_host_kv`.
+    fn stash_host_kv(&mut self, _pool: Option<SavedKv>) {}
 
     /// Moves `(vram_phys, host_phys)` sparse KV page pairs as `kind` says.
     fn move_kv_pages(&mut self, _kind: Move, _pairs: &[(u32, u32)]) -> Result<bool, Error> {

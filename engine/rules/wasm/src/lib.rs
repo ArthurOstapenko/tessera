@@ -2,12 +2,14 @@
 
 mod abi;
 mod guest;
+#[cfg(test)]
+mod lib_test;
 mod site;
 mod text;
 
-use abi::{ABI, Answer, Ask, Kind, Manifest};
+use abi::{ABI, Answer, Entry, Kind, Manifest, Site};
 use guest::{BUILD_FUEL, FUEL, Guest};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
@@ -15,6 +17,9 @@ use std::sync::{Arc, Mutex};
 use tessera_graph::Graph;
 use tessera_lower::{Backend, Draft, Propose, Rule, T, Tree};
 use text::Fixed;
+
+/// Cap on cached `propose` answers per rule.
+const MAX_CACHE: usize = 4096;
 
 static DUMP: Mutex<Option<PathBuf>> = Mutex::new(None);
 
@@ -39,12 +44,35 @@ struct Record<'a> {
     error: Option<&'a str>,
 }
 
+/// Borrowed `propose` payload with pre-compacted config JSON.
+#[derive(serde::Serialize)]
+struct AskRef<'a> {
+    rule: &'a str,
+    site: &'a Site,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    config: Option<&'a serde_json::value::RawValue>,
+}
+
+struct ConfigCache {
+    raw: String,
+    parsed: Result<Box<serde_json::value::RawValue>, String>,
+}
+
+#[derive(Clone)]
+enum Cached {
+    Offers(Vec<Entry>, Option<Vec<u8>>),
+    Declined(Option<Vec<u8>>),
+    Err(String, Option<Vec<u8>>),
+}
+
 struct Sink {
     dump: Option<PathBuf>,
     favor: Option<String>,
     file: Mutex<Option<File>>,
-    /// Each ask and message already printed.
-    warned: Mutex<BTreeSet<(Vec<u8>, String)>>,
+    /// Each rule and message already printed.
+    warned: Mutex<BTreeSet<(&'static str, String)>>,
+    /// Last compacted model config JSON.
+    config: Mutex<Option<ConfigCache>>,
 }
 
 impl Sink {
@@ -54,19 +82,41 @@ impl Sink {
             favor: trace.favor,
             file: Mutex::new(None),
             warned: Mutex::default(),
+            config: Mutex::default(),
         }
     }
 
-    /// Whether `msg` is new for `ask`. Later calls return `false`.
-    fn first(&self, ask: &[u8], msg: &str) -> bool {
+    /// Whether `msg` is new for `rule`. Later calls return `false`.
+    fn first(&self, rule: &'static str, msg: &str) -> bool {
         let mut warned = self.warned.lock().unwrap_or_else(|e| e.into_inner());
-        warned.insert((ask.to_vec(), msg.to_string()))
+        warned.insert((rule, msg.to_string()))
     }
 
     fn path(&self) -> Option<PathBuf> {
         self.dump
             .clone()
             .or_else(|| DUMP.lock().unwrap_or_else(|e| e.into_inner()).clone())
+    }
+
+    fn dumping(&self) -> bool {
+        self.path().is_some()
+    }
+
+    /// Parses and compacts model config JSON once per distinct text.
+    fn compact(&self, raw: &str) -> Result<Box<serde_json::value::RawValue>, String> {
+        let mut guard = self.config.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = guard.as_ref().filter(|c| c.raw == raw) {
+            return hit.parsed.clone();
+        }
+        let parsed = serde_json::from_str::<serde_json::Value>(raw)
+            .and_then(|v| serde_json::to_string(&v))
+            .and_then(serde_json::value::RawValue::from_string)
+            .map_err(|e| e.to_string());
+        *guard = Some(ConfigCache {
+            raw: raw.to_string(),
+            parsed: parsed.clone(),
+        });
+        parsed
     }
 
     fn record(&self, input: &[u8], raw: Option<&[u8]>, error: Option<&str>) {
@@ -147,8 +197,12 @@ struct Asking {
     kind: Kind,
     kernels: &'static [Fixed],
     lacks: &'static [Backend],
+    /// Declared `kernel:name` knob keys this module reads.
+    knobs: Arc<HashSet<String>>,
     sink: Arc<Sink>,
     digest: [u64; 2],
+    /// Memoized `propose` answers keyed by serialized ask bytes.
+    cache: Mutex<HashMap<Vec<u8>, Cached>>,
 }
 
 /// Stable 128-bit content digest of raw wasm module bytes.
@@ -168,9 +222,9 @@ impl Asking {
         self.sink.favor.as_deref() == Some(self.rule)
     }
 
-    /// Prints `msg` once for each distinct `ask`.
-    fn warn(&self, ask: &[u8], msg: &str) {
-        if !self.sink.first(ask, msg) {
+    /// Prints `msg` once per rule.
+    fn warn(&self, msg: &str) {
+        if !self.sink.first(self.rule, msg) {
             return;
         }
         match self.is_favored() {
@@ -179,82 +233,98 @@ impl Asking {
         }
     }
 
+    /// Runs `propose` in the guest and decodes the response.
+    fn invoke(&self, input: &[u8], keep_raw: bool) -> Cached {
+        let output = match self.guest.call("propose", Some(input), FUEL) {
+            Ok(output) => output,
+            Err(e) => return Cached::Err(e.to_string(), None),
+        };
+        let raw = keep_raw.then(|| output.clone());
+        let answer: Answer = match serde_json::from_slice(&output) {
+            Ok(answer) => answer,
+            Err(e) => return Cached::Err(e.to_string(), raw),
+        };
+        match answer {
+            Answer::Unread(u) => Cached::Err(Error::Unread(u.unread).to_string(), raw),
+            Answer::Offers(None) => Cached::Declined(raw),
+            Answer::Offers(Some(entries)) => Cached::Offers(entries, raw),
+        }
+    }
+
     /// Queries the guest at `at`, logging when `log` is set.
     fn ask(&self, tree: &Tree, at: T, log: bool) -> Option<Result<Vec<Draft>, String>> {
-        let (site, reads) = site::find(tree, at, self.kind)?;
-        let config = match tree.config.as_deref().map(serde_json::from_str).transpose() {
-            Ok(config) => config,
-            Err(e) => {
-                let msg = e.to_string();
-                if log {
-                    self.warn(self.rule.as_bytes(), &msg);
+        let (site, reads) = site::find(tree, at, self.kind, &self.knobs)?;
+        let config = match tree.config.as_deref() {
+            Some(raw) => match self.sink.compact(raw) {
+                Ok(config) => Some(config),
+                Err(msg) => {
+                    if log {
+                        self.warn(&msg);
+                    }
+                    return Some(Err(msg));
                 }
-                return Some(Err(msg));
-            }
+            },
+            None => None,
         };
-        let input = match serde_json::to_vec(&Ask {
-            rule: self.rule.into(),
-            site,
-            config,
+        let input = match serde_json::to_vec(&AskRef {
+            rule: self.rule,
+            site: &site,
+            config: config.as_deref(),
         }) {
             Ok(input) => input,
             Err(e) => {
                 let msg = e.to_string();
                 if log {
-                    self.warn(self.rule.as_bytes(), &msg);
+                    self.warn(&msg);
                 }
                 return Some(Err(msg));
             }
         };
-        let output = match self.guest.call("propose", Some(&input), FUEL) {
-            Ok(output) => output,
-            Err(e) => {
-                let msg = e.to_string();
-                if log {
-                    self.sink.record(&input, None, Some(&msg));
-                    self.warn(&input, &msg);
+        let keep_raw = self.sink.dumping();
+        let cached = self
+            .cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&input)
+            .cloned();
+        let cached = match cached {
+            Some(hit) => hit,
+            None => {
+                let made = self.invoke(&input, keep_raw);
+                let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+                if cache.len() >= MAX_CACHE {
+                    cache.clear();
                 }
-                return Some(Err(msg));
+                cache.insert(input.clone(), made.clone());
+                made
             }
         };
-        let answer: Answer = match serde_json::from_slice(&output) {
-            Ok(answer) => answer,
-            Err(e) => {
-                let msg = e.to_string();
+        match cached {
+            Cached::Err(msg, raw) => {
                 if log {
-                    self.sink.record(&input, Some(&output), Some(&msg));
-                    self.warn(&input, &msg);
-                }
-                return Some(Err(msg));
-            }
-        };
-        match answer {
-            Answer::Unread(u) => {
-                let msg = Error::Unread(u.unread).to_string();
-                if log {
-                    self.sink.record(&input, Some(&output), Some(&msg));
-                    self.warn(&input, &msg);
+                    self.sink.record(&input, raw.as_deref(), Some(&msg));
+                    self.warn(&msg);
                 }
                 Some(Err(msg))
             }
-            Answer::Offers(None) => {
+            Cached::Declined(raw) => {
                 if log {
-                    self.sink.record(&input, Some(&output), None);
+                    self.sink.record(&input, raw.as_deref(), None);
                     if self.is_favored() {
-                        self.warn(&input, "declined site");
+                        self.warn("declined site");
                     }
                 }
                 Some(Err("guest declined site".into()))
             }
-            Answer::Offers(Some(entries)) => {
+            Cached::Offers(entries, raw) => {
                 let made = site::drafts(entries, self.kernels, tree, &reads);
                 let err = made.as_ref().err().map(String::as_str);
                 if log {
-                    self.sink.record(&input, Some(&output), err);
+                    self.sink.record(&input, raw.as_deref(), err);
                     if let Some(msg) = err
                         && self.is_favored()
                     {
-                        self.warn(&input, msg);
+                        self.warn(msg);
                     }
                 }
                 Some(made)
@@ -323,7 +393,9 @@ impl Module {
         if manifest.abi != ABI {
             return Err(Error::Abi(manifest.abi));
         }
+        let mut declared_knobs = HashSet::with_capacity(manifest.knobs.len());
         for k in manifest.knobs {
+            declared_knobs.insert(format!("{}:{}", k.kernel, k.name));
             tessera_lower::register_knob(tessera_lower::Knob {
                 kernel: leak(k.kernel),
                 name: leak(k.name),
@@ -333,6 +405,7 @@ impl Module {
                 legacy_env: None,
             });
         }
+        let knobs = Arc::new(declared_knobs);
         let mut kernels = Vec::with_capacity(manifest.kernels.len());
         for k in manifest.kernels {
             kernels.push(Fixed::open(k, &manifest.files)?);
@@ -358,8 +431,10 @@ impl Module {
                 kind: r.site,
                 kernels,
                 lacks,
+                knobs: knobs.clone(),
                 sink: sink.clone(),
                 digest,
+                cache: Mutex::default(),
             };
             rules.push(Rule::made(rule, module_path!(), asking));
         }

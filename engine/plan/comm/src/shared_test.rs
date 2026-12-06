@@ -25,6 +25,11 @@ fn readers_wait() {
     assert!(matches!(reader.pass(), Err(Error::Link(_))));
     writer.pass().unwrap();
     reader.pass().unwrap();
+    writer.reset();
+    reader.reset();
+    assert!(matches!(reader.pass(), Err(Error::Link(_))));
+    writer.pass().unwrap();
+    reader.pass().unwrap();
     unsafe { *writer.mapping().0.add(SharedPool::HEAD) = 7 };
     assert_eq!(unsafe { *reader.mapping().0.add(SharedPool::HEAD) }, 7);
     #[cfg(target_os = "linux")]

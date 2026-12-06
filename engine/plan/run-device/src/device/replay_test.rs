@@ -10,10 +10,10 @@ use tessera_gpukit::device::{Caches, Device};
 use tessera_gpukit::launch::{KernelArgs, Launch as GpuLaunch};
 use tessera_gpukit::{Error as GpuError, Platform};
 use tessera_lower::{
-    Arg, ByBackend, Kernel, KernelRef, Knobs, Launch, Loaded, Plan, Shape, Slot, Source, Step,
-    knobs,
+    Arg, ByBackend, KeptInfo, Kernel, KernelRef, Knobs, Launch, Loaded, Plan, Shape, Slot, Source,
+    Step, knobs,
 };
-use tessera_run::{Error as RunError, Run};
+use tessera_run::{Backed, Error as RunError, HostPool, Run};
 
 #[test]
 fn replay_knobs_isolated() {
@@ -73,6 +73,9 @@ struct LaneState {
     finished: AtomicU64,
     log: Mutex<Vec<(&'static str, u8)>>,
     pins: Mutex<HashMap<u64, usize>>,
+    pin_calls: AtomicUsize,
+    unpin_calls: AtomicUsize,
+    peak_pins: AtomicUsize,
     in_flight: Mutex<Vec<(u64, usize)>>,
     observed: Mutex<Vec<Vec<u8>>>,
     l2_persist: Mutex<Vec<(u64, usize, usize)>>,
@@ -129,11 +132,15 @@ impl Device for LaneMock {
         if ptr == 0 {
             return Err(GpuError::Gpu("pin alloc failed"));
         }
-        self.0.pins.lock().unwrap().insert(ptr, len);
+        let mut pins = self.0.pins.lock().unwrap();
+        pins.insert(ptr, len);
+        self.0.pin_calls.fetch_add(1, Ordering::SeqCst);
+        self.0.peak_pins.fetch_max(pins.len(), Ordering::SeqCst);
         Ok((ptr, ptr))
     }
     fn unpin(&self, host: u64) {
         if let Some(len) = self.0.pins.lock().unwrap().remove(&host) {
+            self.0.unpin_calls.fetch_add(1, Ordering::SeqCst);
             unsafe { dealloc(host as *mut u8, Layout::from_size_align(len, 16).unwrap()) };
         }
     }
@@ -471,4 +478,69 @@ fn l2_persist_knobs() {
     r.ctx.reset(0, false);
     r.submit(0..1).unwrap();
     assert_eq!(*r.ctx.0.l2_persist.lock().unwrap(), vec![(0, 0, 0)]);
+}
+
+#[test]
+fn host_kv_reused() {
+    let _guard = MOCK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let ctx = tessera_gpukit::device::cached_context::<LaneMock>().unwrap();
+    ctx.0.unified.store(false, Ordering::SeqCst);
+    ctx.0.pin_calls.store(0, Ordering::SeqCst);
+    ctx.0.unpin_calls.store(0, Ordering::SeqCst);
+    ctx.0.peak_pins.store(0, Ordering::SeqCst);
+    let plan_with = |buf: u32| {
+        let slot = Slot::floats(buf, 128);
+        let mut buffers = vec![512; buf as usize + 1];
+        buffers[buf as usize] = 512;
+        let info = KeptInfo {
+            slots: 1,
+            context: 32,
+            width: 4,
+            page_rows: 16,
+            interleaved: false,
+            sparse: false,
+        };
+        Plan {
+            id: Plan::fresh(),
+            buffers,
+            zones: vec![0; buf as usize + 1],
+            kept: vec![(0, slot)],
+            kept_info: vec![info],
+            ..Plan::default()
+        }
+    };
+    let p1 = plan_with(0);
+    let s1 = p1.kept[0].1;
+    let mut r1 = Runner::<LaneMock>::new(p1, &Settings::default()).unwrap();
+    assert_eq!(r1.open_host_kv(2, 16, Backed::Own).unwrap(), HostPool::Own);
+    let ptr1 = r1.kv.host_ptr(s1);
+    assert_ne!(ptr1, 0);
+    assert_eq!(ctx.0.pin_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(ctx.0.unpin_calls.load(Ordering::SeqCst), 0);
+
+    // Reload with unchanged KV geometry reuses the pinned pool.
+    let saved = r1.take_host_kv().expect("host kv pool");
+    drop(r1);
+    assert_eq!(ctx.0.unpin_calls.load(Ordering::SeqCst), 0);
+
+    let p2 = plan_with(1);
+    let s2 = p2.kept[0].1;
+    let mut r2 = Runner::<LaneMock>::new(p2, &Settings::default()).unwrap();
+    r2.stash_host_kv(Some(saved));
+    assert_eq!(r2.open_host_kv(2, 16, Backed::Own).unwrap(), HostPool::Own);
+    assert_eq!(r2.kv.host_ptr(s2), ptr1);
+    assert_eq!(ctx.0.pin_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(ctx.0.unpin_calls.load(Ordering::SeqCst), 0);
+
+    // Changing pages unpins the old pool before pinning.
+    let saved = r2.take_host_kv().expect("host kv pool");
+    drop(r2);
+    let mut r3 = Runner::<LaneMock>::new(plan_with(0), &Settings::default()).unwrap();
+    r3.stash_host_kv(Some(saved));
+    assert_eq!(r3.open_host_kv(4, 16, Backed::Own).unwrap(), HostPool::Own);
+    assert_eq!(ctx.0.pin_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(ctx.0.unpin_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(ctx.0.peak_pins.load(Ordering::SeqCst), 1);
+    drop(r3);
+    assert_eq!(ctx.0.unpin_calls.load(Ordering::SeqCst), 2);
 }

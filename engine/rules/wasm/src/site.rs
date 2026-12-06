@@ -2,6 +2,7 @@
 
 use crate::abi::{Count, Entry, Input, Kept, Kind, Offer, Place, Scalar, Site};
 use crate::text::{Fixed, Text};
+use std::collections::HashSet;
 use tessera_graph::{Composite, DimName, Op, Pairs, PathSeg, Select, Stage};
 use tessera_lower::kernels::AllReduce;
 use tessera_lower::{Arg, Draft, Extent, Home, Read, T, Term, Tree, sites};
@@ -25,10 +26,27 @@ impl Reads {
     }
 }
 
+/// Resolved knobs declared by this module.
+fn module_knobs(tree: &Tree, allowed: &HashSet<String>) -> Vec<(String, u64)> {
+    if allowed.is_empty() {
+        return Vec::new();
+    }
+    tree.knobs
+        .resolved()
+        .into_iter()
+        .filter(|(k, _)| allowed.contains(k.as_str()))
+        .collect()
+}
+
 /// The site for `kind` at `at`, and its reads.
-pub(crate) fn find(tree: &Tree, at: T, kind: Kind) -> Option<(Site, Reads)> {
+pub(crate) fn find(
+    tree: &Tree,
+    at: T,
+    kind: Kind,
+    knobs: &HashSet<String>,
+) -> Option<(Site, Reads)> {
     let wanted = match kind {
-        Kind::Matmul => return matmul(tree, at),
+        Kind::Matmul => return matmul(tree, at, knobs),
         Kind::Mlp => Composite::Mlp,
         Kind::Moe => Composite::Moe,
         Kind::Attention => Composite::Attention,
@@ -59,7 +77,7 @@ pub(crate) fn find(tree: &Tree, at: T, kind: Kind) -> Option<(Site, Reads)> {
         kept,
         sums: reads.sums.iter().map(|t| tree.elements(*t)).collect(),
         scalars,
-        knobs: tree.knobs.resolved(),
+        knobs: module_knobs(tree, knobs),
     };
     Some((site, reads))
 }
@@ -93,14 +111,14 @@ fn scalars(tree: &Tree, nodes: Vec<T>) -> Vec<Scalar> {
     out
 }
 
-fn matmul(tree: &Tree, at: T) -> Option<(Site, Reads)> {
+fn matmul(tree: &Tree, at: T, knobs: &HashSet<String>) -> Option<(Site, Reads)> {
     let m: sites::Matmul = tree.site(at)?;
     let site = Site::Matmul {
         m: m.m,
         n: m.n,
         k: m.k,
         form: m.form.name().into(),
-        knobs: tree.knobs.resolved(),
+        knobs: module_knobs(tree, knobs),
     };
     let reads = Reads {
         nodes: vec![m.x, m.w],
