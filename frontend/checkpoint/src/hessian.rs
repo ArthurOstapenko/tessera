@@ -324,12 +324,13 @@ pub(crate) fn weights_id_bytes(config: &[u8], index: &[u8]) -> String {
 
 /// Lowercase hex SHA-256 of `parts` read one after another.
 pub fn sha256_hex(parts: &[&[u8]]) -> String {
-    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    use sha2::Digest as _;
+    let mut ctx = sha2::Sha256::new();
     for part in parts {
         ctx.update(part);
     }
     let mut out = String::with_capacity(64);
-    for b in ctx.finish().as_ref() {
+    for b in ctx.finalize() {
         use std::fmt::Write as _;
         let _ = write!(out, "{b:02x}");
     }

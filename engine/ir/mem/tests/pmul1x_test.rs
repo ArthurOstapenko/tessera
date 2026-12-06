@@ -1,12 +1,11 @@
 //! The E4M3 pmul1x codebook against the exlr8 format's test values.
 
-use ring::digest::{SHA256, digest};
+use sha2::{Digest, Sha256};
 use tessera_graph::{E4M3, F16};
 use tessera_mem::trellis::{Codebook, form_for_half, packed, parse_form_half};
 
 fn sha256(bytes: &[u8]) -> String {
-    digest(&SHA256, bytes)
-        .as_ref()
+    Sha256::digest(bytes)
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()

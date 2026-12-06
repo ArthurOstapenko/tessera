@@ -250,7 +250,7 @@ pub(crate) fn decode_opened(
 
 /// Reads a remote UTF-8 text file, or `None` on 404.
 fn fetch_text(url: &str) -> Result<Option<String>, Error> {
-    let resp = match ureq::get(url).call() {
+    let resp = match tessera_http::client::AGENT.get(url).call() {
         Ok(resp) => resp,
         Err(ureq::Error::Status(404, _)) => return Ok(None),
         Err(e) => return Err(Error::Net(format!("{url}: {e}"))),

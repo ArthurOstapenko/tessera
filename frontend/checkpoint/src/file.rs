@@ -153,7 +153,11 @@ fn fetch_opt(url: &str, start: u64, len: u64, exact: bool) -> Result<Option<Remo
         .and_then(|end| end.checked_sub(1))
         .ok_or_else(|| net(&"byte range overflow"))?;
     let range = format!("bytes={start}-{last}");
-    let resp = match ureq::get(url).set("Range", &range).call() {
+    let resp = match tessera_http::client::AGENT
+        .get(url)
+        .set("Range", &range)
+        .call()
+    {
         Ok(resp) => resp,
         Err(ureq::Error::Status(404, _)) => return Ok(None),
         Err(e) => return Err(net(&e)),

@@ -227,7 +227,7 @@ fn sweep(
 /// Checks health, warms up, then sweeps each client count.
 pub fn run(config: &Config) -> Result<Report, Failure> {
     config.validate()?;
-    let agent = ureq::AgentBuilder::new()
+    let agent = tessera_http::client::builder()
         .timeout_connect(Duration::from_secs(5))
         .timeout_write(Duration::from_secs(10))
         .build();
