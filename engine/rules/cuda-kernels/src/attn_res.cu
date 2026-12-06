@@ -271,17 +271,29 @@ TESSERA_FN void attn_res_run(const float* joined, const float* partial, const fl
         inv_rms = rsqrtf(tot_sq / float(width) + eps);
     }
 
-    for (u32 d = 0u; d < prev; d++) {
-        float acc[NQ] = {};
-        u64 j_off = j_row + u64(d) * width;
+    constexpr u32 D_TILE = 4u;
+    for (u32 d0 = 0u; d0 < prev; d0 += D_TILE) {
+        float acc[D_TILE][NQ] = {};
         for (u32 c = tid * 4u; c < width; c += AR_TH * 4u) {
-            float4 jv = *reinterpret_cast<const float4*>(joined + j_off + c);
+            float4 qv[NQ];
 #pragma unroll
             for (u32 q = 0u; q < NQ; q++) {
-                acc[q] += ar_dot4(jv, ar_load_q4(query, qb, u64(q) * width + c, q_bf16));
+                qv[q] = ar_load_q4(query, qb, u64(q) * width + c, q_bf16);
+            }
+#pragma unroll
+            for (u32 di = 0u; di < D_TILE; di++) {
+                u32 d = d0 + di;
+                if (d < prev) {
+                    float4 jv = *reinterpret_cast<const float4*>(joined + j_row + u64(d) * width + c);
+#pragma unroll
+                    for (u32 q = 0u; q < NQ; q++) acc[di][q] += ar_dot4(jv, qv[q]);
+                }
             }
         }
-        ar_store_red<NQ>(acc, sg, lane, d, red);
+#pragma unroll
+        for (u32 di = 0u; di < D_TILE; di++) {
+            if (d0 + di < prev) ar_store_red<NQ>(acc[di], sg, lane, d0 + di, red);
+        }
     }
     {
         float acc[NQ] = {};

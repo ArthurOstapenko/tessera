@@ -129,3 +129,42 @@ fn release_ep_m8() {
 fn release_ep_m32() {
     release_ep_rows(32);
 }
+
+/// Wide `attn_res` picks 16x2/16x4 defines and clears sm_100 n3 bounds.
+#[test]
+fn attn_res_wide() {
+    use tessera_lower::{Site, Source, form::F32_FORM};
+    use tessera_testkit::graphs::{AttnRes, attn_res};
+    let p = Pins::default().pin("q", BF16_FORM);
+    let p = p.site(Site::Router, F32_FORM);
+    for (arch, width, queries, knob, (w, t, n3)) in [
+        ("sm_100", 2304, 3, "", (9, 2, 3)),
+        ("sm_100", 3072, 3, "", (16, 2, 0)),
+        ("sm_100", 7168, 1, "", (16, 4, 0)),
+        ("sm_100", 12288, 1, "", (16, 2, 0)),
+        ("sm_121", 7168, 1, "attn_res:warps=9", (9, 2, 0)),
+        ("sm_121", 7168, 1, "attn_res:reg_cache=8", (9, 2, 0)),
+        ("sm_121", 7168, 1, "attn_res:min_groups=4", (9, 2, 0)),
+        ("sm_100", 7168, 3, "attn_res:min_groups_n3=3", (9, 2, 3)),
+        ("sm_121", 7168, 1, "attn_res:wide_warps=14", (14, 4, 0)),
+    ] {
+        let plat = Platform::preset("cuda", arch).unwrap();
+        let mut dev = Device::default().on(plat).pinned(p.clone());
+        let _ = (!knob.is_empty()).then(|| dev.knobs.parse(knob).unwrap());
+        let g = attn_res(&AttnRes {
+            prev: 4,
+            width,
+            queries,
+            rms_last: true,
+            max_rows: 16,
+        });
+        let steps = lower(&g, 0, &[(Rows, 1)], &dev).unwrap().steps;
+        let s = steps.iter().find(|s| s.rule == "attn_res_cuda").unwrap();
+        let src = match s.kernel.source() {
+            Source::Fixed { text, .. } => format!("{text:?}"),
+            _ => String::new(),
+        };
+        let ok = |k, v| src.contains(&format!("#define AR_{k} {v}\\n"));
+        assert!(ok("WARPS", w) && ok("TRIPS", t) && ok("MIN_GROUPS_N3", n3));
+    }
+}

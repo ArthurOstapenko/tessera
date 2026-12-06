@@ -3,14 +3,21 @@
 use crate::mean::{peel_mix_concat, strip_reshapes};
 use tessera_graph::{Op, Order, Stage, View};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, plain, writable};
+use tessera_lower::module::Target;
 use tessera_lower::{
-    Arg, Draft, Extent, GUESS, Kernel, Launch, Load, Shape, Step, T, Term, Tree, load_key,
+    Arg, Draft, Extent, GUESS, Kernel, Knobs, Launch, Load, Shape, Step, T, Term, Tree, load_key,
 };
 
 /// One depth per lane in the score reduction.
 const MAX_PREV: usize = 31;
 const WIDE: usize = 4;
 const LANES: usize = 32;
+
+tessera_knobs::knob_table! {
+    kernel "attn_res" as PlanTune;
+    wide_warps = 16, knob 1..=32;
+    wide_trips = 4, knob 1..=63;
+}
 
 tessera_lower::kernel_base! {
     abstract {
@@ -34,18 +41,35 @@ tessera_lower::kernel_base! {
     }
 }
 
-/// The launch shape comes from the lane group count.
+/// The launch shape and wide check read warps and trips.
 const fn required(_: &Port) -> &'static [&'static str] {
-    &["warps"]
+    &["warps", "trips"]
 }
 
-/// Lane groups in one thread group.
-fn groups(tune: Tune) -> usize {
-    tune.warps()
-}
-
-fn threads(tune: Tune) -> usize {
-    groups(tune) * LANES
+/// Picks wide warps and trips past narrow register cache.
+fn pick_tune(port: &'static Port, knobs: &Knobs, target: &Target, width: usize) -> Tune {
+    let mut tune = port.tune(knobs, target);
+    let idx = |name| tessera_lower::module::at(&DEFINES, name);
+    let set = |i| {
+        port.module
+            .value(&port.defines[i], knobs, target)
+            .is_some_and(|(_, s)| s)
+    };
+    let (wi, ti, ni) = (idx("warps"), idx("trips"), idx("min_groups_n3"));
+    if (0..DEFINES.len()).any(set) || width <= tune.warps() * LANES * WIDE * tune.trips() {
+        return tune;
+    }
+    let plan = PlanTune::at(knobs, *target);
+    let (w, max_t) = (plan.wide_warps(), plan.wide_trips());
+    // Use 2 trips for <=4096 or fallback widths.
+    let cap = w * LANES * WIDE;
+    let t = match width <= cap * 2 || width > cap * max_t {
+        true => 2.min(max_t),
+        false => max_t,
+    };
+    (tune.0.0[wi], tune.0.0[ti]) = (Some(w), Some(t));
+    tune.0.0[ni] = tune.0.0[ni].map(|_| 0);
+    tune
 }
 
 /// Fused depth attention residual in one backend's file.
@@ -58,7 +82,7 @@ fn threads(tune: Tune) -> usize {
     order = Order::PerConfig,
     accepts = attn_res_accepts,
     emits = attn_res_emits,
-    needs = self.port.module.needs(self.group_bytes(), threads(self.tune)),
+    needs = self.port.module.needs(self.group_bytes(), self.tune.warps() * LANES),
     source = self.port.source(self.tune, self.port.entries[self.pick()]),
     launches = attn_res_launches,
     load = attn_res_load,
@@ -77,8 +101,7 @@ impl AttnRes {
 
     /// Aligned `red`, `rms_red`, and port query bytes.
     fn group_bytes(&self) -> usize {
-        let queries = self.spec.queries;
-        let warps = groups(self.tune);
+        let (queries, warps) = (self.spec.queries, self.tune.warps());
         let raw = 4 * (warps * LANES * queries + warps) + self.port.query_bytes * queries;
         raw.next_multiple_of(16)
     }
@@ -93,18 +116,18 @@ fn attn_res_emits(_: &AttnRes, form: &dyn Stored) -> bool {
 }
 
 fn attn_res_launches(k: &AttnRes, step: &Step) -> Vec<Launch> {
-    k.spec.launches(step, threads(k.tune))
+    k.spec.launches(step, k.tune.warps() * LANES)
 }
 
 fn attn_res_load(k: &AttnRes, _: usize) -> Option<Load> {
-    k.spec.load(threads(k.tune), k.group_bytes() as f64)
+    k.spec.load(k.tune.warps() * LANES, k.group_bytes() as f64)
 }
 
 /// Drafts the fused kernel with `port`'s file.
 pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft>, String>> {
     let site = match_attn_res(tree, at, MAX_PREV, WIDE)?;
     let target = crate::plan_target(tree, site.outer.most());
-    let tune = port.tune(&tree.knobs, &target);
+    let tune = pick_tune(port, &tree.knobs, &target, site.width);
     Some(Ok(site.drafts(|spec| AttnRes { spec, port, tune })))
 }
 
