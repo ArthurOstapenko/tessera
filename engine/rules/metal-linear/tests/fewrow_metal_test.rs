@@ -84,6 +84,20 @@ fn fewrow_plans() {
         let picked = names(&linear(2048, 4096, plain), rows, dev);
         assert!(!picked.contains(&"fewrow_metal_bf16"), "{picked:?}");
     }
+    // Plan Rows (24) wins over local rows (12).
+    let g = tessera_testkit::freeze_local_rows(linear(2048, 4096, plain), 12);
+    for (spec, want) in [
+        ("fewrow_metal:min_rows=16,rows=24,chip=apple9", false),
+        ("fewrow_metal:min_rows=16,rows=12,chip=apple9", true),
+    ] {
+        let mut d = favored.clone();
+        d.knobs.parse(spec).unwrap();
+        assert_eq!(
+            names(&g, 24, &d).contains(&"fewrow_metal_bf16"),
+            want,
+            "{spec}"
+        );
+    }
 }
 
 #[test]

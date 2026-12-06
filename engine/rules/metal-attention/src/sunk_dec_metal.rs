@@ -6,7 +6,6 @@ use tessera_attention::listed::Sizes;
 use tessera_graph::Order;
 use tessera_lower::Backend;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
-use tessera_lower::module::Target;
 use tessera_lower::{
     Arg, Draft, Kernel, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T, Tree,
 };
@@ -342,11 +341,7 @@ pub(crate) fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let sizes = sunk.0;
     let lists = sizes.len / sizes.width;
     let rows = lists / sizes.heads;
-    let target = Target {
-        rows: rows as u64,
-        chip: &tree.chip,
-    };
-    let tune = Tune::at(&tree.knobs, target);
+    let tune = Tune::at(&tree.knobs, tessera_lower::plan_target(tree, rows));
     let kv_fmt = fits(&sizes, tune.min_keys())?;
     let [q, k, v, slots, pos, sinks, rel] = reads;
     let (rel_a, rel_b, rel_mode) = match rel {

@@ -291,21 +291,80 @@ fn knobs_scoped_rows_chip() {
     let g_pick = picked_trellis([8, 2, INP as u64, OUT as u64], true, false, 0);
     let mut k_pick = Knobs::default();
     k_pick
-        .parse("picked_trellis_metal:group_min_rows=4,rows=8,chip=apple9")
+        .parse("picked_trellis_metal:group_min_rows=4,rows=4,chip=apple9")
         .unwrap();
-    let pick_at = |arch: &str, rows: u64| {
-        let dev = metal_dev(arch, PICKED_RULE, "trellis_k3_pmcgx", k_pick.clone());
+    let pick_at = |arch: &str, rows: u64, k: &Knobs| {
+        let dev = metal_dev(arch, PICKED_RULE, "trellis_k3_pmcgx", k.clone());
         rule_entries(
             &lower(&g_pick, 0, &[(Rows, rows)], &dev).unwrap(),
             PICKED_RULE,
         )
     };
     assert_eq!(
-        pick_at("apple9", 4),
+        pick_at("apple9", 4, &k_pick),
         ["tm_pick_group", "tm_pickgrp_pmcgx_t"]
     );
-    assert_eq!(pick_at("apple8", 4), ["tm_pickmix_pmcgx_t"]);
-    assert_eq!(pick_at("apple9", 5), ["tm_pickmix_pmcgx_t"]);
+    assert_eq!(pick_at("apple8", 4, &k_pick), ["tm_pickmix_pmcgx_t"]);
+    assert_eq!(pick_at("apple9", 5, &k_pick), ["tm_pickmix_pmcgx_t"]);
+
+    // Expert-row count (8) must not match plan Rows (4).
+    let mut k_local = Knobs::default();
+    k_local
+        .parse("picked_trellis_metal:group_min_rows=4,rows=8,chip=apple9")
+        .unwrap();
+    assert_eq!(pick_at("apple9", 4, &k_local), ["tm_pickmix_pmcgx_t"]);
+
+    // Both dense paths scope by plan Rows (48 vs 24).
+    let m = Model::new(vec![
+        Dim::bounded(Rows, 128),
+        Dim::fixed(Hidden, INP as u64),
+        Dim::fixed(Ffn, OUT as u64),
+    ]);
+    let w: DenseWeights = tessera_trace::declare(&m);
+    let [x] = m.entry(
+        EntryKind::Forward,
+        [Port {
+            role: Role::Logits,
+            ty: TensorType::new([Rows, Hidden], DType::F32),
+        }],
+    );
+    let y = x
+        .mul_vector(&w.su)
+        .hadamard(128)
+        .matmul(&w.w)
+        .hadamard(128)
+        .add_vector(&w.sv);
+    for (label, g) in [
+        (
+            "rotated",
+            tessera_testkit::freeze_local_rows(dense_graph(1), 24),
+        ),
+        (
+            "unscaled",
+            tessera_testkit::freeze_local_rows(m.finish([(Role::Logits, &y)]), 24),
+        ),
+    ] {
+        for (spec, want) in [
+            (
+                "trellis_metal:mid_rows=24,rows=48,chip=apple9",
+                &["tm_pmcgx_k3_pf16"][..],
+            ),
+            (
+                "trellis_metal:mid_rows=24,rows=24,chip=apple9",
+                &["tm_turn_in_pf", "tm_pmcgx_k3_pf32"][..],
+            ),
+        ] {
+            let mut k = Knobs::default();
+            k.parse(spec).unwrap();
+            let dev = metal_dev("apple9", RULE, "trellis_k3_pmcgx", k);
+            let plan = lower(&g, 0, &[(Rows, 48)], &dev).unwrap();
+            assert!(
+                plan.steps.iter().all(|s| s.rule != "hadamard"),
+                "{label} {spec}"
+            );
+            assert_eq!(entries(&plan), want, "{label} {spec}");
+        }
+    }
 }
 
 #[test]

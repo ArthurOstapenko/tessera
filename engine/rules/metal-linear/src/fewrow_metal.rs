@@ -3,9 +3,9 @@
 use tessera_graph::Order;
 use tessera_linear::Product;
 use tessera_lower::form::{BF16_FORM, F32_FORM};
-use tessera_lower::module::Target;
 use tessera_lower::{
     Backend, Compute, Draft, GUESS, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Tree,
+    plan_target,
 };
 
 use crate::tiled_metal::matmul_node;
@@ -141,13 +141,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if tree.compute_at(matmul_node(tree, at)?) != Compute::Exact {
         return None;
     }
-    let tune = Tune::at(
-        &tree.knobs,
-        Target {
-            rows: product.m as u64,
-            chip: &tree.chip,
-        },
-    );
+    let tune = Tune::at(&tree.knobs, plan_target(tree, product.m));
     let (cols, splits) = (tune.cols(), tune.splits());
     let plain = product.picked.is_none()
         && product.near.is_none()

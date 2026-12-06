@@ -4,7 +4,6 @@ use crate::indexer_metal::{k_fmt_idx, kept_params, plain_fmt};
 use tessera_codegen::kept::{Dense, Layout};
 use tessera_graph::{Op, Order, View};
 use tessera_lower::form::{Load as Stored, kv_read, plain, writable};
-use tessera_lower::module::Target;
 use tessera_lower::{
     Arg, Draft, Extent, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term, Tree,
 };
@@ -371,11 +370,12 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let keys = tree.node(k).extents[1];
     let hgroups = heads.div_ceil(group_heads);
     let seen = picks.min(keys.most());
-    let target = Target {
-        rows: rows as u64,
-        chip: &tree.chip,
-    };
-    let splits = split_kv(Tune::at(&tree.knobs, target), rows, hgroups, seen);
+    let splits = split_kv(
+        Tune::at(&tree.knobs, tessera_lower::plan_target(tree, rows)),
+        rows,
+        hgroups,
+        seen,
+    );
     let spec = Spec {
         rows,
         keys,

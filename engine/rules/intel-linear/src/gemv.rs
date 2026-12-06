@@ -1,14 +1,13 @@
 //! Intel Xe2 SIMD16 decode GEMV lowering rule.
 
-use tessera_device::epilogue::{has_bias2, has_other, rocm_o_bf16};
+use tessera_device::epilogue::rocm_o_bf16;
 use tessera_device::f32_only;
 use tessera_graph::{Op, Order};
 use tessera_linear::io::{epi_accepts, push_epi_reads, weight_x_accepts};
 use tessera_linear::{MmDims, match_epi_site};
 use tessera_lower::form::Load as Stored;
-use tessera_lower::module::Target;
 use tessera_lower::{
-    Arg, Backend, Draft, Kernel, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T, Term, Tree,
+    Backend, Draft, Kernel, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T, Term, Tree,
 };
 
 const COMMON: &str = include_str!("common.kernel");
@@ -203,27 +202,7 @@ fn gemv_load(k: &IntelGemv, _: usize) -> Option<Load> {
 }
 
 fn gemv_launches(k: &IntelGemv, step: &Step) -> Vec<Launch> {
-    let other = if has_other(k.mode) {
-        step.read(2)
-    } else {
-        step.read(0)
-    };
-    let bias = if has_bias2(k.mode) {
-        step.read(3)
-    } else {
-        step.read(0)
-    };
-    let args = vec![
-        step.read(0),
-        step.read(1),
-        other,
-        bias,
-        step.out(),
-        Arg::count(k.m),
-        Arg::count(k.n),
-        Arg::count(k.k),
-        Arg::value(&k.mode),
-    ];
+    let args = crate::linear_args(step, k.mode, [k.m, k.n, k.k]);
     vec![Launch {
         args,
         shape: gemv_shape(k),
@@ -264,11 +243,7 @@ fn check_gemv(tree: &Tree, mat: T) -> Option<Result<GemvSite, String>> {
         return None;
     }
     let m = elems / k;
-    let target = Target {
-        rows: m as u64,
-        chip: &tree.chip,
-    };
-    let tune = Tune::at(&tree.knobs, target);
+    let tune = Tune::at(&tree.knobs, tessera_lower::plan_target(tree, m));
     if m == 0 || m > tune.max_m() {
         return None;
     }

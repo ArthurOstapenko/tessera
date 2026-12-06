@@ -719,38 +719,40 @@ fn knobs_override_schedule() {
 fn knobs_scoped_rows_chip() {
     let c = case(Mask::Causal, 24, 8, 2, 64, true);
     let g = trace_decode(c, 512);
-    let mut knobs = Knobs::default();
-    knobs
-        .parse("sunk_dec_metal:splits=12,rows=1,chip=apple9")
-        .unwrap();
-    knobs
-        .parse("sunk_dec_metal:bq32=1,rows=1,chip=apple9")
-        .unwrap();
-
-    let run_spec = |arch: &str, rows: u32, knobs: &Knobs| {
+    let run_spec = |graph: &Graph, arch: &str, rows: u32, specs: &[&str]| {
         let mut p = apple_m4_pro();
         p.arch = arch.into();
         let mut dev = Device::guess(&host())
             .on(p)
             .pinned(Pins::all(BF16_FORM).kept(BF16_FORM))
             .favoring("flash_sunk_metal");
-        dev.knobs = knobs.clone();
-        let plan = lower(&g, 0, &step_dims(&[(0, 512, rows)], 512), &dev).unwrap();
-        decode_spec(&plan)
+        for spec in specs {
+            dev.knobs.parse(spec).unwrap();
+        }
+        decode_spec(&lower(graph, 0, &step_dims(&[(0, 512, rows)], 512), &dev).unwrap())
     };
-    let none = Knobs::default();
-
-    // Matching (rows, chip) applies splits=12 and bq32=1.
+    let specs = &[
+        "sunk_dec_metal:splits=12,rows=1,chip=apple9",
+        "sunk_dec_metal:bq32=1,rows=1,chip=apple9",
+    ];
     assert_eq!(
-        run_spec("apple9", 1, &knobs),
+        run_spec(&g, "apple9", 1, specs),
         (12, "sunk_dec_metal_q32".into())
     );
+    assert_eq!(
+        run_spec(&g, "apple8", 1, specs),
+        run_spec(&g, "apple8", 1, &[])
+    );
+    assert_eq!(
+        run_spec(&g, "apple9", 4, specs),
+        run_spec(&g, "apple9", 4, &[])
+    );
 
-    // Non-matching chip falls back to defaults.
-    assert_eq!(run_spec("apple8", 1, &knobs), run_spec("apple8", 1, &none));
-
-    // Non-matching rows falls back to defaults.
-    assert_eq!(run_spec("apple9", 4, &knobs), run_spec("apple9", 4, &none));
+    // Plan Rows (4) wins over local rows (1).
+    let g_fixed = tessera_testkit::freeze_local_rows(g, 1);
+    let r = |spec| run_spec(&g_fixed, "apple9", 4, &[spec]).0;
+    assert_eq!(r("sunk_dec_metal:splits=12,rows=4,chip=apple9"), 12);
+    assert_ne!(r("sunk_dec_metal:splits=12,rows=1,chip=apple9"), 12);
 }
 
 #[test]

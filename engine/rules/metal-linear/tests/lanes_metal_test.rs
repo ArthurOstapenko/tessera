@@ -541,4 +541,24 @@ fn cap_follows_matmul() {
     assert_eq!(exact_mm, ["lanes_metal"], "Exact matmul, Bf16 tail");
     let bf16_mm = rules_at(Compute::Exact, Compute::Bf16);
     assert!(!bf16_mm.contains(&"lanes_metal"), "Bf16 matmul, Exact tail");
+    // Plan Rows (16) wins over local rows (2).
+    let g = tessera_testkit::freeze_local_rows(linear(256, 771), 2);
+    let mut plat = Platform::assumed(Limits::assumed());
+    (plat.backend, plat.arch, plat.units) = ("metal".into(), "apple9".into(), 20);
+    for (spec, want) in [
+        ("lanes_metal:max_rows=1,rows=16,chip=apple9", false),
+        ("lanes_metal:max_rows=1,rows=2,chip=apple9", true),
+    ] {
+        let mut d = Device::guess(&host())
+            .on(plat.clone())
+            .favoring("lanes_metal")
+            .pinned(Pins::all(BF16_FORM));
+        d.knobs.parse(spec).unwrap();
+        let steps = lower(&g, 0, &[(Rows, 16)], &d).unwrap().steps;
+        assert_eq!(
+            steps.iter().any(|s| s.rule == "lanes_metal"),
+            want,
+            "{spec}"
+        );
+    }
 }

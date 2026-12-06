@@ -4,7 +4,6 @@ use tessera_attention::indexer::{Sizes, find_site};
 use tessera_codegen::kept::Layout;
 use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
-use tessera_lower::module::Target;
 use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Tree};
 
 const THREADS: usize = 128;
@@ -78,11 +77,7 @@ fn pick_entry(dim: usize, k_form: &dyn Stored) -> Option<(&'static str, usize)> 
 }
 
 fn tile_keys(s: &Sizes, tree: &Tree) -> usize {
-    let target = Target {
-        rows: s.rows as u64,
-        chip: &tree.chip,
-    };
-    let tune = Tune::at(&tree.knobs, target);
+    let tune = Tune::at(&tree.knobs, tessera_lower::plan_target(tree, s.rows));
     if let Some(forced) = tune.tile_keys() {
         return forced;
     }

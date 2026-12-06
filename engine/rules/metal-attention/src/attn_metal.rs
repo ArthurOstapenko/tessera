@@ -4,7 +4,6 @@ use tessera_codegen::kept::{Dense, Layout};
 use tessera_graph::{Mask, Op, Order};
 use tessera_lower::Backend;
 use tessera_lower::form::Load as Stored;
-use tessera_lower::module::Target;
 use tessera_lower::{
     Arg, Draft, Extent, Kernel, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T, Term, Tree,
 };
@@ -429,11 +428,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         };
     kept_params(kept, context)?;
 
-    let target = Target {
-        rows: rows as u64,
-        chip: &tree.chip,
-    };
-    let tune = Tune::at(&tree.knobs, target);
+    let tune = Tune::at(&tree.knobs, tessera_lower::plan_target(tree, rows));
     let prefill = rows >= tune.prefill_min_rows();
     // Dense width-128 f32/bf16 prefill defers to flash_sunk_metal.
     if prefill && kept.name() == "dense" && width == 128 && matches!(kv_form.name(), "f32" | "bf16")

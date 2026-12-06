@@ -6,9 +6,8 @@ use tessera_graph::Order;
 use tessera_linear::{Product, Variant};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
 use tessera_lower::kernels::finish;
-use tessera_lower::module::Target;
 use tessera_lower::{
-    Backend, Compute, Draft, GUESS, Kernel, Launch, Load, Needs, Shape, Step, T, Tree,
+    Backend, Compute, Draft, GUESS, Kernel, Launch, Load, Needs, Shape, Step, T, Tree, plan_target,
 };
 
 use crate::tiled_metal::matmul_node;
@@ -502,11 +501,7 @@ fn pick_mode(tune: Tune<'_>, m: usize, n: usize, k: usize) -> Mode {
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (product, reads) = Product::find(tree, at)?;
-    let target = Target {
-        rows: product.m as u64,
-        chip: &tree.chip,
-    };
-    let tune = Tune::at(&tree.knobs, target);
+    let tune = Tune::at(&tree.knobs, plan_target(tree, product.m));
     let mm = matmul_node(tree, at)?;
     let cap = tune.max_rows(|| match tree.compute_at(mm) {
         Compute::Exact => EXACT_ROWS,

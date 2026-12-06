@@ -4,7 +4,6 @@ use tessera_codegen::kept::{Dense, Layout};
 use tessera_device::f32_only;
 use tessera_graph::{Mask, Op, Order};
 use tessera_lower::form::Load as Stored;
-use tessera_lower::module::Target;
 use tessera_lower::{
     Arg, Backend, Draft, Extent, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term,
     Tree,
@@ -365,11 +364,7 @@ fn propose_intel_attn(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         return None;
     }
     let kept = KeptInfo::resolve(tree, k, v, most)?;
-    let target = Target {
-        rows: rows as u64,
-        chip: &tree.chip,
-    };
-    let tune = Tune::at(&tree.knobs, target);
+    let tune = Tune::at(&tree.knobs, tessera_lower::plan_target(tree, rows));
     let prefill = rows >= tune.prefill_min_rows();
     let keys = tree.node(k).extents[1];
     let splits = if prefill {
