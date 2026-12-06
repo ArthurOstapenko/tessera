@@ -355,4 +355,57 @@ fn rocm_rdna4_selection() {
         why.contains("rocm_gemv_g12") && why.contains("requires f32 io and leaf weight"),
         "missing rocm_gemv_g12 why: {why}"
     );
+    let dev_i4 = Device::default()
+        .on(rdna4.clone())
+        .pinned(Pins::all(named("int4_g32").unwrap()));
+    let p_iu8 = lower(&linear(&rows, 512, 2048), 0, &[(Rows, 256)], &dev_i4).unwrap();
+    assert_eq!(p_iu8.steps[0].kernel.name(), "rocm_quant_q8");
+    let Source::Fixed { entry, .. } = p_iu8.steps[1].kernel.source() else {
+        panic!("not fixed");
+    };
+    assert!(entry.starts_with("rocm_mm_int4_iu8_"), "got {entry}");
+    let dev_r3 = Device::default()
+        .on(rdna3_platform())
+        .pinned(Pins::all(named("int4_g32").unwrap()));
+    let p_r3 = lower(&linear(&rows, 512, 2048), 0, &[(Rows, 256)], &dev_r3).unwrap();
+    assert_ne!(p_r3.steps[0].kernel.name(), "rocm_quant_q8");
+
+    let g_i4_160 = linear(&rows, 160, 2048);
+    let l_i4_r4 = lower(&g_i4_160, 0, &[(Rows, 64)], &dev_i4).unwrap().steps[0]
+        .kernel
+        .load(0)
+        .unwrap();
+    let l_i4_r3 = lower(&g_i4_160, 0, &[(Rows, 64)], &dev_r3).unwrap().steps[0]
+        .kernel
+        .load(0)
+        .unwrap();
+    assert_eq!((l_i4_r4.trips, l_i4_r4.group_bytes), (3.0, 16_384.0));
+    assert_eq!((l_i4_r3.trips, l_i4_r3.group_bytes), (5.0, 16_384.0));
+
+    let mxfp8_pins = Pins::all(mxfp8);
+    let dev_mx_r4 = Device::default().on(rdna4).pinned(mxfp8_pins.clone());
+    let dev_mx_r3 = Device::default().on(rdna3_platform()).pinned(mxfp8_pins);
+    for (m, n, want_r4, want_r3) in [
+        (16u64, 4096u64, (11_520usize, 4.0), (10_240usize, 8.0)),
+        (16, 8192, (11_520, 16.0), (10_240, 32.0)),
+        (64, 512, (18_432, 2.0), (12_288, 4.0)),
+        (64, 2048, (18_432, 16.0), (12_288, 32.0)),
+        (256, 4096, (27_648, 16.0), (18_432, 32.0)),
+    ] {
+        let g = linear(&rows, 1024, n);
+        let k4 = &lower(&g, 0, &[(Rows, m)], &dev_mx_r4).unwrap().steps[0].kernel;
+        let k3 = &lower(&g, 0, &[(Rows, m)], &dev_mx_r3).unwrap().steps[0].kernel;
+        let l4 = k4.load(0).unwrap();
+        let l3 = k3.load(0).unwrap();
+        assert_eq!(
+            (k4.needs().group_bytes, l4.group_bytes as usize, l4.trips),
+            (want_r4.0, want_r4.0, want_r4.1),
+            "r4 m={m} n={n}"
+        );
+        assert_eq!(
+            (k3.needs().group_bytes, l3.group_bytes as usize, l3.trips),
+            (want_r3.0, want_r3.0, want_r3.1),
+            "r3 m={m} n={n}"
+        );
+    }
 }

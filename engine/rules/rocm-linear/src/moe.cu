@@ -163,12 +163,8 @@ TESSERA_FN u32 rocm_f16_to_e4m3(u32 h) {
 // Packs two E4M3-rounded f16 values into two E4M3 bytes.
 TESSERA_FN u16 rocm_pack_e4m3x2(u32 h2) {
 #if defined(__GFX12__)
-    float a = static_cast<float>(__builtin_bit_cast(_Float16, static_cast<u16>(h2 & 0xFFFFu)));
-    float b = static_cast<float>(__builtin_bit_cast(_Float16, static_cast<u16>(h2 >> 16u)));
-    auto clamp_e4m3 = [](float x) {
-        return x > 448.0f ? 448.0f : (x < -448.0f ? -448.0f : x);
-    };
-    return static_cast<u16>(__builtin_amdgcn_cvt_pk_fp8_f32(clamp_e4m3(a), clamp_e4m3(b), 0u, false));
+    return prim::to_e4m3x2(prim::from_fp16(static_cast<u16>(h2)),
+                           prim::from_fp16(static_cast<u16>(h2 >> 16u)));
 #else
     return static_cast<u16>(rocm_f16_to_e4m3(h2 & 0xFFFFu) | (rocm_f16_to_e4m3(h2 >> 16u) << 8u));
 #endif
