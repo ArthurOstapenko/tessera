@@ -1,13 +1,12 @@
 {
   "templates": {
-    "compact_effort": "{%- set valid = ('xhigh', 'high', 'low', 'off') -%}{%- if enable_thinking is defined and enable_thinking is not boolean -%}{{ raise_exception('enable_thinking must be bool') }}{%- endif -%}{%- if reasoning_effort is defined and reasoning_effort not in valid -%}{{ raise_exception('invalid effort: ' ~ reasoning_effort) }}{%- endif -%}{%- if enable_thinking is defined and reasoning_effort is defined -%}{%- if (enable_thinking is false and reasoning_effort != 'off') or (enable_thinking is true and reasoning_effort == 'off') -%}{{ raise_exception('conflicting thinking options') }}{%- endif -%}{%- endif -%}{%- set eff = reasoning_effort if reasoning_effort is defined else ('off' if enable_thinking is defined and enable_thinking is false else 'high') -%}{%- set keep = preserve_thinking if preserve_thinking is defined and preserve_thinking is boolean else false -%}effort={{ eff }};{%- if tools -%}{%- for t in tools | sort(attribute='function.name') -%}<tool_call><function={{ t.function.name }}>{%- for k, v in t.function.parameters | items -%}[{{ k }}={{ v }}]{%- endfor -%}{%- endfor -%}{%- endif -%}{%- for m in messages -%}{%- if m.role == 'assistant' -%}{%- generation -%}{%- if keep and m.reasoning_content -%}<think>{{ m.reasoning_content }}</think>{%- endif -%}{{ m.content or '' }}{%- endgeneration -%}{%- elif m.role == 'tool' -%}<tool_response>{{ m.content }}</tool_response>{%- else -%}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{%- endif -%}{%- endfor -%}{%- if add_generation_prompt -%}<|im_start|>assistant\n{% if eff == 'off' %}<think></think>{% else %}<think>{% endif %}{%- endif -%}",
-    "inkling": "{%- set eff = reasoning_effort if reasoning_effort is defined else 0.9 -%}\n{%- if eff is string and eff not in [\"none\", \"low\"] %}{{ raise_exception(\"bad effort\") }}{% endif -%}\nThinking effort level: {{ {\"none\": 0, \"low\": 0.2}[eff] if eff is string else eff }}\n{%- if false %}<|content_invoke_tool_json|>{% endif %}"
+    "compact_off_effort": "{%- set valid = ('xhigh', 'high', 'low', 'off') -%}{%- if reasoning_effort is defined and reasoning_effort not in valid -%}{{ raise_exception('bad effort') }}{%- endif -%}{%- if enable_thinking is defined and reasoning_effort is defined -%}{%- if (enable_thinking is false and reasoning_effort != 'off') or (enable_thinking is true and reasoning_effort == 'off') -%}{{ raise_exception('conflict') }}{%- endif -%}{%- endif -%}{%- set eff = reasoning_effort if reasoning_effort is defined else ('off' if enable_thinking is defined and enable_thinking is false else 'high') -%}{%- set keep = preserve_thinking if preserve_thinking is defined and preserve_thinking is boolean else false -%}effort={{ eff }};{%- for m in messages -%}{% if m.role == 'assistant' %}{% if keep and m.reasoning_content %}<think>{{ m.reasoning_content }}</think>{% endif %}{{ m.content or '' }}{% endif %}{%- endfor -%}{%- if eff == 'off' %}<think></think>{% else %}<think>{% endif -%}{%- if false %}<tool_call><function={% endif -%}"
   },
   "cases": [
     {
       "kind": "check_effort",
-      "name": "check_effort_compact",
-      "template_ref": "compact_effort",
+      "name": "check_effort_compact_off",
+      "template_ref": "compact_off_effort",
       "efforts": [
         [
           "xhigh",
@@ -37,11 +36,69 @@
     },
     {
       "kind": "check_effort",
-      "name": "check_effort_inkling",
-      "template_ref": "inkling",
+      "name": "check_effort_hy4_hf",
+      "hf_fixture": "hy4",
+      "efforts": [
+        [
+          "high",
+          true
+        ],
+        [
+          "max",
+          true
+        ],
+        [
+          "low",
+          true
+        ],
+        [
+          "none",
+          true
+        ],
+        [
+          "bogus",
+          false
+        ]
+      ]
+    },
+    {
+      "kind": "check_effort",
+      "name": "check_effort_inkling2_hf",
+      "hf_fixture": "inkling2",
       "efforts": [
         [
           "0.5",
+          true
+        ],
+        [
+          "none",
+          true
+        ],
+        [
+          "low",
+          true
+        ],
+        [
+          "bogus",
+          false
+        ]
+      ]
+    },
+    {
+      "kind": "check_effort",
+      "name": "check_effort_qwen35_hf",
+      "hf_fixture": "qwen35",
+      "efforts": [
+        [
+          "xhigh",
+          true
+        ],
+        [
+          "medium",
+          true
+        ],
+        [
+          "low",
           true
         ],
         [

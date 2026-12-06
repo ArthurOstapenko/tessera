@@ -567,6 +567,7 @@ impl Template {
         env.set_syntax(syntax);
         // Templates call Python string methods: split, strip, startswith.
         env.set_unknown_method_callback(unknown_method_callback);
+        env.set_formatter(crate::pyfloat::format_value);
         env.add_filter("tojson", tojson);
         env.add_function("strftime_now", move |format: &str| {
             strftime_now(&clock, format)

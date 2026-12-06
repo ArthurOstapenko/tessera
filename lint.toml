@@ -177,7 +177,7 @@ hash_comment_files = ["*.toml", "*.yml", "*.yaml", "*.sh", ".githooks/*", "tools
 # The code is pure Rust, apart from GPU kernels.
 file_types = [
     "*.rs", "*.metal", "*.cu", "*.cuh", "*.h", "*.kernel", "*.js",
-    "*.toml", "*.lock", "*.md", "*.txt", "*.json", "*.yml", "*.yaml",
+    "*.toml", "*.lock", "*.md", "*.txt", "*.json", "*.jinja", "*.yml", "*.yaml",
     "*.sh", ".githooks/*", ".gitignore", "LICENSE", "tools/scripts/ci-plan.jq",
     "tools/inspect/src/page.css", "tools/inspect/src/pump.js", "tools/publish/npm/tesserax.js",
 ]

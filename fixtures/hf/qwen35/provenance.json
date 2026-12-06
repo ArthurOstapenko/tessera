@@ -1,0 +1,36 @@
+{
+  "repo": "Qwen/Qwen3.8-27B",
+  "revision": "37561816e66b5b9153b1b64c10968c18c1e6f4a0",
+  "license": "apache-2.0",
+  "files": {
+    "chat_template.jinja": "af16f654968d47d09a6c604e00370b12dbc21f76456f59c9e98b82e84d9f6375",
+    "config.json": "191e0af232104ed8b65258cf3fb2b842e288008baca7633c11b82a1ac7203aab",
+    "generation_config.json": "e70c136c1b78ddc1fb0905bac8e733a4dc448d4f852a5dd75143fffc70be550e",
+    "tokenizer_config.json": "207c03c41a06a9c3b0cc527d8a56115159c1eac6b59a4ffae85b646e773d074e"
+  },
+  "transformers_version": "5.26.0",
+  "rendered": {
+    "rendered/simple.txt": {
+      "input": "fixtures/chat/simple.json",
+      "sha256": "2fb9d80f17896ef1943a492f0735df723b25781ee6fc09281806f2665996b251"
+    },
+    "rendered/simple_no_think.txt": {
+      "input": "fixtures/chat/simple.json",
+      "sha256": "657fe6d7831e7eb014896102e7e254ae0371599af55a34816dff6763765b370a",
+      "options": {
+        "enable_thinking": false
+      }
+    },
+    "rendered/simple_effort_low.txt": {
+      "input": "fixtures/chat/simple.json",
+      "sha256": "2a84512529c02eec955cf1e5bf663c4a503bb0227b6a5c0390ef7a5727a9f246",
+      "options": {
+        "reasoning_effort": "low"
+      }
+    },
+    "rendered/history.txt": {
+      "input": "fixtures/chat/history.json",
+      "sha256": "1539ee796fa4235e7d8e90ce99800e724f65c31d3482c88ad12024b41b4a3266"
+    }
+  }
+}

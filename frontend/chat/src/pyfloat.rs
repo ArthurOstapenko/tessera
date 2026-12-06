@@ -1,5 +1,25 @@
 //! Floats in the layout of Python `repr`.
 
+use minijinja::value::ValueKind;
+use minijinja::{Error, Output, State, Value};
+
+/// Formats finite floats as Python `repr` for template output.
+pub(crate) fn format_value(
+    out: &mut Output,
+    state: &mut State,
+    value: &Value,
+) -> Result<(), Error> {
+    if value.kind() == ValueKind::Number
+        && !value.is_integer()
+        && let Ok(f) = f64::try_from(value.clone())
+        && f.is_finite()
+        && let Ok(raw) = serde_json::to_string(&f)
+    {
+        return out.write_str(&repr(&raw)).map_err(Into::into);
+    }
+    minijinja::escape_formatter(out, state, value)
+}
+
 /// A finite `f64`'s JSON text, laid out as Python `repr`.
 pub(crate) fn repr(text: &str) -> String {
     let (mantissa, exp) = match text.split_once(['e', 'E']) {

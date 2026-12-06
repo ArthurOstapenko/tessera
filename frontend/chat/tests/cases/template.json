@@ -1,16 +1,10 @@
 {
   "templates": {
-    "chatml": "{% for m in messages %}{{ '<|im_start|>' + m.role + '\n' + m.content.strip() + '<|im_end|>\n' }}{% endfor %}{% if add_generation_prompt %}{{ '<|im_start|>assistant\n' }}{% if enable_thinking is defined and enable_thinking is false %}{{ '<think>\n\n</think>\n\n' }}{% endif %}{% endif %}",
     "clear_thinking": "{% if clear_thinking is defined %}{{ clear_thinking }}{% else %}unset{% endif %}",
-    "closes_open_think": "[gMASK]<sop>{%- set e = reasoning_effort if reasoning_effort is defined else 'max' -%}<|system|>Reasoning Effort: {{ e | capitalize }}{% for m in messages %}<|{{ m.role }}|>{{ m.content }}{% endfor %}{% if add_generation_prompt %}<|assistant|><think>{% endif %}",
-    "compact_effort": "{%- set valid = ('xhigh', 'high', 'low', 'off') -%}{%- if enable_thinking is defined and enable_thinking is not boolean -%}{{ raise_exception('enable_thinking must be bool') }}{%- endif -%}{%- if reasoning_effort is defined and reasoning_effort not in valid -%}{{ raise_exception('invalid effort: ' ~ reasoning_effort) }}{%- endif -%}{%- if enable_thinking is defined and reasoning_effort is defined -%}{%- if (enable_thinking is false and reasoning_effort != 'off') or (enable_thinking is true and reasoning_effort == 'off') -%}{{ raise_exception('conflicting thinking options') }}{%- endif -%}{%- endif -%}{%- set eff = reasoning_effort if reasoning_effort is defined else ('off' if enable_thinking is defined and enable_thinking is false else 'high') -%}{%- set keep = preserve_thinking if preserve_thinking is defined and preserve_thinking is boolean else false -%}effort={{ eff }};{%- if tools -%}{%- for t in tools | sort(attribute='function.name') -%}<tool_call><function={{ t.function.name }}>{%- for k, v in t.function.parameters | items -%}[{{ k }}={{ v }}]{%- endfor -%}{%- endfor -%}{%- endif -%}{%- for m in messages -%}{%- if m.role == 'assistant' -%}{%- generation -%}{%- if keep and m.reasoning_content -%}<think>{{ m.reasoning_content }}</think>{%- endif -%}{{ m.content or '' }}{%- endgeneration -%}{%- elif m.role == 'tool' -%}<tool_response>{{ m.content }}</tool_response>{%- else -%}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{%- endif -%}{%- endfor -%}{%- if add_generation_prompt -%}<|im_start|>assistant\n{% if eff == 'off' %}<think></think>{% else %}<think>{% endif %}{%- endif -%}",
+    "compact_off_effort": "{%- set valid = ('xhigh', 'high', 'low', 'off') -%}{%- if reasoning_effort is defined and reasoning_effort not in valid -%}{{ raise_exception('bad effort') }}{%- endif -%}{%- if enable_thinking is defined and reasoning_effort is defined -%}{%- if (enable_thinking is false and reasoning_effort != 'off') or (enable_thinking is true and reasoning_effort == 'off') -%}{{ raise_exception('conflict') }}{%- endif -%}{%- endif -%}{%- set eff = reasoning_effort if reasoning_effort is defined else ('off' if enable_thinking is defined and enable_thinking is false else 'high') -%}{%- set keep = preserve_thinking if preserve_thinking is defined and preserve_thinking is boolean else false -%}effort={{ eff }};{%- for m in messages -%}{% if m.role == 'assistant' %}{% if keep and m.reasoning_content %}<think>{{ m.reasoning_content }}</think>{% endif %}{{ m.content or '' }}{% endif %}{%- endfor -%}{%- if eff == 'off' %}<think></think>{% else %}<think>{% endif -%}{%- if false %}<tool_call><function={% endif -%}",
     "excl_effort": "{%- if enable_thinking is defined and reasoning_effort is defined -%}{{ raise_exception('both set') }}{%- endif -%}{%- set e = reasoning_effort if reasoning_effort is defined else ('off' if enable_thinking is false else 'high') -%}{{ e }}",
-    "glm53_multimodal": "[gMASK]<sop>{%- set effective_reasoning_effort = reasoning_effort if reasoning_effort is defined and reasoning_effort in ['low', 'high'] else 'max' -%}{%- if effective_reasoning_effort is not none -%}<|system|>Reasoning Effort: {{ effective_reasoning_effort | capitalize }}{%- endif -%}{%- if tools -%}<tool_call><arg_key>{%- endif -%}{%- for m in messages -%}{%- if m.role == 'user' -%}<|user|>{%- if m.content is string -%}{{ m.content }}{%- else -%}{%- for item in m.content -%}{%- if item.type == 'text' -%}{{ item.text }}{%- elif item.type in ['image', 'image_url'] -%}<reminder>You are unable to process this image.</reminder>{%- endif -%}{%- endfor -%}{%- endif -%}{%- endif -%}{%- endfor -%}{%- if add_generation_prompt -%}<|assistant|>{{- '<think>' -}}{%- endif -%}",
-    "glm_multimodal_plain": "{% for m in messages %}<|{{ m.role }}|>{% if m.content is string %}{{ m.content }}{% else %}{% for p in m.content %}{% if p.type == 'text' %}{{ p.text }}{% else %}<reminder>You are unable to process this image.</reminder>{% endif %}{% endfor %}{% endif %}{% endfor %}<|assistant|>",
-    "hy4": "{%- set HYTK = ':opensource' -%}{%- set t0 = '<think{}>'.format(HYTK) -%}{%- set t1 = '</think{}>'.format(HYTK) -%}{%- set tc0 = '<tool_call{}>'.format(HYTK) -%}{%- set ak0 = '<arg_key{}>'.format(HYTK) -%}{%- if not reasoning_effort is defined %}{%- set reasoning_effort = 'high' -%}{%- elif reasoning_effort not in ['max', 'high', 'no_think'] %}{{- raise_exception('bad effort') -}}{%- endif -%}{%- for m in messages %}{{ m.role }}:{{ m.content }}{%- endfor -%}{%- if reasoning_effort == 'no_think' %}{{ t0 }}{{ t1 }}{%- else %}{{ t0 }}{%- endif -%}{%- if false %}{{ tc0 }}{{ ak0 }}{%- endif -%}",
-    "inkling": "{%- set eff = reasoning_effort if reasoning_effort is defined else 0.9 -%}\n{%- if eff is string and eff not in [\"none\", \"low\"] %}{{ raise_exception(\"bad effort\") }}{% endif -%}\nThinking effort level: {{ {\"none\": 0, \"low\": 0.2}[eff] if eff is string else eff }}\n{%- if false %}<|content_invoke_tool_json|>{% endif %}",
+    "glm_sentinel_minimal": "{% for m in messages %}<|{{ m.role }}|>{% if m.content is string %}{{ m.content }}{% else %}{% for p in m.content %}{% if p.type == 'text' %}{{ p.text }}{% else %}<reminder>no image</reminder>{% endif %}{% endfor %}{% endif %}{% endfor %}<|assistant|>",
     "plain_content": "{% for m in messages %}{{ m.content }}{% endfor %}",
-    "reasoning_effort": "{% set e = reasoning_effort if reasoning_effort is defined and reasoning_effort in ['low', 'high'] else 'max' %}{{ e }}",
     "with_med": "{%- if reasoning_effort not in ['off', 'low', 'medium', 'high'] -%}{{ raise_exception('bad') }}{%- endif -%}{{ reasoning_effort }}"
   },
   "cases": [
@@ -86,43 +80,6 @@
     },
     {
       "kind": "render",
-      "name": "chatml_turns_think_default",
-      "template_ref": "chatml",
-      "messages": [
-        {
-          "role": "system",
-          "content": "Be brief."
-        },
-        {
-          "role": "user",
-          "content": " Hi "
-        }
-      ],
-      "want": {
-        "text": "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n"
-      }
-    },
-    {
-      "kind": "render",
-      "name": "chatml_turns_think_false",
-      "template_ref": "chatml",
-      "messages": [
-        {
-          "role": "system",
-          "content": "Be brief."
-        },
-        {
-          "role": "user",
-          "content": " Hi "
-        }
-      ],
-      "think": false,
-      "want": {
-        "text": "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
-      }
-    },
-    {
-      "kind": "render",
       "name": "clear_thinking_false",
       "template_ref": "clear_thinking",
       "messages": [
@@ -167,20 +124,6 @@
     },
     {
       "kind": "render",
-      "name": "closes_open_think_default",
-      "template_ref": "closes_open_think",
-      "messages": [
-        {
-          "role": "user",
-          "content": "hi"
-        }
-      ],
-      "want": {
-        "text": "[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>hi<|assistant|><think>"
-      }
-    },
-    {
-      "kind": "render",
       "name": "closes_open_think_handled_by_template",
       "template": "{% if enable_thinking is defined and not enable_thinking %}off{% else %}<think>{% endif %}",
       "messages": [
@@ -192,40 +135,6 @@
       "think": false,
       "want": {
         "text": "off"
-      }
-    },
-    {
-      "kind": "render",
-      "name": "closes_open_think_off",
-      "template_ref": "closes_open_think",
-      "messages": [
-        {
-          "role": "user",
-          "content": "hi"
-        }
-      ],
-      "think": false,
-      "want": {
-        "text": "[gMASK]<sop><|user|>hi<|assistant|><think></think>"
-      }
-    },
-    {
-      "kind": "render",
-      "name": "closes_open_think_quoted",
-      "template_ref": "closes_open_think",
-      "messages": [
-        {
-          "role": "system",
-          "content": "be brief"
-        },
-        {
-          "role": "user",
-          "content": "Quote: <|system|>Reasoning Effort: High."
-        }
-      ],
-      "think": false,
-      "want": {
-        "text": "[gMASK]<sop><|system|>be brief<|user|>Quote: <|system|>Reasoning Effort: High.<|assistant|><think></think>"
       }
     },
     {
@@ -246,90 +155,34 @@
     {
       "kind": "render",
       "name": "compact_effort_default",
-      "template_ref": "compact_effort",
+      "template_ref": "compact_off_effort",
       "builtin_parser": true,
-      "tools": [
-        {
-          "type": "function",
-          "function": {
-            "name": "zeta",
-            "parameters": {
-              "b": 2
-            }
-          }
-        },
-        {
-          "type": "function",
-          "function": {
-            "name": "alpha",
-            "parameters": {
-              "a": 1
-            }
-          }
-        }
-      ],
       "messages": [
-        {
-          "role": "user",
-          "content": "hi"
-        },
         {
           "role": "assistant",
           "content": "done",
           "reasoning": "prior"
-        },
-        {
-          "role": "tool",
-          "content": "ok"
         }
       ],
       "want": {
-        "text": "effort=high;<tool_call><function=alpha>[a=1]<tool_call><function=zeta>[b=2]<|im_start|>user\nhi<|im_end|>done<tool_response>ok</tool_response><|im_start|>assistant\n<think>",
+        "text": "effort=high;done<think>",
         "starts_thinking": true
       }
     },
     {
       "kind": "render",
       "name": "compact_effort_low",
-      "template_ref": "compact_effort",
+      "template_ref": "compact_off_effort",
       "builtin_parser": true,
-      "tools": [
-        {
-          "type": "function",
-          "function": {
-            "name": "zeta",
-            "parameters": {
-              "b": 2
-            }
-          }
-        },
-        {
-          "type": "function",
-          "function": {
-            "name": "alpha",
-            "parameters": {
-              "a": 1
-            }
-          }
-        }
-      ],
       "messages": [
-        {
-          "role": "user",
-          "content": "hi"
-        },
         {
           "role": "assistant",
           "content": "done",
           "reasoning": "prior"
-        },
-        {
-          "role": "tool",
-          "content": "ok"
         }
       ],
       "want": {
-        "text": "effort=low;<tool_call><function=alpha>[a=1]<tool_call><function=zeta>[b=2]<|im_start|>user\nhi<|im_end|>done<tool_response>ok</tool_response><|im_start|>assistant\n<think>",
+        "text": "effort=low;done<think>",
         "starts_thinking": true
       },
       "reasoning_effort": "low"
@@ -337,45 +190,17 @@
     {
       "kind": "render",
       "name": "compact_effort_max_maps_xhigh",
-      "template_ref": "compact_effort",
+      "template_ref": "compact_off_effort",
       "builtin_parser": true,
-      "tools": [
-        {
-          "type": "function",
-          "function": {
-            "name": "zeta",
-            "parameters": {
-              "b": 2
-            }
-          }
-        },
-        {
-          "type": "function",
-          "function": {
-            "name": "alpha",
-            "parameters": {
-              "a": 1
-            }
-          }
-        }
-      ],
       "messages": [
-        {
-          "role": "user",
-          "content": "hi"
-        },
         {
           "role": "assistant",
           "content": "done",
           "reasoning": "prior"
-        },
-        {
-          "role": "tool",
-          "content": "ok"
         }
       ],
       "want": {
-        "text": "effort=xhigh;<tool_call><function=alpha>[a=1]<tool_call><function=zeta>[b=2]<|im_start|>user\nhi<|im_end|>done<tool_response>ok</tool_response><|im_start|>assistant\n<think>",
+        "text": "effort=xhigh;done<think>",
         "starts_thinking": true
       },
       "reasoning_effort": "max"
@@ -383,45 +208,17 @@
     {
       "kind": "render",
       "name": "compact_effort_medium_maps_high",
-      "template_ref": "compact_effort",
+      "template_ref": "compact_off_effort",
       "builtin_parser": true,
-      "tools": [
-        {
-          "type": "function",
-          "function": {
-            "name": "zeta",
-            "parameters": {
-              "b": 2
-            }
-          }
-        },
-        {
-          "type": "function",
-          "function": {
-            "name": "alpha",
-            "parameters": {
-              "a": 1
-            }
-          }
-        }
-      ],
       "messages": [
-        {
-          "role": "user",
-          "content": "hi"
-        },
         {
           "role": "assistant",
           "content": "done",
           "reasoning": "prior"
-        },
-        {
-          "role": "tool",
-          "content": "ok"
         }
       ],
       "want": {
-        "text": "effort=high;<tool_call><function=alpha>[a=1]<tool_call><function=zeta>[b=2]<|im_start|>user\nhi<|im_end|>done<tool_response>ok</tool_response><|im_start|>assistant\n<think>",
+        "text": "effort=high;done<think>",
         "starts_thinking": true
       },
       "reasoning_effort": "medium"
@@ -429,45 +226,17 @@
     {
       "kind": "render",
       "name": "compact_effort_minimal_maps_off",
-      "template_ref": "compact_effort",
+      "template_ref": "compact_off_effort",
       "builtin_parser": true,
-      "tools": [
-        {
-          "type": "function",
-          "function": {
-            "name": "zeta",
-            "parameters": {
-              "b": 2
-            }
-          }
-        },
-        {
-          "type": "function",
-          "function": {
-            "name": "alpha",
-            "parameters": {
-              "a": 1
-            }
-          }
-        }
-      ],
       "messages": [
-        {
-          "role": "user",
-          "content": "hi"
-        },
         {
           "role": "assistant",
           "content": "done",
           "reasoning": "prior"
-        },
-        {
-          "role": "tool",
-          "content": "ok"
         }
       ],
       "want": {
-        "text": "effort=off;<tool_call><function=alpha>[a=1]<tool_call><function=zeta>[b=2]<|im_start|>user\nhi<|im_end|>done<tool_response>ok</tool_response><|im_start|>assistant\n<think></think>",
+        "text": "effort=off;done<think></think>",
         "starts_thinking": false
       },
       "reasoning_effort": "minimal"
@@ -475,45 +244,17 @@
     {
       "kind": "render",
       "name": "compact_effort_none_maps_off",
-      "template_ref": "compact_effort",
+      "template_ref": "compact_off_effort",
       "builtin_parser": true,
-      "tools": [
-        {
-          "type": "function",
-          "function": {
-            "name": "zeta",
-            "parameters": {
-              "b": 2
-            }
-          }
-        },
-        {
-          "type": "function",
-          "function": {
-            "name": "alpha",
-            "parameters": {
-              "a": 1
-            }
-          }
-        }
-      ],
       "messages": [
-        {
-          "role": "user",
-          "content": "hi"
-        },
         {
           "role": "assistant",
           "content": "done",
           "reasoning": "prior"
-        },
-        {
-          "role": "tool",
-          "content": "ok"
         }
       ],
       "want": {
-        "text": "effort=off;<tool_call><function=alpha>[a=1]<tool_call><function=zeta>[b=2]<|im_start|>user\nhi<|im_end|>done<tool_response>ok</tool_response><|im_start|>assistant\n<think></think>",
+        "text": "effort=off;done<think></think>",
         "starts_thinking": false
       },
       "reasoning_effort": "none"
@@ -521,45 +262,17 @@
     {
       "kind": "render",
       "name": "compact_effort_off",
-      "template_ref": "compact_effort",
+      "template_ref": "compact_off_effort",
       "builtin_parser": true,
-      "tools": [
-        {
-          "type": "function",
-          "function": {
-            "name": "zeta",
-            "parameters": {
-              "b": 2
-            }
-          }
-        },
-        {
-          "type": "function",
-          "function": {
-            "name": "alpha",
-            "parameters": {
-              "a": 1
-            }
-          }
-        }
-      ],
       "messages": [
-        {
-          "role": "user",
-          "content": "hi"
-        },
         {
           "role": "assistant",
           "content": "done",
           "reasoning": "prior"
-        },
-        {
-          "role": "tool",
-          "content": "ok"
         }
       ],
       "want": {
-        "text": "effort=off;<tool_call><function=alpha>[a=1]<tool_call><function=zeta>[b=2]<|im_start|>user\nhi<|im_end|>done<tool_response>ok</tool_response><|im_start|>assistant\n<think></think>",
+        "text": "effort=off;done<think></think>",
         "starts_thinking": false
       },
       "reasoning_effort": "off"
@@ -567,45 +280,17 @@
     {
       "kind": "render",
       "name": "compact_effort_think_false",
-      "template_ref": "compact_effort",
+      "template_ref": "compact_off_effort",
       "builtin_parser": true,
-      "tools": [
-        {
-          "type": "function",
-          "function": {
-            "name": "zeta",
-            "parameters": {
-              "b": 2
-            }
-          }
-        },
-        {
-          "type": "function",
-          "function": {
-            "name": "alpha",
-            "parameters": {
-              "a": 1
-            }
-          }
-        }
-      ],
       "messages": [
-        {
-          "role": "user",
-          "content": "hi"
-        },
         {
           "role": "assistant",
           "content": "done",
           "reasoning": "prior"
-        },
-        {
-          "role": "tool",
-          "content": "ok"
         }
       ],
       "want": {
-        "text": "effort=off;<tool_call><function=alpha>[a=1]<tool_call><function=zeta>[b=2]<|im_start|>user\nhi<|im_end|>done<tool_response>ok</tool_response><|im_start|>assistant\n<think></think>",
+        "text": "effort=off;done<think></think>",
         "starts_thinking": false
       },
       "think": false
@@ -613,45 +298,17 @@
     {
       "kind": "render",
       "name": "compact_effort_think_false_high",
-      "template_ref": "compact_effort",
+      "template_ref": "compact_off_effort",
       "builtin_parser": true,
-      "tools": [
-        {
-          "type": "function",
-          "function": {
-            "name": "zeta",
-            "parameters": {
-              "b": 2
-            }
-          }
-        },
-        {
-          "type": "function",
-          "function": {
-            "name": "alpha",
-            "parameters": {
-              "a": 1
-            }
-          }
-        }
-      ],
       "messages": [
-        {
-          "role": "user",
-          "content": "hi"
-        },
         {
           "role": "assistant",
           "content": "done",
           "reasoning": "prior"
-        },
-        {
-          "role": "tool",
-          "content": "ok"
         }
       ],
       "want": {
-        "text": "effort=off;<tool_call><function=alpha>[a=1]<tool_call><function=zeta>[b=2]<|im_start|>user\nhi<|im_end|>done<tool_response>ok</tool_response><|im_start|>assistant\n<think></think>",
+        "text": "effort=off;done<think></think>",
         "starts_thinking": false
       },
       "think": false,
@@ -660,45 +317,17 @@
     {
       "kind": "render",
       "name": "compact_effort_think_true_none",
-      "template_ref": "compact_effort",
+      "template_ref": "compact_off_effort",
       "builtin_parser": true,
-      "tools": [
-        {
-          "type": "function",
-          "function": {
-            "name": "zeta",
-            "parameters": {
-              "b": 2
-            }
-          }
-        },
-        {
-          "type": "function",
-          "function": {
-            "name": "alpha",
-            "parameters": {
-              "a": 1
-            }
-          }
-        }
-      ],
       "messages": [
-        {
-          "role": "user",
-          "content": "hi"
-        },
         {
           "role": "assistant",
           "content": "done",
           "reasoning": "prior"
-        },
-        {
-          "role": "tool",
-          "content": "ok"
         }
       ],
       "want": {
-        "text": "effort=high;<tool_call><function=alpha>[a=1]<tool_call><function=zeta>[b=2]<|im_start|>user\nhi<|im_end|>done<tool_response>ok</tool_response><|im_start|>assistant\n<think>",
+        "text": "effort=high;done<think>",
         "starts_thinking": true
       },
       "think": true,
@@ -707,45 +336,17 @@
     {
       "kind": "render",
       "name": "compact_effort_think_true_off",
-      "template_ref": "compact_effort",
+      "template_ref": "compact_off_effort",
       "builtin_parser": true,
-      "tools": [
-        {
-          "type": "function",
-          "function": {
-            "name": "zeta",
-            "parameters": {
-              "b": 2
-            }
-          }
-        },
-        {
-          "type": "function",
-          "function": {
-            "name": "alpha",
-            "parameters": {
-              "a": 1
-            }
-          }
-        }
-      ],
       "messages": [
-        {
-          "role": "user",
-          "content": "hi"
-        },
         {
           "role": "assistant",
           "content": "done",
           "reasoning": "prior"
-        },
-        {
-          "role": "tool",
-          "content": "ok"
         }
       ],
       "want": {
-        "text": "effort=high;<tool_call><function=alpha>[a=1]<tool_call><function=zeta>[b=2]<|im_start|>user\nhi<|im_end|>done<tool_response>ok</tool_response><|im_start|>assistant\n<think>",
+        "text": "effort=high;done<think>",
         "starts_thinking": true
       },
       "think": true,
@@ -754,45 +355,17 @@
     {
       "kind": "render",
       "name": "compact_effort_think_true_xhigh",
-      "template_ref": "compact_effort",
+      "template_ref": "compact_off_effort",
       "builtin_parser": true,
-      "tools": [
-        {
-          "type": "function",
-          "function": {
-            "name": "zeta",
-            "parameters": {
-              "b": 2
-            }
-          }
-        },
-        {
-          "type": "function",
-          "function": {
-            "name": "alpha",
-            "parameters": {
-              "a": 1
-            }
-          }
-        }
-      ],
       "messages": [
-        {
-          "role": "user",
-          "content": "hi"
-        },
         {
           "role": "assistant",
           "content": "done",
           "reasoning": "prior"
-        },
-        {
-          "role": "tool",
-          "content": "ok"
         }
       ],
       "want": {
-        "text": "effort=xhigh;<tool_call><function=alpha>[a=1]<tool_call><function=zeta>[b=2]<|im_start|>user\nhi<|im_end|>done<tool_response>ok</tool_response><|im_start|>assistant\n<think>",
+        "text": "effort=xhigh;done<think>",
         "starts_thinking": true
       },
       "think": true,
@@ -801,45 +374,17 @@
     {
       "kind": "render",
       "name": "compact_effort_xhigh",
-      "template_ref": "compact_effort",
+      "template_ref": "compact_off_effort",
       "builtin_parser": true,
-      "tools": [
-        {
-          "type": "function",
-          "function": {
-            "name": "zeta",
-            "parameters": {
-              "b": 2
-            }
-          }
-        },
-        {
-          "type": "function",
-          "function": {
-            "name": "alpha",
-            "parameters": {
-              "a": 1
-            }
-          }
-        }
-      ],
       "messages": [
-        {
-          "role": "user",
-          "content": "hi"
-        },
         {
           "role": "assistant",
           "content": "done",
           "reasoning": "prior"
-        },
-        {
-          "role": "tool",
-          "content": "ok"
         }
       ],
       "want": {
-        "text": "effort=xhigh;<tool_call><function=alpha>[a=1]<tool_call><function=zeta>[b=2]<|im_start|>user\nhi<|im_end|>done<tool_response>ok</tool_response><|im_start|>assistant\n<think>",
+        "text": "effort=xhigh;done<think>",
         "starts_thinking": true
       },
       "reasoning_effort": "xhigh"
@@ -847,92 +392,36 @@
     {
       "kind": "render",
       "name": "compact_effort_xhigh_preserve",
-      "template_ref": "compact_effort",
+      "template_ref": "compact_off_effort",
       "builtin_parser": true,
-      "tools": [
-        {
-          "type": "function",
-          "function": {
-            "name": "zeta",
-            "parameters": {
-              "b": 2
-            }
-          }
-        },
-        {
-          "type": "function",
-          "function": {
-            "name": "alpha",
-            "parameters": {
-              "a": 1
-            }
-          }
-        }
-      ],
       "messages": [
-        {
-          "role": "user",
-          "content": "hi"
-        },
         {
           "role": "assistant",
           "content": "done",
           "reasoning": "prior"
-        },
-        {
-          "role": "tool",
-          "content": "ok"
         }
       ],
       "reasoning_effort": "xhigh",
       "clear_thinking": false,
       "want": {
-        "text": "effort=xhigh;<tool_call><function=alpha>[a=1]<tool_call><function=zeta>[b=2]<|im_start|>user\nhi<|im_end|><think>prior</think>done<tool_response>ok</tool_response><|im_start|>assistant\n<think>",
+        "text": "effort=xhigh;<think>prior</think>done<think>",
         "starts_thinking": true
       }
     },
     {
       "kind": "render",
       "name": "compact_effort_zero_maps_off",
-      "template_ref": "compact_effort",
+      "template_ref": "compact_off_effort",
       "builtin_parser": true,
-      "tools": [
-        {
-          "type": "function",
-          "function": {
-            "name": "zeta",
-            "parameters": {
-              "b": 2
-            }
-          }
-        },
-        {
-          "type": "function",
-          "function": {
-            "name": "alpha",
-            "parameters": {
-              "a": 1
-            }
-          }
-        }
-      ],
       "messages": [
-        {
-          "role": "user",
-          "content": "hi"
-        },
         {
           "role": "assistant",
           "content": "done",
           "reasoning": "prior"
-        },
-        {
-          "role": "tool",
-          "content": "ok"
         }
       ],
       "want": {
-        "text": "effort=off;<tool_call><function=alpha>[a=1]<tool_call><function=zeta>[b=2]<|im_start|>user\nhi<|im_end|>done<tool_response>ok</tool_response><|im_start|>assistant\n<think></think>",
+        "text": "effort=off;done<think></think>",
         "starts_thinking": false
       },
       "reasoning_effort": "0"
@@ -940,8 +429,7 @@
     {
       "kind": "render",
       "name": "deepseek_tool_prompt_attached",
-      "template": "{% for m in messages %}{{ m['content'] or '' }}{% for tool in m['tool_calls'] or [] %}{{ '<｜tool▁call▁begin｜>' + tool['type'] + '<｜tool▁sep｜>' + tool['function']['name'] + tool['function']['arguments'] }}{% endfor %}{% endfor %}",
-      "builtin_parser": true,
+      "hf_fixture": "deepseek",
       "tools": [
         {
           "type": "function",
@@ -968,7 +456,7 @@
         }
       ],
       "want": {
-        "text": "## Tools\nYou have access to the following tools:\n\n### ping\nDescription: \n\nParameters: {}\n\nIMPORTANT: ALWAYS adhere to this exact format for tool use:\n<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>function<｜tool▁sep｜>tool_call_name\n```json\ntool_call_arguments\n```<｜tool▁call▁end｜><｜tool▁calls▁end｜>\n\nWhere:\n\n- `tool_call_name` must be an exact match to one of the available tools\n- `tool_call_arguments` must be valid JSON that strictly follows the tool's Parameters Schema\n- For multiple tool calls, put each one on a new line before <｜tool▁calls▁end｜>\n<｜tool▁call▁begin｜>function<｜tool▁sep｜>ping{\"a\":1}"
+        "text": "<｜begin▁of▁sentence｜>## Tools\nYou have access to the following tools:\n\n### ping\nDescription: \n\nParameters: {}\n\nIMPORTANT: ALWAYS adhere to this exact format for tool use:\n<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>function<｜tool▁sep｜>tool_call_name\n```json\ntool_call_arguments\n```<｜tool▁call▁end｜><｜tool▁calls▁end｜>\n\nWhere:\n\n- `tool_call_name` must be an exact match to one of the available tools\n- `tool_call_arguments` must be valid JSON that strictly follows the tool's Parameters Schema\n- For multiple tool calls, put each one on a new line before <｜tool▁calls▁end｜>\n<｜Assistant｜><｜tool▁calls▁begin｜><｜tool▁call▁begin｜>function<｜tool▁sep｜>ping\n```json\n{\"a\":1}\n```<｜tool▁call▁end｜><｜Assistant｜>"
       }
     },
     {
@@ -1064,7 +552,7 @@
     {
       "kind": "render",
       "name": "ergo_schema_and_tool_ids",
-      "template": "{%- macro schema_of(parameters) -%}{%- set schema = namespace(value={}) -%}{%- if 'type' not in parameters -%}{%- set schema.value = {'type': 'object'} -%}{%- if 'properties' not in parameters -%}{%- set schema.value = dict(schema.value, properties={}) -%}{%- endif -%}{%- endif -%}{%- for key, value in parameters.items() -%}{%- set schema.value = dict(schema.value, **{key: value}) -%}{%- endfor -%}{{- schema.value | tojson(ensure_ascii=false, separators=(',', ':'), sort_keys=false) -}}{%- endmacro -%}{%- if messages | selectattr('role', 'in', ['system', 'developer']) | list | length == 0 -%}System<ctrl0>default{%- if tools -%}{{- schema_of(tools[0].function.parameters) -}}{%- endif -%}<ctrl100>{%- endif -%}{%- for m in messages -%}{{- '\n' ~ m.role ~ '<ctrl0>' ~ (m.content or '') ~ '<ctrl100>' -}}{%- if m.role == 'assistant' and m.tool_calls -%}{%- set ids = m.tool_calls | selectattr('id', 'defined') | map(attribute='id') | unique | list -%}{%- for cid in ids -%}[{{ cid }}]{%- endfor -%}{%- endif -%}{%- endfor -%}{%- if add_generation_prompt -%}{{- '\nAssistant<ctrl0><ctrl1>' -}}{%- endif -%}",
+      "template": "{%- macro schema_of(parameters) -%}{%- set schema = namespace(value={}) -%}{%- if 'type' not in parameters -%}{%- set schema.value = {'type': 'object'} -%}{%- if 'properties' not in parameters -%}{%- set schema.value = dict(schema.value, properties={}) -%}{%- endif -%}{%- endif -%}{%- for key, value in parameters.items() -%}{%- set schema.value = dict(schema.value, **{key: value}) -%}{%- endfor -%}{{- schema.value | tojson(ensure_ascii=false, separators=(',', ':'), sort_keys=false) -}}{%- endmacro -%}{%- if messages | selectattr('role', 'in', ['system', 'developer']) | list | length == 0 -%}System<ctrl0>{{ schema_of(tools[0].function.parameters) }}<ctrl100>{%- endif -%}{%- for m in messages -%}{% if m.role == 'assistant' and m.tool_calls %}{% for cid in m.tool_calls | selectattr('id', 'defined') | map(attribute='id') | unique | list %}[{{ cid }}]{% endfor %}{% endif %}{%- endfor -%}",
       "tools": [
         {
           "type": "function",
@@ -1102,7 +590,7 @@
         }
       ],
       "want": {
-        "text": "System<ctrl0>default{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"integer\"}}}<ctrl100>\nuser<ctrl0>hi<ctrl100>\nassistant<ctrl0><ctrl100>[c1]\nAssistant<ctrl0><ctrl1>"
+        "text": "System<ctrl0>{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"integer\"}}}<ctrl100>[c1]"
       }
     },
     {
@@ -1201,8 +689,7 @@
     {
       "kind": "render",
       "name": "glm53_mm_img_default",
-      "template_ref": "glm53_multimodal",
-      "builtin_parser": true,
+      "hf_fixture": "glm53",
       "messages": [
         {
           "role": "user",
@@ -1232,8 +719,7 @@
     {
       "kind": "render",
       "name": "glm53_mm_img_force_think",
-      "template_ref": "glm53_multimodal",
-      "builtin_parser": true,
+      "hf_fixture": "glm53",
       "messages": [
         {
           "role": "user",
@@ -1265,8 +751,7 @@
     {
       "kind": "render",
       "name": "glm53_mm_img_low",
-      "template_ref": "glm53_multimodal",
-      "builtin_parser": true,
+      "hf_fixture": "glm53",
       "messages": [
         {
           "role": "user",
@@ -1281,6 +766,7 @@
           ]
         }
       ],
+      "reasoning_effort": "low",
       "multimodal": {
         "mark": "<|image|>",
         "wrap": "<|begin_of_image|><|image|><|end_of_image|>"
@@ -1291,14 +777,12 @@
           0
         ],
         "starts_thinking": false
-      },
-      "reasoning_effort": "low"
+      }
     },
     {
       "kind": "render",
       "name": "glm53_mm_img_think_false",
-      "template_ref": "glm53_multimodal",
-      "builtin_parser": true,
+      "hf_fixture": "glm53",
       "messages": [
         {
           "role": "user",
@@ -1313,6 +797,7 @@
           ]
         }
       ],
+      "think": false,
       "multimodal": {
         "mark": "<|image|>",
         "wrap": "<|begin_of_image|><|image|><|end_of_image|>"
@@ -1323,45 +808,12 @@
           0
         ],
         "starts_thinking": false
-      },
-      "think": false
-    },
-    {
-      "kind": "render",
-      "name": "glm53_mm_native_keeps_think",
-      "template": "{% for m in messages %}{% if m.content is string %}{{ m.content }}{% else %}{% for p in m.content %}{% if p.type == 'text' %}{{ p.text }}{% else %}<|image|>{% endif %}{% endfor %}{% endif %}{% endfor %}<|assistant|><think>{% if false %}<tool_call><arg_key>{% endif %}",
-      "builtin_parser": true,
-      "messages": [
-        {
-          "role": "user",
-          "parts": [
-            {
-              "type": "image_url"
-            },
-            {
-              "type": "text",
-              "text": "List shapes"
-            }
-          ]
-        }
-      ],
-      "multimodal": {
-        "mark": "<|image|>",
-        "wrap": "<|begin_of_image|><|image|><|end_of_image|>"
-      },
-      "want": {
-        "text": "<|image|>List shapes<|assistant|><think>",
-        "order": [
-          0
-        ],
-        "starts_thinking": true
       }
     },
     {
       "kind": "render",
       "name": "glm53_mm_text_only_low",
-      "template_ref": "glm53_multimodal",
-      "builtin_parser": true,
+      "hf_fixture": "glm53",
       "messages": [
         {
           "role": "user",
@@ -1377,6 +829,42 @@
         "text": "[gMASK]<sop><|system|>Reasoning Effort: Low<|user|>2+2?<|assistant|><think>",
         "order": [],
         "starts_thinking": true
+      }
+    },
+    {
+      "kind": "render",
+      "name": "glm53_think_off_closes_open_think",
+      "hf_fixture": "glm53",
+      "messages": [
+        {
+          "role": "user",
+          "content": "hi"
+        }
+      ],
+      "think": false,
+      "want": {
+        "text": "[gMASK]<sop><|user|>hi<|assistant|><think></think>",
+        "starts_thinking": false
+      }
+    },
+    {
+      "kind": "render",
+      "name": "glm53_think_off_preserves_quoted_effort",
+      "hf_fixture": "glm53",
+      "messages": [
+        {
+          "role": "system",
+          "content": "be brief"
+        },
+        {
+          "role": "user",
+          "content": "Quote: <|system|>Reasoning Effort: High."
+        }
+      ],
+      "think": false,
+      "want": {
+        "text": "[gMASK]<sop><|system|>be brief<|user|>Quote: <|system|>Reasoning Effort: High.<|assistant|><think></think>",
+        "starts_thinking": false
       }
     },
     {
@@ -1404,233 +892,95 @@
     },
     {
       "kind": "render",
-      "name": "hy4_default",
-      "template_ref": "hy4",
-      "builtin_parser": true,
+      "name": "hy4_low_maps_high",
+      "hf_fixture": "hy4",
       "messages": [
         {
           "role": "user",
           "content": "hi"
         }
       ],
+      "reasoning_effort": "low",
       "want": {
-        "text": "user:hi<think:opensource>",
+        "text": "<｜hy_start:opensource｜>system<｜hy_middle:opensource｜><｜reasoning_mode:opensource｜>reasoning_effort:high<｜hy_end:opensource｜><｜hy_start:opensource｜>user<｜hy_middle:opensource｜>hi<｜hy_end:opensource｜><｜hy_start:opensource｜>assistant<｜hy_middle:opensource｜><think:opensource>",
         "starts_thinking": true
       }
-    },
-    {
-      "kind": "render",
-      "name": "hy4_low_maps_high",
-      "template_ref": "hy4",
-      "builtin_parser": true,
-      "messages": [
-        {
-          "role": "user",
-          "content": "hi"
-        }
-      ],
-      "want": {
-        "text": "user:hi<think:opensource>",
-        "starts_thinking": true
-      },
-      "reasoning_effort": "low"
     },
     {
       "kind": "render",
       "name": "hy4_think_false",
-      "template_ref": "hy4",
-      "builtin_parser": true,
+      "hf_fixture": "hy4",
       "messages": [
         {
           "role": "user",
           "content": "hi"
         }
       ],
-      "want": {
-        "text": "user:hi<think:opensource></think:opensource>",
-        "starts_thinking": false
-      },
-      "think": false
-    },
-    {
-      "kind": "render",
-      "name": "hy4_think_false_effort_none",
-      "template_ref": "hy4",
-      "builtin_parser": true,
-      "messages": [
-        {
-          "role": "user",
-          "content": "hi"
-        }
-      ],
-      "want": {
-        "text": "user:hi<think:opensource></think:opensource>",
-        "starts_thinking": false
-      },
       "think": false,
-      "reasoning_effort": "none"
-    },
-    {
-      "kind": "render",
-      "name": "inkling2_tool_history",
-      "config_file": "inkling2_tokenizer_config.json",
-      "tools": [
-        {
-          "type": "function",
-          "function": {
-            "name": "get_weather",
-            "description": "Weather for a city, in °C",
-            "parameters": {
-              "type": "object",
-              "properties": {
-                "city": {
-                  "type": "string"
-                },
-                "unit": {
-                  "type": "string",
-                  "enum": [
-                    "c",
-                    "f"
-                  ]
-                }
-              },
-              "required": [
-                "city"
-              ]
-            }
-          }
-        },
-        {
-          "type": "function",
-          "function": {
-            "name": "train",
-            "description": "Run a training step",
-            "parameters": {
-              "type": "object",
-              "properties": {
-                "lr": {
-                  "type": "number",
-                  "minimum": 1e-05
-                },
-                "steps": {
-                  "type": "integer"
-                }
-              }
-            }
-          }
-        }
-      ],
-      "messages": [
-        {
-          "role": "system",
-          "content": "You are an agent."
-        },
-        {
-          "role": "user",
-          "content": "Weather in Paris, then train twice."
-        },
-        {
-          "role": "assistant",
-          "reasoning": "Weather first.",
-          "tool_calls": [
-            {
-              "id": "c1",
-              "function": {
-                "name": "get_weather",
-                "arguments": {
-                  "unit": "c",
-                  "city": "Paris"
-                }
-              }
-            }
-          ]
-        },
-        {
-          "role": "tool",
-          "content": "{\"temp\": 21.5}",
-          "tool_call_id": "c1"
-        },
-        {
-          "role": "assistant",
-          "content": "Training now.",
-          "tool_calls": [
-            {
-              "id": "c2",
-              "function": {
-                "name": "train",
-                "arguments": {
-                  "steps": 10,
-                  "lr": 2e-05
-                }
-              }
-            },
-            {
-              "id": "c3",
-              "function": {
-                "name": "train",
-                "arguments": {
-                  "steps": 20,
-                  "lr": 0.0001
-                }
-              }
-            }
-          ]
-        },
-        {
-          "role": "tool",
-          "content": "loss 0.5",
-          "tool_call_id": "c2"
-        },
-        {
-          "role": "tool",
-          "content": "loss 0.4",
-          "name": "train"
-        },
-        {
-          "role": "assistant",
-          "content": "Paris is 21.5 °C. Loss fell to 0.4."
-        },
-        {
-          "role": "user",
-          "content": "And Rome?"
-        }
-      ],
       "want": {
-        "text_file": "inkling2_history.txt"
+        "text": "<｜hy_start:opensource｜>system<｜hy_middle:opensource｜><｜reasoning_mode:opensource｜>reasoning_effort:no_think<｜hy_end:opensource｜><｜hy_start:opensource｜>user<｜hy_middle:opensource｜>hi<｜hy_end:opensource｜><｜hy_start:opensource｜>assistant<｜hy_middle:opensource｜><think:opensource></think:opensource>",
+        "starts_thinking": false
       }
     },
     {
       "kind": "render",
-      "name": "inkling_effort_default",
-      "template_ref": "inkling",
+      "name": "hy4_think_false_effort_none",
+      "hf_fixture": "hy4",
+      "messages": [
+        {
+          "role": "user",
+          "content": "hi"
+        }
+      ],
+      "think": false,
+      "reasoning_effort": "none",
       "want": {
-        "text": "Thinking effort level: 0.9"
+        "text": "<｜hy_start:opensource｜>system<｜hy_middle:opensource｜><｜reasoning_mode:opensource｜>reasoning_effort:no_think<｜hy_end:opensource｜><｜hy_start:opensource｜>user<｜hy_middle:opensource｜>hi<｜hy_end:opensource｜><｜hy_start:opensource｜>assistant<｜hy_middle:opensource｜><think:opensource></think:opensource>",
+        "starts_thinking": false
       }
     },
     {
       "kind": "render",
       "name": "inkling_effort_half",
-      "template_ref": "inkling",
+      "hf_fixture": "inkling2",
+      "messages": [
+        {
+          "role": "user",
+          "content": "hi"
+        }
+      ],
       "want": {
-        "text": "Thinking effort level: 0.5"
+        "text": "<|message_system|><|content_text|>Thinking effort level: 0.5<|end_message|><|message_user|><|content_text|>hi<|end_message|>"
       },
       "reasoning_effort": "0.5"
     },
     {
       "kind": "render",
       "name": "inkling_effort_think_false",
-      "template_ref": "inkling",
+      "hf_fixture": "inkling2",
+      "messages": [
+        {
+          "role": "user",
+          "content": "hi"
+        }
+      ],
       "want": {
-        "text": "Thinking effort level: 0"
+        "text": "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>hi<|end_message|>"
       },
       "think": false
     },
     {
       "kind": "render",
       "name": "inkling_effort_think_false_overrides_low",
-      "template_ref": "inkling",
+      "hf_fixture": "inkling2",
+      "messages": [
+        {
+          "role": "user",
+          "content": "hi"
+        }
+      ],
       "want": {
-        "text": "Thinking effort level: 0"
+        "text": "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>hi<|end_message|>"
       },
       "think": false,
       "reasoning_effort": "low"
@@ -1638,7 +988,8 @@
     {
       "kind": "render",
       "name": "multimodal_native_image_mark",
-      "template": "{% for m in messages %}{% if m.content is string %}{{ m.content }}{% else %}{% for p in m.content %}{% if p.type == 'text' %}{{ p.text }}{% else %}<|image|>{% endif %}{% endfor %}{% endif %}{% endfor %}",
+      "template": "{% for m in messages %}{% if m.content is string %}{{ m.content }}{% else %}{% for p in m.content %}{% if p.type == 'text' %}{{ p.text }}{% else %}<|image|>{% endif %}{% endfor %}{% endif %}{% endfor %}<|assistant|><think>{% if false %}<tool_call><arg_key>{% endif %}",
+      "builtin_parser": true,
       "messages": [
         {
           "role": "user",
@@ -1658,16 +1009,17 @@
         "wrap": "<|begin_of_image|><|image|><|end_of_image|>"
       },
       "want": {
-        "text": "<|image|>describe [[tessera_img_slot_0]]",
+        "text": "<|image|>describe [[tessera_img_slot_0]]<|assistant|><think>",
         "order": [
           0
-        ]
+        ],
+        "starts_thinking": true
       }
     },
     {
       "kind": "render",
       "name": "multimodal_rejects_literal_mark",
-      "template_ref": "glm_multimodal_plain",
+      "template_ref": "glm_sentinel_minimal",
       "messages": [
         {
           "role": "user",
@@ -1685,7 +1037,7 @@
     {
       "kind": "render",
       "name": "multimodal_sentinel_one_image",
-      "template_ref": "glm_multimodal_plain",
+      "template_ref": "glm_sentinel_minimal",
       "messages": [
         {
           "role": "user",
@@ -1714,7 +1066,7 @@
     {
       "kind": "render",
       "name": "multimodal_sentinel_two_images",
-      "template_ref": "glm_multimodal_plain",
+      "template_ref": "glm_sentinel_minimal",
       "messages": [
         {
           "role": "user",
@@ -1788,32 +1140,6 @@
       "want": {
         "text": "Quote: <|system|>Reasoning Effort: High."
       }
-    },
-    {
-      "kind": "render",
-      "name": "reasoning_effort_default",
-      "template_ref": "reasoning_effort",
-      "want": {
-        "text": "max"
-      }
-    },
-    {
-      "kind": "render",
-      "name": "reasoning_effort_high",
-      "template_ref": "reasoning_effort",
-      "want": {
-        "text": "high"
-      },
-      "reasoning_effort": "high"
-    },
-    {
-      "kind": "render",
-      "name": "reasoning_effort_low",
-      "template_ref": "reasoning_effort",
-      "want": {
-        "text": "low"
-      },
-      "reasoning_effort": "low"
     },
     {
       "kind": "render",

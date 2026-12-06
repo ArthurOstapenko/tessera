@@ -1,0 +1,1 @@
+[gMASK]<sop><|system|>Reasoning Effort: Low<|system|>Be brief.<|user|>Hi<|assistant|><think>

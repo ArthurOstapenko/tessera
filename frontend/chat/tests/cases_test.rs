@@ -12,6 +12,12 @@ fn cases_match() {
 }
 
 #[test]
+fn hf_fixtures_match() {
+    let ws = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    runner::fixtures::check_hf(&ws);
+}
+
+#[test]
 fn compat_template_fallback() {
     let scratch = tessera_testkit::Scratch::new("chat-compat-fallback");
     let compat = scratch.join("tokenizer-compat");

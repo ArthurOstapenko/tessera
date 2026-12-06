@@ -5,34 +5,44 @@ use std::path::Path;
 
 #[test]
 fn picks_builtin_format() {
-    let cases = [
-        ("{{ '<|content_invoke_tool_json|>' }}", Some("inkling2")),
-        ("{{ '<|tool_call>call:' + name }}", Some("gemma4")),
-        ("{{ '<｜tool▁call▁begin｜>' + name }}", Some("deepseek")),
-        ("{{ '<|tool_call|>' }}", Some("granite")),
-        ("{{ '<tool_call>\\n<function=' + name }}", Some("qwen35")),
-        ("{{ '<tool_call>' + name }}<arg_key>", Some("glm53")),
+    let ws = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let hf_cases = [
+        ("deepseek", Some("deepseek")),
+        ("gemma4", Some("gemma4")),
+        ("glm53", Some("glm53")),
+        ("granite", Some("granite")),
+        ("hy4", Some("hy4")),
+        ("inkling2", Some("inkling2")),
+        ("qwen3", Some("qwen3")),
+        ("qwen35", Some("qwen35")),
+        ("smollm2", None),
+    ];
+    let mut tested = BTreeSet::new();
+    for (fixture, want) in hf_cases {
+        let dir = ws.join("fixtures/hf").join(fixture);
+        let chat = Template::load(&dir).unwrap().unwrap();
+        let got = pick(&chat).unwrap().map(|(name, _)| name);
+        assert_eq!(got, want, "fixture {fixture}");
+        if let Some(name) = want {
+            tested.insert(name);
+        }
+    }
+    for (source, want) in [
         ("{{ '<tool_call>[' }}", Some("smollm2")),
-        ("{{ '<tool_call>\\n{\"name\": ' }}", Some("qwen3")),
         (
-            "{{ '<tool_call:opensource><arg_key:opensource>' }}",
-            Some("hy4"),
-        ),
-        (
-            "{{ '<|open|>call tool=\"' + name + '<|open|>argument key=\"' }}",
+            "{{ '<|open|>call tool=\"<|open|>argument key=\"' }}",
             Some("kimi_k31"),
         ),
         ("no tools", None),
-    ];
-    let mut tested = BTreeSet::new();
-    for (source, want) in cases {
+    ] {
         let chat = Template::new(source.into()).unwrap();
-        let got = pick(&chat).unwrap().map(|(name, _)| name);
+        let got = pick(&chat).unwrap().map(|(n, _)| n);
         assert_eq!(got, want, "{source}");
         if let Some(name) = want {
             tested.insert(name);
         }
     }
+
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("formats");
     for entry in std::fs::read_dir(&dir).unwrap() {
         let path = entry.unwrap().path();

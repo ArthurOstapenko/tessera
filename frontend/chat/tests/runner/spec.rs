@@ -50,7 +50,7 @@ pub struct RenderCase {
     pub name: String,
     pub template: Option<String>,
     pub template_ref: Option<String>,
-    pub config_file: Option<String>,
+    pub hf_fixture: Option<String>,
     pub bos_token: Option<String>,
     pub eos_token: Option<String>,
     pub clock: Option<String>,
@@ -97,10 +97,8 @@ pub enum ParserSpec {
     },
     BuiltinFor(String),
     Inline(Value),
-    ConfigFile {
-        file: String,
-        #[serde(default)]
-        template: Option<String>,
+    Hf {
+        name: String,
         #[serde(default)]
         replace: Option<[String; 2]>,
         #[serde(default)]
@@ -234,5 +232,6 @@ pub struct CheckEffortCase {
     pub name: String,
     pub template: Option<String>,
     pub template_ref: Option<String>,
+    pub hf_fixture: Option<String>,
     pub efforts: Vec<(String, bool)>,
 }

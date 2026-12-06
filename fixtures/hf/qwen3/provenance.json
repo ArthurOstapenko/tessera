@@ -1,0 +1,28 @@
+{
+  "repo": "Qwen/Qwen3-0.6B",
+  "revision": "c1899de289a04d12100db370d81485cdf75e47ca",
+  "license": "apache-2.0",
+  "files": {
+    "config.json": "660db3b73d788119c04535e48cf9be5f55bc3100841a718637ae695b442f27dd",
+    "generation_config.json": "2325da0f15bb848e018c5ae071b7943332e9f871d6b60e2ed22ca97d4cb993d2",
+    "tokenizer_config.json": "d5d09f07b48c3086c508b30d1c9114bd1189145b74e982a265350c923acd8101"
+  },
+  "transformers_version": "5.26.0",
+  "rendered": {
+    "rendered/simple.txt": {
+      "input": "fixtures/chat/simple.json",
+      "sha256": "c1254af41d72098105e0228ce6bc0c4131b0c3fc054b45d03a958772f4acb37b"
+    },
+    "rendered/simple_no_think.txt": {
+      "input": "fixtures/chat/simple.json",
+      "sha256": "657fe6d7831e7eb014896102e7e254ae0371599af55a34816dff6763765b370a",
+      "options": {
+        "enable_thinking": false
+      }
+    },
+    "rendered/history.txt": {
+      "input": "fixtures/chat/history.json",
+      "sha256": "f0b6eba471ba10a3341c1e954a55dd5607b1836d40908c0d1ffb0ddc7cc12823"
+    }
+  }
+}

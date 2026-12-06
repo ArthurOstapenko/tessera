@@ -588,9 +588,8 @@
       "kind": "parse",
       "name": "inherit_text_calls_explicit_empty_in_text",
       "parser": {
-        "config_file": {
-          "file": "inkling2_tokenizer_config.json",
-          "template": "{{ '<|content_invoke_tool_json|>' }}",
+        "hf": {
+          "name": "inkling2",
           "set": {
             "response_template.fields.tool_calls.in_text": []
           }
@@ -605,9 +604,8 @@
       "kind": "parse",
       "name": "inherit_text_calls_from_builtin",
       "parser": {
-        "config_file": {
-          "file": "inkling2_tokenizer_config.json",
-          "template": "{{ '<|content_invoke_tool_json|>' }}"
+        "hf": {
+          "name": "inkling2"
         }
       },
       "raw": "<|message_model|><|content_text|>ChaFod<|content_invoke_tool_json|>{\"name\":\"ChaFod\",\"args\":{\"TheFod\":\"PIZZA\"}}<|end_message|>",
@@ -627,9 +625,8 @@
       "kind": "parse",
       "name": "inherit_text_calls_lookahead_closer_skips",
       "parser": {
-        "config_file": {
-          "file": "inkling2_tokenizer_config.json",
-          "template": "{{ '<|content_invoke_tool_json|>' }}",
+        "hf": {
+          "name": "inkling2",
           "set": {
             "response_template.fields.content.close": null,
             "response_template.fields.content.close_pattern": "<\\|end_message\\|>|(?=<next>)"
@@ -645,8 +642,8 @@
       "kind": "parse",
       "name": "inherit_text_calls_own_without_chat",
       "parser": {
-        "config_file": {
-          "file": "inkling2_tokenizer_config.json",
+        "hf": {
+          "name": "inkling2",
           "inherit": false
         }
       },
@@ -675,7 +672,9 @@
       "kind": "parser",
       "name": "inkling_builtin_thinking_off",
       "parser": {
-        "builtin_for": "{%- set eff = reasoning_effort if reasoning_effort is defined else 0.9 -%}\n{%- if eff is string and eff not in [\"none\", \"low\"] %}{{ raise_exception(\"bad effort\") }}{% endif -%}\nThinking effort level: {{ {\"none\": 0, \"low\": 0.2}[eff] if eff is string else eff }}\n{%- if false %}<|content_invoke_tool_json|>{% endif %}"
+        "hf": {
+          "name": "inkling2"
+        }
       },
       "thinking_off": [
         {
@@ -1083,9 +1082,8 @@
       "kind": "parser",
       "name": "own_template_inherits_thinking_off",
       "parser": {
-        "config_file": {
-          "file": "inkling2_tokenizer_config.json",
-          "template": "{%- set eff = reasoning_effort if reasoning_effort is defined else 0.9 -%}\n{%- if eff is string and eff not in [\"none\", \"low\"] %}{{ raise_exception(\"bad effort\") }}{% endif -%}\nThinking effort level: {{ {\"none\": 0, \"low\": 0.2}[eff] if eff is string else eff }}\n{%- if false %}<|content_invoke_tool_json|>{% endif %}"
+        "hf": {
+          "name": "inkling2"
         }
       },
       "thinking_off": [
@@ -1109,9 +1107,8 @@
       "kind": "parser",
       "name": "own_template_mismatched_markers_no_thinking_off",
       "parser": {
-        "config_file": {
-          "file": "inkling2_tokenizer_config.json",
-          "template": "{%- set eff = reasoning_effort if reasoning_effort is defined else 0.9 -%}\n{%- if eff is string and eff not in [\"none\", \"low\"] %}{{ raise_exception(\"bad effort\") }}{% endif -%}\nThinking effort level: {{ {\"none\": 0, \"low\": 0.2}[eff] if eff is string else eff }}\n{%- if false %}<|content_invoke_tool_json|>{% endif %}",
+        "hf": {
+          "name": "inkling2",
           "replace": [
             "content_thinking",
             "content_reasoning"

@@ -4,6 +4,7 @@
 .claude
 **/target
 deploy
+fixtures
 Dockerfile
 .dockerignore
 cargo-mounts

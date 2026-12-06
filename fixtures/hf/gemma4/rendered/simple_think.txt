@@ -1,0 +1,6 @@
+<bos><|turn>system
+<|think|>
+Be brief.<turn|>
+<|turn>user
+Hi<turn|>
+<|turn>model

@@ -1,5 +1,6 @@
 //! Runs JSON chat cases and collects all failures.
 
+pub mod fixtures;
 pub mod spec;
 
 use serde_json::{Value, json};
@@ -113,13 +114,12 @@ fn render_once(
 ) -> Result<(Chat, String, Option<Vec<usize>>), String> {
     let n = usize::from(case.template.is_some())
         + usize::from(case.template_ref.is_some())
-        + usize::from(case.config_file.is_some());
+        + usize::from(case.hf_fixture.is_some());
     if n != 1 {
-        return Err("set exactly one of template, template_ref, config_file".into());
+        return Err("set exactly one of template, template_ref, hf_fixture".into());
     }
-    let chat = if let Some(file) = &case.config_file {
-        let text = read_file(ctx.root, "tests", file)?;
-        Chat::from_config(Path::new(""), &text).map_err(|e| e.to_string())?
+    let chat = if let Some(name) = &case.hf_fixture {
+        load_hf_chat(ctx.root, name)?
     } else {
         let src = resolve_template(ctx, case.template.as_deref(), case.template_ref.as_deref())?;
         let mut tmpl = match &case.clock {
@@ -226,25 +226,23 @@ fn build_parser(
             ResponseParser::builtin(&tmpl).map_err(|e| e.to_string())
         }
         ParserSpec::Inline(val) => compile_value(val),
-        ParserSpec::ConfigFile {
-            file,
-            template,
+        ParserSpec::Hf {
+            name,
             replace,
             set,
             inherit,
         } => {
-            let mut text = read_file(ctx.root, "tests", file)?;
+            let dir = ctx.root.join("../../fixtures/hf").join(name);
+            let mut text = std::fs::read_to_string(dir.join("tokenizer_config.json"))
+                .map_err(|e| format!("{name}: {e}"))?;
             if let Some([from, to]) = replace {
                 text = text.replace(from, to);
             }
             let mut cfg: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
-            if let Some(tmpl) = template {
-                cfg["chat_template"] = json!(tmpl);
-            }
             apply_sets(&mut cfg, set)?;
             let raw = cfg.to_string();
             if *inherit {
-                Ok(Chat::from_config(Path::new(""), &raw)
+                Ok(Chat::from_config(&dir, &raw)
                     .map_err(|e| e.to_string())?
                     .response)
             } else {
@@ -596,9 +594,15 @@ fn run_choose(case: &ChooseEffortCase) -> Result<(), String> {
 }
 
 fn run_check_effort(ctx: &mut FileCtx<'_>, case: &CheckEffortCase) -> Result<(), String> {
-    let src = resolve_template(ctx, case.template.as_deref(), case.template_ref.as_deref())?;
-    let chat = Chat::with_parser(Some(Template::new(src).map_err(|e| e.to_string())?), None)
-        .map_err(|e| e.to_string())?;
+    let chat = match &case.hf_fixture {
+        Some(name) => load_hf_chat(ctx.root, name)?,
+        None => {
+            let src =
+                resolve_template(ctx, case.template.as_deref(), case.template_ref.as_deref())?;
+            Chat::with_parser(Some(Template::new(src).map_err(|e| e.to_string())?), None)
+                .map_err(|e| e.to_string())?
+        }
+    };
     for (effort, want_ok) in &case.efforts {
         check_eq(
             &chat.check_effort(effort).is_ok(),
@@ -607,6 +611,13 @@ fn run_check_effort(ctx: &mut FileCtx<'_>, case: &CheckEffortCase) -> Result<(),
         )?;
     }
     Ok(())
+}
+
+fn load_hf_chat(root: &Path, name: &str) -> Result<Chat, String> {
+    let dir = root.join("../../fixtures/hf").join(name);
+    let text = std::fs::read_to_string(dir.join("tokenizer_config.json"))
+        .map_err(|e| format!("{name}: {e}"))?;
+    Chat::from_config(&dir, &text).map_err(|e| e.to_string())
 }
 
 fn read_file(root: &Path, dir: &str, name: &str) -> Result<String, String> {
