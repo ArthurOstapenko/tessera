@@ -109,13 +109,14 @@ jobs:
         run: cargo nextest run -p tessera-linear --test platforms_test --profile ci --no-capture
       - if: ${{ inputs.light && inputs.kernels }}
         run: cargo nextest run -p tessera-models-dense --test kernels_test --profile ci --no-capture
+      # Saves digests from a failed or timed-out run too.
       - id: check-digests
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.kernel-digests.outputs.cache-hit != 'true'
+        if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.kernel-digests.outputs.cache-hit != 'true'
         run: |
           if [ -s "$HOME/.cache/tessera/kernel-compile-digests.txt" ]; then
             echo 'present=true' >> "$GITHUB_OUTPUT"
           fi
-      - if: steps.check-digests.outputs.present == 'true'
+      - if: always() && steps.check-digests.outputs.present == 'true'
         uses: actions/cache/save@v4
         with:
           path: ~/.cache/tessera/kernel-compile-digests.txt

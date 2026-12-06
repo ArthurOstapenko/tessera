@@ -528,6 +528,12 @@ fn run_jobs(
                     if ok {
                         compiled.fetch_add(1, Ordering::Relaxed);
                         if let Some(d) = digest {
+                            // A timed-out run keeps its finished compiles.
+                            if let Some(cfg) = cache
+                                && cfg.write
+                            {
+                                save_cache(&cfg.path, tag, BTreeSet::from([d.clone()]), false);
+                            }
                             active.lock().unwrap().insert(d);
                         }
                     } else {
