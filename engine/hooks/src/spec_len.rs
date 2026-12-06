@@ -12,9 +12,7 @@ mod depth;
 mod depth_test;
 mod length;
 
-pub use length::{
-    BatchSkip, DFlashState, DFlashTiming, DraftAction, SkipCooldown, StepTiming, TapAccum,
-};
+pub use length::{BatchSkip, DFlashState, DFlashTiming, DraftAction, SkipCooldown, StepTiming};
 use length::{pow2_levels, row_bucket_levels};
 
 tessera_engine_settings::declare_registry!(SPEC = "speculative");
