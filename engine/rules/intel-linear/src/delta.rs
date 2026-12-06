@@ -5,7 +5,7 @@ use tessera_lower::{Backend, Draft, GUESS, Source, T, Tree};
 
 const KERNEL: &str = include_str!("delta.kernel");
 const INTEL_LACKS: &[Backend] = Backend::Intel.others();
-const THREADS: usize = 128;
+const THREADS: usize = 256;
 
 fn intel_delta(entry: &'static str) -> Source {
     Source::only(Backend::Intel, KERNEL, entry)
@@ -17,7 +17,7 @@ static INTEL_DELTA: DeltaKernels = DeltaKernels {
     lacks: INTEL_LACKS,
     guess: GUESS * 0.25,
     entries: ["intel_delta_dec_128", "intel_delta_128", "intel_delta_64"],
-    groups: [[THREADS, 32], [THREADS, 32]],
+    groups: [[THREADS, 64], [THREADS, 64]],
 };
 
 fn propose_intel_delta(tree: &Tree, at: T) -> Option<Vec<Draft>> {

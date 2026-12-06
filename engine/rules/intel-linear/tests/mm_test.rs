@@ -1,90 +1,26 @@
 //! Intel Xe2 DPAS matmul lowering and parity tests.
 
-use tessera_gpukit::backend::Backend;
-use tessera_gpukit::platform::{Asked, Platform};
 use tessera_gpukit::testing;
 use tessera_graph::DimName::{self, Context, Rows, Segments, Seqs};
 use tessera_graph::{Act, Dim, Graph, Stage};
 use tessera_intel_linear as _;
+use tessera_intel_linear::testutil::{
+    Device, Noise, Pins, b70_platform, check_linear_parity, intel_gpu, linear, named, with_stage,
+};
 use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_linear as _;
-use tessera_lower::form::named;
-use tessera_lower::{Compute, Device, Limits, Pick, Pins, Settings, lower};
+use tessera_lower::{Compute, lower};
 use tessera_run::open;
 use tessera_run_device as _;
-use tessera_testkit::graphs::{gqa_attend_rows, linear, with_stage};
-use tessera_testkit::{Noise, cosine_f32, freeze_local_rows, max_abs_diff};
+use tessera_testkit::graphs::gqa_attend_rows;
+use tessera_testkit::{cosine_f32, freeze_local_rows};
 
 const FORMS: &[&str] = &["bf16", "f16", "fp8", "int4_g32", "q4_0", "q8_0", "mxfp8"];
-
-fn b70_platform() -> Platform {
-    let mut limits = Limits::assumed();
-    (limits.lanes, limits.group_bytes) = (32, 128 * 1024);
-    Platform::new(Asked {
-        backend: "intel",
-        arch: "0xe223".into(),
-        name: "Intel(R) Arc(TM) Pro B70 Graphics".into(),
-        driver: String::new(),
-        limits,
-        units: 32,
-        bandwidth: 608e9,
-        integrated: false,
-        memory: 30 << 30,
-    })
-}
-
-fn intel_device() -> Option<(tessera_gpukit::LowerPlatform, Settings)> {
-    if !testing::intel_requested() {
-        return None;
-    }
-    testing::require_gpu();
-    let settings = Settings {
-        backend: Pick::Gpu(Backend::Intel),
-        ..Settings::default()
-    };
-    Some((Device::guess(&settings).platform, settings))
-}
 
 fn has_prefix(g: &Graph, dims: &[(DimName, u64)], dev: &Device, pfx: &str) -> bool {
     let p = lower(g, 0, dims, dev).unwrap();
     p.steps.iter().any(|s| s.kernel.name().starts_with(pfx))
-}
-
-fn check_linear_parity(
-    dev: &Device,
-    settings: &Settings,
-    prefix: &str,
-    forms: &[&str],
-    tol: f32,
-    shapes: &[(u64, usize, usize)],
-    (seed, max_rows): (u64, u64),
-) {
-    let (rows, mut draws) = ([Dim::bounded(Rows, max_rows)], Noise(seed));
-    for &fname in forms {
-        let form = named(fname).unwrap();
-        let dev = dev.clone().pinned(Pins::all(form));
-        for &(m, n, k) in shapes {
-            let g = linear(&rows, k as u64, n as u64);
-            let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
-            assert!(
-                plan.steps
-                    .iter()
-                    .any(|s| s.kernel.name().starts_with(prefix))
-            );
-            let xv: Vec<f32> = (0..m as usize * k).map(|_| draws.draw()).collect();
-            let x = Tensor::f32(vec![m as usize, k], xv);
-            let raw: Vec<f32> = (0..n * k).map(|_| draws.draw() * 0.5).collect();
-            let w = Tensor::f32(vec![n, k], form.roundtrip(&raw));
-            let want = run(&g, std::slice::from_ref(&w), 0, std::slice::from_ref(&x)).unwrap();
-            let mut r = open(plan, settings).unwrap();
-            r.load(0, w.view()).unwrap();
-            let got = r.run(&[x.view()]).unwrap().remove(0);
-            let (g0, w0) = (got.floats().unwrap(), want[0].floats().unwrap());
-            let (cos, diff) = (cosine_f32(g0, w0), max_abs_diff(g0, w0));
-            assert!(cos >= tol, "{prefix} {fname}: cos={cos} diff={diff:.3e}");
-        }
-    }
 }
 
 #[test]
@@ -141,49 +77,78 @@ fn xe2_plan_rows_scope() {
 
 #[test]
 fn dpas_hardware_parity() {
-    let Some((plat, settings)) = intel_device() else {
+    if !testing::intel_requested() {
         return;
-    };
+    }
+    testing::require_gpu();
+    let (settings, plat) = intel_gpu();
     let dev = Device::default().on(plat).with_compute(Compute::Bf16);
-    let s = [
-        (13, 73, 128),
+    let forms = [
+        ("bf16", 0.9999f32),
+        ("f16", 0.9999),
+        ("fp8", 0.9999),
+        ("int4_g32", 0.9999),
+        ("q4_0", 0.9999),
+        ("q8_0", 0.9999),
+        ("mxfp8", 0.9999),
+    ];
+    let shapes = [
+        (13u64, 73usize, 128usize),
         (29, 96, 128),
         (128, 256, 256),
         (256, 2048, 96),
     ];
-    check_linear_parity(&dev, &settings, "intel_mm_", FORMS, 0.9999, &s, (42, 512));
+    check_linear_parity(&dev, &settings, "intel_mm_", &forms, &shapes, 42, 512);
     // Check SiLU*mul epilogue fusion on bf16.
-    let (mut draws, form) = (Noise(77), named("bf16").unwrap());
-    let base = linear(&[Dim::bounded(Rows, 512)], 128, 128);
-    let out = base.entries[0].outputs[0].node.0 as usize;
-    let ty = base.nodes[out].ty.clone();
+    let rows = [Dim::bounded(Rows, 512)];
+    let mut draws = Noise(77);
+    let form = named("bf16").unwrap();
+    let base = linear(&rows, 128, 128);
+    let out_ty = base.nodes[base.entries[0].outputs[0].node.0 as usize]
+        .ty
+        .clone();
     let g = with_stage(
         with_stage(base, Stage::Act(Act::Silu), None),
         Stage::Mul,
-        Some(ty),
+        Some(out_ty),
     );
     let plan = lower(&g, 0, &[(Rows, 64)], &dev.pinned(Pins::all(form))).unwrap();
     assert_eq!(plan.steps.len(), 1, "expected fused epilogue");
-    let x = Tensor::f32(vec![64, 128], (0..8192).map(|_| draws.draw()).collect());
-    let o = Tensor::f32(vec![64, 128], (0..8192).map(|_| draws.draw()).collect());
-    let raw: Vec<f32> = (0..16384).map(|_| draws.draw() * 0.5).collect();
+    let x = Tensor::f32(vec![64, 128], (0..64 * 128).map(|_| draws.draw()).collect());
+    let o = Tensor::f32(vec![64, 128], (0..64 * 128).map(|_| draws.draw()).collect());
+    let raw: Vec<f32> = (0..128 * 128).map(|_| draws.draw() * 0.5).collect();
     let w = Tensor::f32(vec![128, 128], form.roundtrip(&raw));
     let want = run(&g, std::slice::from_ref(&w), 0, &[x.clone(), o.clone()]).unwrap();
-    let mut r = open(plan, &settings).unwrap();
-    r.load(0, w.view()).unwrap();
-    let got = r.run(&[x.view(), o.view()]).unwrap().remove(0);
-    assert!(cosine_f32(got.floats().unwrap(), want[0].floats().unwrap()) >= 0.9999);
+    let mut runner = open(plan, &settings).unwrap();
+    runner.load(0, w.view()).unwrap();
+    let got = runner.run(&[x.view(), o.view()]).unwrap().remove(0);
+    let cos = cosine_f32(got.floats().unwrap(), want[0].floats().unwrap());
+    assert!(cos >= 0.9999, "silu_mul cos={cos}");
 }
 
 #[test]
 fn gemv_hardware_parity() {
-    let Some((plat, settings)) = intel_device() else {
+    if !testing::intel_requested() {
         return;
-    };
+    }
+    testing::require_gpu();
+    let (settings, plat) = intel_gpu();
     let dev = Device::default().on(plat);
-    let f = [
-        "bf16", "f16", "fp8", "f32", "int4_g32", "q4_0", "q8_0", "mxfp8",
+    let forms = [
+        ("bf16", 0.99999f32),
+        ("f16", 0.99999),
+        ("fp8", 0.99999),
+        ("f32", 0.99999),
+        ("int4_g32", 0.99999),
+        ("q4_0", 0.99999),
+        ("q8_0", 0.99999),
+        ("mxfp8", 0.99999),
     ];
-    let s = [(1, 64, 512), (1, 700, 128), (1, 4096, 512), (2, 128, 256)];
-    check_linear_parity(&dev, &settings, "intel_gemv_", &f, 0.99999, &s, (99, 64));
+    let shapes = [
+        (1u64, 64usize, 512usize),
+        (1, 700, 128),
+        (1, 4096, 512),
+        (2, 128, 256),
+    ];
+    check_linear_parity(&dev, &settings, "intel_gemv_", &forms, &shapes, 99, 64);
 }

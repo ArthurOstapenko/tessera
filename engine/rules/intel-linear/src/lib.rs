@@ -6,6 +6,9 @@ mod delta;
 mod gemv;
 mod mm;
 
+#[cfg(any(test, feature = "testutil"))]
+pub mod testutil;
+
 /// Builds launch args shared by `intel_gemv` and `intel_mm`.
 pub(crate) fn linear_args(
     step: &tessera_lower::Step,

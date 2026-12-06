@@ -6,20 +6,30 @@ license.workspace = true
 publish.workspace = true
 description = "Intel Xe2 OpenCL C linear matmul and GEMV lowering rules"
 
+[features]
+testutil = [
+    "dep:tessera-gpukit",
+    "dep:tessera-interp",
+    "dep:tessera-run",
+    "dep:tessera-testkit",
+    "dep:tessera-trace",
+]
+
 [dependencies]
 tessera-attention = { workspace = true }
 tessera-codegen = { workspace = true }
 tessera-device = { workspace = true }
 tessera-graph = { workspace = true }
+tessera-gpukit = { workspace = true, optional = true }
+tessera-interp = { workspace = true, optional = true }
 tessera-linear = { workspace = true }
 tessera-lower = { workspace = true }
 tessera-registry = { workspace = true }
+tessera-run = { workspace = true, optional = true }
+tessera-testkit = { workspace = true, optional = true }
+tessera-trace = { workspace = true, optional = true }
 
 [dev-dependencies]
-tessera-gpukit = { workspace = true }
-tessera-interp = { workspace = true }
+tessera-intel-linear = { path = ".", features = ["testutil"] }
 tessera-kernels = { workspace = true }
-tessera-run = { workspace = true }
 tessera-run-device = { workspace = true }
-tessera-testkit = { workspace = true }
-tessera-trace = { workspace = true }

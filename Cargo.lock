@@ -2771,6 +2771,7 @@ dependencies = [
  "tessera-device",
  "tessera-gpukit",
  "tessera-graph",
+ "tessera-intel-linear",
  "tessera-interp",
  "tessera-kernels",
  "tessera-linear",
