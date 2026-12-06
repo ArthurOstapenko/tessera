@@ -17,7 +17,7 @@ use tessera_engine::progress::{Open, Progress, Unit};
 use tessera_engine::turns::{Rules, Turns};
 use tessera_engine::wasm::Module;
 use tessera_engine::{Memory, Recipe};
-use tessera_tasks::api::{Info, SamplingDefaults};
+use tessera_tasks::api::{Info, SamplingSource};
 
 /// The flags for `Options::flag` and `Options::switch`.
 pub fn flags() -> String {
@@ -62,8 +62,8 @@ pub struct Options {
     pub default_effort: Option<String>,
     /// The `--default-thinking-budget` value.
     pub default_thinking_budget: Option<u32>,
-    /// Requests take unset sampling values from `generation_config.json`.
-    pub model_sampling: bool,
+    /// Auto reads model defaults when available.
+    pub sampling_source: SamplingSource,
     pub name: Option<String>,
     /// The `--task` value, one the registry lists.
     pub(crate) task: &'static str,
@@ -141,7 +141,7 @@ impl Default for Options {
             kv_system_after: None,
             default_effort: None,
             default_thinking_budget: None,
-            model_sampling: false,
+            sampling_source: SamplingSource::Auto,
             name: None,
             task: "generate",
             given: BTreeMap::new(),
@@ -314,9 +314,9 @@ impl Options {
             }
             "--default-thinking-budget" => self.default_thinking_budget = Some(value.parse().ok()?),
             "--sampling-defaults" => {
-                self.model_sampling = match value.as_str() {
-                    "model" => true,
-                    "greedy" => false,
+                self.sampling_source = match value.as_str() {
+                    "model" => SamplingSource::Model,
+                    "greedy" => SamplingSource::Greedy,
                     _ => return None,
                 }
             }
@@ -362,7 +362,7 @@ impl Options {
 
 /// Loads the model on a thread and waits for it.
 pub fn open(options: Options) -> Result<Slot, String> {
-    let (models, failed) = spawn_all(options);
+    let (models, failed) = spawn_all(options, SamplingSource::Greedy);
     let slot = models.named[0].1.clone();
     loop {
         match failed.recv_timeout(Duration::from_millis(20)) {
@@ -452,7 +452,7 @@ pub(crate) fn spawn_worker<F>(
 }
 
 /// Loads each model on a thread and sends back failures.
-fn spawn_all(mut options: Options) -> (Models, Receiver<String>) {
+fn spawn_all(mut options: Options, default_source: SamplingSource) -> (Models, Receiver<String>) {
     let turns = Turns::new(options.seating());
     let responses = options
         .response_store
@@ -472,7 +472,10 @@ fn spawn_all(mut options: Options) -> (Models, Receiver<String>) {
             note!(options.progress, "warning: {note}");
         }
     }
-    for (index, options) in std::iter::once(options).chain(also).enumerate() {
+    for (index, mut options) in std::iter::once(options).chain(also).enumerate() {
+        if options.sampling_source == SamplingSource::Auto {
+            options.sampling_source = default_source;
+        }
         let slot = Slot::default();
         let served = options.served();
         let name = worker_name(index, count, &options.ranks);
@@ -530,7 +533,7 @@ pub fn run(mut options: Options) -> Result<(), String> {
     let progress = options.progress.clone();
     let max_connections = options.max_connections;
     let drain = limits.drain.clone();
-    let (models, failed) = spawn_all(options);
+    let (models, failed) = spawn_all(options, SamplingSource::Auto);
     let slots: Vec<Slot> = models.named.iter().map(|(_, s)| s.clone()).collect();
     let listener = TcpListener::bind((host.as_str(), port)).map_err(|e| e.to_string())?;
     let bound = listener.local_addr().map_err(|e| e.to_string())?;
@@ -645,32 +648,13 @@ fn load(mut options: Options, slot: Slot, turns: &Arc<Turns>) -> Result<(), Stri
     let step = (options.progress).step(format!("load {name}"), Unit::Items, None);
     options.progress = step.progress();
     let mut load = Load::new(&options, info, &slot, step, settings.asks.clone(), turns);
-    if options.model_sampling && options.ranks.rank() == 0 {
-        load.sampling = model_sampling(&options)?;
+    let source = options.sampling_source;
+    if options.ranks.rank() == 0 && (options.task == "generate" || source == SamplingSource::Model)
+    {
+        load.sampling = source.read(&options.model, &options.config, |msg| {
+            options.progress.note(msg)
+        })?;
     }
     let picked = task::pick(&options).and_then(|e| task::hooks(&options, e).map(|_| e));
     picked.and_then(|entry| (entry.open)(&load, settings))
-}
-
-/// The model's `generation_config.json` sampling values, checked like a request's.
-pub(crate) fn model_sampling(o: &Options) -> Result<SamplingDefaults, String> {
-    const FILE: &str = "generation_config.json";
-    // A checkpoint file keeps the config beside it.
-    let path = match o.model.is_file() {
-        true => o.model.with_file_name(FILE),
-        false => o.model.join(FILE),
-    };
-    let at = |e: String| format!("--sampling-defaults model: {}: {e}", path.display());
-    let text = o
-        .config
-        .merged(FILE, &path)
-        .map_err(|e| at(e.to_string()))?;
-    let file: serde_json::Map<_, _> = serde_json::from_str(&text).map_err(|e| at(e.to_string()))?;
-    let values = serde_json::from_value(file.into()).map_err(|e| at(e.to_string()));
-    let mut values: SamplingDefaults = values?;
-    // A missing temperature means 1.0, as in vLLM.
-    values.temperature = values.temperature.or(Some(1.0));
-    crate::answer::sampling(&values, None, None, None, None, None, None)
-        .map_err(|e| at(e.message))?;
-    Ok(values)
 }

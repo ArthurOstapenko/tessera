@@ -238,6 +238,7 @@ pub fn run(config: &Config) -> Result<Report, Failure> {
         .unwrap_or_else(|| prompt(config.prompt_words));
     let body = serde_json::json!({
         "prompt": prompt,
+        "temperature": 0,
         "max_tokens": config.max_tokens,
         "stream": true,
     })

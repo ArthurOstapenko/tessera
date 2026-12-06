@@ -130,6 +130,9 @@ fn finish(result: Result<(), Stop>) -> u8 {
             eprintln!("{USAGE}\nwith neither flag, the model is {default}");
             eprintln!("{}", task::list());
             eprintln!("serve flags: {} {RANKS}", flags());
+            eprintln!(
+                "serve reads model sampling defaults when available; use --sampling-defaults greedy for deterministic evaluation."
+            );
             2
         }
         Err(Stop::Tasks(message)) => {

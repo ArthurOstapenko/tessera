@@ -1,6 +1,6 @@
 use crate::mocks::{MockChat, MockGenerator, MockTokens, call, exchange, json, loaded, on_chat};
 use crate::ranks::Ranks;
-use crate::start::{Options, model_sampling, panic_message, spawn_worker, worker_name};
+use crate::start::{Options, panic_message, spawn_worker, worker_name};
 use crate::task::{Load, ready_line};
 use crate::{Fault, Model, Models, Slot};
 use serde_json::{Value, json};
@@ -8,7 +8,7 @@ use std::sync::{Arc, OnceLock, mpsc};
 use tessera_engine::progress::{Open, Progress, Unit};
 use tessera_engine::turns::{Rules, Turns};
 use tessera_tasks::Error;
-use tessera_tasks::api::{Generator, Info, Params, Read, SamplingDefaults, Score, Sink};
+use tessera_tasks::api::{Generator, Info, Params, Read, SamplingSource, Score, Sink};
 
 fn models_call(
     models: &Models,
@@ -229,58 +229,18 @@ fn stopped_worker_errors() {
     assert_eq!(json(&dropped, "/v1/systemone", Some(decide)).0, 500);
 }
 
-/// `--sampling-defaults` reads `generation_config.json` and checks it.
 #[test]
-fn sampling_defaults_flag() {
+fn loading_flags() {
     let mut o = Options::default();
-    assert!(o.flag("--sampling-defaults", "model".into()).is_some() && o.model_sampling);
-    assert!(o.flag("--sampling-defaults", "greedy".into()).is_some() && !o.model_sampling);
-    assert!(o.flag("--sampling-defaults", "openai".into()).is_none());
-    let dir = tessera_testkit::scratch(&format!("sampling-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let file = dir.join("generation_config.json");
-    let _ = std::fs::remove_file(&file);
-    o.model = dir.clone();
-    assert!(model_sampling(&o).is_err());
-    let read = |text: &str| {
-        std::fs::write(&file, text).unwrap();
-        model_sampling(&o)
-    };
-    // `do_sample` is ignored, as in vLLM and SGLang.
-    let text = r#"{"do_sample": false, "temperature": 0.6, "think_temperature": 0.9, "top_k": 20, "eos_token_id": 1}"#;
-    let want = SamplingDefaults {
-        temperature: Some(0.6),
-        think_temperature: Some(0.9),
-        top_k: Some(20),
-        ..SamplingDefaults::default()
-    };
-    assert_eq!(read(text), Ok(want));
-    let lacks = SamplingDefaults {
-        temperature: Some(1.0),
-        top_p: Some(0.95),
-        ..SamplingDefaults::default()
-    };
-    assert_eq!(read(r#"{"top_p": 0.95}"#), Ok(lacks));
-    for bad in [
-        r#"{"top_p": 1.5}"#,
-        r#"{"temperature": "hot"}"#,
-        r#"{"think_temperature": -0.1}"#,
-        "{",
-        "[0.6, 0.9]",
+    assert_eq!(o.sampling_source, SamplingSource::Auto);
+    for (flag, mode) in [
+        ("model", SamplingSource::Model),
+        ("greedy", SamplingSource::Greedy),
     ] {
-        let got = read(bad);
-        assert!(
-            got.as_ref()
-                .is_err_and(|e| e.contains("generation_config.json")),
-            "{got:?}"
-        );
+        assert!(o.flag("--sampling-defaults", flag.into()).is_some());
+        assert_eq!(o.sampling_source, mode);
     }
-    // Recipe overrides apply. A checkpoint file finds its sidecar.
-    std::fs::write(&file, "{}").unwrap();
-    o.config.set("generation_config.json", "top_p", json!(0.5));
-    o.model = dir.join("m.gguf");
-    std::fs::write(&o.model, b"").unwrap();
-    assert_eq!(model_sampling(&o).map(|d| d.top_p), Ok(Some(0.5)));
+    assert!(o.flag("--sampling-defaults", "openai".into()).is_none());
     assert!(o.switch("--stage-weights") && o.stage_weights);
     for (arg, want) in [
         ("direct", tessera_engine::Reads::Direct),

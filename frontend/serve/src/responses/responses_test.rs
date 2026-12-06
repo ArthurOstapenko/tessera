@@ -308,6 +308,11 @@ fn model_sampling_fills() {
             (0.6, Some(0.9), 0.9)
         );
         assert_eq!((s.top_k, s.min_p), (20, 0.05));
+        body["temperature"] = Value::Null;
+        if path == "/v1/chat/completions" {
+            body["chat_template_kwargs"] = json!({"enable_thinking":false});
+        }
+        assert_eq!(heard(&slot, path, body.clone()).sampling, s);
         (body["temperature"], body["top_k"]) = (json!(0), json!(-1));
         let s = heard(&slot, path, body.clone()).sampling;
         assert_eq!(

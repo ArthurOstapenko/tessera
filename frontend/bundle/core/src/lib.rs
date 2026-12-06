@@ -413,6 +413,22 @@ impl Overrides {
         self.read("config.json", Some(&dir.join("config.json")), build)
     }
 
+    /// Optional JSON object with recipe values applied.
+    pub fn object(&self, key: &str, path: &Path) -> Result<Option<serde_json::Value>, Failure> {
+        let over = self.files.get(key);
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(over.cloned()),
+            Err(e) => return Err(e.into()),
+        };
+        let object: serde_json::Map<_, _> = serde_json::from_str(&text)?;
+        let mut base = object.into();
+        if let Some(over) = over {
+            overlay(&mut base, over);
+        }
+        Ok(Some(base))
+    }
+
     /// `path`'s JSON with the recipe's `key` table overlaid on top.
     pub fn merged(&self, key: &str, path: &Path) -> Result<String, Box<dyn Error + Send + Sync>> {
         let text = match std::fs::read_to_string(path) {
