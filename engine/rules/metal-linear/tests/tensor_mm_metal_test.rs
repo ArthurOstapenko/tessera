@@ -36,20 +36,27 @@ fn dense_graph(k: u64, n: u64, post: u32) -> Graph {
     let x_ty = TensorType::new([Rows, Hidden], DType::F32);
     let o_ty = TensorType::new([Rows, Ffn], DType::F32);
     let out = match post {
-        0..=2 | 5 => {
+        0..=2 | 5 | 6 => {
             let [x] = m.entry(EntryKind::Forward, [port(x_ty)]);
             let prod = x.matmul(&w.w);
             match post {
                 1 => prod.act(Act::Tanh),
                 2 => prod.act(Act::Sigmoid),
                 5 => prod.scale(0.25).act(Act::Silu),
+                6 => prod.scale(0.5).act(Act::Sigmoid).scale(2.0),
                 _ => prod,
             }
         }
-        3 | 4 => {
+        3 | 4 | 7 | 8 | 9 => {
             let [x, other] = m.entry(EntryKind::Forward, [port(x_ty), port(o_ty)]);
-            let act = if post == 4 { Act::Tanh } else { Act::Sigmoid };
-            x.matmul(&w.w).act(act).mul(&other)
+            let prod = x.matmul(&w.w);
+            match post {
+                3 => prod.act(Act::Sigmoid).mul(&other),
+                4 => prod.act(Act::Tanh).mul(&other),
+                7 => prod.act(Act::Silu).mul(&other),
+                8 => other.add(&prod),
+                _ => prod.mul(&other),
+            }
         }
         _ => unreachable!(),
     };
@@ -98,6 +105,10 @@ fn tensor_mm_matches_cpu() {
         (129, 260, 136, 3, "tmm_bf16_32x64_gate"),
         (1024, 1024, 256, 0, "tmm_bf16_64x128"),
         (1024, 256, 512, 5, "tmm_bf16_32x64"),
+        (64, 32, 128, 6, "tmm_bf16_32x64"),
+        (512, 1024, 256, 7, "tmm_bf16_64x128_gate"),
+        (512, 1024, 256, 8, "tmm_bf16_64x128_gate"),
+        (129, 260, 136, 9, "tmm_bf16_32x64_gate"),
     ];
     for (m, n, k, post, want_entry) in cases {
         let g = dense_graph(k as u64, n as u64, post);
@@ -113,7 +124,7 @@ fn tensor_mm_matches_cpu() {
         let w_ref = Tensor::f32(vec![n, k], BF16_FORM.unpack_all(&w_packed));
         let x = fill_f32(vec![m, k], &mut draws);
         let mut ins = vec![x];
-        if post == 3 || post == 4 {
+        if matches!(post, 3 | 4 | 7 | 8 | 9) {
             ins.push(fill_f32(vec![m, n], &mut draws));
         }
         let want = run(&g, &[w_ref], 0, &ins).unwrap();

@@ -12,11 +12,9 @@ use tessera_lower::{
 const BLOCK_64X128: (usize, usize, usize) = (64, 128, 64);
 const BLOCK_32X64: (usize, usize, usize) = (32, 64, 64);
 const THREADS: usize = 128;
-const STRIDE: usize = 72;
-const OUT_ROWS: usize = 16;
 const BAND: usize = 8;
 const MIN_ROWS: usize = 64;
-const MIN_N: usize = 64;
+const MIN_N: usize = 16;
 const MIN_K: usize = 64;
 const LACKS: &[Backend] = Backend::Metal.others();
 const SOURCE: &str = include_str!("tensor_mm_metal.metal");
@@ -45,16 +43,6 @@ impl Tile {
             Self::T64x128 => BLOCK_64X128,
         }
     }
-
-    fn smem(self, has_other: bool) -> usize {
-        let (bm, bn, _) = self.block();
-        let a_bytes = 2 * bm * STRIDE;
-        if has_other {
-            a_bytes.max(4 * OUT_ROWS * bn)
-        } else {
-            a_bytes
-        }
-    }
 }
 
 /// Elementwise post-op fused into `TensorMmMetal`.
@@ -66,31 +54,35 @@ enum Post {
     SigmoidMul,
     TanhMul,
     ScaleSilu(u32),
+    ScaleSigmoidScale(u32, u32),
+    SiluMul,
+    Add,
+    Mul,
 }
 
 impl Post {
     fn from_product(product: &Product) -> Option<Self> {
+        let f32_o =
+            product.other_forms.len() == 1 && product.other_forms[0].name() == F32_FORM.name();
+        let sum0 = product.after.sum == 0;
+        use MapStage as S;
         match (
             product.other_forms.as_slice(),
             product.after.stages.as_slice(),
         ) {
             ([], []) => Some(Self::None),
-            ([], [MapStage::Act(Act::Tanh)]) => Some(Self::Tanh),
-            ([], [MapStage::Act(Act::Sigmoid)]) => Some(Self::Sigmoid),
-            ([], [MapStage::Scale(s), MapStage::Act(Act::Silu)]) => {
-                Some(Self::ScaleSilu(s.to_bits()))
+            ([], [S::Act(Act::Tanh)]) => Some(Self::Tanh),
+            ([], [S::Act(Act::Sigmoid)]) => Some(Self::Sigmoid),
+            ([], [S::Scale(s), S::Act(Act::Silu)]) => Some(Self::ScaleSilu(s.to_bits())),
+            ([], [S::Act(Act::Silu)]) => Some(Self::ScaleSilu(1.0f32.to_bits())),
+            ([], [S::Scale(a), S::Act(Act::Sigmoid), S::Scale(b)]) => {
+                Some(Self::ScaleSigmoidScale(a.to_bits(), b.to_bits()))
             }
-            ([], [MapStage::Act(Act::Silu)]) => Some(Self::ScaleSilu(1.0f32.to_bits())),
-            ([other], [MapStage::Act(Act::Sigmoid), MapStage::Mul])
-                if other.name() == F32_FORM.name() && product.after.sum == 0 =>
-            {
-                Some(Self::SigmoidMul)
-            }
-            ([other], [MapStage::Act(Act::Tanh), MapStage::Mul])
-                if other.name() == F32_FORM.name() && product.after.sum == 0 =>
-            {
-                Some(Self::TanhMul)
-            }
+            (_, [S::Act(Act::Sigmoid), S::Mul]) if f32_o && sum0 => Some(Self::SigmoidMul),
+            (_, [S::Act(Act::Tanh), S::Mul]) if f32_o && sum0 => Some(Self::TanhMul),
+            (_, [S::Act(Act::Silu), S::Mul]) if f32_o && sum0 => Some(Self::SiluMul),
+            (_, [S::Add]) if f32_o => Some(Self::Add),
+            (_, [S::Mul]) if f32_o => Some(Self::Mul),
             _ => None,
         }
     }
@@ -103,22 +95,30 @@ impl Post {
             Self::SigmoidMul => 3,
             Self::TanhMul => 4,
             Self::ScaleSilu(_) => 5,
+            Self::ScaleSigmoidScale(_, _) => 6,
+            Self::SiluMul => 7,
+            Self::Add => 8,
+            Self::Mul => 9,
         }
     }
 
-    fn scale(self) -> f32 {
+    fn scales(self) -> (f32, f32) {
         match self {
-            Self::ScaleSilu(bits) => f32::from_bits(bits),
-            _ => 1.0,
+            Self::ScaleSilu(a) => (f32::from_bits(a), 1.0),
+            Self::ScaleSigmoidScale(a, b) => (f32::from_bits(a), f32::from_bits(b)),
+            _ => (1.0, 1.0),
         }
     }
 
     fn has_other(self) -> bool {
-        matches!(self, Self::SigmoidMul | Self::TanhMul)
+        matches!(
+            self,
+            Self::SigmoidMul | Self::TanhMul | Self::SiluMul | Self::Add | Self::Mul
+        )
     }
 }
 
-/// `x[m, k]` times bf16 `w[n, k]^T` via MSL 4.0 `matmul2d`.
+/// Zero-SMEM MSL 4.0 `matmul2d` for `x * w^T`.
 #[derive(Clone, Debug, Kernel)]
 #[launch(
     name = self.product.form.suffixed("tensor_mm_metal"),
@@ -127,7 +127,7 @@ impl Post {
     guess = GUESS,
     accepts = self.product.accepts(input, form),
     emits = self.product.emits(form),
-    needs = needs(self.tile.smem(self.post.has_other())),
+    needs = needs(),
     order = Order::PerConfig,
     source = source(self),
     launches = launches,
@@ -150,11 +150,11 @@ fn source(k: &TensorMmMetal) -> Source {
     Source::metal(SOURCE, entry)
 }
 
-fn needs(group_bytes: usize) -> Needs {
+fn needs() -> Needs {
     Needs {
         msl_bfloat: true,
         tensor_ops: true,
-        ..Needs::metal(THREADS, group_bytes)
+        ..Needs::metal(THREADS, 0)
     }
 }
 
@@ -177,15 +177,12 @@ fn load(t: &TensorMmMetal, _: usize) -> Option<Load> {
         reads,
         written: (4 * m * n) as f64,
         flight: ((x_loads + w_loads) * 16.0).max(64.0),
-        group_bytes: t.tile.smem(t.post.has_other()) as f64,
         ..Load::default()
     };
     load.trip.tensor_flops = (2 * bm * bn * bk / THREADS) as f64;
-    load.trip.shared = (bm * bk / 2 / THREADS) as f64;
     load.trip.loads = x_loads + w_loads;
     load.trip.width = 16.0;
     load.trip.fresh = 1.0;
-    load.trip.stores = x_loads;
     load.trip.held = (bm * bn / THREADS) as f64;
     Some(load)
 }
@@ -193,6 +190,7 @@ fn load(t: &TensorMmMetal, _: usize) -> Option<Load> {
 fn launches(t: &TensorMmMetal, step: &Step) -> Vec<Launch> {
     let Product { m, n, k, .. } = t.product;
     let (bm, bn, _) = t.tile.block();
+    let (s0, s1) = t.post.scales();
     let shape = Shape::Grid {
         across: m.div_ceil(bm) * n.div_ceil(bn),
         down: 1,
@@ -207,7 +205,8 @@ fn launches(t: &TensorMmMetal, step: &Step) -> Vec<Launch> {
     args.push(Arg::count(n));
     args.push(Arg::count(k));
     args.push(Arg::value(&t.post.code()));
-    args.push(Arg::value(&t.post.scale()));
+    args.push(Arg::value(&s0));
+    args.push(Arg::value(&s1));
     vec![Launch { args, shape }]
 }
 
@@ -233,10 +232,10 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         return None;
     }
     let tile = Tile::pick(product.m, product.n);
-    let (_, bn, _) = tile.block();
+    let (bm, bn, _) = tile.block();
     // Tensor strides within one tile are 32-bit signed.
-    if i32::try_from(bn.saturating_mul(product.k)).is_err()
-        || i32::try_from(product.m.min(BLOCK_64X128.0).saturating_mul(product.n)).is_err()
+    if i32::try_from(bm.max(bn).saturating_mul(product.k)).is_err()
+        || i32::try_from(product.m.min(bm).saturating_mul(product.n)).is_err()
     {
         return None;
     }
