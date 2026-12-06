@@ -218,6 +218,10 @@
           "takes": true
         },
         {
+          "flag": "--read-threads",
+          "takes": true
+        },
+        {
           "flag": "--no-host-embed",
           "takes": false
         },
@@ -497,6 +501,10 @@
         },
         {
           "flag": "--reads",
+          "takes": true
+        },
+        {
+          "flag": "--read-threads",
           "takes": true
         },
         {
@@ -846,6 +854,10 @@
           "takes": true
         },
         {
+          "flag": "--read-threads",
+          "takes": true
+        },
+        {
           "flag": "--no-host-embed",
           "takes": false
         },
@@ -1182,6 +1194,10 @@
           "takes": true
         },
         {
+          "flag": "--read-threads",
+          "takes": true
+        },
+        {
           "flag": "--no-host-embed",
           "takes": false
         },
@@ -1355,6 +1371,7 @@
     "TESSERA_NVRTC",
     "TESSERA_PROFILE",
     "TESSERA_READS",
+    "TESSERA_READ_THREADS",
     "TESSERA_RECIPES",
     "TESSERA_STAGE_WEIGHTS",
     "TESSERA_VERBS",

@@ -309,6 +309,20 @@ impl<A: Api> Device for Context<A> {
         Ok(None)
     }
 
+    fn note_queued(&self) -> u64 {
+        use std::sync::atomic::Ordering;
+        self.0
+            .queued
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+                Some(v.saturating_add(1))
+            })
+            .map_or(u64::MAX, |v| v.saturating_add(1))
+    }
+
+    fn finished_ticket(&self) -> u64 {
+        self.0.finished.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     fn stamp(&self) -> Result<bool, Error> {
         Context::stamp(self).map(|_| true)
     }

@@ -948,18 +948,16 @@ impl Offer for Release {
         let Some((layer, local)) = self.expert(name) else {
             return Release::packed(self, name, None);
         };
-        let cut = if !local.starts_with("experts.") {
-            experts::Cut::default()
-        } else if axis == 0 {
-            experts::Cut {
+        let cut = match (local.starts_with("experts."), axis) {
+            (false, _) => experts::Cut::default(),
+            (true, 0) => experts::Cut {
                 experts: Some(range),
                 inner: None,
-            }
-        } else {
-            experts::Cut {
+            },
+            (true, _) => experts::Cut {
                 experts: None,
                 inner: Some((axis, range.0, range.1)),
-            }
+            },
         };
         self.expert_codes(layer, local, cut)
     }
@@ -974,13 +972,12 @@ impl Offer for Release {
         let Some((layer, local)) = self.expert(name) else {
             return Release::packed(self, name, None);
         };
-        let cut = if local.starts_with("experts.") {
-            experts::Cut {
+        let cut = match local.starts_with("experts.") {
+            true => experts::Cut {
                 experts: Some(axis0),
                 inner: Some(inner),
-            }
-        } else {
-            experts::Cut::default()
+            },
+            false => experts::Cut::default(),
         };
         self.expert_codes(layer, local, cut)
     }
@@ -994,5 +991,10 @@ impl Offer for Release {
 
     fn notes(&self) -> Vec<String> {
         self.scan().1
+    }
+
+    fn max_readers(&self) -> usize {
+        let files = self.files.lock().expect("exlr8 files");
+        files.values().next().map_or(1, |f| f.max_readers())
     }
 }

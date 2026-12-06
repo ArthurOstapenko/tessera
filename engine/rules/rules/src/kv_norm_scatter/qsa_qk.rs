@@ -104,11 +104,7 @@ pub(super) fn build_scatter(
         }
         None => F32_FORM,
     };
-    let target = tessera_lower::module::Target {
-        rows: tok_rows as u64,
-        chip: &tree.chip,
-    };
-    let cap = Tune::at(&tree.knobs, target).vec();
+    let cap = Tune::at(&tree.knobs, crate::plan_target(tree, tok_rows)).vec();
     let vec = if cap < WIDE as usize { 1 } else { WIDE };
     let lane_cap = tree.lanes * WIDE as usize;
     let chunks = if vec != WIDE {

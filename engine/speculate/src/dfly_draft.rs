@@ -256,6 +256,22 @@ fn run_dfly(
             })
         },
         |_, d, st, start, bonus_tok, rem| {
+            if rem == 0 {
+                if st.pending_len > 0 && st.pending_start as usize + st.pending_len <= max_ctx {
+                    let seq = DflySeq {
+                        slot: 0,
+                        ctx_start: st.pending_start,
+                        ctx_len: st.pending_len,
+                        taps: st.pending_taps.as_in(),
+                        anchor_row: st.pending_len - 1,
+                        anchor_pos: start as u32,
+                        mrope_delta: st.mrope_delta,
+                        bonus_tok: d.mask_token,
+                    };
+                    d.step_batch(&[seq], Wants::NONE, true)?;
+                }
+                return Ok(None);
+            }
             let avail = d
                 .draft_k()
                 .min(st.spec.max_k())
@@ -278,9 +294,9 @@ fn run_dfly(
             ids.truncate(avail);
             Ok(Some(ids))
         },
-        |_, _, st, start, _, accepted, _, taps, _| {
+        |_, _, st, start, _, commit, _, taps, _| {
             st.pending_start = start as u32;
-            st.pending_len = accepted + 1;
+            st.pending_len = commit;
             st.pending_taps = taps;
             Ok(())
         },

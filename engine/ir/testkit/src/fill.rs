@@ -1,5 +1,5 @@
 use crate::Noise;
-use tessera_graph::{Bf16, DType, DimExpr, DimName, Graph, TensorType, Weight};
+use tessera_graph::{Bf16, DType, DimExpr, DimName, Graph, Port, Role, TensorType, Weight};
 use tessera_mem::Tensor;
 
 /// The shape of `ty`, given `sizes`.
@@ -51,6 +51,60 @@ pub fn fill(
         DType::U32 => Tensor::u32(shape, values.map(|v| ((v + 1.0) * 4.0) as u32).collect()),
         _ => Tensor::f32(shape, values.by_ref().collect()),
     })
+}
+
+/// Each ragged row's slot and position.
+pub struct Placed<'a> {
+    pub slots: &'a [u32],
+    pub positions: &'a [u32],
+}
+
+/// `fill`, with real slots, positions and pick ids.
+pub fn fill_port(
+    g: &Graph,
+    port: &Port,
+    sizes: &[(DimName, u64)],
+    placed: Option<&Placed>,
+    noise: &mut Noise,
+) -> Option<Tensor> {
+    let t = fill(g, &port.ty, sizes, noise)?;
+    let ragged = matches!(port.role, Role::Slots | Role::Positions | Role::Keys);
+    if port.ty.dtype != DType::U32 || !ragged {
+        return Some(t);
+    }
+    let size = |name| sizes.iter().find(|(n, _)| *n == name).map(|(_, s)| *s);
+    let dim = |name| Some(DimExpr::Dim(name).poly(&g.dims).ok()?.eval(&size)? as usize);
+    let (seqs, context) = (dim(DimName::Seqs)?, dim(DimName::Context)?);
+    // A `[seqs, n, picks]` id port is a whole forward.
+    let per_seq = port.role == Role::Keys && t.shape.len() == 3;
+    let (rows, width) = match per_seq {
+        true => (t.shape[0] * t.shape[1], t.shape[2]),
+        false => (t.shape[0], t.shape[1..].iter().product()),
+    };
+    let mut out = Vec::with_capacity(rows * width);
+    for r in 0..rows {
+        let (slot, pos) = match (per_seq, placed) {
+            (true, _) => (0, (r % t.shape[1]) as u32),
+            (false, Some(p)) => (*p.slots.get(r)?, *p.positions.get(r)?),
+            (false, None) => ((r % seqs) as u32, (r / seqs) as u32),
+        };
+        match port.role {
+            Role::Slots => out.extend(std::iter::repeat_n(slot, width)),
+            Role::Positions => out.extend(std::iter::repeat_n(pos, width)),
+            _ => {
+                let avail = (pos as usize + 1).min(context);
+                for i in 0..width {
+                    let id = match (i < avail, avail <= width) {
+                        (false, _) => u32::MAX,
+                        (true, true) => i as u32,
+                        (true, false) => ((i * 13 + r * 7) % avail) as u32,
+                    };
+                    out.push(id);
+                }
+            }
+        }
+    }
+    Some(Tensor::u32(t.shape.to_vec(), out))
 }
 
 /// Every weight as noise, in graph order.

@@ -1,6 +1,6 @@
 //! Shared helpers for attention rule tests.
 
-use tessera_gpukit::backend::{Backend, picked};
+use tessera_gpukit::backend::Backend;
 use tessera_graph::DimName::{self, Context, HeadDim, Heads, Hidden, KvHeads, Rows, Seqs};
 use tessera_graph::{DType, Dim, DimExpr, Graph, PathSeg, TensorType};
 use tessera_interp::Tensor;
@@ -22,9 +22,7 @@ pub fn dev(be: &str, arch: &str, units: usize, bw: f64) -> Device {
 }
 
 pub fn cuda_settings() -> Option<Settings> {
-    (picked() == Some(Backend::Cuda))
-        .then(|| runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)))
-        .flatten()
+    runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda))
 }
 
 pub fn run_step(

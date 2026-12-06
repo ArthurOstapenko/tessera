@@ -2,6 +2,7 @@
 
 use crate::form::{Form, Read, form};
 use crate::ops::{Bits, host_fns, round_e4m3, round_f16};
+use std::borrow::Cow;
 use tessera_graph::{DType, F16};
 
 /// The mcg codebook's multiplier.
@@ -54,6 +55,7 @@ macro_rules! codebooks {
             (Pmcgx, "pmcgx", ".pmcgx", 20, true, pmcgx),
             (Pmul1xF16, "pmul1x-f16", ".pmul1x-f16", 20, true, pmul1x_f16),
             (Pmul1x, "pmul1x", ".pmul1x", 20, true, pmul1x),
+            (Mul1F16, "mul1-f16", ".mul1-f16", 16, false, mul1_f16),
         }
     };
 }
@@ -78,6 +80,14 @@ macro_rules! trellis_fns {
                 let z = (state & 0xFFFF).wrapping_mul(MUL1);
                 let sum = (z & 0xFF) + ((z >> 8) & 0xFF) + ((z >> 16) & 0xFF) + (z >> 24);
                 round_e4m3(round_f16((1024 + sum) as f32 * MUL1_SCALE + MUL1_OFFSET))
+            }
+
+            /// A mul1-f16 state's weight: `(sum - 510) c`, exact.
+            "trellis_mul1_f16"
+            fn mul1_f16(state: u32, _odd: u32) -> f32 {
+                let z = (state & 0xFFFF).wrapping_mul(MUL1);
+                let sum = (z & 0xFF) + ((z >> 8) & 0xFF) + ((z >> 16) & 0xFF) + (z >> 24);
+                (sum as f32 - 510.0) * MUL1_SCALE
             }
 
             /// Weight `odd` of a pmcgx pair: two hashes, halves crossed.
@@ -152,6 +162,9 @@ macro_rules! trellis_fns {
 }
 
 crate::trellis_fns!(host_fns);
+
+mod parse;
+pub use parse::{MUL1_F16_BOOK, parse_form, parse_form_half, parse_mix_form, parse_mix_half};
 
 macro_rules! define_codebook {
     ($(($book:ident, $name:literal, $suffix:literal, $bits:literal, $pairs:literal,
@@ -562,13 +575,13 @@ impl<const K2: u32> Form for Trellis<K2> {
         rotated(&t, shape.inp, shape.out, &suh, &svh)
     }
     /// Plain trellis codes, then `suh` and `svh` as f32.
-    fn split(&self, bytes: &[u8]) -> Option<Vec<Vec<u8>>> {
-        let floats = |v: Vec<f32>| v.iter().flat_map(|x| x.to_le_bytes()).collect();
+    fn split<'a>(&self, bytes: &'a [u8]) -> Option<Vec<Cow<'a, [u8]>>> {
+        let floats = |v: Vec<f32>| Cow::Owned(v.iter().flat_map(|x| x.to_le_bytes()).collect());
         if !self.rotated {
             return None;
         }
         let (codes, suh, svh) = Self::parts(bytes);
-        Some(vec![codes.to_vec(), floats(suh), floats(svh)])
+        Some(vec![Cow::Borrowed(codes), floats(suh), floats(svh)])
     }
     /// Whole matrices of a set, or whole stored-side entries.
     fn share(
@@ -655,6 +668,11 @@ macro_rules! trellis_forms {
             (Pmul1x, "_pmul1x", 8, "4", TRELLIS_K4_PMUL1X, TRELLIS_K4_PMUL1X_ROT, 35),
             (Pmul1x, "_pmul1x", 3, "1p5", TRELLIS_K1P5_PMUL1X, TRELLIS_K1P5_PMUL1X_ROT, 36),
             (Pmul1x, "_pmul1x", 5, "2p5", TRELLIS_K2P5_PMUL1X, TRELLIS_K2P5_PMUL1X_ROT, 37),
+            (Mul1F16, "_mul1_f16", 4, "2", TRELLIS_K2_MUL1_F16, TRELLIS_K2_MUL1_F16_ROT, 43),
+            (Mul1F16, "_mul1_f16", 6, "3", TRELLIS_K3_MUL1_F16, TRELLIS_K3_MUL1_F16_ROT, 44),
+            (Mul1F16, "_mul1_f16", 8, "4", TRELLIS_K4_MUL1_F16, TRELLIS_K4_MUL1_F16_ROT, 45),
+            (Mul1F16, "_mul1_f16", 10, "5", TRELLIS_K5_MUL1_F16, TRELLIS_K5_MUL1_F16_ROT, 46),
+            (Mul1F16, "_mul1_f16", 12, "6", TRELLIS_K6_MUL1_F16, TRELLIS_K6_MUL1_F16_ROT, 47),
         }
     };
 }
@@ -731,49 +749,6 @@ pub fn rotated(t: &[f32], inp: usize, out: usize, suh: &[f32], svh: &[f32]) -> V
         }
     }
     back
-}
-
-/// Parses `trellis_k{2,3,4}[_{mul1,pmcgx,pmul1x}]` for whole-width E4M3 decoders.
-pub fn parse_form(name: &str) -> Option<(u32, u32)> {
-    let (k2, book) = parse_form_half(name)?;
-    (k2 % 2 == 0 && (book <= 2 || book == 4)).then_some((k2 / 2, book))
-}
-
-/// Parses `trellis_k{1p5,2,2p5,3,4}[_{mul1,pmcgx,pmul1x_f16,pmul1x}]` as `(2*k, book)`.
-pub fn parse_form_half(name: &str) -> Option<(u32, u32)> {
-    let rest = name.strip_prefix("trellis_k")?;
-    let (k, book) = [
-        ("_pmul1x_f16", 3),
-        ("_pmul1x", 4),
-        ("_pmcgx", 2),
-        ("_mul1", 1),
-    ]
-    .into_iter()
-    .find_map(|(s, b)| rest.strip_suffix(s).map(|k| (k, b)))
-    .unwrap_or((rest, 0));
-    let k2 = [("1p5", 3), ("2", 4), ("2p5", 5), ("3", 6), ("4", 8)]
-        .into_iter()
-        .find_map(|(s, v)| (s == k && (v % 2 == 0 || book >= 2)).then_some(v))?;
-    Some((k2, book))
-}
-
-/// Parses `trellis_mix[_{mul1,pmcgx,pmul1x}]` for E4M3 GPU decoders.
-pub fn parse_mix_form(name: &str) -> Option<u32> {
-    match name.strip_prefix("trellis_mix")? {
-        "" => Some(0),
-        "_mul1" => Some(1),
-        "_pmcgx" => Some(2),
-        "_pmul1x" => Some(4),
-        _ => None,
-    }
-}
-
-/// Parses `trellis_mix[_{mul1,pmcgx,pmul1x_f16,pmul1x}]` as its book.
-pub fn parse_mix_half(name: &str) -> Option<u32> {
-    match name {
-        "trellis_mix_pmul1x_f16" => Some(3),
-        _ => parse_mix_form(name),
-    }
 }
 
 macro_rules! define_trellis {

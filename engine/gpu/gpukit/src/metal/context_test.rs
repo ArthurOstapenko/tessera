@@ -335,3 +335,33 @@ fn graph_replay_tuned_chunks() {
     }
     ctx.free(ptr);
 }
+
+#[test]
+fn metal_queue_fence() {
+    use crate::device::{Device, DeviceBuffer, QueueFence};
+    use std::sync::Arc;
+    use tessera_mem::Backing;
+
+    let Ok(ctx) = Context::new() else {
+        return;
+    };
+    let f = Arc::new(QueueFence::new());
+    let pin = DeviceBuffer::pinned(&ctx, 16)
+        .unwrap()
+        .with_fence(Arc::clone(&f));
+    let dev = DeviceBuffer::alloc(&ctx, 16)
+        .unwrap()
+        .with_fence(Arc::clone(&f));
+    let t = ctx.note_queued();
+    f.mark(&ctx, t);
+    let err = std::thread::spawn(move || {
+        pin.download(0, &mut [0; 4]).is_err()
+            && dev.download(0, &mut [0; 4]).is_err()
+            && dev.read_bytes(&mut [0; 4]).is_err()
+    })
+    .join()
+    .unwrap();
+    assert!(err);
+    ctx.finish().unwrap();
+    assert!(ctx.finished_ticket() >= t && f.sync(&ctx).is_ok());
+}

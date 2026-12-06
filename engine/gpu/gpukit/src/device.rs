@@ -4,8 +4,8 @@ use crate::backend::Backend;
 use crate::{Error, Platform};
 use std::collections::HashMap;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Static register and memory counts for one compiled kernel.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -116,6 +116,21 @@ pub trait Device: Clone + Send + Sync + 'static {
     }
     /// Waits for every launch. Returns the device's own seconds.
     fn finish(&self) -> Result<Option<f64>, Error>;
+
+    /// Issues a non-zero ticket for newly queued async work.
+    fn note_queued(&self) -> u64 {
+        u64::MAX
+    }
+
+    /// Highest ticket guaranteed complete after `finish()`.
+    fn finished_ticket(&self) -> u64 {
+        0
+    }
+
+    /// True when `finish()` only drains the calling thread's queue.
+    fn thread_local_queue(&self) -> bool {
+        false
+    }
 
     /// Lets this thread's launches overlap the one before.
     fn programmatic(&self, _on: bool) {}
@@ -384,6 +399,119 @@ pub fn source_ready<D: Device>(
     }
 }
 
+/// Monotonic host thread id for thread-confined queues.
+fn host_thread_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    thread_local! {
+        static ID: u64 = NEXT.fetch_add(1, Ordering::Relaxed);
+    }
+    ID.with(|&id| id)
+}
+
+/// Synchronizes host-mapped buffer access after queued device work.
+#[derive(Default)]
+pub struct QueueFence {
+    pending: AtomicU64,
+    poisoned: AtomicBool,
+    state: Mutex<(u64, u64)>,
+}
+
+impl QueueFence {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Records a non-zero ticket for newly queued work on `ctx`.
+    pub fn mark<D: Device>(&self, ctx: &D, ticket: u64) {
+        debug_assert_ne!(ticket, 0);
+        let who = if ctx.thread_local_queue() {
+            host_thread_id()
+        } else {
+            0
+        };
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.0 = st.0.max(ticket);
+        st.1 = who;
+        self.pending.store(st.0, Ordering::Release);
+    }
+
+    /// Blocks direct buffer access after an incomplete drain.
+    pub fn poison(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.0 = u64::MAX;
+        st.1 = 0;
+        self.poisoned.store(true, Ordering::Release);
+        self.pending.store(u64::MAX, Ordering::Release);
+    }
+
+    /// True while a prior drain failed.
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned.load(Ordering::Acquire)
+    }
+
+    /// Fails when a prior drain left detached work running.
+    pub fn check_poison<D: Device>(&self, _ctx: &D) -> Result<(), Error> {
+        if self.is_poisoned() {
+            return Err(D::error(
+                "device runner is poisoned after drain failure".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Rejects poisoned buffers and foreign-thread local-queue access.
+    pub fn check_access<D: Device>(&self, ctx: &D) -> Result<(), Error> {
+        self.check_poison(ctx)?;
+        if !ctx.thread_local_queue() || self.pending.load(Ordering::Acquire) == 0 {
+            return Ok(());
+        }
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.check_poison(ctx)?;
+        if st.0 != 0 && st.1 != 0 && st.1 != host_thread_id() {
+            return Err(D::error(
+                "queued device work belongs to another host thread".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Clears the fence after the runner drained the stream.
+    pub fn clear(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        *st = (0, 0);
+        self.poisoned.store(false, Ordering::Release);
+        self.pending.store(0, Ordering::Release);
+    }
+
+    /// Drains `ctx` when queued work has not finished yet.
+    pub fn sync<D: Device>(&self, ctx: &D) -> Result<(), Error> {
+        self.check_poison(ctx)?;
+        if self.pending.load(Ordering::Acquire) == 0 {
+            return Ok(());
+        }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.check_poison(ctx)?;
+        let (need, who) = *st;
+        if need == 0 {
+            return Ok(());
+        }
+        if who != 0 && who != host_thread_id() {
+            return Err(D::error(
+                "queued device work belongs to another host thread".into(),
+            ));
+        }
+        if need != u64::MAX && ctx.finished_ticket() >= need {
+            *st = (0, 0);
+            self.pending.store(0, Ordering::Release);
+            return Ok(());
+        }
+        ctx.finish()?;
+        *st = (0, 0);
+        self.pending.store(0, Ordering::Release);
+        Ok(())
+    }
+}
+
 /// A device allocation, freed on drop.
 pub struct DeviceBuffer<D: Device> {
     ctx: D,
@@ -391,6 +519,8 @@ pub struct DeviceBuffer<D: Device> {
     size: usize,
     /// The host address, when the memory is pinned.
     host: Option<NonNull<u8>>,
+    /// Runner fence synchronized before host-mapped access.
+    fence: Option<Arc<QueueFence>>,
 }
 
 // The host address is plain memory the buffer owns.
@@ -405,6 +535,7 @@ impl<D: Device> DeviceBuffer<D> {
             ctx: ctx.clone(),
             size,
             host: None,
+            fence: None,
         })
     }
 
@@ -415,6 +546,7 @@ impl<D: Device> DeviceBuffer<D> {
             ctx: ctx.clone(),
             size,
             host: None,
+            fence: None,
         })
     }
 
@@ -426,14 +558,42 @@ impl<D: Device> DeviceBuffer<D> {
             ctx: ctx.clone(),
             size,
             host: NonNull::new(host as *mut u8),
+            fence: None,
         })
+    }
+
+    /// Attaches a runner queue fence to this buffer.
+    pub fn with_fence(mut self, fence: Arc<QueueFence>) -> Self {
+        self.fence = Some(fence);
+        self
+    }
+
+    fn sync_host(&self) -> Result<(), Error> {
+        match &self.fence {
+            Some(fence) => fence.sync(&self.ctx),
+            None => Ok(()),
+        }
+    }
+
+    fn check_access(&self) -> Result<(), Error> {
+        match &self.fence {
+            Some(fence) => fence.check_access(&self.ctx),
+            None => Ok(()),
+        }
     }
 
     fn host(&self) -> Option<NonNull<u8>> {
         if D::BACKEND == Backend::Metal && self.ctx.capturing() {
             return None;
         }
-        self.host.or_else(|| self.ctx.mapped(self.ptr, self.size))
+        self.check_access().ok()?;
+        if let Some(host) = self.host {
+            self.sync_host().ok()?;
+            return Some(host);
+        }
+        let mapped = self.ctx.mapped(self.ptr, self.size)?;
+        self.sync_host().ok()?;
+        Some(mapped)
     }
 
     pub fn size(&self) -> usize {
@@ -456,12 +616,14 @@ impl<D: Device> DeviceBuffer<D> {
     /// Host to device. Synchronous.
     pub fn write_bytes(&self, bytes: &[u8]) -> Result<(), Error> {
         self.assert_fits(bytes.len());
+        self.check_access()?;
         self.ctx.upload(self.ptr, bytes)
     }
 
     /// Device to host. Synchronous.
     pub fn read_bytes(&self, bytes: &mut [u8]) -> Result<(), Error> {
         self.assert_fits(bytes.len());
+        self.check_access()?;
         self.ctx.download(self.ptr, bytes)
     }
 
@@ -482,6 +644,7 @@ impl<D: Device> DeviceBuffer<D> {
 
     /// Zero the whole allocation.
     pub fn zero(&self) -> Result<(), Error> {
+        self.check_access()?;
         self.ctx.zero(self.ptr, self.size)
     }
 }
@@ -503,10 +666,22 @@ impl<D: Device> tessera_mem::Backing for DeviceBuffer<D> {
         Some(unsafe { std::slice::from_raw_parts_mut(at.as_ptr(), self.size) })
     }
 
+    fn queue_safe(&self) -> bool {
+        self.host.is_none() || self.fence.is_some()
+    }
+
     fn upload(&mut self, at: usize, bytes: &[u8]) -> Result<(), tessera_mem::Error> {
         self.assert_fits(at + bytes.len());
-        if let Some(all) = self.host.and(self.mapped_mut()) {
-            all[at..at + bytes.len()].copy_from_slice(bytes);
+        self.check_access()
+            .map_err(|e| tessera_mem::Error::Device(e.to_string()))?;
+        if let Some(host) = self.host
+            && (D::BACKEND != Backend::Metal || !self.ctx.capturing())
+        {
+            self.sync_host()
+                .map_err(|e| tessera_mem::Error::Device(e.to_string()))?;
+            // SAFETY: `host` covers `self.size` bytes, checked by `assert_fits`.
+            let dst = unsafe { std::slice::from_raw_parts_mut(host.as_ptr(), self.size) };
+            dst[at..at + bytes.len()].copy_from_slice(bytes);
             return Ok(());
         }
         let ptr = self.ptr + at as u64;
@@ -517,8 +692,16 @@ impl<D: Device> tessera_mem::Backing for DeviceBuffer<D> {
 
     fn download(&self, at: usize, out: &mut [u8]) -> Result<(), tessera_mem::Error> {
         self.assert_fits(at + out.len());
-        if let Some(all) = self.host.and(self.mapped()) {
-            out.copy_from_slice(&all[at..at + out.len()]);
+        self.check_access()
+            .map_err(|e| tessera_mem::Error::Device(e.to_string()))?;
+        if let Some(host) = self.host
+            && (D::BACKEND != Backend::Metal || !self.ctx.capturing())
+        {
+            self.sync_host()
+                .map_err(|e| tessera_mem::Error::Device(e.to_string()))?;
+            // SAFETY: `host` covers `self.size` bytes, checked by `assert_fits`.
+            let src = unsafe { std::slice::from_raw_parts(host.as_ptr(), self.size) };
+            out.copy_from_slice(&src[at..at + out.len()]);
             return Ok(());
         }
         let ptr = self.ptr + at as u64;

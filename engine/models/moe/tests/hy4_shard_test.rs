@@ -112,6 +112,73 @@ fn hy4_full_tp4_sharding() {
 }
 
 #[test]
+fn kimi_k31_ep_scales() {
+    use tessera_graph::Outer;
+    use tessera_models_moe::kimi_k31::{self, RotatedMoe};
+    let toks = Tensor::u32(vec![1, 4], vec![1, 4, 2, 7]);
+    let pos = Tensor::u32(vec![1, 4], vec![0, 1, 2, 3]);
+    let place = |g: &Graph, path: &str| {
+        g.weights
+            .iter()
+            .find(|w| PathSeg::dotted(&w.path) == path)
+            .unwrap()
+            .ty
+            .placement
+    };
+    for (experts, ranks, want_p) in [
+        (8u64, 2usize, Placement::split(0)),
+        (
+            14,
+            6,
+            Placement::Split {
+                axis: 0,
+                groups: 14,
+            },
+        ),
+    ] {
+        let mut cfg = kimi_k31::Config::kimi_k31_small();
+        cfg.experts = experts;
+        let g = kimi_k31::program::<RotatedMoe>(&cfg);
+        let w = weights(&g, &mut Noise(3100 + experts));
+        let want = run(&g, &w, 0, &[toks.clone(), pos.clone()]).unwrap();
+        let parts = Parts::even(ranks);
+        let sh = shard_mode(&g, &parts, &|_, _, _, _| true, MoeShard::Ep).unwrap();
+        assert_eq!(place(&sh.graph, "embed"), Placement::Replicated);
+        for s in ["gate_su", "gate_sv", "up_su", "up_sv", "down_su", "down_sv"] {
+            assert_eq!(place(&sh.graph, &format!("layers.1.moe.{s}")), want_p);
+        }
+        let got = run_parts(&sh.graph, &w, 0, &[toks.clone(), pos.clone()], &parts).unwrap();
+        let diff = max_abs_diff(got[0].floats().unwrap(), want[0].floats().unwrap());
+        assert!(diff < 1e-4, "kimi_k31 ep ranks={ranks} diff={diff:.3e}");
+    }
+    let mut gcfg = kimi_k31::Config::kimi_k31_small();
+    gcfg.stack.ffn = 512;
+    let gg = kimi_k31::program::<RotatedMoe>(&gcfg);
+    let gw = weights(&gg, &mut Noise(3199));
+    let gwant = run(&gg, &gw, 0, &[toks.clone(), pos.clone()]).unwrap();
+    let gparts = Parts::even(4);
+    let gsh = shard_mode(&gg, &gparts, &|_, _, _, _| true, MoeShard::Grid(2)).unwrap();
+    let gp = Placement::Group {
+        axis: 1,
+        tp: 2,
+        outer: Outer::Split,
+        groups: 0,
+    };
+    for s in ["gate_sv", "up_sv", "down_su"] {
+        assert_eq!(place(&gsh.graph, &format!("layers.1.moe.{s}")), gp);
+    }
+    for s in ["gate_su", "up_su", "down_sv"] {
+        assert_eq!(
+            place(&gsh.graph, &format!("layers.1.moe.{s}")),
+            Placement::Replicated
+        );
+    }
+    let ggot = run_parts(&gsh.graph, &gw, 0, &[toks, pos], &gparts).unwrap();
+    let gdiff = max_abs_diff(ggot[0].floats().unwrap(), gwant[0].floats().unwrap());
+    assert!(gdiff < 1e-4, "kimi_k31 grid4 diff={gdiff:.3e}");
+}
+
+#[test]
 fn int4_kept_headless() {
     use tessera_graph::DimName::*;
     use tessera_lower::{Cache, Compute, Device, Pins, Platform, Recipe, Wants, kept};

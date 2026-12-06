@@ -44,7 +44,7 @@ pub(crate) struct Marks {
     controls: Vec<String>,
     firsts: Vec<char>,
     /// Whether message text gets edge marks.
-    edges: bool,
+    pub(crate) edges: bool,
 }
 
 impl Marks {
@@ -60,16 +60,22 @@ impl Marks {
         }
     }
 
+    /// Rejects roles or call kinds that carry control-token text.
+    pub(crate) fn check_ident(&self, name: &str) -> Result<(), Error> {
+        if self.count(name) > 0 || self.opens(name) || self.closes(name) {
+            let msg = "roles and call types must not hold control-token text";
+            return Err(Error::new(ErrorKind::InvalidOperation, msg));
+        }
+        Ok(())
+    }
+
     /// `messages` and the tools in `options` with their data marked.
     fn apply(&self, messages: &[Message], options: &RenderOptions<'_>) -> Result<Marked, Error> {
         let mut out = messages.to_vec();
         for m in &mut out {
             let kinds = m.tool_calls.iter().flatten().map(|c| c.kind.as_str());
             for name in std::iter::once(m.role.as_str()).chain(kinds) {
-                if self.count(name) > 0 || self.opens(name) || self.closes(name) {
-                    let msg = "roles and call types must not hold control-token text";
-                    return Err(Error::new(ErrorKind::InvalidOperation, msg));
-                }
+                self.check_ident(name)?;
             }
             // Assistant text sits between control tokens once trimmed.
             let edges = self.edges && m.role != "assistant";
@@ -113,7 +119,7 @@ impl Marks {
     }
 
     /// Breaks each control in `texts`, read as one run.
-    fn escape(&self, texts: &mut [&mut String], edges: bool) -> Result<(), Error> {
+    pub(crate) fn escape(&self, texts: &mut [&mut String], edges: bool) -> Result<(), Error> {
         if texts.iter().any(|t| t.contains(is_mark)) {
             let msg = "message data must not contain U+FDD0 or U+FDD1";
             return Err(Error::new(ErrorKind::InvalidOperation, msg));
@@ -192,7 +198,7 @@ impl Marks {
     }
 
     /// Breaks controls in every key and string of `value`.
-    fn json(&self, value: &mut Value) -> Result<(), Error> {
+    pub(crate) fn json(&self, value: &mut Value) -> Result<(), Error> {
         match value {
             Value::String(text) => self.escape(&mut [text], false)?,
             Value::Array(items) => {
@@ -328,7 +334,8 @@ impl Template {
             return Ok(Cow::Borrowed(text));
         };
         let mut text = text.to_string();
-        marks.escape(&mut [&mut text], false)?;
+        let edges = matches!(self.kind, crate::template::Kind::KimiK3) && marks.edges;
+        marks.escape(&mut [&mut text], edges)?;
         Ok(Cow::Owned(text))
     }
 }

@@ -1,13 +1,13 @@
 //! Hy4 forward vs stepper parity with multi-table Engram PLE.
 
 use tessera_engine::hy4::{Config, Engram, PlainLatent, program, stepper};
-use tessera_engine::testing::{engram_tables, host_settings, open_target, row};
+use tessera_engine::testing::{argmax_rows, engram_tables, host_settings, open_target, row};
 use tessera_engine::{PleStore, Row, Tensor};
-use tessera_testkit::{Noise, weights};
+use tessera_testkit::{Noise, Scratch, weights};
 
 #[test]
 fn step_matches_forward_engram() {
-    let dir = tessera_testkit::scratch(&format!("{}-hy4-parity", std::process::id()));
+    let dir = Scratch::new("hy4-parity");
     let mut cfg = Config::hy4_small();
     cfg.engram = Some(Engram {
         layers: vec![0, 1],
@@ -42,29 +42,13 @@ fn step_matches_forward_engram() {
         ],
     )
     .unwrap();
-    let fwd_logits = fwd_out[0].floats().unwrap();
-    let vocab = cfg.stack.vocab as usize;
-    let argmax = |t: usize| -> u32 {
-        let slice = &fwd_logits[t * vocab..(t + 1) * vocab];
-        slice
-            .iter()
-            .enumerate()
-            .max_by(|a, b| a.1.total_cmp(b.1))
-            .unwrap()
-            .0 as u32
-    };
-
+    let want = argmax_rows(fwd_out[0].floats().unwrap(), cfg.stack.vocab as usize);
     let mut eng = open_target(&step, &w, 16, &host_settings());
     eng.set_ple(PleStore::open(ple_cfg).unwrap());
-    let pre = eng.step(&all_rows[..4]).unwrap();
-    for (t, &got) in pre.iter().enumerate() {
-        assert_eq!(got, argmax(t), "prefill pos {t}");
-    }
+    assert_eq!(eng.step(&all_rows[..4]).unwrap(), want[..4]);
     for t in 4..ctx {
-        let got = eng.step(&all_rows[t..t + 1]).unwrap();
-        assert_eq!(got[0], argmax(t), "decode pos {t}");
+        assert_eq!(eng.step(&all_rows[t..t + 1]).unwrap()[0], want[t]);
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn fwd_argmax(cfg: &Config, w: &[Tensor], seq: &[u32]) -> Vec<u32> {
@@ -80,18 +64,7 @@ fn fwd_argmax(cfg: &Config, w: &[Tensor], seq: &[u32]) -> Vec<u32> {
         ],
     )
     .unwrap();
-    let logits = out[0].floats().unwrap();
-    let v = cfg.stack.vocab as usize;
-    (0..ctx)
-        .map(|t| {
-            logits[t * v..(t + 1) * v]
-                .iter()
-                .enumerate()
-                .max_by(|a, b| a.1.total_cmp(b.1))
-                .unwrap()
-                .0 as u32
-        })
-        .collect()
+    argmax_rows(out[0].floats().unwrap(), cfg.stack.vocab as usize)
 }
 
 /// Dense and paged group sparse steppers match forward past candidate_topk.

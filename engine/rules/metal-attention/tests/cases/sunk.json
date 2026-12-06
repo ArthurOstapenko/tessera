@@ -1,0 +1,32 @@
+[
+  {
+    "name": "sunk_decode_bf16_m4",
+    "graph": {"listed": {"queries": {"step": 16}, "seqs": 2, "context": 512, "heads": 8, "kv_heads": 2, "head_dim": 128, "picks": 0, "sinks": true, "scale": 0.08838835, "mask": "Causal"}},
+    "sizes": {"Seqs": 2, "Context": 512, "Rows": 8},
+    "platform": {"mock": {"backend": "metal", "arch": "applegpu_g16g", "name": "Apple M4", "units": 10, "bandwidth": 120000000000.0, "msl_bfloat": true, "tensor_ops": true}},
+    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "bf16", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 0.5, "weights": 0.5},
+    "spread": [],
+    "want": {"kernel": "sunk_dec_metal"},
+    "tol": {"abs": 0.02, "peak": 0.0}
+  },
+  {
+    "name": "sunk_prefill_bf16_m4",
+    "graph": {"listed": {"queries": {"step": 64}, "seqs": 1, "context": 128, "heads": 8, "kv_heads": 2, "head_dim": 128, "picks": 0, "sinks": true, "scale": 0.08838835, "mask": "Causal"}},
+    "sizes": {"Seqs": 1, "Context": 128, "Rows": 32},
+    "platform": {"mock": {"backend": "metal", "arch": "applegpu_g16g", "name": "Apple M4", "units": 10, "bandwidth": 120000000000.0, "msl_bfloat": true, "tensor_ops": true}},
+    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "bf16", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 0.5, "weights": 0.5},
+    "spread": [],
+    "want": {"kernel": "flash_sunk_metal"},
+    "tol": {"abs": 0.02, "peak": 0.0}
+  }
+]

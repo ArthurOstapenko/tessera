@@ -4,6 +4,8 @@ mod conv;
 mod delta;
 #[cfg(test)]
 mod epi_test;
+mod gemv;
+mod listed;
 mod mm;
 mod moe;
 mod moe_glu;

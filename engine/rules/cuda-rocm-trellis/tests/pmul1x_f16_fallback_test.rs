@@ -2,14 +2,15 @@
 
 mod common;
 
-use common::{PickedCase, cuda_runs, gpu_platform, layer_scope, probe_platform, sm120};
+use common::{
+    MoeSpec, PickedCase, cuda_runs, gpu_platform, layer_scope, moe_graph, probe_platform, sm120,
+};
 use tessera_cuda_rocm_trellis as _;
 use tessera_device_linear as _;
 use tessera_gpukit::backend::Backend;
 use tessera_graph::DimName::Rows;
 use tessera_graph::{
-    Act, Composite, DType, Dim, DimExpr, Node, NodeId, Op, PathSeg, Region, Row, Select, Stage,
-    TensorType,
+    Composite, DType, Dim, Node, NodeId, Op, PathSeg, Region, Row, Stage, TensorType,
 };
 use tessera_interp::Tensor;
 use tessera_kernels as _;
@@ -18,7 +19,7 @@ use tessera_lower::form::{Weight, named};
 use tessera_lower::{
     Compute, Device, Knobs, Pick, Pins, Plan, Platform, Recipe, Settings, Source, lower,
 };
-use tessera_mem::trellis::{Codebook, form_for_half, packed};
+use tessera_mem::trellis::{Codebook, INPUT_SIDE, form_for_half, packed, parse_form_half};
 use tessera_run::open;
 use tessera_run_device::testing::{host, runs};
 use tessera_testkit::graphs::{linear, picked_trellis, turned};
@@ -68,38 +69,26 @@ fn check_cuda_select(
 }
 fn assert_declined(tag: &str, plan: &Plan, rules: &[&str], prefix: &str) {
     for step in &plan.steps {
-        for rule in rules {
-            assert_ne!(step.rule, *rule, "{tag} hit {rule}");
-        }
+        assert!(!rules.contains(&step.rule), "{tag} hit {}", step.rule);
         if let Source::Fixed { entry, .. } = step.kernel.source() {
             assert!(!entry.starts_with(prefix), "{tag} hit {entry}");
         }
     }
 }
 
-fn check_rocm_fallback(g: &tessera_graph::Graph, fnames: &[&str], rules: &[&str], prefix: &str) {
-    let rocm = rocm_gfx942();
+fn check_declined(
+    plat: &Platform,
+    g: &tessera_graph::Graph,
+    fnames: &[&str],
+    (rows, compute, rules, prefix): (u64, Compute, &[&str], &str),
+) {
     for fname in fnames {
-        let form = named(fname).unwrap();
         let dev = Device::default()
-            .on(rocm.clone())
-            .pinned(Pins::default().pin("w", form));
-        let plan = lower(g, 0, &[(Rows, 1)], &dev).unwrap();
-        assert_declined(&format!("rocm {fname}"), &plan, rules, prefix);
-    }
-}
-
-fn check_cuda_exact_declined(g: &tessera_graph::Graph, fnames: &[&str], rows: u64) {
-    let cuda = cuda_sm120();
-    for fname in fnames {
-        let form = named(fname).unwrap();
-        let dev = Device::default()
-            .on(cuda.clone())
-            .with_compute(Compute::Exact)
-            .pinned(Pins::default().pin("w", form));
+            .on(plat.clone())
+            .with_compute(compute)
+            .pinned(Pins::default().pin("w", named(fname).unwrap()));
         let plan = lower(g, 0, &[(Rows, rows)], &dev).unwrap();
-        let tag = format!("exact {fname} rows={rows}");
-        assert_declined(&tag, &plan, &["trellis_mma"], "dtr_");
+        assert_declined(&format!("{fname} rows={rows}"), &plan, rules, prefix);
     }
 }
 
@@ -123,6 +112,7 @@ fn make_dense_weight(
     dims: [usize; 2],
     k2: u32,
     book: Codebook,
+    side: u32,
     next: impl FnMut() -> u8,
 ) -> (&'static dyn tessera_lower::form::Load, Vec<f32>, Weight) {
     let [inp, out] = dims;
@@ -130,7 +120,7 @@ fn make_dense_weight(
     let load = named(form.name()).unwrap();
     let mut codes = vec![0u8; inp * out * k2 as usize / 16];
     codes.fill_with(next);
-    let bytes = packed(inp, out, 1, &codes);
+    let bytes = packed(inp, out, side, &codes);
     let w_f32 = form.unpack_all(&bytes);
     (load, w_f32, Weight::Packed(load, bytes))
 }
@@ -153,9 +143,26 @@ fn dense_pmul1x_cuda_select() {
     check_cuda_select(&g, &fnames, 32, "trellis_mma", "dtr_pre_pm", true);
     let whole = ["trellis_k3_pmul1x", "trellis_k4_pmul1x"];
     check_cuda_select(&g, &whole, 32, "trellis_mma", "dtr_pre_gen4_k", false);
-    check_cuda_exact_declined(&g, &fnames, 4);
-    check_cuda_exact_declined(&g, &fnames, 32);
-    check_rocm_fallback(&g, &fnames, &["trellis_mma", "trellis_turned"], "rocm_");
+    let (cuda, rocm) = (cuda_sm120(), rocm_gfx942());
+    for rows in [4, 32] {
+        check_declined(
+            &cuda,
+            &g,
+            &fnames,
+            (rows, Compute::Exact, &["trellis_mma"], "dtr_"),
+        );
+    }
+    check_declined(
+        &rocm,
+        &g,
+        &fnames,
+        (
+            1,
+            Compute::Exact,
+            &["trellis_mma", "trellis_turned"],
+            "rocm_",
+        ),
+    );
 }
 
 #[test]
@@ -174,12 +181,22 @@ fn picked_pmul1x_cuda_select() {
     check_cuda_select(&g, &fnames, 1, "picked_trellis", "ptr_k2_gen", false);
     check_cuda_select(&g, &fnames, 128, "picked_trellis", "ptr_pf", false);
     check_cuda_select(&g, &fnames, 512, "picked_trellis_prefill", "ptr_pre", true);
-    check_rocm_fallback(
+    let rules = ["picked_trellis", "picked_trellis_prefill"];
+    check_declined(
+        &rocm_gfx942(),
         &g,
         &fnames,
-        &["picked_trellis", "picked_trellis_prefill"],
-        "rocm_",
+        (1, Compute::Exact, &rules, "rocm_"),
     );
+    let cuda = cuda_sm120();
+    for m in [1u64, 37, 512] {
+        check_declined(
+            &cuda,
+            &g,
+            &["trellis_k2p5_pmul1x_f16"],
+            (m, Compute::Exact, &rules, "ptr_"),
+        );
+    }
 }
 
 #[test]
@@ -199,7 +216,7 @@ fn half_width_codegen_parity() {
     ] {
         let form = form_for_half(k2, book).unwrap();
         let mut s = 13u32 + k2 * 31;
-        let (load, w_f32, weight) = make_dense_weight([128, 128], k2, book, || {
+        let (load, w_f32, weight) = make_dense_weight([128, 128], k2, book, 1, || {
             s = s.wrapping_mul(1_103_515_245).wrapping_add(12_345);
             (s >> 16) as u8
         });
@@ -254,23 +271,16 @@ fn half_width_codegen_parity() {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_dense_check(
     target: &Settings,
     g: &tessera_graph::Graph,
-    load: &'static dyn tessera_lower::form::Load,
-    weight: &Weight,
-    w_f32: &[f32],
+    (load, weight, w_f32): (&'static dyn tessera_lower::form::Load, &Weight, &[f32]),
     x_data: Vec<f32>,
-    m: usize,
-    inp: usize,
-    out: usize,
-    compute: Compute,
-    want_mma: bool,
-    max_off: f32,
-    min_cos: f32,
+    dims: [usize; 3],
+    (compute, want_mma, max_off, min_cos): (Compute, bool, f32, f32),
 ) {
-    let want = ref_matmul(&x_data, w_f32, [m, inp, out]);
+    let [m, inp, _] = dims;
+    let want = ref_matmul(&x_data, w_f32, dims);
     let x = Tensor::f32(vec![m, inp], x_data);
     let dev = Device::guess(target)
         .with_compute(compute)
@@ -287,43 +297,32 @@ fn run_dense_check(
         .floats()
         .unwrap()
         .to_vec();
+    let (off, cos) = (max_abs_diff(&got, &want), cosine_f32(&got, &want));
     assert!(
-        got.iter().all(|v| v.is_finite()),
-        "{} m={m}: inf/nan",
+        got.iter().all(|v| v.is_finite()) && off < max_off && cos > min_cos,
+        "{} m={m}: off={off:e} cos={cos}",
         load.name()
     );
-    let off = max_abs_diff(&got, &want);
-    let cos = cosine_f32(&got, &want);
-    assert!(off < max_off, "{} m={m}: off={off:e}", load.name());
-    assert!(cos > min_cos, "{} m={m}: cos={cos}", load.name());
 }
+
 #[test]
 fn dense_pmul1x_exact_overflow() {
-    let Some(target) = cuda_runs() else {
-        return;
-    };
+    let Some(target) = cuda_runs() else { return };
     let g = linear(&[Dim::bounded(Rows, 64)], 128, 128);
     let mut draws = Noise(0xE1AC_7001);
     for (k2, book) in [(3u32, Codebook::Pmul1xF16), (5, Codebook::Pmcgx)] {
-        let next = || draws.word() as u8;
-        let (load, w_f32, weight) = make_dense_weight([128, 128], k2, book, next);
+        let (load, w_f32, weight) =
+            make_dense_weight([128, 128], k2, book, 1, || draws.word() as u8);
         for m in [4usize, 32] {
             let mut x_data: Vec<f32> = (0..m * 128).map(|_| draws.draw()).collect();
             x_data[0] = 65536.0;
             run_dense_check(
                 &target,
                 &g,
-                load,
-                &weight,
-                &w_f32,
+                (load, &weight, &w_f32),
                 x_data,
-                m,
-                128,
-                128,
-                Compute::Exact,
-                false,
-                2e-1,
-                0.999999,
+                [m, 128, 128],
+                (Compute::Exact, false, 2e-1, 0.999999),
             );
         }
     }
@@ -331,12 +330,10 @@ fn dense_pmul1x_exact_overflow() {
 
 #[test]
 fn dense_pmul1x_cuda_parity() {
-    let Some(target) = cuda_runs() else {
-        return;
-    };
+    let Some(target) = cuda_runs() else { return };
     let g = linear(&[Dim::bounded(Rows, 64)], INP as u64, OUT as u64);
     let mut draws = Noise(0x5A17_004B);
-    let cases = [
+    for (k2, book) in [
         (3u32, Codebook::Pmul1xF16),
         (4, Codebook::Pmul1xF16),
         (5, Codebook::Pmul1xF16),
@@ -348,29 +345,20 @@ fn dense_pmul1x_cuda_parity() {
         (4, Codebook::Pmul1x),
         (5, Codebook::Pmul1x),
         (8, Codebook::Pmul1x),
-    ];
-    for (k2, book) in cases {
-        let next = || draws.word() as u8;
-        let (load, w_f32, weight) = make_dense_weight([INP, OUT], k2, book, next);
+    ] {
+        let (load, w_f32, weight) =
+            make_dense_weight([INP, OUT], k2, book, 1, || draws.word() as u8);
         for m in [4usize, 32, 37] {
             let x_data: Vec<f32> = (0..m * INP).map(|_| draws.draw() * 0.5).collect();
-            // Prefill rows of E4M3 whole widths run on FP8 activations.
             let fp8 = book == Codebook::Pmul1x && k2 % 2 == 0 && m > 4;
             let (max_off, min_cos) = if fp8 { (1.0, 0.998) } else { (5e-2, 0.9999) };
             run_dense_check(
                 &target,
                 &g,
-                load,
-                &weight,
-                &w_f32,
+                (load, &weight, &w_f32),
                 x_data,
-                m,
-                INP,
-                OUT,
-                Compute::Bf16,
-                true,
-                max_off,
-                min_cos,
+                [m, INP, OUT],
+                (Compute::Bf16, true, max_off, min_cos),
             );
         }
     }
@@ -484,13 +472,10 @@ fn check_picked_prefill(bm: u64) {
 }
 
 #[test]
-fn picked_pmul1x_pre8_parity() {
-    check_picked_prefill(64);
-}
-
-#[test]
-fn picked_pmul1x_pre16_parity() {
-    check_picked_prefill(128);
+fn picked_pmul1x_pre_parity() {
+    for bm in [64, 128] {
+        check_picked_prefill(bm);
+    }
 }
 
 #[test]
@@ -516,115 +501,13 @@ fn rotated_scoped_exact_declined() {
     let dev = Device::default().on(cuda).with(&recipe);
     for m in [4u64, 32] {
         let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
-        let tag = format!("scoped exact rotated m={m}");
-        assert_declined(&tag, &plan, &["trellis_mma"], "dtr_");
+        assert_declined(
+            &format!("scoped exact rotated m={m}"),
+            &plan,
+            &["trellis_mma"],
+            "dtr_",
+        );
     }
-}
-
-#[test]
-fn picked_pmul1x_exact_declined() {
-    let g = picked_trellis([128, 8, 2304, 1152], true, true, 0);
-    let cuda = cuda_sm120();
-    let dev = Device::default()
-        .on(cuda)
-        .with_compute(Compute::Exact)
-        .pinned(Pins::default().pin("w", named("trellis_k2p5_pmul1x_f16").unwrap()));
-    for m in [1u64, 37, 512] {
-        let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
-        let rules = ["picked_trellis", "picked_trellis_prefill"];
-        assert_declined(&format!("exact picked m={m}"), &plan, &rules, "ptr_");
-    }
-}
-
-fn fused_moe_prefill_graph() -> tessera_graph::Graph {
-    let mut g = picked_trellis([8, 4, 128, 128], true, true, 0);
-    let up_out = g.entries[0].outputs[0].node;
-    let ty = g.nodes[up_out.0 as usize].ty.clone();
-    let orig_n = g.nodes.len();
-    let w_gate = g.weights.len() as u32;
-    for i in 0..3 {
-        let mut w = g.weights[i].clone();
-        w.path.push(PathSeg::Field("gate".into()));
-        g.weights.push(w);
-    }
-    let mut remap = vec![NodeId(0); orig_n];
-    for i in 0..orig_n {
-        let n = g.nodes[i].clone();
-        if matches!(n.op, Op::Input { .. }) {
-            remap[i] = NodeId(i as u32);
-        } else {
-            let op = match n.op {
-                Op::Weight(k) => Op::Weight(k + w_gate),
-                other => other,
-            };
-            let args = n.args.iter().map(|a| remap[a.0 as usize]).collect();
-            let id = NodeId(g.nodes.len() as u32);
-            g.nodes.push(Node {
-                op,
-                args,
-                ty: n.ty,
-                numerics: None,
-            });
-            remap[i] = id;
-        }
-    }
-    let mut emit = |op, args, out_ty| {
-        let id = NodeId(g.nodes.len() as u32);
-        g.nodes.push(Node {
-            op,
-            args,
-            ty: out_ty,
-            numerics: None,
-        });
-        id
-    };
-    let gate_silu = emit(
-        Op::Row(Row(vec![Stage::Act(Act::Silu)])),
-        vec![remap[orig_n - 1]],
-        ty.clone(),
-    );
-    let gated = emit(
-        Op::Row(Row(vec![Stage::Mul])),
-        vec![gate_silu, up_out],
-        ty.clone(),
-    );
-    let w_down = g.weights.len() as u32;
-    let mut dw = Vec::new();
-    for i in 0..3u32 {
-        let mut w = g.weights[i as usize].clone();
-        w.path.push(PathSeg::Field("down".into()));
-        let wty = w.ty.clone();
-        g.weights.push(w);
-        dw.push(emit(Op::Weight(w_down + i), vec![], wty));
-    }
-    let (r, tk, d) = (DimExpr::from(Rows), DimExpr::Const(4), DimExpr::Const(128));
-    let wt = TensorType::new(
-        vec![r.clone(), tk.clone(), d.clone(), d.clone()],
-        DType::F32,
-    );
-    let st = TensorType::new(vec![r, tk, d], DType::F32);
-    let wp = emit(Op::Select(Select::Gather), vec![dw[0], NodeId(1)], wt);
-    let sup = emit(
-        Op::Select(Select::Gather),
-        vec![dw[1], NodeId(1)],
-        st.clone(),
-    );
-    let svp = emit(Op::Select(Select::Gather), vec![dw[2], NodeId(1)], st);
-    let sc = emit(Op::Row(Row(vec![Stage::Mul])), vec![gated, sup], ty.clone());
-    let ht = emit(
-        Op::Row(Row(vec![Stage::Hadamard { block: 128 }])),
-        vec![sc],
-        ty.clone(),
-    );
-    let mm = emit(Op::Matmul, vec![ht, wp], ty.clone());
-    let yh = emit(
-        Op::Row(Row(vec![Stage::Hadamard { block: 128 }])),
-        vec![mm],
-        ty.clone(),
-    );
-    let down_out = emit(Op::Row(Row(vec![Stage::Mul])), vec![yh, svp], ty);
-    g.entries[0].outputs[0].node = down_out;
-    g
 }
 
 #[test]
@@ -658,32 +541,41 @@ fn picked_prepack_abi_separation() {
     assert!(e_f16.iter().any(|e| e == "ptr_prep_f16"), "{e_f16:?}");
     assert!(!e_f16.iter().any(|e| e == "ptr_prep"), "{e_f16:?}");
 
-    let fused = fused_moe_prefill_graph();
-    let mx8_fused = entries_of(
-        &fused,
-        Pins::default()
-            .pin("w", mx8_form)
-            .pin("w.gate", mx8_form)
-            .pin("w.down", mx8_form),
+    let fused = moe_graph(
+        MoeSpec {
+            experts: 8,
+            top_k: 4,
+            hidden: 128,
+            ffn: 128,
+            out_dim: 128,
+            signs_in: false,
+            signs_out: false,
+            bf16_io: false,
+            bf16_w: false,
+            ..MoeSpec::default()
+        },
+        None,
     );
-    let mix_fused = entries_of(
-        &fused,
+    let pins = |gate| {
         Pins::default()
             .pin("w", mx8_form)
-            .pin("w.gate", f16_form)
-            .pin("w.down", mx8_form),
+            .pin("w.gate", gate)
+            .pin("w.down", mx8_form)
+    };
+    let (mx8_fused, mix_fused) = (
+        entries_of(&fused, pins(mx8_form)),
+        entries_of(&fused, pins(f16_form)),
     );
     assert!(mx8_fused.iter().any(|e| e == "ptr_prep2"), "{mx8_fused:?}");
     assert!(
         mix_fused.iter().any(|e| e == "ptr_prep2_f16"),
         "{mix_fused:?}"
     );
-    assert!(!mix_fused.iter().any(|e| e == "ptr_prep2"), "{mix_fused:?}");
     assert!(
         !mix_fused
             .iter()
-            .any(|e| e == "ptr_pre8_t" || e == "ptr_pre16_t"),
-        "mixed fused chain must not reuse legacy MX8 entry: {mix_fused:?}"
+            .any(|e| e == "ptr_prep2" || e == "ptr_pre8_t" || e == "ptr_pre16_t"),
+        "{mix_fused:?}"
     );
     assert_eq!(
         mix_fused
@@ -691,77 +583,66 @@ fn picked_prepack_abi_separation() {
             .filter(|e| e.ends_with("_k2") || e.ends_with("_f16"))
             .count(),
         4,
-        "prep2_f16 + all 3 mixed-format consumers must use FP16 entries: {mix_fused:?}"
+        "{mix_fused:?}"
     );
 }
 
 #[test]
 fn dense_prepack_abi_separation() {
     let cuda = cuda_sm120();
-    let mx8_form = named("trellis_k3_pmcgx").unwrap();
-    let f16_form = named("trellis_k2p5_pmul1x_f16").unwrap();
+    let (mx8_form, f16_form) = (
+        named("trellis_k3_pmcgx").unwrap(),
+        named("trellis_k2p5_pmul1x_f16").unwrap(),
+    );
     let plain = linear(&[Dim::bounded(Rows, 64)], 256, 256);
 
-    // RmsNorm + paired Matmuls triggers fused dense prep (`dtr_prep_fused` vs `dtr_prep_fused_f16`).
+    // RmsNorm + paired Matmuls triggers fused dense prep.
     let mut rms_mm = linear(&[Dim::bounded(Rows, 64)], 512, 256);
     let old_mm = rms_mm.nodes.pop().unwrap();
     let [x_id, w_id] = [old_mm.args[0], old_mm.args[1]];
-    let x_ty = rms_mm.nodes[x_id.0 as usize].ty.clone();
-    let w_ty = rms_mm.nodes[w_id.0 as usize].ty.clone();
-    let nw_ty = TensorType::new(vec![x_ty.shape.0[1].clone()], DType::F32);
-    let nw_idx = rms_mm.weights.len() as u32;
-    rms_mm.weights.push(tessera_graph::Weight {
-        path: vec![PathSeg::Field("nw".into())],
-        ty: nw_ty.clone(),
-    });
-    let nw = NodeId(rms_mm.nodes.len() as u32);
-    rms_mm.nodes.push(Node {
-        op: Op::Weight(nw_idx),
-        args: Vec::new(),
-        ty: nw_ty,
-        numerics: None,
-    });
-    let w2_idx = rms_mm.weights.len() as u32;
-    rms_mm.weights.push(tessera_graph::Weight {
-        path: vec![PathSeg::Field("w2".into())],
-        ty: w_ty.clone(),
-    });
-    let w2 = NodeId(rms_mm.nodes.len() as u32);
-    rms_mm.nodes.push(Node {
-        op: Op::Weight(w2_idx),
-        args: Vec::new(),
-        ty: w_ty,
-        numerics: None,
-    });
-    let normed = NodeId(rms_mm.nodes.len() as u32);
-    rms_mm.nodes.push(Node {
-        op: Op::Row(Row(vec![Stage::RmsNorm { eps: 1e-6 }])),
-        args: vec![x_id, nw],
-        ty: x_ty,
-        numerics: None,
-    });
-    let mm1 = NodeId(rms_mm.nodes.len() as u32);
-    rms_mm.nodes.push(Node {
-        op: Op::Matmul,
-        args: vec![normed, w_id],
-        ty: old_mm.ty.clone(),
-        numerics: None,
-    });
-    let mm2 = NodeId(rms_mm.nodes.len() as u32);
-    rms_mm.nodes.push(Node {
-        op: Op::Matmul,
-        args: vec![normed, w2],
-        ty: old_mm.ty.clone(),
-        numerics: None,
-    });
-    let sum = NodeId(rms_mm.nodes.len() as u32);
-    rms_mm.nodes.push(Node {
-        op: Op::Row(Row(vec![Stage::Add])),
-        args: vec![mm1, mm2],
-        ty: old_mm.ty,
-        numerics: None,
-    });
-    rms_mm.entries[0].outputs[0].node = sum;
+    let (x_ty, w_ty) = (
+        rms_mm.nodes[x_id.0 as usize].ty.clone(),
+        rms_mm.nodes[w_id.0 as usize].ty.clone(),
+    );
+    let mut add_w = |name: &str, ty: TensorType| {
+        let idx = rms_mm.weights.len() as u32;
+        rms_mm.weights.push(tessera_graph::Weight {
+            path: vec![PathSeg::Field(name.into())],
+            ty: ty.clone(),
+        });
+        let id = NodeId(rms_mm.nodes.len() as u32);
+        rms_mm.nodes.push(Node {
+            op: Op::Weight(idx),
+            args: Vec::new(),
+            ty,
+            numerics: None,
+        });
+        id
+    };
+    let nw = add_w(
+        "nw",
+        TensorType::new(vec![x_ty.shape.0[1].clone()], DType::F32),
+    );
+    let w2 = add_w("w2", w_ty);
+    let mut add_n = |op, args, ty| {
+        let id = NodeId(rms_mm.nodes.len() as u32);
+        rms_mm.nodes.push(Node {
+            op,
+            args,
+            ty,
+            numerics: None,
+        });
+        id
+    };
+    let normed = add_n(
+        Op::Row(Row(vec![Stage::RmsNorm { eps: 1e-6 }])),
+        vec![x_id, nw],
+        x_ty,
+    );
+    let mm1 = add_n(Op::Matmul, vec![normed, w_id], old_mm.ty.clone());
+    let mm2 = add_n(Op::Matmul, vec![normed, w2], old_mm.ty.clone());
+    rms_mm.entries[0].outputs[0].node =
+        add_n(Op::Row(Row(vec![Stage::Add])), vec![mm1, mm2], old_mm.ty);
 
     let entries = |g: &tessera_graph::Graph, pins: Pins| -> Vec<(String, bool)> {
         let dev = Device::default()
@@ -781,9 +662,10 @@ fn dense_prepack_abi_separation() {
             })
             .collect()
     };
-
-    let p_mx8 = entries(&plain, Pins::default().pin("w", mx8_form));
-    let p_f16 = entries(&plain, Pins::default().pin("w", f16_form));
+    let (p_mx8, p_f16) = (
+        entries(&plain, Pins::default().pin("w", mx8_form)),
+        entries(&plain, Pins::default().pin("w", f16_form)),
+    );
     assert!(
         p_mx8.iter().any(|(e, f)| e == "dtr_prep" && !f),
         "{p_mx8:?}"
@@ -794,15 +676,19 @@ fn dense_prepack_abi_separation() {
     );
     assert!(!p_f16.iter().any(|(e, _)| e == "dtr_prep"), "{p_f16:?}");
 
-    let rot_mx8 = named("trellis_k3_pmcgx_rot").unwrap();
-    let rot_f16 = named("trellis_k2p5_pmul1x_f16_rot").unwrap();
-    let f_mx8 = entries(
-        &rms_mm,
-        Pins::default().pin("w", rot_mx8).pin("w2", rot_mx8),
+    let (rot_mx8, rot_f16) = (
+        named("trellis_k3_pmcgx_rot").unwrap(),
+        named("trellis_k2p5_pmul1x_f16_rot").unwrap(),
     );
-    let f_f16 = entries(
-        &rms_mm,
-        Pins::default().pin("w", rot_f16).pin("w2", rot_f16),
+    let (f_mx8, f_f16) = (
+        entries(
+            &rms_mm,
+            Pins::default().pin("w", rot_mx8).pin("w2", rot_mx8),
+        ),
+        entries(
+            &rms_mm,
+            Pins::default().pin("w", rot_f16).pin("w2", rot_f16),
+        ),
     );
     assert!(
         f_mx8.iter().any(|(e, f)| e == "dtr_prep_fused" && !f),
@@ -816,4 +702,130 @@ fn dense_prepack_abi_separation() {
         !f_f16.iter().any(|(e, _)| e == "dtr_prep_fused"),
         "{f_f16:?}"
     );
+}
+
+#[test]
+fn mul1_f16_cuda() {
+    let forms = [
+        "trellis_k4_mul1_f16",
+        "trellis_k5_mul1_f16",
+        "trellis_k6_mul1_f16",
+    ];
+    let g_big = linear(&[Dim::bounded(Rows, 4096)], 2048, 2048);
+    let picked = picked_trellis([8, 2, 256, 256], true, true, 0);
+    let plat = sm120("cuda sm_120", 48, 273e9);
+    for fname in forms {
+        let (k2, _) = parse_form_half(fname).unwrap();
+        let dev = Device::default()
+            .on(plat.clone())
+            .with_compute(Compute::Bf16)
+            .pinned(Pins::default().pin("w", named(fname).unwrap()));
+        let fixed = |g, rows| {
+            lower(g, 0, &[(Rows, rows)], &dev)
+                .unwrap()
+                .steps
+                .into_iter()
+                .filter_map(|s| match s.kernel.source() {
+                    Source::Fixed { text, entry } => {
+                        Some((entry.to_string(), text[Backend::Cuda].to_string()))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        for (rows, want) in [(1, "dtr_m1f1"), (8, "dtr_m1f1"), (16, "dtr_m1f2")] {
+            let got = fixed(&g_big, rows);
+            assert!(
+                got.iter().any(|(e, _)| e == want),
+                "{fname} {rows}: {got:?}"
+            );
+        }
+        let wide = if k2 > 8 {
+            "dtr_pre_m1f_8"
+        } else {
+            "dtr_pre_m1f_16"
+        };
+        let got = fixed(&g_big, 2048);
+        let (_, text) = got.iter().find(|(e, _)| e == wide).expect(wide);
+        assert!(
+            text.contains("#define DTR_FORCE_FP16 1")
+                && text.contains(&format!("#define PRE_ONLY_K2 {k2}")),
+            "{fname}"
+        );
+        assert!(
+            fixed(&picked, 4)
+                .iter()
+                .all(|(e, _)| !e.starts_with("ptr_")),
+            "{fname}"
+        );
+    }
+    let Some(target) = cuda_runs() else { return };
+    let native = Settings {
+        backend: Pick::Cpu,
+        ..host()
+    };
+    let mut rng = Noise(0x4D31_F160);
+    let (g, tg) = (
+        linear(&[Dim::bounded(Rows, 256)], 512, 256),
+        turned(&[Dim::bounded(Rows, 256)]),
+    );
+    for fname in forms {
+        let (k2, _) = parse_form_half(fname).unwrap();
+        for side in [1, INPUT_SIDE] {
+            let (load, w_f32, weight) =
+                make_dense_weight([512, 256], k2, Codebook::Mul1F16, side, || rng.word() as u8);
+            for m in [1usize, 4, 8, 13, 37, 130] {
+                let xs: Vec<f32> = (0..m * 512).map(|_| rng.draw() * 0.5).collect();
+                run_dense_check(
+                    &target,
+                    &g,
+                    (load, &weight, &w_f32),
+                    xs,
+                    [m, 512, 256],
+                    (Compute::Bf16, true, 0.2, 0.99999),
+                );
+            }
+        }
+        let (load, _, weight) =
+            make_dense_weight([512, 128], k2, Codebook::Mul1F16, INPUT_SIDE, || {
+                rng.word() as u8
+            });
+        let sign = |n: usize, r: &mut Noise| {
+            Weight::Floats(Tensor::f32(
+                vec![n],
+                (0..n)
+                    .map(|_| r.draw().signum() * (0.5 + r.draw().abs()))
+                    .collect(),
+            ))
+        };
+        let ws = [sign(512, &mut rng), weight, sign(128, &mut rng)];
+        let run_t = |s: &Settings, x: &Tensor| {
+            let dev = Device::guess(s)
+                .with_compute(Compute::Bf16)
+                .pinned(Pins::default().pin("w", load));
+            let mut r = open(
+                lower(&tg, 0, &[(Rows, x.shape[0] as u64)], &dev).unwrap(),
+                s,
+            )
+            .unwrap();
+            for (i, w) in (0u32..).zip(&ws) {
+                r.load_weight(i, w).unwrap();
+            }
+            r.run(&[x.view()])
+                .unwrap()
+                .remove(0)
+                .floats()
+                .unwrap()
+                .to_vec()
+        };
+        for m in [4usize, 37] {
+            let x = Tensor::f32(vec![m, 512], (0..m * 512).map(|_| rng.draw()).collect());
+            let (got, want) = (run_t(&target, &x), run_t(&native, &x));
+            let top = want.iter().fold(0f32, |a, v| a.max(v.abs()));
+            assert!(
+                max_abs_diff(&got, &want) / top < 4e-3 && cosine_f32(&got, &want) > 0.99999,
+                "{fname} turned m={m}"
+            );
+        }
+    }
 }

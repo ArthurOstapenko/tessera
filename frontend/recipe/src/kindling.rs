@@ -136,16 +136,8 @@ impl Index {
                 "no {model} recipe for {backend} at {count}x: try {choices}"
             ));
         }
-        if let Some(version) = machine.version {
-            matched.retain(|(_, needs)| needs.runs_on(version));
-            if matched.is_empty() {
-                return fail(format!(
-                    "{model} has no recipe that tesserax {version} runs"
-                ));
-            }
-        }
         let mut least: Option<u64> = None;
-        let mut best: Option<(&Entry, u64)> = None;
+        let mut best: Option<(&Entry, &Needs)> = None;
         let mut tie = None;
         for (entry, needs) in matched {
             if needs.bytes > machine.bytes {
@@ -153,9 +145,9 @@ impl Index {
                 continue;
             }
             match best {
-                Some((_, top)) if needs.bytes < top => {}
-                Some((_, top)) if needs.bytes == top => tie = Some(entry),
-                _ => (best, tie) = (Some((entry, needs.bytes)), None),
+                Some((_, top)) if needs.bytes < top.bytes => {}
+                Some((_, top)) if needs.bytes == top.bytes => tie = Some(entry),
+                _ => (best, tie) = (Some((entry, needs)), None),
             }
         }
         match (best, tie, least) {
@@ -163,7 +155,14 @@ impl Index {
                 "{} and {} need the same memory: pass one folder to --recipe",
                 a.path, b.path
             )),
-            (Some((entry, _)), None, _) => Ok(entry),
+            // An old build asks to upgrade, never falls back.
+            (Some((entry, needs)), None, _) => match machine.version {
+                Some(version) if !needs.runs_on(version) => fail(format!(
+                    "{} needs tesserax {} and this is tesserax {version}: upgrade tesserax",
+                    entry.path, needs.tesserax
+                )),
+                _ => Ok(entry),
+            },
             (None, _, Some(need)) => fail(format!(
                 "{model} needs {:.1} GB and this machine has {:.1} GB",
                 need as f64 / 1e9,

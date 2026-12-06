@@ -1,10 +1,9 @@
-//! Multi-output CUDA BF16 decode GEMV sharing one activation row.
+//! Multi-output CUDA/ROCm BF16 decode GEMV sharing one activation row.
 
-use tessera_device::{Backend, cuda_rule, needs};
+use tessera_device::{Backend, cuda_prefixed, cuda_rule, needs, rocm_rule};
 use tessera_graph::{Act, Op, Order, Stage};
 use tessera_linear::gemv_epilogue;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
-use tessera_lower::module::Target;
 use tessera_lower::{
     Arg, Draft, GUESS, Kernel, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T, Term, Tree,
     load_key,
@@ -18,8 +17,9 @@ tessera_device::device_module!(
     cuda_text,
     cuda_source_with = Cuda("bf16_multi.kernel", SRC, &[])
 );
+tessera_device::device_module!(rocm_text = Rocm("bf16_multi.kernel", SRC, &[]));
 
-tessera_lower::knob_table! {
+tessera_knobs::knob_table! {
     kernel "cuda_bf16_multi" as MultiTune;
     warps = 8, knob 1..=16;
     narrow_warps = 4, knob 1..=16;
@@ -28,15 +28,28 @@ tessera_lower::knob_table! {
     min_blocks = 2, knob 1..=16;
 }
 
+tessera_lower::knob_table! {
+    kernel "rocm_bf16_multi" as RocmMultiTune;
+    warps = 8, knob 1..=16;
+    narrow_warps = 4, knob 1..=16;
+    narrow_max_n = 512, knob 0..=1024;
+    narrow_min_k = 1024, knob 256..=131072;
+    coop_min_k = 1024, knob 256..=131072;
+    coop_max_n = 16384, knob 0..=131072;
+    max_groups = 65535, knob 40..=65535;
+    waves_per_eu, knob 1..=16, unset;
+}
+
 /// Fused sibling BF16 decode GEMVs sharing one input.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = if self.swiglu {
-        "cuda_bf16_swiglu"
-    } else if self.narrow {
-        "cuda_bf16_multi_narrow"
-    } else {
-        "cuda_bf16_multi"
+    name = match (self.rocm, self.swiglu, self.narrow) {
+        (true, true, _) => "rocm_bf16_swiglu",
+        (true, false, true) => "rocm_bf16_multi_narrow",
+        (true, false, false) => "rocm_bf16_multi",
+        (false, true, _) => "cuda_bf16_swiglu",
+        (false, false, true) => "cuda_bf16_multi_narrow",
+        (false, false, false) => "cuda_bf16_multi",
     },
     sizes = [self.rows, self.total_n(), self.k],
     work = self.rows * self.total_n() * self.k * if self.swiglu { 2 } else { 1 },
@@ -59,8 +72,7 @@ tessera_lower::knob_table! {
         self.swiglu,
         self.x_bf16,
         self.y_mask,
-        self.warps,
-        self.min_blocks,
+        (self.warps, self.min_blocks, self.rocm, self.coop, self.max_groups, self.rocm_waves),
     )),
 )]
 struct Bf16Multi {
@@ -77,6 +89,10 @@ struct Bf16Multi {
     y_mask: u32,
     warps: usize,
     min_blocks: usize,
+    rocm: bool,
+    coop: bool,
+    max_groups: usize,
+    rocm_waves: Option<usize>,
 }
 
 impl Bf16Multi {
@@ -104,8 +120,16 @@ fn plain_bf16(form: &dyn Stored) -> Option<bool> {
 }
 
 fn multi_needs(k: &Bf16Multi) -> Needs {
-    let smem = if k.narrow { k.warps * k.rows * 4 } else { 0 };
-    needs(Backend::Cuda, smem, k.warps * 32)
+    let (smem, threads) = if k.coop {
+        (if k.swiglu { 64 } else { 32 }, 256)
+    } else {
+        (
+            if k.narrow { k.warps * k.rows * 4 } else { 0 },
+            k.warps * 32,
+        )
+    };
+    let backend = if k.rocm { Backend::Rocm } else { Backend::Cuda };
+    needs(backend, smem, threads)
 }
 
 fn multi_accepts(k: &Bf16Multi, input: usize, form: &dyn Stored) -> bool {
@@ -131,6 +155,16 @@ fn multi_emits_at(k: &Bf16Multi, output: usize, form: &dyn Stored) -> bool {
 }
 
 fn multi_source(k: &Bf16Multi) -> Source {
+    if k.coop {
+        let entry = match (k.swiglu, k.x_bf16) {
+            (true, false) => "bm_swiglu_c_f32",
+            (true, true) => "bm_swiglu_c_bf16",
+            (false, false) => "bm_coop_f32",
+            (false, true) => "bm_coop_bf16",
+        };
+        let text = cuda_prefixed(rocm_text(), k.rocm_waves.map(|v| ("BM_WAVES", v)));
+        return Source::rocm(text, entry);
+    }
     let entry = match (k.swiglu, k.narrow, k.x_bf16) {
         (true, _, false) => "bm_swiglu_f32",
         (true, _, true) => "bm_swiglu_bf16",
@@ -144,7 +178,16 @@ fn multi_source(k: &Bf16Multi) -> Source {
     } else {
         ("BM_WARPS", k.warps)
     };
-    if k.rows == 1 {
+    if k.rocm {
+        let mut defs = vec![w_def];
+        if k.rows != 1 {
+            defs.push(("BM_ROWS", k.rows));
+        }
+        if let Some(w) = k.rocm_waves {
+            defs.push(("BM_WAVES", w));
+        }
+        Source::rocm(cuda_prefixed(rocm_text(), defs), entry)
+    } else if k.rows == 1 {
         cuda_source_with(entry, [w_def, ("BM_BLK", k.min_blocks)])
     } else {
         cuda_source_with(
@@ -155,6 +198,13 @@ fn multi_source(k: &Bf16Multi) -> Source {
 }
 
 fn multi_shape(k: &Bf16Multi) -> Shape {
+    if k.coop {
+        return Shape::Grid {
+            across: k.total_n().div_ceil(2).min(k.max_groups),
+            down: 1,
+            threads: 256,
+        };
+    }
     let across = if k.narrow {
         k.total_n()
     } else {
@@ -400,7 +450,7 @@ fn find_group(tree: &Tree, at: T) -> Option<Vec<Site>> {
     (group.len() >= min_outs).then_some(group)
 }
 
-fn match_swiglu(tree: &Tree, at: T) -> Option<Draft> {
+fn match_swiglu(tree: &Tree, at: T, rocm: bool) -> Option<Draft> {
     let node = tree.node(at);
     if node.term != Term::Stage(Stage::Mul) {
         return None;
@@ -456,22 +506,27 @@ fn match_swiglu(tree: &Tree, at: T) -> Option<Draft> {
         let Some(rows) = tree.elements(gx).checked_div(gk) else {
             continue;
         };
+        let min_rows = if rocm { 1 } else { 2 };
         if gn != un
             || gk != uk
             || gn == 0
             || gk == 0
             || !gk.is_multiple_of(8)
-            || !(2..=MAX_ROWS).contains(&rows)
+            || !(min_rows..=MAX_ROWS).contains(&rows)
             || tree.elements(gx) != rows * gk
             || tree.elements(at) != rows * gn
         {
             continue;
         }
-        let target = Target {
-            rows: rows as u64,
-            chip: &tree.chip,
+        let target = crate::plan_target(tree, rows);
+        let (base_warps, min_blocks, coop, max_groups, rocm_waves) = if rocm {
+            let rt = RocmMultiTune::at(&tree.knobs, target);
+            let c = rows == 1 && gk >= rt.coop_min_k() && gn <= rt.coop_max_n();
+            (rt.warps(), 0, c, rt.max_groups(), rt.waves_per_eu())
+        } else {
+            let tune = MultiTune::at(&tree.knobs, target);
+            (tune.warps(), tune.min_blocks(), false, usize::MAX, None)
         };
-        let tune = MultiTune::at(&tree.knobs, target);
         let kernel = Bf16Multi {
             rows,
             count: 2,
@@ -485,11 +540,15 @@ fn match_swiglu(tree: &Tree, at: T) -> Option<Draft> {
             x_bf16,
             y_mask: u32::from(y_bf16),
             warps: if gn <= 1024 {
-                tune.warps().min(2)
+                base_warps.min(2)
             } else {
-                tune.warps().min(4)
+                base_warps.min(4)
             },
-            min_blocks: tune.min_blocks(),
+            min_blocks,
+            rocm,
+            coop,
+            max_groups,
+            rocm_waves,
         };
         let reads = vec![Read::Node(gx), Read::Node(wg), Read::Node(wu)];
         return Some(Draft::new(kernel, reads, rows * gn));
@@ -497,20 +556,35 @@ fn match_swiglu(tree: &Tree, at: T) -> Option<Draft> {
     None
 }
 
-fn propose_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    if let Some(d) = match_swiglu(tree, at) {
+fn propose_with(tree: &Tree, at: T, rocm: bool) -> Option<Vec<Draft>> {
+    if let Some(d) = match_swiglu(tree, at, rocm) {
         return Some(vec![d]);
     }
     let group = find_group(tree, at)?;
     let total_n: usize = group.iter().map(|s| s.n).sum();
     let rows = group[0].rows;
     let k = group[0].k;
-    let target = Target {
-        rows: rows as u64,
-        chip: &tree.chip,
+    let target = crate::plan_target(tree, rows);
+    let (narrow, warps, min_blocks, coop, max_groups, rocm_waves) = if rocm {
+        let rt = RocmMultiTune::at(&tree.knobs, target);
+        let narrow = total_n <= rt.narrow_max_n() && k >= rt.narrow_min_k();
+        let w = if narrow {
+            rt.narrow_warps()
+        } else {
+            rt.warps()
+        };
+        let c = rows == 1 && !narrow && k >= rt.coop_min_k() && total_n <= rt.coop_max_n();
+        (narrow, w, 0, c, rt.max_groups(), rt.waves_per_eu())
+    } else {
+        let tune = MultiTune::at(&tree.knobs, target);
+        let narrow = total_n <= tune.narrow_max_n() && k >= tune.narrow_min_k();
+        let w = if narrow {
+            tune.narrow_warps()
+        } else {
+            tune.warps()
+        };
+        (narrow, w, tune.min_blocks(), false, usize::MAX, None)
     };
-    let tune = MultiTune::at(&tree.knobs, target);
-    let narrow = total_n <= tune.narrow_max_n() && k >= tune.narrow_min_k();
     if rows == 1 && !narrow && !k.is_multiple_of(256) {
         return None;
     }
@@ -545,12 +619,12 @@ fn propose_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         swiglu: false,
         x_bf16: group[0].x_bf16,
         y_mask,
-        warps: if narrow {
-            tune.narrow_warps()
-        } else {
-            tune.warps()
-        },
-        min_blocks: tune.min_blocks(),
+        warps,
+        min_blocks,
+        rocm,
+        coop,
+        max_groups,
+        rocm_waves,
     };
     let mut draft = Draft::new(kernel, reads, rows * ns[0]);
     for s in &group[1..] {
@@ -559,4 +633,13 @@ fn propose_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     Some(vec![draft])
 }
 
+fn propose_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    propose_with(tree, at, false)
+}
+
+fn propose_rocm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    propose_with(tree, at, true)
+}
+
 cuda_rule!("cuda_bf16_multi", propose_multi);
+rocm_rule!("rocm_bf16_multi", propose_rocm);

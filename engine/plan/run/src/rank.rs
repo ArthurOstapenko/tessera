@@ -626,7 +626,7 @@ impl<T: Transport> Rank<T> {
             }
         }
         let crossed = from > steps.start;
-        if !wait && self.grid.is_some() && !timed {
+        if !wait && !timed && (self.grid.is_some() || !crossed) {
             self.queued_sums |= crossed;
             return self.run_span(from..steps.end, false);
         }

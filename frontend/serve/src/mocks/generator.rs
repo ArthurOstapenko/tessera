@@ -17,6 +17,8 @@ pub struct MockGenerator {
     pub vision_model: Option<&'static str>,
     /// Finish reason emitted on `Step::Done` (defaults to `Finish::Stop`).
     pub finish: Option<Finish>,
+    /// Optional speculative stats emitted before `Step::Done`.
+    pub spec: Option<tessera_engine::SpecStats>,
 }
 
 impl Generator for MockGenerator {
@@ -61,34 +63,33 @@ impl Generator for MockGenerator {
         *self.asked.lock().unwrap() = Some(params);
         *self.prompt.lock().unwrap() = prompt;
         let finish = self.finish.unwrap_or(Finish::Stop);
-        if let Some((last, head)) = self.pieces.split_last() {
+        let (text, finish, tokens, cached) = if let Some((last, head)) = self.pieces.split_last() {
             for (i, piece) in head.iter().enumerate() {
                 sink(Step::Token {
                     id: i as u32 + 1,
                     text: piece.clone(),
                 });
             }
-            sink(Step::Done {
-                text: last.clone(),
-                finish,
-                tokens: self.pieces.len(),
-                cached: 0,
+            (last.clone(), finish, self.pieces.len(), 0)
+        } else {
+            sink(Step::Token {
+                id: 1,
+                text: "he".into(),
             });
-            return Ok(());
+            sink(Step::Token {
+                id: 2,
+                text: String::new(),
+            });
+            ("llo".into(), Finish::Stop, 2, 3)
+        };
+        if let Some(spec) = &self.spec {
+            sink(Step::Spec(spec.clone()));
         }
-        sink(Step::Token {
-            id: 1,
-            text: "he".into(),
-        });
-        sink(Step::Token {
-            id: 2,
-            text: String::new(),
-        });
         sink(Step::Done {
-            text: "llo".into(),
-            finish: Finish::Stop,
-            tokens: 2,
-            cached: 3,
+            text,
+            finish,
+            tokens,
+            cached,
         });
         Ok(())
     }

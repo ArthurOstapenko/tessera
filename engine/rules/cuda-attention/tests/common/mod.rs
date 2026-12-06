@@ -2,16 +2,11 @@
 
 #![allow(dead_code)]
 
-use tessera_device::Backend;
 use tessera_gpukit::platform::{Asked, Platform};
 use tessera_graph::DimName::{Context, HeadDim, Heads, KvHeads, Picks, Rows, Seqs};
-use tessera_graph::{DType, Dim, DimExpr, EntryKind, Graph, Mask, PathSeg, Port, Role, TensorType};
+use tessera_graph::{DType, Dim, EntryKind, Graph, Mask, PathSeg, Port, Role, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
-use tessera_lower::form::Load;
-use tessera_lower::{Arg, Compute, Device, Limits, Pins, Plan, kept, lower};
-use tessera_run::open;
-use tessera_run_device::testing::runs;
-use tessera_testkit::{Noise, fill};
+use tessera_lower::{Compute, Device, Limits, Plan};
 
 pub const SKIP: u32 = u32::MAX;
 pub const SCALE: f32 = 1.0 / 16.0;
@@ -198,122 +193,6 @@ pub fn max_abs_diff(a: &[f32], b: &[f32]) -> (f32, usize) {
     (best, at)
 }
 
-pub fn upload_reversed_tables(runner: &mut dyn tessera_run::Run, plan: &Plan) {
-    for slot in [plan.table, plan.index_table].into_iter().flatten() {
-        let pages: Vec<u8> = (0..slot.len as u32)
-            .rev()
-            .flat_map(u32::to_le_bytes)
-            .collect();
-        runner.held_mut().upload(slot, &pages).unwrap();
-    }
-}
-
-pub struct RaggedCase {
-    pub label: &'static str,
-    pub seqs: usize,
-    pub ctx: usize,
-    pub rows: usize,
-    pub heads: usize,
-    pub kv_heads: usize,
-    pub picks: usize,
-    pub io_form: &'static dyn Load,
-    pub kv_form: &'static dyn Load,
-    pub layout: &'static dyn kept::Layout,
-    pub with_sinks: bool,
-    pub compute: Compute,
-    pub kernel: &'static str,
-    pub tol: f32,
-}
-
-pub fn run_ragged_case(c: RaggedCase) {
-    let g = ragged_gqa256_graph(
-        c.seqs as u64,
-        c.ctx as u64,
-        c.rows as u64,
-        c.heads as u64,
-        c.kv_heads as u64,
-        c.picks as u64,
-        c.with_sinks,
-    );
-    let sizes = [
-        (Seqs, c.seqs as u64),
-        (Context, c.ctx as u64),
-        (Rows, c.rows as u64),
-    ];
-    let mut noise =
-        Noise(41 + c.rows as u64 + c.heads as u64 + u64::from(c.layout.page().is_some()) * 19);
-    let weights: Vec<Tensor> = g
-        .weights
-        .iter()
-        .map(|w| fill(&g, &w.ty, &sizes, &mut noise).unwrap())
-        .collect();
-    let q_t = fill(&g, &g.entries[0].inputs[0].ty, &sizes, &mut noise).unwrap();
-    let k_t = fill(&g, &g.entries[0].inputs[1].ty, &sizes, &mut noise).unwrap();
-    let v_t = fill(&g, &g.entries[0].inputs[2].ty, &sizes, &mut noise).unwrap();
-    let slots: Vec<u32> = (0..c.rows).map(|r| (r % c.seqs) as u32).collect();
-    let positions: Vec<u32> = (0..c.rows).map(|r| (r / c.seqs) as u32).collect();
-    let ids = make_ids(&positions, c.picks, c.ctx, c.rows >= 4);
-    let feeds = vec![
-        q_t,
-        k_t,
-        v_t,
-        Tensor::u32(vec![c.rows, c.picks], ids),
-        Tensor::u32(vec![c.rows], slots),
-        Tensor::u32(vec![c.rows], positions),
-    ];
-    let mut store = Store::default();
-    let want = run_kept(&g, &weights, &mut store, 0, &feeds).unwrap();
-    let expected = want[0].floats().unwrap();
-    let views: Vec<_> = feeds.iter().map(Tensor::view).collect();
-
-    for settings in runs() {
-        if settings.gpu() != Some(Backend::Cuda) {
-            continue;
-        }
-        let pins = Pins::all(c.io_form).kept(c.kv_form);
-        let mut dev = Device::guess(&settings)
-            .pinned(pins)
-            .with_compute(c.compute);
-        dev.kept = c.layout;
-        let plan = lower(&g, 0, &sizes, &dev).unwrap();
-        let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
-        assert!(
-            names.contains(&c.kernel),
-            "{}: {} not selected, got {names:?}",
-            c.label,
-            c.kernel
-        );
-        if c.layout.page().is_some() {
-            let step = plan
-                .steps
-                .iter()
-                .find(|s| s.kernel.name() == c.kernel)
-                .unwrap();
-            let args = &step.launches()[0].args;
-            assert!(matches!(args[args.len() - 2], Arg::KeptHost(_)));
-            assert!(matches!(args[args.len() - 1], Arg::KeptHost(_)));
-        }
-        let mut runner = open(plan.clone(), &settings).unwrap();
-        if c.layout.page().is_some() {
-            upload_reversed_tables(runner.as_mut(), &plan);
-        }
-        for (i, w) in weights.iter().enumerate() {
-            runner.load(i as u32, w.view()).unwrap();
-        }
-        let got_t = runner.run(&views).unwrap();
-        let got = got_t[0].floats().unwrap();
-        let (diff, at) = max_abs_diff(got, expected);
-        assert!(
-            diff <= c.tol,
-            "{}: max_abs={diff:.6} > tol={} at {at} (got={} exp={})",
-            c.label,
-            c.tol,
-            got[at],
-            expected[at]
-        );
-    }
-}
-
 pub struct EmptySinkCase {
     pub graph: Graph,
     pub weight: Tensor,
@@ -378,82 +257,6 @@ pub fn cuda_dev(arch: &str, compute: Compute) -> Device {
         .with_compute(compute)
 }
 
-pub fn double_rows(g: &mut Graph) {
-    let two = DimExpr::Mul(Box::new(Rows.into()), Box::new(2.into()));
-    let shapes = g.entries[0]
-        .inputs
-        .iter_mut()
-        .map(|p| &mut p.ty.shape.0)
-        .chain(g.nodes.iter_mut().map(|n| &mut n.ty.shape.0));
-    for s in shapes {
-        for d in s {
-            if *d == DimExpr::Dim(Rows) {
-                *d = two.clone();
-            }
-        }
-    }
-}
-
-pub fn cuda_text(s: &tessera_lower::Step) -> &'static str {
-    match s.kernel.source() {
-        tessera_lower::Source::Fixed { text, .. } => text[Backend::Cuda],
-        tessera_lower::Source::Made(_) => "",
-    }
-}
-
 pub fn step_named<'a>(p: &'a Plan, name: &str) -> &'a tessera_lower::Step {
     p.steps.iter().find(|s| s.kernel.name() == name).unwrap()
-}
-
-pub fn assert_rows_scope(
-    g: &Graph,
-    sz: &[(tessera_graph::DimName, u64)],
-    base: &Device,
-    step: &str,
-    specs: &[&str],
-    needle: &str,
-    plan_rows: u64,
-) {
-    for (scope, hit) in [(plan_rows, true), (plan_rows * 2, false)] {
-        let mut d = base.clone();
-        for spec in specs {
-            d.knobs
-                .parse(&format!("{spec},rows={scope}..{scope}"))
-                .unwrap();
-        }
-        let p = lower(g, 0, sz, &d).unwrap();
-        assert_eq!(
-            cuda_text(step_named(&p, step)).starts_with(needle),
-            hit,
-            "{step} scope={scope}"
-        );
-    }
-}
-
-pub fn assert_min_blocks_knob(
-    g: &Graph,
-    sz: &[(tessera_graph::DimName, u64)],
-    dev: &Device,
-    target: (&str, &[&str]),
-    spec: &str,
-    bad: &[&str],
-    expect: (&str, u32),
-) {
-    let (step, untouched) = target;
-    let prefix = format!("#define {}", expect.0);
-    let needle = format!("{prefix} {}\n", expect.1);
-    for b in bad {
-        assert!(dev.clone().knobs.parse(b).is_err(), "{b} should fail");
-    }
-    let p_def = lower(g, 0, sz, dev).unwrap();
-    let mut ovr = dev.clone();
-    ovr.knobs.parse(spec).unwrap();
-    let p_ovr = lower(g, 0, sz, &ovr).unwrap();
-    let (s_def, s_ovr) = (step_named(&p_def, step), step_named(&p_ovr, step));
-    assert!(!cuda_text(s_def).starts_with(&prefix));
-    assert!(cuda_text(s_ovr).starts_with(&needle));
-    assert_ne!(s_def.kernel.load_key(), s_ovr.kernel.load_key());
-    for other in untouched {
-        assert!(!cuda_text(step_named(&p_ovr, other)).starts_with(&prefix));
-    }
 }

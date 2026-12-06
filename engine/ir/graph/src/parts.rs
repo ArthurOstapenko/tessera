@@ -83,4 +83,30 @@ impl Parts {
         }
         Some((ranks / tp, rank % tp, rank / tp))
     }
+
+    /// Rank `rank`'s `(first, count)` overlapping window of `whole`.
+    pub fn overlap_part(&self, whole: usize, extra: u32, rank: usize) -> Option<(usize, usize)> {
+        let ranks = self.ranks();
+        let extra = extra as usize;
+        if ranks < 2
+            || rank >= ranks
+            || !self.is_even()
+            || extra == 0
+            || !whole.is_multiple_of(ranks)
+        {
+            return None;
+        }
+        let count = whole / ranks + extra;
+        if count > whole || (ranks > 2 && count > (2 * whole) / (ranks + 1)) {
+            return None;
+        }
+        let span = whole - count;
+        let start = |r: usize| r * span / (ranks - 1);
+        for r in 0..ranks.saturating_sub(2) {
+            if start(r + 2) < start(r) + count {
+                return None;
+            }
+        }
+        Some((start(rank), count))
+    }
 }

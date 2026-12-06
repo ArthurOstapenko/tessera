@@ -1,0 +1,5 @@
+<bos><|turn>system
+Be brief.<turn|>
+<|turn>user
+Hi<turn|>
+<|turn>model

@@ -33,7 +33,7 @@ tessera_device::device_module!(
     )
 );
 
-tessera_lower::knob_table! {
+tessera_knobs::knob_table! {
     kernel "cuda_mm_bf16_n256" as Bf16N256Tune;
     evict, knob 0..=1, unset;
     min_rows = MIN_ROWS, knob 16..=4096;
@@ -271,7 +271,7 @@ fn propose_for<const TARGET: usize>(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if sk {
         return Some(vec![
             Draft::new(mm, [Read::Node(b.x), Read::Node(b.w)], site.ks * b.m * b.n),
-            split_red_draft(false, b.m, b.n, site.ks, &epi, 0, site.red_blk),
+            split_red_draft(false, b.m, b.n, [site.ks, site.ks], &epi, 0, site.red_blk),
         ]);
     }
     let reads = [b.x, b.w].into_iter().chain(epi.other).chain(epi.bias2);

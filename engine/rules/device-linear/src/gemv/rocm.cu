@@ -106,74 +106,78 @@ TESSERA_FN float gemv_mxfp8_row(const float* x, const u8* wr, u32 ng, u32 lane, 
 
 // Rows per group, warps per row, loads per lane.
 template <u32 G, u32 NW, u32 U, typename W>
-TESSERA_FN void gemv_coop_run(const float* x, const W* w, const float* other, float* y, u32 n,
-                              u32 k, u32 mode, float a, float b) {
+TESSERA_FN void gemv_coop_run(const float* __restrict__ x, const W* __restrict__ w,
+                              const float* __restrict__ other, float* __restrict__ y, u32 n, u32 k,
+                              u32 mode, float a, float b) {
     constexpr u32 STEP = NW * 32u * (16u / sizeof(W));
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
-    u32 g = warp / NW, w_in = warp % NW, row = blockIdx.x * G + g;
-    __shared__ float sm[G][NW];
-    if (row < n) {
-        const W* wr = w + u64(row) * k;
-        float s[U] = {};
-        u32 kk = (w_in * 32u + lane) * (16u / sizeof(W));
-        for (; kk + (U - 1u) * STEP < k; kk += U * STEP) {
+    u32 g = warp / NW, w_in = warp % NW;
+    __shared__ float sm[NW > 1u ? G : 1u][NW > 1u ? NW : 1u];
+    for (u32 base = blockIdx.x * G; base < n; base += gridDim.x * G) {
+        u32 row = base + g;
+        if (row < n) {
+            const W* wr = w + u64(row) * k;
+            float s[U] = {};
+            u32 kk = (w_in * 32u + lane) * (16u / sizeof(W));
+            for (; kk + (U - 1u) * STEP < k; kk += U * STEP) {
 #pragma unroll
-            for (u32 u = 0u; u < U; u++) s[u] += dot16(wr, x, kk + u * STEP);
+                for (u32 u = 0u; u < U; u++) s[u] += dot16(wr, x, kk + u * STEP);
+            }
+            for (; kk < k; kk += STEP) s[0] += dot16(wr, x, kk);
+            float v = 0.0f;
+#pragma unroll
+            for (u32 u = 0u; u < U; u++) v += s[u];
+            v = wave_sum(v);
+            if constexpr (NW > 1u) {
+                if (lane == 0u) sm[g][w_in] = v;
+            } else {
+                if (lane == 0u) y[row] = dl_gemv_act(v, mode, a, b, other, row);
+            }
         }
-        if (kk < k) s[0] += dot16(wr, x, kk);
-        float v = 0.0f;
+        if constexpr (NW > 1u) {
+            prim::block_sync();
+            if (row < n && w_in == 0u && lane == 0u) {
+                float tot = 0.0f;
 #pragma unroll
-        for (u32 u = 0u; u < U; u++) v += s[u];
-        v = wave_sum(v);
-        if (lane == 0u) sm[g][w_in] = v;
-    }
-    prim::block_sync();
-    if (row < n && w_in == 0u && lane == 0u) {
-        float tot = 0.0f;
-#pragma unroll
-        for (u32 i = 0u; i < NW; i++) tot += sm[g][i];
-        y[row] = dl_gemv_act(tot, mode, a, b, other, row);
+                for (u32 i = 0u; i < NW; i++) tot += sm[g][i];
+                y[row] = dl_gemv_act(tot, mode, a, b, other, row);
+            }
+            if (base + gridDim.x * G < n) prim::block_sync();
+        }
     }
 }
 
-template <u32 RN>
-TESSERA_FN void gemv_bf16_run(const float* x, const u16* w, const float* other, float* y, u32 n,
-                              u32 k, u32 mode, float a, float b) {
-    u32 warp = threadIdx.x >> 5u;
-    u32 lane = threadIdx.x & 31u;
-    constexpr u32 WG_ROWS = 2u * RN;
+}  // namespace
+
+#ifdef ROCM_GEMV_WAVES
+#define ROCM_GEMV_BOUNDS(TH) \
+    __launch_bounds__((TH)) __attribute__((amdgpu_waves_per_eu(ROCM_GEMV_WAVES, 16)))
+#else
+#define ROCM_GEMV_BOUNDS(TH) __launch_bounds__((TH))
+#endif
+
+extern "C" __global__ ROCM_GEMV_BOUNDS(64) void rocm_gemv_bf16(
+    const float* x, const u16* w, const float* other, float* y, u32 n, u32 k, u32 mode, float a,
+    float b) {
+    constexpr u32 RN = 4u, WG_ROWS = 2u * RN;
+    u32 warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u;
     for (u32 r0 = blockIdx.x * WG_ROWS + warp * RN; r0 < n; r0 += gridDim.x * WG_ROWS) {
         u32 cnt = (n - r0 > RN) ? RN : (n - r0);
         float s[RN] = {};
-        if constexpr (RN == 1u) {
-            const u16* wr = w + u64(r0) * k;
-            u32 kk = lane * 8u;
-            for (; kk + 256u < k; kk += 512u) {
-                uint4 w0 = *reinterpret_cast<const uint4*>(wr + kk);
-                uint4 w1 = *reinterpret_cast<const uint4*>(wr + kk + 256u);
-                s[0] += dot8_bf16(w0, x + kk) + dot8_bf16(w1, x + kk + 256u);
-            }
-            if (kk < k) {
-                uint4 w0 = *reinterpret_cast<const uint4*>(wr + kk);
-                s[0] += dot8_bf16(w0, x + kk);
-            }
-        } else {
-            for (u32 kk = lane * 8u; kk < k; kk += 256u) {
-                const float* xp = x + kk;
-                float4 x0 = *reinterpret_cast<const float4*>(xp);
-                float4 x1 = *reinterpret_cast<const float4*>(xp + 4u);
-                uint4 wv[RN];
+        for (u32 kk = lane * 8u; kk < k; kk += 256u) {
+            float4 x0 = *reinterpret_cast<const float4*>(x + kk);
+            float4 x1 = *reinterpret_cast<const float4*>(x + kk + 4u);
+            uint4 wv[RN];
 #pragma unroll
-                for (u32 r = 0u; r < RN; r++) {
-                    if (r < cnt) wv[r] = *reinterpret_cast<const uint4*>(w + u64(r0 + r) * k + kk);
-                }
+            for (u32 r = 0u; r < RN; r++) {
+                if (r < cnt) wv[r] = *reinterpret_cast<const uint4*>(w + u64(r0 + r) * k + kk);
+            }
 #pragma unroll
-                for (u32 r = 0u; r < RN; r++) {
-                    if (r < cnt) {
-                        float wf[8];
-                        unpack8_bf16(wv[r], wf);
-                        s[r] = fma8(s[r], wf, x0, x1);
-                    }
+            for (u32 r = 0u; r < RN; r++) {
+                if (r < cnt) {
+                    float wf[8];
+                    unpack8_bf16(wv[r], wf);
+                    s[r] = fma8(s[r], wf, x0, x1);
                 }
             }
         }
@@ -185,54 +189,20 @@ TESSERA_FN void gemv_bf16_run(const float* x, const u16* w, const float* other, 
     }
 }
 
-}  // namespace
-
-#define ROCM_GEMV_BF16_DEF(NAME, RN)                                                      \
-    extern "C" __global__ __launch_bounds__(64) void NAME(                                \
-        const float* x, const u16* w, const float* other, float* y, u32 n, u32 k,         \
-        u32 mode, float a, float b) {                                                     \
-        gemv_bf16_run<RN>(x, w, other, y, n, k, mode, a, b);                              \
+#define ROCM_COOP_DEF(NAME, WT, G, NW, U)                                                       \
+    extern "C" __global__ ROCM_GEMV_BOUNDS((G) * (NW) * 32) void NAME(                          \
+        const float* x, const WT* w, const float* other, float* y, u32 n, u32 k, u32 mode,      \
+        float a, float b) {                                                                     \
+        gemv_coop_run<G, NW, U>(x, w, other, y, n, k, mode, a, b);                              \
     }
 
-ROCM_GEMV_BF16_DEF(rocm_gemv_bf16, 4u)
-ROCM_GEMV_BF16_DEF(rocm_gemv_bf16_r2, 1u)
-#undef ROCM_GEMV_BF16_DEF
-
-extern "C" __global__ __launch_bounds__(256) void rocm_gemv_bf16_r4(
-    const float* x, const u16* w, const float* other, float* y, u32 n, u32 k, u32 mode, float a,
-    float b) {
-    gemv_coop_run<2u, 4u, 2u>(x, w, other, y, n, k, mode, a, b);
-}
-
-extern "C" __global__ __launch_bounds__(256) void rocm_gemv_bf16_narrow(
-    const float* x, const u16* w, const float* other, float* y, u32 n, u32 k, u32 mode, float a,
-    float b) {
-    gemv_coop_run<1u, 8u, 1u>(x, w, other, y, n, k, mode, a, b);
-}
-
-extern "C" __global__ __launch_bounds__(128) void rocm_gemv_bf16_narrow4(
-    const float* x, const u16* w, const float* other, float* y, u32 n, u32 k, u32 mode, float a,
-    float b) {
-    gemv_coop_run<1u, 4u, 1u>(x, w, other, y, n, k, mode, a, b);
-}
-
-extern "C" __global__ __launch_bounds__(256) void rocm_gemv_f32_narrow(
-    const float* x, const float* w, const float* other, float* y, u32 n, u32 k, u32 mode,
-    float a, float b) {
-    gemv_coop_run<1u, 8u, 1u>(x, w, other, y, n, k, mode, a, b);
-}
-
-extern "C" __global__ __launch_bounds__(128) void rocm_gemv_f32(
-    const float* x, const float* w, const float* other, float* y, u32 n, u32 k, u32 mode,
-    float a, float b) {
-    u32 lane = threadIdx.x & 31u, row = blockIdx.x * 4u + (threadIdx.x >> 5u);
-    if (row >= n) return;
-    const float* wr = w + u64(row) * k;
-    float s = 0.0f;
-    for (u32 kk = lane * 4u; kk < k; kk += 128u) s += dot16(wr, x, kk);
-    s = wave_sum(s);
-    if (lane == 0u) y[row] = dl_gemv_act(s, mode, a, b, other, row);
-}
+ROCM_COOP_DEF(rocm_gemv_bf16_r2, u16, 4u, 1u, 2u)
+ROCM_COOP_DEF(rocm_gemv_bf16_r4, u16, 2u, 4u, 2u)
+ROCM_COOP_DEF(rocm_gemv_bf16_narrow, u16, 1u, 8u, 2u)
+ROCM_COOP_DEF(rocm_gemv_bf16_narrow4, u16, 1u, 4u, 2u)
+ROCM_COOP_DEF(rocm_gemv_f32_narrow, float, 1u, 8u, 1u)
+ROCM_COOP_DEF(rocm_gemv_f32, float, 4u, 1u, 1u)
+#undef ROCM_COOP_DEF
 
 #define ROCM_GEMV_INT4_DEF(NAME, Q4_0)                                                    \
     extern "C" __global__ __launch_bounds__(64) void NAME(                                \

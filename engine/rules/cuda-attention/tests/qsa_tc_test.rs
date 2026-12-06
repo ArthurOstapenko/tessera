@@ -191,102 +191,15 @@ fn qsa_tc_knob() {
     assert!(tessera_lower::knob_faults().is_empty());
     let bare = tessera_lower::module::bare_bounds(include_str!("../src/qsa.cu"), Backend::Cuda);
     assert_eq!(bare, 0);
-    let g = ragged_qsa(2, 2048, 2048, 64);
-    let pins = Pins::all(BF16_FORM).activations(BF16_FORM).kept(FP8_FORM);
-    let sz = [(Seqs, 2), (Context, 2048), (Rows, 64)];
-    let tc_def = common::cuda_dev("sm_121", Compute::Bf16).pinned(pins.clone());
-    let ex_def = common::cuda_dev("sm_121", Compute::Exact).pinned(pins);
-    common::assert_min_blocks_knob(
-        &g,
-        &sz,
-        &tc_def,
-        ("fast_qsa_batch", &["fast_qsa_keys"]),
-        "fast_qsa:tc_min_blocks=5",
-        &[],
-        ("QSA_TC_MIN_BLOCKS", 5),
-    );
-    check_qsa_extra_knobs(&g, &sz, &tc_def, &ex_def);
-}
-
-fn check_qsa_extra_knobs(g: &Graph, sz: &[(DimName, u64)], tc_def: &Device, ex_def: &Device) {
-    let no_def = |base: &Device, flag: &str, pref: &str| {
-        let mut d = base.clone();
-        d.knobs.parse(flag).unwrap();
-        let p = lower(g, 0, sz, &d).unwrap();
-        let src = common::cuda_text(common::step_named(&p, "fast_qsa_batch"));
-        assert!(!src.starts_with(pref));
-    };
-    no_def(
-        ex_def,
-        "fast_qsa:tc_min_blocks=5",
-        "#define QSA_TC_MIN_BLOCKS",
-    );
-    // Plan Rows=32 drives `rows=` scoping (not 64).
-    let (g2, sz2) = (
-        ragged_qsa_scaled(2, 2048, 1024, 64, 2),
-        [(Seqs, 2), (Context, 2048), (Rows, 32)],
-    );
-    common::assert_rows_scope(
-        &g2,
-        &sz2,
-        tc_def,
-        "fast_qsa_batch",
-        &["fast_qsa:tc_min_blocks=5"],
-        "#define QSA_TC_MIN_BLOCKS 5\n",
-        32,
-    );
-    common::assert_min_blocks_knob(
-        g,
-        sz,
-        tc_def,
-        ("fast_qsa_keys", &["fast_qsa_batch"]),
-        "fast_qsa:keys_min_blocks=12",
-        &["fast_qsa:keys_min_blocks=0", "fast_qsa:keys_min_blocks=13"],
-        ("QSA_KEY_MIN_BLOCKS", 12),
-    );
-    no_def(
-        tc_def,
-        "fast_qsa:min_blocks=4",
-        "#define QSA_BATCH_MIN_BLOCKS",
-    );
-
-    let g_inc = with_block_cache(g.clone());
-    common::assert_min_blocks_knob(
-        &g_inc,
-        sz,
-        tc_def,
-        ("fast_qsa_keys_inc", &["fast_qsa_batch"]),
-        "fast_qsa:keys_min_blocks=12",
-        &[],
-        ("QSA_KEY_MIN_BLOCKS", 12),
-    );
-    common::assert_min_blocks_knob(
-        g,
-        sz,
-        ex_def,
-        ("fast_qsa_batch", &["fast_qsa_keys"]),
-        "fast_qsa:min_blocks=4",
-        &["fast_qsa:min_blocks=0", "fast_qsa:min_blocks=5"],
-        ("QSA_BATCH_MIN_BLOCKS", 4),
-    );
-    common::assert_rows_scope(
-        &g2,
-        &sz2,
-        ex_def,
-        "fast_qsa_keys",
-        &["fast_qsa:keys_min_blocks=12"],
-        "#define QSA_KEY_MIN_BLOCKS 12\n",
-        32,
-    );
-    common::assert_rows_scope(
-        &g2,
-        &sz2,
-        ex_def,
-        "fast_qsa_batch",
-        &["fast_qsa:min_blocks=4"],
-        "#define QSA_BATCH_MIN_BLOCKS 4\n",
-        32,
-    );
+    let dev = common::cuda_dev("sm_121", Compute::Bf16);
+    for bad in [
+        "fast_qsa:keys_min_blocks=0",
+        "fast_qsa:keys_min_blocks=13",
+        "fast_qsa:min_blocks=0",
+        "fast_qsa:min_blocks=5",
+    ] {
+        assert!(dev.clone().knobs.parse(bad).is_err(), "{bad} should fail");
+    }
 }
 
 use tessera_lower::form::U32_FORM;

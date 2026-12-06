@@ -2,11 +2,11 @@
 
 use crate::http::{Body, Request, Response};
 use crate::wire::{self, Chat, Common, Completion, Prompt, Refusal, ResponseFormat, bad, refuse};
-use crate::{Model, Slot, with_model};
+use crate::{Model, Slot, Usage, feed_stream, take_meta, with_model};
 use serde_json::{Map, Value, json};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
-use tessera_chat::{ResponseEvent, ResponseParser, ResponseStream, ToolCall};
+use tessera_chat::{ResponseEvent, ResponseParser, ToolCall};
 use tessera_engine::{Ask, Sampling};
 use tessera_tasks::api::watch::watched;
 use tessera_tasks::api::{Finish, Params, Refused, Step, StepLogprob, ToolChoice, text_logprobs};
@@ -60,6 +60,7 @@ struct Parsing {
     tools: bool,
     parallel_tools: bool,
     thinking: bool,
+    content: bool,
     tool_choice: ToolChoice,
     guide_choice: ToolChoice,
     allowed_tools: Vec<String>,
@@ -120,17 +121,15 @@ pub(crate) fn format_args(arguments: &Value) -> String {
 /// Formats one tool call in OpenAI's JSON shape.
 fn format_call(call: &ToolCall, index: Option<usize>) -> Value {
     let args = format_args(&call.function.arguments);
-    let mut obj = Map::new();
+    let mut obj = json!({
+        "id": call_id(call),
+        "type": call.kind,
+        "function": {"name": call.function.name, "arguments": args},
+    });
     if let Some(i) = index {
-        obj.insert("index".into(), json!(i));
+        obj["index"] = json!(i);
     }
-    obj.insert("id".into(), json!(call_id(call)));
-    obj.insert("type".into(), json!(call.kind));
-    obj.insert(
-        "function".into(),
-        json!({"name": call.function.name, "arguments": args}),
-    );
-    Value::Object(obj)
+    obj
 }
 
 /// The tokens asked for, or the room the context leaves.
@@ -212,6 +211,7 @@ fn start(
         thinking,
         sequence,
         starts_thinking: parsing.thinking,
+        starts_content: parsing.content,
         logprobs,
         tool_choice: parsing.guide_choice.clone(),
         thinking_budget: parsing.thinking_budget,
@@ -293,22 +293,17 @@ fn chat(model: &Model, body: &[u8], ask: Option<Ask>) -> Result<Started, Refusal
     if has_tools && parser.as_ref().is_none_or(|p| !p.supports_tools()) {
         return Err(bad("this model does not support tool calling", "tools"));
     }
+    let guided = !matches!(c.common.response_format, None | Some(ResponseFormat::Text));
     let (mut prompt, images, thinking_budget) = crate::render(
         model,
         c.messages,
-        allow_tools,
+        (allow_tools, guided),
         &tool_choice,
         c.thinking_budget,
         &mut parser,
     )?;
-    let mut thinking = parser.as_ref().is_some_and(|p| p.starts_thinking(&prompt));
-    let (forced_prefix, guide_choice) = force_prefix(
-        model,
-        parser.as_ref(),
-        &mut prompt,
-        &mut thinking,
-        &tool_choice,
-    )?;
+    let (thinking, content, forced_prefix, guide_choice) =
+        force_prefix(model, parser.as_ref(), &mut prompt, &tool_choice)?;
     let prompt = model
         .tokens
         .encode_chat(&prompt)
@@ -319,6 +314,7 @@ fn chat(model: &Model, body: &[u8], ask: Option<Ask>) -> Result<Started, Refusal
         tools: has_tools,
         parallel_tools: c.parallel_tool_calls.unwrap_or(true),
         thinking,
+        content,
         tool_choice,
         guide_choice,
         allowed_tools,
@@ -403,10 +399,12 @@ impl Started {
                 "finish_reason": end.map(|f| finish(f, false)),
             }));
         };
-        let parsed = parser.parse_finished(
+        let p = &self.parsing;
+        let parsed = parser.parse_in(
             text,
-            self.parsing.tools,
-            self.parsing.thinking,
+            p.tools,
+            p.thinking,
+            p.content,
             end == Some(Finish::Stop),
         );
         let limit = match self.parsing.parallel_tools {
@@ -438,8 +436,8 @@ impl Started {
         }))
     }
 
-    /// `usage` holds answer, reasoning, and cached prompt token counts.
-    fn body(&self, choices: Value, usage: Option<(usize, usize, usize)>) -> Value {
+    /// Formats a response body with optional `usage`.
+    fn body(&self, choices: Value, usage: Option<&Usage>) -> Value {
         let mut body = json!({
             "id": self.id,
             "object": self.object(),
@@ -447,16 +445,17 @@ impl Started {
             "model": self.model,
             "choices": choices,
         });
-        if let Some((tokens, reasoning, cached)) = usage {
+        if let Some((tokens, reasoning, cached, spec)) = usage {
             let mut u = json!({
                 "prompt_tokens": self.prompt_tokens,
                 "completion_tokens": tokens,
                 "total_tokens": self.prompt_tokens + tokens,
                 "prompt_tokens_details": {"cached_tokens": cached},
             });
-            if reasoning > 0 {
+            if *reasoning > 0 {
                 u["completion_tokens_details"] = json!({"reasoning_tokens": reasoning});
             }
+            insert_spec(&mut u, spec.as_ref());
             body["usage"] = u;
         }
         body
@@ -464,21 +463,18 @@ impl Started {
 
     /// Waits for the end and answers in one body.
     fn whole(self) -> Response {
-        let Some((text, finish, tokens, reasoning, cached, logprobs)) = collect_steps(
-            &self.steps,
-            self.parsing.parser.as_ref(),
-            self.parsing.tools,
-            self.parsing.thinking,
-            &self.parsing.forced_prefix,
-        ) else {
+        let p = &self.parsing;
+        let flags = (p.tools, p.thinking, p.content);
+        let Some((text, finish, usage, logprobs)) =
+            collect_steps(&self.steps, p.parser.as_ref(), flags, &p.forced_prefix)
+        else {
             return refuse(500, "the inference worker stopped", None).into();
         };
         let choice = match self.choice(&text, Some(finish), &logprobs) {
             Ok(choice) => choice,
             Err(refused) => return refused.into(),
         };
-        let usage = Some((tokens, reasoning.min(tokens), cached));
-        Response::json(200, &self.body(json!([choice]), usage))
+        Response::json(200, &self.body(json!([choice]), Some(&usage)))
     }
 
     /// Sends each step as a chunk, then `[DONE]`.
@@ -498,12 +494,12 @@ impl Started {
             }
         }
         let mut step_lp: Vec<StepLogprob> = Vec::new();
+        let mut spec = None;
         while let Ok(step) = self.steps.recv() {
+            let Some(step) = take_meta(step, &mut step_lp, &mut spec) else {
+                continue;
+            };
             let (text, end) = match step {
-                Step::Logprob(lp) => {
-                    step_lp.push(lp);
-                    continue;
-                }
                 Step::Token { text, .. } | Step::Text { text, .. } if text.is_empty() => continue,
                 Step::Token { text, .. } | Step::Text { text, .. } => (text, None),
                 Step::Done {
@@ -511,14 +507,15 @@ impl Started {
                     finish,
                     tokens,
                     cached,
-                } => (text, Some((finish, (tokens, 0, cached)))),
+                } => (text, Some((finish, (tokens, 0, cached, spec.take())))),
+                _ => continue,
             };
             let chunk_lps = if text.is_empty() {
                 Vec::new()
             } else {
                 std::mem::take(&mut step_lp)
             };
-            let choice = match self.choice(&text, end.map(|(f, _)| f), &chunk_lps) {
+            let choice = match self.choice(&text, end.as_ref().map(|(f, _)| *f), &chunk_lps) {
                 Ok(choice) => choice,
                 Err(refused) => {
                     send(refused.body());
@@ -531,7 +528,7 @@ impl Started {
             }
             if let Some((_, usage)) = end {
                 if self.usage {
-                    send(self.body(json!([]), Some(usage)));
+                    send(self.body(json!([]), Some(&usage)));
                 }
                 let _ = out.send("[DONE]".into());
                 return;
@@ -546,20 +543,18 @@ impl Started {
     fn forward_parsed(&self, parser: &ResponseParser, out: &mpsc::Sender<String>) {
         let send = |v: Value| out.send(v.to_string()).is_ok();
         let forced = self.parsing.tool_choice != ToolChoice::Auto;
-        let mut role_sent = false;
-        if !forced {
+        let send_role = || {
             let init = json!([{"index": 0, "delta": {"role": "assistant", "content": ""},
                 "logprobs": null, "finish_reason": null}]);
-            if !send(self.body(init, None)) {
-                return;
-            }
-            role_sent = true;
+            send(self.body(init, None))
+        };
+        let mut role_sent = !forced;
+        if role_sent && !send_role() {
+            return;
         }
         let mut send_delta = |delta: Value, reason: Option<&str>, lps: &[StepLogprob]| -> bool {
             if !role_sent {
-                let init = json!([{"index": 0, "delta": {"role": "assistant", "content": ""},
-                        "logprobs": null, "finish_reason": null}]);
-                if !send(self.body(init, None)) {
+                if !send_role() {
                     return false;
                 }
                 role_sent = true;
@@ -568,7 +563,8 @@ impl Started {
             let choice = self.delta_choice(delta, reason, lp);
             send(self.body(json!([choice]), None))
         };
-        let mut stream = parser.stream(self.parsing.tools, self.parsing.thinking);
+        let p = &self.parsing;
+        let mut stream = parser.stream_with(p.tools, p.thinking, p.content);
         let mut events = Vec::new();
         let mut pending_content: Vec<String> = Vec::new();
         let mut calls = 0usize;
@@ -576,22 +572,22 @@ impl Started {
         let mut suppress_call = false;
         let mut reasoning = 0usize;
         let mut seen = 0usize;
-        if !self.parsing.forced_prefix.is_empty() {
+        if !p.forced_prefix.is_empty() {
             feed_stream(
                 &mut stream,
                 Some(0),
-                &self.parsing.forced_prefix,
+                &p.forced_prefix,
                 false,
                 &mut events,
                 &mut reasoning,
             );
         }
         let mut step_lp: Vec<StepLogprob> = Vec::new();
+        let mut spec = None;
         while let Ok(step) = self.steps.recv() {
-            if let Step::Logprob(lp) = step {
-                step_lp.push(lp);
+            let Some(step) = take_meta(step, &mut step_lp, &mut spec) else {
                 continue;
-            }
+            };
             let (tok, text, end) = next_step(step, &mut seen);
             feed_stream(
                 &mut stream,
@@ -620,11 +616,9 @@ impl Started {
                             let _ = out.send("[DONE]".into());
                             return;
                         }
-                        if calls == 0 {
-                            for held in pending_content.drain(..) {
-                                if !send_delta(json!({"content": held}), None, &[]) {
-                                    return;
-                                }
+                        for held in pending_content.drain(..) {
+                            if !send_delta(json!({"content": held}), None, &[]) {
+                                return;
                             }
                         }
                         let chunk = format_call(&tc, Some(calls));
@@ -641,11 +635,9 @@ impl Started {
                             let _ = out.send("[DONE]".into());
                             return;
                         }
-                        if calls == 0 {
-                            for held in pending_content.drain(..) {
-                                if !send_delta(json!({"content": held}), None, &[]) {
-                                    return;
-                                }
+                        for held in pending_content.drain(..) {
+                            if !send_delta(json!({"content": held}), None, &[]) {
+                                return;
                             }
                         }
                         suppress_call = false;
@@ -694,8 +686,8 @@ impl Started {
                     return;
                 }
                 if self.usage {
-                    let usage = (tokens, reasoning.min(tokens), cached);
-                    send(self.body(json!([]), Some(usage)));
+                    let u = (tokens, reasoning.min(tokens), cached, spec.take());
+                    send(self.body(json!([]), Some(&u)));
                 }
                 let _ = out.send("[DONE]".into());
                 return;
@@ -721,41 +713,57 @@ impl Started {
 /// Asks to profile launches while the answer runs.
 const PROFILE: &str = "x-tessera-profile";
 
+/// Reports whether `prompt` starts inside thinking or framed content.
+pub(crate) fn prompt_state(parser: Option<&ResponseParser>, prompt: &str) -> (bool, bool) {
+    let thinking = parser.is_some_and(|p| p.starts_thinking(prompt));
+    (
+        thinking,
+        !thinking && parser.is_some_and(|p| p.starts_content(prompt)),
+    )
+}
+
 /// Forces a tool call prefix when guides are absent.
 pub(crate) fn force_prefix(
     model: &Model,
     parser: Option<&ResponseParser>,
     prompt: &mut String,
-    thinking: &mut bool,
     choice: &ToolChoice,
-) -> Result<(String, ToolChoice), Refusal> {
-    if *choice == ToolChoice::Auto
-        || !model
-            .generator
-            .as_ref()
-            .is_some_and(|g| !g.supports_guides())
-    {
-        return Ok((String::new(), choice.clone()));
+) -> Result<(bool, bool, String, ToolChoice), Refusal> {
+    let (mut thinking, content) = prompt_state(parser, prompt);
+    if *choice == ToolChoice::Auto || model.generator.as_ref().is_none_or(|g| g.supports_guides()) {
+        return Ok((thinking, content, String::new(), choice.clone()));
     }
     let name = match choice {
         ToolChoice::Function(n) => Some(n.as_str()),
         ToolChoice::Required | ToolChoice::Auto => None,
     };
+    let cannot = || bad("this model cannot force a tool call", "tool_choice");
     let open = parser
-        .and_then(|p| p.call_prefix(name))
-        .ok_or_else(|| bad("this model cannot force a tool call", "tool_choice"))?;
-    let shown = crate::data_prefix(model, parser, name, &open)?;
-    if *thinking {
+        .and_then(|p| p.call_prefix_for(name, thinking, content))
+        .ok_or_else(cannot)?;
+    let shown = match (name, model.chat.as_ref(), parser) {
+        (Some(n), Some(chat), Some(p)) => {
+            let data = chat
+                .data(n)
+                .map_err(|e| bad(e.to_string(), "tool_choice"))?;
+            p.call_prefix_for(Some(&data), thinking, content)
+                .ok_or_else(cannot)?
+        }
+        _ => open.clone(),
+    };
+    if thinking {
         let close = parser
             .and_then(|p| p.markers().think_close.into_iter().next())
-            .ok_or_else(|| bad("this model cannot force a tool call", "tool_choice"))?;
-        prompt.push('\n');
-        prompt.push_str(close);
-        prompt.push_str("\n\n");
-        *thinking = false;
+            .ok_or_else(cannot)?;
+        let framed = parser.is_some_and(ResponseParser::has_framed_content);
+        *prompt += &match framed {
+            true => close.into(),
+            false => format!("\n{close}\n\n"),
+        };
+        thinking = false;
     }
     prompt.push_str(&shown);
-    Ok((open, ToolChoice::Auto))
+    Ok((thinking, content, open, ToolChoice::Auto))
 }
 
 /// Error when a required tool call is absent.
@@ -775,22 +783,17 @@ pub(crate) fn check_call_name(
 ) -> Result<(), Refusal> {
     match choice {
         ToolChoice::Auto => Ok(()),
-        ToolChoice::Required => match allowed.iter().any(|t| t == name) {
-            true => Ok(()),
-            false => Err(refuse(
-                500,
-                format!("model called undeclared tool `{name}`"),
-                None,
-            )),
-        },
-        ToolChoice::Function(want) => match name == want {
-            true => Ok(()),
-            false => Err(refuse(
-                500,
-                format!("model called `{name}` instead of required tool `{want}`"),
-                None,
-            )),
-        },
+        ToolChoice::Required if allowed.iter().any(|t| t == name) => Ok(()),
+        ToolChoice::Required => Err(refuse(
+            500,
+            format!("model called undeclared tool `{name}`"),
+            None,
+        )),
+        ToolChoice::Function(want) if name == want => Ok(()),
+        ToolChoice::Function(want) => {
+            let msg = format!("model called `{name}` instead of required tool `{want}`");
+            Err(refuse(500, msg, None))
+        }
     }
 }
 
@@ -838,38 +841,6 @@ pub(crate) fn chat_completions(slot: &Slot, request: &Request) -> Response {
     match with_model(slot, |m| chat(m, &request.body, ask(m, request)?)) {
         Ok(started) => started.respond(),
         Err(refused) => refused.into(),
-    }
-}
-
-/// Maps one generator step into token index, text, and end.
-pub(crate) fn next_step(
-    step: Step,
-    seen: &mut usize,
-) -> (Option<usize>, String, Option<(Finish, usize, usize)>) {
-    match step {
-        Step::Logprob(_) => (None, String::new(), None),
-        Step::Token { text, .. } => {
-            *seen += 1;
-            (Some(*seen), text, None)
-        }
-        Step::Text { token, text } => {
-            *seen = (*seen).max(token);
-            (Some(token), text, None)
-        }
-        Step::Done {
-            text,
-            finish,
-            tokens,
-            cached,
-        } => {
-            let tok = (!text.is_empty()).then(|| {
-                if *seen < tokens {
-                    *seen += 1;
-                }
-                *seen
-            });
-            (tok, text, Some((finish, tokens, cached)))
-        }
     }
 }
 
@@ -922,20 +893,20 @@ fn format_logprobs(kind: Kind, enabled: bool, entries: &[StepLogprob]) -> Value 
     }
 }
 
-/// Drains `steps` into text, finish, token counts and logprobs.
+/// Drains `steps` into text, finish, usage and logprobs.
 pub(crate) fn collect_steps(
     steps: &mpsc::Receiver<Step>,
     parser: Option<&ResponseParser>,
-    tools: bool,
-    thinking: bool,
+    (tools, thinking, content): (bool, bool, bool),
     forced_prefix: &str,
-) -> Option<(String, Finish, usize, usize, usize, Vec<StepLogprob>)> {
+) -> Option<(String, Finish, Usage, Vec<StepLogprob>)> {
     let mut text = forced_prefix.to_string();
     let mut reasoning = 0usize;
-    let mut stream = parser.map(|p| p.stream(tools, thinking));
+    let mut stream = parser.map(|p| p.stream_with(tools, thinking, content));
     let mut events = Vec::new();
     let mut seen = 0usize;
     let mut logprobs = Vec::new();
+    let mut spec = None;
     if !forced_prefix.is_empty()
         && let Some(s) = &mut stream
     {
@@ -950,10 +921,9 @@ pub(crate) fn collect_steps(
         events.clear();
     }
     while let Ok(step) = steps.recv() {
-        if let Step::Logprob(lp) = step {
-            logprobs.push(lp);
+        let Some(step) = take_meta(step, &mut logprobs, &mut spec) else {
             continue;
-        }
+        };
         let (tok, piece, end) = next_step(step, &mut seen);
         if let Some(s) = &mut stream {
             events.clear();
@@ -968,28 +938,57 @@ pub(crate) fn collect_steps(
             {
                 reasoning = 0;
             }
-            return Some((text, finish, tokens, reasoning, cached, logprobs));
+            return Some((
+                text,
+                finish,
+                (tokens, reasoning.min(tokens), cached, spec),
+                logprobs,
+            ));
         }
     }
     None
 }
 
-/// Feeds one token's text to `stream` and updates reasoning count.
-pub(crate) fn feed_stream(
-    stream: &mut ResponseStream<'_>,
-    token: Option<usize>,
-    text: &str,
-    done: bool,
-    events: &mut Vec<ResponseEvent>,
-    reasoning: &mut usize,
-) {
-    if let Some(id) = token
-        && (!done || !text.is_empty())
-    {
-        stream.push_for(id, text, events);
+/// Maps one generator step into token index, text, and end.
+pub(crate) fn next_step(
+    step: Step,
+    seen: &mut usize,
+) -> (Option<usize>, String, Option<(Finish, usize, usize)>) {
+    match step {
+        Step::Logprob(_) | Step::Spec(_) => (None, String::new(), None),
+        Step::Token { text, .. } => {
+            *seen += 1;
+            (Some(*seen), text, None)
+        }
+        Step::Text { token, text } => {
+            *seen = (*seen).max(token);
+            (Some(token), text, None)
+        }
+        Step::Done {
+            text,
+            finish,
+            tokens,
+            cached,
+        } => {
+            let tok = (!text.is_empty()).then(|| {
+                if *seen < tokens {
+                    *seen += 1;
+                }
+                *seen
+            });
+            (tok, text, Some((finish, tokens, cached)))
+        }
     }
-    if done {
-        stream.finish(events);
+}
+
+/// Inserts `speculative` totals into an API `usage` JSON object.
+pub(crate) fn insert_spec(usage: &mut Value, spec: Option<&tessera_engine::SpecStats>) {
+    if let Some(s) = spec {
+        usage["speculative"] = json!({
+            "steps": s.steps,
+            "drafted": s.drafted,
+            "accepted": s.accepted,
+            "accepted_hist": s.accepted_hist,
+        });
     }
-    *reasoning = stream.reasoning_tokens();
 }

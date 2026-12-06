@@ -1,8 +1,8 @@
-//! Fused CUDA HyperConn up-mix projection kernel rule.
+//! Fused CUDA/ROCm HyperConn up-mix projection kernel rule.
 
 use super::{HC_STREAMS, MAX_DIM, MAX_ROWS, PORT, THREADS, UP_MIX_SMEM, base};
 use crate::kit::{flag_bf16, flag_bytes, form_bf16, plan_target};
-use tessera_device::{Backend, cuda_rule, needs};
+use tessera_device::{Backend, cuda_prefixed, cuda_rule, needs, rocm_rule};
 use tessera_graph::{Act, Op, Order, Stage, View};
 use tessera_lower::form::{BF16_FORM, Load as Stored};
 use tessera_lower::{
@@ -10,8 +10,18 @@ use tessera_lower::{
     Tree, load_key,
 };
 
+tessera_device::device_module!(
+    rocm_text = Rocm("hc_mix.kernel", include_str!("../hc_mix.cu"), &[])
+);
+
+tessera_lower::knob_table! {
+    kernel "rocm_hc_up_mix" as RocmTune;
+    waves_per_eu, knob 1..=16, unset;
+}
+
 const DEC_M1_COL_TILE: usize = 2;
 const DEC_COL_TILE: usize = 8;
+const ROCM_UP_MIX_SMEM: usize = (64 + 128) * 64 * 2;
 
 fn dec_col_tile(mr: usize) -> usize {
     if mr == 1 {
@@ -30,10 +40,10 @@ fn dec_mr(rows: usize, down_bf16: bool) -> Option<usize> {
     }
 }
 
-/// Fused CUDA `mean_hc(hn * sigmoid(down @ w_up))` for 4-stream HyperConn.
+/// Fused `mean_hc(hn * sigmoid(down @ w_up))` for 4-stream HyperConn.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = "cuda_hc_up_mix",
+    name = if self.rocm { "rocm_hc_up_mix" } else { "cuda_hc_up_mix" },
     sizes = [self.rows, self.hidden, self.k],
     work = self.rows * HC_STREAMS * self.hidden * self.k,
     guess = GUESS * 0.25,
@@ -44,7 +54,7 @@ fn dec_mr(rows: usize, down_bf16: bool) -> Option<usize> {
     source = hc_up_mix_source(self),
     launches = hc_up_mix_launches,
     load = hc_up_mix_load,
-    load_key = load_key((self.rows, self.hidden, self.k, self.flags, self.tune)),
+    load_key = load_key((self.rows, self.hidden, self.k, self.flags, self.tune, self.rocm, self.rocm_waves)),
 )]
 struct HcUpMix {
     rows: usize,
@@ -52,15 +62,23 @@ struct HcUpMix {
     k: usize,
     /// Bitmask: bit0=down_bf16, bit1=hn_bf16, bit2=out_bf16.
     flags: u8,
-    tune: base::Tune,
+    tune: Option<base::Tune>,
+    rocm: bool,
+    rocm_waves: Option<usize>,
 }
 
 fn hc_up_mix_needs(k: &HcUpMix) -> Needs {
-    let smem = dec_mr(k.rows, flag_bf16(k.flags, 0))
-        .map_or(UP_MIX_SMEM, |mr| mr * HC_STREAMS * dec_col_tile(mr) * 4);
+    let dec = dec_mr(k.rows, flag_bf16(k.flags, 0));
+    let smem = match (dec, k.rocm) {
+        (Some(mr), _) => mr * HC_STREAMS * dec_col_tile(mr) * 4,
+        (None, true) => ROCM_UP_MIX_SMEM,
+        (None, false) => UP_MIX_SMEM,
+    };
+    let backend = if k.rocm { Backend::Rocm } else { Backend::Cuda };
     Needs {
-        bf16_tile: true,
-        ..needs(Backend::Cuda, smem, THREADS)
+        tile: k.rocm && dec.is_none(),
+        bf16_tile: !k.rocm,
+        ..needs(backend, smem, THREADS)
     }
 }
 
@@ -75,7 +93,13 @@ fn hc_up_mix_source(k: &HcUpMix) -> Source {
         (None, true) => "cuda_hc_up_mix_bf16",
         (None, false) => "cuda_hc_up_mix_f32",
     };
-    PORT.source(k.tune, sym)
+    match k.tune {
+        Some(t) => PORT.source(t, sym),
+        None => Source::rocm(
+            cuda_prefixed(rocm_text(), k.rocm_waves.map(|v| ("HCM_DEC_WAVES", v))),
+            sym,
+        ),
+    }
 }
 
 fn hc_up_mix_accepts(k: &HcUpMix, i: usize, f: &dyn Stored) -> bool {
@@ -157,7 +181,11 @@ fn hc_up_mix_load(k: &HcUpMix, _: usize) -> Option<Load> {
         reads,
         written,
         flight: 512.0,
-        group_bytes: UP_MIX_SMEM as f64,
+        group_bytes: if k.rocm {
+            ROCM_UP_MIX_SMEM
+        } else {
+            UP_MIX_SMEM
+        } as f64,
         trip: Ops {
             bf16_flops: (2 * 64 * 128 * 64 / THREADS) as f64,
             ..Ops::default()
@@ -165,7 +193,7 @@ fn hc_up_mix_load(k: &HcUpMix, _: usize) -> Option<Load> {
     })
 }
 
-fn check_hc_up_mix(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
+fn check_with(tree: &Tree, at: T, rocm: bool) -> Option<Result<Vec<Draft>, String>> {
     let node = tree.node(at);
     let Term::Op(Op::Mean(axis)) = node.term else {
         return None;
@@ -247,16 +275,28 @@ fn check_hc_up_mix(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         ) else {
             continue;
         };
-        if dec_mr(rows, d_bf16).is_none() && !d_bf16 && tree.compute_at(mat_id) != Compute::Bf16 {
+        if !rocm
+            && dec_mr(rows, d_bf16).is_none()
+            && !d_bf16
+            && tree.compute_at(mat_id) != Compute::Bf16
+        {
             continue;
         }
         let flags = u8::from(d_bf16) | (u8::from(h_bf16) << 1) | (u8::from(o_bf16) << 2);
+        let target = plan_target(tree, rows);
+        let (tune, rocm_waves) = if rocm {
+            (None, RocmTune::at(&tree.knobs, target).waves_per_eu())
+        } else {
+            (Some(PORT.tune(&tree.knobs, &target)), None)
+        };
         let kernel = HcUpMix {
             rows,
             hidden,
             k,
             flags,
-            tune: PORT.tune(&tree.knobs, &plan_target(tree, rows)),
+            tune,
+            rocm,
+            rocm_waves,
         };
         return Some(Ok(vec![Draft::new(
             kernel,
@@ -267,4 +307,13 @@ fn check_hc_up_mix(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     None
 }
 
+fn check_hc_up_mix(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
+    check_with(tree, at, false)
+}
+
+fn check_rocm(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
+    check_with(tree, at, true)
+}
+
 cuda_rule!("cuda_hc_up_mix", check = check_hc_up_mix);
+rocm_rule!("rocm_hc_up_mix", check = check_rocm);

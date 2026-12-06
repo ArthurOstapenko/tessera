@@ -30,6 +30,30 @@ fn flags_and_words() {
     let usage =
         "image [--n <k>] [--seed <s>] [--image-size <px>] [--clip <dir>] [-o <path>] [prompt...]";
     assert_eq!(Image::usage("[--clip <dir>]"), usage);
+    assert!(
+        Image::parse(&args(&["--help"]), &clip)
+            .err()
+            .is_some_and(|e| e.is_help())
+    );
+    assert!(
+        Image::parse(&args(&["-h"]), &clip)
+            .err()
+            .is_some_and(|e| e.is_help())
+    );
+    assert!(
+        Image::parse(&args(&["--help"]), &|_| Some(true))
+            .err()
+            .is_some_and(|e| e.is_help())
+    );
+    assert_eq!(
+        Image::parse(&args(&["--", "--help"]), &clip)
+            .ok()
+            .unwrap()
+            .prompt,
+        "--help"
+    );
+    let help = Image::help("[--clip <dir>]");
+    assert!(help.contains(usage) && help.contains("--n <k>"));
 }
 
 #[test]
@@ -64,8 +88,7 @@ fn tokens_end_drop() {
         id: 2,
         text: "b".into()
     }));
-    assert_eq!(run.tokens(), 2);
-    assert!(run.first().is_some());
+    assert!(run.tokens() == 2 && run.first().is_some());
     let done = Step::Done {
         text: "ab".into(),
         finish: Finish::Length,
@@ -73,30 +96,26 @@ fn tokens_end_drop() {
         cached: 1,
     };
     assert!(running.step(&done));
-    assert_eq!(run.end().map(|(_, e)| e), Some(End::Length));
-    assert_eq!(run.cached(), 1);
+    assert_eq!(
+        (run.end().map(|(_, e)| e), run.cached()),
+        (Some(End::Length), 1)
+    );
     drop(running);
     assert_eq!(run.end().map(|(_, e)| e), Some(End::Length));
-}
 
-#[test]
-fn drop_gives_early() {
-    let run = Arc::new(Run::new("chatcmpl-2", "/v1/chat/completions", "m", 3));
-    let running = Running(run.clone());
-    running.step(&Step::Token {
+    let early = Arc::new(Run::new("chatcmpl-2", "/v1/chat/completions", "m", 3));
+    let r = Running(early.clone());
+    r.step(&Step::Token {
         id: 1,
         text: "a".into(),
     });
-    drop(running);
-    assert_eq!(run.end().map(|(_, e)| e), Some(End::Early));
-}
+    drop(r);
+    assert_eq!(early.end().map(|(_, e)| e), Some(End::Early));
 
-#[test]
-fn step_after_stop() {
-    let run = Arc::new(Run::new("chatcmpl-3", "/v1/chat/completions", "m", 3));
-    let running = Running(run.clone());
-    run.stop();
-    assert!(!running.step(&Step::Text {
+    let stopped = Arc::new(Run::new("chatcmpl-3", "/v1/chat/completions", "m", 3));
+    let r = Running(stopped.clone());
+    stopped.stop();
+    assert!(!r.step(&Step::Text {
         token: 0,
         text: "a".into()
     }));

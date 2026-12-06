@@ -8,8 +8,8 @@ use tessera_kernels as _;
 
 use common::dev;
 use tessera_graph::DimName::{self, Context, Rows, Seqs};
-use tessera_graph::{Dim, Graph};
-use tessera_lower::{Device, Shape, lower, select};
+use tessera_graph::{Dim, Graph, Op};
+use tessera_lower::{Device, Error, Shape, Term, Unsupported, lower, select};
 use tessera_testkit::graphs;
 
 const CUDA: [&str; 3] = ["cuda", "sm_120", "sm_121"];
@@ -33,7 +33,7 @@ impl Probe<'_> {
         sp: &str,
     ) -> Option<(u64, Shape, usize, String)> {
         let (r, k) = self.2.split_once('/').unwrap_or((self.2, self.2));
-        let p = lower(self.0, 0, sz, &tuned(self.1[0], chip, r, sp)).ok()?;
+        let p = lower(self.0, 0, sz, &tuned(self.1[0], chip, r, sp)).unwrap();
         p.steps.iter().find(|s| s.kernel.name() == k).map(|s| {
             (
                 s.kernel.identity().1,
@@ -108,9 +108,13 @@ fn flash_attend_scope() {
     let (_, shape, thr, entry) = pp.step(&[(Rows, 8)], "sm_120", pw).expect("packed 512");
     assert_eq!((shape, thr), (Shape::grid((16, 1), 512), 512));
     assert!(entry.ends_with("_t512"), "unexpected packed entry {entry}");
-    assert!(pp.sig(&[(Rows, 8)], "sm_120", "").is_none());
-    assert!(pp.sig(&[(Rows, 4)], "sm_120", pw).is_none());
-    assert!(pp.sig(&[(Rows, 8)], "sm_121", pw).is_none());
+    for (rows, chip, sp) in [(8, "sm_120", ""), (4, "sm_120", pw), (8, "sm_121", pw)] {
+        let e = lower(&pg, 0, &[(Rows, rows)], &tuned("cuda", chip, "attend", sp)).err();
+        let Some(Error::Unsupported(Unsupported::Uncovered(u))) = &e else {
+            panic!("{e:?}")
+        };
+        assert!(matches!(u.term, Term::Op(Op::Attend(_))), "{e:?}");
+    }
 }
 
 #[test]

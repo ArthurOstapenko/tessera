@@ -1,13 +1,15 @@
 //! Native CUDA and ROCm ragged prefill attention.
 
 use crate::decode::{
-    RaggedMeta, decode_row_cap, decode_target, parse_ragged, parse_ragged_io, rocm_bk, sunk_args,
+    RaggedMeta, decode_row_cap, decode_target, parse_ragged, parse_ragged_io, parse_ragged_with,
+    rocm_bk, sunk_args,
 };
 use tessera_device::{Backend, ROCM_LACKS, cuda_rule, needs, rocm_rule};
-use tessera_graph::Order;
+use tessera_graph::{Mask, Op, Order};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
-    Arg, Compute, Draft, GUESS, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Tree, load_key,
+    Arg, Compute, Draft, GUESS, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Term, Tree,
+    load_key,
 };
 
 const CUDA_KERNEL: &str = include_str!("sunk_cuda.cu");
@@ -15,12 +17,13 @@ const ROCM_KERNEL: &str = include_str!("sunk_rocm.cu");
 const WARPS: usize = 4;
 const BQ: usize = WARPS * 16;
 const THREADS: usize = WARPS * 32;
+const LISTED_MIN_ROWS: usize = 16;
 
 fn cuda_bk(width: usize, fp8_mma: bool) -> usize {
     if width < 256 || fp8_mma { 64 } else { 16 }
 }
 
-tessera_lower::knob_table! {
+tessera_knobs::knob_table! {
     kernel "flash_sunk_cuda" as FlashTune;
     // Spread slots of a shared query block over extra blocks.
     spread = 1, knob 0..=1;
@@ -153,7 +156,7 @@ impl SunkSpec {
             };
             return body + meta + 144;
         }
-        let bk = rocm_bk(self.m.width);
+        let bk = rocm_bk(self.m.width, self.m.rdna4);
         let q = BQ * self.m.width * 2;
         let kv_stage = (bk * self.m.width + self.m.width * bk) * 2;
         let rel_stage = if self.m.rel_win > 0 {
@@ -214,6 +217,8 @@ fn pf_emits(k: &FlashSunk, form: &dyn Stored) -> bool {
         self.0.m.x_bf16,
         (
             self.0.m.y_bf16,
+            self.0.m.picks,
+            self.0.m.rdna4,
             self.0.extra(),
             self.0.fp8_min_blocks,
         ),
@@ -249,7 +254,7 @@ fn pf_load(k: &FlashSunk, len: usize) -> Option<Load> {
     let bk = if k.0.cuda {
         cuda_bk(m.width, k.0.fp8_mma)
     } else {
-        rocm_bk(m.width)
+        rocm_bk(m.width, m.rdna4)
     };
     let q_elem = if m.x_bf16 { 2 } else { 4 };
     let y_elem = if m.y_bf16 { 2 } else { 4 };
@@ -294,6 +299,56 @@ fn pf_launches(k: &FlashSunk, step: &Step) -> Vec<Launch> {
     vec![Launch { args, shape }]
 }
 
+/// Whether `reads[6]` is a matching ragged QSA op.
+pub fn qsa_unique_ids(tree: &Tree, reads: &[T; 8]) -> bool {
+    let qsa_node = tree.node(reads[6]);
+    let Term::Op(Op::Qsa(qsa_op)) = qsa_node.term else {
+        return false;
+    };
+    qsa_op.ragged
+        && qsa_node.args.len() >= 5
+        && qsa_node.args[3] == reads[3]
+        && qsa_node.args[4] == reads[4]
+}
+
+/// Whether QSA picks cover all causal keys densely.
+pub fn qsa_dense_ok(tree: &Tree, at: T, m: &RaggedMeta, reads: &[T; 8]) -> bool {
+    if m.picks == 0 || m.rel_win > 0 || !qsa_unique_ids(tree, reads) {
+        return false;
+    }
+    let Term::Op(Op::Attend(a)) = &tree.node(at).term else {
+        return false;
+    };
+    if !matches!(a.mask, Mask::Causal | Mask::Back(_)) {
+        return false;
+    }
+    let qsa_node = tree.node(reads[6]);
+    let Term::Op(Op::Qsa(qsa_op)) = qsa_node.term else {
+        return false;
+    };
+    let &[qsa_seqs, qsa_most, _] = &tree.node(qsa_node.args[1]).shape[..] else {
+        return false;
+    };
+    let &[seqs, _, _, _] = &tree.node(reads[1]).shape[..] else {
+        return false;
+    };
+    if qsa_seqs < seqs {
+        return false;
+    }
+    let compress = qsa_op.compress as usize;
+    let budget = qsa_op.budget as usize;
+    let att_keys = m.keys.most();
+    if compress == 0 || att_keys == 0 {
+        return false;
+    }
+    let block_topk = budget / compress;
+    block_topk > 0
+        && att_keys <= qsa_most
+        && att_keys <= m.picks
+        && att_keys / compress <= block_topk
+        && qsa_most / compress <= block_topk
+}
+
 fn check_sunk_for(
     tree: &Tree,
     at: T,
@@ -301,10 +356,13 @@ fn check_sunk_for(
     fp8_mma: bool,
     allow_bf16: bool,
 ) -> Option<Result<Vec<Draft>, String>> {
-    let (m, reads) = match parse_ragged_io(tree, at, allow_bf16)? {
+    let (m, reads) = match parse_ragged_with(tree, at, allow_bf16, !cuda)? {
         Ok(ok) => ok,
         Err(e) => return Some(Err(e)),
     };
+    if m.picks > 0 && !qsa_dense_ok(tree, at, &m, &reads) {
+        return None;
+    }
     let bf16_compute = tree.compute_at(at) == Compute::Bf16;
     if cuda && m.width == 256 && !bf16_compute {
         return Some(Err("cuda D=256 requires bf16 compute".into()));
@@ -313,7 +371,17 @@ fn check_sunk_for(
         return None;
     }
     let rows_n = m.rows.most();
-    let min_rows = decode_row_cap(tree, &m, cuda, bf16_compute);
+    let min_rows = if m.picks > 0 {
+        match tree
+            .knobs
+            .lookup_at("listed_gqa_rocm", "min_rows", &decode_target(tree, rows_n))
+        {
+            Some(v) => v,
+            None => LISTED_MIN_ROWS,
+        }
+    } else {
+        decode_row_cap(tree, &m, cuda, bf16_compute)
+    };
     if rows_n < min_rows {
         return Some(Err(format!("rows {rows_n} below {min_rows}")));
     }

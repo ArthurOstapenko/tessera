@@ -9,9 +9,6 @@ use tessera_script::Guest;
 use tessera_tasks::task::{Collect, Sink, Task};
 
 fn parse(rest: &[String]) -> Result<Args, Stop> {
-    if rest.iter().any(|a| a == "-h" || a == "--help") {
-        return Err(Stop::Usage);
-    }
     let tune = Tune::parse(rest, &|flag| {
         Some(flag != "--also" && !tessera_serve::start::Options::default().switch(flag))
     })
@@ -19,61 +16,51 @@ fn parse(rest: &[String]) -> Result<Args, Stop> {
     tune.into_args()
 }
 
+#[derive(Default)]
 struct Mock {
     shape: RefCell<Vec<Value>>,
     favor: RefCell<Option<String>>,
     applies: RefCell<usize>,
-    flaky_parity: bool,
+    flaky: bool,
+    fp: bool,
     parity_calls: RefCell<usize>,
 }
 
 impl Mock {
-    fn new() -> Self {
-        Self {
-            shape: RefCell::new(Vec::new()),
-            favor: RefCell::new(None),
-            applies: RefCell::new(0),
-            flaky_parity: false,
-            parity_calls: RefCell::new(0),
-        }
-    }
-
-    fn flaky() -> Self {
-        Self {
-            flaky_parity: true,
-            ..Self::new()
-        }
-    }
-
-    fn get(&self, prefix: &str, default: u64) -> u64 {
-        self.shape
-            .borrow()
-            .iter()
-            .rev()
-            .find_map(|p| {
+    fn val(&self, ask: &Value, prefix: &str, default: u64) -> u64 {
+        let pick = |slice: &[Value]| {
+            slice.iter().rev().find_map(|p| {
                 p[0].as_str()
                     .is_some_and(|s| s.starts_with(prefix))
                     .then(|| p[1].as_u64())
                     .flatten()
             })
+        };
+        ask["recipe"]["shape"]
+            .as_array()
+            .and_then(|a| pick(a))
+            .or_else(|| pick(&self.shape.borrow()))
             .unwrap_or(default)
-    }
-
-    fn val(&self) -> u64 {
-        self.get("k:w", 2)
     }
 }
 
 impl Backend for Mock {
     fn schema(&self) -> Result<Value, String> {
-        Ok(json!({
-            "model": "toy", "device": "mock-gpu", "slots": 4, "prefill_rows": 256,
-            "knobs": [
+        let knobs = if self.fp {
+            json!([
+                { "kernel": "cuda_picked_bf16", "name": "max_rows", "least": 0, "most": 16, "default": 8 },
+                { "kernel": "cuda_picked_bf16", "name": "min_blocks", "least": 1, "most": 4, "default": 2 },
+            ])
+        } else {
+            json!([
                 { "kernel": "k", "name": "w", "least": 1, "most": 6, "default": 2 },
                 { "kernel": "k2", "name": "b", "least": 1, "most": 2, "default": 1 },
                 { "kernel": "metal", "name": "x", "least": 1, "most": 2, "default": 1 },
-            ],
-        }))
+            ])
+        };
+        Ok(
+            json!({ "model": "toy", "device": "mock-gpu", "slots": 4, "prefill_rows": 256, "knobs": knobs }),
+        )
     }
 
     fn recipe(&self) -> Result<Value, String> {
@@ -84,18 +71,27 @@ impl Backend for Mock {
     }
 
     fn explain(&self, ask: &Value) -> Result<Value, String> {
-        let find = |prefix: &str, def: u64| {
-            ask["recipe"]["shape"]
-                .as_array()
-                .and_then(|a| {
-                    a.iter()
-                        .rev()
-                        .find(|p| p[0].as_str().is_some_and(|s| s.starts_with(prefix)))
-                })
-                .and_then(|p| p[1].as_u64())
-                .unwrap_or_else(|| self.get(prefix, def))
-        };
-        let (v, b) = (find("k:w", 2), find("k2:b", 1));
+        if self.fp {
+            let max_rows = self.val(ask, "cuda_picked_bf16:max_rows", 8);
+            let min_blocks = self.val(ask, "cuda_picked_bf16:min_blocks", 2);
+            let fp = format!(
+                "{}-mb{min_blocks}",
+                if max_rows >= 1 { "picked" } else { "fallback" }
+            );
+            return Ok(json!({
+                "decode": [{
+                    "fallbacks": false, "findings": [],
+                    "kernels": [{ "rule": "cuda_picked_bf16", "kernel": "cuda_picked_bf16", "count": 1 }],
+                    "values": [
+                        { "kind": "plain", "kernel": "cuda_picked_bf16", "name": "max_rows", "rule": "cuda_picked_bf16", "value": max_rows, "from": "default", "chosen": true },
+                        { "kind": "plain", "kernel": "cuda_picked_bf16", "name": "min_blocks", "rule": "cuda_picked_bf16", "value": min_blocks, "from": "default", "chosen": true },
+                    ],
+                    "fingerprint": fp, "target": { "rows": 1, "chip": "sm_120" },
+                }],
+                "prefill": { "fallbacks": false, "findings": [], "kernels": [], "values": [], "fingerprint": "prefill-fixed", "target": { "rows": 128, "chip": "sm_120" } },
+            }));
+        }
+        let (v, b) = (self.val(ask, "k:w", 2), self.val(ask, "k2:b", 1));
         let mut vals = vec![
             json!({ "kernel": "k", "name": "w", "rule": "r", "value": v, "from": "default", "chosen": true }),
             json!({ "kernel": "metal", "name": "x", "rule": "m", "value": 1, "from": "default", "chosen": false }),
@@ -123,7 +119,24 @@ impl Backend for Mock {
     fn measure(&self, ask: &Value) -> Result<Value, String> {
         let tokens = ask["tokens"].as_u64().unwrap_or(32);
         let pt = ask["prompt_tokens"].as_u64().unwrap_or(128);
-        let (mut tps, local, mut ids, first) = match self.val() {
+        if self.fp {
+            let max_rows = self.val(&Value::Null, "cuda_picked_bf16:max_rows", 8);
+            let min_blocks = self.val(&Value::Null, "cuda_picked_bf16:min_blocks", 2);
+            let tps = if max_rows == 0 {
+                80.0
+            } else if min_blocks == 4 {
+                140.0
+            } else {
+                100.0
+            };
+            let dec = (tokens.saturating_sub(1)) as f64 / tps;
+            return Ok(json!({
+                "launches": 4, "prompt_tokens": pt, "tokens": tokens, "seconds": 0.05 + dec,
+                "spent": { "cuda_picked_bf16 1x64 [l0]": { "seconds": dec, "count": 4, "attrs": { "regs": 64, "local": 0, "shared": 0, "ctas": 4 } } },
+                "ranks": [], "streams": [{ "prompt_tokens": pt, "tokens": tokens, "cached": 0, "first": 0.05, "last": 0.05 + dec, "seconds": 0.05 + dec, "token_ids": [1, 2] }],
+            }));
+        }
+        let (mut tps, local, mut ids, first) = match self.val(&Value::Null, "k:w", 2) {
             1 => (90.0, 0, [1, 2], 0.05),
             3 => (125.0, 0, [1, 2], 0.05),
             4 => (140.0, 64, [1, 2], 0.05),
@@ -131,7 +144,7 @@ impl Backend for Mock {
             6 => (160.0, 0, [1, 2], if pt >= 256 { 0.20 } else { 0.05 }),
             _ => (100.0, 0, [1, 2], 0.05),
         };
-        if self.flaky_parity
+        if self.flaky
             && ask["text"]
                 .as_str()
                 .is_some_and(|t| t.starts_with("parity check:"))
@@ -140,7 +153,7 @@ impl Backend for Mock {
             ids = [1, 2 + *n as u64];
             *n += 1;
         }
-        if self.get("k2:b", 1) == 2 {
+        if self.val(&Value::Null, "k2:b", 1) == 2 {
             tps += 10.0;
         }
         if self.favor.borrow().as_deref() == Some("fast_r") {
@@ -161,38 +174,45 @@ impl Backend for Mock {
     }
 }
 
+fn guarded() -> Args {
+    let g = Guard {
+        prompt_tokens: 256,
+        tokens: 4,
+        streams: 1,
+        target: "prefill".into(),
+    };
+    Args {
+        guards: vec![g],
+        ..Args::default()
+    }
+}
+
+fn run_tune(mock: Rc<Mock>, args: Args) -> (Value, Collect) {
+    let buf = Rc::new(RefCell::new(Collect::default()));
+    let sink: Rc<RefCell<Box<dyn Sink>>> = Rc::new(RefCell::new(Box::new(SharedSink(buf.clone()))));
+    let out = drive(
+        Guest::shared().unwrap(),
+        "tune.js",
+        BUILTIN,
+        &script_config(&args),
+        mock,
+        None,
+        sink,
+    )
+    .unwrap();
+    (out, buf.take())
+}
+
 #[test]
 fn parse_and_toml() {
-    let raw: Vec<String> = [
-        "--profile-only",
-        "--target",
-        "prefill",
-        "--scope-rows",
-        "--guard",
-        "128x32x8,256x4x1:prefill",
-        "--probe-rules",
-        "--knobs",
-        "k:w,m",
-        "--no-abba",
-        "--arg",
-        "n=4",
-    ]
-    .into_iter()
-    .map(String::from)
-    .collect();
-    let parsed = parse(&raw).unwrap();
-    assert!(
-        parsed.profile_only
-            && parsed.scope_rows
-            && parsed.probe_rules
-            && parsed.target == "prefill"
-    );
-    assert_eq!(parsed.guards.len(), 2);
-    assert!(parsed.guards[0].streams == 8 && parsed.guards[1].target == "prefill");
+    let raw: Vec<String> = "--profile-only --target prefill --scope-rows --guard 128x32x8,256x4x1:prefill --probe-rules --knobs k:w,m --no-abba --arg n=4"
+        .split_whitespace().map(String::from).collect();
+    let p = parse(&raw).unwrap();
+    assert!(p.profile_only && p.scope_rows && p.probe_rules && p.target == "prefill");
+    assert!(p.guards.len() == 2 && p.guards[0].streams == 8 && p.guards[1].target == "prefill");
     assert!(parse(&["--target".into(), "bogus".into()]).is_err());
     assert!(parse(&["--guard".into(), "bad".into()]).is_err());
-    let shape = vec![json!(["k:w", 3]), json!(["q:b,rows=1..1", 2])];
-    let toml = format_toml(&shape).unwrap();
+    let toml = format_toml(&[json!(["k:w", 3]), json!(["q:b,rows=1..1", 2])]).unwrap();
     assert_eq!(
         toml,
         "[lower]\nknobs = [\n  \"k:w=3\",\n  \"q:b=2,rows=1..1\",\n]\n"
@@ -204,142 +224,125 @@ fn parse_and_toml() {
 
 #[test]
 fn driver_tunes_knobs() {
-    let guest = Guest::shared().unwrap();
-    let mock = Rc::new(Mock::new());
-    let sink: Rc<RefCell<Box<dyn Sink>>> = Rc::new(RefCell::new(Box::new(Collect::default())));
-    let guard = super::Guard {
-        prompt_tokens: 256,
-        tokens: 4,
-        streams: 1,
-        target: "prefill".into(),
-    };
-    let prof_cfg = script_config(&Args {
-        profile_only: true,
-        probe_rules: true,
-        guards: vec![guard.clone()],
-        json: true,
-        ..Args::default()
-    });
-    let prof = drive(
-        guest,
-        "tune.js",
-        BUILTIN,
-        &prof_cfg,
+    let mock = Rc::new(Mock::default());
+    let (prof, _) = run_tune(
         mock.clone(),
-        None,
-        sink.clone(),
-    )
-    .unwrap();
+        Args {
+            profile_only: true,
+            probe_rules: true,
+            json: true,
+            ..guarded()
+        },
+    );
     assert_eq!(prof["mode"], "profile");
-    assert_eq!(prof["top_kernels"][0]["name"], "k");
-    assert_eq!(prof["top_kernels"][0]["sites"], 2);
-    assert_eq!(prof["knobs"].as_array().unwrap().len(), 1);
-    assert_eq!(prof["rule_probes"][0]["rule"], "fast_r");
-    assert!(prof["rule_probes"][0]["gain_pct"].as_f64().unwrap() > 30.0);
+    assert!(prof["top_kernels"][0]["name"] == "k" && prof["top_kernels"][0]["sites"] == 2);
+    assert!(prof["knobs"].as_array().unwrap().len() == 1);
+    let probe = &prof["rule_probes"][0];
+    assert!(probe["rule"] == "fast_r" && probe["gain_pct"].as_f64().unwrap() > 30.0);
     assert!(mock.favor.borrow().is_none());
-    let tune_cfg = script_config(&Args {
-        scope_rows: true,
-        guards: vec![guard],
-        json: true,
-        ..Args::default()
-    });
-    let tuned = drive(
-        guest,
-        "tune.js",
-        BUILTIN,
-        &tune_cfg,
-        mock.clone(),
-        None,
-        sink,
-    )
-    .unwrap();
+    let (tuned, _) = run_tune(
+        mock,
+        Args {
+            scope_rows: true,
+            json: true,
+            ..guarded()
+        },
+    );
     assert_eq!(
         tuned["shape"],
         json!([["k:w,rows=1..1", 3], ["k2:b,rows=1..1", 2]])
     );
     let trials = tuned["trials"].as_array().unwrap();
-    assert!(trials.iter().any(|t| t["status"] == "spill"));
-    assert!(trials.iter().any(|t| t["status"] == "parity"));
-    assert!(trials.iter().any(|t| t["status"] == "regression"));
-}
-
-fn prefill_guard() -> Guard {
-    Guard {
-        prompt_tokens: 256,
-        tokens: 4,
-        streams: 1,
-        target: "prefill".into(),
+    for s in ["spill", "parity", "regression"] {
+        assert!(trials.iter().any(|t| t["status"] == s), "missing {s}");
     }
-}
-
-fn run_tune(mock: Rc<Mock>, args: Args) -> (Value, Collect) {
-    let guest = Guest::shared().unwrap();
-    let buf = Rc::new(RefCell::new(Collect::default()));
-    let sink: Rc<RefCell<Box<dyn Sink>>> = Rc::new(RefCell::new(Box::new(SharedSink(buf.clone()))));
-    let cfg = script_config(&args);
-    let out = drive(guest, "tune.js", BUILTIN, &cfg, mock, None, sink).unwrap();
-    (out, buf.take())
 }
 
 #[test]
 fn parity_reject_logs() {
-    let mock = Rc::new(Mock::new());
-    let (tuned, collected) = run_tune(
-        mock,
-        Args {
-            guards: vec![prefill_guard()],
-            ..Args::default()
-        },
-    );
-    let parity = tuned["trials"]
-        .as_array()
-        .unwrap()
+    let (tuned, out) = run_tune(Rc::new(Mock::default()), guarded());
+    let trials = tuned["trials"].as_array().unwrap();
+    let p = trials
         .iter()
         .find(|t| t["status"] == "parity")
-        .expect("parity trial");
-    assert_eq!(parity["knob"], "k:w");
-    assert_eq!(parity["value"], 5);
-    assert!((parity["score"].as_f64().unwrap() - 150.0).abs() < 1e-6);
-    assert!((parity["decode_tps"].as_f64().unwrap() - 150.0).abs() < 1e-6);
-    assert!((parity["prefill_tps"].as_f64().unwrap() - 2560.0).abs() < 1e-6);
-    assert!((parity["ref_tps"].as_f64().unwrap() - 125.0).abs() < 1e-6);
-    assert!((parity["gain_pct"].as_f64().unwrap() - 20.0).abs() < 1e-6);
-    assert!(collected.records.contains(parity));
-    assert!(
-        collected.notes.iter().any(|n| n
-            == "rejected k:w=5: greedy token_ids mismatch (125.0 -> 150.0 tok/s decode, +20.00%)")
-    );
-    assert!(
-        !collected
-            .notes
-            .iter()
-            .any(|n| n.contains("non-deterministic"))
-    );
+        .expect("parity");
+    assert!(p["knob"] == "k:w" && p["value"] == 5);
+    let exp = [
+        ("score", 150.0),
+        ("decode_tps", 150.0),
+        ("prefill_tps", 2560.0),
+        ("ref_tps", 125.0),
+        ("gain_pct", 20.0),
+    ];
+    for (k, v) in exp {
+        assert!((p[k].as_f64().unwrap() - v).abs() < 1e-6, "{k}");
+    }
+    assert!(out.records.contains(p));
+    let want = "rejected k:w=5: greedy token_ids mismatch (125.0 -> 150.0 tok/s decode, +20.00%)";
+    assert!(out.notes.iter().any(|n| n == want));
+    assert!(!out.notes.iter().any(|n| n.contains("non-deterministic")));
 }
 
 #[test]
 fn flaky_parity_skips() {
-    let mock = Rc::new(Mock::flaky());
-    let (tuned, collected) = run_tune(
-        mock.clone(),
-        Args {
-            guards: vec![prefill_guard()],
-            ..Args::default()
-        },
-    );
+    let mock = Rc::new(Mock {
+        flaky: true,
+        ..Mock::default()
+    });
+    let (tuned, out) = run_tune(mock.clone(), guarded());
     assert_eq!(*mock.parity_calls.borrow(), 2);
-    assert!(
-        collected
-            .notes
-            .iter()
-            .any(|n| n == "baseline greedy token_ids are non-deterministic; skipping parity guard")
-    );
+    let msg = "baseline greedy token_ids are non-deterministic; skipping parity guard";
+    assert!(out.notes.iter().any(|n| n == msg));
     assert_eq!(tuned["shape"], json!([["k:w", 5]]));
     let trials = tuned["trials"].as_array().unwrap();
     assert!(!trials.iter().any(|t| t["status"] == "parity"));
-    assert!(
+    let ok = |t: &Value| t["knob"] == "k:w" && t["value"] == 5 && t["status"] == "accepted";
+    assert!(trials.iter().any(ok));
+}
+
+#[test]
+fn help_flags_succeed() {
+    let tune = crate::task::find("", "tune").expect("tune");
+    for flag in ["--help", "-h"] {
+        let mut out = Collect::default();
+        (tune.call)(None, &[flag.into()], &mut out).unwrap();
+        assert!(out.text.contains("usage: tune") && out.text.contains("--scope-rows"));
+        assert_eq!(crate::finish(crate::run(&["tune".into(), flag.into()])), 0);
+    }
+    let serve = crate::task::find("", "serve").expect("serve");
+    let mut out = Collect::default();
+    (serve.call)(None, &["--help".into()], &mut out).unwrap();
+    assert!(out.text.contains("usage: serve"));
+}
+
+#[test]
+fn fingerprint_skips_noops() {
+    let mock = Rc::new(Mock {
+        fp: true,
+        ..Mock::default()
+    });
+    let args = Args {
+        scope_rows: true,
+        abba: false,
+        json: true,
+        ..Args::default()
+    };
+    let (tuned, _) = run_tune(mock.clone(), args);
+    let trials = tuned["trials"].as_array().unwrap();
+    let key = "cuda_picked_bf16:max_rows,rows=1..1";
+    let pick = |noop: bool| -> Vec<u64> {
+        let keep = |t: &&Value| t["knob"] == key && (t["status"] == "noop") == noop;
         trials
             .iter()
-            .any(|t| t["knob"] == "k:w" && t["value"] == 5 && t["status"] == "accepted")
-    );
+            .filter(keep)
+            .filter_map(|t| t["value"].as_u64())
+            .collect()
+    };
+    let noops = pick(true);
+    assert!(noops.contains(&1) && noops.contains(&16), "{trials:?}");
+    assert_eq!(pick(false), vec![0], "{trials:?}");
+    let want = json!([["cuda_picked_bf16:min_blocks,rows=1..1", 4]]);
+    assert_eq!(tuned["shape"], want);
+    let apps = *mock.applies.borrow();
+    assert!(apps <= 8, "applies={apps}");
 }

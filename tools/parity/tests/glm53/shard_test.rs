@@ -75,7 +75,7 @@ fn grid_over_ranks() {
             "gate_sv" | "up_sv" | "down_su" => Placement::Group {
                 axis: 1,
                 tp: 2,
-                outer: Outer::Replicated,
+                outer: Outer::Split,
                 groups: 0,
             },
             _ => Placement::Replicated,

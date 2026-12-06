@@ -115,7 +115,8 @@ pub fn choose(name: &str) -> Result<(&'static Pick, Recipe), Stop> {
             gb(available)
         )),
         Miss::Version => Stop::Failed(format!(
-            "{} has no pick that tesserax {} runs",
+            "{}'s best pick for this machine needs a newer tesserax than {}: \
+             upgrade tesserax",
             family.family,
             env!("CARGO_PKG_VERSION")
         )),

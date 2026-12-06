@@ -1,0 +1,17 @@
+[
+  {
+    "name": "split_q_peels_views",
+    "graph": {"split_mla": {"seqs": 2, "context": 4096, "max_rows": 4, "heads": 32, "nope": 512, "rope": 64, "mask": {"Back": 511}, "scale": 0.125}},
+    "sizes": {"Seqs": 2, "Context": 4096, "Rows": 4},
+    "platform": {"mock": {"backend": "cuda", "arch": "sm_120", "name": "cuda", "units": 188, "bandwidth": 1792000000000.0, "group_threads": null, "group_bytes": null, "bf16_tile": [16, 8, 16]}},
+    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "bf16", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 0.3, "weights": 1.0},
+    "spread": [],
+    "want": {"all": [{"kernel": "fast_mla_attend"}, {"decline": "join"}]},
+    "tol": {"abs": 0.005, "peak": 0.0}
+  }
+]

@@ -16,13 +16,14 @@ fn finds_and_picks() {
     assert_eq!(family.pick(Some("0.0.9"), bytes).err(), Some(Miss::Version));
 }
 
-/// A pick with an unknown recipe field is skipped.
+/// An unreadable pick is skipped, but not its version gate.
 #[test]
 fn unreadable_pick_skips() {
     let text = r#"{"families":[{"family":"a","aliases":[],"license":"x","gated":false,"picks":[
-        {"recipe":{"name":"a","new_field":1},"needs":{"bytes":1,"arch":"q","tesserax":">=0.4.8"},"tested":[]},
+        {"recipe":{"name":"a","new_field":1},"needs":{"bytes":1,"arch":"q","tesserax":">=0.5.13"},"tested":[]},
         {"recipe":{"name":"a","weights":{"hf":"o/n@0"}},"needs":{"bytes":2,"arch":"q","tesserax":">=0.4.8"},"tested":[]}]}]}"#;
     let catalog = Catalog::parse(text).unwrap();
     let (pick, recipe) = catalog.families[0].pick(None, 9).unwrap();
     assert_eq!((pick.needs.bytes, recipe.name.as_str()), (2, "a"));
+    assert!(catalog.families[0].pick(Some("0.5.12"), 9).is_err());
 }

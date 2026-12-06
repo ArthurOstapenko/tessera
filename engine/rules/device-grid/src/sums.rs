@@ -33,7 +33,7 @@ const TIMEOUT: Duration = Duration::from_secs(120);
 /// The most bytes in one relayed put.
 pub const RELAY: usize = ROOM as usize * 4;
 
-tessera_lower::knob_table! {
+tessera_knobs::knob_table! {
     kernel "grid_sum";
     threads = THREADS as usize, knob 32..=1024;
     share = SHARE as usize, knob 1..=256;

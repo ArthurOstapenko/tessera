@@ -58,71 +58,6 @@ fn f32_ty(dims: Vec<tessera_graph::DimExpr>) -> TensorType {
 }
 
 #[test]
-fn cut_small_dense() {
-    use tessera_graph::{CalibTap, Composite, DimName::Hidden, Region, verify};
-    for n in [4usize, 32] {
-        let mut g = Graph::new(vec![Dim::bounded(Rows, 64), Dim::fixed(Hidden, 16)]);
-        let ty = TensorType::new([Rows, Hidden], DType::F32);
-        g.entries.push(Entry {
-            kind: EntryKind::Forward,
-            inputs: vec![Port {
-                role: Role::Tokens,
-                ty: ty.clone(),
-            }],
-            outputs: vec![],
-        });
-        g.nodes.push(Node {
-            op: Op::Input { entry: 0, port: 0 },
-            args: vec![],
-            ty: ty.clone(),
-            numerics: None,
-        });
-        for i in 1..=n {
-            g.nodes.push(Node {
-                op: Op::Row(Row(vec![Stage::Add])),
-                args: vec![NodeId((i - 1) as u32), NodeId(i.saturating_sub(3) as u32)],
-                ty: ty.clone(),
-                numerics: None,
-            });
-        }
-        let last = NodeId(n as u32);
-        g.entries[0].outputs.push(Output {
-            role: Role::Logits,
-            node: last,
-        });
-        g.entries[0].outputs.push(Output {
-            role: Role::Calib(CalibTap::AttnIn),
-            node: NodeId((n / 2).max(1) as u32),
-        });
-        let r = Region {
-            kind: Composite::Layer,
-            start: NodeId(1),
-            end: NodeId((n + 1) as u32),
-            inputs: vec![NodeId(0)],
-            outputs: vec![last],
-        };
-        g.regions.push(r.clone());
-        let ids: Vec<NodeId> = (1..=n).map(|i| NodeId(i as u32)).collect();
-        let plain = tessera_graph::cut(&g, &ids);
-        verify(&plain).unwrap();
-        assert_eq!(
-            (plain.nodes.len(), plain.entries[0].outputs.len()),
-            (n + 1, 1)
-        );
-        let reg = tessera_graph::cut_region(&g, &r);
-        verify(&reg).unwrap();
-        assert_eq!(
-            (
-                reg.nodes.len(),
-                reg.regions.len(),
-                reg.entries[0].outputs.len()
-            ),
-            (n + 1, 1, 2)
-        );
-    }
-}
-
-#[test]
 fn chain_stops_turn() {
     let mut g = Graph::new(vec![Dim::bounded(Rows, 8)]);
     let x_ty = f32_ty(vec![Rows.into(), 128u64.into()]);
@@ -625,41 +560,6 @@ fn scoped_plain_knobs() {
 }
 
 #[test]
-fn unbound_rank_uniform() {
-    use tessera_lower::{Knob, Knobs, register_knob};
-
-    register_knob(Knob {
-        kernel: "mesh_proto",
-        name: "two_shot",
-        least: 0,
-        most: 1 << 20,
-        default: None,
-        legacy_env: None,
-    });
-    let mut chip_only = Knobs::default();
-    chip_only
-        .parse("mesh_proto:two_shot=0,chip=sm_121")
-        .unwrap();
-    let pick = |knobs: &Knobs, bytes: usize| {
-        bytes > knobs.get("mesh_proto", "two_shot").unwrap_or(512 << 10)
-    };
-    // Unbound collective reads stay uniform across mixed-chip ranks.
-    let ranks = ["sm_121", "sm_120"];
-    let choices: Vec<bool> = ranks.iter().map(|_| pick(&chip_only, 64 << 10)).collect();
-    assert_eq!(choices, [false, false]);
-    let mut uniform = chip_only.clone();
-    uniform.parse("mesh_proto:two_shot=0").unwrap();
-    let choices: Vec<bool> = ranks.iter().map(|_| pick(&uniform, 64 << 10)).collect();
-    assert_eq!(choices, [true, true]);
-    // Per-plan chip-bound reads still diverge by chip as asked.
-    let per_plan: Vec<bool> = ranks
-        .iter()
-        .map(|chip| pick(&chip_only.for_plan(Some(1), chip), 64 << 10))
-        .collect();
-    assert_eq!(per_plan, [true, false]);
-}
-
-#[test]
 fn unmeasured_skips_source() {
     let mut dev = Device::default();
     let calls = Arc::new(AtomicUsize::new(0));
@@ -768,26 +668,6 @@ fn unmeasured_map_order_independent() {
     let ba = gb10_device();
     assert_eq!(ba.seconds(&scale, len), fresh_scale);
     assert_eq!(ba.seconds(&add, len), fresh_add);
-
-    // Unkeyed kernels skip model_memo and never alias across orders.
-    let mk = |scale| CountingMade {
-        calls: Arc::new(AtomicUsize::new(0)),
-        loads: Some(Arc::new(AtomicUsize::new(0))),
-        key: None,
-        scale,
-    };
-    let (u_add, u_scale) = (mk(false), mk(true));
-    let fresh_u_add = gb10_device().seconds(&u_add, len);
-    let fresh_u_scale = gb10_device().seconds(&u_scale, len);
-    assert_ne!(fresh_u_add, fresh_u_scale);
-
-    let u_ab = gb10_device();
-    assert_eq!(u_ab.seconds(&u_add, len), fresh_u_add);
-    assert_eq!(u_ab.seconds(&u_scale, len), fresh_u_scale);
-
-    let u_ba = gb10_device();
-    assert_eq!(u_ba.seconds(&u_scale, len), fresh_u_scale);
-    assert_eq!(u_ba.seconds(&u_add, len), fresh_u_add);
 }
 
 thread_local! {

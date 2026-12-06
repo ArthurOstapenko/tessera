@@ -7,6 +7,7 @@ while IFS= read -r path; do
     stickler/* | lint.toml | clippy.toml | */clippy.toml | rustfmt.toml | \
         */rustfmt.toml | *allow.toml) label=changes-lint-rules ;;
     .github/* | .githooks/* | tools/scripts/*) label=changes-ci ;;
+    fixtures/*) label=changes-fixtures ;;
     rust-toolchain*) label=changes-toolchain ;;
     *.md) label=changes-docs ;;
     *) continue ;;

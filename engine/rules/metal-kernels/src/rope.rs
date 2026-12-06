@@ -3,10 +3,10 @@
 use tessera_graph::{Order, Pairs, Stage};
 use tessera_kernels::rope::{Tune, fused_norm, norm_inplace};
 use tessera_lower::form::{F32_FORM, Load as Stored, metal_code, plain, writable};
-use tessera_lower::module::{LANES, Target};
+use tessera_lower::module::LANES;
 use tessera_lower::{
     Arg, Backend, DType, Draft, Kernel, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T,
-    Tree, UNPROVEN, load_key, sites,
+    Tree, UNPROVEN, load_key, plan_target, sites,
 };
 
 /// Max row width cached in registers for fused norm-rope.
@@ -31,7 +31,7 @@ const NORM_H256_ENTRIES: [&str; 3] = [
 ];
 const NORM_GEN_ENTRIES: [&str; 2] = ["norm_rope_mtl_gen_half", "norm_rope_mtl_gen_adj"];
 
-tessera_lower::knob_table! {
+tessera_knobs::knob_table! {
     kernel "norm_rope_metal" as NormTune;
     warps = 4, knob 1..=32;
     target_groups = 8, knob 1..=256;
@@ -303,10 +303,7 @@ fn check_norm(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
             return Some(Err(format!("unsupported {role} form {}", form.name())));
         }
     }
-    let target = Target {
-        rows: positions as u64,
-        chip: &tree.chip,
-    };
+    let target = plan_target(tree, positions);
     let knobs = NormTune::at(&tree.knobs, target);
     let mut reads = vec![Read::Node(src), Read::Node(pos)];
     if let Some(w) = weight {

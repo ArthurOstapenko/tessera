@@ -667,7 +667,7 @@ impl RemoteBackend {
             .trim_end_matches('/')
             .trim_end_matches("/v1")
             .to_string();
-        let agent = ureq::AgentBuilder::new()
+        let agent = tessera_http::client::builder()
             .timeout_connect(Duration::from_secs(15))
             .build();
         Self { base, agent }

@@ -100,6 +100,7 @@ fn ranks_match() {
     assert!(bad.flag("--peers", "nowhere").is_none());
     assert!(bad.flag("--rank", "1").is_some() && bad.follows());
     assert!(bad.flag("--sums", "auto").is_some());
+    assert!(bad.flag("--moe", "ep+24").is_some() && bad.flag("--moe", "ep+0").is_none());
     // Place::settle matches narrow activations and keeps explicit wire pins.
     let mut bf16_place = tessera_engine::Place::mesh(2, Vec::new(), false).with_link(
         2e-6,

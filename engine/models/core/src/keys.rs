@@ -174,6 +174,30 @@ impl<'a> Keys<'a> {
         self.find(paths).flatten().unwrap_or(default)
     }
 
+    /// First matching path in the winning offer, else `default`.
+    pub fn prefer<T: DeserializeOwned>(&mut self, paths: &[impl AsRef<str>], default: T) -> T {
+        for (i, offer) in self.offers.iter().enumerate() {
+            let mut chosen = None;
+            for path in paths {
+                let path = path.as_ref();
+                if let Some(value) = lookup(&offer.root, path) {
+                    self.read.insert((i, path.to_string()));
+                    chosen.get_or_insert((path, value));
+                }
+            }
+            if let Some((first, value)) = chosen {
+                return match T::deserialize(value) {
+                    Ok(value) => value,
+                    Err(e) => {
+                        self.misfit(first, format!("{}: {e}", offer.name));
+                        default
+                    }
+                };
+            }
+        }
+        default
+    }
+
     /// All `names` under `at`, else `None`. Partial is a misfit.
     pub fn group<T: DeserializeOwned, const N: usize>(
         &mut self,

@@ -153,7 +153,11 @@ fn fetch_opt(url: &str, start: u64, len: u64, exact: bool) -> Result<Option<Remo
         .and_then(|end| end.checked_sub(1))
         .ok_or_else(|| net(&"byte range overflow"))?;
     let range = format!("bytes={start}-{last}");
-    let resp = match ureq::get(url).set("Range", &range).call() {
+    let resp = match tessera_http::client::AGENT
+        .get(url)
+        .set("Range", &range)
+        .call()
+    {
         Ok(resp) => resp,
         Err(ureq::Error::Status(404, _)) => return Ok(None),
         Err(e) => return Err(net(&e)),
@@ -413,6 +417,23 @@ impl File {
 
     /// Reads `dst.len()` bytes of `name` from `from` into `dst`.
     pub fn read_into(&self, name: &str, from: u64, dst: &mut [u8]) -> Result<(), Error> {
+        self.read_slice(name, from, dst, false)
+    }
+
+    /// Reads `dst.len()` bytes of `name` on the calling thread.
+    pub(crate) fn read_into_one(&self, name: &str, from: u64, dst: &mut [u8]) -> Result<(), Error> {
+        self.read_slice(name, from, dst, true)
+    }
+
+    /// Maximum parallel reader threads for this file.
+    pub(crate) fn max_readers(&self) -> usize {
+        match &self.backing {
+            Backing::Disk(disk) => disk.max_readers(),
+            Backing::Web(_) => 1,
+        }
+    }
+
+    fn read_slice(&self, name: &str, from: u64, dst: &mut [u8], single: bool) -> Result<(), Error> {
         let e = self
             .entries
             .get(name)
@@ -424,6 +445,7 @@ impl File {
             return Err(format(format_args!("{name}: bytes {from}.. past its end")));
         }
         match &self.backing {
+            Backing::Disk(disk) if single => disk.read_one(self.data + at, dst, self.reads)?,
             Backing::Disk(disk) => disk.read(self.data + at, dst, self.reads)?,
             Backing::Web(url) => {
                 let chunk = fetch(url, self.data + at, dst.len() as u64, true)?;
@@ -551,6 +573,10 @@ impl Offer for File {
             Backing::Web(url) => url.clone(),
         })
     }
+
+    fn max_readers(&self) -> usize {
+        File::max_readers(self)
+    }
 }
 
 /// One safetensors file, or a split one's shards.
@@ -650,6 +676,10 @@ impl Offer for Shards {
             }
             Backing::Web(url) => Some(url.clone()),
         }
+    }
+
+    fn max_readers(&self) -> usize {
+        self.0.first().map_or(1, File::max_readers)
     }
 }
 

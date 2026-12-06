@@ -120,8 +120,7 @@ static inline void tm_picked_body(
     }                                                                                        \
     uint e = raw_id - first;                                                                 \
     uint ek;                                                                                 \
-    device const uchar *mat = tm_picked_mat(w, n, k, bits, e, ek);                           \
-    e = raw_id;
+    device const uchar *mat = tm_picked_mat(w, n, k, bits, e, ek);
 
 #define TM_PICKED_K(BOOK, TURNED, POST)                                                      \
     if (ek == 2u)                                                                            \
@@ -458,7 +457,7 @@ static inline void tm_pick_pf_body(
     uint e = b;                                                                              \
     uint ek;                                                                                 \
     device const uchar *mat = tm_picked_mat(w, n, k, bits, e, ek);                           \
-    e = first + b;
+    (void)first;
 
 #define TM_PICK_TILE_START(BM_ROWS) TM_PICK_TILE_START_EX(BM_ROWS, false)
 

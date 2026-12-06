@@ -1,0 +1,69 @@
+[
+  {
+    "name": "apart",
+    "model": {"family": "decoder", "context": {"rows": 48}, "taps": [1, 2], "seqs": 2, "tied": false},
+    "drafter": {"kind": "dflash"},
+    "seeds": [103, 107],
+    "modes": ["batch"],
+    "side": {"chunk": {"rows": 6}},
+    "reuse": true,
+    "in_turn": true,
+    "asks": [
+      {
+        "prompt": {"len": {"rows": 20}, "mul": 1, "add": 0, "modulo": 7, "base": 1},
+        "max_tokens": 6
+      },
+      {
+        "prompt": {"len": {"rows": 20}, "mul": 1, "add": 0, "modulo": 7, "base": 1, "then": [6, 2, 5, 1]},
+        "max_tokens": 6
+      }
+    ],
+    "want": {"kept_counts": [0, 20]},
+    "host_only": true
+  },
+  {
+    "name": "paged16",
+    "model": {"family": "decoder", "context": {"rows": 48}, "taps": [1, 2], "seqs": 2, "tied": false},
+    "drafter": {"kind": "dflash"},
+    "seeds": [103, 107],
+    "modes": ["batch"],
+    "side": {"chunk": {"rows": 6}},
+    "reuse": true,
+    "in_turn": true,
+    "asks": [
+      {
+        "prompt": {"len": {"rows": 20}, "mul": 1, "add": 0, "modulo": 7, "base": 1},
+        "max_tokens": 6
+      },
+      {
+        "prompt": {"len": {"rows": 20}, "mul": 1, "add": 0, "modulo": 7, "base": 1, "then": [6, 2, 5, 1]},
+        "max_tokens": 6
+      }
+    ],
+    "want": {"kept_counts": [0, 20]},
+    "host_only": true,
+    "layout": "paged16"
+  },
+  {
+    "name": "ranked",
+    "model": {"family": "decoder", "context": {"rows": 48}, "taps": [1, 2], "seqs": 2, "tied": false},
+    "drafter": {"kind": "dflash"},
+    "seeds": [103, 107],
+    "modes": ["batch"],
+    "side": {"chunk": {"rows": 6}},
+    "reuse": true,
+    "in_turn": true,
+    "asks": [
+      {
+        "prompt": {"len": {"rows": 20}, "mul": 1, "add": 0, "modulo": 7, "base": 1},
+        "max_tokens": 6
+      },
+      {
+        "prompt": {"len": {"rows": 20}, "mul": 1, "add": 0, "modulo": 7, "base": 1, "then": [6, 2, 5, 1]},
+        "max_tokens": 6
+      }
+    ],
+    "want": {"kept_counts": [0, 20]},
+    "ranked": {"moe_tp": false}
+  }
+]

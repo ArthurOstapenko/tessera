@@ -4,7 +4,8 @@ use crate::norm_gate::{
     MAX_ROWS as NG_MAX_ROWS, MAX_WIDTH as NG_MAX_WIDTH, SMALL_ROW_LIMIT, check_bounds,
 };
 use crate::shared_mlp::{
-    MAX_K as SMLP_MAX_K, MAX_ROWS as SMLP_MAX_ROWS, WeightKind, check_single_row_bounds,
+    MAX_K as SMLP_MAX_K, MAX_ROWS as SMLP_MAX_ROWS, MAX_SITU_M, WeightKind,
+    check_single_row_bounds, check_situ_bounds, situ_work,
 };
 
 #[test]
@@ -20,7 +21,12 @@ fn smlp_bounds_reject_wrap() {
         assert!(check_single_row_bounds(kind, 1, 33).is_none());
         assert!(check_single_row_bounds(kind, 1, SMLP_MAX_K & !31).is_some());
         assert!(check_single_row_bounds(kind, SMLP_MAX_ROWS, 32).is_some());
+        assert!(check_situ_bounds(kind, 0, 32, 32).is_none());
+        assert!(check_situ_bounds(kind, MAX_SITU_M + 1, 32, 32).is_none());
+        assert!(check_situ_bounds(kind, MAX_SITU_M, 32, 32).is_some());
     }
+    assert!(check_situ_bounds(WeightKind::Mxfp8, 8, 1 << 31, 1 << 30).is_some());
+    assert!(situ_work(8, 1 << 31, 1 << 30).is_finite());
 }
 
 #[test]

@@ -352,4 +352,22 @@ fn norm_rope_fast_path() {
             );
         }
     }
+    let g = tessera_testkit::freeze_local_rows(
+        norm_rope_graph(2048, 8, 128, None, Pairs::Halves, true, false),
+        16,
+    );
+    for (spec, want) in [
+        ("norm_rope_metal:warps=8,rows=32,chip=apple8", 256),
+        ("norm_rope_metal:warps=8,rows=16,chip=apple8", 128),
+    ] {
+        let mut d = dev.clone();
+        d.knobs.parse(spec).unwrap();
+        let plan = lower(&g, 0, &[(Rows, 32)], &d).unwrap();
+        let s = plan
+            .steps
+            .iter()
+            .find(|s| s.kernel.name() == "norm_rope_metal")
+            .unwrap();
+        assert_eq!(s.kernel.needs().group_threads, want, "{spec}");
+    }
 }

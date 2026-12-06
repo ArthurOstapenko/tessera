@@ -465,7 +465,7 @@ fn whole(p: Placement, last: u32, s: &Stage) -> Result<(), TypeError> {
             outer: Outer::Routed,
             ..
         } => axis < last && keeps_zero(s),
-        Placement::Partial | Placement::Group { .. } => false,
+        Placement::Partial | Placement::Overlap { .. } | Placement::Group { .. } => false,
     };
     need(ok, ErrorKind::Placement, || {
         format!("{s:?} needs whole rows, got {p:?}")

@@ -90,7 +90,53 @@ TESSERA_FN void store_u16_at(u64 addr, u32 idx, u16 v) {
 TESSERA_FN u64 load_acq_sys(const u64* p) { return prim::load_acquire_sys(p); }
 TESSERA_FN void store_rel_sys(u64* p, u64 v) { prim::store_release_sys(p, v); }
 TESSERA_FN float from_bf16_u16(u16 h) { return prim::from_bits(u32(h) << 16); }
+TESSERA_FN u16 to_bf16_u16(float x) { return prim::to_bf16(x); }
 TESSERA_FN float from_fp16_u16(u16 h) { return prim::from_fp16(h); }
+TESSERA_FN uint2 load_fresh_u2_at(u64 addr, u32 j) {
+    return prim::load_fresh4(reinterpret_cast<const u16*>(addr) + j * 4);
+}
+
+TESSERA_FN float4 load_io4(u64 ptr, u32 j, bool aligned, bool io_bf16) {
+    if (io_bf16) {
+        const u16* p = reinterpret_cast<const u16*>(ptr);
+        if (aligned) {
+            uint2 pk = reinterpret_cast<const uint2*>(p)[j];
+            return make_float4(prim::from_bits(pk.x << 16), prim::from_bits(pk.x & 0xFFFF0000u),
+                               prim::from_bits(pk.y << 16), prim::from_bits(pk.y & 0xFFFF0000u));
+        }
+        const u16* q = p + j * 4;
+        return make_float4(from_bf16_u16(q[0]), from_bf16_u16(q[1]),
+                           from_bf16_u16(q[2]), from_bf16_u16(q[3]));
+    }
+    return load_vec4(reinterpret_cast<const float*>(ptr), j, aligned);
+}
+
+TESSERA_FN void store_io4(u64 ptr, u32 j, float4 v, bool aligned, bool io_bf16) {
+    if (io_bf16) {
+        u16* p = reinterpret_cast<u16*>(ptr);
+        if (aligned) {
+            reinterpret_cast<uint2*>(p)[j] =
+                make_uint2(prim::to_bf16x2(v.x, v.y), prim::to_bf16x2(v.z, v.w));
+            return;
+        }
+        u16* q = p + j * 4;
+        q[0] = prim::to_bf16(v.x); q[1] = prim::to_bf16(v.y);
+        q[2] = prim::to_bf16(v.z); q[3] = prim::to_bf16(v.w);
+        return;
+    }
+    store_out4(reinterpret_cast<float*>(ptr), j, v, aligned);
+}
+
+TESSERA_FN float load_io1(u64 ptr, u32 idx, bool io_bf16) {
+    return io_bf16
+        ? from_bf16_u16(reinterpret_cast<const u16*>(ptr)[idx])
+        : reinterpret_cast<const float*>(ptr)[idx];
+}
+
+TESSERA_FN void store_io1(u64 ptr, u32 idx, float v, bool io_bf16) {
+    if (io_bf16) reinterpret_cast<u16*>(ptr)[idx] = prim::to_bf16(v);
+    else reinterpret_cast<float*>(ptr)[idx] = v;
+}
 
 TESSERA_FN void unpack_fp8_ptr(Fp8Blk blk, float4* v0, float4* v1, float4* v2, float4* v3) {
     unpack_fp8_blk(blk, *v0, *v1, *v2, *v3);

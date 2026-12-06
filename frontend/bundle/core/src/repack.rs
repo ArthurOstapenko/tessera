@@ -492,7 +492,7 @@ fn repack_matching(
 }
 
 /// Repacks float 2D weights, giving `head` precedence over `weight`.
-pub fn repack_weights(
+pub(crate) fn repack_weights(
     bundle: crate::Bundle,
     weight: Option<&str>,
     head: Option<&str>,
@@ -642,6 +642,30 @@ pub(crate) fn repack_weight(
     Ok(Weight::Packed(target, packed))
 }
 
+/// Dispatches `out` in `chunk_bytes` slices across `threads` workers.
+pub(crate) fn run_chunks<S: Send>(
+    out: &mut [u8],
+    chunk_bytes: usize,
+    threads: usize,
+    mut init: impl FnMut() -> S,
+    work: impl Fn(&mut S, usize, &mut [u8]) + Sync,
+) {
+    let queue = std::sync::Mutex::new(out.chunks_mut(chunk_bytes).enumerate());
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            let mut state = init();
+            let (queue, work) = (&queue, &work);
+            scope.spawn(move || {
+                loop {
+                    let next = queue.lock().unwrap().next();
+                    let Some((ci, chunk)) = next else { break };
+                    work(&mut state, ci, chunk);
+                }
+            });
+        }
+    });
+}
+
 /// Packs a `[r_cnt, c_cnt]` window into `target` in parallel.
 fn repack_2d(
     src: Source<'_>,
@@ -667,35 +691,32 @@ fn repack_2d(
     let direct_mxfp8 = target.name() == "mxfp8" && c_cnt.is_multiple_of(32);
     // Dynamic row chunks keep fast and slow cores balanced.
     let tile = (r_cnt / (threads * 4)).clamp(1, 64);
-    let queue = std::sync::Mutex::new(out.chunks_mut(tile * row_out).enumerate());
-    std::thread::scope(|scope| {
-        for _ in 0..threads {
-            let queue = &queue;
-            scope.spawn(move || {
-                let mut buf = Vec::new();
-                while let Some((ci, chunk)) = queue.lock().unwrap().next() {
-                    let start_r = r0 + ci * tile;
-                    let count_r = chunk.len() / row_out;
-                    if direct_mxfp8 {
-                        for (dr, row_dst) in chunk.chunks_exact_mut(row_out).enumerate() {
-                            src.pack_mxfp8_row(start_r + dr, c0, stride, c_cnt, row_dst);
-                        }
-                        continue;
-                    }
-                    let batch = (65_536 / c_cnt.max(1)).clamp(1, count_r);
-                    buf.resize(batch * c_cnt, 0.0);
-                    for (bi, out_blk) in chunk.chunks_mut(batch * row_out).enumerate() {
-                        let take = out_blk.len() / row_out;
-                        let floats = &mut buf[..take * c_cnt];
-                        for (dr, dst) in floats.chunks_exact_mut(c_cnt).enumerate() {
-                            src.row(start_r + bi * batch + dr, c0, stride, dst);
-                        }
-                        out_blk.copy_from_slice(&target.pack(floats));
-                    }
+    run_chunks(
+        &mut out,
+        tile * row_out,
+        threads,
+        Vec::new,
+        |buf, ci, chunk| {
+            let start_r = r0 + ci * tile;
+            let count_r = chunk.len() / row_out;
+            if direct_mxfp8 {
+                for (dr, row_dst) in chunk.chunks_exact_mut(row_out).enumerate() {
+                    src.pack_mxfp8_row(start_r + dr, c0, stride, c_cnt, row_dst);
                 }
-            });
-        }
-    });
+                return;
+            }
+            let batch = (65_536 / c_cnt.max(1)).clamp(1, count_r);
+            buf.resize(batch * c_cnt, 0.0);
+            for (bi, out_blk) in chunk.chunks_mut(batch * row_out).enumerate() {
+                let take = out_blk.len() / row_out;
+                let floats = &mut buf[..take * c_cnt];
+                for (dr, dst) in floats.chunks_exact_mut(c_cnt).enumerate() {
+                    src.row(start_r + bi * batch + dr, c0, stride, dst);
+                }
+                out_blk.copy_from_slice(&target.pack(floats));
+            }
+        },
+    );
     out
 }
 
@@ -763,4 +784,24 @@ pub fn apply_overlays(
         })),
     };
     Ok(bundle)
+}
+
+/// Applies overlays and optional weight dtype repacking.
+pub fn prepare_bundle(
+    bundle: Bundle,
+    overlays: Vec<tessera_overlay::OverlaySpec>,
+    weight_dtype: Option<&str>,
+    head_dtype: Option<&str>,
+    parts: &Parts,
+    moe: MoeShard,
+) -> Result<Bundle, Failure> {
+    if weight_dtype.is_none() && head_dtype.is_none() {
+        return apply_overlays(bundle, &overlays);
+    }
+    let (pre, post): (Vec<_>, Vec<_>) = overlays
+        .into_iter()
+        .partition(|s| s.apply != tessera_overlay::Apply::Graph);
+    let bundle = apply_overlays(bundle, &pre)?;
+    let bundle = repack_weights(bundle, weight_dtype, head_dtype, parts, moe)?;
+    apply_overlays(bundle, &post)
 }

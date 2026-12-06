@@ -39,6 +39,8 @@ pub use tune::{DtrTune, plan_target, pre_sk_splits};
 const TRELLIS: &str = include_str!("mma.cu");
 const PREFILL: &str = include_str!("prefill.cu");
 const DTR_SMEM: usize = 4096 * 4;
+/// Shared bytes of mul1-f16 kernels: K6 needs 3072 words.
+const DTR_WIDE_SMEM: usize = (2048 + 3072) * 4;
 
 tessera_device::device_module!(pub(crate) trellis_source, pub(crate) trellis_source_with = Cuda("trellis.kernel", TRELLIS));
 tessera_device::device_module!(pub(crate) prefill_source, pub(crate) prefill_source_with = Cuda("prefill.kernel", PREFILL));
@@ -170,6 +172,11 @@ pub(crate) fn prefill_defs(
         defs.push((name, val as usize));
     }
     io_defs(defs, x_bf16, y_bf16, o_bf16)
+}
+
+/// Whether codebook `book` is mul1-f16.
+pub(crate) fn is_mul1_f16(book: u32) -> bool {
+    book == tessera_mem::trellis::MUL1_F16_BOOK
 }
 
 fn trellis_drafts(tree: &Tree, at: T, d: &Dense, epi: Epi) -> Option<Result<Vec<Draft>, String>> {

@@ -69,7 +69,7 @@ extern "C" __global__ __launch_bounds__(32, PTR_RED_MIN_BLOCKS) void ptr_split_r
         v[0] += w.x; v[1] += w.y; v[2] += w.z; v[3] += w.w;
     }
     if (turned != 0u) {
-        trellis::picked_post(v, sv, n, raw, r, base, post, cap,
+        trellis::picked_post(v, sv, n, raw - first, r, base, post, cap,
                              [&](u64 oe, float ex[4]) { trellis::load_o4(extra + oe, ex); });
     }
     trellis::store_y4(out + u64(r) * n + base, make_float4(v[0], v[1], v[2], v[3]));
@@ -124,6 +124,7 @@ static __device__ void trellis_k2_dispatch(u32 k2, u32 book, A&&... a) {
 }
 
 using dtr_smem = trellis::stage_smem<float[32][128]>;
+using dtr_wide_smem = trellis::stage_smem<float[32][128], 3072u>;
 using ptr_smem = trellis::stage_smem<float[128]>;
 
 #ifndef PTR_ONLY_SPLIT
@@ -172,10 +173,10 @@ static __device__ __forceinline__ void dtr_finish_split(
     dtr_reduce_rows(part, svh, out, ob, r0, nr, m, n, ks, TURNED, j, lane);
 }
 
-template <u32 K2, u32 BOOK, u32 NT, bool TURNED, typename RowOf>
+template <u32 K2, u32 BOOK, u32 NT, bool TURNED, typename RowOf, typename S>
 static __device__ __forceinline__ void mma_tile(
     const trellis::x_t* x, const u8* w, const u8* mat, const float* su, u32 ib0, u32 blk_per,
-    u32 ob, u32 n, u32 k, u32 nr, RowOf row_of, dtr_smem& sm, float acc[NT][4]) {
+    u32 ob, u32 n, u32 k, u32 nr, RowOf row_of, S& sm, float acc[NT][4]) {
     constexpr u32 TB = 16u * K2;
     constexpr u32 CHUNK = 4u / NT;
     u32 tid = threadIdx.x, lane = tid & 31u, j = tid >> 5u;
@@ -186,7 +187,7 @@ static __device__ __forceinline__ void mma_tile(
     const u8* gb = mat + local * TB;
     bool aligned = (reinterpret_cast<u64>(gb) & 15ull) == 0ull;
     u64 sG = (input_side ? u64(n >> 1u) : 64ull) * u64(TB);
-    u32 nw[8];
+    u32 nw[trellis::blk_regs<K2>];
     trellis::blk_load_k2<K2, true>(gb, tid, aligned, nw);
     trellis::word_map wm = trellis::book_map<K2, BOOK>(lane);
 #pragma unroll
@@ -224,11 +225,11 @@ static __device__ __forceinline__ void stage_acc(
     prim::block_sync();
 }
 
-template <u32 K, u32 BOOK, u32 NT, bool TURNED, bool SPLIT>
+template <u32 K, u32 BOOK, u32 NT, bool TURNED, bool SPLIT, typename S>
 static __device__ __forceinline__ void dtr_body(const trellis::x_t* x, const u8* w, const float* suh,
                                                 const float* svh, trellis::y_t* out, float* part,
                                                 u32* cnt, u32 m, u32 n, u32 k, u32 ks,
-                                                dtr_smem& sm, u32& is_last) {
+                                                S& sm, u32& is_last) {
     u32 nblk = n >> 7u, ob = blockIdx.x % nblk, p = blockIdx.x / nblk, r0 = blockIdx.y * (8u * NT);
     if (ob >= nblk || p >= ks || r0 >= m) return;
     u32 nr = min(8u * NT, m - r0), tid = threadIdx.x, lane = tid & 31u, j = tid >> 5u;
@@ -282,10 +283,11 @@ template <u32 NT>
 struct dtr_run {
     template <u32 K, u32 BOOK>
     struct at {
+        template <typename S>
         static __device__ __noinline__ void run(const trellis::x_t* x, const u8* w, const float* suh,
                                                 const float* svh, trellis::y_t* out, float* part,
                                                 u32* cnt, u32 m, u32 n, u32 k, u32 ks, u32 turned,
-                                                dtr_smem& sm, u32& is_last) {
+                                                S& sm, u32& is_last) {
             if (ks > 1u) {
                 if (turned != 0u) dtr_body<K, BOOK, NT, true, true>(x, w, suh, svh, out, part, cnt, m, n, k, ks, sm, is_last);
                 else dtr_body<K, BOOK, NT, false, true>(x, w, suh, svh, out, part, cnt, m, n, k, ks, sm, is_last);
@@ -312,7 +314,23 @@ struct dtr_run {
     }
 
 #if !defined(MMA_ONLY_KIND) || MMA_ONLY_KIND == 1
-#if !defined(MMA_ONLY_K2_GEN)
+#if defined(MMA_ONLY_M1F)
+#define DTR_M1F_DEF(NAME, NT, MIN_BLK)                                                        \
+    extern "C" __global__ __launch_bounds__(256, MIN_BLK) void NAME(                          \
+        const trellis::x_t* x, const u8* w, const float* suh, const float* svh,               \
+        trellis::y_t* out, u32 m, u32 n, u32 k, u32 ks, u32 k2, u32 book, u32 turned,         \
+        float* part, u32* cnt) {                                                              \
+        (void)k2, (void)book;                                                                 \
+        __shared__ dtr_wide_smem sm; __shared__ u32 is_last;                                  \
+        dtr_run<NT>::at<MMA_ONLY_M1F, trellis::BOOK_MUL1_F16>::run(                           \
+            x, w, suh, svh, out, part, cnt, m, n, k, ks, turned, sm, is_last);                \
+    }
+
+// mul1-f16 at half-bit width `MMA_ONLY_M1F`, 8 to 32 rows.
+DTR_M1F_DEF(dtr_m1f1, 1u, DTR_T1_BLK)
+DTR_M1F_DEF(dtr_m1f2, 2u, DTR_T2_BLK)
+DTR_M1F_DEF(dtr_m1f4, 4u, DTR_T4_BLK)
+#elif !defined(MMA_ONLY_K2_GEN)
 DTR_DEF(dtr_k4_t1s, 8u, trellis::BOOK_MCG, 1u, true, true, DTR_T1_BLK)
 DTR_DEF(dtr_k4_t1, 8u, trellis::BOOK_MCG, 1u, true, false, DTR_T1_BLK)
 DTR_DEF(dtr_k4_p1s, 8u, trellis::BOOK_MCG, 1u, false, true, DTR_T1_BLK)
@@ -376,7 +394,7 @@ static __device__ __forceinline__ bool ptr_start(
     }
     u32 e = raw - first;
     if (bits != 0u && tid == 0u && ob == 0u) trellis::note_hit(w, e);
-    mat = trellis::expert_mat(w, n, k, bits, e, ek);
+    mat = trellis::expert_mat(w, n, k, bits, e, ek); raw = e;
     return true;
 }
 
@@ -450,7 +468,7 @@ static __device__ __forceinline__ bool ptr_split_start(
     if (raw < first || raw - first >= count) return false;
     u32 e = raw - first;
     if (bits != 0u && threadIdx.x == 0u && ob == 0u && p == 0u) trellis::note_hit(w, e);
-    mat = trellis::expert_mat(w, n, k, bits, e, ek);
+    mat = trellis::expert_mat(w, n, k, bits, e, ek); raw = e;
     return true;
 }
 
@@ -815,7 +833,7 @@ static __device__ __forceinline__ bool ptr_pf_start(
         }
         return false;
     }
-    raw = first + b;
+    (void)first; raw = b;
     if (bits != 0u && tid == 0u && ob == 0u && (t == 0u || tiles[3u * (t - 1u)] != b)) {
         trellis::note_hit(w, b);
     }

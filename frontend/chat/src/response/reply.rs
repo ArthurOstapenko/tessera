@@ -28,6 +28,7 @@ pub(super) enum Hit {
     ToolCall,
     Calls,
     Close,
+    Stop,
     End,
 }
 
@@ -46,7 +47,7 @@ pub(super) struct Blocks {
 impl Turns for Blocks {
     fn next(&mut self, mode: Mode, hit: Hit) -> Mode {
         match (mode, hit) {
-            (Mode::Closed, _) | (_, Hit::Close) => Mode::Closed,
+            (Mode::Closed, _) | (_, Hit::Close | Hit::Stop) => Mode::Closed,
             (Mode::Text, Hit::Thinking) => Mode::Thinking,
             (Mode::Text, Hit::Content) => Mode::Content,
             (Mode::Text | Mode::Calls, Hit::ToolCall) => Mode::ToolCall,
@@ -109,7 +110,7 @@ impl<'a> ResponseStream<'a> {
 
     /// Whether prompt-opened thinking stayed open until stream end.
     pub fn unclosed_initial_thinking(&self) -> bool {
-        self.initial_thinking && self.mode == Mode::Thinking
+        self.initial_thinking
     }
 
     /// Feeds raw decoded text and appends completed events.
@@ -208,13 +209,50 @@ impl<'a> ResponseStream<'a> {
         match self.mode {
             Mode::Thinking => {
                 self.count_all_spans();
-                out.push(ResponseEvent::Reasoning(rest));
+                let clean = self.trim_partial(&rest, true);
+                if !clean.is_empty() {
+                    out.push(ResponseEvent::Reasoning(clean.to_string()));
+                }
             }
-            Mode::Text | Mode::Content | Mode::ToolCall | Mode::Calls => {
+            Mode::Text | Mode::Content | Mode::ToolCall => {
                 self.spans.clear();
-                out.push(ResponseEvent::Content(rest));
+                let clean = self.trim_partial(&rest, false);
+                if !clean.is_empty() {
+                    out.push(ResponseEvent::Content(clean.to_string()));
+                }
             }
-            Mode::Closed => {}
+            Mode::Calls | Mode::Closed => {
+                self.spans.clear();
+            }
+        }
+    }
+
+    fn trim_partial<'s>(&self, text: &'s str, reasoning: bool) -> &'s str {
+        if !self
+            .parser
+            .tool_calls
+            .as_ref()
+            .is_some_and(BlockSpec::xtml_attrs)
+        {
+            return text;
+        }
+        let mut hold = self
+            .parser
+            .content_close
+            .tail_hold(text)
+            .max(self.parser.stops.tail_hold(text));
+        let block = if reasoning {
+            &self.parser.thinking
+        } else {
+            &self.parser.content
+        };
+        if let Some(spec) = block {
+            hold = hold.max(spec.close.tail_hold(text));
+        }
+        if hold >= 2 && text[text.len() - hold..].starts_with("<|") {
+            &text[..text.len() - hold]
+        } else {
+            text
         }
     }
 
@@ -287,15 +325,46 @@ impl<'a> ResponseStream<'a> {
             }
             self.lead = false;
         }
-        let close_hold = if eof {
+        let cc_hold = if eof {
             0
         } else {
             self.parser.content_close.tail_hold(&self.buf)
         };
-        let safe_end = self.buf.len() - close_hold;
-        if let Some((at, skip, hit)) = self.find_hit(eof)
-            && (eof || matches!(hit, Hit::Close) || at < safe_end)
-        {
+        let stop_hold = if eof {
+            0
+        } else {
+            self.parser.stops.tail_hold(&self.buf)
+        };
+        let mut other_hold = cc_hold;
+        if !eof {
+            if let Some(t) = &self.parser.thinking {
+                other_hold = other_hold.max(t.open.hold(&self.buf));
+            }
+            if let Some(c) = &self.parser.content {
+                other_hold = other_hold
+                    .max(c.open.hold(&self.buf))
+                    .max(c.close.tail_hold(&self.buf));
+            }
+            if self.parse_tools
+                && let Some(t) = &self.parser.tool_calls
+            {
+                other_hold = other_hold.max(t.open.hold(&self.buf));
+                if let Some([o, _]) = &t.outer {
+                    other_hold = other_hold.max(tail_hold(&self.buf, &[o.as_str()]));
+                }
+            }
+        }
+        let safe_end = self.buf.len() - cc_hold.max(stop_hold);
+        let stop_safe = self.buf.len() - stop_hold;
+        let other_safe = self.buf.len() - other_hold;
+        let found = self.find_hit(eof);
+        let ready = match found {
+            Some((at, _, Hit::Stop)) => eof || at <= other_safe,
+            Some((at, _, Hit::Close)) => eof || at <= stop_safe,
+            Some((at, _, _)) => eof || at < safe_end,
+            None => false,
+        };
+        if ready && let Some((at, skip, hit)) = found {
             if at > 0 {
                 out.push(ResponseEvent::Content(self.buf[..at].to_string()));
                 self.drain_buf(at, false);
@@ -315,7 +384,7 @@ impl<'a> ResponseStream<'a> {
                     self.opening =
                         content.is_some_and(|c| matches!(c.open, Opener::Pattern { .. }));
                 }
-                Hit::Close => {
+                Hit::Close | Hit::Stop => {
                     self.buf.clear();
                     self.spans.clear();
                 }
@@ -327,22 +396,9 @@ impl<'a> ResponseStream<'a> {
         if eof {
             return false;
         }
-        let mut keep = close_hold;
-        if let Some(t) = &self.parser.thinking {
-            keep = keep.max(t.open.hold(&self.buf));
-        }
-        if let Some(c) = &self.parser.content {
-            keep = keep
-                .max(c.open.hold(&self.buf))
-                .max(c.close.tail_hold(&self.buf));
-        }
-        if self.parse_tools
-            && let Some(t) = &self.parser.tool_calls
-        {
-            keep = keep.max(t.open.hold(&self.buf));
-            if let Some([o, _]) = &t.outer {
-                keep = keep.max(tail_hold(&self.buf, &[o.as_str()]));
-            }
+        let mut keep = other_hold.max(stop_hold);
+        if let Some((at, _, _)) = found {
+            keep = keep.max(self.buf.len() - at);
         }
         let emit = self.buf.len() - keep;
         if emit > 0 {
@@ -373,14 +429,43 @@ impl<'a> ResponseStream<'a> {
         if self.opening {
             let from = spec.open.min_close_offset(&self.buf);
             let close = spec.close.find_from_for(&self.buf, from, eof);
-            match (self.opener_len(&self.buf, reasoning), close) {
+            let close_safe = if eof {
+                self.buf.len()
+            } else {
+                self.buf.len() - spec.close.tail_hold(&self.buf)
+            };
+            let stop_safe = if eof {
+                self.buf.len()
+            } else {
+                self.buf.len() - self.parser.stops.tail_hold(&self.buf)
+            };
+            let stop = self
+                .parser
+                .stops
+                .find_for(&self.buf, eof)
+                .filter(|&(s_at, _)| eof || s_at <= close_safe);
+            let open = self.opener_len(&self.buf, reasoning);
+            if let Some((s_at, _)) = stop
+                && open.is_none_or(|cut| s_at < cut)
+                && close.is_none_or(|(at, len)| s_at < at + len)
+            {
+                if s_at > 0 {
+                    out.push(ResponseEvent::Content(self.buf[..s_at].to_string()));
+                }
+                self.buf.clear();
+                self.spans.clear();
+                self.opening = false;
+                self.mode = Mode::Closed;
+                return false;
+            }
+            match (open, close) {
                 // Text after the match shows that the opener is complete.
-                (Some(cut), _) if cut < self.buf.len() || eof => {
+                (Some(cut), _) if (cut < self.buf.len() && cut <= stop_safe) || eof => {
                     self.text_calls = !reasoning && self.hosts(&self.buf[..cut]);
                     self.drain_buf(cut, reasoning);
                     self.opening = false;
                 }
-                (None, Some((at, len))) => {
+                (None, Some((at, len))) if eof || at + len <= stop_safe => {
                     out.push(ResponseEvent::Content(self.buf[..at + len].to_string()));
                     self.drain_buf(at + len, false);
                     self.opening = false;
@@ -398,10 +483,44 @@ impl<'a> ResponseStream<'a> {
             }
         };
         let close = spec.close.find_for(&self.buf, eof);
-        if !reasoning && let Some(moved) = self.text_call(close, out, eof) {
+        let close_safe = if eof {
+            self.buf.len()
+        } else {
+            self.buf.len() - spec.close.tail_hold(&self.buf)
+        };
+        let stop = self
+            .parser
+            .stops
+            .find_for(&self.buf, eof)
+            .filter(|&(s_at, _)| eof || s_at <= close_safe);
+        let stop_first = stop.is_some_and(|(s_at, _)| close.is_none_or(|(c_at, _)| s_at <= c_at));
+        let stop_safe = if eof {
+            self.buf.len()
+        } else {
+            self.buf.len() - self.parser.stops.tail_hold(&self.buf)
+        };
+        let safe_close = close.filter(|&(c_at, _)| eof || c_at < stop_safe);
+        let bound = if stop_first { stop } else { safe_close };
+        if !reasoning && let Some(moved) = self.text_call(bound, out, eof) {
+            if stop_first && moved {
+                self.buf.clear();
+                self.spans.clear();
+                self.mode = Mode::Closed;
+                return false;
+            }
             return moved;
         }
-        if let Some((at, len)) = close {
+        if stop_first && let Some((s_at, _)) = stop {
+            if s_at > 0 {
+                out.push(event(self.buf[..s_at].to_string()));
+                self.drain_buf(s_at, reasoning);
+            }
+            self.buf.clear();
+            self.spans.clear();
+            self.mode = Mode::Closed;
+            return false;
+        }
+        if let Some((at, len)) = safe_close {
             if at > 0 {
                 out.push(event(self.buf[..at].to_string()));
             }
@@ -416,7 +535,13 @@ impl<'a> ResponseStream<'a> {
         if eof {
             return false;
         }
-        let mut keep = spec.close.tail_hold(&self.buf);
+        let mut keep = spec
+            .close
+            .tail_hold(&self.buf)
+            .max(self.parser.stops.tail_hold(&self.buf));
+        if let Some((c_at, _)) = close {
+            keep = keep.max(self.buf.len() - c_at);
+        }
         if let Some((calls, _)) = self.in_text().filter(|_| !reasoning && self.text_calls) {
             keep = keep.max(head_hold(calls, &self.buf));
         }
@@ -452,8 +577,12 @@ impl<'a> ResponseStream<'a> {
         let parser: &'a ResponseParser = self.parser;
         let text = parser.content.as_ref()?;
         let trigger = spec.open.triggers().into_iter().next()?;
-        // Bytes past `safe` may still start the text closer.
-        let safe = self.buf.len() - text.close.tail_hold(&self.buf);
+        // Bytes past `safe` may still start a closer or stop.
+        let hold = text
+            .close
+            .tail_hold(&self.buf)
+            .max(self.parser.stops.tail_hold(&self.buf));
+        let safe = self.buf.len() - hold;
         let end = close.map_or(self.buf.len(), |(at, _)| at);
         let done = close.is_some() || eof;
         let mut from = 0;
@@ -502,16 +631,93 @@ impl<'a> ResponseStream<'a> {
             self.mode = self.turns.next(self.mode, Hit::End);
             return true;
         };
+        let close_safe = if eof {
+            self.buf.len()
+        } else {
+            self.buf.len() - spec.close.tail_hold(&self.buf)
+        };
+        let raw_stop = self
+            .tool
+            .find_closer(spec, &self.parser.stops, 0, &self.buf, eof);
+        let raw_close = self.tool.find_closer(spec, &spec.close, 1, &self.buf, eof);
+        let stop_earlier = |s_at: usize| raw_close.is_none_or(|(c_at, _)| s_at <= c_at);
+        if let Some((s_at, _)) = raw_stop
+            && (eof || s_at <= close_safe)
+            && !self.tool.header_before(spec, &self.buf, s_at)
+            && stop_earlier(s_at)
+        {
+            let mut rest = self.buf.split_off(s_at);
+            let mut head = std::mem::take(&mut self.buf);
+            let mut done = false;
+            while !head.is_empty() {
+                match self
+                    .tool
+                    .step(spec, &self.parser.string_args, &mut head, out, true)
+                {
+                    StepOutcome::Continue => continue,
+                    StepOutcome::Done => {
+                        self.tool = ToolState::default();
+                        done = true;
+                        break;
+                    }
+                    StepOutcome::Wait => break,
+                }
+            }
+            if done && !head.is_empty() {
+                head.push_str(&rest);
+                self.buf = head;
+                self.spans.clear();
+                self.mode = self.turns.next(self.mode, Hit::End);
+                return true;
+            }
+            rest.clear();
+            self.spans.clear();
+            if !done && (self.tool.started() || !head.is_empty()) {
+                self.tool.finish(spec, &self.parser.string_args, &head, out);
+            }
+            self.mode = Mode::Closed;
+            return false;
+        }
+        let mut hold = if eof {
+            0
+        } else {
+            self.parser.stops.tail_hold(&self.buf)
+        };
+        if !eof
+            && let Some((s_at, _)) = raw_stop
+            && stop_earlier(s_at)
+            && !self.tool.header_before(spec, &self.buf, s_at)
+        {
+            hold = hold.max(self.buf.len() - s_at);
+        }
+        if !eof
+            && let Some((c_at, c_len)) = raw_close
+            && self.buf.len() - hold > c_at
+        {
+            hold = hold.min(self.buf.len() - (c_at + c_len));
+        }
+        let tail = if hold > 0 {
+            self.buf.split_off(self.buf.len() - hold)
+        } else {
+            String::new()
+        };
         let before = self.buf.len();
         let outcome = self
             .tool
             .step(spec, &self.parser.string_args, &mut self.buf, out, eof);
-        self.shift_spans(before - self.buf.len(), false);
+        let grew = self.buf.len() > before;
+        let drained = before.saturating_sub(self.buf.len());
+        self.buf.push_str(&tail);
+        if grew {
+            self.spans.clear();
+        } else {
+            self.shift_spans(drained, false);
+        }
         match outcome {
             StepOutcome::Wait => false,
             StepOutcome::Continue => true,
             StepOutcome::Done => {
-                self.tool = ToolState::Start;
+                self.tool = ToolState::default();
                 self.mode = self.turns.next(self.mode, Hit::End);
                 true
             }
@@ -528,12 +734,48 @@ impl<'a> ResponseStream<'a> {
             .outer
             .as_ref()
             .and_then(|[_, c]| Some((self.buf.find(c.as_str())?, c.len())));
+        let other_hold = if eof {
+            0
+        } else {
+            let mut h = spec.open.hold(&self.buf);
+            if let Some([_, c]) = &spec.outer {
+                h = h.max(tail_hold(&self.buf, &[c.as_str()]));
+            }
+            h
+        };
+        let other_safe = self.buf.len() - other_hold;
+        let stop = self
+            .parser
+            .stops
+            .find_for(&self.buf, eof)
+            .map(|(at, _)| at)
+            .filter(|&s_at| eof || s_at <= other_safe);
+        if let Some(s_at) = stop
+            && open.is_none_or(|at| s_at <= at)
+            && close.is_none_or(|(at, _)| s_at <= at)
+        {
+            self.buf.clear();
+            self.spans.clear();
+            self.mode = Mode::Closed;
+            return false;
+        }
+        let stop_safe = if eof {
+            self.buf.len()
+        } else {
+            self.buf.len() - self.parser.stops.tail_hold(&self.buf)
+        };
         match (open, close) {
             (Some(at), c) if c.is_none_or(|(end, _)| at < end) => {
+                if !eof && at >= stop_safe {
+                    return false;
+                }
                 self.drain_buf(at, false);
                 self.mode = self.turns.next(self.mode, Hit::ToolCall);
             }
             (_, Some((at, len))) => {
+                if !eof && at >= stop_safe {
+                    return false;
+                }
                 self.drain_buf(at + len, false);
                 self.mode = self.turns.next(self.mode, Hit::End);
             }
@@ -561,6 +803,9 @@ impl<'a> ResponseStream<'a> {
                 best = Some((at, skip, hit));
             }
         };
+        if let Some((at, len)) = self.parser.stops.find_for(&self.buf, eof) {
+            pick(at, len, Hit::Stop);
+        }
         if let Some(t) = &self.parser.thinking
             && let Some((at, skip)) = t.open.find_for(&self.buf, eof)
         {
@@ -672,22 +917,45 @@ fn head_hold(spec: &BlockSpec, buf: &str) -> usize {
 impl ResponseParser {
     /// Starts an incremental parser for one assistant reply.
     pub fn stream(&self, parse_tools: bool, in_thinking: bool) -> ResponseStream<'_> {
+        self.stream_with(parse_tools, in_thinking, false)
+    }
+
+    /// Starts an incremental parser with optional prompt-opened content framing.
+    pub fn stream_with(
+        &self,
+        parse_tools: bool,
+        in_thinking: bool,
+        in_content: bool,
+    ) -> ResponseStream<'_> {
         let initial_thinking = in_thinking && self.thinking.is_some();
-        let mode = match initial_thinking {
-            true => Mode::Thinking,
-            false => Mode::Text,
+        let mode = if initial_thinking {
+            Mode::Thinking
+        } else if in_content && self.content.is_some() {
+            Mode::Content
+        } else {
+            Mode::Text
         };
+        let parse_tools = parse_tools && self.tool_calls.is_some();
+        let text_calls = matches!(mode, Mode::Content)
+            && parse_tools
+            && matches!(
+                (&self.content, &self.tool_calls),
+                (
+                    Some(BlockSpec { open: Opener::Literal(opens), .. }),
+                    Some(BlockSpec { in_text: Some(ends), .. }),
+                ) if opens.len() == 1 && ends.iter().any(|e| opens[0].ends_with(e.as_str()))
+            );
         ResponseStream {
             parser: self,
-            parse_tools: parse_tools && self.tool_calls.is_some(),
+            parse_tools,
             mode,
             initial_thinking,
             opening: false,
-            text_calls: false,
+            text_calls,
             turns: Box::new(Blocks::default()),
             buf: String::new(),
             lead: false,
-            tool: ToolState::Start,
+            tool: ToolState::default(),
             reasoning_tokens: 0,
             next_token: 0,
             last_token: 0,

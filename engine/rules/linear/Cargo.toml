@@ -17,6 +17,7 @@ tessera-device = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-kernels = { workspace = true }
 tessera-lower = { workspace = true }
+tessera-knobs = { workspace = true }
 tessera-mem = { workspace = true }
 
 [dev-dependencies]
@@ -26,3 +27,4 @@ tessera-interp = { workspace = true }
 tessera-gpukit = { workspace = true }
 tessera-run = { workspace = true }
 tessera-trace = { workspace = true }
+tessera-rule-cases = { workspace = true }

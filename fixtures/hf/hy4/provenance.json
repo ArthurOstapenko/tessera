@@ -1,0 +1,29 @@
+{
+  "repo": "kindlingai/Hy4-flash-exlr8-k2-k3-k4",
+  "revision": "e423a8517d2ea804d40bece8ec4929e6ff7f73b9",
+  "license": "tencent-hunyuan",
+  "files": {
+    "chat_template.jinja": "63ddd5de294df36f10c8f2c8e5f7b2a9dc2011c8481335422f04554256aee4ad",
+    "config.json": "2567a7d7ed98fec55f7726701da45c98ff84152c6c4730d4ab9e75bb0815c5a0",
+    "generation_config.json": "38dbc352f8019bb74b69a3c95a32e3baf54cf636358505e2045cbef62643327a",
+    "tokenizer_config.json": "99454b593e1f893db010ab3d8968d32ff886e3711051e3e52243f0f6fc3b92dc"
+  },
+  "transformers_version": "5.26.0",
+  "rendered": {
+    "rendered/simple.txt": {
+      "input": "fixtures/chat/simple.json",
+      "sha256": "54af738ab893e1a90e80dc1ea5e3840279f0076ab4d49c0a8a659fe36a979acf"
+    },
+    "rendered/simple_no_think.txt": {
+      "input": "fixtures/chat/simple.json",
+      "sha256": "116fd5a030476876d8b860774d8795406a923e354c10e651ebd42ef5cf7dc29c",
+      "options": {
+        "reasoning_effort": "no_think"
+      }
+    },
+    "rendered/history.txt": {
+      "input": "fixtures/chat/history.json",
+      "sha256": "14a10e980b7698b545a527069a90d5d0647be4103d8f456ef9301b0d74e2afb9"
+    }
+  }
+}

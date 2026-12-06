@@ -8,8 +8,9 @@ pub mod grouped;
 pub(crate) mod mm;
 mod stacked;
 
+pub use epi::{gemv_launch, gemv_load_for};
 pub(crate) use epi::{io_defs, trip};
-pub use gemv::rocm_gemv_source;
+pub use gemv::{gemv_epi, rocm_gemv_source};
 pub use mm::mm_draft;
 pub(crate) use tessera_device::{Backend, cuda_rule, f32_only, needs, rocm_rule};
 pub(crate) use tessera_linear::plan_target;

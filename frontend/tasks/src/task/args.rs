@@ -8,6 +8,18 @@ use std::path::PathBuf;
 #[derive(Debug)]
 pub struct Usage(pub String);
 
+impl Usage {
+    /// Explicit help request (`-h` or `--help`).
+    pub fn help() -> Self {
+        Self(String::new())
+    }
+
+    /// Whether this stop came from `-h` or `--help`.
+    pub fn is_help(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
 impl std::fmt::Display for Usage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
@@ -223,6 +235,9 @@ impl Cli {
                 cli.given.push((f.flag, value));
                 continue;
             }
+            if arg == "-h" || arg == "--help" {
+                return Err(Usage::help());
+            }
             let takes = if has(Role::Extra) { extra(arg) } else { None };
             let takes = takes.ok_or_else(|| usage(format!("unknown flag {arg}")))?;
             cli.extra.push(arg.clone());
@@ -368,6 +383,39 @@ pub fn usage_line(name: &str, fields: &[Field], extra: &str) -> String {
         }
     }
     out + &words
+}
+
+/// Usage line, description, and option list for `--help`.
+pub fn help(name: &str, about: &str, fields: &[Field], extra: &str) -> String {
+    let mut out = format!("usage: {}\n", usage_line(name, fields, extra));
+    if !about.is_empty() {
+        out.push_str(&format!("\n{about}\n"));
+    }
+    let mut rows = Vec::new();
+    for f in fields {
+        let label = match (f.role, f.takes) {
+            (Role::Flag, true) => format!("{} {}", f.flag, f.value),
+            (Role::Flag, false) => f.flag.to_string(),
+            (Role::Extra, _) if !extra.is_empty() => extra.to_string(),
+            (Role::Words, _) => format!("<{}>...", f.key),
+            (Role::Extra, _) => continue,
+        };
+        rows.push((label, f.about));
+    }
+    if !rows.is_empty() {
+        out.push_str("\noptions:\n");
+        let width = rows.iter().map(|(l, _)| l.len()).max().unwrap_or(0).min(28);
+        for (label, desc) in rows {
+            if desc.is_empty() {
+                out.push_str(&format!("  {label}\n"));
+            } else if label.len() <= width {
+                out.push_str(&format!("  {label:<width$}  {desc}\n"));
+            } else {
+                out.push_str(&format!("  {label}\n  {:<width$}  {desc}\n", ""));
+            }
+        }
+    }
+    out
 }
 
 /// The JSON Schema of the fields tool calls see.

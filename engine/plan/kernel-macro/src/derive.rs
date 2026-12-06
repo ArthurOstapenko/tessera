@@ -11,10 +11,31 @@ use syn::{
 };
 
 /// Keys that take `= expr`.
-const VALUES: [&str; 20] = [
-    "name", "threads", "sizes", "work", "needs", "order", "load", "load_key", "accepts", "emits",
-    "emits_at", "guess", "runs_on", "source", "launches", "crate", "variant", "wire", "commit",
+const VALUES: [&str; 24] = [
+    "name",
+    "threads",
+    "sizes",
+    "work",
+    "needs",
+    "order",
+    "load",
+    "load_key",
+    "accepts",
+    "emits",
+    "emits_at",
+    "guess",
+    "runs_on",
+    "source",
+    "launches",
+    "crate",
+    "variant",
+    "wire",
+    "commit",
     "shape",
+    "row_slice",
+    "stream_io",
+    "row_plan",
+    "slice_rows",
 ];
 
 /// Keys that stand alone.
@@ -307,6 +328,7 @@ pub fn derive(input: DeriveInput) -> Result<Tokens, Error> {
         let call = applied(e, &[quote!(self), quote!(output), quote!(form)]);
         quote!(fn emits_at(&self, output: usize, form: &dyn #krate::form::Load) -> bool { #call })
     });
+    let (row_plan, slice_rows) = row_slicing(&line, &krate)?;
     Ok(quote! {
         #[allow(clippy::all, unused_variables)]
         impl #krate::Kernel for #ty {
@@ -335,8 +357,110 @@ pub fn derive(input: DeriveInput) -> Result<Tokens, Error> {
             #overwrite
             #crosses
             #no_spare
+            #row_plan
+            #slice_rows
         }
     })
+}
+
+/// Optional `row_slice = (...)` or explicit `row_plan` / `slice_rows` hooks.
+fn row_slicing(line: &Line, krate: &Tokens) -> Result<(Option<Tokens>, Option<Tokens>), Error> {
+    let (rp_e, sr_e, sio_e) = (
+        line.expr("row_plan"),
+        line.expr("slice_rows"),
+        line.expr("stream_io"),
+    );
+    if let Some(e) = line.expr("row_slice") {
+        if rp_e.is_some() || sr_e.is_some() {
+            return Err(Error::new_spanned(
+                e,
+                "cannot combine row_slice with row_plan or slice_rows",
+            ));
+        }
+        let Expr::Tuple(t) = e else {
+            return Err(Error::new_spanned(
+                e,
+                "want `(field, align, min, rr, pr, pw[, out_len])`",
+            ));
+        };
+        let elems: Vec<&Expr> = t.elems.iter().collect();
+        if elems.len() != 6 && elems.len() != 7 {
+            return Err(Error::new_spanned(e, "want 6 or 7 tuple elements"));
+        }
+        let (sr_mask, sw_mask) = match sio_e {
+            Some(Expr::Tuple(st)) if st.elems.len() == 2 => {
+                let (a, b) = (&st.elems[0], &st.elems[1]);
+                (quote!(#a), quote!(#b))
+            }
+            Some(bad) => {
+                return Err(Error::new_spanned(
+                    bad,
+                    "want `(stream_reads, stream_writes)`",
+                ));
+            }
+            None => (quote!(0), quote!(0)),
+        };
+        let field = elems[0];
+        let (align, min_r, rr, pr, pw) = (elems[1], elems[2], elems[3], elems[4], elems[5]);
+        let pw_val = match pw {
+            Expr::Lit(syn::ExprLit {
+                lit: syn::Lit::Int(i),
+                ..
+            }) => i.base10_parse::<u16>().ok(),
+            _ => None,
+        };
+        if !matches!((elems.len(), pw_val), (6, Some(0)) | (7, Some(1))) {
+            return Err(Error::new_spanned(
+                pw,
+                "row_slice requires packed_writes = 0 (6-tuple) or 1 (7-tuple)",
+            ));
+        }
+        let lens = match elems.get(6) {
+            Some(f) => quote!(vec![(#f)(rows)]),
+            None => quote!(Vec::new()),
+        };
+        let rp = quote! {
+            fn row_plan(&self) -> Option<#krate::RowPlan> {
+                Some(#krate::RowPlan {
+                    rows: self.#field,
+                    align: #align,
+                    min_rows: #min_r,
+                    row_reads: #rr,
+                    packed_reads: #pr,
+                    packed_writes: #pw,
+                    stream_reads: #sr_mask,
+                    stream_writes: #sw_mask,
+                })
+            }
+        };
+        let sr = quote! {
+            fn slice_rows(&self, rows: usize) -> Option<(#krate::KernelRef, Vec<usize>)> {
+                let mut next = *self;
+                next.#field = rows;
+                Some((#krate::KernelRef::new(next), #lens))
+            }
+        };
+        return Ok((Some(rp), Some(sr)));
+    }
+    if let Some(bad) = sio_e {
+        return Err(Error::new_spanned(bad, "stream_io requires row_slice"));
+    }
+    if rp_e.is_some() != sr_e.is_some() {
+        let e = rp_e.or(sr_e).unwrap();
+        return Err(Error::new_spanned(
+            e,
+            "row_plan and slice_rows must be specified together",
+        ));
+    }
+    let rp = rp_e.map(|e| {
+        let call = applied(e, &[quote!(self)]);
+        quote!(fn row_plan(&self) -> Option<#krate::RowPlan> { #call })
+    });
+    let sr = sr_e.map(|e| {
+        let call = applied(e, &[quote!(self), quote!(rows)]);
+        quote!(fn slice_rows(&self, rows: usize) -> Option<(#krate::KernelRef, Vec<usize>)> { #call })
+    });
+    Ok((rp, sr))
 }
 
 /// `source`, else the kernel function's tree under `plan_<name>`.

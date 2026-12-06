@@ -78,6 +78,14 @@ fn rules_cover_graphs() {
         && v == "model.layers.1.mlp.shared_experts.gate_proj"));
     assert!(plain.iter().any(|(k, v)| k == "layers.2.moe.shared.gate"
         && v == "model.layers.2.block_sparse_moe.shared_experts.gate_proj"));
+    let mut tc = c;
+    tc.stack.taps = vec![1, 4];
+    let tg = stepper::<Moe>(&tc);
+    assert_eq!(tg.entries[0].outputs.len(), 3);
+    assert_eq!(
+        eval_dim(&tg.node(tg.entries[0].outputs[2].node).ty.shape.0[1], &tg),
+        256
+    );
 }
 
 fn eval_dim(d: &tessera_engine::DimExpr, g: &tessera_engine::Graph) -> usize {

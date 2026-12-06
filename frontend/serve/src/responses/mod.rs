@@ -632,6 +632,7 @@ struct Started {
     parser: Option<ResponseParser>,
     tools_on: bool,
     thinking: bool,
+    content: bool,
     parallel_tools: bool,
     tool_choice: ToolChoice,
     allowed_tools: Vec<String>,
@@ -708,7 +709,7 @@ fn start(
     if !active_tools.is_empty() && parser.as_ref().is_none_or(|p| !p.supports_tools()) {
         return Err(bad("this model does not support tool calling", "tools"));
     }
-    let parser = parser.map(|p| p.with_tools(active_tools));
+    let mut parser = parser.map(|p| p.with_tools(active_tools));
     let sampling = sampling(
         &model.default_sampling,
         req.temperature,
@@ -718,7 +719,9 @@ fn start(
         req.seed,
     )?;
     let asked = req.reasoning.as_ref().and_then(|r| r.effort.as_deref());
-    let (think, effort) = tessera_chat::choose_effort(None, asked, model.default_effort.as_deref());
+    let (mut think, mut effort) =
+        tessera_chat::choose_effort(None, asked, model.default_effort.as_deref());
+    crate::unframe_guided(format.is_some(), &mut parser, &mut think, &mut effort);
     let summary = req.reasoning.as_ref().and_then(|r| r.summary.clone());
     let msgs = to_messages(req.instructions.as_deref(), &input_items)?;
     let options = RenderOptions {
@@ -733,16 +736,8 @@ fn start(
     let off = think == Some(false) && tool_choice == ToolChoice::Auto;
     let off = (off, !active_tools.is_empty());
     let thinking_budget = crate::skip_thinking(model, off, &mut rendered, req.thinking_budget);
-    let mut thinking = parser
-        .as_ref()
-        .is_some_and(|p| p.starts_thinking(&rendered));
-    let (forced_prefix, guide_choice) = force_prefix(
-        model,
-        parser.as_ref(),
-        &mut rendered,
-        &mut thinking,
-        &tool_choice,
-    )?;
+    let (thinking, content, forced_prefix, guide_choice) =
+        force_prefix(model, parser.as_ref(), &mut rendered, &tool_choice)?;
     let prompt = model
         .tokens
         .encode_chat(&rendered)
@@ -762,6 +757,7 @@ fn start(
         raw: parser.is_some(),
         sampling,
         starts_thinking: thinking,
+        starts_content: content,
         tool_choice: guide_choice,
         thinking_budget,
         ..Params::default()
@@ -810,6 +806,7 @@ fn start(
         parser,
         tools_on: !active_tools.is_empty(),
         thinking,
+        content,
         parallel_tools: req.parallel_tool_calls.unwrap_or(true),
         tool_choice,
         allowed_tools: tools.names,

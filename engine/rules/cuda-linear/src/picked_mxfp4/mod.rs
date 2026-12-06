@@ -8,7 +8,7 @@ use tessera_linear::io::x_accepts;
 use tessera_lower::form::{Load as Stored, writable};
 use tessera_lower::sites;
 use tessera_lower::{
-    Draft, Kernel, Launch, Load, Ops, Read, Shape, Source, Step, T, Tree, load_key,
+    Draft, Kernel, Launch, Load, Ops, Read, Shape, Source, Step, T, Tree, load_key, plan_target,
 };
 
 const SRC: &str = include_str!("picked_mxfp4.cu");
@@ -29,7 +29,7 @@ tessera_device::device_module!(
     picked_mxfp4_source_with = Cuda("picked_mxfp4.kernel", SRC, crate::LINEAR_UTIL)
 );
 
-tessera_lower::knob_table! {
+tessera_knobs::knob_table! {
     kernel "cuda_picked_mxfp4" as PickedMx4Tune;
     group_min_rows = 16, knob 1..=4096;
     narrow_max_n = 256, knob 0..=1024;
@@ -438,7 +438,7 @@ fn propose_picked_mxfp4(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         first,
     )?;
 
-    let tune = PickedMx4Tune::of(&tree.knobs);
+    let tune = PickedMx4Tune::at(&tree.knobs, plan_target(tree, x_rows));
     let min_blocks = tune.min_blocks().map(|v| v as u32);
     let use_grouped = site.m >= tune.group_min_rows();
     if use_grouped

@@ -1,0 +1,17 @@
+# cargo deny check bans: Tessera builds as pure Rust, apart from GPU
+# kernels. These crates drive a C or C++ compiler from a build script.
+
+[graph]
+all-features = true
+
+[bans]
+multiple-versions = "allow"
+deny = [
+    { crate = "autotools", reason = "builds C code" },
+    { crate = "bindgen", reason = "needs libclang" },
+    { crate = "cc", reason = "builds C code" },
+    { crate = "cmake", reason = "builds C code" },
+    { crate = "cxx-build", reason = "builds C++ code" },
+    { crate = "nasm-rs", reason = "builds assembly with nasm" },
+    { crate = "openssl-src", reason = "builds C code" },
+]

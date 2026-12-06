@@ -46,7 +46,7 @@ tessera_device::device_module!(
     )
 );
 
-tessera_lower::knob_table! {
+tessera_knobs::knob_table! {
     kernel "picked_trellis_moe_prefill" as PrefillMoeTune;
     dual_ob, knob 0..=1, unset;
     prep_min_blocks, knob 1..=16, unset;
@@ -113,6 +113,7 @@ struct PfPrep2 {
     count: usize,
     repeat: usize,
     first: usize,
+    su_firsts: [usize; 2],
     mx8: bool,
     flags: u32,
     min_blocks: Option<u32>,
@@ -135,8 +136,8 @@ fn prep2_launches(p: &PfPrep2, step: &Step) -> Vec<Launch> {
         args: vec![
             step.read(0),
             step.read(1),
-            step.read(2),
-            step.read(3),
+            Arg::at(step.reads[2], p.su_firsts[0] * p.hidden),
+            Arg::at(step.reads[3], p.su_firsts[1] * p.hidden),
             step.read(if has_sg { 4 } else { 0 }),
             step.out(),
             Arg::count(p.rows),
@@ -212,35 +213,37 @@ const PF_FAST: [PfFast; 8] = pf_fast![
 /// Entry `slot` (fc1, dn1, dn2) for `codes`.
 fn pf_pick(slot: usize, codes: &[(u32, u32)], mx8: bool) -> (&'static str, bool, usize) {
     let pick = |pair: [&'static str; 2]| if mx8 { pair[0] } else { pair[1] };
-    if !mx8_codes(codes) {
-        return (
-            ["pf_fc1_k2", "pf_dn1_k2", "pf_dn2_k2"][slot],
-            true,
-            FC1_K4_SMEM,
-        );
-    }
+    let dn_pad = if slot > 0 { 544 } else { 0 };
     let (k2, book) = codes[0];
+    if !mx8_codes(codes) {
+        let smem = if k2 != 0 && codes.iter().all(|&c| c == (k2, book)) {
+            32_768 + 1_024 * k2 as usize + 768
+        } else {
+            FC1_K4_SMEM + dn_pad
+        };
+        return (["pf_fc1_k2", "pf_dn1_k2", "pf_dn2_k2"][slot], true, smem);
+    }
     if codes.iter().all(|&c| c == (k2, book)) {
         for (code, names, smem) in PF_FAST {
             if code == (book, k2) {
-                return (pick(names[slot]), false, smem);
+                return (pick(names[slot]), false, smem + dn_pad);
             }
         }
     }
     let names = if codes.iter().all(|&(_, b)| b == 2) {
         [
-            ["pf_fc1_pmcgx", "pf_fc1_pmcgx_f16"],
-            ["pf_dn1_pmcgx", "pf_dn1_pmcgx_f16"],
-            ["pf_dn2_pmcgx", "pf_dn2_pmcgx_f16"],
+            pf_fast!(@two "pf_fc1_", "pmcgx"),
+            pf_fast!(@two "pf_dn1_", "pmcgx"),
+            pf_fast!(@two "pf_dn2_", "pmcgx"),
         ]
     } else {
         [
-            ["pf_fc1_gen", "pf_fc1_gen_f16"],
-            ["pf_dn1_gen", "pf_dn1_gen_f16"],
-            ["pf_dn2_gen", "pf_dn2_gen_f16"],
+            pf_fast!(@two "pf_fc1_", "gen"),
+            pf_fast!(@two "pf_dn1_", "gen"),
+            pf_fast!(@two "pf_dn2_", "gen"),
         ]
     };
-    (pick(names[slot]), false, FC1_K4_SMEM)
+    (pick(names[slot]), false, FC1_K4_SMEM + dn_pad)
 }
 
 fn fc1_entry(k: &PfFc1) -> (&'static str, bool, usize) {
@@ -266,6 +269,7 @@ fn pf_source(
     kind: usize,
     entry: &'static str,
     k2_gen: bool,
+    codes: &[(u32, u32)],
     mx8: bool,
     blk_def: &'static str,
     min_blocks: Option<u32>,
@@ -276,6 +280,13 @@ fn pf_source(
     }
     if k2_gen {
         defs.push(("PF_ONLY_K2_GEN", 1));
+        let (k2, book) = codes[0];
+        if codes.iter().all(|&(_, b)| b == book) {
+            defs.push(("PF_K2_BOOK", book as usize));
+        }
+        if k2 != 0 && codes.iter().all(|&(k, _)| k == k2) {
+            defs.push(("PF_K2_BITS", k2 as usize));
+        }
     } else {
         push_pf_prune(&mut defs, entry);
     }
@@ -286,8 +297,9 @@ fn pf_source(
 }
 
 fn fc1_source(k: &PfFc1) -> Source {
+    let codes = [k.gate_code, k.up_code];
     let (entry, k2_gen, _) = fc1_entry(k);
-    pf_source(2, entry, k2_gen, k.mx8, "PF_FC1_BLK", k.min_blocks)
+    pf_source(2, entry, k2_gen, &codes, k.mx8, "PF_FC1_BLK", k.min_blocks)
 }
 
 /// Fused prefill gate+up matmuls, SwiGLU, and down rotation.
@@ -332,6 +344,7 @@ struct PfFc1 {
     ffn: usize,
     count: usize,
     first: usize,
+    scale_firsts: [usize; 3],
 }
 
 fn fc1_accepts(k: &PfFc1, input: usize, form: &dyn Stored) -> bool {
@@ -350,10 +363,10 @@ fn fc1_launches(k: &PfFc1, step: &Step) -> Vec<Launch> {
             step.read(0),
             step.read(1),
             step.read(2),
-            step.read(3),
+            Arg::at(step.reads[3], k.scale_firsts[0] * k.ffn),
             step.read(4),
-            step.read(5),
-            step.read(6),
+            Arg::at(step.reads[5], k.scale_firsts[1] * k.ffn),
+            Arg::at(step.reads[6], k.scale_firsts[2] * k.ffn),
             step.out(),
             Arg::count(k.rows),
             Arg::count(k.hidden),
@@ -413,8 +426,15 @@ fn down_entry(k: &PfDown) -> (&'static str, bool, usize) {
 
 fn down_source(k: &PfDown) -> Source {
     let (entry, k2_gen, _) = down_entry(k);
-    let kind = if k.dual_ob { 4 } else { 3 };
-    pf_source(kind, entry, k2_gen, k.mx8, "PF_DOWN_BLK", k.min_blocks)
+    pf_source(
+        if k.dual_ob { 4 } else { 3 },
+        entry,
+        k2_gen,
+        &[(k.dk2, k.dbook)],
+        k.mx8,
+        "PF_DOWN_BLK",
+        k.min_blocks,
+    )
 }
 
 /// Fused prefill down projection and Mix scatter-add.
@@ -460,6 +480,7 @@ struct PfDown {
     count: usize,
     k_top: usize,
     first: usize,
+    sv_first: usize,
 }
 
 fn down_accepts(k: &PfDown, input: usize, form: &dyn Stored) -> bool {
@@ -488,7 +509,7 @@ fn down_launches(k: &PfDown, step: &Step) -> Vec<Launch> {
             step.read(0),
             step.read(1),
             step.read(2),
-            step.read(3),
+            Arg::at(step.reads[3], k.sv_first * k.out_dim),
             step.read(4),
             step.read(sg_slot),
             step.out(),
@@ -638,6 +659,7 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 count: m.down.count,
                 repeat: m.gate.repeat,
                 first: m.down.first,
+                su_firsts: [m.gate.su_first, m.up.su_first],
                 mx8,
                 flags: prep_flags,
                 min_blocks: tune.prep_min_blocks().map(|v| v as u32),
@@ -660,6 +682,7 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 ffn: m.gate.n,
                 count: m.down.count,
                 first: m.down.first,
+                scale_firsts: [m.gate.sv_first, m.up.sv_first, m.down.su_first],
             },
             [
                 Read::Draft(1),
@@ -680,6 +703,7 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 count: m.down.count,
                 k_top: m.k_top,
                 first: m.down.first,
+                sv_first: m.down.sv_first,
                 dk2: m.dk2,
                 dbook: m.dbook,
                 mx8,

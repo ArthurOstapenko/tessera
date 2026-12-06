@@ -65,6 +65,8 @@ impl Engine {
         if let Some(lanes) = &mut self.lanes {
             lanes.set_pool(new_pages);
         }
+        self.pool_gen = self.pool_gen.wrapping_add(1);
+        self.runner.clear_stash();
         if self.control.as_ref().is_none_or(|c| c.rank() == 0) {
             eprintln!(
                 "tessera: resized paged KV pool {} -> {} rows",

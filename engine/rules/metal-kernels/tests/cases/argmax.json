@@ -1,0 +1,62 @@
+[
+  {
+    "name": "argmax_row_m4",
+    "graph": {"wide_top_k": {"max_rows": 32, "max_width": 513, "top_k": 1}},
+    "sizes": {"Rows": 6, "Context": 513},
+    "platform": {"mock": {"backend": "metal", "arch": "applegpu_g16g", "name": "Apple M4", "units": 10, "bandwidth": 120000000000.0, "msl_bfloat": true, "tensor_ops": true}},
+    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"pick": {"kernel": "argmax_row_metal", "entry": "argmax_row_mtl"}},
+    "tol": {"abs": 1e-05, "peak": 0.0}
+  },
+  {
+    "name": "argmax_split_m4",
+    "graph": {"wide_top_k": {"max_rows": 4, "max_width": 32771, "top_k": 1}},
+    "sizes": {"Rows": 1, "Context": 32771},
+    "platform": {"mock": {"backend": "metal", "arch": "applegpu_g16g", "name": "Apple M4", "units": 10, "bandwidth": 120000000000.0, "msl_bfloat": true, "tensor_ops": true}},
+    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"all": [{"pick": {"kernel": "argmax_part_metal", "entry": "argmax_part_mtl"}}, {"pick": {"kernel": "argmax_fin_metal", "entry": "argmax_fin_mtl"}}]},
+    "tol": {"abs": 1e-05, "peak": 0.0}
+  },
+  {
+    "name": "topk_select_wide_m4",
+    "graph": {"wide_top_k": {"max_rows": 6, "max_width": 4097, "top_k": 8}},
+    "sizes": {"Rows": 6, "Context": 4097},
+    "platform": {"mock": {"backend": "metal", "arch": "applegpu_g16g", "name": "Apple M4", "units": 10, "bandwidth": 120000000000.0, "msl_bfloat": true, "tensor_ops": true}},
+    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"pick": {"kernel": "topk_select_metal", "entry": "topk_select_mtl"}},
+    "tol": {"abs": 1e-05, "peak": 0.0}
+  },
+  {
+    "name": "topk_small_m4",
+    "graph": {"wide_top_k": {"max_rows": 6, "max_width": 513, "top_k": 8}},
+    "sizes": {"Rows": 4, "Context": 513},
+    "platform": {"mock": {"backend": "metal", "arch": "applegpu_g16g", "name": "Apple M4", "units": 10, "bandwidth": 120000000000.0, "msl_bfloat": true, "tensor_ops": true}},
+    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"pick": {"kernel": "topk_small_metal", "entry": "topk_small_mtl"}},
+    "tol": {"abs": 1e-05, "peak": 0.0}
+  }
+]

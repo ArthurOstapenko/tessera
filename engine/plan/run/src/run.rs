@@ -3,6 +3,7 @@
 use crate::held::Held;
 use crate::kernels::Pending;
 use crate::{Backed, Error, HostPool};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 use std::ops::Range;
@@ -14,7 +15,7 @@ use tessera_engine_settings::{Memory, Reads};
 use tessera_gpukit::Platform;
 use tessera_graph::DimName;
 use tessera_kv::{Move, PageCopy};
-use tessera_lower::form::{F32_FORM, Load};
+use tessera_lower::form::Load;
 use tessera_lower::{
     Arg, Extent, Filed, Knobs, Launch, Launching, Loaded, Plan, Shape, Share, Slot, Weight,
 };
@@ -456,6 +457,19 @@ pub trait Run {
         let snaps = &mut self.base_mut().host_snaps;
         snaps.retain(|&(s, id), _| s != slot || keep.contains(&id));
     }
+
+    /// Copies transient `(buffer, offset, bytes)` spans into a stash.
+    fn stash_spans(&mut self, _spans: &[(u32, usize, usize)]) -> Result<Option<u64>, Error> {
+        Ok(None)
+    }
+
+    /// Restores spans stashed under `token` into active plan buffers.
+    fn restore_spans(&mut self, _token: u64, _spans: &[(u32, usize, usize)]) -> Result<(), Error> {
+        Err(Error::Sizing)
+    }
+
+    /// Invalidates any suspended slice frame held by this runner.
+    fn clear_stash(&mut self) {}
 
     /// Takes up another plan. Weights and kept rows stay loaded.
     fn replan(&mut self, plan: &Plan) -> Result<(), Error>;
@@ -905,12 +919,11 @@ fn load_extra_packed<R: Run + ?Sized>(
             why,
         };
         let split = form.split(bytes).ok_or_else(|| what("no parts"))?;
-        let codes = form.codes().ok_or_else(|| what("no codes"))?;
         for l in extra {
             let at = l.part.ok_or_else(|| what("a whole slot beside parts"))? as usize;
-            let into: &dyn Load = if at == 0 { codes } else { F32_FORM };
+            let into = l.slot.form;
             let data = &split[at];
-            if into.bytes(l.slot.len) != data.len() || l.slot.form.name() != into.name() {
+            if into.bytes(l.slot.len) != data.len() {
                 let form = into.name();
                 return Err(Error::WeightSize { weight, form });
             }
@@ -958,17 +971,18 @@ fn parts<R: Run + ?Sized>(
         why,
     };
     let split = form.split(bytes).ok_or_else(|| what("no parts"))?;
-    let codes = form.codes().ok_or_else(|| what("no codes"))?;
     for l in loaded {
         let at = l.part.ok_or_else(|| what("a whole slot beside parts"))? as usize;
-        let into: &dyn Load = if at == 0 { codes } else { F32_FORM };
+        let into = l.slot.form;
         let data = match l.share {
-            Some(share) => share
-                .slice(into, &split[at], l.slot.len)
-                .ok_or_else(|| what("an uneven cut"))?,
-            None => split[at].clone(),
+            Some(share) => Cow::Owned(
+                share
+                    .slice(into, &split[at], l.slot.len)
+                    .ok_or_else(|| what("an uneven cut"))?,
+            ),
+            None => Cow::Borrowed(&*split[at]),
         };
-        if !fits_slot(into, l.slot, &data) || l.slot.form.name() != into.name() {
+        if !fits_slot(into, l.slot, &data) {
             let form = into.name();
             return Err(Error::WeightSize { weight, form });
         }

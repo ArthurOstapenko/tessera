@@ -1,0 +1,46 @@
+[
+  {
+    "name": "dflash_fixed",
+    "model": {},
+    "drafter": {"kind": "dflash", "unnormed": true},
+    "seeds": [11, 13],
+    "modes": ["single"],
+    "host_only": true,
+    "side": {"spec_len": {"fixed": 2}},
+    "asks": [{"prompt": [3, 9, 4, 11], "max_tokens": 10}],
+    "want": {"used": ["dflash"]}
+  },
+  {
+    "name": "dflash_adaptive",
+    "model": {},
+    "drafter": {"kind": "dflash", "unnormed": true},
+    "seeds": [11, 13],
+    "modes": ["single"],
+    "host_only": true,
+    "side": {"spec_len": {"adaptive": 3}},
+    "asks": [{"prompt": [3, 9, 4, 11], "max_tokens": 10}],
+    "want": {"used": ["dflash"]}
+  },
+  {
+    "name": "mtp_adaptive",
+    "model": {},
+    "seeds": [17, 19],
+    "depths": [3],
+    "modes": ["single"],
+    "host_only": true,
+    "side": {"spec_len": {"adaptive": 3}},
+    "asks": [{"prompt": [3, 9, 4, 11], "max_tokens": 10}],
+    "want": {"used": ["mtp"], "plan_hits": true}
+  },
+  {
+    "name": "dual",
+    "model": {},
+    "drafter": {"kind": "dual", "unnormed": true},
+    "seeds": [23, 13, 29],
+    "zeroed": ["target", "mtp"],
+    "modes": ["single"],
+    "host_only": true,
+    "asks": [{"prompt": [3, 9, 4, 11], "max_tokens": 12}, {"prompt": [3, 9, 4, 11], "max_tokens": 30}],
+    "want": {"used": ["dflash", "mtp", "switches"]}
+  }
+]

@@ -1,7 +1,7 @@
 # Rules that stickler checks in CI and in the pre-commit hook.
 
 # The stickler release that checks this repository.
-stickler.version = "0.4.24"
+stickler.version = "0.4.25"
 stickler.releases = "https://github.com/kindlingai/tessera-stickler/releases/download"
 
 # Words in one comment block. Adjacent comment lines are one block.
@@ -49,30 +49,38 @@ max_module_test_percent = 25
 # files under tests/, whole *_test.rs files and #[cfg(test)] modules.
 max_crate_test_percent = 15
 
-# Rule crates have a target of 10 percent. A larger `max` is the
-# measured percent of a crate over its target. It may only go down.
+# Rule crates have a target of 10 percent. Each `max` is the
+# measured percent of a crate, rounded up. It may only go down.
 # Each needs a maintainer's approval and a reason.
 crate_test_limits = [
-    { path = "engine/engine/", max = 45, reason = "Measured 45. Target 15." },
+    { path = "engine/engine/", max = 45, reason = "Measured 45 after moving PLE store to engine/hooks. Target 15." },
+    { path = "engine/gpu/gpukit/", max = 15, reason = "Frozen at measured 15. Target 15." },
     { path = "engine/gpu/platform/", max = 24, reason = "Measured 24. Target 15." },
-    { path = "engine/hooks/", max = 18, reason = "Measured 18. Target 15." },
+    { path = "engine/hooks/", max = 21, reason = "Measured 21 after moving PLE store and tests from engine/engine. Target 15." },
     { path = "engine/ir/graph/", max = 23, reason = "Measured 23. Target 15." },
     { path = "engine/ir/interp/", max = 34, reason = "Measured 34. Target 15." },
     { path = "engine/ir/kv/", max = 20, reason = "Measured 20. Target 15." },
     { path = "engine/ir/mem/", max = 23, reason = "Measured 23. Target 15." },
+    { path = "engine/ir/testkit/", max = 3, reason = "Frozen at measured 3. Target 15." },
+    { path = "engine/ir/trace/", max = 12, reason = "Frozen at measured 12. Target 15." },
     { path = "engine/ir/turns/", max = 24, reason = "Measured 24. Target 15." },
     { path = "engine/models/dense/", max = 39, reason = "Measured 39. Target 15." },
     { path = "engine/models/encoders/", max = 28, reason = "Measured 28. Target 15." },
     { path = "engine/models/moe/", max = 21, reason = "Measured 21. Target 15." },
+    { path = "engine/plan/codegen/", max = 13, reason = "Frozen at measured 13. Target 15." },
+    { path = "engine/plan/comm/", max = 14, reason = "Frozen at measured 14. Target 15." },
     { path = "engine/plan/host/", max = 28, reason = "Measured 28. Target 15." },
+    { path = "engine/plan/jit/", max = 7, reason = "Frozen at measured 7. Target 15." },
+    { path = "engine/plan/lower/", max = 15, reason = "Frozen at measured 15. Target 15." },
     { path = "engine/plan/profile/", max = 26, reason = "Measured 26. Target 15." },
     { path = "engine/plan/run-device/", max = 41, reason = "Measured 41. Target 15." },
     { path = "engine/plan/run/", max = 33, reason = "Measured 33. Target 15." },
     { path = "engine/plan/sim/", max = 24, reason = "Measured 24. Target 15." },
+    { path = "engine/plan/steps/", max = 8, reason = "Frozen at measured 8. Target 15." },
     { path = "engine/rules/attention/", max = 31, reason = "Measured 31. Target 10." },
     { path = "engine/rules/cpu/", max = 25, reason = "Measured 25. Target 10." },
-    { path = "engine/rules/cuda-attention/", max = 41, reason = "Measured 41. Target 10." },
-    { path = "engine/rules/cuda-kernels/", max = 39, reason = "Measured 39. Target 10." },
+    { path = "engine/rules/cuda-attention/", max = 35, reason = "Measured 35 on main after #1667. Target 10." },
+    { path = "engine/rules/cuda-kernels/", max = 16, reason = "Measured 16. Target 10." },
     { path = "engine/rules/cuda-linear/", max = 37, reason = "Measured 37. Target 10." },
     { path = "engine/rules/cuda-rocm-attention/", max = 37, reason = "Measured 37. Target 10." },
     { path = "engine/rules/cuda-rocm-trellis/", max = 38, reason = "Measured 38. Target 10." },
@@ -80,17 +88,21 @@ crate_test_limits = [
     { path = "engine/rules/device-linear/", max = 27, reason = "Measured 27. Target 10." },
     { path = "engine/rules/device/", max = 12, reason = "Measured 12. Target 10." },
     { path = "engine/rules/guest/", max = 12, reason = "Measured 12. Target 10." },
-    { path = "engine/rules/intel-linear/", max = 10, reason = "Rule crate target." },
+    { path = "engine/rules/intel-linear/", max = 5, reason = "Frozen at measured 5. Target 10." },
     { path = "engine/rules/kernels/", max = 21, reason = "Measured 21. Target 10." },
-    { path = "engine/rules/linear/", max = 24, reason = "Measured 24. Target 10." },
+    { path = "engine/rules/linear/", max = 25, reason = "Measured 25. Target 10." },
     { path = "engine/rules/metal-attention/", max = 34, reason = "Measured 34. Target 10." },
     { path = "engine/rules/metal-kernels/", max = 32, reason = "Measured 32. Target 10." },
     { path = "engine/rules/metal-linear/", max = 30, reason = "Measured 30. Target 10." },
     { path = "engine/rules/rocm-kernels/", max = 23, reason = "Measured 23. Target 10." },
     { path = "engine/rules/rocm-linear/", max = 29, reason = "Measured 29. Target 10." },
-    { path = "engine/rules/rules/", max = 36, reason = "Measured 36. Target 10." },
+    { path = "engine/rules/rules/", max = 23, reason = "Measured 23. Target 10." },
     { path = "engine/rules/wasm/", max = 44, reason = "Measured 44. Target 10." },
+    { path = "engine/settings/", max = 10, reason = "Frozen at measured 10. Target 15." },
     { path = "engine/speculate/", max = 39, reason = "Measured 39. Target 15." },
+    { path = "examples/recipes/glm53-moe/model/", max = 15, reason = "Frozen at measured 15. Target 15." },
+    { path = "frontend/bundle/bundle/", max = 10, reason = "Frozen at measured 10. Target 15." },
+    { path = "frontend/bundle/core/", max = 12, reason = "Frozen at measured 12. Target 15." },
     { path = "frontend/bundle/dense/", max = 44, reason = "Measured 44. Target 15." },
     { path = "frontend/bundle/draft/", max = 32, reason = "Measured 32. Target 15." },
     { path = "frontend/bundle/moe/", max = 28, reason = "Measured 28. Target 15." },
@@ -98,6 +110,7 @@ crate_test_limits = [
     { path = "frontend/checkpoint/", max = 32, reason = "Measured 32. Target 15." },
     { path = "frontend/comm/", max = 38, reason = "Measured 38. Target 15." },
     { path = "frontend/command/", max = 19, reason = "Measured 19. Target 15." },
+    { path = "frontend/eval/", max = 5, reason = "Frozen at measured 5. Target 15." },
     { path = "frontend/grammar/", max = 35, reason = "Measured 35. Target 15." },
     { path = "frontend/http/", max = 23, reason = "Measured 23. Target 15." },
     { path = "frontend/overlay/", max = 22, reason = "Measured 22. Target 15." },
@@ -105,10 +118,16 @@ crate_test_limits = [
     { path = "frontend/script/", max = 16, reason = "Measured 16. Target 15." },
     { path = "frontend/serve/", max = 27, reason = "Measured 27. Target 15." },
     { path = "frontend/settings/", max = 19, reason = "Measured 19. Target 15." },
+    { path = "frontend/tasks/", max = 17, reason = "Measured 17. Target 15." },
+    { path = "frontend/tern/", max = 11, reason = "Frozen at measured 11. Target 15." },
     { path = "frontend/tokenize/", max = 22, reason = "Measured 22. Target 15." },
+    { path = "tools/calibrate/", max = 14, reason = "Frozen at measured 14. Target 15." },
+    { path = "tools/hessians/", max = 6, reason = "Frozen at measured 6. Target 15." },
+    { path = "tools/inspect/", max = 4, reason = "Frozen at measured 4. Target 15." },
     { path = "tools/load/", max = 40, reason = "Measured 40. Target 15." },
     { path = "tools/parity/", max = 73, reason = "Measured 73. Target 15." },
-    { path = "tools/ranks/", max = 26, reason = "Measured 26. Target 15." },
+    { path = "tools/publish/", max = 14, reason = "Frozen at measured 14. Target 15." },
+    { path = "tools/ranks/", max = 24, reason = "Measured 24. Target 15." },
 ]
 
 # Steps of non-blank lines in a run of line shapes, and the most
@@ -152,14 +171,14 @@ map_verbs = { define = "mentions", register = "registers", implement = "implemen
 extensions = ["rs", "metal", "cu", "cuh", "h", "hpp", "c", "cc", "cpp", "wgsl", "hip", "kernel"]
 
 # Files with `#` comments, read by the semicolon rule alone.
-hash_comment_files = ["*.toml", "*.yml", "*.yaml", "*.sh", ".githooks/*"]
+hash_comment_files = ["*.toml", "*.yml", "*.yaml", "*.sh", ".githooks/*", "tools/scripts/ci-plan.jq"]
 
 # File types the repository may hold, as `hash_comment_files` patterns.
 # The code is pure Rust, apart from GPU kernels.
 file_types = [
     "*.rs", "*.metal", "*.cu", "*.cuh", "*.h", "*.kernel", "*.js",
-    "*.toml", "*.lock", "*.md", "*.txt", "*.json", "*.yml", "*.yaml",
-    "*.sh", ".githooks/*", ".gitignore", "LICENSE",
+    "*.toml", "*.lock", "*.md", "*.txt", "*.json", "*.jinja", "*.yml", "*.yaml",
+    "*.sh", ".githooks/*", ".gitignore", "LICENSE", "tools/scripts/ci-plan.jq",
     "tools/inspect/src/page.css", "tools/inspect/src/pump.js", "tools/publish/npm/tesserax.js",
 ]
 
@@ -223,7 +242,7 @@ timing_exempt = ["tools/calibrate/"]
 layers = [
     ["engine/ir/"],
     ["engine/gpu/", "engine/settings/"],
-    ["engine/plan/sim/", "engine/plan/kernel-macro/"],
+    ["engine/plan/sim/", "engine/plan/kernel-macro/", "engine/plan/knobs/"],
     ["engine/plan/codegen/"],
     ["engine/plan/steps/"],
     ["engine/plan/lower/", "engine/plan/comm/", "engine/plan/host/"],

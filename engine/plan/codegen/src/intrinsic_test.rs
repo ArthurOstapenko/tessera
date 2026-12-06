@@ -124,6 +124,10 @@ fn hip_fast_intrinsics() {
     let exp = call(Intrinsic::Exp).text().render(Dialect::Cuda);
     assert!(exp.contains("#define f_exp(x) __expf(x)"));
     assert!(exp.contains("#define f_exp(x) expf(x)"));
+    let cos = call(Intrinsic::Cos).text().render(Dialect::Cuda);
+    assert!(cos.contains("#define f_cos(x) cosf(x)"));
+    assert!(cos.contains("#define f_cos(x) f_trig(x, 0)"));
+    assert!(cos.contains("#define f_sin(x) f_trig(x, 1)"));
     let round = call(Intrinsic::RoundF16).text().render(Dialect::Cuda);
     assert!(round.contains("(float)(_Float16)fminf(fmaxf(x, -65504.0f), 65504.0f)"));
     let e4m3 = call(Intrinsic::E4M3).text().render(Dialect::Cuda);

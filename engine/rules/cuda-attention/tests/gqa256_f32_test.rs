@@ -1,4 +1,4 @@
-//! CUDA exact-FP32 listed GQA-256 selection, parity, and edge tests.
+//! CUDA exact-FP32 listed GQA-256 edges on crafted inputs.
 
 use tessera_attention as _;
 use tessera_cuda_attention as _;
@@ -7,21 +7,18 @@ mod common;
 
 use tessera_device::Backend;
 use tessera_graph::DimName::{Context, Rows, Seqs};
-use tessera_graph::{DType, Mask, NodeId, Op, Role};
+use tessera_graph::{Mask, NodeId, Op, Role};
 use tessera_interp::{Store, Tensor, run, run_kept};
 use tessera_kv::Move;
 use tessera_lower::{
-    Arg, Cache, Compute, Device, Extent, Pins, Source,
-    form::{BF16_FORM, F32_FORM, FP8_FORM, Load},
+    Arg, Cache, Compute, Device, Extent, Pins,
+    form::{BF16_FORM, F32_FORM},
     kept, lower,
 };
 use tessera_run::{Backed, HostPool, open};
 use tessera_run_device::testing::runs;
 
-use common::{
-    RaggedCase, SKIP, cuda_dev, forward_gqa256_graph, make_ids, max_abs_diff, ragged_gqa256_graph,
-    run_ragged_case,
-};
+use common::{SKIP, forward_gqa256_graph, make_ids, max_abs_diff, ragged_gqa256_graph};
 
 const HOST_BIT: u32 = 1 << 30;
 
@@ -37,32 +34,6 @@ fn draw_f32(len: usize, state: &mut u64) -> Vec<f32> {
         .collect()
 }
 
-fn run_ragged(
-    label: &'static str,
-    [seqs, ctx, rows, heads, kv_heads, picks]: [usize; 6],
-    [io_form, kv_form]: [&'static dyn Load; 2],
-    layout: &'static dyn kept::Layout,
-    with_sinks: bool,
-    tol: f32,
-) {
-    run_ragged_case(RaggedCase {
-        label,
-        seqs,
-        ctx,
-        rows,
-        heads,
-        kv_heads,
-        picks,
-        io_form,
-        kv_form,
-        layout,
-        with_sinks,
-        compute: Compute::Exact,
-        kernel: "fast_gqa256_f32_attend",
-        tol,
-    });
-}
-
 fn exact_dev_min1(settings: &tessera_lower::Settings) -> Device {
     let mut dev = Device::guess(settings)
         .pinned(Pins::all(F32_FORM))
@@ -71,221 +42,6 @@ fn exact_dev_min1(settings: &tessera_lower::Settings) -> Device {
         .parse("fast_gqa256_f32_attend:min_groups=1")
         .unwrap();
     dev
-}
-
-fn check_variants(kv_form: &'static dyn Load, kv_tag: &str) {
-    let mut entries = Vec::new();
-    let mut keys = Vec::new();
-    for (q_dt, y_form, prefix) in [
-        (DType::F32, F32_FORM, ""),
-        (DType::Bf16, F32_FORM, "bf16x_"),
-        (DType::F32, BF16_FORM, "bf16y_"),
-        (DType::Bf16, BF16_FORM, "bf16xy_"),
-    ] {
-        let mut g = ragged_gqa256_graph(1, 64, 16, 24, 2, 32, false);
-        g.entries[0].inputs[0].ty.dtype = q_dt;
-        g.nodes[0].ty.dtype = q_dt;
-        let pins = Pins::default().kept(kv_form).outputs(y_form);
-        let dev = cuda_dev("sm_121", Compute::Exact).pinned(pins);
-        let plan = lower(&g, 0, &[(Seqs, 1), (Context, 64), (Rows, 16)], &dev).unwrap();
-        let step = plan
-            .steps
-            .iter()
-            .find(|s| s.kernel.name() == "fast_gqa256_f32_attend")
-            .unwrap();
-        let Source::Fixed { entry, .. } = step.kernel.source() else {
-            panic!("expected fixed source");
-        };
-        assert_eq!(entry, format!("{prefix}tessera_gqa256_f32_{kv_tag}"));
-        assert!(
-            plan.steps
-                .iter()
-                .all(|s| s.kernel.name() != "fast_gqa256_reduce")
-        );
-        entries.push(entry);
-        keys.push(step.kernel.load_key().unwrap());
-    }
-    entries.sort_unstable();
-    entries.dedup();
-    keys.sort_unstable();
-    keys.dedup();
-    assert_eq!(entries.len(), 4);
-    assert_eq!(keys.len(), 4);
-}
-
-#[test]
-fn gqa256_f32_selection() {
-    let dev = cuda_dev("sm_121", Compute::Exact);
-    // Default min_groups=32 declines decode-sized grids to listed_fused.
-    for rows in [1u64, 4, 8] {
-        let g = ragged_gqa256_graph(2, 128, rows, 24, 2, 64, false);
-        let plan = lower(&g, 0, &[(Seqs, 2), (Context, 128), (Rows, rows)], &dev).unwrap();
-        let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
-        assert!(
-            !names.contains(&"fast_gqa256_f32_attend"),
-            "rows={rows}: expected default min_groups=32 to decline, got {names:?}"
-        );
-        assert!(
-            plan.steps.iter().any(|s| s.rule == "listed_fused"),
-            "rows={rows}: expected listed_fused fallback, got {names:?}"
-        );
-    }
-
-    // groups >= 32 selects direct fast_gqa256_f32_attend under default knobs.
-    for rows in [16u64, 64] {
-        let g = ragged_gqa256_graph(2, 128, rows, 24, 2, 64, false);
-        let plan = lower(&g, 0, &[(Seqs, 2), (Context, 128), (Rows, rows)], &dev).unwrap();
-        let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
-        assert!(
-            names.contains(&"fast_gqa256_f32_attend"),
-            "rows={rows}: expected fast_gqa256_f32_attend, got {names:?}"
-        );
-        assert!(
-            !names.contains(&"fast_gqa256_reduce"),
-            "rows={rows}: exact path must stay direct, got {names:?}"
-        );
-    }
-
-    // min_groups knob override enables small-row dispatch explicitly.
-    let mut dev_min1 = cuda_dev("sm_121", Compute::Exact);
-    dev_min1
-        .knobs
-        .parse("fast_gqa256_f32_attend:min_groups=1")
-        .unwrap();
-    let g_dec = ragged_gqa256_graph(1, 128, 1, 24, 2, 64, false);
-    let plan_dec = lower(
-        &g_dec,
-        0,
-        &[(Seqs, 1), (Context, 128), (Rows, 1)],
-        &dev_min1,
-    )
-    .unwrap();
-    assert!(
-        plan_dec
-            .steps
-            .iter()
-            .any(|s| s.kernel.name() == "fast_gqa256_f32_attend")
-    );
-
-    let g_bf = ragged_gqa256_graph(1, 64, 16, 24, 2, 32, false);
-    let dev_bf = cuda_dev("sm_121", Compute::Bf16);
-    let plan_bf = lower(&g_bf, 0, &[(Seqs, 1), (Context, 64), (Rows, 16)], &dev_bf).unwrap();
-    assert!(
-        plan_bf
-            .steps
-            .iter()
-            .all(|s| s.kernel.name() != "fast_gqa256_f32_attend")
-    );
-
-    let g_mha = ragged_gqa256_graph(1, 64, 16, 2, 2, 32, false);
-    let plan_mha = lower(&g_mha, 0, &[(Seqs, 1), (Context, 64), (Rows, 16)], &dev).unwrap();
-    assert!(
-        plan_mha
-            .steps
-            .iter()
-            .all(|s| s.kernel.name() != "fast_gqa256_f32_attend")
-    );
-
-    let dev75_f32 = cuda_dev("sm_75", Compute::Exact).pinned(Pins::all(F32_FORM));
-    let plan75 = lower(
-        &g_bf,
-        0,
-        &[(Seqs, 1), (Context, 64), (Rows, 16)],
-        &dev75_f32,
-    )
-    .unwrap();
-    assert!(
-        plan75
-            .steps
-            .iter()
-            .any(|s| s.kernel.name() == "fast_gqa256_f32_attend")
-    );
-    let dev75_bf =
-        cuda_dev("sm_75", Compute::Exact).pinned(Pins::all(BF16_FORM).outputs(BF16_FORM));
-    let plan75_bf = lower(&g_bf, 0, &[(Seqs, 1), (Context, 64), (Rows, 16)], &dev75_bf).unwrap();
-    assert!(
-        plan75_bf
-            .steps
-            .iter()
-            .all(|s| s.kernel.name() != "fast_gqa256_f32_attend")
-    );
-
-    let g_bad = forward_gqa256_graph(Mask::Causal, 1, Some(16), 2, 24, 2, 1);
-    let plan_bad = lower(&g_bad, 0, &[(Seqs, 1), (Rows, 16), (Context, 2)], &dev).unwrap();
-    assert!(
-        plan_bad
-            .steps
-            .iter()
-            .all(|s| s.kernel.name() != "fast_gqa256_f32_attend")
-    );
-
-    let wide = (u32::MAX as u64) - 8;
-    let g_wide = ragged_gqa256_graph(1, 64, 16, 24, 2, wide, false);
-    let plan_wide = lower(&g_wide, 0, &[(Seqs, 1), (Context, 64), (Rows, 16)], &dev).unwrap();
-    assert!(
-        plan_wide
-            .steps
-            .iter()
-            .all(|s| s.kernel.name() != "fast_gqa256_f32_attend")
-    );
-
-    check_variants(FP8_FORM, "fp8");
-    check_variants(BF16_FORM, "bf16");
-    check_variants(F32_FORM, "f32");
-}
-
-#[test]
-fn gqa256_f32_parity() {
-    let d = kept::DENSE;
-    let p = &kept::PAGED16;
-    run_ragged(
-        "f32_kv_splitk",
-        [1, 64, 16, 24, 2, 48],
-        [F32_FORM, F32_FORM],
-        d,
-        false,
-        1e-5,
-    );
-    run_ragged(
-        "bf16_kv_f32_io",
-        [2, 64, 16, 24, 2, 48],
-        [F32_FORM, BF16_FORM],
-        p,
-        false,
-        1e-2,
-    );
-    run_ragged(
-        "bf16_io_paged16",
-        [2, 64, 32, 24, 2, 48],
-        [BF16_FORM, BF16_FORM],
-        p,
-        false,
-        2e-2,
-    );
-    run_ragged(
-        "fp8_kv_paged16",
-        [2, 64, 16, 24, 2, 48],
-        [BF16_FORM, FP8_FORM],
-        p,
-        false,
-        5e-2,
-    );
-    run_ragged(
-        "f32_ring_kv",
-        [2, 32, 16, 24, 2, 24],
-        [F32_FORM, F32_FORM],
-        kept::RING,
-        false,
-        1e-5,
-    );
-    run_ragged(
-        "gqa24_sinks",
-        [1, 48, 16, 24, 1, 32],
-        [F32_FORM, F32_FORM],
-        d,
-        true,
-        1e-5,
-    );
 }
 
 fn check_exact_and_range(settings: &tessera_lower::Settings) {

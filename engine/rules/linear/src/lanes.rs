@@ -23,7 +23,7 @@ const SPLIT_ROWS: usize = 16;
 /// Columns one SIMD group sums when the rows split.
 const COLS: usize = 4;
 
-tessera_lower::knob_table! {
+tessera_knobs::knob_table! {
     kernel "lanes";
     max_rows = ROWS, knob 1..=64;
     split, knob 0..=1, unset;
@@ -222,7 +222,7 @@ impl Lanes {
     }
 
     fn key(&self) -> u64 {
-        let key = (self.rows.cap, self.ahead);
+        let key = (self.rows.cap, self.ahead, self.lanes);
         match self.rows.split {
             true => self.product.rows_key(self.rows, (key, self.rows.cols)),
             false => self.product.rows_key(self.rows, key),
@@ -286,11 +286,21 @@ fn lanes_load(k: &Lanes, _: usize) -> Option<Load> {
     let loads = 1 + usize::from(form.pairs() > 0);
     let bytes = form.bytes(WIDE as usize) * loads;
     let chunks = k.product.chunks(k.rows);
+    let mut trip = k.product.trip(k.variant(), || k.tree());
+    if form.name() == "mxfp8" {
+        // Each mxfp8 load4 issues 5 strided byte loads.
+        let w_loads = if k.rows.split { k.rows.cols } else { 1 } as f64;
+        let total = trip.loads + 4.0 * w_loads;
+        trip.fresh = trip.fresh * (trip.loads - w_loads).max(0.0) / total;
+        trip.width = (trip.width * trip.loads + 0.875 * w_loads) / total;
+        trip.loads = total;
+        trip.decode += 28.0 * w_loads;
+    }
     Some(Load {
         threads: k.groups() * k.lanes,
         group: 256,
         trips: depth.div_ceil(k.lanes * WIDE as usize * loads) as f64,
-        trip: k.product.trip(k.variant(), || k.tree()),
+        trip,
         reads: k.product.chunk_reads(chunks),
         written: out_form.bytes(m * n) as f64,
         flight: (bytes * k.ahead as usize) as f64,

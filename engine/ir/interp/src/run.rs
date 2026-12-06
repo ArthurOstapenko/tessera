@@ -311,7 +311,7 @@ fn kept_split(
 }
 
 /// Rank `r`'s part of a `whole` axis.
-fn part(
+pub(crate) fn part(
     parts: &Parts,
     axis: u32,
     groups: u32,
@@ -333,7 +333,7 @@ fn weight(w: &Tensor) -> Result<Tensor, Error> {
 }
 
 /// Rank `r`'s group `(ep, tp_rank, ep_rank)` in `parts`.
-fn group_of(parts: &Parts, tp: u32, r: usize) -> Result<(usize, usize, usize), Error> {
+pub(crate) fn group_of(parts: &Parts, tp: u32, r: usize) -> Result<(usize, usize, usize), Error> {
     parts.group(tp, r).ok_or_else(|| {
         let msg = format!("group tp {tp} does not fit {:?}", parts.0);
         Error::Mismatch(msg)
@@ -372,6 +372,10 @@ fn share<'w>(
                 tp_rank,
             )?;
             Ok(Cow::Owned(slice(&cur, axis as usize, first, count)))
+        }
+        Placement::Overlap { extra } => {
+            let (first, count) = crate::balance::overlap_part(parts, w.shape[0], extra, r)?;
+            Ok(Cow::Owned(slice(w, 0, first, count)))
         }
         _ => Ok(Cow::Borrowed(w)),
     }
@@ -417,6 +421,23 @@ fn gather_rows(parts: &[Tensor]) -> Result<Tensor, Error> {
 }
 
 /// `args`, with whole ones cut to rank `r`'s rows.
+fn slice_k<'a>(
+    x_ty: &tessera_graph::TensorType,
+    w_ty: &tessera_graph::TensorType,
+    x: &'a Tensor,
+    parts: &Parts,
+    r: usize,
+) -> Cow<'a, Tensor> {
+    if let (Placement::Replicated, Placement::Split { axis: 1, groups }) =
+        (x_ty.placement, w_ty.placement)
+        && w_ty.rank() == 2
+        && let Some((s, c)) = parts.split_part(*x.shape.last().expect("rank"), groups, r)
+    {
+        return Cow::Owned(slice(x, x.shape.len() - 1, s, c));
+    }
+    Cow::Borrowed(x)
+}
+
 fn own_args<'a>(
     g: &Graph,
     n: &Node,
@@ -432,6 +453,13 @@ fn own_args<'a>(
     let lead = owned.map(|a| (&ty(a).shape.0[0], n.args.iter().position(|b| b == a)));
     let mut out = Vec::with_capacity(args.len());
     for (at, (a, t)) in n.args.iter().zip(args).enumerate() {
+        if at == 0 && n.op == Op::Matmul && n.args.len() >= 2 {
+            let k = slice_k(ty(a), ty(&n.args[1]), t, parts, r);
+            if matches!(k, Cow::Owned(_)) {
+                out.push(k);
+                continue;
+            }
+        }
         let whole = ty(a).placement == Placement::Replicated;
         let shared = lead.filter(|(rows, _)| whole && ty(a).shape.0.first() == Some(*rows));
         out.push(match shared {
@@ -538,6 +566,11 @@ fn run_on(
                 want[axis as usize] = part(parts, axis, groups, whole[axis as usize], r)?.1;
             }
         }
+        if let Placement::Overlap { extra } = n.ty.placement {
+            for (r, want) in wants.iter_mut().enumerate() {
+                want[0] = crate::balance::overlap_part(parts, whole[0], extra, r)?.1;
+            }
+        }
         if let Placement::Group {
             axis,
             tp,
@@ -574,7 +607,8 @@ fn run_on(
                 let gather = g.node(w);
                 let table = [value(&gather.args[0]), value(&gather.args[1])];
                 let first = first_row(g, gather, &sizes, parts, r)?;
-                outs.push(cpu::matmul_picked(&num, value(&x), table, first)?);
+                let x_cow = slice_k(&g.node(x).ty, &gather.ty, value(&x), parts, r);
+                outs.push(cpu::matmul_picked(&num, &x_cow, table, first)?);
                 continue;
             }
             let args: Vec<&Tensor> = n.args.iter().map(value).collect();
@@ -693,6 +727,9 @@ fn run_on(
                     let k = *wants[r].last().expect("verified rank");
                     cpu::top_k(args[0], k, first, whole_col)?
                 }
+                Op::Select(Select::Balance { experts, extra }) => {
+                    crate::balance::balance(args[0], *experts as usize, *extra, parts, r)?
+                }
                 Op::Row(row) if joins(row).is_some() => {
                     let at = joins(row).expect("found");
                     ctx(r, 0).stages(&num, &row.0[..at], &args)?
@@ -746,31 +783,7 @@ fn run_on(
 
 /// The first table row a gather holds on rank `r`.
 fn first_row(g: &Graph, n: &Node, sizes: &Sizes, parts: &Parts, r: usize) -> Result<usize, Error> {
-    let table = n.args.first().map(|a| g.node(*a));
-    match table {
-        Some(t) if matches!(n.op, Op::Select(Select::Gather)) => match t.ty.placement {
-            Placement::Split { axis: 0, groups } => {
-                Ok(part(parts, 0, groups, sizes.shape(&t.ty.shape)?[0], r)?.0)
-            }
-            Placement::Group {
-                tp,
-                outer: Outer::Split,
-                ..
-            } => {
-                let (ep, _, ep_rank) = group_of(parts, tp, r)?;
-                Ok(part(
-                    &Parts::even(ep),
-                    0,
-                    0,
-                    sizes.shape(&t.ty.shape)?[0],
-                    ep_rank,
-                )?
-                .0)
-            }
-            _ => Ok(0),
-        },
-        _ => Ok(0),
-    }
+    crate::balance::first_row(g, n, parts, r, |t| Ok(sizes.shape(&t.ty.shape)?[0]))
 }
 
 /// Global `(first, whole)` for a split select op.
@@ -935,6 +948,7 @@ impl Context<'_> {
                 let width = args[0].rows().1;
                 cpu::top_k(args[0], self.sizes.expr(k)?, 0, width)
             }
+            Op::Select(Select::Balance { .. }) => Ok(args[0].clone()),
             Op::Append(_) => lacks("kept rows outside a launch"),
             Op::View(View::Concat) => concat(args[0], args[1]),
             Op::View(v) => self.view(v, args[0]),

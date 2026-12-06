@@ -2,7 +2,7 @@ use crate::block_test::same_part;
 use crate::form::Form;
 use crate::trellis::{
     Codebook, HEAD, INPUT_SIDE, MIX_ROW, MIX_TABLE, TRELLIS_K2, TRELLIS_K2_ROT, TRELLIS_MIX_PMCGX,
-    alloc_mixed, form_for, mixed_for, packed, parse_form, parse_mix_form, rotated,
+    alloc_mixed, form_for, mixed_for, packed, parse_form, parse_form_half, parse_mix_form, rotated,
 };
 use tessera_graph::F16;
 
@@ -177,6 +177,9 @@ fn mix_names_parse() {
     assert_eq!(parse_form("trellis_k3_pmcgx"), Some((3, 2)));
     assert_eq!(parse_form("trellis_k3_pmul1x"), Some((3, 4)));
     assert_eq!(parse_form("trellis_k3_pmul1x_f16"), None);
+    assert_eq!(parse_form_half("trellis_k6_mul1_f16"), Some((12, 5)));
+    assert_eq!(parse_form_half("trellis_k6_mul1"), None);
+    assert_eq!(parse_form("trellis_k5_mul1_f16"), None);
 }
 
 /// Validates mixed-width bounds, widths, offsets, and geometry.

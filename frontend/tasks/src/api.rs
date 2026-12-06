@@ -107,6 +107,8 @@ pub struct Params {
     pub sequence: Sequence,
     /// Whether the prompt leaves a think block open.
     pub starts_thinking: bool,
+    /// Whether the prompt leaves a framed content block open.
+    pub starts_content: bool,
     /// Top alternative logprobs per generated token. `None` disables logprobs.
     pub logprobs: Option<usize>,
     /// Tool-calling requirement for this answer.
@@ -204,6 +206,8 @@ pub fn text_logprobs(entries: &[StepLogprob]) -> serde_json::Value {
 pub enum Step {
     /// Log-probability entry for the next token step.
     Logprob(StepLogprob),
+    /// Speculative decoding totals for this answer.
+    Spec(tessera_engine::SpecStats),
     /// A token, and the text it lets out, maybe none.
     Token { id: u32, text: String },
     /// Buffered text released from an earlier generated token.

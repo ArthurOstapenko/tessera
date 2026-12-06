@@ -2,54 +2,19 @@
 
 use tessera_engine::comm::Transport;
 use tessera_engine::kv::{KvConfig, StoreStats};
-use tessera_engine::testing::{float_weights, loopback_links, open_engine, two_place};
-use tessera_engine::{Batch, DType, Engine, Event, Fair, Graph, Pick, Request, Tensor};
+use tessera_engine::testing::{
+    float_weights, loopback_links, open_engine, run_reuse, toy_decoder, two_place,
+};
+use tessera_engine::{DType, Engine, Graph, Pick, Tensor};
 use tessera_lower::form::BF16_FORM;
 use tessera_lower::{Compute, Draft, Pins, Propose, Recipe, Rule, Settings, T, Tree, Wires, kept};
-use tessera_models::decoder::{Config, stepper};
-use tessera_models::shared::Swiglu;
-use tessera_testkit::{Noise, weights};
-use tessera_trace::Norm;
+use tessera_testkit::Scratch;
 
 fn cpu_settings() -> Settings {
     Settings {
         backend: Pick::Cpu,
         ..Settings::default()
     }
-}
-
-fn toy(seqs: u64, ctx: u64, seed: u64) -> (Graph, Vec<Tensor>) {
-    let graph = stepper::<Norm, Swiglu>(&Config::toy(seqs, ctx));
-    let w = weights(&graph, &mut Noise(seed));
-    (graph, w)
-}
-
-fn run_reuse(engine: &mut Engine, prompt: &[u32], max_tokens: usize) -> (Vec<u32>, Option<usize>) {
-    let (tx, rx) = std::sync::mpsc::channel();
-    let mut batch = Batch::new(engine, Box::new(Fair));
-    batch.reuse();
-    batch.submit(
-        Request {
-            tokens: prompt.to_vec(),
-            max_tokens,
-            ..Request::default()
-        },
-        Box::new(move |ev| {
-            let _ = tx.send(ev);
-            true
-        }),
-    );
-    while batch.step().unwrap() {}
-    drop(batch);
-    let (mut toks, mut kept) = (Vec::new(), None);
-    for ev in rx {
-        match ev {
-            Event::Token(id) => toks.push(id),
-            Event::Kept(n) if kept.is_none() => kept = Some(n),
-            _ => {}
-        }
-    }
-    (toks, kept)
 }
 
 fn paged_base() -> Recipe {
@@ -59,9 +24,8 @@ fn paged_base() -> Recipe {
     }
 }
 
-fn ssd_store(tag: &str) -> (std::path::PathBuf, KvConfig) {
-    let dir = tessera_testkit::scratch(&format!("{}-{tag}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+fn ssd_store(tag: &str) -> (Scratch, KvConfig) {
+    let dir = Scratch::new(tag);
     let spec = format!("ssd:{},size=16M,persist=on,keep=all", dir.display());
     (dir, KvConfig::parse(&spec).unwrap())
 }
@@ -84,7 +48,7 @@ fn ssd_run(
 
 #[test]
 fn disk_recipe_isolation() {
-    let (g, w) = toy(2, 64, 71);
+    let (g, w) = toy_decoder(2, 64, 71);
     let (base, prompt) = (paged_base(), long_prompt());
     let bf16 = Recipe {
         compute: Compute::Bf16,
@@ -101,7 +65,7 @@ fn disk_recipe_isolation() {
     mixed_a.pins.mixed.insert("w0".into(), vec![2, 4]);
     let mut mixed_b = base.clone();
     mixed_b.pins.mixed.insert("w0".into(), vec![4, 2]);
-    let (dir, store) = ssd_store("disk-recipe");
+    let (_dir, store) = ssd_store("disk-recipe");
     let case = (&g, w.as_slice(), prompt.as_slice());
 
     let (bf16_toks, s1) = ssd_run(case, &bf16, &store);
@@ -121,7 +85,6 @@ fn disk_recipe_isolation() {
     assert!(s5.hits > 0 && s5.saves == 0 && ma_hit == ma_toks);
     let (_, s6) = ssd_run(case, &mixed_b, &store);
     assert!(s6.hits == 0 && s6.saves > 0);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 struct Opaque;
@@ -224,8 +187,8 @@ fn rules_ssd(
 
 #[test]
 fn disk_wasm_isolation() {
-    let (g, w) = toy(2, 64, 73);
-    let (base, prompt, (dir, store)) = (paged_base(), long_prompt(), ssd_store("disk-wasm"));
+    let (g, w) = toy_decoder(2, 64, 73);
+    let (base, prompt, (_dir, store)) = (paged_base(), long_prompt(), ssd_store("disk-wasm"));
     let case = (&g, w.as_slice(), prompt.as_slice());
     let (v1, s1) = rules_ssd(case, &base, &store, vec![wasm_rule("v1")]);
     let (v1b, s2) = rules_ssd(case, &base, &store, vec![wasm_rule("v1")]);
@@ -241,7 +204,6 @@ fn disk_wasm_isolation() {
     let opaque = Rule::made("opaque", "disk_recipe_test", Opaque);
     let (_, s7) = rules_ssd(case, &base, &store, vec![opaque]);
     assert!(s7.hits == 0 && s7.saves == 0);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn ranked_ssd_run(
@@ -251,34 +213,23 @@ fn ranked_ssd_run(
     store: &KvConfig,
 ) -> (Vec<u32>, Option<usize>, StoreStats) {
     let [[s0, s1], [c0, c1]] = loopback_links();
-    let (fg, fr, fs) = (g.clone(), recipe.clone(), store.clone());
-    let follower = std::thread::spawn(move || {
-        let loaded = float_weights(&fg, seed);
+    let open = move |g: Graph, r: &Recipe, st: &KvConfig, sums, ctl| {
         let mut e = Engine::open_ranked(
-            fg,
+            g.clone(),
             64,
-            (&fr, &cpu_settings()),
+            (r, &cpu_settings()),
             two_place(false).with_wire(wire),
-            s1,
-            Box::new(c1) as Box<dyn Transport>,
+            sums,
+            Box::new(ctl) as Box<dyn Transport>,
         )
         .unwrap();
-        e.load(&loaded).unwrap();
-        e.set_kv_store(&fs).unwrap();
-        e.follow().unwrap();
-    });
-    let loaded = float_weights(g, seed);
-    let mut lead = Engine::open_ranked(
-        g.clone(),
-        64,
-        (recipe, &cpu_settings()),
-        two_place(false).with_wire(wire),
-        s0,
-        Box::new(c0) as Box<dyn Transport>,
-    )
-    .unwrap();
-    lead.load(&loaded).unwrap();
-    lead.set_kv_store(store).unwrap();
+        e.load(&float_weights(&g, seed)).unwrap();
+        e.set_kv_store(st).unwrap();
+        e
+    };
+    let (fg, fr, fs) = (g.clone(), recipe.clone(), store.clone());
+    let follower = std::thread::spawn(move || open(fg, &fr, &fs, s1, c1).follow().unwrap());
+    let mut lead = open(g.clone(), recipe, store, s0, c0);
     let (toks, kept) = run_reuse(&mut lead, prompt, 3);
     let st = lead.kv_store_stats().unwrap();
     lead.dismiss().unwrap();
@@ -295,8 +246,8 @@ fn sums_recipe(base: &Recipe, sums: Wires) -> Recipe {
 
 #[test]
 fn disk_sums_isolation() {
-    let (g, _) = toy(2, 64, 79);
-    let (base, prompt, (dir, store)) = (paged_base(), long_prompt(), ssd_store("disk-sums"));
+    let (g, _) = toy_decoder(2, 64, 79);
+    let (base, prompt, (_dir, store)) = (paged_base(), long_prompt(), ssd_store("disk-sums"));
     let case = (&g, 79, prompt.as_slice());
 
     let f32_all = sums_recipe(
@@ -322,61 +273,63 @@ fn disk_sums_isolation() {
         assert!(st.hits > 0 && st.saves == 0 && kept == Some(32) && &toks == want);
     }
 
-    // Ordered named and scoped sum rules preserve last-match-wins isolation.
-    let named_a = sums_recipe(
-        &base,
-        Wires {
-            named: vec![("*".into(), DType::Bf16), ("*.o.*".into(), DType::F32)],
-            ..Wires::default()
-        },
-    );
-    let named_b = sums_recipe(
-        &base,
-        Wires {
-            named: vec![("*.o.*".into(), DType::F32), ("*".into(), DType::Bf16)],
-            ..Wires::default()
-        },
-    );
-    let (na, k3, s3) = ranked_ssd_run(case, &named_a, None, &store);
-    assert!(s3.saves > 0 && s3.hits == 0 && k3.is_none());
-    let (na2, k4, s4) = ranked_ssd_run(case, &named_a, None, &store);
-    assert!(s4.hits > 0 && s4.saves == 0 && k4 == Some(32) && na2 == na);
-    let (_, k5, s5) = ranked_ssd_run(case, &named_b, None, &store);
-    assert!(s5.hits == 0 && s5.saves > 0 && k5.is_none());
-
-    let spots_a = sums_recipe(
-        &base,
-        Wires {
-            spots: vec![
-                ("layer.0".into(), DType::Bf16),
-                ("layer.0.attention".into(), DType::F32),
-            ],
-            ..Wires::default()
-        },
-    );
-    let spots_b = sums_recipe(
-        &base,
-        Wires {
-            spots: vec![
-                ("layer.0.attention".into(), DType::F32),
-                ("layer.0".into(), DType::Bf16),
-            ],
-            ..Wires::default()
-        },
-    );
-    let (sa, k6, s6) = ranked_ssd_run(case, &spots_a, None, &store);
-    assert!(s6.saves > 0 && s6.hits == 0 && k6.is_none());
-    let (sa2, k7, s7) = ranked_ssd_run(case, &spots_a, None, &store);
-    assert!(s7.hits > 0 && s7.saves == 0 && k7 == Some(32) && sa2 == sa);
-    let (_, k8, s8) = ranked_ssd_run(case, &spots_b, None, &store);
-    assert!(s8.hits == 0 && s8.saves > 0 && k8.is_none());
-
-    // Setup wire overrides isolate even when recipe.sums is default.
-    let (wf, k9, s9) = ranked_ssd_run(case, &base, Some(DType::F32), &store);
-    assert!(s9.saves > 0 && s9.hits == 0 && k9.is_none());
-    let (wf2, k10, s10) = ranked_ssd_run(case, &base, Some(DType::F32), &store);
-    assert!(s10.hits > 0 && s10.saves == 0 && k10 == Some(32) && wf2 == wf);
-    let (_, k11, s11) = ranked_ssd_run(case, &base, Some(DType::Bf16), &store);
-    assert!(s11.hits == 0 && s11.saves > 0 && k11.is_none());
-    let _ = std::fs::remove_dir_all(&dir);
+    // Named, scoped, and wire-override sums isolate distinct keys.
+    let pairs = [
+        (
+            sums_recipe(
+                &base,
+                Wires {
+                    named: vec![("*".into(), DType::Bf16), ("*.o.*".into(), DType::F32)],
+                    ..Wires::default()
+                },
+            ),
+            sums_recipe(
+                &base,
+                Wires {
+                    named: vec![("*.o.*".into(), DType::F32), ("*".into(), DType::Bf16)],
+                    ..Wires::default()
+                },
+            ),
+            None,
+            None,
+        ),
+        (
+            sums_recipe(
+                &base,
+                Wires {
+                    spots: vec![
+                        ("layer.0".into(), DType::Bf16),
+                        ("layer.0.attention".into(), DType::F32),
+                    ],
+                    ..Wires::default()
+                },
+            ),
+            sums_recipe(
+                &base,
+                Wires {
+                    spots: vec![
+                        ("layer.0.attention".into(), DType::F32),
+                        ("layer.0".into(), DType::Bf16),
+                    ],
+                    ..Wires::default()
+                },
+            ),
+            None,
+            None,
+        ),
+        (
+            base.clone(),
+            base.clone(),
+            Some(DType::F32),
+            Some(DType::Bf16),
+        ),
+    ];
+    for (rec_a, rec_b, wire_a, wire_b) in &pairs {
+        let (a1, k1, s1) = ranked_ssd_run(case, rec_a, *wire_a, &store);
+        assert!(s1.saves > 0 && s1.hits == 0 && k1.is_none());
+        let (a2, k2, s2) = ranked_ssd_run(case, rec_a, *wire_a, &store);
+        assert!(s2.hits > 0 && s2.saves == 0 && k2 == Some(32) && a2 == a1);
+        let (_, k3, s3) = ranked_ssd_run(case, rec_b, *wire_b, &store);
+        assert!(s3.hits == 0 && s3.saves > 0 && k3.is_none());
+    }
 }

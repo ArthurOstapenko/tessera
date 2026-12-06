@@ -1,20 +1,18 @@
 //! The choices lowering takes, as data a search can edit.
 
-mod knobs;
-
 use crate::form::{
     Load, Pins, Site, Spot, float_store as store, in_scope, kept_store as plain_store, matches,
 };
 use crate::rule::Rule;
-pub use knobs::{
-    KNOB_TABLES, KNOBS, Knob, KnobRead, KnobTable, Knobs, find_knob, idle_knobs, knob_faults,
-    knobs, register_knob,
-};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::BTreeMap;
 use std::path::Path;
 use tessera_codegen::kept::{self, Layout};
 use tessera_graph::{DType, Graph, NodeId, Op, PathSeg, Region, layers, sums_ranks};
+pub use tessera_knobs::{
+    KNOB_TABLES, KNOBS, Knob, KnobRead, KnobTable, Knobs, find_knob, knob_faults, knobs,
+    register_knob,
+};
 
 /// Operand precision a matrix unit may round to.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -291,6 +289,7 @@ enum Set {
     NativeActivations,
     Site(Site, &'static dyn Load),
     Kept(&'static dyn Load),
+    NativeKept,
     Outputs(&'static dyn Load),
     Wire(DType),
     Operand(Compute),
@@ -364,7 +363,10 @@ impl Dtype {
                 "native" => Set::NativeActivations,
                 _ => Set::Activations(store(value)?),
             },
-            (Some("kept"), Some("store") | None) => Set::Kept(plain_store(value)?),
+            (Some("kept"), Some("store") | None) => match value {
+                "native" => Set::NativeKept,
+                _ => Set::Kept(plain_store(value)?),
+            },
             (Some("output"), Some("store") | None) => Set::Outputs(store(value)?),
             (Some(kind), Some("store") | None) => match site(kind) {
                 Some(site) => Set::Site(site, store(value)?),
@@ -377,8 +379,8 @@ impl Dtype {
                 Set::Outputs(_) => {
                     return Err(format!("`{spot}`: output dtype cannot take a scope"));
                 }
-                Set::NativeActivations => {
-                    return Err(format!("`{spot}`: native activation cannot take a scope"));
+                Set::NativeActivations | Set::NativeKept => {
+                    return Err(format!("`{spot}`: native dtype cannot take a scope"));
                 }
                 Set::Wire(_) => {}
                 _ if !is_region_scope(path) => {
@@ -413,6 +415,7 @@ impl Dtype {
                 Set::NativeActivations => pins.native_activations(),
                 Set::Site(site, form) => pins.site(site, form),
                 Set::Kept(form) => pins.kept(form),
+                Set::NativeKept => pins.native_kept(),
                 Set::Outputs(form) => pins.outputs(form),
                 Set::Wire(_) | Set::Operand(_) => pins,
             };
@@ -455,7 +458,7 @@ impl Dtype {
                 compute: Some(compute),
                 ..Default::default()
             }),
-            Set::Outputs(_) | Set::NativeActivations => {}
+            Set::Outputs(_) | Set::NativeActivations | Set::NativeKept => {}
         }
     }
 }

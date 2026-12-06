@@ -17,6 +17,8 @@ use tessera_graph::Role;
 use tessera_lower::{PEEK, Report, Wants};
 
 mod marks;
+#[cfg(test)]
+mod marks_test;
 mod runtime;
 mod warm;
 
@@ -692,21 +694,6 @@ impl<'a> Batch<'a> {
         Ok(())
     }
 
-    /// Ends each answer whose next row lies past the context.
-    fn fit(&mut self) {
-        let context = self.engine.context;
-        let mut i = 0;
-        while i < self.active.len() {
-            let seq = &self.active[i];
-            if seq.fed + seq.pending() <= context {
-                i += 1;
-                continue;
-            }
-            (self.active[i].sink)(Event::Done(Reason::Context));
-            self.finish(i);
-        }
-    }
-
     /// Each pick's answer, and whether that answer keeps the pick.
     fn owners(&self, rows: &[Row], ends: &[u32]) -> Vec<(usize, bool)> {
         let mut out = Vec::with_capacity(ends.len());
@@ -833,7 +820,8 @@ impl<'a> Batch<'a> {
         while let Some(mut seq) = self.reading.pop() {
             let mut scores = Vec::with_capacity(seq.request.reads.len());
             while seq.pending() > 0 {
-                let n = seq.pending().min(budget);
+                let need = seq.pending();
+                let n = self.fold_take(budget, 0, need).unwrap_or(need.min(budget));
                 let rows: Vec<Row> = (0..n).filter_map(|i| seq.row(i)).collect();
                 self.page(&rows)?;
                 let (mut picks, mut ids) = (Vec::new(), Vec::new());
@@ -862,12 +850,15 @@ impl<'a> Batch<'a> {
     fn turn(&mut self) -> Result<bool, Error> {
         self.policy.turn(&self.active, self.engine.context);
         self.admit()?;
-        let read = self.read()?;
-        self.fit();
+        let mut read = self.read()?;
+        while self.fit() {
+            self.admit()?;
+            read |= self.read()?;
+        }
         let (budget, mixed) = self.rows();
         let rows = loop {
             let seqs: Vec<&Seq> = self.active.iter().collect();
-            let mut rows = self.policy.pick(&seqs, mixed);
+            let mut rows = self.policy.pick(&seqs, self.fold_budget(mixed));
             self.trim_rows(&mut rows);
             if rows.is_empty() {
                 return Ok(read);
@@ -893,9 +884,9 @@ impl<'a> Batch<'a> {
             if self.engine.has_ple() && owners.len() == 1 && self.active.len() == 1 {
                 let seq = &self.active[owners[0].0];
                 let fed_now = rows.len();
-                let rem = seq.pending().saturating_sub(fed_now);
+                let rem = self.cut_limit_at(seq, seq.fed + fed_now);
                 if rem > 0 {
-                    let take = rem.min(budget);
+                    let take = self.fold_take(budget, 0, rem).unwrap_or(rem.min(budget));
                     let next_rows: Vec<Row> = (fed_now..fed_now + take)
                         .filter_map(|i| seq.row(i))
                         .collect();
@@ -993,5 +984,15 @@ impl<'a> Batch<'a> {
             self.finish(i);
         }
         err.map_or(Ok(true), Err)
+    }
+
+    /// Uploads one weight into the underlying engine.
+    pub fn load_weight(&mut self, at: u32, w: &crate::Weight) -> Result<(), Error> {
+        self.engine.load_weight(at, w)
+    }
+
+    /// Waits for every rank to be ready before stepping.
+    pub fn ready(&mut self) -> Result<(), Error> {
+        self.engine.ready()
     }
 }

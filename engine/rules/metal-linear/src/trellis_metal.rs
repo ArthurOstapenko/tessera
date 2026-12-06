@@ -5,11 +5,8 @@ use tessera_graph::Order;
 use tessera_linear::Dense;
 use tessera_lower::Backend;
 use tessera_lower::form::Load as Stored;
-use tessera_lower::module::Target;
 use tessera_lower::sites::{Coded, Unscaled, group_launch, group_load};
-use tessera_lower::{
-    Arg, Draft, Kernel, Knobs, Launch, Load, Needs, Read, Shape, Source, Step, T, Tree,
-};
+use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Tree};
 use tessera_mem::trellis::{parse_form, parse_mix_form};
 
 pub(crate) const BLOCK: usize = 128;
@@ -30,7 +27,7 @@ const GRP_BM: usize = 4;
 const GRP_SMEM: usize = 8 * BLOCK * 4 + GRP_BM * 4;
 pub(crate) const GUESS: f64 = 2.0e-11;
 
-tessera_lower::knob_table! {
+tessera_knobs::knob_table! {
     kernel "trellis_metal" as TrellisTune;
     splits, knob 1..=16, unset;
     split_max_rows = 8, knob 1..=8;
@@ -40,7 +37,7 @@ tessera_lower::knob_table! {
     pf32_max_rows = 32, knob 16..=2048;
 }
 
-tessera_lower::knob_table! {
+tessera_knobs::knob_table! {
     kernel "picked_trellis_metal" as PickedTune;
     group_min_rows = 16, knob 1..=512;
     pf_min_rows = 64, knob 1..=2048;
@@ -565,13 +562,9 @@ fn build_drafts(t: TrellisMetal, x: T, w: T, suh: Option<T>, svh: Option<T>) -> 
     vec![Draft::new(t, reads, m * n)]
 }
 
-fn drafts(d: &Dense, knobs: &Knobs, chip: &str) -> Vec<Draft> {
+fn drafts(d: &Dense, tree: &Tree) -> Vec<Draft> {
     let [m, n, k] = [d.m, d.n, d.k];
-    let target = Target {
-        rows: m as u64,
-        chip,
-    };
-    let tune = TrellisTune::at(knobs, target);
+    let tune = TrellisTune::at(&tree.knobs, tessera_lower::plan_target(tree, m));
     let splits = split_k(tune, m, n, k);
     let mid_rows = tune.mid_rows();
     let pf32_max_rows = tune.pf32_max_rows();
@@ -631,11 +624,7 @@ fn eval_unscaled_rotated(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String
     if tree.elements(suh) != k || tree.node(suh).form.name() != "f32" {
         return Some(Err("rotation scale mismatch".into()));
     }
-    let target = Target {
-        rows: m as u64,
-        chip: &tree.chip,
-    };
-    let tune = TrellisTune::at(&tree.knobs, target);
+    let tune = TrellisTune::at(&tree.knobs, tessera_lower::plan_target(tree, m));
     let splits = split_k(tune, m, n, k);
     let mid_rows = tune.mid_rows();
     let pf32_max_rows = tune.pf32_max_rows();
@@ -657,7 +646,7 @@ fn eval_unscaled_rotated(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String
 
 fn eval_metal(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     if let Some(res) = Dense::find(tree, at, BLOCK) {
-        return Some(res.map(|d| drafts(&d, &tree.knobs, &tree.chip)));
+        return Some(res.map(|d| drafts(&d, tree)));
     }
     eval_unscaled_rotated(tree, at)
 }
@@ -941,11 +930,7 @@ fn propose_picked(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let name = site.form.name();
     let mixed = parse_mix_form(name).map(|book| (0, book));
     let (bits, book) = parse_form(name).or(mixed)?;
-    let target = Target {
-        rows: site.rows as u64,
-        chip: &tree.chip,
-    };
-    let tune = PickedTune::at(&tree.knobs, target);
+    let tune = PickedTune::at(&tree.knobs, tessera_lower::plan_target(tree, site.rows));
     if site.count <= MAX_GROUP_EXPERTS && site.rows >= tune.group_min_rows() {
         let pf_min = tune.pf_min_rows();
         let pf_density = tune.pf_density();

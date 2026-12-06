@@ -104,7 +104,8 @@ fn link(blob: &Path, path: &Path) -> Result<(), Error> {
 fn sha256(path: &Path) -> Result<String, Error> {
     let io = |e| Error::Io(path.to_path_buf(), e);
     let mut file = std::fs::File::open(path).map_err(io)?;
-    let mut context = ring::digest::Context::new(&ring::digest::SHA256);
+    use sha2::Digest as _;
+    let mut context = sha2::Sha256::new();
     let mut buf = vec![0; 1 << 20];
     loop {
         let n = file.read(&mut buf).map_err(io)?;
@@ -113,6 +114,6 @@ fn sha256(path: &Path) -> Result<String, Error> {
         }
         context.update(&buf[..n]);
     }
-    let digest = context.finish();
-    Ok(digest.as_ref().iter().map(|b| format!("{b:02x}")).collect())
+    let digest = context.finalize();
+    Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
 }

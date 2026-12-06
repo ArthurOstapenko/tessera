@@ -11,12 +11,17 @@ pub mod parts;
 pub mod repack;
 #[cfg(test)]
 mod repack_test;
+pub mod stream;
+#[cfg(test)]
+mod stream_test;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 
 pub use arch::architectures;
-pub use repack::{apply_overlays, repack_head, repack_weights};
-pub use tessera_overlay::{Apply, LoraSpec, OverlayConfig};
+pub use repack::{apply_overlays, prepare_bundle, repack_head};
+use stream::RawData;
+pub use stream::{Loaded, Pager};
+pub use tessera_overlay::{LoraSpec, OverlayConfig};
 
 use names::Rule;
 use serde::Deserialize;
@@ -29,7 +34,7 @@ use tessera_engine::hf::MODEL_TYPE;
 use tessera_engine::keys::{At, Keys, Offered};
 use tessera_engine::progress::{Progress, Unit};
 use tessera_engine::wasm::Module;
-use tessera_engine::{DimName, Graph, Pins, PleConfig, Steps, Tensor, Weight, WeightShare};
+use tessera_engine::{DimName, Graph, Pins, PleConfig, Steps, Weight, WeightShare};
 use tessera_tokenize::hf::Hf;
 
 /// One id or a list, the `generation_config.json` shape.
@@ -48,7 +53,7 @@ struct Generation {
 type Failure = Box<dyn Error + Send + Sync>;
 
 /// Weights read one at a time as they load.
-pub trait Stream {
+pub trait Stream: Send + Sync {
     /// Each weight in graph order, cut to `shares` where possible.
     fn stream(
         &self,
@@ -69,6 +74,14 @@ pub enum Weights {
 }
 
 impl Weights {
+    /// Underlying stream when weights are not held in memory.
+    pub fn stream_ref(&self) -> Option<&dyn Stream> {
+        match self {
+            Weights::Streamed(stream) => Some(stream.as_ref()),
+            Weights::Held(_) => None,
+        }
+    }
+
     /// Each weight in graph order, one held at a time.
     pub fn each<E: Into<Box<dyn Error + Send + Sync>>>(
         &self,
@@ -110,11 +123,14 @@ impl Weights {
             step.finish();
             return Ok(());
         }
+        let read = std::sync::Arc::new(step.progress().step("read", Unit::Bytes, None));
+        let _track = tessera_engine::progress::track_reads(read.clone());
         self.each_share(shares, |at, w| {
             take(at, w)?;
             step.add(1);
             Ok::<_, E>(())
         })?;
+        read.done();
         step.finish();
         Ok(())
     }
@@ -441,28 +457,6 @@ pub fn pull(
     pull_shared(graph, offer, layers, rules, &|_| None)
 }
 
-/// Send-safe loaded weight before wrapping in a `Tensor`.
-pub struct Loaded {
-    form: &'static dyn Load,
-    data: RawData,
-}
-
-enum RawData {
-    Floats(Vec<usize>, Vec<f32>),
-    Packed(Vec<u8>),
-    Filed(std::sync::Arc<dyn tessera_engine::Filed>),
-}
-
-impl Loaded {
-    pub fn into_weight(self) -> Weight {
-        match self.data {
-            RawData::Floats(shape, v) => Weight::Floats(Tensor::f32(shape, v)),
-            RawData::Packed(b) => Weight::Packed(self.form, b),
-            RawData::Filed(file) => Weight::Filed(self.form, file),
-        }
-    }
-}
-
 /// Reads one claimed weight from `offer`.
 fn load_claim(
     graph: &Graph,
@@ -649,13 +643,20 @@ pub fn each(
     let claims = names::resolve_offer(graph, offer, &slices, rules)?;
     let by_name: std::collections::HashMap<&str, &tessera_checkpoint::Slice> =
         slices.iter().map(|s| (s.name.as_str(), s)).collect();
-    for (at, c) in claims.iter().enumerate() {
-        let slice = by_name[c.name.as_str()];
-        let item = load_claim(graph, offer, slice, c, at, shares(at as u32))?;
-        let f = item.form;
-        take(item.into_weight(), f)?;
-    }
-    Ok(())
+    let wanted: Vec<_> = (0..claims.len()).map(|at| shares(at as u32)).collect();
+    let workers = offer.max_readers();
+    stream::each_parallel(
+        claims.len(),
+        workers,
+        |at| {
+            let c = &claims[at];
+            load_claim(graph, offer, by_name[c.name.as_str()], c, at, wanted[at])
+        },
+        |_, item| {
+            let f = item.form;
+            take(item.into_weight(), f)
+        },
+    )
 }
 
 /// A set's matrices, one slice each, joined in order.

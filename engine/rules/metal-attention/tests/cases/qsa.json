@@ -1,0 +1,38 @@
+[
+  {
+    "name": "qsa_cached_paged16_m4",
+    "graph": {"qsa_index": {"seqs": 2, "context": 64, "max_rows": 16, "row_scale": 1, "heads": 4, "dim": 32, "compress": 2, "budget": 6, "rotary": 8, "theta": 10000.0, "eps": 1e-06, "mrope": null, "block_cache": true}},
+    "sizes": {"Seqs": 2, "Context": 64, "Rows": 16},
+    "platform": {"mock": {"backend": "metal", "arch": "applegpu_g16g", "name": "Apple M4", "units": 10, "bandwidth": 120000000000.0, "msl_bfloat": true, "tensor_ops": true}},
+    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "layout": "paged16",
+    "calls": [
+      {"slots": [0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1], "positions": [0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7]},
+      {"slots": [0, 1], "positions": [8, 8]}
+    ],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"all": [{"kernel": "qsa_metal_score"}, {"kernel": "qsa_metal_select"}]},
+    "tol": {"abs": 0.5, "peak": 0.0}
+  },
+  {
+    "name": "qsa_uncached_dense_m4",
+    "graph": {"qsa_index": {"seqs": 2, "context": 64, "max_rows": 16, "row_scale": 1, "heads": 4, "dim": 32, "compress": 2, "budget": 6, "rotary": 8, "theta": 10000.0, "eps": 1e-06, "mrope": null, "block_cache": false}},
+    "sizes": {"Seqs": 2, "Context": 64, "Rows": 16},
+    "platform": {"mock": {"backend": "metal", "arch": "applegpu_g16g", "name": "Apple M4", "units": 10, "bandwidth": 120000000000.0, "msl_bfloat": true, "tensor_ops": true}},
+    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "layout": "dense",
+    "calls": [
+      {"slots": [0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1], "positions": [0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7]},
+      {"slots": [0, 1], "positions": [8, 8]}
+    ],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"all": [{"kernel": "qsa_metal_score"}, {"kernel": "qsa_metal_select"}]},
+    "tol": {"abs": 0.5, "peak": 0.0}
+  }
+]

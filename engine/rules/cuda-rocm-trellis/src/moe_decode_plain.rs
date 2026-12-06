@@ -136,6 +136,7 @@ pub(crate) fn emit_decode_drafts(dc: DecodeChain, tune: &DecodeMoeTune<'_>) -> V
         count: c.down.count,
         k_top: c.k_top,
         first: c.down.first,
+        sv_first: c.down.sv_first,
         max_slots: dc.max_slots,
         dk2: c.dk2,
         dbook: c.dbook,
@@ -162,14 +163,16 @@ pub(crate) fn emit_decode_drafts(dc: DecodeChain, tune: &DecodeMoeTune<'_>) -> V
         let fc1_idx = local;
         let mut fc1_reads = base_fc1_reads.clone();
         fc1_reads[1] = ids_read;
+        let (g, u, d) = (c.gate, c.up, c.down);
         let fc1 = DecFc1 {
             rows: c.rows,
             total_rows: c.total_rows,
-            hidden: c.gate.k,
-            ffn: c.gate.n,
-            count: c.down.count,
-            repeat: c.gate.repeat,
-            first: c.down.first,
+            hidden: g.k,
+            ffn: g.n,
+            count: d.count,
+            repeat: g.repeat,
+            first: d.first,
+            scale_firsts: [g.su_first, g.sv_first, u.su_first, u.sv_first, d.su_first],
             max_slots: dc.max_slots,
             split_k: sk,
             gk2: c.gk2,

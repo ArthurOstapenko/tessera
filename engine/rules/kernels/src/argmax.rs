@@ -9,7 +9,7 @@ use tessera_lower::{
 
 use crate::radix::{HIST_BINS, RADIX_MAX_K, RADIX_THREADS, RadixTopK};
 
-tessera_lower::knob_table! {
+tessera_knobs::knob_table! {
     kernel "argmax" as ArgmaxTune;
     parts = 512, knob 1..=4096;
     chunk_min_width = 512, knob 1..=1_048_576;

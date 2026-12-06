@@ -15,12 +15,59 @@ use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, weights};
 use tessera_trace::Norm;
 
+fn submit_tokens(batch: &mut Batch<'_>, tokens: Vec<u32>, max: usize) -> Arc<Mutex<Vec<u32>>> {
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let out = buf.clone();
+    batch.submit(
+        plain_req(tokens, max),
+        Box::new(move |e| {
+            if let Event::Token(id) = e {
+                out.lock().unwrap().push(id);
+            }
+            true
+        }),
+    );
+    buf
+}
+
+fn drain(batch: &mut Batch<'_>) -> usize {
+    std::iter::from_fn(|| batch.step().unwrap().then_some(())).count()
+}
+
+fn plain_req(tokens: Vec<u32>, max_tokens: usize) -> Request {
+    Request {
+        tokens,
+        max_tokens,
+        ..Request::default()
+    }
+}
+
+fn paged_recipe(rows: usize, flags: &[&str]) -> Recipe {
+    Recipe {
+        kept: &layout::PAGED16,
+        kept_rows: Some(rows),
+        shape: knobbed(flags),
+        ..Recipe::default()
+    }
+}
+
+fn open_toy(slots: u64, ctx: usize, seed: u64, scored: bool, recipe: &Recipe) -> Engine {
+    let mut cfg = Config::toy(slots, ctx as u64);
+    if scored {
+        cfg.stack.steps = Steps::Scored;
+    }
+    let g = stepper::<Norm, Swiglu>(&cfg);
+    let w: Vec<_> = weights(&g, &mut Noise(seed))
+        .into_iter()
+        .map(Weight::Floats)
+        .collect();
+    let mut eng = Engine::open(g, ctx, recipe, &Settings::default()).unwrap();
+    eng.load(&w).unwrap();
+    eng
+}
+
 #[test]
 fn pool_grows_shrinks() {
-    let c = Config::toy(4, 64);
-    let g = stepper::<Norm, Swiglu>(&c);
-    let w = weights(&g, &mut Noise(19));
-    let stored: Vec<Weight> = w.iter().cloned().map(Weight::Floats).collect();
     let prompts: [&[u32]; 4] = [
         &[3, 9, 4, 11, 2, 7, 5, 1, 8, 6, 10, 12, 1, 3, 5, 7, 9, 2],
         &[5, 2, 8, 1, 9, 3, 4, 6, 7, 10, 11, 2, 4, 6, 8, 12, 1, 5],
@@ -28,109 +75,61 @@ fn pool_grows_shrinks() {
         &[2, 14, 1, 5, 9, 4, 7, 3, 6, 8, 12, 10, 3, 5, 7, 9, 11, 1],
     ];
     let run_all = |engine: &mut Engine| -> (Vec<Vec<u32>>, usize) {
-        let mut batch = Batch::new(engine, Box::new(Fair));
-        let mut outs = Vec::new();
-        for &p in &prompts {
-            let buf = Arc::new(Mutex::new(Vec::new()));
-            let out = buf.clone();
-            batch.submit(
-                Request {
-                    tokens: p.to_vec(),
-                    max_tokens: 18,
-                    ..Request::default()
-                },
-                Box::new(move |e| {
-                    if let Event::Token(id) = e {
-                        out.lock().unwrap().push(id);
-                    }
-                    true
-                }),
-            );
-            outs.push(buf);
-        }
-        while batch.step().unwrap() {}
-        let pool_size = batch.totals().map_or(0, |t| t.pool.size);
+        let mut b = Batch::new(engine, Box::new(Fair));
+        let outs: Vec<_> = prompts
+            .iter()
+            .map(|p| submit_tokens(&mut b, p.to_vec(), 18))
+            .collect();
+        drain(&mut b);
         let got = outs
             .into_iter()
-            .map(|b| b.lock().unwrap().clone())
+            .map(|x| x.lock().unwrap().clone())
             .collect();
-        (got, pool_size)
+        (got, b.totals().map_or(0, |t| t.pool.size))
     };
-
-    let settings = Settings::default();
-    let recipe = Recipe {
-        kept: &layout::PAGED16,
-        kept_rows: Some(256),
-        ..Recipe::default()
-    };
-    let mut reference = Engine::open(g.clone(), 64, &recipe, &settings).unwrap();
-    reference.load(&stored).unwrap();
+    let recipe = paged_recipe(256, &[]);
+    let (mut reference, mut dynamic) = (
+        open_toy(4, 64, 19, false, &recipe),
+        open_toy(4, 64, 19, false, &recipe),
+    );
     let (want, _) = run_all(&mut reference);
-
-    // Start at 2 pages, growing 2 -> 4 -> 8 -> 16.
-    let mut dynamic = Engine::open(g, 64, &recipe, &settings).unwrap();
-    dynamic.load(&stored).unwrap();
-    dynamic.min_pool_pages = 2;
-    dynamic.max_pool_pages = 16;
+    (dynamic.min_pool_pages, dynamic.max_pool_pages) = (2, 16);
     assert_eq!(dynamic.resize_kv_pool(2).unwrap(), 2);
     assert!(dynamic.bytes() < reference.bytes());
-    let (got, end_pool_size) = run_all(&mut dynamic);
-    assert_eq!(got, want, "dynamic KV growth must be bit-exact");
-    assert_eq!(end_pool_size, 256);
+    assert_eq!(run_all(&mut dynamic), (want.clone(), 256));
     let peak_bytes = dynamic.bytes();
     // Idle stateful engines shrink back to minimum pages.
     dynamic.stateful = true;
-    let (got2, end_pool_size2) = run_all(&mut dynamic);
-    assert_eq!(got2, want, "post-shrink growth must be bit-exact");
-    assert_eq!(end_pool_size2, 32);
+    assert_eq!(run_all(&mut dynamic), (want, 32));
     assert!(dynamic.bytes() < peak_bytes);
 }
 
 #[test]
 fn reuse_shrink_copy() {
-    let c = Config::toy(2, 1024);
-    let g = stepper::<Norm, Swiglu>(&c);
-    let w = weights(&g, &mut Noise(23));
-    let stored: Vec<Weight> = w.iter().cloned().map(Weight::Floats).collect();
-    let recipe = Recipe {
-        kept: &layout::PAGED16,
-        kept_rows: Some(1024),
-        ..Recipe::default()
-    };
+    let g = stepper::<Norm, Swiglu>(&Config::toy(2, 1024));
+    let w: Vec<_> = weights(&g, &mut Noise(23))
+        .into_iter()
+        .map(Weight::Floats)
+        .collect();
+    let recipe = paged_recipe(1024, &[]);
     let long: Vec<u32> = (0..520).map(|i| (i % 15) as u32 + 1).collect();
-    let short = [1u32, 2, 3, 4];
     let mut follow = long.clone();
     follow.extend_from_slice(&[7, 8, 9, 10]);
-    let seq = [(&long[..], 2usize), (&short[..], 1), (&follow[..], 4)];
+    let seq = [(&long[..], 2), (&[1u32, 2, 3, 4][..], 1), (&follow[..], 4)];
     for settings in runs() {
         let run_seq = |reuse: bool| -> Vec<Vec<u32>> {
             let mut eng = Engine::open(g.clone(), 1024, &recipe, &settings).unwrap();
-            eng.load(&stored).unwrap();
+            eng.load(&w).unwrap();
             let mut batch = Batch::new(&mut eng, Box::new(Fair));
             if reuse {
                 batch.reuse();
             }
-            let mut outs = Vec::new();
-            for &(toks, max_tokens) in &seq {
-                let buf = Arc::new(Mutex::new(Vec::new()));
-                let out = buf.clone();
-                batch.submit(
-                    Request {
-                        tokens: toks.to_vec(),
-                        max_tokens,
-                        ..Request::default()
-                    },
-                    Box::new(move |e| {
-                        if let Event::Token(id) = e {
-                            out.lock().unwrap().push(id);
-                        }
-                        true
-                    }),
-                );
-                while batch.step().unwrap() {}
-                outs.push(buf.lock().unwrap().clone());
-            }
-            outs
+            let one = |&(t, m): &(&[u32], usize)| {
+                let b = submit_tokens(&mut batch, t.to_vec(), m);
+                drain(&mut batch);
+                b.lock().unwrap().clone()
+            };
+            seq.iter().map(one).collect()
         };
         assert_eq!(run_seq(true), run_seq(false));
     }
@@ -160,48 +159,33 @@ fn kept_plan(pool_pages: usize, slot_rows: usize) -> (Plan, Slot) {
 
 #[test]
 fn copy_kept_span() {
-    let (plan, slot) = kept_plan(8, 32);
-    let (tight, big_slot) = kept_plan(4, 128);
-    let page_bytes = 16 * 4 * 4;
+    let ((plan, slot), (tight, big_slot), page_bytes) = (kept_plan(8, 32), kept_plan(4, 128), 256);
     assert!(5 * page_bytes >= slot.bytes());
     let src: Vec<u8> = (0..page_bytes).map(|i| (i % 251) as u8 + 1).collect();
-    let copy = PageCopy {
+    let [copy, oob] = [6, 8].map(|to| PageCopy {
         from: 5,
-        to: 6,
+        to,
         rows: 4,
-    };
-    let oob = PageCopy {
-        from: 5,
-        to: 8,
-        rows: 4,
-    };
+    });
+    let panics = |f: &mut dyn FnMut()| catch_unwind(AssertUnwindSafe(f)).is_err();
     for settings in runs() {
         let mut runner = open(plan.clone(), &settings).unwrap();
         assert!(runner.held_mut().upload_page(&plan, 5, 16, &src).unwrap());
         assert!(runner.copy_kept_pages(16, &[copy], None).unwrap());
         let mut dst = vec![0u8; page_bytes];
         assert!(runner.download_kept_pages(&[6], 16, &mut dst).unwrap());
-        let head = 4 * 4 * 4;
-        assert_eq!(&dst[..head], &src[..head]);
-        assert!(dst[head..].iter().all(|&b| b == 0));
+        assert!(dst[..64] == src[..64] && dst[64..].iter().all(|&b| b == 0));
         assert!(!runner.copy_kept_pages(16, &[oob], None).unwrap());
-
         let mut capped = open(tight.clone(), &settings).unwrap();
         let span = capped.held().span(big_slot);
         assert!(big_slot.bytes() > span);
-        assert!(
-            catch_unwind(AssertUnwindSafe(|| {
-                let _ = capped.held_mut().upload_at(big_slot, span, &[1; 4]);
-            }))
-            .is_err()
-        );
+        assert!(panics(&mut || {
+            let _ = capped.held_mut().upload_at(big_slot, span, &[1; 4]);
+        }));
         if let Some(addr) = capped.address(big_slot) {
-            assert!(
-                catch_unwind(AssertUnwindSafe(|| {
-                    let _ = capped.copy_from(big_slot, span, addr, 4);
-                }))
-                .is_err()
-            );
+            assert!(panics(&mut || {
+                let _ = capped.copy_from(big_slot, span, addr, 4);
+            }));
         }
     }
 }
@@ -227,11 +211,9 @@ fn visual_kv_isolated() {
             row_stride: 2,
         }],
     };
-    let ask = |v: Option<VisualPrompt>| Request {
-        tokens: prompt.clone(),
-        max_tokens: 2,
-        visual: v,
-        ..Request::default()
+    let ask = |visual: Option<VisualPrompt>| Request {
+        visual,
+        ..plain_req(prompt.clone(), 2)
     };
     let run = |batch: &mut Batch<'_>, r: Request| -> (usize, Vec<u32>) {
         let out = Arc::new(Mutex::new((0usize, Vec::new())));
@@ -248,9 +230,8 @@ fn visual_kv_isolated() {
                 true
             }),
         );
-        while batch.step().unwrap() {}
-        let g = out.lock().unwrap();
-        (g.0, g.1.clone())
+        drain(batch);
+        out.lock().unwrap().clone()
     };
     let fresh = |v: Option<VisualPrompt>| {
         let mut e = open_target(&step, &w, 16, &host_settings());
@@ -260,100 +241,66 @@ fn visual_kv_isolated() {
     let mut eng = open_target(&step, &w, 16, &host_settings());
     let mut batch = Batch::new(&mut eng, Box::new(Fair));
     batch.reuse();
-    let (kept_a, got_a) = run(&mut batch, ask(Some(vis(3.0))));
-    let (kept_b, got_b) = run(&mut batch, ask(Some(vis(-3.0))));
-    let (kept_txt, got_txt) = run(&mut batch, ask(None));
-    assert_eq!((kept_a, kept_b), (0, 0));
-    assert_eq!((&got_b, &got_txt), (&want_b, &want_txt));
-    assert_ne!(got_a, got_b);
-    assert!(kept_txt <= 2);
+    let (ka, ga) = run(&mut batch, ask(Some(vis(3.0))));
+    let (kb, gb) = run(&mut batch, ask(Some(vis(-3.0))));
+    let (kt, gt) = run(&mut batch, ask(None));
+    assert_eq!((ka, kb, &gb, &gt), (0, 0, &want_b, &want_txt));
+    assert!(ga != gb && kt <= 2);
 }
 
-/// Knobs from `kernel:knob=value[,rows=..][,chip=..]` flags.
 fn knobbed(flags: &[&str]) -> Knobs {
-    let mut knobs = Knobs::default();
-    for flag in flags {
-        knobs.parse(flag).unwrap();
-    }
-    knobs
+    let mut k = Knobs::default();
+    flags.iter().for_each(|f| k.parse(f).unwrap());
+    k
 }
 
-/// A loaded toy engine of `slots` under `recipe`.
-fn toy(slots: u64, recipe: &Recipe) -> Engine {
-    let mut config = Config::toy(slots, 64);
-    config.stack.steps = Steps::Scored;
-    let g = stepper::<Norm, Swiglu>(&config);
-    let w = weights(&g, &mut Noise(19));
-    let stored: Vec<Weight> = w.into_iter().map(Weight::Floats).collect();
-    let mut engine = Engine::open(g, 64, recipe, &Settings::default()).unwrap();
-    engine.load(&stored).unwrap();
-    engine
+fn toy_knobs(slots: u64, flags: &[&str]) -> Engine {
+    let r = Recipe {
+        shape: knobbed(flags),
+        ..Recipe::default()
+    };
+    open_toy(slots, 64, 19, true, &r)
 }
 
 #[test]
 fn runtime_knob_scopes() {
-    let flags = [
+    let f = [
         "batch:rows=48",
         "batch:rows=16,rows=1..2",
         "batch:rows=8,chip=sm_121",
     ];
-    let recipe = Recipe {
-        shape: knobbed(&flags),
-        ..Recipe::default()
-    };
-    let mut engine = toy(2, &recipe);
+    let mut eng = toy_knobs(2, &f);
     // The host chip misses `sm_121`. Rows count decoding answers.
-    assert_eq!(engine.chunk(None), 48);
-    assert_eq!(engine.chunk_at(None, 2), 16);
-    assert_eq!(engine.chunk_at(None, 3), 48);
-    assert_eq!(engine.chunk(Some(32)), 32);
-    engine.device.platform.arch = "sm_121".into();
-    assert_eq!(engine.chunk(None), 8);
-    assert_eq!(engine.knob("batch", "prefill_rows", 1), None);
+    let got = [
+        eng.chunk(None),
+        eng.chunk_at(None, 2),
+        eng.chunk_at(None, 3),
+        eng.chunk(Some(32)),
+    ];
+    assert_eq!(got, [48, 16, 48, 32]);
+    eng.device.platform.arch = "sm_121".into();
+    assert_eq!(
+        (eng.chunk(None), eng.knob("batch", "prefill_rows", 1)),
+        (8, None)
+    );
 }
 
 /// Steps until a prompt ends that joins one decoding answer.
 fn joined(flags: &[&str]) -> (usize, Vec<u32>) {
-    let recipe = Recipe {
-        shape: knobbed(flags),
-        ..Recipe::default()
-    };
-    let mut engine = toy(2, &recipe);
+    let mut engine = toy_knobs(2, flags);
     let mut batch = Batch::new(&mut engine, Box::new(Fair));
-    let decoding = Request {
-        tokens: vec![3, 9, 4],
-        max_tokens: 30,
-        ..Request::default()
-    };
     let (kept, counted) = counter();
-    batch.submit(decoding, counted);
+    batch.submit(plain_req(vec![3, 9, 4], 30), counted);
     batch.step().unwrap();
-    let made = Arc::new(Mutex::new((Vec::new(), false)));
-    let out = made.clone();
-    let joining = Request {
-        tokens: (0..24).map(|i| (i * 5 + 1) % 31).collect(),
-        max_tokens: 2,
-        ..Request::default()
-    };
-    let sink = move |e| {
-        let mut out = out.lock().unwrap();
-        match e {
-            Event::Token(id) => out.0.push(id),
-            Event::Done(_) => out.1 = true,
-            _ => {}
-        }
-        true
-    };
-    batch.submit(joining, Box::new(sink));
+    let made = submit_tokens(&mut batch, (0..24).map(|i| (i * 5 + 1) % 31).collect(), 2);
     let mut steps = 0;
-    while !made.lock().unwrap().1 {
+    while made.lock().unwrap().len() < 2 {
         assert!(batch.step().unwrap());
         steps += 1;
     }
     // The decoding answer takes a token every step.
     assert_eq!(*kept.lock().unwrap(), steps + 1);
-    let tokens = made.lock().unwrap().0.clone();
-    (steps, tokens)
+    (steps, made.lock().unwrap().clone())
 }
 
 #[test]
@@ -361,14 +308,14 @@ fn prefill_rows_cap() {
     let (steps, want) = joined(&[]);
     assert_eq!(steps, 2);
     // A scope of 2 to 8 decoding answers misses one.
-    let scoped = joined(&["batch:prefill_rows=4,rows=2..8"]);
-    assert_eq!(scoped, (2, want.clone()));
+    assert_eq!(
+        joined(&["batch:prefill_rows=4,rows=2..8"]),
+        (2, want.clone())
+    );
     // Four prompt rows a step: 24 rows take 6 steps.
     assert_eq!(joined(&["batch:prefill_rows=4"]), (7, want.clone()));
-    assert_eq!(
-        joined(&["batch:prefill_rows=4", "batch:decode_steps=2,rows=1"]),
-        (17, want)
-    );
+    let f = ["batch:prefill_rows=4", "batch:decode_steps=2,rows=1"];
+    assert_eq!(joined(&f), (17, want));
     assert!(guided(&["batch:rows=5", "batch:decode_steps=2"]) < guided(&["batch:rows=5"]));
     assert_eq!(drained(true), drained(false));
     assert_eq!(held(), [true, true, false, false, true, false]);
@@ -376,9 +323,8 @@ fn prefill_rows_cap() {
 
 /// Whether `Hold` offers answers alone after each launch.
 fn held() -> Vec<bool> {
-    let mut hold = Hold::new(Box::new(Fair), Box::new(|decoding| decoding + 1));
-    // Prompt owners, answer owners, and whether an answer can feed.
-    let launches = [
+    let mut hold = Hold::new(Box::new(Fair), Box::new(|d| d + 1));
+    let xs = [
         (1, 1, true),
         (0, 2, true),
         (0, 2, true),
@@ -386,13 +332,13 @@ fn held() -> Vec<bool> {
         (1, 1, true),
         (1, 0, true),
     ];
-    let mut out = Vec::new();
-    for (bulk, answers, feeds) in launches {
-        hold.launched(bulk, answers, 1);
-        hold.release(feeds);
-        out.push(hold.holds(true, true));
-    }
-    out
+    xs.into_iter()
+        .map(|(b, a, f)| {
+            hold.launched(b, a, 1);
+            hold.release(f);
+            hold.holds(true, true)
+        })
+        .collect()
 }
 
 /// Token events into a shared count.
@@ -415,11 +361,9 @@ impl Guide for Pairs {
     fn allowed(&mut self) -> Result<Allowed, Fault> {
         Ok(Allowed::Any)
     }
-
     fn forced(&mut self) -> Vec<u32> {
         vec![7, 8]
     }
-
     fn accept(&mut self, _: u32) -> Result<(), Fault> {
         Ok(())
     }
@@ -427,33 +371,19 @@ impl Guide for Pairs {
 
 /// Steps until a guided answer ends behind a long prompt.
 fn guided(flags: &[&str]) -> usize {
-    let recipe = Recipe {
-        shape: knobbed(flags),
-        ..Recipe::default()
-    };
-    let mut engine = toy(3, &recipe);
+    let mut engine = toy_knobs(3, flags);
     let mut batch = Batch::new(&mut engine, Box::new(Fair));
-    let prompt = Request {
-        tokens: (0..40).map(|i| (i * 7 + 2) % 31).collect(),
-        max_tokens: 2,
-        ..Request::default()
-    };
-    batch.submit(prompt, Box::new(|_| true));
-    let (made, sink) = counter();
-    let request = Request {
-        tokens: vec![5],
-        max_tokens: 12,
-        guide: Some(Box::new(Pairs)),
-        ..Request::default()
-    };
-    batch.submit(request, sink);
-    let (kept, counted) = counter();
-    let decoding = Request {
-        tokens: vec![3],
-        max_tokens: 30,
-        ..Request::default()
-    };
-    batch.submit(decoding, counted);
+    let p = (0..40).map(|i| (i * 7 + 2) % 31).collect();
+    batch.submit(plain_req(p, 2), Box::new(|_| true));
+    let ((made, sink), (kept, counted)) = (counter(), counter());
+    batch.submit(
+        Request {
+            guide: Some(Box::new(Pairs)),
+            ..plain_req(vec![5], 12)
+        },
+        sink,
+    );
+    batch.submit(plain_req(vec![3], 30), counted);
     let mut steps = 0;
     while *made.lock().unwrap() < 12 {
         assert!(batch.step().unwrap());
@@ -467,24 +397,15 @@ fn guided(flags: &[&str]) -> usize {
 /// Steps to a prompt's first token once its decoder ends.
 fn drained(held: bool) -> usize {
     let flags = ["batch:prefill_rows=4", "batch:decode_steps=2"];
-    let recipe = Recipe {
-        shape: knobbed(&flags[..1 + usize::from(held)]),
-        ..Recipe::default()
-    };
-    let mut engine = toy(3, &recipe);
+    let mut engine = toy_knobs(3, &flags[..1 + usize::from(held)]);
     let mut batch = Batch::new(&mut engine, Box::new(Fair));
-    let short = |tokens: Vec<u32>, max_tokens| Request {
-        tokens,
-        max_tokens,
-        ..Request::default()
-    };
-    batch.submit(short(vec![4], 1), Box::new(|_| true));
+    batch.submit(plain_req(vec![4], 1), Box::new(|_| true));
     let (made, sink) = counter();
-    batch.submit(short((0..20).collect(), 1), sink);
+    batch.submit(plain_req((0..20).collect(), 1), sink);
     let mut steps = 0;
     while *made.lock().unwrap() == 0 {
         // A fresh one-row answer arrives before every step.
-        batch.submit(short(vec![6], 1), Box::new(|_| true));
+        batch.submit(plain_req(vec![6], 1), Box::new(|_| true));
         assert!(batch.step().unwrap() && steps < 20);
         steps += 1;
     }
@@ -493,38 +414,18 @@ fn drained(held: bool) -> usize {
 
 /// Peak and last pool rows, and four answers' tokens.
 fn pooled(flags: &[&str]) -> ((usize, usize), Vec<Vec<u32>>) {
-    let recipe = Recipe {
-        kept: &layout::PAGED16,
-        kept_rows: Some(256),
-        shape: knobbed(flags),
-        ..Recipe::default()
-    };
-    let mut engine = toy(4, &recipe);
+    let mut engine = open_toy(4, 64, 19, true, &paged_recipe(256, flags));
     (engine.min_pool_pages, engine.max_pool_pages) = (2, 16);
     engine.resize_kv_pool(2).unwrap();
     // Idle stateful engines shrink their pools.
     engine.stateful = true;
     let mut batch = Batch::new(&mut engine, Box::new(Fair));
-    let mut outs = Vec::new();
-    for i in 0..4 {
-        let buf = Arc::new(Mutex::new(Vec::new()));
-        let out = buf.clone();
-        let request = Request {
-            tokens: (0..18).map(|j| (i * 7 + j * 3) % 31 + 1).collect(),
-            max_tokens: 18,
-            ..Request::default()
-        };
-        batch.submit(
-            request,
-            Box::new(move |e| {
-                if let Event::Token(id) = e {
-                    out.lock().unwrap().push(id);
-                }
-                true
-            }),
-        );
-        outs.push(buf);
-    }
+    let outs: Vec<_> = (0..4)
+        .map(|i| {
+            let toks = (0..18).map(|j| (i * 7 + j * 3) % 31 + 1).collect();
+            submit_tokens(&mut batch, toks, 18)
+        })
+        .collect();
     let rows = |b: &Batch| b.totals().map_or(0, |t| t.pool.size);
     let mut peak = 0;
     while batch.step().unwrap() {
@@ -546,12 +447,7 @@ fn kv_pool_knobs() {
 
 #[test]
 fn caps_spare_decodes() {
-    let flags = ["batch:rows=1,rows=2", "batch:prefill_rows=1"];
-    let recipe = Recipe {
-        shape: knobbed(&flags),
-        ..Recipe::default()
-    };
-    let mut engine = toy(3, &recipe);
+    let mut engine = toy_knobs(3, &["batch:rows=1,rows=2", "batch:prefill_rows=1"]);
     let mut batch = Batch::new(&mut engine, Box::new(Fair));
     let made = Arc::new(Mutex::new((0, 0)));
     let sink = || {
@@ -567,34 +463,69 @@ fn caps_spare_decodes() {
         })
     };
     for tokens in [vec![3, 9], vec![5, 7]] {
-        let max_tokens = 4;
-        batch.submit(
-            Request {
-                tokens,
-                max_tokens,
-                ..Request::default()
-            },
-            sink(),
-        );
+        batch.submit(plain_req(tokens, 4), sink());
     }
-    batch.step().unwrap();
-    batch.step().unwrap();
+    assert!(batch.step().unwrap() && batch.step().unwrap());
     // Two decodes pass a one-row budget.
     assert_eq!(*made.lock().unwrap(), (4, 0));
-    let reads = vec![Read {
-        row: 23,
-        ids: vec![1],
-    }];
-    let tokens = vec![1; 24];
-    batch.submit(
-        Request {
-            tokens,
-            reads,
-            ..Request::default()
-        },
-        sink(),
-    );
-    batch.step().unwrap();
+    let req = Request {
+        reads: vec![Read {
+            row: 23,
+            ids: vec![1],
+        }],
+        ..plain_req(vec![1; 24], 0)
+    };
+    batch.submit(req, sink());
+    assert!(batch.step().unwrap());
     // A read runs whole before decode, past `batch:prefill_rows`.
     assert_eq!(*made.lock().unwrap(), (6, 1));
+}
+
+#[test]
+fn prefill_tail_fold() {
+    let run = |flags: &[&str], len: usize, ring: usize, reuse: bool| {
+        let mut engine = toy_knobs(2, flags);
+        (engine.ring_chunk, engine.stateful) = (ring, reuse);
+        let mut batch = Batch::new(&mut engine, Box::new(Fair));
+        batch.budget(16);
+        if reuse {
+            batch.reuse();
+        }
+        let toks = (0..len).map(|i| (i * 5 + 1) as u32 % 31 + 1).collect();
+        let out = submit_tokens(&mut batch, toks, 3);
+        (drain(&mut batch), out.lock().unwrap().clone())
+    };
+    // Fold 20 rows into one step at budget 16.
+    let off = &["batch:tail_fold=0"];
+    let (folded, want) = run(&[], 20, 0, false);
+    assert_eq!((folded, run(off, 20, 0, false)), (3, (4, want.clone())));
+    // Exact reuse folds up to its split target.
+    let (rf, rwant) = run(&[], 21, 0, true);
+    assert_eq!((rf, run(off, 21, 0, true)), (4, (5, rwant)));
+    assert_eq!(run(&[], 20, 16, false), (4, want));
+    // Queued sibling prefills share the tail launch instead.
+    let mut e2 = toy_knobs(2, &["batch:tail_fold=0,rows=1"]);
+    let mut b2 = Batch::new(&mut e2, Box::new(Fair));
+    b2.budget(16);
+    let (o1, o2) = (
+        submit_tokens(&mut b2, vec![1; 20], 1),
+        submit_tokens(&mut b2, vec![2; 12], 1),
+    );
+    assert!(b2.step().unwrap() && o1.lock().unwrap().is_empty() && drain(&mut b2) == 1);
+    assert_eq!((o1.lock().unwrap().len(), o2.lock().unwrap().len()), (1, 1));
+    // Scoped `tail_fold=0,rows=1` blocks folding beside a decoder.
+    submit_tokens(&mut b2, vec![3], 4);
+    assert!(b2.step().unwrap() && b2.fold_take(16, 0, 20).is_none());
+    // Pad guard skips tiny tails across wide buckets.
+    let g = stepper::<Norm, Swiglu>(&Config::toy(1, 2048));
+    let mut eng = Engine::open(g, 2048, &Recipe::default(), &Settings::default()).unwrap();
+    let b = Batch::new(&mut eng, Box::new(Fair));
+    assert_eq!(b.fold_take(1024, 0, 1056), None);
+    assert_eq!(b.fold_take(1024, 0, 1088), Some(1088));
+    assert_eq!(b.fold_take(1024, 0, 1280), Some(1280));
+    assert_eq!(b.fold_take(1024, 0, 1281), None);
+    assert_eq!(b.fold_take(2048, 0, 2200), None);
+    eng.device.knobs = knobbed(&["batch:tail_fold_pad=0"]);
+    let b = Batch::new(&mut eng, Box::new(Fair));
+    assert_eq!(b.fold_take(1024, 0, 1056), Some(1056));
 }

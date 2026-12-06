@@ -5,7 +5,7 @@ use tessera_codegen::prelude::*;
 use tessera_graph::Stage;
 use tessera_lower::{Arg, Kernel, Launch, Shape, Step};
 
-tessera_lower::knob_table! {
+tessera_knobs::knob_table! {
     kernel "softmax";
     threads, knob 1..=1024, unset;
 }

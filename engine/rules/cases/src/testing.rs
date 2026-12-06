@@ -5,16 +5,75 @@ mod check;
 
 use case::Case;
 
+use serde::Serialize;
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
 use tessera_gpukit::testing::gpu_required;
 use tessera_lower::{Backend, rules};
 use tessera_run_device::testing::runs;
 
+/// One case's outcome for `TESSERA_CASES_REPORT`.
+#[derive(Serialize)]
+struct Record {
+    file: String,
+    name: String,
+    backend: String,
+    mock_arch: String,
+    live_arch: String,
+    outcome: &'static str,
+    diff: Option<f32>,
+    bound: Option<f32>,
+    ms: u64,
+    detail: String,
+}
+
+/// `tests/cases` under runtime `CARGO_MANIFEST_DIR`, else `compile_dir`.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "remapped nextest archives set CARGO_MANIFEST_DIR"
+)]
+pub fn cases_dir(compile_dir: &str) -> PathBuf {
+    let base = std::env::var_os("CARGO_MANIFEST_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(compile_dir));
+    base.join("tests/cases")
+}
+
+/// Report path from `TESSERA_CASES_REPORT`, if set.
+#[allow(clippy::disallowed_methods, reason = "test report path for runners")]
+fn report_path() -> Option<PathBuf> {
+    std::env::var_os("TESSERA_CASES_REPORT")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Appends JSONL case records to `path`.
+fn write_report(path: &Path, records: &[Record]) {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).unwrap_or_else(|e| panic!("{}: {e}", parent.display()));
+    }
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    for rec in records {
+        let line = serde_json::to_string(rec).expect("report record serializes");
+        writeln!(file, "{line}").unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    }
+}
+
 /// Cases that share one signature, so one may dominate another.
 #[derive(Debug)]
 pub struct Group {
-    pub signature: String,
+    /// The signature as one short line.
+    pub short: String,
     pub cases: Vec<String>,
 }
 
@@ -25,13 +84,20 @@ pub fn check_dir(dir: &Path, ours: &[&str]) -> Vec<Group> {
     let mut won: Vec<&'static str> = Vec::new();
     // Rules a required GPU must run, and rules it ran.
     let (mut owed, mut ran): (Vec<&str>, Vec<&str>) = (Vec::new(), Vec::new());
-    let mut failed = Vec::new();
+    let groups = groups(&cases);
+    let mut failed = dominance(&cases, &groups);
+    let report = report_path();
+    let mut records: Vec<Record> = Vec::new();
+    let mut elsewhere = 0;
     for case in &cases {
+        let start = Instant::now();
         let g = case.graph.build();
+        let mut pick_err: Option<String> = None;
         let picked = match check::pick(case, &g) {
             Ok(rules) => rules,
             Err(e) => {
                 failed.push(format!("{}: pick: {e}", case.name));
+                pick_err = Some(e);
                 Vec::new()
             }
         };
@@ -39,22 +105,77 @@ pub fn check_dir(dir: &Path, ours: &[&str]) -> Vec<Group> {
         if needs_gpu(case) {
             owed.extend(&picked);
         }
-        match check::parity(case, &g, &runs) {
-            Ok(live) if live.ran > 0 => ran.extend(&picked),
+        let mut live_arch = String::new();
+        let mut diff = None;
+        let mut bound = None;
+        let mut detail = String::new();
+        let outcome = match check::parity(case, &g, &runs) {
+            Ok(live) if live.ran > 0 => {
+                ran.extend(&picked);
+                live_arch = live.live_arch;
+                diff = live.diff;
+                bound = live.bound;
+                if pick_err.is_some() {
+                    "pick_failed"
+                } else {
+                    "ran"
+                }
+            }
             Ok(live) if !live.foreign.is_empty() => {
-                println!("{}: other chip {}", case.name, live.foreign.join(" "));
+                let chips = live.foreign.join(" ");
+                println!("{}: other chip {chips}", case.name);
+                elsewhere += 1;
+                live_arch = live.foreign[0].clone();
+                detail = chips;
+                if pick_err.is_some() {
+                    "pick_failed"
+                } else {
+                    "other_chip"
+                }
             }
             Ok(_) if needs_gpu(case) => {
-                failed.push(format!(
-                    "{}: {} parity did not run",
-                    case.name,
-                    case.backend()
-                ));
+                let msg = format!("{} parity did not run", case.backend());
+                failed.push(format!("{}: {msg}", case.name));
+                detail = msg;
+                "failed"
             }
-            Ok(_) => {}
-            Err(e) => failed.push(format!("{}: parity: {e}", case.name)),
+            Ok(_) => {
+                if pick_err.is_some() {
+                    "pick_failed"
+                } else {
+                    "skipped"
+                }
+            }
+            Err(e) => {
+                failed.push(format!("{}: parity: {e}", case.name));
+                detail = e;
+                "failed"
+            }
+        };
+        if let Some(err) = pick_err
+            && detail.is_empty()
+        {
+            detail = err;
+        }
+        if report.is_some() {
+            records.push(Record {
+                file: case.file.clone(),
+                name: case.name.clone(),
+                backend: case.backend().into(),
+                mock_arch: case.arch().into(),
+                live_arch,
+                outcome,
+                diff,
+                bound,
+                ms: start.elapsed().as_millis() as u64,
+                detail,
+            });
         }
     }
+    if let Some(path) = &report {
+        write_report(path, &records);
+    }
+    println!("{elsewhere} cases left parity to another chip");
     let registered = rules();
     for name in ours {
         if !registered.iter().any(|r| r.name == *name) {
@@ -66,11 +187,63 @@ pub fn check_dir(dir: &Path, ours: &[&str]) -> Vec<Group> {
         }
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
-    let groups = groups(&cases);
-    for group in &groups {
-        println!("{}: {}", group.signature, group.cases.join(", "));
-    }
     groups
+}
+
+/// Groups without exactly one bare case, and stale reasons.
+fn dominance(cases: &[Case], groups: &[Group]) -> Vec<String> {
+    let named = |name: &str| {
+        let case = cases.iter().find(|c| c.name == name);
+        case.expect("a group names a loaded case")
+    };
+    let mut failed = Vec::new();
+    for case in cases {
+        let grouped = groups.iter().any(|g| g.cases.contains(&case.name));
+        if case.reason.is_some() && !grouped {
+            failed.push(format!(
+                "{}: case {} does not share its signature with another case. Remove its reason.",
+                case.file, case.name
+            ));
+        }
+    }
+    for group in groups {
+        let mut bare = 0;
+        let mut seen: Vec<&str> = Vec::new();
+        let mut faults = Vec::new();
+        for name in &group.cases {
+            match named(name).reason.as_deref().map(str::trim) {
+                None => bare += 1,
+                Some("") => faults.push(format!("{name} has an empty reason")),
+                Some(why) if seen.contains(&why) => {
+                    faults.push(format!("{name} repeats the reason \"{why}\""));
+                }
+                Some(why) => seen.push(why),
+            }
+        }
+        if bare != 1 {
+            faults.push(format!("{bare} cases lack a reason, want exactly one"));
+        }
+        if faults.is_empty() {
+            continue;
+        }
+        let mut files: Vec<&str> = Vec::new();
+        for name in &group.cases {
+            let file = named(name).file.as_str();
+            if !files.contains(&file) {
+                files.push(file);
+            }
+        }
+        failed.push(format!(
+            "{}: cases {} share the signature {}: {}. \
+             Remove the dominated cases, or give each case but one a distinct reason \
+             that names the code path it takes.",
+            files.join(", "),
+            group.cases.join(", "),
+            group.short,
+            faults.join(", ")
+        ));
+    }
+    failed
 }
 
 /// A pick case whose backend `TESSERA_REQUIRE_GPU` names.
@@ -99,7 +272,9 @@ fn load(dir: &Path) -> Vec<Case> {
             let (a, b) = (&pair[0].name, &pair[1].name);
             assert!(a < b, "{}: case {b} must sort after {a}", path.display());
         }
-        for case in read {
+        for mut case in read {
+            let file = path.file_name().expect("a file name");
+            case.file = file.to_string_lossy().into_owned();
             let twin = cases.iter().any(|c| c.name == case.name);
             assert!(!twin, "{}: case {} twice", path.display(), case.name);
             cases.push(case);
@@ -108,9 +283,9 @@ fn load(dir: &Path) -> Vec<Case> {
     cases
 }
 
-/// Cases grouped by want, graph, pins, compute, knobs and arch.
+/// Cases grouped by want, graph, pins, device, knobs and layout.
 fn groups(cases: &[Case]) -> Vec<Group> {
-    let mut by_sig: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut by_sig: BTreeMap<String, Group> = BTreeMap::new();
     for case in cases {
         // Sizes and limits decide a decline.
         let sized = !case.want.picks();
@@ -119,21 +294,27 @@ fn groups(cases: &[Case]) -> Vec<Group> {
             want = format!("{want} {:?} {:?}", case.sizes, case.platform);
         }
         let sig = format!(
-            "{want} | {:?} {:?} [{}] {}",
+            "{want} | {:?} {:?} [{}] {} calls {} {}",
             case.pins,
             case.compute,
             case.knobs.join(" "),
+            case.layout,
+            case.calls.len(),
             case.arch()
         );
-        by_sig.entry(sig).or_default().push(case.name.clone());
+        let kind = format!("{:?}", case.graph);
+        let kind = kind.split('(').next().expect("a graph name");
+        let short = format!("{kind} {} on {}", case.want.short(), case.arch());
+        let group = by_sig.entry(sig).or_insert_with(|| Group {
+            short,
+            cases: Vec::new(),
+        });
+        group.cases.push(case.name.clone());
     }
     let mut out = Vec::new();
-    for (signature, names) in by_sig {
-        if names.len() > 1 {
-            out.push(Group {
-                signature,
-                cases: names,
-            });
+    for group in by_sig.into_values() {
+        if group.cases.len() > 1 {
+            out.push(group);
         }
     }
     out

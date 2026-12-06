@@ -1,5 +1,6 @@
 //! Generated matmul kernels, registered as lowering rules.
 
+mod balance;
 mod dense;
 pub mod io;
 mod lanes;

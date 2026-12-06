@@ -12,4 +12,4 @@ tessera-graph = { workspace = true }
 scattered-collect = "0.22"
 
 [dev-dependencies]
-ring = "0.17"
+sha2 = "0.11"

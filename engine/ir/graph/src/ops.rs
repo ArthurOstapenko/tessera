@@ -103,7 +103,9 @@ ops! {
         args: 1 + r.0.iter().map(Stage::operands).sum::<usize>(),
         reduces: r.0.iter().any(Stage::reduces),
     }
-    Select(s: Select) => { args: 2 - usize::from(matches!(s, Select::TopK { .. })) }
+    Select(s: Select) => {
+        args: 2 - usize::from(matches!(s, Select::TopK { .. } | Select::Balance { .. }))
+    }
     View(v: View) => { args: 1 + usize::from(matches!(v, View::Concat)) }
     /// Truncates toward zero. The value must fit the target type.
     Cast(to: DType) => {}
@@ -151,7 +153,7 @@ impl Op {
             }),
             Op::Select(Select::TopK { k }) => Op::Select(Select::TopK { k: f(k) }),
             Op::View(View::Permute(_) | View::Concat)
-            | Op::Select(Select::Gather | Select::Take)
+            | Op::Select(Select::Gather | Select::Take | Select::Balance { .. })
             | Op::Input { .. }
             | Op::Weight(_)
             | Op::Matmul

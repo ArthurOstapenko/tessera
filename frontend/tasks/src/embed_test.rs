@@ -49,59 +49,57 @@ fn coalesces_concurrent_requests() {
     };
     let (entered_tx, entered_rx) = mpsc::channel();
     let gate = Arc::new(Barrier::new(2));
-    let gate_w = gate.clone();
-    let batches = Arc::new(AtomicUsize::new(0));
-    let max_batch = Arc::new(AtomicUsize::new(0));
-    let batches_w = batches.clone();
-    let max_w = max_batch.clone();
+    let (batches, max_batch) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (gate_w, batches_w, max_w) = (gate.clone(), batches.clone(), max_batch.clone());
     let (worker, ()) = BatchWorker::<(u32, usize, usize, EmbedOptions), Vec<f32>>::spawn(
         move || Ok((false, (), limits)),
         move |blocked, batch| {
-            let n = batch.len();
             let rows: usize = batch.iter().map(|x| x.1).sum();
             let merged: usize = batch.iter().map(|x| x.2).sum();
-            assert!(n <= limits.seqs && rows <= limits.rows && merged <= limits.merged);
+            assert!(batch.len() <= limits.seqs && rows <= limits.rows && merged <= limits.merged);
             batches_w.fetch_add(1, Ordering::SeqCst);
-            max_w.fetch_max(n, Ordering::SeqCst);
-            if !*blocked {
-                *blocked = true;
+            max_w.fetch_max(batch.len(), Ordering::SeqCst);
+            if !std::mem::replace(blocked, true) {
                 let _ = entered_tx.send(());
                 gate_w.wait();
             }
-            let mut out = Vec::with_capacity(n);
-            for &(id, _, _, opts) in batch {
-                let raw = vec![id as f32 + 1.0, 2.0, 3.0, 4.0];
-                out.push(finish_vec(raw, opts.dimensions, opts.normalize)?);
-            }
-            Ok(out)
+            batch
+                .iter()
+                .map(|&(id, _, _, o)| {
+                    finish_vec(
+                        vec![id as f32 + 1.0, 2.0, 3.0, 4.0],
+                        o.dimensions,
+                        o.normalize,
+                    )
+                })
+                .collect()
         },
     )
     .unwrap();
     let worker = Arc::new(worker);
-    let first = {
-        let w = worker.clone();
-        std::thread::spawn(move || {
-            w.submit(1, 3, 0, (0, 3, 0, EmbedOptions::default()))
-                .unwrap()
-        })
-    };
+    let w0 = worker.clone();
+    let first = std::thread::spawn(move || {
+        w0.submit(1, 3, 0, (0, 3, 0, EmbedOptions::default()))
+            .unwrap()
+    });
     entered_rx.recv().unwrap();
-    let mut handles = Vec::new();
-    for i in 1u32..8 {
-        let w = worker.clone();
-        let opts = EmbedOptions {
-            dimensions: if i.is_multiple_of(2) { Some(2) } else { None },
-            normalize: !i.is_multiple_of(3),
-        };
-        let merged = usize::from(i == 3 || i == 4 || i == 5);
-        handles.push(std::thread::spawn(move || {
-            (
-                i,
-                opts,
-                w.submit(1, 3, merged, (i, 3, merged, opts)).unwrap(),
-            )
-        }));
-    }
+    let handles: Vec<_> = (1u32..8)
+        .map(|i| {
+            let w = worker.clone();
+            let opts = EmbedOptions {
+                dimensions: i.is_multiple_of(2).then_some(2),
+                normalize: !i.is_multiple_of(3),
+            };
+            let merged = usize::from((3..=5).contains(&i));
+            std::thread::spawn(move || {
+                (
+                    i,
+                    opts,
+                    w.submit(1, 3, merged, (i, 3, merged, opts)).unwrap(),
+                )
+            })
+        })
+        .collect();
     while worker.pending() < 7 {
         std::thread::yield_now();
     }
@@ -111,15 +109,16 @@ fn coalesces_concurrent_requests() {
         finish_vec(vec![1.0, 2.0, 3.0, 4.0], None, true).unwrap()
     );
     for h in handles {
-        let (i, opts, got) = h.join().unwrap();
-        let want = finish_vec(
-            vec![i as f32 + 1.0, 2.0, 3.0, 4.0],
-            opts.dimensions,
-            opts.normalize,
-        )
-        .unwrap();
-        assert_eq!(got, want);
+        let (i, o, got) = h.join().unwrap();
+        assert_eq!(
+            got,
+            finish_vec(
+                vec![i as f32 + 1.0, 2.0, 3.0, 4.0],
+                o.dimensions,
+                o.normalize
+            )
+            .unwrap()
+        );
     }
-    assert!(batches.load(Ordering::SeqCst) <= 4);
-    assert_eq!(max_batch.load(Ordering::SeqCst), 3);
+    assert!(batches.load(Ordering::SeqCst) <= 4 && max_batch.load(Ordering::SeqCst) == 3);
 }

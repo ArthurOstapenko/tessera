@@ -2,15 +2,16 @@
 
 use super::{ResponseStore, Started, StoredResponse, next_id};
 use crate::answer::{
-    check_call_name, check_calls, collect_steps, feed_stream, format_args, missing_call,
+    check_call_name, check_calls, collect_steps, format_args, insert_spec, missing_call,
     next_call_id, next_step,
 };
 use crate::http::Response;
 use crate::wire::{Refusal, refuse};
+use crate::{Usage, feed_stream};
 use serde_json::{Value, json};
 use std::sync::mpsc;
 use tessera_chat::{ResponseEvent, ToolCall};
-use tessera_tasks::api::{Finish, ToolChoice};
+use tessera_tasks::api::{Finish, Step, ToolChoice};
 
 /// Echoed metadata for one OpenAI response object.
 pub(super) struct Meta {
@@ -39,18 +40,20 @@ impl Meta {
         &self,
         status: &str,
         output: Vec<Value>,
-        usage: Option<(usize, usize, usize)>,
+        usage: Option<&Usage>,
         incomplete: Option<&str>,
         error: Option<Value>,
     ) -> Value {
-        let usage = usage.map(|(out, reason, cached)| {
-            json!({
+        let usage = usage.map(|(out, reason, cached, spec)| {
+            let mut val = json!({
                 "input_tokens": self.input_tokens,
                 "input_tokens_details": {"cached_tokens": cached},
                 "output_tokens": out,
                 "output_tokens_details": {"reasoning_tokens": reason},
                 "total_tokens": self.input_tokens + out,
-            })
+            });
+            insert_spec(&mut val, spec.as_ref());
+            val
         });
         let incomplete_details = incomplete.map(|r| json!({"reason": r}));
         json!({
@@ -116,24 +119,29 @@ fn status_of(finish: Finish) -> (&'static str, Option<&'static str>) {
     }
 }
 
+fn message_item(text: &str) -> Value {
+    json!({
+        "id": next_id("msg"),
+        "type": "message",
+        "status": "completed",
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": text, "annotations": []}],
+    })
+}
+
 /// Builds final output items for a non-streamed response.
 fn output_items(started: &Started, text: &str) -> Result<Vec<Value>, Refusal> {
     let Some(parser) = &started.parser else {
-        return Ok(vec![json!({
-            "id": next_id("msg"),
-            "type": "message",
-            "status": "completed",
-            "role": "assistant",
-            "content": [{"type": "output_text", "text": text, "annotations": []}],
-        })]);
+        return Ok(vec![message_item(text)]);
     };
-    let parsed = parser.parse(text, started.tools_on, started.thinking);
-    let limit = match started.parallel_tools {
+    let s = started;
+    let parsed = parser.parse_in(text, s.tools_on, s.thinking, s.content, false);
+    let limit = match s.parallel_tools {
         true => parsed.tool_calls.len(),
         false => 1.min(parsed.tool_calls.len()),
     };
     let chosen = &parsed.tool_calls[..limit];
-    check_calls(&started.tool_choice, &started.allowed_tools, chosen)?;
+    check_calls(&s.tool_choice, &s.allowed_tools, chosen)?;
     let mut out = Vec::new();
     if !parsed.reasoning.is_empty() {
         out.push(json!({
@@ -145,13 +153,7 @@ fn output_items(started: &Started, text: &str) -> Result<Vec<Value>, Refusal> {
         }));
     }
     if !parsed.content.is_empty() || (chosen.is_empty() && out.is_empty()) {
-        out.push(json!({
-            "id": next_id("msg"),
-            "type": "message",
-            "status": "completed",
-            "role": "assistant",
-            "content": [{"type": "output_text", "text": parsed.content, "annotations": []}],
-        }));
+        out.push(message_item(&parsed.content));
     }
     for tc in chosen {
         out.push(call_item(tc));
@@ -161,23 +163,20 @@ fn output_items(started: &Started, text: &str) -> Result<Vec<Value>, Refusal> {
 
 /// Completes a non-streamed response and saves it when requested.
 pub(super) fn whole(started: Started) -> Response {
-    let Some((text, finish, tokens, reasoning, cached, _)) = collect_steps(
-        &started.steps,
-        started.parser.as_ref(),
-        started.tools_on,
-        started.thinking,
-        &started.forced_prefix,
-    ) else {
+    let s = &started;
+    let flags = (s.tools_on, s.thinking, s.content);
+    let Some((text, finish, usage, _)) =
+        collect_steps(&s.steps, s.parser.as_ref(), flags, &s.forced_prefix)
+    else {
         return refuse(500, "the inference worker stopped", None).into();
     };
-    let output = match output_items(&started, &text) {
+    let output = match output_items(s, &text) {
         Ok(o) => o,
         Err(e) => return e.into(),
     };
     let (status, incomplete) = status_of(finish);
-    let usage = Some((tokens, reasoning.min(tokens), cached));
-    let body = started.meta.body(status, output, usage, incomplete, None);
-    if let Err(e) = started.meta.save(&*started.store, &body) {
+    let body = s.meta.body(status, output, Some(&usage), incomplete, None);
+    if let Err(e) = s.meta.save(&*s.store, &body) {
         return e.into();
     }
     Response::json(200, &body)
@@ -528,7 +527,7 @@ fn emit_fail(
     started: &Started,
     emit: &mut Emitter,
     out: &mpsc::Sender<String>,
-    usage: Option<(usize, usize, usize)>,
+    usage: Option<&Usage>,
     msg: &str,
 ) {
     let err = Some(json!({"code": "server_error", "message": msg}));
@@ -556,7 +555,7 @@ pub(super) fn forward(started: Started, out: &mpsc::Sender<String>) {
     let mut stream = started
         .parser
         .as_ref()
-        .map(|p| p.stream(started.tools_on, started.thinking));
+        .map(|p| p.stream_with(started.tools_on, started.thinking, started.content));
     let mut events = Vec::new();
     let mut reasoning = 0usize;
     let mut seen = 0usize;
@@ -572,7 +571,12 @@ pub(super) fn forward(started: Started, out: &mpsc::Sender<String>) {
             &mut reasoning,
         );
     }
+    let mut spec = None;
     while let Ok(step) = started.steps.recv() {
+        if let Step::Spec(s) = step {
+            spec = Some(s);
+            continue;
+        }
         let (tok, piece, end) = next_step(step, &mut seen);
         if let Some(s) = &mut stream {
             feed_stream(s, tok, &piece, end.is_some(), &mut events, &mut reasoning);
@@ -606,12 +610,13 @@ pub(super) fn forward(started: Started, out: &mpsc::Sender<String>) {
             {
                 reasoning = 0;
             }
-            let usage = Some((tokens, reasoning.min(tokens), cached));
-            let body = started
-                .meta
-                .body(status, emit.output.clone(), usage, incomplete, None);
+            let usage = (tokens, reasoning.min(tokens), cached, spec.take());
+            let body =
+                started
+                    .meta
+                    .body(status, emit.output.clone(), Some(&usage), incomplete, None);
             if let Err(err) = started.meta.save(&*started.store, &body) {
-                emit_fail(&started, &mut emit, out, usage, &err.message);
+                emit_fail(&started, &mut emit, out, Some(&usage), &err.message);
                 return;
             }
             let done_ev = match finish {

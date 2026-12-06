@@ -1,9 +1,8 @@
-//! Fused CUDA GDN decay and rate BF16 decode GEMV.
+//! Fused CUDA/ROCm GDN decay and rate BF16 decode GEMV.
 
-use tessera_device::{Backend, cuda_rule, needs};
+use tessera_device::{Backend, cuda_prefixed, cuda_rule, needs, rocm_rule};
 use tessera_graph::{Act, Op, Order, Stage, View};
 use tessera_lower::form::{BF16_FORM, Load as Stored};
-use tessera_lower::module::Target;
 use tessera_lower::{
     Arg, Draft, GUESS, Kernel, Launch, Load, Ops, Read, Shape, Source, Step, T, Term, Tree,
     load_key,
@@ -17,11 +16,18 @@ tessera_device::device_module!(
     gdn_ab_text,
     gdn_ab_source_with = Cuda("gdn_ab.kernel", SRC, &[])
 );
+tessera_device::device_module!(rocm_text = Rocm("gdn_ab.kernel", SRC, &[]));
 
-tessera_lower::knob_table! {
+tessera_knobs::knob_table! {
     kernel "cuda_gdn_ab" as GdnAbTune;
     warps = 4, knob 1..=16;
     min_blocks = 4, knob 1..=16;
+}
+
+tessera_lower::knob_table! {
+    kernel "rocm_gdn_ab" as RocmGdnAbTune;
+    warps = 4, knob 1..=16;
+    waves_per_eu, knob 1..=16, unset;
 }
 
 const FLAG_RATE_BF16: u32 = 1;
@@ -32,12 +38,12 @@ const FLAG_ALOG_BF16: u32 = 8;
 /// Fused GDN decay (`a`) and rate (`b`) BF16 decode GEMV.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = "cuda_gdn_ab",
+    name = if self.rocm { "rocm_gdn_ab" } else { "cuda_gdn_ab" },
     sizes = [self.rows, self.n * 2, self.k],
     work = self.rows * self.n * 2 * self.k,
     guess = GUESS * 0.12,
     order = Order::PerConfig,
-    needs = needs(Backend::Cuda, self.warps * self.rows * 4, self.warps * 32),
+    needs = needs(if self.rocm { Backend::Rocm } else { Backend::Cuda }, self.warps * self.rows * 4, self.warps * 32),
     accepts = gab_accepts,
     emits = gab_emits,
     emits_at = gab_emits_at,
@@ -45,7 +51,7 @@ const FLAG_ALOG_BF16: u32 = 8;
     launches = gab_launches,
     shape = gab_shape(self),
     load = gab_load,
-    load_key = load_key((self.rows, self.n, self.k, self.x_bf16, self.w_mxfp8, self.flags, self.warps, self.min_blocks)),
+    load_key = load_key((self.rows, self.n, self.k, self.x_bf16, self.w_mxfp8, self.flags, self.warps, self.min_blocks, self.rocm, self.rocm_waves)),
 )]
 struct GdnAb {
     rows: usize,
@@ -57,6 +63,8 @@ struct GdnAb {
     decay_scale: f32,
     warps: usize,
     min_blocks: usize,
+    rocm: bool,
+    rocm_waves: Option<usize>,
 }
 
 fn plain_bf16(form: &dyn Stored) -> Option<bool> {
@@ -91,12 +99,21 @@ fn gab_emits_at(k: &GdnAb, output: usize, form: &dyn Stored) -> bool {
 
 fn gab_source(k: &GdnAb) -> Source {
     let entry = match (k.w_mxfp8, k.x_bf16) {
-        (true, true) => "cuda_gdn_ab_mxfp8_bf16",
-        (true, false) => "cuda_gdn_ab_mxfp8_f32",
+        (true, true) => "gdn_ab_mxfp8_bf16",
+        (true, false) => "gdn_ab_mxfp8_f32",
         (false, true) => "cuda_gdn_ab_bf16",
         (false, false) => "cuda_gdn_ab_f32",
     };
-    if k.rows == 1 {
+    if k.rocm {
+        let mut defs = vec![("GAB_WARPS", k.warps)];
+        if k.rows != 1 {
+            defs.push(("GAB_ROWS", k.rows));
+        }
+        if let Some(w) = k.rocm_waves {
+            defs.push(("GAB_WAVES", w));
+        }
+        Source::rocm(cuda_prefixed(rocm_text(), defs), entry)
+    } else if k.rows == 1 {
         gdn_ab_source_with(entry, [("GAB_WARPS", k.warps), ("GAB_BLK", k.min_blocks)])
     } else {
         gdn_ab_source_with(
@@ -297,7 +314,7 @@ fn match_decay(
     })
 }
 
-fn propose_gdn_ab(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+fn propose_with(tree: &Tree, at: T, rocm: bool) -> Option<Vec<Draft>> {
     if tree.node(at).term != Term::Stage(Stage::Act(Act::Sigmoid)) {
         return None;
     }
@@ -362,11 +379,14 @@ fn propose_gdn_ab(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if decay.alog_bf16 {
         flags |= FLAG_ALOG_BF16;
     }
-    let target = Target {
-        rows: rows as u64,
-        chip: &tree.chip,
+    let target = crate::plan_target(tree, rows);
+    let (warps, min_blocks, rocm_waves) = if rocm {
+        let rt = RocmGdnAbTune::at(&tree.knobs, target);
+        (rt.warps(), 0, rt.waves_per_eu())
+    } else {
+        let tune = GdnAbTune::at(&tree.knobs, target);
+        (tune.warps(), tune.min_blocks(), None)
     };
-    let tune = GdnAbTune::at(&tree.knobs, target);
     let kernel = GdnAb {
         rows,
         n,
@@ -375,8 +395,10 @@ fn propose_gdn_ab(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         w_mxfp8,
         flags,
         decay_scale: decay.scale,
-        warps: tune.warps(),
-        min_blocks: tune.min_blocks(),
+        warps,
+        min_blocks,
+        rocm,
+        rocm_waves,
     };
     let reads = vec![
         Read::Node(x),
@@ -391,4 +413,13 @@ fn propose_gdn_ab(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     ])
 }
 
+fn propose_gdn_ab(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    propose_with(tree, at, false)
+}
+
+fn propose_rocm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    propose_with(tree, at, true)
+}
+
 cuda_rule!("cuda_gdn_ab", propose_gdn_ab);
+rocm_rule!("rocm_gdn_ab", propose_rocm);

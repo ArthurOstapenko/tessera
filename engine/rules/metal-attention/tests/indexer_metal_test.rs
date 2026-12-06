@@ -264,49 +264,49 @@ fn metal_dev(arch: &str, specs: &[&str]) -> Device {
     dev
 }
 
-fn indexer_across(rows: u64, ctx: u64, arch: &str, specs: &[&str]) -> usize {
-    let g = build_step_graph(32, 128, 4096, true);
+fn indexer_across_on(
+    g: &tessera_graph::Graph,
+    rows: u64,
+    ctx: u64,
+    arch: &str,
+    specs: &[&str],
+) -> usize {
     let sizes = [(Seqs, 4), (Rows, rows), (Context, ctx)];
-    let plan = lower(&g, 0, &sizes, &metal_dev(arch, specs)).unwrap();
+    let plan = lower(g, 0, &sizes, &metal_dev(arch, specs)).unwrap();
     let step = plan
         .steps
         .iter()
         .find(|s| s.kernel.name() == "indexer_metal")
         .expect("indexer_metal step");
-    let launch = step.kernel.launches(step).remove(0);
-    let Shape::Grid { across, .. } = launch.shape else {
+    let Shape::Grid { across, .. } = step.kernel.launches(step).remove(0).shape else {
         panic!("expected grid launch");
     };
     across
 }
 
+fn indexer_across(rows: u64, ctx: u64, arch: &str, specs: &[&str]) -> usize {
+    indexer_across_on(
+        &build_step_graph(32, 128, 4096, true),
+        rows,
+        ctx,
+        arch,
+        specs,
+    )
+}
+
 #[test]
 fn knobs_override_schedule() {
-    // Default rows=1, ctx=1024 uses tile_keys=64 (16 blocks).
-    assert_eq!(indexer_across(1, 1024, "apple9", &[]), 16);
-
-    // Direct tile_keys overrides grid width.
-    assert_eq!(
-        indexer_across(1, 1024, "apple9", &["indexer_metal:tile_keys=256"]),
-        4
-    );
-    assert_eq!(
-        indexer_across(8, 1024, "apple9", &["indexer_metal:tile_keys=64"]),
-        16
-    );
-
-    // tiny_keys=512 switches rows=1, ctx=1024 from 64 to 128.
-    assert_eq!(
-        indexer_across(1, 1024, "apple9", &["indexer_metal:tiny_keys=512"]),
-        8
-    );
-
-    // small_rows=8 keeps rows=8 at tile_keys=128 instead of 256.
-    assert_eq!(indexer_across(8, 1024, "apple9", &[]), 4);
-    assert_eq!(
-        indexer_across(8, 1024, "apple9", &["indexer_metal:small_rows=8"]),
-        8
-    );
+    for (rows, spec, want) in [
+        (1, "", 16),
+        (1, "indexer_metal:tile_keys=256", 4),
+        (8, "indexer_metal:tile_keys=64", 16),
+        (1, "indexer_metal:tiny_keys=512", 8),
+        (8, "", 4),
+        (8, "indexer_metal:small_rows=8", 8),
+    ] {
+        let k: &[&str] = if spec.is_empty() { &[] } else { &[spec] };
+        assert_eq!(indexer_across(rows, 1024, "apple9", k), want, "{spec}");
+    }
 }
 
 #[test]
@@ -315,6 +315,15 @@ fn knobs_scoped_rows_chip() {
     assert_eq!(indexer_across(1, 1024, "apple9", specs), 4);
     assert_eq!(indexer_across(1, 1024, "apple8", specs), 16);
     assert_eq!(indexer_across(2, 1024, "apple9", specs), 8);
+
+    // Plan Rows (8) wins over local rows (1).
+    let g = tessera_testkit::freeze_local_rows(build_step_graph(32, 128, 4096, true), 1);
+    for (spec, want) in [
+        ("indexer_metal:tile_keys=256,rows=8,chip=apple9", 4),
+        ("indexer_metal:tile_keys=256,rows=1,chip=apple9", 16),
+    ] {
+        assert_eq!(indexer_across_on(&g, 8, 1024, "apple9", &[spec]), want);
+    }
 }
 
 #[test]

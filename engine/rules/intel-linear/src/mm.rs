@@ -1,12 +1,11 @@
 //! Intel Xe2 XMX BF16 DPAS matmul lowering rule.
 
-use tessera_device::epilogue::{has_bias2, has_other, rocm_o_bf16};
+use tessera_device::epilogue::rocm_o_bf16;
 use tessera_device::f32_only;
 use tessera_graph::Order;
 use tessera_linear::io::{epi_accepts, push_epi_reads, weight_x_accepts};
 use tessera_linear::{MatmulBase, MmDims, check_mm_base, match_epi_site};
 use tessera_lower::form::Load as Stored;
-use tessera_lower::module::Target;
 use tessera_lower::{
     Arg, Backend, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Tree,
 };
@@ -17,7 +16,7 @@ const INTEL_LACKS: &[Backend] = Backend::Intel.others();
 const GUESS: f64 = 1.0e-12;
 const BK: usize = 32;
 
-tessera_lower::knob_table! {
+tessera_knobs::knob_table! {
     kernel "intel_mm";
     min_m = 9, knob 1..=64;
     min_n = 64, knob 1..=256;
@@ -254,28 +253,8 @@ fn mm_load(k: &IntelMm, _: usize) -> Option<Load> {
 }
 
 fn mm_launches(k: &IntelMm, step: &Step) -> Vec<Launch> {
-    let other = if has_other(k.mode) {
-        step.read(2)
-    } else {
-        step.read(0)
-    };
-    let bias = if has_bias2(k.mode) {
-        step.read(3)
-    } else {
-        step.read(0)
-    };
-    let args = vec![
-        step.read(0),
-        step.read(1),
-        other,
-        bias,
-        step.out(),
-        Arg::count(k.m),
-        Arg::count(k.n),
-        Arg::count(k.k),
-        Arg::value(&k.mode),
-        Arg::count(k.band),
-    ];
+    let mut args = crate::linear_args(step, k.mode, [k.m, k.n, k.k]);
+    args.push(Arg::count(k.band));
     vec![Launch {
         args,
         shape: mm_shape(k),
@@ -313,11 +292,7 @@ fn check_mm(tree: &Tree, mat: T) -> Option<Result<IntelSite, String>> {
         Ok(b) => b,
         Err(e) => return Some(Err(e)),
     };
-    let target = Target {
-        rows: m as u64,
-        chip: &tree.chip,
-    };
-    let tune = Tune::at(&tree.knobs, target);
+    let tune = Tune::at(&tree.knobs, tessera_lower::plan_target(tree, m));
     if m < tune.min_m() {
         return Some(Err(format!("m={m} is below min_m={}", tune.min_m())));
     }

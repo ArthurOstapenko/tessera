@@ -15,7 +15,7 @@ use tessera_frontend_comm::{
 /// The flags for `Ranks::flag`.
 pub const FLAGS: &str = "[--rank <n> --peers <ip:port>,... [--parts <a>,<b>,...] \
 [--verbs <dev>[:<gid>],... | --ring <prev>,.../<next>,...] [--sums auto|host|grid|arx|p2p|whole] \
-[--sum-wire f32|bf16|f16|fp8] [--moe ep|tp|tp<n>]]";
+[--sum-wire f32|bf16|f16|fp8] [--moe ep|ep+<n>|tp|tp<n>]]";
 
 /// Sums and control transports, any grid, and resolved link speed.
 pub(crate) type Links = ([Box<dyn Transport>; 2], Grids, LinkInfo);
@@ -68,17 +68,16 @@ impl Ranks {
             "--sums" if value == "whole" => self.whole = true,
             "--sums" => self.sums = sums_flag(value)?,
             "--sum-wire" => self.sum_wire = Some(sum_wire_flag(value)?),
-            "--moe" => match value {
-                "ep" => self.moe = MoeShard::Ep,
-                "tp" => self.moe = MoeShard::Tp,
-                other => {
-                    let tp: u32 = other.strip_prefix("tp")?.parse().ok()?;
-                    if tp == 0 {
-                        return None;
+            "--moe" => {
+                self.moe = match value {
+                    "ep" => MoeShard::Ep,
+                    "tp" => MoeShard::Tp,
+                    v if v.starts_with("ep+") => {
+                        MoeShard::EpBal(v[3..].parse().ok().filter(|&n| n > 0)?)
                     }
-                    self.moe = MoeShard::Grid(tp);
-                }
-            },
+                    v => MoeShard::Grid(v.strip_prefix("tp")?.parse().ok().filter(|&n| n > 0)?),
+                };
+            }
             "--verbs" => self.fabric = Some(Fabric::Mesh(ports(value).ok()?)),
             "--ring" => {
                 let (prev, next) = value.split_once('/')?;
@@ -306,9 +305,16 @@ impl Ranks {
                     && tp as usize != place.parts.ranks()
                     && place.parts.group(tp, 0).is_none()
                 {
+                    let n = place.parts.ranks();
                     return Err(format!(
-                        "--moe tp{tp} requires even parts divisible by {tp} across {} ranks",
-                        place.parts.ranks()
+                        "--moe tp{tp} requires even parts divisible by {tp} across {n} ranks"
+                    ));
+                }
+                if let MoeShard::EpBal(x) = self.moe
+                    && (place.parts.ranks() < 2 || place.parts.0.windows(2).any(|w| w[0] != w[1]))
+                {
+                    return Err(format!(
+                        "--moe ep+{x} requires even parts across >= 2 ranks"
                     ));
                 }
                 let (sums_grid, steps) = match grids {

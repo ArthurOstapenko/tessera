@@ -413,6 +413,7 @@ struct Started {
     parser: Option<ResponseParser>,
     tools: bool,
     thinking: bool,
+    content: bool,
     steps: mpsc::Receiver<Step>,
 }
 
@@ -465,9 +466,7 @@ fn start(model: &Model, body: &[u8]) -> Result<Started, Fail> {
     let off = (think == Some(false), !tools.is_empty());
     let asked = input.thinking_budget;
     let thinking_budget = crate::skip_thinking(model, off, &mut rendered, asked);
-    let thinking = parser
-        .as_ref()
-        .is_some_and(|p| p.starts_thinking(&rendered));
+    let (thinking, content) = crate::answer::prompt_state(parser.as_ref(), &rendered);
     let prompt = model
         .tokens
         .encode_chat(&rendered)
@@ -480,15 +479,11 @@ fn start(model: &Model, body: &[u8]) -> Result<Started, Fail> {
             .map_err(|e| Fail::bad(e.to_string()))?;
         (expanded, Some(vis))
     };
-    let room = model.info.context.saturating_sub(prompt.len());
-    if input.max_tokens > room {
-        let msg = format!(
-            "prompt ({}) + max_tokens ({}) exceeds context ({})",
-            prompt.len(),
-            input.max_tokens,
-            model.info.context
-        );
-        return Err(Fail::bad(msg));
+    let (len, max, ctx) = (prompt.len(), input.max_tokens, model.info.context);
+    if max > ctx.saturating_sub(len) {
+        return Err(Fail::bad(format!(
+            "prompt ({len}) + max_tokens ({max}) exceeds context ({ctx})"
+        )));
     }
     let params = Params {
         max_tokens: input.max_tokens,
@@ -496,6 +491,7 @@ fn start(model: &Model, body: &[u8]) -> Result<Started, Fail> {
         raw: parser.is_some(),
         sampling,
         starts_thinking: thinking,
+        starts_content: content,
         thinking_budget,
         ..Params::default()
     };
@@ -518,6 +514,7 @@ fn start(model: &Model, body: &[u8]) -> Result<Started, Fail> {
         parser,
         tools: !tools.is_empty(),
         thinking,
+        content,
         steps,
     })
 }
@@ -525,9 +522,11 @@ fn start(model: &Model, body: &[u8]) -> Result<Started, Fail> {
 impl Started {
     fn whole(self) -> Response {
         let mut text = String::new();
+        let mut spec = None;
         while let Ok(step) = self.steps.recv() {
             match step {
                 Step::Logprob(_) => continue,
+                Step::Spec(s) => spec = Some(s),
                 Step::Token { text: piece, .. } | Step::Text { text: piece, .. } => {
                     text.push_str(&piece)
                 }
@@ -538,19 +537,31 @@ impl Started {
                     cached,
                 } => {
                     text.push_str(&tail);
-                    return self.reply(&text, finish, tokens, cached);
+                    return self.reply(&text, finish, tokens, cached, spec.as_ref());
                 }
             }
         }
         Fail::internal("the inference worker stopped").response()
     }
 
-    fn reply(&self, text: &str, finish: Finish, tokens: usize, cached: usize) -> Response {
+    fn reply(
+        &self,
+        text: &str,
+        finish: Finish,
+        tokens: usize,
+        cached: usize,
+        spec: Option<&tessera_engine::SpecStats>,
+    ) -> Response {
         let mut content = Vec::new();
         let mut called = false;
         if let Some(parser) = &self.parser {
-            let parsed =
-                parser.parse_finished(text, self.tools, self.thinking, finish == Finish::Stop);
+            let parsed = parser.parse_in(
+                text,
+                self.tools,
+                self.thinking,
+                self.content,
+                finish == Finish::Stop,
+            );
             if !parsed.reasoning.is_empty() {
                 content.push(json!({"type": "thinking", "thinking": parsed.reasoning}));
             }
@@ -564,6 +575,12 @@ impl Started {
         } else {
             content.push(json!({"type": "text", "text": text}));
         }
+        let mut usage = json!({
+            "input_tokens": self.input_tokens,
+            "output_tokens": tokens,
+            "cache_read_input_tokens": cached,
+        });
+        crate::answer::insert_spec(&mut usage, spec);
         let body = json!({
             "id": self.id,
             "type": "message",
@@ -572,11 +589,7 @@ impl Started {
             "model": self.model,
             "stop_reason": stop_reason(finish, called),
             "stop_sequence": null,
-            "usage": {
-                "input_tokens": self.input_tokens,
-                "output_tokens": tokens,
-                "cache_read_input_tokens": cached,
-            },
+            "usage": usage,
         });
         Response::json(200, &body)
     }
@@ -602,14 +615,19 @@ impl Started {
         let mut parser = self
             .parser
             .as_ref()
-            .map(|p| p.stream(self.tools, self.thinking));
+            .map(|p| p.stream_with(self.tools, self.thinking, self.content));
         let mut events = Vec::new();
         let mut open: Option<(&'static str, usize)> = None;
         let mut next_idx = 0usize;
         let mut called = false;
+        let mut spec = None;
         while let Ok(step) = self.steps.recv() {
             let (piece, end) = match step {
                 Step::Logprob(_) => continue,
+                Step::Spec(s) => {
+                    spec = Some(s);
+                    continue;
+                }
                 Step::Token { text, .. } | Step::Text { text, .. } => (text, None),
                 Step::Done {
                     text,
@@ -638,10 +656,12 @@ impl Started {
                         return;
                     }
                 }
+                let mut usage = json!({"output_tokens": tokens, "cache_read_input_tokens": cached});
+                crate::answer::insert_spec(&mut usage, spec.as_ref());
                 let delta = json!({
                     "type": "message_delta",
                     "delta": {"stop_reason": stop_reason(finish, called), "stop_sequence": null},
-                    "usage": {"output_tokens": tokens, "cache_read_input_tokens": cached},
+                    "usage": usage,
                 });
                 let _ = send("message_delta", delta);
                 let _ = send("message_stop", json!({"type": "message_stop"}));

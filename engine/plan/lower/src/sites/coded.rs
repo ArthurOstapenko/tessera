@@ -18,6 +18,9 @@ pub struct Coded {
     pub repeat: usize,
     /// This rank's first matrix id.
     pub first: usize,
+    /// Row offset for local expert 0 in `su`/`sv`.
+    pub su_first: usize,
+    pub sv_first: usize,
     /// Whether per-matrix scales and rotations wrap the product.
     pub turned: bool,
     /// Post op: 1..4/7 gated/cap, 5 ReLU^2, 6 clamp.
@@ -226,6 +229,8 @@ impl Coded {
             count,
             repeat: rows / x_rows,
             first,
+            su_first: 0,
+            sv_first: 0,
             turned,
             post: 0,
             cap: 0.0,
@@ -245,18 +250,27 @@ impl Coded {
         }
         let (su, su_ids) = gather_of(tree, r.suh)?;
         let (sv, sv_ids) = gather_of(tree, r.svh)?;
-        let (site, [x, codes, ids]) = Self::pick(tree, [r.x, r.w], true, block)?;
-        let scale = |t: T, width: usize| {
+        let (mut site, [x, codes, ids]) = Self::pick(tree, [r.x, r.w], true, block)?;
+        let scale = |t: T, width: usize| -> Option<usize> {
             let node = tree.node(t);
-            tree.leaf(t)
-                && tree.share(t).is_none_or(|s| s.first_axis0().is_none())
-                && node.shape.len() == 2
-                && node.shape[1] == width
-                && node.shape[0] >= site.first + site.count
-                && node.form.name() == "f32"
+            if !tree.leaf(t)
+                || node.shape.len() != 2
+                || node.shape[1] != width
+                || node.form.name() != "f32"
+            {
+                return None;
+            }
+            match tree.share(t).and_then(|s| s.first_axis0()) {
+                Some(first) => (first == site.first && node.shape[0] == site.count).then_some(0),
+                None => (node.shape[0] >= site.first + site.count).then_some(site.first),
+            }
         };
-        let ok = su_ids == ids && sv_ids == ids && scale(su, site.k) && scale(sv, site.n);
-        ok.then(|| (site, vec![x, codes, ids, su, sv]))
+        if su_ids != ids || sv_ids != ids {
+            return None;
+        }
+        site.su_first = scale(su, site.k)?;
+        site.sv_first = scale(sv, site.n)?;
+        Some((site, vec![x, codes, ids, su, sv]))
     }
 
     /// The site at `at` and its reads, rotating `block` channels.
@@ -400,6 +414,34 @@ impl Coded {
         self.x_bf16 || self.y_bf16 || self.o_bf16
     }
 
+    /// `su` buffer argument, offset to local expert 0 when whole.
+    pub fn su_arg(&self, step: &Step, i: usize) -> Arg {
+        Arg::at(step.reads[i], self.su_first * self.k)
+    }
+
+    /// `sv` buffer argument, offset to local expert 0 when whole.
+    pub fn sv_arg(&self, step: &Step, i: usize) -> Arg {
+        Arg::at(step.reads[i], self.sv_first * self.n)
+    }
+
+    /// Optional `su` buffer argument, falling back to `x` when unturned.
+    pub fn read_su(&self, step: &Step, i: usize) -> Arg {
+        if self.turned {
+            self.su_arg(step, i)
+        } else {
+            step.read(0)
+        }
+    }
+
+    /// Optional `sv` buffer argument, falling back to `x` when unturned.
+    pub fn read_sv(&self, step: &Step, i: usize) -> Arg {
+        if self.turned {
+            self.sv_arg(step, i)
+        } else {
+            step.read(0)
+        }
+    }
+
     /// The launch arguments, absent reads standing in as `x`.
     pub fn args(&self, step: &Step, bits: u32, book: u32) -> Vec<Arg> {
         let read = |on: bool, i: usize| step.read(if on { i } else { 0 });
@@ -407,8 +449,8 @@ impl Coded {
             step.read(0),
             step.read(1),
             step.read(2),
-            read(self.turned, 3),
-            read(self.turned, 4),
+            self.read_su(step, 3),
+            self.read_sv(step, 4),
             read(self.has_extra(), 5),
             step.out(),
             Arg::count(self.rows),

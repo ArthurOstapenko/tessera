@@ -165,6 +165,8 @@ pub struct Tree<'a> {
     sparse_kept: Vec<bool>,
     /// Sliding-window ring capacity for each kept tensor, if smaller.
     kept_rings: Vec<Option<usize>>,
+    /// Each screened weight's BF16 rows leaf and INT4 records leaf.
+    screens: Vec<(T, T)>,
 }
 
 /// Rows that lower to `Map`. Other stages lower unfused.
@@ -450,6 +452,7 @@ impl<'a> Tree<'a> {
             kept_appends: Vec::new(),
             sparse_kept: Vec::new(),
             kept_rings: Vec::new(),
+            screens: Vec::new(),
         };
         let ranks = parts.ranks();
         for port in &e.inputs {
@@ -486,6 +489,7 @@ impl<'a> Tree<'a> {
                 (n.args.iter().map(|a| at[a.0 as usize].ok_or_else(missing))).collect();
             let mut args = args?;
             own::slice_owned_args(&mut tree, g, n, &mut args, &mut sliced);
+            own::slice_matmul_k(&mut tree, g, n, &mut args);
             let form = match &n.op {
                 Op::Weight(w) => base_pins.form(&g.weights[*w as usize].path),
                 Op::Input { .. } => tessera_codegen::form::of(n.ty.dtype),
@@ -525,6 +529,10 @@ impl<'a> Tree<'a> {
             let read = |(j, a): (usize, &NodeId)| rotated(a) && (n.op != Op::Matmul || j != 1);
             if n.args.iter().enumerate().any(read) {
                 return Err(Unsupported::Turned { node: i }.into());
+            }
+            if let (Op::Weight(w), Some(screen)) = (&n.op, form.screen()) {
+                at[i] = Some(tree.screened(*w, (&shape, &extents), share, screen, from)?);
+                continue;
             }
             if let (Op::Weight(w), Some(codes)) = (&n.op, form.codes()) {
                 let parts = tree.turned(*w, (&shape, &extents), share, form, codes, from)?;
@@ -713,6 +721,13 @@ impl<'a> Tree<'a> {
         self.shares[t.0 as usize]
     }
 
+    /// `(ranks, rank, count)` for an overlapping expert window.
+    pub fn overlap_info(&self, whole: usize, extra: u32) -> Option<(usize, usize, usize)> {
+        let rank = self.rank as usize;
+        let (_, count) = self.parts.overlap_part(whole, extra, rank)?;
+        Some((self.parts.ranks(), rank, count))
+    }
+
     /// Global `(first, whole)` along `t`'s last axis.
     pub fn row_share(&self, t: T) -> (usize, usize) {
         let node = self.node(t);
@@ -751,6 +766,11 @@ impl<'a> Tree<'a> {
     /// The wire dtype of the cross-rank sum at `t`.
     pub fn wire(&self, t: T) -> Option<DType> {
         self.g.node(self.node(t).from).numerics?.wire
+    }
+
+    /// The INT4 records beside screened BF16 rows `t`.
+    pub fn screen(&self, t: T) -> Option<T> {
+        self.screens.iter().find(|s| s.0 == t).map(|s| s.1)
     }
 
     pub fn leaf(&self, t: T) -> bool {

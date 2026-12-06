@@ -40,6 +40,8 @@ pub enum Home {
     },
     /// Written by an op. Its buffer may be reused.
     Temp,
+    /// Sub-slice of another value, `skip` elements in.
+    Slice(Val, usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -103,6 +105,18 @@ pub struct Selected {
     /// Ranks that run together, and which this is.
     pub ranks: u32,
     pub rank: u32,
+    /// Extra strip ordering edges `(before_op, after_op)`.
+    pub strip_edges: Vec<(usize, usize)>,
+}
+
+impl Selected {
+    /// Underlying value of `v`, unwrapping any `Home::Slice`.
+    pub(crate) fn base_val(&self, v: Val) -> Val {
+        match self.values[v.0 as usize].home {
+            Home::Slice(of, _) => of,
+            _ => v,
+        }
+    }
 }
 
 /// Names node `t`, its root, and its refused rules.
@@ -317,9 +331,12 @@ fn select_with(
                 let share = tree.share(t);
                 e.out.values[val.0 as usize].share = share;
                 if let Home::Weight(w) = *home {
-                    let path = tessera_graph::PathSeg::dotted(&tree.g.weights[w as usize].path);
-                    e.out.values[val.0 as usize].bytes =
-                        device.pins.mixed_bytes(&path, share, &n.shape);
+                    let weight = &tree.g.weights[w as usize].path;
+                    // A widened slot keeps the size of its own form.
+                    let stored = device.pins.form(weight).name() == n.form.name();
+                    let path = tessera_graph::PathSeg::dotted(weight);
+                    let mixed = device.pins.mixed_bytes(&path, share, &n.shape);
+                    e.out.values[val.0 as usize].bytes = mixed.filter(|_| stored);
                 }
                 val
             }

@@ -9,7 +9,7 @@ use tessera_lower::kernels::finish;
 use tessera_lower::sites::Near;
 use tessera_lower::{Compute, Draft, Kernel, Launch, Load, Needs, Read, Shape, Step, T, Tree};
 
-tessera_lower::knob_table! {
+tessera_knobs::knob_table! {
     kernel "tiled";
     band = BAND as usize, knob 1..=64;
     block_m, knob 32..=128, unset;

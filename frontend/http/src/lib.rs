@@ -1,5 +1,6 @@
 //! HTTP/1.1 on std threads: one thread per connection.
 
+pub mod client;
 #[cfg(test)]
 mod lib_test;
 

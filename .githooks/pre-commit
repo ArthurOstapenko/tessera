@@ -10,6 +10,10 @@
 # in lint.toml. TESSERA_SIMCHECK_LIMIT sets another limit in seconds.
 # Install: tools/scripts/install-hooks.sh
 . "$(dirname "$0")/worktree.sh"
+if git diff --cached --quiet; then
+    echo "pre-commit: nothing staged, checks skipped"
+    exit 0
+fi
 hook_limit=60
 . "$(dirname "$0")/limit.sh"
 set -e

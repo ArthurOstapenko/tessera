@@ -1,0 +1,32 @@
+[
+  {
+    "name": "guides",
+    "model": {"indexed": false, "ffn": 16, "masked": true},
+    "seeds": [11, 29],
+    "depths": [3],
+    "modes": ["single"],
+    "asks": [
+      {"prompt": [3, 9, 4, 11], "max_tokens": 12},
+      {"prompt": [3, 9, 4, 11], "max_tokens": 12, "guide": "thirds"},
+      {"prompt": [3, 9, 4, 11], "max_tokens": 12, "guide": "penalties"},
+      {"prompt": [3, 9, 4, 11], "max_tokens": 12, "guide": "stacked"},
+      {"prompt": [3, 9, 4, 11], "max_tokens": 12, "guide": "unforked"}
+    ]
+  },
+  {
+    "name": "guides_tied",
+    "model": {"indexed": false, "ffn": 16, "masked": true},
+    "seeds": [11, 29],
+    "zeroed": ["target", "mtp"],
+    "depths": [3],
+    "modes": ["single"],
+    "asks": [
+      {"prompt": [3, 9, 4, 11], "max_tokens": 12},
+      {"prompt": [3, 9, 4, 11], "max_tokens": 12, "guide": "thirds"},
+      {"prompt": [3, 9, 4, 11], "max_tokens": 12, "guide": "penalties"},
+      {"prompt": [3, 9, 4, 11], "max_tokens": 12, "guide": "stacked"},
+      {"prompt": [3, 9, 4, 11], "max_tokens": 12, "guide": "unforked"}
+    ],
+    "want": {"distinct": true}
+  }
+]

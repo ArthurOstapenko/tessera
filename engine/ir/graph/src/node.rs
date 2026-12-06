@@ -388,6 +388,8 @@ pub enum Select {
         /// Best first, NaN and -inf skipped, ties to lower index.
         k: DimExpr,
     },
+    /// Masks expert indices to one balanced owning rank.
+    Balance { experts: u32, extra: u32 },
 }
 
 /// Layout changes. They move data but compute nothing.

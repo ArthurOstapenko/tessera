@@ -1,6 +1,6 @@
 use crate::mtp_draft::{MtpDrafter, MtpJob, draft_mtp, draft_mtp_batch};
-use crate::mtp_headless::{draft_batch_headless, prune_batch_drafts, read_last_ext};
-use crate::spec_len::{CostModel, SpecLen};
+use crate::mtp_headless::{draft_batch_headless, read_last_ext};
+use crate::spec_len::{CostModel, ProbeHold, SpecLen, prune_batch_depths};
 use crate::speculate::Drafter;
 use tessera_engine::testing::{
     host_settings, loopback_links, open_ranked_target, open_target, ple_table, two_place,
@@ -19,25 +19,18 @@ fn prune_favors_confident() {
         .with_conf_prior()
         .with_allow_zero();
     let specs = [spec.clone(), spec];
-    let mut out = vec![vec![10, 11, 12, 13], vec![20, 21, 22, 23]];
-    let mut lps = vec![
+    let lps = vec![
         vec![-0.01, -0.01, -0.01, -0.01],
         vec![-3.0, -3.0, -3.0, -3.0],
     ];
-    prune_batch_drafts(&mut out, &mut lps, &specs, true);
-    assert!(out[0].len() > out[1].len());
-    assert_eq!(out[0].len(), lps[0].len());
-    assert_eq!(out[1].len(), lps[1].len());
+    let kept = prune_batch_depths(&specs, &[4, 4], &lps, None, ProbeHold::None);
+    assert!(kept[0] > kept[1]);
 }
 
 fn cfg_mla() -> mla::Config {
     let mut c = mla::Config::deepseek_small();
-    (
-        c.stack.vocab,
-        c.stack.max_seqs,
-        c.stack.max_context,
-        c.stack.ffn,
-    ) = (128, 2, 24, 64);
+    c.stack.vocab = 128;
+    (c.stack.max_seqs, c.stack.max_context, c.stack.ffn) = (2, 24, 64);
     c.index = Some(mla::Index {
         heads: 2,
         dim: 16,
@@ -47,6 +40,34 @@ fn cfg_mla() -> mla::Config {
     });
     c.stack.taps = vec![mtp::tap_layer(&c)];
     c
+}
+
+fn run_draft(
+    t: &mut dyn Hooks,
+    d: &mut MtpDrafter,
+    spec: &SpecLen,
+    slot: u32,
+    toks: &[u32],
+    tb: &TapsBuf,
+    avail: usize,
+) -> (Vec<u32>, Option<Vec<f32>>) {
+    draft_mtp(t, d, spec, slot, 0, toks, tb, None, toks.len(), avail, None).unwrap()
+}
+
+fn job(
+    slot: u32,
+    old_start: u32,
+    new_start: usize,
+    tokens: &[u32],
+    tap_row_off: usize,
+) -> MtpJob<'_> {
+    MtpJob {
+        slot,
+        old_start,
+        new_start,
+        tokens,
+        tap_row_off,
+    }
 }
 
 fn ws(ts: &[Tensor]) -> Vec<Weight> {
@@ -64,10 +85,8 @@ fn setup(
     Vec<Tensor>,
     PleConfig,
 ) {
-    let (bg, hg) = (
-        mla::stepper::<mla::Moe>(cfg),
-        mtp::headless_host_embed::<mla::Moe>(&mtp::config(cfg, true)),
-    );
+    let bg = mla::stepper::<mla::Moe>(cfg);
+    let hg = mtp::headless_host_embed::<mla::Moe>(&mtp::config(cfg, true));
     let (bt, ht) = (
         weights(&bg, &mut Noise(seed)),
         weights(&hg, &mut Noise(seed + 1)),
@@ -85,14 +104,8 @@ fn setup(
         .flat_map(|v| v.to_le_bytes())
         .collect();
     std::fs::write(&path, bytes).unwrap();
-    let ple = PleConfig::direct(
-        path,
-        0,
-        PleRowFormat::F32,
-        cfg.stack.vocab as usize,
-        cfg.stack.hidden as usize,
-        64,
-    );
+    let (v, h) = (cfg.stack.vocab as usize, cfg.stack.hidden as usize);
+    let ple = PleConfig::direct(path, 0, PleRowFormat::F32, v, h, 64);
     let body = bt[1..].to_vec();
     (bt, body, ft, ht, ple)
 }
@@ -140,36 +153,9 @@ fn mla_draft_parity_tp1() {
         read_last_ext(&mut t_host, &dr_head, &ho, toks.len(), false, None, false).unwrap();
     assert_eq!(ht0, ft0);
     let (spec, tb) = (SpecLen::fixed(2), TapsBuf::Host(taps));
-    let (fd, _) = draft_mtp(
-        &mut t_full,
-        &mut dr_full,
-        &spec,
-        1,
-        0,
-        &toks,
-        &tb,
-        None,
-        4,
-        2,
-        None,
-    )
-    .unwrap();
-    let (hd, _) = draft_mtp(
-        &mut t_host,
-        &mut dr_head,
-        &spec,
-        1,
-        0,
-        &toks,
-        &tb,
-        None,
-        4,
-        2,
-        None,
-    )
-    .unwrap();
-    assert_eq!(hd.len(), 2);
-    assert_eq!(hd, fd);
+    let (fd, _) = run_draft(&mut t_full, &mut dr_full, &spec, 1, &toks, &tb, 2);
+    let (hd, _) = run_draft(&mut t_host, &mut dr_head, &spec, 1, &toks, &tb, 2);
+    assert_eq!((hd.len(), &hd), (2, &fd));
 }
 
 fn run_tp2_rank(
@@ -216,22 +202,7 @@ fn run_tp2_rank(
         )
         .unwrap();
     let hid = d.read_floats(o[usize::from(!headless)]).unwrap();
-    let jobs = [
-        MtpJob {
-            slot: 0,
-            old_start: 3,
-            new_start: 6,
-            tokens: &[1, 7, 2],
-            tap_row_off: 0,
-        },
-        MtpJob {
-            slot: 1,
-            old_start: 0,
-            new_start: 3,
-            tokens: &[4, 5, 3],
-            tap_row_off: 3,
-        },
-    ];
+    let jobs = [job(0, 3, 6, &[1, 7, 2], 0), job(1, 0, 3, &[4, 5, 3], 3)];
     let res = draft_mtp_batch(&mut t, &mut d, &jobs, &TapsBuf::Host(taps), None, 2).unwrap();
     (hid, res)
 }
@@ -331,74 +302,56 @@ fn check_qwen4_case(
         }
 
         let tb = TapsBuf::Host(taps_data[..3 * tap_w].to_vec());
-        let (d_fix, lp_none) = draft_mtp(
+        let (d_fix, lp_none) = run_draft(
             &mut target,
             &mut drafter,
             &SpecLen::fixed(3),
             1,
-            0,
             &toks,
             &tb,
-            None,
             3,
-            3,
-            None,
-        )
-        .unwrap();
-        assert_eq!(d_fix.len(), 3);
-        assert!(lp_none.is_none());
+        );
+        assert!(d_fix.len() == 3 && lp_none.is_none());
         let adapt = SpecLen::adaptive(3, CostModel::mtp());
-        let (d_adp, lp_some) = draft_mtp(
-            &mut target,
-            &mut drafter,
-            &adapt,
-            1,
-            0,
-            &toks,
-            &tb,
-            None,
-            3,
-            3,
-            None,
-        )
-        .unwrap();
-        assert!(d_adp.len() <= 3);
-        assert!(lp_some.is_some());
+        let (d_adp, lp_some) = run_draft(&mut target, &mut drafter, &adapt, 1, &toks, &tb, 3);
+        assert!(d_adp.len() <= 3 && lp_some.is_some());
 
-        let jobs = [
-            MtpJob {
-                slot: 0,
-                old_start: 3,
-                new_start: 6,
-                tokens: &[1, 4, 2],
-                tap_row_off: 0,
-            },
-            MtpJob {
-                slot: 1,
-                old_start: 3,
-                new_start: 6,
-                tokens: &[3, 2, 1],
-                tap_row_off: 3,
-            },
-        ];
+        let jobs = [job(0, 3, 6, &[1, 4, 2], 0), job(1, 3, 6, &[3, 2, 1], 3)];
         let full_tb = TapsBuf::Host(taps_data.clone());
         let batch_out =
             draft_mtp_batch(&mut target, &mut drafter, &jobs, &full_tb, None, 3).unwrap();
-        assert_eq!(batch_out.len(), 2);
-        assert_eq!(batch_out[0].len(), 3);
-        assert_eq!(batch_out[1].len(), 3);
+        assert_eq!(
+            (batch_out.len(), batch_out[0].len(), batch_out[1].len()),
+            (2, 3, 3)
+        );
         let specs = [adapt.clone(), adapt];
-        let (adp_out, adp_lps) = draft_batch_headless(
+        let (adp_out, adp_lps, _) = draft_batch_headless(
             &mut target,
             &mut drafter,
             &jobs,
             (&full_tb, None),
-            (3, &specs, None),
+            (&[3, 3], &specs, None),
+            (None, ProbeHold::None),
         )
         .unwrap();
-        assert_eq!(adp_out.len(), 2);
-        assert_eq!(adp_out[0].len(), adp_lps[0].len());
-        assert_eq!(adp_out[1].len(), adp_lps[1].len());
+        assert_eq!(
+            (adp_out.len(), adp_out[0].len(), adp_out[1].len()),
+            (2, adp_lps[0].len(), adp_lps[1].len())
+        );
+
+        // Per-slot heterogeneous caps compact active rows before chaining.
+        for caps in [[3, 1], [2, 0], [0, 0]] {
+            let (out, _, exec) = draft_batch_headless(
+                &mut target,
+                &mut drafter,
+                &jobs,
+                (&full_tb, None),
+                (&caps, &[], None),
+                (None, ProbeHold::None),
+            )
+            .unwrap();
+            assert_eq!(([out[0].len(), out[1].len()], exec), (caps, caps.to_vec()));
+        }
     }
 }
 
@@ -419,21 +372,15 @@ fn qwen4_tp2_rank(
     let mut d =
         MtpDrafter::open_ranked(mg, 16, (&Recipe::default(), &s), two_place(true), ms).unwrap();
     d.load(&ws(&mw)).unwrap();
-    let tb = TapsBuf::Host(taps);
-    draft_mtp(
+    run_draft(
         &mut t,
         &mut d,
         &SpecLen::fixed(3),
         0,
-        0,
         &[2, 5, 1],
-        &tb,
-        None,
+        &TapsBuf::Host(taps),
         3,
-        3,
-        None,
     )
-    .unwrap()
     .0
 }
 
@@ -448,20 +395,15 @@ fn check_qwen4_tp2(cfg: &qwen4_exp::Config) {
     let mut t1 = open_target(&tg, &tw, 16, &s);
     let mut d1 = MtpDrafter::open(mg, 16, &Recipe::default(), &s).unwrap();
     d1.load(&ws(&mw)).unwrap();
-    let want = draft_mtp(
+    let want = run_draft(
         &mut t1,
         &mut d1,
         &SpecLen::fixed(3),
         0,
-        0,
         &[2, 5, 1],
         &TapsBuf::Host(taps.clone()),
-        None,
         3,
-        3,
-        None,
     )
-    .unwrap()
     .0;
     let [[s0, s1], [c0, c1]] = loopback_links();
     let (cf, tf) = (cfg.clone(), taps.clone());

@@ -3,14 +3,16 @@
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use tessera_graph::DimName;
-use tessera_lower::form::{Load, named};
-use tessera_lower::{Backend, Compute, Device, Limits, Pins, Platform};
+use tessera_lower::form::{Load, kept_writable, named};
+use tessera_lower::{Backend, Compute, Device, Limits, Pins, Platform, kept};
 use tessera_run_device::testing::host;
+use tessera_testkit::Placed;
 use tessera_testkit::graphs::{
-    AttnRes, Gate, GateBlend, GateDown, GdnAb, HcMix, HcPost, Hyper, Multi, Narrow, Near, NormGate,
-    PickedRows, RmsMix, Route, SharedMlp, Swiglu, WideTopK, attn_res, gate_blend, gate_down,
-    gdn_ab, hc_mix, hc_post, hyper, multi, narrow, near, norm_gate, picked_rows, resid_gate,
-    rms_mix, route, shared_mlp, swiglu, wide_top_k,
+    AttnRes, Gate, GateBlend, GateDown, GdnAb, HcMix, HcPost, Hyper, Listed, Matmul, Multi, Narrow,
+    Near, NormGate, PickedRows, QsaIndex, RmsMix, Route, Routed, SharedMlp, SplitMla, Swiglu,
+    WideTopK, attn_res, gate_blend, gate_down, gdn_ab, hc_mix, hc_post, hyper, listed, matmul,
+    multi, narrow, near, norm_gate, picked_rows, qsa_index, resid_gate, rms_mix, route,
+    routed_spec, shared_mlp, split_mla, swiglu, wide_top_k,
 };
 
 /// One graph, its sizes, one device, one expected plan.
@@ -25,12 +27,21 @@ pub struct Case {
     pub pins: PinSet,
     pub compute: Compute,
     pub knobs: Vec<String>,
+    /// Where kept rows lie, a `kept` layout name.
+    pub layout: String,
+    /// Calls in order over shared kept rows. None runs once.
+    pub calls: Vec<Call>,
     pub gain: Gain,
     /// Noise offset and gain by weight path or `input:<port>`.
     pub spread: Vec<(String, f32, f32)>,
     pub want: Want,
     /// Parity bound. Required when the want picks a step.
     pub tol: Option<Tol>,
+    /// Why this case stays beside a case with its signature.
+    pub reason: Option<String>,
+    /// The file the case came from.
+    #[serde(skip)]
+    pub file: String,
 }
 
 /// The scale of input noise and of weight noise.
@@ -47,6 +58,20 @@ pub struct Gain {
 pub struct Tol {
     pub abs: f32,
     pub peak: f32,
+}
+
+/// One call: a slot and a position for each row.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Call {
+    pub slots: Vec<u32>,
+    pub positions: Vec<u32>,
+}
+
+/// One call's sizes and its stated rows, if any.
+pub struct CallSizes<'a> {
+    pub sizes: Vec<(DimName, u64)>,
+    pub placed: Option<Placed<'a>>,
 }
 
 /// A graph builder from `tessera_testkit::graphs` and its spec.
@@ -71,6 +96,11 @@ pub enum Graph {
     SharedMlp(SharedMlp),
     AttnRes(AttnRes),
     NormGate(NormGate),
+    QsaIndex(QsaIndex),
+    Listed(Listed),
+    SplitMla(SplitMla),
+    Matmul(Matmul),
+    Routed(Routed),
 }
 
 /// The device the pick check lowers for.
@@ -79,11 +109,11 @@ pub enum Graph {
 pub enum Target {
     /// The host this test runs on.
     Host,
-    Mock(Mock),
+    Mock(Box<Mock>),
 }
 
 /// A GPU platform the pick check imitates.
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Mock {
     pub backend: String,
@@ -99,13 +129,24 @@ pub struct Mock {
     pub group_threads: Option<usize>,
     /// Replaces the base `group_bytes`.
     pub group_bytes: Option<usize>,
+    /// The fp16 matrix tile, if the device has one.
+    #[serde(default)]
+    pub fp16_tile: Option<[usize; 3]>,
     /// The bf16 matrix tile, if the device has one.
+    #[serde(default)]
     pub bf16_tile: Option<[usize; 3]>,
     /// The block-scaled mxfp8 tile, if the device has one.
+    #[serde(default)]
     pub mxfp8_tile: Option<[usize; 3]>,
+    /// Whether the Metal compiler supports MSL 3.1 bfloat tiles.
+    #[serde(default)]
+    pub msl_bfloat: bool,
+    /// Whether MSL 4.0 tensor ops run on matrix units.
+    #[serde(default)]
+    pub tensor_ops: bool,
 }
 
-/// Forms of weights, activations and outputs, by name.
+/// Forms of weights, activations, kept rows and outputs, by name.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PinSet {
@@ -114,6 +155,8 @@ pub struct PinSet {
     #[serde(deserialize_with = "Option::deserialize")]
     pub activations: Option<String>,
     pub outputs: String,
+    /// The form of kept rows.
+    pub kept: String,
     /// Weight path patterns and their forms. The last match wins.
     pub named: Vec<(String, String)>,
 }
@@ -166,6 +209,11 @@ impl Graph {
             Graph::SharedMlp(spec) => shared_mlp(spec),
             Graph::AttnRes(spec) => attn_res(spec),
             Graph::NormGate(spec) => norm_gate(spec),
+            Graph::QsaIndex(spec) => qsa_index(spec),
+            Graph::Listed(spec) => listed(spec),
+            Graph::SplitMla(spec) => split_mla(spec),
+            Graph::Matmul(spec) => matmul(spec),
+            Graph::Routed(spec) => routed_spec(spec),
         }
     }
 
@@ -239,6 +287,11 @@ impl Graph {
             Graph::SharedMlp(spec) => sizeless!(spec, sized, k, n, max_rows),
             Graph::AttnRes(spec) => sizeless!(spec, sized, prev, width, max_rows),
             Graph::NormGate(spec) => sizeless!(spec, sized, heads, width, max_rows),
+            Graph::QsaIndex(spec) => sizeless!(spec, sized, seqs, context),
+            Graph::Listed(spec) => sizeless!(spec, sized, seqs, context),
+            Graph::SplitMla(spec) => sizeless!(spec, sized, seqs, context, max_rows),
+            Graph::Matmul(spec) => sizeless!(spec, sized, k, n, max_rows),
+            Graph::Routed(spec) => sizeless!(spec, sized, max_seqs, max_rows, width, out),
         }
     }
 }
@@ -254,6 +307,11 @@ impl PinSet {
         if let Some(act) = &self.activations {
             pins = pins.activations(form(act)?);
         }
+        let kept = form(&self.kept)?;
+        if !kept_writable(kept) {
+            return Err(format!("kept form {} is not writable", self.kept));
+        }
+        pins = pins.kept(kept);
         for (path, name) in &self.named {
             pins = pins.pin(path, form(name)?);
         }
@@ -268,6 +326,20 @@ impl Want {
             Want::Pick { .. } | Want::Kernel(_) => true,
             Want::Decline(_) | Want::Fails => false,
             Want::All(all) => all.iter().any(Want::picks),
+        }
+    }
+
+    /// The want as one short line.
+    pub fn short(&self) -> String {
+        match self {
+            Want::Pick { kernel, entry } => format!("{kernel}:{entry}"),
+            Want::Kernel(kernel) => kernel.clone(),
+            Want::Decline(prefix) => format!("not {prefix}*"),
+            Want::Fails => "fails".into(),
+            Want::All(all) => {
+                let parts: Vec<String> = all.iter().map(Want::short).collect();
+                parts.join(" + ")
+            }
         }
     }
 }
@@ -296,10 +368,7 @@ impl Case {
     pub fn own_chip(&self, arch: &str) -> bool {
         match &self.platform {
             Target::Host => true,
-            Target::Mock(m) => {
-                let limits = [m.lanes, m.group_threads, m.group_bytes];
-                m.arch == arch && limits.iter().all(Option::is_none)
-            }
+            Target::Mock(m) => m.arch == arch && !m.limited(),
         }
     }
 
@@ -332,9 +401,49 @@ impl Case {
         Ok(out)
     }
 
+    /// Each call's sizes and rows. `Rows` counts the call's rows.
+    pub fn call_sizes(&self) -> Result<Vec<CallSizes<'_>>, String> {
+        let dims = self.dims()?;
+        if self.calls.is_empty() {
+            return Ok(vec![CallSizes {
+                sizes: dims,
+                placed: None,
+            }]);
+        }
+        if !dims.iter().any(|(d, _)| *d == DimName::Rows) {
+            return Err("calls need a Rows size".into());
+        }
+        let mut out = Vec::new();
+        for (i, call) in self.calls.iter().enumerate() {
+            let n = call.slots.len();
+            if n == 0 || n != call.positions.len() {
+                return Err(format!(
+                    "call {i}: {n} slots, {} positions",
+                    call.positions.len()
+                ));
+            }
+            let mut sizes = dims.clone();
+            for (d, size) in &mut sizes {
+                if *d == DimName::Rows {
+                    *size = n as u64;
+                }
+            }
+            let placed = Placed {
+                slots: &call.slots,
+                positions: &call.positions,
+            };
+            out.push(CallSizes {
+                sizes,
+                placed: Some(placed),
+            });
+        }
+        Ok(out)
+    }
+
     /// Adds the case's pins, compute and knobs to `base`.
     pub fn tune(&self, base: Device) -> Result<Device, String> {
         let mut dev = base.pinned(self.pins.pins()?).with_compute(self.compute);
+        dev.kept = kept::named(&self.layout).ok_or(format!("no layout {}", self.layout))?;
         for knob in &self.knobs {
             dev.knobs.parse(knob)?;
         }
@@ -352,14 +461,33 @@ impl Case {
 }
 
 impl Mock {
-    /// The shared GPU base, then this case's fields.
-    pub fn platform(&self) -> Result<Platform, String> {
-        if Backend::named(&self.backend).is_none() {
-            return Err(format!("no backend named {}", self.backend));
-        }
+    /// Whether a limit differs from the shared base.
+    pub fn limited(&self) -> bool {
+        let base = Mock {
+            lanes: None,
+            group_threads: None,
+            group_bytes: None,
+            ..self.clone()
+        };
+        let of = |m: &Mock| {
+            let l = m.limits();
+            (l.lanes, l.group_threads, l.group_bytes)
+        };
+        of(self) != of(&base)
+    }
+
+    /// The shared base limits, then this case's limits.
+    fn limits(&self) -> Limits {
         let mut limits = Limits::assumed();
-        limits.group_bytes = 48 * 1024;
-        limits.dynamic_group_bytes = 99 * 1024;
+        if self.backend == "metal" {
+            limits.group_bytes = 32 * 1024;
+            limits.dynamic_group_bytes = 0;
+        } else {
+            limits.group_bytes = 48 * 1024;
+            limits.dynamic_group_bytes = 99 * 1024;
+        }
+        limits.msl_bfloat = self.msl_bfloat;
+        limits.tensor_ops = self.tensor_ops;
         if let Some(lanes) = self.lanes {
             limits.lanes = lanes;
         }
@@ -369,13 +497,28 @@ impl Mock {
         if let Some(bytes) = self.group_bytes {
             limits.group_bytes = bytes;
         }
-        let mut plat = Platform::assumed(limits);
+        limits
+    }
+
+    /// The shared GPU base, then this case's fields.
+    pub fn platform(&self) -> Result<Platform, String> {
+        if Backend::named(&self.backend).is_none() {
+            return Err(format!("no backend named {}", self.backend));
+        }
+        // `sm_121a` is a compile target. The platform is `sm_121`.
+        if self.backend == "cuda" && self.arch.ends_with('a') {
+            let arch = self.arch.trim_end_matches('a');
+            return Err(format!("arch {}: write {arch}", self.arch));
+        }
+        let mut plat = Platform::assumed(self.limits());
         plat.backend.clone_from(&self.backend);
         plat.arch.clone_from(&self.arch);
         plat.name.clone_from(&self.name);
         plat.units = self.units;
         plat.bandwidth = self.bandwidth;
+        plat.integrated = self.backend == "metal";
         if let Some(row) = plat.row.as_mut() {
+            row.fp16_tile = self.fp16_tile;
             row.bf16_tile = self.bf16_tile;
             row.mxfp8_tile = self.mxfp8_tile;
         }

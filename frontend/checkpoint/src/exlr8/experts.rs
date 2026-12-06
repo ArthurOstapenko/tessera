@@ -560,6 +560,41 @@ pub(crate) struct Cut {
     pub(crate) inner: Option<(u32, usize, usize)>,
 }
 
+/// Reads disjoint tensor slices across `codes`'s reader threads.
+fn read_slices(codes: &File, name: &str, jobs: &mut [(u64, &mut [u8])]) -> Result<(), Error> {
+    let threads = codes.max_readers().min(jobs.len());
+    if threads <= 1 {
+        for (at, dst) in jobs.iter_mut() {
+            codes.read_into(name, *at, dst)?;
+        }
+        return Ok(());
+    }
+    let track = tessera_engine::progress::read_step();
+    let per = jobs.len().div_ceil(threads);
+    std::thread::scope(|s| {
+        let mut workers = Vec::with_capacity(threads);
+        for chunk in jobs.chunks_mut(per) {
+            let track = track.clone();
+            workers.push(s.spawn(move || -> Result<(), Error> {
+                let _guard = track.map(tessera_engine::progress::track_reads);
+                for (at, dst) in chunk.iter_mut() {
+                    codes.read_into_one(name, *at, dst)?;
+                }
+                Ok(())
+            }));
+        }
+        let mut done = Ok(());
+        for w in workers {
+            match w.join().expect("expert reader") {
+                Ok(()) => {}
+                Err(e) if done.is_ok() => done = Err(e),
+                Err(_) => {}
+            }
+        }
+        done
+    })
+}
+
 /// A set or shared matrix as half-bit `k2` trellis codes.
 pub(crate) fn packed(
     codes: &File,
@@ -595,11 +630,11 @@ pub(crate) fn packed(
             let entry = (hidden * BLOCK * k2 as usize / 16) as u64;
             let (off, take) = ((f / BLOCK) as u64 * entry, (c / BLOCK) * entry as usize);
             let mut buf = alloc(c, e_count * take);
-            for (i, m) in (e_first..e_first + e_count).enumerate() {
-                let at = m as u64 * matrix + off;
-                let dst = trellis::HEAD + i * take;
-                codes.read_into(&name, at, &mut buf[dst..dst + take])?;
+            let mut jobs = Vec::with_capacity(e_count);
+            for (i, dst) in buf[trellis::HEAD..].chunks_exact_mut(take).enumerate() {
+                jobs.push(((e_first + i) as u64 * matrix + off, dst));
             }
+            read_slices(codes, &name, &mut jobs)?;
             (buf, c)
         }
         _ if cut.experts.is_some() => {
@@ -711,13 +746,22 @@ impl Mixed {
         let k = (k2 / 2) as usize;
         let name = coded(View::plain(codes), &self.stem)?.0;
         let [skip, take] = self.span.map(|n| n * k);
-        for &(e, _, at) in self.kept.iter().filter(|kept| kept.1 == k2) {
-            let from = (e * self.matrix * k + skip) as u64;
-            let dst = &mut self.bytes[at..at + take];
-            codes.read_into(&name, from, dst)?;
-            if take >= 16 && dst[..16] == [0; 16] {
-                return Err(Error::Format(format!("{name}: zero-filled expert slice")));
+        let mut jobs = Vec::new();
+        let mut rest = self.bytes.as_mut_slice();
+        let mut base = 0usize;
+        for &(e, width, at) in &self.kept {
+            if width != k2 {
+                continue;
             }
+            let (_, tail) = rest.split_at_mut(at - base);
+            let (dst, after) = tail.split_at_mut(take);
+            base = at + take;
+            rest = after;
+            jobs.push(((e * self.matrix * k + skip) as u64, dst));
+        }
+        read_slices(codes, &name, &mut jobs)?;
+        if take >= 16 && jobs.iter().any(|(_, dst)| dst[..16] == [0; 16]) {
+            return Err(Error::Format(format!("{name}: zero-filled expert slice")));
         }
         Ok(())
     }

@@ -9,6 +9,8 @@ fn views_gates_non_views() {
     assert!(!views(&args(&["mcp"])));
     assert!(!views(&args(&["--version"])));
     assert!(!views(&args(&["--recipe", "x", "mcp"])));
+    assert!(!views(&args(&["tune", "--help"])));
+    assert!(!views(&args(&["tune", "-h"])));
     assert!(!views(&args(&["teleport", "--host", "a@h", "models"])));
     assert!(views(&args(&["teleport", "a@h"])));
     assert!(views(&args(&[])));

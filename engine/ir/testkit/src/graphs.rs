@@ -1,13 +1,15 @@
 //! Small graphs that reach every rule, for tests and calibrate.
 
+pub use crate::attend::{Listed, QsaIndex, SplitMla, listed, qsa_index, split_mla};
 pub use crate::attn_res::{AttnRes, attn_res};
 pub use crate::epi::with_epi;
 pub use crate::gate::{Branch, Gate, Out, Rms, resid_gate, trace_gate};
 pub use crate::gate_blend::{GateBlend, gate_blend};
 pub use crate::gate_down::{GateDown, gate_down};
 pub use crate::hc_mix::{HcMix, HcPart, hc_mix};
-pub use crate::hc_post::{HcPost, hc_post};
+pub use crate::hc_post::{HcInject, HcPost, hc_post};
 pub use crate::hyper::{Hyper, hyper};
+pub use crate::matmul::{Matmul, Routed, matmul, routed_spec};
 pub use crate::matvec::{GdnAb, Multi, Swiglu, gdn_ab, multi, swiglu};
 pub use crate::mix::{RmsMix, rms_mix};
 pub use crate::narrow::{Narrow, NarrowEpi, narrow};

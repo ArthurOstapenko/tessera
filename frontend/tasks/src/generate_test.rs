@@ -5,7 +5,7 @@ use crate::guided::Guides;
 use crate::scopes::think_limit;
 use std::sync::{Arc, Mutex, mpsc};
 use tessera_chat::ResponseParser;
-use tessera_engine::{Event, Guide, Penalties, Prefix, Reason, Sampling, ThinkLimit};
+use tessera_engine::{Event, Guide, Prefix, Reason, ThinkLimit};
 use tessera_tokenize::hf::Hf;
 
 struct Open;
@@ -16,11 +16,8 @@ impl Guides for Open {
     }
 }
 
-#[test]
-fn speculative_engine_gate() {
-    let file = br#"{"model": {"type": "WordLevel", "vocab": {"a": 0}, "unk_token": "a"}}"#;
-    let (jobs, queue) = mpsc::channel();
-    let queued = |steer| Queued {
+fn make_queued(file: &[u8], steer: Steer, jobs: mpsc::Sender<crate::generate::Job>) -> Queued {
+    Queued {
         generate: Arc::new(Generate {
             tokenizer: Hf::from_json(file).unwrap(),
             template: None,
@@ -31,73 +28,47 @@ fn speculative_engine_gate() {
             vision: None,
             audio: None,
         }),
-        jobs: Mutex::new(jobs.clone()),
+        jobs: Mutex::new(jobs),
         sent: None,
+    }
+}
+
+#[test]
+fn speculative_engine_gate() {
+    let file = br#"{"model": {"type": "WordLevel", "vocab": {"a": 0}, "unk_token": "a"}}"#;
+    let (jobs, queue) = mpsc::channel();
+    let solo = make_queued(file, Steer::Guided(Some(Arc::new(Open))), jobs.clone());
+    let batched = make_queued(file, Steer::Unguided("batched speculative decoding"), jobs);
+    let with = |f: fn(&mut Params)| {
+        let mut p = Params::default();
+        f(&mut p);
+        p
     };
-    let solo = queued(Steer::Guided(Some(Arc::new(Open))));
-    let batched = queued(Steer::Unguided("batched speculative decoding"));
-    let penalties = Penalties {
-        presence: 0.5,
-        ..Penalties::default()
-    };
-    let sampling = Sampling {
-        temperature: 0.8,
-        ..Sampling::default()
-    };
-    let format = Params {
-        format: Some(Format::Object),
-        penalties,
-        ..Params::default()
-    };
+    let format = with(|p| {
+        p.format = Some(Format::Object);
+        p.penalties.presence = 0.5;
+    });
     solo.generate(vec![0], format.clone(), Box::new(|_| true))
         .unwrap();
     batched
-        .generate(
-            vec![0],
-            Params {
-                logprobs: Some(2),
-                ..Params::default()
-            },
-            Box::new(|_| true),
-        )
+        .generate(vec![0], with(|p| p.logprobs = Some(2)), Box::new(|_| true))
         .unwrap();
     assert!(queue.try_recv().unwrap().0.guide.is_some());
-    let cases = [
+    for (queued, params, field) in [
         (&batched, format, "response_format"),
         (
             &batched,
-            Params {
-                penalties,
-                ..Params::default()
-            },
+            with(|p| p.penalties.presence = 0.5),
             "presence_penalty",
         ),
+        (&batched, with(|p| p.min_tokens = 4), "min_tokens"),
         (
             &batched,
-            Params {
-                min_tokens: 4,
-                ..Params::default()
-            },
-            "min_tokens",
-        ),
-        (
-            &batched,
-            Params {
-                tool_choice: ToolChoice::Required,
-                ..Params::default()
-            },
+            with(|p| p.tool_choice = ToolChoice::Required),
             "tool_choice",
         ),
-        (
-            &solo,
-            Params {
-                sampling,
-                ..Params::default()
-            },
-            "temperature",
-        ),
-    ];
-    for (queued, params, field) in cases {
+        (&solo, with(|p| p.sampling.temperature = 0.8), "temperature"),
+    ] {
         let error = queued
             .generate(vec![0], params, Box::new(|_| true))
             .unwrap_err();
@@ -107,23 +78,9 @@ fn speculative_engine_gate() {
 }
 
 fn check_stop_token_identity() {
-    let file = r#"{"model":{"type":"WordLevel","vocab":{"preface ":0,"<think>é":1},"unk_token":"preface "},"decoder":{"type":"Fuse"}}"#
-        .as_bytes();
+    let file = r#"{"model":{"type":"WordLevel","vocab":{"preface ":0,"<think>é":1},"unk_token":"preface "},"decoder":{"type":"Fuse"}}"#.as_bytes();
     let (jobs, queue) = mpsc::channel();
-    let queued = Queued {
-        generate: Arc::new(Generate {
-            tokenizer: Hf::from_json(file).unwrap(),
-            template: None,
-            response: None,
-            stop: Vec::new(),
-            steer: Steer::Guided(None),
-            sampling: false,
-            vision: None,
-            audio: None,
-        }),
-        jobs: Mutex::new(jobs),
-        sent: None,
-    };
+    let queued = make_queued(file, Steer::Guided(None), jobs);
     let (tx, rx) = mpsc::channel();
     let params = Params {
         stop: vec!["ZZ".into()],
@@ -133,29 +90,28 @@ fn check_stop_token_identity() {
         .generate(vec![0], params, Box::new(move |step| tx.send(step).is_ok()))
         .unwrap();
     let (_, mut engine_sink) = queue.recv().unwrap();
+    assert!(engine_sink(Event::Spec {
+        drafted: 4,
+        accepted: 2,
+    }));
     assert!(engine_sink(Event::Token(0)));
     assert!(engine_sink(Event::Token(1)));
     assert!(!engine_sink(Event::Done(Reason::Stop)));
     let steps: Vec<Step> = rx.try_iter().collect();
+    let mut want_spec = tessera_engine::SpecStats::default();
+    want_spec.record(4, 2);
+    let text = |token, t: &str| Step::Text {
+        token,
+        text: t.into(),
+    };
     assert_eq!(
         steps,
         vec![
-            Step::Text {
-                token: 1,
-                text: "preface".into()
-            },
-            Step::Text {
-                token: 1,
-                text: " ".into()
-            },
-            Step::Text {
-                token: 2,
-                text: "<think>".into()
-            },
-            Step::Text {
-                token: 2,
-                text: "é".into()
-            },
+            text(1, "preface"),
+            text(1, " "),
+            text(2, "<think>"),
+            text(2, "é"),
+            Step::Spec(want_spec),
             Step::Done {
                 text: String::new(),
                 finish: Finish::Stop,

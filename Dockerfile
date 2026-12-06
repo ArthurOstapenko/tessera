@@ -3,6 +3,8 @@
 # AMD HIP runtime on amd64. The binary selects CUDA, ROCm, or CPU at
 # run time.
 ARG ROCM_VERSION=7.2
+ARG CUDA_IMAGE=nvidia/cuda:13.0.1-base-ubuntu24.04
+ARG CUDA_PKG=13-0
 
 # The Rust version matches rust-toolchain.toml.
 FROM rust:1.99.1-bookworm AS builder
@@ -20,11 +22,12 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # The NVIDIA driver comes from the host through the container runtime.
 # The base image has no CUDA libraries, so this stage adds NVRTC and
 # InfiniBand verbs.
-FROM nvidia/cuda:13.0.1-base-ubuntu24.04 AS runtime-base
+FROM ${CUDA_IMAGE} AS runtime-base
+ARG CUDA_PKG
 
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        ca-certificates cuda-nvrtc-13-0 libibverbs1 ibverbs-providers \
+        ca-certificates cuda-nvrtc-${CUDA_PKG} libibverbs1 ibverbs-providers \
     && rm -rf /var/lib/apt/lists/*
 
 FROM runtime-base AS runtime-arm64
@@ -55,26 +58,61 @@ FROM runtime-arch AS prebuilt
 
 COPY --from=bin /tesserax /usr/local/bin/tesserax
 
+# The Intel variant adds the Level Zero loader and the ocloc in-memory
+# compiler, which tesserax opens at run time. amd64 only: Intel ships
+# compute-runtime packages for x86_64. ubuntu:noble keeps this image to
+# Level Zero alone, unlike runtime-base with its CUDA NVRTC. Verbs
+# packages below keep parity with the amd64 and arm64 runtime stages.
+FROM ubuntu:noble AS runtime-intel
+# Intel GPU apt component providing libze1, libze-intel-gpu1 and intel-ocloc.
+ARG INTEL_GPU_APT=noble/intel-omix/0.4
+
+ADD --chmod=644 https://repositories.intel.com/gpu/intel-graphics.key /tmp/intel-graphics.key
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        ca-certificates gnupg libibverbs1 ibverbs-providers \
+    && install -d /etc/apt/keyrings \
+    && gpg --batch --yes --dearmor --output /etc/apt/keyrings/intel-graphics.gpg /tmp/intel-graphics.key \
+    && rm -f /tmp/intel-graphics.key \
+    && echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/intel-graphics.gpg] https://repositories.intel.com/gpu/ubuntu ${INTEL_GPU_APT} unified" \
+        > /etc/apt/sources.list.d/intel-gpu.list \
+    && apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        libze1 libze-intel-gpu1 intel-ocloc \
+    && rm -rf /var/lib/apt/lists/* \
+    && ldconfig
+
+EXPOSE 8080
+# Containers log plain lines and never probe for Tern.
+ENV TERN_TSP=0
+ENTRYPOINT ["tesserax"]
+
+# Packages a prebuilt Intel binary from --build-context bin=<dir>.
+FROM runtime-intel AS prebuilt-intel
+
+COPY --from=bin /tesserax /usr/local/bin/tesserax
+
 # GPU development image. release.yml builds it with --target dev and
 # --build-context bin=<dir>. A build without --target does not build it.
 FROM runtime-base AS dev
+ARG CUDA_PKG
 ARG NEXTEST_VERSION=0.9.152
 ARG SCCACHE_VERSION=0.20.1
 ARG HF_HUB_VERSION=2.5.0
 ARG REALMARK_REV=957f600d20005663b14461dfe9755a047e88e105
 
 LABEL org.opencontainers.image.title="tessera-dev" \
-    org.opencontainers.image.description="CUDA 13.0 toolkit, Nsight Compute, Nsight Systems, Rust, cargo-nextest, sccache, hf, realmark and tesserax for tessera GPU work" \
+    org.opencontainers.image.description="CUDA toolkit, Nsight Compute, Nsight Systems, Rust, cargo-nextest, sccache, hf, realmark and tesserax for tessera GPU work" \
     ai.kindling.tessera.hf-cache="/root/.cache/huggingface: mount a volume. The image has no model weights." \
     ai.kindling.tessera.kernel-cache="/root/.cache/tessera/kernels: mount a volume. It is empty in the image." \
     ai.kindling.tessera.sccache="/root/.cache/sccache: mount a volume to keep compiled crates."
 
-# The CUDA packages match the 13-0 release in runtime-base.
+# The CUDA packages match CUDA_PKG in runtime-base.
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         build-essential curl git jq less libssl-dev pkg-config python3 python3-venv \
-        cuda-nvcc-13-0 cuda-nvrtc-dev-13-0 cuda-cudart-dev-13-0 cuda-cuobjdump-13-0 \
-        cuda-nvdisasm-13-0 cuda-sanitizer-13-0 cuda-nsight-compute-13-0 cuda-nsight-systems-13-0 \
+        cuda-nvcc-${CUDA_PKG} cuda-nvrtc-dev-${CUDA_PKG} cuda-cudart-dev-${CUDA_PKG} cuda-cuobjdump-${CUDA_PKG} \
+        cuda-nvdisasm-${CUDA_PKG} cuda-sanitizer-${CUDA_PKG} cuda-nsight-compute-${CUDA_PKG} cuda-nsight-systems-${CUDA_PKG} \
     && rm -rf /var/lib/apt/lists/*
 
 # The Rust version matches rust-toolchain.toml.
@@ -130,3 +168,90 @@ CMD ["bash"]
 FROM runtime-arch AS runtime
 
 COPY --from=builder /usr/local/bin/tesserax /usr/local/bin/tesserax
+
+# Prebuilt hardware test runner images. Built via --target hwtest-<backend>
+# with --build-context bin=<dir> and --build-context archive=<dir>.
+FROM runtime-base AS hwtest-cuda
+ARG NEXTEST_VERSION=0.9.152
+ARG TESSERA_COMMIT
+
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends curl jq \
+    && rm -rf /var/lib/apt/lists/* \
+    && arch=$(uname -m) \
+    && nextest="cargo-nextest-${NEXTEST_VERSION}-${arch}-unknown-linux-gnu" \
+    && url="https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${NEXTEST_VERSION}/${nextest}" \
+    && curl -fsSLO "$url.tar.gz" \
+    && curl -fsSL "$url.b2" | b2sum -c \
+    && tar -xzf "${nextest}.tar.gz" -C /usr/local/bin cargo-nextest \
+    && rm -f "${nextest}.tar.gz"
+
+COPY --from=bin /tesserax /usr/local/bin/tesserax
+COPY --from=archive /tests.tar.zst /opt/tessera/tests.tar.zst
+COPY . /src
+COPY --chmod=755 tools/scripts/hwtest-run.sh /usr/local/bin/tessera-hwtest
+
+ENV TERN_TSP=0 \
+    TESSERA_COMMIT=${TESSERA_COMMIT} \
+    TESSERA_HWTEST_BACKEND=cuda
+WORKDIR /src
+ENTRYPOINT ["/usr/local/bin/tessera-hwtest"]
+
+FROM runtime-amd64 AS hwtest-rocm
+ARG NEXTEST_VERSION=0.9.152
+ARG TESSERA_COMMIT
+
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends curl jq \
+    && rm -rf /var/lib/apt/lists/* \
+    && arch=$(uname -m) \
+    && nextest="cargo-nextest-${NEXTEST_VERSION}-${arch}-unknown-linux-gnu" \
+    && url="https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${NEXTEST_VERSION}/${nextest}" \
+    && curl -fsSLO "$url.tar.gz" \
+    && curl -fsSL "$url.b2" | b2sum -c \
+    && tar -xzf "${nextest}.tar.gz" -C /usr/local/bin cargo-nextest \
+    && rm -f "${nextest}.tar.gz"
+
+COPY --from=bin /tesserax /usr/local/bin/tesserax
+COPY --from=archive /tests.tar.zst /opt/tessera/tests.tar.zst
+COPY . /src
+COPY --chmod=755 tools/scripts/hwtest-run.sh /usr/local/bin/tessera-hwtest
+
+ENV TERN_TSP=0 \
+    TESSERA_COMMIT=${TESSERA_COMMIT} \
+    TESSERA_HWTEST_BACKEND=rocm
+WORKDIR /src
+ENTRYPOINT ["/usr/local/bin/tessera-hwtest"]
+
+FROM ubuntu:24.04 AS hwtest-intel
+ARG NEXTEST_VERSION=0.9.152
+ARG TESSERA_COMMIT
+
+ADD --chmod=644 https://repositories.intel.com/gpu/intel-graphics.key /etc/apt/keyrings/intel-graphics.asc
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        ca-certificates curl jq \
+    && echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/intel-graphics.asc] https://repositories.intel.com/gpu/ubuntu noble unified" \
+        > /etc/apt/sources.list.d/intel-gpu.list \
+    && apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        libze1 libze-intel-gpu1 intel-ocloc \
+    && rm -rf /var/lib/apt/lists/* \
+    && arch=$(uname -m) \
+    && nextest="cargo-nextest-${NEXTEST_VERSION}-${arch}-unknown-linux-gnu" \
+    && url="https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${NEXTEST_VERSION}/${nextest}" \
+    && curl -fsSLO "$url.tar.gz" \
+    && curl -fsSL "$url.b2" | b2sum -c \
+    && tar -xzf "${nextest}.tar.gz" -C /usr/local/bin cargo-nextest \
+    && rm -f "${nextest}.tar.gz"
+
+COPY --from=bin /tesserax /usr/local/bin/tesserax
+COPY --from=archive /tests.tar.zst /opt/tessera/tests.tar.zst
+COPY . /src
+COPY --chmod=755 tools/scripts/hwtest-run.sh /usr/local/bin/tessera-hwtest
+
+ENV TERN_TSP=0 \
+    TESSERA_COMMIT=${TESSERA_COMMIT} \
+    TESSERA_HWTEST_BACKEND=intel
+WORKDIR /src
+ENTRYPOINT ["/usr/local/bin/tessera-hwtest"]

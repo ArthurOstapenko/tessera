@@ -1,6 +1,6 @@
 //! Tool calls from parsed blocks, through `transform` templates.
 
-use super::spec::{BlockSpec, StringArgs};
+use super::spec::{BlockSpec, StringArgs, unescape_caps};
 use crate::template::{FunctionCall, ToolCall};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
@@ -14,15 +14,18 @@ pub(super) fn parse_tool(
     body_end: usize,
     string_args: &StringArgs,
 ) -> Option<Vec<ToolCall>> {
-    let (captures, rest) = spec.open.strip(&text[..body_end])?;
+    let (mut captures, rest) = spec.open.strip(&text[..body_end])?;
     let open_len = body_end - rest.len();
+    unescape_caps(spec, &mut captures);
     let tool = spec
         .transform
         .as_ref()
         .and_then(|tmpl| transform_meta(tmpl, &captures))
         .map(|(_, _, name)| name);
     let keep = tool.as_deref().and_then(|name| string_args.get(name));
-    let parsed = spec.body.parse(&text[open_len..], rest.len(), keep)?;
+    let parsed = spec
+        .body
+        .parse(&text[open_len..], rest.len(), keep, &spec.close)?;
     let shaped = match &spec.transform {
         Some(tmpl) => apply_transform(tmpl, &captures, &parsed),
         None => parsed,

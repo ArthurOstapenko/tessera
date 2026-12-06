@@ -10,7 +10,7 @@ using namespace tessera;
 
 namespace {
 
-constexpr u32 DEC_GRP_WARPS = 2u;
+constexpr u32 DEC_GRP_WARPS = 4u;
 constexpr u32 DEC_GRP_THREADS = DEC_GRP_WARPS * 32u;
 constexpr u32 DEC_GRP_BQ = DEC_GRP_WARPS * 16u;
 constexpr u32 DEC_GRP_BR = 8u;
@@ -19,7 +19,7 @@ template <bool MAX>
 TESSERA_FN u32 dec_pick16(u32 v) {
     #pragma unroll
     for (int off = 8; off > 0; off >>= 1) {
-        u32 o = __shfl_xor(v, off);
+        u32 o = prim::wave_xor_u32(v, u32(off));
         if (MAX ? (o > v) : (o < v)) v = o;
     }
     return v;

@@ -763,9 +763,20 @@ dependencies = [
  "cfg-if",
  "js-sys",
  "libc",
- "r-efi",
+ "r-efi 5.3.0",
  "wasip2",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "getrandom"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "300e883d756b2e4ec94e02791f39b04b522276138852cfc41d9fb7e904106099"
+dependencies = [
+ "cfg-if",
+ "libc",
+ "r-efi 6.0.0",
 ]
 
 [[package]]
@@ -788,6 +799,16 @@ dependencies = [
  "hashbrown 0.16.1",
  "indexmap",
  "stable_deref_trait",
+]
+
+[[package]]
+name = "graviola"
+version = "0.4.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a6544c0fd153728df3d9b4e9ff0137db211bd2922dc42fa818b86b19960ef12f"
+dependencies = [
+ "cfg-if",
+ "getrandom 0.4.3",
 ]
 
 [[package]]
@@ -1504,6 +1525,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "69cdb34c158ceb288df11e18b4bd39de994f6657d83847bdffdbd7f346754b0f"
 
 [[package]]
+name = "r-efi"
+version = "6.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
+
+[[package]]
 name = "rand"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1678,13 +1705,21 @@ version = "0.23.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
 dependencies = [
- "log",
  "once_cell",
- "ring",
  "rustls-pki-types",
  "rustls-webpki",
  "subtle",
  "zeroize",
+]
+
+[[package]]
+name = "rustls-graviola"
+version = "0.4.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "79daba81c4eb8e5ff0cd7288a6b04ea571a5a8ecbc04e2f5d3361955b0293893"
+dependencies = [
+ "graviola",
+ "rustls",
 ]
 
 [[package]]
@@ -2128,6 +2163,7 @@ dependencies = [
  "tessera-host",
  "tessera-interp",
  "tessera-kernels",
+ "tessera-knobs",
  "tessera-lower",
  "tessera-run",
  "tessera-run-device",
@@ -2242,6 +2278,7 @@ dependencies = [
  "minijinja-contrib",
  "serde",
  "serde_json",
+ "sha2",
  "tessera-testkit",
 ]
 
@@ -2249,12 +2286,13 @@ dependencies = [
 name = "tessera-checkpoint"
 version = "0.1.0"
 dependencies = [
- "ring",
  "scattered-collect",
  "serde",
  "serde_json",
+ "sha2",
  "tessera-engine",
  "tessera-frontend-settings",
+ "tessera-http",
  "tessera-testkit",
  "thiserror",
  "ureq",
@@ -2290,6 +2328,7 @@ dependencies = [
  "tessera-chat",
  "tessera-engine",
  "tessera-frontend-settings",
+ "tessera-http",
  "tessera-recipe",
  "tessera-script",
  "tessera-serve",
@@ -2321,8 +2360,27 @@ dependencies = [
  "tessera-gpukit",
  "tessera-graph",
  "tessera-interp",
+ "tessera-knobs",
  "tessera-kv",
  "tessera-lower",
+ "tessera-rule-cases",
+ "tessera-run",
+ "tessera-run-device",
+ "tessera-testkit",
+ "tessera-trace",
+]
+
+[[package]]
+name = "tessera-cuda-head"
+version = "0.1.0"
+dependencies = [
+ "tessera-device",
+ "tessera-gpukit",
+ "tessera-graph",
+ "tessera-interp",
+ "tessera-lower",
+ "tessera-mem",
+ "tessera-rules",
  "tessera-run",
  "tessera-run-device",
  "tessera-testkit",
@@ -2338,6 +2396,7 @@ dependencies = [
  "tessera-graph",
  "tessera-interp",
  "tessera-kernels",
+ "tessera-knobs",
  "tessera-linear",
  "tessera-lower",
  "tessera-rocm-kernels",
@@ -2359,6 +2418,7 @@ dependencies = [
  "tessera-graph",
  "tessera-interp",
  "tessera-kernels",
+ "tessera-knobs",
  "tessera-linear",
  "tessera-lower",
  "tessera-mem",
@@ -2379,6 +2439,7 @@ dependencies = [
  "tessera-graph",
  "tessera-interp",
  "tessera-kernels",
+ "tessera-knobs",
  "tessera-lower",
  "tessera-run",
  "tessera-run-device",
@@ -2396,6 +2457,7 @@ dependencies = [
  "tessera-graph",
  "tessera-interp",
  "tessera-kernels",
+ "tessera-knobs",
  "tessera-linear",
  "tessera-lower",
  "tessera-mem",
@@ -2426,6 +2488,7 @@ dependencies = [
  "tessera-device",
  "tessera-engine-comm",
  "tessera-gpukit",
+ "tessera-knobs",
  "tessera-lower",
  "tessera-mem",
  "tessera-run",
@@ -2442,6 +2505,7 @@ dependencies = [
  "tessera-graph",
  "tessera-interp",
  "tessera-kernels",
+ "tessera-knobs",
  "tessera-linear",
  "tessera-lower",
  "tessera-mem",
@@ -2467,6 +2531,7 @@ dependencies = [
  "tessera-gpukit",
  "tessera-graph",
  "tessera-interp",
+ "tessera-knobs",
  "tessera-kv",
  "tessera-lower",
  "tessera-mem",
@@ -2499,6 +2564,7 @@ dependencies = [
  "tessera-engine-settings",
  "tessera-graph",
  "tessera-interp",
+ "tessera-knobs",
  "tessera-kv",
  "tessera-lower",
  "tessera-models",
@@ -2649,9 +2715,13 @@ name = "tessera-http"
 version = "0.1.0"
 dependencies = [
  "httparse",
+ "rustls",
+ "rustls-graviola",
  "serde_json",
  "tessera-engine",
  "tessera-testkit",
+ "ureq",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -2680,6 +2750,7 @@ dependencies = [
  "tessera-graph",
  "tessera-interp",
  "tessera-kernels",
+ "tessera-knobs",
  "tessera-linear",
  "tessera-lower",
  "tessera-run",
@@ -2728,6 +2799,7 @@ dependencies = [
  "tessera-codegen",
  "tessera-graph",
  "tessera-interp",
+ "tessera-knobs",
  "tessera-linear",
  "tessera-lower",
  "tessera-run",
@@ -2735,6 +2807,16 @@ dependencies = [
  "tessera-testkit",
  "tessera-trace",
  "tessera-work",
+]
+
+[[package]]
+name = "tessera-knobs"
+version = "0.1.0"
+dependencies = [
+ "scattered-collect",
+ "serde",
+ "tessera-graph",
+ "tessera-platform",
 ]
 
 [[package]]
@@ -2754,8 +2836,10 @@ dependencies = [
  "tessera-graph",
  "tessera-interp",
  "tessera-kernels",
+ "tessera-knobs",
  "tessera-lower",
  "tessera-mem",
+ "tessera-rule-cases",
  "tessera-run",
  "tessera-run-device",
  "tessera-testkit",
@@ -2768,6 +2852,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "tessera-http",
  "ureq",
 ]
 
@@ -2783,6 +2868,7 @@ dependencies = [
  "tessera-engine-settings",
  "tessera-graph",
  "tessera-kernel-macro",
+ "tessera-knobs",
  "tessera-mem",
  "tessera-platform",
  "tessera-sim",
@@ -2795,8 +2881,8 @@ dependencies = [
 name = "tessera-mem"
 version = "0.1.0"
 dependencies = [
- "ring",
  "scattered-collect",
+ "sha2",
  "tessera-graph",
  "thiserror",
 ]
@@ -2810,7 +2896,9 @@ dependencies = [
  "tessera-graph",
  "tessera-interp",
  "tessera-kernels",
+ "tessera-knobs",
  "tessera-lower",
+ "tessera-rule-cases",
  "tessera-run",
  "tessera-run-device",
  "tessera-testkit",
@@ -2824,7 +2912,9 @@ dependencies = [
  "tessera-graph",
  "tessera-interp",
  "tessera-kernels",
+ "tessera-knobs",
  "tessera-lower",
+ "tessera-rule-cases",
  "tessera-run",
  "tessera-run-device",
  "tessera-testkit",
@@ -2840,9 +2930,11 @@ dependencies = [
  "tessera-graph",
  "tessera-interp",
  "tessera-kernels",
+ "tessera-knobs",
  "tessera-linear",
  "tessera-lower",
  "tessera-mem",
+ "tessera-rule-cases",
  "tessera-run",
  "tessera-run-device",
  "tessera-testkit",
@@ -3053,6 +3145,7 @@ dependencies = [
  "tessera-checkpoint",
  "tessera-engine",
  "tessera-frontend-settings",
+ "tessera-http",
  "tessera-testkit",
  "thiserror",
  "toml",
@@ -3063,9 +3156,9 @@ dependencies = [
 name = "tessera-references"
 version = "0.1.0"
 dependencies = [
- "ring",
  "serde",
  "serde_json",
+ "sha2",
  "tessera-frontend-settings",
  "tessera-recipe",
  "tessera-testkit",
@@ -3087,6 +3180,7 @@ dependencies = [
  "tessera-graph",
  "tessera-interp",
  "tessera-kernels",
+ "tessera-knobs",
  "tessera-lower",
  "tessera-run",
  "tessera-run-device",
@@ -3098,6 +3192,7 @@ name = "tessera-rocm-linear"
 version = "0.1.0"
 dependencies = [
  "tessera-attention",
+ "tessera-cuda-rocm-attention",
  "tessera-cuda-rocm-trellis",
  "tessera-device",
  "tessera-device-linear",
@@ -3105,9 +3200,11 @@ dependencies = [
  "tessera-graph",
  "tessera-interp",
  "tessera-kernels",
+ "tessera-knobs",
  "tessera-linear",
  "tessera-lower",
  "tessera-mem",
+ "tessera-rocm-kernels",
  "tessera-run",
  "tessera-run-device",
  "tessera-testkit",
@@ -3137,6 +3234,7 @@ dependencies = [
  "tessera-codegen",
  "tessera-cpu",
  "tessera-cuda-attention",
+ "tessera-cuda-head",
  "tessera-cuda-kernels",
  "tessera-cuda-linear",
  "tessera-cuda-rocm-attention",
@@ -3148,6 +3246,7 @@ dependencies = [
  "tessera-intel-linear",
  "tessera-interp",
  "tessera-kernels",
+ "tessera-knobs",
  "tessera-linear",
  "tessera-lower",
  "tessera-mem",
@@ -3202,6 +3301,7 @@ dependencies = [
  "tessera-gpukit",
  "tessera-graph",
  "tessera-interp",
+ "tessera-knobs",
  "tessera-kv",
  "tessera-lower",
  "tessera-mem",
@@ -3261,11 +3361,31 @@ dependencies = [
  "tessera-engine-settings",
  "tessera-graph",
  "tessera-interp",
+ "tessera-knobs",
  "tessera-kv",
  "tessera-lower",
  "tessera-models",
  "tessera-run",
  "tessera-run-device",
+ "tessera-speculate-cases",
+ "tessera-testkit",
+ "tessera-trace",
+]
+
+[[package]]
+name = "tessera-speculate-cases"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tessera-engine",
+ "tessera-engine-hooks",
+ "tessera-graph",
+ "tessera-interp",
+ "tessera-lower",
+ "tessera-models",
+ "tessera-run-device",
+ "tessera-speculate",
  "tessera-testkit",
  "tessera-trace",
 ]
@@ -3612,12 +3732,9 @@ dependencies = [
  "flate2",
  "log",
  "once_cell",
- "rustls",
- "rustls-pki-types",
  "serde",
  "serde_json",
  "url",
- "webpki-roots 0.26.11",
 ]
 
 [[package]]
@@ -3825,15 +3942,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bbc9c5aca783b3f1838be89f3f9937c528b90ec5faa6fb62d809726c16a7d8f7"
 dependencies = [
  "wast",
-]
-
-[[package]]
-name = "webpki-roots"
-version = "0.26.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "521bc38abb08001b01866da9f51eb7c5d647a19260e00054a8c7fd5f9e57f7a9"
-dependencies = [
- "webpki-roots 1.0.12",
 ]
 
 [[package]]

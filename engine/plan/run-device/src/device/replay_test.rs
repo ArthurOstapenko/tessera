@@ -1,14 +1,16 @@
 use super::{Runner, replay_chunks_for};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::alloc::{Layout, alloc_zeroed, dealloc};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use tessera_engine_settings::Settings;
 use tessera_gpukit::backend::Backend;
 use tessera_gpukit::device::{Caches, Device};
 use tessera_gpukit::launch::{KernelArgs, Launch as GpuLaunch};
 use tessera_gpukit::{Error as GpuError, Platform};
-use tessera_lower::form::F32_FORM;
 use tessera_lower::{
-    Arg, ByBackend, Kernel, KernelRef, Knobs, Launch, Plan, Shape, Slot, Source, Step, knobs,
+    Arg, ByBackend, Kernel, KernelRef, Knobs, Launch, Loaded, Plan, Shape, Slot, Source, Step,
+    knobs,
 };
 use tessera_run::{Error as RunError, Run};
 
@@ -65,7 +67,13 @@ struct LaneState {
     fail_on: AtomicUsize,
     fail_finish: AtomicBool,
     finishes: AtomicUsize,
+    unified: AtomicBool,
+    queued: AtomicU64,
+    finished: AtomicU64,
     log: Mutex<Vec<(&'static str, u8)>>,
+    pins: Mutex<HashMap<u64, usize>>,
+    in_flight: Mutex<Vec<(u64, usize)>>,
+    observed: Mutex<Vec<Vec<u8>>>,
 }
 
 #[derive(Clone, Default)]
@@ -79,6 +87,8 @@ impl LaneMock {
         self.0.fail_finish.store(fail_finish, Ordering::SeqCst);
         self.0.finishes.store(0, Ordering::SeqCst);
         self.0.log.lock().unwrap().clear();
+        self.0.in_flight.lock().unwrap().clear();
+        self.0.observed.lock().unwrap().clear();
     }
 }
 
@@ -103,29 +113,85 @@ impl Device for LaneMock {
     fn platform(&self) -> Platform {
         Platform::default()
     }
+    fn unified(&self) -> bool {
+        self.0.unified.load(Ordering::SeqCst)
+    }
     fn alloc(&self, _: usize) -> Result<u64, GpuError> {
         Ok(4096)
     }
     fn free(&self, _: u64) {}
+    fn pin(&self, size: usize) -> Result<(u64, u64), GpuError> {
+        let len = size.max(1);
+        let ptr = unsafe { alloc_zeroed(Layout::from_size_align(len, 16).unwrap()) } as u64;
+        if ptr == 0 {
+            return Err(GpuError::Gpu("pin alloc failed"));
+        }
+        self.0.pins.lock().unwrap().insert(ptr, len);
+        Ok((ptr, ptr))
+    }
+    fn unpin(&self, host: u64) {
+        if let Some(len) = self.0.pins.lock().unwrap().remove(&host) {
+            unsafe { dealloc(host as *mut u8, Layout::from_size_align(len, 16).unwrap()) };
+        }
+    }
     fn upload(&self, _: u64, _: &[u8]) -> Result<(), GpuError> {
         Ok(())
     }
     fn download(&self, _: u64, _: &mut [u8]) -> Result<(), GpuError> {
         Ok(())
     }
-    fn zero(&self, _: u64, _: usize) -> Result<(), GpuError> {
+    fn copy_d2d(&self, dst: u64, src: u64, size: usize) -> Result<(), GpuError> {
+        if size > 0 && dst != src {
+            self.0.in_flight.lock().unwrap().push((dst, size));
+        }
+        Ok(())
+    }
+    fn zero(&self, ptr: u64, size: usize) -> Result<(), GpuError> {
+        if self
+            .0
+            .pins
+            .lock()
+            .unwrap()
+            .get(&ptr)
+            .is_some_and(|&c| size <= c)
+        {
+            unsafe { std::ptr::write_bytes(ptr as *mut u8, 0, size) };
+        }
         Ok(())
     }
     fn compile(&self, _: &str, _: &str) -> Result<(), GpuError> {
         Ok(())
     }
+    fn note_queued(&self) -> u64 {
+        self.0
+            .queued
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+                Some(v.saturating_add(1))
+            })
+            .map_or(u64::MAX, |v| v.saturating_add(1))
+    }
+    fn finished_ticket(&self) -> u64 {
+        self.0.finished.load(Ordering::Acquire)
+    }
     fn finish(&self) -> Result<Option<f64>, GpuError> {
+        let target = self.0.queued.load(Ordering::Acquire).min(u64::MAX - 1);
         self.0.finishes.fetch_add(1, Ordering::SeqCst);
-        let lane = self.0.lane.load(Ordering::SeqCst);
-        self.0.log.lock().unwrap().push(("finish", lane));
+        self.0
+            .log
+            .lock()
+            .unwrap()
+            .push(("finish", self.active_lane()));
         if self.0.fail_finish.load(Ordering::SeqCst) {
             return Err(GpuError::Gpu("finish failed"));
         }
+        let jobs = std::mem::take(&mut *self.0.in_flight.lock().unwrap());
+        let pins = self.0.pins.lock().unwrap();
+        let mut obs = self.0.observed.lock().unwrap();
+        for (ptr, len) in jobs {
+            assert!(pins.get(&ptr).is_some_and(|&c| len <= c), "dead {ptr:#x}");
+            obs.push(unsafe { std::slice::from_raw_parts(ptr as *const u8, len) }.to_vec());
+        }
+        self.0.finished.fetch_max(target, Ordering::Release);
         Ok(None)
     }
     fn has_lanes(&self) -> bool {
@@ -142,20 +208,31 @@ impl Device for LaneMock {
 
 impl GpuLaunch for LaneMock {
     type Kernel = ();
-
     fn launch(
         &self,
         _: &(),
         _: (u32, u32, u32),
         _: (u32, u32, u32),
         _: u32,
-        _: &mut KernelArgs,
+        args: &mut KernelArgs,
     ) -> Result<(), GpuError> {
         let n = self.0.launches.fetch_add(1, Ordering::SeqCst) + 1;
-        let lane = self.0.lane.load(Ordering::SeqCst);
-        self.0.log.lock().unwrap().push(("launch", lane));
+        self.0
+            .log
+            .lock()
+            .unwrap()
+            .push(("launch", self.active_lane()));
         if n == self.0.fail_on.load(Ordering::SeqCst) {
             return Err(GpuError::Gpu("injected launch failure"));
+        }
+        let pins = self.0.pins.lock().unwrap();
+        let mut inflight = self.0.in_flight.lock().unwrap();
+        for arg in args.bound() {
+            if let tessera_gpukit::launch::Bound::Pointer(p) = arg
+                && pins.get(&p).is_some_and(|&c| c >= 4)
+            {
+                inflight.push((p, 4));
+            }
         }
         Ok(())
     }
@@ -175,81 +252,170 @@ impl Kernel for OneLaunch {
         }
     }
     fn launches(&self, step: &Step) -> Vec<Launch> {
+        let args = step
+            .reads
+            .iter()
+            .chain(step.table.iter())
+            .chain(std::iter::once(&step.write))
+            .map(|&s| Arg::at(s, 0))
+            .collect();
         vec![Launch {
-            args: vec![Arg::at(step.write, 0)],
+            args,
             shape: Shape::Line(1),
         }]
     }
 }
 
-fn lane_plan() -> Plan {
-    let mut plan = Plan {
-        id: Plan::fresh(),
-        buffers: vec![64, 64, 64],
-        zones: vec![0, 0, 0],
-        ..Plan::default()
-    };
-    for lane in 0u8..3 {
-        let slot = Slot {
-            buffer: u32::from(lane),
-            offset: 0,
-            len: 4,
-            form: F32_FORM,
-            dims: 1,
-            shape: [4, 0, 0, 0],
-        };
-        plan.steps.push(Step {
-            kernel: KernelRef::new(OneLaunch("lane_step")),
-            rule: "test",
-            site: None,
-            reads: Vec::new(),
-            write: slot,
-            also: Vec::new(),
-            covers: Vec::new(),
-            zone: 0,
-            lane,
-            table: None,
-            index_table: None,
-        });
+fn mk_step(lane: u8, reads: Vec<Slot>, write: Slot, table: Option<Slot>) -> Step {
+    Step {
+        kernel: KernelRef::new(OneLaunch("step")),
+        rule: "test",
+        site: None,
+        reads,
+        write,
+        also: Vec::new(),
+        covers: Vec::new(),
+        zone: 0,
+        lane,
+        table,
+        index_table: None,
     }
-    plan
 }
+
+fn lane_plan() -> Plan {
+    Plan {
+        id: Plan::fresh(),
+        buffers: vec![64; 3],
+        zones: vec![0; 3],
+        steps: (0u8..3)
+            .map(|l| mk_step(l, Vec::new(), Slot::floats(u32::from(l), 4), None))
+            .collect(),
+        ..Plan::default()
+    }
+}
+
+static MOCK_LOCK: Mutex<()> = Mutex::new(());
 
 #[test]
 fn multilane_failure_drains() {
-    let same_plan = lane_plan();
-    let mut runner = Runner::<LaneMock>::new(same_plan.clone(), &Settings::default()).unwrap();
+    let _guard = MOCK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let p = lane_plan();
+    let mut r = Runner::<LaneMock>::new(p.clone(), &Settings::default()).unwrap();
     // Late failure on lane 2 drains, then recovers.
-    runner.ctx.reset(3, false);
-    assert!(runner.queue(0..3).is_err());
-    assert_eq!(runner.ctx.active_lane(), 0);
-    assert_eq!(runner.ctx.0.finishes.load(Ordering::SeqCst), 1);
-    let log = runner.ctx.0.log.lock().unwrap().clone();
-    assert_eq!(log.last(), Some(&("finish", 0)));
-    assert!(log.contains(&("launch", 1)));
-    assert!(runner.check_ready().is_ok());
+    r.ctx.reset(3, false);
+    assert!(r.queue(0..3).is_err() && r.ctx.active_lane() == 0);
+    assert_eq!(r.ctx.0.finishes.load(Ordering::SeqCst), 1);
+    let log = r.ctx.0.log.lock().unwrap().clone();
+    assert!(log.last() == Some(&("finish", 0)) && log.contains(&("launch", 1)));
+    assert!(r.check_ready().is_ok());
 
-    runner.ctx.reset(0, false);
-    runner.queue(0..3).unwrap();
-    assert_eq!(runner.ctx.0.launches.load(Ordering::SeqCst), 3);
+    r.ctx.reset(0, false);
+    r.queue(0..3).unwrap();
+    assert_eq!(r.ctx.0.launches.load(Ordering::SeqCst), 3);
 
-    // Failed drain after late failure poisons the runner.
-    runner.ctx.reset(3, true);
-    assert!(runner.submit(0..3).is_err());
-    assert_eq!(runner.ctx.0.finishes.load(Ordering::SeqCst), 1);
-    assert!(matches!(runner.check_ready(), Err(RunError::Inconsistent)));
-    assert!(matches!(runner.queue(0..3), Err(RunError::Inconsistent)));
+    // Failed drain after late failure poisons runner and blocks uploads.
+    r.ctx.reset(3, true);
+    assert!(r.submit(0..3).is_err() && r.ctx.0.finishes.load(Ordering::SeqCst) == 1);
+    assert!(matches!(r.check_ready(), Err(RunError::Inconsistent)));
+    assert!(matches!(r.queue(0..3), Err(RunError::Inconsistent)));
+    assert!(
+        r.held_mut()
+            .upload_at(p.steps[0].write, 0, &[1; 4])
+            .is_err()
+    );
 
     // Same-plan replan cannot clear poison while finish still fails.
-    assert!(runner.replan(&same_plan).is_err());
-    assert!(matches!(runner.check_ready(), Err(RunError::Inconsistent)));
-    assert!(matches!(runner.queue(0..3), Err(RunError::Inconsistent)));
+    assert!(r.replan(&p).is_err());
+    assert!(matches!(r.check_ready(), Err(RunError::Inconsistent)));
+    assert!(matches!(r.queue(0..3), Err(RunError::Inconsistent)));
 
     // Once full-context finish succeeds, same-plan replan clears poison.
-    runner.ctx.reset(0, false);
-    runner.replan(&same_plan).unwrap();
-    assert_eq!(runner.ctx.0.finishes.load(Ordering::SeqCst), 1);
-    assert!(runner.check_ready().is_ok());
-    runner.queue(0..3).unwrap();
-    assert_eq!(runner.ctx.0.launches.load(Ordering::SeqCst), 3);
+    r.ctx.reset(0, false);
+    r.replan(&p).unwrap();
+    assert_eq!(r.ctx.0.finishes.load(Ordering::SeqCst), 1);
+    assert!(r.check_ready().is_ok());
+    r.queue(0..3).unwrap();
+    assert_eq!(r.ctx.0.launches.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn unified_queue_fence() {
+    use tessera_gpukit::device::DeviceBuffer;
+    use tessera_mem::Backing;
+    let _guard = MOCK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let ctx = tessera_gpukit::device::cached_context::<LaneMock>().unwrap();
+    ctx.0.unified.store(true, Ordering::SeqCst);
+    let (ctl, tbl, wt, out) = (
+        Slot::floats(0, 4),
+        Slot::floats(1, 4),
+        Slot::floats(2, 4),
+        Slot::floats(3, 4),
+    );
+    let w = Loaded {
+        weight: 0,
+        slot: wt,
+        share: None,
+        part: None,
+        bytes: None,
+    };
+    let plan = Plan {
+        id: Plan::fresh(),
+        buffers: vec![16; 4],
+        zones: vec![0; 4],
+        inputs: vec![ctl],
+        table: Some(tbl),
+        weights: vec![w],
+        steps: vec![mk_step(0, vec![ctl, wt], out, Some(tbl))],
+        ..Plan::default()
+    };
+    let mut t = Runner::<LaneMock>::new(plan.clone(), &Settings::default()).unwrap();
+    let mut d = Runner::<LaneMock>::new(plan, &Settings::default()).unwrap();
+    ctx.reset(0, false);
+    assert!(!DeviceBuffer::pinned(ctx, 16).unwrap().queue_safe());
+    for s in [ctl, tbl, wt] {
+        let b = t.held().get(s).backing();
+        assert!(b.mapped().is_some() && b.queue_safe());
+    }
+    let fin = || ctx.0.finishes.load(Ordering::SeqCst);
+    let take = || std::mem::take(&mut *ctx.0.observed.lock().unwrap());
+
+    // Host upload and mapped slice drain before mutating queued inputs.
+    t.held_mut().upload_at(ctl, 0, &[1, 2, 3, 4]).unwrap();
+    t.held_mut().upload_at(tbl, 0, &[10, 20, 30, 40]).unwrap();
+    t.queue(0..1).unwrap();
+    assert_eq!(fin(), 0);
+    t.held_mut().upload_at(ctl, 0, &[9; 4]).unwrap();
+    assert_eq!(
+        (fin(), take()),
+        (1, vec![vec![1, 2, 3, 4], vec![0; 4], vec![10, 20, 30, 40]])
+    );
+    t.queue(0..1).unwrap();
+    t.held_mut().mapped_slot(tbl).unwrap()[..4].copy_from_slice(&[5, 6, 7, 8]);
+    assert_eq!((fin(), take()[2].clone()), (2, vec![10, 20, 30, 40]));
+
+    // Drafter writes do not stall target. Submit retires ticket.
+    t.held_mut().upload_at(ctl, 0, &[7; 4]).unwrap();
+    t.queue(0..1).unwrap();
+    d.held_mut().upload_at(ctl, 0, &[42; 4]).unwrap();
+    assert_eq!(fin(), 2);
+    d.submit(0..1).unwrap();
+    assert_eq!((fin(), take()[0].clone()), (3, vec![7; 4]));
+    t.held_mut().upload_at(ctl, 0, &[8; 4]).unwrap();
+    assert_eq!(fin(), 3);
+
+    // copy_from arms fence so reads drain first.
+    t.copy_from(ctl, 0, 12345, 4).unwrap();
+    assert_eq!(fin(), 3);
+    let _ = (t.held().bytes(ctl).unwrap(), take());
+    assert_eq!(fin(), 4);
+
+    // Failed drain rejects overwrite and preserves pre-mutation bytes.
+    t.queue(0..1).unwrap();
+    ctx.0.fail_finish.store(true, Ordering::SeqCst);
+    assert!(t.held_mut().upload_at(ctl, 0, &[99; 4]).is_err());
+    assert!(t.held_mut().mapped_slot(ctl).is_none());
+    ctx.0.fail_finish.store(false, Ordering::SeqCst);
+    t.held_mut().upload_at(ctl, 0, &[55; 4]).unwrap();
+    assert_eq!(take()[0], vec![8; 4]);
+    ctx.0.unified.store(false, Ordering::SeqCst);
 }

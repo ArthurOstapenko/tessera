@@ -16,7 +16,7 @@ const SCRATCH_FLOATS: usize = 2 * 1024 * 1024;
 const THREADS: usize = 128;
 const QT_SMEM: usize = 2 * 32 * 136 * 2 + 128;
 
-tessera_lower::knob_table! {
+tessera_knobs::knob_table! {
     kernel "fast_group_index";
     score_batch, knob 1..=2048, dynamic;
     tile_groups, knob 32..=8192, dynamic;

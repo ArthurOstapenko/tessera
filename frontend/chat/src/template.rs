@@ -261,15 +261,24 @@ impl Formatter for JsonFmt<'_> {
 
 /// `value` as JSON text with Python's spacing.
 pub(crate) fn spaced(value: &serde_json::Value) -> String {
+    format_json(value, b", ", b": ")
+}
+
+/// `value` as compact JSON text with Python's float spelling.
+pub(crate) fn compact(value: &serde_json::Value) -> String {
+    format_json(value, b",", b":")
+}
+
+fn format_json(value: &serde_json::Value, item: &[u8], key: &[u8]) -> String {
     let mut out = Vec::with_capacity(128);
-    let fmt = JsonFmt::new(None, b", ", b": ");
+    let fmt = JsonFmt::new(None, item, key);
     let mut ser = serde_json::Serializer::with_formatter(&mut out, fmt);
     value.serialize(&mut ser).expect("JSON values serialize");
     String::from_utf8(out).expect("JSON text is UTF-8")
 }
 
 /// Sorts all JSON object keys lexicographically.
-fn sort_json(value: &mut serde_json::Value) {
+pub(crate) fn sort_json(value: &mut serde_json::Value) {
     match value {
         serde_json::Value::Array(items) => {
             for item in items {
@@ -517,15 +526,25 @@ fn audit_source(source: &str) -> Result<(), minijinja::Error> {
     Ok(())
 }
 
-pub struct Template {
-    env: Environment<'static>,
-    bos_token: Option<String>,
-    eos_token: Option<String>,
+#[derive(Default)]
+pub(crate) struct Flags {
     tool_prompt: bool,
     has_developer: bool,
     closes_open_think: bool,
     has_effort_header: bool,
-    effort: crate::EffortStyle,
+    pub(crate) effort: crate::EffortStyle,
+}
+
+pub(crate) enum Kind {
+    Jinja(Box<Environment<'static>>),
+    KimiK3,
+}
+
+pub struct Template {
+    pub(crate) kind: Kind,
+    pub(crate) bos_token: Option<String>,
+    pub(crate) eos_token: Option<String>,
+    pub(crate) flags: Flags,
     pub(crate) keeps_data: bool,
     pub(crate) marks: Option<Marks>,
 }
@@ -548,6 +567,7 @@ impl Template {
         env.set_syntax(syntax);
         // Templates call Python string methods: split, strip, startswith.
         env.set_unknown_method_callback(unknown_method_callback);
+        env.set_formatter(crate::pyfloat::format_value);
         env.add_filter("tojson", tojson);
         env.add_function("strftime_now", move |format: &str| {
             strftime_now(&clock, format)
@@ -562,22 +582,21 @@ impl Template {
             },
         );
         let stripped = strip_generation(source);
-        let has_developer = stripped.contains("developer");
-        let closes_open_think = !stripped.contains("enable_thinking")
-            && (stripped.contains("<think>")
-                || (stripped.contains(":opensource") && stripped.contains("<think{}>")));
-        let has_effort_header = stripped.contains(EFFORT_HEADER);
-        let effort = crate::EffortStyle::of(&stripped);
+        let flags = Flags {
+            tool_prompt: false,
+            has_developer: stripped.contains("developer"),
+            closes_open_think: !stripped.contains("enable_thinking")
+                && (stripped.contains("<think>")
+                    || (stripped.contains(":opensource") && stripped.contains("<think{}>"))),
+            has_effort_header: stripped.contains(EFFORT_HEADER),
+            effort: crate::EffortStyle::of(&stripped),
+        };
         env.add_template_owned("chat", stripped)?;
         let tmpl = Self {
-            env,
+            kind: Kind::Jinja(Box::new(env)),
             bos_token: None,
             eos_token: None,
-            tool_prompt: false,
-            has_developer,
-            closes_open_think,
-            has_effort_header,
-            effort,
+            flags,
             keeps_data: false,
             marks: None,
         };
@@ -590,9 +609,11 @@ impl Template {
 
     /// Jinja that lists `tools` when the chat template does not.
     pub fn with_tool_prompt(&mut self, prompt: &str) -> Result<(), minijinja::Error> {
-        if !self.mentions("tools") {
-            self.env.add_template_owned("tools", prompt.to_string())?;
-            self.tool_prompt = true;
+        if !self.mentions("tools")
+            && let Kind::Jinja(env) = &mut self.kind
+        {
+            env.add_template_owned("tools", prompt.to_string())?;
+            self.flags.tool_prompt = true;
         }
         Ok(())
     }
@@ -622,19 +643,23 @@ impl Template {
                     .with_tokens(c.bos_token, c.eos_token)
                     .marking(c.class.as_deref()),
             ),
+            None if c.kimi_k3 => Some(Self::kimi_k3().with_tokens(c.bos_token, c.eos_token)),
             None => None,
         })
     }
 
     /// Whether the template source contains `text`.
     pub fn mentions(&self, text: &str) -> bool {
-        self.env.get_template("chat").is_ok_and(|t| {
-            let src = t.source();
-            src.contains(text)
-                || (src.contains(":opensource")
-                    && text.contains(":opensource")
-                    && src.contains(&text.replace(":opensource", "{}")))
-        })
+        match &self.kind {
+            Kind::KimiK3 => crate::kimi::MARKERS.contains(text),
+            Kind::Jinja(env) => env.get_template("chat").is_ok_and(|t| {
+                let src = t.source();
+                src.contains(text)
+                    || (src.contains(":opensource")
+                        && text.contains(":opensource")
+                        && src.contains(&text.replace(":opensource", "{}")))
+            }),
+        }
     }
 
     /// The prompt for `messages`, ready for the assistant's turn.
@@ -663,6 +688,10 @@ impl Template {
         messages: &[Message],
         options: &RenderOptions<'_>,
     ) -> Result<String, minijinja::Error> {
+        if matches!(self.kind, Kind::KimiK3) {
+            let messages = self.prepared(messages, options.tools)?;
+            return crate::kimi::render(&messages, options, self.flags.effort, self.marks.as_ref());
+        }
         let marked = self.apply_marks(messages, options)?;
         let messages = marked.as_ref().map_or(messages, |m| m.0.as_slice());
         let tools = marked.as_ref().map_or(options.tools, |m| &m.1);
@@ -709,7 +738,11 @@ impl Template {
                 rendered.matches(image_mark).count()
             };
             if marks == n {
-                return Ok((rendered, (0..n).collect()));
+                let order = match self.kind {
+                    Kind::KimiK3 => crate::kimi::image_order(messages),
+                    Kind::Jinja(_) => (0..n).collect(),
+                };
+                return Ok((rendered, order));
             }
             if marks != 0 {
                 return Err(minijinja::Error::new(
@@ -724,7 +757,7 @@ impl Template {
         }
         let sub = with_sentinels(messages, &prefix);
         let mut fallback = options.clone();
-        if fallback.think.is_none() && self.closes_open_think {
+        if fallback.think.is_none() && self.flags.closes_open_think {
             fallback.think = Some(false);
         }
         let raw = self.render_options(&sub, &fallback)?;
@@ -736,7 +769,10 @@ impl Template {
         messages: &[Message],
         options: &RenderOptions<'_>,
     ) -> Result<String, minijinja::Error> {
-        let template = self.env.get_template("chat")?;
+        let Kind::Jinja(env) = &self.kind else {
+            return crate::kimi::render(messages, options, self.flags.effort, self.marks.as_ref());
+        };
+        let template = env.get_template("chat")?;
         let shown: Vec<Shown<'_>> = messages
             .iter()
             .map(|m| Shown {
@@ -752,8 +788,10 @@ impl Template {
                 reasoning_content: m.reasoning.as_deref(),
             })
             .collect();
-        let (enable_thinking, effort) =
-            self.effort.resolve(options.think, options.reasoning_effort);
+        let (enable_thinking, effort) = self
+            .flags
+            .effort
+            .resolve(options.think, options.reasoning_effort);
         let ctx = RenderCtx {
             messages: shown,
             add_generation_prompt: true,
@@ -766,8 +804,8 @@ impl Template {
             tools: (!options.tools.is_empty()).then_some(options.tools),
         };
         let mut text = template.render(Serde(ctx))?;
-        if options.think == Some(false) && self.closes_open_think {
-            close_open_think(&mut text, self.has_effort_header);
+        if options.think == Some(false) && self.flags.closes_open_think {
+            close_open_think(&mut text, self.flags.has_effort_header);
         }
         Ok(text)
     }
@@ -778,8 +816,8 @@ impl Template {
         messages: &'m [Message],
         tools: &[serde_json::Value],
     ) -> Result<Cow<'m, [Message]>, minijinja::Error> {
-        let remap = !self.has_developer && messages.iter().any(|m| m.role == "developer");
-        let add_tools = !tools.is_empty() && self.tool_prompt;
+        let remap = !self.flags.has_developer && messages.iter().any(|m| m.role == "developer");
+        let add_tools = !tools.is_empty() && self.flags.tool_prompt;
         if !remap && !add_tools {
             return Ok(Cow::Borrowed(messages));
         }
@@ -791,10 +829,9 @@ impl Template {
                 }
             }
         }
-        if add_tools {
+        if add_tools && let Kind::Jinja(env) = &self.kind {
             let tools = Value::from(Serde(tools));
-            let text = self
-                .env
+            let text = env
                 .get_template("tools")?
                 .render(minijinja::context! { tools })?;
             match out.first_mut() {

@@ -115,7 +115,7 @@ impl Shape {
 }
 
 /// How threads are laid out over the work.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, derive_more::From)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, derive_more::From)]
 pub enum Shape {
     /// One thread per element, in groups of 256.
     Line(usize),

@@ -15,6 +15,7 @@ on:
       - deploy/**
       - tools/scripts/image-libs.sh
       - tools/scripts/embed-catalog.sh
+      - tools/scripts/hwtest-run.sh
       - .github/actions/docker-package/**
       - .github/actions/rust-cache/**
       - .github/workflows/docker.yml
@@ -30,7 +31,7 @@ permissions:
 
 concurrency:
   group: docker-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name != 'push' }}
 
 jobs:
   plan:
@@ -38,6 +39,7 @@ jobs:
     runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && 'orble-1' || 'ubuntu-slim' }}
     outputs:
       build: ${{ steps.check.outputs.build }}
+      hwtest: ${{ steps.check.outputs.hwtest }}
       k8s: ${{ steps.check.outputs.k8s }}
       publish: ${{ steps.check.outputs.publish }}
       image: ${{ steps.check.outputs.image }}
@@ -55,9 +57,11 @@ jobs:
         run: |
           set -euo pipefail
           build=false
+          hwtest=false
           k8s=false
           if [ "$EVENT" = workflow_dispatch ] || ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
             build=true
+            hwtest=true
             k8s=true
           else
             while IFS= read -r p; do
@@ -73,13 +77,23 @@ jobs:
                 .github/actions/docker-package/*|.github/actions/rust-cache/*|\
                 .github/workflows/docker.yml)
                   build=true
+                  hwtest=true
+                  ;;
+                .config/nextest.toml|tools/scripts/hwtest-run.sh|engine/rules/cases/*|tools/parity/*)
+                  hwtest=true
                   ;;
                 engine/*|frontend/*)
                   case "$p" in
-                    */tests/*|*_test.rs|*.md)
+                    */tests/*|*_test.rs)
+                      hwtest=true
+                      ;;
+                    *.md)
                       [ "$p" = frontend/command/HELP.md ] && build=true
                       ;;
-                    *) build=true ;;
+                    *)
+                      build=true
+                      hwtest=true
+                      ;;
                   esac
                   ;;
               esac
@@ -93,6 +107,7 @@ jobs:
           short_sha=$(git rev-parse --short=12 "$GITHUB_SHA")
           {
             echo "build=$build"
+            echo "hwtest=$hwtest"
             echo "k8s=$k8s"
             echo "publish=$publish"
             echo "image=$image"
@@ -124,11 +139,22 @@ jobs:
           - arch: amd64
             os: blacksmith-4vcpu-ubuntu-2404
             platform: linux/amd64
+            features: cuda,rocm
+            target: prebuilt
             libs: libnvrtc.so.13 libamdhip64.so.7 libhiprtc.so.7 libibverbs.so.1
           - arch: arm64
             os: ubuntu-24.04-arm
             platform: linux/arm64
+            features: cuda,rocm
+            target: prebuilt
             libs: libnvrtc.so.13 libibverbs.so.1
+          - arch: intel
+            os: blacksmith-4vcpu-ubuntu-2404
+            platform: linux/amd64
+            # Level Zero and ocloc load at run time. No build-time deps.
+            features: intel
+            target: prebuilt-intel
+            libs: libze_loader.so.1 libze_intel_gpu.so.1 libocloc.so libibverbs.so.1
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
@@ -151,7 +177,7 @@ jobs:
           setup-linker: 'true'
       - name: Build tesserax
         run: |
-          cargo build --locked --release -p tessera-cli --bin tesserax --features cuda,rocm
+          cargo build --locked --release -p tessera-cli --bin tesserax --features "${{ matrix.features }}"
           mkdir -p bin
           install -m 755 "$CARGO_TARGET_DIR/release/tesserax" bin/tesserax
       - id: pkg
@@ -159,6 +185,8 @@ jobs:
         with:
           arch: ${{ matrix.arch }}
           platform: ${{ matrix.platform }}
+          target: ${{ matrix.target }}
+          features: ${{ matrix.features }}
           libs: ${{ matrix.libs }}
           commit: ${{ github.sha }}
           bin-dir: bin
@@ -220,6 +248,7 @@ jobs:
           set -euo pipefail
           amd64=$(cat digests/amd64)
           arm64=$(cat digests/arm64)
+          intel=$(cat digests/intel)
           docker buildx imagetools create \
             -t "$IMAGE:main" \
             -t "$IMAGE:sha-$SHORT_SHA" \
@@ -228,6 +257,15 @@ jobs:
             "$IMAGE@$amd64" \
             "$IMAGE@$arm64"
           docker buildx imagetools inspect "$IMAGE:main"
+
+          # Intel is its own tag set, not part of the multi-arch :main.
+          docker buildx imagetools create \
+            -t "$IMAGE:intel" \
+            -t "$IMAGE:sha-$SHORT_SHA-intel" \
+            --annotation "index:org.opencontainers.image.source=$SOURCE" \
+            --annotation "index:org.opencontainers.image.revision=$REVISION" \
+            "$IMAGE@$intel"
+          docker buildx imagetools inspect "$IMAGE:intel"
           digest=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$IMAGE:main")
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
       - if: github.event.repository.visibility == 'public'
@@ -236,3 +274,165 @@ jobs:
           subject-name: ${{ needs.plan.outputs.image }}
           subject-digest: ${{ steps.create.outputs.digest }}
           push-to-registry: true
+
+  hwtest:
+    name: hwtest (${{ matrix.backend }}/${{ matrix.arch }})
+    needs: plan
+    if: needs.plan.outputs.hwtest == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - backend: cuda
+            arch: amd64
+            os: blacksmith-4vcpu-ubuntu-2404
+            platform: linux/amd64
+          - backend: cuda
+            arch: arm64
+            os: ubuntu-24.04-arm
+            platform: linux/arm64
+          - backend: rocm
+            arch: amd64
+            os: blacksmith-4vcpu-ubuntu-2404
+            platform: linux/amd64
+          - backend: intel
+            arch: amd64
+            os: blacksmith-4vcpu-ubuntu-2404
+            platform: linux/amd64
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      packages: write
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
+      TESSERA_COMMIT: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - id: rust-cache
+        uses: ./.github/actions/rust-cache
+        with:
+          mode: restore
+          slot: hwtest-${{ matrix.backend }}-${{ matrix.arch }}
+          setup-linker: 'true'
+      - name: Build tesserax and nextest archive
+        run: |
+          mkdir -p bin archive
+          cargo build --locked --release -p tessera-cli --bin tesserax --features "${{ matrix.backend }}"
+          install -m 755 "$CARGO_TARGET_DIR/release/tesserax" bin/tesserax
+          cargo nextest archive --locked --workspace --features "${{ matrix.backend }}" --archive-file archive/tests.tar.zst
+      - uses: docker/setup-buildx-action@v3
+      - if: needs.plan.outputs.publish == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Package hwtest image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: hwtest-${{ matrix.backend }}
+          platforms: ${{ matrix.platform }}
+          push: ${{ needs.plan.outputs.publish }}
+          tags: |
+            ${{ needs.plan.outputs.image }}-hwtest:${{ matrix.backend }}-${{ matrix.arch }}-sha-${{ needs.plan.outputs.short_sha }}
+            ${{ needs.plan.outputs.image }}-hwtest:${{ matrix.backend }}-${{ matrix.arch }}-main
+          build-args: |
+            TESSERA_COMMIT=${{ github.sha }}
+          build-contexts: |
+            bin=bin
+            archive=archive
+      - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: ./.github/actions/rust-cache
+        with:
+          mode: save
+          slot: hwtest-${{ matrix.backend }}-${{ matrix.arch }}
+          save-if: 'true'
+          cache-key: ${{ steps.rust-cache.outputs.cache-key }}
+          cache-hit: ${{ steps.rust-cache.outputs.cache-hit }}
+          lock-match: ${{ steps.rust-cache.outputs.lock-match }}
+
+  hwtest-metal:
+    name: hwtest (metal/arm64)
+    needs: plan
+    if: needs.plan.outputs.hwtest == 'true'
+    runs-on: macos-15
+    permissions:
+      contents: read
+      packages: write
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
+      TESSERA_COMMIT: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - id: rust-cache
+        uses: ./.github/actions/rust-cache
+        with:
+          mode: restore
+          slot: hwtest-metal-arm64
+      - uses: ./.github/actions/sccache-setup
+      - name: Build tesserax and nextest archive
+        run: |
+          mkdir -p archive
+          cargo build --locked --release -p tessera-cli --bin tesserax
+          cargo nextest archive --locked --workspace --archive-file archive/tests.tar.zst
+      - name: Package macOS Metal OCI bundle
+        run: |
+          set -euo pipefail
+          rm -rf bundle bundle.tar.gz /tmp/hwtest-bundle-smoke
+          mkdir -p bundle/bin bundle/archive
+          git archive HEAD | tar -x -C bundle
+          install -m 755 "$CARGO_TARGET_DIR/release/tesserax" bundle/bin/tesserax
+          install -m 755 "$(command -v cargo-nextest)" bundle/bin/cargo-nextest
+          cp archive/tests.tar.zst bundle/archive/tests.tar.zst
+          printf '%s\n' "$TESSERA_COMMIT" > bundle/COMMIT
+          chmod 755 bundle/tools/scripts/hwtest-run.sh
+          tar -czf bundle.tar.gz -C bundle .
+          ls -lh bundle.tar.gz
+          mkdir -p /tmp/hwtest-bundle-smoke
+          tar -xzf bundle.tar.gz -C /tmp/hwtest-bundle-smoke
+          PATH="/usr/bin:/bin" HWTEST_ROOT=/tmp/hwtest-bundle-smoke \
+            /tmp/hwtest-bundle-smoke/tools/scripts/hwtest-run.sh --help
+          PATH="/usr/bin:/bin" /tmp/hwtest-bundle-smoke/bin/cargo-nextest nextest --version
+          PATH="/usr/bin:/bin" /tmp/hwtest-bundle-smoke/bin/tesserax --version
+          rm -rf /tmp/hwtest-bundle-smoke
+      - if: needs.plan.outputs.publish == 'true'
+        uses: oras-project/setup-oras@v1
+      - if: needs.plan.outputs.publish == 'true'
+        name: Publish Metal OCI bundle to GHCR
+        env:
+          IMAGE: ${{ needs.plan.outputs.image }}-hwtest
+          SHORT_SHA: ${{ needs.plan.outputs.short_sha }}
+          SOURCE: ${{ github.server_url }}/${{ github.repository }}
+          REVISION: ${{ github.sha }}
+          GH_ACTOR: ${{ github.actor }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GH_TOKEN" | oras login ghcr.io -u "$GH_ACTOR" --password-stdin
+          oras push \
+            --artifact-type application/vnd.kindling.hwtest.bundle.v1 \
+            --annotation "org.opencontainers.image.source=$SOURCE" \
+            --annotation "org.opencontainers.image.revision=$REVISION" \
+            "$IMAGE:metal-arm64-sha-$SHORT_SHA" \
+            "bundle.tar.gz:application/vnd.kindling.hwtest.bundle.v1+tar+gzip"
+          oras tag "$IMAGE:metal-arm64-sha-$SHORT_SHA" "metal-arm64-main"
+      - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: ./.github/actions/rust-cache
+        with:
+          mode: save
+          slot: hwtest-metal-arm64
+          save-if: 'true'
+          cache-key: ${{ steps.rust-cache.outputs.cache-key }}
+          cache-hit: ${{ steps.rust-cache.outputs.cache-hit }}
+          lock-match: ${{ steps.rust-cache.outputs.lock-match }}

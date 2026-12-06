@@ -163,12 +163,8 @@ TESSERA_FN u32 rocm_f16_to_e4m3(u32 h) {
 // Packs two E4M3-rounded f16 values into two E4M3 bytes.
 TESSERA_FN u16 rocm_pack_e4m3x2(u32 h2) {
 #if defined(__GFX12__)
-    float a = static_cast<float>(__builtin_bit_cast(_Float16, static_cast<u16>(h2 & 0xFFFFu)));
-    float b = static_cast<float>(__builtin_bit_cast(_Float16, static_cast<u16>(h2 >> 16u)));
-    auto clamp_e4m3 = [](float x) {
-        return x > 448.0f ? 448.0f : (x < -448.0f ? -448.0f : x);
-    };
-    return static_cast<u16>(__builtin_amdgcn_cvt_pk_fp8_f32(clamp_e4m3(a), clamp_e4m3(b), 0u, false));
+    return prim::to_e4m3x2(prim::from_fp16(static_cast<u16>(h2)),
+                           prim::from_fp16(static_cast<u16>(h2 >> 16u)));
 #else
     return static_cast<u16>(rocm_f16_to_e4m3(h2 & 0xFFFFu) | (rocm_f16_to_e4m3(h2 >> 16u) << 8u));
 #endif
@@ -396,6 +392,17 @@ extern "C" __global__ ROCM_MOE_BOUNDS void rocm_pick_pmcgx_t(
     ROCM_BY_WIDTH(ek, rocm_ptr_body, trellis::BOOK_PMCGX, true, sm, nullptr, x, w, mat, su, sv, extra, out, rows, n, k, repeat, post, cap, e, ob, 1u, ks, split)
 }
 
+// Rotated MUL1 picked experts, uniform or mixed width.
+extern "C" __global__ ROCM_MOE_BOUNDS void rocm_pick_mul1_t(
+    const float* x, const u8* w, const u32* ids, const float* su, const float* sv,
+    const float* extra, float* out, u32 rows, u32 n, u32 k, u32 count, u32 repeat, u32 first,
+    u32 bits, u32, u32, u32 post, float cap, u32 ks) {
+    __shared__ rocm_ptr_smem<1u> sm;
+    u32 ob, split, r, e, ek; const u8* mat;
+    if (!rocm_pick_start(w, ids, out, rows, n, k, count, first, bits, ks, ob, split, r, e, ek, mat)) return;
+    ROCM_BY_WIDTH(ek, rocm_ptr_body, trellis::BOOK_MUL1, true, sm, nullptr, x, w, mat, su, sv, extra, out, rows, n, k, repeat, post, cap, e, ob, 1u, ks, split)
+}
+
 // Generic picked trellis experts for any width, book, rotation.
 extern "C" __global__ ROCM_MOE_BOUNDS void rocm_pick_gen(
     const float* x, const u8* w, const u32* ids, const float* su, const float* sv,
@@ -418,6 +425,17 @@ extern "C" __global__ ROCM_MOE_BOUNDS void rocm_pick_grp_pmcgxt(
     u32 ob, split, e, ek, nr, st; const u8* mat;
     if (!rocm_pf_start<8u>(w, meta, out, rows, n, k, count, bits, ks, row_ids, ob, split, e, ek, nr, st, mat)) return;
     ROCM_BY_WIDTH(ek, rocm_ptr_body, trellis::BOOK_PMCGX, true, sm, row_ids, x, w, mat, su, sv, extra, out, rows, n, k, repeat, post, cap, e, ob, nr, ks, split)
+}
+
+// Grouped rotated MUL1 decode across up to eight rows.
+extern "C" __global__ ROCM_MOE_BOUNDS void rocm_pick_grp_mul1t(
+    const float* x, const u8* w, const u32* meta, const float* su, const float* sv,
+    const float* extra, float* out, u32 rows, u32 n, u32 k, u32 count, u32 repeat, u32,
+    u32 bits, u32, u32, u32 post, float cap, u32 ks) {
+    __shared__ rocm_ptr_smem<8u> sm; __shared__ u32 row_ids[8];
+    u32 ob, split, e, ek, nr, st; const u8* mat;
+    if (!rocm_pf_start<8u>(w, meta, out, rows, n, k, count, bits, ks, row_ids, ob, split, e, ek, nr, st, mat)) return;
+    ROCM_BY_WIDTH(ek, rocm_ptr_body, trellis::BOOK_MUL1, true, sm, row_ids, x, w, mat, su, sv, extra, out, rows, n, k, repeat, post, cap, e, ob, nr, ks, split)
 }
 
 // Generic grouped decode sharing weights across up to eight rows.
@@ -455,7 +473,7 @@ extern "C" __global__ ROCM_MOE_RED_BOUNDS void rocm_pick_reduce(
     }
     if (turned != 0u) {
         float sc[4], ex1[4];
-        trellis::load4(sv + u64(raw) * n + base, sc);
+        trellis::load4(sv + u64(raw - first) * n + base, sc);
         if (post == 1u) trellis::load4(extra + base, ex1);
         rocm_post_store<true>(v, sc, ex1, extra, out, n, post, cap, r, base);
     } else {
@@ -548,7 +566,7 @@ extern "C" __global__ ROCM_MOE_PREP_BOUNDS void rocm_pick_prep(
     }
 }
 
-#define ROCM_PF_PMCGX_DEF(NAME, NT)                                                            \
+#define ROCM_PF_BOOK_DEF(NAME, NT, BOOK)                                                       \
     extern "C" __global__ ROCM_MOE_BOUNDS void NAME(                                           \
         const u16* pre, const u8* w, const u32* meta, const float* sv, const float* extra,     \
         float* out, u32 rows, u32 n, u32 k, u32 count, u32 bits, u32, u32, u32 post,           \
@@ -557,9 +575,9 @@ extern "C" __global__ ROCM_MOE_PREP_BOUNDS void rocm_pick_prep(
         u32 ob, split, e, ek, nr, st; const u8* mat;                                           \
         if (!rocm_pf_start<16u * NT>(w, meta, out, rows, n, k, count, bits, 1u, row_ids, ob, split, e, ek, nr, st, mat)) return; \
         u32 tsub = meta[1];                                                                    \
-        if (ek == 2u) rocm_pf_body<2u, trellis::BOOK_PMCGX, NT, true>(sm, row_ids, pre, w, mat, sv, extra, out, n, k, post, cap, e, ob, st, tsub, nr); \
-        else if (ek == 3u) rocm_pf_body<3u, trellis::BOOK_PMCGX, NT, true>(sm, row_ids, pre, w, mat, sv, extra, out, n, k, post, cap, e, ob, st, tsub, nr); \
-        else rocm_pf_body<4u, trellis::BOOK_PMCGX, NT, true>(sm, row_ids, pre, w, mat, sv, extra, out, n, k, post, cap, e, ob, st, tsub, nr); \
+        if (ek == 2u) rocm_pf_body<2u, BOOK, NT, true>(sm, row_ids, pre, w, mat, sv, extra, out, n, k, post, cap, e, ob, st, tsub, nr); \
+        else if (ek == 3u) rocm_pf_body<3u, BOOK, NT, true>(sm, row_ids, pre, w, mat, sv, extra, out, n, k, post, cap, e, ob, st, tsub, nr); \
+        else rocm_pf_body<4u, BOOK, NT, true>(sm, row_ids, pre, w, mat, sv, extra, out, n, k, post, cap, e, ob, st, tsub, nr); \
     }
 
 #define ROCM_PF_GEN_DEF(NAME, NT)                                                              \
@@ -578,10 +596,14 @@ extern "C" __global__ ROCM_MOE_PREP_BOUNDS void rocm_pick_prep(
 #define CALL_PF_2u(B, T, P) rocm_pf_bits<B, 2u, T>(sm, row_ids, pre, w, mat, sv, extra, out, n, k, P, cap, e, ob, st, tsub, nr, ek)
 #define CALL_PF_4u(B, T, P) rocm_pf_bits<B, 4u, T>(sm, row_ids, pre, w, mat, sv, extra, out, n, k, P, cap, e, ob, st, tsub, nr, ek)
 #define CALL_PF_8u(B, T, P) rocm_pf_bits<B, 8u, T>(sm, row_ids, pre, w, mat, sv, extra, out, n, k, P, cap, e, ob, st, tsub, nr, ek)
-ROCM_PF_PMCGX_DEF(rocm_pick_pf16_pmcgx, 1u)
-ROCM_PF_PMCGX_DEF(rocm_pick_pf32_pmcgx, 2u)
-ROCM_PF_PMCGX_DEF(rocm_pick_pf64_pmcgx, 4u)
-ROCM_PF_PMCGX_DEF(rocm_pick_pf128_pmcgx, 8u)
+ROCM_PF_BOOK_DEF(rocm_pick_pf16_pmcgx, 1u, trellis::BOOK_PMCGX)
+ROCM_PF_BOOK_DEF(rocm_pick_pf32_pmcgx, 2u, trellis::BOOK_PMCGX)
+ROCM_PF_BOOK_DEF(rocm_pick_pf64_pmcgx, 4u, trellis::BOOK_PMCGX)
+ROCM_PF_BOOK_DEF(rocm_pick_pf128_pmcgx, 8u, trellis::BOOK_PMCGX)
+ROCM_PF_BOOK_DEF(rocm_pick_pf16_mul1, 1u, trellis::BOOK_MUL1)
+ROCM_PF_BOOK_DEF(rocm_pick_pf32_mul1, 2u, trellis::BOOK_MUL1)
+ROCM_PF_BOOK_DEF(rocm_pick_pf64_mul1, 4u, trellis::BOOK_MUL1)
+ROCM_PF_BOOK_DEF(rocm_pick_pf128_mul1, 8u, trellis::BOOK_MUL1)
 ROCM_PF_GEN_DEF(rocm_pick_pf16_gen, 1u)
 ROCM_PF_GEN_DEF(rocm_pick_pf32_gen, 2u)
 ROCM_PF_GEN_DEF(rocm_pick_pf64_gen, 4u)
@@ -622,7 +644,7 @@ ROCM_PF_E4M3_DEF(rocm_pick_pf128_e4m3, 8u)
 #undef CALL_PF_2u
 #undef CALL_PF_4u
 #undef CALL_PF_8u
-#undef ROCM_PF_PMCGX_DEF
+#undef ROCM_PF_BOOK_DEF
 #undef ROCM_PF_GEN_DEF
 #undef ROCM_DISPATCH_BOOK
 #undef ROCM_BY_WIDTH

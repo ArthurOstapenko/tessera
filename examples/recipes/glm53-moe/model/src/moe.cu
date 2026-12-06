@@ -8,6 +8,12 @@
 #ifndef ROUTE_GEMV_MIN_BLOCKS
 #define ROUTE_GEMV_MIN_BLOCKS 4
 #endif
+#ifndef GLM53_OUTER_SPLIT
+#define GLM53_OUTER_SPLIT 0
+#endif
+#ifndef GLM53_INNER_SPLIT
+#define GLM53_INNER_SPLIT 0
+#endif
 
 // Builds compact deduplicated expert slots across all rows.
 template <u32 CHUNK, u32 RW_MAX>
@@ -422,8 +428,9 @@ extern "C" __global__ __launch_bounds__(256, FC1_MIN_BLOCKS) void glm53_fc1(
     m = 0u; wbytes = mat ? shared_up : shared_gate; su = mat ? shared_up_su : shared_gate_su; signs = 0; k = shared_k; book = shared_book;
   } else {
     u32 rs = slot - n_sh, e = plan->slot_expert[rs]; n = plan->slot_count[rs]; m = e - first;
+    u32 oe = GLM53_OUTER_SPLIT ? m : e;
     toks = make_uint4(plan->slot_tok[rs][0], plan->slot_tok[rs][1], plan->slot_tok[rs][2], plan->slot_tok[rs][3]);
-    wbytes = mat ? up : gate; su = (mat ? up_su : gate_su) + (u64)e * hidden; signs = signs_in;
+    wbytes = mat ? up : gate; su = (mat ? up_su : gate_su) + (u64)oe * hidden; signs = signs_in;
     if (c == 0u && h == 0u && threadIdx.x == 0u) trellis::note_hit(wbytes, m);
   }
   DISPATCH_FC(fc1_body, fc1_cold, is_shared, k, book,
@@ -464,16 +471,18 @@ static __device__ __forceinline__ void swiglu_from_gpart(
 extern "C" __global__ PACK_BOUNDS void glm53_swiglu_pack(
     const float* plan_in, const float* gpart, const float* gate_sv, const float* up_sv,
     const float* down_su, const float* shared_gate_sv, const float* shared_up_sv,
-    const float* shared_down_su, float* act_out, u32 rows, u32 ffn, u32 shared_ffn, u32 ks1) {
+    const float* shared_down_su, float* act_out, u32 rows, u32 ffn, u32 shared_ffn, u32 ks1,
+    u32 first) {
   const Plan* plan = reinterpret_cast<const Plan*>(plan_in);
   u32 n_sh = (rows + 7u) >> 3u, slot = blockIdx.y, c = blockIdx.x, chunks = ffn >> 7u;
   bool is_sh = slot < n_sh;
   if (is_sh ? (c >= (shared_ffn >> 7u)) : (slot - n_sh >= plan->n_slots)) return;
   u32 n = is_sh ? min(rows - slot * 8u, 8u) : plan->slot_count[slot - n_sh];
   u32 e = is_sh ? 0u : plan->slot_expert[slot - n_sh];
-  const float* gsv = is_sh ? shared_gate_sv : (gate_sv + (u64)e * ffn);
-  const float* usv = is_sh ? shared_up_sv : (up_sv + (u64)e * ffn);
-  const float* dsu = is_sh ? shared_down_su : (down_su + (u64)e * ffn);
+  u32 ie = GLM53_INNER_SPLIT ? (e - first) : e;
+  const float* gsv = is_sh ? shared_gate_sv : (gate_sv + (u64)ie * ffn);
+  const float* usv = is_sh ? shared_up_sv : (up_sv + (u64)ie * ffn);
+  const float* dsu = is_sh ? shared_down_su : (down_su + (u64)ie * ffn);
   __shared__ alignas(16) u32 btab[MX8_TILE];
   swiglu_from_gpart(gpart, gsv, usv, dsu, btab, slot, c, chunks, ks1, min(rows, 8u), n);
   prim::block_sync();
@@ -541,7 +550,8 @@ extern "C" __global__ __launch_bounds__(256, FC2_MIN_BLOCKS) void glm53_fc2(
   } else {
     u32 rs = slot - n_sh, e = plan->slot_expert[rs], tp = plan->slot_tok[rs][col2 >> 1u];
     n = plan->slot_count[rs]; m = e - first;
-    gsv = gate_sv + (u64)e * ffn; usv = up_sv + (u64)e * ffn; dsu = down_su + (u64)e * ffn; dbytes = down;
+    u32 ie = GLM53_INNER_SPLIT ? m : e;
+    gsv = gate_sv + (u64)ie * ffn; usv = up_sv + (u64)ie * ffn; dsu = down_su + (u64)ie * ffn; dbytes = down;
     if (c == 0u && ns == 0u && threadIdx.x == 0u) trellis::note_hit(dbytes, m);
     if (col2 < n) z_off0 = (((u64)(tp & 0xFFFFu) * (picks + 1u) + plan->slot_pick[rs][col2]) * chunks + c) * hidden;
     if (col2 + 1u < n) z_off1 = (((u64)(tp >> 16u) * (picks + 1u) + plan->slot_pick[rs][col2 + 1u]) * chunks + c) * hidden;
@@ -566,7 +576,7 @@ extern "C" __global__ __launch_bounds__(256, FC1_TURN_MIN_BLOCKS) void glm53_fc1
   u32 r0_sh = slot * cap, rs = is_sh ? 0u : (slot - n_sh), n;
   const float *gsu, *usu, *signs;
   if (is_sh) { n = min(rows - r0_sh, cap); gsu = sh_gate_su; usu = sh_up_su; signs = 0; }
-  else { u32 e = plan->slot_expert[rs]; n = plan->slot_count[rs]; gsu = gate_su + (u64)e * hidden; usu = up_su + (u64)e * hidden; signs = signs_in; }
+  else { u32 e = plan->slot_expert[rs], oe = GLM53_OUTER_SPLIT ? (e - first) : e; n = plan->slot_count[rs]; gsu = gate_su + (u64)oe * hidden; usu = up_su + (u64)oe * hidden; signs = signs_in; }
   u32* dst_blk = reinterpret_cast<u32*>(x_out) + ((u64)slot * nblk + c0) * (16u * MX8_TILE);
   pf_turn_slot_blk(x, signs, gsu, usu, dst_blk, sm, c0, hidden, n,
                    [&](u32 r) { return slot_tok_at(plan, is_sh, is_sh ? r0_sh : rs, r); });
@@ -694,7 +704,7 @@ extern "C" __global__ __launch_bounds__(256, FC1_PF_MIN_BLOCKS) void glm53_fc1_p
   bytes gb, ub;
   const float *gsu, *gsv, *usu, *usv, *dsu, *signs;
   if (is_sh) { n = min(rows - r0_sh, cap); m = 0u; gb = sh_gate; gsu = sh_gate_su; gsv = sh_gate_sv; ub = sh_up; usu = sh_up_su; usv = sh_up_sv; dsu = sh_down_su; signs = 0; k = shared_k; book = shared_book; }
-  else { e = plan->slot_expert[rs]; n = plan->slot_count[rs]; m = e - first; gb = gate; gsu = gate_su + (u64)e * hidden; gsv = gate_sv + (u64)e * ffn; ub = up; usu = up_su + (u64)e * hidden; usv = up_sv + (u64)e * ffn; dsu = down_su + (u64)e * ffn; signs = signs_in; if (c == 0u && threadIdx.x == 0u) { trellis::note_hit(gb, m); trellis::note_hit(ub, m); } }
+  else { e = plan->slot_expert[rs]; n = plan->slot_count[rs]; m = e - first; u32 oe = GLM53_OUTER_SPLIT ? m : e, ie = GLM53_INNER_SPLIT ? m : e; gb = gate; gsu = gate_su + (u64)oe * hidden; gsv = gate_sv + (u64)ie * ffn; ub = up; usu = up_su + (u64)oe * hidden; usv = up_sv + (u64)ie * ffn; dsu = down_su + (u64)ie * ffn; signs = signs_in; if (c == 0u && threadIdx.x == 0u) { trellis::note_hit(gb, m); trellis::note_hit(ub, m); } }
   u32 flags = (u32)is_sh | ((u32)slot_has_reuse(plan, is_sh, n_sh, rs, e) << 1u);
   u32 idx = is_sh ? r0_sh : rs;
   const u32* xs = reinterpret_cast<const u32*>(x_turned) + (u64)slot * (hidden >> 7u) * (16u * MX8_TILE);
@@ -749,7 +759,7 @@ extern "C" __global__ __launch_bounds__(256, FC2_PF_MIN_BLOCKS) void glm53_fc2_p
   bytes dbytes;
   const float *sv_p, *sg_p;
   if (is_sh) { n = min(rows - r0_sh, cap); m = 0u; upto = shared_ffn >> 7u; dbytes = shared_down; sv_p = shared_down_sv; sg_p = 0; k = shared_k; book = shared_book; }
-  else { e = plan->slot_expert[rs]; n = plan->slot_count[rs]; m = e - first; upto = chunks; dbytes = down; sv_p = down_sv + (u64)e * hidden; sg_p = signs_out; if (ob == 0u && threadIdx.x == 0u) trellis::note_hit(dbytes, m); }
+  else { e = plan->slot_expert[rs]; n = plan->slot_count[rs]; m = e - first; u32 oe = GLM53_OUTER_SPLIT ? m : e; upto = chunks; dbytes = down; sv_p = down_sv + (u64)oe * hidden; sg_p = signs_out; if (ob == 0u && threadIdx.x == 0u) trellis::note_hit(dbytes, m); }
   u32 flags = (u32)is_sh | ((u32)slot_has_reuse(plan, is_sh, n_sh, rs, e) << 1u);
   u32 idx = is_sh ? r0_sh : rs;
   const u32* act_slot = reinterpret_cast<const u32*>(act_in) + (u64)slot * chunks * ACT_CHUNK;
@@ -761,7 +771,7 @@ extern "C" __global__ __launch_bounds__(256, FC2_PF_MIN_BLOCKS) void glm53_fc2_p
 extern "C" __global__ FINISH_BOUNDS void glm53_finish(
     const float* plan_in, const float* down_sv, const float* signs_out,
     const float* shared_down_sv, const float* z_in, float* y,
-    u32 rows, u32 hidden, u32 ffn, u32 picks, u32 shared_ffn, u32 z_chunks) {
+    u32 rows, u32 hidden, u32 ffn, u32 picks, u32 shared_ffn, u32 z_chunks, u32 first) {
   (void)ffn;
   const Plan* plan = reinterpret_cast<const Plan*>(plan_in);
   const u16* z = reinterpret_cast<const u16*>(z_in);
@@ -793,7 +803,8 @@ extern "C" __global__ FINISH_BOUNDS void glm53_finish(
         acc[0] = s[0] * sv.x; acc[1] = s[1] * sv.y; acc[2] = s[2] * sv.z; acc[3] = s[3] * sv.w;
       } else {
         float gw = plan->tok_w[row][warp];
-        float4 sv = *(const float4*)(down_sv + (u64)e * hidden + base);
+        u32 oe = GLM53_OUTER_SPLIT ? (e - first) : e;
+        float4 sv = *(const float4*)(down_sv + (u64)oe * hidden + base);
         float4 sg = *(const float4*)(signs_out + base);
         acc[0] = gw * (s[0] * sv.x * sg.x); acc[1] = gw * (s[1] * sv.y * sg.y);
         acc[2] = gw * (s[2] * sv.z * sg.z); acc[3] = gw * (s[3] * sv.w * sg.w);

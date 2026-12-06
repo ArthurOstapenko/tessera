@@ -108,3 +108,86 @@ fn store_keeps_rows() {
     assert!(run_kept(&g, &[], s, 0, &feeds(&[(1, 3, 1.)])).is_err());
     close(&step(s, &[(0, 3, 7.)]), &[4.]);
 }
+
+#[test]
+fn overlap_balance_parity() {
+    use tessera_graph::{MoeShard, Parts, PathSeg, shard_mode};
+    use tessera_trace::{Act, Dim, Model};
+    let (experts, k, hid, ffn) = (16usize, 4usize, 4usize, 4usize);
+    let m = Model::new(vec![
+        Dim::bounded(Rows, 80),
+        Dim::fixed(Hidden, hid as u64),
+        Dim::fixed(Ffn, ffn as u64),
+        Dim::fixed(Experts, experts as u64),
+        Dim::fixed(TopK, k as u64),
+    ]);
+    let [x] = m.entry(EntryKind::Forward, [port([Rows, Hidden], F32)]);
+    let w = |i, ty| m.weight(&[PathSeg::Index(i)], ty);
+    let [gate, up, dn, sc] = [
+        w(0, TensorType::new([Experts, Hidden], F32)),
+        w(1, TensorType::new([Experts, Ffn, Hidden], F32)),
+        w(2, TensorType::new([Experts, Hidden, Ffn], F32)),
+        w(3, TensorType::new([Experts, Hidden], F32)),
+    ];
+    let logits = x.matmul_rows(&gate);
+    let ids = logits.top_k(TopK);
+    let gates = logits.take(&ids);
+    let xk = x
+        .reshape(vec![Rows.into(), 1u64.into(), Hidden.into()])
+        .expand(1, TopK);
+    let h = xk
+        .matmul_rows(&up.gather(&ids))
+        .act(Act::Relu)
+        .matmul_rows(&dn.gather(&ids))
+        .rms(1e-6)
+        .mul(&sc.gather(&ids));
+    let g = m.finish([(Role::Logits, &x.add(&h.mix(1, &gates)))]);
+    let parts = Parts::even(4);
+    assert_eq!(parts.overlap_part(16, 2, 1), Some((3, 6)));
+    assert_eq!(parts.overlap_part(16, 3, 0), None);
+    let sharded = shard_mode(&g, &parts, &|_, _, _, _| true, MoeShard::EpBal(2))
+        .unwrap()
+        .graph;
+    let ov = tessera_graph::Placement::Overlap { extra: 2 };
+    assert!(sharded.weights[1..].iter().all(|w| w.ty.placement == ov));
+    let fill = |shape: Vec<usize>, bias: f32| {
+        let n: usize = shape.iter().product();
+        Tensor::f32(
+            shape,
+            (0..n)
+                .map(|i| bias + ((i * 7) % 13) as f32 * 0.05)
+                .collect(),
+        )
+    };
+    let weights = [
+        fill(vec![experts, hid], -0.2),
+        fill(vec![experts, ffn, hid], 0.1),
+        fill(vec![experts, hid, ffn], -0.1),
+        fill(vec![experts, hid], 0.5),
+    ];
+    for rows in [4usize, 80] {
+        let x = fill(vec![rows, hid], 0.03);
+        let want = run(&g, &weights, 0, std::slice::from_ref(&x)).unwrap();
+        let got = run_ranks(&sharded, &weights, 0, &[x], 4).unwrap();
+        close(&got[0], want[0].floats().unwrap());
+    }
+    // Skewed picks on `[3..6)` rebalance onto rank 1.
+    let skewed = Tensor::u32(vec![2, 4], vec![0, 1, 2, 3, 4, 5, 0, 1]);
+    let parts = Parts::even(4);
+    let loads: Vec<usize> = (0..4)
+        .map(|r| {
+            let mut s: Vec<usize> = crate::balance::balance(&skewed, 16, 2, &parts, r)
+                .unwrap()
+                .indices()
+                .unwrap()
+                .into_iter()
+                .filter(|&e| e < 16)
+                .collect();
+            s.sort_unstable();
+            s.dedup();
+            s.len()
+        })
+        .collect();
+    assert_eq!(loads.iter().sum::<usize>(), 6);
+    assert!(*loads.iter().max().unwrap() <= 3);
+}

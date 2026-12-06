@@ -14,8 +14,8 @@ const KERNEL: &str = include_str!("decode.cu");
 const WARPS: usize = 4;
 const THREADS: usize = WARPS * 32;
 const REL_DIM: usize = 16;
-const GRP_THREADS: usize = 64;
-const GRP_BQ: usize = 32;
+const GRP_THREADS: usize = 128;
+const GRP_BQ: usize = 64;
 const GRP_BR: usize = 8;
 const LONG_VERIFY_SEEN: usize = 512;
 const TC_BK: usize = 32;
@@ -30,12 +30,12 @@ fn tc_row_step(gqa: usize) -> usize {
 }
 
 /// Key rows per ROCm WMMA tile at head `width`.
-pub(crate) fn rocm_bk(width: usize) -> usize {
-    if width >= 256 { 16 } else { 32 }
+pub(crate) fn rocm_bk(width: usize, rdna4: bool) -> usize {
+    if !rdna4 && width >= 256 { 16 } else { 32 }
 }
 
 /// Plan-scoped knob lookup target for ragged attention rules.
-pub(crate) fn decode_target<'a>(tree: &'a Tree<'_>, rows: usize) -> Target<'a> {
+pub fn decode_target<'a>(tree: &'a Tree<'_>, rows: usize) -> Target<'a> {
     Target {
         rows: tree.size(DimName::Rows).unwrap_or(rows as u64),
         chip: &tree.chip,
@@ -78,20 +78,23 @@ fn slot_decode(tree: &Tree, m: &RaggedMeta) -> bool {
     decodes && entry && dense && narrow && short && few
 }
 
-/// WMMA verify entry for f32 or bf16 KV.
+/// WMMA verify entry for f32, bf16, or fp8 KV.
 fn grp_entry(m: &RaggedMeta) -> Option<&'static str> {
     match (m.width, m.kv_form.name()) {
         (64, "f32") => Some("rocm_dec_grp_64_f32"),
         (64, "bf16") => Some("rocm_dec_grp_64_bf16"),
+        (64, "fp8") => Some("rocm_dec_grp_64_fp8"),
         (128, "f32") => Some("rocm_dec_grp_128_f32"),
         (128, "bf16") => Some("rocm_dec_grp_128_bf16"),
+        (128, "fp8") => Some("rocm_dec_grp_128_fp8"),
         (256, "f32") => Some("rocm_dec_grp_256_f32"),
         (256, "bf16") => Some("rocm_dec_grp_256_bf16"),
+        (256, "fp8") => Some("rocm_dec_grp_256_fp8"),
         _ => None,
     }
 }
 
-tessera_lower::knob_table! {
+tessera_knobs::knob_table! {
     kernel "cuda_decode_sunk" as CudaTune;
     splits, knob 1..=32, dynamic;
     slot_rows = 1, knob 0..=64;
@@ -101,9 +104,9 @@ tessera_lower::knob_table! {
     split_keys = 1024, knob 64..=8192;
 }
 
-tessera_lower::knob_table! {
+tessera_knobs::knob_table! {
     kernel "rocm_decode_sunk" as RocmTune;
-    splits, knob 1..=32, dynamic;
+    splits, knob 1..=64, dynamic;
     max_rows = 16, knob 1..=65;
     grp_max_rows = 33, knob 1..=65;
 }
@@ -158,23 +161,36 @@ pub(crate) fn kept_mode(
     }
 }
 
-fn pick_splits(rows: usize, kv_heads: usize, seen: usize, cuda: bool) -> usize {
+fn pick_splits(
+    rows: usize,
+    kv_heads: usize,
+    seen: usize,
+    cuda: bool,
+    rdna4: bool,
+    path: Path,
+) -> usize {
     if seen < 256 {
         return 1;
     }
-    let goal = match (cuda, seen >= 2048) {
-        (true, true) => 192usize,
-        (true, false) => 128usize,
-        (false, true) => 128usize,
-        (false, false) => 80usize,
+    let (goal, max_cap) = if cuda {
+        (if seen >= 2048 { 192usize } else { 128usize }, 32usize)
+    } else if rdna4 && path == Path::Single && seen >= 8192 {
+        // Higher split target for single-row long decode on RDNA4.
+        (256usize, 64usize)
+    } else if path == Path::Single && seen >= 2048 {
+        (128usize, 32usize)
+    } else if seen >= 2048 {
+        (128usize, 16usize)
+    } else {
+        (80usize, 16usize)
     };
-    let cap = (seen / 64).clamp(1, if cuda { 32 } else { 16 });
+    let cap = (seen / 64).clamp(1, max_cap);
     goal.div_ceil((rows * kv_heads).max(1)).clamp(1, cap)
 }
 
 /// Shared ragged attention metadata for ROCm decode and prefill.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct RaggedMeta {
+pub struct RaggedMeta {
     pub rows: Extent,
     pub keys: Extent,
     /// Slots the rows span, at most `rows`.
@@ -193,6 +209,8 @@ pub(crate) struct RaggedMeta {
     pub x_bf16: bool,
     pub y_bf16: bool,
     pub picks: usize,
+    pub is_index: bool,
+    pub rdna4: bool,
 }
 
 impl RaggedMeta {
@@ -201,7 +219,7 @@ impl RaggedMeta {
         self.rows.most().div_ceil(self.segments)
     }
 
-    pub(crate) fn seen(&self) -> usize {
+    pub fn seen(&self) -> usize {
         let span = self
             .window
             .0
@@ -216,7 +234,7 @@ impl RaggedMeta {
         capped.max(1)
     }
 
-    pub(crate) fn accepts(&self, input: usize, form: &dyn Stored) -> bool {
+    pub fn accepts(&self, input: usize, form: &dyn Stored) -> bool {
         match input {
             0 => {
                 form.name()
@@ -248,9 +266,7 @@ impl RaggedMeta {
     /// Buffer arguments `0..10` including optional page table and output.
     pub(crate) fn buffer_args(&self, step: &Step) -> Vec<Arg> {
         let page_table = step
-            .kept(self.kept)
-            .into_iter()
-            .next()
+            .kept_for(self.kept, self.is_index)
             .unwrap_or_else(|| step.read(3));
         vec![
             step.read(0),
@@ -303,7 +319,7 @@ pub(crate) fn parse_ragged_io(
     parse_ragged_with(tree, at, allow_bf16, false)
 }
 
-fn parse_ragged_with(
+pub fn parse_ragged_with(
     tree: &Tree,
     at: T,
     allow_bf16: bool,
@@ -344,7 +360,7 @@ fn parse_ragged_with(
     if k_form.name() != v_form.name() {
         return Some(Err("mismatched k/v forms".into()));
     }
-    let (kept, context): (&'static dyn Layout, usize) =
+    let (kept, context, is_index): (&'static dyn Layout, usize, bool) =
         match (&tree.node(k).term, &tree.node(v).term) {
             (Term::Op(Op::Append(ki)), Term::Op(Op::Append(vi))) => {
                 let Some((_, layout, ctx)) = tree.kept_layout(*ki) else {
@@ -356,12 +372,17 @@ fn parse_ragged_with(
                 if vlayout != layout || vctx != ctx {
                     return Some(Err("mismatched k/v kept layout".into()));
                 }
-                (layout, ctx)
+                let k_sparse = tree.is_sparse_kept(*ki);
+                let v_sparse = tree.is_sparse_kept(*vi);
+                if k_sparse != v_sparse {
+                    return Some(Err("mixed sparse/index k/v page pool".into()));
+                }
+                (layout, ctx, !k_sparse)
             }
             (Term::Op(Op::Append(_)), _) | (_, Term::Op(Op::Append(_))) => {
                 return Some(Err("mixed kept and plain k/v".into()));
             }
-            _ => (&Dense, most),
+            _ => (&Dense, most, false),
         };
     if kept_mode(kept, context).is_none() {
         return Some(Err(format!("unsupported kept layout {}", kept.name())));
@@ -420,6 +441,8 @@ fn parse_ragged_with(
         x_bf16,
         y_bf16,
         picks,
+        is_index,
+        rdna4: tree.chip.starts_with("gfx12"),
     };
     Some(Ok((meta, [q, k, v, slots, positions, sinks, rel_a, rel_b])))
 }
@@ -466,8 +489,8 @@ impl DecodeSpec {
             Path::Single => 4 * (WARPS * w + 2 * WARPS),
             Path::Verify => 4 * (2 * WARPS * w + 2 * WARPS),
             Path::Grouped => {
-                let bk = rocm_bk(w);
-                let stage = (2 * bk * (w + 8)).max(2 * w * bk).max(2 * 16 * bk * 4);
+                let bk = rocm_bk(w, self.m.rdna4);
+                let stage = (2 * bk * (w + 8)).max(2 * w * bk).max(4 * 16 * bk * 4);
                 2 * GRP_BQ * (w + 8) + stage
             }
             Path::VerifyTc => TC_VERIFY_SMEM,
@@ -532,6 +555,7 @@ impl DecodeSpec {
         self.0.splits,
         self.0.m.kv_form.name(),
         self.0.cuda,
+        self.0.m.rdna4,
         self.0.path,
     )),
 )]
@@ -581,7 +605,7 @@ fn sunk_load(k: &DecodeSunk, _: usize) -> Option<Load> {
     let seen = m.seen();
     let groups = rblocks * m.kv_heads * s.splits;
     let span = match s.path {
-        Path::Grouped => rocm_bk(m.width),
+        Path::Grouped => rocm_bk(m.width, m.rdna4),
         Path::VerifyTc => TC_BK,
         Path::Single | Path::Verify => WARPS,
     };
@@ -628,12 +652,7 @@ fn merge_load(k: &DecodeMerge, _: usize) -> Option<Load> {
 }
 
 /// Launch args of the sunk decode and prefill kernels.
-pub(crate) fn sunk_args(
-    m: &RaggedMeta,
-    step: &Step,
-    splits: Option<usize>,
-    sink_mode: usize,
-) -> Vec<Arg> {
+pub fn sunk_args(m: &RaggedMeta, step: &Step, splits: Option<usize>, sink_mode: usize) -> Vec<Arg> {
     let (kmode, kparam, pshift, pmask) = kept_mode(m.kept, m.context).expect("checked kept");
     let mut args = m.buffer_args(step);
     args.extend([
@@ -720,10 +739,10 @@ fn build_decode_drafts(
             true => m.seen().div_ceil(tune.split_keys()).min(32),
             false => 1,
         };
-        tune.splits(|| pick_splits(rblocks, m.kv_heads, m.seen(), true).max(least))
+        tune.splits(|| pick_splits(rblocks, m.kv_heads, m.seen(), true, false, path).max(least))
     } else {
         RocmTune::at(&tree.knobs, target)
-            .splits(|| pick_splits(rblocks, m.kv_heads, m.seen(), false))
+            .splits(|| pick_splits(rblocks, m.kv_heads, m.seen(), false, m.rdna4, path))
     };
     let splits = spec.splits;
     let lists = rows_n * m.heads;

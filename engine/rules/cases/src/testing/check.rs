@@ -1,14 +1,13 @@
 //! The pick check and the parity check of one case.
 
-use crate::testing::case::{Case, Tol, Want, form};
-use tessera_graph::Graph;
-use tessera_graph::{DType, PathSeg};
-use tessera_interp::{Tensor, run};
+use crate::testing::case::{CallSizes, Case, Tol, Want, form};
+use tessera_graph::{DType, DimName, Graph, Op, PathSeg};
+use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::Load;
 use tessera_lower::{Device, Plan, Settings, Source, Weight, lower};
 use tessera_run::{Run, open};
 use tessera_run_device::testing::lockstep;
-use tessera_testkit::{Noise, fill, max_abs_diff, weights_with, x_pair_of};
+use tessera_testkit::{Noise, Placed, fill_port, max_abs_diff, weights_with, x_pair_of};
 
 /// Lowers on the case's mock. Returns the rules that won.
 pub fn pick(case: &Case, g: &Graph) -> Result<Vec<&'static str>, String> {
@@ -58,6 +57,12 @@ pub struct Parity {
     pub ran: usize,
     /// Other chips whose plan lacks the wanted step.
     pub foreign: Vec<String>,
+    /// Live device architecture that ran parity.
+    pub live_arch: String,
+    /// Worst output diff across runs and calls.
+    pub diff: Option<f32>,
+    /// Tolerance bound paired with the worst diff.
+    pub bound: Option<f32>,
 }
 
 /// Parity on each matching run.
@@ -76,8 +81,11 @@ pub fn parity(case: &Case, g: &Graph, runs: &[Settings]) -> Result<Parity, Strin
             continue;
         }
         let dev = case.tune(Device::guess(settings))?;
-        let plan = lower(g, 0, &case.dims()?, &dev).map_err(|e| format!("lower: {e}"))?;
-        if let Err(e) = holds(&case.want, &plan) {
+        let mut plans = Vec::new();
+        for call in case.call_sizes()? {
+            plans.push(lower(g, 0, &call.sizes, &dev).map_err(|e| format!("lower: {e}"))?);
+        }
+        if let Some(e) = plans.iter().find_map(|p| holds(&case.want, p).err()) {
             let arch = &dev.platform.arch;
             if case.own_chip(arch) {
                 return Err(format!("live {e}"));
@@ -89,31 +97,51 @@ pub fn parity(case: &Case, g: &Graph, runs: &[Settings]) -> Result<Parity, Strin
             feeds = Some(feed(case, g)?);
         }
         let feeds = feeds.as_ref().expect("feeds set above");
-        let mut runners = vec![open(plan.clone(), settings).map_err(|e| format!("open: {e}"))?];
+        let first = plans[0].clone();
+        let mut runners = vec![open(first.clone(), settings).map_err(|e| format!("open: {e}"))?];
         // The host also runs each tree in lockstep.
         if settings.gpu().is_none() {
-            runners.push(lockstep(plan, settings).map_err(|e| format!("lockstep: {e}"))?);
+            runners.push(lockstep(first, settings).map_err(|e| format!("lockstep: {e}"))?);
         }
         for runner in &mut runners {
-            compare(runner.as_mut(), feeds, tol)?;
+            load(runner.as_mut(), feeds)?;
+            for (i, (call, plan)) in feeds.calls.iter().zip(&plans).enumerate() {
+                if i > 0 {
+                    runner.replan(plan).map_err(|e| format!("replan: {e}"))?;
+                }
+                reverse_pages(runner.as_mut())?;
+                let (d, b) =
+                    compare(runner.as_mut(), call, tol).map_err(|e| format!("call {i}: {e}"))?;
+                if done.diff.is_none_or(|prev| d >= prev) {
+                    done.diff = Some(d);
+                    done.bound = Some(b);
+                }
+            }
         }
+        done.live_arch.clone_from(&dev.platform.arch);
         done.ran += 1;
     }
     Ok(done)
 }
 
-/// Loads the weights, runs once and checks each output.
-fn compare(exe: &mut dyn Run, feeds: &Feeds, tol: Tol) -> Result<(), String> {
+/// Loads each packed weight.
+fn load(exe: &mut dyn Run, feeds: &Feeds) -> Result<(), String> {
     for (i, (form, raw)) in feeds.packed.iter().enumerate() {
         let w = Weight::Packed(*form, raw.clone());
         exe.load_weight(i as u32, &w)
             .map_err(|e| format!("load: {e}"))?;
     }
+    Ok(())
+}
+
+/// Runs one call and checks each output.
+fn compare(exe: &mut dyn Run, feeds: &CallFeeds, tol: Tol) -> Result<(f32, f32), String> {
     let views: Vec<_> = feeds.inputs.iter().map(Tensor::view).collect();
     let got = exe.run(&views).map_err(|e| format!("run: {e}"))?;
     if got.len() != feeds.want.len() {
         return Err(format!("{} outputs, want {}", got.len(), feeds.want.len()));
     }
+    let mut worst = (0.0f32, tol.abs);
     for (i, (g_out, w_out)) in got.iter().zip(&feeds.want).enumerate() {
         let (diff, bound) = match (g_out.indices(), w_out.indices()) {
             (Ok(a), Ok(b)) if a == b => (0.0, tol.abs),
@@ -126,6 +154,28 @@ fn compare(exe: &mut dyn Run, feeds: &Feeds, tol: Tol) -> Result<(), String> {
         if diff.is_nan() || diff >= bound {
             return Err(format!("output {i} off by {diff:e}, bound {bound:e}"));
         }
+        if diff >= worst.0 {
+            worst = (diff, bound);
+        }
+    }
+    Ok(worst)
+}
+
+/// Writes each page table in reverse, against identity pages.
+fn reverse_pages(exe: &mut dyn Run) -> Result<(), String> {
+    let plan = exe.plan();
+    let tables: Vec<_> = [plan.table, plan.index_table]
+        .into_iter()
+        .flatten()
+        .collect();
+    for slot in tables {
+        let pages: Vec<u8> = (0..slot.len as u32)
+            .rev()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        exe.held_mut()
+            .upload(slot, &pages)
+            .map_err(|e| format!("page table: {e}"))?;
     }
     Ok(())
 }
@@ -158,9 +208,14 @@ fn listing(plan: &Plan) -> String {
     format!("plan has [{}]", parts.join(", "))
 }
 
-/// Packed weights, inputs and the interpreter's outputs.
+/// Packed weights and each call's feeds.
 struct Feeds {
     packed: Vec<(&'static dyn Load, Vec<u8>)>,
+    calls: Vec<CallFeeds>,
+}
+
+/// One call's inputs and the interpreter's outputs.
+struct CallFeeds {
     inputs: Vec<Tensor>,
     want: Vec<Tensor>,
 }
@@ -194,12 +249,33 @@ fn feed(case: &Case, g: &Graph) -> Result<Feeds, String> {
         ws.push(Tensor::f32(t.shape.to_vec(), form.unpack_all(&raw)));
         packed.push((form, raw));
     }
-    let sizes = case.dims()?;
+    let wide_g = widened(g);
+    let mut store = Store::default();
+    let mut calls = Vec::new();
+    for CallSizes { sizes, placed } in case.call_sizes()? {
+        let (mut inputs, mut wide) = call_inputs(case, g, &sizes, placed.as_ref(), &mut noise)?;
+        keep_form(case, g, &mut wide)?;
+        keep_form(case, g, &mut inputs)?;
+        let want = run_kept(&wide_g, &ws, &mut store, 0, &wide);
+        let want = want.map_err(|e| format!("interp: {e}"))?;
+        calls.push(CallFeeds { inputs, want });
+    }
+    Ok(Feeds { packed, calls })
+}
+
+/// One call's device inputs and the floats the interpreter reads.
+fn call_inputs(
+    case: &Case,
+    g: &Graph,
+    sizes: &[(DimName, u64)],
+    placed: Option<&Placed>,
+    noise: &mut Noise,
+) -> Result<(Vec<Tensor>, Vec<Tensor>), String> {
     // Float inputs take the pinned activation form.
     let act = case.pins.activations.as_deref().map(form).transpose()?;
     let (mut inputs, mut wide) = (Vec::new(), Vec::new());
     for (i, port) in g.entries[0].inputs.iter().enumerate() {
-        let t = fill(g, &port.ty, &sizes, &mut noise).ok_or("an unsized input")?;
+        let t = fill_port(g, port, sizes, placed, noise).ok_or("an unsized input")?;
         let (offset, gain) = case.spread_of(&format!("input:{i}"), case.gain.inputs);
         let t = match t.floats() {
             Ok(vals) => {
@@ -222,12 +298,25 @@ fn feed(case: &Case, g: &Graph) -> Result<Feeds, String> {
             inputs.push(t);
         }
     }
-    let want = run(&widened(g), &ws, 0, &wide).map_err(|e| format!("interp: {e}"))?;
-    Ok(Feeds {
-        packed,
-        inputs,
-        want,
-    })
+    Ok((inputs, wide))
+}
+
+/// Rounds inputs that kept appends store to the kept form.
+fn keep_form(case: &Case, g: &Graph, inputs: &mut [Tensor]) -> Result<(), String> {
+    let kept = form(&case.pins.kept)?;
+    for node in &g.nodes {
+        if !matches!(node.op, Op::Append(_)) {
+            continue;
+        }
+        let Op::Input { entry: 0, port } = g.nodes[node.args[0].0 as usize].op else {
+            continue;
+        };
+        let t = &inputs[port as usize];
+        if let Ok(vals) = t.floats() {
+            inputs[port as usize] = Tensor::f32(t.shape.to_vec(), kept.roundtrip(vals));
+        }
+    }
+    Ok(())
 }
 
 /// `g` with each bf16 port, weight and node as f32.

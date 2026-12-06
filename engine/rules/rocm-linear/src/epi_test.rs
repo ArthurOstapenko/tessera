@@ -3,9 +3,9 @@
 use crate::rocm_test::{GpuEnv, check_epi_gpu, check_epi_scaled, rdna3_platform, rocm_gpu_setup};
 use tessera_gpukit::Platform;
 use tessera_graph::DimName::Rows;
-use tessera_graph::{Act, Dim, Graph, Stage};
+use tessera_graph::{Act, DType, Dim, Graph, Op, Stage};
 use tessera_lower::form::{BF16_FORM, named};
-use tessera_lower::{Device, Pins, Settings, Shape, Source, lower};
+use tessera_lower::{Device, Pins, Settings, Shape, Source, explain, lower};
 use tessera_testkit::Noise;
 use tessera_testkit::graphs::{linear, with_stage};
 
@@ -67,10 +67,12 @@ fn rocm_epi_selection() {
         (2304, 3072, 64, Act::Sigmoid, true, "rocm_mm_bf16"),
         (1024, 128, 1, Act::Sigmoid, true, "rocm_gemv_bf16"),
         (1024, 64, 1, Act::Sigmoid, true, "rocm_gemv_bf16"),
-        // Router: sigmoid(x w^T) at m=1, m=4 split-K, and prefill.
+        // Router: sigmoid(x w^T) at m=1, m=4, and prefill.
         (2304, 128, 1, Act::Sigmoid, false, "rocm_gemv_bf16"),
-        (2304, 128, 4, Act::Sigmoid, false, "rocm_mm_bf16_mv_sk"),
+        (2304, 128, 4, Act::Sigmoid, false, "rocm_mm_bf16_mv"),
         (2304, 128, 64, Act::Sigmoid, false, "rocm_mm_bf16"),
+        // SwiGLU gated projection: silu(x w^T) * other.
+        (2048, 512, 1, Act::Silu, true, "rocm_gemv_bf16"),
         // Cross-pass gates: tanh and tanh(x w^T) * other.
         (64, 2304, 1, Act::Tanh, true, "rocm_gemv_bf16"),
         (64, 2304, 4, Act::Tanh, true, "rocm_mm_bf16_mv"),
@@ -88,23 +90,24 @@ fn rocm_bf16_decode_grid() {
     let dev = rdna3_dev();
     let rows = [Dim::bounded(Rows, 2048)];
     for (k, n, m, want_entry, want_across) in [
-        (2304u64, 1024u64, 1u64, "rocm_gemv_bf16_r4", 512usize),
-        (3072, 2304, 1, "rocm_gemv_bf16_r4", 1152),
-        (2304, 3072, 1, "rocm_gemv_bf16_r4", 1536),
-        (2304, 201024, 1, "rocm_gemv_bf16", 12564),
+        (2304u64, 1024u64, 1u64, "rocm_gemv_bf16_r4", 80usize),
+        (3072, 2304, 1, "rocm_gemv_bf16_r4", 80),
+        (2304, 3072, 1, "rocm_gemv_bf16_r4", 80),
+        (2304, 201024, 1, "rocm_gemv_bf16_r4", 80),
         (2304, 128, 1, "rocm_gemv_bf16_narrow", 128),
-        (3072, 2304, 4, "rocm_mm_bf16_mv4", 576),
-        (2304, 3072, 4, "rocm_mm_bf16_mv4", 768),
-        (2304, 1024, 4, "rocm_mm_bf16_mv4", 256),
-        (2304, 201024, 4, "rocm_mm_bf16_mv4", 12564),
+        (3072, 2304, 4, "rocm_mm_bf16_mv4_w8r4", 160),
+        (2304, 3072, 4, "rocm_mm_bf16_mv4_w8r4", 160),
+        (2304, 1024, 4, "rocm_mm_bf16_mv4_w8r4", 160),
+        (2304, 201024, 4, "rocm_mm_bf16_mv4_w8r4", 160),
         (3072, 2304, 8, "rocm_mm_bf16_r16", 36),
         (2304, 201024, 8, "rocm_mm_bf16_r16", 3141),
         (3072, 2304, 32, "rocm_mm_bf16_r32", 36),
         (2304, 201024, 32, "rocm_mm_bf16_r32", 3141),
         (2304, 3072, 64, "rocm_mm_bf16_r64", 48),
-        (2304, 3072, 256, "rocm_mm_bf16_r64x128", 24),
-        (3072, 2304, 916, "rocm_mm_bf16_r64x128", 18),
+        (2304, 3072, 256, "rocm_mm_bf16_r64x128_db", 24),
+        (3072, 2304, 916, "rocm_mm_bf16_r64x128_db", 18),
         (2304, 3072, 2048, "rocm_mm_bf16_r128", 24),
+        (2048, 8192, 2048, "rocm_mm_bf16_r128x256", 32),
     ] {
         let plan = lower(&linear(&rows, k, n), 0, &[(Rows, m)], &dev).unwrap();
         let kernel = &plan.steps[0].kernel;
@@ -140,9 +143,10 @@ fn rocm_epi_gpu_parity() {
         (264, 1025, 1, Act::Sigmoid, true, "rocm_gemv_bf16"),
         (512, 2305, 1, Act::Sigmoid, true, "rocm_gemv_bf16"),
         (2304, 3072, 4, Act::Sigmoid, true, "rocm_mm_bf16_mv"),
-        (2304, 128, 4, Act::Sigmoid, true, "rocm_mm_bf16_mv_sk"),
+        (2304, 128, 4, Act::Sigmoid, true, "rocm_mm_bf16_mv"),
         (256, 512, 64, Act::Sigmoid, true, "rocm_mm_bf16"),
-        (2304, 128, 4, Act::Sigmoid, false, "rocm_mm_bf16_mv_sk"),
+        (2304, 128, 4, Act::Sigmoid, false, "rocm_mm_bf16_mv"),
+        (2048, 512, 1, Act::Silu, true, "rocm_gemv_bf16"),
         (2304, 128, 64, Act::Sigmoid, false, "rocm_mm_bf16"),
         (64, 2304, 1, Act::Tanh, true, "rocm_gemv_bf16"),
         (64, 2304, 4, Act::Tanh, true, "rocm_mm_bf16_mv"),
@@ -159,6 +163,23 @@ fn rocm_epi_gpu_parity() {
         }
         check_epi_gpu(&g, bf16_pins(), m, &shapes, 0.99999, &mut env);
     }
+    if platform.arch.starts_with("gfx12") {
+        let mxfp8 = Pins::all(named("mxfp8").unwrap());
+        let dev_mx = Device::default().on(platform.clone()).pinned(mxfp8.clone());
+        for (k, n, mul) in [
+            (2048u64, 128u64, true),
+            (1056, 300, true),
+            (1024, 512, false),
+            (1024, 4096, true),
+        ] {
+            let g = check_select(&dev_mx, (k, n, 1, Act::Sigmoid, mul, "rocm_gemv_mxfp8"));
+            let mut shapes = vec![vec![1, k as usize]];
+            if mul {
+                shapes.push(vec![1, n as usize]);
+            }
+            check_epi_gpu(&g, mxfp8.clone(), 1, &shapes, 0.999, &mut env);
+        }
+    }
 }
 
 #[test]
@@ -173,7 +194,7 @@ fn rocm_bf16_wmma_selection() {
         (2304, 3072, 256, "rocm_mm_bf16"),
         (2304, 201024, 128, "rocm_mm_bf16"),
         (2560, 6144, 1, "rocm_gemv_bf16"),
-        (6144, 2560, 4, "rocm_mm_bf16_sk"),
+        (6144, 2560, 4, "rocm_mm_bf16_mv"),
         (6144, 2560, 8, "rocm_mm_bf16_sk"),
     ] {
         let got = first_kernel(&linear(&rows, k, n), m, &dev);
@@ -226,6 +247,8 @@ fn rocm_bf16_wmma_parity() {
         (256, 512, 192, 1.0, true),
         (144, 1024, 300, 1.0, false),
         (144, 3072, 1536, 1.0, true),
+        (2048, 4, 64, 1.0, false),
+        (2048, 4, 64, 1.0, true),
     ] {
         let g = if gated {
             epi_graph(k, n, Act::Sigmoid, true)
@@ -240,6 +263,32 @@ fn rocm_bf16_wmma_parity() {
         }
         check_epi_scaled(&g, bf16_pins(), m, &shapes, scale, 0.99995, &mut env);
     }
+    let wide = linear(&rows, 512, 512);
+    let mut knobs = tessera_lower::Knobs::default();
+    knobs.set("rocm_mm:wide_n_min", 512).unwrap();
+    knobs.set("rocm_mm:nt_min_elems", 1024).unwrap();
+    let mut wide_dev = Device::default().on(platform.clone()).pinned(bf16_pins());
+    wide_dev.knobs = knobs;
+    let plan = lower(&wide, 0, &[(Rows, 1024)], &wide_dev).unwrap();
+    let Source::Fixed { entry, .. } = plan.steps[0].kernel.source() else {
+        panic!("wide_n_min: not fixed");
+    };
+    assert_eq!(entry, "rocm_mm_bf16_r128x256");
+    let x = tessera_interp::Tensor::f32(
+        vec![1024, 512],
+        (0..1024 * 512).map(|_| env.draws.draw()).collect(),
+    );
+    let w = tessera_interp::Tensor::f32(
+        vec![512, 512],
+        (0..512 * 512).map(|_| env.draws.draw() * 0.5).collect(),
+    );
+    let want =
+        tessera_interp::run(&wide, std::slice::from_ref(&w), 0, std::slice::from_ref(&x)).unwrap();
+    let mut run = tessera_run::open(plan, env.settings).unwrap();
+    run.load(0, w.view()).unwrap();
+    let got = run.run(&[x.view()]).unwrap().remove(0);
+    let cos = tessera_testkit::cosine_f32(got.floats().unwrap(), want[0].floats().unwrap());
+    assert!(cos > 0.99995, "rocm_mm_bf16_r128x256 nt cos={cos}");
 }
 
 pub(crate) fn rdna4_platform() -> Platform {
@@ -280,5 +329,110 @@ fn rocm_rdna4_selection() {
                 "{fname} {k}x{n} m={m} picked {names:?}"
             );
         }
+    }
+    for (fname, k, n, want) in [
+        ("int4_g32", 4096u64, 128u64, "rocm_g12_int4_narrow"),
+        ("int4_g32", 5120, 2048, "rocm_g12_int4_r2"),
+        ("int4_g32", 5120, 12288, "rocm_g12_int4_r4"),
+        ("int4_g32", 17408, 5120, "rocm_g12_int4"),
+        ("q4_0", 4096, 2048, "rocm_g12_q40_r2"),
+        ("mxfp8", 4096, 128, "rocm_g12_mxfp8_narrow"),
+        ("mxfp8", 5120, 2048, "rocm_g12_mxfp8_r2"),
+        ("mxfp8", 4096, 4096, "rocm_g12_mxfp8_r4"),
+        ("mxfp8", 17408, 5120, "rocm_g12_mxfp8"),
+    ] {
+        let dev = Device::default()
+            .on(rdna4.clone())
+            .pinned(Pins::all(named(fname).unwrap()));
+        let plan = lower(&linear(&rows, k, n), 0, &[(Rows, 1)], &dev).unwrap();
+        let kernel = &plan.steps[0].kernel;
+        let Source::Fixed { entry, .. } = kernel.source() else {
+            panic!("{fname} {k}x{n}: not fixed");
+        };
+        assert_eq!(entry, want, "{fname} {k}x{n}");
+        let load = kernel.load(0).expect("gemv load");
+        assert_eq!(load.trip.special, 0.0, "{fname} {k}x{n} special ops");
+        assert_eq!(load.trip.loads, 1.0, "{fname} {k}x{n} load ops");
+        assert!(load.trip.shared > 0.0, "{fname} {k}x{n} shared ops");
+        if fname == "mxfp8" {
+            assert!(load.trip.e4m3 > 0.0, "{fname} {k}x{n} e4m3 ops");
+        }
+    }
+    let mxfp8 = named("mxfp8").unwrap();
+    let dev_mx = Device::default()
+        .on(rdna4.clone())
+        .pinned(Pins::default().pin("w", mxfp8));
+    check_select(
+        &dev_mx,
+        (2048, 128, 1, Act::Sigmoid, true, "rocm_gemv_mxfp8"),
+    );
+    check_select(
+        &dev_mx,
+        (4096, 4096, 1, Act::Sigmoid, true, "rocm_gemv_mxfp8"),
+    );
+    let mut g_bf = linear(&rows, 512, 256);
+    g_bf.entries[0].inputs[0].ty.dtype = DType::Bf16;
+    for node in &mut g_bf.nodes {
+        if !matches!(node.op, Op::Weight(_)) {
+            node.ty.dtype = DType::Bf16;
+        }
+    }
+    let why = explain(&g_bf, 0, &[(Rows, 1)], &dev_mx).unwrap().format(10);
+    assert!(
+        why.contains("rocm_gemv_g12") && why.contains("requires f32 io and leaf weight"),
+        "missing rocm_gemv_g12 why: {why}"
+    );
+    let dev_i4 = Device::default()
+        .on(rdna4.clone())
+        .pinned(Pins::all(named("int4_g32").unwrap()));
+    let p_iu8 = lower(&linear(&rows, 512, 2048), 0, &[(Rows, 256)], &dev_i4).unwrap();
+    assert_eq!(p_iu8.steps[0].kernel.name(), "rocm_quant_q8");
+    let Source::Fixed { entry, .. } = p_iu8.steps[1].kernel.source() else {
+        panic!("not fixed");
+    };
+    assert!(entry.starts_with("rocm_mm_int4_iu8_"), "got {entry}");
+    let dev_r3 = Device::default()
+        .on(rdna3_platform())
+        .pinned(Pins::all(named("int4_g32").unwrap()));
+    let p_r3 = lower(&linear(&rows, 512, 2048), 0, &[(Rows, 256)], &dev_r3).unwrap();
+    assert_ne!(p_r3.steps[0].kernel.name(), "rocm_quant_q8");
+
+    let g_i4_160 = linear(&rows, 160, 2048);
+    let l_i4_r4 = lower(&g_i4_160, 0, &[(Rows, 64)], &dev_i4).unwrap().steps[0]
+        .kernel
+        .load(0)
+        .unwrap();
+    let l_i4_r3 = lower(&g_i4_160, 0, &[(Rows, 64)], &dev_r3).unwrap().steps[0]
+        .kernel
+        .load(0)
+        .unwrap();
+    assert_eq!((l_i4_r4.trips, l_i4_r4.group_bytes), (3.0, 16_384.0));
+    assert_eq!((l_i4_r3.trips, l_i4_r3.group_bytes), (5.0, 16_384.0));
+
+    let mxfp8_pins = Pins::all(mxfp8);
+    let dev_mx_r4 = Device::default().on(rdna4).pinned(mxfp8_pins.clone());
+    let dev_mx_r3 = Device::default().on(rdna3_platform()).pinned(mxfp8_pins);
+    for (m, n, want_r4, want_r3) in [
+        (16u64, 4096u64, (11_520usize, 4.0), (10_240usize, 8.0)),
+        (16, 8192, (11_520, 16.0), (10_240, 32.0)),
+        (64, 512, (18_432, 2.0), (12_288, 4.0)),
+        (64, 2048, (18_432, 16.0), (12_288, 32.0)),
+        (256, 4096, (27_648, 16.0), (18_432, 32.0)),
+    ] {
+        let g = linear(&rows, 1024, n);
+        let k4 = &lower(&g, 0, &[(Rows, m)], &dev_mx_r4).unwrap().steps[0].kernel;
+        let k3 = &lower(&g, 0, &[(Rows, m)], &dev_mx_r3).unwrap().steps[0].kernel;
+        let l4 = k4.load(0).unwrap();
+        let l3 = k3.load(0).unwrap();
+        assert_eq!(
+            (k4.needs().group_bytes, l4.group_bytes as usize, l4.trips),
+            (want_r4.0, want_r4.0, want_r4.1),
+            "r4 m={m} n={n}"
+        );
+        assert_eq!(
+            (k3.needs().group_bytes, l3.group_bytes as usize, l3.trips),
+            (want_r3.0, want_r3.0, want_r3.1),
+            "r3 m={m} n={n}"
+        );
     }
 }

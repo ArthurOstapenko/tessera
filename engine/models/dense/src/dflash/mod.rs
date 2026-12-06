@@ -1,6 +1,8 @@
 //! DFlash block-diffusion drafter conditioned on tapped target states.
 
 mod config;
+#[cfg(test)]
+mod config_test;
 
 pub use config::{
     BridgeConfig, Config, ConvConfig, DraftQuant, MarkovConfig, SelectorConfig, TargetSpec,

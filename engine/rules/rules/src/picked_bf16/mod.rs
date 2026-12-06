@@ -3,7 +3,6 @@
 use tessera_device::{Backend, cuda_rule, needs};
 use tessera_graph::{Act, Op, Order, Stage};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, writable};
-use tessera_lower::module::Target;
 use tessera_lower::sites;
 use tessera_lower::{
     Arg, Draft, Kernel, Launch, Load, Ops, Shape, Source, Step, T, Term, Tree, load_key,
@@ -16,7 +15,7 @@ tessera_device::device_module!(
     picked_bf16_source_with = Cuda("picked_bf16_dec.kernel", SRC, &[])
 );
 
-tessera_lower::knob_table! {
+tessera_knobs::knob_table! {
     kernel "cuda_picked_bf16" as PickedBf16Tune;
     max_rows = 48, knob 0..=1024;
     warps, knob 1..=8, unset;
@@ -300,11 +299,7 @@ fn make_draft(
     } else {
         site.m / pick.repeat
     };
-    let target = Target {
-        rows: tok_rows as u64,
-        chip: &tree.chip,
-    };
-    let tune = PickedBf16Tune::at(&tree.knobs, target);
+    let tune = PickedBf16Tune::at(&tree.knobs, crate::plan_target(tree, tok_rows));
     let max_rows = tune.max_rows();
     // Skip `down + mix` above `max_rows` so `down` selects grouped.
     if max_rows == 0 || (kind == PickKind::Mix && site.m > max_rows) {

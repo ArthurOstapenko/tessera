@@ -1,0 +1,28 @@
+[
+  {
+    "name": "one_dflash_slot",
+    "model": {"seqs": 2, "context": {"rows": 32}},
+    "drafter": {"kind": "dual", "unnormed": true, "seqs": 1},
+    "seeds": [53, 59, 61],
+    "modes": ["batch"],
+    "host_only": true,
+    "side": {"chunk": {"rows": 3}},
+    "asks": [
+      {"prompt": [2, 6, 1, 4], "max_tokens": 6},
+      {"prompt": [7, 3, 5], "max_tokens": 16, "after_steps": 2}
+    ]
+  },
+  {
+    "name": "two_dflash_slots",
+    "model": {"seqs": 2, "context": {"rows": 32}},
+    "drafter": {"kind": "dual", "unnormed": true, "seqs": 2},
+    "seeds": [53, 59, 61],
+    "modes": ["batch"],
+    "host_only": true,
+    "side": {"chunk": {"rows": 3}},
+    "asks": [
+      {"prompt": [2, 6, 1, 4], "max_tokens": 6},
+      {"prompt": [7, 3, 5], "max_tokens": 16, "after_steps": 2}
+    ]
+  }
+]

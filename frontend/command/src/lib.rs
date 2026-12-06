@@ -71,6 +71,13 @@ fn views(given: &[String]) -> bool {
     let Some(verb) = args.first() else {
         return true;
     };
+    if args
+        .iter()
+        .take_while(|a| *a != "--")
+        .any(|a| a == "-h" || a == "--help")
+    {
+        return false;
+    }
     if verb == "tune" && args.iter().any(|a| a == "--json") {
         return false;
     }
