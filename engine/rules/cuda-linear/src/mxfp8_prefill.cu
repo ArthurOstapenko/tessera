@@ -18,6 +18,9 @@ using namespace tessera;
 #ifndef CMX_EVICT
 #define CMX_EVICT 1
 #endif
+#ifndef CMX_K32
+#define CMX_K32 0
+#endif
 namespace {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 #define CMX_BLACKWELL 1
@@ -25,6 +28,12 @@ namespace {
 #define CMX_BLACKWELL 0
 #endif
 #if CMX_BLACKWELL
+#if CMX_K32
+constexpr u32 CMX_SW_W = 28u;
+#else
+constexpr u32 CMX_SW_W = 20u;
+#endif
+TESSERA_FN u32 cmx_kp(u32 k) { return CMX_K32 ? ((k + 127u) & ~127u) : k; }
 TESSERA_FN u32 cmx_pack_sc4(u32 e) {
     return (e & 0xFFu) | ((__shfl_down_sync(0xFFFFFFFFu, e, 2u) & 0xFFu) << 8u)
          | ((__shfl_down_sync(0xFFFFFFFFu, e, 4u) & 0xFFu) << 16u) | ((__shfl_down_sync(0xFFFFFFFFu, e, 6u) & 0xFFu) << 24u);
@@ -35,6 +44,13 @@ TESSERA_FN void cmx_fence_tma_init() { asm volatile("fence.proxy.async.shared::c
 TESSERA_FN void cmx_mbar_expect_tx(u64* bar, u32 bytes) { asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;\n" :: "r"(cmx_smem(bar)), "r"(bytes)); }
 TESSERA_FN void cmx_mbar_wait(u64* bar, u32 phase) { asm volatile("{.reg .pred p; CMX_W: mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1; @!p bra CMX_W;}\n" :: "r"(cmx_smem(bar)), "r"(phase)); }
 TESSERA_FN void cmx_tma_1d(void* smem, const void* gmem, u32 bytes, u64* bar) { asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];\n" :: "r"(cmx_smem(smem)), "l"(gmem), "r"(bytes), "r"(cmx_smem(bar))); }
+#if CMX_K32
+template <u32 SH>
+TESSERA_FN void cmx_load_fa(const u32* sw0, const u32* sw1, u32 w0, u32 w1, u32 sh, u32 (&fa)[4]) {
+    fa[0] = __funnelshift_r(sw0[w0], sw0[w0 + 1u], sh); fa[1] = __funnelshift_r(sw1[w1], sw1[w1 + 1u], sh);
+    fa[2] = __funnelshift_r(sw0[w0 + 4u], sw0[w0 + 5u], sh); fa[3] = __funnelshift_r(sw1[w1 + 4u], sw1[w1 + 5u], sh);
+}
+#else
 template <u32 SH>
 TESSERA_FN void cmx_load_fa(const u32* sw0, const u32* sw1, u32 w_base, u32 t, u32 (&fa)[4]) {
     u32 w0 = w_base + t;
@@ -46,6 +62,7 @@ TESSERA_FN void cmx_load_fa(const u32* sw0, const u32* sw1, u32 w_base, u32 t, u
         asm("shf.r.clamp.b32 %0, %1, %2, %3;" : "=r"(fa[3]) : "r"(sw1[w0 + 4u]), "r"(sw1[w0 + 5u]), "n"(SH));
     }
 }
+#endif
 struct CmxIdx { u32 tid, wm, g, t, n_base, m_base, odd_g, lb_row, lb_half; };
 template <bool N16>
 TESSERA_FN CmxIdx cmx_make_idx(u32 k) {
@@ -57,14 +74,27 @@ TESSERA_FN CmxIdx cmx_make_idx(u32 k) {
 TESSERA_FN void cmx_cp16_full(void* smem, const void* gmem) { asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(cmx_smem(smem)), "l"(gmem)); }
 TESSERA_FN void cmx_ldm4_off(u32 (&r)[4], u32 a) { asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a)); }
 template <u32 NI, u32 QN, u32 SH, u32 C_BASE, u16 BB>
-TESSERA_FN void cmx_run_k32(const u32 (*sw_st)[20], const u32 (*sx_st)[16], const u32* sxs, u32 w_base, u32 b_off, const CmxIdx& idx, float acc[NI][QN * 2u][4]) {
+TESSERA_FN void cmx_run_k32(const u32 (*sw_st)[CMX_SW_W], const u32 (*sx_st)[16], const u32* sxs, u32 w0, u32 b0,
+#if CMX_K32
+                            u32 w1, u32 b1, u32 sh,
+#endif
+                            const CmxIdx& idx, float acc[NI][QN * 2u][4]) {
     u32 fa[NI][4], sa[NI];
+#if CMX_K32
+    u32 bo = (idx.t & 1u) ? b1 : b0;
+#else
+    u32 bo = b0;
+#endif
 #pragma unroll
     for (u32 ni = 0u; ni < NI; ni++) {
         u32 nr0 = idx.n_base + (ni << 4u) + idx.g, nr1 = nr0 + 8u;
         const u32 *sw0 = sw_st[nr0], *sw1 = sw_st[nr1];
-        sa[ni] = u32(reinterpret_cast<const u8*>((idx.t & 1u) ? sw1 : sw0)[b_off]);
-        cmx_load_fa<SH>(sw0, sw1, w_base, idx.t, fa[ni]);
+        sa[ni] = u32(reinterpret_cast<const u8*>((idx.t & 1u) ? sw1 : sw0)[bo]);
+#if CMX_K32
+        cmx_load_fa<0u>(sw0, sw1, w0, w1, sh, fa[ni]);
+#else
+        cmx_load_fa<SH>(sw0, sw1, w0, idx.t, fa[ni]);
+#endif
     }
     u32 sx_base = cmx_smem(&sx_st[idx.m_base + idx.lb_row][lu_swiz16(idx.lb_row, C_BASE | idx.lb_half)]), fb[4];
 #pragma unroll
@@ -80,11 +110,22 @@ TESSERA_FN void cmx_run_k32(const u32 (*sw_st)[20], const u32 (*sx_st)[16], cons
     }
 }
 template <u32 NI, u32 QN, u32 PAR, u16 BB0, u16 BB1>
-TESSERA_FN void cmx_compute_k64(const u32 (*sw_st)[20], const u32 (*sx_st)[16], const u32* sxs, u32 s, const CmxIdx& idx, float acc[NI][QN * 2u][4]) {
+TESSERA_FN void cmx_compute_k64(const u32 (*sw_st)[CMX_SW_W], const u32 (*sx_st)[16], const u32* sxs, u32 s, u32 nblk, const CmxIdx& idx, float acc[NI][QN * 2u][4]) {
+#if CMX_K32
+    u32 rem0 = (idx.g * nblk + (s << 1u)) & 15u, rem1 = (rem0 + ((nblk & 1u) << 3u)) & 15u;
+    u32 q0 = rem0 + 1u, q1 = rem1 + 1u;
+    cmx_run_k32<NI, QN, 0u, 0u, BB0>(sw_st, sx_st, sxs, (q0 >> 2u) + idx.t, rem0, (q1 >> 2u) + idx.t, rem1, (q0 & 3u) << 3u, idx, acc);
+    if (((s << 1u) + 1u) < nblk) {
+        u32 p0 = rem0 + 34u, p1 = rem1 + 34u;
+        cmx_run_k32<NI, QN, 0u, 2u, BB1>(sw_st, sx_st, sxs, (p0 >> 2u) + idx.t, rem0 + 33u, (p1 >> 2u) + idx.t, rem1 + 33u, (p0 & 3u) << 3u, idx, acc);
+    }
+#else
+    (void)nblk;
     u32 rem = (((s & 7u) << 1u) + idx.odd_g) & 15u, w0 = rem >> 2u;
     constexpr u32 SH0 = (PAR == 0u) ? 8u : 24u, SH1 = (PAR == 0u) ? 16u : 0u, W1_ADD = (PAR == 0u) ? 8u : 9u;
     cmx_run_k32<NI, QN, SH0, 0u, BB0>(sw_st, sx_st, sxs, w0, rem, idx, acc);
     cmx_run_k32<NI, QN, SH1, 2u, BB1>(sw_st, sx_st, sxs, w0 + W1_ADD, rem + 33u, idx, acc);
+#endif
 }
 struct CmxSrc { const u8* __restrict__ xq; const u8* __restrict__ w; u32 m, n, k, r0, n0; u64 row_bytes; };
 TESSERA_FN CmxSrc cmx_make_src(const float* __restrict__ xpre, const u8* __restrict__ w, u32 m, u32 n, u32 k, u32 r0, u32 n0) {
@@ -92,6 +133,7 @@ TESSERA_FN CmxSrc cmx_make_src(const float* __restrict__ xpre, const u8* __restr
 }
 // Packed 5-chunk/row weight copy geometry for 128-row W tiles.
 struct CmxWCopy { u32 wrc, okm; };
+#if !CMX_K32
 template <u32 THREADS, bool FULL>
 TESSERA_FN CmxWCopy cmx_make_wcopy(const CmxSrc& src, u32 tid) {
     u32 wr0 = tid / 5u, wc0 = tid - wr0 * 5u, i1 = tid + THREADS, wr1 = i1 / 5u, wc1 = i1 - wr1 * 5u;
@@ -100,15 +142,34 @@ TESSERA_FN CmxWCopy cmx_make_wcopy(const CmxSrc& src, u32 tid) {
     u32 okm = FULL ? 0x7u : (u32(src.n0 + wr0 < src.n) | (u32(src.n0 + wr1 < src.n) << 1u) | (u32(src.n0 + wr2 < src.n) << 2u));
     return {wrc, okm};
 }
+#endif
 template <bool FULL>
-TESSERA_FN void cmx_cp_w1(u32 (*sw_st)[20], const CmxSrc& src, u32 wr, u32 wc, u64 s_off, bool ok) {
-    u64 a = (u64(src.n0 + wr) * src.row_bytes + s_off) & ~15ull;
+TESSERA_FN void cmx_cp_w1(u32 (*sw_st)[CMX_SW_W], const CmxSrc& src, u32 wr, u32 wc, u64 s_off, bool ok) {
+    u32 row = (FULL || ok) ? (src.n0 + wr) : 0u;
+    u64 a = (u64(row) * src.row_bytes + s_off) & ~15ull;
     if constexpr (FULL) cmx_cp16_full(&sw_st[wr][wc << 2u], src.w + a + (wc << 4u));
     else matmul::cp16(&sw_st[wr][wc << 2u], src.w + a + (wc << 4u), ok);
 }
 template <u32 THREADS, bool FULL>
-TESSERA_FN void cmx_copy_w(u32 (*sw_st)[20], const CmxSrc& src, const CmxWCopy& cp, u32 tid, u32 s) {
+TESSERA_FN void cmx_copy_w(u32 (*sw_st)[CMX_SW_W], const CmxSrc& src, const CmxWCopy& cp, u32 tid, u32 s) {
     u64 s_off = u64(s) * 66ull;
+#if CMX_K32
+    (void)cp;
+    u32 nblk = src.k >> 5u, wr = tid >> 2u, wc = tid & 3u;
+    bool tail32 = ((s << 1u) + 1u) == nblk;
+    if (!tail32 || wc < 3u) {
+        cmx_cp_w1<FULL>(sw_st, src, wr, wc, s_off, FULL || (src.n0 + wr < src.n));
+        if constexpr (THREADS == 256u) cmx_cp_w1<FULL>(sw_st, src, wr + 64u, wc, s_off, FULL || (src.n0 + wr + 64u < src.n));
+    } else {
+        *reinterpret_cast<uint4*>(&sw_st[wr][12]) = make_uint4(0u, 0u, 0u, 0u);
+        if constexpr (THREADS == 256u) *reinterpret_cast<uint4*>(&sw_st[wr + 64u][12]) = make_uint4(0u, 0u, 0u, 0u);
+    }
+    if (!tail32 && (THREADS == 256u || tid < 256u)) {
+        u32 wr2 = tid >> 1u, wc2 = 4u + (tid & 1u);
+        if ((wc2 == 4u) || (((wr2 * nblk + (s << 1u)) & 15u) == 15u)) cmx_cp_w1<FULL>(sw_st, src, wr2, wc2, s_off, FULL || (src.n0 + wr2 < src.n));
+        else *reinterpret_cast<uint4*>(&sw_st[wr2][20]) = make_uint4(0u, 0u, 0u, 0u);
+    }
+#else
     cmx_cp_w1<FULL>(sw_st, src, cp.wrc & 127u, (cp.wrc >> 7u) & 7u, s_off, (cp.okm & 1u) != 0u);
     if constexpr (THREADS == 256u) {
         cmx_cp_w1<FULL>(sw_st, src, (cp.wrc >> 10u) & 127u, (cp.wrc >> 17u) & 7u, s_off, (cp.okm & 2u) != 0u);
@@ -116,27 +177,28 @@ TESSERA_FN void cmx_copy_w(u32 (*sw_st)[20], const CmxSrc& src, const CmxWCopy& 
     } else if (tid < 128u) {
         cmx_cp_w1<FULL>(sw_st, src, (cp.wrc >> 10u) & 127u, (cp.wrc >> 17u) & 7u, s_off, (cp.okm & 2u) != 0u);
     }
+#endif
     matmul::cp_commit();
 }
 // Shared tile storage and 1D TMA stage issuer.
 template <u32 STAGES, u32 BM>
 union alignas(16) CmxSmem {
-    struct { u32 sx[STAGES][BM][16]; u32 sw[STAGES][128][20]; u32 sxs[2][BM]; u64 bar[STAGES]; } k;
+    struct { u32 sx[STAGES][BM][16]; u32 sw[STAGES][128][CMX_SW_W]; u32 sxs[2][BM]; u64 bar[STAGES]; } k;
     float out[BM >> 1u][132];
 };
 template <u32 BM, u32 THREADS, bool LOAD_SXS, bool FULL>
-TESSERA_FN void cmx_issue(u32 (*sx_st)[16], u32 (*sw_st)[20], u32* sxs_dst, u64* bar, const CmxSrc& src, const CmxWCopy& cp, u32 tid, u32 by0, u32 s) {
+TESSERA_FN void cmx_issue(u32 (*sx_st)[16], u32 (*sw_st)[CMX_SW_W], u32* sxs_dst, u64* bar, const CmxSrc& src, const CmxWCopy& cp, u32 tid, u32 by0, u32 s) {
     if (tid == 0u) {
         u32 k0 = src.k;
         if constexpr (BM == 256u) asm volatile("" : "+r"(k0));
-        u32 ns = k0 >> 6u;
+        u32 kp = cmx_kp(k0), ns = kp >> 6u;
         bool has_hi = (BM == 256u) && ((src.r0 + 128u) < src.m);
         cmx_mbar_expect_tx(bar, (has_hi ? 16384u : 8192u) + (LOAD_SXS ? (has_hi ? 1024u : 512u) : 0u));
         cmx_tma_1d(&sx_st[0][0], src.xq + (u64(by0) * ns + s) * 8192ull, 8192u, bar);
         if constexpr (BM == 256u) { if (has_hi) cmx_tma_1d(&sx_st[128][0], src.xq + (u64(by0 + 1u) * ns + s) * 8192ull, 8192u, bar); }
         if constexpr (LOAD_SXS) {
-            u32 np = k0 >> 7u, pair = s >> 1u;
-            const u32* xs = reinterpret_cast<const u32*>(src.xq + u64((src.m + 127u) & ~127u) * k0);
+            u32 np = kp >> 7u, pair = s >> 1u;
+            const u32* xs = reinterpret_cast<const u32*>(src.xq + u64((src.m + 127u) & ~127u) * kp);
             cmx_tma_1d(sxs_dst, xs + (u64(by0) * np + pair) * 128ull, 512u, bar);
             if constexpr (BM == 256u) { if (has_hi) cmx_tma_1d(sxs_dst + 128u, xs + (u64(by0 + 1u) * np + pair) * 128ull, 512u, bar); }
         }
@@ -144,39 +206,56 @@ TESSERA_FN void cmx_issue(u32 (*sx_st)[16], u32 (*sw_st)[20], u32* sxs_dst, u64*
     cmx_copy_w<THREADS, FULL>(sw_st, src, cp, tid, s);
 }
 template <u32 PAR, u16 BB0, u16 BB1, bool FULL>
-TESSERA_FN void cmx_256_step(CmxSmem<3u, 256u>& sm, const CmxSrc& src, const CmxIdx& idx, const CmxWCopy& cp, u32 s, u32 pbuf, bool has_nxt, u32& st, u32& ns, u32& ph_mask, float acc[1][16][4]) {
+TESSERA_FN void cmx_256_step(CmxSmem<3u, 256u>& sm, const CmxSrc& src, const CmxIdx& idx, const CmxWCopy& cp, u32 s, u32 pbuf, u32 active_s, bool has_nxt, u32& st, u32& ns, u32& ph_mask, float acc[1][16][4]) {
+#if CMX_K32
+    if (s + 1u < active_s) matmul::cp_wait1(); else matmul::cp_wait0();
+    cmx_mbar_wait(&sm.k.bar[st], (ph_mask >> st) & 1u); ph_mask ^= (1u << st);
+    prim::block_sync();
+    if (s + 2u < active_s) cmx_issue<256u, 512u, PAR == 0u, FULL>(sm.k.sx[ns], sm.k.sw[ns], (PAR == 0u) ? sm.k.sxs[pbuf ^ 1u] : sm.k.sxs[0], &sm.k.bar[ns], src, cp, idx.tid, src.r0 >> 7u, s + 2u);
+    (void)has_nxt;
+#else
+    (void)active_s;
     matmul::cp_wait1();
     cmx_mbar_wait(&sm.k.bar[st], (ph_mask >> st) & 1u); ph_mask ^= (1u << st);
     prim::block_sync();
     if (has_nxt) cmx_issue<256u, 512u, PAR == 0u, FULL>(sm.k.sx[ns], sm.k.sw[ns], (PAR == 0u) ? sm.k.sxs[pbuf ^ 1u] : sm.k.sxs[0], &sm.k.bar[ns], src, cp, idx.tid, src.r0 >> 7u, s + 2u);
     else matmul::cp_commit();
-    cmx_compute_k64<1u, 8u, PAR, BB0, BB1>(sm.k.sw[st], sm.k.sx[st], sm.k.sxs[pbuf], s, idx, acc);
+#endif
+    cmx_compute_k64<1u, 8u, PAR, BB0, BB1>(sm.k.sw[st], sm.k.sx[st], sm.k.sxs[pbuf], s, src.k >> 5u, idx, acc);
     st = (st == 2u) ? 0u : (st + 1u); ns = (ns == 2u) ? 0u : (ns + 1u);
 }
 template <bool FULL>
 TESSERA_FN void cmx_256_loop(CmxSmem<3u, 256u>& sm, const CmxSrc& src, const CmxIdx& idx, u32 pairs, float acc[1][16][4]) {
+#if CMX_K32
+    CmxWCopy cp = {0u, 0u};
+    u32 active_s = ((src.k >> 5u) + 1u) >> 1u;
+#else
     CmxWCopy cp = cmx_make_wcopy<512u, FULL>(src, idx.tid);
+    u32 active_s = pairs << 1u;
+#endif
     if (idx.tid == 0u) { cmx_mbar_init(&sm.k.bar[0], 1u); cmx_mbar_init(&sm.k.bar[1], 1u); cmx_mbar_init(&sm.k.bar[2], 1u); cmx_fence_tma_init(); }
     if (src.r0 + 128u >= src.m) {
         for (u32 st = 0u; st < 3u; st++)
-            for (u32 i = idx.tid; i < 2048u; i += 512u) reinterpret_cast<u32*>(sm.k.sx[st][128])[i] = 0u;
+            for (u32 i = idx.tid; i < 2048u; i += 512u) sm.k.sx[st][128u + (i >> 4u)][i & 15u] = 0u;
         if (idx.tid < 128u) { sm.k.sxs[0][128u + idx.tid] = 0x7F7F7F7Fu; sm.k.sxs[1][128u + idx.tid] = 0x7F7F7F7Fu; }
     }
     prim::block_sync();
     cmx_issue<256u, 512u, true, FULL>(sm.k.sx[0], sm.k.sw[0], sm.k.sxs[0], &sm.k.bar[0], src, cp, idx.tid, src.r0 >> 7u, 0u);
-    cmx_issue<256u, 512u, false, FULL>(sm.k.sx[1], sm.k.sw[1], sm.k.sxs[0], &sm.k.bar[1], src, cp, idx.tid, src.r0 >> 7u, 1u);
+    if (!CMX_K32 || active_s > 1u) cmx_issue<256u, 512u, false, FULL>(sm.k.sx[1], sm.k.sw[1], sm.k.sxs[0], &sm.k.bar[1], src, cp, idx.tid, src.r0 >> 7u, 1u);
     u32 st = 0u, ns = 2u, ph_mask = 0u;
 #pragma unroll 1
     for (u32 pair = 0u; pair < pairs; pair++) {
+        u32 s0 = pair << 1u;
         bool has_nxt = (pair + 1u) < pairs;
-        cmx_256_step<0u, 0u, 1u, FULL>(sm, src, idx, cp, pair << 1u, pair & 1u, has_nxt, st, ns, ph_mask, acc);
-        cmx_256_step<1u, 2u, 3u, FULL>(sm, src, idx, cp, (pair << 1u) + 1u, pair & 1u, has_nxt, st, ns, ph_mask, acc);
+        cmx_256_step<0u, 0u, 1u, FULL>(sm, src, idx, cp, s0, pair & 1u, active_s, has_nxt, st, ns, ph_mask, acc);
+        if (CMX_K32 && s0 + 1u >= active_s) break;
+        cmx_256_step<1u, 2u, 3u, FULL>(sm, src, idx, cp, s0 + 1u, pair & 1u, active_s, has_nxt, st, ns, ph_mask, acc);
     }
     matmul::cp_wait0();
 }
 template <bool EPI>
 TESSERA_FN void cmx_256_run(const float* __restrict__ xpre, const u8* __restrict__ w, const mma::o_t* __restrict__ other, const u8* __restrict__ bias_p, mma::y_t* __restrict__ out, u32 m, u32 n, u32 k, u32 mode) {
-    extern __shared__ u8 raw_smem[];
+    extern __shared__ uint4 raw_smem[];
     CmxSmem<3u, 256u>& sm = *reinterpret_cast<CmxSmem<3u, 256u>*>(raw_smem);
     u32 nb = (n + 127u) >> 7u, mb = (m + 255u) >> 8u;
     if (blockIdx.x >= nb || blockIdx.y >= mb) return;
@@ -185,7 +264,7 @@ TESSERA_FN void cmx_256_run(const float* __restrict__ xpre, const u8* __restrict
     CmxIdx idx = cmx_make_idx<true>(k);
     CmxSrc src = cmx_make_src(xpre, w, m, n, k, by << 8u, bx << 7u);
     float acc[1][16][4] = {};
-    cmx_256_loop<false>(sm, src, idx, k >> 7u, acc);
+    cmx_256_loop<false>(sm, src, idx, cmx_kp(k) >> 7u, acc);
     u32 bxe = blockIdx.x, bye = blockIdx.y, bx2, by2;
     asm volatile("" : "+r"(bxe), "+r"(bye));
     matmul::swizzle((n + 127u) >> 7u, (m + 255u) >> 8u, bxe, bye, bx2, by2);
@@ -194,7 +273,13 @@ TESSERA_FN void cmx_256_run(const float* __restrict__ xpre, const u8* __restrict
 // 128x128x64 2-stage occ=2 MXFP8 prefill with 1D TMA.
 template <bool FULL>
 TESSERA_FN void cmx_128_loop(CmxSmem<2u, 128u>& sm, const CmxSrc& src, const CmxIdx& idx, u32 by, u32 pair0, u32 pair1, float acc[2][8][4]) {
+    u32 nblk = src.k >> 5u;
+#if CMX_K32
+    CmxWCopy cp = {0u, 0u};
+    u32 s_end = min(pair1 << 1u, (nblk + 1u) >> 1u);
+#else
     CmxWCopy cp = cmx_make_wcopy<256u, FULL>(src, idx.tid);
+#endif
     if (idx.tid == 0u) { cmx_mbar_init(&sm.k.bar[0], 1u); cmx_mbar_init(&sm.k.bar[1], 1u); cmx_fence_tma_init(); }
     prim::block_sync();
     if (pair0 < pair1) cmx_issue<128u, 256u, true, FULL>(sm.k.sx[0], sm.k.sw[0], sm.k.sxs[pair0 & 1u], &sm.k.bar[0], src, cp, idx.tid, by, pair0 << 1u);
@@ -203,20 +288,30 @@ TESSERA_FN void cmx_128_loop(CmxSmem<2u, 128u>& sm, const CmxSrc& src, const Cmx
     for (u32 pair = pair0; pair < pair1; pair++) {
         u32 s0 = pair << 1u, pbuf = pair & 1u;
         bool has_nxt = (pair + 1u) < pair1;
+#if CMX_K32
+        bool has_s1 = (s0 + 1u) < s_end;
+        if (has_s1) { cmx_issue<128u, 256u, false, FULL>(sm.k.sx[1], sm.k.sw[1], sm.k.sxs[pbuf], &sm.k.bar[1], src, cp, idx.tid, by, s0 + 1u); matmul::cp_wait1(); }
+        else matmul::cp_wait0();
+#else
         cmx_issue<128u, 256u, false, FULL>(sm.k.sx[1], sm.k.sw[1], sm.k.sxs[pbuf], &sm.k.bar[1], src, cp, idx.tid, by, s0 + 1u);
-        matmul::cp_wait1(); cmx_mbar_wait(&sm.k.bar[0], ph0); ph0 ^= 1u; prim::block_sync();
-        cmx_compute_k64<2u, 4u, 0u, 0u, 1u>(sm.k.sw[0], sm.k.sx[0], sm.k.sxs[pbuf], s0, idx, acc);
+        matmul::cp_wait1();
+#endif
+        cmx_mbar_wait(&sm.k.bar[0], ph0); ph0 ^= 1u; prim::block_sync();
+        cmx_compute_k64<2u, 4u, 0u, 0u, 1u>(sm.k.sw[0], sm.k.sx[0], sm.k.sxs[pbuf], s0, nblk, idx, acc);
+#if CMX_K32
+        if (!has_s1) break;
+#endif
         prim::block_sync();
         if (has_nxt) { cmx_issue<128u, 256u, true, FULL>(sm.k.sx[0], sm.k.sw[0], sm.k.sxs[pbuf ^ 1u], &sm.k.bar[0], src, cp, idx.tid, by, s0 + 2u); matmul::cp_wait1(); }
         else matmul::cp_wait0();
         cmx_mbar_wait(&sm.k.bar[1], ph1); ph1 ^= 1u; prim::block_sync();
-        cmx_compute_k64<2u, 4u, 1u, 2u, 3u>(sm.k.sw[1], sm.k.sx[1], sm.k.sxs[pbuf], s0 + 1u, idx, acc);
+        cmx_compute_k64<2u, 4u, 1u, 2u, 3u>(sm.k.sw[1], sm.k.sx[1], sm.k.sxs[pbuf], s0 + 1u, nblk, idx, acc);
         if (has_nxt) prim::block_sync();
     }
 }
 template <bool EPI, bool SPLIT>
 TESSERA_FN void cmx_128_tile(CmxSmem<2u, 128u>& sm, const float* __restrict__ xpre, const u8* __restrict__ w, const mma::o_t* __restrict__ other, const u8* __restrict__ bias_p, mma::y_t* __restrict__ out, u32 m, u32 n, u32 k, u32 mode, u32 by, u32 bx, u32 p, u32 ks) {
-    u32 n0 = bx << 7u, r0 = by << 7u, pairs = k >> 7u;
+    u32 n0 = bx << 7u, r0 = by << 7u, pairs = cmx_kp(k) >> 7u;
     u32 pair0 = SPLIT ? ((p * pairs) / ks) : 0u, pair1 = SPLIT ? (((p + 1u) * pairs) / ks) : pairs;
     CmxSrc src = cmx_make_src(xpre, w, m, n, k, r0, n0);
     CmxIdx idx = cmx_make_idx<false>(k);
@@ -284,11 +379,12 @@ TESSERA_FN void cmx_multi_reduce_run(const float* __restrict__ part, mma::y_t* _
 extern "C" __global__ __launch_bounds__(CMX_PREP_THREADS, CMX_PREP_MIN_BLK)
 void cuda_mxfp8_prep(const mma::x_t* __restrict__ x, float* __restrict__ out, u32 m, u32 k) {
 #if CMX_BLACKWELL
-    __shared__ u32 sm_xs[32];
+    alignas(16) __shared__ u32 sm_xs[32];
     u32 pair = blockIdx.x, by = blockIdx.y >> 2u, r32 = (blockIdx.y & 3u) << 5u, tid = threadIdx.x;
     u32 row_in_32 = tid >> 3u, sub8 = tid & 7u, r_in_128 = r32 | row_in_32, row = (by << 7u) | r_in_128, e = 127u;
-    bool ok = row < m;
-    u64 idx = u64(row) * u64(k) + u64(pair << 7u) + u64(sub8 << 4u);
+    u32 col = (pair << 7u) + (sub8 << 4u);
+    bool ok = (row < m) && (!CMX_K32 || col < k);
+    u64 idx = u64(row) * u64(k) + u64(col);
     uint4 q = make_uint4(0u, 0u, 0u, 0u);
 #if defined(X_BF16)
     uint4 h0 = q, h1 = q;
@@ -329,15 +425,15 @@ void cuda_mxfp8_prep(const mma::x_t* __restrict__ x, float* __restrict__ out, u3
         q = make_uint4(lu_f4_e4m3(v0, inv), lu_f4_e4m3(v1, inv), lu_f4_e4m3(v2, inv), lu_f4_e4m3(v3, inv));
     }
 #endif
-    u32 s = (pair << 1u) | (sub8 >> 2u), c16 = sub8 & 3u, ns = k >> 6u;
+    u32 kp = cmx_kp(k), s = (pair << 1u) | (sub8 >> 2u), c16 = sub8 & 3u, ns = kp >> 6u;
     u32* dst_tile = reinterpret_cast<u32*>(out) + (u64(by) * ns + s) * 2048ull;
     *reinterpret_cast<uint4*>(&dst_tile[(r_in_128 << 4u) + lu_swiz16(r_in_128, c16)]) = q;
     u32 sc4 = cmx_pack_sc4(e);
     if (sub8 == 0u) sm_xs[row_in_32] = sc4;
     prim::block_sync();
     if (tid < 8u) {
-        u32* xs_t = reinterpret_cast<u32*>(reinterpret_cast<u8*>(out) + u64(((m + 127u) >> 7u) << 7u) * u64(k));
-        *reinterpret_cast<uint4*>(xs_t + (u64(by) * (k >> 7u) + pair) * 128ull + r32 + (tid << 2u)) = *reinterpret_cast<const uint4*>(&sm_xs[tid << 2u]);
+        u32* xs_t = reinterpret_cast<u32*>(reinterpret_cast<u8*>(out) + u64(((m + 127u) >> 7u) << 7u) * u64(kp));
+        *reinterpret_cast<uint4*>(xs_t + (u64(by) * (kp >> 7u) + pair) * 128ull + r32 + (tid << 2u)) = *reinterpret_cast<const uint4*>(&sm_xs[tid << 2u]);
     }
 #else
     (void)x; (void)out; (void)m; (void)k;
@@ -348,51 +444,25 @@ void cuda_mxfp8_prep(const mma::x_t* __restrict__ x, float* __restrict__ out, u3
 #else
 #define CMX_BODY(LIVE, STUB) STUB
 #endif
-#define CMX_PLAIN_ENTRY(NAME, TH, MB, CALL) \
-    extern "C" __global__ __launch_bounds__(TH, MB) void NAME(const float* __restrict__ xpre, const u8* __restrict__ w, mma::y_t* __restrict__ out, u32 m, u32 n, u32 k) { \
-        CMX_BODY(CALL, ((void)xpre, (void)w, (void)out, (void)m, (void)n, (void)k)); }
-#define CMX_EPI_ENTRY(NAME, TH, MB, CALL) \
-    extern "C" __global__ __launch_bounds__(TH, MB) void NAME(const float* __restrict__ xpre, const u8* __restrict__ w, const mma::o_t* __restrict__ other, const u8* __restrict__ bias_p, mma::y_t* __restrict__ out, u32 m, u32 n, u32 k, u32 mode) { \
-        CMX_BODY(CALL, ((void)xpre, (void)w, (void)other, (void)bias_p, (void)out, (void)m, (void)n, (void)k, (void)mode)); }
-CMX_PLAIN_ENTRY(cuda_mxfp8_256x128_plain, CMX_256_THREADS, CMX_256_MIN_BLK, (cmx_256_run<false>(xpre, w, nullptr, nullptr, out, m, n, k, 0u)))
-CMX_EPI_ENTRY(cuda_mxfp8_256x128_epi, CMX_256_THREADS, CMX_256_MIN_BLK, (cmx_256_run<true>(xpre, w, other, bias_p, out, m, n, k, mode)))
-CMX_PLAIN_ENTRY(cuda_mxfp8_128_plain, CMX_128_THREADS, CMX_128_MIN_BLK, (cmx_128_run<false, false>(xpre, w, nullptr, nullptr, out, m, n, k, 0u, 1u)))
-CMX_EPI_ENTRY(cuda_mxfp8_128_epi, CMX_128_THREADS, CMX_128_MIN_BLK, (cmx_128_run<true, false>(xpre, w, other, bias_p, out, m, n, k, mode, 1u)))
-extern "C" __global__ __launch_bounds__(CMX_128_THREADS, CMX_128_MIN_BLK)
-void cuda_mxfp8_128_sk(const float* __restrict__ xpre, const u8* __restrict__ w, mma::y_t* __restrict__ out, u32 m, u32 n, u32 k, u32 ks) {
-    CMX_BODY((cmx_128_run<false, true>(xpre, w, nullptr, nullptr, out, m, n, k, 0u, ks)), ((void)xpre, (void)w, (void)out, (void)m, (void)n, (void)k, (void)ks));
-}
-extern "C" __global__ __launch_bounds__(CMX_128_THREADS, CMX_128_MIN_BLK)
-void cuda_mxfp8_128_m2(const float* __restrict__ xpre, const u8* __restrict__ w0, const u8* __restrict__ w1, mma::y_t* __restrict__ y0, mma::y_t* __restrict__ y1, u32 m, u32 n0, u32 n1, u32 k) {
-    CMX_BODY((cmx_128_multi_run<2u, false>(xpre, w0, w1, nullptr, y0, y1, nullptr, m, n0, n1, 0u, k, 1u)), ((void)xpre, (void)w0, (void)w1, (void)y0, (void)y1, (void)m, (void)n0, (void)n1, (void)k));
-}
-extern "C" __global__ __launch_bounds__(CMX_128_THREADS, CMX_128_MIN_BLK)
-void cuda_mxfp8_128_m3(const float* __restrict__ xpre, const u8* __restrict__ w0, const u8* __restrict__ w1, const u8* __restrict__ w2, mma::y_t* __restrict__ y0, mma::y_t* __restrict__ y1, mma::y_t* __restrict__ y2, u32 m, u32 n0, u32 n1, u32 n2, u32 k) {
-    CMX_BODY((cmx_128_multi_run<3u, false>(xpre, w0, w1, w2, y0, y1, y2, m, n0, n1, n2, k, 1u)), ((void)xpre, (void)w0, (void)w1, (void)w2, (void)y0, (void)y1, (void)y2, (void)m, (void)n0, (void)n1, (void)n2, (void)k));
-}
-extern "C" __global__ __launch_bounds__(CMX_128_THREADS, CMX_128_MIN_BLK)
-void cuda_mxfp8_128_m2_sk(const float* __restrict__ xpre, const u8* __restrict__ w0, const u8* __restrict__ w1, mma::y_t* __restrict__ part, u32 m, u32 n0, u32 n1, u32 k, u32 ks) {
-    CMX_BODY((cmx_128_multi_run<2u, true>(xpre, w0, w1, nullptr, part, nullptr, nullptr, m, n0, n1, 0u, k, ks)), ((void)xpre, (void)w0, (void)w1, (void)part, (void)m, (void)n0, (void)n1, (void)k, (void)ks));
-}
-extern "C" __global__ __launch_bounds__(CMX_128_THREADS, CMX_128_MIN_BLK)
-void cuda_mxfp8_128_m3_sk(const float* __restrict__ xpre, const u8* __restrict__ w0, const u8* __restrict__ w1, const u8* __restrict__ w2, mma::y_t* __restrict__ part, u32 m, u32 n0, u32 n1, u32 n2, u32 k, u32 ks) {
-    CMX_BODY((cmx_128_multi_run<3u, true>(xpre, w0, w1, w2, part, nullptr, nullptr, m, n0, n1, n2, k, ks)), ((void)xpre, (void)w0, (void)w1, (void)w2, (void)part, (void)m, (void)n0, (void)n1, (void)n2, (void)k, (void)ks));
-}
+#define CMX_ENTRY(TH, MB, NAME, PARAMS, LIVE, STUB) \
+    extern "C" __global__ __launch_bounds__(TH, MB) void NAME PARAMS { CMX_BODY(LIVE, STUB); }
+CMX_ENTRY(CMX_256_THREADS, CMX_256_MIN_BLK, cuda_mxfp8_256x128_plain, (const float* __restrict__ xpre, const u8* __restrict__ w, mma::y_t* __restrict__ out, u32 m, u32 n, u32 k), (cmx_256_run<false>(xpre, w, nullptr, nullptr, out, m, n, k, 0u)), ((void)xpre, (void)w, (void)out, (void)m, (void)n, (void)k))
+CMX_ENTRY(CMX_256_THREADS, CMX_256_MIN_BLK, cuda_mxfp8_256x128_epi, (const float* __restrict__ xpre, const u8* __restrict__ w, const mma::o_t* __restrict__ other, const u8* __restrict__ bias_p, mma::y_t* __restrict__ out, u32 m, u32 n, u32 k, u32 mode), (cmx_256_run<true>(xpre, w, other, bias_p, out, m, n, k, mode)), ((void)xpre, (void)w, (void)other, (void)bias_p, (void)out, (void)m, (void)n, (void)k, (void)mode))
+CMX_ENTRY(CMX_128_THREADS, CMX_128_MIN_BLK, cuda_mxfp8_128_plain, (const float* __restrict__ xpre, const u8* __restrict__ w, mma::y_t* __restrict__ out, u32 m, u32 n, u32 k), (cmx_128_run<false, false>(xpre, w, nullptr, nullptr, out, m, n, k, 0u, 1u)), ((void)xpre, (void)w, (void)out, (void)m, (void)n, (void)k))
+CMX_ENTRY(CMX_128_THREADS, CMX_128_MIN_BLK, cuda_mxfp8_128_epi, (const float* __restrict__ xpre, const u8* __restrict__ w, const mma::o_t* __restrict__ other, const u8* __restrict__ bias_p, mma::y_t* __restrict__ out, u32 m, u32 n, u32 k, u32 mode), (cmx_128_run<true, false>(xpre, w, other, bias_p, out, m, n, k, mode, 1u)), ((void)xpre, (void)w, (void)other, (void)bias_p, (void)out, (void)m, (void)n, (void)k, (void)mode))
+CMX_ENTRY(CMX_128_THREADS, CMX_128_MIN_BLK, cuda_mxfp8_128_sk, (const float* __restrict__ xpre, const u8* __restrict__ w, mma::y_t* __restrict__ out, u32 m, u32 n, u32 k, u32 ks), (cmx_128_run<false, true>(xpre, w, nullptr, nullptr, out, m, n, k, 0u, ks)), ((void)xpre, (void)w, (void)out, (void)m, (void)n, (void)k, (void)ks))
+CMX_ENTRY(CMX_128_THREADS, CMX_128_MIN_BLK, cuda_mxfp8_128_m2, (const float* __restrict__ xpre, const u8* __restrict__ w0, const u8* __restrict__ w1, mma::y_t* __restrict__ y0, mma::y_t* __restrict__ y1, u32 m, u32 n0, u32 n1, u32 k), (cmx_128_multi_run<2u, false>(xpre, w0, w1, nullptr, y0, y1, nullptr, m, n0, n1, 0u, k, 1u)), ((void)xpre, (void)w0, (void)w1, (void)y0, (void)y1, (void)m, (void)n0, (void)n1, (void)k))
+CMX_ENTRY(CMX_128_THREADS, CMX_128_MIN_BLK, cuda_mxfp8_128_m3, (const float* __restrict__ xpre, const u8* __restrict__ w0, const u8* __restrict__ w1, const u8* __restrict__ w2, mma::y_t* __restrict__ y0, mma::y_t* __restrict__ y1, mma::y_t* __restrict__ y2, u32 m, u32 n0, u32 n1, u32 n2, u32 k), (cmx_128_multi_run<3u, false>(xpre, w0, w1, w2, y0, y1, y2, m, n0, n1, n2, k, 1u)), ((void)xpre, (void)w0, (void)w1, (void)w2, (void)y0, (void)y1, (void)y2, (void)m, (void)n0, (void)n1, (void)n2, (void)k))
+CMX_ENTRY(CMX_128_THREADS, CMX_128_MIN_BLK, cuda_mxfp8_128_m2_sk, (const float* __restrict__ xpre, const u8* __restrict__ w0, const u8* __restrict__ w1, mma::y_t* __restrict__ part, u32 m, u32 n0, u32 n1, u32 k, u32 ks), (cmx_128_multi_run<2u, true>(xpre, w0, w1, nullptr, part, nullptr, nullptr, m, n0, n1, 0u, k, ks)), ((void)xpre, (void)w0, (void)w1, (void)part, (void)m, (void)n0, (void)n1, (void)k, (void)ks))
+CMX_ENTRY(CMX_128_THREADS, CMX_128_MIN_BLK, cuda_mxfp8_128_m3_sk, (const float* __restrict__ xpre, const u8* __restrict__ w0, const u8* __restrict__ w1, const u8* __restrict__ w2, mma::y_t* __restrict__ part, u32 m, u32 n0, u32 n1, u32 n2, u32 k, u32 ks), (cmx_128_multi_run<3u, true>(xpre, w0, w1, w2, part, nullptr, nullptr, m, n0, n1, n2, k, ks)), ((void)xpre, (void)w0, (void)w1, (void)w2, (void)part, (void)m, (void)n0, (void)n1, (void)n2, (void)k, (void)ks))
 #ifndef CMX_RED_THREADS
 #define CMX_RED_THREADS 256
 #endif
 #ifndef CMX_RED_MIN_BLK
 #define CMX_RED_MIN_BLK 4
 #endif
-extern "C" __global__ __launch_bounds__(CMX_RED_THREADS, CMX_RED_MIN_BLK)
-void cuda_mxfp8_multi_reduce_m2(const float* __restrict__ part, mma::y_t* __restrict__ y0, mma::y_t* __restrict__ y1, u32 m, u32 n0, u32 n1, u32 ks) {
-    CMX_BODY((cmx_multi_reduce_run<2u>(part, y0, y1, nullptr, m, n0, n1, 0u, ks)), ((void)part, (void)y0, (void)y1, (void)m, (void)n0, (void)n1, (void)ks));
-}
-extern "C" __global__ __launch_bounds__(CMX_RED_THREADS, CMX_RED_MIN_BLK)
-void cuda_mxfp8_multi_reduce_m3(const float* __restrict__ part, mma::y_t* __restrict__ y0, mma::y_t* __restrict__ y1, mma::y_t* __restrict__ y2, u32 m, u32 n0, u32 n1, u32 n2, u32 ks) {
-    CMX_BODY((cmx_multi_reduce_run<3u>(part, y0, y1, y2, m, n0, n1, n2, ks)), ((void)part, (void)y0, (void)y1, (void)y2, (void)m, (void)n0, (void)n1, (void)n2, (void)ks));
-}
-#undef CMX_EPI_ENTRY
-#undef CMX_PLAIN_ENTRY
+CMX_ENTRY(CMX_RED_THREADS, CMX_RED_MIN_BLK, cuda_mxfp8_multi_reduce_m2, (const float* __restrict__ part, mma::y_t* __restrict__ y0, mma::y_t* __restrict__ y1, u32 m, u32 n0, u32 n1, u32 ks), (cmx_multi_reduce_run<2u>(part, y0, y1, nullptr, m, n0, n1, 0u, ks)), ((void)part, (void)y0, (void)y1, (void)m, (void)n0, (void)n1, (void)ks))
+CMX_ENTRY(CMX_RED_THREADS, CMX_RED_MIN_BLK, cuda_mxfp8_multi_reduce_m3, (const float* __restrict__ part, mma::y_t* __restrict__ y0, mma::y_t* __restrict__ y1, mma::y_t* __restrict__ y2, u32 m, u32 n0, u32 n1, u32 n2, u32 ks), (cmx_multi_reduce_run<3u>(part, y0, y1, y2, m, n0, n1, n2, ks)), ((void)part, (void)y0, (void)y1, (void)y2, (void)m, (void)n0, (void)n1, (void)n2, (void)ks))
+#undef CMX_ENTRY
 #undef CMX_BODY
 #endif  // TESSERA_CUDA

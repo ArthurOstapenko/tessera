@@ -42,12 +42,6 @@ fn pre_len(m: usize, k: usize) -> usize {
 fn is_mul1(d: &Dense) -> bool {
     d.turned() && d.k2 == 8 && d.book == 1
 }
-fn sm120(chip: &str) -> bool {
-    let s = chip.strip_prefix("sm_").unwrap_or("");
-    s.trim_end_matches(|c: char| !c.is_ascii_digit())
-        .parse::<u32>()
-        .is_ok_and(|v| v >= 120)
-}
 fn is_bf16(name: &str) -> Option<bool> {
     (name == "bf16" || name == "f32").then_some(name == "bf16")
 }
@@ -380,7 +374,7 @@ fn dispatch(
     if up.m >= tune.prefill_min_rows() {
         let split = pre_sk_splits(&tree.knobs, target).is_some_and(|s| s > 1)
             || tune.splits().is_some_and(|s| s > 1);
-        if split || !sm120(&tree.chip) {
+        if split || !crate::sm120(&tree.chip) {
             return None;
         }
         return Some(plan_prefill(tree, up, dn, rf));

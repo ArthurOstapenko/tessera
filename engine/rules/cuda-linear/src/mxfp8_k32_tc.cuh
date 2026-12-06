@@ -380,8 +380,8 @@ TESSERA_FN void mk_mma_mx8_fast(
         u32 w0 = (q0 >> 2u) + t;
         u32 sh0 = (q0 & 3u) << 3u;
         u32 b0[2];
-        b0[0] = __funnelshift_r(sw[rn0][w0], sw[rn0][w0 + 1u], sh0);
-        b0[1] = __funnelshift_r(sw[rn0][w0 + 4u], sw[rn0][w0 + 5u], sh0);
+        b0[0] = sh0 ? __funnelshift_r(sw[rn0][w0], sw[rn0][w0 + 1u], sh0) : sw[rn0][w0];
+        b0[1] = sh0 ? __funnelshift_r(sw[rn0][w0 + 4u], sw[rn0][w0 + 5u], sh0) : sw[rn0][w0 + 4u];
 
         u32 bo1 = ph1 + bk * 33u;
         u32 sb1 = u32(reinterpret_cast<const u8*>(sw[rn1])[bo1]);
@@ -389,8 +389,8 @@ TESSERA_FN void mk_mma_mx8_fast(
         u32 w1 = (q1 >> 2u) + t;
         u32 sh1 = (q1 & 3u) << 3u;
         u32 b1[2];
-        b1[0] = __funnelshift_r(sw[rn1][w1], sw[rn1][w1 + 1u], sh1);
-        b1[1] = __funnelshift_r(sw[rn1][w1 + 4u], sw[rn1][w1 + 5u], sh1);
+        b1[0] = sh1 ? __funnelshift_r(sw[rn1][w1], sw[rn1][w1 + 1u], sh1) : sw[rn1][w1];
+        b1[1] = sh1 ? __funnelshift_r(sw[rn1][w1 + 4u], sw[rn1][w1 + 5u], sh1) : sw[rn1][w1 + 4u];
 
         u32 a_buf[2][4];
         lu_ldm4(a_buf[0], &sx[la_row][lu_swiz16(la_row, (bk << 1u) | la_half)]);

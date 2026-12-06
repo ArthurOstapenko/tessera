@@ -23,7 +23,7 @@ const MAX_HC: usize = 8;
 const TC_MIN_M: usize = 17;
 
 pub(crate) const MAX_M: usize = (u32::MAX as usize) - 128;
-pub(crate) const MAX_N: usize = (u32::MAX as usize) - 64;
+pub(crate) const MAX_N: usize = (u32::MAX as usize) - 128;
 pub(crate) const MAX_K: usize = (u32::MAX as usize) - 256;
 
 const FLAG_X_BF16: u32 = 1 << 0;
@@ -118,13 +118,13 @@ impl ExecMode {
         }
     }
 
-    fn smem(self, hc_mix: bool) -> usize {
+    fn smem(self, hc_mix: bool, bw: bool) -> usize {
         match (self, hc_mix) {
             (Self::M1 | Self::M4 | Self::M8, _) => 0,
             (Self::M16, true) => 11_232,
             (Self::M16, false) => 8_032,
-            (Self::Hc4Tc, _) | (Self::Tc, false) => 38_144,
-            (Self::Hc4128Tc | Self::Mm128Tc, _) => 47_360,
+            (Self::Hc4Tc, _) | (Self::Tc, false) => [38_144, 37_632][usize::from(bw)],
+            (Self::Hc4128Tc | Self::Mm128Tc, _) => [47_360, 46_336][usize::from(bw)],
             (Self::Tc, true) => 44_928,
         }
     }
@@ -149,51 +149,15 @@ impl ExecMode {
 
     fn grid(self, m: usize, out_cols: usize, hc_mix: bool) -> Shape {
         match self {
-            Self::M1 => Shape::Grid {
-                across: out_cols.div_ceil(STR_WARPS),
-                down: m,
-                threads: STR_THREADS,
-            },
-            Self::M4 => Shape::Grid {
-                across: out_cols.div_ceil(STR_WARPS),
-                down: m.div_ceil(4),
-                threads: STR_THREADS,
-            },
-            Self::M8 => Shape::Grid {
-                across: out_cols.div_ceil(STR_WARPS),
-                down: m.div_ceil(8),
-                threads: STR_THREADS,
-            },
-            Self::M16 => Shape::Grid {
-                across: out_cols.div_ceil(16),
-                down: m.div_ceil(16),
-                threads: M16_THREADS,
-            },
-            Self::Hc4Tc => Shape::Grid {
-                across: out_cols.div_ceil(32),
-                down: m.div_ceil(64),
-                threads: MM_TC_THREADS,
-            },
-            Self::Hc4128Tc => Shape::Grid {
-                across: out_cols.div_ceil(32),
-                down: m.div_ceil(128),
-                threads: MM_TC_THREADS,
-            },
-            Self::Mm128Tc => Shape::Grid {
-                across: out_cols.div_ceil(128),
-                down: m.div_ceil(128),
-                threads: MM_TC_THREADS,
-            },
-            Self::Tc if hc_mix => Shape::Grid {
-                across: out_cols.div_ceil(64),
-                down: m.div_ceil(64),
-                threads: TC_THREADS,
-            },
-            Self::Tc => Shape::Grid {
-                across: out_cols.div_ceil(128),
-                down: m.div_ceil(64),
-                threads: MM_TC_THREADS,
-            },
+            Self::M1 => Shape::grid((out_cols.div_ceil(STR_WARPS), m), STR_THREADS),
+            Self::M4 => Shape::grid((out_cols.div_ceil(STR_WARPS), m.div_ceil(4)), STR_THREADS),
+            Self::M8 => Shape::grid((out_cols.div_ceil(STR_WARPS), m.div_ceil(8)), STR_THREADS),
+            Self::M16 => Shape::grid((out_cols.div_ceil(16), m.div_ceil(16)), M16_THREADS),
+            Self::Hc4Tc => Shape::grid((out_cols.div_ceil(32), m.div_ceil(64)), MM_TC_THREADS),
+            Self::Hc4128Tc => Shape::grid((out_cols.div_ceil(32), m.div_ceil(128)), MM_TC_THREADS),
+            Self::Mm128Tc => Shape::grid((out_cols.div_ceil(128), m.div_ceil(128)), MM_TC_THREADS),
+            Self::Tc if hc_mix => Shape::grid((out_cols.div_ceil(64), m.div_ceil(64)), TC_THREADS),
+            Self::Tc => Shape::grid((out_cols.div_ceil(128), m.div_ceil(64)), MM_TC_THREADS),
         }
     }
 }
@@ -203,17 +167,13 @@ fn elem_bytes(bf16: bool, elems: usize) -> f64 {
 }
 
 pub(crate) fn check_bounds(m: usize, out_cols: usize, k: usize, hc: usize) -> Option<()> {
-    if m == 0
-        || out_cols == 0
-        || k == 0
-        || hc == 0
-        || hc > MAX_HC
-        || m > MAX_M
-        || out_cols > MAX_N
-        || k > MAX_K
-        || !k.is_multiple_of(32)
-        || !out_cols.is_multiple_of(16)
-    {
+    let ok = (1..=MAX_M).contains(&m)
+        && (1..=MAX_N).contains(&out_cols)
+        && (1..=MAX_K).contains(&k)
+        && (1..=MAX_HC).contains(&hc)
+        && k.is_multiple_of(32)
+        && out_cols.is_multiple_of(16);
+    if !ok {
         return None;
     }
     let total_w = out_cols.checked_mul(hc)?;
@@ -232,17 +192,27 @@ pub(crate) fn check_bounds(m: usize, out_cols: usize, k: usize, hc: usize) -> Op
     Some(())
 }
 
+pub(crate) fn check_grid(grid: Shape) -> Option<()> {
+    let Shape::Grid { across, down, .. } = grid else {
+        return None;
+    };
+    i32::try_from(across).ok()?;
+    u16::try_from(down).ok()?;
+    u32::try_from(across.checked_mul(down)?).ok()?;
+    Some(())
+}
+
 /// Fused MXFP8 HyperConn up-projection, sigmoid gate, and stream mean.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = "cuda_hc_up_mix_mxfp8",
     sizes = [self.m, self.hc, self.h, self.k],
-    work = self.m * self.hc * self.h * self.k,
+    work = (self.m as f64) * (self.hc as f64) * (self.h as f64) * (self.k as f64),
     guess = GUESS * 0.15,
     order = Order::PerConfig,
     needs = Needs {
         bf16_tile: true,
-        ..needs(Backend::Cuda, self.mode.smem(true), self.mode.threads(true))
+        ..needs(Backend::Cuda, self.mode.smem(true, self.blackwell), self.mode.threads(true))
     },
     accepts = hc_accepts,
     emits = x_accepts(self.flags & FLAG_Y_BF16 != 0, form),
@@ -250,7 +220,7 @@ pub(crate) fn check_bounds(m: usize, out_cols: usize, k: usize, hc: usize) -> Op
     launches = hc_launches,
     shape = self.mode.grid(self.m, self.h, true),
     load = hc_load,
-    load_key = load_key((self.m, self.hc, self.h, self.k, self.flags, self.mode, self.tune)),
+    load_key = load_key((self.m, self.hc, self.h, self.k, self.flags, self.mode, self.blackwell, self.tune)),
     row_slice = (m, 1, 1, 5, 0, 0),
 )]
 struct HcUpMixMx8 {
@@ -260,6 +230,7 @@ struct HcUpMixMx8 {
     k: usize,
     flags: u32,
     mode: ExecMode,
+    blackwell: bool,
     form: &'static dyn Stored,
     tune: base::Tune,
 }
@@ -282,9 +253,8 @@ fn hc_launches(k: &HcUpMixMx8, step: &Step) -> Vec<Launch> {
 fn shared_load(
     mode: ExecMode,
     grid: Shape,
-    k: usize,
-    hc: usize,
-    hc_mix: bool,
+    (k, hc): (usize, usize),
+    (hc_mix, blackwell): (bool, bool),
     reads: Vec<f64>,
     written: f64,
 ) -> Option<Load> {
@@ -296,46 +266,40 @@ fn shared_load(
     else {
         return None;
     };
+    let tc_ops = |flops: usize, w: usize| {
+        let mut o = Ops {
+            loads: 1.0,
+            width: 16.0,
+            fresh: 1.0,
+            ..Ops::default()
+        };
+        if blackwell {
+            o.fp8_flops = (flops / threads) as f64;
+        } else {
+            (o.bf16_flops, o.e4m3) = ((flops / threads) as f64, (w / threads) as f64);
+        }
+        o
+    };
     let (trips, trip) = match mode {
-        ExecMode::Hc4128Tc | ExecMode::Mm128Tc => (
-            k.div_ceil(64) as f64,
-            Ops {
-                fp8_flops: (2 * 128 * 128 * 64 / threads) as f64,
-                loads: 1.0,
-                width: 16.0,
-                fresh: 1.0,
-                ..Ops::default()
-            },
-        ),
-        ExecMode::Hc4Tc | ExecMode::Tc if !hc_mix || mode == ExecMode::Hc4Tc => (
-            k.div_ceil(64) as f64,
-            Ops {
-                fp8_flops: (2 * 64 * 128 * 64 / threads) as f64,
-                loads: 1.0,
-                width: 16.0,
-                fresh: 1.0,
-                ..Ops::default()
-            },
-        ),
+        ExecMode::Hc4128Tc | ExecMode::Mm128Tc => {
+            let mut o = tc_ops(2 * 128 * 128 * 64, 128 * 64);
+            let fl = if blackwell { 72.0 } else { 328.0 };
+            (o.float, o.int, o.loads, o.shared, o.held) = (fl, 48.0, 7.0, 13.0, 128.0);
+            ((k / 32) as f64 * 0.5, o)
+        }
+        ExecMode::Hc4Tc | ExecMode::Tc if !hc_mix || mode == ExecMode::Hc4Tc => {
+            let mut o = tc_ops(2 * 64 * 128 * 64, 128 * 64);
+            let fl = if blackwell { 36.0 } else { 164.0 };
+            (o.float, o.int, o.loads, o.shared, o.held) = (fl, 24.0, 4.0, 7.0, 126.0);
+            ((k / 32) as f64 * 0.5, o)
+        }
         ExecMode::Tc => (
             (hc * k.div_ceil(128)) as f64,
-            Ops {
-                fp8_flops: (2 * 64 * 64 * 128 / threads) as f64,
-                loads: 1.0,
-                width: 16.0,
-                fresh: 1.0,
-                ..Ops::default()
-            },
+            tc_ops(2 * 64 * 64 * 128, 64 * 128),
         ),
         ExecMode::M16 => (
             (hc * k.div_ceil(128)) as f64,
-            Ops {
-                fp8_flops: (2 * 16 * 16 * 128 / threads) as f64,
-                loads: 1.0,
-                width: 16.0,
-                fresh: 1.0,
-                ..Ops::default()
-            },
+            tc_ops(2 * 16 * 16 * 128, 16 * 128),
         ),
         _ => (
             (hc as f64) * (k as f64 / 512.0).max(1.0),
@@ -352,12 +316,12 @@ fn shared_load(
     Some(Load {
         threads: across * down * threads,
         group: threads,
+        group_bytes: mode.smem(hc_mix, blackwell) as f64,
         trips,
         trip,
         reads,
         written,
         flight: 512.0,
-        ..Load::default()
     })
 }
 
@@ -369,9 +333,8 @@ fn hc_load(k: &HcUpMixMx8, _: usize) -> Option<Load> {
     shared_load(
         k.mode,
         k.mode.grid(k.m, k.h, true),
-        k.k,
-        k.hc,
-        true,
+        (k.k, k.hc),
+        (true, k.blackwell),
         vec![w_bytes, x_bytes, hn_bytes],
         y_bytes,
     )
@@ -382,12 +345,12 @@ fn hc_load(k: &HcUpMixMx8, _: usize) -> Option<Load> {
 #[launch(
     name = "cuda_mm_mxfp8_k32",
     sizes = [self.m, self.n, self.k],
-    work = self.m * self.n * self.k,
+    work = (self.m as f64) * (self.n as f64) * (self.k as f64),
     guess = GUESS * 0.15,
     order = Order::PerConfig,
     needs = Needs {
         bf16_tile: true,
-        ..needs(Backend::Cuda, self.mode.smem(false), self.mode.threads(false))
+        ..needs(Backend::Cuda, self.mode.smem(false, self.blackwell), self.mode.threads(false))
     },
     accepts = weight_x_accepts(input, self.flags & FLAG_X_BF16 != 0, self.form, form),
     emits = x_accepts(self.flags & FLAG_Y_BF16 != 0, form),
@@ -395,7 +358,7 @@ fn hc_load(k: &HcUpMixMx8, _: usize) -> Option<Load> {
     launches = mm_launches,
     shape = self.mode.grid(self.m, self.n, false),
     load = mm_load,
-    load_key = load_key((self.m, self.n, self.k, self.flags, self.mode, self.tune)),
+    load_key = load_key((self.m, self.n, self.k, self.flags, self.mode, self.blackwell, self.tune)),
 )]
 struct MmMx8K32 {
     m: usize,
@@ -403,6 +366,7 @@ struct MmMx8K32 {
     k: usize,
     flags: u32,
     mode: ExecMode,
+    blackwell: bool,
     form: &'static dyn Stored,
     tune: base::Tune,
 }
@@ -420,9 +384,8 @@ fn mm_load(k: &MmMx8K32, _: usize) -> Option<Load> {
     shared_load(
         k.mode,
         k.mode.grid(k.m, k.n, false),
-        k.k,
-        1,
-        false,
+        (k.k, 1),
+        (false, k.blackwell),
         vec![w_bytes, x_bytes],
         y_bytes,
     )
@@ -537,6 +500,7 @@ fn propose_hc_up(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Dr
         let target = plan_target(tree, m);
         let dispatch = DispatchTune::at(&tree.knobs, target);
         let mode = ExecMode::pick(m, hc, allow_tc, true, dispatch.m128_min_rows());
+        check_grid(mode.grid(m, h, true))?;
         let kernel = HcUpMixMx8 {
             m,
             hc,
@@ -544,6 +508,7 @@ fn propose_hc_up(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Dr
             k,
             flags,
             mode,
+            blackwell: crate::sm120(&tree.chip),
             form: up_node.form,
             tune: port.tune(&tree.knobs, &target),
         };
@@ -563,12 +528,14 @@ fn propose_mm_k32(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let target = plan_target(tree, site.m);
     let dispatch = DispatchTune::at(&tree.knobs, target);
     let mode = ExecMode::pick(site.m, 1, allow_tc, false, dispatch.m128_min_rows());
+    check_grid(mode.grid(site.m, site.n, false))?;
     let kernel = MmMx8K32 {
         m: site.m,
         n: site.n,
         k: site.k,
         flags,
         mode,
+        blackwell: crate::sm120(&tree.chip),
         form: site.form,
         tune: PORT.tune(&tree.knobs, &target),
     };
