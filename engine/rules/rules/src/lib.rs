@@ -12,6 +12,7 @@ use tessera_device_linear as _;
 use tessera_intel_linear as _;
 use tessera_kernels as _;
 use tessera_linear as _;
+pub(crate) use tessera_lower::plan_target;
 use tessera_metal_attention as _;
 use tessera_metal_kernels as _;
 use tessera_metal_linear as _;

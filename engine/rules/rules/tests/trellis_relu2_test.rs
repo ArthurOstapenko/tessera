@@ -1,5 +1,6 @@
 //! Tests for fused CUDA decode ReLU^2 MoE.
 
+mod scope;
 use tessera_device::{Backend, flatten_for};
 use tessera_gpukit::backend::Backend as GpuBackend;
 use tessera_gpukit::testing::gpu_required;
@@ -94,6 +95,18 @@ fn make_dev(
     dev.as_rank(rank)
         .ranked(mesh)
         .zoned(Cluster::mesh(ranks, ZoneKind::Gpu))
+}
+
+fn k2_dev(plat: &Platform, ranks: usize, rank: u32) -> Device {
+    make_dev(
+        plat,
+        "trellis_k2_mul1",
+        "trellis_k2_mul1",
+        true,
+        Compute::Bf16,
+        ranks,
+        rank,
+    )
 }
 
 fn push_wt(g: &mut Graph, path: &[&str], shape: Vec<DimExpr>) -> NodeId {
@@ -278,13 +291,32 @@ fn drop_all_reduce(mut g: Graph) -> Graph {
     g
 }
 
+const UP: &str = "picked_trellis_r2_dec_up";
+const DN: &str = "picked_trellis_r2_dec_down";
+const GRP: &str = "picked_trellis_r2_pf_group";
+
+fn gb10() -> Platform {
+    gpu_plat("sm_121", "NVIDIA GB10", 48, 273e9, true)
+}
+
+fn shard4(g: &Graph, mode: MoeShard) -> Graph {
+    drop_all_reduce(
+        shard_mode(g, &Parts::even(4), &|_, _, _, _| true, mode)
+            .unwrap()
+            .graph,
+    )
+}
+
+fn step_of<'a>(plan: &'a Plan, name: &str) -> &'a tessera_lower::Step {
+    plan.steps.iter().find(|s| s.kernel.name() == name).unwrap()
+}
+
 fn names_of(plan: &Plan) -> Vec<&'static str> {
     plan.steps.iter().map(|s| s.kernel.name()).collect()
 }
 
 fn entry_of<'a>(plan: &'a Plan, name: &str) -> &'a str {
-    let step = plan.steps.iter().find(|s| s.kernel.name() == name).unwrap();
-    match step.kernel.source() {
+    match step_of(plan, name).kernel.source() {
         Source::Fixed { entry, .. } => entry,
         _ => panic!("non-Fixed source for {name}"),
     }
@@ -292,14 +324,9 @@ fn entry_of<'a>(plan: &'a Plan, name: &str) -> &'a str {
 
 fn assert_dec_picked(plan: &Plan, grouped: Option<bool>, tag: &str) {
     let ns = names_of(plan);
-    assert!(ns.contains(&"picked_trellis_r2_dec_up"), "{tag}: {ns:?}");
-    assert!(ns.contains(&"picked_trellis_r2_dec_down"), "{tag}: {ns:?}");
+    assert!(ns.contains(&UP) && ns.contains(&DN), "{tag}: {ns:?}");
     if let Some(g) = grouped {
-        assert_eq!(
-            ns.contains(&"picked_trellis_r2_pf_group"),
-            g,
-            "{tag}: {ns:?}"
-        );
+        assert_eq!(ns.contains(&GRP), g, "{tag}: {ns:?}");
     }
     assert!(
         !ns.iter()
@@ -311,18 +338,9 @@ fn assert_dec_picked(plan: &Plan, grouped: Option<bool>, tag: &str) {
 #[test]
 fn dec_ergo_shards() {
     let base = build_relu2_graph(DecSpec::ergo());
-    let tp = drop_all_reduce(
-        shard_mode(&base, &Parts::even(4), &|_, _, _, _| true, MoeShard::Tp)
-            .unwrap()
-            .graph,
-    );
-    let ep = drop_all_reduce(
-        shard_mode(&base, &Parts::even(4), &|_, _, _, _| true, MoeShard::Ep)
-            .unwrap()
-            .graph,
-    );
+    let (tp, ep) = (shard4(&base, MoeShard::Tp), shard4(&base, MoeShard::Ep));
     let plats = [
-        ("gb10", gpu_plat("sm_121", "NVIDIA GB10", 48, 273e9, true)),
+        ("gb10", gb10()),
         (
             "sm120",
             gpu_plat("sm_120", "NVIDIA sm_120", 170, 1792e9, true),
@@ -330,15 +348,7 @@ fn dec_ergo_shards() {
     ];
     for (pname, plat) in plats {
         for (sname, g, rank) in [("ep-r0", &ep, 0u32), ("ep-r1", &ep, 1)] {
-            let dev = make_dev(
-                &plat,
-                "trellis_k2_mul1",
-                "trellis_k2_mul1",
-                true,
-                Compute::Bf16,
-                4,
-                rank,
-            );
+            let dev = k2_dev(&plat, 4, rank);
             for (rows, grouped, want_sk, want_up, want_dn) in [
                 (
                     1u64,
@@ -366,24 +376,22 @@ fn dec_ergo_shards() {
                     want_dn,
                     "{tag}"
                 );
-                let up_step = plan
-                    .steps
-                    .iter()
-                    .find(|s| s.kernel.name() == "picked_trellis_r2_dec_up")
-                    .unwrap();
-                assert_eq!(up_step.kernel.sizes()[3], want_sk, "{tag}");
+                let step = |n| plan.steps.iter().find(|s| s.kernel.name() == n).unwrap();
+                assert_eq!(
+                    step("picked_trellis_r2_dec_up").kernel.sizes()[3],
+                    want_sk,
+                    "{tag}"
+                );
                 if matches!(rows, 2 | 4) {
-                    let grp = plan
-                        .steps
-                        .iter()
-                        .find(|s| s.kernel.name() == "picked_trellis_r2_pf_group")
-                        .unwrap();
-                    assert_eq!(grp.kernel.sizes()[2], 4, "{tag}");
+                    assert_eq!(
+                        step("picked_trellis_r2_pf_group").kernel.sizes()[2],
+                        4,
+                        "{tag}"
+                    );
                 }
             }
             for rows in [73u64, 74, 191, 192] {
-                let over = lower(g, 0, &[(Rows, rows)], &dev).unwrap();
-                let over_names = names_of(&over);
+                let over_names = names_of(&lower(g, 0, &[(Rows, rows)], &dev).unwrap());
                 assert!(
                     !over_names.contains(&"picked_trellis_r2_dec_up")
                         && over_names.contains(&"picked_trellis_r2_pf_up"),
@@ -408,15 +416,7 @@ fn dec_ergo_shards() {
             }
         }
 
-        let tp_dev = make_dev(
-            &plat,
-            "trellis_k2_mul1",
-            "trellis_k2_mul1",
-            true,
-            Compute::Bf16,
-            4,
-            0,
-        );
+        let tp_dev = k2_dev(&plat, 4, 0);
         let tp_rows: &[(u64, bool)] = if pname == "gb10" {
             &[(1, false), (4, true)]
         } else {
@@ -424,12 +424,14 @@ fn dec_ergo_shards() {
         };
         for &(rows, grouped) in tp_rows {
             let tag = format!("{pname}/tp-r0/r={rows}");
-            let plan = lower(&tp, 0, &[(Rows, rows)], &tp_dev).unwrap();
-            assert_dec_picked(&plan, Some(grouped), &tag);
+            assert_dec_picked(
+                &lower(&tp, 0, &[(Rows, rows)], &tp_dev).unwrap(),
+                Some(grouped),
+                &tag,
+            );
         }
         for rows in [73u64, 74, 191, 192] {
-            let over = lower(&tp, 0, &[(Rows, rows)], &tp_dev).unwrap();
-            let over_names = names_of(&over);
+            let over_names = names_of(&lower(&tp, 0, &[(Rows, rows)], &tp_dev).unwrap());
             assert!(
                 !over_names.contains(&"picked_trellis_r2_dec_up")
                     && over_names.contains(&"picked_trellis_r2_pf_up"),
@@ -441,16 +443,7 @@ fn dec_ergo_shards() {
 
 #[test]
 fn dec_dual_up() {
-    let plat = gpu_plat("sm_121", "NVIDIA GB10", 48, 273e9, true);
-    let dev = make_dev(
-        &plat,
-        "trellis_k2_mul1",
-        "trellis_k2_mul1",
-        true,
-        Compute::Bf16,
-        1,
-        0,
-    );
+    let dev = k2_dev(&gb10(), 1, 0);
 
     // Chunks=12 (ffn=1536) enables dual_up when split_k=1.
     let g12 = build_relu2_graph(DecSpec {
@@ -465,36 +458,16 @@ fn dec_dual_up() {
         .set("picked_trellis_relu2_decode:up_split_k", 1)
         .unwrap();
     let p12 = lower(&g12, 0, &[(Rows, 4)], &dual_dev).unwrap();
-    assert_eq!(
-        names_of(&p12),
-        vec![
-            "picked_trellis_r2_pf_group",
-            "picked_trellis_r2_dec_up",
-            "picked_trellis_r2_dec_down"
-        ]
-    );
-    assert_eq!(
-        entry_of(&p12, "picked_trellis_r2_dec_up"),
-        "r2c_dec_up2_k2_mul1"
-    );
+    assert_eq!(names_of(&p12), vec![GRP, UP, DN]);
+    assert_eq!(entry_of(&p12, UP), "r2c_dec_up2_k2_mul1");
 
     let g = build_relu2_graph(DecSpec {
         tail: false,
         ..DecSpec::tiny()
     });
     let p_grp = lower(&g, 0, &[(Rows, 16)], &dev).unwrap();
-    assert_eq!(
-        names_of(&p_grp),
-        vec![
-            "picked_trellis_r2_pf_group",
-            "picked_trellis_r2_dec_up",
-            "picked_trellis_r2_dec_down"
-        ]
-    );
-    assert_eq!(
-        entry_of(&p_grp, "picked_trellis_r2_dec_up"),
-        "r2c_dec_up_k2_mul1"
-    );
+    assert_eq!(names_of(&p_grp), vec![GRP, UP, DN]);
+    assert_eq!(entry_of(&p_grp, UP), "r2c_dec_up_k2_mul1");
 
     let mut ungrp = dev.clone();
     ungrp
@@ -503,28 +476,14 @@ fn dec_dual_up() {
         .unwrap();
     assert_eq!(
         names_of(&lower(&g, 0, &[(Rows, 16)], &ungrp).unwrap()),
-        vec!["picked_trellis_r2_dec_up", "picked_trellis_r2_dec_down"]
+        vec![UP, DN]
     );
 }
 
 #[test]
 fn dec_ergo_split_k() {
-    let base = build_relu2_graph(DecSpec::ergo());
-    let ep = drop_all_reduce(
-        shard_mode(&base, &Parts::even(4), &|_, _, _, _| true, MoeShard::Ep)
-            .unwrap()
-            .graph,
-    );
-    let plat = gpu_plat("sm_121", "NVIDIA GB10", 48, 273e9, true);
-    let dev = make_dev(
-        &plat,
-        "trellis_k2_mul1",
-        "trellis_k2_mul1",
-        true,
-        Compute::Bf16,
-        4,
-        0,
-    );
+    let ep = shard4(&build_relu2_graph(DecSpec::ergo()), MoeShard::Ep);
+    let dev = k2_dev(&gb10(), 4, 0);
     let cases = [
         (1u64, 3usize, "r2c_dec_up_k2_mul1", "r2c_dec_dn1_k2_mul1"),
         (5, 3, "r2c_dec_up_k2_mul1", "r2c_dec_dn1_k2_mul1"),
@@ -541,14 +500,12 @@ fn dec_ergo_split_k() {
         let p = lower(&ep, 0, &[(Rows, rows)], &dev).unwrap();
         let tag = format!("gb10/ep-r0/r={rows}");
         assert_dec_picked(&p, Some(rows > 1), &tag);
-        let up = p
-            .steps
-            .iter()
-            .find(|s| s.kernel.name() == "picked_trellis_r2_dec_up")
-            .unwrap();
-        assert_eq!(up.kernel.sizes()[3], want_sk, "{tag}");
-        assert_eq!(entry_of(&p, "picked_trellis_r2_dec_up"), want_up, "{tag}");
-        assert_eq!(entry_of(&p, "picked_trellis_r2_dec_down"), want_dn, "{tag}");
+        assert_eq!(step_of(&p, UP).kernel.sizes()[3], want_sk, "{tag}");
+        assert_eq!(
+            (entry_of(&p, UP), entry_of(&p, DN)),
+            (want_up, want_dn),
+            "{tag}"
+        );
     }
     for (label, dims) in [
         ("blk_per_lt_12", [256, 8, 1024, 4096]),
@@ -558,18 +515,12 @@ fn dec_ergo_split_k() {
             dims,
             ..DecSpec::ergo()
         });
-        let ep_neg = drop_all_reduce(
-            shard_mode(&g, &Parts::even(4), &|_, _, _, _| true, MoeShard::Ep)
-                .unwrap()
-                .graph,
+        let p = lower(&shard4(&g, MoeShard::Ep), 0, &[(Rows, 24)], &dev).unwrap();
+        assert_eq!(
+            step_of(&p, UP).kernel.sizes()[3],
+            1,
+            "gb10/ep-r0/r=24/{label}"
         );
-        let p = lower(&ep_neg, 0, &[(Rows, 24)], &dev).unwrap();
-        let up = p
-            .steps
-            .iter()
-            .find(|s| s.kernel.name() == "picked_trellis_r2_dec_up")
-            .unwrap();
-        assert_eq!(up.kernel.sizes()[3], 1, "gb10/ep-r0/r=24/{label}");
     }
 }
 
@@ -612,15 +563,7 @@ fn dec_format_guards() {
         extra_reader: true,
         ..DecSpec::tiny()
     });
-    let dev = make_dev(
-        &plat,
-        "trellis_k2_mul1",
-        "trellis_k2_mul1",
-        true,
-        Compute::Bf16,
-        1,
-        0,
-    );
+    let dev = k2_dev(&plat, 1, 0);
     for r in [1u64, 4, 32] {
         assert!(
             !names_of(&lower(&g_extra, 0, &[(Rows, r)], &dev).unwrap())
@@ -873,92 +816,66 @@ fn dec_shard_fallback_zeros() {
 
 #[test]
 fn dec_ergo_knobs() {
-    let g = build_relu2_graph(DecSpec::tiny());
-    let plat = gpu_plat("sm_121", "NVIDIA GB10", 48, 273e9, true);
-    let inspect = |form: &str, specs: &[&str]| -> [(String, u64, u32); 2] {
+    let (g, plat) = (build_relu2_graph(DecSpec::tiny()), gb10());
+    let inspect = |form: &str, spec: &str| -> [(String, u64, u32); 2] {
         let mut dev = make_dev(&plat, form, form, true, Compute::Bf16, 1, 0);
-        for spec in specs {
-            dev.knobs.parse(spec).unwrap();
+        if !spec.is_empty() {
+            dev.knobs
+                .parse(&format!("picked_trellis_relu2_decode:{spec}"))
+                .unwrap();
         }
         let plan = lower(&g, 0, &[(Rows, 16)], &dev).unwrap();
-        ["picked_trellis_r2_dec_up", "picked_trellis_r2_dec_down"].map(|name| {
-            let step = plan
-                .steps
-                .iter()
-                .find(|s| s.kernel.name() == name)
-                .unwrap_or_else(|| panic!("missing {name} for {form} {specs:?}"));
+        [UP, DN].map(|name| {
+            let step = step_of(&plan, name);
             let Source::Fixed { text, .. } = step.kernel.source() else {
                 panic!("expected fixed source");
             };
-            let prefix = text[Backend::Cuda]
+            let pre: Vec<_> = text[Backend::Cuda]
                 .lines()
                 .take_while(|l| l.starts_with("#define "))
-                .collect::<Vec<_>>()
-                .join("\n");
-            let launches = step.launches();
-            let Some(Arg::Value(raw)) = launches[0].args.last() else {
-                panic!("expected flags arg");
+                .collect();
+            let flags = match step.launches()[0].args.last() {
+                Some(Arg::Value(raw)) => u32::from_le_bytes(raw.as_slice().try_into().unwrap()),
+                _ => panic!("expected flags arg"),
             };
-            let flags = u32::from_le_bytes(raw.as_slice().try_into().unwrap());
-            (prefix, step.kernel.load_key().unwrap(), flags)
+            (pre.join("\n"), step.kernel.load_key().unwrap(), flags)
         })
     };
 
     // Default keeps the base `decode.cu` prefix defines.
-    let def_k2 = inspect("trellis_k2_mul1", &[]);
+    let def_k2 = inspect("trellis_k2_mul1", "");
     for (pre, _, _) in &def_k2 {
-        for m in [
-            "R2_DEC_EVICT",
-            "R2_DEC_K2_BLK",
-            "R2_DEC_K3_BLK",
-            "R2_DEC_GEN_BLK",
-        ] {
-            assert!(!pre.contains(m), "unexpected default define {m} in {pre}");
+        for m in ["EVICT", "K2_BLK", "K3_BLK", "GEN_BLK"] {
+            assert!(!pre.contains(&format!("R2_DEC_{m}")), "{m} in {pre}");
         }
     }
+    let ev0 = inspect("trellis_k2_mul1", "evict=0");
+    assert!(ev0[0].0.contains("#define R2_DEC_EVICT 0") && ev0[0].1 != def_k2[0].1);
+    assert!(ev0[1].0.contains("#define R2_DEC_EVICT 0") && ev0[1].1 != def_k2[1].1);
+    let (bm4, bm8) = (
+        inspect("trellis_k2_mul1", "bm=4"),
+        inspect("trellis_k2_mul1", "bm=8"),
+    );
+    assert!(bm4[0].2 & (1 << 8) != 0 && bm8[0].2 & (1 << 8) == 0 && bm4[0].1 != bm8[0].1);
 
-    // `evict=0` emits `R2_DEC_EVICT 0` and updates `load_key`.
-    let ev0 = inspect("trellis_k2_mul1", &["picked_trellis_relu2_decode:evict=0"]);
-    for i in 0..2 {
-        assert!(ev0[i].0.contains("#define R2_DEC_EVICT 0"));
-        assert_ne!(ev0[i].1, def_k2[i].1);
+    // Block overrides and k2_gen cap to 2.
+    for (form, spec, want, both) in [
+        ("trellis_k2_mul1", "k2_min_blocks=4", "K2_BLK 4", true),
+        ("trellis_k3_mul1", "k3_min_blocks=4", "K3_BLK 4", false),
+        ("trellis_k4_mul1", "gen_min_blocks=3", "GEN_BLK 3", false),
+        ("trellis_k1p5_pmcgx", "gen_min_blocks=3", "GEN_BLK 2", true),
+    ] {
+        let (def, got) = (inspect(form, ""), inspect(form, spec));
+        let tag = format!("#define R2_DEC_{want}");
+        assert!(!def[0].0.contains(&tag) && got[0].0.contains(&tag) && got[0].1 != def[0].1);
+        assert!(!both || got[1].0.contains(&tag));
     }
-
-    // `bm=4` toggles `R2_BM4` and updates `load_key`.
-    let bm4 = inspect("trellis_k2_mul1", &["picked_trellis_relu2_decode:bm=4"]);
-    let bm8 = inspect("trellis_k2_mul1", &["picked_trellis_relu2_decode:bm=8"]);
-    assert_ne!(bm4[0].2 & (1 << 8), 0);
-    assert_eq!(bm8[0].2 & (1 << 8), 0);
-    assert_ne!(bm4[0].1, bm8[0].1);
-
-    // k2_min_blocks=4, k3_min_blocks=4, gen_min_blocks=3, and k2_gen cap to 2.
-    let k2_mb = inspect(
-        "trellis_k2_mul1",
-        &["picked_trellis_relu2_decode:k2_min_blocks=4"],
+    scope::off(
+        g,
+        16,
+        32,
+        &k2_dev(&plat, 1, 0),
+        "picked_trellis_relu2_decode:max_rows=1",
+        "",
     );
-    assert!(k2_mb[0].0.contains("#define R2_DEC_K2_BLK 4"));
-    assert!(k2_mb[1].0.contains("#define R2_DEC_K2_BLK 4"));
-    assert_ne!(k2_mb[0].1, def_k2[0].1);
-
-    let def_k3 = inspect("trellis_k3_mul1", &[]);
-    let k3_mb = inspect(
-        "trellis_k3_mul1",
-        &["picked_trellis_relu2_decode:k3_min_blocks=4"],
-    );
-    assert!(!def_k3[0].0.contains("R2_DEC_K3_BLK"));
-    assert!(k3_mb[0].0.contains("#define R2_DEC_K3_BLK 4"));
-    assert_ne!(k3_mb[0].1, def_k3[0].1);
-
-    let gen_mb = inspect(
-        "trellis_k4_mul1",
-        &["picked_trellis_relu2_decode:gen_min_blocks=3"],
-    );
-    assert!(gen_mb[0].0.contains("#define R2_DEC_GEN_BLK 3"));
-
-    let k2gen_mb = inspect(
-        "trellis_k1p5_pmcgx",
-        &["picked_trellis_relu2_decode:gen_min_blocks=3"],
-    );
-    assert!(k2gen_mb[0].0.contains("#define R2_DEC_GEN_BLK 2"));
-    assert!(k2gen_mb[1].0.contains("#define R2_DEC_GEN_BLK 2"));
 }

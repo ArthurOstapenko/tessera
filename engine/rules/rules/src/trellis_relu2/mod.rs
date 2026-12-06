@@ -5,7 +5,6 @@ use tessera_cuda_rocm_trellis::dtr_needs;
 use tessera_device::{cuda_rule, f32_only};
 use tessera_graph::Order;
 use tessera_linear::io::{BLOCK, THREADS, x_accepts};
-use tessera_lower::module::Target;
 use tessera_lower::{
     Arg, Draft, Kernel, Launch, Load, Read, Shape, Source, Step, T, Tree, form::Load as Stored,
 };
@@ -555,13 +554,7 @@ fn dec_dn_load(k: &Relu2DecDown, _: usize) -> Option<Load> {
 /// Fuses decode rotated trellis 2-projection ReLU^2 MoE stages.
 fn propose_relu2_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let m = match_relu2_chain(tree, at, false)?;
-    let tune = DecodeRelu2Tune::at(
-        &tree.knobs,
-        Target {
-            rows: m.x_rows as u64,
-            chip: &tree.chip,
-        },
-    );
+    let tune = DecodeRelu2Tune::at(&tree.knobs, crate::plan_target(tree, m.x_rows));
     if m.x_rows > tune.max_rows() || m.total_rows >= m.pre_min {
         return None;
     }

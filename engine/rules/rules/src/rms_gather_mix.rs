@@ -405,11 +405,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if tree.elements(w) != outer * count || tree.elements(at) != outer * inner {
         return None;
     }
-    let target = tessera_lower::module::Target {
-        rows: outer as u64,
-        chip: &tree.chip,
-    };
-    let tune = Tune::at(&tree.knobs, target);
+    let tune = Tune::at(&tree.knobs, crate::plan_target(tree, outer));
     if outer < tune.min_rows(|| count) {
         return super::rms_scale_mix::propose_small(
             tree,

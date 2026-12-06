@@ -4,7 +4,6 @@ use crate::resid_gate::match_resid_gate;
 use tessera_device::{Backend, cuda_rule, needs};
 use tessera_graph::{Order, Stage};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, plain, writable};
-use tessera_lower::module::Target;
 use tessera_lower::{
     Arg, Draft, Kernel, Launch, Load, Ops, Shape, Source, Step, T, Term, Tree, load_key, sites,
 };
@@ -620,19 +619,10 @@ pub(crate) fn match_rgn(tree: &Tree, at: T) -> Option<(usize, usize, usize, Chai
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (len, rows, width, c) = match_rgn(tree, at)?;
-    let tune = ResidGateSmallTune::at(
-        &tree.knobs,
-        Target {
-            rows: rows as u64,
-            chip: &tree.chip,
-        },
-    );
-    if !check_bounds(rows, width, tune.max_rows()) {
-        return None;
-    }
-    let forms = chain_forms(tree, at, &c);
+    let max = ResidGateSmallTune::at(&tree.knobs, crate::plan_target(tree, rows)).max_rows();
+    check_bounds(rows, width, max).then_some(())?;
+    let (forms, reads) = (chain_forms(tree, at, &c), chain_reads(&c));
     let flags = pack_flags(&c, forms)?;
-    let reads = chain_reads(&c);
     let kernel = CudaResidGateSmall {
         rows,
         width,

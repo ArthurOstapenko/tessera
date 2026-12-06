@@ -4,7 +4,6 @@ use tessera_device::{Backend, cuda_prefixed, cuda_rule, needs, rocm_rule};
 use tessera_graph::{Act, Op, Order, Stage};
 use tessera_linear::gemv_epilogue;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
-use tessera_lower::module::Target;
 use tessera_lower::{
     Arg, Draft, GUESS, Kernel, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T, Term, Tree,
     load_key,
@@ -519,10 +518,7 @@ fn match_swiglu(tree: &Tree, at: T, rocm: bool) -> Option<Draft> {
         {
             continue;
         }
-        let target = Target {
-            rows: rows as u64,
-            chip: &tree.chip,
-        };
+        let target = crate::plan_target(tree, rows);
         let (base_warps, min_blocks, coop, max_groups, rocm_waves) = if rocm {
             let rt = RocmMultiTune::at(&tree.knobs, target);
             let c = rows == 1 && gk >= rt.coop_min_k() && gn <= rt.coop_max_n();
@@ -568,10 +564,7 @@ fn propose_with(tree: &Tree, at: T, rocm: bool) -> Option<Vec<Draft>> {
     let total_n: usize = group.iter().map(|s| s.n).sum();
     let rows = group[0].rows;
     let k = group[0].k;
-    let target = Target {
-        rows: rows as u64,
-        chip: &tree.chip,
-    };
+    let target = crate::plan_target(tree, rows);
     let (narrow, warps, min_blocks, coop, max_groups, rocm_waves) = if rocm {
         let rt = RocmMultiTune::at(&tree.knobs, target);
         let narrow = total_n <= rt.narrow_max_n() && k >= rt.narrow_min_k();

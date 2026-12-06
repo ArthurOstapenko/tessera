@@ -390,11 +390,7 @@ pub(super) fn propose_small(
     if !is_plain_float(xf) || !is_plain_float(sf) || !is_plain_float(wf) {
         return None;
     }
-    let target = tessera_lower::module::Target {
-        rows: outer as u64,
-        chip: &tree.chip,
-    };
-    let tune = Tune::at(&tree.knobs, target);
+    let tune = Tune::at(&tree.knobs, crate::plan_target(tree, outer));
     let max_rows = tune.max_rows(|| count.saturating_sub(1));
     if max_rows == 0 || outer > max_rows {
         return None;
