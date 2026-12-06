@@ -1,5 +1,6 @@
 #!/bin/sh
 # Formatting, then style, lint and simcheck through stickler,
+# then the `pub use` check for the merged lint crate,
 # then clippy on the crates that hold staged files.
 # stickler runs style first and stops at the first failure.
 # Style and simcheck run when `tools/scripts/stickler.sh fetch`
@@ -27,4 +28,5 @@ fi
 if $cargo; then tools/scripts/fmt-check.sh --all; fi
 perl "$(dirname "$0")/limit.pl" simcheck tools/scripts/stickler.sh run --staged \
     ${TESSERA_SIMCHECK_LIMIT:+--simcheck-seconds "$TESSERA_SIMCHECK_LIMIT"}
+if $cargo; then tools/scripts/reexport-check.sh; fi
 if $cargo; then tools/scripts/clippy-staged.sh; fi
