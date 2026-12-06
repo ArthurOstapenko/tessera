@@ -1,4 +1,18 @@
-use crate::testing::{engram_tables, ple_table, row};
+use crate::ple::{engram_tables, ple_table_in};
+
+fn row(slot: u32, token: u32, position: u32) -> Row {
+    Row {
+        slot,
+        token,
+        position,
+    }
+}
+
+fn ple_table(tag: &str) -> (Scratch, PleConfig) {
+    let dir = Scratch::new(tag);
+    let (_, cfg) = ple_table_in(&dir);
+    (dir, cfg)
+}
 use crate::{PleConfig, PleRowFormat, PleShard, PleStore, PleTable, Row};
 use std::path::Path;
 use tessera_graph::{Bf16, E4M3};
@@ -16,7 +30,7 @@ fn write_f32_table(path: &Path, rows: u32, dim: u32, val: impl Fn(u32, u32) -> f
 
 #[test]
 fn ple_slot_reuse() {
-    let (_, cfg) = ple_table();
+    let (_dir, cfg) = ple_table("ple-slot");
     let fresh = [row(0, 5, 0), row(0, 7, 1)];
     let want = PleStore::open(cfg.clone())
         .unwrap()
@@ -60,7 +74,7 @@ fn ple_slot_reuse() {
 
 #[test]
 fn ple_hash_orders() {
-    let (_, base) = ple_table();
+    let (_dir, base) = ple_table("ple-orders");
     let mut cfg = base.clone();
     cfg.tables[0].multipliers = vec![3, 5, 7, 11];
     cfg.tables[0].offsets = vec![0, 10, 20, 30, 40, 50];

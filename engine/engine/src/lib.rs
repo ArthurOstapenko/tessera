@@ -23,8 +23,6 @@ mod pick;
 #[cfg(test)]
 mod pick_test;
 mod ple;
-#[cfg(test)]
-mod ple_test;
 mod probe;
 mod ranks;
 #[cfg(test)]
@@ -44,7 +42,6 @@ pub use guide::{
     Allowed, Edit, FEW, Fault, Guide, Move, Penalties, Prefix, Program, Scoped, Stacked, Term,
 };
 pub use model::Model;
-pub use ple::{PleConfig, PleRowFormat, PleShard, PleStore, PleTable};
 pub use probe::{Launch, Probe};
 pub use sample::Sampling;
 pub use schedule::{Batch, Fair, Parked};
@@ -54,6 +51,7 @@ pub use tessera_engine_hooks::{
     Error, Event, Place, Read, Reason, Request, Row, Sink, ThinkLimit, VisualPrompt, VisualSpan,
     row_bucket,
 };
+pub use tessera_engine_hooks::{PleConfig, PleRowFormat, PleShard, PleStore, PleTable};
 pub use tessera_speculate::{
     BatchDFlash, BatchMtp, CostModel, DflyDrafter, DflySpeculate, Drafter, DualSelector,
     DualSpeculate, ModeTokens, MtpDrafter, MtpSpeculate, SpecLen, SpecStats, Speculate,

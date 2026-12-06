@@ -25,6 +25,9 @@ pub mod kept;
 mod kept_test;
 pub mod lanes;
 mod place;
+pub mod ple;
+#[cfg(test)]
+mod ple_test;
 pub mod sample;
 #[cfg(test)]
 mod sample_test;
@@ -47,6 +50,7 @@ pub use lanes::Lanes;
 pub use place::{
     Place, open_rank, resolve_activations, resolve_engine, resolve_for, stored_device,
 };
+pub use ple::{PleConfig, PleRowFormat, PleShard, PleStore, PleTable};
 pub use sample::{Sampler, ThinkLimit, Thought};
 pub use slot_snaps::{SlotSnaps, release_snaps};
 pub use taps::{Pick, TapsBuf, TapsIn, VerifyOut, VerifyRows};

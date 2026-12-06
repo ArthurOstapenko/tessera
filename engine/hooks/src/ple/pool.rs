@@ -365,7 +365,7 @@ impl StoreState {
         &mut self,
         rows: &[crate::Row],
         filled: usize,
-    ) -> Option<io::Result<tessera_mem::Tensor>> {
+    ) -> Option<io::Result<tessera_interp::Tensor>> {
         if !matches!(self, Self::Prefetch(_)) {
             return None;
         }
@@ -378,7 +378,7 @@ impl StoreState {
             *self = Self::Idle(done.inner);
             return Some(
                 done.result
-                    .map(|out| tessera_mem::Tensor::f32(vec![filled, width], out)),
+                    .map(|out| tessera_interp::Tensor::f32(vec![filled, width], out)),
             );
         }
         *self = Self::Idle(done.rollback());
@@ -478,34 +478,73 @@ impl super::PleStore {
     }
 }
 
-impl crate::Engine {
-    /// Warms the attached PLE cache for upcoming rows in background.
-    pub fn warm_ple(&mut self, rows: Vec<crate::Row>) {
-        if let Some(ple) = &mut self.ple {
-            ple.warm_cache(rows);
-        }
+/// Writes a small single-table BF16 PLE fixture into `dir`.
+pub fn ple_table_in(dir: &std::path::Path) -> (std::path::PathBuf, super::PleConfig) {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    std::fs::create_dir_all(dir).unwrap();
+    let path = dir.join(format!("ple-{id}.bin"));
+    let rows = 128usize;
+    let row_dim = 1usize;
+    let mut bytes = Vec::with_capacity(rows * row_dim * 2);
+    for r in 0..rows {
+        let v = ((r as f32) * 0.037).sin() * 0.2;
+        bytes.extend_from_slice(&tessera_graph::Bf16::from(v).0.to_le_bytes());
     }
+    std::fs::write(&path, &bytes).unwrap();
+    let table = super::PleTable {
+        shards: vec![super::PleShard::new(path.clone(), 0, rows as u64)],
+        format: super::PleRowFormat::Bf16,
+        multipliers: vec![100003, 200003, 300007],
+        offsets: (0..16).map(|h| h * 8).collect(),
+        vocab_sizes: vec![8; 16],
+        token_map: None,
+    };
+    (path, super::PleConfig::single(table, 15, row_dim, 64))
+}
 
-    /// Completes deferred `Role::Ple` feed tensors and records elapsed time.
-    pub(crate) fn fill_ple_feeds(
-        &mut self,
-        ple_feeds: &[usize],
-        rows: &[crate::Row],
-        filled: usize,
-        feeds: &mut [tessera_mem::Tensor],
-    ) -> Result<std::time::Duration, crate::Error> {
-        if ple_feeds.is_empty() {
-            return Ok(std::time::Duration::ZERO);
+/// Writes `n_tables` Engram PLE tables into `dir`.
+pub fn engram_tables(dir: &std::path::Path, n_tables: usize) -> super::PleConfig {
+    std::fs::create_dir_all(dir).unwrap();
+    let row_dim = 4usize;
+    let stride = 128usize;
+    let heads = 4usize;
+    let vocab_sizes = vec![7i64, 11, 13, 17];
+    let mut offsets = Vec::with_capacity(heads);
+    let mut total_rows = 0i64;
+    for &v in &vocab_sizes {
+        offsets.push(total_rows);
+        total_rows += v;
+    }
+    let mut tables = Vec::with_capacity(n_tables);
+    for t in 0..n_tables {
+        let path = dir.join(format!("engram_{t}.bin"));
+        let mut raw = vec![0u8; total_rows as usize * stride];
+        for r in 0..total_rows as usize {
+            let off = r * stride;
+            let scale = tessera_graph::Bf16::from(0.05 + (r % 7) as f32 * 0.02 + t as f32 * 0.01);
+            for d in 0..row_dim {
+                let v = (((r * 13 + d * 5 + t * 3) % 29) as f32 - 14.0) * 0.25;
+                raw[off + d] = tessera_graph::E4M3::from(v).0;
+            }
+            raw[off + row_dim..off + row_dim + 2].copy_from_slice(&scale.0.to_le_bytes());
         }
-        let t0 = std::time::Instant::now();
-        let ple = self.ple.as_mut().expect("ple store checked");
-        let out = ple.fill(rows, filled)?;
-        let dt = t0.elapsed();
-        self.runner.note("engine: ple", dt.as_secs_f64());
-        for &idx in &ple_feeds[1..] {
-            feeds[idx] = out.clone();
-        }
-        feeds[ple_feeds[0]] = out;
-        Ok(dt)
+        std::fs::write(&path, &raw).unwrap();
+        let token_map: Vec<i32> = (0..32).map(|i| (i * 3 + t as i32) % 23).collect();
+        tables.push(super::PleTable {
+            shards: vec![super::PleShard::new(path, 0, total_rows as u64)],
+            format: super::PleRowFormat::Fp8RowScale { stride },
+            multipliers: vec![101 + t as i64 * 2, 211 + t as i64 * 2, 307 + t as i64 * 2],
+            offsets: offsets.clone(),
+            vocab_sizes: vocab_sizes.clone(),
+            token_map: Some(token_map),
+        });
+    }
+    super::PleConfig {
+        tables,
+        pad_token: 31,
+        stop_at_eos: false,
+        row_dim,
+        cache_rows: 16,
     }
 }

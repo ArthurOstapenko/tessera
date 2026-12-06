@@ -87,12 +87,17 @@ fn ple_pool_worker_unwind() {
 
 #[test]
 fn warm_cache_hits() {
-    let (_tmp, mut cfg) = crate::testing::ple_table();
+    let dir = Scratch::new("ple-warm");
+    let (_, mut cfg) = super::ple_table_in(&dir);
     cfg.stop_at_eos = false;
     cfg.cache_rows = 256;
 
     // Simulate rejected drafts at pos 2, 3 left in history.
-    let r = crate::testing::row;
+    let r = |slot, token, position| crate::Row {
+        slot,
+        token,
+        position,
+    };
     let prev = [r(0, 10, 0), r(0, 20, 1), r(0, 30, 2), r(0, 40, 3)];
     let wrong = [r(0, 99, 2), r(0, 88, 3)];
     let actual = [r(0, 55, 2), r(0, 66, 3), r(0, 77, 4)];
