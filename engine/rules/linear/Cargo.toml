@@ -26,3 +26,4 @@ tessera-interp = { workspace = true }
 tessera-gpukit = { workspace = true }
 tessera-run = { workspace = true }
 tessera-trace = { workspace = true }
+tessera-rule-cases = { workspace = true }

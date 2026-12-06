@@ -11,6 +11,7 @@ mod gate_down;
 mod hc_mix;
 mod hc_post;
 mod hyper;
+mod matmul;
 mod matvec;
 mod mix;
 mod narrow;

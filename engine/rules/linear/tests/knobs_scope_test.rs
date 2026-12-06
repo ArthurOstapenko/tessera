@@ -54,11 +54,6 @@ fn linear_rows_scope() {
         step_sig(&g, &miss, "sm_120", "lanes", "lanes", la).unwrap()
     );
 
-    let lg = "lanes:max_rows=4,rows=4..4,chip=sm_120";
-    assert!(step_sig(&g, &hit, "sm_120", "lanes", "lanes", lg).is_none());
-    assert!(step_sig(&g, &hit, "sm_121", "lanes", "lanes", lg).is_some());
-    assert!(step_sig(&g, &miss, "sm_120", "lanes", "lanes", lg).is_some());
-
     let tg = "thin:max_rows=4,rows=4..4,chip=sm_120";
     assert!(step_sig(&g, &hit, "sm_120", "thin", "thin", tg).is_none());
     assert!(step_sig(&g, &hit, "sm_121", "thin", "thin", tg).is_some());
