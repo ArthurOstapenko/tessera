@@ -573,7 +573,7 @@ fn masked_topk_f32() {
     assert_eq!(mf(&sep, all, &p_bf, &two), f32_n);
     sep.nodes[3].op = row(&[]);
     assert_eq!(mf(&sep, all, &p_bf, &one), f32_n);
-    (sep.nodes[2].op, sep.nodes[2].ty) = (row(&[OwnRows, Causal]), own(f2(16)));
+    (sep.nodes[2].op, sep.nodes[2].ty) = (row(&[Causal, OwnRows]), own(f2(16)));
     (sep.nodes[3].op, sep.nodes[3].ty) = (row(&[GatherRows]), f2(16));
     sep.nodes[3].numerics = Some(Numerics {
         wire: Some(DType::Bf16),
