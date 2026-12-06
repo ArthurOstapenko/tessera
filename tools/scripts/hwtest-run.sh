@@ -6,7 +6,7 @@ suite="${1:-}"
 case "$suite" in
     -h|--help)
         cat <<'EOF'
-usage: hwtest-run.sh <probe|cases|hw>
+usage: hwtest-run.sh <tests|probe|cases|hw>
 
 Environment:
   HWTEST_ROOT              Workspace or extracted bundle root (default: /src)
@@ -20,9 +20,9 @@ Environment:
 EOF
         exit 0
         ;;
-    probe|cases|hw) ;;
+    tests|probe|cases|hw) ;;
     *)
-        echo "tessera-hwtest: unknown suite '$suite' (want probe, cases, or hw)" >&2
+        echo "tessera-hwtest: unknown suite '$suite' (want tests, probe, cases, or hw)" >&2
         exit 2
         ;;
 esac
@@ -98,11 +98,17 @@ rc=0
 if [ "$suite" = "probe" ]; then
     cat "$machine_file" >"$log_file"
 else
-    if [ "$suite" = "cases" ]; then
-        filter='test(/cases_match$/)'
-    else
-        filter='package(tessera-gpukit) | binary_id(tessera-engine::sampling_test) | package(tessera-intel-linear) | test(/resid_gate_edge|trellis_relu2/)'
-    fi
+    case "$suite" in
+        tests)
+            filter='test(/cases_match$/) | package(tessera-gpukit) | binary_id(tessera-engine::sampling_test) | package(tessera-intel-linear) | test(/resid_gate_edge|trellis_relu2/)'
+            ;;
+        cases)
+            filter='test(/cases_match$/)'
+            ;;
+        hw)
+            filter='package(tessera-gpukit) | binary_id(tessera-engine::sampling_test) | package(tessera-intel-linear) | test(/resid_gate_edge|trellis_relu2/)'
+            ;;
+    esac
     extract_dir="$out/nextest-extract"
     rm -rf "$extract_dir"
     mkdir -p "$extract_dir"
