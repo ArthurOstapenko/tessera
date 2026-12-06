@@ -479,6 +479,9 @@ impl Offer for SplitQkvOffer {
     fn notes(&self) -> Vec<String> {
         self.inner.notes()
     }
+    fn max_readers(&self) -> usize {
+        self.inner.max_readers()
+    }
 }
 
 #[derive(Deserialize)]

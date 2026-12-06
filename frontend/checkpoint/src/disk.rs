@@ -4,7 +4,7 @@ use std::fs;
 use std::io;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use tessera_engine::progress::{self, Step};
 use tessera_engine::{Filed, Reads};
 
@@ -81,6 +81,47 @@ pub(crate) fn reader_cap(local: bool, configured: Option<usize>) -> usize {
         Some(n) => n.max(1),
         None if local => READERS,
         None => 1,
+    }
+}
+
+/// Reader thread limit for a local checkpoint directory.
+pub(crate) fn dir_max_readers(dir: &Path) -> usize {
+    let local = fs::File::open(dir).is_ok_and(|f| is_local(&f));
+    reader_cap(local, tessera_frontend_settings::read_threads())
+}
+
+/// Maximum direct-read staging buffers retained across all open files.
+const MAX_POOLED_STAGES: usize = READERS * 2;
+
+/// Bounded direct-read staging pool shared by all live `Disk` handles.
+struct StagePool(Mutex<Vec<Vec<u8>>>);
+
+impl StagePool {
+    fn shared() -> Arc<Self> {
+        static GLOBAL: Mutex<Weak<StagePool>> = Mutex::new(Weak::new());
+        let mut slot = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pool) = slot.upgrade() {
+            return pool;
+        }
+        let pool = Arc::new(Self(Mutex::new(Vec::new())));
+        *slot = Arc::downgrade(&pool);
+        pool
+    }
+
+    fn take(&self, need: usize) -> Vec<u8> {
+        let mut free = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = free.iter().position(|b| b.len() >= need) {
+            return free.swap_remove(pos);
+        }
+        drop(free);
+        vec![0u8; need]
+    }
+
+    fn put(&self, buf: Vec<u8>) {
+        let mut free = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if free.len() < MAX_POOLED_STAGES {
+            free.push(buf);
+        }
     }
 }
 
@@ -371,8 +412,8 @@ pub(crate) struct Disk {
     direct: OnceLock<Option<fs::File>>,
     /// Mapped on the first mmap read.
     mapped: OnceLock<Result<Map, (io::ErrorKind, String)>>,
-    /// Free staging buffers, kept for the next read.
-    stages: Mutex<Vec<Vec<u8>>>,
+    /// Shared pool of direct-read staging buffers.
+    stages: OnceLock<Arc<StagePool>>,
 }
 
 impl Disk {
@@ -385,7 +426,7 @@ impl Disk {
             local,
             direct: OnceLock::new(),
             mapped: OnceLock::new(),
-            stages: Mutex::new(Vec::new()),
+            stages: OnceLock::new(),
         }
     }
 
@@ -528,10 +569,10 @@ impl Disk {
             Backing::Uncached(file) => file,
         };
         let align = page_size().max(BLOCK as usize);
-        let spare = self.stages.lock().unwrap().pop();
-        let mut stage = spare.unwrap_or_else(|| vec![0u8; STAGE + align]);
+        let pool = self.stages.get_or_init(StagePool::shared);
+        let mut stage = pool.take(STAGE + align);
         let done = staged(file, at, into, &mut stage, align, track);
-        self.stages.lock().unwrap().push(stage);
+        pool.put(stage);
         match done {
             // Some file systems refuse direct reads.
             Err(e) if e.kind() == io::ErrorKind::InvalidInput => {

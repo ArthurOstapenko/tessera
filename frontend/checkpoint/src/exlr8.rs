@@ -9,17 +9,16 @@ mod qheal_test;
 mod shard;
 
 use crate::file::{Error, File};
-use crate::offer::{Offer, Slice, Stored};
+use crate::offer::{Offer, Slice};
 pub use experts::Manifest;
 #[cfg(test)]
 pub(crate) use format::Xxh64;
-use format::{
-    BF16, FP32, ROWS, coded, codes, dense_stored, halves, matrix, packed_dense, packed_dense_axis0,
-    record,
-};
+use format::{BF16, FP32, codes, halves, matrix, packed_dense, packed_dense_axis0, record};
 use pack::open_local;
 use qheal::{QHeal, View};
-use shard::{Dense, Groups, Shard, expert_layers, layer_prefix, merge_extras, past, scan_extras};
+use shard::{
+    Dense, Groups, Shard, expert_layers, layer_prefix, merge_extras, offered, past, scan_extras,
+};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -727,83 +726,6 @@ impl Release {
         out
     }
 
-    /// A shard's slices, keeping each matrix in its compact form.
-    fn offered(f: &File, shard: &Shard) -> Vec<Slice> {
-        let raw = f.slices();
-        let mut out = Vec::new();
-        for s in &raw {
-            let Some(stem) = s.name.strip_suffix(".record") else {
-                continue;
-            };
-            let Some(matrix) = shard.matrix(stem) else {
-                continue;
-            };
-            let name = |part: &str| shard.name(&format!("{matrix}.{part}"));
-            let plain = View::plain(f);
-            let r = record(plain, stem);
-            let rows = r.as_ref().is_ok_and(|r| r.format == ROWS);
-            let side = |s: &str| f.shape(&format!("{stem}.{s}")).filter(|_| !rows);
-            let (Some(suh), Some(svh)) = (side("suh"), side("svh")) else {
-                // Other formats decode to the HF weight.
-                if let Ok(r) = r {
-                    out.push(Slice {
-                        name: name("weight"),
-                        shape: vec![r.out, r.inp],
-                        stored: dense_stored(&r),
-                    });
-                }
-                continue;
-            };
-            let (inp, outp) = (suh[0], svh[0]);
-            let Ok((tensor, book)) = coded(plain, &format!("{stem}.trellis")) else {
-                continue;
-            };
-            let Some(entries) = f.shape(&tensor) else {
-                continue;
-            };
-            let k = (entries[0] * entries[1] * 8 / (inp * outp)) as u32;
-            let Some(form) = trellis::form_for(k, book) else {
-                continue;
-            };
-            // Keep the matrix packed, its rotations beside the codes.
-            let whole = trellis::turned_for(k, book).map_or(Stored::F32, Stored::Form);
-            let parts = [
-                ("weight", vec![outp, inp], whole),
-                ("codes", vec![outp, inp], Stored::Form(form)),
-                ("suh", vec![inp], Stored::F16),
-                ("svh", vec![outp], Stored::F16),
-            ];
-            for (part, shape, stored) in parts {
-                out.push(Slice {
-                    name: name(part),
-                    shape,
-                    stored,
-                });
-            }
-        }
-        // Each matrix's stored parts, then codebook-named codes.
-        let parts = [
-            "record", "checksum", "trellis", "rows", "suh", "svh", "fp8", "scale", "q4", "s4",
-            "q2", "s2", "e8m0", "bf16", "fp32",
-        ];
-        let part = |n: &str| {
-            n.rsplit_once('.').is_some_and(|(stem, end)| {
-                parts.contains(&end) && f.shape(&format!("{stem}.record")).is_some()
-            }) || n.contains(".trellis.")
-                || n.contains(".rows.")
-                || n.starts_with("__pad")
-        };
-        for s in raw {
-            let kept = shard.plain && !s.name.starts_with("__pad");
-            if kept || !part(&s.name) {
-                out.push(Slice {
-                    name: shard.name(&s.name),
-                    ..s
-                });
-            }
-        }
-        out
-    }
     /// Scans shards once, returning offered slices and gap notes.
     fn scan(&self) -> (Vec<Slice>, Vec<String>) {
         if let Some(cached) = self.slices.lock().expect("exlr8 slices").as_ref() {
@@ -814,7 +736,7 @@ impl Release {
         let mut out = Vec::new();
         let mut notes = Vec::new();
         for shard in shards {
-            let slices = self.with(&shard.file, |f| Ok(Self::offered(f, &shard)));
+            let slices = self.with(&shard.file, |f| Ok(offered(f, &shard)));
             out.extend(slices.unwrap_or_default());
         }
         let Some(prefix) = self.expert_prefix().map(str::to_string) else {
@@ -989,7 +911,19 @@ impl Offer for Release {
     }
 
     fn max_readers(&self) -> usize {
-        let files = self.files.lock().expect("exlr8 files");
-        files.values().next().map_or(1, |f| f.max_readers())
+        if let Some(cap) = self
+            .files
+            .lock()
+            .expect("exlr8 files")
+            .values()
+            .map(|f| f.max_readers())
+            .min()
+        {
+            return cap;
+        }
+        match &self.at {
+            Where::Dir(dir) => crate::disk::dir_max_readers(dir),
+            Where::Url(_) => 1,
+        }
     }
 }

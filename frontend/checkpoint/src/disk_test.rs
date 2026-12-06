@@ -69,7 +69,7 @@ fn evicts_buffered_page_cache() {
 
 #[test]
 fn alignment_and_progress() {
-    use crate::disk::{Disk, evict_bounds, page_size, reader_cap};
+    use crate::disk::{Disk, dir_max_readers, evict_bounds, page_size, reader_cap};
     use std::sync::{Arc, Mutex};
     use tessera_engine::Reads;
     use tessera_engine::progress::{Event, Progress, Report, Unit, track_reads};
@@ -92,7 +92,6 @@ fn alignment_and_progress() {
     assert_eq!(reader_cap(false, Some(8)), 8);
     assert_eq!(reader_cap(true, None), 8);
     assert_eq!(reader_cap(true, Some(3)), 3);
-
     struct Sink(Mutex<u64>);
     impl Report for Sink {
         fn report(&self, event: &Event) {
@@ -104,6 +103,9 @@ fn alignment_and_progress() {
 
     let payload: Vec<u8> = (0..(5 << 20) + 37).map(|i| (i % 251) as u8).collect();
     let path = tessera_testkit::stage("disk_progress.bin", &payload);
+    let probe = Disk::new(&path, std::fs::File::open(&path).unwrap());
+    assert_eq!(dir_max_readers(path.parent().unwrap()), probe.max_readers());
+    drop(probe);
     for reads in [Reads::Cached, Reads::Direct, Reads::Mmap] {
         let sink = Arc::new(Sink(Mutex::new(0)));
         let progress = Progress::new(sink.clone());

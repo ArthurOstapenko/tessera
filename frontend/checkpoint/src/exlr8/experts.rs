@@ -394,15 +394,21 @@ pub(crate) fn has_shared(idx: &File) -> bool {
 
 /// Routed and shared widths, experts, and ffn from index.
 pub(crate) fn sizes(idx: &File, probe_k2: u32, shared_k2: u32) -> Option<Sizes> {
-    let hidden = idx.shape("signs.in")?[0];
-    let shared_hidden = idx.shape("shared.signs.in").map_or(hidden, |s| s[0]);
+    let hidden = *idx.shape("signs.in")?.first()?;
+    let shared_hidden = match idx.shape("shared.signs.in") {
+        Some(s) => *s.first()?,
+        None => hidden,
+    };
     let p = if has_gate(idx) { "gate" } else { "up" };
     let &[experts, ffn] = idx.shape(&format!("{}.{p}.svh", width_tag(probe_k2)))? else {
         return None;
     };
     let shared_ffn = idx
         .shape(&format!("shared.{}.{p}.svh", width_tag(shared_k2)))
-        .and_then(|s| (s.len() == 2).then_some(s[1]))
+        .and_then(|s| match s {
+            &[_, f] => Some(f),
+            _ => None,
+        })
         .unwrap_or(ffn);
     Some(Sizes {
         hidden,

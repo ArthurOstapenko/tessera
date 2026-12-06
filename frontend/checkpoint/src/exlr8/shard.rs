@@ -1,10 +1,13 @@
 //! How an exlr8 file's names become HF names.
 
 use super::experts;
+use super::format::{ROWS, coded, dense_stored, record};
+use super::qheal::View;
 use crate::file::{Error, File};
-use crate::offer::Offer;
+use crate::offer::{Offer, Slice, Stored};
 use std::collections::HashMap;
 use std::path::Path;
+use tessera_engine::trellis;
 
 /// `name` past `stem`, where `stem` is a whole first part.
 pub(crate) fn past<'a>(name: &'a str, stem: &str) -> Option<&'a str> {
@@ -402,4 +405,82 @@ impl Groups {
         }
         out
     }
+}
+
+/// A shard's slices, keeping each matrix in its compact form.
+pub(crate) fn offered(f: &File, shard: &Shard) -> Vec<Slice> {
+    let raw = f.slices();
+    let mut out = Vec::new();
+    for s in &raw {
+        let Some(stem) = s.name.strip_suffix(".record") else {
+            continue;
+        };
+        let Some(matrix) = shard.matrix(stem) else {
+            continue;
+        };
+        let name = |part: &str| shard.name(&format!("{matrix}.{part}"));
+        let plain = View::plain(f);
+        let r = record(plain, stem);
+        let rows = r.as_ref().is_ok_and(|r| r.format == ROWS);
+        let side = |s: &str| f.shape(&format!("{stem}.{s}")).filter(|_| !rows);
+        let (Some(suh), Some(svh)) = (side("suh"), side("svh")) else {
+            // Other formats decode to the HF weight.
+            if let Ok(r) = r {
+                out.push(Slice {
+                    name: name("weight"),
+                    shape: vec![r.out, r.inp],
+                    stored: dense_stored(&r),
+                });
+            }
+            continue;
+        };
+        let (inp, outp) = (suh[0], svh[0]);
+        let Ok((tensor, book)) = coded(plain, &format!("{stem}.trellis")) else {
+            continue;
+        };
+        let Some(entries) = f.shape(&tensor) else {
+            continue;
+        };
+        let k = (entries[0] * entries[1] * 8 / (inp * outp)) as u32;
+        let Some(form) = trellis::form_for(k, book) else {
+            continue;
+        };
+        // Keep the matrix packed, its rotations beside the codes.
+        let whole = trellis::turned_for(k, book).map_or(Stored::F32, Stored::Form);
+        let parts = [
+            ("weight", vec![outp, inp], whole),
+            ("codes", vec![outp, inp], Stored::Form(form)),
+            ("suh", vec![inp], Stored::F16),
+            ("svh", vec![outp], Stored::F16),
+        ];
+        for (part, shape, stored) in parts {
+            out.push(Slice {
+                name: name(part),
+                shape,
+                stored,
+            });
+        }
+    }
+    // Each matrix's stored parts, then codebook-named codes.
+    let parts = [
+        "record", "checksum", "trellis", "rows", "suh", "svh", "fp8", "scale", "q4", "s4", "q2",
+        "s2", "e8m0", "bf16", "fp32",
+    ];
+    let part = |n: &str| {
+        n.rsplit_once('.').is_some_and(|(stem, end)| {
+            parts.contains(&end) && f.shape(&format!("{stem}.record")).is_some()
+        }) || n.contains(".trellis.")
+            || n.contains(".rows.")
+            || n.starts_with("__pad")
+    };
+    for s in raw {
+        let kept = shard.plain && !s.name.starts_with("__pad");
+        if kept || !part(&s.name) {
+            out.push(Slice {
+                name: shard.name(&s.name),
+                ..s
+            });
+        }
+    }
+    out
 }

@@ -1,7 +1,8 @@
 //! Ragged group sizing for uneven tensor-parallel splits.
 
-use super::{Fit, Shares, down_matmul, gathered, insert, misfit, open, retype, set_of};
-use crate::infer::{poly, same};
+use super::summed_k::{Tx, misfit_touched, retype_tx};
+use super::{Fit, Shares, down_matmul, gathered, insert, misfit, open, returns, retype, set_of};
+use crate::infer::{TypeError, poly, same};
 use crate::node::{Graph, Node, NodeId, Op, Row, Select};
 use crate::numerics::Numerics;
 use crate::parts::Parts;
@@ -100,40 +101,19 @@ fn divisors_desc(n: usize, min_d: usize) -> Vec<usize> {
     hi
 }
 
-/// Tries ragged `groups` on `claimed` weights when exact split misfits.
-pub(crate) fn try_ragged(
+/// Computes candidate ragged group counts for `active` nodes.
+fn ragged_cands(
     typed: &Graph,
-    tried: &Graph,
+    active_nodes: &[usize],
     claimed: &[usize],
+    split_ranks: usize,
     fit: &Fit,
-    min_part: usize,
-) -> Option<Graph> {
-    if claimed.is_empty() || fit.parts.ranks() <= 1 {
-        return None;
-    }
-    let mut active = vec![false; typed.nodes.len()];
-    let mut split_ranks = fit.parts.ranks();
-    for (i, n) in typed.nodes.iter().enumerate() {
-        let is_claimed = matches!(n.op, Op::Weight(w) if claimed.contains(&(w as usize)));
-        let reads_active = n.args.iter().any(|a| active[a.0 as usize]);
-        match n.ty.placement {
-            Placement::Split { groups: 0, .. } if is_claimed || reads_active => {
-                active[i] = true;
-            }
-            Placement::Group { tp, groups: 0, .. } if is_claimed || reads_active => {
-                active[i] = true;
-                split_ranks = tp as usize;
-            }
-            _ => {}
-        }
-    }
+) -> Option<Vec<usize>> {
     let has_3d = claimed.iter().any(|&w| typed.weights[w].ty.rank() == 3);
     let mut base_g = 0usize;
     let mut pref_g = 0usize;
-    for (i, n) in typed.nodes.iter().enumerate() {
-        if !active[i] {
-            continue;
-        }
+    for &i in active_nodes {
+        let n = &typed.nodes[i];
         let axis = match n.ty.placement {
             Placement::Split { axis, .. } | Placement::Group { axis, .. } => axis as usize,
             _ => continue,
@@ -185,6 +165,40 @@ pub(crate) fn try_ragged(
             cands.push(g);
         }
     }
+    Some(cands)
+}
+
+/// Tries ragged `groups` on `claimed` weights when exact split misfits.
+pub(crate) fn try_ragged(
+    typed: &Graph,
+    tried: &Graph,
+    claimed: &[usize],
+    fit: &Fit,
+    min_part: usize,
+) -> Option<Graph> {
+    if claimed.is_empty() || fit.parts.ranks() <= 1 {
+        return None;
+    }
+    let mut active = vec![false; typed.nodes.len()];
+    let mut active_nodes = Vec::new();
+    let mut split_ranks = fit.parts.ranks();
+    for (i, n) in typed.nodes.iter().enumerate() {
+        let is_claimed = matches!(n.op, Op::Weight(w) if claimed.contains(&(w as usize)));
+        let reads_active = n.args.iter().any(|a| active[a.0 as usize]);
+        match n.ty.placement {
+            Placement::Split { groups: 0, .. } if is_claimed || reads_active => {
+                active[i] = true;
+                active_nodes.push(i);
+            }
+            Placement::Group { tp, groups: 0, .. } if is_claimed || reads_active => {
+                active[i] = true;
+                active_nodes.push(i);
+                split_ranks = tp as usize;
+            }
+            _ => {}
+        }
+    }
+    let cands = ragged_cands(typed, &active_nodes, claimed, split_ranks, fit)?;
     for g_try in cands {
         let mut cand = tried.clone();
         for &w in claimed {
@@ -205,9 +219,72 @@ pub(crate) fn try_ragged(
     None
 }
 
-/// Splits 2D weight `w` on axis 1, summing readers.
-pub(crate) fn sum_weight(g: &mut Graph, w: u32) {
-    g.weights[w as usize].ty.placement = Placement::split(1);
+/// In-place equivalent of `try_ragged` using `tx`'s retype log.
+pub(super) fn try_ragged_tx(
+    g: &mut Graph,
+    tx: &mut Tx,
+    claimed: &[usize],
+    fit: &Fit,
+    min_part: usize,
+    fast: bool,
+    base_clean: bool,
+) -> bool {
+    if claimed.is_empty() || fit.parts.ranks() <= 1 {
+        return false;
+    }
+    let mut active_nodes = Vec::new();
+    let mut split_ranks = fit.parts.ranks();
+    for &(i, _) in &tx.retype.nodes {
+        let n = &g.nodes[i];
+        let is_claimed = matches!(n.op, Op::Weight(w) if claimed.contains(&(w as usize)));
+        let reads_active = n
+            .args
+            .iter()
+            .any(|a| active_nodes.contains(&(a.0 as usize)));
+        match n.ty.placement {
+            Placement::Split { groups: 0, .. } if is_claimed || reads_active => {
+                active_nodes.push(i);
+            }
+            Placement::Group { tp, groups: 0, .. } if is_claimed || reads_active => {
+                active_nodes.push(i);
+                split_ranks = tp as usize;
+            }
+            _ => {}
+        }
+    }
+    let Some(cands) = ragged_cands(g, &active_nodes, claimed, split_ranks, fit) else {
+        return false;
+    };
+    for g_try in cands {
+        tx.retype.restore(g);
+        for &w in claimed {
+            match &mut g.weights[w].ty.placement {
+                Placement::Split { groups, .. } | Placement::Group { groups, .. } => {
+                    *groups = g_try as u32;
+                }
+                _ => {}
+            }
+        }
+        let no_misfit = |g: &Graph, touched: &[(usize, TensorType)]| {
+            if base_clean {
+                misfit_touched(g, touched, fit).is_none()
+            } else {
+                misfit(g, fit).is_none()
+            }
+        };
+        if retype_tx(g, claimed, &tx.inserted_pos, &mut tx.retype, fast).is_ok()
+            && no_misfit(g, &tx.retype.nodes)
+            && meets_min(g, claimed, fit.parts, min_part)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Splits 2D weight `w` on axis 1 inside `tx`.
+pub(super) fn sum_weight_tx(g: &mut Graph, uses: &mut Vec<u32>, tx: &mut Tx, w: u32) {
+    tx.set_weight(g, w as usize, Placement::split(1));
     let mut users: Vec<NodeId> = (0..g.nodes.len())
         .filter(|&i| {
             g.nodes[i].op == Op::Matmul
@@ -226,40 +303,40 @@ pub(crate) fn sum_weight(g: &mut Graph, w: u32) {
             ty: g.node(target).ty.clone(),
             numerics: Some(Numerics::default()),
         };
-        super::insert(g, target, sum);
+        tx.insert_after(g, uses, target, sum);
     }
 }
 
-/// Splits downstream row matmuls coupled through shared column-split feeders.
-pub(crate) fn split_coupled(g: &mut Graph) {
+/// Splits downstream coupled matmuls in-place, returning the retype result.
+pub(super) fn split_coupled_tx(
+    g: &mut Graph,
+    uses: &mut Vec<u32>,
+    tx: &mut Tx,
+    fast: bool,
+) -> Result<(), (usize, TypeError)> {
     loop {
-        let mut cur = g.clone();
-        let mut fail = None;
-        for i in 0..cur.nodes.len() {
-            if super::retype_node(&mut cur, i).is_err() {
-                fail = Some(i);
-                break;
+        let claimed = tx.claimed(g);
+        match retype_tx(g, &claimed, &tx.inserted_pos, &mut tx.retype, fast) {
+            Ok(()) => return Ok(()),
+            Err((at, err)) => {
+                let nid = NodeId(at as u32);
+                let ok = returns(g, uses, nid) && {
+                    let x = g.node(g.node(nid).args[0]);
+                    matches!(
+                        x.ty.placement,
+                        Placement::Split { axis, .. } if axis as usize + 1 == x.ty.rank()
+                    )
+                };
+                if !ok {
+                    return Err((at, err));
+                }
+                let Op::Weight(w) = g.node(g.node(nid).args[1]).op else {
+                    return Err((at, err));
+                };
+                tx.retype.restore(g);
+                sum_weight_tx(g, uses, tx, w);
             }
         }
-        let Some(at) = fail else {
-            return;
-        };
-        let nid = NodeId(at as u32);
-        if !super::returns(g, nid) {
-            return;
-        }
-        let x = cur.node(cur.node(nid).args[0]);
-        let split_last = matches!(
-            x.ty.placement,
-            Placement::Split { axis, .. } if axis as usize + 1 == x.ty.rank()
-        );
-        if !split_last {
-            return;
-        }
-        let Op::Weight(w) = g.node(g.node(nid).args[1]).op else {
-            return;
-        };
-        sum_weight(g, w);
     }
 }
 
@@ -314,10 +391,10 @@ pub(super) fn fits_ep_weight(g: &Graph, w: u32, tp: u32, fit: &Fit) -> bool {
     counts.iter().all(|&c| (fit.shares)(w, &sizes, 0, c))
 }
 
-/// Splits shareable 2D expert scale weights across outer EP.
+/// Collects shareable 2D expert scale weights split across outer EP.
 pub(super) fn split_ep_scales(
     g: &Graph,
-    out: &mut Graph,
+    updates: &mut Vec<(usize, Placement)>,
     roots: Vec<NodeId>,
     down_ids: NodeId,
     down_w: u32,
@@ -331,16 +408,22 @@ pub(super) fn split_ep_scales(
             continue;
         }
         if let Some(w) = gathered(g, n, 2) {
+            let wi = w as usize;
+            let unsplit = g.weights[wi].ty.placement == Placement::Replicated
+                && !updates.iter().any(|&(u, _)| u == wi);
             if g.node(n).args[1] == down_ids
-                && out.weights[w as usize].ty.placement == Placement::Replicated
+                && unsplit
                 && same_axis0(g, w, down_w)
                 && only_gathers(g, w, |id| g.node(id).args[1] == down_ids)
                 && fits_ep_weight(g, w, tp, fit)
             {
-                out.weights[w as usize].ty.placement = Placement::GroupEp {
-                    tp,
-                    kind: EpPart::Split,
-                };
+                updates.push((
+                    wi,
+                    Placement::GroupEp {
+                        tp,
+                        kind: EpPart::Split,
+                    },
+                ));
             }
             continue;
         }

@@ -162,6 +162,10 @@ impl Offer for KimiOffer {
     ) -> Read<Vec<u8>> {
         self.inner.packed_axes(name, axis0, inner)
     }
+
+    fn max_readers(&self) -> usize {
+        self.inner.max_readers()
+    }
 }
 
 fn open_kimi(dir: &Path, manifest: Option<&str>, heads: usize) -> Result<Box<dyn Offer>> {

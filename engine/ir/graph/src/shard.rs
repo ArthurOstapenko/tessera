@@ -8,20 +8,21 @@ mod summed_k;
 
 use coalesce::coalesce_moe_sums as coalesce_pass;
 use ragged::{
-    axis_misfit, fits_ep_weight, outer_misfit, overlap_misfit, route_overlap, split_ep_scales,
+    axis_misfit, claimed_weights, fits_ep_weight, meets_min, only_gathers, outer_misfit,
+    overlap_misfit, route_overlap, same_axis0, split_coupled_tx, split_ep_scales, sum_weight_tx,
+    try_ragged,
 };
-use summed_k::{is_boundary, refresh_regions, split_summed_k};
+use summed_k::{
+    Tx, adopt_tx, count_uses, is_typed, leave_region, merge, retype_tx, settle_tx, split_summed_k,
+};
 
-use crate::infer::{infer, keeps_zero, poly};
+use crate::infer::{TypeError, infer, keeps_zero, poly};
 use crate::node::{Graph, Node, NodeId, Op, Row, Select, View};
 use crate::numerics::Numerics;
 use crate::parts::Parts;
 use crate::stages::Stage;
 use crate::types::{EpPart, Outer, Placement};
 use crate::verify::{VerifyError, verify};
-use ragged::{
-    claimed_weights, meets_min, only_gathers, same_axis0, split_coupled, sum_weight, try_ragged,
-};
 
 /// A split graph, and the splits it left out.
 #[derive(Clone, Debug)]
@@ -80,21 +81,41 @@ pub fn shard_mode(
     let moe = moe.into();
     let fit = &Fit { parts, shares };
     let mut out = g.clone();
+    let mut fast = is_typed(&out);
+    let mut base_clean =
+        fast && crate::verify::check_routes(&out).is_ok() && misfit(&out, fit).is_none();
     let mut whole = Vec::new();
+    let has_overlay = out.weights.iter().any(|w| {
+        w.path
+            .iter()
+            .any(|seg| matches!(seg, crate::node::PathSeg::Field(s) if s == "overlay"))
+    });
+    let mut uses = count_uses(&out);
     let mut at = 0;
     while at < out.nodes.len() {
         let id = NodeId(at as u32);
         at += 1;
-        if !returns(&out, id) {
+        if !returns(&out, &uses, id) {
             continue;
         }
-        let Some(tried) = split(&out, id) else {
+        let head_in = out.node(id).args[0];
+        let Some((mut tx, split_res)) = split_tx(&mut out, &mut uses, id, has_overlay, fast) else {
             continue;
         };
-        let head_in = out.node(id).args[0];
-        let tried = settle(tried, &out, Some(head_in));
-        // The sum is the new node behind this one.
-        if adopt(&mut out, tried, fit, 0, Some(&mut whole)) {
+        let res = settle_tx(&mut out, &mut tx, split_res, Some(head_in), fast);
+        if adopt_tx(
+            &mut out,
+            &mut uses,
+            tx,
+            res,
+            fit,
+            0,
+            Some(&mut whole),
+            fast,
+            base_clean,
+        ) {
+            fast = true;
+            base_clean = true;
             at += 1;
         }
     }
@@ -110,22 +131,34 @@ pub fn shard_mode(
         while at < out.nodes.len() {
             let id = NodeId(at as u32);
             at += 1;
-            let try_one = |out: &mut Graph, eps: bool| {
-                split_moe(out, id, fit, grid, eps)
-                    .is_some_and(|t| adopt(out, settle(t, out, None), fit, 256, None))
+            let try_one = |out: &mut Graph, uses: &mut Vec<u32>, eps: bool| {
+                split_moe_tx(out, uses, id, fit, grid, eps, fast).is_some_and(|(mut tx, init)| {
+                    let res = settle_tx(out, &mut tx, init, None, fast);
+                    adopt_tx(out, uses, tx, res, fit, 256, None, fast, base_clean)
+                })
             };
-            if try_one(&mut out, true) || (grid.is_some() && try_one(&mut out, false)) {
+            if try_one(&mut out, &mut uses, true)
+                || (grid.is_some() && try_one(&mut out, &mut uses, false))
+            {
+                fast = true;
+                base_clean = true;
                 at += 1;
             }
         }
     }
     if let MoeShard::EpBal(extra) = moe {
         let bal = route_overlap(&out, extra, fit.parts);
-        adopt(&mut out, bal, fit, 0, None);
+        if adopt(&mut out, bal, fit, 0, None) {
+            fast = true;
+            base_clean = true;
+        }
     }
     let routed = settle(route(&out), &out, None);
-    adopt(&mut out, routed, fit, 0, Some(&mut whole));
-    split_summed_k(&mut out, fit);
+    if adopt(&mut out, routed, fit, 0, Some(&mut whole)) {
+        fast = true;
+        base_clean = true;
+    }
+    split_summed_k(&mut out, fit, fast, base_clean);
     gather(&mut out, fit, &mut whole);
     if let Ok(merged) = retype(&merge(&out))
         && crate::verify::check_routes(&merged).is_ok()
@@ -185,7 +218,7 @@ fn settle(tried: Graph, was: &Graph, need_split: Option<NodeId>) -> Graph {
 }
 
 /// The weights `at` reads, through any ops.
-fn feeders(g: &Graph, at: usize) -> Vec<u32> {
+pub(super) fn feeders(g: &Graph, at: usize) -> Vec<u32> {
     let mut found = Vec::new();
     let mut pending = vec![NodeId(at as u32)];
     let mut seen = vec![false; g.nodes.len()];
@@ -256,48 +289,44 @@ pub(crate) struct Fit<'a> {
     pub(crate) shares: &'a Shares<'a>,
 }
 
+/// Checks one node's placement against `fit`.
+pub(super) fn misfit_node(g: &Graph, n: &Node, fit: &Fit) -> Option<String> {
+    match n.ty.placement {
+        Placement::Split { axis, groups } => axis_misfit(g, n, axis, groups, fit.parts, fit.shares),
+        Placement::Group {
+            axis,
+            tp,
+            outer,
+            groups,
+        } => {
+            if fit.parts.group(tp, 0).is_none() {
+                return Some(format!("group tp {tp} does not fit {:?}", fit.parts.0));
+            }
+            let tp_parts = Parts::even(tp as usize);
+            if let Some(why) = axis_misfit(g, n, axis, groups, &tp_parts, fit.shares) {
+                return Some(why);
+            }
+            if outer == Outer::Split
+                && let Some(why) = outer_misfit(g, n, tp, fit)
+            {
+                return Some(why);
+            }
+            None
+        }
+        Placement::GroupEp {
+            tp,
+            kind: EpPart::Split,
+        } => outer_misfit(g, n, tp, fit),
+        Placement::Overlap { extra } => overlap_misfit(g, n, extra, fit),
+        _ => None,
+    }
+}
+
 /// The first split `fit` cannot divide or share.
 pub(crate) fn misfit(g: &Graph, fit: &Fit) -> Option<String> {
     for n in &g.nodes {
-        match n.ty.placement {
-            Placement::Split { axis, groups } => {
-                if let Some(why) = axis_misfit(g, n, axis, groups, fit.parts, fit.shares) {
-                    return Some(why);
-                }
-            }
-            Placement::Group {
-                axis,
-                tp,
-                outer,
-                groups,
-            } => {
-                if fit.parts.group(tp, 0).is_none() {
-                    return Some(format!("group tp {tp} does not fit {:?}", fit.parts.0));
-                }
-                let tp_parts = Parts::even(tp as usize);
-                if let Some(why) = axis_misfit(g, n, axis, groups, &tp_parts, fit.shares) {
-                    return Some(why);
-                }
-                if outer == Outer::Split
-                    && let Some(why) = outer_misfit(g, n, tp, fit)
-                {
-                    return Some(why);
-                }
-            }
-            Placement::GroupEp {
-                tp,
-                kind: EpPart::Split,
-            } => {
-                if let Some(why) = outer_misfit(g, n, tp, fit) {
-                    return Some(why);
-                }
-            }
-            Placement::Overlap { extra } => {
-                if let Some(why) = overlap_misfit(g, n, extra, fit) {
-                    return Some(why);
-                }
-            }
-            _ => {}
+        if let Some(why) = misfit_node(g, n, fit) {
+            return Some(why);
         }
     }
     None
@@ -323,12 +352,12 @@ fn overlay_add(g: &Graph, args: &[NodeId]) -> bool {
 }
 
 /// A matmul of a whole weight, read by an add.
-fn returns(g: &Graph, id: NodeId) -> bool {
+pub(super) fn returns(g: &Graph, uses: &[u32], id: NodeId) -> bool {
     let node = g.node(id);
     node.op == Op::Matmul
         && whole_weight(g, node.args[1], 2)
         && !overlay_weight(g, node.args[1])
-        && summed(g, id)
+        && summed(g, uses, id)
 }
 
 /// Whether `id` is an RMS-normalized activation (optionally reshaped).
@@ -361,25 +390,37 @@ fn gain_add(g: &Graph, args: &[NodeId]) -> bool {
 }
 
 /// Whether a non-bias add reads `id` through post-ops.
-fn summed(g: &Graph, id: NodeId) -> bool {
-    let mut seen = vec![false; g.nodes.len()];
-    summed_walk(g, id, &mut seen)
+fn summed(g: &Graph, uses: &[u32], id: NodeId) -> bool {
+    let mut seen = Vec::new();
+    summed_walk(g, uses, id, &mut seen)
 }
 
-fn summed_walk(g: &Graph, id: NodeId, seen: &mut [bool]) -> bool {
-    if std::mem::replace(&mut seen[id.0 as usize], true) {
+fn summed_walk(g: &Graph, uses: &[u32], id: NodeId, seen: &mut Vec<NodeId>) -> bool {
+    if seen.contains(&id) {
         return false;
     }
-    let readers = (0..g.nodes.len())
-        .map(|i| NodeId(i as u32))
-        .filter(|n| g.node(*n).args.contains(&id));
-    for reader in readers {
-        let node = g.node(reader);
+    seen.push(id);
+    let mut rem = uses[id.0 as usize];
+    for j in id.0 as usize + 1..g.nodes.len() {
+        if rem == 0 {
+            break;
+        }
+        let node = &g.nodes[j];
+        let hits = node.args.iter().filter(|&&a| a == id).count() as u32;
+        if hits == 0 {
+            continue;
+        }
+        rem = rem.saturating_sub(hits);
+        let reader = NodeId(j as u32);
         match &node.op {
-            Op::Select(Select::Gather) if node.args[0] == id && summed_walk(g, reader, seen) => {
+            Op::Select(Select::Gather)
+                if node.args[0] == id && summed_walk(g, uses, reader, seen) =>
+            {
                 return true;
             }
-            Op::View(View::Reshape(_) | View::Expand { .. }) if summed_walk(g, reader, seen) => {
+            Op::View(View::Reshape(_) | View::Expand { .. })
+                if summed_walk(g, uses, reader, seen) =>
+            {
                 return true;
             }
             Op::Row(r) if r.0.contains(&Stage::Add) => {
@@ -389,7 +430,7 @@ fn summed_walk(g: &Graph, id: NodeId, seen: &mut [bool]) -> bool {
                         .args
                         .iter()
                         .any(|&a| matches!(g.node(a).op, Op::Weight(_)));
-                if !non_res || summed_walk(g, reader, seen) {
+                if !non_res || summed_walk(g, uses, reader, seen) {
                     return true;
                 }
             }
@@ -404,7 +445,7 @@ fn summed_walk(g: &Graph, id: NodeId, seen: &mut [bool]) -> bool {
                             | Stage::RmsNorm { .. }
                             | Stage::L2Clip { .. }
                     )
-                }) && summed_walk(g, reader, seen) =>
+                }) && summed_walk(g, uses, reader, seen) =>
             {
                 return true;
             }
@@ -452,8 +493,14 @@ fn down_matmul(g: &Graph, mut id: NodeId) -> Option<(NodeId, u32, Option<NodeId>
     }
 }
 
-/// Splits wide routed experts along width, optionally 2D.
-fn split_moe(g: &Graph, id: NodeId, fit: &Fit, grid: Option<u32>, ep: bool) -> Option<Graph> {
+/// Computes weight placements and sum target for `split_moe`.
+fn collect_split_moe(
+    g: &Graph,
+    id: NodeId,
+    fit: &Fit,
+    grid: Option<u32>,
+    ep: bool,
+) -> Option<(Vec<(usize, Placement)>, NodeId)> {
     let parts = fit.parts;
     if !matches!(g.node(id).op, Op::Mix(_)) || g.node(id).ty.placement != Placement::Replicated {
         return None;
@@ -485,7 +532,7 @@ fn split_moe(g: &Graph, id: NodeId, fit: &Fit, grid: Option<u32>, ep: bool) -> O
         None => Placement::split(axis),
     };
     let down_ids = g.node(g.node(down).args[1]).args[1];
-    let mut out = g.clone();
+    let mut updates = Vec::new();
     let mut pending = vec![g.node(down).args[0]];
     let mut seen = vec![false; g.nodes.len()];
     let mut ep_roots = Vec::new();
@@ -497,7 +544,7 @@ fn split_moe(g: &Graph, id: NodeId, fit: &Fit, grid: Option<u32>, ep: bool) -> O
         if node.op == Op::Matmul
             && let Some(w) = gathered(g, node.args[1], 3)
         {
-            out.weights[w as usize].ty.placement = place_moe(1, Outer::Split);
+            updates.push((w as usize, place_moe(1, Outer::Split)));
             ep_roots.push(node.args[0]);
             continue;
         }
@@ -506,7 +553,7 @@ fn split_moe(g: &Graph, id: NodeId, fit: &Fit, grid: Option<u32>, ep: bool) -> O
                 && only_gathers(g, w, |id| g.node(id).args[1] == down_ids)
                 && grid.is_none_or(|tp| fits_ep_weight(g, w, tp, fit));
             let outer = if ok { Outer::Split } else { Outer::Replicated };
-            out.weights[w as usize].ty.placement = place_moe(1, outer);
+            updates.push((w as usize, place_moe(1, outer)));
             continue;
         }
         pending.extend(node.args.iter().copied());
@@ -518,11 +565,39 @@ fn split_moe(g: &Graph, id: NodeId, fit: &Fit, grid: Option<u32>, ep: bool) -> O
             ep_roots.extend(node.args.iter().skip(1).copied());
             cur = node.args[0];
         }
-        split_ep_scales(g, &mut out, ep_roots, down_ids, down_w, tp, fit);
+        split_ep_scales(g, &mut updates, ep_roots, down_ids, down_w, tp, fit);
     }
-    out.weights[down_w as usize].ty.placement = place_moe(2, Outer::Split);
-    insert_sum(&mut out, sum_at.unwrap_or(id), Some(Numerics::default()));
-    Some(out)
+    updates.push((down_w as usize, place_moe(2, Outer::Split)));
+    Some((updates, sum_at.unwrap_or(id)))
+}
+
+type RetypeRes = Result<(), (usize, TypeError)>;
+
+/// Splits wide routed experts along width in-place inside `tx`.
+fn split_moe_tx(
+    g: &mut Graph,
+    uses: &mut Vec<u32>,
+    id: NodeId,
+    fit: &Fit,
+    grid: Option<u32>,
+    ep: bool,
+    fast: bool,
+) -> Option<(Tx, RetypeRes)> {
+    let (updates, target) = collect_split_moe(g, id, fit, grid, ep)?;
+    let mut tx = Tx::begin(g);
+    for (w, p) in updates {
+        tx.set_weight(g, w, p);
+    }
+    let sum = Node {
+        op: Op::Row(Row(vec![Stage::AllReduce])),
+        args: vec![target],
+        ty: g.node(target).ty.clone(),
+        numerics: Some(Numerics::default()),
+    };
+    tx.insert_after(g, uses, target, sum);
+    let claimed = tx.claimed(g);
+    let res = retype_tx(g, &claimed, &tx.inserted_pos, &mut tx.retype, fast);
+    Some((tx, res))
 }
 
 /// Every gathered set split by matrix, each mix summed back.
@@ -638,112 +713,6 @@ fn gather_readers(g: &Graph, weight: NodeId) -> Option<Vec<NodeId>> {
     (!readers.is_empty()).then_some(readers)
 }
 
-/// Whether only `reader` reads `id`, with no boundary use.
-fn lone_use(g: &Graph, id: NodeId, reader: NodeId) -> bool {
-    let other = |(i, n): (usize, &Node)| i != reader.0 as usize && n.args.contains(&id);
-    !is_boundary(g, id) && !g.nodes.iter().enumerate().any(other)
-}
-
-/// Whether `id` is a sum that only `reader` reads.
-fn lone_sum(g: &Graph, id: NodeId, reader: NodeId) -> bool {
-    g.node(id).op == Op::Row(Row(vec![Stage::AllReduce])) && lone_use(g, id, reader)
-}
-
-type SumBranch = (NodeId, Option<(NodeId, usize)>, NodeId);
-
-/// Partial operand inside `id`, walking linear replicated `Mul`/`Matmul` ops.
-fn sum_branch(g: &Graph, id: NodeId, reader: NodeId) -> Option<SumBranch> {
-    if lone_sum(g, id, reader) {
-        return Some((g.node(id).args[0], None, id));
-    }
-    let (mut cur, mut parent) = (id, reader);
-    while lone_use(g, cur, parent) {
-        let node = g.node(cur);
-        let [x, y] = node.args[..] else {
-            return None;
-        };
-        let (next, slot) = match &node.op {
-            Op::Row(r)
-                if r.0 == [Stage::Mul] && g.node(y).ty.placement == Placement::Replicated =>
-            {
-                (x, 0)
-            }
-            Op::Row(r)
-                if r.0 == [Stage::Mul] && g.node(x).ty.placement == Placement::Replicated =>
-            {
-                (y, 1)
-            }
-            Op::Matmul if g.node(y).ty.placement == Placement::Replicated => (x, 0),
-            _ => return None,
-        };
-        if lone_sum(g, next, cur) {
-            return Some((g.node(next).args[0], Some((cur, slot)), next));
-        }
-        (parent, cur) = (cur, next);
-    }
-    None
-}
-
-/// Two sums an add reads become one, after any region.
-fn merge(g: &Graph) -> Graph {
-    let mut g = g.clone();
-    let (add, mut merged, mut at) = (Op::Row(Row(vec![Stage::Add])), false, 0);
-    while at < g.nodes.len() {
-        let id = NodeId(at as u32);
-        at += 1;
-        let [a, b] = g.node(id).args[..] else {
-            continue;
-        };
-        if g.node(id).op != add || a == b {
-            continue;
-        }
-        let (Some((pa, ma, ara)), Some((pb, mb, arb))) =
-            (sum_branch(&g, a, id), sum_branch(&g, b, id))
-        else {
-            continue;
-        };
-        let numerics = g.node(ara).numerics;
-        if numerics != g.node(arb).numerics {
-            continue;
-        }
-        let rewire = |g: &mut Graph, orig: NodeId, p: NodeId, m: Option<(NodeId, usize)>| match m {
-            Some((op, slot)) => {
-                g.nodes[op.0 as usize].args[slot] = p;
-                orig
-            }
-            None => p,
-        };
-        let (arg_a, arg_b) = (rewire(&mut g, a, pa, ma), rewire(&mut g, b, pb, mb));
-        g.nodes[at - 1].args = vec![arg_a, arg_b];
-        insert_sum(&mut g, id, numerics);
-        leave_region(&mut g, id);
-        merged = true;
-        at += 1;
-    }
-    if merged {
-        refresh_regions(&mut g);
-    }
-    g
-}
-
-/// Keeps the node after `id` outside regions ending there.
-fn leave_region(g: &mut Graph, id: NodeId) {
-    let new = NodeId(id.0 + 1);
-    let end = NodeId(new.0 + 1);
-    let stuck: Vec<_> = g
-        .regions
-        .iter()
-        .filter(|r| r.end == end && r.outputs != [new])
-        .map(|r| r.start)
-        .collect();
-    for r in &mut g.regions {
-        if r.outputs == [new] && r.end == end && !stuck.iter().any(|&s| r.start <= s) {
-            r.outputs = vec![id];
-            r.end = new;
-        }
-    }
-}
-
 /// The node under any slices of `id`.
 fn set_of(g: &Graph, mut id: NodeId) -> NodeId {
     while let Op::View(crate::node::View::Slice { .. }) = &g.node(id).op {
@@ -786,28 +755,29 @@ fn row_chain(g: &Graph, mut from: NodeId, target: NodeId) -> bool {
     }
 }
 
-/// `g` with `id` split over rows, its feeders over columns.
-fn split(g: &Graph, id: NodeId) -> Option<Graph> {
-    let mut out = g.clone();
+/// Collects column-split weights and row-summed weights for `split`.
+fn collect_split(g: &Graph, id: NodeId, has_overlay: bool) -> Option<(Vec<usize>, Vec<u32>)> {
     let head_in = g.node(id).args[0];
     let mut pending = vec![head_in];
     let mut seen = vec![false; g.nodes.len()];
-    let mut feeders = 0usize;
+    let mut col_weights = Vec::new();
     let mut head_scales = Vec::new();
+    let weight_idx = |nid: NodeId| match g.node(nid).op {
+        Op::Weight(w) => w as usize,
+        _ => unreachable!("checked by whole_weight"),
+    };
     while let Some(n) = pending.pop() {
         if std::mem::replace(&mut seen[n.0 as usize], true) {
             continue;
         }
         let node = g.node(n);
         if node.op == Op::Matmul && whole_weight(g, node.args[1], 2) {
-            place(&mut out, node.args[1], 0);
-            feeders += 1;
+            col_weights.push(weight_idx(node.args[1]));
             continue;
         }
         // Weights read through views or vectors split with readers.
         if whole_weight(g, n, 2) || whole_weight(g, n, 1) {
-            place(&mut out, n, 0);
-            feeders += 1;
+            col_weights.push(weight_idx(n));
             continue;
         }
         if matches!(node.op, Op::Mix(_)) {
@@ -833,7 +803,7 @@ fn split(g: &Graph, id: NodeId) -> Option<Graph> {
                         if g.node(arg).ty.rank() != 1 || matmul_tail(g, node.args[0]) {
                             pending.push(arg);
                         } else if whole_weight(g, arg, 1) && row_chain(g, head_in, n) {
-                            head_scales.push(arg);
+                            head_scales.push(weight_idx(arg));
                         }
                     }
                     arg_at += 1;
@@ -843,42 +813,59 @@ fn split(g: &Graph, id: NodeId) -> Option<Graph> {
         }
         pending.extend(node.args.iter().copied());
     }
-    if feeders == 0 {
+    if col_weights.is_empty() {
         return None;
     }
-    for arg in head_scales {
-        place(&mut out, arg, 0);
-    }
+    col_weights.extend(head_scales);
     let mut row_readers = vec![id];
-    for (i, node) in out.nodes.iter().enumerate() {
-        let nid = NodeId(i as u32);
-        if nid != id
-            && node.op == Op::Matmul
-            && seen[node.args[0].0 as usize]
-            && whole_weight(&out, node.args[1], 2)
-            && overlay_weight(&out, node.args[1])
-        {
-            row_readers.push(nid);
+    if has_overlay {
+        for (i, node) in g.nodes.iter().enumerate() {
+            let nid = NodeId(i as u32);
+            if nid != id
+                && node.op == Op::Matmul
+                && seen[node.args[0].0 as usize]
+                && whole_weight(g, node.args[1], 2)
+                && !col_weights.contains(&weight_idx(node.args[1]))
+                && overlay_weight(g, node.args[1])
+            {
+                row_readers.push(nid);
+            }
         }
     }
     let mut weights: Vec<u32> = row_readers
         .into_iter()
-        .filter_map(|t| match out.node(out.node(t).args[1]).op {
+        .filter_map(|t| match g.node(g.node(t).args[1]).op {
             Op::Weight(w) => Some(w),
             _ => None,
         })
         .collect();
     weights.sort_unstable();
     weights.dedup();
-    for w in weights {
-        sum_weight(&mut out, w);
+    Some((col_weights, weights))
+}
+
+/// Splits `id` over rows and feeders over columns in-place.
+fn split_tx(
+    g: &mut Graph,
+    uses: &mut Vec<u32>,
+    id: NodeId,
+    has_overlay: bool,
+    fast: bool,
+) -> Option<(Tx, RetypeRes)> {
+    let (col_weights, weights) = collect_split(g, id, has_overlay)?;
+    let mut tx = Tx::begin(g);
+    for w in col_weights {
+        tx.set_weight(g, w, Placement::split(0));
     }
-    split_coupled(&mut out);
-    Some(out)
+    for w in weights {
+        sum_weight_tx(g, uses, &mut tx, w);
+    }
+    let res = split_coupled_tx(g, uses, &mut tx, fast);
+    Some((tx, res))
 }
 
 /// Inserts an `AllReduce` directly after `at`.
-fn insert_sum(g: &mut Graph, at: NodeId, numerics: Option<Numerics>) {
+pub(super) fn insert_sum(g: &mut Graph, at: NodeId, numerics: Option<Numerics>) {
     let sum = Node {
         op: Op::Row(Row(vec![Stage::AllReduce])),
         args: vec![at],

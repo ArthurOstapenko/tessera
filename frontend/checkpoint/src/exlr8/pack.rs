@@ -5,7 +5,8 @@ use super::qheal::View;
 use crate::file::{Error, File, Shards};
 use crate::offer::{Offer, narrow};
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use tessera_engine::{E4M3, Reads, trellis};
 
 /// Lookup table for all 256 E4M3 byte values.
@@ -211,26 +212,41 @@ pub(crate) fn pack_turned(
     Ok(out)
 }
 
-/// Opens a batch of local safetensors shards in parallel.
+/// Opens local safetensors shards with bounded worker threads.
 pub(crate) fn open_local(dir: &Path, missing: &[&str], reads: Reads) -> Vec<(String, Arc<File>)> {
-    std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(missing.len());
-        for &file in missing {
-            handles.push(scope.spawn(move || {
-                let path = dir.join(format!("{file}.safetensors"));
-                File::open_with(&path, reads)
-                    .ok()
-                    .map(|f| (file.into(), Arc::new(f)))
-            }));
-        }
-        let mut out = Vec::with_capacity(handles.len());
-        for h in handles {
-            if let Some(pair) = h.join().expect("shard open") {
-                out.push(pair);
+    if missing.is_empty() {
+        return Vec::new();
+    }
+    let workers = crate::disk::dir_max_readers(dir).min(missing.len());
+    let next = AtomicUsize::new(0);
+    let out = Mutex::new(Vec::with_capacity(missing.len()));
+    let run_worker = || {
+        let mut local = Vec::new();
+        loop {
+            let idx = next.fetch_add(1, Ordering::Relaxed);
+            let Some(&file) = missing.get(idx) else {
+                break;
+            };
+            let path = dir.join(format!("{file}.safetensors"));
+            if let Ok(f) = File::open_with(&path, reads) {
+                local.push((file.into(), Arc::new(f)));
             }
         }
-        out
-    })
+        if !local.is_empty() {
+            out.lock().expect("open_local").extend(local);
+        }
+    };
+    if workers <= 1 {
+        run_worker();
+    } else {
+        std::thread::scope(|scope| {
+            for _ in 1..workers {
+                let _ = std::thread::Builder::new().spawn_scoped(scope, run_worker);
+            }
+            run_worker();
+        });
+    }
+    out.into_inner().expect("open_local")
 }
 
 /// Wraps standalone `exlr8-mtp.safetensors` through `Quant` for fused 3D experts.

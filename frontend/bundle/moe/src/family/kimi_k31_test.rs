@@ -197,6 +197,8 @@ fn host_embed_table() {
     let has_e = |g: &tessera_engine::Graph| g.weights.iter().any(|w| w.path == ep);
     let ask = Ask::plain(&dir, [1, 8], &ov, FLAT_1L);
     let (gh, wh, _) = step_fn(arch, &ask).unwrap();
+    let base_offer = tessera_bundle_core::offer(&dir, None).unwrap();
+    assert_eq!(wh.offer().unwrap().max_readers(), base_offer.max_readers());
     let mut store = PleStore::open(ple_fn(&ask, &wh).unwrap().unwrap()).unwrap();
     let row = store.fill_tokens(&[2], 1).unwrap();
     assert!(gh.entries[0].inputs.len() == 4 && !has_e(&gh));

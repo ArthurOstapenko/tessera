@@ -407,4 +407,8 @@ impl Offer for Inkling2Offer {
     fn mixed_widths(&self, name: &str) -> Option<Vec<u32>> {
         self.inner.mixed_widths(name)
     }
+
+    fn max_readers(&self) -> usize {
+        self.inner.max_readers()
+    }
 }

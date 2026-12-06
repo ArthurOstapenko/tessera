@@ -234,6 +234,10 @@ impl Offer for ErnieOffer {
     fn i64s(&self, name: &str) -> Read<Vec<i64>> {
         self.inner.i64s(name)
     }
+
+    fn max_readers(&self) -> usize {
+        self.inner.max_readers()
+    }
 }
 
 /// Layers whose shared experts live under `mlp.shared_experts` (EXLR8 layout).

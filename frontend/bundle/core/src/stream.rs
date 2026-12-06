@@ -68,6 +68,20 @@ struct Window {
     bytes: usize,
     ready: BTreeMap<usize, Result<Loaded, Failure>>,
     stop: bool,
+    panicked: bool,
+}
+
+struct PanicGuard<'a>(&'a (Mutex<Window>, Condvar));
+
+impl Drop for PanicGuard<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let mut st = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
+            st.stop = true;
+            st.panicked = true;
+            self.0.1.notify_all();
+        }
+    }
 }
 
 /// Runs `load` across `workers` threads, delivering `0..count` in order.
@@ -93,26 +107,29 @@ pub(crate) fn each_parallel(
             bytes: 0,
             ready: BTreeMap::new(),
             stop: false,
+            panicked: false,
         }),
         Condvar::new(),
     );
     std::thread::scope(|scope| {
+        let _consumer_guard = PanicGuard(&shared);
         let mut handles = Vec::with_capacity(workers);
         for _ in 0..workers {
             let track = track.clone();
             let shared = &shared;
             let load = &load;
-            handles.push(scope.spawn(move || {
+            let spawned = std::thread::Builder::new().spawn_scoped(scope, move || {
+                let _worker_guard = PanicGuard(shared);
                 let _guard = track.map(progress::track_reads);
                 loop {
                     let at = {
-                        let mut st = shared.0.lock().expect("window");
+                        let mut st = shared.0.lock().unwrap_or_else(|e| e.into_inner());
                         while !st.stop
                             && st.next < count
                             && (st.next - st.head >= window
                                 || (st.bytes >= PREFETCH_BYTES && st.next > st.head))
                         {
-                            st = shared.1.wait(st).expect("window");
+                            st = shared.1.wait(st).unwrap_or_else(|e| e.into_inner());
                         }
                         if st.stop || st.next >= count {
                             return;
@@ -123,19 +140,31 @@ pub(crate) fn each_parallel(
                     };
                     let res = load(at);
                     let cost = res.as_ref().map_or(0, Loaded::host_bytes);
-                    let mut st = shared.0.lock().expect("window");
+                    let mut st = shared.0.lock().unwrap_or_else(|e| e.into_inner());
                     st.bytes = st.bytes.saturating_add(cost);
                     st.ready.insert(at, res);
                     shared.1.notify_all();
                 }
-            }));
+            });
+            if let Ok(h) = spawned {
+                handles.push(h);
+            }
+        }
+        if handles.is_empty() {
+            for at in 0..count {
+                take(at, load(at)?)?;
+            }
+            return Ok(());
         }
         let mut out = Ok(());
         for at in 0..count {
             let res = {
-                let mut st = shared.0.lock().expect("window");
-                while !st.ready.contains_key(&at) {
-                    st = shared.1.wait(st).expect("window");
+                let mut st = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+                while !st.ready.contains_key(&at) && !st.panicked {
+                    st = shared.1.wait(st).unwrap_or_else(|e| e.into_inner());
+                }
+                if st.panicked {
+                    break;
                 }
                 let res = st.ready.remove(&at).expect("ready item");
                 let cost = res.as_ref().map_or(0, Loaded::host_bytes);
@@ -146,15 +175,23 @@ pub(crate) fn each_parallel(
             };
             let step = res.and_then(|item| take(at, item));
             if let Err(e) = step {
-                let mut st = shared.0.lock().expect("window");
+                let mut st = shared.0.lock().unwrap_or_else(|e| e.into_inner());
                 st.stop = true;
                 shared.1.notify_all();
                 out = Err(e);
                 break;
             }
         }
+        let mut panic = None;
         for h in handles {
-            let _ = h.join();
+            if let Err(p) = h.join()
+                && panic.is_none()
+            {
+                panic = Some(p);
+            }
+        }
+        if let Some(p) = panic {
+            std::panic::resume_unwind(p);
         }
         out
     })
