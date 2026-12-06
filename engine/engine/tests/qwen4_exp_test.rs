@@ -280,6 +280,17 @@ fn tapped_engine(g: &tessera_engine::Graph, settings: &Settings) -> Engine {
     engine
 }
 
+/// Equal bits when `exact`, else within 1e-5.
+fn same_floats(got: &[f32], want: &[f32], exact: bool) {
+    if exact {
+        assert_eq!(bits(got), bits(want));
+        return;
+    }
+    // A GPU may pick another matmul kernel per row count.
+    let diff = tessera_testkit::max_abs_diff(got, want);
+    assert!(diff < 1e-5, "diff {diff:e}");
+}
+
 /// A verify then a commit store what plain steps store.
 #[test]
 fn commit_matches_steps() {
@@ -307,9 +318,10 @@ fn commit_matches_steps() {
             plain.commit(kept).unwrap();
             assert_eq!(bits(&plain.recurrent_state().unwrap()), stored);
             assert_eq!(ids[..kept], want_ids);
-            assert_eq!(bits(&taps[..want_taps.len()]), bits(&want_taps));
+            let exact = settings.gpu().is_none();
+            same_floats(&taps[..want_taps.len()], &want_taps, exact);
             let (got, want) = (spec.recurrent_state(), plain.recurrent_state());
-            assert_eq!(bits(&got.unwrap()), bits(&want.unwrap()));
+            same_floats(&got.unwrap(), &want.unwrap(), exact);
         }
     }
 }
