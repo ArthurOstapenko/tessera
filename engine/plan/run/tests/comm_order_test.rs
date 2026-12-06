@@ -6,7 +6,7 @@ use tessera_interp::Tensor;
 use tessera_lower::form::{F32_FORM, Load};
 use tessera_lower::kernels::{AllGather, AllReduce, GatherRows, Map, ReduceScatter};
 use tessera_lower::{
-    Home, KernelRef, Op, Plan, Selected, Val, Value, assign, schedule, schedule_waves,
+    Home, KernelRef, Op, Plan, Selected, Val, Value, assign, assign_waves, schedule, schedule_waves,
 };
 use tessera_mem::DType;
 use tessera_run::testing::host;
@@ -379,4 +379,203 @@ fn scatter_checks_bounds() {
     let mut lb_ok = Loopback::open(&[q0, q1], &host()).unwrap();
     let out = lb_ok.run(&[input.view()]).unwrap();
     assert_eq!(out[0].floats().unwrap(), &[2.0, 4.0, 6.0, 8.0]);
+}
+
+#[test]
+fn comm_producer_overlap() {
+    let map = || KernelRef::new(Map::plain(Vec::new()));
+    let ar = || {
+        KernelRef::new(AllReduce {
+            len: 64,
+            wire: DType::F32,
+            bf16: false,
+        })
+    };
+    let op = |kernel, reads, write, cover| Op {
+        kernel,
+        rule: "test",
+        site: None,
+        reads,
+        write,
+        also: Vec::new(),
+        counters: 0,
+        covers: vec![NodeId(cover)],
+        zone: 0,
+    };
+    // Shared branch allocates less yet waits for AR.
+    let values = vec![
+        test_val(64, Home::Input(0), 0, F32_FORM),
+        test_val(16, Home::Temp, 0, F32_FORM),
+        test_val(256, Home::Temp, 0, F32_FORM),
+        test_val(64, Home::Temp, 0, F32_FORM),
+        test_val(64, Home::Temp, 0, F32_FORM),
+        test_val(64, Home::Temp, 0, F32_FORM),
+        test_val(64, Home::Temp, 0, F32_FORM),
+    ];
+    let ops = vec![
+        op(map(), vec![Val(0)], Val(1), 1),
+        op(map(), vec![Val(0)], Val(2), 2),
+        op(map(), vec![Val(2)], Val(3), 3),
+        op(ar(), vec![Val(3)], Val(4), 4),
+        op(map(), vec![Val(4), Val(1)], Val(5), 5),
+        op(ar(), vec![Val(5)], Val(6), 6),
+    ];
+    let s = Selected {
+        values,
+        ops,
+        inputs: vec![Val(0)],
+        outputs: vec![(Val(6), vec![64])],
+        ranks: 6,
+        ..Selected::default()
+    };
+    let ord = schedule(&s);
+    let pos = |id| ord.iter().position(|&x| x == id).unwrap();
+    // Routed chain finishes before AR so shared overlaps it.
+    assert!(pos(1) < pos(2) && pos(2) < pos(3));
+    assert!(pos(3) < pos(0) && pos(0) < pos(4) && pos(4) < pos(5));
+    let plan = assign(&s, &ord);
+    let (ar_step, shared_step) = (&plan.steps[pos(3)], &plan.steps[pos(0)]);
+    assert_eq!((ar_step.lane, shared_step.lane), (1, 0));
+    let (ar_in, sh_out) = (ar_step.reads[0], shared_step.write);
+    assert!(
+        ar_in.buffer != sh_out.buffer
+            || ar_in.offset >= sh_out.offset + sh_out.bytes()
+            || sh_out.offset >= ar_in.offset + ar_in.bytes()
+    );
+    let scratch = |p: &Plan| -> usize { p.buffers.iter().sum() };
+    // Unjoined output collectives keep baseline scratch in both modes.
+    let n = 1024usize;
+    let mut u_vals = vec![test_val(n, Home::Input(0), 0, F32_FORM)];
+    let (mut u_ops, mut u_outs) = (Vec::new(), Vec::new());
+    for b in 0..8u32 {
+        let mid_n = if b == 0 { 2 * n } else { n };
+        let mid = Val(u_vals.len() as u32);
+        u_vals.push(test_val(mid_n, Home::Temp, 0, F32_FORM));
+        let out = Val(u_vals.len() as u32);
+        u_vals.push(test_val(n, Home::Temp, 0, F32_FORM));
+        u_ops.push(op(map(), vec![Val(0)], mid, 100 + b * 2));
+        u_ops.push(op(ar(), vec![mid], out, 101 + b * 2));
+        u_outs.push((out, vec![n]));
+    }
+    let unjoined = Selected {
+        values: u_vals,
+        ops: u_ops,
+        inputs: vec![Val(0)],
+        outputs: u_outs,
+        ranks: 2,
+        ..Selected::default()
+    };
+    for (ord, plan) in [
+        (schedule(&unjoined), assign(&unjoined, &schedule(&unjoined))),
+        (
+            schedule_waves(&unjoined),
+            assign_waves(&unjoined, &schedule_waves(&unjoined)),
+        ),
+    ] {
+        assert_eq!(ord.len(), unjoined.ops.len());
+        assert!(plan.steps.iter().all(|st| st.lane == 0));
+        assert_eq!(scratch(&plan), 11 * n * 4);
+    }
+    // Shared join with parallel collectives and sibling keeps scratch bounded.
+    let mut s_vals = vec![test_val(n, Home::Input(0), 0, F32_FORM)];
+    let (mut s_ops, mut s_reads) = (Vec::new(), Vec::new());
+    let side_mid = Val(s_vals.len() as u32);
+    s_vals.push(test_val(7 * n, Home::Temp, 0, F32_FORM));
+    let side = Val(s_vals.len() as u32);
+    s_vals.push(test_val(n, Home::Temp, 0, F32_FORM));
+    s_ops.push(op(map(), vec![Val(0)], side_mid, 220));
+    s_ops.push(op(map(), vec![side_mid], side, 221));
+    s_reads.push(side);
+    for b in 0..8u32 {
+        let is_rs = b == 7;
+        let in_n = if is_rs { 7 * n } else { n };
+        let mid = Val(s_vals.len() as u32);
+        s_vals.push(test_val(in_n, Home::Temp, 0, F32_FORM));
+        let out = Val(s_vals.len() as u32);
+        s_vals.push(test_val(n, Home::Temp, 0, F32_FORM));
+        let comm = if is_rs {
+            KernelRef::new(ReduceScatter {
+                start: 0,
+                total: in_n,
+                wire: DType::F32,
+                bf16: false,
+            })
+        } else {
+            ar()
+        };
+        s_ops.push(op(map(), vec![Val(0)], mid, 200 + b * 2));
+        s_ops.push(op(comm, vec![mid], out, 201 + b * 2));
+        s_reads.push(out);
+    }
+    let joined = Val(s_vals.len() as u32);
+    s_vals.push(test_val(n, Home::Temp, 0, F32_FORM));
+    s_ops.push(op(map(), s_reads, joined, 222));
+    let shared = Selected {
+        values: s_vals,
+        ops: s_ops,
+        inputs: vec![Val(0)],
+        outputs: vec![(joined, vec![n])],
+        ranks: 7,
+        ..Selected::default()
+    };
+    for (ord, plan, want) in [
+        (
+            schedule(&shared),
+            assign(&shared, &schedule(&shared)),
+            24 * n * 4,
+        ),
+        (
+            schedule_waves(&shared),
+            assign_waves(&shared, &schedule_waves(&shared)),
+            30 * n * 4,
+        ),
+    ] {
+        let rs_pos = ord.iter().position(|&x| x == 17).unwrap();
+        let side_pos = ord.iter().position(|&x| x == 1).unwrap();
+        assert!(side_pos < rs_pos);
+        assert_eq!(plan.steps[rs_pos].lane, 0);
+        assert_eq!(scratch(&plan), want);
+    }
+    // Single-collective join skips overlap when sibling peak exceeds baseline.
+    let single = Selected {
+        values: vec![
+            test_val(n, Home::Input(0), 0, F32_FORM),
+            test_val(2 * n, Home::Temp, 0, F32_FORM),
+            test_val(2 * n, Home::Temp, 0, F32_FORM),
+            test_val(n, Home::Temp, 0, F32_FORM),
+            test_val(2 * n, Home::Temp, 0, F32_FORM),
+            test_val(3 * n, Home::Temp, 0, F32_FORM),
+            test_val(n, Home::Temp, 0, F32_FORM),
+            test_val(n, Home::Temp, 0, F32_FORM),
+        ],
+        ops: vec![
+            op(map(), vec![Val(0)], Val(1), 300),
+            op(
+                KernelRef::new(AllReduce {
+                    len: 2 * n,
+                    wire: DType::F32,
+                    bf16: false,
+                }),
+                vec![Val(1)],
+                Val(2),
+                301,
+            ),
+            op(map(), vec![Val(0)], Val(3), 302),
+            op(map(), vec![Val(3)], Val(4), 303),
+            op(map(), vec![Val(4)], Val(5), 304),
+            op(map(), vec![Val(5)], Val(6), 305),
+            op(map(), vec![Val(2), Val(6)], Val(7), 306),
+        ],
+        inputs: vec![Val(0)],
+        outputs: vec![(Val(7), vec![n])],
+        ranks: 2,
+        ..Selected::default()
+    };
+    for plan in [
+        assign(&single, &schedule(&single)),
+        assign_waves(&single, &schedule_waves(&single)),
+    ] {
+        assert!(plan.steps.iter().all(|st| st.lane == 0));
+        assert_eq!(scratch(&plan), 7 * n * 4);
+    }
 }

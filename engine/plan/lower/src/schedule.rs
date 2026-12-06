@@ -1,7 +1,9 @@
 //! Orders ops so the fewest temporary elements are live.
 
+use crate::assign::{assign, assign_waves};
 use crate::pack_shape;
 use crate::select::{Home, Op, Selected, Val};
+use std::collections::VecDeque;
 use tessera_steps::{StripOp, StripVal, build_strip_plan};
 
 /// Facts an order needs about each value.
@@ -101,6 +103,183 @@ fn link(after: &mut [Vec<usize>], waiting: &mut [usize], from: usize, to: usize)
     }
 }
 
+/// Marks directly joined, non-shrinking collectives eligible for priority.
+fn direct_joins(
+    s: &Selected,
+    after: &[Vec<usize>],
+    before: &[Vec<usize>],
+    waiting: &[usize],
+    is_comm: &[bool],
+    depth: &[u32],
+    comms: &[usize],
+) -> Vec<bool> {
+    let n = after.len();
+    let mut latest = vec![0u32; n];
+    for (pos, &c) in comms.iter().enumerate() {
+        latest[c] = pos as u32 + 1;
+    }
+    let mut indeg = waiting.to_vec();
+    let mut queue: Vec<usize> = (0..n).filter(|&i| indeg[i] == 0).collect();
+    let mut head = 0;
+    while head < queue.len() {
+        let u = queue[head];
+        head += 1;
+        let lu = latest[u];
+        for &v in &after[u] {
+            latest[v] = latest[v].max(lu);
+            indeg[v] -= 1;
+            if indeg[v] == 0 {
+                queue.push(v);
+            }
+        }
+    }
+    let temp_len = |v: Val| {
+        let val = &s.values[v.0 as usize];
+        if val.home == Home::Temp { val.len } else { 0 }
+    };
+    let shrinks_temp = |c: usize| {
+        let op = &s.ops[c];
+        let reads: usize = distinct_base(s, &op.reads).map(temp_len).sum();
+        let b0 = s.base_val(op.write);
+        let writes = temp_len(b0)
+            + distinct_base(s, &op.also)
+                .filter(|&b| b != b0)
+                .map(temp_len)
+                .sum::<usize>();
+        reads > writes
+    };
+    comms
+        .iter()
+        .enumerate()
+        .map(|(pos, &c)| {
+            if shrinks_temp(c) {
+                return false;
+            }
+            let tag = pos as u32 + 1;
+            let op = &s.ops[c];
+            after[c].iter().any(|&v| {
+                !is_comm[v]
+                    && latest[v] == tag
+                    && before[v]
+                        .iter()
+                        .all(|&u| u == c || depth[u] + u32::from(is_comm[u]) <= depth[c])
+                    && writes_to(s, op, &s.ops[v])
+            })
+        })
+        .collect()
+}
+
+fn writes_to(s: &Selected, from: &Op, to: &Op) -> bool {
+    std::iter::once(from.write)
+        .chain(from.also.iter().copied())
+        .any(|w| to.reads.iter().any(|r| s.base_val(*r) == s.base_val(w)))
+}
+
+/// Maps each op to its earliest allowed canonical collective.
+fn earliest_allowed(
+    before: &[Vec<usize>],
+    is_comm: &[bool],
+    comms: &[usize],
+    allowed: &[bool],
+) -> Vec<u32> {
+    let mut earliest = vec![u32::MAX; before.len()];
+    let mut stack = Vec::new();
+    for (pos, &c) in comms.iter().enumerate() {
+        let tag = pos as u32;
+        if !allowed[pos] || earliest[c] != u32::MAX {
+            continue;
+        }
+        earliest[c] = tag;
+        stack.push(c);
+        while let Some(u) = stack.pop() {
+            for &p in &before[u] {
+                if !is_comm[p] && earliest[p] == u32::MAX {
+                    earliest[p] = tag;
+                    stack.push(p);
+                }
+            }
+        }
+    }
+    earliest
+}
+
+fn packed_scratch(s: &Selected, order: &[usize], waves: bool) -> usize {
+    if waves {
+        assign_waves(s, order).scratch()
+    } else {
+        assign(s, order).scratch()
+    }
+}
+
+fn greedy_order(
+    s: &Selected,
+    waves: bool,
+    after: &[Vec<usize>],
+    init_waiting: &[usize],
+    is_comm: &[bool],
+    next_strip: &[usize],
+    earliest_comm: Option<&[u32]>,
+) -> Vec<usize> {
+    let mut waiting = init_waiting.to_vec();
+    let mut comm_seq = vec![0u32; s.values.len()];
+    let (mut next_seq, mut cur_wave, mut prev) = (0u32, 0u32, usize::MAX);
+    let mut min_wave = vec![0u32; s.ops.len()];
+    let mut ready: Vec<usize> = (0..s.ops.len()).filter(|i| waiting[*i] == 0).collect();
+    let mut lives = Lives::new(s);
+    let mut order = Vec::with_capacity(s.ops.len());
+    while !ready.is_empty() {
+        // Issue comm ops first, overlap independent compute, join oldest.
+        let tier = |idx: usize| -> u32 {
+            if is_comm[idx] {
+                return 0;
+            }
+            let age = |v: &Val| comm_seq[s.base_val(*v).0 as usize];
+            1 + s.ops[idx].reads.iter().map(age).max().unwrap_or(0)
+        };
+        let wave = |i: usize| u8::from(waves && (min_wave[i] == 0 || min_wave[i] > cur_wave));
+        let key = |&at: &usize| {
+            let i = ready[at];
+            let stick = u8::from(next_strip.get(prev).copied() != Some(i));
+            let feeds_next = u8::from(earliest_comm.is_some_and(|ec| ec[i] != next_seq));
+            (stick, tier(i), wave(i), feeds_next, lives.growth(i), i)
+        };
+        let next = ready.swap_remove((0..ready.len()).min_by_key(key).expect("ready"));
+        prev = next;
+        if waves {
+            cur_wave = cur_wave.max(min_wave[next]);
+        }
+        lives.run(next);
+        if is_comm[next] {
+            next_seq += 1;
+            comm_seq[s.ops[next].write.0 as usize] = next_seq;
+            for &v in &s.ops[next].also {
+                comm_seq[v.0 as usize] = next_seq;
+            }
+        } else {
+            for &v in &s.ops[next].reads {
+                comm_seq[s.base_val(v).0 as usize] = 0;
+            }
+        }
+        order.push(next);
+        let done_wave = if waves {
+            cur_wave.max(min_wave[next])
+        } else {
+            0
+        };
+        for &r in &after[next] {
+            if waves {
+                min_wave[r] = min_wave[r].max(done_wave + 1);
+            }
+            waiting[r] -= 1;
+            if waiting[r] == 0 {
+                ready.push(r);
+            }
+        }
+    }
+    assert_eq!(order.len(), s.ops.len(), "traced order is always possible");
+    order
+}
+
 fn order(s: &Selected, waves: bool) -> Vec<usize> {
     // Track RAW, WAR, and WAW edges for shared kept buffers.
     let mut last_writer = vec![None::<usize>; s.values.len()];
@@ -141,65 +320,82 @@ fn order(s: &Selected, waves: bool) -> Vec<usize> {
     }
     let mut comms: Vec<usize> = (0..s.ops.len()).filter(|&i| is_comm[i]).collect();
     comms.sort_by_key(|&i| (depth[i], s.ops[i].covers.iter().copied().min(), i));
+    let mut before: Vec<Vec<usize>> = vec![Vec::new(); s.ops.len()];
+    for (u, next) in after.iter().enumerate() {
+        for &v in next {
+            before[v].push(u);
+        }
+    }
+    let mut allowed = direct_joins(s, &after, &before, &waiting, &is_comm, &depth, &comms);
     for w in comms.windows(2) {
         link(&mut after, &mut waiting, w[0], w[1]);
     }
-    let mut comm_seq = vec![0u32; s.values.len()];
-    let (mut next_seq, mut cur_wave, mut prev) = (0u32, 0u32, usize::MAX);
-    let mut min_wave = vec![0u32; s.ops.len()];
-    let mut ready: Vec<usize> = (0..s.ops.len()).filter(|i| waiting[*i] == 0).collect();
-    let mut lives = Lives::new(s);
-    let mut order = Vec::with_capacity(s.ops.len());
-    while !ready.is_empty() {
-        // Issue comm ops first, overlap independent compute, join oldest.
-        let tier = |idx: usize| -> u32 {
-            if is_comm[idx] {
-                return 0;
+    let base = greedy_order(s, waves, &after, &waiting, &is_comm, &next_strip, None);
+    if !allowed.iter().any(|&ok| ok) {
+        return base;
+    }
+    let run = |al: &[bool]| {
+        let earliest = earliest_allowed(&before, &is_comm, &comms, al);
+        greedy_order(
+            s,
+            waves,
+            &after,
+            &waiting,
+            &is_comm,
+            &next_strip,
+            Some(&earliest),
+        )
+    };
+    let base_scratch = packed_scratch(s, &base, waves);
+    let cand = run(&allowed);
+    if packed_scratch(s, &cand, waves) <= base_scratch {
+        return cand;
+    }
+    // Accept clean collective ranges without assuming prefix monotonicity.
+    let active: Vec<usize> = allowed
+        .iter()
+        .enumerate()
+        .filter_map(|(pos, &ok)| ok.then_some(pos))
+        .collect();
+    if active.len() <= 1 {
+        return base;
+    }
+    if active.len() <= 8 {
+        for &drop in active.iter().rev() {
+            allowed[drop] = false;
+            let ord = run(&allowed);
+            if packed_scratch(s, &ord, waves) <= base_scratch {
+                return ord;
             }
-            let age = |v: &Val| comm_seq[s.base_val(*v).0 as usize];
-            1 + s.ops[idx].reads.iter().map(age).max().unwrap_or(0)
-        };
-        let wave = |i: usize| u8::from(waves && (min_wave[i] == 0 || min_wave[i] > cur_wave));
-        let key = |&at: &usize| {
-            let i = ready[at];
-            let stick = u8::from(next_strip.get(prev).copied() != Some(i));
-            (stick, tier(i), wave(i), lives.growth(i), i)
-        };
-        let next = ready.swap_remove((0..ready.len()).min_by_key(key).expect("ready"));
-        prev = next;
-        if waves {
-            cur_wave = cur_wave.max(min_wave[next]);
+            allowed[drop] = true;
         }
-        lives.run(next);
-        if is_comm[next] {
-            next_seq += 1;
-            comm_seq[s.ops[next].write.0 as usize] = next_seq;
-            for &v in &s.ops[next].also {
-                comm_seq[v.0 as usize] = next_seq;
-            }
-        } else {
-            for &v in &s.ops[next].reads {
-                comm_seq[s.base_val(v).0 as usize] = 0;
-            }
+    }
+    let mut keep = vec![false; comms.len()];
+    let mut best = base;
+    let mid = active.len() / 2;
+    let mut queue = VecDeque::from([(0, mid), (mid, active.len())]);
+    while let Some((lo, hi)) = queue.pop_front() {
+        if lo >= hi {
+            continue;
         }
-        order.push(next);
-        let done_wave = if waves {
-            cur_wave.max(min_wave[next])
+        for &pos in &active[lo..hi] {
+            keep[pos] = true;
+        }
+        let ord = run(&keep);
+        if packed_scratch(s, &ord, waves) <= base_scratch {
+            best = ord;
         } else {
-            0
-        };
-        for &r in &after[next] {
-            if waves {
-                min_wave[r] = min_wave[r].max(done_wave + 1);
+            for &pos in &active[lo..hi] {
+                keep[pos] = false;
             }
-            waiting[r] -= 1;
-            if waiting[r] == 0 {
-                ready.push(r);
+            if hi - lo > 1 {
+                let mid = (lo + hi) / 2;
+                queue.push_back((lo, mid));
+                queue.push_back((mid, hi));
             }
         }
     }
-    assert_eq!(order.len(), s.ops.len(), "traced order is always possible");
-    order
+    best
 }
 
 /// The most temporary elements alive at once under `order`.
