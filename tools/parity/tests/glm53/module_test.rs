@@ -210,6 +210,12 @@ fn module_takes_shards() {
                     MoeShard::Tp => [0, 32],
                     MoeShard::Ep => [16 * rank, 16],
                     MoeShard::Grid(tp) => [16 * (rank / tp), 16],
+                    MoeShard::EpBal(extra) => {
+                        let (first, count) = Parts::even(ranks)
+                            .overlap_part(32, extra, rank as usize)
+                            .unwrap();
+                        [first as u32, count as u32]
+                    }
                 };
                 assert_eq!(counts[5..], want);
                 taken += 1;

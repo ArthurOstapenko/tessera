@@ -108,3 +108,69 @@ fn split_matches_cpu() {
         }
     }
 }
+/// Overlapping-EP `balance_ids` matches unsharded gather-mix on CPU and GPU.
+#[test]
+fn balance_matches_cpu() {
+    use tessera_graph::DimName::{Experts, Hidden, TopK};
+    use tessera_graph::{Dim, Node, NodeId, Op, Placement, Role, Select};
+    use tessera_testkit::graphs;
+    let m = tessera_trace::Model::new(vec![
+        Dim::bounded(Rows, 80),
+        Dim::fixed(Experts, 16),
+        Dim::fixed(TopK, 4),
+        Dim::fixed(Hidden, 4),
+    ]);
+    let ps = [
+        graphs::floats([Experts, Hidden]),
+        graphs::ids([Rows, TopK]),
+        graphs::floats([Rows, TopK]),
+    ];
+    let [tbl, ids, w] = m.entry(tessera_graph::EntryKind::Forward, ps);
+    let orig = m.finish([(Role::Logits, &tbl.gather(&ids).mix(1, &w))]);
+    let mut g = orig.clone();
+    let op = Op::Select(Select::Balance {
+        experts: 16,
+        extra: 2,
+    });
+    let mut ty = g.nodes[1].ty.clone();
+    ty.placement = Placement::Routed;
+    g.nodes.insert(
+        3,
+        Node {
+            op,
+            args: vec![NodeId(1)],
+            ty,
+            numerics: None,
+        },
+    );
+    (g.nodes[4].args[1], g.nodes[4].ty.placement) = (NodeId(3), Placement::Routed);
+    (g.nodes[5].args[0], g.nodes[5].ty.placement) = (NodeId(4), Placement::Partial);
+    g.entries[0].outputs[0].node = NodeId(5);
+    let tv: Vec<f32> = (0..64).map(|i| (i + 1) as f32 * 0.05).collect();
+    let table = Tensor::f32(vec![16, 4], tv);
+    for s in runs() {
+        for rows in [3usize, 80] {
+            let iv: Vec<u32> = (0..rows * 4).map(|i| ((i * 3) % 7) as u32).collect();
+            let wv: Vec<f32> = (0..rows * 4).map(|i| 0.25 + (i % 4) as f32 * 0.1).collect();
+            let ins = [
+                table.clone(),
+                Tensor::u32(vec![rows, 4], iv),
+                Tensor::f32(vec![rows, 4], wv),
+            ];
+            let want = run(&orig, &[], 0, &ins).unwrap().remove(0);
+            let feeds: Vec<_> = ins.iter().map(Tensor::view).collect();
+            let mut sum = vec![0.0f32; rows * 4];
+            for rank in 0..4u32 {
+                let dev = Device::guess(&s).ranked((0..4).collect()).as_rank(rank);
+                let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
+                assert!(plan.steps.iter().any(|st| st.rule == "balance_ids"));
+                let f = [open, lockstep][usize::from(s.gpu().is_none() && rank == 0)];
+                let got = f(plan, &s).unwrap().run(&feeds).unwrap().remove(0);
+                for (a, b) in sum.iter_mut().zip(got.floats().unwrap()) {
+                    *a += b;
+                }
+            }
+            assert!(max_abs_diff(&sum, want.floats().unwrap()) < 1e-4);
+        }
+    }
+}

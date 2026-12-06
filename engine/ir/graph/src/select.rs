@@ -14,6 +14,7 @@ pub(crate) fn select(
         Select::Gather => gather(args[0], args[1]),
         Select::Take => take(dims, args[0], args[1]),
         Select::TopK { k } => top_k(dims, k, args[0]),
+        Select::Balance { experts, extra } => balance(*experts, *extra, args[0]),
     }
 }
 
@@ -28,6 +29,7 @@ fn whole(t: &TensorType, axes: usize) -> bool {
             outer: Outer::Replicated,
             ..
         } => (axis as usize) + axes < t.rank(),
+        Placement::Overlap { .. } => axes < t.rank(),
         Placement::Partial | Placement::Routed | Placement::Group { .. } => false,
     }
 }
@@ -46,43 +48,50 @@ fn gather(table: &TensorType, ids: &TensorType) -> Result<TensorType, TypeError>
     need(ids.dtype.is_int(), ErrorKind::DType, || {
         format!("gather indices must be integers, got {:?}", ids.dtype)
     })?;
-    need(ids.placement == Replicated, ErrorKind::Placement, || {
-        "gather indices must be replicated".into()
-    })?;
     let lead = ids.rank() as u32;
-    let placement = match table.placement {
-        Replicated => Replicated,
+    let placement = match (table.placement, ids.placement) {
+        (Replicated, Replicated) => Replicated,
+        (Replicated, Routed) => Routed,
+        (Overlap { .. }, Routed) => Routed,
         // Ranks without the row hold zeros.
-        Split { axis: 0, .. } => Routed,
-        Split { axis, groups } => Split {
+        (Split { axis: 0, .. }, Replicated) => Routed,
+        (Split { axis, groups }, Replicated) => Split {
             axis: axis - 1 + lead,
             groups,
         },
-        Group {
-            axis,
-            tp,
-            outer: Outer::Split,
-            groups,
-        } if axis > 0 => Group {
+        (
+            Group {
+                axis,
+                tp,
+                outer: Outer::Split,
+                groups,
+            },
+            Replicated,
+        ) if axis > 0 => Group {
             axis: axis - 1 + lead,
             tp,
             outer: Outer::Routed,
             groups,
         },
-        Group {
-            axis,
-            tp,
-            outer: Outer::Replicated,
-            groups,
-        } if axis > 0 => Group {
+        (
+            Group {
+                axis,
+                tp,
+                outer: Outer::Replicated,
+                groups,
+            },
+            Replicated,
+        ) if axis > 0 => Group {
             axis: axis - 1 + lead,
             tp,
             outer: Outer::Replicated,
             groups,
         },
-        Partial | Routed | Owned { .. } | Group { .. } => {
-            return Err(ErrorKind::Placement
-                .err(format!("gather cannot read a {:?} table", table.placement)));
+        _ => {
+            return Err(ErrorKind::Placement.err(format!(
+                "gather cannot combine {:?} with {:?}",
+                table.placement, ids.placement
+            )));
         }
     };
     let mut shape = ids.shape.0.clone();
@@ -152,6 +161,25 @@ fn top_k(dims: &[Dim], k: &DimExpr, x: &TensorType) -> Result<TensorType, TypeEr
         shape: Shape(shape),
         dtype: DType::U32,
         placement,
+    })
+}
+
+fn balance(experts: u32, extra: u32, ids: &TensorType) -> Result<TensorType, TypeError> {
+    need(experts > 0 && extra > 0, ErrorKind::Shape, || {
+        format!("balance needs positive experts and extra, got {experts}, {extra}")
+    })?;
+    need(ids.dtype.is_int(), ErrorKind::DType, || {
+        format!("balance indices must be integers, got {:?}", ids.dtype)
+    })?;
+    need(
+        ids.placement == Placement::Replicated,
+        ErrorKind::Placement,
+        || "balance indices must be replicated".into(),
+    )?;
+    Ok(TensorType {
+        shape: ids.shape.clone(),
+        dtype: ids.dtype,
+        placement: Placement::Routed,
     })
 }
 

@@ -1,5 +1,6 @@
 //! Runs a graph one op at a time.
 
+mod balance;
 mod cpu;
 #[cfg(test)]
 mod cpu_test;

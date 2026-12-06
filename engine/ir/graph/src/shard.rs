@@ -7,6 +7,7 @@ mod ragged;
 mod summed_k;
 
 use coalesce::coalesce_moe_sums as coalesce_pass;
+use ragged::{axis_misfit, overlap_misfit, route_overlap};
 use summed_k::{is_boundary, refresh_regions, split_summed_k};
 
 use crate::infer::{infer, keeps_zero, poly};
@@ -53,6 +54,8 @@ pub enum MoeShard {
     /// Split experts across all ranks.
     #[default]
     Ep,
+    /// Overlapping expert windows with `extra` shared experts per rank.
+    EpBal(u32),
     /// Split inner width across all ranks.
     Tp,
     /// Split inner width by `tp`, experts by `ranks / tp`.
@@ -94,7 +97,7 @@ pub fn shard_mode(
         }
     }
     let moe_grid = match moe {
-        MoeShard::Ep => None,
+        MoeShard::Ep | MoeShard::EpBal(_) => None,
         MoeShard::Tp => Some(None),
         MoeShard::Grid(tp) if tp <= 1 => None,
         MoeShard::Grid(tp) if tp as usize == parts.ranks() => Some(None),
@@ -113,6 +116,10 @@ pub fn shard_mode(
                 at += 1;
             }
         }
+    }
+    if let MoeShard::EpBal(extra) = moe {
+        let bal = route_overlap(&out, extra, fit.parts);
+        adopt(&mut out, bal, fit, 0, None);
     }
     let routed = settle(route(&out), &out, None);
     adopt(&mut out, routed, fit, 0, Some(&mut whole));
@@ -239,49 +246,6 @@ pub(crate) struct Fit<'a> {
     pub(crate) shares: &'a Shares<'a>,
 }
 
-/// Checks one split `axis` of node `n` against `parts`.
-fn axis_misfit(
-    g: &Graph,
-    n: &Node,
-    axis: u32,
-    groups: u32,
-    parts: &Parts,
-    shares: &Shares,
-) -> Option<String> {
-    let shape = &n.ty.shape;
-    let at = axis as usize;
-    let whole = poly(&g.dims, &shape.0[at]).ok()?.as_const();
-    let Some(counts) = whole.and_then(|s| parts.split_counts(s as usize, groups)) else {
-        return Some(format!(
-            "axis {axis} of {shape} does not divide by {:?}",
-            parts.0
-        ));
-    };
-    if at + 1 == shape.0.len()
-        && let Op::Row(r) = &n.op
-    {
-        for s in &r.0 {
-            if let Stage::Hadamard { block } = *s
-                && counts.iter().any(|c| !c.is_multiple_of(block as usize))
-            {
-                return Some(format!("axis {axis} of {shape} cuts hadamard {block}"));
-            }
-        }
-    }
-    let Op::Weight(w) = n.op else {
-        return None;
-    };
-    let size = |d| poly(&g.dims, d).ok()?.as_const().map(|s| s as usize);
-    let sizes = shape.0.iter().map(size).collect::<Option<Vec<usize>>>()?;
-    if counts.iter().any(|c| !shares(w, &sizes, at, *c)) {
-        return Some(format!(
-            "axis {axis} of {shape} over {:?} cuts its form's blocks",
-            parts.0
-        ));
-    }
-    None
-}
-
 /// The first split `fit` cannot divide or share.
 pub(crate) fn misfit(g: &Graph, fit: &Fit) -> Option<String> {
     for n in &g.nodes {
@@ -309,6 +273,11 @@ pub(crate) fn misfit(g: &Graph, fit: &Fit) -> Option<String> {
                     if let Some(why) = axis_misfit(g, n, 0, 0, &ep_parts, fit.shares) {
                         return Some(why);
                     }
+                }
+            }
+            Placement::Overlap { extra } => {
+                if let Some(why) = overlap_misfit(g, n, extra, fit) {
+                    return Some(why);
                 }
             }
             _ => {}

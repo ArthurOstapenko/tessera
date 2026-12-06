@@ -305,6 +305,12 @@ fn declared(dims: &[Dim], t: &TensorType) -> Result<(), TypeError> {
                 || "2D group split needs inner axis > 0".into(),
             )?;
         }
+        Placement::Overlap { extra } => {
+            need(extra > 0, ErrorKind::Placement, || {
+                "overlap extra must exceed 0".into()
+            })?;
+            split_axis(dims, t, 0, 0, "overlap")?;
+        }
         _ => {}
     }
     Ok(())

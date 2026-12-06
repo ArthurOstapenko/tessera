@@ -721,6 +721,13 @@ impl<'a> Tree<'a> {
         self.shares[t.0 as usize]
     }
 
+    /// `(ranks, rank, count)` for an overlapping expert window.
+    pub fn overlap_info(&self, whole: usize, extra: u32) -> Option<(usize, usize, usize)> {
+        let rank = self.rank as usize;
+        let (_, count) = self.parts.overlap_part(whole, extra, rank)?;
+        Some((self.parts.ranks(), rank, count))
+    }
+
     /// Global `(first, whole)` along `t`'s last axis.
     pub fn row_share(&self, t: T) -> (usize, usize) {
         let node = self.node(t);

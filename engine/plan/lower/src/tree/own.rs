@@ -121,6 +121,24 @@ pub(crate) fn split_extents(
                 outer_axis: None,
             }))
         }
+        Placement::Overlap { extra } => {
+            let whole = extents[0].most();
+            let fixed = extents[0] == Extent::Fixed(whole);
+            let (first, count) = parts
+                .overlap_part(whole, extra, rank as usize)
+                .filter(|_| fixed)
+                .ok_or_else(|| bad(0))?;
+            extents[0] = Extent::Fixed(count);
+            let inner = extents[1..].iter().map(Extent::most).product();
+            Ok(Some(Share {
+                axis: 0,
+                first,
+                count,
+                whole,
+                inner,
+                outer_axis: None,
+            }))
+        }
         Placement::Group {
             axis,
             tp,

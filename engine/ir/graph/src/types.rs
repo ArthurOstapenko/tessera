@@ -111,6 +111,10 @@ pub enum Placement {
         #[serde(default, skip_serializing_if = "is_zero")]
         groups: u32,
     },
+    /// Overlapping contiguous windows along axis 0.
+    Overlap {
+        extra: u32,
+    },
 }
 
 impl Placement {

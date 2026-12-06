@@ -330,19 +330,25 @@ fn strip_all_reduce(mut g: Graph) -> Graph {
 #[test]
 fn r2_ergo_shards() {
     let base = ergo_moe_graph(R2Cfg::ergo());
-    let tp = strip_all_reduce(
-        shard_mode(&base, &Parts::even(4), &|_, _, _, _| true, MoeShard::Tp)
-            .unwrap()
-            .graph,
+    let part = |m| {
+        strip_all_reduce(
+            shard_mode(&base, &Parts::even(4), &|_, _, _, _| true, m)
+                .unwrap()
+                .graph,
+        )
+    };
+    let (tp, ep, epbal) = (
+        part(MoeShard::Tp),
+        part(MoeShard::Ep),
+        part(MoeShard::EpBal(24)),
     );
-    let ep = strip_all_reduce(
-        shard_mode(&base, &Parts::even(4), &|_, _, _, _| true, MoeShard::Ep)
-            .unwrap()
-            .graph,
-    );
-
     for (pname, plat) in [("gb10", gb10_plat()), ("sm120", sm120_plat())] {
-        for (sname, g, rank) in [("tp-r0", &tp, 0u32), ("ep-r0", &ep, 0), ("ep-r1", &ep, 1)] {
+        for (sname, g, rank) in [
+            ("tp-r0", &tp, 0u32),
+            ("ep-r0", &ep, 0),
+            ("ep-r1", &ep, 1),
+            ("epbal-r1", &epbal, 1),
+        ] {
             let f = "trellis_k2_mul1";
             let dev = r2_device(&plat, f, f, true, Compute::Bf16, 4, rank);
             for rows in [1u64, 4, 8, 9, 18, 36, 72] {
