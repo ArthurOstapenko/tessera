@@ -59,16 +59,8 @@ fn release_and_plain_moe() {
     let sh = sh.graph.wired(DType::F32);
     verify(&sh).unwrap();
     assert_eq!(sums(&sh), 7);
-    assert_eq!(
-        ups(&sh),
-        vec![
-            Placement::Split {
-                axis: 1,
-                groups: 128
-            };
-            3
-        ]
-    );
+    let split = |groups| Placement::Split { axis: 1, groups };
+    assert_eq!(ups(&sh), vec![split(128); 3]);
     let o6 = run_ranks(&sh, &ws, 0, &inp, 6).unwrap();
     let f6 = o6[0].floats().unwrap();
     assert!(f6.iter().zip(fr).all(|(a, b)| (a - b).abs() < 1e-4));
@@ -81,21 +73,25 @@ fn release_and_plain_moe() {
     let rel = shard_mode(&step, &p6, &pins.shares(&step), MoeShard::Ep).unwrap();
     let rel = rel.graph.wired(DType::Fp8);
     verify(&rel).unwrap();
-    let want = Placement::Split {
-        axis: 1,
-        groups: 112,
-    };
-    assert_eq!((sums(&rel), ups(&rel)), (278, vec![want; 92]));
+    assert_eq!((sums(&rel), ups(&rel)), (278, vec![split(112); 92]));
     let exp = Some(vec![576, 608, 608, 576, 608, 608]);
     assert_eq!(p6.split_counts(3584, 112), exp);
     own_rows(&trim(&rel, 0).unwrap()).unwrap();
-    let d6 = sm.pinned(pins).zoned(Cluster::mesh(6, ZoneKind::Gpu));
-    let d6 = d6.ranked((0..6).collect());
-    for rows in [1, 32] {
+    let d6 = sm
+        .pinned(pins)
+        .zoned(Cluster::mesh(6, ZoneKind::Gpu))
+        .ranked((0..6).collect());
+    for rows in [1, 8, 32] {
         let ds = [(Seqs, 1), (Rows, rows), (Context, 32)];
         // Ranks 0 and 5 cover both split widths.
         for r in [0, 5] {
-            lower(&rel, 0, &ds, &d6.clone().as_rank(r)).unwrap();
+            let p = lower(&rel, 0, &ds, &d6.clone().as_rank(r)).unwrap();
+            let n = |k| p.steps.iter().filter(|s| s.kernel.name() == k).count();
+            let got = (n("shared_situ_cuda_mxfp8"), n("shared_down_add_cuda_mxfp8"));
+            assert_eq!(
+                got,
+                (usize::from(rows <= 8) * 93, usize::from(rows == 1) * 92)
+            );
         }
     }
 }
