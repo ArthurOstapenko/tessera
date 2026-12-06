@@ -1,0 +1,260 @@
+//! Thin `Drafter` runtime glue for two-pass cached-KV beam expansion.
+
+use crate::speculate::{DraftOut, Drafter, VARY};
+use tessera_engine_hooks::gumbel::conf_lps;
+use tessera_engine_hooks::{Error, context_bucket};
+use tessera_graph::Role;
+use tessera_interp::Tensor;
+use tessera_kv::PageCopy;
+use tessera_lower::{Slot, Wants};
+use tessera_models::dflash_beam::{
+    BatchGeom, BeamFork, BeamTree, build_tree, cached_sizes, decode_draft, decode_forks,
+    encode_draft, encode_forks, pack_cached_inputs, plan_batch_pages, plan_pass2,
+};
+
+fn floats(r: &mut dyn tessera_run::Run, s: Slot) -> Result<Vec<f32>, Error> {
+    Ok(r.read(s)?
+        .floats()
+        .map_err(tessera_run::Error::from)?
+        .to_vec())
+}
+
+impl Drafter {
+    /// Whether two-pass cached-KV beam-tree drafting is active.
+    pub fn beam_enabled(&self) -> bool {
+        self.beam.enabled()
+    }
+
+    /// `(pass2_launches, batched_multi_fork_launches, chain_extensions)`.
+    pub fn beam_stats(&self) -> (u64, u64, u64) {
+        self.beam.stats()
+    }
+
+    pub(crate) fn beam_mode_tag(&self) -> [u8; 8] {
+        let cap = self.core.lanes.as_ref().map_or(0u8, |l| {
+            let ok = !l.shared() && !l.tiered() && l.pages() >= l.tier_limit();
+            if ok { l.page.min(255) as u8 } else { 0 }
+        });
+        self.beam.mode_tag(cap)
+    }
+
+    pub(crate) fn cached_wants(&self) -> Wants {
+        let g = &self.core.graph;
+        Wants::roles(
+            g,
+            1,
+            if self.has_conf {
+                &[Role::Tokens, Role::Taps]
+            } else {
+                &[Role::Tokens]
+            },
+        )
+    }
+
+    pub(crate) fn warm_cached(&mut self) -> Result<(), Error> {
+        if !self.beam_enabled() {
+            return Ok(());
+        }
+        let wants = self.cached_wants();
+        let max_p = self.beam.cfg.width.min(self.core.slots).max(1);
+        let ctx = context_bucket(self.block * 2, self.core.context);
+        for picks in 1..=max_p {
+            let s = cached_sizes(self.core.slots, ctx, picks);
+            let c = &mut self.core;
+            let (p, _) = c.plans.wanting(&c.graph, 1, wants, &s, &VARY, &c.device)?;
+            c.runner.replan(p)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn slot_in(
+        &self,
+        entry: usize,
+        wants: Wants,
+        outputs: &[Slot],
+        pick: impl Fn(usize, Role) -> bool,
+    ) -> Option<Slot> {
+        let outs = &self.core.graph.entries.get(entry)?.outputs;
+        let active = outs.iter().enumerate().filter(|&(i, _)| wants.has(i));
+        active
+            .zip(outputs)
+            .find(|((i, o), _)| pick(*i, o.role))
+            .map(|(_, &s)| s)
+    }
+
+    pub(crate) fn read_beam_top1(&mut self, outputs: &[Slot]) -> Result<Vec<(u32, f32)>, Error> {
+        let Some(out) = self.beam.out else {
+            return Ok(Vec::new());
+        };
+        let at = |idx| self.slot_in(0, self.last_wants, outputs, |i, _| i == idx);
+        let (Some(id_s), Some(val_s)) = (at(out.ids_out), at(out.vals_out)) else {
+            return Ok(Vec::new());
+        };
+        let (ids, vals) = (
+            self.core.runner.ids(id_s)?,
+            floats(&mut *self.core.runner, val_s)?,
+        );
+        Ok(out.parse_top1(&ids, &vals))
+    }
+
+    fn exec_batched(
+        &mut self,
+        base_slot: u32,
+        base_start: usize,
+        forks: &[BeamFork],
+    ) -> Result<Option<Vec<DraftOut>>, Error> {
+        let bp = self.core.lanes.as_ref().and_then(|l| {
+            let pool = (l.tier_limit(), l.page, l.shared() || l.tiered(), l.pages());
+            plan_batch_pages(
+                BatchGeom::from_pool((base_slot, self.core.slots, base_start, self.block), pool),
+                forks,
+            )
+        });
+        let (mut ok, page) = (bp.is_some(), self.core.lanes.as_ref().map_or(0, |l| l.page));
+        if let Some(bp) = &bp
+            && !bp.copies.is_empty()
+        {
+            let cs: Vec<_> = bp
+                .copies
+                .iter()
+                .map(|&(from, to, rows)| PageCopy { from, to, rows })
+                .collect();
+            ok = match self.core.runner.copy_kept_pages(page, &cs, None) {
+                Ok(v) => v,
+                Err(_) if self.comm.is_some() => false,
+                Err(e) => return Err(e.into()),
+            };
+        }
+        if let Some(c) = self.comm.as_mut() {
+            let vs = c
+                .exchange(&[u8::from(ok)])
+                .map_err(tessera_run::Error::from)?;
+            ok = vs.iter().all(|v| v == &[1]);
+        }
+        if !ok {
+            return Ok(None);
+        }
+        let bp = bp.expect("agreed");
+        let l = self.core.lanes.as_mut().expect("lanes");
+        bp.slot_pages.iter().for_each(|(s, ps)| l.set(*s, ps));
+        let slots: Vec<u32> = (0..forks.len() as u32).collect();
+        let res = self.exec_cached(&slots, base_start, forks);
+        let l = self.core.lanes.as_mut().expect("lanes");
+        bp.restore.iter().for_each(|(s, ps)| l.set(*s, ps));
+        res.map(Some)
+    }
+
+    fn exec_cached(
+        &mut self,
+        slots: &[u32],
+        base_start: usize,
+        forks: &[BeamFork],
+    ) -> Result<Vec<DraftOut>, Error> {
+        let dims = (
+            self.block,
+            self.mask_token,
+            self.core.slots,
+            self.core.context,
+        );
+        let inp = pack_cached_inputs(slots, base_start, forks, dims).ok_or(Error::RowPlace)?;
+        let (picks, total, wants, n) = (
+            forks.len(),
+            inp.toks.len(),
+            self.cached_wants(),
+            self.draft_k,
+        );
+        let ple = self.ple.fill(self.comm.as_mut(), &inp.toks, total)?;
+        let t = |v| Some(Tensor::u32(vec![total], v));
+        let (p, s) = (inp.pos, inp.slots);
+        let feeds = [
+            t(inp.toks),
+            t(p.clone()),
+            t(s.clone()),
+            t(p.clone()),
+            t(p),
+            t(s),
+            ple,
+        ];
+        let sizes = cached_sizes(dims.2, context_bucket(inp.max_end, dims.3), picks);
+        let nf = 6 + usize::from(feeds[6].is_some());
+        let out = self
+            .core
+            .exec_entry(1, &feeds[..nf], &[], &sizes, wants, true)?;
+        self.beam.note_launch(picks);
+        let role = |r| self.slot_in(1, wants, &out, |_, o| o == r);
+        let ids = self
+            .core
+            .runner
+            .ids(role(Role::Tokens).ok_or(Error::Rows)?)?;
+        let probs = role(Role::Taps)
+            .map(|s| floats(&mut *self.core.runner, s))
+            .transpose()?;
+        Ok((0..picks)
+            .map(|i| {
+                (
+                    ids[i * n..(i + 1) * n].to_vec(),
+                    conf_lps(probs.as_deref(), i, n),
+                )
+            })
+            .collect())
+    }
+
+    /// Runs Pass-2 cached-KV expansion and builds the causal `BeamTree`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn beam_expand(
+        &mut self,
+        slot: u32,
+        d_start: usize,
+        anchor: u32,
+        p1_ids: &[u32],
+        p1_lps: Option<&[f32]>,
+        p1_top1: &[(u32, f32)],
+        avail: usize,
+    ) -> Result<BeamTree, Error> {
+        let mut plan = plan_pass2(self.beam.cfg, p1_ids, p1_lps, p1_top1, self.draft_k, avail);
+        plan.forks
+            .retain(|f| d_start + f.pos_offset + self.block <= self.core.context);
+        if self.beam_enabled()
+            && let Some(c) = self.comm.as_mut()
+        {
+            let msg = if c.rank() == 0 {
+                encode_forks(&plan.forks)
+            } else {
+                Vec::new()
+            };
+            let vs = c.exchange(&msg).map_err(tessera_run::Error::from)?;
+            plan.forks = decode_forks(&vs[0]).ok_or(Error::Rows)?;
+        }
+        if plan.forks.is_empty() || !self.beam_enabled() {
+            return Ok(build_tree(anchor, p1_ids, p1_lps, &plan, &[], avail));
+        }
+        let p2_out = match self.exec_batched(slot, d_start, &plan.forks)? {
+            Some(out) => out,
+            None => {
+                let mut out = Vec::with_capacity(plan.forks.len());
+                for f in &plan.forks {
+                    out.push(
+                        self.exec_cached(&[slot], d_start, std::slice::from_ref(f))?
+                            .pop()
+                            .expect("one"),
+                    );
+                }
+                out
+            }
+        };
+        let mut tree = build_tree(anchor, p1_ids, p1_lps, &plan, &p2_out, avail);
+        if let Some(c) = self.comm.as_mut() {
+            let msg = if c.rank() == 0 {
+                encode_draft(&tree.best_linear, tree.best_lps.as_deref())
+            } else {
+                Vec::new()
+            };
+            let vs = c.exchange(&msg).map_err(tessera_run::Error::from)?;
+            (tree.best_linear, tree.best_lps) = decode_draft(&vs[0]).ok_or(Error::Rows)?;
+        }
+        if tree.best_linear.len() > self.draft_k {
+            self.beam.note_chain();
+        }
+        Ok(tree)
+    }
+}

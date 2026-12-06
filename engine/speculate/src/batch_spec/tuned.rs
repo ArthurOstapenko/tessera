@@ -6,6 +6,10 @@ use super::{BatchCore, BatchMtp, DEFAULT_SLICES, RoundHost};
 use crate::suffix::SuffixCfg;
 use tessera_engine_comm::{Reader, Writer};
 use tessera_engine_hooks::spec_len::LoadDepth;
+use tessera_models::dflash_beam::{
+    DEFAULT_CHAIN_CONF as BEAM_CHAIN_CONF, DEFAULT_FORK_GAP as BEAM_FORK_GAP,
+    DEFAULT_PASSES as BEAM_PASSES, DEFAULT_WIDTH as BEAM_WIDTH,
+};
 use tessera_models::dflash_ttt::DEFAULT_EVERY as TTT_EVERY;
 
 // Admit headroom, solo mode, then rounds between MTP depth probes.
@@ -21,6 +25,10 @@ tessera_registry::knob_table! {
     gumbel_coupled = 0, knob 0..=1;
     ttt_lr = 0, knob 0..=10_000;
     ttt_every = TTT_EVERY, knob 1..=256;
+    beam_passes = BEAM_PASSES, knob 1..=2;
+    beam_width = BEAM_WIDTH, knob 1..=4;
+    beam_chain_conf = BEAM_CHAIN_CONF, knob 0..=100;
+    beam_fork_gap = BEAM_FORK_GAP, knob 0..=1000;
 }
 
 /// Reads `kernel:name` from the recipe of the target.

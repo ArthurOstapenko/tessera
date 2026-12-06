@@ -18,18 +18,20 @@ use tessera_interp::Tensor;
 use tessera_lower::{Device, Slot};
 use tessera_run::{Error as RunError, Run};
 
-/// Verifies all TP ranks agree on PLE and TTT modes.
+/// Verifies TP ranks agree on PLE, TTT, and beam modes.
 pub(crate) fn agree_ple_mode(
     comm: Option<&mut Box<dyn Transport>>,
     has_ple: bool,
     ttt_tag: [u8; 8],
+    beam_tag: [u8; 8],
 ) -> Result<(), Error> {
     let Some(comm) = comm else {
         return Ok(());
     };
-    let mut mine = [0u8; 9];
+    let mut mine = [0u8; 17];
     mine[0] = u8::from(has_ple);
-    mine[1..].copy_from_slice(&ttt_tag);
+    mine[1..9].copy_from_slice(&ttt_tag);
+    mine[9..17].copy_from_slice(&beam_tag);
     let votes = comm.exchange(&mine).map_err(RunError::from)?;
     votes
         .iter()
@@ -310,10 +312,7 @@ impl DFlashCtx {
         gkey: Option<GumbelKey>,
     ) -> Result<Option<Vec<u32>>, Error> {
         let [block, tap_w, max_ctx, d_ctx, drop] = self.dims;
-        let (d_start, w) = (
-            start - drop,
-            dr.draft_wants_for(gkey.is_some(), gkey.is_none()),
-        );
+        let (d_start, w) = (start - drop, dr.draft_wants_beam(gkey.is_none()));
         let fits = start + block <= max_ctx && d_start + block <= d_ctx;
         if rem == 0 {
             if d_start > st.taps.ctx_pos() && fits {
@@ -326,8 +325,12 @@ impl DFlashCtx {
             self.last_anchor.set(None);
             return Ok(None);
         }
-        let avail = dr
-            .draft_k()
+        let max_k = if gkey.is_none() {
+            dr.max_draft_k(false).min(st.spec.max_k())
+        } else {
+            dr.draft_k()
+        };
+        let avail = max_k
             .min(rem.saturating_sub(1))
             .min(max_ctx.saturating_sub(start + 1));
         let ready = st.prepare_draft(dr.runner_mut(), t.runner(), tap_w, fits, rem, avail)?;
@@ -339,10 +342,15 @@ impl DFlashCtx {
         }
         let t0 = Instant::now();
         let (out, flushed) = Self::flush_once(t, dr, st, tap_w, (anchor, d_start), w)?;
-        let (drafts, lp) = dr
+        let (mut drafts, mut lp) = dr
             .read_draft_coupled(&out, &[gkey])?
             .pop()
             .expect("one draft");
+        if dr.beam_enabled() && gkey.is_none() {
+            let top1 = dr.read_beam_top1(&out)?;
+            let tree = dr.beam_expand(0, d_start, anchor, &drafts, lp.as_deref(), &top1, avail)?;
+            (drafts, lp) = (tree.best_linear, tree.best_lps);
+        }
         if flushed <= block {
             self.timing
                 .observe_draft(&mut st.spec, t0.elapsed().as_secs_f64() * 1e3);
@@ -381,7 +389,8 @@ impl DFlashCtx {
             vl,
         )?;
         let next = start + commit;
-        let avail = dr.draft_k().min(max_ctx.saturating_sub(next + 1));
+        let max_k = dr.max_draft_k(false).min(st.spec.max_k());
+        let avail = max_k.min(max_ctx.saturating_sub(next + 1));
         let fits = next + block <= max_ctx && next.saturating_sub(drop) + block <= d_ctx;
         st.advance(
             t,
@@ -399,6 +408,59 @@ impl DFlashCtx {
         dr.note_stage(st.taps.take_stats());
         Ok(())
     }
+}
+
+pub(crate) fn pack_tap_jobs(
+    jobs: &[crate::speculate::TapJob<'_>],
+    filled: usize,
+    tap_width: usize,
+) -> Result<(Option<Tensor>, Vec<D2dCopy>), Error> {
+    let (mut host, mut d2d, mut dst_row) = (Vec::new(), Vec::new(), 0usize);
+    let is_dev = matches!(jobs[0].taps, tessera_engine_hooks::TapsIn::Device { .. });
+    if !is_dev {
+        host.reserve(filled * tap_width);
+    }
+    for (idx, job) in jobs.iter().enumerate() {
+        let n_new = job.start - job.ctx_pos;
+        match job.taps {
+            tessera_engine_hooks::TapsIn::Host(h) if !is_dev && h.len() == n_new * tap_width => {
+                host.extend_from_slice(h);
+            }
+            tessera_engine_hooks::TapsIn::Device { addr, rows, stride }
+                if is_dev && rows == n_new =>
+            {
+                let last = idx + 1 == jobs.len();
+                let mut add = |src, dst, r, pad| {
+                    d2d.push(D2dCopy {
+                        input: 4,
+                        src,
+                        dst_row: dst,
+                        rows: r,
+                        pad_to: pad,
+                        width: tap_width,
+                    });
+                };
+                if stride > tap_width {
+                    for r in 0..rows {
+                        let pad = if last && r + 1 == rows { filled } else { 0 };
+                        add(addr + (r * stride * 4) as u64, dst_row + r, 1, pad);
+                    }
+                } else {
+                    add(addr, dst_row, rows, if last { filled } else { 0 });
+                }
+            }
+            _ => return Err(Error::Rows),
+        }
+        dst_row += n_new;
+    }
+    if is_dev {
+        return Ok((None, d2d));
+    }
+    let last = host[host.len() - tap_width..].to_vec();
+    for _ in dst_row..filled {
+        host.extend_from_slice(&last);
+    }
+    Ok((Some(Tensor::f32(vec![filled, tap_width], host)), d2d))
 }
 
 pub(crate) fn drop_all_stages(dr: &mut Drafter) {
@@ -463,11 +525,7 @@ pub(crate) fn ttt_note_launch(
         .first()
         .and_then(|e| e.outputs.iter().position(|o| o.role == Role::Logits))
         .is_some_and(|i| wants.has(i));
-    if ttt
-        .wants_bits()
-        .is_some_and(|b| wants == tessera_lower::Wants(b))
-        || (ttt.active() && has_logits)
-    {
+    if ttt.wants_bits().is_some_and(|b| (wants.0 & b) == b) || (ttt.active() && has_logits) {
         ttt.record_jobs(jobs.iter().copied());
     } else {
         ttt.clear_cached(jobs.iter().map(|&(s, _)| s));

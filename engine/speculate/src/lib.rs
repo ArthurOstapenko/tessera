@@ -2,6 +2,7 @@
 
 mod batch_dual;
 mod batch_spec;
+mod beam;
 mod dfly_draft;
 mod dual;
 mod mtp_draft;

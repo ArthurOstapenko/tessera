@@ -1,5 +1,6 @@
 //! Runs JSON speculative decoding cases against the target's greedy answers.
 
+mod beam;
 mod build;
 mod case;
 pub mod d2d;
@@ -8,13 +9,16 @@ mod drive;
 mod gumbel;
 mod helpers;
 pub mod sampling;
+mod spec_len;
 mod ttt;
 
+pub use beam::run_beam_checks;
 pub use gumbel::{open_dflash, open_tp_pair, run_gumbel_checks};
 pub use helpers::{
     check_sharded_head, dim_max, greedy_answers, open_drafter, open_mtp, open_tp_dflash,
     open_tp_dual, open_tp_mtp, plan_gathers,
 };
+pub use spec_len::run_spec_len_checks;
 pub use ttt::run_ttt_checks;
 
 use build::{Built, build, open_drafters, open_ranked, open_target};

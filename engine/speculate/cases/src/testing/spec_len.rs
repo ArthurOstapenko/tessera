@@ -1,16 +1,21 @@
 //! Tests for deterministic SpecLen and dual-drafter decoding.
 
-mod common;
-
-use common::{
-    collect_ids, gen_ids, host_settings, open_drafter, open_mtp, open_target, req, target_spec,
+use crate::testing::{open_drafter, open_mtp, target_spec};
+use tessera_engine::qwen4_exp;
+use tessera_engine::testing::{
+    collect_ids, gen_ids, host_settings, open_target, ple_table, req, row, step_feeds,
 };
-use tessera_engine::{Event, Reason};
+use tessera_engine::{Event, PleStore, Reason, Request, Sampling};
 use tessera_graph::Graph;
+use tessera_interp::{Store, run_kept};
+use tessera_models::decoder::{Config as DecConfig, stepper as dec_stepper};
 use tessera_models::dflash;
+use tessera_models::shared::Swiglu;
 use tessera_models::{mla, mtp};
-use tessera_speculate::{BatchMtp, CostModel, DualSelector, SpecLen};
+use tessera_run_device::testing::runs;
+use tessera_speculate::{BatchDFlash, BatchMtp, CostModel, DualSelector, SpecLen};
 use tessera_testkit::{Noise, weights};
+use tessera_trace::Norm;
 
 fn toy_dual_graphs(seqs: u64, ctx: u64) -> (Graph, Graph, Graph) {
     let mut t_cfg = mla::Config::deepseek_small();
@@ -43,7 +48,15 @@ fn dual_sel() -> DualSelector {
     .with_probe(2)
 }
 
-#[test]
+/// Runs SpecLen policy and dual-drafter streaming checks.
+pub fn run_spec_len_checks() {
+    spec_len_policy();
+    dual_selector_switching();
+    batch_dual_prefill();
+    stateful_batch_sampled();
+    tapped_step_matches();
+}
+
 fn spec_len_policy() {
     assert_eq!(SpecLen::bucket(f32::NAN), 0);
     assert_eq!(SpecLen::bucket(f32::NEG_INFINITY), 0);
@@ -87,7 +100,6 @@ fn spec_len_policy() {
     assert!(metal.choose(Some(&[-0.01f32; 5]), 5, 5) >= 3);
 }
 
-#[test]
 fn dual_selector_switching() {
     let d = SpecLen::adaptive(7, CostModel::dual_dflash());
     let m = SpecLen::adaptive(3, CostModel::dual_mtp()).with_mtp_seeds();
@@ -132,8 +144,7 @@ fn assert_done_len(rx: std::sync::mpsc::Receiver<Event>, want: &[u32]) {
     assert_eq!(evs.last(), Some(&Event::Done(Reason::Length)));
 }
 
-#[test]
-fn batch_dual_streams_prefill() {
+fn batch_dual_prefill() {
     let settings = host_settings();
     let (t_graph, d_graph, m_graph) = toy_dual_graphs(2, 32);
     let t_w = weights(&t_graph, &mut Noise(67));
@@ -170,4 +181,96 @@ fn batch_dual_streams_prefill() {
     let rx2 = submit_req(&mut batch, prompt, 4);
     while batch.step().unwrap() {}
     assert_done_len(rx2, &want);
+}
+
+fn stateful_batch_sampled() {
+    let mut c = qwen4_exp::Config::tiny();
+    (c.stack.max_seqs, c.stack.max_context) = (4, 32);
+    let spec = target_spec(c.stack.vocab, c.stack.hidden, c.stack.layers, c.tied);
+    let d_cfg = dflash::Config::toy(&spec, 4, 0, 4, 32);
+    c.stack.taps = d_cfg.tap_layers();
+    let (g, d_graph, ple) = (
+        qwen4_exp::stepper::<qwen4_exp::Moe>(&c),
+        dflash::stepper::<()>(&d_cfg),
+        ple_table().1,
+    );
+    let (tw, dw) = (
+        weights(&g, &mut Noise(13)),
+        weights(&d_graph, &mut Noise(29)),
+    );
+    let prompts: &[(&[u32], usize)] = &[(&[1, 3, 5, 2], 7), (&[4, 2, 6, 1, 7], 9), (&[7, 5, 3], 6)];
+    let sampled = Sampling {
+        temperature: 0.7,
+        top_k: 4,
+        seed: Some(19),
+        ..Default::default()
+    };
+    for settings in runs() {
+        let run_sampled = || {
+            let mut te = open_target(&g, &tw, 32, &settings);
+            te.set_ple(PleStore::open(ple.clone()).unwrap());
+            let mut dr = open_drafter(&d_graph, &dw, 32, 4, 0, &settings);
+            let mut batch = BatchDFlash::new(&mut te, &mut dr).unwrap();
+            let mut rxs = Vec::new();
+            for &(p, max) in prompts {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let r = Request {
+                    sampling: sampled,
+                    ..req(p, max)
+                };
+                batch.submit(r, Box::new(move |ev| tx.send(ev).is_ok()));
+                rxs.push(rx);
+            }
+            while batch.step().unwrap() {}
+            rxs.into_iter()
+                .map(|r| collect_ids(&r.try_iter().collect::<Vec<_>>()))
+                .collect::<Vec<_>>()
+        };
+        let a = run_sampled();
+        assert_eq!(a, run_sampled());
+        assert!(a.iter().zip(prompts).all(|(g, &(_, m))| g.len() == m));
+    }
+}
+
+fn tapped_step_matches() {
+    let mut dec_cfg = DecConfig::toy(1, 16);
+    dec_cfg.stack.taps = vec![1, 2];
+    let mut mla_cfg = mla::Config::deepseek_small();
+    mla_cfg.stack.vocab = 600;
+    mla_cfg.stack.max_seqs = 1;
+    mla_cfg.stack.max_context = 16;
+    mla_cfg.stack.taps = vec![1, 2];
+    let graphs = [
+        dec_stepper::<Norm, Swiglu>(&dec_cfg),
+        mla::stepper::<mla::Moe>(&mla_cfg),
+    ];
+    let launches = [
+        vec![row(0, 3, 0), row(0, 9, 1), row(0, 4, 2)],
+        vec![row(0, 7, 3), row(0, 2, 4)],
+        // Overwrites position 4 to verify KV rewind.
+        vec![row(0, 5, 4), row(0, 1, 5)],
+    ];
+    for settings in runs() {
+        for g in &graphs {
+            let w = weights(g, &mut Noise(7));
+            let mut engine = open_target(g, &w, 16, &settings);
+            let mut store = Store::default();
+            for rows in &launches {
+                let want = run_kept(g, &w, &mut store, 0, &step_feeds(rows)).unwrap();
+                let want_ids: Vec<u32> = want[0]
+                    .indices()
+                    .unwrap()
+                    .iter()
+                    .map(|&i| i as u32)
+                    .collect();
+                let want_taps = want[2].floats().unwrap();
+                let (got_ids, got_taps) = engine.step_taps(rows).unwrap();
+                assert_eq!(got_ids, want_ids);
+                assert_eq!(got_taps.len(), want_taps.len());
+                for (a, b) in got_taps.iter().zip(want_taps) {
+                    assert!((a - b).abs() < 1e-3 * b.abs().max(1.0), "{a} vs {b}");
+                }
+            }
+        }
+    }
 }

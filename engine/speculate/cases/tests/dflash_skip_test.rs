@@ -207,3 +207,13 @@ fn dflash_adaptive_no_drift() {
 fn sampling_think_phase() {
     tessera_speculate_cases::testing::sampling::run_sampling_checks();
 }
+
+#[test]
+fn dflash_beam_tree() {
+    tessera_speculate_cases::testing::run_beam_checks();
+}
+
+#[test]
+fn spec_len_dual() {
+    tessera_speculate_cases::testing::run_spec_len_checks();
+}

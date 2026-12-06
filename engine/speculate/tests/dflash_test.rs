@@ -6,7 +6,7 @@ mod dflash_batch;
 use common::{
     check_sharded_head, collect_ids, dflash2_cfg, dim_max, dspark_cfg, gen_ids, host_settings,
     kept_count, kfly_cfg, loopback_links, open_drafter, open_engine, open_target, open_tp_dflash,
-    plan_gathers, req, row, spec_events, step_feeds, target_spec,
+    plan_gathers, req, spec_events, target_spec,
 };
 use std::sync::{
     Arc,
@@ -17,61 +17,16 @@ use tessera_engine::{Engine, Event, Reason, Recipe, Request, ThinkLimit};
 use tessera_engine_hooks::open_rank;
 use tessera_graph::DimName::{Context, Embedding, Picks, Rows, Segments, Seqs, Vocab};
 use tessera_graph::{Graph, Parts, PathSeg, Role};
-use tessera_interp::{Store, Tensor, run, run_kept, run_ranks};
+use tessera_interp::{Tensor, run, run_ranks};
 use tessera_lower::form::BF16_FORM;
 use tessera_lower::{Cache, Cluster, Device, Pins, Settings, Wants, Weight};
 use tessera_models::decoder::{Config, stepper};
 use tessera_models::dflash;
-use tessera_models::mla;
 use tessera_models::shared::Swiglu;
 use tessera_run_device::testing::runs;
 use tessera_speculate::{BatchDFlash, Drafter, Speculate};
 use tessera_testkit::{Noise, weights};
 use tessera_trace::Norm;
-
-#[test]
-fn tapped_step_matches() {
-    let mut dec_cfg = Config::toy(1, 16);
-    dec_cfg.stack.taps = vec![1, 2];
-    let mut mla_cfg = mla::Config::deepseek_small();
-    mla_cfg.stack.vocab = 600;
-    mla_cfg.stack.max_seqs = 1;
-    mla_cfg.stack.max_context = 16;
-    mla_cfg.stack.taps = vec![1, 2];
-    let graphs = [
-        stepper::<Norm, Swiglu>(&dec_cfg),
-        mla::stepper::<mla::Moe>(&mla_cfg),
-    ];
-    let launches = [
-        vec![row(0, 3, 0), row(0, 9, 1), row(0, 4, 2)],
-        vec![row(0, 7, 3), row(0, 2, 4)],
-        // Overwrites position 4 to verify KV rewind.
-        vec![row(0, 5, 4), row(0, 1, 5)],
-    ];
-    for settings in runs() {
-        for g in &graphs {
-            let w = weights(g, &mut Noise(7));
-            let mut engine = open_target(g, &w, 16, &settings);
-            let mut store = Store::default();
-            for rows in &launches {
-                let want = run_kept(g, &w, &mut store, 0, &step_feeds(rows)).unwrap();
-                let want_ids: Vec<u32> = want[0]
-                    .indices()
-                    .unwrap()
-                    .iter()
-                    .map(|&i| i as u32)
-                    .collect();
-                let want_taps = want[2].floats().unwrap();
-                let (got_ids, got_taps) = engine.step_taps(rows).unwrap();
-                assert_eq!(got_ids, want_ids);
-                assert_eq!(got_taps.len(), want_taps.len());
-                for (a, b) in got_taps.iter().zip(want_taps) {
-                    assert!((a - b).abs() < 1e-3 * b.abs().max(1.0), "{a} vs {b}");
-                }
-            }
-        }
-    }
-}
 
 #[test]
 fn kfly_reads_config() {

@@ -523,10 +523,10 @@ fn serve_batch(
 
 /// Enables adaptive levels, confidence priors, and zero-draft fallback.
 pub(super) fn fine_conf(sl: SpecLen) -> SpecLen {
-    if !sl.is_adaptive() {
-        return sl;
+    match sl.is_adaptive() {
+        true => sl.with_fine_levels().with_conf_prior().with_allow_zero(),
+        false => sl,
     }
-    sl.with_fine_levels().with_conf_prior().with_allow_zero()
 }
 
 /// Resolves `--draft`, mapping `"auto"` to the model directory.
@@ -556,7 +556,8 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
                 .map_err(|e| e.to_string())
         })?;
         let d = open_drafter(o, draft_links, &pair, &settings)?;
-        (d, pair.target, pair.block, pair.draft_k)
+        let max_k = d.max_draft_k(o.slots > 1);
+        (d, pair.target, pair.block, max_k)
     };
     tessera_engine::trim_heap();
     let v = o.slots * (load.count("--spec-len", draft_k).min(draft_k) + 1);
@@ -576,10 +577,8 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     warm_drafter(o, &engine, &mut drafter)?;
     let (batched, s) = (o.slots > 1, &settings);
     let served = serving(load, b.mode, &mut engine, (target, &recipe), s, batched)?;
-    let explicit = load.given("--spec-len").is_some();
-    let auto =
-        auto_sparse_adaptive(explicit, engine.moe_shape()) || (!explicit && drafter.has_conf());
-    let cost = CostModel::dual_dflash();
+    let (exp, cost) = (load.given("--spec-len").is_some(), CostModel::dual_dflash());
+    let auto = auto_sparse_adaptive(exp, engine.moe_shape()) || (!exp && drafter.has_conf());
     let sl = fine_conf(spec_len(load, draft_k, cost, false, auto));
     if batched {
         return serve_batch(load, &mut engine, &mut drafter, served, sl, kv_on);

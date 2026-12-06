@@ -155,7 +155,11 @@ fn shard_topk_from(out: &mut Graph, parts: &Parts, shares: &Shares, start: usize
             continue;
         }
         let cands_id = NodeId(i as u32);
-        if out.regions.iter().any(|r| r.end > cands_id) {
+        if out
+            .regions
+            .iter()
+            .any(|r| r.start <= cands_id && r.end > cands_id)
+        {
             continue;
         }
         let val = |d: &DimExpr| d.value(&out.dims, &|_| None);
@@ -387,12 +391,13 @@ fn split_shortlist_markov(tried: &mut Graph, w2_gathers: &[NodeId]) -> bool {
             from_gather[i] = true;
         }
     }
-    let logits_out = tried
+    let logits_outs: Vec<NodeId> = tried
         .entries
         .iter()
         .flat_map(|e| &e.outputs)
-        .find(|o| o.role == tessera_graph::Role::Logits)
-        .map(|o| o.node);
+        .filter(|o| o.role == tessera_graph::Role::Logits)
+        .map(|o| o.node)
+        .collect();
     let mut actions: Vec<(NodeId, u8)> = Vec::new();
     for &g in w2_gathers {
         actions.push((g, 0));
@@ -401,12 +406,12 @@ fn split_shortlist_markov(tried: &mut Graph, w2_gathers: &[NodeId]) -> bool {
         if let Op::Select(Select::TopK { .. }) = n.op
             && let Some(&src) = n.args.first()
             && !from_gather[src.0 as usize]
-            && Some(src) != logits_out
+            && !logits_outs.contains(&src)
         {
             actions.push((src, 1));
         }
     }
-    if let Some(lo) = logits_out {
+    for lo in logits_outs {
         actions.push((lo, 2));
     }
     if actions.len() <= w2_gathers.len() {
@@ -555,10 +560,24 @@ pub fn shard(g: &Graph, parts: &Parts, shares: &Shares) -> Result<Sharded, Verif
                             .any(|a| out.node(*a).op == Op::Weight(w))
                     })
                     .collect();
+                let (mut other_mm, mut other_rest) = (Vec::new(), Vec::new());
+                for &k in &others {
+                    let n = out.node(k);
+                    if role == "head"
+                        && n.op == Op::Matmul
+                        && n.args
+                            .get(1)
+                            .is_some_and(|a| out.node(*a).op == Op::Weight(w))
+                    {
+                        other_mm.push(k);
+                    } else {
+                        other_rest.push(k);
+                    }
+                }
                 // Gathered head rows give partial row scores.
                 let sums = match role {
-                    "head" => row_scores(out, &others),
-                    _ => others.is_empty().then(Vec::new),
+                    "head" => row_scores(out, &other_rest),
+                    _ => other_rest.is_empty().then(Vec::new),
                 };
                 let Some(sums) = sums else {
                     continue;
@@ -567,27 +586,44 @@ pub fn shard(g: &Graph, parts: &Parts, shares: &Shares) -> Result<Sharded, Verif
                     if !split_weight(&mut tried, w_node, 0) {
                         continue;
                     }
-                    for &at in sums.iter().rev() {
-                        insert_stage(&mut tried, at, Stage::AllReduce);
+                    let mut mms = vec![id];
+                    mms.extend(other_mm);
+                    mms.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+                    let mut all_ops: Vec<(NodeId, bool)> = sums
+                        .into_iter()
+                        .map(|s| (s, true))
+                        .chain(mms.into_iter().map(|m| (m, false)))
+                        .collect();
+                    all_ops.sort_unstable_by_key(|&(a, _)| std::cmp::Reverse(a.0));
+                    for (at, is_sum) in all_ops {
+                        if is_sum {
+                            insert_stage(&mut tried, at, Stage::AllReduce);
+                        } else {
+                            let target = if rotated {
+                                rotated_out(&mut tried, at)
+                            } else {
+                                at
+                            };
+                            insert_stage(&mut tried, target, Stage::AllGather);
+                        }
                     }
-                    let at = if rotated {
-                        rotated_out(&mut tried, id)
-                    } else {
-                        id
-                    };
-                    insert_stage(&mut tried, at, Stage::AllGather);
                 } else if role == "head" && !rotated && split_markov_head(&mut tried, w_node) {
                     // Markov steps gather vocab logits before each top-k.
                 } else {
                     if !split_weight(&mut tried, w_node, 0) {
                         continue;
                     }
-                    let at = if rotated {
-                        rotated_out(&mut tried, id)
-                    } else {
-                        id
-                    };
-                    insert_stage(&mut tried, at, Stage::AllGather);
+                    let mut mms = vec![id];
+                    mms.extend(other_mm);
+                    mms.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+                    for m in mms {
+                        let at = if rotated {
+                            rotated_out(&mut tried, m)
+                        } else {
+                            m
+                        };
+                        insert_stage(&mut tried, at, Stage::AllGather);
+                    }
                 }
             }
             "o" | "down" => {

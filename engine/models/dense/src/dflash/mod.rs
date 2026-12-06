@@ -110,54 +110,69 @@ struct Ports {
     block_pos: Tensor,
     block_slots: Tensor,
     attend_pos: Tensor,
-    ctx_taps: Tensor,
+    ctx_taps: Option<Tensor>,
     kv_pos: Tensor,
     kv_slots: Tensor,
     ple: Option<Tensor>,
 }
 
-fn entry_ports(m: &Model, block: u64, host_embed: bool) -> Ports {
+fn entry_ports(m: &Model, block: u64, host_embed: bool, with_ctx: bool) -> Ports {
     let blk: DimExpr = Picks * block;
-    let kv: DimExpr = Rows + Picks * block;
+    let kv: DimExpr = if with_ctx {
+        Rows + Picks * block
+    } else {
+        blk.clone()
+    };
     let mut ports = vec![
         port(Role::Tokens, vec![blk.clone()], DType::U32),
         port(Role::Positions, vec![blk.clone()], DType::U32),
         port(Role::Slots, vec![blk.clone()], DType::U32),
         port(Role::Positions, vec![blk.clone()], DType::U32),
-        port(Role::Taps, vec![Rows.into(), Embedding.into()], DType::F32),
-        port(Role::Positions, vec![kv.clone()], DType::U32),
-        port(Role::Slots, vec![kv], DType::U32),
     ];
+    if with_ctx {
+        ports.push(port(
+            Role::Taps,
+            vec![Rows.into(), Embedding.into()],
+            DType::F32,
+        ));
+    }
+    ports.push(port(Role::Positions, vec![kv.clone()], DType::U32));
+    ports.push(port(Role::Slots, vec![kv], DType::U32));
     if host_embed {
         ports.push(port(Role::Ple, vec![blk, Hidden.into()], DType::F32));
     }
     let mut ins = m.entry_many(EntryKind::Step, &ports).into_iter();
     let mut next = || ins.next().unwrap();
+    let (block_tokens, block_pos, block_slots, attend_pos) = (next(), next(), next(), next());
+    let ctx_taps = with_ctx.then(&mut next);
+    let (kv_pos, kv_slots) = (next(), next());
     Ports {
-        block_tokens: next(),
-        block_pos: next(),
-        block_slots: next(),
-        attend_pos: next(),
-        ctx_taps: next(),
-        kv_pos: next(),
-        kv_slots: next(),
+        block_tokens,
+        block_pos,
+        block_slots,
+        attend_pos,
+        ctx_taps,
+        kv_pos,
+        kv_slots,
         ple: ins.next(),
     }
 }
 
-/// Non-causal block attention over cached context and noise KV.
+/// Block attention over cached context and noise KV.
 fn attention<N: HeadNorm, D: Dense>(
     m: &Model,
     c: &Config,
     l: &Layer<N, Swiglu<D>, D>,
-    ctx: &Tensor,
+    ctx: Option<&Tensor>,
     h: &Tensor,
     p: &Ports,
     [keys, values]: &Cache,
 ) -> Tensor {
     let blk: DimExpr = Picks * c.block_size;
-    let kv_rows: DimExpr = Rows + Picks * c.block_size;
-    let kv_in = join_rows(ctx, h);
+    let (kv_rows, kv_in, k_rope_pos) = match ctx {
+        Some(ctx) => (Rows + Picks * c.block_size, join_rows(ctx, h), &p.kv_pos),
+        None => (blk.clone(), h.clone(), &p.block_pos),
+    };
     let q =
         l.q.apply(h)
             .reshape(vec![blk.clone(), Heads.into(), HeadDim.into()]);
@@ -171,7 +186,7 @@ fn attention<N: HeadNorm, D: Dense>(
     let k = l
         .k_norm
         .apply(k, c.eps)
-        .rope(&p.kv_pos, c.rope_theta, Pairs::Halves);
+        .rope(k_rope_pos, c.rope_theta, Pairs::Halves);
     let v =
         l.v.apply(&kv_in)
             .reshape(vec![kv_rows, KvHeads.into(), HeadDim.into()]);
@@ -706,115 +721,124 @@ fn stepper_with<N: HeadNorm, F: Dense, D: Dense>(c: &Config, host_embed: bool) -
     let kfly_ad = c
         .kfly_tap_ffn
         .map(|_| KflyTapAdapter::declare(&m, c.target_layers.len()));
-    let p = entry_ports(&m, c.block_size, host_embed);
+    let p0 = entry_ports(&m, c.block_size, host_embed, true);
     let ty = TensorType::new([Seqs, Context, KvHeads, HeadDim], DType::F32);
     let kept: Vec<Cache> = layers
         .iter()
         .map(|_| [m.kept(ty.clone()), m.kept(ty.clone())])
         .collect();
+    let run_pass = |p: &Ports, ctx: Option<&Tensor>| -> Graph {
+        let mut x = match &p.ple {
+            Some(ple) => ple.clone(),
+            None => m.embed(&p.block_tokens, embed.as_ref().expect("embed")),
+        };
+        if let Some(en) = &embed_norm {
+            x = x.rms_norm(en, c.eps);
+        }
+        let mut stash: Option<(Tensor, Tensor, Tensor)> = None;
+        for (i, l) in layers.iter().enumerate() {
+            let [raw] = m.composite(Composite::Layer, || {
+                let h = x.rms_norm(&l.ln1, c.eps);
+                let attn = match (c.conv, &convs) {
+                    (Some(cv), Some(cs)) => {
+                        let (hc, k_attn) = cs[i][0].prepare(&h, c.block_size, c.stack.hidden, cv);
+                        let [a] = m.composite(Composite::Attention, || {
+                            [attention(&m, c, l, ctx, &hc, p, &kept[i])]
+                        });
+                        cs[i][0].finish(&a, &k_attn, c.block_size, c.stack.hidden, cv)
+                    }
+                    _ => m.composite(Composite::Attention, || {
+                        [attention(&m, c, l, ctx, &h, p, &kept[i])]
+                    })[0]
+                        .clone(),
+                };
+                let x = x.add(&attn);
+                let h = x.rms_norm(&l.ln2, c.eps);
+                let mlp = match (c.conv, &convs) {
+                    (Some(cv), Some(cs)) => {
+                        let (hc, k_mlp) = cs[i][1].prepare(&h, c.block_size, c.stack.hidden, cv);
+                        let [y] = m.composite(Swiglu::<D>::KIND, || [l.mlp.apply(&m, &hc)]);
+                        cs[i][1].finish(&y, &k_mlp, c.block_size, c.stack.hidden, cv)
+                    }
+                    _ => m.composite(Swiglu::<D>::KIND, || [l.mlp.apply(&m, &h)])[0].clone(),
+                };
+                [x.add(&mlp)]
+            });
+            if let (Some(b_cfg), Some(b)) = (c.bridge, &bridge) {
+                let (out, rms, q) = b.apply(i, &raw, &p.block_tokens, c, b_cfg);
+                x = out;
+                stash = Some((raw, rms, q));
+            } else {
+                x = raw;
+            }
+        }
+        let h = x.rms_norm(&norm, c.eps);
+        let n = c.draft_len();
+        let draft = if c.sample_from_anchor {
+            h
+        } else {
+            h.reshape(vec![Picks.into(), c.block_size.into(), Hidden.into()])
+                .slice(1, 1u64, n)
+                .reshape(vec![Picks * n, Hidden.into()])
+        };
+        let logits = match (c.tiered_head, &tiered) {
+            (Some(th_cfg), Some(th)) => th.apply(&draft, th_cfg),
+            _ => draft.unembed(head.as_ref().or(embed.as_ref()).expect("head")),
+        };
+        let logits = if c.valid_vocab.is_some() {
+            logits.slice(1, 0u64, VALID_VOCAB)
+        } else {
+            logits
+        };
+        if let (Some(b_cfg), Some(b), Some((raw, rms, q))) = (c.bridge, &bridge, stash) {
+            let head = head.as_ref().or(embed.as_ref()).expect("head");
+            let (cands, scores) = b.refine(
+                &m,
+                c,
+                b_cfg,
+                (&norm, head),
+                (&raw, &rms, &q),
+                (&logits, &p.block_tokens),
+            );
+            return m.finish([
+                (Role::Candidates, &cands),
+                (Role::Taps, &scores),
+                (Role::Logits, &logits),
+            ]);
+        }
+        if let (Some(sel_cfg), Some(sel)) = (c.selector, &selector) {
+            let (cands, scores) = sel.lattice(c, sel_cfg, &draft, &logits, &p.block_tokens);
+            return m.finish([
+                (Role::Candidates, &cands),
+                (Role::Taps, &scores),
+                (Role::Logits, &logits),
+            ]);
+        }
+        if let (Some(mk_cfg), Some(mk)) = (c.markov, &markov) {
+            let (ids, conf, corrected) =
+                mk.walk(c, mk_cfg, vocab_dim, &draft, &logits, &p.block_tokens);
+            return match conf {
+                Some(conf) => m.finish([
+                    (Role::Tokens, &ids),
+                    (Role::Taps, &conf),
+                    (Role::Logits, &corrected),
+                ]),
+                None => m.finish([(Role::Tokens, &ids), (Role::Logits, &corrected)]),
+            };
+        }
+        let ids = logits.top_k(1u64).reshape(vec![Picks * n]);
+        m.finish([(Role::Tokens, &ids), (Role::Logits, &logits)])
+    };
+    let taps0 = p0.ctx_taps.as_ref().expect("entry 0 taps");
     let ctx_in = match &kfly_ad {
-        Some(ad) => ad.apply(&p.ctx_taps, c),
-        None => p.ctx_taps.clone(),
+        Some(ad) => ad.apply(taps0, c),
+        None => taps0.clone(),
     };
     let ctx = fc.apply(&ctx_in).rms_norm(&hidden_norm, c.eps);
-    let mut x = match &p.ple {
-        Some(ple) => ple.clone(),
-        None => m.embed(&p.block_tokens, embed.as_ref().expect("embed")),
-    };
-    if let Some(en) = &embed_norm {
-        x = x.rms_norm(en, c.eps);
+    let g0 = run_pass(&p0, Some(&ctx));
+    if !c.causal {
+        return g0;
     }
-    let mut stash: Option<(Tensor, Tensor, Tensor)> = None;
-    for (i, l) in layers.iter().enumerate() {
-        let [raw] = m.composite(Composite::Layer, || {
-            let h = x.rms_norm(&l.ln1, c.eps);
-            let attn = match (c.conv, &convs) {
-                (Some(cv), Some(cs)) => {
-                    let (hc, k_attn) = cs[i][0].prepare(&h, c.block_size, c.stack.hidden, cv);
-                    let [a] = m.composite(Composite::Attention, || {
-                        [attention(&m, c, l, &ctx, &hc, &p, &kept[i])]
-                    });
-                    cs[i][0].finish(&a, &k_attn, c.block_size, c.stack.hidden, cv)
-                }
-                _ => m.composite(Composite::Attention, || {
-                    [attention(&m, c, l, &ctx, &h, &p, &kept[i])]
-                })[0]
-                    .clone(),
-            };
-            let x = x.add(&attn);
-            let h = x.rms_norm(&l.ln2, c.eps);
-            let mlp = match (c.conv, &convs) {
-                (Some(cv), Some(cs)) => {
-                    let (hc, k_mlp) = cs[i][1].prepare(&h, c.block_size, c.stack.hidden, cv);
-                    let [y] = m.composite(Swiglu::<D>::KIND, || [l.mlp.apply(&m, &hc)]);
-                    cs[i][1].finish(&y, &k_mlp, c.block_size, c.stack.hidden, cv)
-                }
-                _ => m.composite(Swiglu::<D>::KIND, || [l.mlp.apply(&m, &h)])[0].clone(),
-            };
-            [x.add(&mlp)]
-        });
-        if let (Some(b_cfg), Some(b)) = (c.bridge, &bridge) {
-            let (out, rms, q) = b.apply(i, &raw, &p.block_tokens, c, b_cfg);
-            x = out;
-            stash = Some((raw, rms, q));
-        } else {
-            x = raw;
-        }
-    }
-    let h = x.rms_norm(&norm, c.eps);
-    let n = c.draft_len();
-    let draft = if c.sample_from_anchor {
-        h
-    } else {
-        h.reshape(vec![Picks.into(), c.block_size.into(), Hidden.into()])
-            .slice(1, 1u64, n)
-            .reshape(vec![Picks * n, Hidden.into()])
-    };
-    let logits = match (c.tiered_head, &tiered) {
-        (Some(th_cfg), Some(th)) => th.apply(&draft, th_cfg),
-        _ => draft.unembed(head.as_ref().or(embed.as_ref()).expect("head")),
-    };
-    let logits = if c.valid_vocab.is_some() {
-        logits.slice(1, 0u64, VALID_VOCAB)
-    } else {
-        logits
-    };
-    if let (Some(b_cfg), Some(b), Some((raw, rms, q))) = (c.bridge, &bridge, stash) {
-        let head = head.as_ref().or(embed.as_ref()).expect("head");
-        let (cands, scores) = b.refine(
-            &m,
-            c,
-            b_cfg,
-            (&norm, head),
-            (&raw, &rms, &q),
-            (&logits, &p.block_tokens),
-        );
-        return m.finish([
-            (Role::Candidates, &cands),
-            (Role::Taps, &scores),
-            (Role::Logits, &logits),
-        ]);
-    }
-    if let (Some(sel_cfg), Some(sel)) = (c.selector, &selector) {
-        let (cands, scores) = sel.lattice(c, sel_cfg, &draft, &logits, &p.block_tokens);
-        return m.finish([
-            (Role::Candidates, &cands),
-            (Role::Taps, &scores),
-            (Role::Logits, &logits),
-        ]);
-    }
-    if let (Some(mk_cfg), Some(mk)) = (c.markov, &markov) {
-        let (ids, conf, corrected) =
-            mk.walk(c, mk_cfg, vocab_dim, &draft, &logits, &p.block_tokens);
-        return match conf {
-            Some(conf) => m.finish([
-                (Role::Tokens, &ids),
-                (Role::Taps, &conf),
-                (Role::Logits, &corrected),
-            ]),
-            None => m.finish([(Role::Tokens, &ids), (Role::Logits, &corrected)]),
-        };
-    }
-    let ids = logits.top_k(1u64).reshape(vec![Picks * n]);
-    m.finish([(Role::Tokens, &ids), (Role::Logits, &logits)])
+    let p1 = entry_ports(&m, c.block_size, host_embed, false);
+    run_pass(&p1, None)
 }

@@ -19,6 +19,7 @@ use tessera_graph::DimName::{Context, Embedding, Picks, Rows, Segments, Seqs};
 use tessera_graph::{Graph, Role};
 use tessera_interp::Tensor;
 use tessera_lower::{Cache, Device, Recipe, Settings, Slot, Wants, Weight};
+use tessera_models::dflash_beam::{BeamCfg, BeamState, attach_beam_outputs, has_cached_entry};
 use tessera_models::dflash_ttt::{TttCfg, TttState, attach_outputs, draft_outputs};
 use tessera_run::{Error as RunError, Run, Sum, TapStageOp, open};
 
@@ -41,7 +42,7 @@ pub(crate) struct DraftCore {
     pub disk: Option<tessera_kv::DiskKv>,
 }
 
-const VARY: [tessera_graph::DimName; 2] = [Context, Segments];
+pub(crate) const VARY: [tessera_graph::DimName; 2] = [Context, Segments];
 
 impl DraftCore {
     fn init_sizes(graph: &Graph, slots: usize, rows: u64) -> Vec<(tessera_graph::DimName, u64)> {
@@ -162,6 +163,18 @@ impl DraftCore {
         wants: Wants,
         wait: bool,
     ) -> Result<Vec<Slot>, Error> {
+        self.exec_entry(0, feeds, d2d, sizes, wants, wait)
+    }
+
+    pub(crate) fn exec_entry(
+        &mut self,
+        entry: usize,
+        feeds: &[Option<Tensor>],
+        d2d: &[D2dCopy],
+        sizes: &[(tessera_graph::DimName, u64)],
+        wants: Wants,
+        wait: bool,
+    ) -> Result<Vec<Slot>, Error> {
         if self.slots == 1
             && let Some(lanes) = &self.lanes
             && lanes.pages() < self.max_pool_pages
@@ -174,7 +187,7 @@ impl DraftCore {
         }
         let (plan, bound) =
             self.plans
-                .wanting(&self.graph, 0, wants, sizes, &VARY, &self.device)?;
+                .wanting(&self.graph, entry, wants, sizes, &VARY, &self.device)?;
         let (outputs, inputs, table) = (
             plan.outputs.iter().map(|o| o.slot).collect(),
             plan.inputs.clone(),
@@ -299,19 +312,19 @@ pub(crate) use draft_methods;
 
 /// Runs a DFlash drafter graph with kept context KV.
 pub struct Drafter {
-    core: DraftCore,
-    block: usize,
-    draft_k: usize,
+    pub(crate) core: DraftCore,
+    pub(crate) block: usize,
+    pub(crate) draft_k: usize,
     tap_width: usize,
-    mask_token: u32,
+    pub(crate) mask_token: u32,
     causal: bool,
     selector_k: Option<usize>,
-    has_conf: bool,
+    pub(crate) has_conf: bool,
     has_markov: bool,
     has_logits: bool,
-    last_wants: Wants,
-    ple: PleState,
-    comm: Option<Box<dyn Transport>>,
+    pub(crate) last_wants: Wants,
+    pub(crate) ple: PleState,
+    pub(crate) comm: Option<Box<dyn Transport>>,
     sliding_window: Option<usize>,
     tap_rows: u64,
     max_tap_end: usize,
@@ -319,6 +332,7 @@ pub struct Drafter {
     stage_d2d: u64,
     stage_host: u64,
     pub(crate) ttt: TttState,
+    pub(crate) beam: BeamState,
 }
 
 draft_methods!(Drafter, full);
@@ -400,7 +414,12 @@ impl Drafter {
         let run = |plan| open_rank(plan, settings, run_sums, grid);
         let cfg = (graph, context, block, mask_token, recipe, settings);
         let mut out = Self::placed(cfg.0, cfg.1, cfg.2, cfg.3, cfg.4, cfg.5, Some(&place), run)?;
-        agree_ple_mode(comm.as_mut(), out.ple.active(), out.ttt.mode_tag())?;
+        agree_ple_mode(
+            comm.as_mut(),
+            out.ple.active(),
+            out.ttt.mode_tag(),
+            out.beam_mode_tag(),
+        )?;
         out.comm = comm;
         Ok(out)
     }
@@ -424,8 +443,12 @@ impl Drafter {
         if draft_k == 0 {
             return Err(Error::Rows);
         }
+        let has_cached = has_cached_entry(&graph);
         let ttt_cfg = TttCfg::from_knob(|k, n| recipe.shape.get(k, n));
         let ttt_out = attach_outputs(&mut graph, ttt_cfg, place.map(|p| &p.parts));
+        let beam_cfg = BeamCfg::from_knob(|k, n| recipe.shape.get(k, n));
+        let beam_out =
+            attach_beam_outputs(&mut graph, beam_cfg, has_cached, place.map(|p| &p.parts));
         let graph = match place {
             Some(place) => {
                 let sharded = tessera_models::dflash_shard::shard(
@@ -459,7 +482,7 @@ impl Drafter {
                     .iter()
                     .any(|s| matches!(s, tessera_graph::PathSeg::Field(f) if f == "markov_head"))
             });
-        let wants = ttt_out
+        let base_wants = ttt_out
             .map(|o| Wants(o.wants_bits(has_markov)))
             .unwrap_or_else(|| {
                 if selector_k.is_some() {
@@ -470,6 +493,10 @@ impl Drafter {
                     Wants::role(&graph, 0, Role::Tokens)
                 }
             });
+        let wants = match beam_out {
+            Some(bo) => Wants(base_wants.0 | bo.extra_bits()),
+            None => base_wants,
+        };
         let has_logits = graph
             .entries
             .first()
@@ -487,6 +514,7 @@ impl Drafter {
         )?;
         let ple = PleState::new(&core.graph, &core.device)?;
         let ttt = TttState::new(ttt_cfg, ttt_out, has_markov, core.slots);
+        let beam = BeamState::new(beam_cfg, beam_out, has_cached);
         Ok(Self {
             core,
             block,
@@ -508,6 +536,7 @@ impl Drafter {
             stage_d2d: 0,
             stage_host: 0,
             ttt,
+            beam,
         })
     }
 
@@ -533,6 +562,11 @@ impl Drafter {
     /// Draft tokens predicted per block (`block` or `block - 1`).
     pub fn draft_k(&self) -> usize {
         self.draft_k
+    }
+
+    /// Maximum draft tokens per step including beam chain.
+    pub fn max_draft_k(&self, batched: bool) -> usize {
+        self.draft_k + usize::from(!batched && self.has_conf && self.beam.chain_enabled())
     }
 
     pub fn tap_width(&self) -> usize {
@@ -634,7 +668,7 @@ impl Drafter {
                 replan(filled, jobs, block * 2)?;
             }
         }
-        Ok(())
+        self.warm_cached()
     }
 
     /// Peak bytes this drafter needs across solo and batched launches.
@@ -665,7 +699,7 @@ impl Drafter {
 
     pub(crate) fn draft_wants_for(&self, any_gumbel: bool, any_greedy: bool) -> Wants {
         let g = &self.core.graph;
-        if self.selector_k.is_some() {
+        let base = if self.selector_k.is_some() {
             Wants::roles(g, 0, &[Role::Candidates, Role::Taps])
         } else if any_gumbel && self.has_logits {
             let mut roles = Vec::with_capacity(3);
@@ -683,19 +717,25 @@ impl Drafter {
             Wants::roles(g, 0, &[Role::Tokens, Role::Taps])
         } else {
             Wants::role(g, 0, Role::Tokens)
+        };
+        match self.beam.out {
+            Some(bo) => Wants(base.0 & !bo.extra_bits()),
+            None => base,
+        }
+    }
+
+    pub(crate) fn draft_wants_beam(&self, want_beam: bool) -> Wants {
+        let base = self.draft_wants_for(!want_beam, want_beam);
+        match (want_beam, self.beam.out) {
+            (true, Some(bo)) => Wants(base.0 | bo.extra_bits()),
+            _ => base,
         }
     }
 
     fn slot_by_role(&self, outputs: &[Slot], role: Role) -> Option<Slot> {
-        let entry = self.core.graph.entries.first()?;
-        entry
-            .outputs
-            .iter()
-            .enumerate()
-            .filter(|&(i, _)| self.last_wants.has(i))
-            .zip(outputs)
-            .find(|((_, o), _)| o.role == role)
-            .map(|(_, &s)| s)
+        self.slot_in(0, self.last_wants, outputs, |i, r| {
+            r == role && !self.beam.is_beam_out(i)
+        })
     }
 
     pub(crate) fn read_draft(&mut self, outputs: &[Slot]) -> Result<DraftOut, Error> {
@@ -727,7 +767,9 @@ impl Drafter {
             let scores = raw.floats().map_err(tessera_run::Error::from)?;
             return Ok(decode_lattice(&cands, scores, n, k, keys));
         }
-        let probs = if let Some(s) = self.slot_by_role(outputs, Role::Taps) {
+        let probs = if self.has_conf
+            && let Some(s) = self.slot_by_role(outputs, Role::Taps)
+        {
             let raw = self.core.runner.read(s)?;
             Some(raw.floats().map_err(tessera_run::Error::from)?.to_vec())
         } else {
@@ -822,7 +864,7 @@ impl Drafter {
             return Err(Error::RowPlace);
         }
         let filled = Self::tap_bucket(self.block, total_new, max_rows);
-        let (tap_tensor, d2d) = self.pack_taps(jobs, filled)?;
+        let (tap_tensor, d2d) = crate::spec_loop::pack_tap_jobs(jobs, filled, self.tap_width)?;
         let (total_blk, kv_len) = (jobs.len() * self.block, filled + jobs.len() * self.block);
         let (mut kv_pos, mut kv_slots) = (Vec::with_capacity(kv_len), Vec::with_capacity(kv_len));
         for job in jobs {
@@ -882,77 +924,6 @@ impl Drafter {
         self.max_tap_end = self.max_tap_end.max(max_start);
         Ok(slots)
     }
-
-    fn pack_taps(
-        &self,
-        jobs: &[TapJob<'_>],
-        filled: usize,
-    ) -> Result<(Option<Tensor>, Vec<D2dCopy>), Error> {
-        let mut host = Vec::new();
-        let mut d2d = Vec::new();
-        let mut dst_row = 0usize;
-        let is_device = matches!(jobs[0].taps, TapsIn::Device { .. });
-        if !is_device {
-            host.reserve(filled * self.tap_width);
-        }
-        for (idx, job) in jobs.iter().enumerate() {
-            let n_new = job.start - job.ctx_pos;
-            match job.taps {
-                TapsIn::Host(h) if !is_device => {
-                    if h.len() != n_new * self.tap_width {
-                        return Err(Error::Rows);
-                    }
-                    host.extend_from_slice(h);
-                }
-                TapsIn::Device { addr, rows, stride } if is_device => {
-                    if rows != n_new {
-                        return Err(Error::Rows);
-                    }
-                    let is_last = idx + 1 == jobs.len();
-                    let push = |d2d: &mut Vec<D2dCopy>, src, dst_row, rows, pad_to| {
-                        d2d.push(D2dCopy {
-                            input: 4,
-                            src,
-                            dst_row,
-                            rows,
-                            pad_to,
-                            width: self.tap_width,
-                        });
-                    };
-                    if stride > self.tap_width {
-                        for r in 0..rows {
-                            let pad = if is_last && r + 1 == rows { filled } else { 0 };
-                            push(
-                                &mut d2d,
-                                addr + (r * stride * 4) as u64,
-                                dst_row + r,
-                                1,
-                                pad,
-                            );
-                        }
-                    } else {
-                        push(
-                            &mut d2d,
-                            addr,
-                            dst_row,
-                            rows,
-                            if is_last { filled } else { 0 },
-                        );
-                    }
-                }
-                _ => return Err(Error::Rows),
-            }
-            dst_row += n_new;
-        }
-        if is_device {
-            return Ok((None, d2d));
-        }
-        let last = host[host.len() - self.tap_width..].to_vec();
-        for _ in dst_row..filled {
-            host.extend_from_slice(&last);
-        }
-        Ok((Some(Tensor::f32(vec![filled, self.tap_width], host)), d2d))
-    }
 }
 
 /// DFlash speculative decoding over a target and drafter pair.
@@ -973,7 +944,7 @@ impl<'a> Speculate<'a> {
         Ok(Self {
             gumbel_coupled: false,
             prefill_chunk: None,
-            spec_len: SpecLen::fixed(drafter.draft_k())
+            spec_len: SpecLen::fixed(drafter.max_draft_k(false))
                 .with_cost(CostModel::dflash())
                 .with_block_draft(),
             drafter,
