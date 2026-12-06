@@ -5,6 +5,7 @@ use crate::batch_dual::{BatchDfSeq, taps_slice};
 use crate::draft_vocab::DraftVocabState;
 use crate::spec_loop::span;
 use crate::suffix::SuffixState;
+use tessera_engine_hooks::guide::spec::GuidedSeq;
 use tessera_engine_hooks::sample::Sampler;
 use tessera_engine_hooks::{Error, ExactAdopt, Request, Sink, TapsBuf, VisualPrompt};
 use tessera_lower::Wants;
@@ -18,6 +19,7 @@ pub(crate) struct ResumeState {
     pub(crate) emitted: usize,
     pub(crate) sampler: Sampler,
     pub(crate) suffix: SuffixState,
+    pub(crate) guided: Option<GuidedSeq>,
 }
 
 /// Preempted prefill waiting for KV pool room to resume.
@@ -25,6 +27,10 @@ pub(crate) struct PausedPrefill {
     pub(crate) request: Request,
     pub(crate) sink: Option<Sink>,
     pub(crate) visual: Option<VisualPrompt>,
+    pub(crate) guided: Option<GuidedSeq>,
+    pub(crate) sampler: Option<Sampler>,
+    pub(crate) emitted: usize,
+    pub(crate) cancelled: bool,
 }
 
 /// Preempted active decode waiting for KV pool room to resume.
@@ -32,6 +38,39 @@ pub(crate) struct PausedActive {
     pub(crate) resume: ResumeState,
     pub(crate) sink: Option<Sink>,
     pub(crate) visual: Option<VisualPrompt>,
+}
+
+impl ActiveSeq {
+    pub(crate) fn fresh(
+        slot: u32,
+        request: Request,
+        sink: Option<Sink>,
+        history: Vec<u32>,
+        (start, anchor, mtp_valid): (usize, u32, usize),
+        sampler: Sampler,
+    ) -> Self {
+        Self {
+            slot,
+            request,
+            sink,
+            start,
+            anchor,
+            drafts: Vec::new(),
+            spec: crate::spec_len::SpecLen::fixed(1),
+            draft_lps: Vec::new(),
+            draft_vocab: DraftVocabState::default(),
+            suffix: crate::suffix::SuffixState::default(),
+            emitted: 0,
+            cancelled: false,
+            solo: None,
+            batch_df: None,
+            d_tail: Vec::new(),
+            history,
+            mtp_valid,
+            sampler,
+            guided: None,
+        }
+    }
 }
 
 impl PrefillSeq {
@@ -53,6 +92,10 @@ impl PrefillSeq {
             d_ctx_pos: 0,
             d_buf: Vec::new(),
             resumed,
+            guided: None,
+            sampler: None,
+            emitted: 0,
+            cancelled: false,
         }
     }
 }
@@ -285,6 +328,10 @@ impl BatchMtp<'_> {
                 request: seq.request,
                 sink: seq.sink,
                 visual,
+                guided: seq.guided,
+                sampler: seq.sampler,
+                emitted: seq.emitted,
+                cancelled: seq.cancelled,
             });
         }
     }
@@ -302,6 +349,7 @@ impl BatchMtp<'_> {
                 emitted: seq.emitted,
                 sampler: seq.sampler,
                 suffix: seq.suffix,
+                guided: seq.guided,
             },
             sink: seq.sink,
             visual,
@@ -386,26 +434,19 @@ impl BatchMtp<'_> {
                 m_taps: Vec::new(),
             }
         });
-        self.active.push(ActiveSeq {
+        let mut act = ActiveSeq::fresh(
             slot,
-            request: resume.request,
+            resume.request,
             sink,
-            start: resume.start,
-            anchor: resume.anchor,
-            drafts: Vec::new(),
-            spec: self.spec_len.fresh(),
-            draft_lps: Vec::new(),
-            draft_vocab,
-            suffix,
-            emitted: resume.emitted,
-            cancelled: false,
-            solo: None,
-            batch_df,
-            d_tail,
-            history: resume.history,
-            mtp_valid: resume.start,
-            sampler: resume.sampler,
-        });
+            resume.history,
+            (resume.start, resume.anchor, resume.start),
+            resume.sampler,
+        );
+        act.spec = self.spec_len.fresh();
+        (act.draft_vocab, act.suffix) = (draft_vocab, suffix);
+        (act.emitted, act.batch_df, act.d_tail, act.guided) =
+            (resume.emitted, batch_df, d_tail, resume.guided);
+        self.active.push(act);
     }
 
     fn adopt_paused(
@@ -465,7 +506,10 @@ impl BatchMtp<'_> {
             } else {
                 skip
             };
-            let s = PrefillSeq::fresh(slot, p.request, p.sink, (skip, drop_before, false), None);
+            let mut s =
+                PrefillSeq::fresh(slot, p.request, p.sink, (skip, drop_before, false), None);
+            (s.guided, s.sampler, s.emitted, s.cancelled) =
+                (p.guided, p.sampler, p.emitted, p.cancelled);
             self.prefilling.push_back(s);
         }
         Ok(())

@@ -86,9 +86,9 @@ pub struct Sampler {
     cfg: Sampling,
     state: u64,
     /// The thinking limit, and where the answer stands.
-    think: Option<(ThinkLimit, Thought)>,
+    pub(crate) think: Option<(ThinkLimit, Thought)>,
     /// Stop ids, banned right after a forced close.
-    stop: Vec<u32>,
+    pub(crate) stop: Vec<u32>,
 }
 
 impl Sampler {

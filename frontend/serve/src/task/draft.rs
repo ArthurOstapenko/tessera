@@ -165,12 +165,12 @@ pub(super) struct Begin<'a> {
 pub(super) fn begin<'a>(
     load: &'a Load,
     settings: &Settings,
-    batched: bool,
+    refuse_guided: bool,
 ) -> Result<Begin<'a>, String> {
     if load.on("--prefix-marks") {
         return Err("--prefix-marks does not combine with --draft or --mtp".into());
     }
-    let mode = match (batched, load.options.ranks.alone()) {
+    let mode = match (refuse_guided, load.options.ranks.alone()) {
         (true, _) => Some("batched speculative decoding"),
         (false, false) => Some("speculative decoding over ranks"),
         (false, true) => None,

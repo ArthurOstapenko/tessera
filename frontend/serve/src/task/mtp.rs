@@ -406,7 +406,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         }
         return open_hy4_dfly(load, settings, depth);
     }
-    let b = begin(load, &settings, o.slots > 1)?;
+    let b = begin(load, &settings, false)?;
     let (target_links, draft_links) = split_links(b.links);
     let at = [o.slots as u64, o.max_model_len as u64];
     let config = config_with_vision(o, &settings);

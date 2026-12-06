@@ -915,6 +915,22 @@ fn run_mtp_req(
          start,
          anchor,
          remaining| {
+            if remaining == 0 {
+                if !pending_tokens.is_empty()
+                    && (*pending_start as usize + pending_tokens.len()) <= max_ctx
+                {
+                    drafter.run_taps(
+                        target,
+                        (0, *pending_start),
+                        pending_tokens,
+                        pending_taps.as_in(),
+                        Wants::NONE,
+                        true,
+                    )?;
+                }
+                *last_lp = None;
+                return Ok(None);
+            }
             let room = remaining
                 .saturating_sub(1)
                 .min(max_ctx.saturating_sub(start + 1));
@@ -960,15 +976,16 @@ fn run_mtp_req(
          _,
          (pending_start, pending_tokens, pending_taps, spec, last_lp, vocab, hist, suffix),
          start,
-         drafted,
-         accepted,
+         (spec_n, spec_acc),
+         commit,
          posterior,
          mut taps,
          stats| {
-            let (mk, ma) = suffix.observe(drafted, accepted);
-            spec.observe(mk, ma, (mk > 0).then_some(last_lp.as_deref()).flatten());
-            stats.mtp_steps += usize::from(mk > 0);
-            let commit = 1 + accepted;
+            if spec_n > 0 {
+                let (mk, ma) = suffix.observe(spec_n, spec_acc);
+                spec.observe(mk, ma, (mk > 0).then_some(last_lp.as_deref()).flatten());
+                stats.mtp_steps += usize::from(mk > 0);
+            }
             hist.extend_from_slice(&posterior[..commit]);
             vocab.observe(&posterior[..commit]);
             *pending_start = start as u32;

@@ -36,6 +36,7 @@ mod slot_snaps;
 #[cfg(test)]
 mod slot_snaps_test;
 pub mod spec_len;
+pub mod spec_wire;
 pub mod suffix;
 mod taps;
 #[cfg(test)]

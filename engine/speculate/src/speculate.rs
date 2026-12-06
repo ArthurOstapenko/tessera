@@ -909,6 +909,14 @@ fn run_dflash_req(
         },
         |_, drafter, (ctx_pos, skip, pending, spec, last_lp), start, anchor, remaining| {
             let d_start = start - drop_before;
+            if remaining == 0 {
+                if d_start > *ctx_pos && start + block <= max_ctx && d_start + block <= d_ctx {
+                    let (in_t, w) = (pending.as_in_from(*skip, tap_width), drafter.draft_wants());
+                    drafter.run_taps(0, anchor, d_start, *ctx_pos, in_t, w)?;
+                }
+                *last_lp = None;
+                return Ok(None);
+            }
             if remaining == 1 || start + block > max_ctx || d_start + block > d_ctx {
                 return Ok(None);
             }
@@ -928,14 +936,15 @@ fn run_dflash_req(
          _,
          (ctx_pos, skip, pending, spec, last_lp),
          start,
-         drafted,
-         accepted,
+         (spec_n, spec_acc),
+         commit,
          _,
          mut block_taps,
          stats| {
-            spec.observe(drafted, accepted, last_lp.as_deref());
-            stats.dflash_steps += 1;
-            let commit = 1 + accepted;
+            if spec_n > 0 {
+                spec.observe(spec_n, spec_acc, last_lp.as_deref());
+                stats.dflash_steps += 1;
+            }
             *ctx_pos = start - drop_before;
             *skip = 0;
             block_taps.keep_rows(commit, tap_width);
