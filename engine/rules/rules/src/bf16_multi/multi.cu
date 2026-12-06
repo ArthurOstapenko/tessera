@@ -181,15 +181,20 @@ TESSERA_FN void bm_run_narrow(const void* xp, BmSlot s, u32 k) {
     u32 tid = threadIdx.x;
     const u16* wr = s.w + u64(s.local) * u64(k);
     if constexpr (BM_ROWS == 1u) {
-        float acc = 0.0f;
+        float s0 = 0.0f, s1 = 0.0f;
         u32 i = tid << 3u;
         for (; i + BM_NARROW_STEP < k; i += BM_NARROW_STEP << 1u) {
-            acc = bm_dot8_pair<X_BF16>(acc, xp, wr, i, i + BM_NARROW_STEP);
+            uint4 h0 = bm_ld_nc4(wr + i);
+            uint4 h1 = bm_ld_nc4(wr + i + BM_NARROW_STEP);
+            s0 = bm_dot4(s0, h0.x, h0.y, bm_load_x4<X_BF16>(xp, i));
+            s0 = bm_dot4(s0, h0.z, h0.w, bm_load_x4<X_BF16>(xp, i + 4u));
+            s1 = bm_dot4(s1, h1.x, h1.y, bm_load_x4<X_BF16>(xp, i + BM_NARROW_STEP));
+            s1 = bm_dot4(s1, h1.z, h1.w, bm_load_x4<X_BF16>(xp, i + BM_NARROW_STEP + 4u));
         }
         if (i < k) {
-            acc = bm_dot8_step<X_BF16>(acc, xp, wr, i);
+            s0 = bm_dot8_step<X_BF16>(s0, xp, wr, i);
         }
-        float ws = bm_warp_sum(acc);
+        float ws = bm_warp_sum(s0 + s1);
         if ((tid & 31u) == 0u) part[tid >> 5u] = ws;
         prim::block_sync();
         if (tid == 0u) {
@@ -358,19 +363,38 @@ TESSERA_FN void bm_swiglu_coop(
         if (row < n) {
             const u16* wrg = wg + u64(row) * u64(k);
             const u16* wru = wu + u64(row) * u64(k);
-            float ag = 0.0f, au = 0.0f;
-            for (u32 kk = (w_in * 32u + lane) << 3u; kk < k; kk += 1024u) {
+            float ag0 = 0.0f, ag1 = 0.0f, au0 = 0.0f, au1 = 0.0f;
+            u32 kk = (w_in * 32u + lane) << 3u;
+            for (; kk + 1024u < k; kk += 2048u) {
+                uint4 hg0 = bm_ld_nc4(wrg + kk);
+                uint4 hu0 = bm_ld_nc4(wru + kk);
+                uint4 hg1 = bm_ld_nc4(wrg + kk + 1024u);
+                uint4 hu1 = bm_ld_nc4(wru + kk + 1024u);
+                float4 x0 = bm_load_x4<X_BF16>(xp, kk);
+                float4 x1 = bm_load_x4<X_BF16>(xp, kk + 4u);
+                float4 x2 = bm_load_x4<X_BF16>(xp, kk + 1024u);
+                float4 x3 = bm_load_x4<X_BF16>(xp, kk + 1028u);
+                ag0 = bm_dot4(ag0, hg0.x, hg0.y, x0);
+                ag0 = bm_dot4(ag0, hg0.z, hg0.w, x1);
+                au0 = bm_dot4(au0, hu0.x, hu0.y, x0);
+                au0 = bm_dot4(au0, hu0.z, hu0.w, x1);
+                ag1 = bm_dot4(ag1, hg1.x, hg1.y, x2);
+                ag1 = bm_dot4(ag1, hg1.z, hg1.w, x3);
+                au1 = bm_dot4(au1, hu1.x, hu1.y, x2);
+                au1 = bm_dot4(au1, hu1.z, hu1.w, x3);
+            }
+            if (kk < k) {
                 uint4 hg = bm_ld_nc4(wrg + kk);
                 uint4 hu = bm_ld_nc4(wru + kk);
                 float4 x0 = bm_load_x4<X_BF16>(xp, kk);
                 float4 x1 = bm_load_x4<X_BF16>(xp, kk + 4u);
-                ag = bm_dot4(ag, hg.x, hg.y, x0);
-                ag = bm_dot4(ag, hg.z, hg.w, x1);
-                au = bm_dot4(au, hu.x, hu.y, x0);
-                au = bm_dot4(au, hu.z, hu.w, x1);
+                ag0 = bm_dot4(ag0, hg.x, hg.y, x0);
+                ag0 = bm_dot4(ag0, hg.z, hg.w, x1);
+                au0 = bm_dot4(au0, hu.x, hu.y, x0);
+                au0 = bm_dot4(au0, hu.z, hu.w, x1);
             }
-            ag = bm_warp_sum(ag);
-            au = bm_warp_sum(au);
+            float ag = bm_warp_sum(ag0 + ag1);
+            float au = bm_warp_sum(au0 + au1);
             if (lane == 0u) {
                 smg[g][w_in] = ag;
                 smu[g][w_in] = au;

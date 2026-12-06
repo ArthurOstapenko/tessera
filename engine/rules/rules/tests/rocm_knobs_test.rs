@@ -46,7 +46,7 @@ fn rocm_knobs_parse() {
         rocm_bf16_multi:warps=4/0 rocm_bf16_multi:narrow_warps=8/17 \
         rocm_bf16_multi:narrow_max_n=256/1025 rocm_bf16_multi:narrow_min_k=512/128 \
         rocm_bf16_multi:coop_min_k=512/128 rocm_bf16_multi:coop_max_n=0/200000 \
-        rocm_bf16_multi:max_groups=192/39 rocm_gdn_ab:warps=8/17 \
+        rocm_bf16_multi:max_groups=192/39 rocm_bf16_multi:swiglu_max_groups=80/39 rocm_gdn_ab:warps=8/17 \
         rocm_picked_trellis:group_min_rows=8/0 rocm_picked_glu:group_min_rows=8/0";
     let mut bad = Knobs::default();
     for s in WAVES.split_whitespace() {
