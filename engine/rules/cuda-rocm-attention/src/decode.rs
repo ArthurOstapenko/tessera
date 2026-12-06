@@ -1,10 +1,9 @@
 //! GQA-shared split-K decode attention with sinks and bias.
 
-use tessera_device::{Backend, cuda_rule, f32_only, needs, rocm_rule};
+use tessera_device::{Backend, cuda_prefixed, cuda_rule, f32_only, needs, rocm_rule};
 use tessera_graph::{DimName, Op, Order};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, plain};
 use tessera_lower::kept::{Dense, Layout};
-use tessera_lower::module::Target;
 use tessera_lower::{
     Arg, Compute, Draft, Extent, GUESS, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T,
     Term, Tree, load_key, sites,
@@ -35,27 +34,32 @@ pub(crate) fn rocm_bk(width: usize, rdna4: bool) -> usize {
 }
 
 /// Plan-scoped knob lookup target for ragged attention rules.
-pub fn decode_target<'a>(tree: &'a Tree<'_>, rows: usize) -> Target<'a> {
-    Target {
-        rows: tree.size(DimName::Rows).unwrap_or(rows as u64),
-        chip: &tree.chip,
-    }
-}
+pub use tessera_lower::plan_target as decode_target;
 
 /// First row count that leaves decode for ragged prefill.
 pub(crate) fn decode_row_cap(tree: &Tree, m: &RaggedMeta, cuda: bool, bf16: bool) -> usize {
     let target = decode_target(tree, m.rows.most());
-    let (long_keys, grp_max_rows, max_rows) = if cuda {
+    let (long_keys, grp_max_rows, max_rows, long_verify_seen) = if cuda {
         let tune = CudaTune::at(&tree.knobs, target);
-        (tune.long_keys(), tune.grp_max_rows(), tune.max_rows())
+        (
+            tune.long_keys(),
+            tune.grp_max_rows(),
+            tune.max_rows(),
+            tune.long_verify_seen(),
+        )
     } else {
         let tune = RocmTune::at(&tree.knobs, target);
-        (0, tune.grp_max_rows(), tune.max_rows())
+        (
+            0,
+            tune.grp_max_rows(),
+            tune.max_rows(),
+            tune.long_verify_seen(),
+        )
     };
     if cuda && (m.keys.most() <= long_keys || slot_decode(tree, m)) {
         65
     } else if ((cuda && bf16 && tc_verify_ok(m)) || (!cuda && grp_entry(m).is_some()))
-        && m.seen() > LONG_VERIFY_SEEN
+        && m.seen() > long_verify_seen
     {
         grp_max_rows
     } else {
@@ -102,6 +106,17 @@ tessera_knobs::knob_table! {
     grp_max_rows = 33, knob 1..=65;
     long_keys = 4096, knob 0..=65536;
     split_keys = 1024, knob 64..=8192;
+    long_verify_seen = LONG_VERIFY_SEEN, knob 64..=8192;
+    min_blocks, knob 1..=4, unset;
+    tc_min_blocks, knob 1..=4, unset;
+}
+
+fn rocm_waves_cap(chip: &str) -> usize {
+    if matches!(chip, "gfx1100" | "gfx1151") {
+        3
+    } else {
+        2
+    }
 }
 
 tessera_knobs::knob_table! {
@@ -109,9 +124,14 @@ tessera_knobs::knob_table! {
     splits, knob 1..=64, dynamic;
     max_rows = 16, knob 1..=65;
     grp_max_rows = 33, knob 1..=65;
+    long_verify_seen = LONG_VERIFY_SEEN, knob 64..=8192;
+    waves_per_eu, knob 1..=3, unset;
 }
 
-tessera_device::device_module!(pub cuda_decode_source = Cuda("decode.kernel", KERNEL, crate::LOCAL));
+tessera_device::device_module!(
+    pub cuda_decode_source,
+    cuda_decode_source_with = Cuda("decode.kernel", KERNEL, crate::LOCAL)
+);
 tessera_device::device_module!(pub rocm_decode_source = Rocm("decode.kernel", KERNEL, crate::LOCAL));
 
 fn decode_entry(width: usize, kv_form: &str, verify: bool) -> Option<&'static str> {
@@ -319,6 +339,39 @@ pub(crate) fn parse_ragged_io(
     parse_ragged_with(tree, at, allow_bf16, false)
 }
 
+/// Resolves kept KV layout, context capacity, and index-pool flag.
+pub(crate) fn kv_kept_layout(
+    tree: &Tree,
+    k: T,
+    v: T,
+    most: usize,
+    plain_is_index: bool,
+) -> Result<(&'static dyn Layout, usize, bool), String> {
+    match (&tree.node(k).term, &tree.node(v).term) {
+        (Term::Op(Op::Append(ki)), Term::Op(Op::Append(vi))) => {
+            let Some((_, layout, ctx)) = tree.kept_layout(*ki) else {
+                return Err("missing k kept layout".into());
+            };
+            let Some((_, vlayout, vctx)) = tree.kept_layout(*vi) else {
+                return Err("missing v kept layout".into());
+            };
+            if vlayout != layout || vctx != ctx {
+                return Err("mismatched k/v kept layout".into());
+            }
+            let k_sparse = tree.is_sparse_kept(*ki);
+            let v_sparse = tree.is_sparse_kept(*vi);
+            if k_sparse != v_sparse {
+                return Err("mixed sparse/index k/v page pool".into());
+            }
+            Ok((layout, ctx, !k_sparse))
+        }
+        (Term::Op(Op::Append(_)), _) | (_, Term::Op(Op::Append(_))) => {
+            Err("mixed kept and plain k/v".into())
+        }
+        _ => Ok((&Dense, most, plain_is_index)),
+    }
+}
+
 pub fn parse_ragged_with(
     tree: &Tree,
     at: T,
@@ -360,30 +413,10 @@ pub fn parse_ragged_with(
     if k_form.name() != v_form.name() {
         return Some(Err("mismatched k/v forms".into()));
     }
-    let (kept, context, is_index): (&'static dyn Layout, usize, bool) =
-        match (&tree.node(k).term, &tree.node(v).term) {
-            (Term::Op(Op::Append(ki)), Term::Op(Op::Append(vi))) => {
-                let Some((_, layout, ctx)) = tree.kept_layout(*ki) else {
-                    return Some(Err("missing k kept layout".into()));
-                };
-                let Some((_, vlayout, vctx)) = tree.kept_layout(*vi) else {
-                    return Some(Err("missing v kept layout".into()));
-                };
-                if vlayout != layout || vctx != ctx {
-                    return Some(Err("mismatched k/v kept layout".into()));
-                }
-                let k_sparse = tree.is_sparse_kept(*ki);
-                let v_sparse = tree.is_sparse_kept(*vi);
-                if k_sparse != v_sparse {
-                    return Some(Err("mixed sparse/index k/v page pool".into()));
-                }
-                (layout, ctx, !k_sparse)
-            }
-            (Term::Op(Op::Append(_)), _) | (_, Term::Op(Op::Append(_))) => {
-                return Some(Err("mixed kept and plain k/v".into()));
-            }
-            _ => (&Dense, most, false),
-        };
+    let (kept, context, is_index) = match kv_kept_layout(tree, k, v, most, false) {
+        Ok(ok) => ok,
+        Err(e) => return Some(Err(e)),
+    };
     if kept_mode(kept, context).is_none() {
         return Some(Err(format!("unsupported kept layout {}", kept.name())));
     }
@@ -454,6 +487,7 @@ struct DecodeSpec {
     entry: &'static str,
     cuda: bool,
     path: Path,
+    bound: Option<usize>,
 }
 
 /// Rows per block: one, four, or matrix-unit tiles.
@@ -505,11 +539,25 @@ impl DecodeSpec {
         }
     }
 
-    fn source(&self, entry: &'static str) -> Source {
+    fn decode_source(&self) -> Source {
         if self.cuda {
-            Source::cuda(cuda_decode_source(), entry)
+            let name = if self.path == Path::VerifyTc {
+                "DEC_TC_MIN_BLOCKS"
+            } else {
+                "DEC_CUDA_MIN_BLOCKS"
+            };
+            cuda_decode_source_with(self.entry, self.bound.map(|v| (name, v)))
         } else {
-            Source::rocm(rocm_decode_source(), entry)
+            let defs = self.bound.map(|v| ("DEC_ROCM_WAVES", v));
+            Source::rocm(cuda_prefixed(rocm_decode_source(), defs), self.entry)
+        }
+    }
+
+    fn merge_source(&self) -> Source {
+        if self.cuda {
+            Source::cuda(cuda_decode_source(), "rocm_dec_merge")
+        } else {
+            Source::rocm(rocm_decode_source(), "rocm_dec_merge")
         }
     }
 
@@ -541,7 +589,7 @@ impl DecodeSpec {
     emits = f32_only,
     needs = sunk_needs(&self.0),
     order = Order::PerConfig,
-    source = self.0.source(self.0.entry),
+    source = self.0.decode_source(),
     launches = sunk_launches,
     load = sunk_load,
     load_key = load_key((
@@ -556,7 +604,7 @@ impl DecodeSpec {
         self.0.m.kv_form.name(),
         self.0.cuda,
         self.0.m.rdna4,
-        self.0.path,
+        (self.0.path, self.0.bound),
     )),
 )]
 struct DecodeSunk(DecodeSpec);
@@ -571,7 +619,7 @@ struct DecodeSunk(DecodeSpec);
     emits = f32_only,
     needs = merge_needs(&self.0),
     order = Order::PerConfig,
-    source = self.0.source("rocm_dec_merge"),
+    source = self.0.merge_source(),
     launches = merge_launches,
     load = merge_load,
     load_key = load_key((self.0.m.rows, self.0.m.heads, self.0.m.width, self.0.splits, self.0.cuda)),
@@ -727,11 +775,17 @@ fn build_decode_drafts(
         entry,
         cuda,
         path,
+        bound: None,
     };
     let rblocks = spec.row_groups(rows_n);
     let target = decode_target(tree, rows_n);
-    spec.splits = if cuda {
+    if cuda {
         let tune = CudaTune::at(&tree.knobs, target);
+        spec.bound = if path == Path::VerifyTc {
+            tune.tc_min_blocks()
+        } else {
+            tune.min_blocks()
+        };
         // Launches only `slot_decode` admits split every `split_keys` keys.
         let wide =
             path == Path::Verify && rows_n >= tune.max_rows() && m.keys.most() > tune.long_keys();
@@ -739,11 +793,16 @@ fn build_decode_drafts(
             true => m.seen().div_ceil(tune.split_keys()).min(32),
             false => 1,
         };
-        tune.splits(|| pick_splits(rblocks, m.kv_heads, m.seen(), true, false, path).max(least))
+        spec.splits = tune
+            .splits(|| pick_splits(rblocks, m.kv_heads, m.seen(), true, false, path).max(least));
     } else {
-        RocmTune::at(&tree.knobs, target)
-            .splits(|| pick_splits(rblocks, m.kv_heads, m.seen(), false, m.rdna4, path))
-    };
+        let tune = RocmTune::at(&tree.knobs, target);
+        spec.bound = tune
+            .waves_per_eu()
+            .map(|v| v.min(rocm_waves_cap(&tree.chip)));
+        spec.splits =
+            tune.splits(|| pick_splits(rblocks, m.kv_heads, m.seen(), false, m.rdna4, path));
+    }
     let splits = spec.splits;
     let lists = rows_n * m.heads;
     let out_len = lists * m.width;

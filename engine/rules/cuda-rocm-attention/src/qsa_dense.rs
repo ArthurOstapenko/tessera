@@ -1,6 +1,6 @@
 //! Dense causal D=256 FlashAttention for QSA `ctx <= picks`.
 
-use crate::decode::kept_mode;
+use crate::decode::{kept_mode, kv_kept_layout};
 use tessera_device::{Backend, cuda_rule, io_defs, needs};
 use tessera_graph::{DimName, Mask, Op, Order};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, plain};
@@ -288,30 +288,10 @@ fn check_qsa_dense(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
             if qsa_seqs < seqs {
                 return None;
             }
-            let (kept, context, is_index): (&'static dyn Layout, usize, bool) =
-                match (&tree.node(k).term, &tree.node(v).term) {
-                    (Term::Op(Op::Append(ki)), Term::Op(Op::Append(vi))) => {
-                        let Some((_, layout, ctx)) = tree.kept_layout(*ki) else {
-                            return Some(Err("missing k kept layout".into()));
-                        };
-                        let Some((_, vlayout, vctx)) = tree.kept_layout(*vi) else {
-                            return Some(Err("missing v kept layout".into()));
-                        };
-                        if vlayout != layout || vctx != ctx {
-                            return Some(Err("mismatched k/v kept layout".into()));
-                        }
-                        let k_sparse = tree.is_sparse_kept(*ki);
-                        let v_sparse = tree.is_sparse_kept(*vi);
-                        if k_sparse != v_sparse {
-                            return Some(Err("mixed sparse/index k/v page pool".into()));
-                        }
-                        (layout, ctx, !k_sparse)
-                    }
-                    (Term::Op(Op::Append(_)), _) | (_, Term::Op(Op::Append(_))) => {
-                        return Some(Err("mixed kept and plain k/v".into()));
-                    }
-                    _ => (kept::DENSE, most, true),
-                };
+            let (kept, context, is_index) = match kv_kept_layout(tree, k, v, most, true) {
+                Ok(ok) => ok,
+                Err(e) => return Some(Err(e)),
+            };
             (
                 tree.node(q).extents[0],
                 1usize,

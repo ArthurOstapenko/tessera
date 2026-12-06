@@ -3,115 +3,97 @@
 use tessera_attention as _;
 use tessera_cuda_rocm_attention as _;
 
+mod common;
+
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_graph::DimName::{Hidden, Rows, Seqs};
 use tessera_graph::{Act, DType, Dim, DimExpr, Graph, PathSeg, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::BF16_FORM;
-use tessera_lower::{COMMIT, Device, Limits, PEEK, Pins, Platform, Shape, Source, lower};
+use tessera_lower::{COMMIT, Device, PEEK, Pins, Platform, Shape, Source, lower};
 use tessera_run::{Run, open};
 use tessera_run_device::testing::{host, runs};
 use tessera_testkit::{Noise, max_abs_diff};
 use tessera_trace::{EntryKind, Model, Port, Role};
 
-struct Case {
-    width: u64,
-    taps: u64,
-    dil: u32,
-    rms: u64,
-    scale: Option<f32>,
-    bf16_w: bool,
-}
+struct Case(u64, u64, u32, u64, Option<f32>, bool);
 
-impl Case {
-    fn new(width: u64, taps: u64, dil: u32, rms: u64, scale: Option<f32>, bf16_w: bool) -> Self {
-        Self {
-            width,
-            taps,
-            dil,
-            rms,
-            scale,
-            bf16_w,
-        }
-    }
-}
-
-fn build_graph(c: &Case) -> Graph {
+fn build_graph_rows(c: &Case, fixed_rows: Option<u64>) -> Graph {
     let m = Model::new(vec![
         Dim::bounded(Seqs, 6),
         Dim::bounded(Rows, 64),
-        Dim::fixed(Hidden, c.width),
+        Dim::fixed(Hidden, c.0),
     ]);
-    let rows_dim: DimExpr = Rows.into();
-    let hidden_dim: DimExpr = Hidden.into();
-    let tap_shape = vec![hidden_dim.clone(), c.taps.into()];
-    let row_port = Port {
-        role: Role::Tokens,
-        ty: TensorType::new(vec![rows_dim.clone(), hidden_dim.clone()], DType::F32),
+    let (r, h): (DimExpr, DimExpr) = (fixed_rows.map_or(Rows.into(), Into::into), Hidden.into());
+    let tap_shape = vec![h.clone(), c.1.into()];
+    let p = |role, sh, dt| Port {
+        role,
+        ty: TensorType::new(sh, dt),
     };
-    let slot_port = Port {
-        role: Role::Slots,
-        ty: TensorType::new(vec![rows_dim.clone()], DType::U32),
-    };
-    let pos_port = Port {
-        role: Role::Positions,
-        ty: TensorType::new(vec![rows_dim.clone()], DType::U32),
-    };
-
-    let (x, w, slots, positions) = if c.bf16_w {
+    let row_p = p(Role::Tokens, vec![r.clone(), h.clone()], DType::F32);
+    let slot_p = p(Role::Slots, vec![r.clone()], DType::U32);
+    let pos_p = p(Role::Positions, vec![r.clone()], DType::U32);
+    let (x, w, slots, positions) = if c.5 {
         let w = m.weight(
             &[PathSeg::Field("conv_w".into())],
             TensorType::new(tap_shape, DType::F32),
         );
-        let [x, s, p] = m.entry(EntryKind::Step, [row_port, slot_port, pos_port]);
+        let [x, s, p] = m.entry(EntryKind::Step, [row_p, slot_p, pos_p]);
         (x, w, s, p)
     } else {
-        let w_port = Port {
-            role: Role::Tokens,
-            ty: TensorType::new(tap_shape, DType::F32),
-        };
-        let [x, w, s, p] = m.entry(EntryKind::Step, [row_port, w_port, slot_port, pos_port]);
+        let wp = p(Role::Tokens, tap_shape, DType::F32);
+        let [x, w, s, p] = m.entry(EntryKind::Step, [row_p, wp, slot_p, pos_p]);
         (x, w, s, p)
     };
-
-    let hist = (c.taps - 1) * u64::from(c.dil);
+    let hist = (c.1 - 1) * u64::from(c.2);
     let kept = m.kept(TensorType::new(
-        vec![Seqs.into(), hist.into(), hidden_dim],
+        vec![Seqs.into(), hist.into(), h],
         DType::F32,
     ));
-    let activated = x
-        .conv_rows_dynamic(&w, c.dil, &kept, [&slots, &positions])
+    let act = x
+        .conv_rows_dynamic(&w, c.2, &kept, [&slots, &positions])
         .act(Act::Silu);
-    let final_out = if let Some(heads) = c.width.checked_div(c.rms) {
-        let normed = activated
-            .reshape(vec![rows_dim, heads.into(), c.rms.into()])
-            .rms(1e-6 / c.rms as f32);
-        match c.scale {
-            Some(s) => normed.scale(s),
-            None => normed,
-        }
+    let out = if let Some(heads) = c.0.checked_div(c.3) {
+        let n = act
+            .reshape(vec![r, heads.into(), c.3.into()])
+            .rms(1e-6 / c.3 as f32);
+        c.4.map_or(n.clone(), |s| n.scale(s))
     } else {
-        activated
+        act
     };
-    m.finish([(Role::Logits, &final_out)])
+    m.finish([(Role::Logits, &out)])
+}
+
+fn build_graph(c: &Case) -> Graph {
+    build_graph_rows(c, None)
+}
+
+fn cuda_run() -> Option<tessera_lower::Settings> {
+    if picked() != Some(Backend::Cuda) {
+        return None;
+    }
+    runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda))
+}
+
+fn run1(r: &mut dyn Run, inp: &[Tensor]) -> Tensor {
+    let vs: Vec<_> = inp.iter().map(Tensor::view).collect();
+    r.run(&vs).unwrap().remove(0)
 }
 
 fn make_inputs(at: &[(u32, u32)], c: &Case, rng: &mut Noise) -> Vec<Tensor> {
     let n = at.len();
     let x = Tensor::f32(
-        vec![n, c.width as usize],
-        (0..n * c.width as usize).map(|_| rng.draw()).collect(),
+        vec![n, c.0 as usize],
+        (0..n * c.0 as usize).map(|_| rng.draw()).collect(),
     );
     let slots = Tensor::u32(vec![n], at.iter().map(|&(s, _)| s).collect());
     let pos = Tensor::u32(vec![n], at.iter().map(|&(_, p)| p).collect());
-    if c.bf16_w {
+    if c.5 {
         vec![x, slots, pos]
     } else {
         let w = Tensor::f32(
-            vec![c.width as usize, c.taps as usize],
-            (0..(c.width * c.taps) as usize)
-                .map(|_| rng.draw())
-                .collect(),
+            vec![c.0 as usize, c.1 as usize],
+            (0..(c.0 * c.1) as usize).map(|_| rng.draw()).collect(),
         );
         vec![x, w, slots, pos]
     }
@@ -124,12 +106,19 @@ fn cuda_entry(src: Source) -> &'static str {
     }
 }
 
+fn grid_xy(step: &tessera_lower::Step) -> (usize, usize) {
+    match step.kernel.launches(step)[0].shape {
+        Shape::Grid { across, down, .. } => (across, down),
+        _ => panic!("expected grid launch"),
+    }
+}
+
 fn synthetic_cuda_device() -> Device {
-    let mut plat = Platform::assumed(Limits::assumed());
-    plat.backend = "cuda".into();
-    plat.arch = "sm_121".into();
-    plat.units = 48;
-    plat.bandwidth = 273e9;
+    let plat = Platform {
+        units: 48,
+        bandwidth: 273e9,
+        ..common::test_platform("cuda", "sm_121", 96 * 1024)
+    };
     Device::guess(&host()).on(plat).pinned(Pins::all(BF16_FORM))
 }
 
@@ -137,41 +126,20 @@ fn synthetic_cuda_device() -> Device {
 fn row1_lowering_and_guards() {
     let dev = synthetic_cuda_device();
     let sc = Some(128f32.sqrt().recip());
-
-    let qwen_cases = [
-        (
-            Case::new(2048, 4, 1, 128, None, true),
-            "cf_row1_rms_bf16",
-            16usize,
-        ),
-        (Case::new(2048, 4, 1, 128, sc, true), "cf_row1_rms_bf16", 16),
-        (
-            Case::new(6144, 4, 1, 0, None, true),
-            "cf_row1_silu_bf16",
-            48,
-        ),
-        (
-            Case::new(10240, 4, 3, 0, None, true),
-            "cf_row1_silu_bf16",
-            80,
-        ),
-        (
-            Case::new(2048, 4, 1, 0, None, false),
-            "cf_row1_silu_f32",
-            16,
-        ),
+    let qwen_cases: &[(Case, &str, usize)] = &[
+        (Case(2048, 4, 1, 128, None, true), "cf_row1_rms_bf16", 16),
+        (Case(2048, 4, 1, 128, sc, true), "cf_row1_rms_bf16", 16),
+        (Case(6144, 4, 1, 0, None, true), "cf_row1_silu_bf16", 48),
+        (Case(10240, 4, 3, 0, None, true), "cf_row1_silu_bf16", 80),
+        (Case(2048, 4, 1, 0, None, false), "cf_row1_silu_f32", 16),
     ];
 
     for (case, want_entry, want_across) in qwen_cases {
-        let g = build_graph(&case);
+        let g = build_graph(case);
         let plan = lower(&g, 0, &[(Seqs, 6), (Rows, 1)], &dev).unwrap();
         assert_eq!(plan.steps.len(), 1, "expected single fused step");
-        let step = &plan.steps[0];
-        assert_eq!(cuda_entry(step.kernel.source()), want_entry);
-        let Shape::Grid { across, .. } = step.kernel.launches(step)[0].shape else {
-            panic!("expected grid launch");
-        };
-        assert_eq!(across, want_across);
+        assert_eq!(cuda_entry(plan.steps[0].kernel.source()), *want_entry);
+        assert_eq!(grid_xy(&plan.steps[0]).0, *want_across);
 
         // Peek plan exposes cf_row1_commit on commit twin with identical grid.
         let peek = lower(&g, 0, &[(Seqs, 6), (Rows, 1), (PEEK, 1)], &dev).unwrap();
@@ -179,34 +147,24 @@ fn row1_lowering_and_guards() {
         assert_eq!(cmt_range.len(), 1, "expected single commit step");
         let cmt_step = &peek.steps[cmt_range.start];
         assert_eq!(cuda_entry(cmt_step.kernel.source()), "cf_row1_commit");
-        let Shape::Grid {
-            across: cmt_across, ..
-        } = cmt_step.kernel.launches(cmt_step)[0].shape
-        else {
-            panic!("expected grid launch on commit");
-        };
-        assert_eq!(cmt_across, want_across);
+        assert_eq!(grid_xy(cmt_step).0, *want_across);
     }
 
     // Multi-row batches run one CTA row per slot.
-    let g_r = build_graph(&Case::new(2048, 4, 1, 128, sc, true));
+    let g_r = build_graph(&Case(2048, 4, 1, 128, sc, true));
     let plan2 = lower(&g_r, 0, &[(Seqs, 6), (Rows, 2)], &dev).unwrap();
     assert_eq!(plan2.steps.len(), 1);
     assert_eq!(
         cuda_entry(plan2.steps[0].kernel.source()),
         "cf_rows_rms_bf16"
     );
-    let Shape::Grid { across, down, .. } = plan2.steps[0].kernel.launches(&plan2.steps[0])[0].shape
-    else {
-        panic!("expected grid launch");
-    };
-    assert_eq!((across, down), (16, 6));
+    assert_eq!(grid_xy(&plan2.steps[0]), (16, 6));
     let peek2 = lower(&g_r, 0, &[(Seqs, 6), (Rows, 3), (PEEK, 1)], &dev).unwrap();
     let cmt2 = &peek2.steps[peek2.commit().start];
     assert_eq!(cuda_entry(cmt2.kernel.source()), "cf_rows_commit");
 
     // Dilated multi-row convs keep conv_rows_cuda.
-    let g_dil = build_graph(&Case::new(2048, 4, 3, 0, None, true));
+    let g_dil = build_graph(&Case(2048, 4, 3, 0, None, true));
     let plan_dil = lower(&g_dil, 0, &[(Seqs, 6), (Rows, 2)], &dev).unwrap();
     assert_eq!(
         cuda_entry(plan_dil.steps[0].kernel.source()),
@@ -217,7 +175,7 @@ fn row1_lowering_and_guards() {
     let bf16_act = dev
         .clone()
         .pinned(Pins::all(BF16_FORM).activations(BF16_FORM));
-    let g_v = build_graph(&Case::new(2048, 4, 1, 0, None, true));
+    let g_v = build_graph(&Case(2048, 4, 1, 0, None, true));
     let plan_bf16 = lower(&g_v, 0, &[(Seqs, 6), (Rows, 1)], &bf16_act).unwrap();
     assert_eq!(plan_bf16.steps.len(), 1);
     assert_eq!(
@@ -226,28 +184,25 @@ fn row1_lowering_and_guards() {
     );
 
     // Non-128-aligned width declines fused RMS cleanly.
-    let g_bad = build_graph(&Case::new(192, 4, 1, 64, None, true));
+    let g_bad = build_graph(&Case(192, 4, 1, 64, None, true));
     assert!(lower(&g_bad, 0, &[(Seqs, 6), (Rows, 1)], &dev).is_err());
 }
 
 #[test]
 fn fused_live_parity() {
-    if picked() != Some(Backend::Cuda) {
-        return;
-    }
-    let Some(settings) = runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)) else {
+    let Some(settings) = cuda_run() else {
         return;
     };
     let sc = Some(128f32.sqrt().recip());
     let cases = [
-        Case::new(256, 4, 1, 0, None, false),
-        Case::new(256, 4, 1, 0, None, true),
-        Case::new(256, 4, 3, 0, None, true),
-        Case::new(256, 3, 2, 0, None, true),
-        Case::new(256, 4, 1, 128, None, false),
-        Case::new(256, 4, 1, 128, sc, true),
-        Case::new(256, 4, 1, 64, sc, false),
-        Case::new(260, 4, 1, 0, None, true),
+        Case(256, 4, 1, 0, None, false),
+        Case(256, 4, 1, 0, None, true),
+        Case(256, 4, 3, 0, None, true),
+        Case(256, 3, 2, 0, None, true),
+        Case(256, 4, 1, 128, None, false),
+        Case(256, 4, 1, 128, sc, true),
+        Case(256, 4, 1, 64, sc, false),
+        Case(260, 4, 1, 0, None, true),
     ];
 
     // Single rows, then batches with repeats and restarts.
@@ -274,20 +229,15 @@ fn fused_live_parity() {
     for c in cases {
         let g = build_graph(&c);
         let base_dev = Device::guess(&settings);
-        let dev = if c.bf16_w {
+        let dev = if c.5 {
             base_dev.pinned(Pins::all(BF16_FORM))
         } else {
             base_dev
         };
-        let mut rng = Noise(0xC04F_0001 ^ (c.width << 8) ^ (c.rms << 2) ^ u64::from(c.dil));
-        let static_w = c.bf16_w.then(|| {
-            let vals: Vec<f32> = (0..(c.width * c.taps) as usize)
-                .map(|_| rng.draw())
-                .collect();
-            Tensor::f32(
-                vec![c.width as usize, c.taps as usize],
-                BF16_FORM.roundtrip(&vals),
-            )
+        let mut rng = Noise(0xC04F_0001 ^ (c.0 << 8) ^ (c.3 << 2) ^ u64::from(c.2));
+        let static_w = c.5.then(|| {
+            let vals: Vec<f32> = (0..(c.0 * c.1) as usize).map(|_| rng.draw()).collect();
+            Tensor::f32(vec![c.0 as usize, c.1 as usize], BF16_FORM.roundtrip(&vals))
         });
         // Favor the fused rule so long batches run it too.
         let dev = dev.favoring("conv_silu_rms_cuda");
@@ -298,42 +248,39 @@ fn fused_live_parity() {
             runner.load(0, w.view()).unwrap();
         }
         let mut store = Store::default();
-        let tol = if c.bf16_w { 1e-3 } else { 1e-4 };
+        let tol = if c.5 { 1e-3 } else { 1e-4 };
         for (si, &batch) in steps.iter().enumerate() {
             // Dilated or odd-tap multi-row batches lower to conv_rows_cuda.
-            if batch.len() > 1 && (c.taps != 4 || c.dil != 1) {
+            if batch.len() > 1 && (c.1 != 4 || c.2 != 1) {
                 continue;
             }
             let plan = plan_at(batch.len());
-            if c.rms > 0 && c.taps == 4 && c.dil == 1 {
+            if c.3 > 0 && c.1 == 4 && c.2 == 1 {
                 let fused = |p: &tessera_lower::Plan| {
                     p.steps.iter().any(|s| s.rule == "conv_silu_rms_cuda")
                 };
-                assert!(fused(&plan), "w={} rms={} batch={batch:?}", c.width, c.rms);
+                assert!(fused(&plan), "w={} rms={} batch={batch:?}", c.0, c.3);
                 // At `walk_rows` rows the walk declines the site.
                 if batch.len() > 1 {
-                    let mut walk = dev.clone();
-                    let knob = format!("conv_silu_rms_cuda:walk_rows={}", batch.len());
-                    walk.knobs.parse(&knob).unwrap();
-                    let rows = (Rows, batch.len() as u64);
-                    let walked = lower(&g, 0, &[(Seqs, 6), rows], &walk);
+                    let walk = common::with_knobs(
+                        &dev,
+                        &[&format!("conv_silu_rms_cuda:walk_rows={}", batch.len())],
+                    );
+                    let walked = lower(&g, 0, &[(Seqs, 6), (Rows, batch.len() as u64)], &walk);
                     assert!(walked.map_or(true, |p| !fused(&p)));
                 }
             }
             runner.replan(&plan).unwrap();
             let inp = make_inputs(batch, &c, &mut rng);
             let expected = run_kept(&g, static_w.as_slice(), &mut store, 0, &inp).unwrap();
-            let views: Vec<_> = inp.iter().map(Tensor::view).collect();
-            let actual = runner.run(&views).unwrap().remove(0);
+            let actual = run1(runner.as_mut(), &inp);
             let diff = max_abs_diff(actual.floats().unwrap(), expected[0].floats().unwrap());
             assert!(
                 diff < tol,
-                "w={} taps={} dil={} rms={} bf16={} step={si} diff={diff:e}",
-                c.width,
-                c.taps,
-                c.dil,
-                c.rms,
-                c.bf16_w
+                "w={} rms={} bf16={} step={si} diff={diff:e}",
+                c.0,
+                c.3,
+                c.5
             );
         }
     }
@@ -341,20 +288,10 @@ fn fused_live_parity() {
 
 #[test]
 fn fused_peek_commit() {
-    if picked() != Some(Backend::Cuda) {
-        return;
-    }
-    let Some(settings) = runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)) else {
+    let Some(settings) = cuda_run() else {
         return;
     };
-    let c = Case {
-        width: 256,
-        taps: 4,
-        dil: 1,
-        rms: 128,
-        scale: Some(128f32.sqrt().recip()),
-        bf16_w: false,
-    };
+    let c = Case(256, 4, 1, 128, Some(128f32.sqrt().recip()), false);
     let g = build_graph(&c);
     let dev = Device::guess(&settings);
     // Peek `rows` rows from position 3, commit `keep`.
@@ -369,8 +306,7 @@ fn fused_peek_commit() {
         for pos in 0..3u32 {
             let inp = make_inputs(&[(0, pos)], &c, &mut rng);
             let want = run_kept(&g, &[], &mut store, 0, &inp).unwrap();
-            let vs: Vec<_> = inp.iter().map(Tensor::view).collect();
-            let got = runner.run(&vs).unwrap().remove(0);
+            let got = run1(runner.as_mut(), &inp);
             assert!(max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap()) < 1e-4);
         }
 
@@ -388,7 +324,7 @@ fn fused_peek_commit() {
             runner.bind(COMMIT, commit);
             runner.submit(cmt).unwrap();
         }
-        let (n, wd) = (keep as usize, c.width as usize);
+        let (n, wd) = (keep as usize, c.0 as usize);
         let x = accept_inp[0].floats().unwrap()[..n * wd].to_vec();
         let kept = vec![
             Tensor::f32(vec![n, wd], x),
@@ -402,8 +338,7 @@ fn fused_peek_commit() {
         runner.replan(&store_plan).unwrap();
         let next_inp = make_inputs(&[(0, 3 + keep)], &c, &mut rng);
         let want_next = run_kept(&g, &[], &mut store, 0, &next_inp).unwrap();
-        let nv: Vec<_> = next_inp.iter().map(Tensor::view).collect();
-        let got_next = runner.run(&nv).unwrap().remove(0);
+        let got_next = run1(runner.as_mut(), &next_inp);
         let diff = max_abs_diff(got_next.floats().unwrap(), want_next[0].floats().unwrap());
         assert!(diff < 1e-4, "rows={rows} post-commit diff={diff:e}");
     }
@@ -411,13 +346,10 @@ fn fused_peek_commit() {
 
 #[test]
 fn row1_large_scale_finite() {
-    if picked() != Some(Backend::Cuda) {
-        return;
-    }
-    let Some(s) = runs().into_iter().find(|r| r.gpu() == Some(Backend::Cuda)) else {
+    let Some(s) = cuda_run() else {
         return;
     };
-    let c = Case::new(256, 4, 1, 128, Some(3e38), false);
+    let c = Case(256, 4, 1, 128, Some(3e38), false);
     let g = build_graph(&c);
     let dev = Device::guess(&s);
     let plan = lower(&g, 0, &[(Seqs, 6), (Rows, 1)], &dev).unwrap();
@@ -425,27 +357,26 @@ fn row1_large_scale_finite() {
     assert_eq!(plan.steps[0].kernel.name(), "conv_silu_rms_cuda");
 
     // Keep large scale finite without inv * scale overflow.
-    let mut w_vals = vec![0.0f32; (c.width * c.taps) as usize];
-    for ch in 0..c.width as usize {
-        w_vals[ch * c.taps as usize + (c.taps as usize - 1)] = 1.0;
+    let (w, t) = (c.0 as usize, c.1 as usize);
+    let mut w_vals = vec![0.0f32; w * t];
+    for ch in 0..w {
+        w_vals[ch * t + (t - 1)] = 1.0;
     }
-    let x_t = Tensor::f32(vec![1, c.width as usize], vec![1.0; c.width as usize]);
-    let w_t = Tensor::f32(vec![c.width as usize, c.taps as usize], w_vals);
-    let sl_t = Tensor::u32(vec![1], vec![0]);
-    let ps_t = Tensor::u32(vec![1], vec![0]);
-    let inp = vec![x_t, w_t, sl_t, ps_t];
+    let inp = vec![
+        Tensor::f32(vec![1, w], vec![1.0; w]),
+        Tensor::f32(vec![w, t], w_vals),
+        Tensor::u32(vec![1], vec![0]),
+        Tensor::u32(vec![1], vec![0]),
+    ];
 
     let mut store = Store::default();
     let want = run_kept(&g, &[], &mut store, 0, &inp).unwrap();
     let mut runner = open(plan, &s).unwrap();
-    let vs: Vec<_> = inp.iter().map(Tensor::view).collect();
-    let got = runner.run(&vs).unwrap().remove(0);
-
-    let g_vals = got.floats().unwrap();
-    let w_ref = want[0].floats().unwrap();
+    let got = run1(runner.as_mut(), &inp);
+    let (g_vals, w_ref) = (got.floats().unwrap(), want[0].floats().unwrap());
     assert!(
         g_vals.iter().all(|v| v.is_finite()),
-        "expected finite output for large scale, got {:?}",
+        "got {:?}",
         &g_vals[..4]
     );
     let max_rel = g_vals
@@ -455,45 +386,32 @@ fn row1_large_scale_finite() {
         .fold(0.0f32, f32::max);
     assert!(
         max_rel < 1e-5,
-        "large-scale row1 rms mismatch: max_rel={max_rel:e} got={} want={}",
+        "max_rel={max_rel:e} got={} want={}",
         g_vals[0],
         w_ref[0]
     );
 }
 
-fn build_tri_graph(wq: u64, wk: u64, wv: u64, rms: u64, bf16_w: bool) -> Graph {
+fn build_tri_graph(wq: u64, wk: u64, wv: u64, rms: u64) -> Graph {
     let m = Model::new(vec![Dim::bounded(Seqs, 6), Dim::bounded(Rows, 16)]);
-    let rows_dim: DimExpr = Rows.into();
-    let port = |role, ty| Port { role, ty };
+    let r: DimExpr = Rows.into();
+    let p = |role, sh, dt| Port {
+        role,
+        ty: TensorType::new(sh, dt),
+    };
     let ins = m.entry_many(
         EntryKind::Step,
         &[
-            port(
-                Role::Tokens,
-                TensorType::new(vec![rows_dim.clone(), wq.into()], DType::F32),
-            ),
-            port(
-                Role::Tokens,
-                TensorType::new(vec![rows_dim.clone(), wk.into()], DType::F32),
-            ),
-            port(
-                Role::Tokens,
-                TensorType::new(vec![rows_dim.clone(), wv.into()], DType::F32),
-            ),
-            port(
-                Role::Slots,
-                TensorType::new(vec![rows_dim.clone()], DType::U32),
-            ),
-            port(
-                Role::Positions,
-                TensorType::new(vec![rows_dim.clone()], DType::U32),
-            ),
+            p(Role::Tokens, vec![r.clone(), wq.into()], DType::F32),
+            p(Role::Tokens, vec![r.clone(), wk.into()], DType::F32),
+            p(Role::Tokens, vec![r.clone(), wv.into()], DType::F32),
+            p(Role::Slots, vec![r.clone()], DType::U32),
+            p(Role::Positions, vec![r.clone()], DType::U32),
         ],
     );
-    let mk_w = |name: &str, w: u64| {
-        let _ = bf16_w;
+    let mk_w = |nm: &str, w: u64| {
         m.weight(
-            &[PathSeg::Field(name.into())],
+            &[PathSeg::Field(nm.into())],
             TensorType::new(vec![w.into(), 4u64.into()], DType::F32),
         )
     };
@@ -506,20 +424,22 @@ fn build_tri_graph(wq: u64, wk: u64, wv: u64, rms: u64, bf16_w: bool) -> Graph {
     let (cwq, cwk, cwv) = (mk_w("cq", wq), mk_w("ck", wk), mk_w("cv", wv));
     let (kq, kk, kv) = (mk_k(wq), mk_k(wk), mk_k(wv));
     let ids = [&ins[3], &ins[4]];
-    let q_m = ins[0].conv_rows_dynamic(&cwq, 1, &kq, ids).act(Act::Silu);
-    let k_m = ins[1].conv_rows_dynamic(&cwk, 1, &kk, ids).act(Act::Silu);
-    let v_m = ins[2].conv_rows_dynamic(&cwv, 1, &kv, ids).act(Act::Silu);
-    let q = q_m
-        .reshape(vec![rows_dim.clone(), (wq / rms).into(), rms.into()])
+    let q = ins[0]
+        .conv_rows_dynamic(&cwq, 1, &kq, ids)
+        .act(Act::Silu)
+        .reshape(vec![r.clone(), (wq / rms).into(), rms.into()])
         .rms(1e-6 / rms as f32);
-    let k = k_m
-        .reshape(vec![rows_dim.clone(), (wk / rms).into(), rms.into()])
+    let k = ins[1]
+        .conv_rows_dynamic(&cwk, 1, &kk, ids)
+        .act(Act::Silu)
+        .reshape(vec![r.clone(), (wk / rms).into(), rms.into()])
         .rms(1e-6 / rms as f32)
         .scale((rms as f32).sqrt().recip());
-    let v = v_m.reshape(vec![rows_dim, (wv / rms).into(), rms.into()]);
-    let oq = q.add(&q);
-    let ok = k.add(&k);
-    let ov = v.add(&v);
+    let v = ins[2]
+        .conv_rows_dynamic(&cwv, 1, &kv, ids)
+        .act(Act::Silu)
+        .reshape(vec![r, (wv / rms).into(), rms.into()]);
+    let (oq, ok, ov) = (q.add(&q), k.add(&k), v.add(&v));
     m.finish([
         (Role::Logits, &oq),
         (Role::Logits, &ok),
@@ -529,11 +449,10 @@ fn build_tri_graph(wq: u64, wk: u64, wv: u64, rms: u64, bf16_w: bool) -> Graph {
 
 #[test]
 fn tri_selection() {
-    let mut plat = Platform::assumed(Limits::assumed());
-    plat.backend = "cuda".into();
-    plat.arch = "sm_120".into();
-    plat.units = 170;
-    plat.bandwidth = 1792e9;
+    let plat = Platform {
+        units: 170,
+        ..common::test_platform("cuda", "sm_120", 96 * 1024)
+    };
     let cases = [
         (false, 1, "cf_row1_tri_f32"),
         (true, 1, "cf_row1_tri_bf16"),
@@ -541,7 +460,7 @@ fn tri_selection() {
         (true, 4, "cf_rows_tri_bf16"),
     ];
     for (bf16_w, rows, want) in cases {
-        let g = build_tri_graph(2048, 2048, 4096, 128, bf16_w);
+        let g = build_tri_graph(2048, 2048, 4096, 128);
         let mut dev = Device::default().on(plat.clone());
         if bf16_w {
             dev = dev.pinned(Pins::all(BF16_FORM));
@@ -557,16 +476,13 @@ fn tri_selection() {
 
 #[test]
 fn tri_parity() {
-    if picked() != Some(Backend::Cuda) {
-        return;
-    }
-    let Some(s) = runs().into_iter().find(|r| r.gpu() == Some(Backend::Cuda)) else {
+    let Some(s) = cuda_run() else {
         return;
     };
     let mut rng = Noise(0xC047_3333);
     for bf16_w in [false, true] {
         let (wq, wk, wv, rms) = (512usize, 512usize, 1024usize, 128usize);
-        let g = build_tri_graph(wq as u64, wk as u64, wv as u64, rms as u64, bf16_w);
+        let g = build_tri_graph(wq as u64, wk as u64, wv as u64, rms as u64);
         let mut dev = Device::guess(&s);
         if bf16_w {
             dev = dev.pinned(Pins::all(BF16_FORM));
@@ -576,8 +492,7 @@ fn tri_parity() {
             assert!(
                 plan.steps
                     .iter()
-                    .any(|st| st.kernel.name().contains("conv_silu_tri_cuda")),
-                "expected conv_silu_tri_cuda at rows={rows}"
+                    .any(|st| st.kernel.name().contains("conv_silu_tri_cuda"))
             );
             plan
         };
@@ -585,26 +500,17 @@ fn tri_parity() {
         let mut ref_w = Vec::new();
         for (idx, w) in [wq, wk, wv].into_iter().enumerate() {
             let vals: Vec<f32> = (0..w * 4).map(|_| rng.draw() * 0.5).collect();
-            if bf16_w {
-                let packed = BF16_FORM.pack(&vals);
-                ref_w.push(Tensor::f32(vec![w, 4], BF16_FORM.unpack_all(&packed)));
-                runner
-                    .load_weight(
-                        idx as u32,
-                        &tessera_lower::Weight::Packed(BF16_FORM, packed),
-                    )
-                    .unwrap();
+            let (form, packed, ref_v) = if bf16_w {
+                let p = BF16_FORM.pack(&vals);
+                let u = BF16_FORM.unpack_all(&p);
+                (BF16_FORM, p, u)
             } else {
-                let t = Tensor::f32(vec![w, 4], vals.clone());
-                ref_w.push(t);
-                let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-                runner
-                    .load_weight(
-                        idx as u32,
-                        &tessera_lower::Weight::Packed(tessera_lower::form::F32_FORM, bytes),
-                    )
-                    .unwrap();
-            }
+                let b: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+                (tessera_lower::form::F32_FORM, b, vals)
+            };
+            ref_w.push(Tensor::f32(vec![w, 4], ref_v));
+            let wt = tessera_lower::Weight::Packed(form, packed);
+            runner.load_weight(idx as u32, &wt).unwrap();
         }
         let mut store = Store::default();
         let batches: &[&[(u32, u32)]] = &[
@@ -636,11 +542,77 @@ fn tri_parity() {
             let got = runner.run(&vs).unwrap();
             for (oi, (gt, wt)) in got.iter().zip(want.iter()).enumerate() {
                 let diff = max_abs_diff(gt.floats().unwrap(), wt.floats().unwrap());
-                assert!(
-                    diff < 1e-4,
-                    "tri bf16_w={bf16_w} batch={batch:?} oi={oi}: diff={diff:e}"
-                );
+                assert!(diff < 1e-4, "tri bf16_w={bf16_w} oi={oi}: diff={diff:e}");
             }
         }
+    }
+}
+
+#[test]
+fn row1_knobs() {
+    let cu_src = include_str!("../src/conv/conv_fused.cu");
+    assert_eq!(tessera_lower::module::bare_bounds(cu_src, Backend::Cuda), 0);
+    assert!(tessera_lower::knob_faults().is_empty());
+    let (dev, rule) = (synthetic_cuda_device(), "conv_silu_rms_cuda");
+    let bad = [
+        "conv_silu_rms_cuda:min_blocks=0",
+        "conv_silu_rms_cuda:min_blocks=17",
+        "conv_silu_rms_cuda:tri=2",
+    ];
+    common::assert_bad_knobs(&dev, &bad);
+    let kt = |g, sizes, name| common::KnobTarget::new(g, sizes, &dev, Backend::Cuda, rule, name);
+
+    // Single conv and its PEEK commit twin honor min_blocks.
+    let g1 = build_graph(&Case(2048, 4, 1, 128, None, true));
+    let sz1 = [(Seqs, 6), (Rows, 1)];
+    let mb4 = ["conv_silu_rms_cuda:min_blocks=4"];
+    kt(&g1, &sz1, None).check_prefix(&mb4, "#define CF_MIN_BLOCKS 4\n", true);
+    let sz_pk = [(Seqs, 6), (Rows, 1), (PEEK, 1)];
+    let p0 = lower(&g1, 0, &sz_pk, &dev).unwrap();
+    let p1 = lower(&g1, 0, &sz_pk, &common::with_knobs(&dev, &mb4)).unwrap();
+    let (c0, c1) = (&p0.steps[p0.commit().start], &p1.steps[p1.commit().start]);
+    let fsrc = |s: &tessera_lower::Step| common::fixed_src(s.kernel.source(), Backend::Cuda);
+    assert_eq!(&*c1.kernel.entry(), "cf_row1_commit");
+    assert!(!fsrc(c0).starts_with("#define CF_MIN_BLOCKS"));
+    assert!(fsrc(c1).starts_with("#define CF_MIN_BLOCKS 4\n"));
+    assert_ne!(c0.kernel.load_key(), c1.kernel.load_key());
+
+    // Tri conv honors min_blocks and tri=0 disables tri fusion.
+    let g_tri = build_tri_graph(2048, 2048, 4096, 128);
+    let sz_tri = [(Seqs, 2), (Rows, 1)];
+    let tri_nm = Some("conv_silu_tri_cuda_bf16");
+    let mb6 = ["conv_silu_rms_cuda:min_blocks=6"];
+    kt(&g_tri, &sz_tri, tri_nm).check_prefix(&mb6, "#define CF_MIN_BLOCKS 6\n", true);
+    let d_nt = common::with_knobs(&dev, &["conv_silu_rms_cuda:tri=0"]);
+    let p_nt = lower(&g_tri, 0, &sz_tri, &d_nt).unwrap();
+    assert!(
+        p_nt.steps
+            .iter()
+            .all(|s| !s.kernel.name().starts_with("conv_silu_tri_cuda"))
+    );
+    assert_eq!(p_nt.steps.iter().filter(|s| s.rule == rule).count(), 3);
+
+    // Plan Rows=4 drives rows= and chip= scoping.
+    let g_f1 = build_graph_rows(&Case(2048, 4, 1, 128, None, true), Some(1));
+    let sz_fix = [(Seqs, 6), (Rows, 4)];
+    kt(&g_f1, &sz_fix, None).check_scoped(
+        "conv_silu_rms_cuda:min_blocks=3",
+        "#define CF_MIN_BLOCKS 3\n",
+        &[
+            ("rows=4..4,chip=sm_121", true),
+            ("rows=1..1,chip=sm_121", false),
+            ("rows=4..4,chip=sm_89", false),
+        ],
+    );
+    let g_f2 = build_graph_rows(&Case(2048, 4, 1, 128, None, true), Some(2));
+    for (tail, want) in [
+        ("rows=4..4,chip=sm_121", false),
+        ("rows=2..2,chip=sm_121", true),
+        ("rows=4..4,chip=sm_89", true),
+    ] {
+        let d = common::with_knobs(&dev, &[&format!("{rule}:walk_rows=2,{tail}")]);
+        let fused =
+            lower(&g_f2, 0, &sz_fix, &d).is_ok_and(|p| p.steps.iter().any(|s| s.rule == rule));
+        assert_eq!(fused, want, "{tail}");
     }
 }

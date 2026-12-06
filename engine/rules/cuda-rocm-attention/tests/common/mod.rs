@@ -1,10 +1,11 @@
-//! Graph builders shared by the ROCm attention tests.
+//! Graph builders and knob helpers for attention tests.
 
+use tessera_gpukit::backend::Backend;
 use tessera_gpukit::platform::{Asked, Platform};
-use tessera_graph::DimName::{Context, HeadDim, Heads, KvHeads, Rows, Seqs};
+use tessera_graph::DimName::{self, Context, HeadDim, Heads, KvHeads, Rows, Seqs};
 use tessera_graph::{DType, Dim, DimExpr, EntryKind, Graph, Mask, Port, Role, TensorType};
 use tessera_interp::{Tensor, run};
-use tessera_lower::{Limits, Plan, Settings};
+use tessera_lower::{Device, Limits, Plan, Settings, Source, Step, lower};
 use tessera_run::open;
 use tessera_testkit::{cosine_f32, max_abs_diff};
 use tessera_trace::Model;
@@ -46,79 +47,15 @@ pub fn kept_graph_sunk_dim(mask: Mask, context: u64, rows: u64, dim: u64, sunk: 
     kept_graph_seqs(2, mask, context, rows, dim, sunk)
 }
 
-/// Kept-KV attention over `seqs` slots.
-#[allow(dead_code)]
-pub fn kept_graph_seqs(
+fn kept_graph_scaled(
     seqs: u64,
     mask: Mask,
-    context: u64,
+    ctx: u64,
     rows: u64,
     dim: u64,
     sunk: bool,
+    mult: u64,
 ) -> Graph {
-    let m = Model::new(vec![
-        Dim::fixed(Seqs, seqs),
-        Dim::bounded(Context, context),
-        Dim::bounded(Rows, rows),
-        Dim::fixed(Heads, 24),
-        Dim::fixed(KvHeads, 8),
-        Dim::fixed(HeadDim, dim),
-    ]);
-    let q_p = Port {
-        role: Role::Tokens,
-        ty: TensorType::new([Rows, Heads, HeadDim], DType::F32),
-    };
-    let kv_p = Port {
-        role: Role::Tokens,
-        ty: TensorType::new([Rows, KvHeads, HeadDim], DType::F32),
-    };
-    let id_p = |role| Port {
-        role,
-        ty: TensorType::new([Rows], DType::U32),
-    };
-    let kept = TensorType::new([Seqs, Context, KvHeads, HeadDim], DType::F32);
-    let (kk, vk) = (m.kept(kept.clone()), m.kept(kept));
-    let scale = (dim as f32).sqrt().recip();
-    let out = if sunk {
-        let si_p = Port {
-            role: Role::Tokens,
-            ty: TensorType::new([Rows, Heads], DType::F32),
-        };
-        let [q, k, v, sl, po, si] = m.entry(
-            EntryKind::Step,
-            [
-                q_p,
-                kv_p.clone(),
-                kv_p,
-                id_p(Role::Slots),
-                id_p(Role::Positions),
-                si_p,
-            ],
-        );
-        let by = [&sl, &po];
-        let (ka, va) = (k.append(&kk, by), v.append(&vk, by));
-        m.attend_rows_biased(mask, scale, [&q, &ka, &va], by, None, [Some(&si), None])
-    } else {
-        let [q, k, v, sl, po] = m.entry(
-            EntryKind::Step,
-            [
-                q_p,
-                kv_p.clone(),
-                kv_p,
-                id_p(Role::Slots),
-                id_p(Role::Positions),
-            ],
-        );
-        let by = [&sl, &po];
-        let (ka, va) = (k.append(&kk, by), v.append(&vk, by));
-        m.attend_rows(mask, scale, [&q, &ka, &va], by, None)
-    };
-    m.finish([(Role::Logits, &out)])
-}
-
-/// Kept-KV attention with `2 * Rows` query/KV tokens.
-#[allow(dead_code)]
-pub fn doubled_kept_graph(seqs: u64, ctx: u64, rows: u64, dim: u64) -> Graph {
     let m = Model::new(vec![
         Dim::fixed(Seqs, seqs),
         Dim::bounded(Context, ctx),
@@ -127,32 +64,62 @@ pub fn doubled_kept_graph(seqs: u64, ctx: u64, rows: u64, dim: u64) -> Graph {
         Dim::fixed(KvHeads, 8),
         Dim::fixed(HeadDim, dim),
     ]);
-    let r = DimExpr::Mul(Box::new(Rows.into()), Box::new(2u64.into()));
-    let tok = |shape| Port {
-        role: Role::Tokens,
-        ty: TensorType::new(shape, DType::F32),
+    let r: DimExpr = if mult == 1 {
+        Rows.into()
+    } else {
+        DimExpr::Mul(Box::new(Rows.into()), Box::new(mult.into()))
     };
-    let idx = |role| Port {
+    let tok = |sh| Port {
+        role: Role::Tokens,
+        ty: TensorType::new(sh, DType::F32),
+    };
+    let id = |role| Port {
         role,
         ty: TensorType::new(vec![r.clone()], DType::U32),
     };
+    let q_p = tok(vec![r.clone(), Heads.into(), HeadDim.into()]);
+    let kv_p = tok(vec![r.clone(), KvHeads.into(), HeadDim.into()]);
     let kept = TensorType::new([Seqs, Context, KvHeads, HeadDim], DType::F32);
     let (kk, vk) = (m.kept(kept.clone()), m.kept(kept));
-    let [q, k, v, sl, po] = m.entry(
-        EntryKind::Step,
-        [
-            tok(vec![r.clone(), Heads.into(), HeadDim.into()]),
-            tok(vec![r.clone(), KvHeads.into(), HeadDim.into()]),
-            tok(vec![r.clone(), KvHeads.into(), HeadDim.into()]),
-            idx(Role::Slots),
-            idx(Role::Positions),
-        ],
-    );
-    let by = [&sl, &po];
-    let (ka, va) = (k.append(&kk, by), v.append(&vk, by));
-    let scale = (dim as f32).sqrt().recip();
-    let out = m.attend_rows(Mask::Causal, scale, [&q, &ka, &va], by, None);
+    let sc = (dim as f32).sqrt().recip();
+    let mut ports = vec![
+        q_p,
+        kv_p.clone(),
+        kv_p,
+        id(Role::Slots),
+        id(Role::Positions),
+    ];
+    if sunk {
+        ports.push(tok(vec![r, Heads.into()]));
+    }
+    let ins = m.entry_many(EntryKind::Step, &ports);
+    let by = [&ins[3], &ins[4]];
+    let (ka, va) = (ins[1].append(&kk, by), ins[2].append(&vk, by));
+    let out = if sunk {
+        m.attend_rows_biased(
+            mask,
+            sc,
+            [&ins[0], &ka, &va],
+            by,
+            None,
+            [Some(&ins[5]), None],
+        )
+    } else {
+        m.attend_rows(mask, sc, [&ins[0], &ka, &va], by, None)
+    };
     m.finish([(Role::Logits, &out)])
+}
+
+/// Kept-KV attention over `seqs` slots.
+#[allow(dead_code)]
+pub fn kept_graph_seqs(s: u64, m: Mask, c: u64, r: u64, d: u64, sunk: bool) -> Graph {
+    kept_graph_scaled(s, m, c, r, d, sunk, 1)
+}
+
+/// Kept-KV attention with `2 * Rows` query/KV tokens.
+#[allow(dead_code)]
+pub fn doubled_kept_graph(seqs: u64, ctx: u64, rows: u64, dim: u64) -> Graph {
+    kept_graph_scaled(seqs, Mask::Causal, ctx, rows, dim, false, 2)
 }
 
 /// Runs `plan` and the interpreter on `g`: (cosine, max diff).
@@ -173,4 +140,107 @@ pub fn compare(
     let got = runner.run(&views).unwrap().remove(0);
     let (got, want) = (got.floats().unwrap(), want[0].floats().unwrap());
     (cosine_f32(got, want), max_abs_diff(got, want))
+}
+
+/// Fixed backend source text of `src`.
+#[allow(dead_code)]
+pub fn fixed_src(src: Source, be: Backend) -> &'static str {
+    match src {
+        Source::Fixed { text, .. } => text[be],
+        Source::Made(_) => "",
+    }
+}
+
+/// Clones `base` and parses every knob override in `specs`.
+#[allow(dead_code)]
+pub fn with_knobs(base: &Device, specs: &[&str]) -> Device {
+    let mut d = base.clone();
+    for s in specs {
+        d.knobs.parse(s).unwrap();
+    }
+    d
+}
+
+/// Asserts every invalid knob spec in `specs` fails to parse.
+#[allow(dead_code)]
+pub fn assert_bad_knobs(base: &Device, specs: &[&str]) {
+    let mut d = base.clone();
+    for s in specs {
+        assert!(d.knobs.parse(s).is_err(), "{s}");
+    }
+}
+
+/// Finds first step matching `rule` and optional kernel `name`.
+#[allow(dead_code)]
+pub fn find_step<'a>(plan: &'a Plan, rule: &str, name: Option<&str>) -> &'a Step {
+    plan.steps
+        .iter()
+        .find(|s| s.rule == rule && name.is_none_or(|n| s.kernel.name() == n))
+        .unwrap_or_else(|| panic!("missing step rule={rule} name={name:?}"))
+}
+
+/// Target graph, sizes, device, and step selector for knob tests.
+#[allow(dead_code)]
+pub struct KnobTarget<'a> {
+    pub g: &'a Graph,
+    pub sizes: &'a [(DimName, u64)],
+    pub base: &'a Device,
+    pub be: Backend,
+    pub rule: &'a str,
+    pub name: Option<&'a str>,
+}
+
+#[allow(dead_code)]
+impl<'a> KnobTarget<'a> {
+    pub fn new(
+        g: &'a Graph,
+        sizes: &'a [(DimName, u64)],
+        base: &'a Device,
+        be: Backend,
+        rule: &'a str,
+        name: Option<&'a str>,
+    ) -> Self {
+        Self {
+            g,
+            sizes,
+            base,
+            be,
+            rule,
+            name,
+        }
+    }
+
+    pub fn plan(&self, specs: &[&str]) -> Plan {
+        lower(self.g, 0, self.sizes, &with_knobs(self.base, specs)).unwrap()
+    }
+
+    /// Checks `prefix` and `load_key` change iff `hit`.
+    pub fn check_prefix(&self, specs: &[&str], prefix: &str, hit: bool) {
+        let (p0, p1) = (self.plan(&[]), self.plan(specs));
+        let (s0, s1) = (
+            find_step(&p0, self.rule, self.name),
+            find_step(&p1, self.rule, self.name),
+        );
+        let head = prefix
+            .split_whitespace()
+            .take(2)
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(!fixed_src(s0.kernel.source(), self.be).starts_with(&head));
+        let got = fixed_src(s1.kernel.source(), self.be).starts_with(prefix);
+        assert_eq!(got, hit, "{specs:?}");
+        assert_eq!(
+            s0.kernel.load_key() != s1.kernel.load_key(),
+            hit,
+            "{specs:?}"
+        );
+    }
+
+    /// Checks each `"{spec},{tail}"` against `prefix` and `load_key`.
+    pub fn check_scoped(&self, spec: &str, prefix: &str, cases: &[(&str, bool)]) {
+        for &(tail, hit) in cases {
+            let full = format!("{spec},{tail}");
+            self.check_prefix(&[&full], prefix, hit);
+        }
+    }
 }

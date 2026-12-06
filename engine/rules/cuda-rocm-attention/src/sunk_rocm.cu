@@ -444,8 +444,15 @@ TESSERA_FN void sunk_rocm_body(
 
 }  // namespace
 
+#ifdef ROCM_SUNK_WAVES
+#define ROCM_SUNK_BOUNDS(MIN_W) \
+    __launch_bounds__(SUNK_THREADS) __attribute__((amdgpu_waves_per_eu(ROCM_SUNK_WAVES, 16)))
+#else
+#define ROCM_SUNK_BOUNDS(MIN_W) __launch_bounds__(SUNK_THREADS, MIN_W)
+#endif
+
 #define ROCM_SUNK_ENTRY(NAME, DIM, FMT, REL, MIN_BLK)                                         \
-extern "C" __global__ __launch_bounds__(128, MIN_BLK) void NAME(                              \
+extern "C" __global__ ROCM_SUNK_BOUNDS(MIN_BLK) void NAME(                                    \
     const float* q, const u8* k_buf, const u8* v_buf,                                         \
     const u32* slots, const u32* positions, const float* sinks,                               \
     const float* rel_a, const u8* rel_b, const u32* page_table, float* out,                   \

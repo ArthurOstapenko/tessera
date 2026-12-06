@@ -1,11 +1,11 @@
 //! Zero-spill BF16 and F32 CUDA vector-decay gated delta rule.
 
 use tessera_device::{Backend, cuda_rule, needs};
-use tessera_graph::{DimName, Order};
+use tessera_graph::Order;
 use tessera_lower::form::{Load as Stored, writable};
 use tessera_lower::{
     Arg, ByBackend, Compute, Draft, GUESS, Keeping, Kernel, KernelRef, Launch, Load, Needs, Ops,
-    Read, Shape, Source, Step, T, Tree, load_key, module::Target, sites,
+    Read, Shape, Source, Step, T, Tree, load_key, plan_target, sites,
 };
 
 const KERNEL_DELTA: &str = include_str!("fast_delta.cu");
@@ -16,6 +16,7 @@ tessera_knobs::knob_table! {
     kernel "fast_delta_rows";
     wy_min_rows = 64, knob 32..=512;
     wy_min_blocks, knob 1..=4, unset;
+    rec_min_blocks, knob 1..=3, unset;
     v_split, knob 1..=16, dynamic;
     dec_min_blocks, knob 1..=8, unset;
 }
@@ -332,16 +333,16 @@ fn prep_launches(k: &FastDeltaPrep, step: &Step) -> Vec<Launch> {
     accepts = rec_accepts,
     emits = rec_emits,
     needs = delta_needs(37376, 128),
-    source = wy_source("tessera_fast_delta_rec", self.wy_min_blocks),
+    source = delta_source("tessera_fast_delta_rec", self.bound),
     launches = rec_launches,
     load = rec_load,
-    load_key = rec_load_key(self.site.seqs, &self.site, self.keeping, self.bf16_mask, self.wy_min_blocks),
+    load_key = rec_load_key(self.site.seqs, &self.site, self.keeping, self.bf16_mask, self.bound),
 )]
 struct FastDeltaRec {
     site: sites::Delta,
     keeping: Keeping,
     bf16_mask: u32,
-    wy_min_blocks: Option<usize>,
+    bound: Option<(&'static str, usize)>,
 }
 
 fn rec_accepts(k: &FastDeltaRec, input: usize, form: &dyn Stored) -> bool {
@@ -398,11 +399,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if plain_bf16(writable(tree.node(at).form))? {
         bf16_mask |= 1u32 << 5;
     }
-    let target = Target {
-        rows: tree.size(DimName::Rows).unwrap_or(site.rows.most() as u64),
-        chip: &tree.chip,
-    };
-    let tune = Tune::at(&tree.knobs, target);
+    let tune = Tune::at(&tree.knobs, plan_target(tree, site.rows.most()));
     let mut reads: Vec<Read> = site.reads.into_iter().map(Read::Node).collect();
     reads.extend([Read::Node(slots), Read::Node(positions)]);
     let keeping = tree.keeping();
@@ -411,6 +408,10 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         && tree.compute_at(at) == Compute::Bf16
     {
         let wy_min_blocks = tune.wy_min_blocks();
+        let rec_bound = tune
+            .rec_min_blocks()
+            .map(|v| ("FAST_DELTA_REC_BLK", v))
+            .or_else(|| wy_min_blocks.map(|v| ("FAST_DELTA_WY_BLK", v)));
         let scratch = site.rows.most().div_ceil(32).max(1) * site.heads * CHUNK_WORDS;
         let prep = FastDeltaPrep {
             site,
@@ -424,7 +425,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             site,
             keeping,
             bf16_mask,
-            wy_min_blocks,
+            bound: rec_bound,
         };
         return Some(vec![d0, Draft::new(rec, reads, site.out())]);
     }

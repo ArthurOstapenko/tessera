@@ -11,7 +11,7 @@ use tessera_graph::DimName::{HeadDim, Heads, Hidden, KvHeads, Rows, Seqs};
 use tessera_graph::{DType, Dim, DimExpr, EntryKind, Graph, Port, Role, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::BF16_FORM;
-use tessera_lower::{COMMIT, Compute, Device, PEEK, Pick, Pins, Plan, Shape, Source, Step, lower};
+use tessera_lower::{COMMIT, Compute, Device, PEEK, Pick, Pins, Plan, Shape, Step, lower};
 use tessera_run::{Run, open};
 use tessera_run_device::testing::runs;
 use tessera_testkit::graphs::ragged_delta;
@@ -65,15 +65,12 @@ fn delta_graph(seqs: u64, [h, kh, dk, dv]: [u64; 4], sc: u64, dt: DType) -> Grap
     m.finish([(Role::Logits, &out)])
 }
 
-fn src_of(src: Source) -> &'static str {
-    match src {
-        Source::Fixed { text, .. } => text[Backend::Cuda],
-        Source::Made(_) => "",
-    }
+fn src_of(s: &Step) -> &'static str {
+    common::fixed_src(s.kernel.source(), Backend::Cuda)
 }
 
 fn step_of<'a>(p: &'a Plan, name: &str) -> &'a Step {
-    p.steps.iter().find(|s| s.kernel.name() == name).unwrap()
+    common::find_step(p, "fast_delta_rows", Some(name))
 }
 
 fn grid_of(s: &Step) -> (usize, usize, usize) {
@@ -196,15 +193,15 @@ fn fast_delta_wy_knob() {
     let (p0, p1) = (low(&g, 64, &dev), low(&g, 64, &ovr));
     for nm in ["fast_delta_prep", "fast_delta_rec"] {
         let (a, b) = (step_of(&p0, nm), step_of(&p1, nm));
-        assert!(!src_of(a.kernel.source()).starts_with("#define FAST_DELTA_WY_BLK"));
-        assert!(src_of(b.kernel.source()).starts_with("#define FAST_DELTA_WY_BLK 4\n"));
+        assert!(!src_of(a).starts_with("#define FAST_DELTA_WY_BLK"));
+        assert!(src_of(b).starts_with("#define FAST_DELTA_WY_BLK 4\n"));
         assert_ne!(a.kernel.load_key(), b.kernel.load_key());
     }
 
     // Decode path ignores `wy_min_blocks` and respects `v_split`.
     let d0 = step_of(&low(&g, 4, &dev), "fast_delta_rows").clone();
     let d1 = step_of(&low(&g, 4, &ovr), "fast_delta_rows").clone();
-    assert!(!src_of(d1.kernel.source()).starts_with("#define FAST_DELTA_WY_BLK"));
+    assert!(!src_of(&d1).starts_with("#define FAST_DELTA_WY_BLK"));
     assert_eq!(d0.kernel.load_key(), d1.kernel.load_key());
     assert_eq!(grid_of(&d0), (8, 8, 64));
     for (spec, grid, def) in [
@@ -219,7 +216,7 @@ fn fast_delta_wy_knob() {
         let dv = with_knob(&dev, spec);
         let st = step_of(&low(&g, 4, &dv), "fast_delta_rows").clone();
         assert_eq!(grid_of(&st), grid);
-        assert!(src_of(st.kernel.source()).contains(def));
+        assert!(src_of(&st).contains(def));
         assert_ne!(st.kernel.load_key(), d0.kernel.load_key());
     }
     let sm75 = Device::default().on(common::test_platform("cuda", "sm_75", 48 * 1024));
@@ -242,8 +239,10 @@ fn fast_delta_wy_knob() {
     for (sc, hit) in [(32, true), (64, false)] {
         let d = with_knob(&dev, &format!("wy_min_blocks=4,rows={sc}..{sc}"));
         let prep = step_of(&low(&g2, 32, &d), "fast_delta_prep").clone();
-        let has = src_of(prep.kernel.source()).starts_with("#define FAST_DELTA_WY_BLK 4\n");
-        assert_eq!(has, hit);
+        assert_eq!(
+            src_of(&prep).starts_with("#define FAST_DELTA_WY_BLK 4\n"),
+            hit
+        );
     }
 
     // Live CUDA parity across decode, verify, peek, and odd V.
@@ -366,4 +365,67 @@ fn fast_delta_wy_knob() {
             chk(&got, &wn, wn.len(), lim, "shape");
         }
     }
+}
+
+#[test]
+fn fast_delta_rec_knob() {
+    let g = delta_graph(2, [4, 2, 128, 128], 1, DType::F32);
+    let dev = Device::default()
+        .on(common::test_platform("cuda", "sm_121", 96 * 1024))
+        .with_compute(Compute::Bf16);
+    let (r, pfx) = ("fast_delta_rows", "#define FAST_DELTA_REC_BLK 3\n");
+    common::assert_bad_knobs(
+        &dev,
+        &[
+            "fast_delta_rows:rec_min_blocks=0",
+            "fast_delta_rows:rec_min_blocks=4",
+        ],
+    );
+    let (sz_wy, sz_dec) = ([(Rows, 64)], [(Rows, 4)]);
+    let kt = |g, sizes, nm| common::KnobTarget::new(g, sizes, &dev, Backend::Cuda, r, Some(nm));
+    let sp = ["fast_delta_rows:rec_min_blocks=3"];
+    kt(&g, &sz_wy, "fast_delta_prep").check_prefix(&sp, pfx, false);
+    kt(&g, &sz_wy, "fast_delta_rec").check_prefix(&sp, pfx, true);
+    kt(&g, &sz_dec, "fast_delta_rows").check_prefix(&sp, pfx, false);
+
+    // sm_90 accepts rec_min_blocks=3, rejects 4, and preserves unset/WY fallback.
+    let sm90 = Device::default()
+        .on(common::test_platform("cuda", "sm_90", 96 * 1024))
+        .with_compute(Compute::Bf16);
+    common::assert_bad_knobs(&sm90, &["fast_delta_rows:rec_min_blocks=4"]);
+    let sm90_kt =
+        common::KnobTarget::new(&g, &sz_wy, &sm90, Backend::Cuda, r, Some("fast_delta_rec"));
+    sm90_kt.check_prefix(&sp, pfx, true);
+    sm90_kt.check_prefix(
+        &["fast_delta_rows:wy_min_blocks=4"],
+        "#define FAST_DELTA_WY_BLK 4\n",
+        true,
+    );
+
+    // rec_min_blocks overrides wy_min_blocks on rec while prep keeps wy.
+    let p_wy = lower(&g, 0, &sz_wy, &with_knob(&dev, "wy_min_blocks=4")).unwrap();
+    let d_both = with_knob(&dev, "wy_min_blocks=4;rec_min_blocks=1");
+    let p_both = lower(&g, 0, &sz_wy, &d_both).unwrap();
+    assert!(
+        src_of(step_of(&p_both, "fast_delta_prep")).starts_with("#define FAST_DELTA_WY_BLK 4\n")
+    );
+    let (rec_wy, rec_both) = (
+        step_of(&p_wy, "fast_delta_rec"),
+        step_of(&p_both, "fast_delta_rec"),
+    );
+    assert!(src_of(rec_both).starts_with("#define FAST_DELTA_REC_BLK 1\n"));
+    assert_ne!(rec_wy.kernel.load_key(), rec_both.kernel.load_key());
+
+    // Plan Rows=32 drives rows= and chip= scoping on 2*Rows graph.
+    let g2 = delta_graph(2, [4, 2, 128, 128], 2, DType::F32);
+    let sz2 = [(Rows, 32)];
+    kt(&g2, &sz2, "fast_delta_rec").check_scoped(
+        "fast_delta_rows:rec_min_blocks=2",
+        "#define FAST_DELTA_REC_BLK 2\n",
+        &[
+            ("rows=32..32,chip=sm_121", true),
+            ("rows=64..64,chip=sm_121", false),
+            ("rows=32..32,chip=sm_89", false),
+        ],
+    );
 }

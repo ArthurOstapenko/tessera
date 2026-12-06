@@ -656,3 +656,65 @@ fn cuda_sunk_fp8_knobs() {
         assert_eq!(launch.args.last(), Some(&Arg::count(want_extra)), "{spec}");
     }
 }
+
+#[test]
+fn sunk_bounds_knobs() {
+    let cu_src = include_str!("../src/sunk_cuda.cu");
+    let rc_src = include_str!("../src/sunk_rocm.cu");
+    assert_eq!(tessera_lower::module::bare_bounds(cu_src, Backend::Cuda), 0);
+    assert_eq!(tessera_lower::module::bare_bounds(rc_src, Backend::Rocm), 0);
+    let g128 = common::kept_graph_sunk_dim(Mask::Causal, 256, 256, 128, false);
+    let g256 = common::kept_graph_sunk_dim(Mask::Causal, 256, 256, 256, false);
+    let sz = [(Context, 128), (Rows, 128)];
+    let cu = |arch, kv| cuda_dev(cuda_gpu(arch), Compute::Bf16, kv);
+    let (cu_bf, cu_fp8, cu_80) = (
+        cu("sm_121", BF16_FORM),
+        cu("sm_121", FP8_FORM),
+        cu("sm_80", FP8_FORM),
+    );
+    let bad = [
+        "flash_sunk_cuda:min_blocks=0",
+        "flash_sunk_cuda:min_blocks=3",
+        "flash_sunk_rocm:waves_per_eu=0",
+        "flash_sunk_rocm:waves_per_eu=3",
+    ];
+    common::assert_bad_knobs(&cu_bf, &bad);
+    let kt = |g, sizes, base, be, rule| common::KnobTarget::new(g, sizes, base, be, rule, None);
+    let (mb1, p_cu) = ("flash_sunk_cuda:min_blocks=1", "#define CS_MIN_BLOCKS 1\n");
+    for (g, base, rule, hit) in [
+        (&g128, &cu_bf, "flash_sunk_cuda", true),
+        (&g256, &cu_fp8, "flash_sunk_cuda", true),
+        (&g256, &cu_80, "flash_sunk_cuda_fallback", true),
+        (&g128, &cu_fp8, "flash_sunk_cuda", false),
+    ] {
+        kt(g, &sz, base, Backend::Cuda, rule).check_prefix(&[mb1], p_cu, hit);
+    }
+    let rocm = Device::guess(&Settings::default()).on(rocm_rdna3());
+    let (w2, p_rc) = (
+        "flash_sunk_rocm:waves_per_eu=2",
+        "#define ROCM_SUNK_WAVES 2\n",
+    );
+    kt(&g128, &sz, &rocm, Backend::Rocm, "flash_sunk_rocm").check_prefix(&[w2], p_rc, true);
+
+    // Plan Rows=64 drives rows= and chip= scoping on 2*Rows graph.
+    let g2 = common::doubled_kept_graph(16, 256, 128, 128);
+    let sz2 = [(Context, 128), (Rows, 64), (Segments, 8)];
+    kt(&g2, &sz2, &cu_bf, Backend::Cuda, "flash_sunk_cuda").check_scoped(
+        mb1,
+        p_cu,
+        &[
+            ("rows=64..64,chip=sm_121", true),
+            ("rows=128..128,chip=sm_121", false),
+            ("rows=64..64,chip=sm_89", false),
+        ],
+    );
+    kt(&g2, &sz2, &rocm, Backend::Rocm, "flash_sunk_rocm").check_scoped(
+        w2,
+        p_rc,
+        &[
+            ("rows=64..64,chip=gfx1151", true),
+            ("rows=128..128,chip=gfx1151", false),
+            ("rows=64..64,chip=sm_89", false),
+        ],
+    );
+}

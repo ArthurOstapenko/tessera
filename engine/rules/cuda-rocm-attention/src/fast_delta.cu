@@ -10,6 +10,9 @@ constexpr u32 FAST_DELTA_WY_THREADS = 128u;
 #if !defined(FAST_DELTA_WY_BLK)
 #define FAST_DELTA_WY_BLK 2
 #endif
+#if !defined(FAST_DELTA_REC_BLK)
+#define FAST_DELTA_REC_BLK FAST_DELTA_WY_BLK
+#endif
 #if !defined(FAST_DELTA_DEC_WARPS)
 #define FAST_DELTA_DEC_WARPS 2
 #endif
@@ -430,7 +433,7 @@ extern "C" __global__ __launch_bounds__(FAST_DELTA_WY_THREADS, FAST_DELTA_WY_BLK
 }
 
 // Pass 2: 4-way V-split Blackwell Tensor-Core inter-chunk state recurrence.
-extern "C" __global__ __launch_bounds__(FAST_DELTA_WY_THREADS, FAST_DELTA_WY_BLK) void tessera_fast_delta_rec(
+extern "C" __global__ __launch_bounds__(FAST_DELTA_WY_THREADS, FAST_DELTA_REC_BLK) void tessera_fast_delta_rec(
     DELTA_COMMON_IO, const float* state, const float* scratch, void* out, float* keep, float scale,
     u32 seqs, u32 rows, u32 heads, u32 kv_heads, u32 key_width, u32 width,
     u32 decay_stride, u32 decay_step, u32 bf16_mask) {

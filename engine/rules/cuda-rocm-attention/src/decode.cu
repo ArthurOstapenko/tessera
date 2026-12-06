@@ -730,10 +730,27 @@ TESSERA_FN void dec_verify_body(const DecArgs& a) {
 
 }  // namespace
 
+constexpr u32 DEC_MERGE_THREADS = 256u;
+
 #if defined(TESSERA_CUDA)
-#define ROCM_DEC_BOUNDS __launch_bounds__(128, 4)
+#ifndef DEC_CUDA_MIN_BLOCKS
+#define DEC_CUDA_MIN_BLOCKS 4
+#endif
+#ifndef DEC_TC_MIN_BLOCKS
+#define DEC_TC_MIN_BLOCKS 4
+#endif
+#define ROCM_DEC_BOUNDS __launch_bounds__(DEC_THREADS, DEC_CUDA_MIN_BLOCKS)
+#define DEC_TC_BOUNDS __launch_bounds__(DEC_THREADS, DEC_TC_MIN_BLOCKS)
 #else
-#define ROCM_DEC_BOUNDS __launch_bounds__(128)
+#ifdef DEC_ROCM_WAVES
+#define ROCM_DEC_BOUNDS \
+    __launch_bounds__(DEC_THREADS) __attribute__((amdgpu_waves_per_eu(DEC_ROCM_WAVES, 16)))
+#define ROCM_DEC_GRP_BOUNDS \
+    __launch_bounds__(DEC_GRP_THREADS) __attribute__((amdgpu_waves_per_eu(DEC_ROCM_WAVES, 16)))
+#else
+#define ROCM_DEC_BOUNDS __launch_bounds__(DEC_THREADS)
+#define ROCM_DEC_GRP_BOUNDS __launch_bounds__(DEC_GRP_THREADS)
+#endif
 #endif
 
 #define ROCM_DEC_ENTRY(NAME, BODY, DIM, FMT) ROCM_DEC_ENTRY_AT(NAME, BODY, DIM, FMT, ROCM_DEC_BOUNDS)
@@ -774,24 +791,24 @@ ROCM_DEC_ENTRY(rocm_dec_verify_256_bf16, dec_verify_body, 256u, 1u)
 ROCM_DEC_ENTRY(rocm_dec_verify_256_fp8, dec_verify_body, 256u, 2u)
 
 #if defined(TESSERA_HIP)
-ROCM_DEC_ENTRY_AT(rocm_dec_grp_64_f32, dec_grp_body, 64u, 0u, __launch_bounds__(128))
-ROCM_DEC_ENTRY_AT(rocm_dec_grp_64_bf16, dec_grp_body, 64u, 1u, __launch_bounds__(128))
-ROCM_DEC_ENTRY_AT(rocm_dec_grp_64_fp8, dec_grp_body, 64u, 2u, __launch_bounds__(128))
-ROCM_DEC_ENTRY_AT(rocm_dec_grp_128_f32, dec_grp_body, 128u, 0u, __launch_bounds__(128))
-ROCM_DEC_ENTRY_AT(rocm_dec_grp_128_bf16, dec_grp_body, 128u, 1u, __launch_bounds__(128))
-ROCM_DEC_ENTRY_AT(rocm_dec_grp_128_fp8, dec_grp_body, 128u, 2u, __launch_bounds__(128))
-ROCM_DEC_ENTRY_AT(rocm_dec_grp_256_f32, dec_grp_body, 256u, 0u, __launch_bounds__(128))
-ROCM_DEC_ENTRY_AT(rocm_dec_grp_256_bf16, dec_grp_body, 256u, 1u, __launch_bounds__(128))
-ROCM_DEC_ENTRY_AT(rocm_dec_grp_256_fp8, dec_grp_body, 256u, 2u, __launch_bounds__(128))
+ROCM_DEC_ENTRY_AT(rocm_dec_grp_64_f32, dec_grp_body, 64u, 0u, ROCM_DEC_GRP_BOUNDS)
+ROCM_DEC_ENTRY_AT(rocm_dec_grp_64_bf16, dec_grp_body, 64u, 1u, ROCM_DEC_GRP_BOUNDS)
+ROCM_DEC_ENTRY_AT(rocm_dec_grp_64_fp8, dec_grp_body, 64u, 2u, ROCM_DEC_GRP_BOUNDS)
+ROCM_DEC_ENTRY_AT(rocm_dec_grp_128_f32, dec_grp_body, 128u, 0u, ROCM_DEC_GRP_BOUNDS)
+ROCM_DEC_ENTRY_AT(rocm_dec_grp_128_bf16, dec_grp_body, 128u, 1u, ROCM_DEC_GRP_BOUNDS)
+ROCM_DEC_ENTRY_AT(rocm_dec_grp_128_fp8, dec_grp_body, 128u, 2u, ROCM_DEC_GRP_BOUNDS)
+ROCM_DEC_ENTRY_AT(rocm_dec_grp_256_f32, dec_grp_body, 256u, 0u, ROCM_DEC_GRP_BOUNDS)
+ROCM_DEC_ENTRY_AT(rocm_dec_grp_256_bf16, dec_grp_body, 256u, 1u, ROCM_DEC_GRP_BOUNDS)
+ROCM_DEC_ENTRY_AT(rocm_dec_grp_256_fp8, dec_grp_body, 256u, 2u, ROCM_DEC_GRP_BOUNDS)
 #endif
 
 #if defined(TESSERA_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 ROCM_DEC_ENTRY_AT(
-    cuda_dec_verify_tc_128_fp8, dec_verify_tc_body, 128u, 2u, __launch_bounds__(128, 4))
+    cuda_dec_verify_tc_128_fp8, dec_verify_tc_body, 128u, 2u, DEC_TC_BOUNDS)
 #endif
 
 // Merges split-K partials and folds optional sinks.
-extern "C" __global__ __launch_bounds__(256) void rocm_dec_merge(
+extern "C" __global__ __launch_bounds__(DEC_MERGE_THREADS) void rocm_dec_merge(
     const float* parts,
     const float* sinks,
     float* out,

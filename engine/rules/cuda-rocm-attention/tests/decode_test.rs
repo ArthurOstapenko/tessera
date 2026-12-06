@@ -10,145 +10,129 @@ use tessera_gpukit::platform::Platform;
 use tessera_graph::DimName::{self, Context, HeadDim, Heads, KvHeads, Rows, Seqs};
 use tessera_graph::{DType, Dim, EntryKind, Graph, Mask, PathSeg, Port, Role, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
-use tessera_lower::form::FP8_FORM;
-use tessera_lower::{Compute, Device, Pins, Settings, Source, lower};
+use tessera_lower::form::{BF16_FORM, FP8_FORM};
+use tessera_lower::{Compute, Device, Pins, Settings, Source, Step, lower};
 use tessera_run::open;
 use tessera_run_device::testing::runs;
-use tessera_testkit::{Noise, max_abs_diff};
+use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 use tessera_trace::{Linear, Model, Weights};
 
 const REL_DIM: DimName = DimName::named("RelDim");
 const REL_WIN: DimName = DimName::named("RelWin");
 
 #[derive(Clone, Copy)]
-struct Case {
-    seqs: u64,
-    ctx: u64,
-    heads: u64,
-    kv_heads: u64,
-    width: u64,
-    mask: Mask,
-    sink_mode: u8,
-    rel_win: u64,
-    fused_rel: bool,
+struct Case(u64, u64, u64, u64, u64, Mask, u8, u64, bool);
+
+fn draw_scaled(shape: Vec<usize>, scale: f32, rng: &mut Noise) -> Tensor {
+    let n: usize = shape.iter().product();
+    Tensor::f32(shape, (0..n).map(|_| rng.draw() * scale).collect())
 }
 
 fn draw_f32(shape: Vec<usize>, rng: &mut Noise) -> Tensor {
-    let n: usize = shape.iter().product();
-    let data = (0..n).map(|_| rng.draw() * 0.4).collect();
-    Tensor::f32(shape, data)
+    draw_scaled(shape, 0.4, rng)
 }
 
-/// Ragged decode attention with optional sinks and relative bias.
-fn decode_graph(c: Case) -> Graph {
+fn run_step(r: &mut dyn tessera_run::Run, ins: &[Tensor]) -> Tensor {
+    let views: Vec<_> = ins.iter().map(Tensor::view).collect();
+    r.run(&views).unwrap().remove(0)
+}
+
+/// Ragged decode attention with optional kept KV and bias.
+fn decode_graph(c: Case, kept: bool) -> Graph {
+    let Case(seqs, ctx, heads, kv_heads, width, mask, sink_mode, rel_win, fused_rel) = c;
     let mut dims = vec![
-        Dim::fixed(Seqs, c.seqs),
-        Dim::bounded(Context, c.ctx),
-        Dim::bounded(Rows, 128),
-        Dim::fixed(Heads, c.heads),
-        Dim::fixed(KvHeads, c.kv_heads),
-        Dim::fixed(HeadDim, c.width),
+        Dim::fixed(Seqs, seqs),
+        Dim::bounded(Context, ctx),
+        Dim::bounded(Rows, if kept { 16 } else { 128 }),
+        Dim::fixed(Heads, heads),
+        Dim::fixed(KvHeads, kv_heads),
+        Dim::fixed(HeadDim, width),
     ];
-    if c.rel_win > 0 {
-        dims.push(Dim::fixed(REL_WIN, c.rel_win));
-        if c.fused_rel {
+    if rel_win > 0 {
+        dims.push(Dim::fixed(REL_WIN, rel_win));
+        if fused_rel {
             dims.push(Dim::fixed(REL_DIM, 16));
         }
     }
     let m = Model::new(dims);
-    let q_p = Port {
+    let f32p = |sh: &[DimName]| Port {
         role: Role::Tokens,
-        ty: TensorType::new([Rows, Heads, HeadDim], DType::F32),
+        ty: TensorType::new(sh.iter().map(|&d| d.into()).collect::<Vec<_>>(), DType::F32),
     };
-    let kv_p = Port {
-        role: Role::Tokens,
-        ty: TensorType::new([Seqs, Context, KvHeads, HeadDim], DType::F32),
-    };
-    let id_p = |role| Port {
+    let u32p = |role| Port {
         role,
         ty: TensorType::new([Rows], DType::U32),
     };
-    let scale = (c.width as f32).sqrt().recip();
-    let mut path = vec![PathSeg::Field("rel_proj".into())];
-    let proj = c
-        .fused_rel
-        .then(|| Linear::declare(&m, &mut path, &[REL_DIM.into(), REL_WIN.into()]));
-
-    let s_p = Port {
-        role: Role::Tokens,
-        ty: if c.sink_mode == 1 {
-            TensorType::new([Heads], DType::F32)
-        } else {
-            TensorType::new([Rows, Heads], DType::F32)
-        },
+    let kv_ty = TensorType::new([Seqs, Context, KvHeads, HeadDim], DType::F32);
+    let kv_kept = kept.then(|| (m.kept(kv_ty.clone()), m.kept(kv_ty)));
+    let kv_p = if kept {
+        f32p(&[Rows, KvHeads, HeadDim])
+    } else {
+        f32p(&[Seqs, Context, KvHeads, HeadDim])
     };
-    let base = [
-        q_p,
+    let mut path = vec![PathSeg::Field("rel_proj".into())];
+    let proj = (rel_win > 0 && fused_rel)
+        .then(|| Linear::declare(&m, &mut path, &[REL_DIM.into(), REL_WIN.into()]));
+    let mut ports = vec![
+        f32p(&[Rows, Heads, HeadDim]),
         kv_p.clone(),
         kv_p,
-        id_p(Role::Slots),
-        id_p(Role::Positions),
+        u32p(Role::Slots),
+        u32p(Role::Positions),
     ];
-    let out = if c.rel_win > 0 {
-        let r_dim = if c.fused_rel { REL_DIM } else { REL_WIN };
-        let r_p = Port {
-            role: Role::Tokens,
-            ty: TensorType::new([Rows, Heads, r_dim], DType::F32),
+    if sink_mode > 0 || rel_win > 0 {
+        let sh: &[DimName] = if sink_mode == 1 {
+            &[Heads]
+        } else {
+            &[Rows, Heads]
         };
-        let [a, b, d, e, f] = base;
-        let [q, k, v, sl, po, si, r_in] = m.entry(EntryKind::Step, [a, b, d, e, f, s_p, r_p]);
+        ports.push(f32p(sh));
+    }
+    if rel_win > 0 {
+        let r_dim = if fused_rel { REL_DIM } else { REL_WIN };
+        ports.push(f32p(&[Rows, Heads, r_dim]));
+    }
+    let ins = m.entry_many(EntryKind::Step, &ports);
+    let by = [&ins[3], &ins[4]];
+    let (k, v) = match &kv_kept {
+        Some((kk, vk)) => (ins[1].append(kk, by), ins[2].append(vk, by)),
+        None => (ins[1].clone(), ins[2].clone()),
+    };
+    let scale = (width as f32).sqrt().recip();
+    let out = if rel_win > 0 {
         let rb = match &proj {
-            Some(p) => r_in.matmul(p),
-            None => r_in,
+            Some(p) => ins[6].matmul(p),
+            None => ins[6].clone(),
         };
-        let sink = (c.sink_mode > 0).then_some(&si);
+        let sink = (sink_mode > 0).then_some(&ins[5]);
+        m.attend_rows_biased(mask, scale, [&ins[0], &k, &v], by, None, [sink, Some(&rb)])
+    } else if sink_mode > 0 {
         m.attend_rows_biased(
-            c.mask,
+            mask,
             scale,
-            [&q, &k, &v],
-            [&sl, &po],
+            [&ins[0], &k, &v],
+            by,
             None,
-            [sink, Some(&rb)],
-        )
-    } else if c.sink_mode > 0 {
-        let [a, b, d, e, f] = base;
-        let [q, k, v, sl, po, si] = m.entry(EntryKind::Step, [a, b, d, e, f, s_p]);
-        m.attend_rows_biased(
-            c.mask,
-            scale,
-            [&q, &k, &v],
-            [&sl, &po],
-            None,
-            [Some(&si), None],
+            [Some(&ins[5]), None],
         )
     } else {
-        let [q, k, v, sl, po] = m.entry(EntryKind::Step, base);
-        m.attend_rows(c.mask, scale, [&q, &k, &v], [&sl, &po], None)
+        m.attend_rows(mask, scale, [&ins[0], &k, &v], by, None)
     };
     m.finish([(Role::Logits, &out)])
 }
 
-const DEC_ENTRIES: &[&str] = &[
-    "rocm_dec_sunk_64_f32",
-    "rocm_dec_sunk_64_bf16",
-    "rocm_dec_sunk_64_fp8",
-    "rocm_dec_sunk_128_f32",
-    "rocm_dec_sunk_128_bf16",
-    "rocm_dec_sunk_128_fp8",
-    "rocm_dec_sunk_256_f32",
-    "rocm_dec_sunk_256_bf16",
-    "rocm_dec_sunk_256_fp8",
-    "rocm_dec_verify_64_f32",
-    "rocm_dec_verify_64_bf16",
-    "rocm_dec_verify_64_fp8",
-    "rocm_dec_verify_128_f32",
-    "rocm_dec_verify_128_bf16",
-    "rocm_dec_verify_128_fp8",
-    "rocm_dec_verify_256_f32",
-    "rocm_dec_verify_256_bf16",
-    "rocm_dec_verify_256_fp8",
-    "rocm_dec_merge",
-];
+fn dec_entries() -> Vec<String> {
+    let mut out = Vec::with_capacity(19);
+    for kind in ["sunk", "verify"] {
+        for dim in [64, 128, 256] {
+            for fmt in ["f32", "bf16", "fp8"] {
+                out.push(format!("rocm_dec_{kind}_{dim}_{fmt}"));
+            }
+        }
+    }
+    out.push("rocm_dec_merge".into());
+    out
+}
 
 #[test]
 fn rocm_decode_entries() {
@@ -159,49 +143,35 @@ fn rocm_decode_entries() {
         "rocm_dec_grp_256_bf16",
         "rocm_dec_grp_256_fp8",
     ];
-    for entry in DEC_ENTRIES.iter().chain(&grp) {
+    for entry in dec_entries().iter().map(String::as_str).chain(grp) {
         assert!(src.contains(entry), "missing {entry}");
     }
 }
 
 fn check_selection(platform: Platform, prefix: &str) {
     let dev = Device::guess(&Settings::default()).on(platform);
-    let base = Case {
-        seqs: 2,
-        ctx: 128,
-        heads: 24,
-        kv_heads: 8,
-        width: 128,
-        mask: Mask::Causal,
-        sink_mode: 2,
-        rel_win: 1024,
-        fused_rel: true,
-    };
+    let base = Case(2, 128, 24, 8, 128, Mask::Causal, 2, 1024, true);
+    let low = |g: &Graph, c, r, d: &Device| lower(g, 0, &[(Context, c), (Rows, r)], d).unwrap();
     // Short context -> single-launch decode_sunk + fused rel_proj.
-    let plan = lower(&decode_graph(base), 0, &[(Context, 64), (Rows, 1)], &dev).unwrap();
+    let plan = low(&decode_graph(base, false), 64, 1, &dev);
     assert_eq!(plan.steps.len(), 1, "expected fused single step");
     assert_eq!(plan.steps[0].kernel.name(), format!("{prefix}_sunk"));
 
     // Long context -> split-K + merge, still absorbing rel_proj.
-    let g_long = decode_graph(Case {
-        ctx: 2048,
-        mask: Mask::Back(1023),
-        ..base
-    });
+    let c_long = Case(2, 2048, 24, 8, 128, Mask::Back(1023), 2, 1024, true);
+    let g_long = decode_graph(c_long, false);
     for rows in [1u64, 2, 4] {
-        let p = lower(&g_long, 0, &[(Context, 1024), (Rows, rows)], &dev).unwrap();
+        let p = low(&g_long, 1024, rows, &dev);
         assert_eq!(p.steps.len(), 2, "rows={rows}: expected split + merge");
         assert_eq!(p.steps[0].kernel.name(), format!("{prefix}_split"));
         assert_eq!(p.steps[1].kernel.name(), format!("{prefix}_merge"));
     }
 
     // Prefill rows above the decode limit skip decode.
-    let g_pf = decode_graph(Case {
-        ctx: 2048,
-        mask: Mask::Back(1023),
-        fused_rel: false,
-        ..base
-    });
+    let g_pf = decode_graph(
+        Case(2, 2048, 24, 8, 128, Mask::Back(1023), 2, 1024, false),
+        false,
+    );
     let cuda = prefix == "cuda_decode";
     let pf: &[(u64, u64)] = if cuda {
         &[(1024, 65)]
@@ -209,75 +179,57 @@ fn check_selection(platform: Platform, prefix: &str) {
         &[(1024, 33), (512, 16)]
     };
     for &(ctx, rows) in pf {
-        let p_pf = lower(&g_pf, 0, &[(Context, ctx), (Rows, rows)], &dev).unwrap();
+        let p_pf = low(&g_pf, ctx, rows, &dev);
         assert!(
             p_pf.steps
                 .iter()
-                .all(|s| !s.kernel.name().starts_with(prefix)),
-            "ctx={ctx} rows={rows}: prefill should not pick {prefix}"
+                .all(|s| !s.kernel.name().starts_with(prefix))
         );
     }
     let long_rows: &[u64] = if cuda { &[16, 32, 48, 64] } else { &[16, 32] };
     for &rows in long_rows {
-        let pv = lower(&g_pf, 0, &[(Context, 1024), (Rows, rows)], &dev).unwrap();
+        let pv = low(&g_pf, 1024, rows, &dev);
         assert!(pv.steps[0].kernel.name().starts_with(prefix), "rows={rows}");
     }
     if cuda {
-        let g_ctx = decode_graph(Case {
-            ctx: 8192,
-            mask: Mask::Causal,
-            fused_rel: false,
-            ..base
-        });
-        let p_tail = lower(&g_ctx, 0, &[(Context, 8192), (Rows, 64)], &dev).unwrap();
-        assert_eq!(p_tail.steps[0].kernel.name(), "flash_sunk_cuda");
-        let p_dec = lower(&g_ctx, 0, &[(Context, 8192), (Rows, 8)], &dev).unwrap();
-        assert!(p_dec.steps[0].kernel.name().starts_with(prefix));
+        let g_ctx = decode_graph(
+            Case(2, 8192, 24, 8, 128, Mask::Causal, 2, 1024, false),
+            false,
+        );
+        let p64 = low(&g_ctx, 8192, 64, &dev);
+        assert_eq!(p64.steps[0].kernel.name(), "flash_sunk_cuda");
+        let p8 = low(&g_ctx, 8192, 8, &dev);
+        assert!(p8.steps[0].kernel.name().starts_with(prefix));
     }
 
     // Unfused rel_bias and width=64/256 cases must also beat listed_attend.
-    for (rows, ctx, heads, kv_heads, width, mask, sink_mode, rel_win) in [
-        (2u64, 512u64, 24u64, 8u64, 128u64, Mask::Causal, 2u8, 128u64),
-        (2, 300, 12, 2, 64, Mask::Causal, 1, 0),
-        (1, 300, 8, 2, 256, Mask::Back(127), 0, 0),
-        (8, 512, 24, 2, 256, Mask::Causal, 0, 0),
-    ] {
-        let g = decode_graph(Case {
-            seqs: 2,
-            ctx,
-            heads,
-            kv_heads,
-            width,
-            mask,
-            sink_mode,
-            rel_win,
-            fused_rel: false,
-        });
-        let p = lower(&g, 0, &[(Context, ctx), (Rows, rows)], &dev).unwrap();
-        assert!(
-            p.steps[0].kernel.name().starts_with(prefix),
-            "w={width} ctx={ctx}: got {}",
-            p.steps[0].kernel.name()
-        );
+    let extra = [
+        (2u64, Case(2, 512, 24, 8, 128, Mask::Causal, 2, 128, false)),
+        (2, Case(2, 300, 12, 2, 64, Mask::Causal, 1, 0, false)),
+        (1, Case(2, 300, 8, 2, 256, Mask::Back(127), 0, 0, false)),
+        (8, Case(2, 512, 24, 2, 256, Mask::Causal, 0, 0, false)),
+    ];
+    for (rows, c) in extra {
+        let p = low(&decode_graph(c, false), c.1, rows, &dev);
+        let nm = p.steps[0].kernel.name();
+        assert!(nm.starts_with(prefix), "w={} ctx={}: got {nm}", c.4, c.1);
     }
 
     // Kept KV cache: ring and causal, f32/fp8 and verify.
     let dev_fp8 = dev.clone().pinned(Pins::default().kept(FP8_FORM));
     let dev_fp8_bf16 = dev_fp8.clone().with_compute(Compute::Bf16);
-    let v_fp8 = if cuda {
-        "rocm_dec_verify_128_fp8"
+    let (v_fp8, v_tc, v_f32) = if cuda {
+        (
+            "rocm_dec_verify_128_fp8",
+            "cuda_dec_verify_tc_128_fp8",
+            "rocm_dec_verify_128_f32",
+        )
     } else {
-        "rocm_dec_grp_128_fp8"
-    };
-    let v_tc = if cuda {
-        "cuda_dec_verify_tc_128_fp8"
-    } else {
-        "rocm_dec_grp_128_fp8"
-    };
-    let v_f32 = if cuda {
-        "rocm_dec_verify_128_f32"
-    } else {
-        "rocm_dec_grp_128_f32"
+        (
+            "rocm_dec_grp_128_fp8",
+            "rocm_dec_grp_128_fp8",
+            "rocm_dec_grp_128_f32",
+        )
     };
     for mask in [Mask::Back(63), Mask::Causal] {
         let gk = common::kept_graph(mask, 512, 16);
@@ -288,16 +240,13 @@ fn check_selection(platform: Platform, prefix: &str) {
             (&dev_fp8_bf16, 8, v_tc),
             (&dev, 8, v_f32),
         ] {
-            let pk = lower(&gk, 0, &[(Context, 512), (Rows, rows)], d).unwrap();
-            let hit = pk
+            let pk = low(&gk, 512, rows, d);
+            let step = pk
                 .steps
                 .iter()
-                .find(|s| s.kernel.name().starts_with(prefix));
-            let step = hit.unwrap_or_else(|| panic!("mask={mask:?} rows={rows}: missing {prefix}"));
-            let Source::Fixed { entry, .. } = step.kernel.source() else {
-                panic!("expected fixed source");
-            };
-            assert_eq!(entry, want_entry);
+                .find(|s| s.kernel.name().starts_with(prefix))
+                .unwrap_or_else(|| panic!("mask={mask:?} rows={rows}: missing {prefix}"));
+            assert_eq!(&*step.kernel.entry(), want_entry);
         }
     }
 }
@@ -305,13 +254,10 @@ fn check_selection(platform: Platform, prefix: &str) {
 #[test]
 fn cuda_decode_entries() {
     let src = cuda_decode_source();
-    for entry in DEC_ENTRIES {
-        assert!(src.contains(entry), "missing {entry}");
+    for entry in dec_entries() {
+        assert!(src.contains(&entry), "missing {entry}");
     }
-    assert!(
-        src.contains("cuda_dec_verify_tc_128_fp8"),
-        "missing cuda_dec_verify_tc_128_fp8"
-    );
+    assert!(src.contains("cuda_dec_verify_tc_128_fp8"), "missing tc");
 }
 
 #[test]
@@ -333,10 +279,7 @@ fn cuda_decode_sm75_fallback() {
         .iter()
         .find(|s| s.kernel.name().starts_with("cuda_decode"))
         .expect("missing cuda_decode on sm_75");
-    let Source::Fixed { entry, .. } = step.kernel.source() else {
-        panic!("expected fixed source");
-    };
-    assert_eq!(entry, "rocm_dec_verify_128_fp8");
+    assert_eq!(&*step.kernel.entry(), "rocm_dec_verify_128_fp8");
 }
 
 #[test]
@@ -345,77 +288,58 @@ fn rocm_decode_selection() {
     check_selection(test_platform("rocm", "gfx1201", 64 * 1024), "rocm_decode");
 }
 
-fn check_gpu_parity(backend: Backend, prefix: &str) {
+fn gpu_live(backend: Backend) -> Option<(Settings, Platform)> {
     if picked() != Some(backend) {
-        return;
+        return None;
     }
-    let Some(settings) = runs().into_iter().find(|s| s.gpu() == Some(backend)) else {
-        return;
-    };
-    let probe_case = Case {
-        seqs: 1,
-        ctx: 64,
-        heads: 4,
-        kv_heads: 2,
-        width: 64,
-        mask: Mask::Causal,
-        sink_mode: 0,
-        rel_win: 0,
-        fused_rel: false,
-    };
+    let settings = runs().into_iter().find(|s| s.gpu() == Some(backend))?;
+    let c = Case(1, 64, 4, 2, 64, Mask::Causal, 0, 0, false);
     let probe = lower(
-        &decode_graph(probe_case),
+        &decode_graph(c, false),
         0,
         &[(Context, 64), (Rows, 1)],
         &Device::guess(&settings),
     )
     .unwrap();
     let platform = open(probe, &settings).unwrap().platform();
+    Some((settings, platform))
+}
+
+fn cuda_bf16_live() -> Option<(Settings, Platform)> {
+    gpu_live(Backend::Cuda).filter(|(_, p)| p.bf16_tile().is_some())
+}
+
+fn check_gpu_parity(backend: Backend, prefix: &str) {
+    let Some((settings, platform)) = gpu_live(backend) else {
+        return;
+    };
     let dev = Device::guess(&settings).on(platform);
     let mut rng = Noise(9012);
-
-    let mut cases = vec![
-        (
-            1usize,
-            64u64,
-            24u64,
-            8u64,
-            128u64,
-            Mask::Causal,
-            2u8,
-            1024u64,
-            true,
-        ),
-        (4, 512, 24, 8, 128, Mask::Back(255), 2, 1024, true),
-        (2, 512, 24, 8, 128, Mask::Causal, 2, 128, false),
-        (2, 300, 12, 2, 64, Mask::Causal, 1, 0, false),
-        (1, 300, 8, 2, 256, Mask::Back(127), 0, 0, false),
-        (8, 512, 24, 8, 128, Mask::Back(255), 2, 1024, true),
-        (6, 512, 24, 8, 128, Mask::Causal, 2, 128, false),
-        (8, 512, 24, 2, 256, Mask::Causal, 0, 0, false),
-    ];
-    if backend == Backend::Cuda {
-        cases.push((48, 512, 24, 8, 128, Mask::Back(255), 2, 1024, true));
+    let tail = if backend == Backend::Cuda {
+        (48, Case(6, 512, 24, 8, 128, Mask::Back(255), 2, 1024, true))
     } else {
-        cases.push((32, 1024, 24, 8, 128, Mask::Back(767), 2, 1024, true));
-    }
-    for (rows, ctx_u, h_u, kh_u, w_u, mask, sink_mode, rw_u, fused_rel) in cases {
-        let c = Case {
-            seqs: if rows >= 32 { 6 } else { 2 },
-            ctx: ctx_u,
-            heads: h_u,
-            kv_heads: kh_u,
-            width: w_u,
-            mask,
-            sink_mode,
-            rel_win: rw_u,
-            fused_rel,
-        };
-        let (seqs, ctx) = (c.seqs as usize, c.ctx as usize);
-        let (heads, kv_heads, dim) = (c.heads as usize, c.kv_heads as usize, c.width as usize);
-        let rel_win = c.rel_win as usize;
-        let g = decode_graph(c);
-        let plan = lower(&g, 0, &[(Context, c.ctx), (Rows, rows as u64)], &dev).unwrap();
+        (
+            32,
+            Case(6, 1024, 24, 8, 128, Mask::Back(767), 2, 1024, true),
+        )
+    };
+    let cases = [
+        (1usize, Case(2, 64, 24, 8, 128, Mask::Causal, 2, 1024, true)),
+        (4, Case(2, 512, 24, 8, 128, Mask::Back(255), 2, 1024, true)),
+        (2, Case(2, 512, 24, 8, 128, Mask::Causal, 2, 128, false)),
+        (2, Case(2, 300, 12, 2, 64, Mask::Causal, 1, 0, false)),
+        (1, Case(2, 300, 8, 2, 256, Mask::Back(127), 0, 0, false)),
+        (8, Case(2, 512, 24, 8, 128, Mask::Back(255), 2, 1024, true)),
+        (6, Case(2, 512, 24, 8, 128, Mask::Causal, 2, 128, false)),
+        (8, Case(2, 512, 24, 2, 256, Mask::Causal, 0, 0, false)),
+        tail,
+    ];
+    for (rows, c) in cases {
+        let Case(seqs_u, ctx_u, h_u, kh_u, w_u, _, sink_mode, rw_u, fused_rel) = c;
+        let (seqs, ctx, heads) = (seqs_u as usize, ctx_u as usize, h_u as usize);
+        let (kv_heads, dim, rel_win) = (kh_u as usize, w_u as usize, rw_u as usize);
+        let g = decode_graph(c, false);
+        let plan = lower(&g, 0, &[(Context, ctx_u), (Rows, rows as u64)], &dev).unwrap();
         assert!(
             plan.steps[0].kernel.name().starts_with(prefix),
             "unexpected kernel {}",
@@ -442,26 +366,22 @@ fn check_gpu_parity(backend: Backend, prefix: &str) {
             Tensor::u32(vec![rows], slots),
             Tensor::u32(vec![rows], positions),
         ];
-        if c.sink_mode > 0 || rel_win > 0 {
-            let s_shape = if c.sink_mode == 1 {
+        if sink_mode > 0 || rel_win > 0 {
+            let sh = if sink_mode == 1 {
                 vec![heads]
             } else {
                 vec![rows, heads]
             };
-            let n: usize = s_shape.iter().product();
+            let n: usize = sh.iter().product();
             let mut sv: Vec<f32> = (0..n).map(|_| rng.draw() * 2.0).collect();
             sv[n - 1] = f32::NEG_INFINITY;
-            inputs.push(Tensor::f32(s_shape, sv));
+            inputs.push(Tensor::f32(sh, sv));
         }
         if rel_win > 0 {
-            let r_shape = if c.fused_rel {
-                vec![rows, heads, 16]
-            } else {
-                vec![rows, heads, rel_win]
-            };
-            inputs.push(draw_f32(r_shape, &mut rng));
+            let rw = if fused_rel { 16 } else { rel_win };
+            inputs.push(draw_f32(vec![rows, heads, rw], &mut rng));
         }
-        let weights = if c.fused_rel {
+        let weights = if fused_rel {
             vec![draw_f32(vec![rel_win, 16], &mut rng)]
         } else {
             vec![]
@@ -503,12 +423,11 @@ fn check_gpu_parity(backend: Backend, prefix: &str) {
                     Tensor::u32(vec![rows], positions),
                 ];
                 let want = run_kept(&gk, &[], &mut store, 0, &inputs).unwrap();
-                let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
-                let got = runner.run(&views).unwrap().remove(0);
+                let got = run_step(runner.as_mut(), &inputs);
                 let diff = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
                 assert!(
                     diff < tol,
-                    "kept fp8={use_fp8} rows={rows} {mask:?} step={step}: diff={diff:.3e}"
+                    "kept fp8={use_fp8} rows={rows} {mask:?} step={step}: {diff:.3e}"
                 );
             }
         }
@@ -520,175 +439,46 @@ fn cuda_decode_parity() {
     check_gpu_parity(Backend::Cuda, "cuda_decode_");
 }
 
-fn cuda_live() -> Option<(tessera_lower::Settings, Platform)> {
-    if picked() != Some(Backend::Cuda) {
-        return None;
-    }
-    let settings = runs()
-        .into_iter()
-        .find(|s| s.gpu() == Some(Backend::Cuda))?;
-    let probe = lower(
-        &decode_graph(Case {
-            seqs: 1,
-            ctx: 64,
-            heads: 4,
-            kv_heads: 2,
-            width: 64,
-            mask: Mask::Causal,
-            sink_mode: 0,
-            rel_win: 0,
-            fused_rel: false,
-        }),
-        0,
-        &[(Context, 64), (Rows, 1)],
-        &Device::guess(&settings),
-    )
-    .unwrap();
-    let platform = open(probe, &settings).unwrap().platform();
-    Some((settings, platform))
-}
-
-fn cuda_bf16_live() -> Option<(Settings, Platform)> {
-    cuda_live().filter(|(_, p)| p.bf16_tile().is_some())
-}
-
 #[test]
 fn cuda_verify_tc_parity() {
     let Some((settings, platform)) = cuda_bf16_live() else {
         return;
     };
-    let dev_fp8 = Device::guess(&settings)
-        .on(platform.clone())
-        .with_compute(Compute::Bf16)
-        .pinned(Pins::default().kept(FP8_FORM));
-    let dev_fp8_bf16 = Device::guess(&settings)
+    let base = Device::guess(&settings)
         .on(platform)
-        .with_compute(Compute::Bf16)
-        .pinned(Pins::all(tessera_lower::form::BF16_FORM).kept(FP8_FORM));
+        .with_compute(Compute::Bf16);
+    let dev_fp8 = base.clone().pinned(Pins::default().kept(FP8_FORM));
+    let dev_fp8_bf16 = base.pinned(Pins::all(BF16_FORM).kept(FP8_FORM));
     let mut rng = Noise(12345);
     let draw_fp8 = |shape: Vec<usize>, scale: f32, rng: &mut Noise| {
         let n: usize = shape.iter().product();
         let raw: Vec<f32> = (0..n).map(|_| rng.draw() * scale).collect();
-        let packed = FP8_FORM.pack(&raw);
-        Tensor::f32(shape, FP8_FORM.unpack_all(&packed))
-    };
-    let draw_scaled = |shape: Vec<usize>, scale: f32, rng: &mut Noise| {
-        let n: usize = shape.iter().product();
-        Tensor::f32(shape, (0..n).map(|_| rng.draw() * scale).collect())
+        Tensor::f32(shape, FP8_FORM.unpack_all(&FP8_FORM.pack(&raw)))
     };
 
-    for (bf16_w, mixed, rows, ctx, heads, kv_heads, mask, sink_mode, rel_win, fused_rel) in [
+    let tc = |ctx, mask, rw, fr| Case(2, ctx, 24, 8, 128, mask, 2, rw, fr);
+    let tc_cases = [
+        (true, false, 8usize, tc(128, Mask::Causal, 1024, true)),
+        (true, false, 8, tc(512, Mask::Causal, 1024, true)),
+        (true, false, 8, tc(2048, Mask::Back(1023), 1024, true)),
+        (true, false, 5, tc(512, Mask::Causal, 1024, true)),
+        (true, false, 2, tc(512, Mask::Causal, 1024, true)),
+        (true, false, 8, tc(2048, Mask::Causal, 1024, false)),
+        (true, true, 8, tc(512, Mask::Causal, 1024, true)),
         (
-            true,
             false,
-            8usize,
-            128u64,
-            24u64,
-            8u64,
-            Mask::Causal,
-            2u8,
-            1024u64,
-            true,
+            false,
+            6,
+            Case(2, 512, 16, 2, 128, Mask::Causal, 2, 0, false),
         ),
-        (true, false, 8, 512, 24, 8, Mask::Causal, 2, 1024, true),
-        (true, false, 8, 2048, 24, 8, Mask::Back(1023), 2, 1024, true),
-        (true, false, 5, 512, 24, 8, Mask::Causal, 2, 1024, true),
-        (true, false, 2, 512, 24, 8, Mask::Causal, 2, 1024, true),
-        (true, false, 8, 2048, 24, 8, Mask::Causal, 2, 1024, false),
-        (true, true, 8, 512, 24, 8, Mask::Causal, 2, 1024, true),
-        (false, false, 6, 512, 16, 2, Mask::Causal, 2, 0, false),
-    ] {
+    ];
+    for (bf16_w, mixed, rows, c) in tc_cases {
+        let Case(_, ctx, heads, kv_heads, _, mask, sink_mode, rel_win, fused_rel) = c;
         let dev_use = if bf16_w { &dev_fp8_bf16 } else { &dev_fp8 };
-        let mut dims = vec![
-            Dim::fixed(Seqs, 2),
-            Dim::bounded(Context, ctx),
-            Dim::bounded(Rows, 16),
-            Dim::fixed(Heads, heads),
-            Dim::fixed(KvHeads, kv_heads),
-            Dim::fixed(HeadDim, 128),
-        ];
-        if rel_win > 0 {
-            dims.push(Dim::fixed(REL_WIN, rel_win));
-            if fused_rel {
-                dims.push(Dim::fixed(REL_DIM, 16));
-            }
-        }
-        let m = Model::new(dims);
-        let q_p = Port {
-            role: Role::Tokens,
-            ty: TensorType::new([Rows, Heads, HeadDim], DType::F32),
-        };
-        let kv_p = Port {
-            role: Role::Tokens,
-            ty: TensorType::new([Rows, KvHeads, HeadDim], DType::F32),
-        };
-        let id_p = |role| Port {
-            role,
-            ty: TensorType::new([Rows], DType::U32),
-        };
-        let kept = TensorType::new([Seqs, Context, KvHeads, HeadDim], DType::F32);
-        let (kk, vk) = (m.kept(kept.clone()), m.kept(kept));
-        let scale = 128f32.sqrt().recip();
-        let mut path = vec![PathSeg::Field("rel_proj".into())];
-        let proj = (rel_win > 0 && fused_rel)
-            .then(|| Linear::declare(&m, &mut path, &[REL_DIM.into(), REL_WIN.into()]));
-        let s_p = Port {
-            role: Role::Tokens,
-            ty: if sink_mode == 1 {
-                TensorType::new([Heads], DType::F32)
-            } else {
-                TensorType::new([Rows, Heads], DType::F32)
-            },
-        };
-        let [a, b, d, e, f] = [
-            q_p,
-            kv_p.clone(),
-            kv_p,
-            id_p(Role::Slots),
-            id_p(Role::Positions),
-        ];
-        let out = if rel_win > 0 {
-            let r_dim = if fused_rel { REL_DIM } else { REL_WIN };
-            let r_p = Port {
-                role: Role::Tokens,
-                ty: TensorType::new([Rows, Heads, r_dim], DType::F32),
-            };
-            let [q, k, v, sl, po, si, r_in] = m.entry(EntryKind::Step, [a, b, d, e, f, s_p, r_p]);
-            let by = [&sl, &po];
-            let (ka, va) = (k.append(&kk, by), v.append(&vk, by));
-            let rb = match &proj {
-                Some(p) => r_in.matmul(p),
-                None => r_in,
-            };
-            m.attend_rows_biased(
-                mask,
-                scale,
-                [&q, &ka, &va],
-                by,
-                None,
-                [(sink_mode > 0).then_some(&si), Some(&rb)],
-            )
-        } else {
-            let [q, k, v, sl, po, si] = m.entry(EntryKind::Step, [a, b, d, e, f, s_p]);
-            let by = [&sl, &po];
-            let (ka, va) = (k.append(&kk, by), v.append(&vk, by));
-            m.attend_rows_biased(mask, scale, [&q, &ka, &va], by, None, [Some(&si), None])
-        };
-        let g = m.finish([(Role::Logits, &out)]);
+        let g = decode_graph(c, true);
         let plan = lower(&g, 0, &[(Context, ctx), (Rows, rows as u64)], dev_use).unwrap();
-        let entry = plan
-            .steps
-            .iter()
-            .find_map(|s| {
-                if let Source::Fixed { entry, .. } = s.kernel.source()
-                    && entry.contains("dec")
-                {
-                    return Some(entry);
-                }
-                None
-            })
-            .unwrap();
-        assert_eq!(entry, "cuda_dec_verify_tc_128_fp8");
+        let entries = fixed_entries(&plan.steps);
+        assert!(entries.contains(&"cuda_dec_verify_tc_128_fp8"));
         let weights = if rel_win > 0 && fused_rel {
             vec![draw_f32(vec![rel_win as usize, 16], &mut rng)]
         } else {
@@ -706,14 +496,20 @@ fn cuda_verify_tc_parity() {
             } else {
                 vec![0u32; rows]
             };
-            let positions: Vec<u32> = if mixed {
-                (0..rows as u32)
-                    .map(|r| (step * (rows as u32 / 2) + r / 2) % (ctx as u32))
-                    .collect()
+            let positions: Vec<u32> = (0..rows as u32)
+                .map(|r| {
+                    let p = if mixed {
+                        step * (rows as u32 / 2) + r / 2
+                    } else {
+                        step * rows as u32 + r
+                    };
+                    p % (ctx as u32)
+                })
+                .collect();
+            let s_sh = if sink_mode == 1 {
+                vec![heads as usize]
             } else {
-                (0..rows as u32)
-                    .map(|r| (step * rows as u32 + r) % (ctx as u32))
-                    .collect()
+                vec![rows, heads as usize]
             };
             let mut inputs = vec![
                 draw_scaled(vec![rows, heads as usize, 128], 1.5, &mut rng),
@@ -721,29 +517,16 @@ fn cuda_verify_tc_parity() {
                 draw_fp8(vec![rows, kv_heads as usize, 128], 1.5, &mut rng),
                 Tensor::u32(vec![rows], slots),
                 Tensor::u32(vec![rows], positions),
-                draw_scaled(
-                    if sink_mode == 1 {
-                        vec![heads as usize]
-                    } else {
-                        vec![rows, heads as usize]
-                    },
-                    4.0,
-                    &mut rng,
-                ),
+                draw_scaled(s_sh, 4.0, &mut rng),
             ];
             if rel_win > 0 {
-                let r_shape = if fused_rel {
-                    vec![rows, heads as usize, 16]
-                } else {
-                    vec![rows, heads as usize, rel_win as usize]
-                };
-                inputs.push(draw_scaled(r_shape, 1.5, &mut rng));
+                let rw = if fused_rel { 16 } else { rel_win as usize };
+                inputs.push(draw_scaled(vec![rows, heads as usize, rw], 1.5, &mut rng));
             }
             let want = run_kept(&g, &weights, &mut store, 0, &inputs).unwrap();
-            let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
-            let got = runner.run(&views).unwrap().remove(0);
-            let diff = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
-            let cos = tessera_testkit::cosine_f32(got.floats().unwrap(), want[0].floats().unwrap());
+            let got = run_step(runner.as_mut(), &inputs);
+            let (gv, wv) = (got.floats().unwrap(), want[0].floats().unwrap());
+            let (diff, cos) = (max_abs_diff(gv, wv), cosine_f32(gv, wv));
             assert!(
                 diff < 2e-2 && cos > 0.999,
                 "mixed={mixed} rows={rows} ctx={ctx} h={heads}/{kv_heads} {mask:?} step={step}: cos={cos:.6} diff={diff:.3e}"
@@ -752,7 +535,7 @@ fn cuda_verify_tc_parity() {
     }
 }
 
-fn fixed_entries(steps: &[tessera_lower::Step]) -> Vec<&str> {
+fn fixed_entries(steps: &[Step]) -> Vec<&str> {
     steps
         .iter()
         .filter_map(|s| match s.kernel.source() {
@@ -760,6 +543,23 @@ fn fixed_entries(steps: &[tessera_lower::Step]) -> Vec<&str> {
             _ => None,
         })
         .collect()
+}
+
+fn kv_inputs(
+    rows: usize,
+    q: Vec<f32>,
+    k: Vec<f32>,
+    v: Vec<f32>,
+    slots: Vec<u32>,
+    pos: Vec<u32>,
+) -> [Tensor; 5] {
+    [
+        Tensor::f32(vec![rows, 24, 128], q),
+        Tensor::f32(vec![rows, 8, 128], k),
+        Tensor::f32(vec![rows, 8, 128], v),
+        Tensor::u32(vec![rows], slots),
+        Tensor::u32(vec![rows], pos),
+    ]
 }
 
 #[test]
@@ -774,7 +574,7 @@ fn cuda_decode_cancel_exact() {
     let plan8 = lower(&g, 0, &[(Context, 64), (Rows, 8)], &dev_exact).unwrap();
     assert!(fixed_entries(&plan8.steps).contains(&"rocm_dec_verify_128_fp8"));
 
-    let Some((settings, platform)) = cuda_live() else {
+    let Some((settings, platform)) = gpu_live(Backend::Cuda) else {
         return;
     };
     let dev = Device::guess(&settings)
@@ -786,32 +586,27 @@ fn cuda_decode_cancel_exact() {
     let mut store = Store::default();
 
     let (rows, heads, kv_heads, dim) = (2usize, 24usize, 8usize, 128usize);
-    let mut q_vals = vec![0.0f32; rows * heads * dim];
+    let (mut q, mut k, mut v) = (
+        vec![0.0f32; rows * heads * dim],
+        vec![0.0f32; rows * kv_heads * dim],
+        vec![0.0f32; rows * kv_heads * dim],
+    );
     for i in 0..(rows * heads) {
         for p in 0..(dim / 2) {
-            q_vals[i * dim + 2 * p] = 1.0 + 2.0f32.powi(-12);
-            q_vals[i * dim + 2 * p + 1] = 1.0;
+            q[i * dim + 2 * p] = 1.0 + 2.0f32.powi(-12);
+            q[i * dim + 2 * p + 1] = 1.0;
         }
     }
-    let mut k_vals = vec![0.0f32; rows * kv_heads * dim];
     for h in 0..kv_heads {
         for p in 0..(dim / 2) {
-            k_vals[h * dim + 2 * p] = 448.0;
-            k_vals[h * dim + 2 * p + 1] = -448.0;
+            k[h * dim + 2 * p] = 448.0;
+            k[h * dim + 2 * p + 1] = -448.0;
         }
     }
-    let mut v_vals = vec![0.0f32; rows * kv_heads * dim];
-    v_vals[..kv_heads * dim].fill(1.0);
-    let inputs = vec![
-        Tensor::f32(vec![rows, heads, dim], q_vals),
-        Tensor::f32(vec![rows, kv_heads, dim], k_vals),
-        Tensor::f32(vec![rows, kv_heads, dim], v_vals),
-        Tensor::u32(vec![rows], vec![0u32, 0]),
-        Tensor::u32(vec![rows], vec![0u32, 1]),
-    ];
+    v[..kv_heads * dim].fill(1.0);
+    let inputs = kv_inputs(rows, q, k, v, vec![0, 0], vec![0, 1]);
     let want = run_kept(&g, &[], &mut store, 0, &inputs).unwrap();
-    let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
-    let got = runner.run(&views).unwrap().remove(0);
+    let got = run_step(runner.as_mut(), &inputs);
     let (g1, w1) = (
         got.floats().unwrap()[heads * dim],
         want[0].floats().unwrap()[heads * dim],
@@ -839,56 +634,44 @@ fn cuda_decode_bf16_range() {
     let (rows, heads, kv_heads, dim) = (8usize, 24usize, 8usize, 128usize);
     let slots = vec![0u32, 0, 1, 1, 1, 1, 1, 1];
     let pos = vec![0u32, 1, 0, 1, 2, 3, 4, 5];
-    let mut q_vals = vec![0.0f32; rows * heads * dim];
+    let (mut q, mut k, mut v) = (
+        vec![0.0f32; rows * heads * dim],
+        vec![0.0f32; rows * kv_heads * dim],
+        vec![0.0f32; rows * kv_heads * dim],
+    );
     for i in 0..(rows * heads) {
-        q_vals[i * dim] = 65_536.0;
+        q[i * dim] = 65_536.0;
     }
-    let mut k_vals = vec![0.0f32; rows * kv_heads * dim];
     for i in 0..(rows * kv_heads) {
-        k_vals[i * dim] = 1.0;
+        k[i * dim] = 1.0;
     }
-    let mut v_vals = vec![0.0f32; rows * kv_heads * dim];
-    v_vals[kv_heads * dim..2 * kv_heads * dim].fill(1.0);
-    let inputs = [
-        Tensor::f32(vec![rows, heads, dim], q_vals),
-        Tensor::f32(vec![rows, kv_heads, dim], k_vals),
-        Tensor::f32(vec![rows, kv_heads, dim], v_vals),
-        Tensor::u32(vec![rows], slots.clone()),
-        Tensor::u32(vec![rows], pos.clone()),
-    ];
-    let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
-    let got = runner.run(&views).unwrap().remove(0);
-    let g1 = got.floats().unwrap()[heads * dim];
+    v[kv_heads * dim..2 * kv_heads * dim].fill(1.0);
+    let inputs = kv_inputs(rows, q, k, v, slots.clone(), pos.clone());
+    let g1 = run_step(runner.as_mut(), &inputs).floats().unwrap()[heads * dim];
     assert!(
         g1.is_finite() && (g1 - 0.5).abs() < 1e-3,
-        "BF16 large-Q overflow: got={g1}"
+        "BF16 large-Q: {g1}"
     );
 
     // Mixed magnitudes in one half-row: Q=(2^26, 1), K0=(0, 16).
-    let mut q_mix = vec![0.0f32; rows * heads * dim];
+    let (mut qm, mut km, mut vm) = (
+        vec![0.0f32; rows * heads * dim],
+        vec![0.0f32; rows * kv_heads * dim],
+        vec![0.0f32; rows * kv_heads * dim],
+    );
     for i in 0..(rows * heads) {
-        q_mix[i * dim] = 67_108_864.0;
-        q_mix[i * dim + 1] = 1.0;
+        qm[i * dim] = 67_108_864.0;
+        qm[i * dim + 1] = 1.0;
     }
-    let mut k_mix = vec![0.0f32; rows * kv_heads * dim];
     for h in 0..kv_heads {
-        k_mix[h * dim + 1] = 16.0;
+        km[h * dim + 1] = 16.0;
     }
-    let mut v_mix = vec![0.0f32; rows * kv_heads * dim];
-    v_mix[..kv_heads * dim].fill(1.0);
-    let mix_inputs = [
-        Tensor::f32(vec![rows, heads, dim], q_mix),
-        Tensor::f32(vec![rows, kv_heads, dim], k_mix),
-        Tensor::f32(vec![rows, kv_heads, dim], v_mix),
-        Tensor::u32(vec![rows], slots),
-        Tensor::u32(vec![rows], pos),
-    ];
-    let mix_views: Vec<_> = mix_inputs.iter().map(Tensor::view).collect();
-    let got_mix = runner.run(&mix_views).unwrap().remove(0);
-    let m1 = got_mix.floats().unwrap()[heads * dim];
+    vm[..kv_heads * dim].fill(1.0);
+    let mix = kv_inputs(rows, qm, km, vm, slots, pos);
+    let m1 = run_step(runner.as_mut(), &mix).floats().unwrap()[heads * dim];
     assert!(
         m1.is_finite() && (m1 - 0.804_43).abs() < 1e-3,
-        "BF16 mixed mismatch: got={m1}"
+        "BF16 mix: {m1}"
     );
 }
 
@@ -925,25 +708,20 @@ fn cuda_decode_bf16_tail() {
     runner.held_mut().upload(k_slot, &k_bytes).unwrap();
     runner.held_mut().upload(v_slot, &v_bytes).unwrap();
 
-    let mut q_vals = vec![0.0f32; rows * heads * dim];
+    let (mut q, mut k) = (
+        vec![0.0f32; rows * heads * dim],
+        vec![0.0f32; rows * kv_heads * dim],
+    );
     for i in 0..(rows * heads) {
-        q_vals[i * dim] = 1.25;
+        q[i * dim] = 1.25;
     }
-    let mut k_step = vec![0.0f32; rows * kv_heads * dim];
     for i in 0..(rows * kv_heads) {
-        k_step[i * dim] = -160.0;
+        k[i * dim] = -160.0;
     }
-    let v_step = vec![448.0f32; rows * kv_heads * dim];
+    let v = vec![448.0f32; rows * kv_heads * dim];
     let pos: Vec<u32> = ((ctx - rows)..ctx).map(|p| p as u32).collect();
-    let inputs = [
-        Tensor::f32(vec![rows, heads, dim], q_vals),
-        Tensor::f32(vec![rows, kv_heads, dim], k_step),
-        Tensor::f32(vec![rows, kv_heads, dim], v_step),
-        Tensor::u32(vec![rows], vec![0u32; rows]),
-        Tensor::u32(vec![rows], pos),
-    ];
-    let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
-    let got = runner.run(&views).unwrap().remove(0);
+    let inputs = kv_inputs(rows, q, k, v, vec![0u32; rows], pos);
+    let got = run_step(runner.as_mut(), &inputs);
     let g_last = got.floats().unwrap()[(rows - 1) * heads * dim];
     assert!(
         g_last.is_finite() && (g_last - 0.308_39).abs() < 2e-3,

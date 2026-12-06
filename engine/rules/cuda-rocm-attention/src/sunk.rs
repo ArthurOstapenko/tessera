@@ -4,7 +4,7 @@ use crate::decode::{
     RaggedMeta, decode_row_cap, decode_target, parse_ragged, parse_ragged_io, parse_ragged_with,
     rocm_bk, sunk_args,
 };
-use tessera_device::{Backend, ROCM_LACKS, cuda_rule, needs, rocm_rule};
+use tessera_device::{Backend, ROCM_LACKS, cuda_prefixed, cuda_rule, needs, rocm_rule};
 use tessera_graph::{Mask, Op, Order};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
@@ -28,6 +28,12 @@ tessera_knobs::knob_table! {
     // Spread slots of a shared query block over extra blocks.
     spread = 1, knob 0..=1;
     fp8_min_blocks, knob 1..=3, unset;
+    min_blocks, knob 1..=2, unset;
+}
+
+tessera_knobs::knob_table! {
+    kernel "flash_sunk_rocm" as RocmFlashTune;
+    waves_per_eu, knob 1..=2, unset;
 }
 
 tessera_device::device_module!(
@@ -105,7 +111,7 @@ struct SunkSpec {
     fp8_mma: bool,
     /// Whether extra blocks take inner slot passes.
     spread: bool,
-    fp8_min_blocks: Option<usize>,
+    min_blocks: Option<usize>,
 }
 
 impl SunkSpec {
@@ -178,10 +184,16 @@ impl SunkSpec {
 
     fn source(&self) -> Source {
         if self.cuda {
-            let defs = self.fp8_min_blocks.map(|mb| ("CS_FP8_MIN_BLOCKS", mb));
+            let name = if self.m.kv_form.name() == "fp8" && self.m.width <= 128 {
+                "CS_FP8_MIN_BLOCKS"
+            } else {
+                "CS_MIN_BLOCKS"
+            };
+            let defs = self.min_blocks.map(|mb| (name, mb));
             cuda_sunk_source_with(self.entry, defs)
         } else {
-            Source::rocm(rocm_sunk_source(), self.entry)
+            let defs = self.min_blocks.map(|w| ("ROCM_SUNK_WAVES", w));
+            Source::rocm(cuda_prefixed(rocm_sunk_source(), defs), self.entry)
         }
     }
 }
@@ -220,7 +232,7 @@ fn pf_emits(k: &FlashSunk, form: &dyn Stored) -> bool {
             self.0.m.picks,
             self.0.m.rdna4,
             self.0.extra(),
-            self.0.fp8_min_blocks,
+            self.0.min_blocks,
         ),
     )),
 )]
@@ -400,20 +412,26 @@ fn check_sunk_for(
             m.kv_form.name()
         )));
     };
-    let tune = FlashTune::at(&tree.knobs, decode_target(tree, rows_n));
-    let fp8_min_blocks = if cuda && m.kv_form.name() == "fp8" && m.width <= 128 {
-        tune.fp8_min_blocks()
-            .map(|v| v.min(fp8_min_blocks_cap(&tree.chip)))
+    let target = decode_target(tree, rows_n);
+    let (spread, min_blocks) = if cuda {
+        let tune = FlashTune::at(&tree.knobs, target);
+        let mb = if m.kv_form.name() == "fp8" && m.width <= 128 {
+            tune.fp8_min_blocks()
+                .map(|v| v.min(fp8_min_blocks_cap(&tree.chip)))
+        } else {
+            tune.min_blocks()
+        };
+        (tune.spread() > 0, mb)
     } else {
-        None
+        (false, RocmFlashTune::at(&tree.knobs, target).waves_per_eu())
     };
     let spec = SunkSpec {
         m,
         entry,
         cuda,
         fp8_mma,
-        spread: cuda && tune.spread() > 0,
-        fp8_min_blocks,
+        spread,
+        min_blocks,
     };
     Some(Ok(vec![Draft::new(
         FlashSunk(spec),

@@ -1,12 +1,11 @@
 //! Fused CUDA/ROCm decode conv with SiLU and per-head RMS.
 
 use tessera_device::{Backend, cuda_prefixed, cuda_rule, f32_only, needs, rocm_rule};
-use tessera_graph::{Act, DimName, Op, Order, Stage, View};
+use tessera_graph::{Act, Op, Order, Stage, View};
 use tessera_lower::form::{Load as Stored, plain};
-use tessera_lower::module::Target;
 use tessera_lower::{
     Arg, Draft, Extent, GUESS, Keeping, Kernel, KernelRef, Launch, Load, Needs, Ops, Read, Shape,
-    Source, Step, T, Term, Tree, load_key,
+    Source, Step, T, Term, Tree, load_key, plan_target,
 };
 
 const KERNEL: &str = include_str!("conv_fused.cu");
@@ -21,19 +20,14 @@ const WALK_MOST: u64 = u32::MAX as u64;
 tessera_knobs::knob_table! {
     kernel "conv_silu_rms_cuda" as WalkTune;
     walk_rows = WALK_ROWS, knob 2..=WALK_MOST;
+    min_blocks, knob 1..=16, unset;
+    tri = 1, knob 0..=1;
 }
 
-tessera_lower::knob_table! {
+tessera_knobs::knob_table! {
     kernel "conv_silu_rms_rocm" as RocmTune;
     walk_rows = WALK_ROWS, knob 2..=WALK_MOST;
     waves_per_eu, knob 1..=16, unset;
-}
-
-fn rocm_target<'a>(tree: &'a Tree<'_>, rows: usize) -> Target<'a> {
-    Target {
-        rows: tree.size(DimName::Rows).unwrap_or(rows as u64),
-        chip: &tree.chip,
-    }
 }
 
 fn rocm_source(waves: Option<usize>, entry: &'static str) -> Source {
@@ -143,7 +137,7 @@ fn walk_load(blocks: usize, rows: Extent, seqs: usize, reads: Vec<f64>, written:
         self.rms_dim,
         self.w_form.name(),
         self.rocm,
-        self.waves_per_eu,
+        self.bound,
     )),
     commit = fused_commit,
 )]
@@ -159,7 +153,7 @@ struct ConvFused {
     keeping: Keeping,
     w_form: &'static dyn Stored,
     rocm: bool,
-    waves_per_eu: Option<usize>,
+    bound: Option<usize>,
 }
 
 fn fused_source(k: &ConvFused) -> Source {
@@ -170,9 +164,9 @@ fn fused_source(k: &ConvFused) -> Source {
         k.rms_dim > 0,
     );
     if k.rocm {
-        rocm_source(k.waves_per_eu, entry)
+        rocm_source(k.bound, entry)
     } else {
-        conv_fused_with(entry, [])
+        conv_fused_with(entry, k.bound.map(|mb| ("CF_MIN_BLOCKS", mb)))
     }
 }
 
@@ -362,7 +356,7 @@ fn match_site(tree: &Tree, at: T) -> Option<FusedSite> {
         self.rms_dims,
         self.w_form.name(),
         self.rocm,
-        self.waves_per_eu,
+        self.bound,
     )),
 )]
 struct ConvTri {
@@ -376,7 +370,7 @@ struct ConvTri {
     scales: [f32; 3],
     w_form: &'static dyn Stored,
     rocm: bool,
-    waves_per_eu: Option<usize>,
+    bound: Option<usize>,
 }
 
 fn tri_source(k: &ConvTri) -> Source {
@@ -387,9 +381,9 @@ fn tri_source(k: &ConvTri) -> Source {
         (true, true) => "cf_rows_tri_bf16",
     };
     if k.rocm {
-        rocm_source(k.waves_per_eu, entry)
+        rocm_source(k.bound, entry)
     } else {
-        conv_fused_with(entry, [])
+        conv_fused_with(entry, k.bound.map(|mb| ("CF_MIN_BLOCKS", mb)))
     }
 }
 
@@ -499,10 +493,11 @@ fn match_info(tree: &Tree, at: T, rocm: bool) -> Option<ConvInfo> {
         return None;
     }
     // The multi-row body has four taps and no dilation.
+    let target = plan_target(tree, rows.most());
     let walk_rows = if rocm {
-        RocmTune::at(&tree.knobs, rocm_target(tree, rows.most())).walk_rows()
+        RocmTune::at(&tree.knobs, target).walk_rows()
     } else {
-        WalkTune::of(&tree.knobs).walk_rows()
+        WalkTune::at(&tree.knobs, target).walk_rows()
     };
     if multi(rows) && (taps != 4 || dilation != 1 || rows.most() >= walk_rows) {
         return None;
@@ -558,12 +553,7 @@ fn feeds_post(tree: &Tree, t: T) -> bool {
     }
 }
 
-fn find_tri(
-    tree: &Tree,
-    first: &ConvInfo,
-    rocm: bool,
-    waves_per_eu: Option<usize>,
-) -> Option<Draft> {
+fn find_tri(tree: &Tree, first: &ConvInfo, rocm: bool, bound: Option<usize>) -> Option<Draft> {
     if tree.keeping() != Keeping::Stores || feeds_post(tree, first.out) {
         return None;
     }
@@ -623,7 +613,7 @@ fn find_tri(
         scales: [first.scale, s1.scale, s2.scale],
         w_form: first.w_form,
         rocm,
-        waves_per_eu,
+        bound,
     };
     let reads = vec![
         Read::Node(first.slots),
@@ -648,10 +638,14 @@ fn find_tri(
 
 fn propose_with(tree: &Tree, at: T, rocm: bool) -> Option<Vec<Draft>> {
     let info = match_info(tree, at, rocm)?;
-    let waves_per_eu = rocm
-        .then(|| RocmTune::at(&tree.knobs, rocm_target(tree, info.rows.most())).waves_per_eu())
-        .flatten();
-    if let Some(tri) = find_tri(tree, &info, rocm, waves_per_eu) {
+    let target = plan_target(tree, info.rows.most());
+    let (bound, try_tri) = if rocm {
+        (RocmTune::at(&tree.knobs, target).waves_per_eu(), true)
+    } else {
+        let tune = WalkTune::at(&tree.knobs, target);
+        (tune.min_blocks(), tune.tri() > 0)
+    };
+    if try_tri && let Some(tri) = find_tri(tree, &info, rocm, bound) {
         return Some(vec![tri]);
     }
     let kernel = ConvFused {
@@ -666,7 +660,7 @@ fn propose_with(tree: &Tree, at: T, rocm: bool) -> Option<Vec<Draft>> {
         keeping: tree.keeping(),
         w_form: info.w_form,
         rocm,
-        waves_per_eu,
+        bound,
     };
     let reads = vec![
         Read::Node(info.x),

@@ -6,12 +6,16 @@ using namespace tessera;
 
 #if defined(TESSERA_CUDA) || defined(TESSERA_HIP)
 
+constexpr u32 CF_THREADS = 32u;
+#ifndef CF_MIN_BLOCKS
+#define CF_MIN_BLOCKS 8
+#endif
 #if defined(TESSERA_HIP) && defined(CF_WAVES)
-#define CF_BOUNDS __launch_bounds__(32) __attribute__((amdgpu_waves_per_eu(CF_WAVES, 16)))
+#define CF_BOUNDS __launch_bounds__(CF_THREADS) __attribute__((amdgpu_waves_per_eu(CF_WAVES, 16)))
 #elif defined(TESSERA_HIP)
-#define CF_BOUNDS __launch_bounds__(32)
+#define CF_BOUNDS __launch_bounds__(CF_THREADS)
 #else
-#define CF_BOUNDS __launch_bounds__(32, 8)
+#define CF_BOUNDS __launch_bounds__(CF_THREADS, CF_MIN_BLOCKS)
 #endif
 
 namespace {
