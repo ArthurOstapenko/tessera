@@ -501,6 +501,7 @@ static inline void cm_build_hist(
 
 static inline float4 cm_post(
     float4 last4, float4 cur, device const float *res, ulong at, uint post_mode, float post_scale) {
+    if (post_mode == 3u) return last4 / (1.0f + exp(-last4));
     float4 val = (post_mode > 0u) ? ((cur + last4) * post_scale) : last4;
     if (post_mode == 2u) val += *(device const float4 *)(res + at);
     return val;
@@ -735,6 +736,23 @@ static inline void cm_t4_body(
 }
 
 template <uint MT>
+static inline void cm_emit_step(
+    device const float *x, device const float *res, device float *out,
+    ulong at, uint pos, thread uint &prev, thread float4 hist[MT],
+    const thread float4 tw[MT], uint taps, uint dilation, uint hist_len,
+    uint post_mode, float post_scale, thread float4 &last4) {
+    float4 cur = float4(0.0f);
+    if (pos != prev) {
+        cur = *(device const float4 *)(x + at);
+        last4 = cm_step<MT>(cur, hist, tw, taps, dilation, hist_len);
+        prev = pos;
+    } else if (post_mode == 1u || post_mode == 2u) {
+        cur = *(device const float4 *)(x + at);
+    }
+    *(device float4 *)(out + at) = cm_post(last4, cur, res, at, post_mode, post_scale);
+}
+
+template <uint MT>
 static inline void cm_conv_body(
     device const float *x,
     device const uchar *w_raw,
@@ -809,17 +827,9 @@ static inline void cm_conv_body(
                 for (uint k = 0u; k < hist_len; k++) hist[k] = float4(0.0f);
             }
             ulong at = ulong(r) * ulong(width) + ulong(c0);
-            float4 cur = float4(0.0f);
-            if (pos != prev) {
-                cur = *(device const float4 *)(x + at);
-                last4 = cm_step<MT>(cur, hist, tw, taps, dilation, hist_len);
-                prev = pos;
-            } else if (post_mode > 0u) {
-                cur = *(device const float4 *)(x + at);
-            }
-            float4 val = (post_mode > 0u) ? ((cur + last4) * post_scale) : last4;
-            if (post_mode == 2u) val += *(device const float4 *)(res + at);
-            *(device float4 *)(out + at) = val;
+            cm_emit_step<MT>(
+                x, res, out, at, pos, prev, hist, tw, taps, dilation, hist_len,
+                post_mode, post_scale, last4);
         }
         if (write_keep && loaded) {
             for (uint k = 0u; k < hist_len; k++) {
@@ -848,30 +858,25 @@ static inline void cm_conv_body(
             if (s >= seqs) continue;
             uint pos = positions[r];
             ulong at = ulong(r) * ulong(width) + ulong(c0);
-            float4 cur = float4(0.0f);
             if (s != cur_s) {
                 uint eff_r = r;
                 cm_build_hist<MT>(x, slots, positions, state, s, r, c0, width, hist_len, false, hist, eff_r);
                 float4 eff_cur = *(device const float4 *)(x + ulong(eff_r) * ulong(width) + ulong(c0));
                 last4 = cm_step<MT>(eff_cur, hist, tw, taps, dilation, hist_len);
-                cur = (eff_r == r || post_mode == 0u) ? eff_cur : *(device const float4 *)(x + at);
+                float4 cur = (eff_r == r || post_mode == 0u || post_mode == 3u)
+                    ? eff_cur
+                    : *(device const float4 *)(x + at);
+                *(device float4 *)(out + at) = cm_post(last4, cur, res, at, post_mode, post_scale);
                 prev = pos;
                 cur_s = s;
             } else {
                 if (pos == 0u && prev != 0u) {
                     for (uint k = 0u; k < hist_len; k++) hist[k] = float4(0.0f);
                 }
-                if (pos != prev) {
-                    cur = *(device const float4 *)(x + at);
-                    last4 = cm_step<MT>(cur, hist, tw, taps, dilation, hist_len);
-                    prev = pos;
-                } else if (post_mode > 0u) {
-                    cur = *(device const float4 *)(x + at);
-                }
+                cm_emit_step<MT>(
+                    x, res, out, at, pos, prev, hist, tw, taps, dilation, hist_len,
+                    post_mode, post_scale, last4);
             }
-            float4 val = (post_mode > 0u) ? ((cur + last4) * post_scale) : last4;
-            if (post_mode == 2u) val += *(device const float4 *)(res + at);
-            *(device float4 *)(out + at) = val;
         }
         return;
     }

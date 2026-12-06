@@ -294,6 +294,7 @@ fn sconv_graph(seqs: u64, width: u64, taps: u64, mode: u8) -> Graph {
     let out = match mode {
         1 => s,
         2 => h_opt.unwrap().add(&s),
+        4 => y.act(tessera_graph::Act::Silu),
         _ => y.add(&s),
     };
     m.finish([(Role::Logits, &out)])
@@ -317,8 +318,8 @@ fn m4_conv_device() -> Device {
 #[test]
 fn conv_sconv_modes() {
     let dev = m4_conv_device();
-    // Positive checks for fused modes 1 and 2.
-    for mode in [1u8, 2] {
+    // Positive checks for fused modes 1, 2, and SiLU (4).
+    for mode in [1u8, 2, 4] {
         let g = sconv_graph(2, 32, 4, mode);
         let plan = lower(&g, 0, &[(Seqs, 2), (Rows, 8)], &dev).unwrap();
         let convs: Vec<_> = plan
@@ -399,7 +400,7 @@ fn conv_sconv_modes() {
         return;
     };
     let mut draws = Noise(89);
-    for mode in [1u8, 2] {
+    for mode in [1u8, 2, 4] {
         let g = sconv_graph(2, 32, 4, mode);
         let w = Tensor::f32(vec![32, 4], (0..32 * 4).map(|_| draws.draw()).collect());
         let mut store = Store::default();

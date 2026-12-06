@@ -49,7 +49,7 @@ static METAL_CONV: ConvKernels = ConvKernels {
     guess: GUESS,
     group_bytes: 64,
     entry: conv_entry,
-    silu: false,
+    silu: true,
 };
 
 fn propose_conv(tree: &Tree, at: T) -> Option<Vec<Draft>> {
