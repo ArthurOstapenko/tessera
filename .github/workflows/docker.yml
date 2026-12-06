@@ -333,3 +333,83 @@ jobs:
           cache-key: ${{ steps.rust-cache.outputs.cache-key }}
           cache-hit: ${{ steps.rust-cache.outputs.cache-hit }}
           lock-match: ${{ steps.rust-cache.outputs.lock-match }}
+
+  hwtest-metal:
+    name: hwtest (metal/arm64)
+    needs: plan
+    if: needs.plan.outputs.hwtest == 'true'
+    runs-on: macos-15
+    permissions:
+      contents: read
+      packages: write
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
+      TESSERA_COMMIT: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - id: rust-cache
+        uses: ./.github/actions/rust-cache
+        with:
+          mode: restore
+          slot: hwtest-metal-arm64
+      - uses: ./.github/actions/sccache-setup
+      - name: Build tesserax and nextest archive
+        run: |
+          mkdir -p archive
+          cargo build --locked --release -p tessera-cli --bin tesserax
+          cargo nextest archive --locked --workspace --archive-file archive/tests.tar.zst
+      - name: Package macOS Metal OCI bundle
+        run: |
+          set -euo pipefail
+          rm -rf bundle bundle.tar.gz /tmp/hwtest-bundle-smoke
+          mkdir -p bundle/bin bundle/archive
+          git archive HEAD | tar -x -C bundle
+          install -m 755 "$CARGO_TARGET_DIR/release/tesserax" bundle/bin/tesserax
+          install -m 755 "$(command -v cargo-nextest)" bundle/bin/cargo-nextest
+          cp archive/tests.tar.zst bundle/archive/tests.tar.zst
+          printf '%s\n' "$TESSERA_COMMIT" > bundle/COMMIT
+          chmod 755 bundle/tools/scripts/hwtest-run.sh
+          tar -czf bundle.tar.gz -C bundle .
+          ls -lh bundle.tar.gz
+          mkdir -p /tmp/hwtest-bundle-smoke
+          tar -xzf bundle.tar.gz -C /tmp/hwtest-bundle-smoke
+          PATH="/usr/bin:/bin" HWTEST_ROOT=/tmp/hwtest-bundle-smoke \
+            /tmp/hwtest-bundle-smoke/tools/scripts/hwtest-run.sh --help
+          PATH="/usr/bin:/bin" /tmp/hwtest-bundle-smoke/bin/cargo-nextest nextest --version
+          PATH="/usr/bin:/bin" /tmp/hwtest-bundle-smoke/bin/tesserax --version
+          rm -rf /tmp/hwtest-bundle-smoke
+      - if: needs.plan.outputs.publish == 'true'
+        uses: oras-project/setup-oras@v1
+      - if: needs.plan.outputs.publish == 'true'
+        name: Publish Metal OCI bundle to GHCR
+        env:
+          IMAGE: ${{ needs.plan.outputs.image }}-hwtest
+          SHORT_SHA: ${{ needs.plan.outputs.short_sha }}
+          SOURCE: ${{ github.server_url }}/${{ github.repository }}
+          REVISION: ${{ github.sha }}
+          GH_ACTOR: ${{ github.actor }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GH_TOKEN" | oras login ghcr.io -u "$GH_ACTOR" --password-stdin
+          oras push \
+            --artifact-type application/vnd.kindling.hwtest.bundle.v1 \
+            --annotation "org.opencontainers.image.source=$SOURCE" \
+            --annotation "org.opencontainers.image.revision=$REVISION" \
+            "$IMAGE:metal-arm64-sha-$SHORT_SHA" \
+            "bundle.tar.gz:application/vnd.kindling.hwtest.bundle.v1+tar+gzip"
+          oras tag "$IMAGE:metal-arm64-sha-$SHORT_SHA" "metal-arm64-main"
+      - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: ./.github/actions/rust-cache
+        with:
+          mode: save
+          slot: hwtest-metal-arm64
+          save-if: 'true'
+          cache-key: ${{ steps.rust-cache.outputs.cache-key }}
+          cache-hit: ${{ steps.rust-cache.outputs.cache-hit }}
+          lock-match: ${{ steps.rust-cache.outputs.lock-match }}

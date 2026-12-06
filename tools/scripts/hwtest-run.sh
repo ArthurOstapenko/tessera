@@ -1,17 +1,25 @@
 #!/bin/sh
-# Entrypoint for tessera hwtest images and native runs.
+# Entrypoint for tessera hwtest containers and prebuilt macOS bundles.
 set -eu
 
 suite="${1:-}"
-backend="${TESSERA_HWTEST_BACKEND:-}"
-out="${TESSERA_HWTEST_OUT:-/out}"
-src="${TESSERA_HWTEST_SRC:-/src}"
-archive="${TESSERA_HWTEST_ARCHIVE:-/opt/tessera/tests.tar.zst}"
-commit="${TESSERA_COMMIT:-}"
-image="${TESSERA_HWTEST_IMAGE:-}"
-agent="${TESSERA_HWTEST_AGENT:-hwtest}"
-
 case "$suite" in
+    -h|--help)
+        cat <<'EOF'
+usage: hwtest-run.sh <probe|cases|hw>
+
+Environment:
+  HWTEST_ROOT              Workspace or extracted bundle root (default: /src)
+  HWTEST_OUT               Output directory for result.json and junit.xml (default: /out)
+  HWTEST_BIN_DIR           Directory holding tesserax and cargo-nextest
+  HWTEST_ARCHIVE           Path to cargo-nextest archive (.tar.zst)
+  TESSERA_HWTEST_BACKEND   Backend name: cuda, rocm, intel, or metal (default on macOS)
+  TESSERA_COMMIT           Commit SHA recorded in result.json
+  TESSERA_HWTEST_IMAGE     Image or bundle digest recorded in result.json
+  TESSERA_HWTEST_AGENT     Agent identifier recorded in result.json
+EOF
+        exit 0
+        ;;
     probe|cases|hw) ;;
     *)
         echo "tessera-hwtest: unknown suite '$suite' (want probe, cases, or hw)" >&2
@@ -19,10 +27,45 @@ case "$suite" in
         ;;
 esac
 
+root="${HWTEST_ROOT:-${TESSERA_HWTEST_SRC:-/src}}"
+out="${HWTEST_OUT:-${TESSERA_HWTEST_OUT:-/out}}"
+if [ -n "${HWTEST_BIN_DIR:-}" ]; then
+    bin_dir="$HWTEST_BIN_DIR"
+elif [ -d "$root/bin" ]; then
+    bin_dir="$root/bin"
+else
+    bin_dir="/usr/local/bin"
+fi
+if [ -d "$bin_dir" ]; then
+    PATH="$bin_dir:$PATH"
+    export PATH
+fi
+
+if [ -n "${HWTEST_ARCHIVE:-}" ]; then
+    archive="$HWTEST_ARCHIVE"
+elif [ -n "${TESSERA_HWTEST_ARCHIVE:-}" ]; then
+    archive="$TESSERA_HWTEST_ARCHIVE"
+elif [ -f "$root/archive/tests.tar.zst" ]; then
+    archive="$root/archive/tests.tar.zst"
+else
+    archive="/opt/tessera/tests.tar.zst"
+fi
+
+backend="${HWTEST_BACKEND:-${TESSERA_HWTEST_BACKEND:-}}"
+if [ -z "$backend" ] && [ "$(uname -s)" = "Darwin" ]; then
+    backend="metal"
+fi
 if [ -z "$backend" ]; then
-    echo "tessera-hwtest: TESSERA_HWTEST_BACKEND is required" >&2
+    echo "tessera-hwtest: HWTEST_BACKEND or TESSERA_HWTEST_BACKEND is required" >&2
     exit 2
 fi
+
+commit="${HWTEST_COMMIT:-${TESSERA_COMMIT:-}}"
+if [ -z "$commit" ] && [ -f "$root/COMMIT" ]; then
+    commit=$(tr -d '\r\n' < "$root/COMMIT")
+fi
+image="${HWTEST_IMAGE:-${TESSERA_HWTEST_IMAGE:-}}"
+agent="${HWTEST_AGENT:-${TESSERA_HWTEST_AGENT:-hwtest}}"
 
 mkdir -p "$out"
 log_file="$out/run.log"
@@ -60,28 +103,32 @@ else
     else
         filter='package(tessera-gpukit) | binary_id(tessera-engine::sampling_test) | package(tessera-intel-linear) | test(/resid_gate_edge|trellis_relu2/)'
     fi
-    target_dir="$out/nextest-target"
-    mkdir -p "$target_dir"
+    extract_dir="$out/nextest-extract"
+    rm -rf "$extract_dir"
+    mkdir -p "$extract_dir"
     set +e
     if [ -f "$archive" ]; then
-        env -u CI \
-            TESSERA_REQUIRE_GPU="$backend" \
-            TESSERA_CASES_REPORT="$cases_file" \
-            CARGO_TARGET_DIR="$target_dir" \
-            cargo-nextest nextest run \
-            --archive-file "$archive" \
-            --workspace-remap "$src" \
-            --profile ci \
-            --no-fail-fast \
-            -E "$filter" >"$log_file" 2>&1
-        rc=$?
-    else
         (
-            cd "$src"
+            cd "$root"
             env -u CI \
                 TESSERA_REQUIRE_GPU="$backend" \
                 TESSERA_CASES_REPORT="$cases_file" \
-                CARGO_TARGET_DIR="$target_dir" \
+                cargo-nextest nextest run \
+                --archive-file "$archive" \
+                --extract-to "$extract_dir" \
+                --workspace-remap "$root" \
+                --profile ci \
+                --no-fail-fast \
+                -E "$filter"
+        ) >"$log_file" 2>&1
+        rc=$?
+    else
+        (
+            cd "$root"
+            env -u CI \
+                TESSERA_REQUIRE_GPU="$backend" \
+                TESSERA_CASES_REPORT="$cases_file" \
+                CARGO_TARGET_DIR="$extract_dir" \
                 cargo nextest run \
                 --workspace \
                 --profile ci \
@@ -91,10 +138,16 @@ else
         rc=$?
     fi
     set -e
-    if [ -f "$target_dir/nextest/ci/junit.xml" ]; then
-        cp "$target_dir/nextest/ci/junit.xml" "$junit_file"
-    fi
-    rm -rf "$target_dir"
+    for candidate in \
+        "$extract_dir/target/nextest/ci/junit.xml" \
+        "$extract_dir/nextest/ci/junit.xml" \
+        "$root/target/nextest/ci/junit.xml"; do
+        if [ -f "$candidate" ]; then
+            cp "$candidate" "$junit_file"
+            break
+        fi
+    done
+    rm -rf "$extract_dir" "$root/target/nextest"
 fi
 
 t1=$(now_ms)
