@@ -35,6 +35,7 @@ use tessera_lower::{
         self.ks,
         self.tier,
         self.dbuf,
+        self.w8a16,
         self.x_bf16,
         self.y_bf16,
         self.min_blocks,
@@ -51,6 +52,7 @@ struct FastMmMulti {
     ks: usize,
     tier: u8,
     dbuf: bool,
+    w8a16: bool,
     x_bf16: bool,
     y_bf16: bool,
     min_blocks: Option<u32>,
@@ -122,10 +124,10 @@ fn multi_needs(k: &FastMmMulti) -> Needs {
             ..needs(Backend::Cuda, super::MX64_SMEM + split_pad, 256)
         };
     }
-    let mult = if k.k.is_multiple_of(512) { 2 } else { 1 };
+    let mx = super::mx_small_smem(k.k.is_multiple_of(512));
     Needs {
         bf16_tile: true,
-        ..needs(Backend::Cuda, mult * 16 * 140 * 4 + split_pad, 128)
+        ..needs(Backend::Cuda, mx + split_pad, 128)
     }
 }
 
@@ -164,8 +166,13 @@ fn multi_source(k: &FastMmMulti) -> Source {
         k.y_bf16,
         false,
     );
-    if k.tier < 3 && k.k.is_multiple_of(512) {
-        defs.push(("MM_MX_DBUF", 1));
+    if k.tier < 3 {
+        if k.k.is_multiple_of(512) {
+            defs.push(("MM_MX_DBUF", 1));
+        }
+        if k.w8a16 {
+            defs.push(("MM_MX_W8A16", 1));
+        }
     }
     linear_source_with(k.entry(), defs)
 }
@@ -334,7 +341,9 @@ fn propose_mm_multi_for(tree: &Tree, at: T, r64_dbuf: bool) -> Option<Vec<Draft>
     if !r64_dbuf && tier != 3 {
         return None;
     }
-    let mx_tune = super::tune::Mxfp8Tune::at(&tree.knobs, crate::plan_target(tree, first.m));
+    let target = crate::plan_target(tree, first.m);
+    let mx_tune = super::tune::Mxfp8Tune::at(&tree.knobs, target);
+    let w8a16 = tier < 3 && super::tune::mx_w8a16(&tree.knobs, target, first.m);
     let min_blocks = match tier {
         3 => mx_tune.tall_min_blocks(),
         1 | 2 => mx_tune.wide_min_blocks(),
@@ -370,6 +379,7 @@ fn propose_mm_multi_for(tree: &Tree, at: T, r64_dbuf: bool) -> Option<Vec<Draft>
         ks,
         tier,
         dbuf: tier == 3 && r64_dbuf,
+        w8a16,
         x_bf16: first.x_bf16,
         y_bf16,
         min_blocks,
@@ -425,6 +435,7 @@ fn draft_multi_mx8(tree: &Tree, at: T, wide: bool) -> Option<Vec<Draft>> {
         ks,
         tier: 4,
         dbuf: false,
+        w8a16: false,
         x_bf16: first.x_bf16,
         y_bf16,
         min_blocks: None,

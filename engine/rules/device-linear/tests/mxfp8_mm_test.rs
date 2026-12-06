@@ -2,18 +2,21 @@
 
 mod common;
 
-use common::{cuda_plat, cuda_platform, floats_weight, multi_graph, parity, same};
+use common::{
+    cuda_plat, cuda_platform, device_run, draw, fixed_meta, floats_weight, multi_graph, parity,
+    same, tuned,
+};
 use tessera_device_linear as _;
 use tessera_kernels as _;
 use tessera_linear as _;
 
 use tessera_graph::DimName::Rows;
-use tessera_graph::{Act, Dim, DimExpr, Graph, Node, NodeId, Op, Port, Role, Row, Stage};
-use tessera_interp::Tensor;
+use tessera_graph::{Act, DType, Dim, DimExpr, Graph, Node, NodeId, Op, Port, Role, Row, Stage};
+use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, named};
 use tessera_lower::{Arg, Compute, Device, Pins, Platform, Site, Source, lower};
 use tessera_testkit::graphs::{linear, push_node, with_bf16_x, with_epi, with_stage};
-use tessera_testkit::{Noise, x_pair};
+use tessera_testkit::{Noise, cosine_f32, x_pair};
 
 fn mxfp8_graph(rows: &[Dim], k: u64, n: u64, mode: u8, x_bf16: bool) -> Graph {
     let g = linear(rows, k, n);
@@ -68,15 +71,27 @@ fn mxfp8_small_batch_smem() {
     let mut cuda = cuda_plat("sm_121", 48, 273e9, 0);
     cuda.row.as_mut().unwrap().mxfp8_tile = None;
     let dev = Device::default().on(cuda).pinned(Pins::all(form));
-    let sm = 2 * 16 * 140 * 4;
+    let (sm, sm256) = (2 * 16 * 140 * 4, 2 * 16 * 72 * 4);
     for (k, n, m, want, smem) in [
         (1024, 4096, 8, "tessera_mm_mxfp8_r8", sm),
         (2048, 576, 8, "tessera_mm_mxfp8_r8_sk", sm + 16),
         (1024, 4096, 16, "tessera_mm_mxfp8_r16", sm),
         (2048, 576, 16, "tessera_mm_mxfp8_r16_sk", sm + 16),
+        (768, 4096, 8, "tessera_mm_mxfp8_r8", sm256),
+        (768, 256, 8, "tessera_mm_mxfp8_r8_sk", sm256 + 16),
     ] {
         let plan = lower(&linear(&rows, k, n), 0, &[(Rows, m)], &dev).unwrap();
         let step = &plan.steps[0];
+        assert_eq!(step.kernel.source().entry(), want);
+        assert_eq!(step.kernel.needs().group_bytes, smem);
+    }
+    for (n, want, smem) in [
+        (2048u64, "tessera_mm_mxfp8_r8_m2", sm256),
+        (768, "tessera_mm_mxfp8_r8_m2_sk", sm256 + 16),
+    ] {
+        let g = multi_graph(&rows, 768, &[n, n], None, false);
+        let plan = lower(&g, 0, &[(Rows, 8)], &dev).unwrap();
+        let step = find_multi(&plan).unwrap();
         assert_eq!(step.kernel.source().entry(), want);
         assert_eq!(step.kernel.needs().group_bytes, smem);
     }
@@ -188,6 +203,97 @@ fn cuda_mxfp8_mm_parity() {
         let (cos, _) = parity(&settings, plan, &base_g, &[w], &ins, y_bf16);
         assert!(cos >= 0.995, "{tag}: cos={cos}");
     }
+}
+
+#[test]
+fn cuda_w8a16_bf16_range() {
+    let Some((settings, platform)) = cuda_platform() else {
+        return;
+    };
+    let rows = [Dim::bounded(Rows, 64)];
+    let form = named("mxfp8").unwrap();
+    let mut rng = Noise(0xA16);
+    let (m, n, k) = (8u64, 512u64, 512u64);
+    let w = floats_weight(form, vec![n as usize, k as usize], 0.5, &mut rng);
+    // Isolated 1e-10 row catches FP16 underflow, +-1e5 catch FP16 overflow.
+    let mut xv = draw((m * k) as usize, 0.5, &mut rng);
+    xv[2 * k as usize..3 * k as usize].fill(0.0);
+    (xv[0], xv[k as usize + 17], xv[2 * k as usize + 3]) = (1e5, -1e5, 1e-10);
+    let base_g = mxfp8_graph(&rows, k, n, 0, false);
+    let mk_dev = |rule| {
+        tuned(
+            Device::default()
+                .on(platform.clone())
+                .pinned(mx_pins(false))
+                .favoring(rule),
+            &["fast_mm_mxfp8:w8a16_rows=32"],
+        )
+    };
+    let dev = mk_dev("fast_mm");
+    for x_bf16 in [true, false] {
+        let g = mxfp8_graph(&rows, k, n, 0, x_bf16);
+        let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
+        assert!(fixed_meta(&plan.steps[0]).1.contains("MM_MX_W8A16"));
+        let sh = vec![m as usize, k as usize];
+        let xr = Tensor::f32(
+            sh.clone(),
+            if x_bf16 {
+                BF16_FORM.roundtrip(&xv)
+            } else {
+                xv.clone()
+            },
+        );
+        let xg = if x_bf16 {
+            Tensor::from_bytes(sh, DType::Bf16, &BF16_FORM.pack(&xv))
+        } else {
+            xr.clone()
+        };
+        let want = run(&base_g, std::slice::from_ref(&w.0), 0, &[xr]).unwrap();
+        let got = device_run(&settings, plan, &[&w.1], &[&xg]);
+        let (gv, wv) = (got[0].floats().unwrap(), want[0].floats().unwrap());
+        assert!(gv.iter().all(|v| v.is_finite()) && cosine_f32(gv, wv) >= 0.99999);
+        for r in 0..3 {
+            let (s, e) = (r * n as usize, (r + 1) * n as usize);
+            assert!(cosine_f32(&gv[s..e], &wv[s..e]) >= 0.9999);
+            if r == 2 {
+                let mx = wv[s..e].iter().fold(0.0f32, |a, &b| a.max(b.abs()));
+                let err = gv[s..e]
+                    .iter()
+                    .zip(&wv[s..e])
+                    .fold(0.0f32, |a, (&x, &y)| a.max((x - y).abs()));
+                assert!(mx > 0.0 && err <= 1e-2 * mx, "tiny row err={err} mx={mx}");
+            }
+        }
+    }
+    for (sm, sn, sk, want) in [
+        (16u64, 128u64, 768u64, "tessera_mm_mxfp8_r16_sk"),
+        (32, 128, 768, "tessera_mm_mxfp8_r32_sk"),
+    ] {
+        let bg = mxfp8_graph(&rows, sk, sn, 0, false);
+        let plan = lower(&mxfp8_graph(&rows, sk, sn, 0, true), 0, &[(Rows, sm)], &dev).unwrap();
+        assert_eq!(plan.steps[0].kernel.source().entry(), want);
+        assert!(fixed_meta(&plan.steps[0]).1.contains("MM_MX_W8A16"));
+        let ins = epi_ins(sm, sn, sk, 0, true, &mut rng);
+        let w = floats_weight(form, vec![sn as usize, sk as usize], 0.5, &mut rng);
+        let (cos, _) = parity(&settings, plan, &bg, &[w], &ins, false);
+        assert!(cos >= 0.9999);
+    }
+    let (mg, mn, mk) = (
+        multi_graph(&rows, 768, &[768, 768], None, false),
+        768u64,
+        768u64,
+    );
+    let mplan = lower(&mg, 0, &[(Rows, 8)], &mk_dev("fast_mm_multi")).unwrap();
+    let ms = find_multi(&mplan).unwrap();
+    assert_eq!(ms.kernel.source().entry(), "tessera_mm_mxfp8_r8_m2_sk");
+    assert!(fixed_meta(ms).1.contains("MM_MX_W8A16"));
+    let ws = [
+        floats_weight(form, vec![mn as usize, mk as usize], 0.5, &mut rng),
+        floats_weight(form, vec![mn as usize, mk as usize], 0.5, &mut rng),
+    ];
+    let ins = [same(vec![8, mk as usize], 0.5, &mut rng)];
+    let (cos, _) = parity(&settings, mplan, &mg, &ws, &ins, false);
+    assert!(cos >= 0.9999);
 }
 
 #[test]

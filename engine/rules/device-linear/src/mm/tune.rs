@@ -39,6 +39,7 @@ tessera_lower::knob_table! {
     kernel "fast_mm_mxfp8" as Mxfp8Tune;
     wide_rows = 8, knob 1..=8;
     tall_rows = 32, knob 1..=32;
+    w8a16_rows, knob 0..=32, unset;
     target_groups = 144, knob 1..=2048;
     tall_min_groups = 160, knob 1..=2048;
     tall_target_groups = 192, knob 1..=2048;
@@ -61,6 +62,15 @@ tessera_lower::knob_table! {
 tessera_lower::knob_table! {
     kernel "fast_mm_f32" as F32Tune;
     min_blocks, knob 1..=16, unset;
+}
+
+pub(super) fn mx_w8a16(knobs: &Knobs, target: Target<'_>, m: usize) -> bool {
+    let def = if target.chip.starts_with("sm_121") {
+        32
+    } else {
+        0
+    };
+    m <= Mxfp8Tune::at(knobs, target).w8a16_rows().unwrap_or(def)
 }
 
 pub(super) fn fit_splits(want: Option<usize>, chunks: usize) -> Option<usize> {

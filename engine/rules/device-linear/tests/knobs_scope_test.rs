@@ -129,6 +129,30 @@ fn mm_multi_mx8_scope() {
         sp,
         "#define MM_MX_R8_SK_BLK 2",
     );
+    let wm = Case(&mg, "mxfp8", "fast_mm_multi", "fast_mm_mxfp8_multi");
+    assert!(
+        wm.info(&[(Rows, 8)], "sm_121", "")
+            .2
+            .contains("MM_MX_W8A16")
+    );
+    assert!(
+        !wm.info(&[(Rows, 8)], "sm_120", "")
+            .2
+            .contains("MM_MX_W8A16")
+    );
+    wm.check(
+        &[(Rows, 8)],
+        &[(Rows, 16)],
+        ["sm_120", "sm_121"],
+        "fast_mm_mxfp8:w8a16_rows=16,rows=8..8,chip=sm_120",
+        "#define MM_MX_W8A16 1",
+    );
+    let off = wm.info(
+        &[(Rows, 8)],
+        "sm_121",
+        "fast_mm_mxfp8:w8a16_rows=0,rows=8..8,chip=sm_121",
+    );
+    assert!(!off.2.contains("MM_MX_W8A16"));
     // Plan Rows wins over local m in mx8.
     let g = graphs::linear(&[Dim::bounded(Seqs, 4), Dim::bounded(Rows, 128)], 512, 1024);
     let mx = "fast_mm_mxfp8_mx8:prep_min_blocks=2,rows=32..32,chip=sm_120a";
