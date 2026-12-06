@@ -151,25 +151,36 @@ fn assign_with(s: &Selected, order: &[usize], waves: bool) -> Plan {
         b.kept_bufs[slot.buffer as usize] = true;
     }
     b.pack_control();
-    let mut defined = vec![false; s.values.len()];
-    for &v in &s.inputs {
-        defined[v.0 as usize] = true;
-    }
+    // Layer-boundary slicing only runs on single-rank plans.
+    let track_live = s.ranks <= 1;
+    let mut defined = if track_live {
+        let mut d = vec![false; s.values.len()];
+        for &v in &s.inputs {
+            d[v.0 as usize] = true;
+        }
+        d
+    } else {
+        Vec::new()
+    };
     let mut prev_layer: Option<&str> = None;
     for (at, &i) in order.iter().enumerate() {
-        let cur_layer = Step::layer_tag(s.ops[i].site.as_deref());
-        if let (Some(a), Some(c)) = (prev_layer, cur_layer)
-            && a != c
-        {
-            b.record_layer_live(at, &defined);
-        }
-        if cur_layer.is_some() {
-            prev_layer = cur_layer;
+        if track_live {
+            let cur_layer = Step::layer_tag(s.ops[i].site.as_deref());
+            if let (Some(a), Some(c)) = (prev_layer, cur_layer)
+                && a != c
+            {
+                b.record_layer_live(at, &defined);
+            }
+            if cur_layer.is_some() {
+                prev_layer = cur_layer;
+            }
         }
         b.step(at, i);
-        defined[s.ops[i].write.0 as usize] = true;
-        for &v in &s.ops[i].also {
-            defined[v.0 as usize] = true;
+        if track_live {
+            defined[s.ops[i].write.0 as usize] = true;
+            for &v in &s.ops[i].also {
+                defined[v.0 as usize] = true;
+            }
         }
     }
     b.flush_wave();
@@ -532,6 +543,7 @@ impl Buffers<'_> {
                 merged.push((buf, lo, hi - lo));
             }
         }
+        merged.shrink_to_fit();
         self.plan.layer_live.push((step_idx, merged));
     }
 

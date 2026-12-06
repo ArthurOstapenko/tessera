@@ -2,6 +2,7 @@
 
 use crate::Error;
 use crate::run::Run;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tessera_graph::DimName;
 use tessera_lower::{Plan, Slot, Step};
@@ -37,7 +38,7 @@ pub(crate) struct Cut {
 /// Suspended plan waiting to run its remaining slices.
 #[derive(Debug)]
 pub struct SlicedPlan {
-    plan: Plan,
+    plan: Arc<Plan>,
     bound: Vec<(DimName, u32)>,
     outputs: Vec<Slot>,
     cuts: Vec<Cut>,
@@ -353,7 +354,7 @@ pub fn start_slice(
         return Ok(SliceOut::Done(outputs));
     };
     Ok(SliceOut::Pending(Box::new(SlicedPlan {
-        plan: runner.plan().clone(),
+        plan: Arc::clone(&runner.base().plan),
         bound,
         outputs,
         cuts,

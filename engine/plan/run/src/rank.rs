@@ -2,6 +2,7 @@
 
 use crate::{Backed, Base, Error, HostPool, Run};
 use std::ops::Range;
+use std::sync::Arc;
 use std::time::Instant;
 use tessera_codegen::Precision;
 use tessera_engine_comm::{Transport, gathered, gathered_rows, summed, summed_slice};
@@ -150,6 +151,13 @@ pub trait RankRun: Run {
         plan: &Plan,
         sum: Option<&mut (dyn Sum + 'static)>,
     ) -> Result<(), Error>;
+    fn replan_shared_with(
+        &mut self,
+        plan: Arc<Plan>,
+        sum: Option<&mut (dyn Sum + 'static)>,
+    ) -> Result<(), Error> {
+        self.replan_with(&plan, sum)
+    }
     fn run_with(
         &mut self,
         steps: Range<usize>,
@@ -661,6 +669,14 @@ impl<T: Transport> Run for Rank<T> {
         match &mut self.runner {
             Inner::Device(dev) => dev.replan_with(plan, self.grid.as_deref_mut()),
             Inner::Plain(r) => r.replan(plan),
+        }
+    }
+
+    fn replan_shared(&mut self, plan: Arc<Plan>) -> Result<(), Error> {
+        carried(&plan, self.grid.as_deref())?;
+        match &mut self.runner {
+            Inner::Device(dev) => dev.replan_shared_with(plan, self.grid.as_deref_mut()),
+            Inner::Plain(r) => r.replan_shared(plan),
         }
     }
 

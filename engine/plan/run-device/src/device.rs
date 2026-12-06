@@ -1,6 +1,8 @@
 //! Replays a plan on any GPU over the device traits.
 
-use crate::cache::{GraphKey, GraphSet, Lru, MAX_GRAPHS, Prepared, store_graph};
+use crate::cache::{
+    GraphKey, GraphSet, Lru, MAX_GRAPH_STEPS, MAX_GRAPHS, MAX_PREPARED_STEPS, Prepared, store_graph,
+};
 use crate::lanes::LaneSync;
 use crate::marks;
 use crate::paged::{KvMem, Pager};
@@ -78,8 +80,8 @@ pub(crate) struct Runner<D: Device> {
     /// Reloads that launches applied, for the next `refresh`.
     missed: Vec<Reload>,
     compiled: Kernels<D::Kernel>,
-    /// Inactive plans' compiled tables, for fast switching.
-    plans: HashMap<u64, Prepared<D::Kernel>>,
+    /// Inactive plans' compiled tables, bounded by LRU and step budget.
+    plans: Lru<u64, Prepared<D::Kernel>>,
     /// Active plan's bound device addresses, in buffer order.
     pub(crate) ptrs: Vec<u64>,
     /// Recorded step ranges per `(plan, bound)`, bounded by LRU.
@@ -189,9 +191,9 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             stamps: None,
             missed: Vec::new(),
             compiled: Kernels::default(),
-            plans: HashMap::new(),
+            plans: Lru::bounded(usize::MAX, MAX_PREPARED_STEPS),
             ptrs: Vec::new(),
-            graphs: Lru::new(MAX_GRAPHS),
+            graphs: Lru::bounded(MAX_GRAPHS, MAX_GRAPH_STEPS),
             evicted: Vec::new(),
             retired: Vec::new(),
             dirty: false,
@@ -475,14 +477,17 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 Err(Capture::Split(at)) => return Ok((None, Some(at))),
                 Err(Capture::Err(e)) => return Err(e),
             };
-            if let Some(evicted) =
-                store_graph(&mut self.graphs, key.clone(), range, &self.ptrs, graph)
-            {
-                self.evicted.extend(evicted.into_values());
+            let evicted = store_graph(&mut self.graphs, key.clone(), range, &self.ptrs, graph);
+            if !evicted.is_empty() {
+                self.evicted.extend(evicted);
                 if let Err(e) = self.finish_evicted() {
                     self.dirty = true;
                     return Err(e);
                 }
+            }
+            // Drop launch descriptors after capturing the full plan.
+            if steps == (0..self.base.plan.steps.len()) {
+                self.base.clear_launches();
             }
             if let Some(t0) = cap_start {
                 self.note_cold(
@@ -513,38 +518,6 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         }
         self.maintain_pager(wait, end)?;
         Ok((secs, None))
-    }
-
-    /// Writes `plan`'s kernel text as files, keeping existing ones.
-    fn write_files(&self, plan: &Plan) -> Result<Vec<PathBuf>, Error> {
-        let Some(files) = &self.overrides else {
-            return Ok(Vec::new());
-        };
-        let mut written = Vec::new();
-        for (entry, step) in &self.entries {
-            let text = overrides::text(&plan.steps[*step], D::BACKEND);
-            written.extend(files.write(entry, &text)?);
-        }
-        Ok(written)
-    }
-
-    /// Gives each step its file's kernel, else the plan's.
-    fn apply(&mut self) {
-        self.step_marked.clone_from(&self.planned_marked);
-        let Some(files) = &self.overrides else {
-            return;
-        };
-        let can_mark = Dialect::of(D::BACKEND) == Dialect::Cuda;
-        for (i, kernel) in self.kernels.iter_mut().enumerate() {
-            let entry = &self.entries[self.uses[i]].0;
-            *kernel = files.kernel(entry).unwrap_or(&self.planned[i]).clone();
-            if can_mark
-                && !self.resident[i]
-                && let Some(text) = files.text(entry)
-            {
-                self.step_marked[i] = text.contains("TS_MARK");
-            }
-        }
     }
 
     /// Rereads changed files before a launch, pausing `sum` if needed.
@@ -717,6 +690,10 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
         self.replan_with(plan, None)
     }
 
+    fn replan_shared(&mut self, plan: Arc<Plan>) -> Result<(), Error> {
+        self.replan_shared_with(plan, None)
+    }
+
     fn gather(&mut self, plan: &Plan, jobs: &mut Vec<kernels::Pending>) {
         let ctx = self.ctx;
         jobs.extend((self.compiled).pending(&plan.steps, D::BACKEND, |j| build::ready(ctx, j)));
@@ -736,9 +713,9 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
             ))
         })?;
         self.base.record_extra_weights(plan);
-        let mut base = self.base.plan.clone();
+        let mut base = (*self.base.plan).clone();
         base.id = Plan::fresh();
-        self.replan(&base)
+        self.replan_shared(Arc::new(base))
     }
 
     fn refresh(&mut self) -> Result<Vec<Reload>, Error> {

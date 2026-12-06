@@ -212,7 +212,7 @@ impl Run for Runner {
             Ok(Buffer::new(zone, Host::new(bytes)))
         })?;
         self.base.record_extra_weights(plan);
-        let mut base = self.base.plan.clone();
+        let mut base = (*self.base.plan).clone();
         base.id = Plan::fresh();
         self.replan(&base)
     }

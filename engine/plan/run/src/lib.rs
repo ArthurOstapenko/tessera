@@ -20,6 +20,7 @@ pub mod slice;
 mod slice_test;
 pub mod testing;
 mod watch;
+mod weights;
 
 pub use grid::{FormMeta, Grid, Item, ItemKind, KeptDesc, Layout};
 pub use held::Held;

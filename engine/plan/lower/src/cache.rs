@@ -3,7 +3,8 @@
 use crate::Plan;
 use crate::cost::Device;
 use crate::{Error, Report, Wants, explain_upto, lower_upto};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 use tessera_graph::{DimName, Graph, Size};
 
 /// A plan holds while its graph and device stay unchanged.
@@ -13,20 +14,45 @@ type Key = (u64, usize, Wants, Vec<(DimName, u64)>, Vec<DimName>, u64);
 const LEAST: u64 = 16;
 /// Minimum Context bucket, capped to the graph's bound.
 const LEAST_CONTEXT: u64 = 256;
+/// Byte budget for cached plans (~512 B per step).
+const MAX_PLAN_BYTES: usize = 512 * 1024 * 1024;
+/// Step budget derived from `MAX_PLAN_BYTES` (~512 B per step).
+const MAX_STEPS: usize = MAX_PLAN_BYTES / 512;
 
 /// Each runtime dimension's bucket, bound at launch.
 pub type Bound = Vec<(DimName, u32)>;
 
-/// Lowered plans by graph, entry and sizes.
-#[derive(Default)]
+/// Lowered plans by graph, entry and sizes, bounded by LRU.
 pub struct Cache {
-    plans: HashMap<Key, Plan>,
+    plans: HashMap<Key, Arc<Plan>>,
+    order: VecDeque<Key>,
+    steps: usize,
+    max_plans: usize,
+    max_steps: usize,
     /// Each graph seen, by address, with its hash.
     graphs: Vec<(*const Graph, u64)>,
     pub hits: usize,
 }
 
+impl Default for Cache {
+    fn default() -> Self {
+        Self::bounded(usize::MAX, MAX_STEPS)
+    }
+}
+
 impl Cache {
+    /// Creates a cache bounded by plan and step counts.
+    pub(crate) fn bounded(max_plans: usize, max_steps: usize) -> Self {
+        Self {
+            plans: HashMap::new(),
+            order: VecDeque::new(),
+            steps: 0,
+            max_plans,
+            max_steps,
+            graphs: Vec::new(),
+            hits: 0,
+        }
+    }
     /// The graph's hash, computed once per graph it is given.
     fn graph(&mut self, g: &Graph) -> u64 {
         let at = std::ptr::from_ref(g);
@@ -38,6 +64,38 @@ impl Cache {
                 hash
             }
         }
+    }
+
+    fn touch(&mut self, key: &Key) {
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(key.clone());
+    }
+
+    fn insert(&mut self, key: Key, plan: Plan) -> Arc<Plan> {
+        let arc = Arc::new(plan);
+        let added = arc.steps.len().max(1);
+        if let Some(prev) = self.plans.insert(key.clone(), Arc::clone(&arc)) {
+            self.steps = self.steps.saturating_sub(prev.steps.len().max(1));
+        }
+        self.steps = self.steps.saturating_add(added);
+        self.touch(&key);
+        while self.plans.len() > 1
+            && (self.plans.len() > self.max_plans || self.steps > self.max_steps)
+        {
+            let Some(old) = self.order.pop_front() else {
+                break;
+            };
+            if old == key {
+                self.order.push_back(old);
+                break;
+            }
+            if let Some(removed) = self.plans.remove(&old) {
+                self.steps = self.steps.saturating_sub(removed.steps.len().max(1));
+            }
+        }
+        arc
     }
 
     /// The plan for these sizes, lowered once per device state.
@@ -61,6 +119,18 @@ impl Cache {
         device: &Device,
     ) -> Result<(&Plan, Bound), Error> {
         self.wanting(g, entry, Wants::ALL, sizes, upto, device)
+    }
+
+    /// Shared `Arc<Plan>` reading `upto` at launch, bound at their buckets.
+    pub fn upto_shared(
+        &mut self,
+        g: &Graph,
+        entry: usize,
+        sizes: &[(DimName, u64)],
+        upto: &[DimName],
+        device: &Device,
+    ) -> Result<(Arc<Plan>, Bound), Error> {
+        self.wanting_shared(g, entry, Wants::ALL, sizes, upto, device)
     }
 
     /// Bucketed cache key and launch bindings for `sizes`.
@@ -118,11 +188,33 @@ impl Cache {
         let (key, bound) = self.key_for(g, entry, wants, sizes, upto, device);
         if !self.plans.contains_key(&key) {
             let plan = lower_upto(g, entry, wants, &key.3, upto, device)?;
-            self.plans.insert(key.clone(), plan);
+            self.insert(key.clone(), plan);
         } else {
             self.hits += 1;
+            self.touch(&key);
         }
         Ok((&self.plans[&key], bound))
+    }
+
+    /// As `wanting`, returning a shared `Arc<Plan>` to avoid deep clones.
+    pub fn wanting_shared(
+        &mut self,
+        g: &Graph,
+        entry: usize,
+        wants: Wants,
+        sizes: &[(DimName, u64)],
+        upto: &[DimName],
+        device: &Device,
+    ) -> Result<(Arc<Plan>, Bound), Error> {
+        let (key, bound) = self.key_for(g, entry, wants, sizes, upto, device);
+        if let Some(plan) = self.plans.get(&key).cloned() {
+            self.hits += 1;
+            self.touch(&key);
+            return Ok((plan, bound));
+        }
+        let plan = lower_upto(g, entry, wants, &key.3, upto, device)?;
+        let arc = self.insert(key, plan);
+        Ok((arc, bound))
     }
 
     /// Lowers and caches the plan while returning a fast-path report.
@@ -137,7 +229,11 @@ impl Cache {
     ) -> Result<Report, Error> {
         let (key, _) = self.key_for(g, entry, wants, sizes, upto, device);
         let (plan, report) = explain_upto(g, entry, wants, &key.3, upto, device)?;
-        self.plans.entry(key).or_insert(plan);
+        if !self.plans.contains_key(&key) {
+            self.insert(key, plan);
+        } else {
+            self.touch(&key);
+        }
         Ok(report)
     }
 
@@ -147,5 +243,12 @@ impl Cache {
 
     pub fn clear(&mut self) {
         self.plans.clear();
+        self.order.clear();
+        self.steps = 0;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn total_steps(&self) -> usize {
+        self.steps
     }
 }

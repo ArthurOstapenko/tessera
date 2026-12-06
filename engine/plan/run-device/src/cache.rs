@@ -2,13 +2,17 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
-use std::sync::OnceLock;
+use std::sync::Arc;
 use tessera_gpukit::device::KernelAttrs;
 use tessera_graph::DimName;
-use tessera_lower::{Launch as Call, Plan};
+use tessera_lower::Plan;
 
 /// Most `(plan, bound)` graph sets kept alive at once.
 pub(crate) const MAX_GRAPHS: usize = 256;
+/// Step budget for live graphs (~512 MiB at ~2 KiB/step).
+pub(crate) const MAX_GRAPH_STEPS: usize = (512 * 1024 * 1024) / 2048;
+/// Step budget for prepared plans (~512 MiB at ~512 B/step).
+pub(crate) const MAX_PREPARED_STEPS: usize = (512 * 1024 * 1024) / 512;
 
 /// Plan id and bound dims sharing one graph set.
 pub(crate) type GraphKey = (u64, Vec<(DimName, u32)>);
@@ -17,39 +21,73 @@ pub(crate) type GraphKey = (u64, Vec<(DimName, u32)>);
 pub(crate) struct GraphSet<G> {
     pub(crate) ptrs: Vec<u64>,
     pub(crate) ranges: HashMap<(usize, usize, bool), G>,
+    order: VecDeque<(usize, usize, bool)>,
+    pub(crate) steps: usize,
 }
 
-/// Inserts `graph` into `graphs`, returning any evicted graph map.
+/// Inserts `graph` into `graphs`, returning every evicted graph handle.
 pub(crate) fn store_graph<G>(
     graphs: &mut Lru<GraphKey, GraphSet<G>>,
     key: GraphKey,
     range: (usize, usize, bool),
     ptrs: &[u64],
     graph: G,
-) -> Option<HashMap<(usize, usize, bool), G>> {
-    match graphs.get_mut(&key) {
-        Some(set) => {
-            let stale = (set.ptrs != ptrs).then(|| {
-                set.ptrs = ptrs.to_vec();
-                std::mem::take(&mut set.ranges)
-            });
-            set.ranges.insert(range, graph);
-            stale
+) -> Vec<G> {
+    let range_steps = range.1.saturating_sub(range.0);
+    let mut evicted = Vec::new();
+    let max_weight = graphs.max_weight();
+    if let Some(set) = graphs.get_mut(&key) {
+        if set.ptrs != ptrs {
+            set.ptrs = ptrs.to_vec();
+            evicted.extend(std::mem::take(&mut set.ranges).into_values());
+            set.order.clear();
+            set.steps = 0;
         }
-        None => {
-            let set = GraphSet {
-                ptrs: ptrs.to_vec(),
-                ranges: HashMap::from([(range, graph)]),
+        if let Some(old) = set.ranges.insert(range, graph) {
+            evicted.push(old);
+            if let Some(pos) = set.order.iter().position(|r| *r == range) {
+                set.order.remove(pos);
+            }
+        } else {
+            set.steps = set.steps.saturating_add(range_steps);
+        }
+        set.order.push_back(range);
+        while set.ranges.len() > 1 && set.steps > max_weight {
+            let Some(old_range) = set.order.pop_front() else {
+                break;
             };
-            graphs.insert(key, set).map(|old| old.ranges)
+            if old_range == range {
+                set.order.push_back(old_range);
+                break;
+            }
+            if let Some(old) = set.ranges.remove(&old_range) {
+                set.steps = set
+                    .steps
+                    .saturating_sub(old_range.1.saturating_sub(old_range.0));
+                evicted.push(old);
+            }
         }
+        let new_steps = set.steps;
+        for old_set in graphs.set_weight(&key, new_steps) {
+            evicted.extend(old_set.ranges.into_values());
+        }
+        return evicted;
     }
+    let set = GraphSet {
+        ptrs: ptrs.to_vec(),
+        ranges: HashMap::from([(range, graph)]),
+        order: VecDeque::from([range]),
+        steps: range_steps,
+    };
+    for old_set in graphs.insert_weighted(key, set, range_steps) {
+        evicted.extend(old_set.ranges.into_values());
+    }
+    evicted
 }
 
 /// Compiled kernel and dispatch tables for one inactive plan.
 pub(crate) struct Prepared<K> {
-    pub(crate) plan: Plan,
-    pub(crate) launches: Vec<OnceLock<Vec<Call>>>,
+    pub(crate) plan: Arc<Plan>,
     pub(crate) kernels: Vec<K>,
     pub(crate) planned: Vec<K>,
     pub(crate) entries: Vec<(String, usize)>,
@@ -68,17 +106,25 @@ pub(crate) struct Prepared<K> {
     pub(crate) beside: u64,
 }
 
-/// Bounded map evicting the least recently used entry.
+/// Bounded map evicting least recently used entries by weight.
 pub(crate) struct Lru<K, V> {
     cap: usize,
-    entries: HashMap<K, V>,
+    max_weight: usize,
+    total_weight: usize,
+    entries: HashMap<K, (V, usize)>,
     order: VecDeque<K>,
 }
 
 impl<K: Eq + Hash + Clone, V> Lru<K, V> {
     pub(crate) fn new(cap: usize) -> Self {
+        Self::bounded(cap, usize::MAX)
+    }
+
+    pub(crate) fn bounded(cap: usize, max_weight: usize) -> Self {
         Self {
             cap,
+            max_weight,
+            total_weight: 0,
             entries: HashMap::new(),
             order: VecDeque::new(),
         }
@@ -88,28 +134,67 @@ impl<K: Eq + Hash + Clone, V> Lru<K, V> {
         self.entries.is_empty()
     }
 
+    pub(crate) fn max_weight(&self) -> usize {
+        self.max_weight
+    }
+
     pub(crate) fn get(&self, key: &K) -> Option<&V> {
-        self.entries.get(key)
+        self.entries.get(key).map(|(v, _)| v)
     }
 
     pub(crate) fn get_mut(&mut self, key: &K) -> Option<&mut V> {
         if self.entries.contains_key(key) {
             self.touch(key);
         }
-        self.entries.get_mut(key)
+        self.entries.get_mut(key).map(|(v, _)| v)
     }
 
-    /// Inserts `value`, returning any evicted entry.
-    pub(crate) fn insert(&mut self, key: K, value: V) -> Option<V> {
-        let evicted = if !self.entries.contains_key(&key) && self.entries.len() >= self.cap {
-            self.order
-                .pop_front()
-                .and_then(|old| self.entries.remove(&old))
-        } else {
-            None
-        };
+    pub(crate) fn remove(&mut self, key: &K) -> Option<V> {
+        let (value, weight) = self.entries.remove(key)?;
+        self.total_weight = self.total_weight.saturating_sub(weight);
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            self.order.remove(pos);
+        }
+        Some(value)
+    }
+
+    /// Inserts `value` with `weight`, returning evicted entries.
+    pub(crate) fn insert_weighted(&mut self, key: K, value: V, weight: usize) -> Vec<V> {
+        if let Some((_, old_w)) = self.entries.insert(key.clone(), (value, weight)) {
+            self.total_weight = self.total_weight.saturating_sub(old_w);
+        }
+        self.total_weight = self.total_weight.saturating_add(weight);
         self.touch(&key);
-        self.entries.insert(key, value);
+        self.evict_preserving(&key)
+    }
+
+    /// Updates `key`'s weight and returns evicted entries.
+    pub(crate) fn set_weight(&mut self, key: &K, weight: usize) -> Vec<V> {
+        if let Some((_, w)) = self.entries.get_mut(key) {
+            self.total_weight = self.total_weight.saturating_sub(*w).saturating_add(weight);
+            *w = weight;
+            self.touch(key);
+        }
+        self.evict_preserving(key)
+    }
+
+    fn evict_preserving(&mut self, keep: &K) -> Vec<V> {
+        let mut evicted = Vec::new();
+        while self.entries.len() > 1
+            && (self.entries.len() > self.cap || self.total_weight > self.max_weight)
+        {
+            let Some(old) = self.order.pop_front() else {
+                break;
+            };
+            if &old == keep {
+                self.order.push_back(old);
+                break;
+            }
+            if let Some((value, weight)) = self.entries.remove(&old) {
+                self.total_weight = self.total_weight.saturating_sub(weight);
+                evicted.push(value);
+            }
+        }
         evicted
     }
 
@@ -118,8 +203,9 @@ impl<K: Eq + Hash + Clone, V> Lru<K, V> {
         let mut dropped = Vec::new();
         let mut kept = VecDeque::with_capacity(self.order.len());
         for key in std::mem::take(&mut self.order) {
-            if self.entries.get(&key).is_some_and(&mut drop_when) {
-                if let Some(value) = self.entries.remove(&key) {
+            if self.entries.get(&key).is_some_and(|(v, _)| drop_when(v)) {
+                if let Some((value, weight)) = self.entries.remove(&key) {
+                    self.total_weight = self.total_weight.saturating_sub(weight);
                     dropped.push(value);
                 }
             } else {
@@ -133,6 +219,7 @@ impl<K: Eq + Hash + Clone, V> Lru<K, V> {
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
         self.order.clear();
+        self.total_weight = 0;
     }
 
     fn touch(&mut self, key: &K) {

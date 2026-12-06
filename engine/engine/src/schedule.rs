@@ -406,9 +406,9 @@ impl Engine {
             filled,
             &mut sizes,
         );
-        let (plan, _) = self
-            .plans
-            .wanting(graph, self.full, wants, &sizes, upto, &self.device)?;
+        let (plan, _) =
+            self.plans
+                .wanting_shared(graph, self.full, wants, &sizes, upto, &self.device)?;
         visit(&mut *self.runner, plan)
     }
 }

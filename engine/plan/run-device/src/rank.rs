@@ -1,6 +1,7 @@
 //! Device runners that sum across ranks.
 
 use std::ops::Range;
+use std::sync::Arc;
 use tessera_engine_settings::Settings;
 use tessera_gpukit::backend::OnGpu;
 use tessera_gpukit::device::Device;
@@ -23,6 +24,14 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> RankRun for crate::devi
         sum: Option<&mut (dyn Sum + 'static)>,
     ) -> Result<(), Error> {
         self.replan_with(plan, sum)
+    }
+
+    fn replan_shared_with(
+        &mut self,
+        plan: Arc<Plan>,
+        sum: Option<&mut (dyn Sum + 'static)>,
+    ) -> Result<(), Error> {
+        self.replan_shared_with(plan, sum)
     }
 
     fn run_with(

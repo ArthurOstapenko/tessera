@@ -238,8 +238,10 @@ impl Model {
         };
         let g = &self.graph;
         let sizes = sizes_of(g, &self.bounded, inputs)?;
-        let (plan, _) = p.plans.upto(g, 0, &sizes, &self.buckets, &p.device)?;
-        p.runner.replan(plan)?;
+        let (plan, _) = p
+            .plans
+            .upto_shared(g, 0, &sizes, &self.buckets, &p.device)?;
+        p.runner.replan_shared(plan)?;
         Ok(())
     }
 
@@ -252,8 +254,10 @@ impl Model {
                 tessera_interp::run(g, weights, 0, inputs).map_err(Error::from)
             }
             Executor::Planned(p) => {
-                let (plan, bound) = p.plans.upto(g, 0, &sizes, &self.buckets, &p.device)?;
-                p.runner.replan(plan)?;
+                let (plan, bound) = p
+                    .plans
+                    .upto_shared(g, 0, &sizes, &self.buckets, &p.device)?;
+                p.runner.replan_shared(plan.clone())?;
                 p.runner.bind_all(&bound);
                 if bound.is_empty() {
                     let views: Vec<_> = inputs.iter().map(Tensor::view).collect();

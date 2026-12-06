@@ -168,6 +168,11 @@ impl<D: Device> Pager<D> {
         self.vram_bytes
     }
 
+    /// Drops retained metadata when a plan is evicted.
+    pub(crate) fn forget(&mut self, plan_id: u64) {
+        self.sizes.remove(&plan_id);
+    }
+
     /// Moves paged weights to descriptors and adds copy steps.
     pub(crate) fn rewrite(&mut self, plan: &Plan) -> Plan {
         let mut out = self.layout.rewrite(plan);

@@ -580,26 +580,51 @@ impl<A: Api> Context<A> {
         &self,
         record: impl FnOnce() -> Result<(), E>,
     ) -> Result<Graph<A>, E> {
+        struct CaptureGuard<A: Api> {
+            api: &'static A,
+            stream: Handle,
+            graph: Handle,
+            active: bool,
+        }
+        impl<A: Api> Drop for CaptureGuard<A> {
+            fn drop(&mut self) {
+                if self.active {
+                    A::active_lane().with(|c| c.set(0));
+                    A::capturing().with(|c| c.set(std::ptr::null_mut()));
+                    let _ = self.api.end_capture(self.stream, &mut self.graph);
+                }
+                if !self.graph.is_null() {
+                    self.api.destroy(Kind::Graph, self.graph);
+                }
+                if !self.stream.is_null() {
+                    self.api.destroy(Kind::Stream, self.stream);
+                }
+            }
+        }
         let _hold = self.hold();
         self.set_current()?;
         let api = self.0.api;
-        let mut graph = Graph {
+        let mut guard = CaptureGuard {
             api,
             stream: api.stream()?,
             graph: std::ptr::null_mut(),
-            exec: std::ptr::null_mut(),
+            active: false,
         };
-        api.begin_capture(graph.stream)?;
-        A::capturing().with(|c| c.set(graph.stream));
+        api.begin_capture(guard.stream)?;
+        guard.active = true;
+        A::capturing().with(|c| c.set(guard.stream));
         A::active_lane().with(|c| c.set(0));
         let recorded = record();
+        guard.active = false;
         A::active_lane().with(|c| c.set(0));
         A::capturing().with(|c| c.set(std::ptr::null_mut()));
         // The capture ends either way, or the stream stays stuck.
-        let ended = api.end_capture(graph.stream, &mut graph.graph);
+        let ended = api.end_capture(guard.stream, &mut guard.graph);
         recorded.and(ended.map_err(E::from))?;
-        graph.exec = api.instantiate(graph.graph)?;
-        Ok(graph)
+        let exec = api.instantiate(guard.graph)?;
+        // Drop template graph and capture stream after instantiation.
+        drop(guard);
+        Ok(Graph { api, exec })
     }
 
     /// Runs a captured graph on the default stream, after copies.
@@ -822,7 +847,7 @@ impl<A: Api> Module<A> {
         Ok(Kernel {
             _module: Arc::clone(self),
             raw,
-            name: name.to_string(),
+            name: Arc::from(name),
             shared: Arc::new(AtomicU32::new(DEFAULT_SHARED)),
         })
     }
@@ -846,7 +871,7 @@ pub struct Kernel<A: Api> {
     /// Holding it keeps the module loaded.
     _module: Arc<Module<A>>,
     pub(crate) raw: Handle,
-    name: String,
+    name: Arc<str>,
     /// Highest dynamic shared size already opted into.
     shared: Arc<AtomicU32>,
 }
@@ -867,7 +892,7 @@ impl<A: Api> Clone for Kernel<A> {
         Self {
             _module: Arc::clone(&self._module),
             raw: self.raw,
-            name: self.name.clone(),
+            name: Arc::clone(&self.name),
             shared: Arc::clone(&self.shared),
         }
     }
@@ -877,11 +902,9 @@ impl<A: Api> Clone for Kernel<A> {
 unsafe impl<A: Api> Send for Kernel<A> {}
 unsafe impl<A: Api> Sync for Kernel<A> {}
 
-/// Launches recorded once, replayed on their own stream.
+/// Launches recorded once, replayed on the default stream.
 pub struct Graph<A: Api> {
     api: &'static A,
-    stream: Handle,
-    graph: Handle,
     exec: Handle,
 }
 
@@ -890,15 +913,8 @@ unsafe impl<A: Api> Sync for Graph<A> {}
 
 impl<A: Api> Drop for Graph<A> {
     fn drop(&mut self) {
-        let made = [
-            (Kind::Exec, self.exec),
-            (Kind::Graph, self.graph),
-            (Kind::Stream, self.stream),
-        ];
-        for (kind, handle) in made {
-            if !handle.is_null() {
-                self.api.destroy(kind, handle);
-            }
+        if !self.exec.is_null() {
+            self.api.destroy(Kind::Exec, self.exec);
         }
     }
 }

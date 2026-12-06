@@ -2,13 +2,13 @@
 
 use crate::held::Held;
 use crate::kernels::Pending;
+use crate::weights::{fits_slot, fits_whole, load_extra_packed, parts};
 use crate::{Backed, Error, HostPool};
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 use std::ops::Range;
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use tessera_codegen::Precision;
 use tessera_engine_settings::progress::Progress;
 use tessera_engine_settings::{Memory, Reads};
@@ -25,12 +25,12 @@ use tessera_profile::Profile;
 /// State every runner keeps: a plan, its buffers and sizes.
 #[derive(Default)]
 pub struct Base {
-    pub plan: Plan,
+    pub plan: Arc<Plan>,
     pub held: Held,
     /// Runtime dimensions, as last bound.
     pub bound: HashMap<DimName, u32>,
-    /// Each step's launches before binding, built once.
-    launches: Vec<OnceLock<Vec<Launch>>>,
+    /// Each step's launches before binding, lazily allocated on first use.
+    launches: OnceLock<Vec<OnceLock<Vec<Launch>>>>,
     /// The most bytes a plan may use. `None` checks nothing.
     pub budget: Option<u64>,
     /// Bytes the runner holds beside the plan's buffers.
@@ -138,14 +138,24 @@ impl Base {
 
     /// Takes `plan` as the one to run.
     pub fn adopt(&mut self, plan: &Plan) {
-        self.plan = plan.clone();
-        self.launches = (0..plan.steps.len()).map(|_| OnceLock::new()).collect();
+        self.adopt_shared(Arc::new(plan.clone()));
     }
 
-    /// Swaps in a saved plan and its cached launches.
-    pub fn swap(&mut self, plan: &mut Plan, launches: &mut Vec<OnceLock<Vec<Launch>>>) {
+    /// Takes a shared `plan` without cloning it.
+    pub fn adopt_shared(&mut self, plan: Arc<Plan>) {
+        self.plan = plan;
+        self.launches = OnceLock::new();
+    }
+
+    /// Releases cached unbound launch tables.
+    pub fn clear_launches(&mut self) {
+        self.launches = OnceLock::new();
+    }
+
+    /// Swaps in a saved plan and drops launch tables.
+    pub fn swap(&mut self, plan: &mut Arc<Plan>) {
         std::mem::swap(&mut self.plan, plan);
-        std::mem::swap(&mut self.launches, launches);
+        self.launches = OnceLock::new();
     }
 
     /// Whether `plan` is new here. Plans over several zones fail.
@@ -176,6 +186,14 @@ impl Base {
         Ok(true)
     }
 
+    fn launch_table(&self) -> &[OnceLock<Vec<Launch>>] {
+        self.launches.get_or_init(|| {
+            (0..self.plan.steps.len())
+                .map(|_| OnceLock::new())
+                .collect()
+        })
+    }
+
     /// Each launch of a step, its runtime sizes filled in.
     pub fn launches(&self, step: usize) -> Result<Vec<Launch>, Error> {
         let size = |name| self.bound.get(&name).copied();
@@ -184,15 +202,17 @@ impl Base {
                 .bound(&size)
                 .ok_or(Error::from(tessera_lower::Error::Unbound))
         };
-        let unbound = self.launches[step].get_or_init(|| self.plan.steps[step].launches());
+        let table = self.launch_table();
+        let unbound = table[step].get_or_init(|| self.plan.steps[step].launches());
         unbound.iter().map(bound).collect()
     }
 
     /// Runtime dimensions referenced by `steps`, sorted and unique.
     pub fn step_dims(&self, steps: Range<usize>) -> Vec<DimName> {
         let mut dims = Vec::new();
+        let table = self.launch_table();
         for step in steps {
-            let unbound = self.launches[step].get_or_init(|| self.plan.steps[step].launches());
+            let unbound = table[step].get_or_init(|| self.plan.steps[step].launches());
             for launch in unbound {
                 for arg in &launch.args {
                     if let Arg::Size(Extent::Dim { name, .. })
@@ -275,7 +295,7 @@ pub trait Run {
         if stride * p.len() != dst.len() {
             return Ok(false);
         }
-        let plan = self.plan().clone();
+        let plan = Arc::clone(&self.base().plan);
         for (&id, chunk) in p.iter().zip(dst.chunks_exact_mut(stride)) {
             if !self.held().download_page(&plan, id, g, chunk)? {
                 return Ok(false);
@@ -293,7 +313,7 @@ pub trait Run {
         if stride * p.len() != src.len() {
             return Ok(false);
         }
-        let plan = self.plan().clone();
+        let plan = Arc::clone(&self.base().plan);
         for (&id, chunk) in p.iter().zip(src.chunks_exact(stride)) {
             if !self.held_mut().upload_page(&plan, id, g, chunk)? {
                 return Ok(false);
@@ -310,7 +330,7 @@ pub trait Run {
         sp: Option<bool>,
     ) -> Result<bool, Error> {
         self.check_ready()?;
-        let (plan, mut tmp) = (self.plan().clone(), Vec::new());
+        let (plan, mut tmp) = (Arc::clone(&self.base().plan), Vec::new());
         let (mut needed, mut matched) = (false, false);
         for &c in cs {
             if c.rows == 0 || c.rows > g || c.from == c.to {
@@ -473,6 +493,10 @@ pub trait Run {
 
     /// Takes up another plan. Weights and kept rows stay loaded.
     fn replan(&mut self, plan: &Plan) -> Result<(), Error>;
+    /// Takes up a shared plan, avoiding deep clones when supported.
+    fn replan_shared(&mut self, plan: Arc<Plan>) -> Result<(), Error> {
+        self.replan(&plan)
+    }
     /// Adds the uncached kernels of `plan` to `jobs`.
     fn gather(&mut self, _plan: &Plan, _jobs: &mut Vec<Pending>) {}
     /// Builds `jobs` at once, for later plans to take up.
@@ -804,19 +828,6 @@ pub trait Run {
     }
 }
 
-/// Whether `bytes` match `slot`'s form and packed shape.
-fn fits_slot(form: &dyn Load, slot: Slot, bytes: &[u8]) -> bool {
-    let (axes, dims) = slot.axes();
-    form.fits_shape(&axes[..dims], bytes)
-}
-
-/// Whether `bytes` match the whole unsliced weight for `slot`.
-fn fits_whole(form: &dyn Load, slot: Slot, share: Share, bytes: &[u8]) -> bool {
-    share
-        .whole_axes(slot)
-        .is_some_and(|(axes, dims)| form.fits_shape(&axes[..dims], bytes))
-}
-
 /// Reads a file's bytes into slots of its form.
 fn filed<R: Run + ?Sized>(
     r: &mut R,
@@ -894,99 +905,6 @@ fn unpacked<R: Run + ?Sized>(
             return Err(Error::WeightSplit { weight, form, axis });
         }
         r.write(slot, part.clone())?;
-    }
-    Ok(())
-}
-
-/// Uploads whole bytes into staged alternate-plan slots for `weight`.
-fn load_extra_packed<R: Run + ?Sized>(
-    r: &mut R,
-    weight: u32,
-    form: &'static dyn Load,
-    bytes: &[u8],
-) -> Result<(), Error> {
-    let extra: Vec<Loaded> = (r.base().extra_weights.iter())
-        .filter(|l| l.weight == weight)
-        .copied()
-        .collect();
-    if extra.is_empty() {
-        return Ok(());
-    }
-    if extra.iter().any(|l| l.part.is_some()) {
-        let what = |why: &'static str| Error::WeightParts {
-            weight,
-            form: form.name(),
-            why,
-        };
-        let split = form.split(bytes).ok_or_else(|| what("no parts"))?;
-        for l in extra {
-            let at = l.part.ok_or_else(|| what("a whole slot beside parts"))? as usize;
-            let into = l.slot.form;
-            let data = &split[at];
-            if into.bytes(l.slot.len) != data.len() {
-                let form = into.name();
-                return Err(Error::WeightSize { weight, form });
-            }
-            r.held_mut().upload_held(weight, l.part, data)?;
-        }
-        return Ok(());
-    }
-    for l in extra {
-        let slot = l.slot;
-        let same = slot.form.name() == form.name();
-        if !same && !slot.form.packs() {
-            let (form, into) = (form.name(), slot.form.name());
-            return Err(Error::WeightInto { weight, form, into });
-        }
-        if same {
-            if form.bytes(slot.len) != bytes.len() {
-                let form = form.name();
-                return Err(Error::WeightSize { weight, form });
-            }
-            r.held_mut().upload_held(weight, None, bytes)?;
-            continue;
-        }
-        let floats = form.unpack_all(bytes);
-        if floats.len() != slot.len {
-            let form = form.name();
-            return Err(Error::WeightSize { weight, form });
-        }
-        let packed = slot.form.pack(&floats);
-        r.held_mut().upload_held(weight, None, &packed)?;
-    }
-    Ok(())
-}
-
-/// A file stored whole, split into its parts' slots.
-fn parts<R: Run + ?Sized>(
-    r: &mut R,
-    weight: u32,
-    form: &'static dyn Load,
-    bytes: &[u8],
-    loaded: &[Loaded],
-) -> Result<(), Error> {
-    let what = |why: &'static str| Error::WeightParts {
-        weight,
-        form: form.name(),
-        why,
-    };
-    let split = form.split(bytes).ok_or_else(|| what("no parts"))?;
-    for l in loaded {
-        let at = l.part.ok_or_else(|| what("a whole slot beside parts"))? as usize;
-        let into = l.slot.form;
-        let data = match l.share {
-            Some(share) => Cow::Owned(
-                share
-                    .slice(into, &split[at], l.slot.len)
-                    .ok_or_else(|| what("an uneven cut"))?,
-            ),
-            None => Cow::Borrowed(&*split[at]),
-        };
-        if !fits_slot(into, l.slot, &data) {
-            let form = into.name();
-            return Err(Error::WeightSize { weight, form });
-        }
-        r.held_mut().upload(l.slot, &data)?;
     }
     Ok(())
 }
