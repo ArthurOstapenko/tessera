@@ -6,6 +6,7 @@ use crate::dual::DualState;
 use crate::mtp_draft::{MtpDrafter, MtpJob};
 use crate::spec_len::{CostModel, SpecLen, SpecStats};
 use crate::spec_loop::{FNV_SEED, fnv_u32, span};
+use crate::suffix::{SuffixCfg, SuffixState};
 use std::collections::VecDeque;
 use tessera_engine_hooks::sample::{Sampler, Target, accept, commit_tokens};
 use tessera_engine_hooks::{
@@ -50,6 +51,7 @@ pub struct BatchCore<'a> {
     pub(crate) admit: Box<dyn admit::Admit>,
     /// KV pool growth, then idle pool size, as percents.
     pub(crate) pool: [usize; 2],
+    pub(crate) suffix: SuffixCfg,
     pub hash: u32,
 }
 
@@ -85,6 +87,7 @@ impl<'a> BatchCore<'a> {
             kept,
             admit: Box::new(admit::Headroom::default()),
             pool: [200, 200],
+            suffix: SuffixCfg::default(),
             hash: FNV_SEED,
         }
     }
@@ -218,6 +221,7 @@ impl<'a> BatchCore<'a> {
             spec: SpecLen::fixed(1),
             draft_lps: Vec::new(),
             draft_vocab: DraftVocabState::default(),
+            suffix: SuffixState::default(),
             emitted: 0,
             cancelled: false,
             solo: None,
@@ -295,6 +299,7 @@ pub struct ActiveSeq {
     pub(crate) draft_lps: Vec<f32>,
     /// Adaptive draft vocab prefix tracker.
     pub(crate) draft_vocab: DraftVocabState,
+    pub(crate) suffix: SuffixState,
     pub(crate) emitted: usize,
     /// Set on rank 0 when client drops the stream.
     pub cancelled: bool,
@@ -451,15 +456,12 @@ pub struct BatchMtp<'a> {
     /// Recurrent state checkpoints per slot for exact reuse.
     pub(crate) snaps: SlotSnaps,
     pub(crate) coalesce_cuts: tessera_engine_hooks::CoalesceCuts,
+    /// Highest row written per slot for exact-tail retirement.
+    pub(crate) peak: Vec<usize>,
     pub(crate) load: Option<LoadDepth>,
 }
 
 impl<'a> BatchMtp<'a> {
-    /// Hash of anchors, drafts, and accept counts so far.
-    pub fn digest(&self) -> u32 {
-        self.core.hash
-    }
-
     pub(crate) fn init(
         target: &'a mut dyn Hooks,
         drafter: &'a mut MtpDrafter,
@@ -496,13 +498,8 @@ impl<'a> BatchMtp<'a> {
             mode: mode::Lone::default(),
             snaps: SlotSnaps::new(slots),
             coalesce_cuts: tessera_engine_hooks::CoalesceCuts::new(slots, |_, _| None),
+            peak: vec![0; slots],
         })
-    }
-
-    /// Sets spare KV rows kept before admitting another request.
-    pub fn with_admit_headroom(mut self, rows: usize) -> Self {
-        self.core.admit = Box::new(admit::Headroom { rows });
-        self
     }
 
     /// Pairs a multi-slot tapped target engine with its MTP drafter.
@@ -610,17 +607,6 @@ impl<'a> RoundHost<'a> for BatchMtp<'a> {
 }
 
 impl BatchMtp<'_> {
-    pub(crate) fn can_reuse(&self) -> bool {
-        self.reuse
-            && (!self.core.target.stateful() || self.dual.is_none())
-            && (self.core.target.lanes().is_none() || self.drafter.lanes().is_some())
-    }
-
-    /// Whether finished slots keep exact recurrent tails and checkpoints.
-    pub(crate) fn exact(&self) -> bool {
-        self.can_reuse() && self.core.target.stateful()
-    }
-
     fn exec_round(&mut self, admitted: Vec<Admitted>, follower: bool) -> Result<(), Error> {
         if !admitted.is_empty() {
             if self.active.len() == 1 && self.active[0].solo.is_some() {
@@ -839,6 +825,7 @@ impl BatchMtp<'_> {
         }
         act.spec = self.spec_len.fresh();
         act.draft_vocab = DraftVocabState::new(&act.history, self.core.target.draft_vocab_cap());
+        act.suffix = SuffixState::new(self.core.suffix.when(self.dual.is_none()), &act.history);
         if seq.solo_mode {
             let (dt, mt) = self.split_dual_taps(taps, len)?;
             let skip = seq.drop_before.saturating_sub(pos0);
@@ -863,10 +850,14 @@ impl BatchMtp<'_> {
 
     fn verify_and_draft(&mut self) -> Result<(), Error> {
         let mark = self.mark();
+        self.fit_suffix_rows();
         let (rows, spans, picks) = loop {
             let (rows, spans, picks) = verify_rows(&self.active, self.core.max_ctx, |s| s);
             match self.ensure_pages(&rows) {
                 Ok(()) => break (rows, spans, picks),
+                Err(Error::Kept(tessera_kv::Error::NoRoom(_))) if self.trim_suffix_drafts() => {
+                    continue;
+                }
                 Err(Error::Kept(tessera_kv::Error::NoRoom(_))) if self.preempt_other(false) => {
                     continue;
                 }
@@ -894,8 +885,9 @@ impl BatchMtp<'_> {
             );
             let seq = &mut self.active[i];
             if k > 0 {
-                let lp = (!seq.draft_lps.is_empty()).then_some(seq.draft_lps.as_slice());
-                seq.spec.observe_held(k, accepted, lp, held);
+                let (mk, ma) = seq.suffix.observe(k, accepted);
+                let lp = (mk > 0 && !seq.draft_lps.is_empty()).then_some(seq.draft_lps.as_slice());
+                seq.spec.observe_held(mk, ma, lp, held);
                 seq.draft_lps.clear();
             }
             seq.draft_vocab.observe(&committed);

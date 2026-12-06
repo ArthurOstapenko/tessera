@@ -268,7 +268,10 @@ fn mtp_solo<'a>(
     depth: usize,
     sl: &SpecLen,
 ) -> Result<MtpSpeculate<'a>, String> {
-    let mut spec = MtpSpeculate::new(engine, drafter, depth).map_err(|e| e.to_string())?;
+    let knob = engine.knob_reader();
+    let mut spec = MtpSpeculate::new(engine, drafter, depth)
+        .map_err(|e| e.to_string())?
+        .with_knobs(knob);
     if let Some(rows) = o.max_batch_rows {
         spec = spec.with_prefill_chunk(rows);
     }

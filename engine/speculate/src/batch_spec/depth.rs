@@ -1,12 +1,23 @@
 //! Load-aware MTP draft depth for batched rounds.
 
-use super::{BatchMtp, DraftJob, SpecLen};
+use super::{BatchMtp, DraftJob, SpecLen, admit};
 use std::time::Instant;
 
 /// A round's start and its paused sequence count.
 pub(crate) type Mark = (Instant, usize);
 
 impl BatchMtp<'_> {
+    /// Hash of anchors, drafts, and accept counts so far.
+    pub fn digest(&self) -> u32 {
+        self.core.hash
+    }
+
+    /// Sets spare KV rows kept before admitting another request.
+    pub fn with_admit_headroom(mut self, rows: usize) -> Self {
+        self.core.admit = Box::new(admit::Headroom { rows });
+        self
+    }
+
     /// Configures adaptive or fixed draft length selection.
     pub fn with_spec_len(mut self, spec_len: SpecLen) -> Self {
         self.load = self.load.take().filter(|_| !spec_len.is_adaptive());

@@ -4,6 +4,7 @@ use super::{ActiveSeq, BatchMtp, PrefillSeq, admit};
 use crate::batch_dual::{BatchDfSeq, taps_slice};
 use crate::draft_vocab::DraftVocabState;
 use crate::spec_loop::span;
+use crate::suffix::SuffixState;
 use tessera_engine_hooks::sample::Sampler;
 use tessera_engine_hooks::{Error, ExactAdopt, Request, Sink, TapsBuf, VisualPrompt};
 use tessera_lower::Wants;
@@ -16,6 +17,7 @@ pub(crate) struct ResumeState {
     pub(crate) anchor: u32,
     pub(crate) emitted: usize,
     pub(crate) sampler: Sampler,
+    pub(crate) suffix: SuffixState,
 }
 
 /// Preempted prefill waiting for KV pool room to resume.
@@ -68,12 +70,13 @@ impl BatchMtp<'_> {
     ) -> Option<VisualPrompt> {
         self.coalesce_cuts[slot as usize].clear();
         let snaps = self.snaps.take(slot);
+        let written = std::mem::take(&mut self.peak[slot as usize]);
         let visual = if self.exact() {
             // Tail ends one token past the MTP KV rows.
             let rows = history.len().saturating_sub(1);
+            let peak = written.max(rows + self.depth);
             history.truncate(usize::from(mtp_valid >= rows) * history.len());
-            self.core
-                .retire(slot, history, Some((snaps, 1, rows + self.depth)))
+            self.core.retire(slot, history, Some((snaps, 1, peak)))
         } else if self.can_reuse() {
             let valid = mtp_valid.min(self.core.max_ctx);
             let cut = self.core.target.slot_visual_cut(slot, history.len());
@@ -286,9 +289,10 @@ impl BatchMtp<'_> {
         }
     }
 
-    pub(super) fn pause_active_seq(&mut self, seq: ActiveSeq) {
+    pub(super) fn pause_active_seq(&mut self, mut seq: ActiveSeq) {
         let hist = seq.history.clone();
         let visual = self.retire_slot(seq.slot, hist, seq.mtp_valid);
+        seq.suffix.reset_round();
         self.paused_active.push_front(PausedActive {
             resume: ResumeState {
                 request: seq.request,
@@ -297,6 +301,7 @@ impl BatchMtp<'_> {
                 anchor: seq.anchor,
                 emitted: seq.emitted,
                 sampler: seq.sampler,
+                suffix: seq.suffix,
             },
             sink: seq.sink,
             visual,
@@ -367,6 +372,7 @@ impl BatchMtp<'_> {
         d_tail: Vec<f32>,
     ) {
         let draft_vocab = DraftVocabState::new(&resume.history, self.core.target.draft_vocab_cap());
+        let suffix = resume.suffix;
         let batch_df = self.can_batch_dflash().then(|| {
             let peer = self.dual.as_ref().expect("dual peer");
             BatchDfSeq {
@@ -390,6 +396,7 @@ impl BatchMtp<'_> {
             spec: self.spec_len.fresh(),
             draft_lps: Vec::new(),
             draft_vocab,
+            suffix,
             emitted: resume.emitted,
             cancelled: false,
             solo: None,

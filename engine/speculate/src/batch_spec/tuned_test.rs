@@ -2,6 +2,7 @@ use super::BatchCore;
 use super::admit::Ask;
 use super::mode::{Flight, Mode};
 use super::tuned::{Policy, lone};
+use crate::suffix::SuffixCfg;
 use tessera_engine::testing::open_engine;
 use tessera_engine_comm::{Reader, Writer};
 use tessera_lower::{Recipe, Settings};
@@ -54,6 +55,10 @@ fn policy_sends_depth_probe() {
         pool: [150, 200],
         lone: lone(&|_, _| Some(3)),
         probe: 7,
+        suffix: SuffixCfg {
+            min_len: 5,
+            max_k: 12,
+        },
     };
     let mut w = Writer(Vec::new());
     sent.encode(&mut w);

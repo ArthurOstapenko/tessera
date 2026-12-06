@@ -4,7 +4,9 @@ use crate::batch_spec::mode::Mode;
 use crate::batch_spec::{ActiveSeq, BatchMtp, DraftJob, prefill_len};
 use crate::dual::{DualSelector, DualState, DualStep, split_taps};
 use crate::mtp_draft::{MtpDrafter, MtpJob, draft_mtp_batch, flush_mtp, take_cols};
-use crate::mtp_headless::{BatchDrafts, draft_batch_headless, split_tail_prefill};
+use crate::mtp_headless::{
+    BatchDrafts, draft_batch_headless, run_first_batch, split_tail_prefill, warm_batch_ple,
+};
 use crate::spec_len::SpecLen;
 use crate::spec_loop::span;
 use crate::speculate::{Drafter, TapJob};
@@ -149,6 +151,17 @@ impl<'a> BatchMtp<'a> {
         Self::init(target, drafter, Some(peer), depth, max_ctx)
     }
 
+    pub(crate) fn can_reuse(&self) -> bool {
+        self.reuse
+            && (!self.core.target.stateful() || self.dual.is_none())
+            && (self.core.target.lanes().is_none() || self.drafter.lanes().is_some())
+    }
+
+    /// Whether finished slots keep exact recurrent tails and checkpoints.
+    pub(crate) fn exact(&self) -> bool {
+        self.can_reuse() && self.core.target.stateful()
+    }
+
     pub(crate) fn can_batch_dflash(&self) -> bool {
         !self.core.target.stateful() && self.dual.as_ref().is_some_and(|p| p.dflash.slots() > 1)
     }
@@ -239,6 +252,7 @@ impl<'a> BatchMtp<'a> {
         let mut rows = Vec::with_capacity(1 + k);
         seq.verify(&mut rows, k);
         self.ensure_pages(&rows)?;
+        self.bump_peak(&rows);
         let sampling = !self.active[0].request.fast_greedy();
         let (mut out, taps) = self.core.target.step_verify_local(&rows, sampling)?;
         let ranked = self.core.target.rank().is_some();
@@ -344,6 +358,82 @@ impl<'a> BatchMtp<'a> {
         Ok((drafts, vec![Vec::new(); jobs.len()]))
     }
 
+    fn bump_peak(&mut self, rows: &[Row]) {
+        for r in rows {
+            let p = &mut self.peak[r.slot as usize];
+            *p = (*p).max(r.position as usize + 1);
+        }
+    }
+
+    pub(crate) fn suffix_room(&self, seq: &ActiveSeq, streams: usize) -> usize {
+        let per =
+            (self.core.prefill_chunk.min(self.core.max_ctx) / streams.max(1)).saturating_sub(1);
+        seq.room(self.core.max_ctx)
+            .min(self.core.target.exact_tail_slack())
+            .min(per)
+    }
+
+    pub(crate) fn trim_suffix_drafts(&mut self) -> bool {
+        self.active
+            .iter_mut()
+            .fold(false, |t, s| t | s.suffix.trim(&mut s.drafts))
+    }
+
+    pub(crate) fn fit_suffix_rows(&mut self) {
+        let (cap, max_ctx) = (
+            self.core.prefill_chunk.min(self.core.max_ctx),
+            self.core.max_ctx,
+        );
+        let rows: usize = self
+            .active
+            .iter()
+            .map(|s| 1 + s.drafts.len().min(s.room(max_ctx)))
+            .sum();
+        if rows > cap {
+            self.trim_suffix_drafts();
+        }
+    }
+
+    fn try_direct_suffix(
+        &mut self,
+        idxs: &[usize],
+        jobs: &[MtpJob<'_>],
+        taps: &TapsBuf,
+    ) -> Result<bool, Error> {
+        if self.dual.is_some()
+            || !self.core.suffix.on()
+            || !idxs.iter().all(|&i| self.active[i].suffix.is_hot())
+        {
+            return Ok(false);
+        }
+        let mut out = Vec::with_capacity(idxs.len());
+        for &i in idxs {
+            let lim = self.suffix_room(&self.active[i], idxs.len());
+            let seq = &mut self.active[i];
+            let Some(d) = seq.suffix.peek_direct(&seq.history, lim) else {
+                return Ok(false);
+            };
+            out.push(d);
+        }
+        run_first_batch(
+            self.core.target,
+            self.drafter,
+            jobs,
+            taps,
+            None,
+            Wants::NONE,
+            true,
+        )?;
+        warm_batch_ple(self.core.target, jobs, Some(&out));
+        for ((&i, job), d) in idxs.iter().zip(jobs).zip(out) {
+            let seq = &mut self.active[i];
+            seq.suffix.set_direct(d.len());
+            (seq.drafts, seq.mtp_valid) = (d, job.new_start);
+            seq.draft_lps.clear();
+        }
+        Ok(true)
+    }
+
     /// Runs batched MTP drafting and writes results to active slots.
     pub(crate) fn apply_batch_mtp<'b, T>(
         &mut self,
@@ -359,6 +449,9 @@ impl<'a> BatchMtp<'a> {
             let (idx, job) = project(item);
             active_idxs.push(idx);
             jobs.push(job);
+        }
+        if !dual_spec && self.try_direct_suffix(&active_idxs, &jobs, taps)? {
+            return Ok(());
         }
         let mut chain_n = chain_n;
         if chain_n >= 2 && self.drafter.lanes().is_some() {
@@ -390,9 +483,12 @@ impl<'a> BatchMtp<'a> {
             .filter_map(|&idx| self.active[idx].draft_vocab.limit())
             .max();
         let (drafts_all, lps_all) = self.draft_jobs(&jobs, taps, chain_n, &batch_specs, vocab)?;
+        let mut extended = false;
+        let n = active_idxs.len();
         for (((&idx, job), drafts), lps) in
             active_idxs.iter().zip(&jobs).zip(drafts_all).zip(lps_all)
         {
+            let lim = self.suffix_room(&self.active[idx], n);
             let seq = &mut self.active[idx];
             seq.drafts = drafts;
             seq.mtp_valid = job.new_start;
@@ -402,7 +498,17 @@ impl<'a> BatchMtp<'a> {
                 df.m_start = job.new_start as u32;
             } else {
                 seq.draft_lps = lps;
+                if self.dual.is_none() && seq.suffix.extend(&seq.history, &mut seq.drafts, lim) {
+                    extended = true;
+                }
             }
+        }
+        if extended && self.core.target.has_ple() {
+            let all: Vec<_> = active_idxs
+                .iter()
+                .map(|&i| self.active[i].drafts.clone())
+                .collect();
+            warm_batch_ple(self.core.target, &jobs, Some(&all));
         }
         Ok(())
     }
@@ -442,23 +548,33 @@ impl<'a> BatchMtp<'a> {
         } else {
             (pos0 as u32, shifted, taps)
         };
-        let job = MtpJob {
+        let jobs = [MtpJob {
             slot: act.slot,
             old_start,
             new_start: n,
             tokens: &tokens,
             tap_row_off: 0,
-        };
+        }];
         let specs = if act.spec.is_adaptive() {
             std::slice::from_ref(&act.spec)
         } else {
             &[]
         };
         let (mut got, mut lps) =
-            self.draft_jobs(&[job], &taps, avail, specs, act.draft_vocab.limit())?;
+            self.draft_jobs(&jobs, &taps, avail, specs, act.draft_vocab.limit())?;
         act.draft_lps = lps.pop().unwrap_or_default();
         act.mtp_valid = n;
         act.drafts = got.pop().unwrap_or_default();
+        if self.dual.is_none() {
+            let lim = self.suffix_room(act, self.active.len() + 1);
+            if act.suffix.extend(&act.history, &mut act.drafts, lim) && self.core.target.has_ple() {
+                warm_batch_ple(
+                    self.core.target,
+                    &jobs,
+                    Some(std::slice::from_ref(&act.drafts)),
+                );
+            }
+        }
         Ok(())
     }
 
@@ -469,6 +585,7 @@ impl<'a> BatchMtp<'a> {
         picks: &[Pick],
         peek: bool,
     ) -> Result<(VerifyOut, TapsBuf), Error> {
+        self.bump_peak(rows);
         if peek || !self.core.target.stateful() {
             return self.core.target.step_verify_rows(rows, picks);
         }
