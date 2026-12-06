@@ -723,7 +723,7 @@ impl Device for Context {
             backend: crate::backend::Backend::Metal.name(),
             arch,
             name,
-            driver: String::new(),
+            driver: disk::os_version(),
             limits: self.limits(),
             units,
             bandwidth,

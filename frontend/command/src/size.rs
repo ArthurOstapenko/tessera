@@ -86,6 +86,7 @@ pub struct Specs {
     pub name: String,
     pub backend: String,
     pub arch: String,
+    pub driver: String,
     /// Whether the device uses host memory.
     pub integrated: bool,
     pub memory: u64,
@@ -101,6 +102,7 @@ pub fn specs(settings: &Settings) -> Specs {
         name: platform.name,
         backend: platform.backend,
         arch: platform.arch,
+        driver: platform.driver,
         integrated: platform.integrated,
         memory: platform.memory,
         free: sizer::free(settings),
