@@ -2,7 +2,7 @@
 
 use crate::model::Model;
 use std::fmt::Write;
-use tessera_graph::{Graph, Op, Placement, Stage, TensorType, View};
+use tessera_graph::{EpPart, Graph, Op, Placement, Stage, TensorType, View};
 
 type Attrs = Vec<(&'static str, String)>;
 
@@ -113,11 +113,32 @@ fn type_label(ty: &TensorType) -> String {
 fn fill(ty: &TensorType, added: bool) -> &'static str {
     match (added, ty.placement) {
         (true, _) => "#f4a6a6",
-        (_, Placement::Split { .. } | Placement::Group { .. } | Placement::Overlap { .. }) => {
-            "#a8d0f0"
-        }
-        (_, Placement::Partial) => "#f6c88a",
-        (_, Placement::Routed) => "#d4b3e8",
+        (
+            _,
+            Placement::Split { .. }
+            | Placement::Group { .. }
+            | Placement::GroupEp {
+                kind: EpPart::Split,
+                ..
+            }
+            | Placement::Overlap { .. },
+        ) => "#a8d0f0",
+        (
+            _,
+            Placement::Partial
+            | Placement::GroupEp {
+                kind: EpPart::Partial,
+                ..
+            },
+        ) => "#f6c88a",
+        (
+            _,
+            Placement::Routed
+            | Placement::GroupEp {
+                kind: EpPart::Routed,
+                ..
+            },
+        ) => "#d4b3e8",
         (_, Placement::Owned { .. }) => "#b8e0b0",
         (_, Placement::Replicated) => "#ffffff",
     }

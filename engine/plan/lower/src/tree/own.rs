@@ -9,7 +9,8 @@ use crate::{Error, Size, Unsupported};
 use std::collections::HashMap;
 use tessera_codegen::kept::{self, Layout};
 use tessera_graph::{
-    DType, DimExpr, DimName, Graph, Mask, NodeId, Op, Outer, Parts, Placement, Select, Stage, View,
+    DType, DimExpr, DimName, EpPart, Graph, Mask, NodeId, Op, Outer, Parts, Placement, Select,
+    Stage, View,
 };
 use tessera_mem::form::{MLA_LATENT, MLA_ROPE, MLA_WIDTH};
 
@@ -146,7 +147,7 @@ pub(crate) fn split_extents(
             groups,
         } => {
             let a = axis as usize;
-            let (ep, tp_rank, ep_rank) = parts.group(tp, rank as usize).ok_or_else(|| bad(a))?;
+            let (_, tp_rank, _) = parts.group(tp, rank as usize).ok_or_else(|| bad(a))?;
             let whole = extents[a].most();
             let fixed = extents[a] == Extent::Fixed(whole);
             let (first, count) = Parts::even(tp as usize)
@@ -157,9 +158,11 @@ pub(crate) fn split_extents(
             let outer_axis = if outer == Outer::Split {
                 let whole0 = extents[0].most();
                 let fixed0 = extents[0] == Extent::Fixed(whole0);
-                let (first0, count0) = Parts::even(ep)
-                    .part(whole0, ep_rank)
-                    .filter(|_| fixed0)
+                let (first0, count0) = parts
+                    .group_outer(whole0, tp, rank as usize)
+                    .filter(|&(f, c)| {
+                        fixed0 && u32::try_from(f).is_ok() && u32::try_from(c).is_ok()
+                    })
                     .ok_or_else(|| bad(0))?;
                 extents[0] = Extent::Fixed(count0);
                 Some([first0, count0, whole0])
@@ -174,6 +177,27 @@ pub(crate) fn split_extents(
                 whole,
                 inner,
                 outer_axis,
+            }))
+        }
+        Placement::GroupEp {
+            tp,
+            kind: EpPart::Split,
+        } => {
+            let whole = extents[0].most();
+            let fixed = extents[0] == Extent::Fixed(whole);
+            let (first, count) = parts
+                .group_outer(whole, tp, rank as usize)
+                .filter(|&(f, c)| fixed && u32::try_from(f).is_ok() && u32::try_from(c).is_ok())
+                .ok_or_else(|| bad(0))?;
+            extents[0] = Extent::Fixed(count);
+            let inner = extents[1..].iter().map(Extent::most).product();
+            Ok(Some(Share {
+                axis: 0,
+                first,
+                count,
+                whole,
+                inner,
+                outer_axis: None,
             }))
         }
         _ => Ok(None),

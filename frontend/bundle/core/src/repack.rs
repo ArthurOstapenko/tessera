@@ -6,7 +6,7 @@ use tessera_checkpoint::Offer;
 use tessera_engine::form::{BF16_FORM, Load, named};
 use tessera_engine::mxfp8::{pack_f32_row, pack_mxfp8_scalar, pack_u16_row, widen_f16};
 use tessera_engine::{
-    DimExpr, E4M3, Graph, MoeShard, Outer, Parts, PathSeg, Pins, Placement, Reads, Weight,
+    DimExpr, E4M3, EpPart, Graph, MoeShard, Outer, Parts, PathSeg, Pins, Placement, Reads, Weight,
     WeightShare, shard_mode,
 };
 
@@ -284,20 +284,46 @@ fn fits_placement(target: Repack, dims: MatrixDims, placement: Placement, parts:
             outer: outer_mode,
             groups,
         } => {
-            let Some((ep, _, _)) = parts.group(tp, 0) else {
+            if parts.group(tp, 0).is_none() {
                 return false;
-            };
+            }
             let tp_parts = Parts::even(tp as usize);
             if !axis_fits(target, dims, (axis as usize, groups), &tp_parts) {
                 return false;
             }
             if outer_mode == Outer::Split {
-                let ep_parts = Parts::even(ep);
-                if outer.is_none() || !axis_fits(target, dims, (0, 0), &ep_parts) {
+                let Some(n0) = outer else {
+                    return false;
+                };
+                let Some(counts) = parts.outer_counts(n0, tp) else {
+                    return false;
+                };
+                let shape = [n0, r, c];
+                if !counts
+                    .into_iter()
+                    .all(|n| n > 0 && target.form.shares(&shape, 0, n))
+                {
                     return false;
                 }
             }
             true
+        }
+        Placement::GroupEp {
+            tp,
+            kind: EpPart::Split,
+        } => {
+            let n0 = outer.unwrap_or(r);
+            let Some(counts) = parts.outer_counts(n0, tp) else {
+                return false;
+            };
+            let align = if outer.is_some() { 1 } else { target.align[0] };
+            let shape: &[usize] = match outer {
+                Some(_) => &[n0, r, c],
+                None => &[r, c],
+            };
+            counts
+                .into_iter()
+                .all(|n| n > 0 && n.is_multiple_of(align) && target.form.shares(shape, 0, n))
         }
         _ => false,
     }
@@ -341,6 +367,10 @@ fn degraded_split(before: Placement, after: Placement) -> bool {
             },
         ) => a0 != a1 || t0 != t1 || o0 != o1 || (g0 == 0 && g1 > 0),
         (Placement::Group { .. }, Placement::Split { .. }) => true,
+        (Placement::GroupEp { tp: t0, kind: k0 }, Placement::GroupEp { tp: t1, kind: k1 }) => {
+            t0 != t1 || k0 != k1
+        }
+        (Placement::GroupEp { .. }, Placement::Split { .. }) => true,
         _ => false,
     }
 }

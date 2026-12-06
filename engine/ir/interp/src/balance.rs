@@ -1,9 +1,60 @@
 //! Deterministic 1D chain load balancer for overlapping EP windows.
 
-use crate::run::{group_of, part};
+use crate::run::part;
 use crate::tensor::Error;
-use tessera_graph::{Graph, Node, Op, Outer, Parts, Placement, Select};
+use tessera_graph::{EpPart, Graph, Node, Op, Outer, Parts, Placement, Select};
 use tessera_mem::Tensor;
+
+/// Rank `r`'s outer EP slice `(first, count)`, or an error.
+pub(crate) fn group_outer(
+    parts: &Parts,
+    whole: usize,
+    tp: u32,
+    r: usize,
+) -> Result<(usize, usize), Error> {
+    parts
+        .group_outer(whole, tp, r)
+        .ok_or_else(|| Error::Mismatch(format!("bad group tp {tp} for {whole}")))
+}
+
+/// Restricts `wants` for each rank under a group placement.
+pub(crate) fn group_wants(
+    placement: Placement,
+    parts: &Parts,
+    whole: &[usize],
+    wants: &mut [Vec<usize>],
+) -> Result<(), Error> {
+    if parts.ranks() <= 1 {
+        return Ok(());
+    }
+    match placement {
+        Placement::Group {
+            axis,
+            tp,
+            outer,
+            groups,
+        } => {
+            for (r, want) in wants.iter_mut().enumerate() {
+                let (_, tp_rank, _) = crate::run::group_of(parts, tp, r)?;
+                if outer == Outer::Split {
+                    want[0] = group_outer(parts, whole[0], tp, r)?.1;
+                }
+                let tp_p = Parts::even(tp as usize);
+                want[axis as usize] = part(&tp_p, axis, groups, whole[axis as usize], tp_rank)?.1;
+            }
+        }
+        Placement::GroupEp {
+            tp,
+            kind: EpPart::Split,
+        } => {
+            for (r, want) in wants.iter_mut().enumerate() {
+                want[0] = group_outer(parts, whole[0], tp, r)?.1;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
 
 /// The first table row a gather holds on rank `r`.
 pub(crate) fn first_row(
@@ -13,6 +64,9 @@ pub(crate) fn first_row(
     r: usize,
     rows0: impl FnOnce(&Node) -> Result<usize, Error>,
 ) -> Result<usize, Error> {
+    if parts.ranks() <= 1 {
+        return Ok(0);
+    }
     let Some(t) = n.args.first().map(|a| g.node(*a)) else {
         return Ok(0);
     };
@@ -26,10 +80,11 @@ pub(crate) fn first_row(
             tp,
             outer: Outer::Split,
             ..
-        } => {
-            let (ep, _, ep_rank) = group_of(parts, tp, r)?;
-            Ok(part(&Parts::even(ep), 0, 0, rows0(t)?, ep_rank)?.0)
         }
+        | Placement::GroupEp {
+            tp,
+            kind: EpPart::Split,
+        } => Ok(group_outer(parts, rows0(t)?, tp, r)?.0),
         _ => Ok(0),
     }
 }

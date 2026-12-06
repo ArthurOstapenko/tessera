@@ -7,7 +7,9 @@ mod ragged;
 mod summed_k;
 
 use coalesce::coalesce_moe_sums as coalesce_pass;
-use ragged::{axis_misfit, overlap_misfit, route_overlap};
+use ragged::{
+    axis_misfit, fits_ep_weight, outer_misfit, overlap_misfit, route_overlap, split_ep_scales,
+};
 use summed_k::{is_boundary, refresh_regions, split_summed_k};
 
 use crate::infer::{infer, keeps_zero, poly};
@@ -15,7 +17,7 @@ use crate::node::{Graph, Node, NodeId, Op, Row, Select, View};
 use crate::numerics::Numerics;
 use crate::parts::Parts;
 use crate::stages::Stage;
-use crate::types::{Outer, Placement};
+use crate::types::{EpPart, Outer, Placement};
 use crate::verify::{VerifyError, verify};
 use ragged::{
     claimed_weights, meets_min, only_gathers, same_axis0, split_coupled, sum_weight, try_ragged,
@@ -108,11 +110,11 @@ pub fn shard_mode(
         while at < out.nodes.len() {
             let id = NodeId(at as u32);
             at += 1;
-            let Some(tried) = split_moe(&out, id, fit.parts, grid) else {
-                continue;
+            let try_one = |out: &mut Graph, eps: bool| {
+                split_moe(out, id, fit, grid, eps)
+                    .is_some_and(|t| adopt(out, settle(t, out, None), fit, 256, None))
             };
-            let tried = settle(tried, &out, None);
-            if adopt(&mut out, tried, fit, 256, None) {
+            if try_one(&mut out, true) || (grid.is_some() && try_one(&mut out, false)) {
                 at += 1;
             }
         }
@@ -125,7 +127,9 @@ pub fn shard_mode(
     adopt(&mut out, routed, fit, 0, Some(&mut whole));
     split_summed_k(&mut out, fit);
     gather(&mut out, fit, &mut whole);
-    if let Ok(merged) = retype(&merge(&out)) {
+    if let Ok(merged) = retype(&merge(&out))
+        && crate::verify::check_routes(&merged).is_ok()
+    {
         out = merged;
     }
     verify(&out)?;
@@ -134,7 +138,10 @@ pub fn shard_mode(
 
 /// Coalesces paired MoE `AllReduce` sums on two ranks.
 pub fn coalesce_moe_sums(g: &Graph, ranks: usize) -> Graph {
-    retype(&coalesce_pass(g, ranks)).unwrap_or_else(|_| g.clone())
+    retype(&coalesce_pass(g, ranks))
+        .ok()
+        .filter(|m| crate::verify::check_routes(m).is_ok())
+        .unwrap_or_else(|| g.clone())
 }
 
 /// First entry output that lost replicated placement.
@@ -213,18 +220,21 @@ fn adopt(
         Ok(typed) if lost_rep_out(&typed, out).is_some() => {
             "split leaves non-replicated output".into()
         }
-        Ok(typed) => match misfit(&typed, fit) {
-            None if meets_min(&typed, &claimed, fit.parts, min_part) => {
-                *out = typed;
-                return true;
-            }
-            err => {
-                if let Some(ragged) = try_ragged(&typed, &tried, &claimed, fit, min_part) {
-                    *out = ragged;
+        Ok(typed) => match crate::verify::check_routes(&typed) {
+            Err(e) => e.to_string(),
+            Ok(()) => match misfit(&typed, fit) {
+                None if meets_min(&typed, &claimed, fit.parts, min_part) => {
+                    *out = typed;
                     return true;
                 }
-                err.unwrap_or_else(|| format!("split below minimum width {min_part}"))
-            }
+                err => {
+                    if let Some(ragged) = try_ragged(&typed, &tried, &claimed, fit, min_part) {
+                        *out = ragged;
+                        return true;
+                    }
+                    err.unwrap_or_else(|| format!("split below minimum width {min_part}"))
+                }
+            },
         },
         Err(e) => e.to_string(),
     };
@@ -261,18 +271,25 @@ pub(crate) fn misfit(g: &Graph, fit: &Fit) -> Option<String> {
                 outer,
                 groups,
             } => {
-                let Some((ep, _, _)) = fit.parts.group(tp, 0) else {
+                if fit.parts.group(tp, 0).is_none() {
                     return Some(format!("group tp {tp} does not fit {:?}", fit.parts.0));
-                };
+                }
                 let tp_parts = Parts::even(tp as usize);
                 if let Some(why) = axis_misfit(g, n, axis, groups, &tp_parts, fit.shares) {
                     return Some(why);
                 }
-                if outer == Outer::Split {
-                    let ep_parts = Parts::even(ep);
-                    if let Some(why) = axis_misfit(g, n, 0, 0, &ep_parts, fit.shares) {
-                        return Some(why);
-                    }
+                if outer == Outer::Split
+                    && let Some(why) = outer_misfit(g, n, tp, fit)
+                {
+                    return Some(why);
+                }
+            }
+            Placement::GroupEp {
+                tp,
+                kind: EpPart::Split,
+            } => {
+                if let Some(why) = outer_misfit(g, n, tp, fit) {
+                    return Some(why);
                 }
             }
             Placement::Overlap { extra } => {
@@ -436,7 +453,8 @@ fn down_matmul(g: &Graph, mut id: NodeId) -> Option<(NodeId, u32, Option<NodeId>
 }
 
 /// Splits wide routed experts along width, optionally 2D.
-fn split_moe(g: &Graph, id: NodeId, parts: &Parts, grid: Option<u32>) -> Option<Graph> {
+fn split_moe(g: &Graph, id: NodeId, fit: &Fit, grid: Option<u32>, ep: bool) -> Option<Graph> {
+    let parts = fit.parts;
     if !matches!(g.node(id).op, Op::Mix(_)) || g.node(id).ty.placement != Placement::Replicated {
         return None;
     }
@@ -470,6 +488,7 @@ fn split_moe(g: &Graph, id: NodeId, parts: &Parts, grid: Option<u32>) -> Option<
     let mut out = g.clone();
     let mut pending = vec![g.node(down).args[0]];
     let mut seen = vec![false; g.nodes.len()];
+    let mut ep_roots = Vec::new();
     while let Some(n) = pending.pop() {
         if std::mem::replace(&mut seen[n.0 as usize], true) {
             continue;
@@ -479,16 +498,27 @@ fn split_moe(g: &Graph, id: NodeId, parts: &Parts, grid: Option<u32>) -> Option<
             && let Some(w) = gathered(g, node.args[1], 3)
         {
             out.weights[w as usize].ty.placement = place_moe(1, Outer::Split);
+            ep_roots.push(node.args[0]);
             continue;
         }
         if let Some(w) = gathered(g, n, 2) {
-            let ok =
-                same_axis0(g, w, down_w) && only_gathers(g, w, |id| g.node(id).args[1] == down_ids);
+            let ok = same_axis0(g, w, down_w)
+                && only_gathers(g, w, |id| g.node(id).args[1] == down_ids)
+                && grid.is_none_or(|tp| fits_ep_weight(g, w, tp, fit));
             let outer = if ok { Outer::Split } else { Outer::Replicated };
             out.weights[w as usize].ty.placement = place_moe(1, outer);
             continue;
         }
         pending.extend(node.args.iter().copied());
+    }
+    if ep && let Some(tp) = grid {
+        let mut cur = sum_at.unwrap_or_else(|| g.node(id).args[0]);
+        while cur != down {
+            let node = g.node(cur);
+            ep_roots.extend(node.args.iter().skip(1).copied());
+            cur = node.args[0];
+        }
+        split_ep_scales(g, &mut out, ep_roots, down_ids, down_w, tp, fit);
     }
     out.weights[down_w as usize].ty.placement = place_moe(2, Outer::Split);
     insert_sum(&mut out, sum_at.unwrap_or(id), Some(Numerics::default()));

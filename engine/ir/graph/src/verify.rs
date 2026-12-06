@@ -1,12 +1,12 @@
 //! Whole-graph checks: references, order and recorded types.
 
 use crate::dims::{Dim, DimExpr, Poly, Size};
-use crate::infer::{ErrorKind, TypeError, elements, infer, need, poly, same_shape};
+use crate::infer::{ErrorKind, TypeError, elements, front, infer, need, poly, same_shape};
 use crate::json::VERSION;
-use crate::node::{Graph, NodeId, Op};
+use crate::node::{Graph, Node, NodeId, Op, Select, View};
 use crate::numerics::{Numerics, sums_ranks};
 use crate::regions;
-use crate::types::{DType, Outer, Placement, TensorType};
+use crate::types::{DType, EpPart, Outer, Placement, TensorType};
 use std::fmt;
 
 /// A failed check, with the node it concerns.
@@ -61,7 +61,42 @@ pub fn verify(g: &Graph) -> Result<(), VerifyError> {
     for ty in g.weights.iter().map(|w| &w.ty).chain(&g.kept).chain(ports) {
         declared(&g.dims, ty).map_err(top)?;
     }
+    for w in &g.weights {
+        need(
+            !matches!(
+                w.ty.placement,
+                Placement::GroupEp {
+                    kind: EpPart::Routed | EpPart::Partial,
+                    ..
+                }
+            ),
+            ErrorKind::Placement,
+            || format!("weight {:?} has routed group-ep placement", w.path),
+        )
+        .map_err(top)?;
+    }
+    let non_weights = g.kept.iter().chain(
+        g.entries
+            .iter()
+            .flat_map(|e| e.inputs.iter().map(|p| &p.ty)),
+    );
+    for ty in non_weights {
+        need(
+            !matches!(
+                ty.placement,
+                Placement::GroupEp { .. }
+                    | Placement::Group {
+                        outer: Outer::Split | Outer::Routed,
+                        ..
+                    }
+            ),
+            ErrorKind::Placement,
+            || "entry inputs and kept slots cannot use outer-EP placement".into(),
+        )
+        .map_err(top)?;
+    }
     let mut args = Vec::with_capacity(8);
+    let mut routes: Vec<Option<Route>> = Vec::with_capacity(g.nodes.len());
     for (i, n) in g.nodes.iter().enumerate() {
         let at = |error| VerifyError {
             node: Some(i as u32),
@@ -78,6 +113,7 @@ pub fn verify(g: &Graph) -> Result<(), VerifyError> {
         let ty = infer(g, &n.op, &args).map_err(at)?;
         agree(&g.dims, &ty, &n.ty).map_err(at)?;
         numerics(&n.op, n.numerics.as_ref()).map_err(at)?;
+        routes.push(check_route(g, n, &routes).map_err(at)?);
     }
     for o in g.entries.iter().flat_map(|e| &e.outputs) {
         need(
@@ -305,6 +341,14 @@ fn declared(dims: &[Dim], t: &TensorType) -> Result<(), TypeError> {
                 || "2D group split needs inner axis > 0".into(),
             )?;
         }
+        Placement::GroupEp { tp, kind } => {
+            need(tp > 1, ErrorKind::Placement, || {
+                format!("group tp {tp} must exceed 1")
+            })?;
+            if kind == EpPart::Split {
+                split_axis(dims, t, 0, 0, "group-ep")?;
+            }
+        }
         Placement::Overlap { extra } => {
             need(extra > 0, ErrorKind::Placement, || {
                 "overlap extra must exceed 0".into()
@@ -341,4 +385,123 @@ fn agree(dims: &[Dim], inferred: &TensorType, recorded: &TensorType) -> Result<(
             )
         },
     )
+}
+
+fn ep_routed(p: Placement) -> bool {
+    matches!(
+        p,
+        Placement::GroupEp {
+            kind: EpPart::Routed | EpPart::Partial,
+            ..
+        } | Placement::Group {
+            outer: Outer::Routed,
+            ..
+        }
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Route {
+    ids: NodeId,
+    rows0: u64,
+    ids_rank: usize,
+}
+
+pub(crate) fn check_routes(g: &Graph) -> Result<(), VerifyError> {
+    let mut routes: Vec<Option<Route>> = Vec::with_capacity(g.nodes.len());
+    for (i, n) in g.nodes.iter().enumerate() {
+        let at = |error| VerifyError {
+            node: Some(i as u32),
+            error,
+        };
+        routes.push(check_route(g, n, &routes).map_err(at)?);
+    }
+    Ok(())
+}
+
+/// Checks outer-EP routing compatibility for node `n`.
+fn check_route(g: &Graph, n: &Node, routes: &[Option<Route>]) -> Result<Option<Route>, TypeError> {
+    let mut found = None;
+    for a in &n.args {
+        if let Some(r) = routes[a.0 as usize] {
+            if let Some(prev) = found {
+                need(prev == r, ErrorKind::Placement, || {
+                    "operands use mismatched outer EP routing".into()
+                })?;
+            } else {
+                found = Some(r);
+            }
+            if matches!(n.op, Op::Row(_)) {
+                let aty = &g.node(*a).ty;
+                let ok = aty.rank() == n.ty.rank()
+                    && aty.rank() > r.ids_rank
+                    && same_shape(
+                        &g.dims,
+                        &front(&aty.shape, r.ids_rank),
+                        &front(&n.ty.shape, r.ids_rank),
+                    )?;
+                need(ok, ErrorKind::Placement, || {
+                    "row broadcast misaligns outer EP routing".into()
+                })?;
+            }
+        }
+    }
+    if n.op == Op::Matmul {
+        let ok_x =
+            routes[n.args[0].0 as usize].is_none_or(|r| g.node(n.args[0]).ty.rank() > r.ids_rank);
+        let ok_w = routes[n.args[1].0 as usize]
+            .is_none_or(|r| g.node(n.args[1]).ty.rank() >= r.ids_rank + 2);
+        need(ok_x && ok_w, ErrorKind::Placement, || {
+            "matmul misaligns outer EP routing".into()
+        })?;
+    }
+    if !ep_routed(n.ty.placement) {
+        return Ok(None);
+    }
+    if n.op == Op::Select(Select::Gather)
+        && matches!(
+            g.node(n.args[0]).ty.placement,
+            Placement::GroupEp {
+                kind: EpPart::Split,
+                ..
+            } | Placement::Group {
+                outer: Outer::Split,
+                ..
+            }
+        )
+    {
+        let rows0 = poly(&g.dims, &g.node(n.args[0]).ty.shape.0[0])?
+            .as_const()
+            .ok_or_else(|| ErrorKind::Placement.err("outer EP gather needs constant table rows"))?;
+        let ids_rank = g.node(n.args[1]).ty.rank();
+        return Ok(Some(Route {
+            ids: n.args[1],
+            rows0,
+            ids_rank,
+        }));
+    }
+    let route =
+        found.ok_or_else(|| ErrorKind::Placement.err("outer EP value has no gather source"))?;
+    if let Op::View(v) = &n.op {
+        let aty = &g.node(n.args[0]).ty;
+        let ok = match v {
+            View::Reshape(s) => {
+                s.0.len() >= route.ids_rank
+                    && same_shape(
+                        &g.dims,
+                        &front(&aty.shape, route.ids_rank),
+                        &front(s, route.ids_rank),
+                    )?
+            }
+            View::Slice { axis, .. } | View::Expand { axis, .. } => {
+                (*axis as usize) >= route.ids_rank
+            }
+            View::Permute(p) => (0..route.ids_rank).all(|i| p.get(i) == Some(&(i as u32))),
+            View::Concat => aty.rank() > route.ids_rank,
+        };
+        need(ok, ErrorKind::Placement, || {
+            "view cannot transform outer EP routed axes".into()
+        })?;
+    }
+    Ok(Some(route))
 }

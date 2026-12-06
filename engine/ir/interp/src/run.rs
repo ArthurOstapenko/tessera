@@ -6,8 +6,8 @@ use crate::tensor::Error;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use tessera_graph::{
-    DType, DimExpr, DimName, Graph, Lower, Node, NodeId, Numerics, Op, Outer, Parts, PathSeg,
-    Placement, Row, Select, Shape, Size, Stage, View,
+    DType, DimExpr, DimName, EpPart, Graph, Lower, Node, NodeId, Numerics, Op, Outer, Parts,
+    PathSeg, Placement, Row, Select, Shape, Size, Stage, View,
 };
 use tessera_mem::Tensor;
 
@@ -347,6 +347,9 @@ fn share<'w>(
     r: usize,
     parts: &Parts,
 ) -> Result<Cow<'w, Tensor>, Error> {
+    if parts.ranks() <= 1 {
+        return Ok(Cow::Borrowed(w));
+    }
     match placement {
         Placement::Split { axis, groups } => {
             let (first, count) = part(parts, axis, groups, w.shape[axis as usize], r)?;
@@ -358,10 +361,10 @@ fn share<'w>(
             outer,
             groups,
         } => {
-            let (ep, tp_rank, ep_rank) = group_of(parts, tp, r)?;
+            let (_, tp_rank, _) = group_of(parts, tp, r)?;
             let mut cur = Cow::Borrowed(w);
             if outer == Outer::Split {
-                let (first, count) = part(&Parts::even(ep), 0, 0, cur.shape[0], ep_rank)?;
+                let (first, count) = crate::balance::group_outer(parts, cur.shape[0], tp, r)?;
                 cur = Cow::Owned(slice(&cur, 0, first, count));
             }
             let (first, count) = part(
@@ -373,6 +376,13 @@ fn share<'w>(
             )?;
             Ok(Cow::Owned(slice(&cur, axis as usize, first, count)))
         }
+        Placement::GroupEp {
+            tp,
+            kind: EpPart::Split,
+        } => {
+            let (first, count) = crate::balance::group_outer(parts, w.shape[0], tp, r)?;
+            Ok(Cow::Owned(slice(w, 0, first, count)))
+        }
         Placement::Overlap { extra } => {
             let (first, count) = crate::balance::overlap_part(parts, w.shape[0], extra, r)?;
             Ok(Cow::Owned(slice(w, 0, first, count)))
@@ -383,6 +393,9 @@ fn share<'w>(
 
 /// Sums parts in rank order, each rounded to any wire.
 fn all_reduce(num: &Numerics, parts: &[Tensor]) -> Result<Tensor, Error> {
+    if parts.len() == 1 {
+        return Ok(parts[0].clone());
+    }
     let wire = num.wire.unwrap_or(DType::F32);
     let mut sum: Option<Tensor> = None;
     for p in parts {
@@ -571,28 +584,7 @@ fn run_on(
                 want[0] = crate::balance::overlap_part(parts, whole[0], extra, r)?.1;
             }
         }
-        if let Placement::Group {
-            axis,
-            tp,
-            outer,
-            groups,
-        } = n.ty.placement
-        {
-            for (r, want) in wants.iter_mut().enumerate() {
-                let (ep, tp_rank, ep_rank) = group_of(parts, tp, r)?;
-                if outer == Outer::Split {
-                    want[0] = part(&Parts::even(ep), 0, 0, whole[0], ep_rank)?.1;
-                }
-                want[axis as usize] = part(
-                    &Parts::even(tp as usize),
-                    axis,
-                    groups,
-                    whole[axis as usize],
-                    tp_rank,
-                )?
-                .1;
-            }
-        }
+        crate::balance::group_wants(n.ty.placement, parts, &whole, &mut wants)?;
         if let Placement::Owned { axis } = n.ty.placement {
             for (r, want) in wants.iter_mut().enumerate() {
                 want[axis as usize] = parts.rows(whole[axis as usize], r).1;

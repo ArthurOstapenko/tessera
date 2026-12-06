@@ -42,7 +42,7 @@ pub use shard::{
 pub use split::{HALF_ROWS, split_batch};
 pub use stages::{Lower, Pin, STAGES, Stage, Takes};
 pub use trim::trim;
-pub use types::{DType, Outer, Placement, TensorType};
+pub use types::{DType, EpPart, Outer, Placement, TensorType};
 pub use verify::{VerifyError, verify};
 
 #[cfg(test)]

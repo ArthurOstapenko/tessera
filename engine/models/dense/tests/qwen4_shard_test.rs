@@ -151,7 +151,7 @@ fn qwen4_35b_shard() {
     };
     for (kind, g, ep4_split, grid_split) in [
         ("plain", &plain, 601usize, 601usize),
-        ("rot", &rot, 841, 721),
+        ("rot", &rot, 841, 841),
     ] {
         let ep = shard_mode(g, &Parts::even(4), &|_, _, _, _| true, MoeShard::Ep).unwrap();
         assert_eq!((ep.whole.len(), splits(&ep)), (40, ep4_split), "{kind}/ep4");

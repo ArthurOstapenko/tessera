@@ -111,20 +111,25 @@ fn held(w: &Weights, experts: usize, ffn: usize) -> Option<([usize; 2], bool, bo
     };
     let same_inner = |field: &str, axis: usize| share(field) == Some([axis, first, count, whole]);
     let cut = INNER[..5].iter().all(|f| same_inner(f, 1)) && same_inner("down", 2);
-    if !(whole_but(&INNER) && count == ffn && cut) {
+    if !(whole_but(&ROUTED[3..12])
+        && OUTER_SCALES.iter().all(|f| outer(f).is_none())
+        && count == ffn
+        && cut)
+    {
         return None;
     }
     match same(CODES.map(outer))? {
-        None => same(INNER_SCALES.map(outer))?
-            .is_none()
-            .then_some(([0, experts], false, false)),
+        None => (same(OUTER_SCALES.map(share))?.is_none()
+            && same(INNER_SCALES.map(outer))?.is_none())
+        .then_some(([0, experts], false, false)),
         want @ Some([e_first, e_count, e_whole]) if e_whole == experts => {
+            let outer_split = expert_split(OUTER_SCALES, Some([0, e_first, e_count, e_whole]))?;
             let inner_split = match same(INNER_SCALES.map(outer))? {
                 None => false,
                 got if got == want => true,
                 _ => return None,
             };
-            Some(([e_first, e_count], false, inner_split))
+            Some(([e_first, e_count], outer_split, inner_split))
         }
         Some(_) => None,
     }

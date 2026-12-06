@@ -3,7 +3,7 @@
 use crate::dims::{Dim, DimExpr, Poly, Shape};
 use crate::infer::{ErrorKind, TypeError, elements, front, need, poly, same, same_shape};
 use crate::node::{Select, View};
-use crate::types::{DType, Outer, Placement, TensorType};
+use crate::types::{DType, EpPart, Outer, Placement, TensorType};
 
 pub(crate) fn select(
     dims: &[Dim],
@@ -30,7 +30,10 @@ fn whole(t: &TensorType, axes: usize) -> bool {
             ..
         } => (axis as usize) + axes < t.rank(),
         Placement::Overlap { .. } => axes < t.rank(),
-        Placement::Partial | Placement::Routed | Placement::Group { .. } => false,
+        Placement::Partial
+        | Placement::Routed
+        | Placement::Group { .. }
+        | Placement::GroupEp { .. } => false,
     }
 }
 
@@ -86,6 +89,16 @@ fn gather(table: &TensorType, ids: &TensorType) -> Result<TensorType, TypeError>
             tp,
             outer: Outer::Replicated,
             groups,
+        },
+        (
+            GroupEp {
+                tp,
+                kind: EpPart::Split,
+            },
+            Replicated,
+        ) => GroupEp {
+            tp,
+            kind: EpPart::Routed,
         },
         _ => {
             return Err(ErrorKind::Placement.err(format!(
@@ -210,6 +223,23 @@ fn moved_axis(dims: &[Dim], from: &Shape, to: &Shape, axis: u32) -> Result<Optio
 }
 
 pub(crate) fn view(dims: &[Dim], v: &View, x: &TensorType) -> Result<TensorType, TypeError> {
+    need(
+        !matches!(
+            x.placement,
+            Placement::GroupEp {
+                kind: EpPart::Split,
+                ..
+            }
+        ) && (!matches!(
+            x.placement,
+            Placement::Group {
+                outer: Outer::Split,
+                ..
+            }
+        ) || matches!(v, View::Slice { axis, .. } if *axis != 0)),
+        ErrorKind::Placement,
+        || format!("view cannot transform outer-split table {:?}", x.placement),
+    )?;
     let mut out = x.clone();
     match v {
         View::Reshape(s) => {
@@ -246,9 +276,6 @@ pub(crate) fn view(dims: &[Dim], v: &View, x: &TensorType) -> Result<TensorType,
                 groups,
             } = x.placement
             {
-                need(outer != Outer::Split, ErrorKind::Placement, || {
-                    format!("reshape {} to {s} breaks 2D group split", x.shape)
-                })?;
                 let to = moved_axis(dims, &x.shape, s, axis)?;
                 need(to.is_some(), ErrorKind::Placement, || {
                     format!("reshape {} to {s} breaks group axis {axis}", x.shape)
@@ -290,12 +317,6 @@ pub(crate) fn view(dims: &[Dim], v: &View, x: &TensorType) -> Result<TensorType,
                     Placement::Split { axis: p, .. }
                         | Placement::Owned { axis: p }
                         | Placement::Group { axis: p, .. } if p == *axis
-                ) && !matches!(
-                    x.placement,
-                    Placement::Group {
-                        outer: Outer::Split,
-                        ..
-                    } if *axis == 0
                 ),
                 ErrorKind::Placement,
                 || "slice along a split or owned axis".into(),
@@ -346,11 +367,6 @@ pub(crate) fn view(dims: &[Dim], v: &View, x: &TensorType) -> Result<TensorType,
                 groups,
             } = x.placement
             {
-                need(
-                    outer != Outer::Split || perm.first() == Some(&0),
-                    ErrorKind::Placement,
-                    || format!("permute {perm:?} moves 2D group axis 0"),
-                )?;
                 let to = perm.iter().position(|&i| i == axis).expect("checked");
                 out.placement = Placement::Group {
                     axis: to as u32,
@@ -379,6 +395,20 @@ pub(crate) fn concat(
     need(a.dtype == b.dtype, ErrorKind::DType, || {
         format!("concat mixes {:?} and {:?}", a.dtype, b.dtype)
     })?;
+    need(
+        !matches!(
+            a.placement,
+            Placement::GroupEp {
+                kind: EpPart::Split,
+                ..
+            } | Placement::Group {
+                outer: Outer::Split,
+                ..
+            }
+        ),
+        ErrorKind::Placement,
+        || "concat cannot join outer-split tables".into(),
+    )?;
     let on_last = matches!(
         a.placement,
         Placement::Split { axis, .. }

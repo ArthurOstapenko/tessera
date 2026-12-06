@@ -177,3 +177,111 @@ fn verify_catches_tampering() {
         assert_eq!(verify(&g).unwrap_err().node, *node);
     }
 }
+
+#[test]
+fn group_ep_soundness() {
+    use EpPart::{Partial as EpP, Split as EpS};
+    let ge = |kind| Placement::GroupEp { tp: 2, kind };
+    let gs = |axis| Placement::Group {
+        axis,
+        tp: 2,
+        outer: Outer::Split,
+        groups: 0,
+    };
+    let ft = |d: &[u64], p| TensorType {
+        shape: Shape(d.iter().copied().map(DimExpr::Const).collect()),
+        dtype: DType::F32,
+        placement: p,
+    };
+    let mut g = Graph::new(vec![]);
+    let port = || Port {
+        role: Role::Tokens,
+        ty: TensorType {
+            dtype: DType::U32,
+            ..ft(&[2], Placement::Replicated)
+        },
+    };
+    g.entries.push(Entry {
+        kind: EntryKind::Forward,
+        inputs: vec![port(), port()],
+        outputs: vec![],
+    });
+    let a = weight(&mut g, "a", ft(&[6, 4], ge(EpS)));
+    let b = weight(&mut g, "b", ft(&[6, 4], ge(EpS)));
+    let i0 = push(&mut g, Op::Input { entry: 0, port: 0 }, &[]);
+    let i1 = push(&mut g, Op::Input { entry: 0, port: 1 }, &[]);
+    let ga = push(&mut g, Op::Select(Select::Gather), &[a, i0]);
+    let gb = push(&mut g, Op::Select(Select::Gather), &[b, i1]);
+    let gw = weight(&mut g, "gw", ft(&[6, 4, 4], gs(1)));
+    let gd = weight(&mut g, "gd", ft(&[6, 4, 4], gs(2)));
+    let rep = weight(&mut g, "c", ft(&[2, 4], Placement::Replicated));
+    let mut gp = g.clone();
+    let ggw = push(&mut gp, Op::Select(Select::Gather), &[gw, i0]);
+    let ggd = push(&mut gp, Op::Select(Select::Gather), &[gd, i0]);
+    let h = push(&mut gp, Op::Matmul, &[ga, ggw]);
+    let p = push(&mut gp, Op::Matmul, &[h, ggd]);
+    assert_eq!(gp.node(p).ty.placement, ge(EpP));
+    // Illegal ops on GroupEp and outer-split tables.
+    for (op, args) in [
+        (Op::Mean(0), vec![ga]),
+        (Op::Cast(DType::I32), vec![a]),
+        (Op::Row(Row(vec![Stage::Scale(2.0)])), vec![a]),
+        (Op::View(View::Permute(vec![0, 1, 2])), vec![gw]),
+        (
+            Op::Row(Row(vec![Stage::AllReduce, Stage::Add])),
+            vec![p, rep],
+        ),
+        (
+            Op::Row(Row(vec![Stage::ReduceScatter, Stage::GatherRows])),
+            vec![p],
+        ),
+    ] {
+        assert!(attempt(&gp, op, &args).is_err());
+    }
+    // Mismatched routes, fused AllReduce, and broadcast shift.
+    let mut g_mul = gp.clone();
+    push(&mut g_mul, Op::Row(Row(vec![Stage::Mul])), &[ga, gb]);
+    assert!(verify(&g_mul).is_err());
+    let mut g_ar = gp.clone();
+    let ar = push(
+        &mut g_ar,
+        Op::Row(Row(vec![Stage::Mul, Stage::AllReduce])),
+        &[p, gb],
+    );
+    g_ar.nodes[ar.0 as usize].numerics = Some(Numerics::pinned(DType::F32));
+    assert!(verify(&g_ar).is_err());
+    let p3 = NodeId(gp.nodes.len() as u32);
+    gp.nodes.push(Node {
+        op: Op::Row(Row(vec![Stage::Mul])),
+        args: vec![p, rep],
+        ty: ft(&[2, 2, 4], ge(EpP)),
+        numerics: None,
+    });
+    assert!(attempt(&gp, Op::Row(Row(vec![Stage::Mul])), &[p3, ga]).is_err());
+    // Distinct slices, routed view/matmul misuse, and outer-EP entry inputs.
+    let mut g_sl = g.clone();
+    let sl = |st| {
+        Op::View(View::Slice {
+            axis: 0,
+            start: DimExpr::Const(st),
+            len: DimExpr::Const(1),
+        })
+    };
+    let (s0, s1) = (push(&mut g_sl, sl(0), &[ga]), push(&mut g_sl, sl(1), &[ga]));
+    push(&mut g_sl, Op::Row(Row(vec![Stage::Mul])), &[s0, s1]);
+    assert!(verify(&g_sl).is_err());
+    let mut g_perm = g.clone();
+    push(&mut g_perm, Op::View(View::Permute(vec![1, 0])), &[ga]);
+    assert!(verify(&g_perm).is_err());
+    let mut g_mm = g.clone();
+    let t = weight(&mut g_mm, "t", ft(&[6, 4], gs(1)));
+    let gt = push(&mut g_mm, Op::Select(Select::Gather), &[t, i0]);
+    push(&mut g_mm, Op::Matmul, &[gt, gt]);
+    assert!(verify(&g_mm).is_err());
+    for bad in [ge(EpS), gs(1)] {
+        let mut g_in = g.clone();
+        g_in.entries[0].inputs[0].ty = ft(&[6, 4], bad);
+        g_in.nodes[2].ty = ft(&[6, 4], bad);
+        assert!(verify(&g_in).is_err());
+    }
+}

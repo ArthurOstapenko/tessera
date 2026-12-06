@@ -1,6 +1,6 @@
 //! The GLM step graph over ranks matches one rank.
 
-use tessera_graph::{MoeShard, Outer, Parts, PathSeg, Placement};
+use tessera_graph::{EpPart, MoeShard, Outer, Parts, PathSeg, Placement};
 use tessera_models::mla::{RotatedMoe, stepper};
 use tessera_parity::{step_ranks, step_ranks_moe};
 
@@ -59,24 +59,18 @@ fn grid_over_ranks() {
         if !routed {
             continue;
         }
+        let g_split = |axis| Placement::Group {
+            axis,
+            tp: 2,
+            outer: Outer::Split,
+            groups: 0,
+        };
         let want = match name.as_str() {
-            "gate" | "up" => Placement::Group {
-                axis: 1,
+            "gate" | "up" | "gate_sv" | "up_sv" | "down_su" => g_split(1),
+            "down" => g_split(2),
+            "gate_su" | "up_su" | "down_sv" => Placement::GroupEp {
                 tp: 2,
-                outer: Outer::Split,
-                groups: 0,
-            },
-            "down" => Placement::Group {
-                axis: 2,
-                tp: 2,
-                outer: Outer::Split,
-                groups: 0,
-            },
-            "gate_sv" | "up_sv" | "down_su" => Placement::Group {
-                axis: 1,
-                tp: 2,
-                outer: Outer::Split,
-                groups: 0,
+                kind: EpPart::Split,
             },
             _ => Placement::Replicated,
         };

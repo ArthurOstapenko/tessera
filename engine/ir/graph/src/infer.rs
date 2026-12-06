@@ -6,7 +6,7 @@ mod rows;
 use crate::dims::{Dim, DimExpr, DimName, Poly, Shape};
 use crate::node::{Graph, GroupIndex, Op, Qsa, View};
 use crate::select;
-use crate::types::{DType, Outer, Placement, TensorType};
+use crate::types::{DType, EpPart, Outer, Placement, TensorType};
 use attend::{attend, heads_fit};
 pub(crate) use rows::keeps_zero;
 use rows::{mean, mix, row, shift};
@@ -173,9 +173,19 @@ pub fn infer(g: &Graph, op: &Op, args: &[&TensorType]) -> Result<TensorType, Typ
         Op::Cast(dtype) => {
             // Rounding each rank's share is not rounding the sum.
             need(
-                args[0].placement != Placement::Partial,
+                args[0].placement != Placement::Partial
+                    && !matches!(
+                        args[0].placement,
+                        Placement::GroupEp {
+                            kind: EpPart::Split | EpPart::Partial,
+                            ..
+                        } | Placement::Group {
+                            outer: Outer::Split,
+                            ..
+                        } | Placement::Overlap { .. }
+                    ),
                 ErrorKind::Placement,
-                || "cast of partial sums".into(),
+                || format!("cannot cast {:?}", args[0].placement),
             )?;
             // No kernel or interp path casts other types yet.
             let plain = |d| matches!(d, DType::F32 | DType::I32 | DType::U32);
@@ -277,6 +287,23 @@ fn matmul(dims: &[Dim], x: &TensorType, w: &TensorType) -> Result<TensorType, Ty
             groups,
         },
         (
+            GroupEp {
+                tp: t1,
+                kind: EpPart::Routed,
+            },
+            Group {
+                axis,
+                tp: t2,
+                outer: Outer::Routed,
+                groups,
+            },
+        ) if axis == n && t1 == t2 => Group {
+            axis: out_last,
+            tp: t2,
+            outer: Outer::Routed,
+            groups,
+        },
+        (
             Group {
                 axis,
                 tp,
@@ -296,7 +323,14 @@ fn matmul(dims: &[Dim], x: &TensorType, w: &TensorType) -> Result<TensorType, Ty
             && o1 != Outer::Split
             && o2 != Outer::Split =>
         {
-            Partial
+            if o1 == Outer::Routed && o2 == Outer::Routed {
+                GroupEp {
+                    tp,
+                    kind: EpPart::Partial,
+                }
+            } else {
+                Partial
+            }
         }
         (xp, wp) => {
             return Err(

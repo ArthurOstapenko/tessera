@@ -33,13 +33,6 @@ impl Parts {
         (before(rank), before(rank + 1) - before(rank))
     }
 
-    /// Rank `rank`'s start and length along a `whole` axis.
-    pub fn part(&self, whole: usize, rank: usize) -> Option<(usize, usize)> {
-        let counts = self.counts(whole)?;
-        let first = counts[..rank].iter().sum();
-        Some((first, counts[rank]))
-    }
-
     /// Each rank's elements of `whole`, raggedly over `groups`.
     pub fn split_counts(&self, whole: usize, groups: u32) -> Option<Vec<usize>> {
         if groups == 0 {
@@ -82,6 +75,29 @@ impl Parts {
             return None;
         }
         Some((ranks / tp, rank % tp, rank / tp))
+    }
+
+    /// Rank `rank`'s `(first, count)` of `whole` along outer EP.
+    pub fn group_outer(&self, whole: usize, tp: u32, rank: usize) -> Option<(usize, usize)> {
+        let (ep, _, ep_rank) = self.group(tp, rank)?;
+        if whole < ep {
+            return None;
+        }
+        let (q, rem) = (whole / ep, whole % ep);
+        let before = |r: usize| q * r + (rem as u128 * r as u128 / ep as u128) as usize;
+        let first = before(ep_rank);
+        Some((first, before(ep_rank + 1) - first))
+    }
+
+    /// Each EP group's count of `whole` along outer EP.
+    pub fn outer_counts(&self, whole: usize, tp: u32) -> Option<Vec<usize>> {
+        let (ep, _, _) = self.group(tp, 0)?;
+        if whole < ep {
+            return None;
+        }
+        let (q, rem) = (whole / ep, whole % ep);
+        let before = |r: usize| q * r + (rem as u128 * r as u128 / ep as u128) as usize;
+        Some((0..ep).map(|r| before(r + 1) - before(r)).collect())
     }
 
     /// Rank `rank`'s `(first, count)` overlapping window of `whole`.

@@ -109,17 +109,23 @@ fn store_keeps_rows() {
     close(&step(s, &[(0, 3, 7.)]), &[4.]);
 }
 
-#[test]
-fn overlap_balance_parity() {
-    use tessera_graph::{MoeShard, Parts, PathSeg, shard_mode};
+fn fill_seq(sh: Vec<usize>, bias: f32) -> Tensor {
+    let n: usize = sh.iter().product();
+    let v = (0..n)
+        .map(|i| bias + ((i * 7) % 13) as f32 * 0.05)
+        .collect();
+    Tensor::f32(sh, v)
+}
+
+fn moe_fixture(experts: usize, hid: usize, ffn: usize, with_rms: bool) -> (Graph, Vec<Tensor>) {
+    use tessera_graph::PathSeg;
     use tessera_trace::{Act, Dim, Model};
-    let (experts, k, hid, ffn) = (16usize, 4usize, 4usize, 4usize);
     let m = Model::new(vec![
         Dim::bounded(Rows, 80),
         Dim::fixed(Hidden, hid as u64),
         Dim::fixed(Ffn, ffn as u64),
         Dim::fixed(Experts, experts as u64),
-        Dim::fixed(TopK, k as u64),
+        Dim::fixed(TopK, 4),
     ]);
     let [x] = m.entry(EntryKind::Forward, [port([Rows, Hidden], F32)]);
     let w = |i, ty| m.weight(&[PathSeg::Index(i)], ty);
@@ -131,17 +137,31 @@ fn overlap_balance_parity() {
     ];
     let logits = x.matmul_rows(&gate);
     let ids = logits.top_k(TopK);
-    let gates = logits.take(&ids);
     let xk = x
         .reshape(vec![Rows.into(), 1u64.into(), Hidden.into()])
         .expand(1, TopK);
-    let h = xk
+    let mut h = xk
         .matmul_rows(&up.gather(&ids))
         .act(Act::Relu)
-        .matmul_rows(&dn.gather(&ids))
-        .rms(1e-6)
-        .mul(&sc.gather(&ids));
-    let g = m.finish([(Role::Logits, &x.add(&h.mix(1, &gates)))]);
+        .matmul_rows(&dn.gather(&ids));
+    if with_rms {
+        h = h.rms(1e-6);
+    }
+    let out = h.mul(&sc.gather(&ids)).mix(1, &logits.take(&ids));
+    let g = m.finish([(Role::Logits, &x.add(&out))]);
+    let ws = vec![
+        fill_seq(vec![experts, hid], -0.2),
+        fill_seq(vec![experts, ffn, hid], 0.1),
+        fill_seq(vec![experts, hid, ffn], -0.1),
+        fill_seq(vec![experts, hid], 0.5),
+    ];
+    (g, ws)
+}
+
+#[test]
+fn overlap_balance_parity() {
+    use tessera_graph::{MoeShard, Parts, shard_mode};
+    let (g, weights) = moe_fixture(16, 4, 4, true);
     let parts = Parts::even(4);
     assert_eq!(parts.overlap_part(16, 2, 1), Some((3, 6)));
     assert_eq!(parts.overlap_part(16, 3, 0), None);
@@ -150,30 +170,14 @@ fn overlap_balance_parity() {
         .graph;
     let ov = tessera_graph::Placement::Overlap { extra: 2 };
     assert!(sharded.weights[1..].iter().all(|w| w.ty.placement == ov));
-    let fill = |shape: Vec<usize>, bias: f32| {
-        let n: usize = shape.iter().product();
-        Tensor::f32(
-            shape,
-            (0..n)
-                .map(|i| bias + ((i * 7) % 13) as f32 * 0.05)
-                .collect(),
-        )
-    };
-    let weights = [
-        fill(vec![experts, hid], -0.2),
-        fill(vec![experts, ffn, hid], 0.1),
-        fill(vec![experts, hid, ffn], -0.1),
-        fill(vec![experts, hid], 0.5),
-    ];
     for rows in [4usize, 80] {
-        let x = fill(vec![rows, hid], 0.03);
+        let x = fill_seq(vec![rows, 4], 0.03);
         let want = run(&g, &weights, 0, std::slice::from_ref(&x)).unwrap();
         let got = run_ranks(&sharded, &weights, 0, &[x], 4).unwrap();
         close(&got[0], want[0].floats().unwrap());
     }
     // Skewed picks on `[3..6)` rebalance onto rank 1.
     let skewed = Tensor::u32(vec![2, 4], vec![0, 1, 2, 3, 4, 5, 0, 1]);
-    let parts = Parts::even(4);
     let loads: Vec<usize> = (0..4)
         .map(|r| {
             let mut s: Vec<usize> = crate::balance::balance(&skewed, 16, 2, &parts, r)
@@ -190,4 +194,43 @@ fn overlap_balance_parity() {
         .collect();
     assert_eq!(loads.iter().sum::<usize>(), 6);
     assert!(*loads.iter().max().unwrap() <= 3);
+}
+
+#[test]
+fn ragged_grid_parity() {
+    use tessera_graph::{EpPart, MoeShard, Outer, Parts, Placement, shard_mode};
+    let (g, ws) = moe_fixture(14, 4, 1536, false);
+    let (xi, p6) = (fill_seq(vec![2, 4], 0.03), Parts::even(6));
+    let want = run(&g, &ws, 0, std::slice::from_ref(&xi)).unwrap();
+    let modes = [
+        MoeShard::Ep,
+        MoeShard::Tp,
+        MoeShard::Grid(3),
+        MoeShard::Grid(2),
+    ];
+    for mode in modes {
+        let sh = shard_mode(&g, &p6, &|_, _, _, _| true, mode).unwrap().graph;
+        let got = run_ranks(&sh, &ws, 0, std::slice::from_ref(&xi), 6).unwrap();
+        close(&got[0], want[0].floats().unwrap());
+        if let MoeShard::Grid(tp) = mode {
+            let ep = Placement::GroupEp {
+                tp,
+                kind: EpPart::Split,
+            };
+            let gp = |a| Placement::Group {
+                axis: a,
+                tp,
+                outer: Outer::Split,
+                groups: 0,
+            };
+            let ps: Vec<_> = sh.weights[1..].iter().map(|w| w.ty.placement).collect();
+            assert_eq!(ps, vec![gp(1), gp(2), ep]);
+            let one = run_parts(&sh, &ws, 0, std::slice::from_ref(&xi), &Parts::even(1)).unwrap();
+            close(&one[0], want[0].floats().unwrap());
+        }
+    }
+    let sh = shard_mode(&g, &p6, &|w, _, _, _| w != 3, MoeShard::Grid(2))
+        .unwrap()
+        .graph;
+    assert_eq!(sh.weights[3].ty.placement, Placement::Replicated);
 }

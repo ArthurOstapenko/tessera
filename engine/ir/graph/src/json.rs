@@ -4,7 +4,7 @@ use crate::node::Graph;
 use serde::Deserialize;
 
 /// Bumped whenever the JSON form changes meaning.
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 
 #[derive(Debug, thiserror::Error)]
 pub enum FormatError {

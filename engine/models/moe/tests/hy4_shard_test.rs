@@ -113,7 +113,7 @@ fn hy4_full_tp4_sharding() {
 
 #[test]
 fn kimi_k31_ep_scales() {
-    use tessera_graph::Outer;
+    use tessera_graph::{EpPart, Outer};
     use tessera_models_moe::kimi_k31::{self, RotatedMoe};
     let toks = Tensor::u32(vec![1, 4], vec![1, 4, 2, 7]);
     let pos = Tensor::u32(vec![1, 4], vec![0, 1, 2, 3]);
@@ -167,11 +167,12 @@ fn kimi_k31_ep_scales() {
     for s in ["gate_sv", "up_sv", "down_su"] {
         assert_eq!(place(&gsh.graph, &format!("layers.1.moe.{s}")), gp);
     }
+    let ep_p = Placement::GroupEp {
+        tp: 2,
+        kind: EpPart::Split,
+    };
     for s in ["gate_su", "up_su", "down_sv"] {
-        assert_eq!(
-            place(&gsh.graph, &format!("layers.1.moe.{s}")),
-            Placement::Replicated
-        );
+        assert_eq!(place(&gsh.graph, &format!("layers.1.moe.{s}")), ep_p);
     }
     let ggot = run_parts(&gsh.graph, &gw, 0, &[toks, pos], &gparts).unwrap();
     let gdiff = max_abs_diff(ggot[0].floats().unwrap(), gwant[0].floats().unwrap());

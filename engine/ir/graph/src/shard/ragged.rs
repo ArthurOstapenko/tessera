@@ -6,7 +6,7 @@ use crate::node::{Graph, Node, NodeId, Op, Row, Select};
 use crate::numerics::Numerics;
 use crate::parts::Parts;
 use crate::stages::Stage;
-use crate::types::{Placement, TensorType};
+use crate::types::{EpPart, Placement, TensorType};
 
 fn gcd(mut a: usize, mut b: usize) -> usize {
     while b != 0 {
@@ -276,6 +276,82 @@ pub(super) fn only_gathers(g: &Graph, w: u32, ok: impl Fn(NodeId) -> bool) -> bo
         !n.args.iter().any(|&a| is_w(a))
             || (n.op == Op::Select(Select::Gather) && is_w(n.args[0]) && ok(NodeId(j as u32)))
     })
+}
+
+/// Checks a 2D group's outer EP split on axis 0.
+pub(super) fn outer_misfit(g: &Graph, n: &Node, tp: u32, fit: &Fit) -> Option<String> {
+    let shape = &n.ty.shape;
+    let whole = poly(&g.dims, &shape.0[0]).ok()?.as_const()? as usize;
+    let Some(counts) = fit.parts.outer_counts(whole, tp) else {
+        return Some(format!(
+            "group outer axis 0 of {shape} does not fit tp {tp}"
+        ));
+    };
+    let Op::Weight(w) = n.op else {
+        return None;
+    };
+    let size = |d| poly(&g.dims, d).ok()?.as_const().map(|s| s as usize);
+    let sizes = shape.0.iter().map(size).collect::<Option<Vec<_>>>()?;
+    if counts.iter().any(|&c| !(fit.shares)(w, &sizes, 0, c)) {
+        return Some(format!(
+            "group outer axis 0 of {shape} over {:?} cuts its form's blocks",
+            fit.parts.0
+        ));
+    }
+    None
+}
+
+/// Whether weight `w` shares cleanly along outer EP for `tp`.
+pub(super) fn fits_ep_weight(g: &Graph, w: u32, tp: u32, fit: &Fit) -> bool {
+    let shape = &g.weights[w as usize].ty.shape;
+    let size = |d| poly(&g.dims, d).ok()?.as_const().map(|s| s as usize);
+    let Some(sizes) = shape.0.iter().map(size).collect::<Option<Vec<_>>>() else {
+        return false;
+    };
+    let Some(counts) = fit.parts.outer_counts(sizes[0], tp) else {
+        return false;
+    };
+    counts.iter().all(|&c| (fit.shares)(w, &sizes, 0, c))
+}
+
+/// Splits shareable 2D expert scale weights across outer EP.
+pub(super) fn split_ep_scales(
+    g: &Graph,
+    out: &mut Graph,
+    roots: Vec<NodeId>,
+    down_ids: NodeId,
+    down_w: u32,
+    tp: u32,
+    fit: &Fit,
+) {
+    let mut pending = roots;
+    let mut seen = vec![false; g.nodes.len()];
+    while let Some(n) = pending.pop() {
+        if std::mem::replace(&mut seen[n.0 as usize], true) {
+            continue;
+        }
+        if let Some(w) = gathered(g, n, 2) {
+            if g.node(n).args[1] == down_ids
+                && out.weights[w as usize].ty.placement == Placement::Replicated
+                && same_axis0(g, w, down_w)
+                && only_gathers(g, w, |id| g.node(id).args[1] == down_ids)
+                && fits_ep_weight(g, w, tp, fit)
+            {
+                out.weights[w as usize].ty.placement = Placement::GroupEp {
+                    tp,
+                    kind: EpPart::Split,
+                };
+            }
+            continue;
+        }
+        let node = g.node(n);
+        if !matches!(
+            node.op,
+            Op::Matmul | Op::Mix(_) | Op::Select(Select::Gather)
+        ) {
+            pending.extend(node.args.iter().copied());
+        }
+    }
 }
 
 /// Checks one split `axis` of node `n` against `parts`.

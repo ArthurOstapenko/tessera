@@ -81,6 +81,17 @@ pub enum Outer {
     Routed,
 }
 
+/// How a TP-replicated tensor lies across outer EP groups.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EpPart {
+    /// Split on axis 0 across EP groups.
+    Split,
+    /// Each row lives in one EP group.
+    Routed,
+    /// Partial sum across TP within one EP group.
+    Partial,
+}
+
 fn is_zero(n: &u32) -> bool {
     *n == 0
 }
@@ -110,6 +121,11 @@ pub enum Placement {
         outer: Outer,
         #[serde(default, skip_serializing_if = "is_zero")]
         groups: u32,
+    },
+    /// Split or routed across EP groups, replicated across `tp`.
+    GroupEp {
+        tp: u32,
+        kind: EpPart,
     },
     /// Overlapping contiguous windows along axis 0.
     Overlap {
