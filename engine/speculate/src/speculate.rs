@@ -222,19 +222,8 @@ impl DraftCore {
         if feeds.len() != inputs.len() {
             return Err(RunError::InputCount.into());
         }
-        // D2D copies run before host writes.
-        for &copy in d2d {
-            let slot = *inputs
-                .get(copy.input)
-                .ok_or(RunError::InputShape(copy.input))?;
-            let plain4 = slot.form.block() == 1 && slot.form.bytes(1) == 4;
-            let need = copy.pad_to.max(copy.dst_row + copy.rows) * copy.width;
-            if !plain4 || need > slot.len {
-                return Err(RunError::InputShape(copy.input).into());
-            }
-            fill_d2d(&mut *self.runner, slot, copy)?;
-        }
-        for (at, (slot, feed)) in inputs.into_iter().zip(feeds).enumerate() {
+        // Host writes run before queued D2D copies.
+        for (at, (slot, feed)) in inputs.iter().copied().zip(feeds).enumerate() {
             match feed {
                 Some(tensor) => {
                     if tensor.len() != slot.len || tensor.dtype() != slot.form.dtype() {
@@ -245,6 +234,17 @@ impl DraftCore {
                 None if d2d.iter().any(|c| c.input == at) => {}
                 None => return Err(RunError::InputShape(at).into()),
             }
+        }
+        for &copy in d2d {
+            let slot = *inputs
+                .get(copy.input)
+                .ok_or(RunError::InputShape(copy.input))?;
+            let plain4 = slot.form.block() == 1 && slot.form.bytes(1) == 4;
+            let need = copy.pad_to.max(copy.dst_row + copy.rows) * copy.width;
+            if !plain4 || need > slot.len {
+                return Err(RunError::InputShape(copy.input).into());
+            }
+            fill_d2d(&mut *self.runner, slot, copy)?;
         }
         let range = 0..self.runner.plan().steps.len();
         if wait {

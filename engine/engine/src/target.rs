@@ -77,7 +77,7 @@ pub(crate) fn decide_plan(
     }
 }
 
-/// True when every buffer touched by `steps` is unmapped.
+/// True when every buffer touched by `steps` is queue-safe.
 pub(crate) fn can_queue_commit(steps: &[Step], held: &Held) -> bool {
     !steps.iter().any(|s| {
         s.kernel.crosses()
@@ -87,7 +87,7 @@ pub(crate) fn can_queue_commit(steps: &[Step], held: &Held) -> bool {
                 .chain(s.also.iter())
                 .chain(s.table.iter())
                 .chain(s.index_table.iter())
-                .any(|&slot| held.get(slot).backing().mapped().is_some())
+                .any(|&slot| !held.get(slot).backing().queue_safe())
     })
 }
 
@@ -118,6 +118,7 @@ impl Engine {
         if self.runner.plan().commit().is_empty() {
             return Ok(());
         }
+        self.runner.check_ready()?;
         let buf = self.runner.plan().inputs[v.slots_port.ok_or(Error::RowPlace)?];
         let slot = |i| {
             if i < v.rows && keep(i) {

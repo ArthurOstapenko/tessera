@@ -394,6 +394,46 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         Ok(())
     }
 
+    /// True when `steps` or active staged copies use lane > 0.
+    pub(super) fn has_extra_lanes(&self, steps: &Range<usize>) -> bool {
+        if !self.ctx.has_lanes() {
+            return false;
+        }
+        let mut order = marks::slots(&self.base.plan, steps.clone());
+        let stages = |p: &crate::paged::Pager<D>| p.stages(self.base.plan.id);
+        if !self.pager.as_ref().is_some_and(stages) {
+            order.retain(|(_, i, _)| i.is_some());
+        }
+        order.iter().any(|&(.., s)| s.lane != 0)
+    }
+
+    /// Updates the queue fence and drains or poisons on error.
+    pub(super) fn settle_run(
+        &mut self,
+        wait: bool,
+        res: Result<Option<f64>, Error>,
+    ) -> Result<Option<f64>, Error> {
+        match res {
+            Ok(secs) => {
+                if wait {
+                    self.fence.clear();
+                } else {
+                    self.fence.mark(self.ctx, self.ctx.note_queued());
+                }
+                Ok(secs)
+            }
+            Err(e) => {
+                if self.ctx.finish().is_err() {
+                    self.poisoned = true;
+                    self.fence.poison();
+                } else {
+                    self.fence.clear();
+                }
+                Err(e)
+            }
+        }
+    }
+
     /// Rejects launches while prior binding, drain, or retirement is incomplete.
     pub(super) fn check_ready(&self) -> Result<(), Error> {
         if self.dirty || self.poisoned || !self.evicted.is_empty() || !self.retired.is_empty() {
@@ -408,6 +448,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             return Ok(());
         }
         self.ctx.finish()?;
+        self.fence.clear();
         // Drop graphs before freeing buffers their captures referenced.
         self.evicted.clear();
         self.retired.clear();

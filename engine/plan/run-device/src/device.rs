@@ -8,11 +8,12 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 use tessera_codegen::Dialect;
 use tessera_engine_settings::{Memory, Settings};
 use tessera_gpukit::backend::{Backend, OnGpu};
-use tessera_gpukit::device::{Device, DeviceBuffer, KernelAttrs, cached_context};
+use tessera_gpukit::device::{Device, DeviceBuffer, KernelAttrs, QueueFence, cached_context};
 use tessera_gpukit::launch::{KernelArgs, Launch, launch_1d, launch_grid};
 use tessera_graph::DimName;
 use tessera_lower::module::Target;
@@ -91,6 +92,8 @@ pub(crate) struct Runner<D: Device> {
     dirty: bool,
     /// Set when a late failure could not drain the context.
     poisoned: bool,
+    /// Shared fence synchronizing host-mapped buffers after `queue()`.
+    fence: Arc<QueueFence>,
     launching: Launching,
     /// Whether the device overlaps dependent launches at all.
     overlaps: bool,
@@ -191,6 +194,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             retired: Vec::new(),
             dirty: false,
             poisoned: false,
+            fence: Arc::new(QueueFence::new()),
             launching: Launching::default(),
             // Asked once: asking may launch, and captures come later.
             overlaps: ctx.platform().limits.pdl,
@@ -329,7 +333,9 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
 
     /// Drains the device stream.
     pub(crate) fn finish_ctx(&self) -> Result<(), Error> {
-        self.ctx.finish().map(|_| ()).map_err(Into::into)
+        self.ctx.finish()?;
+        self.fence.clear();
+        Ok(())
     }
 
     /// Whether any step in `steps` has active `TS_MARK()` calls.
@@ -377,10 +383,15 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         if wait
             && end == self.base.plan.steps.len()
             && let Some(pager) = &mut self.pager
-            // Recorded graphs hold the old choice to copy.
-            && pager.maintain(self.ctx, self.base.plan.id)?
         {
-            self.drop_graphs();
+            let swapped = match pager.maintain(self.ctx, self.base.plan.id) {
+                Ok(s) => s,
+                Err(e) => return self.settle_run(true, Err(e)).map(|_| ()),
+            };
+            // Recorded graphs hold the old choice to copy.
+            if swapped {
+                self.drop_graphs();
+            }
         }
         Ok(())
     }
@@ -408,24 +419,17 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         if !self.can_record(&steps) {
             if profiled {
                 self.flush_stamps()?;
-                self.profiled(steps, sums)?;
+                let res = self.profiled(steps, sums).map(|()| None);
+                self.settle_run(true, res)?;
                 self.maintain_pager(wait, end)?;
                 return Ok((None, None));
             }
+            let drain = wait || self.has_extra_lanes(&steps);
             let plain = |r: &Self| {
                 r.launch_all(steps, None, false)
                     .map_err(Capture::into_error)
             };
-            let secs = match self.waited(wait, timed, plain) {
-                Ok(secs) => secs,
-                Err(e) => {
-                    // Drain issued lanes, poisoning the runner if that fails.
-                    if self.ctx.finish().is_err() {
-                        self.poisoned = true;
-                    }
-                    return Err(e);
-                }
-            };
+            let secs = self.settle_run(drain, self.waited(drain, timed, plain))?;
             self.maintain_pager(wait, end)?;
             return Ok((secs, None));
         }
@@ -500,7 +504,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             let graph = &r.graphs.get(&key).expect("captured above").ranges[&range];
             Ok(r.ctx.replay_chunks(graph, chunks)?)
         };
-        let secs = self.waited(wait, timed, replay)?;
+        let secs = self.settle_run(wait, self.waited(wait, timed, replay))?;
         if profiled && let Some(stamps) = &mut self.stamps {
             stamps.record(self.base.plan.id, steps.start, steps.end);
         }
@@ -721,9 +725,12 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
     }
 
     fn stage_weights(&mut self, plan: &Plan) -> Result<(), Error> {
-        let (ctx, uni) = (self.ctx, self.ctx.unified());
+        let (ctx, uni, fence) = (self.ctx, self.ctx.unified(), &self.fence);
         self.base.held.stage_weights(plan, |zone, bytes, h| {
-            Ok(Buffer::new(zone, crate::kv::alloc_buf(ctx, uni, bytes, h)?))
+            Ok(Buffer::new(
+                zone,
+                crate::kv::alloc_buf(ctx, uni, bytes, h, fence)?,
+            ))
         })?;
         self.base.record_extra_weights(plan);
         let mut base = self.base.plan.clone();
@@ -843,7 +850,11 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
             "copy_from past slot"
         );
         let at = self.buffer(dst).device_ptr() + (dst.at(0) + dst_byte_off) as u64;
-        Ok(self.ctx.copy_d2d(at, src_addr, bytes)?)
+        self.ctx.copy_d2d(at, src_addr, bytes)?;
+        if bytes > 0 && at != src_addr {
+            self.fence.mark(self.ctx, self.ctx.note_queued());
+        }
+        Ok(())
     }
 
     fn repeat(&mut self, step: usize, times: usize) -> Result<f64, Error> {

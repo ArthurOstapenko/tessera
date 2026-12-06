@@ -118,6 +118,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             // Require a full context drain before clearing late-failure poison.
             self.ctx.finish()?;
             self.poisoned = false;
+            self.fence.clear();
         }
         let pending = self.dirty || !self.retired.is_empty() || !self.evicted.is_empty();
         if !pending && plan.id != 0 && plan.id == self.base.plan.id {
@@ -203,6 +204,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         let mut bind_once = |this: &mut Self, sum: &mut Option<&mut (dyn Sum + 'static)>| {
             let pager = this.pager.as_ref();
             let sized = |w, p| pager.and_then(|g| g.slot_bytes(w, p));
+            let fence = &this.fence;
             this.base
                 .held
                 .bind_sized(plan, sized, &mut this.retired, |zone, bytes, holds| {
@@ -210,7 +212,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                     if let Some(g) = sum.as_deref_mut() {
                         g.pause()?;
                     }
-                    let buffer = crate::kv::alloc_buf(ctx, unified, bytes, holds)?;
+                    let buffer = crate::kv::alloc_buf(ctx, unified, bytes, holds, fence)?;
                     Ok(Buffer::new(zone, buffer))
                 })
         };
