@@ -7,6 +7,7 @@ mod lanes_metal;
 mod mm_metal;
 mod moe_metal;
 mod stacked_metal;
+mod tensor_mm_metal;
 mod tiled_metal;
 mod trellis_metal;
 mod trellis_picked_sk;
