@@ -430,6 +430,15 @@ fn knobs_tuned_parity() {
     let cases: &[(usize, u64, u64, &[&str], usize)] = &[
         // Tuned single-row WideN with wide_simds=8 and non-multiple N tail.
         (1, 256, 771, &["lanes_metal:wide_simds=8"], 256),
+        // wide_single=1 and native m=3 with odd N tail.
+        (
+            1,
+            256,
+            771,
+            &["lanes_metal:wide_single=1", "lanes_metal:wide_simds=4"],
+            128,
+        ),
+        (3, 256, 771, &["lanes_metal:mrow_simds=4"], 128),
         // Newly eligible m=18 with mrow_simds=8 and odd N tail.
         (
             18,

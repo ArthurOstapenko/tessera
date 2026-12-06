@@ -1,5 +1,7 @@
 //! Small-batch Metal GEMV for small-K, small-N and wide-N shapes.
 
+mod native;
+
 use tessera_codegen::ir::{BinOp, Body, Expr, Stmt, Ty};
 use tessera_codegen::prelude::*;
 use tessera_graph::Order;
@@ -18,6 +20,7 @@ tessera_knobs::knob_table! {
     small_k = SMALL_K, knob 32..=1024;
     small_n = SMALL_N, knob 64..=4096;
     wide_simds = WIDE_SIMDS as usize, knob 1..=16;
+    wide_single = 0, knob 0..=1;
     mrow_simds = MROW_SIMDS as usize, knob 1..=16;
 }
 
@@ -64,8 +67,12 @@ enum Mode {
     SmallK { pair: bool },
     /// One group per column, shared warp reduction.
     SmallN { simds: u32, pair: bool },
-    /// Wide-N: 4 cols/SIMD for `m == 1`, weight-sharing for `m > 1`.
-    WideN { simds: u32, pair: bool },
+    /// Wide-N: 1 or 4 cols/SIMD for `m==1`, else 1.
+    WideN {
+        simds: u32,
+        pair: bool,
+        single: bool,
+    },
 }
 
 impl Mode {
@@ -83,14 +90,36 @@ impl Mode {
             } => 3,
             Self::SmallN { pair: false, .. } => 4,
             Self::SmallN { pair: true, .. } => 5,
-            Self::WideN { simds, pair } => 6 + (simds as u8 - 1) * 2 + u8::from(pair),
+            Self::WideN {
+                simds,
+                pair,
+                single,
+            } => 6 + (simds as u8 - 1) * 4 + u8::from(pair) * 2 + u8::from(single),
         }
     }
 
     fn kernel_tag(self) -> usize {
         match self {
-            Self::WideN { pair: false, .. } => 6,
-            Self::WideN { pair: true, .. } => 7,
+            Self::WideN {
+                pair: false,
+                single: false,
+                ..
+            } => 6,
+            Self::WideN {
+                pair: true,
+                single: false,
+                ..
+            } => 7,
+            Self::WideN {
+                pair: false,
+                single: true,
+                ..
+            } => 8,
+            Self::WideN {
+                pair: true,
+                single: true,
+                ..
+            } => 9,
             other => other.tag() as usize,
         }
     }
@@ -119,7 +148,7 @@ impl Mode {
         match self {
             Self::SmallK { .. } => n.div_ceil((SUB_THREADS / SUB) as usize),
             Self::SmallN { .. } => n,
-            Self::WideN { simds, .. } if m > 1 => n.div_ceil(simds as usize),
+            Self::WideN { simds, single, .. } if m > 1 || single => n.div_ceil(simds as usize),
             Self::WideN { simds, .. } => n.div_ceil((simds * WIDE_COLS) as usize),
         }
     }
@@ -371,7 +400,7 @@ impl LanesMetal {
             Mode::SmallN { simds, pair } => {
                 gemv_col_ir(lanes, m, simds, simds * lanes, pair, x_form, form, out_form)
             }
-            Mode::WideN { pair, .. } if m > 1 => {
+            Mode::WideN { pair, single, .. } if m > 1 || single => {
                 gemv_col_ir(lanes, m, 1, lanes, pair, x_form, form, out_form)
             }
             Mode::WideN { pair, .. } => {
@@ -390,7 +419,7 @@ impl LanesMetal {
         );
         let mut body = self.product.tree(key, build);
         match mode {
-            Mode::WideN { .. } if m == 1 => {
+            Mode::WideN { single: false, .. } if m == 1 => {
                 let col = Expr::bin(BinOp::Add, Expr::var("col0"), Expr::var("c"));
                 let at = Expr::cast(Ty::U64, col.clone());
                 let val = Expr::index(Expr::var("vals"), Expr::var("c"));
@@ -448,18 +477,15 @@ fn lanes_metal_load(k: &LanesMetal, _: usize) -> Option<Load> {
             depth.div_ceil(simds as usize * LANES * elems) as f64,
             (form.bytes(elems) * 4) as f64,
         ),
-        Mode::WideN { .. } => {
-            let cols = if m == 1 { WIDE_COLS as usize } else { 1 };
-            (
-                depth.div_ceil(LANES * elems) as f64,
-                (form.bytes(elems) * cols * 2) as f64,
-            )
-        }
+        Mode::WideN { .. } => (
+            depth.div_ceil(LANES * elems) as f64,
+            (form.bytes(elems) * WIDE_COLS as usize * 2) as f64,
+        ),
     };
     let mut trip = k.tree().trip();
     // Hardware bf16 loads overlap `m` rows with cached `x`.
     trip.decode = 0.0;
-    if m > 1 {
+    if m > 1 || matches!(k.mode, Mode::WideN { single: true, .. }) {
         trip.float /= m as f64;
         trip.loads = if k.mode.pair() { 2.0 } else { 1.0 };
         trip.width = form.bytes(WIDE as usize) as f64;
@@ -490,12 +516,17 @@ fn pick_mode(tune: Tune<'_>, m: usize, n: usize, k: usize) -> Mode {
         let simds = if n <= 128 { 8 } else { 4 };
         Mode::SmallN { simds, pair }
     } else {
+        let single = m == 1 && tune.wide_single() != 0;
         let simds = if m > 1 {
             tune.mrow_simds() as u32
         } else {
             tune.wide_simds() as u32
         };
-        Mode::WideN { simds, pair }
+        Mode::WideN {
+            simds,
+            pair,
+            single,
+        }
     }
 }
 
@@ -531,7 +562,21 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         return None;
     }
     let len = product.outputs();
-    Some(vec![Draft::new(LanesMetal { product, mode }, reads, len)])
+    let mut drafts = vec![
+        Draft::new(
+            LanesMetal {
+                product: product.clone(),
+                mode,
+            },
+            reads.clone(),
+            len,
+        )
+        .choice(0),
+    ];
+    if let Some(nat) = native::native_draft(&product, &reads, tune) {
+        drafts.push(nat.choice(1));
+    }
+    Some(drafts)
 }
 
 tessera_lower::rule!("lanes_metal", propose);
