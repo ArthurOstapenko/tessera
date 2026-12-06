@@ -42,7 +42,7 @@ fn cast(
     cast(self.form, self.wide),
     name = self.form.suffixed("cast"),
     threads = if self.wide { self.len / 4 } else { self.len },
-    accepts = cast_accepts,
+    accepts = self.form.taken(input, 0, form),
     source = cast_source,
 )]
 pub struct Cast {
@@ -50,10 +50,6 @@ pub struct Cast {
     /// How the input is stored.
     pub form: &'static dyn Stored,
     pub wide: bool,
-}
-
-fn cast_accepts(k: &Cast, input: usize, form: &dyn Stored) -> bool {
-    k.form.taken(input, 0, form)
 }
 
 fn cast_source(k: &Cast) -> Source {
@@ -96,17 +92,13 @@ fn cast_f32(
 #[launch(
     cast_f32(self.out_form, self.wide),
     threads = if self.wide { self.len / 4 } else { self.len },
-    emits = cast_f32_emits,
+    emits = form.name() == self.out_form.name(),
     source = cast_f32_source,
 )]
 struct CastF32 {
     len: usize,
     out_form: &'static dyn Stored,
     wide: bool,
-}
-
-fn cast_f32_emits(k: &CastF32, form: &dyn Stored) -> bool {
-    form.name() == k.out_form.name()
 }
 
 fn cast_f32_source(k: &CastF32) -> Source {

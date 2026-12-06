@@ -197,7 +197,7 @@ pub(crate) struct MropeAngles {
     },
     threads = line_or_grid(self.positions * self.heads * self.width / 2, self.threads),
     accepts = rope_accepts,
-    emits = rope_emits,
+    emits = form.name() == self.form.name(),
     source = rope_source,
     overwrites,
 )]
@@ -212,10 +212,6 @@ pub struct Rope {
 
 fn rope_accepts(k: &Rope, input: usize, form: &dyn Stored) -> bool {
     form.name() == if input == 0 { k.form.name() } else { "f32" }
-}
-
-fn rope_emits(k: &Rope, form: &dyn Stored) -> bool {
-    form.name() == k.form.name()
 }
 
 fn rope_source(k: &Rope) -> Source {
@@ -331,8 +327,8 @@ fn norm_rope<const ADJACENT: bool>(
     needs = Needs::lanes(self.lanes),
     // Rows sum alike at any count. Other kernels differ.
     order = Order::PerConfig,
-    accepts = norm_rope_accepts,
-    emits = norm_rope_emits,
+    accepts = norm_accepts([self.x_form, self.w_form], self.weighted, input, form),
+    emits = form.name() == self.out_form.name(),
     source = norm_rope_source,
     load = norm_rope_load, load_key = load_key((self.positions, self.heads, self.width, self.adjacent, self.weighted, self.x_form.name(), self.w_form.name(), self.out_form.name())),
     unproven,
@@ -359,10 +355,6 @@ fn norm_rope_name(k: &NormRope) -> &'static str {
     }
 }
 
-fn norm_rope_accepts(k: &NormRope, input: usize, form: &dyn Stored) -> bool {
-    norm_accepts([k.x_form, k.w_form], k.weighted, input, form)
-}
-
 /// Inputs: x, f32 angles, then the weight if weighted.
 fn norm_accepts(x_w: [&dyn Stored; 2], weighted: bool, input: usize, form: &dyn Stored) -> bool {
     match input {
@@ -371,10 +363,6 @@ fn norm_accepts(x_w: [&dyn Stored; 2], weighted: bool, input: usize, form: &dyn 
         2 if weighted => form.name() == x_w[1].name(),
         _ => !form.narrow(),
     }
-}
-
-fn norm_rope_emits(k: &NormRope, form: &dyn Stored) -> bool {
-    form.name() == k.out_form.name()
 }
 
 fn norm_rope_body(k: &NormRope) -> tessera_codegen::ir::Body {
@@ -549,8 +537,8 @@ fn norm_rope4(
     needs = Needs::lanes(LANES),
     // Rows sum alike at any count. Other kernels differ.
     order = Order::PerConfig,
-    accepts = norm_rope4_accepts,
-    emits = norm_rope4_emits,
+    accepts = norm_accepts([self.x_form, self.w_form], self.weighted, input, form),
+    emits = form.name() == self.x_form.name(),
     source = norm_rope4_source,
     load = norm_rope4_load, load_key = load_key((self.positions, self.heads, self.weighted, self.x_form.name(), self.w_form.name())),
     overwrites,
@@ -563,14 +551,6 @@ pub(crate) struct NormRope4 {
     pub weighted: bool,
     pub x_form: &'static dyn Stored,
     pub w_form: &'static dyn Stored,
-}
-
-fn norm_rope4_accepts(k: &NormRope4, input: usize, form: &dyn Stored) -> bool {
-    norm_accepts([k.x_form, k.w_form], k.weighted, input, form)
-}
-
-fn norm_rope4_emits(k: &NormRope4, form: &dyn Stored) -> bool {
-    form.name() == k.x_form.name()
 }
 
 fn norm_rope4_body(k: &NormRope4) -> tessera_codegen::ir::Body {

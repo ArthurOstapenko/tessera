@@ -515,7 +515,7 @@ fn rms_norm_lanes<const WIDE: u32>(
     // Rows sum alike at any count. Other kernels differ.
     order = Order::PerConfig,
     accepts = norm_accepts,
-    emits = norm_emits,
+    emits = form.name() == self.out_form.name(),
     source = norm_source,
     load = norm_load,
     load_key = tessera_lower::load_key((
@@ -580,10 +580,6 @@ fn norm_accepts(k: &LaneNorm, input: usize, form: &dyn Stored) -> bool {
         1 => form.name() == k.w_form.name(),
         _ => !form.narrow(),
     }
-}
-
-fn norm_emits(k: &LaneNorm, form: &dyn Stored) -> bool {
-    form.name() == k.out_form.name()
 }
 
 /// Parameters for lowering a row-wise RMS norm body.

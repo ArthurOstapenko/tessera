@@ -81,8 +81,8 @@ fn mask(
     name = "mask",
     threads = if self.wide { self.len / WIDE as usize } else { self.len },
     work = self.len,
-    accepts = mask_accepts,
-    emits = mask_emits,
+    accepts = form.name() == self.x_form.name(),
+    emits = form.name() == self.out_form.name(),
     source = mask_source,
 )]
 pub(crate) struct Masked {
@@ -103,14 +103,6 @@ pub(crate) fn inf_writable(form: &'static dyn Stored) -> &'static dyn Stored {
         "bf16" | "f16" if form.stores() => form,
         _ => F32_FORM,
     }
-}
-
-fn mask_accepts(k: &Masked, _: usize, form: &dyn Stored) -> bool {
-    form.name() == k.x_form.name()
-}
-
-fn mask_emits(k: &Masked, form: &dyn Stored) -> bool {
-    form.name() == k.out_form.name()
 }
 
 /// Input 0 in `x`'s form, the rest in plain forms.

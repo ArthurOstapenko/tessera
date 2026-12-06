@@ -35,7 +35,7 @@ fn take(
     take(self.x_form, self.out_form),
     threads = self.len,
     accepts = take_accepts,
-    emits = take_emits,
+    emits = form.name() == self.out_form.name(),
     source = take_source,
 )]
 pub struct Take {
@@ -61,10 +61,6 @@ fn take_accepts(k: &Take, input: usize, form: &dyn Stored) -> bool {
     } else {
         !form.narrow()
     }
-}
-
-fn take_emits(k: &Take, form: &dyn Stored) -> bool {
-    form.name() == k.out_form.name()
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {

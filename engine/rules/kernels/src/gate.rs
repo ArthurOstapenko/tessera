@@ -72,7 +72,7 @@ struct RmsConcatSpec {
     sizes = [self.spec.rows, self.spec.w_a, self.spec.w_b],
     work = self.spec.rows * (self.spec.w_a + self.spec.w_b),
     guess = GUESS * 0.25,
-    accepts = f32_in,
+    accepts = form.name() == F32_FORM.name(),
     emits = f32_only,
     needs = self.port.module.needs(sum_bytes(self.tune), threads(self.tune)),
     order = Order::PerConfig,
@@ -91,10 +91,6 @@ struct RmsConcat {
     spec: RmsConcatSpec,
     port: &'static Port,
     tune: Tune,
-}
-
-fn f32_in(_: &RmsConcat, _: usize, form: &dyn Stored) -> bool {
-    form.name() == F32_FORM.name()
 }
 
 fn rms_concat_load(k: &RmsConcat, _: usize) -> Option<Load> {

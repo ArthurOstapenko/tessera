@@ -74,8 +74,8 @@ fn causal(
     name = "causal",
     threads = if self.wide { self.len / WIDE as usize } else { self.len },
     work = self.len,
-    accepts = causal_accepts,
-    emits = causal_emits,
+    accepts = x_then_plain(self.x_form, input, form),
+    emits = form.name() == self.out_form.name(),
     source = causal_source,
 )]
 pub(crate) struct Causal {
@@ -85,14 +85,6 @@ pub(crate) struct Causal {
     pub wide: bool,
     pub x_form: &'static dyn Stored,
     pub out_form: &'static dyn Stored,
-}
-
-fn causal_accepts(k: &Causal, input: usize, form: &dyn Stored) -> bool {
-    x_then_plain(k.x_form, input, form)
-}
-
-fn causal_emits(k: &Causal, form: &dyn Stored) -> bool {
-    form.name() == k.out_form.name()
 }
 
 fn causal_source(k: &Causal) -> Source {

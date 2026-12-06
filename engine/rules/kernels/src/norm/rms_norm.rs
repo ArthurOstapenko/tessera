@@ -216,7 +216,7 @@ fn pair_rms_lanes<const WIDE: u32>(
     needs = row_needs(self.block, self.warps, self.lanes),
     order = Order::PerConfig,
     accepts = pair_accepts,
-    emits = pair_emits,
+    emits = form.name() == self.out_form.name(),
     source = pair_source,
     load = pair_load,
     load_key = tessera_lower::load_key((
@@ -264,10 +264,6 @@ fn pair_accepts(k: &PairRmsConcat, input: usize, form: &dyn Stored) -> bool {
     let want = [k.a_form, k.b_form];
     want.get(input)
         .map_or(!form.narrow(), |f| form.name() == f.name())
-}
-
-fn pair_emits(k: &PairRmsConcat, form: &dyn Stored) -> bool {
-    form.name() == k.out_form.name()
 }
 
 fn pair_body(k: &PairRmsConcat) -> tessera_codegen::ir::Body {

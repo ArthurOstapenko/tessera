@@ -80,8 +80,8 @@ fn pick_tune(port: &'static Port, knobs: &Knobs, target: &Target, width: usize) 
     work = self.spec.work(),
     guess = GUESS * 0.5,
     order = Order::PerConfig,
-    accepts = attn_res_accepts,
-    emits = attn_res_emits,
+    accepts = self.spec.accepts(input, form),
+    emits = form.name() == F32_FORM.name(),
     needs = self.port.module.needs(self.group_bytes(), self.tune.warps() * LANES),
     source = self.port.source(self.tune, self.port.entries[self.pick()]),
     launches = attn_res_launches,
@@ -106,14 +106,6 @@ impl AttnRes {
         let raw = 4 * (warps * LANES * queries + warps) + self.port.query_bytes * queries;
         raw.next_multiple_of(16)
     }
-}
-
-fn attn_res_accepts(k: &AttnRes, input: usize, form: &dyn Stored) -> bool {
-    k.spec.accepts(input, form)
-}
-
-fn attn_res_emits(_: &AttnRes, form: &dyn Stored) -> bool {
-    form.name() == F32_FORM.name()
 }
 
 fn attn_res_launches(k: &AttnRes, step: &Step) -> Vec<Launch> {

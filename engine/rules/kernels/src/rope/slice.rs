@@ -81,7 +81,7 @@ fn slice_rope(
     shape = slice_rope_shape(self),
     work = self.positions * self.heads * self.width,
     accepts = slice_rope_accepts,
-    emits = slice_rope_emits,
+    emits = form.name() == self.out_form.name(),
     source = slice_rope_source,
     load = slice_rope_load, load_key = load_key((self.positions, self.heads, self.width, self.wide, self.in_form.name(), self.out_form.name())),
     unproven,
@@ -117,10 +117,6 @@ fn slice_rope_accepts(k: &SliceRope, input: usize, form: &dyn Stored) -> bool {
         1 => form.name() == F32_FORM.name(),
         _ => !form.narrow(),
     }
-}
-
-fn slice_rope_emits(k: &SliceRope, form: &dyn Stored) -> bool {
-    form.name() == k.out_form.name()
 }
 
 fn slice_rope_body(k: &SliceRope) -> tessera_codegen::ir::Body {

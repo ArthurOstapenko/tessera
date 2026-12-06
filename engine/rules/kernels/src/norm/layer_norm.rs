@@ -20,7 +20,7 @@ use tessera_lower::{Draft, Kernel, Launch, Load, Source, Step, T, Term, Tree};
     // Rows sum alike at any count. Other kernels differ.
     order = Order::PerConfig,
     accepts = ln_accepts,
-    emits = ln_emits,
+    emits = form.name() == self.out_form.name(),
     emits_at = ln_emits_at,
     source = ln_source,
     load = ln_load,
@@ -116,10 +116,6 @@ fn ln_accepts(k: &LayerNorm, input: usize, form: &dyn Stored) -> bool {
         return form.name() == k.bias_form.name();
     }
     !form.narrow()
-}
-
-fn ln_emits(k: &LayerNorm, form: &dyn Stored) -> bool {
-    form.name() == k.out_form.name()
 }
 
 fn ln_emits_at(k: &LayerNorm, output: usize, form: &dyn Stored) -> bool {

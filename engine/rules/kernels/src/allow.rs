@@ -121,8 +121,8 @@ fn allow(
     name = "allow",
     threads = if self.wide { self.len / WIDE as usize } else { self.len },
     work = self.len,
-    accepts = allow_accepts,
-    emits = allow_emits,
+    accepts = x_then_plain(self.x_form, input, form),
+    emits = form.name() == self.out_form.name(),
     source = allow_source,
 )]
 pub(crate) struct Allow {
@@ -135,14 +135,6 @@ pub(crate) struct Allow {
     pub wide: bool,
     pub x_form: &'static dyn Stored,
     pub out_form: &'static dyn Stored,
-}
-
-fn allow_accepts(k: &Allow, input: usize, form: &dyn Stored) -> bool {
-    x_then_plain(k.x_form, input, form)
-}
-
-fn allow_emits(k: &Allow, form: &dyn Stored) -> bool {
-    form.name() == k.out_form.name()
 }
 
 fn allow_source(k: &Allow) -> Source {

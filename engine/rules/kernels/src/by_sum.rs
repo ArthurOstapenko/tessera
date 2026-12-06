@@ -91,8 +91,8 @@ fn sum_lanes<const WIDE: u32, const DIVIDE: bool>(
         false => "center",
     },
     threads = self.rows,
-    accepts = by_sum_accepts,
-    emits = by_sum_emits,
+    accepts = form.name() == self.in_form.name(),
+    emits = form.name() == self.out_form.name(),
     source = by_sum_source,
     load = Some(per_row(self.rows, self.width, body.trip(), 0.0)),
     load_key = tessera_lower::load_key((self.rows, self.width, self.divide)),
@@ -103,14 +103,6 @@ pub(crate) struct BySum {
     pub divide: bool,
     pub in_form: &'static dyn Stored,
     pub out_form: &'static dyn Stored,
-}
-
-fn by_sum_accepts(k: &BySum, _: usize, form: &dyn Stored) -> bool {
-    form.name() == k.in_form.name()
-}
-
-fn by_sum_emits(k: &BySum, form: &dyn Stored) -> bool {
-    form.name() == k.out_form.name()
 }
 
 fn by_sum_source(k: &BySum) -> Source {
@@ -137,8 +129,8 @@ fn by_sum_source(k: &BySum) -> Source {
     needs = Needs::lanes(self.lanes),
     // Rows sum alike at any count. Other kernels differ.
     order = Order::PerConfig,
-    accepts = lane_sum_accepts,
-    emits = lane_sum_emits,
+    accepts = form.name() == self.in_form.name(),
+    emits = form.name() == self.out_form.name(),
     source = lane_sum_source,
     load = Some(per_lane_row(self.rows, self.width, self.lanes, body.trip(), 0.0)),
     load_key = tessera_lower::load_key((self.rows, self.width, self.divide, self.ahead)),
@@ -152,14 +144,6 @@ pub(crate) struct LaneSum {
     pub ahead: u32,
     pub in_form: &'static dyn Stored,
     pub out_form: &'static dyn Stored,
-}
-
-fn lane_sum_accepts(k: &LaneSum, _: usize, form: &dyn Stored) -> bool {
-    form.name() == k.in_form.name()
-}
-
-fn lane_sum_emits(k: &LaneSum, form: &dyn Stored) -> bool {
-    form.name() == k.out_form.name()
 }
 
 fn lane_sum_source(k: &LaneSum) -> Source {

@@ -130,7 +130,7 @@ fn mean<const WEIGHTED: bool>(
     threads = self.outer.times(self.inner / lanes(self.inner)),
     work = self.outer.most() * (self.count.most() + self.count_b) * self.inner,
     accepts = mean_accepts,
-    emits = mean_emits,
+    emits = form.name() == self.out_form.name(),
     source = mean_source,
     load = mean_load,
 )]
@@ -154,10 +154,6 @@ fn mean_accepts(k: &Mean, input: usize, form: &dyn Stored) -> bool {
         2 => form.name() == k.w_form.name(),
         _ => false,
     }
-}
-
-fn mean_emits(k: &Mean, form: &dyn Stored) -> bool {
-    form.name() == k.out_form.name()
 }
 
 fn mean_source(k: &Mean) -> Source {
@@ -300,7 +296,7 @@ fn mix_expand(
     threads = self.outer.times(self.inner / lanes(self.inner)),
     work = self.outer.most() * self.queries * self.count * self.inner,
     accepts = mix_expand_accepts,
-    emits = mix_expand_emits,
+    emits = form.name() == self.out_form.name(),
     source = mix_expand_source,
 )]
 struct MixExpand {
@@ -319,10 +315,6 @@ fn mix_expand_accepts(k: &MixExpand, input: usize, form: &dyn Stored) -> bool {
         1 => form.name() == k.w_form.name(),
         _ => false,
     }
-}
-
-fn mix_expand_emits(k: &MixExpand, form: &dyn Stored) -> bool {
-    form.name() == k.out_form.name()
 }
 
 fn mix_expand_source(k: &MixExpand) -> Source {
@@ -436,8 +428,8 @@ fn mean_row(
     shape = row_shape(self.rows, self.block, self.warps, self.lanes),
     needs = row_needs(self.block, self.warps, self.lanes),
     order = Order::PerConfig,
-    accepts = mean_row_accepts,
-    emits = mean_row_emits,
+    accepts = input == 0 && form.name() == self.x_form.name(),
+    emits = form.name() == self.out_form.name(),
     source = mean_row_source,
     load = mean_row_load,
     load_key = tessera_lower::load_key((
@@ -454,14 +446,6 @@ struct MeanRow {
     warps: u32,
     x_form: &'static dyn Stored,
     out_form: &'static dyn Stored,
-}
-
-fn mean_row_accepts(k: &MeanRow, input: usize, form: &dyn Stored) -> bool {
-    input == 0 && form.name() == k.x_form.name()
-}
-
-fn mean_row_emits(k: &MeanRow, form: &dyn Stored) -> bool {
-    form.name() == k.out_form.name()
 }
 
 fn mean_row_launches(k: &MeanRow, step: &Step) -> Vec<Launch> {

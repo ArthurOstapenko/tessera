@@ -128,8 +128,8 @@ fn kept_gather(
     gather(self.form, self.out_form, self.vector),
     name = self.form.suffixed("gather"),
     threads = self.rows * (self.width / self.vector as usize),
-    accepts = gather_accepts,
-    emits = gather_emits,
+    accepts = self.form.taken(input, 0, form),
+    emits = form.name() == self.out_form.name(),
     source = gather_source,
 )]
 pub struct Gather {
@@ -142,14 +142,6 @@ pub struct Gather {
     /// How the table is stored.
     pub form: &'static dyn Stored,
     pub out_form: &'static dyn Stored,
-}
-
-fn gather_accepts(k: &Gather, input: usize, form: &dyn Stored) -> bool {
-    k.form.taken(input, 0, form)
-}
-
-fn gather_emits(k: &Gather, form: &dyn Stored) -> bool {
-    form.name() == k.out_form.name()
 }
 
 fn gather_source(k: &Gather) -> Source {
@@ -169,8 +161,8 @@ fn gather_source(k: &Gather) -> Source {
     name = "kept_gather",
     sizes = [],
     work = self.rows * self.keys * self.feat,
-    accepts = kept_accepts,
-    emits = kept_emits,
+    accepts = self.form.taken(input, 0, form),
+    emits = form.name() == self.out_form.name(),
     source = kept_source,
     launches = kept_launches,
     shape = Shape::Line(self.rows * self.keys * (self.feat / self.vector as usize)),
@@ -185,14 +177,6 @@ pub struct KeptGather {
     pub kept: &'static dyn Layout,
     pub form: &'static dyn Stored,
     pub out_form: &'static dyn Stored,
-}
-
-fn kept_accepts(k: &KeptGather, input: usize, form: &dyn Stored) -> bool {
-    k.form.taken(input, 0, form)
-}
-
-fn kept_emits(k: &KeptGather, form: &dyn Stored) -> bool {
-    form.name() == k.out_form.name()
 }
 
 fn kept_source(k: &KeptGather) -> Source {

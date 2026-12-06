@@ -19,7 +19,7 @@ use tessera_lower::{Draft, Kernel, Launch, Load, Source, Step, T, Term, Tree, si
     // Rows sum alike at any count. Other kernels differ.
     order = Order::PerConfig,
     accepts = add_norm_accepts,
-    emits = add_norm_emits,
+    emits = form.name() == self.out_form.name(),
     emits_at = add_norm_emits_at,
     source = add_norm_source,
     load = add_norm_load,
@@ -104,10 +104,6 @@ fn add_norm_accepts(k: &AddLaneNorm, input: usize, form: &dyn Stored) -> bool {
         _ => return !form.narrow(),
     };
     form.name() == want.name()
-}
-
-fn add_norm_emits(k: &AddLaneNorm, form: &dyn Stored) -> bool {
-    form.name() == k.out_form.name()
 }
 
 fn add_norm_emits_at(k: &AddLaneNorm, output: usize, form: &dyn Stored) -> bool {

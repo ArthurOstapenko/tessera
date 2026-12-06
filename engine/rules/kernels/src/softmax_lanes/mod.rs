@@ -264,7 +264,7 @@ fn softmax_lanes<const WIDE: u32, const AHEAD: u32>(
     needs = softmax_needs(self),
     order = Order::PerConfig,
     accepts = softmax_accepts,
-    emits = softmax_emits,
+    emits = form.name() == self.out_form.name(),
     source = softmax_source,
     load = softmax_load,
     load_key = tessera_lower::load_key((
@@ -313,10 +313,6 @@ fn softmax_accepts(k: &LaneSoftmax, input: usize, form: &dyn Stored) -> bool {
         0 => form.name() == k.x_form.name(),
         _ => !form.narrow(),
     }
-}
-
-fn softmax_emits(k: &LaneSoftmax, form: &dyn Stored) -> bool {
-    form.name() == k.out_form.name()
 }
 
 fn softmax_body(k: &LaneSoftmax) -> tessera_codegen::ir::Body {

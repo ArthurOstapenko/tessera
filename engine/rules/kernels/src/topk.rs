@@ -170,10 +170,6 @@ impl Text {
     }
 }
 
-fn u32_only(_: &Topk, form: &dyn Stored) -> bool {
-    form.name() == "u32"
-}
-
 /// Input 0 is the f32 rows, the scratch is u32.
 fn rows_then_u32(_: &Topk, input: usize, form: &dyn Stored) -> bool {
     if input == 0 {
@@ -189,7 +185,7 @@ fn rows_then_u32(_: &Topk, input: usize, form: &dyn Stored) -> bool {
     name = self.text.port.names[self.stage],
     sizes = self.counts(),
     accepts = rows_then_u32,
-    emits = u32_only,
+    emits = form.name() == "u32",
     work = self.work(),
     needs = self.text.needs(self.stage),
     order = Order::PerConfig,

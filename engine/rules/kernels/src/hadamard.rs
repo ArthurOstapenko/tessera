@@ -142,8 +142,8 @@ fn hadamard_pair(
     hadamard(self.lanes as u32, self.x_form, self.out_form),
     name = "hadamard",
     threads = self.blocks * self.lanes,
-    accepts = hadamard_accepts,
-    emits = hadamard_emits,
+    accepts = form.name() == self.x_form.name(),
+    emits = form.name() == self.out_form.name(),
     source = hadamard_source,
     needs = Needs::lanes(self.lanes),
 )]
@@ -154,14 +154,6 @@ pub struct Hadamard {
     pub per: u32,
     pub x_form: &'static dyn Stored,
     pub out_form: &'static dyn Stored,
-}
-
-fn hadamard_accepts(k: &Hadamard, _: usize, form: &dyn Stored) -> bool {
-    form.name() == k.x_form.name()
-}
-
-fn hadamard_emits(k: &Hadamard, form: &dyn Stored) -> bool {
-    form.name() == k.out_form.name()
 }
 
 fn hadamard_source(k: &Hadamard) -> Source {

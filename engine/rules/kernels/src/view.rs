@@ -112,8 +112,8 @@ fn strided(
 #[launch(
     strided(self.in_form, self.out_form, self.wide, self.tile),
     threads = strided_threads(self),
-    accepts = strided_accepts,
-    emits = strided_emits,
+    accepts = form.name() == self.in_form.name(),
+    emits = form.name() == self.out_form.name(),
     source = strided_source,
 )]
 pub(crate) struct Strided {
@@ -140,14 +140,6 @@ fn strided_threads(k: &Strided) -> usize {
     } else {
         k.len
     }
-}
-
-fn strided_accepts(k: &Strided, _: usize, form: &dyn Stored) -> bool {
-    form.name() == k.in_form.name()
-}
-
-fn strided_emits(k: &Strided, form: &dyn Stored) -> bool {
-    form.name() == k.out_form.name()
 }
 
 fn strided_source(k: &Strided) -> Source {
@@ -402,7 +394,7 @@ fn kept_join(
     sizes = [],
     work = self.rows * (self.left + self.right),
     accepts = kept_join_accepts,
-    emits = kept_join_emits,
+    emits = form.name() == self.out_form.name(),
     source = kept_join_source,
     launches = kept_join_launches,
 )]
@@ -428,10 +420,6 @@ fn kept_join_accepts(k: &KeptJoin, input: usize, form: &dyn Stored) -> bool {
         1 => form.name() == k.b_form.name(),
         _ => !form.narrow(),
     }
-}
-
-fn kept_join_emits(k: &KeptJoin, form: &dyn Stored) -> bool {
-    form.name() == k.out_form.name()
 }
 
 fn kept_join_source(k: &KeptJoin) -> Source {
@@ -485,21 +473,13 @@ fn slice_u32(x: Buf<U32>, mut out: BufMut<U32>, len: u32, start: u32) {
 #[launch(
     slice_u32(),
     threads = self.len,
-    accepts = slice_u32_dtype,
-    emits = slice_u32_emit,
+    accepts = form.dtype() == DType::U32,
+    emits = form.dtype() == DType::U32,
     source = slice_u32_source,
 )]
 pub(crate) struct SliceU32 {
     pub len: usize,
     pub start: usize,
-}
-
-fn slice_u32_dtype(_: &SliceU32, _: usize, form: &dyn Stored) -> bool {
-    form.dtype() == DType::U32
-}
-
-fn slice_u32_emit(_: &SliceU32, form: &dyn Stored) -> bool {
-    form.dtype() == DType::U32
 }
 
 fn slice_u32_source(_: &SliceU32) -> Source {

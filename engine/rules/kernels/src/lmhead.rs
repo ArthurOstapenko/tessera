@@ -123,7 +123,7 @@ fn part_load(k: &LmheadPart, _: usize) -> Option<Load> {
     work = self.rows * self.parts,
     guess = GUESS * 0.1,
     needs = self.port.module.needs(self.group_bytes(), self.threads()),
-    accepts = accepts_fin,
+    accepts = input == 0 && form.name() == "u32",
     emits = u32_out,
     source = self.port.source(self.tune, self.port.entries[FIN]),
     launches = fin_launches,
@@ -149,10 +149,6 @@ impl LmheadFin {
     fn group_bytes(&self) -> usize {
         8 * self.tune.fin_warps()
     }
-}
-
-fn accepts_fin(_: &LmheadFin, input: usize, form: &dyn Stored) -> bool {
-    input == 0 && form.name() == "u32"
 }
 
 fn fin_launches(k: &LmheadFin, s: &Step) -> Vec<Launch> {
