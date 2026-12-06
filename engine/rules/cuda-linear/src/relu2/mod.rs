@@ -60,6 +60,7 @@ tessera_registry::knob_table! {
     skip_zero, knob 0..=1, unset;
     dn_split_half, knob 0..=1, unset;
     prep_min_blocks, knob 1..=8, unset;
+    group_min_blocks, knob 1..=8, unset;
     up8_k2_min_blocks, knob 1..=4, unset;
     up_min_blocks, knob 1..=2, unset;
     dn_min_blocks, knob 1..=2, unset;
@@ -232,10 +233,10 @@ fn est_rows(d: PfDims) -> usize {
 #[launch(
     name = "picked_trellis_r2_pf_group",
     order = Order::PerConfig,
-    source = moe_relu2_group_source_with("r2_pf_group", []),
+    source = moe_relu2_group_source_with("r2_pf_group", self.min_blocks.map(|v| ("R2_PF_GROUP_BLK", v as usize))),
     launches = pf_group_launches,
     load = pf_group_load,
-    load_key = load_key((self.d.rows, self.d.count, self.d.first, self.d.bm)),
+    load_key = load_key((self.d.rows, self.d.count, self.d.first, self.d.bm, self.min_blocks)),
     needs = needs(Backend::Cuda, GROUP_SMEM, THREADS),
     accepts = pf_group_accepts,
     emits = pf_group_emits,
@@ -246,6 +247,7 @@ fn est_rows(d: PfDims) -> usize {
 )]
 struct Relu2PfGroup {
     d: PfDims,
+    min_blocks: Option<u32>,
 }
 
 fn pf_group_load(g: &Relu2PfGroup, _: usize) -> Option<Load> {
@@ -688,7 +690,8 @@ fn whole_experts(tree: &Tree, table: T, count: usize) -> usize {
 }
 
 /// Builds a shared tile-grouping draft for routed ReLU^2 MoE picks.
-pub fn group_draft(rows: usize, count: usize, first: usize, bm: usize, ids: Read) -> Draft {
+pub fn group_draft(dims: [usize; 4], ids: Read, min_blocks: Option<u32>) -> Draft {
+    let [rows, count, first, bm] = dims;
     let d = PfDims {
         rows,
         k: 0,
@@ -698,7 +701,11 @@ pub fn group_draft(rows: usize, count: usize, first: usize, bm: usize, ids: Read
         first,
         bm,
     };
-    Draft::new(Relu2PfGroup { d }, [ids], meta_len(rows, count, bm))
+    Draft::new(
+        Relu2PfGroup { d, min_blocks },
+        [ids],
+        meta_len(rows, count, bm),
+    )
 }
 
 /// Fuses prefill rotated trellis 2-projection ReLU^2 MoE stages.
@@ -809,11 +816,9 @@ fn propose_relu2_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         Read::Node(m.down_reads[3]),
     ];
     let grp = group_draft(
-        m.total_rows,
-        m.down.count,
-        m.down.first,
-        bm,
+        [m.total_rows, m.down.count, m.down.first, bm],
         Read::Node(m.down_reads[2]),
+        opt(tune.group_min_blocks()),
     );
     Some(vec![
         grp,

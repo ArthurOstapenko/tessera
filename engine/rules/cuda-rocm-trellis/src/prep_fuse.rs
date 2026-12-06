@@ -5,6 +5,7 @@ use super::{
     elem, is_k2_form, prefill_defs,
 };
 use crate::f32_only;
+use tessera_device::cuda_prefixed;
 use tessera_device::epilogue::{self, EPI_ROT_OUT, EPI_SILU_MUL, EPI_SLOT_SHIFT};
 use tessera_graph::{Order, Stage};
 use tessera_linear::Dense;
@@ -23,7 +24,11 @@ tessera_device::device_module!(pub(crate) prep_fuse_rocm = Rocm("prep_fuse.kerne
 
 fn prep_fuse_source(p: &TrellisPrepFused) -> Source {
     if p.rocm {
-        return tessera_lower::Source::rocm(prep_fuse_rocm(), "dtr_prep_fused");
+        let defs = p.min_blocks.map(|v| ("DTR_PREP_WAVES", v as usize));
+        return tessera_lower::Source::rocm(
+            cuda_prefixed(prep_fuse_rocm(), defs),
+            "dtr_prep_fused",
+        );
     }
     prep_fuse_source_with(
         if p.mx8 {

@@ -1,10 +1,7 @@
 #include <tessera/1/core>
 #include <tessera/1/trellis>
-
 using namespace tessera;
-
 #if defined(TESSERA_CUDA) || defined(TESSERA_HIP)
-
 #if defined(TESSERA_HIP)
 constexpr u32 DTR_TILE = 512u;
 using pf_x_t = float;
@@ -24,9 +21,14 @@ constexpr u32 DTR_TILE = trellis::MX8_TILE;
 constexpr u32 DTR_TILE = 512u;
 #endif
 #endif
-
+#define DTR_THREADS 256
 #ifndef DTR_PREP_BLK
 #define DTR_PREP_BLK 4
+#endif
+#if defined(TESSERA_HIP) && defined(DTR_PREP_WAVES)
+#define DTR_PREP_BOUNDS __launch_bounds__(DTR_THREADS) __attribute__((amdgpu_waves_per_eu(DTR_PREP_WAVES, 16)))
+#else
+#define DTR_PREP_BOUNDS __launch_bounds__(DTR_THREADS, DTR_PREP_BLK)
 #endif
 
 constexpr u32 DTR_STRIDE = 8u * DTR_TILE;
@@ -87,9 +89,9 @@ static __device__ __forceinline__ float pf_warp_sum(float v) {
 
 // Fused norm and multi-output trellis input rotation per 8-row tile.
 #if !defined(TESSERA_HIP) && defined(DTR_FORCE_FP16)
-extern "C" __global__ __launch_bounds__(256, DTR_PREP_BLK) void dtr_prep_fused_f16(
+extern "C" __global__ DTR_PREP_BOUNDS void dtr_prep_fused_f16(
 #else
-extern "C" __global__ __launch_bounds__(256, DTR_PREP_BLK) void dtr_prep_fused(
+extern "C" __global__ DTR_PREP_BOUNDS void dtr_prep_fused(
 #endif
     const pf_x_t* x, const u8* w_norm, const u8* b_norm, const float* suh0, const float* suh1,
     const float* suh2, float* out, u32 m, u32 k, float eps, u32 count, u32 flags) {

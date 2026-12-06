@@ -33,11 +33,11 @@
 #define GQA_REDUCE_MIN_BLOCKS 4
 #endif
 #ifdef IDX_MIN_BLOCKS
-#define IDX_BOUNDS __launch_bounds__(128, IDX_MIN_BLOCKS)
-#define IDX_D128_BOUNDS __launch_bounds__(128, IDX_MIN_BLOCKS)
+#define IDX_BOUNDS __launch_bounds__(IDX_THREADS, IDX_MIN_BLOCKS)
+#define IDX_D128_BOUNDS __launch_bounds__(IDX_THREADS, IDX_MIN_BLOCKS)
 #else
-#define IDX_BOUNDS __launch_bounds__(128)
-#define IDX_D128_BOUNDS __launch_bounds__(128, 4)
+#define IDX_BOUNDS __launch_bounds__(IDX_THREADS)
+#define IDX_D128_BOUNDS __launch_bounds__(IDX_THREADS, IDX_D128_MIN_BLOCKS)
 #endif
 #ifndef IDX_QT_MIN_BLOCKS
 #define IDX_QT_MIN_BLOCKS 2
@@ -348,11 +348,11 @@ static __device__ __forceinline__ void mla_attend_body(const mla_args& a, mla_sm
 }
 
 #define MLA_DEF(NAME, NAME512, T, FMT) \
-    extern "C" __global__ __launch_bounds__(256, MLA_MIN_BLOCKS) void NAME(const mma::x_t* q, const T* kv, const u32* ids, const u32* slots, const u32* positions, const float* sinks, mma::y_t* part, float scale, u32 rows, u32 keys, u32 context, u32 heads, u32 picks, u32 from_list, u32 before, u32 after, u32 splits, const u32* page_table, u32 page_shift, u32 has_sinks, const T* kv_host, const u32* stage, u32 stage_ids_off, u32 stage_kv_off MLA_EXTRA_PARAMS) { \
+    extern "C" __global__ __launch_bounds__(MLA_THREADS, MLA_MIN_BLOCKS) void NAME(const mma::x_t* q, const T* kv, const u32* ids, const u32* slots, const u32* positions, const float* sinks, mma::y_t* part, float scale, u32 rows, u32 keys, u32 context, u32 heads, u32 picks, u32 from_list, u32 before, u32 after, u32 splits, const u32* page_table, u32 page_shift, u32 has_sinks, const T* kv_host, const u32* stage, u32 stage_ids_off, u32 stage_kv_off MLA_EXTRA_PARAMS) { \
         __shared__ mla_smem sm; \
         mla_attend_body<FMT, 576u>(MLA_PACK_ARGS, sm); \
     } \
-    extern "C" __global__ __launch_bounds__(256, MLA_MIN_BLOCKS) void NAME512(const mma::x_t* q, const T* kv, const u32* ids, const u32* slots, const u32* positions, const float* sinks, mma::y_t* part, float scale, u32 rows, u32 keys, u32 context, u32 heads, u32 picks, u32 from_list, u32 before, u32 after, u32 splits, const u32* page_table, u32 page_shift, u32 has_sinks, const T* kv_host, const u32* stage, u32 stage_ids_off, u32 stage_kv_off MLA_EXTRA_PARAMS) { \
+    extern "C" __global__ __launch_bounds__(MLA_THREADS, MLA_MIN_BLOCKS) void NAME512(const mma::x_t* q, const T* kv, const u32* ids, const u32* slots, const u32* positions, const float* sinks, mma::y_t* part, float scale, u32 rows, u32 keys, u32 context, u32 heads, u32 picks, u32 from_list, u32 before, u32 after, u32 splits, const u32* page_table, u32 page_shift, u32 has_sinks, const T* kv_host, const u32* stage, u32 stage_ids_off, u32 stage_kv_off MLA_EXTRA_PARAMS) { \
         __shared__ mla_smem sm; \
         mla_attend_body<FMT, 512u>(MLA_PACK_ARGS, sm); \
     }
@@ -721,7 +721,7 @@ static __device__ __forceinline__ void mla_mx8_body(const mla_args& a, mla_mx8_s
     u32 page_shift, u32 has_sinks, const u8* kv_host, const u32* stage, u32 stage_ids_off, \
     u32 stage_kv_off MLA_EXTRA_PARAMS
 
-extern "C" __global__ __launch_bounds__(256, MLA_MIN_BLOCKS) void tessera_mla_attend_fp8_v512(MLA_V512_PARAMS) {
+extern "C" __global__ __launch_bounds__(MLA_THREADS, MLA_MIN_BLOCKS) void tessera_mla_attend_fp8_v512(MLA_V512_PARAMS) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     __shared__ mla_mx8_smem<2u, 1u> sm;
     mla_mx8_body<0u, 2u, 1u>(MLA_PACK_ARGS, sm);
@@ -955,7 +955,7 @@ static __device__ __forceinline__ void gqa_attend_body(
 }
 
 #define GQA_DEF(NAME, T, FMT) \
-    extern "C" __global__ __launch_bounds__(128, GQA_MIN_BLOCKS) void NAME(const mma::x_t* q, const T* k, const T* v, const u32* slots, const u32* positions, const float* sinks, mma::y_t* part, float scale, u32 rows, u32 keys, u32 context, u32 heads, u32 kv_heads, u32 before, u32 after, u32 splits, const u32* page_table, u32 page_shift, u32 has_sinks, const T* k_host, const T* v_host) { \
+    extern "C" __global__ __launch_bounds__(GQA_THREADS, GQA_MIN_BLOCKS) void NAME(const mma::x_t* q, const T* k, const T* v, const u32* slots, const u32* positions, const float* sinks, mma::y_t* part, float scale, u32 rows, u32 keys, u32 context, u32 heads, u32 kv_heads, u32 before, u32 after, u32 splits, const u32* page_table, u32 page_shift, u32 has_sinks, const T* k_host, const T* v_host) { \
         __shared__ gqa_smem sm; \
         gqa_attend_body<FMT>(q, k, v, slots, positions, sinks, part, scale, rows, keys, context, heads, kv_heads, before, after, splits, page_table, page_shift, has_sinks, k_host, v_host, sm); \
     }

@@ -53,6 +53,7 @@ tessera_registry::knob_table! {
     k2_min_blocks, knob 1..=4, unset;
     k3_min_blocks, knob 1..=4, unset;
     gen_min_blocks, knob 1..=3, unset;
+    group_min_blocks, knob 1..=8, unset;
 }
 
 fn active_slot_count(tree: &Tree, weight: T, count: usize, max_slots: usize) -> usize {
@@ -658,11 +659,9 @@ fn propose_relu2_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         let mut local = 0usize;
         let ids_read = if grouped {
             let mut g = group_draft(
-                m.total_rows,
-                m.down.count,
-                m.down.first,
-                bm,
+                [m.total_rows, m.down.count, m.down.first, bm],
                 Read::Node(m.down_reads[2]),
+                tune.group_min_blocks().map(|v| v as u32),
             );
             if multi {
                 g = g.choice(way);

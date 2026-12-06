@@ -14,8 +14,11 @@
 
 #if defined(TESSERA_CUDA)
 
+constexpr u32 ST_TC_THREADS = 128u;
+constexpr u32 ST_LANES_THREADS = 256u;
+
 // Tensor-Core BF16 stacked matmul, 16x16 per block.
-extern "C" __global__ __launch_bounds__(128, ST_TC_BLK) void tessera_stacked_lanes_tc(
+extern "C" __global__ __launch_bounds__(ST_TC_THREADS, ST_TC_BLK) void tessera_stacked_lanes_tc(
     const mma::x_t* x, const u16* w, mma::y_t* out, u32 rows, u32 n, u32 k, u32 block,
     u32 first, u32 col_step, u32 x_bs, u32 x_rs, u32 o_bs, u32 o_rs) {
     __shared__ union {
@@ -39,7 +42,7 @@ extern "C" __global__ __launch_bounds__(128, ST_TC_BLK) void tessera_stacked_lan
 }
 
 // Streaming 8-BF16 stacked matmul, up to 8 rows per warp.
-extern "C" __global__ __launch_bounds__(256, ST_LANES_BLK) void tessera_stacked_lanes(
+extern "C" __global__ __launch_bounds__(ST_LANES_THREADS, ST_LANES_BLK) void tessera_stacked_lanes(
     const mma::x_t* x, const u16* w, mma::y_t* out, u32 len, u32 rows, u32 n, u32 k,
     u32 block, u32 first, u32 col_step, u32 x_bs, u32 x_rs, u32 o_bs, u32 o_rs) {
     u32 idx = blockIdx.x * TM_WARPS + (threadIdx.x >> 5);

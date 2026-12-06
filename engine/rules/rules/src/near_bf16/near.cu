@@ -96,6 +96,7 @@ static __device__ __forceinline__ void near_drain(
     }
 }
 
+#define MM_NEAR_THREADS 256
 #ifndef MM_NEAR_BLK
 #define MM_NEAR_BLK 2
 #endif
@@ -103,7 +104,7 @@ static __device__ __forceinline__ void near_drain(
 #define MM_NEAR_SWIZZLE 8u
 #endif
 // 3-stage pipelined BF16 Tensor-Core 3x3 conv, 128x128 per block.
-extern "C" __global__ __launch_bounds__(256, MM_NEAR_BLK) void tessera_mm_bf128x128_near(
+extern "C" __global__ __launch_bounds__(MM_NEAR_THREADS, MM_NEAR_BLK) void tessera_mm_bf128x128_near(
     const u16* x, const u16* w, const u32* ids, const mma::o_t* other, const u8* bias_p,
     mma::y_t* out, u32 m, u32 n, u32 k, u32 pixels, u32 cin, u32 mode) {
     __shared__ near_smem sm;

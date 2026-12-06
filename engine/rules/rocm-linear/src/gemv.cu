@@ -255,8 +255,17 @@ TESSERA_FN void gemv_narrow_run(const float* x, const u8* w, const float* other,
 
 }  // namespace
 
+#define ROCM_G12_ROW_THREADS 64
+#define ROCM_G12_NARROW_THREADS 128
+#ifdef ROCM_G12_WAVES
+#define ROCM_G12_BOUNDS(NT) \
+    __launch_bounds__(NT) __attribute__((amdgpu_waves_per_eu(ROCM_G12_WAVES, 16)))
+#else
+#define ROCM_G12_BOUNDS(NT) __launch_bounds__(NT)
+#endif
+
 #define ROCM_G12_ROW_DEF(NAME, RN, FORM)                                                       \
-    extern "C" __global__ __launch_bounds__(64) void NAME(                                     \
+    extern "C" __global__ ROCM_G12_BOUNDS(ROCM_G12_ROW_THREADS) void NAME(                     \
         const float* x, const u8* w, const float* other, float* y, u32 n, u32 k, u32 mode,     \
         float a, float b) {                                                                    \
         gemv_row_run<RN, FORM>(x, w, other, y, n, k, mode, a, b);                              \
@@ -266,7 +275,7 @@ TESSERA_FN void gemv_narrow_run(const float* x, const u8* w, const float* other,
     ROCM_G12_ROW_DEF(PREFIX, 4u, FORM)                                                         \
     ROCM_G12_ROW_DEF(PREFIX##_r4, 2u, FORM)                                                    \
     ROCM_G12_ROW_DEF(PREFIX##_r2, 1u, FORM)                                                    \
-    extern "C" __global__ __launch_bounds__(128) void PREFIX##_narrow(                         \
+    extern "C" __global__ ROCM_G12_BOUNDS(ROCM_G12_NARROW_THREADS) void PREFIX##_narrow(       \
         const float* x, const u8* w, const float* other, float* y, u32 n, u32 k, u32 mode,     \
         float a, float b) {                                                                    \
         gemv_narrow_run<FORM>(x, w, other, y, n, k, mode, a, b);                               \

@@ -30,6 +30,7 @@ static __device__ __forceinline__ bool gqa_f32_setup(
     return true;
 }
 
+#define GQA256_F32_THREADS 256
 #ifndef GQA256_F32_MIN_BLOCKS
 #define GQA256_F32_MIN_BLOCKS 3
 #endif
@@ -470,7 +471,7 @@ static __device__ __forceinline__ void gqa256_f32_body(
 }
 
 #define GQA_F32_KERNEL(TAG, ELEM, FMT) \
-    extern "C" __global__ __launch_bounds__(256, GQA256_F32_MIN_BLOCKS) void F32_ENTRY(TAG)( \
+    extern "C" __global__ __launch_bounds__(GQA256_F32_THREADS, GQA256_F32_MIN_BLOCKS) void F32_ENTRY(TAG)( \
         const mma::x_t* q_in, const ELEM* k_in, const ELEM* v_in, const u32* pick_ids, \
         const u32* row_slots, const u32* row_pos, const float* sink_buf, mma::y_t* out_buf, \
         float inv_sqrt_d, u32 n_rows, u32 n_queries, u32 n_keys, u32 ctx_stride, u32 n_heads, \

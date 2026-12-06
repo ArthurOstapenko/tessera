@@ -1,5 +1,6 @@
 //! Native ROCm listed GQA and grouped QSA prefill attention rules.
 
+use crate::rocm_source;
 use tessera_cuda_rocm_attention::{
     ROCM_FLASH_CUH, RaggedMeta, decode_target, parse_ragged_with, qsa_dense_ok, qsa_unique_ids,
     sunk_args,
@@ -7,7 +8,7 @@ use tessera_cuda_rocm_attention::{
 use tessera_device::{ROCM_LACKS, rocm_rule};
 use tessera_graph::Order;
 use tessera_lower::{
-    Arg, Draft, GUESS, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Tree, load_key,
+    Arg, Draft, GUESS, Kernel, Launch, Load, Needs, Shape, Step, T, Tree, load_key,
 };
 
 const KERNEL: &str = include_str!("listed.cu");
@@ -22,6 +23,7 @@ tessera_registry::knob_table! {
     kernel "listed_gqa_rocm" as ListedTune;
     min_rows = 16, knob 1..=65;
     grp_max_ratio = 8, knob 0..=64;
+    waves_per_eu, knob 1..=16, unset;
 }
 
 tessera_device::device_module!(rocm_listed_source = Rocm("listed_rocm.kernel", KERNEL, LOCAL));
@@ -69,7 +71,7 @@ fn listed_smem(width: usize, grouped: bool) -> usize {
     emits = form.name() == "f32",
     needs = listed_needs(self.m.width, self.grouped),
     order = Order::PerConfig,
-    source = Source::rocm(rocm_listed_source(), self.entry),
+    source = rocm_source(rocm_listed_source(), "ROCM_LISTED_WAVES", self.waves, self.entry),
     launches = listed_launches,
     load = listed_load,
     load_key = load_key((
@@ -82,12 +84,14 @@ fn listed_smem(width: usize, grouped: bool) -> usize {
         self.m.picks,
         self.m.kv_form.name(),
         self.grouped,
+        self.waves,
     )),
 )]
 struct ListedRocm {
     m: RaggedMeta,
     entry: &'static str,
     grouped: bool,
+    waves: Option<usize>,
 }
 
 fn listed_needs(width: usize, grouped: bool) -> Needs {
@@ -176,8 +180,14 @@ fn check_listed_rocm(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
             m.kv_form.name()
         )));
     };
+    let waves = tune.waves_per_eu();
     Some(Ok(vec![Draft::new(
-        ListedRocm { m, entry, grouped },
+        ListedRocm {
+            m,
+            entry,
+            grouped,
+            waves,
+        },
         reads,
         rows_n * m.heads * m.width,
     )]))

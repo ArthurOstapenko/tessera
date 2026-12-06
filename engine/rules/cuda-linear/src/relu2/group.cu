@@ -1,10 +1,7 @@
 #include <tessera/1/core>
 #if defined(TESSERA_CUDA)
-
 using namespace tessera;
-
 namespace {
-
 static __device__ __forceinline__ u32 r2_bucket_of(u32 raw, u32 first, u32 count) {
     return (raw >= first && raw - first < count) ? (raw - first) : count;
 }
@@ -71,7 +68,13 @@ static __device__ __forceinline__ void r2_pf_group_run(
     for (u32 r = tid; r < rows; r += 256u) order[atomicAdd(write_pos + r2_bucket_of(ids[r], first, count), 1u)] = r;
 }
 
-extern "C" __global__ __launch_bounds__(256) void r2_pf_group(
+#define R2_GROUP_THREADS 256
+#ifdef R2_PF_GROUP_BLK
+#define R2_PF_GROUP_BOUNDS __launch_bounds__(R2_GROUP_THREADS, R2_PF_GROUP_BLK)
+#else
+#define R2_PF_GROUP_BOUNDS __launch_bounds__(R2_GROUP_THREADS)
+#endif
+extern "C" __global__ R2_PF_GROUP_BOUNDS void r2_pf_group(
     const u32* ids, u32* meta, u32 rows, u32 count, u32 first, u32 bm) {
     __shared__ u32 smem_buf[2048], warp_c[8], warp_t[8];
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u, buckets = count + 1u;

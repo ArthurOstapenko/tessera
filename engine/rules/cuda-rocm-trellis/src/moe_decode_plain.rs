@@ -1,6 +1,6 @@
 //! Fused CUDA decode rotated trellis MoE for non-gated ReLU^2 blocks.
 
-use super::PtrCastBf16;
+use super::cast_kernel;
 use super::moe::{BLOCK, coded_compute, group_draft, parse_trellis, prefill_min_rows};
 use super::moe_decode::{
     DEC_BM, DEC_COMPACT_ONE, DEC_DOWN_COMPACT_ONE, DEC_DOWN_Y_BF16, DEC_GATE_CLAMP,
@@ -23,7 +23,7 @@ pub(crate) struct DecodeChain {
     pub(crate) sk_ways: Vec<usize>,
 }
 
-pub(crate) fn emit_decode_drafts(dc: DecodeChain, tune: &DecodeMoeTune<'_>) -> Vec<Draft> {
+pub(crate) fn emit_decode_drafts(tree: &Tree, dc: DecodeChain, tune: &DecodeMoeTune) -> Vec<Draft> {
     let c = &dc.chain;
     let plain = dc.mix.is_none();
     let mut fc1_flags = if plain { DEC_PLAIN_RELU2 } else { 0 };
@@ -134,7 +134,7 @@ pub(crate) fn emit_decode_drafts(dc: DecodeChain, tune: &DecodeMoeTune<'_>) -> V
     for (way, &sk) in dc.sk_ways.iter().enumerate() {
         let mut local = 0usize;
         let ids_read = if dc.grouped {
-            drafts.push(group_draft(&c.down, c.down_reads[2], DEC_BM).choice(way));
+            drafts.push(group_draft(tree, &c.down, c.down_reads[2], DEC_BM).choice(way));
             local += 1;
             Read::Draft(0)
         } else {
@@ -188,7 +188,7 @@ pub(crate) fn emit_decode_drafts(dc: DecodeChain, tune: &DecodeMoeTune<'_>) -> V
             drafts.push(mixed.choice(way));
         }
         if cast_bf16 {
-            let cast = PtrCastBf16 { len: out_len };
+            let cast = cast_kernel(tree, out_len, c.rows);
             let draft = Draft::new(cast, [Read::Draft(down_idx)], out_len);
             drafts.push(draft.choice(way));
         }
@@ -294,5 +294,5 @@ pub(crate) fn propose_plain_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         max_slots,
         sk_ways: vec![split_k],
     };
-    Some(emit_decode_drafts(chain, &tune))
+    Some(emit_decode_drafts(tree, chain, &tune))
 }

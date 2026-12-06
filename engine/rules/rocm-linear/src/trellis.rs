@@ -78,7 +78,7 @@ fn eval_rocm_trellis(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         let cfg = PrepCfg {
             mx8: false,
             rocm,
-            prep_blk: None,
+            prep_blk: tune.prep_waves_per_eu().map(|v| v as u32),
             red_blk: None,
         };
         return Some(plan_trellis_pre(tree, at, &d, epi, cfg));

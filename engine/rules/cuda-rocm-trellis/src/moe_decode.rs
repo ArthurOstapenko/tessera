@@ -904,7 +904,7 @@ fn propose_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         max_slots,
         sk_ways,
     };
-    Some(emit_decode_drafts(chain, &tune))
+    Some(emit_decode_drafts(tree, chain, &tune))
 }
 
 cuda_rule!("picked_trellis_decode", propose_decode);

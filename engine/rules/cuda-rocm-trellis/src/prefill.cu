@@ -1,11 +1,9 @@
 #include <tessera/1/core>
 #include <tessera/1/trellis>
 #include <tessera/1/matmul>
-
 using namespace tessera;
-
 #if defined(TESSERA_CUDA)
-
+#define DTR_THREADS 256
 #if !defined(DTR_FORCE_FP16) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 #define DTR_MX8 1
 constexpr u32 DTR_TILE = trellis::MX8_TILE;
@@ -107,9 +105,9 @@ static __device__ __forceinline__ void dtr_run_mma(const u32* wtiles, const u32*
 #if !defined(PTR_PREFILL)
 // Rotates and quantizes dense inputs once per 64x128 block.
 #if defined(DTR_FORCE_FP16)
-extern "C" __global__ __launch_bounds__(256, DTR_PREP_BLK) void dtr_prep_f16(
+extern "C" __global__ __launch_bounds__(DTR_THREADS, DTR_PREP_BLK) void dtr_prep_f16(
 #else
-extern "C" __global__ __launch_bounds__(256, DTR_PREP_BLK) void dtr_prep(
+extern "C" __global__ __launch_bounds__(DTR_THREADS, DTR_PREP_BLK) void dtr_prep(
 #endif
     const trellis::x_t* x, const float* suh, float* out, u32 m, u32 k, u32 turned) {
     u32 c0 = blockIdx.x, rt = blockIdx.y, r0 = rt << 6u;
@@ -385,7 +383,7 @@ static __device__ __noinline__ void dtr_pre_k(
 
 #if !defined(PRE_ONLY_DTR_GEN)
 #define DTR_PRE_DEF(NAME, NT, SPLIT, ROT, MIN_BLK)                                              \
-    extern "C" __global__ __launch_bounds__(256, MIN_BLK) void NAME(                            \
+    extern "C" __global__ __launch_bounds__(DTR_THREADS, MIN_BLK) void NAME(                    \
         const float* xpre, const u8* w, const float* svh, const trellis::o_t* other,            \
         const u8* bias_p, trellis::y_t* out, u32 m, u32 n, u32 k, u32 bits, u32 book,           \
         u32 turned, u32 mode, u32 ks) {                                                         \
@@ -413,7 +411,7 @@ DTR_PRE_DEF(dtr_pre_k4_t16r, 16u, false, true, DTR_T16_BLK)
 #define DTR_PK2_W 2048u
 #endif
 #define DTR_PK2_DEF(NAME, K2, BOOK, NT, BLK)                                                    \
-    extern "C" __global__ __launch_bounds__(256, BLK) void NAME(                                \
+    extern "C" __global__ __launch_bounds__(DTR_THREADS, BLK) void NAME(                        \
         DTR_PRE_P, u32 bits, u32 book, u32 turned, u32 mode, u32 ks) {                          \
         (void)bits; (void)book; __shared__ dtr_pre_smem<NT, DTR_PK2_W> sm;                      \
         dtr_pre_k<K2, BOOK, NT, false>(DTR_PRE_A, turned, mode, ks, sm);                        \
@@ -465,7 +463,7 @@ DTR_PK2_T(dtr_pre_pmcgx_k5, 5u, trellis::BOOK_PMCGX)
 #endif
 
 // Sums split-K partials with output rotation and fused epilogue.
-extern "C" __global__ __launch_bounds__(256, DTR_RED_BLK) void dtr_reduce_epi(
+extern "C" __global__ __launch_bounds__(DTR_THREADS, DTR_RED_BLK) void dtr_reduce_epi(
     const float* part, const float* svh, const trellis::o_t* other, const u8* bias_p,
     trellis::y_t* out, u32 m, u32 n, u32 ks, u32 turned, u32 mode) {
     u32 ob = blockIdx.x, nblk = n >> 7u;
@@ -513,7 +511,12 @@ extern "C" __global__ __launch_bounds__(256, DTR_RED_BLK) void dtr_reduce_epi(
 }
 #elif defined(PTR_CAST_ONLY)
 // Vectorized F32-to-BF16 cast after F32-accumulated MoE Mix.
-extern "C" __global__ __launch_bounds__(256) void ptr_cast_bf16(const float* __restrict__ src, u16* __restrict__ dst, u32 n_v4) {
+#ifdef PTR_CAST_BLK
+#define PTR_CAST_BOUNDS __launch_bounds__(DTR_THREADS, PTR_CAST_BLK)
+#else
+#define PTR_CAST_BOUNDS __launch_bounds__(DTR_THREADS)
+#endif
+extern "C" __global__ PTR_CAST_BOUNDS void ptr_cast_bf16(const float* __restrict__ src, u16* __restrict__ dst, u32 n_v4) {
     u32 i = blockIdx.x * 256u + threadIdx.x;
     if (i < n_v4) { float4 v = reinterpret_cast<const float4*>(src)[i]; reinterpret_cast<uint2*>(dst)[i] = make_uint2(prim::to_bf16x2(v.x, v.y), prim::to_bf16x2(v.z, v.w)); }
 }
@@ -641,12 +644,12 @@ static __device__ __forceinline__ void ptr_prep_body(
 #endif
 }
 // Rotates and quantizes routed inputs once per tile block.
-extern "C" __global__ __launch_bounds__(256, DTR_PREP_BLK) void PTR_PREP_FN(
+extern "C" __global__ __launch_bounds__(DTR_THREADS, DTR_PREP_BLK) void PTR_PREP_FN(
     const trellis::x_t* x, const u32* meta, const float* su, float* out, u32 rows, u32 k, u32 count, u32 repeat, u32 first, u32 bm, u32 turned) {
     ptr_prep_body<false>(x, meta, su, su, out, rows, k, count, repeat, first, bm, turned);
 }
 // Rotates and quantizes routed inputs once into two sign slots.
-extern "C" __global__ __launch_bounds__(256, DTR_PREP_BLK) void PTR_PREP2_FN(
+extern "C" __global__ __launch_bounds__(DTR_THREADS, DTR_PREP_BLK) void PTR_PREP2_FN(
     const trellis::x_t* x, const u32* meta, const float* su0, const float* su1, float* out, u32 rows, u32 k, u32 count, u32 repeat, u32 first, u32 bm) {
     ptr_prep_body<true>(x, meta, su0, su1, out, rows, k, count, repeat, first, bm, 1u);
 }
@@ -853,13 +856,13 @@ static __device__ void ptr_pre_pmcgx_go(PTR_PRE_P, u32 post, float cap, const pt
 #define PTR_SYM(n) n
 #endif
 #define PTR_PRE_ARGS const float* xpre, const u8* w, const u32* meta, const float* sv, const trellis::o_t* extra, const float* aux, trellis::y_t* out, u32 rows, u32 n, u32 k, u32 count, u32 first, u32 bits, u32 book, u32 turned, u32 post, float cap, const float* su_in, const float* su_div
-#define PTR_PRE_FAST(NAME, K, BOOK, NT, BLK) extern "C" __global__ __launch_bounds__(256, BLK) void PTR_SYM(NAME)(PTR_PRE_ARGS) { \
+#define PTR_PRE_FAST(NAME, K, BOOK, NT, BLK) extern "C" __global__ __launch_bounds__(DTR_THREADS, BLK) void PTR_SYM(NAME)(PTR_PRE_ARGS) { \
     (void)bits; (void)book; (void)turned; if (ptr_maybe_zero(out, rows, n, post)) return; \
     constexpr bool L2 = DTR_MX8 && (K) == 4u && (BOOK) == trellis::BOOK_MUL1 && ((NT) == 8u ? (BLK) < 4 : (BLK) < 3); \
     __shared__ ptr_pre_smem<NT, L2> sm; ptr_tile pt; \
     if (!ptr_pre_start<NT>(w, meta, out, rows, n, k, count, first, K, post, sm.e.rids, pt, su_in, su_div)) return; \
     ptr_pre_body<K, BOOK, NT, true, L2>(PTR_PRE_A, post, cap, pt, sm); }
-#define PTR_PRE_PMCGX(NAME, NT, BLK) extern "C" __global__ __launch_bounds__(256, BLK) void PTR_SYM(NAME)(PTR_PRE_ARGS) { \
+#define PTR_PRE_PMCGX(NAME, NT, BLK) extern "C" __global__ __launch_bounds__(DTR_THREADS, BLK) void PTR_SYM(NAME)(PTR_PRE_ARGS) { \
     (void)book; (void)turned; if (ptr_maybe_zero(out, rows, n, post)) return; \
     __shared__ ptr_pre_smem<NT> sm; ptr_tile pt; \
     if (!ptr_pre_start<NT>(w, meta, out, rows, n, k, count, first, 2u * bits, post, sm.e.rids, pt, su_in, su_div)) return; \
@@ -930,7 +933,7 @@ static __device__ void ptr_pre_gen_dispatch(PTR_PRE_P, u32 book, u32 turned, u32
     else if (book == trellis::BOOK_MUL1) ptr_pre_book<trellis::BOOK_MUL1, NT>(PTR_PRE_A, turned, post, cap, pt, sm);
     else if (book == trellis::BOOK_MCG) ptr_pre_book<trellis::BOOK_MCG, NT>(PTR_PRE_A, turned, post, cap, pt, sm);
 }
-#define PTR_PRE_GEN(NAME, FN, BARG, NT, BLK) extern "C" __global__ __launch_bounds__(256, BLK) void PTR_SYM(NAME)(PTR_PRE_ARGS) { \
+#define PTR_PRE_GEN(NAME, FN, BARG, NT, BLK) extern "C" __global__ __launch_bounds__(DTR_THREADS, BLK) void PTR_SYM(NAME)(PTR_PRE_ARGS) { \
     if (ptr_maybe_zero(out, rows, n, post)) return; __shared__ ptr_pre_smem<NT> sm; ptr_tile pt; \
     if (!ptr_pre_start<NT>(w, meta, out, rows, n, k, count, first, BARG, post, sm.e.rids, pt, su_in, su_div)) return; \
     FN(PTR_PRE_A, book, turned, post, cap, pt, sm); }

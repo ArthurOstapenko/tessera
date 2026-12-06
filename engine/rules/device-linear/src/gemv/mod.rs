@@ -51,6 +51,11 @@ tessera_registry::knob_table! {
     waves_per_eu, knob 1..=16, unset;
 }
 
+tessera_lower::knob_table! {
+    kernel "rocm_gemv" as RocmGemvTune;
+    waves_per_eu, knob 1..=16, unset;
+}
+
 const GEMV: &str = include_str!("gemv.cu");
 const ROCM_GEMV: &str = include_str!("rocm.cu");
 
@@ -599,7 +604,7 @@ fn check_gemv(
         let waves = if bf16 {
             u(RocmBf16Tune::at(&tree.knobs, target).waves_per_eu())
         } else {
-            None
+            u(RocmGemvTune::at(&tree.knobs, target).waves_per_eu())
         };
         (threads / 32, false, waves)
     } else if kind == GemvKind::Mxfp8 {

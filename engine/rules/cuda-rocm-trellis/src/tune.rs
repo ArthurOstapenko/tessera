@@ -103,6 +103,8 @@ tessera_registry::knob_table! {
     reduce_min_blocks, knob 1..=16, unset;
     pf_min_blocks, knob 1..=4, unset;
     one_slot = 0, knob 0..=1;
+    group_min_blocks, knob 1..=8, unset;
+    cast_min_blocks, knob 1..=8, unset;
 }
 
 impl<'a> DtrTune<'a> {

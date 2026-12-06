@@ -580,7 +580,7 @@ static __device__ __forceinline__ void idx_fp8_d128_body(
         __shared__ idx_smem sm; \
         idx_body<FMT>(q, k, weights, slots, positions, out, rows, out_keys, live_keys, context, heads, dim, masked, tile_keys, page_table, page_shift, sm); \
     } \
-    extern "C" __global__ __launch_bounds__(256, IDX_QT_MIN_BLOCKS) void QT_NAME(const mma::x_t* q, const void* k, const mma::o_t* weights, const u32* slots, const u32* positions, mma::y_t* out, u32 rows, u32 out_keys, u32 live_keys, u32 context, u32 heads, u32 dim, u32 masked, u32 tile_keys, const u32* page_table, u32 page_shift) { \
+    extern "C" __global__ __launch_bounds__(IDX_QT_THREADS, IDX_QT_MIN_BLOCKS) void QT_NAME(const mma::x_t* q, const void* k, const mma::o_t* weights, const u32* slots, const u32* positions, mma::y_t* out, u32 rows, u32 out_keys, u32 live_keys, u32 context, u32 heads, u32 dim, u32 masked, u32 tile_keys, const u32* page_table, u32 page_shift) { \
         (void)heads; (void)dim; __shared__ idx_qt_smem sm; \
         idx_qtile_body<FMT>(q, k, weights, slots, positions, out, rows, out_keys, live_keys, context, masked, tile_keys, page_table, page_shift, sm); \
     }
@@ -592,7 +592,7 @@ extern "C" __global__ IDX_D128_BOUNDS void tessera_indexer_mx8(const mma::x_t* q
     __shared__ idx_fp8_smem sm;
     idx_fp8_d128_body(q, k, weights, slots, positions, out, rows, out_keys, live_keys, context, heads, masked, tile_keys, page_table, page_shift, sm);
 }
-extern "C" __global__ __launch_bounds__(256, IDX_QT_MIN_BLOCKS) void tessera_indexer_qt_mx8(const mma::x_t* q, const void* k, const mma::o_t* weights, const u32* slots, const u32* positions, mma::y_t* out, u32 rows, u32 out_keys, u32 live_keys, u32 context, u32 heads, u32 dim, u32 masked, u32 tile_keys, const u32* page_table, u32 page_shift) {
+extern "C" __global__ __launch_bounds__(IDX_QT_THREADS, IDX_QT_MIN_BLOCKS) void tessera_indexer_qt_mx8(const mma::x_t* q, const void* k, const mma::o_t* weights, const u32* slots, const u32* positions, mma::y_t* out, u32 rows, u32 out_keys, u32 live_keys, u32 context, u32 heads, u32 dim, u32 masked, u32 tile_keys, const u32* page_table, u32 page_shift) {
     (void)heads; (void)dim;
     __shared__ idx_qt_fp8_smem sm;
     idx_qtile_fp8_body(q, k, weights, slots, positions, out, rows, out_keys, live_keys, context, masked, tile_keys, page_table, page_shift, sm);
@@ -602,7 +602,7 @@ extern "C" __global__ IDX_D128_BOUNDS void tessera_indexer_mx8(const mma::x_t* q
     __shared__ idx_smem sm;
     idx_body<0u>(q, k, weights, slots, positions, out, rows, out_keys, live_keys, context, heads, dim, masked, tile_keys, page_table, page_shift, sm);
 }
-extern "C" __global__ __launch_bounds__(256, IDX_QT_MIN_BLOCKS) void tessera_indexer_qt_mx8(const mma::x_t* q, const void* k, const mma::o_t* weights, const u32* slots, const u32* positions, mma::y_t* out, u32 rows, u32 out_keys, u32 live_keys, u32 context, u32 heads, u32 dim, u32 masked, u32 tile_keys, const u32* page_table, u32 page_shift) {
+extern "C" __global__ __launch_bounds__(IDX_QT_THREADS, IDX_QT_MIN_BLOCKS) void tessera_indexer_qt_mx8(const mma::x_t* q, const void* k, const mma::o_t* weights, const u32* slots, const u32* positions, mma::y_t* out, u32 rows, u32 out_keys, u32 live_keys, u32 context, u32 heads, u32 dim, u32 masked, u32 tile_keys, const u32* page_table, u32 page_shift) {
     (void)heads; (void)dim;
     __shared__ idx_qt_smem sm;
     idx_qtile_body<0u>(q, k, weights, slots, positions, out, rows, out_keys, live_keys, context, masked, tile_keys, page_table, page_shift, sm);

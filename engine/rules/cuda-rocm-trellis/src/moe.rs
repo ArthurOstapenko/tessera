@@ -3,7 +3,7 @@
 use super::moe_decode::{CodedChain, MixSite, match_mix, walk_chain};
 use super::moe_split::{DecodeKnobs, apply_decode_trip, propose_split};
 use super::{
-    PtrCastBf16, arg_bits, elem, find_matmul, is_k2_form, k2_l2_ok, max_tiles, meta_len, mx8_codes,
+    arg_bits, cast_kernel, elem, find_matmul, is_k2_form, k2_l2_ok, max_tiles, meta_len, mx8_codes,
     pre_len, pre_name, pre_needs, pre_smem, prefill_defs, prefill_source_with, prep_entry,
     trellis_source_with,
 };
@@ -246,10 +246,10 @@ fn u32_in(g: &PickGroup, _: usize, form: &dyn Stored) -> bool {
     emits = u32_form,
     needs = needs(Backend::Cuda, GROUP_SMEM, THREADS),
     order = Order::PerConfig,
-    source = trellis_source_with("ptr_group", [("MMA_ONLY_KIND", 4)]),
+    source = trellis_source_with("ptr_group", std::iter::once(("MMA_ONLY_KIND", 4)).chain(self.min_blocks.map(|v| ("PTR_GROUP_BLK", v)))),
     launches = group_launches,
     load = group_load,
-    load_key = tessera_lower::load_key((self.rows, self.count, self.first, self.bm)),
+    load_key = tessera_lower::load_key((self.rows, self.count, self.first, self.bm, self.min_blocks)),
     shared,
     unproven,
 )]
@@ -258,15 +258,19 @@ struct PickGroup {
     count: usize,
     first: usize,
     bm: usize,
+    min_blocks: Option<usize>,
 }
 
 /// Sorts `site`'s picks at `ids` into `bm`-row tiles.
-pub(crate) fn group_draft(site: &Coded, ids: T, bm: usize) -> Draft {
+pub(crate) fn group_draft(tree: &Tree, site: &Coded, ids: T, bm: usize) -> Draft {
+    let min_blocks =
+        PickedTune::at(&tree.knobs, crate::plan_target(tree, site.rows)).group_min_blocks();
     let group = PickGroup {
         rows: site.rows,
         count: site.count,
         first: site.first,
         bm,
+        min_blocks,
     };
     let len = meta_len(site.rows, site.count, bm);
     Draft::new(group, [Read::Node(ids)], len)
@@ -837,7 +841,7 @@ fn try_fuse_moe_prefill(tree: &Tree, down_at: T, mix: Option<&MixSite>) -> Optio
     ];
     let down_len = pre_len(down.rows, down.count, down.k, bm);
     let mut drafts = vec![
-        group_draft(&down, down_reads[2], bm),
+        group_draft(tree, &down, down_reads[2], bm),
         prep_draft(prep2, gate_reads[0], [up_reads[3], gate_reads[3]], bm),
         Draft::new(up_k, up_pre_reads, up.rows * up.n),
         Draft::new(gate_k, gate_pre_reads, down_len),
@@ -845,7 +849,7 @@ fn try_fuse_moe_prefill(tree: &Tree, down_at: T, mix: Option<&MixSite>) -> Optio
     ];
     if cast_bf16 {
         drafts.push(Draft::new(
-            PtrCastBf16 { len: out_len },
+            cast_kernel(tree, out_len, down.rows),
             [Read::Draft(4)],
             out_len,
         ));
@@ -904,7 +908,7 @@ fn propose_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     };
     let [prep_reads, pre_reads] = site.prep_pf_reads(&reads);
     Some(vec![
-        group_draft(&site, reads[2], bm),
+        group_draft(tree, &site, reads[2], bm),
         Draft::new(prep, prep_reads, pre_len(site.rows, site.count, site.k, bm)),
         Draft::new(pre, pre_reads, site.rows * site.n),
     ])
@@ -936,7 +940,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         let mut pf_reads: Vec<Read> = reads.iter().copied().map(Read::Node).collect();
         pf_reads[2] = Read::Draft(0);
         return Some(vec![
-            group_draft(&site, reads[2], bm),
+            group_draft(tree, &site, reads[2], bm),
             Draft::new(kernel, pf_reads, site.rows * site.n),
         ]);
     }

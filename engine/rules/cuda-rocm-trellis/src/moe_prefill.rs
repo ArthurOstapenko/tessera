@@ -1,7 +1,7 @@
 //! Fused CUDA prefill rotated trellis MoE.
 
 use super::moe::{BLOCK, THREADS, group_draft};
-use super::{PtrCastBf16, dtr_needs, elem, max_tiles, meta_len, mx8_codes, pre_len, pre_needs};
+use super::{cast_kernel, dtr_needs, elem, max_tiles, meta_len, mx8_codes, pre_len, pre_needs};
 use crate::{cuda_rule, f32_only};
 use tessera_graph::Order;
 use tessera_linear::io::x_accepts;
@@ -731,7 +731,7 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let out_len = m.rows * m.out_dim;
     let out_bf16 = tree.node(at).form.name() == "bf16";
     let mut drafts = vec![
-        group_draft(&m.down, m.down_reads[2], bm),
+        group_draft(tree, &m.down, m.down_reads[2], bm),
         Draft::new(
             PfPrep2 {
                 rows: m.total_rows,
@@ -808,7 +808,7 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
     if out_bf16 {
         drafts.push(Draft::new(
-            PtrCastBf16 { len: out_len },
+            cast_kernel(tree, out_len, m.rows),
             [Read::Draft(3)],
             out_len,
         ));

@@ -580,14 +580,14 @@ extern "C" __global__ __launch_bounds__(CC_THREADS, CC_SPAN_BLK) void CC_SPAN_NA
     cc_span_body<W_BF16, DYNAMIC>(x, w, slots, positions, res, state, out, keep, scale, rows, seqs, width, taps, dilation, post, phase); \
 }
 #define CUDA_CONV_ROWS_ENTRY(NAME, W_BF16, DYNAMIC) \
-extern "C" __global__ __launch_bounds__(32, CC_ROWS_BLK) void CC_IO_NAME(NAME)( \
+extern "C" __global__ __launch_bounds__(CC_ROWS_THREADS, CC_ROWS_BLK) void CC_IO_NAME(NAME)( \
     const float* __restrict__ x, const u8* __restrict__ w, const u32* __restrict__ slots, \
     const u32* __restrict__ positions, const float* __restrict__ res, const float* state, \
     float* __restrict__ out, float* keep, float scale, u32 rows, u32 seqs, u32 width, u32 taps, \
     u32 dilation, u32 post, u32 mode) { \
     cc_rows_body<W_BF16, DYNAMIC>(x, w, slots, positions, res, state, out, keep, scale, rows, seqs, width, taps, dilation, post, mode); \
 }
-extern "C" __global__ __launch_bounds__(32, CC_ROWS_BLK) void CC_IO_NAME(cc_commit32)(
+extern "C" __global__ __launch_bounds__(CC_ROWS_THREADS, CC_ROWS_BLK) void CC_IO_NAME(cc_commit32)(
     const float* __restrict__ x, const u32* __restrict__ slots, const u32* __restrict__ positions,
     const float* state, float* keep, u32 rows, u32 seqs, u32 width, u32 hist_len) {
     cc_commit_body(x, slots, positions, state, keep, rows, seqs, width, hist_len);

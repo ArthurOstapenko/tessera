@@ -1,13 +1,12 @@
 #include <tessera/1/core>
 #include <tessera/1/epilogue>
 #include <tessera/1/trellis>
-
 using namespace tessera;
-
+constexpr u32 DTR_THREADS = 256u;
+constexpr u32 PTR_RED_THREADS = 32u;
 #ifndef DTR_EPI
 #define DTR_EPI 0u
 #endif
-
 #ifndef DTR_T1_BLK
 #define DTR_T1_BLK 4
 #endif
@@ -41,13 +40,10 @@ using namespace tessera;
 #ifndef PTR_RED_MIN_BLOCKS
 #define PTR_RED_MIN_BLOCKS 8
 #endif
-
 #if defined(TESSERA_CUDA)
-
 #if defined(PTR_ONLY_REDUCE)
-
 // Sums picked split-K partials in order and applies picked epilogue.
-extern "C" __global__ __launch_bounds__(32, PTR_RED_MIN_BLOCKS) void ptr_split_reduce(
+extern "C" __global__ __launch_bounds__(PTR_RED_THREADS, PTR_RED_MIN_BLOCKS) void ptr_split_reduce(
     const float* part, const u32* ids, const float* sv, const trellis::o_t* extra,
     trellis::y_t* out, u32 rows, u32 n, u32 count, u32 first, u32 ks, u32 turned, u32 post,
     float cap) {
@@ -74,7 +70,6 @@ extern "C" __global__ __launch_bounds__(32, PTR_RED_MIN_BLOCKS) void ptr_split_r
     }
     trellis::store_y4(out + u64(r) * n + base, make_float4(v[0], v[1], v[2], v[3]));
 }
-
 #else
 
 // Rotates one 128-vector and stores a B fragment.
@@ -300,7 +295,7 @@ struct dtr_run {
 };
 
 #define DTR_DEF(NAME, K, BOOK, NT, TURNED, SPLIT, MIN_BLK)                                    \
-    extern "C" __global__ __launch_bounds__(256, MIN_BLK) void NAME(                          \
+    extern "C" __global__ __launch_bounds__(DTR_THREADS, MIN_BLK) void NAME(                          \
         const trellis::x_t* x, const u8* w, const float* suh, const float* svh,               \
         trellis::y_t* out, u32 m, u32 n, u32 k, u32 ks, u32 bits, u32 book, u32 turned,       \
         float* part, u32* cnt) {                                                              \
@@ -316,7 +311,7 @@ struct dtr_run {
 #if !defined(MMA_ONLY_KIND) || MMA_ONLY_KIND == 1
 #if defined(MMA_ONLY_M1F)
 #define DTR_M1F_DEF(NAME, NT, MIN_BLK)                                                        \
-    extern "C" __global__ __launch_bounds__(256, MIN_BLK) void NAME(                          \
+    extern "C" __global__ __launch_bounds__(DTR_THREADS, MIN_BLK) void NAME(                          \
         const trellis::x_t* x, const u8* w, const float* suh, const float* svh,               \
         trellis::y_t* out, u32 m, u32 n, u32 k, u32 ks, u32 k2, u32 book, u32 turned,         \
         float* part, u32* cnt) {                                                              \
@@ -347,7 +342,7 @@ DTR_DEF(dtr_k4_mul1_t4s, 8u, trellis::BOOK_MUL1, 4u, true, true, DTR_T4_BLK)
 DTR_DEF(dtr_k4_mul1_t4, 8u, trellis::BOOK_MUL1, 4u, true, false, DTR_T4_BLK)
 
 #define DTR_GEN_DEF(NAME, NT)                                                                 \
-    extern "C" __global__ __launch_bounds__(256, DTR_GEN_BLK) void NAME(                      \
+    extern "C" __global__ __launch_bounds__(DTR_THREADS, DTR_GEN_BLK) void NAME(                      \
         const trellis::x_t* x, const u8* w, const float* suh, const float* svh,               \
         trellis::y_t* out, u32 m, u32 n, u32 k, u32 ks, u32 bits, u32 book, u32 turned,       \
         float* part, u32* cnt) {                                                              \
@@ -363,7 +358,7 @@ DTR_GEN_DEF(dtr_gen2, 2u)
 DTR_GEN_DEF(dtr_gen4, 4u)
 #else
 #define DTR_K2_DEF(NAME, NT)                                                                  \
-    extern "C" __global__ __launch_bounds__(256, DTR_GEN_BLK) void NAME(                      \
+    extern "C" __global__ __launch_bounds__(DTR_THREADS, DTR_GEN_BLK) void NAME(                      \
         const trellis::x_t* x, const u8* w, const float* suh, const float* svh,               \
         trellis::y_t* out, u32 m, u32 n, u32 k, u32 ks, u32 k2, u32 book, u32 turned,         \
         float* part, u32* cnt) {                                                              \
@@ -533,7 +528,7 @@ static __device__ __noinline__ void ptr_pmcgx_split_call(
 #endif
 
 #define PTR_BOOK_SK_DEF(NAME, K2, BOOK)                                                           \
-    extern "C" __global__ __launch_bounds__(256, PTR_SK_K3_BLK) void NAME(                        \
+    extern "C" __global__ __launch_bounds__(DTR_THREADS, PTR_SK_K3_BLK) void NAME(                        \
         const trellis::x_t* x, const u8* w, const u32* ids, const float* su, float* part,         \
         u32 rows, u32 n, u32 k, u32 count, u32 repeat, u32 first, u32 bits, u32 book, u32 turned, \
         u32 ks) {                                                                                 \
@@ -558,7 +553,7 @@ PTR_BOOK_SK_DEF(ptr_k3_mul1_sk, 6u, trellis::BOOK_MUL1)
 PTR_BOOK_SK_DEF(ptr_k4_mul1_sk, 8u, trellis::BOOK_MUL1)
 #undef PTR_BOOK_SK_DEF
 
-extern "C" __global__ __launch_bounds__(256, PTR_SK_K3_BLK) void ptr_pmcgx_sk_t(
+extern "C" __global__ __launch_bounds__(DTR_THREADS, PTR_SK_K3_BLK) void ptr_pmcgx_sk_t(
     const trellis::x_t* x, const u8* w, const u32* ids, const float* su, float* part, u32 rows,
     u32 n, u32 k, u32 count, u32 repeat, u32 first, u32 bits, u32 book, u32 turned, u32 ks) {
     (void)book;
@@ -577,7 +572,7 @@ extern "C" __global__ __launch_bounds__(256, PTR_SK_K3_BLK) void ptr_pmcgx_sk_t(
     }
 }
 
-extern "C" __global__ __launch_bounds__(256, PTR_SK_GEN_BLK) void ptr_gen_sk(
+extern "C" __global__ __launch_bounds__(DTR_THREADS, PTR_SK_GEN_BLK) void ptr_gen_sk(
     const trellis::x_t* x, const u8* w, const u32* ids, const float* su, float* part, u32 rows,
     u32 n, u32 k, u32 count, u32 repeat, u32 first, u32 bits, u32 book, u32 turned, u32 ks) {
     __shared__ ptr_smem sm;
@@ -618,7 +613,7 @@ static __device__ __noinline__ void ptr_pmcgx_call(
 }
 
 #define PTR_BOOK_DEF(NAME, K, BOOK)                                                              \
-    extern "C" __global__ __launch_bounds__(256, PTR_K3_MIN_BLOCKS) void NAME(                   \
+    extern "C" __global__ __launch_bounds__(DTR_THREADS, PTR_K3_MIN_BLOCKS) void NAME(                   \
         const trellis::x_t* x, const u8* w, const u32* ids, const float* su, const float* sv,    \
         const trellis::o_t* extra, trellis::y_t* out, u32 rows, u32 n, u32 k, u32 count,         \
         u32 repeat, u32 first, u32 bits, u32 book, u32 turned, u32 post, float cap) {            \
@@ -648,7 +643,7 @@ PTR_BOOK_DEF(ptr_k4_mul1_t, 8u, trellis::BOOK_MUL1)
 #undef PTR_BOOK_DEF
 
 // Rotated PMCGX picked expert matmul for mixed or legacy widths.
-extern "C" __global__ __launch_bounds__(256, PTR_K3_MIN_BLOCKS) void ptr_pmcgx_t(
+extern "C" __global__ __launch_bounds__(DTR_THREADS, PTR_K3_MIN_BLOCKS) void ptr_pmcgx_t(
     const trellis::x_t* x, const u8* w, const u32* ids, const float* su, const float* sv,
     const trellis::o_t* extra, trellis::y_t* out, u32 rows, u32 n, u32 k, u32 count, u32 repeat,
     u32 first, u32 bits, u32 book, u32 turned, u32 post, float cap) {
@@ -668,7 +663,7 @@ extern "C" __global__ __launch_bounds__(256, PTR_K3_MIN_BLOCKS) void ptr_pmcgx_t
 }
 
 // Generic picked trellis expert matmul (uniform or mixed, MCG/MUL1/PMCGX).
-extern "C" __global__ __launch_bounds__(256, PTR_GEN_MIN_BLOCKS) void ptr_gen(
+extern "C" __global__ __launch_bounds__(DTR_THREADS, PTR_GEN_MIN_BLOCKS) void ptr_gen(
     const trellis::x_t* x, const u8* w, const u32* ids, const float* su, const float* sv,
     const trellis::o_t* extra, trellis::y_t* out, u32 rows, u32 n, u32 k, u32 count, u32 repeat,
     u32 first, u32 bits, u32 book, u32 turned, u32 post, float cap) {
@@ -681,7 +676,7 @@ extern "C" __global__ __launch_bounds__(256, PTR_GEN_MIN_BLOCKS) void ptr_gen(
 }
 #else
 // Picked trellis expert matmul for half-bit and pmul1x-f16 forms.
-extern "C" __global__ __launch_bounds__(256, PTR_GEN_MIN_BLOCKS) void ptr_k2_gen(
+extern "C" __global__ __launch_bounds__(DTR_THREADS, PTR_GEN_MIN_BLOCKS) void ptr_k2_gen(
     const trellis::x_t* x, const u8* w, const u32* ids, const float* su, const float* sv,
     const trellis::o_t* extra, trellis::y_t* out, u32 rows, u32 n, u32 k, u32 count, u32 repeat,
     u32 first, u32 k2, u32 book, u32 turned, u32 post, float cap) {
@@ -729,7 +724,12 @@ static __device__ __forceinline__ void ptr_place(
 }
 
 // Groups routed row indices by expert into fixed-size tiles.
-extern "C" __global__ __launch_bounds__(256) void ptr_group(
+#ifdef PTR_GROUP_BLK
+#define PTR_GROUP_BOUNDS __launch_bounds__(DTR_THREADS, PTR_GROUP_BLK)
+#else
+#define PTR_GROUP_BOUNDS __launch_bounds__(DTR_THREADS)
+#endif
+extern "C" __global__ PTR_GROUP_BOUNDS void ptr_group(
     const u32* ids, u32* meta, u32 rows, u32 count, u32 first, u32 bm) {
     __shared__ u32 sh[2048];
     __shared__ u32 runs_sh[8u * 1024u];
@@ -914,7 +914,7 @@ struct ptr_pf_run {
     const trellis::o_t* extra, trellis::y_t* out, u32 rows, u32 n, u32 k, u32 count,          \
     u32 repeat, u32 first, u32 bits, u32 book, u32 turned, u32 post, float cap
 #define PTR_PF_BOOK(NAME, K, BOOK, NT, BLK)                                                   \
-    extern "C" __global__ __launch_bounds__(256, BLK) void NAME(PTR_PF_ARGS) {                \
+    extern "C" __global__ __launch_bounds__(DTR_THREADS, BLK) void NAME(PTR_PF_ARGS) {                \
         (void)bits; (void)book; (void)turned; __shared__ dtr_smem sm; __shared__ u32 r[32];   \
         u32 ob, raw, nr, ek; const u8* mat;                                                   \
         if (!ptr_pf_start<NT>(w, meta, out, rows, n, k, count, first, K, ob, raw, nr, ek,     \
@@ -934,7 +934,7 @@ static __device__ void ptr_pf_pmcgx_go(
 }
 
 #define PTR_PF_PMCGX(NAME, NT, BLK)                                                           \
-    extern "C" __global__ __launch_bounds__(256, BLK) void NAME(PTR_PF_ARGS) {                \
+    extern "C" __global__ __launch_bounds__(DTR_THREADS, BLK) void NAME(PTR_PF_ARGS) {                \
         (void)book; (void)turned; __shared__ dtr_smem sm; __shared__ u32 r[32];               \
         u32 ob, raw, nr, ek; const u8* mat;                                                   \
         if (!ptr_pf_start<NT>(w, meta, out, rows, n, k, count, first, 2u * bits, ob, raw, nr, \
@@ -943,7 +943,7 @@ static __device__ void ptr_pf_pmcgx_go(
                             nr, ek, sm, r);                                                   \
     }
 #define PTR_PF_GEN(NAME, NT)                                                                  \
-    extern "C" __global__ __launch_bounds__(256, DTR_GEN_BLK) void NAME(PTR_PF_ARGS) {        \
+    extern "C" __global__ __launch_bounds__(DTR_THREADS, DTR_GEN_BLK) void NAME(PTR_PF_ARGS) {        \
         __shared__ dtr_smem sm; __shared__ u32 r[32];                                         \
         u32 ob, raw, nr, ek; const u8* mat;                                                   \
         if (!ptr_pf_start<NT>(w, meta, out, rows, n, k, count, first, 2u * bits, ob, raw, nr, \
@@ -952,7 +952,7 @@ static __device__ void ptr_pf_pmcgx_go(
                                              repeat, turned, post, cap, raw, ob, nr, sm, r);  \
     }
 #define PTR_PF_K2_GEN(NAME, NT)                                                               \
-    extern "C" __global__ __launch_bounds__(256, DTR_GEN_BLK) void NAME(PTR_PF_ARGS) {        \
+    extern "C" __global__ __launch_bounds__(DTR_THREADS, DTR_GEN_BLK) void NAME(PTR_PF_ARGS) {        \
         __shared__ dtr_smem sm; __shared__ u32 r[32];                                         \
         u32 ob, raw, nr, ek; const u8* mat;                                                   \
         if (!ptr_pf_start<NT>(w, meta, out, rows, n, k, count, first, bits, ob, raw, nr, ek,  \

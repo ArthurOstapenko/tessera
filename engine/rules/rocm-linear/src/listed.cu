@@ -535,8 +535,16 @@ TESSERA_FN void listed_grp_body(const ListedArgs& a) {
 
 }  // namespace
 
+#define ROCM_LISTED_THREADS 128
+#ifdef ROCM_LISTED_WAVES
+#define ROCM_LISTED_BOUNDS(MIN_BLK) \
+    __launch_bounds__(ROCM_LISTED_THREADS) __attribute__((amdgpu_waves_per_eu(ROCM_LISTED_WAVES, 16)))
+#else
+#define ROCM_LISTED_BOUNDS(MIN_BLK) __launch_bounds__(ROCM_LISTED_THREADS, MIN_BLK)
+#endif
+
 #define ROCM_LISTED_ENTRY(NAME, DIM, FMT, MIN_BLK, BODY)                                      \
-extern "C" __global__ __launch_bounds__(128, MIN_BLK) void NAME(                              \
+extern "C" __global__ ROCM_LISTED_BOUNDS(MIN_BLK) void NAME(                                  \
     const float* q, const u8* k_buf, const u8* v_buf,                                         \
     const u32* slots, const u32* positions, const float* sinks,                               \
     const u32* ids, const u8* unused_b, const u32* page_table, float* out,                    \

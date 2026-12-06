@@ -1,5 +1,6 @@
 //! Which lines of kernel text one backend can compile.
 
+use std::path::Path;
 use tessera_engine_settings::Backend;
 
 /// A condition's value, from the backend alone.
@@ -215,4 +216,37 @@ pub fn bare_bounds(text: &str, backend: Backend) -> usize {
         }
     }
     found
+}
+
+/// Rule kernel files under `rules` with bare `__launch_bounds__` literals.
+pub fn bare_bounds_in(rules: &Path) -> Vec<String> {
+    let mut stack = vec![rules.to_path_buf()];
+    let mut out = Vec::new();
+    while let Some(dir) = stack.pop() {
+        let Ok(read) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in read.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            let ext = path.extension().and_then(|e| e.to_str());
+            if !matches!(ext, Some("cu" | "cuh" | "metal" | "kernel")) {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            for backend in [Backend::Cuda, Backend::Rocm] {
+                if bare_bounds(&text, backend) > 0 {
+                    let rel = path.strip_prefix(rules).unwrap_or(&path);
+                    out.push(format!("{}: {}", backend.name(), rel.display()));
+                }
+            }
+        }
+    }
+    out.sort();
+    out
 }

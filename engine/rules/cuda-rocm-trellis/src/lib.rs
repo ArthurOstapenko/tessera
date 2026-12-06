@@ -316,13 +316,19 @@ pub(crate) fn prep_entry(dual: bool, mx8: bool, x_bf16: bool) -> &'static str {
     accepts = form.name() == "f32",
     emits = form.name() == "bf16",
     needs = needs(Backend::Cuda, 0, 256),
-    source = prefill_source_with("ptr_cast_bf16", vec![("PTR_PREFILL", 1), ("PTR_CAST_ONLY", 1)]),
+    source = prefill_source_with("ptr_cast_bf16", [("PTR_PREFILL", 1), ("PTR_CAST_ONLY", 1)].into_iter().chain(self.min_blocks.map(|v| ("PTR_CAST_BLK", v)))),
     launches = cast_bf16_launches,
     load = cast_bf16_load,
-    load_key = tessera_lower::load_key(self.len),
+    load_key = tessera_lower::load_key((self.len, self.min_blocks)),
 )]
 pub(crate) struct PtrCastBf16 {
     pub(crate) len: usize,
+    pub(crate) min_blocks: Option<usize>,
+}
+
+pub(crate) fn cast_kernel(tree: &Tree, len: usize, rows: usize) -> PtrCastBf16 {
+    let min_blocks = tune::PickedTune::at(&tree.knobs, plan_target(tree, rows)).cast_min_blocks();
+    PtrCastBf16 { len, min_blocks }
 }
 
 fn cast_bf16_launches(k: &PtrCastBf16, step: &Step) -> Vec<Launch> {

@@ -149,6 +149,7 @@ TESSERA_FN void gemv_coop_run(const float* __restrict__ x, const W* __restrict__
 
 }  // namespace
 
+#define ROCM_GEMV_64_THREADS 64
 #ifdef ROCM_GEMV_WAVES
 #define ROCM_GEMV_BOUNDS(TH) \
     __launch_bounds__((TH)) __attribute__((amdgpu_waves_per_eu(ROCM_GEMV_WAVES, 16)))
@@ -156,7 +157,7 @@ TESSERA_FN void gemv_coop_run(const float* __restrict__ x, const W* __restrict__
 #define ROCM_GEMV_BOUNDS(TH) __launch_bounds__((TH))
 #endif
 
-extern "C" __global__ ROCM_GEMV_BOUNDS(64) void rocm_gemv_bf16(
+extern "C" __global__ ROCM_GEMV_BOUNDS(ROCM_GEMV_64_THREADS) void rocm_gemv_bf16(
     const float* x, const u16* w, const float* other, float* y, u32 n, u32 k, u32 mode, float a,
     float b) {
     constexpr u32 RN = 4u, WG_ROWS = 2u * RN;
@@ -205,7 +206,7 @@ ROCM_COOP_DEF(rocm_gemv_f32, float, 4u, 1u, 1u)
 #undef ROCM_COOP_DEF
 
 #define ROCM_GEMV_INT4_DEF(NAME, Q4_0)                                                    \
-    extern "C" __global__ __launch_bounds__(64) void NAME(                                \
+    extern "C" __global__ ROCM_GEMV_BOUNDS(ROCM_GEMV_64_THREADS) void NAME(               \
         const float* x, const u8* w, const float* other, float* y, u32 n, u32 k, u32 mode,  \
         float a, float b) {                                                               \
         u32 warp = threadIdx.x >> 5u;                                                     \
@@ -225,7 +226,7 @@ ROCM_GEMV_INT4_DEF(rocm_gemv_int4, false)
 ROCM_GEMV_INT4_DEF(rocm_gemv_q4_0, true)
 #undef ROCM_GEMV_INT4_DEF
 
-extern "C" __global__ __launch_bounds__(64) void rocm_gemv_mxfp8(
+extern "C" __global__ ROCM_GEMV_BOUNDS(ROCM_GEMV_64_THREADS) void rocm_gemv_mxfp8(
     const float* x, const u8* w, float* y, u32 n, u32 k) {
     u32 tid = threadIdx.x;
     u32 warp = tid >> 5u;

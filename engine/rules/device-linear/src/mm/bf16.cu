@@ -4,6 +4,7 @@
 
 #if defined(TESSERA_CUDA)
 
+#define MM_BF_THREADS 256
 #ifndef MM_BF64_BLK
 #define MM_BF64_BLK 3
 #endif
@@ -290,18 +291,18 @@ static __device__ __forceinline__ void fg_bf16_128x128(
 
 #if defined(MM_ROW_SCALE_ADD)
 // BF16 Tensor-Core matmuls with row-scaled residual add.
-extern "C" __global__ __launch_bounds__(256, MM_BF128X128_BLK) void tessera_mm_bf128x128_rsa(const mma::x_t* x, const u16* w, const mma::o_t* o, const u8* b, mma::y_t* y, u32 m, u32 n, u32 k, u32 md) { __shared__ bf128x128_smem sm; fg_bf16_128x128(x, w, o, b, y, m, n, k, md, sm); }
-extern "C" __global__ __launch_bounds__(256, MM_BF128_BLK) void tessera_mm_bf128_rsa(const mma::x_t* x, const u16* w, const mma::o_t* o, const u8* b, mma::y_t* y, u32 m, u32 n, u32 k, u32 md) { __shared__ bf_smem<128u> sm; fg_bf16_tile<128u, false>(x, w, o, b, y, m, n, k, md, 1u, sm); }
-extern "C" __global__ __launch_bounds__(256, MM_BF64_BLK) void tessera_mm_bf64_rsa(const mma::x_t* x, const u16* w, const mma::o_t* o, const u8* b, mma::y_t* y, u32 m, u32 n, u32 k, u32 md) { __shared__ bf_smem<64u> sm; fg_bf16_tile<64u, false>(x, w, o, b, y, m, n, k, md, 1u, sm); }
+extern "C" __global__ __launch_bounds__(MM_BF_THREADS, MM_BF128X128_BLK) void tessera_mm_bf128x128_rsa(const mma::x_t* x, const u16* w, const mma::o_t* o, const u8* b, mma::y_t* y, u32 m, u32 n, u32 k, u32 md) { __shared__ bf128x128_smem sm; fg_bf16_128x128(x, w, o, b, y, m, n, k, md, sm); }
+extern "C" __global__ __launch_bounds__(MM_BF_THREADS, MM_BF128_BLK) void tessera_mm_bf128_rsa(const mma::x_t* x, const u16* w, const mma::o_t* o, const u8* b, mma::y_t* y, u32 m, u32 n, u32 k, u32 md) { __shared__ bf_smem<128u> sm; fg_bf16_tile<128u, false>(x, w, o, b, y, m, n, k, md, 1u, sm); }
+extern "C" __global__ __launch_bounds__(MM_BF_THREADS, MM_BF64_BLK) void tessera_mm_bf64_rsa(const mma::x_t* x, const u16* w, const mma::o_t* o, const u8* b, mma::y_t* y, u32 m, u32 n, u32 k, u32 md) { __shared__ bf_smem<64u> sm; fg_bf16_tile<64u, false>(x, w, o, b, y, m, n, k, md, 1u, sm); }
 #else
 // 3-stage pipelined native BF16 Tensor-Core matmul, 128x128 per block.
-extern "C" __global__ __launch_bounds__(256, MM_BF128X128_BLK) void tessera_mm_bf128x128(const mma::x_t* x, const u16* w, const mma::o_t* o, const u8* b, mma::y_t* y, u32 m, u32 n, u32 k, u32 md) { __shared__ bf128x128_smem sm; fg_bf16_128x128(x, w, o, b, y, m, n, k, md, sm); }
+extern "C" __global__ __launch_bounds__(MM_BF_THREADS, MM_BF128X128_BLK) void tessera_mm_bf128x128(const mma::x_t* x, const u16* w, const mma::o_t* o, const u8* b, mma::y_t* y, u32 m, u32 n, u32 k, u32 md) { __shared__ bf128x128_smem sm; fg_bf16_128x128(x, w, o, b, y, m, n, k, md, sm); }
 // Pipelined native BF16 Tensor-Core matmul, 64x128 per block.
-extern "C" __global__ __launch_bounds__(256, MM_BF128_BLK) void tessera_mm_bf128(const mma::x_t* x, const u16* w, const mma::o_t* o, const u8* b, mma::y_t* y, u32 m, u32 n, u32 k, u32 md) { __shared__ bf_smem<128u> sm; fg_bf16_tile<128u, false>(x, w, o, b, y, m, n, k, md, 1u, sm); }
+extern "C" __global__ __launch_bounds__(MM_BF_THREADS, MM_BF128_BLK) void tessera_mm_bf128(const mma::x_t* x, const u16* w, const mma::o_t* o, const u8* b, mma::y_t* y, u32 m, u32 n, u32 k, u32 md) { __shared__ bf_smem<128u> sm; fg_bf16_tile<128u, false>(x, w, o, b, y, m, n, k, md, 1u, sm); }
 // Pipelined native BF16 Tensor-Core matmul, 64x64 per block.
-extern "C" __global__ __launch_bounds__(256, MM_BF64_BLK) void tessera_mm_bf64(const mma::x_t* x, const u16* w, const mma::o_t* o, const u8* b, mma::y_t* y, u32 m, u32 n, u32 k, u32 md) { __shared__ bf_smem<64u> sm; fg_bf16_tile<64u, false>(x, w, o, b, y, m, n, k, md, 1u, sm); }
+extern "C" __global__ __launch_bounds__(MM_BF_THREADS, MM_BF64_BLK) void tessera_mm_bf64(const mma::x_t* x, const u16* w, const mma::o_t* o, const u8* b, mma::y_t* y, u32 m, u32 n, u32 k, u32 md) { __shared__ bf_smem<64u> sm; fg_bf16_tile<64u, false>(x, w, o, b, y, m, n, k, md, 1u, sm); }
 // Split-K pipelined native BF16 Tensor-Core matmul, 64x64 per block.
-extern "C" __global__ __launch_bounds__(256, MM_BF64_SK_BLK) void tessera_mm_bf64_sk(const mma::x_t* x, const u16* w, const mma::o_t* o, const u8* b, mma::y_t* y, u32 m, u32 n, u32 k, u32 md, u32 ks) { __shared__ bf_smem<64u> sm; fg_bf16_tile<64u, true>(x, w, o, b, y, m, n, k, md, ks, sm); }
+extern "C" __global__ __launch_bounds__(MM_BF_THREADS, MM_BF64_SK_BLK) void tessera_mm_bf64_sk(const mma::x_t* x, const u16* w, const mma::o_t* o, const u8* b, mma::y_t* y, u32 m, u32 n, u32 k, u32 md, u32 ks) { __shared__ bf_smem<64u> sm; fg_bf16_tile<64u, true>(x, w, o, b, y, m, n, k, md, ks, sm); }
 #endif
 
 #endif

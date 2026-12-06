@@ -800,8 +800,9 @@ TESSERA_FN void gather_rows_one_body(u64 send_p, u64 recv_p, u64 flag_p, u64 ctl
 
 }  // namespace arx
 
+#define ARX_THREADS 256
 #ifdef ARX_MIN_BLOCKS
-#define ARX_BOUNDS __launch_bounds__(256, ARX_MIN_BLOCKS)
+#define ARX_BOUNDS __launch_bounds__(ARX_THREADS, ARX_MIN_BLOCKS)
 #else
 #define ARX_BOUNDS
 #endif

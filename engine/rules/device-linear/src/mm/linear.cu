@@ -83,8 +83,12 @@ static __device__ __forceinline__ u32 fg_e4m3_bf16(u16 q) {
 #endif
 }
 
+constexpr u32 MM_BF16_THREADS = 128u;
+constexpr u32 MM_RED_THREADS = 256u;
+constexpr u32 MM_F32_NARROW_THREADS = 256u;
+
 // Streaming BF16 Tensor-Core small-batch matmul.
-extern "C" __global__ __launch_bounds__(128, MM_BF16_BLK) void tessera_mm_bf16(
+extern "C" __global__ __launch_bounds__(MM_BF16_THREADS, MM_BF16_BLK) void tessera_mm_bf16(
     const mma::x_t* x, const u16* w, const mma::o_t* other, mma::y_t* out, u32 m,
     u32 n, u32 k, u32 mode) {
     __shared__ union {
@@ -100,7 +104,7 @@ extern "C" __global__ __launch_bounds__(128, MM_BF16_BLK) void tessera_mm_bf16(
 }
 
 // Split-K BF16 Tensor-Core small-batch matmul, 16x16 per block.
-extern "C" __global__ __launch_bounds__(128, MM_BF16_KS2_BLK) void tessera_mm_bf16_ks2(
+extern "C" __global__ __launch_bounds__(MM_BF16_THREADS, MM_BF16_KS2_BLK) void tessera_mm_bf16_ks2(
     const mma::x_t* x, const u16* w, const mma::o_t* other, mma::y_t* out, u32 m,
     u32 n, u32 k, u32 mode) {
     __shared__ union {
@@ -116,7 +120,7 @@ extern "C" __global__ __launch_bounds__(128, MM_BF16_KS2_BLK) void tessera_mm_bf
 }
 
 // Cross-CTA split-K BF16 Tensor-Core matmul, 16x16 per block.
-extern "C" __global__ __launch_bounds__(128, MM_BF16_SK_BLK) void tessera_mm_bf16_sk(
+extern "C" __global__ __launch_bounds__(MM_BF16_THREADS, MM_BF16_SK_BLK) void tessera_mm_bf16_sk(
     const mma::x_t* x, const u16* w, const mma::o_t* other, mma::y_t* out, u32 m,
     u32 n, u32 k, u32 mode, u32 ks) {
     __shared__ union {
@@ -574,7 +578,7 @@ static __device__ __forceinline__ void fg_mxfp8_r64(const mma::x_t* x, const u8*
 }
 
 // Sums split-K partials in order and applies matmul epilogue.
-extern "C" __global__ __launch_bounds__(256, MM_RED_BLK) void
+extern "C" __global__ __launch_bounds__(MM_RED_THREADS, MM_RED_BLK) void
 #if defined(MM_ROW_SCALE_ADD)
 tessera_mm_reduce_rsa(
 #else
@@ -908,7 +912,7 @@ static __device__ __forceinline__ void fg_mm_f32_narrow_elem(
 }
 
 // Streaming narrow F32 matmul: 2D small-M, 1 block/row large-M.
-extern "C" __global__ __launch_bounds__(256, MM_F32_NARROW_BLK) void tessera_mm_f32_narrow(
+extern "C" __global__ __launch_bounds__(MM_F32_NARROW_THREADS, MM_F32_NARROW_BLK) void tessera_mm_f32_narrow(
     const mma::x_t* x, const float* w, const mma::o_t* other, mma::y_t* out,
     u32 m, u32 n, u32 k, u32 mode) {
     if (m <= 32u) {

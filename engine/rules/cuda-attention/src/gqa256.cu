@@ -18,6 +18,8 @@
 #else
 #define GQA256_RED_NAME tessera_gqa256_reduce
 #endif
+constexpr u32 GQA256_THREADS = 256u;
+constexpr u32 GQA256_REDUCE_THREADS = 128u;
 #if defined(X_BF16) && defined(Y_BF16)
 #define GQA256_ATTN_NAME(BASE) bf16xy_##BASE
 #elif defined(X_BF16)
@@ -690,7 +692,7 @@ static __device__ __forceinline__ void gqa256_attend_body(
 }
 
 #define GQA256_DEF(NAME, T, FMT) \
-    extern "C" __global__ __launch_bounds__(256, GQA256_MIN_BLOCKS) void GQA256_ATTN_NAME(NAME)( \
+    extern "C" __global__ __launch_bounds__(GQA256_THREADS, GQA256_MIN_BLOCKS) void GQA256_ATTN_NAME(NAME)( \
         const mma::x_t* q, const T* k, const T* v, const u32* ids, const u32* slots, \
         const u32* positions, const float* sinks, mma::y_t* part, float scale, u32 rows, \
         u32 queries, u32 keys, u32 context, u32 heads, u32 kv_heads, u32 picks, u32 ragged, \
@@ -703,7 +705,7 @@ static __device__ __forceinline__ void gqa256_attend_body(
             has_sinks, k_host, v_host, sm); \
     }
 
-extern "C" __global__ __launch_bounds__(256, GQA256_FP8_MIN_BLOCKS) void GQA256_ATTN_NAME(
+extern "C" __global__ __launch_bounds__(GQA256_THREADS, GQA256_FP8_MIN_BLOCKS) void GQA256_ATTN_NAME(
     tessera_gqa256_attend_fp8)(
     const mma::x_t* q, const u8* k, const u8* v, const u32* ids, const u32* slots,
     const u32* positions, const float* sinks, mma::y_t* part, float scale, u32 rows,
@@ -720,7 +722,7 @@ GQA256_DEF(tessera_gqa256_attend_bf16, u16, 1u)
 GQA256_DEF(tessera_gqa256_attend_f32, float, 2u)
 
 // Warp-level reduction of split-K GQA-256 partials.
-extern "C" __global__ __launch_bounds__(128, GQA256_REDUCE_MIN_BLOCKS) void GQA256_RED_NAME(
+extern "C" __global__ __launch_bounds__(GQA256_REDUCE_THREADS, GQA256_REDUCE_MIN_BLOCKS) void GQA256_RED_NAME(
     const float* part, mma::y_t* out, u32 lists, u32 splits) {
     u32 list = blockIdx.x * 4u + (threadIdx.x >> 5u), lane = threadIdx.x & 31u;
     if (list >= lists) return;

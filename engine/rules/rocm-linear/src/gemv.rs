@@ -1,15 +1,21 @@
 //! RDNA 4 vectorized INT4, Q4_0, and MXFP8 decode GEMV.
 
+use crate::{plan_target, rocm_source};
 use tessera_device::{f32_only, rocm_rule};
 use tessera_device_linear::{LOCAL, gemv_epi, gemv_launch, gemv_load_for};
 use tessera_graph::{Op, Order};
 use tessera_linear::io::{rocm_needs, weight_x_accepts};
 use tessera_lower::form::Load as Stored;
-use tessera_lower::{Draft, Kernel, Launch, Load, Ops, Shape, Source, Step, T, Term, Tree};
+use tessera_lower::{Draft, Kernel, Launch, Load, Ops, Shape, Step, T, Term, Tree};
 
 const ROCM_GEMV_G12: &str = include_str!("gemv.cu");
 
 tessera_device::device_module!(rocm_g12_gemv = Rocm("rocm_gemv_g12.kernel", ROCM_GEMV_G12, LOCAL));
+
+tessera_lower::knob_table! {
+    kernel "rocm_gemv_g12";
+    waves_per_eu, knob 1..=16, unset;
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum G12Form {
@@ -98,7 +104,7 @@ fn spec(form: G12Form, shape: G12Shape, n: usize) -> G12Spec {
     emits = f32_only,
     needs = rocm_needs(self.spec().smem, self.spec().warps * 32, false),
     order = Order::PerConfig,
-    source = Source::rocm(rocm_g12_gemv(), self.spec().entry),
+    source = rocm_source(rocm_g12_gemv(), "ROCM_G12_WAVES", self.waves, self.spec().entry),
     launches = gemv_launches,
     shape = Shape::Grid {
         across: self.spec().groups,
@@ -108,7 +114,7 @@ fn spec(form: G12Form, shape: G12Shape, n: usize) -> G12Spec {
     load = gemv_load,
     load_key = tessera_lower::load_key((
         self.n, self.k, self.mode, self.a.to_bits(), self.b.to_bits(),
-        self.g12_form, self.g12_shape, self.form.name(),
+        self.g12_form, self.g12_shape, self.form.name(), self.waves,
     )),
     unproven,
 )]
@@ -121,6 +127,7 @@ struct RocmGemvG12 {
     g12_form: G12Form,
     g12_shape: G12Shape,
     form: &'static dyn Stored,
+    waves: Option<usize>,
 }
 
 impl RocmGemvG12 {
@@ -215,6 +222,7 @@ fn check_gemv_g12(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
             form.name()
         )));
     }
+    let waves = Tune::at(&tree.knobs, plan_target(tree, 1)).waves_per_eu();
     let kernel = RocmGemvG12 {
         n,
         k,
@@ -224,6 +232,7 @@ fn check_gemv_g12(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         g12_form,
         g12_shape: pick_shape(n, k),
         form,
+        waves,
     };
     let reads = [x, w].into_iter().chain(other);
     Some(Ok(vec![Draft::new(kernel, reads, n)]))

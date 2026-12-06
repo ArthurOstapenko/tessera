@@ -1,5 +1,12 @@
 #if defined(TESSERA_CUDA)
 
+#define MLA_THREADS 256
+#define MLA32_THREADS 512
+#define GQA_THREADS 128
+#define IDX_THREADS 128
+#define IDX_QT_THREADS 256
+#define IDX_D128_MIN_BLOCKS 4
+
 using namespace tessera;
 
 static __device__ __forceinline__ float attn_neg_inf() {
