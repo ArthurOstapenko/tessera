@@ -1118,8 +1118,8 @@
     "calls": [],
     "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
-    "want": {"pick": {"kernel": "cuda_picked_mxfp8_mix", "entry": "cuda_picked_bf16_mix"}},
-    "tol": {"abs": 0.4, "peak": 0.0}
+    "want": {"all": [{"pick": {"kernel": "pbf16_gemm", "entry": "pbf16_gemm_bf16_bf16"}}, {"decline": "cuda_picked_bf16"}]},
+    "tol": {"abs": 0.5, "peak": 0.0}
   },
   {
     "name": "mxfp8_max_rows_sparse",

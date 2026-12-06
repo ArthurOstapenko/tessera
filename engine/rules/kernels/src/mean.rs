@@ -127,15 +127,12 @@ fn mean<const WEIGHTED: bool>(
         (false, true) => "mix",
         (false, false) => "mean",
     },
-    threads = if self.inner.is_multiple_of(WIDE) {
-        self.outer.times(self.inner / WIDE)
-    } else {
-        self.outer.times(self.inner)
-    },
+    threads = self.outer.times(self.inner / lanes(self.inner)),
     work = self.outer.most() * (self.count.most() + self.count_b) * self.inner,
     accepts = mean_accepts,
     emits = mean_emits,
     source = mean_source,
+    load = mean_load,
 )]
 pub struct Mean {
     pub outer: Extent,
@@ -169,17 +166,46 @@ fn mean_source(k: &Mean) -> Source {
         true => mean_ir::<true>(k.x_form, k.w_form, k.out_form, wide, k.joined),
         false => mean_ir::<false>(k.x_form, k.w_form, k.out_form, wide, k.joined),
     };
-    let base = match (k.joined, k.weighted) {
-        (true, _) => "mix_join",
-        (false, true) => "mix",
-        (false, false) => "mean",
-    };
+    let base = k.name();
     let tag = if wide { "_x4" } else { "" };
     let entry = match (k.x_form.name(), k.w_form.name(), k.out_form.name()) {
         ("f32", "f32", "f32") => format!("plan_{base}{tag}"),
         (xf, wf, of) => format!("plan_{base}{tag}_{xf}_{wf}_{of}"),
     };
     Source::named(body, entry)
+}
+
+fn mean_load(k: &Mean, _: usize) -> Option<Load> {
+    let (outer, depth, wide) = (k.outer.most(), k.count.most() + k.count_b, lanes(k.inner));
+    let x = k.x_form.bytes(outer * depth * k.inner) as f64;
+    let w = k.w_form.bytes(outer * depth * usize::from(k.weighted)) as f64;
+    Some(Load {
+        reads: vec![x, w],
+        written: k.out_form.bytes(outer * k.inner) as f64,
+        ..sweep(outer * k.inner / wide, 256, depth as f64, wide)
+    })
+}
+
+fn lanes(n: usize) -> usize {
+    if n.is_multiple_of(WIDE) { WIDE } else { 1 }
+}
+
+/// One wide load and its adds on each trip.
+pub fn sweep(threads: usize, group: usize, trips: f64, wide: usize) -> Load {
+    Load {
+        threads,
+        group,
+        trips,
+        trip: Ops {
+            loads: 1.0,
+            float: wide as f64,
+            width: (wide * 4) as f64,
+            fresh: 1.0,
+            ..Ops::default()
+        },
+        flight: 16.0,
+        ..Load::default()
+    }
 }
 
 /// Batched weighted sum reading `x` once for all queries.
@@ -271,11 +297,7 @@ fn mix_expand(
         self.count == 2,
     ),
     name = "mix_expand",
-    threads = if self.inner.is_multiple_of(WIDE) {
-        self.outer.times(self.inner / WIDE)
-    } else {
-        self.outer.times(self.inner)
-    },
+    threads = self.outer.times(self.inner / lanes(self.inner)),
     work = self.outer.most() * self.queries * self.count * self.inner,
     accepts = mix_expand_accepts,
     emits = mix_expand_emits,
@@ -456,10 +478,9 @@ fn mean_row_launches(k: &MeanRow, step: &Step) -> Vec<Launch> {
 fn mean_row_source(k: &MeanRow) -> Source {
     let wide = k.count.is_multiple_of(WIDE);
     let body = mean_row_ir(k.lanes as u32, k.warps, k.block, wide, k.x_form, k.out_form);
-    let mode = if k.block {
-        format!("b{}", k.warps)
-    } else {
-        "w".into()
+    let mode = match k.block {
+        true => format!("b{}", k.warps),
+        false => "w".into(),
     };
     let tag = if wide { "_x4" } else { "" };
     let entry = match (k.x_form.name(), k.out_form.name()) {
@@ -470,34 +491,13 @@ fn mean_row_source(k: &MeanRow) -> Source {
 }
 
 fn mean_row_load(k: &MeanRow, _: usize) -> Option<Load> {
-    let group = if k.block {
-        block_threads(k.warps, k.lanes) as usize
-    } else {
-        k.lanes
-    };
-    let wide = if k.count.is_multiple_of(WIDE) {
-        WIDE
-    } else {
-        1
-    };
+    let group = block_threads(k.warps, k.lanes) as usize;
+    let wide = lanes(k.count);
     let trips = k.count.div_ceil(group * wide).max(1) as f64;
-    let x_bytes = k.x_form.bytes(k.rows * k.count) as f64;
-    let out_bytes = k.out_form.bytes(k.rows) as f64;
     Some(Load {
-        threads: k.rows * group,
-        group,
-        trips,
-        trip: Ops {
-            loads: 1.0,
-            float: wide as f64,
-            width: (wide * 4) as f64,
-            fresh: 1.0,
-            ..Ops::default()
-        },
-        reads: vec![x_bytes],
-        written: out_bytes,
-        flight: 16.0,
-        ..Load::default()
+        reads: vec![k.x_form.bytes(k.rows * k.count) as f64],
+        written: k.out_form.bytes(k.rows) as f64,
+        ..sweep(k.rows * group, group, trips, wide)
     })
 }
 

@@ -636,13 +636,13 @@ fn pre_load(k: &PickedPrefill, _: usize) -> Option<Load> {
     }
     let written = if (k.post_flags & PTR_ROT_OUT) != 0 {
         (if k.mx8 { 1 } else { 2 } * s.rows * s.n) as f64
+    } else if k.mix_k > 0 {
+        // Each reduction rereads and rewrites an f32 output line.
+        let out_bytes = (4 * (s.rows / k.mix_k as usize) * s.n) as f64;
+        reads.extend(std::iter::repeat_n(out_bytes, k.mix_k as usize));
+        out_bytes * f64::from(k.mix_k + 1)
     } else {
-        let out_rows = if k.mix_k > 0 {
-            s.rows / k.mix_k as usize
-        } else {
-            s.rows
-        };
-        (elem(s.y_bf16) * out_rows * s.n) as f64
+        (elem(s.y_bf16) * s.rows * s.n) as f64
     };
     let mut load = Load {
         reads,
