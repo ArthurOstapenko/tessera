@@ -3,11 +3,11 @@
 use super::PtrCastBf16;
 use super::moe::{BLOCK, coded_compute, group_draft, parse_trellis, prefill_min_rows};
 use super::moe_decode::{
-    DEC_BM, DEC_DOWN_Y_BF16, DEC_GATE_CLAMP, DEC_GATE_SOFTCAP, DEC_GROUPED, DEC_HAS_SIGNS_IN,
-    DEC_HAS_SIGNS_OUT, DEC_INNER_BF16, DEC_NO_MIX, DEC_OUT_BF16, DEC_PLAIN_RELU2,
-    DEC_SIGNS_IN_BF16, DEC_SIGNS_OUT_BF16, DEC_UP_CLAMP, DEC_UP_SOFTCAP, DEC_UP_Y_BF16, DEC_W_BF16,
-    DEC_X_BF16, DEC_X_ROUND_BF16, DecDown, DecFc1, DecKnobs, DecodeMoeTune, MoeChain,
-    btab_chunk_words, decode_slots, match_signs_in,
+    DEC_BM, DEC_COMPACT_ONE, DEC_DOWN_COMPACT_ONE, DEC_DOWN_Y_BF16, DEC_GATE_CLAMP,
+    DEC_GATE_SOFTCAP, DEC_GROUPED, DEC_HAS_SIGNS_IN, DEC_HAS_SIGNS_OUT, DEC_INNER_BF16, DEC_NO_MIX,
+    DEC_OUT_BF16, DEC_PLAIN_RELU2, DEC_SIGNS_IN_BF16, DEC_SIGNS_OUT_BF16, DEC_UP_CLAMP,
+    DEC_UP_SOFTCAP, DEC_UP_Y_BF16, DEC_W_BF16, DEC_X_BF16, DEC_X_ROUND_BF16, DecDown, DecFc1,
+    DecKnobs, DecodeMoeTune, MoeChain, btab_chunk_words, decode_slots, match_signs_in,
 };
 use tessera_kernels::mean::Mean;
 use tessera_lower::form::{BF16_FORM, F32_FORM};
@@ -42,45 +42,26 @@ pub(crate) fn emit_decode_drafts(dc: DecodeChain, tune: &DecodeMoeTune<'_>) -> V
             fc1_flags |= DEC_X_ROUND_BF16;
         }
     }
+    let bit = |on: bool, f: u32| if on { f } else { 0 };
+    let compact_one = tune.compact_one() != 0;
     if !plain {
-        if c.up.post == 3 {
-            fc1_flags |= DEC_UP_SOFTCAP;
-        } else if c.up.post == 6 {
-            fc1_flags |= DEC_UP_CLAMP;
-        }
-        if c.gate.o_bf16 {
-            fc1_flags |= DEC_UP_Y_BF16;
-        }
-        if c.gate.post == 4 {
-            fc1_flags |= DEC_GATE_SOFTCAP;
-        } else if c.gate.post == 7 {
-            fc1_flags |= DEC_GATE_CLAMP;
-        }
+        fc1_flags |= bit(c.up.post == 3, DEC_UP_SOFTCAP)
+            | bit(c.up.post == 6, DEC_UP_CLAMP)
+            | bit(c.gate.o_bf16, DEC_UP_Y_BF16)
+            | bit(c.gate.post == 4, DEC_GATE_SOFTCAP)
+            | bit(c.gate.post == 7, DEC_GATE_CLAMP);
     }
-    if c.down.x_bf16 {
-        fc1_flags |= DEC_INNER_BF16;
-    }
+    fc1_flags |= bit(c.down.x_bf16, DEC_INNER_BF16) | bit(compact_one, DEC_COMPACT_ONE);
 
     let atomic = !plain && tune.atomic_mix() != 0;
-    let mut down_flags = if atomic { 0 } else { DEC_NO_MIX };
-    if dc.grouped {
-        down_flags |= DEC_GROUPED;
-    }
-    if c.down.post == 1 {
-        down_flags |= DEC_HAS_SIGNS_OUT;
-        if c.down.o_bf16 {
-            down_flags |= DEC_SIGNS_OUT_BF16;
-        }
-    }
-    if c.down.y_bf16 {
-        down_flags |= DEC_DOWN_Y_BF16;
-        if !atomic {
-            down_flags |= DEC_OUT_BF16;
-        }
-    }
-    if let Some((true, _)) = dc.mix {
-        down_flags |= DEC_W_BF16;
-    }
+    let down_flags = bit(!atomic, DEC_NO_MIX)
+        | bit(compact_one, DEC_DOWN_COMPACT_ONE)
+        | bit(dc.grouped, DEC_GROUPED)
+        | bit(c.down.post == 1, DEC_HAS_SIGNS_OUT)
+        | bit(c.down.post == 1 && c.down.o_bf16, DEC_SIGNS_OUT_BF16)
+        | bit(c.down.y_bf16, DEC_DOWN_Y_BF16)
+        | bit(c.down.y_bf16 && !atomic, DEC_OUT_BF16)
+        | bit(matches!(dc.mix, Some((true, _))), DEC_W_BF16);
     let form = |bf16: bool| if bf16 { BF16_FORM } else { F32_FORM };
     // Write rows once, then sum over k in order.
     let mix = dc.mix.filter(|_| !atomic).map(|(w_bf16, out_bf16)| Mean {

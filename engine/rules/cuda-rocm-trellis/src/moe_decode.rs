@@ -31,6 +31,7 @@ pub(crate) const DEC_INNER_BF16: u32 = 1 << 8;
 pub(crate) const DEC_PLAIN_RELU2: u32 = 1 << 9;
 pub(crate) const DEC_UP_CLAMP: u32 = 1 << 10;
 pub(crate) const DEC_GATE_CLAMP: u32 = 1 << 11;
+pub(crate) const DEC_COMPACT_ONE: u32 = 1 << 12;
 
 pub(crate) const DEC_HAS_SIGNS_OUT: u32 = 1 << 3;
 pub(crate) const DEC_SIGNS_OUT_BF16: u32 = 1 << 4;
@@ -38,6 +39,7 @@ pub(crate) const DEC_DOWN_Y_BF16: u32 = 1 << 5;
 pub(crate) const DEC_W_BF16: u32 = 1 << 6;
 pub(crate) const DEC_NO_MIX: u32 = 1 << 7;
 pub(crate) const DEC_OUT_BF16: u32 = 1 << 8;
+pub(crate) const DEC_DOWN_COMPACT_ONE: u32 = 1 << 9;
 const DEC_ZERO_PHASE: u32 = 1 << 24;
 
 tessera_device::device_module!(
@@ -52,6 +54,7 @@ tessera_knobs::knob_table! {
     dual_ob_min_rows = 33, knob 1..=33;
     fc1_split_k = 0, knob 0..=8;
     atomic_mix = 0, knob 0..=1;
+    compact_one = 1, knob 0..=1;
     chunk, knob 1..=4, unset;
     k3_min_blocks, knob 1..=16, unset;
     fc1_k3_min_blocks, knob 1..=16, unset;
@@ -92,10 +95,10 @@ impl DecKnobs {
             (_, k) if k.contains("gen") => ("DEC_GEN_BLK", self.gen_blk),
             (
                 true,
-                "k1p5_pmul1x_f16_v2" | "k2_mul1_v2" | "k3_mul1_v2" | "k3_pmcgx_v2" | "k2_pmul1x_v2"
-                | "k3_pmul1x_v2",
+                "k1p5_pmul1x_f16_v3" | "k2_mul1_v3" | "k3_mul1_v3" | "k3_pmcgx_v3" | "k2_pmul1x_v3"
+                | "k3_pmul1x_v3",
             ) => ("DEC_FC1_K3_BLK", self.fc1_k3_blk),
-            (true, _) | (false, "pmcgx_v2") => ("DEC_PMCGX_BLK", self.pmcgx_blk),
+            (true, _) | (false, "pmcgx_v3") => ("DEC_PMCGX_BLK", self.pmcgx_blk),
             (false, _) => ("DEC_K3_BLK", self.k3_blk),
         }
     }
@@ -158,9 +161,9 @@ macro_rules! dec_fast {
         [$((
             ($book, $k2),
             [
-                concat!("dec_fc1_", $tag, "_v2"),
-                concat!("dec_down_s_", $tag, "_v2"),
-                concat!("dec_down_d_", $tag, "_v2"),
+                concat!("dec_fc1_", $tag, "_v3"),
+                concat!("dec_down_s_", $tag, "_v3"),
+                concat!("dec_down_d_", $tag, "_v3"),
             ],
             dec_smem($wt),
         )),*]
@@ -193,20 +196,20 @@ fn dec_pick(slot: usize, codes: &[(u32, u32)]) -> (&'static str, bool, usize) {
     }
     if codes.iter().any(|&(k2, book)| is_k2_form(k2, book)) {
         let names = [
-            "dec_fc1_k2_gen_v2",
-            "dec_down_s_k2_gen_v2",
-            "dec_down_d_k2_gen_v2",
+            "dec_fc1_k2_gen_v3",
+            "dec_down_s_k2_gen_v3",
+            "dec_down_d_k2_gen_v3",
         ];
         return (names[slot], true, dec_smem(2048)[slot]);
     }
     let names = if codes.iter().all(|&(_, b)| b == 2) {
         [
-            "dec_fc1_pmcgx_v2",
-            "dec_down_s_pmcgx_v2",
-            "dec_down_d_pmcgx_v2",
+            "dec_fc1_pmcgx_v3",
+            "dec_down_s_pmcgx_v3",
+            "dec_down_d_pmcgx_v3",
         ]
     } else {
-        ["dec_fc1_gen_v2", "dec_down_s_gen_v2", "dec_down_d_gen_v2"]
+        ["dec_fc1_gen_v3", "dec_down_s_gen_v3", "dec_down_d_gen_v3"]
     };
     (names[slot], false, dec_smem(2048)[slot])
 }
@@ -215,7 +218,7 @@ fn push_dec_prune(defs: &mut Vec<(&'static str, usize)>, entry: &str) {
     let fast = DEC_FAST.iter().find(|f| f.1.contains(&entry));
     let (book, k2) = match fast {
         Some(&((book, k2), ..)) => (book as usize, Some(k2 as usize)),
-        None if entry.ends_with("_pmcgx_v2") => (2, None),
+        None if entry.ends_with("_pmcgx_v3") => (2, None),
         None => (0, None),
     };
     defs.push(("DEC_ONLY_BOOK", book));
