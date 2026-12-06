@@ -429,3 +429,84 @@ fn fast_delta_rec_knob() {
         ],
     );
 }
+
+#[test]
+fn fast_delta_wy_parity() {
+    let p_bf = Pins::all(BF16_FORM)
+        .activations(BF16_FORM)
+        .outputs(BF16_FORM);
+    for s in runs()
+        .into_iter()
+        .filter(|s| s.backend == Pick::Gpu(Backend::Cuda))
+    {
+        let cdev = Device::guess(&s).with_compute(Compute::Bf16);
+        let d_bf = [16usize, 16, 128, 128];
+        let g_bf = delta_graph(1, d_bf.map(|v| v as u64), 1, DType::Bf16);
+        let g_rf = delta_graph(1, d_bf.map(|v| v as u64), 1, DType::F32);
+        let probe = lower(&g_bf, 0, &[(Rows, 65)], &cdev.clone().pinned(p_bf.clone())).unwrap();
+        if !probe
+            .steps
+            .iter()
+            .any(|x| x.kernel.name() == "fast_delta_prep")
+        {
+            continue;
+        }
+        // Tail lengths 1, 9, and 17 plus kept-state decode follow-up.
+        for (sd, n) in [(71u64, 65usize), (72, 73), (73, 81)] {
+            let (sl, po): (Vec<u32>, Vec<u32>) = (vec![0; n], (0..n as u32).collect());
+            let p_plan = lower(
+                &g_bf,
+                0,
+                &[(Rows, n as u64)],
+                &cdev.clone().pinned(p_bf.clone()),
+            )
+            .unwrap();
+            let _ = step_of(&p_plan, "fast_delta_prep");
+            let (bi, br) = batch(d_bf, &sl, &po, true, DType::Bf16, sd);
+            let mut st = Store::default();
+            let wb = run_kept(&g_rf, &[], &mut st, 0, &br).unwrap().remove(0);
+            let mut r_bf = open(p_plan.clone(), &s).unwrap();
+            let gb = run1(r_bf.as_mut(), &bi);
+            chk(&gb, &wb, wb.len(), (5e-3, 0.9995), &format!("wy_bf16_{n}"));
+            if n == 73 {
+                let p_dec =
+                    lower(&g_bf, 0, &[(Rows, 1)], &cdev.clone().pinned(p_bf.clone())).unwrap();
+                r_bf.replan(&p_dec).unwrap();
+                let (di, dr) = batch(d_bf, &[0], &[n as u32], true, DType::Bf16, 74);
+                let wd = run_kept(&g_rf, &[], &mut st, 0, &dr).unwrap().remove(0);
+                let gd = run1(r_bf.as_mut(), &di);
+                chk(&gd, &wd, wd.len(), (5e-3, 0.9995), "wy_bf16_dec");
+            }
+            if n == 81 {
+                let (mut ui, mut ur) = (bi, br);
+                let b40 = ((-40.0f32).to_bits() >> 16) as u16;
+                let neg: Vec<u8> = (0..ui[3].len()).flat_map(|_| b40.to_le_bytes()).collect();
+                ui[3] = Tensor::from_bytes(ui[3].shape.clone(), DType::Bf16, &neg);
+                ur[3] = Tensor::f32(ur[3].shape.clone(), vec![-40.0f32; ur[3].len()]);
+                let wu = run_kept(&g_rf, &[], &mut Store::default(), 0, &ur)
+                    .unwrap()
+                    .remove(0);
+                let gu = run1(open(p_plan, &s).unwrap().as_mut(), &ui);
+                chk(&gu, &wu, wu.len(), (5e-3, 0.9995), "wy_bf16_underflow");
+            }
+        }
+        // F32 GQA odd key/value widths and underflowing negative decays.
+        let (d_odd, n) = ([4usize, 2, 127, 65], 73usize);
+        let (sl, po): (Vec<u32>, Vec<u32>) = (vec![0; n], (0..n as u32).collect());
+        let g_odd = delta_graph(1, d_odd.map(|v| v as u64), 1, DType::F32);
+        let p_odd = lower(&g_odd, 0, &[(Rows, n as u64)], &cdev).unwrap();
+        let _ = step_of(&p_odd, "fast_delta_prep");
+        let (mut oi, _) = batch(d_odd, &sl, &po, true, DType::F32, 75);
+        let wo = run_kept(&g_odd, &[], &mut Store::default(), 0, &oi)
+            .unwrap()
+            .remove(0);
+        let go = run1(open(p_odd.clone(), &s).unwrap().as_mut(), &oi);
+        chk(&go, &wo, wo.len(), (5e-3, 0.9995), "wy_odd_73");
+        oi[3] = Tensor::f32(oi[3].shape.clone(), vec![-40.0f32; oi[3].len()]);
+        let wu = run_kept(&g_odd, &[], &mut Store::default(), 0, &oi)
+            .unwrap()
+            .remove(0);
+        let gu = run1(open(p_odd, &s).unwrap().as_mut(), &oi);
+        chk(&gu, &wu, wu.len(), (5e-3, 0.9995), "wy_underflow");
+    }
+}

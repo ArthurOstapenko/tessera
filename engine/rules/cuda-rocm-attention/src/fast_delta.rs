@@ -270,7 +270,7 @@ fn delta_launches(k: &FastDeltaRows, step: &Step) -> Vec<Launch> {
     order = Order::PerConfig,
     accepts = prep_accepts,
     emits = prep_emits,
-    needs = delta_needs(41092, 128),
+    needs = delta_needs(33024, 128),
     source = wy_source("tessera_fast_delta_prep", self.wy_min_blocks),
     launches = prep_launches,
     load = prep_load,
