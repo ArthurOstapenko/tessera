@@ -84,6 +84,7 @@ macro_rules! norm_table {
 norm_table!("lane_norm" as LaneNormTune);
 norm_table!("add_rms_norm" as AddRmsTune);
 norm_table!("pair_rms_concat" as PairRmsTune);
+norm_table!("layer_norm" as LayerNormTune);
 
 macro_rules! read_row_cfg {
     ($tune:expr) => {
@@ -108,7 +109,8 @@ impl RowCfg {
             "lane_norm" => read_row_cfg!(LaneNormTune::at(knobs, target)),
             "add_rms_norm" => read_row_cfg!(AddRmsTune::at(knobs, target)),
             "pair_rms_concat" => read_row_cfg!(PairRmsTune::at(knobs, target)),
-            _ => Self::default(),
+            "layer_norm" => read_row_cfg!(LayerNormTune::at(knobs, target)),
+            _ => panic!("no row knob table for {kernel}"),
         }
     }
 

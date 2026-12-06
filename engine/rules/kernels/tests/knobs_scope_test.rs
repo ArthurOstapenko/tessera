@@ -92,6 +92,11 @@ fn norm_knobs_scoped() {
             "pair_rms_concat",
             "pair_rms_concat:warps=4",
         ),
+        (
+            graphs::layer_norm(&d, 600),
+            "layer_norm",
+            "layer_norm:warps=4",
+        ),
     ] {
         check_scope(&g, Some(rule), knob, Some(256), Some(128), |p| {
             rule_threads(p, rule, None)
@@ -170,6 +175,10 @@ fn stage_knobs_scoped() {
     assert_ne!(key(Some("lane_sum:ahead=2,rows=3..3,chip=sm_120")), base);
     assert_eq!(key(Some("lane_sum:ahead=2,rows=6..6,chip=sm_120")), base);
     assert_eq!(key(Some("lane_sum:ahead=2,rows=3..3,chip=sm_90")), base);
+    // A 64-wide row is one partial trip.
+    let plan = lower(&sum_g, 0, &SIZES, &gpu_dev(Some("lane_sum"), None)).unwrap();
+    let step = plan.steps.iter().find(|s| s.rule == "lane_sum").unwrap();
+    assert_eq!(step.kernel.load(32).unwrap().trips, 1.0);
 }
 
 #[test]

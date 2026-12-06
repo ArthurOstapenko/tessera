@@ -69,7 +69,7 @@ pub(crate) fn per_lane_row(
     Load {
         threads: rows * lanes,
         group: 256,
-        trips: (width / (lanes * WIDE as usize)) as f64,
+        trips: width.div_ceil(lanes * WIDE as usize) as f64,
         trip,
         reads: vec![2.0 * all, shared],
         written: all,

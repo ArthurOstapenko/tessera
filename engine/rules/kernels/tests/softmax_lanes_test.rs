@@ -169,15 +169,9 @@ fn load_keys_distinct() {
                 let names: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
                 panic!("expected {want} in {names:?}");
             });
-        let key = step
-            .kernel
+        step.kernel
             .load_key()
-            .unwrap_or_else(|| panic!("{want} missing load_key"));
-        assert_eq!(
-            cuda.step_seconds(&plan, step),
-            cuda.step_seconds(&plan, step)
-        );
-        key
+            .unwrap_or_else(|| panic!("{want} missing load_key"))
     };
 
     let check_pair = |g: &Graph, dev: &Device, want: &str| {

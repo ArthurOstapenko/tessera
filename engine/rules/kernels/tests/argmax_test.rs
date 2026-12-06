@@ -187,8 +187,8 @@ fn radix_plan_and_split() {
         assert!(cuda.contains("atomicAdd") && metal.contains("atomic_fetch_add_explicit"));
         assert!(wgsl.contains("atomicAdd") && wgsl.contains("atomicLoad"));
     }
-    // 32 KB Metal falls back to top_k for k = 8192.
-    let metal = Platform::assumed(Limits {
+    // 32 KB groups fall back to top_k.
+    let small = Platform::assumed(Limits {
         group_bytes: 32 * 1024,
         ..Limits::assumed()
     });
@@ -197,7 +197,7 @@ fn radix_plan_and_split() {
         &g8,
         0,
         &[(Rows, 1), (Context, 16_384)],
-        &Device::default().on(metal),
+        &Device::default().on(small),
     )
     .unwrap();
     assert_eq!(p8.steps[0].kernel.name(), "top_k");
@@ -337,11 +337,12 @@ fn peaks_chunk_parity() {
         for settings in runs() {
             let plan = lower(&g, 0, &sizes, &Device::guess(&settings)).unwrap();
             assert_eq!(plan.steps[0].kernel.name(), "peaks_chunk");
-            if let Source::Made(body) = plan.steps[0].kernel.source() {
-                let _ = body.text().render(Dialect::Cuda);
-                let _ = body.text().render(Dialect::Metal);
-                body.wgsl().expect("peaks_chunk wgsl renders");
-            }
+            let Source::Made(body) = plan.steps[0].kernel.source() else {
+                panic!("peaks_chunk has no made source");
+            };
+            let _ = body.text().render(Dialect::Cuda);
+            let _ = body.text().render(Dialect::Metal);
+            body.wgsl().expect("peaks_chunk wgsl renders");
             let mut runner = open(plan, &settings).unwrap();
             let got = runner.run(&[input.view()]).unwrap().remove(0);
             assert_eq!(

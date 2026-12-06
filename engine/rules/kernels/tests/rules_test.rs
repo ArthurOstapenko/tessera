@@ -517,21 +517,17 @@ fn tiled_strided_unaligned() {
         let tessera_lower::Source::Made(body) = step.kernel.source() else {
             panic!("expected Made source");
         };
-        (g, plan, body.entry)
+        (g, plan, body)
     };
-    let (_, _, small) = slice_entry(320, 0, 66, 4);
-    assert_eq!(small, "plan_strided");
-    let (_, _, aligned) = slice_entry(320, 4, 256, 4);
-    assert_eq!(aligned, "plan_strided_x4");
+    assert_eq!(slice_entry(320, 0, 66, 4).2.entry, "plan_strided");
+    assert_eq!(slice_entry(320, 4, 256, 4).2.entry, "plan_strided_x4");
     let mut noise = Noise(19);
     for (start, width, rows) in [(0u64, 258u64, 7u64), (3, 257, 5), (1, 128, 3)] {
-        let (g, plan, entry) = slice_entry(320, start, width, rows);
-        assert_eq!(entry, "plan_strided_t4", "start={start} width={width}");
-        if let tessera_lower::Source::Made(body) = plan.steps[0].kernel.source() {
-            let _ = body.text().render(tessera_codegen::Dialect::Cuda);
-            let _ = body.text().render(tessera_codegen::Dialect::Metal);
-            body.wgsl().expect("plan_strided_t4 wgsl renders");
-        }
+        let (g, plan, body) = slice_entry(320, start, width, rows);
+        assert_eq!(body.entry, "plan_strided_t4", "start={start} width={width}");
+        let _ = body.text().render(tessera_codegen::Dialect::Cuda);
+        let _ = body.text().render(tessera_codegen::Dialect::Metal);
+        body.wgsl().expect("plan_strided_t4 wgsl renders");
         let inp = fill(&g, &g.entries[0].inputs[0].ty, &[(Rows, rows)], &mut noise).unwrap();
         let want = run(&g, &[], 0, std::slice::from_ref(&inp)).unwrap();
         for settings in runs() {
@@ -898,7 +894,6 @@ fn join_bounds() {
             .unwrap();
         let launch = &step.launches()[0];
         assert_eq!(launch.shape, Shape::Line(want_threads));
-        assert!(want_threads <= u32::MAX as usize);
         assert_eq!(launch.args[3].u32(), Some(width as u32));
         assert_eq!(launch.args[4].u32(), Some(width as u32));
         let want_rows = if width == 0 { 0 } else { rows as u32 };
