@@ -1,10 +1,8 @@
 // Packed varlen FlashAttention-2 kernels for CUDA and ROCm.
-
 #include <tessera/1/core>
+#include <tessera/1/mma>
 #include "rocm_flash.cuh"
-
 using namespace tessera;
-
 #if defined(TESSERA_CUDA) || defined(TESSERA_HIP)
 
 namespace {
@@ -52,35 +50,19 @@ TESSERA_FN u32 load_f16x2(const float* p) {
 }
 
 TESSERA_FN void mma_f16(float d[4], const u32 a[4], const u32 b[2]) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
-#else
-    asm("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
-        "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
-        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-        : "r"(a[0]), "r"(a[1]), "r"(b[0]));
-    asm("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
-        "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
-        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-        : "r"(a[2]), "r"(a[3]), "r"(b[1]));
-#endif
+    mma::mma_m16n8k16(d, a, b);
 }
 
 TESSERA_FN void ldm_x4(u32& r0, u32& r1, u32& r2, u32& r3, const void* ptr) {
-    u32 addr = static_cast<u32>(__cvta_generic_to_shared(ptr));
-    asm("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];"
-        : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
-        : "r"(addr));
+    u32 d[4];
+    mma::ldmatrix_x4(d, ptr);
+    r0 = d[0]; r1 = d[1]; r2 = d[2]; r3 = d[3];
 }
 
 TESSERA_FN void ldm_x4_t(u32& r0, u32& r1, u32& r2, u32& r3, const void* ptr) {
-    u32 addr = static_cast<u32>(__cvta_generic_to_shared(ptr));
-    asm("ldmatrix.sync.aligned.x4.trans.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];"
-        : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
-        : "r"(addr));
+    u32 d[4];
+    mma::ldmatrix_x4_trans(d, ptr);
+    r0 = d[0]; r1 = d[1]; r2 = d[2]; r3 = d[3];
 }
 
 #else

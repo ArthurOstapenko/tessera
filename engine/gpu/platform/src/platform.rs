@@ -305,6 +305,11 @@ impl Platform {
         self.row.is_some()
     }
 
+    /// The fp16 tile, if the table lists one.
+    pub fn fp16_tile(&self) -> Option<[usize; 3]> {
+        self.row.as_ref()?.fp16_tile
+    }
+
     /// The bf16 tile, if the table lists one.
     pub fn bf16_tile(&self) -> Option<[usize; 3]> {
         self.row.as_ref()?.bf16_tile

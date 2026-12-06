@@ -4,8 +4,13 @@
     "cuda sm_72*"
   ],
   "tile": null,
+  "fp16_tile": [
+    8,
+    8,
+    4
+  ],
   "check": [
     "sm_70"
   ],
-  "note": "Volta lacks mma.sync m16n8k8 and ldmatrix. The tf32 tile text needs 8.0."
+  "note": "Volta tensor cores take f16 m8n8k4 with f32 sums. TF32 and bf16 need 8.0."
 }

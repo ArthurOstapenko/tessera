@@ -15,12 +15,12 @@ using namespace tessera;
 #define CBF_EVICT 1
 #endif
 namespace {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-#define CBF_AMPERE 1
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+#define CBF_TC 1
 #else
-#define CBF_AMPERE 0
+#define CBF_TC 0
 #endif
-#if CBF_AMPERE
+#if CBF_TC
 // 128x256x32 3-stage dynamic SMEM: 73,728 B (72 KiB).
 union alignas(16) cbf_smem {
     struct { u32 sx[3][128][16]; u32 sw[3][256][16]; } k;
@@ -55,8 +55,13 @@ TESSERA_FN void cbf_mma_stage(
 }
 #if !defined(X_BF16)
 TESSERA_FN uint4 cbf_pk8(float4 a, float4 b) {
+#if __CUDA_ARCH__ >= 800
     return make_uint4(mma::f32x2_to_bf16x2(a.x, a.y), mma::f32x2_to_bf16x2(a.z, a.w),
                       mma::f32x2_to_bf16x2(b.x, b.y), mma::f32x2_to_bf16x2(b.z, b.w));
+#else
+    return make_uint4(prim::to_fp16x2(a.x, a.y), prim::to_fp16x2(a.z, a.w),
+                      prim::to_fp16x2(b.x, b.y), prim::to_fp16x2(b.z, b.w));
+#endif
 }
 TESSERA_FN void cbf_ld8_cs(const float* __restrict__ x, u32 row, u32 k, u32 kk, bool ok, float4& a, float4& b) {
     if (ok) {
@@ -69,15 +74,18 @@ TESSERA_FN void cbf_ld8_cs(const float* __restrict__ x, u32 row, u32 k, u32 kk, 
     }
 }
 #endif
+TESSERA_FN void cbf_cp16(void* dst, const void* src, bool pred) {
+    matmul::cp16_bf16(dst, src, pred);
+}
 TESSERA_FN void cbf_issue(
     cbf_smem& sm, u32 st, u32 si, const mma::x_t* __restrict__ xp,
     const u16* __restrict__ w0, const u16* __restrict__ w1, u32 k, u32 tr, u32 tc, u32 tsw, u32 okm) {
     u32 kk = (si << 5u) + (tc << 3u);
     bool kok = kk < k;
-    matmul::cp16(&sm.k.sw[st][tr][tsw], w0 + kk, (okm & 1u) && kok);
-    matmul::cp16(&sm.k.sw[st][tr + 128u][tsw], w1 + kk, (okm & 2u) && kok);
+    cbf_cp16(&sm.k.sw[st][tr][tsw], w0 + kk, (okm & 1u) && kok);
+    cbf_cp16(&sm.k.sw[st][tr + 128u][tsw], w1 + kk, (okm & 2u) && kok);
 #if defined(X_BF16)
-    matmul::cp16(&sm.k.sx[st][tr][tsw], xp + kk, (okm & 4u) && kok);
+    cbf_cp16(&sm.k.sx[st][tr][tsw], xp + kk, (okm & 4u) && kok);
 #else
     (void)xp;
 #endif
@@ -171,9 +179,9 @@ TESSERA_FN void cbf_reduce_run(
         prefill_epi_st4(out, other, off, b, acc, mode);
     }
 }
-#endif  // CBF_AMPERE
+#endif  // CBF_TC
 }  // namespace
-#if CBF_AMPERE
+#if CBF_TC
 #define CBF_BODY(LIVE, STUB) LIVE
 #else
 #define CBF_BODY(LIVE, STUB) STUB

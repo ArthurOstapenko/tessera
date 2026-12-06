@@ -1,8 +1,9 @@
 // Fused view-peeling BF16 stacked matmul (pipelined decode lanes/wide + 64x64x64 MMA).
-typedef unsigned char u8;
-typedef unsigned int u32;
-typedef unsigned long long u64;
-typedef unsigned short u16;
+#include <tessera/1/core>
+#include <tessera/1/mma>
+#include "common.cuh"
+
+#if defined(TESSERA_CUDA)
 
 #define SF_WARPS 8u
 #define SF_THREADS 256
@@ -27,41 +28,21 @@ typedef unsigned short u16;
 #define SF_MMA16_T_BLK 4
 #endif
 
-struct alignas(16) sf_p64_smem {
-    u32 x[64][36];
-    u32 w[64][36];
-};
-
-template <u32 BN>
-struct alignas(16) sf_p16_smem {
-    u32 x[16][36];
-    u32 w[BN][36];
-};
-
-static __device__ __forceinline__ float sf_warp_sum(float v) {
-#pragma unroll
-    for (u32 off = 16u; off > 0u; off >>= 1u) v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
-    return v;
-}
+struct alignas(16) sf_p64_smem { u32 x[64][36]; u32 w[64][36]; };
+template <u32 BN> struct alignas(16) sf_p16_smem { u32 x[16][36]; u32 w[BN][36]; };
 
 static __device__ __forceinline__ uint4 sf_ld_nc4(const void* p) {
-    u32 d0, d1, d2, d3;
-    asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];"
-                 : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3)
-                 : "l"(p));
-    return make_uint4(d0, d1, d2, d3);
+    u32 d[4];
+    mma::ld_nc_v4<true>(static_cast<const u8*>(p), d);
+    return make_uint4(d[0], d[1], d[2], d[3]);
 }
 
-static __device__ __forceinline__ uint2 sf_ld_nc2(const void* p) {
-    u32 d0, d1;
-    asm volatile("ld.global.nc.v2.u32 {%0,%1}, [%2];" : "=r"(d0), "=r"(d1) : "l"(p));
-    return make_uint2(d0, d1);
-}
-
-static __device__ __forceinline__ u32 sf_bf16x2(float lo, float hi) {
-    u32 out;
-    asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(out) : "f"(lo), "f"(hi));
-    return out;
+static __device__ __forceinline__ uint2 sf_mma_u2(uint2 v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    return v;
+#else
+    return make_uint2(mma::bf16x2_to_f16x2(v.x), mma::bf16x2_to_f16x2(v.y));
+#endif
 }
 
 static __device__ __forceinline__ u32 sf_prmt(u32 a, u32 b, u32 sel) {
@@ -70,37 +51,10 @@ static __device__ __forceinline__ u32 sf_prmt(u32 a, u32 b, u32 sel) {
     return out;
 }
 
-static __device__ __forceinline__ void sf_ldm_x4(u32 d[4], const void* p) {
-    u32 at = static_cast<u32>(__cvta_generic_to_shared(p));
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
-                 : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
-                 : "r"(at));
-}
+static __device__ __forceinline__ float sf_bf16_lo(u32 word) { return __uint_as_float(word << 16u); }
+static __device__ __forceinline__ float sf_bf16_hi(u32 word) { return __uint_as_float(word & 0xFFFF0000u); }
 
-static __device__ __forceinline__ void sf_ldm_x2(u32 d[2], const void* p) {
-    u32 at = static_cast<u32>(__cvta_generic_to_shared(p));
-    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];"
-                 : "=r"(d[0]), "=r"(d[1])
-                 : "r"(at));
-}
-
-static __device__ __forceinline__ void sf_mma_bf16(float d[4], const u32 a[4], const u32 b[2]) {
-    asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
-}
-
-static __device__ __forceinline__ float sf_bf16_lo(u32 word) {
-    return __uint_as_float(word << 16u);
-}
-
-static __device__ __forceinline__ float sf_bf16_hi(u32 word) {
-    return __uint_as_float(word & 0xFFFF0000u);
-}
-
-static __device__ __forceinline__ void sf_tr_pair(u32 w_sm[][36], u32 nc, u32 pair, uint2 p,
-                                                  uint2 q) {
+static __device__ __forceinline__ void sf_tr_pair(u32 w_sm[][36], u32 nc, u32 pair, uint2 p, uint2 q) {
     w_sm[nc][pair] = sf_prmt(p.x, q.x, 0x5410u);
     w_sm[nc + 1u][pair] = sf_prmt(p.x, q.x, 0x7632u);
     w_sm[nc + 2u][pair] = sf_prmt(p.y, q.y, 0x5410u);
@@ -108,10 +62,8 @@ static __device__ __forceinline__ void sf_tr_pair(u32 w_sm[][36], u32 nc, u32 pa
 }
 
 static __device__ __forceinline__ float sf_ld_x1(const u8* xb, u64 off, u32 x_bf16) {
-    if (x_bf16 != 0u) {
-        return __uint_as_float(u32(reinterpret_cast<const u16*>(xb)[off]) << 16u);
-    }
-    return reinterpret_cast<const float*>(xb)[off];
+    return x_bf16 ? __uint_as_float(u32(reinterpret_cast<const u16*>(xb)[off]) << 16u)
+                  : reinterpret_cast<const float*>(xb)[off];
 }
 
 static __device__ __forceinline__ float4 sf_ld_xf4(const u8* xb, u64 off, u32 x_bf16) {
@@ -124,23 +76,24 @@ static __device__ __forceinline__ float4 sf_ld_xf4(const u8* xb, u64 off, u32 x_
 
 static __device__ __forceinline__ uint2 sf_ld_xb4(const u8* xb, u64 off, u32 x_bf16) {
     if (x_bf16 != 0u) {
-        return *reinterpret_cast<const uint2*>(reinterpret_cast<const u16*>(xb) + off);
+        return sf_mma_u2(*reinterpret_cast<const uint2*>(reinterpret_cast<const u16*>(xb) + off));
     }
     float4 v = *reinterpret_cast<const float4*>(reinterpret_cast<const float*>(xb) + off);
-    return make_uint2(sf_bf16x2(v.x, v.y), sf_bf16x2(v.z, v.w));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    return make_uint2(mma::f32x2_to_bf16x2(v.x, v.y), mma::f32x2_to_bf16x2(v.z, v.w));
+#else
+    return make_uint2(prim::to_fp16x2(v.x, v.y), prim::to_fp16x2(v.z, v.w));
+#endif
 }
 
 static __device__ __forceinline__ void sf_st_out1(u8* ob, u64 off, u32 out_bf16, float v) {
-    if (out_bf16 != 0u) {
-        reinterpret_cast<u16*>(ob)[off] = static_cast<u16>(sf_bf16x2(v, 0.0f) & 0xFFFFu);
-    } else {
-        reinterpret_cast<float*>(ob)[off] = v;
-    }
+    if (out_bf16 != 0u) reinterpret_cast<u16*>(ob)[off] = mma::f32_to_bf16(v);
+    else reinterpret_cast<float*>(ob)[off] = v;
 }
 
 static __device__ __forceinline__ void sf_st_out2(u8* ob, u64 off, u32 out_bf16, float a, float b) {
     if (out_bf16 != 0u) {
-        *reinterpret_cast<u32*>(reinterpret_cast<u16*>(ob) + off) = sf_bf16x2(a, b);
+        *reinterpret_cast<u32*>(reinterpret_cast<u16*>(ob) + off) = mma::f32x2_to_bf16x2(a, b);
     } else {
         asm volatile("st.global.cs.v2.f32 [%0], {%1,%2};"
                      :: "l"(reinterpret_cast<float*>(ob) + off), "f"(a), "f"(b));
@@ -150,7 +103,7 @@ static __device__ __forceinline__ void sf_st_out2(u8* ob, u64 off, u32 out_bf16,
 static __device__ __forceinline__ void sf_st_out4(u8* ob, u64 off, u32 out_bf16, float4 s) {
     if (out_bf16 != 0u) {
         *reinterpret_cast<uint2*>(reinterpret_cast<u16*>(ob) + off) =
-            make_uint2(sf_bf16x2(s.x, s.y), sf_bf16x2(s.z, s.w));
+            make_uint2(mma::f32x2_to_bf16x2(s.x, s.y), mma::f32x2_to_bf16x2(s.z, s.w));
     } else {
         *reinterpret_cast<float4*>(reinterpret_cast<float*>(ob) + off) = s;
     }
@@ -200,15 +153,15 @@ static __device__ __forceinline__ void sf_p64_exec(const u8* xb, const u16* w_ba
 #pragma unroll
             for (u32 i = 0u; i < 4u; i++) {
                 u32 wr = n0 + xr + (i << 4u);
-                wv[i] = (wr < n) ? sf_ld_nc2(w_base + u64(wr) * w_stride + k0 + (xlane << 2u))
+                wv[i] = (wr < n) ? sf_mma_u2(fg_ld_nc2(w_base + u64(wr) * w_stride + k0 + (xlane << 2u)))
                                  : make_uint2(0u, 0u);
             }
         } else {
 #pragma unroll
             for (u32 d = 0u; d < 2u; d++) {
                 u32 ke = k0 + ((xr + (d << 4u)) << 1u);
-                wv[d << 1u] = sf_ld_nc2(w2 + u64(ke) * step4 + col4);
-                wv[(d << 1u) + 1u] = sf_ld_nc2(w2 + u64(ke + 1u) * step4 + col4);
+                wv[d << 1u] = sf_mma_u2(fg_ld_nc2(w2 + u64(ke) * step4 + col4));
+                wv[(d << 1u) + 1u] = sf_mma_u2(fg_ld_nc2(w2 + u64(ke + 1u) * step4 + col4));
             }
         }
     };
@@ -239,13 +192,13 @@ static __device__ __forceinline__ void sf_p64_exec(const u8* xb, const u16* w_ba
         for (u32 ks = 0u; ks < 4u; ks++) {
             u32 koff = ks << 3u;
             u32 a0[4], a1[4], b[4];
-            sf_ldm_x4(a0, &sm.x[a_r0][koff + a_c]);
-            sf_ldm_x4(a1, &sm.x[a_r0 + 16u][koff + a_c]);
-            sf_ldm_x4(b, &sm.w[b_r][koff + b_c]);
-            sf_mma_bf16(acc[0][0], a0, b);
-            sf_mma_bf16(acc[0][1], a0, b + 2u);
-            sf_mma_bf16(acc[1][0], a1, b);
-            sf_mma_bf16(acc[1][1], a1, b + 2u);
+            mma::ldmatrix_x4(a0, &sm.x[a_r0][koff + a_c]);
+            mma::ldmatrix_x4(a1, &sm.x[a_r0 + 16u][koff + a_c]);
+            mma::ldmatrix_x4(b, &sm.w[b_r][koff + b_c]);
+            dl_mma_bf16(acc[0][0], a0, b);
+            dl_mma_bf16(acc[0][1], a0, b + 2u);
+            dl_mma_bf16(acc[1][0], a1, b);
+            dl_mma_bf16(acc[1][1], a1, b + 2u);
         }
         if (more) {
             __syncthreads();
@@ -302,7 +255,7 @@ extern "C" __global__ __launch_bounds__(SF_THREADS, SF_LANES_BLK) void tessera_s
     }
     u64 ob = u64(batch) * out_bstep + u64(r0) * out_rstep + col;
     for (u32 r = 0u; r < nr; r++) {
-        float tot = sf_warp_sum(sum[r]);
+        float tot = fg_warp_sum(sum[r]);
         if (lane == 0u) sf_st_out1(out, ob + u64(r) * out_rstep, out_bf16, tot);
     }
 }
@@ -326,10 +279,10 @@ extern "C" __global__ __launch_bounds__(SF_THREADS, SF_WIDE_BLK) void tessera_sf
     float4 acc[4] = {make_float4(0.f, 0.f, 0.f, 0.f), make_float4(0.f, 0.f, 0.f, 0.f),
                      make_float4(0.f, 0.f, 0.f, 0.f), make_float4(0.f, 0.f, 0.f, 0.f)};
     if (grp < k) {
-        uint2 nxt = sf_ld_nc2(w2 + u64(grp) * step4 + col4);
+        uint2 nxt = fg_ld_nc2(w2 + u64(grp) * step4 + col4);
         for (u32 i = grp; i < k; i += SF_WARPS) {
             uint2 cur = nxt;
-            if (i + SF_WARPS < k) nxt = sf_ld_nc2(w2 + u64(i + SF_WARPS) * step4 + col4);
+            if (i + SF_WARPS < k) nxt = fg_ld_nc2(w2 + u64(i + SF_WARPS) * step4 + col4);
             float w0 = sf_bf16_lo(cur.x);
             float w1 = sf_bf16_hi(cur.x);
             float w2f = sf_bf16_lo(cur.y);
@@ -437,18 +390,18 @@ static __device__ __forceinline__ void sf_p16_exec(
     auto fetch = [&](u32 k0) {
         sf_p16_ld_x(xb, r0 + xr, rows, x_rstep, k0, x8, x_bf16, xv0, xv1);
         if constexpr (!TRANSPOSED) {
-            wn_v[0] = (n0 + xr < n) ? sf_ld_nc4(wb + u64(n0 + xr) * w_stride + k0 + (x8 << 3u))
+            wn_v[0] = (n0 + xr < n) ? dl_bf16_u4(sf_ld_nc4(wb + u64(n0 + xr) * w_stride + k0 + (x8 << 3u)))
                                     : make_uint4(0u, 0u, 0u, 0u);
             wn_v[1] = (n0 + xr + 16u < n)
-                          ? sf_ld_nc4(wb + u64(n0 + xr + 16u) * w_stride + k0 + (x8 << 3u))
+                          ? dl_bf16_u4(sf_ld_nc4(wb + u64(n0 + xr + 16u) * w_stride + k0 + (x8 << 3u)))
                           : make_uint4(0u, 0u, 0u, 0u);
         } else {
             u32 col4 = (n0 >> 2u) + xl, step4 = w_stride >> 2u;
 #pragma unroll
             for (u32 d = 0u; d < 4u; d++) {
                 u32 ke = k0 + ((kp + (d << 3u)) << 1u);
-                wt_v[d << 1u] = sf_ld_nc2(w2 + u64(ke) * step4 + col4);
-                wt_v[(d << 1u) + 1u] = sf_ld_nc2(w2 + u64(ke + 1u) * step4 + col4);
+                wt_v[d << 1u] = sf_mma_u2(fg_ld_nc2(w2 + u64(ke) * step4 + col4));
+                wt_v[(d << 1u) + 1u] = sf_mma_u2(fg_ld_nc2(w2 + u64(ke + 1u) * step4 + col4));
             }
         }
     };
@@ -472,16 +425,16 @@ static __device__ __forceinline__ void sf_p16_exec(
 #pragma unroll
         for (u32 ks = 0u; ks < 4u; ks++) {
             u32 koff = ks << 3u, a[4];
-            sf_ldm_x4(a, &sm.x[lane & 15u][koff + ((lane >> 4u) << 2u)]);
+            mma::ldmatrix_x4(a, &sm.x[lane & 15u][koff + ((lane >> 4u) << 2u)]);
             if constexpr (!TRANSPOSED) {
                 u32 b[2];
-                sf_ldm_x2(b, &sm.w[b_r][koff + (((lane >> 3u) & 1u) << 2u)]);
-                sf_mma_bf16(acc[0], a, b);
+                mma::ldmatrix_x2(b, &sm.w[b_r][koff + (((lane >> 3u) & 1u) << 2u)]);
+                dl_mma_bf16(acc[0], a, b);
             } else {
                 u32 b[4];
-                sf_ldm_x4(b, &sm.w[b_r][koff + (((lane >> 3u) & 1u) << 2u)]);
-                sf_mma_bf16(acc[0], a, b);
-                sf_mma_bf16(acc[1], a, b + 2u);
+                mma::ldmatrix_x4(b, &sm.w[b_r][koff + (((lane >> 3u) & 1u) << 2u)]);
+                dl_mma_bf16(acc[0], a, b);
+                dl_mma_bf16(acc[1], a, b + 2u);
             }
         }
         if (k0 + 64u < k) {
@@ -514,3 +467,5 @@ extern "C" __global__ __launch_bounds__(SF_MMA16_THREADS, SF_MMA16_T_BLK) void t
     sf_p16_exec<true>(x, w, out, rows, n, k, block, first, k_step, x_bstep, x_rstep, x_off,
                       out_bstep, out_rstep, x_bf16, out_bf16, sm);
 }
+
+#endif

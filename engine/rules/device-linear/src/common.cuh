@@ -5,19 +5,37 @@ using namespace tessera;
 #if defined(TESSERA_CUDA)
 
 static __device__ __forceinline__ void dl_mma_bf16(float d[4], const u32 a[4], const u32 b[2]) {
+    mma::mma_staged_m16n8k16(d, a, b);
+}
+
+static __device__ __forceinline__ uint4 dl_bf16_u4(uint4 v) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+    return v;
 #else
-    (void)d; (void)a; (void)b;
+    return make_uint4(mma::bf16x2_to_f16x2(v.x), mma::bf16x2_to_f16x2(v.y),
+                      mma::bf16x2_to_f16x2(v.z), mma::bf16x2_to_f16x2(v.w));
+#endif
+}
+
+static __device__ __forceinline__ void dl_hilo2(float2 v, u32& hi, u32& lo) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    hi = mma::f32x2_to_bf16x2(v.x, v.y);
+    lo = mma::f32x2_to_bf16x2(v.x - __uint_as_float(hi << 16u),
+                              v.y - __uint_as_float(hi & 0xFFFF0000u));
+#else
+    hi = prim::to_fp16x2(v.x, v.y);
+    lo = prim::to_fp16x2(v.x - mma::f16_to_f32(hi & 0xFFFFu),
+                         v.y - mma::f16_to_f32(hi >> 16u));
 #endif
 }
 
 #if defined(X_BF16)
 static __device__ __forceinline__ void dl_stage_bf16_x4(const u16* xp, bool ok, u32* dst_h) {
-    *reinterpret_cast<uint2*>(dst_h) = ok ? *reinterpret_cast<const uint2*>(xp) : make_uint2(0u, 0u);
+    uint2 v = ok ? *reinterpret_cast<const uint2*>(xp) : make_uint2(0u, 0u);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    if (ok) v = make_uint2(mma::bf16x2_to_f16x2(v.x), mma::bf16x2_to_f16x2(v.y));
+#endif
+    *reinterpret_cast<uint2*>(dst_h) = v;
 }
 #else
 static __device__ __forceinline__ void dl_stage_bf16_x4(const float* xp, bool ok, u32* dst_h,
@@ -25,14 +43,8 @@ static __device__ __forceinline__ void dl_stage_bf16_x4(const float* xp, bool ok
     uint2 hi = make_uint2(0u, 0u), lo = make_uint2(0u, 0u);
     if (ok) {
         float4 xv = *reinterpret_cast<const float4*>(xp);
-        u32 h0 = mma::f32x2_to_bf16x2(xv.x, xv.y);
-        u32 h1 = mma::f32x2_to_bf16x2(xv.z, xv.w);
-        hi = make_uint2(h0, h1);
-        lo = make_uint2(
-            mma::f32x2_to_bf16x2(xv.x - __uint_as_float(h0 << 16u),
-                                     xv.y - __uint_as_float(h0 & 0xFFFF0000u)),
-            mma::f32x2_to_bf16x2(xv.z - __uint_as_float(h1 << 16u),
-                                     xv.w - __uint_as_float(h1 & 0xFFFF0000u)));
+        dl_hilo2(make_float2(xv.x, xv.y), hi.x, lo.x);
+        dl_hilo2(make_float2(xv.z, xv.w), hi.y, lo.y);
     }
     *reinterpret_cast<uint2*>(dst_h) = hi;
     *reinterpret_cast<uint2*>(dst_l) = lo;
@@ -180,8 +192,8 @@ static __device__ __forceinline__ void fg_bf16_mm(const mma::x_t* x, const u16* 
 #endif
             }
         }
-        *reinterpret_cast<uint4*>(&sm.u.sw[warp][g][t << 2]) = cur0;
-        *reinterpret_cast<uint4*>(&sm.u.sw[warp][g][16u + (t << 2)]) = cur1;
+        *reinterpret_cast<uint4*>(&sm.u.sw[warp][g][t << 2]) = dl_bf16_u4(cur0);
+        *reinterpret_cast<uint4*>(&sm.u.sw[warp][g][16u + (t << 2)]) = dl_bf16_u4(cur1);
         prim::block_sync();
         if (k0 + BK < k_end) {
             cur0 = fg_ld_nc4(wr + k0 + BK + (t << 3));
@@ -237,16 +249,15 @@ static __device__ __forceinline__ void fg_bf16_load_row(
 #if defined(X_BF16)
     ah0 = *reinterpret_cast<const u32*>(xp);
     ah2 = *reinterpret_cast<const u32*>(xp + 8u);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    ah0 = mma::bf16x2_to_f16x2(ah0);
+    ah2 = mma::bf16x2_to_f16x2(ah2);
+#endif
     (void)al0;
     (void)al2;
 #else
-    float2 v0 = mma::load_x2(xp), v1 = mma::load_x2(xp + 8u);
-    ah0 = mma::f32x2_to_bf16x2(v0.x, v0.y);
-    ah2 = mma::f32x2_to_bf16x2(v1.x, v1.y);
-    al0 = mma::f32x2_to_bf16x2(v0.x - __uint_as_float(ah0 << 16u),
-                                   v0.y - __uint_as_float(ah0 & 0xFFFF0000u));
-    al2 = mma::f32x2_to_bf16x2(v1.x - __uint_as_float(ah2 << 16u),
-                                   v1.y - __uint_as_float(ah2 & 0xFFFF0000u));
+    dl_hilo2(mma::load_x2(xp), ah0, al0);
+    dl_hilo2(mma::load_x2(xp + 8u), ah2, al2);
 #endif
 }
 
@@ -275,10 +286,10 @@ static __device__ __forceinline__ void fg_bf16_coal16(
     u32 row0 = r0 + g, row1 = r0 + g + 8u;
     for (u32 k0 = k_begin; k0 < k_end; k0 += 256u) {
         if (k0 > k_begin) prim::block_sync();
-        *reinterpret_cast<uint4*>(&sm.sw[r_base][lane << 2]) = cur0;
-        *reinterpret_cast<uint4*>(&sm.sw[r_base + 1u][lane << 2]) = cur1;
-        *reinterpret_cast<uint4*>(&sm.sw[r_base + 2u][lane << 2]) = cur2;
-        *reinterpret_cast<uint4*>(&sm.sw[r_base + 3u][lane << 2]) = cur3;
+        *reinterpret_cast<uint4*>(&sm.sw[r_base][lane << 2]) = dl_bf16_u4(cur0);
+        *reinterpret_cast<uint4*>(&sm.sw[r_base + 1u][lane << 2]) = dl_bf16_u4(cur1);
+        *reinterpret_cast<uint4*>(&sm.sw[r_base + 2u][lane << 2]) = dl_bf16_u4(cur2);
+        *reinterpret_cast<uint4*>(&sm.sw[r_base + 3u][lane << 2]) = dl_bf16_u4(cur3);
         prim::block_sync();
         if (k0 + 256u < k_end) {
             const u16* wn = wr + k0 + 256u;

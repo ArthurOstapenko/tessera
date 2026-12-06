@@ -229,7 +229,7 @@ fn lowering_report_diagnostics() {
     assert!(r.has_fallbacks());
     let msg = r.format(10);
     assert!(
-        msg.contains("fast_mm") && msg.contains("requires bf16 tensor tiles"),
+        msg.contains("fast_mm") && msg.contains("requires fp16 tensor tiles"),
         "{msg}"
     );
     assert!(!exp(&g_unaligned, 1, &dev_of(metal, mxfp8)).has_fallbacks());

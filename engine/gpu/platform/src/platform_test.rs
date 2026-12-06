@@ -33,11 +33,22 @@ fn table_resolves() {
     assert_eq!(bf16("rocm gfx1151"), None);
     let fp16 = |id: &str| row_for(id).and_then(|r| r.fp16_tile);
     assert_eq!(fp16("cuda sm_75"), Some([16, 8, 8]));
-    assert_eq!(fp16("cuda sm_70"), None);
+    assert_eq!(fp16("cuda sm_70"), Some([8, 8, 4]));
     assert_eq!(fp16("cuda sm_121"), Some([16, 8, 16]));
     let mxfp8 = |id: &str| row_for(id).and_then(|r| r.mxfp8_tile);
     assert_eq!(mxfp8("cuda sm_121"), Some([16, 8, 32]));
     assert_eq!(mxfp8("cuda sm_100"), None);
+
+    for row in rows()
+        .into_iter()
+        .filter(|r| r.matches.iter().any(|m| m.starts_with("cuda")))
+    {
+        assert!(
+            !row.bf16_tile.is_some() || row.fp16_tile.is_some(),
+            "{:?}",
+            row.matches
+        );
+    }
     assert_eq!(mxfp8("cuda sm_90"), None);
     assert!(row_for("cuda sm_89").is_some_and(|r| !r.pdl));
     assert!(row_for("cuda sm_121").is_some_and(|r| !r.pinned));

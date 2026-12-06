@@ -201,7 +201,9 @@ fn packed_matches_cpu() {
                 if rule == "cpu_attend" && settings.gpu().is_some() {
                     continue;
                 }
-                let device = Device::guess(&settings).favoring(rule);
+                let device = Device::guess(&settings)
+                    .favoring(rule)
+                    .requiring_favored(true);
                 let Ok(plan) = lower(&g, 0, &[(Rows, rows as u64)], &device) else {
                     continue;
                 };

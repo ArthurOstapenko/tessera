@@ -163,7 +163,6 @@ fn cuda_src(p: &Plan) -> (&'static str, &'static str) {
     };
     (entry, text[Backend::Cuda])
 }
-
 #[test]
 fn stacked_fused_variants() {
     let dev = dev_on(cuda_plat("sm_121"), true);
@@ -187,7 +186,6 @@ fn stacked_fused_variants() {
         assert_eq!((ls.len(), threads, ls[0].args.len()), (1, thr, args));
     }
 }
-
 #[test]
 fn stacked_fused_guards() {
     let g_p = stacked_graph((16, 128, 512, 512, 0, false, true, false, F32));
@@ -216,7 +214,6 @@ fn stacked_fused_guards() {
         assert!(!has_fused(&plan_at(&stacked_graph(s), 64, &dev)));
     }
 }
-
 #[test]
 fn stacked_fused_precision() {
     let base = dev_on(cuda_plat("sm_121"), false);
@@ -317,7 +314,6 @@ fn stacked_fused_overflow() {
         assert!(!has_fused(&plan_at(&g, rows, &dev)));
     }
 }
-
 #[test]
 fn stacked_fused_knobs() {
     for (sfx, name, lo, hi, def) in [
@@ -387,12 +383,9 @@ fn stacked_fused_knobs() {
 
 #[test]
 fn stacked_fused_parity() {
-    let Some((set, plat)) = cuda_platform() else {
+    let Some((set, plat)) = cuda_platform().filter(|(_, p)| p.fp16_tile().is_some()) else {
         return;
     };
-    if plat.bf16_tile().is_none() {
-        return;
-    }
     let base = dev_on(plat, true);
     let mut rng = Noise(0x57AC_F05E);
     let check = |s: Spec, rows: u64, sp: &[&str], bar: &[&str], want: &str, r: &mut Noise| {

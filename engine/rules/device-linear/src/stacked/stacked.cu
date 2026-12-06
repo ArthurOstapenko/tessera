@@ -1,7 +1,6 @@
 #include <tessera/1/core>
 #include <tessera/1/mma>
-
-using namespace tessera;
+#include "common.cuh"
 
 #if defined(TESSERA_CUDA)
 
@@ -25,71 +24,36 @@ static __device__ __forceinline__ uint4 st_ld_nc4(const void* p) {
     return __ldg(reinterpret_cast<const uint4*>(p));
 }
 
-static __device__ __forceinline__ u32 st_bf16x2(float lo, float hi) {
-    u32 out;
-    asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(out) : "f"(lo), "f"(hi));
-    return out;
-}
-
-static __device__ __forceinline__ void st_mma_bf16(float d[4], const u32 a[4], const u32 b[2]) {
-    asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
-}
-
 static __device__ __forceinline__ void st_stacked_x_bf16(
     const mma::x_t* xb, u32 r0, u32 rows, u32 x_rs, u32 k0, u32 r, u32 xc, u32 xw,
     u32 (*sxh)[18], u32 (*sxl)[18]) {
+    const mma::x_t* xp = xb + u64(r0 + r) * x_rs + k0 + xc;
 #if defined(X_BF16)
     (void)sxl;
-    *reinterpret_cast<uint2*>(&sxh[r][xw]) = (r0 + r < rows)
-        ? *reinterpret_cast<const uint2*>(xb + u64(r0 + r) * x_rs + k0 + xc)
-        : make_uint2(0u, 0u);
+    dl_stage_bf16_x4(xp, r0 + r < rows, &sxh[r][xw]);
 #else
-    if (r0 + r < rows) {
-        float4 xv = *reinterpret_cast<const float4*>(xb + u64(r0 + r) * x_rs + k0 + xc);
-        u32 h0 = st_bf16x2(xv.x, xv.y), h1 = st_bf16x2(xv.z, xv.w);
-        u32 l0 = st_bf16x2(xv.x - __uint_as_float(h0 << 16u),
-                           xv.y - __uint_as_float(h0 & 0xFFFF0000u));
-        u32 l1 = st_bf16x2(xv.z - __uint_as_float(h1 << 16u),
-                           xv.w - __uint_as_float(h1 & 0xFFFF0000u));
-        *reinterpret_cast<uint2*>(&sxh[r][xw]) = make_uint2(h0, h1);
-        *reinterpret_cast<uint2*>(&sxl[r][xw]) = make_uint2(l0, l1);
-    } else {
-        *reinterpret_cast<uint2*>(&sxh[r][xw]) = make_uint2(0u, 0u);
-        *reinterpret_cast<uint2*>(&sxl[r][xw]) = make_uint2(0u, 0u);
-    }
+    dl_stage_bf16_x4(xp, r0 + r < rows, &sxh[r][xw], &sxl[r][xw]);
 #endif
 }
 
 template <u32 SW_STRIDE>
 static __device__ __forceinline__ void st_stacked_w_t(u16 (*sw)[SW_STRIDE], u32 wc, u32 wk,
                                                       uint4 cur) {
-    sw[wc + 0u][wk] = static_cast<u16>(cur.x);
-    sw[wc + 1u][wk] = static_cast<u16>(cur.x >> 16u);
-    sw[wc + 2u][wk] = static_cast<u16>(cur.y);
-    sw[wc + 3u][wk] = static_cast<u16>(cur.y >> 16u);
-    sw[wc + 4u][wk] = static_cast<u16>(cur.z);
-    sw[wc + 5u][wk] = static_cast<u16>(cur.z >> 16u);
-    sw[wc + 6u][wk] = static_cast<u16>(cur.w);
-    sw[wc + 7u][wk] = static_cast<u16>(cur.w >> 16u);
+    sw[wc + 0u][wk] = u16(cur.x); sw[wc + 1u][wk] = u16(cur.x >> 16u);
+    sw[wc + 2u][wk] = u16(cur.y); sw[wc + 3u][wk] = u16(cur.y >> 16u);
+    sw[wc + 4u][wk] = u16(cur.z); sw[wc + 5u][wk] = u16(cur.z >> 16u);
+    sw[wc + 6u][wk] = u16(cur.w); sw[wc + 7u][wk] = u16(cur.w >> 16u);
 }
 
 static __device__ __forceinline__ void st_stacked_a(const u32 (*sxh)[18], const u32 (*sxl)[18],
                                                     u32 row, u32 off, u32 ah[4], u32 al[4]) {
-    ah[0] = sxh[row][off];
-    ah[1] = sxh[row + 8u][off];
-    ah[2] = sxh[row][off + 4u];
-    ah[3] = sxh[row + 8u][off + 4u];
+    ah[0] = sxh[row][off]; ah[1] = sxh[row + 8u][off];
+    ah[2] = sxh[row][off + 4u]; ah[3] = sxh[row + 8u][off + 4u];
 #if !defined(X_BF16)
-    al[0] = sxl[row][off];
-    al[1] = sxl[row + 8u][off];
-    al[2] = sxl[row][off + 4u];
-    al[3] = sxl[row + 8u][off + 4u];
+    al[0] = sxl[row][off]; al[1] = sxl[row + 8u][off];
+    al[2] = sxl[row][off + 4u]; al[3] = sxl[row + 8u][off + 4u];
 #else
-    (void)sxl;
-    (void)al;
+    (void)sxl; (void)al;
 #endif
 }
 
@@ -116,9 +80,9 @@ static __device__ __forceinline__ void st_mma_tile(
     float acc[4], const u32 ah[4], const u32 al[4], const u16 (*sw)[SW_STRIDE], u32 col, u32 wk0) {
     u32 b[2] = {*reinterpret_cast<const u32*>(&sw[col][wk0]),
                 *reinterpret_cast<const u32*>(&sw[col][wk0 + 8u])};
-    st_mma_bf16(acc, ah, b);
+    dl_mma_bf16(acc, ah, b);
 #if !defined(X_BF16)
-    st_mma_bf16(acc, al, b);
+    dl_mma_bf16(acc, al, b);
 #else
     (void)al;
 #endif
@@ -173,7 +137,7 @@ extern "C" __global__ __launch_bounds__(ST_WIDE_THREADS, ST_WIDE_BLK) void tesse
     uint4 cur = st_ld_nc4<true>(wb + u64(wk) * k_step);
     for (u32 k0 = 0u; k0 < k; k0 += 32u) {
         st_stacked_x_bf16(xb, r0, rows, x_rs, k0, xr, xc, xw, sm.sxh, st_sxl(sm));
-        st_stacked_w_t(sm.sw, wc, wk, cur);
+        st_stacked_w_t(sm.sw, wc, wk, dl_bf16_u4(cur));
         prim::block_sync();
         if (k0 + 32u < k) {
             cur = st_ld_nc4<true>(wb + u64(k0 + 32u + wk) * k_step);
@@ -240,9 +204,9 @@ static __device__ __forceinline__ void st_stacked_64(
             st_stacked_x_bf16(xb, r0, rows, x_rs, k0, xr0 + dr, xc, xw, sm.k.sxh, st_sxl(sm.k));
         }
         if constexpr (TRANSPOSED) {
-            st_stacked_w_t(sm.k.sw, wc, wk, cur);
+            st_stacked_w_t(sm.k.sw, wc, wk, dl_bf16_u4(cur));
         } else {
-            *reinterpret_cast<uint4*>(&sm.k.sw[wr_r][wr_c]) = cur;
+            *reinterpret_cast<uint4*>(&sm.k.sw[wr_r][wr_c]) = dl_bf16_u4(cur);
         }
         prim::block_sync();
         if (k0 + 32u < k) {

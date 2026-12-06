@@ -122,7 +122,7 @@ pub(crate) fn check_bounds(
     accepts = bf_accepts,
     emits = x_accepts(self.y_bf16, form),
     needs = Needs {
-        bf16_tile: true,
+        fp16_tile: true,
         dynamic_shared: SMEM_BYTES,
         ..needs(Backend::Cuda, 0, 512)
     },

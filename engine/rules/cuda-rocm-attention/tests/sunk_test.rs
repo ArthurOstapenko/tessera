@@ -133,7 +133,6 @@ fn rocm_sunk_selection() {
     let p_dec = lower(&g_fused, 0, &[(Context, 512), (Rows, 4)], &dev).unwrap();
     assert!(p_dec.steps.iter().all(|s| s.kernel.name() != r));
 }
-
 fn run_sunk_parity(
     backend: Backend,
     want_name: &str,

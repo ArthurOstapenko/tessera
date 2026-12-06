@@ -280,11 +280,7 @@ TESSERA_FN u32 prmt(u32 a, u32 b, u32 sel) {
     return out;
 }
 
-TESSERA_FN u32 ld_nc_u32(const u8* p) {
-    u32 out;
-    asm volatile("ld.global.nc.L1::no_allocate.u32 %0, [%1];" : "=r"(out) : "l"(p));
-    return out;
-}
+// `ld_nc_u32` lives in `tessera::mma`.
 
 TESSERA_FN float4 ld_cg_f4(const float* p) {
     float4 out;
@@ -847,47 +843,51 @@ TESSERA_FN void act_frag(const float* buf, u32 n, u32 ks, u32 lane, u32 b[2]) {
 }
 
 // Decodes one 64-tile block (`K2`) into `NT` MMA tiles.
-template <u32 K2, u32 BOOK, u32 NT>
+template <u32 K2, u32 BOOK, u32 NT, typename Acc>
 TESSERA_FN void blk_mma_k2(const u32* wtiles, const u32* xb, u32 xts, u32 j, const word_map& wm,
-                           float acc[NT][4]) {
+                           Acc* acc) {
     constexpr u32 TW = 4u * K2;
 #pragma unroll
     for (u32 u = 0u; u < 8u; u++) {
-        u32 fa[4];
-        decode_tile_k2<K2, BOOK>(wtiles + (u * 8u + j) * TW, wm, fa);
+        u32 fa[4]; decode_tile_k2<K2, BOOK>(wtiles + (u * 8u + j) * TW, wm, fa);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+        sm70_btab_mma<NT>(fa, xb, xts, u * 64u, threadIdx.x & 31u, acc);
+#else
 #pragma unroll
         for (u32 ti = 0u; ti < NT; ti++) {
             uint2 b2 = *reinterpret_cast<const uint2*>(xb + ti * xts + u * 64u);
-            u32 fb[2] = {b2.x, b2.y};
-            mma_m16n8k16(acc[ti], fa, fb);
+            u32 fb[2] = {b2.x, b2.y}; mma_m16n8k16(acc[ti], fa, fb);
         }
+#endif
     }
 }
 
 // Decodes one staged 64-tile block into `NT` MMA tiles.
-template <u32 K, u32 BOOK, u32 NT>
+template <u32 K, u32 BOOK, u32 NT, typename Acc>
 TESSERA_FN void blk_mma(const u32* wtiles, const u32* xb, u32 xts, u32 j, u32 lane,
-                        const word_map& wm, float acc[NT][4]) {
+                        const word_map& wm, Acc* acc) {
     constexpr u32 TW = 8u * K;
 #pragma unroll
     for (u32 u = 0u; u < 8u; u++) {
-        u32 raw = (K == 4u || lane < TW) ? wtiles[(u * 8u + j) * TW + lane] : 0u;
-        u32 fa[4];
+        u32 raw = (K == 4u || lane < TW) ? wtiles[(u * 8u + j) * TW + lane] : 0u, fa[4];
         decode_word<K, BOOK>(raw, wm, fa);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+        sm70_btab_mma<NT>(fa, xb, xts, u * 64u, lane, acc);
+#else
 #pragma unroll
         for (u32 ti = 0u; ti < NT; ti++) {
             uint2 b2 = *reinterpret_cast<const uint2*>(xb + ti * xts + u * 64u);
-            u32 fb[2] = {b2.x, b2.y};
-            mma_m16n8k16(acc[ti], fa, fb);
+            u32 fb[2] = {b2.x, b2.y}; mma_m16n8k16(acc[ti], fa, fb);
         }
+#endif
     }
 }
 
 // Streams `nb` 64-tile blocks (`K2`) through shared memory.
-template <u32 K2, u32 BOOK, u32 NT, bool EVICT = false>
+template <u32 K2, u32 BOOK, u32 NT, bool EVICT = false, typename Acc>
 TESSERA_FN void blk_stream_k2(const u8*& gb, u64 sG, u32 c0, u32 nb, u32 total, u32 tid, u32 j,
                               bool aligned, const word_map& wm, u32 nw[8], u32* wtiles,
-                              const u32* xb, u32 xts, float acc[NT][4]) {
+                              const u32* xb, u32 xts, Acc* acc) {
     for (u32 g = 0u; g < nb; g++) {
         if (g > 0u) prim::block_sync();
         blk_store_k2<K2>(nw, tid, wtiles);
@@ -902,10 +902,10 @@ TESSERA_FN void blk_stream_k2(const u8*& gb, u64 sG, u32 c0, u32 nb, u32 total, 
 }
 
 // Streams `nb` 64-tile blocks through shared memory into MMA.
-template <u32 K, u32 BOOK, u32 NT, bool EVICT = false>
+template <u32 K, u32 BOOK, u32 NT, bool EVICT = false, typename Acc>
 TESSERA_FN void blk_stream(const u8*& gb, u64 sG, u32 c0, u32 nb, u32 total, u32 tid, u32 j,
                            u32 lane, bool aligned, const word_map& wm, u32 nw[8], u32* wtiles,
-                           const u32* xb, u32 xts, float acc[NT][4]) {
+                           const u32* xb, u32 xts, Acc* acc) {
     for (u32 g = 0u; g < nb; g++) {
         if (g > 0u) prim::block_sync();
         blk_store<K>(nw, tid, wtiles);

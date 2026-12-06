@@ -175,11 +175,11 @@ fn check_guards() {
     );
 
     let small_smem = cuda_plat("sm_121", "NVIDIA GB10", 48 * 1024);
-    let mut no_bf16 = cuda_plat("sm_75", "NVIDIA T4", 99 * 1024);
-    if let Some(row) = no_bf16.row.as_mut() {
-        row.bf16_tile = None;
+    let mut no_fp16 = cuda_plat("sm_61", "NVIDIA P40", 99 * 1024);
+    if let Some(row) = no_fp16.row.as_mut() {
+        row.fp16_tile = None;
     }
-    for unsupported in [small_smem, no_bf16] {
+    for unsupported in [small_smem, no_fp16] {
         let dev_bad = Device::guess(&settings)
             .on(unsupported)
             .pinned(pins_bf(BF16_FORM, BF16_FORM))
@@ -354,7 +354,7 @@ fn bf16_n256_cuda_parity() {
         return;
     };
     let supports_n256 =
-        platform.bf16_tile().is_some() && platform.limits.dynamic_group_bytes >= 73_728;
+        platform.fp16_tile().is_some() && platform.limits.dynamic_group_bytes >= 73_728;
     if !supports_n256 {
         let dev = Device::guess(&settings)
             .pinned(pins_bf(F32_FORM, F32_FORM))

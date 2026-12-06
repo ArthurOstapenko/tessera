@@ -40,7 +40,7 @@ fn pf_device(plat: &Platform, fname: &str, bf16: bool, compute: Compute) -> Devi
 
 fn live_gpu() -> Option<GpuCtx> {
     let ctx = live_cuda()?;
-    ctx.1.row.as_ref()?.bf16_tile?;
+    ctx.1.row.as_ref()?.fp16_tile?;
     Some(ctx)
 }
 
@@ -776,7 +776,8 @@ fn pf_one_slot() {
     let has = |p: &tessera_lower::Plan, nm: &str| p.steps.iter().any(|s| s.kernel.name() == nm);
     assert!(has(&off, "picked_trellis_prep2") && !has(&off, "picked_trellis_prep"));
     assert!(has(&on, "picked_trellis_prep") && !has(&on, "picked_trellis_prep2"));
-    let Some(ctx) = live_gpu() else {
+    let Some(ctx) = live_gpu().filter(|c| c.1.row.as_ref().is_some_and(|r| r.mxfp8_tile.is_some()))
+    else {
         return;
     };
     let picks: Vec<u32> = (0..rows * 4)

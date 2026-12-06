@@ -60,7 +60,6 @@ fn uneven_picks() -> Vec<u32> {
     }
     mixed
 }
-
 #[test]
 fn rows_bounds_lowering() {
     let limits = Limits {

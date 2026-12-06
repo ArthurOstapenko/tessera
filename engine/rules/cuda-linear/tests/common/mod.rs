@@ -37,6 +37,7 @@ pub fn cuda_host(
     if let Some(row) = p.row.as_mut() {
         if bf16 {
             row.bf16_tile = Some([16, 8, 16]);
+            row.fp16_tile = Some([16, 8, 16]);
         }
         if let Some(has_mx8) = mx8 {
             row.mxfp8_tile = has_mx8.then_some([16, 8, 32]);

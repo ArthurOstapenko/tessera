@@ -4,12 +4,9 @@
 
 #if defined(TESSERA_CUDA)
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
 static __device__ __forceinline__ void i4_ldm4(u32 (&r)[4], const void* smem_ptr) {
-    u32 addr = static_cast<u32>(__cvta_generic_to_shared(smem_ptr));
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
-                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
-                 : "r"(addr));
+    mma::ldmatrix_x4(r, smem_ptr);
 }
 
 static __device__ __forceinline__ u32 i4_dec(u32 b) {
@@ -298,7 +295,7 @@ static __device__ __forceinline__ void fg_int4_r64(
 }
 #endif
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
 #define I4_RUN(SM, FN, SPLIT, KS) \
     __shared__ SM sm; \
     FN<SPLIT>(x, w, other, bias_p, out, m, n, k, mode, KS, sm)

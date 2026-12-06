@@ -1,47 +1,51 @@
 // CUDA tensor-core split-K verify attention for D=128 FP8.
-
 #include <tessera/1/core>
+#include <tessera/1/mma>
 #include "decode.cuh"
-
 using namespace tessera;
-
-#if defined(TESSERA_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-
+#if defined(TESSERA_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
 namespace {
-
+#if __CUDA_ARCH__ < 800
+constexpr float DEC_P_SCALE = 32768.0f;
+constexpr float DEC_P_INV = 1.0f / 32768.0f;
+#endif
 TESSERA_FN u32 dec_pack_bf16x2(float lo, float hi) {
+#if __CUDA_ARCH__ >= 800
     u32 o;
     asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(o) : "f"(lo), "f"(hi));
     return o;
+#else
+    return prim::to_fp16x2(lo, hi);
+#endif
 }
-
 TESSERA_FN u32 dec_e4m3x2_bf16x2(u16 q) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+#if __CUDA_ARCH__ >= 890
     u32 h2;
     asm("{.reg .b16 t; mov.b16 t, %1; cvt.rn.f16x2.e4m3x2 %0, t;}" : "=r"(h2) : "h"(q));
     float lo, hi;
     asm("{.reg .b16 l, h; mov.b32 {l, h}, %2; cvt.f32.f16 %0, l; cvt.f32.f16 %1, h;}"
         : "=f"(lo), "=f"(hi) : "r"(h2));
     return dec_pack_bf16x2(lo, hi);
-#else
+#elif __CUDA_ARCH__ >= 800
     float4 f = prim::from_e4m3x4(u32(q));
     return dec_pack_bf16x2(f.x, f.y);
+#else
+    return mma::e4m3x2_to_f16x2(q);
 #endif
 }
-
 TESSERA_FN void dec_mma_bf16(float d[4], const u32 a[4], const u32 b[2]) {
-    asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+    mma::mma_staged_m16n8k16(d, a, b);
 }
-
 TESSERA_FN void dec_cp_async16(void* dst, const void* src, u32 bytes) {
+#if __CUDA_ARCH__ >= 800
     u32 addr = u32(__cvta_generic_to_shared(dst));
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
                  :: "r"(addr), "l"(src), "r"(bytes) : "memory");
+#else
+    *reinterpret_cast<uint4*>(dst) =
+        (bytes == 16u) ? *reinterpret_cast<const uint4*>(src) : make_uint4(0u, 0u, 0u, 0u);
+#endif
 }
-
 struct alignas(16) DecTcSmem {
     u8 k[2u][32u][128u];
     u8 v[2u][32u][128u];
@@ -51,7 +55,6 @@ struct alignas(16) DecTcSmem {
     u32 from[8u];
     u32 to[8u];
 };
-
 TESSERA_FN void dec_tc_stage_tile(
     DecTcSmem& sm, u32 buf, const DecArgs& a, u32 slot, u32 kvh, u32 t_base, u32 k_end, u32 tid) {
     u32 col16 = tid & 7u;
@@ -73,9 +76,10 @@ TESSERA_FN void dec_tc_stage_tile(
         dec_cp_async16(&sm.k[buf][kr][sc], valid ? (a.k_buf + off) : a.k_buf, valid ? 16u : 0u);
         dec_cp_async16(&sm.v[buf][kr][sc], valid ? (a.v_buf + off) : a.v_buf, valid ? 16u : 0u);
     }
+#if __CUDA_ARCH__ >= 800
     asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
 }
-
 TESSERA_FN float dec_tc_rel_bias(const DecArgs& a, u64 list, u32 pos, u32 tk) {
     if (tk > pos) return 0.0f;
     u32 dist = pos - tk;
@@ -101,7 +105,6 @@ TESSERA_FN float dec_tc_rel_bias(const DecArgs& a, u64 list, u32 pos, u32 tk) {
     }
     return dot * DEC_LOG2E;
 }
-
 TESSERA_FN void dec_tc_write_row(
     const DecArgs& a, u32 row, u32 qh, u32 sp, u32 w_d, u32 t, u32 d_base,
     float mv, float lv, const float acc[8][4], u32 q_pair) {
@@ -122,6 +125,9 @@ TESSERA_FN void dec_tc_write_row(
             }
         }
         float sc = (seen && dec_live(denom)) ? (corr / denom) : 0.0f;
+#if __CUDA_ARCH__ < 800
+        sc *= DEC_P_INV;
+#endif
         u64 ob = list * 128ull + u64(d_base) + u64(2u * t);
         #pragma unroll
         for (u32 dn = 0u; dn < 8u; dn++) {
@@ -137,12 +143,16 @@ TESSERA_FN void dec_tc_write_row(
         u64 ob = pbase + 2ull + u64(d_base) + u64(2u * t);
         #pragma unroll
         for (u32 dn = 0u; dn < 8u; dn++) {
+#if __CUDA_ARCH__ < 800
+            a.out[ob + u64(dn * 8u)] = acc[dn][q_pair * 2u] * DEC_P_INV;
+            a.out[ob + u64(dn * 8u + 1u)] = acc[dn][q_pair * 2u + 1u] * DEC_P_INV;
+#else
             a.out[ob + u64(dn * 8u)] = acc[dn][q_pair * 2u];
             a.out[ob + u64(dn * 8u + 1u)] = acc[dn][q_pair * 2u + 1u];
+#endif
         }
     }
 }
-
 // Tensor-core shared-KV split-K verify attention for D=128 FP8.
 template <u32 D, u32 KV_FMT>
 TESSERA_FN void dec_verify_tc_body(const DecArgs& a) {
@@ -154,7 +164,6 @@ TESSERA_FN void dec_verify_tc_body(const DecArgs& a) {
     u32 kvh = rk % a.kv_heads;
     u32 row_base = (rk / a.kv_heads) * row_step;
     if (row_base >= a.rows) return;
-
     u32 rn = (a.rows - row_base < row_step) ? (a.rows - row_base) : row_step;
     u32 nq = rn * gqa;
     u32 tid = threadIdx.x;
@@ -170,7 +179,6 @@ TESSERA_FN void dec_verify_tc_body(const DecArgs& a) {
         sm.to[tid] = live_r ? rt : 0u;
     }
     prim::block_sync();
-
     u32 warp = tid >> 5u;
     u32 lane = tid & 31u;
     u32 w_m = warp >> 1u;
@@ -198,7 +206,6 @@ TESSERA_FN void dec_verify_tc_body(const DecArgs& a) {
         qr[kk][2] = qp0 ? dec_pack_bf16x2(qp0[c1], qp0[c1 + 1u]) : 0u;
         qr[kk][3] = qp1 ? dec_pack_bf16x2(qp1[c1], qp1[c1 + 1u]) : 0u;
     }
-
     float qscale = a.scale * DEC_LOG2E;
     bool wm_live = (w_m * 16u < nq);
 
@@ -248,9 +255,11 @@ TESSERA_FN void dec_verify_tc_body(const DecArgs& a) {
             for (u32 t0 = k_start; t0 < k_end; t0 += 32u) {
                 if (t0 + 32u < k_end) {
                     dec_tc_stage_tile(sm, buf ^ 1u, a, cur_slot, kvh, t0 + 32u, k_end, tid);
+#if __CUDA_ARCH__ >= 800
                     asm volatile("cp.async.wait_group 1;\n" ::: "memory");
                 } else {
                     asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+#endif
                 }
                 prim::block_sync();
 
@@ -347,8 +356,13 @@ TESSERA_FN void dec_verify_tc_body(const DecArgs& a) {
                         ls1 += p10 + p11;
                         u32 kk = nt >> 1u;
                         u32 off = (nt & 1u) * 2u;
+#if __CUDA_ARCH__ < 800
+                        p_frag[kk][off] = dec_pack_bf16x2(p00 * DEC_P_SCALE, p01 * DEC_P_SCALE);
+                        p_frag[kk][off + 1u] = dec_pack_bf16x2(p10 * DEC_P_SCALE, p11 * DEC_P_SCALE);
+#else
                         p_frag[kk][off] = dec_pack_bf16x2(p00, p01);
                         p_frag[kk][off + 1u] = dec_pack_bf16x2(p10, p11);
+#endif
                     }
                     ls0 += __shfl_xor_sync(0xffffffffu, ls0, 1);
                     ls0 += __shfl_xor_sync(0xffffffffu, ls0, 2);

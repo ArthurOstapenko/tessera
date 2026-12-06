@@ -802,7 +802,7 @@ ROCM_DEC_ENTRY_AT(rocm_dec_grp_256_bf16, dec_grp_body, 256u, 1u, ROCM_DEC_GRP_BO
 ROCM_DEC_ENTRY_AT(rocm_dec_grp_256_fp8, dec_grp_body, 256u, 2u, ROCM_DEC_GRP_BOUNDS)
 #endif
 
-#if defined(TESSERA_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(TESSERA_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
 ROCM_DEC_ENTRY_AT(
     cuda_dec_verify_tc_128_fp8, dec_verify_tc_body, 128u, 2u, DEC_TC_BOUNDS)
 #endif

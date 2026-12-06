@@ -39,6 +39,17 @@ TESSERA_FN void ld_nc_v4(const u8* p, u32 dst[4]) {
 #endif
 }
 
+TESSERA_FN u32 ld_nc_u32(const u8* p) {
+    u32 out;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("ld.global.nc.L1::no_allocate.u32 %0, [%1];" : "=r"(out) : "l"(p));
+#else
+    asm volatile("ld.global.nc.u32 %0, [%1];" : "=r"(out) : "l"(p));
+#endif
+    return out;
+}
+
+
 TESSERA_FN float f16_to_f32(u32 h) {
     float out;
     u16 bits = static_cast<u16>(h);
@@ -187,12 +198,93 @@ TESSERA_FN void sm70_flush(const Sm70Acc* a, float (*out)[4], u32 lane) {
     for (u32 i = 0u; i < N; i++) a[i].flush_store(out[i], lane);
 }
 
+// Reads Volta quadpair B fragment directly from trellis btab.
+TESSERA_FN void sm70_btab_b(const u32* xb, u32 off, u32 lane, u32 qb[2]) {
+    u32 r = sm70_qp_r(lane), qp = sm70_qp_id(lane);
+    u32 src0 = (r << 2u) | ((qp & 1u) << 1u);
+    const u32* base = (xb - (lane << 1u)) + off + (src0 << 1u) + (qp >> 1u);
+    qb[0] = base[0];
+    qb[1] = base[2];
+}
+
+template <u32 KS>
+TESSERA_FN uint2 sm70_swiz_ld(const u32 (*s)[KS], u32 r, u32 ch, u32 wo) {
+    u32 sw = (ch ^ (KS == 32u ? (r & 7u) : ((r >> 1u) & 3u))) << 2u;
+    return *reinterpret_cast<const uint2*>(&s[r][sw + wo]);
+}
+
+// Volta direct-load MMA stage for swizzled bf16 tiles.
+template <u32 KS_N, u32 NI, u32 KS>
+TESSERA_FN void sm70_swiz_mma(
+    const u32 (*sx)[KS], const u32 (*sw)[KS], u32 mb, u32 nb, u32 lane, Sm70Acc acc[NI][4]) {
+    u32 r = sm70_qp_r(lane), qp = sm70_qp_id(lane), wo = (qp & 1u) << 1u;
+#pragma unroll
+    for (u32 k = 0u; k < KS_N; k++) {
+        u32 ch = (k << 1u) | (qp >> 1u), qb[4][2];
+#pragma unroll
+        for (u32 mi = 0u; mi < 4u; mi++) {
+            uint2 v = sm70_swiz_ld<KS>(sx, mb + (mi << 3u) + r, ch, wo);
+            qb[mi][0] = v.x; qb[mi][1] = v.y;
+        }
+#pragma unroll
+        for (u32 ni = 0u; ni < NI; ni++) {
+            u32 ar = nb + (ni << 4u) + r;
+            uint2 v0 = sm70_swiz_ld<KS>(sw, ar, ch, wo), v1 = sm70_swiz_ld<KS>(sw, ar + 8u, ch, wo);
+            u32 qa[4] = {v0.x, v0.y, v1.x, v1.y};
+#pragma unroll
+            for (u32 mi = 0u; mi < 4u; mi++) acc[ni][mi].mma_qp(qa, qb[mi]);
+        }
+    }
+}
+
+template <u32 KS_N, u32 NI, u32 KS>
+TESSERA_FN void sm70_swiz_mma(
+    const u32 (*sx)[KS], const u32 (*sw)[KS], u32 mb, u32 nb, u32 lane, float acc[NI][4][4]) {
+#pragma unroll
+    for (u32 ni = 0u; ni < NI; ni++) {
+        Sm70Acc t[1][4];
+#pragma unroll
+        for (u32 mi = 0u; mi < 4u; mi++) t[0][mi].zero();
+        sm70_swiz_mma<KS_N, 1u, KS>(sx, sw, mb, nb + (ni << 4u), lane, t);
+#pragma unroll
+        for (u32 mi = 0u; mi < 4u; mi++) t[0][mi].flush_add(acc[ni][mi], lane);
+    }
+}
+
+// Volta direct-btab MMA step for trellis tiles.
+template <u32 NT>
+TESSERA_FN void sm70_btab_mma(
+    const u32 fa[4], const u32* xb, u32 xts, u32 u_off, u32 lane, Sm70Acc* acc) {
+    u32 qa[4];
+    sm70_prep_a(fa, qa, lane);
+#pragma unroll
+    for (u32 ti = 0u; ti < NT; ti++) {
+        u32 qb[2];
+        sm70_btab_b(xb, ti * xts + u_off, lane, qb);
+        acc[ti].mma_qp(qa, qb);
+    }
+}
+
 static __device__ __noinline__ float4 sm70_mma_one(
     u32 a0, u32 a1, u32 a2, u32 a3, u32 b0, u32 b1) {
     u32 lane = threadIdx.x & 31u, qa[4] = {a0, a1, a2, a3}, qb[2] = {b0, b1};
     Sm70Acc acc; acc.zero(); acc.mma_qp(qa, qb);
     float r[4]; acc.flush_store(r, lane);
     return make_float4(r[0], r[1], r[2], r[3]);
+}
+
+template <u32 NT>
+TESSERA_FN void sm70_btab_mma(
+    const u32 fa[4], const u32* xb, u32 xts, u32 u_off, u32 lane, float (*acc)[4]) {
+    u32 qa[4];
+    sm70_prep_a(fa, qa, lane);
+#pragma unroll
+    for (u32 ti = 0u; ti < NT; ti++) {
+        u32 qb[2];
+        sm70_btab_b(xb, ti * xts + u_off, lane, qb);
+        float4 r = sm70_mma_one(qa[0], qa[1], qa[2], qa[3], qb[0], qb[1]);
+        acc[ti][0] += r.x; acc[ti][1] += r.y; acc[ti][2] += r.z; acc[ti][3] += r.w;
+    }
 }
 
 // Volta m8n8k4 tensor-core implementation of m16n8k16 f16 MMA.
@@ -234,7 +326,99 @@ TESSERA_FN u32 bf16x2_to_f16x2(u32 b2) {
     return prim::to_fp16x2(__uint_as_float(b2 << 16u), __uint_as_float(b2 & 0xFFFF0000u));
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+// Double-buffered Volta K-loop overlapping global loads with HMMA.
+template <u32 BN, bool X_BF>
+TESSERA_FN void sm70_bf_tile(
+    const void* x, const u16* w, u32 (*sw)[BN][32], u32 (*sx)[64][32],
+    u32 n0, u32 r0, u32 m, u32 n, u32 k, u32 s0, u32 s1, u32 tr, u32 tc, u32 tsw,
+    u32 m_base, u32 n_base, u32 lane, float acc[BN >> 6u][4][4]) {
+    constexpr u32 NI = BN >> 6u, NW = BN >> 5u;
+    bool w_ok[NW];
+#pragma unroll
+    for (u32 q = 0u; q < NW; q++) w_ok[q] = n0 + tr + (q << 5u) < n;
+    bool x0 = r0 + tr < m, x1 = r0 + tr + 32u < m;
+    Sm70Acc acc_q[NI][4];
+    sm70_zero<NI * 4u>(&acc_q[0][0]);
+    auto ld_w = [&](u32 si, uint4 wv[NW]) {
+        u32 kk = (si << 6u) + (tc << 3u); bool kok = kk < k;
+#pragma unroll
+        for (u32 q = 0u; q < NW; q++) {
+            u32 d[4] = {0u, 0u, 0u, 0u};
+            if (w_ok[q] && kok) ld_nc_v4(reinterpret_cast<const u8*>(w + u64(n0 + tr + (q << 5u)) * k + kk), d);
+            wv[q] = make_uint4(d[0], d[1], d[2], d[3]);
+        }
+    };
+    auto st_w = [&](u32 st, const uint4 wv[NW]) {
+#pragma unroll
+        for (u32 q = 0u; q < NW; q++) {
+            *reinterpret_cast<uint4*>(&sw[st][tr + (q << 5u)][tsw]) = make_uint4(
+                bf16x2_to_f16x2(wv[q].x), bf16x2_to_f16x2(wv[q].y),
+                bf16x2_to_f16x2(wv[q].z), bf16x2_to_f16x2(wv[q].w));
+        }
+    };
+    auto ld_x = [&](u32 si, float4 xv[4], uint4 xb[2]) {
+        u32 kk = (si << 6u) + (tc << 3u); bool kok = kk < k;
+        if constexpr (X_BF) {
+            const u16* xp = static_cast<const u16*>(x);
+            xb[0] = (x0 && kok) ? *reinterpret_cast<const uint4*>(xp + u64(r0 + tr) * k + kk)
+                                : make_uint4(0u, 0u, 0u, 0u);
+            xb[1] = (x1 && kok) ? *reinterpret_cast<const uint4*>(xp + u64(r0 + tr + 32u) * k + kk)
+                                : make_uint4(0u, 0u, 0u, 0u);
+        } else {
+            const float* xp = static_cast<const float*>(x);
+            if (x0 && kok) {
+                const float* p = xp + u64(r0 + tr) * k + kk;
+                xv[0] = *reinterpret_cast<const float4*>(p); xv[1] = *reinterpret_cast<const float4*>(p + 4u);
+            } else { xv[0] = xv[1] = make_float4(0.f, 0.f, 0.f, 0.f); }
+            if (x1 && kok) {
+                const float* p = xp + u64(r0 + tr + 32u) * k + kk;
+                xv[2] = *reinterpret_cast<const float4*>(p); xv[3] = *reinterpret_cast<const float4*>(p + 4u);
+            } else { xv[2] = xv[3] = make_float4(0.f, 0.f, 0.f, 0.f); }
+        }
+    };
+    auto st_x = [&](u32 st, const float4 xv[4], const uint4 xb[2]) {
+        if constexpr (X_BF) {
+            *reinterpret_cast<uint4*>(&sx[st][tr][tsw]) = make_uint4(
+                bf16x2_to_f16x2(xb[0].x), bf16x2_to_f16x2(xb[0].y),
+                bf16x2_to_f16x2(xb[0].z), bf16x2_to_f16x2(xb[0].w));
+            *reinterpret_cast<uint4*>(&sx[st][tr + 32u][tsw]) = make_uint4(
+                bf16x2_to_f16x2(xb[1].x), bf16x2_to_f16x2(xb[1].y),
+                bf16x2_to_f16x2(xb[1].z), bf16x2_to_f16x2(xb[1].w));
+        } else {
+            *reinterpret_cast<uint4*>(&sx[st][tr][tsw]) = make_uint4(
+                prim::to_fp16x2(xv[0].x, xv[0].y), prim::to_fp16x2(xv[0].z, xv[0].w),
+                prim::to_fp16x2(xv[1].x, xv[1].y), prim::to_fp16x2(xv[1].z, xv[1].w));
+            *reinterpret_cast<uint4*>(&sx[st][tr + 32u][tsw]) = make_uint4(
+                prim::to_fp16x2(xv[2].x, xv[2].y), prim::to_fp16x2(xv[2].z, xv[2].w),
+                prim::to_fp16x2(xv[3].x, xv[3].y), prim::to_fp16x2(xv[3].z, xv[3].w));
+        }
+    };
+    if (s0 < s1) {
+        uint4 wv[NW]; float4 xv[4]; uint4 xb[2];
+        ld_w(s0, wv); ld_x(s0, xv, xb);
+        st_w(0u, wv); st_x(0u, xv, xb);
+        prim::block_sync();
+    }
+    for (u32 s = s0; s < s1; s++) {
+        u32 st = (s - s0) & 1u, nxt = st ^ 1u; bool hn = s + 1u < s1;
+        uint4 wv[NW]; float4 xv[4]; uint4 xb[2];
+        if constexpr (BN == 128u) {
+            if (hn) { ld_w(s + 1u, wv); ld_x(s + 1u, xv, xb); }
+            sm70_swiz_mma<4u, NI, 32u>(sx[st], sw[st], m_base, n_base, lane, acc_q);
+            if (hn) { st_w(nxt, wv); st_x(nxt, xv, xb); prim::block_sync(); }
+        } else {
+            if (hn) { ld_w(s + 1u, wv); st_w(nxt, wv); ld_x(s + 1u, xv, xb); st_x(nxt, xv, xb); }
+            sm70_swiz_mma<4u, NI, 32u>(sx[st], sw[st], m_base, n_base, lane, acc_q);
+            if (hn) prim::block_sync();
+        }
+    }
+    sm70_flush<NI * 4u>(&acc_q[0][0], &acc[0][0], lane);
+}
+#endif
+
 TESSERA_FN void mma_bf16_m16n8k16(float d[4], const u32 a[4], const u32 b[2]) {
+
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"

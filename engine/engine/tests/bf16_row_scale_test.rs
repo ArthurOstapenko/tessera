@@ -29,8 +29,9 @@ fn cuda_plat(arch: &str) -> LowerPlatform {
     (l.lanes, l.group_bytes, l.dynamic_group_bytes) = (32, 48 * 1024, 99 * 1024);
     (l.group_threads, l.compiler) = (1024, true);
     (p.backend, p.arch, p.units, p.bandwidth) = ("cuda".into(), arch.into(), 170, 1792e9);
-    let (r, ok) = (p.row.as_mut().unwrap(), arch != "sm_75");
-    (r.bf16_tile, r.tile) = (ok.then_some([16, 8, 16]), ok.then_some(r.tile).flatten());
+    let (r, ok) = (p.row.as_mut().unwrap(), arch != "sm_61");
+    (r.fp16_tile, r.tile) = (ok.then_some([16, 8, 8]), ok.then_some(r.tile).flatten());
+    r.bf16_tile = (ok && arch != "sm_75").then_some([16, 8, 16]);
     p
 }
 
@@ -114,7 +115,7 @@ fn cuda_env() -> Option<(Settings, LowerPlatform)> {
     let g0 = rs_graph(64, 64, 0, [DType::F32; 4], false, "");
     let p0 = lower(&g0, 0, &[(Rows, 16)], &Device::guess(&set)).unwrap();
     match open(p0, &set) {
-        Ok(e) => e.platform().bf16_tile().map(|_| (set, e.platform().into())),
+        Ok(e) => e.platform().fp16_tile().map(|_| (set, e.platform().into())),
         Err(e) if e.to_string().contains("NO_DEVICE") => None,
         Err(e) if e.to_string().contains("unavailable") => None,
         Err(e) => panic!("cuda probe failed: {e}"),
@@ -185,17 +186,16 @@ fn row_scale_add_selection() {
     ];
     let p_tp = lower(&sh.graph.wired(DType::F32), 0, &sz, &tp).unwrap();
     let is_rsa = |s: &tessera_lower::Step| s.kernel.source().entry().ends_with("_rsa");
-    assert_eq!(
-        p_tp.steps.iter().filter(|s| is_rsa(s)).count(),
-        cfg.stack.layers as usize
-    );
-    let sm75 = cuda_plat("sm_75");
+    let n_rsa = p_tp.steps.iter().filter(|s| is_rsa(s)).count();
+    assert_eq!(n_rsa, cfg.stack.layers as usize);
+    let sm61 = cuda_plat("sm_61");
     for (gr, fl) in [(&g_bf, 2), (&g_f32, 4)] {
-        let d = dev_bf(&sm75, fl);
+        let d = dev_bf(&sm61, fl);
         assert!(unfused(&low(gr, 512, &d)));
         let r = explain(gr, 0, &[(Rows, 512)], &d).unwrap();
-        assert!(r.has_fallbacks() && r.format(10).contains("requires bf16 tensor tiles"));
+        assert!(r.has_fallbacks() && r.format(10).contains("requires fp16 tensor tiles"));
     }
+    assert!(!unfused(&low(&g_bf, 512, &dev_bf(&cuda_plat("sm_75"), 2))));
 }
 
 fn check_case(lp: &LowerPlatform, set: &Settings, rng: &mut Noise, c: Case) {

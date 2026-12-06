@@ -33,6 +33,10 @@ pub fn cuda_platform() -> Option<(Settings, Platform)> {
     Some((settings, plat))
 }
 
+pub fn cuda_bf16() -> Option<(Settings, Platform)> {
+    cuda_platform().filter(|(_, p)| p.bf16_tile().is_some())
+}
+
 /// `dev` with each `kernel:knob=value` of `knobs`.
 pub fn tuned(mut dev: Device, knobs: &[impl AsRef<str>]) -> Device {
     for knob in knobs {

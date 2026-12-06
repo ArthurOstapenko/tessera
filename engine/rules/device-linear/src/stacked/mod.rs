@@ -133,7 +133,7 @@ pub(crate) fn stacked_needs(k: &FastStacked) -> Needs {
     let xp = if k.x_bf16 { 1 } else { 2 };
     if k.tiled_64() {
         return Needs {
-            bf16_tile: true,
+            fp16_tile: true,
             ..cuda_needs(64 * 18 * 4 * xp + 64 * 40 * 2)
         };
     }
@@ -147,7 +147,7 @@ pub(crate) fn stacked_needs(k: &FastStacked) -> Needs {
     };
     Needs {
         group_threads: WIDE_THREADS,
-        bf16_tile: true,
+        fp16_tile: true,
         ..cuda_needs(group_bytes)
     }
 }

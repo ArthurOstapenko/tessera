@@ -3,8 +3,8 @@
 mod common;
 
 use common::{
-    cuda_plat, cuda_platform, device_run, draw, fixed_meta, floats_weight, multi_graph, parity,
-    same, tuned,
+    cuda_bf16, cuda_plat, cuda_platform, device_run, draw, fixed_meta, floats_weight, multi_graph,
+    parity, same, tuned,
 };
 use tessera_device_linear as _;
 use tessera_kernels as _;
@@ -99,7 +99,7 @@ fn mxfp8_small_batch_smem() {
 
 #[test]
 fn cuda_mxfp8_mm_parity() {
-    let Some((settings, platform)) = cuda_platform() else {
+    let Some((settings, platform)) = cuda_bf16() else {
         return;
     };
     let rows = [Dim::bounded(Rows, 2048)];
@@ -295,10 +295,9 @@ fn cuda_w8a16_bf16_range() {
     let (cos, _) = parity(&settings, mplan, &mg, &ws, &ins, false);
     assert!(cos >= 0.9999);
 }
-
 #[test]
 fn cuda_mxfp8_mx8_k2304() {
-    let Some((settings, platform)) = cuda_platform() else {
+    let Some((settings, platform)) = cuda_bf16() else {
         return;
     };
     let rows = [Dim::bounded(Rows, 2048)];
@@ -453,7 +452,7 @@ fn cuda_mxfp8_multi_k2304() {
         assert!(!plan.steps.iter().any(|s| s.kernel.name() == "narrow"));
     }
 
-    let Some((settings, platform)) = cuda_platform() else {
+    let Some((settings, platform)) = cuda_bf16() else {
         return;
     };
     let wide_case = (

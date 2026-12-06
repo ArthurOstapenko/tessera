@@ -266,20 +266,28 @@ fn cuda_decode_selection() {
 }
 
 #[test]
-fn cuda_decode_sm75_fallback() {
-    let sm75 = test_platform("cuda", "sm_75", 48 * 1024);
-    let dev = Device::default()
-        .on(sm75)
-        .with_compute(Compute::Bf16)
-        .pinned(Pins::default().kept(FP8_FORM));
+fn cuda_decode_arch_fallback() {
     let gk = common::kept_graph(Mask::Causal, 512, 16);
-    let pk = lower(&gk, 0, &[(Context, 512), (Rows, 8)], &dev).unwrap();
-    let step = pk
-        .steps
-        .iter()
-        .find(|s| s.kernel.name().starts_with("cuda_decode"))
-        .expect("missing cuda_decode on sm_75");
-    assert_eq!(&*step.kernel.entry(), "rocm_dec_verify_128_fp8");
+    for (arch, want) in [
+        ("sm_61", "rocm_dec_verify_128_fp8"),
+        ("sm_70", "cuda_dec_verify_tc_128_fp8"),
+        ("sm_75", "cuda_dec_verify_tc_128_fp8"),
+    ] {
+        let dev = Device::default()
+            .on(test_platform("cuda", arch, 48 * 1024))
+            .with_compute(Compute::Bf16)
+            .pinned(Pins::default().kept(FP8_FORM));
+        let pk = lower(&gk, 0, &[(Context, 512), (Rows, 8)], &dev).unwrap();
+        let step = pk
+            .steps
+            .iter()
+            .find(|s| s.kernel.name().starts_with("cuda_decode"))
+            .unwrap_or_else(|| panic!("missing cuda_decode on {arch}"));
+        let Source::Fixed { entry, .. } = step.kernel.source() else {
+            panic!("expected fixed source");
+        };
+        assert_eq!(entry, want, "{arch}");
+    }
 }
 
 #[test]
@@ -306,7 +314,7 @@ fn gpu_live(backend: Backend) -> Option<(Settings, Platform)> {
 }
 
 fn cuda_bf16_live() -> Option<(Settings, Platform)> {
-    gpu_live(Backend::Cuda).filter(|(_, p)| p.bf16_tile().is_some())
+    gpu_live(Backend::Cuda).filter(|(_, p)| p.fp16_tile().is_some())
 }
 
 fn check_gpu_parity(backend: Backend, prefix: &str) {

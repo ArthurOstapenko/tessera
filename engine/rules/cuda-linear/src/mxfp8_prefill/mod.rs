@@ -91,7 +91,7 @@ pub(crate) fn mm_prefill_launches(
     accepts = split_red_accepts,
     emits = x_accepts(self.y_bf16, form),
     needs = Needs {
-        bf16_tile: !self.mxfp8,
+        fp16_tile: !self.mxfp8,
         mxfp8_tile: self.mxfp8,
         ..needs(Backend::Cuda, 0, 256)
     },

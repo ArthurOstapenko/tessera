@@ -82,7 +82,7 @@ fn guess_picks_trellis() {
     let pins = Pins::default().pin("set", &trellis::TRELLIS_K3_PMCGX);
     let device = Device::guess(&settings).pinned(pins);
     assert!(
-        device.platform.bf16_tile().is_some(),
+        device.platform.fp16_tile().is_some(),
         "{:?}",
         device.platform
     );

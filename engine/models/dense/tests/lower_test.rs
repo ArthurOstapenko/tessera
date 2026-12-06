@@ -1,5 +1,4 @@
 //! Model graph trimming and rule-fusion lowering checks.
-
 use tessera_graph::DimName::{Context, Rows, Seqs};
 use tessera_graph::{DType, Dim, Mask, Op, Parts, Role, TensorType, shard_mode};
 use tessera_interp::{Store, Tensor, run_kept};
@@ -16,7 +15,6 @@ use tessera_run_device::testing::{host, runs};
 use tessera_testkit::{Noise, weights};
 use tessera_trace::DimName::Picks;
 use tessera_trace::{EntryKind, Model, Norm, Port};
-
 fn step_feeds(rows: &[(u32, u32, u32)]) -> Vec<Tensor> {
     let n = rows.len();
     vec![
@@ -25,14 +23,12 @@ fn step_feeds(rows: &[(u32, u32, u32)]) -> Vec<Tensor> {
         Tensor::u32(vec![n], rows.iter().map(|r| r.0).collect()),
     ]
 }
-
 fn count(plan: &Plan, name: &str) -> usize {
     plan.steps
         .iter()
         .filter(|s| s.kernel.name() == name)
         .count()
 }
-
 /// Bars every `add_rms_norm` kernel variant from `d`.
 fn without_add_norm(mut d: Device) -> Device {
     for p in ["block", "lane"] {
@@ -46,7 +42,6 @@ fn without_add_norm(mut d: Device) -> Device {
     }
     d
 }
-
 /// Checks fused vs unfused launch counts on MLA.
 fn check_launch_drop(cfg: &mla::Config, rows: u64, device: &Device) {
     let g = mla::stepper::<mla::RotatedMoe>(cfg);
@@ -78,7 +73,6 @@ fn check_launch_drop(cfg: &mla::Config, rows: u64, device: &Device) {
         "rows={rows}"
     );
 }
-
 /// Trimmed steps return the whole graph's rows at their picks.
 #[test]
 fn trim_keeps_picks() {
@@ -133,7 +127,6 @@ fn trim_keeps_picks() {
             .is_empty()
     );
 }
-
 /// GLM-5.3 lowers its indexer to one fused kernel without gather.
 #[test]
 fn mla_indexer_fused() {
@@ -177,7 +170,6 @@ fn mla_indexer_fused() {
         .sum();
     assert_eq!(ropes, 2 * cfg.stack.layers as usize + 2 * indexing);
 }
-
 #[test]
 fn mla_prep_launch_reduction() {
     let mut small = mla::Config::glm53_small();
@@ -200,14 +192,14 @@ fn mla_prep_launch_reduction() {
     check_launch_drop(&full, 1, &dev);
     check_launch_drop(&full, 8, &dev);
 }
-
 #[test]
 fn mla_stacked_permute() {
     let cfg = mla::Config::glm53(4, 512);
     let g = mla::stepper::<mla::RotatedMoe>(&cfg);
     let mut platform = Platform::assumed(Limits::assumed());
     (platform.units, platform.bandwidth) = (48, 273e9);
-    platform.row.as_mut().unwrap().bf16_tile = Some([16, 8, 16]);
+    let row = platform.row.as_mut().unwrap();
+    (row.fp16_tile, row.bf16_tile) = (Some([16, 8, 16]), Some([16, 8, 16]));
     let base = Device::default().pinned(Pins::all(BF16_FORM)).on(platform);
     let sizes = [(Seqs, 4), (Rows, 8), (Context, 64)];
     let dev = base
@@ -235,7 +227,6 @@ fn mla_stacked_permute() {
     );
     assert!(count(&bare, "strided") >= count(&plan, "strided") + layers * 3);
 }
-
 /// Fused `add_rms_norm` reduces steps and traffic on GLM-5.3 and Qwen3.
 #[test]
 fn glm53_qwen3_fuse() {
@@ -293,7 +284,6 @@ fn glm53_qwen3_fuse() {
             .count(),
         75
     );
-
     let bf16 = Pins::all(BF16_FORM);
     let tp_dev = Device::default()
         .on(gpu)
@@ -321,7 +311,6 @@ fn glm53_qwen3_fuse() {
         56,
     );
 }
-
 /// Kernel names of the steps that start in region `label`.
 fn kernels_at<'a>(plan: &'a Plan, labels: &[String], label: &str) -> Vec<&'a str> {
     plan.steps
@@ -330,7 +319,6 @@ fn kernels_at<'a>(plan: &'a Plan, labels: &[String], label: &str) -> Vec<&'a str
         .map(|s| s.kernel.name())
         .collect()
 }
-
 /// Scoped bars, picks, spot pins, spot wires, and explain variants.
 #[test]
 fn scoped_rules_stay() {
@@ -387,7 +375,6 @@ fn scoped_rules_stay() {
     .unwrap();
     let forms: Vec<&str> = p3.kept.iter().map(|(_, s)| s.form.name()).collect();
     assert_eq!(forms, ["bf16", "bf16", "f32", "f32", "bf16", "bf16"]);
-
     let mut recipe = Recipe {
         pins: Pins::all(BF16_FORM).pin("*.norm*", tessera_lower::form::F32_FORM),
         dtype: parse_dtypes(&["layer.0@norm=bf16"]),
@@ -404,7 +391,6 @@ fn scoped_rules_stay() {
         tessera_graph::PathSeg::Field("norm".into()),
     ];
     assert_eq!(l0.form(&path).name(), "f32");
-
     let pins = Pins::all(BF16_FORM);
     let tp = shard_mode(&g, &Parts::even(2), &pins.shares(&g), false)
         .unwrap()
@@ -619,7 +605,8 @@ fn mla_int4_runs() {
 
     // CUDA GB10 lowers INT4 MLA and keeps indexers FP8.
     let mut sm121 = sm121_plat();
-    sm121.row.as_mut().unwrap().bf16_tile = Some([16, 8, 16]);
+    let row = sm121.row.as_mut().unwrap();
+    (row.fp16_tile, row.bf16_tile) = (Some([16, 8, 16]), Some([16, 8, 16]));
     let cuda_dev = Device::stored(sm121, &Settings::default())
         .unwrap()
         .pinned(pins.clone());

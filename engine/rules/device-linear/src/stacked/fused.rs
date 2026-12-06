@@ -10,6 +10,10 @@ use tessera_lower::{
 };
 
 const KERNEL: &str = include_str!("fused.cu");
+tessera_device::device_module!(
+    fused_source,
+    fused_source_with = Cuda("stacked_fused.kernel", KERNEL, crate::LOCAL)
+);
 const BLOCK: usize = 128;
 const THREADS: usize = 256;
 const MMA16_THREADS: usize = 128;
@@ -143,7 +147,7 @@ fn sf_needs(k: &StackedFused) -> Needs {
         (SfKind::Scalar, false) => (0, THREADS),
     };
     Needs {
-        bf16_tile: true,
+        fp16_tile: true,
         ..needs(Backend::Cuda, group_bytes, group_threads)
     }
 }
@@ -157,7 +161,7 @@ fn sf_source(k: &StackedFused) -> Source {
         (SfKind::Scalar, true) => ("tessera_sf_wide", "SF_WIDE_BLK"),
         (SfKind::Scalar, false) => ("tessera_sf_lanes", "SF_LANES_BLK"),
     };
-    tessera_device::cuda_source_with(KERNEL, entry, k.min_blocks.map(|v| (def, v as usize)))
+    fused_source_with(entry, k.min_blocks.map(|v| (def, v as usize)))
 }
 
 fn sf_load(k: &StackedFused, _: usize) -> Option<Load> {

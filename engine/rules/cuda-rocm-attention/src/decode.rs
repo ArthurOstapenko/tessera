@@ -636,7 +636,7 @@ fn merge_accepts(k: &DecodeMerge, input: usize, form: &dyn Stored) -> bool {
 fn sunk_needs(s: &DecodeSpec) -> Needs {
     Needs {
         tile: s.path == Path::Grouped,
-        bf16_tile: s.path == Path::VerifyTc,
+        fp16_tile: s.path == Path::VerifyTc,
         ..needs(s.backend(), s.smem(), s.threads())
     }
 }

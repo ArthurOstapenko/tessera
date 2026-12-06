@@ -381,10 +381,10 @@ fn mm_accepts(k: &FastMm, input: usize, form: &dyn Stored) -> bool {
 }
 
 fn mm_needs(k: &FastMm) -> Needs {
-    let i4 = k.form.name() == "int4_g32";
+    let fp16 = matches!(k.form.name(), "int4_g32" | "bf16");
     Needs {
-        fp16_tile: i4,
-        bf16_tile: !i4 && k.kind != MmKind::F32Narrow,
+        fp16_tile: fp16,
+        bf16_tile: !fp16 && k.kind != MmKind::F32Narrow,
         mxfp8_tile: k.kind.needs_mxfp8_tile(),
         dynamic_shared: k.kind.dynamic_smem(),
         ..needs(
@@ -460,7 +460,10 @@ fn mm_load(k: &FastMm, _: usize) -> Option<Load> {
         Int4 | Int4Split => set(t, 1024, 9.0),
         Int4Wide | Int4WideSplit => set(t, 2048, 9.0),
         Int4Tall | Int4TallSplit => set(t, 16384, 20.5),
-        F32Narrow => (t.loads, t.width, t.float) = ((1 + k.n) as f64, 16.0, (4 * k.n) as f64),
+        F32Narrow => {
+            let cols = if k.m <= 32 { 1 } else { k.n };
+            (t.loads, t.width, t.float) = ((1 + cols) as f64, 16.0, (4 * cols) as f64);
+        }
     }
     Some(load)
 }

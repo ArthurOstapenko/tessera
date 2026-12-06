@@ -184,7 +184,7 @@ struct PickedTrellis {
 
 pub(crate) fn picked_needs(grouped: bool) -> Needs {
     Needs {
-        bf16_tile: true,
+        fp16_tile: true,
         ..needs(Backend::Cuda, if grouped { PF_SMEM } else { SMEM }, THREADS)
     }
 }
