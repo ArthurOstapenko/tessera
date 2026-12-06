@@ -6,6 +6,7 @@ mod dflash_bridge;
 mod dflash_markov;
 mod kit;
 mod markov_match;
+pub mod mxfp8_verify;
 
 /// Lowering rule name registered by this crate.
 pub const RULE: &str = "cuda_dflash_bridge";

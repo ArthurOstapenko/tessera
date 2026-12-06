@@ -9,6 +9,8 @@ description = "CUDA fused DFlash bridge, refine, and selector kernels"
 [dependencies]
 tessera-device = { workspace = true }
 tessera-graph = { workspace = true }
+tessera-knobs = { workspace = true }
+tessera-linear = { workspace = true }
 tessera-lower = { workspace = true }
 
 [dev-dependencies]

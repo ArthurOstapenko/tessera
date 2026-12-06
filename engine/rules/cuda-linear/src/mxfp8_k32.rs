@@ -253,7 +253,7 @@ fn hc_launches(k: &HcUpMixMx8, step: &Step) -> Vec<Launch> {
 fn shared_load(
     mode: ExecMode,
     grid: Shape,
-    (k, hc): (usize, usize),
+    (m, k, hc): (usize, usize, usize),
     (hc_mix, blackwell): (bool, bool),
     reads: Vec<f64>,
     written: f64,
@@ -301,17 +301,20 @@ fn shared_load(
             (hc * k.div_ceil(128)) as f64,
             tc_ops(2 * 16 * 16 * 128, 16 * 128),
         ),
-        _ => (
-            (hc as f64) * (k as f64 / 512.0).max(1.0),
-            Ops {
-                float: 8.0,
-                int: 4.0,
-                loads: 1.0,
+        _ => {
+            let mut o = Ops {
                 width: 16.0,
-                fresh: 1.0,
                 ..Ops::default()
-            },
-        ),
+            };
+            (o.float, o.int, o.loads, o.fresh) = (8.0, 4.0, 1.0, 1.0);
+            if mode == ExecMode::M8 {
+                let rm = (m as f64 / down as f64).min(8.0);
+                let l = 1.0 + 0.5 * rm;
+                (o.float, o.int, o.loads, o.fresh) = (33.0 * rm, 8.0 + 4.0 * rm, l, 1.0 / l);
+                (o.held, o.e4m3) = (64.0, 16.0);
+            }
+            ((hc as f64) * (k as f64 / 512.0).max(1.0), o)
+        }
     };
     Some(Load {
         threads: across * down * threads,
@@ -333,7 +336,7 @@ fn hc_load(k: &HcUpMixMx8, _: usize) -> Option<Load> {
     shared_load(
         k.mode,
         k.mode.grid(k.m, k.h, true),
-        (k.k, k.hc),
+        (k.m, k.k, k.hc),
         (true, k.blackwell),
         vec![w_bytes, x_bytes, hn_bytes],
         y_bytes,
@@ -384,7 +387,7 @@ fn mm_load(k: &MmMx8K32, _: usize) -> Option<Load> {
     shared_load(
         k.mode,
         k.mode.grid(k.m, k.n, false),
-        (k.k, 1),
+        (k.m, k.k, 1),
         (false, k.blackwell),
         vec![w_bytes, x_bytes],
         y_bytes,
