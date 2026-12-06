@@ -2,6 +2,7 @@
 
 mod build;
 mod case;
+pub mod d2d;
 mod drive;
 mod gumbel;
 

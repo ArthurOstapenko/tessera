@@ -3,23 +3,20 @@
 pub use crate::spec_len::SpecStats;
 use crate::spec_len::{CostModel, SpecLen};
 pub(crate) use crate::spec_loop::SharedSum;
-use crate::spec_loop::{
-    D2dCopy, PleState, SharedTransport, SpecReq, agree_ple_mode, fill_d2d, run_speculate_timed,
-    spec_entry,
-};
+use crate::spec_loop::{D2dCopy, PleState, SharedTransport, agree_ple_mode, fill_d2d, spec_entry};
 use std::cell::RefCell;
 use std::rc::Rc;
 use tessera_engine_comm::Transport;
 use tessera_engine_hooks::gumbel::{GumbelKey, conf_lps, decode_lattice, decode_logits};
 use tessera_engine_hooks::{
-    Error, Event, Hooks, Lanes, Place, PleStore, TapsIn, context_bucket, open_rank, resolve_engine,
+    Error, Hooks, Lanes, Place, PleStore, TapsIn, context_bucket, open_rank, resolve_engine,
     stored_device,
 };
 use tessera_graph::DimName::{Context, Embedding, Picks, Rows, Segments, Seqs};
 use tessera_graph::{Graph, Role};
 use tessera_interp::Tensor;
 use tessera_lower::{Cache, Device, Recipe, Settings, Slot, Wants, Weight};
-use tessera_run::{Error as RunError, Run, Sum, open};
+use tessera_run::{Error as RunError, Run, Sum, TapStageOp, open};
 
 /// Shared runner, plan cache and profile state for drafters.
 pub(crate) struct DraftCore {
@@ -322,6 +319,9 @@ pub struct Drafter {
     sliding_window: Option<usize>,
     tap_rows: u64,
     max_tap_end: usize,
+    stage_cap: usize,
+    stage_d2d: u64,
+    stage_host: u64,
 }
 
 draft_methods!(Drafter);
@@ -528,6 +528,9 @@ impl Drafter {
             sliding_window,
             tap_rows: 0,
             max_tap_end: 0,
+            stage_cap: tessera_run::DEFAULT_STAGE_ROWS,
+            stage_d2d: 0,
+            stage_host: 0,
         })
     }
 
@@ -577,6 +580,34 @@ impl Drafter {
     /// Total ingested tap rows and peak drafter context end position.
     pub fn tap_stats(&self) -> (u64, usize) {
         (self.tap_rows, self.max_tap_end)
+    }
+
+    /// Sets max tap rows staged on device per slot.
+    pub fn set_stage_cap(&mut self, max_rows: usize) {
+        self.stage_cap = max_rows;
+    }
+
+    /// Returns `(d2d_copies, host_fallbacks)` from skipped tap staging.
+    pub fn stage_stats(&self) -> (u64, u64) {
+        (self.stage_d2d, self.stage_host)
+    }
+
+    pub(crate) fn stage_cap(&self) -> usize {
+        self.stage_cap
+    }
+
+    /// Mutable runner handle for device tap staging.
+    pub fn runner_mut(&mut self) -> &mut dyn Run {
+        &mut *self.core.runner
+    }
+
+    pub(crate) fn note_stage(&mut self, (d2d, host): (u64, u64)) {
+        self.stage_d2d += d2d;
+        self.stage_host += host;
+    }
+
+    pub(crate) fn drop_stage(&mut self, slot: u32) {
+        let _ = self.core.runner.tap_stage(TapStageOp::Drop { slot });
     }
 
     fn tap_bucket(block: usize, total_new: usize, max_rows: usize) -> usize {
@@ -912,29 +943,27 @@ impl Drafter {
 
 /// DFlash speculative decoding over a target and drafter pair.
 pub struct Speculate<'a> {
-    target: &'a mut dyn Hooks,
-    drafter: &'a mut Drafter,
-    spec_len: SpecLen,
-    prefill_chunk: Option<usize>,
     gumbel_coupled: bool,
+    prefill_chunk: Option<usize>,
+    spec_len: SpecLen,
+    drafter: &'a mut Drafter,
+    target: &'a mut dyn Hooks,
 }
 
 impl<'a> Speculate<'a> {
     /// Pairs a tapped target engine with its DFlash drafter.
     pub fn new(target: &'a mut dyn Hooks, drafter: &'a mut Drafter) -> Result<Self, Error> {
-        let width = target.tap_width().ok_or(Error::Taps)?;
-        if width != drafter.tap_width() {
+        if target.tap_width().ok_or(Error::Taps)? != drafter.tap_width() {
             return Err(Error::Rows);
         }
-        let spec_len = SpecLen::fixed(drafter.draft_k())
-            .with_cost(CostModel::dflash())
-            .with_block_draft();
         Ok(Self {
-            target,
-            drafter,
-            spec_len,
-            prefill_chunk: None,
             gumbel_coupled: false,
+            prefill_chunk: None,
+            spec_len: SpecLen::fixed(drafter.draft_k())
+                .with_cost(CostModel::dflash())
+                .with_block_draft(),
+            drafter,
+            target,
         })
     }
 
@@ -951,44 +980,6 @@ spec_entry!(
     spec_len => with_spec_len,
     gumbel = gumbel_coupled,
     |s, target, req, spec, emit| {
-        run_dflash_req(target, s.drafter, &mut s.spec_len, req, spec, emit)
+        crate::spec_loop::run_dflash_req(target, s.drafter, &mut s.spec_len, req, spec, emit)
     }
 );
-
-fn run_dflash_req(
-    target: &mut dyn Hooks,
-    drafter: &mut Drafter,
-    policy: &mut SpecLen,
-    req: SpecReq,
-    spec: SpecLen,
-    emit: &mut dyn FnMut(Event) -> bool,
-) -> Result<SpecStats, Error> {
-    let ctx = crate::spec_loop::DFlashCtx::new(target, drafter, policy, &req.request);
-    let stats = run_speculate_timed(
-        target,
-        drafter,
-        req,
-        emit,
-        (
-            |_: &mut dyn Hooks, dr: &mut Drafter, pos, p: &[u32], len, t| {
-                ctx.on_chunk(dr, pos, p, len, t)
-            },
-            |_: &mut dyn Hooks, _: &mut Drafter, pos, _: &[u32], _, t| Ok(ctx.init(pos, t, spec)),
-            |t: &mut dyn Hooks, dr: &mut Drafter, st: &mut _, s, a, r, gk| {
-                ctx.draft(t, dr, st, (s, a, r), gk)
-            },
-            |t: &mut dyn Hooks,
-             dr: &mut Drafter,
-             st: &mut _,
-             s,
-             a,
-             c,
-             _: &[u32],
-             tp,
-             ss: &mut _,
-             v| { ctx.advance(t, dr, st, (s, a, c, v), tp, ss) },
-        ),
-    )?;
-    ctx.timing.finish(policy);
-    Ok(stats)
-}

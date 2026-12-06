@@ -153,6 +153,7 @@ impl<'a> BatchMtp<'a> {
         );
         let mut adaptive = BatchAdaptive::new(d_sl.max_k(), seed, target.moe_shape());
         adaptive.set_tokens(selector.mode_tokens());
+        crate::spec_loop::drop_all_stages(dflash);
         let peer = DualPeer {
             dflash,
             selector,

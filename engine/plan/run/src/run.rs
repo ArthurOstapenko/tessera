@@ -3,7 +3,7 @@
 use crate::held::Held;
 use crate::kernels::Pending;
 use crate::weights::{fits_slot, fits_whole, load_extra_packed, parts};
-use crate::{Backed, Error, HostPool};
+use crate::{Backed, Error, HostPool, TapStageOp, TapStageOut};
 use std::collections::HashMap;
 use std::fmt;
 use std::ops::Range;
@@ -550,6 +550,10 @@ pub trait Run {
         _bytes: usize,
     ) -> Result<(), Error> {
         Err(Error::Unaddressed(0))
+    }
+    /// Operates on per-slot device tap staging buffers.
+    fn tap_stage(&mut self, _op: TapStageOp<'_>) -> Result<TapStageOut, Error> {
+        Ok(TapStageOut::Unsupported)
     }
     /// How to launch from now on, where the device can.
     fn launching(&mut self, _: Launching) {}

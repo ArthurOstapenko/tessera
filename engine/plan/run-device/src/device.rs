@@ -26,7 +26,7 @@ use tessera_run::kernels::{self, Kernels};
 use tessera_run::overrides::{self, Overrides};
 use tessera_run::rank::{Capture, Sum, grid_cross};
 use tessera_run::run::{Base, Reload, Run};
-use tessera_run::{Backed, Error, HostPool};
+use tessera_run::{Backed, Error, HostPool, TapStageOp, TapStageOut};
 use tessera_steps::hazard::Waves;
 
 mod build;
@@ -80,9 +80,9 @@ pub(crate) struct Runner<D: Device> {
     /// Set when a failure left bindings or retirement incomplete.
     dirty: bool,
     /// Set when a late failure could not drain the context.
-    poisoned: bool,
+    pub(crate) poisoned: bool,
     /// Shared fence synchronizing host-mapped buffers after `queue()`.
-    fence: Arc<QueueFence>,
+    pub(crate) fence: Arc<QueueFence>,
     launching: Launching,
     /// Whether the device overlaps dependent launches at all.
     overlaps: bool,
@@ -114,6 +114,8 @@ pub(crate) struct Runner<D: Device> {
     snaps: crate::kv::StateSnaps<D>,
     /// Reusable device stash for suspended prefill slice spans.
     pub(crate) stash: crate::frame::FrameStash<D>,
+    /// Reusable per-slot device buffers for skipped target taps.
+    pub(crate) tap_stage: crate::tap_stage::TapStage<D>,
     /// The token sampler, or `Some(None)` where it cannot compile.
     sampler: Option<Option<tessera_gpukit::sample::DeviceSampler<D>>>,
     /// Per-runner recipe knobs for runtime execution policies.
@@ -203,6 +205,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             kv: KvMem::default(),
             snaps: crate::kv::StateSnaps::default(),
             stash: crate::frame::FrameStash::default(),
+            tap_stage: crate::tap_stage::TapStage::default(),
             sampler: None,
             knobs: Knobs::default(),
             chip: ctx.platform().arch.clone(),
@@ -926,11 +929,11 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
 
     fn move_kv_pages(&mut self, kind: tessera_kv::Move, p: &[(u32, u32)]) -> Result<bool, Error> {
         self.check_ready()?;
-        let (held, plan) = (&self.base.held, &self.base.plan);
+        let (h, pl) = (&self.base.held, &self.base.plan);
         self.kv
             .host
             .as_mut()
-            .map_or(Ok(false), |h| h.copy(held, plan, kind, p))
+            .map_or(Ok(false), |k| k.copy(h, pl, kind, p))
     }
 
     fn copy_state(&mut self, slot: u32, snap: u32, save: bool) -> Result<bool, Error> {
@@ -951,8 +954,13 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
     }
 
     fn clear_state_snaps(&mut self, slot: u32, keep: &[u32]) {
-        let host = &mut self.snaps.host;
-        host.retain(|&(s, id), _| s != slot || keep.contains(&id));
+        self.snaps
+            .host
+            .retain(|&(s, id), _| s != slot || keep.contains(&id));
+    }
+
+    fn tap_stage(&mut self, op: TapStageOp<'_>) -> Result<TapStageOut, Error> {
+        self.run_tap_stage(op)
     }
 
     fn stash_spans(&mut self, spans: &[(u32, usize, usize)]) -> Result<Option<u64>, Error> {
@@ -976,7 +984,6 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
     }
 
     fn clocked(&mut self, steps: Range<usize>) -> Result<Option<f64>, Error> {
-        self.run(steps, true, true, false, None)
-            .map(|(secs, _)| secs)
+        self.run(steps, true, true, false, None).map(|(s, _)| s)
     }
 }

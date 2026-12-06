@@ -1,7 +1,9 @@
 //! One process's rank of a plan, over a transport.
 
-use crate::{Backed, Base, Error, HostPool, Run};
+use crate::{Backed, Base, Error, HostPool, Run, TapStageOp, TapStageOut};
+use std::cell::RefCell;
 use std::ops::Range;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 use tessera_codegen::Precision;
@@ -287,6 +289,8 @@ pub struct Rank<T: Transport> {
     host_gathers: (u64, Vec<usize>),
     /// Whether an async `queue` launched grid sums not yet checked.
     queued_sums: bool,
+    /// Whether any device tap stage allocation succeeded across ranks.
+    ever_staged: bool,
 }
 
 impl<T: Transport> Drop for Rank<T> {
@@ -341,6 +345,7 @@ impl<T: Transport> Rank<T> {
             grid: None,
             host_gathers: (0, Vec::new()),
             queued_sums: false,
+            ever_staged: false,
         })
     }
 
@@ -354,6 +359,7 @@ impl<T: Transport> Rank<T> {
             grid: None,
             host_gathers: (0, Vec::new()),
             queued_sums: false,
+            ever_staged: false,
         })
     }
 
@@ -653,6 +659,33 @@ impl<T: Transport> Rank<T> {
         }
         Ok(())
     }
+    fn agree_replan(&mut self, res: Result<(), Error>) -> Result<(), Error> {
+        if !self.ever_staged || self.transport.ranks() <= 1 {
+            return res;
+        }
+        let tag = match &res {
+            Ok(()) => 0u8,
+            Err(Error::OverBudget { .. }) => 1,
+            Err(_) => 2,
+        };
+        let votes = self.transport.exchange(&[tag])?;
+        if votes.iter().all(|v| v.first() == Some(&0)) {
+            return res;
+        }
+        if votes.iter().any(|v| v.first() == Some(&2)) {
+            return match res {
+                Err(e) if !matches!(e, Error::OverBudget { .. }) => Err(e),
+                _ => Err(Error::RankOrder),
+            };
+        }
+        match res {
+            Err(e @ Error::OverBudget { .. }) => Err(e),
+            _ => Err(Error::OverBudget {
+                planned: 0,
+                budget: 0,
+            }),
+        }
+    }
 }
 
 impl<T: Transport> Run for Rank<T> {
@@ -665,19 +698,19 @@ impl<T: Transport> Run for Rank<T> {
     }
 
     fn replan(&mut self, plan: &Plan) -> Result<(), Error> {
-        carried(plan, self.grid.as_deref())?;
-        match &mut self.runner {
+        let res = carried(plan, self.grid.as_deref()).and_then(|()| match &mut self.runner {
             Inner::Device(dev) => dev.replan_with(plan, self.grid.as_deref_mut()),
             Inner::Plain(r) => r.replan(plan),
-        }
+        });
+        self.agree_replan(res)
     }
 
     fn replan_shared(&mut self, plan: Arc<Plan>) -> Result<(), Error> {
-        carried(&plan, self.grid.as_deref())?;
-        match &mut self.runner {
+        let res = carried(&plan, self.grid.as_deref()).and_then(|()| match &mut self.runner {
             Inner::Device(dev) => dev.replan_shared_with(plan, self.grid.as_deref_mut()),
             Inner::Plain(r) => r.replan_shared(plan),
-        }
+        });
+        self.agree_replan(res)
     }
 
     fn gather(&mut self, plan: &Plan, jobs: &mut Vec<crate::kernels::Pending>) {
@@ -770,6 +803,65 @@ impl<T: Transport> Run for Rank<T> {
             .copy_from(dst, dst_byte_off, src_addr, bytes)
     }
 
+    fn tap_stage(&mut self, op: TapStageOp<'_>) -> Result<TapStageOut, Error> {
+        match op {
+            TapStageOp::Alloc { slot, bytes } => {
+                let local = (|| {
+                    let hit = self.runner.run_mut().tap_stage(TapStageOp::Probe {
+                        slot,
+                        min_bytes: bytes,
+                    })?;
+                    if hit != TapStageOut::Done
+                        && let Some(grid) = &mut self.grid
+                    {
+                        grid.pause()?;
+                    }
+                    self.runner.run_mut().tap_stage(op)
+                })();
+                if self.transport.ranks() <= 1 {
+                    return local;
+                }
+                let tag = match &local {
+                    Ok(TapStageOut::Addr { .. }) => 1u8,
+                    Ok(_) | Err(Error::OverBudget { .. }) => 0,
+                    Err(_) => 2,
+                };
+                let votes = self.transport.exchange(&[tag])?;
+                if votes.iter().all(|v| v.first() == Some(&1)) {
+                    self.ever_staged = true;
+                    return local;
+                }
+                if tag == 1 {
+                    if let Some(grid) = &mut self.grid {
+                        let _ = grid.pause();
+                    }
+                    let _ = self.runner.run_mut().tap_stage(TapStageOp::Drop { slot });
+                }
+                if votes.iter().any(|v| v.first() == Some(&2)) {
+                    return match local {
+                        Err(e) if !matches!(e, Error::OverBudget { .. }) => Err(e),
+                        _ => Err(Error::RankOrder),
+                    };
+                }
+                return Ok(TapStageOut::Unsupported);
+            }
+            TapStageOp::Drop { slot } => {
+                let has = self
+                    .runner
+                    .run_mut()
+                    .tap_stage(TapStageOp::Probe { slot, min_bytes: 0 })?;
+                if has != TapStageOut::Done {
+                    return Ok(TapStageOut::Done);
+                }
+                if let Some(grid) = &mut self.grid {
+                    grid.pause()?;
+                }
+            }
+            _ => {}
+        }
+        self.runner.run_mut().tap_stage(op)
+    }
+
     fn launching(&mut self, how: Launching) {
         if let Some(grid) = &mut self.grid {
             let _ = grid.pause();
@@ -845,4 +937,51 @@ impl<T: Transport> Run for Rank<T> {
     fn precision(&self) -> Precision {
         self.runner.run().precision()
     }
+}
+
+/// One transport shared by target and drafter in alternation.
+pub struct SharedTransport(pub Rc<RefCell<Box<dyn Transport>>>);
+
+impl Transport for SharedTransport {
+    fn rank(&self) -> u32 {
+        self.0.borrow().rank()
+    }
+
+    fn ranks(&self) -> u32 {
+        self.0.borrow().ranks()
+    }
+
+    fn exchange(&mut self, mine: &[u8]) -> Result<Vec<Vec<u8>>, tessera_engine_comm::Error> {
+        self.0.borrow_mut().exchange(mine)
+    }
+}
+
+/// One persistent sum grid shared by target and drafter.
+pub struct SharedSum(pub Rc<RefCell<Box<dyn Sum>>>);
+
+macro_rules! fwd_sum {
+    (mut $f:ident($($a:ident: $t:ty),*) -> $r:ty) => {
+        fn $f(&mut self, $($a: $t),*) -> $r { self.0.borrow_mut().$f($($a),*) }
+    };
+    (ref $f:ident($($a:ident: $t:ty),*) -> $r:ty) => {
+        fn $f(&self, $($a: $t),*) -> $r { self.0.borrow().$f($($a),*) }
+    };
+}
+
+impl Sum for SharedSum {
+    fwd_sum!(mut sum(from: u64, to: u64, len: usize, wire: DType) -> Result<(), Error>);
+    fwd_sum!(mut sum_bf16(from: u64, to: u64, len: usize, wire: DType) -> Result<bool, Error>);
+    fwd_sum!(mut sum_add_norm(args: AddNorm) -> Result<bool, Error>);
+    fwd_sum!(ref wire() -> DType);
+    fwd_sum!(ref carries(wire: DType) -> bool);
+    fwd_sum!(ref shares_bus() -> bool);
+    fwd_sum!(mut gather(f: u64, t: u64, p: usize, n: usize, r: usize) -> Result<bool, Error>);
+    fwd_sum!(mut gather_bf16(f: u64, t: u64, p: usize, n: usize, r: usize) -> Result<bool, Error>);
+    fwd_sum!(mut reduce_scatter(op: SliceOp) -> Result<bool, Error>);
+    fwd_sum!(mut gather_rows(op: SliceOp) -> Result<bool, Error>);
+    fwd_sum!(ref capturable() -> bool);
+    fwd_sum!(mut pause() -> Result<(), Error>);
+    fwd_sum!(mut check() -> Result<(), Error>);
+    fwd_sum!(mut timing(on: bool) -> ());
+    fwd_sum!(mut spent() -> Result<Option<[f64; 2]>, Error>);
 }

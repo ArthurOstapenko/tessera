@@ -18,6 +18,7 @@ pub mod sizer;
 pub mod slice;
 #[cfg(test)]
 mod slice_test;
+pub mod tap_stage;
 pub mod testing;
 mod watch;
 mod weights;
@@ -26,9 +27,12 @@ pub use grid::{FormMeta, Grid, Item, ItemKind, KeptDesc, Layout};
 pub use held::Held;
 pub use loopback::Loopback;
 pub use overrides::{set_flattener, text as kernel_text};
-pub use rank::{AddNorm, Rank, RankRun, SliceOp, Sum, sum_wire};
+pub use rank::{AddNorm, Rank, RankRun, SharedSum, SharedTransport, SliceOp, Sum, sum_wire};
 pub use run::{Base, Outcome, Reload, Run};
 pub use slice::{SliceOut, SlicedPlan};
+pub use tap_stage::{
+    DEFAULT_STAGE_ROWS, StagedTaps, TapAccum, TapStageOp, TapStageOut, TapsBuf, TapsIn,
+};
 pub use tessera_engine_comm::{Backed, HostPool};
 pub use tessera_gpukit::device::KernelAttrs;
 pub use tessera_gpukit::sample::{Drawn, NO_DRAFT, SampleRow, VerifyRow};

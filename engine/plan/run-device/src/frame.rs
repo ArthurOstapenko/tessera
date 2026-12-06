@@ -94,7 +94,10 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         let total = self.validate_device_spans(spans)?;
         let base = self.base();
         let plan_bytes: u64 = base.plan.buffers.iter().map(|&b| b as u64).sum();
-        let used = plan_bytes.max(base.held.total()) + base.beside + base.stage;
+        let used = plan_bytes.max(base.held.total())
+            + base.beside
+            + base.stage
+            + self.tap_stage.alloc_bytes();
         let headroom = base.budget.map(|l| l.saturating_sub(used) as usize);
         let Some(dst) = self.stash.ensure(self.ctx, total, headroom) else {
             self.stash.invalidate();

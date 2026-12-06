@@ -730,6 +730,7 @@ impl<'a> DualSpeculate<'a> {
         let m_len = SpecLen::fixed(depth)
             .with_cost(CostModel::dual_mtp())
             .with_mtp_seeds();
+        crate::spec_loop::drop_all_stages(dflash);
         Ok(Self {
             target,
             dflash,

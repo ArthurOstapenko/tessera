@@ -2,204 +2,21 @@
 
 use crate::spec_len::{DFlashState, DFlashTiming, DraftAction, SpecLen};
 use crate::speculate::{Drafter, SpecStats};
-use std::cell::RefCell;
-use std::rc::Rc;
 use std::time::Instant;
-use tessera_engine_comm::{Error as CommError, Transport};
+use tessera_engine_comm::Transport;
 pub(crate) use tessera_engine_hooks::dfly::DflyCopy as D2dCopy;
 pub(crate) use tessera_engine_hooks::spec_wire::{
-    FNV_SEED, SpecReq, fill_d2d, fnv_u32, follow_loop, run_speculate, run_speculate_timed, span,
-    start_req,
+    FNV_SEED, PleRound, SharedSum, SharedTransport, SpecReq, fill_d2d, fnv_u32, follow_loop,
+    ple_all_cached, ple_mark_cached, ple_round, ple_shape, round_ple, run_speculate,
+    run_speculate_timed, span, start_req, validate_ple,
 };
-use tessera_engine_hooks::{Error, GumbelKey, Hooks, PleRowFormat, PleStore, Request, TapsBuf};
-use tessera_graph::DimName::Vocab;
-use tessera_graph::{Bf16, DType, E4M3, Graph, Role};
+use tessera_engine_hooks::{
+    Error, Event, GumbelKey, Hooks, PleRowFormat, PleStore, Request, TapsBuf,
+};
+use tessera_graph::{Graph, Role};
 use tessera_interp::Tensor;
-use tessera_lower::Device;
-use tessera_lower::form::writable;
-use tessera_run::{AddNorm, Error as RunError, SliceOp, Sum};
-
-/// Expected `(vocab, hidden)` for a graph with a `Role::Ple` input.
-pub(crate) fn ple_shape(graph: &Graph) -> Result<Option<(usize, usize)>, Error> {
-    let Some(port) = graph.entries[0].inputs.iter().find(|p| p.role == Role::Ple) else {
-        return Ok(None);
-    };
-    let hidden = port
-        .ty
-        .shape
-        .0
-        .last()
-        .and_then(|d| d.value(&graph.dims, &|_| None))
-        .map(|n| n as usize)
-        .ok_or(Error::Taps)?;
-    let vocab = graph
-        .dims
-        .iter()
-        .find(|d| d.name == Vocab)
-        .map(|d| d.size.max() as usize)
-        .ok_or(Error::Taps)?;
-    Ok(Some((vocab, hidden)))
-}
-
-/// Validates a direct `PleStore` against `want = (vocab, hidden)`.
-pub(crate) fn validate_ple(
-    want: Option<(usize, usize)>,
-    tp_attached: bool,
-    store: &mut PleStore,
-) -> Result<(), Error> {
-    let bad = |msg: String| Error::Ple(std::io::Error::new(std::io::ErrorKind::InvalidInput, msg));
-    if tp_attached {
-        return Err(bad("dflash TP PLE store cannot be replaced".into()));
-    }
-    let Some((want_vocab, want_hidden)) = want else {
-        return Err(Error::Port {
-            entry: 0,
-            role: Role::Ple,
-        });
-    };
-    let Some((vocab, hidden, _)) = store.direct_spec() else {
-        return Err(bad(
-            "dflash requires an unmapped single direct PLE table".into()
-        ));
-    };
-    if vocab != want_vocab || hidden != want_hidden {
-        return Err(bad(format!(
-            "dflash PLE shape [{vocab}, {hidden}] does not match [{want_vocab}, {want_hidden}]"
-        )));
-    }
-    store.check_extent()?;
-    Ok(())
-}
-
-/// Host `Role::Ple` activation rounding mode matching device `Gather`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PleRound {
-    None,
-    Bf16Hw,
-    Bf16Cuda,
-    Bf16Soft,
-    Fp8Hw,
-    Fp8Soft,
-}
-
-/// Resolves the `head`-scope gather output rounding mode once on open.
-pub(crate) fn ple_round(device: &Device) -> PleRound {
-    let act = writable(device.pins.at("head").activations).name();
-    let backend = device.platform.backend.as_str();
-    let sm = device
-        .platform
-        .arch
-        .strip_prefix("sm_")
-        .and_then(|s| s.parse::<u32>().ok());
-    match act {
-        "bf16" => match backend {
-            "host" => PleRound::Bf16Hw,
-            "metal" if device.platform.limits.msl_bfloat => PleRound::Bf16Hw,
-            "cuda" if sm.is_some_and(|v| v >= 80) => PleRound::Bf16Cuda,
-            _ => PleRound::Bf16Soft,
-        },
-        "fp8" => match backend {
-            "host" => PleRound::Fp8Hw,
-            "cuda" if sm.is_some_and(|v| v >= 89) => PleRound::Fp8Hw,
-            _ => PleRound::Fp8Soft,
-        },
-        _ => PleRound::None,
-    }
-}
-
-/// Rounds host `Role::Ple` floats to match device gather output form.
-pub(crate) fn round_ple(ple: Tensor, fmt: PleRowFormat, mode: PleRound) -> Tensor {
-    if mode == PleRound::None || (mode == PleRound::Bf16Soft && fmt == PleRowFormat::Bf16) {
-        return ple;
-    }
-    let Ok(src) = ple.floats() else {
-        return ple;
-    };
-    if fmt == PleRowFormat::Bf16
-        && matches!(mode, PleRound::Bf16Hw | PleRound::Bf16Cuda)
-        && !src.iter().any(|v| v.is_nan())
-    {
-        return ple;
-    }
-    let out: Vec<f32> = src
-        .iter()
-        .map(|&v| match mode {
-            PleRound::Bf16Hw => f32::from(Bf16::from(v)),
-            PleRound::Bf16Cuda if v.is_nan() => f32::from(Bf16(0x7fff)),
-            PleRound::Bf16Cuda => f32::from(Bf16::from(v)),
-            PleRound::Bf16Soft => {
-                let b = v.to_bits();
-                f32::from(Bf16(
-                    (b.wrapping_add(0x7fff).wrapping_add((b >> 16) & 1) >> 16) as u16,
-                ))
-            }
-            PleRound::Fp8Hw => f32::from(E4M3::from(v)),
-            PleRound::Fp8Soft => {
-                let b = E4M3::from(v).0;
-                if (b & 0x7f) == 0x7f {
-                    if b & 0x80 != 0 { -480.0 } else { 480.0 }
-                } else {
-                    f32::from(E4M3(b))
-                }
-            }
-            PleRound::None => v,
-        })
-        .collect();
-    Tensor::f32(ple.shape, out)
-}
-
-const PLE_HASH: u64 = 0x9E37_79B9_7F4A_7C15;
-
-fn ple_slot(row: u64, mask: usize) -> usize {
-    (row.wrapping_mul(PLE_HASH) as usize) & mask
-}
-
-fn ple_all_cached(tags: &[u64], vocab: usize, tokens: &[u32]) -> bool {
-    if tags.is_empty() {
-        return false;
-    }
-    let mask = tags.len() - 1;
-    tokens.iter().all(|&t| {
-        let id = u64::from(t);
-        id >= vocab as u64 || tags[ple_slot(id, mask)] == id
-    })
-}
-
-fn ple_mark_cached(
-    tags: &mut Vec<u64>,
-    seen: &mut Vec<u32>,
-    epoch: &mut u32,
-    cache_len: usize,
-    vocab: usize,
-    tokens: &[u32],
-) {
-    if tags.len() != cache_len {
-        tags.clear();
-        tags.resize(cache_len, u64::MAX);
-        seen.clear();
-        seen.resize(cache_len, 0);
-        *epoch = 0;
-    }
-    *epoch = epoch.wrapping_add(1);
-    if *epoch == 0 {
-        seen.fill(0);
-        *epoch = 1;
-    }
-    let mask = cache_len - 1;
-    for &t in tokens {
-        let id = u64::from(t);
-        if id >= vocab as u64 {
-            continue;
-        }
-        let slot = ple_slot(id, mask);
-        if seen[slot] != *epoch {
-            seen[slot] = *epoch;
-            tags[slot] = id;
-        } else if tags[slot] != id {
-            tags[slot] = u64::MAX;
-        }
-    }
-}
+use tessera_lower::{Device, Slot};
+use tessera_run::Error as RunError;
 
 /// Verifies all TP ranks agree on host vs device embedding.
 pub(crate) fn agree_ple_mode(
@@ -331,53 +148,6 @@ impl PleState {
     }
 }
 
-/// One transport shared by target and drafter in alternation.
-pub(crate) struct SharedTransport(pub(crate) Rc<RefCell<Box<dyn Transport>>>);
-
-impl Transport for SharedTransport {
-    fn rank(&self) -> u32 {
-        self.0.borrow().rank()
-    }
-
-    fn ranks(&self) -> u32 {
-        self.0.borrow().ranks()
-    }
-
-    fn exchange(&mut self, mine: &[u8]) -> Result<Vec<Vec<u8>>, CommError> {
-        self.0.borrow_mut().exchange(mine)
-    }
-}
-
-/// One persistent sum grid shared by target and drafter.
-pub(crate) struct SharedSum(pub(crate) Rc<RefCell<Box<dyn Sum>>>);
-
-macro_rules! fwd_sum {
-    (mut $f:ident($($a:ident: $t:ty),*) -> $r:ty) => {
-        fn $f(&mut self, $($a: $t),*) -> $r { self.0.borrow_mut().$f($($a),*) }
-    };
-    (ref $f:ident($($a:ident: $t:ty),*) -> $r:ty) => {
-        fn $f(&self, $($a: $t),*) -> $r { self.0.borrow().$f($($a),*) }
-    };
-}
-
-impl Sum for SharedSum {
-    fwd_sum!(mut sum(from: u64, to: u64, len: usize, wire: DType) -> Result<(), RunError>);
-    fwd_sum!(mut sum_bf16(from: u64, to: u64, len: usize, wire: DType) -> Result<bool, RunError>);
-    fwd_sum!(mut sum_add_norm(args: AddNorm) -> Result<bool, RunError>);
-    fwd_sum!(ref wire() -> DType);
-    fwd_sum!(ref carries(wire: DType) -> bool);
-    fwd_sum!(ref shares_bus() -> bool);
-    fwd_sum!(mut gather(f: u64, t: u64, p: usize, n: usize, r: usize) -> Result<bool, RunError>);
-    fwd_sum!(mut gather_bf16(f: u64, t: u64, p: usize, n: usize, r: usize) -> Result<bool, RunError>);
-    fwd_sum!(mut reduce_scatter(op: SliceOp) -> Result<bool, RunError>);
-    fwd_sum!(mut gather_rows(op: SliceOp) -> Result<bool, RunError>);
-    fwd_sum!(ref capturable() -> bool);
-    fwd_sum!(mut pause() -> Result<(), RunError>);
-    fwd_sum!(mut check() -> Result<(), RunError>);
-    fwd_sum!(mut timing(on: bool) -> ());
-    fwd_sum!(mut spent() -> Result<Option<[f64; 2]>, RunError>);
-}
-
 macro_rules! spec_entry {
     (
         $ty:ty,
@@ -470,27 +240,60 @@ impl DFlashCtx {
         }
     }
 
-    pub(crate) fn on_chunk(
+    fn on_chunk(
         &self,
         dr: &mut Drafter,
-        pos: usize,
-        prompt: &[u32],
-        len: usize,
+        (pos, len): (usize, usize),
+        p: &[u32],
         taps: TapsBuf,
     ) -> Result<(), Error> {
         let [block, tap_w, _, d_ctx, drop] = self.dims;
         let end = pos + len;
-        if end > drop && (prompt.len() - drop) + block <= d_ctx {
+        if end > drop && (p.len() - drop) + block <= d_ctx {
             let skip = drop.saturating_sub(pos);
-            let (in_t, w) = (taps.as_in_from(skip, tap_w), dr.draft_wants());
-            dr.run_taps(0, prompt[end], end - drop, pos + skip - drop, in_t, w)?;
+            dr.run_taps(
+                0,
+                p[end],
+                end - drop,
+                pos + skip - drop,
+                taps.as_in_from(skip, tap_w),
+                dr.draft_wants(),
+            )?;
         }
         Ok(())
     }
 
-    pub(crate) fn init(&self, pos: usize, taps: TapsBuf, spec: SpecLen) -> DFlashState {
+    fn init(&self, pos: usize, taps: TapsBuf, spec: SpecLen, cap: usize) -> DFlashState {
         let skip = self.dims[4].saturating_sub(pos);
-        DFlashState::new(pos + skip - self.dims[4], skip, taps, spec)
+        DFlashState::new(pos + skip - self.dims[4], skip, taps, spec, cap)
+    }
+
+    fn flush_once(
+        t: &dyn Hooks,
+        dr: &mut Drafter,
+        st: &mut DFlashState,
+        tap_w: usize,
+        (anchor, d_start): (u32, usize),
+        w: tessera_lower::Wants,
+    ) -> Result<(Vec<Slot>, usize), Error> {
+        let ctx_pos = st.taps.ctx_pos();
+        let flushed = st
+            .taps
+            .prepare_flush(dr.runner_mut(), t.runner(), tap_w, d_start)?;
+        dr.note_stage(st.taps.take_stats());
+        let taps_in = st.taps.flush_in(tap_w)?;
+        let out = match dr.run_taps(0, anchor, d_start, ctx_pos, taps_in, w) {
+            Ok(out) => out,
+            Err(Error::Run(RunError::OverBudget { .. })) if st.taps.is_device_staged() => {
+                st.taps.spill_host(dr.runner_mut(), tap_w)?;
+                dr.note_stage(st.taps.take_stats());
+                let host_in = st.taps.flush_in(tap_w)?;
+                dr.run_taps(0, anchor, d_start, ctx_pos, host_in, w)?
+            }
+            Err(e) => return Err(e),
+        };
+        st.taps.finish_flush(dr.runner_mut(), d_start);
+        Ok((out, flushed))
     }
 
     pub(crate) fn draft(
@@ -509,11 +312,9 @@ impl DFlashCtx {
         let fits = start + block <= max_ctx && d_start + block <= d_ctx;
         if rem == 0 {
             if d_start > st.taps.ctx_pos() && fits {
-                let _ = st.taps.flush_with(t.runner(), tap_w, d_start, |c, x| {
-                    dr.run_taps(0, anchor, d_start, c, x, dr.draft_wants())
-                })?;
+                let _ = Self::flush_once(t, dr, st, tap_w, (anchor, d_start), dr.draft_wants())?;
             } else if !fits {
-                st.taps.clear();
+                st.taps.clear(dr.runner_mut());
             }
             (st.last_lp, st.last_action) = (None, DraftAction::Skip);
             return Ok(None);
@@ -522,16 +323,13 @@ impl DFlashCtx {
             .draft_k()
             .min(rem.saturating_sub(1))
             .min(max_ctx.saturating_sub(start + 1));
-        if st
-            .prepare_draft(t.runner(), tap_w, fits, rem, avail)?
-            .is_none()
-        {
+        let ready = st.prepare_draft(dr.runner_mut(), t.runner(), tap_w, fits, rem, avail)?;
+        dr.note_stage(st.taps.take_stats());
+        if ready.is_none() {
             return Ok(None);
         }
         let t0 = Instant::now();
-        let (out, flushed) = st.taps.flush_with(t.runner(), tap_w, d_start, |c, x| {
-            dr.run_taps(0, anchor, d_start, c, x, w)
-        })?;
+        let (out, flushed) = Self::flush_once(t, dr, st, tap_w, (anchor, d_start), w)?;
         let (drafts, lp) = dr
             .read_draft_coupled(&out, &[gkey])?
             .pop()
@@ -546,7 +344,7 @@ impl DFlashCtx {
     pub(crate) fn advance(
         &self,
         t: &mut dyn Hooks,
-        dr: &Drafter,
+        dr: &mut Drafter,
         st: &mut DFlashState,
         (start, acc, commit, v_ms): (usize, (usize, usize), usize, f64),
         taps: TapsBuf,
@@ -558,6 +356,7 @@ impl DFlashCtx {
         let fits = next + block <= max_ctx && next.saturating_sub(drop) + block <= d_ctx;
         st.advance(
             t,
+            dr.runner_mut(),
             &self.timing,
             tap_w,
             acc,
@@ -567,6 +366,55 @@ impl DFlashCtx {
             fits,
             taps,
             stats,
-        )
+        )?;
+        dr.note_stage(st.taps.take_stats());
+        Ok(())
     }
+}
+
+pub(crate) fn drop_all_stages(dr: &mut Drafter) {
+    for slot in 0..dr.slots() as u32 {
+        dr.drop_stage(slot);
+    }
+}
+
+pub(crate) fn run_dflash_req(
+    target: &mut dyn Hooks,
+    drafter: &mut Drafter,
+    policy: &mut SpecLen,
+    req: SpecReq,
+    spec: SpecLen,
+    emit: &mut dyn FnMut(Event) -> bool,
+) -> Result<SpecStats, Error> {
+    drop_all_stages(drafter);
+    let ctx = DFlashCtx::new(target, drafter, policy, &req.request);
+    let res = run_speculate_timed(
+        target,
+        drafter,
+        req,
+        emit,
+        (
+            |_: &mut dyn Hooks, d: &mut Drafter, p, k: &[u32], l, t| ctx.on_chunk(d, (p, l), k, t),
+            |_: &mut dyn Hooks, d: &mut Drafter, p, _: &[u32], _, t| {
+                Ok(ctx.init(p, t, spec, d.stage_cap()))
+            },
+            |t: &mut dyn Hooks, d: &mut Drafter, s: &mut _, p, a, r, g| {
+                ctx.draft(t, d, s, (p, a, r), g)
+            },
+            |t: &mut dyn Hooks,
+             d: &mut Drafter,
+             s: &mut _,
+             p,
+             a,
+             c,
+             _: &[u32],
+             tp,
+             ss: &mut _,
+             v| { ctx.advance(t, d, s, (p, a, c, v), tp, ss) },
+        ),
+    );
+    drop_all_stages(drafter);
+    let stats = res?;
+    ctx.timing.finish(policy);
+    Ok(stats)
 }

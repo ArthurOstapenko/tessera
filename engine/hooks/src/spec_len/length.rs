@@ -2,11 +2,11 @@
 
 use super::depth::{DRAFT_TAG, SplitTag, VERIFY_TAG, split_tag};
 use super::{CostModel, DEFAULT_LEVELS, MAX_K, SpecLen};
-use crate::{Error, Hooks, TapsBuf, TapsIn, row_bucket};
+use crate::{Error, Hooks, TapsBuf, row_bucket};
 use std::cell::Cell;
 use tessera_engine_comm::{Reader, Writer};
-use tessera_lower::Slot;
-use tessera_run::{Error as RunError, Run};
+use tessera_run::Run;
+use tessera_run::TapAccum;
 
 /// Warmed power-of-2 draft lengths (`M = k + 1`).
 const POW2_LEVELS: [usize; 4] = [1, 3, 7, 15];
@@ -546,155 +546,6 @@ impl SkipCooldown {
     }
 }
 
-/// Preserves target hidden-state taps across skipped drafting rounds.
-pub struct TapAccum {
-    ctx_pos: usize,
-    skip: usize,
-    live: Option<TapsBuf>,
-    pending: Vec<f32>,
-}
-
-impl TapAccum {
-    /// Starts tap tracking from final prefill chunk taps.
-    pub fn new(ctx_pos: usize, skip: usize, live: TapsBuf) -> Self {
-        Self {
-            ctx_pos,
-            skip,
-            live: Some(live),
-            pending: Vec::new(),
-        }
-    }
-
-    pub fn ctx_pos(&self) -> usize {
-        self.ctx_pos
-    }
-
-    /// Whether no host-buffered taps await a flush.
-    pub fn is_live_only(&self) -> bool {
-        self.pending.is_empty() && self.live.is_some()
-    }
-
-    /// Pending host-buffered floats across skipped steps.
-    pub fn pending(&self) -> &[f32] {
-        &self.pending
-    }
-
-    /// Copies transient live taps to host before skipping.
-    pub fn materialize(&mut self, runner: &dyn Run, width: usize) -> Result<(), Error> {
-        let Some(taps) = self.live.take() else {
-            return Ok(());
-        };
-        let raw = taps.into_host(runner, width)?;
-        let start = (self.skip * width).min(raw.len());
-        self.pending.extend_from_slice(&raw[start..]);
-        self.skip = 0;
-        Ok(())
-    }
-
-    /// Takes the live zero-copy buffer and leading skip.
-    pub fn take_live(&mut self) -> Option<(TapsBuf, usize)> {
-        let skip = self.skip;
-        self.skip = 0;
-        self.live.take().map(|t| (t, skip))
-    }
-
-    /// Clears pending host taps and advances `ctx_pos`.
-    pub fn finish_flush(&mut self, new_ctx_pos: usize) {
-        self.pending.clear();
-        self.live = None;
-        self.skip = 0;
-        self.ctx_pos = new_ctx_pos;
-    }
-
-    /// Drops buffered taps when no future drafts fit.
-    pub fn clear(&mut self) {
-        self.live = None;
-        self.pending.clear();
-        self.skip = 0;
-    }
-
-    /// Flushes live or pending taps through `run` and advances `ctx_pos`.
-    pub fn flush_with(
-        &mut self,
-        runner: &dyn Run,
-        width: usize,
-        d_start: usize,
-        run: impl FnOnce(usize, TapsIn<'_>) -> Result<Vec<Slot>, Error>,
-    ) -> Result<(Vec<Slot>, usize), Error> {
-        let ctx_pos = self.ctx_pos;
-        let n_new = d_start.checked_sub(ctx_pos).ok_or(Error::RowPlace)?;
-        let out = if self.is_live_only() {
-            let (live, skip) = self.take_live().expect("live taps");
-            run(ctx_pos, live.as_in_from(skip, width))?
-        } else {
-            self.materialize(runner, width)?;
-            let buf = self.pending();
-            if buf.len() != n_new * width {
-                return Err(Error::Rows);
-            }
-            run(ctx_pos, TapsIn::Host(buf))?
-        };
-        self.finish_flush(d_start);
-        Ok((out, n_new))
-    }
-
-    /// Stores `commit` newly verified tap rows.
-    pub fn push_commit(
-        &mut self,
-        runner: &dyn Run,
-        mut taps: TapsBuf,
-        commit: usize,
-        width: usize,
-    ) -> Result<(), Error> {
-        taps.keep_rows(commit, width);
-        if self.pending.is_empty() && self.live.is_none() {
-            self.live = Some(taps);
-            self.skip = 0;
-            return Ok(());
-        }
-        let host = taps.into_host(runner, width)?;
-        self.pending.extend_from_slice(&host);
-        Ok(())
-    }
-}
-
-/// Copies rows `[row_off .. row_off + rows)` into `dst`.
-fn append_taps_slice(
-    dst: &mut Vec<f32>,
-    raw: &TapsBuf,
-    cached_host: &mut Option<Vec<f32>>,
-    runner: &dyn Run,
-    row_off: usize,
-    rows: usize,
-    width: usize,
-) -> Result<(), Error> {
-    if rows == 0 {
-        return Ok(());
-    }
-    let (lo, hi) = (row_off * width, (row_off + rows) * width);
-    match raw {
-        TapsBuf::Host(v) => {
-            if hi > v.len() {
-                return Err(Error::Rows);
-            }
-            dst.extend_from_slice(&v[lo..hi]);
-        }
-        TapsBuf::Device { slot, .. } => {
-            if cached_host.is_none() {
-                let data = runner.read(*slot)?;
-                let floats = data.floats().map_err(RunError::from)?;
-                *cached_host = Some(floats.to_vec());
-            }
-            let buf = cached_host.as_deref().expect("cached host taps");
-            if hi > buf.len() {
-                return Err(Error::Rows);
-            }
-            dst.extend_from_slice(&buf[lo..hi]);
-        }
-    }
-    Ok(())
-}
-
 /// Request-scoped timing accumulator for single-stream DFlash.
 pub struct DFlashTiming {
     ranked: bool,
@@ -795,9 +646,15 @@ pub struct DFlashState {
 
 impl DFlashState {
     /// Starts state from final prefill chunk taps.
-    pub fn new(ctx_pos: usize, skip: usize, taps: TapsBuf, spec: SpecLen) -> Self {
+    pub fn new(
+        ctx_pos: usize,
+        skip: usize,
+        taps: TapsBuf,
+        spec: SpecLen,
+        max_stage_rows: usize,
+    ) -> Self {
         Self {
-            taps: TapAccum::new(ctx_pos, skip, taps),
+            taps: TapAccum::new(ctx_pos, skip, taps, max_stage_rows),
             spec,
             last_lp: None,
             cooldown: SkipCooldown::default(),
@@ -809,7 +666,8 @@ impl DFlashState {
     /// Decides whether to skip or run drafting, returning `avail`.
     pub fn prepare_draft(
         &mut self,
-        runner: &dyn Run,
+        stage: &mut dyn Run,
+        target: &dyn Run,
         width: usize,
         fits: bool,
         remaining: usize,
@@ -818,13 +676,13 @@ impl DFlashState {
         if remaining == 1 || !fits || avail == 0 {
             self.last_lp = None;
             self.last_action = DraftAction::Skip;
-            self.taps.clear();
+            self.taps.clear(stage);
             return Ok(None);
         }
         let action = self.cooldown.decide(&self.spec, avail);
         self.last_action = action;
         if action == DraftAction::Skip {
-            self.taps.materialize(runner, width)?;
+            self.taps.materialize(stage, target, width)?;
             self.last_lp = None;
             return Ok(None);
         }
@@ -856,6 +714,7 @@ impl DFlashState {
     pub fn advance(
         &mut self,
         target: &mut dyn Hooks,
+        stage: &mut dyn Run,
         timing: &DFlashTiming,
         width: usize,
         (spec_n, spec_acc): (usize, usize),
@@ -877,115 +736,10 @@ impl DFlashState {
             .on_step_result(&self.spec, next_avail, self.last_action, spec_n, spec_acc);
         if fits {
             self.taps
-                .push_commit(target.runner(), block_taps, commit, width)?;
+                .push_commit(stage, target.runner(), block_taps, commit, width)?;
         } else {
-            self.taps.clear();
+            self.taps.clear(stage);
         }
         Ok(())
-    }
-}
-
-/// Per-slot tap-buffering and skip cooldown state for `BatchDFlash`.
-#[derive(Default)]
-pub struct BatchSkip {
-    pub d_ctx_pos: usize,
-    pub pending_taps: Vec<f32>,
-    pub cooldown: SkipCooldown,
-    pub last_action: DraftAction,
-}
-
-impl BatchSkip {
-    /// Starts batch skip state at initial drafter context offset.
-    pub fn new(d_ctx_pos: usize) -> Self {
-        Self {
-            d_ctx_pos,
-            ..Self::default()
-        }
-    }
-
-    /// Resets buffered taps after rebasing `d_base`.
-    pub fn rebase(&mut self) {
-        self.d_ctx_pos = 0;
-        self.pending_taps.clear();
-    }
-
-    /// Advances `d_ctx_pos` and clears buffered taps after launch.
-    pub fn finish_flush(&mut self, d_new: usize) {
-        self.d_ctx_pos = d_new;
-        self.pending_taps.clear();
-    }
-
-    /// Reads device `raw_taps` onto host when mixed jobs need it.
-    pub fn host_taps(
-        need_host: bool,
-        raw_taps: &TapsBuf,
-        cached_host: Option<Vec<f32>>,
-        runner: &dyn Run,
-    ) -> Result<Option<Vec<f32>>, Error> {
-        if !need_host {
-            return Ok(None);
-        }
-        let TapsBuf::Device { slot, .. } = raw_taps else {
-            return Ok(None);
-        };
-        match cached_host {
-            Some(buf) => Ok(Some(buf)),
-            None => {
-                let data = runner.read(*slot)?;
-                Ok(Some(data.floats().map_err(RunError::from)?.to_vec()))
-            }
-        }
-    }
-
-    /// Updates cooldown and stages taps, returning `Some((d_old, use_pending))`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn stage_next(
-        &mut self,
-        spec: &SpecLen,
-        (avail, k, accepted): (usize, usize, usize),
-        (old_d_pos, fits): (usize, bool),
-        raw_taps: &TapsBuf,
-        cached_host: &mut Option<Vec<f32>>,
-        runner: &dyn Run,
-        (off, commit, width): (usize, usize, usize),
-    ) -> Result<Option<(usize, bool)>, Error> {
-        self.cooldown
-            .on_step_result(spec, avail, self.last_action, k, accepted);
-        if !fits || avail == 0 {
-            self.pending_taps.clear();
-            return Ok(None);
-        }
-        let action = self.cooldown.decide(spec, avail);
-        self.last_action = action;
-        if action == DraftAction::Skip {
-            append_taps_slice(
-                &mut self.pending_taps,
-                raw_taps,
-                cached_host,
-                runner,
-                off,
-                commit,
-                width,
-            )?;
-            return Ok(None);
-        }
-        let use_pending = !self.pending_taps.is_empty();
-        if use_pending {
-            append_taps_slice(
-                &mut self.pending_taps,
-                raw_taps,
-                cached_host,
-                runner,
-                off,
-                commit,
-                width,
-            )?;
-        }
-        let d_old = if use_pending {
-            self.d_ctx_pos
-        } else {
-            old_d_pos
-        };
-        Ok(Some((d_old, use_pending)))
     }
 }

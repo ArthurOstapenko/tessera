@@ -6,10 +6,16 @@ use crate::gumbel::GumbelKey;
 use crate::lanes::{Lanes, decode_patches, encode_patches};
 use crate::sample::{Sampler, Target, accept, take_lp};
 use crate::spec_len::SpecStats;
-use crate::{Error, Event, Head, Hooks, Reason, Request, Row, TapsBuf, TokenLogprob};
+use crate::{
+    Error, Event, Head, Hooks, PleRowFormat, PleStore, Reason, Request, Row, TapsBuf, TokenLogprob,
+};
 use std::time::Instant;
 use tessera_engine_comm::{Reader, Writer};
-use tessera_lower::Slot;
+use tessera_graph::DimName::Vocab;
+use tessera_graph::{Bf16, E4M3, Graph, Role};
+use tessera_interp::Tensor;
+use tessera_lower::form::writable;
+use tessera_lower::{Device, Slot};
 use tessera_run::{Error as RunError, Run};
 
 /// Copies `rows` at `dst_row` and pads tail to `pad_to`.
@@ -616,4 +622,200 @@ fn take_one(
     g.take_one(id, lp, request.logprobs, |tok, tlp| {
         st.take(request, (tok, tlp), lead, emit)
     })
+}
+
+/// Expected `(vocab, hidden)` for a graph with a `Role::Ple` input.
+pub fn ple_shape(graph: &Graph) -> Result<Option<(usize, usize)>, Error> {
+    let Some(port) = graph.entries[0].inputs.iter().find(|p| p.role == Role::Ple) else {
+        return Ok(None);
+    };
+    let hidden = port
+        .ty
+        .shape
+        .0
+        .last()
+        .and_then(|d| d.value(&graph.dims, &|_| None))
+        .map(|n| n as usize)
+        .ok_or(Error::Taps)?;
+    let vocab = graph
+        .dims
+        .iter()
+        .find(|d| d.name == Vocab)
+        .map(|d| d.size.max() as usize)
+        .ok_or(Error::Taps)?;
+    Ok(Some((vocab, hidden)))
+}
+
+/// Validates a direct `PleStore` against `want = (vocab, hidden)`.
+pub fn validate_ple(
+    want: Option<(usize, usize)>,
+    tp_attached: bool,
+    store: &mut PleStore,
+) -> Result<(), Error> {
+    let bad = |msg: String| Error::Ple(std::io::Error::new(std::io::ErrorKind::InvalidInput, msg));
+    if tp_attached {
+        return Err(bad("dflash TP PLE store cannot be replaced".into()));
+    }
+    let Some((want_vocab, want_hidden)) = want else {
+        return Err(Error::Port {
+            entry: 0,
+            role: Role::Ple,
+        });
+    };
+    let Some((vocab, hidden, _)) = store.direct_spec() else {
+        return Err(bad(
+            "dflash requires an unmapped single direct PLE table".into()
+        ));
+    };
+    if vocab != want_vocab || hidden != want_hidden {
+        return Err(bad(format!(
+            "dflash PLE shape [{vocab}, {hidden}] does not match [{want_vocab}, {want_hidden}]"
+        )));
+    }
+    store.check_extent()?;
+    Ok(())
+}
+
+/// Host `Role::Ple` activation rounding mode matching device `Gather`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PleRound {
+    None,
+    Bf16Hw,
+    Bf16Cuda,
+    Bf16Soft,
+    Fp8Hw,
+    Fp8Soft,
+}
+
+/// Resolves the `head`-scope gather output rounding mode once on open.
+pub fn ple_round(device: &Device) -> PleRound {
+    let act = writable(device.pins.at("head").activations).name();
+    let backend = device.platform.backend.as_str();
+    let sm = device
+        .platform
+        .arch
+        .strip_prefix("sm_")
+        .and_then(|s| s.parse::<u32>().ok());
+    match act {
+        "bf16" => match backend {
+            "host" => PleRound::Bf16Hw,
+            "metal" if device.platform.limits.msl_bfloat => PleRound::Bf16Hw,
+            "cuda" if sm.is_some_and(|v| v >= 80) => PleRound::Bf16Cuda,
+            _ => PleRound::Bf16Soft,
+        },
+        "fp8" => match backend {
+            "host" => PleRound::Fp8Hw,
+            "cuda" if sm.is_some_and(|v| v >= 89) => PleRound::Fp8Hw,
+            _ => PleRound::Fp8Soft,
+        },
+        _ => PleRound::None,
+    }
+}
+
+/// Rounds host `Role::Ple` floats to match device gather output form.
+pub fn round_ple(ple: Tensor, fmt: PleRowFormat, mode: PleRound) -> Tensor {
+    if mode == PleRound::None || (mode == PleRound::Bf16Soft && fmt == PleRowFormat::Bf16) {
+        return ple;
+    }
+    let Ok(src) = ple.floats() else {
+        return ple;
+    };
+    if fmt == PleRowFormat::Bf16
+        && matches!(mode, PleRound::Bf16Hw | PleRound::Bf16Cuda)
+        && !src.iter().any(|v| v.is_nan())
+    {
+        return ple;
+    }
+    let out: Vec<f32> = match mode {
+        PleRound::Bf16Hw => src.iter().map(|&v| f32::from(Bf16::from(v))).collect(),
+        PleRound::Bf16Cuda => src
+            .iter()
+            .map(|&v| {
+                if v.is_nan() {
+                    f32::from(Bf16(0x7fff))
+                } else {
+                    f32::from(Bf16::from(v))
+                }
+            })
+            .collect(),
+        PleRound::Bf16Soft => src
+            .iter()
+            .map(|&v| {
+                let b = v.to_bits();
+                let h = (b.wrapping_add(0x7fff).wrapping_add((b >> 16) & 1) >> 16) as u16;
+                f32::from(Bf16(h))
+            })
+            .collect(),
+        PleRound::Fp8Hw => src.iter().map(|&v| f32::from(E4M3::from(v))).collect(),
+        PleRound::Fp8Soft => src
+            .iter()
+            .map(|&v| {
+                let b = E4M3::from(v).0;
+                if (b & 0x7f) == 0x7f {
+                    if b & 0x80 != 0 { -480.0 } else { 480.0 }
+                } else {
+                    f32::from(E4M3(b))
+                }
+            })
+            .collect(),
+        PleRound::None => return ple,
+    };
+    Tensor::f32(ple.shape, out)
+}
+
+pub use tessera_run::{SharedSum, SharedTransport};
+
+const PLE_HASH: u64 = 0x9E37_79B9_7F4A_7C15;
+
+fn ple_slot(row: u64, mask: usize) -> usize {
+    (row.wrapping_mul(PLE_HASH) as usize) & mask
+}
+
+/// Whether every in-vocab token in `tokens` is cached in `tags`.
+pub fn ple_all_cached(tags: &[u64], vocab: usize, tokens: &[u32]) -> bool {
+    if tags.is_empty() {
+        return false;
+    }
+    let mask = tags.len() - 1;
+    tokens.iter().all(|&t| {
+        let id = u64::from(t);
+        id >= vocab as u64 || tags[ple_slot(id, mask)] == id
+    })
+}
+
+/// Records `tokens` into the direct-mapped PLE cache tag table.
+pub fn ple_mark_cached(
+    tags: &mut Vec<u64>,
+    seen: &mut Vec<u32>,
+    epoch: &mut u32,
+    cache_len: usize,
+    vocab: usize,
+    tokens: &[u32],
+) {
+    if tags.len() != cache_len {
+        tags.clear();
+        tags.resize(cache_len, u64::MAX);
+        seen.clear();
+        seen.resize(cache_len, 0);
+        *epoch = 0;
+    }
+    *epoch = epoch.wrapping_add(1);
+    if *epoch == 0 {
+        seen.fill(0);
+        *epoch = 1;
+    }
+    let mask = cache_len - 1;
+    for &t in tokens {
+        let id = u64::from(t);
+        if id >= vocab as u64 {
+            continue;
+        }
+        let slot = ple_slot(id, mask);
+        if seen[slot] != *epoch {
+            seen[slot] = *epoch;
+            tags[slot] = id;
+        } else if tags[slot] != id {
+            tags[slot] = u64::MAX;
+        }
+    }
 }

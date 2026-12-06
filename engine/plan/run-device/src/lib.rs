@@ -16,6 +16,7 @@ mod paged;
 #[cfg(test)]
 mod paged_test;
 mod rank;
+mod tap_stage;
 pub mod testing;
 
 use tessera_engine_settings::Settings;

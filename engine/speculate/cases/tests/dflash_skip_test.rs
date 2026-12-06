@@ -7,30 +7,13 @@ use tessera_engine::testing::{
 use tessera_models::decoder::{Config, stepper};
 use tessera_models::dflash;
 use tessera_models::shared::Swiglu;
-use tessera_speculate::{BatchDFlash, CostModel, SpecLen, Speculate};
+use tessera_speculate::{BatchDFlash, Speculate};
+use tessera_speculate_cases::testing::d2d::fast_skip_policy;
 use tessera_speculate_cases::testing::{
     dflash2_cfg, open_dflash as open_dr, open_tp_pair, spec_events, target_spec,
 };
 use tessera_testkit::{Noise, weights};
 use tessera_trace::Norm;
-
-fn fast_skip_policy(max_k: usize, allow_zero: bool) -> SpecLen {
-    let cost = CostModel {
-        base_ms: 4.5,
-        per_row_ms: 0.35,
-        draft_round_ms: 4.0,
-        draft_each_ms: 0.0,
-    };
-    let mut sl = SpecLen::adaptive(max_k, cost).with_pow2_levels();
-    for _ in 0..2 {
-        for &(r, ms) in &[(1, 4.5), (2, 5.3), (4, 6.4)] {
-            sl.observe_verify(r, ms);
-        }
-        sl.observe_draft(4.0);
-    }
-    if allow_zero { sl.with_allow_zero() } else { sl }
-}
-
 #[test]
 fn dflash_skip_resume() {
     let settings = host_settings();
@@ -202,4 +185,9 @@ fn dflash_batch_skip() {
 #[test]
 fn dflash_gumbel_coupled() {
     tessera_speculate_cases::testing::run_gumbel_checks();
+}
+
+#[test]
+fn dflash_staged_d2d_parity() {
+    tessera_speculate_cases::testing::d2d::dflash_staged_d2d_parity();
 }
