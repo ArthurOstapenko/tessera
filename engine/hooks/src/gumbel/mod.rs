@@ -53,16 +53,6 @@ pub struct GumbelKey {
     pub pos: u64,
 }
 
-impl GumbelKey {
-    /// Shifts the coupling position forward by `offset` tokens.
-    pub fn offset(self, offset: u64) -> Self {
-        Self {
-            pos: self.pos + offset,
-            ..self
-        }
-    }
-}
-
 /// Exact Gumbel-Max draw over filtered `(id, weight)` candidates.
 pub(crate) fn draw_cands(cands: &[(u32, f32)], scale: f32, seed: u64, pos: u64) -> u32 {
     if cands.is_empty() {
