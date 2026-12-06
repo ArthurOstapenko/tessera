@@ -7,7 +7,7 @@ use tessera_linear::io::{epi_accepts, push_epi_reads, weight_x_accepts};
 use tessera_linear::{MatmulBase, MmDims, check_mm_base, match_epi_site};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
-    Arg, Backend, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Tree,
+    Arg, Backend, Compute, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Tree,
 };
 
 const COMMON: &str = include_str!("common.kernel");
@@ -280,6 +280,10 @@ impl MmDims for IntelSite {
 }
 
 fn check_mm(tree: &Tree, mat: T) -> Option<Result<IntelSite, String>> {
+    // One-pass bf16 DPAS needs Compute::Bf16. Exact falls back.
+    if tree.compute_at(mat) != Compute::Bf16 {
+        return Some(Err("compute_at is not Bf16".into()));
+    }
     let MatmulBase {
         x,
         w,
