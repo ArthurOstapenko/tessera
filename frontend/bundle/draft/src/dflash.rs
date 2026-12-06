@@ -31,12 +31,12 @@ type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 fn keep_bf16(path: &[PathSeg], quant: DraftQuant) -> bool {
     let tail = matches!(path.last(), Some(PathSeg::Field(f)) if f == "embed" || f == "markov_w1" || f.ends_with("codebook"));
     let head = matches!(path.first(), Some(PathSeg::Field(f)) if f == "confidence_head"
-        || (quant == DraftQuant::MxFp8
+        || (matches!(quant, DraftQuant::MxFp8 | DraftQuant::Int4)
             && matches!(f.as_str(), "fc" | "candidate_selector" | "tiered_head" | "markov_head" | "kfly_ad")));
     tail || head
 }
 
-/// Pins eligible float draft weights to MXFP8 or INT4/Q4_0 head.
+/// Pins eligible float draft weights to MXFP8 or INT4/Q4_0.
 pub(crate) fn draft_pins(
     graph: &Graph,
     offer: &dyn Offer,
@@ -45,13 +45,18 @@ pub(crate) fn draft_pins(
     quant: DraftQuant,
 ) -> Result<Pins> {
     let mx = [Repack::mxfp8(), Repack::q4_0()];
-    let head = [Repack::int4_g32(), Repack::mxfp8(), Repack::q4_0()];
+    let i4 = [Repack::int4_g32(), Repack::mxfp8(), Repack::q4_0()];
     repack::pins(graph, offer, layers, rules, |path, dims| {
         if quant == DraftQuant::Bf16 || keep_bf16(path, quant) {
             return None;
         }
         let is_head = matches!(path, [PathSeg::Field(f)] if f == "head");
-        let list: &[Option<Repack>] = if is_head { &head } else { &mx };
+        let list: &[Option<Repack>] =
+            if is_head || matches!(quant, DraftQuant::Int4 | DraftQuant::Int4All) {
+                &i4
+            } else {
+                &mx
+            };
         Repack::first_fit(list, dims)
     })
 }

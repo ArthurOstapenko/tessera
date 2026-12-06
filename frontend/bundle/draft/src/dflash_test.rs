@@ -246,42 +246,41 @@ fn mxfp8_quant() {
     let (a, b) = (Mock(draft), Mock(tgt));
     let ov = Overlay::new(&a, &b);
     let pins = draft_pins(&g, &ov, cfg.stack.layers, &[&extra], DraftQuant::MxFp8).unwrap();
-    let layer_mx = [
-        "layers.0.q",
-        "layers.0.k",
-        "layers.0.v",
-        "layers.0.o",
-        "layers.0.mlp.gate",
-        "layers.0.mlp.up",
-        "layers.0.mlp.down",
-        "layers.0.attention_conv.kernel_projection",
-        "layers.0.mlp_conv.kernel_projection",
-    ];
+    let layer_mx = "layers.0.q layers.0.k layers.0.v layers.0.o layers.0.mlp.gate layers.0.mlp.up layers.0.mlp.down layers.0.attention_conv.kernel_projection layers.0.mlp_conv.kernel_projection";
     for w in &g.weights {
         let dot = PathSeg::dotted(&w.path);
-        let want = if dot == "head" {
-            "int4_g32"
-        } else if layer_mx.contains(&dot.as_str()) {
-            "mxfp8"
-        } else {
-            "bf16"
+        let want = match dot.as_str() {
+            "head" => "int4_g32",
+            s if layer_mx.split(' ').any(|x| x == s) => "mxfp8",
+            _ => "bf16",
         };
         assert_eq!(pins.form(&w.path).name(), want, "weight {dot}");
     }
-    let all_bf16 = draft_pins(&g, &ov, cfg.stack.layers, &[&extra], DraftQuant::Bf16).unwrap();
-    assert!(
-        g.weights
-            .iter()
-            .all(|w| all_bf16.form(&w.path).name() == "bf16")
-    );
-    let all_mx = draft_pins(&g, &ov, cfg.stack.layers, &[&extra], DraftQuant::MxFp8All).unwrap();
-    assert_eq!(all_mx.form(&g.weights[1].path).name(), "mxfp8");
-    // Shared fp8_g128 head repacks to int4_g32.
+    let p = |q| draft_pins(&g, &ov, cfg.stack.layers, &[&extra], q).unwrap();
+    let bf = p(DraftQuant::Bf16);
+    assert!(g.weights.iter().all(|w| bf.form(&w.path).name() == "bf16"));
+    for (q, fc, l0) in [
+        (DraftQuant::MxFp8All, "mxfp8", "mxfp8"),
+        (DraftQuant::Int4, "bf16", "int4_g32"),
+        (DraftQuant::Int4All, "int4_g32", "int4_g32"),
+    ] {
+        let got = p(q);
+        assert_eq!(
+            (pin_form(&g, &got, "fc"), pin_form(&g, &got, "layers.0.q")),
+            (Some(fc), Some(l0))
+        );
+    }
     let (d2, mut t2) = mxfp8_slices();
     t2[1].stored = Stored::Form(tessera_engine::form::named("fp8_g128").unwrap());
     let (a2, b2) = (Mock(d2), Mock(t2));
-    let fp8_ov = Overlay::new(&a2, &b2);
-    let fp8_p = draft_pins(&g, &fp8_ov, cfg.stack.layers, &[&extra], DraftQuant::MxFp8).unwrap();
+    let fp8_p = draft_pins(
+        &g,
+        &Overlay::new(&a2, &b2),
+        cfg.stack.layers,
+        &[&extra],
+        DraftQuant::MxFp8,
+    )
+    .unwrap();
     assert_eq!(pin_form(&g, &fp8_p, "head"), Some("int4_g32"));
 }
 

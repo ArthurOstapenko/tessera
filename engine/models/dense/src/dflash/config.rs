@@ -170,6 +170,10 @@ pub enum DraftQuant {
     MxFp8,
     /// Quantize all eligible 2D BF16 linears.
     MxFp8All,
+    /// Quantize layers and head to INT4, keep fc BF16.
+    Int4,
+    /// Quantize all eligible 2D BF16 linears to INT4.
+    Int4All,
 }
 
 /// DFlash drafter sizes and conditioning settings.
@@ -459,6 +463,8 @@ impl Config {
             None | Some("mxfp8") => DraftQuant::MxFp8,
             Some("bf16") => DraftQuant::Bf16,
             Some("mxfp8_all") => DraftQuant::MxFp8All,
+            Some("int4") => DraftQuant::Int4,
+            Some("int4_all") => DraftQuant::Int4All,
             Some(other) => {
                 k.misfit("quant", format!("unknown draft quant `{other}`"));
                 DraftQuant::MxFp8
