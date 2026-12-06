@@ -4,8 +4,16 @@ description: >
   runtime libraries and binary output, and optionally pushes by digest.
 inputs:
   arch:
-    description: Target architecture name (amd64 or arm64)
+    description: Target architecture name (amd64, arm64 or intel)
     required: true
+  target:
+    description: Dockerfile target to build
+    required: false
+    default: "prebuilt"
+  features:
+    description: Comma list expected in tesserax --version features=
+    required: false
+    default: "cuda,rocm"
   platform:
     description: Docker platform string (linux/amd64 or linux/arm64)
     required: true
@@ -66,7 +74,7 @@ runs:
     - uses: docker/build-push-action@v6
       with:
         context: .
-        target: prebuilt
+        target: ${{ inputs.target }}
         build-contexts: bin=${{ inputs.bin-dir }}
         platforms: ${{ inputs.platform }}
         load: true
@@ -88,6 +96,7 @@ runs:
     - shell: bash
       env:
         COMMIT: ${{ inputs.commit }}
+        FEATURES: ${{ inputs.features }}
       run: |
         set -euo pipefail
         code=0
@@ -97,13 +106,13 @@ runs:
         version=$(docker run --rm tesserax:check --version)
         echo "$version"
         printf '%s\n' "$version" | grep -q "commit=$COMMIT"
-        printf '%s\n' "$version" | grep -q "features=cuda,rocm"
+        printf '%s\n' "$version" | grep -q "features=$FEATURES"
     - if: inputs.push == 'true'
       id: push
       uses: docker/build-push-action@v6
       with:
         context: .
-        target: prebuilt
+        target: ${{ inputs.target }}
         build-contexts: bin=${{ inputs.bin-dir }}
         platforms: ${{ inputs.platform }}
         provenance: false
