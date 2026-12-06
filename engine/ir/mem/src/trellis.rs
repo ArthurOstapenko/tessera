@@ -2,6 +2,7 @@
 
 use crate::form::{Form, Read, form};
 use crate::ops::{Bits, host_fns, round_e4m3, round_f16};
+use std::borrow::Cow;
 use tessera_graph::{DType, F16};
 
 /// The mcg codebook's multiplier.
@@ -562,13 +563,13 @@ impl<const K2: u32> Form for Trellis<K2> {
         rotated(&t, shape.inp, shape.out, &suh, &svh)
     }
     /// Plain trellis codes, then `suh` and `svh` as f32.
-    fn split(&self, bytes: &[u8]) -> Option<Vec<Vec<u8>>> {
-        let floats = |v: Vec<f32>| v.iter().flat_map(|x| x.to_le_bytes()).collect();
+    fn split<'a>(&self, bytes: &'a [u8]) -> Option<Vec<Cow<'a, [u8]>>> {
+        let floats = |v: Vec<f32>| Cow::Owned(v.iter().flat_map(|x| x.to_le_bytes()).collect());
         if !self.rotated {
             return None;
         }
         let (codes, suh, svh) = Self::parts(bytes);
-        Some(vec![codes.to_vec(), floats(suh), floats(svh)])
+        Some(vec![Cow::Borrowed(codes), floats(suh), floats(svh)])
     }
     /// Whole matrices of a set, or whole stored-side entries.
     fn share(

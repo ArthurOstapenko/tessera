@@ -29,5 +29,7 @@ pub fn forms(k: usize) -> Vec<&'static dyn tessera_lower::form::Load> {
         .filter(fits)
         .copied()
         .filter(|f| f.dtype().is_float() && f.packs())
+        // Screened weights load as their parts.
+        .filter(|f| f.screen().is_none())
         .collect()
 }

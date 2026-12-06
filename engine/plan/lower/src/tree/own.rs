@@ -2,7 +2,7 @@
 
 use crate::Extent;
 use crate::Share;
-use crate::form::{F32_FORM, Load, writable};
+use crate::form::{BF16_FORM, F32_FORM, Load, writable};
 use crate::select::Home;
 use crate::tree::{Node, RING_CHUNK, T, Term, Tree};
 use crate::{Error, Size, Unsupported};
@@ -428,6 +428,36 @@ impl<'a> Tree<'a> {
         let (sparse_kept, kept_rings) = kept_flags(self.g);
         self.sparse_kept = sparse_kept;
         self.kept_rings = kept_rings;
+    }
+
+    /// A screened weight's leaves: BF16 rows, then INT4 records.
+    pub(super) fn screened(
+        &mut self,
+        weight: u32,
+        (shape, extents): (&[usize], &[Extent]),
+        share: Option<Share>,
+        screen: &'static dyn Load,
+        from: NodeId,
+    ) -> Result<T, Unsupported> {
+        if share.is_some() {
+            return Err(Unsupported::Turned {
+                node: from.0 as usize,
+            });
+        }
+        let leaf = |part: u8, f: &'static dyn Load| {
+            let dims = (shape.to_vec(), extents.to_vec());
+            Node::new(
+                Term::Leaf(Home::Part(weight, part)),
+                Vec::new(),
+                dims,
+                f,
+                from,
+            )
+        };
+        let rows = self.add(leaf(0, BF16_FORM), None);
+        let records = self.add(leaf(1, screen), None);
+        self.screens.push((rows, records));
+        Ok(rows)
     }
 
     /// A rotated 2-D weight's leaves: codes, `suh` and `svh`.

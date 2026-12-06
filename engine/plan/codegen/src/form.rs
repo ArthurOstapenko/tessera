@@ -13,6 +13,10 @@ pub trait Load: Form {
     fn codes(&self) -> Option<&'static dyn Load> {
         None
     }
+    /// A screened form's INT4 records, beside its BF16 rows.
+    fn screen(&self) -> Option<&'static dyn Load> {
+        None
+    }
     /// A generated kernel's type for one element.
     fn ty(&self) -> &'static str;
     /// Kernel text: element `index` of `name` as a float.

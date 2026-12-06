@@ -1,5 +1,6 @@
 //! Storage forms: how buffers hold elements, and how bytes decode.
 
+use std::borrow::Cow;
 use tessera_graph::{DType, E4M3};
 
 pub use scattered_collect::ScatteredSlice;
@@ -80,7 +81,7 @@ pub trait Form: Sync {
     }
 
     /// Parts a file's bytes hold, each in its own form.
-    fn split(&self, _bytes: &[u8]) -> Option<Vec<Vec<u8>>> {
+    fn split<'a>(&self, _bytes: &'a [u8]) -> Option<Vec<Cow<'a, [u8]>>> {
         None
     }
 

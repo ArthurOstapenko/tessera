@@ -124,24 +124,38 @@ fn add_w(g: &mut Graph, name: &str, ty: TensorType) -> NodeId {
     push_node(g, Op::Weight(idx), vec![], ty)
 }
 
-fn expand_pair(g: &mut Graph, x: NodeId, k: u64, top_k: u64) -> NodeId {
-    let rsh = push_node(
-        g,
-        Op::View(View::Reshape(Shape(vec![
-            Rows.into(),
-            1u64.into(),
-            k.into(),
-        ]))),
-        vec![x],
-        f32t(vec![Rows.into(), 1u64.into(), k.into()]),
-    );
+fn inp(g: &mut Graph, port: u32, ty: TensorType) -> NodeId {
+    push_node(g, Op::Input { entry: 0, port }, vec![], ty)
+}
+
+fn stage(g: &mut Graph, st: Stage, args: &[NodeId], ty: TensorType) -> NodeId {
+    push_node(g, Op::Row(Row(vec![st])), args.to_vec(), ty)
+}
+
+fn expand(g: &mut Graph, x: NodeId, to: u64, ty: TensorType) -> NodeId {
     push_node(
         g,
         Op::View(View::Expand {
             axis: 1,
-            to: top_k.into(),
+            to: to.into(),
         }),
-        vec![rsh],
+        vec![x],
+        ty,
+    )
+}
+
+fn expand_pair(g: &mut Graph, x: NodeId, k: u64, top_k: u64) -> NodeId {
+    let sh = vec![Rows.into(), 1u64.into(), k.into()];
+    let rsh = push_node(
+        g,
+        Op::View(View::Reshape(Shape(sh.clone()))),
+        vec![x],
+        f32t(sh),
+    );
+    expand(
+        g,
+        rsh,
+        top_k,
         f32t(vec![Rows.into(), top_k.into(), k.into()]),
     )
 }
@@ -213,18 +227,7 @@ fn build_graph(extra_reader: bool, output_expand: bool) -> Graph {
         f32t(vec![Rows.into(), k.into()]),
         ty_of(DType::U32, vec![Rows.into(), top_k.into()]),
     );
-    let x = push_node(
-        &mut g,
-        Op::Input { entry: 0, port: 0 },
-        vec![],
-        x_ty.clone(),
-    );
-    let ids = push_node(
-        &mut g,
-        Op::Input { entry: 0, port: 1 },
-        vec![],
-        ids_ty.clone(),
-    );
+    let (x, ids) = (inp(&mut g, 0, x_ty.clone()), inp(&mut g, 1, ids_ty.clone()));
     let (w0, w1) = (add_w(&mut g, "w0", w_ty.clone()), add_w(&mut g, "w1", w_ty));
     let exp = expand_pair(&mut g, x, k, top_k);
     let p_ty = f32t(vec![Rows.into(), top_k.into(), n.into(), k.into()]);
@@ -238,12 +241,8 @@ fn build_graph(extra_reader: bool, output_expand: bool) -> Graph {
         mm(&mut g, exp, pick1, o_ty),
     ];
     if extra_reader {
-        outs.push(push_node(
-            &mut g,
-            Op::Row(Row(vec![Stage::Scale(2.0)])),
-            vec![exp],
-            f32t(vec![Rows.into(), top_k.into(), k.into()]),
-        ));
+        let e_ty = f32t(vec![Rows.into(), top_k.into(), k.into()]);
+        outs.push(stage(&mut g, Stage::Scale(2.0), &[exp], e_ty));
     }
     if output_expand {
         outs.push(exp);
@@ -265,18 +264,13 @@ fn mock_device() -> Device {
 }
 
 fn check_plan(extra_reader: bool, output_expand: bool, want_views: usize, want_repeat: usize) {
-    let plan = lower(
-        &build_graph(extra_reader, output_expand),
-        0,
-        &[(Rows, 8)],
-        &mock_device(),
-    )
-    .unwrap();
+    let g = build_graph(extra_reader, output_expand);
+    let plan = lower(&g, 0, &[(Rows, 8)], &mock_device()).unwrap();
     let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
     assert_eq!(
         names.iter().filter(|&&n| n == "mock_strided").count(),
         want_views,
-        "steps={names:?}"
+        "{names:?}"
     );
     let sizes: Vec<Vec<usize>> = plan
         .steps
@@ -284,11 +278,7 @@ fn check_plan(extra_reader: bool, output_expand: bool, want_views: usize, want_r
         .filter(|s| s.kernel.name() == "mock_coded")
         .map(|s| s.kernel.sizes())
         .collect();
-    assert_eq!(
-        sizes,
-        vec![vec![32, 128, 128, want_repeat]; 2],
-        "steps={names:?}"
-    );
+    assert_eq!(sizes, vec![vec![32, 128, 128, want_repeat]; 2], "{names:?}");
 }
 
 #[test]
@@ -313,26 +303,10 @@ fn rejects_smaller_ids_rows() {
         f32t(vec![Rows.into(), k.into()]),
         ty_of(DType::U32, vec![Rows.into()]),
     );
-    let x = push_node(
-        &mut g,
-        Op::Input { entry: 0, port: 0 },
-        vec![],
-        x_ty.clone(),
-    );
-    let ids = push_node(
-        &mut g,
-        Op::Input { entry: 0, port: 1 },
-        vec![],
-        ids_ty.clone(),
-    );
-    let exp = expand_pair(&mut g, x, k, top_k);
-    let w0 = add_w(&mut g, "w0", w_ty);
-    let pick = gather(
-        &mut g,
-        w0,
-        ids,
-        f32t(vec![Rows.into(), 1u64.into(), n.into(), k.into()]),
-    );
+    let (x, ids) = (inp(&mut g, 0, x_ty.clone()), inp(&mut g, 1, ids_ty.clone()));
+    let (exp, w0) = (expand_pair(&mut g, x, k, top_k), add_w(&mut g, "w0", w_ty));
+    let p_ty = f32t(vec![Rows.into(), 1u64.into(), n.into(), k.into()]);
+    let pick = gather(&mut g, w0, ids, p_ty);
     let m_out = mm(
         &mut g,
         exp,
@@ -353,63 +327,24 @@ fn check_kept_view_ancestor(non_view_root: bool, want_fused: usize) {
     let (top_k, k) = (4u64, 128u64);
     let mut g = Graph::new(vec![Dim::bounded(Rows, 64)]);
     let x_ty = f32t(vec![Rows.into(), k.into()]);
-    let x = push_node(
-        &mut g,
-        Op::Input { entry: 0, port: 0 },
-        vec![],
-        x_ty.clone(),
-    );
+    let x = inp(&mut g, 0, x_ty.clone());
     let base = if non_view_root {
-        push_node(
-            &mut g,
-            Op::Row(Row(vec![Stage::Scale(2.0)])),
-            vec![x],
-            x_ty.clone(),
-        )
+        stage(&mut g, Stage::Scale(2.0), &[x], x_ty.clone())
     } else {
         x
     };
+    let sh = vec![Rows.into(), 1u64.into(), k.into()];
     let rsh = push_node(
         &mut g,
-        Op::View(View::Reshape(Shape(vec![
-            Rows.into(),
-            1u64.into(),
-            k.into(),
-        ]))),
+        Op::View(View::Reshape(Shape(sh.clone()))),
         vec![base],
-        f32t(vec![Rows.into(), 1u64.into(), k.into()]),
+        f32t(sh),
     );
     let exp_ty = f32t(vec![Rows.into(), top_k.into(), k.into()]);
-    let exp_shared = push_node(
-        &mut g,
-        Op::View(View::Expand {
-            axis: 1,
-            to: top_k.into(),
-        }),
-        vec![rsh],
-        exp_ty.clone(),
-    );
-    let exp_inner = push_node(
-        &mut g,
-        Op::View(View::Expand {
-            axis: 1,
-            to: top_k.into(),
-        }),
-        vec![rsh],
-        exp_ty.clone(),
-    );
-    let sum = push_node(
-        &mut g,
-        Op::Row(Row(vec![Stage::Add])),
-        vec![exp_shared, exp_inner],
-        exp_ty.clone(),
-    );
-    let out = push_node(
-        &mut g,
-        Op::Row(Row(vec![Stage::Scale(3.0)])),
-        vec![exp_shared],
-        exp_ty,
-    );
+    let exp_shared = expand(&mut g, rsh, top_k, exp_ty.clone());
+    let exp_inner = expand(&mut g, rsh, top_k, exp_ty.clone());
+    let sum = stage(&mut g, Stage::Add, &[exp_shared, exp_inner], exp_ty.clone());
+    let out = stage(&mut g, Stage::Scale(3.0), &[exp_shared], exp_ty);
     push_entry(&mut g, &[(Role::Tokens, x_ty)], &[sum, out]);
     let dev = Device::default()
         .adding(r("mock_view", propose_mock_view))
@@ -442,20 +377,10 @@ fn clamp_swiglu_posts() {
             g.nodes[6].ty.clone(),
         );
         let w1d = f32t(vec![8u64.into(), 128u64.into()]);
-        let rot = |g: &mut Graph, n, ty: TensorType| {
-            push_node(
-                g,
-                Op::Row(Row(vec![Stage::Hadamard { block: 128 }])),
-                vec![n],
-                ty,
-            )
-        };
-        let row = |g: &mut Graph, st, a: &[NodeId], ty: TensorType| {
-            push_node(g, Op::Row(Row(vec![st])), a.to_vec(), ty)
-        };
+        let rot = |g: &mut Graph, n, ty| stage(g, Stage::Hadamard { block: 128 }, &[n], ty);
         let (su, sv) = (add_w(&mut g, "su", w1d.clone()), add_w(&mut g, "sv", w1d));
         let su_p = gather(&mut g, su, ids, k_ty.clone());
-        let xs = row(&mut g, Stage::Mul, &[x_exp, su_p], k_ty.clone());
+        let xs = stage(&mut g, Stage::Mul, &[x_exp, su_p], k_ty.clone());
         let xr = rot(&mut g, xs, k_ty);
         let wp = gather(&mut g, w0, ids, p_ty);
         let m_out = mm(&mut g, xr, wp, o_ty.clone());
@@ -463,23 +388,18 @@ fn clamp_swiglu_posts() {
             rot(&mut g, m_out, o_ty.clone()),
             gather(&mut g, sv, ids, o_ty.clone()),
         );
-        let c = row(&mut g, Stage::Mul, &[yr, sv_p], o_ty.clone());
-        let mut hi = row(&mut g, Stage::Min(7.0), &[c], o_ty.clone());
+        let c = stage(&mut g, Stage::Mul, &[yr, sv_p], o_ty.clone());
+        let mut hi = stage(&mut g, Stage::Min(7.0), &[c], o_ty.clone());
         let out = if post_want == 6 {
-            row(&mut g, Stage::Max(-7.0), &[hi], o_ty)
+            stage(&mut g, Stage::Max(-7.0), &[hi], o_ty)
         } else {
             g.entries[0].inputs.push(Port {
                 role: Role::Logits,
                 ty: o_ty.clone(),
             });
-            let ext = push_node(
-                &mut g,
-                Op::Input { entry: 0, port: 2 },
-                vec![],
-                o_ty.clone(),
-            );
-            hi = row(&mut g, Stage::Act(Act::Silu), &[hi], o_ty.clone());
-            row(&mut g, Stage::Mul, &[hi, ext], o_ty)
+            let ext = inp(&mut g, 2, o_ty.clone());
+            hi = stage(&mut g, Stage::Act(Act::Silu), &[hi], o_ty.clone());
+            stage(&mut g, Stage::Mul, &[hi, ext], o_ty)
         };
         g.entries[0].outputs = vec![Output {
             role: Role::Logits,

@@ -165,6 +165,8 @@ pub struct Tree<'a> {
     sparse_kept: Vec<bool>,
     /// Sliding-window ring capacity for each kept tensor, if smaller.
     kept_rings: Vec<Option<usize>>,
+    /// Each screened weight's BF16 rows leaf and INT4 records leaf.
+    screens: Vec<(T, T)>,
 }
 
 /// Rows that lower to `Map`. Other stages lower unfused.
@@ -450,6 +452,7 @@ impl<'a> Tree<'a> {
             kept_appends: Vec::new(),
             sparse_kept: Vec::new(),
             kept_rings: Vec::new(),
+            screens: Vec::new(),
         };
         let ranks = parts.ranks();
         for port in &e.inputs {
@@ -526,6 +529,10 @@ impl<'a> Tree<'a> {
             let read = |(j, a): (usize, &NodeId)| rotated(a) && (n.op != Op::Matmul || j != 1);
             if n.args.iter().enumerate().any(read) {
                 return Err(Unsupported::Turned { node: i }.into());
+            }
+            if let (Op::Weight(w), Some(screen)) = (&n.op, form.screen()) {
+                at[i] = Some(tree.screened(*w, (&shape, &extents), share, screen, from)?);
+                continue;
             }
             if let (Op::Weight(w), Some(codes)) = (&n.op, form.codes()) {
                 let parts = tree.turned(*w, (&shape, &extents), share, form, codes, from)?;
@@ -752,6 +759,11 @@ impl<'a> Tree<'a> {
     /// The wire dtype of the cross-rank sum at `t`.
     pub fn wire(&self, t: T) -> Option<DType> {
         self.g.node(self.node(t).from).numerics?.wire
+    }
+
+    /// The INT4 records beside screened BF16 rows `t`.
+    pub fn screen(&self, t: T) -> Option<T> {
+        self.screens.iter().find(|s| s.0 == t).map(|s| s.1)
     }
 
     pub fn leaf(&self, t: T) -> bool {
