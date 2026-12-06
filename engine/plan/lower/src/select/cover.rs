@@ -364,7 +364,7 @@ impl<'a> Cover<'a> {
                 _ => self.device.all_reduce(moved_bytes)?,
             };
             let drafts = vec![draft];
-            let cast = self.widening(zone, &drafts) + self.narrowing(zone, t, &drafts);
+            let cast = self.widening(zone, &drafts)? + self.narrowing(zone, t, &drafts);
             let cost = moved + cast + self.need(src, zone)?;
             return Some(Choice {
                 rule,
@@ -602,7 +602,7 @@ impl<'a> Cover<'a> {
             .map(|d| self.seconds(zone, d))
             .sum::<Option<f64>>();
         let mut cost = seconds.ok_or(Why::Seconds)?;
-        cost += self.widening(zone, drafts) + self.narrowing(zone, t, drafts);
+        cost += self.widening(zone, drafts).ok_or(Why::Seconds)? + self.narrowing(zone, t, drafts);
         reads_into(drafts, read_buf);
         let mut below = 0.0;
         for &r in read_buf.iter() {
@@ -684,7 +684,7 @@ impl<'a> Cover<'a> {
     }
 
     /// Seconds to widen reads the drafts cannot take as stored.
-    pub(crate) fn widening(&self, zone: u32, drafts: &[Draft]) -> f64 {
+    pub(crate) fn widening(&self, zone: u32, drafts: &[Draft]) -> Option<f64> {
         let mut seconds = 0.0;
         for d in drafts {
             for (i, r) in d.reads.iter().enumerate() {
@@ -707,14 +707,21 @@ impl<'a> Cover<'a> {
                 };
                 let form = self.tree.node(t).form;
                 if form.narrow() && !d.kernel.accepts(i, form) {
-                    let len = self.tree.elements(t);
+                    let mut len = self.tree.elements(t);
+                    if let Term::Op(tessera_graph::Op::Append(index)) = self.tree.node(t).term
+                        && let Some((_, _, rows)) = self.tree.kept_layout(index)
+                    {
+                        // Kept rows widen over every slot's whole context.
+                        len = len / self.tree.node(t).shape[1].max(1) * rows;
+                        u32::try_from(len).ok()?;
+                    }
                     let cold = cold && self.streams && self.tree.weighed(t);
                     let widen = Widen { len, form };
                     seconds += self.device.seconds_in(zone, &widen, len, cold);
                 }
             }
         }
-        seconds
+        Some(seconds)
     }
 
     /// Seconds to narrow outputs the drafts write as floats.

@@ -218,7 +218,7 @@ fn self_secs(cover: &Cover<'_>, zone: u32, t: T, drafts: &[Draft]) -> Option<f64
     for d in drafts {
         secs += cover.seconds(zone, d)?;
     }
-    secs += cover.widening(zone, drafts) + cover.narrowing(zone, t, drafts);
+    secs += cover.widening(zone, drafts)? + cover.narrowing(zone, t, drafts);
     Some(secs)
 }
 

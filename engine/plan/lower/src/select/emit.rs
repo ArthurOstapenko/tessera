@@ -70,9 +70,16 @@ impl<'a> Emit<'a> {
         }
         let val = self.out.values[v.0 as usize];
         let write = self.value(val.len, Home::Temp, zone, val.form, (val.dims, val.shape));
+        self.push_one(KernelRef::new(Move), "move", v, write, zone);
+        self.moved.insert((v, zone), write);
+        write
+    }
+
+    /// Pushes `kernel` as a one-input `rule` op.
+    fn push_one(&mut self, kernel: KernelRef, rule: &'static str, v: Val, write: Val, zone: u32) {
         self.out.ops.push(Op {
-            kernel: KernelRef::new(Move),
-            rule: "move",
+            kernel,
+            rule,
             site: None,
             reads: vec![v],
             write,
@@ -81,23 +88,22 @@ impl<'a> Emit<'a> {
             covers: Vec::new(),
             zone,
         });
-        self.moved.insert((v, zone), write);
-        write
     }
 
     /// The value as floats, unless `k` reads it as stored.
-    fn widen(&mut self, v: Val, input: usize, k: &dyn Kernel) -> Val {
+    fn widen(&mut self, v: Val, input: usize, k: &dyn Kernel) -> Result<Val, Error> {
         let form = self.out.values[v.0 as usize].form;
         if !form.narrow() || k.accepts(input, form) {
-            return v;
+            return Ok(v);
         }
         self.widen_val(v)
     }
 
     /// `v` widened to f32, cached once per value.
-    fn widen_val(&mut self, v: Val) -> Val {
+    fn widen_val(&mut self, v: Val) -> Result<Val, Error> {
         let Value {
-            len,
+            mut len,
+            home,
             zone,
             form,
             dims,
@@ -105,25 +111,20 @@ impl<'a> Emit<'a> {
             ..
         } = self.out.values[v.0 as usize];
         if !form.narrow() {
-            return v;
+            return Ok(v);
         }
         if let Some(wide) = self.widened.get(&v) {
-            return *wide;
+            return Ok(*wide);
+        }
+        // Attention reads kept rows at full-context slot strides.
+        if let Home::Kept { room, .. } = home {
+            u32::try_from(room).map_err(|_| Unsupported::KeptRows)?;
+            len = room;
         }
         let write = self.value(len, Home::Temp, zone, form::F32_FORM, (dims, shape));
-        self.out.ops.push(Op {
-            kernel: KernelRef::new(Widen { len, form }),
-            rule: "widen",
-            site: None,
-            reads: vec![v],
-            write,
-            also: Vec::new(),
-            counters: 0,
-            covers: Vec::new(),
-            zone,
-        });
+        self.push_one(KernelRef::new(Widen { len, form }), "widen", v, write, zone);
         self.widened.insert(v, write);
-        write
+        Ok(write)
     }
 
     /// `v` narrowed from f32 into `form`.
@@ -136,31 +137,22 @@ impl<'a> Emit<'a> {
             ..
         } = self.out.values[v.0 as usize];
         let write = self.value(len, Home::Temp, zone, form, (dims, shape));
-        self.out.ops.push(Op {
-            kernel: KernelRef::new(Narrow { len, form }),
-            rule: "narrow",
-            site: None,
-            reads: vec![v],
-            write,
-            also: Vec::new(),
-            counters: 0,
-            covers: Vec::new(),
-            zone,
-        });
+        let kernel = KernelRef::new(Narrow { len, form });
+        self.push_one(kernel, "narrow", v, write, zone);
         write
     }
 
     /// `v` converted to `want` if its form differs.
-    pub(crate) fn as_form(&mut self, v: Val, want: &'static dyn Load) -> Val {
+    pub(crate) fn as_form(&mut self, v: Val, want: &'static dyn Load) -> Result<Val, Error> {
         let have = self.out.values[v.0 as usize].form;
         if have.name() == want.name() {
-            return v;
+            return Ok(v);
         }
-        let wide = self.widen_val(v);
-        match want.narrow() {
+        let wide = self.widen_val(v)?;
+        Ok(match want.narrow() {
             true => self.narrow(wide, want),
             false => wide,
-        }
+        })
     }
 
     /// Adds an op writing new, kept, or shared outputs.
@@ -177,11 +169,11 @@ impl<'a> Emit<'a> {
         shape: (u8, [u32; 4]),
         also_specs: &[OutputSpec],
         target: Option<Val>,
-    ) -> (Val, Vec<Val>) {
+    ) -> Result<(Val, Vec<Val>), Error> {
         let mut taken = Vec::with_capacity(reads.len());
         for (i, v) in reads.into_iter().enumerate() {
             let v = self.bring(v, zone);
-            taken.push(self.widen(v, i, &*d.kernel));
+            taken.push(self.widen(v, i, &*d.kernel)?);
         }
         let reads = taken;
         self.out.counters = self.out.counters.max(d.counters);
@@ -195,7 +187,7 @@ impl<'a> Emit<'a> {
                 (d.kernel.shared() && also_specs.is_empty() && d.scratch == 0 && d.counters == 0)
                     .then(|| (format!("{:?}", d.kernel), reads.clone()));
             if let Some(same) = key.as_ref().and_then(|k| self.shared.get(k)) {
-                return (*same, Vec::new());
+                return Ok((*same, Vec::new()));
             }
             let same_in = !d.kernel.overwrites()
                 || reads
@@ -248,7 +240,7 @@ impl<'a> Emit<'a> {
         if let Some(key) = key {
             self.shared.insert(key, result);
         }
-        (result, extras)
+        Ok((result, extras))
     }
 
     /// The kept rows or state of `index`, made once.
@@ -357,7 +349,7 @@ impl<'a> Emit<'a> {
         let write = self.kept(tree, index)?;
         let kernel = Scatter::at(tree, t, index).ok_or(Unsupported::KeptRows)?;
         let [rows, slots, positions] = args.map(|v| self.bring(v, EDGE));
-        let rows = self.widen(rows, 0, &kernel);
+        let rows = self.widen(rows, 0, &kernel)?;
         self.out.ops.push(Op {
             kernel: KernelRef::new(kernel),
             rule: "append",

@@ -355,7 +355,7 @@ fn select_with(
         let val = vals[t.0 as usize].expect("outputs have values");
         let val = e.bring(val, EDGE);
         let want = tree.node(*t).form;
-        let val = e.as_form(val, want);
+        let val = e.as_form(val, want)?;
         e.out.outputs.push((val, shape.clone()));
     }
     if let Some(favor) = device.required_favor()
@@ -448,7 +448,7 @@ fn emit_choice(
             shape,
             &also_specs,
             target,
-        );
+        )?;
         made.push(primary);
         if let Some(w) = writes {
             written.push((w, made[i]));

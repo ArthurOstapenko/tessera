@@ -297,6 +297,42 @@ fn nvfp4_qwen4_loads() {
     assert!(eng.step(&[tok]).unwrap()[0] < 32);
 }
 
+/// Slot 1 answers like slot 0 on BF16 kept rows.
+#[test]
+fn qwen4_bf16_slots_agree() {
+    use tessera_engine::{Engine, Pick, PleStore, Recipe, Row, Settings, form::BF16_FORM};
+
+    let dir = tessera_testkit::Scratch::new("qwen4-bf16-slots");
+    write_nvfp4_qwen4(&dir);
+    let b = tessera_bundle_core::load(&dir, 2, 1024).unwrap();
+    let pins = b.pins.clone().unwrap().kept(BF16_FORM);
+    // The CPU attention that widens kept rows to F32.
+    let recipe = Recipe {
+        pins,
+        favor: Some("cpu_attend".into()),
+        require_favored: true,
+        ..Recipe::default()
+    };
+    let settings = Settings {
+        backend: Pick::Cpu,
+        ..Settings::default()
+    };
+    let mut eng = Engine::open(b.graph, 1024, &recipe, &settings).unwrap();
+    eng.set_ple(PleStore::open(b.ple.unwrap()).unwrap());
+    b.weights.each(|at, w| eng.load_weight(at, w)).unwrap();
+    // Twenty rows keep the context bucket below the slot stride.
+    let rows = |slot| -> Vec<Row> {
+        let row = |p: u32| Row {
+            slot,
+            token: p % 7 + 1,
+            position: p,
+        };
+        (0..20).map(row).collect()
+    };
+    let first = eng.step(&rows(0)).unwrap();
+    assert_eq!(eng.step(&rows(1)).unwrap(), first);
+}
+
 #[test]
 fn nvfp4_qwen4_tp2() {
     use tessera_engine::{DimName, Weight, WeightShare};
