@@ -1,15 +1,34 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "remapped nextest archives resolve scratch at runtime"
+)]
+fn scratch_dir() -> PathBuf {
+    if let Some(root) = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(3) {
+        let dir = root.join("target").join("scratch");
+        if root.is_dir() && std::fs::create_dir_all(&dir).is_ok() {
+            return dir;
+        }
+    }
+    if let Some(target) = std::env::var_os("CARGO_TARGET_DIR") {
+        let dir = PathBuf::from(target).join("scratch");
+        if std::fs::create_dir_all(&dir).is_ok() {
+            return dir;
+        }
+    }
+    let dir = std::env::temp_dir()
+        .join("tessera")
+        .join("target")
+        .join("scratch");
+    std::fs::create_dir_all(&dir).expect("a scratch directory");
+    dir
+}
+
 /// A file tests may write, under the workspace's target directory.
 pub fn scratch(file: &str) -> PathBuf {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .ancestors()
-        .nth(3)
-        .expect("workspace root");
-    let dir = root.join("target").join("scratch");
-    std::fs::create_dir_all(&dir).expect("a target directory");
-    dir.join(file)
+    scratch_dir().join(file)
 }
 
 /// A new scratch file ending in `name`, holding `bytes`.

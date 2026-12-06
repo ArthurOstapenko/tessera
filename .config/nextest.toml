@@ -33,3 +33,13 @@ failure-output = "immediate-final"
 [profile.ci.junit]
 path = "junit.xml"
 store-success-output = true
+
+# Live GPU suites need longer timeouts on slower devices.
+[profile.hwtest]
+fail-fast = false
+slow-timeout = { period = "60s", terminate-after = 5 }
+failure-output = "immediate-final"
+
+[profile.hwtest.junit]
+path = "junit.xml"
+store-success-output = true

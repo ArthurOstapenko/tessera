@@ -123,7 +123,7 @@ else
                 --archive-file "$archive" \
                 --extract-to "$extract_dir" \
                 --workspace-remap "$root" \
-                --profile ci \
+                --profile hwtest \
                 --no-fail-fast \
                 -E "$filter"
         ) >"$log_file" 2>&1
@@ -137,7 +137,7 @@ else
                 CARGO_TARGET_DIR="$extract_dir" \
                 cargo nextest run \
                 --workspace \
-                --profile ci \
+                --profile hwtest \
                 --no-fail-fast \
                 -E "$filter"
         ) >"$log_file" 2>&1
@@ -145,9 +145,9 @@ else
     fi
     set -e
     for candidate in \
-        "$extract_dir/target/nextest/ci/junit.xml" \
-        "$extract_dir/nextest/ci/junit.xml" \
-        "$root/target/nextest/ci/junit.xml"; do
+        "$extract_dir/target/nextest/hwtest/junit.xml" \
+        "$extract_dir/nextest/hwtest/junit.xml" \
+        "$root/target/nextest/hwtest/junit.xml"; do
         if [ -f "$candidate" ]; then
             cp "$candidate" "$junit_file"
             break
