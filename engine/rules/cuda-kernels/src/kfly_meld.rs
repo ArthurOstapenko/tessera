@@ -1,6 +1,6 @@
 //! Fused CUDA KFly target-tap melding kernels.
 
-use crate::kit::{flag_bf16, flag_bytes, form_bf16, kernel_file, target};
+use crate::kit::{flag_bf16, flag_bytes, form_bf16, kernel_file, plan_target};
 use tessera_device::{Backend, needs};
 use tessera_graph::{Op, Order, Select, Stage, View};
 use tessera_lower::form::Load as Stored;
@@ -318,7 +318,7 @@ fn check_kfly_meld(
         topk,
         experts,
         flags,
-        tune: port.tune(&tree.knobs, &target(tree, rows)),
+        tune: port.tune(&tree.knobs, &plan_target(tree, rows)),
     };
     Some(Ok(vec![Draft::new(k, reads, rows * total_w)]))
 }

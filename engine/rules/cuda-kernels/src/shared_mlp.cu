@@ -6,6 +6,10 @@ using namespace tessera;
 
 #if defined(TESSERA_CUDA)
 
+#ifndef SMLP_DOWN_MIN_GROUPS
+#define SMLP_DOWN_MIN_GROUPS 8
+#endif
+
 namespace {
 
 constexpr u32 SMLP_WARPS = 2u;
@@ -619,19 +623,19 @@ extern "C" __global__ __launch_bounds__(SMLP_THREADS, SMLP_MIN_GROUPS) void smlp
     smlp_group_gemv<true, true>(x, w_gate, w_up, nullptr, nullptr, out, n, k, 0u);
 }
 
-extern "C" __global__ __launch_bounds__(SMLP_THREADS, SMLP_MIN_GROUPS) void smlp_down_bf16(
+extern "C" __global__ __launch_bounds__(SMLP_THREADS, SMLP_DOWN_MIN_GROUPS) void smlp_down_bf16(
     const float* x, const u16* w, const float* scale, const float* residual,
     float* out, u32 n, u32 k, u32 has_res) {
     smlp_bf16_gemv<false>(x, w, nullptr, scale, residual, out, n, k, has_res);
 }
 
-extern "C" __global__ __launch_bounds__(SMLP_THREADS, SMLP_MIN_GROUPS) void smlp_down_mxfp8(
+extern "C" __global__ __launch_bounds__(SMLP_THREADS, SMLP_DOWN_MIN_GROUPS) void smlp_down_mxfp8(
     const float* x, const u8* w, const float* scale, const float* residual,
     float* out, u32 n, u32 k, u32 has_res) {
     smlp_group_gemv<false, false>(x, w, nullptr, scale, residual, out, n, k, has_res);
 }
 
-extern "C" __global__ __launch_bounds__(SMLP_THREADS, SMLP_MIN_GROUPS) void smlp_down_int4(
+extern "C" __global__ __launch_bounds__(SMLP_THREADS, SMLP_DOWN_MIN_GROUPS) void smlp_down_int4(
     const float* x, const u8* w, const float* scale, const float* residual,
     float* out, u32 n, u32 k, u32 has_res) {
     smlp_group_gemv<true, false>(x, w, nullptr, scale, residual, out, n, k, has_res);

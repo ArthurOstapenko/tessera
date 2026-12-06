@@ -1,11 +1,13 @@
 //! Fused CUDA SharedMlp SwiGLU, SiTU, and down+residual GEMV rules.
 
-use crate::kit::{form_bf16, kernel_file, target};
+use crate::kit::{form_bf16, kernel_file, plan_target, with_cuda_define};
 use tessera_device::{cuda_rule, f32_only};
 use tessera_graph::{Act, Op, Order, Stage, View};
 use tessera_lower::form::Load as Stored;
+use tessera_lower::module::Target;
 use tessera_lower::{
-    Arg, Draft, GUESS, Kernel, Launch, Load, Ops, Shape, Step, T, Term, Tree, load_key,
+    Arg, Draft, GUESS, Kernel, Knobs, Launch, Load, Ops, Shape, Source, Step, T, Term, Tree,
+    load_key,
 };
 
 mod site;
@@ -26,7 +28,7 @@ kernel_file! {
     rule = "shared_swiglu_cuda",
     check = propose_swiglu,
     concrete {
-        min_groups: SMLP_MIN_GROUPS = 8;
+        min_groups: SMLP_MIN_GROUPS = 8, knob 1..=16;
         situ_m1_blk: SMLP_SITU_M1_BLK = 4, knob 1..=8;
         situ_m4_blk: SMLP_SITU_M4_BLK = 4, knob 1..=8;
         situ_m8_blk: SMLP_SITU_M8_BLK = 2, knob 1..=4;
@@ -37,6 +39,11 @@ kernel_file! {
 tessera_knobs::knob_table! {
     kernel "shared_situ_cuda" as SituTune;
     max_rows = MAX_SITU_M, knob 0..=8;
+}
+
+tessera_lower::knob_table! {
+    kernel "shared_mlp" as DownTune;
+    down_min_groups = 8, knob 1..=16;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -391,11 +398,11 @@ fn situ_launches(k: &SharedSituCuda, step: &Step) -> Vec<Launch> {
     needs = PORT.module.needs(0, THREADS),
     accepts = down_accepts,
     emits = f32_only,
-    source = PORT.source(self.tune, smlp_entry!(self.kind, "down")),
+    source = down_source(self),
     launches = down_launches,
     shape = Shape::grid((self.n.div_ceil(WARPS), 1), THREADS),
     load = down_load,
-    load_key = load_key((self.n, self.k, self.kind, self.has_residual, self.tune)),
+    load_key = load_key((self.n, self.k, self.kind, self.has_residual, self.down_min_groups)),
 )]
 struct SharedDownScaledCuda {
     n: usize,
@@ -403,7 +410,15 @@ struct SharedDownScaledCuda {
     kind: WeightKind,
     has_residual: bool,
     form: &'static dyn Stored,
-    tune: base::Tune,
+    down_min_groups: usize,
+}
+
+fn down_source(k: &SharedDownScaledCuda) -> Source {
+    let base = PORT.source(
+        PORT.tune(&Knobs::default(), &Target::NONE),
+        smlp_entry!(k.kind, "down"),
+    );
+    with_cuda_define(base, "SMLP_DOWN_MIN_GROUPS", k.down_min_groups)
 }
 
 fn down_accepts(k: &SharedDownScaledCuda, input: usize, form: &dyn Stored) -> bool {
@@ -588,7 +603,7 @@ fn peel_scalar_scale(tree: &Tree, mut t: T) -> Option<T> {
 
 fn propose_situ(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Draft>> {
     let probe = site::match_situ(tree, at, MAX_SITU_M)?;
-    let tgt = target(tree, probe.m);
+    let tgt = plan_target(tree, probe.m);
     let max_rows = SituTune::at(&tree.knobs, tgt).max_rows().min(MAX_SITU_M);
     if probe.m > max_rows {
         return None;
@@ -662,7 +677,7 @@ fn propose_swiglu(
             k: dm.k,
             kind: dm.kind,
             form: dm.form,
-            tune: port.tune(&tree.knobs, &target(tree, 1)),
+            tune: port.tune(&tree.knobs, &plan_target(tree, 1)),
         };
         return Some(Ok(vec![Draft::new(
             kernel,
@@ -777,7 +792,7 @@ fn propose_down_scaled(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 kind: site.kind,
                 has_residual: residual.is_some(),
                 form: site.form,
-                tune: PORT.tune(&tree.knobs, &target(tree, 1)),
+                down_min_groups: DownTune::at(&tree.knobs, plan_target(tree, 1)).down_min_groups(),
             };
             let reads = [site.x, site.w, site.scale].into_iter().chain(residual);
             drafts.push(Draft::new(kernel, reads, site.n));
@@ -785,7 +800,7 @@ fn propose_down_scaled(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
     let unscaled = site::match_down_adds(tree, at);
     if !unscaled.is_empty() {
-        let tune = PORT.tune(&tree.knobs, &target(tree, 1));
+        let tune = PORT.tune(&tree.knobs, &plan_target(tree, 1));
         for s in unscaled {
             let kernel = SharedDownAddCuda {
                 n: s.n,

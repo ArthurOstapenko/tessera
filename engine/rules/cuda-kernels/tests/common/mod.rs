@@ -4,12 +4,13 @@
 use std::borrow::Borrow;
 
 use tessera_gpukit::backend::{Backend, picked};
-use tessera_gpukit::platform::{Asked, Platform};
+use tessera_gpukit::platform::Platform;
 use tessera_graph::{Bf16, DType};
 use tessera_interp::Tensor;
 use tessera_lower::{Device, Limits, Plan, Settings, Source, Step};
 use tessera_run::open;
 use tessera_run_device::testing::runs;
+use tessera_testkit::{cosine_f32, max_abs_diff};
 
 /// `dev` with each `kernel:knob=value` of `knobs`.
 pub fn tuned(dev: &Device, knobs: &[impl AsRef<str>]) -> Device {
@@ -27,9 +28,7 @@ pub fn gpu_runs(backend: Backend) -> Option<Settings> {
 
 /// `gpu_runs`, when `backend` is also the picked backend.
 pub fn live_runs(backend: Backend) -> Option<Settings> {
-    (picked() == Some(backend))
-        .then(|| gpu_runs(backend))
-        .flatten()
+    picked().filter(|&b| b == backend).and_then(gpu_runs)
 }
 
 /// The live `backend` device. Panics when `probe` cannot open.
@@ -37,24 +36,18 @@ pub fn live_platform(
     backend: Backend,
     probe: impl FnOnce(&Settings) -> Plan,
 ) -> Option<(Settings, Platform)> {
-    let settings = live_runs(backend)?;
-    let platform = open(probe(&settings), &settings).unwrap().platform();
-    Some((settings, platform))
+    let s = live_runs(backend)?;
+    Some((s.clone(), open(probe(&s), &s).unwrap().platform()))
 }
 
 /// Opens `plan`, loads `weights` in order and runs `inputs`.
-pub fn exec<T: Borrow<Tensor>>(
-    plan: Plan,
-    weights: &[Tensor],
-    inputs: &[T],
-    settings: &Settings,
-) -> Vec<Tensor> {
-    let mut runner = open(plan, settings).unwrap();
-    for (i, w) in weights.iter().enumerate() {
-        runner.load(i as u32, w.view()).unwrap();
-    }
-    let views: Vec<_> = inputs.iter().map(|t| t.borrow().view()).collect();
-    runner.run(&views).unwrap()
+pub fn exec<T: Borrow<Tensor>>(p: Plan, ws: &[Tensor], xs: &[T], s: &Settings) -> Vec<Tensor> {
+    let mut r = open(p, s).unwrap();
+    ws.iter()
+        .enumerate()
+        .for_each(|(i, w)| r.load(i as u32, w.view()).unwrap());
+    r.run(&xs.iter().map(|t| t.borrow().view()).collect::<Vec<_>>())
+        .unwrap()
 }
 
 /// The floats of an F32 or BF16 tensor.
@@ -67,27 +60,11 @@ pub fn typed(shape: Vec<usize>, dt: DType, vals: Vec<f32>) -> Tensor {
     if dt != DType::Bf16 {
         return Tensor::f32(shape, vals);
     }
-    let mut bytes = Vec::with_capacity(vals.len() * 2);
-    for v in vals {
-        bytes.extend(Bf16::from(v).0.to_le_bytes());
-    }
-    Tensor::from_bytes(shape, DType::Bf16, &bytes)
-}
-
-/// A mock CUDA GPU. `ids` is arch and name.
-pub fn cuda_plat(ids: [&str; 2], limits: Limits, units: usize, bandwidth: f64) -> Platform {
-    let [arch, name] = ids;
-    Platform::new(Asked {
-        backend: "cuda",
-        arch: arch.into(),
-        name: name.into(),
-        driver: String::new(),
-        limits,
-        units,
-        bandwidth,
-        integrated: arch.starts_with("sm_121"),
-        memory: 32 << 30,
-    })
+    let b: Vec<u8> = vals
+        .into_iter()
+        .flat_map(|v| Bf16::from(v).0.to_le_bytes())
+        .collect();
+    Tensor::from_bytes(shape, DType::Bf16, &b)
 }
 
 /// A mock GB10 on the host platform.
@@ -107,10 +84,28 @@ pub fn gb10_host() -> Platform {
     }
 }
 
-/// Fixed CUDA source of `step`, or empty if made.
-pub fn step_text(step: &Step) -> &'static str {
+/// `(max_abs_diff, cosine)` between `got` and `want`.
+pub fn diff_cos(got: &[f32], want: &[f32]) -> (f32, f32) {
+    (max_abs_diff(got, want), cosine_f32(got, want))
+}
+
+/// Fixed entry of `step`. Panics on a made source.
+pub fn step_entry(step: &Step) -> &'static str {
     match step.kernel.source() {
-        Source::Fixed { text, .. } => text[Backend::Cuda],
+        Source::Fixed { entry, .. } => entry,
+        Source::Made(_) => panic!("expected fixed source"),
+    }
+}
+
+/// Fixed source of `step` for `backend`, or empty if made.
+pub fn step_text_for(step: &Step, backend: Backend) -> &'static str {
+    match step.kernel.source() {
+        Source::Fixed { text, .. } => text[backend],
         Source::Made(_) => "",
     }
+}
+
+/// Fixed CUDA source of `step`, or empty if made.
+pub fn step_text(step: &Step) -> &'static str {
+    step_text_for(step, Backend::Cuda)
 }

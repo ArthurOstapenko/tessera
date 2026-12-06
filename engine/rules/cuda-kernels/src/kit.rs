@@ -1,9 +1,10 @@
 //! Helpers the kernel rule files share.
 
-use tessera_graph::{DimName, Op, View};
+use tessera_device::Backend;
+use tessera_graph::{Op, View};
 use tessera_lower::form::{BF16_FORM, Load as Stored};
-use tessera_lower::module::Target;
-use tessera_lower::{T, Term, Tree};
+pub(crate) use tessera_lower::plan_target;
+use tessera_lower::{Source, T, Term, Tree, define_prefix, prefixed};
 
 /// Whether a plain float form is BF16.
 pub(crate) fn form_bf16(form: &dyn Stored) -> Option<bool> {
@@ -30,20 +31,14 @@ pub(crate) fn strip_reshapes(tree: &Tree, mut t: T) -> T {
     t
 }
 
-/// The plan target for `rows` on the tree's chip.
-pub(crate) fn target<'a>(tree: &'a Tree<'_>, rows: usize) -> Target<'a> {
-    Target {
-        rows: rows as u64,
-        chip: &tree.chip,
-    }
-}
-
-/// Knob target resolved against plan `Rows`, falling back to `fallback`.
-pub(crate) fn plan_target<'a>(tree: &'a Tree<'_>, fallback: usize) -> Target<'a> {
-    Target {
-        rows: tree.size(DimName::Rows).unwrap_or(fallback as u64),
-        chip: &tree.chip,
-    }
+/// Prepends `#define <name> <val>` to a fixed CUDA source.
+pub(crate) fn with_cuda_define(src: Source, name: &str, val: usize) -> Source {
+    let Source::Fixed { text, entry } = src else {
+        unreachable!()
+    };
+    let s = val.to_string();
+    let prefix = define_prefix([(name, s.as_str())]).expect("valid define");
+    Source::only(Backend::Cuda, prefixed(&prefix, text[Backend::Cuda]), entry)
 }
 
 /// A matmul of rows `x` by a BF16 leaf weight.

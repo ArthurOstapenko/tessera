@@ -6,6 +6,17 @@ using namespace tessera;
 
 #if defined(TESSERA_CUDA)
 
+#if defined(MHC_SINKHORN_MIN_BLOCKS)
+#define MHC_SINKHORN_BOUNDS __launch_bounds__(MHC_SINKHORN_THREADS, MHC_SINKHORN_MIN_BLOCKS)
+#else
+#define MHC_SINKHORN_BOUNDS __launch_bounds__(MHC_SINKHORN_THREADS)
+#endif
+#if defined(MHC_MIX_MIN_BLOCKS)
+#define MHC_MIX_BOUNDS __launch_bounds__(MHC_MIX_THREADS, MHC_MIX_MIN_BLOCKS)
+#else
+#define MHC_MIX_BOUNDS __launch_bounds__(MHC_MIX_THREADS)
+#endif
+
 namespace {
 
 TESSERA_FN float mhc_load_f(const void* p, u64 idx, u32 is_bf16) {
@@ -50,7 +61,7 @@ TESSERA_FN void mhc_store4(void* p, u64 idx, float4 v, u32 is_bf16) {
 }  // namespace
 
 // 16 lanes per row across 8 rows per block.
-extern "C" __global__ __launch_bounds__(MHC_SINKHORN_THREADS) void tessera_mhc_sinkhorn(
+extern "C" __global__ MHC_SINKHORN_BOUNDS void tessera_mhc_sinkhorn(
     const void* src,
     void* dst,
     u32 rows,
@@ -96,7 +107,7 @@ extern "C" __global__ __launch_bounds__(MHC_SINKHORN_THREADS) void tessera_mhc_s
 }
 
 // Vectorized over four channels across all four streams.
-extern "C" __global__ __launch_bounds__(MHC_MIX_THREADS) void tessera_mhc_post_mix(
+extern "C" __global__ MHC_MIX_BOUNDS void tessera_mhc_post_mix(
     const void* hyper,
     const void* y,
     const void* post,
@@ -146,7 +157,7 @@ extern "C" __global__ __launch_bounds__(MHC_MIX_THREADS) void tessera_mhc_post_m
 
 
 // Fused mHC projection scale and bias kernel.
-extern "C" __global__ __launch_bounds__(MHC_MIX_THREADS) void tessera_mhc_scale_bias(
+extern "C" __global__ MHC_MIX_BOUNDS void tessera_mhc_scale_bias(
     const void* proj,
     const void* scale,
     const void* base,

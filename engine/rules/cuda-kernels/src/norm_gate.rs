@@ -1,6 +1,6 @@
 //! Fused CUDA/ROCm RMSNorm with output activation gate.
 
-use crate::kit::{flag_bf16, flag_bytes, form_bf16, kernel_file, target};
+use crate::kit::{flag_bf16, flag_bytes, form_bf16, kernel_file, plan_target};
 use tessera_device::{Backend, cuda_prefixed, needs, rocm_rule};
 use tessera_graph::{Act, Op, Order, Stage, View};
 use tessera_lower::form::{Load as Stored, plain, writable};
@@ -277,7 +277,7 @@ fn match_site(tree: &Tree, at: T, rocm: bool) -> Option<NgSite> {
             continue;
         };
         let warps = if rocm {
-            let limit = RocmTune::at(&tree.knobs, target(tree, rows)).small_row_limit();
+            let limit = RocmTune::at(&tree.knobs, plan_target(tree, rows)).small_row_limit();
             if rows <= limit { 1 } else { 4 }
         } else {
             base_warps
@@ -308,7 +308,7 @@ fn propose_with(
     rocm: bool,
 ) -> Option<Result<Vec<Draft>, String>> {
     let site = match_site(tree, at, rocm)?;
-    let tgt = target(tree, site.rows);
+    let tgt = plan_target(tree, site.rows);
     let (tune, rocm_waves) = if rocm {
         (None, RocmTune::at(&tree.knobs, tgt).waves_per_eu())
     } else {
@@ -346,9 +346,9 @@ kernel_file! {
     check = propose,
     concrete {
         w1_threads: NG_W1_THREADS = 32;
-        w1_min_groups: NG_W1_MIN_GROUPS = 8;
+        w1_min_groups: NG_W1_MIN_GROUPS = 8, knob 1..=16;
         w4_threads: NG_W4_THREADS = 128;
-        w4_min_groups: NG_W4_MIN_GROUPS = 4;
+        w4_min_groups: NG_W4_MIN_GROUPS = 4, knob 1..=8;
     }
 }
 
