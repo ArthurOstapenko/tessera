@@ -351,18 +351,6 @@ impl Weights {
         Self::new(vec![(id, 1.0)], 1.0)
     }
 
-    /// Weights from `(id, weight)` pairs.
-    pub fn of(cands: Vec<(u32, f32)>) -> Self {
-        // Fixed point needs weights of at most one.
-        let top = cands.iter().map(|c| c.1).fold(0.0f32, f32::max);
-        let cands = match top > 0.0 && top != 1.0 {
-            true => cands.into_iter().map(|(id, w)| (id, w / top)).collect(),
-            false => cands,
-        };
-        let scale = fixed_scale(cands.len());
-        Self::new(cands, scale)
-    }
-
     /// `cands` put in id order, summed in fixed point.
     fn new(mut cands: Vec<(u32, f32)>, scale: f32) -> Self {
         if !cands.is_sorted_by_key(|c| c.0) {
