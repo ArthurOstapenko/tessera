@@ -44,6 +44,20 @@ tessera_knobs::knob_table! {
 tessera_lower::knob_table! {
     kernel "shared_mlp" as DownTune;
     down_min_groups = 8, knob 1..=16;
+    evict, knob 0..=1, unset;
+}
+
+fn smlp_evict(knobs: &Knobs, target: Target<'_>) -> bool {
+    let default = usize::from(target.chip.starts_with("sm_121"));
+    DownTune::at(knobs, target).evict().unwrap_or(default) != 0
+}
+
+fn smlp_source(tune: base::Tune, entry: &'static str, evict: bool) -> Source {
+    let src = PORT.source(tune, entry);
+    match evict {
+        true => with_cuda_define(src, "SMLP_EVICT", 1),
+        false => src,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -249,10 +263,14 @@ pub(crate) fn situ_work(m: usize, n: usize, k: usize) -> f64 {
     launches = situ_launches,
     accepts = situ_accepts,
     emits = form_bf16(form) == Some((self.io_flags & 2) != 0),
-    source = PORT.source(self.tune, situ_entry(self.kind, self.m, self.k, (self.io_flags & 1) != 0)),
+    source = smlp_source(
+        self.tune,
+        situ_entry(self.kind, self.m, self.k, (self.io_flags & 1) != 0),
+        self.evict,
+    ),
     load = situ_load,
     load_key = load_key((
-        (self.m, self.n, self.k, self.kind),
+        (self.m, self.n, self.k, self.kind, self.evict),
         (
             self.io_flags,
             self.g_inv.to_bits(),
@@ -276,6 +294,7 @@ struct SharedSituCuda {
     u_cap: f32,
     form: &'static dyn Stored,
     tune: base::Tune,
+    evict: bool,
 }
 
 fn situ_accepts(k: &SharedSituCuda, input: usize, form: &dyn Stored) -> bool {
@@ -459,7 +478,7 @@ fn down_launches(k: &SharedDownScaledCuda, step: &Step) -> Vec<Launch> {
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = "shared_down_add_cuda_mxfp8",
-    source = PORT.source(self.tune, down_add_entry(self.k, self.io_flags)),
+    source = smlp_source(self.tune, down_add_entry(self.k, self.io_flags), self.evict),
     shape = Shape::grid((self.n.div_ceil(WIDE_WARPS), 1), WIDE_THREADS),
     launches = down_add_launches,
     sizes = [1, self.n, self.k],
@@ -470,7 +489,7 @@ fn down_launches(k: &SharedDownScaledCuda, step: &Step) -> Vec<Launch> {
     accepts = down_add_accepts,
     emits = form_bf16(form) == Some((self.io_flags & 2) != 0),
     load = down_add_load,
-    load_key = load_key((self.n, self.k, self.io_flags, self.tune)),
+    load_key = load_key((self.n, self.k, self.io_flags, self.tune, self.evict)),
 )]
 struct SharedDownAddCuda {
     n: usize,
@@ -479,6 +498,7 @@ struct SharedDownAddCuda {
     io_flags: u32,
     form: &'static dyn Stored,
     tune: base::Tune,
+    evict: bool,
 }
 
 fn down_add_accepts(k: &SharedDownAddCuda, input: usize, form: &dyn Stored) -> bool {
@@ -620,6 +640,9 @@ fn propose_situ(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Dra
         u_cap: probe.u_cap,
         form: probe.form,
         tune: port.tune(&tree.knobs, &tgt),
+        evict: probe.kind == WeightKind::Mxfp8
+            && probe.k.is_multiple_of(512)
+            && smlp_evict(&tree.knobs, tgt),
     };
     Some(vec![Draft::new(
         kernel,
@@ -800,7 +823,9 @@ fn propose_down_scaled(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
     let unscaled = site::match_down_adds(tree, at);
     if !unscaled.is_empty() {
-        let tune = PORT.tune(&tree.knobs, &plan_target(tree, 1));
+        let tgt = plan_target(tree, 1);
+        let tune = PORT.tune(&tree.knobs, &tgt);
+        let evict = smlp_evict(&tree.knobs, tgt);
         for s in unscaled {
             let kernel = SharedDownAddCuda {
                 n: s.n,
@@ -808,6 +833,7 @@ fn propose_down_scaled(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 io_flags: s.io_flags,
                 form: s.form,
                 tune,
+                evict: s.k.is_multiple_of(512) && evict,
             };
             drafts.push(Draft::new(kernel, [s.x, s.w, s.res], s.n));
         }

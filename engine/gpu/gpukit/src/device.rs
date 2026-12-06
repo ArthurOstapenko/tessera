@@ -135,6 +135,15 @@ pub trait Device: Clone + Send + Sync + 'static {
     /// Lets this thread's launches overlap the one before.
     fn programmatic(&self, _on: bool) {}
 
+    /// Runs `f` with a persisting L2 window, when supported.
+    fn with_l2_persist<T, E: From<Error>>(
+        &self,
+        _l2: (u64, usize, usize),
+        f: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
+        f()
+    }
+
     /// Records a timing stamp. False where the device keeps none.
     fn stamp(&self) -> Result<bool, Error> {
         Ok(false)
@@ -293,6 +302,15 @@ pub trait Device: Clone + Send + Sync + 'static {
     ) -> Result<Self::Graph, E> {
         let _ = record;
         Err(Self::error("this device cannot record graphs".into()).into())
+    }
+
+    /// Runs `record` with an L2 persistence window into one graph.
+    fn capture_l2<E: From<Error>>(
+        &self,
+        _l2: (u64, usize, usize),
+        record: impl FnOnce() -> Result<(), E>,
+    ) -> Result<Self::Graph, E> {
+        self.capture(record)
     }
 
     /// Runs a captured graph, after copies.

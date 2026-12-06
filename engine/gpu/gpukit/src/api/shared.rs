@@ -351,6 +351,14 @@ impl<A: Api> Device for Context<A> {
         A::programmatic(on);
     }
 
+    fn with_l2_persist<T, E: From<Error>>(
+        &self,
+        l2: (u64, usize, usize),
+        f: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
+        Context::with_l2_persist(self, l2, f)
+    }
+
     fn pin(&self, size: usize) -> Result<(u64, u64), Error> {
         Context::pin(self, size)
     }
@@ -441,6 +449,14 @@ impl<A: Api> Device for Context<A> {
         record: impl FnOnce() -> Result<(), E>,
     ) -> Result<Graph<A>, E> {
         Context::capture(self, record)
+    }
+
+    fn capture_l2<E: From<Error>>(
+        &self,
+        l2: (u64, usize, usize),
+        record: impl FnOnce() -> Result<(), E>,
+    ) -> Result<Graph<A>, E> {
+        Context::capture_l2(self, l2, record)
     }
 
     fn replay(&self, graph: &Graph<A>) -> Result<(), Error> {
@@ -548,5 +564,53 @@ impl<A: Api> Device for Context<A> {
 
     fn compile_with(&self, source: &str, entry: &str, flags: &[&str]) -> Result<Kernel<A>, Error> {
         self.compile_kernel_with(source, entry, flags)
+    }
+}
+
+static L2_SUBMIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+thread_local! {
+    static L2_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(super) struct L2Guard {
+    _lock: Option<std::sync::MutexGuard<'static, ()>>,
+}
+
+impl Drop for L2Guard {
+    fn drop(&mut self) {
+        L2_DEPTH.with(|d| d.set(d.get() - 1));
+    }
+}
+
+impl<A: Api> Context<A> {
+    pub(super) fn lock_l2(&self) -> Option<L2Guard> {
+        if !self.0.api.l2_persist_supported(&self.0.own) {
+            return None;
+        }
+        let depth = L2_DEPTH.with(std::cell::Cell::get);
+        let _lock = (depth == 0).then(|| L2_SUBMIT.lock().unwrap_or_else(|e| e.into_inner()));
+        L2_DEPTH.with(|d| d.set(depth + 1));
+        Some(L2Guard { _lock })
+    }
+
+    /// Sets a persisting L2 cache window on this context.
+    pub fn set_l2_persist(&self, l2: (u64, usize, usize)) -> Result<(), Error> {
+        let _l2 = self.lock_l2();
+        if self.0.api.l2_persist_unchanged(&self.0.own, l2) {
+            return Ok(());
+        }
+        self.locked(|a| a.set_l2_persist(&self.0.own, l2))
+    }
+
+    /// Sets an L2 persistence window and runs `f` atomically.
+    pub fn with_l2_persist<T, E: From<Error>>(
+        &self,
+        l2: (u64, usize, usize),
+        f: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
+        let _l2 = self.lock_l2();
+        self.set_l2_persist(l2).map_err(E::from)?;
+        f()
     }
 }

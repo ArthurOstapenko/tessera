@@ -1,3 +1,4 @@
+use super::l2::l2_persist_bytes_for;
 use super::{Runner, replay_chunks_for};
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::collections::HashMap;
@@ -74,6 +75,7 @@ struct LaneState {
     pins: Mutex<HashMap<u64, usize>>,
     in_flight: Mutex<Vec<(u64, usize)>>,
     observed: Mutex<Vec<Vec<u8>>>,
+    l2_persist: Mutex<Vec<(u64, usize, usize)>>,
 }
 
 #[derive(Clone, Default)]
@@ -89,6 +91,7 @@ impl LaneMock {
         self.0.log.lock().unwrap().clear();
         self.0.in_flight.lock().unwrap().clear();
         self.0.observed.lock().unwrap().clear();
+        self.0.l2_persist.lock().unwrap().clear();
     }
 }
 
@@ -203,6 +206,14 @@ impl Device for LaneMock {
     }
     fn active_lane(&self) -> u8 {
         self.0.lane.load(Ordering::SeqCst)
+    }
+    fn with_l2_persist<T, E: From<GpuError>>(
+        &self,
+        l2: (u64, usize, usize),
+        f: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
+        self.0.l2_persist.lock().unwrap().push(l2);
+        f()
     }
 }
 
@@ -418,4 +429,46 @@ fn unified_queue_fence() {
     t.held_mut().upload_at(ctl, 0, &[55; 4]).unwrap();
     assert_eq!(take()[0], vec![8; 4]);
     ctx.0.unified.store(false, Ordering::SeqCst);
+}
+
+#[test]
+fn l2_persist_knobs() {
+    let mib = 1024 * 1024;
+    let empty = Knobs::default();
+    assert_eq!(l2_persist_bytes_for(&empty, "sm_121", 1), 4 * mib);
+    assert_eq!(l2_persist_bytes_for(&empty, "sm_121", 16), 4 * mib);
+    assert_eq!(l2_persist_bytes_for(&empty, "sm_121", 17), 0);
+    assert_eq!(l2_persist_bytes_for(&empty, "sm_121", 0), 0);
+    assert_eq!(l2_persist_bytes_for(&empty, "sm_120", 1), 0);
+    assert_eq!(l2_persist_bytes_for(&empty, "sm_89", 1), 0);
+
+    let mut off = Knobs::default();
+    off.parse("cuda_l2_persist:mib=0").unwrap();
+    assert_eq!(l2_persist_bytes_for(&off, "sm_121", 1), 0);
+
+    let mut custom = Knobs::default();
+    custom.parse("cuda_l2_persist:mib=8").unwrap();
+    custom.parse("cuda_l2_persist:max_rows=4").unwrap();
+    assert_eq!(l2_persist_bytes_for(&custom, "sm_120", 4), 8 * mib);
+    assert_eq!(l2_persist_bytes_for(&custom, "sm_120", 5), 0);
+
+    let _guard = MOCK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut decode = lane_plan();
+    decode.batch_rows = Some(1);
+    let mut prefill = lane_plan();
+    prefill.batch_rows = Some(32);
+
+    let mut r = Runner::<LaneMock>::new(decode, &Settings::default()).unwrap();
+    r.knobs(&empty, "sm_121");
+    r.ctx.reset(0, false);
+    r.submit(0..1).unwrap();
+    assert_eq!(
+        *r.ctx.0.l2_persist.lock().unwrap(),
+        vec![(4096, 64, 4 * mib)]
+    );
+
+    r.replan(&prefill).unwrap();
+    r.ctx.reset(0, false);
+    r.submit(0..1).unwrap();
+    assert_eq!(*r.ctx.0.l2_persist.lock().unwrap(), vec![(0, 0, 0)]);
 }

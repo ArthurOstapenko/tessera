@@ -29,11 +29,17 @@ pub(crate) const CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT: c_int = 16;
 pub(crate) const CU_DEVICE_ATTRIBUTE_INTEGRATED: c_int = 18;
 pub(crate) const CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE: c_int = 36;
 pub(crate) const CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH: c_int = 37;
+pub(crate) const CU_DEVICE_ATTRIBUTE_MAX_PERSISTING_L2_CACHE_SIZE: c_int = 108;
+pub(crate) const CU_DEVICE_ATTRIBUTE_MAX_ACCESS_POLICY_WINDOW_SIZE: c_int = 109;
+pub(crate) const CU_LIMIT_PERSISTING_L2_CACHE_SIZE: c_int = 6;
+pub(crate) const CU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW: c_int = 1;
+pub(crate) const CU_ACCESS_PROPERTY_NORMAL: c_int = 0;
+pub(crate) const CU_ACCESS_PROPERTY_PERSISTING: c_int = 2;
 pub(crate) const CU_STREAM_NON_BLOCKING: u32 = 1;
 pub(crate) const CU_MEMHOSTALLOC_DEVICEMAP: u32 = 2;
 pub(crate) const CU_MEMHOSTREGISTER_DEVICEMAP: u32 = 2;
 pub(crate) const CU_IPC_MEM_LAZY_ENABLE_PEER_ACCESS: u32 = 1;
-pub(crate) const CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION: u32 = 1;
+pub(crate) const CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION: u32 = 6;
 pub(crate) const CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES: c_int = 8;
 
 /// `CUlaunchAttribute`: an id, then a 64-byte value.
@@ -56,6 +62,26 @@ pub(crate) struct LaunchConfig {
     pub attr_count: u32,
     pub pad2: u32,
 }
+/// `CUaccessPolicyWindow`, 32 bytes in the driver layout.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct AccessPolicyWindow {
+    pub base_ptr: *mut c_void,
+    pub num_bytes: usize,
+    pub hit_ratio: f32,
+    pub hit_prop: c_int,
+    pub miss_prop: c_int,
+    pub pad: c_int,
+}
+
+/// `CUstreamAttrValue`, 64 bytes in the driver layout.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct StreamAttrValue {
+    pub window: AccessPolicyWindow,
+    pub pad: [u64; 4],
+}
+
 /// Other threads may still synchronize while a capture is open.
 pub(crate) const CU_STREAM_CAPTURE_MODE_RELAXED: c_int = 2;
 
@@ -63,6 +89,10 @@ type CuDeviceGet = unsafe extern "C" fn(*mut CUdevice, c_int) -> CUresult;
 type CuCtxCreate = unsafe extern "C" fn(*mut CUcontext, u32, CUdevice) -> CUresult;
 type CuCtxDestroy = unsafe extern "C" fn(CUcontext) -> CUresult;
 type CuCtxSetCurrent = unsafe extern "C" fn(CUcontext) -> CUresult;
+type CuCtxSetLimit = unsafe extern "C" fn(c_int, usize) -> CUresult;
+type CuCtxResetPersistingL2Cache = unsafe extern "C" fn() -> CUresult;
+type CuStreamSetAttribute =
+    unsafe extern "C" fn(CUstream, c_int, *const StreamAttrValue) -> CUresult;
 type CuMemcpyHtoD = unsafe extern "C" fn(CUdeviceptr, *const c_void, usize) -> CUresult;
 type CuMemcpyDtoH = unsafe extern "C" fn(*mut c_void, CUdeviceptr, usize) -> CUresult;
 type CuMemcpyHtoDAsync =
@@ -97,6 +127,10 @@ tessera_dl::library! {
         pub(crate) cu_ctx_create: CuCtxCreate = "cuCtxCreate_v2",
         pub(crate) cu_ctx_destroy: CuCtxDestroy = "cuCtxDestroy_v2",
         pub(crate) cu_ctx_set_current: CuCtxSetCurrent = "cuCtxSetCurrent",
+        pub(crate) cu_ctx_set_limit: CuCtxSetLimit = "cuCtxSetLimit",
+        pub(crate) cu_ctx_reset_persisting_l2_cache: CuCtxResetPersistingL2Cache =
+            "cuCtxResetPersistingL2Cache",
+        pub(crate) cu_stream_set_attribute: CuStreamSetAttribute = "cuStreamSetAttribute",
         pub(crate) cu_module_load_data: entry::Load = "cuModuleLoadData",
         pub(crate) cu_module_unload: entry::OnHandle = "cuModuleUnload",
         pub(crate) cu_module_get_function: entry::Function = "cuModuleGetFunction",

@@ -27,7 +27,7 @@ tessera_knobs::knob_table! {
     kernel "mxfp8_narrow" as NarrowTune;
     warps = 8, knob 1..=8;
     min_blocks = 2, knob 1..=8;
-    load_hint = 0, knob 0..=2;
+    load_hint, knob 0..=2, unset;
     unroll = 8, knob 1..=8;
     max_narrow_n = MAX_NARROW_N, knob 0..=8192;
     min_narrow_k = MIN_NARROW_K, knob 256..=16384;
@@ -37,8 +37,12 @@ tessera_knobs::knob_table! {
     kernel "mxfp8_multi" as MultiTune;
     warps = 8, knob 1..=8;
     min_blocks = 2, knob 1..=8;
-    load_hint = 0, knob 0..=2;
+    load_hint, knob 0..=2, unset;
     unroll = 4, knob 1..=8;
+}
+
+fn load_hint_for(hint: Option<usize>, chip: &str) -> usize {
+    hint.unwrap_or(if chip.starts_with("sm_121") { 2 } else { 0 })
 }
 
 /// Narrow (`count == 1`) or multi-output (`count == 2..=3`) MXFP8 GEMV.
@@ -218,7 +222,7 @@ fn propose_narrow(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let cfg = [
         tune.warps().min(s.k.div_ceil(1024)).max(1),
         tune.min_blocks(),
-        tune.load_hint(),
+        load_hint_for(tune.load_hint(), &tree.chip),
         tune.unroll(),
     ];
     let k = Mxfp8Gemv {
@@ -359,7 +363,12 @@ fn propose_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         x_bf16: head.x_bf16,
         y_bf16: head.y_bf16,
         epi: (0, 0, 1.0, 1.0),
-        cfg: [w, tune.min_blocks(), tune.load_hint(), tune.unroll()],
+        cfg: [
+            w,
+            tune.min_blocks(),
+            load_hint_for(tune.load_hint(), &tree.chip),
+            tune.unroll(),
+        ],
         form: head.form,
     };
     let d = group[1..]

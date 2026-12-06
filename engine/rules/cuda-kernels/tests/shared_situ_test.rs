@@ -138,10 +138,11 @@ fn situ_selection() {
                     (1, want.as_str())
                 );
                 if name == "mxfp8" && k % 512 == 0 {
-                    assert_eq!(
-                        entry_name(p.steps[0].kernel.source()).contains("_b_m"),
-                        bf16
-                    );
+                    let Source::Fixed { text, entry } = p.steps[0].kernel.source() else {
+                        panic!("expected fixed source");
+                    };
+                    assert_eq!(entry.contains("_b_m"), bf16);
+                    assert!(text[Backend::Cuda].starts_with("#define SMLP_EVICT 1\n"));
                 }
             }
             let g_exp = situ_graph(512, 64, 4.0, 25.0, false, true, dt);

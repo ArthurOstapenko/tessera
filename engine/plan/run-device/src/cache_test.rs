@@ -30,25 +30,25 @@ fn graph_step_eviction() {
     let k2: GraphKey = (2, vec![(DimName::Context, 256)]);
     let k3: GraphKey = (3, vec![(DimName::Context, 256)]);
 
-    assert!(store_graph(&mut graphs, k1.clone(), (0, 60, false), &[10], 101).is_empty());
+    assert!(store_graph(&mut graphs, k1.clone(), (0, 60, false, 0, 0), &[10], 101).is_empty());
     // Stale ptrs replace the old graph and reset weight.
-    let stale = store_graph(&mut graphs, k1.clone(), (0, 40, false), &[20], 102);
+    let stale = store_graph(&mut graphs, k1.clone(), (0, 40, false, 0, 0), &[20], 102);
     assert_eq!(stale, vec![101]);
 
     // Total weight is now 40 + 40 = 80 <= 100.
-    assert!(store_graph(&mut graphs, k2.clone(), (0, 40, false), &[20], 201).is_empty());
+    assert!(store_graph(&mut graphs, k2.clone(), (0, 40, false, 0, 0), &[20], 201).is_empty());
     // Adding k3 (50 steps) exceeds 100 and evicts k1.
-    let evicted = store_graph(&mut graphs, k3.clone(), (0, 50, false), &[20], 301);
+    let evicted = store_graph(&mut graphs, k3.clone(), (0, 50, false, 0, 0), &[20], 301);
     assert_eq!(evicted, vec![102]);
     assert!(graphs.get(&k1).is_none());
     assert!(graphs.get(&k2).is_some());
     assert!(graphs.get(&k3).is_some());
 
     // One graph set trims older ranges to stay bounded.
-    let single_ev = store_graph(&mut graphs, k3.clone(), (50, 120, false), &[20], 302);
+    let single_ev = store_graph(&mut graphs, k3.clone(), (50, 120, false, 0, 0), &[20], 302);
     assert_eq!(single_ev, vec![301, 201]);
     let set = graphs.get(&k3).expect("k3 resident");
     assert_eq!(set.steps, 70);
-    assert!(set.ranges.contains_key(&(50, 120, false)));
-    assert!(!set.ranges.contains_key(&(0, 50, false)));
+    assert!(set.ranges.contains_key(&(50, 120, false, 0, 0)));
+    assert!(!set.ranges.contains_key(&(0, 50, false, 0, 0)));
 }

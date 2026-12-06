@@ -17,11 +17,14 @@ pub(crate) const MAX_PREPARED_STEPS: usize = (512 * 1024 * 1024) / 512;
 /// Plan id and bound dims sharing one graph set.
 pub(crate) type GraphKey = (u64, Vec<(DimName, u32)>);
 
+/// Recorded step range plus L2 window policy.
+pub(crate) type GraphRange = (usize, usize, bool, usize, usize);
+
 /// Recorded step ranges for one binding and its addresses.
 pub(crate) struct GraphSet<G> {
     pub(crate) ptrs: Vec<u64>,
-    pub(crate) ranges: HashMap<(usize, usize, bool), G>,
-    order: VecDeque<(usize, usize, bool)>,
+    pub(crate) ranges: HashMap<GraphRange, G>,
+    order: VecDeque<GraphRange>,
     pub(crate) steps: usize,
 }
 
@@ -29,7 +32,7 @@ pub(crate) struct GraphSet<G> {
 pub(crate) fn store_graph<G>(
     graphs: &mut Lru<GraphKey, GraphSet<G>>,
     key: GraphKey,
-    range: (usize, usize, bool),
+    range: GraphRange,
     ptrs: &[u64],
     graph: G,
 ) -> Vec<G> {

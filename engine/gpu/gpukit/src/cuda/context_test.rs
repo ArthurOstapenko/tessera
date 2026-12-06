@@ -52,3 +52,22 @@ fn portable_key_normalizes() {
     assert_ne!(a, key("sm_89").unwrap());
     assert!(key("sm_bad").is_err());
 }
+
+#[test]
+fn l2_persist_abi() {
+    use super::driver::{
+        AccessPolicyWindow, CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION, StreamAttrValue,
+    };
+    use std::mem::{align_of, offset_of, size_of};
+
+    assert_eq!(CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION, 6);
+    assert_eq!(size_of::<AccessPolicyWindow>(), 32);
+    assert_eq!(align_of::<AccessPolicyWindow>(), 8);
+    assert_eq!(offset_of!(AccessPolicyWindow, base_ptr), 0);
+    assert_eq!(offset_of!(AccessPolicyWindow, num_bytes), 8);
+    assert_eq!(offset_of!(AccessPolicyWindow, hit_ratio), 16);
+    assert_eq!(offset_of!(AccessPolicyWindow, hit_prop), 20);
+    assert_eq!(offset_of!(AccessPolicyWindow, miss_prop), 24);
+    assert_eq!(size_of::<StreamAttrValue>(), 64);
+    assert_eq!(align_of::<StreamAttrValue>(), 8);
+}

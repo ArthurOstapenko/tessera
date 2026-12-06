@@ -168,6 +168,27 @@ pub trait Api: Sync + Sized + 'static {
     }
     fn begin_capture(&self, stream: Handle) -> Result<(), Error>;
     fn end_capture(&self, stream: Handle, graph: &mut Handle) -> Result<(), Error>;
+    /// Whether this device supports L2 persistence windows.
+    fn l2_persist_supported(&self, _own: &Self::Own) -> bool {
+        false
+    }
+    /// Whether the requested L2 persistence window is already active.
+    fn l2_persist_unchanged(&self, _own: &Self::Own, _l2: (u64, usize, usize)) -> bool {
+        true
+    }
+    /// Sets an L2 persistence window on the default stream.
+    fn set_l2_persist(&self, _own: &Self::Own, _l2: (u64, usize, usize)) -> Result<(), Error> {
+        Ok(())
+    }
+    /// Sets an L2 persistence window on a capture stream.
+    fn apply_capture_l2_persist(
+        &self,
+        _own: &Self::Own,
+        _stream: Handle,
+        _l2: (u64, usize, usize),
+    ) -> Result<(), Error> {
+        Ok(())
+    }
     fn instantiate(&self, graph: Handle) -> Result<Handle, Error>;
     /// Runs a graph on the default stream.
     fn replay(&self, exec: Handle) -> Result<(), Error>;
@@ -580,6 +601,15 @@ impl<A: Api> Context<A> {
         &self,
         record: impl FnOnce() -> Result<(), E>,
     ) -> Result<Graph<A>, E> {
+        self.capture_l2((0, 0, 0), record)
+    }
+
+    /// Runs `record` with an L2 persistence window into one graph.
+    pub fn capture_l2<E: From<Error>>(
+        &self,
+        l2: (u64, usize, usize),
+        record: impl FnOnce() -> Result<(), E>,
+    ) -> Result<Graph<A>, E> {
         struct CaptureGuard<A: Api> {
             api: &'static A,
             stream: Handle,
@@ -601,6 +631,7 @@ impl<A: Api> Context<A> {
                 }
             }
         }
+        let _l2 = self.lock_l2();
         let _hold = self.hold();
         self.set_current()?;
         let api = self.0.api;
@@ -610,6 +641,7 @@ impl<A: Api> Context<A> {
             graph: std::ptr::null_mut(),
             active: false,
         };
+        api.apply_capture_l2_persist(&self.0.own, guard.stream, l2)?;
         api.begin_capture(guard.stream)?;
         guard.active = true;
         A::capturing().with(|c| c.set(guard.stream));

@@ -6,15 +6,19 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::driver::{
-    self, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,
-    CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH,
-    CU_DEVICE_ATTRIBUTE_INTEGRATED, CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK,
+    self, AccessPolicyWindow, CU_ACCESS_PROPERTY_NORMAL, CU_ACCESS_PROPERTY_PERSISTING,
+    CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
+    CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH, CU_DEVICE_ATTRIBUTE_INTEGRATED,
+    CU_DEVICE_ATTRIBUTE_MAX_ACCESS_POLICY_WINDOW_SIZE,
+    CU_DEVICE_ATTRIBUTE_MAX_PERSISTING_L2_CACHE_SIZE,
+    CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK,
     CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN,
     CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK, CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE,
     CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, CU_DEVICE_ATTRIBUTE_WARP_SIZE,
     CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-    CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION, CU_STREAM_CAPTURE_MODE_RELAXED,
-    CU_STREAM_NON_BLOCKING, CUcontext, Driver, LaunchAttribute, LaunchConfig,
+    CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION, CU_LIMIT_PERSISTING_L2_CACHE_SIZE,
+    CU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW, CU_STREAM_CAPTURE_MODE_RELAXED,
+    CU_STREAM_NON_BLOCKING, CUcontext, Driver, LaunchAttribute, LaunchConfig, StreamAttrValue,
 };
 use crate::api::{self, Api, Call, Handle};
 use crate::backend::Backend;
@@ -28,6 +32,47 @@ pub use crate::api::ContextConfig;
 pub type Context = api::Context<Driver>;
 pub type Kernel = api::Kernel<Driver>;
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct L2Window {
+    base_ptr: u64,
+    window_bytes: usize,
+    persist_bytes: usize,
+}
+
+#[derive(Clone, Copy, Default)]
+struct L2PersistState {
+    limit_bytes: Option<usize>,
+    window: L2Window,
+    lines_active: bool,
+}
+
+fn l2_stream_attr(w: L2Window) -> StreamAttrValue {
+    let window = if w.persist_bytes == 0 || w.window_bytes == 0 || w.base_ptr == 0 {
+        AccessPolicyWindow {
+            base_ptr: std::ptr::null_mut(),
+            num_bytes: 0,
+            hit_ratio: 0.0,
+            hit_prop: CU_ACCESS_PROPERTY_NORMAL,
+            miss_prop: CU_ACCESS_PROPERTY_NORMAL,
+            pad: 0,
+        }
+    } else {
+        let ratio = (w.persist_bytes as f64 / w.window_bytes as f64).clamp(0.0, 1.0) as f32;
+        AccessPolicyWindow {
+            base_ptr: w.base_ptr as *mut std::ffi::c_void,
+            num_bytes: w.window_bytes,
+            hit_ratio: ratio,
+            hit_prop: CU_ACCESS_PROPERTY_PERSISTING,
+            miss_prop: CU_ACCESS_PROPERTY_NORMAL,
+            pad: 0,
+        }
+    };
+    StreamAttrValue {
+        window,
+        pad: [0; 4],
+    }
+}
+
 /// Driver context, capabilities and carveout state.
 pub struct Own {
     raw: CUcontext,
@@ -36,6 +81,9 @@ pub struct Own {
     platform: Platform,
     attic: Mutex<crate::attic::Session>,
     attic_live: AtomicUsize,
+    max_persisting_l2: usize,
+    max_access_window: usize,
+    l2_persist: Mutex<L2PersistState>,
 }
 
 impl Context {
@@ -100,6 +148,14 @@ impl Context {
             integrated,
             memory: api::device_memory(total as u64, integrated),
         });
+        let max_persisting_l2 = attr(CU_DEVICE_ATTRIBUTE_MAX_PERSISTING_L2_CACHE_SIZE)
+            .ok()
+            .filter(|&v| v > 0)
+            .map_or(0, |v| v as usize);
+        let max_access_window = attr(CU_DEVICE_ATTRIBUTE_MAX_ACCESS_POLICY_WINDOW_SIZE)
+            .ok()
+            .filter(|&v| v > 0)
+            .map_or(0, |v| v as usize);
         let own = Own {
             raw,
             device,
@@ -107,6 +163,9 @@ impl Context {
             platform,
             attic: Mutex::new(crate::attic::Session::default()),
             attic_live: AtomicUsize::new(0),
+            max_persisting_l2,
+            max_access_window,
+            l2_persist: Mutex::new(L2PersistState::default()),
         };
         let pci = driver
             .device_name(
@@ -156,6 +215,38 @@ impl Driver {
         let null = std::ptr::null_mut();
         let code = unsafe { (self.cu_launch_kernel_ex)(&config, call.kernel, call.params, null) };
         self.check(code, "cuLaunchKernelEx")
+    }
+
+    fn clamp_l2(&self, own: &Own, l2: (u64, usize, usize)) -> L2Window {
+        if own.max_persisting_l2 == 0
+            || own.max_access_window == 0
+            || l2.0 == 0
+            || l2.1 == 0
+            || l2.2 == 0
+        {
+            return L2Window::default();
+        }
+        L2Window {
+            base_ptr: l2.0,
+            window_bytes: l2.1.min(own.max_access_window),
+            persist_bytes: l2.2.min(own.max_persisting_l2),
+        }
+    }
+
+    fn sync_l2_limit(&self, cur: &mut L2PersistState, want: L2Window) -> Result<(), Error> {
+        if cur.limit_bytes != Some(want.persist_bytes) {
+            let code = unsafe {
+                (self.cu_ctx_set_limit)(CU_LIMIT_PERSISTING_L2_CACHE_SIZE, want.persist_bytes)
+            };
+            self.check(code, "cuCtxSetLimit")?;
+            cur.limit_bytes = Some(want.persist_bytes);
+        }
+        if cur.lines_active && (want.persist_bytes == 0 || want.base_ptr != cur.window.base_ptr) {
+            let code = unsafe { (self.cu_ctx_reset_persisting_l2_cache)() };
+            self.check(code, "cuCtxResetPersistingL2Cache")?;
+            cur.lines_active = false;
+        }
+        Ok(())
     }
 }
 
@@ -264,6 +355,70 @@ impl Api for Driver {
         self.check(code, "cuCtxSetCurrent")
     }
 
+    fn l2_persist_supported(&self, own: &Own) -> bool {
+        own.max_persisting_l2 > 0 && own.max_access_window > 0
+    }
+
+    fn l2_persist_unchanged(&self, own: &Own, l2: (u64, usize, usize)) -> bool {
+        if !self.l2_persist_supported(own) {
+            return true;
+        }
+        let want = self.clamp_l2(own, l2);
+        let cur = own.l2_persist.lock().unwrap_or_else(|e| e.into_inner());
+        cur.limit_bytes == Some(want.persist_bytes)
+            && cur.window == want
+            && (want.persist_bytes != 0 || !cur.lines_active)
+    }
+
+    fn set_l2_persist(&self, own: &Own, l2: (u64, usize, usize)) -> Result<(), Error> {
+        if !self.l2_persist_supported(own) {
+            return Ok(());
+        }
+        let want = self.clamp_l2(own, l2);
+        let mut cur = own.l2_persist.lock().unwrap_or_else(|e| e.into_inner());
+        if cur.limit_bytes == Some(want.persist_bytes)
+            && cur.window == want
+            && (want.persist_bytes != 0 || !cur.lines_active)
+        {
+            return Ok(());
+        }
+        self.sync_l2_limit(&mut cur, want)?;
+        let val = l2_stream_attr(want);
+        let code = unsafe {
+            (self.cu_stream_set_attribute)(
+                std::ptr::null_mut(),
+                CU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW,
+                &val,
+            )
+        };
+        self.check(code, "cuStreamSetAttribute")?;
+        cur.window = want;
+        if want.persist_bytes > 0 {
+            cur.lines_active = true;
+        }
+        Ok(())
+    }
+
+    fn apply_capture_l2_persist(
+        &self,
+        own: &Own,
+        stream: Handle,
+        l2: (u64, usize, usize),
+    ) -> Result<(), Error> {
+        if !self.l2_persist_supported(own) {
+            return Ok(());
+        }
+        let want = self.clamp_l2(own, l2);
+        if want.persist_bytes == 0 {
+            return Ok(());
+        }
+        let val = l2_stream_attr(want);
+        let code = unsafe {
+            (self.cu_stream_set_attribute)(stream, CU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW, &val)
+        };
+        self.check(code, "cuStreamSetAttribute")
+    }
+
     fn stream(&self) -> Result<Handle, Error> {
         self.out("cuStreamCreate", |s| unsafe {
             (self.cu_stream_create)(s, CU_STREAM_NON_BLOCKING)
@@ -288,7 +443,7 @@ impl Api for Driver {
     }
 
     fn launch(&self, call: &Call) -> Result<(), Error> {
-        if PROGRAMMATIC.with(Cell::get) {
+        if PROGRAMMATIC.with(|p| p.replace(false)) {
             return self.overlap(call);
         }
         let code = unsafe { api::plain(self.cu_launch_kernel, call) };

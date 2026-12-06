@@ -9,6 +9,9 @@ using namespace tessera;
 #ifndef SMLP_DOWN_MIN_GROUPS
 #define SMLP_DOWN_MIN_GROUPS 8
 #endif
+#ifndef SMLP_EVICT
+#define SMLP_EVICT 0
+#endif
 
 namespace {
 
@@ -25,8 +28,27 @@ TESSERA_FN float smlp_warp_sum(float v) {
     return v;
 }
 
-TESSERA_FN uint4 smlp_ld_nc4(const void* ptr) {
+TESSERA_FN u64 smlp_evict_pol() {
+#if SMLP_EVICT && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    u64 pol;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
+    return pol;
+#else
+    return 0ull;
+#endif
+}
+
+TESSERA_FN uint4 smlp_ld_w4(const void* ptr, u64 pol) {
+#if SMLP_EVICT && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint4 v;
+    asm("ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+        : "l"(ptr), "l"(pol));
+    return v;
+#else
+    (void)pol;
     return __ldg(reinterpret_cast<const uint4*>(ptr));
+#endif
 }
 
 TESSERA_FN float smlp_e8m0(u32 eb) {
@@ -436,15 +458,16 @@ TESSERA_FN void smlp_situ_mxfp8_run(
         au[r] = 0.0f;
     }
 
+    u64 pol = smlp_evict_pol();
     uint4 cg0, cg1, cu0, cu1;
     auto prefetch = [&](u32 ch) {
         const u8* pg = wg_a + u64(ch) * 528ull;
         const u8* pu = wu_a + u64(ch) * 528ull;
-        cg0 = smlp_ld_nc4(pg + (lane << 4u));
-        cu0 = smlp_ld_nc4(pu + (lane << 4u));
+        cg0 = smlp_ld_w4(pg + (lane << 4u), pol);
+        cu0 = smlp_ld_w4(pu + (lane << 4u), pol);
         if (lane == 0u) {
-            cg1 = smlp_ld_nc4(pg + 512u);
-            cu1 = smlp_ld_nc4(pu + 512u);
+            cg1 = smlp_ld_w4(pg + 512u, pol);
+            cu1 = smlp_ld_w4(pu + 512u, pol);
         }
     };
 
@@ -725,11 +748,12 @@ TESSERA_FN void smlp_down_add_mxfp8_run(
     u32 q_off0 = b_off0 + 1u + ((lane & 3u) << 3u);
     u32 w_idx = q_off0 >> 2u;
     u32 sh = (q_off0 & 3u) << 3u;
+    u64 pol = smlp_evict_pol();
     uint4 cur0, cur1;
     auto prefetch = [&](u32 ch) {
         const u8* p = wa + u64(ch) * 528ull;
-        cur0 = smlp_ld_nc4(p + (lane << 4u));
-        if (lane == 0u) cur1 = smlp_ld_nc4(p + 512u);
+        cur0 = smlp_ld_w4(p + (lane << 4u), pol);
+        if (lane == 0u) cur1 = smlp_ld_w4(p + 512u, pol);
     };
     prefetch(0u);
     for (u32 ch = 0u; ch < chunks; ch++) {
