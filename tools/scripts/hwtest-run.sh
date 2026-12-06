@@ -164,28 +164,32 @@ else
     outcome="fail"
 fi
 
-tail_text=""
+tail_file="$out/log-tail.txt"
 if [ -f "$log_file" ]; then
-    tail_text=$(tail -c 32000 "$log_file")
+    tail -c 32000 "$log_file" >"$tail_file"
+else
+    : >"$tail_file"
 fi
 
 if command -v jq >/dev/null 2>&1; then
-    cases_json="[]"
-    if [ -s "$cases_file" ]; then
-        cases_json=$(jq -s '.' "$cases_file" 2>/dev/null || echo "[]")
+    cases_input="$out/cases-empty.jsonl"
+    if [ -s "$cases_file" ] && jq -s 'true' "$cases_file" >/dev/null 2>&1; then
+        cases_input="$cases_file"
+    else
+        : >"$cases_input"
     fi
     jq -n \
         --slurpfile m "$machine_file" \
+        --slurpfile cases "$cases_input" \
+        --rawfile log_tail "$tail_file" \
         --arg sha "$commit" \
         --arg image "$image" \
         --arg suite "$suite" \
         --arg backend "$backend" \
         --arg agent "$agent" \
         --arg outcome "$outcome" \
-        --arg log_tail "$tail_text" \
         --argjson duration_ms "$dur" \
         --argjson exit_code "$rc" \
-        --argjson cases "$cases_json" \
         '($m[0] // {}) as $dev | {
           protocol: 1,
           run: {repo: "kindlingai/tessera", sha: $sha, image: $image},
@@ -207,6 +211,7 @@ if command -v jq >/dev/null 2>&1; then
           cases: $cases,
           log_tail: $log_tail
         }' >"$result_file"
+    rm -f "$tail_file" "$out/cases-empty.jsonl"
 fi
 
 exit "$rc"

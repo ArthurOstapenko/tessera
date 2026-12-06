@@ -381,12 +381,29 @@ mod device {
         row
     }
 
-    /// A device copy of `data`.
-    fn upload<D: Device>(ctx: &D, data: &[f32]) -> DeviceBuffer<D> {
-        let bytes: Vec<u8> = data.iter().flat_map(|v| v.to_ne_bytes()).collect();
+    /// A device copy of `data`, repeated `reps` times.
+    fn upload_reps<D: Device>(ctx: &D, data: &[f32], reps: usize) -> DeviceBuffer<D> {
+        let mut one = Vec::with_capacity(std::mem::size_of_val(data));
+        for &v in data {
+            one.extend_from_slice(&v.to_ne_bytes());
+        }
+        let bytes = if reps == 1 {
+            one
+        } else {
+            let mut out = Vec::with_capacity(one.len() * reps);
+            for _ in 0..reps {
+                out.extend_from_slice(&one);
+            }
+            out
+        };
         let buf = DeviceBuffer::alloc(ctx, bytes.len()).unwrap();
         buf.write_bytes(&bytes).unwrap();
         buf
+    }
+
+    /// A device copy of `data`.
+    fn upload<D: Device>(ctx: &D, data: &[f32]) -> DeviceBuffer<D> {
+        upload_reps(ctx, data, 1)
     }
 
     /// Draws `units` on the device and on the host.
@@ -397,8 +414,7 @@ mod device {
         c: Sampling,
         units: &[f32],
     ) {
-        let copies: Vec<f32> = (0..BATCH).flat_map(|_| row.iter().copied()).collect();
-        let buf = upload(ctx, &copies);
+        let buf = upload_reps(ctx, row, BATCH);
         let (ptr, width) = (buf.device_ptr(), row.len());
         let weights = Sampler::new(c).weights(&mut row.to_vec(), None, &[]);
         let top_k = c.top_k.min(u32::MAX as usize) as u32;
@@ -447,7 +463,10 @@ mod device {
             compare(ctx, &mut sampler, row, *c, &units);
         }
         // One launch of unlike rows: each row reads its own.
-        let all: Vec<f32> = edges.iter().flat_map(|e| e.0.iter().copied()).collect();
+        let mut all = Vec::with_capacity(edges.len() * VOCAB);
+        for (row, _, _) in &edges {
+            all.extend_from_slice(row);
+        }
         let buf = upload(ctx, &all);
         let param = |(_, c, u): &(Vec<f32>, Sampling, f32)| {
             SampleRow::new(c.temperature, c.top_p, c.min_p, *u, c.top_k as u32)

@@ -10,7 +10,9 @@ if [ -z "$backend" ] || [ -z "$archive" ]; then
 fi
 
 export CARGO_PROFILE_DEV_DEBUG=0
+export CARGO_PROFILE_DEV_OPT_LEVEL=1
 export CARGO_PROFILE_TEST_DEBUG=0
+export CARGO_PROFILE_TEST_OPT_LEVEL=1
 
 common_filter='package(tessera-gpukit) | binary_id(tessera-engine::sampling_test) | binary_id(tessera-rules::cases_test) | binary_id(tessera-linear::cases_test)'
 
