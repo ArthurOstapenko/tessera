@@ -336,13 +336,17 @@ impl Platform {
 
 /// The row whose pattern fits `id`, from the embedded table.
 pub(crate) fn row_for(id: &str) -> Option<Row> {
-    let fits = |pattern: &str| match pattern.strip_suffix('*') {
-        Some(head) => id.starts_with(head),
-        None => id == pattern,
-    };
     rows()
         .into_iter()
-        .find(|row| row.matches.iter().any(|p| fits(p)))
+        .find(|row| row.matches.iter().any(|p| fits(p, id)))
+}
+
+/// Whether `id` fits `pattern`. A trailing star takes any rest.
+pub(crate) fn fits(pattern: &str, id: &str) -> bool {
+    match pattern.strip_suffix('*') {
+        Some(head) => id.starts_with(head),
+        None => id == pattern,
+    }
 }
 
 /// One numeric sysctl, or zero when unknown.

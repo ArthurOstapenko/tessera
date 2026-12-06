@@ -272,34 +272,15 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-/// Typical GPU core count and memory bandwidth for Apple Silicon.
-pub(super) fn apple_specs(name: &str) -> (usize, f64) {
-    const SPECS: &[(&str, usize, f64)] = &[
-        ("M5 Ultra", 80, 1228e9),
-        ("M5 Max", 40, 614e9),
-        ("M5 Pro", 20, 307e9),
-        ("M5", 10, 153e9),
-        ("M4 Ultra", 64, 819e9),
-        ("M4 Max", 40, 546e9),
-        ("M4 Pro", 20, 273e9),
-        ("M4", 10, 120e9),
-        ("M3 Ultra", 60, 800e9),
-        ("M3 Max", 30, 300e9),
-        ("M3 Pro", 14, 150e9),
-        ("M3", 10, 100e9),
-        ("M2 Ultra", 60, 800e9),
-        ("M2 Max", 30, 400e9),
-        ("M2 Pro", 16, 200e9),
-        ("M2", 10, 100e9),
-        ("M1 Ultra", 48, 800e9),
-        ("M1 Max", 24, 400e9),
-        ("M1 Pro", 14, 200e9),
-        ("M1", 8, 68.25e9),
-    ];
-    SPECS
-        .iter()
-        .find(|(tag, _, _)| name.contains(tag))
-        .map_or((0, 0.0), |&(_, units, bw)| (units, bw))
+/// Core count and bandwidth for Apple Silicon, zero when unknown.
+fn apple_specs(arch: &str, name: &str) -> (usize, f64) {
+    match tessera_platform::chips::chip("metal", arch, name) {
+        Some(chip) => (
+            chip.units.expect("chips.json: metal rows give units"),
+            chip.bandwidth,
+        ),
+        None => (0, 0.0),
+    }
 }
 
 fn compile_error(err: Retained<NSError>) -> Error {
@@ -718,7 +699,7 @@ impl Device for Context {
         let device = &self.0.device;
         let arch = self.0.arch.clone();
         let name = self.name();
-        let (units, bandwidth) = apple_specs(&name);
+        let (units, bandwidth) = apple_specs(&arch, &name);
         Platform::new(Asked {
             backend: crate::backend::Backend::Metal.name(),
             arch,

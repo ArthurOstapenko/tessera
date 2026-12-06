@@ -186,19 +186,15 @@ fn devices(api: &Api) -> Result<Vec<(Handle, Handle, ze::Properties)>, Error> {
     Ok(out)
 }
 
-fn intel_bandwidth(device_id: u32, memories: &[ze::Memory]) -> f64 {
-    match device_id {
-        // Battlemage G31 (256-bit GDDR6 at 19 Gbps).
-        0xe220..=0xe22f => 608e9,
-        // Battlemage G21 (192-bit GDDR6 at 19 Gbps).
-        0xe20b | 0xe20c | 0xe211 | 0xe212 => 456e9,
-        0xe20d => 380e9,
-        _ => memories
-            .iter()
-            .filter(|m| m.clock > 0 && m.bus > 0)
-            .map(|m| 2.0 * m.clock as f64 * 1e6 * m.bus as f64 / 8.0)
-            .fold(0.0, f64::max),
+fn intel_bandwidth(arch: &str, memories: &[ze::Memory]) -> f64 {
+    if let Some(chip) = tessera_platform::chips::chip("intel", arch, "") {
+        return chip.bandwidth;
     }
+    memories
+        .iter()
+        .filter(|m| m.clock > 0 && m.bus > 0)
+        .map(|m| 2.0 * m.clock as f64 * 1e6 * m.bus as f64 / 8.0)
+        .fold(0.0, f64::max)
 }
 
 fn platform(
@@ -232,9 +228,11 @@ fn platform(
     } else {
         memories.iter().map(|m| m.bytes).sum()
     };
+    let arch = format!("{:#06x}", props.device_id);
+    let bandwidth = intel_bandwidth(&arch, &memories);
     Ok(Platform::new(Asked {
         backend: Backend::Intel.name(),
-        arch: format!("{:#06x}", props.device_id),
+        arch,
         name: unsafe { tessera_dl::message(props.name.0.as_ptr()) },
         driver: version.version.to_string(),
         limits: Limits {
@@ -248,7 +246,7 @@ fn platform(
             tensor_ops: false,
         },
         units: props.slices as usize * props.subslices as usize,
-        bandwidth: intel_bandwidth(props.device_id, &memories),
+        bandwidth,
         integrated,
         memory,
     }))

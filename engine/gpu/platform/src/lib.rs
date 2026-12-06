@@ -1,5 +1,8 @@
 //! Plain hardware description. No driver is touched here.
 
+pub mod chips;
+#[cfg(test)]
+mod chips_test;
 pub mod limits;
 pub mod platform;
 #[cfg(test)]
