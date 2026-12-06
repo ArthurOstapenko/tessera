@@ -6,6 +6,7 @@ use super::{BatchCore, BatchMtp, DEFAULT_SLICES, RoundHost};
 use crate::suffix::SuffixCfg;
 use tessera_engine_comm::{Reader, Writer};
 use tessera_engine_hooks::spec_len::LoadDepth;
+use tessera_models::dflash_ttt::DEFAULT_EVERY as TTT_EVERY;
 
 // Admit headroom, solo mode, then rounds between MTP depth probes.
 tessera_knobs::knob_table! {
@@ -18,6 +19,8 @@ tessera_knobs::knob_table! {
     suffix_max = SuffixCfg::DEFAULT_MAX, knob 0..=u64::MAX;
     prefill_slices = DEFAULT_SLICES, knob 1..=64;
     gumbel_coupled = 0, knob 0..=1;
+    ttt_lr = 0, knob 0..=10_000;
+    ttt_every = TTT_EVERY, knob 1..=256;
 }
 
 /// Reads `kernel:name` from the recipe of the target.

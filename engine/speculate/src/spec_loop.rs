@@ -16,23 +16,26 @@ use tessera_engine_hooks::{
 use tessera_graph::{Graph, Role};
 use tessera_interp::Tensor;
 use tessera_lower::{Device, Slot};
-use tessera_run::Error as RunError;
+use tessera_run::{Error as RunError, Run};
 
-/// Verifies all TP ranks agree on host vs device embedding.
+/// Verifies all TP ranks agree on PLE and TTT modes.
 pub(crate) fn agree_ple_mode(
     comm: Option<&mut Box<dyn Transport>>,
     has_ple: bool,
+    ttt_tag: [u8; 8],
 ) -> Result<(), Error> {
     let Some(comm) = comm else {
         return Ok(());
     };
-    let mine = [u8::from(has_ple)];
+    let mut mine = [0u8; 9];
+    mine[0] = u8::from(has_ple);
+    mine[1..].copy_from_slice(&ttt_tag);
     let votes = comm.exchange(&mine).map_err(RunError::from)?;
-    if votes.iter().all(|v| v.as_slice() == mine) {
-        Ok(())
-    } else {
-        Err(RunError::OutputsDisagree.into())
-    }
+    votes
+        .iter()
+        .all(|v| v.as_slice() == mine)
+        .then_some(())
+        .ok_or_else(|| RunError::OutputsDisagree.into())
 }
 
 /// Coordinates host PLE lookup success and cache size on misses.
@@ -226,6 +229,7 @@ pub(crate) use spec_entry;
 pub(crate) struct DFlashCtx {
     dims: [usize; 5],
     pub(crate) timing: DFlashTiming,
+    last_anchor: std::cell::Cell<Option<u32>>,
 }
 
 impl DFlashCtx {
@@ -237,6 +241,7 @@ impl DFlashCtx {
         Self {
             dims,
             timing: DFlashTiming::new(t.rank(), req.guide.is_some(), policy),
+            last_anchor: std::cell::Cell::new(None),
         }
     }
 
@@ -317,6 +322,8 @@ impl DFlashCtx {
                 st.taps.clear(dr.runner_mut());
             }
             (st.last_lp, st.last_action) = (None, DraftAction::Skip);
+            dr.ttt.clear_cached([0]);
+            self.last_anchor.set(None);
             return Ok(None);
         }
         let avail = dr
@@ -326,6 +333,8 @@ impl DFlashCtx {
         let ready = st.prepare_draft(dr.runner_mut(), t.runner(), tap_w, fits, rem, avail)?;
         dr.note_stage(st.taps.take_stats());
         if ready.is_none() {
+            dr.ttt.clear_cached([0]);
+            self.last_anchor.set(None);
             return Ok(None);
         }
         let t0 = Instant::now();
@@ -338,19 +347,39 @@ impl DFlashCtx {
             self.timing
                 .observe_draft(&mut st.spec, t0.elapsed().as_secs_f64() * 1e3);
         }
-        Ok(st.pick_draft(drafts, lp, avail))
+        let picked = st.pick_draft(drafts, lp, avail);
+        if picked.is_none() {
+            dr.ttt.clear_cached([0]);
+            self.last_anchor.set(None);
+        } else {
+            self.last_anchor.set(Some(anchor));
+        }
+        Ok(picked)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn advance(
         &self,
         t: &mut dyn Hooks,
         dr: &mut Drafter,
         st: &mut DFlashState,
         (start, acc, commit, v_ms): (usize, (usize, usize), usize, f64),
+        post: &[u32],
+        vl: Option<(&[f32], usize)>,
         taps: TapsBuf,
         stats: &mut SpecStats,
     ) -> Result<(), Error> {
         let [block, tap_w, max_ctx, d_ctx, drop] = self.dims;
+        let anchor = self.last_anchor.take();
+        ttt_observe_solo(
+            &mut dr.ttt,
+            t,
+            0,
+            anchor,
+            &post[..commit.min(post.len())],
+            acc.0,
+            vl,
+        )?;
         let next = start + commit;
         let avail = dr.draft_k().min(max_ctx.saturating_sub(next + 1));
         let fits = next + block <= max_ctx && next.saturating_sub(drop) + block <= d_ctx;
@@ -387,6 +416,7 @@ pub(crate) fn run_dflash_req(
     emit: &mut dyn FnMut(Event) -> bool,
 ) -> Result<SpecStats, Error> {
     drop_all_stages(drafter);
+    drafter.ttt.reset_slot(0);
     let ctx = DFlashCtx::new(target, drafter, policy, &req.request);
     let res = run_speculate_timed(
         target,
@@ -407,14 +437,106 @@ pub(crate) fn run_dflash_req(
              p,
              a,
              c,
-             _: &[u32],
+             post: &[u32],
              tp,
              ss: &mut _,
-             v| { ctx.advance(t, d, s, (p, a, c, v), tp, ss) },
+             v,
+             vl| { ctx.advance(t, d, s, (p, a, c, v), post, vl, tp, ss) },
         ),
     );
     drop_all_stages(drafter);
+    drafter.ttt.reset_slot(0);
     let stats = res?;
     ctx.timing.finish(policy);
     Ok(stats)
+}
+
+/// Records or clears TTT jobs for the launched output mask.
+pub(crate) fn ttt_note_launch(
+    ttt: &mut tessera_models::dflash_ttt::TttState,
+    graph: &Graph,
+    wants: tessera_lower::Wants,
+    jobs: &[(u32, u32)],
+) {
+    let has_logits = graph
+        .entries
+        .first()
+        .and_then(|e| e.outputs.iter().position(|o| o.role == Role::Logits))
+        .is_some_and(|i| wants.has(i));
+    if ttt
+        .wants_bits()
+        .is_some_and(|b| wants == tessera_lower::Wants(b))
+        || (ttt.active() && has_logits)
+    {
+        ttt.record_jobs(jobs.iter().copied());
+    } else {
+        ttt.clear_cached(jobs.iter().map(|&(s, _)| s));
+    }
+}
+
+/// Reads top-K outputs and reranks via `ttt`.
+pub(crate) fn ttt_read_batch(
+    ttt: &mut tessera_models::dflash_ttt::TttState,
+    runner: &mut dyn Run,
+    outputs: &[Slot],
+    n: usize,
+    count: usize,
+) -> Result<Option<Vec<crate::speculate::DraftOut>>, Error> {
+    let Some(o) = ttt.output_order() else {
+        return Ok(None);
+    };
+    let base = o.base.map(|b| runner.ids(outputs[b])).transpose()?;
+    let (ids, raw) = (runner.ids(outputs[o.ids])?, runner.read(outputs[o.vals])?);
+    let vals = raw.floats().map_err(RunError::from)?;
+    let conf = o
+        .conf
+        .map(|c| {
+            Ok::<_, Error>(
+                runner
+                    .read(outputs[c])?
+                    .floats()
+                    .map_err(RunError::from)?
+                    .to_vec(),
+            )
+        })
+        .transpose()?;
+    Ok(Some(ttt.rerank_batch(
+        (n, o.k),
+        (&ids, vals),
+        base.as_deref(),
+        conf.as_deref(),
+        count,
+    )))
+}
+
+/// Observes one solo verify round and broadcasts rank-0 delta.
+pub(crate) fn ttt_observe_solo(
+    ttt: &mut tessera_models::dflash_ttt::TttState,
+    t: &mut dyn Hooks,
+    slot: u32,
+    anchor: Option<u32>,
+    post: &[u32],
+    draft_k: usize,
+    vl: Option<(&[f32], usize)>,
+) -> Result<(), Error> {
+    if !ttt.active() || draft_k == 0 || !ttt.observe(slot, anchor, post, draft_k, vl) {
+        return Ok(());
+    }
+    match t.rank() {
+        None => ttt.flush_local(slot),
+        Some(0) => {
+            let wire = ttt.flush_lead(slot);
+            let _ = t.told(&wire)?;
+        }
+        Some(_) => {
+            let mine = t.take_held().map_or_else(Vec::new, |p| p.to_bytes());
+            let Some(told) = t.told(&mine)? else {
+                return Err(RunError::OutputsDisagree.into());
+            };
+            if !ttt.apply_solo(&told) {
+                return Err(RunError::OutputsDisagree.into());
+            }
+        }
+    }
+    Ok(())
 }

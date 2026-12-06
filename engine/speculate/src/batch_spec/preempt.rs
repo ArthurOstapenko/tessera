@@ -234,6 +234,13 @@ impl BatchMtp<'_> {
         mtp_valid: usize,
     ) -> Option<VisualPrompt> {
         self.coalesce_cuts[slot as usize].clear();
+        if let Some(p) = &mut self.dual {
+            if p.dflash.slots() > 1 {
+                p.dflash.ttt.reset_slot(slot);
+            } else if !self.active.iter().any(|s| s.solo.is_some()) {
+                p.dflash.ttt.reset_slot(0);
+            }
+        }
         let snaps = self.snaps.take(slot);
         let written = std::mem::take(&mut self.peak[slot as usize]);
         let visual = if self.exact() {

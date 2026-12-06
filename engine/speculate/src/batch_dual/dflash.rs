@@ -19,7 +19,7 @@ use tessera_engine_hooks::adaptive::{BatchAdaptive, ModeTokens, SlotRates};
 use tessera_engine_hooks::sample::Sampler;
 use tessera_engine_hooks::{
     EXACT_TAIL_SPLIT, Error, ExactAdopt, GumbelKey, Hooks, Request, Row, SlotSnaps, TapsBuf,
-    TapsIn, TokenLogprob,
+    TapsIn, TokenLogprob, VerifyRows,
 };
 
 struct DFlashPrefill {
@@ -86,6 +86,7 @@ pub struct BatchDFlash<'a> {
 impl<'a> BatchDFlash<'a> {
     /// Pairs a multi-slot tapped target engine with its DFlash drafter.
     pub fn new(target: &'a mut dyn Hooks, drafter: &'a mut Drafter) -> Result<Self, Error> {
+        drafter.ttt.reset_all();
         let (draft_ctx, block, slots) = (drafter.context(), drafter.block(), drafter.slots());
         let (core, spec_len, adaptive, moe, tap_width) = open_dual_core(
             target,
@@ -172,6 +173,7 @@ impl<'a> BatchDFlash<'a> {
 
     fn free_slot(&mut self, slot: u32, history: Vec<u32>, peak: usize) {
         self.drafter.drop_stage(slot);
+        self.drafter.ttt.reset_slot(slot);
         let snaps = self.snaps.take(slot);
         let exact = self.exact_reuse().then_some((snaps, 0, peak));
         self.core
@@ -309,6 +311,7 @@ impl<'a> BatchDFlash<'a> {
         }
         let active_idx = self.active.len();
         let (slot, anchor, gumbel) = (act.slot, act.anchor, act.sampler.gumbel_key(0));
+        self.drafter.ttt.reset_slot(slot);
         let mut rates = self.adaptive.new_slot();
         rates.scan(self.adaptive.tokens(), &[anchor]);
         self.active.push(DFlashSeq {
@@ -678,8 +681,10 @@ impl<'a> BatchDFlash<'a> {
         let mut finished: Vec<bool> = vec![false; s_count];
         let mut keep = vec![false; rows.len()];
         let mut cached_host: Option<Vec<f32>> = None;
+        let rank = self.core.target.rank();
         for (i, &(off, k)) in spans.iter().enumerate() {
             let item = &mut self.active[i];
+            let old_anchor = item.seq.anchor;
             let lp = item.last_lp.as_deref();
             let observe_spec = lp.is_some() || item.spec.allow_zero();
             let (old_start, accepted, fin) = step_verified_seq(
@@ -695,6 +700,19 @@ impl<'a> BatchDFlash<'a> {
             if fin {
                 finished[i] = true;
                 continue;
+            }
+            if self.drafter.ttt.active() && k > 0 {
+                let h = &item.seq.history;
+                let mut post = Vec::with_capacity(1 + accepted);
+                post.extend_from_slice(&h[h.len() - accepted..]);
+                post.push(item.seq.anchor);
+                let vl = match out.rows(off, !item.seq.request.fast_greedy()) {
+                    VerifyRows::Logits(l, v) => Some((&*l, v)),
+                    _ => None,
+                };
+                self.drafter
+                    .ttt
+                    .observe_batch(item.seq.slot, old_anchor, &post, k, vl, rank);
             }
             let avail = item.seq.room(self.core.max_ctx);
             if item.seq.start - item.d_base + self.block > self.draft_ctx {
@@ -803,6 +821,12 @@ impl<'a> RoundHost<'a> for BatchDFlash<'a> {
                 self.adaptive.observe_step(rows, step_ms);
             }
         }
+    }
+    fn take_ttt(&mut self) -> Vec<u8> {
+        self.drafter.ttt.take_wire()
+    }
+    fn apply_ttt(&mut self, bytes: &[u8]) {
+        self.drafter.ttt.apply_wire(bytes);
     }
     fn run_round(&mut self, admitted: Vec<Admitted>, follower: bool) -> Result<(), Error> {
         self.exec_round(admitted, follower)

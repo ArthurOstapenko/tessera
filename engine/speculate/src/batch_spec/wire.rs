@@ -26,6 +26,10 @@ pub trait RoundHost<'a> {
         None
     }
     fn apply_timing(&mut self, _timing: Option<(u32, f64)>) {}
+    fn take_ttt(&mut self) -> Vec<u8> {
+        Vec::new()
+    }
+    fn apply_ttt(&mut self, _bytes: &[u8]) {}
     fn run_round(&mut self, admitted: Vec<Admitted>, follower: bool) -> Result<(), Error>;
 }
 
@@ -35,21 +39,24 @@ pub fn drive_step<'a>(host: &mut impl RoundHost<'a>) -> Result<bool, Error> {
     if !host.is_busy() {
         return Ok(false);
     }
-    let cancelled = host.collect_cancelled();
-    let admitted = host.admit_local();
-    let timing = host.take_timing();
-    let hash = host.core().hash;
-    let policy = Policy::of(host);
+    let (cancelled, admitted, timing, ttt) = (
+        host.collect_cancelled(),
+        host.admit_local(),
+        host.take_timing(),
+        host.take_ttt(),
+    );
+    let (hash, policy) = (host.core().hash, Policy::of(host));
     for a in &admitted {
         host.core()
             .target
             .set_slot_visual(a.slot, a.request.visual.clone());
     }
     if host.core().target.rank().is_some() {
-        let msg = encode_round(hash, &cancelled, &admitted, timing, policy);
+        let msg = encode_round(hash, &cancelled, &admitted, timing, policy, &ttt);
         let _ = host.core().target.told(&msg)?;
     }
     host.apply_timing(timing);
+    host.apply_ttt(&ttt);
     host.retire_slots(&cancelled);
     host.run_round(admitted, false)?;
     host.core().target.settle()?;
@@ -67,7 +74,8 @@ pub fn drive_follow<'a>(host: &mut impl RoundHost<'a>) -> Result<(), Error> {
         let Some(told) = host.core().target.told(&mine)? else {
             return Ok(());
         };
-        let Some((want_hash, cancelled, admitted, timing, policy)) = decode_round(&told) else {
+        let Some((want_hash, cancelled, admitted, timing, policy, ttt)) = decode_round(&told)
+        else {
             return Ok(());
         };
         if want_hash != host.core().hash {
@@ -75,6 +83,7 @@ pub fn drive_follow<'a>(host: &mut impl RoundHost<'a>) -> Result<(), Error> {
         }
         policy.set(host);
         host.apply_timing(timing);
+        host.apply_ttt(&ttt);
         host.retire_slots(&cancelled);
         host.run_round(admitted, true)?;
     }
@@ -89,6 +98,7 @@ pub(crate) fn encode_round(
     admitted: &[Admitted],
     timing: Option<(u32, f64)>,
     policy: Policy,
+    ttt: &[u8],
 ) -> Vec<u8> {
     let mut w = Writer(Vec::new());
     w.u32(BATCH_STEP_TAG)
@@ -100,32 +110,34 @@ pub(crate) fn encode_round(
         a.request.encode(&mut w);
     }
     match timing {
-        Some((rows, ms)) => {
-            w.u32(1).u32(rows).f64(ms);
-        }
-        None => {
-            w.u32(0);
-        }
-    }
+        Some((rows, ms)) => w.u32(1).u32(rows).f64(ms),
+        None => w.u32(0),
+    };
     policy.encode(&mut w);
+    if !ttt.is_empty() {
+        w.bytes(ttt);
+    }
     w.0
 }
 
-pub(crate) type DecodedRound = (u32, Vec<u32>, Vec<Admitted>, Option<(u32, f64)>, Policy);
+pub(crate) type DecodedRound = (
+    u32,
+    Vec<u32>,
+    Vec<Admitted>,
+    Option<(u32, f64)>,
+    Policy,
+    Vec<u8>,
+);
 
 pub(crate) fn decode_round(bytes: &[u8]) -> Option<DecodedRound> {
     let mut r = Reader(bytes);
     if r.u32()? != BATCH_STEP_TAG {
         return None;
     }
-    let hash = r.u32()?;
-    let cancelled = r.u32s()?;
-    let n = r.u32()? as usize;
+    let (hash, cancelled, n) = (r.u32()?, r.u32s()?, r.u32()? as usize);
     let mut admitted = Vec::with_capacity(n);
     for _ in 0..n {
-        let slot = r.u32()?;
-        let skip = r.u32()? as usize;
-        let request = Request::decode(&mut r)?;
+        let (slot, skip, request) = (r.u32()?, r.u32()? as usize, Request::decode(&mut r)?);
         admitted.push(Admitted {
             slot,
             adopt: ExactAdopt::plain(slot, skip),
@@ -139,7 +151,13 @@ pub(crate) fn decode_round(bytes: &[u8]) -> Option<DecodedRound> {
         _ => return None,
     };
     let policy = Policy::decode(&mut r)?;
-    Some((hash, cancelled, admitted, timing, policy))
+    let ttt = if r.0.is_empty() {
+        Vec::new()
+    } else {
+        r.bytes()?.to_vec()
+    };
+    r.0.is_empty()
+        .then_some((hash, cancelled, admitted, timing, policy, ttt))
 }
 
 impl<'a> RoundHost<'a> for BatchMtp<'a> {
@@ -189,6 +207,16 @@ impl<'a> RoundHost<'a> for BatchMtp<'a> {
     }
     fn apply_timing(&mut self, timing: Option<(u32, f64)>) {
         self.fold_round_ms(timing);
+    }
+    fn take_ttt(&mut self) -> Vec<u8> {
+        self.dual
+            .as_mut()
+            .map_or_else(Vec::new, |p| p.dflash.ttt.take_wire())
+    }
+    fn apply_ttt(&mut self, bytes: &[u8]) {
+        if let Some(p) = &mut self.dual {
+            p.dflash.ttt.apply_wire(bytes);
+        }
     }
     fn run_round(&mut self, admitted: Vec<Admitted>, follower: bool) -> Result<(), Error> {
         self.exec_round(admitted, follower)

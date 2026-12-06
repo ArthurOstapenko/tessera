@@ -191,3 +191,8 @@ fn dflash_gumbel_coupled() {
 fn dflash_staged_d2d_parity() {
     tessera_speculate_cases::testing::d2d::dflash_staged_d2d_parity();
 }
+
+#[test]
+fn dflash_online_ttt() {
+    tessera_speculate_cases::testing::run_ttt_checks();
+}

@@ -467,7 +467,7 @@ impl BatchMtp<'_> {
         let mut jobs: Vec<DualDfJob> = Vec::with_capacity(s_count);
         let mut finished = vec![false; s_count];
         for (i, &(off, k)) in spans.iter().enumerate() {
-            let old_start = self.active[i].start;
+            let (old_start, old_anchor) = (self.active[i].start, self.active[i].anchor);
             let (accepted, committed, done, _) = self.active[i].apply_verify(
                 k,
                 off,
@@ -484,6 +484,7 @@ impl BatchMtp<'_> {
                     if df.selector.use_mtp() {
                         df.selector
                             .observe_mtp(k, accepted, df.last_lp.as_deref(), &committed);
+                        peer.dflash.ttt.clear_cached([seq.slot]);
                     } else {
                         peer.adaptive.observe(&mut df.rates, k, accepted);
                         df.selector.observe_dflash(
@@ -493,6 +494,16 @@ impl BatchMtp<'_> {
                             None,
                             committed[0],
                         );
+                        if done.is_none() && (ranked || !seq.cancelled) {
+                            peer.dflash.ttt.observe_batch(
+                                seq.slot,
+                                old_anchor,
+                                &committed,
+                                k,
+                                None,
+                                self.core.target.rank(),
+                            );
+                        }
                     }
                 }
                 df.selector.scan_tokens(&committed);

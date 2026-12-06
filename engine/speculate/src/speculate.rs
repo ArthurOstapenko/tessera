@@ -3,7 +3,10 @@
 pub use crate::spec_len::SpecStats;
 use crate::spec_len::{CostModel, SpecLen};
 pub(crate) use crate::spec_loop::SharedSum;
-use crate::spec_loop::{D2dCopy, PleState, SharedTransport, agree_ple_mode, fill_d2d, spec_entry};
+use crate::spec_loop::{
+    D2dCopy, PleState, SharedTransport, agree_ple_mode, fill_d2d, spec_entry, ttt_note_launch,
+    ttt_read_batch,
+};
 use std::cell::RefCell;
 use std::rc::Rc;
 use tessera_engine_comm::Transport;
@@ -16,6 +19,7 @@ use tessera_graph::DimName::{Context, Embedding, Picks, Rows, Segments, Seqs};
 use tessera_graph::{Graph, Role};
 use tessera_interp::Tensor;
 use tessera_lower::{Cache, Device, Recipe, Settings, Slot, Wants, Weight};
+use tessera_models::dflash_ttt::{TttCfg, TttState, attach_outputs, draft_outputs};
 use tessera_run::{Error as RunError, Run, Sum, TapStageOp, open};
 
 /// Shared runner, plan cache and profile state for drafters.
@@ -37,7 +41,22 @@ pub(crate) struct DraftCore {
     pub disk: Option<tessera_kv::DiskKv>,
 }
 
+const VARY: [tessera_graph::DimName; 2] = [Context, Segments];
+
 impl DraftCore {
+    fn init_sizes(graph: &Graph, slots: usize, rows: u64) -> Vec<(tessera_graph::DimName, u64)> {
+        let mut s = vec![
+            (Seqs, slots as u64),
+            (Rows, rows),
+            (Context, rows),
+            (Segments, 1),
+        ];
+        if graph.dims.iter().any(|d| d.name == Picks) {
+            s.push((Picks, 1));
+        }
+        s
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn open(
         graph: Graph,
@@ -62,19 +81,13 @@ impl DraftCore {
         let (alloc_rows, min_pool_pages, max_pool_pages) =
             tessera_engine_hooks::lanes::dynamic_kv_bounds(recipe, slots, context, &device);
         let device = match alloc_rows {
-            Some(rows) => device.with_kept_alloc(Some(rows)),
+            Some(r) => device.with_kept_alloc(Some(r)),
             None => device,
         };
-        let mut plans = Cache::default();
-        let mut first = vec![
-            (Seqs, slots as u64),
-            (Rows, first_rows),
-            (Context, first_rows),
-            (Segments, 1),
-        ];
-        if graph.dims.iter().any(|d| d.name == Picks) {
-            first.push((Picks, 1));
-        }
+        let (mut plans, first) = (
+            Cache::default(),
+            Self::init_sizes(&graph, slots, first_rows),
+        );
         let mut probe = first.clone();
         for (d, n) in &mut probe {
             if *d == Context {
@@ -82,13 +95,12 @@ impl DraftCore {
             }
         }
         let device = resolve_engine(&device, &graph, 0, &probe)?;
-        let (plan, _) = plans.wanting(&graph, 0, wants, &first, &[Context, Segments], &device)?;
-        let lanes = plan.table.zip(recipe.kept.page());
+        let (plan, _) = plans.wanting(&graph, 0, wants, &first, &VARY, &device)?;
         let pool = plan.pool_pages;
-        let lanes = lanes.map(|(table, page)| {
-            let pages = if pool > 0 { pool } else { table.len };
-            Lanes::new(page, table.len, slots, pages)
-        });
+        let lanes = plan
+            .table
+            .zip(recipe.kept.page())
+            .map(|(t, page)| Lanes::new(page, t.len, slots, if pool > 0 { pool } else { t.len }));
         let mut runner = run(plan.clone())?;
         let device = stored_device(runner.as_mut(), recipe, settings, place, true)?
             .with_kept_alloc(alloc_rows);
@@ -117,44 +129,23 @@ impl DraftCore {
         let Some(lanes) = &self.lanes else {
             return Ok(0);
         };
-        let cur = lanes.pages();
-        let page = lanes.page;
+        let (cur, page) = (lanes.pages(), lanes.page);
         let new_pages = target_pages.clamp(self.min_pool_pages, self.max_pool_pages);
         if new_pages == cur {
             return Ok(cur);
         }
-        let new_rows = new_pages * page;
-        let old_device = self.device.clone();
-        self.device = self.device.clone().with_kept_alloc(Some(new_rows));
+        let old = self.device.clone();
+        self.device = old.clone().with_kept_alloc(Some(new_pages * page));
         self.plans.clear();
-        let mut first = vec![
-            (Seqs, self.slots as u64),
-            (Rows, self.first_rows),
-            (Context, self.first_rows),
-            (Segments, 1),
-        ];
-        if self.graph.dims.iter().any(|d| d.name == Picks) {
-            first.push((Picks, 1));
-        }
+        let first = Self::init_sizes(&self.graph, self.slots, self.first_rows);
         let res = self
             .plans
-            .wanting(
-                &self.graph,
-                0,
-                self.init_wants,
-                &first,
-                &[Context, Segments],
-                &self.device,
-            )
+            .wanting(&self.graph, 0, self.init_wants, &first, &VARY, &self.device)
             .map(|(p, _)| p.clone())
             .map_err(Error::from)
-            .and_then(|plan| {
-                self.runner.replan(&plan)?;
-                Ok(())
-            });
+            .and_then(|p| Ok(self.runner.replan(&p)?));
         if let Err(e) = res {
-            self.device = old_device;
-            self.plans.clear();
+            (self.device, _) = (old, self.plans.clear());
             return Err(e);
         }
         if let Some(lanes) = &mut self.lanes {
@@ -178,21 +169,17 @@ impl DraftCore {
         {
             let need = (ctx as usize).div_ceil(lanes.page);
             if need > lanes.pages() {
-                let target = (lanes.pages() * 2).max(need).min(self.max_pool_pages);
-                self.resize_kv_pool(target)?;
+                self.resize_kv_pool((lanes.pages() * 2).max(need).min(self.max_pool_pages))?;
             }
         }
-        let (plan, bound) = self.plans.wanting(
-            &self.graph,
-            0,
-            wants,
-            sizes,
-            &[Context, Segments],
-            &self.device,
-        )?;
-        let outputs = plan.outputs.iter().map(|o| o.slot).collect();
-        let inputs = plan.inputs.clone();
-        let table = plan.table;
+        let (plan, bound) =
+            self.plans
+                .wanting(&self.graph, 0, wants, sizes, &VARY, &self.device)?;
+        let (outputs, inputs, table) = (
+            plan.outputs.iter().map(|o| o.slot).collect(),
+            plan.inputs.clone(),
+            plan.table,
+        );
         self.runner.replan(plan)?;
         if let (Some(table), Some(lanes)) = (table, self.lanes.as_mut()) {
             for (offset, bytes) in lanes.take_dirty() {
@@ -322,37 +309,10 @@ pub struct Drafter {
     stage_cap: usize,
     stage_d2d: u64,
     stage_host: u64,
+    pub(crate) ttt: TttState,
 }
 
 draft_methods!(Drafter);
-
-fn draft_outputs(graph: &Graph, block: usize) -> (usize, Option<usize>, bool) {
-    let Some(entry) = graph.entries.first() else {
-        return (block.saturating_sub(1), None, false);
-    };
-    let len_of = |node: tessera_graph::NodeId| {
-        graph.nodes[node.0 as usize]
-            .ty
-            .shape
-            .0
-            .first()
-            .and_then(|d| d.value(&graph.dims, &|name| (name == Picks).then_some(1)))
-            .map(|v| v as usize)
-    };
-    if let Some(out) = entry.outputs.iter().find(|o| o.role == Role::Candidates) {
-        let n = block.saturating_sub(1);
-        let k = len_of(out.node).and_then(|t| (n > 0 && t.is_multiple_of(n)).then_some(t / n));
-        return (n, k, false);
-    }
-    let n = entry
-        .outputs
-        .iter()
-        .find(|o| o.role == Role::Tokens)
-        .and_then(|o| len_of(o.node))
-        .unwrap_or_else(|| block.saturating_sub(1));
-    let has_conf = entry.outputs.iter().any(|o| o.role == Role::Taps);
-    (n, None, has_conf)
-}
 
 /// Drafted token ids and optional selector log-probabilities for one slot.
 pub(crate) type DraftOut = (Vec<u32>, Option<Vec<f32>>);
@@ -431,14 +391,14 @@ impl Drafter {
         let run = |plan| open_rank(plan, settings, run_sums, grid);
         let cfg = (graph, context, block, mask_token, recipe, settings);
         let mut out = Self::placed(cfg.0, cfg.1, cfg.2, cfg.3, cfg.4, cfg.5, Some(&place), run)?;
-        agree_ple_mode(comm.as_mut(), out.ple.active())?;
+        agree_ple_mode(comm.as_mut(), out.ple.active(), out.ttt.mode_tag())?;
         out.comm = comm;
         Ok(out)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn placed(
-        graph: Graph,
+        mut graph: Graph,
         context: usize,
         block: usize,
         mask_token: u32,
@@ -451,6 +411,12 @@ impl Drafter {
             return Err(Error::Rows);
         }
         tessera_run::configure(settings);
+        let (draft_k, selector_k, has_conf) = draft_outputs(&graph, block);
+        if draft_k == 0 {
+            return Err(Error::Rows);
+        }
+        let ttt_cfg = TttCfg::from_knob(|k, n| recipe.shape.get(k, n));
+        let ttt_out = attach_outputs(&mut graph, ttt_cfg, place.map(|p| &p.parts));
         let graph = match place {
             Some(place) => {
                 let sharded = tessera_models::dflash_shard::shard(
@@ -469,10 +435,6 @@ impl Drafter {
             .find(|d| d.name == Embedding)
             .map(|d| d.size.max() as usize)
             .ok_or(Error::Taps)?;
-        let (draft_k, selector_k, has_conf) = draft_outputs(&graph, block);
-        if draft_k == 0 {
-            return Err(Error::Rows);
-        }
         let sliding_window = graph.nodes.iter().find_map(|n| {
             let tessera_graph::Op::Attend(a) = &n.op else {
                 return None;
@@ -482,18 +444,22 @@ impl Drafter {
             };
             Some(w as usize + 1)
         });
-        let wants = if selector_k.is_some() {
-            Wants::roles(&graph, 0, &[Role::Candidates, Role::Taps])
-        } else if has_conf {
-            Wants::roles(&graph, 0, &[Role::Tokens, Role::Taps])
-        } else {
-            Wants::role(&graph, 0, Role::Tokens)
-        };
         let has_markov = has_conf
             || graph.weights.iter().any(|w| {
                 w.path
                     .iter()
                     .any(|s| matches!(s, tessera_graph::PathSeg::Field(f) if f == "markov_head"))
+            });
+        let wants = ttt_out
+            .map(|o| Wants(o.wants_bits(has_markov)))
+            .unwrap_or_else(|| {
+                if selector_k.is_some() {
+                    Wants::roles(&graph, 0, &[Role::Candidates, Role::Taps])
+                } else if has_conf {
+                    Wants::roles(&graph, 0, &[Role::Tokens, Role::Taps])
+                } else {
+                    Wants::role(&graph, 0, Role::Tokens)
+                }
             });
         let has_logits = graph
             .entries
@@ -511,6 +477,7 @@ impl Drafter {
             run,
         )?;
         let ple = PleState::new(&core.graph, &core.device)?;
+        let ttt = TttState::new(ttt_cfg, ttt_out, has_markov, core.slots);
         Ok(Self {
             core,
             block,
@@ -531,6 +498,7 @@ impl Drafter {
             stage_cap: tessera_run::DEFAULT_STAGE_ROWS,
             stage_d2d: 0,
             stage_host: 0,
+            ttt,
         })
     }
 
@@ -649,11 +617,10 @@ impl Drafter {
                 0,
                 wants,
                 &sizes,
-                &[Context, Segments],
+                &VARY,
                 &self.core.device,
             )?;
-            self.core.runner.replan(plan)?;
-            Ok(())
+            Ok(self.core.runner.replan(plan)?)
         };
         for filled in buckets_desc(max_prefill.clamp(block, max_rows)) {
             replan(filled, 1, filled.saturating_add(block))?;
@@ -670,6 +637,16 @@ impl Drafter {
     #[cfg(test)]
     pub(crate) fn cached_plans(&self) -> usize {
         self.core.plans.len()
+    }
+
+    /// Whether online TTT head adaptation is active.
+    pub fn ttt_enabled(&self) -> bool {
+        self.ttt.active()
+    }
+
+    /// Resident fast-weight bytes and micro-update count for `slot`.
+    pub fn ttt_stats(&self, slot: u32) -> (usize, u64) {
+        self.ttt.stats(slot)
     }
 
     pub(crate) fn draft_wants(&self) -> Wants {
@@ -690,6 +667,8 @@ impl Drafter {
             }
             roles.push(Role::Logits);
             Wants::roles(g, 0, &roles)
+        } else if let Some(bits) = self.ttt.wants_bits() {
+            Wants(bits)
         } else if self.has_conf {
             Wants::roles(g, 0, &[Role::Tokens, Role::Taps])
         } else {
@@ -722,6 +701,12 @@ impl Drafter {
         keys: &[Option<GumbelKey>],
     ) -> Result<Vec<DraftOut>, Error> {
         let (n, count) = (self.draft_k, keys.len());
+        if !keys.iter().any(Option::is_some)
+            && let Some(res) =
+                ttt_read_batch(&mut self.ttt, &mut *self.core.runner, outputs, n, count)?
+        {
+            return Ok(res);
+        }
         if let Some(k) = self.selector_k {
             let c_slot = self
                 .slot_by_role(outputs, Role::Candidates)
@@ -747,14 +732,23 @@ impl Drafter {
             };
             let raw = self.core.runner.read(l_slot)?;
             let logits = raw.floats().map_err(tessera_run::Error::from)?;
-            return decode_logits(
+            let mut out = decode_logits(
                 logits,
                 toks.as_deref(),
                 probs.as_deref(),
                 (n, self.has_markov),
                 keys,
             )
-            .ok_or(Error::Rows);
+            .ok_or(Error::Rows)?;
+            self.ttt.rerank_mixed(
+                &mut out,
+                logits,
+                toks.as_deref(),
+                probs.as_deref(),
+                n,
+                keys.iter().map(Option::is_some),
+            );
+            return Ok(out);
         }
         let t_slot = self
             .slot_by_role(outputs, Role::Tokens)
@@ -870,6 +864,10 @@ impl Drafter {
             .core
             .exec_tap(&feeds[..n_feeds], &d2d, &sizes, wants, true)?;
         self.last_wants = wants;
+        if self.ttt.active() {
+            let pairs: Vec<(u32, u32)> = jobs.iter().map(|j| (j.slot, j.anchor)).collect();
+            ttt_note_launch(&mut self.ttt, &self.core.graph, wants, &pairs);
+        }
         self.tap_rows += total_new as u64;
         self.max_tap_end = self.max_tap_end.max(max_start);
         Ok(slots)
@@ -901,29 +899,35 @@ impl Drafter {
                         return Err(Error::Rows);
                     }
                     let is_last = idx + 1 == jobs.len();
-                    if stride > self.tap_width {
-                        for r in 0..rows {
-                            let pad_to = if is_last && r + 1 == rows { filled } else { 0 };
-                            let src = addr + (r * stride * 4) as u64;
-                            d2d.push(D2dCopy {
-                                input: 4,
-                                src,
-                                dst_row: dst_row + r,
-                                rows: 1,
-                                pad_to,
-                                width: self.tap_width,
-                            });
-                        }
-                    } else {
-                        let pad_to = if is_last { filled } else { 0 };
+                    let push = |d2d: &mut Vec<D2dCopy>, src, dst_row, rows, pad_to| {
                         d2d.push(D2dCopy {
                             input: 4,
-                            src: addr,
+                            src,
                             dst_row,
                             rows,
                             pad_to,
                             width: self.tap_width,
                         });
+                    };
+                    if stride > self.tap_width {
+                        for r in 0..rows {
+                            let pad = if is_last && r + 1 == rows { filled } else { 0 };
+                            push(
+                                &mut d2d,
+                                addr + (r * stride * 4) as u64,
+                                dst_row + r,
+                                1,
+                                pad,
+                            );
+                        }
+                    } else {
+                        push(
+                            &mut d2d,
+                            addr,
+                            dst_row,
+                            rows,
+                            if is_last { filled } else { 0 },
+                        );
                     }
                 }
                 _ => return Err(Error::Rows),

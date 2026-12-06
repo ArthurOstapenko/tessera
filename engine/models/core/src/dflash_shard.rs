@@ -293,6 +293,45 @@ fn shard_topk_from(out: &mut Graph, parts: &Parts, shares: &Shares, start: usize
     Some(next)
 }
 
+/// Inserts `stage` after `at`, remapping only `TopK` and `Take` readers.
+fn insert_stage_topk(g: &mut Graph, at: NodeId, stage: Stage) {
+    let new = NodeId(at.0 + 1);
+    let shift = |n: &mut NodeId| {
+        n.0 += u32::from(*n >= new);
+    };
+    let remap = |n: &mut NodeId| {
+        shift(n);
+        if *n == at {
+            *n = new;
+        }
+    };
+    for n in &mut g.nodes[new.0 as usize..] {
+        if matches!(n.op, Op::Select(Select::TopK { .. } | Select::Take)) {
+            n.args.iter_mut().for_each(remap);
+        } else {
+            n.args.iter_mut().for_each(shift);
+        }
+    }
+    let ty = g.node(at).ty.clone();
+    let op = Op::Row(GraphRow(vec![stage]));
+    let node = Node {
+        op,
+        args: vec![at],
+        ty,
+        numerics: Some(Numerics::default()),
+    };
+    g.nodes.insert(new.0 as usize, node);
+    g.entries
+        .iter_mut()
+        .flat_map(|e| &mut e.outputs)
+        .for_each(|o| shift(&mut o.node));
+    for r in &mut g.regions {
+        r.start.0 += u32::from(r.start >= new);
+        r.end.0 += u32::from(r.end >= new);
+        r.inputs.iter_mut().chain(&mut r.outputs).for_each(shift);
+    }
+}
+
 /// Splits vocab-sharded `head` + `markov_head.markov_w2` together for DSpark.
 fn split_markov_head(tried: &mut Graph, head_w: NodeId) -> bool {
     let Some(w2_idx) = tried.weights.iter().position(|wt| {
@@ -324,8 +363,24 @@ fn split_markov_head(tried: &mut Graph, head_w: NodeId) -> bool {
     }
     ats.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
     ats.dedup();
+    let has_out_topk = ats.iter().any(|&at| {
+        tried
+            .entries
+            .iter()
+            .flat_map(|e| &e.outputs)
+            .any(|o| o.node == at)
+    });
     for at in ats {
-        insert_stage(tried, at, Stage::AllGather);
+        let is_out = tried
+            .entries
+            .iter()
+            .flat_map(|e| &e.outputs)
+            .any(|o| o.node == at);
+        if has_out_topk && !is_out {
+            insert_stage_topk(tried, at, Stage::AllGather);
+        } else {
+            insert_stage(tried, at, Stage::AllGather);
+        }
     }
     true
 }

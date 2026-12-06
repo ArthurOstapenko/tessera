@@ -776,8 +776,9 @@ fn run_dual_req(
     );
     let win = dflash.sliding_window();
     let drop_before = win.map_or(0, |w| req.request.tokens.len().saturating_sub(w));
+    dflash.ttt.reset_slot(0);
     let mut pair = (dflash, mtp);
-    run_speculate(
+    let res = run_speculate(
         target,
         &mut pair,
         req,
@@ -842,9 +843,30 @@ fn run_dual_req(
             let (drafts, _) = st.draft(target, dflash, mtp, step)?;
             Ok(Some(drafts))
         },
-        |target, _, st, _start, (spec_n, spec_acc), commit, posterior, block_taps, stats| {
+        |target,
+         (dflash, _),
+         st,
+         _start,
+         (spec_n, spec_acc),
+         commit,
+         posterior,
+         block_taps,
+         stats| {
             let raw = block_taps.into_host(target.runner(), total)?;
             let (d_taps, m_taps) = split_taps(&raw, commit, d_width, m_width);
+            if !st.selector.use_mtp() {
+                crate::spec_loop::ttt_observe_solo(
+                    &mut dflash.ttt,
+                    target,
+                    0,
+                    None,
+                    &posterior[..commit],
+                    spec_n,
+                    None,
+                )?;
+            } else {
+                dflash.ttt.clear_cached([0]);
+            }
             st.observe(
                 spec_n,
                 spec_acc,
@@ -855,5 +877,7 @@ fn run_dual_req(
             );
             Ok(())
         },
-    )
+    );
+    pair.0.ttt.reset_slot(0);
+    res
 }

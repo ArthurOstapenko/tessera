@@ -133,6 +133,7 @@ impl<'a> BatchMtp<'a> {
         if depth == 0 {
             return Err(Error::Rows);
         }
+        dflash.ttt.reset_all();
         let width = target.draft_taps()?;
         if depth.max(dflash.draft_k()) > target.exact_tail_slack() {
             return Err(Error::Stateful);
@@ -201,6 +202,10 @@ impl<'a> BatchMtp<'a> {
         )?;
         self.active[0].mtp_valid = solo.m_start as usize + solo.m_tokens.len();
         self.active[0].drafts.truncate(self.depth);
+        if let Some(peer) = &mut self.dual {
+            let d = if peer.dflash.slots() > 1 { slot } else { 0 };
+            peer.dflash.ttt.reset_slot(d);
+        }
         if let Some(peer) = &self.dual {
             push_tail(&mut self.active[0].d_tail, &solo.d_pending, peer.d_width);
         }
@@ -273,6 +278,7 @@ impl<'a> BatchMtp<'a> {
         let (mut out, taps) = self.core.target.step_verify_local(&rows, sampling)?;
         let ranked = self.core.target.rank().is_some();
         let prev_emitted = self.active[0].emitted;
+        let old_anchor = self.active[0].anchor;
         let (accepted, committed, done, _) =
             self.active[0].apply_verify(k, 0, &mut out, self.core.max_ctx, &mut self.core.hash);
         let fin = done.is_some() || (!ranked && self.active[0].cancelled);
@@ -308,7 +314,23 @@ impl<'a> BatchMtp<'a> {
             return Ok(());
         }
         let solo = seq.solo.as_mut().expect("solo state");
+        let used_mtp = solo.selector.use_mtp();
         solo.observe_tokens(k, accepted, &committed, None);
+        if let Some(peer) = &mut self.dual {
+            let d = if peer.dflash.slots() > 1 { seq.slot } else { 0 };
+            if used_mtp {
+                peer.dflash.ttt.clear_cached([d]);
+            } else {
+                peer.dflash.ttt.observe_batch(
+                    d,
+                    old_anchor,
+                    &committed,
+                    k,
+                    None,
+                    self.core.target.rank(),
+                );
+            }
+        }
         self.solo_draft_live(0, Some((taps, commit)))
     }
 

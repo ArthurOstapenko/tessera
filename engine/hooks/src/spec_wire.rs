@@ -246,7 +246,10 @@ pub fn run_speculate<D, S>(
              post: &[u32],
              taps: TapsBuf,
              stats: &mut SpecStats,
-             _: f64| advance(t, d, s, st, acc, c, post, taps, stats),
+             _: f64,
+             _: Option<(&[f32], usize)>| {
+                advance(t, d, s, st, acc, c, post, taps, stats)
+            },
         ),
     )
 }
@@ -282,6 +285,7 @@ where
         TapsBuf,
         &mut SpecStats,
         f64,
+        Option<(&[f32], usize)>,
     ) -> Result<(), Error>,
 {
     let ranked = target.rank().is_some();
@@ -437,6 +441,7 @@ where
                         taps,
                         &mut discard,
                         0.0,
+                        None,
                     )?;
                 } else {
                     target.fill_local(&rows)?;
@@ -484,7 +489,7 @@ where
             );
             let (pick_rows, pick_rules) = plan.pick_rows(0);
             let verify_t0 = Instant::now();
-            let (accepted, bonus, posterior, block_taps, mut step_lps) = if sampling {
+            let (accepted, bonus, posterior, block_taps, mut step_lps, v_logits) = if sampling {
                 let (mut logits, vocab, taps) =
                     target.logits_local(&verify, &pick_rows, need_taps, has_spec)?;
                 let (acc, bonus, lps) = if guided.is_some() {
@@ -501,7 +506,7 @@ where
                         .verify_lps(block, &mut logits, vocab, &[], 0, request.logprobs)
                 };
                 let post = block[..acc].iter().copied().chain([bonus]).collect();
-                (acc, bonus, post, taps, lps)
+                (acc, bonus, post, taps, lps, Some((logits, vocab)))
             } else if !has_spec {
                 let (id, taps) = match &guided {
                     Some(_) => target.pick_last(&verify, &pick_rules[0], need_taps)?,
@@ -517,14 +522,14 @@ where
                     }
                 };
                 let post = block.iter().copied().chain([id]).collect();
-                (block.len(), id, post, taps, Vec::new())
+                (block.len(), id, post, taps, Vec::new(), None)
             } else {
                 let all: Vec<u32> = (0..verify.len() as u32).collect();
                 let head = target.head_of(&plan.rules)?;
                 let (mut post, taps) = target.launch_local(&verify, &all, head, need_taps, true)?;
                 plan.apply_forced(&mut post);
                 let (acc, bonus) = accept(block, Target::Ids(&post));
-                (acc, bonus, post, taps, Vec::new())
+                (acc, bonus, post, taps, Vec::new(), None)
             };
             if has_spec {
                 target.commit(accepted + 1)?;
@@ -582,6 +587,7 @@ where
                 } else {
                     &mut discard
                 };
+                let vl = v_logits.as_ref().map(|(l, v)| (l.as_slice(), *v));
                 advance(
                     target,
                     drafter,
@@ -593,6 +599,7 @@ where
                     block_taps,
                     stat_ref,
                     verify_ms,
+                    vl,
                 )?;
             }
             start += 1 + accepted;
