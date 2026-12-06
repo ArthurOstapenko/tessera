@@ -13,7 +13,7 @@ use tessera_interp::Tensor;
 mod pool;
 #[cfg(test)]
 mod pool_test;
-use pool::{MultiSpan, ReadPool, Span, StoreState, advise_random, read_multi};
+use pool::{MultiSpan, ReadPool, Span, StoreState, check_extent, open_shard_files, read_multi};
 pub use pool::{engram_tables, ple_table_in};
 
 /// On-disk row encoding for a PLE table.
@@ -50,9 +50,11 @@ impl PleRowFormat {
 }
 
 /// One contiguous row shard of an on-disk PLE table.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct PleShard {
     pub path: PathBuf,
+    /// Optional already-open file handle pinned to the resolved inode.
+    pub file: Option<Arc<File>>,
     /// Byte offset where shard rows begin in `path`.
     pub data_offset: u64,
     /// Row count in this shard.
@@ -66,6 +68,7 @@ impl PleShard {
     pub fn new(path: PathBuf, data_offset: u64, rows: u64) -> Self {
         Self {
             path,
+            file: None,
             data_offset,
             rows,
             fp8_scale: None,
@@ -340,16 +343,17 @@ fn hash_table_token(
     let m = &cfg.multipliers;
     if m.is_empty() {
         let raw = history.last().copied().unwrap_or(pad_token);
-        let tok = match &cfg.token_map {
-            Some(_) => compress(raw),
-            None => i64::from(raw as u32),
-        };
         let size = cfg.vocab_sizes[0];
-        ids[0] = if (0..size).contains(&tok) {
-            (tok + cfg.offsets[0]) as u64
+        if cfg.token_map.is_some() {
+            ids[0] = (compress(raw).rem_euclid(size) + cfg.offsets[0]) as u64;
         } else {
-            u64::MAX
-        };
+            let tok = i64::from(raw as u32);
+            ids[0] = if (0..size).contains(&tok) {
+                (tok + cfg.offsets[0]) as u64
+            } else {
+                u64::MAX
+            };
+        }
         return;
     }
     let per = cfg.heads() / (m.len() - 1);
@@ -400,32 +404,14 @@ impl TableReader {
         cache_rows: usize,
         open_files: &mut HashMap<PathBuf, Arc<File>>,
     ) -> io::Result<Self> {
-        let mut files = Vec::new();
-        let mut local_idx: HashMap<PathBuf, usize> = HashMap::new();
+        let (files, file_indices) = open_shard_files(&cfg.shards, open_files)?;
         let mut shards = Vec::with_capacity(cfg.shards.len());
         let base_scale = match cfg.format {
             PleRowFormat::Fp8(s) => s,
             _ => 1.0,
         };
         let mut row_start = 0u64;
-        for s in &cfg.shards {
-            let file_idx = if let Some(&idx) = local_idx.get(&s.path) {
-                idx
-            } else {
-                let file = match open_files.get(&s.path) {
-                    Some(f) => Arc::clone(f),
-                    None => {
-                        let f = Arc::new(File::open(&s.path)?);
-                        advise_random(&f);
-                        open_files.insert(s.path.clone(), Arc::clone(&f));
-                        f
-                    }
-                };
-                files.push(file);
-                let idx = files.len() - 1;
-                local_idx.insert(s.path.clone(), idx);
-                idx
-            };
+        for (s, file_idx) in cfg.shards.iter().zip(file_indices) {
             let row_end = row_start + s.rows;
             shards.push(ShardEntry {
                 file_idx,
@@ -717,6 +703,8 @@ impl PrefetchDone {
 /// Direct-mapped host cache and reader for PLE tables.
 pub struct PleStore {
     stateful: bool,
+    direct: Option<(usize, usize, PleRowFormat)>,
+    cache_len: usize,
     state: StoreState,
     hint: Option<Vec<Row>>,
 }
@@ -878,6 +866,12 @@ impl PleStore {
         }
         let embed_dim = cfg.embed_dim();
         let stateful = cfg.tables.iter().any(|t| !t.multipliers.is_empty());
+        let direct = match cfg.tables.as_slice() {
+            [t] if t.multipliers.is_empty() && t.token_map.is_none() && t.offsets == [0] => {
+                Some((t.vocab_sizes[0] as usize, embed_dim, t.format))
+            }
+            _ => None,
+        };
         let n_tables = cfg.tables.len();
         let mut tables = Vec::with_capacity(n_tables);
         let mut open_files = HashMap::new();
@@ -885,8 +879,11 @@ impl PleStore {
             let reader = TableReader::open(table, cfg.row_dim, cfg.cache_rows, &mut open_files)?;
             tables.push(reader);
         }
+        let cache_len = cfg.cache_rows.max(1).next_power_of_two();
         Ok(Self {
             stateful,
+            direct,
+            cache_len,
             state: StoreState::Idle(PleInner {
                 tables,
                 pool: None,
@@ -946,6 +943,27 @@ impl PleStore {
     /// Whether any table depends on prior token history (n-gram multipliers).
     pub fn is_stateful(&self) -> bool {
         self.stateful
+    }
+
+    /// Direct unmapped `(vocab, hidden, format)` for plain token embeddings.
+    pub fn direct_spec(&self) -> Option<(usize, usize, PleRowFormat)> {
+        self.direct
+    }
+
+    /// Direct-mapped cache capacity in rows (power of two).
+    pub fn cache_len(&self) -> usize {
+        self.cache_len
+    }
+
+    /// Verifies every open backing file covers its declared shard rows.
+    pub fn check_extent(&mut self) -> io::Result<()> {
+        for t in &self.state.reclaim().tables {
+            for s in &t.shards {
+                let (f, n) = (&t.files[s.file_idx], s.row_end - s.row_start);
+                check_extent(f, s.data_offset, n, t.disk_bytes)?;
+            }
+        }
+        Ok(())
     }
 
     /// Sequentially fills the direct cache prefix from disk.

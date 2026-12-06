@@ -1,5 +1,6 @@
 //! DFlash speculative bundle: tapped target plus cached drafter.
 
+use crate::dflash_ple::DraftWeights;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
@@ -8,48 +9,24 @@ use tessera_bundle_core::arch::spot;
 use tessera_bundle_core::family::read_kfly_sidecar;
 use tessera_bundle_core::names::Rule;
 use tessera_bundle_core::repack::{self, Repack};
-use tessera_bundle_core::{Bundle, Overrides, Stream, Weights, load_tapped, offer};
+use tessera_bundle_core::{Bundle, Overrides, Weights, load_tapped, offer};
 use tessera_bundle_dense::family::qwen4_exp;
-use tessera_checkpoint::{File, Offer, Slice, Stored, exlr8};
+use tessera_checkpoint::{File, Offer, RawSpan, Slice, Stored, exlr8};
 use tessera_engine::Bf16;
 use tessera_engine::block::{INT4_G32, Q8_0};
-use tessera_engine::dflash::{Config, DraftQuant, MixAsk, TargetSpec, stepper, stepper_rotated};
+use tessera_engine::dflash::{
+    Config, DraftQuant, MixAsk, TargetSpec, stepper, stepper_host_embed, stepper_rotated,
+    stepper_rotated_host_embed,
+};
 use tessera_engine::hf::{HIDDEN, LAYERS, TIED, VOCAB};
 use tessera_engine::keys::At;
 use tessera_engine::mxfp8::widen_f16;
-use tessera_engine::{Graph, Norm, PathSeg, Pins, Steps, Weight};
+use tessera_engine::{Graph, Norm, PathSeg, Pins, PleConfig, Steps};
 
 const MELDED_FORMAT: &str = "gr8-ink2-dflash2-melded-v1";
 const MELDED_FILE: &str = "dflash2-melded.safetensors";
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
-
-/// Streamed drafter weights, cut per rank on load.
-pub(crate) struct DraftWeights {
-    graph: Graph,
-    draft: Box<dyn Offer>,
-    target: Box<dyn Offer>,
-    rules: Vec<Rule>,
-    pins: Pins,
-}
-
-impl Stream for DraftWeights {
-    fn stream(
-        &self,
-        shares: &dyn Fn(u32) -> Option<tessera_engine::WeightShare>,
-        take: &mut dyn FnMut(u32, Weight) -> Result<()>,
-    ) -> Result<()> {
-        let combined = Overlay::new(self.draft.as_ref(), self.target.as_ref());
-        repack::stream(
-            &self.graph,
-            &combined,
-            &self.rules,
-            &self.pins,
-            shares,
-            take,
-        )
-    }
-}
 
 fn keep_bf16(path: &[PathSeg], quant: DraftQuant) -> bool {
     let tail = matches!(path.last(), Some(PathSeg::Field(f)) if f == "embed" || f == "markov_w1" || f.ends_with("codebook"));
@@ -85,6 +62,7 @@ pub struct DFlash {
     pub graph: Graph,
     pub weights: Weights,
     pub pins: Pins,
+    pub ple: Option<PleConfig>,
     pub block: usize,
     /// Draft tokens predicted per block (`block` or `block - 1`).
     pub draft_k: usize,
@@ -221,6 +199,16 @@ impl Offer for Overlay<'_> {
             return self.packed(name);
         }
         self.source(name).packed_axes(name, axis0, inner)
+    }
+
+    fn raw_span(
+        &self,
+        name: &str,
+    ) -> std::result::Result<Option<RawSpan>, tessera_checkpoint::Error> {
+        match self.stacked.contains_key(name) {
+            true => Ok(None),
+            false => self.source(name).raw_span(name),
+        }
     }
 
     fn origin(&self) -> Option<String> {
@@ -748,6 +736,17 @@ impl Offer for MeldedOffer {
         }
     }
 
+    fn raw_span(
+        &self,
+        name: &str,
+    ) -> std::result::Result<Option<RawSpan>, tessera_checkpoint::Error> {
+        if self.quant.contains_key(name) {
+            Ok(None)
+        } else {
+            self.file.raw_span(name)
+        }
+    }
+
     fn origin(&self) -> Option<String> {
         self.file.origin()
     }
@@ -929,16 +928,21 @@ pub fn load(
         &tap_layers,
     )
     .map_err(|e| tessera_bundle_core::names::context(e, "target", None))?;
-    let graph = match (draft_exlr8, has_norms(&draft_slices)) {
-        (true, true) => stepper_rotated::<Norm>(&config),
-        (true, false) => stepper_rotated::<()>(&config),
-        (false, true) => stepper::<Norm>(&config),
-        (false, false) => stepper::<()>(&config),
-    };
     let combined = Overlay::new(draft_offer.as_ref(), target_offer.as_ref());
     let mut rules = extra_rules(&config, &draft_slices);
     rules.extend(shared_rules(&combined.slices()));
+    let ple = crate::dflash_ple::host_embed(&config, overrides, user, &combined, &rules)?;
     rules.extend_from_slice(user);
+    let graph = match (draft_exlr8, has_norms(&draft_slices), ple.is_some()) {
+        (true, true, true) => stepper_rotated_host_embed::<Norm>(&config),
+        (true, false, true) => stepper_rotated_host_embed::<()>(&config),
+        (false, true, true) => stepper_host_embed::<Norm>(&config),
+        (false, false, true) => stepper_host_embed::<()>(&config),
+        (true, true, false) => stepper_rotated::<Norm>(&config),
+        (true, false, false) => stepper_rotated::<()>(&config),
+        (false, true, false) => stepper::<Norm>(&config),
+        (false, false, false) => stepper::<()>(&config),
+    };
     let draft_pins = draft_pins(
         &graph,
         &combined,
@@ -961,12 +965,14 @@ pub fn load(
         target: target_offer,
         rules,
         pins: draft_pins.clone(),
+        map: None,
     }));
     Ok(DFlash {
         target,
         graph,
         weights,
         pins: draft_pins,
+        ple,
         block: config.block_size as usize,
         draft_k: config.draft_len() as usize,
         context: draft_ctx as usize,

@@ -549,39 +549,28 @@ impl Release {
             Err(e) => return Err(e),
         }
         self.view(&file, |f| {
-            let find = |tensor: &str| -> Result<Option<RawSpan>, Error> {
-                let (Some((p, offset, bytes)), Some(dt), Some(sh)) =
-                    (f.location(tensor)?, f.dtype(tensor), f.shape(tensor))
-                else {
-                    return Ok(None);
-                };
-                Ok(Some(RawSpan {
-                    path: p.to_path_buf(),
-                    offset,
-                    bytes,
-                    dtype: dt.to_string(),
-                    shape: sh.to_vec(),
-                }))
-            };
             let (matrix, part) = match local.rsplit_once('.') {
                 Some((m, p)) if ["weight", "codes", "suh", "svh"].contains(&p) => (m, p),
                 _ => (local.as_str(), "weight"),
             };
-            if f.shape(&format!("{matrix}.record")).is_some() {
-                f.verify_matrix(matrix)?;
-                let r = record(f, matrix)?;
-                if part != "weight" {
-                    return Ok(None);
+            if part == "weight" && f.shape(&format!("{matrix}.record")).is_some() {
+                match record(f, matrix) {
+                    Ok(r) => {
+                        f.verify_matrix(matrix)?;
+                        let (ext, dt) = match r.format {
+                            BF16 => ("bf16", "BF16"),
+                            FP32 => ("fp32", "F32"),
+                            _ => return Ok(None),
+                        };
+                        return Ok(f
+                            .raw_span(&format!("{matrix}.{ext}"))?
+                            .filter(|s| s.dtype == dt && s.shape == [r.out, r.inp]));
+                    }
+                    Err(Error::Format(_)) if f.is_half(&local) => {}
+                    Err(e) => return Err(e),
                 }
-                let (ext, dt) = match r.format {
-                    BF16 => ("bf16", "BF16"),
-                    FP32 => ("fp32", "F32"),
-                    _ => return Ok(None),
-                };
-                return Ok(find(&format!("{matrix}.{ext}"))?
-                    .filter(|s| s.dtype == dt && s.shape == [r.out, r.inp]));
             }
-            find(&local)
+            f.raw_span(&local)
         })
     }
 

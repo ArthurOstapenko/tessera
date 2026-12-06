@@ -43,6 +43,7 @@ impl Stored {
 #[derive(Clone, Debug)]
 pub struct RawSpan {
     pub path: std::path::PathBuf,
+    pub file: Option<Arc<std::fs::File>>,
     pub offset: u64,
     pub bytes: u64,
     pub dtype: String,

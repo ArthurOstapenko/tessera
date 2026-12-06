@@ -193,7 +193,18 @@ pub fn host_embed_named(
                 .and_then(|n| n.checked_mul(elem))
                 == Some(bytes)
     };
-    let direct = |p, o, f, s: &[usize]| PleConfig::direct(p, o, f, s[0], s[1], EMBED_CACHE_ROWS);
+    let direct = |sp: tessera_checkpoint::RawSpan, fmt| {
+        let mut cfg = PleConfig::direct(
+            sp.path,
+            sp.offset,
+            fmt,
+            sp.shape[0],
+            sp.shape[1],
+            EMBED_CACHE_ROWS,
+        );
+        cfg.tables[0].shards[0].file = sp.file;
+        cfg
+    };
     if exlr8::is_release(dir) {
         let release = exlr8::open_manifest(dir, manifest)?;
         for stem in stems {
@@ -201,7 +212,7 @@ pub fn host_embed_named(
                 && let Some((fmt, elem)) = direct_format(&sp.dtype)
                 && span_ok(&sp.shape, sp.bytes, elem)
             {
-                return Ok(Some(direct(sp.path, sp.offset, fmt, &sp.shape)));
+                return Ok(Some(direct(sp, fmt)));
             }
         }
         return Ok(None);
@@ -209,12 +220,11 @@ pub fn host_embed_named(
     let shards = Shards::open(dir)?;
     for stem in stems {
         let name = format!("{stem}.weight");
-        if let Some((path, offset, bytes)) = shards.location(&name)
-            && let Some((fmt, elem)) = shards.dtype(&name).and_then(direct_format)
-            && let Some(shape) = shards.shape(&name)
-            && span_ok(shape, bytes, elem)
+        if let Some(sp) = Offer::raw_span(&shards, &name)?
+            && let Some((fmt, elem)) = direct_format(&sp.dtype)
+            && span_ok(&sp.shape, sp.bytes, elem)
         {
-            return Ok(Some(direct(path.to_path_buf(), offset, fmt, shape)));
+            return Ok(Some(direct(sp, fmt)));
         }
     }
     Ok(None)

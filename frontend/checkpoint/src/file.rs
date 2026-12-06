@@ -573,8 +573,13 @@ impl Offer for File {
         else {
             return Ok(None);
         };
+        let file = match &self.backing {
+            Backing::Disk(disk) => Some(Arc::new(disk.open_pinned()?)),
+            Backing::Web(_) => None,
+        };
         Ok(Some(crate::RawSpan {
             path: p.to_path_buf(),
+            file,
             offset,
             bytes,
             dtype: dt.to_string(),

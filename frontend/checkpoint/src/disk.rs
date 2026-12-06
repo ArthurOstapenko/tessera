@@ -393,6 +393,19 @@ impl Disk {
         &self.path
     }
 
+    /// Opens an independent descriptor pinned to `self.cached`'s inode.
+    pub(crate) fn open_pinned(&self) -> io::Result<fs::File> {
+        use std::os::unix::fs::MetadataExt;
+        let want = self.cached.metadata()?;
+        if let Ok(fresh) = fs::File::open(&self.path)
+            && let Ok(got) = fresh.metadata()
+            && (want.dev(), want.ino()) == (got.dev(), got.ino())
+        {
+            return Ok(fresh);
+        }
+        self.cached.try_clone()
+    }
+
     /// Maximum reader threads for this file.
     pub(crate) fn max_readers(&self) -> usize {
         reader_cap(self.local, tessera_frontend_settings::read_threads())

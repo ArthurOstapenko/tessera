@@ -63,6 +63,16 @@ fn refuses_doubt() {
     assert_eq!(missing, ["layers.0.mlp.down", "norm"]);
     assert_eq!(ambiguous.len(), 1);
     assert!(ambiguous[0].0.ends_with(".q") && ambiguous[0].1.len() == 2);
+    // Singleton-axis alias makes embed ambiguous like device resolve.
+    let mut emb = offered(&g, false);
+    let mut dup = emb[0].clone();
+    let want = [dup.shape[0], dup.shape[1]];
+    assert!(crate::names::embed_slice(&emb, &[], want).is_some());
+    (dup.name, dup.shape) = ("wte.weight".into(), vec![want[0], 1, want[1]]);
+    emb.push(dup);
+    assert!(
+        crate::names::embed_slice(&emb, &[], want).is_none() && resolve(&g, &emb, &[]).is_err()
+    );
 }
 
 #[test]

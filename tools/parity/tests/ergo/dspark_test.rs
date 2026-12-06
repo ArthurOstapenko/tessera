@@ -29,11 +29,11 @@ fn dspark_cfg(
     cfg
 }
 
-/// Feeds for one slot: context rows plus causal 8-token block.
-fn dspark_feeds(tap_w: usize, ctx: usize, noise: &mut Noise) -> Vec<Tensor> {
-    let block = 8usize;
+/// Feeds for one slot: context rows plus causal block.
+fn dspark_feeds(cfg: &dflash::Config, tap_w: usize, ctx: usize, noise: &mut Noise) -> Vec<Tensor> {
+    let block = cfg.block_size as usize;
     let mut tokens = vec![17u32];
-    tokens.extend(std::iter::repeat_n(4u32, block - 1));
+    tokens.extend(std::iter::repeat_n(cfg.mask_token, block - 1));
     let block_pos: Vec<u32> = (ctx..ctx + block).map(|p| p as u32).collect();
     let taps: Vec<f32> = (0..ctx * tap_w).map(|_| noise.draw()).collect();
     let kv_pos: Vec<u32> = (0..ctx + block).map(|p| p as u32).collect();
@@ -48,12 +48,17 @@ fn dspark_feeds(tap_w: usize, ctx: usize, noise: &mut Noise) -> Vec<Tensor> {
     ]
 }
 
-/// TP=`ranks` sharded DSpark drafter matches the unsharded graph.
+/// TP=`ranks` sharded DSpark drafter matches unsharded and host-embed graphs.
 fn dspark_tp_parity(label: &str, cfg: &dflash::Config, ranks: usize, seed: u64) {
     let g = dflash::stepper::<Norm>(cfg);
-    let sh =
-        tessera_models::dflash_shard::shard(&g, &Parts::even(ranks), &|_, _, _, _| true).unwrap();
-    let sharded = sh.graph.wired(DType::F32);
+    let gh = dflash::stepper_host_embed::<Norm>(cfg);
+    let shard = |gr: &tessera_graph::Graph| {
+        tessera_models::dflash_shard::shard(gr, &Parts::even(ranks), &|_, _, _, _| true)
+            .unwrap()
+            .graph
+            .wired(DType::F32)
+    };
+    let (sharded, sharded_h) = (shard(&g), shard(&gh));
     let tap_w = g
         .dims
         .iter()
@@ -63,7 +68,7 @@ fn dspark_tp_parity(label: &str, cfg: &dflash::Config, ranks: usize, seed: u64) 
         .max() as usize;
     let mut noise = Noise(seed);
     let w = weights(&g, &mut noise);
-    let feeds = dspark_feeds(tap_w, 8, &mut noise);
+    let mut feeds = dspark_feeds(cfg, tap_w, 8, &mut noise);
     let want = run(&g, &w, 0, &feeds).unwrap();
     let got = run_ranks(&sharded, &w, 0, &feeds, ranks).unwrap();
     let ids = |t: &Tensor| t.indices().unwrap().to_vec();
@@ -83,28 +88,58 @@ fn dspark_tp_parity(label: &str, cfg: &dflash::Config, ranks: usize, seed: u64) 
     close("confidence", &got[1], &want[1]);
     close("corrected logits", &got[2], &want[2]);
     assert_eq!(ids(&got[0]), ids(&want[0]), "{label}: draft ids");
+    // Host Role::Ple matches GPU embed on all ranks.
+    let (h, emb) = (cfg.stack.hidden as usize, w[0].floats().unwrap());
+    let toks = feeds[0].indices().unwrap();
+    let ple: Vec<f32> = toks
+        .iter()
+        .flat_map(|&t| &emb[t * h..(t + 1) * h])
+        .copied()
+        .collect();
+    feeds.push(Tensor::f32(vec![toks.len(), h], ple));
+    let want_h = run(&gh, &w[1..], 0, &feeds).unwrap();
+    let got_h = run_ranks(&sharded_h, &w[1..], 0, &feeds, ranks).unwrap();
+    assert!(
+        want_h
+            .iter()
+            .zip(&want)
+            .all(|(a, b)| a.bytes() == b.bytes())
+    );
+    assert!(got_h.iter().zip(&got).all(|(a, b)| a.bytes() == b.bytes()));
+}
+
+fn spec(vocab: u64, hidden: u64) -> dflash::TargetSpec {
+    dflash::TargetSpec {
+        vocab,
+        hidden,
+        layers: 2,
+        tied: false,
+    }
 }
 
 #[test]
 fn dspark_tp4_parity_toy() {
-    let target = dflash::TargetSpec {
-        vocab: 4096,
-        hidden: 64,
-        layers: 2,
-        tied: false,
-    };
-    let cfg = dspark_cfg(&target, (8, 4, 8, 128), 16);
-    dspark_tp_parity("toy", &cfg, 4, 101);
+    dspark_tp_parity(
+        "toy",
+        &dspark_cfg(&spec(4096, 64), (8, 4, 8, 128), 16),
+        4,
+        101,
+    );
 }
 
 #[test]
 fn dspark_tp4_ergo_heads() {
-    let target = dflash::TargetSpec {
-        vocab: 262_144,
-        hidden: 128,
-        layers: 2,
-        tied: false,
-    };
-    let cfg = dspark_cfg(&target, (64, 8, 16, 256), 256);
-    dspark_tp_parity("ergo", &cfg, 4, 103);
+    dspark_tp_parity(
+        "ergo",
+        &dspark_cfg(&spec(262_144, 128), (64, 8, 16, 256), 256),
+        4,
+        103,
+    );
+}
+
+#[test]
+fn dspark_tp6_kimi() {
+    let mut c = dspark_cfg(&spec(192, 96), (12, 6, 8, 192), 24);
+    (c.block_size, c.mask_token, c.sliding_window) = (7, 191, Some(4));
+    dspark_tp_parity("kimi", &c, 6, 109);
 }

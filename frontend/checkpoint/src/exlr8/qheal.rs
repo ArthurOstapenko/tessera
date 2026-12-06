@@ -101,9 +101,9 @@ impl<'a> View<'a> {
         self.base.is_half(name)
     }
 
-    pub(crate) fn location(&self, name: &str) -> Result<Option<(&'a Path, u64, u64)>, Error> {
+    pub(crate) fn raw_span(&self, name: &str) -> Result<Option<crate::RawSpan>, Error> {
         let (f, key) = self.target(name)?;
-        Ok(f.location(key))
+        crate::Offer::raw_span(f, key)
     }
 
     pub(crate) fn byte_len(&self, name: &str) -> Result<u64, Error> {

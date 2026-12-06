@@ -3,12 +3,15 @@
 pub use crate::spec_len::SpecStats;
 use crate::spec_len::{CostModel, SpecLen};
 pub(crate) use crate::spec_loop::SharedSum;
-use crate::spec_loop::{D2dCopy, SharedTransport, SpecReq, fill_d2d, run_speculate, spec_entry};
+use crate::spec_loop::{
+    D2dCopy, PleState, SharedTransport, SpecReq, agree_ple_mode, fill_d2d, run_speculate,
+    spec_entry,
+};
 use std::cell::RefCell;
 use std::rc::Rc;
 use tessera_engine_comm::Transport;
 use tessera_engine_hooks::{
-    Error, Event, Hooks, Lanes, Place, TapsIn, context_bucket, open_rank, resolve_engine,
+    Error, Event, Hooks, Lanes, Place, PleStore, TapsIn, context_bucket, open_rank, resolve_engine,
     stored_device,
 };
 use tessera_graph::DimName::{Context, Embedding, Picks, Rows, Segments, Seqs};
@@ -324,6 +327,10 @@ macro_rules! draft_methods {
             pub fn slots(&self) -> usize {
                 self.core.slots
             }
+
+            pub fn device(&self) -> String {
+                self.core.runner.device()
+            }
         }
     };
 }
@@ -339,6 +346,8 @@ pub struct Drafter {
     causal: bool,
     selector_k: Option<usize>,
     has_conf: bool,
+    ple: PleState,
+    comm: Option<Box<dyn Transport>>,
     sliding_window: Option<usize>,
     tap_rows: u64,
     max_tap_end: usize,
@@ -440,17 +449,14 @@ impl Drafter {
     ) -> Result<Self, Error> {
         place.rank = sums.rank();
         place.settle(grid.as_deref(), &recipe.pins);
-        let run = |plan| open_rank(plan, settings, sums, grid);
-        Self::placed(
-            graph,
-            context,
-            block,
-            mask_token,
-            recipe,
-            settings,
-            Some(&place),
-            run,
-        )
+        let [run_sums, ple_sums] = Self::share_transport(Box::new(sums));
+        let mut comm = (ple_sums.ranks() > 1).then_some(ple_sums);
+        let run = |plan| open_rank(plan, settings, run_sums, grid);
+        let cfg = (graph, context, block, mask_token, recipe, settings);
+        let mut out = Self::placed(cfg.0, cfg.1, cfg.2, cfg.3, cfg.4, cfg.5, Some(&place), run)?;
+        agree_ple_mode(comm.as_mut(), out.ple.active())?;
+        out.comm = comm;
+        Ok(out)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -517,6 +523,7 @@ impl Drafter {
             "drafter",
             run,
         )?;
+        let ple = PleState::new(&core.graph, &core.device)?;
         Ok(Self {
             core,
             block,
@@ -526,6 +533,8 @@ impl Drafter {
             causal: false,
             selector_k,
             has_conf,
+            ple,
+            comm: None,
             sliding_window,
             tap_rows: 0,
             max_tap_end: 0,
@@ -535,6 +544,16 @@ impl Drafter {
     /// Sets whether draft block queries attend causally within the block.
     pub fn set_causal(&mut self, causal: bool) {
         self.causal = causal;
+    }
+
+    /// Validates and attaches a host PLE store for `Role::Ple` graphs.
+    pub fn set_ple(&mut self, store: PleStore) -> Result<(), Error> {
+        self.ple.attach(store, self.comm.is_some())
+    }
+
+    /// Whether this drafter's graph takes a `Role::Ple` input.
+    pub fn has_ple(&self) -> bool {
+        self.ple.active()
     }
 
     pub fn block(&self) -> usize {
@@ -768,6 +787,10 @@ impl Drafter {
                 });
             }
         }
+        let ple = self
+            .ple
+            .fill(self.comm.as_mut(), &block_tokens, total_blk)?;
+        let n_feeds = 7 + usize::from(ple.is_some());
         let feeds = [
             Some(Tensor::u32(vec![total_blk], block_tokens)),
             Some(Tensor::u32(vec![total_blk], block_pos)),
@@ -776,6 +799,7 @@ impl Drafter {
             tap_tensor,
             Some(Tensor::u32(vec![kv_len], kv_pos)),
             Some(Tensor::u32(vec![kv_len], kv_slots)),
+            ple,
         ];
         let sizes = [
             (Seqs, self.core.slots as u64),
@@ -784,7 +808,9 @@ impl Drafter {
             (Segments, jobs.len() as u64),
             (Picks, jobs.len() as u64),
         ];
-        let slots = self.core.exec_tap(&feeds, &d2d, &sizes, wants, true)?;
+        let slots = self
+            .core
+            .exec_tap(&feeds[..n_feeds], &d2d, &sizes, wants, true)?;
         self.tap_rows += total_new as u64;
         self.max_tap_end = self.max_tap_end.max(max_start);
         Ok(slots)

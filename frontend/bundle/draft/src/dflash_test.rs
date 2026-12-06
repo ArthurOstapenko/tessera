@@ -50,19 +50,21 @@ fn draft_slices(layers: usize) -> Vec<Slice> {
         sl("hidden_norm.weight", &[64]),
         sl("norm.weight", &[64]),
     ];
-    let groups: &[(&[usize], &[&str])] = &[
-        (&[64], &["input_layernorm", "post_attention_layernorm"]),
-        (&[16], &["self_attn.q_norm", "self_attn.k_norm"]),
-        (&[64, 64], &["self_attn.q_proj", "self_attn.o_proj"]),
-        (&[32, 64], &["self_attn.k_proj", "self_attn.v_proj"]),
-        (&[128, 64], &["mlp.gate_proj", "mlp.up_proj"]),
-        (&[64, 128], &["mlp.down_proj"]),
+    let groups: &[(&[usize], &str)] = &[
+        (&[64], "input_layernorm post_attention_layernorm"),
+        (&[16], "self_attn.q_norm self_attn.k_norm"),
+        (&[64, 64], "self_attn.q_proj self_attn.o_proj"),
+        (&[32, 64], "self_attn.k_proj self_attn.v_proj"),
+        (&[128, 64], "mlp.gate_proj mlp.up_proj"),
+        (&[64, 128], "mlp.down_proj"),
     ];
     for i in 0..layers {
         for (shape, stems) in groups {
-            for stem in *stems {
-                out.push(sl(format!("layers.{i}.{stem}.weight"), shape));
-            }
+            out.extend(
+                stems
+                    .split_whitespace()
+                    .map(|s| sl(format!("layers.{i}.{s}.weight"), shape)),
+            );
         }
     }
     out
@@ -145,15 +147,15 @@ fn config_and_names() {
     let g3 = stepper::<Norm>(&cfg3);
     let extra3 = extra_rules(&cfg3, &d3);
     let (a3, b3) = (Mock(d3), Mock(tgt));
-    let overlay3 = Overlay::new(&a3, &b3);
-    let claims3 = names::resolve(&g3, &overlay3.slices(), &[&extra3]).unwrap();
+    let ov3 = Overlay::new(&a3, &b3);
+    let claims3 = names::resolve(&g3, &ov3.slices(), &[&extra3]).unwrap();
     assert_eq!(claims3.len(), g3.weights.len());
     assert_eq!(
-        overlay3.packed_axis("fc.weight", 0, (0, 32)).unwrap(),
+        ov3.packed_axis("fc.weight", 0, (0, 32)).unwrap(),
         b"fc.weight:0:0:32"
     );
     assert_eq!(
-        overlay3.packed_axis("lm_head.weight", 0, (64, 64)).unwrap(),
+        ov3.packed_axis("lm_head.weight", 0, (64, 64)).unwrap(),
         b"lm_head.weight:0:64:64"
     );
 
@@ -281,45 +283,34 @@ fn rotated_slices() -> Vec<Slice> {
     let k2 = Stored::Form(form_for(2, Codebook::Pmcgx).unwrap());
     let i4 = Stored::Form(&INT4_G32);
     let i2 = Stored::Form(&INT2_G32);
+    let bf = Stored::BF16;
     let mut out: Vec<Slice> = [
-        ("hidden_norm.weight", &[512usize][..], Stored::BF16),
-        ("norm.weight", &[512], Stored::BF16),
-        ("layers.0.input_layernorm.weight", &[512], Stored::BF16),
-        (
-            "layers.0.post_attention_layernorm.weight",
-            &[512],
-            Stored::BF16,
-        ),
-        ("layers.0.self_attn.q_norm.weight", &[128], Stored::BF16),
-        ("layers.0.self_attn.k_norm.weight", &[128], Stored::BF16),
-        (
-            "layers.0.attention_conv.base_kernel",
-            &[2, 2, 512],
-            Stored::BF16,
-        ),
+        ("hidden_norm.weight", &[512usize][..], bf),
+        ("norm.weight", &[512], bf),
+        ("layers.0.input_layernorm.weight", &[512], bf),
+        ("layers.0.post_attention_layernorm.weight", &[512], bf),
+        ("layers.0.self_attn.q_norm.weight", &[128], bf),
+        ("layers.0.self_attn.k_norm.weight", &[128], bf),
+        ("layers.0.attention_conv.base_kernel", &[2, 2, 512], bf),
         (
             "layers.0.attention_conv.kernel_projection.weight",
             &[32, 512],
-            Stored::BF16,
+            bf,
         ),
-        ("layers.0.mlp_conv.base_kernel", &[2, 2, 512], Stored::BF16),
-        (
-            "layers.0.mlp_conv.kernel_projection.weight",
-            &[32, 512],
-            Stored::BF16,
-        ),
-        ("tiered_head.proj.weight", &[256, 512], Stored::BF16),
+        ("layers.0.mlp_conv.base_kernel", &[2, 2, 512], bf),
+        ("layers.0.mlp_conv.kernel_projection.weight", &[32, 512], bf),
+        ("tiered_head.proj.weight", &[256, 512], bf),
         ("tiered_head.hi.weight", &[256, 128], i4),
         ("tiered_head.lo.weight", &[256, 128], i2),
         (
             "candidate_selector.hidden_projection.weight",
             &[64, 512],
-            Stored::BF16,
+            bf,
         ),
         ("candidate_selector.pred_u.weight", &[256, 32], i4),
-        ("candidate_selector.pred_v.weight", &[64, 32], Stored::BF16),
+        ("candidate_selector.pred_v.weight", &[64, 32], bf),
         ("candidate_selector.succ_u.weight", &[256, 32], i4),
-        ("candidate_selector.succ_v.weight", &[64, 32], Stored::BF16),
+        ("candidate_selector.succ_v.weight", &[64, 32], bf),
     ]
     .into_iter()
     .map(|(n, s, st)| slf(n, s, st))
@@ -350,16 +341,10 @@ fn check_rotated_pins(cfg: &Config) {
     let g = stepper_rotated::<Norm>(cfg);
     let extra = extra_rules(cfg, &draft);
     let (a, b) = (Mock(draft), Mock(tgt));
-    let pins = draft_pins(
-        &g,
-        &Overlay::new(&a, &b),
-        cfg.stack.layers,
-        &[&extra],
-        DraftQuant::MxFp8,
-    )
-    .unwrap();
-    let form_of = |dot: &str| pin_form(&g, &pins, dot);
-    assert_eq!(form_of("head"), None);
+    let ov = Overlay::new(&a, &b);
+    let pins = draft_pins(&g, &ov, cfg.stack.layers, &[&extra], DraftQuant::MxFp8).unwrap();
+    let f = |dot: &str| pin_form(&g, &pins, dot);
+    assert_eq!(f("head"), None);
     for (dot, want) in [
         ("tiered_head.hi", "int4_g32"),
         ("tiered_head.lo", "int2_g32"),
@@ -369,7 +354,7 @@ fn check_rotated_pins(cfg: &Config) {
         ("layers.0.mlp.gate.w", "trellis_k2_pmcgx"),
         ("layers.0.mlp.down.w", "trellis_k3_pmcgx"),
     ] {
-        assert_eq!(form_of(dot), Some(want), "weight {dot}");
+        assert_eq!(f(dot), Some(want), "weight {dot}");
     }
 }
 
@@ -446,14 +431,12 @@ fn melded_offer_and_rules() {
     let melded = MeldedOffer::new(f_dir).unwrap();
     let ms = melded.slices();
     let fc_full = melded.packed("fc.weight").unwrap();
-    assert_eq!(
-        melded.packed_axis("fc.weight", 0, (4, 8)).unwrap(),
-        fc_full[4 * 108..12 * 108]
-    );
-    assert_eq!(
-        &melded.packed_axis("fc.weight", 1, (32, 64)).unwrap()[0..36],
-        &fc_full[18..54]
-    );
+    let f1 = melded.packed_axis("fc.weight", 0, (4, 8)).unwrap();
+    let f2 = melded.packed_axis("fc.weight", 1, (32, 64)).unwrap();
+    assert_eq!(f1, fc_full[4 * 108..12 * 108]);
+    assert_eq!(&f2[0..36], &fc_full[18..54]);
+    assert!(melded.raw_span("fc.weight").unwrap().is_none());
+    assert_eq!(melded.raw_span("norm.weight").unwrap().unwrap().shape, [64]);
 
     let tgt = Mock(vec![
         sl("model.llm.embed.weight", &[256, 64]),
@@ -492,8 +475,9 @@ fn melded_offer_and_rules() {
     }
 }
 
-/// Writes a melded header whose conv rows give zero groups.
-fn write_bad_melded(dir: &std::path::Path) -> std::path::PathBuf {
+#[test]
+fn melded_bad_conv() {
+    let dir = tessera_testkit::Scratch::new("melded-zero");
     let path = dir.join("drafter/dflash2-melded.safetensors");
     let mut st = St::default();
     st.meta(serde_json::json!({ "format": "gr8-ink2-dflash2-melded-v1" }));
@@ -510,27 +494,9 @@ fn write_bad_melded(dir: &std::path::Path) -> std::path::PathBuf {
         st.zeros(n, "F32", sh);
     }
     st.write(&path);
-    path
-}
-
-#[test]
-fn melded_in_drafter() {
-    let dir = tessera_testkit::Scratch::new("melded-drafter");
-    write_bad_melded(&dir);
     assert!(open_melded(&dir).unwrap().is_some());
-}
-
-#[test]
-fn melded_bad_conv() {
-    let dir = tessera_testkit::Scratch::new("melded-zero");
-    let file = open_melded(&write_bad_melded(&dir)).unwrap().unwrap();
-    let target = TargetSpec {
-        vocab: 8,
-        hidden: 4,
-        layers: 2,
-        tied: false,
-    };
-    let err = melded_config_json(&file, &target, false).unwrap_err();
+    let file = open_melded(&path).unwrap().unwrap();
+    let err = melded_config_json(&file, &target(8, 4), false).unwrap_err();
     assert!(err.to_string().contains("attention_conv"), "got: {err}");
 }
 
@@ -559,4 +525,78 @@ fn qwen4_mixes() {
     let q4 = r#"{"model_type":"qwen4_exp","vocab_size":32,"hidden_size":32,"num_hidden_layers":2,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":16,"moe_intermediate_size":16,"shared_expert_intermediate_size":16,"num_experts":2,"num_experts_per_tok":1,"hc_count":3,"hc_lowrank":8,"linear_num_key_heads":2,"linear_num_value_heads":4,"linear_key_head_dim":8,"linear_value_head_dim":8,"linear_conv_kernel_dim":4,"layer_types":["linear_attention","full_attention"],"partial_rotary_factor":0.5,"rope_theta":10000.0,"rms_norm_eps":1e-6,"eos_token_id":15,"tie_word_embeddings":false}"#;
     assert!(mixes(q4) && mixes(&q4.replace(r#""hc_count":3,"#, r#""hc_count":1,"#)));
     assert!(!mixes(r#"{"hc_count":4}"#));
+}
+
+fn check_host_embed() {
+    use tessera_bundle_core::{Overrides, offer};
+    use tessera_engine::{PleStore, form::BF16_FORM};
+    let vals: Vec<f32> = (0..32).map(|i| i as f32 * 0.25).collect();
+    let (bf, ov) = (BF16_FORM.pack(&vals), Overrides::default());
+    let he = crate::dflash_ple::host_embed;
+    let cfg = Config::toy(&target(4, 8), 7, 3, 1, 32);
+    let mut tied = cfg.clone();
+    tied.tied = true;
+    let dir = tessera_testkit::Scratch::new("dflash-ple-exlr8");
+    let hf = r#"{"embed_tokens":"language_model.model.embed_tokens","lm_head":"lm_head"}"#;
+    let mut v = St::default();
+    v.meta(serde_json::json!({"format": "exlr8-v4", "hf_names": hf}));
+    v.raw("embed_tokens.weight", "BF16", &[4, 8], &bf);
+    v.zeros("lm_head.weight", "F32", &[4, 8]);
+    v.write(&dir.join("dense/exlr8-vocab.safetensors"));
+    let t_off = offer(&dir, None).unwrap();
+    let d_off = Mock(vec![sl("fc.weight", &[8, 16])]);
+    let comb = Overlay::new(&d_off, t_off.as_ref());
+    let rules = shared_rules(&comb.slices());
+    let mut s0 = PleStore::open(he(&cfg, &ov, &[], &comb, &rules).unwrap().unwrap()).unwrap();
+    let got0 = s0.fill_tokens(&[2], 1).unwrap();
+    assert_eq!(got0.floats().unwrap(), &vals[16..24]);
+    let mut no_h = Overrides::default();
+    no_h.device_embed();
+    let u = [("embed".into(), "x".into())];
+    assert!(he(&cfg, &no_h, &[], &comb, &rules).unwrap().is_none());
+    assert!(he(&cfg, &ov, &u, &comb, &rules).unwrap().is_none());
+    assert!(he(&tied, &ov, &[], &comb, &rules).unwrap().is_none());
+    let ew = "model.embed_tokens.weight";
+    let none = |f: &dyn Offer| {
+        let o = Overlay::new(&d_off, f);
+        assert!(he(&cfg, &ov, &[], &o, &[]).unwrap().is_none());
+    };
+    none(&Mock(vec![sl(ew, &[4, 8])]));
+    for (tag, k) in [("df-f16", 0), ("df-fp8", 1), ("df-amb", 2)] {
+        let (d, mut s) = (tessera_testkit::Scratch::new(tag), St::default());
+        if k == 0 {
+            s.zeros(ew, "F16", &[4, 8]);
+        } else if k == 1 {
+            let (pk, sc) = (
+                "model.embed_tokens.weight_packed",
+                "model.embed_tokens.weight_scale",
+            );
+            s.raw(ew, "BF16", &[4, 8], &bf);
+            s.raw(pk, "F8_E4M3", &[4, 8], &[0; 32]);
+            s.f32(sc, &[4, 1], &[1.0; 4]);
+        } else {
+            s.f32("model.embed_tokens", &[4, 8], &vals);
+            s.raw(ew, "BF16", &[4, 8], &bf);
+        }
+        s.write(&d.join("m.safetensors"));
+        none(offer(&d, None).unwrap().as_ref());
+    }
+    let ddir = tessera_testkit::Scratch::new("dflash-ple-own");
+    let own_v: Vec<f32> = (0..32).map(|i| 10.0 + i as f32 * 0.25).collect();
+    let (mp, tmp) = (ddir.join("m.safetensors"), ddir.join("tmp.safetensors"));
+    let mut st = St::default();
+    st.f32("embed_tokens.weight", &[4, 8], &own_v).write(&mp);
+    let own_off = offer(&ddir, None).unwrap();
+    let oc = Overlay::new(own_off.as_ref(), t_off.as_ref());
+    let mut own_s = PleStore::open(he(&cfg, &ov, &[], &oc, &[]).unwrap().unwrap()).unwrap();
+    // Atomic rename keeps pinned inode reading own_v.
+    std::fs::write(&tmp, vec![0xFFu8; 512]).unwrap();
+    std::fs::rename(&tmp, &mp).unwrap();
+    let got1 = own_s.fill_tokens(&[1], 1).unwrap();
+    assert_eq!(got1.floats().unwrap(), &own_v[8..16]);
+}
+
+#[test]
+fn host_embed_resolution() {
+    check_host_embed();
 }

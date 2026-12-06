@@ -1,4 +1,4 @@
-use super::{Config, MarkovConfig, TargetSpec, stepper};
+use super::{Config, MarkovConfig, TargetSpec, stepper, stepper_host_embed};
 use tessera_graph::{Parts, Placement};
 use tessera_models_core::dflash_shard;
 use tessera_models_core::keys::{Keys, Offered};
@@ -130,25 +130,26 @@ fn speculators_dspark() {
         assert!(parse(&bad, &kimi).is_err(), "{bad}");
     }
 
-    let g = stepper::<Norm>(&cfg);
-    let sh = dflash_shard::shard(&g, &Parts::even(6), &|_, _, _, c| c.is_multiple_of(32))
-        .unwrap()
-        .graph;
-    for dot in [
-        "fc",
-        "layers.0.q",
-        "layers.0.k",
-        "layers.0.o",
-        "layers.0.mlp.gate",
-        "layers.0.mlp.down",
-        "head",
-        "markov_head.markov_w2",
-    ] {
-        let w = sh
-            .weights
-            .iter()
-            .find(|w| PathSeg::dotted(&w.path) == dot)
-            .unwrap();
-        assert_ne!(w.ty.placement, Placement::Replicated, "{dot}");
+    for g in [stepper::<Norm>(&cfg), stepper_host_embed::<Norm>(&cfg)] {
+        let sh = dflash_shard::shard(&g, &Parts::even(6), &|_, _, _, c| c.is_multiple_of(32))
+            .unwrap()
+            .graph;
+        for dot in [
+            "fc",
+            "layers.0.q",
+            "layers.0.k",
+            "layers.0.o",
+            "layers.0.mlp.gate",
+            "layers.0.mlp.down",
+            "head",
+            "markov_head.markov_w2",
+        ] {
+            let w = sh
+                .weights
+                .iter()
+                .find(|w| PathSeg::dotted(&w.path) == dot)
+                .unwrap();
+            assert_ne!(w.ty.placement, Placement::Replicated, "{dot}");
+        }
     }
 }

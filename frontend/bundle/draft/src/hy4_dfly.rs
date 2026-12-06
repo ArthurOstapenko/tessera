@@ -1,12 +1,13 @@
 //! Built-in Hy4-flash 0.85B DFly2 speculative bundle loader.
 
 use crate::dflash::Overlay;
+use crate::dflash_ple::DraftWeights;
 use std::error::Error;
 use std::path::Path;
 use tessera_bundle_core::arch::{parse_keys, push_rules};
 use tessera_bundle_core::names::Rule;
 use tessera_bundle_core::repack;
-use tessera_bundle_core::{Bundle, Overrides, Stream, Weights, load_tapped, offer};
+use tessera_bundle_core::{Bundle, Overrides, Weights, load_tapped, offer};
 use tessera_bundle_moe::family::hy4::parse_config;
 use tessera_checkpoint::Offer;
 use tessera_engine::form::F32_FORM;
@@ -121,33 +122,9 @@ fn widen_bf16_sink(w: Weight) -> Weight {
     Weight::Floats(Tensor::f32(vec![f.len()], f))
 }
 
-struct DflyWeights {
-    graph: Graph,
-    draft: Box<dyn Offer>,
-    target: Box<dyn Offer>,
-    rules: Vec<Rule>,
-    pins: Pins,
-}
-
-impl Stream for DflyWeights {
-    fn stream(
-        &self,
-        shares: &dyn Fn(u32) -> Option<tessera_engine::WeightShare>,
-        take: &mut dyn FnMut(u32, Weight) -> Result<()>,
-    ) -> Result<()> {
-        let combined = Overlay::new(self.draft.as_ref(), self.target.as_ref());
-        repack::stream(
-            &self.graph,
-            &combined,
-            &self.rules,
-            &self.pins,
-            shares,
-            &mut |at, w| {
-                let sink = matches!(self.graph.weights[at as usize].path.last(), Some(PathSeg::Field(f)) if f == "sinks");
-                take(at, if sink { widen_bf16_sink(w) } else { w })
-            },
-        )
-    }
+fn map_sink(path: &[PathSeg], w: Weight) -> Weight {
+    let sink = matches!(path.last(), Some(PathSeg::Field(f)) if f == "sinks");
+    if sink { widen_bf16_sink(w) } else { w }
 }
 
 /// Loads a tapped Hy4-flash target and its built-in DFly2 drafter.
@@ -200,12 +177,13 @@ pub fn load(
     })
     .map_err(|e| tessera_bundle_core::names::context(e, "Hy4 DFly2 drafter", None))?
     .pin("layers.*.sinks", F32_FORM);
-    let weights = Weights::Streamed(Box::new(DflyWeights {
+    let weights = Weights::Streamed(Box::new(DraftWeights {
         graph: graph.clone(),
         draft: draft_offer,
         target: target_offer,
         rules: all_rules,
         pins: pins.clone(),
+        map: Some(map_sink),
     }));
     Ok(Hy4Dfly {
         target,

@@ -2,6 +2,7 @@
 
 mod df2p;
 pub mod dflash;
+mod dflash_ple;
 #[cfg(test)]
 mod dflash_test;
 pub mod hy4_dfly;

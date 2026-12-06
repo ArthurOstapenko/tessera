@@ -502,6 +502,50 @@ pub(crate) fn is_embed_stem(stem: &str) -> bool {
             .is_some_and(|(_, s)| s.contains(&parsed.words.as_slice()))
 }
 
+/// Uniquely resolved root `embed` slice matching `want` shape.
+pub fn embed_slice<'a>(
+    slices: &'a [Slice],
+    rules: &[&[Rule]],
+    want: [usize; 2],
+) -> Option<&'a Slice> {
+    let parsed: Vec<Words> = slices.iter().map(|s| words(&s.name)).collect();
+    if let Some((_, stem)) = rules
+        .iter()
+        .flat_map(|r| r.iter())
+        .rev()
+        .find(|(p, _)| p == "embed")
+    {
+        if stem.contains("{}") || stem.ends_with("[*]") || stem.ends_with("[+]") {
+            return None;
+        }
+        let mut found = slices
+            .iter()
+            .zip(&parsed)
+            .filter(|(s, w)| holds(w.ending, None) && stem_of(&s.name, w.ending) == stem)
+            .map(|(s, _)| s);
+        let (Some(one), None) = (found.next(), found.next()) else {
+            return None;
+        };
+        return (one.shape == want).then_some(one);
+    }
+    let want_vec = want.to_vec();
+    let spellings = ROLES.iter().find(|(k, _)| *k == "embed")?.1;
+    let mut found = slices
+        .iter()
+        .zip(&parsed)
+        .filter(|(s, w)| {
+            w.index.is_none()
+                && holds(w.ending, None)
+                && spellings.contains(&w.words.as_slice())
+                && shaped(Some(&want_vec), s)
+        })
+        .map(|(s, _)| s);
+    let (Some(one), None) = (found.next(), found.next()) else {
+        return None;
+    };
+    (one.shape == want).then_some(one)
+}
+
 /// Finds the graph weight index matching overlay `stem`.
 pub(crate) fn match_weight(g: &Graph, stem: &str) -> Option<usize> {
     let clean = stem.strip_suffix(".weight").unwrap_or(stem);

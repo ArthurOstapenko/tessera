@@ -1,0 +1,97 @@
+//! Host embedding lookup and weight streaming for DFlash.
+
+use crate::dflash::Overlay;
+use std::error::Error;
+use tessera_bundle_core::names::{Rule, embed_slice};
+use tessera_bundle_core::repack;
+use tessera_bundle_core::{Overrides, Stream};
+use tessera_checkpoint::{Offer, Stored};
+use tessera_engine::dflash::Config;
+use tessera_engine::{Graph, PathSeg, Pins, PleConfig, PleRowFormat, Weight};
+
+type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
+
+/// Streamed drafter weights, cut per rank on load.
+pub(crate) struct DraftWeights {
+    pub(crate) graph: Graph,
+    pub(crate) draft: Box<dyn Offer>,
+    pub(crate) target: Box<dyn Offer>,
+    pub(crate) rules: Vec<Rule>,
+    pub(crate) pins: Pins,
+    pub(crate) map: Option<fn(&[PathSeg], Weight) -> Weight>,
+}
+
+impl Stream for DraftWeights {
+    fn stream(
+        &self,
+        shares: &dyn Fn(u32) -> Option<tessera_engine::WeightShare>,
+        take: &mut dyn FnMut(u32, Weight) -> Result<()>,
+    ) -> Result<()> {
+        let combined = Overlay::new(self.draft.as_ref(), self.target.as_ref());
+        repack::stream(
+            &self.graph,
+            &combined,
+            &self.rules,
+            &self.pins,
+            shares,
+            &mut |at, w| {
+                let w = match self.map {
+                    Some(f) => f(&self.graph.weights[at as usize].path, w),
+                    None => w,
+                };
+                take(at, w)
+            },
+        )
+    }
+}
+
+/// Host cache capacity in rows for DFlash token embeddings.
+const DRAFT_EMBED_CACHE_ROWS: usize = 2048;
+
+/// Resolves a direct `PleConfig` for `embed`, if eligible.
+pub(crate) fn host_embed(
+    config: &Config,
+    overrides: &Overrides,
+    user: &[Rule],
+    offer: &dyn Offer,
+    rules: &[Rule],
+) -> Result<Option<PleConfig>> {
+    if overrides.uses_device_embed()
+        || !user.is_empty()
+        || config.tied
+        || (config.tiered_head.is_some() && config.bridge.is_some())
+    {
+        return Ok(None);
+    }
+    let want = [config.stack.vocab as usize, config.stack.hidden as usize];
+    let slices = offer.slices();
+    let Some(slice) = embed_slice(&slices, &[rules], want) else {
+        return Ok(None);
+    };
+    let (want_dt, fmt, elem) = if slice.stored == Stored::BF16 {
+        ("BF16", PleRowFormat::Bf16, 2u64)
+    } else if slice.stored == Stored::F32 {
+        ("F32", PleRowFormat::F32, 4u64)
+    } else {
+        return Ok(None);
+    };
+    let Some(sp) = offer.raw_span(&slice.name)? else {
+        return Ok(None);
+    };
+    let need = (want[0] as u64)
+        .checked_mul(want[1] as u64)
+        .and_then(|n| n.checked_mul(elem));
+    if sp.dtype != want_dt || sp.shape != want || need != Some(sp.bytes) {
+        return Ok(None);
+    }
+    let mut cfg = PleConfig::direct(
+        sp.path,
+        sp.offset,
+        fmt,
+        want[0],
+        want[1],
+        DRAFT_EMBED_CACHE_ROWS,
+    );
+    cfg.tables[0].shards[0].file = sp.file;
+    Ok(Some(cfg))
+}

@@ -3,6 +3,8 @@
 mod config;
 #[cfg(test)]
 mod config_test;
+#[cfg(test)]
+mod dflash_test;
 
 pub use config::{
     BridgeConfig, Config, ConvConfig, DraftQuant, MarkovConfig, MixAsk, SelectorConfig, TargetSpec,
@@ -82,6 +84,19 @@ pub struct Drafter<N: HeadNorm, F: Dense = Linear, D: Dense = Linear> {
     pub norm: Norm,
 }
 
+/// Drafter weights without `embed`, for host `Role::Ple` lookup.
+#[derive(Weights)]
+struct DrafterBody<N: HeadNorm, F: Dense = Linear, D: Dense = Linear> {
+    #[shape(Embedding, Hidden)]
+    fc: F,
+    #[shape(Hidden)]
+    hidden_norm: Norm,
+    #[shape(Layers)]
+    layers: Vec<Layer<N, Swiglu<D>, D>>,
+    #[shape(Hidden)]
+    norm: Norm,
+}
+
 /// One draft layer's kept keys and values.
 type Cache = [Kept; 2];
 
@@ -94,31 +109,35 @@ struct Ports {
     ctx_taps: Tensor,
     kv_pos: Tensor,
     kv_slots: Tensor,
+    ple: Option<Tensor>,
 }
 
-fn entry_ports(m: &Model, block: u64) -> Ports {
+fn entry_ports(m: &Model, block: u64, host_embed: bool) -> Ports {
     let blk: DimExpr = Picks * block;
     let kv: DimExpr = Rows + Picks * block;
-    let [bt, bp, bs, ap, ct, kp, ks] = m.entry(
-        EntryKind::Step,
-        [
-            port(Role::Tokens, vec![blk.clone()], DType::U32),
-            port(Role::Positions, vec![blk.clone()], DType::U32),
-            port(Role::Slots, vec![blk.clone()], DType::U32),
-            port(Role::Positions, vec![blk], DType::U32),
-            port(Role::Taps, vec![Rows.into(), Embedding.into()], DType::F32),
-            port(Role::Positions, vec![kv.clone()], DType::U32),
-            port(Role::Slots, vec![kv], DType::U32),
-        ],
-    );
+    let mut ports = vec![
+        port(Role::Tokens, vec![blk.clone()], DType::U32),
+        port(Role::Positions, vec![blk.clone()], DType::U32),
+        port(Role::Slots, vec![blk.clone()], DType::U32),
+        port(Role::Positions, vec![blk.clone()], DType::U32),
+        port(Role::Taps, vec![Rows.into(), Embedding.into()], DType::F32),
+        port(Role::Positions, vec![kv.clone()], DType::U32),
+        port(Role::Slots, vec![kv], DType::U32),
+    ];
+    if host_embed {
+        ports.push(port(Role::Ple, vec![blk, Hidden.into()], DType::F32));
+    }
+    let mut ins = m.entry_many(EntryKind::Step, &ports).into_iter();
+    let mut next = || ins.next().unwrap();
     Ports {
-        block_tokens: bt,
-        block_pos: bp,
-        block_slots: bs,
-        attend_pos: ap,
-        ctx_taps: ct,
-        kv_pos: kp,
-        kv_slots: ks,
+        block_tokens: next(),
+        block_pos: next(),
+        block_slots: next(),
+        attend_pos: next(),
+        ctx_taps: next(),
+        kv_pos: next(),
+        kv_slots: next(),
+        ple: ins.next(),
     }
 }
 
@@ -707,20 +726,34 @@ impl MarkovWeights {
 
 /// Cached DFlash step graph over plain BF16/MXFP8 linears.
 pub fn stepper<N: HeadNorm>(c: &Config) -> Graph {
-    stepper_with::<N, Linear, Linear>(c)
+    stepper_with::<N, Linear, Linear>(c, false)
+}
+
+/// Cached DFlash step graph with host `Role::Ple` embeddings.
+pub fn stepper_host_embed<N: HeadNorm>(c: &Config) -> Graph {
+    stepper_with::<N, Linear, Linear>(c, true)
 }
 
 /// Cached DFlash step graph over rotated trellis linears.
 pub fn stepper_rotated<N: HeadNorm>(c: &Config) -> Graph {
+    stepper_rotated_of::<N>(c, false)
+}
+
+/// Rotated DFlash step graph with host `Role::Ple` embeddings.
+pub fn stepper_rotated_host_embed<N: HeadNorm>(c: &Config) -> Graph {
+    stepper_rotated_of::<N>(c, true)
+}
+
+fn stepper_rotated_of<N: HeadNorm>(c: &Config, host_embed: bool) -> Graph {
     if c.shared_tap_gauge {
-        stepper_with::<N, PreRotated, Rotated>(c)
+        stepper_with::<N, PreRotated, Rotated>(c, host_embed)
     } else {
-        stepper_with::<N, Rotated, Rotated>(c)
+        stepper_with::<N, Rotated, Rotated>(c, host_embed)
     }
 }
 
 /// Cached DFlash step graph over generic `Dense` storage.
-fn stepper_with<N: HeadNorm, F: Dense, D: Dense>(c: &Config) -> Graph {
+fn stepper_with<N: HeadNorm, F: Dense, D: Dense>(c: &Config, host_embed: bool) -> Graph {
     assert!(
         c.draft_len() >= 1,
         "dflash requires at least one draft token"
@@ -729,11 +762,28 @@ fn stepper_with<N: HeadNorm, F: Dense, D: Dense>(c: &Config) -> Graph {
         !c.target_layers.is_empty(),
         "dflash requires at least one target layer"
     );
+    assert!(
+        !host_embed || (!c.tied && !(c.tiered_head.is_some() && c.bridge.is_some())),
+        "dflash host embed requires untied output head"
+    );
     let m = Model::new(c.dims());
-    let (w, head) = if c.tiered_head.is_some() {
-        (Drafter::<N, F, D>::declare(&m, &mut Vec::new(), &[]), None)
+    let (embed, fc, hidden_norm, layers, norm, head) = if host_embed {
+        let (b, head) = if c.tiered_head.is_some() {
+            (
+                DrafterBody::<N, F, D>::declare(&m, &mut Vec::new(), &[]),
+                None,
+            )
+        } else {
+            with_head::<DrafterBody<N, F, D>>(&m, c.tied)
+        };
+        (None, b.fc, b.hidden_norm, b.layers, b.norm, head)
     } else {
-        with_head::<Drafter<N, F, D>>(&m, c.tied)
+        let (w, head) = if c.tiered_head.is_some() {
+            (Drafter::<N, F, D>::declare(&m, &mut Vec::new(), &[]), None)
+        } else {
+            with_head::<Drafter<N, F, D>>(&m, c.tied)
+        };
+        (Some(w.embed), w.fc, w.hidden_norm, w.layers, w.norm, head)
     };
     let tiered = c.tiered_head.map(|th| TieredHeadWeights::declare(&m, th));
     let convs: Option<Vec<[ConvWeights; 2]>> = c.conv.map(|cv| {
@@ -769,10 +819,9 @@ fn stepper_with<N: HeadNorm, F: Dense, D: Dense>(c: &Config) -> Graph {
     let kfly_ad = c
         .kfly_tap_ffn
         .map(|_| KflyTapAdapter::declare(&m, c.target_layers.len()));
-    let p = entry_ports(&m, c.block_size);
+    let p = entry_ports(&m, c.block_size, host_embed);
     let ty = TensorType::new([Seqs, Context, KvHeads, HeadDim], DType::F32);
-    let kept: Vec<Cache> = w
-        .layers
+    let kept: Vec<Cache> = layers
         .iter()
         .map(|_| [m.kept(ty.clone()), m.kept(ty.clone())])
         .collect();
@@ -780,13 +829,16 @@ fn stepper_with<N: HeadNorm, F: Dense, D: Dense>(c: &Config) -> Graph {
         Some(ad) => ad.apply(&p.ctx_taps, c),
         None => p.ctx_taps.clone(),
     };
-    let ctx = w.fc.apply(&ctx_in).rms_norm(&w.hidden_norm, c.eps);
-    let mut x = m.embed(&p.block_tokens, &w.embed);
+    let ctx = fc.apply(&ctx_in).rms_norm(&hidden_norm, c.eps);
+    let mut x = match &p.ple {
+        Some(ple) => ple.clone(),
+        None => m.embed(&p.block_tokens, embed.as_ref().expect("embed")),
+    };
     if let Some(en) = &embed_norm {
         x = x.rms_norm(en, c.eps);
     }
     let mut stash: Option<(Tensor, Tensor, Tensor)> = None;
-    for (i, l) in w.layers.iter().enumerate() {
+    for (i, l) in layers.iter().enumerate() {
         let [raw] = m.composite(Composite::Layer, || {
             let h = x.rms_norm(&l.ln1, c.eps);
             let attn = match (c.conv, &convs) {
@@ -822,7 +874,7 @@ fn stepper_with<N: HeadNorm, F: Dense, D: Dense>(c: &Config) -> Graph {
             x = raw;
         }
     }
-    let h = x.rms_norm(&w.norm, c.eps);
+    let h = x.rms_norm(&norm, c.eps);
     let n = c.draft_len();
     let draft = if c.sample_from_anchor {
         h
@@ -833,7 +885,7 @@ fn stepper_with<N: HeadNorm, F: Dense, D: Dense>(c: &Config) -> Graph {
     };
     let logits = match (c.tiered_head, &tiered) {
         (Some(th_cfg), Some(th)) => th.apply(&draft, th_cfg),
-        _ => draft.unembed(head.as_ref().unwrap_or(&w.embed)),
+        _ => draft.unembed(head.as_ref().or(embed.as_ref()).expect("head")),
     };
     let logits = if c.valid_vocab.is_some() {
         logits.slice(1, 0u64, VALID_VOCAB)
@@ -841,12 +893,12 @@ fn stepper_with<N: HeadNorm, F: Dense, D: Dense>(c: &Config) -> Graph {
         logits
     };
     if let (Some(b_cfg), Some(b), Some((raw, rms, q))) = (c.bridge, &bridge, stash) {
-        let head = head.as_ref().unwrap_or(&w.embed);
+        let head = head.as_ref().or(embed.as_ref()).expect("head");
         let (cands, scores) = b.refine(
             &m,
             c,
             b_cfg,
-            (&w.norm, head),
+            (&norm, head),
             (&raw, &rms, &q),
             (&logits, &p.block_tokens),
         );

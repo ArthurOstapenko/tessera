@@ -128,6 +128,20 @@ macro_rules! load_weights {
 }
 pub(super) use load_weights;
 
+/// Opens and optionally prewarms a host PLE table.
+pub(super) fn open_ple(ple: Option<&PleConfig>, device: &str) -> Result<Option<PleStore>, String> {
+    let Some(ple) = ple.cloned() else {
+        return Ok(None);
+    };
+    let mut store = PleStore::open(ple).map_err(|e| format!("ple store: {e}"))?;
+    if !device.contains("sizing") && !device.contains("offline") {
+        store
+            .prewarm_direct()
+            .map_err(|e| format!("ple prewarm: {e}"))?;
+    }
+    Ok(Some(store))
+}
+
 /// Opens a target's graph under `recipe` and loads its weights.
 pub(super) fn open_engine(
     o: &Options,
@@ -142,11 +156,7 @@ pub(super) fn open_engine(
             o.ranks
                 .open(links, graph.clone(), o.max_model_len, (recipe, settings))
         })?;
-        if let Some(ple) = ple.cloned() {
-            let mut store = PleStore::open(ple).map_err(|e| format!("ple store: {e}"))?;
-            if !engine.device().contains("sizing") {
-                let _ = store.prewarm_direct();
-            }
+        if let Some(store) = open_ple(ple, &engine.device())? {
             engine.set_ple(store);
         }
         load_weights!(engine, weights, progress, count, "target weights")?;
@@ -339,6 +349,9 @@ pub(super) fn open_drafter(
             .map_err(|e| e.to_string())
         })?;
         drafter.set_causal(pair.causal);
+        if let Some(store) = open_ple(pair.ple.as_ref(), &drafter.device())? {
+            drafter.set_ple(store).map_err(|e| e.to_string())?;
+        }
         let count = drafter.weight_count();
         load_weights!(
             drafter,
@@ -548,52 +561,33 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let (start, rules, manifest) = (b.start, b.rules, b.manifest);
     let at = [o.slots as u64, o.max_model_len as u64];
     let config = config_with_vision(o, &settings);
+    let p = [&o.model, draft_dir];
     let pair = phase(&o.progress, "read model", |_| {
-        tessera_bundle::dflash::load(
-            [&o.model, draft_dir],
-            (at, b.steps),
-            &rules,
-            &config,
-            manifest,
-        )
-        .map_err(|e| e.to_string())
+        tessera_bundle::dflash::load(p, (at, b.steps), &rules, &config, manifest)
+            .map_err(|e| e.to_string())
     })?;
     let mut drafter = open_drafter(o, draft_links, &pair, &settings)?;
     let (mut engine, target, recipe) = open_target(load, target_links, pair.target, &settings)?;
-    let seconds = start.elapsed().as_secs_f64();
-    note!(
-        o.progress,
-        "{}: loaded target + dflash (block {}, slots {}) in {seconds:.1} s",
+    let (sec, dev, blk, slt) = (
+        start.elapsed().as_secs_f64(),
         engine.device(),
         pair.block,
         o.slots,
     );
+    note!(
+        o.progress,
+        "{dev}: loaded target + dflash (block {blk}, slots {slt}) in {sec:.1} s"
+    );
     let kv_on = attach_kv(o, &settings, &mut engine)?;
-    let own = recipe
-        .shape
-        .with_legacy(&settings.legacy_knobs)
-        .rank_thresholds()
-        .0;
-    let max_rows = (o.slots * (pair.draft_k + 1)).min(own);
+    let shape = recipe.shape.with_legacy(&settings.legacy_knobs);
+    let max_rows = (o.slots * (pair.draft_k + 1)).min(shape.rank_thresholds().0);
     check_lowering(o, &mut engine, Some(max_rows))?;
     warm_drafter(o, &engine, &mut drafter)?;
-    let batched = o.slots > 1;
-    let served = serving(
-        load,
-        b.mode,
-        &mut engine,
-        (target, &recipe),
-        &settings,
-        batched,
-    )?;
+    let (batched, s) = (o.slots > 1, &settings);
+    let served = serving(load, b.mode, &mut engine, (target, &recipe), s, batched)?;
     let auto = auto_sparse_adaptive(load.given("--spec-len").is_some(), engine.moe_shape());
-    let sl = fine_conf(spec_len(
-        load,
-        pair.draft_k,
-        CostModel::dual_dflash(),
-        false,
-        auto,
-    ));
+    let cost = CostModel::dual_dflash();
+    let sl = fine_conf(spec_len(load, pair.draft_k, cost, false, auto));
     if batched {
         return serve_batch(load, &mut engine, &mut drafter, served, sl, kv_on);
     }

@@ -3,9 +3,11 @@
 use std::collections::HashMap;
 use std::error::Error;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::Read;
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use tessera_checkpoint::{Error as CkptError, Offer, Slice, Stored};
+use std::sync::Arc;
+use tessera_checkpoint::{Error as CkptError, Offer, RawSpan, Slice, Stored};
 use tessera_engine::Bf16;
 use tessera_engine::block::Q4_0;
 use tessera_engine::dflash::{Config, TargetSpec, default_layers};
@@ -145,6 +147,7 @@ struct Entry {
 /// Single-file `DF2P` drafter weight offer.
 pub(crate) struct Df2pOffer {
     path: PathBuf,
+    file: Arc<File>,
     data_base: u64,
     slices: Vec<Slice>,
     entries: HashMap<String, Entry>,
@@ -274,6 +277,7 @@ impl Df2pOffer {
         }
         Ok(Self {
             path: path.to_path_buf(),
+            file: Arc::new(f),
             data_base,
             slices,
             entries,
@@ -281,10 +285,8 @@ impl Df2pOffer {
     }
 
     fn read_bytes(&self, rel: u64, len: usize) -> std::result::Result<Vec<u8>, CkptError> {
-        let mut f = File::open(&self.path)?;
-        f.seek(SeekFrom::Start(self.data_base + rel))?;
         let mut buf = vec![0u8; len];
-        f.read_exact(&mut buf)?;
+        self.file.read_exact_at(&mut buf, self.data_base + rel)?;
         Ok(buf)
     }
 
@@ -467,6 +469,45 @@ impl Offer for Df2pOffer {
             out.extend_from_slice(&raw[base..base + len_b]);
         }
         Ok(out)
+    }
+
+    fn raw_span(&self, name: &str) -> std::result::Result<Option<RawSpan>, CkptError> {
+        let Some(e) = self.entries.get(name) else {
+            return Ok(None);
+        };
+        let dtype = match e.dtype {
+            Df2pDtype::Bf16 => "BF16",
+            Df2pDtype::F32 => "F32",
+            Df2pDtype::F16 | Df2pDtype::Q4_0 => return Ok(None),
+        };
+        let shape = self
+            .slices
+            .iter()
+            .find(|s| s.name == name)
+            .map(|s| s.shape.clone())
+            .unwrap_or_else(|| vec![e.rows, e.cols]);
+        let file = {
+            use std::os::unix::fs::MetadataExt;
+            let want = self.file.metadata()?;
+            match File::open(&self.path) {
+                Ok(fresh)
+                    if fresh
+                        .metadata()
+                        .is_ok_and(|g| (g.dev(), g.ino()) == (want.dev(), want.ino())) =>
+                {
+                    Arc::new(fresh)
+                }
+                _ => Arc::new(self.file.try_clone()?),
+            }
+        };
+        Ok(Some(RawSpan {
+            path: self.path.clone(),
+            file: Some(file),
+            offset: self.data_base + e.offset,
+            bytes: e.bytes as u64,
+            dtype: dtype.into(),
+            shape,
+        }))
     }
 
     fn origin(&self) -> Option<String> {

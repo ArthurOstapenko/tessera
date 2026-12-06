@@ -449,6 +449,22 @@ fn ple_sharded_tables() {
         [rows[6], rows[20]].concat()
     );
     assert_eq!(ds.table_stats(0).1, 2);
+    assert_eq!(ds.direct_spec(), Some((19, 2, PleRowFormat::Bf16)));
+    assert_eq!(
+        ds.fill_tokens(&[19, u32::MAX], 2)
+            .unwrap()
+            .floats()
+            .unwrap(),
+        [0.0f32; 4]
+    );
+    let mut mapped = dcfg.clone();
+    mapped.tables[0].token_map = Some(vec![20, -1]);
+    let mut ms = PleStore::open(mapped).unwrap();
+    assert_eq!(ms.direct_spec(), None);
+    assert_eq!(
+        ms.fill_tokens(&[0, 1], 2).unwrap().floats().unwrap(),
+        [rows[1], rows[31]].concat()
+    );
     let mut pw = PleStore::open(dcfg).unwrap();
     pw.prewarm_direct().unwrap();
     assert_eq!(

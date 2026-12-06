@@ -548,3 +548,57 @@ pub fn engram_tables(dir: &std::path::Path, n_tables: usize) -> super::PleConfig
         cache_rows: 16,
     }
 }
+
+/// Resolves open file handles for `shards`, preferring pinned handles.
+pub(super) fn open_shard_files(
+    shards: &[super::PleShard],
+    open_files: &mut std::collections::HashMap<std::path::PathBuf, Arc<std::fs::File>>,
+) -> std::io::Result<(Vec<Arc<std::fs::File>>, Vec<usize>)> {
+    let mut files = Vec::new();
+    let mut local_idx = std::collections::HashMap::new();
+    let mut indices = Vec::with_capacity(shards.len());
+    for s in shards {
+        let idx = if let Some(f) = &s.file {
+            files.push(Arc::clone(f));
+            files.len() - 1
+        } else if let Some(&i) = local_idx.get(&s.path) {
+            i
+        } else {
+            let file = match open_files.get(&s.path) {
+                Some(f) => Arc::clone(f),
+                None => {
+                    let f = Arc::new(std::fs::File::open(&s.path)?);
+                    advise_random(&f);
+                    open_files.insert(s.path.clone(), Arc::clone(&f));
+                    f
+                }
+            };
+            files.push(file);
+            let i = files.len() - 1;
+            local_idx.insert(s.path.clone(), i);
+            i
+        };
+        indices.push(idx);
+    }
+    Ok((files, indices))
+}
+
+/// Verifies `file` covers `rows` of `disk_bytes` starting at `offset`.
+pub(super) fn check_extent(
+    file: &std::fs::File,
+    offset: u64,
+    rows: u64,
+    disk_bytes: usize,
+) -> std::io::Result<()> {
+    let need = rows
+        .checked_mul(disk_bytes as u64)
+        .and_then(|n| offset.checked_add(n));
+    let have = file.metadata()?.len();
+    match need {
+        Some(end) if end <= have => Ok(()),
+        _ => Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            format!("PLE backing file too short ({have} bytes)"),
+        )),
+    }
+}

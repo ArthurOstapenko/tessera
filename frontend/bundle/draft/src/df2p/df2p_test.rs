@@ -132,4 +132,17 @@ fn df2p_open_and_config() {
         (1, 2, 248_077)
     );
     assert_eq!(cfg.quant, DraftQuant::MxFp8);
+    let cb = "candidate_selector.predecessor_codebook";
+    let sp = offer.raw_span(cb).unwrap().unwrap();
+    let mut got = vec![0u8; sp.bytes as usize];
+    let f = sp.file.as_deref().unwrap();
+    std::os::unix::fs::FileExt::read_exact_at(f, &mut got, sp.offset).unwrap();
+    assert_eq!(
+        (&*sp.dtype, sp.shape, got),
+        ("BF16", vec![200, 32], offer.packed(cb).unwrap())
+    );
+    let fsp = offer.raw_span("norm.weight").unwrap().unwrap();
+    assert_eq!((&*fsp.dtype, fsp.shape, fsp.bytes), ("F32", vec![64], 256));
+    assert!(offer.raw_span("fc.weight").unwrap().is_none());
+    assert!(offer.raw_span("missing").unwrap().is_none());
 }
