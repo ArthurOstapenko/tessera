@@ -13,6 +13,9 @@ pub(super) struct TagDelims {
     pub trim_trail_nl: bool,
     pub key_nonempty: bool,
     pub key_forbid_nl: bool,
+    pub has_type: bool,
+    pub key_forbid: Option<char>,
+    pub type_forbid: Option<char>,
 }
 
 impl TagDelims {
@@ -28,21 +31,32 @@ impl TagDelims {
         let mid = &after_key[..val_at];
         let val_end = matching_paren(after_key, val_at)?;
         is_lazy_any(&after_key[val_at + 10..val_end], dotall).then_some(())?;
-        let (key_close, val_open, trim_lead_nl) = match mid.split_once("\\s*") {
-            Some((kc, vo)) => {
-                let (vo, nl) = strip_opt_nl_end(vo);
-                let val_open = unescape_lit(vo)?;
-                (!val_open.is_empty() && !val_open.starts_with(char::is_whitespace))
-                    .then_some(())?;
-                (unescape_lit(kc)?, val_open, nl)
-            }
-            None => {
-                let (kc, nl) = strip_opt_nl_end(mid);
-                (unescape_lit(kc)?, String::new(), nl)
-            }
+        let (key_close, val_open, trim_lead_nl, has_type, type_forbid) = if let Some(type_at) =
+            mid.find("(?P<type>")
+        {
+            let type_end = matching_paren(mid, type_at)?;
+            let kc = unescape_lit(&mid[..type_at])?;
+            let (vo, nl) = strip_opt_nl_end(&mid[type_end + 1..]);
+            let vo = unescape_lit(vo)?;
+            let (nonempty, tf) = allow_attr_body(&mid[type_at + 9..type_end], &vo)?;
+            (!kc.is_empty() && !vo.is_empty() && nonempty).then_some(())?;
+            (kc, vo, nl, true, Some(tf))
+        } else if let Some((kc, vo)) = mid.split_once("\\s*") {
+            let (vo, nl) = strip_opt_nl_end(vo);
+            let val_open = unescape_lit(vo)?;
+            (!val_open.is_empty() && !val_open.starts_with(char::is_whitespace)).then_some(())?;
+            (unescape_lit(kc)?, val_open, nl, false, None)
+        } else {
+            let (kc, nl) = strip_opt_nl_end(mid);
+            (unescape_lit(kc)?, String::new(), nl, false, None)
         };
-        let (key_nonempty, key_forbid_nl) =
-            allow_key_body(key_body, &key_close, &val_open, dotall)?;
+        let (key_nonempty, key_forbid_nl, key_forbid) = if has_type {
+            let (nonempty, kf) = allow_attr_body(key_body, &key_close)?;
+            (nonempty, false, Some(kf))
+        } else {
+            let (nonempty, forbid_nl) = allow_key_body(key_body, &key_close, &val_open, dotall)?;
+            (nonempty, forbid_nl, None)
+        };
         let after_val = &after_key[val_end + 1..];
         if has_top_level_alt(after_val) {
             return None;
@@ -66,6 +80,9 @@ impl TagDelims {
             trim_trail_nl,
             key_nonempty,
             key_forbid_nl,
+            has_type,
+            key_forbid,
+            type_forbid,
         })
     }
 
@@ -751,6 +768,19 @@ fn parse_quant_max(s: &str, start: usize) -> Option<(usize, usize)> {
 
 fn is_lazy_any(body: &str, dotall: bool) -> bool {
     body == r"[\s\S]*?" || (dotall && body == ".*?")
+}
+
+fn allow_attr_body(body: &str, close: &str) -> Option<(bool, char)> {
+    let rest = body.strip_prefix("[^")?;
+    let (inner, nonempty) = match rest.strip_suffix("]+?").or(rest.strip_suffix("]+")) {
+        Some(s) => (s, true),
+        None => (rest.strip_suffix("]*?").or(rest.strip_suffix("]*"))?, false),
+    };
+    let ch = close.chars().next()?;
+    if matches!(ch, '\\' | '[' | ']' | '-' | '^' | '\n') {
+        return None;
+    }
+    (inner.len() == ch.len_utf8() && inner.starts_with(ch)).then_some((nonempty, ch))
 }
 
 fn allow_key_body(

@@ -58,6 +58,7 @@ pub struct ResponseParser {
     content: Option<BlockSpec>,
     tool_calls: Option<BlockSpec>,
     content_close: Closers,
+    stops: Closers,
     tool_prompt: Option<String>,
     thinking_off: Option<[String; 2]>,
     thinking_off_budget: Option<u32>,
@@ -154,6 +155,26 @@ impl ResponseParser {
         )
     }
 
+    /// Whether `prompt` already opened a single-opener literal content block.
+    pub fn starts_content(&self, prompt: &str) -> bool {
+        matches!(
+            &self.content,
+            Some(BlockSpec { open: Opener::Literal(opens), .. })
+                if opens.len() == 1
+                    && (prompt.ends_with(opens[0].as_str())
+                        || prompt.trim_end_matches('\n').ends_with(opens[0].as_str()))
+        )
+    }
+
+    /// Whether this parser wraps content in literal open/close tags.
+    pub fn has_framed_content(&self) -> bool {
+        matches!(
+            &self.content,
+            Some(BlockSpec { open: Opener::Literal(opens), close, .. })
+                if opens.len() == 1 && !close.consuming().is_empty()
+        )
+    }
+
     /// Parses a complete raw reply at once.
     pub fn parse(&self, text: &str, parse_tools: bool, in_thinking: bool) -> ParsedResponse {
         self.parse_finished(text, parse_tools, in_thinking, false)
@@ -167,12 +188,24 @@ impl ResponseParser {
         in_thinking: bool,
         stopped: bool,
     ) -> ParsedResponse {
-        let mut stream = self.stream(parse_tools, in_thinking);
+        self.parse_in(text, parse_tools, in_thinking, false, stopped)
+    }
+
+    /// Parses a reply with optional prompt-opened content framing.
+    pub fn parse_in(
+        &self,
+        text: &str,
+        parse_tools: bool,
+        in_thinking: bool,
+        in_content: bool,
+        stopped: bool,
+    ) -> ParsedResponse {
+        let mut stream = self.stream_with(parse_tools, in_thinking, in_content);
         let mut events = Vec::new();
         stream.push(text, &mut events);
         stream.finish(&mut events);
         if stopped && stream.unclosed_initial_thinking() {
-            return self.parse(text, parse_tools, false);
+            return self.parse_in(text, parse_tools, false, in_content, false);
         }
         let mut out = ParsedResponse::default();
         let mut open: Option<(Option<String>, String, String, String)> = None;

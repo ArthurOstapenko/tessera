@@ -3,6 +3,9 @@
 mod config;
 #[cfg(test)]
 mod config_test;
+mod kimi;
+#[cfg(test)]
+mod kimi_test;
 mod marks;
 #[cfg(test)]
 mod marks_test;
@@ -94,8 +97,9 @@ pub(crate) fn zero(effort: &str) -> bool {
 }
 
 /// How a template interprets `reasoning_effort` and `enable_thinking`.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(crate) enum EffortStyle {
+    #[default]
     Plain,
     None,
     NoThink,

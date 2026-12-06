@@ -1,7 +1,7 @@
 //! JSON scanning: relaxed values, streamed bodies and call headers.
 
 use super::ResponseEvent;
-use super::closer::{Closers, safe_value_emit};
+use super::closer::{Closer, CloserCursor, Closers, safe_value_emit};
 use super::spec::{BlockSpec, Body, ContentArgs};
 use super::tool_stream::StepOutcome;
 use serde_json::{Map, Value, json};
@@ -431,53 +431,84 @@ fn is_prim_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'-' | b'+' | b'.')
 }
 
-/// Whether left-trimmed `t` can prefix a JSON number.
-pub(super) fn is_json_number_prefix(t: &str) -> bool {
-    let b = t.as_bytes();
-    let mut i = usize::from(b.first() == Some(&b'-'));
-    if i == b.len() {
-        return true;
-    }
-    match b[i] {
-        b'0' => i += 1,
-        b'1'..=b'9' => {
-            i += 1;
-            while i < b.len() && b[i].is_ascii_digit() {
-                i += 1;
-            }
-        }
-        _ => return false,
-    }
-    if i < b.len() && b[i] == b'.' {
-        i += 1;
-        let frac = i;
-        while i < b.len() && b[i].is_ascii_digit() {
-            i += 1;
-        }
-        if i == b.len() {
-            return true;
-        }
-        if i == frac {
-            return false;
+/// Incremental JSON value-prefix check for streamed tag arguments.
+#[derive(Clone, Copy, Default)]
+pub(super) struct PrefixScan {
+    state: u8,
+}
+
+impl PrefixScan {
+    pub(super) fn feed(&mut self, text: &str) {
+        for &b in text.as_bytes() {
+            self.step(b);
         }
     }
-    if i < b.len() && matches!(b[i], b'e' | b'E') {
-        i += 1;
-        if i < b.len() && matches!(b[i], b'+' | b'-') {
-            i += 1;
-        }
-        let exp = i;
-        while i < b.len() && b[i].is_ascii_digit() {
-            i += 1;
-        }
-        if i == b.len() {
-            return true;
-        }
-        if i == exp {
-            return false;
-        }
+
+    pub(super) fn ok(self) -> bool {
+        self.state != 21
     }
-    b[i..].iter().all(u8::is_ascii_whitespace)
+
+    fn step(&mut self, b: u8) {
+        let ws = matches!(b, b' ' | b'\t' | b'\n' | b'\r');
+        self.state = match self.state {
+            0 if ws => 0,
+            0 => match b {
+                b'{' | b'[' | b'"' => 1,
+                b't' => 2,
+                b'f' => 5,
+                b'n' => 9,
+                b'-' => 12,
+                b'0' => 13,
+                b'1'..=b'9' => 14,
+                _ => 21,
+            },
+            1 => 1,
+            2 if b == b'r' => 3,
+            3 if b == b'u' => 4,
+            4 if b == b'e' => 20,
+            5 if b == b'a' => 6,
+            6 if b == b'l' => 7,
+            7 if b == b's' => 8,
+            8 if b == b'e' => 20,
+            9 if b == b'u' => 10,
+            10 if b == b'l' => 11,
+            11 if b == b'l' => 20,
+            12 => match b {
+                b'0' => 13,
+                b'1'..=b'9' => 14,
+                _ => 21,
+            },
+            13 => match b {
+                b'.' => 15,
+                b'e' | b'E' => 17,
+                _ if ws => 20,
+                _ => 21,
+            },
+            14 => match b {
+                b'0'..=b'9' => 14,
+                b'.' => 15,
+                b'e' | b'E' => 17,
+                _ if ws => 20,
+                _ => 21,
+            },
+            15 if b.is_ascii_digit() => 16,
+            16 => match b {
+                b'0'..=b'9' => 16,
+                b'e' | b'E' => 17,
+                _ if ws => 20,
+                _ => 21,
+            },
+            17 => match b {
+                b'+' | b'-' => 18,
+                b'0'..=b'9' => 19,
+                _ => 21,
+            },
+            18 | 19 if b.is_ascii_digit() => 19,
+            19 if ws => 20,
+            20 if ws => 20,
+            _ => 21,
+        };
+    }
 }
 
 pub(super) enum QuotedScan {
@@ -521,13 +552,6 @@ pub(super) fn is_json_start(b: u8) -> bool {
     )
 }
 
-pub(super) fn encode_tag_value(raw: &str) -> String {
-    match serde_json::from_str::<Value>(raw) {
-        Ok(val) => serde_json::to_string(&val).unwrap_or_else(|_| json_str(raw)),
-        Err(_) => json_str(raw),
-    }
-}
-
 pub(super) fn json_str(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into())
 }
@@ -535,28 +559,6 @@ pub(super) fn json_str(s: &str) -> String {
 pub(super) fn json_escape_inner(s: &str) -> String {
     let quoted = json_str(s);
     quoted[1..quoted.len() - 1].to_string()
-}
-
-/// Whether `s` could still become a valid JSON value.
-pub(super) fn could_be_json_prefix(s: &str) -> bool {
-    let t = s.trim_start();
-    let Some(&first) = t.as_bytes().first() else {
-        return true;
-    };
-    match first {
-        b'{' | b'[' | b'"' => true,
-        b't' => {
-            "true".starts_with(t) || t.strip_prefix("true").is_some_and(|r| r.trim().is_empty())
-        }
-        b'f' => {
-            "false".starts_with(t) || t.strip_prefix("false").is_some_and(|r| r.trim().is_empty())
-        }
-        b'n' => {
-            "null".starts_with(t) || t.strip_prefix("null").is_some_and(|r| r.trim().is_empty())
-        }
-        b'-' | b'0'..=b'9' => is_json_number_prefix(t),
-        _ => false,
-    }
 }
 
 pub(super) enum HeaderScan {
@@ -705,4 +707,177 @@ pub fn repair_tool_args(s: &str) -> Value {
     let mut with_val = out;
     with_val.push_str(":null");
     close(with_val).unwrap_or_else(|| json!({"_raw": s}))
+}
+
+/// Tracks nested JSON object/array balance and string state.
+#[derive(Clone, Default)]
+pub(super) struct ObjScan {
+    stack: Vec<u8>,
+    in_str: bool,
+    escaped: bool,
+    started: bool,
+    done: bool,
+    invalid: bool,
+}
+
+impl ObjScan {
+    pub(super) fn feed(&mut self, text: &str) {
+        for &b in text.as_bytes() {
+            self.step(b);
+        }
+    }
+
+    pub(super) fn done(&self) -> bool {
+        self.done && !self.invalid
+    }
+
+    pub(super) fn in_str(&self) -> bool {
+        self.in_str && !self.invalid
+    }
+
+    fn skip_string(&mut self, text: &str, pos: &mut usize) -> bool {
+        let bytes = text.as_bytes();
+        while *pos < bytes.len() && self.in_str && !self.invalid {
+            if self.escaped {
+                self.step(bytes[*pos]);
+                *pos += 1;
+            } else if let Some(rel) = bytes[*pos..].iter().position(|&b| b == b'"' || b == b'\\') {
+                *pos += rel;
+                self.step(bytes[*pos]);
+                *pos += 1;
+            } else {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// First occurrence of `needle` outside a valid JSON string.
+    pub(super) fn find_unquoted(&self, text: &str, needle: &str) -> Option<usize> {
+        let mut rel = text.find(needle)?;
+        let mut probe = self.clone();
+        let mut pos = 0;
+        loop {
+            let at = pos + rel;
+            probe.feed(&text[pos..at]);
+            if probe.invalid || !probe.in_str {
+                return Some(at);
+            }
+            pos = at;
+            if !probe.skip_string(text, &mut pos) {
+                return None;
+            }
+            rel = text[pos..].find(needle)?;
+        }
+    }
+
+    /// First match of `closers` outside a valid JSON string.
+    pub(super) fn find_closer(
+        &self,
+        closers: &Closers,
+        text: &str,
+        eof: bool,
+    ) -> Option<(usize, usize)> {
+        if let Some(list) = closers.slice() {
+            return self.find_closers(list, text, eof);
+        }
+        let (mut at, mut len) = closers.find_from_for(text, 0, eof)?;
+        let mut probe = self.clone();
+        let mut pos = 0;
+        loop {
+            probe.feed(&text[pos..at]);
+            if probe.invalid || !probe.in_str {
+                return Some((at, len));
+            }
+            pos = at;
+            if !probe.skip_string(text, &mut pos) {
+                return None;
+            }
+            (at, len) = closers.find_from_for(text, pos, eof)?;
+        }
+    }
+
+    /// First match of literal `closers` outside a valid JSON string.
+    pub(super) fn find_closers(
+        &self,
+        closers: &[Closer],
+        text: &str,
+        eof: bool,
+    ) -> Option<(usize, usize)> {
+        let mut cursor = CloserCursor::new(closers, text, eof);
+        let (mut at, mut len) = cursor.next_from(0)?;
+        let mut probe = self.clone();
+        let mut pos = 0;
+        loop {
+            probe.feed(&text[pos..at]);
+            if probe.invalid || !probe.in_str {
+                return Some((at, len));
+            }
+            pos = at;
+            if !probe.skip_string(text, &mut pos) {
+                return None;
+            }
+            (at, len) = cursor.next_from(pos)?;
+        }
+    }
+
+    fn step(&mut self, b: u8) {
+        if self.invalid {
+            return;
+        }
+        if self.done {
+            if !b.is_ascii_whitespace() {
+                self.done = false;
+                self.invalid = true;
+            }
+            return;
+        }
+        if !self.started {
+            if b.is_ascii_whitespace() {
+                return;
+            }
+            match b {
+                b'{' => {
+                    self.started = true;
+                    self.stack.push(b'}');
+                }
+                b'[' => {
+                    self.started = true;
+                    self.stack.push(b']');
+                }
+                b'"' => {
+                    self.started = true;
+                    self.in_str = true;
+                }
+                _ => self.invalid = true,
+            }
+            return;
+        }
+        if self.in_str {
+            if self.escaped {
+                self.escaped = false;
+            } else if b == b'\\' {
+                self.escaped = true;
+            } else if b == b'"' {
+                self.in_str = false;
+                if self.stack.is_empty() {
+                    self.done = true;
+                }
+            }
+            return;
+        }
+        match b {
+            b'"' => self.in_str = true,
+            b'{' => self.stack.push(b'}'),
+            b'[' => self.stack.push(b']'),
+            b'}' | b']' => {
+                if self.stack.pop() != Some(b) {
+                    self.invalid = true;
+                } else if self.stack.is_empty() {
+                    self.done = true;
+                }
+            }
+            _ => {}
+        }
+    }
 }

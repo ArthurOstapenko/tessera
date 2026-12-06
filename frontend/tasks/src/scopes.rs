@@ -416,7 +416,7 @@ pub(crate) fn tool_guide(
         )
     })?;
     let text = parser
-        .call_prefix(name)
+        .call_prefix_for(name, params.starts_thinking, params.starts_content)
         .ok_or_else(|| Refused("this model cannot force a tool call".into(), "tool_choice"))?;
     let prefix = tokenizer
         .encode_marked(&text)

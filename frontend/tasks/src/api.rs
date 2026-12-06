@@ -107,6 +107,8 @@ pub struct Params {
     pub sequence: Sequence,
     /// Whether the prompt leaves a think block open.
     pub starts_thinking: bool,
+    /// Whether the prompt leaves a framed content block open.
+    pub starts_content: bool,
     /// Top alternative logprobs per generated token. `None` disables logprobs.
     pub logprobs: Option<usize>,
     /// Tool-calling requirement for this answer.

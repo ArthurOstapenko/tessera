@@ -117,14 +117,33 @@ pub(crate) fn reorder_images(
     if order.len() == images.len() && order.iter().enumerate().all(|(i, &o)| i == o) {
         return Ok(images);
     }
-    let mut out = Vec::with_capacity(order.len());
-    for &idx in order {
-        let Some(img) = images.get(idx) else {
-            return Err("rendered image order out of bounds");
-        };
-        out.push(img.clone());
+    order
+        .iter()
+        .map(|&idx| {
+            images
+                .get(idx)
+                .cloned()
+                .ok_or("rendered image order out of bounds")
+        })
+        .collect()
+}
+
+/// Disables thinking and framed parsing for guided structured output.
+pub(crate) fn unframe_guided(
+    guided: bool,
+    parser: &mut Option<ResponseParser>,
+    think: &mut Option<bool>,
+    effort: &mut Option<&str>,
+) {
+    if guided
+        && parser
+            .as_ref()
+            .is_some_and(ResponseParser::has_framed_content)
+    {
+        *think = Some(false);
+        *effort = None;
+        *parser = None;
     }
-    Ok(out)
 }
 
 /// A prompt, its images, and its thinking budget.
@@ -134,7 +153,7 @@ type Rendered = (String, Vec<Vec<u8>>, Option<u32>);
 fn render(
     model: &Model,
     m: Messages,
-    allow_tools: bool,
+    (allow_tools, guided_format): (bool, bool),
     choice: &ToolChoice,
     asked: Option<u32>,
     parser: &mut Option<tessera_chat::ResponseParser>,
@@ -160,18 +179,18 @@ fn render(
     let effort = m.reasoning_effort.as_deref();
     let effort = effort.or(kwargs.reasoning_effort.as_deref());
     let switch = kwargs.enable_thinking.or(kwargs.thinking);
-    let (think, effort) =
+    let (mut think, mut effort) =
         tessera_chat::choose_effort(switch, effort, model.default_effort.as_deref());
+    unframe_guided(guided_format, parser, &mut think, &mut effort);
     let clear_thinking = match (kwargs.clear_thinking, kwargs.preserve_thinking) {
-        (Some(clear), Some(preserve)) if clear == preserve => {
+        (Some(c), Some(p)) if c == p => {
             return Err(bad(
                 "`clear_thinking` and `preserve_thinking` contradict each other",
                 "chat_template_kwargs",
             ));
         }
-        (Some(clear), _) => Some(clear),
-        (None, Some(preserve)) => Some(!preserve),
-        (None, None) => None,
+        (Some(c), _) => Some(c),
+        (None, p) => p.map(|p| !p),
     };
     let options = RenderOptions {
         think,
@@ -187,23 +206,6 @@ fn render(
     let off = think == Some(false) && *choice == ToolChoice::Auto;
     let budget = skip_thinking(model, (off, !tools.is_empty()), &mut prompt, asked);
     Ok((prompt, images, budget))
-}
-
-/// The prompt's call opener, with the tool name as data.
-pub(crate) fn data_prefix(
-    model: &Model,
-    parser: Option<&ResponseParser>,
-    name: Option<&str>,
-    open: &str,
-) -> Result<String, Refusal> {
-    let (Some(name), Some(chat), Some(parser)) = (name, model.chat.as_ref(), parser) else {
-        return Ok(open.to_string());
-    };
-    let name = chat
-        .data(name)
-        .map_err(|e| bad(e.to_string(), "tool_choice"))?;
-    let cannot = || bad("this model cannot force a tool call", "tool_choice");
-    parser.call_prefix(Some(&name)).ok_or_else(cannot)
 }
 
 /// Skips thinking when off. Gives the thinking budget.
@@ -372,7 +374,15 @@ fn tokenize(slot: &Slot, body: &[u8]) -> Response {
         let tokens = match wire::parse(m, body)? {
             Tokenize::Prompt { prompt, .. } => m.tokens.encode(&prompt),
             Tokenize::Chat { messages, .. } => {
-                let text = render(m, messages, true, &ToolChoice::Auto, None, &mut None)?.0;
+                let text = render(
+                    m,
+                    messages,
+                    (true, false),
+                    &ToolChoice::Auto,
+                    None,
+                    &mut None,
+                )?
+                .0;
                 m.tokens.encode_chat(&text)
             }
         };
