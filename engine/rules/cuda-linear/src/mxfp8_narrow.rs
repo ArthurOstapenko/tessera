@@ -1,14 +1,15 @@
 //! Warp-split-K narrow and multi-output MXFP8 CUDA decode GEMV.
 
+use crate::mxfp8_decode::check_bounds;
 use crate::{MatmulSite, match_matmul, plain_bf16};
 use tessera_device::{Backend, cuda_rule, io_defs, needs};
-use tessera_graph::{Order, Stage};
+use tessera_graph::{Op, Order, Stage};
 use tessera_linear::gemv_epilogue;
 use tessera_linear::io::x_accepts;
 use tessera_lower::form::{Load as Stored, writable};
 use tessera_lower::module::Target;
 use tessera_lower::{
-    Arg, Draft, GUESS, Kernel, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T, Term, Tree,
+    Arg, Draft, GUESS, Kernel, Launch, Load, Ops, Read, Shape, Source, Step, T, Term, Tree,
     load_key,
 };
 
@@ -48,7 +49,7 @@ tessera_lower::knob_table! {
     work = self.total_n() * self.k,
     guess = GUESS * 0.1,
     order = Order::PerConfig,
-    needs = kernel_needs(self),
+    needs = needs(Backend::Cuda, self.smem(), self.cfg[0] * 32),
     accepts = kernel_accepts,
     emits = x_accepts(self.y_bf16, form),
     emits_at = output >= self.count as usize || x_accepts(self.y_bf16, form),
@@ -56,18 +57,7 @@ tessera_lower::knob_table! {
     launches = kernel_launches,
     shape = kernel_shape(self),
     load = kernel_load,
-    load_key = load_key((
-        self.count,
-        self.ns,
-        self.k,
-        self.x_bf16,
-        self.y_bf16,
-        self.epi,
-        self.warps,
-        self.min_blocks,
-        self.load_hint,
-        self.unroll,
-    )),
+    load_key = load_key(((self.count, self.ns, self.k), (self.x_bf16, self.y_bf16, self.epi.0, self.epi.1, self.cfg))),
 )]
 struct Mxfp8Gemv {
     count: u8,
@@ -75,13 +65,10 @@ struct Mxfp8Gemv {
     k: usize,
     x_bf16: bool,
     y_bf16: bool,
-    epi: u8,
-    ep_a: f32,
-    ep_b: f32,
-    warps: usize,
-    min_blocks: usize,
-    load_hint: usize,
-    unroll: usize,
+    // (mode, mid_bf16_mask, ep_a, ep_b)
+    epi: (u8, u8, f32, f32),
+    // [warps, min_blocks, load_hint, unroll]
+    cfg: [usize; 4],
     form: &'static dyn Stored,
 }
 
@@ -89,65 +76,52 @@ impl Mxfp8Gemv {
     fn total_n(self) -> usize {
         self.ns[..self.count as usize].iter().sum()
     }
-}
-
-fn kernel_needs(k: &Mxfp8Gemv) -> Needs {
-    let extra = if k.count == 1 { k.warps * 4 } else { 4096 };
-    needs(Backend::Cuda, k.warps * 268 * 4 + extra, k.warps * 32)
-}
-
-fn kernel_accepts(k: &Mxfp8Gemv, input: usize, form: &dyn Stored) -> bool {
-    match input {
-        0 => plain_bf16(form) == Some(k.x_bf16),
-        i if i <= k.count as usize => form.name() == k.form.name(),
-        _ => false,
+    fn smem(self) -> usize {
+        self.cfg[0] * 268 * 4 + [4096, self.cfg[0] * 4][usize::from(self.count == 1)]
     }
 }
 
+fn kernel_accepts(k: &Mxfp8Gemv, input: usize, form: &dyn Stored) -> bool {
+    input == 0 && plain_bf16(form) == Some(k.x_bf16)
+        || (1..=k.count as usize).contains(&input) && form.name() == k.form.name()
+}
+
 fn kernel_source(k: &Mxfp8Gemv) -> Source {
-    let (entry, w, b, u) = match k.count {
+    let (e, w, b, u) = match k.count {
         1 => ("tessera_mxfp8_narrow", "MN_WARPS", "MN_BLK", "MN_UNROLL"),
         2 => ("tessera_mxfp8_multi2", "MM_WARPS", "MM_BLK", "MM_UNROLL"),
         _ => ("tessera_mxfp8_multi3", "MM_WARPS", "MM_BLK", "MM_UNROLL"),
     };
-    let base = [
-        (w, k.warps),
-        (b, k.min_blocks),
-        ("MN_LOAD", k.load_hint),
-        (u, k.unroll),
-    ];
-    let mut defs = io_defs(base, k.x_bf16, k.y_bf16, false);
-    if k.epi != 0 {
-        defs.push(("MN_EPI", usize::from(k.epi)));
+    let [nw, nb, nl, nu] = k.cfg;
+    let mut defs = io_defs(
+        [(w, nw), (b, nb), ("MN_LOAD", nl), (u, nu)],
+        k.x_bf16,
+        k.y_bf16,
+        false,
+    );
+    defs.extend(k.k.is_multiple_of(1024).then_some(("MN_K1024", 1)));
+    if k.epi.0 != 0 {
+        defs.push(("MN_EPI", usize::from(k.epi.0)));
+        defs.extend((k.epi.1 != 0).then_some(("MN_MID_BF16", usize::from(k.epi.1))));
     }
-    cuda_source_with(entry, defs)
+    cuda_source_with(e, defs)
 }
 
 fn kernel_shape(k: &Mxfp8Gemv) -> Shape {
-    let grid_x = if k.count > 1 {
-        k.total_n() / k.warps
-    } else {
-        k.ns[0]
-    };
-    Shape::grid((grid_x, 1), k.warps * 32)
+    let gx = [k.ns[0], k.total_n() / k.cfg[0]][usize::from(k.count > 1)];
+    Shape::grid((gx, 1), k.cfg[0] * 32)
 }
 
 fn kernel_launches(k: &Mxfp8Gemv, step: &Step) -> Vec<Launch> {
     let c = k.count as usize;
     let mut args = Vec::with_capacity(2 + 3 * c);
     args.push(step.read(0));
-    for i in 0..c {
-        args.push(step.read(1 + i));
-    }
-    for i in 0..c {
-        args.push(if c == 1 { step.out() } else { step.out_at(i) });
-    }
-    for i in 0..c {
-        args.push(Arg::count(k.ns[i]));
-    }
+    args.extend((0..c).map(|i| step.read(1 + i)));
+    args.extend((0..c).map(|i| if c == 1 { step.out() } else { step.out_at(i) }));
+    args.extend(k.ns[..c].iter().map(|&n| Arg::count(n)));
     args.push(Arg::count(k.k));
-    if k.epi != 0 {
-        args.extend([Arg::value(&k.ep_a), Arg::value(&k.ep_b)]);
+    if k.epi.0 != 0 {
+        args.extend([Arg::value(&k.epi.2), Arg::value(&k.epi.3)]);
     }
     vec![Launch {
         args,
@@ -156,190 +130,242 @@ fn kernel_launches(k: &Mxfp8Gemv, step: &Step) -> Vec<Launch> {
 }
 
 fn kernel_load(k: &Mxfp8Gemv, _: usize) -> Option<Load> {
-    let c = k.count as usize;
-    let total_n = k.total_n();
-    let x_w = if k.x_bf16 { 2 } else { 4 };
-    let y_w = if k.y_bf16 { 2 } else { 4 };
-    let threads = k.warps * 32;
-    let (groups, trips, shared, width, reads) = if c == 1 {
+    let (c, total_n, w) = (k.count as usize, k.total_n(), k.cfg[0]);
+    let (x_w, y_w) = (if k.x_bf16 { 2 } else { 4 }, if k.y_bf16 { 2 } else { 4 });
+    let (xl, sh) = if c == 1 {
+        (8.0, 1.0)
+    } else {
+        (8.0 / w as f64, w as f64)
+    };
+    // Issued load count, L2 bytes amortize broadcast x.
+    let (loads, width) = (2.0625 + xl, (33.0 + x_w as f64 / sh) / (2.0625 + xl));
+    let held = [56.0, 80.0, 72.0, 80.0][usize::from(c > 1) * 2 + usize::from(!k.x_bf16)];
+    let (groups, trips, shared, reads) = if c == 1 {
+        let t = (k.k as f64 / (w * 1024) as f64).max(0.25);
         (
             total_n,
-            (k.k as f64 / (k.warps * 1024) as f64).max(1.0),
+            t,
             2.0,
-            48.0,
             vec![k.form.bytes(total_n * k.k) as f64, (k.k * x_w) as f64],
         )
     } else {
-        let mut r = Vec::with_capacity(1 + c);
-        r.push((k.k * x_w) as f64);
-        for &n in &k.ns[..c] {
-            r.push(k.form.bytes(n * k.k) as f64);
-        }
-        (total_n / k.warps, (k.k / 1024) as f64, 3.0, 16.0, r)
+        let mut r = vec![(k.k * x_w) as f64];
+        r.extend(k.ns[..c].iter().map(|&n| k.form.bytes(n * k.k) as f64));
+        let extra = usize::from(k.k & 512 != 0) + usize::from(k.k & 256 != 0);
+        let t = (k.k as f64 / 1024.0).max(0.25);
+        (total_n / w, t, 3.0 + 0.5 * extra as f64 / t, r)
     };
     Some(Load {
-        threads: groups * threads,
-        group: threads,
+        threads: groups * w * 32,
+        group: w * 32,
         trips,
         trip: Ops {
             float: 40.0,
             int: 48.0,
-            loads: 3.0,
+            loads,
             width,
             fresh: 1.0,
             shared,
+            held,
             e4m3: 32.0,
             ..Ops::default()
         },
         reads,
         written: (total_n * y_w) as f64,
         flight: 512.0,
-        ..Load::default()
+        group_bytes: k.smem() as f64,
     })
 }
 
-fn row1<'a>(tree: &'a Tree<'_>) -> Target<'a> {
-    Target {
-        rows: 1,
-        chip: &tree.chip,
+fn narrow_mid_bf16(tree: &Tree, at: T, mat: T, mode: u32) -> Option<u8> {
+    if mode == 0 {
+        return Some(0);
     }
+    let scale = matches!(tree.node(at).term, Term::Stage(Stage::Scale(_)));
+    let act = if scale { tree.node(at).args[0] } else { at };
+    let mut m = if scale {
+        u8::from(plain_bf16(tree.node(act).form)?) << 2
+    } else {
+        0
+    };
+    let pre = tree.node(act).args[0];
+    if pre != mat {
+        m |= u8::from(plain_bf16(tree.node(pre).form)?) << 1;
+    }
+    Some(m | u8::from(plain_bf16(tree.node(mat).form)?))
 }
 
 fn propose_narrow(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let y_bf16 = plain_bf16(writable(tree.node(at).form))?;
     let (mat, mode, ep_a, ep_b) = gemv_epilogue(tree, at)?;
-    let site = match_matmul(tree, mat, "mxfp8", 1024)?;
-    if site.m != 1 || site.n == 0 {
+    let s = match_matmul(tree, mat, "mxfp8", 256)?;
+    let tune = NarrowTune::at(
+        &tree.knobs,
+        Target {
+            rows: 1,
+            chip: &tree.chip,
+        },
+    );
+    if s.m != 1
+        || s.n == 0
+        || s.n > tune.max_narrow_n().min(i32::MAX as usize)
+        || s.k < tune.min_narrow_k()
+    {
         return None;
     }
-    let tune = NarrowTune::at(&tree.knobs, row1(tree));
-    if site.n > tune.max_narrow_n() || site.k < tune.min_narrow_k() {
-        return None;
-    }
-    let chunks = site.k / 1024;
-    let kernel = Mxfp8Gemv {
+    check_bounds(1, s.n, s.k)?;
+    let mid = narrow_mid_bf16(tree, at, mat, mode)?;
+    let cfg = [
+        tune.warps().min(s.k.div_ceil(1024)).max(1),
+        tune.min_blocks(),
+        tune.load_hint(),
+        tune.unroll(),
+    ];
+    let k = Mxfp8Gemv {
         count: 1,
-        ns: [site.n, 0, 0],
-        k: site.k,
-        x_bf16: site.x_bf16,
+        ns: [s.n, 0, 0],
+        k: s.k,
+        x_bf16: s.x_bf16,
         y_bf16,
-        epi: mode as u8,
-        ep_a,
-        ep_b,
-        warps: tune.warps().min(chunks).max(1),
-        min_blocks: tune.min_blocks(),
-        load_hint: tune.load_hint(),
-        unroll: tune.unroll(),
-        form: site.form,
+        epi: (mode as u8, mid, ep_a, ep_b),
+        cfg,
+        form: s.form,
     };
-    Some(vec![Draft::new(kernel, [site.x_t, site.w_t], site.n)])
+    Some(vec![Draft::new(k, [s.x_t, s.w_t], s.n)])
+}
+
+fn is_epi(term: &Term) -> bool {
+    matches!(term, Term::Stage(Stage::Add | Stage::Mul | Stage::Act(_)))
 }
 
 fn feeds_epilogue(tree: &Tree, t: T) -> bool {
-    if tree.root(t) {
-        return false;
-    }
-    let mut readers = ((t.0 + 1)..tree.len() as u32)
+    let mut r = ((t.0 + 1)..tree.len() as u32)
         .map(T)
         .filter(|&u| tree.node(u).args.contains(&t));
-    let (Some(u), None) = (readers.next(), readers.next()) else {
-        return false;
+    !tree.root(t) && matches!((r.next(), r.next()), (Some(u), None) if is_epi(&tree.node(u).term))
+}
+
+fn find_multi_group(tree: &Tree, at: T, head: &MatmulSite, w: usize) -> Option<Vec<(T, T, usize)>> {
+    let (base, cmp) = (head.x_t.0 + 1, tree.compute_at(at));
+    let is_sib = |id: u32| {
+        let (t, n) = (T(id), tree.node(T(id)));
+        if n.term != Term::Op(Op::Matmul) || n.args.first() != Some(&head.x_t) {
+            return None;
+        }
+        let s = match_matmul(tree, t, "mxfp8", 256)?;
+        (s.m == 1
+            && s.n > 0
+            && s.n.is_multiple_of(w)
+            && (s.k, s.x_bf16, s.y_bf16) == (head.k, head.x_bf16, head.y_bf16)
+            && tree.compute_at(t) == cmp)
+            .then_some((t, s.w_t, s.n))
     };
-    matches!(
-        tree.node(u).term,
-        Term::Stage(Stage::Add | Stage::Mul | Stage::Act(_))
-    )
-}
-
-type SiblingGroup = (MatmulSite, Vec<(T, T, usize)>);
-
-fn match_multi_head(tree: &Tree, at: T, warps: usize) -> Option<MatmulSite> {
-    let first = match_matmul(tree, at, "mxfp8", 1024)?;
-    (first.m == 1 && first.n > 0 && first.n.is_multiple_of(warps) && !feeds_epilogue(tree, at))
-        .then_some(first)
-}
-
-fn pairable(tree: &Tree, first: &MatmulSite, at: T, t: T, warps: usize) -> Option<MatmulSite> {
-    let s = match_matmul(tree, t, "mxfp8", 1024)?;
-    if s.x_t != first.x_t
-        || s.m != 1
-        || s.k != first.k
-        || (s.x_bf16, s.y_bf16) != (first.x_bf16, first.y_bf16)
-        || s.n == 0
-        || !s.n.is_multiple_of(warps)
-        || tree.compute_at(t) != tree.compute_at(at)
-        || feeds_epilogue(tree, t)
-    {
+    let mut raw: Vec<_> = (base..at.0).filter_map(is_sib).collect();
+    if raw.is_empty() {
         return None;
     }
-    let (early, late) = if at.0 < t.0 { (at, t) } else { (t, at) };
-    if tree.outputs.iter().any(|(o, _)| *o == early)
-        || ((early.0 + 1)..late.0).any(|u| tree.node(T(u)).args.contains(&early))
-    {
-        return None;
+    raw.push((at, head.w_t, head.n));
+    raw.extend(((at.0 + 1)..tree.len() as u32).filter_map(is_sib));
+    let mut slot = vec![u32::MAX; tree.len() - base as usize];
+    for (i, &(t, _, _)) in raw.iter().enumerate() {
+        slot[(t.0 - base) as usize] = i as u32;
     }
-    Some(s)
-}
-
-fn find_siblings(tree: &Tree, at: T, warps: usize) -> Option<SiblingGroup> {
-    let first = match_multi_head(tree, at, warps)?;
-    let mut group = vec![(at, first.w_t, first.n)];
-    for i in ((first.x_t.0 + 1)..at.0).rev() {
-        let t = T(i);
-        if let Some(s) = pairable(tree, &first, at, t, warps) {
-            group.push((t, s.w_t, s.n));
-            if group.len() == 3 {
-                break;
+    let mut meta = vec![(u32::MAX, 0u8, false); raw.len()];
+    for id in base..tree.len() as u32 {
+        for &a in &tree.node(T(id)).args {
+            if a.0 >= base && slot[(a.0 - base) as usize] != u32::MAX {
+                let m = &mut meta[slot[(a.0 - base) as usize] as usize];
+                if m.0 == u32::MAX {
+                    (m.0, m.1) = (id, 1);
+                } else if m.0 != id {
+                    m.1 = 2;
+                }
             }
         }
     }
-    let total_n: usize = group.iter().map(|&(_, _, n)| n).sum();
-    (group.len() >= 2 && total_n >= MIN_MULTI_N).then_some((first, group))
-}
-
-pub(crate) fn has_multi_sibling(tree: &Tree, at: T) -> bool {
-    let warps = MultiTune::at(&tree.knobs, row1(tree)).warps();
-    let Some(first) = match_multi_head(tree, at, warps) else {
-        return false;
-    };
-    ((first.x_t.0 + 1)..tree.len() as u32).any(|i| {
-        let t = T(i);
-        t != at
-            && pairable(tree, &first, at, t, warps).is_some_and(|s| first.n + s.n >= MIN_MULTI_N)
-    })
+    for &(o, _) in &tree.outputs {
+        if o.0 >= base && slot[(o.0 - base) as usize] != u32::MAX {
+            meta[slot[(o.0 - base) as usize] as usize].2 = true;
+        }
+    }
+    let sibs: Vec<_> = raw
+        .into_iter()
+        .zip(meta)
+        .filter(|&((t, _, _), (f, r, _))| tree.root(t) || r != 1 || !is_epi(&tree.node(T(f)).term))
+        .map(|((t, wt, n), (f, _, o))| (t, wt, n, f, o))
+        .collect();
+    let mut av: Vec<usize> = Vec::with_capacity(2);
+    for (hi, &(t, wt, n, f, is_o)) in sibs.iter().enumerate() {
+        av.retain(|&j| sibs[j].3 >= t.0);
+        let nx = hi + 1 < sibs.len()
+            && !is_o
+            && f >= sibs[hi + 1].0.0
+            && av.iter().all(|&j| sibs[j].3 >= sibs[hi + 1].0.0);
+        if av.len() == 2 || (av.len() == 1 && !nx) {
+            let tot = av
+                .iter()
+                .rev()
+                .try_fold(n, |a, &j| a.checked_add(sibs[j].2));
+            let ok = tot.is_some_and(|m| {
+                m >= MIN_MULTI_N
+                    && m / w <= i32::MAX as usize
+                    && check_bounds(1, m, head.k).is_some()
+            });
+            if t == at {
+                let mut g = vec![(t, wt, n)];
+                g.extend(av.iter().rev().map(|&j| (sibs[j].0, sibs[j].1, sibs[j].2)));
+                return ok.then_some(g);
+            }
+            if ok {
+                av.clear();
+                continue;
+            }
+            if av.len() == 2 {
+                av.remove(0);
+            }
+        }
+        if t == at {
+            return None;
+        }
+        if !is_o {
+            av.push(hi);
+        }
+    }
+    None
 }
 
 fn propose_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let tune = MultiTune::at(&tree.knobs, row1(tree));
-    let warps = tune.warps();
-    let (first, group) = find_siblings(tree, at, warps)?;
-    let mut ns = [0usize; 3];
-    let mut reads = Vec::with_capacity(1 + group.len());
-    reads.push(Read::Node(first.x_t));
-    for (idx, &(_, w, n)) in group.iter().enumerate() {
-        ns[idx] = n;
-        reads.push(Read::Node(w));
+    let tgt = Target {
+        rows: 1,
+        chip: &tree.chip,
+    };
+    let (tune, head) = (
+        MultiTune::at(&tree.knobs, tgt),
+        match_matmul(tree, at, "mxfp8", 256)?,
+    );
+    let w = tune.warps();
+    if head.m != 1 || head.n == 0 || !head.n.is_multiple_of(w) || feeds_epilogue(tree, at) {
+        return None;
     }
-    let kernel = Mxfp8Gemv {
+    let group = find_multi_group(tree, at, &head, w)?;
+    let (mut ns, mut reads) = ([0usize; 3], vec![Read::Node(head.x_t)]);
+    for (i, &(_, wt, n)) in group.iter().enumerate() {
+        (ns[i], _) = (n, reads.push(Read::Node(wt)));
+    }
+    let k = Mxfp8Gemv {
         count: group.len() as u8,
         ns,
-        k: first.k,
-        x_bf16: first.x_bf16,
-        y_bf16: first.y_bf16,
-        epi: 0,
-        ep_a: 1.0,
-        ep_b: 1.0,
-        warps,
-        min_blocks: tune.min_blocks(),
-        load_hint: tune.load_hint(),
-        unroll: tune.unroll(),
-        form: first.form,
+        k: head.k,
+        x_bf16: head.x_bf16,
+        y_bf16: head.y_bf16,
+        epi: (0, 0, 1.0, 1.0),
+        cfg: [w, tune.min_blocks(), tune.load_hint(), tune.unroll()],
+        form: head.form,
     };
-    let mut draft = Draft::new(kernel, reads, ns[0]);
-    for &(t, _, n) in &group[1..] {
-        draft = draft.also(t, n);
-    }
-    Some(vec![draft])
+    let d = group[1..]
+        .iter()
+        .fold(Draft::new(k, reads, ns[0]), |d, &(t, _, n)| d.also(t, n));
+    Some(vec![d])
 }
 
 cuda_rule!("cuda_gemv_mxfp8_narrow", propose_narrow);

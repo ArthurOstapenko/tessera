@@ -1,9 +1,7 @@
 // Narrow MXFP8 decode GEMV, one block per output row.
-
 #include <tessera/1/core>
 #include <tessera/1/mma>
 #include "linear_util.cuh"
-
 #ifndef MN_WARPS
 #define MN_WARPS 8u
 #endif
@@ -19,6 +17,9 @@
 #ifndef MN_EPI
 #define MN_EPI 0u
 #endif
+#ifndef MN_MID_BF16
+#define MN_MID_BF16 0u
+#endif
 #ifndef MM_WARPS
 #define MM_WARPS 8u
 #endif
@@ -28,118 +29,142 @@
 #ifndef MM_UNROLL
 #define MM_UNROLL 4u
 #endif
-
 namespace mn {
-
 using namespace tessera;
-
-TESSERA_FN uint4 ld_evict4(const void* p, u64 pol) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    uint4 v;
-    asm volatile("ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
-                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-                 : "l"(p), "l"(pol));
-    return v;
-#else
-    (void)pol;
-    return lu_ld_nc4(p);
-#endif
-}
-
 TESSERA_FN uint4 ld4(const void* p, u64 pol) {
 #if MN_LOAD == 1
-    (void)pol;
-    return lu_ld_cs4(p);
+    (void)pol; return lu_ld_cs4(p);
 #elif MN_LOAD == 2
-    return ld_evict4(p, pol);
+    return lu_ld_evict4(p, pol);
 #else
-    (void)pol;
-    return lu_ld_nc4(p);
+    (void)pol; return lu_ld_nc4(p);
 #endif
 }
-
+#if !defined(MN_K1024)
+TESSERA_FN uint2 ld2(const void* p, u64 pol) {
+#if MN_LOAD == 1
+    (void)pol; uint2 v; asm("ld.global.cs.v2.u32 {%0,%1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(p)); return v;
+#elif MN_LOAD == 2 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint2 v; asm("ld.global.L1::no_allocate.L2::cache_hint.v2.u32 {%0,%1}, [%2], %3;" : "=r"(v.x), "=r"(v.y) : "l"(p), "l"(pol)); return v;
+#else
+    (void)pol; return __ldg(reinterpret_cast<const uint2*>(p));
+#endif
+}
+TESSERA_FN void load_tail512(u32* s, const u8* p, bool a16, u32 lane, u64 pol) {
+    *reinterpret_cast<uint4*>(s + (lane << 2u)) = ld4(p + (lane << 4u), pol);
+    if (lane < (a16 ? 1u : 2u)) *reinterpret_cast<uint4*>(s + 128u + (lane << 2u)) = ld4(p + 512u + (lane << 4u), pol);
+}
+TESSERA_FN void load_tail256(u32* s, const u8* p, bool a16, u32 lane, u64 pol) {
+    if (lane < (a16 ? 16u : 17u)) *reinterpret_cast<uint4*>(s + (lane << 2u)) = ld4(p + (lane << 4u), pol);
+    if (a16 && lane == 0u) *reinterpret_cast<uint2*>(s + 64u) = ld2(p + 256u, pol);
+}
+#endif
+struct RowPtr {
+    const u8* w0_a; u32* sm_u32; u8* sm_u8; u32 tail_lanes; bool align16;
+    TESSERA_FN RowPtr(const u8* w, u32* sm, u32 row, u32 k) {
+        u64 off = u64(row) * u64(k >> 5u) * 33ull;
+#if defined(MN_K1024)
+        align16 = true; w0_a = w + off; sm_u32 = sm; tail_lanes = 2u;
+#else
+        align16 = (off & 15ull) == 0ull; w0_a = w + (align16 ? off : (off - 8ull));
+        sm_u32 = align16 ? sm : (sm + 2u); tail_lanes = align16 ? 2u : 3u;
+#endif
+        sm_u8 = reinterpret_cast<u8*>(sm_u32);
+    }
+    TESSERA_FN void load_chunk(u32* sm, u32 ch, u32 lane, u64 pol) const {
+        const u8* p = w0_a + u64(ch) * 1056ull;
+        *reinterpret_cast<uint4*>(sm + (lane << 2u)) = ld4(p + (lane << 4u), pol);
+        *reinterpret_cast<uint4*>(sm + 128u + (lane << 2u)) = ld4(p + 512u + (lane << 4u), pol);
+        if (lane < tail_lanes) *reinterpret_cast<uint4*>(sm + 256u + (lane << 2u)) = ld4(p + 1024u + (lane << 4u), pol);
+    }
+};
 TESSERA_FN u32 unaligned_u32(const u32* s, u32 byte_off) {
-    u32 w = byte_off >> 2u;
-    u32 sh = (byte_off & 3u) << 3u;
+    u32 w = byte_off >> 2u, sh = (byte_off & 3u) << 3u, out;
     if (sh == 0u) return s[w];
-    u32 out;
     asm("shf.r.clamp.b32 %0, %1, %2, %3;" : "=r"(out) : "r"(s[w]), "r"(s[w + 1u]), "r"(sh));
     return out;
 }
-
-TESSERA_FN float mxfp8_dot(float acc, const u32* sm_u32, const u8* sm_u8, float4 xv, u32 step,
-                           u32 lane) {
-    u32 b_off = ((step << 2u) + (lane >> 3u)) * 33u;
-    u32 eb = sm_u8[b_off];
-    float sc = __uint_as_float(eb == 0u ? 0x00400000u : (eb << 23u));
+TESSERA_FN float r_bf16(float v) { return __uint_as_float(u32(mma::f32_to_bf16(v)) << 16u); }
+TESSERA_FN float mxfp8_dot(float acc, const u32* sm_u32, const u8* sm_u8, float4 xv, u32 step, u32 lane) {
+    u32 b_off = ((step << 2u) + (lane >> 3u)) * 33u, eb = sm_u8[b_off];
+    float sc = lu_e8m0(eb);
     u32 qw = unaligned_u32(sm_u32, b_off + 1u + ((lane & 7u) << 2u));
-    u32 h0 = mma::e4m3x2_to_f16x2(static_cast<u16>(qw));
-    u32 h1 = mma::e4m3x2_to_f16x2(static_cast<u16>(qw >> 16u));
-    float d = fmaf(mma::f16_to_f32(h0 & 0xFFFFu), xv.x,
-                   fmaf(mma::f16_to_f32(h0 >> 16u), xv.y,
-                        fmaf(mma::f16_to_f32(h1 & 0xFFFFu), xv.z,
-                             mma::f16_to_f32(h1 >> 16u) * xv.w)));
+    float2 w0 = mma::e4m3x2_to_f32x2(qw), w1 = mma::e4m3x2_to_f32x2(qw >> 16u);
+    float d = fmaf(w0.x, xv.x, fmaf(w0.y, xv.y, fmaf(w1.x, xv.z, w1.y * xv.w)));
+    if (!isfinite(d) && eb != 0xFFu) {
+        float p = 0x1.0p-12f;
+        d = fmaf(w0.x * p, xv.x, fmaf(w0.y * p, xv.y, fmaf(w1.x * p, xv.z, (w1.y * p) * xv.w)));
+        if (eb <= 242u) sc = lu_e8m0(eb + 12u); else d *= 4096.0f;
+    }
     return fmaf(sc, d, acc);
 }
-
-template <u32 WARPS>
-TESSERA_FN void stage_x(u32* x_h, const mma::x_t* x, u32 base) {
-    constexpr u32 THREADS = WARPS * 32u;
-    for (u32 t = threadIdx.x; t < 256u; t += THREADS) {
-        *reinterpret_cast<float4*>(x_h + (t << 2u)) = mma::load_x4(x + base + (t << 2u));
-    }
-    if constexpr (THREADS > 32u) prim::block_sync();
-    else __syncwarp();
+template <u32 STEPS, u32 UNROLL = STEPS>
+TESSERA_FN float dot_sm(float acc, const RowPtr& rp, const float* x_f, u32 lane) {
+#pragma unroll UNROLL
+    for (u32 s = 0u; s < STEPS; s++) acc = mxfp8_dot(acc, rp.sm_u32, rp.sm_u8, *reinterpret_cast<const float4*>(x_f + (s << 7u) + (lane << 2u)), s, lane);
+    return acc;
 }
-
+template <u32 STEPS, u32 UNROLL = STEPS>
+TESSERA_FN float dot_g(float acc, const RowPtr& rp, const mma::x_t* x, u32 xb, u32 lane) {
+#pragma unroll UNROLL
+    for (u32 s = 0u; s < STEPS; s++) acc = mxfp8_dot(acc, rp.sm_u32, rp.sm_u8, mma::load_x4(x + xb + (s << 7u) + (lane << 2u)), s, lane);
+    return acc;
+}
+template <u32 WARPS>
+TESSERA_FN void stage_x(u32* x_h, const mma::x_t* x, u32 base, u32 count = 256u) {
+    constexpr u32 THREADS = WARPS * 32u;
+    for (u32 t = threadIdx.x; t < count; t += THREADS) *reinterpret_cast<float4*>(x_h + (t << 2u)) = mma::load_x4(x + base + (t << 2u));
+    if constexpr (THREADS > 32u) prim::block_sync(); else __syncwarp();
+}
 template <u32 WARPS>
 TESSERA_FN void multi_run(const mma::x_t* x, const u8* w, mma::y_t* out, u32 row, u32 n, u32 k) {
-    __shared__ __align__(16) u32 x_h[1024];
-    __shared__ __align__(16) u32 sm_buf[WARPS][268];
-    u32 warp = threadIdx.x >> 5u;
-    u32 lane = threadIdx.x & 31u;
-    u32 chunks = k >> 10u;
+    __shared__ __align__(16) u32 x_h[1024], sm_buf[WARPS][268];
+    u32 warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u, chunks = k >> 10u, *sm_u32 = sm_buf[warp];
     bool live = row < n;
-    const u8* w0 = w + u64(row) * u64(k >> 5u) * 33ull;
-    u32* sm_u32 = sm_buf[warp];
-    u8* sm_u8 = reinterpret_cast<u8*>(sm_u32);
+    RowPtr rp(w, sm_u32, row, k);
     u64 pol = (MN_LOAD == 2u) ? lu_evict_pol() : 0ull;
-    float acc = 0.0f;
-    uint4 cur0, cur1, cur2;
+    float acc = 0.0f; uint4 cur0, cur1, cur2;
     auto prefetch = [&](u32 ch) {
-        const u8* p = w0 + u64(ch) * 1056ull;
-        cur0 = ld4(p + (lane << 4u), pol);
-        cur1 = ld4(p + 512u + (lane << 4u), pol);
-        if (lane < 2u) cur2 = ld4(p + 1024u + (lane << 4u), pol);
+        const u8* p = rp.w0_a + u64(ch) * 1056ull;
+        cur0 = ld4(p + (lane << 4u), pol); cur1 = ld4(p + 512u + (lane << 4u), pol); if (lane < rp.tail_lanes) cur2 = ld4(p + 1024u + (lane << 4u), pol);
     };
     if (live && chunks > 0u) prefetch(0u);
     const float* x_f = reinterpret_cast<const float*>(x_h);
     for (u32 ch = 0u; ch < chunks; ch++) {
         stage_x<WARPS>(x_h, x, ch << 10u);
         if (live) {
-            *reinterpret_cast<uint4*>(sm_u32 + (lane << 2u)) = cur0;
-            *reinterpret_cast<uint4*>(sm_u32 + 128u + (lane << 2u)) = cur1;
-            if (lane < 2u) *reinterpret_cast<uint4*>(sm_u32 + 256u + (lane << 2u)) = cur2;
-            __syncwarp();
-            if (ch + 1u < chunks) prefetch(ch + 1u);
-#pragma unroll MM_UNROLL
-            for (u32 step = 0u; step < 8u; step++) {
-                float4 xv = *reinterpret_cast<const float4*>(x_f + (step << 7u) + (lane << 2u));
-                acc = mxfp8_dot(acc, sm_u32, sm_u8, xv, step, lane);
-            }
+            *reinterpret_cast<uint4*>(sm_u32 + (lane << 2u)) = cur0; *reinterpret_cast<uint4*>(sm_u32 + 128u + (lane << 2u)) = cur1;
+            if (lane < rp.tail_lanes) *reinterpret_cast<uint4*>(sm_u32 + 256u + (lane << 2u)) = cur2;
+            __syncwarp(); if (ch + 1u < chunks) prefetch(ch + 1u);
+            acc = dot_sm<8u, MM_UNROLL>(acc, rp, x_f, lane);
         }
         if constexpr (WARPS > 1u) prim::block_sync();
     }
-    if (live) {
-        float s = lu_warp_sum(acc);
-        if (lane == 0u) mma::store_y(out, row, s);
+#if !defined(MN_K1024)
+    if ((k & 512u) != 0u) {
+        stage_x<WARPS>(x_h, x, chunks << 10u, 128u);
+        if (live) {
+            load_tail512(sm_u32, rp.w0_a + u64(chunks) * 1056ull, rp.align16, lane, pol);
+            __syncwarp();
+            acc = dot_sm<4u>(acc, rp, x_f, lane);
+        }
+        if constexpr (WARPS > 1u) {
+            if ((k & 256u) != 0u) prim::block_sync();
+        }
     }
+    if ((k & 256u) != 0u) {
+        stage_x<WARPS>(x_h, x, (chunks << 10u) + (k & 512u), 64u);
+        if (live) {
+            load_tail256(sm_u32, rp.w0_a + u64(chunks) * 1056ull + ((k & 512u) ? 528ull : 0ull), rp.align16, lane, pol);
+            __syncwarp();
+            acc = dot_sm<2u>(acc, rp, x_f, lane);
+        }
+    }
+#endif
+    if (live) { float s = lu_warp_sum(acc); if (lane == 0u) mma::store_y(out, row, s); }
 }
-
 }  // namespace mn
-
 using namespace tessera;
-
 extern "C" __global__ __launch_bounds__(MN_WARPS * 32u, MN_BLK) void tessera_mxfp8_narrow(
     const mma::x_t* x, const u8* w, mma::y_t* out, u32 n, u32 k
 #if MN_EPI != 0
@@ -148,82 +173,60 @@ extern "C" __global__ __launch_bounds__(MN_WARPS * 32u, MN_BLK) void tessera_mxf
 ) {
     __shared__ __align__(16) u32 sm_buf[MN_WARPS][268];
     __shared__ float part[MN_WARPS];
-    u32 row = blockIdx.x;
+    u32 row = blockIdx.x, warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u, chunks = k >> 10u;
     if (row >= n) return;
-    u32 warp = threadIdx.x >> 5u;
-    u32 lane = threadIdx.x & 31u;
-    u32 chunks = k >> 10u;
-    const u8* w0 = w + u64(row) * u64(k >> 5u) * 33ull;
-    u32* sm_u32 = sm_buf[warp];
-    u8* sm_u8 = reinterpret_cast<u8*>(sm_u32);
-    u64 pol = (MN_LOAD == 2u) ? lu_evict_pol() : 0ull;
-    float acc = 0.0f;
+    u32* sm_u32 = sm_buf[warp]; mn::RowPtr rp(w, sm_u32, row, k); u64 pol = (MN_LOAD == 2u) ? lu_evict_pol() : 0ull; float acc = 0.0f;
     for (u32 ch = warp; ch < chunks; ch += MN_WARPS) {
         if (ch >= MN_WARPS) __syncwarp();
-        const u8* p = w0 + u64(ch) * 1056ull;
-        *reinterpret_cast<uint4*>(sm_u32 + (lane << 2u)) = mn::ld4(p + (lane << 4u), pol);
-        *reinterpret_cast<uint4*>(sm_u32 + 128u + (lane << 2u)) =
-            mn::ld4(p + 512u + (lane << 4u), pol);
-        if (lane < 2u) {
-            *reinterpret_cast<uint4*>(sm_u32 + 256u + (lane << 2u)) =
-                mn::ld4(p + 1024u + (lane << 4u), pol);
-        }
+        rp.load_chunk(sm_u32, ch, lane, pol); __syncwarp(); acc = mn::dot_g<8u, MN_UNROLL>(acc, rp, x, ch << 10u, lane);
+    }
+#if !defined(MN_K1024)
+    if ((k & 512u) != 0u && warp == (chunks % MN_WARPS)) {
         __syncwarp();
-        u32 x_base = ch << 10u;
-#pragma unroll MN_UNROLL
-        for (u32 step = 0u; step < 8u; step++) {
-            float4 xv = mma::load_x4(x + x_base + (step << 7u) + (lane << 2u));
-            acc = mn::mxfp8_dot(acc, sm_u32, sm_u8, xv, step, lane);
-        }
+        mn::load_tail512(sm_u32, rp.w0_a + u64(chunks) * 1056ull, rp.align16, lane, pol);
+        __syncwarp();
+        acc = mn::dot_g<4u>(acc, rp, x, chunks << 10u, lane);
     }
-    float ws = lu_warp_sum(acc);
-    if (lane == 0u) part[warp] = ws;
-    prim::block_sync();
-    if (threadIdx.x == 0u) {
-        float s = 0.0f;
-#pragma unroll
-        for (u32 wi = 0u; wi < MN_WARPS; wi++) s += part[wi];
-#if MN_EPI == 1
-        float v = ep_a * s;
-        s = v / (1.0f + expf(-v));
-#elif MN_EPI == 2
-        s = ep_b / (1.0f + expf(-(ep_a * s)));
+    if ((k & 256u) != 0u && warp == ((chunks + ((k >> 9u) & 1u)) % MN_WARPS)) {
+        __syncwarp();
+        mn::load_tail256(sm_u32, rp.w0_a + u64(chunks) * 1056ull + ((k & 512u) ? 528ull : 0ull), rp.align16, lane, pol);
+        __syncwarp();
+        acc = mn::dot_g<2u>(acc, rp, x, (chunks << 10u) + (k & 512u), lane);
+    }
 #endif
-        mma::store_y(out, row, s);
-    }
+    float ws = lu_warp_sum(acc); if (lane == 0u) part[warp] = ws;
+    prim::block_sync();
+    if (threadIdx.x != 0u) return;
+    float s = 0.0f;
+#pragma unroll
+    for (u32 wi = 0u; wi < MN_WARPS; wi++) s += part[wi];
+#if MN_MID_BF16 & 1u
+    s = mn::r_bf16(s);
+#endif
+#if MN_EPI != 0
+    float v = ep_a * s;
+#if MN_MID_BF16 & 2u
+    v = mn::r_bf16(v);
+#endif
+#if MN_EPI == 1
+    s = v / (1.0f + expf(-v));
+#elif MN_EPI == 2
+    s = 1.0f / (1.0f + expf(-v));
+#if MN_MID_BF16 & 4u
+    s = mn::r_bf16(s);
+#endif
+    s = ep_b * s;
+#endif
+#endif
+    mma::store_y(out, row, s);
 }
-
-// Multi-output streaming MXFP8 decode GEMV for 2 sibling projections.
 extern "C" __global__ __launch_bounds__(MM_WARPS * 32u, MM_BLK) void tessera_mxfp8_multi2(
-    const mma::x_t* x, const u8* w0, const u8* w1, mma::y_t* y0, mma::y_t* y1, u32 n0, u32 n1,
-    u32 k) {
-    u32 row0 = blockIdx.x * MM_WARPS;
-    u32 warp = threadIdx.x >> 5u;
-    bool first = row0 < n0;
-    mn::multi_run<MM_WARPS>(x, first ? w0 : w1, first ? y0 : y1,
-                            (first ? row0 : row0 - n0) + warp, first ? n0 : n1, k);
+    const mma::x_t* x, const u8* w0, const u8* w1, mma::y_t* y0, mma::y_t* y1, u32 n0, u32 n1, u32 k) {
+    u32 row0 = blockIdx.x * MM_WARPS, warp = threadIdx.x >> 5u; bool a = row0 < n0;
+    mn::multi_run<MM_WARPS>(x, a ? w0 : w1, a ? y0 : y1, (a ? row0 : row0 - n0) + warp, a ? n0 : n1, k);
 }
-
-// Multi-output streaming MXFP8 decode GEMV for 3 sibling projections.
 extern "C" __global__ __launch_bounds__(MM_WARPS * 32u, MM_BLK) void tessera_mxfp8_multi3(
-    const mma::x_t* x, const u8* w0, const u8* w1, const u8* w2, mma::y_t* y0, mma::y_t* y1,
-    mma::y_t* y2, u32 n0, u32 n1, u32 n2, u32 k) {
-    u32 row0 = blockIdx.x * MM_WARPS;
-    u32 warp = threadIdx.x >> 5u;
-    const u8* w = w2;
-    mma::y_t* y = y2;
-    u32 n = n2;
-    u32 base = row0 - n0 - n1;
-    if (row0 < n0) {
-        w = w0;
-        y = y0;
-        n = n0;
-        base = row0;
-    } else if (row0 < n0 + n1) {
-        w = w1;
-        y = y1;
-        n = n1;
-        base = row0 - n0;
-    }
-    mn::multi_run<MM_WARPS>(x, w, y, base + warp, n, k);
+    const mma::x_t* x, const u8* w0, const u8* w1, const u8* w2, mma::y_t* y0, mma::y_t* y1, mma::y_t* y2, u32 n0, u32 n1, u32 n2, u32 k) {
+    u32 row0 = blockIdx.x * MM_WARPS, warp = threadIdx.x >> 5u; bool a = row0 < n0, b = !a && row0 < n0 + n1;
+    mn::multi_run<MM_WARPS>(x, a ? w0 : (b ? w1 : w2), a ? y0 : (b ? y1 : y2), (a ? row0 : (b ? row0 - n0 : row0 - n0 - n1)) + warp, a ? n0 : (b ? n1 : n2), k);
 }
