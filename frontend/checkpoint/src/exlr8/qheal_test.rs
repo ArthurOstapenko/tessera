@@ -1,6 +1,7 @@
 //! Tests single-file safetensors manifests, qheal overrides and checksums.
 
 use crate::exlr8::{self, Release};
+use crate::exlr8_fixture::write_meta;
 use crate::exlr8_fixture::{
     Tensor, bf16_bytes, floats, halves, i64s, make_qheal_release, ramp, record, serve, serve_with,
     u64s, write, write_qheal, xxh64,
@@ -123,27 +124,88 @@ fn check_qheal_dense(dir: &Path) {
 
 fn check_qheal_single(dir: &Path) {
     let key = "model.language_model.layers.0.norm.weight";
+    let f3 = |k, v: &[f32]| (k, "F32", vec![v.len()], floats(v));
     write(
         &dir.join("dense/exlr8-dense.safetensors"),
-        &[(key, "F32", vec![2], floats(&[1.0, 2.0]))],
+        &[f3(key, &[1.0, 2.0])],
     );
     write(
         &dir.join("dense/exlr8-vocab.safetensors"),
-        &[("norm.weight", "F32", vec![1], floats(&[1.0]))],
+        &[f3("norm.weight", &[1.0])],
     );
-    write_qheal(
-        dir,
-        "qh",
-        &[("format", "exlr8-v4-manifest"), ("manifest", "{}")],
-        &[(
-            "dense.L000.norm.weight",
-            "F32",
-            vec![2],
-            floats(&[5.0, 6.0]),
-        )],
-    );
+    let m = dir.join("manifests/exlr8-manifest-m.safetensors");
+    let meta = [("format", "exlr8-v4-manifest"), ("manifest", "{}")];
+    let ts = [
+        f3("dense.L000.norm.weight", &[5.0, 6.0]),
+        f3("vocab.norm.weight", &[7.0]),
+    ];
+    write_meta(&m, &meta, &ts);
     let rel = exlr8::open_manifest(dir, None).unwrap();
     assert_eq!(rel.floats(key).unwrap(), [5.0, 6.0]);
+    assert_eq!(rel.floats("model.norm.weight").unwrap(), [7.0]);
+}
+
+fn check_whole_manifest(dir: &Path) {
+    let (l, n) = ("model.llm.layers.0.norm.weight", "model.llm.norm.weight");
+    let q = "model.llm.attn_res.output_query";
+    let bf = |k, v: &[f32]| (k, "BF16", vec![v.len()], bf16_bytes(v));
+    let f3 = |k, v: &[f32]| (k, "F32", vec![v.len()], floats(v));
+    let base = [
+        bf(l, &[1.0, 2.0]),
+        bf(n, &[1.0, 1.0]),
+        f3(q, &[0.5, 0.5]),
+        f3("model.llm.layers.0.err_k", &[0.0]),
+        f3("model.llm.layers.0.heldout_tokens", &[0.0]),
+        f3("model.llm.layers.0.__pad0", &[0.0]),
+    ];
+    write(&dir.join("model-nonexperts.safetensors"), &base);
+    write(&dir.join("experts/exlr8-layer-000.index.safetensors"), &[]);
+    let meta = [("format", "exlr8-v4-manifest"), ("manifest", "{}")];
+    let put = |name, ts: &[Tensor]| {
+        let p = dir.join(format!("manifests/exlr8-manifest-{name}.safetensors"));
+        write_meta(&p, &meta, ts);
+        p
+    };
+    let ok = put(
+        "m",
+        &[
+            bf("dense.L000.norm.weight", &[3.0, 4.0]),
+            bf("vocab.model.llm.norm.weight", &[5.0, 6.0]),
+            f3("vocab.model.llm.attn_res.output_query", &[7.0, 8.0]),
+        ],
+    );
+    let rel = Release::open(dir).manifest("m").unwrap();
+    assert_eq!(rel.floats(l).unwrap(), [3.0, 4.0]);
+    assert_eq!(rel.floats(n).unwrap(), [5.0, 6.0]);
+    assert_eq!(Offer::packed(&rel, n).unwrap(), bf16_bytes(&[5.0, 6.0]));
+    assert_eq!(rel.floats(q).unwrap(), [7.0, 8.0]);
+    assert_eq!(rel.raw_location(q).unwrap().unwrap().path, ok);
+    let bad = |name, ts: &[Tensor], msg| {
+        put(name, ts);
+        let err = Release::open(dir).manifest(name).err().unwrap().to_string();
+        assert!(err.contains(msg), "{name}: {err}");
+    };
+    let dup = [
+        bf("dense.L000.norm.weight", &[3.0, 4.0]),
+        bf("vocab.model.llm.layers.0.norm.weight", &[5.0, 6.0]),
+    ];
+    bad("dup", &dup, "duplicate manifest override");
+    for (name, key, msg) in [
+        (
+            "miss",
+            "vocab.missing.weight",
+            "absent from model-nonexperts.safetensors",
+        ),
+        ("err", "vocab.model.llm.layers.0.err_k", "not an eligible"),
+        (
+            "held",
+            "vocab.model.llm.layers.0.heldout_tokens",
+            "not an eligible",
+        ),
+        ("pad", "vocab.model.llm.layers.0.__pad0", "not an eligible"),
+    ] {
+        bad(name, &[f3(key, &[1.0])], msg);
+    }
 }
 
 fn check_qheal_remote(dir: &Path) {
@@ -764,9 +826,72 @@ fn qheal_manifest() {
     check_xxh64_vectors();
     check_qheal_dense(&main);
     check_qheal_single(&dir.join("single"));
+    check_whole_manifest(&dir.join("whole"));
     check_qheal_remote(&main);
     check_qheal_bad(&main);
     check_corrupt_base(&dir.join("corrupt"));
     check_malformed_record(&dir.join("malformed"));
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Needs `TESSERA_K56_SAMPLES`: K5 and K6 mul1-f16 encodes and weights.
+#[test]
+#[ignore]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the sample directory comes from the caller"
+)]
+fn encoder_weights_match() {
+    use super::format::{codes, halves as read_halves, record};
+    use super::qheal::View;
+    use tessera_engine::trellis::rotated;
+    let dir = std::env::var("TESSERA_K56_SAMPLES").unwrap();
+    let names = [
+        "self_attn.o_proj",
+        "self_attn.q_b_proj",
+        "self_attn.q_a_proj",
+        "self_attn.kv_a_proj_with_mqa",
+    ];
+    for k in [5, 6] {
+        let open = |what: &str| {
+            File::open(&Path::new(&dir).join(format!("k{k}-{what}-044.safetensors"))).unwrap()
+        };
+        let (file, dw) = (open("exlr8-dense"), open("dw"));
+        for name in names {
+            let f = View::plain(&file);
+            let r = record(f, name).unwrap();
+            let side = |s: &str| read_halves(f, &format!("{name}.{s}")).unwrap();
+            let got = rotated(
+                &codes(f, name).unwrap(),
+                r.inp,
+                r.out,
+                &side("suh"),
+                &side("svh"),
+            );
+            let want: Vec<u16> = dw
+                .bytes(&format!("model.layers.44.{name}.weight"))
+                .unwrap()
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| u16::from_le_bytes(*b))
+                .collect();
+            let rms = (got.iter().map(|x| x * x).sum::<f32>() / got.len() as f32).sqrt();
+            let (mut wrong, mut worst) = (0usize, 0f32);
+            for (x, w) in got.iter().zip(&want) {
+                let b = x.to_bits();
+                let ulps = (i32::from(((b + 0x7FFF + ((b >> 16) & 1)) >> 16) as u16)
+                    - i32::from(*w))
+                .abs();
+                wrong += usize::from(ulps > 0);
+                if ulps > 1 {
+                    worst = worst.max((x - f32::from_bits(u32::from(*w) << 16)).abs() / rms);
+                }
+            }
+            assert!(
+                wrong * 1000 < want.len() && worst < 1e-5,
+                "K{k} {name}: {wrong} {worst}"
+            );
+        }
+    }
 }

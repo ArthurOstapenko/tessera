@@ -1,6 +1,7 @@
 //! Device buffers for held state, and pinned KV page copies.
 
-use tessera_gpukit::device::{Device, DeviceBuffer};
+use std::sync::Arc;
+use tessera_gpukit::device::{Device, DeviceBuffer, QueueFence};
 use tessera_lower::Plan;
 use tessera_lower::form::Load;
 use tessera_run::Error;
@@ -12,12 +13,14 @@ pub(crate) fn alloc_buf<D: Device>(
     unified: bool,
     bytes: usize,
     holds: Holds,
+    fence: &Arc<QueueFence>,
 ) -> Result<DeviceBuffer<D>, Error> {
     let buffer = match holds {
         Holds::Weights | Holds::Control if unified => DeviceBuffer::pinned(ctx, bytes)?,
         Holds::Kept => DeviceBuffer::kept(ctx, bytes)?,
         _ => DeviceBuffer::alloc(ctx, bytes)?,
-    };
+    }
+    .with_fence(Arc::clone(fence));
     buffer.zero()?;
     Ok(buffer)
 }

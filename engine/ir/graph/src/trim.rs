@@ -182,7 +182,7 @@ fn rowwise(op: &Op, j: usize, arg: &TensorType) -> bool {
         Op::View(View::Reshape(_) | View::Concat) => true,
         Op::View(View::Slice { axis, .. } | View::Expand { axis, .. }) => *axis != 0,
         Op::View(View::Permute(p)) => p.first() == Some(&0),
-        Op::Select(Select::Take | Select::TopK { .. }) => true,
+        Op::Select(Select::Take | Select::TopK { .. } | Select::Balance { .. }) => true,
         Op::Select(Select::Gather) => j == 1,
         Op::Matmul => j == 0 || arg.rank() >= 3,
         Op::Attend(a) => j != 1 && j != 2 && (a.sinks_arg() != Some(j) || arg.rank() > 1),

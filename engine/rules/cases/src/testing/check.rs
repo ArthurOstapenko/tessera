@@ -57,6 +57,12 @@ pub struct Parity {
     pub ran: usize,
     /// Other chips whose plan lacks the wanted step.
     pub foreign: Vec<String>,
+    /// Live device architecture that ran parity.
+    pub live_arch: String,
+    /// Worst output diff across runs and calls.
+    pub diff: Option<f32>,
+    /// Tolerance bound paired with the worst diff.
+    pub bound: Option<f32>,
 }
 
 /// Parity on each matching run.
@@ -104,9 +110,15 @@ pub fn parity(case: &Case, g: &Graph, runs: &[Settings]) -> Result<Parity, Strin
                     runner.replan(plan).map_err(|e| format!("replan: {e}"))?;
                 }
                 reverse_pages(runner.as_mut())?;
-                compare(runner.as_mut(), call, tol).map_err(|e| format!("call {i}: {e}"))?;
+                let (d, b) =
+                    compare(runner.as_mut(), call, tol).map_err(|e| format!("call {i}: {e}"))?;
+                if done.diff.is_none_or(|prev| d >= prev) {
+                    done.diff = Some(d);
+                    done.bound = Some(b);
+                }
             }
         }
+        done.live_arch.clone_from(&dev.platform.arch);
         done.ran += 1;
     }
     Ok(done)
@@ -123,12 +135,13 @@ fn load(exe: &mut dyn Run, feeds: &Feeds) -> Result<(), String> {
 }
 
 /// Runs one call and checks each output.
-fn compare(exe: &mut dyn Run, feeds: &CallFeeds, tol: Tol) -> Result<(), String> {
+fn compare(exe: &mut dyn Run, feeds: &CallFeeds, tol: Tol) -> Result<(f32, f32), String> {
     let views: Vec<_> = feeds.inputs.iter().map(Tensor::view).collect();
     let got = exe.run(&views).map_err(|e| format!("run: {e}"))?;
     if got.len() != feeds.want.len() {
         return Err(format!("{} outputs, want {}", got.len(), feeds.want.len()));
     }
+    let mut worst = (0.0f32, tol.abs);
     for (i, (g_out, w_out)) in got.iter().zip(&feeds.want).enumerate() {
         let (diff, bound) = match (g_out.indices(), w_out.indices()) {
             (Ok(a), Ok(b)) if a == b => (0.0, tol.abs),
@@ -141,8 +154,11 @@ fn compare(exe: &mut dyn Run, feeds: &CallFeeds, tol: Tol) -> Result<(), String>
         if diff.is_nan() || diff >= bound {
             return Err(format!("output {i} off by {diff:e}, bound {bound:e}"));
         }
+        if diff >= worst.0 {
+            worst = (diff, bound);
+        }
     }
-    Ok(())
+    Ok(worst)
 }
 
 /// Writes each page table in reverse, against identity pages.

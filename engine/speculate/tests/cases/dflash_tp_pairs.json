@@ -1,0 +1,59 @@
+[
+  {
+    "name": "toy",
+    "model": {"family": "decoder", "context": {"rows": 24}, "taps": [1, 2], "tied": false},
+    "drafter": {"kind": "dflash", "variant": "toy"},
+    "seeds": [61, 67],
+    "modes": ["single"],
+    "ranked": {"moe_tp": false},
+    "side": {"chunk": {"rows": 3}},
+    "asks": [{"prompt": [2, 6, 1], "max_tokens": 7}, {"prompt": [4, 1, 5, 3, 7, 2, 8], "max_tokens": 7}],
+    "want": {
+      "kernels": ["all_reduce", "all_gather"],
+      "sharded": ["fc", "q", "k", "v", "o", "gate", "up", "down", "head"]
+    }
+  },
+  {
+    "name": "dflash2",
+    "model": {"family": "decoder", "context": {"rows": 24}, "taps": [1, 2], "tied": false},
+    "drafter": {"kind": "dflash", "variant": "dflash2"},
+    "seeds": [61, 71],
+    "modes": ["single"],
+    "ranked": {"moe_tp": false},
+    "side": {"chunk": {"rows": 3}},
+    "asks": [{"prompt": [2, 6, 1], "max_tokens": 7}, {"prompt": [4, 1, 5, 3, 7, 2, 8], "max_tokens": 7}],
+    "want": {
+      "kernels": ["all_reduce", "all_gather"],
+      "sharded": ["fc", "q", "k", "v", "o", "gate", "up", "down", "head"]
+    }
+  },
+  {
+    "name": "kfly",
+    "model": {"family": "decoder", "context": {"rows": 24}, "taps": [1, 2], "tied": false},
+    "drafter": {"kind": "dflash", "variant": "kfly", "causal": true},
+    "seeds": [61, 73],
+    "modes": ["single"],
+    "ranked": {"moe_tp": false},
+    "side": {"chunk": {"rows": 3}},
+    "asks": [{"prompt": [2, 6, 1], "max_tokens": 7}, {"prompt": [4, 1, 5, 3, 7, 2, 8], "max_tokens": 7}],
+    "want": {
+      "kernels": ["all_reduce", "all_gather"],
+      "sharded": ["fc", "q", "k", "v", "o", "gate", "up", "down"],
+      "whole": ["head"]
+    }
+  },
+  {
+    "name": "dspark",
+    "model": {"family": "decoder", "context": {"rows": 24}, "taps": [1, 2], "tied": false},
+    "drafter": {"kind": "dflash", "variant": "dspark"},
+    "seeds": [61, 79],
+    "modes": ["single"],
+    "ranked": {"moe_tp": false},
+    "side": {"chunk": {"rows": 3}},
+    "asks": [{"prompt": [2, 6, 1], "max_tokens": 7}, {"prompt": [4, 1, 5, 3, 7, 2, 8], "max_tokens": 7}],
+    "want": {
+      "kernels": ["all_reduce", "all_gather"],
+      "sharded": ["fc", "q", "k", "v", "o", "gate", "up", "down", "head"]
+    }
+  }
+]

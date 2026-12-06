@@ -168,7 +168,7 @@ fn split_launches(k: &PickedTrellisSplit, step: &Step) -> Vec<Launch> {
         down: s.rows,
         threads: THREADS,
     };
-    let su = step.read(if s.turned { 3 } else { 0 });
+    let su = s.read_su(step, 3);
     let args = vec![
         step.read(0),
         step.read(1),
@@ -277,7 +277,7 @@ fn reduce_launches(k: &PickedTrellisReduce, step: &Step) -> Vec<Launch> {
     let mut args = vec![
         step.read(0),
         step.read(1),
-        step.read(turned * 2),
+        s.read_sv(step, 2),
         step.read(extra),
         step.out(),
     ];

@@ -1,0 +1,18 @@
+{
+  "repo": "ibm-granite/granite-3.1-1b-a400m-instruct",
+  "revision": "0da7a48b0276d500ce5922fd2b33944091fc6c09",
+  "license": "apache-2.0",
+  "files": {
+    "config.json": "f1b64813debfabeb9cc20f1a13ed8248da6774fe54e532d19912d4b3f2ab335d",
+    "generation_config.json": "df006c64ad35b18712527cb5130a7a13a4d8a7c5c23653feea59be88e2e2a4ca",
+    "tokenizer_config.json": "ab17e0d532ecf47e9d8451939dd81f25dd98c5fba4b6742584549bbf9c1f06b9"
+  },
+  "transformers_version": "5.26.0",
+  "rendered": {
+    "rendered/simple.txt": {
+      "input": "fixtures/chat/simple.json",
+      "sha256": "0b052abdfe35bc245b1193de88bccb9c400c088a721855a99a52f14ad4f163da",
+      "clock": "2026-03-04T10:00:00+00:00[UTC]"
+    }
+  }
+}

@@ -7,90 +7,10 @@ use crate::{KeptInfo, Loaded, Output, Plan, Share, Slot, Step, pack_shape};
 use std::collections::BTreeMap;
 use tessera_graph::DType;
 use tessera_steps::hazard::{COMM_LANE, overlaps};
+use tessera_steps::{Scratch, slot_span as span};
 
 /// A last use that never comes: weights, inputs and outputs.
 const FOREVER: usize = usize::MAX;
-
-/// Byte alignment for every sub-allocated slot.
-const ALIGN: usize = 256;
-
-/// Aligned byte span of a slot.
-fn span(bytes: usize) -> usize {
-    bytes.max(1).next_multiple_of(ALIGN)
-}
-
-/// Free byte ranges in one zone's scratch arena.
-struct Scratch {
-    buffer: u32,
-    size: usize,
-    /// Disjoint, sorted, coalesced `[start, end)` ranges.
-    free: Vec<(usize, usize)>,
-}
-
-impl Scratch {
-    fn new(buffer: u32) -> Self {
-        Self {
-            buffer,
-            size: 0,
-            free: Vec::new(),
-        }
-    }
-
-    /// Best-fit free range, else tail extension or growth.
-    fn alloc(&mut self, bytes: usize) -> usize {
-        let need = span(bytes);
-        let mut best: Option<(usize, usize)> = None;
-        for (i, &(lo, hi)) in self.free.iter().enumerate() {
-            let len = hi - lo;
-            if len >= need && best.is_none_or(|(_, b)| len < b) {
-                best = Some((i, len));
-            }
-        }
-        if let Some((i, len)) = best {
-            let (lo, hi) = self.free[i];
-            if len == need {
-                self.free.remove(i);
-            } else {
-                self.free[i] = (lo + need, hi);
-            }
-            return lo;
-        }
-        if let Some(&(lo, hi)) = self.free.last()
-            && hi == self.size
-        {
-            self.free.pop();
-            self.size = lo + need;
-            return lo;
-        }
-        let lo = self.size;
-        self.size += need;
-        lo
-    }
-
-    /// A range past every other, free or used.
-    fn fresh(&mut self, bytes: usize) -> usize {
-        let lo = self.size;
-        self.size += span(bytes);
-        lo
-    }
-
-    /// Returns a range and coalesces adjacent holes.
-    fn free(&mut self, start: usize, bytes: usize) {
-        let mut lo = start;
-        let mut hi = start + span(bytes);
-        let mut pos = self.free.partition_point(|&(s, _)| s < lo);
-        if pos > 0 && self.free[pos - 1].1 == lo {
-            pos -= 1;
-            lo = self.free[pos].0;
-            self.free.remove(pos);
-        }
-        if pos < self.free.len() && self.free[pos].0 == hi {
-            hi = self.free[pos].1;
-            self.free.remove(pos);
-        }
-        self.free.insert(pos, (lo, hi));
-    }
-}
 
 struct Buffers<'a> {
     s: &'a Selected,
@@ -98,6 +18,8 @@ struct Buffers<'a> {
     slots: Vec<Option<Slot>>,
     /// Per value: the position of its last reader.
     last: Vec<usize>,
+    /// Per value: the position of its last writer.
+    last_write: Vec<usize>,
     /// Execution lane for each step in `order`.
     lanes: Vec<u8>,
     /// Temp values freed at a later join step.
@@ -125,10 +47,14 @@ pub fn assign_waves(s: &Selected, order: &[usize]) -> Plan {
 }
 
 fn assign_with(s: &Selected, order: &[usize], waves: bool) -> Plan {
-    let mut last = vec![0; s.values.len()];
+    let (mut last, mut last_write) = (vec![0; s.values.len()], vec![0; s.values.len()]);
     for (at, &i) in order.iter().enumerate() {
-        for v in &s.ops[i].reads {
-            last[v.0 as usize] = at;
+        let op = &s.ops[i];
+        for &v in &op.reads {
+            last[s.base_val(v).0 as usize] = at;
+        }
+        for &v in std::iter::once(&op.write).chain(&op.also) {
+            last_write[s.base_val(v).0 as usize] = at;
         }
     }
     // Keep overlapped comm inputs live until compute joins.
@@ -144,8 +70,9 @@ fn assign_with(s: &Selected, order: &[usize], waves: bool) -> Plan {
             .enumerate()
             .find_map(|(d, &j)| {
                 let later = &s.ops[j];
-                let reads_out = later.reads.contains(&op.write)
-                    || op.also.iter().any(|w| later.reads.contains(w));
+                let reads_out = std::iter::once(op.write)
+                    .chain(op.also.iter().copied())
+                    .any(|w| later.reads.iter().any(|r| s.base_val(*r) == s.base_val(w)));
                 (!later.kernel.crosses() && reads_out).then_some(at + 1 + d)
             })
             .unwrap_or(FOREVER);
@@ -157,10 +84,11 @@ fn assign_with(s: &Selected, order: &[usize], waves: bool) -> Plan {
             continue;
         }
         lanes[at] = COMM_LANE;
-        for v in &op.reads {
-            if join > last[v.0 as usize] {
-                last[v.0 as usize] = join;
-                extended[v.0 as usize] = true;
+        for &v in &op.reads {
+            let bv = s.base_val(v).0 as usize;
+            if join > last[bv] {
+                last[bv] = join;
+                extended[bv] = true;
             }
         }
     }
@@ -169,13 +97,13 @@ fn assign_with(s: &Selected, order: &[usize], waves: bool) -> Plan {
             last[v] = FOREVER;
         }
     }
-    for (v, _) in &s.outputs {
-        last[v.0 as usize] = FOREVER;
+    for &(v, _) in &s.outputs {
+        last[s.base_val(v).0 as usize] = FOREVER;
     }
     // A commit reads its step's inputs again.
     for op in s.ops.iter().filter(|op| op.kernel.commit().is_some()) {
-        for v in &op.reads {
-            last[v.0 as usize] = FOREVER;
+        for &v in &op.reads {
+            last[s.base_val(v).0 as usize] = FOREVER;
         }
     }
     let mut deferred = vec![Vec::new(); order.len()];
@@ -184,7 +112,10 @@ fn assign_with(s: &Selected, order: &[usize], waves: bool) -> Plan {
         if extended[v]
             && end < order.len()
             && s.values[v].home == Home::Temp
-            && !s.ops[order[end]].reads.contains(&val)
+            && !s.ops[order[end]]
+                .reads
+                .iter()
+                .any(|r| s.base_val(*r) == val)
         {
             deferred[end].push(val);
         }
@@ -200,6 +131,7 @@ fn assign_with(s: &Selected, order: &[usize], waves: bool) -> Plan {
         plan,
         slots: vec![None; s.values.len()],
         last,
+        last_write,
         lanes,
         deferred,
         scratch: BTreeMap::new(),
@@ -219,8 +151,26 @@ fn assign_with(s: &Selected, order: &[usize], waves: bool) -> Plan {
         b.kept_bufs[slot.buffer as usize] = true;
     }
     b.pack_control();
+    let mut defined = vec![false; s.values.len()];
+    for &v in &s.inputs {
+        defined[v.0 as usize] = true;
+    }
+    let mut prev_layer: Option<&str> = None;
     for (at, &i) in order.iter().enumerate() {
+        let cur_layer = Step::layer_tag(s.ops[i].site.as_deref());
+        if let (Some(a), Some(c)) = (prev_layer, cur_layer)
+            && a != c
+        {
+            b.record_layer_live(at, &defined);
+        }
+        if cur_layer.is_some() {
+            prev_layer = cur_layer;
+        }
         b.step(at, i);
+        defined[s.ops[i].write.0 as usize] = true;
+        for &v in &s.ops[i].also {
+            defined[v.0 as usize] = true;
+        }
     }
     b.flush_wave();
     b.commits();
@@ -242,7 +192,21 @@ impl Buffers<'_> {
     }
 
     fn slot(&self, v: Val) -> Slot {
-        self.slots[v.0 as usize].expect("written before it is read")
+        let val = self.s.values[v.0 as usize];
+        let Home::Slice(of, skip) = val.home else {
+            return self.slots[v.0 as usize].expect("written before it is read");
+        };
+        let mut s = self.slots[of.0 as usize].expect("base written before slice");
+        (s.offset, s.len, s.dims, s.shape) = (s.at(skip), val.len, val.dims, val.shape);
+        s
+    }
+
+    fn write_slot(&mut self, v: Val) -> Slot {
+        let of = self.s.base_val(v);
+        if self.slots[of.0 as usize].is_none() {
+            self.alloc_scratch(of);
+        }
+        self.slot(v)
     }
 
     /// Packs whole and sharded weights into separate arenas per zone.
@@ -253,7 +217,7 @@ impl Buffers<'_> {
             match value.home {
                 Home::Weight(w) => items.push((value.zone, shared, w, None, v)),
                 Home::Part(w, p) => items.push((value.zone, shared, w, Some(p), v)),
-                Home::Kept { .. } | Home::Input(_) | Home::Temp => {}
+                Home::Kept { .. } | Home::Input(_) | Home::Temp | Home::Slice(..) => {}
             }
         }
         items.sort_unstable();
@@ -538,6 +502,39 @@ impl Buffers<'_> {
         self.kept_bufs.get(slot.buffer as usize) == Some(&true)
     }
 
+    /// Records exact SSA-live transient spans before step `at`.
+    fn record_layer_live(&mut self, at: usize, defined: &[bool]) {
+        let step_idx = self.plan.steps.len();
+        let mut raw: Vec<(u32, usize, usize)> = Vec::new();
+        for (v, val) in self.s.values.iter().enumerate() {
+            if !defined[v] || self.last[v] < at {
+                continue;
+            }
+            if !matches!(val.home, Home::Temp | Home::Input(_)) {
+                continue;
+            }
+            if let Some(slot) = self.slots[v]
+                && slot.bytes() > 0
+            {
+                raw.push((slot.buffer, slot.offset, slot.offset + slot.bytes()));
+            }
+        }
+        raw.sort_unstable();
+        let mut merged: Vec<(u32, usize, usize)> = Vec::with_capacity(raw.len());
+        for (buf, lo, hi) in raw {
+            if let Some(last) = merged.last_mut()
+                && last.0 == buf
+                && lo <= last.1 + last.2
+            {
+                let end = (last.1 + last.2).max(hi);
+                last.2 = end - last.1;
+            } else {
+                merged.push((buf, lo, hi - lo));
+            }
+        }
+        self.plan.layer_live.push((step_idx, merged));
+    }
+
     /// True when `op` cannot share the active wave.
     fn breaks_wave(&self, at: usize, i: usize, reads: &[Slot], dying: &[bool]) -> bool {
         if !self.waves || self.plan.steps.len() <= self.wave_start {
@@ -593,7 +590,7 @@ impl Buffers<'_> {
         let dying: Vec<bool> = op
             .reads
             .iter()
-            .map(|v| self.last[v.0 as usize] == at)
+            .map(|v| self.last[self.s.base_val(*v).0 as usize] == at)
             .collect();
         if self.breaks_wave(at, i, &reads, &dying) {
             self.flush_wave();
@@ -628,18 +625,9 @@ impl Buffers<'_> {
             }
             reads[0]
         } else {
-            // Kept rows have their slot already.
-            let held = self.slots[op.write.0 as usize];
-            held.unwrap_or_else(|| self.alloc_scratch(op.write))
+            self.write_slot(op.write)
         };
-        let mut also: Vec<Slot> = op
-            .also
-            .iter()
-            .map(|&v| {
-                let held = self.slots[v.0 as usize];
-                held.unwrap_or_else(|| self.alloc_scratch(v))
-            })
-            .collect();
+        let mut also: Vec<Slot> = op.also.iter().map(|&v| self.write_slot(v)).collect();
         if op.counters > 0 {
             let cnt = self.plan.counters.expect("counters buffer");
             also.push(Slot::floats(cnt.buffer, op.counters));
@@ -658,20 +646,21 @@ impl Buffers<'_> {
             index_table: self.plan.index_table,
         });
         for (k, v) in op.reads.iter().enumerate() {
-            let repeat = op.reads[..k].contains(v);
-            if dying[k] && Some(*v) != kept && !repeat {
-                self.release_scratch(self.slot(*v));
+            let bv = self.s.base_val(*v);
+            let repeat = op.reads[..k].iter().any(|p| self.s.base_val(*p) == bv);
+            if dying[k] && Some(bv) != kept && !repeat {
+                self.release_scratch(self.slot(bv));
             }
         }
-        // Unread temporary outputs free immediately after this step.
-        if self.last[op.write.0 as usize] <= at
-            && self.s.values[op.write.0 as usize].home == Home::Temp
-        {
-            self.release_scratch(write);
-        }
-        for &v in &op.also {
-            if self.last[v.0 as usize] <= at && self.s.values[v.0 as usize].home == Home::Temp {
-                self.release_scratch(self.slot(v));
+        // Unread temporary outputs free after their last writer.
+        for &v in std::iter::once(&op.write).chain(&op.also) {
+            let bv = self.s.base_val(v);
+            let bi = bv.0 as usize;
+            if self.last[bi] <= at
+                && self.last_write[bi] == at
+                && self.s.values[bi].home == Home::Temp
+            {
+                self.release_scratch(self.slot(bv));
             }
         }
         let deferred = std::mem::take(&mut self.deferred[at]);

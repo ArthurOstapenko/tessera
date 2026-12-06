@@ -1,0 +1,15 @@
+[
+  {
+    "name": "dual_tp",
+    "model": {},
+    "drafter": {"kind": "dual", "unnormed": true},
+    "seeds": [31, 37, 41],
+    "modes": ["single"],
+    "ranked": {"moe_tp": false},
+    "side": {"chunk": {"rows": 3}},
+    "asks": [
+      {"prompt": [2, 6, 1], "max_tokens": 10},
+      {"prompt": [4, 1, 5, 3, 2, 7, 1], "max_tokens": 10}
+    ]
+  }
+]

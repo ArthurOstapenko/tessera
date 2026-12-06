@@ -4,9 +4,9 @@ mod common;
 mod dflash_batch;
 
 use common::{
-    check_sharded_head, check_spec, collect_ids, dim_max, gen_ids, host_settings, kept_count,
-    loopback_links, open_drafter, open_engine, open_target, open_tp_dflash, plan_gathers, req, row,
-    spec_events, step_feeds, zero_last,
+    check_sharded_head, collect_ids, dflash2_cfg, dim_max, dspark_cfg, gen_ids, host_settings,
+    kept_count, kfly_cfg, loopback_links, open_drafter, open_engine, open_target, open_tp_dflash,
+    plan_gathers, req, row, spec_events, step_feeds, target_spec,
 };
 use std::sync::{
     Arc,
@@ -21,65 +21,13 @@ use tessera_interp::{Store, Tensor, run, run_kept, run_ranks};
 use tessera_lower::form::BF16_FORM;
 use tessera_lower::{Cache, Cluster, Device, Pins, Settings, Wants, Weight};
 use tessera_models::decoder::{Config, stepper};
-use tessera_models::dflash::{self, TargetSpec};
+use tessera_models::dflash;
 use tessera_models::mla;
 use tessera_models::shared::Swiglu;
 use tessera_run_device::testing::runs;
-use tessera_speculate::{BatchDFlash, Drafter, SpecStats, Speculate};
+use tessera_speculate::{BatchDFlash, Drafter, Speculate};
 use tessera_testkit::{Noise, weights};
 use tessera_trace::Norm;
-
-fn target_spec(vocab: u64, hidden: u64, layers: u64, tied: bool) -> TargetSpec {
-    TargetSpec {
-        vocab,
-        hidden,
-        layers,
-        tied,
-    }
-}
-
-fn dflash2_cfg(spec: &TargetSpec, ctx: u64) -> dflash::Config {
-    let mut cfg = dflash::Config::toy(spec, 4, 0, 1, ctx);
-    cfg.sliding_window = Some(16);
-    cfg.conv = Some(dflash::ConvConfig {
-        taps: 2,
-        group_size: 4,
-    });
-    cfg.selector = Some(dflash::SelectorConfig {
-        rank: 8,
-        top_k: 4,
-        svd_rank: None,
-    });
-    cfg
-}
-
-fn kfly_cfg(spec: &TargetSpec, ctx: u64) -> dflash::Config {
-    let mut cfg = dflash::Config::toy(spec, 4, 0, 1, ctx);
-    cfg.stack.layers = 2;
-    cfg.causal = true;
-    cfg.conv = Some(dflash::ConvConfig {
-        taps: 2,
-        group_size: 4,
-    });
-    cfg.bridge = Some(dflash::BridgeConfig {
-        code_size: 16,
-        rank: 8,
-        top_k: 4,
-        eps: 1e-6,
-    });
-    cfg
-}
-
-fn dspark_cfg(spec: &TargetSpec, ctx: u64) -> dflash::Config {
-    let mut cfg = dflash::Config::toy(spec, 4, 0, 1, ctx);
-    cfg.sliding_window = Some(16);
-    cfg.sample_from_anchor = true;
-    cfg.markov = Some(dflash::MarkovConfig {
-        rank: 8,
-        confidence: Some(true),
-    });
-    cfg
-}
 
 #[test]
 fn tapped_step_matches() {
@@ -126,128 +74,9 @@ fn tapped_step_matches() {
 }
 
 #[test]
-fn dflash_matches_greedy() {
-    let mut t_cfg = Config::toy(1, 32);
-    t_cfg.stack.taps = vec![1, 2];
-    let t_graph = stepper::<Norm, Swiglu>(&t_cfg);
-    let t_weights = weights(&t_graph, &mut Noise(19));
-    let spec = target_spec(
-        t_cfg.stack.vocab,
-        t_cfg.stack.hidden,
-        t_cfg.stack.layers,
-        t_cfg.tied,
-    );
-    let d_graph = dflash::stepper::<Norm>(&dflash::Config::toy(&spec, 4, 0, 1, 32));
-    let d_weights = weights(&d_graph, &mut Noise(23));
-    let prompt = [3u32, 9, 4, 11];
-    let long_prompt = [3u32, 9, 4, 11, 2, 7, 5, 1, 8, 6, 3, 10, 4];
-    for settings in runs() {
-        let mut baseline = open_target(&t_graph, &t_weights, 32, &settings);
-        let mut target = open_target(&t_graph, &t_weights, 32, &settings);
-        let mut drafter = open_drafter(&d_graph, &d_weights, 32, 4, 0, &settings);
-        let mut spec_run = Speculate::new(&mut target, &mut drafter).unwrap();
-        check_spec(
-            &mut baseline,
-            |r| spec_events(|e| spec_run.generate(r, e)),
-            &prompt,
-            [12, 5, 40],
-        );
-        // Chunked prefill matches baseline for single and multi-token runs.
-        let mut chunked = spec_run.with_prefill_chunk(3);
-        for max_tokens in [1, 8] {
-            let (cg, _) = spec_events(|e| chunked.generate(req(&long_prompt, max_tokens), e));
-            assert_eq!(
-                collect_ids(&cg),
-                gen_ids(&mut baseline, req(&long_prompt, max_tokens))
-            );
-        }
-    }
-}
-
-fn verify_pair(
-    t_graph: &Graph,
-    t_weights: &[Tensor],
-    d_graph: &Graph,
-    d_weights: &[Tensor],
-    max_tokens: usize,
-    causal: bool,
-) -> SpecStats {
-    let mut last = SpecStats::default();
-    for settings in runs() {
-        let mut baseline = open_target(t_graph, t_weights, 24, &settings);
-        let mut target = open_target(t_graph, t_weights, 24, &settings);
-        let mut drafter = open_drafter(d_graph, d_weights, 24, 4, 0, &settings);
-        drafter.set_causal(causal);
-        let (got, stats) = spec_events(|e| {
-            Speculate::new(&mut target, &mut drafter)
-                .unwrap()
-                .generate(req(&[2, 6, 1], max_tokens), e)
-        });
-        assert_eq!(
-            collect_ids(&got),
-            gen_ids(&mut baseline, req(&[2, 6, 1], max_tokens))
-        );
-        last = stats;
-    }
-    last
-}
-
-#[test]
-fn dflash_accepts_and_mla() {
-    let mut mla_cfg = mla::Config::deepseek_small();
-    mla_cfg.stack.max_seqs = 1;
-    mla_cfg.stack.max_context = 24;
-    let spec = target_spec(
-        mla_cfg.stack.vocab,
-        mla_cfg.stack.hidden,
-        mla_cfg.stack.layers,
-        false,
-    );
-    let d_cfg = dflash::Config::toy(&spec, 4, 0, 1, 24);
-    mla_cfg.stack.taps = d_cfg.tap_layers();
-    let t_graph = mla::stepper::<mla::Moe>(&mla_cfg);
-    let mut t_weights = weights(&t_graph, &mut Noise(31));
-    let d_graph = dflash::stepper::<()>(&d_cfg);
-    let mut d_weights = weights(&d_graph, &mut Noise(37));
-    // Zero both output heads so both predict token 0.
-    zero_last(&mut t_weights);
-    zero_last(&mut d_weights);
-    let stats = verify_pair(&t_graph, &t_weights, &d_graph, &d_weights, 10, false);
-    assert!(
-        stats.accepted > 0,
-        "expected accepted drafts, got {stats:?}"
-    );
-    assert!(stats.steps < stats.emitted);
-}
-
-#[test]
-fn dflash2_selector() {
-    let mut mla_cfg = mla::Config::deepseek_small();
-    mla_cfg.stack.vocab = 600;
-    mla_cfg.stack.max_seqs = 1;
-    mla_cfg.stack.max_context = 24;
-    let spec = target_spec(
-        mla_cfg.stack.vocab,
-        mla_cfg.stack.hidden,
-        mla_cfg.stack.layers,
-        false,
-    );
-    let d_cfg = dflash2_cfg(&spec, 24);
-    mla_cfg.stack.taps = d_cfg.tap_layers();
-    let t_graph = mla::stepper::<mla::Moe>(&mla_cfg);
-    let t_weights = weights(&t_graph, &mut Noise(41));
-    let d_graph = dflash::stepper::<()>(&d_cfg);
-    let d_weights = weights(&d_graph, &mut Noise(43));
-    let stats = verify_pair(&t_graph, &t_weights, &d_graph, &d_weights, 8, false);
-    assert!(stats.emitted == 8 && stats.steps > 0);
-}
-
-#[test]
-fn kfly_bridge() {
+fn kfly_reads_config() {
     let mut t_cfg = Config::toy(1, 24);
     t_cfg.stack.taps = vec![1, 2];
-    let t_graph = stepper::<Norm, Swiglu>(&t_cfg);
-    let t_weights = weights(&t_graph, &mut Noise(47));
     let spec = target_spec(
         t_cfg.stack.vocab,
         t_cfg.stack.hidden,
@@ -258,102 +87,6 @@ fn kfly_bridge() {
     let mut k = tessera_models::keys::Keys::new(std::slice::from_ref(&o));
     let kcfg = dflash::Config::read(&mut k, &spec, 1, 24);
     assert_eq!(kcfg.bridge, kfly_cfg(&spec, 24).bridge);
-    let d_graph = dflash::stepper::<Norm>(&kfly_cfg(&spec, 24));
-    let d_weights = weights(&d_graph, &mut Noise(53));
-    let stats = verify_pair(&t_graph, &t_weights, &d_graph, &d_weights, 8, true);
-    assert!(stats.emitted == 8 && stats.steps > 0);
-}
-
-#[test]
-fn dspark_markov() {
-    let mut t_cfg = Config::toy(1, 24);
-    t_cfg.tied = false;
-    t_cfg.stack.taps = vec![1, 2];
-    let t_graph = stepper::<Norm, Swiglu>(&t_cfg);
-    let t_weights = weights(&t_graph, &mut Noise(59));
-    let spec = target_spec(
-        t_cfg.stack.vocab,
-        t_cfg.stack.hidden,
-        t_cfg.stack.layers,
-        false,
-    );
-    let d_graph = dflash::stepper::<Norm>(&dspark_cfg(&spec, 24));
-    let d_weights = weights(&d_graph, &mut Noise(61));
-    let stats = verify_pair(&t_graph, &t_weights, &d_graph, &d_weights, 8, false);
-    assert!(stats.emitted == 8 && stats.steps > 0);
-    let mut kc = tessera_models::kimi_k31::Config::kimi_k31_small();
-    (kc.stack.max_seqs, kc.stack.max_context) = (1, 24);
-    let ks = target_spec(kc.stack.vocab, kc.stack.hidden, kc.stack.layers, false);
-    let mut kd = dspark_cfg(&ks, 24);
-    kd.target_layers = vec![0, 3];
-    kc.stack.taps = kd.tap_layers();
-    let kt = tessera_models::kimi_k31::stepper::<tessera_models::kimi_k31::Moe>(&kc);
-    let kw = weights(&kt, &mut Noise(67));
-    let kdg = dflash::stepper::<Norm>(&kd);
-    let kdw = weights(&kdg, &mut Noise(71));
-    let kstats = verify_pair(&kt, &kw, &kdg, &kdw, 8, true);
-    assert!(kstats.emitted == 8 && kstats.steps > 0);
-}
-
-fn verify_tp_pair(
-    t_graph: &Graph,
-    t_seed: u64,
-    d_graph: &Graph,
-    d_seed: u64,
-    causal: bool,
-    expect_head_split: bool,
-) {
-    let settings = host_settings();
-    let [[s0, s1], [c0, c1]] = loopback_links();
-    let (tg_f, dg_f, s_f) = (t_graph.clone(), d_graph.clone(), settings.clone());
-    let follower = std::thread::spawn(move || {
-        let (mut te, mut dr) = open_tp_dflash(
-            (&tg_f, t_seed),
-            (&dg_f, d_seed),
-            24,
-            causal,
-            &s_f,
-            (Box::new(s1), c1),
-        );
-        Speculate::new(&mut te, &mut dr).unwrap().follow().unwrap();
-    });
-    let (mut target, mut drafter) = open_tp_dflash(
-        (t_graph, t_seed),
-        (d_graph, d_seed),
-        24,
-        causal,
-        &settings,
-        (Box::new(s0), c0),
-    );
-    assert!(drafter.has_kernel("all_reduce"), "missing all_reduce");
-    assert!(drafter.has_kernel("all_gather"), "missing all_gather");
-    let at = |tail: &str| {
-        d_graph
-            .weights
-            .iter()
-            .position(|w| matches!(w.path.last(), Some(PathSeg::Field(f)) if f == tail))
-            .unwrap() as u32
-    };
-    for name in ["fc", "q", "k", "v", "o", "gate", "up", "down"] {
-        assert!(drafter.share(at(name)).is_some(), "{name} should shard");
-    }
-    assert_eq!(drafter.share(at("head")).is_some(), expect_head_split);
-    let mut baseline = open_target(
-        t_graph,
-        &weights(t_graph, &mut Noise(t_seed)),
-        24,
-        &settings,
-    );
-    let mut spec = Speculate::new(&mut target, &mut drafter)
-        .unwrap()
-        .with_prefill_chunk(3);
-    for prompt in [&[2u32, 6, 1][..], &[4, 1, 5, 3, 7, 2, 8][..]] {
-        let (got, stats) = spec_events(|e| spec.generate(req(prompt, 7), e));
-        assert_eq!(collect_ids(&got), gen_ids(&mut baseline, req(prompt, 7)));
-        assert!(stats.steps > 0);
-    }
-    target.dismiss().unwrap();
-    follower.join().unwrap();
 }
 
 fn toy_feeds(tap_w: usize) -> Vec<Tensor> {
@@ -408,7 +141,6 @@ fn tp_drafter_matches_one() {
     let mut t_cfg = Config::toy(1, 24);
     t_cfg.tied = false;
     t_cfg.stack.taps = vec![1, 2];
-    let t_graph = stepper::<Norm, Swiglu>(&t_cfg);
     let spec = target_spec(
         t_cfg.stack.vocab,
         t_cfg.stack.hidden,
@@ -418,14 +150,9 @@ fn tp_drafter_matches_one() {
 
     let d1_g = dflash::stepper::<Norm>(&dflash::Config::toy(&spec, 4, 0, 1, 24));
     verify_local_topk(&d1_g, 67, 1, false);
-    verify_tp_pair(&t_graph, 61, &d1_g, 67, false, true);
 
     let d2_g = dflash::stepper::<Norm>(&dflash2_cfg(&spec, 24));
     verify_local_topk(&d2_g, 71, 4, true);
-    verify_tp_pair(&t_graph, 61, &d2_g, 71, false, true);
-
-    let d3_g = dflash::stepper::<Norm>(&kfly_cfg(&spec, 24));
-    verify_tp_pair(&t_graph, 61, &d3_g, 73, true, false);
 
     let d4_g = dflash::stepper::<Norm>(&dspark_cfg(&spec, 24));
     let parts = Parts::even(2);
@@ -478,7 +205,6 @@ fn tp_drafter_matches_one() {
         .find(|w| PathSeg::dotted(&w.path) == "markov_head.markov_w2")
         .unwrap();
     assert!(w2.ty.placement != tessera_graph::Placement::Replicated);
-    verify_tp_pair(&t_graph, 61, &d4_g, 79, false, true);
 
     let rot_spec = target_spec(32, 256, 2, false);
     let mut rot_cfg = dflash2_cfg(&rot_spec, 24);

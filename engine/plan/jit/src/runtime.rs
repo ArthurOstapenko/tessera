@@ -78,10 +78,20 @@ readers! {
     rd_u8 = rd_u8: u32, U8;
 }
 
+/// Bytes `n` elements need, or `len` for content-sized forms.
+fn need(form: &dyn Load, len: usize, n: usize) -> usize {
+    // A mixed trellis set's `bytes` is only an upper bound.
+    if form.checks_bytes() {
+        len
+    } else {
+        form.bytes(n)
+    }
+}
+
 /// Element `at` of a buffer in the registered form `form`.
 pub unsafe extern "C" fn rd_form(form: usize, p: *const u8, len: usize, at: usize) -> f32 {
     let form = LOADS[form];
-    match unsafe { within(p, len, form.bytes(at + 1)) } {
+    match unsafe { within(p, len, need(form, len, at + 1)) } {
         Some(b) => form.unpack(b, at),
         None => 0.0,
     }
@@ -101,7 +111,7 @@ unsafe fn dot_in(
 ) -> f32 {
     let (Some(a), Some(b)) = (
         unsafe { within(a, a_len, F32_FORM.bytes(a_at + n)) },
-        unsafe { within(b, b_len, form.bytes(b_at + n)) },
+        unsafe { within(b, b_len, need(form, b_len, b_at + n)) },
     ) else {
         return 0.0;
     };

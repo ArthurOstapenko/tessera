@@ -1,8 +1,9 @@
 #include <tessera/1/core>
 #include <tessera/1/mma>
 #include "mla_common.cuh"
+#include "qsa_compat.cuh"
 
-#if defined(TESSERA_CUDA)
+#if defined(TESSERA_CUDA) || defined(TESSERA_HIP)
 
 #ifndef QSA_KEY_THREADS
 #define QSA_KEY_THREADS 128
@@ -104,11 +105,11 @@ static __device__ __forceinline__ void qsa_sincos(float ang, float &sn, float &c
             w0 = u32(c);
         }
         if (sh != 0u) {
-            w0 = __funnelshift_l(w1, w0, sh);
-            w1 = __funnelshift_l(w2, w1, sh);
+            w0 = qsa_fshl(w1, w0, sh);
+            w1 = qsa_fshl(w2, w1, sh);
         }
         u32 hi = w0 >> 30u;
-        u32 f0 = __funnelshift_l(w1, w0, 2u);
+        u32 f0 = qsa_fshl(w1, w0, 2u);
         u32 f1 = w1 << 2u;
         int ki = int(hi + (f0 >> 31u));
         k = (int(bits) < 0) ? -ki : ki;
@@ -319,7 +320,9 @@ static __device__ __forceinline__ void qsa_pool_and_finish(
     }
 }
 
-#ifdef QSA_KEY_MIN_BLOCKS
+#if defined(TESSERA_HIP) && defined(QSA_KEY_MIN_BLOCKS)
+#define QSA_KEY_BOUNDS __launch_bounds__(QSA_KEY_THREADS) __attribute__((amdgpu_waves_per_eu(QSA_KEY_MIN_BLOCKS, 16)))
+#elif defined(QSA_KEY_MIN_BLOCKS)
 #define QSA_KEY_BOUNDS __launch_bounds__(QSA_KEY_THREADS, QSA_KEY_MIN_BLOCKS)
 #else
 #define QSA_KEY_BOUNDS __launch_bounds__(QSA_KEY_THREADS)
@@ -421,13 +424,13 @@ static __device__ __forceinline__ bool qsa_init_rows(
             }
         }
         if (tid < ROW_TILE) { s_slot[tid] = sl; s_comp[tid] = cp; }
-        u32 sl0 = __shfl_sync(0xFFFFFFFFu, sl, 0u);
+        u32 sl0 = qsa_shfl(sl, 0u);
         u32 same = (tid < nr) ? ((sl == sl0) ? 1u : 0u) : 1u;
         u32 mc = cp;
         for (u32 off = ROW_TILE >> 1u; off > 0u; off >>= 1u) {
-            u32 oc = __shfl_xor_sync(0xFFFFFFFFu, mc, off);
+            u32 oc = qsa_shfl_xor(mc, off);
             if (oc > mc) mc = oc;
-            same &= __shfl_xor_sync(0xFFFFFFFFu, same, off);
+            same &= qsa_shfl_xor(same, off);
         }
         if (tid == 0u) {
             s_max_comp = mc;
@@ -747,7 +750,7 @@ static __device__ __forceinline__ u32 qsa_gather_pass(
             else if constexpr (MODE == 2) hit = (k == 0u) ? 1u : 0u;
             else hit = (k != 0u && (k >> 20u) >= thr) ? 1u : 0u;
         }
-        u32 bmask = __ballot_sync(0xFFFFFFFFu, hit != 0u);
+        u32 bmask = qsa_ballot(hit != 0u);
         if (__syncthreads_or(bmask != 0u) == 0) continue;
         u32 w_off = __popc(bmask & ((1u << lane) - 1u));
         if (lane == 31u) sm.scan[warp] = __popc(bmask);
@@ -780,9 +783,14 @@ static __device__ __forceinline__ void qsa_hist12_pick(
     if ((reinterpret_cast<u64>(sc) & 15ull) == 0ull) {
         u32 comp4 = complete >> 2u;
         for (u32 g4 = tid; g4 < comp4; g4 += 256u) {
+#if defined(TESSERA_CUDA)
             float x, y, z, w;
             asm("ld.global.v4.f32 {%0,%1,%2,%3}, [%4];"
                 : "=f"(x), "=f"(y), "=f"(z), "=f"(w) : "l"(sc + (g4 << 2u)));
+#else
+            float4 v4 = *reinterpret_cast<const float4*>(sc + (g4 << 2u));
+            float x = v4.x, y = v4.y, z = v4.z, w = v4.w;
+#endif
             u32 k0 = qsa_f32_order(x), k1 = qsa_f32_order(y);
             u32 k2 = qsa_f32_order(z), k3 = qsa_f32_order(w);
             if (k0 != 0u) atomicAdd(&sm.buf[k0 >> 20u], 1u);
@@ -808,7 +816,7 @@ static __device__ __forceinline__ void qsa_hist12_pick(
     u32 wsum = my_sum;
 #pragma unroll
     for (u32 off = 1u; off < 32u; off <<= 1u) {
-        u32 up = __shfl_down_sync(0xFFFFFFFFu, wsum, off);
+        u32 up = qsa_shfl_down(wsum, off);
         if (lane + off < 32u) wsum += up;
     }
     if (lane == 0u) sm.scan[warp] = wsum;
@@ -973,18 +981,18 @@ static __device__ __forceinline__ void qsa_topk_expand_body(
         }                                                                                          \
     }
 
-#ifdef QSA_BATCH_MIN_BLOCKS
+#if defined(TESSERA_HIP) && defined(QSA_BATCH_MIN_BLOCKS)
+#define QSA_BATCH_BOUNDS __launch_bounds__(QSA_BATCH_THREADS) __attribute__((amdgpu_waves_per_eu(QSA_BATCH_MIN_BLOCKS, 16)))
+#elif defined(QSA_BATCH_MIN_BLOCKS)
 #define QSA_BATCH_BOUNDS __launch_bounds__(QSA_BATCH_THREADS, QSA_BATCH_MIN_BLOCKS)
 #else
 #define QSA_BATCH_BOUNDS __launch_bounds__(QSA_BATCH_THREADS)
 #endif
 QSA_BATCH_KERNEL(tessera_qsa_batch_v2, QSA_BATCH_BOUNDS, qsa_batch_smem, qsa_score_body)
-
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 QSA_BATCH_KERNEL(
     tessera_qsa_batch_tc_v2, __launch_bounds__(QSA_BATCH_THREADS, QSA_TC_MIN_BLOCKS),
     qsa_batch_tc_smem, qsa_score_tc_body)
 #endif
 #undef QSA_BATCH_KERNEL
-
 #endif

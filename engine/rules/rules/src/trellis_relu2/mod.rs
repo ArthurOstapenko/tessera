@@ -5,7 +5,6 @@ use tessera_cuda_rocm_trellis::dtr_needs;
 use tessera_device::{cuda_rule, f32_only};
 use tessera_graph::Order;
 use tessera_linear::io::{BLOCK, THREADS, x_accepts};
-use tessera_lower::module::Target;
 use tessera_lower::{
     Arg, Draft, Kernel, Launch, Load, Read, Shape, Source, Step, T, Tree, form::Load as Stored,
 };
@@ -42,7 +41,7 @@ tessera_device::device_module!(
     pub(crate) moe_relu2_source_with = Cuda("moe_relu2.kernel", MOE_RELU2)
 );
 
-tessera_lower::knob_table! {
+tessera_knobs::knob_table! {
     kernel "picked_trellis_relu2_decode" as DecodeRelu2Tune;
     max_rows = 72, knob 1..=256;
     group_min_rows = 2, knob 2..=257;
@@ -315,6 +314,7 @@ struct Relu2DecUp {
     flags: u32,
     opts: DecOpts,
     up_form: &'static dyn Stored,
+    scale_firsts: [usize; 3],
 }
 
 fn dec_up_accepts(k: &Relu2DecUp, input: usize, form: &dyn Stored) -> bool {
@@ -352,9 +352,9 @@ fn dec_up_launches(k: &Relu2DecUp, step: &Step) -> Vec<Launch> {
             step.read(0),
             step.read(1),
             step.read(2),
-            step.read(3),
-            step.read(4),
-            step.read(5),
+            Arg::at(step.reads[3], k.scale_firsts[0] * k.hidden),
+            Arg::at(step.reads[4], k.scale_firsts[1] * k.ffn),
+            Arg::at(step.reads[5], k.scale_firsts[2] * k.ffn),
             step.read(if has_sg { 6 } else { 0 }),
             step.out(),
             part,
@@ -476,6 +476,7 @@ struct Relu2DecDown {
     flags: u32,
     opts: DecOpts,
     down_form: &'static dyn Stored,
+    sv_first: usize,
 }
 
 fn dec_dn_accepts(k: &Relu2DecDown, input: usize, form: &dyn Stored) -> bool {
@@ -502,7 +503,7 @@ fn dec_dn_launches(k: &Relu2DecDown, step: &Step) -> Vec<Launch> {
             step.read(0),
             step.read(1),
             step.read(2),
-            step.read(3),
+            Arg::at(step.reads[3], k.sv_first * k.out_dim),
             step.read(if has_sg { 4 } else { 0 }),
             step.out(),
             Arg::count(k.total_rows),
@@ -553,13 +554,7 @@ fn dec_dn_load(k: &Relu2DecDown, _: usize) -> Option<Load> {
 /// Fuses decode rotated trellis 2-projection ReLU^2 MoE stages.
 fn propose_relu2_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let m = match_relu2_chain(tree, at, false)?;
-    let tune = DecodeRelu2Tune::at(
-        &tree.knobs,
-        Target {
-            rows: m.x_rows as u64,
-            chip: &tree.chip,
-        },
-    );
+    let tune = DecodeRelu2Tune::at(&tree.knobs, crate::plan_target(tree, m.x_rows));
     if m.x_rows > tune.max_rows() || m.total_rows >= m.pre_min {
         return None;
     }
@@ -700,6 +695,7 @@ fn propose_relu2_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 count: m.down.count,
                 repeat: m.up.repeat,
                 first: m.down.first,
+                scale_firsts: [m.up.su_first, m.up.sv_first, m.down.su_first],
                 max_slots,
                 active_slots,
                 split_k: sk,
@@ -743,6 +739,7 @@ fn propose_relu2_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 ffn: m.down.k,
                 count: m.down.count,
                 first: m.down.first,
+                sv_first: m.down.sv_first,
                 max_slots,
                 active_slots,
                 dual_ob: m.x_rows >= tune.dual_ob_min_rows(),

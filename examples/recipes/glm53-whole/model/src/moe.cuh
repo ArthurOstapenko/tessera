@@ -92,7 +92,7 @@ static __device__ bool route(const ctx& c, const place& pl, bool zero_t2) {
 // One warp's gate or up trellis MMA pass over hidden.
 template <u32 K, u32 BOOK>
 static __device__ __noinline__ void routed_gu(const ctx& c, const mat& w, const mat& su,
-                                              const float* in_signs, u32 m, u32 e, u32 ch, u32 n) {
+                                              const float* in_signs, u32 m, u32 ch, u32 n) {
     u32 warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
     u32 pair_id = warp >> 1, h = c.s.hidden;
     u32 in_blocks = h >> 7;
@@ -123,7 +123,7 @@ static __device__ __noinline__ void routed_gu(const ctx& c, const mat& w, const 
                 if (in_signs != nullptr) {
                     float sg[4];
                     load_vec4(in_signs + base, s_vec, sg);
-                    for (u32 q = 0; q < 4; q++) sc[q] = sg[q] * vec_elem(su, e, base + q);
+                    for (u32 q = 0; q < 4; q++) sc[q] = sg[q] * vec_elem(su, m, base + q);
                 } else {
                     load_vec4(w.suh + base, su_vec, sc);
                 }
@@ -198,10 +198,10 @@ static __device__ __noinline__ void routed_down(const ctx& c, const mat& w, u32 
 
 template <u32 BOOK>
 static __device__ void gu_book(const ctx& c, const mat& w, const mat& su, const float* in_signs,
-                               u32 m, u32 e, u32 ch, u32 n) {
-    if (w.k == 2u) routed_gu<2u, BOOK>(c, w, su, in_signs, m, e, ch, n);
-    else if (w.k == 3u) routed_gu<3u, BOOK>(c, w, su, in_signs, m, e, ch, n);
-    else routed_gu<4u, BOOK>(c, w, su, in_signs, m, e, ch, n);
+                               u32 m, u32 ch, u32 n) {
+    if (w.k == 2u) routed_gu<2u, BOOK>(c, w, su, in_signs, m, ch, n);
+    else if (w.k == 3u) routed_gu<3u, BOOK>(c, w, su, in_signs, m, ch, n);
+    else routed_gu<4u, BOOK>(c, w, su, in_signs, m, ch, n);
 }
 
 template <u32 BOOK>
@@ -213,10 +213,10 @@ static __device__ void down_book(const ctx& c, const mat& w, u32 m, u32 ch, u32 
 }
 
 static __device__ void call_gu(const ctx& c, const mat& w, const mat& su, const float* in_signs,
-                               u32 m, u32 e, u32 ch, u32 n) {
-    if (w.book == trellis::BOOK_PMCGX) gu_book<trellis::BOOK_PMCGX>(c, w, su, in_signs, m, e, ch, n);
-    else if (w.book == trellis::BOOK_MUL1) gu_book<trellis::BOOK_MUL1>(c, w, su, in_signs, m, e, ch, n);
-    else gu_book<trellis::BOOK_MCG>(c, w, su, in_signs, m, e, ch, n);
+                               u32 m, u32 ch, u32 n) {
+    if (w.book == trellis::BOOK_PMCGX) gu_book<trellis::BOOK_PMCGX>(c, w, su, in_signs, m, ch, n);
+    else if (w.book == trellis::BOOK_MUL1) gu_book<trellis::BOOK_MUL1>(c, w, su, in_signs, m, ch, n);
+    else gu_book<trellis::BOOK_MCG>(c, w, su, in_signs, m, ch, n);
 }
 
 static __device__ void call_down(const ctx& c, const mat& w, u32 m, u32 ch, u32 chunks, u32 n,
@@ -302,9 +302,9 @@ static __device__ void routed_step(const ctx& c, const mat codes[3], const mat s
             }
             u32 side = warp & 1u;
             if (is_sh) {
-                call_gu(c, shared[side], none, nullptr, 0u, 0u, ch, n);
+                call_gu(c, shared[side], none, nullptr, 0u, ch, n);
             } else {
-                call_gu(c, codes[side], su[side], in_signs, m, e, ch, n);
+                call_gu(c, codes[side], su[side], in_signs, m, ch, n);
             }
             __syncthreads();
             if (warp < n) {
@@ -330,9 +330,9 @@ static __device__ void routed_step(const ctx& c, const mat codes[3], const mat s
                 float act[4];
                 for (u32 q = 0; q < 4; q++) {
                     u32 o = o_base + q;
-                    float gval = gv[q] * (is_sh ? shared[0].svh[o] : vec_elem(sv[0], e, o));
-                    float uval = uv[q] * (is_sh ? shared[1].svh[o] : vec_elem(sv[1], e, o));
-                    float dsu = is_sh ? shared[2].suh[o] : vec_elem(su[2], e, o);
+                    float gval = gv[q] * (is_sh ? shared[0].svh[o] : vec_elem(sv[0], m, o));
+                    float uval = uv[q] * (is_sh ? shared[1].svh[o] : vec_elem(sv[1], m, o));
+                    float dsu = is_sh ? shared[2].suh[o] : vec_elem(su[2], m, o);
                     act[q] = (gval / (1.0f + expf(-gval))) * uval * dsu;
                 }
                 trellis::wht128(act, trellis::INV_SQRT128);
@@ -381,13 +381,12 @@ static __device__ void routed_out(const ctx& c, const mat& down_sv, const float*
         for (u32 k = 0; k < s.topk; k++) {
             u32 pick = r * s.topk + k, m;
             if (!local_pick(c, pick, &m)) continue;
-            u32 e = m + s.held_first;
             float v[4];
             load_vec4(c.p.d + u64(pick) * h + base, d_vec, v);
             trellis::wht128(v, trellis::INV_SQRT128);
             float g = c.p.gates[pick];
             for (u32 q = 0; q < 4; q++) {
-                acc[q] = fmaf(g, v[q] * vec_elem(down_sv, e, base + q) * sg[q], acc[q]);
+                acc[q] = fmaf(g, v[q] * vec_elem(down_sv, m, base + q) * sg[q], acc[q]);
             }
         }
         float* dst = c.p.part + u64(r) * h + base;
@@ -409,16 +408,16 @@ static __device__ void turn_picks(const ctx& c, const float* x, const float* sig
     for (u32 u = l.at; u < c.s.rows * c.s.topk * n; u += l.step) {
         u32 rk = u / n, i = u % n, m;
         if (!local_pick(c, rk, &m)) continue;
-        u32 e = m + c.s.held_first, base = i & ~127u, o = i & 127u;
+        u32 base = i & ~127u, o = i & 127u;
         const float* row = x + u64(sign ? rk / c.s.topk : rk) * n;
         float sum = 0.0f;
         for (u32 j = 0; j < 128u; j++) {
-            float v = row[base + j] * (by.p ? vec_elem(by, e, base + j) : 1.0f);
+            float v = row[base + j] * (by.p ? vec_elem(by, m, base + j) : 1.0f);
             if (sign) v *= sign[base + j];
             sum += (__popc(o & j) & 1) ? -v : v;
         }
         float v = sum * trellis::INV_SQRT128;
-        if (after.p) v *= vec_elem(after, e, i);
+        if (after.p) v *= vec_elem(after, m, i);
         y[u] = also ? v * also[i] : v;
     }
 }

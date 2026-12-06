@@ -238,6 +238,19 @@ fn knobs_scoped_rows_chip() {
         first_launch(1, 1024, 256, "apple8", specs).0,
         "bm_int4_g32_m1_c2"
     );
+    let g =
+        tessera_testkit::freeze_local_rows(graphs::linear(&[Dim::bounded(Rows, 32)], 2304, 576), 8);
+    for (spec, want) in [
+        ("block_metal:splits=3,rows=16,chip=apple9", 3),
+        ("block_metal:splits=3,rows=8,chip=apple9", 8),
+    ] {
+        let plan = lower(&g, 0, &[(Rows, 16)], &metal_dev("apple9", &[spec])).unwrap();
+        let Shape::Grid { down, .. } = plan.steps[0].kernel.launches(&plan.steps[0])[0].shape
+        else {
+            panic!("expected grid");
+        };
+        assert_eq!(down, want, "{spec}");
+    }
 }
 
 #[test]

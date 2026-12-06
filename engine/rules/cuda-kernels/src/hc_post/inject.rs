@@ -1,7 +1,7 @@
 //! Fused CUDA `hc_post_norm` and narrow BF16 inject projection.
 
 use crate::kit::plan_target;
-use tessera_device::{Backend, cuda_rule, needs};
+use tessera_device::{Backend, cuda_rule, needs, rocm_rule};
 use tessera_graph::{Act, Op, Order, Stage};
 use tessera_lower::form::{BF16_FORM, Load as Stored};
 use tessera_lower::{
@@ -9,12 +9,12 @@ use tessera_lower::{
 };
 
 use super::{
-    MAX_INJ, NORM_INJ_SMEM, NORM_THREADS, PORT, base, flag_bf16, flag_bytes, flag_form, form_bf16,
-    match_hc_post_norm,
+    MAX_INJ, NORM_INJ_SMEM, NORM_THREADS, PORT, RocmTune, base, flag_bf16, flag_bytes, flag_form,
+    form_bf16, hc_source, match_hc_post_norm,
 };
 
 /// Minimum rows where 1 block/row beats parallel small-M kernels.
-const INJECT_MIN_ROWS: usize = 33;
+pub(super) const INJECT_MIN_ROWS: usize = 33;
 
 fn inject_entry(gated: bool, flags: u8, n_inj: usize) -> &'static str {
     match (gated, flags, n_inj <= 4) {
@@ -26,10 +26,10 @@ fn inject_entry(gated: bool, flags: u8, n_inj: usize) -> &'static str {
     }
 }
 
-/// Fused CUDA `hc_post_norm` and narrow BF16 inject projection.
+/// Fused `hc_post_norm` and narrow BF16 inject projection.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = "cuda_hc_post_norm_inject",
+    name = if self.rocm { "rocm_hc_post_norm_inject" } else { "cuda_hc_post_norm_inject" },
     sizes = [self.rows, self.hc, self.hidden, self.n_inj],
     work = self.rows * self.hc * self.hidden * (1 + self.n_inj),
     guess = GUESS * 0.15,
@@ -37,14 +37,19 @@ fn inject_entry(gated: bool, flags: u8, n_inj: usize) -> &'static str {
     accepts = pni_accepts,
     emits = pni_emits,
     emits_at = pni_emits_at,
-    needs = needs(Backend::Cuda, NORM_INJ_SMEM, NORM_THREADS),
-    source = PORT.source(self.tune, inject_entry(self.gated, self.flags, self.n_inj)),
+    needs = needs(if self.rocm { Backend::Rocm } else { Backend::Cuda }, NORM_INJ_SMEM, NORM_THREADS),
+    source = hc_source(self.tune, "HCP_NORM_INJ_WAVES", self.rocm_waves, inject_entry(self.gated, self.flags, self.n_inj)),
     launches = pni_launches,
     load = pni_load,
     load_key = load_key((
         self.rows, self.hc, self.hidden, self.n_inj, self.flags, self.inj_flags,
-        self.gated, self.s1.to_bits(), self.s2.to_bits(), self.tune,
+        self.gated, self.s1.to_bits(), self.s2.to_bits(), (self.tune, self.rocm, self.rocm_waves),
     )),
+    row_slice = (rows, 1, 33, 0b110_0111, 0, 0),
+    stream_io = (
+        if (self.hidden & 7) == 0 && self.hidden <= 2560 { 0b010_0011 } else { 0 },
+        if (self.hidden & 7) == 0 && self.hidden <= 2560 { 4 } else { 0 },
+    ),
 )]
 struct HcPostNormInject {
     rows: usize,
@@ -57,7 +62,9 @@ struct HcPostNormInject {
     flags: u8,
     inj_flags: u8,
     gated: bool,
-    tune: base::Tune,
+    tune: Option<base::Tune>,
+    rocm: bool,
+    rocm_waves: Option<usize>,
 }
 
 fn pni_accepts(k: &HcPostNormInject, i: usize, f: &dyn Stored) -> bool {
@@ -148,7 +155,7 @@ fn peel_scale(tree: &Tree, id: T, form_inner: bool) -> Option<(T, f32, bool)> {
     })?
 }
 
-fn check_post_inject(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
+fn check_pni_with(tree: &Tree, at: T, rocm: bool) -> Option<Result<Vec<Draft>, String>> {
     let inj_out_bf16 = form_bf16(tree.node(at).form)?;
     let (sig_id, s2, round_sig) = peel_scale(tree, at, true)?;
     if tree.node(sig_id).term != Term::Stage(Stage::Act(Act::Sigmoid)) {
@@ -182,7 +189,13 @@ fn check_post_inject(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         return None;
     }
     let m = match_hc_post_norm(tree, hn_id)?;
-    if m.pm.rows < INJECT_MIN_ROWS
+    let target = plan_target(tree, m.pm.rows);
+    let min_rows = if rocm {
+        RocmTune::at(&tree.knobs, target).inject_min_rows()
+    } else {
+        INJECT_MIN_ROWS
+    };
+    if m.pm.rows < min_rows
         || m.pm.hc.checked_mul(m.pm.hidden) != Some(k_dim)
         || u32::try_from(k_dim).is_err()
         || n_inj.checked_mul(k_dim).is_none()
@@ -208,7 +221,14 @@ fn check_post_inject(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     if let Some((y2, gate, _, _)) = m.pm.gated {
         reads.extend([y2, gate]);
     }
-    let target = plan_target(tree, m.pm.rows);
+    let (tune, rocm_waves) = if rocm {
+        (
+            None,
+            RocmTune::at(&tree.knobs, target).norm_inj_waves_per_eu(),
+        )
+    } else {
+        (Some(PORT.tune(&tree.knobs, &target)), None)
+    };
     let kernel = HcPostNormInject {
         rows: m.pm.rows,
         hc: m.pm.hc,
@@ -220,7 +240,9 @@ fn check_post_inject(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         flags: m.flags,
         inj_flags,
         gated: m.gated,
-        tune: PORT.tune(&tree.knobs, &target),
+        tune,
+        rocm,
+        rocm_waves,
     };
     Some(Ok(vec![
         Draft::new(kernel, reads, m.pm.rows * n_inj)
@@ -229,4 +251,13 @@ fn check_post_inject(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     ]))
 }
 
+fn check_post_inject(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
+    check_pni_with(tree, at, false)
+}
+
+fn check_pni_rocm(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
+    check_pni_with(tree, at, true)
+}
+
 cuda_rule!("cuda_hc_post_norm_inject", check = check_post_inject);
+rocm_rule!("rocm_hc_post_norm_inject", check = check_pni_rocm);

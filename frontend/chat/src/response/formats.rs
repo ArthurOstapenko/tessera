@@ -117,14 +117,50 @@ impl ResponseParser {
 
     /// Prefix text that opens a tool call, optionally naming `name`.
     pub fn call_prefix(&self, name: Option<&str>) -> Option<String> {
+        self.call_prefix_for(name, false, false)
+    }
+
+    /// Call prefix including any framed-content transition for the prompt state.
+    pub fn call_prefix_for(
+        &self,
+        name: Option<&str>,
+        in_thinking: bool,
+        in_content: bool,
+    ) -> Option<String> {
         let block = self.tool_calls.as_ref()?;
+        let base = self.base_call_prefix(block, name)?;
+        if block.outer.is_some()
+            && let Some(BlockSpec {
+                open: Opener::Literal(opens),
+                close,
+                ..
+            }) = &self.content
+            && opens.len() == 1
+            && let Some(cc) = close.consuming().into_iter().next()
+        {
+            if in_content {
+                return Some(format!("{cc}{base}"));
+            }
+            if in_thinking {
+                return Some(format!("{}{cc}{base}", opens[0]));
+            }
+        }
+        Some(base)
+    }
+
+    fn base_call_prefix(&self, block: &BlockSpec, name: Option<&str>) -> Option<String> {
         let outer = block.outer.as_ref().map_or("", |[o, _]| o.as_str());
         let Some(name) = name else {
             let trigger = block.open.triggers().into_iter().next()?;
             return Some(format!("{outer}{trigger}"));
         };
         if let Some(tmpl) = &block.call_prefix {
-            return Some(format!("{outer}{}", tmpl.replace("{name}", name)));
+            let shown = if block.xtml_attrs() {
+                crate::kimi::escape_attr(name)
+            } else {
+                name.to_string()
+            };
+            return Some(format!("{outer}{}", tmpl.replace("{name}", &shown)));
         }
         match &block.open {
             Opener::Pattern {

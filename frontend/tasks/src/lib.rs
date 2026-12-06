@@ -51,3 +51,30 @@ pub use vision::tower::VisionTower;
 pub use worker::Worker;
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
+
+/// Opens the chat template and checks reasoning defaults.
+pub fn open_chat(
+    config: Option<&tessera_bundle::ChatConfig>,
+    effort: Option<&str>,
+    budget: Option<u32>,
+    tokenizer: &tessera_tokenize::hf::Hf,
+) -> Result<tessera_chat::Chat, String> {
+    let chat = match config {
+        Some(c) => tessera_chat::Chat::from_config(&c.dir, &c.text).map_err(|e| e.to_string())?,
+        None => tessera_chat::Chat::default(),
+    };
+    if let Some(effort) = effort {
+        let bad = format!("--default-reasoning-effort {effort}");
+        chat.check_effort(effort)
+            .map_err(|e| format!("{bad}: {e}"))?;
+    }
+    if let Some(budget) = budget {
+        let params = api::Params {
+            thinking_budget: Some(budget),
+            ..api::Params::default()
+        };
+        scopes::think_limit(chat.response.as_ref(), tokenizer, &params)
+            .map_err(|e| format!("--default-thinking-budget {budget}: {e}"))?;
+    }
+    Ok(chat)
+}

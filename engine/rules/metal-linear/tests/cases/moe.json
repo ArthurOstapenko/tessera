@@ -1,0 +1,32 @@
+[
+  {
+    "name": "moe_bf16_plain_m4",
+    "graph": {"picked_rows": {"kind": "plain", "experts": 8, "top_k": 2, "k": 128, "n": 128, "max_rows": 16}},
+    "sizes": {"Rows": 4},
+    "platform": {"mock": {"backend": "metal", "arch": "applegpu_g16g", "name": "Apple M4", "units": 10, "bandwidth": 120000000000.0, "msl_bfloat": true, "tensor_ops": true}},
+    "pins": {"weights": "bf16", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 0.5, "weights": 0.5},
+    "spread": [],
+    "want": {"kernel": "moe_metal_bf16"},
+    "tol": {"abs": 0.05, "peak": 0.005}
+  },
+  {
+    "name": "moe_q8_0_gated_m4",
+    "graph": {"picked_rows": {"kind": "gated", "experts": 8, "top_k": 2, "k": 128, "n": 128, "max_rows": 16}},
+    "sizes": {"Rows": 4},
+    "platform": {"mock": {"backend": "metal", "arch": "applegpu_g16g", "name": "Apple M4", "units": 10, "bandwidth": 120000000000.0, "msl_bfloat": true, "tensor_ops": true}},
+    "pins": {"weights": "q8_0", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 0.5, "weights": 0.5},
+    "spread": [],
+    "want": {"kernel": "moe_metal_q8_0"},
+    "tol": {"abs": 0.2, "peak": 0.01}
+  }
+]

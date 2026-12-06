@@ -4,12 +4,11 @@ use crate::indexer_metal::kept_params;
 use tessera_codegen::kept::Layout;
 use tessera_graph::{Op, Order};
 use tessera_lower::form::{Load as Stored, plain};
-use tessera_lower::module::Target;
 use tessera_lower::{
     Arg, Draft, Extent, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term, Tree,
 };
 
-tessera_lower::knob_table! {
+tessera_knobs::knob_table! {
     kernel "qsa_metal";
     wide_rows = 4, knob 1..=64;
 }
@@ -312,11 +311,7 @@ fn site(tree: &Tree, at: T, score: &Draft) -> Option<Site> {
         Some(Read::Draft(0)) => None,
         _ => return None,
     };
-    let target = Target {
-        rows: rows as u64,
-        chip: &tree.chip,
-    };
-    let wide_rows = Tune::at(&tree.knobs, target).wide_rows();
+    let wide_rows = Tune::at(&tree.knobs, tessera_lower::plan_target(tree, rows)).wide_rows();
     // Wide rows read keys four channels at a time.
     let rows_of_four = cache.is_none() || (dim / compress).is_multiple_of(4);
     let quads = dim.is_multiple_of(4) && rows_of_four;

@@ -1,0 +1,26 @@
+[
+  {
+    "name": "plain",
+    "model": {"family": "decoder", "context": {"rows": 32}, "taps": [1, 2]},
+    "drafter": {"kind": "dflash"},
+    "seeds": [19, 23],
+    "modes": ["single"],
+    "asks": [
+      {"prompt": [3, 9, 4, 11], "max_tokens": 12},
+      {"prompt": [3, 9, 4, 11], "max_tokens": 12, "stop_at": 5},
+      {"prompt": [3, 9, 4, 11], "max_tokens": 40}
+    ]
+  },
+  {
+    "name": "chunked",
+    "model": {"family": "decoder", "context": {"rows": 32}, "taps": [1, 2]},
+    "drafter": {"kind": "dflash"},
+    "seeds": [19, 23],
+    "modes": ["single"],
+    "side": {"chunk": {"rows": 3}},
+    "asks": [
+      {"prompt": [3, 9, 4, 11, 2, 7, 5, 1, 8, 6, 3, 10, 4], "max_tokens": 1},
+      {"prompt": [3, 9, 4, 11, 2, 7, 5, 1, 8, 6, 3, 10, 4], "max_tokens": 8}
+    ]
+  }
+]

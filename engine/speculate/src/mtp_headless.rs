@@ -2,33 +2,46 @@
 
 use crate::mtp_draft::{MtpDrafter, MtpJob, MtpSpan};
 use crate::spec_len::SpecLen;
-use tessera_engine_hooks::{Error, Hooks, Row, TapsBuf, TapsIn, row_bucket};
+pub(crate) use crate::spec_len::{pad_tail, row_lp, take_cols};
+use tessera_engine_hooks::spec_len::{
+    LoadDepth, ProbeHold, batch_should_chain, prune_batch_depths,
+};
+use tessera_engine_hooks::{Error, Hooks, Row, TapsBuf, TapsIn};
+pub(crate) use tessera_engine_hooks::{mtp_buckets, mtp_row_bucket};
 use tessera_interp::Tensor;
 use tessera_lower::{Slot, Wants};
 
+fn push_ple_rows(rows: &mut Vec<Row>, slot: u32, start: usize, anchor: u32, drafts: &[u32]) {
+    let row = |(k, &token)| Row {
+        slot,
+        token,
+        position: (start + k) as u32,
+    };
+    rows.extend(std::iter::once(&anchor).chain(drafts).enumerate().map(row));
+}
+
 /// Warms target PLE cache for solo verify rows (`anchor + drafts`).
-fn warm_solo_ple(target: &mut dyn Hooks, slot: u32, start: usize, anchor: u32, drafts: &[u32]) {
+pub(crate) fn warm_solo_ple(
+    target: &mut dyn Hooks,
+    slot: u32,
+    start: usize,
+    anchor: u32,
+    drafts: &[u32],
+) {
     if !target.has_ple() {
         return;
     }
     let mut rows = Vec::with_capacity(1 + drafts.len());
-    rows.push(Row {
-        slot,
-        token: anchor,
-        position: start as u32,
-    });
-    for (k, &tok) in drafts.iter().enumerate() {
-        rows.push(Row {
-            slot,
-            token: tok,
-            position: (start + 1 + k) as u32,
-        });
-    }
+    push_ple_rows(&mut rows, slot, start, anchor, drafts);
     target.warm_ple(rows);
 }
 
 /// Warms target PLE cache for batched verify rows (`anchor + drafts`).
-fn warm_batch_ple(target: &mut dyn Hooks, jobs: &[MtpJob<'_>], out: Option<&[Vec<u32>]>) {
+pub(crate) fn warm_batch_ple(
+    target: &mut dyn Hooks,
+    jobs: &[MtpJob<'_>],
+    out: Option<&[Vec<u32>]>,
+) {
     if !target.has_ple() {
         return;
     }
@@ -38,84 +51,10 @@ fn warm_batch_ple(target: &mut dyn Hooks, jobs: &[MtpJob<'_>], out: Option<&[Vec
         let Some(&anchor) = j.tokens.last() else {
             continue;
         };
-        rows.push(Row {
-            slot: j.slot,
-            token: anchor,
-            position: j.new_start as u32,
-        });
-        if let Some(drafts) = out.and_then(|o| o.get(i)) {
-            for (k, &tok) in drafts.iter().enumerate() {
-                rows.push(Row {
-                    slot: j.slot,
-                    token: tok,
-                    position: (j.new_start + 1 + k) as u32,
-                });
-            }
-        }
+        let drafts = out.and_then(|o| o.get(i)).map_or(&[][..], Vec::as_slice);
+        push_ple_rows(&mut rows, j.slot, j.new_start, anchor, drafts);
     }
     target.warm_ple(rows);
-}
-
-/// Pads `v` to `filled` by repeating its last item.
-pub(crate) fn pad_tail<T: Copy>(v: &mut Vec<T>, filled: usize) {
-    if let Some(&last) = v.last() {
-        v.resize(filled, last);
-    }
-}
-
-/// Extracts `width` floats at `col_off` from each strided row.
-pub(crate) fn take_cols(
-    src: &[f32],
-    rows: usize,
-    stride: usize,
-    col_off: usize,
-    width: usize,
-) -> Vec<f32> {
-    let mut out = Vec::with_capacity(rows * width);
-    for r in 0..rows {
-        let lo = r * stride + col_off;
-        out.extend_from_slice(&src[lo..lo + width]);
-    }
-    out
-}
-
-/// Coarse row buckets for 1-layer MTP launches.
-pub(crate) fn mtp_row_bucket(m: usize) -> usize {
-    if m <= 4 {
-        m.max(1)
-    } else {
-        m.next_power_of_two()
-    }
-}
-
-/// All `mtp_row_bucket` values up to `cap`.
-pub(crate) fn mtp_buckets(cap: usize) -> Vec<usize> {
-    let mut out = Vec::new();
-    for n in 1..=4usize {
-        if n <= cap {
-            out.push(n);
-        }
-    }
-    let mut p = 8usize;
-    while p <= cap {
-        out.push(p);
-        p <<= 1;
-    }
-    out
-}
-
-/// Top-1 softmax log-probability over `k` descending logits for `row`.
-pub(crate) fn row_lp(vals: &[f32], row: usize, k: usize) -> f32 {
-    let slice = &vals[row * k..(row + 1) * k];
-    let best = slice[0];
-    if !best.is_finite() {
-        return f32::NAN;
-    }
-    let mut sum = 0.0f32;
-    for &v in slice {
-        sum += (v - best).exp();
-    }
-    if sum > 0.0 { -sum.ln() } else { f32::NAN }
 }
 
 pub(crate) fn push_picks(
@@ -417,8 +356,8 @@ pub(crate) fn draft_mtp_headless(
     Ok((drafts, (!lps.is_empty()).then_some(lps)))
 }
 
-/// Per-stream drafted token lists paired with optional softmax log-probs.
-pub(crate) type BatchDrafts = (Vec<Vec<u32>>, Vec<Vec<f32>>);
+/// Per-stream drafted token lists, log-probs, and executed draft counts.
+pub(crate) type BatchDrafts = (Vec<Vec<u32>>, Vec<Vec<f32>>, Vec<usize>);
 
 type BatchStepOut = (Vec<u32>, Option<Vec<f32>>, Option<ChainHid>);
 
@@ -484,189 +423,163 @@ fn step_batch_ext(
     Ok((ids, lps, chain))
 }
 
-/// Runs batched headless MTP drafting with optional multi-slot adaptive pruning.
+/// Runs batched headless MTP drafting with per-slot caps and compaction.
 pub(crate) fn draft_batch_headless(
     target: &mut dyn Hooks,
     drafter: &mut MtpDrafter,
     jobs: &[MtpJob<'_>],
     (taps, dual_stride): (&TapsBuf, Option<(usize, usize)>),
-    (chain_n, specs, vocab): (usize, &[SpecLen], Option<usize>),
+    (caps, specs, vocab): (&[usize], &[SpecLen], Option<usize>),
+    (load, hold): (Option<&LoadDepth>, ProbeHold),
 ) -> Result<BatchDrafts, Error> {
     let n = jobs.len();
-    if n == 0 || chain_n == 0 {
-        return Ok((vec![Vec::new(); n], vec![Vec::new(); n]));
+    if n == 0 {
+        return Ok((Vec::new(), Vec::new(), Vec::new()));
+    }
+    let max_cap = caps.iter().take(n).copied().max().unwrap_or(0);
+    let gpu = matches!(taps, TapsBuf::Device { .. });
+    if max_cap == 0 {
+        let _ = run_first_batch(target, drafter, jobs, taps, dual_stride, Wants::NONE, true)?;
+        return Ok((vec![Vec::new(); n], vec![Vec::new(); n], vec![0; n]));
     }
     let wants = drafter.wants();
-    let gpu = matches!(taps, TapsBuf::Device { .. });
     let adaptive = specs.len() == n && specs.iter().all(SpecLen::is_adaptive);
     warm_batch_ple(target, jobs, None);
     let (first_out, end_rows) =
         run_first_batch(target, drafter, jobs, taps, dual_stride, wants, !gpu)?;
-    let mut out: Vec<Vec<u32>> = vec![Vec::with_capacity(chain_n); n];
-    let mut lps: Vec<Vec<f32>> = vec![Vec::with_capacity(chain_n); n];
+    let mut out: Vec<Vec<u32>> = (0..n).map(|i| Vec::with_capacity(caps[i])).collect();
+    let mut lps: Vec<Vec<f32>> = (0..n).map(|i| Vec::with_capacity(caps[i])).collect();
+    let mut active: Vec<usize> = (0..n).filter(|&i| caps[i] >= 1).collect();
+    let active_rows: Vec<usize> = active.iter().map(|&i| end_rows[i]).collect();
+    let need_chain = active.iter().any(|&i| caps[i] >= 2);
     let (ids, lp_opt, mut cur_hid) = step_batch_ext(
         target,
         drafter,
         &first_out,
-        &end_rows,
-        (chain_n > 1, false, vocab, adaptive),
+        &active_rows,
+        (need_chain, false, vocab, adaptive),
     )?;
-    for i in 0..n {
-        out[i].push(ids[i]);
-        if let Some(ref lp_vec) = lp_opt {
-            lps[i].push(lp_vec[i]);
+    for (pos, &i) in active.iter().enumerate() {
+        out[i].push(ids[pos]);
+        if let Some(v) = lp_opt.as_ref() {
+            lps[i].push(v[pos]);
         }
     }
-    let seq_rows: Vec<usize> = (0..n).collect();
-    for step in 1..chain_n {
-        if adaptive && !batch_should_chain(specs, &lps, step, target.stateful()) {
+    for step in 1..max_cap {
+        if adaptive && n == 1 && !specs[0].more((!lps[0].is_empty()).then_some(&lps[0]), step) {
             break;
+        }
+        let next: Vec<(usize, usize)> = active
+            .iter()
+            .enumerate()
+            .filter(|&(_, &i)| {
+                step < caps[i]
+                    && (!adaptive
+                        || n == 1
+                        || hold == ProbeHold::All
+                        || specs[i].cond(step, lps[i].last().copied()) >= 0.25)
+            })
+            .map(|(pos, &i)| (pos, i))
+            .collect();
+        if next.is_empty() {
+            break;
+        }
+        if adaptive && n > 1 && hold != ProbeHold::All {
+            let cur_d: Vec<usize> = out.iter().map(Vec::len).collect();
+            let next_ids: Vec<usize> = next.iter().map(|&(_, i)| i).collect();
+            if !batch_should_chain(specs, &cur_d, &lps, &next_ids, load) {
+                break;
+            }
         }
         warm_batch_ple(target, jobs, Some(&out));
         let hid = cur_hid.as_ref().expect("chained hidden state");
-        let toks: Vec<[u32; 1]> = out.iter().map(|v| [*v.last().unwrap()]).collect();
-        let step_spans: Vec<MtpSpan<'_>> = jobs
+        let toks: Vec<[u32; 1]> = next.iter().map(|&(_, i)| [out[i][step - 1]]).collect();
+        let step_spans: Vec<MtpSpan<'_>> = next
             .iter()
             .enumerate()
-            .map(|(i, j)| MtpSpan {
-                slot: j.slot,
-                start_pos: (j.new_start - 1 + step) as u32,
-                tokens: &toks[i],
-                hidden: hid.at(i),
+            .map(|(k, &(pos, i))| MtpSpan {
+                slot: jobs[i].slot,
+                start_pos: (jobs[i].new_start - 1 + step) as u32,
+                tokens: &toks[k],
+                hidden: hid.at(pos),
             })
             .collect();
         let outs = drafter.run_batch(target, &step_spans, wants, !gpu)?;
+        let seq_rows: Vec<usize> = (0..next.len()).collect();
+        let need_more = next.iter().any(|&(_, i)| step + 1 < caps[i]);
         let (ids, lp_opt, next_hid) = step_batch_ext(
             target,
             drafter,
             &outs,
             &seq_rows,
-            (step + 1 < chain_n, true, vocab, adaptive),
+            (need_more, true, vocab, adaptive),
         )?;
-        for i in 0..n {
-            out[i].push(ids[i]);
-            if let Some(ref lp_vec) = lp_opt {
-                lps[i].push(lp_vec[i]);
+        for (k, &(_, i)) in next.iter().enumerate() {
+            out[i].push(ids[k]);
+            if let Some(v) = lp_opt.as_ref() {
+                lps[i].push(v[k]);
             }
         }
+        active = next.into_iter().map(|(_, i)| i).collect();
         cur_hid = next_hid;
     }
+    let executed: Vec<usize> = out.iter().map(Vec::len).collect();
     if adaptive {
-        prune_batch_drafts(&mut out, &mut lps, specs, target.stateful());
+        for (i, k) in prune_batch_depths(specs, &executed, &lps, load, hold)
+            .into_iter()
+            .enumerate()
+        {
+            out[i].truncate(k);
+            lps[i].truncate(k);
+        }
     }
     if out.iter().any(|v| !v.is_empty()) {
         warm_batch_ple(target, jobs, Some(&out));
     }
-    Ok((out, lps))
+    Ok((out, lps, executed))
 }
 
-/// Effective verify rows across decode and tiled kernels.
-fn verify_tile_rows(rows: usize) -> usize {
-    let bucket = row_bucket(rows);
-    if bucket <= 8 {
-        bucket
+/// Feeds deferred `(tokens, taps)` chunks into `drafter` for `slot`.
+pub(crate) fn flush_mtp(
+    target: &mut dyn Hooks,
+    drafter: &mut MtpDrafter,
+    (slot, mut pos0): (u32, u32),
+    (tokens, taps): (&[u32], &[f32]),
+    chunk: usize,
+    want_tok: bool,
+) -> Result<Option<u32>, Error> {
+    if tokens.is_empty() {
+        return Ok(None);
+    }
+    let width = drafter.hidden();
+    let wants = if want_tok {
+        drafter.wants()
     } else {
-        bucket.next_power_of_two()
-    }
-}
-
-/// Best `(keep_m, rate)` for sorted survival candidates.
-fn pick_batch_prefix(
-    cands: &[(f64, usize, usize)],
-    n: usize,
-    drafted: usize,
-    cost: crate::spec_len::CostModel,
-    stateful: bool,
-) -> (usize, f64) {
-    let commit_ms = if stateful { 3.0 * n as f64 } else { 0.0 };
-    let base_draft_ms = cost.draft_ms(drafted);
-    let mut best_m = 0usize;
-    let mut best_rate = (n as f64) / (cost.verify_ms(verify_tile_rows(n)) + base_draft_ms);
-    let mut sum_e = n as f64;
-    for (idx, &(s_val, _, _)) in cands.iter().enumerate() {
-        sum_e += s_val;
-        let m = idx + 1;
-        let step_ms = cost.verify_ms(verify_tile_rows(n + m)) + commit_ms + base_draft_ms;
-        let rate = sum_e / step_ms;
-        if rate > best_rate * (1.0 + 1e-9) {
-            best_rate = rate;
-            best_m = m;
+        Wants::NONE
+    };
+    let mut off = 0usize;
+    let mut last_tok = None;
+    while off < tokens.len() {
+        let len = (tokens.len() - off).min(chunk);
+        let last = off + len == tokens.len();
+        let h = &taps[off * width..(off + len) * width];
+        let outs = drafter.run_taps(
+            target,
+            (slot, pos0),
+            &tokens[off..off + len],
+            TapsIn::Host(h),
+            if last { wants } else { Wants::NONE },
+            true,
+        )?;
+        if want_tok && last {
+            last_tok = Some(if drafter.has_head() {
+                drafter.ids(outs[0])?[0]
+            } else {
+                read_last_ext(target, drafter, &outs, len, false, None, false)?.0
+            });
         }
+        pos0 += len as u32;
+        off += len;
     }
-    (best_m, best_rate)
-}
-
-/// Sorted `(survival, stream, depth)` candidates for `specs` and `lps`.
-fn batch_cands(
-    specs: &[SpecLen],
-    lps: &[Vec<f32>],
-    depth: usize,
-    extra: bool,
-) -> Vec<(f64, usize, usize)> {
-    let n = specs.len();
-    let mut cands = Vec::with_capacity(n * (depth + usize::from(extra)));
-    for i in 0..n {
-        let mut s_prod = 1.0f64;
-        for j in 1..=depth {
-            s_prod *= specs[i].cond(j, lps[i].get(j - 1).copied());
-            cands.push((s_prod, i, j));
-        }
-        if extra {
-            s_prod *= specs[i].cond(depth + 1, None);
-            cands.push((s_prod, i, depth + 1));
-        }
-    }
-    cands.sort_by(|a, b| {
-        b.0.total_cmp(&a.0)
-            .then_with(|| a.1.cmp(&b.1))
-            .then_with(|| a.2.cmp(&b.2))
-    });
-    cands
-}
-
-/// Whether another batched MTP step beats its marginal cost.
-fn batch_should_chain(specs: &[SpecLen], lps: &[Vec<f32>], step: usize, stateful: bool) -> bool {
-    let n = specs.len();
-    if n == 1 {
-        let slice = (!lps[0].is_empty()).then_some(lps[0].as_slice());
-        return specs[0].more(slice, step);
-    }
-    let cost = specs[0].cost;
-    let cur = batch_cands(specs, lps, step, false);
-    let (_, cur_rate) = pick_batch_prefix(&cur, n, step, cost, stateful);
-    let next = batch_cands(specs, lps, step, true);
-    let (_, next_rate) = pick_batch_prefix(&next, n, step + 1, cost, stateful);
-    next_rate > cur_rate * (1.0 + 1e-9)
-}
-
-/// Prunes per-stream drafts to maximize aggregate tokens per millisecond.
-pub(crate) fn prune_batch_drafts(
-    out: &mut [Vec<u32>],
-    lps: &mut [Vec<f32>],
-    specs: &[SpecLen],
-    stateful: bool,
-) {
-    let n = out.len();
-    if n == 0 || out[0].is_empty() {
-        return;
-    }
-    if n == 1 {
-        let drafted = out[0].len();
-        let lp_slice = (!lps[0].is_empty()).then_some(lps[0].as_slice());
-        let keep = specs[0].choose(lp_slice, drafted, drafted);
-        out[0].truncate(keep);
-        lps[0].truncate(keep);
-        return;
-    }
-    let drafted = out[0].len();
-    let cands = batch_cands(specs, lps, drafted, false);
-    let (best_m, _) = pick_batch_prefix(&cands, n, drafted, specs[0].cost, stateful);
-    let mut keep_k = vec![0usize; n];
-    for &(_, i, j) in &cands[..best_m] {
-        keep_k[i] = keep_k[i].max(j);
-    }
-    for i in 0..n {
-        out[i].truncate(keep_k[i]);
-        lps[i].truncate(keep_k[i]);
-    }
+    Ok(last_tok)
 }

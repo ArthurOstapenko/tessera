@@ -45,8 +45,13 @@ impl TemplateChat {
 
     /// Inkling-2 with its own `response_template`. It has no `thinking_off`.
     pub(crate) fn inkling2() -> Self {
-        let own = include_str!("../../../chat/tests/inkling2_tokenizer_config.json");
-        Self::new(INKLING2_TEMPLATE, ResponseParser::from_config(own).unwrap())
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/hf/inkling2/tokenizer_config.json");
+        let own = std::fs::read_to_string(&path).expect("inkling2 fixture tokenizer_config.json");
+        Self::new(
+            INKLING2_TEMPLATE,
+            ResponseParser::from_config(&own).unwrap(),
+        )
     }
 }
 

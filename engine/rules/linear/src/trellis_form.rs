@@ -10,9 +10,9 @@ pub fn elem(bf16: bool) -> usize {
     if bf16 { 2 } else { 4 }
 }
 
-/// Reports whether `(k2, book)` uses the generic 2-bit kernel.
+/// Whether `(k2, book)` needs f16 tiles, not MXFP8.
 pub fn is_k2_form(k2: u32, book: u32) -> bool {
-    book == 3 || !k2.is_multiple_of(2)
+    book == 3 || book == tessera_mem::trellis::MUL1_F16_BOOK || !k2.is_multiple_of(2)
 }
 
 /// Whether every `(k2, book)` code runs on MXFP8 tiles.

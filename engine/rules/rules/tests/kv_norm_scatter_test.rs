@@ -1,5 +1,6 @@
 //! Verifies fused per-head norm, RoPE, and kept-cache scatter.
 
+mod scope;
 use tessera_rules as _;
 
 use tessera_graph::DimName::{Context, HeadDim, Heads, KvHeads, Rows, Seqs};
@@ -323,6 +324,14 @@ fn kv_norm_scatter_matches() {
             &mut draws,
         );
     }
+    let n = "kv_norm_scatter";
+    let mut d = Device::default().favoring(n);
+    d.platform.limits.lanes = 32;
+    let g = scatter_graph(4, 4, 128, Some(12), Mode::BareRms);
+    let ds = [(Context, 32), (Rows, 16)];
+    let [h, m] = scope::pair(g, 2, &ds, &d, "kv_norm_scatter:vec=1");
+    let tr = |p| scope::step(p, n).kernel.load(0).unwrap().trips;
+    assert_eq!((tr(&h), tr(&m)), (4.0, 1.0));
 }
 
 #[test]

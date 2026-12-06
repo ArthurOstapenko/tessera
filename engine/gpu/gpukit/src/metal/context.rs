@@ -723,7 +723,7 @@ impl Device for Context {
             backend: crate::backend::Backend::Metal.name(),
             arch,
             name,
-            driver: String::new(),
+            driver: disk::os_version(),
             limits: self.limits(),
             units,
             bandwidth,
@@ -895,6 +895,7 @@ impl Device for Context {
     /// Commits this thread's command buffer. Returns its GPU seconds.
     fn finish(&self) -> Result<Option<f64>, Error> {
         self.reject_capture("finish")?;
+        let target = super::target_ticket(self.id());
         let taken = PENDING.with(|p| {
             let mut p = p.borrow_mut();
             match &*p {
@@ -903,7 +904,21 @@ impl Device for Context {
             }
         });
         let mut ops = self.ops();
-        Ok(taken.map(|p| p.finish(&mut ops)))
+        let out = taken.map(|p| p.finish(&mut ops));
+        super::finish_ticket(self.id(), target);
+        Ok(out)
+    }
+
+    fn note_queued(&self) -> u64 {
+        super::note_ticket(self.id())
+    }
+
+    fn finished_ticket(&self) -> u64 {
+        super::read_ticket(self.id())
+    }
+
+    fn thread_local_queue(&self) -> bool {
+        true
     }
 
     fn has_barriers(&self) -> bool {

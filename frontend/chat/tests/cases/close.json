@@ -1,0 +1,1101 @@
+{
+  "parsers": {
+    "compact_xml": {
+      "fields": {
+        "tool_calls": {
+          "open_pattern": "<tool_call><function=(?P<name>[^>\\n]+)>",
+          "close": "</tool_call>",
+          "content": "xml-inline",
+          "content_args": {
+            "tag_pattern": "<parameter=(?P<key>[^>\\n]+)>\\n?(?P<value>.*?)\\n?</parameter>"
+          },
+          "transform": {
+            "type": "function",
+            "function": {
+              "name": "{name}",
+              "arguments": "{content}"
+            }
+          }
+        }
+      }
+    },
+    "delay_tokens": {
+      "fields": {
+        "reasoning_content": {
+          "open": "<think>",
+          "close_pattern": "</think>",
+          "content": "text"
+        },
+        "content": {
+          "close_pattern": "<end>(?!.*literal)",
+          "content": "text"
+        }
+      }
+    },
+    "lookahead_end": {
+      "fields": {
+        "content": {
+          "close_pattern": "<end>(?!-more)",
+          "content": "text"
+        },
+        "tool_calls": {
+          "open_pattern": "<tool_call>\\s*<function=(?P<name>[^>\\n]+)>",
+          "close": "</tool_call>",
+          "content": "xml-inline",
+          "content_args": {
+            "tag_pattern": "<parameter=(?P<key>[^>\\n]+)>\\n?(?P<value>.*?)\\n?</parameter>"
+          },
+          "transform": {
+            "type": "function",
+            "function": {
+              "name": "{name}",
+              "arguments": "{content}"
+            }
+          }
+        }
+      }
+    },
+    "lookahead_think": {
+      "fields": {
+        "reasoning_content": {
+          "open": "<think>",
+          "close_pattern": "</think>(?!-literal)",
+          "content": "text"
+        },
+        "tool_calls": {
+          "open_pattern": "<tool_call>\\s*<function=(?P<name>[^>\\n]+)>",
+          "close": "</tool_call>",
+          "content": "xml-inline",
+          "content_args": {
+            "tag_pattern": "<parameter=(?P<key>[^>\\n]+)>\\n?(?P<value>.*?)\\n?</parameter>"
+          },
+          "transform": {
+            "type": "function",
+            "function": {
+              "name": "{name}",
+              "arguments": "{content}"
+            }
+          }
+        }
+      }
+    },
+    "odd_call": {
+      "fields": {
+        "tool_calls": {
+          "open_pattern": "<call\\s+\\[(?P<name>\\w+)\\]>",
+          "close": "</call>",
+          "content": "json"
+        }
+      }
+    },
+    "pipe_close": {
+      "fields": {
+        "content": {
+          "close_pattern": "<\\|im_end\\|>",
+          "content": "text"
+        }
+      }
+    },
+    "xml_inline_closers": {
+      "fields": {
+        "reasoning_content": {
+          "open": "<think>",
+          "close_pattern": "</think>|(?=<tool_call>)",
+          "content": "text"
+        },
+        "tool_calls": {
+          "open_pattern": "<tool_call>\\s*<function=(?P<name>[^>\\n]+)>",
+          "close_pattern": "</tool_call>|(?=<tool_call>)",
+          "content": "xml-inline",
+          "content_args": {
+            "tag_pattern": "<parameter=(?P<key>[^>\\n]+)>\\n?(?P<value>.*?)\\n?(?:</parameter>|(?=<parameter=)|(?=</function>))"
+          },
+          "transform": {
+            "type": "function",
+            "function": {
+              "name": "{name}",
+              "arguments": "{content}"
+            }
+          }
+        },
+        "content": {
+          "close": [
+            "<|im_end|>"
+          ],
+          "content": "text"
+        }
+      }
+    }
+  },
+  "cases": [
+    {
+      "kind": "parse",
+      "name": "close_compact_xml_parse",
+      "parser": {
+        "ref": "compact_xml"
+      },
+      "raw": "<tool_call><function=echo><parameter=x>1</parameter></function></tool_call>",
+      "want": {
+        "tool_calls": [
+          {
+            "name": "echo",
+            "arguments": {
+              "x": 1
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parser",
+      "name": "close_compact_xml_prefix",
+      "parser": {
+        "ref": "compact_xml"
+      },
+      "call_prefix": [
+        {
+          "name": "echo",
+          "want": "<tool_call><function=echo>"
+        }
+      ]
+    },
+    {
+      "kind": "parse",
+      "name": "close_competing_longer_alternation",
+      "parser": {
+        "inline": {
+          "fields": {
+            "reasoning_content": {
+              "open": "<think>",
+              "close_pattern": "</think>\\s*</analysis>|</think>(?!-literal)",
+              "content": "text"
+            }
+          }
+        }
+      },
+      "chunks": [
+        "<think>plan</think> ",
+        "</analysis>answer"
+      ],
+      "want": {
+        "reasoning": "plan",
+        "content": "answer"
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "close_deferred_tool_calls_separate",
+      "parser": {
+        "xml_tool": {
+          "close_pattern": "</tool_call>(?!-literal)",
+          "tag_pattern": "<parameter=(?P<key>[^>\\n]+)>\\n?(?P<value>.*?)\\n?</parameter>"
+        }
+      },
+      "also_parsers": [
+        {
+          "xml_tool": {
+            "close_pattern": "</tool_call>(?!.*-literal)",
+            "tag_pattern": "<parameter=(?P<key>[^>\\n]+)>\\n?(?P<value>.*?)\\n?</parameter>"
+          }
+        }
+      ],
+      "raw": "<tool_call>\n<function=ping>\n<parameter=x>1</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=ping>\n<parameter=x>2</parameter>\n</function>\n</tool_call> All done.",
+      "splits": "all",
+      "want": {
+        "content": "\n All done.",
+        "tool_calls": [
+          {
+            "name": "ping",
+            "arguments": {
+              "x": 1
+            }
+          },
+          {
+            "name": "ping",
+            "arguments": {
+              "x": 2
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "close_delayed_reasoning_tokens_after_close",
+      "parser": {
+        "ref": "delay_tokens"
+      },
+      "chunks": [
+        "<end>-literal <think>plan</think>",
+        "",
+        "é"
+      ],
+      "want": {
+        "content": "<end>-literal é",
+        "reasoning": "plan",
+        "reasoning_tokens": 1
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "close_delayed_reasoning_tokens_after_open",
+      "parser": {
+        "ref": "delay_tokens"
+      },
+      "chunks": [
+        "<end>-literal <think>",
+        "",
+        "é</think>answer"
+      ],
+      "want": {
+        "content": "<end>-literal answer",
+        "reasoning": "é",
+        "reasoning_tokens": 3
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "close_delayed_reasoning_tokens_inside",
+      "parser": {
+        "ref": "delay_tokens"
+      },
+      "chunks": [
+        "<end>-literal <think>plan",
+        "",
+        "é",
+        " more</think>answer"
+      ],
+      "want": {
+        "content": "<end>-literal answer",
+        "reasoning": "plané more",
+        "reasoning_tokens": 4
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "close_escaped_pipe_lt_preserved",
+      "parser": {
+        "ref": "pipe_close"
+      },
+      "raw": "1 < 2",
+      "want": {
+        "content": "1 < 2"
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "close_escaped_pipe_stops",
+      "parser": {
+        "ref": "pipe_close"
+      },
+      "raw": "hi<|im_end|>x",
+      "want": {
+        "content": "hi"
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "close_lookahead_end_closes",
+      "parser": {
+        "ref": "lookahead_end"
+      },
+      "chunks": [
+        "answer<end>",
+        " <tool_call><function=ping><parameter=x>1</parameter></function></tool_call>"
+      ],
+      "want": {
+        "content": "answer"
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "close_lookahead_end_more_continues",
+      "parser": {
+        "ref": "lookahead_end"
+      },
+      "chunks": [
+        "answer<end>",
+        "-more <tool_call><function=ping><parameter=x>1</parameter></function></tool_call>"
+      ],
+      "want": {
+        "content": "answer<end>-more ",
+        "tool_calls": [
+          {
+            "name": "ping",
+            "arguments": {
+              "x": 1
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "close_lookahead_think_closes_before_call",
+      "parser": {
+        "ref": "lookahead_think"
+      },
+      "chunks": [
+        "<think>draft </think>",
+        " <tool_call><function=ping><parameter=x>1</parameter></function></tool_call>"
+      ],
+      "want": {
+        "reasoning": "draft ",
+        "content": " ",
+        "tool_calls": [
+          {
+            "name": "ping",
+            "arguments": {
+              "x": 1
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "close_lookahead_think_literal_kept",
+      "parser": {
+        "ref": "lookahead_think"
+      },
+      "raw": "<think>draft </think>-literal <tool_call><function=ping><parameter=x>1</parameter></function></tool_call> still thinking</think>answer",
+      "splits": "all",
+      "want": {
+        "reasoning": "draft </think>-literal <tool_call><function=ping><parameter=x>1</parameter></function></tool_call> still thinking",
+        "content": "answer"
+      }
+    },
+    {
+      "kind": "parser",
+      "name": "close_odd_pattern_no_prefix",
+      "parser": {
+        "ref": "odd_call"
+      },
+      "call_prefix": [
+        {
+          "name": "echo",
+          "absent": true
+        }
+      ]
+    },
+    {
+      "kind": "parse",
+      "name": "close_optional_delayed_span",
+      "parser": {
+        "inline": {
+          "fields": {
+            "reasoning_content": {
+              "open": "<think>",
+              "close_pattern": "</think>(?:\\s*</analysis>)?(?!-literal)",
+              "content": "text"
+            }
+          }
+        }
+      },
+      "also_parsers": [
+        {
+          "inline": {
+            "fields": {
+              "reasoning_content": {
+                "open": "<think>",
+                "close_pattern": "</think>(?:\\s*</analysis>)?",
+                "content": "text"
+              }
+            }
+          }
+        }
+      ],
+      "chunks": [
+        "<think>plan</think> ",
+        "</analysis>answer"
+      ],
+      "want": {
+        "reasoning": "plan",
+        "content": "answer"
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "close_r10_end_of_body_dollar",
+      "parser": {
+        "xml_tool": {
+          "close_pattern": "</function></tool_call>",
+          "tag_pattern": "<parameter=(?P<key>[^>]+)>(?P<value>.*?)(?:</parameter>|$)"
+        }
+      },
+      "raw": "<tool_call><function=ping><parameter=y>2</parameter><parameter=x>1</function></tool_call> All done.",
+      "splits": "all",
+      "want": {
+        "content": " All done.",
+        "tool_calls": [
+          {
+            "name": "ping",
+            "arguments": {
+              "y": 2,
+              "x": 1
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "close_r10_zero_width_closer",
+      "parser": {
+        "xml_tool": {
+          "close_pattern": "(?=</function>)",
+          "tag_pattern": "[<]parameter=(?P<key>[^>]+)>(?P<value>.*?)(?:</parameter>|(?=</function></tool_call>))"
+        }
+      },
+      "chunks": [
+        "<tool_call><function=ping><parameter=y>2</parameter><parameter=x>1</function>",
+        "</tool_call> All done."
+      ],
+      "splits": "all",
+      "want": {
+        "content": "</function></tool_call> All done.",
+        "tool_calls": [
+          {
+            "name": "ping",
+            "arguments": {
+              "y": 2,
+              "x": 1
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "close_r11_overlap_fn_close",
+      "parser": {
+        "xml_tool": {
+          "close_pattern": "</function></tool_call>",
+          "tag_pattern": "<parameter=(?P<key>[^>]+)>(?P<value>.*?)(?:</parameter>|</function>)"
+        }
+      },
+      "chunks": [
+        "<tool_call><function=ping><parameter=x>1</function>",
+        "</tool_call> next <tool_call><function=ping><parameter=x>2</function>",
+        "</tool_call> All done."
+      ],
+      "splits": "all",
+      "want": {
+        "content": " next  All done.",
+        "tool_calls": [
+          {
+            "name": "ping",
+            "arguments": {
+              "x": 1
+            }
+          },
+          {
+            "name": "ping",
+            "arguments": {
+              "x": 2
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "close_r11_overlap_param_close",
+      "parser": {
+        "xml_tool": {
+          "close_pattern": "</parameter></function></tool_call>",
+          "tag_pattern": "<parameter=(?P<key>[^>]+)>(?P<value>.*?)(?:</parameter>|(?=<parameter=)|(?=</function>))"
+        }
+      },
+      "chunks": [
+        "<tool_call><function=ping><parameter=x>1</parameter>",
+        "</function></tool_call> next <tool_call><function=ping><parameter=x>2</parameter>",
+        "</function></tool_call> All done."
+      ],
+      "splits": "all",
+      "want": {
+        "content": " next  All done.",
+        "tool_calls": [
+          {
+            "name": "ping",
+            "arguments": {
+              "x": 1
+            }
+          },
+          {
+            "name": "ping",
+            "arguments": {
+              "x": 2
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "close_r11_overlap_param_fn_close",
+      "parser": {
+        "xml_tool": {
+          "close_pattern": "</function></tool_call>",
+          "tag_pattern": "<parameter=(?P<key>[^>]+)>(?P<value>.*?)</parameter></function>"
+        }
+      },
+      "chunks": [
+        "<tool_call><function=ping><parameter=x>1</parameter></function>",
+        "</tool_call> next <tool_call><function=ping><parameter=x>2</parameter></function>",
+        "</tool_call> All done."
+      ],
+      "splits": "all",
+      "want": {
+        "content": " next  All done.",
+        "tool_calls": [
+          {
+            "name": "ping",
+            "arguments": {
+              "x": 1
+            }
+          },
+          {
+            "name": "ping",
+            "arguments": {
+              "x": 2
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "close_r11_overlap_trailing_newline",
+      "parser": {
+        "xml_tool": {
+          "close_pattern": "</parameter></function></tool_call>",
+          "tag_pattern": "<parameter=(?P<key>[^>]+)>\\n?(?P<value>.*?)\\n?</parameter>"
+        }
+      },
+      "chunks": [
+        "<tool_call><function=ping><parameter=msg>\nhello\n</parameter>",
+        "</function></tool_call> next <tool_call><function=ping><parameter=msg>\nbye\n</parameter>",
+        "</function></tool_call> All done."
+      ],
+      "splits": "all",
+      "want": {
+        "content": " next  All done.",
+        "tool_calls": [
+          {
+            "name": "ping",
+            "arguments": {
+              "msg": "hello"
+            }
+          },
+          {
+            "name": "ping",
+            "arguments": {
+              "msg": "bye"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "close_r12_tail_fn_one",
+      "parser": {
+        "xml_tool": {
+          "close_pattern": "</function>",
+          "tag_pattern": "<parameter=(?P<key>[^>]+)>(?P<value>.*?)</parameter></function></tool_call>"
+        }
+      },
+      "chunks": [
+        "<tool_call><function=ping><parameter=x>1</parameter></function>",
+        "</tool_call> All done."
+      ],
+      "splits": "all",
+      "want": {
+        "content": "</tool_call> All done.",
+        "tool_calls": [
+          {
+            "name": "ping",
+            "arguments": {
+              "x": 1
+            }
+          }
+        ]
+      },
+      "also_parsers": [
+        {
+          "xml_tool": {
+            "close_pattern": "[<]/function>",
+            "tag_pattern": "<parameter=(?P<key>[^>]+)>(?P<value>.*?)</parameter></function></tool_call>"
+          }
+        }
+      ]
+    },
+    {
+      "kind": "parse",
+      "name": "close_r12_tail_fn_raw_param_close",
+      "parser": {
+        "xml_tool": {
+          "close_pattern": "</function>",
+          "tag_pattern": "<parameter=(?P<key>[^>]+)>(?P<value>.*?)</parameter></function></tool_call>"
+        }
+      },
+      "chunks": [
+        "<tool_call><function=ping><parameter=x>1</parameter></function>",
+        " All done."
+      ],
+      "splits": "all",
+      "want": {
+        "content": " All done.",
+        "tool_calls": [
+          {
+            "name": "ping",
+            "arguments": {
+              "x": "1</parameter>"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "close_r12_tail_fn_two",
+      "parser": {
+        "xml_tool": {
+          "close_pattern": "</function>",
+          "tag_pattern": "<parameter=(?P<key>[^>]+)>(?P<value>.*?)</parameter></function></tool_call>"
+        }
+      },
+      "chunks": [
+        "<tool_call><function=ping><parameter=x>1</parameter></function>",
+        "</tool_call> next ",
+        "<tool_call><function=ping><parameter=x>2</parameter></function>",
+        "</tool_call> All done."
+      ],
+      "splits": "all",
+      "want": {
+        "content": "</tool_call> next </tool_call> All done.",
+        "tool_calls": [
+          {
+            "name": "ping",
+            "arguments": {
+              "x": 1
+            }
+          },
+          {
+            "name": "ping",
+            "arguments": {
+              "x": 2
+            }
+          }
+        ]
+      },
+      "also_parsers": [
+        {
+          "xml_tool": {
+            "close_pattern": "[<]/function>",
+            "tag_pattern": "<parameter=(?P<key>[^>]+)>(?P<value>.*?)</parameter></function></tool_call>"
+          }
+        }
+      ]
+    },
+    {
+      "kind": "parse",
+      "name": "close_r12_tail_nl_one",
+      "parser": {
+        "xml_tool": {
+          "close_pattern": "</function></tool_call>",
+          "tag_pattern": "<parameter=(?P<key>[^>]+)>(?P<value>.*?)</parameter></function></tool_call>\\n"
+        }
+      },
+      "chunks": [
+        "<tool_call><function=ping><parameter=x>1</parameter></function></tool_call>",
+        "\n All done."
+      ],
+      "splits": "all",
+      "want": {
+        "content": "\n All done.",
+        "tool_calls": [
+          {
+            "name": "ping",
+            "arguments": {
+              "x": 1
+            }
+          }
+        ]
+      },
+      "also_parsers": [
+        {
+          "xml_tool": {
+            "close_pattern": "[<]/function></tool_call>",
+            "tag_pattern": "<parameter=(?P<key>[^>]+)>(?P<value>.*?)</parameter></function></tool_call>\\n"
+          }
+        }
+      ]
+    },
+    {
+      "kind": "parse",
+      "name": "close_r12_tail_nl_str",
+      "parser": {
+        "xml_tool": {
+          "close_pattern": "</function></tool_call>",
+          "tag_pattern": "<parameter=(?P<key>[^>]+)>(?P<value>.*?)</parameter></function></tool_call>\\n"
+        }
+      },
+      "chunks": [
+        "<tool_call><function=ping><parameter=x>hello</parameter></function></tool_call>",
+        "\n All done."
+      ],
+      "splits": "all",
+      "want": {
+        "content": "\n All done.",
+        "tool_calls": [
+          {
+            "name": "ping",
+            "arguments": {
+              "x": "hello"
+            }
+          }
+        ]
+      },
+      "also_parsers": [
+        {
+          "xml_tool": {
+            "close_pattern": "[<]/function></tool_call>",
+            "tag_pattern": "<parameter=(?P<key>[^>]+)>(?P<value>.*?)</parameter></function></tool_call>\\n"
+          }
+        }
+      ]
+    },
+    {
+      "kind": "parse",
+      "name": "close_r12_tail_nl_two",
+      "parser": {
+        "xml_tool": {
+          "close_pattern": "</function></tool_call>",
+          "tag_pattern": "<parameter=(?P<key>[^>]+)>(?P<value>.*?)</parameter></function></tool_call>\\n"
+        }
+      },
+      "chunks": [
+        "<tool_call><function=ping><parameter=x>1</parameter></function></tool_call>",
+        "\n next ",
+        "<tool_call><function=ping><parameter=x>2</parameter></function></tool_call>",
+        "\n All done."
+      ],
+      "splits": "all",
+      "want": {
+        "content": "\n next \n All done.",
+        "tool_calls": [
+          {
+            "name": "ping",
+            "arguments": {
+              "x": 1
+            }
+          },
+          {
+            "name": "ping",
+            "arguments": {
+              "x": 2
+            }
+          }
+        ]
+      },
+      "also_parsers": [
+        {
+          "xml_tool": {
+            "close_pattern": "[<]/function></tool_call>",
+            "tag_pattern": "<parameter=(?P<key>[^>]+)>(?P<value>.*?)</parameter></function></tool_call>\\n"
+          }
+        }
+      ]
+    },
+    {
+      "kind": "parse",
+      "name": "close_r7_closer_prefix_not_leaked",
+      "parser": {
+        "xml_tool": {
+          "close_pattern": "[T]AIL</function></tool_call>",
+          "tag_pattern": "<parameter=(?P<key>[^>\\n]+)>\\n?(?P<value>.*?)\\n?(?:</parameter>|(?=<parameter=)|(?=</function>))"
+        }
+      },
+      "raw": "<tool_call><function=ping><parameter=x>1TAIL</function></tool_call>",
+      "want": {
+        "tool_calls": [
+          {
+            "name": "ping",
+            "arguments": {}
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "close_r7_competing_longer_literal",
+      "parser": {
+        "inline": {
+          "fields": {
+            "reasoning_content": {
+              "open": "<think>",
+              "close_pattern": "</think></analysis>|</think>",
+              "content": "text"
+            }
+          }
+        }
+      },
+      "raw": "<think>plan</think></analysis>answer",
+      "splits": "all",
+      "want": {
+        "reasoning": "plan",
+        "content": "answer"
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "close_r7_earlier_partial_literal",
+      "parser": {
+        "inline": {
+          "fields": {
+            "reasoning_content": {
+              "open": "<think>",
+              "close_pattern": "cd|abcdef",
+              "content": "text"
+            }
+          }
+        }
+      },
+      "chunks": [
+        "<think>planabcd",
+        "efanswer"
+      ],
+      "want": {
+        "reasoning": "plan",
+        "content": "answer"
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "close_r7_implicit_tag_closers",
+      "parser": {
+        "xml_tool": {
+          "close_pattern": "</function></tool_call>",
+          "tag_pattern": "<parameter=(?P<key>[^>\\n]+)>\\n?(?P<value>.*?)\\n?(?:</parameter>|(?=<parameter=)|(?=</function>))"
+        }
+      },
+      "also_parsers": [
+        {
+          "xml_tool": {
+            "close_pattern": "[<]/function></tool_call>",
+            "tag_pattern": "<parameter=(?P<key>[^>\\n]+)>\\n?(?P<value>.*?)\\n?(?:</parameter>|(?=<parameter=)|(?=</function>))"
+          }
+        },
+        {
+          "xml_tool": {
+            "close_pattern": "(?<=[0-9])</function></tool_call>",
+            "tag_pattern": "<parameter=(?P<key>[^>\\n]+)>\\n?(?P<value>.*?)\\n?(?:</parameter>|(?=<parameter=)|(?=</function>))"
+          }
+        }
+      ],
+      "chunks": [
+        "<tool_call><function=ping><parameter=x>1</function></tool_call>",
+        "\n<tool_call><function=ping><parameter=x>2</function></tool_call>",
+        " All done."
+      ],
+      "splits": "all",
+      "want": {
+        "content": "\n All done.",
+        "tool_calls": [
+          {
+            "name": "ping",
+            "arguments": {
+              "x": 1
+            }
+          },
+          {
+            "name": "ping",
+            "arguments": {
+              "x": 2
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "close_r7_lookbehind_quantifier",
+      "parser": {
+        "inline": {
+          "fields": {
+            "reasoning_content": {
+              "open": "<think>",
+              "close_pattern": "</think\\s*>(?<!raw</think>)",
+              "content": "text"
+            }
+          }
+        }
+      },
+      "also_parsers": [
+        {
+          "inline": {
+            "fields": {
+              "reasoning_content": {
+                "open": "<think>",
+                "close_pattern": "</think>(?<!raw</think>)",
+                "content": "text"
+              }
+            }
+          }
+        }
+      ],
+      "chunks": [
+        "<think>raw</think> first",
+        " end</think>answer"
+      ],
+      "want": {
+        "reasoning": "raw</think> first end",
+        "content": "answer"
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "close_r7_lookbehind_xml_closers",
+      "parser": {
+        "xml_tool": {
+          "close_pattern": "(?<=</parameter></function>)</tool_call>",
+          "tag_pattern": "<parameter=(?P<key>[^>\\n]+)>\\n?(?P<value>.*?)\\n?</parameter>"
+        }
+      },
+      "also_parsers": [
+        {
+          "xml_tool": {
+            "close_pattern": "(?<=</function>)</tool_call>",
+            "tag_pattern": "<parameter=(?P<key>[^>\\n]+)>\\n?(?P<value>.*?)\\n?</parameter>"
+          }
+        }
+      ],
+      "chunks": [
+        "<tool_call><function=ping><parameter=x>1</parameter></function></tool_call>",
+        "\n<tool_call><function=ping><parameter=x>2</parameter></function></tool_call>",
+        " All done."
+      ],
+      "splits": "all",
+      "want": {
+        "content": "\n All done.",
+        "tool_calls": [
+          {
+            "name": "ping",
+            "arguments": {
+              "x": 1
+            }
+          },
+          {
+            "name": "ping",
+            "arguments": {
+              "x": 2
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "close_xml_inline_adjacent",
+      "parser": {
+        "ref": "xml_inline_closers"
+      },
+      "raw": "<tool_call>\n<function=echo>\n<parameter=word>\namber\n</parameter>\n</function>\n<tool_call>\n<function=echo>\n<parameter=word>\namber\n</parameter>\n</function>\n</tool_call>",
+      "want": {
+        "tool_calls": [
+          {
+            "name": "echo",
+            "arguments": {
+              "word": "amber"
+            }
+          },
+          {
+            "name": "echo",
+            "arguments": {
+              "word": "amber"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "close_xml_inline_closes_think",
+      "parser": {
+        "ref": "xml_inline_closers"
+      },
+      "raw": "plan<tool_call>\n<function=echo>\n<parameter=word>\namber\n</parameter>\n</function>\n</tool_call>",
+      "in_thinking": true,
+      "want": {
+        "reasoning": "plan",
+        "tool_calls": [
+          {
+            "name": "echo",
+            "arguments": {
+              "word": "amber"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "close_xml_inline_implicit_param_close",
+      "parser": {
+        "ref": "xml_inline_closers"
+      },
+      "raw": "<tool_call>\n<function=echo>\n<parameter=a>one\n<parameter=b>two\n</function>\n</tool_call>",
+      "want": {
+        "tool_calls": [
+          {
+            "name": "echo",
+            "arguments": {
+              "a": "one",
+              "b": "two"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parser",
+      "name": "close_xml_inline_meta",
+      "parser": {
+        "ref": "xml_inline_closers"
+      },
+      "supports_tools": true,
+      "starts_thinking": [
+        [
+          "<|im_start|>assistant\n<think>\n",
+          true
+        ]
+      ],
+      "call_prefix": [
+        {
+          "name": "echo",
+          "want": "<tool_call>\n<function=echo>\n"
+        }
+      ]
+    },
+    {
+      "kind": "parse",
+      "name": "close_xml_inline_single",
+      "parser": {
+        "ref": "xml_inline_closers"
+      },
+      "raw": "<tool_call>\n<function=echo>\n<parameter=word>\namber\n</parameter>\n</function>\n</tool_call>",
+      "want": {
+        "tool_calls": [
+          {
+            "name": "echo",
+            "arguments": {
+              "word": "amber"
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

@@ -33,6 +33,9 @@ const INT4: &str = include_str!("int4.cu");
 const MX8: &str = include_str!("mx8.cu");
 pub(super) const MX64_SMEM: usize = (64 * 140 + 64 * 36 + 64) * 4;
 pub(super) const MX64_DBUF_SMEM: usize = (2 * 64 * 68 + 2 * 64 * 36 + 2 * 64) * 4;
+pub(super) const fn mx_small_smem(dbuf: bool) -> usize {
+    (if dbuf { 2 * 16 * 140 } else { 2 * 16 * 72 }) * 4
+}
 
 tessera_device::device_module!(pub(crate) linear_source, linear_source_with = Cuda("linear.kernel", LINEAR, crate::LOCAL));
 tessera_device::device_module!(pub(crate) bf16_source, bf16_source_with = Cuda("bf16_mm.kernel", BF16, crate::LOCAL));
@@ -127,11 +130,19 @@ impl MmKind {
             )
     }
 
+    fn is_mx_small(self) -> bool {
+        use MmKind::*;
+        matches!(
+            self,
+            Mxfp8 | Mxfp8Split | Mxfp8Wide | Mxfp8WideSplit | Mxfp8Mid | Mxfp8MidSplit
+        )
+    }
+
     fn source(
         self,
         blk: Option<u32>,
         [xb, yb, ob]: [bool; 3],
-        dbuf: bool,
+        [dbuf, w8a16]: [bool; 2],
         mode: u32,
         rms_eps: Option<f32>,
     ) -> tessera_lower::Source {
@@ -155,8 +166,13 @@ impl MmKind {
             return int4_source_with(self.entry(), io_defs(None, xb, yb, ob));
         };
         let mut defs = io_defs(blk.map(|v| (def, v as usize)), xb, yb, ob);
-        if dbuf && def.starts_with("MM_MX_R") && self.threads() == 128 {
-            defs.push(("MM_MX_DBUF", 1));
+        if self.is_mx_small() {
+            if dbuf {
+                defs.push(("MM_MX_DBUF", 1));
+            }
+            if w8a16 {
+                defs.push(("MM_MX_W8A16", 1));
+            }
         }
         if let Some(eps) = rms_eps {
             defs.push(("RMS_EPS_BITS", eps.to_bits() as usize));
@@ -176,7 +192,7 @@ impl MmKind {
     fn smem(self, x_bf16: bool, dbuf: bool) -> usize {
         use MmKind::*;
         let xp = if x_bf16 { 1 } else { 2 };
-        let mx = if dbuf { 2 } else { 1 } * 16 * 140 * 4;
+        let mx = mx_small_smem(dbuf);
         match self {
             Bf16 => ((xp * 16 * 36 + 4 * 8 * 36) * 4).max(16 * 132 * 4),
             Bf16Split | Bf16SplitK => (xp * 2 * 16 * 36 + 4 * 8 * 36) * 4,
@@ -328,7 +344,7 @@ fn bf16_ks(m: usize, n: usize, k: usize, target: usize) -> usize {
     source = self.kind.source(
         self.min_blocks,
         [self.x_bf16, self.y_bf16, self.o_bf16],
-        self.k.is_multiple_of(512),
+        [self.k.is_multiple_of(512), self.w8a16],
         self.mode,
         self.rms_eps,
     ),
@@ -337,7 +353,7 @@ fn bf16_ks(m: usize, n: usize, k: usize, target: usize) -> usize {
     load = mm_load,
     load_key = tessera_lower::load_key((
         self.m, self.n, self.k, self.ks, self.mode, self.min_blocks, self.kind, self.form.name(),
-        (self.x_bf16, self.y_bf16, self.o_bf16, self.rms_eps.map(f32::to_bits)),
+        (self.x_bf16, self.y_bf16, self.o_bf16, self.w8a16, self.rms_eps.map(f32::to_bits)),
     )),
     unproven,
 )]
@@ -353,6 +369,7 @@ struct FastMm {
     x_bf16: bool,
     y_bf16: bool,
     o_bf16: bool,
+    w8a16: bool,
     form: &'static dyn Stored,
 }
 
@@ -488,6 +505,7 @@ pub(super) struct MmSite {
     pub(super) rms_eps: Option<f32>,
     pub(super) x_bf16: bool,
     pub(super) x_mx8: bool,
+    pub(super) w8a16: bool,
     pub(super) form: &'static dyn Stored,
 }
 
@@ -501,6 +519,7 @@ impl MmSite {
     pub(super) fn rebind(&mut self, tree: &Tree, kind: MmKind, ks: usize) {
         let target = crate::plan_target(tree, self.m);
         (self.kind, self.ks) = (kind, ks);
+        self.w8a16 = kind.is_mx_small() && tune::mx_w8a16(&tree.knobs, target, self.m);
         self.min_blocks = kind.min_blocks(&tree.knobs, target);
         self.reduce_min_blocks = kind.reduce_min_blocks(&tree.knobs, target);
     }
@@ -552,6 +571,7 @@ impl MmSite {
             x_bf16: self.x_bf16,
             y_bf16: direct && epi.y_bf16,
             o_bf16: direct && epi.o_bf16,
+            w8a16: self.w8a16,
             form: self.form,
         };
         if !direct {
@@ -741,6 +761,7 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
         rms_eps,
         x_bf16,
         x_mx8,
+        w8a16: kind.is_mx_small() && tune::mx_w8a16(&tree.knobs, target, m),
         form,
     }))
 }
@@ -757,10 +778,8 @@ pub(crate) fn propose_mm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     use MmKind::*;
     let (mut site, epi) = tessera_linear::match_cuda_scaled_site(tree, at, mm_site)?;
     let code = epilogue::code(epi.mode);
-    if (matches!(
-        site.kind,
-        Mxfp8 | Mxfp8Split | Mxfp8Wide | Mxfp8WideSplit | Mxfp8Mid | Mxfp8MidSplit
-    ) && (matches!(code, EPI_GELU_TANH | EPI_GELU | EPI_BIAS_ADD) || has_bias2(epi.mode)))
+    if (site.kind.is_mx_small()
+        && (matches!(code, EPI_GELU_TANH | EPI_GELU | EPI_BIAS_ADD) || has_bias2(epi.mode)))
         || (code == EPI_ROW_SCALE_ADD && site.form.name() != "bf16")
     {
         return None;

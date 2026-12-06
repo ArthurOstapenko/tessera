@@ -28,6 +28,8 @@ impl Run<()> for Machine {
             "arch": std::env::consts::ARCH,
             "device": specs.name,
             "backend": specs.backend,
+            "device_arch": specs.arch,
+            "driver": specs.driver,
             "shares_host_memory": specs.integrated,
             "device_memory_gb": gb(specs.memory),
             "device_free_gb": free.map(gb),

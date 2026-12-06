@@ -30,6 +30,30 @@ fn flags_and_words() {
     let usage =
         "image [--n <k>] [--seed <s>] [--image-size <px>] [--clip <dir>] [-o <path>] [prompt...]";
     assert_eq!(Image::usage("[--clip <dir>]"), usage);
+    assert!(
+        Image::parse(&args(&["--help"]), &clip)
+            .err()
+            .is_some_and(|e| e.is_help())
+    );
+    assert!(
+        Image::parse(&args(&["-h"]), &clip)
+            .err()
+            .is_some_and(|e| e.is_help())
+    );
+    assert!(
+        Image::parse(&args(&["--help"]), &|_| Some(true))
+            .err()
+            .is_some_and(|e| e.is_help())
+    );
+    assert_eq!(
+        Image::parse(&args(&["--", "--help"]), &clip)
+            .ok()
+            .unwrap()
+            .prompt,
+        "--help"
+    );
+    let help = Image::help("[--clip <dir>]");
+    assert!(help.contains(usage) && help.contains("--n <k>"));
 }
 
 #[test]

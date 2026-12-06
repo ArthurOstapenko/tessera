@@ -3,7 +3,6 @@
 use tessera_graph::{Op, Order};
 use tessera_lower::Backend;
 use tessera_lower::form::Load as Stored;
-use tessera_lower::module::Target;
 use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Step, T, Term, Tree};
 
 const THREADS: usize = 128;
@@ -19,7 +18,7 @@ const LACKS: &[Backend] = Backend::Metal.others();
 const SOURCE: &str = include_str!("block_metal.metal");
 const GUESS: f64 = 1.0e-13;
 
-tessera_lower::knob_table! {
+tessera_knobs::knob_table! {
     kernel "block_metal" as BlockKnobs;
     small_n = SMALL_N, knob 128..=8192;
     splits, knob 1..=32, unset;
@@ -329,11 +328,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         return None;
     }
     let m = tree.elements(x) / k;
-    let target = Target {
-        rows: m as u64,
-        chip: &tree.chip,
-    };
-    let cfg = BlockKnobs::at(&tree.knobs, target);
+    let cfg = BlockKnobs::at(&tree.knobs, tessera_lower::plan_target(tree, m));
     let small_n = cfg.small_n();
     let ent = entry(form.name(), m, n, small_n)?;
     let cols = cols_per_tg(form.name(), m, n, small_n);

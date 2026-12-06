@@ -8,7 +8,6 @@ use crate::resid_gate_small::{
 use tessera_device::{Backend, cuda_rule, needs};
 use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
-use tessera_lower::module::Target;
 use tessera_lower::{Draft, Kernel, Launch, Load, Shape, Source, Step, T, Tree, load_key};
 
 pub(crate) const RGN_PF_SRC: &str = include_str!("resid_gate_norm.cu");
@@ -25,7 +24,7 @@ tessera_device::device_module!(
     rgn_pf_source_with = Cuda("resid_gate_norm.kernel", RGN_PF_SRC, RGN_LOCAL)
 );
 
-tessera_lower::knob_table! {
+tessera_knobs::knob_table! {
     kernel "cuda_resid_gate_norm" as ResidGateNormTune;
     min_rows = MIN_ROWS, knob 1..=64;
     max_rows = MAX_ROWS, knob 64..=4096;
@@ -173,13 +172,7 @@ fn cuda_rgn_load(k: &CudaResidGateNorm, _: usize) -> Option<Load> {
 
 fn propose_cuda(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (len, rows, width, c) = match_rgn(tree, at)?;
-    let tune = ResidGateNormTune::at(
-        &tree.knobs,
-        Target {
-            rows: rows as u64,
-            chip: &tree.chip,
-        },
-    );
+    let tune = ResidGateNormTune::at(&tree.knobs, crate::plan_target(tree, rows));
     check_bounds(rows, width, tune.min_rows(), tune.max_rows())?;
     let forms = chain_forms(tree, at, &c);
     let flags = pack_flags(&c, forms)?;

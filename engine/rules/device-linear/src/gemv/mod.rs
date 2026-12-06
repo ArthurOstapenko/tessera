@@ -8,7 +8,7 @@ use tessera_linear::io::{THREADS, weight_x_accepts, x_accepts};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{Draft, Kernel, Launch, Load, Needs, Ops, Shape, Source, Step, T, Term, Tree};
 
-tessera_lower::knob_table! {
+tessera_knobs::knob_table! {
     kernel "fast_gemv_bf16" as Bf16Tune;
     narrow_max_n = 64, knob 1..=1024;
     narrow_min_k = 1024, knob 256..=131072;
@@ -16,7 +16,7 @@ tessera_lower::knob_table! {
     min_blocks, knob 1..=16, unset;
 }
 
-tessera_lower::knob_table! {
+tessera_knobs::knob_table! {
     kernel "fast_gemv_mxfp8" as Mxfp8Tune;
     min_blocks, knob 1..=16, unset;
     warps = WARPS, knob 1..=16;
@@ -27,24 +27,28 @@ tessera_lower::knob_table! {
     unroll, knob 1..=8, unset;
 }
 
-tessera_lower::knob_table! {
+tessera_knobs::knob_table! {
     kernel "fast_gemv_int4_g32" as Int4Tune;
     min_blocks, knob 1..=16, unset;
     warps = WARPS, knob 1..=16;
 }
 
-tessera_lower::knob_table! {
+tessera_knobs::knob_table! {
     kernel "fast_gemv_f32" as F32Tune;
     warps, knob 1..=32, dynamic;
     min_blocks, knob 1..=16, unset;
 }
 
-tessera_lower::knob_table! {
+tessera_knobs::knob_table! {
     kernel "rocm_gemv_bf16" as RocmBf16Tune;
     narrow_max_n = 128, knob 1..=1024;
     narrow4_max_n = 512, knob 1..=2048;
     coop_min_k = 1024, knob 256..=8192;
     max_groups = 80, knob 40..=65535;
+    max_groups = 192, chip "gfx1100";
+    max_groups = 120, chip "gfx1101";
+    max_groups = 128, chip "gfx1201";
+    waves_per_eu, knob 1..=16, unset;
 }
 
 const GEMV: &str = include_str!("gemv.cu");
@@ -339,7 +343,11 @@ fn gemv_needs(k: &FastGemv) -> Needs {
 fn gemv_source(k: &FastGemv) -> Source {
     let entry = k.spec().entry;
     if k.rocm {
-        return Source::rocm(rocm_gemv_source(), entry);
+        let text = tessera_device::cuda_prefixed(
+            rocm_gemv_source(),
+            k.min_blocks.map(|v| ("ROCM_GEMV_WAVES", v as usize)),
+        );
+        return Source::rocm(text, entry);
     }
     let mut defs = Vec::new();
     if k.custom_warps {
@@ -585,7 +593,12 @@ fn check_gemv(
             GemvKind::Bf16Narrow4 | GemvKind::Bf16R2 | GemvKind::F32 => 128,
             _ => 64,
         };
-        (threads / 32, false, None)
+        let waves = if bf16 {
+            u(RocmBf16Tune::at(&tree.knobs, target).waves_per_eu())
+        } else {
+            None
+        };
+        (threads / 32, false, waves)
     } else if kind == GemvKind::Mxfp8 {
         let t = Mxfp8Tune::at(&tree.knobs, target);
         let w = if t.narrow_max_n() > 0 && n <= t.narrow_max_n() {

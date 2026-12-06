@@ -1,0 +1,62 @@
+[
+  {
+    "name": "bf16_compute_gb10_3072_r256",
+    "graph": {"matmul": {"max_seqs": null, "k": 3072, "n": 3072, "max_rows": 640, "then": "plain"}},
+    "sizes": {"Rows": 256},
+    "platform": {"mock": {"backend": "cuda", "arch": "sm_121", "name": "NVIDIA GB10", "units": 48, "bandwidth": 251000000000.0, "group_bytes": 98304, "bf16_tile": [16, 8, 16]}},
+    "pins": {"weights": "bf16", "activations": "bf16", "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "bf16",
+    "knobs": [],
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"kernel": "bf16_64x64_bf16"},
+    "tol": {"abs": 1.22, "peak": 0.0}
+  },
+  {
+    "name": "host_72x50_r37",
+    "graph": {"matmul": {"max_seqs": null, "k": 72, "n": 50, "max_rows": 640, "then": "plain"}},
+    "sizes": {"Rows": 37},
+    "platform": "host",
+    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"kernel": "tiled_64x64"},
+    "tol": {"abs": 0.000148, "peak": 0.0}
+  },
+  {
+    "name": "table_gb10_3072_r256_bf16",
+    "graph": {"matmul": {"max_seqs": null, "k": 3072, "n": 3072, "max_rows": 640, "then": "plain"}},
+    "sizes": {"Rows": 256},
+    "platform": {"mock": {"backend": "cuda", "arch": "sm_121", "name": "NVIDIA GB10", "units": 0, "bandwidth": 0.0}},
+    "pins": {"weights": "bf16", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"kernel": "tiled_64x64_w32x16_bf16"},
+    "tol": {"abs": 1.22, "peak": 0.0}
+  },
+  {
+    "name": "table_m3_3072_r256_bf16",
+    "graph": {"matmul": {"max_seqs": null, "k": 3072, "n": 3072, "max_rows": 640, "then": "plain"}},
+    "sizes": {"Rows": 256},
+    "platform": {"mock": {"backend": "metal", "arch": "applegpu_g15s", "name": "Apple M3 Pro", "units": 0, "bandwidth": 0.0}},
+    "pins": {"weights": "bf16", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"kernel": "tiled_64x64_w32x16_bf16"},
+    "tol": {"abs": 0.156, "peak": 0.0}
+  }
+]

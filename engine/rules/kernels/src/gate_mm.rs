@@ -13,7 +13,7 @@ const RANKS: [usize; 3] = [32, 64, 128];
 /// Fewer rows run faster unfused.
 const MIN_ROWS: usize = 2048;
 
-tessera_lower::knob_table! {
+tessera_knobs::knob_table! {
     kernel "gate_mm" as PlanTune;
     min_rows = MIN_ROWS, knob 32..=8192;
     profile = 0, knob 0..=2;

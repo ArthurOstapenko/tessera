@@ -120,6 +120,11 @@ fn os_build() -> &'static str {
     BUILD.get_or_init(|| sysctl_text(c"kern.osversion"))
 }
 
+/// The macOS product version, as `27.2.1`.
+pub(super) fn os_version() -> String {
+    sysctl_text(c"kern.osproductversion")
+}
+
 /// The first macOS whose tensor ops reach matrix units.
 const TENSOR_OS: (u32, u32) = (26, 2);
 

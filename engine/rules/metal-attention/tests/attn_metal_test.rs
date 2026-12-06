@@ -9,9 +9,7 @@ use tessera_graph::DimName::{Context, Rows, Segments, Seqs};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{BF16_FORM, FP8_FORM, Load};
 use tessera_lower::kept::{self, Layout};
-use tessera_lower::{
-    Backend, Device, Knobs, Limits, Pick, Pins, Plan, Platform, Settings, View, lower,
-};
+use tessera_lower::{Backend, Device, Limits, Pick, Pins, Plan, Platform, Settings, View, lower};
 use tessera_run::{Run, open};
 use tessera_run_device::testing::{host, runs};
 use tessera_testkit::{Noise, graphs, max_abs_diff};
@@ -170,7 +168,7 @@ fn attn_metal_matches() {
     }
 }
 
-fn metal_dev(arch: &str, knobs: Knobs) -> Device {
+fn metal_dev(arch: &str, specs: &[&str]) -> Device {
     let mut dev = Device::guess(&host())
         .on(Platform {
             backend: "metal".into(),
@@ -181,7 +179,9 @@ fn metal_dev(arch: &str, knobs: Knobs) -> Device {
             ..Platform::assumed(Limits::assumed())
         })
         .pinned(Pins::default().kept(BF16_FORM));
-    dev.knobs = knobs;
+    for spec in specs {
+        dev.knobs.parse(spec).unwrap();
+    }
     dev
 }
 
@@ -203,33 +203,22 @@ fn mla_splits(plan: &Plan) -> usize {
 fn knobs_override_attn_schedule() {
     let g = graphs::gqa_attend_rows(&[Dim::bounded(Rows, 64)], [8, 2, 64], 2048, 2);
     let run_plan = |rows: u64, ctx: u64, specs: &[&str]| {
-        let mut knobs = Knobs::default();
-        for spec in specs {
-            knobs.parse(spec).unwrap();
-        }
         // Keep `listed_split` out: these knobs steer attn_metal only.
-        let dev = metal_dev("apple9", knobs).without("listed_split");
+        let dev = metal_dev("apple9", specs).without("listed_split");
         let sizes = [(Seqs, 2), (Rows, rows), (Context, ctx), (Segments, 1)];
         lower(&g, 0, &sizes, &dev).unwrap()
     };
 
-    // Default at ctx=2048 uses split-K decode with splits=8.
-    let p_base = run_plan(1, 2048, &[]);
-    assert_eq!(attn_splits(&p_base), 8);
-
-    // splits=1 disables split-K reduction.
-    let p_s1 = run_plan(1, 2048, &["attn_metal:splits=1"]);
-    assert_eq!(attn_splits(&p_s1), 1);
-
-    // split_min_keys=256 enables split-K at ctx=384.
-    assert_eq!(attn_splits(&run_plan(1, 384, &[])), 1);
+    for (rows, ctx, spec, want) in [
+        (1, 2048, "", 8),
+        (1, 2048, "attn_metal:splits=1", 1),
+        (1, 384, "", 1),
+        (1, 2048, "attn_metal:split_goal=4", 2),
+    ] {
+        let k: &[&str] = if spec.is_empty() { &[] } else { &[spec] };
+        assert_eq!(attn_splits(&run_plan(rows, ctx, k)), want, "{spec}");
+    }
     assert!(attn_splits(&run_plan(1, 384, &["attn_metal:split_min_keys=256"])) >= 1);
-
-    // split_goal=4 lowers auto splits to 2 for kv_heads=2.
-    let p_g4 = run_plan(1, 2048, &["attn_metal:split_goal=4"]);
-    assert_eq!(attn_splits(&p_g4), 2);
-
-    // prefill_min_rows=8 switches rows=8 from decode to prefill.
     let p_pf = run_plan(8, 2048, &["attn_metal:prefill_min_rows=8"]);
     assert!(
         p_pf.steps
@@ -241,87 +230,66 @@ fn knobs_override_attn_schedule() {
 #[test]
 fn knobs_override_mla_schedule() {
     let g = graphs::mla_attend_rows(&[Dim::bounded(Rows, 64)], 16, 2048, 2);
-    let run_plan = |arch: &str, rows: u64, ctx: u64, specs: &[&str]| {
-        let mut knobs = Knobs::default();
-        for spec in specs {
-            knobs.parse(spec).unwrap();
-        }
-        let dev = metal_dev(arch, knobs);
+    let run_plan = |arch: &str, rows: u64, ctx: u64, spec: &str| {
+        let k: &[&str] = if spec.is_empty() { &[] } else { &[spec] };
         let sizes = [(Seqs, 2), (Rows, rows), (Context, ctx), (Segments, 1)];
-        lower(&g, 0, &sizes, &dev).unwrap()
+        mla_splits(&lower(&g, 0, &sizes, &metal_dev(arch, k)).unwrap())
     };
-
-    // Default at ctx=2048 uses split-K with splits=16.
-    assert_eq!(mla_splits(&run_plan("apple9", 1, 2048, &[])), 16);
-
-    // splits=4 overrides auto split-K count.
-    assert_eq!(
-        mla_splits(&run_plan("apple9", 1, 2048, &["mla_metal:splits=4"])),
-        4
-    );
-
-    // split_goal=8 lowers auto splits to 8 for hgroups=1.
-    assert_eq!(
-        mla_splits(&run_plan("apple9", 1, 2048, &["mla_metal:split_goal=8"])),
-        8
-    );
-
-    // split_min_keys=512 disables split-K at ctx=384.
-    assert_eq!(mla_splits(&run_plan("apple9", 1, 384, &[])), 3);
-    assert_eq!(
-        mla_splits(&run_plan(
-            "apple9",
-            1,
-            384,
-            &["mla_metal:split_min_keys=512"]
-        )),
-        1
-    );
-
-    // Scoped rows=1,chip=apple9 applies only on matching target.
-    let scoped = &["mla_metal:splits=4,rows=1,chip=apple9"];
-    assert_eq!(mla_splits(&run_plan("apple9", 1, 2048, scoped)), 4);
-    assert_eq!(mla_splits(&run_plan("apple8", 1, 2048, scoped)), 16);
-    assert_eq!(mla_splits(&run_plan("apple9", 2, 2048, scoped)), 16);
+    let scoped = "mla_metal:splits=4,rows=1,chip=apple9";
+    for (arch, rows, ctx, spec, want) in [
+        ("apple9", 1, 2048, "", 16),
+        ("apple9", 1, 2048, "mla_metal:splits=4", 4),
+        ("apple9", 1, 2048, "mla_metal:split_goal=8", 8),
+        ("apple9", 1, 384, "", 3),
+        ("apple9", 1, 384, "mla_metal:split_min_keys=512", 1),
+        ("apple9", 1, 2048, scoped, 4),
+        ("apple8", 1, 2048, scoped, 16),
+        ("apple9", 2, 2048, scoped, 16),
+    ] {
+        assert_eq!(
+            run_plan(arch, rows, ctx, spec),
+            want,
+            "{arch} {rows} {spec}"
+        );
+    }
 }
 
 #[test]
 fn knobs_scoped_rows_chip() {
     let g = graphs::gqa_attend_rows(&[Dim::bounded(Rows, 64)], [8, 2, 64], 2048, 2);
-    let mut knobs = Knobs::default();
-    knobs
-        .parse("attn_metal:splits=4,rows=1,chip=apple9")
-        .unwrap();
-    knobs
-        .parse("attn_metal:prefill_min_rows=8,rows=8,chip=apple9")
-        .unwrap();
-
-    let lower_at = |arch: &str, rows: u64| {
-        let dev = metal_dev(arch, knobs.clone());
+    let specs = &[
+        "attn_metal:splits=4,rows=1,chip=apple9",
+        "attn_metal:prefill_min_rows=8,rows=8,chip=apple9",
+    ];
+    let lower_on = |graph: &tessera_graph::Graph, arch: &str, rows: u64, k: &[&str]| {
         let sizes = [(Seqs, 2), (Rows, rows), (Context, 2048), (Segments, 1)];
-        lower(&g, 0, &sizes, &dev).unwrap()
+        lower(graph, 0, &sizes, &metal_dev(arch, k)).unwrap()
     };
-
-    // Matching (rows, chip) applies scoped overrides.
-    assert_eq!(attn_splits(&lower_at("apple9", 1)), 4);
-    assert!(
-        lower_at("apple9", 8)
-            .steps
-            .iter()
-            .any(|s| s.kernel.name() == "attn_metal_pf")
+    assert_eq!(attn_splits(&lower_on(&g, "apple9", 1, specs)), 4);
+    assert_eq!(attn_splits(&lower_on(&g, "apple8", 1, specs)), 8);
+    assert_eq!(attn_splits(&lower_on(&g, "apple9", 2, specs)), 8);
+    for (arch, want) in [("apple9", "attn_metal_pf"), ("apple8", "attn_metal_dec")] {
+        let p = lower_on(&g, arch, 8, specs);
+        assert!(p.steps.iter().any(|s| s.kernel.name() == want), "{arch}");
+    }
+    // Plan Rows (8) wins over local rows (1).
+    let g_attn = tessera_testkit::freeze_local_rows(g, 1);
+    for (spec, want) in [
+        ("attn_metal:splits=4,rows=8,chip=apple9", 4),
+        ("attn_metal:splits=4,rows=1,chip=apple9", 8),
+    ] {
+        assert_eq!(attn_splits(&lower_on(&g_attn, "apple9", 8, &[spec])), want);
+    }
+    let g_mla = tessera_testkit::freeze_local_rows(
+        graphs::mla_attend_rows(&[Dim::bounded(Rows, 64)], 16, 2048, 2),
+        1,
     );
-
-    // Non-matching chip falls back to defaults.
-    assert_eq!(attn_splits(&lower_at("apple8", 1)), 8);
-    assert!(
-        lower_at("apple8", 8)
-            .steps
-            .iter()
-            .any(|s| s.kernel.name() == "attn_metal_dec")
-    );
-
-    // Non-matching rows falls back to defaults.
-    assert_eq!(attn_splits(&lower_at("apple9", 2)), 8);
+    for (spec, want) in [
+        ("mla_metal:splits=4,rows=8,chip=apple9", 4),
+        ("mla_metal:splits=4,rows=1,chip=apple9", 16),
+    ] {
+        assert_eq!(mla_splits(&lower_on(&g_mla, "apple9", 8, &[spec])), want);
+    }
 }
 
 #[test]

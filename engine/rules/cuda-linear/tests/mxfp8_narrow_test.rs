@@ -6,48 +6,59 @@ use tessera_cuda_linear as _;
 
 use tessera_device_linear as _;
 
-use common::{assert_close, cuda_settings, gpu_out, names, rand_tensor, ref_out, without_prefix};
+use common::{
+    assert_close, cuda_settings, gpu_out, names, rand_tensor, ref_out, step_text, without_prefix,
+};
 use tessera_graph::DimName::Rows;
 use tessera_graph::{
     Act, DType, Dim, DimExpr, Graph, Node, NodeId, Op, PathSeg, Row, Stage, TensorType,
 };
 use tessera_interp::Tensor;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, named};
-use tessera_lower::{Compute, Device, Limits, Pins, Platform, Settings, lower};
+use tessera_lower::{Compute, Device, Limits, Pins, Platform, Settings, Weight, lower};
 use tessera_testkit::Noise;
 use tessera_trace::{EntryKind, Linear, Model, Port, Role};
 
 fn proj_graph(ns: &[u64], k: u64, epi: u8) -> Graph {
-    let m = Model::new(vec![Dim::bounded(Rows, 64)]);
+    let (m, ty) = (
+        Model::new(vec![Dim::bounded(Rows, 64)]),
+        TensorType::new(vec![DimExpr::from(Rows), k.into()], DType::F32),
+    );
     let [x] = m.entry(
         EntryKind::Forward,
         [Port {
             role: Role::Logits,
-            ty: TensorType::new(vec![DimExpr::from(Rows), k.into()], DType::F32),
+            ty,
         }],
     );
-    let outs: Vec<_> = ns
-        .iter()
-        .enumerate()
-        .map(|(i, &n)| {
-            let nm = if ns.len() == 1 {
-                "proj".into()
-            } else {
-                format!("proj_{i}")
-            };
-            let w = Linear::of(m.weight(
-                &[PathSeg::Field(nm)],
-                TensorType::new(vec![n.into(), k.into()], DType::F32),
-            ));
-            x.matmul(&w)
-        })
-        .collect();
+    let mk = |(i, &n): (usize, &u64)| {
+        let nm = if ns.len() == 1 {
+            "proj".into()
+        } else {
+            format!("proj_{i}")
+        };
+        let wt = TensorType::new(vec![n.into(), k.into()], DType::F32);
+        x.matmul(&Linear::of(m.weight(&[PathSeg::Field(nm)], wt)))
+    };
+    let outs: Vec<_> = ns.iter().enumerate().map(mk).collect();
     let out = outs.into_iter().reduce(|a, b| a.concat(&b)).unwrap();
     let mut g = m.finish([(Role::Logits, &out)]);
-    let mut push = |stage| {
+    let st: &[Stage] = match epi {
+        1 => &[Stage::Scale(0.5), Stage::Act(Act::Silu)],
+        2 => &[
+            Stage::Scale(0.25),
+            Stage::Act(Act::Sigmoid),
+            Stage::Scale(2.0),
+        ],
+        3 => &[Stage::Scale(1.2), Stage::Act(Act::Silu)],
+        _ => &[],
+    };
+    for stage in st.iter().cloned() {
         let prev = g.entries[0].outputs[0].node;
-        let ty = g.nodes[prev.0 as usize].ty.clone();
-        let id = NodeId(g.nodes.len() as u32);
+        let (ty, id) = (
+            g.nodes[prev.0 as usize].ty.clone(),
+            NodeId(g.nodes.len() as u32),
+        );
         g.nodes.push(Node {
             op: Op::Row(Row(vec![stage])),
             args: vec![prev],
@@ -55,217 +66,280 @@ fn proj_graph(ns: &[u64], k: u64, epi: u8) -> Graph {
             numerics: None,
         });
         g.entries[0].outputs[0].node = id;
-    };
-    if epi == 1 {
-        push(Stage::Scale(0.5));
-        push(Stage::Act(Act::Silu));
-    } else if epi == 2 {
-        push(Stage::Scale(0.25));
-        push(Stage::Act(Act::Sigmoid));
-        push(Stage::Scale(2.0));
     }
     g
 }
 
 fn pin_projs(count: usize, act: &'static dyn Stored, mx8: &'static dyn Stored) -> Pins {
-    let mut pins = Pins::all(act);
     if count == 1 {
-        return pins.pin("proj", mx8);
+        return Pins::all(act).pin("proj", mx8);
     }
-    for idx in 0..count {
-        let name = format!("proj_{idx}");
-        pins = pins.pin(&name, mx8);
-    }
-    pins
+    (0..count).fold(Pins::all(act), |p, i| p.pin(&format!("proj_{i}"), mx8))
 }
 
+type Plat = (&'static str, &'static str, usize, f64);
+
 fn narrow_plat(arch: &str, name: Option<&str>, units: usize, bw: f64) -> Platform {
-    let mut plat = Platform::host(Limits {
+    let mut p = Platform::host(Limits {
         lanes: 32,
         group_bytes: 48 * 1024,
         ..Limits::assumed()
     });
-    (plat.backend, plat.arch, plat.units, plat.bandwidth) = ("cuda".into(), arch.into(), units, bw);
+    (p.backend, p.arch, p.units, p.bandwidth) = ("cuda".into(), arch.into(), units, bw);
     if let Some(n) = name {
-        plat.name = n.into();
+        p.name = n.into();
     }
-    plat
+    p
 }
 
-fn lower_names(
-    (arch, name, units, bw): (&str, &str, usize, f64),
-    m: u64,
-    ns: &[u64],
-    k: u64,
-    bf16: bool,
-    epi: u8,
-) -> Vec<&'static str> {
-    let g = proj_graph(ns, k, epi);
-    let mx8 = named("mxfp8").expect("mxfp8 form");
+fn lower_plan(p: Plat, m: u64, ns: &[u64], k: u64, bf16: bool, epi: u8) -> tessera_lower::Plan {
     let act: &'static dyn Stored = if bf16 { BF16_FORM } else { F32_FORM };
     let dev = Device::guess(&Settings::default())
-        .on(narrow_plat(arch, Some(name), units, bw))
-        .pinned(pin_projs(ns.len(), act, mx8))
+        .on(narrow_plat(p.0, Some(p.1), p.2, p.3))
+        .pinned(pin_projs(ns.len(), act, named("mxfp8").unwrap()))
         .with_compute(if bf16 { Compute::Bf16 } else { Compute::Exact });
-    names(&lower(&g, 0, &[(Rows, m)], &dev).expect("lower plan"))
+    lower(&proj_graph(ns, k, epi), 0, &[(Rows, m)], &dev).expect("lower plan")
+}
+
+fn lower_names(p: Plat, m: u64, ns: &[u64], k: u64, b: bool, e: u8) -> Vec<&'static str> {
+    names(&lower_plan(p, m, ns, k, b, e))
 }
 
 #[test]
 fn mxfp8_narrow_lower() {
     let sm120 = ("sm_120", "RTX PRO 6000", 188usize, 1792e9);
     let gb10 = ("sm_121", "GB10", 48usize, 273e9);
-
-    for (n, k, bf16, epi) in [
-        (256, 8192, true, 0),
-        (256, 8192, false, 0),
-        (256, 8192, true, 1),
-        (256, 8192, false, 1),
-        (256, 8192, false, 2),
-        (512, 8192, true, 0),
-        (128, 4096, true, 0),
+    for (p, n, k, bf16, epi) in [
+        (sm120, 256, 8192, true, 0),
+        (sm120, 256, 8192, false, 0),
+        (sm120, 256, 8192, true, 1),
+        (sm120, 256, 8192, false, 1),
+        (sm120, 256, 8192, false, 2),
+        (sm120, 512, 8192, true, 0),
+        (sm120, 128, 4096, true, 0),
+        (sm120, 128, 3584, true, 0),
+        (gb10, 64, 8192, true, 0),
+        (gb10, 128, 7168, true, 0),
+        (gb10, 64, 3584, true, 0),
     ] {
-        let names = lower_names(sm120, 1, &[n], k, bf16, epi);
-        assert!(
-            names.contains(&"cuda_gemv_mxfp8_narrow"),
-            "sm_120 1x{n}x{k} bf16={bf16} epi={epi} got {names:?}"
-        );
+        assert!(lower_names(p, 1, &[n], k, bf16, epi).contains(&"cuda_gemv_mxfp8_narrow"));
     }
-
-    let gb10_thin = lower_names(gb10, 1, &[64], 8192, true, 0);
-    assert!(
-        gb10_thin.contains(&"cuda_gemv_mxfp8_narrow"),
-        "gb10 1x64x8192 got {gb10_thin:?}"
-    );
     for epi in [0u8, 1] {
-        let gb10_kv = lower_names(gb10, 1, &[256], 8192, epi == 0, epi);
-        assert!(
-            !gb10_kv.contains(&"lanes_mxfp8"),
-            "gb10 epi={epi} got {gb10_kv:?}"
-        );
+        assert!(!lower_names(gb10, 1, &[256], 8192, epi == 0, epi).contains(&"lanes_mxfp8"));
     }
-
-    for (tag, p) in [("sm_120", sm120), ("gb10", gb10)] {
+    for (p, want) in [(sm120, "cuda_mxfp8_decode"), (gb10, "fast_gemv_mxfp8")] {
         let wide = lower_names(p, 1, &[2048], 8192, true, 0);
-        assert!(
-            wide.contains(&"cuda_mxfp8_decode") && !wide.contains(&"cuda_gemv_mxfp8_narrow"),
-            "{tag} wide {wide:?}"
-        );
-        let batch = lower_names(p, 2, &[256], 8192, true, 0);
-        assert!(
-            !batch.contains(&"cuda_gemv_mxfp8_narrow"),
-            "{tag} batch {batch:?}"
-        );
+        assert!(wide.contains(&want) && !wide.contains(&"cuda_gemv_mxfp8_narrow"));
+        assert!(!lower_names(p, 2, &[256], 8192, true, 0).contains(&"cuda_gemv_mxfp8_narrow"));
         for (ns, k, bf16) in [
-            (&[2048u64, 256, 256][..], 8192u64, true),
-            (&[2048u64, 256, 256][..], 8192u64, false),
-            (&[1024u64, 1024][..], 4096u64, true),
+            (&[2048u64, 256, 256][..], 8192, true),
+            (&[2048, 256, 256], 8192, false),
+            (&[1024, 1024], 4096, true),
+            (&[1024, 1024], 1536, true),
+            (&[192, 192, 192], 1536, true),
         ] {
-            let names = lower_names(p, 1, ns, k, bf16, 0);
-            assert!(
-                names.contains(&"cuda_gemv_mxfp8_multi"),
-                "{tag} 1x{ns:?}x{k} got {names:?}"
-            );
+            assert!(lower_names(p, 1, ns, k, bf16, 0).contains(&"cuda_gemv_mxfp8_multi"));
         }
-        let tiny = lower_names(p, 1, &[128, 128], 8192, true, 0);
-        assert!(
-            !tiny.contains(&"cuda_gemv_mxfp8_multi"),
-            "{tag} tiny {tiny:?}"
+        let four = lower_names(p, 1, &[1024; 4], 1536, true, 0);
+        let cnt = |k| four.iter().filter(|&&n| n == k).count();
+        assert_eq!(
+            (cnt("cuda_gemv_mxfp8_multi"), cnt("cuda_mxfp8_decode")),
+            (1, 1)
+        );
+        // Five siblings emit two disjoint multi groups (3 + 2).
+        let (mut seen, mut multi) = (std::collections::HashSet::new(), 0usize);
+        for st in lower_plan(p, 1, &[1024; 5], 1536, true, 0).steps {
+            if st.kernel.name() == "cuda_gemv_mxfp8_multi" {
+                multi += 1;
+                assert!(st.covers.iter().all(|c| seen.insert(*c)));
+            }
+        }
+        assert_eq!((multi, seen.len()), (2, 5));
+        assert!(!lower_names(p, 1, &[128, 128], 8192, true, 0).contains(&"cuda_gemv_mxfp8_multi"));
+    }
+    // Barring multi keeps direct decode eligible instead of falling back.
+    let dev = Device::guess(&Settings::default())
+        .on(narrow_plat(gb10.0, Some(gb10.1), gb10.2, gb10.3))
+        .pinned(pin_projs(2, BF16_FORM, named("mxfp8").unwrap()))
+        .with_compute(Compute::Bf16)
+        .without("cuda_gemv_mxfp8_multi");
+    for k in [256u64, 3584] {
+        let p = lower(&proj_graph(&[2048, 2048], k, 0), 0, &[(Rows, 1)], &dev).unwrap();
+        assert_eq!(
+            names(&p)
+                .iter()
+                .filter(|&&n| n == "cuda_mxfp8_decode")
+                .count(),
+            2
         );
     }
 }
 
 fn check_parity(
-    settings: &Settings,
+    s: &Settings,
     ns: &[usize],
     k: usize,
-    x_bf16: bool,
-    y_bf16: bool,
+    (xb, yb): (bool, bool),
     epi: u8,
-    want_kernel: &str,
+    want: &str,
+    kv: Option<(&str, u64)>,
 ) {
-    let ns_u64: Vec<u64> = ns.iter().map(|&n| n as u64).collect();
-    let g = proj_graph(&ns_u64, k as u64, epi);
-    let mx8 = named("mxfp8").expect("mxfp8 form");
-    let x_form: &'static dyn Stored = if x_bf16 { BF16_FORM } else { F32_FORM };
-    let y_form: &'static dyn Stored = if y_bf16 { BF16_FORM } else { F32_FORM };
-    let pins = pin_projs(ns.len(), y_form, mx8).pin("forward.in.0", x_form);
-    let dev = Device::guess(settings)
-        .pinned(pins)
-        .with_compute(if x_bf16 || y_bf16 {
-            Compute::Bf16
-        } else {
-            Compute::Exact
-        });
+    let ns64: Vec<_> = ns.iter().map(|&n| n as u64).collect();
+    let (g, mx8) = (proj_graph(&ns64, k as u64, epi), named("mxfp8").unwrap());
+    let xf: &'static dyn Stored = if xb { BF16_FORM } else { F32_FORM };
+    let yf: &'static dyn Stored = if yb { BF16_FORM } else { F32_FORM };
+    let pins = pin_projs(ns.len(), yf, mx8).pin("forward.in.0", xf);
+    let comp = if xb || yb {
+        Compute::Bf16
+    } else {
+        Compute::Exact
+    };
+    let mut dev = Device::guess(s).pinned(pins).with_compute(comp);
+    if let Some((nm, v)) = kv {
+        dev.knobs.set(nm, v).unwrap();
+    }
     let plan = without_prefix(&g, 1, &dev, "fast_gemv");
-    let label = format!("1x{ns:?}x{k} x_bf16={x_bf16} y_bf16={y_bf16}");
-    let got = names(&plan);
-    assert!(got.contains(&want_kernel), "{label} lowered to {got:?}");
-
-    let mut rng = Noise(1000 + ns[0] as u64 + k as u64 + ns.len() as u64);
-    let weights: Vec<Tensor> = ns
+    let (label, got_n) = (format!("1x{ns:?}x{k} xb={xb} yb={yb}"), names(&plan));
+    assert!(got_n.contains(&want), "{label} -> {got_n:?}");
+    let mut rng = Noise(1000 + (ns[0] + k + ns.len()) as u64);
+    let ws: Vec<_> = ns
         .iter()
         .map(|&n| rand_tensor(&mut rng, vec![n, k], 0.25, mx8))
         .collect();
-    let x_t = rand_tensor(&mut rng, vec![1, k], 0.5, x_form);
-    let expected = ref_out(&g, &weights, std::slice::from_ref(&x_t));
-    let got = gpu_out(plan, settings, &weights.iter().collect::<Vec<_>>(), &[x_t]);
-    let tol = if y_bf16 { 0.15 } else { 1e-3 };
-    assert_close(&expected, &got, 0.9999, tol, &label);
+    let x_t = rand_tensor(&mut rng, vec![1, k], 0.5, xf);
+    let exp = ref_out(&g, &ws, std::slice::from_ref(&x_t));
+    let got = gpu_out(plan, s, &ws.iter().collect::<Vec<_>>(), &[x_t]);
+    assert_close(&exp, &got, 0.9999, if yb { 0.15 } else { 1e-3 }, &label);
 }
 
 #[test]
 fn narrow_knobs() {
-    let base = Device::guess(&Settings::default())
+    let dev = Device::guess(&Settings::default())
         .on(narrow_plat("sm_120", None, 188, 1792e9))
         .pinned(pin_projs(1, BF16_FORM, named("mxfp8").unwrap()))
         .with_compute(Compute::Bf16)
         .favoring("cuda_gemv_mxfp8_narrow");
-    let has = |n, k, kv: Option<(&str, u64)>| {
-        let mut dev = base.clone();
+    for (n, k, kv, want) in [
+        (768, 8192, None, false),
+        (768, 8192, Some(("mxfp8_narrow:max_narrow_n", 1024)), true),
+        (256, 2048, None, true),
+        (256, 2048, Some(("mxfp8_narrow:min_narrow_k", 4096)), false),
+    ] {
+        let mut d = dev.clone();
         if let Some((nm, v)) = kv {
-            dev.knobs.set(nm, v).unwrap();
+            d.knobs.set(nm, v).unwrap();
         }
-        lower(&proj_graph(&[n], k, 0), 0, &[(Rows, 1)], &dev)
-            .unwrap()
-            .steps
-            .iter()
-            .any(|s| s.kernel.name() == "cuda_gemv_mxfp8_narrow")
-    };
-    assert!(!has(768, 8192, None) && has(768, 8192, Some(("mxfp8_narrow:max_narrow_n", 1024))));
-    assert!(has(256, 2048, None) && !has(256, 2048, Some(("mxfp8_narrow:min_narrow_k", 4096))));
+        let p = lower(&proj_graph(&[n], k, 0), 0, &[(Rows, 1)], &d).unwrap();
+        assert_eq!(names(&p).contains(&"cuda_gemv_mxfp8_narrow"), want);
+    }
 }
 
 #[test]
 fn mxfp8_narrow_parity() {
-    let Some(settings) = cuda_settings() else {
-        return;
-    };
-    for (n, k, x_bf16, y_bf16, epi) in [
-        (256, 8192, true, true, 0),
-        (256, 8192, false, false, 0),
-        (256, 8192, true, false, 1),
-        (256, 8192, false, false, 1),
-        (256, 8192, true, true, 2),
-        (128, 2048, true, false, 0),
-        (64, 4096, false, true, 0),
-        (128, 16384, true, true, 0),
+    let Some(s) = cuda_settings() else { return };
+    let (nk, nl) = ("mxfp8_narrow:min_narrow_k", "mxfp8_narrow:load_hint");
+    for (n, k, io, epi, kv) in [
+        (256, 8192, (true, true), 0, None),
+        (256, 8192, (false, false), 0, None),
+        (256, 8192, (true, false), 1, None),
+        (256, 8192, (false, false), 1, None),
+        (256, 8192, (true, true), 2, None),
+        (128, 3584, (true, true), 0, None),
+        (128, 2816, (true, true), 0, None),
+        (128, 2304, (false, false), 0, None),
+        (129, 2816, (true, true), 0, Some((nl, 1))),
+        (129, 2816, (true, true), 0, Some((nl, 2))),
+        (128, 7168, (true, true), 0, None),
+        (64, 4096, (false, true), 0, None),
+        (128, 256, (true, true), 0, Some((nk, 256))),
     ] {
-        check_parity(
-            &settings,
-            &[n],
-            k,
-            x_bf16,
-            y_bf16,
-            epi,
-            "cuda_gemv_mxfp8_narrow",
-        );
+        check_parity(&s, &[n], k, io, epi, "cuda_gemv_mxfp8_narrow", kv);
     }
-    for (ns, k, bf16) in [
-        (&[2048usize, 256, 256][..], 8192usize, true),
-        (&[2048usize, 256, 256][..], 8192usize, false),
-        (&[512usize, 512][..], 4096usize, true),
-        (&[512usize, 512][..], 4096usize, false),
+    let (mw, ml) = ("mxfp8_multi:warps", "mxfp8_multi:load_hint");
+    for (ns, k, b, kv) in [
+        (&[2048usize, 256, 256][..], 8192, true, None),
+        (&[2048, 256, 256], 8192, false, None),
+        (&[512, 256, 256], 1536, true, None),
+        (&[512, 512], 4096, true, None),
+        (&[512, 512], 1536, true, None),
+        (&[512, 512], 2816, true, None),
+        (&[512, 512], 2304, false, None),
+        (&[512, 512], 2816, true, Some((ml, 1))),
+        (&[512, 512], 2816, true, Some((ml, 2))),
+        (&[513, 513], 768, true, Some((mw, 3))),
+        (&[512, 512], 768, true, Some((mw, 1))),
     ] {
-        check_parity(&settings, ns, k, bf16, bf16, 0, "cuda_gemv_mxfp8_multi");
+        check_parity(&s, ns, k, (b, b), 0, "cuda_gemv_mxfp8_multi", kv);
+    }
+    let mx8 = named("mxfp8").unwrap();
+    let pt_plan = |ns: &[usize], kk, epi, kn| {
+        let ns64: Vec<_> = ns.iter().map(|&v| v as u64).collect();
+        let (af, cm) =
+            [(F32_FORM, Compute::Exact), (BF16_FORM, Compute::Bf16)][usize::from(epi != 0)];
+        let p = pin_projs(ns.len(), af, mx8)
+            .activations(af)
+            .outputs(F32_FORM);
+        let d = Device::guess(&s).pinned(p).with_compute(cm).favoring(kn);
+        let plan = lower(&proj_graph(&ns64, kk as u64, epi), 0, &[(Rows, 1)], &d).unwrap();
+        let st = plan.steps.iter().find(|x| x.kernel.name() == kn).unwrap();
+        assert!(epi != 0 || !step_text(st).contains("#define Y_BF16"));
+        plan
+    };
+    let run_pt = |ns: &[usize], kk, epi, kn, pts: &[(usize, f32, f32)]| {
+        let ws: Vec<_> = ns
+            .iter()
+            .map(|&nn| {
+                let mut v = vec![0.0; nn * kk];
+                pts.iter().for_each(|&(i, wv, _)| v[i] = wv);
+                Tensor::f32(vec![nn, kk], mx8.roundtrip(&v))
+            })
+            .collect();
+        let mut xb = vec![0.0; kk];
+        pts.iter().for_each(|&(i, _, xv)| xb[i] = xv);
+        let (wr, x) = (ws.iter().collect::<Vec<_>>(), Tensor::f32(vec![1, kk], xb));
+        gpu_out(pt_plan(ns, kk, epi, kn), &s, &wr, &[x])[0]
+    };
+    let (rb, eps) = (|v: f32| BF16_FORM.roundtrip(&[v])[0], 2.0f32.powi(-9));
+    let v3 = rb(1.2 * rb(1.0 - eps));
+    let s2 = rb(1.0 / (1.0 + (-rb(0.25 * rb(1.0 - eps))).exp()));
+    let pts = &[(0, 1.0, 1.0), (2048, -eps, 1.0)];
+    for (epi, want) in [(3u8, v3 / (1.0 + (-v3).exp())), (2u8, 2.0 * s2)] {
+        let got = run_pt(&[64], 2304, epi, "cuda_gemv_mxfp8_narrow", pts);
+        assert!((got - want).abs() < 2e-5, "epi={epi} got={got} want={want}");
+    }
+    let (big, tiny) = (2.0f32.powi(125), 2.0f32.powi(-126));
+    let (a, u) = (3.0 * 2.0f32.powi(116), f32::from_bits(1));
+    let cpts: Vec<_> = (0..4)
+        .map(|i| (2048 + i, if i < 2 { -big } else { big }, 4.0))
+        .collect();
+    let spts: Vec<_> = (2048..2052).map(|i| (i, tiny, 2.0f32.powi(-25))).collect();
+    let apts = [(0, -a), (128, -a), (129, a), (130, a), (131, a)].map(|(i, x)| (i, 1024.0, x));
+    let upts = &[(0, 1.0, u), (128, 120.0 * 2.0f32.powi(-8), -u)];
+    let fpts = &[(2048, 2.0f32.powi(-96), 2.0f32.powi(125))];
+    let x1 = Tensor::f32(vec![1, 2304], vec![1.0; 2304]);
+    let targets = [
+        (&[64][..], "cuda_gemv_mxfp8_narrow"),
+        (&[512, 512], "cuda_gemv_mxfp8_multi"),
+    ];
+    for (ns, kn) in targets {
+        assert_eq!(run_pt(ns, 2304, 0, kn, &cpts), 0.0);
+        assert_eq!(run_pt(ns, 2304, 0, kn, &spts).to_bits(), 1);
+        assert_eq!(run_pt(ns, 2304, 0, kn, fpts), 2.0f32.powi(29));
+        assert_eq!(run_pt(ns, 2048, 0, kn, &apts), 3.0 * 2.0f32.powi(126));
+        assert_eq!(run_pt(ns, 2048, 0, kn, upts).to_bits(), 1);
+        // Raw 0xFF E8M0 scale propagates NaN in full/tail.
+        let plan = pt_plan(ns, 2304, 0, kn);
+        for blk in [0usize, 64] {
+            let mut rt = tessera_run::open(plan.clone(), &s).unwrap();
+            for (i, &nn) in ns.iter().enumerate() {
+                let mut raw = vec![0u8; mx8.bytes(nn * 2304)];
+                if i == 0 {
+                    (raw[blk * 33], raw[blk * 33 + 1]) = (0xFF, 0x38);
+                }
+                rt.load_weight(i as u32, &Weight::Packed(mx8, raw)).unwrap();
+            }
+            let out = rt.run(&[x1.view()]).unwrap().remove(0);
+            assert!(out.view().to_f32().unwrap()[0].is_nan(), "{kn} blk={blk}");
+        }
     }
 }

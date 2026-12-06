@@ -28,8 +28,15 @@ fn reads_variables() {
     assert!(s.legacy_knobs.contains(&("ranks:own_rows".into(), 32)));
     crate::set_reads(tessera_engine::Reads::Cached);
     assert_eq!(crate::current_reads(), tessera_engine::Reads::Cached);
+    crate::set_reads(tessera_engine::Reads::Mmap);
+    assert_eq!(crate::current_reads(), tessera_engine::Reads::Mmap);
     crate::set_reads(tessera_engine::Reads::Direct);
     assert_eq!(crate::current_reads(), tessera_engine::Reads::Direct);
+    assert_eq!(crate::read_threads(), None);
+    crate::set_read_threads(Some(6));
+    assert_eq!(crate::read_threads(), Some(6));
+    crate::set_read_threads(None);
+    assert_eq!(crate::read_threads(), None);
     assert_eq!(s.check, Some(std::path::PathBuf::from("/shared/check")));
     assert_eq!(
         s.kernel_cache,

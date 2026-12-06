@@ -234,6 +234,7 @@ macro_rules! define_mixes {
         pub fn mixed_for(codebook: Codebook) -> Option<&'static dyn Form> {
             match codebook {
                 $(Codebook::$book => Some(&$mix),)*
+                _ => None,
             }
         }
     };

@@ -119,24 +119,29 @@ fn status_of(finish: Finish) -> (&'static str, Option<&'static str>) {
     }
 }
 
+fn message_item(text: &str) -> Value {
+    json!({
+        "id": next_id("msg"),
+        "type": "message",
+        "status": "completed",
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": text, "annotations": []}],
+    })
+}
+
 /// Builds final output items for a non-streamed response.
 fn output_items(started: &Started, text: &str) -> Result<Vec<Value>, Refusal> {
     let Some(parser) = &started.parser else {
-        return Ok(vec![json!({
-            "id": next_id("msg"),
-            "type": "message",
-            "status": "completed",
-            "role": "assistant",
-            "content": [{"type": "output_text", "text": text, "annotations": []}],
-        })]);
+        return Ok(vec![message_item(text)]);
     };
-    let parsed = parser.parse(text, started.tools_on, started.thinking);
-    let limit = match started.parallel_tools {
+    let s = started;
+    let parsed = parser.parse_in(text, s.tools_on, s.thinking, s.content, false);
+    let limit = match s.parallel_tools {
         true => parsed.tool_calls.len(),
         false => 1.min(parsed.tool_calls.len()),
     };
     let chosen = &parsed.tool_calls[..limit];
-    check_calls(&started.tool_choice, &started.allowed_tools, chosen)?;
+    check_calls(&s.tool_choice, &s.allowed_tools, chosen)?;
     let mut out = Vec::new();
     if !parsed.reasoning.is_empty() {
         out.push(json!({
@@ -148,13 +153,7 @@ fn output_items(started: &Started, text: &str) -> Result<Vec<Value>, Refusal> {
         }));
     }
     if !parsed.content.is_empty() || (chosen.is_empty() && out.is_empty()) {
-        out.push(json!({
-            "id": next_id("msg"),
-            "type": "message",
-            "status": "completed",
-            "role": "assistant",
-            "content": [{"type": "output_text", "text": parsed.content, "annotations": []}],
-        }));
+        out.push(message_item(&parsed.content));
     }
     for tc in chosen {
         out.push(call_item(tc));
@@ -164,24 +163,20 @@ fn output_items(started: &Started, text: &str) -> Result<Vec<Value>, Refusal> {
 
 /// Completes a non-streamed response and saves it when requested.
 pub(super) fn whole(started: Started) -> Response {
-    let Some((text, finish, usage, _)) = collect_steps(
-        &started.steps,
-        started.parser.as_ref(),
-        started.tools_on,
-        started.thinking,
-        &started.forced_prefix,
-    ) else {
+    let s = &started;
+    let flags = (s.tools_on, s.thinking, s.content);
+    let Some((text, finish, usage, _)) =
+        collect_steps(&s.steps, s.parser.as_ref(), flags, &s.forced_prefix)
+    else {
         return refuse(500, "the inference worker stopped", None).into();
     };
-    let output = match output_items(&started, &text) {
+    let output = match output_items(s, &text) {
         Ok(o) => o,
         Err(e) => return e.into(),
     };
     let (status, incomplete) = status_of(finish);
-    let body = started
-        .meta
-        .body(status, output, Some(&usage), incomplete, None);
-    if let Err(e) = started.meta.save(&*started.store, &body) {
+    let body = s.meta.body(status, output, Some(&usage), incomplete, None);
+    if let Err(e) = s.meta.save(&*s.store, &body) {
         return e.into();
     }
     Response::json(200, &body)
@@ -560,7 +555,7 @@ pub(super) fn forward(started: Started, out: &mpsc::Sender<String>) {
     let mut stream = started
         .parser
         .as_ref()
-        .map(|p| p.stream(started.tools_on, started.thinking));
+        .map(|p| p.stream_with(started.tools_on, started.thinking, started.content));
     let mut events = Vec::new();
     let mut reasoning = 0usize;
     let mut seen = 0usize;

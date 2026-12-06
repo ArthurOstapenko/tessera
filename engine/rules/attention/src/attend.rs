@@ -11,7 +11,7 @@ use tessera_lower::{Arg, Attn, Draft, Kernel, Launch, Needs, Read, Shape, Source
 /// Threads in a group: one group per query and head.
 const THREADS: u32 = 256;
 
-tessera_lower::knob_table! {
+tessera_knobs::knob_table! {
     kernel "attend";
     threads = THREADS as usize, knob 32..=1024;
 }

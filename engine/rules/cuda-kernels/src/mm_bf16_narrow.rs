@@ -16,7 +16,7 @@ const MIN_K: usize = 64;
 const MAX_ROWS: usize = 1 << 24;
 const MAX_K: usize = 1 << 24;
 
-tessera_lower::knob_table! {
+tessera_knobs::knob_table! {
     kernel "mm_bf16_narrow" as DispatchTune;
     small_m_max = SMALL_M_MAX, knob 0..=256;
 }
@@ -87,6 +87,7 @@ fn nm_grid(m: usize, n: usize, small_m_max: usize) -> (usize, usize) {
         self.tune,
     )),
     unproven,
+    row_slice = (m, 1, self.small_m_max + 1, if self.mode == 6 { 5 } else { 1 }, 0, 0),
 )]
 struct NarrowMm {
     m: usize,

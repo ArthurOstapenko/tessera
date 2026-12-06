@@ -96,7 +96,7 @@ jobs:
           printf 'build=%s\nreuse=%s\n' "$BUILD" "$reuse" | tee -a "$GITHUB_OUTPUT"
 
   lint:
-    # Co-author trailers, formatting, unused dependencies, install smoke test,
+    # Co-author trailers, formatting, unused and C dependencies, install smoke test,
     # and stickler lint plus style checks in one pass.
     needs: changes
     if: needs.changes.outputs.reuse != 'true'
@@ -127,10 +127,15 @@ jobs:
           tool: cargo-machete@0.9.2
       - if: needs.changes.outputs.has_rs == 'true' || needs.changes.outputs.has_manifest == 'true'
         run: cargo machete
+      # Banned crates in deny.toml.
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.22.3
+      - run: cargo deny --locked check bans
       - if: needs.changes.outputs.has_install == 'true'
         run: tools/scripts/install-test.sh
       - id: stickler
-        uses: kindlingai/tessera-stickler@v0.4.23
+        uses: kindlingai/tessera-stickler@v0.4.25
         with:
           exclude: simcheck
           artifact-name: checks-stickler
@@ -163,7 +168,7 @@ jobs:
       # rustc needs a C toolchain to link build scripts.
       - if: runner.environment == 'self-hosted'
         run: command -v cc >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends build-essential; }
-      - uses: kindlingai/tessera-stickler@v0.4.23
+      - uses: kindlingai/tessera-stickler@v0.4.25
         with:
           include: none
       - uses: dtolnay/rust-toolchain@1.99.1
@@ -418,7 +423,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
-      - uses: kindlingai/tessera-stickler@v0.4.23
+      - uses: kindlingai/tessera-stickler@v0.4.25
         with:
           include: simcheck
           artifact-name: checks-simcheck
@@ -494,13 +499,14 @@ jobs:
           else
             cargo nextest run -p tessera-models-dense --test kernels_test --profile ci --no-capture
           fi
+      # Saves digests from a failed or timed-out run too.
       - id: check-digests
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.kernel-digests.outputs.cache-hit != 'true'
+        if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.kernel-digests.outputs.cache-hit != 'true'
         run: |
           if [ -s "$HOME/.cache/tessera/kernel-compile-digests.txt" ]; then
             echo 'present=true' >> "$GITHUB_OUTPUT"
           fi
-      - if: steps.check-digests.outputs.present == 'true'
+      - if: always() && steps.check-digests.outputs.present == 'true'
         uses: actions/cache/save@v4
         with:
           path: ~/.cache/tessera/kernel-compile-digests.txt

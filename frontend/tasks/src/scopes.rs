@@ -226,7 +226,7 @@ fn marks(parser: &ResponseParser, tokenizer: &Hf) -> Marks {
 }
 
 /// The engine's limit for `params.thinking_budget`, if set.
-pub fn think_limit(
+pub(crate) fn think_limit(
     parser: Option<&ResponseParser>,
     tokenizer: &Hf,
     params: &Params,
@@ -416,7 +416,7 @@ pub(crate) fn tool_guide(
         )
     })?;
     let text = parser
-        .call_prefix(name)
+        .call_prefix_for(name, params.starts_thinking, params.starts_content)
         .ok_or_else(|| Refused("this model cannot force a tool call".into(), "tool_choice"))?;
     let prefix = tokenizer
         .encode_marked(&text)

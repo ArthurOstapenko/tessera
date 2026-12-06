@@ -52,6 +52,11 @@ pub trait Task: Sized {
         args::usage_line(Self::NAME, Self::FIELDS, extra)
     }
 
+    /// Usage and option descriptions, with `extra` for extra flags.
+    fn help(extra: &str) -> String {
+        args::help(Self::NAME, Self::ABOUT, Self::FIELDS, extra)
+    }
+
     /// The JSON Schema of a tool call's arguments.
     fn schema() -> Value {
         args::schema(Self::FIELDS)

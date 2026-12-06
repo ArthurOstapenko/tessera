@@ -841,13 +841,12 @@ fn run_dual_req(
             let (drafts, _) = st.draft(target, dflash, mtp, step)?;
             Ok(Some(drafts))
         },
-        |target, _, st, _start, drafted, accepted, posterior, block_taps, stats| {
-            let commit = 1 + accepted;
+        |target, _, st, _start, (spec_n, spec_acc), commit, posterior, block_taps, stats| {
             let raw = block_taps.into_host(target.runner(), total)?;
             let (d_taps, m_taps) = split_taps(&raw, commit, d_width, m_width);
             st.observe(
-                drafted,
-                accepted,
+                spec_n,
+                spec_acc,
                 &posterior[..commit],
                 &d_taps,
                 &m_taps,

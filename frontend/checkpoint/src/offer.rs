@@ -109,6 +109,10 @@ pub trait Offer: Send + Sync {
     fn notes(&self) -> Vec<String> {
         Vec::new()
     }
+    /// Parallel reader thread limit for this checkpoint.
+    fn max_readers(&self) -> usize {
+        1
+    }
 }
 
 /// A float's bf16 bytes.
@@ -219,5 +223,8 @@ impl Offer for OfferOverlay {
         let mut out = self.base.notes();
         out.extend(self.top.notes());
         out
+    }
+    fn max_readers(&self) -> usize {
+        self.base.max_readers().max(self.top.max_readers())
     }
 }

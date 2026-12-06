@@ -1,0 +1,53 @@
+[
+  {
+    "name": "attn_decode_bf16_paged16_m4",
+    "graph": {"listed": {"queries": {"step": 8}, "seqs": 2, "context": 128, "heads": 8, "kv_heads": 2, "head_dim": 128, "picks": 0, "sinks": false, "scale": 0.08838835, "mask": "Causal"}},
+    "sizes": {"Seqs": 2, "Context": 128, "Rows": 4},
+    "platform": {"mock": {"backend": "metal", "arch": "applegpu_g16g", "name": "Apple M4", "units": 10, "bandwidth": 120000000000.0, "msl_bfloat": true, "tensor_ops": true}},
+    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "bf16", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "layout": "paged16",
+    "calls": [
+      {"slots": [0, 0, 0, 0, 1, 1, 1, 1], "positions": [0, 1, 2, 3, 0, 1, 2, 3]},
+      {"slots": [0, 1], "positions": [4, 4]}
+    ],
+    "gain": {"inputs": 0.5, "weights": 0.5},
+    "spread": [],
+    "want": {"kernel": "attn_metal_dec"},
+    "tol": {"abs": 0.02, "peak": 0.0}
+  },
+  {
+    "name": "attn_decode_f32_dense_m4",
+    "graph": {"listed": {"queries": {"step": 8}, "seqs": 2, "context": 64, "heads": 4, "kv_heads": 2, "head_dim": 64, "picks": 0, "sinks": false, "scale": 0.125, "mask": "Causal"}},
+    "sizes": {"Seqs": 2, "Context": 64, "Rows": 2},
+    "platform": {"mock": {"backend": "metal", "arch": "applegpu_g16g", "name": "Apple M4", "units": 10, "bandwidth": 120000000000.0, "msl_bfloat": true, "tensor_ops": true}},
+    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "layout": "dense",
+    "calls": [
+      {"slots": [0, 0, 0, 0, 1, 1, 1, 1], "positions": [0, 1, 2, 3, 0, 1, 2, 3]},
+      {"slots": [0, 1], "positions": [4, 4]}
+    ],
+    "gain": {"inputs": 0.5, "weights": 0.5},
+    "spread": [],
+    "want": {"kernel": "attn_metal_dec"},
+    "tol": {"abs": 0.001, "peak": 0.0}
+  },
+  {
+    "name": "attn_prefill_f32_dense_m4",
+    "graph": {"listed": {"queries": {"step": 64}, "seqs": 1, "context": 128, "heads": 8, "kv_heads": 2, "head_dim": 64, "picks": 0, "sinks": false, "scale": 0.125, "mask": "Causal"}},
+    "sizes": {"Seqs": 1, "Context": 128, "Rows": 32},
+    "platform": {"mock": {"backend": "metal", "arch": "applegpu_g16g", "name": "Apple M4", "units": 10, "bandwidth": 120000000000.0, "msl_bfloat": true, "tensor_ops": true}},
+    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 0.5, "weights": 0.5},
+    "spread": [],
+    "want": {"kernel": "attn_metal_pf"},
+    "tol": {"abs": 0.002, "peak": 0.0}
+  }
+]

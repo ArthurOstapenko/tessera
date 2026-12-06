@@ -83,16 +83,16 @@ TESSERA_FN void rocm_glu_up(rocm_glu_pair& g, const u8* wu, const float* suu, co
     g.up.sv = svu;
 }
 
-template <u32 R>
+template <u32 R, u32 BOOK>
 TESSERA_FN void rocm_glu_acc(
     rocm_ptr_smem<R>& sm, const u32* row_ids, const float* x, const u8* w, const u8* mat,
     const float* sur, u32 n, u32 k, u32 repeat, u32 ob, u32 nr, u32 ks, u32 split, u32 ek,
     float (&acc0)[R], float (&acc1)[R]) {
-    ROCM_BY_WIDTH(ek, rocm_ptr_acc, trellis::BOOK_PMCGX, true, sm, row_ids, x, w, mat, sur, n, k, repeat, ob, nr, ks, split, acc0, acc1)
+    ROCM_BY_WIDTH(ek, rocm_ptr_acc, BOOK, true, sm, row_ids, x, w, mat, sur, n, k, repeat, ob, nr, ks, split, acc0, acc1)
 }
 
 // Up to R decode rows: gate pass, then up pass.
-template <u32 R>
+template <u32 R, u32 BOOK>
 TESSERA_FN void rocm_glu_dec(rocm_ptr_smem<R>& sm, const u32* row_ids, const float* x,
                              const rocm_glu_pair& g, float* out, u32 rows, u32 n, u32 k,
                              u32 repeat, u32 gpost, float gcap, u32 upost, float ucap, u32 e,
@@ -103,8 +103,8 @@ TESSERA_FN void rocm_glu_dec(rocm_ptr_smem<R>& sm, const u32* row_ids, const flo
     for (u32 pass = 0u; pass < 2u; pass++) {
         const rocm_glu_side& side = g.at(pass);
         float acc0[R], acc1[R];
-        rocm_glu_acc<R>(sm, row_ids, x, side.w, side.mat, side.su + u64(e) * k, n, k, repeat, ob,
-                        nr, ks, split, side.ek, acc0, acc1);
+        rocm_glu_acc<R, BOOK>(sm, row_ids, x, side.w, side.mat, side.su + u64(e) * k, n, k, repeat,
+                              ob, nr, ks, split, side.ek, acc0, acc1);
         if (ks > 1u) {
             float* part = out + u64(pass) * ks * rows * n;
             rocm_ptr_part<R>(part, row_ids, rows, n, ob, split, nr, acc0, acc1);
@@ -119,17 +119,17 @@ TESSERA_FN void rocm_glu_dec(rocm_ptr_smem<R>& sm, const u32* row_ids, const flo
     }
 }
 
-template <u32 NT>
+template <u32 NT, u32 BOOK>
 TESSERA_FN void rocm_glu_pf_acc(
     rocm_pf_smem<NT>& sm, const u16* pre, const u8* w, const u8* mat, u32 n, u32 k, u32 ob,
     u32 st, u32 total_sub, u32 nr, u32 ek, trellis::v8f (&acc)[NT]) {
-    if (ek == 2u) rocm_pf_acc<2u, trellis::BOOK_PMCGX, NT>(sm, pre, w, mat, n, k, ob, st, total_sub, nr, acc);
-    else if (ek == 3u) rocm_pf_acc<3u, trellis::BOOK_PMCGX, NT>(sm, pre, w, mat, n, k, ob, st, total_sub, nr, acc);
-    else rocm_pf_acc<4u, trellis::BOOK_PMCGX, NT>(sm, pre, w, mat, n, k, ob, st, total_sub, nr, acc);
+    if (ek == 2u) rocm_pf_acc<2u, BOOK, NT>(sm, pre, w, mat, n, k, ob, st, total_sub, nr, acc);
+    else if (ek == 3u) rocm_pf_acc<3u, BOOK, NT>(sm, pre, w, mat, n, k, ob, st, total_sub, nr, acc);
+    else rocm_pf_acc<4u, BOOK, NT>(sm, pre, w, mat, n, k, ob, st, total_sub, nr, acc);
 }
 
 // Grouped WMMA prefill: gate pass, then up pass.
-template <u32 NT>
+template <u32 NT, u32 BOOK>
 TESSERA_FN void rocm_glu_pf(const u16* pre_g, const u16* pre_u, const u8* wg, const u8* wu,
                             const u32* meta, const float* svg, const float* svu, float* out,
                             u32 rows, u32 n, u32 k, u32 count, u32 gbits, u32 ubits, u32 gpost,
@@ -152,8 +152,8 @@ TESSERA_FN void rocm_glu_pf(const u16* pre_g, const u16* pre_u, const u8* wg, co
     for (u32 pass = 0u; pass < 2u; pass++) {
         const rocm_glu_side& side = g.at(pass);
         trellis::v8f acc[NT];
-        rocm_glu_pf_acc<NT>(sm, pass == 0u ? pre_g : pre_u, side.w, side.mat, n, k, ob, st,
-                            meta[1], nr, side.ek, acc);
+        rocm_glu_pf_acc<NT, BOOK>(sm, pass == 0u ? pre_g : pre_u, side.w, side.mat, n, k, ob, st,
+                                  meta[1], nr, side.ek, acc);
         rocm_pf_stage<NT>(sm, acc, 0u);
 #pragma unroll
         for (u32 ri = 0u; ri < RP; ri++) {
@@ -185,46 +185,55 @@ TESSERA_FN void rocm_glu_pf(const u16* pre_g, const u16* pre_u, const u8* wg, co
 #define ROCM_GLU_RED_BOUNDS __launch_bounds__(ROCM_GLU_RED_THREADS)
 #endif
 
-// Rotated PMCGX gate, up and SwiGLU, one row per tile.
-extern "C" __global__ ROCM_GLU_BOUNDS void rocm_pick_glu_pmcgxt(
-    const float* x, const u8* wg, const u8* wu, const u32* ids, const float* sug, const float* svg,
-    const float* suu, const float* svu, float* out, u32 rows, u32 n, u32 k, u32 count, u32 repeat,
-    u32 first, u32 gbits, u32 ubits, u32 gpost, float gcap, u32 upost, float ucap, u32 ks) {
-    __shared__ rocm_ptr_smem<1u> sm;
-    rocm_glu_pair g;
-    u32 ob, split, r, e;
-    if (!rocm_pick_start(wg, ids, out, rows, n, k, count, first, gbits, ks, ob, split, r, e,
-                         g.gate.ek, g.gate.mat)) {
-        return;
+#define ROCM_GLU_DEC_DEF(NAME, BOOK)                                                            \
+    extern "C" __global__ ROCM_GLU_BOUNDS void NAME(                                            \
+        const float* x, const u8* wg, const u8* wu, const u32* ids, const float* sug,           \
+        const float* svg, const float* suu, const float* svu, float* out, u32 rows, u32 n,      \
+        u32 k, u32 count, u32 repeat, u32 first, u32 gbits, u32 ubits, u32 gpost, float gcap,   \
+        u32 upost, float ucap, u32 ks) {                                                        \
+        __shared__ rocm_ptr_smem<1u> sm;                                                        \
+        rocm_glu_pair g;                                                                        \
+        u32 ob, split, r, e;                                                                    \
+        if (!rocm_pick_start(wg, ids, out, rows, n, k, count, first, gbits, ks, ob, split, r,   \
+                             e, g.gate.ek, g.gate.mat)) {                                       \
+            return;                                                                             \
+        }                                                                                       \
+        g.gate.w = wg;                                                                          \
+        g.gate.su = sug;                                                                        \
+        g.gate.sv = svg;                                                                        \
+        rocm_glu_up(g, wu, suu, svu, n, k, ubits, e, ob, split);                                \
+        rocm_glu_dec<1u, BOOK>(sm, nullptr, x, g, out, rows, n, k, repeat, gpost, gcap, upost,  \
+                               ucap, e, ob, 1u, ks, split);                                     \
     }
-    g.gate.w = wg;
-    g.gate.su = sug;
-    g.gate.sv = svg;
-    rocm_glu_up(g, wu, suu, svu, n, k, ubits, e - first, ob, split);
-    rocm_glu_dec<1u>(sm, nullptr, x, g, out, rows, n, k, repeat, gpost, gcap, upost, ucap, e, ob,
-                     1u, ks, split);
-}
 
-// Rotated PMCGX gate, up and SwiGLU on eight grouped rows.
-extern "C" __global__ ROCM_GLU_BOUNDS void rocm_pick_glu_grpt(
-    const float* x, const u8* wg, const u8* wu, const u32* meta, const float* sug, const float* svg,
-    const float* suu, const float* svu, float* out, u32 rows, u32 n, u32 k, u32 count, u32 repeat,
-    u32, u32 gbits, u32 ubits, u32 gpost, float gcap, u32 upost, float ucap, u32 ks) {
-    __shared__ rocm_ptr_smem<8u> sm;
-    __shared__ u32 row_ids[8];
-    rocm_glu_pair g;
-    u32 ob, split, e, nr, st;
-    if (!rocm_pf_start<8u>(wg, meta, out, rows, n, k, count, gbits, ks, row_ids, ob, split, e,
-                           g.gate.ek, nr, st, g.gate.mat)) {
-        return;
+#define ROCM_GLU_GRP_DEF(NAME, BOOK)                                                            \
+    extern "C" __global__ ROCM_GLU_BOUNDS void NAME(                                            \
+        const float* x, const u8* wg, const u8* wu, const u32* meta, const float* sug,          \
+        const float* svg, const float* suu, const float* svu, float* out, u32 rows, u32 n,      \
+        u32 k, u32 count, u32 repeat, u32, u32 gbits, u32 ubits, u32 gpost, float gcap,         \
+        u32 upost, float ucap, u32 ks) {                                                        \
+        __shared__ rocm_ptr_smem<8u> sm;                                                        \
+        __shared__ u32 row_ids[8];                                                              \
+        rocm_glu_pair g;                                                                        \
+        u32 ob, split, e, nr, st;                                                               \
+        if (!rocm_pf_start<8u>(wg, meta, out, rows, n, k, count, gbits, ks, row_ids, ob, split, \
+                               e, g.gate.ek, nr, st, g.gate.mat)) {                             \
+            return;                                                                             \
+        }                                                                                       \
+        g.gate.w = wg;                                                                          \
+        g.gate.su = sug;                                                                        \
+        g.gate.sv = svg;                                                                        \
+        rocm_glu_up(g, wu, suu, svu, n, k, ubits, e, ob, split);                                \
+        rocm_glu_dec<8u, BOOK>(sm, row_ids, x, g, out, rows, n, k, repeat, gpost, gcap, upost,  \
+                               ucap, e, ob, nr, ks, split);                                     \
     }
-    g.gate.w = wg;
-    g.gate.su = sug;
-    g.gate.sv = svg;
-    rocm_glu_up(g, wu, suu, svu, n, k, ubits, e, ob, split);
-    rocm_glu_dec<8u>(sm, row_ids, x, g, out, rows, n, k, repeat, gpost, gcap, upost, ucap, e, ob,
-                     nr, ks, split);
-}
+
+ROCM_GLU_DEC_DEF(rocm_pick_glu_pmcgxt, trellis::BOOK_PMCGX)
+ROCM_GLU_DEC_DEF(rocm_pick_glu_mul1t, trellis::BOOK_MUL1)
+ROCM_GLU_GRP_DEF(rocm_pick_glu_grpt, trellis::BOOK_PMCGX)
+ROCM_GLU_GRP_DEF(rocm_pick_glu_grpm1, trellis::BOOK_MUL1)
+#undef ROCM_GLU_DEC_DEF
+#undef ROCM_GLU_GRP_DEF
 
 // Sums split-K gate and up partials and applies SwiGLU.
 extern "C" __global__ ROCM_GLU_RED_BOUNDS void rocm_pick_glu_reduce(
@@ -249,24 +258,27 @@ extern "C" __global__ ROCM_GLU_RED_BOUNDS void rocm_pick_glu_reduce(
             vu[i] += pu[i];
         }
     }
+    u32 e = raw - first;
     float sv_g[4], sv_u[4];
-    trellis::load4(svg + u64(raw) * n + base, sv_g);
-    trellis::load4(svu + u64(raw) * n + base, sv_u);
+    trellis::load4(svg + u64(e) * n + base, sv_g);
+    trellis::load4(svu + u64(e) * n + base, sv_u);
     rocm_glu_gate(vg, sv_g, gpost, gcap);
     rocm_glu_put(vu, vg, sv_u, upost, ucap, out, n, r, base);
 }
 
-#define ROCM_GLU_PF_DEF(NAME, NT)                                                              \
+#define ROCM_GLU_PF_DEF(NAME, NT, BOOK)                                                        \
     extern "C" __global__ ROCM_GLU_BOUNDS void NAME(                                           \
         const u16* pre_g, const u16* pre_u, const u8* wg, const u8* wu, const u32* meta,       \
         const float* svg, const float* svu, float* out, u32 rows, u32 n, u32 k, u32 count,     \
         u32 gbits, u32 ubits, u32 gpost, float gcap, u32 upost, float ucap) {                  \
-        rocm_glu_pf<NT>(pre_g, pre_u, wg, wu, meta, svg, svu, out, rows, n, k, count, gbits,   \
-                        ubits, gpost, gcap, upost, ucap);                                      \
+        rocm_glu_pf<NT, BOOK>(pre_g, pre_u, wg, wu, meta, svg, svu, out, rows, n, k, count,    \
+                              gbits, ubits, gpost, gcap, upost, ucap);                         \
     }
 
-ROCM_GLU_PF_DEF(rocm_pick_glu_pf16_pmcgx, 1u)
-ROCM_GLU_PF_DEF(rocm_pick_glu_pf32_pmcgx, 2u)
+ROCM_GLU_PF_DEF(rocm_pick_glu_pf16_pmcgx, 1u, trellis::BOOK_PMCGX)
+ROCM_GLU_PF_DEF(rocm_pick_glu_pf32_pmcgx, 2u, trellis::BOOK_PMCGX)
+ROCM_GLU_PF_DEF(rocm_glu_pf16_mul1, 1u, trellis::BOOK_MUL1)
+ROCM_GLU_PF_DEF(rocm_glu_pf32_mul1, 2u, trellis::BOOK_MUL1)
 #undef ROCM_GLU_PF_DEF
 #undef ROCM_GLU_BOUNDS
 #undef ROCM_GLU_RED_BOUNDS

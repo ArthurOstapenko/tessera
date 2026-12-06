@@ -1,0 +1,167 @@
+// Shared epilogue, WMMA store, and swizzle helpers.
+
+#if defined(TESSERA_HIP)
+
+namespace {
+
+using v8f = prim::wmma_f32;
+using f16_frag = prim::wmma_f16;
+using bf16_frag = prim::wmma_bf16;
+
+TESSERA_FN float load_bias_1(const u8* p, u32 col, bool bf16) {
+    return bf16 ? prim::from_bf16(reinterpret_cast<const u16*>(p)[col])
+                : reinterpret_cast<const float*>(p)[col];
+}
+
+TESSERA_FN float apply_mm_act(float v, u32 mode, const float* other, const u8* bias_p, u64 idx,
+                              u32 col) {
+    u32 code = epi::code(mode);
+    bool bf16 = epi::bias_bf16(mode);
+    if (code == EPI_BIAS_ADD) v = v + load_bias_1(bias_p, col, bf16);
+    float o = 0.0f;
+    if (epi::per_out(code)) o = other[idx];
+    else if (epi::per_col(code)) o = load_bias_1(reinterpret_cast<const u8*>(other), col, bf16);
+    return epi::apply(v, code, o);
+}
+
+TESSERA_FN float load_mm_bias(u32 mode, const float* other, const u8* bias_p, u32 col) {
+    u32 code = epi::code(mode);
+    bool bf16 = epi::bias_bf16(mode);
+    if (epi::per_col(code)) return load_bias_1(reinterpret_cast<const u8*>(other), col, bf16);
+    return code == EPI_BIAS_ADD ? load_bias_1(bias_p, col, bf16) : 0.0f;
+}
+
+// Bias and residual add before `v` for EPI_BIAS_ADD.
+TESSERA_FN float mm_act_val(float v, u32 code, float bv, const float* other, u64 idx) {
+    float o = bv;
+    if (epi::per_out(code)) o = code == EPI_BIAS_ADD ? bv + other[idx] : other[idx];
+    return epi::apply(v, code, o);
+}
+
+TESSERA_FN void store_tile_act(v8f a, const float* other, const u8* bias_p, float* y, u32 rm,
+                               u32 col, u32 m, u32 n, u32 mode, u32 half_r) {
+    if (col >= n) return;
+    u32 code = epi::code(mode);
+    float bv = load_mm_bias(mode, other, bias_p, col);
+#pragma unroll
+    for (u32 e = 0u; e < 8u; e++) {
+        u32 row = rm + prim::wmma_row(half_r, e);
+        if (row < m) {
+            u64 idx = u64(row) * n + col;
+            y[idx] = mm_act_val(a[e], code, bv, other, idx);
+        }
+    }
+}
+
+#ifndef ROCM_MM_NT_MIN_ELEMS
+#define ROCM_MM_NT_MIN_ELEMS 0u
+#endif
+
+template <bool NT>
+TESSERA_FN void store_y_f32(float* y, u64 idx, float v) {
+    if constexpr (NT) __builtin_nontemporal_store(v, &y[idx]);
+    else y[idx] = v;
+}
+
+template <u32 WM, u32 WN, bool SPLIT, bool NT>
+TESSERA_FN void store_wmma_plain(const v8f acc[WM][WN], float* y, u32 r0, u32 c0, u32 wm_id,
+                                 u32 wn_id, u32 m, u32 n, u32 split, u32 half_r, u32 lane16) {
+    u64 base = SPLIT ? u64(split) * m : 0ull;
+#pragma unroll
+    for (u32 mi = 0u; mi < WM; mi++) {
+#pragma unroll
+        for (u32 ni = 0u; ni < WN; ni++) {
+            u32 col = c0 + (wn_id * WN + ni) * 16u + lane16;
+            if (col < n) {
+                u32 rm = r0 + (wm_id * WM + mi) * 16u;
+#pragma unroll
+                for (u32 e = 0u; e < 8u; e++) {
+                    u32 row = rm + prim::wmma_row(half_r, e);
+                    if (row < m) store_y_f32<NT>(y, (base + row) * n + col, acc[mi][ni][e]);
+                }
+            }
+        }
+    }
+}
+
+template <u32 WM, u32 WN, bool SPLIT, bool ALLOW_NT = false>
+TESSERA_FN void store_wmma_grid(const v8f acc[WM][WN], const float* other, const u8* bias_p,
+                                float* y, u32 r0, u32 c0, u32 wm_id, u32 wn_id, u32 m, u32 n,
+                                u32 mode, u32 split, u32 lane) {
+    u32 half_r = lane >> 4u;
+    u32 lane16 = lane & 15u;
+    if (SPLIT || mode == 0u) {
+        if constexpr (ALLOW_NT && !SPLIT) {
+            if ((ROCM_MM_NT_MIN_ELEMS > 0u) && (u64(m) * n >= u64(ROCM_MM_NT_MIN_ELEMS))) {
+                store_wmma_plain<WM, WN, false, true>(acc, y, r0, c0, wm_id, wn_id, m, n, split,
+                                                      half_r, lane16);
+                return;
+            }
+        }
+        store_wmma_plain<WM, WN, SPLIT, false>(acc, y, r0, c0, wm_id, wn_id, m, n, split, half_r,
+                                               lane16);
+        return;
+    }
+#pragma unroll
+    for (u32 mi = 0u; mi < WM; mi++) {
+#pragma unroll
+        for (u32 ni = 0u; ni < WN; ni++) {
+            u32 col = c0 + (wn_id * WN + ni) * 16u + lane16;
+            u32 rm = r0 + (wm_id * WM + mi) * 16u;
+            store_tile_act(acc[mi][ni], other, bias_p, y, rm, col, m, n, mode, half_r);
+        }
+    }
+}
+
+template <u32 BK>
+TESSERA_FN u32 bf16_swizzle(u32 idx) {
+    return (BK >= 64u) ? ((idx & 7u) << 3u) : (((idx >> 1u) & 3u) << 3u);
+}
+
+TESSERA_FN u32 b8_swiz_off(u32 row, u32 sub) {
+    return (sub ^ ((row >> 2u) & 3u)) << 3u;
+}
+
+// Loads one 16-bit WMMA fragment from swizzled LDS.
+template <u32 BK, typename V = bf16_frag, typename E>
+TESSERA_FN V load_bf16_frag(const E row_p[BK], u32 sw, u32 kk, u32 lane) {
+#if defined(__GFX12__)
+    uint4 v = *reinterpret_cast<const uint4*>(&row_p[(kk + prim::wmma_koff(lane)) ^ sw]);
+    return __builtin_bit_cast(V, v);
+#else
+    (void)lane;
+    uint4 lo = *reinterpret_cast<const uint4*>(&row_p[kk ^ sw]);
+    uint4 hi = *reinterpret_cast<const uint4*>(&row_p[(kk + 8u) ^ sw]);
+    u32 v[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+    return __builtin_bit_cast(V, v);
+#endif
+}
+
+TESSERA_FN void lds_sync() {
+    prim::lds_barrier();
+}
+
+// GRP 0 skips swizzle. MIN_T: fewest tiles per axis.
+template <u32 BM, bool SPLIT, u32 GRP, u32 MIN_T = 4u>
+TESSERA_FN void swizzle_cta(u32 ks, u32& bm, u32& bn, u32& split) {
+    u32 bx = blockIdx.x;
+    bn = SPLIT ? bx / ks : bx;
+    bm = blockIdx.y;
+    split = SPLIT ? bx - bn * ks : 0u;
+    if constexpr (!SPLIT && BM >= 64u && GRP > 0u) {
+        u32 tm = gridDim.y, tn = gridDim.x;
+        if (tm >= MIN_T && tn >= MIN_T) {
+            u32 lin = bm * tn + bn;
+            u32 gt = GRP * tm;
+            u32 g = lin / gt, rem = lin % gt;
+            u32 gw = (g * GRP + GRP <= tn) ? GRP : (tn - g * GRP);
+            bm = rem / gw;
+            if (g & 1u) bm = (tm - 1u) - bm;
+            bn = g * GRP + (rem % gw);
+        }
+    }
+}
+
+}  // namespace
+
+#endif

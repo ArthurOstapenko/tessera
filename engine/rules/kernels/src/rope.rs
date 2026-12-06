@@ -14,7 +14,7 @@ mod slice;
 
 use slice::{SliceRope, fused_slice};
 
-tessera_lower::knob_table! {
+tessera_knobs::knob_table! {
     kernel "rope" as RopeTune;
     threads, knob 1..=1024, unset;
 }

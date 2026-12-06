@@ -160,10 +160,12 @@ TESSERA_FN void lds_barrier() {
 }
 
 typedef float wmma_f32 __attribute__((ext_vector_type(8)));
+typedef int wmma_i32 __attribute__((ext_vector_type(8)));
 #if defined(__GFX12__)
 typedef _Float16 wmma_f16 __attribute__((ext_vector_type(8)));
 typedef short wmma_bf16 __attribute__((ext_vector_type(8)));
 typedef int wmma_fp8 __attribute__((ext_vector_type(2)));
+typedef int wmma_i8 __attribute__((ext_vector_type(2)));
 TESSERA_FN u32 wmma_row(u32 half, u32 e) { return half * 8u + e; }
 TESSERA_FN u32 wmma_koff(u32 lane) { return (lane >> 4u) << 3u; }
 TESSERA_FN wmma_f32 mma_f16(wmma_f32 acc, wmma_f16 a, wmma_f16 b) {
@@ -175,9 +177,13 @@ TESSERA_FN wmma_f32 mma_bf16(wmma_f32 acc, wmma_bf16 a, wmma_bf16 b) {
 TESSERA_FN wmma_f32 mma_fp8(wmma_f32 acc, wmma_fp8 a, wmma_fp8 b) {
     return __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a, b, acc);
 }
+TESSERA_FN wmma_i32 mma_iu8(wmma_i32 acc, wmma_i8 a, wmma_i8 b) {
+    return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a, true, b, acc, false);
+}
 #else
 typedef _Float16 wmma_f16 __attribute__((ext_vector_type(16)));
 typedef short wmma_bf16 __attribute__((ext_vector_type(16)));
+typedef int wmma_i8 __attribute__((ext_vector_type(4)));
 TESSERA_FN u32 wmma_row(u32 half, u32 e) { return 2u * e + half; }
 TESSERA_FN u32 wmma_koff(u32) { return 0u; }
 #if defined(__GFX11__)
@@ -187,6 +193,11 @@ TESSERA_FN wmma_f32 mma_f16(wmma_f32 acc, wmma_f16 a, wmma_f16 b) {
 TESSERA_FN wmma_f32 mma_bf16(wmma_f32 acc, wmma_bf16 a, wmma_bf16 b) {
     return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, acc);
 }
+TESSERA_FN wmma_i32 mma_iu8(wmma_i32 acc, wmma_i8 a, wmma_i8 b) {
+    return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b, acc, false);
+}
+#else
+TESSERA_FN wmma_i32 mma_iu8(wmma_i32 acc, wmma_i8, wmma_i8) { return acc; }
 #endif
 #endif
 
@@ -311,6 +322,12 @@ TESSERA_FN u32 to_fp16x2(float lo, float hi) {
     asm("{.reg .b16 tmp; cvt.rn.f16.f32 tmp, %1; mov.b16 %0, tmp;}" : "=h"(h0) : "f"(lo));
     asm("{.reg .b16 tmp; cvt.rn.f16.f32 tmp, %1; mov.b16 %0, tmp;}" : "=h"(h1) : "f"(hi));
     return u32(h0) | (u32(h1) << 16u);
+#elif defined(TESSERA_HIP)
+    union {
+        _Float16 h[2];
+        u32 u;
+    } p = {{static_cast<_Float16>(lo), static_cast<_Float16>(hi)}};
+    return p.u;
 #else
     u32 out = 0;
     float v[2] = {lo, hi};
@@ -357,6 +374,8 @@ TESSERA_FN float from_fp16(u16 h) {
     float f;
     asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(h));
     return f;
+#elif defined(TESSERA_HIP)
+    return static_cast<float>(__builtin_bit_cast(_Float16, h));
 #else
     u32 sign = u32(h & 0x8000u) << 16;
     u32 exp = (h >> 10) & 0x1Fu;
@@ -407,12 +426,23 @@ TESSERA_FN float from_e4m3(u8 b) {
     return from_bits(sign | ((exp + 120u) << 23) | (man << 20));
 }
 
+TESSERA_FN float clamp_e4m3(float x) {
+    return x > 448.0f ? 448.0f : (x < -448.0f ? -448.0f : x);
+}
+
+// Packs two floats into two OCP E4M3 bytes.
+TESSERA_FN u16 to_e4m3x2(float lo, float hi) {
+#if defined(TESSERA_HIP) && defined(__GFX12__)
+    return static_cast<u16>(
+        __builtin_amdgcn_cvt_pk_fp8_f32(clamp_e4m3(lo), clamp_e4m3(hi), 0u, false));
+#else
+    return u16(to_e4m3(lo)) | (u16(to_e4m3(hi)) << 8);
+#endif
+}
+
 // Packs four floats into four OCP E4M3 bytes.
 TESSERA_FN u32 to_e4m3x4(float4 v) {
 #if defined(TESSERA_HIP) && defined(__GFX12__)
-    auto clamp_e4m3 = [](float x) {
-        return x > 448.0f ? 448.0f : (x < -448.0f ? -448.0f : x);
-    };
     u32 out = __builtin_amdgcn_cvt_pk_fp8_f32(clamp_e4m3(v.x), clamp_e4m3(v.y), 0u, false);
     return __builtin_amdgcn_cvt_pk_fp8_f32(clamp_e4m3(v.z), clamp_e4m3(v.w), out, true);
 #elif defined(TESSERA_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
@@ -521,13 +551,32 @@ TESSERA_FN float wave_xor_f32(float v, u32 mask) {
     return __builtin_bit_cast(float, wave_xor_u32(__builtin_bit_cast(u32, v), mask));
 }
 
+TESSERA_FN u32 pack_f16x2_rtz(float a, float b) {
+#if defined(__GFX12__)
+    float ca = __builtin_amdgcn_fmed3f(a, -65504.0f, 65504.0f);
+    float cb = __builtin_amdgcn_fmed3f(b, -65504.0f, 65504.0f);
+#else
+    float ca = fminf(fmaxf(a, -65504.0f), 65504.0f);
+    float cb = fminf(fmaxf(b, -65504.0f), 65504.0f);
+#endif
+    return __builtin_bit_cast(u32, __builtin_amdgcn_cvt_pkrtz(ca, cb));
+}
+
+#if defined(__GFX12__)
+#define TESSERA_DPP_REDUCE(V, STEP)                                                                \
+    STEP(V, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, V), 0xb1, 0xf, 0xf, true));           \
+    STEP(V, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, V), 0x4e, 0xf, 0xf, true));           \
+    STEP(V, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, V), 0x141, 0xf, 0xf, true));          \
+    STEP(V, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, V), 0x140, 0xf, 0xf, true));          \
+    STEP(V, __builtin_amdgcn_permlanex16(__builtin_bit_cast(int, V), __builtin_bit_cast(int, V),   \
+                                         0u, 0u, false, false))
+#endif
+
 TESSERA_FN float wave_sum_f32(float v) {
 #if defined(__GFX12__)
-    v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0xb1, 0xf, 0xf, true));
-    v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x4e, 0xf, 0xf, true));
-    v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x141, 0xf, 0xf, true));
-    v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x140, 0xf, 0xf, true));
-    v += __builtin_bit_cast(float, __builtin_amdgcn_permlanex16(__builtin_bit_cast(int, v), __builtin_bit_cast(int, v), 0u, 0u, false, false));
+#define TESSERA_SUM_STEP(A, B) A += __builtin_bit_cast(float, B)
+    TESSERA_DPP_REDUCE(v, TESSERA_SUM_STEP);
+#undef TESSERA_SUM_STEP
     return v;
 #else
 #pragma unroll
@@ -538,43 +587,47 @@ TESSERA_FN float wave_sum_f32(float v) {
 
 TESSERA_FN u32 wave_min_u32(u32 v) {
 #if defined(__GFX12__)
-    u32 o;
-    o = static_cast<u32>(__builtin_amdgcn_mov_dpp(static_cast<int>(v), 0xb1, 0xf, 0xf, true)); v = (o < v) ? o : v;
-    o = static_cast<u32>(__builtin_amdgcn_mov_dpp(static_cast<int>(v), 0x4e, 0xf, 0xf, true)); v = (o < v) ? o : v;
-    o = static_cast<u32>(__builtin_amdgcn_mov_dpp(static_cast<int>(v), 0x141, 0xf, 0xf, true)); v = (o < v) ? o : v;
-    o = static_cast<u32>(__builtin_amdgcn_mov_dpp(static_cast<int>(v), 0x140, 0xf, 0xf, true)); v = (o < v) ? o : v;
-    o = static_cast<u32>(__builtin_amdgcn_permlanex16(static_cast<int>(v), static_cast<int>(v), 0u, 0u, false, false)); v = (o < v) ? o : v;
+#define TESSERA_MIN_STEP(A, B)                                                                     \
+    do {                                                                                           \
+        u32 o = static_cast<u32>(B);                                                               \
+        A = (o < A) ? o : A;                                                                       \
+    } while (0)
+    TESSERA_DPP_REDUCE(v, TESSERA_MIN_STEP);
+#undef TESSERA_MIN_STEP
     return v;
 #else
-    u32 o;
-    o = __shfl_xor(v, 16); v = (o < v) ? o : v;
-    o = __shfl_xor(v, 8);  v = (o < v) ? o : v;
-    o = __shfl_xor(v, 4);  v = (o < v) ? o : v;
-    o = __shfl_xor(v, 2);  v = (o < v) ? o : v;
-    o = __shfl_xor(v, 1);  v = (o < v) ? o : v;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        u32 o = __shfl_xor(v, off);
+        v = (o < v) ? o : v;
+    }
     return v;
 #endif
 }
 
 TESSERA_FN int wave_max_i32(int v) {
 #if defined(__GFX12__)
-    int o;
-    o = __builtin_amdgcn_mov_dpp(v, 0xb1, 0xf, 0xf, true); v = (o > v) ? o : v;
-    o = __builtin_amdgcn_mov_dpp(v, 0x4e, 0xf, 0xf, true); v = (o > v) ? o : v;
-    o = __builtin_amdgcn_mov_dpp(v, 0x141, 0xf, 0xf, true); v = (o > v) ? o : v;
-    o = __builtin_amdgcn_mov_dpp(v, 0x140, 0xf, 0xf, true); v = (o > v) ? o : v;
-    o = __builtin_amdgcn_permlanex16(v, v, 0u, 0u, false, false); v = (o > v) ? o : v;
+#define TESSERA_MAX_STEP(A, B)                                                                     \
+    do {                                                                                           \
+        int o = (B);                                                                               \
+        A = (o > A) ? o : A;                                                                       \
+    } while (0)
+    TESSERA_DPP_REDUCE(v, TESSERA_MAX_STEP);
+#undef TESSERA_MAX_STEP
     return v;
 #else
-    int o;
-    o = __shfl_xor(v, 16); v = (o > v) ? o : v;
-    o = __shfl_xor(v, 8);  v = (o > v) ? o : v;
-    o = __shfl_xor(v, 4);  v = (o > v) ? o : v;
-    o = __shfl_xor(v, 2);  v = (o > v) ? o : v;
-    o = __shfl_xor(v, 1);  v = (o > v) ? o : v;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        int o = __shfl_xor(v, off);
+        v = (o > v) ? o : v;
+    }
     return v;
 #endif
 }
+
+#if defined(__GFX12__)
+#undef TESSERA_DPP_REDUCE
+#endif
 #endif
 
 TESSERA_FN bool leader_thread() {

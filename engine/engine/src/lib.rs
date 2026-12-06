@@ -23,8 +23,6 @@ mod pick;
 #[cfg(test)]
 mod pick_test;
 mod ple;
-#[cfg(test)]
-mod ple_test;
 mod probe;
 mod ranks;
 #[cfg(test)]
@@ -44,7 +42,6 @@ pub use guide::{
     Allowed, Edit, FEW, Fault, Guide, Move, Penalties, Prefix, Program, Scoped, Stacked, Term,
 };
 pub use model::Model;
-pub use ple::{PleConfig, PleRowFormat, PleShard, PleStore, PleTable};
 pub use probe::{Launch, Probe};
 pub use sample::Sampling;
 pub use schedule::{Batch, Fair, Parked};
@@ -54,6 +51,7 @@ pub use tessera_engine_hooks::{
     Error, Event, Place, Read, Reason, Request, Row, Sink, ThinkLimit, VisualPrompt, VisualSpan,
     row_bucket,
 };
+pub use tessera_engine_hooks::{PleConfig, PleRowFormat, PleShard, PleStore, PleTable};
 pub use tessera_speculate::{
     BatchDFlash, BatchMtp, CostModel, DflyDrafter, DflySpeculate, Drafter, DualSelector,
     DualSpeculate, ModeTokens, MtpDrafter, MtpSpeculate, SpecLen, SpecStats, Speculate,
@@ -92,9 +90,9 @@ pub use tessera_kv as kv;
 pub use tessera_lower::kept::LAYOUTS;
 pub use tessera_lower::module::{BASES, Entry as KnobEntry, MODULES, Target};
 pub use tessera_lower::{
-    ActMode, Compute, Dtype, Filed, KNOB_TABLES, KnobRead, KnobTable, Knobs, Pick, Pins, Plan,
-    Recipe, Report, SITES, Settings, Site, Tag, Weight, WeightShare, form, kept_row_widths, knobs,
-    labels, rules,
+    Compute, Dtype, Filed, KNOB_TABLES, KnobRead, KnobTable, Knobs, Pick, Pins, Plan, Recipe,
+    Report, SITES, Settings, Site, Tag, Weight, WeightShare, form, kept_row_widths, knobs, labels,
+    rules,
 };
 pub use tessera_mem::form as storage;
 pub use tessera_mem::{block, mxfp8, trellis};
@@ -231,6 +229,7 @@ pub struct Engine {
     /// Takes each finished profile in place of printing it.
     profiled: Option<Box<dyn FnMut(Ranks) + Send>>,
     loaded: retune::Loaded,
+    pool_gen: u64,
 }
 
 /// Packs `k` edits: ids, adds, reps. Pads are neutral.
@@ -256,21 +255,7 @@ pub(crate) fn ends(rows: &[Row]) -> Vec<u32> {
     at.map(|(i, _)| i as u32).collect()
 }
 
-/// Pads each non-empty candidate list to power-of-two width `k`.
-fn pad_candidates(lists: &[Vec<u32>]) -> (Vec<u32>, usize) {
-    let k = lists
-        .iter()
-        .map(Vec::len)
-        .max()
-        .unwrap_or(1)
-        .next_power_of_two();
-    let mut flat = Vec::with_capacity(lists.len() * k);
-    for list in lists {
-        // Repeats of the first id never win over it.
-        flat.extend(list.iter().chain(std::iter::repeat(&list[0])).take(k));
-    }
-    (flat, k)
-}
+use tessera_engine_hooks::pad_candidates;
 
 /// Sizes and padded counts for `rows` returning `picks`.
 pub(crate) fn launch_of(
@@ -465,6 +450,7 @@ impl Engine {
             kept_plan: None,
             profiled: None,
             loaded,
+            pool_gen: 0,
         })
     }
 
@@ -508,6 +494,11 @@ impl Engine {
     /// The resolved activation storage form name.
     pub fn activations(&self) -> &'static str {
         self.device.pins.activations.name()
+    }
+
+    /// The resolved KV cache storage form name.
+    pub fn kept(&self) -> &'static str {
+        self.device.pins.kept.name()
     }
 
     /// How often the plan in place launches each kernel.
@@ -785,15 +776,16 @@ impl Engine {
         self.run_local(rows, picks, head, wants, false)
     }
 
-    /// Runs `rows` on this rank without control broadcast.
-    pub(crate) fn run_local(
+    /// Runs `rows` locally, slicing forward steps when `slices > 1`.
+    pub(crate) fn run_sliced(
         &mut self,
         rows: &[Row],
         picks: &[u32],
         head: Head,
         wants: Wants,
         peek: bool,
-    ) -> Result<Vec<Slot>, Error> {
+        slices: usize,
+    ) -> Result<tessera_run::SliceOut, Error> {
         self.pending_copies.clear();
         self.check_rows(rows)?;
         self.grow_solo_pool(rows)?;
@@ -947,20 +939,10 @@ impl Engine {
         )?;
         let lowered = Instant::now();
         let outputs = plan.outputs.iter().map(|o| o.slot).collect();
+        let tables = (plan.table, plan.index_table);
         self.runner.replan(plan)?;
         let planned = Instant::now();
-        if let Some(lanes) = &mut self.lanes {
-            if let Some(table) = plan.table {
-                for (offset, bytes) in lanes.take_dirty() {
-                    self.runner.held_mut().upload_at(table, offset, &bytes)?;
-                }
-            }
-            if let Some(idx) = plan.index_table {
-                for (offset, bytes) in lanes.take_index_dirty() {
-                    self.runner.held_mut().upload_at(idx, offset, &bytes)?;
-                }
-            }
-        }
+        self.upload_tables(tables)?;
         self.runner.bind_all(&bound);
         let ple_dt = self.fill_ple_feeds(&ple_feeds, rows, filled, &mut feeds)?;
         let views: Vec<_> = feeds.iter().map(Tensor::view).collect();
@@ -969,19 +951,18 @@ impl Engine {
         if let Some(ple) = &mut self.ple {
             ple.start_hint(row_bucket);
         }
-        self.runner.submit(self.runner.plan().forward())?;
+        let out = tessera_run::slice::start_slice(&mut *self.runner, bound, outputs, slices)?;
         let ran = Instant::now();
-        let phases = [
+        for (name, dt) in [
             ("engine: plan", planned - start),
             ("plan: lower", lowered - start),
             ("engine: feed", (fed - planned).saturating_sub(ple_dt)),
             ("engine: steps", ran - fed),
             ("engine: launch", ran - start),
-        ];
-        for (name, dt) in phases {
+        ] {
             self.runner.note(name, dt.as_secs_f64());
         }
-        Ok(outputs)
+        Ok(out)
     }
 
     /// Decodes greedily after `request.tokens`, one event per token.

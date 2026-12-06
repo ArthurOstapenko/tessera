@@ -28,6 +28,9 @@ pub(crate) struct Runner {
     precision: Precision,
     /// Whether trees compile. If not, each runs in lockstep.
     compiles: bool,
+    /// Stashed transient buffer bytes for suspended plan slices.
+    stash: Vec<u8>,
+    stash_token: Option<u64>,
 }
 
 impl Runner {
@@ -46,6 +49,8 @@ impl Runner {
             lanes,
             precision,
             compiles,
+            stash: Vec::new(),
+            stash_token: None,
         };
         runner.replan(&plan)?;
         Ok(runner)
@@ -143,12 +148,33 @@ impl Run for Runner {
     fn replan(&mut self, plan: &Plan) -> Result<(), Error> {
         let plan = self.base.held.reuse_weights(plan, |_, _| None);
         let plan = plan.as_ref();
-        if !self.base.fresh(plan)? {
+        let plan_bytes: u64 = plan.buffers.iter().map(|&b| b as u64).sum();
+        if self
+            .base
+            .budget
+            .is_some_and(|l| plan_bytes + self.stash.len() as u64 > l)
+        {
+            self.clear_stash();
+        }
+        let fresh = if self.stash.is_empty() {
+            self.base.fresh(plan)?
+        } else {
+            self.base.fresh_with(plan, self.stash.len() as u64)?
+        };
+        if !fresh {
             return Ok(());
         }
         self.base.held.bind(plan, |zone, bytes, _| {
             Ok(Buffer::new(zone, Host::new(bytes)))
         })?;
+        if !self.stash.is_empty()
+            && self
+                .base
+                .budget
+                .is_some_and(|l| self.base.held.total() + self.stash.len() as u64 > l)
+        {
+            self.clear_stash();
+        }
         self.bodies = plan
             .steps
             .iter()
@@ -235,6 +261,60 @@ impl Run for Runner {
 
     fn precision(&self) -> Precision {
         self.precision
+    }
+
+    fn stash_spans(&mut self, spans: &[(u32, usize, usize)]) -> Result<Option<u64>, Error> {
+        let total = crate::slice::validate_spans(&self.base.plan.buffers, spans)?;
+        let caps: Vec<usize> = self.base.held.bound().map(|b| b.bytes()).collect();
+        crate::slice::validate_spans(&caps, spans)?;
+        let plan_bytes: u64 = self.base.plan.buffers.iter().map(|&b| b as u64).sum();
+        let used = plan_bytes.max(self.base.held.total());
+        if self
+            .base
+            .budget
+            .is_some_and(|l| used.saturating_add(total as u64) > l)
+        {
+            self.clear_stash();
+            return Ok(None);
+        }
+        let mut next = Vec::with_capacity(total);
+        for &(buf, off, len) in spans {
+            if len == 0 {
+                continue;
+            }
+            next.extend_from_slice(self.base.held.mapped_mut(&[(buf, off, len)])[0]);
+        }
+        let tok = crate::slice::next_stash_token();
+        self.stash = next;
+        self.stash_token = Some(tok);
+        Ok(Some(tok))
+    }
+
+    fn restore_spans(&mut self, token: u64, spans: &[(u32, usize, usize)]) -> Result<(), Error> {
+        let total = crate::slice::validate_spans(&self.base.plan.buffers, spans)?;
+        let caps: Vec<usize> = self.base.held.bound().map(|b| b.bytes()).collect();
+        crate::slice::validate_spans(&caps, spans)?;
+        if self.stash_token != Some(token) || self.stash.len() != total {
+            return Err(Error::Sizing);
+        }
+        let mut cursor = 0usize;
+        for &(buf, off, len) in spans {
+            if len == 0 {
+                continue;
+            }
+            let end = cursor + len;
+            self.base.held.mapped_mut(&[(buf, off, len)])[0]
+                .copy_from_slice(&self.stash[cursor..end]);
+            cursor = end;
+        }
+        self.stash_token = None;
+        self.stash = Vec::new();
+        Ok(())
+    }
+
+    fn clear_stash(&mut self) {
+        self.stash_token = None;
+        self.stash = Vec::new();
     }
 }
 

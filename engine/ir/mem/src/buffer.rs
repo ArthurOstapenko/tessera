@@ -12,6 +12,10 @@ pub trait Backing: Any {
     /// The bytes, when the host can address them.
     fn mapped(&self) -> Option<&[u8]>;
     fn mapped_mut(&mut self) -> Option<&mut [u8]>;
+    /// True when host access orders after queued device work.
+    fn queue_safe(&self) -> bool {
+        self.mapped().is_none()
+    }
     /// Host to device, `at` bytes in. Synchronous.
     fn upload(&mut self, at: usize, bytes: &[u8]) -> Result<(), Error>;
     /// Device to host, `at` bytes in. Synchronous.

@@ -34,7 +34,7 @@ pub(crate) const PIPE_GATHER_BYTES: usize = 1 << 20;
 /// Ranks may still load when the first sum starts.
 const TIMEOUT: Duration = Duration::from_secs(300);
 
-tessera_lower::knob_table! {
+tessera_knobs::knob_table! {
     kernel "arx_sum";
     max_grid, knob 1..=256, dynamic;
     gather_max_grid, knob 1..=256, dynamic;

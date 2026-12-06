@@ -1,0 +1,24 @@
+[
+  {
+    "name": "four_layers",
+    "model": {
+      "family": "decoder",
+      "context": {"rows": 32},
+      "taps": [1, 2],
+      "seqs": 2,
+      "tied": false,
+      "layers": 4
+    },
+    "drafter": {"kind": "dflash", "target_layers": [0, 1]},
+    "seeds": [149, 151],
+    "modes": ["single", "batch"],
+    "host_only": true,
+    "side": {"chunk": {"rows": 3}},
+    "asks": [
+      {
+        "prompt": {"len": {"rows": 12}, "mul": 1, "add": 0, "modulo": 7, "base": 1},
+        "max_tokens": 8
+      }
+    ]
+  }
+]

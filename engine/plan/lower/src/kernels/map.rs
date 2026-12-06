@@ -94,6 +94,11 @@ pub enum MapStage {
     load_key = map_load_key,
     source = map_source,
     launches = map_launches,
+    row_plan = (self.1.len() < 15 && self.1.iter().all(Option::is_none)).then(|| crate::RowPlan {
+        rows: 0, align: if self.4 { 4 } else { 1 }, min_rows: 1,
+        row_reads: (1u16 << (1 + self.1.len())) - 1, packed_reads: 0, packed_writes: 0, stream_reads: 0, stream_writes: 0,
+    }),
+    slice_rows = Some((crate::KernelRef::new(self.clone()), Vec::new())),
 )]
 pub struct Map(
     pub Vec<MapStage>,

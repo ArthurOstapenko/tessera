@@ -13,12 +13,10 @@ use tessera_lower::{
 };
 
 const MOE_DECODE: &str = include_str!("moe_decode.cu");
-const FC1_K2_SMEM: usize = (2048 + 2 * 1024) * 4 + 48;
-const FC1_K3_SMEM: usize = (2048 + 2 * 1536) * 4 + 48;
-const FC1_GEN_SMEM: usize = (2048 + 2 * 2048) * 4 + 48;
-const DOWN_K2_SMEM: usize = (2 * 1024 + 2 * 512) * 4 + 32;
-const DOWN_K3_SMEM: usize = (2 * 1536 + 2 * 512) * 4 + 32;
-const DOWN_GEN_SMEM: usize = (2 * 2048 + 2 * 512) * 4 + 32;
+const fn dec_smem(wt: usize) -> [usize; 3] {
+    let down = (2 * wt + 2 * 512) * 4 + 32;
+    [(2048 + 2 * wt) * 4 + 48, down, down]
+}
 pub(crate) const DEC_BM: usize = 8;
 
 pub(crate) const DEC_GROUPED: u32 = 1 << 0;
@@ -47,7 +45,7 @@ tessera_device::device_module!(
     moe_decode_source_with = Cuda("moe_decode.kernel", MOE_DECODE)
 );
 
-tessera_lower::knob_table! {
+tessera_knobs::knob_table! {
     kernel "picked_trellis_decode" as DecodeMoeTune;
     max_rows = 8, knob 1..=32;
     group_min_rows = 4, knob 2..=33;
@@ -94,7 +92,8 @@ impl DecKnobs {
             (_, k) if k.contains("gen") => ("DEC_GEN_BLK", self.gen_blk),
             (
                 true,
-                "k2_mul1_v2" | "k3_mul1_v2" | "k3_pmcgx_v2" | "k2_pmul1x_v2" | "k3_pmul1x_v2",
+                "k1p5_pmul1x_f16_v2" | "k2_mul1_v2" | "k3_mul1_v2" | "k3_pmcgx_v2" | "k2_pmul1x_v2"
+                | "k3_pmul1x_v2",
             ) => ("DEC_FC1_K3_BLK", self.fc1_k3_blk),
             (true, _) | (false, "pmcgx_v2") => ("DEC_PMCGX_BLK", self.pmcgx_blk),
             (false, _) => ("DEC_K3_BLK", self.k3_blk),
@@ -155,7 +154,7 @@ pub(crate) fn decode_slots(
 
 /// Hand entries by code: fc1, down_s, down_d names and smem.
 macro_rules! dec_fast {
-    ($(($book:literal, $k2:literal, $tag:literal, $fc1:ident, $down:ident)),*) => {
+    ($(($book:literal, $k2:literal, $tag:literal, $wt:literal)),*) => {
         [$((
             ($book, $k2),
             [
@@ -163,38 +162,27 @@ macro_rules! dec_fast {
                 concat!("dec_down_s_", $tag, "_v2"),
                 concat!("dec_down_d_", $tag, "_v2"),
             ],
-            [$fc1, $down, $down],
+            dec_smem($wt),
         )),*]
     };
 }
 
 type DecFast = ((u32, u32), [&'static str; 3], [usize; 3]);
 
-const DEC_FAST: [DecFast; 8] = dec_fast![
-    (1, 4, "k2_mul1", FC1_K2_SMEM, DOWN_K2_SMEM),
-    (1, 6, "k3_mul1", FC1_K3_SMEM, DOWN_K3_SMEM),
-    (1, 8, "k4_mul1", FC1_GEN_SMEM, DOWN_GEN_SMEM),
-    (2, 6, "k3_pmcgx", FC1_K3_SMEM, DOWN_K3_SMEM),
-    (2, 8, "k4_pmcgx", FC1_GEN_SMEM, DOWN_GEN_SMEM),
-    (4, 4, "k2_pmul1x", FC1_K2_SMEM, DOWN_K2_SMEM),
-    (4, 6, "k3_pmul1x", FC1_K3_SMEM, DOWN_K3_SMEM),
-    (4, 8, "k4_pmul1x", FC1_GEN_SMEM, DOWN_GEN_SMEM)
+const DEC_FAST: [DecFast; 9] = dec_fast![
+    (1, 4, "k2_mul1", 1024),
+    (1, 6, "k3_mul1", 1536),
+    (1, 8, "k4_mul1", 2048),
+    (2, 6, "k3_pmcgx", 1536),
+    (2, 8, "k4_pmcgx", 2048),
+    (3, 3, "k1p5_pmul1x_f16", 768),
+    (4, 4, "k2_pmul1x", 1024),
+    (4, 6, "k3_pmul1x", 1536),
+    (4, 8, "k4_pmul1x", 2048)
 ];
 
 /// Entry `slot` (fc1, down_s, down_d) for `codes`, and its smem.
 fn dec_pick(slot: usize, codes: &[(u32, u32)]) -> (&'static str, bool, usize) {
-    if codes.iter().any(|&(k2, book)| is_k2_form(k2, book)) {
-        let names = [
-            "dec_fc1_k2_gen_v2",
-            "dec_down_s_k2_gen_v2",
-            "dec_down_d_k2_gen_v2",
-        ];
-        return (
-            names[slot],
-            true,
-            [FC1_GEN_SMEM, DOWN_GEN_SMEM, DOWN_GEN_SMEM][slot],
-        );
-    }
     let (k2, book) = codes[0];
     if codes.iter().all(|&c| c == (k2, book)) {
         for (code, names, smem) in DEC_FAST {
@@ -202,6 +190,14 @@ fn dec_pick(slot: usize, codes: &[(u32, u32)]) -> (&'static str, bool, usize) {
                 return (names[slot], false, smem[slot]);
             }
         }
+    }
+    if codes.iter().any(|&(k2, book)| is_k2_form(k2, book)) {
+        let names = [
+            "dec_fc1_k2_gen_v2",
+            "dec_down_s_k2_gen_v2",
+            "dec_down_d_k2_gen_v2",
+        ];
+        return (names[slot], true, dec_smem(2048)[slot]);
     }
     let names = if codes.iter().all(|&(_, b)| b == 2) {
         [
@@ -212,11 +208,7 @@ fn dec_pick(slot: usize, codes: &[(u32, u32)]) -> (&'static str, bool, usize) {
     } else {
         ["dec_fc1_gen_v2", "dec_down_s_gen_v2", "dec_down_d_gen_v2"]
     };
-    (
-        names[slot],
-        false,
-        [FC1_GEN_SMEM, DOWN_GEN_SMEM, DOWN_GEN_SMEM][slot],
-    )
+    (names[slot], false, dec_smem(2048)[slot])
 }
 
 fn push_dec_prune(defs: &mut Vec<(&'static str, usize)>, entry: &str) {
@@ -229,7 +221,9 @@ fn push_dec_prune(defs: &mut Vec<(&'static str, usize)>, entry: &str) {
     defs.push(("DEC_ONLY_BOOK", book));
     if let Some(k2) = k2 {
         defs.push(("DEC_ONLY_K2", k2));
-        defs.push(("DEC_ONLY_K", k2 / 2));
+        if k2.is_multiple_of(2) {
+            defs.push(("DEC_ONLY_K", k2 / 2));
+        }
     }
 }
 
@@ -293,6 +287,7 @@ pub(crate) struct DecFc1 {
     pub(crate) count: usize,
     pub(crate) repeat: usize,
     pub(crate) first: usize,
+    pub(crate) scale_firsts: [usize; 5],
     pub(crate) max_slots: usize,
     pub(crate) split_k: usize,
     pub(crate) gk2: u32,
@@ -328,12 +323,12 @@ fn fc1_launches(k: &DecFc1, step: &Step) -> Vec<Launch> {
             step.read(0),
             step.read(1),
             step.read(2),
-            step.read(3),
-            step.read(4),
+            Arg::at(step.reads[3], k.scale_firsts[0] * k.hidden),
+            Arg::at(step.reads[4], k.scale_firsts[1] * k.ffn),
             step.read(5),
-            step.read(6),
-            step.read(7),
-            step.read(8),
+            Arg::at(step.reads[6], k.scale_firsts[2] * k.hidden),
+            Arg::at(step.reads[7], k.scale_firsts[3] * k.ffn),
+            Arg::at(step.reads[8], k.scale_firsts[4] * k.ffn),
             step.read(if has_sg { 9 } else { 0 }),
             step.out(),
             step.out_at(1),
@@ -483,6 +478,7 @@ pub(crate) struct DecDown {
     pub(crate) count: usize,
     pub(crate) k_top: usize,
     pub(crate) first: usize,
+    pub(crate) sv_first: usize,
     pub(crate) max_slots: usize,
     pub(crate) dk2: u32,
     pub(crate) dbook: u32,
@@ -550,7 +546,7 @@ fn down_launches(k: &DecDown, step: &Step) -> Vec<Launch> {
             step.read(0),
             step.read(1),
             step.read(2),
-            step.read(3),
+            Arg::at(step.reads[3], k.sv_first * k.out_dim),
             step.read(4),
             step.read(if has_sg { 5 } else { 0 }),
             step.out(),

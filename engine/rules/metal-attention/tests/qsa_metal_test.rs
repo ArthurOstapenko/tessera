@@ -251,3 +251,30 @@ fn check(settings: &Settings, budget: u32, ctx: u64, chunks: &[&[(u32, u32, u32)
         }
     }
 }
+
+#[test]
+fn qsa_plan_rows_scope() {
+    let g = tessera_testkit::freeze_local_rows(graph(false, 16), 4);
+    let base = Device::default().on(tessera_lower::Platform {
+        backend: "metal".into(),
+        arch: "apple9".into(),
+        name: "Apple M4".into(),
+        units: 20,
+        bandwidth: 273e9,
+        ..tessera_lower::Platform::assumed(tessera_lower::Limits::assumed())
+    });
+    for (spec, want) in [
+        ("qsa_metal:wide_rows=1,rows=16,chip=apple9", "qs_score_t"),
+        ("qsa_metal:wide_rows=1,rows=4,chip=apple9", "qs_score_w"),
+    ] {
+        let mut dev = base.clone();
+        dev.knobs.parse(spec).unwrap();
+        let plan = lower(&g, 0, &[(Seqs, 2), (Rows, 16), (Context, 128)], &dev).unwrap();
+        let s = plan
+            .steps
+            .iter()
+            .find(|s| s.kernel.name() == "qsa_metal_score")
+            .unwrap();
+        assert_eq!(s.kernel.source().entry(), want, "{spec}");
+    }
+}

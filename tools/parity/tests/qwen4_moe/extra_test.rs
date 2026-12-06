@@ -78,3 +78,13 @@ fn preset_and_ple() {
     tessera_graph::verify(&rfwd).unwrap();
     tessera_graph::verify(&rstp).unwrap();
 }
+
+#[test]
+fn qwen4_l2_strip() {
+    let mut c = Config::tiny();
+    (c.stack.hidden, c.stack.layers, c.stack.max_context) = (2048, 1, 2048);
+    (c.hc_count, c.hc_rank, c.ple) = (4, 256, None);
+    (c.linear.value_heads, c.linear.value_dim) = (32, 128);
+    c.layers = vec![tessera_models::qwen35::Mixing::Linear];
+    tessera_parity::check_l2_strip(&stepper::<Moe>(&c));
+}

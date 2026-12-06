@@ -165,4 +165,8 @@ impl Offer for OverlayOffer {
     fn notes(&self) -> Vec<String> {
         self.base.notes()
     }
+
+    fn max_readers(&self) -> usize {
+        self.base.max_readers()
+    }
 }

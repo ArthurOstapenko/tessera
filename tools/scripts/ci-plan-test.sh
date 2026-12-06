@@ -74,6 +74,7 @@ excl='not test(/_kernels_compile$/)'
 # 1. Docs and metadata only (live uncached cargo metadata check).
 run_case "$(printf 'README.md\nmaps/add-model.toml\nAGENTS.md\n')" "" pull_request "" no
 assert_eq docs scope none
+assert_eq docs reason 'metadata only'
 assert_eq docs build false
 assert_eq docs has_rs false
 assert_eq docs has_code false
@@ -97,6 +98,7 @@ assert_eq release-please platforms false
 # 3. Pure CUDA rules change.
 run_case "$(printf 'engine/rules/cuda-linear/src/lib.rs\n')"
 assert_eq cuda-only scope scoped
+assert_eq cuda-only reason 'crates: tessera-cuda-linear'
 assert_eq cuda-only build true
 assert_eq cuda-only has_rs true
 assert_eq cuda-only has_code true
@@ -300,6 +302,7 @@ assert_eq crate-manifest platforms false
 run_case "$(printf 'engine/rules/cuda-linear/src/lib.rs\n')" "" pull_request '["bug","ci-full"]'
 assert_eq ci-full-json ci_full true
 assert_eq ci-full-json scope full
+assert_eq ci-full-json reason 'ci-full label'
 assert_eq ci-full-json clippy_crates '--workspace'
 assert_eq ci-full-json test_crates '--workspace'
 assert_eq ci-full-json platforms_cuda true
@@ -319,6 +322,7 @@ assert_eq labels-empty-json scope none
 # 12. Unknown top-level file and empty file list fail closed.
 run_case "$(printf 'new-top-level-script.sh\n')"
 assert_eq unknown-file scope full
+assert_eq unknown-file reason 'no owning crate: new-top-level-script.sh'
 assert_eq unknown-file build true
 assert_eq unknown-file clippy_crates '--workspace'
 assert_eq unknown-file test_crates '--workspace'
@@ -451,6 +455,19 @@ assert_eq invalid-base clippy_crates '--workspace'
 assert_eq invalid-base test_crates '--workspace'
 assert_eq invalid-base platforms_cuda true
 assert_eq invalid-base platforms_rocm true
+
+# 19. A rule that names a crate missing from the workspace fails.
+jq 'del(.packages[] | select(.name == "tessera-jit"))' "$meta" >"$tmp/meta-missing.json"
+printf 'README.md\n' >"$tmp/files"
+if "$planner" --files "$tmp/files" --metadata "$tmp/meta-missing.json" >/dev/null 2>"$tmp/err"; then
+    echo "FAIL [missing-crate] planner accepted a missing crate" >&2
+    fail=$((fail + 1))
+elif grep -q 'unknown crates in rules: tessera-jit' "$tmp/err"; then
+    pass=$((pass + 1))
+else
+    echo "FAIL [missing-crate] unexpected error: $(cat "$tmp/err")" >&2
+    fail=$((fail + 1))
+fi
 
 echo "ci-plan-test: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

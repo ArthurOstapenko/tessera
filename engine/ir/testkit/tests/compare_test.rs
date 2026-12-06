@@ -1,4 +1,4 @@
-use tessera_testkit::{argmax, cosine_f32};
+use tessera_testkit::{argmax, cosine_f32, max_abs_diff};
 
 fn ref_argmax(row: &[f32]) -> usize {
     row.iter()
@@ -59,4 +59,16 @@ fn cosine_lengths() {
         let want = (d / (na.sqrt() * nb.sqrt())).clamp(-1.0, 1.0) as f32;
         assert!((cosine_f32(&a, &b) - want).abs() < 1e-5, "len {n}");
     }
+}
+
+#[test]
+#[should_panic(expected = "element 1")]
+fn diff_refuses_nan() {
+    max_abs_diff(&[1.0, f32::NAN, 2.0], &[1.0, 1.0, 2.0]);
+}
+
+#[test]
+fn diff_equal_infinities() {
+    let inf = f32::NEG_INFINITY;
+    assert_eq!(max_abs_diff(&[inf, 1.0], &[inf, 1.5]), 0.5);
 }

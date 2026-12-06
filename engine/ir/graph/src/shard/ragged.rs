@@ -1,12 +1,12 @@
 //! Ragged group sizing for uneven tensor-parallel splits.
 
-use super::{Fit, Shares, misfit, retype};
-use crate::infer::poly;
-use crate::node::{Graph, Node, NodeId, Op, Row};
+use super::{Fit, Shares, down_matmul, gathered, insert, misfit, open, retype, set_of};
+use crate::infer::{poly, same};
+use crate::node::{Graph, Node, NodeId, Op, Row, Select};
 use crate::numerics::Numerics;
 use crate::parts::Parts;
 use crate::stages::Stage;
-use crate::types::Placement;
+use crate::types::{Placement, TensorType};
 
 fn gcd(mut a: usize, mut b: usize) -> usize {
     while b != 0 {
@@ -127,6 +127,7 @@ pub(crate) fn try_ragged(
             _ => {}
         }
     }
+    let has_3d = claimed.iter().any(|&w| typed.weights[w].ty.rank() == 3);
     let mut base_g = 0usize;
     let mut pref_g = 0usize;
     for (i, n) in typed.nodes.iter().enumerate() {
@@ -156,6 +157,7 @@ pub(crate) fn try_ragged(
             req = lcm(req, wa);
             pref = req;
             if wa == 1
+                && !has_3d
                 && sizes.len() == 2
                 && whole.is_multiple_of(16)
                 && whole / 16 >= split_ranks * 16
@@ -259,4 +261,194 @@ pub(crate) fn split_coupled(g: &mut Graph) {
         };
         sum_weight(g, w);
     }
+}
+
+/// Whether two weights share the same axis-0 length.
+pub(super) fn same_axis0(g: &Graph, a: u32, b: u32) -> bool {
+    let row = |w: u32| &g.weights[w as usize].ty.shape.0[0];
+    same(&g.dims, row(a), row(b)).unwrap_or(false)
+}
+
+/// Whether every reader of weight `w` is a matching gather.
+pub(super) fn only_gathers(g: &Graph, w: u32, ok: impl Fn(NodeId) -> bool) -> bool {
+    let is_w = |a: NodeId| g.node(a).op == Op::Weight(w);
+    g.nodes.iter().enumerate().all(|(j, n)| {
+        !n.args.iter().any(|&a| is_w(a))
+            || (n.op == Op::Select(Select::Gather) && is_w(n.args[0]) && ok(NodeId(j as u32)))
+    })
+}
+
+/// Checks one split `axis` of node `n` against `parts`.
+pub(super) fn axis_misfit(
+    g: &Graph,
+    n: &Node,
+    axis: u32,
+    groups: u32,
+    parts: &Parts,
+    shares: &Shares,
+) -> Option<String> {
+    let shape = &n.ty.shape;
+    let at = axis as usize;
+    let whole = poly(&g.dims, &shape.0[at]).ok()?.as_const();
+    let Some(counts) = whole.and_then(|s| parts.split_counts(s as usize, groups)) else {
+        return Some(format!(
+            "axis {axis} of {shape} does not divide by {:?}",
+            parts.0
+        ));
+    };
+    if at + 1 == shape.0.len()
+        && let Op::Row(r) = &n.op
+    {
+        for s in &r.0 {
+            if let Stage::Hadamard { block } = *s
+                && counts.iter().any(|c| !c.is_multiple_of(block as usize))
+            {
+                return Some(format!("axis {axis} of {shape} cuts hadamard {block}"));
+            }
+        }
+    }
+    let Op::Weight(w) = n.op else {
+        return None;
+    };
+    let size = |d| poly(&g.dims, d).ok()?.as_const().map(|s| s as usize);
+    let sizes = shape.0.iter().map(size).collect::<Option<Vec<usize>>>()?;
+    if counts.iter().any(|c| !shares(w, &sizes, at, *c)) {
+        return Some(format!(
+            "axis {axis} of {shape} over {:?} cuts its form's blocks",
+            parts.0
+        ));
+    }
+    None
+}
+
+/// Validates an overlap-placed weight against `fit`.
+pub(super) fn overlap_misfit(g: &Graph, n: &Node, extra: u32, fit: &Fit) -> Option<String> {
+    let shape = &n.ty.shape;
+    let whole = poly(&g.dims, &shape.0[0]).ok()?.as_const()? as usize;
+    let Some((_, count)) = fit.parts.overlap_part(whole, extra, 0) else {
+        return Some(format!(
+            "overlap extra {extra} does not fit {whole} over {:?}",
+            fit.parts.0
+        ));
+    };
+    let Op::Weight(w) = n.op else {
+        return None;
+    };
+    let size = |d| poly(&g.dims, d).ok()?.as_const().map(|s| s as usize);
+    let sizes = shape.0.iter().map(size).collect::<Option<Vec<usize>>>()?;
+    if !(fit.shares)(w, &sizes, 0, count) {
+        return Some(format!(
+            "overlap axis 0 of {shape} count {count} cuts its form's blocks"
+        ));
+    }
+    None
+}
+
+/// Splits eligible MoE sets into overlapping windows and balances ids.
+pub(super) fn route_overlap(g: &Graph, extra: u32, parts: &Parts) -> Graph {
+    if extra == 0 || parts.ranks() < 2 {
+        return g.clone();
+    }
+    let mut out = g.clone();
+    let mut bal_ids: Vec<(NodeId, u32)> = Vec::new();
+    let mut mixes: Vec<NodeId> = Vec::new();
+    let mut changed = false;
+
+    for i in 0..g.nodes.len() {
+        let id = NodeId(i as u32);
+        if !matches!(g.node(id).op, Op::Mix(_)) || g.node(id).ty.placement == Placement::Partial {
+            continue;
+        }
+        let Some((down, down_w, sum_at)) = down_matmul(g, g.node(id).args[0]) else {
+            continue;
+        };
+        let Some(experts) = poly(&g.dims, &g.weights[down_w as usize].ty.shape.0[0])
+            .ok()
+            .and_then(|p| p.as_const())
+            .map(|v| v as usize)
+        else {
+            continue;
+        };
+        if parts.overlap_part(experts, extra, 0).is_none() {
+            continue;
+        }
+        let down_ids = g.node(g.node(down).args[1]).args[1];
+        if g.node(down_ids).ty.placement != Placement::Replicated {
+            continue;
+        }
+        let mut layer_changed = false;
+        for n in &g.nodes {
+            if n.op != Op::Select(Select::Gather) || n.args.get(1) != Some(&down_ids) {
+                continue;
+            }
+            let Op::Weight(w) = g.node(set_of(g, n.args[0])).op else {
+                continue;
+            };
+            let ty = &out.weights[w as usize].ty;
+            if ty.rank() == 3 && ty.placement == Placement::Replicated {
+                out.weights[w as usize].ty.placement = Placement::Overlap { extra };
+                layer_changed = true;
+            }
+        }
+        if !layer_changed {
+            continue;
+        }
+        changed = true;
+        mixes.push(id);
+        if let Some(stop) = sum_at {
+            let mut cur = g.node(id).args[0];
+            while cur != stop {
+                let node = g.node(cur);
+                for &arg in &node.args[1..] {
+                    if let Some(w) = gathered(g, arg, 2)
+                        && g.node(arg).args[1] == down_ids
+                    {
+                        out.weights[w as usize].ty.placement = Placement::Overlap { extra };
+                    }
+                }
+                cur = node.args[0];
+            }
+        }
+        if !bal_ids.iter().any(|&(nid, _)| nid == down_ids) {
+            bal_ids.push((down_ids, experts as u32));
+        }
+    }
+    if !changed {
+        return out;
+    }
+    bal_ids.sort_by_key(|&(nid, _)| std::cmp::Reverse(nid.0));
+    for (ids_node, experts) in bal_ids {
+        let new = NodeId(ids_node.0 + 1);
+        let src_ty = out.node(ids_node).ty.clone();
+        let node = Node {
+            op: Op::Select(Select::Balance { experts, extra }),
+            args: vec![ids_node],
+            ty: TensorType {
+                placement: Placement::Routed,
+                ..src_ty
+            },
+            numerics: None,
+        };
+        open(&mut out, new, node);
+        for m in &mut mixes {
+            if *m >= new {
+                m.0 += 1;
+            }
+        }
+        for n in &mut out.nodes[new.0 as usize + 1..] {
+            if n.op == Op::Select(Select::Gather) && n.args.get(1) == Some(&ids_node) {
+                n.args[1] = new;
+            }
+        }
+    }
+    for id in mixes.into_iter().rev() {
+        let sum = Node {
+            op: Op::Row(Row(vec![Stage::AllReduce])),
+            args: vec![id],
+            ty: out.node(id).ty.clone(),
+            numerics: Some(Numerics::default()),
+        };
+        insert(&mut out, id, sum);
+    }
+    out
 }

@@ -1,5 +1,9 @@
 //! Guides: per-answer rules on which tokens come next.
 
+pub mod spec;
+#[cfg(test)]
+mod spec_test;
+
 use crate::Reason;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -173,31 +177,6 @@ pub fn edit(row: &mut [f32], edits: &[Edit]) {
     }
 }
 
-/// Bans stop ids until `left` tokens have been accepted.
-#[derive(Clone)]
-pub struct MinTokens {
-    pub stop: Vec<u32>,
-    pub left: usize,
-}
-
-impl Guide for MinTokens {
-    fn allowed(&mut self) -> Result<Allowed, Fault> {
-        match self.left > 0 {
-            true => Ok(Allowed::Except(self.stop.clone())),
-            false => Ok(Allowed::Any),
-        }
-    }
-
-    fn accept(&mut self, _: u32) -> Result<(), Fault> {
-        self.left = self.left.saturating_sub(1);
-        Ok(())
-    }
-
-    fn fork(&self) -> Option<Box<dyn Guide>> {
-        Some(Box::new(self.clone()))
-    }
-}
-
 /// One answer's rules on its next tokens.
 pub trait Guide: Send {
     /// The tokens the next pick may choose from.
@@ -264,31 +243,6 @@ pub fn settle(
             return Ok((next, edits));
         }
     }
-}
-
-/// Each verify row's rules along `drafts`, read from a fork.
-pub fn walk(
-    guide: &dyn Guide,
-    first: Rules,
-    drafts: &[u32],
-    fits: impl Fn(&Rules) -> bool,
-) -> Vec<Rules> {
-    let mut rules = vec![first];
-    let open = drafts.first().is_some_and(|&d| rules[0].0.allows(d));
-    let Some(mut fork) = guide.fork().filter(|_| open) else {
-        return rules;
-    };
-    for &d in drafts {
-        if !rules[rules.len() - 1].0.allows(d) || fork.accept(d).is_err() {
-            break;
-        }
-        // Forced tokens, the end and unfit rules stop the walk.
-        match settle(&mut *fork, |_| Some(Reason::Stop)) {
-            Ok(next) if fits(&next) => rules.push(next),
-            _ => break,
-        }
-    }
-    rules
 }
 
 /// Several guides as one. Picks must suit every member.

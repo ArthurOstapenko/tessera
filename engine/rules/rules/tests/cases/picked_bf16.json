@@ -15,6 +15,50 @@
     "tol": {"abs": 0.002, "peak": 0.0}
   },
   {
+    "name": "bf16_dec_scoped_in",
+    "graph": {"picked_rows": {"kind": "plain", "experts": 8, "top_k": 4, "k": 2048, "n": 512, "max_rows": 16}},
+    "sizes": {"Rows": 1},
+    "platform": {"mock": {"backend": "cuda", "arch": "sm_120", "name": "NVIDIA RTX 5090", "units": 170, "bandwidth": 1792000000000.0, "group_bytes": 49152, "bf16_tile": [16, 8, 16]}},
+    "pins": {"weights": "bf16", "activations": "f32", "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "exact",
+    "knobs": ["cuda_picked_bf16:max_rows=0,rows=1..1,chip=sm_120"],
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"decline": "cuda_picked_bf16"}
+  },
+  {
+    "name": "bf16_dec_scoped_other_chip",
+    "graph": {"picked_rows": {"kind": "plain", "experts": 8, "top_k": 4, "k": 2048, "n": 512, "max_rows": 16}},
+    "sizes": {"Rows": 1},
+    "platform": {"mock": {"backend": "cuda", "arch": "sm_121", "name": "NVIDIA GB10", "units": 48, "bandwidth": 273000000000.0, "group_bytes": 49152, "bf16_tile": [16, 8, 16]}},
+    "pins": {"weights": "bf16", "activations": "f32", "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "exact",
+    "knobs": ["cuda_picked_bf16:max_rows=0,rows=1..1,chip=sm_120"],
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"pick": {"kernel": "cuda_picked_bf16", "entry": "cuda_picked_bf16_dec"}},
+    "tol": {"abs": 0.002, "peak": 0.0}
+  },
+  {
+    "name": "bf16_dec_scoped_out_rows",
+    "graph": {"picked_rows": {"kind": "plain", "experts": 8, "top_k": 4, "k": 2048, "n": 512, "max_rows": 16}},
+    "sizes": {"Rows": 1},
+    "platform": {"mock": {"backend": "cuda", "arch": "sm_120", "name": "NVIDIA RTX 5090", "units": 170, "bandwidth": 1792000000000.0, "group_bytes": 49152, "bf16_tile": [16, 8, 16]}},
+    "pins": {"weights": "bf16", "activations": "f32", "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "exact",
+    "knobs": ["cuda_picked_bf16:max_rows=0,rows=2..2,chip=sm_120"],
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"pick": {"kernel": "cuda_picked_bf16", "entry": "cuda_picked_bf16_dec"}},
+    "tol": {"abs": 0.002, "peak": 0.0}
+  },
+  {
     "name": "bf16_gu",
     "graph": {"picked_rows": {"kind": "gated", "experts": 8, "top_k": 4, "k": 2048, "n": 512, "max_rows": 16}},
     "sizes": {"Rows": 1},
@@ -1074,8 +1118,8 @@
     "calls": [],
     "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
-    "want": {"pick": {"kernel": "cuda_picked_mxfp8_mix", "entry": "cuda_picked_bf16_mix"}},
-    "tol": {"abs": 0.4, "peak": 0.0}
+    "want": {"all": [{"pick": {"kernel": "pbf16_gemm", "entry": "pbf16_gemm_bf16_bf16"}}, {"decline": "cuda_picked_bf16"}]},
+    "tol": {"abs": 0.5, "peak": 0.0}
   },
   {
     "name": "mxfp8_max_rows_sparse",

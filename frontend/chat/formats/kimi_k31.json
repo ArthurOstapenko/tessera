@@ -1,0 +1,46 @@
+{
+  "requires": [
+    "<|open|>argument key=\""
+  ],
+  "stop": [
+    "<|close|>message<|sep|>",
+    "<|end_of_msg|>"
+  ],
+  "fields": {
+    "thinking": {
+      "open": "<|open|>think<|sep|>",
+      "close": "<|close|>think<|sep|>",
+      "content": "text"
+    },
+    "content": {
+      "open": "<|open|>response<|sep|>",
+      "close": "<|close|>response<|sep|>",
+      "content": "text"
+    },
+    "tool_calls": {
+      "outer": [
+        "<|open|>tools<|sep|>",
+        "<|close|>tools<|sep|>"
+      ],
+      "open_pattern": "<\\|open\\|>call tool=\"(?P<name>[^\"]+)\"(?:\\s+index=\"[^\"]*\")?<\\|sep\\|>",
+      "call_prefix": "<|open|>call tool=\"{name}\" index=\"1\"<|sep|>",
+      "close": "<|close|>call<|sep|>",
+      "content": "tags",
+      "content_args": {
+        "pattern": "(?s)<\\|open\\|>argument key=\"(?P<key>[^\"]*)\" type=\"(?P<type>[^\"]+)\"<\\|sep\\|>(?P<value>.*?)<\\|close\\|>argument<\\|sep\\|>",
+        "json_tag": [
+          "<|open|>json type=\"object\"<|sep|>",
+          "<|close|>json<|sep|>"
+        ],
+        "xtml_attrs": true
+      },
+      "transform": {
+        "type": "function",
+        "function": {
+          "name": "{name}",
+          "arguments": "{content}"
+        }
+      }
+    }
+  }
+}

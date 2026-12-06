@@ -4,7 +4,7 @@ use crate::arx::{
 };
 use crate::p2p::{
     CROSS, CROSSOVER, LARGE_GRID, SLOT_BYTES, Schedule, ack_offset, area_bytes, intel_source, pick,
-    resolve_knobs as p2p_resolve_knobs, source, wire_bytes,
+    resolve_knobs as p2p_resolve_knobs, source, spin_limit, wire_bytes,
 };
 use tessera_device::{Backend, Options, flatten};
 use tessera_lower::Knobs;
@@ -207,4 +207,25 @@ fn collective_chip_scoping() {
     );
     assert!(sum_chunk(16384, DType::F32, 4, true, arx_ga.two_shot_bytes).1);
     assert_eq!(arx_ga.two_shot_bytes, arx_gb.two_shot_bytes);
+}
+
+#[test]
+fn spin_units_backend_split() {
+    assert_eq!(spin_limit(true, 19.2e6, 999), 999, "intel waits on spins");
+    assert_eq!(spin_limit(true, 1.0e6, 999), 999, "intel ignores ticks");
+    assert_eq!(
+        spin_limit(false, 1.0e6, 999),
+        120_000_000,
+        "non-intel waits on ticks"
+    );
+    assert_eq!(
+        spin_limit(false, 1.0e6, u64::MAX),
+        120_000_000,
+        "non-intel ignores spins"
+    );
+    assert_eq!(
+        spin_limit(false, 2.0e6, 999),
+        240_000_000,
+        "tick budget scales with ticks"
+    );
 }

@@ -296,6 +296,7 @@ fn routed_norm() -> Graph {
     let router = w(vec![Experts.into(), Hidden.into()]);
     let up = w(vec![Experts.into(), Ffn.into(), Hidden.into()]);
     let dn = w(vec![Experts.into(), Hidden.into(), Ffn.into()]);
+    let su = w(vec![Experts.into(), Hidden.into()]);
     let sc = w(vec![Experts.into(), Hidden.into()]);
     let x = NodeId(0);
     let logits = push(&mut g, Op::Matmul, &[x, router]);
@@ -305,7 +306,8 @@ fn routed_norm() -> Graph {
         &[logits],
     );
     let gates = push(&mut g, Op::Select(Select::Take), &[logits, ids]);
-    let [wu, wd, ws] = [up, dn, sc].map(|n| push(&mut g, Op::Select(Select::Gather), &[n, ids]));
+    let [wu, wd, wsu, ws] =
+        [up, dn, su, sc].map(|n| push(&mut g, Op::Select(Select::Gather), &[n, ids]));
     let xk = push(
         &mut g,
         Op::View(View::Reshape(Shape(vec![
@@ -323,6 +325,8 @@ fn routed_norm() -> Graph {
         }),
         &[xk],
     );
+    h = row(&mut g, vec![Stage::Mul], &[h, wsu]);
+    h = row(&mut g, vec![Stage::Hadamard { block: 4 }], &[h]);
     h = push(&mut g, Op::Matmul, &[h, wu]);
     h = row(&mut g, vec![Stage::Act(Act::Relu)], &[h]);
     h = push(&mut g, Op::Matmul, &[h, wd]);
@@ -346,8 +350,8 @@ fn routed_norm_shards() {
         Placement::split(1),
         Placement::split(2),
     );
-    let ep = [Replicated, p0, p0, p0];
-    let tp = [Replicated, p1, p2, Replicated];
+    let ep = [Replicated, p0, p0, p0, p0];
+    let tp = [Replicated, p1, p2, Replicated, Replicated];
     for (ffn, moe, want) in [
         (6, MoeShard::Ep, ep),
         (6, MoeShard::Tp, ep),
@@ -369,6 +373,14 @@ fn routed_norm_shards() {
             assert_eq!(mix.ty.placement, Owned { axis: 0 });
         }
     }
+    let mut rag = g;
+    *rag.dims.iter_mut().find(|d| d.name == Experts).unwrap() = Dim::fixed(Experts, 14);
+    let s6 = shard_mode(&rag, &Parts::even(6), &|_, _, _, _| true, MoeShard::Ep).unwrap();
+    let r0 = Split {
+        axis: 0,
+        groups: 14,
+    };
+    assert_eq!(placements(&s6.graph), [Replicated, r0, r0, r0, r0]);
 }
 
 fn vec_w(g: &mut Graph, d: DimName) -> NodeId {

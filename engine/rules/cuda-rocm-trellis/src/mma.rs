@@ -1,7 +1,8 @@
 //! Trellis MMA kernels: small-batch and prefill from pre-rotated blocks.
 
 use super::{
-    DTR_SMEM, dtr_needs, elem, is_k2_form, prefill_defs, prefill_source_with, trellis_source_with,
+    DTR_SMEM, DTR_WIDE_SMEM, dtr_needs, elem, is_k2_form, is_mul1_f16, prefill_defs,
+    prefill_source_with, trellis_source_with,
 };
 use crate::io_defs;
 use tessera_graph::Order;
@@ -20,6 +21,13 @@ const ROCM_SMEM_PRE: usize = 21_504;
 const ROCM_NARROW_ROWS: [usize; 4] = [1, 3, 4, 8];
 
 fn dtr_entry(t: &TrellisMma) -> &'static str {
+    if is_mul1_f16(t.book) {
+        return match t.tile {
+            8 => "dtr_m1f1",
+            16 => "dtr_m1f2",
+            _ => "dtr_m1f4",
+        };
+    }
     if is_k2_form(t.bits, t.book) {
         return match t.tile {
             8 => "dtr_k2_gen1",
@@ -118,9 +126,13 @@ fn dtr_source(t: &TrellisMma) -> Source {
     let entry = dtr_entry(t);
     let def = match entry {
         "dtr_k4_t1s" | "dtr_k4_t1" | "dtr_k4_p1s" | "dtr_k4_p1" | "dtr_k4_mul1_t1s"
-        | "dtr_k4_mul1_t1" => "DTR_T1_BLK",
-        "dtr_k4_t2s" | "dtr_k4_t2" | "dtr_k4_mul1_t2s" | "dtr_k4_mul1_t2" => "DTR_T2_BLK",
-        "dtr_k4_t4s" | "dtr_k4_t4" | "dtr_k4_mul1_t4s" | "dtr_k4_mul1_t4" => "DTR_T4_BLK",
+        | "dtr_k4_mul1_t1" | "dtr_m1f1" => "DTR_T1_BLK",
+        "dtr_k4_t2s" | "dtr_k4_t2" | "dtr_k4_mul1_t2s" | "dtr_k4_mul1_t2" | "dtr_m1f2" => {
+            "DTR_T2_BLK"
+        }
+        "dtr_k4_t4s" | "dtr_k4_t4" | "dtr_k4_mul1_t4s" | "dtr_k4_mul1_t4" | "dtr_m1f4" => {
+            "DTR_T4_BLK"
+        }
         _ => "DTR_GEN_BLK",
     };
     let fit = (entry == "dtr_gen1").then(gen1_groups);
@@ -129,7 +141,9 @@ fn dtr_source(t: &TrellisMma) -> Source {
         defs.push((def, v));
     }
     defs.push(("MMA_ONLY_KIND", 1));
-    if is_k2_form(t.bits, t.book) {
+    if is_mul1_f16(t.book) {
+        defs.push(("MMA_ONLY_M1F", t.bits as usize));
+    } else if is_k2_form(t.bits, t.book) {
         defs.push(("MMA_ONLY_K2_GEN", 1));
     }
     if t.epi != 0 {
@@ -224,7 +238,7 @@ dtr_mma_kernel! {
         accepts: mma_accepts,
         emits: mma_emits,
         rocm_needs: |t: &TrellisMma| rocm_small_needs(t.tile),
-        cuda_smem: |_: &TrellisMma| DTR_SMEM,
+        cuda_smem: |t: &TrellisMma| if is_mul1_f16(t.book) { DTR_WIDE_SMEM } else { DTR_SMEM },
         rocm_entry: rocm_small_entry,
         cuda_source: dtr_source,
         launches: mma_launches,
@@ -308,6 +322,7 @@ fn mma_launches(t: &TrellisMma, step: &Step) -> Vec<Launch> {
 macro_rules! pre_k2_entry {
     ($nt:literal, $t:expr) => {
         match ($t.book, $t.bits) {
+            (5, _) => concat!("dtr_pre_m1f_", $nt),
             (3, 3) => concat!("dtr_pre_pmul_k3_", $nt),
             (3, 4) => concat!("dtr_pre_pmul_k4_", $nt),
             (3, 5) => concat!("dtr_pre_pmul_k5_", $nt),
@@ -443,6 +458,7 @@ dtr_mma_kernel! {
         emits: pre_mma_emits,
         rocm_needs: |_: &TrellisPreMma| rocm_needs(ROCM_SMEM_PRE, THREADS, true),
         cuda_smem: |t: &TrellisPreMma| match (t.tile, t.mx8) {
+            _ if t.bits > 8 => 40_960,
             (32, true) => 25_088,
             (32, false) => 32_768,
             (_, true) => 33_792,

@@ -3,10 +3,12 @@
 mod common;
 
 use common::{
-    collect_ids, float_weights, gen_ids, greedy_answers, host_settings, kept_count, loopback_links,
-    mla_cfg, open_drafter, open_target, req, two_place,
+    collect_ids, float_weights, gen_events, gen_ids, greedy_answers, host_settings, kept_count,
+    loopback_links, mla_cfg, open_drafter, open_target, req, two_place,
 };
-use tessera_engine::{Engine, Recipe, VisualPrompt, VisualSpan};
+use tessera_engine::{
+    Engine, Event, Penalties, Prefix, Recipe, Sampling, Steps, VisualPrompt, VisualSpan,
+};
 use tessera_graph::{Bf16, Graph};
 use tessera_models::dflash::{self, TargetSpec};
 use tessera_models::{mla, mtp};
@@ -64,6 +66,7 @@ fn batch_mtp_preempts() {
     // Pool holds two pages, smaller than two active runs.
     let (paged, page, ctx) = tight_paged(2, 3);
     let mut t_cfg = mla_cfg(true, 16);
+    t_cfg.stack.steps = Steps::Masked;
     t_cfg.stack.max_seqs = 3;
     t_cfg.stack.max_context = ctx as u64;
     let t_graph = mla::stepper::<mla::Moe>(&t_cfg);
@@ -96,6 +99,38 @@ fn batch_mtp_preempts() {
             &expected,
             &format!("headroom={headroom}"),
         );
+        if headroom == 0 {
+            let (mut sp, mut pen) = (Sampling::default(), Penalties::default());
+            (sp.temperature, sp.top_p, sp.top_k, sp.seed, pen.presence) =
+                (0.7, 0.95, 8, Some(7), 3.0);
+            let p = &prompts[0].0;
+            let mk = || {
+                let mut r0 = req(p, 14);
+                r0.guide = Some(Box::new(Prefix(vec![1; 10])));
+                let mut r1 = req(&prompts[1].0, 10);
+                (r1.guide, r1.sampling, r1.logprobs) = (pen.guide(&prompts[1].0), sp, Some(2));
+                [r0, r1, req(p, 8)]
+            };
+            let wants: Vec<_> = mk()
+                .into_iter()
+                .map(|r| gen_events(&mut baseline, r))
+                .collect();
+            let mut rxs = Vec::new();
+            for r in mk() {
+                let (tx, rx) = std::sync::mpsc::channel();
+                batch.submit(r, Box::new(move |e| tx.send(e).is_ok()));
+                rxs.push(rx);
+            }
+            while batch.step().unwrap() {}
+            let k = |e: &Event| !matches!(e, Event::Kept(_) | Event::Spec { .. });
+            for (rx, w) in rxs.into_iter().zip(wants) {
+                let g: Vec<_> = rx.try_iter().filter(k).collect();
+                assert_eq!(
+                    (collect_ids(&g), g.len(), g.last()),
+                    (collect_ids(&w), w.len(), w.last())
+                );
+            }
+        }
     }
 }
 
@@ -273,6 +308,7 @@ fn run_tp_preempt(
 fn tp_asym_store_preempt() {
     let (paged, page, ctx) = tight_paged(2, 3);
     let mut t_cfg = mla_cfg(true, 16);
+    t_cfg.stack.steps = Steps::Masked;
     t_cfg.stack.max_seqs = 3;
     t_cfg.stack.max_context = ctx as u64;
     let t_graph = mla::stepper::<mla::Moe>(&t_cfg);

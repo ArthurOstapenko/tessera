@@ -50,10 +50,12 @@ mod listed {
             Dim::fixed(HeadDim, spec.head_dim),
             Dim::fixed(Heads, spec.heads),
             Dim::fixed(KvHeads, spec.kv_heads),
-            Dim::fixed(Picks, spec.picks),
             Dim::bounded(Seqs, spec.seqs),
             Dim::bounded(Context, spec.context),
         ];
+        if spec.picks > 0 {
+            dims.push(Dim::fixed(Picks, spec.picks));
+        }
         if let Queries::Step(rows) | Queries::Rows(rows) = spec.queries {
             dims.push(Dim::bounded(Rows, rows));
         }
@@ -62,6 +64,7 @@ mod listed {
             Queries::Step(_) => step(spec, &m),
             Queries::Whole | Queries::Rows(_) => {
                 assert!(!spec.sinks, "sinks need a step");
+                assert!(spec.picks > 0, "forward listed needs picks");
                 let q_dim = match spec.queries {
                     Queries::Rows(_) => Rows,
                     _ => Context,
@@ -86,27 +89,34 @@ mod listed {
         let kv_ty = TensorType::new([Seqs, Context, KvHeads, HeadDim], DType::F32);
         let (kk, vk) = (m.kept(kv_ty.clone()), m.kept(kv_ty));
         let kv = || port(Role::Tokens, [Rows, KvHeads, HeadDim], DType::F32);
-        let [q, k, v, ids, slots, pos] = m.entry(
-            EntryKind::Step,
-            [
-                port(Role::Tokens, [Rows, Heads, HeadDim], DType::F32),
-                kv(),
-                kv(),
-                port(Role::Keys, [Rows, Picks], DType::U32),
-                port(Role::Slots, [Rows], DType::U32),
-                port(Role::Positions, [Rows], DType::U32),
-            ],
+        let mut ports = vec![
+            port(Role::Tokens, [Rows, Heads, HeadDim], DType::F32),
+            kv(),
+            kv(),
+        ];
+        if spec.picks > 0 {
+            ports.push(port(Role::Keys, [Rows, Picks], DType::U32));
+        }
+        ports.push(port(Role::Slots, [Rows], DType::U32));
+        ports.push(port(Role::Positions, [Rows], DType::U32));
+        let mut ins = m.entry_many(EntryKind::Step, &ports).into_iter();
+        let (q, k, v) = (
+            ins.next().expect("q"),
+            ins.next().expect("k"),
+            ins.next().expect("v"),
         );
+        let ids = (spec.picks > 0).then(|| ins.next().expect("ids"));
+        let (slots, pos) = (ins.next().expect("slots"), ins.next().expect("positions"));
         let by = [&slots, &pos];
         let qkv = [&q, &k.append(&kk, by), &v.append(&vk, by)];
         if !spec.sinks {
-            return m.attend_rows(spec.mask, spec.scale, qkv, by, Some(&ids));
+            return m.attend_rows(spec.mask, spec.scale, qkv, by, ids.as_ref());
         }
         let sinks = m.weight(
             &[PathSeg::Field("sinks".into())],
             TensorType::new([Heads], DType::F32),
         );
-        m.attend_rows_sinks(spec.mask, spec.scale, qkv, by, Some(&ids), &sinks)
+        m.attend_rows_sinks(spec.mask, spec.scale, qkv, by, ids.as_ref(), &sinks)
     }
 }
 

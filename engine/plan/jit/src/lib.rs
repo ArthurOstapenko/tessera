@@ -5,6 +5,8 @@ mod expr;
 mod lib_test;
 mod lower;
 mod runtime;
+#[cfg(test)]
+mod runtime_test;
 mod scalar;
 #[cfg(test)]
 mod scalar_test;

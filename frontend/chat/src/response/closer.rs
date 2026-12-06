@@ -187,6 +187,14 @@ impl Closers {
         }
     }
 
+    /// The underlying literal closer slice, if not a regex pattern.
+    pub(super) fn slice(&self) -> Option<&[Closer]> {
+        match self {
+            Self::Literals(list) => Some(list),
+            Self::Pattern { .. } => None,
+        }
+    }
+
     /// The needles, when every closer is a consumed literal.
     pub(super) fn literals(&self) -> Option<Vec<&str>> {
         let Self::Literals(list) = self else {
@@ -319,6 +327,61 @@ fn find_settled<T>(
         }
     }
     Some((best_at, best_len))
+}
+
+/// Incremental multi-closer scanner avoiding rescans of absent needles.
+pub(super) struct CloserCursor<'a> {
+    closers: &'a [Closer],
+    text: &'a str,
+    eof: bool,
+    next: Vec<Option<usize>>,
+}
+
+impl<'a> CloserCursor<'a> {
+    pub(super) fn new(closers: &'a [Closer], text: &'a str, eof: bool) -> Self {
+        let next = closers
+            .iter()
+            .map(|c| text.find(c.needle.as_str()))
+            .collect();
+        Self {
+            closers,
+            text,
+            eof,
+            next,
+        }
+    }
+
+    pub(super) fn next_from(&mut self, pos: usize) -> Option<(usize, usize)> {
+        for (i, c) in self.closers.iter().enumerate() {
+            if self.next[i].is_some_and(|a| a < pos) {
+                self.next[i] = self.text[pos..].find(c.needle.as_str()).map(|r| pos + r);
+            }
+        }
+        let mut best: Option<(usize, usize, usize)> = None;
+        for (idx, c) in self.closers.iter().enumerate() {
+            if let Some(at) = self.next[idx]
+                && best.is_none_or(|(b_at, _, _)| at < b_at)
+            {
+                best = Some((at, c.consumed_len(), idx));
+            }
+        }
+        let (best_at, best_len, best_idx) = best?;
+        if !self.eof {
+            for (idx, c) in self.closers.iter().enumerate() {
+                let hi = if idx < best_idx {
+                    best_at
+                } else if best_at > 0 {
+                    best_at - 1
+                } else {
+                    continue;
+                };
+                if pending_at(self.text, c.needle.as_str(), hi) {
+                    return None;
+                }
+            }
+        }
+        Some((best_at, best_len))
+    }
 }
 
 fn pending_at(text: &str, needle: &str, hi: usize) -> bool {

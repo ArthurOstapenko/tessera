@@ -176,17 +176,20 @@ fn warm_stateful_verify() {
     assert_ne!(e.kept_plan.as_ref().unwrap().steps.as_ptr(), ptr0);
 }
 
-struct PrivateBuf(Vec<u8>);
+struct PrivateBuf(Vec<u8>, bool);
 
 impl tessera_mem::Backing for PrivateBuf {
     fn bytes(&self) -> usize {
         self.0.len()
     }
     fn mapped(&self) -> Option<&[u8]> {
-        None
+        self.1.then_some(&self.0)
     }
     fn mapped_mut(&mut self) -> Option<&mut [u8]> {
-        None
+        self.1.then_some(&mut self.0)
+    }
+    fn queue_safe(&self) -> bool {
+        true
     }
     fn upload(&mut self, at: usize, bytes: &[u8]) -> Result<(), tessera_mem::Error> {
         self.0[at..at + bytes.len()].copy_from_slice(bytes);
@@ -208,53 +211,47 @@ fn commit_queue_mapped_tables() {
     use tessera_mem::Buffer;
     use tessera_run::held::{Held, Holds};
 
-    let slot = |buffer| Slot::floats(buffer, 4);
-    let table_slot = slot(3);
-    let mut plan = Plan {
-        buffers: vec![16, 16, 16, 32],
-        zones: vec![0, 0, 0, 0],
-        table: Some(table_slot),
-        ..Plan::default()
-    };
+    let s = |b| Slot::floats(b, 4);
+    let tbl = s(3);
     let mut step = Step {
         kernel: KernelRef::new(Map::plain(Vec::new())),
         rule: "group_pool",
         site: None,
-        reads: vec![slot(0)],
-        write: slot(1),
-        also: vec![slot(2)],
+        reads: vec![s(0)],
+        write: s(1),
+        also: vec![s(2)],
         covers: Vec::new(),
         zone: 0,
         lane: 0,
-        table: Some(table_slot),
+        table: Some(tbl),
         index_table: None,
     };
-    plan.steps.push(step.clone());
-
-    let mut private_held = Held::default();
-    private_held
-        .bind(&plan, |zone, bytes, _| {
-            Ok(Buffer::new(zone, PrivateBuf(vec![0u8; bytes])))
-        })
-        .unwrap();
-    assert!(can_queue_commit(&plan.steps, &private_held));
-
-    // Only the page table (Holds::Control) is host-mapped.
-    let mut mapped_held = Held::default();
-    mapped_held
-        .bind(&plan, |zone, bytes, holds| {
-            Ok(match holds {
-                Holds::Control => Buffer::host(zone, bytes),
-                _ => Buffer::new(zone, PrivateBuf(vec![0u8; bytes])),
-            })
-        })
-        .unwrap();
-    assert!(!can_queue_commit(&plan.steps, &mapped_held));
-
-    // Mapped index_table alone also vetoes async queue.
-    step.table = None;
-    step.index_table = Some(table_slot);
-    assert!(!can_queue_commit(&[step], &mapped_held));
+    let plan = Plan {
+        buffers: vec![16, 16, 16, 32],
+        zones: vec![0; 4],
+        table: Some(tbl),
+        steps: vec![step.clone()],
+        ..Plan::default()
+    };
+    let bind = |f: fn(u32, usize, Holds) -> Buffer| {
+        let mut h = Held::default();
+        h.bind(&plan, |z, n, k| Ok(f(z, n, k))).unwrap();
+        h
+    };
+    let priv_h = bind(|z, n, _| Buffer::new(z, PrivateBuf(vec![0; n], false)));
+    assert!(can_queue_commit(&plan.steps, &priv_h));
+    // Fenced host-mapped control buffers (unified memory) remain queueable.
+    let fenced_h = bind(|z, n, k| Buffer::new(z, PrivateBuf(vec![0; n], k == Holds::Control)));
+    assert!(fenced_h.get(tbl).backing().mapped().is_some());
+    assert!(can_queue_commit(&plan.steps, &fenced_h));
+    // Unfenced host-mapped page table or index_table vetoes async queue.
+    let host_h = bind(|z, n, k| match k {
+        Holds::Control => Buffer::host(z, n),
+        _ => Buffer::new(z, PrivateBuf(vec![0; n], false)),
+    });
+    assert!(!can_queue_commit(&plan.steps, &host_h));
+    (step.table, step.index_table) = (None, Some(tbl));
+    assert!(!can_queue_commit(&[step], &host_h));
 }
 
 #[test]

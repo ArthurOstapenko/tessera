@@ -80,7 +80,7 @@ fn reads_filed_spans() {
     let path = write("filed", &header, &data);
     assert!(crate::disk::is_local(&std::fs::File::open(&path).unwrap()));
     let span = File::open(&path).unwrap().filed("w").unwrap();
-    for reads in [Reads::Cached, Reads::Direct] {
+    for reads in [Reads::Cached, Reads::Direct, Reads::Mmap] {
         let mut got = vec![0u8; span.bytes()];
         span.read(&mut got, reads).unwrap();
         assert!(got == data[2..], "{reads:?} reads differ");
@@ -141,7 +141,7 @@ fn honors_reads_mode() {
     data.extend([0x80, 0x3f, 0x00, 0xbf]);
     data.extend(7i64.to_le_bytes());
     let path = write("reads_mode", HEADER, &data);
-    for reads in [Reads::Cached, Reads::Direct] {
+    for reads in [Reads::Cached, Reads::Direct, Reads::Mmap] {
         let f = File::open_with(&path, reads).unwrap();
         assert_eq!(f.reads(), reads);
         assert_eq!(f.floats("a").unwrap(), [1.5, -2.0]);

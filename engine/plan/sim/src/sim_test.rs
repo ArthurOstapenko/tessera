@@ -1,4 +1,4 @@
-use crate::known::{generic, known, m3_pro, m4, strix_halo};
+use crate::known::{arc_b70, generic, known, m3_pro, m4, strix_halo};
 use crate::nvidia::gb10;
 use crate::{Chip, Const, Fit, Limit, Pool, Tag};
 use tessera_work::{Load, Ops};
@@ -120,7 +120,11 @@ fn pool_limits_follow() {
 
 #[test]
 fn known_chips_stream() {
-    for (chip, rate) in [(m3_pro(), 1.28e11), (strix_halo(), 2.23e11)] {
+    for (chip, rate) in [
+        (m3_pro(), 1.28e11),
+        (strix_halo(), 2.23e11),
+        (arc_b70(), 4.2846e11),
+    ] {
         let wide = chip.estimate(&stream(512e6, 1 << 16));
         assert_eq!(wide.limit, Limit::Read, "{}", chip.name);
         assert!((wide.seconds - 512e6 / rate).abs() < 2e-4, "{wide:?}");
@@ -140,6 +144,9 @@ fn known_chips_stream() {
         known("rocm Radeon 8060S Graphics").unwrap().name(),
         "rocm Radeon 8060S Graphics"
     );
+    let b70 = "intel Intel(R) Arc(TM) Pro B70 Graphics";
+    assert_eq!(known(b70).unwrap().name(), arc_b70().name);
+    assert!(known("intel Intel(R) Arc(TM) A770 Graphics").is_none());
     let m4_pro = generic("metal", "apple9", "metal Apple M4 Pro", 20, 2.73e11, 32768).unwrap();
     assert_eq!(constant(&*m4_pro, "tensor").value, 0.0);
     // Family 17 runs tensor ops well past its 16-bit tiles.

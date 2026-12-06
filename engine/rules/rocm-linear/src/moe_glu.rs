@@ -17,8 +17,9 @@ const ROCM_GLU: &str = include_str!("moe_glu.cu");
 
 tessera_device::device_module!(pub(crate) rocm_glu_source = Rocm("rocm_glu.kernel", ROCM_GLU, MOE_LOCAL));
 
-tessera_lower::knob_table! {
+tessera_knobs::knob_table! {
     kernel "rocm_picked_glu";
+    group_min_rows = 16, knob 1..=256;
     waves_per_eu, knob 1..=16, unset;
     reduce_waves_per_eu, knob 1..=16, unset;
 }
@@ -33,11 +34,15 @@ fn glu_name(bm: usize, ks: usize) -> &'static str {
     }
 }
 
-fn glu_entry(bm: usize) -> &'static str {
-    match bm {
-        0 => "rocm_pick_glu_pmcgxt",
-        GROUPED_BM => "rocm_pick_glu_grpt",
-        16 => "rocm_pick_glu_pf16_pmcgx",
+fn glu_entry(bm: usize, book: u32) -> &'static str {
+    match (book, bm) {
+        (1, 0) => "rocm_pick_glu_mul1t",
+        (1, GROUPED_BM) => "rocm_pick_glu_grpm1",
+        (1, 16) => "rocm_glu_pf16_mul1",
+        (1, _) => "rocm_glu_pf32_mul1",
+        (_, 0) => "rocm_pick_glu_pmcgxt",
+        (_, GROUPED_BM) => "rocm_pick_glu_grpt",
+        (_, 16) => "rocm_pick_glu_pf16_pmcgx",
         _ => "rocm_pick_glu_pf32_pmcgx",
     }
 }
@@ -60,7 +65,7 @@ fn glu_smem(bm: usize) -> usize {
         rocm_glu_source(),
         "ROCM_GLU_WAVES",
         self.min_blocks,
-        glu_entry(self.bm),
+        glu_entry(self.bm, self.book),
     ),
     launches = glu_launches,
     load = glu_load,
@@ -72,7 +77,7 @@ fn glu_smem(bm: usize) -> usize {
         self.gate.repeat,
         (self.gate.post, self.up.post),
         (self.gate.form.name(), self.up.form.name()),
-        (self.bm, self.ks),
+        (self.bm, self.ks, self.book),
     )),
     unproven,
 )]
@@ -81,6 +86,7 @@ struct RocmPickGlu {
     up: Coded,
     gbits: u32,
     ubits: u32,
+    book: u32,
     bm: usize,
     ks: usize,
     min_blocks: Option<usize>,
@@ -138,8 +144,28 @@ fn glu_load(k: &RocmPickGlu, _: usize) -> Option<Load> {
 
 fn glu_launches(k: &RocmPickGlu, step: &Step) -> Vec<Launch> {
     let (g, u) = (k.gate, k.up);
-    let reads = if k.bm > GROUPED_BM { 7 } else { 8 };
-    let mut args: Vec<Arg> = (0..reads).map(|i| step.read(i)).collect();
+    let mut args = if k.bm > GROUPED_BM {
+        vec![
+            step.read(0),
+            step.read(1),
+            step.read(2),
+            step.read(3),
+            step.read(4),
+            g.sv_arg(step, 5),
+            u.sv_arg(step, 6),
+        ]
+    } else {
+        vec![
+            step.read(0),
+            step.read(1),
+            step.read(2),
+            step.read(3),
+            g.su_arg(step, 4),
+            g.sv_arg(step, 5),
+            u.su_arg(step, 6),
+            u.sv_arg(step, 7),
+        ]
+    };
     args.extend([
         step.out(),
         Arg::count(g.rows),
@@ -210,7 +236,12 @@ fn glu_red_load(r: &RocmPickGluReduce, _: usize) -> Option<Load> {
 
 fn glu_red_launches(r: &RocmPickGluReduce, step: &Step) -> Vec<Launch> {
     let (g, u) = (r.gate, r.up);
-    let mut args: Vec<Arg> = (0..4).map(|i| step.read(i)).collect();
+    let mut args = vec![
+        step.read(0),
+        step.read(1),
+        g.sv_arg(step, 2),
+        u.sv_arg(step, 3),
+    ];
     args.extend([step.out(), Arg::count(g.rows), Arg::count(g.n)]);
     args.extend([Arg::count(g.count), Arg::count(g.first), Arg::count(r.ks)]);
     args.extend([Arg::value(&g.post), Arg::value(&g.cap)]);
@@ -224,7 +255,7 @@ fn glu_red_launches(r: &RocmPickGluReduce, step: &Step) -> Vec<Launch> {
 }
 
 /// The up site of `gate` with shared inputs and routing.
-fn up_site(tree: &Tree, gate: &Coded, greads: &[T]) -> Option<(Coded, Vec<T>, u32)> {
+fn up_site(tree: &Tree, gate: &Coded, greads: &[T], gbook: u32) -> Option<(Coded, Vec<T>, u32)> {
     let other = *greads.get(5)?;
     if tree.root(other) {
         return None;
@@ -235,7 +266,7 @@ fn up_site(tree: &Tree, gate: &Coded, greads: &[T]) -> Option<(Coded, Vec<T>, u3
     }
     let name = up.form.name();
     let (ubits, ubook) = parse_form(name).or_else(|| parse_mix_form(name).map(|b| (0, b)))?;
-    let same = ubook == 2
+    let same = ubook == gbook
         && greads[0] == ureads[0]
         && greads[2] == ureads[2]
         && (gate.rows, gate.n, gate.k) == (up.rows, up.n, up.k)
@@ -243,7 +274,7 @@ fn up_site(tree: &Tree, gate: &Coded, greads: &[T]) -> Option<(Coded, Vec<T>, u3
     same.then_some((up, ureads, ubits))
 }
 
-/// Fuses a rotated PMCGX gate, SwiGLU and up matmul.
+/// Fuses rotated gate, SwiGLU and up matmuls.
 pub(crate) fn propose_glu(
     tree: &Tree,
     gate: &Coded,
@@ -251,10 +282,10 @@ pub(crate) fn propose_glu(
     gbits: u32,
     gbook: u32,
 ) -> Option<Vec<Draft>> {
-    if !gate.turned || gbook != 2 || !matches!(gate.post, 2 | 4 | 7) {
+    if !gate.turned || !matches!(gbook, 1 | 2) || !matches!(gate.post, 2 | 4 | 7) {
         return None;
     }
-    let (up, ureads, ubits) = up_site(tree, gate, greads)?;
+    let (up, ureads, ubits) = up_site(tree, gate, greads, gbook)?;
     let target = plan_target(tree, gate.rows);
     let tune = Tune::at(&tree.knobs, target);
     let min_blocks = tune.waves_per_eu();
@@ -266,6 +297,7 @@ pub(crate) fn propose_glu(
         up,
         gbits,
         ubits,
+        book: gbook,
         bm,
         ks,
         min_blocks,
@@ -276,12 +308,13 @@ pub(crate) fn propose_glu(
         if bm > 32 {
             return None;
         }
-        let prep = |su: Read| {
+        let prep = |su: Read, su_first: usize| {
             let prep = RocmPickPrep {
                 rows: gate.rows,
                 k: gate.k,
                 count: gate.count,
                 repeat: gate.repeat,
+                su_first,
                 bm,
                 turned: true,
                 min_blocks: prep_blk,
@@ -304,12 +337,12 @@ pub(crate) fn propose_glu(
         ];
         return Some(vec![
             group_draft(gate, greads[2], bm),
-            prep(node(greads, 3)),
-            prep(node(&ureads, 3)),
+            prep(node(greads, 3), gate.su_first),
+            prep(node(&ureads, 3), up.su_first),
             Draft::new(glu(bm, 1), reads, len),
         ]);
     }
-    let grouped = gate.count <= MAX_GROUP_EXPERTS && gate.rows >= 16;
+    let grouped = gate.count <= MAX_GROUP_EXPERTS && gate.rows >= tune.group_min_rows();
     let bm = if grouped { GROUPED_BM } else { 0 };
     let ks = pick_ks(&tree.knobs, target, gate);
     let ids = if grouped {

@@ -4,14 +4,15 @@ mod kv;
 
 use crate::SpecStats;
 use crate::draft_vocab::DraftVocabState;
-pub(crate) use crate::mtp_headless::take_cols;
 use crate::mtp_headless::{
     ChainHid, draft_batch_headless, draft_mtp_headless, mtp_buckets, mtp_row_bucket, pad_tail,
-    push_picks, read_last_ext, row_lp, run_first_batch, split_tail_prefill,
+    push_picks, row_lp, run_first_batch, split_tail_prefill, warm_solo_ple,
 };
+pub(crate) use crate::mtp_headless::{flush_mtp, take_cols};
 use crate::spec_len::{CostModel, SpecLen};
 use crate::spec_loop::{D2dCopy, SpecReq, run_speculate, spec_entry};
 use crate::speculate::{DraftCore, draft_methods};
+use crate::suffix::{MtpPolicy, SuffixCfg, SuffixState};
 use tessera_engine_comm::Transport;
 use tessera_engine_hooks::{
     Error, Event, Hooks, Lanes, Place, TapsBuf, TapsIn, context_bucket, open_rank,
@@ -531,51 +532,6 @@ impl MtpDrafter {
     }
 }
 
-/// Feeds deferred `(tokens, taps)` chunks into `drafter` for `slot`.
-pub(crate) fn flush_mtp(
-    target: &mut dyn Hooks,
-    drafter: &mut MtpDrafter,
-    (slot, mut pos0): (u32, u32),
-    (tokens, taps): (&[u32], &[f32]),
-    chunk: usize,
-    want_tok: bool,
-) -> Result<Option<u32>, Error> {
-    if tokens.is_empty() {
-        return Ok(None);
-    }
-    let width = drafter.hidden();
-    let wants = if want_tok {
-        drafter.wants()
-    } else {
-        Wants::NONE
-    };
-    let mut off = 0usize;
-    let mut last_tok = None;
-    while off < tokens.len() {
-        let len = (tokens.len() - off).min(chunk);
-        let last = off + len == tokens.len();
-        let h = &taps[off * width..(off + len) * width];
-        let outs = drafter.run_taps(
-            target,
-            (slot, pos0),
-            &tokens[off..off + len],
-            TapsIn::Host(h),
-            if last { wants } else { Wants::NONE },
-            true,
-        )?;
-        if want_tok && last {
-            last_tok = Some(if drafter.has_head() {
-                drafter.ids(outs[0])?[0]
-            } else {
-                read_last_ext(target, drafter, &outs, len, false, None, false)?.0
-            });
-        }
-        pos0 += len as u32;
-        off += len;
-    }
-    Ok(last_tok)
-}
-
 /// Runs batched first-form MTP plus shared chain steps for `jobs`.
 pub(crate) fn draft_mtp_batch(
     target: &mut dyn Hooks,
@@ -586,21 +542,29 @@ pub(crate) fn draft_mtp_batch(
     chain_n: usize,
 ) -> Result<Vec<Vec<u32>>, Error> {
     let n = jobs.len();
-    if n == 0 || chain_n == 0 {
-        return Ok(vec![Vec::new(); n]);
+    if n == 0 {
+        return Ok(Vec::new());
     }
     if !drafter.has_head() {
+        let (caps, hold) = (
+            vec![chain_n; n],
+            tessera_engine_hooks::spec_len::ProbeHold::None,
+        );
         return draft_batch_headless(
             target,
             drafter,
             jobs,
             (taps, dual_stride),
-            (chain_n, &[], None),
+            (&caps, &[], None),
+            (None, hold),
         )
-        .map(|(out, _)| out);
+        .map(|(out, _, _)| out);
     }
-    let hidden = drafter.hidden();
-    let wants = drafter.wants();
+    if chain_n == 0 {
+        let _ = run_first_batch(target, drafter, jobs, taps, dual_stride, Wants::NONE, true)?;
+        return Ok(vec![Vec::new(); n]);
+    }
+    let (hidden, wants) = (drafter.hidden(), drafter.wants());
     let dev_taps = match *taps {
         TapsBuf::Device { slot, addr, .. } => Some((slot, addr)),
         TapsBuf::Host(_) => None,
@@ -629,8 +593,7 @@ pub(crate) fn draft_mtp_batch(
             .collect();
         let mut last_out = first_out[0];
         for step in 1..chain_n {
-            let mut saved_addrs = Vec::with_capacity(n);
-            let mut positions = Vec::with_capacity(n);
+            let (mut saved_addrs, mut positions) = (Vec::with_capacity(n), Vec::with_capacity(n));
             for (i, j) in jobs.iter().enumerate() {
                 let off = ((step - 1) * n + i) * 4;
                 target.copy_from(tap_slot, off, tok_addrs[i], 4)?;
@@ -648,12 +611,8 @@ pub(crate) fn draft_mtp_batch(
             )?;
             last_out = outs[0];
             if !wait {
-                let next0 = drafter
-                    .address(outs[0])
-                    .ok_or(tessera_run::Error::Unaddressed(0))?;
-                let next1 = drafter
-                    .address(outs[1])
-                    .ok_or(tessera_run::Error::Unaddressed(0))?;
+                let addr = |s| drafter.address(s).ok_or(tessera_run::Error::Unaddressed(0));
+                let (next0, next1) = (addr(outs[0])?, addr(outs[1])?);
                 for i in 0..n {
                     tok_addrs[i] = next0 + (i * 4) as u64;
                     hid_addrs[i] = next1 + (i * hidden * 4) as u64;
@@ -665,15 +624,14 @@ pub(crate) fn draft_mtp_batch(
             .held()
             .read_u32s(tap_slot, (chain_n - 1) * n)?;
         let final_ids = drafter.ids(last_out)?;
-        let mut out = vec![Vec::with_capacity(chain_n); n];
-        for step in 0..chain_n - 1 {
-            for i in 0..n {
-                out[i].push(saved[step * n + i]);
-            }
-        }
-        for i in 0..n {
-            out[i].push(final_ids[i]);
-        }
+        let out: Vec<Vec<u32>> = (0..n)
+            .map(|i| {
+                (0..chain_n - 1)
+                    .map(|s| saved[s * n + i])
+                    .chain([final_ids[i]])
+                    .collect()
+            })
+            .collect();
         return Ok(out);
     }
     let ids = drafter.ids(first_out[0])?;
@@ -685,20 +643,16 @@ pub(crate) fn draft_mtp_batch(
     let mut hid = ChainHid::read(drafter, first_out[1], &end_rows, hidden)?;
     for step in 1..chain_n {
         let toks: Vec<[u32; 1]> = out.iter().map(|v| [*v.last().unwrap()]).collect();
-        let step_spans: Vec<MtpSpan<'_>> = jobs
-            .iter()
-            .enumerate()
-            .map(|(i, j)| MtpSpan {
-                slot: j.slot,
-                start_pos: (j.new_start - 1 + step) as u32,
-                tokens: &toks[i],
-                hidden: hid.at(i),
-            })
-            .collect();
+        let span = |(i, j): (usize, &MtpJob<'_>)| MtpSpan {
+            slot: j.slot,
+            start_pos: (j.new_start - 1 + step) as u32,
+            tokens: &toks[i],
+            hidden: hid.at(i),
+        };
+        let step_spans: Vec<MtpSpan<'_>> = jobs.iter().enumerate().map(span).collect();
         let outs = drafter.run_batch(target, &step_spans, wants, true)?;
-        let step_ids = drafter.ids(outs[0])?;
-        for i in 0..n {
-            out[i].push(step_ids[i]);
+        for (dst, id) in out.iter_mut().zip(drafter.ids(outs[0])?) {
+            dst.push(id);
         }
         if step + 1 < chain_n {
             hid = ChainHid::read(drafter, outs[1], &seq_rows, hidden)?;
@@ -845,7 +799,7 @@ pub struct MtpSpeculate<'a> {
     target: &'a mut dyn Hooks,
     drafter: &'a mut MtpDrafter,
     depth: usize,
-    spec_len: SpecLen,
+    policy: MtpPolicy,
     prefill_chunk: Option<usize>,
 }
 
@@ -863,24 +817,39 @@ impl<'a> MtpSpeculate<'a> {
         if width != drafter.hidden() {
             return Err(Error::Rows);
         }
-        let spec_len = SpecLen::fixed(depth)
+        let spec = SpecLen::fixed(depth)
             .with_cost(CostModel::mtp())
             .with_mtp_seeds();
         Ok(Self {
             target,
             drafter,
             depth,
-            spec_len,
+            policy: MtpPolicy {
+                spec,
+                suffix: SuffixCfg::default(),
+            },
             prefill_chunk: None,
         })
+    }
+
+    /// Configures adaptive or truncated draft length selection.
+    pub fn with_spec_len(mut self, spec_len: SpecLen) -> Self {
+        self.policy.spec = spec_len;
+        self
+    }
+
+    /// Takes runtime speculation knobs.
+    pub fn with_knobs(mut self, knob: impl Fn(&str, &str) -> Option<usize>) -> Self {
+        self.policy.suffix = SuffixCfg::from_knob(knob);
+        self
     }
 }
 
 spec_entry!(
     MtpSpeculate<'a>,
-    SpecLen,
-    spec_len => with_spec_len,
-    |s, target, req, spec, emit| run_mtp_req(target, s.drafter, s.depth, req, spec, emit)
+    MtpPolicy,
+    policy,
+    |s, target, req, pol, emit| run_mtp_req(target, s.drafter, s.depth, req, pol, emit)
 );
 
 fn run_mtp_req(
@@ -888,9 +857,15 @@ fn run_mtp_req(
     drafter: &mut MtpDrafter,
     depth: usize,
     req: SpecReq,
-    spec: SpecLen,
+    policy: MtpPolicy,
     emit: &mut dyn FnMut(Event) -> bool,
 ) -> Result<SpecStats, Error> {
+    let (spec, scfg) = (
+        policy.spec,
+        policy
+            .suffix
+            .when(req.request.guide.is_none() && req.request.min_tokens == 0),
+    );
     let hidden = drafter.hidden();
     let max_ctx = target.context().min(drafter.context());
     run_speculate(
@@ -913,27 +888,70 @@ fn run_mtp_req(
             Ok(())
         },
         |target, drafter, pos, prompt, anchor, taps| {
+            let mut hist = prompt.to_vec();
+            hist.push(anchor);
+            let suffix = SuffixState::new(scfg, &hist);
             let mut vocab = DraftVocabState::new(prompt, target.draft_vocab_cap());
             vocab.observe(&[anchor]);
             let pending: Vec<u32> = prompt[pos + 1..].iter().copied().chain([anchor]).collect();
             let (start, pending, taps) =
                 split_tail_prefill(target, drafter, 0, pos, pending, taps, hidden)?;
-            Ok((start, pending, taps, spec, None::<Vec<f32>>, vocab))
+            Ok((
+                start,
+                pending,
+                taps,
+                spec,
+                None::<Vec<f32>>,
+                vocab,
+                hist,
+                suffix,
+            ))
         },
         |target,
          drafter,
-         (pending_start, pending_tokens, pending_taps, spec, last_lp, vocab),
+         (pending_start, pending_tokens, pending_taps, spec, last_lp, vocab, hist, suffix),
          start,
-         _,
+         anchor,
          remaining| {
-            let avail = depth
-                .min(spec.max_k())
-                .min(remaining.saturating_sub(1))
+            if remaining == 0 {
+                if !pending_tokens.is_empty()
+                    && (*pending_start as usize + pending_tokens.len()) <= max_ctx
+                {
+                    drafter.run_taps(
+                        target,
+                        (0, *pending_start),
+                        pending_tokens,
+                        pending_taps.as_in(),
+                        Wants::NONE,
+                        true,
+                    )?;
+                }
+                *last_lp = None;
+                return Ok(None);
+            }
+            let room = remaining
+                .saturating_sub(1)
                 .min(max_ctx.saturating_sub(start + 1));
+            let avail = depth.min(spec.max_k()).min(room);
             if avail == 0 {
                 return Ok(None);
             }
-            let (drafts, lp) = draft_mtp(
+            let slim = room.min(target.exact_tail_slack());
+            if let Some(drafts) = suffix.peek_direct(hist, slim) {
+                drafter.run_taps(
+                    target,
+                    (0, *pending_start),
+                    pending_tokens,
+                    pending_taps.as_in(),
+                    Wants::NONE,
+                    true,
+                )?;
+                suffix.set_direct(drafts.len());
+                *last_lp = None;
+                warm_solo_ple(target, 0, start, anchor, &drafts);
+                return Ok(Some(drafts));
+            }
+            let (mut drafts, lp) = draft_mtp(
                 target,
                 drafter,
                 spec,
@@ -946,21 +964,27 @@ fn run_mtp_req(
                 avail,
                 vocab.limit(),
             )?;
+            if suffix.extend(hist, &mut drafts, slim) {
+                warm_solo_ple(target, 0, start, anchor, &drafts);
+            }
             *last_lp = lp;
             Ok(Some(drafts))
         },
         |_,
          _,
-         (pending_start, pending_tokens, pending_taps, spec, last_lp, vocab),
+         (pending_start, pending_tokens, pending_taps, spec, last_lp, vocab, hist, suffix),
          start,
-         drafted,
-         accepted,
+         (spec_n, spec_acc),
+         commit,
          posterior,
          mut taps,
          stats| {
-            spec.observe(drafted, accepted, last_lp.as_deref());
-            stats.mtp_steps += 1;
-            let commit = 1 + accepted;
+            if spec_n > 0 {
+                let (mk, ma) = suffix.observe(spec_n, spec_acc);
+                spec.observe(mk, ma, (mk > 0).then_some(last_lp.as_deref()).flatten());
+                stats.mtp_steps += usize::from(mk > 0);
+            }
+            hist.extend_from_slice(&posterior[..commit]);
             vocab.observe(&posterior[..commit]);
             *pending_start = start as u32;
             *pending_tokens = posterior[..commit].to_vec();

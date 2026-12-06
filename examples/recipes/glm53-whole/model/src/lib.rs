@@ -221,7 +221,7 @@ fn offer(ask: &Ask) -> Option<Vec<Offer>> {
     let dense_parts: Vec<_> = mlps.iter().map(|m| inner(m)).collect::<Option<_>>()?;
     let mut moe_parts = Vec::with_capacity(routed.len());
     for m in &routed {
-        let held = same([4, 7, 10].map(|i| m[i].split(0, 1)))??;
+        let held = same((4..13).map(|i| m[i].split(0, 1)))??;
         let shared = inner(&m[13..])?;
         if held.is_some() != shared.is_some() {
             return None;
@@ -257,7 +257,7 @@ fn offer(ask: &Ask) -> Option<Vec<Offer>> {
     let whole_rest = unsplit(std::slice::from_ref(&global), &[2])
         && unsplit(&indexers, &[])
         && unsplit(&attention, &[3, 6, 7])
-        && unsplit(&routed, &[4, 7, 10, 13, 14, 15]);
+        && unsplit(&routed, &[4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
     let summed = attn.iter().flatten().count() + mlp_split.filter(|on| *on).count();
     // Trimmed last layers sum picked rows. The grid sums all.
     let sums_fit = sums.len() == summed && sums.iter().all(|n| n % hidden == 0);

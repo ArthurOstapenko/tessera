@@ -94,7 +94,7 @@ fn grp_entry(m: &RaggedMeta) -> Option<&'static str> {
     }
 }
 
-tessera_lower::knob_table! {
+tessera_knobs::knob_table! {
     kernel "cuda_decode_sunk" as CudaTune;
     splits, knob 1..=32, dynamic;
     slot_rows = 1, knob 0..=64;
@@ -104,7 +104,7 @@ tessera_lower::knob_table! {
     split_keys = 1024, knob 64..=8192;
 }
 
-tessera_lower::knob_table! {
+tessera_knobs::knob_table! {
     kernel "rocm_decode_sunk" as RocmTune;
     splits, knob 1..=64, dynamic;
     max_rows = 16, knob 1..=65;
@@ -209,6 +209,7 @@ pub(crate) struct RaggedMeta {
     pub x_bf16: bool,
     pub y_bf16: bool,
     pub picks: usize,
+    pub is_index: bool,
     pub rdna4: bool,
 }
 
@@ -265,9 +266,7 @@ impl RaggedMeta {
     /// Buffer arguments `0..10` including optional page table and output.
     pub(crate) fn buffer_args(&self, step: &Step) -> Vec<Arg> {
         let page_table = step
-            .kept(self.kept)
-            .into_iter()
-            .next()
+            .kept_for(self.kept, self.is_index)
             .unwrap_or_else(|| step.read(3));
         vec![
             step.read(0),
@@ -320,7 +319,7 @@ pub(crate) fn parse_ragged_io(
     parse_ragged_with(tree, at, allow_bf16, false)
 }
 
-fn parse_ragged_with(
+pub(crate) fn parse_ragged_with(
     tree: &Tree,
     at: T,
     allow_bf16: bool,
@@ -361,7 +360,7 @@ fn parse_ragged_with(
     if k_form.name() != v_form.name() {
         return Some(Err("mismatched k/v forms".into()));
     }
-    let (kept, context): (&'static dyn Layout, usize) =
+    let (kept, context, is_index): (&'static dyn Layout, usize, bool) =
         match (&tree.node(k).term, &tree.node(v).term) {
             (Term::Op(Op::Append(ki)), Term::Op(Op::Append(vi))) => {
                 let Some((_, layout, ctx)) = tree.kept_layout(*ki) else {
@@ -373,12 +372,17 @@ fn parse_ragged_with(
                 if vlayout != layout || vctx != ctx {
                     return Some(Err("mismatched k/v kept layout".into()));
                 }
-                (layout, ctx)
+                let k_sparse = tree.is_sparse_kept(*ki);
+                let v_sparse = tree.is_sparse_kept(*vi);
+                if k_sparse != v_sparse {
+                    return Some(Err("mixed sparse/index k/v page pool".into()));
+                }
+                (layout, ctx, !k_sparse)
             }
             (Term::Op(Op::Append(_)), _) | (_, Term::Op(Op::Append(_))) => {
                 return Some(Err("mixed kept and plain k/v".into()));
             }
-            _ => (&Dense, most),
+            _ => (&Dense, most, false),
         };
     if kept_mode(kept, context).is_none() {
         return Some(Err(format!("unsupported kept layout {}", kept.name())));
@@ -437,6 +441,7 @@ fn parse_ragged_with(
         x_bf16,
         y_bf16,
         picks,
+        is_index,
         rdna4: tree.chip.starts_with("gfx12"),
     };
     Some(Ok((meta, [q, k, v, slots, positions, sinks, rel_a, rel_b])))

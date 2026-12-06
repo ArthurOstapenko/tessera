@@ -1,10 +1,23 @@
-/// Largest absolute element-wise difference. Panics if the lengths differ.
+/// Largest absolute element-wise difference. Panics on NaN.
 pub fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
     assert_eq!(a.len(), b.len());
-    a.iter()
-        .zip(b.iter())
-        .map(|(x, y)| (x - y).abs())
-        .fold(0.0f32, f32::max)
+    let mut most = 0.0f32;
+    let mut nan = false;
+    for (x, y) in a.iter().zip(b) {
+        // Equal infinities subtract to NaN.
+        let d = if x == y { 0.0 } else { (x - y).abs() };
+        nan |= d.is_nan();
+        most = most.max(d);
+    }
+    if nan {
+        let at = a
+            .iter()
+            .zip(b)
+            .position(|(x, y)| x != y && (x - y).is_nan());
+        let i = at.expect("a NaN difference");
+        panic!("element {i}: {} against {}", a[i], b[i]);
+    }
+    most
 }
 
 /// Cosine similarity, or 1.0 when both vectors are zero.

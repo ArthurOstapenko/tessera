@@ -44,18 +44,18 @@ fn mix_graphs(top_k: usize, experts: usize, width: usize) -> (Graph, Graph) {
     (base, sharded)
 }
 
-#[test]
-fn rms_mix_ep_sharded() {
-    let (rows, topk, experts, width) = (4usize, 4usize, 16usize, 64usize);
+fn run_ep_mix(
+    [rows, topk, experts, width]: [usize; 4],
+    seed: u64,
+    ids: Vec<u32>,
+    knob: Option<&str>,
+    forms: &[(&'static dyn tessera_lower::form::Load, f32)],
+    check: impl Fn(&tessera_lower::Plan, u32),
+) {
     let (base, sharded) = mix_graphs(topk, experts, width);
-
-    let mut noise = Noise(77);
+    let mut noise = Noise(seed);
     let x_t = draw(vec![rows, topk, width], &mut noise);
-    // Covers all-unowned row 0 and single-rank row 1.
-    let id_t = Tensor::u32(
-        vec![rows, topk],
-        vec![4, 7, 9, 14, 8, 9, 10, 11, 0, 5, 10, 15, 1, 2, 12, 13],
-    );
+    let id_t = Tensor::u32(vec![rows, topk], ids);
     let w_t = draw(vec![rows, topk], &mut noise);
     let tbl_t = draw(vec![experts, width], &mut noise);
     let want = run(
@@ -66,62 +66,76 @@ fn rms_mix_ep_sharded() {
     )
     .unwrap();
     let want_f = want[0].floats().unwrap();
+    for settings in runs() {
+        for &(form, tol) in forms {
+            let mut sum = vec![0.0f32; rows * width];
+            for rank in 0..4u32 {
+                let mut dev = Device::guess(&settings)
+                    .pinned(Pins::all(form))
+                    .ranked(vec![0; 4])
+                    .as_rank(rank);
+                if let Some(k) = knob {
+                    for spec in k.split(',') {
+                        dev.knobs.parse(spec).unwrap();
+                    }
+                }
+                let plan = lower(&sharded, 0, &[(Rows, rows as u64)], &dev).unwrap();
+                if dev.platform.limits.lanes >= 4 {
+                    check(&plan, rank);
+                }
+                let mut exe = open(plan, &settings).unwrap();
+                exe.load(0, tbl_t.view()).unwrap();
+                let got = exe.run(&[x_t.view(), id_t.view(), w_t.view()]).unwrap();
+                for (acc, &v) in sum.iter_mut().zip(got[0].floats().unwrap()) {
+                    *acc += v;
+                }
+            }
+            let diff = max_abs_diff(&sum, want_f);
+            assert!(
+                diff < tol,
+                "knob={knob:?} form={} diff={diff:e}",
+                form.name()
+            );
+        }
+    }
+}
 
-    for (knob, want_step) in [
-        (None, "rms_gather_mix"),
-        (Some("rms_gather_mix:cache_trips=0"), "rms_gather_mix"),
+#[test]
+fn rms_mix_ep_sharded() {
+    // Covers all-unowned row 0 and single-rank row 1.
+    let ids = vec![4, 7, 9, 14, 8, 9, 10, 11, 0, 5, 10, 15, 1, 2, 12, 13];
+    let both: &[(&'static dyn tessera_lower::form::Load, f32)] =
+        &[(F32_FORM, 1e-5), (BF16_FORM, 3e-2)];
+    let f32_only: &[(&'static dyn tessera_lower::form::Load, f32)] = &[(F32_FORM, 1e-5)];
+    for (knob, want_step, forms) in [
+        (None, "rms_gather_mix", both),
+        (
+            Some("rms_gather_mix:cache_trips=0"),
+            "rms_gather_mix",
+            f32_only,
+        ),
         (
             Some("rms_gather_mix:min_rows=8,rms_scale_mix:max_rows=8"),
             "rms_scale_mix",
+            both,
         ),
     ] {
-        for settings in runs() {
-            let forms: Vec<(&'static dyn tessera_lower::form::Load, f32)> =
-                if knob == Some("rms_gather_mix:cache_trips=0") {
-                    vec![(F32_FORM, 1e-5f32)]
-                } else {
-                    vec![(F32_FORM, 1e-5f32), (BF16_FORM, 3e-2f32)]
-                };
-            for (form, tol) in forms {
-                let mut sum = vec![0.0f32; rows * width];
-                for rank in 0..4u32 {
-                    let mut dev = Device::guess(&settings)
-                        .pinned(Pins::all(form))
-                        .ranked(vec![0; 4])
-                        .as_rank(rank);
-                    if let Some(k) = knob {
-                        for spec in k.split(',') {
-                            dev.knobs.parse(spec).unwrap();
-                        }
-                    }
-                    let plan = lower(&sharded, 0, &[(Rows, rows as u64)], &dev).unwrap();
-                    let share = plan.share(0).expect("expert_norm should be split");
-                    assert_eq!(
-                        (share.axis, share.first, share.count),
-                        (0, rank as usize * (experts / 4), experts / 4)
-                    );
-                    if dev.platform.limits.lanes >= 4 {
-                        let names: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
-                        assert!(
-                            names.contains(&want_step),
-                            "expected {want_step} for knob={knob:?}, got {names:?}"
-                        );
-                    }
-                    let mut exe = open(plan, &settings).unwrap();
-                    exe.load(0, tbl_t.view()).unwrap();
-                    let got = exe.run(&[x_t.view(), id_t.view(), w_t.view()]).unwrap();
-                    for (acc, &v) in sum.iter_mut().zip(got[0].floats().unwrap()) {
-                        *acc += v;
-                    }
-                }
-                let diff = max_abs_diff(&sum, want_f);
-                assert!(
-                    diff < tol,
-                    "ep sharded knob={knob:?} form={} diff={diff:e}",
-                    form.name()
+        run_ep_mix(
+            [4, 4, 16, 64],
+            77,
+            ids.clone(),
+            knob,
+            forms,
+            |plan, rank| {
+                let share = plan.share(0).expect("expert_norm should be split");
+                assert_eq!(
+                    (share.axis, share.first, share.count),
+                    (0, rank as usize * 4, 4)
                 );
-            }
-        }
+                let names: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+                assert!(names.contains(&want_step), "knob={knob:?} got {names:?}");
+            },
+        );
     }
 }
 
@@ -179,54 +193,13 @@ fn gather_split_matches() {
 
 #[test]
 fn rms_scale_fuses_gather() {
-    let (rows, topk, experts, width) = (2usize, 8usize, 16usize, 64usize);
-    let (base, sharded) = mix_graphs(topk, experts, width);
-
-    let mut noise = Noise(91);
-    let x_t = draw(vec![rows, topk, width], &mut noise);
     // Row 0 skips rank 0, row 1 hits all ranks.
-    let id_t = Tensor::u32(
-        vec![rows, topk],
-        vec![4, 5, 6, 7, 8, 9, 12, 15, 0, 1, 5, 6, 9, 10, 13, 14],
-    );
-    let w_t = draw(vec![rows, topk], &mut noise);
-    let tbl_t = draw(vec![experts, width], &mut noise);
-    let want = run(
-        &base,
-        std::slice::from_ref(&tbl_t),
-        0,
-        &[x_t.clone(), id_t.clone(), w_t.clone()],
-    )
-    .unwrap();
-    let want_f = want[0].floats().unwrap();
-
-    for settings in runs() {
-        for (form, tol) in [(F32_FORM, 1e-5f32), (BF16_FORM, 3e-2f32)] {
-            let mut sum = vec![0.0f32; rows * width];
-            for rank in 0..4u32 {
-                let dev = Device::guess(&settings)
-                    .pinned(Pins::all(form))
-                    .ranked(vec![0; 4])
-                    .as_rank(rank);
-                let plan = lower(&sharded, 0, &[(Rows, rows as u64)], &dev).unwrap();
-                if dev.platform.limits.lanes >= 4 {
-                    let names: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
-                    assert!(names.contains(&"rms_mix_scales"), "got {names:?}");
-                    assert!(names.contains(&"rms_scale_mix"), "got {names:?}");
-                    assert!(
-                        !names.iter().any(|n| n.contains("gather")),
-                        "gather should be fused, got {names:?}"
-                    );
-                }
-                let mut exe = open(plan, &settings).unwrap();
-                exe.load(0, tbl_t.view()).unwrap();
-                let got = exe.run(&[x_t.view(), id_t.view(), w_t.view()]).unwrap();
-                for (acc, &v) in sum.iter_mut().zip(got[0].floats().unwrap()) {
-                    *acc += v;
-                }
-            }
-            let diff = max_abs_diff(&sum, want_f);
-            assert!(diff < tol, "form={} diff={diff:e}", form.name());
-        }
-    }
+    let ids = vec![4, 5, 6, 7, 8, 9, 12, 15, 0, 1, 5, 6, 9, 10, 13, 14];
+    let both: &[(&'static dyn tessera_lower::form::Load, f32)] =
+        &[(F32_FORM, 1e-5), (BF16_FORM, 3e-2)];
+    run_ep_mix([2, 8, 16, 64], 91, ids, None, both, |plan, _| {
+        let names: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+        assert!(names.contains(&"rms_mix_scales") && names.contains(&"rms_scale_mix"));
+        assert!(!names.iter().any(|n| n.contains("gather")), "got {names:?}");
+    });
 }

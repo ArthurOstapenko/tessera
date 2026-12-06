@@ -596,6 +596,7 @@ fn summary(report: &Report, plan: &Plan) -> Value {
         "findings": findings,
         "kernels": counted,
         "bytes": bytes(plan),
+        "fingerprint": format!("{:016x}", plan.fingerprint()),
     })
 }
 

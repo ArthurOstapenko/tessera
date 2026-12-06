@@ -1,0 +1,204 @@
+{
+  "templates": {
+    "compact_off_effort": "{%- set valid = ('xhigh', 'high', 'low', 'off') -%}{%- if reasoning_effort is defined and reasoning_effort not in valid -%}{{ raise_exception('bad effort') }}{%- endif -%}{%- if enable_thinking is defined and reasoning_effort is defined -%}{%- if (enable_thinking is false and reasoning_effort != 'off') or (enable_thinking is true and reasoning_effort == 'off') -%}{{ raise_exception('conflict') }}{%- endif -%}{%- endif -%}{%- set eff = reasoning_effort if reasoning_effort is defined else ('off' if enable_thinking is defined and enable_thinking is false else 'high') -%}{%- set keep = preserve_thinking if preserve_thinking is defined and preserve_thinking is boolean else false -%}effort={{ eff }};{%- for m in messages -%}{% if m.role == 'assistant' %}{% if keep and m.reasoning_content %}<think>{{ m.reasoning_content }}</think>{% endif %}{{ m.content or '' }}{% endif %}{%- endfor -%}{%- if eff == 'off' %}<think></think>{% else %}<think>{% endif -%}{%- if false %}<tool_call><function={% endif -%}"
+  },
+  "cases": [
+    {
+      "kind": "check_effort",
+      "name": "check_effort_compact_off",
+      "template_ref": "compact_off_effort",
+      "efforts": [
+        [
+          "xhigh",
+          true
+        ],
+        [
+          "off",
+          true
+        ],
+        [
+          "none",
+          true
+        ],
+        [
+          "medium",
+          true
+        ],
+        [
+          "max",
+          true
+        ],
+        [
+          "bogus",
+          false
+        ]
+      ]
+    },
+    {
+      "kind": "check_effort",
+      "name": "check_effort_hy4_hf",
+      "hf_fixture": "hy4",
+      "efforts": [
+        [
+          "high",
+          true
+        ],
+        [
+          "max",
+          true
+        ],
+        [
+          "low",
+          true
+        ],
+        [
+          "none",
+          true
+        ],
+        [
+          "bogus",
+          false
+        ]
+      ]
+    },
+    {
+      "kind": "check_effort",
+      "name": "check_effort_inkling2_hf",
+      "hf_fixture": "inkling2",
+      "efforts": [
+        [
+          "0.5",
+          true
+        ],
+        [
+          "none",
+          true
+        ],
+        [
+          "low",
+          true
+        ],
+        [
+          "bogus",
+          false
+        ]
+      ]
+    },
+    {
+      "kind": "check_effort",
+      "name": "check_effort_qwen35_hf",
+      "hf_fixture": "qwen35",
+      "efforts": [
+        [
+          "xhigh",
+          true
+        ],
+        [
+          "medium",
+          true
+        ],
+        [
+          "low",
+          true
+        ],
+        [
+          "bogus",
+          false
+        ]
+      ]
+    },
+    {
+      "kind": "choose_effort",
+      "name": "choose_all_none"
+    },
+    {
+      "kind": "choose_effort",
+      "name": "choose_effort_low_over_fallback_none",
+      "effort": "low",
+      "fallback": "none",
+      "want_effort": "low"
+    },
+    {
+      "kind": "choose_effort",
+      "name": "choose_effort_minimal_disables_think",
+      "effort": "minimal",
+      "want_think": false,
+      "want_effort": "minimal"
+    },
+    {
+      "kind": "choose_effort",
+      "name": "choose_effort_off_disables_think",
+      "effort": "off",
+      "want_think": false,
+      "want_effort": "off"
+    },
+    {
+      "kind": "choose_effort",
+      "name": "choose_effort_xhigh_over_fallback_off",
+      "effort": "xhigh",
+      "fallback": "off",
+      "want_effort": "xhigh"
+    },
+    {
+      "kind": "choose_effort",
+      "name": "choose_effort_zero_disables_think",
+      "effort": "0",
+      "want_think": false,
+      "want_effort": "0"
+    },
+    {
+      "kind": "choose_effort",
+      "name": "choose_fallback_none_disables_think",
+      "fallback": "none",
+      "want_think": false,
+      "want_effort": "none"
+    },
+    {
+      "kind": "choose_effort",
+      "name": "choose_fallback_off_disables_think",
+      "fallback": "off",
+      "want_think": false,
+      "want_effort": "off"
+    },
+    {
+      "kind": "choose_effort",
+      "name": "choose_think_false_keeps_fallback",
+      "think": false,
+      "fallback": "high",
+      "want_think": false,
+      "want_effort": "high"
+    },
+    {
+      "kind": "choose_effort",
+      "name": "choose_think_true_drops_fallback_none",
+      "think": true,
+      "fallback": "none",
+      "want_think": true
+    },
+    {
+      "kind": "choose_effort",
+      "name": "choose_think_true_drops_fallback_off",
+      "think": true,
+      "fallback": "off",
+      "want_think": true
+    },
+    {
+      "kind": "choose_effort",
+      "name": "choose_think_true_none_falls_back_low",
+      "think": true,
+      "effort": "none",
+      "fallback": "low",
+      "want_think": true,
+      "want_effort": "low"
+    },
+    {
+      "kind": "choose_effort",
+      "name": "choose_think_true_off_falls_back_xhigh",
+      "think": true,
+      "effort": "off",
+      "fallback": "xhigh",
+      "want_think": true,
+      "want_effort": "xhigh"
+    }
+  ]
+}

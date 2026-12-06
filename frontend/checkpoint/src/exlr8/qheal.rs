@@ -250,7 +250,7 @@ pub(crate) fn decode_opened(
 
 /// Reads a remote UTF-8 text file, or `None` on 404.
 fn fetch_text(url: &str) -> Result<Option<String>, Error> {
-    let resp = match ureq::get(url).call() {
+    let resp = match tessera_http::client::AGENT.get(url).call() {
         Ok(resp) => resp,
         Err(ureq::Error::Status(404, _)) => return Ok(None),
         Err(e) => return Err(Error::Net(format!("{url}: {e}"))),
@@ -379,12 +379,20 @@ impl QHeal {
                     }
                 }
                 Entry::Vocab(local) => {
-                    if is_banned(local) {
+                    let layer_banned = dense.plain
+                        && dense.single.is_some()
+                        && split_layer(local, &dense.prefix).is_some_and(|(_, t)| is_banned(t));
+                    if is_banned(local) || layer_banned {
                         return Err(Error::Format(format!(
                             "{source}: qheal {full}: not an eligible dense scale or vector"
                         )));
                     }
-                    (VOCAB.to_string(), local.to_string(), Kind::Vocab)
+                    match &dense.single {
+                        Some(single) if dense.plain => {
+                            (single.clone(), local.to_string(), Kind::Single)
+                        }
+                        _ => (VOCAB.to_string(), local.to_string(), Kind::Vocab),
+                    }
                 }
                 Entry::Extra(extra, local) => {
                     if is_banned(local) {
@@ -416,10 +424,15 @@ impl QHeal {
                 stems.insert(format!("dense:{shard}:{stem}"));
             }
             kinds.entry(shard.clone()).or_insert(kind);
-            shards
+            if let Some(prev) = shards
                 .entry(shard)
                 .or_default()
-                .insert(stored, full.to_string());
+                .insert(stored, full.to_string())
+            {
+                return Err(Error::Format(format!(
+                    "{source}: duplicate manifest override {full} and {prev}"
+                )));
+            }
         }
         let mut ordered: Vec<(String, Kind)> = kinds.into_iter().collect();
         ordered.sort_by(|a, b| a.0.cmp(&b.0));
@@ -570,10 +583,9 @@ fn check_dense(
     }
     let (layer, rel_stem) = match kind {
         Kind::Dense(l) => (Some(l), stem),
-        Kind::Single => stem
-            .strip_prefix(&dense.prefix)
-            .and_then(|r| r.split_once('.'))
-            .map_or((None, stem), |(l, rest)| (l.parse().ok(), rest)),
+        Kind::Single => {
+            split_layer(stem, &dense.prefix).map_or((None, stem), |(l, rest)| (Some(l), rest))
+        }
         _ => (None, stem),
     };
     if let Some((matrix, w)) = rel_stem.rsplit_once(".k")
@@ -605,6 +617,12 @@ fn check_dense(
         )));
     }
     Ok(())
+}
+
+/// Splits `<prefix><layer>.<rest>` into `(layer, rest)`.
+fn split_layer<'a>(name: &'a str, prefix: &str) -> Option<(usize, &'a str)> {
+    let (num, rest) = name.strip_prefix(prefix)?.split_once('.')?;
+    Some((num.parse().ok()?, rest))
 }
 
 /// Parses a `Lnnn.<local>` tail into `(layer, local)`.

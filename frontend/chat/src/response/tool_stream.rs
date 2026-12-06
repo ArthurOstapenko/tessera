@@ -3,22 +3,26 @@
 use super::ResponseEvent;
 use super::call::{json_wrapper_keys, parse_tool, transform_meta};
 use super::closer::{
-    cap_tag_emit, find_closers, find_closers_for, pick_tag_hit, safe_value_emit, tail_hold,
+    Closers, cap_tag_emit, find_closers, find_closers_for, pick_tag_hit, safe_value_emit, tail_hold,
 };
 use super::json::{
-    HeaderScan, RelaxedState, could_be_json_prefix, encode_tag_value, finish_relaxed,
-    is_json_start, json_escape_inner, json_str, scan_json_header, step_relaxed,
+    HeaderScan, ObjScan, PrefixScan, RelaxedState, finish_relaxed, is_json_start,
+    json_escape_inner, json_str, scan_json_header, step_relaxed,
 };
 use super::pattern::TagDelims;
-use super::spec::{BlockSpec, Body, Opener, StringArgs};
+use super::spec::{
+    AttrScan, BlockSpec, Body, KeyScan, Opener, StringArgs, TagType, find_attr_closer,
+    find_key_end, find_tags_close, scan_typed_key, trim_partial_tag, trim_xtml_tail, unescape_attr,
+    unescape_caps,
+};
 
 /// Incremental parser state while inside `Mode::ToolCall`.
-#[derive(Default)]
 pub(super) enum ToolState {
-    #[default]
-    Start,
+    Start([AttrScan; 2]),
     /// Falls back to whole-block parsing on close.
     Buffer,
+    /// Buffers a `json_tag` fallback block with incremental quote tracking.
+    BufferJson(BufJson),
     /// Streams raw JSON body until the close tag.
     RawJson,
     /// Streams relaxed JSON with custom string delimiters or bare keys.
@@ -36,9 +40,27 @@ pub(super) enum ToolState {
     DrainClose,
 }
 
+impl Default for ToolState {
+    fn default() -> Self {
+        Self::Start([AttrScan::default(); 2])
+    }
+}
+
+pub(super) struct BufJson {
+    open_end: usize,
+    scanned: usize,
+    scan: ObjScan,
+}
+
 pub(super) struct TagState {
     tool: String,
     phase: TagPhase,
+}
+
+pub(super) struct TagVal {
+    first: bool,
+    key: String,
+    tag_type: TagType,
 }
 
 pub(super) enum TagPhase {
@@ -47,15 +69,15 @@ pub(super) enum TagPhase {
     },
     ReadKey {
         first: bool,
+        scans: [AttrScan; 3],
+        key_scanned: [usize; 2],
     },
-    WaitValLead {
-        first: bool,
-        key: String,
-    },
+    WaitValLead(TagVal),
     DetectVal {
-        first: bool,
-        key: String,
+        meta: TagVal,
         held: String,
+        scan: ObjScan,
+        prefix: PrefixScan,
     },
     StreamString,
 }
@@ -70,7 +92,86 @@ pub(super) enum StepOutcome {
 impl ToolState {
     /// Whether `ToolCallStart` has already been emitted for this block.
     pub(super) fn started(&self) -> bool {
-        !matches!(self, Self::Start | Self::Buffer)
+        !matches!(self, Self::Start(_) | Self::Buffer | Self::BufferJson(_))
+    }
+
+    /// Finds `closers` while respecting JSON strings and XTML attributes.
+    pub(super) fn find_closer(
+        &mut self,
+        spec: &BlockSpec,
+        closers: &Closers,
+        slot: usize,
+        buf: &str,
+        eof: bool,
+    ) -> Option<(usize, usize)> {
+        match self {
+            Self::Start(scans) if spec.xtml_attrs() => {
+                find_attr_closer(&mut scans[slot], closers, buf, eof)
+            }
+            Self::Buffer => {
+                let from = match spec.open.strip(buf) {
+                    Some((_, rest)) => buf.len() - rest.len(),
+                    None => spec.open.min_close_offset(buf),
+                };
+                find_tags_close(spec, closers, buf, from, eof)
+            }
+            Self::BufferJson(state) => state
+                .scan
+                .find_closer(closers, buf.get(state.scanned..).unwrap_or(""), eof)
+                .map(|(at, len)| (state.scanned + at, len)),
+            Self::Tags(TagState {
+                phase: TagPhase::ReadKey { scans, .. },
+                ..
+            }) if spec.xtml_attrs() => find_attr_closer(&mut scans[slot], closers, buf, eof),
+            Self::Tags(TagState {
+                phase: TagPhase::DetectVal { meta, scan, .. },
+                ..
+            }) if matches!(meta.tag_type, TagType::Object | TagType::Array) => {
+                scan.find_closer(closers, buf, eof)
+            }
+            _ => closers.find_for(buf, eof),
+        }
+    }
+
+    /// Whether a header step finishes strictly before `limit`.
+    pub(super) fn header_before(&self, spec: &BlockSpec, buf: &str, limit: usize) -> bool {
+        let head = &buf[..limit];
+        if matches!(self, Self::Start(_)) {
+            let Some((_, rest)) = spec.open.strip(head) else {
+                return false;
+            };
+            if let Body::Tags {
+                json_tag: Some([open, _]),
+                ..
+            } = &spec.body
+            {
+                let t = rest.trim_start();
+                return !t.is_empty() && (t.starts_with(open.as_str()) || !open.starts_with(t));
+            }
+            return !rest.is_empty();
+        }
+        let (
+            Self::Tags(tags),
+            Body::Tags {
+                delims: Some(d), ..
+            },
+        ) = (self, &spec.body)
+        else {
+            return false;
+        };
+        match &tags.phase {
+            TagPhase::SeekKey { .. } => head.contains(d.key_open.as_str()),
+            TagPhase::ReadKey { .. } => head.strip_prefix(d.key_open.as_str()).is_some_and(|t| {
+                if d.type_forbid.is_some() {
+                    let mut p = [0, 0];
+                    matches!(scan_typed_key(t, d, &mut p), KeyScan::Found(..))
+                } else {
+                    find_key_end(t, d).is_some()
+                }
+            }),
+            TagPhase::WaitValLead(_) => !head.is_empty(),
+            _ => false,
+        }
     }
 
     /// Advances the active tool-call block using `buf`.
@@ -83,8 +184,9 @@ impl ToolState {
         eof: bool,
     ) -> StepOutcome {
         match self {
-            Self::Start => self.step_start(spec, buf, out, eof),
+            Self::Start(_) => self.step_start(spec, buf, out, eof),
             Self::Buffer => step_buffer(spec, string_args, buf, out, eof),
+            Self::BufferJson(state) => step_buffer_json(spec, string_args, state, buf, out, eof),
             Self::RawJson => step_raw_json(spec, buf, out, eof),
             Self::RelaxedJson(state) => step_relaxed(spec, state, buf, out, eof),
             Self::Tags(_) => self.step_tags(spec, string_args, buf, out, eof),
@@ -102,7 +204,7 @@ impl ToolState {
         out: &mut Vec<ResponseEvent>,
     ) {
         match self {
-            Self::Start | Self::Buffer => {
+            Self::Start(_) | Self::Buffer | Self::BufferJson(_) => {
                 if let Some(calls) = parse_tool(spec, rest, rest.len(), string_args) {
                     out.extend(calls.into_iter().map(ResponseEvent::ToolCall));
                 } else {
@@ -129,7 +231,7 @@ impl ToolState {
             }
             Self::DrainClose => {}
         }
-        *self = Self::Start;
+        *self = Self::default();
     }
 
     fn step_start(
@@ -179,7 +281,7 @@ impl ToolState {
         expect_json: bool,
         eof: bool,
     ) -> StepOutcome {
-        let Some((caps, rest)) = spec.open.strip(buf) else {
+        let Some((mut caps, rest)) = spec.open.strip(buf) else {
             let from = spec.open.min_close_offset(buf);
             return match spec.close.find_from_for(buf, from, eof) {
                 Some(_) => {
@@ -207,10 +309,53 @@ impl ToolState {
                 return StepOutcome::Wait;
             }
         }
+        if let Body::Tags {
+            json_tag: Some([j_open, _]),
+            ..
+        } = &spec.body
+        {
+            let close_at = spec.close.find_for(rest, eof).map(|(at, _)| at);
+            let rest_end = rest.trim_end();
+            let before_close = if let Some(at) = close_at {
+                &rest[..at]
+            } else {
+                let hold = spec.close.tail_hold(rest_end);
+                if !eof {
+                    &rest_end[..rest_end.len() - hold]
+                } else if spec.xtml_attrs() {
+                    trim_xtml_tail(rest_end, hold, true)
+                } else {
+                    rest_end
+                }
+            };
+            let trimmed_start = before_close.trim_start();
+            let ws = before_close.len() - trimmed_start.len();
+            let trimmed = trimmed_start.trim_end();
+            if trimmed.starts_with(j_open.as_str()) {
+                let open_end = cut + ws + j_open.len();
+                *self = Self::BufferJson(BufJson {
+                    open_end,
+                    scanned: open_end,
+                    scan: ObjScan::default(),
+                });
+                return StepOutcome::Continue;
+            }
+            if !trimmed.is_empty() && j_open.starts_with(trimmed) {
+                if eof || close_at.is_some() {
+                    *self = Self::Buffer;
+                    return StepOutcome::Continue;
+                }
+                return StepOutcome::Wait;
+            }
+            if !eof && trimmed.is_empty() && close_at.is_none() {
+                return StepOutcome::Wait;
+            }
+        }
         let Some(tmpl) = &spec.transform else {
             *self = Self::Buffer;
             return StepOutcome::Continue;
         };
+        unescape_caps(spec, &mut caps);
         let Some((id, kind, name)) = transform_meta(tmpl, &caps) else {
             if let Body::Json(args) = &spec.body
                 && args.string_delims.is_empty()
@@ -304,6 +449,7 @@ impl ToolState {
     ) -> StepOutcome {
         let Body::Tags {
             delims: Some(delims),
+            xtml_attrs,
             ..
         } = &spec.body
         else {
@@ -328,7 +474,11 @@ impl ToolState {
                             && (eof || c.is_some() || at + delims.key_open.len() <= safe_end) =>
                     {
                         buf.drain(..at);
-                        *phase = TagPhase::ReadKey { first };
+                        *phase = TagPhase::ReadKey {
+                            first,
+                            scans: [AttrScan::default(); 3],
+                            key_scanned: [0, 0],
+                        };
                         StepOutcome::Continue
                     }
                     (_, Some((at, len))) => close_tags(buf, out, at + len),
@@ -343,11 +493,56 @@ impl ToolState {
                     }
                 }
             }
-            TagPhase::ReadKey { first } => {
+            TagPhase::ReadKey {
+                first,
+                scans,
+                key_scanned,
+            } => {
                 let first = *first;
                 let start = delims.key_open.len();
                 let tail = &buf[start..];
-                let close = spec.close.find_for(buf, eof);
+                let close = if *xtml_attrs {
+                    find_attr_closer(&mut scans[2], &spec.close, buf, eof)
+                } else {
+                    spec.close.find_for(buf, eof)
+                };
+                if delims.has_type {
+                    match scan_typed_key(tail, delims, key_scanned) {
+                        KeyScan::Found(k, end, tag_type)
+                            if close.is_none_or(|(c_at, _)| start + end <= c_at)
+                                && (eof || close.is_some() || start + end <= safe_end) =>
+                        {
+                            if delims.key_nonempty && k == 0 {
+                                return reject_key(buf, phase, first);
+                            }
+                            let key = if *xtml_attrs {
+                                unescape_attr(&tail[..k]).into_owned()
+                            } else {
+                                tail[..k].to_string()
+                            };
+                            buf.drain(..start + end);
+                            *phase = next_after_val_open(delims, first, key, tag_type);
+                            return StepOutcome::Continue;
+                        }
+                        KeyScan::Reject(at) => {
+                            if let Some((c_at, c_len)) = close
+                                && c_at <= start + at
+                            {
+                                return close_tags(buf, out, c_at + c_len);
+                            }
+                            if eof || close.is_some() || start + at < safe_end {
+                                return reject_key(buf, phase, first);
+                            }
+                            return StepOutcome::Wait;
+                        }
+                        _ => {
+                            if let Some((at, len)) = close {
+                                return close_tags(buf, out, at + len);
+                            }
+                            return StepOutcome::Wait;
+                        }
+                    }
+                }
                 let key_hit = find_key_end(tail, delims);
                 if let Some(nl) = delims.key_forbid_nl.then(|| tail.find('\n')).flatten()
                     && key_hit.is_none_or(|(k, _)| nl < k)
@@ -371,7 +566,7 @@ impl ToolState {
                     }
                     let key = tail[..k].to_string();
                     buf.drain(..start + end);
-                    *phase = next_after_val_open(delims, first, key);
+                    *phase = next_after_val_open(delims, first, key, TagType::Any);
                     return StepOutcome::Continue;
                 }
                 if let Some((at, len)) = close {
@@ -379,26 +574,56 @@ impl ToolState {
                 }
                 StepOutcome::Wait
             }
-            TagPhase::WaitValLead { first, key } => {
+            TagPhase::WaitValLead(meta) => {
                 if buf.is_empty() {
                     return StepOutcome::Wait;
                 }
                 if buf.starts_with('\n') {
                     buf.drain(..1);
                 }
-                let first = *first;
-                let key = std::mem::take(key);
+                let meta = TagVal {
+                    first: meta.first,
+                    key: std::mem::take(&mut meta.key),
+                    tag_type: meta.tag_type,
+                };
                 *phase = TagPhase::DetectVal {
-                    first,
-                    key,
+                    meta,
                     held: String::new(),
+                    scan: ObjScan::default(),
+                    prefix: PrefixScan::default(),
                 };
                 StepOutcome::Continue
             }
-            TagPhase::DetectVal { first, key, held } => {
+            TagPhase::DetectVal {
+                meta,
+                held,
+                scan,
+                prefix,
+            } => {
+                let (first, key, tag_type) = (meta.first, &meta.key, meta.tag_type);
+                let structured = matches!(tag_type, TagType::Object | TagType::Array);
                 let val_needles = delims.val_needles();
-                let val_hit = find_closers_for(buf, &delims.val_close, eof);
-                let blk_hit = spec.close.find_for(buf, eof);
+                let (mut val_hit, mut blk_hit) = if structured {
+                    (
+                        scan.find_closers(&delims.val_close, buf, eof),
+                        scan.find_closer(&spec.close, buf, eof),
+                    )
+                } else {
+                    (
+                        find_closers_for(buf, &delims.val_close, eof),
+                        spec.close.find_for(buf, eof),
+                    )
+                };
+                if eof && structured && val_hit.is_none() && blk_hit.is_none() {
+                    let mut probe = scan.clone();
+                    probe.feed(trim_partial_tag(buf, delims, spec, true));
+                    if !probe.done() {
+                        held.push_str(buf);
+                        *buf = std::mem::take(held);
+                        val_hit = find_closers_for(buf, &delims.val_close, true);
+                        blk_hit = spec.close.find_for(buf, true);
+                    }
+                }
                 let val_safe = buf.len() - usize::from(!eof) * tail_hold(buf, &val_needles);
                 if let Some(hit) = pick_tag_hit(val_hit, blk_hit, safe_end, val_safe, eof) {
                     held.push_str(&buf[..hit.at]);
@@ -406,9 +631,9 @@ impl ToolState {
                     if hit.trim && delims.trim_trail_nl && held.ends_with('\n') {
                         held.pop();
                     }
-                    let prefix = if *first { "" } else { "," };
+                    let prefix = if first { "" } else { "," };
                     let suffix = if hit.done { "}" } else { "" };
-                    let encoded = encode_value(string_args, tool, key, held);
+                    let encoded = tag_type.encode(held, keep_str(string_args, tool, key));
                     out.push(ResponseEvent::ToolCallArgs(format!(
                         "{prefix}{}:{encoded}{suffix}",
                         json_str(key)
@@ -423,13 +648,19 @@ impl ToolState {
                 let raw = safe_value_emit(buf, &val_needles, &spec.close, delims.trim_trail_nl);
                 let emit = cap_tag_emit(buf, raw, val_hit, blk_hit, delims.trim_trail_nl);
                 if emit > 0 {
+                    if structured {
+                        scan.feed(&buf[..emit]);
+                    }
+                    prefix.feed(&buf[..emit]);
                     held.push_str(&buf[..emit]);
                     buf.drain(..emit);
                 }
                 if !held.is_empty()
-                    && (keep_str(string_args, tool, key) || !could_be_json_prefix(held))
+                    && (tag_type == TagType::String
+                        || (!structured && keep_str(string_args, tool, key))
+                        || !prefix.ok())
                 {
-                    let prefix = if *first { "" } else { "," };
+                    let prefix = if first { "" } else { "," };
                     let body = json_escape_inner(held);
                     out.push(ResponseEvent::ToolCallArgs(format!(
                         "{prefix}{}:\"{body}",
@@ -554,10 +785,17 @@ fn step_buffer(
         Some((_, rest)) => buf.len() - rest.len(),
         None => spec.open.min_close_offset(buf),
     };
-    let Some((at, len)) = spec.close.find_from_for(buf, from, eof) else {
+    let Some((at, len)) = find_tags_close(spec, &spec.close, buf, from, eof) else {
         return StepOutcome::Wait;
     };
-    let is_tags = matches!(spec.body, Body::Tags { .. });
+    let json_fallback = matches!(
+        &spec.body,
+        Body::Tags {
+            json_tag: Some([open, _]),
+            ..
+        } if buf[from..].trim_start().starts_with(open.as_str())
+    );
+    let is_tags = matches!(spec.body, Body::Tags { .. }) && !json_fallback;
     if !eof && is_tags {
         return StepOutcome::Wait;
     }
@@ -569,6 +807,60 @@ fn step_buffer(
     }
     buf.drain(..raw_end);
     StepOutcome::Done
+}
+
+fn step_buffer_json(
+    spec: &BlockSpec,
+    string_args: &StringArgs,
+    state: &mut BufJson,
+    buf: &mut String,
+    out: &mut Vec<ResponseEvent>,
+    eof: bool,
+) -> StepOutcome {
+    let Some(tail) = buf.get(state.scanned..) else {
+        return StepOutcome::Wait;
+    };
+    let hit = state
+        .scan
+        .find_closer(&spec.close, tail, eof)
+        .map(|(at, len)| (state.scanned + at, len))
+        .or_else(|| {
+            if !eof {
+                return None;
+            }
+            let mut probe = state.scan.clone();
+            probe.feed(tail);
+            probe
+                .in_str()
+                .then(|| spec.close.find_from_for(buf, state.open_end, true))
+                .flatten()
+        });
+    if let Some((at, len)) = hit {
+        let mut raw_end = at + len;
+        match parse_tool(spec, &buf[..raw_end], at, string_args) {
+            Some(calls) => out.extend(calls.into_iter().map(ResponseEvent::ToolCall)),
+            None => {
+                if let Some((first_at, first_len)) =
+                    spec.close.find_from_for(buf, state.open_end, true)
+                    && first_at < at
+                {
+                    raw_end = first_at + first_len;
+                }
+                out.push(ResponseEvent::Content(buf[..raw_end].to_string()));
+            }
+        }
+        buf.drain(..raw_end);
+        return StepOutcome::Done;
+    }
+    if !eof {
+        let keep = spec.close.tail_hold(tail);
+        let emit = tail.len() - keep;
+        if emit > 0 {
+            state.scan.feed(&tail[..emit]);
+            state.scanned += emit;
+        }
+    }
+    StepOutcome::Wait
 }
 
 fn step_raw_json(
@@ -609,14 +901,6 @@ fn keep_str(string_args: &StringArgs, tool: &str, key: &str) -> bool {
     string_args.get(tool).is_some_and(|keys| keys.contains(key))
 }
 
-fn encode_value(string_args: &StringArgs, tool: &str, key: &str, raw: &str) -> String {
-    if keep_str(string_args, tool, key) {
-        json_str(raw)
-    } else {
-        encode_tag_value(raw)
-    }
-}
-
 fn finish_tags(
     tags: &mut TagState,
     spec: &BlockSpec,
@@ -637,36 +921,62 @@ fn finish_tags(
             if let Some((at, _)) = find_closers(chunk, &delims.val_close) {
                 chunk = &chunk[..at];
             }
+            chunk = trim_partial_tag(chunk, delims, spec, false);
             if delims.trim_trail_nl {
                 chunk = chunk.strip_suffix('\n').unwrap_or(chunk);
             }
-            if !chunk.is_empty() {
-                out.push(ResponseEvent::ToolCallArgs(json_escape_inner(chunk)));
-            }
+            out.push(ResponseEvent::ToolCallArgs(format!(
+                "{}\"}}",
+                json_escape_inner(chunk)
+            )));
         }
-        TagPhase::DetectVal { first, key, held } => {
-            held.push_str(rest);
+        TagPhase::DetectVal {
+            meta, held, scan, ..
+        } => {
+            let allow_lt = matches!(meta.tag_type, TagType::Object | TagType::Array)
+                && rest.ends_with('<')
+                && {
+                    let mut probe = scan.clone();
+                    probe.feed(&rest[..rest.len() - 1]);
+                    probe.done()
+                };
+            held.push_str(trim_partial_tag(rest, delims, spec, allow_lt));
             if !held.is_empty() {
-                let prefix = if *first { "" } else { "," };
-                let encoded = encode_value(string_args, &tags.tool, key, held);
+                let prefix = if meta.first { "" } else { "," };
+                let encoded = meta
+                    .tag_type
+                    .encode(held, keep_str(string_args, &tags.tool, &meta.key));
                 out.push(ResponseEvent::ToolCallArgs(format!(
-                    "{prefix}{}:{encoded}",
-                    json_str(key)
+                    "{prefix}{}:{encoded}}}",
+                    json_str(&meta.key)
                 )));
+            } else {
+                out.push(ResponseEvent::ToolCallArgs("}".into()));
             }
         }
-        _ => {}
+        _ => out.push(ResponseEvent::ToolCallArgs("}".into())),
     }
 }
 
-fn next_after_val_open(delims: &TagDelims, first: bool, key: String) -> TagPhase {
+fn next_after_val_open(
+    delims: &TagDelims,
+    first: bool,
+    key: String,
+    tag_type: TagType,
+) -> TagPhase {
+    let meta = TagVal {
+        first,
+        key,
+        tag_type,
+    };
     if delims.trim_lead_nl {
-        TagPhase::WaitValLead { first, key }
+        TagPhase::WaitValLead(meta)
     } else {
         TagPhase::DetectVal {
-            first,
-            key,
+            meta,
             held: String::new(),
+            scan: ObjScan::default(),
+            prefix: PrefixScan::default(),
         }
     }
 }
@@ -682,25 +992,4 @@ fn reject_key(buf: &mut String, phase: &mut TagPhase, first: bool) -> StepOutcom
     buf.drain(..buf.chars().next().map_or(1, char::len_utf8));
     *phase = TagPhase::SeekKey { first };
     StepOutcome::Continue
-}
-
-fn find_key_end(tail: &str, delims: &TagDelims) -> Option<(usize, usize)> {
-    if delims.val_open.is_empty() {
-        let k = tail.find(delims.key_close.as_str())?;
-        return Some((k, k + delims.key_close.len()));
-    }
-    let mut pos = 0;
-    while let Some(rel) = tail[pos..].find(delims.key_close.as_str()) {
-        let k = pos + rel;
-        let after_kc = k + delims.key_close.len();
-        let ws_end = after_kc
-            + tail[after_kc..]
-                .find(|c: char| !c.is_whitespace())
-                .unwrap_or(tail.len() - after_kc);
-        if tail[ws_end..].starts_with(delims.val_open.as_str()) {
-            return Some((k, ws_end + delims.val_open.len()));
-        }
-        pos = k + tail[k..].chars().next().map_or(1, char::len_utf8);
-    }
-    None
 }

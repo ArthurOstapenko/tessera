@@ -325,6 +325,7 @@ static inline void store_peer4(ulong slot_ptr, uint j, float4 v, const uint wire
     ((__global float4*)slot_ptr)[j] = v;
 }
 
+// Thread 0 spins to want or the spin cap.
 static inline bool spin_ge(
     __global const ulong* p, ulong want, ulong max_spins,
     __global uint* fault, __local int* stop) {

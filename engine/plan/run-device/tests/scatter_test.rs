@@ -77,3 +77,43 @@ fn scatter_wide_parity() {
         }
     }
 }
+
+#[test]
+fn slice_device_parity() {
+    use tessera_lower::Slot;
+    use tessera_run::slice::{SliceOut, next_slice, start_slice};
+    use tessera_run::testing::layered_plan;
+
+    let plan = layered_plan(6, 64, 0.75);
+    let clobber = layered_plan(2, 64, -3.5);
+    let inp = Tensor::f32(vec![64], (0..64).map(|i| (i as f32) * 0.1 - 2.0).collect());
+    let alt = Tensor::f32(vec![64], (0..64).map(|i| -50.0 - i as f32).collect());
+    for settings in runs() {
+        let mut base = open(plan.clone(), &settings).unwrap();
+        let want = base.run(&[inp.view()]).unwrap()[0]
+            .floats()
+            .unwrap()
+            .to_vec();
+
+        let mut runner = open(plan.clone(), &settings).unwrap();
+        runner.feed(&[inp.view()]).unwrap();
+        let outs: Vec<Slot> = plan.outputs.iter().map(|o| o.slot).collect();
+        let mut state = match start_slice(&mut *runner, Vec::new(), outs, 3).unwrap() {
+            SliceOut::Pending(s) => s,
+            SliceOut::Done(_) => panic!("expected pending slice"),
+        };
+        let mut done = None;
+        let mut steps = 0usize;
+        while done.is_none() {
+            runner.replan(&clobber).unwrap();
+            runner.feed(&[alt.view()]).unwrap();
+            runner.submit(clobber.forward()).unwrap();
+            steps += 1;
+            runner.replan(state.plan()).unwrap();
+            done = next_slice(&mut *runner, &mut state, false).unwrap();
+        }
+        assert_eq!(steps, 2);
+        let got = runner.read(done.unwrap()[0]).unwrap();
+        assert_eq!(got.floats().unwrap(), want.as_slice());
+    }
+}

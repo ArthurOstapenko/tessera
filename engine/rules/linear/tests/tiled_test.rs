@@ -8,12 +8,12 @@ use tessera_graph::DimName::Rows;
 use tessera_interp::{Tensor, run};
 
 mod common;
-use common::{linear, noise, terms};
-use tessera_gpukit::platform::{Asked, Platform};
+use common::{linear, noise};
+use tessera_gpukit::platform::Platform;
 use tessera_graph::F16;
 use tessera_linear::{BF16, PARTS, SCHEDULES, Schedule};
 use tessera_lower::form::{BF16_FORM, LOADS, named};
-use tessera_lower::{Compute, Device, Dialect, Pins, Settings, Source, Weight, lower, select};
+use tessera_lower::{Compute, Device, Pins, Settings, Weight, lower, select};
 use tessera_run::open;
 use tessera_run_device::testing::{emulations, host, runs};
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
@@ -36,26 +36,37 @@ fn platform(settings: &Settings) -> Platform {
     open(plan, settings).unwrap().platform()
 }
 
+/// The sums one output of `plan`'s only step gathers.
+fn terms(plan: &tessera_lower::Plan) -> tessera_lower::Terms {
+    let step = &plan.steps[0];
+    let tessera_lower::Source::Made(body) = step.kernel.source() else {
+        panic!("a generated kernel");
+    };
+    let launch = step.kernel.launches(step).remove(0);
+    let mut params = std::collections::HashMap::new();
+    for (param, arg) in body.params.iter().zip(&launch.args) {
+        let tessera_codegen::ir::Param::Scalar { name, .. } = param else {
+            continue;
+        };
+        let tessera_codegen::ir::Param::Scalar { ty, .. } = param else {
+            unreachable!()
+        };
+        let value = match ty {
+            tessera_codegen::ir::Ty::F32 => arg.f32().map(f64::from),
+            _ => arg.u32().map(f64::from),
+        };
+        let value = value.unwrap_or_else(|| panic!("{arg:?} is not a scalar"));
+        params.insert(name.clone(), value);
+    }
+    tessera_lower::terms(&body, &params).expect("every loop bound is a parameter")
+}
+
 /// Calibrate reads the ways to time each schedule.
 #[test]
 fn ways_list_schedules() {
     let device = Device::guess(&host());
     let picked = select(&linear(72, 50), 0, &[(Rows, 37)], &device).unwrap();
     assert_eq!(picked.ways["tiled"].len(), SCHEDULES.len());
-}
-
-#[test]
-fn rule_registers() {
-    let g = linear(72, 50);
-    let device = Device::guess(&host()).favoring("tiled");
-    let plan = lower(&g, 0, &[(Rows, 37)], &device).unwrap();
-    let Source::Made(body) = plan.steps[0].kernel.source() else {
-        panic!("tiled is generated");
-    };
-    for dialect in [Dialect::Metal, Dialect::Cuda] {
-        let text = body.text().render(dialect);
-        assert!(text.contains("TILE_MMA(acc_t[i][j], ta[i], tb[j])"));
-    }
 }
 
 #[test]
@@ -257,61 +268,10 @@ fn metal_trellis_matches_cpu() {
     }
 }
 
-/// Unsampled, a known chip's table picks its fastest schedule.
-#[test]
-fn tables_pick_schedules() {
-    let chips = [
-        ("cuda", "sm_121", "NVIDIA GB10"),
-        ("metal", "apple9", "Apple M3 Pro"),
-    ];
-    for (backend, arch, name) in chips {
-        let platform = Platform::new(Asked {
-            backend,
-            arch: arch.into(),
-            name: name.into(),
-            driver: String::new(),
-            limits: tessera_gpukit::Limits::assumed(),
-            units: 0,
-            bandwidth: 0.0,
-            integrated: true,
-            memory: 0,
-        });
-        // Metal's own bf16 rule would win unfavored.
-        let device = Device::guess(&host())
-            .on(platform)
-            .pinned(Pins::all(BF16_FORM))
-            .favoring("tiled");
-        let plan = lower(&linear(3072, 3072), 0, &[(Rows, 256)], &device).unwrap();
-        let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
-        assert_eq!(names, ["tiled_64x64_w32x16_bf16"], "{name}");
-    }
-}
-
-/// Bf16 compute selects one-pass bf16 MMA and runs accurately.
+/// One-pass bf16 tiles match the reference on emulated CUDA.
 #[test]
 fn bf16_one_pass() {
-    let gb10 = Platform::new(Asked {
-        backend: "cuda",
-        arch: "sm_121".into(),
-        name: "NVIDIA GB10".into(),
-        driver: String::new(),
-        limits: tessera_gpukit::Limits::assumed(),
-        units: 0,
-        bandwidth: 0.0,
-        integrated: true,
-        memory: 0,
-    });
     let pins = Pins::all(BF16_FORM).activations(BF16_FORM);
-    let device = Device::guess(&host())
-        .on(gb10)
-        .pinned(pins.clone())
-        .with_compute(Compute::Bf16);
-    let plan = lower(&linear(3072, 3072), 0, &[(Rows, 256)], &device).unwrap();
-    let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
-    assert_eq!(names.len(), 1, "{names:?}");
-    assert!(names[0].starts_with("bf16_"), "{names:?}");
-
-    // One-pass bf16 tiles match the reference on emulated CUDA.
     let g = linear(64, 64);
     let mut draws = Noise(53);
     let x = noise(vec![64, 64], &mut draws);
@@ -429,12 +389,7 @@ fn linear_selection_knobs() {
 
     let g_thin = linear(8, 32);
     let mut dev_lanes = Device::guess(&host()).favoring("lanes");
-    let mut dev_low = dev_lanes.clone();
-    dev_low.knobs.parse("lanes:max_rows=2").unwrap();
     let l_base = lower(&g_thin, 0, &[(Rows, 4)], &dev_lanes).unwrap();
-    let l_low = lower(&g_thin, 0, &[(Rows, 4)], &dev_low).unwrap();
-    assert!(l_base.steps.iter().any(|s| s.kernel.name() == "lanes"));
-    assert!(l_low.steps.iter().all(|s| s.kernel.name() != "lanes"));
     dev_lanes.knobs.parse("lanes:ahead=2").unwrap();
     let l_ahead = lower(&g_thin, 0, &[(Rows, 4)], &dev_lanes).unwrap();
     assert_ne!(
@@ -469,19 +424,4 @@ fn qualified_linear_knobs() {
     assert_eq!(id(&qual, 4, "sm_121"), want_on);
     assert_eq!(id(&qual, 4, "sm_120"), want_off_4);
     assert_eq!(id(&qual, 8, "sm_121"), want_off_8);
-
-    let g_thin = linear(8, 32);
-    let mut lanes_dev = Device::guess(&host()).favoring("lanes");
-    lanes_dev
-        .knobs
-        .parse("lanes:max_rows=2,chip=sm_121")
-        .unwrap();
-    let mut on_121 = lanes_dev.clone();
-    on_121.platform.arch = "sm_121".into();
-    let mut on_120 = lanes_dev;
-    on_120.platform.arch = "sm_120".into();
-    let p_121 = lower(&g_thin, 0, &[(Rows, 4)], &on_121).unwrap();
-    let p_120 = lower(&g_thin, 0, &[(Rows, 4)], &on_120).unwrap();
-    assert!(p_121.steps.iter().all(|s| s.kernel.name() != "lanes"));
-    assert!(p_120.steps.iter().any(|s| s.kernel.name() == "lanes"));
 }

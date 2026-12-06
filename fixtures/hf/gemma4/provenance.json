@@ -1,0 +1,29 @@
+{
+  "repo": "kindlingai/gemma-4-e4b-exlr8",
+  "revision": "0f1e200dba737d3f2162950ab04614ebce2ab501",
+  "license": "apache-2.0",
+  "files": {
+    "chat_template.jinja": "0a2c8073c878ab1da004bee933a998606537bbb62016310352c7285c3f01c5b5",
+    "config.json": "33b10c02df3c2e8536cf323d29d53262aaa2f4d11dbe19bc729373fbe90295d4",
+    "generation_config.json": "d4226bbe3117d2d253ba4609720ba82c6c4ce4627a9a6ae05387c78983ac03de",
+    "tokenizer_config.json": "9f4fec4b1dc6ecddf8f4a92e9caea5971c0e67d81309f3f9066a2bee8c362633"
+  },
+  "transformers_version": "5.26.0",
+  "rendered": {
+    "rendered/simple.txt": {
+      "input": "fixtures/chat/simple.json",
+      "sha256": "9bcf78ca1d5fb4f0189d54739482c70f2c8685964fedc8aebf5f07ffd999cb01"
+    },
+    "rendered/simple_think.txt": {
+      "input": "fixtures/chat/simple.json",
+      "sha256": "52e5b6a8c72bc5e66b2a919b7e1ad971a765d600f53798018fbf094af2283d92",
+      "options": {
+        "enable_thinking": true
+      }
+    },
+    "rendered/history.txt": {
+      "input": "fixtures/chat/history.json",
+      "sha256": "f2f94415e9e314459bc9679e3770309446c0deb51309b5693da873d599970d0c"
+    }
+  }
+}

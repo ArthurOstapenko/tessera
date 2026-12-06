@@ -43,6 +43,7 @@ TESSERA_FN void cp8(void* smem, const void* gmem, bool pred) {
     if (pred) asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" :: "r"(dst), "l"(gmem));
     else *reinterpret_cast<uint2*>(smem) = make_uint2(0u, 0u);
 }
+TESSERA_FN void cp16_bf16(void* smem, const void* gmem, bool pred) { cp16(smem, gmem, pred); }
 TESSERA_FN void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
 TESSERA_FN void cp_wait1() { asm volatile("cp.async.wait_group 1;\n" ::); }
 TESSERA_FN void cp_wait0() { asm volatile("cp.async.wait_group 0;\n" ::); }
@@ -54,6 +55,12 @@ TESSERA_FN void cp16(void* smem, const void* gmem, bool pred) {
 TESSERA_FN void cp16_evict(void* smem, const void* gmem, bool pred, u64) { cp16(smem, gmem, pred); }
 TESSERA_FN void cp8(void* smem, const void* gmem, bool pred) {
     *reinterpret_cast<uint2*>(smem) = pred ? *reinterpret_cast<const uint2*>(gmem) : make_uint2(0u, 0u);
+}
+TESSERA_FN void cp16_bf16(void* smem, const void* gmem, bool pred) {
+    uint4 v = pred ? *reinterpret_cast<const uint4*>(gmem) : make_uint4(0u, 0u, 0u, 0u);
+    *reinterpret_cast<uint4*>(smem) = make_uint4(
+        mma::bf16x2_to_f16x2(v.x), mma::bf16x2_to_f16x2(v.y),
+        mma::bf16x2_to_f16x2(v.z), mma::bf16x2_to_f16x2(v.w));
 }
 TESSERA_FN void cp_commit() {}
 TESSERA_FN void cp_wait1() {}

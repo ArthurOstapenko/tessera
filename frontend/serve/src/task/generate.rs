@@ -1,24 +1,22 @@
 //! Text generation, batched over slots and ranks.
 
 use super::intake::{Arrival, Feed, Wake, Waker};
+pub(super) use super::repack_target;
 use super::tune::{Asked, Tuner, prepare, reopen};
 use super::{Entry, Flag, Load, Pick, phase};
 use crate::ranks::Links;
 use crate::start::Options;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Instant;
-use tessera_bundle::{ChatConfig, Weights};
-use tessera_chat::Chat;
+use tessera_bundle::{Pager, Weights};
 use tessera_engine::kv::KvConfig;
 use tessera_engine::note;
 use tessera_engine::progress::{Progress, Unit};
 use tessera_engine::turns::{Seated, Turn};
 use tessera_engine::{
-    ActMode, Batch, Engine, Error, Fair, Graph, Parked, Pins, PleConfig, PleStore,
+    Batch, Engine, Error, Fair, Graph, Parked, Pins, PleConfig, PleStore, Recipe, Settings, Steps,
 };
-use tessera_engine::{Recipe, Settings, Steps};
-use tessera_tasks::api::{Params, Score, Tune};
-use tessera_tasks::scopes::think_limit;
+use tessera_tasks::api::{Score, Tune};
 use tessera_tasks::{AudioTower, Generate, Guides, Job, Queued, Steer, VisionTower};
 use tessera_tokenize::hf::Hf;
 
@@ -123,7 +121,10 @@ pub(super) fn apply_host_tier(
     };
     let vram_cap = budget_w.saturating_sub(min_kv.saturating_mul(kv_w)) / idx_w;
     let ram_bytes = explicit_ram.unwrap_or(DEFAULT_RAM_CAP);
-    let row_bytes = recipe.pins.kept.bytes(kv_w).max(1) as u64;
+    let native_bf16 = tessera_engine::sizer::platform(settings)
+        .lower()
+        .native_bf16();
+    let row_bytes = recipe.pins.estimated_kept(native_bf16).bytes(kv_w).max(1) as u64;
     let ram_cap = (ram_bytes / row_bytes).min(usize::MAX as u64) as usize;
     // Lowering sizes dense index buffers to at least `max_model_len`.
     let cap = full
@@ -210,12 +211,12 @@ fn attach(o: &Options, cfg: Option<KvConfig>, eng: &mut Engine) -> Result<bool, 
 
 /// Applies any `--kv-dtype` override to `pins`.
 pub(super) fn kv_pin(options: &Options, pins: Pins) -> Pins {
-    match options
-        .kv_dtype
-        .as_deref()
-        .and_then(tessera_engine::form::named)
-    {
-        Some(form) => pins.kept(form),
+    match options.kv_dtype.as_deref() {
+        Some("native") => pins.native_kept(),
+        Some(name) => match tessera_engine::form::named(name) {
+            Some(form) => pins.kept(form),
+            None => pins,
+        },
         None => pins,
     }
 }
@@ -228,9 +229,7 @@ pub(super) fn draft_recipe(o: &Options, pins: Pins, mut base: Recipe) -> Recipe 
         Some("int4") => pins.kept(tessera_engine::form::FP8_FORM),
         _ => kv_pin(o, pins),
     };
-    if base.pins.act_mode == ActMode::Default {
-        base.pins = base.pins.native_activations();
-    }
+    base.pins = base.pins.default_native();
     let mut r = dtyped(o, base);
     if keep {
         tessera_engine::keep_bf16_kept(&mut r);
@@ -255,23 +254,7 @@ pub(crate) fn lowering(options: &Options, pins: Option<Pins>) -> Recipe {
         recipe.pins = base;
     } else if recipe.pins.weights.name() == "f32" && recipe.pins.named.is_empty() {
         // Keep checkpoint weight forms when recipe overrides float pins.
-        let over = recipe.pins;
-        recipe.pins = base;
-        if over.act_mode == ActMode::Native {
-            recipe.pins = recipe.pins.native_activations();
-        } else if over.act_mode == ActMode::Pinned || over.activations.name() != "f32" {
-            recipe.pins = recipe.pins.activations(over.activations);
-        }
-        if over.kept.name() != "f32" {
-            recipe.pins = recipe.pins.kept(over.kept);
-        }
-        if over.outputs.name() != "f32" {
-            recipe.pins = recipe.pins.outputs(over.outputs);
-        }
-        for (site, form) in over.sites {
-            recipe.pins = recipe.pins.site(site, form);
-        }
-        recipe.pins.spots.extend(over.spots);
+        recipe.pins = base.override_floats(recipe.pins);
     } else {
         for (pat, form) in base.named {
             if pat.contains("overlay") {
@@ -282,10 +265,7 @@ pub(crate) fn lowering(options: &Options, pins: Option<Pins>) -> Recipe {
     if let Some(form) = options.lower_kept {
         recipe.pins = recipe.pins.kept(form);
     }
-    if recipe.pins.act_mode == ActMode::Default {
-        recipe.pins = recipe.pins.native_activations();
-    }
-    recipe.pins = kv_pin(options, recipe.pins);
+    recipe.pins = kv_pin(options, recipe.pins.default_native());
     if let Some(tokens) = options.kv_cache_tokens {
         recipe.share_kept(tokens);
     }
@@ -450,20 +430,23 @@ pub(super) fn check_lowering(
     if show {
         let fell = phase(&o.progress, "check lowering", |_| {
             let mut fell = false;
-            match engine.lowering_report(1) {
+            let mut check = |name, rows, res: Result<tessera_engine::Report, Error>| match res {
                 Ok(report) => {
                     fell |= report.has_fallbacks();
                     if let Some(text) = report.notice(o.explain_lowering, "--explain-lowering") {
                         o.progress.note(&text);
                     }
+                    Ok(())
                 }
-                Err(e) if checking => {
-                    return Err(format!(
-                        "offline lowering failed (phase=decode, rows=1, context=1): {e}"
-                    ));
+                Err(e) if checking => Err(format!(
+                    "offline lowering failed (phase={name}, rows={rows}, context={rows}): {e}"
+                )),
+                Err(e) => {
+                    note!(o.progress, "warning: {name} lowering report failed: {e}");
+                    Ok(())
                 }
-                Err(e) => note!(o.progress, "warning: lowering report failed: {e}"),
-            }
+            };
+            check("decode", 1, engine.lowering_report(1))?;
             if o.explain_lowering
                 && let Some(rows) = extra_rows
                 && rows > 1
@@ -474,18 +457,7 @@ pub(super) fn check_lowering(
             // A prefill step off the fast path runs far slower.
             match engine.prefill_report(chunk) {
                 Ok(_) if chunk == 1 => {}
-                Ok(report) => {
-                    fell |= report.has_fallbacks();
-                    if let Some(text) = report.notice(o.explain_lowering, "--explain-lowering") {
-                        o.progress.note(&text);
-                    }
-                }
-                Err(e) if checking => {
-                    return Err(format!(
-                        "offline lowering failed (phase=prefill, rows={chunk}, context={chunk}): {e}"
-                    ));
-                }
-                Err(e) => note!(o.progress, "warning: prefill lowering report failed: {e}"),
+                res => check("prefill", chunk, res)?,
             }
             Ok(fell)
         })?;
@@ -536,32 +508,6 @@ pub(super) fn check_lowering(
     warming.finish();
     engine.building(o.progress.root());
     Ok(())
-}
-
-/// The chat template and reply parser `config` declares.
-pub(super) fn chat(
-    config: Option<&ChatConfig>,
-    o: &Options,
-    tokenizer: &Hf,
-) -> Result<Chat, String> {
-    let chat = match config {
-        Some(c) => Chat::from_config(&c.dir, &c.text).map_err(|e| e.to_string())?,
-        None => Chat::default(),
-    };
-    if let Some(effort) = o.default_effort.as_deref() {
-        let bad = format!("--default-reasoning-effort {effort}");
-        chat.check_effort(effort)
-            .map_err(|e| format!("{bad}: {e}"))?;
-    }
-    if let Some(budget) = o.default_thinking_budget {
-        let params = Params {
-            thinking_budget: Some(budget),
-            ..Params::default()
-        };
-        think_limit(chat.response.as_ref(), tokenizer, &params)
-            .map_err(|e| format!("--default-thinking-budget {budget}: {e}"))?;
-    }
-    Ok(chat)
 }
 
 /// Guides under `--guided`, sized by the engine's mask port.
@@ -641,16 +587,16 @@ pub(super) fn seated(
 struct Source<'a> {
     o: &'a Options,
     graph: Graph,
-    weights: Weights,
+    weights: &'a Weights,
     recipe: Recipe,
     settings: Settings,
     ple: Option<PleConfig>,
 }
 
 impl Source<'_> {
-    /// Opens the engine and loads every weight. Gives `kv_ready`'s flag.
-    fn engine(&self, links: Option<Links>, p: &Progress) -> Result<Opened, String> {
-        self.engine_as(&self.recipe, links, p)
+    /// Opens the engine, deferring weight paging when `lazy`.
+    fn engine(&self, links: Option<Links>, p: &Progress, lazy: bool) -> Result<Opened, String> {
+        self.engine_as(&self.recipe, links, p, lazy)
     }
 
     /// As `engine`, under `recipe`. Checks `--prefix-marks`, so retunes roll back.
@@ -659,6 +605,7 @@ impl Source<'_> {
         recipe: &Recipe,
         links: Option<Links>,
         progress: &Progress,
+        lazy: bool,
     ) -> Result<Opened, String> {
         let o = self.o;
         let at = (recipe, &self.settings);
@@ -674,13 +621,19 @@ impl Source<'_> {
             }
             engine.set_ple(store);
         }
-        let shares: Vec<_> = (0..count).map(|at| engine.share(at)).collect();
-        let shares = |at: u32| shares[at as usize];
-        let take = |at, w: &_| engine.load_weight(at, w);
-        let loading = (self.weights).each_counted(progress, count, shares, take);
-        loading.map_err(|e| e.to_string())?;
+        if !lazy {
+            self.weights
+                .load_engine(&mut engine, progress, count)
+                .map_err(|e| e.to_string())?;
+        }
         // Any rank's KV failure fails every rank's sync.
         let kv_on = kv_ready(o, &self.settings, &mut engine, progress)?;
+        if lazy && o.ranks.follows() {
+            self.weights
+                .load_engine(&mut engine, progress, count)
+                .map_err(|e| e.to_string())?;
+            ready_ranks(o, &mut engine, progress)?;
+        }
         let reuse = o.given.contains_key("--reuse-prefix") || kv_on;
         if o.given.contains_key("--prefix-marks") && !(reuse && engine.marks_fit()) {
             return Err("--prefix-marks needs --reuse-prefix and dense one-rank state".into());
@@ -694,27 +647,39 @@ impl Source<'_> {
         // A rank that fails drops its links, failing every rank.
         let open = |r: &Recipe| {
             let links = o.ranks.rejoin(&self.settings, r)?;
-            self.engine_as(r, links, &Progress::default())
+            self.engine_as(r, links, &Progress::default(), false)
         };
         reopen(&self.recipe, recipe, open)
     }
 
     /// Waits for room, loads, and tells the seat the cost.
-    fn enter(&self, seat: &Seated, links: Option<Links>, p: &Progress) -> Result<Opened, String> {
+    fn enter(
+        &self,
+        seat: &Seated,
+        links: Option<Links>,
+        p: &Progress,
+        lazy: bool,
+    ) -> Result<Opened, String> {
         while seat.next() != Turn::Load {}
         for warning in tessera_engine::pressure(&self.settings).warnings() {
             p.note(&warning);
         }
         let start = Instant::now();
-        let (engine, kv_on) = self.engine(links, p)?;
+        let (engine, kv_on) = self.engine(links, p, lazy)?;
         let seconds = start.elapsed().as_secs_f64();
         seat.loaded(engine.bytes(), seconds, engine.memory());
         let name = self.o.name.as_deref().unwrap_or("model");
+        let tail = if lazy && !self.o.ranks.follows() {
+            "paging weights in background"
+        } else {
+            "ready"
+        };
         note!(
             p,
-            "{name} on {}: loaded in {seconds:.1} s (activations {})",
+            "{name} on {}: {tail} in {seconds:.1} s (activations {}, kv {})",
             engine.device(),
-            engine.activations()
+            engine.activations(),
+            engine.kept()
         );
         Ok((engine, kv_on))
     }
@@ -734,6 +699,8 @@ fn serve(
     jobs: &mut Feed<Job>,
     seat: &Seated,
     tuner: Option<&Tuner>,
+    pager: &mut Option<Pager<'_>>,
+    ranked: bool,
 ) -> Result<Stopped, String> {
     let park = |b: Batch| b.park().map_err(|e| e.to_string());
     loop {
@@ -749,41 +716,13 @@ fn serve(
         for (request, sink) in jobs.ready(batch.busy()) {
             batch.submit(request, sink);
         }
+        if Pager::advance(pager, &mut batch, ranked).map_err(|e| e.to_string())? {
+            seat.stepped((true, batch.running()), batch.bytes());
+            continue;
+        }
         batch.step().map_err(|e| e.to_string())?;
         seat.stepped((batch.busy(), batch.running()), batch.bytes());
     }
-}
-
-/// Applies overlays, then repacks target weights for dtype overrides.
-pub(super) fn repack_target(
-    load: &Load,
-    bundle: tessera_bundle::Bundle,
-) -> Result<tessera_bundle::Bundle, String> {
-    let cfg = load.options.overlay_config()?;
-    if !cfg.overlays.is_empty() && !load.options.ranks.follows() {
-        note!(load.options.progress, "overlays: {}", cfg.describe());
-    }
-    let wd = load.given("--weight-dtype");
-    let hd = load.options.head_dtype.as_deref();
-    if wd.is_none() && hd.is_none() {
-        return tessera_bundle::apply_overlays(bundle, &cfg.overlays).map_err(|e| e.to_string());
-    }
-    let (pre, post): (Vec<_>, Vec<_>) = cfg
-        .overlays
-        .into_iter()
-        .partition(|s| s.apply != tessera_bundle::Apply::Graph);
-    let bundle = tessera_bundle::apply_overlays(bundle, &pre).map_err(|e| e.to_string())?;
-    let parts = if load.options.ranks.alone() {
-        tessera_engine::Parts::even(1)
-    } else {
-        match load.options.ranks.parts() {
-            [] => tessera_engine::Parts::even(load.options.ranks.count()),
-            p => tessera_engine::Parts(p.to_vec()),
-        }
-    };
-    let bundle = tessera_bundle::repack_weights(bundle, wd, hd, &parts, load.options.ranks.moe())
-        .map_err(|e| e.to_string())?;
-    tessera_bundle::apply_overlays(bundle, &post).map_err(|e| e.to_string())
 }
 
 /// Model config overrides with any `--vision-path` or `TESSERA_VISION_PATH`.
@@ -869,22 +808,29 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     if recipe.config.is_none() {
         recipe.config = loaded.config.clone();
     }
+    let lazy = Pager::eligible(settings.reads, &loaded.weights, load.on("--tune"));
+    let weights = loaded.weights;
     let mut source = Source {
         o,
         graph: loaded.graph,
-        weights: loaded.weights,
+        weights: &weights,
         recipe,
         settings: settings.clone(),
         ple: loaded.ple,
     };
     let seat = load.seat();
-    let (mut engine, mut kv_on) = source.enter(&seat, links, &o.progress)?;
+    let (mut engine, mut kv_on) = source.enter(&seat, links, &o.progress, lazy)?;
     check_lowering(o, &mut engine, (o.slots > 1).then(|| o.slots.min(4)))?;
     if o.ranks.follows() {
         load.ready();
         return follow(&mut source, engine);
     }
-    let chat = chat(loaded.chat.as_ref(), o, &loaded.tokenizer)?;
+    let chat = tessera_tasks::open_chat(
+        loaded.chat.as_ref(),
+        o.default_effort.as_deref(),
+        o.default_thinking_budget,
+        &loaded.tokenizer,
+    )?;
     let (vision, audio) = open_towers(o, loaded.vision, loaded.audio, &settings)?;
     let mut generate = Generate {
         steer: Steer::Guided(guides(load, &engine, &loaded.tokenizer, &loaded.stop)?),
@@ -912,18 +858,33 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let marks = load.count("--prefix-marks", 0).saturating_mul(1 << 20);
     let mut jobs = seated(load, generate, scores, Waker::Seat(seat.asker()), tune);
     let mut parked = Parked::default();
+    let mut pending = lazy;
+    let ranked = !o.ranks.alone();
     loop {
-        let mut batch = Batch::resumed(&mut engine, Box::new(Fair), parked);
-        if let Some(rows) = o.max_batch_rows {
-            batch.budget(rows);
-        }
-        if load.on("--reuse-prefix") || kv_on {
-            batch.reuse();
-        }
-        if marks > 0 {
-            batch.mark_prefixes(marks);
-        }
-        let stopped = serve(batch, &mut jobs, &seat, tuner.as_deref())?;
+        let count = source.graph.weights.len() as u32;
+        let stopped = std::thread::scope(|scope| {
+            let mut pager = Pager::spawn_for(scope, pending, &weights, &engine, &o.progress, count);
+            let mut batch = Batch::resumed(&mut engine, Box::new(Fair), parked);
+            if let Some(rows) = o.max_batch_rows {
+                batch.budget(rows);
+            }
+            if load.on("--reuse-prefix") || kv_on {
+                batch.reuse();
+            }
+            if marks > 0 {
+                batch.mark_prefixes(marks);
+            }
+            let res = serve(
+                batch,
+                &mut jobs,
+                &seat,
+                tuner.as_deref(),
+                &mut pager,
+                ranked,
+            );
+            pending = pager.is_some();
+            res
+        })?;
         let start = Instant::now();
         let stopped = match (stopped, &tuner) {
             (Stopped::Retune(held, asked), Some(tuner)) => match agreed(&mut engine, &asked)? {
@@ -955,6 +916,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         (engine, kv_on) = match (stopped, &tuner) {
             (Stopped::Retune(held, asked), Some(tuner)) => {
                 parked = held;
+                pending = false;
                 let (opened, now, failed) = source.reload(asked.recipe)?;
                 let (seconds, engine) = (start.elapsed().as_secs_f64(), &opened.0);
                 tuner.loaded(engine, &now, seconds, failed);
@@ -965,7 +927,8 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
             (Stopped::Left(held) | Stopped::Retune(held, _), _) => {
                 parked = held;
                 seat.left();
-                source.enter(&seat, None, &Progress::default())?
+                pending = lazy;
+                source.enter(&seat, None, &Progress::default(), lazy)?
             }
         };
         if let Some(tuner) = &tuner {

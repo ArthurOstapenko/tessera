@@ -2,17 +2,21 @@
 
 use super::admit::Headroom;
 use super::mode::Lone;
-use super::{BatchCore, BatchMtp, RoundHost};
+use super::{BatchCore, BatchMtp, DEFAULT_SLICES, RoundHost};
+use crate::suffix::SuffixCfg;
 use tessera_engine_comm::{Reader, Writer};
 use tessera_engine_hooks::spec_len::LoadDepth;
 
 // Admit headroom, solo mode, then rounds between MTP depth probes.
-tessera_lower::knob_table! {
+tessera_knobs::knob_table! {
     kernel "spec" as SpecKnobs;
     headroom_rows = Headroom::DEFAULT_ROWS, knob 0..=1_048_576;
     solo_least = Lone::DEFAULT_LEAST, knob 1..=65_536;
     tail_answers = Lone::DEFAULT_NEAR, knob 0..=4_096;
     depth_probe = LoadDepth::DEFAULT_PROBE, knob 0..=u64::MAX;
+    suffix_min = SuffixCfg::DEFAULT_MIN, knob 0..=64;
+    suffix_max = SuffixCfg::DEFAULT_MAX, knob 0..=u64::MAX;
+    prefill_slices = DEFAULT_SLICES, knob 1..=64;
 }
 
 /// Reads `kernel:name` from the recipe of the target.
@@ -24,11 +28,15 @@ impl BatchCore<'_> {
         if let Some(rows) = knob("batch", "rows") {
             self.prefill_chunk = rows.max(1);
         }
+        if let Some(slices) = knob("spec", "prefill_slices") {
+            self.prefill_slices = slices.clamp(1, 64);
+        }
         let percent = |name| knob("kv", name).unwrap_or(200);
         self.pool = [percent("grow_percent"), percent("keep_percent")];
         if let Some(rows) = knob("spec", "headroom_rows") {
             self.admit = Box::new(Headroom { rows });
         }
+        self.suffix = SuffixCfg::from_knob(knob);
     }
 
     /// `pages` grown by `kv:grow_percent`, doubled by default.
@@ -68,6 +76,7 @@ pub(crate) struct Policy {
     pub lone: Lone,
     /// The MTP depth probe interval, zero when off or absent.
     pub probe: usize,
+    pub suffix: SuffixCfg,
 }
 
 impl Policy {
@@ -81,6 +90,7 @@ impl Policy {
             pool: core.pool,
             lone,
             probe,
+            suffix: core.suffix,
         }
     }
 
@@ -95,6 +105,7 @@ impl Policy {
         let core = host.core();
         core.prefill_chunk = self.chunk;
         core.pool = self.pool;
+        core.suffix = self.suffix;
     }
 
     pub(crate) fn encode(&self, w: &mut Writer) {
@@ -106,22 +117,23 @@ impl Policy {
             self.lone.least,
             self.lone.near,
             self.probe,
+            self.suffix.min_len,
+            self.suffix.max_k,
         ];
         w.u64s(&words.map(|v| v as u64));
     }
 
     pub(crate) fn decode(r: &mut Reader) -> Option<Self> {
-        let words = r.u64s()?;
-        let &[chunk, grow, keep, least, near, probe] = words.as_slice() else {
-            return None;
-        };
-        let [chunk, grow, keep, least, near, probe] =
-            [chunk, grow, keep, least, near, probe].map(|v| v as usize);
+        let [chunk, grow, keep, least, near, probe, min_len, max_k] =
+            <[u64; 8]>::try_from(r.u64s()?.as_slice())
+                .ok()?
+                .map(|v| v as usize);
         Some(Self {
             chunk,
             pool: [grow, keep],
             lone: Lone { least, near },
             probe,
+            suffix: SuffixCfg { min_len, max_k },
         })
     }
 }

@@ -9,6 +9,7 @@ pub use crate::gate_down::{GateDown, gate_down};
 pub use crate::hc_mix::{HcMix, HcPart, hc_mix};
 pub use crate::hc_post::{HcInject, HcPost, hc_post};
 pub use crate::hyper::{Hyper, hyper};
+pub use crate::matmul::{Matmul, Routed, matmul, routed_spec};
 pub use crate::matvec::{GdnAb, Multi, Swiglu, gdn_ab, multi, swiglu};
 pub use crate::mix::{RmsMix, rms_mix};
 pub use crate::narrow::{Narrow, NarrowEpi, narrow};

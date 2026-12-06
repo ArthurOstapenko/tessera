@@ -9,7 +9,7 @@ fn strip_reshapes(tree: &Tree, mut t: T) -> T {
 use tessera_codegen::prelude::*;
 use tessera_graph::{Act, Op, Stage, View};
 use tessera_lower::form::{Load as Stored, plain, writable};
-use tessera_lower::{Draft, Extent, Kernel, Source, T, Term, Tree};
+use tessera_lower::{Draft, Extent, Kernel, Load, Source, T, Term, Tree};
 
 /// Vectorized elements handled per thread.
 const WIDE: usize = 4;
@@ -228,6 +228,15 @@ fn hc_post(
     accepts = hc_pre_accepts,
     emits = hc_pre_emits,
     emits_at = hc_pre_emits_at,
+    load = Some(gated_load(
+        self.outer.most(),
+        [self.count, self.inner, 2],
+        [self.x_form, self.m_form, self.out_form],
+    )),
+    load_key = tessera_lower::load_key((
+        (self.outer.most(), self.count, self.inner),
+        (self.x_form.name(), self.out_form.name()),
+    )),
     source = hc_pre_source,
 )]
 struct HcPreMix {
@@ -290,6 +299,15 @@ fn hc_pre_source(k: &HcPreMix) -> Source {
     accepts = hc_head_accepts,
     emits = hc_head_emits,
     source = hc_head_source,
+    load = Some(gated_load(
+        self.outer.most(),
+        [self.count, self.inner, 1],
+        [self.x_form, self.m_form, self.out_form],
+    )),
+    load_key = tessera_lower::load_key((
+        (self.outer.most(), self.count, self.inner),
+        (self.x_form.name(), self.out_form.name()),
+    )),
 )]
 struct HcHeadMix {
     pub outer: Extent,
@@ -301,6 +319,22 @@ struct HcHeadMix {
     pub s_form: &'static dyn Stored,
     pub b_form: &'static dyn Stored,
     pub out_form: &'static dyn Stored,
+}
+
+/// A gated sum over `count` slots, `gates` gates each.
+fn gated_load(
+    outer: usize,
+    [count, inner, gates]: [usize; 3],
+    [x, m, out]: [&dyn Stored; 3],
+) -> Load {
+    let wide = if inner.is_multiple_of(WIDE) { WIDE } else { 1 };
+    let mut load = tessera_kernels::mean::sweep(outer * inner / wide, 256, count as f64, wide);
+    (load.trip.float, load.trip.special) = ((wide + 2) as f64, 2.0);
+    (load.trip.width, load.flight) = (x.bytes(wide) as f64, x.bytes(wide) as f64);
+    let slots = outer * count;
+    load.reads = vec![x.bytes(slots * inner) as f64, m.bytes(slots * gates) as f64];
+    load.written = out.bytes(outer * inner) as f64;
+    load
 }
 
 fn hc_head_accepts(k: &HcHeadMix, input: usize, form: &dyn Stored) -> bool {

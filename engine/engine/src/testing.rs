@@ -1,14 +1,9 @@
 //! Helpers for tests that open engines on small graphs.
 
 use crate::comm::{Sockets, Transport};
-use crate::{
-    Batch, Engine, Event, Fair, Place, PleConfig, PleRowFormat, PleShard, PleTable, Recipe,
-    Request, Row,
-};
-use std::io::Write;
-use std::path::PathBuf;
+use crate::{Batch, Engine, Event, Fair, Place, PleConfig, Recipe, Request, Row};
 use std::time::Duration;
-use tessera_graph::{Bf16, E4M3, Graph, Parts};
+use tessera_graph::{Graph, Parts};
 use tessera_interp::Tensor;
 use tessera_lower::{Cluster, Pick, Settings, Weight};
 use tessera_testkit::{Noise, tcp_pair, tcp_timeouts, weights};
@@ -194,76 +189,10 @@ pub fn argmax_rows(logits: &[f32], vocab: usize) -> Vec<u32> {
         .collect()
 }
 
+pub use tessera_engine_hooks::ple::engram_tables;
+
 /// A small single-table PLE file and its config.
 pub fn ple_table() -> (std::path::PathBuf, PleConfig) {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = tessera_testkit::scratch(&format!("{}-ple-test", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join(format!("ple-{id}.bin"));
-    let rows = 128usize;
-    let row_dim = 1usize;
-    let mut bytes = Vec::with_capacity(rows * row_dim * 2);
-    for r in 0..rows {
-        let v = ((r as f32) * 0.037).sin() * 0.2;
-        bytes.extend_from_slice(&Bf16::from(v).0.to_le_bytes());
-    }
-    let mut f = std::fs::File::create(&path).unwrap();
-    f.write_all(&bytes).unwrap();
-    let table = PleTable {
-        shards: vec![PleShard::new(path.clone(), 0, rows as u64)],
-        format: PleRowFormat::Bf16,
-        multipliers: vec![100003, 200003, 300007],
-        offsets: (0..16).map(|h| h * 8).collect(),
-        vocab_sizes: vec![8; 16],
-        token_map: None,
-    };
-    let cfg = PleConfig::single(table, 15, row_dim, 64);
-    (path, cfg)
-}
-
-/// Writes `n_tables` Engram PLE tables into `dir`.
-pub fn engram_tables(dir: &std::path::Path, n_tables: usize) -> PleConfig {
-    std::fs::create_dir_all(dir).unwrap();
-    let row_dim = 4usize;
-    let stride = 128usize;
-    let heads = 4usize;
-    let vocab_sizes = vec![7i64, 11, 13, 17];
-    let mut offsets = Vec::with_capacity(heads);
-    let mut total_rows = 0i64;
-    for &v in &vocab_sizes {
-        offsets.push(total_rows);
-        total_rows += v;
-    }
-    let mut tables = Vec::with_capacity(n_tables);
-    for t in 0..n_tables {
-        let path: PathBuf = dir.join(format!("engram_{t}.bin"));
-        let mut raw = vec![0u8; total_rows as usize * stride];
-        for r in 0..total_rows as usize {
-            let off = r * stride;
-            let scale = Bf16::from(0.05 + (r % 7) as f32 * 0.02 + t as f32 * 0.01);
-            for d in 0..row_dim {
-                let v = (((r * 13 + d * 5 + t * 3) % 29) as f32 - 14.0) * 0.25;
-                raw[off + d] = E4M3::from(v).0;
-            }
-            raw[off + row_dim..off + row_dim + 2].copy_from_slice(&scale.0.to_le_bytes());
-        }
-        std::fs::write(&path, &raw).unwrap();
-        let token_map: Vec<i32> = (0..32).map(|i| (i * 3 + t as i32) % 23).collect();
-        tables.push(PleTable {
-            shards: vec![PleShard::new(path, 0, total_rows as u64)],
-            format: PleRowFormat::Fp8RowScale { stride },
-            multipliers: vec![101 + t as i64 * 2, 211 + t as i64 * 2, 307 + t as i64 * 2],
-            offsets: offsets.clone(),
-            vocab_sizes: vocab_sizes.clone(),
-            token_map: Some(token_map),
-        });
-    }
-    PleConfig {
-        tables,
-        pad_token: 31,
-        stop_at_eos: false,
-        row_dim,
-        cache_rows: 16,
-    }
+    tessera_engine_hooks::ple::ple_table_in(&dir)
 }

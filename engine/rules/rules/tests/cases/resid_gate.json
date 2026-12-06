@@ -595,6 +595,35 @@
     "want": {"decline": "cuda_rgn_pf_"}
   },
   {
+    "name": "norm_scoped_in",
+    "graph": {"gate": {"branch": "add", "weights": false, "scaled": false, "width": 8192, "max_rows": 64, "eps": 1e-12, "post_norm": "weighted", "out_norm": "weighted", "swap_add": false, "outputs": ["out", "x"]}},
+    "sizes": {"Rows": 16},
+    "platform": {"mock": {"backend": "cuda", "arch": "sm_120", "name": "", "units": 128, "bandwidth": 273000000000.0}},
+    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "exact",
+    "knobs": ["cuda_resid_gate_norm:min_rows=24,rows=16..16,chip=sm_120"],
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"decline": "cuda_rgn_pf_"}
+  },
+  {
+    "name": "norm_scoped_out",
+    "graph": {"gate": {"branch": "add", "weights": false, "scaled": false, "width": 8192, "max_rows": 64, "eps": 1e-12, "post_norm": "weighted", "out_norm": "weighted", "swap_add": false, "outputs": ["out", "x"]}},
+    "sizes": {"Rows": 16},
+    "platform": {"mock": {"backend": "cuda", "arch": "sm_120", "name": "", "units": 128, "bandwidth": 273000000000.0}},
+    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "exact",
+    "knobs": ["cuda_resid_gate_norm:min_rows=24,rows=32..32,chip=sm_120"],
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"pick": {"kernel": "cuda_add_post_resid_gate_norm_save", "entry": "cuda_rgn_pf_t2_add_f32"}},
+    "tol": {"abs": 0.0001, "peak": 0.0}
+  },
+  {
     "name": "norm_too_wide",
     "graph": {"gate": {"branch": "one", "weights": false, "scaled": false, "width": 8200, "max_rows": 64, "eps": 1e-06, "post_norm": "weighted", "out_norm": "weighted", "swap_add": false, "outputs": ["out", "x"]}},
     "sizes": {"Rows": 16},
@@ -1002,6 +1031,35 @@
     "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"decline": "cuda_rgn_small_"}
+  },
+  {
+    "name": "small_scoped_in",
+    "graph": {"gate": {"branch": "add", "weights": false, "scaled": false, "width": 8192, "max_rows": 16, "eps": 1e-06, "post_norm": "bare", "out_norm": "weighted", "swap_add": false, "outputs": ["out", "x"]}},
+    "sizes": {"Rows": 2},
+    "platform": {"mock": {"backend": "cuda", "arch": "sm_121", "name": "", "units": 48, "bandwidth": 273000000000.0}},
+    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "exact",
+    "knobs": ["cuda_resid_gate_small:max_rows=1,rows=2..2,chip=sm_121"],
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"decline": "cuda_rgn_small_"}
+  },
+  {
+    "name": "small_scoped_out",
+    "graph": {"gate": {"branch": "add", "weights": false, "scaled": false, "width": 8192, "max_rows": 16, "eps": 1e-06, "post_norm": "bare", "out_norm": "weighted", "swap_add": false, "outputs": ["out", "x"]}},
+    "sizes": {"Rows": 2},
+    "platform": {"mock": {"backend": "cuda", "arch": "sm_121", "name": "", "units": 48, "bandwidth": 273000000000.0}},
+    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "exact",
+    "knobs": ["cuda_resid_gate_small:max_rows=1,rows=16..16,chip=sm_121"],
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"pick": {"kernel": "cuda_add_post_resid_gate_norm_save", "entry": "cuda_rgn_small_t1_gen_f32"}},
+    "tol": {"abs": 0.0001, "peak": 0.0}
   },
   {
     "name": "small_wide_f32",

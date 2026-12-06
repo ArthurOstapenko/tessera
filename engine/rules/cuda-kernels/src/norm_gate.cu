@@ -1,19 +1,39 @@
-// Zero-shared-memory fused RMSNorm * gate(z) CUDA kernels.
+// Zero-shared-memory fused RMSNorm * gate(z) CUDA/HIP kernels.
 
 #include <tessera/1/core>
 
 using namespace tessera;
 
-#if defined(TESSERA_CUDA)
+#if defined(TESSERA_CUDA) || defined(TESSERA_HIP)
+
+#if defined(TESSERA_HIP)
+#define NG_W1_THREADS 32
+#define NG_W4_THREADS 128
+#if defined(NG_WAVES)
+#define NG_BOUNDS(TH, MG) __launch_bounds__(TH) __attribute__((amdgpu_waves_per_eu(NG_WAVES, 16)))
+#else
+#define NG_BOUNDS(TH, MG) __launch_bounds__(TH)
+#endif
+#define ng_ldg(p) (*(p))
+#define ng_ldcs(p) (*(p))
+#else
+#define NG_BOUNDS(TH, MG) __launch_bounds__(TH, MG)
+#define ng_ldg(p) __ldg(p)
+#define ng_ldcs(p) __ldcs(p)
+#endif
 
 namespace {
 
 TESSERA_FN float ng_warp_reduce(float val) {
+#if defined(TESSERA_CUDA)
 #pragma unroll
     for (u32 delta = 16u; delta > 0u; delta >>= 1u) {
         val += __shfl_xor_sync(0xffffffffu, val, static_cast<int>(delta));
     }
     return val;
+#else
+    return prim::wave_sum_f32(val);
+#endif
 }
 
 TESSERA_FN float ng_maxf(float a, float b) {
@@ -23,7 +43,11 @@ TESSERA_FN float ng_maxf(float a, float b) {
 TESSERA_FN float ng_warp_max(float val) {
 #pragma unroll
     for (u32 delta = 16u; delta > 0u; delta >>= 1u) {
+#if defined(TESSERA_CUDA)
         val = ng_maxf(val, __shfl_xor_sync(0xffffffffu, val, static_cast<int>(delta)));
+#else
+        val = ng_maxf(val, prim::wave_xor_f32(val, delta));
+#endif
     }
     return val;
 }
@@ -45,18 +69,18 @@ TESSERA_FN float4 ng_unpack_bf16x4(uint2 packed) {
         prim::from_bf16(u16(packed.y >> 16u)));
 }
 
-TESSERA_FN float4 ng_load4(const void* p, u64 off, bool bf16) {
+TESSERA_FN float4 ng_load4(const void* p, u64 off, bool bf16, bool cs = false) {
     if (bf16) {
-        return ng_unpack_bf16x4(*reinterpret_cast<const uint2*>(static_cast<const u16*>(p) + off));
+        return ng_unpack_bf16x4(cs ? ng_ldcs(reinterpret_cast<const uint2*>(static_cast<const u16*>(p) + off)) : *reinterpret_cast<const uint2*>(static_cast<const u16*>(p) + off));
     }
-    return *reinterpret_cast<const float4*>(static_cast<const float*>(p) + off);
+    return cs ? ng_ldcs(reinterpret_cast<const float4*>(static_cast<const float*>(p) + off)) : *reinterpret_cast<const float4*>(static_cast<const float*>(p) + off);
 }
 
 TESSERA_FN float4 ng_load_w4(const void* w, u32 col, bool bf16) {
     if (bf16) {
-        return ng_unpack_bf16x4(__ldg(reinterpret_cast<const uint2*>(static_cast<const u16*>(w) + col)));
+        return ng_unpack_bf16x4(ng_ldg(reinterpret_cast<const uint2*>(static_cast<const u16*>(w) + col)));
     }
-    return __ldg(reinterpret_cast<const float4*>(static_cast<const float*>(w) + col));
+    return ng_ldg(reinterpret_cast<const float4*>(static_cast<const float*>(w) + col));
 }
 
 TESSERA_FN void ng_store4(void* p, u64 off, float4 v, bool bf16) {
@@ -98,8 +122,8 @@ TESSERA_FN void ng_run_row(
 
     if (width == 128u) {
         u32 col = lane << 2u;
-        float4 xv = ng_load4(x, base + col, x_bf16);
-        float4 zv = ng_load4(z, base + col, z_bf16);
+        float4 xv = ng_load4(x, base + col, x_bf16, true);
+        float4 zv = ng_load4(z, base + col, z_bf16, true);
         float4 wv = ng_load_w4(w, col, w_bf16);
         float ss = fmaf(xv.x, xv.x, fmaf(xv.y, xv.y, fmaf(xv.z, xv.z, xv.w * xv.w)));
         float tot = ng_warp_reduce(ss);
@@ -156,7 +180,7 @@ TESSERA_FN void ng_run_row(
         if (pre != 0.0f) {
             xv = make_float4(xv.x / pre, xv.y / pre, xv.z / pre, xv.w / pre);
         }
-        float4 zv = ng_load4(z, base + col, z_bf16);
+        float4 zv = ng_load4(z, base + col, z_bf16, true);
         float4 wv = ng_load_w4(w, col, w_bf16);
         ng_store4(out, base + col, ng_apply4(xv, wv, zv, inv, act_silu), o_bf16);
     }
@@ -165,7 +189,7 @@ TESSERA_FN void ng_run_row(
 }  // namespace
 
 #define NG_ENTRY(NAME, WARPS, TH, MG, XB, WB, ZB, OB)                                              \
-    extern "C" __global__ __launch_bounds__(TH, MG) void NAME(                                     \
+    extern "C" __global__ NG_BOUNDS(TH, MG) void NAME(                                             \
         const void* x, const void* w, const void* z, void* out, float eps, u32 rows, u32 width,    \
         u32 mode) {                                                                                \
         ng_run_row<WARPS>(x, w, z, out, eps, rows, width, mode & 1u, XB, WB, ZB, OB);              \
@@ -183,5 +207,7 @@ NG_ENTRY(ng_w4_mixed, 4u, NG_W4_THREADS, NG_W4_MIN_GROUPS, (mode & 2u) != 0u, (m
          (mode & 8u) != 0u, (mode & 16u) != 0u)
 
 #undef NG_ENTRY
+#undef NG_BOUNDS
+#undef ng_ldg
 
 #endif

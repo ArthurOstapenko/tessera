@@ -170,7 +170,7 @@ fn get_from(url: &str, token: Option<&str>, from: u64) -> Result<ureq::Response,
 
 /// Shared HTTP client reusing TLS roots and keep-alive pools.
 static AGENT: LazyLock<ureq::Agent> =
-    LazyLock::new(|| ureq::AgentBuilder::new().timeout_read(STALL).build());
+    LazyLock::new(|| tessera_http::client::builder().timeout_read(STALL).build());
 
 /// `url`, or a `range` of its bytes, timing out stalls.
 pub(crate) fn get_range(
