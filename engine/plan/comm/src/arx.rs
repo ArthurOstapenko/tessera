@@ -4,10 +4,12 @@ use crate::fabric::Fabric;
 use crate::pace::{Pace, Spinning, Step};
 use crate::pin::Pinning;
 use crate::pin_cpu;
-use crate::verbs::Engine;
+use crate::verbs::{Engine, Region};
+use crate::verbs_lane::{LaneEngine, SharedEngine};
 use crate::{Error, Transport};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
@@ -66,15 +68,16 @@ pub struct ArxMem {
     pub mesh: bool,
 }
 
-/// Pinned RDMA buffers with a dedicated proxy thread.
+/// Pinned RDMA buffers with dedicated proxy threads.
 pub struct ArxLink {
     mem: ArxMem,
     ctl: *const AtomicU64,
     fault: Arc<Mutex<Option<String>>>,
-    thread: Option<JoinHandle<()>>,
+    threads: Vec<JoinHandle<()>>,
+    _shared: Option<Arc<SharedEngine>>,
 }
 
-// The proxy thread owns the regions until drop joins it.
+// The proxy threads own the regions until drop joins them.
 unsafe impl Send for ArxLink {}
 
 impl ArxLink {
@@ -83,7 +86,7 @@ impl ArxLink {
     pub const DIRECT_SLOT_BYTES: usize = DIRECT_SLOT_BYTES;
     pub const SLOT_BYTES: usize = SLOT_BYTES;
 
-    /// Connects RDMA lanes over pinned memory and spawns the proxy.
+    /// Connects RDMA lanes over pinned memory and spawns proxy threads.
     pub fn connect(
         rank: u32,
         ranks: u32,
@@ -119,21 +122,45 @@ impl ArxLink {
         };
         let ctl = engine.regions[3].base as *const AtomicU64;
         let fault = Arc::new(Mutex::new(None));
-        let shared = Arc::clone(&fault);
-        let ready = Arc::new(AtomicBool::new(false));
-        let ready_tx = Arc::clone(&ready);
-        let thread = thread::Builder::new()
-            .name(format!("arx-proxy-{rank}"))
-            .spawn(move || run_proxy(engine, shared, ready_tx))?;
-        while !ready.load(Ordering::Acquire) {
-            thread::yield_now();
-        }
-        Ok(Self {
+        let mut link = Self {
             mem,
             ctl,
-            fault,
-            thread: Some(thread),
-        })
+            fault: Arc::clone(&fault),
+            threads: Vec::new(),
+            _shared: None,
+        };
+        match LaneEngine::split(engine) {
+            Ok((workers, shared)) => {
+                link._shared = Some(shared);
+                let count = workers.len();
+                let sync = Arc::new(LaneSync::new(count, fault));
+                let ready = Arc::new(AtomicUsize::new(0));
+                for worker in workers {
+                    let lane = worker.lane();
+                    let sync_tx = Arc::clone(&sync);
+                    let ready_tx = Arc::clone(&ready);
+                    let handle = thread::Builder::new()
+                        .name(format!("arx-proxy-{rank}-l{lane}"))
+                        .spawn(move || run_lane_proxy(worker, sync_tx, ready_tx))?;
+                    link.threads.push(handle);
+                }
+                while ready.load(Ordering::Acquire) < count {
+                    thread::yield_now();
+                }
+            }
+            Err(engine) => {
+                let ready = Arc::new(AtomicBool::new(false));
+                let ready_tx = Arc::clone(&ready);
+                let handle = thread::Builder::new()
+                    .name(format!("arx-proxy-{rank}"))
+                    .spawn(move || run_proxy(*engine, fault, ready_tx))?;
+                link.threads.push(handle);
+                while !ready.load(Ordering::Acquire) {
+                    thread::yield_now();
+                }
+            }
+        }
+        Ok(link)
     }
 
     pub fn mem(&self) -> ArxMem {
@@ -167,25 +194,42 @@ impl ArxLink {
 
 impl Drop for ArxLink {
     fn drop(&mut self) {
-        let stop = unsafe { &*self.ctl.add(CTL_STOP) };
-        stop.store(1, Ordering::Release);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+        if !self.threads.is_empty() {
+            let stop = unsafe { &*self.ctl.add(CTL_STOP) };
+            stop.store(1, Ordering::Release);
+            for thread in self.threads.drain(..) {
+                let _ = thread.join();
+            }
         }
     }
 }
 
-fn record_fault(engine: &Engine, fault: &Mutex<Option<String>>, err: Error) {
-    let msg = format!("arx rank {} proxy: {err}", engine.rank);
-    eprintln!("{msg}");
-    if let Ok(mut slot) = fault.lock() {
-        *slot = Some(msg);
+fn record_fault_ctl(rank: u32, ctl: &Region, fault: &Mutex<Option<String>>, err: Error) -> String {
+    let msg = format!("arx rank {rank} proxy: {err}");
+    if let Ok(mut slot) = fault.lock()
+        && slot.is_none()
+    {
+        *slot = Some(msg.clone());
     }
-    engine.regions[3].word(CTL_ERR).store(1, Ordering::Release);
+    ctl.word(CTL_ERR).store(1, Ordering::Release);
+    msg
+}
+
+fn record_fault(engine: &Engine, fault: &Mutex<Option<String>>, err: Error) -> String {
+    record_fault_ctl(engine.rank, &engine.regions[3], fault, err)
 }
 
 fn direct_wr_id(qp_idx: usize, seq: u64) -> u64 {
     DIRECT_WR_TAG | ((qp_idx as u64) << DIRECT_QP_SHIFT) | (seq & DIRECT_SEQ_MASK)
+}
+
+fn valid_direct(slice: usize, lo: usize, len: usize) -> bool {
+    let off = slice.checked_sub(2 * SEND_BYTES);
+    lo == 0
+        && off.is_some_and(|o| {
+            o.is_multiple_of(DIRECT_SLOT_BYTES) && o / DIRECT_SLOT_BYTES < DIRECT_SLOTS
+        })
+        && len <= DIRECT_SLOT_BYTES
 }
 
 fn retire_tag(inflight: &mut VecDeque<(u64, u128)>, id: u64) {
@@ -194,7 +238,10 @@ fn retire_tag(inflight: &mut VecDeque<(u64, u128)>, id: u64) {
     }
     let qp_idx = ((id >> DIRECT_QP_SHIFT) & 0x7F) as u32;
     let seq = id & DIRECT_SEQ_MASK;
-    if let Some((_, mask)) = inflight.iter_mut().find(|(s, _)| *s == seq) {
+    if let Some((_, mask)) = inflight
+        .iter_mut()
+        .find(|(s, _)| (*s & DIRECT_SEQ_MASK) == seq)
+    {
         *mask &= !(1u128 << qp_idx);
     }
 }
@@ -206,7 +253,7 @@ fn clear_reset(inflight: &mut VecDeque<(u64, u128)>, reset: u128) {
     inflight.retain(|&(_, mask)| mask != 0);
 }
 
-fn publish_acked(engine: &Engine, inflight: &mut VecDeque<(u64, u128)>) {
+fn pop_acked(inflight: &mut VecDeque<(u64, u128)>) -> Option<u64> {
     let mut acked = None;
     while let Some(&(seq, mask)) = inflight.front() {
         if mask != 0 {
@@ -215,10 +262,52 @@ fn publish_acked(engine: &Engine, inflight: &mut VecDeque<(u64, u128)>) {
         inflight.pop_front();
         acked = Some(seq);
     }
-    if let Some(seq) = acked {
+    acked
+}
+
+fn publish_acked(engine: &Engine, inflight: &mut VecDeque<(u64, u128)>) {
+    if let Some(seq) = pop_acked(inflight) {
         engine.regions[3]
             .word(CTL_DIRECT_ACK)
             .store(seq, Ordering::Release);
+    }
+}
+
+/// Cross-lane coordination for direct-stage acks and fault quiescing.
+pub(crate) struct LaneSync {
+    lanes: usize,
+    lane_ack: Vec<AtomicU64>,
+    single_tail_ring: AtomicU64,
+    quiesced_lanes: AtomicUsize,
+    fault: Arc<Mutex<Option<String>>>,
+}
+
+impl LaneSync {
+    pub(crate) fn new(lanes: usize, fault: Arc<Mutex<Option<String>>>) -> Self {
+        Self {
+            lanes,
+            lane_ack: (0..lanes).map(|_| AtomicU64::new(0)).collect(),
+            single_tail_ring: AtomicU64::new(0),
+            quiesced_lanes: AtomicUsize::new(0),
+            fault,
+        }
+    }
+
+    pub(crate) fn publish_ack_word(&self, ack_word: &AtomicU64, lane: usize, seq: u64) {
+        self.lane_ack[lane].store(seq, Ordering::SeqCst);
+        let min = self
+            .lane_ack
+            .iter()
+            .map(|a| a.load(Ordering::SeqCst))
+            .min()
+            .unwrap_or(0);
+        ack_word.fetch_max(min, Ordering::Release);
+    }
+
+    pub(crate) fn mark_quiesced_word(&self, quiesced_word: &AtomicU64) {
+        if self.quiesced_lanes.fetch_add(1, Ordering::AcqRel) + 1 == self.lanes {
+            quiesced_word.store(1, Ordering::Release);
+        }
     }
 }
 
@@ -229,19 +318,21 @@ fn wait_stop(
 ) {
     let (all_ok, reset) = engine.quiesce();
     clear_reset(inflight, reset);
-    if let Some((slot, err)) = fault {
-        record_fault(engine, slot, err);
-    }
+    let mut log_msg = fault.map(|(slot, err)| record_fault(engine, slot, err));
     let mut quiesced = all_ok || inflight.is_empty();
     if quiesced {
         engine.regions[3]
             .word(CTL_QUIESCED)
             .store(1, Ordering::Release);
+        if let Some(msg) = log_msg.take() {
+            let _ = writeln!(std::io::stderr(), "{msg}");
+        }
     }
     let started = std::time::Instant::now();
     while engine.regions[3].word(CTL_STOP).load(Ordering::Acquire) == 0 {
         if !quiesced {
             engine.poll_drain(|id| retire_tag(inflight, id));
+            publish_acked(engine, inflight);
             let (ok, r) = engine.quiesce();
             clear_reset(inflight, r);
             if ok || inflight.is_empty() || started.elapsed() >= std::time::Duration::from_secs(10)
@@ -250,9 +341,15 @@ fn wait_stop(
                 engine.regions[3]
                     .word(CTL_QUIESCED)
                     .store(1, Ordering::Release);
+                if let Some(msg) = log_msg.take() {
+                    let _ = writeln!(std::io::stderr(), "{msg}");
+                }
             }
         }
         thread::sleep(std::time::Duration::from_millis(1));
+    }
+    if let Some(msg) = log_msg {
+        let _ = writeln!(std::io::stderr(), "{msg}");
     }
 }
 
@@ -260,8 +357,17 @@ fn run_proxy(mut engine: Engine, fault: Arc<Mutex<Option<String>>>, ready: Arc<A
     let _pin = pin_cpu::isolate_current_thread();
     ready.store(true, Ordering::Release);
     let mut direct_inflight: VecDeque<(u64, u128)> = VecDeque::with_capacity(8);
-    if let Err(err) = proxy_loop(&mut engine, Spinning::default(), &mut direct_inflight) {
-        wait_stop(&mut engine, &mut direct_inflight, Some((&fault, err)));
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        proxy_loop(&mut engine, Spinning::default(), &mut direct_inflight)
+    }));
+    match res {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => wait_stop(&mut engine, &mut direct_inflight, Some((&fault, err))),
+        Err(_) => wait_stop(
+            &mut engine,
+            &mut direct_inflight,
+            Some((&fault, Error::Link("arx proxy panicked".into()))),
+        ),
     }
 }
 
@@ -404,16 +510,8 @@ fn post_work(
     }
     let direct = op == MODE_DIRECT_FULL;
     let single = op == MODE_FULL_SINGLE;
-    if direct {
-        let off = slice.checked_sub(2 * SEND_BYTES);
-        let ok = lo == 0
-            && off.is_some_and(|o| {
-                o.is_multiple_of(DIRECT_SLOT_BYTES) && o / DIRECT_SLOT_BYTES < DIRECT_SLOTS
-            })
-            && len <= DIRECT_SLOT_BYTES;
-        if !ok {
-            return Err(Error::Link("arx direct send offset out of bounds".into()));
-        }
+    if direct && !valid_direct(slice, lo, len) {
+        return Err(Error::Link("arx direct send offset out of bounds".into()));
     }
     let send_base = if direct { slice } else { par * SEND_BYTES + lo };
     let tail_off = (len + 7) & !7;
@@ -438,7 +536,9 @@ fn post_work(
             flag,
         )?;
     }
-    let mut direct_mask = 0u128;
+    if direct {
+        inflight.push_back((seq, 0));
+    }
     for &c in sends {
         let peer = engine.wiring.channels[c].peer as usize;
         if single {
@@ -448,11 +548,17 @@ fn post_work(
             match engine.post_direct(c, (0, send_base), len, slot, rank, flag, |q| {
                 direct_wr_id(q, seq)
             }) {
-                Ok(m) => direct_mask |= m,
+                Ok(m) => {
+                    if let Some((_, mask)) = inflight.back_mut() {
+                        *mask |= m;
+                    }
+                }
                 Err((m, err)) => {
-                    let mask = direct_mask | m;
-                    if mask != 0 {
-                        inflight.push_back((seq & DIRECT_SEQ_MASK, mask));
+                    if let Some((_, mask)) = inflight.back_mut() {
+                        *mask |= m;
+                        if *mask == 0 {
+                            inflight.pop_back();
+                        }
                     }
                     return Err(err);
                 }
@@ -465,14 +571,11 @@ fn post_work(
             engine.post(c, (0, src), len, slot, rank, flag)?;
         }
     }
-    if direct {
-        if direct_mask == 0 {
-            engine.regions[3]
-                .word(CTL_DIRECT_ACK)
-                .store(seq, Ordering::Release);
-        } else {
-            inflight.push_back((seq & DIRECT_SEQ_MASK, direct_mask));
-        }
+    if direct && inflight.back().is_some_and(|&(_, mask)| mask == 0) {
+        inflight.pop_back();
+        engine.regions[3]
+            .word(CTL_DIRECT_ACK)
+            .store(seq, Ordering::Release);
     }
     if poll || !inflight.is_empty() {
         drain_direct(engine, inflight)?;
@@ -556,4 +659,237 @@ fn proxy_loop(
         }
     }
     Ok(())
+}
+
+fn drain_direct_lane(
+    worker: &LaneEngine,
+    sync: &LaneSync,
+    inflight: &mut VecDeque<(u64, u128)>,
+) -> Result<(), Error> {
+    let res = worker.poll_with(|id| retire_tag(inflight, id));
+    if res.is_ok()
+        && let Some(seq) = pop_acked(inflight)
+    {
+        sync.publish_ack_word(worker.region(3).word(CTL_DIRECT_ACK), worker.lane(), seq);
+    }
+    res
+}
+
+fn wait_stop_lane(
+    worker: &mut LaneEngine,
+    sync: &LaneSync,
+    inflight: &mut VecDeque<(u64, u128)>,
+    fault: Option<Error>,
+) {
+    let (all_ok, reset) = worker.quiesce();
+    clear_reset(inflight, reset);
+    let mut log_msg =
+        fault.map(|err| record_fault_ctl(worker.rank(), worker.region(3), &sync.fault, err));
+    let mut quiesced = all_ok || inflight.is_empty();
+    if quiesced {
+        sync.mark_quiesced_word(worker.region(3).word(CTL_QUIESCED));
+        if let Some(msg) = log_msg.take() {
+            let _ = writeln!(std::io::stderr(), "{msg}");
+        }
+    }
+    let started = std::time::Instant::now();
+    while worker.region(3).word(CTL_STOP).load(Ordering::Acquire) == 0 {
+        if !quiesced {
+            worker.poll_drain(|id| retire_tag(inflight, id));
+            if let Some(seq) = pop_acked(inflight) {
+                sync.publish_ack_word(worker.region(3).word(CTL_DIRECT_ACK), worker.lane(), seq);
+            }
+            let (ok, r) = worker.quiesce();
+            clear_reset(inflight, r);
+            if ok || inflight.is_empty() || started.elapsed() >= std::time::Duration::from_secs(10)
+            {
+                quiesced = true;
+                sync.mark_quiesced_word(worker.region(3).word(CTL_QUIESCED));
+                if let Some(msg) = log_msg.take() {
+                    let _ = writeln!(std::io::stderr(), "{msg}");
+                }
+            }
+        }
+        thread::sleep(std::time::Duration::from_millis(1));
+    }
+    if let Some(msg) = log_msg {
+        let _ = writeln!(std::io::stderr(), "{msg}");
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn post_work_lane(
+    worker: &mut LaneEngine,
+    sends: &[usize],
+    single_sends: &[usize],
+    base: usize,
+    ring_done: u64,
+    poll: bool,
+    sync: &LaneSync,
+    inflight: &mut VecDeque<(u64, u128)>,
+) -> Result<(), Error> {
+    let w = |i: usize| worker.region(3).word(base + i).load(Ordering::Relaxed);
+    let (op, seq, piece) = (w(0), w(1), w(2));
+    let (slice, lo, hi) = (w(3) as usize, w(4) as usize, w(5) as usize);
+    let par = (seq & 1) as usize;
+    let len = hi.saturating_sub(lo);
+    let rank = worker.rank();
+    let slot = worker.slot(par, rank) + lo;
+    let flag = flag_val(seq, piece);
+    let direct = op == MODE_DIRECT_FULL;
+    let single = op == MODE_FULL_SINGLE;
+    if direct && !valid_direct(slice, lo, len) {
+        return Err(Error::Link("arx direct send offset out of bounds".into()));
+    }
+    let send_base = if direct { slice } else { par * SEND_BYTES + lo };
+    if single {
+        let tail_off = (len + 7) & !7;
+        if worker.lane() == 0 {
+            worker
+                .region(0)
+                .word((send_base + tail_off) / 8)
+                .store(flag ^ TAIL_TAG, Ordering::Release);
+            sync.single_tail_ring.store(ring_done, Ordering::Release);
+        } else {
+            let ctl = worker.region(3);
+            while sync.single_tail_ring.load(Ordering::Acquire) < ring_done {
+                if ctl.word(CTL_STOP).load(Ordering::Acquire) != 0
+                    || ctl.word(CTL_ERR).load(Ordering::Acquire) != 0
+                    || ctl.word(CTL_GPU_ERR).load(Ordering::Acquire) != 0
+                {
+                    return Ok(());
+                }
+                std::hint::spin_loop();
+            }
+        }
+        for &c in single_sends {
+            worker.post_raw(c, (0, send_base), tail_off + 8, slot)?;
+        }
+    } else if direct {
+        inflight.push_back((seq, 0));
+        for &c in sends {
+            match worker.post_direct(c, (0, send_base), len, slot, rank, flag, |q| {
+                direct_wr_id(q, seq)
+            }) {
+                Ok(m) => {
+                    if let Some((_, mask)) = inflight.back_mut() {
+                        *mask |= m;
+                    }
+                }
+                Err((m, err)) => {
+                    if let Some((_, mask)) = inflight.back_mut() {
+                        *mask |= m;
+                        if *mask == 0 {
+                            inflight.pop_back();
+                        }
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        if inflight.back().is_some_and(|&(_, mask)| mask == 0) {
+            inflight.pop_back();
+            sync.publish_ack_word(worker.region(3).word(CTL_DIRECT_ACK), worker.lane(), seq);
+        }
+    } else {
+        let scatter = op == MODE_SCATTER_PIECE;
+        for &c in sends {
+            let peer = worker.channel_peer(c) as usize;
+            let src = match scatter {
+                true => par * SEND_BYTES + peer * slice + lo,
+                false => send_base,
+            };
+            worker.post(c, (0, src), len, slot, rank, flag)?;
+        }
+    }
+    if poll || !inflight.is_empty() {
+        drain_direct_lane(worker, sync, inflight)?;
+    }
+    Ok(())
+}
+
+fn lane_proxy_loop(
+    worker: &mut LaneEngine,
+    mut pace: impl Pace,
+    sync: &LaneSync,
+    direct_inflight: &mut VecDeque<(u64, u128)>,
+) -> Result<(), Error> {
+    let mut ring_done = 0u64;
+    let sends = worker.sends().to_vec();
+    let (rank, ranks, lanes, lane) = (
+        worker.rank() as usize,
+        worker.ranks() as usize,
+        worker.lanes(),
+        worker.lane(),
+    );
+    let single_sends: Vec<usize> = sends
+        .iter()
+        .copied()
+        .filter(|&c| single_lane_for(rank, worker.channel_peer(c) as usize, ranks, lanes) == lane)
+        .collect();
+    while worker.region(3).word(CTL_STOP).load(Ordering::Acquire) == 0 {
+        if worker.region(3).word(CTL_GPU_ERR).load(Ordering::Acquire) != 0
+            || worker.region(3).word(CTL_ERR).load(Ordering::Acquire) != 0
+        {
+            wait_stop_lane(worker, sync, direct_inflight, None);
+            return Ok(());
+        }
+        if !direct_inflight.is_empty() {
+            drain_direct_lane(worker, sync, direct_inflight)?;
+        }
+        let ring_base = CTL_RING + (ring_done as usize % RING_CAP) * WORK_WORDS;
+        let tag = worker
+            .region(3)
+            .word(ring_base + WORK_WORDS - 1)
+            .load(Ordering::Acquire);
+        if tag == ring_done + 1 {
+            pace.worked();
+            ring_done += 1;
+            post_work_lane(
+                worker,
+                &sends,
+                &single_sends,
+                ring_base,
+                ring_done,
+                ring_done.is_multiple_of(16),
+                sync,
+                direct_inflight,
+            )?;
+            continue;
+        }
+        let busy = !direct_inflight.is_empty();
+        match pace.idle(busy) {
+            Step::Spin => std::hint::spin_loop(),
+            Step::Poll => drain_direct_lane(worker, sync, direct_inflight)?,
+            Step::Nap(nap) => {
+                drain_direct_lane(worker, sync, direct_inflight)?;
+                thread::sleep(nap);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn run_lane_proxy(mut worker: LaneEngine, sync: Arc<LaneSync>, ready: Arc<AtomicUsize>) {
+    let _pin = pin_cpu::isolate_current_thread();
+    ready.fetch_add(1, Ordering::Release);
+    let mut direct_inflight: VecDeque<(u64, u128)> = VecDeque::with_capacity(8);
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        lane_proxy_loop(
+            &mut worker,
+            Spinning::default(),
+            &sync,
+            &mut direct_inflight,
+        )
+    }));
+    match res {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => wait_stop_lane(&mut worker, &sync, &mut direct_inflight, Some(err)),
+        Err(_) => wait_stop_lane(
+            &mut worker,
+            &sync,
+            &mut direct_inflight,
+            Some(Error::Link("arx proxy panicked".into())),
+        ),
+    }
 }

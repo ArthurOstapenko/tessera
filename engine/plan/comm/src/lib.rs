@@ -1,6 +1,8 @@
 //! Moves bytes between ranks over handles the front end opened.
 
 mod arx;
+#[cfg(test)]
+mod arx_test;
 mod fabric;
 mod ibv;
 mod link;
@@ -16,6 +18,7 @@ mod shm;
 mod socket_link;
 mod sockets;
 mod verbs;
+mod verbs_lane;
 mod verbs_link;
 mod words;
 

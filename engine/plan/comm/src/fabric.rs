@@ -108,15 +108,17 @@ impl Fabric {
     }
 }
 
+/// `lane`'s `(start, length)` of `total` bytes across `lanes`, in 16s.
+pub(crate) fn part_for(total: usize, lanes: usize, lane: usize) -> (usize, usize) {
+    let step = (total.div_ceil(lanes) + 15) & !15;
+    let start = (lane * step).min(total);
+    let end = ((lane + 1) * step).min(total);
+    (start, end - start)
+}
+
 /// `total` bytes over `lanes`, as (start, length) in 16s.
 pub(crate) fn parts(total: usize, lanes: usize) -> impl Iterator<Item = (usize, usize)> {
-    let step = (total.div_ceil(lanes) + 15) & !15;
-    (0..lanes).map(move |lane| {
-        let start = (lane * step).min(total);
-        let end = ((lane + 1) * step).min(total);
-        let len = end - start;
-        (start, len)
-    })
+    (0..lanes).map(move |lane| part_for(total, lanes, lane))
 }
 
 /// A rank's message to the others about one queue pair.

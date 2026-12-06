@@ -113,7 +113,7 @@ mod linux {
     /// Restores the isolated CPU bit to peer threads on drop.
     pub(super) struct Guard {
         cpu: usize,
-        tid: Option<c_int>,
+        tid: c_int,
         prev: CpuSet,
     }
 
@@ -126,15 +126,16 @@ mod linux {
     impl Drop for Guard {
         fn drop(&mut self) {
             let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(tid) = self.tid
-                && let Some(pos) = active.iter().position(|&(t, c)| t == tid && c == self.cpu)
+            if let Some(pos) = active
+                .iter()
+                .position(|&(t, c)| t == self.tid && c == self.cpu)
             {
                 active.swap_remove(pos);
             }
             if active.iter().any(|&(_, c)| c == self.cpu) {
                 return;
             }
-            if self.tid.is_some() && current_tid() == self.tid {
+            if current_tid() == Some(self.tid) {
                 let mut back = CpuSet(self.prev.0.clone());
                 for &(_, c) in active.iter() {
                     back.clear(c);
@@ -144,7 +145,7 @@ mod linux {
                 }
             }
             each_task(|tid| {
-                if self.tid == Some(tid) || active.iter().any(|&(t, _)| t == tid) {
+                if self.tid == tid || active.iter().any(|&(t, _)| t == tid) {
                     return;
                 }
                 let Some(mut cur) = CpuSet::for_tid(tid) else {
@@ -162,20 +163,22 @@ mod linux {
 
     /// Pins this thread to one fast core until drop.
     pub(super) fn isolate_current_thread() -> Option<Guard> {
+        let self_tid = current_tid()?;
         let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
         let prev = CpuSet::for_tid(0)?;
-        let allowed = prev.cpus();
+        let allowed: Vec<usize> = prev
+            .cpus()
+            .into_iter()
+            .filter(|c| !active.iter().any(|&(_, used)| used == *c))
+            .collect();
         let cpu = super::pick_proxy_cpu(&allowed, max_freq_khz)?;
         let only = CpuSet::only(prev.0.len(), cpu)?;
         if !only.apply(0) {
             return None;
         }
-        let self_tid = current_tid();
-        if let Some(tid) = self_tid {
-            active.push((tid, cpu));
-        }
+        active.push((self_tid, cpu));
         each_task(|tid| {
-            if self_tid == Some(tid) || active.iter().any(|&(t, _)| t == tid) {
+            if self_tid == tid || active.iter().any(|&(t, _)| t == tid) {
                 return;
             }
             let Some(mut cur) = CpuSet::for_tid(tid) else {

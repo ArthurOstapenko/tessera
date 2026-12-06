@@ -1,8 +1,9 @@
 //! Ranks over RDMA writes into each other's slots.
 
 use crate::fabric::{Fabric, HEADER, Lane, Peer, Wiring, parts};
-use crate::ibv::{self, Gid, Lib, Mr, QpAttr, QpInitAttr, SendWr, Sge, Wc, mask};
+use crate::ibv::{self, Gid, Lib, Mr, QpAttr, QpInitAttr, mask};
 use crate::pin::{Pinned, Pinning};
+use crate::verbs_lane::{PostCtx, poll_cq_one, post_lane_link, post_lane_raw_link, quiesce_link};
 use crate::{Error, Transport};
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::ffi::c_void;
@@ -16,7 +17,7 @@ const ROUND: Duration = Duration::from_secs(300);
 /// Queue pair retries: 4.096 us times 2 to this.
 const QP_TIMEOUT: u8 = 18;
 /// Completions per device per poll.
-const BATCH: usize = 16;
+pub(crate) const BATCH: usize = 16;
 
 /// Bytes the devices register, page aligned.
 pub(crate) struct Region {
@@ -104,13 +105,13 @@ pub(crate) struct Opened {
 pub(crate) struct Link {
     pub(crate) qp: *mut ibv::Qp,
     pub(crate) port: usize,
-    posted: u64,
+    pub(crate) posted: u64,
 }
 
 /// The exchange's regions: send, receive, then control and flags.
 const SEND: usize = 0;
-const RECV: usize = 1;
-const FLAGS: usize = 2;
+pub(crate) const RECV: usize = 1;
+pub(crate) const FLAGS: usize = 2;
 
 /// The queue pairs and slots, one thread at a time.
 pub(crate) struct Engine {
@@ -417,66 +418,26 @@ impl Engine {
         seq: u64,
         wr_id: Option<u64>,
     ) -> Result<(), (bool, Error)> {
-        let (which, at) = from;
-        let region = &self.regions[which];
-        let c = &self.wiring.channels[channel];
-        let peer = &self.peers[c.peer as usize];
-        let link = &mut self.links[channel][lane];
-        let far = &peer.channels[c.meets][lane];
-        let lkey = unsafe { (*self.opened[link.port].mrs[which]).lkey };
-        let mut data = Sge {
-            addr: region.at(at) as u64,
-            length: total as u32,
-            lkey,
+        let ctx = PostCtx {
+            lib: self.lib,
+            regions: &self.regions,
+            wiring: &self.wiring,
+            peers: &self.peers,
+            opened: &self.opened,
+            lanes: self.lanes,
         };
-        let to = peer.regions[RECV] + slot as u64;
-        let write_flags = if total > 0 && wr_id.is_some() {
-            ibv::SEND_SIGNALED
-        } else {
-            0
-        };
-        let mut write = SendWr::write(&mut data, to, far.rkeys[RECV], write_flags);
-        if total > 0
-            && let Some(id) = wr_id
-        {
-            write.wr_id = id;
-        }
-        let mut seq_word = seq;
-        let mut word = Sge {
-            addr: &mut seq_word as *mut u64 as u64,
-            length: 8,
-            lkey: 0,
-        };
-        link.posted += 1;
-        let mut bits = ibv::SEND_INLINE;
-        if (total == 0 && wr_id.is_some()) || link.posted.is_multiple_of(32) {
-            bits |= ibv::SEND_SIGNALED;
-        }
-        let flag_at = source as usize * self.lanes + lane;
-        let to = peer.regions[FLAGS] + 8 * flag_at as u64;
-        let mut flag = SendWr::write(&mut word, to, far.rkeys[FLAGS], bits);
-        if total == 0
-            && let Some(id) = wr_id
-        {
-            flag.wr_id = id;
-        }
-        let head = match total {
-            0 => &mut flag,
-            _ => {
-                write.next = &mut flag;
-                &mut write
-            }
-        };
-        let (e, bad) = unsafe { self.lib.post_send_bad(link.qp, head) };
-        if e != 0 {
-            let first_accepted = total > 0 && std::ptr::eq(bad, &raw mut flag);
-            let why = std::io::Error::from_raw_os_error(e);
-            return Err((
-                first_accepted,
-                Error::Link(format!("post to rank {}: {why}", c.peer)),
-            ));
-        }
-        Ok(())
+        post_lane_link(
+            &ctx,
+            &mut self.links[channel][lane],
+            channel,
+            lane,
+            from,
+            total,
+            slot,
+            source,
+            seq,
+            wr_id,
+        )
     }
 
     /// Writes a region slice on one lane, then flags `seq`.
@@ -504,31 +465,23 @@ impl Engine {
         total: usize,
         slot: usize,
     ) -> Result<(), Error> {
-        let (which, at) = from;
-        let region = &self.regions[which];
-        let c = &self.wiring.channels[channel];
-        let peer = &self.peers[c.peer as usize];
-        let link = &mut self.links[channel][lane];
-        let far = &peer.channels[c.meets][lane];
-        let lkey = unsafe { (*self.opened[link.port].mrs[which]).lkey };
-        let mut data = Sge {
-            addr: region.at(at) as u64,
-            length: total as u32,
-            lkey,
+        let ctx = PostCtx {
+            lib: self.lib,
+            regions: &self.regions,
+            wiring: &self.wiring,
+            peers: &self.peers,
+            opened: &self.opened,
+            lanes: self.lanes,
         };
-        link.posted += 1;
-        let bits = match link.posted.is_multiple_of(32) {
-            true => ibv::SEND_SIGNALED,
-            false => 0,
-        };
-        let to = peer.regions[RECV] + slot as u64;
-        let mut write = SendWr::write(&mut data, to, far.rkeys[RECV], bits);
-        let e = unsafe { self.lib.post_send(link.qp, &mut write) };
-        if e != 0 {
-            let why = std::io::Error::from_raw_os_error(e);
-            return Err(Error::Link(format!("post to rank {}: {why}", c.peer)));
-        }
-        Ok(())
+        post_lane_raw_link(
+            &ctx,
+            &mut self.links[channel][lane],
+            channel,
+            lane,
+            from,
+            total,
+            slot,
+        )
     }
 
     /// Writes a region's bytes to the peer, then flags `seq`.
@@ -628,23 +581,7 @@ impl Engine {
         for ch_i in 0..self.links.len() {
             for lane_i in 0..self.links[ch_i].len() {
                 let qp_idx = ch_i * self.lanes + lane_i;
-                let qp = self.links[ch_i][lane_i].qp;
-                if qp.is_null() {
-                    if qp_idx < 128 {
-                        reset |= 1u128 << qp_idx;
-                    }
-                    continue;
-                }
-                let mut attr = QpAttr {
-                    qp_state: ibv::QPS_RESET,
-                    ..Default::default()
-                };
-                let mut stopped = self.modify(qp, &mut attr, mask::STATE).is_ok();
-                if !stopped && unsafe { (lib.destroy_qp)(qp) } == 0 {
-                    self.links[ch_i][lane_i].qp = std::ptr::null_mut();
-                    stopped = true;
-                }
-                if stopped {
+                if quiesce_link(lib, &mut self.links[ch_i][lane_i]) {
                     if qp_idx < 128 {
                         reset |= 1u128 << qp_idx;
                     }
@@ -657,32 +594,12 @@ impl Engine {
     }
 
     fn poll_cqs(&self, check_err: bool, mut on_id: impl FnMut(u64)) -> Result<(), Error> {
-        let mut wc = [unsafe { std::mem::zeroed::<Wc>() }; BATCH];
         let mut err: Option<Error> = None;
         for opened in &self.opened {
-            loop {
-                let n = unsafe { self.lib.poll_cq(opened.cq, &mut wc) };
-                if n < 0 {
-                    if check_err && err.is_none() {
-                        err = Some(Error::Link("poll_cq failed".into()));
-                    }
-                    break;
-                }
-                if n == 0 {
-                    break;
-                }
-                for c in wc.iter().take(n as usize) {
-                    if c.wr_id != 0 {
-                        on_id(c.wr_id);
-                    }
-                    if check_err && c.status != ibv::WC_SUCCESS && err.is_none() {
-                        let what = format!("completion: {}", self.lib.status(c.status));
-                        err = Some(Error::Link(what));
-                    }
-                }
-                if (n as usize) < BATCH {
-                    break;
-                }
+            if let Err(e) = poll_cq_one(self.lib, opened.cq, check_err, &mut on_id)
+                && err.is_none()
+            {
+                err = Some(e);
             }
         }
         match err {
@@ -862,12 +779,23 @@ impl Engine {
 impl Drop for Engine {
     fn drop(&mut self) {
         let lib = self.lib;
-        for links in &self.links {
+        let mut stuck = false;
+        for links in &mut self.links {
             for link in links {
                 if !link.qp.is_null() {
-                    unsafe { (lib.destroy_qp)(link.qp) };
+                    if unsafe { (lib.destroy_qp)(link.qp) } == 0 {
+                        link.qp = std::ptr::null_mut();
+                    } else {
+                        stuck = true;
+                    }
                 }
             }
+        }
+        if stuck {
+            // Keep pinned DMA memory alive if any QP refused teardown.
+            std::mem::forget(std::mem::take(&mut self.opened));
+            std::mem::forget(std::mem::take(&mut self.regions));
+            return;
         }
         for opened in &self.opened {
             for &mr in &opened.mrs {
