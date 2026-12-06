@@ -24,6 +24,7 @@ TESSERA_FN bool ranges_disjoint(u64 a, u64 a_len, u64 b, u64 b_len) {
 }
 
 TESSERA_FN uint4 pack_bf16x8(float4 a, float4 b);
+TESSERA_FN uint2 pack_bf16x4(float4 v);
 TESSERA_FN void unpack_bf16x8(uint4 pk, float4& a, float4& b);
 TESSERA_FN void load_f32x16(const float* src, u64 blk, bool aligned, float4& v0, float4& v1,
                             float4& v2, float4& v3);
@@ -52,6 +53,48 @@ TESSERA_FN void store_local16(typename Local<LOCAL_BF16>::type* dst, u64 blk, bo
         store_bf16x16(dst, blk, aligned, v0, v1, v2, v3);
     } else {
         store_f32x16(dst, blk, aligned, v0, v1, v2, v3);
+    }
+}
+
+template <bool LOCAL_BF16>
+TESSERA_FN void store_bf16_vec(typename Local<LOCAL_BF16>::type* dst_r, u32 j, uint4 pk, bool al) {
+    if constexpr (LOCAL_BF16) {
+        if (al) {
+            reinterpret_cast<uint4*>(dst_r)[j] = pk;
+        } else {
+            u32 w[4] = {pk.x, pk.y, pk.z, pk.w};
+            u16* d = dst_r + u64(j) * 8ull;
+            for (int k = 0; k < 4; k++) { d[k * 2] = u16(w[k]); d[k * 2 + 1] = u16(w[k] >> 16); }
+        }
+    } else {
+        float4 a, b;
+        unpack_bf16x8(pk, a, b);
+        if (al) {
+            reinterpret_cast<float4*>(dst_r)[u64(j) * 2ull] = a;
+            reinterpret_cast<float4*>(dst_r)[u64(j) * 2ull + 1ull] = b;
+        } else {
+            float* d = dst_r + u64(j) * 8ull;
+            d[0] = a.x; d[1] = a.y; d[2] = a.z; d[3] = a.w;
+            d[4] = b.x; d[5] = b.y; d[6] = b.z; d[7] = b.w;
+        }
+    }
+}
+
+template <bool LOCAL_BF16>
+TESSERA_FN void store_f32_vec(typename Local<LOCAL_BF16>::type* dst_r, u32 j, float4 v, bool al) {
+    if constexpr (LOCAL_BF16) {
+        uint2 pk = pack_bf16x4(v);
+        if (al) {
+            reinterpret_cast<uint2*>(dst_r)[j] = pk;
+        } else {
+            u16* d = dst_r + u64(j) * 4ull;
+            d[0] = u16(pk.x); d[1] = u16(pk.x >> 16); d[2] = u16(pk.y); d[3] = u16(pk.y >> 16);
+        }
+    } else if (al) {
+        reinterpret_cast<float4*>(dst_r)[j] = v;
+    } else {
+        float* d = dst_r + u64(j) * 4ull;
+        d[0] = v.x; d[1] = v.y; d[2] = v.z; d[3] = v.w;
     }
 }
 

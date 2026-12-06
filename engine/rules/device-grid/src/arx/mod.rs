@@ -25,6 +25,10 @@ const THREADS: u32 = 256;
 pub(crate) const TWO_SHOT_BYTES: usize = 512 << 10;
 /// Single-lane inline-tail threshold for small one-shot mesh sums.
 pub(crate) const SINGLE_LANE_BYTES: usize = 128 << 10;
+/// Multi-rail single-lane threshold when peers do not divide lanes evenly.
+pub(crate) const MULTI_LANE_BYTES: usize = 64 << 10;
+/// Two-rank multi-rail single-lane threshold.
+const TWO_RANK_BYTES: usize = 32 << 10;
 /// Single-CTA threshold for tiny one-shot sums.
 pub(crate) const SINGLE_CTA_BYTES: usize = 16 << 10;
 /// Flag bit in `lanes` arg selecting single-lane small-message send.
@@ -38,8 +42,8 @@ tessera_knobs::knob_table! {
     kernel "arx_sum";
     max_grid, knob 1..=256, dynamic;
     gather_max_grid, knob 1..=256, dynamic;
-    two_shot_bytes = TWO_SHOT_BYTES, knob 0..=128 << 20;
-    single_lane_bytes = SINGLE_LANE_BYTES, knob 0..=128 << 20;
+    two_shot_bytes, knob 0..=128 << 20, dynamic;
+    single_lane_bytes, knob 0..=128 << 20, dynamic;
     single_cta_bytes = SINGLE_CTA_BYTES, knob 0..=128 << 20;
     pipe_gather_bytes = PIPE_GATHER_BYTES, knob 0..=128 << 20;
     min_blocks, knob 1..=16, unset;
@@ -56,8 +60,36 @@ pub(crate) struct ArxKnobs {
     pub pipe_gather_bytes: usize,
 }
 
+/// Default two-shot threshold scaled by cross-rank bandwidth savings.
+pub(crate) fn default_two_shot(ranks: usize) -> usize {
+    if ranks <= 4 {
+        return TWO_SHOT_BYTES;
+    }
+    let num = TWO_SHOT_BYTES * 3 * ranks;
+    let den = 2 * (ranks - 1) * (ranks - 2);
+    (num / den) & !((64 << 10) - 1)
+}
+
+/// Default single-lane threshold accounting for multi-rail peer balance.
+pub(crate) fn default_single_lane(ranks: usize, lanes: usize) -> usize {
+    if lanes <= 1 || ranks < 2 || (ranks - 1).is_multiple_of(lanes) {
+        return SINGLE_LANE_BYTES;
+    }
+    if ranks == 2 {
+        TWO_RANK_BYTES
+    } else {
+        MULTI_LANE_BYTES
+    }
+}
+
 /// Resolves local launch knobs by `chip`, protocol thresholds group-wide.
-pub(crate) fn resolve_knobs(knobs: &Knobs, arch: &str, default_grid: u32) -> ArxKnobs {
+pub(crate) fn resolve_knobs(
+    knobs: &Knobs,
+    arch: &str,
+    default_grid: u32,
+    ranks: usize,
+    lanes: usize,
+) -> ArxKnobs {
     let scoped = crate::chip_knobs(knobs, arch);
     let local = Tune::of(&scoped);
     let group = Tune::of(knobs);
@@ -66,8 +98,8 @@ pub(crate) fn resolve_knobs(knobs: &Knobs, arch: &str, default_grid: u32) -> Arx
         max_grid_cap: local.max_grid(|| default_grid as usize) as u32,
         gather_max_grid: local.gather_max_grid(|| default_grid as usize) as u32,
         single_cta_bytes: local.single_cta_bytes(),
-        two_shot_bytes: group.two_shot_bytes(),
-        single_lane_bytes: group.single_lane_bytes(),
+        two_shot_bytes: group.two_shot_bytes(|| default_two_shot(ranks)),
+        single_lane_bytes: group.single_lane_bytes(|| default_single_lane(ranks, lanes)),
         pipe_gather_bytes: group.pipe_gather_bytes(),
     }
 }
@@ -118,6 +150,41 @@ fn send_fit(wire: DType, ranks: usize) -> usize {
     wire_elems(wire, ArxLink::SEND_BYTES).min(wire_elems(wire, ArxLink::SLOT_BYTES) * ranks)
 }
 
+/// True when `dst` overlaps ahead of `src`.
+pub(crate) fn forward_overlap(src: u64, dst: u64, len: u64) -> bool {
+    src < dst && dst - src < len
+}
+
+/// Whether `rem` elements prefer two-shot over one-shot.
+pub(crate) fn prefers_two_shot(
+    rem: usize,
+    wire: DType,
+    ranks: usize,
+    two_shot_bytes: usize,
+) -> bool {
+    let align = match wire {
+        DType::Fp8 => ranks * 1024,
+        _ => ranks * 8,
+    };
+    let one_max = match wire {
+        DType::Fp8 => wire_elems(wire, ArxLink::SLOT_BYTES - 4096),
+        _ => wire_elems(wire, ArxLink::SLOT_BYTES),
+    };
+    let body = (rem / align) * align;
+    if body == 0 {
+        return false;
+    }
+    if rem > one_max {
+        return true;
+    }
+    let cutoff = if rem.is_multiple_of(align) {
+        two_shot_bytes
+    } else {
+        two_shot_bytes.saturating_mul(2)
+    };
+    wire_bytes(wire, body) > cutoff
+}
+
 /// Computes `(step_elems, use_two_shot)` for the next `launch_sum` chunk.
 pub(crate) fn sum_chunk(
     rem: usize,
@@ -138,10 +205,10 @@ pub(crate) fn sum_chunk(
         return (rem.min(one_max), false);
     }
     let two_max = (send_fit(wire, ranks) / align) * align;
-    let step = rem.min(two_max);
-    let use_two =
-        step.is_multiple_of(align) && (wire_bytes(wire, step) > two_shot_bytes || step > one_max);
-    let step = if use_two { step } else { step.min(one_max) };
+    let span = rem.min(two_max);
+    let body = (span / align) * align;
+    let use_two = body > 0 && prefers_two_shot(span, wire, ranks, two_shot_bytes);
+    let step = if use_two { body } else { rem.min(one_max) };
     (step, use_two)
 }
 
@@ -183,6 +250,7 @@ pub struct Arx<D: Device> {
     gr1_bf16: [D::Kernel; 3],
     allgather: D::Kernel,
     allgather_bf16: D::Kernel,
+    move_fwd: D::Kernel,
     state: DeviceBuffer<D>,
     blocks: DeviceBuffer<D>,
     max_grid_cap: u32,
@@ -228,7 +296,13 @@ where
         let mem = link.mem();
         let ring_rs = !mem.mesh && mem.ranks == 4;
         let default_grid = (ctx.platform().units as u32).clamp(16, 48);
-        let resolved = resolve_knobs(knobs, &ctx.platform().arch, default_grid);
+        let resolved = resolve_knobs(
+            knobs,
+            &ctx.platform().arch,
+            default_grid,
+            mem.ranks as usize,
+            mem.lanes as usize,
+        );
         let mb_str = resolved.min_blocks.map(|v| v.to_string());
         let mut defs: Vec<(&str, &str)> = Vec::new();
         if let Some(v) = mb_str.as_deref() {
@@ -265,6 +339,7 @@ where
         let gr1_bf16 = wired("gr1_bf16io")?;
         let allgather = ctx.compile(&text, "tessera_arx_allgather")?;
         let allgather_bf16 = ctx.compile(&text, "tessera_arx_allgather_bf16io")?;
+        let move_fwd = ctx.compile(&text, "tessera_arx_move_fwd")?;
         let state = DeviceBuffer::alloc(ctx, 32 + crate::TIMING_BYTES)?;
         let blocks = DeviceBuffer::alloc(ctx, 256)?;
         state.zero()?;
@@ -289,6 +364,7 @@ where
             gr1_bf16,
             allgather,
             allgather_bf16,
+            move_fwd,
             state,
             blocks,
             max_grid_cap,
@@ -376,12 +452,15 @@ where
             DType::Fp8 => wire_elems(a.wire, ArxLink::SLOT_BYTES - 4096),
             _ => wire_elems(a.wire, ArxLink::SLOT_BYTES),
         };
+        let can_two = self.mem.mesh || self.mem.ranks == 4;
+        let want_two =
+            can_two && prefers_two_shot(len, a.wire, self.mem.ranks as usize, self.two_shot_bytes);
         let fits = !self.broken
             && a.rows > 0
             && a.width > 0
             && a.width.is_multiple_of(16)
             && u32::try_from(len).is_ok()
-            && wbytes <= self.two_shot_bytes
+            && !want_two
             && len <= max_elems;
         if !fits {
             return Ok(false);
@@ -415,6 +494,15 @@ where
         Ok(true)
     }
 
+    fn launch_move_fwd(&mut self, src: u64, dst: u64, bytes: u64) -> Result<(), Error> {
+        let mut args = KernelArgs::new();
+        args.u64(src).u64(dst).u64(bytes);
+        self.ctx.programmatic(false);
+        Ok(self
+            .ctx
+            .launch(&self.move_fwd, (1, 1, 1), (THREADS, 1, 1), 0, &mut args)?)
+    }
+
     fn launch_sum(
         &mut self,
         from: u64,
@@ -424,22 +512,28 @@ where
         bf16: bool,
     ) -> Result<(), Error> {
         let ranks = self.mem.ranks as usize;
-        let align = match wire {
-            DType::Fp8 => ranks * 1024,
-            _ => ranks * 8,
-        };
-        let aligned = (from & 15) == 0 && (to & 15) == 0;
-        let two_shot = (self.mem.mesh || ranks == 4)
-            && aligned
-            && wire_bytes(wire, len) > self.two_shot_bytes
-            && len.is_multiple_of(align);
+        let two_shot = self.mem.mesh || ranks == 4;
         let elem_bytes = if bf16 { 2 } else { 4 };
+        let total_bytes = len
+            .checked_mul(elem_bytes)
+            .ok_or_else(|| Error::Plan("arx sum byte size overflow".into()))?;
+        let first = sum_chunk(len, wire, ranks, two_shot, self.two_shot_bytes);
+        let src_base = if first.0 < len && forward_overlap(from, to, total_bytes as u64) {
+            self.launch_move_fwd(from, to, total_bytes as u64)?;
+            to
+        } else {
+            from
+        };
         let mut off = 0usize;
         while off < len {
-            let (step, use_two) = sum_chunk(len - off, wire, ranks, two_shot, self.two_shot_bytes);
+            let (step, use_two) = if off == 0 {
+                first
+            } else {
+                sum_chunk(len - off, wire, ranks, two_shot, self.two_shot_bytes)
+            };
             let off_b = (off * elem_bytes) as u64;
             let n = u32::try_from(step).map_err(|_| Error::Plan("arx sum too long".into()))?;
-            self.launch_sum_kernel(from + off_b, to + off_b, n, wire, use_two, bf16)?;
+            self.launch_sum_kernel(src_base + off_b, to + off_b, n, wire, use_two, bf16)?;
             off += step;
         }
         Ok(())
@@ -709,6 +803,13 @@ where
         arx_err(self.launch_gather(from, to, part, total, rows, false))
     }
 
+    fn gather_rows(&mut self, op: SliceOp) -> Result<bool, tessera_run::Error> {
+        if !self.carries(op.wire) {
+            return Err(tessera_run::Error::Wire(op.wire));
+        }
+        arx_err(self.launch_gather_rows(op))
+    }
+
     fn gather_bf16(
         &mut self,
         from: u64,
@@ -718,13 +819,6 @@ where
         rows: usize,
     ) -> Result<bool, tessera_run::Error> {
         arx_err(self.launch_gather(from, to, part, total, rows, true))
-    }
-
-    fn gather_rows(&mut self, op: SliceOp) -> Result<bool, tessera_run::Error> {
-        if !self.carries(op.wire) {
-            return Err(tessera_run::Error::Wire(op.wire));
-        }
-        arx_err(self.launch_gather_rows(op))
     }
 
     fn reduce_scatter(&mut self, op: SliceOp) -> Result<bool, tessera_run::Error> {

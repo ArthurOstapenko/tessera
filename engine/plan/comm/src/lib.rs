@@ -19,7 +19,7 @@ mod verbs;
 mod verbs_link;
 mod words;
 
-pub use arx::{ArxLink, ArxMem};
+pub use arx::{ArxLink, ArxMem, single_lane_for};
 pub use fabric::{Fabric, Port};
 pub use link::{Blocking, Link, Put, Span, exchange_regions};
 pub use memory::Memory;

@@ -139,8 +139,8 @@ fn collective_chip_scoping() {
     );
 
     let (arx_a, arx_b) = (
-        arx_resolve_knobs(&knobs, "sm_121", 32),
-        arx_resolve_knobs(&knobs, "sm_120", 32),
+        arx_resolve_knobs(&knobs, "sm_121", 32, 4, 1),
+        arx_resolve_knobs(&knobs, "sm_120", 32, 4, 1),
     );
     assert_eq!(
         (
@@ -202,8 +202,8 @@ fn collective_chip_scoping() {
     );
     assert_eq!(p2p_ga.cross, p2p_gb.cross);
     let (arx_ga, arx_gb) = (
-        arx_resolve_knobs(&knobs, "sm_121", 32),
-        arx_resolve_knobs(&knobs, "sm_120", 32),
+        arx_resolve_knobs(&knobs, "sm_121", 32, 4, 1),
+        arx_resolve_knobs(&knobs, "sm_120", 32, 4, 1),
     );
     assert!(sum_chunk(16384, DType::F32, 4, true, arx_ga.two_shot_bytes).1);
     assert_eq!(arx_ga.two_shot_bytes, arx_gb.two_shot_bytes);

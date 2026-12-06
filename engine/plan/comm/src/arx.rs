@@ -255,6 +255,21 @@ fn post_ring_rs(
     )
 }
 
+/// Assigns a balanced RDMA lane for single-lane mesh traffic.
+pub fn single_lane_for(rank: usize, peer: usize, ranks: usize, lanes: usize) -> usize {
+    if lanes <= 1 || ranks < 2 {
+        return 0;
+    }
+    let dist = (peer + ranks - rank) % ranks;
+    let full = ((ranks - 1) / lanes) * lanes;
+    if dist <= full {
+        return (dist - 1) % lanes;
+    }
+    let rem = dist - full - 1;
+    let off = rem + usize::from(lanes.is_multiple_of(2) && rem >= lanes / 2);
+    (rank + lanes - (off % lanes)) % lanes
+}
+
 fn post_work(
     engine: &mut Engine,
     sends: &[usize],
@@ -314,12 +329,10 @@ fn post_work(
             flag,
         )?;
     }
-    let count = sends.len();
-    for k in 0..count {
-        let c = sends[(k + rank as usize) % count];
+    for &c in sends {
         let peer = engine.wiring.channels[c].peer as usize;
         if op == MODE_FULL_SINGLE {
-            let lane = (rank as usize + peer) % engine.lanes;
+            let lane = single_lane_for(rank as usize, peer, engine.ranks as usize, engine.lanes);
             engine.post_lane_raw(c, lane, (0, send_base), tail_off + 8, slot)?;
         } else {
             let src = match scatter {

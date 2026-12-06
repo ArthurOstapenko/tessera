@@ -303,7 +303,7 @@ template <Wire W, bool LOCAL_BF16 = false>
 TESSERA_FN void stage_scatter(ctl* c, u32* blocks, u64* state, u8* send0,
                               const typename Local<LOCAL_BF16>::type* src, u64 seq0, u64 slice,
                               u64 slice_chunks, u32 part_stride, u32 me, u32 nr, bool single_piece,
-                              bool skip_me = false) {
+                              bool skip_me = false, bool src_al = true) {
     u32 tid = blockIdx.x * blockDim.x + threadIdx.x;
     u32 stride = gridDim.x * blockDim.x;
     u32 n_pieces = single_piece ? 1u : PIECES;
@@ -314,7 +314,7 @@ TESSERA_FN void stage_scatter(ctl* c, u32* blocks, u64* state, u8* send0,
         for (u32 r = 0u; r < nr; r++) {
             if (skip_me && r == me) continue;
             pack_slice_piece<W, LOCAL_BF16>(src + u64(r) * part_stride, send0 + u64(r) * slice, lo,
-                                            hi, p_lo, p_hi, tid, stride);
+                                            hi, p_lo, p_hi, tid, stride, src_al);
         }
         publish_piece(c, blocks, state, p, MODE_SCATTER_PIECE, seq0, p, slice, lo, hi);
     }
@@ -326,7 +326,7 @@ TESSERA_FN void finish_gather(ctl* c, const u64* flag, u64* state, u32* blocks, 
                               const u8* recv, typename Local<LOCAL_BF16>::type* dst, u64 seq,
                               u64 par, u64 slice, u64 slice_chunks, u32 part_stride, u32 me, u32 nr,
                               u32 lanes, u64 timeout, bool skip_me = false,
-                              bool single_piece = false) {
+                              bool single_piece = false, bool dst_al = true) {
     u32 tid = blockIdx.x * blockDim.x + threadIdx.x;
     u32 stride = gridDim.x * blockDim.x;
     u32 n_pieces = single_piece ? 1u : PIECES;
@@ -337,8 +337,7 @@ TESSERA_FN void finish_gather(ctl* c, const u64* flag, u64* state, u32* blocks, 
             u64 p_lo = 0ull, p_hi = slice_chunks;
             if (!single_piece) piece_bounds_fp8(slice_chunks, p, p_lo, p_hi);
             if (!wait_flags(c, flag, state, flag_of(seq, p), me, nr, lanes, timeout)) return;
-            u32 b_lo = u32(p_lo << 6);
-            u32 b_hi = u32(p_hi << 6);
+            u32 b_lo = u32(p_lo << 6), b_hi = u32(p_hi << 6);
             for (u32 r = 0u; r < nr; r++) {
                 if (skip_me && r == me) continue;
                 bool is_me = (r == me);
@@ -347,7 +346,7 @@ TESSERA_FN void finish_gather(ctl* c, const u64* flag, u64* state, u32* blocks, 
                 for (u32 j = b_lo + tid; j < b_hi; j += stride) {
                     float4 v0, v1, v2, v3;
                     prim::unpack_fp8_blk(load_fp8_blk(rp, j, is_me), v0, v1, v2, v3);
-                    store_local16<LOCAL_BF16>(dst_r, j, true, v0, v1, v2, v3);
+                    store_local16<LOCAL_BF16>(dst_r, j, dst_al, v0, v1, v2, v3);
                 }
             }
         } else {
@@ -355,8 +354,7 @@ TESSERA_FN void finish_gather(ctl* c, const u64* flag, u64* state, u32* blocks, 
             hi = slice;
             if (!single_piece) piece_bounds(slice, p, lo, hi);
             if (!wait_flags(c, flag, state, flag_of(seq, p), me, nr, lanes, timeout)) return;
-            u32 v_lo = u32(lo >> 4);
-            u32 v_hi = u32(hi >> 4);
+            u32 v_lo = u32(lo >> 4), v_hi = u32(hi >> 4);
             for (u32 r = 0u; r < nr; r++) {
                 if (skip_me && r == me) continue;
                 bool is_me = (r == me);
@@ -366,25 +364,14 @@ TESSERA_FN void finish_gather(ctl* c, const u64* flag, u64* state, u32* blocks, 
                     for (u32 j = v_lo + tid; j < v_hi; j += stride) {
                         uint4 pk = is_me ? reinterpret_cast<const uint4*>(rp)[j]
                                          : load_cv4(rp + u64(j) * 16ull);
-                        if constexpr (LOCAL_BF16) {
-                            reinterpret_cast<uint4*>(dst_r)[j] = pk;
-                        } else {
-                            float4 a, b;
-                            unpack_bf16x8(pk, a, b);
-                            reinterpret_cast<float4*>(dst_r)[u64(j) * 2ull] = a;
-                            reinterpret_cast<float4*>(dst_r)[u64(j) * 2ull + 1ull] = b;
-                        }
+                        store_bf16_vec<LOCAL_BF16>(dst_r, j, pk, dst_al);
                     }
                 } else {
                     const float* fp = reinterpret_cast<const float*>(rp);
                     for (u32 j = v_lo + tid; j < v_hi; j += stride) {
                         float4 v = is_me ? reinterpret_cast<const float4*>(fp)[j]
                                          : prim::load_fresh4(fp + u64(j) * 4ull);
-                        if constexpr (LOCAL_BF16) {
-                            reinterpret_cast<uint2*>(dst_r)[j] = pack_bf16x4(v);
-                        } else {
-                            reinterpret_cast<float4*>(dst_r)[j] = v;
-                        }
+                        store_f32_vec<LOCAL_BF16>(dst_r, j, v, dst_al);
                     }
                 }
             }
@@ -400,7 +387,7 @@ TESSERA_FN bool scatter_round(ctl* c, const u64* flag, u64* state, u32* blocks, 
                               const typename Local<LOCAL_BF16>::type* src,
                               typename Local<LOCAL_BF16>::type* dst, u64 seq0, u64 seq1,
                               u32 part_stride, u32 chunk, u32 me, u32 nr, u32 lanes, u64 timeout,
-                              bool direct_self, bool direct_dst = false) {
+                              bool direct_self, bool direct_dst = false, bool src_al = true) {
     u32 tid = blockIdx.x * blockDim.x + threadIdx.x;
     u32 stride = gridDim.x * blockDim.x;
     u64 par0 = seq0 & 1ull;
@@ -409,7 +396,7 @@ TESSERA_FN bool scatter_round(ctl* c, const u64* flag, u64* state, u32* blocks, 
                                  : (u64(chunk) * (W == Wire::Bf16 ? 2ull : 4ull));
     bool single_piece = slice <= ONE_PIECE_SLICE;
     stage_scatter<W, LOCAL_BF16>(c, blocks, state, send0, src, seq0, slice, slice_chunks,
-                                 part_stride, me, nr, single_piece, direct_self);
+                                 part_stride, me, nr, single_piece, direct_self, src_al);
 
     const u8* own_rs = send0 + u64(me) * slice;
     const void* own_ptr = src + u64(me) * part_stride;
@@ -518,7 +505,8 @@ TESSERA_FN bool scatter_round_ring(ctl* c, const u64* flag, u64* state, u32* blo
                                    const typename Local<LOCAL_BF16>::type* src,
                                    typename Local<LOCAL_BF16>::type* dst, u64 seq0, u64 seq1,
                                    u32 part_stride, u32 chunk, u32 me, u32 nr, u32 lanes,
-                                   u64 timeout, bool direct_self, bool direct_dst = false) {
+                                   u64 timeout, bool direct_self, bool direct_dst = false,
+                                   bool src_al = true) {
     u32 tid = blockIdx.x * blockDim.x + threadIdx.x;
     u32 stride = gridDim.x * blockDim.x;
     u64 par0 = seq0 & 1ull;
@@ -539,10 +527,10 @@ TESSERA_FN bool scatter_round_ring(ctl* c, const u64* flag, u64* state, u32* blo
         u32 p = single_piece ? (PIECES - 1u) : pi;
         u64 lo, hi, p_lo, p_hi;
         piece_span<W>(slice, slice_chunks, p, single_piece, lo, hi, p_lo, p_hi);
-        pack_slice_piece<W, LOCAL_BF16>(src_opp, send_opp, lo, hi, p_lo, p_hi, tid, stride);
+        pack_slice_piece<W, LOCAL_BF16>(src_opp, send_opp, lo, hi, p_lo, p_hi, tid, stride, src_al);
         if (!direct_self) {
             pack_slice_piece<W, LOCAL_BF16>(src + u64(me) * part_stride, send0 + u64(me) * slice,
-                                            lo, hi, p_lo, p_hi, tid, stride);
+                                            lo, hi, p_lo, p_hi, tid, stride, src_al);
         }
         publish_piece(c, blocks, state, p, MODE_RS_RING_HOP1, seq0, p, slice, lo, hi);
     }
@@ -557,8 +545,9 @@ TESSERA_FN bool scatter_round_ring(ctl* c, const u64* flag, u64* state, u32* blo
                         0ull, 0ull, 1u << me))
             return false;
         reduce_pack_pair<W, LOCAL_BF16>(src_cross, recv_me, send_cross, lo, hi, p_lo, p_hi, tid,
-                                        stride);
-        pack_slice_piece<W, LOCAL_BF16>(src_pair, send_pair, lo, hi, p_lo, p_hi, tid, stride);
+                                        stride, src_al);
+        pack_slice_piece<W, LOCAL_BF16>(src_pair, send_pair, lo, hi, p_lo, p_hi, tid, stride,
+                                        src_al);
         publish_piece(c, blocks, state, BLK_HOP2 + p, MODE_RS_RING_HOP2, seq0, PIECES + p, slice,
                       lo, hi);
     }
@@ -609,22 +598,38 @@ TESSERA_FN void two_body(u64 send_p, u64 recv_p, u64 flag_p, u64 ctl_p, u64* sta
                                  : (u64(chunk) * (W == Wire::Bf16 ? 2ull : 4ull));
     bool single_piece = slice <= ONE_PIECE_SLICE;
     u64 n_bytes = u64(n) * Local<LOCAL_BF16>::BYTES;
-    bool direct_dst =
-        single_piece && ((to_p == from_p) || ranges_disjoint(to_p, n_bytes, from_p, n_bytes));
+    bool src_al = (from_p & 15ull) == 0ull;
+    bool dst_al = (to_p & 15ull) == 0ull;
+    bool safe_dst = (to_p == from_p) || ranges_disjoint(to_p, n_bytes, from_p, n_bytes);
+    bool direct_dst = single_piece && dst_al && safe_dst;
 #if defined(ARX_RING_RS)
     if (!scatter_round_ring<W, true, LOCAL_BF16>(c, flag, state, blocks, send0, send1, recv, src,
                                                  dst, seq0, seq1, chunk, chunk, me, nr, lanes,
-                                                 timeout, true, direct_dst))
+                                                 timeout, src_al, direct_dst, src_al))
         return;
 #else
     if (!scatter_round<W, true, LOCAL_BF16>(c, flag, state, blocks, send0, send1, recv, src, dst,
-                                            seq0, seq1, chunk, chunk, me, nr, lanes, timeout, true,
-                                            direct_dst))
+                                            seq0, seq1, chunk, chunk, me, nr, lanes, timeout,
+                                            src_al, direct_dst, src_al))
         return;
 #endif
+    if (!single_piece && !safe_dst && prim::blocks() > 1u) {
+        __shared__ int bad;
+        if (prim::leader_thread()) {
+            bad = 0;
+            u64 deadline = timeout != 0ull ? prim::clock_ticks() + timeout : 0ull;
+            u64 done_pub = flag_of(seq1, PIECES - 1u);
+            for (u32 sp = 1u; prim::load_acquire_gpu64(state + ST_PUB) < done_pub; sp++) {
+                if (check_abort(c, deadline, sp)) { bad = 1; break; }
+                if (sp >= 4096u) prim::pause();
+            }
+        }
+        prim::block_sync();
+        if (bad != 0) return;
+    }
     finish_gather<W, LOCAL_BF16>(c, flag, state, blocks, send1, recv, dst, seq1, par1, slice,
                                  slice_chunks, chunk, me, nr, lanes, timeout, direct_dst,
-                                 single_piece);
+                                 single_piece, dst_al);
 }
 
 // Multi-chunk pipelined reduce-scatter with direct local reduction.
@@ -972,3 +977,19 @@ TESSERA_FN void allgather_body(u64 send_p, u64 recv_p, u64 flag_p, u64 ctl_p, u6
 
 ARX_AG_DEF(tessera_arx_allgather, false)
 ARX_AG_DEF(tessera_arx_allgather_bf16io, true)
+
+extern "C" __global__ ARX_BOUNDS void tessera_arx_move_fwd(u64 src_p, u64 dst_p, u64 bytes) {
+    constexpr u64 TILE = 8192ull;
+    __shared__ u8 tile[TILE];
+    const u8* src = reinterpret_cast<const u8*>(src_p);
+    u8* dst = reinterpret_cast<u8*>(dst_p);
+    for (u64 end = bytes; end > 0ull;) {
+        u64 w = end < TILE ? end : TILE;
+        u64 lo = end - w;
+        for (u64 i = threadIdx.x; i < w; i += blockDim.x) tile[i] = src[lo + i];
+        prim::block_sync();
+        for (u64 i = threadIdx.x; i < w; i += blockDim.x) dst[lo + i] = tile[i];
+        prim::block_sync();
+        end = lo;
+    }
+}

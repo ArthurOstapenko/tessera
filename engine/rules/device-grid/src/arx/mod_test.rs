@@ -1,9 +1,10 @@
 use super::{
-    KERNEL, PIPE_GATHER_BYTES, SELF_COPY, SINGLE_CTA_BYTES, SINGLE_LANE_BYTES, TWO_SHOT_BYTES,
-    Tune, WIRE, pipe_align, send_fit, sum_chunk, use_pipe_gather, use_single_cta, use_single_lane,
+    KERNEL, MULTI_LANE_BYTES, PIPE_GATHER_BYTES, SELF_COPY, SINGLE_CTA_BYTES, SINGLE_LANE_BYTES,
+    TWO_SHOT_BYTES, Tune, WIRE, default_single_lane, default_two_shot, forward_overlap, pipe_align,
+    prefers_two_shot, send_fit, sum_chunk, use_pipe_gather, use_single_cta, use_single_lane,
     wire_elems,
 };
-use tessera_engine_comm::ArxLink;
+use tessera_engine_comm::{ArxLink, Fabric, Port, single_lane_for};
 use tessera_lower::{Knobs, knob_faults};
 use tessera_mem::DType;
 
@@ -31,6 +32,7 @@ fn arx_kernel_flattens() {
             && text.contains("tessera_arx_one_norm_bf16io_fp8")
             && text.contains("tessera_arx_two_bf16io_fp8")
             && text.contains("tessera_arx_allgather_bf16io")
+            && text.contains("tessera_arx_move_fwd")
             && text.contains("ARX_GR_DEF(tessera_arx_rs_fp8")
             && text.contains("ARX_GR_DEF(tessera_arx_rs_bf16io_fp8")
             && text.contains("ARX_GR_DEF(tessera_arx_gr_bf16io_fp8")
@@ -83,12 +85,35 @@ fn sum_chunk_bounds() {
                 sum_chunk(one_max + align, wire, ranks, false, 256 << 10),
                 (one_max, false)
             );
+            let want_body = ((one_max + 3).min(two_max) / align) * align;
             assert_eq!(
                 sum_chunk(one_max + 3, wire, ranks, true, 256 << 10),
-                (one_max, false)
+                (want_body, true)
             );
         }
     }
+    // Six-rank unaligned shapes split a two-shot body plus tail.
+    let ts6 = default_two_shot(6);
+    assert_eq!(ts6, 192 << 10);
+    // Unaligned 224 KiB stays one-shot to skip tail RTT.
+    assert!(!prefers_two_shot(16 * 7168, DType::Bf16, 6, ts6));
+    // Aligned 252 KiB takes zero-tail two-shot.
+    assert!(prefers_two_shot(18 * 7168, DType::Bf16, 6, ts6));
+    assert_eq!(
+        sum_chunk(18 * 7168, DType::Bf16, 6, true, ts6),
+        (18 * 7168, true)
+    );
+    // Unaligned 448 KiB takes two-shot plus 32-elem tail.
+    assert!(prefers_two_shot(32 * 7168, DType::Bf16, 6, ts6));
+    assert_eq!(
+        sum_chunk(32 * 7168, DType::Bf16, 6, true, ts6),
+        (32 * 7168 - 32, true)
+    );
+    assert_eq!(sum_chunk(32, DType::Bf16, 6, true, ts6), (32, false));
+    assert!(!forward_overlap(0x1000, 0x1000, 64));
+    assert!(!forward_overlap(0x1000, 0x1040, 64));
+    assert!(!forward_overlap(0x1010, 0x1000, 64));
+    assert!(forward_overlap(0x1000, 0x1010, 64));
 }
 
 #[test]
@@ -116,23 +141,33 @@ fn arx_threshold_knobs() {
     assert!(knob_faults().is_empty(), "{:?}", knob_faults());
     let def_knobs = Knobs::default();
     let def = Tune::of(&def_knobs);
-    assert_eq!(def.two_shot_bytes(), TWO_SHOT_BYTES);
-    assert_eq!(def.single_lane_bytes(), SINGLE_LANE_BYTES);
+    assert_eq!(def.two_shot_bytes(|| default_two_shot(4)), TWO_SHOT_BYTES);
+    assert_eq!(def.two_shot_bytes(|| default_two_shot(6)), 192 << 10);
+    assert_eq!(def.two_shot_bytes(|| default_two_shot(8)), 128 << 10);
+    assert_eq!(
+        def.single_lane_bytes(|| default_single_lane(4, 1)),
+        SINGLE_LANE_BYTES
+    );
+    assert_eq!(
+        def.single_lane_bytes(|| default_single_lane(6, 2)),
+        MULTI_LANE_BYTES
+    );
+    assert_eq!(
+        def.single_lane_bytes(|| default_single_lane(5, 2)),
+        SINGLE_LANE_BYTES
+    );
+    assert_eq!(
+        def.single_lane_bytes(|| default_single_lane(2, 2)),
+        32 << 10
+    );
     assert_eq!(def.single_cta_bytes(), SINGLE_CTA_BYTES);
     assert_eq!(def.pipe_gather_bytes(), PIPE_GATHER_BYTES);
 
     // Default dispatch behavior around exact boundaries.
-    assert!(use_single_lane(
-        true,
-        SINGLE_LANE_BYTES,
-        def.single_lane_bytes()
-    ));
-    assert!(!use_single_lane(
-        true,
-        SINGLE_LANE_BYTES + 1,
-        def.single_lane_bytes()
-    ));
-    assert!(!use_single_lane(false, 1024, def.single_lane_bytes()));
+    let sl4 = def.single_lane_bytes(|| default_single_lane(4, 1));
+    assert!(use_single_lane(true, SINGLE_LANE_BYTES, sl4));
+    assert!(!use_single_lane(true, SINGLE_LANE_BYTES + 1, sl4));
+    assert!(!use_single_lane(false, 1024, sl4));
     assert!(use_single_cta(SINGLE_CTA_BYTES, def.single_cta_bytes()));
     assert!(!use_single_cta(
         SINGLE_CTA_BYTES + 1,
@@ -156,15 +191,12 @@ fn arx_threshold_knobs() {
     ov_knobs.parse("arx_sum:single_cta_bytes=32768").unwrap();
     ov_knobs.parse("arx_sum:pipe_gather_bytes=262144").unwrap();
     let ov = Tune::of(&ov_knobs);
-    assert_eq!(ov.single_lane_bytes(), 65536);
+    let ov_sl = ov.single_lane_bytes(|| default_single_lane(4, 1));
+    assert_eq!(ov_sl, 65536);
     assert_eq!(ov.single_cta_bytes(), 32768);
     assert_eq!(ov.pipe_gather_bytes(), 262144);
-    assert!(!use_single_lane(
-        true,
-        SINGLE_LANE_BYTES,
-        ov.single_lane_bytes()
-    ));
-    assert!(use_single_lane(true, 65536, ov.single_lane_bytes()));
+    assert!(!use_single_lane(true, SINGLE_LANE_BYTES, ov_sl));
+    assert!(use_single_lane(true, 65536, ov_sl));
     assert!(use_single_cta(32768, ov.single_cta_bytes()));
     assert!(!use_single_cta(32769, ov.single_cta_bytes()));
     assert!(use_pipe_gather(
@@ -184,7 +216,11 @@ fn arx_threshold_knobs() {
     zero_knobs.parse("arx_sum:single_cta_bytes=0").unwrap();
     zero_knobs.parse("arx_sum:pipe_gather_bytes=0").unwrap();
     let zero = Tune::of(&zero_knobs);
-    assert!(!use_single_lane(true, 1, zero.single_lane_bytes()));
+    assert!(!use_single_lane(
+        true,
+        1,
+        zero.single_lane_bytes(|| default_single_lane(4, 1))
+    ));
     assert!(!use_single_cta(1, zero.single_cta_bytes()));
     assert!(use_pipe_gather(DType::Bf16, 1, zero.pipe_gather_bytes()));
 
@@ -200,4 +236,33 @@ fn arx_threshold_knobs() {
         let mut bad = Knobs::default();
         assert!(bad.parse(&format!("arx_sum:{name}={too_big}")).is_err());
     }
+}
+
+#[test]
+fn single_lane_balance() {
+    for ranks in 2..=8usize {
+        for lanes in 1..=4usize {
+            let mut tx = vec![vec![0usize; lanes]; ranks];
+            let mut rx = vec![vec![0usize; lanes]; ranks];
+            let mut tot = vec![0usize; lanes];
+            for (r, tr) in tx.iter_mut().enumerate() {
+                for (p, rp) in rx.iter_mut().enumerate().filter(|(p, _)| *p != r) {
+                    let l = single_lane_for(r, p, ranks, lanes);
+                    (tr[l], rp[l], tot[l]) = (tr[l] + 1, rp[l] + 1, tot[l] + 1);
+                }
+            }
+            for c in tx.iter().chain(&rx).chain([&tot]) {
+                assert!(*c.iter().max().unwrap() - *c.iter().min().unwrap() <= 1);
+            }
+        }
+    }
+    let mesh = Fabric::Mesh(
+        [("a", 3), ("b", 3)]
+            .map(|(d, gid)| Port {
+                device: d.into(),
+                gid,
+            })
+            .to_vec(),
+    );
+    assert_eq!(mesh.lanes(), 2);
 }
