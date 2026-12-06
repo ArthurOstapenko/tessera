@@ -4,15 +4,17 @@ use serde::Deserialize;
 use std::collections::BTreeMap;
 use tessera_graph::DimName;
 use tessera_lower::form::{Load, kept_writable, named};
-use tessera_lower::{Backend, Compute, Device, Limits, Pins, Platform, kept};
+use tessera_lower::{Backend, Compute, Device, Limits, Pins, Platform, kept, rules};
 use tessera_run_device::testing::host;
 use tessera_testkit::Placed;
 use tessera_testkit::graphs::{
-    AttnRes, Gate, GateBlend, GateDown, GdnAb, HcMix, HcPost, Hyper, Listed, Matmul, Multi, Narrow,
-    Near, NormGate, PickedRows, QsaIndex, RmsMix, Route, Routed, SharedMlp, SplitMla, Swiglu,
-    WideTopK, attn_res, gate_blend, gate_down, gdn_ab, hc_mix, hc_post, hyper, listed, matmul,
-    multi, narrow, near, norm_gate, picked_rows, qsa_index, resid_gate, rms_mix, route,
-    routed_spec, shared_mlp, split_mla, swiglu, wide_top_k,
+    AbsorbedQ, Attend, AttnRes, ConvRows, ConvWhole, DeltaRule, DflashConv, Gate, GateBlend,
+    GateDown, GdnAb, HcMix, HcPost, Hyper, Lightning, Listed, Matmul, MlaKv, Multi, Narrow, Near,
+    NormGate, PartialQ, PickedRows, QsaAttend, QsaIndex, RmsMix, Route, Routed, SharedMlp,
+    SplitMla, Swiglu, WideTopK, absorbed_q, attend, attn_res, conv_rows, conv_whole, delta_rule,
+    dflash_conv, gate_blend, gate_down, gdn_ab, hc_mix, hc_post, hyper, lightning, listed, matmul,
+    mla_kv, multi, narrow, near, norm_gate, partial_q, picked_rows, qsa_attend, qsa_index,
+    resid_gate, rms_mix, route, routed_spec, shared_mlp, split_mla, swiglu, wide_top_k,
 };
 
 /// One graph, its sizes, one device, one expected plan.
@@ -27,6 +29,15 @@ pub struct Case {
     pub pins: PinSet,
     pub compute: Compute,
     pub knobs: Vec<String>,
+    /// Rule to choose where it fits. Its wins never count.
+    #[serde(default)]
+    pub favor: Option<String>,
+    /// Kernel names never to choose.
+    #[serde(default)]
+    pub bar: Vec<String>,
+    /// A host case also runs on each live GPU.
+    #[serde(default)]
+    pub live: bool,
     /// Where kept rows lie, a `kept` layout name.
     pub layout: String,
     /// Calls in order over shared kept rows. None runs once.
@@ -66,6 +77,9 @@ pub struct Tol {
 pub struct Call {
     pub slots: Vec<u32>,
     pub positions: Vec<u32>,
+    /// Sizes that replace the case's sizes for this call.
+    #[serde(default)]
+    pub sizes: BTreeMap<String, u64>,
 }
 
 /// One call's sizes and its stated rows, if any.
@@ -101,6 +115,16 @@ pub enum Graph {
     SplitMla(SplitMla),
     Matmul(Matmul),
     Routed(Routed),
+    Attend(Attend),
+    Lightning(Lightning),
+    MlaKv(MlaKv),
+    AbsorbedQ(AbsorbedQ),
+    PartialQ(PartialQ),
+    QsaAttend(QsaAttend),
+    ConvRows(ConvRows),
+    ConvWhole(ConvWhole),
+    DflashConv(DflashConv),
+    DeltaRule(DeltaRule),
 }
 
 /// The device the pick check lowers for.
@@ -179,10 +203,11 @@ pub enum Want {
 
 /// `spec` as text, with `fields` zeroed unless `sized`.
 macro_rules! sizeless {
-    ($spec:expr, $sized:expr, $($field:ident),+) => {{
+    ($spec:expr, $sized:expr, $($field:ident),+ $(; $($opt:ident),+)?) => {{
         let mut spec = $spec.clone();
         if !$sized {
             $(spec.$field = 0;)+
+            $($(spec.$opt = spec.$opt.map(|_| 0);)+)?
         }
         format!("{spec:?}")
     }};
@@ -214,6 +239,16 @@ impl Graph {
             Graph::SplitMla(spec) => split_mla(spec),
             Graph::Matmul(spec) => matmul(spec),
             Graph::Routed(spec) => routed_spec(spec),
+            Graph::Attend(spec) => attend(spec),
+            Graph::Lightning(spec) => lightning(spec),
+            Graph::MlaKv(spec) => mla_kv(spec),
+            Graph::AbsorbedQ(spec) => absorbed_q(spec),
+            Graph::PartialQ(spec) => partial_q(spec),
+            Graph::QsaAttend(spec) => qsa_attend(spec),
+            Graph::ConvRows(spec) => conv_rows(spec),
+            Graph::ConvWhole(spec) => conv_whole(spec),
+            Graph::DflashConv(spec) => dflash_conv(spec),
+            Graph::DeltaRule(spec) => delta_rule(spec),
         }
     }
 
@@ -292,6 +327,16 @@ impl Graph {
             Graph::SplitMla(spec) => sizeless!(spec, sized, seqs, context, max_rows),
             Graph::Matmul(spec) => sizeless!(spec, sized, k, n, max_rows),
             Graph::Routed(spec) => sizeless!(spec, sized, max_seqs, max_rows, width, out),
+            Graph::Attend(spec) => sizeless!(spec, sized, seqs, max_rows, context),
+            Graph::Lightning(spec) => sizeless!(spec, sized, seqs, context; max_rows),
+            Graph::MlaKv(spec) => sizeless!(spec, sized, seqs, max_rows, context),
+            Graph::AbsorbedQ(spec) => sizeless!(spec, sized, max_rows),
+            Graph::PartialQ(spec) => sizeless!(spec, sized, seqs, context),
+            Graph::QsaAttend(spec) => sizeless!(spec, sized, seqs, context; max_rows),
+            Graph::ConvRows(spec) => sizeless!(spec, sized, max_rows),
+            Graph::ConvWhole(spec) => sizeless!(spec, sized, seqs, context),
+            Graph::DflashConv(spec) => sizeless!(spec, sized, max_picks; max_rows),
+            Graph::DeltaRule(spec) => sizeless!(spec, sized, seqs, context; max_rows),
         }
     }
 }
@@ -428,6 +473,17 @@ impl Case {
                     *size = n as u64;
                 }
             }
+            for (name, size) in &call.sizes {
+                let dim = DimName::parse(name);
+                match sizes.iter_mut().find(|(d, _)| *d == dim) {
+                    Some((_, at)) if dim != DimName::Rows => *at = *size,
+                    _ => {
+                        return Err(format!(
+                            "call {i}: {name} must be a case size other than Rows"
+                        ));
+                    }
+                }
+            }
             let placed = Placed {
                 slots: &call.slots,
                 positions: &call.positions,
@@ -440,23 +496,49 @@ impl Case {
         Ok(out)
     }
 
-    /// Adds the case's pins, compute and knobs to `base`.
+    /// Adds pins, compute, knobs, favor and bars to `base`.
     pub fn tune(&self, base: Device) -> Result<Device, String> {
+        let mut dev = self.unbarred(base)?;
+        for kernel in &self.bar {
+            dev = dev.without(kernel.as_str());
+        }
+        Ok(dev)
+    }
+
+    /// `tune` without the bars.
+    fn unbarred(&self, base: Device) -> Result<Device, String> {
         let mut dev = base.pinned(self.pins.pins()?).with_compute(self.compute);
         dev.kept = kept::named(&self.layout).ok_or(format!("no layout {}", self.layout))?;
         for knob in &self.knobs {
             dev.knobs.parse(knob)?;
         }
+        if let Some(rule) = &self.favor {
+            if !rules().iter().any(|r| r.name == rule) {
+                return Err(format!(
+                    "favor names {rule}, which is not a registered rule"
+                ));
+            }
+            dev = dev.favoring(rule.as_str());
+        }
         Ok(dev)
+    }
+
+    /// The pick check's platform, before the case's settings.
+    fn base(&self) -> Result<Device, String> {
+        Ok(match &self.platform {
+            Target::Host => Device::guess(&host()),
+            Target::Mock(m) => Device::default().on(m.platform()?),
+        })
     }
 
     /// The device the pick check lowers for.
     pub fn mock(&self) -> Result<Device, String> {
-        let base = match &self.platform {
-            Target::Host => Device::guess(&host()),
-            Target::Mock(m) => Device::default().on(m.platform()?),
-        };
-        self.tune(base)
+        self.tune(self.base()?)
+    }
+
+    /// The pick check's device without the bars.
+    pub fn mock_unbarred(&self) -> Result<Device, String> {
+        self.unbarred(self.base()?)
     }
 }
 

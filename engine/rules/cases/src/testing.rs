@@ -15,6 +15,18 @@ use tessera_gpukit::testing::gpu_required;
 use tessera_lower::{Backend, rules};
 use tessera_run_device::testing::runs;
 
+/// Tests `tests/cases`. Each named rule must win a case.
+#[macro_export]
+macro_rules! cases_test {
+    ($name:ident, [$($rule:literal),+ $(,)?]) => {
+        #[test]
+        fn $name() {
+            let dir = $crate::testing::cases_dir(env!("CARGO_MANIFEST_DIR"));
+            $crate::testing::check_dir(&dir, &[$($rule),+]);
+        }
+    };
+}
+
 /// One case's outcome for `TESSERA_CASES_REPORT`.
 #[derive(Serialize)]
 struct Record {
@@ -101,7 +113,10 @@ pub fn check_dir(dir: &Path, ours: &[&str]) -> Vec<Group> {
                 Vec::new()
             }
         };
-        won.extend(&picked);
+        // A favored rule wins by fiat.
+        if case.favor.is_none() {
+            won.extend(&picked);
+        }
         if needs_gpu(case) {
             owed.extend(&picked);
         }
@@ -110,8 +125,16 @@ pub fn check_dir(dir: &Path, ours: &[&str]) -> Vec<Group> {
         let mut bound = None;
         let mut detail = String::new();
         let outcome = match check::parity(case, &g, &runs) {
+            Ok(live) if live.ran > 0 && needs_gpu(case) && live.gpu_ran == 0 => {
+                let msg = "required GPU parity did not run".to_string();
+                failed.push(format!("{}: {msg}", case.name));
+                detail = msg;
+                "failed"
+            }
             Ok(live) if live.ran > 0 => {
-                ran.extend(&picked);
+                if live.gpu_ran > 0 {
+                    ran.extend(&picked);
+                }
                 live_arch = live.live_arch;
                 diff = live.diff;
                 bound = live.bound;
@@ -246,9 +269,11 @@ fn dominance(cases: &[Case], groups: &[Group]) -> Vec<String> {
     failed
 }
 
-/// A pick case whose backend `TESSERA_REQUIRE_GPU` names.
+/// A pick case `TESSERA_REQUIRE_GPU` must run on its GPU.
 fn needs_gpu(case: &Case) -> bool {
-    case.want.picks() && Backend::named(case.backend()).is_some_and(gpu_required)
+    let own = Backend::named(case.backend()).is_some_and(gpu_required);
+    let live = case.live && Backend::ALL.iter().any(|b| gpu_required(*b));
+    case.want.picks() && (own || live)
 }
 
 /// Every case in `dir`'s JSON files, in file name order.
@@ -294,10 +319,13 @@ fn groups(cases: &[Case]) -> Vec<Group> {
             want = format!("{want} {:?} {:?}", case.sizes, case.platform);
         }
         let sig = format!(
-            "{want} | {:?} {:?} [{}] {} calls {} {}",
+            "{want} | {:?} {:?} [{}] {:?} {:?} live {} {} calls {} {}",
             case.pins,
             case.compute,
             case.knobs.join(" "),
+            case.favor,
+            case.bar,
+            case.live,
             case.layout,
             case.calls.len(),
             case.arch()
