@@ -1,0 +1,1414 @@
+{
+  "parsers": {
+    "ergo": {
+      "defaults": {
+        "role": "assistant"
+      },
+      "start_anchor": "Assistant<ctrl0>",
+      "fields": {
+        "reasoning_content": {
+          "open": "<ctrl1>",
+          "close": "<ctrl2>",
+          "content": "text"
+        },
+        "tool_calls": {
+          "open": "<ctrl3>",
+          "close": "<ctrl4>",
+          "repeats": true,
+          "content": "json",
+          "transform": {
+            "type": "function",
+            "function": "{content}"
+          }
+        },
+        "content": {
+          "close": [
+            "<ctrl100>",
+            "<eos>"
+          ],
+          "content": "text",
+          "repeats": true,
+          "join": ""
+        }
+      }
+    },
+    "framed": {
+      "fields": {
+        "reasoning_content": {
+          "open_pattern": "(?:<\\|message_model\\|>[^<]*)?<\\|content_thinking\\|>",
+          "close": "<|end_message|>",
+          "repeats": true,
+          "content": "text"
+        },
+        "content": {
+          "open_pattern": "(?:<\\|message_model\\|>[^<]*)?<\\|content_(?:text|tool_error|invoke_tool_text)\\|>",
+          "close": "<|end_message|>",
+          "repeats": true,
+          "content": "text"
+        },
+        "tool_calls": {
+          "open_pattern": "(?:<\\|message_model\\|>[^<]*)?<\\|content_invoke_tool_json\\|>",
+          "close": "<|end_message|>",
+          "repeats": true,
+          "content": "json",
+          "transform": {
+            "type": "function",
+            "function": {
+              "name": "{content.name}",
+              "arguments": "{content.args}"
+            }
+          }
+        }
+      }
+    },
+    "gemma4_custom": {
+      "fields": {
+        "content": {
+          "close": [
+            "<turn|>",
+            "<|tool_response>",
+            "<eos>"
+          ],
+          "content": "text"
+        },
+        "thinking": {
+          "open": "<|channel>thought\n",
+          "close": "<channel|>",
+          "content": "text"
+        },
+        "tool_calls": {
+          "open_pattern": "<\\|tool_call>call:(?P<name>\\w+)",
+          "close": "<tool_call|>",
+          "content": "json",
+          "content_args": {
+            "string_delims": [
+              [
+                "<|\"|>",
+                "<|\"|>"
+              ]
+            ],
+            "unquoted_keys": true
+          },
+          "repeats": true,
+          "transform": {
+            "type": "function",
+            "function": {
+              "name": "{name}",
+              "arguments": "{content}"
+            }
+          }
+        }
+      }
+    },
+    "json_std": {
+      "fields": {
+        "content": {
+          "close": "<|im_end|>",
+          "content": "text"
+        },
+        "thinking": {
+          "open": "<think>\n",
+          "close": "</think>",
+          "content": "text"
+        },
+        "tool_calls": {
+          "open": "<tool_call>\n",
+          "close": "</tool_call>",
+          "content": "json"
+        }
+      }
+    },
+    "pattern_think": {
+      "fields": {
+        "thinking": {
+          "open_pattern": "<think(?: \\w+)?>\\n",
+          "close": "</think>",
+          "content": "text"
+        }
+      }
+    }
+  },
+  "cases": [
+    {
+      "kind": "parser",
+      "name": "builtin_none_for_plain_template",
+      "parser": {
+        "builtin_for": "no tools"
+      },
+      "none": true
+    },
+    {
+      "kind": "parser",
+      "name": "call_prefix_roundtrip_deepseek",
+      "parser": {
+        "builtin_for": "<｜tool▁call▁begin｜>"
+      },
+      "call_prefix": [
+        {
+          "non_empty": true
+        },
+        {
+          "name": "get_weather",
+          "roundtrip_suffix": "{\"x\": 1}<｜tool▁call▁end｜><｜tool▁calls▁end｜>"
+        }
+      ]
+    },
+    {
+      "kind": "parser",
+      "name": "call_prefix_roundtrip_gemma4",
+      "parser": {
+        "builtin_for": "<|tool_call>call:"
+      },
+      "call_prefix": [
+        {
+          "non_empty": true
+        },
+        {
+          "name": "get_weather",
+          "roundtrip_suffix": "{x:1}<tool_call|>"
+        }
+      ]
+    },
+    {
+      "kind": "parser",
+      "name": "call_prefix_roundtrip_glm53",
+      "parser": {
+        "builtin_for": "<tool_call><arg_key>"
+      },
+      "call_prefix": [
+        {
+          "non_empty": true
+        },
+        {
+          "name": "get_weather",
+          "roundtrip_suffix": "\n<arg_key>x</arg_key><arg_value>1</arg_value></tool_call>"
+        }
+      ]
+    },
+    {
+      "kind": "parser",
+      "name": "call_prefix_roundtrip_granite",
+      "parser": {
+        "builtin_for": "<|tool_call|>"
+      },
+      "call_prefix": [
+        {
+          "non_empty": true
+        },
+        {
+          "name": "get_weather",
+          "roundtrip_suffix": "{\"x\": 1}}"
+        }
+      ]
+    },
+    {
+      "kind": "parser",
+      "name": "call_prefix_roundtrip_hy4",
+      "parser": {
+        "builtin_for": "<tool_call:opensource><arg_key:opensource>"
+      },
+      "call_prefix": [
+        {
+          "non_empty": true
+        },
+        {
+          "name": "get_weather",
+          "roundtrip_suffix": "<arg_key:opensource>x</arg_key:opensource><arg_value:opensource>1</arg_value:opensource></tool_call:opensource></tool_calls:opensource>"
+        }
+      ]
+    },
+    {
+      "kind": "parser",
+      "name": "call_prefix_roundtrip_inkling2",
+      "parser": {
+        "builtin_for": "<|content_invoke_tool_json|>"
+      },
+      "call_prefix": [
+        {
+          "non_empty": true
+        },
+        {
+          "name": "get_weather",
+          "roundtrip_suffix": "{\"x\":1}}<|end_message|>"
+        }
+      ]
+    },
+    {
+      "kind": "parser",
+      "name": "call_prefix_roundtrip_qwen3",
+      "parser": {
+        "builtin_for": "<tool_call>"
+      },
+      "call_prefix": [
+        {
+          "non_empty": true
+        },
+        {
+          "name": "get_weather",
+          "roundtrip_suffix": "{\"x\": 1}}</tool_call>"
+        }
+      ]
+    },
+    {
+      "kind": "parser",
+      "name": "call_prefix_roundtrip_qwen35",
+      "parser": {
+        "builtin_for": "<tool_call><function="
+      },
+      "call_prefix": [
+        {
+          "non_empty": true
+        },
+        {
+          "name": "get_weather",
+          "roundtrip_suffix": "\n<parameter=x>1</parameter></function></tool_call>"
+        }
+      ]
+    },
+    {
+      "kind": "parser",
+      "name": "call_prefix_roundtrip_smollm2",
+      "parser": {
+        "builtin_for": "<tool_call>["
+      },
+      "call_prefix": [
+        {
+          "non_empty": true
+        },
+        {
+          "name": "get_weather",
+          "roundtrip_suffix": "{\"x\": 1}}</tool_call>"
+        }
+      ]
+    },
+    {
+      "kind": "parse",
+      "name": "deepseek_stream_calls",
+      "parser": {
+        "format": "deepseek"
+      },
+      "chunks": [
+        "Sure.",
+        "<｜tool▁calls▁begin｜>",
+        "<｜tool▁call▁begin｜>",
+        "function<｜tool▁sep｜>get_",
+        "weather\n```json\n{\"city\": \"Paris\"}\n```",
+        "<｜tool▁call▁end｜>\n<｜tool▁call▁begin｜>function<｜tool▁sep｜>ping\n```json\n{}\n```<｜tool▁call▁end｜>",
+        "<｜tool▁calls▁end｜>"
+      ],
+      "want": {
+        "content": "Sure.",
+        "tool_calls": [
+          {
+            "name": "get_weather",
+            "arguments": {
+              "city": "Paris"
+            }
+          },
+          {
+            "name": "ping",
+            "arguments": {}
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parser",
+      "name": "ergo_parser_meta",
+      "parser": {
+        "ref": "ergo"
+      },
+      "starts_thinking": [
+        [
+          "\nAssistant<ctrl0><ctrl1>",
+          true
+        ]
+      ],
+      "call_prefix": [
+        {
+          "name": "ping",
+          "want": "<ctrl3>{\"name\": \"ping\", \"arguments\": "
+        }
+      ]
+    },
+    {
+      "kind": "parse",
+      "name": "ergo_parser_reply",
+      "parser": {
+        "ref": "ergo"
+      },
+      "raw": "think<ctrl2>hello<ctrl3>{\"name\":\"ping\",\"arguments\":{\"x\":1}}<ctrl4><ctrl100>",
+      "in_thinking": true,
+      "want": {
+        "reasoning": "think",
+        "content": "hello",
+        "tool_calls": [
+          {
+            "name": "ping",
+            "arguments": {
+              "x": 1
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parser",
+      "name": "framed_parser_meta",
+      "parser": {
+        "ref": "framed"
+      },
+      "markers": {
+        "think_open": [
+          "<|content_thinking|>"
+        ],
+        "think_close": [
+          "<|end_message|>"
+        ],
+        "call_open": [
+          "<|content_invoke_tool_json|>"
+        ],
+        "call_close": [
+          "<|end_message|>"
+        ]
+      },
+      "call_prefix": [
+        {
+          "name": "report_word",
+          "want": "<|message_model|>report_word<|content_invoke_tool_json|>{\"name\":\"report_word\",\"args\":"
+        }
+      ]
+    },
+    {
+      "kind": "parse",
+      "name": "framed_parser_stream",
+      "parser": {
+        "ref": "framed"
+      },
+      "chunks": [
+        "<|mes",
+        "sage_model|><|content_",
+        "thinking|>plan<|end_",
+        "message|><|message_model|><|content_text|>hi ",
+        "there<|end_message|><|message_model|>report_",
+        "word<|content_invoke_tool_json|>{\"name\":\"report_word\",\"args\":",
+        "{\"word\":\"am",
+        "ber\"}}<|end_message|><|message_model|>ping<|content_invoke_tool_json|>",
+        "{\"name\":\"ping\"}<|end_message|><|message_model|><|content_text|>done<|end_message|>"
+      ],
+      "want": {
+        "reasoning": "plan",
+        "content": "hi theredone",
+        "early_args": {
+          "by_chunk": 6,
+          "min": 1
+        },
+        "tool_calls": [
+          {
+            "name": "report_word",
+            "arguments": {
+              "word": "amber"
+            }
+          },
+          {
+            "name": "ping",
+            "arguments": {}
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "gemma4_delimited_calls",
+      "parser": {
+        "ref": "gemma4_custom"
+      },
+      "raw": "<|channel>thought\nNeed weather.\n<channel|><|tool_call>call:weather{city:<|\"|>Tokyo, \"JP\"<|\"|>,flags:[true,null,3],opts:{a:1}}<tool_call|><|tool_call>call:ping{}<tool_call|><|tool_response>ignored",
+      "want": {
+        "reasoning": "Need weather.\n",
+        "tool_calls": [
+          {
+            "name": "weather",
+            "arguments": {
+              "city": "Tokyo, \"JP\"",
+              "flags": [
+                true,
+                null,
+                3
+              ],
+              "opts": {
+                "a": 1
+              }
+            }
+          },
+          {
+            "name": "ping",
+            "arguments": {}
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "gemma4_delimited_continue_thinking",
+      "parser": {
+        "ref": "gemma4_custom"
+      },
+      "raw": "done<channel|>15C",
+      "in_thinking": true,
+      "want": {
+        "reasoning": "done",
+        "content": "15C"
+      }
+    },
+    {
+      "kind": "parser",
+      "name": "gemma4_delimited_meta",
+      "parser": {
+        "ref": "gemma4_custom"
+      },
+      "supports_tools": true,
+      "starts_thinking": [
+        [
+          "...<tool_response|><|channel>thought\n",
+          true
+        ]
+      ]
+    },
+    {
+      "kind": "parse",
+      "name": "glm53_arg_key_calls",
+      "parser": {
+        "format": "glm53"
+      },
+      "raw": "<think>plan</think>Checking.<tool_call>f<arg_key>city</arg_key><arg_value>Paris, FR</arg_value><arg_key>days</arg_key><arg_value>3</arg_value></tool_call>",
+      "want": {
+        "reasoning": "plan",
+        "content": "Checking.",
+        "tool_calls": [
+          {
+            "name": "f",
+            "arguments": {
+              "city": "Paris, FR",
+              "days": 3
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "glm53_string_schema_args",
+      "parser": {
+        "format": "glm53"
+      },
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "write_file",
+            "parameters": {
+              "properties": {
+                "content": {
+                  "type": "string"
+                },
+                "replicas": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "raw": "<tool_call>write_file<arg_key>content</arg_key><arg_value>8443</arg_value>               <arg_key>replicas</arg_key><arg_value>3</arg_value></tool_call>",
+      "chunk_bytes": 3,
+      "want": {
+        "tool_calls": [
+          {
+            "name": "write_file",
+            "arguments": {
+              "content": "8443",
+              "replicas": 3
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "granite_open_blocks_and_inline",
+      "parser": {
+        "format": "granite"
+      },
+      "chunks": [
+        "<tool",
+        "_call>[{\"name\": \"weather\", \"arguments\": {\"city\": \"Paris\", \"lr\": 1e-05}}, {\"name\": \"ping\", \"arguments\": {}}]"
+      ],
+      "want": {
+        "before_finish_empty": true,
+        "inline_contains": "\"lr\": 1e-05",
+        "tool_calls": [
+          {
+            "name": "weather",
+            "arguments": {
+              "city": "Paris",
+              "lr": 1e-05
+            }
+          },
+          {
+            "name": "ping",
+            "arguments": {}
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "hy4_parse_finished",
+      "parser": {
+        "format": "hy4"
+      },
+      "raw": "think</think:opensource>ok<tool_calls:opensource><tool_call:opensource>get_weather<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Paris</arg_value:opensource></tool_call:opensource></tool_calls:opensource><｜hy_end:opensource｜>",
+      "in_thinking": true,
+      "stopped": true,
+      "want": {
+        "reasoning": "think",
+        "content": "ok",
+        "tool_calls": [
+          {
+            "name": "get_weather",
+            "arguments": {
+              "city": "Paris"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "inherit_text_calls_explicit_empty_in_text",
+      "parser": {
+        "config_file": {
+          "file": "inkling2_tokenizer_config.json",
+          "template": "{{ '<|content_invoke_tool_json|>' }}",
+          "set": {
+            "response_template.fields.tool_calls.in_text": []
+          }
+        }
+      },
+      "raw": "<|message_model|><|content_text|>ChaFod<|content_invoke_tool_json|>{\"name\":\"ChaFod\",\"args\":{\"TheFod\":\"PIZZA\"}}<|end_message|>",
+      "want": {
+        "content": "ChaFod<|content_invoke_tool_json|>{\"name\":\"ChaFod\",\"args\":{\"TheFod\":\"PIZZA\"}}"
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "inherit_text_calls_from_builtin",
+      "parser": {
+        "config_file": {
+          "file": "inkling2_tokenizer_config.json",
+          "template": "{{ '<|content_invoke_tool_json|>' }}"
+        }
+      },
+      "raw": "<|message_model|><|content_text|>ChaFod<|content_invoke_tool_json|>{\"name\":\"ChaFod\",\"args\":{\"TheFod\":\"PIZZA\"}}<|end_message|>",
+      "want": {
+        "content": "ChaFod",
+        "tool_calls": [
+          {
+            "name": "ChaFod",
+            "arguments": {
+              "TheFod": "PIZZA"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "inherit_text_calls_lookahead_closer_skips",
+      "parser": {
+        "config_file": {
+          "file": "inkling2_tokenizer_config.json",
+          "template": "{{ '<|content_invoke_tool_json|>' }}",
+          "set": {
+            "response_template.fields.content.close": null,
+            "response_template.fields.content.close_pattern": "<\\|end_message\\|>|(?=<next>)"
+          }
+        }
+      },
+      "raw": "<|message_model|><|content_text|>ChaFod<|content_invoke_tool_json|>{\"name\":\"ChaFod\",\"args\":{\"TheFod\":\"PIZZA\"}}<|end_message|>",
+      "want": {
+        "content": "ChaFod<|content_invoke_tool_json|>{\"name\":\"ChaFod\",\"args\":{\"TheFod\":\"PIZZA\"}}"
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "inherit_text_calls_own_without_chat",
+      "parser": {
+        "config_file": {
+          "file": "inkling2_tokenizer_config.json",
+          "inherit": false
+        }
+      },
+      "raw": "<|message_model|><|content_text|>ChaFod<|content_invoke_tool_json|>{\"name\":\"ChaFod\",\"args\":{\"TheFod\":\"PIZZA\"}}<|end_message|>",
+      "want": {
+        "content": "ChaFod<|content_invoke_tool_json|>{\"name\":\"ChaFod\",\"args\":{\"TheFod\":\"PIZZA\"}}"
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "inkling_bare_call",
+      "parser": {
+        "format": "inkling2"
+      },
+      "raw": "<|content_invoke_tool_json|>{\"name\": \"ping\", \"args\": {}}<|end_message|>",
+      "want": {
+        "tool_calls": [
+          {
+            "name": "ping",
+            "arguments": {}
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parser",
+      "name": "inkling_builtin_thinking_off",
+      "parser": {
+        "builtin_for": "{%- set eff = reasoning_effort if reasoning_effort is defined else 0.9 -%}\n{%- if eff is string and eff not in [\"none\", \"low\"] %}{{ raise_exception(\"bad effort\") }}{% endif -%}\nThinking effort level: {{ {\"none\": 0, \"low\": 0.2}[eff] if eff is string else eff }}\n{%- if false %}<|content_invoke_tool_json|>{% endif %}"
+      },
+      "thinking_off": [
+        {
+          "tools": false,
+          "want": [
+            "<|message_model|><|content_text|>",
+            null
+          ]
+        },
+        {
+          "tools": true,
+          "want": [
+            "",
+            96
+          ]
+        }
+      ]
+    },
+    {
+      "kind": "parse",
+      "name": "inkling_text_call_bfcl",
+      "parser": {
+        "format": "inkling2"
+      },
+      "raw": "<|message_model|><|content_text|>ChaFod<|content_invoke_tool_json|>{\"name\":\"ChaFod\",\"args\":{\"TheFod\":\"PIZZA\"}}<|end_message|>",
+      "splits": "all_and_chars",
+      "want": {
+        "content": "ChaFod",
+        "tool_calls": [
+          {
+            "name": "ChaFod",
+            "arguments": {
+              "TheFod": "PIZZA"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "inkling_text_call_eof_without_closer",
+      "parser": {
+        "format": "inkling2"
+      },
+      "raw": "<|message_model|><|content_text|>go <|content_invoke_tool_json|>{\"name\":\"ping\",\"args\":{}}",
+      "splits": "all_and_chars",
+      "want": {
+        "content": "go ",
+        "tool_calls": [
+          {
+            "name": "ping",
+            "arguments": {}
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "inkling_text_call_followed_by_text",
+      "parser": {
+        "format": "inkling2"
+      },
+      "raw": "<|message_model|><|content_text|>go <|content_invoke_tool_json|>{\"name\":\"ping\",\"args\":{}}<|end_message|><|message_model|><|content_text|>done<|end_message|>",
+      "splits": "all_and_chars",
+      "want": {
+        "content": "go done",
+        "tool_calls": [
+          {
+            "name": "ping",
+            "arguments": {}
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "inkling_text_call_header_newline",
+      "parser": {
+        "format": "inkling2"
+      },
+      "raw": "<|message_model|><|content_text|>A<|message_model|>ping\n<|content_invoke_tool_json|>{\"name\":\"ping\",\"args\":{}}<|end_message|>",
+      "splits": "all_and_chars",
+      "want": {
+        "content": "A",
+        "tool_calls": [
+          {
+            "name": "ping",
+            "arguments": {}
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "inkling_text_call_header_prefix",
+      "parser": {
+        "format": "inkling2"
+      },
+      "raw": "<|message_model|><|content_text|>A<|message_model|>ping<|content_invoke_tool_json|>{\"name\":\"ping\",\"args\":{}}<|end_message|>",
+      "splits": "all_and_chars",
+      "want": {
+        "content": "A",
+        "tool_calls": [
+          {
+            "name": "ping",
+            "arguments": {}
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "inkling_text_call_ignored_in_thinking",
+      "parser": {
+        "format": "inkling2"
+      },
+      "raw": "<|message_model|><|content_thinking|>A<|content_invoke_tool_json|>{\"name\":\"ping\",\"args\":{}}<|end_message|>",
+      "want": {
+        "reasoning": "A<|content_invoke_tool_json|>{\"name\":\"ping\",\"args\":{}}"
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "inkling_text_call_ignored_without_tools",
+      "parser": {
+        "format": "inkling2"
+      },
+      "raw": "<|message_model|><|content_text|>A<|content_invoke_tool_json|>{\"name\":\"ping\",\"args\":{}}<|end_message|>",
+      "no_tools": true,
+      "want": {
+        "content": "A<|content_invoke_tool_json|>{\"name\":\"ping\",\"args\":{}}"
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "inkling_text_call_nbsp_after_json",
+      "parser": {
+        "format": "inkling2"
+      },
+      "raw": "<|message_model|><|content_text|>go <|content_invoke_tool_json|>{\"name\":\"ping\",\"args\":{}} <|end_message|>",
+      "splits": "all_and_chars",
+      "want": {
+        "content": "go ",
+        "tool_calls": [
+          {
+            "name": "ping",
+            "arguments": {}
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "inkling_text_call_negative_exp",
+      "parser": {
+        "format": "inkling2"
+      },
+      "raw": "<|message_model|><|content_text|>go <|content_invoke_tool_json|>{\"name\":\"ping\",\"args\":{\"x\":-1.5e+2}}<|end_message|>",
+      "splits": "all_and_chars",
+      "want": {
+        "content": "go ",
+        "tool_calls": [
+          {
+            "name": "ping",
+            "arguments": {
+              "x": -150.0
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "inkling_text_call_prose_mention",
+      "parser": {
+        "format": "inkling2"
+      },
+      "raw": "<|message_model|><|content_text|>Say <|content_invoke_tool_json|> now.<|end_message|>",
+      "splits": "all_and_chars",
+      "want": {
+        "content": "Say <|content_invoke_tool_json|> now.",
+        "tool_calls": []
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "inkling_text_call_second_marker",
+      "parser": {
+        "format": "inkling2"
+      },
+      "raw": "<|message_model|><|content_text|>Say <|content_invoke_tool_json|> or <|content_invoke_tool_json|>{\"name\":\"ping\",\"args\":{}}<|end_message|>",
+      "splits": "all_and_chars",
+      "want": {
+        "content": "Say <|content_invoke_tool_json|> or ",
+        "tool_calls": [
+          {
+            "name": "ping",
+            "arguments": {}
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "inkling_text_call_tool_error_block",
+      "parser": {
+        "format": "inkling2"
+      },
+      "raw": "<|message_model|><|content_tool_error|>Failed: <|content_invoke_tool_json|>{\"name\":\"ping\",\"args\":{}}<|end_message|>",
+      "splits": "all_and_chars",
+      "want": {
+        "content": "Failed: <|content_invoke_tool_json|>{\"name\":\"ping\",\"args\":{}}",
+        "tool_calls": []
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "inkling_text_call_truncated_closer",
+      "parser": {
+        "format": "inkling2"
+      },
+      "raw": "<|message_model|><|content_text|>go <|content_invoke_tool_json|>{\"name\":\"ping\",\"args\":{}}<|end_mess",
+      "splits": "all_and_chars",
+      "want": {
+        "content": "go <|content_invoke_tool_json|>{\"name\":\"ping\",\"args\":{}}<|end_mess",
+        "tool_calls": []
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "inkling_text_flush_bad_open",
+      "parser": {
+        "format": "inkling2"
+      },
+      "raw": "<|message_model|><|content_text|>Say <|content_invoke_tool_json|>{oops now",
+      "no_finish": true,
+      "want": {
+        "content": "Say <|content_invoke_tool_json|>{oops now"
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "inkling_text_flush_bad_value",
+      "parser": {
+        "format": "inkling2"
+      },
+      "raw": "<|message_model|><|content_text|>Say <|content_invoke_tool_json|>{\"name\":oops now",
+      "no_finish": true,
+      "want": {
+        "content": "Say <|content_invoke_tool_json|>{\"name\":oops now"
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "inkling_text_flush_newline_in_str",
+      "parser": {
+        "format": "inkling2"
+      },
+      "raw": "<|message_model|><|content_text|>Say <|content_invoke_tool_json|>{\"name\":\"x\n",
+      "no_finish": true,
+      "want": {
+        "content": "Say <|content_invoke_tool_json|>{\"name\":\"x\n"
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "inkling_text_flush_plain",
+      "parser": {
+        "format": "inkling2"
+      },
+      "raw": "<|message_model|><|content_text|>Say <|content_invoke_tool_json|> now",
+      "no_finish": true,
+      "want": {
+        "content": "Say <|content_invoke_tool_json|> now"
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "inkling_thinking_off_text_reply",
+      "parser": {
+        "format": "inkling2"
+      },
+      "raw": "<|message_model|><|content_text|>Yes.<|end_message|>",
+      "want": {
+        "content": "Yes."
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "literal_text_call_held_before_closer",
+      "parser": {
+        "inline": {
+          "fields": {
+            "content": {
+              "open": "<t>",
+              "close": "x<c>!",
+              "content": "text"
+            },
+            "tool_calls": {
+              "open": "<c>",
+              "close": "x<c>!",
+              "content": "json",
+              "in_text": [
+                "<t>"
+              ],
+              "transform": {
+                "type": "function",
+                "function": {
+                  "name": "{content.name}",
+                  "arguments": "{content.args}"
+                }
+              }
+            }
+          }
+        }
+      },
+      "raw": "<t>Ax<c>!B",
+      "splits": "all_and_chars",
+      "want": {
+        "content": "AB"
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "literal_text_call_overlapping_opener",
+      "parser": {
+        "inline": {
+          "fields": {
+            "content": {
+              "open": "<t>",
+              "close": "</t>",
+              "content": "text"
+            },
+            "tool_calls": {
+              "open": "aba",
+              "close": "</t>",
+              "content": "json",
+              "in_text": [
+                "<t>"
+              ],
+              "transform": {
+                "type": "function",
+                "function": {
+                  "name": "{content.name}",
+                  "arguments": "{content.args}"
+                }
+              }
+            }
+          }
+        }
+      },
+      "raw": "<t>ababa{\"name\":\"ping\",\"args\":{}}</t>",
+      "splits": "all_and_chars",
+      "want": {
+        "content": "ab",
+        "tool_calls": [
+          {
+            "name": "ping",
+            "arguments": {}
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "literal_text_call_trailing_brace_at_eof",
+      "parser": {
+        "inline": {
+          "fields": {
+            "content": {
+              "open": "<t>",
+              "close": "}!",
+              "content": "text"
+            },
+            "tool_calls": {
+              "open": "<c>",
+              "close": "}!",
+              "content": "json",
+              "in_text": [
+                "<t>"
+              ],
+              "transform": {
+                "type": "function",
+                "function": {
+                  "name": "{content.name}",
+                  "arguments": "{content.args}"
+                }
+              }
+            }
+          }
+        }
+      },
+      "raw": "<t><c>{\"name\":\"ping\",\"args\":{}}",
+      "splits": "all_and_chars",
+      "want": {
+        "tool_calls": [
+          {
+            "name": "ping",
+            "arguments": {}
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parser",
+      "name": "own_template_inherits_thinking_off",
+      "parser": {
+        "config_file": {
+          "file": "inkling2_tokenizer_config.json",
+          "template": "{%- set eff = reasoning_effort if reasoning_effort is defined else 0.9 -%}\n{%- if eff is string and eff not in [\"none\", \"low\"] %}{{ raise_exception(\"bad effort\") }}{% endif -%}\nThinking effort level: {{ {\"none\": 0, \"low\": 0.2}[eff] if eff is string else eff }}\n{%- if false %}<|content_invoke_tool_json|>{% endif %}"
+        }
+      },
+      "thinking_off": [
+        {
+          "tools": false,
+          "want": [
+            "<|message_model|><|content_text|>",
+            null
+          ]
+        },
+        {
+          "tools": true,
+          "want": [
+            "",
+            96
+          ]
+        }
+      ]
+    },
+    {
+      "kind": "parser",
+      "name": "own_template_mismatched_markers_no_thinking_off",
+      "parser": {
+        "config_file": {
+          "file": "inkling2_tokenizer_config.json",
+          "template": "{%- set eff = reasoning_effort if reasoning_effort is defined else 0.9 -%}\n{%- if eff is string and eff not in [\"none\", \"low\"] %}{{ raise_exception(\"bad effort\") }}{% endif -%}\nThinking effort level: {{ {\"none\": 0, \"low\": 0.2}[eff] if eff is string else eff }}\n{%- if false %}<|content_invoke_tool_json|>{% endif %}",
+          "replace": [
+            "content_thinking",
+            "content_reasoning"
+          ]
+        }
+      },
+      "thinking_off": [
+        {
+          "tools": false,
+          "want": null
+        }
+      ]
+    },
+    {
+      "kind": "parse",
+      "name": "pattern_thinking_opener_stream",
+      "parser": {
+        "ref": "pattern_think"
+      },
+      "chunks": [
+        "a<thi",
+        "nk deep>",
+        "\n",
+        "plan",
+        "</think>b<think>",
+        "\n"
+      ],
+      "no_tools": true,
+      "want": {
+        "content": "ab",
+        "reasoning": "plan",
+        "events": [
+          [
+            "content",
+            "a"
+          ],
+          [
+            "reasoning",
+            "plan"
+          ],
+          [
+            "content",
+            "b"
+          ]
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "pattern_thinking_opener_unmatched",
+      "parser": {
+        "ref": "pattern_think"
+      },
+      "raw": "<think!</think>x",
+      "no_tools": true,
+      "want": {
+        "content": "<think!</think>x"
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "qwen35_tagged_parameter_calls",
+      "parser": {
+        "format": "qwen35"
+      },
+      "raw": "Let me check.\n\n<tool_call>\n<function=get_weather>\n<parameter=city>\nNew York\n</parameter>\n<parameter=days>\n3\n</parameter>\n<parameter=note>\nline one\nline two\n</parameter>\n</function>\n</tool_call><|im_end|>",
+      "want": {
+        "content": "Let me check.\n\n",
+        "tool_calls": [
+          {
+            "name": "get_weather",
+            "arguments": {
+              "city": "New York",
+              "days": 3,
+              "note": "line one\nline two"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "qwen3_builtin_think_and_call",
+      "parser": {
+        "builtin_for": "<tool_call>"
+      },
+      "raw": "<think>\nhm\n</think>\n\n<tool_call>\n{\"name\": \"f\", \"arguments\": {}}\n</tool_call>",
+      "want": {
+        "reasoning": "hm",
+        "tool_calls": [
+          {
+            "name": "f",
+            "arguments": {}
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "recover_closed_empty_content",
+      "parser": {
+        "format": "glm53"
+      },
+      "raw": "plan</think>",
+      "in_thinking": true,
+      "stopped": true,
+      "want": {
+        "reasoning": "plan"
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "recover_closed_normal",
+      "parser": {
+        "format": "glm53"
+      },
+      "raw": "plan</think>answer",
+      "in_thinking": true,
+      "stopped": true,
+      "want": {
+        "reasoning": "plan",
+        "content": "answer"
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "recover_explicit_open_not_rewritten",
+      "parser": {
+        "format": "glm53"
+      },
+      "raw": "preface <think>draft",
+      "in_thinking": false,
+      "stopped": true,
+      "want": {
+        "reasoning": "draft",
+        "content": "preface "
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "recover_unclosed_direct",
+      "parser": {
+        "format": "glm53"
+      },
+      "raw": "Red square, blue circle.",
+      "in_thinking": true,
+      "stopped": true,
+      "want": {
+        "content": "Red square, blue circle."
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "recover_unclosed_truncated_stays_reasoning",
+      "parser": {
+        "format": "glm53"
+      },
+      "raw": "Still thinking...",
+      "in_thinking": true,
+      "stopped": false,
+      "want": {
+        "reasoning": "Still thinking..."
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "recover_unclosed_with_call",
+      "parser": {
+        "format": "glm53"
+      },
+      "raw": "Looking.<tool_call>ping<arg_key>x</arg_key><arg_value>1</arg_value></tool_call>",
+      "in_thinking": true,
+      "stopped": true,
+      "want": {
+        "content": "Looking.",
+        "tool_calls": [
+          {
+            "name": "ping",
+            "arguments": {
+              "x": 1
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parser",
+      "name": "reject_unfit_empty_in_text_host",
+      "parser": {
+        "format_patch": {
+          "format": "inkling2",
+          "set": {
+            "fields.tool_calls.in_text": [
+              ""
+            ]
+          }
+        }
+      },
+      "error": true
+    },
+    {
+      "kind": "parser",
+      "name": "reject_unfit_in_text_on_content",
+      "parser": {
+        "format_patch": {
+          "format": "inkling2",
+          "set": {
+            "fields.content.in_text": [
+              "<|content_text|>"
+            ]
+          }
+        }
+      },
+      "error": true
+    },
+    {
+      "kind": "parser",
+      "name": "reject_unfit_mismatched_close",
+      "parser": {
+        "format_patch": {
+          "format": "inkling2",
+          "set": {
+            "fields.tool_calls.close": "</call>"
+          }
+        }
+      },
+      "error": true
+    },
+    {
+      "kind": "parser",
+      "name": "reject_unfit_null_open_pattern",
+      "parser": {
+        "format_patch": {
+          "format": "inkling2",
+          "set": {
+            "fields.tool_calls.open_pattern": null
+          }
+        }
+      },
+      "error": true
+    },
+    {
+      "kind": "parser",
+      "name": "reject_unfit_same_prefix_and_marker",
+      "parser": {
+        "format_patch": {
+          "format": "inkling2",
+          "set": {
+            "fields.tool_calls.open_pattern": "(?:<\\|content_invoke_tool_json\\|>[^<]*)?<\\|content_invoke_tool_json\\|>"
+          }
+        }
+      },
+      "error": true
+    },
+    {
+      "kind": "parser",
+      "name": "reject_unfit_wide_open_pattern",
+      "parser": {
+        "format_patch": {
+          "format": "inkling2",
+          "set": {
+            "fields.tool_calls.open_pattern": "(?:<\\|message_model\\|>[^<]*)?<\\|content_invoke_tool_json\\|>(?:x)?"
+          }
+        }
+      },
+      "error": true
+    },
+    {
+      "kind": "parse",
+      "name": "standard_json_template_call",
+      "parser": {
+        "ref": "json_std"
+      },
+      "raw": "<think>\nok</think><tool_call>\n{\"name\":\"sum\",\"arguments\":{\"x\":2}}</tool_call><|im_end|>",
+      "want": {
+        "reasoning": "ok",
+        "tool_calls": [
+          {
+            "name": "sum",
+            "arguments": {
+              "x": 2
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "standard_json_template_empty_think",
+      "parser": {
+        "ref": "json_std"
+      },
+      "raw": "<think>\n</think>hi",
+      "no_tools": true,
+      "want": {
+        "content": "hi"
+      }
+    }
+  ]
+}

@@ -12,8 +12,6 @@ mod marks_test;
 mod pyfloat;
 mod response;
 mod template;
-#[cfg(test)]
-mod template_test;
 
 pub use config::ChatSettings;
 pub use marks::{EDGE_MARK, PLAIN_MARK};

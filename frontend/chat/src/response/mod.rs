@@ -1,20 +1,18 @@
 //! Generic response parser driven by `tokenizer_config.json`.
 
 mod call;
-#[cfg(test)]
-mod close_test;
 mod closer;
 mod formats;
-mod json;
 #[cfg(test)]
-mod parse_test;
+mod formats_test;
+mod json;
 mod pattern;
+#[cfg(test)]
+mod pattern_test;
 mod reply;
 #[cfg(test)]
 mod reply_test;
 mod spec;
-#[cfg(test)]
-mod stream_test;
 mod tool_stream;
 
 use crate::template::{FunctionCall, Message, Template, ToolCall, spaced};
