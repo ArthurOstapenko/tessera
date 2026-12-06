@@ -833,3 +833,65 @@ fn qheal_manifest() {
     check_malformed_record(&dir.join("malformed"));
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// Needs `TESSERA_K56_SAMPLES`: K5 and K6 mul1-f16 encodes and weights.
+#[test]
+#[ignore]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the sample directory comes from the caller"
+)]
+fn encoder_weights_match() {
+    use super::format::{codes, halves as read_halves, record};
+    use super::qheal::View;
+    use tessera_engine::trellis::rotated;
+    let dir = std::env::var("TESSERA_K56_SAMPLES").unwrap();
+    let names = [
+        "self_attn.o_proj",
+        "self_attn.q_b_proj",
+        "self_attn.q_a_proj",
+        "self_attn.kv_a_proj_with_mqa",
+    ];
+    for k in [5, 6] {
+        let open = |what: &str| {
+            File::open(&Path::new(&dir).join(format!("k{k}-{what}-044.safetensors"))).unwrap()
+        };
+        let (file, dw) = (open("exlr8-dense"), open("dw"));
+        for name in names {
+            let f = View::plain(&file);
+            let r = record(f, name).unwrap();
+            let side = |s: &str| read_halves(f, &format!("{name}.{s}")).unwrap();
+            let got = rotated(
+                &codes(f, name).unwrap(),
+                r.inp,
+                r.out,
+                &side("suh"),
+                &side("svh"),
+            );
+            let want: Vec<u16> = dw
+                .bytes(&format!("model.layers.44.{name}.weight"))
+                .unwrap()
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| u16::from_le_bytes(*b))
+                .collect();
+            let rms = (got.iter().map(|x| x * x).sum::<f32>() / got.len() as f32).sqrt();
+            let (mut wrong, mut worst) = (0usize, 0f32);
+            for (x, w) in got.iter().zip(&want) {
+                let b = x.to_bits();
+                let ulps = (i32::from(((b + 0x7FFF + ((b >> 16) & 1)) >> 16) as u16)
+                    - i32::from(*w))
+                .abs();
+                wrong += usize::from(ulps > 0);
+                if ulps > 1 {
+                    worst = worst.max((x - f32::from_bits(u32::from(*w) << 16)).abs() / rms);
+                }
+            }
+            assert!(
+                wrong * 1000 < want.len() && worst < 1e-5,
+                "K{k} {name}: {wrong} {worst}"
+            );
+        }
+    }
+}

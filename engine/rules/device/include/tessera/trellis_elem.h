@@ -47,9 +47,10 @@ TESSERA_FN float scalar_elem(const u8* base, u32 in_dim, u32 out_dim, u32 k, u32
         return narrow_f32(raw);
     }
     u32 st = win >> 16u;
-    if (book == BOOK_MUL1) {
+    if (book == BOOK_MUL1 || book == BOOK_MUL1_F16) {
         u32 z = st * MUL1;
         u32 sum = (z & 255u) + ((z >> 8u) & 255u) + ((z >> 16u) & 255u) + (z >> 24u);
+        if (book == BOOK_MUL1_F16) return float(int(sum) - 510) * MUL1_SCALE;
         return narrow_f32(float(1024u + sum) * MUL1_SCALE + MUL1_OFFSET);
     }
     u32 x = ((st * MCG) & 0x8FFF8FFFu) ^ 0x3B603B60u;
@@ -192,10 +193,10 @@ static __device__ __forceinline__ word_map book_map(u32 lane) {
     }
 }
 
-// Applies the pmul1x-f16 codebook scale.
+// Applies an integer codebook's scale.
 template <u32 BOOK, u32 NT>
 static __device__ __forceinline__ void scale_acc(float acc[NT][4]) {
-    if constexpr (BOOK == BOOK_PMUL1X_F16) {
+    if constexpr (book_scale<BOOK>() != 1.0f) {
         constexpr float s = book_scale<BOOK>();
 #pragma unroll
         for (u32 ti = 0u; ti < NT; ti++) {

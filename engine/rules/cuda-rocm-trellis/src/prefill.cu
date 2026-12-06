@@ -54,10 +54,10 @@ constexpr u32 DTR_TILE = 512u;
 
 constexpr u32 DTR_STRIDE = 8u * DTR_TILE;
 
-template <u32 NT>
+template <u32 NT, u32 W = 2048u>
 union alignas(16) dtr_pre_smem {
-    static constexpr u32 BS = (NT <= 8u) ? 2u : 1u;
-    struct { u32 btab[BS][NT * DTR_TILE]; u32 wtiles[2][2048]; } k;
+    static constexpr u32 BS = (NT <= 4u || (NT <= 8u && W <= 2048u)) ? 2u : 1u;
+    struct { u32 btab[BS][NT * DTR_TILE]; u32 wtiles[2][W]; } k;
     struct { float out[32][128]; u32 rot[4 * DTR_TILE]; } e;
 };
 
@@ -67,7 +67,7 @@ static __device__ __forceinline__ void dtr_run_mma(const u32* wtiles, const u32*
                                                    const trellis::word_map& wm,
                                                    float acc[NT][4]) {
 #if DTR_MX8
-    if constexpr ((K2 % 2u) == 0u && BOOK != trellis::BOOK_PMUL1X_F16) {
+    if constexpr ((K2 % 2u) == 0u && trellis::book_scale<BOOK>() == 1.0f) {
         if constexpr (NT >= 2u) {
             if (active_ti < NT) {
                 trellis::blk_mma_mx8<K2 / 2u, BOOK, NT, true>(
@@ -147,23 +147,17 @@ template <u32 K2>
 static __device__ __forceinline__ void dtr_load_w(u32* dst, const u8* gb, bool aligned, u32 tid,
                                                   u64 w_pol) {
     if (aligned) {
-        if (K2 != 3u || tid < 192u) {
-            u32* p0 = dst + (tid << 2u);
+#pragma unroll
+        for (u32 c = 0u; c < trellis::blk_regs<K2> / 4u; c++) {
+            if (!trellis::blk_part<K2>(c, tid)) continue;
+            u32* p = dst + 1024u * c + (tid << 2u);
             // Keep sm_120 ptxas from folding smem base into LDGSTS.
-            asm volatile("" : "+l"(p0));
-            matmul::cp16_evict(p0, gb + (tid << 4u), true, w_pol);
-        }
-        if constexpr (K2 > 4u) {
-            constexpr u32 rem = 64u * (K2 - 4u);
-            if (K2 == 8u || tid < rem) {
-                u32* p1 = dst + 1024u + (tid << 2u);
-                asm volatile("" : "+l"(p1));
-                matmul::cp16_evict(p1, gb + 4096u + (tid << 4u), true, w_pol);
-            }
+            asm volatile("" : "+l"(p));
+            matmul::cp16_evict(p, gb + 4096u * c + (tid << 4u), true, w_pol);
         }
         return;
     }
-    u32 reg[8];
+    u32 reg[trellis::blk_regs<K2>];
     trellis::blk_load_k2<K2>(gb, tid, false, reg);
     trellis::blk_store_k2<K2>(reg, tid, dst);
 }
@@ -212,7 +206,7 @@ static __device__ __forceinline__ void dtr_kloop(
         if (has_nxt) prim::block_sync();
     }
 #endif
-    if constexpr (BOOK == trellis::BOOK_PMUL1X_F16) { constexpr float s = trellis::book_scale<BOOK>();
+    if constexpr (trellis::book_scale<BOOK>() != 1.0f) { constexpr float s = trellis::book_scale<BOOK>();
 #pragma unroll
         for (u32 ti = 0u; ti < NT; ti++) { acc[ti][0] *= s; acc[ti][1] *= s; acc[ti][2] *= s; acc[ti][3] *= s; } }
 }
@@ -246,13 +240,13 @@ static __device__ __forceinline__ void dtr_load_x(u32* dst_base, const u32* xpre
     }
 }
 
-template <u32 K2, u32 BOOK, u32 NT, bool TURNED, bool SPLIT, bool ROT_OUT = false>
+template <u32 K2, u32 BOOK, u32 NT, bool TURNED, bool SPLIT, bool ROT_OUT = false, u32 W = 2048u>
 static __device__ __forceinline__ void dtr_pre_body(const float* xpre_f, const u8* w,
                                                     const float* svh, const trellis::o_t* other,
                                                     const u8* bias_p, trellis::y_t* out, u32 m,
                                                     u32 n, u32 k, u32 mode, u32 ks,
-                                                    dtr_pre_smem<NT>& sm) {
-    constexpr u32 TB = 16u * K2, BS = dtr_pre_smem<NT>::BS;
+                                                    dtr_pre_smem<NT, W>& sm) {
+    constexpr u32 TB = 16u * K2, BS = dtr_pre_smem<NT, W>::BS;
     u32 blk_total = k >> 7u, xslot = (mode >> EPI_SLOT_SHIFT) & 3u;
     const u32* xpre = reinterpret_cast<const u32*>(xpre_f) +
                       u64(xslot) * u64((m + 63u) >> 6u) * blk_total * DTR_STRIDE;
@@ -273,7 +267,7 @@ static __device__ __forceinline__ void dtr_pre_body(const float* xpre_f, const u
     const u8* gb = trellis::tile_ptr_k2<K2>(w, k, n, 0u, ib0 << 3u, ob, input_side);
     trellis::word_map wm = trellis::book_map<K2, BOOK, DTR_MX8>(lane);
     float acc[NT][4];
-    dtr_kloop<K2, BOOK, NT, BS>(gb, sG, aligned, blk_per, active_ti, tid, j, lane, wm, sm.k.wtiles,
+    dtr_kloop<K2, BOOK, NT, BS, W>(gb, sG, aligned, blk_per, active_ti, tid, j, lane, wm, sm.k.wtiles,
                                 sm.k.btab, acc, [&](u32* dst, u32 c0) {
                                     dtr_load_x<NT>(dst, xpre, ib0 + c0, blk_total, rblk, active_ti, tid);
                                 }, trellis::no_rescale<NT>);
@@ -382,9 +376,9 @@ static __device__ __forceinline__ void dtr_pre_body(const float* xpre_f, const u
     const u8* bias_p, trellis::y_t* out, u32 m, u32 n, u32 k
 #define DTR_PRE_A xpre, w, svh, other, bias_p, out, m, n, k
 
-template <u32 K, u32 BOOK, u32 NT, bool SPLIT>
+template <u32 K, u32 BOOK, u32 NT, bool SPLIT, u32 W>
 static __device__ __noinline__ void dtr_pre_k(
-    DTR_PRE_P, u32 turned, u32 mode, u32 ks, dtr_pre_smem<NT>& sm) {
+    DTR_PRE_P, u32 turned, u32 mode, u32 ks, dtr_pre_smem<NT, W>& sm) {
     if (turned != 0u) dtr_pre_body<K, BOOK, NT, true, SPLIT>(DTR_PRE_A, mode, ks, sm);
     else dtr_pre_body<K, BOOK, NT, false, SPLIT>(DTR_PRE_A, mode, ks, sm);
 }
@@ -413,10 +407,15 @@ DTR_PRE_DEF(dtr_pre_k4_t16r, 16u, false, true, DTR_T16_BLK)
 #endif
 
 #if !defined(PRE_ONLY_DTR_K4)
+#if defined(PRE_ONLY_K2) && PRE_ONLY_K2 > 8
+#define DTR_PK2_W 3072u
+#else
+#define DTR_PK2_W 2048u
+#endif
 #define DTR_PK2_DEF(NAME, K2, BOOK, NT, BLK)                                                    \
     extern "C" __global__ __launch_bounds__(256, BLK) void NAME(                                \
         DTR_PRE_P, u32 bits, u32 book, u32 turned, u32 mode, u32 ks) {                          \
-        (void)bits; (void)book; __shared__ dtr_pre_smem<NT> sm;                                 \
+        (void)bits; (void)book; __shared__ dtr_pre_smem<NT, DTR_PK2_W> sm;                      \
         dtr_pre_k<K2, BOOK, NT, false>(DTR_PRE_A, turned, mode, ks, sm);                        \
     }
 
@@ -455,6 +454,8 @@ DTR_PK2_T(dtr_pre_pmul_k8, 8u, trellis::BOOK_PMUL1X_F16)
 DTR_PK2_T(dtr_pre_pmul1x_k3, 3u, trellis::BOOK_PMUL1X)
 #elif PRE_ONLY_BOOK == 4
 DTR_PK2_T(dtr_pre_pmul1x_k5, 5u, trellis::BOOK_PMUL1X)
+#elif PRE_ONLY_BOOK == 5
+DTR_PK2_T(dtr_pre_m1f, PRE_ONLY_K2, trellis::BOOK_MUL1_F16)
 #elif PRE_ONLY_K2 == 3
 DTR_PK2_T(dtr_pre_pmcgx_k3, 3u, trellis::BOOK_PMCGX)
 #else
