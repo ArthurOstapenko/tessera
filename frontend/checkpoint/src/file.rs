@@ -472,6 +472,10 @@ impl File {
 
     /// A tensor's values, widened to f32.
     pub fn floats(&self, name: &str) -> Result<Vec<f32>, Error> {
+        self.floats_span(name, None)
+    }
+
+    fn floats_span(&self, name: &str, rows: Option<(usize, usize)>) -> Result<Vec<f32>, Error> {
         let missing = || Error::Missing(name.into());
         let e = self.entries.get(name).ok_or_else(missing)?;
         let unknown = || Error::DType(format!("{name} is {}", e.dtype));
@@ -482,10 +486,24 @@ impl File {
             _ => return Err(unknown()),
         };
         let [start, end] = e.data_offsets;
-        let count = e.shape.iter().product::<usize>();
-        if end - start != count as u64 * width {
+        let total = e.shape.iter().product::<usize>();
+        if end - start != total as u64 * width {
             return Err(format(format_args!("{name} has the wrong byte count")));
         }
+        let (off, count) = match rows {
+            None => (start, total),
+            Some((first, want)) => {
+                let n = *e.shape.first().unwrap_or(&0);
+                if first.checked_add(want).is_none_or(|hi| hi > n) {
+                    return Err(format(format_args!("{name}: rows past {n}")));
+                }
+                if want == 0 {
+                    return Ok(Vec::new());
+                }
+                let stride = total / n;
+                (start + (first * stride) as u64 * width, want * stride)
+            }
+        };
         #[cfg(target_endian = "little")]
         if kind == Stored::F32
             && let Backing::Disk(disk) = &self.backing
@@ -494,10 +512,10 @@ impl File {
             // SAFETY: every 4-byte pattern is a valid f32.
             let raw =
                 unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), count * 4) };
-            disk.read(self.data + start, raw, self.reads)?;
+            disk.read(self.data + off, raw, self.reads)?;
             return Ok(out);
         }
-        let bytes = self.read(start, end)?;
+        let bytes = self.read(off, off + count as u64 * width)?;
         Ok(match kind {
             k if k == Stored::F32 => (bytes.as_chunks::<4>().0.iter())
                 .map(|b| f32::from_le_bytes(*b))
@@ -525,6 +543,10 @@ impl Offer for File {
         File::floats(self, name)
     }
 
+    fn float_rows(&self, name: &str, rows: (usize, usize)) -> Result<Vec<f32>, Error> {
+        self.floats_span(name, Some(rows))
+    }
+
     fn packed(&self, name: &str) -> Result<Vec<u8>, Error> {
         match self.entries.get(name) {
             Some(e) if half(&e.dtype) => self.bytes(name),
@@ -548,6 +570,14 @@ impl Offer for File {
         let elems: usize = e.shape.iter().product();
         let stride = (2 * elems / rows) as u64;
         self.bytes_at(name, first as u64 * stride, Some(count as u64 * stride))
+    }
+
+    fn packed_share(&self, name: &str, rows: (usize, usize)) -> Result<Vec<u8>, Error> {
+        match self.packed_rows(name, rows) {
+            Ok(bytes) => Ok(bytes),
+            Err(Error::DType(_)) => self.packed(name),
+            Err(e) => Err(e),
+        }
     }
 
     fn i64s(&self, name: &str) -> Result<Vec<i64>, Error> {
@@ -668,12 +698,20 @@ impl Offer for Shards {
         self.holding(name)?.floats(name)
     }
 
+    fn float_rows(&self, name: &str, rows: (usize, usize)) -> Result<Vec<f32>, Error> {
+        Offer::float_rows(self.holding(name)?, name, rows)
+    }
+
     fn packed(&self, name: &str) -> Result<Vec<u8>, Error> {
         Offer::packed(self.holding(name)?, name)
     }
 
     fn packed_rows(&self, name: &str, rows: (usize, usize)) -> Result<Vec<u8>, Error> {
         Offer::packed_rows(self.holding(name)?, name, rows)
+    }
+
+    fn packed_share(&self, name: &str, rows: (usize, usize)) -> Result<Vec<u8>, Error> {
+        Offer::packed_share(self.holding(name)?, name, rows)
     }
 
     fn i64s(&self, name: &str) -> Result<Vec<i64>, Error> {

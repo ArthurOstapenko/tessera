@@ -5,7 +5,7 @@ use std::error::Error;
 use tessera_bundle_core::names::{Rule, embed_slice};
 use tessera_bundle_core::repack;
 use tessera_bundle_core::{Overrides, Stream};
-use tessera_checkpoint::{Offer, Stored};
+use tessera_checkpoint::{Offer, Slice, Stored};
 use tessera_engine::dflash::Config;
 use tessera_engine::{Graph, PathSeg, Pins, PleConfig, PleRowFormat, Weight};
 
@@ -94,4 +94,42 @@ pub(crate) fn host_embed(
     );
     cfg.tables[0].shards[0].file = sp.file;
     Ok(Some(cfg))
+}
+
+pub(crate) fn is_stacked_bridge(s: &Slice) -> bool {
+    s.shape.len() == 3
+        && (s.name.ends_with("early_read_weights") || s.name.ends_with("feature_write_weights"))
+}
+
+pub(crate) fn take_part<T: Copy>(data: &[T], index: usize, count: usize) -> Vec<T> {
+    let chunk = data.len() / count;
+    data[index * chunk..(index + 1) * chunk].to_vec()
+}
+
+fn has_index(name: &str) -> bool {
+    name.split(['.', '_', '-'])
+        .any(|p| p.parse::<usize>().is_ok())
+}
+
+pub(crate) fn is_embed_norm(name: &str) -> bool {
+    let stem = name.strip_suffix(".weight").unwrap_or(name);
+    (stem == "embed_norm" || stem.ends_with(".embed_norm")) && !has_index(name)
+}
+
+pub(crate) fn is_head(name: &str) -> bool {
+    let stem = name.strip_suffix(".weight").unwrap_or(name);
+    (name.contains("lm_head")
+        || name.starts_with("output.")
+        || stem == "unembed"
+        || stem.ends_with(".unembed"))
+        && !has_index(name)
+}
+
+pub(crate) fn is_embed(name: &str) -> bool {
+    !is_head(name)
+        && !is_embed_norm(name)
+        && !name.contains("visual")
+        && !name.contains("vision")
+        && (name.contains("embed") || name.contains("embd") || name.contains("wte"))
+        && !has_index(name)
 }

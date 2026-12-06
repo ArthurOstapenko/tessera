@@ -295,11 +295,29 @@ pub(crate) fn bounds(len: usize, rows: Option<(usize, usize)>, width: usize) -> 
     (first * width).min(end)..end
 }
 
+/// Packed dense bytes, slicing `range` rows when supported.
+pub(crate) fn packed_dense_axis0(
+    f: View<'_>,
+    local: &str,
+    range: (usize, usize),
+) -> Result<Vec<u8>, Error> {
+    packed_dense_with(f, local, Some(range), true)
+}
+
 /// Packed bytes of dense tensor `local`, or `range` rows.
 pub(crate) fn packed_dense(
     f: View<'_>,
     local: &str,
     range: Option<(usize, usize)>,
+) -> Result<Vec<u8>, Error> {
+    packed_dense_with(f, local, range, false)
+}
+
+fn packed_dense_with(
+    f: View<'_>,
+    local: &str,
+    range: Option<(usize, usize)>,
+    soft: bool,
 ) -> Result<Vec<u8>, Error> {
     let matrix = local
         .strip_suffix(".codes")
@@ -308,6 +326,11 @@ pub(crate) fn packed_dense(
     let whole = local.ends_with(".weight");
     match record(f, matrix) {
         Ok(r) => {
+            let range = if soft {
+                range.filter(|&(a, n)| r.format != TRELLIS && a.saturating_add(n) <= r.out)
+            } else {
+                range
+            };
             f.verify_matrix(matrix)?;
             match r.format {
                 fmt if block_form(fmt).is_some() => {
@@ -352,6 +375,15 @@ pub(crate) fn packed_dense(
         }
         Err(e) => {
             if f.is_half(local) {
+                let range = if soft {
+                    range.filter(|&(a, n)| {
+                        f.shape(local)
+                            .and_then(|s| s.first())
+                            .is_some_and(|&rows| a.saturating_add(n) <= rows)
+                    })
+                } else {
+                    range
+                };
                 return match range {
                     Some(r) => f.packed_rows(local, r),
                     None => f.bytes(local),

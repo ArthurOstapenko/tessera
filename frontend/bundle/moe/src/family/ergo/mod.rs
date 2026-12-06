@@ -456,6 +456,15 @@ impl Offer for ErgoOffer {
         })
     }
 
+    fn float_rows(&self, name: &str, rows: (usize, usize)) -> Read<Vec<f32>> {
+        if self.qkv.contains_key(name) || self.swaps.contains_key(name) {
+            return Err(CpError::DType(format!(
+                "{name} cannot be read in float rows"
+            )));
+        }
+        self.inner.float_rows(name, rows)
+    }
+
     fn packed(&self, name: &str) -> Read<Vec<u8>> {
         if let Some(p) = self.qkv.get(name) {
             return self.slice_qkv(p, p.off, p.len);

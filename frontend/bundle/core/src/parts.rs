@@ -303,3 +303,110 @@ pub fn open_with(dir: &Path, name: &str, spec: &Spec<'_>) -> Result<Part> {
         },
     )
 }
+
+/// A set's matrices, one slice each, joined in order.
+pub(crate) fn stacked_raw(
+    offer: &dyn tessera_checkpoint::Offer,
+    by_name: &std::collections::HashMap<&str, &tessera_checkpoint::Slice>,
+    stored: tessera_checkpoint::Stored,
+    parts: &[String],
+    shape: Option<Vec<usize>>,
+    share: Option<tessera_engine::WeightShare>,
+) -> Result<crate::stream::RawData> {
+    let outer = shape.as_deref().and_then(|d| d.first()) == Some(&parts.len());
+    let member = shape.as_deref().map(|d| &d[1..]);
+    let can_inner = |slice: &[String]| {
+        member.is_some_and(|m| {
+            slice
+                .iter()
+                .all(|p| by_name.get(p.as_str()).is_some_and(|s| s.shape == m))
+        })
+    };
+    let (sub, inner) = match share.filter(|_| outer) {
+        Some(s) if s.axis == 0 && s.outer.is_none() && s.first + s.count <= parts.len() => {
+            (&parts[s.first..s.first + s.count], None)
+        }
+        Some(s) if s.axis > 0 && s.outer.is_none() && can_inner(parts) => {
+            (parts, Some((s.axis - 1, s.first, s.count)))
+        }
+        Some(s) if s.axis > 0 => match s.outer.filter(|&(f, c)| f + c <= parts.len()) {
+            Some((f, c)) if can_inner(&parts[f..f + c]) => {
+                (&parts[f..f + c], Some((s.axis - 1, s.first, s.count)))
+            }
+            _ => (parts, None),
+        },
+        _ => (parts, None),
+    };
+    if let tessera_checkpoint::Stored::Form(src) = stored
+        && src.name() != "f32"
+    {
+        let each = crate::parallel_map(sub.len(), 4, |at| match inner {
+            Some((ax, f, c)) => offer.packed_axis(&sub[at], ax, (f, c)),
+            None => offer.packed(&sub[at]),
+        })?;
+        let bytes = if src.name() == "nvfp4" {
+            tessera_engine::block::join_nvfp4(&each)
+        } else {
+            let mut all = Vec::with_capacity(each.iter().map(Vec::len).sum());
+            each.iter().for_each(|c| all.extend_from_slice(c));
+            all
+        };
+        return Ok(crate::stream::RawData::Packed(bytes));
+    }
+    let (read, cut) = if inner.is_none() && sub.len() != parts.len() {
+        (sub, true)
+    } else {
+        (parts, false)
+    };
+    let mut floats = Vec::new();
+    for p in read {
+        floats.extend(offer.floats(p)?);
+    }
+    let mut dims = shape.unwrap_or_else(|| vec![floats.len()]);
+    if cut && !dims.is_empty() {
+        dims[0] = read.len();
+    }
+    Ok(crate::stream::RawData::Floats(dims, floats))
+}
+
+/// Reads a slice's floats, optionally cut to rows or share.
+pub(crate) fn floats_raw(
+    offer: &dyn tessera_checkpoint::Offer,
+    slice: &tessera_checkpoint::Slice,
+    rows: Option<(usize, usize)>,
+    mut shape: Option<Vec<usize>>,
+    share: Option<tessera_engine::WeightShare>,
+    same_axis0: bool,
+) -> std::result::Result<crate::stream::RawData, tessera_checkpoint::Error> {
+    let axis0 = share.filter(|s| s.axis == 0 && s.outer.is_none());
+    let (want, cut_share) = match (rows, axis0) {
+        (Some((base, _)), Some(s)) => (Some((base + s.first, s.count)), true),
+        (Some(r), None) => (Some(r), false),
+        (None, Some(s)) if same_axis0 => (Some((s.first, s.count)), true),
+        (None, _) => (None, false),
+    };
+    let v = match want {
+        Some((first, count)) => match offer.float_rows(&slice.name, (first, count)) {
+            Ok(v) => v,
+            Err(tessera_checkpoint::Error::DType(_)) => {
+                let mut all = offer.floats(&slice.name)?;
+                let stride = slice.elements() / slice.shape[0];
+                all.copy_within(first * stride..(first + count) * stride, 0);
+                all.truncate(count * stride);
+                all.shrink_to_fit();
+                all
+            }
+            Err(e) => return Err(e),
+        },
+        None => offer.floats(&slice.name)?,
+    };
+    if cut_share
+        && let Some((_, count)) = want
+        && let Some(dims) = shape.as_mut()
+        && !dims.is_empty()
+    {
+        dims[0] = count;
+    }
+    let shape = shape.unwrap_or_else(|| vec![v.len()]);
+    Ok(crate::stream::RawData::Floats(shape, v))
+}

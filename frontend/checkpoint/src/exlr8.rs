@@ -13,7 +13,10 @@ use crate::offer::{Offer, Slice, Stored};
 pub use experts::Manifest;
 #[cfg(test)]
 pub(crate) use format::Xxh64;
-use format::{BF16, FP32, ROWS, coded, codes, dense_stored, halves, matrix, packed_dense, record};
+use format::{
+    BF16, FP32, ROWS, coded, codes, dense_stored, halves, matrix, packed_dense, packed_dense_axis0,
+    record,
+};
 use pack::open_local;
 use qheal::{QHeal, View};
 use shard::{Dense, Groups, Shard, expert_layers, layer_prefix, merge_extras, past, scan_extras};
@@ -906,20 +909,27 @@ impl Offer for Release {
     fn floats(&self, name: &str) -> Result<Vec<f32>, Error> {
         self.read(name)
     }
-
+    fn float_rows(&self, name: &str, rows: (usize, usize)) -> Result<Vec<f32>, Error> {
+        let no = || Err(Error::DType(format!("{name} cannot be read in float rows")));
+        if self.expert(name).is_some() {
+            return no();
+        }
+        let (file, local) = self.place(name);
+        self.view(&file, |f| match f.shape(&local) {
+            Some(_) => f.float_rows(&local, rows),
+            None => no(),
+        })
+    }
     fn packed(&self, name: &str) -> Result<Vec<u8>, Error> {
         Release::packed(self, name, None)
     }
-
     fn i64s(&self, name: &str) -> Result<Vec<i64>, Error> {
         let (file, local) = self.place(name);
         self.view(&file, |f| f.i64s(&local))
     }
-
     fn packed_rows(&self, name: &str, rows: (usize, usize)) -> Result<Vec<u8>, Error> {
         Release::packed(self, name, Some(rows))
     }
-
     /// Routed experts are cut. Other matrices are read whole.
     fn packed_share(&self, name: &str, rows: (usize, usize)) -> Result<Vec<u8>, Error> {
         let routed = self
@@ -927,10 +937,13 @@ impl Offer for Release {
             .is_some_and(|(_, l)| l.starts_with("experts."));
         Release::packed(self, name, routed.then_some(rows))
     }
-
-    /// Routed experts cut along expert or inner axis.
+    /// Slices routed experts, or dense matrices along axis 0.
     fn packed_axis(&self, name: &str, axis: u32, range: (usize, usize)) -> Result<Vec<u8>, Error> {
         let Some((layer, local)) = self.expert(name) else {
+            if axis == 0 {
+                let (file, local) = self.place(name);
+                return self.view(&file, |f| packed_dense_axis0(f, &local, range));
+            }
             return Release::packed(self, name, None);
         };
         let cut = match (local.starts_with("experts."), axis) {
@@ -946,7 +959,6 @@ impl Offer for Release {
         };
         self.expert_codes(layer, local, cut)
     }
-
     /// Routed experts cut along both expert and inner axes.
     fn packed_axes(
         &self,
@@ -957,27 +969,21 @@ impl Offer for Release {
         let Some((layer, local)) = self.expert(name) else {
             return Release::packed(self, name, None);
         };
-        let cut = match local.starts_with("experts.") {
-            true => experts::Cut {
-                experts: Some(axis0),
-                inner: Some(inner),
-            },
-            false => experts::Cut::default(),
-        };
-        self.expert_codes(layer, local, cut)
+        let cut = local.starts_with("experts.").then_some(experts::Cut {
+            experts: Some(axis0),
+            inner: Some(inner),
+        });
+        self.expert_codes(layer, local, cut.unwrap_or_default())
     }
-
     fn raw_span(&self, name: &str) -> Result<Option<RawSpan>, Error> {
         self.raw_location(name)
     }
-
     fn origin(&self) -> Option<String> {
         Some(match &self.at {
             Where::Dir(dir) => dir.display().to_string(),
             Where::Url(url) => url.clone(),
         })
     }
-
     fn notes(&self) -> Vec<String> {
         self.scan().1
     }

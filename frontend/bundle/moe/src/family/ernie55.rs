@@ -159,6 +159,13 @@ impl Offer for ErnieOffer {
         self.inner.packed_axis(name, axis, range)
     }
 
+    fn float_rows(&self, name: &str, rows: (usize, usize)) -> Read<Vec<f32>> {
+        if self.is_virtual(name) {
+            return Err(Self::no_slice(name));
+        }
+        self.inner.float_rows(name, rows)
+    }
+
     fn packed(&self, name: &str) -> Read<Vec<u8>> {
         if let Some((_, v)) = self.synthetic.get(name) {
             return Ok(f32_bytes(v));

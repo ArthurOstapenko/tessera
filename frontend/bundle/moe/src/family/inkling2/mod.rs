@@ -346,6 +346,11 @@ impl Offer for Inkling2Offer {
         })
     }
 
+    fn float_rows(&self, name: &str, rows: (usize, usize)) -> Read<Vec<f32>> {
+        self.refuse(name)?;
+        self.inner.float_rows(name, rows)
+    }
+
     fn packed(&self, name: &str) -> Read<Vec<u8>> {
         if let Some(res) = self.turned_bf16(name, None) {
             return res;

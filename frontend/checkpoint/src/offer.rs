@@ -74,6 +74,11 @@ pub trait Offer: Send + Sync {
     }
     /// Slice `name` widened to f32.
     fn floats(&self, name: &str) -> Result<Vec<f32>, Error>;
+    /// Rows `first..first + count` of `name`, widened to f32.
+    fn float_rows(&self, name: &str, rows: (usize, usize)) -> Result<Vec<f32>, Error> {
+        let _ = rows;
+        Err(Error::DType(format!("{name} cannot be read in float rows")))
+    }
     /// Slice `name` as its form's bytes.
     fn packed(&self, name: &str) -> Result<Vec<u8>, Error>;
     /// An `I64` slice's values.
@@ -205,6 +210,9 @@ impl Offer for OfferOverlay {
     }
     fn floats(&self, name: &str) -> Result<Vec<f32>, Error> {
         self.pick(name).floats(name)
+    }
+    fn float_rows(&self, name: &str, rows: (usize, usize)) -> Result<Vec<f32>, Error> {
+        self.pick(name).float_rows(name, rows)
     }
     fn packed(&self, name: &str) -> Result<Vec<u8>, Error> {
         self.pick(name).packed(name)

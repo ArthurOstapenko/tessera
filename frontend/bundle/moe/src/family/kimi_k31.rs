@@ -109,6 +109,15 @@ impl Offer for KimiOffer {
         Ok(v)
     }
 
+    fn float_rows(&self, name: &str, rows: (usize, usize)) -> Read<Vec<f32>> {
+        if self.padded.contains(name) {
+            return Err(tessera_checkpoint::Error::DType(format!(
+                "{name} cannot be read in float rows"
+            )));
+        }
+        self.inner.float_rows(name, rows)
+    }
+
     fn packed(&self, name: &str) -> Read<Vec<u8>> {
         match self.padded.contains(name) {
             true => self.trim_packed(name),

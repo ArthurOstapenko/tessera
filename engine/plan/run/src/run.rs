@@ -611,15 +611,17 @@ pub trait Run {
 
     /// This rank's part of weight `weight`, if it is split.
     fn share<'a>(&self, weight: u32, data: View<'a>) -> Result<View<'a>, Error> {
-        let loaded = self.plan().weights.iter().find(|l| l.weight == weight);
-        let Some(share) = loaded.and_then(|l| l.share) else {
+        let Some(l) = self.plan().weights.iter().find(|l| l.weight == weight) else {
             return Ok(data);
         };
-        let view = match share.outer_axis {
-            Some([first0, count0, _]) => data.slice(0, first0, count0),
+        let Some(s) = l.share.filter(|_| data.len() != l.slot.len) else {
+            return Ok(data);
+        };
+        let view = match s.outer_axis {
+            Some([f, c, _]) => data.slice(0, f, c),
             None => data,
         };
-        Ok(view.slice(share.axis as usize, share.first, share.count))
+        Ok(view.slice(s.axis as usize, s.first, s.count))
     }
 
     /// Uploads packed bytes for `weight` into `slot`.

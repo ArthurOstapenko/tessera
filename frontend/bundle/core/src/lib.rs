@@ -473,18 +473,25 @@ pub fn pull(
 fn load_claim(
     graph: &Graph,
     offer: &dyn Offer,
-    slice: &tessera_checkpoint::Slice,
+    by_name: &std::collections::HashMap<&str, &tessera_checkpoint::Slice>,
     c: &names::Claim,
     at: usize,
     share: Option<WeightShare>,
 ) -> Result<Loaded, Failure> {
+    let slice = by_name[c.name.as_str()];
     let w = &graph.weights[at];
     let axis = |e: &tessera_engine::DimExpr| e.value(&graph.dims, &|_| None).map(|n| n as usize);
     let shape: Option<Vec<usize>> = w.ty.shape.0.iter().map(axis).collect();
     let form = form(slice.stored, !c.parts.is_empty())?;
     let packed = matches!(slice.stored, Stored::Form(src) if src.name() != "f32");
+    let same_shape = shape.as_deref().is_none_or(|d| slice.shape == d);
+    let same_axis0 = shape
+        .as_deref()
+        .is_none_or(|d| !d.is_empty() && slice.shape.first() == d.first());
     let data = match (packed, c.rows) {
-        _ if !c.parts.is_empty() => stacked_raw(offer, slice.stored, &c.parts, shape, share)?,
+        _ if !c.parts.is_empty() => {
+            parts::stacked_raw(offer, by_name, slice.stored, &c.parts, shape, share)?
+        }
         (true, Some((base, len))) => {
             let rows = match share {
                 Some(s) if s.axis == 0 && s.outer.is_none() => (base + s.first, s.count),
@@ -493,20 +500,34 @@ fn load_claim(
             RawData::Packed(offer.packed_rows(&c.name, rows)?)
         }
         (true, None) => match (share, offer.filed(&c.name)) {
-            (Some(s), None) => RawData::Packed(match s.outer {
-                Some(outer) => offer.packed_axes(&c.name, outer, (s.axis, s.first, s.count))?,
-                None => offer.packed_axis(&c.name, s.axis, (s.first, s.count))?,
-            }),
+            (Some(s), Some(file))
+                if s.axis == 0
+                    && s.outer.is_none()
+                    && same_axis0
+                    && matches!(slice.stored, Stored::Form(src) if matches!(src.name(), "bf16" | "f16")) =>
+            {
+                match offer.packed_rows(&c.name, (s.first, s.count)) {
+                    Ok(bytes) => RawData::Packed(bytes),
+                    Err(tessera_checkpoint::Error::DType(_)) => RawData::Filed(file),
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            (Some(s), None) if same_shape || (s.axis == 0 && s.outer.is_none() && same_axis0) => {
+                RawData::Packed(match s.outer {
+                    Some(outer) => offer.packed_axes(&c.name, outer, (s.axis, s.first, s.count))?,
+                    None => offer.packed_axis(&c.name, s.axis, (s.first, s.count))?,
+                })
+            }
             (_, Some(file)) => RawData::Filed(file),
-            (None, None) => RawData::Packed(offer.packed(&c.name)?),
+            (_, None) => RawData::Packed(offer.packed(&c.name)?),
         },
-        (false, _) => floats_raw(offer, slice, c.rows, shape)?,
+        (false, _) => parts::floats_raw(offer, slice, c.rows, shape, share, same_axis0)?,
     };
     Ok(Loaded { form, data })
 }
 
 /// Runs `f` over `0..count`, fanning out past `min`.
-fn parallel_map<T: Send, E: Send>(
+pub(crate) fn parallel_map<T: Send, E: Send>(
     count: usize,
     min: usize,
     f: impl Fn(usize) -> Result<T, E> + Sync,
@@ -551,8 +572,7 @@ pub fn pull_raw(
         slices.iter().map(|s| (s.name.as_str(), s)).collect();
     let wanted: Vec<_> = (0..claims.len()).map(|i| shares(i as u32)).collect();
     let loaded = parallel_map(claims.len(), 8, |at| {
-        let c = &claims[at];
-        load_claim(graph, offer, by_name[c.name.as_str()], c, at, wanted[at])
+        load_claim(graph, offer, &by_name, &claims[at], at, wanted[at])
     })?;
     let forms: Vec<_> = loaded.iter().map(|l| l.form).collect();
     let pins = attach_mixed(names::pins(graph, &forms, layers), graph, offer, &claims);
@@ -660,75 +680,12 @@ pub fn each(
     stream::each_parallel(
         claims.len(),
         workers,
-        |at| {
-            let c = &claims[at];
-            load_claim(graph, offer, by_name[c.name.as_str()], c, at, wanted[at])
-        },
+        |at| load_claim(graph, offer, &by_name, &claims[at], at, wanted[at]),
         |_, item| {
             let f = item.form;
             take(item.into_weight(), f)
         },
     )
-}
-
-/// A set's matrices, one slice each, joined in order.
-fn stacked_raw(
-    offer: &dyn Offer,
-    stored: Stored,
-    parts: &[String],
-    shape: Option<Vec<usize>>,
-    share: Option<WeightShare>,
-) -> Result<RawData, Box<dyn Error + Send + Sync>> {
-    let outer = shape.as_deref().and_then(|d| d.first()) == Some(&parts.len());
-    let (sub, inner) = match share.filter(|_| outer) {
-        Some(s) if s.axis == 0 && s.outer.is_none() && s.first + s.count <= parts.len() => {
-            (&parts[s.first..s.first + s.count], None)
-        }
-        Some(s) if s.axis > 0 && s.outer.is_none() => (parts, Some((s.axis - 1, s.first, s.count))),
-        Some(s) if s.axis > 0 => match s.outer.filter(|&(f, c)| f + c <= parts.len()) {
-            Some((f, c)) => (&parts[f..f + c], Some((s.axis - 1, s.first, s.count))),
-            None => (parts, None),
-        },
-        _ => (parts, None),
-    };
-    if let Stored::Form(src) = stored
-        && src.name() != "f32"
-    {
-        let each = parallel_map(sub.len(), 4, |at| match inner {
-            Some((ax, f, c)) => offer.packed_axis(&sub[at], ax, (f, c)),
-            None => offer.packed(&sub[at]),
-        })?;
-        let bytes = if src.name() == "nvfp4" {
-            tessera_engine::block::join_nvfp4(&each)
-        } else {
-            let mut all = Vec::with_capacity(each.iter().map(Vec::len).sum());
-            each.iter().for_each(|c| all.extend_from_slice(c));
-            all
-        };
-        return Ok(RawData::Packed(bytes));
-    }
-    let mut floats = Vec::new();
-    for p in parts {
-        floats.extend(offer.floats(p)?);
-    }
-    let dims = shape.unwrap_or_else(|| vec![floats.len()]);
-    Ok(RawData::Floats(dims, floats))
-}
-
-/// A slice's floats, or its `rows`, in the graph's shape.
-fn floats_raw(
-    offer: &dyn Offer,
-    slice: &tessera_checkpoint::Slice,
-    rows: Option<(usize, usize)>,
-    shape: Option<Vec<usize>>,
-) -> Result<RawData, tessera_checkpoint::Error> {
-    let mut v = offer.floats(&slice.name)?;
-    if let Some((first, count)) = rows {
-        let stride = slice.elements() / slice.shape[0];
-        v = v[first * stride..(first + count) * stride].to_vec();
-    }
-    let shape = shape.unwrap_or_else(|| vec![v.len()]);
-    Ok(RawData::Floats(shape, v))
 }
 
 /// The architecture and graph sizes `dir/config.json` gives.

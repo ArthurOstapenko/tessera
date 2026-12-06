@@ -246,6 +246,45 @@ impl Torch {
         Ok(bytes)
     }
 
+    fn row_span(view: &View, first: usize, count: usize) -> Result<Option<usize>, Error> {
+        let rows = *view.shape.first().unwrap_or(&0);
+        if rows == 0 || count == 0 {
+            return Ok(None);
+        }
+        if first.checked_add(count).is_none_or(|end| end > rows) {
+            return Err(bad("row slice runs past the end"));
+        }
+        Ok(Some(view.shape[1..].iter().product()))
+    }
+
+    fn read_row_bytes(
+        &self,
+        view: &View,
+        entry: &zip::Entry,
+        (first, count): (usize, usize),
+    ) -> Result<Vec<u8>, Error> {
+        let Some(row_elems) = Self::row_span(view, first, count)? else {
+            return Ok(Vec::new());
+        };
+        let width = view.storage.dtype.width();
+        let elems = count * row_elems;
+        if is_contiguous(view) {
+            let _ = view.end().ok_or_else(|| bad("a view overflows"))?;
+            let off = entry.start + (view.offset + (first * row_elems) as u64) * width;
+            return self.read_bytes(off, elems as u64 * width);
+        }
+        let sub = slice_rows(view, first, count)?;
+        let end = sub.end().ok_or_else(|| bad("a view overflows"))?;
+        let lo = sub.offset.min(end);
+        let bytes = self.read_bytes(entry.start + lo * width, (end - lo) * width)?;
+        let w = width as usize;
+        let mut out = Vec::with_capacity(elems * w);
+        visit_strided(&sub, lo, elems, |at| {
+            out.extend_from_slice(&bytes[at * w..at * w + w]);
+        });
+        Ok(out)
+    }
+
     pub fn shape(&self, name: &str) -> Option<&[usize]> {
         self.views.get(name).map(|(v, _)| v.shape.as_slice())
     }
@@ -305,6 +344,26 @@ impl Offer for Torch {
         Torch::floats(self, name)
     }
 
+    fn float_rows(&self, name: &str, (first, count): (usize, usize)) -> Result<Vec<f32>, Error> {
+        let (view, entry) = self
+            .views
+            .get(name)
+            .ok_or_else(|| Error::Missing(name.into()))?;
+        #[cfg(all(unix, target_endian = "little"))]
+        if view.storage.dtype == DType::F32 && is_contiguous(view) {
+            let Some(row_elems) = Self::row_span(view, first, count)? else {
+                return Ok(Vec::new());
+            };
+            let _ = view.end().ok_or_else(|| bad("a view overflows"))?;
+            let off = entry.start + (view.offset + (first * row_elems) as u64) * 4;
+            let out = read_f32_direct(&self.file, off, count * row_elems, self.size)?;
+            crate::disk::evict_cache(&self.file);
+            return Ok(out);
+        }
+        let bytes = self.read_row_bytes(view, entry, (first, count))?;
+        Ok(widen_contiguous(view.storage.dtype, &bytes))
+    }
+
     fn packed(&self, name: &str) -> Result<Vec<u8>, Error> {
         let (view, entry) = self
             .views
@@ -332,7 +391,7 @@ impl Offer for Torch {
         Ok(out)
     }
 
-    fn packed_rows(&self, name: &str, (first, count): (usize, usize)) -> Result<Vec<u8>, Error> {
+    fn packed_rows(&self, name: &str, rows: (usize, usize)) -> Result<Vec<u8>, Error> {
         let (view, entry) = self
             .views
             .get(name)
@@ -340,28 +399,33 @@ impl Offer for Torch {
         if half(view.storage.dtype).is_none() {
             return Err(Error::DType(format!("{name} cannot be read in rows")));
         }
-        let rows = *view.shape.first().unwrap_or(&0);
-        if rows == 0 || count == 0 {
-            return Ok(Vec::new());
+        self.read_row_bytes(view, entry, rows)
+    }
+
+    fn packed_share(&self, name: &str, rows: (usize, usize)) -> Result<Vec<u8>, Error> {
+        match self.packed_rows(name, rows) {
+            Ok(bytes) => Ok(bytes),
+            Err(Error::DType(_)) => self.packed(name),
+            Err(e) => Err(e),
         }
-        if first.checked_add(count).is_none_or(|end| end > rows) {
-            return Err(bad("row slice runs past the end"));
-        }
-        let row_elems: usize = view.shape[1..].iter().product();
-        if is_contiguous(view) {
-            let _ = view.end().ok_or_else(|| bad("a view overflows"))?;
-            let off = entry.start + (view.offset + (first * row_elems) as u64) * 2;
-            let len = (count * row_elems) as u64 * 2;
-            return self.read_bytes(off, len);
-        }
-        let stride = 2 * row_elems;
-        let all = self.packed(name)?;
-        Ok(all[first * stride..(first + count) * stride].to_vec())
     }
 
     fn origin(&self) -> Option<String> {
         Some(self.path.display().to_string())
     }
+}
+
+/// Sub-view covering axis-0 rows `first..first + count`.
+fn slice_rows(view: &View, first: usize, count: usize) -> Result<View, Error> {
+    let step = *view.stride.first().unwrap_or(&0);
+    let offset = (first as u64)
+        .checked_mul(step)
+        .and_then(|d| view.offset.checked_add(d))
+        .ok_or_else(|| bad("row slice overflows"))?;
+    let mut sub = view.clone();
+    sub.offset = offset;
+    sub.shape[0] = count;
+    Ok(sub)
 }
 
 fn open_torch(

@@ -131,9 +131,14 @@ fn speculators_dspark() {
     }
 
     for g in [stepper::<Norm>(&cfg), stepper_host_embed::<Norm>(&cfg)] {
-        let sh = dflash_shard::shard(&g, &Parts::even(6), &|_, _, _, c| c.is_multiple_of(32))
-            .unwrap()
-            .graph;
+        let sharded =
+            dflash_shard::shard(&g, &Parts::even(6), &|_, _, _, c| c.is_multiple_of(32)).unwrap();
+        assert!(
+            sharded.whole.is_empty(),
+            "unexpected whole warnings: {:?}",
+            sharded.whole
+        );
+        let sh = sharded.graph;
         for dot in [
             "fc",
             "layers.0.q",

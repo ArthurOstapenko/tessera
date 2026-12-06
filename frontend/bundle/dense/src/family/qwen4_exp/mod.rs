@@ -417,6 +417,14 @@ impl Offer for SplitQkvOffer {
         }
         Ok(all[start..end].to_vec())
     }
+    fn float_rows(&self, name: &str, rows: (usize, usize)) -> Read<Vec<f32>> {
+        if self.parts.contains_key(name) {
+            return Err(CpError::DType(format!(
+                "{name} cannot be read in float rows"
+            )));
+        }
+        self.inner.float_rows(name, rows)
+    }
     fn packed(&self, name: &str) -> Read<Vec<u8>> {
         match self.parts.get(name) {
             Some(p) => self.slice_packed(p, p.off, p.len),

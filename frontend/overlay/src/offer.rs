@@ -114,6 +114,15 @@ impl Offer for OverlayOffer {
         Ok(w)
     }
 
+    fn float_rows(&self, name: &str, rows: (usize, usize)) -> Result<Vec<f32>, CpError> {
+        if self.terms.contains_key(name) {
+            return Err(CpError::DType(format!(
+                "{name} cannot be read in float rows"
+            )));
+        }
+        self.base.float_rows(name, rows)
+    }
+
     fn packed(&self, name: &str) -> Result<Vec<u8>, CpError> {
         let mut raw = self.base.packed(name)?;
         if let Some(terms) = self.terms.get(name) {
@@ -156,6 +165,37 @@ impl Offer for OverlayOffer {
         }
         let stride = all.len() / rows;
         Ok(all[first * stride..(first + count) * stride].to_vec())
+    }
+
+    fn packed_share(&self, name: &str, rows: (usize, usize)) -> Result<Vec<u8>, CpError> {
+        if !self.terms.contains_key(name) {
+            return self.base.packed_share(name, rows);
+        }
+        self.packed(name)
+    }
+
+    fn packed_axis(
+        &self,
+        name: &str,
+        axis: u32,
+        range: (usize, usize),
+    ) -> Result<Vec<u8>, CpError> {
+        if !self.terms.contains_key(name) {
+            return self.base.packed_axis(name, axis, range);
+        }
+        self.packed(name)
+    }
+
+    fn packed_axes(
+        &self,
+        name: &str,
+        axis0: (usize, usize),
+        inner: (u32, usize, usize),
+    ) -> Result<Vec<u8>, CpError> {
+        if !self.terms.contains_key(name) {
+            return self.base.packed_axes(name, axis0, inner);
+        }
+        self.packed(name)
     }
 
     fn origin(&self) -> Option<String> {

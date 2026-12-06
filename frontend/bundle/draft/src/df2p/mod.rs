@@ -401,6 +401,36 @@ impl Offer for Df2pOffer {
         Ok(vals)
     }
 
+    fn float_rows(
+        &self,
+        name: &str,
+        (r0, rcnt): (usize, usize),
+    ) -> std::result::Result<Vec<f32>, CkptError> {
+        let e = self.entry(name)?;
+        let raw = self.packed_rows(name, (r0, rcnt))?;
+        Ok(match e.dtype {
+            Df2pDtype::F32 => raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| f32::from_le_bytes(*b))
+                .collect(),
+            Df2pDtype::Bf16 => raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| Bf16(u16::from_le_bytes(*b)).to_f32())
+                .collect(),
+            Df2pDtype::F16 => raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| tessera_engine::F16(u16::from_le_bytes(*b)).to_f32())
+                .collect(),
+            Df2pDtype::Q4_0 => Q4_0.unpack_all(&raw),
+        })
+    }
+
     fn packed(&self, name: &str) -> std::result::Result<Vec<u8>, CkptError> {
         let e = self.entry(name)?;
         self.read_bytes(e.offset, e.bytes)
@@ -412,14 +442,28 @@ impl Offer for Df2pOffer {
         (r0, rcnt): (usize, usize),
     ) -> std::result::Result<Vec<u8>, CkptError> {
         let e = self.entry(name)?;
-        if r0 + rcnt > e.rows {
+        let (r0, rcnt) = if name.ends_with(".base_kernel")
+            && e.rows >= 2
+            && e.rows.is_multiple_of(2)
+            && e.cols > 1
+        {
+            let half = e.rows / 2;
+            (r0.saturating_mul(half), rcnt.saturating_mul(half))
+        } else {
+            (r0, rcnt)
+        };
+        let rb = e.dtype.row_bytes(e.cols);
+        let Some(end_bytes) = r0.checked_add(rcnt).and_then(|end| end.checked_mul(rb)) else {
+            return Err(CkptError::Format(format!("{name}: row range overflow")));
+        };
+        if r0.checked_add(rcnt).is_none_or(|end| end > e.rows) || end_bytes > e.bytes {
             return Err(CkptError::Format(format!(
-                "{name}: row range {r0}..{} past {}",
-                r0 + rcnt,
-                e.rows
+                "{name}: row range {r0}..{} past {} ({} bytes)",
+                r0.saturating_add(rcnt),
+                e.rows,
+                e.bytes
             )));
         }
-        let rb = e.dtype.row_bytes(e.cols);
         self.read_bytes(e.offset + (r0 * rb) as u64, rcnt * rb)
     }
 

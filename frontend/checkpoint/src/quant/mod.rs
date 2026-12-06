@@ -715,6 +715,13 @@ impl Offer for Quant {
         }
     }
 
+    fn float_rows(&self, name: &str, rows: (usize, usize)) -> Result<Vec<f32>, Error> {
+        if self.recipes.contains_key(name) {
+            return Err(Error::DType(format!("{name} cannot be read in float rows")));
+        }
+        self.shards.float_rows(name, rows)
+    }
+
     fn packed(&self, name: &str) -> Result<Vec<u8>, Error> {
         match self.recipes.get(name) {
             Some(recipe) => self.assemble(recipe, None),

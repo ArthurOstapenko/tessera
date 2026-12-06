@@ -78,6 +78,8 @@ pub struct DFlash {
     pub taps: Vec<u64>,
 }
 
+use crate::dflash_ple::{is_embed, is_embed_norm, is_head, is_stacked_bridge, take_part};
+
 /// Drafter slices supplemented by target embed, embed_norm, and output head.
 pub(crate) struct Overlay<'a> {
     primary: &'a dyn Offer,
@@ -86,11 +88,6 @@ pub(crate) struct Overlay<'a> {
     primary_names: HashSet<String>,
     /// Virtual 2D layer slices carved from 3D stacked bridge weights.
     stacked: HashMap<String, (String, usize, usize)>,
-}
-
-fn is_stacked_bridge(s: &Slice) -> bool {
-    s.shape.len() == 3
-        && (s.name.ends_with("early_read_weights") || s.name.ends_with("feature_write_weights"))
 }
 
 impl<'a> Overlay<'a> {
@@ -148,11 +145,6 @@ impl<'a> Overlay<'a> {
     }
 }
 
-fn take_part<T: Copy>(data: &[T], index: usize, count: usize) -> Vec<T> {
-    let chunk = data.len() / count;
-    data[index * chunk..(index + 1) * chunk].to_vec()
-}
-
 impl Offer for Overlay<'_> {
     fn slices(&self) -> Vec<Slice> {
         self.slices.clone()
@@ -164,6 +156,19 @@ impl Offer for Overlay<'_> {
             return Ok(take_part(&all, *i, *count));
         }
         self.source(name).floats(name)
+    }
+
+    fn float_rows(
+        &self,
+        name: &str,
+        rows: (usize, usize),
+    ) -> std::result::Result<Vec<f32>, tessera_checkpoint::Error> {
+        if self.stacked.contains_key(name) {
+            return Err(tessera_checkpoint::Error::DType(format!(
+                "{name} cannot be read in float rows"
+            )));
+        }
+        self.source(name).float_rows(name, rows)
     }
 
     fn packed(&self, name: &str) -> std::result::Result<Vec<u8>, tessera_checkpoint::Error> {
@@ -228,34 +233,6 @@ impl Offer for Overlay<'_> {
         out.extend(self.fallback.notes());
         out
     }
-}
-
-fn has_index(name: &str) -> bool {
-    name.split(['.', '_', '-'])
-        .any(|p| p.parse::<usize>().is_ok())
-}
-
-fn is_embed_norm(name: &str) -> bool {
-    let stem = name.strip_suffix(".weight").unwrap_or(name);
-    (stem == "embed_norm" || stem.ends_with(".embed_norm")) && !has_index(name)
-}
-
-fn is_head(name: &str) -> bool {
-    let stem = name.strip_suffix(".weight").unwrap_or(name);
-    (name.contains("lm_head")
-        || name.starts_with("output.")
-        || stem == "unembed"
-        || stem.ends_with(".unembed"))
-        && !has_index(name)
-}
-
-fn is_embed(name: &str) -> bool {
-    !is_head(name)
-        && !is_embed_norm(name)
-        && !name.contains("visual")
-        && !name.contains("vision")
-        && (name.contains("embed") || name.contains("embd") || name.contains("wte"))
-        && !has_index(name)
 }
 
 /// Weight-name rules for target-shared embed, head, and embed_norm slices.
@@ -695,6 +672,19 @@ impl Offer for MeldedOffer {
             }
         }
         Ok(out)
+    }
+
+    fn float_rows(
+        &self,
+        name: &str,
+        rows: (usize, usize),
+    ) -> std::result::Result<Vec<f32>, tessera_checkpoint::Error> {
+        if self.quant.contains_key(name) {
+            return Err(tessera_checkpoint::Error::DType(format!(
+                "{name} cannot be read in float rows"
+            )));
+        }
+        self.file.float_rows(name, rows)
     }
 
     fn packed(&self, name: &str) -> std::result::Result<Vec<u8>, tessera_checkpoint::Error> {

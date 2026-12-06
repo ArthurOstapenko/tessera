@@ -465,13 +465,76 @@ impl Gguf {
         Ok(same)
     }
 
+    fn bytes_rows(
+        &self,
+        name: &str,
+        (first, count): (usize, usize),
+    ) -> Result<(GgufType, Vec<u8>), Error> {
+        let entry = self.entry(name)?;
+        let rows = *entry.dims.last().unwrap_or(&0) as usize;
+        if first.checked_add(count).is_none_or(|hi| hi > rows) {
+            return Err(format(format_args!("{name}: rows past {rows}")));
+        }
+        if count == 0 || entry.bytes == 0 {
+            return Ok((entry.ty, Vec::new()));
+        }
+        let block = match entry.ty {
+            GgufType::Q4_0 | GgufType::Q8_0 => 32,
+            _ => 1,
+        };
+        if !entry.bytes.is_multiple_of(rows)
+            || !entry.elements.is_multiple_of(rows)
+            || !(entry.elements / rows).is_multiple_of(block)
+        {
+            return Err(Error::DType(format!("{name} cannot be read in rows")));
+        }
+        let stride = entry.bytes / rows;
+        let mut bytes = vec![0; count * stride];
+        let at = self.data + entry.offset + (first * stride) as u64;
+        self.file.read_exact_at(&mut bytes, at).map_err(format)?;
+        crate::disk::evict_cache(&self.file);
+        Ok((entry.ty, bytes))
+    }
+
     pub fn floats(&self, name: &str) -> Result<Vec<f32>, Error> {
-        match self.tensor_type(name)? {
+        let rows = self.entry(name)?.dims.last().copied().unwrap_or(1) as usize;
+        self.float_rows_inner(name, (0, rows))
+    }
+
+    fn float_rows_inner(
+        &self,
+        name: &str,
+        (first, count): (usize, usize),
+    ) -> Result<Vec<f32>, Error> {
+        let entry = self.entry(name)?;
+        match entry.ty {
             GgufType::F32 | GgufType::F16 | GgufType::BF16 => {}
             ty => return Err(Error::DType(format!("{name}: {ty:?} is packed"))),
         }
-        let (ty, _, bytes) = self.bytes(name)?;
-        Ok(match ty {
+        let rows = entry.dims.last().copied().unwrap_or(1) as usize;
+        if first.checked_add(count).is_none_or(|hi| hi > rows) {
+            return Err(format(format_args!("{name}: rows past {rows}")));
+        }
+        if count == 0 || entry.bytes == 0 {
+            return Ok(Vec::new());
+        }
+        let stride = entry.bytes / rows;
+        let at = self.data + entry.offset + (first * stride) as u64;
+        #[cfg(target_endian = "little")]
+        if entry.ty == GgufType::F32 {
+            let elems = (count * stride) / 4;
+            let mut out = vec![0.0f32; elems];
+            // SAFETY: every 4-byte pattern is a valid f32.
+            let raw =
+                unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), elems * 4) };
+            self.file.read_exact_at(raw, at).map_err(format)?;
+            crate::disk::evict_cache(&self.file);
+            return Ok(out);
+        }
+        let mut bytes = vec![0; count * stride];
+        self.file.read_exact_at(&mut bytes, at).map_err(format)?;
+        crate::disk::evict_cache(&self.file);
+        Ok(match entry.ty {
             GgufType::F32 => bytes
                 .as_chunks::<4>()
                 .0
@@ -512,10 +575,29 @@ impl Offer for Gguf {
         Gguf::floats(self, name)
     }
 
+    fn float_rows(&self, name: &str, rows: (usize, usize)) -> Result<Vec<f32>, Error> {
+        self.float_rows_inner(name, rows)
+    }
+
     fn packed(&self, name: &str) -> Result<Vec<u8>, Error> {
         match self.tensor_type(name)? {
             GgufType::F32 => Err(Error::DType(format!("{name} holds floats, not a form"))),
             _ => Ok(self.bytes(name)?.2),
+        }
+    }
+
+    fn packed_rows(&self, name: &str, rows: (usize, usize)) -> Result<Vec<u8>, Error> {
+        match self.tensor_type(name)? {
+            GgufType::F32 => Err(Error::DType(format!("{name} holds floats, not a form"))),
+            _ => Ok(self.bytes_rows(name, rows)?.1),
+        }
+    }
+
+    fn packed_share(&self, name: &str, rows: (usize, usize)) -> Result<Vec<u8>, Error> {
+        match self.packed_rows(name, rows) {
+            Ok(bytes) => Ok(bytes),
+            Err(Error::DType(_)) => self.packed(name),
+            Err(e) => Err(e),
         }
     }
 

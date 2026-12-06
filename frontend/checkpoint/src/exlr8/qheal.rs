@@ -136,6 +136,11 @@ impl<'a> View<'a> {
         f.floats(key)
     }
 
+    pub(crate) fn float_rows(&self, name: &str, rows: (usize, usize)) -> Result<Vec<f32>, Error> {
+        let (f, key) = self.target(name)?;
+        Offer::float_rows(f, key, rows)
+    }
+
     pub(crate) fn packed_rows(&self, name: &str, rows: (usize, usize)) -> Result<Vec<u8>, Error> {
         let (f, key) = self.target(name)?;
         Offer::packed_rows(f, key, rows)

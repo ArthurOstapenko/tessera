@@ -509,5 +509,8 @@ pub fn shard(g: &Graph, parts: &Parts, shares: &Shares) -> Result<Sharded, Verif
     }
     shard_topk(out, parts, shares);
     verify(out)?;
+    sharded
+        .whole
+        .retain(|w| sharded.graph.weights[w.weight as usize].ty.placement == Placement::Replicated);
     Ok(sharded)
 }
