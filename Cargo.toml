@@ -88,7 +88,7 @@ tessera-rocm-linear = { path = "engine/rules/rocm-linear" }
 tessera-attention = { path = "engine/rules/attention" }
 tessera-rules = { path = "engine/rules/rules" }
 tessera-rule-cases = { path = "engine/rules/cases" }
-tessera-knobs = { path = "engine/plan/knobs" }
+tessera-registry = { path = "engine/plan/registry" }
 tessera-lower = { path = "engine/plan/lower" }
 tessera-mem = { path = "engine/ir/mem" }
 tessera-models = { path = "engine/models/models" }

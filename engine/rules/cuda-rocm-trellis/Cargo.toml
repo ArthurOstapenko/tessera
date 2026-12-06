@@ -12,7 +12,7 @@ tessera-graph = { workspace = true }
 tessera-kernels = { workspace = true }
 tessera-linear = { workspace = true }
 tessera-lower = { workspace = true }
-tessera-knobs = { workspace = true }
+tessera-registry = { workspace = true }
 tessera-mem = { workspace = true }
 
 [dev-dependencies]

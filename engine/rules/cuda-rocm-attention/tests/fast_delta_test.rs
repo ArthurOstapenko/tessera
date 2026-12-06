@@ -180,7 +180,7 @@ fn with_knob(base: &Device, spec: &str) -> Device {
 #[test]
 fn fast_delta_wy_knob() {
     let src = include_str!("../src/fast_delta.cu");
-    assert_eq!(tessera_lower::module::bare_bounds(src, Backend::Cuda), 0);
+    assert_eq!(tessera_registry::module::bare_bounds(src, Backend::Cuda), 0);
     assert!(tessera_lower::knob_faults().is_empty());
 
     let g = delta_graph(2, [4, 2, 128, 128], 1, DType::F32);

@@ -6,7 +6,7 @@ use crate::{Engine, Error, Event, Reason, Row};
 use tessera_engine_hooks::{EXACT_SPLIT_MIN_PROMPT, EXACT_TAIL_SPLIT, row_bucket};
 use tessera_lower::module::Target;
 
-tessera_knobs::knob_table! {
+tessera_registry::knob_table! {
     kernel "batch" as BatchKnobs;
     // Each step's row budget. Decodes always run, as with `Fair`.
     rows = tessera_engine_settings::FAST_MAX_ROWS, knob 1..=65_536;
@@ -20,7 +20,7 @@ tessera_knobs::knob_table! {
     tail_fold_pad = 4, knob 0..=usize::MAX as u64;
 }
 
-tessera_knobs::knob_table! {
+tessera_registry::knob_table! {
     kernel "kv" as KvKnobs;
     // Pool growth, then idle pool size, as percents.
     grow_percent = 200, knob 101..=1_000;

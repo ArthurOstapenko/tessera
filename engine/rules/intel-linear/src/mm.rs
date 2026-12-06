@@ -16,7 +16,7 @@ const INTEL_LACKS: &[Backend] = Backend::Intel.others();
 const GUESS: f64 = 1.0e-12;
 const BK: usize = 32;
 
-tessera_knobs::knob_table! {
+tessera_registry::knob_table! {
     kernel "intel_mm";
     min_m = 9, knob 1..=64;
     min_n = 64, knob 1..=256;

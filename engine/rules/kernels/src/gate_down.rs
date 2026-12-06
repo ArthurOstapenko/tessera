@@ -18,7 +18,7 @@ const LARGE_MIN_ROWS: usize = 128;
 const MAX_SK_H: usize = 9;
 const TARGET_CTAS: usize = 144;
 
-tessera_knobs::knob_table! {
+tessera_registry::knob_table! {
     kernel "gate_down" as PlanTune;
     small_max_rows = SMALL_F32_MAX_ROWS, knob 8..=64;
     large_min_rows = LARGE_MIN_ROWS, knob 9..=4096;
@@ -27,7 +27,7 @@ tessera_knobs::knob_table! {
     splits, knob 1..=64, unset;
 }
 
-tessera_lower::kernel_base! {
+tessera_registry::kernel_base! {
     abstract {
         name: &'static str,
         // Small F32, mid MX8, and large MX8 entries.

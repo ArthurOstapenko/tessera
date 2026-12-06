@@ -50,7 +50,7 @@ tessera_device::device_module!(
     pub(crate) moe_relu2_pf_source_with = Cuda("moe_relu2_pf.kernel", MOE_RELU2_PF)
 );
 
-tessera_knobs::knob_table! {
+tessera_registry::knob_table! {
     kernel "picked_trellis_relu2_prefill" as PrefillRelu2Tune;
     dual_ob, knob 0..=1, unset;
     bm, knob 64..=128, unset;

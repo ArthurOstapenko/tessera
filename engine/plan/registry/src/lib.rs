@@ -1,5 +1,8 @@
-//! Plain knob registration, scoped lookup, and explain tracing.
+//! Registered kernel knobs, bases and backend files.
 
+#[cfg(test)]
+mod knobs_test;
+pub mod module;
 pub mod table;
 #[cfg(test)]
 mod table_test;

@@ -7,12 +7,12 @@ use tessera_lower::module::Target;
 use tessera_lower::sites;
 use tessera_lower::{Arg, Attn, Draft, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Tree};
 
-tessera_knobs::knob_table! {
+tessera_registry::knob_table! {
     kernel "flash_packed_cuda" as CudaTune;
     min_blocks, knob 1..=5, unset;
 }
 
-tessera_knobs::knob_table! {
+tessera_registry::knob_table! {
     kernel "flash_packed_rocm" as RocmTune;
     waves_per_eu, knob 1..=16, unset;
 }

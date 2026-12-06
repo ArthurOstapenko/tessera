@@ -104,7 +104,7 @@ macro_rules! kernel_file {
         mod base {
             use tessera_lower::{Draft, T, Tree};
 
-            tessera_lower::kernel_base! {
+            tessera_registry::kernel_base! {
                 abstract {}
                 concrete {
                     $($name: $define = $value $(, knob $lo..=$hi)?;)*

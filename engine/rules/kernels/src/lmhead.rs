@@ -13,7 +13,7 @@ const MIN_WIDTH: usize = 8192;
 const PART: usize = 0;
 const FIN: usize = 1;
 
-tessera_lower::kernel_base! {
+tessera_registry::kernel_base! {
     abstract {
         // Kernel names: chunk peaks, then their reduction.
         names: [&'static str; 2],

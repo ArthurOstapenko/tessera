@@ -661,8 +661,14 @@ fn cuda_sunk_fp8_knobs() {
 fn sunk_bounds_knobs() {
     let cu_src = include_str!("../src/sunk_cuda.cu");
     let rc_src = include_str!("../src/sunk_rocm.cu");
-    assert_eq!(tessera_lower::module::bare_bounds(cu_src, Backend::Cuda), 0);
-    assert_eq!(tessera_lower::module::bare_bounds(rc_src, Backend::Rocm), 0);
+    assert_eq!(
+        tessera_registry::module::bare_bounds(cu_src, Backend::Cuda),
+        0
+    );
+    assert_eq!(
+        tessera_registry::module::bare_bounds(rc_src, Backend::Rocm),
+        0
+    );
     let g128 = common::kept_graph_sunk_dim(Mask::Causal, 256, 256, 128, false);
     let g256 = common::kept_graph_sunk_dim(Mask::Causal, 256, 256, 256, false);
     let sz = [(Context, 128), (Rows, 128)];

@@ -26,7 +26,7 @@ tessera_device::device_module!(
     ec_mxfp8_source_with = Cuda("ec_mxfp8.kernel", SRC)
 );
 
-tessera_knobs::knob_table! {
+tessera_registry::knob_table! {
     kernel "cuda_ec_mxfp8" as EcTune;
     evict, knob 0..=1, unset;
     m1_min_blocks, knob 1..=12, unset;

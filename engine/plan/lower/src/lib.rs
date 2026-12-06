@@ -13,7 +13,6 @@ mod cost;
 mod error;
 pub mod form;
 pub mod kernels;
-pub mod module;
 mod recipe;
 pub mod rule;
 mod schedule;
@@ -27,7 +26,7 @@ pub use cost::{ASKERS, Ask, Device, UNPROVEN};
 pub use error::{Size, Uncovered, Unsupported};
 pub use form::{Filed, Pins, Site, Weight};
 pub use recipe::{
-    Compute, Dtype, KNOB_TABLES, KNOBS, Knob, KnobRead, KnobTable, Knobs, Launching, Recipe, SITES,
+    Compute, Dtype, KNOB_TABLES, Knob, KnobRead, KnobTable, Knobs, Launching, Recipe, SITES,
     Scoped, Wires, find_knob, knob_faults, knobs, labels, register_knob,
 };
 pub use rule::{Attn, Draft, Propose, Read, Rule, linked, plan_target, rules};
@@ -38,9 +37,9 @@ pub use tessera_codegen::kept;
 pub use tessera_codegen::{Dialect, Terms, hip_tiles, terms};
 pub use tessera_engine_settings::{Backend, ByBackend, Pick, Reads, Settings};
 pub use tessera_kernel_macro::Kernel;
-pub use tessera_knobs::knob_table;
 pub use tessera_mem::{Buffer, DType, Tensor, View};
 pub use tessera_platform::{Limits, LowerPlatform, Platform};
+pub use tessera_registry::{knob_table, module};
 pub use tessera_sim::{Cluster, Fit, Link, Tag, Zone, ZoneKind};
 pub use tessera_steps::{
     Arg, COMMIT, Collective, Extent, GUESS, Keeping, KeptInfo, Kernel, KernelRef, Launch, Loaded,

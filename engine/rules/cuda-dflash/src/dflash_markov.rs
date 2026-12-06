@@ -45,7 +45,7 @@ tessera_lower::knob_table! {
 pub(crate) mod base {
     use tessera_lower::{Draft, T, Tree};
 
-    tessera_lower::kernel_base! {
+    tessera_registry::kernel_base! {
         abstract {}
         concrete { dm_threads: DM_THREADS = 128; }
     }

@@ -36,7 +36,7 @@ kernel_file! {
     }
 }
 
-tessera_knobs::knob_table! {
+tessera_registry::knob_table! {
     kernel "shared_situ_cuda" as SituTune;
     max_rows = MAX_SITU_M, knob 0..=8;
 }

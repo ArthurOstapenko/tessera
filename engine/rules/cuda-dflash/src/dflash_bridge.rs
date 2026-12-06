@@ -17,7 +17,7 @@ const MAX_DOT_N: usize = 64;
 mod base {
     use tessera_lower::{Draft, T, Tree};
 
-    tessera_lower::kernel_base! {
+    tessera_registry::kernel_base! {
         abstract {}
         concrete { db_threads: DB_THREADS = 128; }
     }

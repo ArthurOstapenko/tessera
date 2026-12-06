@@ -5,7 +5,7 @@ use tessera_lower::module::Target;
 
 macro_rules! sk_knobs {
     ($kernel:literal as $name:ident $(, $extra:ident)*) => {
-        tessera_knobs::knob_table! {
+        tessera_registry::knob_table! {
             kernel $kernel as $name;
             splits, knob 1..=16, unset;
             min_blocks, knob 1..=16, unset;
@@ -16,7 +16,7 @@ macro_rules! sk_knobs {
 }
 pub(super) use sk_knobs;
 
-tessera_knobs::knob_table! {
+tessera_registry::knob_table! {
     kernel "fast_mm_bf16" as Bf16Tune;
     split_groups = 144, knob 0..=2048;
     target_groups = 320, knob 1..=2048;
@@ -27,7 +27,7 @@ tessera_knobs::knob_table! {
     bf128x128_min_blocks, knob 1..=2, unset;
 }
 
-tessera_knobs::knob_table! {
+tessera_registry::knob_table! {
     kernel "fast_mm_bf16_sk" as Bf16SkTune;
     splits, knob 1..=16, unset;
     min_blocks, knob 1..=16, unset;
@@ -35,7 +35,7 @@ tessera_knobs::knob_table! {
     reduce_min_blocks, knob 1..=16, unset;
 }
 
-tessera_knobs::knob_table! {
+tessera_registry::knob_table! {
     kernel "fast_mm_mxfp8" as Mxfp8Tune;
     wide_rows = 8, knob 1..=8;
     tall_rows = 32, knob 1..=32;
@@ -54,12 +54,12 @@ sk_knobs!(
     tall_min_blocks
 );
 
-tessera_knobs::knob_table! {
+tessera_registry::knob_table! {
     kernel "fast_mm_int4_sk" as Int4SkTune;
     splits, knob 1..=16, unset;
 }
 
-tessera_knobs::knob_table! {
+tessera_registry::knob_table! {
     kernel "fast_mm_f32" as F32Tune;
     min_blocks, knob 1..=16, unset;
 }

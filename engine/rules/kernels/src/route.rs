@@ -10,7 +10,7 @@ const LANES: usize = 32;
 /// The standalone top-k declines wider rows.
 const TOPK_MAX_WIDTH: usize = 2048;
 
-tessera_lower::kernel_base! {
+tessera_registry::kernel_base! {
     abstract {
         // Kernel names for the router and the top-k.
         names: [&'static str; 2],

@@ -28,7 +28,7 @@ tessera_device::device_module!(
     gqa256_f32_source = Cuda("gqa256_f32.cu", include_str!("gqa256_f32.cu"), LOCAL)
 );
 
-tessera_knobs::knob_table! {
+tessera_registry::knob_table! {
     kernel "fast_gqa256_attend" as Bf16Tune;
     splits, knob 1..=32, unset;
     split_goal, knob 1..=2048, unset;
@@ -37,7 +37,7 @@ tessera_knobs::knob_table! {
     reduce_min_blocks, knob 1..=8, unset;
 }
 
-tessera_knobs::knob_table! {
+tessera_registry::knob_table! {
     kernel "fast_gqa256_f32_attend" as ExactTune;
     min_blocks, knob 1..=4, unset;
     min_groups = GQA256_F32_MIN_GROUPS, knob 1..=2048;

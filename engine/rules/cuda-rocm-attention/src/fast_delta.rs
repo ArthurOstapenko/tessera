@@ -12,7 +12,7 @@ const KERNEL_DELTA: &str = include_str!("fast_delta.cu");
 const LOCAL: &[(&str, &str)] = &[];
 const CHUNK_WORDS: usize = 8836;
 
-tessera_knobs::knob_table! {
+tessera_registry::knob_table! {
     kernel "fast_delta_rows";
     wy_min_rows = 64, knob 32..=512;
     wy_min_blocks, knob 1..=4, unset;

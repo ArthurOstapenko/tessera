@@ -9,10 +9,10 @@ use tessera_graph::DimName::Rows;
 use tessera_graph::{Act, DType, Dim, DimExpr, EntryKind, Graph, PathSeg, TensorType};
 use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
-use tessera_knobs::Knobs;
 use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, Load, named};
 use tessera_lower::{Device, Pins, Platform, Source, lower};
+use tessera_registry::Knobs;
 use tessera_testkit::{Noise, weights_with};
 use tessera_trace::{Linear, Model, Port, Role};
 

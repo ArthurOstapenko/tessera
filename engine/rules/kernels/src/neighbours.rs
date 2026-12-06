@@ -93,7 +93,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 
 tessera_lower::rule!("neighbours", propose);
 
-tessera_lower::kernel_base! {
+tessera_registry::kernel_base! {
     abstract {
         name: &'static str,
         // The text's code for a form, with fp8 or without.

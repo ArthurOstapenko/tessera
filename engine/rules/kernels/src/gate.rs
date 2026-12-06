@@ -11,7 +11,7 @@ const CONCAT: usize = 0;
 const NORM: usize = 1;
 const BLEND: usize = 2;
 
-tessera_lower::kernel_base! {
+tessera_registry::kernel_base! {
     abstract {
         // Kernel names: RMS concat, gate with norm, gate.
         names: [&'static str; 3],

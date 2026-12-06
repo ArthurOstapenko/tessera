@@ -9,10 +9,10 @@ description = "CUDA screened LM head: INT4 screen, exact BF16 pick"
 [dependencies]
 tessera-device = { workspace = true }
 tessera-graph = { workspace = true }
-tessera-knobs = { workspace = true }
 tessera-linear = { workspace = true }
 tessera-lower = { workspace = true }
 tessera-mem = { workspace = true }
+tessera-registry = { workspace = true }
 
 [dev-dependencies]
 tessera-gpukit = { workspace = true }

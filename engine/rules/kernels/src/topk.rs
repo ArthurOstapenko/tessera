@@ -22,14 +22,14 @@ const SPLIT_WIDTH: usize = 2048;
 /// Tie words the load estimate counts.
 const TIE_WORDS: usize = 2048;
 
-tessera_knobs::knob_table! {
+tessera_registry::knob_table! {
     kernel "fast_top_k" as PlanTune;
     target_ctas = TARGET_GROUPS, knob 1..=1024;
     splits, knob 1..=MAX_SPLITS as u64, dynamic;
     min_width = MIN_WIDTH, knob 1024..=1_048_576;
 }
 
-tessera_lower::kernel_base! {
+tessera_registry::kernel_base! {
     abstract {
         // Names for the histogram, filter, finish and row kernels.
         names: [&'static str; 4],

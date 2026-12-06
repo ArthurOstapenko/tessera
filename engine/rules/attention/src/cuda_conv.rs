@@ -21,7 +21,7 @@ const ROWS_THREADS: usize = 32;
 const RTILE: usize = 16;
 const ROWS_SMEM: usize = 576;
 
-tessera_knobs::knob_table! {
+tessera_registry::knob_table! {
     kernel "conv_span_cuda" as SpanTune;
     span_rows = SPAN_ROWS, knob 1..=65;
     warps = DEFAULT_WARPS, knob 1..=16;
@@ -29,7 +29,7 @@ tessera_knobs::knob_table! {
     min_blocks, knob 1..=16, unset;
 }
 
-tessera_knobs::knob_table! {
+tessera_registry::knob_table! {
     kernel "conv_rows_cuda" as RowsTune;
     min_blocks, knob 1..=16, unset;
 }

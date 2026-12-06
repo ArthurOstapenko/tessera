@@ -610,7 +610,7 @@ fn check_stage_knobs() {
 
     assert!(tessera_lower::knob_faults().is_empty());
     assert_eq!(
-        tessera_lower::module::bare_bounds(STAGE_KERNEL, Backend::Cuda),
+        tessera_registry::module::bare_bounds(STAGE_KERNEL, Backend::Cuda),
         0
     );
     let (sg, sdev) = (sparse_mla(64, 2048), cuda_dev());

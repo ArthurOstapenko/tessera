@@ -14,7 +14,7 @@ mod slice;
 
 use slice::{SliceRope, fused_slice};
 
-tessera_knobs::knob_table! {
+tessera_registry::knob_table! {
     kernel "rope" as RopeTune;
     threads, knob 1..=1024, unset;
 }
@@ -811,7 +811,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 
 tessera_lower::rule!("rope", propose);
 
-tessera_lower::kernel_base! {
+tessera_registry::kernel_base! {
     abstract {
         // Kernel names: halves, then adjacent pairs.
         names: [&'static str; 2],

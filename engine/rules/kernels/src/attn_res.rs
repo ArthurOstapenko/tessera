@@ -13,13 +13,13 @@ const MAX_PREV: usize = 31;
 const WIDE: usize = 4;
 const LANES: usize = 32;
 
-tessera_knobs::knob_table! {
+tessera_registry::knob_table! {
     kernel "attn_res" as PlanTune;
     wide_warps = 16, knob 1..=32;
     wide_trips = 4, knob 1..=63;
 }
 
-tessera_lower::kernel_base! {
+tessera_registry::kernel_base! {
     abstract {
         // Kernel names for one and three queries.
         names: [&'static str; 2],

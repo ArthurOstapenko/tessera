@@ -19,7 +19,7 @@ const QSA_KEY_DIM_MAX: usize = 512;
 const QSA_KEY_SMEM: usize = QSA_KEY_DIM_MAX * 4 + 32;
 const QSA_BATCH_SMEM: usize = 17_600;
 
-tessera_knobs::knob_table! {
+tessera_registry::knob_table! {
     kernel "fast_qsa";
     score_batch = SCORE_BATCH, knob 1..=1024;
     keys_min_blocks, knob 1..=12, unset;

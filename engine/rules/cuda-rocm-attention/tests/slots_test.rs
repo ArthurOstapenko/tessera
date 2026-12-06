@@ -379,8 +379,8 @@ fn check_dec_bound(
 #[test]
 fn decode_bounds_knobs() {
     let src = include_str!("../src/decode.cu");
-    assert_eq!(tessera_lower::module::bare_bounds(src, Backend::Cuda), 0);
-    assert_eq!(tessera_lower::module::bare_bounds(src, Backend::Rocm), 0);
+    assert_eq!(tessera_registry::module::bare_bounds(src, Backend::Cuda), 0);
+    assert_eq!(tessera_registry::module::bare_bounds(src, Backend::Rocm), 0);
     let dev = Device::guess(&Settings::default()).on(sm_121());
     let (cu, tc) = ("cuda_decode_sunk", "cuda_decode_verify_tc");
     let (rc, fl) = ("rocm_decode_sunk", "flash_sunk_cuda");

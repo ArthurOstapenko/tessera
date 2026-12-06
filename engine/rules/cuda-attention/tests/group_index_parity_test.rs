@@ -379,7 +379,7 @@ fn check_candidates(
 fn group_index_pool_knob() {
     assert!(tessera_lower::knob_faults().is_empty());
     assert_eq!(
-        tessera_lower::module::bare_bounds(include_str!("../src/group_index.cu"), Backend::Cuda),
+        tessera_registry::module::bare_bounds(include_str!("../src/group_index.cu"), Backend::Cuda),
         0
     );
     let dev = cuda_sm120();

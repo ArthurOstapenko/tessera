@@ -120,7 +120,8 @@ fn cuda_delta_lowering() {
 #[test]
 fn cuda_delta_launch_knobs() {
     assert!(tessera_lower::knob_faults().is_empty());
-    let bare = tessera_lower::module::bare_bounds(include_str!("../src/delta.cu"), Backend::Cuda);
+    let bare =
+        tessera_registry::module::bare_bounds(include_str!("../src/delta.cu"), Backend::Cuda);
     assert_eq!(bare, 0);
     let sm121 = Device::guess(&Settings::default()).on(cuda_plat("sm_121", 99));
     let g128 = ragged_delta(2, [4, 2, 128, 128], 256);

@@ -10,7 +10,7 @@ description = "Metal argmax, batched matmul, convolution and rope kernels, regis
 tessera-graph = { workspace = true }
 tessera-kernels = { workspace = true }
 tessera-lower = { workspace = true }
-tessera-knobs = { workspace = true }
+tessera-registry = { workspace = true }
 
 [dev-dependencies]
 tessera-run-device = { workspace = true }

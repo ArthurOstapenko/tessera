@@ -19,7 +19,7 @@ const QSA_DENSE_SMEM: usize = 67_680;
 
 tessera_device::device_module!(pub cuda_qsa_dense_source = Cuda("qsa_dense.cu", include_str!("qsa_dense.cu")));
 
-tessera_knobs::knob_table! {
+tessera_registry::knob_table! {
     kernel "fast_qsa_dense_attend";
     min_rows = 16, knob 1..=256;
     g_pack, knob 1..=16, unset;

@@ -9,7 +9,7 @@ use tessera_lower::{
     stage_rule,
 };
 
-tessera_knobs::knob_table! {
+tessera_registry::knob_table! {
     kernel "l2_clip";
     // Narrowest row for lane or vec16 clipping.
     lane_min = 16, knob 4..=128;

@@ -14,7 +14,7 @@ tessera-graph = { workspace = true }
 tessera-interp = { workspace = true }
 tessera-kv = { workspace = true }
 tessera-lower = { workspace = true }
-tessera-knobs = { workspace = true }
+tessera-registry = { workspace = true }
 tessera-models = { workspace = true }
 tessera-run = { workspace = true }
 

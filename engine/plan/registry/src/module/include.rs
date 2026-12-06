@@ -1,6 +1,6 @@
 //! Include lines of a text whose backend has no flattener.
 
-use crate::form::E4M3_TABLE;
+use super::E4M3_TABLE;
 
 /// Texts an include line names in angle brackets.
 const SHARED: &[(&str, &str)] = &[("tessera/1/e4m3", E4M3_TABLE)];

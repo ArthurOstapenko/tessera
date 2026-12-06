@@ -6,7 +6,7 @@ use crate::resid_gate_norm as rgn_pf;
 use crate::resid_gate_small;
 use crate::trellis_relu2;
 use tessera_device::Backend;
-use tessera_lower::module::bare_bounds;
+use tessera_registry::module::bare_bounds;
 
 /// These texts are not modules, so `module::faults` skips them.
 #[test]

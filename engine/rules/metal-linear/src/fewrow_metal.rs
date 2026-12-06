@@ -10,7 +10,7 @@ use tessera_lower::{
 
 use crate::tiled_metal::matmul_node;
 
-tessera_knobs::knob_table! {
+tessera_registry::knob_table! {
     kernel "fewrow_metal";
     min_rows = MIN_ROWS, knob 9..=32;
     cols = COLS, knob 16..=32;

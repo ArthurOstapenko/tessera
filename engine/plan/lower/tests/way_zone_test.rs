@@ -174,26 +174,11 @@ fn gpu_zones_match() {
         dev.seconds_in(1, &heavy, len, false),
         "peer GPU zones must use the same cost model as zone 0"
     );
-    let plan = lower(&g, 0, &[(Seqs, 30), (Rows, 240)], &dev).unwrap();
-    assert!(!plan.zoned());
-    assert!(plan.zones.iter().all(|&z| z == 0));
-}
-
-#[test]
-fn ranked_plans_one_zone() {
-    let g = stage_chain(
-        vec![Dim::bounded(Seqs, 30), Dim::bounded(Rows, 240)],
-        &[Stage::Softmax],
-    );
-    let rule = Rule::made("heavy_gpu", "way_zone_test", propose_heavy as ProposeFn);
-    let ranked_mesh = Device::default()
-        .on(gb10_platform())
-        .zoned(Cluster::mesh(2, ZoneKind::Gpu))
-        .ranked(vec![0, 1])
-        .adding(rule);
-    let plan = lower(&g, 0, &[(Seqs, 30), (Rows, 240)], &ranked_mesh).unwrap();
-    assert!(!plan.zoned());
-    assert!(plan.zones.iter().all(|&z| z == 0));
+    for mesh in [dev.clone(), dev.ranked(vec![0, 1])] {
+        let plan = lower(&g, 0, &[(Seqs, 30), (Rows, 240)], &mesh).unwrap();
+        assert!(!plan.zoned());
+        assert!(plan.zones.iter().all(|&z| z == 0));
+    }
 
     // Zero-latency host links still stay on zone 0.
     let mut mixed = Cluster::one("gpu");
@@ -331,7 +316,7 @@ fn turned_weight_rank() {
     }
 }
 
-tessera_knobs::knob_table! {
+tessera_registry::knob_table! {
     kernel "trace_k" as TraceTune;
     def_k = 16, knob 1..=64;
     dyn_k, knob 1..=64, dynamic;

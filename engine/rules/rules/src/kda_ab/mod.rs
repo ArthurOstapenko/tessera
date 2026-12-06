@@ -14,7 +14,7 @@ const MAX_AB_ROWS: usize = 8;
 
 tessera_device::device_module!(kda_text, kda_source_with = Cuda("kda_ab.kernel", SRC, &[]));
 
-tessera_knobs::knob_table! {
+tessera_registry::knob_table! {
     kernel "cuda_kda_decay" as DecayTune;
     // Grid-Y holds up to 65535 blocks of 8 rows.
     max_rows = 32, knob 0..=524280;
@@ -22,7 +22,7 @@ tessera_knobs::knob_table! {
     min_blocks = 4, knob 1..=16;
 }
 
-tessera_knobs::knob_table! {
+tessera_registry::knob_table! {
     kernel "cuda_kda_ab" as AbTune;
     max_rows = MAX_AB_ROWS, knob 0..=8;
     warps, knob 1..=8, dynamic;

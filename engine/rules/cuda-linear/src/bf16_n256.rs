@@ -33,7 +33,7 @@ tessera_device::device_module!(
     )
 );
 
-tessera_knobs::knob_table! {
+tessera_registry::knob_table! {
     kernel "cuda_mm_bf16_n256" as Bf16N256Tune;
     evict, knob 0..=1, unset;
     min_rows = MIN_ROWS, knob 16..=4096;

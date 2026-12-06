@@ -27,7 +27,7 @@ tessera_device::device_module!(
     verify_source_with = Cuda("mxfp8_verify.kernel", SRC, &[])
 );
 
-tessera_knobs::knob_table! {
+tessera_registry::knob_table! {
     kernel "cuda_mxfp8_verify" as VerifyTune;
     evict, knob 0..=1, unset;
     splits, knob 1..=16, unset;

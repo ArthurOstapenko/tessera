@@ -18,7 +18,7 @@ tessera_device::device_module!(
 );
 tessera_device::device_module!(rocm_text = Rocm("gdn_ab.kernel", SRC, &[]));
 
-tessera_knobs::knob_table! {
+tessera_registry::knob_table! {
     kernel "cuda_gdn_ab" as GdnAbTune;
     warps = 4, knob 1..=16;
     min_blocks = 4, knob 1..=16;

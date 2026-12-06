@@ -9,7 +9,7 @@ use tessera_engine_hooks::spec_len::LoadDepth;
 use tessera_models::dflash_ttt::DEFAULT_EVERY as TTT_EVERY;
 
 // Admit headroom, solo mode, then rounds between MTP depth probes.
-tessera_knobs::knob_table! {
+tessera_registry::knob_table! {
     kernel "spec" as SpecKnobs;
     headroom_rows = Headroom::DEFAULT_ROWS, knob 0..=1_048_576;
     solo_least = Lone::DEFAULT_LEAST, knob 1..=65_536;

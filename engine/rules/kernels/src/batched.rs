@@ -80,7 +80,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 
 tessera_lower::rule!("batched", propose);
 
-tessera_lower::kernel_base! {
+tessera_registry::kernel_base! {
     abstract {
         // Kernel names: decode, then tiles.
         names: [&'static str; 2],

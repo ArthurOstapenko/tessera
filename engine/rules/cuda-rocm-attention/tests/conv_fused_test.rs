@@ -551,7 +551,10 @@ fn tri_parity() {
 #[test]
 fn row1_knobs() {
     let cu_src = include_str!("../src/conv/conv_fused.cu");
-    assert_eq!(tessera_lower::module::bare_bounds(cu_src, Backend::Cuda), 0);
+    assert_eq!(
+        tessera_registry::module::bare_bounds(cu_src, Backend::Cuda),
+        0
+    );
     assert!(tessera_lower::knob_faults().is_empty());
     let (dev, rule) = (synthetic_cuda_device(), "conv_silu_rms_cuda");
     let bad = [

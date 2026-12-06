@@ -9,7 +9,7 @@ pub(super) fn plan_target<'a>(tree: &'a Tree<'_>, fallback: usize) -> Target<'a>
     }
 }
 
-tessera_knobs::knob_table! {
+tessera_registry::knob_table! {
     kernel "fast_mla_attend" as MlaTune;
     splits, knob 1..=32, unset;
     split_goal, knob 1..=2048, unset;
@@ -25,7 +25,7 @@ tessera_knobs::knob_table! {
     host_stage_min_blocks, knob 1..=6, unset;
 }
 
-tessera_knobs::knob_table! {
+tessera_registry::knob_table! {
     kernel "fast_mla_attend_64" as Mla64Tune;
     splits, knob 1..=32, unset;
     split_goal, knob 1..=2048, unset;
@@ -38,7 +38,7 @@ tessera_knobs::knob_table! {
     host_stage_min_blocks, knob 1..=6, unset;
 }
 
-tessera_knobs::knob_table! {
+tessera_registry::knob_table! {
     kernel "fast_gqa_attend" as GqaTune;
     splits, knob 1..=128, unset;
     split_goal, knob 1..=2048, unset;
@@ -48,7 +48,7 @@ tessera_knobs::knob_table! {
     reduce_threads = 128, knob 32..=256;
 }
 
-tessera_knobs::knob_table! {
+tessera_registry::knob_table! {
     kernel "fast_indexer" as IndexerTune;
     qt_small_rows = 8, knob 1..=4096;
     qt_long_keys = 32_768, knob 1024..=1_048_576;

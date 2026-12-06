@@ -465,3 +465,79 @@ pub fn linked(rules: &[&Rule]) -> Result<(), Error> {
     }
     Err(Unsupported::Unlinked.into())
 }
+
+/// Registers a kernel file, its values and rule.
+#[macro_export]
+macro_rules! kernel_module {
+    (
+        @build $file:literal, [$($base:tt)+], $rule:literal, [$($flag:ident)*],
+        [$($oname:ident = $ovalue:expr $(, rows $orows:expr)? $(, chip $ochip:expr)? ;)*],
+        $($key:ident = $value:expr),* $(,)?
+    ) => {
+        const OVERS: &[$crate::module::Entry<'static>] = &[$(
+            $crate::knob_table!(@entry $oname = $ovalue, [$($orows)?], [$($ochip)?])
+        ),*];
+
+        pub(crate) static MODULE: $crate::module::Module = $crate::module::Module {
+            krate: $crate::module::home(file!()),
+            file: $file,
+            rule: $rule,
+            raw: include_str!($file),
+            // The crate root names its text function.
+            flat: super::kernel_text,
+            needs: $crate::Needs {
+                $($flag: true,)*
+                ..$crate::Needs::NONE
+            },
+            defines: &PORT.defines,
+            entries: [$($base)+::ENTRIES, OVERS],
+        };
+
+        pub(crate) static PORT: $($base)+::Port =
+            $($base)+::Builder::new(&MODULE)
+                $(.$key($value))*
+                .over(OVERS)
+                .build();
+
+        const _: () = {
+            use $crate::{Draft, T, Tree};
+
+            $crate::rule::scatter! {
+                #[scatter($crate::module::MODULES)]
+                static LINKED: $crate::module::Module = MODULE;
+            }
+
+            fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+                $($base)+::check(tree, at, &PORT)?.ok()
+            }
+
+            fn why(tree: &Tree, at: T) -> Option<String> {
+                $($base)+::check(tree, at, &PORT)?.err()
+            }
+
+            $crate::rule!(
+                $rule,
+                propose,
+                why = why,
+                lacks = $crate::module::lacks($crate::module::home(file!()))
+            );
+        };
+    };
+    (@opt $head:tt [$($flag:ident)*] $over:tt needs = [$($new:ident),* $(,)?], $($rest:tt)*) => {
+        $crate::kernel_module!(@opt $head [$($new)*] $over $($rest)*);
+    };
+    (@opt $head:tt $flags:tt [] over = [$($over:tt)*], $($rest:tt)*) => {
+        $crate::kernel_module!(@opt $head $flags [$($over)*] $($rest)*);
+    };
+    (@opt [$file:literal, $base:tt, $rule:literal] $flags:tt $over:tt $($rest:tt)*) => {
+        $crate::kernel_module!(@build $file, $base, $rule, $flags, $over, $($rest)*);
+    };
+    (
+        file = $file:literal,
+        base = $($base:ident)::+,
+        rule = $rule:literal,
+        $($rest:tt)*
+    ) => {
+        $crate::kernel_module!(@opt [$file, [$($base)::+], $rule] [] [] $($rest)*);
+    };
+}

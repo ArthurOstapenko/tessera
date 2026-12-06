@@ -36,7 +36,7 @@ const FLAG_R_MUL: u32 = 1 << 5;
 mod base {
     use super::*;
 
-    tessera_lower::kernel_base! {
+    tessera_registry::kernel_base! {
         abstract {}
         concrete {
             str_min: MK_STR_MIN = 8, knob 1..=9;
@@ -55,7 +55,7 @@ mod base {
     }
 }
 
-tessera_knobs::knob_table! {
+tessera_registry::knob_table! {
     kernel "mxfp8_k32" as DispatchTune;
     m128_min_rows = 65, knob 33..=4096;
 }

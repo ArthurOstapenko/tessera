@@ -59,7 +59,7 @@ fn bf16_n256_bounds() {
 #[test]
 fn knobs_and_bounds() {
     use tessera_device::Backend;
-    use tessera_lower::module::bare_bounds;
+    use tessera_registry::module::bare_bounds;
     assert!(tessera_lower::knob_faults().is_empty());
     assert!(tessera_lower::knobs().iter().all(|k| k.least < k.most));
     let srcs = [
