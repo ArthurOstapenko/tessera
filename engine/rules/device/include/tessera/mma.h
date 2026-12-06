@@ -29,10 +29,14 @@ TESSERA_FN void ld_nc_v4(const u8* p, u32 dst[4]) {
                      : "l"(p), "l"(pol));
         return;
     }
-#endif
     asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];"
                  : "=r"(dst[0]), "=r"(dst[1]), "=r"(dst[2]), "=r"(dst[3])
                  : "l"(p));
+#else
+    asm volatile("ld.global.nc.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(dst[0]), "=r"(dst[1]), "=r"(dst[2]), "=r"(dst[3])
+                 : "l"(p));
+#endif
 }
 
 TESSERA_FN float f16_to_f32(u32 h) {
@@ -90,13 +94,125 @@ TESSERA_FN u16 f32_to_bf16(float v) {
 #endif
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+TESSERA_FN u32 sm70_qp_r(u32 lane) { return (lane & 3u) | ((lane & 16u) >> 2u); }
+TESSERA_FN u32 sm70_qp_id(u32 lane) { return (lane >> 2u) & 3u; }
+
+TESSERA_FN void sm70_prep_b(const u32 b[2], u32 qb[2], u32 lane) {
+    constexpr u32 FULL = 0xFFFFFFFFu;
+    u32 r = sm70_qp_r(lane), qp = sm70_qp_id(lane);
+    u32 src0 = (r << 2u) | ((qp & 1u) << 1u), src1 = src0 | 1u;
+    bool hi = qp >= 2u;
+    u32 b00 = __shfl_sync(FULL, b[0], src0), b10 = __shfl_sync(FULL, b[1], src0);
+    u32 b01 = __shfl_sync(FULL, b[0], src1), b11 = __shfl_sync(FULL, b[1], src1);
+    qb[0] = hi ? b10 : b00;
+    qb[1] = hi ? b11 : b01;
+}
+
+TESSERA_FN void sm70_prep_a(const u32 a[4], u32 qa[4], u32 lane) {
+    constexpr u32 FULL = 0xFFFFFFFFu;
+    u32 r = sm70_qp_r(lane), qp = sm70_qp_id(lane);
+    u32 src0 = (r << 2u) | ((qp & 1u) << 1u), src1 = src0 | 1u;
+    bool hi = qp >= 2u;
+    u32 a00 = __shfl_sync(FULL, a[0], src0), a20 = __shfl_sync(FULL, a[2], src0);
+    u32 a01 = __shfl_sync(FULL, a[0], src1), a21 = __shfl_sync(FULL, a[2], src1);
+    u32 a10 = __shfl_sync(FULL, a[1], src0), a30 = __shfl_sync(FULL, a[3], src0);
+    u32 a11 = __shfl_sync(FULL, a[1], src1), a31 = __shfl_sync(FULL, a[3], src1);
+    qa[0] = hi ? a20 : a00;
+    qa[1] = hi ? a21 : a01;
+    qa[2] = hi ? a30 : a10;
+    qa[3] = hi ? a31 : a11;
+}
+
+TESSERA_FN void sm70_mma_qp(float d[8], u32 a0, u32 a1, u32 b0, u32 b1) {
+    asm("mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, {%0,%1,%2,%3,%4,%5,%6,%7};"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]),
+          "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7])
+        : "r"(a0), "r"(a1), "r"(b0), "r"(b1));
+}
+
+static __device__ __noinline__ float2 sm70_red_val(
+    float v0, float v1, float v2, float v3, float v4, float v5, float v6, float v7, u32 lane) {
+    constexpr u32 FULL = 0xFFFFFFFFu;
+    u32 qp = sm70_qp_id(lane), hi4 = qp & 1u, hi8 = qp >> 1u;
+    u32 rg = lane >> 2u, cg = lane & 3u;
+    u32 src_d = ((rg & 4u) << 2u) | ((rg & 2u) << 2u) | ((cg & 2u) << 1u) | ((cg & 1u) << 1u) | (rg & 1u);
+    float p0 = (hi4 ? v4 : v0) + __shfl_xor_sync(FULL, hi4 ? v0 : v4, 4);
+    float p1 = (hi4 ? v5 : v1) + __shfl_xor_sync(FULL, hi4 ? v1 : v5, 4);
+    float p2 = (hi4 ? v6 : v2) + __shfl_xor_sync(FULL, hi4 ? v2 : v6, 4);
+    float p3 = (hi4 ? v7 : v3) + __shfl_xor_sync(FULL, hi4 ? v3 : v7, 4);
+    float q0 = (hi8 ? p2 : p0) + __shfl_xor_sync(FULL, hi8 ? p0 : p2, 8);
+    float q1 = (hi8 ? p3 : p1) + __shfl_xor_sync(FULL, hi8 ? p1 : p3, 8);
+    return make_float2(__shfl_sync(FULL, q0, src_d), __shfl_sync(FULL, q1, src_d));
+}
+
+TESSERA_FN void sm70_reduce_qp(const float v[8], float& o0, float& o1, u32 lane) {
+    float2 r = sm70_red_val(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], lane);
+    o0 = r.x; o1 = r.y;
+}
+
+// Deferred Volta quadpair accumulator for m16n8k16 chains.
+struct Sm70Acc {
+    float d0[8];
+    float d1[8];
+    TESSERA_FN void zero() {
+#pragma unroll
+        for (u32 i = 0u; i < 8u; i++) { d0[i] = 0.0f; d1[i] = 0.0f; }
+    }
+    TESSERA_FN void mma_qp(const u32 qa[4], const u32 qb[2]) {
+        sm70_mma_qp(d0, qa[0], qa[1], qb[0], qb[1]);
+        sm70_mma_qp(d1, qa[2], qa[3], qb[0], qb[1]);
+    }
+    TESSERA_FN void flush_store(float acc[4], u32 lane) const {
+        sm70_reduce_qp(d0, acc[0], acc[1], lane);
+        sm70_reduce_qp(d1, acc[2], acc[3], lane);
+    }
+    TESSERA_FN void flush_add(float acc[4], u32 lane) const {
+        float t[4];
+        flush_store(t, lane);
+        acc[0] += t[0]; acc[1] += t[1]; acc[2] += t[2]; acc[3] += t[3];
+    }
+};
+
+template <u32 N>
+TESSERA_FN void sm70_zero(Sm70Acc* a) {
+#pragma unroll
+    for (u32 i = 0u; i < N; i++) a[i].zero();
+}
+
+template <u32 N>
+TESSERA_FN void sm70_flush(const Sm70Acc* a, float (*out)[4], u32 lane) {
+#pragma unroll
+    for (u32 i = 0u; i < N; i++) a[i].flush_store(out[i], lane);
+}
+
+static __device__ __noinline__ float4 sm70_mma_one(
+    u32 a0, u32 a1, u32 a2, u32 a3, u32 b0, u32 b1) {
+    u32 lane = threadIdx.x & 31u, qa[4] = {a0, a1, a2, a3}, qb[2] = {b0, b1};
+    Sm70Acc acc; acc.zero(); acc.mma_qp(qa, qb);
+    float r[4]; acc.flush_store(r, lane);
+    return make_float4(r[0], r[1], r[2], r[3]);
+}
+
+// Volta m8n8k4 tensor-core implementation of m16n8k16 f16 MMA.
+static __device__ __noinline__ float4 mma_m16n8k16_sm70(
+    u32 a0, u32 a1, u32 a2, u32 a3, u32 b0, u32 b1) {
+    u32 lane = threadIdx.x & 31u;
+    u32 a[4] = {a0, a1, a2, a3}, b[2] = {b0, b1}, qa[4], qb[2];
+    sm70_prep_b(b, qb, lane);
+    sm70_prep_a(a, qa, lane);
+    return sm70_mma_one(qa[0], qa[1], qa[2], qa[3], qb[0], qb[1]);
+}
+#endif
+
 TESSERA_FN void mma_m16n8k16(float d[4], const u32 a[4], const u32 b[2]) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
         : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
-#else
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
     asm("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
         "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
         : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
@@ -105,8 +221,100 @@ TESSERA_FN void mma_m16n8k16(float d[4], const u32 a[4], const u32 b[2]) {
         "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
         : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
         : "r"(a[2]), "r"(a[3]), "r"(b[1]));
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    float4 r = mma_m16n8k16_sm70(a[0], a[1], a[2], a[3], b[0], b[1]);
+    d[0] += r.x; d[1] += r.y; d[2] += r.z; d[3] += r.w;
+#else
+    (void)d; (void)a; (void)b;
 #endif
 }
+
+// Clamped bf16x2 to f16x2 conversion for pre-Ampere MMA.
+TESSERA_FN u32 bf16x2_to_f16x2(u32 b2) {
+    return prim::to_fp16x2(__uint_as_float(b2 << 16u), __uint_as_float(b2 & 0xFFFF0000u));
+}
+
+TESSERA_FN void mma_bf16_m16n8k16(float d[4], const u32 a[4], const u32 b[2]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+#else
+    u32 fa[4] = {bf16x2_to_f16x2(a[0]), bf16x2_to_f16x2(a[1]),
+                 bf16x2_to_f16x2(a[2]), bf16x2_to_f16x2(a[3])};
+    u32 fb[2] = {bf16x2_to_f16x2(b[0]), bf16x2_to_f16x2(b[1])};
+    mma_m16n8k16(d, fa, fb);
+#endif
+}
+
+// Staged m16n8k16 MMA: BF16 on sm_80+, FP16 on sm_70/sm_75.
+TESSERA_FN void mma_staged_m16n8k16(float d[4], const u32 a[4], const u32 b[2]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+#else
+    mma_m16n8k16(d, a, b);
+#endif
+}
+
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 750
+template <u32 N, bool TRANS>
+TESSERA_FN void ldmatrix_sw(u32 d[N], u32 s) {
+    u32 lane = threadIdx.x & 31u, g = lane >> 2u;
+#pragma unroll
+    for (u32 i = 0u; i < N; i++) {
+        u32 base = i << 3u;
+        if constexpr (TRANS) {
+            u32 c2 = (lane & 3u) << 1u, off = g << 1u;
+            u32 p0 = __shfl_sync(0xFFFFFFFFu, s, base + c2) + off;
+            u32 p1 = __shfl_sync(0xFFFFFFFFu, s, base + c2 + 1u) + off;
+            u16 lo, hi;
+            asm volatile("ld.shared.u16 %0, [%1];" : "=h"(lo) : "r"(p0));
+            asm volatile("ld.shared.u16 %0, [%1];" : "=h"(hi) : "r"(p1));
+            d[i] = u32(lo) | (u32(hi) << 16u);
+        } else {
+            u32 addr = __shfl_sync(0xFFFFFFFFu, s, base + g) + ((lane & 3u) << 2u);
+            asm volatile("ld.shared.u32 %0, [%1];" : "=r"(d[i]) : "r"(addr));
+        }
+    }
+}
+#endif
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+#define TESSERA_LDM_X2(SFX, d, s) \
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2" SFX ".shared.b16 {%0,%1}, [%2];" \
+                 : "=r"((d)[0]), "=r"((d)[1]) : "r"(s))
+#define TESSERA_LDM_X4(SFX, d, s) \
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4" SFX ".shared.b16 {%0,%1,%2,%3}, [%4];" \
+                 : "=r"((d)[0]), "=r"((d)[1]), "=r"((d)[2]), "=r"((d)[3]) : "r"(s))
+#endif
+
+template <u32 N, bool TRANS>
+TESSERA_FN void ldmatrix_n(u32 d[N], const void* smem) {
+    u32 s = static_cast<u32>(__cvta_generic_to_shared(smem));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    if constexpr (N == 2u && !TRANS) { TESSERA_LDM_X2("", d, s); }
+    else if constexpr (N == 4u && !TRANS) { TESSERA_LDM_X4("", d, s); }
+    else if constexpr (N == 2u && TRANS) { TESSERA_LDM_X2(".trans", d, s); }
+    else { TESSERA_LDM_X4(".trans", d, s); }
+#else
+    ldmatrix_sw<N, TRANS>(d, s);
+#endif
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+#undef TESSERA_LDM_X2
+#undef TESSERA_LDM_X4
+#endif
+
+TESSERA_FN void ldmatrix_x2(u32 d[2], const void* smem) { ldmatrix_n<2u, false>(d, smem); }
+TESSERA_FN void ldmatrix_x4(u32 d[4], const void* smem) { ldmatrix_n<4u, false>(d, smem); }
+TESSERA_FN void ldmatrix_x2_trans(u32 d[2], const void* smem) { ldmatrix_n<2u, true>(d, smem); }
+TESSERA_FN void ldmatrix_x4_trans(u32 d[4], const void* smem) { ldmatrix_n<4u, true>(d, smem); }
+
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 TESSERA_FN u32 mx_scale(float amax, float& inv) {
