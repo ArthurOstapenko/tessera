@@ -1,4 +1,8 @@
-use super::{CostModel, LoadDepth, ProbeHold, SpecLen, batch_should_chain, prune_batch_depths};
+use super::{
+    CostModel, DraftAction, LoadDepth, ProbeHold, SkipCooldown, SpecLen, StepTiming,
+    batch_should_chain, prune_batch_depths,
+};
+use tessera_engine_comm::{Reader, Writer};
 
 const SLOTS8: [u32; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
 
@@ -187,4 +191,94 @@ fn hetero_zero_probe() {
         split(&mut load, 32, 32 + drafted, vms, &got, Some(5.0));
     }
     assert!(zeros_after_50 > 0, "stale zero-draft bucket must refresh");
+}
+
+#[test]
+fn calibrated_timing_cooldown() {
+    let cs = [
+        CostModel::dflash(),
+        CostModel::dual_dflash(),
+        CostModel::mtp(),
+        CostModel::mtp_metal(),
+    ];
+    assert!(
+        cs.iter()
+            .all(|c| c.draft_ms(0) == 0.0 && c.draft_ms(1) == c.draft_round_ms)
+    );
+    let df = |k| SpecLen::adaptive(k, CostModel::dflash());
+    assert_eq!(
+        df(7).with_block_draft().with_fine_levels().levels(),
+        &[1, 2, 3, 4, 5, 6, 7]
+    );
+    assert_eq!(
+        df(15).with_block_draft().with_fine_levels().levels(),
+        &[1, 2, 3, 4, 5, 6, 7, 8, 11, 15]
+    );
+    assert_eq!(df(15).with_pow2_levels().levels(), &[1, 3, 7, 15]);
+    assert_eq!(
+        SpecLen::adaptive(4, CostModel::mtp())
+            .with_mtp_seeds()
+            .with_fine_levels()
+            .levels(),
+        &[1, 2, 3, 4]
+    );
+    let mut t = StepTiming::default();
+    assert!(!t.observe_verify(0, 5.0) && !t.observe_verify(1, f64::NAN));
+    assert!(!t.observe_verify(1, 250.0) && !t.observe_verify(1, 4.5) && t.observe_verify(1, 4.5));
+    assert!(!t.observe_verify(1, 90.0) && !t.observe_verify(1, 0.5));
+    assert!((t.verify_ms(1).unwrap() - 4.5).abs() < 1e-6);
+    assert!(!t.observe_verify(1, 30.0) && !t.observe_verify(1, 30.0) && t.observe_verify(1, 30.0));
+    assert!((t.verify_ms(1).unwrap() - 30.0).abs() < 1e-6);
+    let mut b = StepTiming::default();
+    assert!(!b.observe_verify(10, 120.0) && b.observe_verify(12, 120.0));
+    assert_eq!(b.verify_ms(10), b.verify_ms(12));
+    assert!(!b.observe_verify(13, 160.0) && b.observe_verify(16, 160.0));
+    assert_eq!(b.verify_ms(14), b.verify_ms(16));
+    let cal = |s: &mut SpecLen, pts: &[(usize, f64)], d: f64| {
+        for &(r, m) in pts {
+            assert!(
+                !s.observe_verify(r, m * 5.0) && !s.observe_verify(r, m) && s.observe_verify(r, m)
+            );
+        }
+        assert!(!s.observe_draft(d * 6.0) && !s.observe_draft(d) && s.observe_draft(d));
+    };
+    let mut mono = df(15).with_pow2_levels();
+    cal(&mut mono, &[(1, 4.5), (4, 7.0), (8, 6.2)], 1.8);
+    assert!(mono.verify_ms(8) >= mono.verify_ms(4) && mono.verify_ms(6) <= mono.verify_ms(8));
+    let mut wt = StepTiming::default();
+    let (st, sm) = StepTiming::pack_single(false, 1, 0, 16, 4.5, 0.0);
+    let (bt, bm) = StepTiming::pack_single(true, 4, 2, 16, 6.4, 1.85);
+    let (r, tot) = wt.apply_tagged(bt, bm).1.expect("steady feeds EKF");
+    assert!(wt.apply_tagged(st, sm).1.is_none() && r == 4 && (tot - 8.25).abs() < 2e-3);
+    let mut prose = SpecLen::adaptive(15, CostModel::dual_dflash())
+        .with_pow2_levels()
+        .with_allow_zero();
+    cal(
+        &mut prose,
+        &[(1, 4.5), (2, 5.3), (4, 6.4), (8, 7.3), (16, 9.6)],
+        1.85,
+    );
+    let mut w = Writer::default();
+    prose.encode(&mut w);
+    let mut dec = SpecLen::decode(&mut Reader(&w.0)).expect("decode");
+    let mut code = prose.fresh();
+    for _ in 0..10 {
+        prose.observe(7, 0, None);
+        dec.observe(7, 0, None);
+        code.observe(15, 15, None);
+    }
+    assert!(dec.is_block_draft() && dec.allow_zero() && dec.cost == prose.cost);
+    assert!(prose.choose(None, 15, 0) == 0 && dec.choose(None, 15, 0) == 0);
+    assert!(
+        code.choose(None, 15, 0) == 15 && prose.choose_for(DraftAction::Probe, None, 15, 0) == 1
+    );
+    let mut cd = SkipCooldown::default();
+    assert!((0..4).all(|_| cd.decide(&prose, 15) == DraftAction::Skip));
+    assert_eq!(cd.decide(&prose, 15), DraftAction::Probe);
+    cd.on_step_result(&prose, 15, DraftAction::Probe, 1, 0);
+    assert_eq!(cd.decide(&prose, 15), DraftAction::Skip);
+    cd.on_step_result(&prose, 15, DraftAction::Probe, 1, 1);
+    assert_eq!(cd.decide(&prose, 15), DraftAction::Probe);
+    cd.on_step_result(&code, 15, DraftAction::Probe, 7, 7);
+    assert_eq!(cd.decide(&code, 15), DraftAction::Run);
 }

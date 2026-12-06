@@ -1,4 +1,5 @@
 use crate::adaptive::{BatchAdaptive, Mode, ModeTokens, SlotAsk, StepCost};
+use crate::spec_len::{CostModel, SpecLen};
 use std::collections::HashMap;
 
 #[test]
@@ -73,4 +74,95 @@ fn adaptive_budget() {
     assert_eq!(hard.mode(), Mode::Tool);
     hard.scan(ctl.tokens(), &[21]);
     assert_eq!(hard.mode(), Mode::Prose);
+}
+
+#[test]
+fn kimi_prose_calibration() {
+    // Live Kimi-K3.1-Pro c1_prose accepted_hist over 91 verify steps.
+    let mut rem = [26usize, 24, 17, 12, 2, 3, 2, 5];
+    let mut trace = Vec::with_capacity(91);
+    while trace.len() < 91 {
+        for (a, count) in rem.iter_mut().enumerate() {
+            if *count > 0 {
+                *count -= 1;
+                trace.push(a);
+            }
+        }
+    }
+    let step_lps = |step: usize, acc: usize| -> [f32; 7] {
+        let noisy = step.is_multiple_of(5);
+        std::array::from_fn(|j| {
+            let p: f32 = if j < acc {
+                if noisy { 0.70 } else { 0.88 - 0.02 * j as f32 }
+            } else if j == acc {
+                if acc == 0 && !noisy {
+                    0.08
+                } else if noisy {
+                    0.55
+                } else {
+                    0.24
+                }
+            } else {
+                0.20
+            };
+            p.ln()
+        })
+    };
+    let sim = |mut spec: SpecLen, use_lp: bool, cal: bool, vf: &dyn Fn(usize) -> f64| {
+        let (mut tok, mut ms, mut dr) = (0.0f64, 0.0f64, 0usize);
+        for pass in 0..2usize {
+            for (i, &acc) in trace.iter().enumerate() {
+                let lps = step_lps(pass * 91 + i, acc);
+                let lp = use_lp.then_some(lps.as_slice());
+                let k = spec.choose(lp, 7, 7);
+                let got = acc.min(k);
+                let v_ms = vf(k + 1);
+                if pass == 1 {
+                    (tok, ms, dr) = (tok + (1 + got) as f64, ms + v_ms + 6.0, dr + k);
+                }
+                if k > 0 {
+                    spec.observe(k, got, lp);
+                }
+                if cal {
+                    spec.observe_verify(k + 1, v_ms);
+                    spec.observe_draft(6.0);
+                }
+            }
+        }
+        (tok / (ms / 1000.0), dr as f64 / 91.0, spec)
+    };
+    let lin = |rows: usize| 92.0 + 11.0 * (rows - 1) as f64;
+    let p2 = |rows: usize| 92.0 + 11.0 * (rows.next_power_of_two() - 1) as f64;
+    let fixed = || {
+        SpecLen::fixed(7)
+            .with_cost(CostModel::dual_dflash())
+            .with_block_draft()
+    };
+    let adp = || {
+        SpecLen::adaptive(7, CostModel::dual_dflash())
+            .with_block_draft()
+            .with_fine_levels()
+            .with_conf_prior()
+            .with_allow_zero()
+    };
+    let (fix_tps, _, _) = sim(fixed(), true, false, &lin);
+    let (cal_tps, cal_k, cal_s) = sim(adp(), true, true, &lin);
+    let (nlp_tps, nlp_k, _) = sim(adp(), false, true, &lin);
+    assert!(
+        cal_tps > fix_tps + 2.5 && cal_k < 4.5,
+        "{cal_tps:.2} vs {fix_tps:.2}"
+    );
+    assert!(
+        nlp_tps > fix_tps + 1.5 && nlp_k < 4.5,
+        "{nlp_tps:.2} vs {fix_tps:.2}"
+    );
+    assert!((cal_s.verify_ms(1) - 92.0).abs() < 3.0 && (cal_s.draft_ms(7) - 6.0).abs() < 0.5);
+    let (fix_p2, _, _) = sim(fixed(), true, false, &p2);
+    let (unc_p2, _, _) = sim(adp(), true, false, &p2);
+    let (cal_p2, _, p2_s) = sim(adp(), true, true, &p2);
+    assert!(
+        cal_p2 > fix_p2 + 2.0 && cal_p2 >= unc_p2,
+        "{cal_p2:.2} {unc_p2:.2} {fix_p2:.2}"
+    );
+    assert_eq!(p2_s.choose(Some(&[(0.06f32).ln(); 7]), 7, 7), 0);
 }

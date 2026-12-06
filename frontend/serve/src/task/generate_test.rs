@@ -1,3 +1,6 @@
+use super::draft::{
+    auto_batch_adaptive as ab, auto_dflash_adaptive as ad, auto_sparse_adaptive as asp,
+};
 use super::generate::{Opened, check_lowering, draft_recipe, kv_ready, lowering};
 use super::tune::reopen;
 use super::{Pick, pick};
@@ -80,11 +83,10 @@ fn flags_pick_entries() {
         (4, true, Some((128, 8)), false),
         (4, false, Some((128, 8)), true),
     ] {
-        assert_eq!(super::draft::auto_batch_adaptive(s, m, c), want);
+        assert!(ab(s, m, c) == want && ad(s, m, c, false) == want);
     }
-    assert!(super::draft::auto_sparse_adaptive(false, Some((128, 8))));
-    assert!(!super::draft::auto_sparse_adaptive(true, Some((128, 8))));
-    assert!(!super::draft::auto_sparse_adaptive(false, Some((8, 8))));
+    assert!(asp(false, Some((128, 8))) && !asp(true, Some((128, 8))) && !asp(false, Some((8, 8))));
+    assert!(ad(1, false, None, true) && !ad(1, true, None, true));
     let (model, d) = (
         std::path::Path::new("/models/qwen"),
         std::path::Path::new("/d"),

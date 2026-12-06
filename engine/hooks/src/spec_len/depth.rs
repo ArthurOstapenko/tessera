@@ -7,9 +7,31 @@ use std::collections::BTreeMap;
 /// Weight of a new round time in the running mean.
 const ALPHA: f64 = 0.1;
 /// Wire tag bit for verify-bucket timing observations.
-const VERIFY_TAG: u32 = 1 << 30;
+pub(super) const VERIFY_TAG: u32 = 1 << 30;
 /// Wire tag bit for draft-step timing observations.
-const DRAFT_TAG: u32 = 1 << 31;
+pub(super) const DRAFT_TAG: u32 = 1 << 31;
+
+/// Decoded wire tag from `RoundHost::take_timing`.
+pub(super) enum SplitTag {
+    /// Combined single-slot verify and draft sample.
+    Both(u32),
+    /// Drafter-only timing sample.
+    Draft,
+    /// Verify-only timing sample.
+    Verify(u32),
+    /// Untagged combined round timing sample.
+    Raw(u32),
+}
+
+/// Decodes a `VERIFY_TAG` or `DRAFT_TAG` packed key.
+pub(super) fn split_tag(key: u32) -> SplitTag {
+    match (key & VERIFY_TAG != 0, key & DRAFT_TAG != 0) {
+        (true, true) => SplitTag::Both(key & !(VERIFY_TAG | DRAFT_TAG)),
+        (false, true) => SplitTag::Draft,
+        (true, false) => SplitTag::Verify(key & !VERIFY_TAG),
+        (false, false) => SplitTag::Raw(key),
+    }
+}
 /// Consecutive zero-draft rounds before one re-probe.
 const REPROBE_SKIPS: u16 = 24;
 /// Gain threshold before dropping an eligible slot to zero.

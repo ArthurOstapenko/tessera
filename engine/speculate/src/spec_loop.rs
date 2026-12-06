@@ -1,13 +1,16 @@
 //! Shared SPMD speculative entry macro and re-exports.
 
+use crate::spec_len::{DFlashState, DFlashTiming, DraftAction, SpecLen};
+use crate::speculate::{Drafter, SpecStats};
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::time::Instant;
 use tessera_engine_comm::{Error as CommError, Transport};
 pub(crate) use tessera_engine_hooks::dfly::DflyCopy as D2dCopy;
 pub(crate) use tessera_engine_hooks::spec_wire::{
-    FNV_SEED, SpecReq, fnv_u32, follow_loop, run_speculate, span, start_req,
+    FNV_SEED, SpecReq, fnv_u32, follow_loop, run_speculate, run_speculate_timed, span, start_req,
 };
-use tessera_engine_hooks::{Error, PleRowFormat, PleStore};
+use tessera_engine_hooks::{Error, Hooks, PleRowFormat, PleStore, Request, TapsBuf};
 use tessera_graph::DimName::Vocab;
 use tessera_graph::{Bf16, DType, E4M3, Graph, Role};
 use tessera_interp::Tensor;
@@ -519,3 +522,115 @@ macro_rules! spec_entry {
     };
 }
 pub(crate) use spec_entry;
+
+/// Request context for DFlash skip-drafting and split timing.
+pub(crate) struct DFlashCtx {
+    dims: [usize; 5],
+    pub(crate) timing: DFlashTiming,
+}
+
+impl DFlashCtx {
+    pub(crate) fn new(t: &dyn Hooks, dr: &Drafter, policy: &SpecLen, req: &Request) -> Self {
+        let drop = dr
+            .sliding_window()
+            .map_or(0, |w| req.tokens.len().saturating_sub(w));
+        let dims = [dr.block(), dr.tap_width(), t.context(), dr.context(), drop];
+        Self {
+            dims,
+            timing: DFlashTiming::new(t.rank(), req.guide.is_some(), policy),
+        }
+    }
+
+    pub(crate) fn on_chunk(
+        &self,
+        dr: &mut Drafter,
+        pos: usize,
+        prompt: &[u32],
+        len: usize,
+        taps: TapsBuf,
+    ) -> Result<(), Error> {
+        let [block, tap_w, _, d_ctx, drop] = self.dims;
+        let end = pos + len;
+        if end > drop && (prompt.len() - drop) + block <= d_ctx {
+            let skip = drop.saturating_sub(pos);
+            let (in_t, w) = (taps.as_in_from(skip, tap_w), dr.draft_wants());
+            dr.run_taps(0, prompt[end], end - drop, pos + skip - drop, in_t, w)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn init(&self, pos: usize, taps: TapsBuf, spec: SpecLen) -> DFlashState {
+        let skip = self.dims[4].saturating_sub(pos);
+        DFlashState::new(pos + skip - self.dims[4], skip, taps, spec)
+    }
+
+    pub(crate) fn draft(
+        &self,
+        t: &dyn Hooks,
+        dr: &mut Drafter,
+        st: &mut DFlashState,
+        (start, anchor, rem): (usize, u32, usize),
+    ) -> Result<Option<Vec<u32>>, Error> {
+        let [block, tap_w, max_ctx, d_ctx, drop] = self.dims;
+        let (d_start, w) = (start - drop, dr.draft_wants());
+        let fits = start + block <= max_ctx && d_start + block <= d_ctx;
+        if rem == 0 {
+            if d_start > st.taps.ctx_pos() && fits {
+                let _ = st.taps.flush_with(t.runner(), tap_w, d_start, |c, x| {
+                    dr.run_taps(0, anchor, d_start, c, x, w)
+                })?;
+            } else if !fits {
+                st.taps.clear();
+            }
+            (st.last_lp, st.last_action) = (None, DraftAction::Skip);
+            return Ok(None);
+        }
+        let avail = dr
+            .draft_k()
+            .min(rem.saturating_sub(1))
+            .min(max_ctx.saturating_sub(start + 1));
+        if st
+            .prepare_draft(t.runner(), tap_w, fits, rem, avail)?
+            .is_none()
+        {
+            return Ok(None);
+        }
+        let t0 = Instant::now();
+        let (out, flushed) = st.taps.flush_with(t.runner(), tap_w, d_start, |c, x| {
+            dr.run_taps(0, anchor, d_start, c, x, w)
+        })?;
+        let (drafts, lp) = dr.read_draft(&out)?;
+        if flushed <= block {
+            self.timing
+                .observe_draft(&mut st.spec, t0.elapsed().as_secs_f64() * 1e3);
+        }
+        Ok(st.pick_draft(drafts, lp, avail))
+    }
+
+    pub(crate) fn advance(
+        &self,
+        t: &mut dyn Hooks,
+        dr: &Drafter,
+        st: &mut DFlashState,
+        (start, acc, commit, v_ms): (usize, (usize, usize), usize, f64),
+        taps: TapsBuf,
+        stats: &mut SpecStats,
+    ) -> Result<(), Error> {
+        let [block, tap_w, max_ctx, d_ctx, drop] = self.dims;
+        let next = start + commit;
+        let avail = dr.draft_k().min(max_ctx.saturating_sub(next + 1));
+        let fits = next + block <= max_ctx && next.saturating_sub(drop) + block <= d_ctx;
+        st.advance(
+            t,
+            &self.timing,
+            tap_w,
+            acc,
+            commit,
+            v_ms,
+            avail,
+            fits,
+            taps,
+            stats,
+        )
+    }
+}

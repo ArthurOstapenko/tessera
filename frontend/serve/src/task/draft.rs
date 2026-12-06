@@ -61,6 +61,16 @@ pub(super) fn auto_sparse_adaptive(explicit_len: bool, moe: Option<(usize, usize
     !explicit_len && moe.is_some_and(|(e, k)| k > 0 && k < e)
 }
 
+/// Default adaptive spec length for DFlash and confidence-head drafters.
+pub(super) fn auto_dflash_adaptive(
+    slots: usize,
+    explicit_len: bool,
+    moe: Option<(usize, usize)>,
+    has_conf: bool,
+) -> bool {
+    (!explicit_len && has_conf) || auto_batch_adaptive(slots, explicit_len, moe)
+}
+
 /// The draft-length policy, at most `limit` tokens.
 pub(super) fn spec_len(
     load: &Load,
@@ -70,16 +80,8 @@ pub(super) fn spec_len(
     auto_adaptive: bool,
 ) -> SpecLen {
     let cap = load.count("--spec-len", limit).min(limit);
-    let spec = if load.on("--spec-adaptive") || auto_adaptive {
-        SpecLen::adaptive(cap, cost)
-    } else {
-        SpecLen::fixed(cap).with_cost(cost)
-    };
-    if mtp_seeds {
-        spec.with_mtp_seeds()
-    } else {
-        spec
-    }
+    let adaptive = load.on("--spec-adaptive") || auto_adaptive;
+    SpecLen::configured(cap, cost, adaptive, mtp_seeds)
 }
 
 /// Opens a ranked target engine and loads its sharded weights.
@@ -532,13 +534,12 @@ fn serve_batch(
     Ok(())
 }
 
-/// Enables per-length levels, confidence priors, and zero-draft fallback.
+/// Enables adaptive levels, confidence priors, and zero-draft fallback.
 pub(super) fn fine_conf(sl: SpecLen) -> SpecLen {
     if !sl.is_adaptive() {
         return sl;
     }
-    let levels: Vec<usize> = (1..=sl.max_k()).collect();
-    sl.with_levels(&levels).with_conf_prior().with_allow_zero()
+    sl.with_fine_levels().with_conf_prior().with_allow_zero()
 }
 
 /// Resolves `--draft`, mapping `"auto"` to the model directory.
@@ -585,7 +586,9 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     warm_drafter(o, &engine, &mut drafter)?;
     let (batched, s) = (o.slots > 1, &settings);
     let served = serving(load, b.mode, &mut engine, (target, &recipe), s, batched)?;
-    let auto = auto_sparse_adaptive(load.given("--spec-len").is_some(), engine.moe_shape());
+    let explicit = load.given("--spec-len").is_some();
+    let auto =
+        auto_sparse_adaptive(explicit, engine.moe_shape()) || (!explicit && drafter.has_conf());
     let cost = CostModel::dual_dflash();
     let sl = fine_conf(spec_len(load, pair.draft_k, cost, false, auto));
     if batched {

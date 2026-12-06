@@ -1,9 +1,9 @@
 //! MTP drafting, given `--mtp`. DFlash joins when `--draft` is given.
 
 use super::draft::{
-    ADAPTIVE, DraftLinks, SPEC_LEN, auto_batch_adaptive, begin, drive_batch, drive_tuned,
-    fine_conf, front, impl_spec_batch, impl_spec_run, load_weights, mode_tokens, open_drafter,
-    open_engine, open_target, serve, serve_tuned, serving, spec_len, split_links,
+    ADAPTIVE, DraftLinks, SPEC_LEN, auto_batch_adaptive, auto_dflash_adaptive, begin, drive_batch,
+    drive_tuned, fine_conf, front, impl_spec_batch, impl_spec_run, load_weights, mode_tokens,
+    open_drafter, open_engine, open_target, serve, serve_tuned, serving, spec_len, split_links,
 };
 use super::generate::{VISION_PATH, attach_kv, check_lowering, config_with_vision, resolve_kv};
 use super::tune::{Served, Tuner, reopen};
@@ -555,10 +555,16 @@ fn open_dual(load: &Load, settings: Settings) -> Result<(), String> {
         &settings,
         batched,
     )?;
-    let auto = auto_batch_adaptive(o.slots, load.on("--spec-len"), engine.moe_shape());
+    let batch_auto = auto_batch_adaptive(o.slots, load.on("--spec-len"), engine.moe_shape());
+    let d_auto = auto_dflash_adaptive(
+        o.slots,
+        load.on("--spec-len"),
+        engine.moe_shape(),
+        drafter.has_conf(),
+    );
     let d_k = drafter.draft_k();
-    let d_sl = fine_conf(spec_len(load, d_k, CostModel::dual_dflash(), false, auto));
-    let m_auto = auto || mtp_auto(load);
+    let d_sl = fine_conf(spec_len(load, d_k, CostModel::dual_dflash(), false, d_auto));
+    let m_auto = batch_auto || mtp_auto(load);
     let m_sl = fine_conf(spec_len(load, depth, CostModel::dual_mtp(), true, m_auto));
     let selector = DualSelector::new(d_sl, m_sl).with_mode_tokens(mode_tokens(&served.generate));
     if batched {
