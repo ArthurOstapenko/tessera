@@ -110,8 +110,10 @@ fn release_ep_rows(rows: u64) {
             "shared_down_add_cuda_mxfp8",
             "cuda_kda_bfa",
             "cuda_kda_decay",
+            "kimi_attn_res_norm_cuda",
+            "join",
         ];
-        assert_eq!(ks.map(n), [a * 93, b * 92, a * 69, 69]);
+        assert_eq!(ks.map(n), [a * 93, b * 92, a * 69, 69, 186, 55]);
     }
 }
 

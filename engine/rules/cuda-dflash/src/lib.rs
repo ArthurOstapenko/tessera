@@ -4,6 +4,7 @@
 mod bounds_test;
 mod dflash_bridge;
 mod dflash_markov;
+mod kimi_attn_res;
 mod kit;
 mod markov_match;
 pub mod mxfp8_verify;

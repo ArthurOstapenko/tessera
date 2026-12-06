@@ -1,0 +1,427 @@
+//! Fused weighted-RMS depth attention residual and output RMSNorm rule.
+
+use crate::kit::{flag_bf16, flag_bytes, form_bf16, plan_target};
+use tessera_graph::{Op, Order, Stage, View};
+use tessera_lower::form::{Load as Stored, plain, writable};
+use tessera_lower::{
+    Arg, Draft, Extent, GUESS, Kernel, Launch, Load, Shape, Step, T, Term, Tree, load_key,
+};
+
+const LANES: usize = 32;
+const WIDE: usize = 4;
+const MAX_PREV: usize = 31;
+pub(crate) const MAX_ROWS: usize = i32::MAX as usize;
+pub(crate) const MAX_WIDTH: usize = (u32::MAX as usize) - 4096;
+
+const F_HAS_ONORM: u8 = 1 << 6;
+
+mod base {
+    use super::propose;
+    use tessera_lower::{Draft, T, Tree};
+
+    const REQ: &[&str] = &["warps", "trips"];
+
+    tessera_registry::kernel_base! {
+        abstract {}
+        concrete {
+            warps: KAR_WARPS = 16, knob 1..=32;
+            trips: KAR_TRIPS = 4, knob 1..=8;
+            min_groups: KAR_MIN_GROUPS = 1, knob 1..=16;
+        }
+    }
+
+    const fn required(_: &Port) -> &'static [&'static str] {
+        REQ
+    }
+
+    pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft>, String>> {
+        propose(tree, at, port)
+    }
+}
+
+tessera_lower::kernel_module! {
+    file = "kimi_attn_res.cu",
+    base = base,
+    rule = "kimi_attn_res_cuda",
+}
+
+pub(crate) fn check_bounds(rows: usize, prev: usize, width: usize) -> Option<()> {
+    if rows == 0
+        || rows > MAX_ROWS
+        || !(1..=MAX_PREV).contains(&prev)
+        || width == 0
+        || width > MAX_WIDTH
+        || !width.is_multiple_of(WIDE)
+    {
+        return None;
+    }
+    u32::try_from(rows).ok()?;
+    u32::try_from(prev).ok()?;
+    u32::try_from(width).ok()?;
+    rows.checked_mul(prev)?.checked_mul(width)?.checked_mul(4)?;
+    Some(())
+}
+
+fn strip_reshapes(tree: &Tree, mut t: T) -> Option<T> {
+    while !tree.root(t) && matches!(tree.node(t).term, Term::Op(Op::View(View::Reshape(_)))) {
+        form_bf16(plain(tree.node(t).form))?;
+        t = tree.node(t).args[0];
+    }
+    Some(t)
+}
+
+/// Fused weighted-RMS depth attention residual kernel.
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    name = if self.has_onorm() { "kimi_attn_res_norm_cuda" } else { "kimi_attn_res_cuda" },
+    sizes = [self.outer.most(), self.prev, self.width],
+    work = self.outer.most() * (self.prev + 1) * self.width,
+    guess = GUESS * 0.25,
+    order = Order::PerConfig,
+    accepts = kar_accepts,
+    emits = kar_emits,
+    needs = PORT.module.needs(self.group_bytes(), self.tune.warps() * LANES),
+    source = PORT.source(self.tune, "kar_mix"),
+    launches = kar_launches,
+    load = kar_load,
+    load_key = load_key((
+        self.outer.most(),
+        self.prev,
+        self.width,
+        self.flags,
+        self.tune,
+    )),
+    pdl,
+)]
+struct KimiAttnRes {
+    outer: Extent,
+    prev: usize,
+    width: usize,
+    res_eps: f32,
+    out_eps: f32,
+    /// Bits 0..=5 select BF16 I/O and bit 6 enables `out_norm`.
+    flags: u8,
+    tune: base::Tune,
+}
+
+impl KimiAttnRes {
+    fn has_onorm(&self) -> bool {
+        (self.flags & F_HAS_ONORM) != 0
+    }
+
+    fn group_bytes(&self) -> usize {
+        let warps = self.tune.warps();
+        // Shared buffers: `red_dot`, `red_sq`, `rms_red`, `s_wt`, and flags.
+        (4 * (warps * 65 + 34)).next_multiple_of(16)
+    }
+}
+
+fn kar_accepts(k: &KimiAttnRes, input: usize, form: &dyn Stored) -> bool {
+    let bit = match input {
+        0..=3 => input as u8,
+        4 if k.has_onorm() => 4,
+        _ => return false,
+    };
+    form_bf16(form) == Some(flag_bf16(k.flags, bit))
+}
+
+fn kar_emits(k: &KimiAttnRes, form: &dyn Stored) -> bool {
+    form_bf16(form) == Some(flag_bf16(k.flags, 5))
+}
+
+fn kar_launches(k: &KimiAttnRes, step: &Step) -> Vec<Launch> {
+    let onorm = if k.has_onorm() {
+        step.read(4)
+    } else {
+        step.read(2)
+    };
+    let shape = Shape::Grid {
+        across: k.outer.most(),
+        down: 1,
+        threads: k.tune.warps() * LANES,
+    };
+    vec![Launch {
+        args: vec![
+            step.read(0),
+            step.read(1),
+            step.read(2),
+            step.read(3),
+            onorm,
+            step.out(),
+            Arg::size(k.outer),
+            Arg::count(k.prev),
+            Arg::count(k.width),
+            Arg::value(&k.res_eps),
+            Arg::value(&k.out_eps),
+            Arg::count(k.flags as usize),
+        ],
+        shape,
+    }]
+}
+
+fn kar_load(k: &KimiAttnRes, _: usize) -> Option<Load> {
+    let outer = k.outer.most();
+    let threads = k.tune.warps() * LANES;
+    let mut reads = vec![
+        flag_bytes(k.flags, 0, outer * k.prev * k.width),
+        flag_bytes(k.flags, 1, outer * k.width),
+        flag_bytes(k.flags, 2, k.width),
+        flag_bytes(k.flags, 3, k.width),
+    ];
+    if k.has_onorm() {
+        reads.push(flag_bytes(k.flags, 4, k.width));
+    }
+    Some(Load {
+        threads: outer * threads,
+        group: threads,
+        trips: (k.prev + 1) as f64,
+        reads,
+        written: flag_bytes(k.flags, 5, outer * k.width),
+        flight: 256.0,
+        group_bytes: k.group_bytes() as f64,
+        ..Load::default()
+    })
+}
+
+struct KarSite {
+    outer: Extent,
+    prev: usize,
+    width: usize,
+    res_eps: f32,
+    out_eps: f32,
+    joined: T,
+    last: T,
+    res_norm: T,
+    res_proj: T,
+    out_norm: Option<T>,
+    flags: u8,
+}
+
+fn peel_concat(
+    tree: &Tree,
+    v_id: T,
+    outer_ext: &[Extent],
+    depth: usize,
+    width: usize,
+) -> Option<(T, T, usize)> {
+    let cat_id = strip_reshapes(tree, v_id)?;
+    if tree.root(cat_id) || tree.node(cat_id).term != Term::Op(Op::View(View::Concat)) {
+        return None;
+    }
+    let cat = tree.node(cat_id);
+    form_bf16(plain(cat.form))?;
+    let [a_id, b_id] = cat.args[..] else {
+        return None;
+    };
+    let (a, b) = (tree.node(a_id), tree.node(b_id));
+    let (a_last, b_last) = (*a.extents.last()?, *b.extents.last()?);
+    let (Extent::Fixed(a_cols), Extent::Fixed(b_cols)) = (a_last, b_last) else {
+        return None;
+    };
+    if width == 0 || !a_cols.is_multiple_of(width) || b_cols != width {
+        return None;
+    }
+    let a_pre = &a.extents[..a.extents.len() - 1];
+    let b_pre = &b.extents[..b.extents.len() - 1];
+    let prev = a_cols / width;
+    if a_pre != outer_ext || b_pre != outer_ext || prev + 1 != depth {
+        return None;
+    }
+    Some((a_id, b_id, prev))
+}
+
+fn match_score_branch(
+    tree: &Tree,
+    branch: T,
+    want_src: T,
+    outer_ext: &[Extent],
+    want_cols: usize,
+    width: usize,
+) -> Option<(T, T, f32)> {
+    let b_node = tree.node(branch);
+    let b_len = b_node.extents.len();
+    if b_len == 0
+        || &b_node.extents[..b_len - 1] != outer_ext
+        || *b_node.extents.last()? != Extent::Fixed(want_cols)
+    {
+        return None;
+    }
+    let mat_id = strip_reshapes(tree, branch)?;
+    if tree.root(mat_id) || tree.node(mat_id).term != Term::Op(Op::Matmul) {
+        return None;
+    }
+    form_bf16(plain(tree.node(mat_id).form))?;
+    let [rn_id, proj] = tree.node(mat_id).args[..] else {
+        return None;
+    };
+    if tree.elements(proj) != width || tree.node(proj).shape.as_slice() != [1, width] {
+        return None;
+    }
+    if tree.root(rn_id) {
+        return None;
+    }
+    let rn = tree.node(rn_id);
+    form_bf16(plain(rn.form))?;
+    let Term::Stage(Stage::RmsNorm { eps }) = rn.term else {
+        return None;
+    };
+    if !eps.is_finite() || eps < 0.0 {
+        return None;
+    }
+    let [src, norm] = rn.args[..] else {
+        return None;
+    };
+    let s_ext = &tree.node(src).extents;
+    let s_ok = *s_ext.last()? == Extent::Fixed(width)
+        && ((want_cols == 1 && &s_ext[..s_ext.len() - 1] == outer_ext)
+            || (s_ext.len() == outer_ext.len() + 2
+                && &s_ext[..outer_ext.len()] == outer_ext
+                && s_ext[outer_ext.len()] == Extent::Fixed(want_cols)));
+    if !s_ok || tree.node(norm).shape.as_slice() != [width] {
+        return None;
+    }
+    if strip_reshapes(tree, src)? != want_src {
+        return None;
+    }
+    Some((norm, proj, eps))
+}
+
+fn match_site(tree: &Tree, at: T) -> Option<KarSite> {
+    let at_node = tree.node(at);
+    let out_bf16 = form_bf16(writable(at_node.form))?;
+    let (mix_id, out_norm, out_eps) = match at_node.term {
+        Term::Stage(Stage::RmsNorm { eps }) => {
+            if !eps.is_finite() || eps < 0.0 {
+                return None;
+            }
+            let [mix_id, onorm] = at_node.args[..] else {
+                return None;
+            };
+            if tree.root(mix_id) {
+                return None;
+            }
+            form_bf16(plain(tree.node(mix_id).form))?;
+            (mix_id, Some(onorm), eps)
+        }
+        Term::Op(Op::Mix(_)) => (at, None, 0.0),
+        _ => return None,
+    };
+
+    let mix = tree.node(mix_id);
+    let Term::Op(Op::Mix(axis)) = mix.term else {
+        return None;
+    };
+    let [v_id, probs_id] = mix.args[..] else {
+        return None;
+    };
+    let axis = axis as usize;
+    let v_node = tree.node(v_id);
+    let Extent::Fixed(depth) = *v_node.extents.get(axis)? else {
+        return None;
+    };
+    if !v_node.extents[axis + 1..]
+        .iter()
+        .all(|e| matches!(e, Extent::Fixed(_)))
+    {
+        return None;
+    }
+    let width: usize = v_node.shape[axis + 1..].iter().product();
+    let outer_ext = &v_node.extents[..axis];
+    let outer = match outer_ext {
+        [] => Extent::Fixed(1),
+        [one] => *one,
+        many if many.iter().all(|e| matches!(e, Extent::Fixed(_))) => {
+            Extent::Fixed(v_node.shape[..axis].iter().product())
+        }
+        _ => return None,
+    };
+    let (joined, last, prev) = peel_concat(tree, v_id, outer_ext, depth, width)?;
+    check_bounds(outer.most(), prev, width)?;
+    if out_norm.is_some() && *mix.extents.last()? != Extent::Fixed(width) {
+        return None;
+    }
+
+    let j_bf16 = form_bf16(plain(tree.node(joined).form))?;
+    let l_bf16 = form_bf16(plain(tree.node(last).form))?;
+    let on_bf16 = match out_norm {
+        Some(on) => {
+            if tree.node(on).shape.as_slice() != [width] {
+                return None;
+            }
+            form_bf16(plain(tree.node(on).form))?
+        }
+        None => false,
+    };
+
+    let probs = strip_reshapes(tree, probs_id)?;
+    if tree.root(probs) || tree.node(probs).term != Term::Stage(Stage::Softmax) {
+        return None;
+    }
+    form_bf16(plain(tree.node(probs).form))?;
+    let cat_scores = strip_reshapes(tree, tree.node(probs).args[0])?;
+    if tree.root(cat_scores) || tree.node(cat_scores).term != Term::Op(Op::View(View::Concat)) {
+        return None;
+    }
+    form_bf16(plain(tree.node(cat_scores).form))?;
+    let cs_ext = &tree.node(cat_scores).extents;
+    if cs_ext.len() != outer_ext.len() + 1
+        || &cs_ext[..outer_ext.len()] != outer_ext
+        || *cs_ext.last()? != Extent::Fixed(depth)
+        || tree.node(probs).extents != *cs_ext
+    {
+        return None;
+    }
+    let [c0, c1] = tree.node(cat_scores).args[..] else {
+        return None;
+    };
+    let (rn0, rp0, eps0) = match_score_branch(tree, c0, joined, outer_ext, prev, width)?;
+    let (rn1, rp1, eps1) = match_score_branch(tree, c1, last, outer_ext, 1, width)?;
+    if rn0 != rn1 || rp0 != rp1 || eps0 != eps1 {
+        return None;
+    }
+    let rn_bf16 = form_bf16(plain(tree.node(rn0).form))?;
+    let rp_bf16 = form_bf16(plain(tree.node(rp0).form))?;
+
+    let flags = u8::from(j_bf16)
+        | (u8::from(l_bf16) << 1)
+        | (u8::from(rn_bf16) << 2)
+        | (u8::from(rp_bf16) << 3)
+        | (u8::from(on_bf16) << 4)
+        | (u8::from(out_bf16) << 5)
+        | (u8::from(out_norm.is_some()) << 6);
+
+    Some(KarSite {
+        outer,
+        prev,
+        width,
+        res_eps: eps0,
+        out_eps,
+        joined,
+        last,
+        res_norm: rn0,
+        res_proj: rp0,
+        out_norm,
+        flags,
+    })
+}
+
+fn propose(tree: &Tree, at: T, port: &'static base::Port) -> Option<Result<Vec<Draft>, String>> {
+    let site = match_site(tree, at)?;
+    let target = plan_target(tree, site.outer.most());
+    let tune = port.tune(&tree.knobs, &target);
+    let kernel = KimiAttnRes {
+        outer: site.outer,
+        prev: site.prev,
+        width: site.width,
+        res_eps: site.res_eps,
+        out_eps: site.out_eps,
+        flags: site.flags,
+        tune,
+    };
+    let mut reads = vec![site.joined, site.last, site.res_norm, site.res_proj];
+    if let Some(on) = site.out_norm {
+        reads.push(on);
+    }
+    let out_len = site.outer.most() * site.width;
+    Some(Ok(vec![Draft::new(kernel, reads, out_len)]))
+}

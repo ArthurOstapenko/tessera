@@ -386,31 +386,31 @@ impl Pass<'_> {
     fn attn_res_mix(
         &self,
         prefix: &Tensor,
-        bank: &[Tensor],
+        bank: Option<&Tensor>,
+        bank_len: usize,
         res: Option<&AttnRes>,
         out_norm: &Norm,
     ) -> Tensor {
-        let Some(res) = res.filter(|_| !bank.is_empty()) else {
+        let Some((joined, res)) = bank.zip(res) else {
             return prefix.rms_norm(out_norm, self.c.eps);
         };
         let lead = self.lead([]);
         let cand_axis = lead.len() as u32;
-        let col = cat(&lead, [Hidden.into(), 1u64.into()]);
-        let mut iter = bank.iter().chain(std::iter::once(prefix));
-        let first = iter
-            .next()
-            .expect("non-empty candidates")
-            .reshape(col.clone());
-        let stacked_t = iter.fold(first, |acc, t| acc.concat(&t.reshape(col.clone())));
-        let mut swap: Vec<u32> = (0..cand_axis).collect();
-        swap.extend([cand_axis + 1, cand_axis]);
-        let v = stacked_t.permute(&swap);
-        let n = (bank.len() + 1) as u64;
-        let scores = v
+        let prev = bank_len as u64;
+        let depth = prev + 1;
+        let u_prev = joined.reshape(cat(&lead, [prev.into(), Hidden.into()]));
+        let s_prev = u_prev
             .rms_norm(&res.norm, self.c.eps)
             .matmul(&res.proj)
-            .reshape(cat(&lead, [n.into()]));
-        let probs = scores.softmax();
+            .reshape(cat(&lead, [prev.into()]));
+        let s_last = prefix
+            .rms_norm(&res.norm, self.c.eps)
+            .matmul(&res.proj)
+            .reshape(cat(&lead, [1u64.into()]));
+        let probs = s_prev.concat(&s_last).softmax();
+        let v = joined
+            .concat(prefix)
+            .reshape(cat(&lead, [depth.into(), Hidden.into()]));
         v.mix(cand_axis, &probs).rms_norm(out_norm, self.c.eps)
     }
 
@@ -562,22 +562,25 @@ impl Pass<'_> {
                 Some(p) => p.clone(),
                 None => m.embed(tokens, w.embed.as_ref().expect("embed")),
             };
-            let mut bank: Vec<Tensor> = Vec::new();
+            let mut bank: Option<Tensor> = None;
+            let mut bank_len: usize = 0;
             for (l, layer) in w.layers.iter().enumerate() {
                 let writes = c.attn_res_block > 0 && (l as u64).is_multiple_of(c.attn_res_block);
+                let next_bank = writes.then(|| match &bank {
+                    None => prefix.clone(),
+                    Some(joined) => joined.concat(&prefix),
+                });
+                let mlp_bank = next_bank.as_ref().or(bank.as_ref());
+                let mlp_bank_len = bank_len + usize::from(writes);
                 let [next] = m.composite(Composite::Layer, || {
                     let x_attn = self.attn_res_mix(
                         &prefix,
-                        &bank,
+                        bank.as_ref(),
+                        bank_len,
                         layer.attn_res.as_ref(),
                         &layer.attn_norm,
                     );
-                    let mut p_mid: Option<Tensor> = if writes {
-                        bank.push(prefix.clone());
-                        None
-                    } else {
-                        Some(prefix.clone())
-                    };
+                    let mut p_mid: Option<Tensor> = (!writes).then(|| prefix.clone());
                     let [y_attn] = m.composite(Composite::Attention, || match &layer.mixer {
                         Mixer::Kda(kda) => [self.kda(l, kda, &x_attn)],
                         Mixer::Mla { attn, indexer } => {
@@ -588,8 +591,13 @@ impl Pass<'_> {
                         Some(p) => p.add(&y_attn),
                         None => y_attn,
                     };
-                    let x_ffn =
-                        self.attn_res_mix(&p_mid, &bank, layer.mlp_res.as_ref(), &layer.mlp_norm);
+                    let x_ffn = self.attn_res_mix(
+                        &p_mid,
+                        mlp_bank,
+                        mlp_bank_len,
+                        layer.mlp_res.as_ref(),
+                        &layer.mlp_norm,
+                    );
                     let [y_ffn] = match &layer.ffn {
                         FfnBlock::Dense(mlp) => m.composite(Composite::Mlp, || {
                             [eval_situ(mlp, &x_ffn, c.situ_beta, c.situ_linear_beta)]
@@ -600,10 +608,20 @@ impl Pass<'_> {
                     };
                     [p_mid.add(&y_ffn)]
                 });
+                if let Some(nb) = next_bank {
+                    bank = Some(nb);
+                    bank_len += 1;
+                }
                 prefix = next;
                 tap((l + 1) as u64, &prefix);
             }
-            let final_h = self.attn_res_mix(&prefix, &bank, w.out_res.as_ref(), &w.norm);
+            let final_h = self.attn_res_mix(
+                &prefix,
+                bank.as_ref(),
+                bank_len,
+                w.out_res.as_ref(),
+                &w.norm,
+            );
             tap(c.stack.layers + 1, &final_h);
             final_h.matmul(&w.head)
         };
