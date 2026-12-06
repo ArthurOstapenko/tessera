@@ -330,6 +330,34 @@ fn split_markov_head(tried: &mut Graph, head_w: NodeId) -> bool {
     true
 }
 
+/// Row-score matmuls fed by gathers of head rows.
+fn row_scores(g: &Graph, readers: &[NodeId]) -> Option<Vec<NodeId>> {
+    let mut out = Vec::with_capacity(readers.len());
+    for &r in readers {
+        if g.node(r).op != Op::Select(Select::Gather) {
+            return None;
+        }
+        let mut cur = r;
+        let at = (0..6).find_map(|_| {
+            let mut next = (0..g.nodes.len())
+                .map(|k| NodeId(k as u32))
+                .filter(|n| g.node(*n).args.contains(&cur));
+            let (Some(n), None) = (next.next(), next.next()) else {
+                return Some(None);
+            };
+            let node = g.node(n);
+            if node.op == Op::Matmul {
+                return Some((node.args.get(1) == Some(&cur)).then_some(n));
+            }
+            cur = n;
+            None
+        })??;
+        out.push(at);
+    }
+    out.sort_unstable();
+    Some(out)
+}
+
 /// Shards a DFlash/DFlash2/KFly graph across ranks in `parts`.
 pub fn shard(g: &Graph, parts: &Parts, shares: &Shares) -> Result<Sharded, VerifyError> {
     let mut sharded = shard_mode(g, parts, shares, false)?;
@@ -357,17 +385,38 @@ pub fn shard(g: &Graph, parts: &Parts, shares: &Shares) -> Result<Sharded, Verif
         let top_level = wt.path.len() == if rotated { 2 } else { 1 };
         match role {
             "fc" | "head" if top_level => {
-                let lone = (0..out.nodes.len()).all(|k| {
-                    k + 1 == i
-                        || !out.nodes[k]
+                let others: Vec<NodeId> = (0..out.nodes.len())
+                    .filter(|&k| k + 1 != i)
+                    .map(|k| NodeId(k as u32))
+                    .filter(|&k| {
+                        out.node(k)
                             .args
                             .iter()
                             .any(|a| out.node(*a).op == Op::Weight(w))
-                });
-                if !lone {
+                    })
+                    .collect();
+                // Gathered head rows give partial row scores.
+                let sums = match role {
+                    "head" => row_scores(out, &others),
+                    _ => others.is_empty().then(Vec::new),
+                };
+                let Some(sums) = sums else {
                     continue;
-                }
-                if role == "head" && !rotated && split_markov_head(&mut tried, w_node) {
+                };
+                if !sums.is_empty() {
+                    if !split_weight(&mut tried, w_node, 0) {
+                        continue;
+                    }
+                    for &at in sums.iter().rev() {
+                        insert_stage(&mut tried, at, Stage::AllReduce);
+                    }
+                    let at = if rotated {
+                        rotated_out(&mut tried, id)
+                    } else {
+                        id
+                    };
+                    insert_stage(&mut tried, at, Stage::AllGather);
+                } else if role == "head" && !rotated && split_markov_head(&mut tried, w_node) {
                     // Markov steps gather vocab logits before each top-k.
                 } else {
                     if !split_weight(&mut tried, w_node, 0) {

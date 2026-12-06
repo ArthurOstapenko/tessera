@@ -38,8 +38,7 @@
     "asks": [{"prompt": [2, 6, 1], "max_tokens": 7}, {"prompt": [4, 1, 5, 3, 7, 2, 8], "max_tokens": 7}],
     "want": {
       "kernels": ["all_reduce", "all_gather"],
-      "sharded": ["fc", "q", "k", "v", "o", "gate", "up", "down"],
-      "whole": ["head"]
+      "sharded": ["fc", "q", "k", "v", "o", "gate", "up", "down", "head"]
     }
   },
   {
