@@ -4,7 +4,7 @@ mod state;
 #[cfg(test)]
 mod ttt_test;
 
-pub use state::{TttOrder, TttState};
+pub use state::TttState;
 
 use std::collections::{BTreeMap, HashMap};
 use tessera_graph::{
