@@ -271,7 +271,7 @@ fn propose_for<const TARGET: usize>(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if sk {
         return Some(vec![
             Draft::new(mm, [Read::Node(b.x), Read::Node(b.w)], site.ks * b.m * b.n),
-            split_red_draft(false, b.m, b.n, site.ks, &epi, 0, site.red_blk),
+            split_red_draft(false, b.m, b.n, [site.ks, site.ks], &epi, 0, site.red_blk),
         ]);
     }
     let reads = [b.x, b.w].into_iter().chain(epi.other).chain(epi.bias2);

@@ -45,11 +45,11 @@ TESSERA_FN float4 ng_unpack_bf16x4(uint2 packed) {
         prim::from_bf16(u16(packed.y >> 16u)));
 }
 
-TESSERA_FN float4 ng_load4(const void* p, u64 off, bool bf16) {
+TESSERA_FN float4 ng_load4(const void* p, u64 off, bool bf16, bool cs = false) {
     if (bf16) {
-        return ng_unpack_bf16x4(*reinterpret_cast<const uint2*>(static_cast<const u16*>(p) + off));
+        return ng_unpack_bf16x4(cs ? __ldcs(reinterpret_cast<const uint2*>(static_cast<const u16*>(p) + off)) : *reinterpret_cast<const uint2*>(static_cast<const u16*>(p) + off));
     }
-    return *reinterpret_cast<const float4*>(static_cast<const float*>(p) + off);
+    return cs ? __ldcs(reinterpret_cast<const float4*>(static_cast<const float*>(p) + off)) : *reinterpret_cast<const float4*>(static_cast<const float*>(p) + off);
 }
 
 TESSERA_FN float4 ng_load_w4(const void* w, u32 col, bool bf16) {
@@ -98,8 +98,8 @@ TESSERA_FN void ng_run_row(
 
     if (width == 128u) {
         u32 col = lane << 2u;
-        float4 xv = ng_load4(x, base + col, x_bf16);
-        float4 zv = ng_load4(z, base + col, z_bf16);
+        float4 xv = ng_load4(x, base + col, x_bf16, true);
+        float4 zv = ng_load4(z, base + col, z_bf16, true);
         float4 wv = ng_load_w4(w, col, w_bf16);
         float ss = fmaf(xv.x, xv.x, fmaf(xv.y, xv.y, fmaf(xv.z, xv.z, xv.w * xv.w)));
         float tot = ng_warp_reduce(ss);
@@ -156,7 +156,7 @@ TESSERA_FN void ng_run_row(
         if (pre != 0.0f) {
             xv = make_float4(xv.x / pre, xv.y / pre, xv.z / pre, xv.w / pre);
         }
-        float4 zv = ng_load4(z, base + col, z_bf16);
+        float4 zv = ng_load4(z, base + col, z_bf16, true);
         float4 wv = ng_load_w4(w, col, w_bf16);
         ng_store4(out, base + col, ng_apply4(xv, wv, zv, inv, act_silu), o_bf16);
     }

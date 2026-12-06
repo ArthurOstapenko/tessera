@@ -87,6 +87,7 @@ fn nm_grid(m: usize, n: usize, small_m_max: usize) -> (usize, usize) {
         self.tune,
     )),
     unproven,
+    row_slice = (m, 1, self.small_m_max + 1, if self.mode == 6 { 5 } else { 1 }, 0, 0),
 )]
 struct NarrowMm {
     m: usize,

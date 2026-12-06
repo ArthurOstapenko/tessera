@@ -45,6 +45,11 @@ fn inject_entry(gated: bool, flags: u8, n_inj: usize) -> &'static str {
         self.rows, self.hc, self.hidden, self.n_inj, self.flags, self.inj_flags,
         self.gated, self.s1.to_bits(), self.s2.to_bits(), self.tune,
     )),
+    row_slice = (rows, 1, 33, 0b110_0111, 0, 0),
+    stream_io = (
+        if (self.hidden & 7) == 0 && self.hidden <= 2560 { 0b010_0011 } else { 0 },
+        if (self.hidden & 7) == 0 && self.hidden <= 2560 { 4 } else { 0 },
+    ),
 )]
 struct HcPostNormInject {
     rows: usize,

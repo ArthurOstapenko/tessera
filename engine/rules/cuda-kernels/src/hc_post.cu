@@ -52,15 +52,17 @@ TESSERA_FN float4 hc_ld4(const void* p, u64 o, bool bf16) {
     return *reinterpret_cast<const float4*>(static_cast<const float*>(p) + o);
 }
 
+template <bool CS = false>
 TESSERA_FN void hc_ld8(const void* p, u64 o, bool bf16, float4& a, float4& b) {
     if (bf16) {
-        uint4 u = *reinterpret_cast<const uint4*>(static_cast<const u16*>(p) + o);
+        const uint4* q = reinterpret_cast<const uint4*>(static_cast<const u16*>(p) + o);
+        uint4 u = CS ? __ldcs(q) : *q;
         a = hc_unpack4(u.x, u.y);
         b = hc_unpack4(u.z, u.w);
     } else {
         const float4* f = reinterpret_cast<const float4*>(static_cast<const float*>(p) + o);
-        a = f[0];
-        b = f[1];
+        a = CS ? __ldcs(&f[0]) : f[0];
+        b = CS ? __ldcs(&f[1]) : f[1];
     }
 }
 
@@ -91,18 +93,26 @@ TESSERA_FN void hc_st8(void* p, u64 o, bool bf16, float4 a, float4 b) {
     }
 }
 
+template <bool CS = false>
 TESSERA_FN void hc_st8_round(void* p, u64 o, bool bf16, float4& a, float4& b) {
     if (bf16) {
         uint4 u = make_uint4(
             prim::to_bf16x2(a.x, a.y), prim::to_bf16x2(a.z, a.w),
             prim::to_bf16x2(b.x, b.y), prim::to_bf16x2(b.z, b.w));
-        *reinterpret_cast<uint4*>(static_cast<u16*>(p) + o) = u;
+        uint4* q = reinterpret_cast<uint4*>(static_cast<u16*>(p) + o);
+        if constexpr (CS) __stcs(q, u);
+        else *q = u;
         a = hc_unpack4(u.x, u.y);
         b = hc_unpack4(u.z, u.w);
     } else {
         float4* f = reinterpret_cast<float4*>(static_cast<float*>(p) + o);
-        f[0] = a;
-        f[1] = b;
+        if constexpr (CS) {
+            __stcs(&f[0], a);
+            __stcs(&f[1], b);
+        } else {
+            f[0] = a;
+            f[1] = b;
+        }
     }
 }
 
@@ -309,10 +319,10 @@ TESSERA_FN void hc_norm_body(
         float4 y1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         if (c < hidden) {
             u64 off_y = u64(r) * hidden + c;
-            hc_ld8(y, off_y, (flags & 2u) != 0u, y0, y1);
+            hc_ld8<true>(y, off_y, (flags & 2u) != 0u, y0, y1);
             if constexpr (GATED) {
                 float4 s0, s1;
-                hc_ld8(y2, off_y, (flags & 64u) != 0u, s0, s1);
+                hc_ld8<true>(y2, off_y, (flags & 64u) != 0u, s0, s1);
                 y0 = hc_axpy4(y0, s0, sg);
                 y1 = hc_axpy4(y1, s1, sg);
             }
@@ -326,10 +336,10 @@ TESSERA_FN void hc_norm_body(
             float s = 0.0f;
             if (c < hidden) {
                 float4 hp0, hp1;
-                hc_ld8(hyper, off_h + c, (flags & 1u) != 0u, hp0, hp1);
+                hc_ld8<true>(hyper, off_h + c, (flags & 1u) != 0u, hp0, hp1);
                 o0 = hc_axpy4(hp0, y0, iv);
                 o1 = hc_axpy4(hp1, y1, iv);
-                hc_st8_round(hyper_next, off_h + c, (flags & 32u) != 0u, o0, o1);
+                hc_st8_round<true>(hyper_next, off_h + c, (flags & 32u) != 0u, o0, o1);
                 s = o0.x * o0.x + o0.y * o0.y + o0.z * o0.z + o0.w * o0.w
                   + o1.x * o1.x + o1.y * o1.y + o1.z * o1.z + o1.w * o1.w;
             }

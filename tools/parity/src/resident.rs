@@ -54,3 +54,57 @@ pub fn launches(prompt: u32, steps: u32) -> Vec<Vec<Row>> {
     }
     all
 }
+
+/// Checks CUDA L2 row-strip lowering and sm_12x parity.
+pub fn check_l2_strip(g: &Graph) {
+    use tessera_lower::{Compute, Pins, Step, form::*};
+    use tessera_testkit::{Noise, cosine_f32, max_abs_diff, weights};
+    let cnt = |p: &Plan, k: &str| p.steps.iter().filter(|s| s.kernel.name() == k).count();
+    let k = |s: &Step| (s.kernel.name() == "cuda_mm_mxfp8_reduce").then(|| s.kernel.sizes()[2]);
+    let ks = |p: &Plan| p.steps.iter().filter_map(k).max();
+    let m = named("mxfp8").unwrap();
+    let pins = Pins::all(BF16_FORM)
+        .activations(F32_FORM)
+        .pin("*a_log*", F32_FORM)
+        .pin("*hc.down", m)
+        .pin("*hc.up", m)
+        .pin("*.out", m);
+    let mut p0 = Platform::preset("cuda", "sm_121").unwrap();
+    p0.name = "NVIDIA GB10".into();
+    let mut dev = Device::guess(&Default::default())
+        .on(p0)
+        .pinned(pins.clone())
+        .with_compute(Compute::Bf16);
+    let s2 = [(Seqs, 1), (Rows, 2048), (Context, 2048)];
+    let p2 = lower(g, 0, &s2, &dev).unwrap();
+    let p1 = lower(g, 0, &[(Seqs, 1), (Rows, 1024), (Context, 1024)], &dev).unwrap();
+    dev.knobs.parse("l2_strip:budget_mib=0").unwrap();
+    let pb = lower(g, 0, &s2, &dev).unwrap();
+    let (hc, ng) = ("cuda_hc_post_norm_inject", "norm_gate_cuda_wbf16");
+    assert_eq!([cnt(&pb, hc), cnt(&p2, hc), cnt(&p1, hc)], [1, 8, 4]);
+    assert!(ks(&p2) > ks(&pb) && [cnt(&pb, ng), cnt(&p2, ng), cnt(&p1, ng)] == [1, 2, 1]);
+    for set in tessera_run_device::testing::runs() {
+        let mut d = Device::guess(&set).pinned(pins.clone());
+        if d.platform.backend == "cuda" && d.platform.arch.starts_with("sm_12") {
+            let (ws, t) = (weights(g, &mut Noise(2048)), tessera_interp::Tensor::u32);
+            let u = |f: fn(u32) -> u32| t(vec![2048], (0..2048).map(f).collect());
+            let ins = [u(|i| i % 16), u(|i| i), u(|_| 0)];
+            let vs: Vec<_> = ins.iter().map(tessera_interp::Tensor::view).collect();
+            d = d.with_compute(Compute::Bf16);
+            d.knobs.parse("l2_strip:budget_mib=22").unwrap();
+            let ps = lower(g, 0, &s2, &d).unwrap();
+            d.knobs.parse("l2_strip:budget_mib=0").unwrap();
+            let pb = lower(g, 0, &s2, &d).unwrap();
+            assert!(cnt(&ps, hc) > 1 && ks(&ps) > ks(&pb));
+            let run = |p: Plan| {
+                let mut rt = tessera_run::open(p, &set).unwrap();
+                for (i, w) in ws.iter().enumerate() {
+                    rt.load(i as u32, w.view()).unwrap();
+                }
+                rt.run(&vs).unwrap()[1].view().to_f32().unwrap()
+            };
+            let (os, ob) = (run(ps), run(pb));
+            assert!(cosine_f32(&os, &ob) > 0.999999 && max_abs_diff(&os, &ob) < 1e-4);
+        }
+    }
+}

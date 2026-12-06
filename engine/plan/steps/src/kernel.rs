@@ -113,6 +113,85 @@ pub trait Kernel: fmt::Debug + Send + Sync {
     fn no_spare(&self) -> bool {
         false
     }
+    /// Row-stripping metadata when this kernel is row-independent.
+    fn row_plan(&self) -> Option<RowPlan> {
+        None
+    }
+    /// Rebuilds this kernel for `rows` rows, returning packed output lengths.
+    fn slice_rows(&self, rows: usize) -> Option<(KernelRef, Vec<usize>)> {
+        let _ = rows;
+        None
+    }
+}
+
+/// Row-stripping metadata for a row-independent kernel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RowPlan {
+    /// Outer row count (`0` means flexible: adopts region row count).
+    pub rows: usize,
+    /// Required alignment of strip row count.
+    pub align: usize,
+    /// Minimum strip row count preserving dispatch tier.
+    pub min_rows: usize,
+    /// Bitmask of `reads[i]` sliced linearly across rows.
+    pub row_reads: u16,
+    /// Bitmask of `reads[i]` with non-linear packed layout (must stay internal).
+    pub packed_reads: u16,
+    /// Bitmask of outputs (`0` = `write`, `1+j` = `also[j]`) with packed layout.
+    pub packed_writes: u16,
+    /// Bitmask of `reads[i]` using evict-first loads, zero-charged as a heuristic.
+    pub stream_reads: u16,
+    /// Bitmask of outputs using evict-first stores, zero-charged as a heuristic.
+    pub stream_writes: u16,
+}
+
+/// Chooses an aligned strip row count fitting `budget_bytes`.
+pub(crate) fn pick_strip_rows(
+    rows: usize,
+    start_align: usize,
+    tail_align: usize,
+    min_rows: usize,
+    budget_bytes: usize,
+    peak_at: impl Fn(usize) -> Option<usize>,
+) -> Option<usize> {
+    if rows == 0
+        || start_align == 0
+        || tail_align == 0
+        || min_rows == 0
+        || !start_align.is_multiple_of(tail_align)
+        || peak_at(rows).is_none_or(|p| p <= budget_bytes)
+    {
+        return None;
+    }
+    let lo = min_rows.next_multiple_of(start_align);
+    if lo == 0 || lo >= rows {
+        return None;
+    }
+    let fits = |s: usize| -> bool {
+        let rem = rows % s;
+        if rem != 0 && (rem < min_rows || !rem.is_multiple_of(tail_align)) {
+            return false;
+        }
+        peak_at(s).is_some_and(|p| p <= budget_bytes)
+            && (rem == 0 || peak_at(rem).is_some_and(|p| p <= budget_bytes))
+    };
+    // Prefer the largest exact divisor of `rows` fitting `budget_bytes`.
+    for k in 2..=rows / lo {
+        if rows.is_multiple_of(k) {
+            let s = rows / k;
+            if s >= lo && s.is_multiple_of(start_align) && fits(s) {
+                return (s < rows).then_some(s);
+            }
+        }
+    }
+    let mut s = ((rows - min_rows) / start_align) * start_align;
+    while s >= lo {
+        if fits(s) {
+            return (s < rows).then_some(s);
+        }
+        s = s.saturating_sub(start_align);
+    }
+    None
 }
 
 /// A ragged kernel's treatment of its kept state.

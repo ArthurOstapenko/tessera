@@ -367,6 +367,7 @@ fn check_hc_post(
     launches = hc_pn_launches,
     load = hc_pn_load,
     load_key = load_key((self.rows, self.hc, self.hidden, self.flags, self.gated, self.tune)),
+    row_slice = (rows, 1, 1, 0b11_0111, 0, 0), stream_io = (if (self.hidden & 7) == 0 && self.hidden <= 2560 { 0b01_0011 } else { 0 }, if (self.hidden & 7) == 0 && self.hidden <= 2560 { 2 } else { 0 }),
 )]
 struct HcPostNorm {
     rows: usize,

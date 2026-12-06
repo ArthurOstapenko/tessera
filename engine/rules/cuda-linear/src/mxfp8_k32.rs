@@ -251,6 +251,7 @@ pub(crate) fn check_bounds(m: usize, out_cols: usize, k: usize, hc: usize) -> Op
     shape = self.mode.grid(self.m, self.h, true),
     load = hc_load,
     load_key = load_key((self.m, self.hc, self.h, self.k, self.flags, self.mode, self.tune)),
+    row_slice = (m, 1, 1, 5, 0, 0),
 )]
 struct HcUpMixMx8 {
     m: usize,

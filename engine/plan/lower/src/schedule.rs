@@ -1,26 +1,34 @@
 //! Orders ops so the fewest temporary elements are live.
 
-use crate::select::{Home, Selected, Val};
+use crate::pack_shape;
+use crate::select::{Home, Op, Selected, Val};
+use tessera_steps::{StripOp, StripVal, build_strip_plan};
 
 /// Facts an order needs about each value.
 struct Lives<'a> {
     s: &'a Selected,
     /// Per value: ops yet to read it. Outputs stay positive.
     readers: Vec<usize>,
+    /// Whether a temp base value has already been written.
+    alloc: Vec<bool>,
 }
 
 impl<'a> Lives<'a> {
     fn new(s: &'a Selected) -> Self {
         let mut readers = vec![0; s.values.len()];
         for op in &s.ops {
-            for v in distinct(&op.reads) {
+            for v in distinct_base(s, &op.reads) {
                 readers[v.0 as usize] += 1;
             }
         }
         for (v, _) in &s.outputs {
-            readers[v.0 as usize] += 1;
+            readers[s.base_val(*v).0 as usize] += 1;
         }
-        Self { s, readers }
+        Self {
+            s,
+            readers,
+            alloc: vec![false; s.values.len()],
+        }
     }
 
     fn temp(&self, v: Val) -> bool {
@@ -30,32 +38,50 @@ impl<'a> Lives<'a> {
     /// Temporary elements op `i` writes. Kept rows count zero.
     fn written(&self, i: usize) -> isize {
         let op = &self.s.ops[i];
-        let count = |v: Val| {
-            let n = self.s.values[v.0 as usize].len as isize;
-            if self.temp(v) { n } else { 0 }
+        let b0 = self.s.base_val(op.write);
+        let add = |b: Val| {
+            let n = self.s.values[b.0 as usize].len as isize;
+            if self.temp(b) && !self.alloc[b.0 as usize] {
+                n
+            } else {
+                0
+            }
         };
-        count(op.write) + op.also.iter().copied().map(count).sum::<isize>()
+        add(b0)
+            + distinct_base(self.s, &op.also)
+                .filter(|&b| b != b0)
+                .map(add)
+                .sum::<isize>()
     }
 
     /// Elements op `i` allocates, less those it lets go.
     fn growth(&self, i: usize) -> isize {
-        let op = &self.s.ops[i];
         let len = |v: Val| self.s.values[v.0 as usize].len as isize;
         let dies = |v: &Val| self.temp(*v) && self.readers[v.0 as usize] == 1;
         // In place or not, a dying input frees its size.
-        self.written(i) - distinct(&op.reads).filter(dies).map(len).sum::<isize>()
+        self.written(i)
+            - distinct_base(self.s, &self.s.ops[i].reads)
+                .filter(dies)
+                .map(len)
+                .sum::<isize>()
     }
 
     fn run(&mut self, i: usize) {
-        for v in distinct(&self.s.ops[i].reads) {
+        let op = &self.s.ops[i];
+        for &v in std::iter::once(&op.write).chain(&op.also) {
+            self.alloc[self.s.base_val(v).0 as usize] = true;
+        }
+        for v in distinct_base(self.s, &op.reads) {
             self.readers[v.0 as usize] -= 1;
         }
     }
 }
 
-fn distinct(reads: &[Val]) -> impl Iterator<Item = Val> + '_ {
-    let first = |(at, v): &(usize, &Val)| !reads[..*at].contains(v);
-    reads.iter().enumerate().filter(first).map(|(_, v)| *v)
+fn distinct_base<'a>(s: &'a Selected, reads: &'a [Val]) -> impl Iterator<Item = Val> + 'a {
+    reads.iter().enumerate().filter_map(move |(k, &r)| {
+        let b = s.base_val(r);
+        (!reads[..k].iter().any(|&p| s.base_val(p) == b)).then_some(b)
+    })
 }
 
 /// Runs the ready op that grows live memory least.
@@ -82,13 +108,14 @@ fn order(s: &Selected, waves: bool) -> Vec<usize> {
     let mut after: Vec<Vec<usize>> = vec![Vec::new(); s.ops.len()];
     let mut waiting = vec![0usize; s.ops.len()];
     for (i, op) in s.ops.iter().enumerate() {
-        for v in distinct(&op.reads) {
+        for v in distinct_base(s, &op.reads) {
             if let Some(w) = last_writer[v.0 as usize] {
                 link(&mut after, &mut waiting, w, i);
             }
             readers_since[v.0 as usize].push(i);
         }
         for v in std::iter::once(op.write).chain(op.also.iter().copied()) {
+            let v = s.base_val(v);
             if let Some(prev_w) = last_writer[v.0 as usize] {
                 link(&mut after, &mut waiting, prev_w, i);
             }
@@ -97,6 +124,11 @@ fn order(s: &Selected, waves: bool) -> Vec<usize> {
             }
             last_writer[v.0 as usize] = Some(i);
         }
+    }
+    let mut next_strip = vec![usize::MAX; s.ops.len()];
+    for &(from, to) in &s.strip_edges {
+        link(&mut after, &mut waiting, from, to);
+        next_strip[from] = if to == from + 1 { to } else { next_strip[from] };
     }
     let is_comm: Vec<bool> = s.ops.iter().map(|op| op.kernel.crosses()).collect();
     // Order crossing ops canonically by depth and covered graph node.
@@ -113,7 +145,7 @@ fn order(s: &Selected, waves: bool) -> Vec<usize> {
         link(&mut after, &mut waiting, w[0], w[1]);
     }
     let mut comm_seq = vec![0u32; s.values.len()];
-    let (mut next_seq, mut cur_wave) = (0u32, 0u32);
+    let (mut next_seq, mut cur_wave, mut prev) = (0u32, 0u32, usize::MAX);
     let mut min_wave = vec![0u32; s.ops.len()];
     let mut ready: Vec<usize> = (0..s.ops.len()).filter(|i| waiting[*i] == 0).collect();
     let mut lives = Lives::new(s);
@@ -124,15 +156,17 @@ fn order(s: &Selected, waves: bool) -> Vec<usize> {
             if is_comm[idx] {
                 return 0;
             }
-            let age = |v: &Val| comm_seq[v.0 as usize];
+            let age = |v: &Val| comm_seq[s.base_val(*v).0 as usize];
             1 + s.ops[idx].reads.iter().map(age).max().unwrap_or(0)
         };
         let wave = |i: usize| u8::from(waves && (min_wave[i] == 0 || min_wave[i] > cur_wave));
         let key = |&at: &usize| {
             let i = ready[at];
-            (tier(i), wave(i), lives.growth(i), i)
+            let stick = u8::from(next_strip.get(prev).copied() != Some(i));
+            (stick, tier(i), wave(i), lives.growth(i), i)
         };
         let next = ready.swap_remove((0..ready.len()).min_by_key(key).expect("ready"));
+        prev = next;
         if waves {
             cur_wave = cur_wave.max(min_wave[next]);
         }
@@ -145,7 +179,7 @@ fn order(s: &Selected, waves: bool) -> Vec<usize> {
             }
         } else {
             for &v in &s.ops[next].reads {
-                comm_seq[v.0 as usize] = 0;
+                comm_seq[s.base_val(v).0 as usize] = 0;
             }
         }
         order.push(next);
@@ -180,4 +214,61 @@ pub fn peak(s: &Selected, order: &[usize]) -> usize {
         lives.run(i);
     }
     most as usize
+}
+
+/// Splits L2-spilling row-independent clusters into L2-resident strips.
+pub(crate) fn strip_l2(s: &mut Selected, budget: usize) {
+    let vals: Vec<_> = s
+        .values
+        .iter()
+        .enumerate()
+        .map(|(i, v)| {
+            let fl = [
+                v.home == Home::Temp,
+                matches!(v.home, Home::Temp | Home::Input(_)),
+                matches!(v.home, Home::Kept { .. }),
+                s.outputs.iter().any(|&(o, _)| o.0 as usize == i),
+            ];
+            StripVal::from_form(v.form, v.len, v.bytes, fl)
+        })
+        .collect();
+    let ops: Vec<_> = s
+        .ops
+        .iter()
+        .map(|o| {
+            let rs = o.reads.iter().map(|v| v.0 as usize).collect();
+            let ws = std::iter::once(o.write)
+                .chain(o.also.iter().copied())
+                .map(|v| v.0 as usize)
+                .collect();
+            StripOp::from_kernel(&*o.kernel, o.zone, o.counters, rs, ws)
+        })
+        .collect();
+    let Some(plan) = build_strip_plan(&ops, &vals, budget) else {
+        return;
+    };
+    let orig = std::mem::take(&mut s.ops);
+    let alloc = |of: usize, len: usize, skip: Option<usize>| {
+        let home = skip.map_or(Home::Temp, |sk| Home::Slice(Val(of as u32), sk));
+        let (mut v, (dims, shape)) = (s.values[of], pack_shape(&[len], len));
+        (v.len, v.home, v.dims, v.shape, v.bytes) = (len, home, dims, shape, None);
+        s.values.push(v);
+        Val(s.values.len() as u32 - 1)
+    };
+    let build = |o: &Op, kernel, reads, mut also: Vec<Val>| Op {
+        kernel,
+        reads,
+        write: also.remove(0),
+        also,
+        ..o.clone()
+    };
+    (s.ops, s.strip_edges) = plan.expand(
+        vals.len(),
+        &orig,
+        Clone::clone,
+        |o, r| o.kernel.slice_rows(r).expect("slice"),
+        |v| Val(v as u32),
+        alloc,
+        build,
+    );
 }

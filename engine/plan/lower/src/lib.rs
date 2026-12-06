@@ -41,8 +41,8 @@ pub use tessera_platform::{Limits, LowerPlatform, Platform};
 pub use tessera_sim::{Cluster, Fit, Link, Tag, Zone, ZoneKind};
 pub use tessera_steps::{
     Arg, COMMIT, Collective, Extent, GUESS, Keeping, KeptInfo, Kernel, KernelRef, Launch, Loaded,
-    Needs, Output, PEEK, Plan, Resident, Shape, Share, Slot, Source, Step, ToArg, WeightShare,
-    define_prefix, kernel_identity, load_key, prefixed, small, source,
+    Needs, Output, PEEK, Plan, Resident, RowPlan, Shape, Share, Slot, Source, Step, ToArg,
+    WeightShare, define_prefix, kernel_identity, load_key, prefixed, small, source,
 };
 pub use tessera_work::{Load, Ops};
 pub use tree::{
@@ -88,13 +88,43 @@ fn pack(
     sizes: &[(DimName, u64)],
     upto: &[DimName],
 ) -> Plan {
+    let batch_rows = plan_rows(g, sizes, upto);
+    let mut stripped;
+    let p = &device.platform;
+    let strip_budget = (Backend::named(&p.backend) == Some(Backend::Cuda)
+        && picked.ranks <= 1
+        && !picked.ops.iter().any(|o| o.kernel.crosses()))
+    .then(|| batch_rows.filter(|&r| r > 0))
+    .flatten()
+    .and_then(|rows| {
+        let t = module::Target {
+            rows,
+            chip: &p.arch,
+        };
+        match L2StripTune::at(&device.knobs, t).budget_mib() {
+            Some(m) => (m > 0).then_some(m << 20),
+            None => tessera_steps::strip::known_cache(&p.backend, &p.name),
+        }
+    });
+    let picked = if let Some(budget) = strip_budget {
+        stripped = picked.clone();
+        schedule::strip_l2(&mut stripped, budget);
+        &stripped
+    } else {
+        picked
+    };
     let mut plan = if Backend::named(&device.platform.backend) == Some(Backend::Metal) {
         assign_waves(picked, &schedule_waves(picked))
     } else {
         assign(picked, &schedule(picked))
     };
-    plan.batch_rows = plan_rows(g, sizes, upto);
+    plan.batch_rows = batch_rows;
     plan
+}
+
+knob_table! {
+    kernel "l2_strip" as L2StripTune;
+    budget_mib, knob 0..=256, unset;
 }
 
 /// The same, with `upto` dimensions read at launch.

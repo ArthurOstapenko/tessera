@@ -12,7 +12,7 @@ mod step;
 pub use golden::{Case, Check, Compare, Golden, LOGITS, Reference, Tolerance, golden};
 pub use golden::{pulled, tensor, turn, unit};
 pub use gpu::gpu;
-pub use resident::{launches, rank_plan, taken};
+pub use resident::{check_l2_strip, launches, rank_plan, taken};
 pub use shard::{pair, shards, step_ranks, step_ranks_moe};
 pub use step::steps;
 

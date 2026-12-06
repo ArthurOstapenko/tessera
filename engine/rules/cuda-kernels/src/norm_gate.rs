@@ -57,6 +57,7 @@ fn kernel_name(flags: u8) -> &'static str {
         self.flags,
         self.tune,
     )),
+    row_slice = (rows, 1, 1, 5, 0, 0), stream_io = (if self.width == 128 { 5 } else { 4 }, 0),
 )]
 struct NormGateCuda {
     rows: usize,

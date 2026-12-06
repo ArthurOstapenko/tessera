@@ -469,3 +469,84 @@ impl Plan {
         total
     }
 }
+
+/// Byte alignment for every sub-allocated slot.
+const SLOT_ALIGN: usize = 256;
+
+/// Aligned byte span of a slot.
+pub fn slot_span(bytes: usize) -> usize {
+    bytes.max(1).next_multiple_of(SLOT_ALIGN)
+}
+
+/// Free byte ranges in one zone's scratch arena.
+pub struct Scratch {
+    pub buffer: u32,
+    pub size: usize,
+    /// Disjoint, sorted, coalesced `[start, end)` ranges.
+    free: Vec<(usize, usize)>,
+}
+
+impl Scratch {
+    pub fn new(buffer: u32) -> Self {
+        Self {
+            buffer,
+            size: 0,
+            free: Vec::new(),
+        }
+    }
+
+    /// Best-fit free range, else tail extension or growth.
+    pub fn alloc(&mut self, bytes: usize) -> usize {
+        let need = slot_span(bytes);
+        let mut best: Option<(usize, usize)> = None;
+        for (i, &(lo, hi)) in self.free.iter().enumerate() {
+            let len = hi - lo;
+            if len >= need && best.is_none_or(|(_, b)| len < b) {
+                best = Some((i, len));
+            }
+        }
+        if let Some((i, len)) = best {
+            let (lo, hi) = self.free[i];
+            if len == need {
+                self.free.remove(i);
+            } else {
+                self.free[i] = (lo + need, hi);
+            }
+            return lo;
+        }
+        if let Some(&(lo, hi)) = self.free.last()
+            && hi == self.size
+        {
+            self.free.pop();
+            self.size = lo + need;
+            return lo;
+        }
+        let lo = self.size;
+        self.size += need;
+        lo
+    }
+
+    /// A range past every other, free or used.
+    pub fn fresh(&mut self, bytes: usize) -> usize {
+        let lo = self.size;
+        self.size += slot_span(bytes);
+        lo
+    }
+
+    /// Returns a range and coalesces adjacent holes.
+    pub fn free(&mut self, start: usize, bytes: usize) {
+        let mut lo = start;
+        let mut hi = start + slot_span(bytes);
+        let mut pos = self.free.partition_point(|&(s, _)| s < lo);
+        if pos > 0 && self.free[pos - 1].1 == lo {
+            pos -= 1;
+            lo = self.free[pos].0;
+            self.free.remove(pos);
+        }
+        if pos < self.free.len() && self.free[pos].0 == hi {
+            hi = self.free[pos].1;
+            self.free.remove(pos);
+        }
+        self.free.insert(pos, (lo, hi));
+    }
+}

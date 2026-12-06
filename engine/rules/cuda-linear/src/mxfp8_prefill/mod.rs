@@ -21,6 +21,7 @@ struct PrefillSite {
     mat: T,
     b: MatmulBase,
     ks: usize,
+    strip: [usize; 2],
     evict: Option<u32>,
     prep_blk: Option<u32>,
     mm_blk: Option<u32>,
@@ -100,6 +101,8 @@ pub(crate) fn mm_prefill_launches(
     shape = Shape::grid(((self.m * (self.n / 4)).div_ceil(256), 1), 256),
     load = split_red_load,
     load_key = load_key((self.mxfp8, self.m, self.n, self.ks, self.mode, self.y_bf16, self.o_bf16, self.min_blocks)),
+    row_plan = self.mxfp8.then_some(tessera_lower::RowPlan { rows: self.m, align: 1, min_rows: 1, row_reads: if has_other(self.mode) && epilogue::per_out(self.mode) { 2 } else { 0 }, packed_reads: 1, packed_writes: 0, stream_reads: 0, stream_writes: 0 }),
+    slice_rows = Some((tessera_lower::KernelRef::new(Self { m: rows, ks: (self.ks * self.m.div_ceil(rows)).min(self.max_ks), ..*self }), Vec::new())),
     unproven,
 )]
 struct CudaSplitReduce {
@@ -107,6 +110,7 @@ struct CudaSplitReduce {
     m: usize,
     n: usize,
     ks: usize,
+    max_ks: usize,
     mode: u32,
     y_bf16: bool,
     o_bf16: bool,
@@ -173,7 +177,7 @@ pub(crate) fn split_red_draft(
     mxfp8: bool,
     m: usize,
     n: usize,
-    ks: usize,
+    ks: [usize; 2],
     epi: &Epi,
     partial_draft: usize,
     min_blocks: Option<u32>,
@@ -182,7 +186,8 @@ pub(crate) fn split_red_draft(
         mxfp8,
         m,
         n,
-        ks,
+        ks: ks[0],
+        max_ks: ks[1],
         mode: epi.mode,
         y_bf16: epi.y_bf16,
         o_bf16: epi.o_bf16,
@@ -241,13 +246,11 @@ pub(crate) struct PrefillKnobs {
 }
 
 pub(crate) fn prefill_knobs(tree: &Tree, rows: usize) -> PrefillKnobs {
-    let tune = PrefillTune::at(
-        &tree.knobs,
-        Target {
-            rows: rows as u64,
-            chip: &tree.chip,
-        },
-    );
+    let t = Target {
+        rows: rows as u64,
+        chip: &tree.chip,
+    };
+    let tune = PrefillTune::at(&tree.knobs, t);
     let opt = |v: Option<usize>| v.map(|x| x as u32);
     PrefillKnobs {
         min_rows_128: tune.min_rows_128(),
@@ -317,6 +320,8 @@ pub(crate) fn check_bounds(m: usize, n: usize, k: usize, ks: usize) -> Option<()
     load = prep_load,
     load_key = load_key((self.m, self.k, self.x_bf16, self.evict, self.min_blocks)),
     shared,
+    row_plan = Some(tessera_lower::RowPlan { rows: self.m, align: 128, min_rows: 128, row_reads: 1, packed_reads: 0, packed_writes: 1, stream_reads: 0, stream_writes: 0 }),
+    slice_rows = Some((tessera_lower::KernelRef::new(Self { m: rows, evict: if rows <= 512 { self.evict.or(Some(0)) } else { self.evict }, ..*self }), vec![pre_len(rows, self.k)])),
     unproven,
 )]
 struct CudaMxfp8Prep {
@@ -383,6 +388,8 @@ fn prep_load(p: &CudaMxfp8Prep, _: usize) -> Option<Load> {
         self.form.name(),
         self.min_blocks,
     )),
+    row_plan = Some(tessera_lower::RowPlan { rows: self.m, align: if self.big { 256 } else { 128 }, min_rows: self.strip[0], row_reads: if self.ks == 1 && has_other(self.mode) && epilogue::per_out(self.mode) { 4 } else { 0 }, packed_reads: 1, packed_writes: u16::from(self.ks > 1), stream_reads: 0, stream_writes: 0 }),
+    slice_rows = { let ks = if self.ks > 1 { (self.ks * self.m.div_ceil(rows)).min(self.strip[1]) } else { 1 }; check_bounds(rows, self.n, self.k, ks).map(|()| (tessera_lower::KernelRef::new(Self { m: rows, ks, ..*self }), vec![ks * rows * self.n])) },
     unproven,
 )]
 struct CudaMxfp8Mm {
@@ -391,6 +398,7 @@ struct CudaMxfp8Mm {
     n: usize,
     k: usize,
     ks: usize,
+    strip: [usize; 2],
     mode: u32,
     y_bf16: bool,
     o_bf16: bool,
@@ -533,31 +541,35 @@ fn pick_site(tree: &Tree, mat: T, big: bool) -> Option<PrefillSite> {
             chip: &tree.chip,
         },
     );
-    let min_rows = if big {
-        tune.min_rows_256()
+    let (bm, min_rows, mg) = if big {
+        (256, tune.min_rows_256(), tune.min_groups_256())
     } else {
-        tune.min_rows_128()
+        (128, tune.min_rows_128(), tune.min_groups_128())
     };
-    if b.m < min_rows || (big && b.m.div_ceil(256) * b.n.div_ceil(128) < tune.min_groups_256()) {
+    if b.m < min_rows || (big && b.m.div_ceil(256) * b.n.div_ceil(128) < mg) {
         return None;
     }
     let ks = if big {
         1
     } else {
-        pick_sk(
-            b.m,
-            b.n,
-            b.k,
-            tune.min_groups_128(),
-            tune.target_sk_groups(),
-        )
+        pick_sk(b.m, b.n, b.k, mg, tune.target_sk_groups())
     };
     check_bounds(b.m, b.n, b.k, ks)?;
+    let gm = if big || b.k >= 1024 {
+        mg.div_ceil(b.n.div_ceil(128)) * bm
+    } else {
+        min_rows
+    };
+    let strip = [
+        min_rows.max(if ks > 1 { 256 } else { gm }),
+        (b.k / 512).min(8).max(ks),
+    ];
     let opt = |v: Option<usize>| v.map(|x| x as u32);
     Some(PrefillSite {
         mat,
         b,
         ks,
+        strip,
         evict: opt(tune.evict()),
         prep_blk: opt(tune.prep_min_blocks()),
         mm_blk: (!big).then(|| opt(tune.mm128_min_blocks())).flatten(),
@@ -569,18 +581,14 @@ pub(crate) fn epi_supported(tree: &Tree, at: T, mat: T, epi: &Epi) -> bool {
     if epi.y_mx8 || epi.o_mx8 || epilogue::code(epi.mode) == EPI_ROW_SCALE_ADD {
         return false;
     }
-    if epi.mode == 0 {
-        return true;
-    }
-    if tree.node(mat).form.name() != "f32" {
-        return false;
-    }
-    tree.node(at).args.iter().all(|&arg| {
-        arg == mat
-            || Some(arg) == epi.other
-            || Some(arg) == epi.bias2
-            || tree.node(arg).form.name() == "f32"
-    })
+    epi.mode == 0
+        || (tree.node(mat).form.name() == "f32"
+            && tree.node(at).args.iter().all(|&a| {
+                a == mat
+                    || Some(a) == epi.other
+                    || Some(a) == epi.bias2
+                    || tree.node(a).form.name() == "f32"
+            }))
 }
 
 pub(crate) fn prep_draft_for(
@@ -612,6 +620,7 @@ fn mm_kernel(s: &PrefillSite, big: bool, ks: usize, epi: Option<&Epi>) -> CudaMx
         n: s.b.n,
         k: s.b.k,
         ks,
+        strip: s.strip,
         mode: epi.map_or(0, |e| e.mode),
         y_bf16: epi.is_some_and(|e| e.y_bf16),
         o_bf16: epi.is_some_and(|e| e.o_bf16),
@@ -642,16 +651,13 @@ fn propose_128(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         return None;
     }
     if s.ks > 1 {
-        let mm = mm_kernel(&s, false, s.ks, None);
-        return Some(vec![
-            prep_draft(&s),
-            Draft::new(
-                mm,
-                [Read::Draft(0), Read::Node(s.b.w)],
-                s.ks * s.b.m * s.b.n,
-            ),
-            split_red_draft(true, s.b.m, s.b.n, s.ks, &epi, 1, s.red_blk),
-        ]);
+        let mm = Draft::new(
+            mm_kernel(&s, false, s.ks, None),
+            [Read::Draft(0), Read::Node(s.b.w)],
+            s.ks * s.b.m * s.b.n,
+        );
+        let red = split_red_draft(true, s.b.m, s.b.n, [s.ks, s.strip[1]], &epi, 1, s.red_blk);
+        return Some(vec![prep_draft(&s), mm, red]);
     }
     Some(direct_draft(&s, &epi, false))
 }
