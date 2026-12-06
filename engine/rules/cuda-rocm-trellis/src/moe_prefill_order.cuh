@@ -1,6 +1,12 @@
 #pragma once
 #if defined(TESSERA_CUDA)
 using namespace tessera;
+#ifndef PF_BM
+#define PF_BM 64u
+#endif
+#ifndef PF_DOWN_SWIZZLE
+#define PF_DOWN_SWIZZLE 0u
+#endif
 namespace { constexpr u32 PF_THREADS = 256u, PF_ORDER = 1u << 6u, PF_ZERO_PHASE = 1u << 24u; }
 struct pf_order { float* pick; u32* done; u32 rows, k_top; };
 
@@ -17,7 +23,11 @@ static __device__ __forceinline__ bool pf_order_tile(u32 across, u32 num_t, u32 
         bx = lin / num_t; t = lin % num_t; return bx < across;
     }
     if (blockIdx.x >= across || blockIdx.y >= num_t) return false;
-    matmul::swizzle(across, num_t, blockIdx.x, blockIdx.y, bx, t, 2u);
+    if constexpr (PF_DOWN_SWIZZLE > 0u) {
+        matmul::swizzle(across, num_t, blockIdx.x, blockIdx.y, bx, t, PF_DOWN_SWIZZLE);
+    } else {
+        bx = blockIdx.x; t = blockIdx.y;
+    }
     return true;
 }
 static __device__ __forceinline__ void pf_order_st(float* dst, float4 v) {
@@ -33,7 +43,7 @@ static __device__ __forceinline__ void pf_order_st(float* dst, float4 v) {
 // Counts tile routes per token and sums completed tokens.
 static __device__ __forceinline__ void pf_order_finish(
     const pf_order& o, u32 ob, const u32* rids, u32 nr, float* out, u32 n) {
-    __shared__ u32 toks[64], ntok;
+    __shared__ u32 toks[PF_BM], ntok;
     u32 tid = threadIdx.x, tokens = o.rows / o.k_top;
     if (tid == 0u) ntok = 0u;
     __threadfence(); prim::block_sync();
@@ -66,7 +76,7 @@ static __device__ __forceinline__ void pf_order_finish(
 // Writes zeros for off-rank routes so tokens still complete.
 static __device__ __forceinline__ void pf_order_off(
     const pf_order& o, const u32* rids, u32 nr, u32 ob0, bool has1, float* out, u32 n) {
-    __shared__ u32 rids_sh[64];
+    __shared__ u32 rids_sh[PF_BM];
     if (threadIdx.x < nr) rids_sh[threadIdx.x] = rids[threadIdx.x];
     for (u32 ob = ob0; ob < ob0 + (has1 ? 2u : 1u); ob++) {
         prim::block_sync();

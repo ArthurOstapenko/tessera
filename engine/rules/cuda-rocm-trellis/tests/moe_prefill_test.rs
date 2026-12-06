@@ -402,35 +402,48 @@ fn pf_select_rules() {
 
 #[test]
 fn pf_knobs_route() {
-    let (_, mut dev) = synth_device("trellis_k3_pmcgx", true, Compute::Bf16);
     let g = moe_graph(MoeSpec::default(), None);
-    for ks in [
-        "dual_ob=0",
-        "prep_min_blocks=4",
-        "fc1_min_blocks=1",
-        "down_min_blocks=1",
+    let mut dev = synth_device("trellis_k3_pmcgx", true, Compute::Bf16).1;
+    let mut d_ord = dev.clone();
+    for (d, ks) in [
+        (
+            &mut dev,
+            "dual_ob=0 prep_min_blocks=4 fc1_min_blocks=1 down_min_blocks=1 bm=32 down_swizzle=2",
+        ),
+        (&mut d_ord, "ordered=1 down_swizzle=2"),
     ] {
-        dev.knobs
-            .parse(&format!("picked_trellis_moe_prefill:{ks}"))
-            .unwrap();
+        for k in ks.split_whitespace() {
+            d.knobs
+                .parse(&format!("picked_trellis_moe_prefill:{k}"))
+                .unwrap();
+        }
     }
+    let chk = |p: &tessera_lower::Plan, spec: &str| {
+        for kv in spec.split(';') {
+            let (e, d) = kv.split_once(':').unwrap();
+            assert!(has_def(p, e, &format!("#define {d}")), "{e} {d}");
+        }
+    };
     let plan = lower(&g, 0, &[(Rows, 128)], &dev).unwrap();
     assert_entries("knobs_dn1", &plan, &["pf_dn1_k3"]);
-    assert!(has_def(&plan, "pf_prep2", "#define PF_PREP_BLK 4"));
-    assert!(has_def(&plan, "pf_fc1_k3", "#define PF_FC1_BLK 1"));
-    assert!(has_def(&plan, "pf_dn1_k3", "#define PF_DOWN_BLK 1"));
-
-    // Ordered mode defaults to single column block and PerConfig.
-    let (_, mut d_ord) = synth_device("trellis_k3_pmcgx", true, Compute::Bf16);
-    d_ord
-        .knobs
-        .parse("picked_trellis_moe_prefill:ordered=1")
-        .unwrap();
+    chk(
+        &plan,
+        "pf_prep2:PF_PREP_BLK 4;pf_prep2:PF_BM 32;pf_fc1_k3:PF_FC1_BLK 1;pf_dn1_k3:PF_DOWN_BLK 1;pf_dn1_k3:PF_DOWN_SWIZZLE 2",
+    );
     let p_ord = lower(&g, 0, &[(Rows, 128)], &d_ord).unwrap();
     assert_entries("ordered_default", &p_ord, &["pf_dn1_k3"]);
+    assert!(!has_def(&p_ord, "pf_dn1_k3", "#define PF_DOWN_SWIZZLE 2"));
     assert!(p_ord.steps.iter().any(
         |s| s.kernel.order() == Order::PerConfig && s.kernel.name() == "picked_trellis_pf_down"
     ));
+    let mut sp = MoeSpec::default();
+    (sp.experts, sp.top_k) = (32, 4);
+    let (_, d_sp) = synth_device("trellis_k1p5_pmul1x_f16", true, Compute::Bf16);
+    let p_sp = lower(&moe_graph(sp, None), 0, &[(Rows, 256)], &d_sp).unwrap();
+    chk(
+        &p_sp,
+        "pf_fc1_k2:PF_BM 32;pf_fc1_k2:PF_FC1_BLK 3;pf_dn2_k2:PF_DOWN_BLK 3",
+    );
 }
 
 // Skewed routing: expert 0 exceeds 64 rows, expert 4 empty.
@@ -503,27 +516,35 @@ fn pf_cuda_parity() {
         assert_eq!(po, perm_rows(&a, &perm, spec.out_dim), "{dual} perm");
     }
 
-    let cap = MoeSpec {
-        softcap: Some(8.0),
-        bf16_io: false,
-        bf16_w: false,
-        ..spec
-    };
+    let mut cap = spec;
+    (cap.softcap, cap.bf16_io, cap.bf16_w) = (Some(8.0), false, false);
     let (got_d, want_d) = run(cap, "trellis_k3_pmcgx", &[], 0xCA95_0002);
     assert_parity("softcap_dual", &got_d, &want_d, 0.998);
     let (got_s, _) = run(cap, "trellis_k3_pmcgx", &["dual_ob=0"], 0xCA95_0002);
     assert_parity("dual_vs_single", &got_d, &got_s, 0.99999);
-
-    let clamp = MoeSpec {
-        clamp: Some(7.0),
-        ..spec
-    };
+    let mut clamp = spec;
+    clamp.clamp = Some(7.0);
     let dev_k4 = pf_device(&ctx.1, "trellis_k4_pmcgx", true, Compute::Bf16);
-    let cl_plan = lower(&moe_graph(clamp, None), 0, &[(Rows, 128)], &dev_k4).unwrap();
-    let has_pf = |s: &tessera_lower::Step| s.rule == "picked_trellis_moe_prefill";
-    assert!(cl_plan.steps.iter().any(has_pf));
+    assert!(
+        lower(&moe_graph(clamp, None), 0, &[(Rows, 128)], &dev_k4)
+            .unwrap()
+            .steps
+            .iter()
+            .any(|s| s.rule == "picked_trellis_moe_prefill")
+    );
     let (got_cl, want_cl) = run(clamp, "trellis_k4_pmcgx", &[], 0xC1A0_0003);
     assert_parity("clamp_k4_dual", &got_cl, &want_cl, 0.998);
+    let (mut sw, k1p5) = (spec, "trellis_k1p5_pmul1x_f16");
+    sw.out_dim = 640;
+    for (t, f, k, sd) in [
+        ("bm16", k1p5, &["bm=16"][..], 1),
+        ("bm32_sw2", k1p5, &["bm=32", "down_swizzle=2"][..], 2),
+        ("bm16_ord", k1p5, &["bm=16", "ordered=1"][..], 3),
+        ("mx8_bm32", "trellis_k3_pmcgx", &["bm=32"][..], 4),
+    ] {
+        let (got, want) = run(sw, f, k, 0xB116_0000 + sd);
+        assert_parity(t, &got, &want, 0.998);
+    }
 }
 
 #[test]

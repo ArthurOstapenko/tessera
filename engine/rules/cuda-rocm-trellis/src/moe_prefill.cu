@@ -24,13 +24,9 @@ constexpr u32 PF_TILE = trellis::MX8_TILE;
 #define PF_MX8 0
 constexpr u32 PF_TILE = 512u;
 #endif
-constexpr u32 PF_STRIDE = 8u * PF_TILE;
-#if PF_MX8
-#define PF_K_SMEM(WW) struct { u32 btab[3][PF_STRIDE]; u32 wtiles[2][WW]; } k;
-#else
-#define PF_K_SMEM(WW) struct { u32 btab[2][PF_STRIDE]; u32 wtiles[WW]; } k;
-#endif
-
+constexpr u32 PF_NT = PF_BM >> 3u, PF_STRIDE = PF_NT * PF_TILE;
+constexpr bool PF_WT_DB = (PF_MX8 != 0) || (PF_NT <= 4u);
+#define PF_K_SMEM(WW) struct { u32 btab[2][PF_STRIDE]; u32 wtiles[PF_WT_DB ? 2u : 1u][WW]; } k;
 #ifndef PF_PREP_BLK
 #define PF_PREP_BLK (PF_MX8 ? 6 : 4)
 #endif
@@ -40,41 +36,28 @@ constexpr u32 PF_STRIDE = 8u * PF_TILE;
 #ifndef PF_DOWN_BLK
 #define PF_DOWN_BLK 2
 #endif
-
 namespace {
-constexpr u32 PF_X_BF16 = 1u << 0u, PF_HAS_SIGNS_IN = 1u << 1u, PF_SIGNS_IN_BF16 = 1u << 2u,
-              PF_X_ROUND_BF16 = 1u << 3u;
-constexpr u32 PF_UP_SOFTCAP = 1u << 0u, PF_UP_Y_BF16 = 1u << 1u, PF_GATE_SOFTCAP = 1u << 2u,
-              PF_INNER_BF16 = 1u << 3u, PF_UP_CLAMP = 1u << 4u, PF_GATE_CLAMP = 1u << 5u;
-constexpr u32 PF_HAS_SIGNS_OUT = 1u << 0u, PF_SIGNS_OUT_BF16 = 1u << 1u,
-              PF_DOWN_Y_BF16 = 1u << 2u, PF_W_BF16 = 1u << 3u;
-}  // namespace
-
-#define PF_W4_BOOKS(B, CALL)                                                                      \
-    if ((B) == trellis::BOOK_PMCGX) CALL(trellis::BOOK_PMCGX);                                    \
-    else if ((B) == trellis::BOOK_PMUL1X) CALL(trellis::BOOK_PMUL1X);                             \
-    else if ((B) == trellis::BOOK_MUL1) CALL(trellis::BOOK_MUL1);                                 \
-    else CALL(trellis::BOOK_MCG)
-
-static __device__ __forceinline__ void pf_store_frag(
-    u32* tile, u32 row, u32 lane, bool valid, const float v[4]) {
+constexpr u32 PF_X_BF16 = 1u << 0u, PF_HAS_SIGNS_IN = 1u << 1u, PF_SIGNS_IN_BF16 = 1u << 2u, PF_X_ROUND_BF16 = 1u << 3u;
+constexpr u32 PF_UP_SOFTCAP = 1u << 0u, PF_UP_Y_BF16 = 1u << 1u, PF_GATE_SOFTCAP = 1u << 2u, PF_INNER_BF16 = 1u << 3u, PF_UP_CLAMP = 1u << 4u, PF_GATE_CLAMP = 1u << 5u;
+constexpr u32 PF_HAS_SIGNS_OUT = 1u << 0u, PF_SIGNS_OUT_BF16 = 1u << 1u, PF_DOWN_Y_BF16 = 1u << 2u, PF_W_BF16 = 1u << 3u;
+}
+#define PF_W4_BOOKS(B, CALL) \
+    if ((B) == trellis::BOOK_PMCGX) CALL(trellis::BOOK_PMCGX); else if ((B) == trellis::BOOK_PMUL1X) CALL(trellis::BOOK_PMUL1X); \
+    else if ((B) == trellis::BOOK_MUL1) CALL(trellis::BOOK_MUL1); else CALL(trellis::BOOK_MCG)
+static __device__ __forceinline__ void pf_store_frag(u32* tile, u32 row, u32 lane, bool valid, const float v[4]) {
 #if PF_MX8
     (void)valid; trellis::store_bfrag_mx8(tile, row, lane, v);
 #else
-    if (valid) trellis::store_bfrag(tile, row, lane, v);
-    else { float z[4] = {}; trellis::store_bfrag(tile, row, lane, z); }
+    if (valid) trellis::store_bfrag(tile, row, lane, v); else { float z[4] = {}; trellis::store_bfrag(tile, row, lane, z); }
 #endif
 }
-
-static __device__ __forceinline__ const u8* pf_mat(
-    const u8* w, u32 n, u32 k, u32 k2, u32 e, u32& ek) {
+static __device__ __forceinline__ const u8* pf_mat(const u8* w, u32 n, u32 k, u32 k2, u32 e, u32& ek) {
     if (k2 == 0u) {
         const u8* row = w + trellis::MIX_TABLE + u64(e) * trellis::MIX_ROW;
         ek = *reinterpret_cast<const u32*>(row + 8u) << 1u; return w + *reinterpret_cast<const u64*>(row);
     }
     ek = k2;
-    return w + ((trellis::word(w, 8u) & trellis::PAGED)
-        ? *reinterpret_cast<const u64*>(w + trellis::TABLE + u64(e) * 8u)
+    return w + ((trellis::word(w, 8u) & trellis::PAGED) ? *reinterpret_cast<const u64*>(w + trellis::TABLE + u64(e) * 8u)
         : trellis::HEAD + u64(e) * u64(k >> 4u) * u64(n >> 4u) * u64(16u * k2));
 }
 
@@ -83,132 +66,145 @@ static __device__ __forceinline__ void pf_cp_btab(
     u32* dst, const u32* src, u32 tid, u32 active_ti) {
     u32 n_v4 = active_ti * (PF_TILE >> 2u);
 #if PF_MX8
-    u32 tot_v4 = ((active_ti + 1u) & ~1u) * (PF_TILE >> 2u);
-    for (u32 i = tid; i < tot_v4; i += 256u) matmul::cp16(dst + (i << 2u), src + (i << 2u), i < n_v4);
+    u32 tot_ti = (PF_NT <= 4u) ? active_ti : ((active_ti + 1u) & ~1u);
+    for (u32 i = tid; i < tot_ti * (PF_TILE >> 2u); i += 256u) matmul::cp16(dst + (i << 2u), src + (i << 2u), i < n_v4);
     matmul::cp_commit();
 #else
-    u32 tot_ti = SPLIT_TI ? ((active_ti <= 1u) ? 1u : (active_ti <= 2u) ? 2u : (active_ti <= 4u) ? 4u : 8u) : 8u;
-    u32 tot_v4 = tot_ti * (PF_TILE >> 2u);
     for (u32 i = tid; i < n_v4; i += 256u) matmul::cp16(dst + (i << 2u), src + (i << 2u), true);
     matmul::cp_commit();
-    for (u32 i = n_v4 + tid; i < tot_v4; i += 256u)
-        reinterpret_cast<uint4*>(dst)[i] = make_uint4(0u, 0u, 0u, 0u);
+    if constexpr (!SPLIT_TI || PF_NT == 8u) {
+        u32 tot_ti = SPLIT_TI ? ((active_ti <= 1u) ? 1u : (active_ti <= 2u) ? 2u : (active_ti <= 4u) ? 4u : 8u) : PF_NT;
+        for (u32 i = n_v4 + tid; i < tot_ti * (PF_TILE >> 2u); i += 256u)
+            reinterpret_cast<uint4*>(dst)[i] = make_uint4(0u, 0u, 0u, 0u);
+    }
 #endif
 }
 
 template <u32 K2, u32 BOOK, bool SPLIT_TI = true>
 static __device__ __forceinline__ void pf_run_mma(
     const u32* wtiles, const u32* btab, u32 j, u32 lane, u32 active_ti,
-    const trellis::word_map& wm, float acc[8][4]) {
+    const trellis::word_map& wm, float acc[PF_NT][4]) {
 #if PF_MX8
     if constexpr ((K2 % 2u) == 0u && BOOK != trellis::BOOK_PMUL1X_F16) {
         constexpr u32 K = K2 / 2u;
-        if (active_ti <= 2u) trellis::blk_mma_mx8<K, BOOK, 2u, false>(wtiles, btab, j, lane, wm, acc);
-        else if (active_ti <= 4u) trellis::blk_mma_mx8<K, BOOK, 4u, false>(wtiles, btab, j, lane, wm, acc);
-        else if (active_ti <= 6u) trellis::blk_mma_mx8<K, BOOK, 6u, false>(wtiles, btab, j, lane, wm, acc);
-        else trellis::blk_mma_mx8<K, BOOK, 8u, false>(wtiles, btab, j, lane, wm, acc);
+        if constexpr (PF_NT == 2u) {
+            if (active_ti <= 1u) trellis::blk_mma_mx8<K, BOOK, 1u, false>(wtiles, btab, j, lane, wm, acc);
+            else trellis::blk_mma_mx8<K, BOOK, 2u, false>(wtiles, btab, j, lane, wm, acc);
+        } else if constexpr (PF_NT == 4u) {
+            if (active_ti <= 1u) trellis::blk_mma_mx8<K, BOOK, 1u, false>(wtiles, btab, j, lane, wm, acc);
+            else if (active_ti == 2u) trellis::blk_mma_mx8<K, BOOK, 2u, false>(wtiles, btab, j, lane, wm, acc);
+            else if (active_ti == 3u) trellis::blk_mma_mx8<K, BOOK, 3u, false>(wtiles, btab, j, lane, wm, acc);
+            else trellis::blk_mma_mx8<K, BOOK, 4u, false>(wtiles, btab, j, lane, wm, acc);
+        } else {
+            if (active_ti <= 2u) trellis::blk_mma_mx8<K, BOOK, 2u, false>(wtiles, btab, j, lane, wm, acc);
+            else if (active_ti <= 4u) trellis::blk_mma_mx8<K, BOOK, 4u, false>(wtiles, btab, j, lane, wm, acc);
+            else if (active_ti <= 6u) trellis::blk_mma_mx8<K, BOOK, 6u, false>(wtiles, btab, j, lane, wm, acc);
+            else trellis::blk_mma_mx8<K, BOOK, 8u, false>(wtiles, btab, j, lane, wm, acc);
+        }
     }
 #else
     const u32* xb = btab + (lane << 1u);
-    if constexpr (!SPLIT_TI) { (void)active_ti; trellis::blk_mma_k2<K2, BOOK, 8u>(wtiles, xb, 512u, j, wm, acc); }
+    if constexpr (!SPLIT_TI) { (void)active_ti; trellis::blk_mma_k2<K2, BOOK, PF_NT>(wtiles, xb, 512u, j, wm, acc); }
     else if (active_ti <= 1u) trellis::blk_mma_k2<K2, BOOK, 1u>(wtiles, xb, 512u, j, wm, acc);
     else if (active_ti <= 2u) trellis::blk_mma_k2<K2, BOOK, 2u>(wtiles, xb, 512u, j, wm, acc);
-    else if (active_ti <= 4u) trellis::blk_mma_k2<K2, BOOK, 4u>(wtiles, xb, 512u, j, wm, acc);
-    else trellis::blk_mma_k2<K2, BOOK, 8u>(wtiles, xb, 512u, j, wm, acc);
+    else if constexpr (PF_NT == 4u) {
+        if (active_ti == 3u) trellis::blk_mma_k2<K2, BOOK, 3u>(wtiles, xb, 512u, j, wm, acc);
+        else trellis::blk_mma_k2<K2, BOOK, 4u>(wtiles, xb, 512u, j, wm, acc);
+    } else if constexpr (PF_NT == 8u) {
+        if (active_ti <= 4u) trellis::blk_mma_k2<K2, BOOK, 4u>(wtiles, xb, 512u, j, wm, acc);
+        else trellis::blk_mma_k2<K2, BOOK, 8u>(wtiles, xb, 512u, j, wm, acc);
+    }
 #endif
 }
 
 template <u32 K2>
 static __device__ __forceinline__ void pf_ld_w(
     const u8* base, u32 tid, bool aligned, bool keep_l2, u32 pref[8]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && !PF_MX8
+    if (aligned) {
+        u64 pol;
+        if (keep_l2) asm("createpolicy.fractional.L2::evict_normal.b64 %0, 1.0;" : "=l"(pol));
+        else asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
+#pragma unroll
+        for (u32 c = 0u; c < trellis::blk_regs<K2> / 4u; c++) {
+            if (!trellis::blk_part<K2>(c, tid)) continue;
+            u32* d = pref + 4u * c;
+            asm volatile("ld.global.nc.L1::no_allocate.L2::256B.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+                         : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
+                         : "l"(base + 4096u * c + (tid << 4u)), "l"(pol));
+        }
+        return;
+    }
+#endif
     if (keep_l2) trellis::blk_load_k2<K2, false>(base, tid, aligned, pref);
     else trellis::blk_load_k2<K2, true>(base, tid, aligned, pref);
 }
 
 #if !defined(PF_ONLY_KIND) || PF_ONLY_KIND == 1
-
 #if PF_MX8
-static __device__ __forceinline__ void pf_st_u32(u32* dst, u32 v) {
-    asm volatile("st.global.cs.u32 [%0], %1;" :: "l"(dst), "r"(v) : "memory");
-}
-
-static __device__ __forceinline__ void pf_st_mx8(
-    u32* g_tile, u8* sm_sb, u32 row, u32 lane, const float v[4]) {
+static __device__ __forceinline__ void pf_st_u32(u32* dst, u32 v) { asm volatile("st.global.cs.u32 [%0], %1;" :: "l"(dst), "r"(v) : "memory"); }
+static __device__ __forceinline__ void pf_st_mx8(u32* g_tile, u8* sm_sb, u32 row, u32 lane, const float v[4]) {
     float inv, amax = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
 #pragma unroll
     for (u32 off = 4u; off > 0u; off >>= 1u) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off, 8));
     u32 sb = trellis::mx_scale(amax, inv), ks32 = lane >> 3u, sub = lane & 7u;
-    u32 q0 = trellis::f2_e4m3x2(v[0] * inv, v[1] * inv);
-    u32 q1 = trellis::f2_e4m3x2(v[2] * inv, v[3] * inv);
-    u32 q0_m = __shfl_xor_sync(0xFFFFFFFFu, q0, 2);
-    u32 q1_m = __shfl_xor_sync(0xFFFFFFFFu, q1, 2);
+    u32 q0 = trellis::f2_e4m3x2(v[0] * inv, v[1] * inv), q1 = trellis::f2_e4m3x2(v[2] * inv, v[3] * inv);
+    u32 q0_m = __shfl_xor_sync(0xFFFFFFFFu, q0, 2), q1_m = __shfl_xor_sync(0xFFFFFFFFu, q1, 2);
     u32 word = ((sub >> 1u) & 1u) ? (q1_m | (q1 << 16u)) : (q0 | (q0_m << 16u));
     u32 src_lane = (ks32 << 3u) | ((sub & 1u) << 2u) | (sub & 2u) | (sub >> 2u);
     pf_st_u32(g_tile + ks32 * 64u + row * 8u + sub, __shfl_sync(0xFFFFFFFFu, word, src_lane));
     if (sub == 0u) sm_sb[ks32 * 8u + row] = u8(sb);
 }
 #endif
-
 static __device__ __forceinline__ void pf_load_su(
     const float* gate_su, const float* up_su, const void* signs_in, u32 raw, u32 hidden, u32 col,
     u32 flags, bool has_sg, bool x_rnd, float gsu[4], float usu[4]) {
     u64 su_off = u64(raw) * hidden + col;
-    trellis::load4(gate_su + su_off, gsu);
-    trellis::load4(up_su + su_off, usu);
+    trellis::load4(gate_su + su_off, gsu); trellis::load4(up_su + su_off, usu);
     if (has_sg && !x_rnd) {
-        float sg[4];
-        trellis::load_e4_as(signs_in, col, (flags & PF_SIGNS_IN_BF16) != 0u, sg);
+        float sg[4]; trellis::load_e4_as(signs_in, col, (flags & PF_SIGNS_IN_BF16) != 0u, sg);
 #pragma unroll
         for (u32 i = 0u; i < 4u; i++) { gsu[i] *= sg[i]; usu[i] *= sg[i]; }
     }
 }
-
 // Rotates routed MoE inputs into interleaved gate/up slots.
 extern "C" __global__ __launch_bounds__(PF_THREADS, PF_PREP_BLK) void PF_FN(pf_prep2)(
     const void* x, const u32* meta, const float* gate_su, const float* up_su, const void* signs_in,
     float* out, u32 rows, u32 hidden, u32 count, u32 repeat, u32 first, u32 flags) {
     u32 c0 = blockIdx.x, t = blockIdx.y, nblk = hidden >> 7u;
     if (c0 >= nblk || t >= meta[0]) return;
-    u32 max_t = min(rows, (rows >> 6u) + count + 1u);
-    const u32* tiles = meta + 1u;
-    const u32* order = tiles + 3u * max_t;
+    u32 max_t = min(rows, (rows / PF_BM) + count + 1u);
+    const u32 *tiles = meta + 1u, *order = tiles + 3u * max_t;
     u32 b = tiles[3u * t], off = tiles[3u * t + 1u], nr = tiles[3u * t + 2u];
     if (b >= count || nr == 0u) return;
-
-    __shared__ u32 sm_rids[64];
+    __shared__ u32 sm_rids[PF_BM];
 #if PF_MX8
-    __shared__ alignas(16) u8 sm_sb[2][8][32];
-    __shared__ alignas(16) float sm_su[2][128];
+    __shared__ alignas(16) u8 sm_sb[2][PF_NT][32]; __shared__ alignas(16) float sm_su[2][128];
 #else
-    __shared__ alignas(16) u32 btab[2][4u * PF_TILE];
+    constexpr u32 PREP_STEP = (PF_NT < 4u) ? PF_NT : 4u;
+    __shared__ alignas(16) u32 btab[2][PREP_STEP * PF_TILE];
 #endif
-    u32 tid = threadIdx.x, lane = tid & 31u, j = tid >> 5u;
-    u32 col = (c0 << 7u) + (lane << 2u);
-    bool x_bf16 = (flags & PF_X_BF16) != 0u, has_sg = (flags & PF_HAS_SIGNS_IN) != 0u;
-    bool x_rnd = has_sg && ((flags & PF_X_ROUND_BF16) != 0u);
+    u32 tid = threadIdx.x, lane = tid & 31u, j = tid >> 5u, col = (c0 << 7u) + (lane << 2u);
+    bool x_bf16 = (flags & PF_X_BF16) != 0u, has_sg = (flags & PF_HAS_SIGNS_IN) != 0u, x_rnd = has_sg && ((flags & PF_X_ROUND_BF16) != 0u);
     if (tid < nr) sm_rids[tid] = order[off + tid] / repeat;
     (void)first;
 #if PF_MX8
     if (j == 0u) {
-        float gsu[4], usu[4];
-        pf_load_su(gate_su, up_su, signs_in, b, hidden, col, flags, has_sg, x_rnd, gsu, usu);
+        float gsu[4], usu[4]; pf_load_su(gate_su, up_su, signs_in, b, hidden, col, flags, has_sg, x_rnd, gsu, usu);
         *reinterpret_cast<float4*>(&sm_su[0][lane << 2u]) = make_float4(gsu[0], gsu[1], gsu[2], gsu[3]);
         *reinterpret_cast<float4*>(&sm_su[1][lane << 2u]) = make_float4(usu[0], usu[1], usu[2], usu[3]);
     }
     prim::block_sync();
 #else
     prim::block_sync();
-    float gsu[4], usu[4];
-    pf_load_su(gate_su, up_su, signs_in, b, hidden, col, flags, has_sg, x_rnd, gsu, usu);
+    float gsu[4], usu[4]; pf_load_su(gate_su, up_su, signs_in, b, hidden, col, flags, has_sg, x_rnd, gsu, usu);
 #endif
-
     u32* base_out = reinterpret_cast<u32*>(out) + (u64(t) * nblk + c0) * 2ull * PF_STRIDE;
     u32 active_ti = (nr + 7u) >> 3u;
     auto load_x = [&](u32 rid, float xv[4]) {
         trellis::load_e4_as(x, u64(rid) * hidden + col, x_bf16, xv);
         if (x_rnd) {
-            float sg[4];
-            trellis::load_e4_as(signs_in, col, (flags & PF_SIGNS_IN_BF16) != 0u, sg);
+            float sg[4]; trellis::load_e4_as(signs_in, col, (flags & PF_SIGNS_IN_BF16) != 0u, sg);
 #pragma unroll
             for (u32 i = 0u; i < 4u; i++) xv[i] = prim::round_bf16(xv[i] * sg[i]);
         }
@@ -218,90 +214,58 @@ extern "C" __global__ __launch_bounds__(PF_THREADS, PF_PREP_BLK) void PF_FN(pf_p
         for (u32 i = 0u; i < 4u; i++) v[i] = xv[i] * su[i];
         trellis::wht128(v, trellis::INV_SQRT128);
     };
-
 #if PF_MX8
     for (u32 ti = 0u; ti < active_ti; ti++) {
-        u32 lr = (ti << 3u) + j;
-        float xv[4] = {}, v[4] = {};
-        if (lr < nr) {
-            load_x(sm_rids[lr], xv);
-            float su[4];
-            trellis::load4(&sm_su[0][lane << 2u], su);
-            scale_rot(xv, su, v);
-        }
+        u32 lr = (ti << 3u) + j; float xv[4] = {}, v[4] = {};
+        if (lr < nr) { load_x(sm_rids[lr], xv); float su[4]; trellis::load4(&sm_su[0][lane << 2u], su); scale_rot(xv, su, v); }
         pf_st_mx8(base_out + ti * PF_TILE, sm_sb[0][ti], j, lane, v);
-        if (lr < nr) {
-            float su[4];
-            trellis::load4(&sm_su[1][lane << 2u], su);
-            scale_rot(xv, su, v);
-        }
+        if (lr < nr) { float su[4]; trellis::load4(&sm_su[1][lane << 2u], su); scale_rot(xv, su, v); }
         pf_st_mx8(base_out + PF_STRIDE + ti * PF_TILE, sm_sb[1][ti], j, lane, v);
     }
     prim::block_sync();
     u32 ti_s = tid >> 3u, w = tid & 7u;
     if (ti_s < active_ti) {
-        pf_st_u32(base_out + ti_s * PF_TILE + 256u + w,
-                  reinterpret_cast<const u32*>(sm_sb[0][ti_s])[w]);
-        pf_st_u32(base_out + PF_STRIDE + ti_s * PF_TILE + 256u + w,
-                  reinterpret_cast<const u32*>(sm_sb[1][ti_s])[w]);
+        pf_st_u32(base_out + ti_s * PF_TILE + 256u + w, reinterpret_cast<const u32*>(sm_sb[0][ti_s])[w]);
+        pf_st_u32(base_out + PF_STRIDE + ti_s * PF_TILE + 256u + w, reinterpret_cast<const u32*>(sm_sb[1][ti_s])[w]);
     }
 #else
-    for (u32 t0 = 0u; t0 < active_ti; t0 += 4u) {
+    for (u32 t0 = 0u; t0 < active_ti; t0 += PREP_STEP) {
         if (t0 > 0u) prim::block_sync();
-        u32 cnt = min(4u, active_ti - t0);
+        u32 cnt = min(PREP_STEP, active_ti - t0);
 #pragma unroll
-        for (u32 dt = 0u; dt < 4u; dt++) {
+        for (u32 dt = 0u; dt < PREP_STEP; dt++) {
             if (dt >= cnt) break;
-            u32 lr = ((t0 + dt) << 3u) + j;
-            float xv[4] = {}, v[4] = {};
-            if (lr < nr) {
-                load_x(sm_rids[lr], xv);
-                scale_rot(xv, gsu, v);
-            }
+            u32 lr = ((t0 + dt) << 3u) + j; float xv[4] = {}, v[4] = {};
+            if (lr < nr) { load_x(sm_rids[lr], xv); scale_rot(xv, gsu, v); }
             pf_store_frag(btab[0] + dt * PF_TILE, j, lane, lr < nr, v);
             if (lr < nr) scale_rot(xv, usu, v);
             pf_store_frag(btab[1] + dt * PF_TILE, j, lane, lr < nr, v);
         }
         prim::block_sync();
         u32 n_v4 = cnt * (PF_TILE >> 2u), off_v4 = t0 * (PF_TILE >> 2u);
-        uint4* dst0 = reinterpret_cast<uint4*>(base_out) + off_v4;
-        uint4* dst1 = reinterpret_cast<uint4*>(base_out + PF_STRIDE) + off_v4;
-        for (u32 i = tid; i < n_v4; i += 256u) {
-            trellis::store_cs_v4(dst0 + i, reinterpret_cast<const uint4*>(btab[0])[i]);
-            trellis::store_cs_v4(dst1 + i, reinterpret_cast<const uint4*>(btab[1])[i]);
-        }
+        uint4 *dst0 = reinterpret_cast<uint4*>(base_out) + off_v4, *dst1 = reinterpret_cast<uint4*>(base_out + PF_STRIDE) + off_v4;
+        for (u32 i = tid; i < n_v4; i += 256u) { dst0[i] = reinterpret_cast<const uint4*>(btab[0])[i]; dst1[i] = reinterpret_cast<const uint4*>(btab[1])[i]; }
     }
 #endif
 }
-
 #endif
 
 #if !defined(PF_ONLY_KIND) || PF_ONLY_KIND == 2
-
-template <u32 WW>
-union alignas(16) pf_fc1_smem {
+constexpr u32 PF_FC1_EP_TI = (PF_NT <= 2u) ? 1u : 2u;
+template <u32 WW> union alignas(16) pf_fc1_smem {
     PF_K_SMEM(WW)
-    struct {
-        u32 prep_out[PF_STRIDE];
-        float g[16][132];
-        float u[16][132];
-    } ep;
+    struct { u32 prep_out[PF_STRIDE]; float g[8u * PF_FC1_EP_TI][132], u[8u * PF_FC1_EP_TI][132]; } ep;
 };
-
 struct pf_fc1_tile {
-    u32 c, t, b, raw, g_ek, u_ek;
-    u16 nr; u8 active_ti; bool keep_l2;
+    u32 c, t, b, raw, g_ek, u_ek; u16 nr; u8 active_ti; bool keep_l2;
     const u8 *g_mat, *u_mat; const u32* xslot;
 };
-
 static __device__ __forceinline__ bool pf_fc1_start(
     const float* xpre_f, const u32* meta, const u8* gate_w, const u8* up_w, u32 hidden, u32 ffn,
     u32 count, u32 first, u32 gk2, u32 uk2, pf_fc1_tile& pt) {
-    u32 chunks = ffn >> 7u, num_t = meta[0];
-    pt.c = blockIdx.x; pt.t = blockIdx.y;
+    u32 chunks = ffn >> 7u, num_t = meta[0]; pt.c = blockIdx.x; pt.t = blockIdx.y;
     if (pt.c >= chunks || pt.t >= num_t) return false;
-    const u32* td = meta + 1u + 3u * pt.t;
-    u32 nr = td[2]; pt.b = td[0];
+    const u32* td = meta + 1u + 3u * pt.t; u32 nr = td[2]; pt.b = td[0];
     if (pt.b >= count || nr == 0u) return false;
     (void)first; pt.raw = pt.b; pt.nr = u16(nr); pt.active_ti = u8((nr + 7u) >> 3u);
     pt.keep_l2 = (pt.t + 1u < num_t && td[3] == pt.b);
@@ -314,72 +278,51 @@ static __device__ __forceinline__ bool pf_fc1_start(
     pt.xslot = reinterpret_cast<const u32*>(xpre_f) + u64(pt.t) * (hidden >> 7u) * 2ull * PF_STRIDE;
     return true;
 }
-
 template <u32 WW>
 static __device__ __forceinline__ void pf_fc1_epilogue(
-    const float ag[8][4], const float au[8][4], const float* gate_sv, const float* up_sv,
+    const float ag[PF_NT][4], const float au[PF_NT][4], const float* gate_sv, const float* up_sv,
     const float* down_su, float* down_pre, const pf_fc1_tile& pt, u32 ffn, u32 flags, float up_cap,
     float gate_cap, u32 tid, u32 j, u32 lane, pf_fc1_smem<WW>& sm) {
     prim::block_sync();
-    u32 chunks = ffn >> 7u, off_c = (pt.c << 7u) + (lane << 2u);
-    u64 ev_off = u64(pt.raw) * ffn + off_c;
+    u32 chunks = ffn >> 7u, off_c = (pt.c << 7u) + (lane << 2u); u64 ev_off = u64(pt.raw) * ffn + off_c;
     float gsv[4], usv[4], dsu[4];
-    trellis::load4(gate_sv + ev_off, gsv);
-    trellis::load4(up_sv + ev_off, usv);
-    trellis::load4(down_su + ev_off, dsu);
-
-    bool up_soft = (flags & PF_UP_SOFTCAP) != 0u, up_clamp = (flags & PF_UP_CLAMP) != 0u,
-         up_bf16 = (flags & PF_UP_Y_BF16) != 0u;
-    bool gate_soft = (flags & PF_GATE_SOFTCAP) != 0u, gate_clamp = (flags & PF_GATE_CLAMP) != 0u,
-         inner_bf16 = (flags & PF_INNER_BF16) != 0u;
-    float inv_ucap = up_soft ? (1.0f / up_cap) : 0.0f;
-    float inv_gcap = gate_soft ? (1.0f / gate_cap) : 0.0f;
+    trellis::load4(gate_sv + ev_off, gsv); trellis::load4(up_sv + ev_off, usv); trellis::load4(down_su + ev_off, dsu);
+    bool up_soft = (flags & PF_UP_SOFTCAP) != 0u, up_clamp = (flags & PF_UP_CLAMP) != 0u, up_bf16 = (flags & PF_UP_Y_BF16) != 0u;
+    bool gate_soft = (flags & PF_GATE_SOFTCAP) != 0u, gate_clamp = (flags & PF_GATE_CLAMP) != 0u, inner_bf16 = (flags & PF_INNER_BF16) != 0u;
+    float inv_ucap = up_soft ? (1.0f / up_cap) : 0.0f, inv_gcap = gate_soft ? (1.0f / gate_cap) : 0.0f;
     u32 col = (j << 4u) + (lane >> 2u), rc = (lane & 3u) << 1u;
-
 #pragma unroll
-    for (u32 ti0 = 0u; ti0 < 8u; ti0 += 2u) {
+    for (u32 ti0 = 0u; ti0 < PF_NT; ti0 += PF_FC1_EP_TI) {
         if (ti0 >= pt.active_ti) break;
         if (ti0 > 0u) prim::block_sync();
 #pragma unroll
-        for (u32 dt = 0u; dt < 2u; dt++) {
+        for (u32 dt = 0u; dt < PF_FC1_EP_TI; dt++) {
             u32 ti = ti0 + dt;
             if (ti < pt.active_ti) {
                 u32 lr = (dt << 3u) + rc;
-                sm.ep.g[lr][col] = ag[ti][0]; sm.ep.g[lr][col + 8u] = ag[ti][2];
-                sm.ep.g[lr + 1u][col] = ag[ti][1]; sm.ep.g[lr + 1u][col + 8u] = ag[ti][3];
-                sm.ep.u[lr][col] = au[ti][0]; sm.ep.u[lr][col + 8u] = au[ti][2];
-                sm.ep.u[lr + 1u][col] = au[ti][1]; sm.ep.u[lr + 1u][col + 8u] = au[ti][3];
+                sm.ep.g[lr][col] = ag[ti][0]; sm.ep.g[lr][col + 8u] = ag[ti][2]; sm.ep.g[lr + 1u][col] = ag[ti][1]; sm.ep.g[lr + 1u][col + 8u] = ag[ti][3];
+                sm.ep.u[lr][col] = au[ti][0]; sm.ep.u[lr][col + 8u] = au[ti][2]; sm.ep.u[lr + 1u][col] = au[ti][1]; sm.ep.u[lr + 1u][col + 8u] = au[ti][3];
             }
         }
         prim::block_sync();
 #pragma unroll
-        for (u32 dt = 0u; dt < 2u; dt++) {
+        for (u32 dt = 0u; dt < PF_FC1_EP_TI; dt++) {
             u32 ti = ti0 + dt;
             if (ti < pt.active_ti) {
-                u32 lr = (dt << 3u) + j, r = (ti << 3u) + j;
-                float a[4] = {};
+                u32 lr = (dt << 3u) + j, r = (ti << 3u) + j; float a[4] = {};
                 if (r < pt.nr) {
                     float gv[4], uv[4];
-                    trellis::load4(&sm.ep.g[lr][lane << 2u], gv);
-                    trellis::load4(&sm.ep.u[lr][lane << 2u], uv);
-                    trellis::wht128(gv, trellis::INV_SQRT128);
-                    trellis::wht128(uv, trellis::INV_SQRT128);
+                    trellis::load4(&sm.ep.g[lr][lane << 2u], gv); trellis::load4(&sm.ep.u[lr][lane << 2u], uv);
+                    trellis::wht128(gv, trellis::INV_SQRT128); trellis::wht128(uv, trellis::INV_SQRT128);
 #pragma unroll
                     for (u32 i = 0u; i < 4u; i++) {
                         float gs = gv[i] * gsv[i], us = uv[i] * usv[i];
-                        if (up_soft) us = up_cap * tanhf(us * inv_ucap);
-                        else if (up_clamp) us = fminf(fmaxf(us, -up_cap), up_cap);
+                        if (up_soft) us = up_cap * tanhf(us * inv_ucap); else if (up_clamp) us = fminf(fmaxf(us, -up_cap), up_cap);
                         if (up_bf16) us = prim::round_bf16(us);
                         float act;
-                        if (gate_soft) {
-                            float half = (gate_cap * tanhf(gs * inv_gcap)) * 0.5f;
-                            act = (half + half * tanhf(0.5f * gs)) * us;
-                        } else if (gate_clamp) {
-                            float t = fminf(gs, gate_cap);
-                            act = (t / (1.0f + expf(-t))) * us;
-                        } else {
-                            act = (gs * __frcp_rn(1.0f + __expf(-gs))) * us;
-                        }
+                        if (gate_soft) { float half = (gate_cap * tanhf(gs * inv_gcap)) * 0.5f; act = (half + half * tanhf(0.5f * gs)) * us; }
+                        else if (gate_clamp) { float t = fminf(gs, gate_cap); act = (t / (1.0f + expf(-t))) * us; }
+                        else act = (gs * __frcp_rn(1.0f + __expf(-gs))) * us;
                         if (inner_bf16) act = prim::round_bf16(act);
                         a[i] = act * dsu[i];
                     }
@@ -390,12 +333,9 @@ static __device__ __forceinline__ void pf_fc1_epilogue(
         }
     }
     prim::block_sync();
-
-    uint4* dst = reinterpret_cast<uint4*>(
-        reinterpret_cast<u32*>(down_pre) + (u64(pt.t) * chunks + pt.c) * PF_STRIDE);
+    uint4* dst = reinterpret_cast<uint4*>(reinterpret_cast<u32*>(down_pre) + (u64(pt.t) * chunks + pt.c) * PF_STRIDE);
     const uint4* src = reinterpret_cast<const uint4*>(sm.ep.prep_out);
-    u32 n_v4 = pt.active_ti * (PF_TILE >> 2u);
-    for (u32 i = tid; i < n_v4; i += 256u) trellis::store_cs_v4(dst + i, src[i]);
+    for (u32 i = tid; i < pt.active_ti * (PF_TILE >> 2u); i += 256u) dst[i] = src[i];
 }
 
 template <u32 K2, u32 BOOK, u32 WW>
@@ -415,58 +355,49 @@ static __device__ __forceinline__ void pf_fc1_interleaved(
     bool u_aln = (reinterpret_cast<u64>(pt.u_mat) & 15ull) == 0ull;
     trellis::word_map wm = trellis::book_map<K2, BOOK, PF_MX8 != 0>(lane);
 
-    float ag[8][4] = {}, au[8][4] = {};
+    float ag[PF_NT][4] = {}, au[PF_NT][4] = {};
     u32 pref[8];
     pf_cp_btab(sm.k.btab[0], pt.xslot, tid, pt.active_ti);
     pf_ld_w<K2>(g_base, tid, g_aln, pt.keep_l2, pref);
-
-#if PF_MX8
-    trellis::blk_store_k2<K2>(pref, tid, sm.k.wtiles[0]);
-#endif
-    u32 bs = 0u;
-    for (u32 blk = 0u; blk < nblk; blk++) {
-#if PF_MX8
-        u32 bs_g = bs, bs_u = (bs + 1u == 3u) ? 0u : (bs + 1u);
-        u32 bs_ng = (bs_u + 1u == 3u) ? 0u : (bs_u + 1u);
-        u32* wg = sm.k.wtiles[0];
-        u32* wu = sm.k.wtiles[1];
-#else
-        u32 bs_g = 0u, bs_u = 1u, bs_ng = 0u;
-        u32* wg = sm.k.wtiles;
-        u32* wu = sm.k.wtiles;
-        trellis::blk_store_k2<K2>(pref, tid, wg);
-#endif
-        pf_cp_btab(sm.k.btab[bs_u], pt.xslot + (u64(blk) * 2ull + 1ull) * PF_STRIDE, tid, pt.active_ti);
-        matmul::cp_wait1();
-        prim::block_sync();
-        pf_ld_w<K2>(u_base, tid, u_aln, pt.keep_l2, pref);
-        pf_run_mma<K2, BOOK>(wg, sm.k.btab[bs_g], j, lane, pt.active_ti, wm, ag);
-#if !PF_MX8
-        prim::block_sync();
-#endif
-        trellis::blk_store_k2<K2>(pref, tid, wu);
-
-        if (blk + 1u < nblk) {
-            pf_cp_btab(sm.k.btab[bs_ng], pt.xslot + u64(blk + 1u) * 2ull * PF_STRIDE, tid, pt.active_ti);
-            matmul::cp_wait1();
-        } else matmul::cp_wait0();
-        prim::block_sync();
-        if (blk + 1u < nblk) {
-            g_base += g_stride; u_base += u_stride;
-            pf_ld_w<K2>(g_base, tid, g_aln, pt.keep_l2, pref);
+    if constexpr (PF_WT_DB) {
+        trellis::blk_store_k2<K2>(pref, tid, sm.k.wtiles[0]);
+        matmul::cp_wait0(); prim::block_sync();
+        for (u32 blk = 0u; blk < nblk; blk++) {
+            pf_cp_btab(sm.k.btab[1], pt.xslot + (u64(blk) * 2ull + 1ull) * PF_STRIDE, tid, pt.active_ti);
+            pf_ld_w<K2>(u_base, tid, u_aln, pt.keep_l2, pref);
+            pf_run_mma<K2, BOOK>(sm.k.wtiles[0], sm.k.btab[0], j, lane, pt.active_ti, wm, ag);
+            trellis::blk_store_k2<K2>(pref, tid, sm.k.wtiles[1]);
+            matmul::cp_wait0(); prim::block_sync();
+            if (blk + 1u < nblk) {
+                g_base += g_stride; u_base += u_stride;
+                pf_cp_btab(sm.k.btab[0], pt.xslot + u64(blk + 1u) * 2ull * PF_STRIDE, tid, pt.active_ti);
+                pf_ld_w<K2>(g_base, tid, g_aln, pt.keep_l2, pref);
+            }
+            pf_run_mma<K2, BOOK>(sm.k.wtiles[1], sm.k.btab[1], j, lane, pt.active_ti, wm, au);
+            if (blk + 1u < nblk) { trellis::blk_store_k2<K2>(pref, tid, sm.k.wtiles[0]); matmul::cp_wait0(); prim::block_sync(); }
         }
-        pf_run_mma<K2, BOOK>(wu, sm.k.btab[bs_u], j, lane, pt.active_ti, wm, au);
-        if (blk + 1u < nblk) {
-#if PF_MX8
+    } else {
+        for (u32 blk = 0u; blk < nblk; blk++) {
+            u32* wg = sm.k.wtiles[0];
             trellis::blk_store_k2<K2>(pref, tid, wg);
-#else
+            pf_cp_btab(sm.k.btab[1], pt.xslot + (u64(blk) * 2ull + 1ull) * PF_STRIDE, tid, pt.active_ti);
+            matmul::cp_wait1(); prim::block_sync();
+            pf_ld_w<K2>(u_base, tid, u_aln, pt.keep_l2, pref);
+            pf_run_mma<K2, BOOK>(wg, sm.k.btab[0], j, lane, pt.active_ti, wm, ag);
             prim::block_sync();
-#endif
+            trellis::blk_store_k2<K2>(pref, tid, wg);
+            if (blk + 1u < nblk) {
+                pf_cp_btab(sm.k.btab[0], pt.xslot + u64(blk + 1u) * 2ull * PF_STRIDE, tid, pt.active_ti);
+                matmul::cp_wait1();
+            } else matmul::cp_wait0();
+            prim::block_sync();
+            if (blk + 1u < nblk) { g_base += g_stride; u_base += u_stride; pf_ld_w<K2>(g_base, tid, g_aln, pt.keep_l2, pref); }
+            pf_run_mma<K2, BOOK>(wg, sm.k.btab[1], j, lane, pt.active_ti, wm, au);
+            if (blk + 1u < nblk) prim::block_sync();
         }
-        bs = bs_ng;
     }
-    trellis::scale_acc<BOOK, 8u>(ag);
-    trellis::scale_acc<BOOK, 8u>(au);
+    trellis::scale_acc<BOOK, PF_NT>(ag);
+    trellis::scale_acc<BOOK, PF_NT>(au);
     pf_fc1_epilogue(ag, au, gate_sv, up_sv, down_su, down_pre, pt, ffn, flags, up_cap, gate_cap,
                     tid, j, lane, sm);
 }
@@ -474,83 +405,49 @@ static __device__ __forceinline__ void pf_fc1_interleaved(
 template <u32 K2, u32 BOOK, u32 WW>
 static __device__ __forceinline__ void pf_fc1_half(
     const u32* xslot, const u8* w, const u8* mat, u32 hidden, u32 ffn, u32 c, u32 slot_id,
-    u32 active_ti, u32 tid, u32 j, u32 lane, pf_fc1_smem<WW>& sm, float acc[8][4]) {
-    constexpr u32 TB = 16u * K2;
-    u32 nblk = hidden >> 7u;
-    bool in_side = (trellis::word(w, 8u) & trellis::SIDE_MASK) == trellis::INPUT_SIDE;
+    u32 active_ti, u32 tid, u32 j, u32 lane, pf_fc1_smem<WW>& sm, float acc[PF_NT][4]) {
+    constexpr u32 TB = 16u * K2; u32 nblk = hidden >> 7u;
+    bool in_side = (trellis::word(w, 8u) & trellis::SIDE_MASK) == trellis::INPUT_SIDE, aln = (reinterpret_cast<u64>(mat) & 15ull) == 0ull;
     u64 stride = (in_side ? u64(ffn >> 1u) : 64ull) * u64(TB);
     const u8* base = mat + (in_side ? (u64(c) * 64u) : (u64(c) * (hidden >> 1u))) * TB;
-    bool aln = (reinterpret_cast<u64>(mat) & 15ull) == 0ull;
     trellis::word_map wm = trellis::book_map<K2, BOOK, PF_MX8 != 0>(lane);
-
-    u32 pref[8];
+    u32 pref[8], *wt = sm.k.wtiles[0];
     pf_cp_btab<false>(sm.k.btab[0], xslot + u64(slot_id) * PF_STRIDE, tid, active_ti);
     trellis::blk_load_k2<K2, true>(base, tid, aln, pref);
-#if PF_MX8
-    u32* wt = sm.k.wtiles[0];
-#else
-    u32* wt = sm.k.wtiles;
-#endif
     for (u32 blk = 0u; blk < nblk; blk++) {
-        u32 cur = blk & 1u;
-        trellis::blk_store_k2<K2>(pref, tid, wt);
-        if (blk + 1u < nblk) {
-            pf_cp_btab<false>(sm.k.btab[cur ^ 1u], xslot + (u64(blk + 1u) * 2ull + slot_id) * PF_STRIDE,
-                              tid, active_ti);
-            matmul::cp_wait1();
-        } else matmul::cp_wait0();
+        u32 cur = blk & 1u; trellis::blk_store_k2<K2>(pref, tid, wt);
+        if (blk + 1u < nblk) { pf_cp_btab<false>(sm.k.btab[cur ^ 1u], xslot + (u64(blk + 1u) * 2ull + slot_id) * PF_STRIDE, tid, active_ti); matmul::cp_wait1(); }
+        else matmul::cp_wait0();
         prim::block_sync();
         if (blk + 1u < nblk) { base += stride; trellis::blk_load_k2<K2, true>(base, tid, aln, pref); }
         pf_run_mma<K2, BOOK, false>(wt, sm.k.btab[cur], j, lane, active_ti, wm, acc);
         if (blk + 1u < nblk) prim::block_sync();
     }
-    trellis::scale_acc<BOOK, 8u>(acc);
+    trellis::scale_acc<BOOK, PF_NT>(acc);
 }
-
-#define PF_HALF_P const u32* xslot, const u8* w, const u8* mat, u32 hidden, u32 ffn, u32 c, \
-    u32 slot_id, u32 k2, u32 active_ti, u32 tid, u32 j, u32 lane, pf_fc1_smem<2048u>& sm, float acc[8][4]
+#define PF_HALF_P const u32* xslot, const u8* w, const u8* mat, u32 hidden, u32 ffn, u32 c, u32 slot_id, u32 k2, u32 active_ti, u32 tid, u32 j, u32 lane, pf_fc1_smem<2048u>& sm, float acc[PF_NT][4]
 #define PF_HALF_A xslot, w, mat, hidden, ffn, c, slot_id, active_ti, tid, j, lane, sm, acc
-
-template <u32 BOOK>
-static __device__ __forceinline__ void pf_fc1_bits(PF_HALF_P) {
-    if (k2 == 4u) pf_fc1_half<4u, BOOK, 2048u>(PF_HALF_A);
-    else if (k2 == 6u) pf_fc1_half<6u, BOOK, 2048u>(PF_HALF_A);
-    else pf_fc1_half<8u, BOOK, 2048u>(PF_HALF_A);
+template <u32 BOOK> static __device__ __forceinline__ void pf_fc1_bits(PF_HALF_P) {
+    if (k2 == 4u) pf_fc1_half<4u, BOOK, 2048u>(PF_HALF_A); else if (k2 == 6u) pf_fc1_half<6u, BOOK, 2048u>(PF_HALF_A); else pf_fc1_half<8u, BOOK, 2048u>(PF_HALF_A);
 }
-
-#define PF_FC1_ARGS \
-    const float* xpre_f, const u32* meta, const u8* gate_w, const float* gate_sv, \
-    const u8* up_w, const float* up_sv, const float* down_su, float* down_pre, \
-    u32 rows, u32 hidden, u32 ffn, u32 count, u32 first, \
-    u32 gk2, u32 gbook, u32 uk2, u32 ubook, u32 flags, float up_cap, float gate_cap
-
-#define PF_FC1_FAST(NAME, K2, BOOK, WW)                                                           \
-    extern "C" __global__ __launch_bounds__(PF_THREADS, PF_FC1_BLK) void NAME(PF_FC1_ARGS) {      \
-        (void)rows; (void)gk2; (void)gbook; (void)uk2; (void)ubook; pf_fc1_tile pt;               \
+#define PF_FC1_ARGS const float* xpre_f, const u32* meta, const u8* gate_w, const float* gate_sv, const u8* up_w, const float* up_sv, const float* down_su, float* down_pre, u32 rows, u32 hidden, u32 ffn, u32 count, u32 first, u32 gk2, u32 gbook, u32 uk2, u32 ubook, u32 flags, float up_cap, float gate_cap
+#define PF_FC1_FAST(NAME, K2, BOOK, WW) \
+    extern "C" __global__ __launch_bounds__(PF_THREADS, PF_FC1_BLK) void NAME(PF_FC1_ARGS) { \
+        (void)rows; (void)gk2; (void)gbook; (void)uk2; (void)ubook; pf_fc1_tile pt; \
         if (!pf_fc1_start(xpre_f, meta, gate_w, up_w, hidden, ffn, count, first, K2, K2, pt)) return; \
-        __shared__ pf_fc1_smem<WW> sm;                                                            \
-        pf_fc1_interleaved<K2, BOOK, WW>(                                                         \
-            gate_w, up_w, gate_sv, up_sv, down_su, down_pre, hidden, ffn, flags, up_cap, gate_cap, pt, sm); \
+        __shared__ pf_fc1_smem<WW> sm; pf_fc1_interleaved<K2, BOOK, WW>(gate_w, up_w, gate_sv, up_sv, down_su, down_pre, hidden, ffn, flags, up_cap, gate_cap, pt, sm); \
     }
-
-template <u32 K2, u32 BOOK = trellis::BOOK_PMCGX>
-static __device__ __noinline__ void pf_fc1_pair(
-    const u8* gate_w, const u8* up_w, const float* gate_sv, const float* up_sv,
-    const float* down_su, float* down_pre, u32 hidden, u32 ffn, u32 flags, float up_cap,
-    float gate_cap, const pf_fc1_tile& pt, pf_fc1_smem<2048u>& sm) {
-    pf_fc1_interleaved<K2, BOOK, 2048u>(
-        gate_w, up_w, gate_sv, up_sv, down_su, down_pre, hidden, ffn, flags, up_cap, gate_cap, pt, sm);
+template <u32 K2, u32 BOOK = trellis::BOOK_PMCGX> static __device__ __noinline__ void pf_fc1_pair(
+    const u8* gate_w, const u8* up_w, const float* gate_sv, const float* up_sv, const float* down_su, float* down_pre,
+    u32 hidden, u32 ffn, u32 flags, float up_cap, float gate_cap, const pf_fc1_tile& pt, pf_fc1_smem<2048u>& sm) {
+    pf_fc1_interleaved<K2, BOOK, 2048u>(gate_w, up_w, gate_sv, up_sv, down_su, down_pre, hidden, ffn, flags, up_cap, gate_cap, pt, sm);
 }
-
-template <u32 BOOK>
-static __device__ __forceinline__ void pf_fc1_pair_go(
-    const u8* gate_w, const u8* up_w, const float* gate_sv, const float* up_sv,
-    const float* down_su, float* down_pre, u32 hidden, u32 ffn, u32 flags, float up_cap,
-    float gate_cap, const pf_fc1_tile& pt, pf_fc1_smem<2048u>& sm) {
+template <u32 BOOK> static __device__ __forceinline__ void pf_fc1_pair_go(
+    const u8* gate_w, const u8* up_w, const float* gate_sv, const float* up_sv, const float* down_su, float* down_pre,
+    u32 hidden, u32 ffn, u32 flags, float up_cap, float gate_cap, const pf_fc1_tile& pt, pf_fc1_smem<2048u>& sm) {
     #define PF_P(K2) pf_fc1_pair<K2, BOOK>(gate_w, up_w, gate_sv, up_sv, down_su, down_pre, hidden, ffn, flags, up_cap, gate_cap, pt, sm)
     if constexpr (!PF_MX8 && (BOOK == trellis::BOOK_PMUL1X_F16 || trellis::e4m3_pair(BOOK))) {
-        if (pt.g_ek == 3u) { PF_P(3u); return; }
-        if (pt.g_ek == 5u) { PF_P(5u); return; }
+        if (pt.g_ek == 3u) { PF_P(3u); return; } if (pt.g_ek == 5u) { PF_P(5u); return; }
     }
     if (pt.g_ek == 4u) PF_P(4u); else if (pt.g_ek == 6u) PF_P(6u); else PF_P(8u);
     #undef PF_P
@@ -575,7 +472,7 @@ PF_FC1_FAST(PF_FN(pf_fc1_k4), 8u, trellis::BOOK_PMCGX, 2048u)
 extern "C" __global__ __launch_bounds__(PF_THREADS, PF_FC1_BLK) void PF_FN(pf_fc1_pmcgx)(PF_FC1_ARGS) {
     (void)rows; (void)gbook; (void)ubook; PF_FC1_PROLOGUE(gk2, uk2)
     if (pt.g_ek == pt.u_ek) { pf_fc1_pair_go<trellis::BOOK_PMCGX>(gate_w, up_w, gate_sv, up_sv, down_su, down_pre, hidden, ffn, flags, up_cap, gate_cap, pt, sm); return; }
-    u32 tid = threadIdx.x, j = tid >> 5u, lane = tid & 31u; float ag[8][4] = {}, au[8][4] = {};
+    u32 tid = threadIdx.x, j = tid >> 5u, lane = tid & 31u; float ag[PF_NT][4] = {}, au[PF_NT][4] = {};
     pf_fc1_bits<trellis::BOOK_PMCGX>(pt.xslot, gate_w, pt.g_mat, hidden, ffn, pt.c, 0u, pt.g_ek, pt.active_ti, tid, j, lane, sm, ag); prim::block_sync();
     pf_fc1_bits<trellis::BOOK_PMCGX>(pt.xslot, up_w, pt.u_mat, hidden, ffn, pt.c, 1u, pt.u_ek, pt.active_ti, tid, j, lane, sm, au);
     pf_fc1_epilogue(ag, au, gate_sv, up_sv, down_su, down_pre, pt, ffn, flags, up_cap, gate_cap, tid, j, lane, sm);
@@ -600,7 +497,7 @@ PF_FC1_FAST(PF_XFN(PF_NAME3(pf_fc1_k, PF_ONLY_K, _pmul1x)), PF_ONLY_K2, trellis:
 // Fused gate+up+SwiGLU for generic integer-bit trellis codebooks.
 extern "C" __global__ __launch_bounds__(PF_THREADS, PF_FC1_BLK) void PF_FN(pf_fc1_gen)(PF_FC1_ARGS) {
     (void)rows; PF_FC1_PROLOGUE(gk2, uk2)
-    u32 tid = threadIdx.x, j = tid >> 5u, lane = tid & 31u; float ag[8][4] = {}, au[8][4] = {};
+    u32 tid = threadIdx.x, j = tid >> 5u, lane = tid & 31u; float ag[PF_NT][4] = {}, au[PF_NT][4] = {};
     #define PF_GB(B) pf_fc1_bits<B>(pt.xslot, gate_w, pt.g_mat, hidden, ffn, pt.c, 0u, pt.g_ek, pt.active_ti, tid, j, lane, sm, ag)
     #define PF_UB(B) pf_fc1_bits<B>(pt.xslot, up_w, pt.u_mat, hidden, ffn, pt.c, 1u, pt.u_ek, pt.active_ti, tid, j, lane, sm, au)
     PF_W4_BOOKS(gbook, PF_GB); prim::block_sync(); PF_W4_BOOKS(ubook, PF_UB);
@@ -633,7 +530,7 @@ extern "C" __global__ __launch_bounds__(PF_THREADS, PF_FC1_BLK) void pf_fc1_k2(P
     (void)gbook; (void)ubook;
     if (pt.g_ek == pt.u_ek) { pf_fc1_pair_go<PF_K2_BOOK>(gate_w, up_w, gate_sv, up_sv, down_su, down_pre, hidden, ffn, flags, up_cap, gate_cap, pt, sm); return; }
 #endif
-    u32 tid = threadIdx.x, j = tid >> 5u, lane = tid & 31u; float ag[8][4] = {}, au[8][4] = {};
+    u32 tid = threadIdx.x, j = tid >> 5u, lane = tid & 31u; float ag[PF_NT][4] = {}, au[PF_NT][4] = {};
 #define PF_H(B, W, M, S, K, A) pf_fc1_k2b<B>(pt.xslot, W, M, hidden, ffn, pt.c, S, K, pt.active_ti, tid, j, lane, sm, A)
 #if defined(PF_K2_BOOK)
     PF_H(PF_K2_BOOK, gate_w, pt.g_mat, 0u, pt.g_ek, ag); prim::block_sync(); PF_H(PF_K2_BOOK, up_w, pt.u_mat, 1u, pt.u_ek, au);
@@ -657,32 +554,22 @@ extern "C" __global__ __launch_bounds__(PF_THREADS, PF_FC1_BLK) void pf_fc1_k2(P
 #endif
 
 #if !defined(PF_ONLY_KIND) || PF_ONLY_KIND == 3 || PF_ONLY_KIND == 4
-
-template <u32 WW>
-union alignas(16) pf_down_smem {
+constexpr u32 PF_DOWN_EP_ROWS = (PF_BM < 32u) ? PF_BM : 32u, PF_DOWN_EP_TI = PF_DOWN_EP_ROWS >> 3u;
+template <u32 WW> union alignas(16) pf_down_smem {
     PF_K_SMEM(WW)
-    struct {
-        float out[32][132];
-        u32 rids[64];
-        float wts[64];
-    } e;
+    struct { float out[PF_DOWN_EP_ROWS][132]; u32 rids[PF_BM]; float wts[PF_BM]; } e;
 };
-
 struct pf_down_tile {
-    u32 ob0, t, b, raw, nr, active_ti, ek;
-    bool has1, keep_l2, off;
-    const u8* mat; const u32* rids;
+    u32 ob0, t, b, raw, nr, active_ti, ek; bool has1, keep_l2, off; const u8* mat; const u32* rids;
 };
-
 template <bool DUAL>
 static __device__ __forceinline__ bool pf_down_start(
-    const u32* meta, const u8* down_w, u32 rows, u32 n, u32 ffn, u32 count, u32 first, u32 dk2,
-    u32 flags, pf_down_tile& pt) {
+    const u32* meta, const u8* down_w, u32 rows, u32 n, u32 ffn, u32 count, u32 first, u32 dk2, u32 flags, pf_down_tile& pt) {
     u32 n_ob = n >> 7u, across = DUAL ? ((n_ob + 1u) >> 1u) : n_ob, num_t = meta[0], bx;
     pt.off = false; pt.nr = 0u;
     if (!pf_order_tile(across, num_t, flags, bx, pt.t)) return false;
     pt.ob0 = DUAL ? (bx << 1u) : bx; pt.has1 = DUAL && ((pt.ob0 + 1u) < n_ob);
-    u32 max_t = min(rows, (rows >> 6u) + count + 1u);
+    u32 max_t = min(rows, (rows / PF_BM) + count + 1u);
     const u32* td = meta + 1u + 3u * pt.t;
     pt.b = td[0]; pt.nr = td[2]; pt.rids = meta + 1u + 3u * max_t + td[1];
     if ((pt.off = pt.b >= count) || pt.nr == 0u) return false;
@@ -692,62 +579,42 @@ static __device__ __forceinline__ bool pf_down_start(
     pt.mat = pf_mat(down_w, n, ffn, dk2, pt.b, pt.ek);
     return true;
 }
-
 template <u32 WW>
 static __device__ __forceinline__ void pf_down_epilogue(
-    const float acc[8][4], const float* down_sv, const void* signs_out, float* out, u32 ob,
+    const float acc[PF_NT][4], const float* down_sv, const void* signs_out, float* out, u32 ob,
     u32 nr, u32 raw, u32 n, u32 flags, u32 j, u32 lane, pf_down_smem<WW>& sm, const pf_order& o) {
-    bool order = (flags & PF_ORDER) != 0u;
-    u32 base_col = (ob << 7u) + (lane << 2u);
-    float sc[4];
-    trellis::load4(down_sv + u64(raw) * n + base_col, sc);
+    bool order = (flags & PF_ORDER) != 0u, down_bf16 = (flags & PF_DOWN_Y_BF16) != 0u;
+    u32 base_col = (ob << 7u) + (lane << 2u), col = (j << 4u) + (lane >> 2u), rc = (lane & 3u) << 1u;
+    float sc[4]; trellis::load4(down_sv + u64(raw) * n + base_col, sc);
     if ((flags & PF_HAS_SIGNS_OUT) != 0u) {
-        float sg[4];
-        trellis::load_e4_as(signs_out, base_col, (flags & PF_SIGNS_OUT_BF16) != 0u, sg);
+        float sg[4]; trellis::load_e4_as(signs_out, base_col, (flags & PF_SIGNS_OUT_BF16) != 0u, sg);
 #pragma unroll
         for (u32 i = 0u; i < 4u; i++) sc[i] *= sg[i];
     }
-    bool down_bf16 = (flags & PF_DOWN_Y_BF16) != 0u;
-    u32 col = (j << 4u) + (lane >> 2u), rc = (lane & 3u) << 1u;
-
-    for (u32 half = 0u; half < 2u; half++) {
-        u32 r_off = half << 5u;
-        if (r_off >= nr) break;
-        u32 cnt = min(32u, nr - r_off);
+    constexpr u32 HALVES = (PF_NT > 4u) ? 2u : 1u;
+    for (u32 half = 0u; half < HALVES; half++) {
+        u32 r_off = half << 5u; if (r_off >= nr) break;
+        u32 cnt = min(PF_DOWN_EP_ROWS, nr - r_off);
         prim::block_sync();
 #pragma unroll
-        for (u32 ti = 0u; ti < 4u; ti++) {
+        for (u32 ti = 0u; ti < PF_DOWN_EP_TI; ti++) {
             u32 lr = (ti << 3u) + rc;
-            sm.e.out[lr][col] = acc[(half << 2u) + ti][0];
-            sm.e.out[lr][col + 8u] = acc[(half << 2u) + ti][2];
-            sm.e.out[lr + 1u][col] = acc[(half << 2u) + ti][1];
-            sm.e.out[lr + 1u][col + 8u] = acc[(half << 2u) + ti][3];
+            sm.e.out[lr][col] = acc[(half << 2u) + ti][0]; sm.e.out[lr][col + 8u] = acc[(half << 2u) + ti][2];
+            sm.e.out[lr + 1u][col] = acc[(half << 2u) + ti][1]; sm.e.out[lr + 1u][col + 8u] = acc[(half << 2u) + ti][3];
         }
         prim::block_sync();
         for (u32 r = j; r < cnt; r += 8u) {
-            u32 sr = r_off + r, tok = sm.e.rids[sr];
-            float wt = sm.e.wts[sr], v[4];
-            trellis::load4(&sm.e.out[r][lane << 2u], v);
-            trellis::wht128(v, trellis::INV_SQRT128);
+            u32 sr = r_off + r, tok = sm.e.rids[sr]; float wt = sm.e.wts[sr], v[4];
+            trellis::load4(&sm.e.out[r][lane << 2u], v); trellis::wht128(v, trellis::INV_SQRT128);
 #pragma unroll
-            for (u32 i = 0u; i < 4u; i++) {
-                v[i] *= sc[i];
-                if (down_bf16) v[i] = prim::round_bf16(v[i]);
-            }
+            for (u32 i = 0u; i < 4u; i++) { v[i] *= sc[i]; if (down_bf16) v[i] = prim::round_bf16(v[i]); }
             float r0 = v[0] * wt, r1 = v[1] * wt, r2 = v[2] * wt, r3 = v[3] * wt;
-            if (order) {
-                float* row = o.pick + (u64(ob) * o.rows + tok) * 128u + (lane << 2u);
-                pf_order_st(row, make_float4(r0, r1, r2, r3));
-                continue;
-            }
+            if (order) { pf_order_st(o.pick + (u64(ob) * o.rows + tok) * 128u + (lane << 2u), make_float4(r0, r1, r2, r3)); continue; }
             float* dst = out + u64(tok) * n + base_col;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-            asm volatile("red.relaxed.gpu.global.add.v4.f32 [%0], {%1,%2,%3,%4};"
-                         :: "l"(dst), "f"(r0), "f"(r1), "f"(r2), "f"(r3)
-                         : "memory");
+            asm volatile("red.relaxed.gpu.global.add.v4.f32 [%0], {%1,%2,%3,%4};" :: "l"(dst), "f"(r0), "f"(r1), "f"(r2), "f"(r3) : "memory");
 #else
-            atomicAdd(dst + 0u, r0); atomicAdd(dst + 1u, r1);
-            atomicAdd(dst + 2u, r2); atomicAdd(dst + 3u, r3);
+            atomicAdd(dst + 0u, r0); atomicAdd(dst + 1u, r1); atomicAdd(dst + 2u, r2); atomicAdd(dst + 3u, r3);
 #endif
         }
     }
@@ -769,63 +636,52 @@ static __device__ __forceinline__ void pf_down_body(
     bool aln = (reinterpret_cast<u64>(pt.mat) & 15ull) == 0ull;
     trellis::word_map wm = trellis::book_map<K2, BOOK, PF_MX8 != 0>(lane);
 
-    float acc0[8][4] = {}, acc1[8][4] = {}; u32 pref[8];
+    float acc0[PF_NT][4] = {}, acc1[PF_NT][4] = {};
+    u32 pref[8];
+    bool two = DUAL && pt.has1;
     pf_cp_btab(sm.k.btab[0], dslot, tid, pt.active_ti);
     pf_ld_w<K2>(base0, tid, aln, pt.keep_l2, pref);
-#if PF_MX8
-    trellis::blk_store_k2<K2>(pref, tid, sm.k.wtiles[0]);
-#endif
-    u32 bs = 0u;
-    for (u32 c = 0u; c < chunks; c++) {
-#if PF_MX8
-        u32 bs_cur = bs, bs_nxt = (bs + 1u == 3u) ? 0u : (bs + 1u);
-        u32* wt0 = (!DUAL && (c & 1u)) ? sm.k.wtiles[1] : sm.k.wtiles[0];
-        u32* wt1 = DUAL ? sm.k.wtiles[1] : ((c & 1u) ? sm.k.wtiles[0] : sm.k.wtiles[1]);
-#else
-        u32 bs_cur = c & 1u, bs_nxt = bs_cur ^ 1u;
-        u32 *wt0 = sm.k.wtiles, *wt1 = sm.k.wtiles;
-        trellis::blk_store_k2<K2>(pref, tid, wt0);
-#endif
-        if (c + 1u < chunks) {
-            pf_cp_btab(sm.k.btab[bs_nxt], dslot + u64(c + 1u) * PF_STRIDE, tid, pt.active_ti);
-            matmul::cp_wait1();
-        } else matmul::cp_wait0();
-        prim::block_sync();
-        if constexpr (!DUAL) {
-            if (c + 1u < chunks) { base0 += stride; pf_ld_w<K2>(base0, tid, aln, pt.keep_l2, pref); }
-            pf_run_mma<K2, BOOK>(wt0, sm.k.btab[bs_cur], j, lane, pt.active_ti, wm, acc0);
-            if (c + 1u < chunks) {
-#if PF_MX8
-                trellis::blk_store_k2<K2>(pref, tid, wt1);
-#else
+    if constexpr (PF_WT_DB) {
+        trellis::blk_store_k2<K2>(pref, tid, sm.k.wtiles[0]);
+        matmul::cp_wait0(); prim::block_sync();
+        for (u32 c = 0u; c < chunks; c++) {
+            u32 cur = c & 1u, nxt = cur ^ 1u; bool more = c + 1u < chunks;
+            if (more) pf_cp_btab(sm.k.btab[nxt], dslot + u64(c + 1u) * PF_STRIDE, tid, pt.active_ti);
+            if (!two) {
+                if (more) { base0 += stride; pf_ld_w<K2>(base0, tid, aln, pt.keep_l2, pref); }
+                pf_run_mma<K2, BOOK>(sm.k.wtiles[cur], sm.k.btab[cur], j, lane, pt.active_ti, wm, acc0);
+                if (more) { trellis::blk_store_k2<K2>(pref, tid, sm.k.wtiles[nxt]); matmul::cp_wait0(); prim::block_sync(); }
+            } else {
+                pf_ld_w<K2>(base0 + ob_step, tid, aln, pt.keep_l2, pref);
+                pf_run_mma<K2, BOOK>(sm.k.wtiles[0], sm.k.btab[cur], j, lane, pt.active_ti, wm, acc0);
+                trellis::blk_store_k2<K2>(pref, tid, sm.k.wtiles[1]);
+                if (more) matmul::cp_wait0();
                 prim::block_sync();
-#endif
-            }
-        } else {
-            if (pt.has1) pf_ld_w<K2>(base0 + ob_step, tid, aln, pt.keep_l2, pref);
-            pf_run_mma<K2, BOOK>(wt0, sm.k.btab[bs_cur], j, lane, pt.active_ti, wm, acc0);
-            if (pt.has1) {
-#if !PF_MX8
-                prim::block_sync();
-#endif
-                trellis::blk_store_k2<K2>(pref, tid, wt1);
-                prim::block_sync();
-            }
-            if (c + 1u < chunks) { base0 += stride; pf_ld_w<K2>(base0, tid, aln, pt.keep_l2, pref); }
-            if (pt.has1) pf_run_mma<K2, BOOK>(wt1, sm.k.btab[bs_cur], j, lane, pt.active_ti, wm, acc1);
-            if (c + 1u < chunks) {
-#if PF_MX8
-                if (!pt.has1) prim::block_sync();
-                trellis::blk_store_k2<K2>(pref, tid, wt0);
-#else
-                prim::block_sync();
-#endif
+                if (more) { base0 += stride; pf_ld_w<K2>(base0, tid, aln, pt.keep_l2, pref); }
+                pf_run_mma<K2, BOOK>(sm.k.wtiles[1], sm.k.btab[cur], j, lane, pt.active_ti, wm, acc1);
+                if (more) { trellis::blk_store_k2<K2>(pref, tid, sm.k.wtiles[0]); prim::block_sync(); }
             }
         }
-        bs = bs_nxt;
+    } else {
+        for (u32 c = 0u; c < chunks; c++) {
+            u32 cur = c & 1u, *wt0 = sm.k.wtiles[0]; bool more = c + 1u < chunks;
+            trellis::blk_store_k2<K2>(pref, tid, wt0);
+            if (more) { pf_cp_btab(sm.k.btab[cur ^ 1u], dslot + u64(c + 1u) * PF_STRIDE, tid, pt.active_ti); matmul::cp_wait1(); }
+            else matmul::cp_wait0();
+            prim::block_sync();
+            if (two) pf_ld_w<K2>(base0 + ob_step, tid, aln, pt.keep_l2, pref);
+            else if (more) { base0 += stride; pf_ld_w<K2>(base0, tid, aln, pt.keep_l2, pref); }
+            pf_run_mma<K2, BOOK>(wt0, sm.k.btab[cur], j, lane, pt.active_ti, wm, acc0);
+            if (two) {
+                prim::block_sync(); trellis::blk_store_k2<K2>(pref, tid, wt0); prim::block_sync();
+                if (more) { base0 += stride; pf_ld_w<K2>(base0, tid, aln, pt.keep_l2, pref); }
+                pf_run_mma<K2, BOOK>(wt0, sm.k.btab[cur], j, lane, pt.active_ti, wm, acc1);
+            }
+            if (more) prim::block_sync();
+        }
     }
-    trellis::scale_acc<BOOK, 8u>(acc0);
-    if constexpr (DUAL) { if (pt.has1) trellis::scale_acc<BOOK, 8u>(acc1); }
+    trellis::scale_acc<BOOK, PF_NT>(acc0);
+    if constexpr (DUAL) { if (pt.has1) trellis::scale_acc<BOOK, PF_NT>(acc1); }
     prim::block_sync();
     if (tid < pt.nr) {
         u32 rid = pt.rids[tid]; sm.e.rids[tid] = (flags & PF_ORDER) != 0u ? rid : rid / k_top;
