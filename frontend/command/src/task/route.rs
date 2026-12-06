@@ -385,7 +385,10 @@ impl Session {
     fn open(max_tokens: Option<usize>, yes: bool) -> Result<Self, Stop> {
         let scope = Arc::new(Scope::default());
         let progress = super::terminal().progress().within(scope.clone());
-        let source = Source::open_or_kind(None, None, progress.clone())?;
+        let origin = tessera_frontend_settings::router_model()
+            .map(|value| source::router_origin(&value))
+            .transpose()?;
+        let source = Source::open_or_kind(origin, None, progress.clone())?;
         let switches: &[String] = if GUIDED { &["--guided".into()] } else { &[] };
         let mut options = source.options(switches)?;
         options.slots = 1;

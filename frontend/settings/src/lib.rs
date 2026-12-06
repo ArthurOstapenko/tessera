@@ -125,6 +125,8 @@ struct Env {
     attic_key_file: Option<PathBuf>,
     /// Sidecar vision checkpoint path override.
     vision_path: Option<PathBuf>,
+    /// Model or recipe for the default prompt router.
+    router_model: Option<String>,
 }
 
 /// A variable a request may set for one command.
@@ -214,6 +216,9 @@ const TOOLKIT_VARS: [&str; 3] = ["CUDA_HOME", "CUDA_PATH", "ROCM_PATH"];
 /// The settings for `read`, filled on the first call.
 static CURRENT: RwLock<Option<Settings>> = RwLock::new(None);
 
+/// The router model override from `TESSERA_ROUTER_MODEL`.
+static ROUTER_MODEL: RwLock<Option<String>> = RwLock::new(None);
+
 /// `TESSERA_` variables, with any knobs over them.
 pub fn read() -> Settings {
     if let Some(current) = CURRENT.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
@@ -221,6 +226,15 @@ pub fn read() -> Settings {
     }
     let mut current = CURRENT.write().unwrap_or_else(|e| e.into_inner());
     current.get_or_insert_with(|| parse(&[])).clone()
+}
+
+/// Model or recipe from `TESSERA_ROUTER_MODEL`, if set.
+pub fn router_model() -> Option<String> {
+    read();
+    ROUTER_MODEL
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 /// Active `Reads` mode from loaded settings, or `Reads::Cached`.
@@ -307,6 +321,7 @@ fn parse(knobs: &[(String, String)]) -> Settings {
     let env: Env = envy::prefixed("TESSERA_")
         .from_iter(set)
         .unwrap_or_else(|e| panic!("TESSERA_ environment: {e}"));
+    *ROUTER_MODEL.write().unwrap_or_else(|e| e.into_inner()) = env.router_model;
     if let Some(device) = env.device {
         tessera_engine::select(device);
     }

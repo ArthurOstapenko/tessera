@@ -186,6 +186,40 @@ fn hub_spec(value: &str) -> Option<Result<String, Stop>> {
     })
 }
 
+/// Parses one `--recipe` value into an origin.
+fn recipe_origin(value: String) -> Origin {
+    if !Path::new(&value).exists()
+        && let Some((name, _)) = builtins().into_iter().find(|(n, _)| *n == value)
+    {
+        return Origin::Builtin(name);
+    }
+    if let Some(family) = value.strip_prefix(CATALOG_PREFIX) {
+        return Origin::Catalog(family.into());
+    }
+    if family_named(&value) {
+        return Origin::Catalog(value);
+    }
+    if let Some(spec) = value.strip_prefix(KINDLING_PREFIX) {
+        return Origin::Kindling(spec.into());
+    }
+    Origin::Recipe(value)
+}
+
+/// Parses one `TESSERA_ROUTER_MODEL` value into an origin.
+pub(crate) fn router_origin(value: &str) -> Result<Origin, Stop> {
+    if let Some(spec) = hub_spec(value) {
+        return Ok(Origin::Hub(spec?));
+    }
+    let origin = recipe_origin(value.to_string());
+    if matches!(origin, Origin::Recipe(_))
+        && !value.starts_with("git+")
+        && !Path::new(value).join("recipe.toml").is_file()
+    {
+        return Ok(Origin::Model(value.to_string()));
+    }
+    Ok(origin)
+}
+
 /// Splits out the model flags, up to `--`.
 pub fn split(given: &[String]) -> Result<(Option<Origin>, Vec<String>), Stop> {
     let (mut recipe, mut model, mut profile) = (None, None, None);
@@ -205,18 +239,7 @@ pub fn split(given: &[String]) -> Result<(Option<Origin>, Vec<String>), Stop> {
         match arg.as_str() {
             // A directory or source wins over a catalog name.
             "--recipe" => {
-                let found = match builtins().into_iter().find(|(n, _)| *n == value) {
-                    Some((name, _)) if !Path::new(&value).exists() => Origin::Builtin(name),
-                    _ => match value.strip_prefix(CATALOG_PREFIX) {
-                        Some(family) => Origin::Catalog(family.into()),
-                        None if family_named(&value) => Origin::Catalog(value),
-                        None => match value.strip_prefix(KINDLING_PREFIX) {
-                            Some(spec) => Origin::Kindling(spec.into()),
-                            None => Origin::Recipe(value),
-                        },
-                    },
-                };
-                if recipe.replace(found).is_some() {
+                if recipe.replace(recipe_origin(value)).is_some() {
                     return Err(Stop::Usage);
                 }
             }

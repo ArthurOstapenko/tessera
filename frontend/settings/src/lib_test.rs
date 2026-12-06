@@ -16,8 +16,10 @@ fn reads_variables() {
         std::env::set_var("TESSERA_ATTIC_KEY_FILE", "/tmp/attic.key");
         std::env::set_var("TESSERA_SPLIT_ROWS", "2048");
         std::env::set_var("TESSERA_OWN_ROWS", "32");
+        std::env::set_var("TESSERA_ROUTER_MODEL", "qwen3-0.6b");
     }
     let s = crate::read();
+    assert_eq!(crate::router_model().as_deref(), Some("qwen3-0.6b"));
     assert_eq!(s.host_lanes, 8);
     assert_eq!(s.emulate, Some(tessera_engine::Backend::Cuda));
     assert_eq!(s.gpu(), None);

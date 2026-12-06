@@ -1,9 +1,17 @@
-use crate::source::{Origin, Source, split};
+use crate::source::{Origin, Source, router_origin, split};
 use tessera_engine::progress::Progress;
 
+const GLM53: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../examples/recipes/glm53-moe"
+);
+
+fn words(items: &[&str]) -> Vec<String> {
+    items.iter().map(|s| (*s).to_string()).collect()
+}
+
 fn origin(value: &str) -> Option<Origin> {
-    let given = ["--model".to_string(), value.to_string()];
-    split(&given).ok()?.0
+    split(&words(&["--model", value])).ok()?.0
 }
 
 #[test]
@@ -23,17 +31,9 @@ fn parses_hub_models() {
 /// A recipe's module rules ride in the serve options.
 #[test]
 fn options_carry_rules() {
-    let dir = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../examples/recipes/glm53-moe"
-    );
-    let Ok(mut source) = Source::open(Some(Origin::Recipe(dir.into())), Progress::default()) else {
-        panic!("the recipe opens");
-    };
+    let mut source = Source::open(Some(Origin::Recipe(GLM53.into())), Progress::default()).unwrap();
     source.cache = Some(tessera_testkit::scratch("recipes"));
-    let Ok(options) = source.options(&[]) else {
-        panic!("the recipe gives options");
-    };
+    let options = source.options(&[]).unwrap();
     let lower = options.lower.unwrap();
     let names: Vec<&str> = lower.rules.iter().map(|r| r.name).collect();
     assert_eq!(names, ["glm53_moe"]);
@@ -44,9 +44,7 @@ fn options_carry_rules() {
 /// The built-in recipe reads, with its weights and a manifest.
 #[test]
 fn default_recipe_reads() {
-    let Ok(source) = Source::open_or_kind(None, None, Progress::default()) else {
-        panic!("the default recipe opens");
-    };
+    let source = Source::open_or_kind(None, None, Progress::default()).unwrap();
     let recipe = source.recipe.unwrap();
     assert!(recipe.weights.hf.is_some());
     assert!(recipe.flags().iter().any(|(flag, _)| flag == "--manifest"));
@@ -55,18 +53,11 @@ fn default_recipe_reads() {
 /// `--recipe` and `--model` pair without fetching recipe weights.
 #[test]
 fn pairs_model_override() {
-    let forward: Vec<String> = ["--recipe", "gemma-4-e4b", "--model", "local/weights"]
-        .into_iter()
-        .map(String::from)
-        .collect();
-    let reverse: Vec<String> = ["--model", "local/weights", "--recipe", "gemma-4-e4b"]
-        .into_iter()
-        .map(String::from)
-        .collect();
+    let forward = words(&["--recipe", "gemma-4-e4b", "--model", "local/weights"]);
+    let reverse = words(&["--model", "local/weights", "--recipe", "gemma-4-e4b"]);
     for given in [forward, reverse] {
         let (origin, rest) = split(&given).expect("paired flags split");
-        assert!(rest.is_empty());
-        assert!(matches!(origin, Some(Origin::Paired(_, _))));
+        assert!(rest.is_empty() && matches!(origin, Some(Origin::Paired(_, _))));
         let mut source = Source::open(origin, Progress::default()).expect("source opens");
         source.cache = None;
         let options = source.options(&[]).expect("options build without cache");
@@ -74,38 +65,47 @@ fn pairs_model_override() {
         assert_eq!(options.name.as_deref(), Some("gemma-4-e4b"));
         assert_eq!(options.kv_dtype, None);
     }
-    let dir = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../examples/recipes/glm53-moe"
-    );
-    let paired: Vec<String> = ["--recipe", dir, "--model", "local/weights"]
-        .into_iter()
-        .map(String::from)
-        .collect();
-    let (origin, _) = split(&paired).unwrap();
+    let (origin, _) = split(&words(&["--recipe", GLM53, "--model", "local/weights"])).unwrap();
     let mut source = Source::open(origin, Progress::default()).unwrap();
     source.cache = Some(tessera_testkit::scratch("recipes"));
     let options = source.options(&[]).unwrap();
     assert_eq!(options.model, std::path::Path::new("local/weights"));
     assert_eq!(options.lower.unwrap().favor.as_deref(), Some("glm53_moe"));
     assert!(options.module.is_some());
-    let dup_recipe: Vec<String> = ["--recipe", "gemma-4-e4b", "--recipe", "qwen3-0.6b"]
-        .into_iter()
-        .map(String::from)
-        .collect();
-    assert!(split(&dup_recipe).is_err());
-    let dup_model: Vec<String> = ["--model", "a", "--model", "b"]
-        .into_iter()
-        .map(String::from)
-        .collect();
-    assert!(split(&dup_model).is_err());
+    assert!(
+        split(&words(&[
+            "--recipe",
+            "gemma-4-e4b",
+            "--recipe",
+            "qwen3-0.6b"
+        ]))
+        .is_err()
+    );
+    assert!(split(&words(&["--model", "a", "--model", "b"])).is_err());
 }
 
 #[test]
-fn routes_kindling_recipes() {
-    let given: [String; 2] = ["--recipe".into(), "kindling:inkling-2-mini:metal".into()];
-    let Ok((Some(Origin::Kindling(spec)), _)) = split(&given) else {
-        panic!("a kindling: recipe routes");
-    };
-    assert_eq!(spec, "inkling-2-mini:metal");
+fn parses_router_origin() {
+    let given = words(&["--recipe", "kindling:inkling-2-mini:metal"]);
+    assert!(
+        matches!(split(&given), Ok((Some(Origin::Kindling(ref s)), _)) if s == "inkling-2-mini:metal")
+    );
+    assert!(matches!(
+        router_origin("qwen3-0.6b"),
+        Ok(Origin::Builtin("qwen3-0.6b"))
+    ));
+    assert!(matches!(router_origin("catalog:qwen3"), Ok(Origin::Catalog(ref f)) if f == "qwen3"));
+    assert!(
+        matches!(router_origin("kindling:m:metal"), Ok(Origin::Kindling(ref s)) if s == "m:metal")
+    );
+    assert!(
+        matches!(router_origin("hf:Qwen/Qwen3-0.6B"), Ok(Origin::Hub(ref s)) if s == "Qwen/Qwen3-0.6B")
+    );
+    assert!(router_origin("hf:bad").is_err());
+    assert!(matches!(
+        router_origin("git+https://x/r#0123456789abcdef0123456789abcdef01234567"),
+        Ok(Origin::Recipe(_))
+    ));
+    assert!(matches!(router_origin(GLM53), Ok(Origin::Recipe(_))));
+    assert!(matches!(router_origin("models/qwen"), Ok(Origin::Model(_))));
 }
