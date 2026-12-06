@@ -1,6 +1,7 @@
 //! Native Metal QSA block scores and stable top-k selection.
 
 use crate::indexer_metal::kept_params;
+use crate::qsa_keys_metal::keys_draft;
 use tessera_codegen::kept::Layout;
 use tessera_graph::{Op, Order};
 use tessera_lower::form::{Load as Stored, plain};
@@ -335,9 +336,11 @@ fn site(tree: &Tree, at: T, score: &Draft) -> Option<Site> {
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let mut drafts = tessera_attention::qsa::propose(tree, at)?;
-    // Sites that pick every block keep the generic expansion.
+    let fast_keys = keys_draft(tree, at, &drafts[0]);
     if drafts.len() != 4 {
-        return None;
+        let fast = fast_keys?;
+        drafts[0] = fast;
+        return Some(drafts);
     }
     let s = site(tree, at, &drafts[1])?;
     let score_reads = drafts[1].reads.clone();
@@ -350,6 +353,9 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         _ => return None,
     };
     drafts.truncate(1);
+    if let Some(fast) = fast_keys {
+        drafts[0] = fast;
+    }
     drafts.push(Draft::new(MetalQsaScore(s), score_reads, s.rows * s.blocks));
     drafts.push(Draft::new(
         MetalQsaSelect(s),
