@@ -799,3 +799,188 @@ MLA_GEN_ENTRY(mla_gen_1024_f32, KV_F32, 1024u)
 MLA_GEN_ENTRY(mla_gen_1024_bf16, KV_BF16, 1024u)
 MLA_GEN_ENTRY(mla_gen_1024_f16, KV_F16, 1024u)
 MLA_GEN_ENTRY(mla_gen_1024_fp8, KV_FP8, 1024u)
+
+#if __METAL_VERSION__ >= 400
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace mpp::tensor_ops;
+using MlaDevF = tensor<device float, dextents<int32_t, 2>, tensor_inline>;
+using MlaTgB = tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline>;
+using MlaTgF = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>;
+
+template <uint FMT>
+static inline bfloat4 mla_load4_bf4(device const uchar *base, ulong elem_off) {
+    if constexpr (FMT == KV_BF16) {
+        return *(device const bfloat4 *)(base + (elem_off << 1u));
+    } else {
+        return bfloat4(kv_load4_f32<FMT>(base, elem_off));
+    }
+}
+
+template <uint GH, uint BK>
+struct MlaTxSmem {
+    bfloat kv_s[BK * MLA_STRIDE];
+    float s_s[GH * BK];
+    bfloat p_s[GH * BK];
+    float m_s[GH];
+    float l_s[GH];
+    float corr_s[GH];
+    uint valid_s[BK];
+    uint stop_s;
+};
+
+template <uint KV_FMT, uint GH, uint BK, uint SGS>
+static inline void mla_tx_body(
+    thread const MlaCtx &c,
+    uint3 tg,
+    uint tid,
+    threadgroup MlaTxSmem<GH, BK> &sm) {
+    constexpr uint NTH = SGS * 32u;
+    constexpr uint OUT_W = 512u;
+    MlaRange r;
+    r.kept_mode = c.flags & 3u;
+    r.from_list = (c.flags >> 2u) & 1u;
+    r.has_sinks = (c.flags >> 3u) & 1u;
+    r.q_fmt = (c.flags >> 4u) & 3u;
+    r.out_fmt = (c.flags >> 6u) & 3u;
+    r.sinks_fmt = (c.flags >> 8u) & 3u;
+    uint hgroups = (c.heads + GH - 1u) / GH, split = tg.x;
+    r.row = tg.y / hgroups;
+    uint hg = tg.y - r.row * hgroups;
+    if (r.row >= c.rows || split >= c.splits) return;
+    r.h0 = hg * GH; r.nh = min(GH, c.heads - r.h0); r.slot = c.slots[r.row];
+    uint pos = c.positions[r.row];
+    r.from = (pos > c.before) ? (pos - c.before) : 0u;
+    r.to = (pos + c.after < c.keys) ? (pos + c.after + 1u) : c.keys;
+    uint start = (r.from_list == 0u) ? r.from : 0u;
+    if (tid == 0u) sm.stop_s = mla_find_stop(c.ids, r.row, c.keys, c.picks, r.from_list, r.to);
+    if (tid < GH) {
+        float m = -INFINITY, l = 0.0f;
+        if (tid < r.nh) mla_init_state(m, l, c.sinks, r.has_sinks, r.sinks_fmt, split, r.h0 + tid);
+        sm.m_s[tid] = m; sm.l_s[tid] = l;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint stop = sm.stop_s, total_p = (stop > start) ? (stop - start) : 0u;
+    uint per_tiles = ((total_p + BK - 1u) / BK + c.splits - 1u) / c.splits;
+    r.p_begin = min(start + split * per_tiles * BK, stop);
+    r.p_end = min(r.p_begin + per_tiles * BK, stop);
+    if (r.p_begin >= r.p_end) {
+        mla_store_empty<NTH>(
+            c.out_buf, c.sinks, r.has_sinks, r.sinks_fmt, r.out_fmt, r.row, c.heads, r.h0, r.nh,
+            OUT_W, split, c.splits, tid);
+        return;
+    }
+    constexpr auto qk_desc = matmul2d_descriptor(
+        GH, BK, int(MLA_D), false, true, true, matmul2d_descriptor::mode::multiply);
+    constexpr auto pv_desc = matmul2d_descriptor(
+        GH, 128, BK, false, false, true, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<qk_desc, execution_simdgroups<SGS>> qk_op;
+    matmul2d<pv_desc, execution_simdgroups<SGS>> pv_op;
+    auto o0 = pv_op.template get_destination_cooperative_tensor<MlaTgB, MlaTgB, float>();
+    auto o1 = pv_op.template get_destination_cooperative_tensor<MlaTgB, MlaTgB, float>();
+    auto o2 = pv_op.template get_destination_cooperative_tensor<MlaTgB, MlaTgB, float>();
+    auto o3 = pv_op.template get_destination_cooperative_tensor<MlaTgB, MlaTgB, float>();
+    #define MLA_TX_ZERO(O) for (uint16_t i = 0; i < O.get_capacity(); ++i) if (O.is_valid_element(i)) O[i] = 0.0f
+    MLA_TX_ZERO(o0); MLA_TX_ZERO(o1); MLA_TX_ZERO(o2); MLA_TX_ZERO(o3);
+    #undef MLA_TX_ZERO
+
+    device float *qp = (device float *)(c.q_buf + ((ulong(r.row) * c.heads + r.h0) * MLA_D) * 4ull);
+    MlaDevF tq(qp, dextents<int32_t, 2>(int(MLA_D), int(r.nh)), array<int32_t, 2>({1, int(MLA_D)}));
+    MlaTgB tk(sm.kv_s, dextents<int32_t, 2>(int(MLA_D), int(BK)), array<int32_t, 2>({1, int(MLA_STRIDE)}));
+    MlaTgF ts(sm.s_s, dextents<int32_t, 2>(int(BK), int(r.nh)), array<int32_t, 2>({1, int(BK)}));
+    MlaTgB tp(sm.p_s, dextents<int32_t, 2>(int(BK), int(GH)), array<int32_t, 2>({1, int(BK)}));
+
+    constexpr uint LPR = NTH / BK;
+    uint kr = tid / LPR, kt = tid - kr * LPR;
+    float qscale = c.scale * MLA_LOG2E;
+    for (uint p0 = r.p_begin; p0 < r.p_end; p0 += BK) {
+        uint j_id = mla_pick_id(c.ids, r.row, c.picks, r.from_list, r.from, r.to, p0 + kr, r.p_end);
+        if (kt == 0u) sm.valid_s[kr] = (j_id != 0xFFFFFFFFu) ? 1u : 0u;
+        if (j_id != 0xFFFFFFFFu) {
+            uint kv_row = kv_kept_row(r.slot, j_id, r.kept_mode, c.kept_param, c.page_shift, c.page_mask, c.page_table);
+            ulong kv_base = ulong(kv_row) * MLA_D;
+            for (uint q4 = kt; q4 < 144u; q4 += LPR) {
+                *(threadgroup bfloat4 *)(sm.kv_s + kr * MLA_STRIDE + q4 * 4u) =
+                    mla_load4_bf4<KV_FMT>(c.kv_buf, kv_base + q4 * 4u);
+            }
+        } else {
+            for (uint q4 = kt; q4 < 144u; q4 += LPR) {
+                *(threadgroup bfloat4 *)(sm.kv_s + kr * MLA_STRIDE + q4 * 4u) = bfloat4(0.0bf);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        qk_op.run(tq, tk, ts);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint idx = tid; idx < GH * BK; idx += NTH) {
+            uint sh = idx >> 4u, sk = idx & 15u;
+            bool ok = (sh < r.nh) && (sm.valid_s[sk] != 0u);
+            float score = ok ? (sm.s_s[idx] * qscale) : -INFINITY;
+            float tmax = score;
+            for (uint d = 1u; d <= 8u; d <<= 1u) tmax = max(tmax, simd_shuffle_xor(tmax, d));
+            float old_m = sm.m_s[sh], old_l = sm.l_s[sh];
+            float next_m = max(old_m, tmax);
+            float safe = (next_m == -INFINITY) ? 0.0f : next_m;
+            float corr = (old_l > 0.0f) ? exp2(old_m - safe) : 0.0f;
+            float pv = ok ? exp2(score - safe) : 0.0f;
+            float psum = pv;
+            for (uint d = 1u; d <= 8u; d <<= 1u) psum += simd_shuffle_xor(psum, d);
+            sm.p_s[idx] = bfloat(pv);
+            if (sk == 0u) {
+                sm.m_s[sh] = next_m; sm.l_s[sh] = old_l * corr + psum; sm.corr_s[sh] = corr;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint16_t i = 0; i < o0.get_capacity(); ++i) {
+            if (o0.is_valid_element(i)) {
+                float rc = sm.corr_s[uint(o0.get_multidimensional_index(i)[1])];
+                o0[i] *= rc; o1[i] *= rc; o2[i] *= rc; o3[i] *= rc;
+            }
+        }
+        #define MLA_TX_PV(O, VC)                                                                     \
+            {                                                                                        \
+                MlaTgB tv(sm.kv_s + (VC) * 128u, dextents<int32_t, 2>(128, int(BK)),                 \
+                    array<int32_t, 2>({1, int(MLA_STRIDE)}));                                        \
+                pv_op.run(tp, tv, O);                                                                \
+            }
+        MLA_TX_PV(o0, 0u); MLA_TX_PV(o1, 1u); MLA_TX_PV(o2, 2u); MLA_TX_PV(o3, 3u);
+        #undef MLA_TX_PV
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    #define MLA_TX_STORE(O, VC)                                                                      \
+        for (uint16_t i = 0; i < O.get_capacity(); ++i) {                                            \
+            if (O.is_valid_element(i)) {                                                             \
+                auto at = O.get_multidimensional_index(i);                                           \
+                uint col = (VC) * 128u + uint(at[0]), h = uint(at[1]);                               \
+                if (h < r.nh) {                                                                      \
+                    if (c.splits == 1u) {                                                            \
+                        float inv = (sm.l_s[h] > 0.0f) ? (1.0f / sm.l_s[h]) : 0.0f;                  \
+                        kv_store1(c.out_buf, (ulong(r.row) * c.heads + r.h0 + h) * OUT_W + col,      \
+                            O[i] * inv, r.out_fmt);                                                  \
+                    } else {                                                                         \
+                        ulong st = ulong(OUT_W + 2u);                                                \
+                        ((device float *)c.out_buf)[((ulong(r.row) * c.heads + r.h0 + h)             \
+                            * c.splits + split) * st + 2ull + col] = O[i];                           \
+                    }                                                                                \
+                }                                                                                    \
+            }                                                                                        \
+        }
+    MLA_TX_STORE(o0, 0u); MLA_TX_STORE(o1, 1u); MLA_TX_STORE(o2, 2u); MLA_TX_STORE(o3, 3u);
+    #undef MLA_TX_STORE
+    if (c.splits > 1u && tid < r.nh) {
+        ulong ob = ((ulong(r.row) * c.heads + r.h0 + tid) * c.splits + split) * ulong(OUT_W + 2u);
+        ((device float *)c.out_buf)[ob] = sm.m_s[tid];
+        ((device float *)c.out_buf)[ob + 1u] = sm.l_s[tid];
+    }
+}
+
+#define MLA_TX_ENTRY(NAME, FMT)                                                                      \
+    kernel void NAME(MLA_ARGS) {                                                                     \
+        MLA_BUILD_CTX;                                                                               \
+        threadgroup MlaTxSmem<64u, 16u> sm;                                                          \
+        mla_tx_body<FMT, 64u, 16u, 16u>(c, tg, tid, sm);                                             \
+    }
+
+MLA_TX_ENTRY(mla_tx_512_bf16, KV_BF16)
+MLA_TX_ENTRY(mla_tx_512_f16, KV_F16)
+MLA_TX_ENTRY(mla_tx_512_fp8, KV_FP8)
+#endif

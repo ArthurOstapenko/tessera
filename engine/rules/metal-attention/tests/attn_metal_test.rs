@@ -442,7 +442,11 @@ fn mla_bf16_sinks_parity() {
     let Some(settings) = metal_settings() else {
         return;
     };
-    for (heads, width, out_width, back) in [(32u64, 576, 512, 127), (8, 128, 128, 63)] {
+    for (heads, width, out_width, back) in [
+        (32u64, 576, 512, 127),
+        (64, 576, 512, 127),
+        (8, 128, 128, 63),
+    ] {
         let g = mla_sunk_swa_graph(heads, width, out_width, 512, back);
         let mut draws = Noise(409 + heads);
         let fill = |shape: Vec<usize>, d: &mut Noise| {

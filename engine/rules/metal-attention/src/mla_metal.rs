@@ -21,6 +21,11 @@ const MLA_WIDTH: usize = 576;
 const MLA_LATENT: usize = 512;
 const MAX_GEN_WIDTH: usize = 1024;
 const SOURCE: &str = concat!(include_str!("kv.metal"), include_str!("mla_metal.metal"));
+const SOURCE_M4: &str = concat!(
+    "// tessera:safe_math\n// tessera:metal4\n",
+    include_str!("kv.metal"),
+    include_str!("mla_metal.metal")
+);
 /// Low default guess so Metal prefers native MLA attention.
 const GUESS: f64 = 1.0e-12;
 
@@ -114,6 +119,7 @@ struct Spec {
     out_form: &'static dyn Stored,
     sinks_form: &'static dyn Stored,
     entry: &'static str,
+    tensor: bool,
 }
 
 impl Spec {
@@ -142,14 +148,14 @@ impl Spec {
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = "mla_metal",
-    sizes = [self.0.rows, self.0.heads, self.0.width, self.0.out_width, self.0.keys.most(), self.0.seen(), self.0.splits],
+    sizes = [self.0.rows, self.0.heads, self.0.width, self.0.out_width, self.0.keys.most(), self.0.seen(), self.0.splits, self.0.group_heads],
     work = self.0.rows * self.0.heads * self.0.seen() * self.0.width,
     guess = GUESS,
     accepts = mla_accepts,
     emits = mla_emits,
     needs = mla_needs(&self.0),
     order = Order::PerConfig,
-    source = Source::metal(SOURCE, self.0.entry),
+    source = Source::metal(if self.0.tensor { SOURCE_M4 } else { SOURCE }, self.0.entry),
     launches = mla_launches,
     load = mla_load,
 )]
@@ -174,7 +180,11 @@ fn mla_emits(k: &MetalMla, form: &dyn Stored) -> bool {
 }
 
 fn mla_needs(s: &Spec) -> Needs {
-    Needs::metal(s.threads, s.smem)
+    Needs {
+        msl_bfloat: s.tensor,
+        tensor_ops: s.tensor,
+        ..Needs::metal(s.threads, s.smem)
+    }
 }
 
 fn mla_load(k: &MetalMla, _: usize) -> Option<Load> {
@@ -189,7 +199,7 @@ fn mla_load(k: &MetalMla, _: usize) -> Option<Load> {
     } else {
         (4 * s.rows * s.heads * s.splits * (s.out_width + 2)) as f64
     };
-    Some(Load {
+    let mut load = Load {
         threads: groups * s.threads,
         group: s.threads,
         trips: seen.div_ceil(s.tile_keys() * s.splits) as f64,
@@ -197,7 +207,12 @@ fn mla_load(k: &MetalMla, _: usize) -> Option<Load> {
         written: out_bytes,
         flight: 512.0,
         ..Load::default()
-    })
+    };
+    if s.tensor {
+        let flops = 2 * s.group_heads * s.tile_keys() * (s.width + s.out_width);
+        load.trip.tensor_flops = (flops / s.threads) as f64;
+    }
+    Some(load)
 }
 
 fn mla_launches(k: &MetalMla, step: &Step) -> Vec<Launch> {
@@ -415,25 +430,58 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         out_form,
         sinks_form,
         entry,
+        tensor: false,
     };
     let lists = rows * heads;
     let out_len = lists * out_width;
     let reads = [q, k, ids, slots, positions, sinks];
-    if splits == 1 {
-        Some(vec![Draft::new(MetalMla(spec), reads, out_len)])
-    } else {
-        let part_len = lists * splits * (out_width + 2);
-        let reduce = MetalMlaReduce {
-            lists,
-            splits,
-            out_width,
-            out_form,
+    let mut drafts = Vec::new();
+    let mut emit = |sp: Spec, choice: usize| {
+        if sp.splits == 1 {
+            drafts.push(Draft::new(MetalMla(sp), reads, out_len).choice(choice));
+        } else {
+            let part_len = lists * sp.splits * (out_width + 2);
+            let reduce = MetalMlaReduce {
+                lists,
+                splits: sp.splits,
+                out_width,
+                out_form,
+            };
+            drafts.push(Draft::new(MetalMla(sp), reads, part_len).choice(choice));
+            drafts.push(Draft::new(reduce, [Read::Draft(0)], out_len).choice(choice));
+        }
+    };
+    emit(spec, 0);
+    let tx_entry = match kv_form.name() {
+        "bf16" => Some("mla_tx_512_bf16"),
+        "f16" => Some("mla_tx_512_f16"),
+        "fp8" => Some("mla_tx_512_fp8"),
+        _ => None,
+    };
+    if let Some(te) = tx_entry
+        && width == MLA_WIDTH
+        && out_width == MLA_LATENT
+        && q_form.name() == F32_FORM.name()
+    {
+        let tx_gh = 64;
+        let tx_splits = split_kv(
+            Tune::at(&tree.knobs, tessera_lower::plan_target(tree, rows)),
+            rows,
+            heads.div_ceil(tx_gh),
+            seen,
+        );
+        let tx_spec = Spec {
+            splits: tx_splits,
+            group_heads: tx_gh,
+            threads: 512,
+            smem: 26_624,
+            entry: te,
+            tensor: true,
+            ..spec
         };
-        Some(vec![
-            Draft::new(MetalMla(spec), reads, part_len),
-            Draft::new(reduce, [Read::Draft(0)], out_len),
-        ])
+        emit(tx_spec, 1);
     }
+    Some(drafts)
 }
 
 tessera_lower::rule!(
