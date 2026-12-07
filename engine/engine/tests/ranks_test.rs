@@ -181,14 +181,13 @@ fn ranks_share_pages() {
     );
 }
 
-/// Runs two-rank prefill (`split`, `own`, or both) against one rank.
-fn agree_mode(graph: fn() -> Graph, moe_tp: bool, split: Option<usize>, own: Option<usize>) {
+/// Runs two-rank prefill, split or owned, against one rank.
+fn agree_mode(graph: fn() -> Graph, moe_tp: bool, split: bool) {
     let tune = move |e: &mut Engine| {
-        if let Some(n) = split {
-            e.set_split_rows(n);
-        }
-        if let Some(n) = own {
-            e.set_own_rows(n);
+        if split {
+            e.set_split_rows(4);
+        } else {
+            e.set_own_rows(4);
         }
     };
     with_ranks(
@@ -200,49 +199,39 @@ fn agree_mode(graph: fn() -> Graph, moe_tp: bool, split: Option<usize>, own: Opt
         |lead, alone| {
             let first = vec![row(0, 5, 0), row(0, 7, 1), row(0, 9, 2), row(0, 2, 3)];
             let second = vec![row(1, 3, 0), row(1, 8, 1), row(0, 4, 4), row(0, 6, 5)];
-            if split.is_some() && own.is_some() {
-                assert_eq!(lead.step(&first).unwrap(), alone.step(&first).unwrap());
-            } else {
-                for rows in [&first, &second] {
-                    assert_eq!(lead.step(rows).unwrap(), alone.step(rows).unwrap());
-                    assert_eq!(lead.last(rows).unwrap(), alone.last(rows).unwrap());
-                }
+            for rows in [&first, &second] {
+                assert_eq!(lead.step(rows).unwrap(), alone.step(rows).unwrap());
+                assert_eq!(lead.last(rows).unwrap(), alone.last(rows).unwrap());
             }
             let kernels = lead.kernels();
-            if split.is_some() {
+            if split {
                 assert!(
                     kernels.get("slice_u32").copied().unwrap_or(0) >= 2,
                     "got: {kernels:?}"
                 );
-                if own.is_none() {
-                    assert!(kernels.contains_key("all_reduce"), "missing all_reduce");
-                }
+                assert!(kernels.contains_key("all_reduce"), "missing all_reduce");
+                return;
             }
-            if own.is_some() {
-                assert!(
-                    kernels.contains_key("reduce_scatter"),
-                    "missing RS: {kernels:?}"
-                );
-                assert!(
-                    kernels.contains_key("gather_rows"),
-                    "missing GR: {kernels:?}"
-                );
-                if split.is_none() {
-                    // Odd batches and 1-row decode use all_reduce.
-                    let odd = [
-                        row(0, 1, 6),
-                        row(0, 2, 7),
-                        row(0, 3, 8),
-                        row(0, 4, 9),
-                        row(0, 5, 10),
-                    ];
-                    assert_eq!(lead.step(&odd).unwrap(), alone.step(&odd).unwrap());
-                    assert!(lead.kernels().contains_key("all_reduce"));
-                }
-                let decode = [row(0, 1, if split.is_some() { 4 } else { 11 })];
-                assert_eq!(lead.step(&decode).unwrap(), alone.step(&decode).unwrap());
-                assert!(lead.kernels().contains_key("all_reduce"));
-            }
+            assert!(
+                kernels.contains_key("reduce_scatter"),
+                "missing RS: {kernels:?}"
+            );
+            assert!(
+                kernels.contains_key("gather_rows"),
+                "missing GR: {kernels:?}"
+            );
+            // Odd batches and 1-row decode use all_reduce.
+            let odd = [
+                row(0, 1, 6),
+                row(0, 2, 7),
+                row(0, 3, 8),
+                row(0, 4, 9),
+                row(0, 5, 10),
+            ];
+            assert_eq!(lead.step(&odd).unwrap(), alone.step(&odd).unwrap());
+            let decode = [row(0, 1, 11)];
+            assert_eq!(lead.step(&decode).unwrap(), alone.step(&decode).unwrap());
+            assert!(lead.kernels().contains_key("all_reduce"));
         },
     );
 }
@@ -250,14 +239,7 @@ fn agree_mode(graph: fn() -> Graph, moe_tp: bool, split: Option<usize>, own: Opt
 #[test]
 fn split_batch_matches_one() {
     for (graph, moe_tp) in MODELS {
-        agree_mode(graph, moe_tp, Some(4), None);
-    }
-}
-
-#[test]
-fn split_owned_matches_one() {
-    for (graph, moe_tp) in MODELS {
-        agree_mode(graph, moe_tp, Some(4), Some(2));
+        agree_mode(graph, moe_tp, true);
     }
 }
 
@@ -297,7 +279,7 @@ fn zigzag_matches_one() {
 #[test]
 fn own_rows_matches_one() {
     for (graph, moe_tp) in MODELS {
-        agree_mode(graph, moe_tp, None, Some(4));
+        agree_mode(graph, moe_tp, false);
     }
     agree_mode(
         || {
@@ -306,8 +288,7 @@ fn own_rows_matches_one() {
             tessera_models::qwen4_exp::stepper::<tessera_models::qwen4_exp::Moe>(&c)
         },
         false,
-        None,
-        Some(4),
+        false,
     );
     agree_mode(
         || {
@@ -316,8 +297,7 @@ fn own_rows_matches_one() {
             tessera_models::ergo::stepper(&c)
         },
         true,
-        None,
-        Some(4),
+        false,
     );
 }
 

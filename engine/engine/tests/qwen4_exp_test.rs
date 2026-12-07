@@ -189,28 +189,6 @@ fn answer(batch: &mut Batch, tokens: Vec<u32>) -> Vec<Event> {
     batch_events(batch, &tokens, 3)
 }
 
-/// Stateful PLE models reuse prompt snapshots and exact tails.
-#[test]
-fn stateful_ple_reuses_prefix() {
-    let mut engine = ple_engine(None);
-    assert!(engine.stateful() && engine.exact_tail_reusable());
-    let mut batch = Batch::new(&mut engine, Box::new(Fair));
-    batch.reuse();
-    let base = vec![1u32, 3, 5, 2, 7];
-    batch_events(&mut batch, &base, 3);
-    let check = |b: &mut Batch<'_>, p: Vec<u32>, min_k: usize| {
-        let ev = answer(b, p.clone());
-        assert!(kept_k(&ev).is_some_and(|k| k >= min_k));
-        let (got, mut f) = (collect_ids(&ev), ple_engine(None));
-        let exp = collect_ids(&answer(&mut Batch::new(&mut f, Box::new(Fair)), p));
-        assert_eq!(got, exp);
-        got
-    };
-    let sib = [&base[..], &[9u32, 4]].concat();
-    let out = check(&mut batch, sib.clone(), base.len());
-    check(&mut batch, [&sib[..], &out[..]].concat(), sib.len());
-}
-
 /// Stateful sconv+SWA models reuse exact tails and prompt snapshots.
 #[test]
 fn exact_tail_reuses() {

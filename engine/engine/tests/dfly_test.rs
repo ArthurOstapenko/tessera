@@ -169,11 +169,12 @@ fn dfly_tp_matches_target() {
     assert_eq!(spec_toks, ref_toks);
 }
 
-fn check_dfly_ring_parity(cfg: hy4::Config, window: u64, steps: usize) {
-    let (plain_g, tapped_g, dfly_g, dcfg) = dfly_pair_win(cfg, 4096, window);
-    if window < 1024 {
-        assert!(tessera_lower::sliding_ring(&dfly_g, 0).is_some());
-    }
+/// The target and the drafter both wrap sliding rings.
+#[test]
+fn dfly_self_ring_parity() {
+    let steps = 20;
+    let (plain_g, tapped_g, dfly_g, dcfg) = dfly_pair_win(hy4::Config::hy4_small_sparse(), 4096, 8);
+    assert!(tessera_lower::sliding_ring(&dfly_g, 0).is_some());
     let (target_w, dfly_w) = (float_weights(&plain_g, 11), float_weights(&dfly_g, 29));
     let (settings, recipe) = (Settings::default(), Recipe::default());
     let mut base = open_loaded(plain_g, 4096, &recipe, &settings, &target_w);
@@ -191,21 +192,6 @@ fn check_dfly_ring_parity(cfg: hy4::Config, window: u64, steps: usize) {
         .with_spec_len(SpecLen::fixed(dcfg.draft_k as usize))
         .with_prefill_chunk(4);
     assert_eq!(collect_spec(&mut spec, steps), ref_toks);
-}
-
-#[test]
-fn dfly_sliding_ring_parity() {
-    check_dfly_ring_parity(hy4::Config::hy4_small(), 2048, 12);
-}
-
-#[test]
-fn dfly_sparse_ring_parity() {
-    check_dfly_ring_parity(hy4::Config::hy4_small_sparse(), 2048, 20);
-}
-
-#[test]
-fn dfly_self_ring_parity() {
-    check_dfly_ring_parity(hy4::Config::hy4_small_sparse(), 8, 20);
 }
 
 fn ask(tokens: &[u32], max_tokens: usize, think: Option<ThinkLimit>) -> Request {

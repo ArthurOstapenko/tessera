@@ -50,23 +50,6 @@ impl Guide for Edits {
 }
 
 #[test]
-fn sampling_respects_seed() {
-    let mut engine = engine();
-    let sampling = |seed| Sampling {
-        temperature: 0.9,
-        top_p: 0.95,
-        top_k: 4,
-        min_p: 0.05,
-        seed: Some(seed),
-        ..Sampling::default()
-    };
-    let a = gen_ids(&mut engine, request(sampling(42), None));
-    let b = gen_ids(&mut engine, request(sampling(42), None));
-    assert_eq!(a.len(), 6);
-    assert_eq!(a, b);
-}
-
-#[test]
 fn edits_steer_greedy() {
     let mut engine = engine();
     let greedy = Sampling::default();

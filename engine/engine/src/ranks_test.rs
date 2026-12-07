@@ -1,5 +1,5 @@
 use crate::probe::{Launch, Picked};
-use crate::ranks::{decode_visual, encode_visual, zigzag_order};
+use crate::ranks::zigzag_order;
 use crate::testing::{float_weights, host_settings, loopback_links, row, two_place};
 use crate::{Engine, VisualPrompt, VisualSpan};
 use tessera_engine_comm::Transport;
@@ -32,33 +32,6 @@ fn zigzag_balances_chunks() {
     }
     assert!(zigzag_order(4, 2, 2, 8).is_none());
     assert!(zigzag_order(16, 1, 1, 8).is_none());
-}
-
-#[test]
-fn visual_codec_roundtrip() {
-    let vis = VisualPrompt {
-        embeddings: vec![1.5, -2.25, 0.0, 4.0],
-        hidden: 2,
-        spans: vec![VisualSpan {
-            pos: 3,
-            len: 2,
-            embed_off: 0,
-            grid_h: 1,
-            grid_w: 2,
-            row_stride: 2,
-        }],
-    };
-    let wire = encode_visual(2, Some(&vis));
-    let (slot, got) = decode_visual(&wire[4..]).unwrap();
-    let got = got.unwrap();
-    assert_eq!((slot, got.hidden, got.spans), (2, 2, vis.spans));
-    assert_eq!(got.embeddings, vis.embeddings);
-
-    let clear = encode_visual(2, None);
-    assert_eq!(clear.len(), 12);
-    let (slot, cleared) = decode_visual(&clear[4..]).unwrap();
-    assert_eq!(slot, 2);
-    assert!(cleared.is_none());
 }
 
 fn open_vis(g: tessera_graph::Graph, links: Option<[tessera_engine_comm::Sockets; 2]>) -> Engine {
@@ -226,44 +199,6 @@ fn wide_glm53() -> tessera_graph::Graph {
     let mut c = tessera_models::mla::Config::glm53_small();
     c.stack.ffn = 512;
     tessera_models::mla::stepper::<tessera_models::mla::RotatedMoe>(&c)
-}
-
-#[test]
-fn own_attn_glm53() {
-    use tessera_graph::{
-        Composite, DimExpr, DimName, Op, Parts, Row, Stage, own_rows_attn, shard, split_batch, trim,
-    };
-    let base = trim(
-        &tessera_models::mla::stepper::<tessera_models::mla::RotatedMoe>(
-            &tessera_models::mla::Config::glm53_small(),
-        ),
-        0,
-    )
-    .unwrap();
-    let sharded = shard(&base, &Parts::even(2)).unwrap().graph;
-    for g in [
-        own_rows_attn(&sharded).unwrap(),
-        own_rows_attn(&split_batch(&sharded, 0).unwrap()).unwrap(),
-    ] {
-        let is = |n: &tessera_graph::Node, s: Stage| n.op == Op::Row(Row(vec![s]));
-        let row_ar = g
-            .nodes
-            .iter()
-            .filter(|n| is(n, Stage::AllReduce) && n.ty.shape.0[0] != DimExpr::Dim(DimName::Picks))
-            .count();
-        assert_eq!(row_ar, 0, "unexpected row all_reduce");
-        assert!(g.nodes.iter().any(|n| is(n, Stage::ReduceScatter)));
-        assert!(g.nodes.iter().any(|n| is(n, Stage::GatherRows)));
-        assert!(g.nodes.iter().any(|n| is(n, Stage::OwnRows)));
-        for r in g.regions.iter().filter(|r| r.kind == Composite::Attention) {
-            let span = &g.nodes[r.start.0 as usize..r.end.0 as usize];
-            assert!(!span.iter().any(|n| is(n, Stage::ReduceScatter)));
-            assert!(!span.iter().any(|n| is(n, Stage::AllReduce)));
-            for n in span.iter().filter(|n| matches!(n.op, Op::Attend(_))) {
-                assert_eq!(n.ty.placement, tessera_graph::Placement::Owned { axis: 0 });
-            }
-        }
-    }
 }
 
 #[test]

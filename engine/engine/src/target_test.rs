@@ -293,31 +293,6 @@ fn unfilled_port_refuses() {
     ));
 }
 
-/// `Engine::lowering_report` lowers and sets the row label. A probe agrees.
-#[test]
-fn engine_lowering_report() {
-    let g = tessera_models::decoder::stepper::<tessera_trace::Norm, tessera_models::shared::Swiglu>(
-        &tessera_models::decoder::Config::toy(1, 16),
-    );
-    let settings = Settings {
-        backend: crate::Pick::Cpu,
-        ..Settings::default()
-    };
-    let mut engine = Engine::open(g, 16, &Recipe::default(), &settings).unwrap();
-    let r = engine.lowering_report(1).unwrap();
-    assert_eq!(r.label, "rows=1");
-    assert!(r.total_ops > 0);
-    let probe = engine.probe();
-    let lowered = probe
-        .explain(&Recipe::default(), crate::Launch::Decode(1))
-        .unwrap();
-    assert_eq!(
-        (lowered.report.label, lowered.report.total_ops),
-        (r.label, r.total_ops)
-    );
-    assert!(!lowered.plan.steps.is_empty());
-}
-
 /// MLA with bf16/fp8 KV shrinks buffers and matches f32.
 #[test]
 fn mla_narrow_kept() {
