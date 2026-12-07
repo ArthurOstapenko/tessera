@@ -748,13 +748,8 @@ fn mul1_f16_cuda() {
                 "{fname} {rows}: {got:?}"
             );
         }
-        let wide = if k2 > 8 {
-            "dtr_pre_m1f_8"
-        } else {
-            "dtr_pre_m1f_16"
-        };
         let got = fixed(&g_big, 2048);
-        let (_, text) = got.iter().find(|(e, _)| e == wide).expect(wide);
+        let (_, text) = got.iter().find(|(e, _)| e == "dtr_pre_m1f_16").unwrap();
         assert!(
             text.contains("#define DTR_FORCE_FP16 1")
                 && text.contains(&format!("#define PRE_ONLY_K2 {k2}")),

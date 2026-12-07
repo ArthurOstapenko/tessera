@@ -440,6 +440,7 @@ dtr_mma_kernel! {
         emits: pre_mma_emits,
         rocm_needs: |_: &TrellisPreMma| rocm_needs(ROCM_SMEM_PRE, THREADS, true),
         cuda_smem: |t: &TrellisPreMma| match (t.tile, t.mx8) {
+            (128, _) if t.bits > 8 => 45_056,
             _ if t.bits > 8 => 40_960,
             (32, true) => 25_088,
             (32, false) => 32_768,
