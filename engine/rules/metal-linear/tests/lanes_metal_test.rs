@@ -439,6 +439,8 @@ fn knobs_tuned_parity() {
             128,
         ),
         (3, 256, 771, &["lanes_metal:mrow_simds=4"], 128),
+        (5, 256, 771, &["lanes_metal:mrow_simds=4"], 128),
+        (6, 256, 771, &["lanes_metal:mrow_simds=4"], 128),
         // Newly eligible m=18 with mrow_simds=8 and odd N tail.
         (
             18,
