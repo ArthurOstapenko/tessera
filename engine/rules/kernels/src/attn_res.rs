@@ -3,7 +3,7 @@
 use crate::mean::{peel_mix_concat, strip_reshapes};
 use tessera_graph::{Op, Order, Stage, View};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, plain, writable};
-use tessera_lower::module::Target;
+use tessera_lower::module::{LANES, Target};
 use tessera_lower::{
     Arg, Draft, Extent, GUESS, Kernel, Knobs, Launch, Load, Shape, Step, T, Term, Tree, load_key,
 };
@@ -11,15 +11,14 @@ use tessera_lower::{
 /// One depth per lane in the score reduction.
 const MAX_PREV: usize = 31;
 const WIDE: usize = 4;
-const LANES: usize = 32;
 
-tessera_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "attn_res" as PlanTune;
     wide_warps = 16, knob 1..=32;
     wide_trips = 4, knob 1..=63;
 }
 
-tessera_registry::kernel_base! {
+tessera_lower::kernel_base! {
     abstract {
         // Kernel names for one and three queries.
         names: [&'static str; 2],

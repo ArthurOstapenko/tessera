@@ -3,15 +3,14 @@
 use tessera_graph::{Act, Op, Order, Stage, View};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
 use tessera_lower::{
-    Arg, Draft, GUESS, Kernel, Launch, Load, Shape, Step, T, Term, Tree, load_key,
+    Arg, Draft, GUESS, Kernel, Launch, Load, Shape, Step, T, Term, Tree, load_key, module::LANES,
 };
 
-const LANES: usize = 32;
 const CONCAT: usize = 0;
 const NORM: usize = 1;
 const BLEND: usize = 2;
 
-tessera_registry::kernel_base! {
+tessera_lower::kernel_base! {
     abstract {
         // Kernel names: RMS concat, gate with norm, gate.
         names: [&'static str; 3],

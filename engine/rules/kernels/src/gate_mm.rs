@@ -5,21 +5,21 @@ use tessera_graph::{Act, Op, Order, Stage};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
 use tessera_lower::{
     Arg, Compute, Draft, GUESS, Kernel, Launch, Load, Ops, Shape, Step, T, Term, Tree, load_key,
+    module::LANES,
 };
 
-const LANES: usize = 32;
 /// The text has one entry for each rank.
 const RANKS: [usize; 3] = [32, 64, 128];
 /// Fewer rows run faster unfused.
 const MIN_ROWS: usize = 2048;
 
-tessera_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "gate_mm" as PlanTune;
     min_rows = MIN_ROWS, knob 32..=8192;
     profile = 0, knob 0..=2;
 }
 
-tessera_registry::kernel_base! {
+tessera_lower::kernel_base! {
     abstract {
         name: &'static str,
         // One entry for each of `RANKS`.

@@ -5,7 +5,7 @@ use crate::norm::lane_norm::{
     RowCfg, RowSpec, rms_plus_one, row_body, row_launches, row_load, row_needs, row_shape, row_tag,
 };
 use tessera_graph::{Order, Stage};
-use tessera_lower::form::{F32_FORM, Load as Stored, plain, writable};
+use tessera_lower::form::{F32_FORM, Load as Stored, plain, plan_entry, writable};
 use tessera_lower::{Draft, Kernel, Launch, Load, Source, Step, T, Term, Tree, sites};
 
 /// Fused add + RMS norm over `rows` of `width`, one launch.
@@ -169,10 +169,7 @@ fn add_norm_source(k: &AddLaneNorm) -> Source {
     if k.save_sum {
         forms.push(k.sum_form.name());
     }
-    let entry = match forms.iter().all(|&f| f == "f32") {
-        true => format!("plan_{base}{tag}{grp}"),
-        false => format!("plan_{base}{tag}{grp}_{}", forms.join("_")),
-    };
+    let entry = plan_entry(&format!("{base}{tag}{grp}"), &forms);
     Source::named(body, entry)
 }
 

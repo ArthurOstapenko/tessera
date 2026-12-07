@@ -4,12 +4,11 @@ use crate::gate::{f32_only, peel_slice};
 use crate::norm::RowCfg;
 use tessera_graph::{Op, Order, Stage, View};
 use tessera_lower::form::{F32_FORM, Load as Stored};
-use tessera_lower::module::Target;
+use tessera_lower::module::{LANES, Target};
 use tessera_lower::{
     Arg, Compute, Draft, GUESS, Kernel, Launch, Load, Ops, Shape, Step, T, Term, Tree, load_key,
 };
 
-const LANES: usize = 32;
 const SMEM_B4N16: usize = 4672;
 const SMEM_B8N16: usize = 4528;
 const SMEM_B16N64: usize = 11_632;
@@ -18,7 +17,7 @@ const LARGE_MIN_ROWS: usize = 128;
 const MAX_SK_H: usize = 9;
 const TARGET_CTAS: usize = 144;
 
-tessera_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "gate_down" as PlanTune;
     small_max_rows = SMALL_F32_MAX_ROWS, knob 8..=64;
     large_min_rows = LARGE_MIN_ROWS, knob 9..=4096;
@@ -27,7 +26,7 @@ tessera_registry::knob_table! {
     splits, knob 1..=64, unset;
 }
 
-tessera_registry::kernel_base! {
+tessera_lower::kernel_base! {
     abstract {
         name: &'static str,
         // Small F32, mid MX8, and large MX8 entries.

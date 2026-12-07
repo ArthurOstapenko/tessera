@@ -4,16 +4,16 @@ use crate::argmax::u32_out;
 use tessera_graph::{Act, DimExpr, Op, Stage, View};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
 use tessera_lower::{
-    Arg, Draft, GUESS, Kernel, Launch, Load, Read, Shape, Step, T, Term, Tree, load_key, sites,
+    Arg, Draft, GUESS, Kernel, Launch, Load, Read, Shape, Step, T, Term, Tree, load_key,
+    module::LANES, sites,
 };
 
-const LANES: usize = 32;
 /// The fused head takes vocabularies of this width or more.
 const MIN_WIDTH: usize = 8192;
 const PART: usize = 0;
 const FIN: usize = 1;
 
-tessera_registry::kernel_base! {
+tessera_lower::kernel_base! {
     abstract {
         // Kernel names: chunk peaks, then their reduction.
         names: [&'static str; 2],

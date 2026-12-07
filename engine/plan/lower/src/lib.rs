@@ -39,7 +39,7 @@ pub use tessera_engine_settings::{Backend, ByBackend, Pick, Reads, Settings};
 pub use tessera_kernel_macro::Kernel;
 pub use tessera_mem::{Buffer, DType, Tensor, View};
 pub use tessera_platform::{Limits, LowerPlatform, Platform};
-pub use tessera_registry::{knob_table, module};
+pub use tessera_registry::{kernel_base, knob_table, module};
 pub use tessera_sim::{Cluster, Fit, Link, Tag, Zone, ZoneKind};
 pub use tessera_steps::{
     Arg, COMMIT, Collective, Extent, GUESS, Keeping, KeptInfo, Kernel, KernelRef, Launch, Loaded,

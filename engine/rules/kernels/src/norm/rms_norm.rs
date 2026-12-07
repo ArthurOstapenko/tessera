@@ -8,7 +8,7 @@ use super::{MAX_WARPS, RowCfg, peel_row_slice};
 use crate::{WIDE, per_row};
 use tessera_codegen::prelude::*;
 use tessera_graph::{Op, Order, Stage, View};
-use tessera_lower::form::{F32_FORM, Load as Stored, plain, writable};
+use tessera_lower::form::{F32_FORM, Load as Stored, plain, plan_entry, writable};
 use tessera_lower::{Draft, Kernel, Launch, Load, Source, Step, T, Term, ToArg, Tree, sites};
 
 /// One thread per row. Summing in order keeps batches alike.
@@ -300,10 +300,10 @@ fn pair_source(k: &PairRmsConcat) -> Source {
     let base = k.name();
     let tag = row_tag(k.width, k.block, k.warps, k.cache_trips, k.ahead, k.lanes);
     let st = if k.strided() { "_strided" } else { "" };
-    let entry = match (k.a_form.name(), k.b_form.name(), k.out_form.name()) {
-        ("f32", "f32", "f32") => format!("plan_{base}{tag}{st}"),
-        (a, b, o) => format!("plan_{base}{tag}{st}_{a}_{b}_{o}"),
-    };
+    let entry = plan_entry(
+        &format!("{base}{tag}{st}"),
+        &[k.a_form.name(), k.b_form.name(), k.out_form.name()],
+    );
     Source::named(body, entry)
 }
 

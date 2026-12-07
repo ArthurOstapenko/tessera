@@ -10,8 +10,6 @@ description = "Kernels and the lowering rules for each"
 tessera-codegen = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-lower = { workspace = true }
-tessera-registry = { workspace = true }
-tessera-work = { workspace = true }
 
 [dev-dependencies]
 tessera-run-device = { workspace = true }

@@ -9,7 +9,7 @@ use tessera_lower::{
 
 use crate::radix::{HIST_BINS, RADIX_MAX_K, RADIX_THREADS, RadixTopK};
 
-tessera_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "argmax" as ArgmaxTune;
     parts = 512, knob 1..=4096;
     chunk_min_width = 512, knob 1..=1_048_576;
@@ -704,7 +704,7 @@ const fn required(port: &Port) -> &'static [&'static str] {
     if bare || top { &["threads"] } else { &[] }
 }
 
-tessera_registry::kernel_base! {
+tessera_lower::kernel_base! {
     abstract {
         row: Entry,
         part: Entry,

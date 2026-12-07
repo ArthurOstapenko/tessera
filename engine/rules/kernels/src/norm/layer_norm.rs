@@ -6,7 +6,7 @@ use crate::norm::lane_norm::{
     RowCfg, RowSpec, row_body, row_launches, row_load, row_needs, row_shape, row_tag,
 };
 use tessera_graph::{Order, Stage};
-use tessera_lower::form::{F32_FORM, Load as Stored, plain, writable};
+use tessera_lower::form::{F32_FORM, Load as Stored, plain, plan_entry, writable};
 use tessera_lower::{Draft, Kernel, Launch, Load, Source, Step, T, Term, Tree};
 
 /// Fused center, RMS norm, optional residual add and bias.
@@ -186,10 +186,7 @@ fn ln_source(k: &LayerNorm) -> Source {
     if k.save_sum {
         forms.push(k.sum_form.name());
     }
-    let entry = match forms.iter().all(|&f| f == "f32") {
-        true => format!("plan_{base}{w_tag}{b_tag}{tag}"),
-        false => format!("plan_{base}{w_tag}{b_tag}{tag}_{}", forms.join("_")),
-    };
+    let entry = plan_entry(&format!("{base}{w_tag}{b_tag}{tag}"), &forms);
     Source::named(body, entry)
 }
 

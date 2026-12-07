@@ -2826,13 +2826,11 @@ dependencies = [
  "tessera-interp",
  "tessera-linear",
  "tessera-lower",
- "tessera-registry",
  "tessera-rule-cases",
  "tessera-run",
  "tessera-run-device",
  "tessera-testkit",
  "tessera-trace",
- "tessera-work",
 ]
 
 [[package]]

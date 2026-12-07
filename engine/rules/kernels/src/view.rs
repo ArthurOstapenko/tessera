@@ -3,11 +3,11 @@
 use tessera_codegen::kept::{self, Layout};
 use tessera_codegen::prelude::*;
 use tessera_graph::{DType, Op, View};
-use tessera_lower::form::{Load as Stored, plain, writable};
+use tessera_lower::form::{Load as Stored, plain, plan_entry, writable};
 use tessera_lower::kernels::Join;
 use tessera_lower::{Arg, Draft, Extent, Home, Kernel, Launch, Shape, Source, Step, T, Term, Tree};
 
-tessera_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "view";
     contiguous_tile = 128, knob 64..=256;
     dispatch_min_inner = 128, knob 32..=512;
@@ -154,10 +154,10 @@ fn strided_source(k: &Strided) -> Source {
     } else {
         ""
     };
-    let entry = match (k.in_form.name(), k.out_form.name()) {
-        ("f32", "f32") => format!("plan_strided{suffix}"),
-        (a, b) => format!("plan_strided{suffix}_{a}_{b}"),
-    };
+    let entry = plan_entry(
+        &format!("strided{suffix}"),
+        &[k.in_form.name(), k.out_form.name()],
+    );
     Source::named(strided_ir(k.in_form, k.out_form, k.wide, k.tile), entry)
 }
 

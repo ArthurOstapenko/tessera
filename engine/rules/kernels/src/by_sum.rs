@@ -6,7 +6,7 @@ use tessera_graph::{Order, Stage};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{Draft, Kernel, Needs, Source, T, Tree, sites};
 
-tessera_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "lane_sum";
     ahead = AHEAD as usize, knob 1..=16;
 }

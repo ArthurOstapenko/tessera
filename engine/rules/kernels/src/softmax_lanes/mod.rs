@@ -3,7 +3,7 @@
 use crate::{AHEAD, WIDE};
 use tessera_codegen::prelude::*;
 use tessera_graph::{Order, Stage};
-use tessera_lower::form::{Load as Stored, plain, writable};
+use tessera_lower::form::{Load as Stored, plain, plan_entry, writable};
 use tessera_lower::{
     Draft, Kernel, Launch, Load, Needs, Shape, Source, Step, T, ToArg, Tree, sites,
 };
@@ -346,10 +346,10 @@ fn softmax_source(k: &LaneSoftmax) -> Source {
         (true, _) => "_w4".into(),
         (false, _) => String::new(),
     };
-    let entry = match (k.x_form.name(), k.out_form.name()) {
-        ("f32", "f32") => format!("plan_{base}{mode}"),
-        (x, o) => format!("plan_{base}{mode}_{x}_{o}"),
-    };
+    let entry = plan_entry(
+        &format!("{base}{mode}"),
+        &[k.x_form.name(), k.out_form.name()],
+    );
     Source::named(body, entry)
 }
 

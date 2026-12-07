@@ -66,7 +66,7 @@ impl Default for RowCfg {
 
 macro_rules! norm_table {
     ($k:literal as $ty:ident) => {
-        tessera_registry::knob_table! {
+        tessera_lower::knob_table! {
             kernel $k as $ty;
             warps = WARPS as usize, knob 1..=32;
             wide_warps = MAX_WARPS as usize, knob 1..=32;

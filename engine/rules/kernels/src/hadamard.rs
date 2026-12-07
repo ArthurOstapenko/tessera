@@ -2,7 +2,7 @@
 
 use tessera_codegen::prelude::*;
 use tessera_graph::Stage;
-use tessera_lower::form::{Load as Stored, plain, writable};
+use tessera_lower::form::{Load as Stored, plain, plan_entry, writable};
 use tessera_lower::{Draft, Kernel, Needs, Source, T, Tree, sites};
 
 /// The block this kernel transforms.
@@ -162,10 +162,7 @@ fn hadamard_source(k: &Hadamard) -> Source {
         4 => hadamard_ir(lanes, k.x_form, k.out_form),
         _ => hadamard_pair_ir(lanes, levels, k.x_form, k.out_form),
     };
-    let entry = match (k.x_form.name(), k.out_form.name()) {
-        ("f32", "f32") => "plan_hadamard".to_string(),
-        (x, o) => format!("plan_hadamard_{x}_{o}"),
-    };
+    let entry = plan_entry("hadamard", &[k.x_form.name(), k.out_form.name()]);
     Source::named(body, entry)
 }
 

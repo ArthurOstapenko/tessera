@@ -3,7 +3,7 @@
 use crate::{AHEAD, WIDE};
 use tessera_codegen::prelude::*;
 use tessera_graph::{Op, Order, Stage, View};
-use tessera_lower::form::{F32_FORM, Load as Stored, plain, writable};
+use tessera_lower::form::{F32_FORM, Load as Stored, plain, plan_entry, writable};
 use tessera_lower::{
     Draft, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Term, ToArg, Tree, sites,
 };
@@ -783,10 +783,10 @@ fn norm_source(k: &LaneNorm) -> Source {
         String::new()
     };
     let st = if k.strided_in() { "_strided" } else { "" };
-    let entry = match (k.x_form.name(), k.w_form.name(), k.out_form.name()) {
-        ("f32", "f32", "f32") => format!("plan_{base}{tag}{grp}{st}"),
-        (x, w, o) => format!("plan_{base}{tag}{grp}{st}_{x}_{w}_{o}"),
-    };
+    let entry = plan_entry(
+        &format!("{base}{tag}{grp}{st}"),
+        &[k.x_form.name(), k.w_form.name(), k.out_form.name()],
+    );
     Source::named(body, entry)
 }
 

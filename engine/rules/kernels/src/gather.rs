@@ -7,7 +7,7 @@ use tessera_lower::form::{Load as Stored, writable};
 use tessera_lower::sites;
 use tessera_lower::{Arg, Draft, Kernel, Launch, Shape, Source, Step, T, Tree};
 
-tessera_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "gather";
     vector = 4, knob 1..=4;
 }

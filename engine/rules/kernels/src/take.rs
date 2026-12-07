@@ -2,7 +2,7 @@
 
 use tessera_codegen::prelude::*;
 use tessera_graph::{Op, Select};
-use tessera_lower::form::{Load as Stored, plain, writable};
+use tessera_lower::form::{Load as Stored, plain, plan_entry, writable};
 use tessera_lower::{Draft, Kernel, Source, T, Term, Tree};
 
 /// One thread per output. Ids past the row read zero.
@@ -48,10 +48,7 @@ pub struct Take {
 }
 
 fn take_source(k: &Take) -> Source {
-    let entry = match (k.x_form.name(), k.out_form.name()) {
-        ("f32", "f32") => "plan_take".into(),
-        (a, b) => format!("plan_take_{a}_{b}"),
-    };
+    let entry = plan_entry("take", &[k.x_form.name(), k.out_form.name()]);
     Source::named(take_ir(k.x_form, k.out_form), entry)
 }
 

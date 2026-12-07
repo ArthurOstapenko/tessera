@@ -31,9 +31,9 @@ mod view;
 pub use hadamard::{BLOCK, spin, spin_inline};
 pub use norm::rms_norm::RmsNorm;
 
-use tessera_lower::form::{Load as Stored, plain, writable};
+use tessera_lower::form::{Load as Stored, plain, plan_entry, writable};
 pub(crate) use tessera_lower::plan_target;
-use tessera_work::{Load, Ops};
+use tessera_lower::{Load, Ops};
 
 /// Coerces input and output forms to supported plain/writable float forms.
 pub(crate) fn io_pair(
@@ -45,10 +45,7 @@ pub(crate) fn io_pair(
 
 /// Unique entry name for a kernel specialized on `(in_form, out_form)`.
 pub(crate) fn io_name(base: &str, in_form: &dyn Stored, out_form: &dyn Stored) -> String {
-    match (in_form.name(), out_form.name()) {
-        ("f32", "f32") => format!("plan_{base}"),
-        (a, b) => format!("plan_{base}_{a}_{b}"),
-    }
+    plan_entry(base, &[in_form.name(), out_form.name()])
 }
 
 /// Elements one wide load brings a lane.

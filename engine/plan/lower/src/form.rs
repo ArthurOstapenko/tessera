@@ -330,6 +330,15 @@ pub fn writable(form: &'static dyn Load) -> &'static dyn Load {
     }
 }
 
+/// `plan_{stem}`, with the form names added unless all are f32.
+pub fn plan_entry(stem: &str, forms: &[&str]) -> String {
+    if forms.iter().all(|&f| f == "f32") {
+        format!("plan_{stem}")
+    } else {
+        format!("plan_{stem}_{}", forms.join("_"))
+    }
+}
+
 fn f32_name() -> String {
     "f32".into()
 }

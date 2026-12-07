@@ -3,10 +3,10 @@
 use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
-    Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Tree, load_key, sites,
+    Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Tree, load_key,
+    module::LANES, sites,
 };
 
-const LANES: usize = 32;
 const MAX_SPLITS: usize = 64;
 /// The route kernels take each smaller `k`.
 const MIN_K: usize = 33;
@@ -22,14 +22,14 @@ const SPLIT_WIDTH: usize = 2048;
 /// Tie words the load estimate counts.
 const TIE_WORDS: usize = 2048;
 
-tessera_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "fast_top_k" as PlanTune;
     target_ctas = TARGET_GROUPS, knob 1..=1024;
     splits, knob 1..=MAX_SPLITS as u64, dynamic;
     min_width = MIN_WIDTH, knob 1024..=1_048_576;
 }
 
-tessera_registry::kernel_base! {
+tessera_lower::kernel_base! {
     abstract {
         // Names for the histogram, filter, finish and row kernels.
         names: [&'static str; 4],

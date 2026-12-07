@@ -3,7 +3,7 @@
 use crate::io_name;
 use tessera_codegen::prelude::*;
 use tessera_graph::{DType, Op, Order, Pairs, Stage, View};
-use tessera_lower::form::{F32_FORM, Load as Stored, plain, writable};
+use tessera_lower::form::{F32_FORM, Load as Stored, plain, plan_entry, writable};
 use tessera_lower::module::LANES;
 use tessera_lower::{
     Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term, ToArg, Tree,
@@ -14,7 +14,7 @@ mod slice;
 
 use slice::{SliceRope, fused_slice};
 
-tessera_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "rope" as RopeTune;
     threads, knob 1..=1024, unset;
 }
@@ -429,10 +429,7 @@ fn norm_rope_source(k: &NormRope) -> Source {
         forms.push(k.w_form.name());
     }
     forms.push(k.out_form.name());
-    let entry = match forms.iter().all(|&f| f == "f32") {
-        true => format!("plan_{base}{tag}"),
-        false => format!("plan_{base}{tag}_{}", forms.join("_")),
-    };
+    let entry = plan_entry(&format!("{base}{tag}"), &forms);
     Source::named(body, entry)
 }
 
@@ -573,10 +570,7 @@ fn norm_rope4_source(k: &NormRope4) -> Source {
     if k.weighted {
         forms.push(k.w_form.name());
     }
-    let entry = match forms.iter().all(|&f| f == "f32") {
-        true => format!("plan_{base}"),
-        false => format!("plan_{base}_{}", forms.join("_")),
-    };
+    let entry = plan_entry(base, &forms);
     Source::named(body, entry)
 }
 
@@ -787,7 +781,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 
 tessera_lower::rule!("rope", propose);
 
-tessera_registry::kernel_base! {
+tessera_lower::kernel_base! {
     abstract {
         // Kernel names: halves, then adjacent pairs.
         names: [&'static str; 2],

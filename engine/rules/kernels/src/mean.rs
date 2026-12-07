@@ -5,7 +5,7 @@ use crate::norm::lane_norm::{
 };
 use tessera_codegen::prelude::*;
 use tessera_graph::{Op, Order, View};
-use tessera_lower::form::{Load as Stored, plain, writable};
+use tessera_lower::form::{Load as Stored, plain, plan_entry, writable};
 use tessera_lower::{Arg, Draft, Extent, Kernel, Launch, Load, Ops, Source, Step, T, Term, Tree};
 
 /// Elements handled per thread on the vectorized path.
@@ -164,10 +164,10 @@ fn mean_source(k: &Mean) -> Source {
     };
     let base = k.name();
     let tag = if wide { "_x4" } else { "" };
-    let entry = match (k.x_form.name(), k.w_form.name(), k.out_form.name()) {
-        ("f32", "f32", "f32") => format!("plan_{base}{tag}"),
-        (xf, wf, of) => format!("plan_{base}{tag}_{xf}_{wf}_{of}"),
-    };
+    let entry = plan_entry(
+        &format!("{base}{tag}"),
+        &[k.x_form.name(), k.w_form.name(), k.out_form.name()],
+    );
     Source::named(body, entry)
 }
 
@@ -326,10 +326,10 @@ fn mix_expand_source(k: &MixExpand) -> Source {
         (true, false) => "_x4",
         (false, _) => "",
     };
-    let entry = match (k.x_form.name(), k.w_form.name(), k.out_form.name()) {
-        ("f32", "f32", "f32") => format!("plan_mix_expand{tag}"),
-        (xf, wf, of) => format!("plan_mix_expand{tag}_{xf}_{wf}_{of}"),
-    };
+    let entry = plan_entry(
+        &format!("mix_expand{tag}"),
+        &[k.x_form.name(), k.w_form.name(), k.out_form.name()],
+    );
     Source::named(body, entry)
 }
 
@@ -467,10 +467,10 @@ fn mean_row_source(k: &MeanRow) -> Source {
         false => "w".into(),
     };
     let tag = if wide { "_x4" } else { "" };
-    let entry = match (k.x_form.name(), k.out_form.name()) {
-        ("f32", "f32") => format!("plan_mean_row_{mode}{tag}"),
-        (xf, of) => format!("plan_mean_row_{mode}{tag}_{xf}_{of}"),
-    };
+    let entry = plan_entry(
+        &format!("mean_row_{mode}{tag}"),
+        &[k.x_form.name(), k.out_form.name()],
+    );
     Source::named(body, entry)
 }
 

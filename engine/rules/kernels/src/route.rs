@@ -3,14 +3,14 @@
 use tessera_graph::{Op, Order, Select, Stage};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
 use tessera_lower::{
-    Arg, Compute, Draft, GUESS, Kernel, Launch, Load, Shape, Step, T, Term, Tree, load_key, sites,
+    Arg, Compute, Draft, GUESS, Kernel, Launch, Load, Shape, Step, T, Term, Tree, load_key,
+    module::LANES, sites,
 };
 
-const LANES: usize = 32;
 /// The standalone top-k declines wider rows.
 const TOPK_MAX_WIDTH: usize = 2048;
 
-tessera_registry::kernel_base! {
+tessera_lower::kernel_base! {
     abstract {
         // Kernel names for the router and the top-k.
         names: [&'static str; 2],
