@@ -82,6 +82,10 @@ impl<'a> View<'a> {
         Ok((self.base, name))
     }
 
+    pub(crate) fn file(&self) -> &'a File {
+        self.base
+    }
+
     pub(crate) fn verify_matrix(&self, stem: &str) -> Result<(), Error> {
         match self.qheal {
             Some(q) => q.ensure_dense(self.shard, self.base, stem),
@@ -611,6 +615,7 @@ fn check_dense(
     let ok = match rec.format {
         format::TRELLIS | format::ROWS => matches!(suffix, "suh" | "svh"),
         format::INT4 => suffix == "s4",
+        format::INT8 => suffix == "s8",
         format::MXFP8 | 8 => suffix == "e8m0",
         format::FP8_BLOCK | format::FP8_ROW => suffix == "scale",
         format::BF16 | format::FP32 | format::INT2 => false,

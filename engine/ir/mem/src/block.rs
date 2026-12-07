@@ -511,6 +511,9 @@ macro_rules! block_forms {
             (INT4_G128, "int4_g128", 7, F16, Nibble, 128, false, false, "`INT4_G32` with groups of 128."),
             (INT2_G32, "int2_g32", 17, F16, Crumb, 32, false, false, "Group-wise int2: an f16 scale, then 32 2-bit codes."),
             (INT2_G128, "int2_g128", 18, F16, Crumb, 128, false, false, "`INT2_G32` with groups of 128."),
+            (INT8_G16, "int8_g16", 49, F16, I8, 16, false, false, "Group-wise int8: an f16 scale, then 16 signed bytes."),
+            (INT8_G64, "int8_g64", 50, F16, I8, 64, false, false, "`INT8_G16` with groups of 64."),
+            (INT8_G128, "int8_g128", 51, F16, I8, 128, false, false, "`INT8_G16` with groups of 128."),
             (FP8_G128, "fp8_g128", 31, F32Scale, E4M3, 128, false, false, "Block fp8: an f32 scale, then 128 e4m3 codes."),
         }
     };
@@ -525,6 +528,17 @@ macro_rules! define_blocks {
 }
 
 crate::block_forms!(define_blocks);
+
+/// The int8 form with one f16 scale per `group` inputs.
+pub fn int8_group(group: usize) -> Option<&'static dyn Form> {
+    match group {
+        16 => Some(&INT8_G16),
+        32 => Some(&Q8_0),
+        64 => Some(&INT8_G64),
+        128 => Some(&INT8_G128),
+        _ => None,
+    }
+}
 
 /// Joins packed `NVFP4` tensors under one shared `f32` head.
 pub fn join_nvfp4(parts: &[Vec<u8>]) -> Vec<u8> {

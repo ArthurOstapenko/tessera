@@ -4,6 +4,7 @@ use super::pack::{e4m3_lut, fp8_row_bf16, fp8_row_g128, pack_blocks, pack_turned
 use super::qheal::View;
 use crate::file::{Error, File};
 use crate::offer::narrow;
+use std::collections::BTreeMap;
 use std::ops::Range;
 use tessera_engine::storage::Form;
 use tessera_engine::trellis::{self, Codebook};
@@ -19,6 +20,8 @@ pub(crate) const BF16: i64 = 6;
 pub(crate) const FP32: i64 = 7;
 pub(crate) const ROWS: i64 = 9;
 pub(crate) const INT2: i64 = 10;
+/// `int8 gG`: no legacy code, so only `matrices` names it.
+pub(crate) const INT8: i64 = 11;
 
 /// A matrix's record: format, shape, trellis width, sharded side.
 pub(crate) struct Record {
@@ -27,6 +30,8 @@ pub(crate) struct Record {
     pub(crate) inp: usize,
     pub(crate) k: u32,
     pub(crate) side: i64,
+    /// Inputs per int8 scale, else 0.
+    pub(crate) group: usize,
 }
 
 pub(crate) fn record(f: View<'_>, name: &str) -> Result<Record, Error> {
@@ -48,24 +53,111 @@ pub(crate) fn record(f: View<'_>, name: &str) -> Result<Record, Error> {
             bytes.len()
         )));
     }
-    let field = |i: usize| i64::from_le_bytes(chunks[i]);
-    let out = usize::try_from(field(1))
-        .map_err(|_| Error::Format(format!("{key}: invalid out {}", field(1))))?;
-    let inp = usize::try_from(field(2))
-        .map_err(|_| Error::Format(format!("{key}: invalid in {}", field(2))))?;
-    let k = u32::try_from(field(3))
-        .map_err(|_| Error::Format(format!("{key}: invalid width {}", field(3))))?;
-    let side = field(4);
+    let field = |i: usize| chunks.get(i).map_or(0, |c| i64::from_le_bytes(*c));
+    let desc: [i64; 9] = match described(f.file(), name)? {
+        Some(mut desc) => {
+            let differs = |&i: &usize| field(i) != 0 && field(i) != desc[i];
+            if let Some(i) = [0, 3, 4, 5, 6, 7].into_iter().find(differs) {
+                let (got, want) = (field(i), desc[i]);
+                return Err(Error::Format(format!("{key}: field {i} {got}, not {want}")));
+            }
+            (desc[1], desc[2]) = (field(1), field(2));
+            desc
+        }
+        None => std::array::from_fn(|i| if i < 8 { field(i) } else { 0 }),
+    };
+    let bad = |what: &str, v: i64| Error::Format(format!("{key}: invalid {what} {v}"));
+    let out = usize::try_from(desc[1]).map_err(|_| bad("out", desc[1]))?;
+    let inp = usize::try_from(desc[2]).map_err(|_| bad("in", desc[2]))?;
+    let k = u32::try_from(desc[3]).map_err(|_| bad("width", desc[3]))?;
+    let side = desc[4];
     if !(0..=2).contains(&side) {
-        return Err(Error::Format(format!("{key}: invalid side {side}")));
+        return Err(bad("side", side));
     }
+    let (format, group) = match desc[8] {
+        0 => (desc[0], 0),
+        g => (INT8, g as usize),
+    };
     Ok(Record {
-        format: field(0),
+        format,
         out,
         inp,
         k,
         side,
+        group,
     })
+}
+
+/// One `matrices` entry, before its strings are read.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Entry {
+    format: String,
+    side: String,
+    unit: Option<i64>,
+    rotation: Option<String>,
+    solve: String,
+}
+
+/// `name`'s legacy record fields, then int8 group, from `matrices`.
+fn described(f: &File, name: &str) -> Result<Option<[i64; 9]>, Error> {
+    let Some(raw) = f.meta("matrices") else {
+        return Ok(None);
+    };
+    let bad = |why: String| Error::Format(format!("matrices: {why}"));
+    let all: BTreeMap<String, Entry> = serde_json::from_str(raw).map_err(|e| bad(e.to_string()))?;
+    let held: Vec<&str> = f
+        .names()
+        .filter_map(|n| n.strip_suffix(".record"))
+        .collect();
+    if let Some(m) = held.iter().find(|m| !all.contains_key(**m)) {
+        return Err(bad(format!("{m} is not described")));
+    }
+    let rotations = f.meta("rotations").unwrap_or("attn_in,q_resid,mlp_in");
+    let mut found = None;
+    for (matrix, e) in all {
+        if !held.contains(&matrix.as_str()) {
+            return Err(bad(format!("{matrix} is not in the file")));
+        }
+        let desc = entry(e, rotations).ok_or_else(|| bad(format!("{matrix}: unknown value")))?;
+        found = found.or((matrix == name).then_some(desc));
+    }
+    Ok(found)
+}
+
+/// Position of `s` in `list`.
+fn pick(list: &[&str], s: &str) -> Option<i64> {
+    list.iter().position(|x| *x == s).map(|i| i as i64)
+}
+
+/// An entry as record fields and int8 group, if known.
+fn entry(e: Entry, rotations: &str) -> Option<[i64; 9]> {
+    let plain = [
+        "", "", "int4 g32", "mxfp8", "fp8 b128", "fp8 row", "bf16", "fp32",
+    ];
+    let (kind, arg) = e.format.split_once(' ').unwrap_or((&e.format, ""));
+    let num = |p: char| arg.strip_prefix(p)?.parse::<i64>().ok();
+    let k = num('k').filter(|k| (1..=8).contains(k));
+    let g = num('g').filter(|g| matches!(g, 16 | 32 | 64 | 128));
+    let (format, k, group) = match kind {
+        "trellis" => (TRELLIS, k?, 0),
+        "row-trellis" => (ROWS, k?, 0),
+        "int8" => (0, 0, g?),
+        _ => (pick(&plain[2..], &e.format)? + 2, 0, 0),
+    };
+    let side = pick(&["replicated", "out", "in"], &e.side)?;
+    let unit = match (side, e.unit) {
+        (0, None) => 0,
+        (1.., Some(u @ 1..)) => u,
+        _ => return None,
+    };
+    let rotation = match e.rotation.as_deref() {
+        None | Some("own") => 0,
+        Some(_) if !matches!(format, TRELLIS | ROWS) => return None,
+        Some(r) => pick(&rotations.split(',').collect::<Vec<_>>(), r)? + 1,
+    };
+    let solve = pick(&["rtn", "hessian", "copy"], &e.solve)? % 2;
+    Some([format, 0, 0, k, side, unit, rotation, solve, group])
 }
 
 pub(crate) fn halves(f: View<'_>, name: &str) -> Result<Vec<f32>, Error> {
@@ -192,18 +284,34 @@ pub(crate) fn dense_stored(r: &Record) -> crate::offer::Stored {
     match r.format {
         FP32 => Stored::F32,
         FP8_ROW if fp8_row_is_g128(r.out, r.inp) => Stored::Form(&block::FP8_G128),
-        format => block_form(format).map_or(Stored::BF16, Stored::Form),
+        _ => block_form(r).map_or(Stored::BF16, Stored::Form),
     }
 }
 
-/// The block form a format's planes join into.
-pub(crate) fn block_form(format: i64) -> Option<&'static dyn Form> {
-    match format {
+/// The block form a record's planes join into.
+pub(crate) fn block_form(r: &Record) -> Option<&'static dyn Form> {
+    match r.format {
         INT4 => Some(&block::INT4_G32),
         INT2 => Some(&block::INT2_G32),
+        INT8 => block::int8_group(r.group),
         MXFP8 => Some(&block::MXFP8),
         _ => None,
     }
+}
+
+/// Scale and code planes, bytes per group, and group size.
+fn planes(r: &Record) -> (&'static str, &'static str, [usize; 2], usize) {
+    match r.format {
+        INT4 => ("s4", "q4", [2, 16], 32),
+        INT2 => ("s2", "q2", [2, 8], 32),
+        INT8 => ("s8", "q8", [2, r.group], r.group),
+        _ => ("e8m0", "fp8", [1, 32], 32),
+    }
+}
+
+/// Whether the planes are stored by 128-input entry.
+fn by_entry(r: &Record) -> bool {
+    matches!(r.format, INT4 | INT8) && r.side == trellis::INPUT_SIDE as i64
 }
 
 /// Rows `first..first + count` of a block form matrix.
@@ -213,57 +321,69 @@ pub(crate) fn blocks(
     r: &Record,
     (first, count): (usize, usize),
 ) -> Result<Vec<u8>, Error> {
-    let (scale_part, code_part, scale_bytes, code_bytes) = match r.format {
-        INT4 => ("s4", "q4", 2, 16),
-        INT2 => ("s2", "q2", 2, 8),
-        _ => ("e8m0", "fp8", 1, 32),
-    };
-    if !r.inp.is_multiple_of(32) || first + count > r.out {
+    let (scale, code, bytes, group) = planes(r);
+    if r.format == INT8 {
+        int8_shapes(f, name, r)?;
+    }
+    if !r.inp.is_multiple_of(group) || first + count > r.out {
         return Err(Error::DType(format!("{name}: {count} rows of {}", r.inp)));
     }
     if count == 0 || r.inp == 0 {
         return Ok(Vec::new());
     }
-    let grouped = r.format == INT4 && r.side == trellis::INPUT_SIDE as i64;
-    let groups = r.inp / 32;
-    let (scales, codes, base_first) = if grouped {
-        (
-            f.bytes(&format!("{name}.{scale_part}"))?,
-            f.bytes(&format!("{name}.{code_part}"))?,
-            first,
-        )
-    } else {
-        (
-            f.bytes_at(
-                &format!("{name}.{scale_part}"),
-                (first * groups * scale_bytes) as u64,
-                Some((count * groups * scale_bytes) as u64),
-            )?,
-            f.bytes_at(
-                &format!("{name}.{code_part}"),
-                (first * groups * code_bytes) as u64,
-                Some((count * groups * code_bytes) as u64),
-            )?,
-            0,
-        )
+    let entry = by_entry(r).then_some(128 / group);
+    let groups = r.inp / group;
+    let read = |part: &str, each: usize| match entry {
+        Some(_) => f.bytes(&format!("{name}.{part}")),
+        None => f.bytes_at(
+            &format!("{name}.{part}"),
+            (first * groups * each) as u64,
+            Some((count * groups * each) as u64),
+        ),
     };
+    let (scales, codes) = (read(scale, bytes[0])?, read(code, bytes[1])?);
+    let bad = codes.contains(&0x80) || scales.as_chunks::<2>().0.iter().any(bad_scale);
+    if r.format == INT8 && bad {
+        return Err(Error::Format(format!("{name}: code -128 or a bad scale")));
+    }
+    let rows = (if entry.is_some() { first } else { 0 }, count);
     Ok(pack_blocks(
-        &scales,
-        &codes,
-        r.out,
-        groups,
-        scale_bytes,
-        code_bytes,
-        grouped,
-        (base_first, count),
+        &scales, &codes, r.out, groups, bytes, entry, rows,
     ))
+}
+
+/// An fp16 scale that is infinite, NaN or below zero.
+fn bad_scale(s: &[u8; 2]) -> bool {
+    let bits = u16::from_le_bytes(*s);
+    bits & 0x7C00 == 0x7C00 || bits > 0x8000
+}
+
+/// Checks `int8 gG` planes' dtypes and shapes against the record.
+fn int8_shapes(f: View<'_>, name: &str, r: &Record) -> Result<(), Error> {
+    let (g, by_in) = (r.group, by_entry(r));
+    if !r.inp.is_multiple_of(if by_in { 128 } else { g }) {
+        return Err(Error::Format(format!("{name}: in {} for int8 g{g}", r.inp)));
+    }
+    let (q, s) = match by_in {
+        true => ([r.inp / 128, r.out, 128], [r.inp / 128, r.out, 128 / g]),
+        false => ([r.out, r.inp, 0], [r.out, r.inp / g, 0]),
+    };
+    let dims = if by_in { 3 } else { 2 };
+    for (part, dtype, shape) in [("q8", "I8", q), ("s8", "F16", s)] {
+        let tensor = format!("{name}.{part}");
+        let got = (f.dtype(&tensor), f.shape(&tensor));
+        if got != (Some(dtype), Some(&shape[..dims])) {
+            return Err(Error::Format(format!("{tensor}: not {dtype} {shape:?}")));
+        }
+    }
+    Ok(())
 }
 
 /// A matrix in a format other than trellis, as `[out][in]`.
 pub(crate) fn plain(f: View<'_>, name: &str, r: &Record, format: i64) -> Result<Vec<f32>, Error> {
     let inp = r.inp;
     let fp8 = || f.bytes(&format!("{name}.fp8"));
-    if let Some(form) = block_form(format) {
+    if let Some(form) = block_form(r) {
         return Ok(form.unpack_all(&blocks(f, name, r, (0, r.out))?));
     }
     let lut = e4m3_lut();
@@ -333,9 +453,7 @@ fn packed_dense_with(
             };
             f.verify_matrix(matrix)?;
             match r.format {
-                fmt if block_form(fmt).is_some() => {
-                    blocks(f, matrix, &r, range.unwrap_or((0, r.out)))
-                }
+                _ if block_form(&r).is_some() => blocks(f, matrix, &r, range.unwrap_or((0, r.out))),
                 BF16 | FP32 => {
                     let (ext, width) = if r.format == BF16 {
                         ("bf16", 2u64)
@@ -595,12 +713,7 @@ pub(crate) fn verify_dense(base: &File, shard: &str, stem: &str) -> Result<(), E
     if rec.out == 0 || rec.inp == 0 {
         return Err(Error::Format(format!("{label}: empty matrix")));
     }
-    let is_int8 = rec.format == 0 && base.shape(&format!("{stem}.q8")).is_some();
-    let in_side = rec.side == trellis::INPUT_SIDE as i64
-        || (is_int8
-            && base
-                .shape(&format!("{stem}.q8"))
-                .is_some_and(|s| s.len() == 3));
+    let in_side = rec.side == trellis::INPUT_SIDE as i64;
     if in_side && matches!(rec.format, MXFP8 | FP8_BLOCK | FP8_ROW | BF16 | FP32 | ROWS) {
         return Err(Error::Format(format!(
             "{label}: invalid side=IN for format {}",
@@ -628,8 +741,9 @@ pub(crate) fn verify_dense(base: &File, shard: &str, stem: &str) -> Result<(), E
             let suh = base.bytes(&format!("{stem}.suh"))?;
             hash_blocks(base, &label, [(&codes, 128), (&svh, 128)], &suh, &want)?;
         }
-        INT4 => {
-            let (q, s) = (format!("{stem}.q4"), format!("{stem}.s4"));
+        INT4 | INT8 => {
+            let (s, q, _, _) = planes(&rec);
+            let (q, s) = (format!("{stem}.{q}"), format!("{stem}.{s}"));
             hash_blocks(base, &label, [(&q, step), (&s, step)], &[], &want)?;
         }
         MXFP8 => {
@@ -657,10 +771,6 @@ pub(crate) fn verify_dense(base: &File, shard: &str, stem: &str) -> Result<(), E
                 h.update(&slice_dim0(base, &data, 128 * idx, 128 * (idx + 1))?);
                 check_sum(&label, idx, h.finish(), exp)?;
             }
-        }
-        0 if is_int8 => {
-            let (q, s) = (format!("{stem}.q8"), format!("{stem}.s8"));
-            hash_blocks(base, &label, [(&q, step), (&s, step)], &[], &want)?;
         }
         other => {
             return Err(Error::Format(format!(

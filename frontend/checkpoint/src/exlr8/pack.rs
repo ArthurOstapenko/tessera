@@ -16,15 +16,13 @@ pub(crate) fn e4m3_lut() -> &'static [f32; 256] {
 }
 
 /// Packs rows `first..first + count` of block scales and codes.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn pack_blocks(
     scales: &[u8],
     codes: &[u8],
     out_total: usize,
     groups: usize,
-    scale_bytes: usize,
-    code_bytes: usize,
-    grouped: bool,
+    [scale_bytes, code_bytes]: [usize; 2],
+    entry: Option<usize>,
     (first, count): (usize, usize),
 ) -> Vec<u8> {
     let blk = scale_bytes + code_bytes;
@@ -34,9 +32,9 @@ pub(crate) fn pack_blocks(
         for (ri, dst_row) in dst.chunks_exact_mut(row_bytes).enumerate() {
             let o = first + row_off + ri;
             for (g, slot) in dst_row.chunks_exact_mut(blk).enumerate() {
-                let at = match grouped {
-                    true => (g / 4 * out_total + o) * 4 + g % 4,
-                    false => o * groups + g,
+                let at = match entry {
+                    Some(e) => (g / e * out_total + o) * e + g % e,
+                    None => o * groups + g,
                 };
                 let (s_dst, c_dst) = slot.split_at_mut(scale_bytes);
                 s_dst.copy_from_slice(&scales[at * scale_bytes..(at + 1) * scale_bytes]);

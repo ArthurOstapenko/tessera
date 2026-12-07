@@ -1,14 +1,15 @@
 //! Tests single-file safetensors manifests, qheal overrides and checksums.
 
+use super::format;
+use super::qheal::View;
 use crate::exlr8::{self, Release};
-use crate::exlr8_fixture::write_meta;
 use crate::exlr8_fixture::{
     Tensor, bf16_bytes, floats, halves, i64s, make_qheal_release, ramp, record, serve, serve_with,
-    u64s, write, write_qheal, xxh64,
+    sum_u64, u64s, write, write_meta, write_qheal, xxh64,
 };
-use crate::{File, Offer};
+use crate::{File, Offer, Stored};
 use std::path::Path;
-use tessera_engine::block::{INT4_G32, MXFP8};
+use tessera_engine::block::{INT4_G32, INT8_G64, MXFP8, Q8_0};
 use tessera_engine::storage::Form;
 use tessera_engine::trellis;
 
@@ -107,11 +108,13 @@ fn check_qheal_dense(dir: &Path) {
         ("model.embed_tokens.weight", 2.0),
     ] {
         let want = scaled(name, factor);
-        let packed = Offer::packed(&healed, name).unwrap();
         let want_b = bf16_bytes(&want);
-        assert_eq!(packed, want_b, "{name}");
-        let row = Offer::packed_rows(&healed, name, (1, 1)).unwrap();
-        assert_eq!(row, &want_b[want_b.len() / 2..], "{name} row");
+        assert_eq!(Offer::packed(&healed, name).unwrap(), want_b, "{name}");
+        assert_eq!(
+            Offer::packed_rows(&healed, name, (1, 1)).unwrap(),
+            &want_b[want_b.len() / 2..],
+            "{name} row"
+        );
     }
     // Switching back to a JSON manifest clears qheal overrides.
     let reset = healed.manifest("bit225").unwrap();
@@ -125,21 +128,16 @@ fn check_qheal_dense(dir: &Path) {
 fn check_qheal_single(dir: &Path) {
     let key = "model.language_model.layers.0.norm.weight";
     let f3 = |k, v: &[f32]| (k, "F32", vec![v.len()], floats(v));
-    write(
-        &dir.join("dense/exlr8-dense.safetensors"),
-        &[f3(key, &[1.0, 2.0])],
-    );
-    write(
-        &dir.join("dense/exlr8-vocab.safetensors"),
-        &[f3("norm.weight", &[1.0])],
-    );
+    let (d, v) = ([f3(key, &[1.0, 2.0])], [f3("norm.weight", &[1.0])]);
+    write(&dir.join("dense/exlr8-dense.safetensors"), &d);
+    write(&dir.join("dense/exlr8-vocab.safetensors"), &v);
     let m = dir.join("manifests/exlr8-manifest-m.safetensors");
     let meta = [("format", "exlr8-v4-manifest"), ("manifest", "{}")];
-    let ts = [
+    let ov = [
         f3("dense.L000.norm.weight", &[5.0, 6.0]),
         f3("vocab.norm.weight", &[7.0]),
     ];
-    write_meta(&m, &meta, &ts);
+    write_meta(&m, &meta, &ov);
     let rel = exlr8::open_manifest(dir, None).unwrap();
     assert_eq!(rel.floats(key).unwrap(), [5.0, 6.0]);
     assert_eq!(rel.floats("model.norm.weight").unwrap(), [7.0]);
@@ -166,14 +164,12 @@ fn check_whole_manifest(dir: &Path) {
         write_meta(&p, &meta, ts);
         p
     };
-    let ok = put(
-        "m",
-        &[
-            bf("dense.L000.norm.weight", &[3.0, 4.0]),
-            bf("vocab.model.llm.norm.weight", &[5.0, 6.0]),
-            f3("vocab.model.llm.attn_res.output_query", &[7.0, 8.0]),
-        ],
-    );
+    let ok_ts = [
+        bf("dense.L000.norm.weight", &[3.0, 4.0]),
+        bf("vocab.model.llm.norm.weight", &[5.0, 6.0]),
+        f3("vocab.model.llm.attn_res.output_query", &[7.0, 8.0]),
+    ];
+    let ok = put("m", &ok_ts);
     let rel = Release::open(dir).manifest("m").unwrap();
     assert_eq!(rel.floats(l).unwrap(), [3.0, 4.0]);
     assert_eq!(rel.floats(n).unwrap(), [5.0, 6.0]);
@@ -190,51 +186,42 @@ fn check_whole_manifest(dir: &Path) {
         bf("vocab.model.llm.layers.0.norm.weight", &[5.0, 6.0]),
     ];
     bad("dup", &dup, "duplicate manifest override");
-    for (name, key, msg) in [
+    let ne = "not an eligible";
+    let misses = [
         (
             "miss",
             "vocab.missing.weight",
             "absent from model-nonexperts.safetensors",
         ),
-        ("err", "vocab.model.llm.layers.0.err_k", "not an eligible"),
-        (
-            "held",
-            "vocab.model.llm.layers.0.heldout_tokens",
-            "not an eligible",
-        ),
-        ("pad", "vocab.model.llm.layers.0.__pad0", "not an eligible"),
-    ] {
+        ("err", "vocab.model.llm.layers.0.err_k", ne),
+        ("held", "vocab.model.llm.layers.0.heldout_tokens", ne),
+        ("pad", "vocab.model.llm.layers.0.__pad0", ne),
+    ];
+    for (name, key, msg) in misses {
         bad(name, &[f3(key, &[1.0])], msg);
     }
 }
 
 fn check_qheal_remote(dir: &Path) {
+    let f = "exlr8-v4-manifest";
     let pad = "x".repeat(70_000);
-    let big_json =
-        format!(r#"{{"format":"exlr8-v4-manifest","note":"{pad}","dense":{{"0":{{"q":3}}}}}}"#);
-    write_qheal(
-        dir,
-        "big",
-        &[("format", "exlr8-v4-manifest"), ("manifest", &big_json)],
-        &[("vocab.norm.weight", "BF16", vec![4], bf16_bytes(&[4.0; 4]))],
-    );
-    let nan = [0xC0u8, 0x7F].repeat(4);
+    let big_json = format!(r#"{{"format":"{f}","note":"{pad}","dense":{{"0":{{"q":3}}}}}}"#);
+    let b4 = [("vocab.norm.weight", "BF16", vec![4], bf16_bytes(&[4.0; 4]))];
+    write_qheal(dir, "big", &[("format", f), ("manifest", &big_json)], &b4);
+    let nan = [(
+        "vocab.norm.weight",
+        "BF16",
+        vec![4],
+        [0xC0u8, 0x7F].repeat(4),
+    )];
     write_qheal(
         dir,
         "rnan",
-        &[
-            ("format", "exlr8-v4-manifest"),
-            ("manifest", r#"{"dense":{"0":{"q":3}}}"#),
-        ],
-        &[("vocab.norm.weight", "BF16", vec![4], nan)],
+        &[("format", f), ("manifest", r#"{"dense":{"0":{"q":3}}}"#)],
+        &nan,
     );
     std::fs::write(dir.join("manifests/exlr8-manifest-rdup.json"), "{}").unwrap();
-    write_qheal(
-        dir,
-        "rdup",
-        &[("format", "exlr8-v4-manifest"), ("manifest", "{}")],
-        &[],
-    );
+    write_qheal(dir, "rdup", &[("format", f), ("manifest", "{}")], &[]);
     let (base, server) = serve(dir.to_path_buf());
     let qh = Release::from_url(&base).manifest("qh225").unwrap();
     assert_eq!(qh.floats("model.norm.weight").unwrap(), [3.0; 4]);
@@ -318,58 +305,72 @@ fn serve_faulty_remote(
 
 /// Remote reads reject bad ranges, oversized bodies, and huge headers.
 fn check_remote_range_faults(dir: &Path) {
-    let overlay_cases = [
-        ("wrong_span", RemoteFault::WrongSpan, "wrong Content-Range"),
+    use RemoteFault as F;
+    let cases = [
+        (
+            "wrong_span",
+            "qh225",
+            true,
+            F::WrongSpan,
+            "wrong Content-Range",
+        ),
         (
             "missing_range",
-            RemoteFault::MissingRange,
+            "qh225",
+            true,
+            F::MissingRange,
             "missing Content-Range",
         ),
-        ("over_len", RemoteFault::OverLength, "Content-Length"),
+        ("over_len", "qh225", true, F::OverLength, "Content-Length"),
         (
             "over_stream",
-            RemoteFault::OverStream,
+            "qh225",
+            true,
+            F::OverStream,
             "oversized byte range",
         ),
-    ];
-    for (tag, fault, want) in overlay_cases {
-        let (base, srv) = serve_faulty_remote(dir.to_path_buf(), fault);
-        let qh = Release::from_url(&base).manifest("qh225").unwrap();
-        let err = qh.floats("model.norm.weight").unwrap_err();
-        assert!(err.to_string().contains(want), "{tag}: {err}");
-        let _ = ureq::get(&format!("{base}/stop")).call();
-        srv.join().unwrap();
-    }
-    let open_cases = [
         (
             "short_cont",
             "big",
-            RemoteFault::ShortContinuation,
+            false,
+            F::ShortContinuation,
             "short byte range",
         ),
         (
             "cont_oob",
             "big",
-            RemoteFault::ContinuationOob,
+            false,
+            F::ContinuationOob,
             "lies outside the file",
         ),
         (
             "huge_known",
             "qh225",
-            RemoteFault::HugeKnownTotal,
+            false,
+            F::HugeKnownTotal,
             "header in 64 bytes",
         ),
         (
             "huge_star",
             "qh225",
-            RemoteFault::HugeUnknownTotal,
+            false,
+            F::HugeUnknownTotal,
             "remote header too large",
         ),
     ];
-    for (tag, name, fault, want) in open_cases {
+    for (tag, name, read, fault, want) in cases {
         let (base, srv) = serve_faulty_remote(dir.to_path_buf(), fault);
-        let err = Release::from_url(&base).manifest(name).err().expect(tag);
-        assert!(err.to_string().contains(want), "{tag}: {err}");
+        let err = if read {
+            let qh = Release::from_url(&base).manifest(name).unwrap();
+            qh.floats("model.norm.weight").unwrap_err().to_string()
+        } else {
+            Release::from_url(&base)
+                .manifest(name)
+                .err()
+                .expect(tag)
+                .to_string()
+        };
+        assert!(err.contains(want), "{tag}: {err}");
         let _ = ureq::get(&format!("{base}/stop")).call();
         srv.join().unwrap();
     }
@@ -401,235 +402,103 @@ fn check_qheal_bad(dir: &Path) {
     let err = Release::open(&dup_dir).manifest("a").err().unwrap();
     assert!(err.to_string().contains("ambiguous manifest"), "{err}");
     let vnorm = ("vocab.norm.weight", "BF16", vec![4], bf16_bytes(&[1.0; 4]));
-    type Pairs<'a> = &'a [(&'a str, &'a str)];
-    let bad_meta: &[(&str, Pairs<'_>, &str)] = &[
+    let (f, vj, m) = ("exlr8-v4-manifest", valid_json, "manifest");
+    let bad_meta: &[(&[(&str, &str)], &str)] = &[
+        (&[("format", "exlr8-v4"), (m, "{}")], f),
+        (&[("format", f)], "missing 'manifest'"),
+        (&[("format", f), (m, "")], "missing 'manifest'"),
+        (&[("format", f), (m, "[]")], "JSON object"),
         (
-            "m1",
-            &[("format", "exlr8-v4"), ("manifest", "{}")],
-            "exlr8-v4-manifest",
-        ),
-        (
-            "m2",
-            &[("format", "exlr8-v4-manifest")],
-            "missing 'manifest'",
-        ),
-        (
-            "m3",
-            &[("format", "exlr8-v4-manifest"), ("manifest", "")],
-            "missing 'manifest'",
-        ),
-        (
-            "m4",
-            &[("format", "exlr8-v4-manifest"), ("manifest", "[]")],
-            "JSON object",
-        ),
-        (
-            "m5",
-            &[
-                ("format", "exlr8-v4-manifest"),
-                ("manifest", valid_json),
-                ("name", "other"),
-            ],
+            &[("format", f), (m, vj), ("name", "other")],
             "manifest name",
         ),
         (
-            "m6",
-            &[
-                ("format", "exlr8-v4-manifest"),
-                ("manifest", valid_json),
-                ("set_id", "bad"),
-            ],
+            &[("format", f), (m, vj), ("set_id", "bad")],
             "manifest set_id",
         ),
         (
-            "m7",
-            &[
-                ("format", "exlr8-v4-manifest"),
-                ("manifest", "{}"),
-                ("slices", "[]"),
-            ],
+            &[("format", f), (m, "{}"), ("slices", "[]")],
             "slices metadata",
         ),
         (
-            "m8",
-            &[
-                ("format", "exlr8-v4-manifest"),
-                ("manifest", "{}"),
-                ("slices", "{"),
-            ],
+            &[("format", f), (m, "{}"), ("slices", "{")],
             "slices metadata",
         ),
     ];
-    for &(name, meta, want) in bad_meta {
-        check_err(name, meta, std::slice::from_ref(&vnorm), want);
+    for (i, &(meta, want)) in bad_meta.iter().enumerate() {
+        check_err(&format!("m{i}"), meta, std::slice::from_ref(&vnorm), want);
     }
-    for (i, key) in [
+    let b4 = bf16_bytes(&[1.0; 4]);
+    let ns = [
         "unknown.foo",
         "dense.L0.norm.weight",
         "dense.L000.",
         "vocab.",
         "extra.aux.",
         "slices.tpX.k4.rank0.L000.chan",
-    ]
-    .iter()
-    .enumerate()
-    {
+    ];
+    for (i, &k) in ns.iter().enumerate() {
+        let t = [(k, "BF16", vec![4], b4.clone())];
         check_err(
             &format!("ns{i}"),
             &ok_meta,
-            &[(key, "BF16", vec![4], bf16_bytes(&[1.0; 4]))],
+            &t,
             "invalid manifest tensor namespace",
         );
     }
-    let bad_floats: &[(&str, &str, Vec<usize>, Vec<u8>)] = &[
-        (
-            "extra.aux.aux.norm.weight",
-            "F32",
-            vec![2],
-            floats(&[f32::NAN, 1.0]),
-        ),
-        (
-            "extra.aux.aux.norm.weight",
-            "F32",
-            vec![2],
-            floats(&[f32::INFINITY, 1.0]),
-        ),
-        (
-            "dense.L000.tr.suh",
-            "F16",
-            vec![128],
-            [0x00u8, 0x7E].repeat(128),
-        ),
-        (
-            "dense.L000.tr.suh",
-            "F16",
-            vec![128],
-            [0x00u8, 0x7C].repeat(128),
-        ),
-        (
-            "vocab.norm.weight",
-            "BF16",
-            vec![4],
-            [0xC0u8, 0x7F].repeat(4),
-        ),
-        (
-            "vocab.norm.weight",
-            "BF16",
-            vec![4],
-            [0x80u8, 0x7F].repeat(4),
-        ),
+    let (nf, ne) = ("non-finite", "not an eligible");
+    let (e, s, v) = (
+        "extra.aux.aux.norm.weight",
+        "slices.tp2.k4.rank0.L000.f8",
+        "vocab.norm.weight",
+    );
+    let (f4, suh) = (floats(&[1.0; 4]), "dense.L000.tr.suh");
+    let cases = vec![
+        (e, "F32", vec![2], floats(&[f32::NAN, 1.0]), nf),
+        (e, "F32", vec![2], floats(&[f32::INFINITY, 1.0]), nf),
+        (suh, "F16", vec![128], [0, 0x7E].repeat(128), nf),
+        (suh, "F16", vec![128], [0, 0x7C].repeat(128), nf),
+        (v, "BF16", vec![4], [0xC0, 0x7F].repeat(4), nf),
+        (v, "BF16", vec![4], [0x80, 0x7F].repeat(4), nf),
         (
             "slices.tp2.k4.rank0.L000.chan",
             "F16",
             vec![2],
-            [0x00u8, 0x7E].repeat(2),
+            [0, 0x7E].repeat(2),
+            nf,
         ),
-        (
-            "slices.tp2.k4.rank0.L000.f8",
-            "F8_E4M3",
-            vec![2],
-            vec![0x7F, 0x00],
-        ),
-        (
-            "slices.tp2.k4.rank0.L000.f8",
-            "F8_E5M2",
-            vec![2],
-            vec![0x7C, 0x00],
-        ),
-    ];
-    for (i, (k, dt, sh, b)) in bad_floats.iter().enumerate() {
-        check_err(
-            &format!("nf{i}"),
-            &ok_meta,
-            &[(k, dt, sh.clone(), b.clone())],
-            "non-finite",
-        );
-    }
-    let bad_targets = [
+        (s, "F8_E4M3", vec![2], vec![0x7F, 0], nf),
+        (s, "F8_E5M2", vec![2], vec![0x7C, 0], nf),
         (
             "dense.L000.tr.trellis",
             "U8",
             vec![1, 4096],
             vec![0; 4096],
-            "not an eligible",
+            ne,
         ),
         (
             "dense.L000.q.k3.trellis.pmcgx",
             "U8",
             vec![1, 6144],
             vec![0; 6144],
-            "not an eligible",
+            ne,
         ),
-        (
-            "dense.L000.i4.q4",
-            "U8",
-            vec![2, 32],
-            vec![0; 64],
-            "not an eligible",
-        ),
-        (
-            "dense.L000.mx.fp8",
-            "U8",
-            vec![2, 64],
-            vec![0; 128],
-            "not an eligible",
-        ),
-        (
-            "dense.L000.raw.bf16",
-            "BF16",
-            vec![2, 2],
-            bf16_bytes(&[1.0; 4]),
-            "not an eligible",
-        ),
-        (
-            "dense.L000.raw32.fp32",
-            "F32",
-            vec![2, 2],
-            floats(&[1.0; 4]),
-            "not an eligible",
-        ),
+        ("dense.L000.i4.q4", "U8", vec![2, 32], vec![0; 64], ne),
+        ("dense.L000.mx.fp8", "U8", vec![2, 64], vec![0; 128], ne),
+        ("dense.L000.raw.bf16", "BF16", vec![2, 2], b4.clone(), ne),
+        ("dense.L000.raw32.fp32", "F32", vec![2, 2], f4.clone(), ne),
         (
             "dense.L000.tr.record",
             "I64",
             vec![8],
             record(1, 128, 128, 1),
-            "not an eligible",
+            ne,
         ),
-        (
-            "dense.L000.tr.checksum",
-            "U64",
-            vec![1],
-            vec![0; 8],
-            "not an eligible",
-        ),
-        (
-            "dense.L000.signs.in",
-            "I8",
-            vec![4],
-            vec![1; 4],
-            "not an eligible",
-        ),
-        (
-            "dense.L000.err_gate",
-            "F32",
-            vec![1],
-            floats(&[0.0]),
-            "not an eligible",
-        ),
-        (
-            "dense.L000.heldout_tokens",
-            "I32",
-            vec![1],
-            vec![0; 4],
-            "not an eligible",
-        ),
-        (
-            "dense.L000.__pad.0",
-            "U8",
-            vec![8],
-            vec![0; 8],
-            "not an eligible",
-        ),
+        ("dense.L000.tr.checksum", "U64", vec![1], vec![0; 8], ne),
+        ("dense.L000.signs.in", "I8", vec![4], vec![1; 4], ne),
+        ("dense.L000.err_gate", "F32", vec![1], floats(&[0.0]), ne),
+        ("dense.L000.heldout_tokens", "I32", vec![1], vec![0; 4], ne),
+        ("dense.L000.__pad.0", "U8", vec![8], vec![0; 8], ne),
         (
             "dense.L000.q.k2.suh",
             "F16",
@@ -641,43 +510,22 @@ fn check_qheal_bad(dir: &Path) {
             "vocab.missing.weight",
             "BF16",
             vec![4],
-            bf16_bytes(&[1.0; 4]),
+            b4.clone(),
             "absent from",
         ),
+        (v, "F32", vec![4], f4, "expected BF16"),
         (
-            "vocab.norm.weight",
-            "F32",
-            vec![4],
-            floats(&[1.0; 4]),
-            "expected BF16",
-        ),
-        (
-            "vocab.norm.weight",
+            v,
             "BF16",
             vec![2],
             bf16_bytes(&[1.0; 2]),
             "expected BF16 [4]",
         ),
+        ("dense.L099.norm.weight", "BF16", vec![4], b4, "checkpoint"),
     ];
-    for (i, (k, dt, sh, b, want)) in bad_targets.iter().enumerate() {
-        check_err(
-            &format!("bt{i}"),
-            &ok_meta,
-            &[(k, dt, sh.clone(), b.clone())],
-            want,
-        );
+    for (i, (k, dt, sh, b, want)) in cases.into_iter().enumerate() {
+        check_err(&format!("c{i}"), &ok_meta, &[(k, dt, sh, b)], want);
     }
-    check_err(
-        "absent_shard",
-        &ok_meta,
-        &[(
-            "dense.L099.norm.weight",
-            "BF16",
-            vec![4],
-            bf16_bytes(&[1.0; 4]),
-        )],
-        "checkpoint",
-    );
 }
 
 fn flip_tensor_byte(path: &Path, tensor: &str) {
@@ -723,56 +571,46 @@ fn check_corrupt_base(dir: &Path) {
         assert!(err.to_string().contains("base checksum"), "{name}: {err}");
     }
     // Missing base checksum on an overridden matrix must fail too.
+    let empty = [("format", "exlr8-v4-manifest"), ("manifest", "{}")];
     let d2 = dir.join("missing_ck");
-    write(
-        &d2.join("dense/exlr8-vocab.safetensors"),
-        &[
-            ("embed_tokens.record", "I64", vec![8], record(5, 2, 4, 1)),
-            ("embed_tokens.fp8", "U8", vec![2, 4], ramp(8, 3)),
-            ("embed_tokens.scale", "F32", vec![2], floats(&[1.0, 2.0])),
-        ],
-    );
-    write_qheal(
-        &d2,
-        "qh",
-        &[("format", "exlr8-v4-manifest"), ("manifest", "{}")],
-        &[(
-            "vocab.embed_tokens.scale",
-            "F32",
-            vec![2],
-            floats(&[2.0, 4.0]),
-        )],
-    );
-    let r = Release::open(&d2).manifest("qh").unwrap();
-    let err = r.floats("model.embed_tokens.weight").unwrap_err();
+    let v2 = [
+        ("embed_tokens.record", "I64", vec![8], record(5, 2, 4, 1)),
+        ("embed_tokens.fp8", "U8", vec![2, 4], ramp(8, 3)),
+        ("embed_tokens.scale", "F32", vec![2], floats(&[1.0, 2.0])),
+    ];
+    write(&d2.join("dense/exlr8-vocab.safetensors"), &v2);
+    let o2 = [(
+        "vocab.embed_tokens.scale",
+        "F32",
+        vec![2],
+        floats(&[2.0, 4.0]),
+    )];
+    write_qheal(&d2, "qh", &empty, &o2);
+    let err = Release::open(&d2)
+        .manifest("qh")
+        .unwrap()
+        .floats("model.embed_tokens.weight")
+        .unwrap_err();
     assert!(err.to_string().contains("missing base checksum"), "{err}");
     // Multi-block matrix catches block 1 corruption on row 0.
-    let d3 = dir.join("multi_block");
-    let rows = 130usize;
-    let fp8 = ramp(rows * 4, 5);
-    let scales = floats(&vec![1.0; rows]);
+    let (d3, rows) = (dir.join("multi_block"), 130usize);
+    let (fp8, scales) = (ramp(rows * 4, 5), floats(&vec![1.0; rows]));
     let b0 = xxh64(&[&fp8[..128 * 4], &scales[..128 * 4]]);
     let b1 = xxh64(&[&fp8[128 * 4..], &scales[128 * 4..]]);
-    write(
-        &d3.join("dense/exlr8-vocab.safetensors"),
-        &[
-            ("embed_tokens.record", "I64", vec![8], record(5, rows, 4, 1)),
-            ("embed_tokens.checksum", "U64", vec![2], u64s(&[b0, b1 ^ 1])),
-            ("embed_tokens.fp8", "U8", vec![rows, 4], fp8),
-            ("embed_tokens.scale", "F32", vec![rows], scales),
-        ],
-    );
-    write_qheal(
-        &d3,
-        "qh",
-        &[("format", "exlr8-v4-manifest"), ("manifest", "{}")],
-        &[(
-            "vocab.embed_tokens.scale",
-            "F32",
-            vec![rows],
-            floats(&vec![2.0; rows]),
-        )],
-    );
+    let v3 = [
+        ("embed_tokens.record", "I64", vec![8], record(5, rows, 4, 1)),
+        ("embed_tokens.checksum", "U64", vec![2], u64s(&[b0, b1 ^ 1])),
+        ("embed_tokens.fp8", "U8", vec![rows, 4], fp8),
+        ("embed_tokens.scale", "F32", vec![rows], scales),
+    ];
+    write(&d3.join("dense/exlr8-vocab.safetensors"), &v3);
+    let o3 = [(
+        "vocab.embed_tokens.scale",
+        "F32",
+        vec![rows],
+        floats(&vec![2.0; rows]),
+    )];
+    write_qheal(&d3, "qh", &empty, &o3);
     let r3 = Release::open(&d3).manifest("qh").unwrap();
     let err = Offer::packed_rows(&r3, "model.embed_tokens.weight", (0, 1)).unwrap_err();
     assert!(err.to_string().contains("block 1: base checksum"), "{err}");
@@ -780,6 +618,7 @@ fn check_corrupt_base(dir: &Path) {
 
 /// Malformed base `.record` tensors return format errors without panicking.
 fn check_malformed_record(dir: &Path) {
+    let empty = [("format", "exlr8-v4-manifest"), ("manifest", "{}")];
     let cases: [(Tensor<'_>, &str); 4] = [
         (
             ("short", "I64", vec![3], i64s(&[1, 128, 128])),
@@ -797,23 +636,15 @@ fn check_malformed_record(dir: &Path) {
     ];
     for ((tag, dt, sh, bytes), want) in cases {
         let sub = dir.join(format!("rec_{tag}"));
-        write(
-            &sub.join("dense/exlr8-vocab.safetensors"),
-            &[("norm.weight", "F32", vec![1], floats(&[1.0]))],
-        );
-        write(
-            &sub.join("dense/exlr8-dense-000.safetensors"),
-            &[
-                ("tr.record", dt, sh, bytes),
-                ("tr.suh", "F16", vec![128], halves(&[0.5; 128])),
-            ],
-        );
-        write_qheal(
-            &sub,
-            "qh",
-            &[("format", "exlr8-v4-manifest"), ("manifest", "{}")],
-            &[("dense.L000.tr.suh", "F16", vec![128], halves(&[1.0; 128]))],
-        );
+        let vn = [("norm.weight", "F32", vec![1], floats(&[1.0]))];
+        write(&sub.join("dense/exlr8-vocab.safetensors"), &vn);
+        let dn = [
+            ("tr.record", dt, sh, bytes),
+            ("tr.suh", "F16", vec![128], halves(&[0.5; 128])),
+        ];
+        write(&sub.join("dense/exlr8-dense-000.safetensors"), &dn);
+        let ov = [("dense.L000.tr.suh", "F16", vec![128], halves(&[1.0; 128]))];
+        write_qheal(&sub, "qh", &empty, &ov);
         let err = Release::open(&sub).manifest("qh").err().expect(tag);
         assert!(err.to_string().contains(want), "{tag}: {err}");
     }
@@ -831,7 +662,116 @@ fn qheal_manifest() {
     check_qheal_bad(&main);
     check_corrupt_base(&dir.join("corrupt"));
     check_malformed_record(&dir.join("malformed"));
+    check_int8(&dir.join("int8"));
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Tests `matrices` metadata and `int8 gG` dense matrices.
+fn check_int8(dir: &Path) {
+    let descs = r#"{"a":{"format":"int8 g64","side":"out","unit":128,"solve":"hessian"},"b":{"format":"int8 g32","side":"in","unit":128,"solve":"rtn"},"c":{"format":"int8 g64","side":"in","unit":128,"solve":"rtn"},"mx":{"format":"mxfp8","side":"replicated","solve":"copy"}}"#;
+    let mats: [(&str, [usize; 3], bool); 3] = [
+        ("a", [3, 128, 64], false),
+        ("b", [2, 256, 32], true),
+        ("c", [2, 128, 64], true),
+    ];
+    let build = |path: &Path, meta: &str, edit: &dyn Fn(&mut [Tensor])| -> Vec<Vec<f32>> {
+        let (mut all, mut want) = (Vec::new(), Vec::new());
+        for &(name, [out, inp, g], by_in) in &mats {
+            let q: Vec<u8> = (0..out * inp)
+                .map(|i| ((i * (7 + g) % 255) as i32 - 127) as u8)
+                .collect();
+            let s: Vec<f32> = (0..out * inp / g).map(|i| (i % 5) as f32 * 0.25).collect();
+            let at = |i: usize| {
+                if by_in {
+                    (i % inp / 128 * out + i / inp) * 128 + i % 128
+                } else {
+                    i
+                }
+            };
+            want.push(
+                (0..out * inp)
+                    .map(|i| f32::from(q[at(i)] as i8) * s[at(i) / g])
+                    .collect(),
+            );
+            let (blocks, cols) = if by_in { (inp / 128, 128) } else { (1, inp) };
+            let sh = halves(&s);
+            let (qn, sn) = (q.len() / blocks, sh.len() / blocks);
+            let sums: Vec<u8> = (0..blocks)
+                .flat_map(|b| sum_u64(&[&q[b * qn..][..qn], &sh[b * sn..][..sn]]))
+                .collect();
+            let shape = |n: usize| [&[inp / 128][..usize::from(by_in)], &[out, n]].concat();
+            let k = |p: &str| &*Box::leak(format!("{name}.{p}").into_boxed_str());
+            let r = i64s(&[0, out as i64, inp as i64, 0, 0, 0, 0, 0]);
+            all.extend([
+                (k("record"), "I64", vec![8], r),
+                (k("q8"), "I8", shape(cols), q),
+                (k("s8"), "F16", shape(cols / g), sh),
+                (k("checksum"), "U64", vec![blocks], sums),
+            ]);
+        }
+        let (mx, mrec) = (ramp(128, 7), i64s(&[3, 2, 64, 0, 0, 0, 0, 0]));
+        let msum = sum_u64(&[mx.as_slice(), &[127; 4]]);
+        all.extend([
+            ("mx.record", "I64", vec![8], mrec),
+            ("mx.fp8", "U8", vec![2, 64], mx),
+            ("mx.e8m0", "U8", vec![2, 2], vec![127; 4]),
+            ("mx.checksum", "U64", vec![1], msum),
+        ]);
+        edit(&mut all);
+        write_meta(path, &[("matrices", meta)], &all);
+        want
+    };
+    let layer = dir.join("dense/exlr8-dense-000.safetensors");
+    let want = build(&layer, descs, &|_| {});
+    write(&dir.join("dense/exlr8-vocab.safetensors"), &[]);
+    let release = Release::open(dir);
+    let (slices, file) = (release.slices(), File::open(&layer).unwrap());
+    let forms: [&dyn Form; 3] = [&INT8_G64, &Q8_0, &INT8_G64];
+    for (((name, [_, inp, _], _), w), form) in mats.iter().zip(&want).zip(forms) {
+        let full = format!("model.layers.0.{name}.weight");
+        let got_form = slices.iter().find(|s| s.name == full).unwrap().stored;
+        assert_eq!(got_form, Stored::Form(form));
+        assert_eq!(&release.floats(&full).unwrap(), w);
+        let row = release.packed(&full, Some((1, 1))).unwrap();
+        assert_eq!(form.unpack_all(&row), w[*inp..2 * inp]);
+        format::verify_dense(&file, "dense", name).unwrap();
+    }
+    format::verify_dense(&file, "dense", "mx").unwrap();
+    let bads = [
+        (r#""mx":"#, r#""z":"#, None, "mx is not described"),
+        (r#""a":{"#, r#""a":{"x":1,"#, None, "unknown field"),
+        ("int8 g64", "int8 g8", None, "unknown"),
+        ("mxfp8", "fp8 b32", None, "unknown"),
+        (r#""out","unit":128"#, r#""out""#, None, "unknown"),
+        ("hessian", "lsq", None, "unknown"),
+        (
+            r#""copy""#,
+            r#""copy","rotation":"attn_in""#,
+            None,
+            "unknown",
+        ),
+        ("", "", Some((0, 0, 2)), "field 0"),
+        ("", "", Some((1, 5, 0x80)), "scale"),
+        ("", "", Some((2, 3, 0xB4)), "scale"),
+    ];
+    for (i, (from, to, set, why)) in bads.into_iter().enumerate() {
+        let path = dir.join(format!("bad{i}.safetensors"));
+        let meta = if from.is_empty() {
+            descs.to_string()
+        } else {
+            descs.replacen(from, to, 1)
+        };
+        build(&path, &meta, &|all| {
+            set.iter().for_each(|&(t, b, v)| all[t].3[b] = v)
+        });
+        let f = File::open(&path).unwrap();
+        let v = View::plain(&f);
+        let res = format::record(v, "a").and_then(|r| format::blocks(v, "a", &r, (0, r.out)));
+        assert!(res.expect_err(why).to_string().contains(why), "case {i}");
+    }
+    let sp = dir.join("sums.safetensors");
+    build(&sp, descs, &|t| t[7].3[0] ^= 1);
+    assert!(format::verify_dense(&File::open(&sp).unwrap(), "dense", "b").is_err());
 }
 
 /// Needs `TESSERA_K56_SAMPLES`: K5 and K6 mul1-f16 encodes and weights.
