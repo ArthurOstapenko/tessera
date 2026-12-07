@@ -9,6 +9,9 @@ mod mtp_draft;
 mod mtp_headless;
 #[cfg(test)]
 mod mtp_headless_test;
+mod overlap;
+#[cfg(test)]
+mod overlap_test;
 mod spec_loop;
 mod speculate;
 #[cfg(test)]

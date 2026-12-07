@@ -357,10 +357,9 @@ impl Api for Runtime {
         self.check(code, "hipMemcpyAsync to host")
     }
 
-    fn copy_d2d(&self, dst: u64, src: u64, size: usize) -> Result<(), Error> {
+    fn copy_d2d(&self, dst: u64, src: u64, size: usize, stream: Handle) -> Result<(), Error> {
         let (d, s) = (dst as *mut _, src as *const _);
         let kind = hip::MEMCPY_DEVICE_TO_DEVICE;
-        let stream = std::ptr::null_mut();
         let code = unsafe { (self.hip_memcpy_async)(d, s, size, kind, stream) };
         self.check(code, "hipMemcpyAsync")
     }

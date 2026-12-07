@@ -830,15 +830,46 @@ fn stepper_with<N: HeadNorm, F: Dense, D: Dense>(c: &Config, host_embed: bool) -
         m.finish([(Role::Tokens, &ids), (Role::Logits, &logits)])
     };
     let taps0 = p0.ctx_taps.as_ref().expect("entry 0 taps");
-    let ctx_in = match &kfly_ad {
-        Some(ad) => ad.apply(taps0, c),
-        None => taps0.clone(),
+    let project_ctx = |taps: &Tensor| -> Tensor {
+        let ctx_in = match &kfly_ad {
+            Some(ad) => ad.apply(taps, c),
+            None => taps.clone(),
+        };
+        fc.apply(&ctx_in).rms_norm(&hidden_norm, c.eps)
     };
-    let ctx = fc.apply(&ctx_in).rms_norm(&hidden_norm, c.eps);
+    let ctx = project_ctx(taps0);
     let g0 = run_pass(&p0, Some(&ctx));
     if !c.causal {
         return g0;
     }
     let p1 = entry_ports(&m, c.block_size, host_embed, false);
-    run_pass(&p1, None)
+    let _ = run_pass(&p1, None);
+    let ctx_ports = [
+        port(Role::Taps, vec![Rows.into(), Embedding.into()], DType::F32),
+        port(Role::Positions, vec![Rows.into()], DType::U32),
+        port(Role::Slots, vec![Rows.into()], DType::U32),
+    ];
+    let mut ins = m.entry_many(EntryKind::Step, &ctx_ports).into_iter();
+    let (ctx_taps, ctx_pos, ctx_slots) = (
+        ins.next().unwrap(),
+        ins.next().unwrap(),
+        ins.next().unwrap(),
+    );
+    let pre_ctx = project_ctx(&ctx_taps);
+    let by = [&ctx_slots, &ctx_pos];
+    for (i, l) in layers.iter().enumerate() {
+        let [keys, values] = &kept[i];
+        let k =
+            l.k.apply(&pre_ctx)
+                .reshape(vec![Rows.into(), KvHeads.into(), HeadDim.into()]);
+        let k = l
+            .k_norm
+            .apply(k, c.eps)
+            .rope(&ctx_pos, c.rope_theta, Pairs::Halves);
+        let v =
+            l.v.apply(&pre_ctx)
+                .reshape(vec![Rows.into(), KvHeads.into(), HeadDim.into()]);
+        let _ = (k.append(keys, by), v.append(values, by));
+    }
+    m.finish([])
 }

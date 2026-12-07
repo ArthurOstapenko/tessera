@@ -1,15 +1,15 @@
 //! Host `Role::Ple` DFlash/DSpark GPU, TP, and DualSpeculate parity tests.
 
-mod common;
-
-use common::{
-    collect_ids, dspark_cfg, gen_ids, host_settings, loopback_links, open_target, req, spec_events,
-};
+use crate::testing::{dspark_cfg, spec_events};
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
 use tessera_engine::comm::{Error as CommError, Transport};
+use tessera_engine::testing::{
+    collect_ids, gen_ids, host_settings, loopback_links, open_ranked_target, open_target, req,
+    two_place,
+};
 use tessera_engine::{Event, Recipe};
 use tessera_graph::DimName::{Context, Picks, Rows, Segments, Seqs};
 use tessera_graph::Graph;
@@ -22,8 +22,7 @@ use tessera_speculate::{Drafter, Speculate};
 use tessera_testkit::{Noise, weights};
 use tessera_trace::Norm;
 
-#[test]
-fn host_embed_tp_dual() {
+pub fn host_embed_tp_dual() {
     use tessera_engine_hooks::{PleConfig, PleRowFormat, PleStore};
     use tessera_models::mtp;
     use tessera_speculate::{DualSpeculate, MtpDrafter};
@@ -180,21 +179,14 @@ fn host_embed_tp_dual() {
                 .into_iter()
                 .map(Weight::Floats)
                 .collect();
-            let mut te = common::open_ranked_target(
-                tg1,
-                32,
-                &hs1,
-                common::two_place(false),
-                (ts, c1),
-                &tw_w,
-            );
+            let mut te = open_ranked_target(tg1, 32, &hs1, two_place(false), (ts, c1), &tw_w);
             let mut dr = Drafter::open_ranked(
                 if host_mode { gh1 } else { gd1.clone() },
                 32,
                 block,
                 mask,
                 (&r1, &hs1),
-                common::two_place(false),
+                two_place(false),
                 ds,
                 None,
             )
@@ -225,21 +217,15 @@ fn host_embed_tp_dual() {
         let [ts0, ds0] = Drafter::share_transport(Box::new(s0));
         let ds_ex = Arc::new(AtomicUsize::new(0));
         let tw_w: Vec<Weight> = t_weights.iter().cloned().map(Weight::Floats).collect();
-        let mut te0 = common::open_ranked_target(
-            t_graph.clone(),
-            32,
-            &hs,
-            common::two_place(false),
-            (ts0, c0),
-            &tw_w,
-        );
+        let mut te0 =
+            open_ranked_target(t_graph.clone(), 32, &hs, two_place(false), (ts0, c0), &tw_w);
         let mut dr0 = Drafter::open_ranked(
             if host_mode { gh.clone() } else { gd.clone() },
             32,
             block,
             mask,
             (&recipe, &hs),
-            common::two_place(false),
+            two_place(false),
             CountTr(ds0, ds_ex.clone()),
             None,
         )
@@ -324,7 +310,7 @@ fn host_embed_tp_dual() {
             block,
             mask,
             (&r_m, &hs_m),
-            common::two_place(false),
+            two_place(false),
             ms1,
             None,
         )
@@ -336,7 +322,7 @@ fn host_embed_tp_dual() {
         block,
         mask,
         (&recipe, &hs),
-        common::two_place(false),
+        two_place(false),
         ms0,
         None,
     )
@@ -356,8 +342,7 @@ fn host_embed_tp_dual() {
     ));
 }
 
-#[test]
-fn host_embed_gpu_variants() {
+pub fn host_embed_gpu_variants() {
     use tessera_engine_hooks::{PleConfig, PleRowFormat, PleStore};
     use tessera_lower::form::F32_FORM;
     use tessera_models::dflash::{BridgeConfig, ConvConfig, SelectorConfig, TieredHeadConfig};

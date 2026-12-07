@@ -84,6 +84,8 @@ pub struct Selected {
     pub ops: Vec<Op>,
     pub inputs: Vec<Val>,
     pub outputs: Vec<(Val, Vec<usize>)>,
+    /// Outputs eligible for eager scheduling before trailing layers.
+    pub early_outputs: Vec<Val>,
     /// Page table entries, when kept rows are paged.
     pub table: usize,
     /// Physical pages in the kept pool, when paged.
@@ -368,12 +370,15 @@ fn select_with(
         vals[t.0 as usize] = Some(made);
     }
     let mut cast = HashMap::new();
-    for ((t, shape), &want) in tree.outputs.iter().zip(&tree.output_forms) {
+    for (idx, ((t, shape), &want)) in tree.outputs.iter().zip(&tree.output_forms).enumerate() {
         let val = vals[t.0 as usize].expect("outputs have values");
         let val = e.bring(val, EDGE);
         let val = *cast
             .entry((val, want.name()))
             .or_insert_with(|| e.as_form(val, want));
+        if tree.early_outputs.get(idx).copied().unwrap_or(false) {
+            e.out.early_outputs.push(val);
+        }
         e.out.outputs.push((val, shape.clone()));
     }
     if let Some(favor) = device.required_favor()

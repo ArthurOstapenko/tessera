@@ -110,6 +110,15 @@ impl<T: Transport> Run for Rank<T> {
         self.run_steps(steps, false)
     }
 
+    fn supports_overlap(&self) -> bool {
+        self.runner.run().supports_overlap()
+            && (self.transport.ranks() <= 1 || self.grid.as_ref().is_some_and(|g| g.capturable()))
+    }
+
+    fwd_run!(mut set_lane(lane: u8) -> ());
+    fwd_run!(mut record_lane(lane: u8, slot: usize) -> Result<(), Error>);
+    fwd_run!(mut wait_lane(lane: u8, slot: usize) -> Result<(), Error>);
+
     fn check_ready(&self) -> Result<(), Error> {
         self.runner.run().check_ready()
     }

@@ -27,6 +27,7 @@ const REJOIN: Duration = Duration::from_secs(3600);
 pub(crate) enum Grids {
     None,
     Sums(Box<dyn Sum>),
+    DualSums(Box<dyn Sum>, Box<dyn Sum>),
     Steps(Box<dyn Grid>),
 }
 
@@ -137,7 +138,7 @@ impl Ranks {
         knobs: &Knobs,
         progress: &Progress,
     ) -> Result<Option<Links>, String> {
-        self.joined(settings, knobs, progress, None)
+        self.joined(settings, knobs, progress, None, false)
     }
 
     /// Joins again under `recipe`'s shape, waiting for slower peers.
@@ -147,16 +148,17 @@ impl Ranks {
         recipe: &Recipe,
     ) -> Result<Option<Links>, String> {
         let progress = &Progress::default();
-        self.joined(settings, &recipe.shape, progress, Some(REJOIN))
+        self.joined(settings, &recipe.shape, progress, Some(REJOIN), false)
     }
 
-    /// As `join`. A `wait` replaces the usual patience.
-    fn joined(
+    /// Joins peers with optional patience and dual ARX grid.
+    pub(crate) fn joined(
         &self,
         settings: &Settings,
         knobs: &Knobs,
         progress: &Progress,
         wait: Option<Duration>,
+        dual_arx: bool,
     ) -> Result<Option<Links>, String> {
         if self.peers.is_empty() && self.rank == 0 {
             return Ok(None);
@@ -175,7 +177,7 @@ impl Ranks {
             return Ok(Some(([dry(), dry()], Grids::None, LinkInfo::default())));
         }
         let joining = progress.step("join ranks", Unit::Items, None);
-        let links = self.join_peers(settings, knobs, wait)?;
+        let links = self.join_peers(settings, knobs, wait, dual_arx)?;
         joining.finish();
         Ok(Some(links))
     }
@@ -205,6 +207,7 @@ impl Ranks {
         settings: &Settings,
         knobs: &Knobs,
         wait: Option<Duration>,
+        dual_arx: bool,
     ) -> Result<Links, String> {
         if (self.whole || matches!(self.sums, Sums::Grid | Sums::Arx)) && self.fabric.is_none() {
             return Err("--sums grid, arx or whole needs --verbs or --ring".into());
@@ -240,9 +243,17 @@ impl Ranks {
             (Sums::Grid, Some(fabric)) => grid(&mut *met, fabric, settings, knobs)
                 .map(Grids::Sums)
                 .map_err(|e| e.to_string())?,
-            (Sums::Arx, Some(fabric)) => arx_sums(&mut *met, fabric, settings, knobs)
-                .map(Grids::Sums)
-                .map_err(|e| e.to_string())?,
+            (Sums::Arx, Some(fabric)) => {
+                let main =
+                    arx_sums(&mut *met, fabric, settings, knobs).map_err(|e| e.to_string())?;
+                match dual_arx {
+                    true => Grids::DualSums(
+                        main,
+                        arx_sums(&mut *met, fabric, settings, knobs).map_err(|e| e.to_string())?,
+                    ),
+                    false => Grids::Sums(main),
+                }
+            }
             (Sums::Grid | Sums::Arx, None) => {
                 return Err("--sums grid, arx or whole needs --verbs or --ring".into());
             }
@@ -264,7 +275,7 @@ impl Ranks {
         let wire = self
             .sum_wire
             .or_else(|| match grids {
-                Grids::Sums(s) => Some(s.wire()),
+                Grids::Sums(s) | Grids::DualSums(s, _) => Some(s.wire()),
                 _ => None,
             })
             .map_or("auto", DType::name);
@@ -319,7 +330,7 @@ impl Ranks {
                 }
                 let (sums_grid, steps) = match grids {
                     Grids::None => (None, None),
-                    Grids::Sums(s) => (Some(s), None),
+                    Grids::Sums(s) | Grids::DualSums(s, _) => (Some(s), None),
                     Grids::Steps(g) => (None, Some(g)),
                 };
                 let place = (place.with_grid(sums_grid))

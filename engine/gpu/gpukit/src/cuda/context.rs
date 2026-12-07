@@ -752,8 +752,7 @@ impl Api for Driver {
         self.check(code, "cuMemcpyDtoHAsync")
     }
 
-    fn copy_d2d(&self, dst: u64, src: u64, size: usize) -> Result<(), Error> {
-        let stream = std::ptr::null_mut();
+    fn copy_d2d(&self, dst: u64, src: u64, size: usize, stream: Handle) -> Result<(), Error> {
         let code = unsafe { (self.cu_memcpy_dtod_async)(dst, src, size, stream) };
         self.check(code, "cuMemcpyDtoDAsync")
     }

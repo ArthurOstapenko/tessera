@@ -49,23 +49,36 @@ pub fn split_weight(g: &mut Graph, node: NodeId, axis: u32) -> bool {
     true
 }
 
+fn ensure_split_weight(g: &mut Graph, node: NodeId, axis: u32) -> bool {
+    let Op::Weight(w) = g.node(node).op else {
+        return false;
+    };
+    let ty = &mut g.weights[w as usize].ty;
+    if ty.rank() != 2 {
+        return false;
+    }
+    if ty.placement == Placement::Replicated {
+        ty.placement = Placement::split(axis);
+    }
+    ty.placement == Placement::split(axis)
+}
+
 fn split_vector(g: &mut Graph, node: NodeId) -> bool {
     let Op::Weight(w) = g.node(node).op else {
         return false;
     };
     let wt = &mut g.weights[w as usize];
-    if wt.ty.rank() != 1 || wt.ty.placement != Placement::Replicated {
-        return false;
-    }
     let scale = matches!(
         wt.path.last(),
         Some(PathSeg::Field(f)) if f == "suh" || f == "svh"
     );
-    if !scale {
+    if !scale || wt.ty.rank() != 1 {
         return false;
     }
-    wt.ty.placement = Placement::split(0);
-    true
+    if wt.ty.placement == Placement::Replicated {
+        wt.ty.placement = Placement::split(0);
+    }
+    wt.ty.placement == Placement::split(0)
 }
 
 /// Splits trailing `svh` after `hadamard` and returns it.
@@ -563,7 +576,7 @@ pub fn shard(g: &Graph, parts: &Parts, shares: &Shares) -> Result<Sharded, Verif
                 let (mut other_mm, mut other_rest) = (Vec::new(), Vec::new());
                 for &k in &others {
                     let n = out.node(k);
-                    if role == "head"
+                    if matches!(role, "fc" | "head")
                         && n.op == Op::Matmul
                         && n.args
                             .get(1)
@@ -627,14 +640,25 @@ pub fn shard(g: &Graph, parts: &Parts, shares: &Shares) -> Result<Sharded, Verif
                 }
             }
             "o" | "down" => {
-                let (mut stack, mut seen) = (vec![node.args[0]], vec![false; out.nodes.len()]);
+                let mut mms: Vec<NodeId> = (0..out.nodes.len())
+                    .map(|k| NodeId(k as u32))
+                    .filter(|&k| {
+                        let n = out.node(k);
+                        n.op == Op::Matmul
+                            && n.args
+                                .get(1)
+                                .is_some_and(|a| out.node(*a).op == Op::Weight(w))
+                    })
+                    .collect();
+                let mut stack: Vec<NodeId> = mms.iter().map(|&k| out.node(k).args[0]).collect();
+                let mut seen = vec![false; out.nodes.len()];
                 while let Some(cur) = stack.pop() {
                     if std::mem::replace(&mut seen[cur.0 as usize], true) {
                         continue;
                     }
                     let n = out.node(cur);
-                    if (n.op == Op::Matmul && split_weight(&mut tried, n.args[1], 0))
-                        || split_weight(&mut tried, cur, 0)
+                    if (n.op == Op::Matmul && ensure_split_weight(&mut tried, n.args[1], 0))
+                        || ensure_split_weight(&mut tried, cur, 0)
                         || split_vector(&mut tried, cur)
                     {
                         continue;
@@ -642,7 +666,10 @@ pub fn shard(g: &Graph, parts: &Parts, shares: &Shares) -> Result<Sharded, Verif
                     stack.extend_from_slice(&n.args);
                 }
                 split_weight(&mut tried, w_node, 1);
-                insert_stage(&mut tried, id, Stage::AllReduce);
+                mms.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+                for m in mms {
+                    insert_stage(&mut tried, m, Stage::AllReduce);
+                }
             }
             _ => continue,
         }

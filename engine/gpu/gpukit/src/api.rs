@@ -180,8 +180,8 @@ pub trait Api: Sync + Sized + 'static {
         Ok(())
     }
     fn instantiate(&self, graph: Handle) -> Result<Handle, Error>;
-    /// Runs a graph on the default stream.
-    fn replay(&self, exec: Handle) -> Result<(), Error>;
+    /// Runs a graph on `stream`.
+    fn replay(&self, exec: Handle, stream: Handle) -> Result<(), Error>;
     /// Runs before a graph replays to drain prep work.
     fn before_replay(&self, _own: &Self::Own) -> Result<(), Error> {
         Ok(())
@@ -288,7 +288,7 @@ pub trait Api: Sync + Sized + 'static {
     fn download_async(&self, ptr: u64, bytes: &mut [u8], _stream: Handle) -> Result<(), Error> {
         self.download(ptr, bytes)
     }
-    fn copy_d2d(&self, dst: u64, src: u64, size: usize) -> Result<(), Error>;
+    fn copy_d2d(&self, dst: u64, src: u64, size: usize, stream: Handle) -> Result<(), Error>;
     fn zero(&self, ptr: u64, size: usize) -> Result<(), Error>;
     /// A timing event, recorded on the default stream.
     fn event(&self) -> Result<Handle, Error>;
@@ -523,8 +523,8 @@ impl<A: Api> Context<A> {
         let idx = (lane - 1) as usize;
         let mut lanes = self.0.lanes.lock().unwrap_or_else(|e| e.into_inner());
         while lanes.len() <= idx {
-            // Copies yield to compute and comm kernels.
-            let stream = match lanes.len() + 1 == COPY_LANE as usize {
+            // Copies and overlap yield to compute and comm.
+            let stream = match lanes.len() + 1 >= COPY_LANE as usize {
                 true => api.stream()?,
                 false => api.stream_high()?,
             };
@@ -655,11 +655,12 @@ impl<A: Api> Context<A> {
             stream: Handle,
             graph: Handle,
             active: bool,
+            prev_lane: u8,
         }
         impl<A: Api> Drop for CaptureGuard<A> {
             fn drop(&mut self) {
                 if self.active {
-                    A::active_lane().with(|c| c.set(0));
+                    A::active_lane().with(|c| c.set(self.prev_lane));
                     A::capturing().with(|c| c.set(std::ptr::null_mut()));
                     let _ = self.api.end_capture(self.stream, &mut self.graph);
                 }
@@ -675,11 +676,13 @@ impl<A: Api> Context<A> {
         let _hold = self.hold();
         self.set_current()?;
         let api = self.0.api;
+        let prev_lane = A::active_lane().with(Cell::get);
         let mut guard = CaptureGuard {
             api,
             stream: api.stream()?,
             graph: std::ptr::null_mut(),
             active: false,
+            prev_lane,
         };
         api.apply_capture_l2_persist(&self.0.own, guard.stream, l2)?;
         api.begin_capture(guard.stream)?;
@@ -688,23 +691,23 @@ impl<A: Api> Context<A> {
         A::active_lane().with(|c| c.set(0));
         let recorded = record();
         guard.active = false;
-        A::active_lane().with(|c| c.set(0));
+        A::active_lane().with(|c| c.set(prev_lane));
         A::capturing().with(|c| c.set(std::ptr::null_mut()));
         // The capture ends either way, or the stream stays stuck.
         let ended = api.end_capture(guard.stream, &mut guard.graph);
         self.drain_if_retired(api);
         recorded.and(ended.map_err(E::from))?;
         let exec = api.instantiate(guard.graph)?;
-        // Drop template graph and capture stream after instantiation.
         drop(guard);
         Ok(Graph::new(api, exec))
     }
 
-    /// Runs a captured graph on the default stream, after copies.
+    /// Runs a captured graph on the active lane.
     pub fn replay(&self, graph: &Graph<A>) -> Result<(), Error> {
         self.set_current()?;
         self.0.api.before_replay(&self.0.own)?;
-        self.0.api.replay(graph.exec)
+        let stream = self.stream_of(self.0.api, A::active_lane().with(Cell::get))?;
+        self.0.api.replay(graph.exec, stream)
     }
 
     /// Load a code image, reusing identical images.

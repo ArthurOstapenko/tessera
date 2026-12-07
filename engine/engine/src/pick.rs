@@ -139,4 +139,68 @@ impl Engine {
         held.download(slot, slot.form.offset(at.start), &mut bytes)?;
         Ok(slot.form.unpack_all(&bytes))
     }
+
+    /// Whether the runner draws sampled tokens on the device.
+    pub(crate) fn can_sample_rows(&self) -> bool {
+        self.vocab.is_some() && self.runner.can_sample_rows()
+    }
+
+    /// Draws each row's last token on the device.
+    pub(crate) fn last_sampled(
+        &mut self,
+        rows: &[Row],
+        params: &[tessera_run::SampleRow],
+    ) -> Result<Vec<u32>, Error> {
+        let (picks, vocab) = (crate::ends(rows), self.vocab.ok_or(Error::Scores)?);
+        let wants = Wants::role(&self.graph, self.full, Role::Logits);
+        let out = self.run(rows, &picks, crate::Head::Full(None), wants)?[0];
+        let ids = match self.runner.sample_rows(out, vocab, params)? {
+            Some(ids) => ids,
+            // Packed logits draw on the host, with the same units.
+            None => {
+                let mut logits = self.read_floats(out, picks.len() * vocab)?;
+                crate::sample::host_draws(&mut logits, vocab, params)
+            }
+        };
+        self.report();
+        Ok(ids)
+    }
+
+    pub(crate) fn logits_with(
+        &mut self,
+        rows: &[Row],
+        picks: &[u32],
+        taps: bool,
+        peek: bool,
+        on_taps: Option<tessera_engine_hooks::TapCb<'_>>,
+    ) -> Result<(Vec<f32>, usize, Option<tessera_engine_hooks::TapsBuf>), Error> {
+        let vocab = self.vocab.ok_or(Error::Scores)?;
+        let (out, taps) = self.tapped(
+            rows,
+            picks,
+            (crate::Head::Full(None), peek),
+            &[Role::Logits],
+            taps,
+            on_taps,
+        )?;
+        let logits = self.read_floats(out[0], picks.len() * vocab)?;
+        self.report();
+        Ok((logits, vocab, taps))
+    }
+
+    pub(crate) fn launch_with(
+        &mut self,
+        rows: &[Row],
+        picks: &[u32],
+        head: crate::Head,
+        taps: bool,
+        peek: bool,
+        on_taps: Option<tessera_engine_hooks::TapCb<'_>>,
+    ) -> Result<(Vec<u32>, Option<tessera_engine_hooks::TapsBuf>), Error> {
+        let (out, taps) = self.tapped(rows, picks, (head, peek), &[Role::Tokens], taps, on_taps)?;
+        let mut ids = self.runner.ids(out[0])?;
+        ids.truncate(picks.len());
+        self.report();
+        Ok((ids, taps))
+    }
 }

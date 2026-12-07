@@ -407,3 +407,94 @@ pub fn next_slice(
     state.token = Some(next_tok);
     Ok(None)
 }
+
+/// Side lane for overlapped drafter context precomputation.
+pub const OVERLAP_LANE: u8 = 3;
+/// Event slot recorded once target taps are written.
+pub const OVERLAP_EV_TAPS: usize = 0;
+/// Event slot recorded once drafter `ctx_pre` finishes.
+pub const OVERLAP_EV_DONE: usize = 1;
+
+/// First step index after all writes to `slot` within `plan.forward()`.
+pub fn tap_split(plan: &Plan, slot: Slot) -> Option<usize> {
+    let (buf, lo, hi) = slot_span(plan, slot)?;
+    let fwd = plan.forward();
+    let mut last = None;
+    for (idx, step) in plan.steps[fwd.clone()].iter().enumerate() {
+        let touches = std::iter::once(step.write)
+            .chain(step.also.iter().copied())
+            .any(|w| {
+                slot_span(plan, w).is_some_and(|(wb, wlo, whi)| wb == buf && wlo < hi && lo < whi)
+            });
+        if touches {
+            last = Some(fwd.start + idx);
+        }
+    }
+    let split = last? + 1;
+    (split > fwd.start && split < fwd.end).then_some(split)
+}
+
+/// Runs `runner.plan().forward()`, firing `on_taps(addr)` once `tap_slot` is ready.
+pub fn run_with_taps<E: From<Error>>(
+    runner: &mut dyn Run,
+    tap_slot: Option<Slot>,
+    mut on_taps: impl FnMut(u64) -> Result<(), E>,
+) -> Result<(), E> {
+    let fwd = runner.plan().forward();
+    let split = tap_slot
+        .filter(|s| s.form.name() == "f32" && runner.supports_overlap())
+        .and_then(|s| Some((tap_split(runner.plan(), s)?, runner.address(s)?)));
+    let Some((mid, addr)) = split else {
+        runner.submit(fwd)?;
+        return Ok(());
+    };
+    runner.queue(fwd.start..mid)?;
+    runner.record_lane(0, OVERLAP_EV_TAPS)?;
+    let cb = on_taps(addr);
+    let tail = runner.submit(mid..fwd.end);
+    cb?;
+    tail?;
+    Ok(())
+}
+
+/// Reads a file's bytes into slots of its form.
+pub(crate) fn filed<R: Run + ?Sized>(
+    r: &mut R,
+    weight: u32,
+    form: &dyn tessera_lower::form::Load,
+    file: &dyn tessera_lower::Filed,
+) -> Result<bool, Error> {
+    if form.checks_bytes() {
+        return Ok(false);
+    }
+    let loaded: Vec<tessera_lower::Loaded> = (r.plan().weights.iter())
+        .filter(|l| l.weight == weight)
+        .copied()
+        .collect();
+    let plain = |l: &tessera_lower::Loaded| {
+        let slot = l.slot;
+        let whole = l.part.is_none() && l.share.is_none();
+        whole && slot.form.name() == form.name() && form.fits_size(slot.len, file.bytes())
+    };
+    let Some((first, rest)) = loaded.split_first() else {
+        return Ok(true);
+    };
+    if !loaded.iter().all(plain) {
+        return Ok(false);
+    }
+    let reads = r.base().reads;
+    let Some(into) = r.held_mut().mapped_slot(first.slot) else {
+        return Ok(false);
+    };
+    let len = file.bytes();
+    file.read(&mut into[..len], reads)
+        .map_err(|e| Error::WeightRead(weight, e))?;
+    if rest.is_empty() {
+        return Ok(true);
+    }
+    let bytes = r.held().bytes(first.slot)?;
+    for l in rest {
+        r.held_mut().upload(l.slot, &bytes[..len])?;
+    }
+    Ok(true)
+}

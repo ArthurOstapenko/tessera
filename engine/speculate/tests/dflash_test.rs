@@ -169,31 +169,37 @@ fn tp_drafter_matches_one() {
         taps: 2,
         group_size: 16,
     });
-    let rot_g = dflash::stepper_rotated::<Norm>(&rot_cfg);
-    let sharded = tessera_models::dflash_shard::shard(&rot_g, &Parts::even(2), &|_, _, _, _| true)
-        .unwrap()
-        .graph;
-    for name in [
-        "fc.w",
-        "fc.svh",
-        "layers.0.o.w",
-        "layers.0.o.suh",
-        "layers.0.mlp.down.w",
-        "layers.0.mlp.down.suh",
-        "head",
-    ] {
-        let w = sharded
-            .weights
-            .iter()
-            .find(|w| PathSeg::dotted(&w.path) == name)
-            .unwrap_or_else(|| panic!("missing {name}"));
-        assert_ne!(
-            w.ty.placement,
-            tessera_graph::Placement::Replicated,
-            "{name}"
-        );
+    for causal in [false, true] {
+        rot_cfg.causal = causal;
+        let rot_g = dflash::stepper_rotated::<Norm>(&rot_cfg);
+        let sharded =
+            tessera_models::dflash_shard::shard(&rot_g, &Parts::even(2), &|_, _, _, _| true)
+                .unwrap()
+                .graph;
+        for name in [
+            "fc.w",
+            "fc.svh",
+            "layers.0.o.w",
+            "layers.0.o.suh",
+            "layers.0.mlp.down.w",
+            "layers.0.mlp.down.suh",
+            "head",
+        ] {
+            let w = sharded
+                .weights
+                .iter()
+                .find(|w| PathSeg::dotted(&w.path) == name)
+                .unwrap_or_else(|| panic!("missing {name} (causal={causal})"));
+            assert_ne!(
+                w.ty.placement,
+                tessera_graph::Placement::Replicated,
+                "{name} (causal={causal})"
+            );
+        }
+        if !causal {
+            verify_local_topk(&rot_g, 79, 4, true);
+        }
     }
-    verify_local_topk(&rot_g, 79, 4, true);
 }
 
 #[test]

@@ -98,7 +98,7 @@ pub fn run_beam_checks() {
     };
     let d1_graph = dflash::stepper::<Norm>(&mk_d(1));
     let d2_graph = dflash::stepper::<Norm>(&mk_d(2));
-    assert_eq!(d1_graph.entries.len(), 2);
+    assert_eq!(d1_graph.entries.len(), 3);
     let d_w = weights(&d1_graph, &mut Noise(303));
 
     let prompt = [3u32, 9, 4, 11];

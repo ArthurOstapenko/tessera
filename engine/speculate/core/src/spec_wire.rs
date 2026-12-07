@@ -200,68 +200,18 @@ impl LoopState {
     }
 }
 
-/// Shared SPMD speculative decode loop for all drafters.
-#[allow(clippy::too_many_arguments)]
-pub fn run_speculate<D, S>(
-    target: &mut dyn Hooks,
-    drafter: &mut D,
-    spec_req: SpecReq,
-    emit: &mut dyn FnMut(Event) -> bool,
-    on_chunk: impl FnMut(&mut dyn Hooks, &mut D, usize, &[u32], usize, TapsBuf) -> Result<(), Error>,
-    init: impl FnOnce(&mut dyn Hooks, &mut D, usize, &[u32], u32, TapsBuf) -> Result<S, Error>,
-    mut draft: impl FnMut(
-        &mut dyn Hooks,
-        &mut D,
-        &mut S,
-        usize,
-        u32,
-        usize,
-    ) -> Result<Option<Vec<u32>>, Error>,
-    mut advance: impl FnMut(
-        &mut dyn Hooks,
-        &mut D,
-        &mut S,
-        usize,
-        (usize, usize),
-        usize,
-        &[u32],
-        TapsBuf,
-        &mut SpecStats,
-    ) -> Result<(), Error>,
-) -> Result<SpecStats, Error> {
-    run_speculate_timed(
-        target,
-        drafter,
-        spec_req,
-        emit,
-        (
-            on_chunk,
-            init,
-            |t, d, s, st, a, r, _| draft(t, d, s, st, a, r),
-            |t: &mut dyn Hooks,
-             d: &mut D,
-             s: &mut S,
-             st: usize,
-             acc: (usize, usize),
-             c: usize,
-             post: &[u32],
-             taps: TapsBuf,
-             stats: &mut SpecStats,
-             _: f64,
-             _: Option<(&[f32], usize)>| {
-                advance(t, d, s, st, acc, c, post, taps, stats)
-            },
-        ),
-    )
-}
+type DraftMeta = (usize, u32, usize);
+type AdvMeta = (usize, (usize, usize), usize, f64);
 
-/// Shared SPMD speculative decode loop reporting verify duration.
-pub fn run_speculate_timed<D, S, C, I, F, A>(
+/// Shared SPMD speculative decode loop with tap-ready overlap hooks.
+#[allow(clippy::type_complexity)]
+pub fn run_speculate_overlap<D, S, C, I, F, A, P, O>(
     target: &mut dyn Hooks,
     drafter: &mut D,
     spec_req: SpecReq,
     emit: &mut dyn FnMut(Event) -> bool,
     (mut on_chunk, init, mut draft, mut advance): (C, I, F, A),
+    (mut prep_overlap, mut on_taps): (P, O),
 ) -> Result<SpecStats, Error>
 where
     C: FnMut(&mut dyn Hooks, &mut D, usize, &[u32], usize, TapsBuf) -> Result<(), Error>,
@@ -270,24 +220,21 @@ where
         &mut dyn Hooks,
         &mut D,
         &mut S,
-        usize,
-        u32,
-        usize,
+        DraftMeta,
         Option<GumbelKey>,
     ) -> Result<Option<Vec<u32>>, Error>,
     A: FnMut(
         &mut dyn Hooks,
         &mut D,
         &mut S,
-        usize,
-        (usize, usize),
-        usize,
+        AdvMeta,
         &[u32],
         TapsBuf,
         &mut SpecStats,
-        f64,
         Option<(&[f32], usize)>,
     ) -> Result<(), Error>,
+    P: FnMut(&dyn Hooks, &mut D, &S, usize, usize) -> Result<bool, Error>,
+    O: FnMut(&mut D, u64) -> Result<(), Error>,
 {
     let ranked = target.rank().is_some();
     let lead = target.rank().is_none_or(|r| r == 0);
@@ -345,14 +292,14 @@ where
         span(&mut last_rows, 0, pos, prompt[pos..].iter().copied());
         let (mut anchor, anchor_lp, taps) = if sampling {
             let (mut logits, _, taps) = target.logits_local(&last_rows, &[0], need_taps, false)?;
-            let (allowed, edits, min_left) = guided.as_ref().map_or(
-                (
+            let (allowed, edits, min_left) = match &guided {
+                Some(g) => (Some(&g.next().0), &g.next().1[..], g.min_left()),
+                None => (
                     None,
                     &[][..],
                     request.min_tokens.saturating_sub(st.sim_emitted),
                 ),
-                |g| (Some(&g.next().0), &g.next().1[..], g.min_left()),
-            );
+            };
             let (id, lp) = st.sampler.draw_lp_held(
                 &mut logits,
                 allowed,
@@ -415,7 +362,7 @@ where
                 && g.queue().len() > q_cap
             {
                 if remaining > 1 {
-                    let _ = draft(target, drafter, &mut state, start, anchor, 0, None)?;
+                    let _ = draft(target, drafter, &mut state, (start, anchor, 0), None)?;
                 }
                 let take_n = q_cap.min(g.queue().len() - 1).max(1);
                 let chunk = g.drain_front(take_n);
@@ -431,17 +378,15 @@ where
                 if remaining > 1 {
                     let taps = target.step_taps_only(&rows)?;
                     let mut discard = SpecStats::default();
+                    let meta = (start, (0, 0), take_n, 0.0);
                     advance(
                         target,
                         drafter,
                         &mut state,
-                        start,
-                        (0, 0),
-                        take_n,
+                        meta,
                         &chunk,
                         taps,
                         &mut discard,
-                        0.0,
                         None,
                     )?;
                 } else {
@@ -462,7 +407,13 @@ where
                 1
             };
             let gkey = st.sampler.gumbel_key(0);
-            let drafts = draft(target, drafter, &mut state, start, anchor, draft_rem, gkey)?;
+            let drafts = draft(
+                target,
+                drafter,
+                &mut state,
+                (start, anchor, draft_rem),
+                gkey,
+            )?;
             let max_block = remaining
                 .saturating_sub(1)
                 .min(target.context().saturating_sub(start + 1))
@@ -492,35 +443,43 @@ where
                 [anchor].into_iter().chain(block.iter().copied()),
             );
             let (pick_rows, pick_rules) = plan.pick_rows(0);
+            let armed = need_taps
+                && target.runner().supports_overlap()
+                && (sampling || has_spec || guided.is_none())
+                && prep_overlap(&*target, drafter, &state, start, verify.len())?;
+            let mut cb = |addr| on_taps(drafter, addr);
+            let tcb = armed.then_some(&mut cb as tessera_engine_hooks::TapCb<'_>);
             let verify_t0 = Instant::now();
+            let (v, pr, nt) = (&verify, &pick_rows, need_taps);
             let (accepted, bonus, posterior, block_taps, mut step_lps, v_logits) = if sampling {
                 let (mut logits, vocab, taps) =
-                    target.logits_local(&verify, &pick_rows, need_taps, has_spec)?;
-                let (acc, bonus, lps) = if guided.is_some() {
-                    st.sampler.verify_plan_lps(
+                    target.logits_local_on_taps(v, pr, (nt, has_spec), tcb)?;
+                let (acc, bonus, lps) = match guided.is_some() {
+                    true => st.sampler.verify_plan_lps(
                         &plan,
                         fixed,
                         (&request.stop, min_left),
                         &mut logits,
                         vocab,
                         request.logprobs,
-                    )
-                } else {
-                    st.sampler
-                        .verify_lps(block, &mut logits, vocab, &[], 0, request.logprobs)
+                    ),
+                    false => {
+                        let lp = request.logprobs;
+                        st.sampler.verify_lps(block, &mut logits, vocab, &[], 0, lp)
+                    }
                 };
                 let post = block[..acc].iter().copied().chain([bonus]).collect();
                 (acc, bonus, post, taps, lps, Some((logits, vocab)))
             } else if !has_spec {
                 let (id, taps) = match &guided {
-                    Some(_) => target.pick_last(&verify, &pick_rules[0], need_taps)?,
+                    Some(_) => target.pick_last(v, &pick_rules[0], nt)?,
                     None => {
-                        let (ids, taps) = target.launch_local(
-                            &verify,
-                            &pick_rows,
+                        let (ids, taps) = target.launch_local_on_taps(
+                            v,
+                            pr,
                             Head::Full(None),
-                            need_taps,
-                            false,
+                            (nt, false),
+                            tcb,
                         )?;
                         (ids[0], taps)
                     }
@@ -528,9 +487,10 @@ where
                 let post = block.iter().copied().chain([id]).collect();
                 (block.len(), id, post, taps, Vec::new(), None)
             } else {
-                let all: Vec<u32> = (0..verify.len() as u32).collect();
+                let all: Vec<u32> = (0..v.len() as u32).collect();
                 let head = target.head_of(&plan.rules)?;
-                let (mut post, taps) = target.launch_local(&verify, &all, head, need_taps, true)?;
+                let (mut post, taps) =
+                    target.launch_local_on_taps(v, &all, head, (nt, true), tcb)?;
                 plan.apply_forced(&mut post);
                 let (acc, bonus) = accept(block, Target::Ids(&post));
                 (acc, bonus, post, taps, Vec::new(), None)
@@ -539,18 +499,19 @@ where
                 target.commit(accepted + 1)?;
             }
             let verify_ms = verify_t0.elapsed().as_secs_f64() * 1e3;
-            let spec_n = plan.spec_count();
-            let spec_acc = plan.spec_accepted(accepted);
+            let (spec_n, spec_acc) = (plan.spec_count(), plan.spec_accepted(accepted));
             if spec_n > 0 && lead && !st.stopped {
                 st.stopped = !st.stats.record_emit(spec_n, spec_acc, emit);
             }
-            fnv_u32(&mut st.hash, start as u32);
-            fnv_u32(&mut st.hash, block.len() as u32);
+            for v in [start as u32, block.len() as u32] {
+                fnv_u32(&mut st.hash, v);
+            }
             for &d in block {
                 fnv_u32(&mut st.hash, d);
             }
-            fnv_u32(&mut st.hash, accepted as u32);
-            fnv_u32(&mut st.hash, bonus);
+            for v in [accepted as u32, bonus] {
+                fnv_u32(&mut st.hash, v);
+            }
             let ended = match &mut guided {
                 Some(g) => g.apply_accepted(
                     &plan,
@@ -584,27 +545,16 @@ where
             if ranked && round.is_multiple_of(SYNC_EVERY) && target.sync(st.stopped, st.hash)? {
                 return Ok(st.stats);
             }
-            if let Some(block_taps) = block_taps {
-                let mut discard = SpecStats::default();
-                let stat_ref = if lead && !st.stopped {
+            let mut discard = SpecStats::default();
+            if let Some(taps) = block_taps {
+                let s = if lead && !st.stopped {
                     &mut st.stats
                 } else {
                     &mut discard
                 };
                 let vl = v_logits.as_ref().map(|(l, v)| (l.as_slice(), *v));
-                advance(
-                    target,
-                    drafter,
-                    &mut state,
-                    start,
-                    (spec_n, spec_acc),
-                    1 + accepted,
-                    &posterior,
-                    block_taps,
-                    stat_ref,
-                    verify_ms,
-                    vl,
-                )?;
+                let meta = (start, (spec_n, spec_acc), 1 + accepted, verify_ms);
+                advance(target, drafter, &mut state, meta, &posterior, taps, s, vl)?;
             }
             start += 1 + accepted;
             anchor = bonus;
@@ -646,14 +596,14 @@ pub fn ple_shape(graph: &Graph) -> Result<Option<(usize, usize)>, Error> {
         .0
         .last()
         .and_then(|d| d.value(&graph.dims, &|_| None))
-        .map(|n| n as usize)
-        .ok_or(Error::Taps)?;
+        .ok_or(Error::Taps)? as usize;
     let vocab = graph
         .dims
         .iter()
         .find(|d| d.name == Vocab)
-        .map(|d| d.size.max() as usize)
-        .ok_or(Error::Taps)?;
+        .ok_or(Error::Taps)?
+        .size
+        .max() as usize;
     Ok(Some((vocab, hidden)))
 }
 
@@ -737,40 +687,34 @@ pub fn round_ple(ple: Tensor, fmt: PleRowFormat, mode: PleRound) -> Tensor {
     {
         return ple;
     }
-    let out: Vec<f32> = match mode {
-        PleRound::Bf16Hw => src.iter().map(|&v| f32::from(Bf16::from(v))).collect(),
-        PleRound::Bf16Cuda => src
-            .iter()
-            .map(|&v| {
-                if v.is_nan() {
-                    f32::from(Bf16(0x7fff))
-                } else {
-                    f32::from(Bf16::from(v))
-                }
-            })
-            .collect(),
-        PleRound::Bf16Soft => src
-            .iter()
-            .map(|&v| {
+    let mut out = Vec::with_capacity(src.len());
+    for &v in src {
+        let r = match mode {
+            PleRound::Bf16Hw => f32::from(Bf16::from(v)),
+            PleRound::Bf16Cuda => f32::from(if v.is_nan() {
+                Bf16(0x7fff)
+            } else {
+                Bf16::from(v)
+            }),
+            PleRound::Bf16Soft => {
                 let b = v.to_bits();
-                let h = (b.wrapping_add(0x7fff).wrapping_add((b >> 16) & 1) >> 16) as u16;
-                f32::from(Bf16(h))
-            })
-            .collect(),
-        PleRound::Fp8Hw => src.iter().map(|&v| f32::from(E4M3::from(v))).collect(),
-        PleRound::Fp8Soft => src
-            .iter()
-            .map(|&v| {
+                f32::from(Bf16(
+                    (b.wrapping_add(0x7fff).wrapping_add((b >> 16) & 1) >> 16) as u16,
+                ))
+            }
+            PleRound::Fp8Hw => f32::from(E4M3::from(v)),
+            PleRound::Fp8Soft => {
                 let b = E4M3::from(v).0;
                 if (b & 0x7f) == 0x7f {
                     if b & 0x80 != 0 { -480.0 } else { 480.0 }
                 } else {
                     f32::from(E4M3(b))
                 }
-            })
-            .collect(),
-        PleRound::None => return ple,
-    };
+            }
+            PleRound::None => return ple,
+        };
+        out.push(r);
+    }
     Tensor::f32(ple.shape, out)
 }
 
@@ -804,10 +748,8 @@ pub fn ple_mark_cached(
     tokens: &[u32],
 ) {
     if tags.len() != cache_len {
-        tags.clear();
-        tags.resize(cache_len, u64::MAX);
-        seen.clear();
-        seen.resize(cache_len, 0);
+        *tags = vec![u64::MAX; cache_len];
+        *seen = vec![0; cache_len];
         *epoch = 0;
     }
     *epoch = epoch.wrapping_add(1);

@@ -90,8 +90,12 @@ macro_rules! shared_api {
             self.check(code, $end_label)
         }
 
-        fn replay(&self, exec: $crate::api::Handle) -> Result<(), $crate::Error> {
-            let code = unsafe { (self.$replay)(exec, ::std::ptr::null_mut()) };
+        fn replay(
+            &self,
+            exec: $crate::api::Handle,
+            stream: $crate::api::Handle,
+        ) -> Result<(), $crate::Error> {
+            let code = unsafe { (self.$replay)(exec, stream) };
             self.check(code, $replay_label)
         }
 
@@ -550,7 +554,8 @@ impl<A: Api> Device for Context<A> {
         }
         self.locked(|a| {
             a.on_write(&self.0.own, dst, size);
-            a.copy_d2d(dst, src, size)
+            let stream = self.stream_of(a, A::active_lane().with(Cell::get))?;
+            a.copy_d2d(dst, src, size, stream)
         })
     }
 
@@ -616,6 +621,9 @@ impl<A: Api> Context<A> {
         l2: (u64, usize, usize),
         f: impl FnOnce() -> Result<T, E>,
     ) -> Result<T, E> {
+        if self.active_lane() != 0 {
+            return f();
+        }
         let _l2 = self.lock_l2();
         self.set_l2_persist(l2).map_err(E::from)?;
         f()

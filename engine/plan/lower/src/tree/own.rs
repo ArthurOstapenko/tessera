@@ -980,3 +980,15 @@ pub(super) fn exact_f32(g: &Graph) -> Vec<bool> {
     }
     (0..len).map(|i| fwd[i] && bwd[i]).collect()
 }
+
+/// Nodes owned by `entry`, for append-only entries without outputs.
+pub(super) fn entry_owned(g: &Graph, entry: usize) -> Vec<bool> {
+    let mut owned = vec![false; g.nodes.len()];
+    for (i, n) in g.nodes.iter().enumerate() {
+        owned[i] = match n.op {
+            Op::Input { entry: en, .. } => en as usize == entry,
+            _ => n.args.iter().any(|a| owned[a.0 as usize]),
+        };
+    }
+    owned
+}

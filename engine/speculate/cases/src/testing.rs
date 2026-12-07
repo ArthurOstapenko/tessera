@@ -9,6 +9,7 @@ mod drive;
 pub mod guided;
 mod gumbel;
 mod helpers;
+pub mod ple;
 pub mod sampling;
 mod spec_len;
 mod ttt;

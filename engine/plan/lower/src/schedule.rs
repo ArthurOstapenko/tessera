@@ -211,12 +211,69 @@ fn packed_scratch(s: &Selected, order: &[usize], waves: bool) -> usize {
     }
 }
 
+/// Marks ops exclusive to `s.early_outputs`.
+fn early_ops(s: &Selected, before: &[Vec<usize>], is_comm: &[bool]) -> Vec<bool> {
+    let n = s.ops.len();
+    if s.early_outputs.is_empty() {
+        return vec![false; n];
+    }
+    let is_early_val = |v: Val| {
+        let b = s.base_val(v);
+        s.early_outputs.iter().any(|&e| s.base_val(e) == b)
+    };
+    let mut non_early = vec![false; n];
+    let mut stack = Vec::new();
+    for (i, op) in s.ops.iter().enumerate() {
+        let writes_non_early_out = std::iter::once(op.write)
+            .chain(op.also.iter().copied())
+            .any(|v| {
+                let b = s.base_val(v);
+                matches!(s.values[b.0 as usize].home, Home::Kept { .. })
+                    || (!is_early_val(b) && s.outputs.iter().any(|&(o, _)| s.base_val(o) == b))
+            });
+        if is_comm[i] || writes_non_early_out {
+            non_early[i] = true;
+            stack.push(i);
+        }
+    }
+    while let Some(u) = stack.pop() {
+        for &p in &before[u] {
+            if !non_early[p] {
+                non_early[p] = true;
+                stack.push(p);
+            }
+        }
+    }
+    let mut early = vec![false; n];
+    for (i, op) in s.ops.iter().enumerate() {
+        if !non_early[i]
+            && std::iter::once(op.write)
+                .chain(op.also.iter().copied())
+                .any(is_early_val)
+        {
+            early[i] = true;
+            stack.push(i);
+        }
+    }
+    while let Some(u) = stack.pop() {
+        for &p in &before[u] {
+            if !non_early[p] && !early[p] {
+                early[p] = true;
+                stack.push(p);
+            }
+        }
+    }
+    early
+}
+
+#[allow(clippy::too_many_arguments)]
 fn greedy_order(
     s: &Selected,
     waves: bool,
     after: &[Vec<usize>],
     init_waiting: &[usize],
     is_comm: &[bool],
+    early: &[bool],
     next_strip: &[usize],
     earliest_comm: Option<&[u32]>,
 ) -> Vec<usize> {
@@ -265,8 +322,9 @@ fn greedy_order(
         let key = |&at: &usize| {
             let i = ready[at];
             let stick = u8::from(next_strip.get(prev).copied() != Some(i));
+            let tap = u8::from(!early[i]);
             let feeds_next = u8::from(earliest_comm.is_some_and(|ec| ec[i] != next_seq));
-            (stick, tier(i), wave(i), feeds_next, lives.growth(i), i)
+            (stick, tier(i), wave(i), tap, feeds_next, lives.growth(i), i)
         };
         let next = ready.swap_remove((0..ready.len()).min_by_key(key).expect("ready"));
         prev = next;
@@ -354,11 +412,21 @@ fn order(s: &Selected, waves: bool) -> Vec<usize> {
             before[v].push(u);
         }
     }
+    let early = early_ops(s, &before, &is_comm);
     let mut allowed = direct_joins(s, &after, &before, &waiting, &is_comm, &depth, &comms);
     for w in comms.windows(2) {
         link(&mut after, &mut waiting, w[0], w[1]);
     }
-    let base = greedy_order(s, waves, &after, &waiting, &is_comm, &next_strip, None);
+    let base = greedy_order(
+        s,
+        waves,
+        &after,
+        &waiting,
+        &is_comm,
+        &early,
+        &next_strip,
+        None,
+    );
     if !allowed.iter().any(|&ok| ok) {
         return base;
     }
@@ -370,6 +438,7 @@ fn order(s: &Selected, waves: bool) -> Vec<usize> {
             &after,
             &waiting,
             &is_comm,
+            &early,
             &next_strip,
             Some(&earliest),
         )

@@ -1,0 +1,91 @@
+use crate::speculate::Drafter;
+use tessera_engine::{Recipe, Settings};
+use tessera_engine_hooks::TapsIn;
+use tessera_graph::DimName::{Context, Picks, Rows, Segments, Seqs};
+use tessera_graph::Role;
+use tessera_interp::Tensor;
+use tessera_lower::{Cache, Device, Wants, Weight};
+use tessera_models::dflash::{self, TargetSpec};
+use tessera_models::{decoder, shared::Swiglu};
+use tessera_testkit::{Noise, weights};
+
+#[test]
+fn ctx_pre_matches_entry0() {
+    let spec = TargetSpec {
+        vocab: 24,
+        hidden: 16,
+        layers: 4,
+        tied: false,
+    };
+    let mut cfg = dflash::Config::toy(&spec, 4, 0, 1, 32);
+    (cfg.causal, cfg.target_layers) = (true, vec![1, 2]);
+    let g = dflash::stepper::<()>(&cfg);
+    let w: Vec<_> = weights(&g, &mut Noise(77))
+        .into_iter()
+        .map(Weight::Floats)
+        .collect();
+    let open = || {
+        let mut d = Drafter::open(
+            g.clone(),
+            32,
+            4,
+            0,
+            &Recipe::default(),
+            &Settings::default(),
+        )
+        .unwrap();
+        d.set_causal(true);
+        d.load(&w).unwrap();
+        d
+    };
+    let (mut r, mut o) = (open(), open());
+    let (tw, wants) = (r.tap_width(), r.draft_wants());
+    let seed: Vec<f32> = (0..4 * tw)
+        .map(|i| ((i % 13) as f32 - 6.0) * 0.05)
+        .collect();
+    let r0 = r.run_taps(0, 3, 4, 0, TapsIn::Host(&seed), wants).unwrap();
+    let o0 = o.run_taps(0, 3, 4, 0, TapsIn::Host(&seed), wants).unwrap();
+    assert_eq!(r.read_draft(&r0).unwrap(), o.read_draft(&o0).unwrap());
+    let blk: Vec<f32> = (0..4 * tw)
+        .map(|i| ((i % 17) as f32 - 8.0) * 0.04)
+        .collect();
+    let r1 = r
+        .run_taps(0, 7, 6, 4, TapsIn::Host(&blk[..2 * tw]), wants)
+        .unwrap();
+    let pre = [
+        Some(Tensor::f32(vec![4, tw], blk)),
+        Some(Tensor::u32(vec![4], vec![4, 5, 6, 7])),
+        Some(Tensor::u32(vec![4], vec![0; 4])),
+    ];
+    o.core
+        .exec_entry(2, &pre, &[], &o.ctx_pre_sizes(8), Wants::NONE, true)
+        .unwrap();
+    let o1 = o.run_cached_query(0, 7, 6, wants).unwrap();
+    assert_eq!(r.read_draft(&r1).unwrap(), o.read_draft(&o1).unwrap());
+
+    let mut t_cfg = decoder::Config::toy(1, 32);
+    (t_cfg.stack.layers, t_cfg.stack.taps) = (4, vec![1, 2]);
+    let tg = decoder::stepper::<(), Swiglu>(&t_cfg);
+    let tw = Wants::roles(&tg, 0, &[Role::Tokens, Role::Taps]);
+    let ts = [
+        (Seqs, 1),
+        (Rows, 4),
+        (Context, 32),
+        (Segments, 1),
+        (Picks, 4),
+    ];
+    let mut cache = Cache::default();
+    let (tp, _) = cache
+        .wanting(&tg, 0, tw, &ts, &[], &Device::default())
+        .unwrap();
+    let ti = tg.entries[0]
+        .outputs
+        .iter()
+        .filter(|o| matches!(o.role, Role::Tokens | Role::Taps))
+        .position(|o| o.role == Role::Taps)
+        .unwrap();
+    assert!(
+        tessera_run::slice::tap_split(tp, tp.outputs[ti].slot)
+            .is_some_and(|s| s < tp.forward().end)
+    );
+}

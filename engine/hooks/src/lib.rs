@@ -435,6 +435,9 @@ pub fn mtp_buckets(cap: usize) -> Vec<usize> {
     out
 }
 
+/// Callback fired with the device tap address once taps finish.
+pub type TapCb<'a> = &'a mut dyn FnMut(u64) -> Result<(), Error>;
+
 /// The engine calls that speculative decoders make.
 pub trait Hooks {
     /// Maximum sequence length in tokens.
@@ -679,6 +682,16 @@ pub trait Hooks {
         taps: bool,
         peek: bool,
     ) -> Result<(Vec<f32>, usize, Option<TapsBuf>), Error>;
+    /// As `logits_local`, firing `cb(addr)` once taps finish.
+    fn logits_local_on_taps(
+        &mut self,
+        r: &[Row],
+        p: &[u32],
+        f: (bool, bool),
+        _cb: Option<TapCb<'_>>,
+    ) -> Result<(Vec<f32>, usize, Option<TapsBuf>), Error> {
+        self.logits_local(r, p, f.0, f.1)
+    }
     /// The ids after `picks` rows. Taps and peek on request.
     fn launch_local(
         &mut self,
@@ -688,6 +701,17 @@ pub trait Hooks {
         taps: bool,
         peek: bool,
     ) -> Result<(Vec<u32>, Option<TapsBuf>), Error>;
+    /// As `launch_local`, firing `cb(addr)` once taps finish.
+    fn launch_local_on_taps(
+        &mut self,
+        r: &[Row],
+        p: &[u32],
+        h: Head,
+        f: (bool, bool),
+        _cb: Option<TapCb<'_>>,
+    ) -> Result<(Vec<u32>, Option<TapsBuf>), Error> {
+        self.launch_local(r, p, h, f.0, f.1)
+    }
     /// The pick after the last row, and its taps.
     fn pick_last(
         &mut self,

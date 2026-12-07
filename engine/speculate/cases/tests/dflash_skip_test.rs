@@ -427,3 +427,13 @@ fn dflash_overlap_metrics() {
     drop(parked);
     assert_eq!((RUNNING.get(), WAITING.get()), (0, 0));
 }
+
+#[test]
+fn host_embed_tp_dual() {
+    tessera_speculate_cases::testing::ple::host_embed_tp_dual();
+}
+
+#[test]
+fn host_embed_gpu_variants() {
+    tessera_speculate_cases::testing::ple::host_embed_gpu_variants();
+}

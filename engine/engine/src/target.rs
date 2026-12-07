@@ -238,13 +238,14 @@ impl Engine {
     }
 
     /// Runs `rows` locally: the `first` outputs, and taps if asked.
-    fn tapped(
+    pub(crate) fn tapped(
         &mut self,
         rows: &[Row],
         picks: &[u32],
         (head, peek): (Head, bool),
         first: &[Role],
         taps: bool,
+        on_taps: Option<tessera_engine_hooks::TapCb<'_>>,
     ) -> Result<(Vec<Slot>, Option<TapsBuf>), Error> {
         let width = if taps {
             self.taps.ok_or(Error::Taps)?
@@ -258,7 +259,11 @@ impl Engine {
         let wanted = order.iter().filter(|o| roles.contains(&o.role));
         let at = |role| wanted.clone().position(|o| o.role == role).unwrap_or(0);
         let places: Vec<usize> = roles.iter().map(|&r| at(r)).collect();
-        let outputs = self.run_local(rows, picks, head, wants, peek)?;
+        let tap_cb = on_taps.filter(|_| taps).map(|cb| (places[first.len()], cb));
+        let outputs = match self.run_sliced(rows, picks, head, wants, peek, 1, tap_cb)? {
+            tessera_run::SliceOut::Done(out) => out,
+            tessera_run::SliceOut::Pending(_) => unreachable!("single slice never suspends"),
+        };
         let buf = taps
             .then(|| self.taps_buf(outputs[places[first.len()]], rows.len(), width))
             .transpose()?;
@@ -454,7 +459,7 @@ impl Engine {
         wants: Wants,
         peek: bool,
     ) -> Result<Vec<Slot>, Error> {
-        match self.run_sliced(rows, picks, head, wants, peek, 1)? {
+        match self.run_sliced(rows, picks, head, wants, peek, 1, None)? {
             tessera_run::SliceOut::Done(out) => Ok(out),
             tessera_run::SliceOut::Pending(_) => unreachable!("single slice never suspends"),
         }
@@ -815,7 +820,7 @@ impl Hooks for Engine {
             return Ok(TapsSlice::Done(buf.expect("taps were asked for")));
         }
         let s = if use_slice { slices } else { 1 };
-        match self.run_sliced(rows, &[], Head::Full(None), wants, false, s)? {
+        match self.run_sliced(rows, &[], Head::Full(None), wants, false, s, None)? {
             tessera_run::SliceOut::Done(outputs) => {
                 let buf = self.taps_buf(outputs[0], rows.len(), width)?;
                 self.report();
@@ -872,7 +877,8 @@ impl Hooks for Engine {
             return Ok((out, taps.expect("taps were asked for")));
         }
         let vocab = self.vocab.ok_or(Error::Scores)?;
-        let (out, taps) = self.tapped(rows, &all, head, &[Role::Tokens, Role::Logits], true)?;
+        let (out, taps) =
+            self.tapped(rows, &all, head, &[Role::Tokens, Role::Logits], true, None)?;
         let mut ids = self.runner.ids(out[0])?;
         ids.truncate(rows.len());
         let slot = out[1];
@@ -895,8 +901,14 @@ impl Hooks for Engine {
             return self.step_taps_last(rows);
         }
         let (param, vocab) = (sampler.device_row(), self.vocab.ok_or(Error::Scores)?);
-        let (out, taps) =
-            self.tapped(rows, &[0], (Head::Full(None), false), &[Role::Logits], true)?;
+        let (out, taps) = self.tapped(
+            rows,
+            &[0],
+            (Head::Full(None), false),
+            &[Role::Logits],
+            true,
+            None,
+        )?;
         let anchor = match self.runner.sample_rows(out[0], vocab, &[param])? {
             Some(ids) => ids[0],
             None => {
@@ -915,12 +927,17 @@ impl Hooks for Engine {
         taps: bool,
         peek: bool,
     ) -> Result<(Vec<f32>, usize, Option<TapsBuf>), Error> {
-        let vocab = self.vocab.ok_or(Error::Scores)?;
-        let (out, taps) =
-            self.tapped(rows, picks, (Head::Full(None), peek), &[Role::Logits], taps)?;
-        let logits = self.read_floats(out[0], picks.len() * vocab)?;
-        self.report();
-        Ok((logits, vocab, taps))
+        self.logits_with(rows, picks, taps, peek, None)
+    }
+
+    fn logits_local_on_taps(
+        &mut self,
+        rows: &[Row],
+        picks: &[u32],
+        (taps, peek): (bool, bool),
+        cb: Option<tessera_engine_hooks::TapCb<'_>>,
+    ) -> Result<(Vec<f32>, usize, Option<TapsBuf>), Error> {
+        self.logits_with(rows, picks, taps, peek, cb)
     }
 
     fn launch_local(
@@ -931,11 +948,18 @@ impl Hooks for Engine {
         taps: bool,
         peek: bool,
     ) -> Result<(Vec<u32>, Option<TapsBuf>), Error> {
-        let (out, taps) = self.tapped(rows, picks, (head, peek), &[Role::Tokens], taps)?;
-        let mut ids = self.runner.ids(out[0])?;
-        ids.truncate(picks.len());
-        self.report();
-        Ok((ids, taps))
+        self.launch_with(rows, picks, head, taps, peek, None)
+    }
+
+    fn launch_local_on_taps(
+        &mut self,
+        rows: &[Row],
+        picks: &[u32],
+        head: Head,
+        (taps, peek): (bool, bool),
+        cb: Option<tessera_engine_hooks::TapCb<'_>>,
+    ) -> Result<(Vec<u32>, Option<TapsBuf>), Error> {
+        self.launch_with(rows, picks, head, taps, peek, cb)
     }
 
     fn pick_last(
@@ -954,33 +978,5 @@ impl Hooks for Engine {
         let (mut row, _, taps) = self.logits_local(rows, &last, taps, false)?;
         let mut sampler = Sampler::new(Sampling::default());
         Ok((sampler.draw_row(&mut row, Some(&rules.0), &rules.1), taps))
-    }
-}
-
-impl Engine {
-    /// Whether the runner draws sampled tokens on the device.
-    pub(crate) fn can_sample_rows(&self) -> bool {
-        self.vocab.is_some() && self.runner.can_sample_rows()
-    }
-
-    /// Draws each row's last token on the device.
-    pub(crate) fn last_sampled(
-        &mut self,
-        rows: &[Row],
-        params: &[tessera_run::SampleRow],
-    ) -> Result<Vec<u32>, Error> {
-        let (picks, vocab) = (crate::ends(rows), self.vocab.ok_or(Error::Scores)?);
-        let wants = Wants::role(&self.graph, self.full, Role::Logits);
-        let out = self.run(rows, &picks, Head::Full(None), wants)?[0];
-        let ids = match self.runner.sample_rows(out, vocab, params)? {
-            Some(ids) => ids,
-            // Packed logits draw on the host, with the same units.
-            None => {
-                let mut logits = self.read_floats(out, picks.len() * vocab)?;
-                crate::sample::host_draws(&mut logits, vocab, params)
-            }
-        };
-        self.report();
-        Ok(ids)
     }
 }

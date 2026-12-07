@@ -381,6 +381,7 @@ pub fn join_rows(a: &Tensor, b: &Tensor) -> Tensor {
 pub struct TapSink<'a> {
     layers: &'a [u64],
     taken: Vec<Option<Tensor>>,
+    joined: Option<Tensor>,
 }
 
 impl<'a> TapSink<'a> {
@@ -388,14 +389,22 @@ impl<'a> TapSink<'a> {
         Self {
             layers,
             taken: vec![None; layers.len()],
+            joined: None,
         }
     }
 
     pub fn record(&mut self, at: u64, x: &Tensor) {
+        let mut hit = false;
         for (slot, &want) in self.taken.iter_mut().zip(self.layers) {
             if want == at {
                 *slot = Some(x.clone());
+                hit = true;
             }
+        }
+        if hit && self.joined.is_none() && self.taken.iter().all(Option::is_some) {
+            let mut iter = self.taken.iter().map(|t| t.as_ref().expect("tap"));
+            let first = iter.next().expect("non-empty").clone();
+            self.joined = Some(iter.fold(first, |all, t| all.concat(t)));
         }
     }
 
@@ -403,12 +412,8 @@ impl<'a> TapSink<'a> {
         if self.layers.is_empty() {
             return None;
         }
-        let mut iter = self
-            .taken
-            .into_iter()
-            .map(|t| t.unwrap_or_else(|| panic!("taps {:?} past the layers", self.layers)));
-        let first = iter.next()?;
-        Some(iter.fold(first, |all, t| all.concat(&t)))
+        self.joined
+            .or_else(|| panic!("taps {:?} past the layers", self.layers))
     }
 }
 

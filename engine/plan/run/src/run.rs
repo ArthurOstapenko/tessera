@@ -15,10 +15,7 @@ use tessera_engine_settings::{Memory, Reads};
 use tessera_gpukit::Platform;
 use tessera_graph::DimName;
 use tessera_kv::{Move, PageCopy};
-use tessera_lower::form::Load;
-use tessera_lower::{
-    Arg, Extent, Filed, Knobs, Launch, Launching, Loaded, Plan, Shape, Slot, Weight,
-};
+use tessera_lower::{Arg, Extent, Knobs, Launch, Launching, Loaded, Plan, Shape, Slot, Weight};
 use tessera_mem::{Tensor, View, copy};
 use tessera_profile::Profile;
 
@@ -578,6 +575,20 @@ pub trait Run {
     fn queue(&mut self, steps: Range<usize>) -> Result<(), Error> {
         self.submit(steps)
     }
+    /// Whether this runner supports side-lane overlap events.
+    fn supports_overlap(&self) -> bool {
+        false
+    }
+    /// Selects the active GPU lane on this thread.
+    fn set_lane(&mut self, _lane: u8) {}
+    /// Records sync event `slot` on `lane`.
+    fn record_lane(&mut self, _lane: u8, _slot: usize) -> Result<(), Error> {
+        Ok(())
+    }
+    /// Makes `lane` wait on sync event `slot`.
+    fn wait_lane(&mut self, _lane: u8, _slot: usize) -> Result<(), Error> {
+        Ok(())
+    }
     /// Rereads kernel files that changed. Returns what changed.
     fn refresh(&mut self) -> Result<Vec<Reload>, Error> {
         Ok(Vec::new())
@@ -950,44 +961,4 @@ pub trait Run {
     }
 }
 
-/// Reads a file's bytes into slots of its form.
-fn filed<R: Run + ?Sized>(
-    r: &mut R,
-    weight: u32,
-    form: &dyn Load,
-    file: &dyn Filed,
-) -> Result<bool, Error> {
-    if form.checks_bytes() {
-        return Ok(false);
-    }
-    let loaded: Vec<Loaded> = (r.plan().weights.iter())
-        .filter(|l| l.weight == weight)
-        .copied()
-        .collect();
-    let plain = |l: &Loaded| {
-        let slot = l.slot;
-        let whole = l.part.is_none() && l.share.is_none();
-        whole && slot.form.name() == form.name() && form.fits_size(slot.len, file.bytes())
-    };
-    let Some((first, rest)) = loaded.split_first() else {
-        return Ok(true);
-    };
-    if !loaded.iter().all(plain) {
-        return Ok(false);
-    }
-    let reads = r.base().reads;
-    let Some(into) = r.held_mut().mapped_slot(first.slot) else {
-        return Ok(false);
-    };
-    let len = file.bytes();
-    file.read(&mut into[..len], reads)
-        .map_err(|e| Error::WeightRead(weight, e))?;
-    if rest.is_empty() {
-        return Ok(true);
-    }
-    let bytes = r.held().bytes(first.slot)?;
-    for l in rest {
-        r.held_mut().upload(l.slot, &bytes[..len])?;
-    }
-    Ok(true)
-}
+use crate::slice::filed;

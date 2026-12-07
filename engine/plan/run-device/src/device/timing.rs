@@ -621,4 +621,29 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         }
         Ok(reloads)
     }
+
+    /// Collects mark regions from a resident step launch.
+    pub(super) fn resident_marks(&mut self, step: usize) -> Result<Option<Marks>, Error> {
+        if self.grid.get_mut().is_none() {
+            return Ok(None);
+        }
+        let was_profiling = self.base.profile.is_some();
+        if !was_profiling && let Some(grid) = self.grid.get_mut().as_mut() {
+            grid.profiling(true);
+        }
+        let launches = self.base.launches(step)?;
+        let mut ran = Ok(());
+        for launch in &launches {
+            if let Err(e) = self.persistent(step, launch) {
+                ran = Err(e);
+                break;
+            }
+        }
+        let taken = self.grid_marks();
+        if !was_profiling && let Some(grid) = self.grid.get_mut().as_mut() {
+            grid.profiling(false);
+        }
+        ran?;
+        Ok(Some(marks::merge(taken.into_iter().map(|(_, m)| m))))
+    }
 }

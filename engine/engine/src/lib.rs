@@ -778,6 +778,7 @@ impl Engine {
     }
 
     /// Runs `rows` locally, slicing forward steps when `slices > 1`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn run_sliced(
         &mut self,
         rows: &[Row],
@@ -786,6 +787,7 @@ impl Engine {
         wants: Wants,
         peek: bool,
         slices: usize,
+        on_taps: Option<(usize, tessera_engine_hooks::TapCb<'_>)>,
     ) -> Result<tessera_run::SliceOut, Error> {
         self.pending_copies.clear();
         self.check_rows(rows)?;
@@ -940,7 +942,7 @@ impl Engine {
             &self.device,
         )?;
         let lowered = Instant::now();
-        let outputs = plan.outputs.iter().map(|o| o.slot).collect();
+        let outputs: Vec<_> = plan.outputs.iter().map(|o| o.slot).collect();
         let tables = (plan.table, plan.index_table);
         self.runner.replan_shared(plan)?;
         let planned = Instant::now();
@@ -958,7 +960,13 @@ impl Engine {
             );
             ple.start_hint(|n| ranks::row_bucket_capped(n, ranks, cap));
         }
-        let out = tessera_run::slice::start_slice(&mut *self.runner, bound, outputs, slices)?;
+        let out = match on_taps {
+            Some((idx, cb)) => {
+                tessera_run::slice::run_with_taps(&mut *self.runner, Some(outputs[idx]), cb)?;
+                tessera_run::SliceOut::Done(outputs)
+            }
+            None => tessera_run::slice::start_slice(&mut *self.runner, bound, outputs, slices)?,
+        };
         let ran = Instant::now();
         for (name, dt) in [
             ("engine: plan", planned - start),

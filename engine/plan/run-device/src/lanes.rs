@@ -54,7 +54,8 @@ impl LaneSync {
         let n = steps.len();
         let mut waits = vec![Vec::new(); n];
         let mut records: Vec<Option<usize>> = vec![None; n];
-        let mut next_event = 0usize;
+        // Slots 0..2 are reserved for cross-runner overlap events.
+        let mut next_event = 2usize;
         let mut forks = Vec::new();
         let mut forked = [false; MAX_LANES];
         forked[0] = true;

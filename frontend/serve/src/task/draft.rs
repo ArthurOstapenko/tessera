@@ -92,17 +92,17 @@ pub(super) fn open_target(
 ) -> Result<(Engine, Bundle, Recipe), String> {
     let (o, target) = (load.options, repack_target(load, target)?);
     let mut recipe = target_recipe(o, settings, &target);
-    let budgeted = settings.memory != tessera_engine::Memory::Off;
-    let defaults = tessera_engine::draft_knobs(
+    let budget = settings.memory != tessera_engine::Memory::Off;
+    let d = tessera_engine::draft_knobs(
         !o.ranks.alone(),
-        budgeted,
+        budget,
         o.max_batch_rows,
         verify,
         held,
         peak,
     );
-    if !defaults.is_empty() {
-        recipe.shape = defaults.then(&recipe.shape);
+    if !d.is_empty() {
+        recipe.shape = d.then(&recipe.shape);
     }
     let parts = (&target.graph, &target.weights, target.ple.as_ref());
     let engine = open_engine(o, links, parts, &recipe, settings)?;
@@ -196,7 +196,7 @@ pub(super) struct Begin<'a> {
 pub(super) fn begin<'a>(
     load: &'a Load,
     settings: &Settings,
-    refuse_guided: bool,
+    (refuse_guided, dual_arx): (bool, bool),
 ) -> Result<Begin<'a>, String> {
     if load.on("--prefix-marks") {
         return Err("--prefix-marks does not combine with --draft or --mtp".into());
@@ -213,10 +213,10 @@ pub(super) fn begin<'a>(
         return Err(format!("{mode} cannot combine with --guided"));
     }
     let start = Instant::now();
-    let links = load
-        .options
+    let o = load.options;
+    let links = o
         .ranks
-        .join(settings, &load.options.knobs(), &load.options.progress)?;
+        .joined(settings, &o.knobs(), &o.progress, None, dual_arx)?;
     Ok(Begin {
         start,
         links,
@@ -298,13 +298,13 @@ pub(super) fn split_links(links: Option<Links>) -> (Option<Links>, Option<DraftL
         return (None, None);
     };
     let [target_sums, draft_sums] = Drafter::share_transport(sums);
-    let (target_grids, draft_grid) = match grids {
-        Grids::Sums(grid) => {
-            let [g0, g1] = Drafter::share_sum(grid);
-            (Grids::Sums(g0), Some(g1))
-        }
-        other => (other, None),
-    };
+    let (mut target_grids, mut draft_grid) = (grids, None);
+    if let Grids::DualSums(t, d) = target_grids {
+        (target_grids, draft_grid) = (Grids::Sums(t), Some(d));
+    } else if let Grids::Sums(grid) = target_grids {
+        let [g0, g1] = Drafter::share_sum(grid);
+        (target_grids, draft_grid) = (Grids::Sums(g0), Some(g1));
+    }
     (
         Some(([target_sums, control], target_grids, link)),
         Some((draft_sums, draft_grid, link)),
@@ -341,21 +341,15 @@ pub(super) fn open_drafter(
     let recipe = super::generate::draft_recipe(o, pair.pins.clone(), base);
     phase(&o.progress, "dflash", |progress| {
         let mut drafter = phase(progress, "compile", |_| {
-            let (g, ctx, blk, mask) = (
-                pair.graph.clone(),
-                pair.context,
-                pair.block,
-                pair.mask_token,
-            );
+            let (ctx, blk, mask) = (pair.context, pair.block, pair.mask_token);
+            let g = pair.graph.clone();
             match links {
                 Some((sums, grid, link)) => {
-                    let place = Place::mesh(
-                        sums.ranks() as usize,
-                        o.ranks.parts().to_vec(),
-                        settings.gpu().is_some(),
-                    )
-                    .with_link(link.latency, link.rate, link.tag)
-                    .with_wire(o.ranks.sum_wire());
+                    let parts = o.ranks.parts().to_vec();
+                    let gpu = settings.gpu().is_some();
+                    let place = Place::mesh(sums.ranks() as usize, parts, gpu)
+                        .with_link(link.latency, link.rate, link.tag)
+                        .with_wire(o.ranks.sum_wire());
                     Drafter::open_ranked(g, ctx, blk, mask, (&recipe, settings), place, sums, grid)
                 }
                 None => Drafter::open(g, ctx, blk, mask, &recipe, settings),
@@ -474,18 +468,15 @@ pub(super) fn mode_tokens(generate: &Generate) -> ModeTokens {
         .map(|id| (id, tok.decode(&[id])))
         .collect();
     let ids = |list: &[&str]| {
-        let mut out: Vec<_> = list.iter().filter_map(|s| tok.id(s.trim())).collect();
-        out.sort_unstable();
-        out.dedup();
-        out
+        let mut v: Vec<_> = list.iter().filter_map(|s| tok.id(s.trim())).collect();
+        v.sort_unstable();
+        v.dedup();
+        v
     };
-    let (tool_open, tool_close) = generate
-        .response
-        .as_ref()
-        .map_or_else(Default::default, |r| {
-            let m = r.markers();
-            (ids(&m.call_open), ids(&m.call_close))
-        });
+    let (tool_open, tool_close) = match &generate.response {
+        Some(r) => (ids(&r.markers().call_open), ids(&r.markers().call_close)),
+        None => (Vec::new(), Vec::new()),
+    };
     ModeTokens {
         backticks,
         tool_open,
@@ -493,41 +484,12 @@ pub(super) fn mode_tokens(generate: &Generate) -> ModeTokens {
     }
 }
 
-/// Runs continuous-batching DFlash decoding across many slots.
-fn serve_batch(
-    load: &Load,
-    engine: &mut Engine,
-    drafter: &mut Drafter,
-    served: Served,
-    sl: SpecLen,
-    kv_on: bool,
-) -> Result<(), String> {
-    let adaptive = sl.is_adaptive();
-    let knob = engine.knob_reader();
-    let mut batch = BatchDFlash::new(engine, drafter)
-        .map_err(|e| e.to_string())?
-        .with_spec_len(sl)
-        .with_knobs(knob);
-    if adaptive {
-        batch = batch.with_mode_tokens(mode_tokens(&served.generate));
-    }
-    if let Some(rows) = load.options.max_batch_rows {
-        batch = batch.with_prefill_chunk(rows);
-    }
-    if load.on("--reuse-prefix") || kv_on {
-        batch.reuse();
-    }
-    drive_batch(load, &mut batch, served)?;
-    let _ = engine.dismiss();
-    Ok(())
-}
-
 /// Enables adaptive levels, confidence priors, and zero-draft fallback.
 pub(super) fn fine_conf(sl: SpecLen) -> SpecLen {
-    match sl.is_adaptive() {
-        true => sl.with_fine_levels().with_conf_prior().with_allow_zero(),
-        false => sl,
+    if !sl.is_adaptive() {
+        return sl;
     }
+    sl.with_fine_levels().with_conf_prior().with_allow_zero()
 }
 
 /// Resolves `--draft`, mapping `"auto"` to the model directory.
@@ -535,9 +497,9 @@ pub(super) fn draft_path<'a>(
     given: Option<&'a str>,
     model: &'a std::path::Path,
 ) -> &'a std::path::Path {
-    match given.unwrap_or_default() {
-        "auto" => model,
-        other => std::path::Path::new(other),
+    match given {
+        Some("auto") => model,
+        other => std::path::Path::new(other.unwrap_or_default()),
     }
 }
 
@@ -545,7 +507,9 @@ pub(super) fn draft_path<'a>(
 fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let o = load.options;
     let draft_dir = draft_path(load.given("--draft"), &o.model);
-    let b = begin(load, &settings, false)?;
+    let dual_arx = o.slots == 1 && o.knobs().get("spec", "dflash_overlap").unwrap_or(1) != 0;
+    let b = begin(load, &settings, (false, dual_arx))?;
+    let dedicated_sum = matches!(&b.links, Some((_, Grids::DualSums(..), _)));
     let (target_links, draft_links) = split_links(b.links);
     let (start, rules, manifest) = (b.start, b.rules, b.manifest);
     let at = [o.slots as u64, o.max_model_len as u64];
@@ -556,7 +520,8 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
             tessera_bundle::dflash::load(p, (at, b.steps), &rules, &config, manifest)
                 .map_err(|e| e.to_string())
         })?;
-        let d = open_drafter(o, draft_links, &pair, &settings)?;
+        let mut d = open_drafter(o, draft_links, &pair, &settings)?;
+        d.set_dedicated_sum(dedicated_sum);
         let max_k = d.max_draft_k(o.slots > 1);
         (d, pair.target, pair.block, max_k)
     };
@@ -581,18 +546,32 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let (exp, cost) = (load.given("--spec-len").is_some(), CostModel::dual_dflash());
     let auto = auto_sparse_adaptive(exp, engine.moe_shape()) || (!exp && drafter.has_conf());
     let sl = fine_conf(spec_len(load, draft_k, cost, false, auto));
+    let (adaptive, knob) = (sl.is_adaptive(), engine.knob_reader());
     if batched {
-        return serve_batch(load, &mut engine, &mut drafter, served, sl, kv_on);
+        let mut batch = BatchDFlash::new(&mut engine, &mut drafter)
+            .map_err(|e| e.to_string())?
+            .with_spec_len(sl)
+            .with_knobs(knob);
+        if adaptive {
+            batch = batch.with_mode_tokens(mode_tokens(&served.generate));
+        }
+        if let Some(rows) = o.max_batch_rows {
+            batch = batch.with_prefill_chunk(rows);
+        }
+        if load.on("--reuse-prefix") || kv_on {
+            batch.reuse();
+        }
+        drive_batch(load, &mut batch, served)?;
+    } else {
+        let mut spec = Speculate::new(&mut engine, &mut drafter)
+            .map_err(|e| e.to_string())?
+            .with_spec_len(sl)
+            .with_knobs(knob);
+        if let Some(rows) = o.max_batch_rows {
+            spec = spec.with_prefill_chunk(rows);
+        }
+        serve(load, &settings, served, "dflash", &mut spec)?;
     }
-    let knob = engine.knob_reader();
-    let mut spec = Speculate::new(&mut engine, &mut drafter)
-        .map_err(|e| e.to_string())?
-        .with_spec_len(sl)
-        .with_knobs(knob);
-    if let Some(rows) = o.max_batch_rows {
-        spec = spec.with_prefill_chunk(rows);
-    }
-    serve(load, &settings, served, "dflash", &mut spec)?;
     let _ = engine.dismiss();
     Ok(())
 }

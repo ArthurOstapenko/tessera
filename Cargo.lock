@@ -3420,6 +3420,7 @@ dependencies = [
  "tessera-interp",
  "tessera-lower",
  "tessera-models",
+ "tessera-run",
  "tessera-run-device",
  "tessera-speculate",
  "tessera-speculate-core",

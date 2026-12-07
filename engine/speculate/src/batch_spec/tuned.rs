@@ -23,6 +23,7 @@ tessera_registry::knob_table! {
     suffix_max = SuffixCfg::DEFAULT_MAX, knob 0..=u64::MAX;
     prefill_slices = DEFAULT_SLICES, knob 1..=64;
     gumbel_coupled = 0, knob 0..=1;
+    dflash_overlap = 1, knob 0..=1;
     ttt_lr = 0, knob 0..=10_000;
     ttt_every = TTT_EVERY, knob 1..=256;
     beam_passes = BEAM_PASSES, knob 1..=2;

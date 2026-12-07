@@ -125,6 +125,8 @@ pub struct Tree<'a> {
     pub outputs: Vec<(T, Vec<usize>)>,
     /// Pinned storage form for each entry output slot.
     pub(crate) output_forms: Vec<&'static dyn Load>,
+    /// Whether each output finishes early before trailing layers.
+    pub(crate) early_outputs: Vec<bool>,
     /// Gather stages whose wire stays f32 for masked top-k.
     f32_wires: Vec<T>,
     /// Elements, shape and type of each input port.
@@ -345,7 +347,10 @@ impl<'a> Tree<'a> {
         let wanted = e.outputs.iter().enumerate().filter(|(i, _)| wants.has(*i));
         let outputs: Vec<usize> = wanted.clone().map(|(_, o)| o.node.0 as usize).collect();
         let all: Vec<usize> = e.outputs.iter().map(|o| o.node.0 as usize).collect();
-        let full = needed(g, &all);
+        let full = match all.is_empty() {
+            true => own::entry_owned(g, entry),
+            false => needed(g, &all),
+        };
         let mut roots = outputs.clone();
         if wants != Wants::ALL {
             // Keep every append a full launch would make.
@@ -382,6 +387,7 @@ impl<'a> Tree<'a> {
             roots: Vec::new(),
             outputs: Vec::new(),
             output_forms: Vec::new(),
+            early_outputs: Vec::new(),
             f32_wires: Vec::new(),
             ports: Vec::new(),
             sizes: sizes.to_vec(),
@@ -634,6 +640,10 @@ impl<'a> Tree<'a> {
             tree.outputs
                 .push((t, shape.iter().map(Extent::most).collect()));
             tree.output_forms.push(f);
+            tree.early_outputs.push(out.role == Role::Taps);
+        }
+        if tree.outputs.len() <= 1 {
+            tree.early_outputs.clear();
         }
         tree.roots = (0..len)
             .map(|i| {

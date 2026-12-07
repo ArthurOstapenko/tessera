@@ -14,9 +14,53 @@ use tessera_run::{Error as RunError, Run};
 pub(crate) use tessera_speculate_core::dfly::DflyCopy as D2dCopy;
 pub(crate) use tessera_speculate_core::spec_wire::{
     FNV_SEED, PleRound, SharedSum, SharedTransport, SpecReq, fill_d2d, fnv_u32, follow_loop,
-    ple_all_cached, ple_mark_cached, ple_round, ple_shape, round_ple, run_speculate,
-    run_speculate_timed, span, start_req, validate_ple,
+    ple_all_cached, ple_mark_cached, ple_round, ple_shape, round_ple, run_speculate_overlap, span,
+    start_req, validate_ple,
 };
+
+/// Shared SPMD speculative decode loop for drafters without tap overlap.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_speculate<D, S>(
+    target: &mut dyn Hooks,
+    drafter: &mut D,
+    spec_req: SpecReq,
+    emit: &mut dyn FnMut(Event) -> bool,
+    on_chunk: impl FnMut(&mut dyn Hooks, &mut D, usize, &[u32], usize, TapsBuf) -> Result<(), Error>,
+    init: impl FnOnce(&mut dyn Hooks, &mut D, usize, &[u32], u32, TapsBuf) -> Result<S, Error>,
+    mut draft: impl FnMut(
+        &mut dyn Hooks,
+        &mut D,
+        &mut S,
+        usize,
+        u32,
+        usize,
+    ) -> Result<Option<Vec<u32>>, Error>,
+    mut advance: impl FnMut(
+        &mut dyn Hooks,
+        &mut D,
+        &mut S,
+        usize,
+        (usize, usize),
+        usize,
+        &[u32],
+        TapsBuf,
+        &mut SpecStats,
+    ) -> Result<(), Error>,
+) -> Result<SpecStats, Error> {
+    run_speculate_overlap(
+        target,
+        drafter,
+        spec_req,
+        emit,
+        (
+            on_chunk,
+            init,
+            |t, d, s, (st, a, r), _| draft(t, d, s, st, a, r),
+            |t, d, s, (st, acc, c, _), p, tp, ss, _| advance(t, d, s, st, acc, c, p, tp, ss),
+        ),
+        (|_, _, _, _, _| Ok(false), |_, _| Ok(())),
+    )
+}
 
 /// Verifies TP ranks agree on PLE, TTT, and beam modes.
 pub(crate) fn agree_ple_mode(
@@ -234,21 +278,50 @@ pub(crate) use spec_entry;
 /// Request context for DFlash skip-drafting and split timing.
 pub(crate) struct DFlashCtx {
     dims: [usize; 5],
+    overlap: bool,
     pub(crate) timing: DFlashTiming,
     last_anchor: std::cell::Cell<Option<u32>>,
 }
 
 impl DFlashCtx {
-    pub(crate) fn new(t: &dyn Hooks, dr: &Drafter, policy: &SpecLen, req: &Request) -> Self {
+    pub(crate) fn new(
+        t: &dyn Hooks,
+        dr: &Drafter,
+        policy: &SpecLen,
+        req: &Request,
+        overlap: bool,
+    ) -> Self {
         let drop = dr
             .sliding_window()
             .map_or(0, |w| req.tokens.len().saturating_sub(w));
         let dims = [dr.block(), dr.tap_width(), t.context(), dr.context(), drop];
         Self {
             dims,
+            overlap,
             timing: DFlashTiming::new(t.rank(), req.guide.is_some(), policy),
             last_anchor: std::cell::Cell::new(None),
         }
+    }
+
+    fn prep_overlap(
+        &self,
+        dr: &mut Drafter,
+        st: &DFlashState,
+        start: usize,
+        n_rows: usize,
+    ) -> Result<bool, Error> {
+        if !self.overlap {
+            return Ok(false);
+        }
+        let [block, _, _, d_ctx, drop] = self.dims;
+        let Some(d_start) = start.checked_sub(drop) else {
+            return Ok(false);
+        };
+        if st.taps.ctx_pos() != d_start || n_rows == 0 || n_rows > block || d_start + block > d_ctx
+        {
+            return Ok(false);
+        }
+        dr.prepare_ctx_pre(0, d_start, n_rows)
     }
 
     fn on_chunk(
@@ -321,8 +394,11 @@ impl DFlashCtx {
         if rem == 0 {
             if d_start > st.taps.ctx_pos() && fits {
                 let _ = Self::flush_once(t, dr, st, tap_w, (anchor, d_start), dr.draft_wants())?;
-            } else if !fits {
-                st.taps.clear(dr.runner_mut());
+            } else {
+                dr.drain_overlap()?;
+                if !fits {
+                    st.taps.clear(dr.runner_mut());
+                }
             }
             (st.last_lp, st.last_action) = (None, DraftAction::Skip);
             dr.ttt.clear_cached([0]);
@@ -340,12 +416,17 @@ impl DFlashCtx {
         let ready = st.prepare_draft(dr.runner_mut(), t.runner(), tap_w, fits, rem, avail)?;
         dr.note_stage(st.taps.take_stats());
         if ready.is_none() {
+            dr.drain_overlap()?;
             dr.ttt.clear_cached([0]);
             self.last_anchor.set(None);
             return Ok(None);
         }
         let t0 = Instant::now();
-        let (out, flushed) = Self::flush_once(t, dr, st, tap_w, (anchor, d_start), w)?;
+        let (out, flushed) = if d_start == st.taps.ctx_pos() {
+            (dr.run_cached_query(0, anchor, d_start, w)?, 0)
+        } else {
+            Self::flush_once(t, dr, st, tap_w, (anchor, d_start), w)?
+        };
         let (mut drafts, mut lp) = dr
             .read_draft_coupled(&out, &[gkey])?
             .pop()
@@ -396,6 +477,14 @@ impl DFlashCtx {
         let max_k = dr.max_draft_k(false).min(st.spec.max_k());
         let avail = max_k.min(max_ctx.saturating_sub(next + 1));
         let fits = next + block <= max_ctx && next.saturating_sub(drop) + block <= d_ctx;
+        let block_taps = if dr.take_overlap_launched() {
+            let d_end = next.saturating_sub(drop);
+            dr.tap_rows += commit as u64;
+            dr.max_tap_end = dr.max_tap_end.max(d_end);
+            Err(d_end)
+        } else {
+            Ok(taps)
+        };
         st.advance(
             t,
             dr.runner_mut(),
@@ -406,7 +495,7 @@ impl DFlashCtx {
             v_ms,
             avail,
             fits,
-            taps,
+            block_taps,
             stats,
         )?;
         dr.note_stage(st.taps.take_stats());
@@ -479,12 +568,14 @@ pub(crate) fn run_dflash_req(
     policy: &mut SpecLen,
     req: SpecReq,
     spec: SpecLen,
+    overlap: bool,
     emit: &mut dyn FnMut(Event) -> bool,
 ) -> Result<SpecStats, Error> {
     drop_all_stages(drafter);
+    let _ = drafter.drain_overlap();
     drafter.ttt.reset_slot(0);
-    let ctx = DFlashCtx::new(target, drafter, policy, &req.request);
-    let res = run_speculate_timed(
+    let ctx = DFlashCtx::new(target, drafter, policy, &req.request, overlap);
+    let res = run_speculate_overlap(
         target,
         drafter,
         req,
@@ -494,22 +585,22 @@ pub(crate) fn run_dflash_req(
             |_: &mut dyn Hooks, d: &mut Drafter, p, _: &[u32], _, t| {
                 Ok(ctx.init(p, t, spec, d.stage_cap()))
             },
-            |t: &mut dyn Hooks, d: &mut Drafter, s: &mut _, p, a, r, g| {
-                ctx.draft(t, d, s, (p, a, r), g)
-            },
+            |t: &mut dyn Hooks, d: &mut Drafter, s: &mut _, args, g| ctx.draft(t, d, s, args, g),
             |t: &mut dyn Hooks,
              d: &mut Drafter,
              s: &mut _,
-             p,
-             a,
-             c,
+             meta,
              post: &[u32],
              tp,
              ss: &mut _,
-             v,
-             vl| { ctx.advance(t, d, s, (p, a, c, v), post, vl, tp, ss) },
+             vl| { ctx.advance(t, d, s, meta, post, vl, tp, ss) },
+        ),
+        (
+            |_: &dyn Hooks, d: &mut Drafter, s: &_, p, n| ctx.prep_overlap(d, s, p, n),
+            |d: &mut Drafter, addr| d.queue_ctx_pre(addr),
         ),
     );
+    let _ = drafter.drain_overlap();
     drop_all_stages(drafter);
     drafter.ttt.reset_slot(0);
     let stats = res?;

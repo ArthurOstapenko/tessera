@@ -166,6 +166,19 @@ impl DraftCore {
         self.exec_entry(0, feeds, d2d, sizes, wants, wait)
     }
 
+    pub(crate) fn ensure_solo_pool(&mut self, ctx: usize) -> Result<(), Error> {
+        if self.slots == 1
+            && let Some(lanes) = &self.lanes
+            && lanes.pages() < self.max_pool_pages
+        {
+            let need = ctx.div_ceil(lanes.page);
+            if need > lanes.pages() {
+                self.resize_kv_pool((lanes.pages() * 2).max(need).min(self.max_pool_pages))?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn exec_entry(
         &mut self,
         entry: usize,
@@ -175,15 +188,8 @@ impl DraftCore {
         wants: Wants,
         wait: bool,
     ) -> Result<Vec<Slot>, Error> {
-        if self.slots == 1
-            && let Some(lanes) = &self.lanes
-            && lanes.pages() < self.max_pool_pages
-            && let Some(&(_, ctx)) = sizes.iter().find(|(n, _)| *n == Context)
-        {
-            let need = (ctx as usize).div_ceil(lanes.page);
-            if need > lanes.pages() {
-                self.resize_kv_pool((lanes.pages() * 2).max(need).min(self.max_pool_pages))?;
-            }
+        if let Some(&(_, ctx)) = sizes.iter().find(|(n, _)| *n == Context) {
+            self.ensure_solo_pool(ctx as usize)?;
         }
         let (plan, bound) =
             self.plans
@@ -317,22 +323,24 @@ pub struct Drafter {
     pub(crate) draft_k: usize,
     tap_width: usize,
     pub(crate) mask_token: u32,
-    causal: bool,
+    pub(crate) causal: bool,
     selector_k: Option<usize>,
     pub(crate) has_conf: bool,
     has_markov: bool,
     has_logits: bool,
+    pub(crate) last_entry: usize,
     pub(crate) last_wants: Wants,
     pub(crate) ple: PleState,
     pub(crate) comm: Option<Box<dyn Transport>>,
     sliding_window: Option<usize>,
-    tap_rows: u64,
-    max_tap_end: usize,
+    pub(crate) tap_rows: u64,
+    pub(crate) max_tap_end: usize,
     stage_cap: usize,
     stage_d2d: u64,
     stage_host: u64,
     pub(crate) ttt: TttState,
     pub(crate) beam: BeamState,
+    pub(crate) overlap: crate::overlap::OverlapState,
 }
 
 draft_methods!(Drafter, full);
@@ -526,6 +534,7 @@ impl Drafter {
             has_conf,
             has_markov,
             has_logits,
+            last_entry: 0,
             last_wants: wants,
             ple,
             comm: None,
@@ -537,6 +546,7 @@ impl Drafter {
             stage_host: 0,
             ttt,
             beam,
+            overlap: crate::overlap::OverlapState::default(),
         })
     }
 
@@ -668,7 +678,8 @@ impl Drafter {
                 replan(filled, jobs, block * 2)?;
             }
         }
-        self.warm_cached()
+        self.warm_cached()?;
+        self.warm_overlap()
     }
 
     /// Peak bytes this drafter needs across solo and batched launches.
@@ -733,8 +744,8 @@ impl Drafter {
     }
 
     fn slot_by_role(&self, outputs: &[Slot], role: Role) -> Option<Slot> {
-        self.slot_in(0, self.last_wants, outputs, |i, r| {
-            r == role && !self.beam.is_beam_out(i)
+        self.slot_in(self.last_entry, self.last_wants, outputs, |i, r| {
+            r == role && !(self.last_entry == 0 && self.beam.is_beam_out(i))
         })
     }
 
@@ -844,6 +855,7 @@ impl Drafter {
         if jobs.is_empty() || jobs.len() > self.core.slots {
             return Err(Error::Rows);
         }
+        self.drain_overlap()?;
         let (mut total_new, mut max_end, mut max_start) = (0usize, 0usize, 0usize);
         for job in jobs {
             let n_new = job.start.checked_sub(job.ctx_pos).ok_or(Error::RowPlace)?;
@@ -915,6 +927,7 @@ impl Drafter {
         let slots = self
             .core
             .exec_tap(&feeds[..n_feeds], &d2d, &sizes, wants, true)?;
+        self.last_entry = 0;
         self.last_wants = wants;
         if self.ttt.active() {
             let pairs: Vec<(u32, u32)> = jobs.iter().map(|j| (j.slot, j.anchor)).collect();
@@ -929,6 +942,7 @@ impl Drafter {
 /// DFlash speculative decoding over a target and drafter pair.
 pub struct Speculate<'a> {
     gumbel_coupled: bool,
+    dflash_overlap: bool,
     prefill_chunk: Option<usize>,
     spec_len: SpecLen,
     drafter: &'a mut Drafter,
@@ -943,6 +957,7 @@ impl<'a> Speculate<'a> {
         }
         Ok(Self {
             gumbel_coupled: false,
+            dflash_overlap: true,
             prefill_chunk: None,
             spec_len: SpecLen::fixed(drafter.max_draft_k(false))
                 .with_cost(CostModel::dflash())
@@ -955,6 +970,7 @@ impl<'a> Speculate<'a> {
     /// Takes runtime speculation knobs.
     pub fn with_knobs(mut self, knob: impl Fn(&str, &str) -> Option<usize>) -> Self {
         self.gumbel_coupled = knob("spec", "gumbel_coupled").unwrap_or(0) != 0;
+        self.dflash_overlap = knob("spec", "dflash_overlap").unwrap_or(1) != 0;
         self
     }
 }
@@ -965,6 +981,14 @@ spec_entry!(
     spec_len => with_spec_len,
     gumbel = gumbel_coupled,
     |s, target, req, spec, emit| {
-        crate::spec_loop::run_dflash_req(target, s.drafter, &mut s.spec_len, req, spec, emit)
+        crate::spec_loop::run_dflash_req(
+            target,
+            s.drafter,
+            &mut s.spec_len,
+            req,
+            spec,
+            s.dflash_overlap,
+            emit,
+        )
     }
 );

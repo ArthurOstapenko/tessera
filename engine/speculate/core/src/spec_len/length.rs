@@ -833,7 +833,7 @@ impl DFlashState {
         verify_ms: f64,
         next_avail: usize,
         fits: bool,
-        block_taps: TapsBuf,
+        block_taps: Result<TapsBuf, usize>,
         stats: &mut super::SpecStats,
     ) -> Result<(), Error> {
         self.rounds += 1;
@@ -845,11 +845,13 @@ impl DFlashState {
         timing.sync_rank(target, &mut self.spec, self.rounds)?;
         self.cooldown
             .on_step_result(&self.spec, next_avail, self.last_action, spec_n, spec_acc);
-        if fits {
-            self.taps
-                .push_commit(stage, target.runner(), block_taps, commit, width)?;
-        } else {
-            self.taps.clear(stage);
+        match (fits, block_taps) {
+            (true, Ok(taps)) => {
+                self.taps
+                    .push_commit(stage, target.runner(), taps, commit, width)?
+            }
+            (true, Err(d_end)) => self.taps.finish_flush(stage, d_end),
+            (false, _) => self.taps.clear(stage),
         }
         Ok(())
     }
