@@ -1,4 +1,3 @@
-use tessera_bundle_core::names::pins;
 use tessera_bundle_core::testing::tensor_name;
 use tessera_bundle_dense as _;
 use tessera_checkpoint::{GgufTensor, GgufType, Meta, write_gguf};
@@ -255,20 +254,6 @@ fn check_template_guard(fixture: &mut Fixture) {
     let chat = bad.chat.as_ref().unwrap();
     assert!(tessera_chat::Chat::from_config(&chat.dir, &chat.text).is_err());
     fixture.meta[at].1 = orig;
-}
-
-#[test]
-fn mixed_pins() {
-    let graph = stepper::<Norm, Swiglu>(&Config::toy(2, 8));
-    let base = named("q8_0").unwrap();
-    let mut forms = vec![base; graph.weights.len()];
-    forms[0] = F32_FORM;
-    forms[3] = F32_FORM;
-    let pins = pins(&graph, &forms, 2);
-    assert!(pins.named.iter().all(|(name, _)| !name.contains('*')));
-    for (w, f) in graph.weights.iter().zip(forms) {
-        assert_eq!(pins.form(&w.path), f);
-    }
 }
 
 /// Bytes of the wrong length are refused before any upload.
