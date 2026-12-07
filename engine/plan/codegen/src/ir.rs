@@ -201,6 +201,48 @@ pub(crate) fn element(form: &dyn Load) -> Ty {
     }
 }
 
+/// Lines assigning each name, ascending by top-level position.
+pub(crate) fn assign_spots(stmts: &[Stmt]) -> std::collections::HashMap<&str, Vec<usize>> {
+    fn add<'a>(
+        stmt: &'a Stmt,
+        at: usize,
+        spots: &mut std::collections::HashMap<&'a str, Vec<usize>>,
+    ) {
+        match stmt {
+            Stmt::Assign { target, .. } => {
+                let mut base = target;
+                while let Expr::Field(inner, _) = base {
+                    base = inner;
+                }
+                if let Expr::Var(name) = base {
+                    spots.entry(name.as_str()).or_default().push(at);
+                }
+            }
+            Stmt::For { body, .. } | Stmt::TileEach { body, .. } => {
+                for s in body {
+                    add(s, at, spots);
+                }
+            }
+            Stmt::If { then, els, .. } => {
+                for s in then.iter().chain(els) {
+                    add(s, at, spots);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut spots = std::collections::HashMap::new();
+    for (at, s) in stmts.iter().enumerate() {
+        add(s, at, &mut spots);
+    }
+    spots
+}
+
+/// Names `stmts` assigns: `v` for `v.x = ..` too.
+pub(crate) fn assigned(stmts: &[Stmt]) -> std::collections::HashSet<&str> {
+    assign_spots(stmts).into_keys().collect()
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Stmt {
     Let {

@@ -1,6 +1,6 @@
 //! One kernel's tree inlined into another's, at build time.
 
-use crate::ir::{Body, Expr, Helper, Intrinsic, Param, Stmt};
+use crate::ir::{Body, Expr, Helper, Intrinsic, Param, Stmt, assigned};
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
@@ -166,7 +166,8 @@ impl Inliner {
                 }
                 // A name the callee never assigns reads as itself.
                 Param::Scalar { name, .. }
-                    if matches!(arg, Expr::Var(_)) && !assigns(&body.stmts, &name) =>
+                    if matches!(arg, Expr::Var(_))
+                        && !assigned(&body.stmts).contains(name.as_str()) =>
                 {
                     let Expr::Var(named) = arg else {
                         unreachable!()
@@ -341,16 +342,6 @@ fn returns(stmts: &[Stmt]) -> bool {
         Stmt::Return => true,
         Stmt::For { body, .. } | Stmt::TileEach { body, .. } => returns(body),
         Stmt::If { then, els, .. } => returns(then) || returns(els),
-        _ => false,
-    })
-}
-
-/// Whether any statement assigns to `name`.
-fn assigns(stmts: &[Stmt], name: &str) -> bool {
-    stmts.iter().any(|s| match s {
-        Stmt::Assign { target, .. } => matches!(target, Expr::Var(n) if n == name),
-        Stmt::For { body, .. } | Stmt::TileEach { body, .. } => assigns(body, name),
-        Stmt::If { then, els, .. } => assigns(then, name) || assigns(els, name),
         _ => false,
     })
 }

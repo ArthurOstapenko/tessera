@@ -253,3 +253,25 @@ fn opencl_keeps_spaces() {
         assert!(!cl.contains(&format!(" {word} =")), "{cl}");
     }
 }
+
+#[test]
+fn assigned_parts() {
+    use crate::ir::{Expr, Intrinsic, Stmt, assigned};
+    let set = |target: Expr| Stmt::Assign {
+        target,
+        op: None,
+        value: Expr::Call(Intrinsic::Lid, Vec::new()),
+    };
+    let var = |name: &str| Box::new(Expr::Var(name.into()));
+    let stmts = [
+        set(Expr::Var("a".into())),
+        Stmt::If {
+            cond: Expr::Bool(true),
+            then: vec![set(Expr::Field(var("v"), 'x'))],
+            els: Vec::new(),
+        },
+        set(Expr::Index(var("buf"), Box::new(Expr::Int(0)))),
+    ];
+    let names = assigned(&stmts);
+    assert!(names.contains("a") && names.contains("v") && !names.contains("buf"));
+}
