@@ -1,15 +1,18 @@
 //! Recipe retuning and live prefix coalescing tests.
 
+use tessera_engine::comm::Transport;
 use tessera_engine::kv::KvConfig;
 use tessera_engine::qwen4_exp::{
     Config as QCfg, DenseMlp, mtp_config, mtp_stepper, mtp_tap_layer, stepper as qstepper,
 };
 use tessera_engine::testing::{
-    collect_ids, float_weights, gen_ids, kept_k, open_engine, req, row, run_reuse, toy_decoder,
+    collect_ids, float_weights, gen_ids, host_settings, kept_k, loopback_links, open_engine, req,
+    row, run_reuse, toy_decoder, two_place,
 };
 use tessera_engine::{Batch, BatchMtp, Engine, Event, Fair, Knobs, MtpDrafter, Request, Row};
 use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::{Compute, Dtype, Pins, Recipe, Settings, kept};
+use tessera_models::mla;
 use tessera_run_device::testing::runs;
 
 #[test]
@@ -44,6 +47,100 @@ fn retune_rejects_incompatible() {
         }
         assert_eq!(gen_ids(&mut engine, req(&[3, 9, 4], 5)), want);
     }
+    check_ranked_retune();
+}
+
+fn check_ranked_retune() {
+    let mut cfg = mla::Config::glm53_small();
+    cfg.stack.layers = 2;
+    cfg.stack.max_context = 4096;
+    let graph = mla::stepper::<mla::RotatedMoe>(&cfg);
+    let settings = host_settings();
+    let mut base = Recipe {
+        pins: Pins::default().default_native(),
+        ..Recipe::default()
+    };
+    base.shape.parse("ranks:own_rows=4").unwrap();
+    let knob = |k: &str| {
+        let mut r = base.clone();
+        r.shape.parse(k).unwrap();
+        r
+    };
+    let fast = knob("tiled:band=4");
+    let mut bad_sum = base.clone();
+    bad_sum.dtype.push(Dtype::parse("@sum=bf16").unwrap());
+    let cases: Vec<(Recipe, Recipe, bool)> = std::iter::once((fast.clone(), fast.clone(), true))
+        .chain(
+            [
+                knob("arx_sum:max_grid=12"),
+                knob("grid_sum:threads=256"),
+                knob("p2p_sum:threads=128"),
+                knob("ranks:own_rows=0"),
+                knob("ranks:own_rows=2"),
+                knob("ranks:split_rows=0"),
+                knob("batch:rows=8"),
+                bad_sum,
+            ]
+            .into_iter()
+            .map(|r| (r.clone(), r, false)),
+        )
+        .chain(std::iter::once((
+            fast.clone(),
+            knob("arx_sum:max_grid=12"),
+            false,
+        )))
+        .collect();
+    let [[s0, s1], [c0, c1]] = loopback_links();
+    let prefill = [row(0, 5, 0), row(0, 7, 1), row(0, 9, 2), row(0, 2, 3)];
+    let decode = [row(0, 4, 4)];
+    let open = |s, c| {
+        let ctl: Box<dyn Transport> = Box::new(c);
+        let mut e = Engine::open_ranked(
+            graph.clone(),
+            16,
+            (&base, &settings),
+            two_place(false),
+            s,
+            ctl,
+        )
+        .unwrap();
+        e.ready().unwrap();
+        e.load(&float_weights(&graph, 3)).unwrap();
+        e
+    };
+    std::thread::scope(|sc| {
+        let follower = sc.spawn(|| {
+            let mut e = open(s1, c1);
+            let mut idx = 0;
+            while e.heed().unwrap().is_some() {
+                let (_, ref r, want) = cases[idx];
+                assert_eq!(e.retune(r).unwrap(), want);
+                idx += 1;
+            }
+            assert_eq!(idx, cases.len());
+        });
+        let fresh = || {
+            let mut e = Engine::open(graph.clone(), 16, &fast, &settings).unwrap();
+            e.load(&float_weights(&graph, 3)).unwrap();
+            e
+        };
+        let mut lead = open(s0, c0);
+        for (idx, (r, _, want)) in cases.iter().enumerate() {
+            lead.tune_ranks(&[idx as u8]).unwrap();
+            assert_eq!(lead.retune(r).unwrap(), *want);
+            if idx == 0 {
+                let mut alone = fresh();
+                assert_eq!(lead.step(&prefill).unwrap(), alone.step(&prefill).unwrap());
+                assert_eq!(lead.step(&decode).unwrap(), alone.step(&decode).unwrap());
+            }
+        }
+        // Ranks remain usable after fallback and mismatch rounds.
+        let mut alone = fresh();
+        assert_eq!(lead.step(&prefill).unwrap(), alone.step(&prefill).unwrap());
+        assert_eq!(lead.step(&decode).unwrap(), alone.step(&decode).unwrap());
+        lead.dismiss().unwrap();
+        follower.join().unwrap();
+    });
 }
 
 fn step_both(engine: &mut Engine) -> Vec<f32> {

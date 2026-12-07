@@ -841,22 +841,18 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     };
     let config = loaded.config.as_deref();
     generate.mark_data(config).map_err(|e| e.to_string())?;
-    let tuner = match load.on("--tune") {
-        true => {
-            let (name, chunk) = (&load.info.name, engine.chunk(o.max_batch_rows));
-            let asker = (Waker::Seat(seat.asker()), load.asks.clone());
-            let tuner = Tuner::new(name, &engine, &source.graph, chunk, &source.recipe, asker);
-            tuner.attach(&mut engine);
-            Some(Arc::new(tuner.ranked(!o.ranks.alone()).slots(o.slots)))
-        }
-        false => None,
-    };
+    let tuner = load.on("--tune").then(|| {
+        let (name, chunk) = (&load.info.name, engine.chunk(o.max_batch_rows));
+        let asker = (Waker::Seat(seat.asker()), load.asks.clone());
+        let tuner = Tuner::new(name, &engine, &source.graph, chunk, &source.recipe, asker);
+        tuner.attach(&mut engine);
+        Arc::new(tuner.ranked(!o.ranks.alone()).slots(o.slots))
+    });
     let tune = tuner.clone().map(|t| t as Arc<dyn Tune>);
     let marks = load.count("--prefix-marks", 0).saturating_mul(1 << 20);
     let mut jobs = seated(load, generate, scores, Waker::Seat(seat.asker()), tune);
     let mut parked = Parked::default();
-    let mut pending = lazy;
-    let ranked = !o.ranks.alone();
+    let (mut pending, ranked) = (lazy, !o.ranks.alone());
     loop {
         let count = source.graph.weights.len() as u32;
         let stopped = std::thread::scope(|scope| {
@@ -885,50 +881,40 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         let start = Instant::now();
         let stopped = match (stopped, &tuner) {
             (Stopped::Retune(held, asked), Some(tuner)) => match agreed(&mut engine, &asked)? {
-                Ok(()) if o.ranks.alone() => {
-                    let fast = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        engine.retune(&asked.recipe)
-                    }));
-                    if matches!(fast, Ok(Ok(true))) {
-                        let seconds = start.elapsed().as_secs_f64();
-                        tuner.loaded(&engine, &asked.recipe, seconds, None);
-                        seat.loaded(engine.bytes(), seconds, engine.memory());
-                        source.recipe = asked.recipe;
-                        parked = held;
-                        continue;
-                    }
-                    Stopped::Retune(held, asked)
+                Ok(()) if retune_ok(&mut engine, &asked.recipe, o.ranks.alone())? => {
+                    let s = start.elapsed().as_secs_f64();
+                    tuner.loaded(&engine, &asked.recipe, s, None);
+                    seat.loaded(engine.bytes(), s, engine.memory());
+                    (source.recipe, parked) = (asked.recipe, held);
+                    continue;
                 }
                 Ok(()) => Stopped::Retune(held, asked),
                 Err(e) => {
-                    let seconds = start.elapsed().as_secs_f64();
-                    tuner.loaded(&engine, &source.recipe, seconds, Some(e));
+                    let s = start.elapsed().as_secs_f64();
+                    tuner.loaded(&engine, &source.recipe, s, Some(e));
                     parked = held;
                     continue;
                 }
             },
             (stopped, _) => stopped,
         };
-        let saved = match &stopped {
-            Stopped::Retune(..) => engine.take_host_kv(),
-            Stopped::Left(_) => None,
-        };
+        let saved = matches!(&stopped, Stopped::Retune(..))
+            .then(|| engine.take_host_kv())
+            .flatten();
         drop(engine);
         (engine, kv_on) = match (stopped, &tuner) {
             (Stopped::Retune(held, asked), Some(tuner)) => {
-                parked = held;
-                pending = false;
+                (parked, pending) = (held, false);
                 let (opened, now, failed) = source.reload(asked.recipe, saved)?;
-                let (seconds, engine) = (start.elapsed().as_secs_f64(), &opened.0);
-                tuner.loaded(engine, &now, seconds, failed);
-                seat.loaded(engine.bytes(), seconds, engine.memory());
+                let (s, e) = (start.elapsed().as_secs_f64(), &opened.0);
+                tuner.loaded(e, &now, s, failed);
+                seat.loaded(e.bytes(), s, e.memory());
                 source.recipe = now;
                 opened
             }
             (Stopped::Left(held) | Stopped::Retune(held, _), _) => {
-                parked = held;
+                (parked, pending) = (held, lazy);
                 seat.left();
-                pending = lazy;
                 source.enter(&seat, None, &Progress::default(), lazy)?
             }
         };
@@ -936,6 +922,14 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
             tuner.attach(&mut engine);
         }
     }
+}
+
+fn retune_ok(e: &mut Engine, r: &Recipe, alone: bool) -> Result<bool, String> {
+    if !alone {
+        return e.retune(r).map_err(|e| e.to_string());
+    }
+    let run = std::panic::AssertUnwindSafe(|| e.retune(r));
+    Ok(matches!(std::panic::catch_unwind(run), Ok(Ok(true))))
 }
 
 /// Hands `asked` to the other ranks for their verdict.
@@ -946,9 +940,8 @@ fn agreed(engine: &mut Engine, asked: &Asked) -> Result<Result<(), String>, Stri
 
 /// Runs rank 0's launches. Reloads with it on each tune.
 fn follow(source: &mut Source, mut engine: Engine) -> Result<(), String> {
-    let o = source.o;
     while let Some(ask) = engine.heed().map_err(|e| e.to_string())? {
-        let chunk = engine.chunk(o.max_batch_rows);
+        let chunk = engine.chunk(source.o.max_batch_rows);
         let tried = prepare(&engine, &source.recipe, &ask, chunk);
         let mine = tried.as_ref().map(drop).map_err(String::clone);
         let agreed = engine.agree(mine).map_err(|e| e.to_string())?;
@@ -956,6 +949,10 @@ fn follow(source: &mut Source, mut engine: Engine) -> Result<(), String> {
         let (Ok(recipe), Ok(())) = (tried, agreed) else {
             continue;
         };
+        if engine.retune(&recipe).map_err(|e| e.to_string())? {
+            source.recipe = recipe;
+            continue;
+        }
         let saved = engine.take_host_kv();
         drop(engine);
         let ((opened, _), now, _) = source.reload(recipe, saved)?;
