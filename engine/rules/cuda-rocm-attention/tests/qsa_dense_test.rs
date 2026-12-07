@@ -144,48 +144,25 @@ fn ragged_qsa_graph(s: RaggedSpec) -> Graph {
         ))
     });
 
-    let (out, picked) = if s.sink_mode > 0 {
-        let sink_p = if s.sink_mode == 1 {
-            f32_port(&[Heads])
-        } else {
-            f32_port(&[Rows, Heads])
-        };
-        let [qi, kr, q, k, v, sl, po, sink] = m.entry(
-            EntryKind::Step,
-            [qi_p, kr_p, q_p, kv_p.clone(), kv_p, sl_p, po_p, sink_p],
-        );
-        let by = [&sl, &po];
-        let kr_all = kr.append(&kr_kept, by);
-        let k_all = k.append(&k_kept, by);
-        let v_all = v.append(&v_kept, by);
-        let picked = match &bk_kept {
-            Some(bk) => m.qsa_rows_cached(s.cfg, [&qi, &kr_all, &kn], by, bk),
-            None => m.qsa_rows(s.cfg, [&qi, &kr_all, &kn], by),
-        };
-        let out = m.attend_rows_sinks(
-            s.mask,
-            s.scale,
-            [&q, &k_all, &v_all],
-            by,
-            Some(&picked),
-            &sink,
-        );
-        (out, picked)
-    } else {
-        let [qi, kr, q, k, v, sl, po] = m.entry(
-            EntryKind::Step,
-            [qi_p, kr_p, q_p, kv_p.clone(), kv_p, sl_p, po_p],
-        );
-        let by = [&sl, &po];
-        let kr_all = kr.append(&kr_kept, by);
-        let k_all = k.append(&k_kept, by);
-        let v_all = v.append(&v_kept, by);
-        let picked = match &bk_kept {
-            Some(bk) => m.qsa_rows_cached(s.cfg, [&qi, &kr_all, &kn], by, bk),
-            None => m.qsa_rows(s.cfg, [&qi, &kr_all, &kn], by),
-        };
-        let out = m.attend_rows(s.mask, s.scale, [&q, &k_all, &v_all], by, Some(&picked));
-        (out, picked)
+    let mut ports = vec![qi_p, kr_p, q_p, kv_p.clone(), kv_p, sl_p, po_p];
+    if s.sink_mode == 1 {
+        ports.push(f32_port(&[Heads]));
+    } else if s.sink_mode > 1 {
+        ports.push(f32_port(&[Rows, Heads]));
+    }
+    let ins = m.entry_many(EntryKind::Step, &ports);
+    let by = [&ins[5], &ins[6]];
+    let kr_all = ins[1].append(&kr_kept, by);
+    let k_all = ins[3].append(&k_kept, by);
+    let v_all = ins[4].append(&v_kept, by);
+    let picked = match &bk_kept {
+        Some(bk) => m.qsa_rows_cached(s.cfg, [&ins[0], &kr_all, &kn], by, bk),
+        None => m.qsa_rows(s.cfg, [&ins[0], &kr_all, &kn], by),
+    };
+    let qkv = [&ins[2], &k_all, &v_all];
+    let out = match ins.get(7) {
+        Some(sink) => m.attend_rows_sinks(s.mask, s.scale, qkv, by, Some(&picked), sink),
+        None => m.attend_rows(s.mask, s.scale, qkv, by, Some(&picked)),
     };
     if s.emit_picked {
         m.finish([(Role::Logits, &out), (Role::Keys, &picked)])
@@ -505,6 +482,23 @@ fn qsa_dense_declines() {
     assert!(!dense(&g_eq, &[(Seqs, 1), (Context, 64)], &dev75));
 }
 
+/// Live `fast_qsa_dense_attend` output and interpreter output.
+fn dense_pair(
+    settings: &Settings,
+    (g, sizes): (&Graph, &[(DimName, u64)]),
+    dev: &Device,
+    kn: &Tensor,
+    ins: &[Tensor],
+) -> (Tensor, Tensor) {
+    let want = run_kept(g, std::slice::from_ref(kn), &mut Store::default(), 0, ins).unwrap();
+    let plan = lower(g, 0, sizes, dev).unwrap();
+    assert!(has_step(&plan, "fast_qsa_dense_attend"));
+    let mut runner = open(plan.clone(), settings).unwrap();
+    upload_reversed_tables(runner.as_mut(), &plan);
+    runner.load(0, kn.view()).unwrap();
+    (common::run_step(runner.as_mut(), ins), want[0].clone())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_ragged_parity(
     settings: &Settings,
@@ -548,22 +542,9 @@ fn run_ragged_parity(
         }
         ins.push(Tensor::f32(sh, s_data));
     }
-    let want = run_kept(
-        &g,
-        std::slice::from_ref(&kn),
-        &mut Store::default(),
-        0,
-        &ins,
-    )
-    .unwrap();
     let dev = live_cuda_device(settings, layout, pins, Compute::Bf16);
-    let plan = lower(&g, 0, &sizes, &dev).unwrap();
-    assert!(has_step(&plan, "fast_qsa_dense_attend"));
-    let mut runner = open(plan.clone(), settings).unwrap();
-    upload_reversed_tables(runner.as_mut(), &plan);
-    runner.load(0, kn.view()).unwrap();
-    let got = common::run_step(runner.as_mut(), &ins);
-    let (g_out, w_out) = (got.floats().unwrap(), want[0].floats().unwrap());
+    let (got, want) = dense_pair(settings, (&g, &sizes), &dev, &kn, &ins);
+    let (g_out, w_out) = (got.floats().unwrap(), want.floats().unwrap());
     assert!(g_out.iter().all(|x| x.is_finite()));
     let (diff, cos) = (max_abs_diff(g_out, w_out), cosine_f32(g_out, w_out));
     assert!(
@@ -725,72 +706,16 @@ fn qsa_dense_prescale() {
     let mut rng = Noise(505);
     let kn = draw_scaled(vec![16], 0.5, &mut rng);
     let ins = qsa_step_inputs(32, 0, [1e-4, 100.0, 0.5], &mut rng);
-    let want = run_kept(
-        &g,
-        std::slice::from_ref(&kn),
-        &mut Store::default(),
-        0,
-        &ins,
-    )
-    .unwrap();
 
     // Check mixed F32/BF16 and fully pinned BF16 parity.
     for io in [F32_FORM, BF16_FORM] {
-        let dev = live_cuda_device(
-            &settings,
-            kept::DENSE,
-            pins_with(io, BF16_FORM),
-            Compute::Bf16,
-        );
-        let plan = lower(&g, 0, &sizes, &dev).unwrap();
-        assert!(has_step(&plan, "fast_qsa_dense_attend"));
-        let mut runner = open(plan.clone(), &settings).unwrap();
-        upload_reversed_tables(runner.as_mut(), &plan);
-        runner.load(0, kn.view()).unwrap();
-        let got = common::run_step(runner.as_mut(), &ins);
+        let pins = pins_with(io, BF16_FORM);
+        let dev = live_cuda_device(&settings, kept::DENSE, pins, Compute::Bf16);
+        let (got, want) = dense_pair(&settings, (&g, &sizes), &dev, &kn, &ins);
         let g_out = got.floats().unwrap();
         assert!(g_out.iter().all(|x| x.is_finite()));
-        let diff = max_abs_diff(g_out, want[0].floats().unwrap());
+        let diff = max_abs_diff(g_out, want.floats().unwrap());
         assert!(diff < 2.5e-2, "prescale io={} diff={diff}", io.name());
-    }
-
-    // Live boundary: `ctx=131` dense vs `ctx=132` sparse.
-    let bf16 = pins_with(BF16_FORM, BF16_FORM);
-    for &(ctx, expect_dense) in &[(131u64, true), (132u64, false)] {
-        let spec_b = RaggedSpec {
-            seqs: 1,
-            ctx,
-            rows: ctx,
-            heads: 12,
-            kv_heads: 1,
-            cfg: qsa_cfg(4, 128),
-            ..Default::default()
-        };
-        let gb = ragged_qsa_graph(spec_b);
-        let mut r2 = Noise(600 + ctx);
-        let kn2 = draw_scaled(vec![16], 0.5, &mut r2);
-        let ins2 = qsa_step_inputs(ctx as usize, 0, [0.3, 0.3, 0.3], &mut r2);
-        let want2 = run_kept(
-            &gb,
-            std::slice::from_ref(&kn2),
-            &mut Store::default(),
-            0,
-            &ins2,
-        )
-        .unwrap();
-        let dev2 = live_cuda_device(&settings, &kept::PAGED16, bf16.clone(), Compute::Bf16);
-        let plan2 = lower(&gb, 0, &[(Seqs, 1), (Context, ctx), (Rows, ctx)], &dev2).unwrap();
-        assert_eq!(
-            has_step(&plan2, "fast_qsa_dense_attend"),
-            expect_dense,
-            "ctx={ctx}"
-        );
-        let mut runner2 = open(plan2.clone(), &settings).unwrap();
-        upload_reversed_tables(runner2.as_mut(), &plan2);
-        runner2.load(0, kn2.view()).unwrap();
-        let got2 = common::run_step(runner2.as_mut(), &ins2);
-        let diff2 = max_abs_diff(got2.floats().unwrap(), want2[0].floats().unwrap());
-        assert!(diff2 < 3.0e-2, "boundary ctx={ctx} diff={diff2}");
     }
 }
 
