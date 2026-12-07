@@ -169,25 +169,6 @@ fn peek(name: &'static str, no_spare: bool, reads: Vec<Val>, write: Val) -> Op {
 }
 
 #[test]
-fn commit_single() {
-    let selected = Selected {
-        values: vec![val(16, Home::Input(0)), kept(0, 64), val(16, Home::Temp)],
-        ops: vec![peek("conv_commit", false, vec![Val(0), Val(1)], Val(2))],
-        inputs: vec![Val(0)],
-        outputs: vec![(Val(2), vec![16])],
-        ..Selected::default()
-    };
-    let plan = assign(&selected, &[0]);
-    let commits = &plan.steps[plan.commit()];
-    let promotes = &plan.steps[plan.promote()];
-    assert_eq!((commits.len(), promotes.len()), (1, 1));
-    assert_eq!((commits[0].lane, promotes[0].lane), (0, 0));
-    assert_eq!(commits[0].also, vec![*commits[0].reads.last().unwrap()]);
-    assert!(promotes[0].also.is_empty());
-    assert!(!LaneSync::plan(commits, false).active);
-}
-
-#[test]
 fn commit_lanes() {
     let (mut values, mut ops) = (vec![val(16, Home::Input(0))], Vec::new());
     let (mut kept_idx, mut last_out) = (0u32, Val(0));

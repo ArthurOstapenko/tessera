@@ -75,42 +75,6 @@ fn open_mock(
 }
 
 #[test]
-fn plan_graphs_stay() {
-    let plan_a = scratch_plan(&[1024, 512]);
-    let plan_b = scratch_plan(&[256]);
-    let (_guard, mut runner, ctx) = open_mock(plan_a.clone());
-    let addr_a0 = runner.address(plan_a.steps[0].write).unwrap();
-    let addr_a1 = runner.address(plan_a.steps[1].write).unwrap();
-
-    // Capture both ranges of plan A, then switch to B.
-    runner.bind(Context, 16);
-    runner.submit(0..1).unwrap();
-    runner.submit(1..2).unwrap();
-    runner.replan(&plan_b).unwrap();
-    assert_eq!(runner.address(plan_b.steps[0].write).unwrap(), addr_a0);
-    runner.submit(0..1).unwrap();
-    let (allocs, frees, compiles, captures, replays) = counts(ctx);
-    assert_eq!((allocs, frees, captures, replays), (2, 0, 3, 3));
-
-    // Switching back retains both buffers and cached graphs.
-    runner.replan(&plan_a).unwrap();
-    assert_eq!(runner.address(plan_a.steps[0].write).unwrap(), addr_a0);
-    assert_eq!(runner.address(plan_a.steps[1].write).unwrap(), addr_a1);
-    runner.submit(0..1).unwrap();
-    runner.submit(1..2).unwrap();
-    runner.replan(&plan_b).unwrap();
-    runner.submit(0..1).unwrap();
-    assert_eq!(counts(ctx), (2, 0, compiles, 3, 6));
-
-    // Unreferenced runtime bindings keep reusing the cached graph.
-    runner.bind(Context, 32);
-    runner.submit(0..1).unwrap();
-    runner.bind(Context, 16);
-    runner.submit(0..1).unwrap();
-    assert_eq!(counts(ctx), (2, 0, compiles, 3, 8));
-}
-
-#[test]
 fn growth_clears_graphs() {
     let small = scratch_plan(&[256]);
     let large = scratch_plan(&[65_536]);

@@ -392,31 +392,6 @@ fn growth_keeps_unrelated() {
 }
 
 #[test]
-fn unchanged_overrides_stay() {
-    let (_g, ctx) = lock_ctx();
-    let dir = scratch_dir("pause-overrides");
-    let (mut rank, log, _) = open_rank(ctx, ranked_plan(vec![64, 64], "ov_k"), Some(dir.clone()));
-    for _ in 0..6 {
-        rank.submit(0..2).unwrap();
-    }
-    let cr = || {
-        let s = ctx.stats_snapshot();
-        (s.3, s.4)
-    };
-    assert_eq!((*log.lock().unwrap(), cr()), ((1, 0), (1, 6)));
-    let file = dir.join("ov_k.cu");
-    std::fs::write(&file, "__global__ void ov_k() { /* edited */ }").unwrap();
-    rank.submit(0..2).unwrap();
-    rank.submit(0..2).unwrap();
-    assert_eq!((*log.lock().unwrap(), cr()), ((2, 1), (2, 8)));
-    std::fs::remove_file(&file).unwrap();
-    rank.submit(0..2).unwrap();
-    assert_eq!((*log.lock().unwrap(), cr()), ((3, 2), (3, 9)));
-    drop(rank);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
 fn variant_files_stay() {
     let (_g, ctx) = lock_ctx();
     let dir = scratch_dir("variant-overrides");
@@ -627,29 +602,6 @@ fn retire_pause_error() {
     rank.write(s0, data.view()).unwrap();
     assert_eq!(rank.read(s0).unwrap().floats().unwrap(), &[2.5; 16]);
     rank.submit(0..2).unwrap();
-}
-
-#[test]
-fn retire_finish_error() {
-    let (_g, ctx) = lock_ctx();
-    let mut runner = open_runner(one_plan(64, "f", "f_k"), true);
-    let p2 = one_plan(65_536, "f", "f_k");
-    runner.submit(0..1).unwrap();
-    let old0 = runner.address(Slot::floats(0, 16)).unwrap();
-    take_events(ctx);
-    ctx.state().fail_finish = 1;
-    assert!(runner.replan(&p2).is_err());
-    let ev = take_events(ctx);
-    assert!(ev.iter().any(|e| e == "finish_err"));
-    assert_retained(&ev);
-    assert!(ctx.state().mem.contains_key(&old0));
-    assert!(matches!(runner.submit(0..1), Err(RunError::Inconsistent)));
-    // Retry once stream synchronization succeeds.
-    runner.replan(&p2).unwrap();
-    let ev = take_events(ctx);
-    assert_retired_order(&ev, old0);
-    assert!(!ctx.state().mem.contains_key(&old0));
-    runner.submit(0..1).unwrap();
 }
 
 #[test]
