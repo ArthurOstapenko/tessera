@@ -97,7 +97,7 @@ crate_test_limits = [
     { path = "engine/rules/rocm-kernels/", max = 23, reason = "Measured 23. Target 10." },
     { path = "engine/rules/rocm-linear/", max = 29, reason = "Measured 29. Target 10." },
     { path = "engine/rules/rules/", max = 23, reason = "Measured 23. Target 10." },
-    { path = "engine/rules/wasm/", max = 44, reason = "Measured 44. Target 10." },
+    { path = "engine/rules/wasm/", max = 43, reason = "Measured 43. Target 10." },
     { path = "engine/settings/", max = 10, reason = "Frozen at measured 10. Target 15." },
     { path = "engine/speculate/", max = 39, reason = "Measured 39. Target 15." },
     { path = "examples/recipes/glm53-moe/model/", max = 15, reason = "Frozen at measured 15. Target 15." },
