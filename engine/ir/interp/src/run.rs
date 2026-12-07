@@ -626,9 +626,8 @@ fn run_on(
                         let idx = c.state.expect("checked") as usize;
                         let shape = kept_split(g, idx, &sizes, parts, r)?;
                         let seqs = shape[0];
-                        let a = [args[0], args[1], args[2], args[3]];
                         store.rank(r).state(idx, shape, |s| {
-                            cpu::conv_rows(a, c.dilation as usize, seqs, s)
+                            crate::cpu_tree::run_conv(*c, &args, seqs, s)
                         })?
                     }
                 }
@@ -639,12 +638,9 @@ fn run_on(
                         let idx = d.state.expect("checked") as usize;
                         let shape = kept_split(g, idx, &sizes, parts, r)?;
                         let seqs = shape[0];
-                        let a = [
-                            args[0], args[1], args[2], args[3], args[4], args[5], args[6],
-                        ];
-                        store
-                            .rank(r)
-                            .state(idx, shape, |s| cpu::delta_rows(&num, d, a, seqs, s))?
+                        store.rank(r).state(idx, shape, |s| {
+                            crate::cpu_tree::run_delta(&num, d, &args, seqs, s)
+                        })?
                     }
                 }
                 Op::GroupIndex(gi) if gi.raw_state.is_some() => {

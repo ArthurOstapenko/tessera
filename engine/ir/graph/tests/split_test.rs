@@ -247,6 +247,7 @@ fn verify_kept_and_shapes() {
     let conv = Op::Conv(Conv {
         dilation: 1,
         state: Some(1),
+        tree: false,
     });
     let c0 = push(&mut g, conv.clone(), &[x0, w, s0, p0]);
     push(&mut g, conv.clone(), &[x1, w, s1, p1]);
@@ -270,6 +271,7 @@ fn verify_kept_and_shapes() {
     let mix_conv = Op::Conv(Conv {
         dilation: 1,
         state: Some(0),
+        tree: false,
     });
     push(&mut mixed, mix_conv, &[x0, w, s0, p0]);
     assert_eq!(verify(&mixed).unwrap_err().error.kind, ErrorKind::Reference);

@@ -4,6 +4,9 @@ mod balance;
 mod cpu;
 #[cfg(test)]
 mod cpu_test;
+mod cpu_tree;
+#[cfg(test)]
+mod cpu_tree_test;
 mod fold;
 #[cfg(test)]
 mod fold_test;

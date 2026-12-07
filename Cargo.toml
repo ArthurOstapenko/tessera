@@ -118,6 +118,7 @@ tessera-testkit = { path = "engine/ir/testkit" }
 tessera-tokenize = { path = "frontend/tokenize" }
 tessera-trace = { path = "engine/ir/trace" }
 tessera-trace-derive = { path = "engine/ir/trace-derive" }
+tessera-tree-kda = { path = "engine/rules/tree-kda" }
 tessera-turns = { path = "engine/ir/turns" }
 tessera-wasm = { path = "engine/rules/wasm" }
 tessera-publish = { path = "tools/publish" }

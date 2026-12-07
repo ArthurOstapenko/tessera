@@ -127,10 +127,15 @@ pub fn infer(g: &Graph, op: &Op, args: &[&TensorType]) -> Result<TensorType, Typ
             need(c.dilation >= 1, ErrorKind::Value, || {
                 format!("conv dilation is {}", c.dilation)
             })?;
+            need(
+                !c.tree || (c.state.is_some() && c.dilation == 1),
+                ErrorKind::Value,
+                || "tree conv requires kept state and dilation 1".into(),
+            )?;
             match c.state {
                 Some(i) => {
                     let kept = g.kept.get(i as usize).ok_or_else(missing)?;
-                    conv_rows(&g.dims, kept, c.dilation, args)
+                    conv_rows(&g.dims, kept, c.dilation, c.tree, args)
                 }
                 None => conv(&g.dims, args[0], args[1]),
             }
@@ -149,10 +154,13 @@ pub fn infer(g: &Graph, op: &Op, args: &[&TensorType]) -> Result<TensorType, Typ
         }
         Op::Delta(d) => {
             finite(d.scale, "delta rule scale")?;
+            need(!d.tree || d.state.is_some(), ErrorKind::Value, || {
+                "tree delta requires kept state".into()
+            })?;
             match d.state {
                 Some(i) => {
                     let kept = g.kept.get(i as usize).ok_or_else(missing)?;
-                    delta_rows(&g.dims, kept, args)
+                    delta_rows(&g.dims, kept, d.tree, args)
                 }
                 None => delta(&g.dims, args),
             }
@@ -383,6 +391,7 @@ fn conv_rows(
     dims: &[Dim],
     kept: &TensorType,
     dilation: u32,
+    tree: bool,
     a: &[&TensorType],
 ) -> Result<TensorType, TypeError> {
     let (x, w, slots, positions) = (a[0], a[1], a[2], a[3]);
@@ -416,6 +425,25 @@ fn conv_rows(
     };
     side("conv state", kept, DType::F32, want_kept)?;
     row_ids(dims, &x.shape, slots, positions)?;
+    if tree {
+        need(
+            matches!(x.dtype, DType::F32 | DType::Bf16),
+            ErrorKind::DType,
+            || format!("tree conv requires f32 or bf16, got {:?}", x.dtype),
+        )?;
+        need(w.rank() == 2, ErrorKind::Shape, || {
+            format!("tree conv requires static [C, K] taps, got {}", w.shape)
+        })?;
+        need(want.is_some_and(|n| n <= 8), ErrorKind::Value, || {
+            format!("tree conv history exceeds 8, got {want:?}")
+        })?;
+        need(
+            dim_max(dims, &x.shape.0[0]).is_some_and(|n| n <= 32),
+            ErrorKind::Value,
+            || format!("tree conv rows {} exceed 32", x.shape.0[0]),
+        )?;
+        tree_ids(dims, &x.shape, "conv", [slots, positions, a[4]])?;
+    }
     Ok(x.clone())
 }
 
@@ -485,7 +513,12 @@ fn delta(dims: &[Dim], a: &[&TensorType]) -> Result<TensorType, TypeError> {
 }
 
 /// Ragged delta rule with kept per-slot state.
-fn delta_rows(dims: &[Dim], kept: &TensorType, a: &[&TensorType]) -> Result<TensorType, TypeError> {
+fn delta_rows(
+    dims: &[Dim],
+    kept: &TensorType,
+    tree: bool,
+    a: &[&TensorType],
+) -> Result<TensorType, TypeError> {
     let (q, k, v) = (a[0], a[1], a[2]);
     let fits = [q, k, v].iter().all(|t| t.rank() == 3)
         && kept.rank() == 4
@@ -518,6 +551,24 @@ fn delta_rows(dims: &[Dim], kept: &TensorType, a: &[&TensorType]) -> Result<Tens
     )?;
     delta_gates(dims, q, v, &a[3..5], 2)?;
     row_ids(dims, &v.shape, a[5], a[6])?;
+    if tree {
+        need(
+            matches!(q.dtype, DType::F32 | DType::Bf16),
+            ErrorKind::DType,
+            || format!("tree delta requires f32 or bf16, got {:?}", q.dtype),
+        )?;
+        tree_ids(dims, &v.shape, "delta", [a[5], a[6], a[7]])?;
+        need(
+            dim_max(dims, &q.shape.0[0]).is_some_and(|n| n <= 32),
+            ErrorKind::Value,
+            || format!("tree delta rows {} exceed 32", q.shape.0[0]),
+        )?;
+        need(
+            dim_max(dims, &q.shape.0[2]).is_some_and(|n| n <= 128),
+            ErrorKind::Value,
+            || format!("tree delta key dim {} exceeds 128", q.shape.0[2]),
+        )?;
+    }
     Ok(v.clone())
 }
 
@@ -737,22 +788,51 @@ pub(crate) fn valued(q: &TensorType, v: &TensorType) -> TensorType {
 }
 
 /// `slots` and `positions`: one integer each per row of `rows`.
+fn row_id(dims: &[Dim], rows: &Shape, what: &str, t: &TensorType) -> Result<(), TypeError> {
+    let fits = t.rank() == 1 && same(dims, &t.shape.0[0], &rows.0[0])?;
+    need(fits, ErrorKind::Shape, || {
+        format!("{what} {} do not match rows {rows}", t.shape)
+    })?;
+    need(t.dtype.is_int(), ErrorKind::DType, || {
+        format!("{what} must be integers, got {:?}", t.dtype)
+    })?;
+    Ok(())
+}
+
 pub(crate) fn row_ids(
     dims: &[Dim],
     rows: &Shape,
     slots: &TensorType,
     positions: &TensorType,
 ) -> Result<(), TypeError> {
-    for (what, t) in [("slots", slots), ("positions", positions)] {
-        let fits = t.rank() == 1 && same(dims, &t.shape.0[0], &rows.0[0])?;
-        need(fits, ErrorKind::Shape, || {
-            format!("{what} {} do not match rows {rows}", t.shape)
+    row_id(dims, rows, "slots", slots)?;
+    row_id(dims, rows, "positions", positions)
+}
+
+fn tree_ids(dims: &[Dim], rows: &Shape, op: &str, ids: [&TensorType; 3]) -> Result<(), TypeError> {
+    row_id(dims, rows, "parents", ids[2])?;
+    for (name, t) in ["slots", "positions", "parents"].into_iter().zip(ids) {
+        need(t.dtype == DType::U32, ErrorKind::DType, || {
+            format!("tree {op} {name} must be u32, got {:?}", t.dtype)
         })?;
-        need(t.dtype.is_int(), ErrorKind::DType, || {
-            format!("{what} must be integers, got {:?}", t.dtype)
-        })?;
+        need(
+            t.placement == Placement::Replicated,
+            ErrorKind::Placement,
+            || format!("tree {op} {name} must be replicated, got {:?}", t.placement),
+        )?;
     }
     Ok(())
+}
+
+fn dim_max(dims: &[Dim], expr: &DimExpr) -> Option<u64> {
+    match expr {
+        DimExpr::Const(n) => Some(*n),
+        DimExpr::Dim(name) => dims.iter().find(|d| d.name == *name).map(|d| match d.size {
+            crate::Size::Fixed(n) | crate::Size::Bounded(n) => n,
+        }),
+        DimExpr::Mul(a, b) => dim_max(dims, a)?.checked_mul(dim_max(dims, b)?),
+        DimExpr::Add(a, b) => dim_max(dims, a)?.checked_add(dim_max(dims, b)?),
+    }
 }
 /// Rows go to kept `[Seqs, Context, ..]` by slot and position.
 fn append(dims: &[Dim], kept: &TensorType, a: &[&TensorType]) -> Result<TensorType, TypeError> {

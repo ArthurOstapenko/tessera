@@ -79,7 +79,7 @@ ops! {
     }
     /// Queries, keys, values, log decays and write rates.
     Delta(d: Delta) => {
-        args: 5 + 2 * usize::from(d.state.is_some()),
+        args: 5 + 2 * usize::from(d.state.is_some()) + usize::from(d.tree),
         reduces: true,
         state: d.state,
         pin: Pin::Attention,
@@ -87,7 +87,10 @@ ops! {
     /// Block-compressed sparse attention indexer.
     Qsa(q: Qsa) => { args: q.arity(), reduces: true }
     /// Each channel sums its last `K` rows, weighted by taps.
-    Conv(c: Conv) => { args: 2 + 2 * usize::from(c.state.is_some()), state: c.state }
+    Conv(c: Conv) => {
+        args: 2 + 2 * usize::from(c.state.is_some()) + usize::from(c.tree),
+        state: c.state,
+    }
     /// Compressed group DSA indexer returning candidate token indices.
     GroupIndex(gi: GroupIndex) => {
         args: 7 + usize::from(gi.raw_state.is_some()),

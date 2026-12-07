@@ -425,17 +425,18 @@ pub(crate) fn delta_rows(
     seqs: usize,
     state: &mut [f32],
 ) -> Result<Tensor, Error> {
-    let acc = Acc::new(n.accumulate)?;
-    let [q, k, v, g, beta, slots, positions] = args;
-    let [rows, kv_heads, dk] = q.shape[..] else {
-        return Err(Error::Mismatch("ragged delta wants rank 3".into()));
-    };
-    let (heads, dv) = (v.shape[1], v.shape[2]);
-    let group = heads / kv_heads;
-    let (qs, ks, vs) = (q.floats()?, k.floats()?, v.floats()?);
-    let (gs, rates) = (g.floats()?, beta.floats()?);
-    let vector_decay = g.shape.len() == 3;
-    let (slots, positions) = (slots.indices()?, positions.indices()?);
+    let inp = crate::cpu_tree::DeltaInputs::parse(n, args)?;
+    let (acc, rows, heads, kv_heads, group, dk, dv) = (
+        inp.acc,
+        inp.rows,
+        inp.heads,
+        inp.kv_heads,
+        inp.group,
+        inp.dk,
+        inp.dv,
+    );
+    let (qs, ks, vs, gs, rates) = (inp.qs, inp.ks, inp.vs, inp.gs, inp.rates);
+    let (vector_decay, slots, positions) = (inp.vector_decay, inp.slots, inp.positions);
     let mut out = vec![0.0; rows * heads * dv];
     let mut prev = vec![usize::MAX; seqs];
     let mut last = vec![0.0f32; seqs * heads * dv];
@@ -459,36 +460,28 @@ pub(crate) fn delta_rows(
         for h in 0..heads {
             let row = r * heads + h;
             let at = (r * kv_heads + h / group) * dk;
-            let key = &ks[at..at + dk];
-            for (qi, &x) in query.iter_mut().zip(&qs[at..at + dk]) {
-                *qi = x * d.scale;
-            }
-            if vector_decay {
-                for (fi, &gi) in fade.iter_mut().zip(&gs[row * dk..(row + 1) * dk]) {
-                    *fi = gi.exp();
-                }
+            let dec = if vector_decay {
+                &gs[row * dk..(row + 1) * dk]
             } else {
-                fade.fill(gs[row].exp());
-            }
-            let values = &vs[row * dv..(row + 1) * dv];
-            let head_st = &mut st[h * dk * dv..(h + 1) * dk * dv];
-            let o = &mut dst[h * dv..(h + 1) * dv];
-            for j in 0..dv {
-                for i in 0..dk {
-                    col[i] = head_st[i * dv + j] * fade[i];
-                }
-                let change = (values[j] - acc.dot(&col, key)) * rates[row];
-                for i in 0..dk {
-                    col[i] += key[i] * change;
-                    head_st[i * dv + j] = col[i];
-                }
-                o[j] = acc.dot(&col, &query);
-            }
+                &gs[row..row + 1]
+            };
+            crate::cpu_tree::delta_head_step(
+                acc,
+                d.scale,
+                &qs[at..at + dk],
+                &ks[at..at + dk],
+                &vs[row * dv..(row + 1) * dv],
+                dec,
+                rates[row],
+                &mut st[h * dk * dv..(h + 1) * dk * dv],
+                &mut dst[h * dv..(h + 1) * dv],
+                (&mut query, &mut fade, &mut col),
+            );
         }
         last[s * heads * dv..(s + 1) * heads * dv].copy_from_slice(dst);
         prev[s] = pos;
     }
-    Ok(Tensor::f32(vec![rows, heads, dv], out))
+    crate::cpu_tree::typed_float(vec![rows, heads, dv], args[2].dtype(), out)
 }
 
 /// Holds each value head's state as key columns.

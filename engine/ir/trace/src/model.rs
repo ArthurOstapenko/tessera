@@ -240,7 +240,11 @@ impl Model {
         [q, k, v]: [&Tensor; 3],
         [decay, rate]: [&Tensor; 2],
     ) -> Tensor {
-        let op = Op::Delta(Delta { scale, state: None });
+        let op = Op::Delta(Delta {
+            scale,
+            state: None,
+            tree: false,
+        });
         push(&self.g, op, &[q, k, v, decay, rate])
     }
 
@@ -256,8 +260,30 @@ impl Model {
         let op = Op::Delta(Delta {
             scale,
             state: Some(state.0),
+            tree: false,
         });
         push(&self.g, op, &[q, k, v, decay, rate, slots, positions])
+    }
+
+    /// Tree-topology gated delta rule reading parent row states.
+    pub fn delta_tree_rows(
+        &self,
+        scale: f32,
+        state: &Kept,
+        [q, k, v]: [&Tensor; 3],
+        [decay, rate]: [&Tensor; 2],
+        [slots, positions, parents]: [&Tensor; 3],
+    ) -> Tensor {
+        let op = Op::Delta(Delta {
+            scale,
+            state: Some(state.0),
+            tree: true,
+        });
+        push(
+            &self.g,
+            op,
+            &[q, k, v, decay, rate, slots, positions, parents],
+        )
     }
 
     /// Compressed group DSA indexer over whole sequences.

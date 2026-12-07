@@ -52,6 +52,7 @@ impl Tensor {
         let op = Op::Conv(Conv {
             dilation,
             state: None,
+            tree: false,
         });
         self.op(op, &[w])
     }
@@ -67,8 +68,25 @@ impl Tensor {
         let op = Op::Conv(Conv {
             dilation,
             state: Some(state.0),
+            tree: false,
         });
         self.op(op, &[w, slots, positions])
+    }
+
+    /// Tree-topology causal conv reading ancestor row inputs.
+    pub fn conv_tree_rows_raw(
+        &self,
+        w: &Tensor,
+        dilation: u32,
+        state: &Kept,
+        [slots, positions, parents]: [&Tensor; 3],
+    ) -> Tensor {
+        let op = Op::Conv(Conv {
+            dilation,
+            state: Some(state.0),
+            tree: true,
+        });
+        self.op(op, &[w, slots, positions, parents])
     }
 
     /// Logits over a table's rows, for tied embeddings.

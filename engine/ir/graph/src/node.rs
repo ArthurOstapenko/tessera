@@ -201,6 +201,9 @@ pub struct Conv {
     /// Kept state `[Seqs, (K - 1) * dilation, C]`, for ragged rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<u32>,
+    /// Rows carry parent indices `[Rows]` (`u32::MAX` for root).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tree: bool,
 }
 
 /// The gated delta rule. Each value head keeps a state.
@@ -212,6 +215,9 @@ pub struct Delta {
     /// Kept state `[Seqs, Heads, KeyDim, ValueDim]`, for ragged rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<u32>,
+    /// Rows carry parent indices `[Rows]` (`u32::MAX` for root).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tree: bool,
 }
 
 /// Compressed group DSA indexer pooling `ratio` tokens per group.
