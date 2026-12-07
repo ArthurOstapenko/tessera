@@ -1,142 +1,68 @@
 // Native Metal decode and MMA kernels for stacked matmuls.
 
-static inline float st_bf16_to_f32(ushort u) {
-    return as_type<float>(uint(u) << 16u);
-}
+static inline float st_bf16_to_f32(ushort u) { return as_type<float>(uint(u) << 16u); }
 
 static inline ushort st_f32_to_bf16(float f) {
     uint u = as_type<uint>(f);
-    if ((u & 0x7FFFFFFFu) > 0x7F800000u) {
-        return ushort((u >> 16u) | 0x0040u);
-    }
-    uint bias = 0x7FFFu + ((u >> 16u) & 1u);
-    return ushort((u + bias) >> 16u);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return ushort((u >> 16u) | 0x0040u);
+    return ushort((u + 0x7FFFu + ((u >> 16u) & 1u)) >> 16u);
 }
 
 static inline float st_load1_dyn(const device uchar* p, ulong idx, uint fmt) {
-    if (fmt == 0u) {
-        return reinterpret_cast<const device float*>(p)[idx];
-    }
-    if (fmt == 1u) {
-        return st_bf16_to_f32(reinterpret_cast<const device ushort*>(p)[idx]);
-    }
+    if (fmt == 0u) return reinterpret_cast<const device float*>(p)[idx];
+    if (fmt == 1u) return st_bf16_to_f32(reinterpret_cast<const device ushort*>(p)[idx]);
     return float(reinterpret_cast<const device half*>(p)[idx]);
 }
 
 static inline float4 st_load4_dyn(const device uchar* p, ulong idx, uint fmt) {
-    if (fmt == 0u) {
-        const device float* f = reinterpret_cast<const device float*>(p) + idx;
-        return float4(*reinterpret_cast<const device packed_float4*>(f));
-    }
+    if (fmt == 0u) return float4(*reinterpret_cast<const device packed_float4*>(reinterpret_cast<const device float*>(p) + idx));
     if (fmt == 1u) {
-        const device ushort* u = reinterpret_cast<const device ushort*>(p) + idx;
-        ushort4 v = ushort4(*reinterpret_cast<const device packed_ushort4*>(u));
-        return float4(
-            st_bf16_to_f32(v.x),
-            st_bf16_to_f32(v.y),
-            st_bf16_to_f32(v.z),
-            st_bf16_to_f32(v.w));
+        ushort4 v = ushort4(*reinterpret_cast<const device packed_ushort4*>(reinterpret_cast<const device ushort*>(p) + idx));
+        return float4(st_bf16_to_f32(v.x), st_bf16_to_f32(v.y), st_bf16_to_f32(v.z), st_bf16_to_f32(v.w));
     }
-    const device half* h = reinterpret_cast<const device half*>(p) + idx;
-    return float4(half4(*reinterpret_cast<const device packed_half4*>(h)));
+    return float4(half4(*reinterpret_cast<const device packed_half4*>(reinterpret_cast<const device half*>(p) + idx)));
 }
 
 static inline void st_store1_dyn(device uchar* p, ulong idx, float v, uint fmt) {
-    if (fmt == 0u) {
-        reinterpret_cast<device float*>(p)[idx] = v;
-    } else if (fmt == 1u) {
-        reinterpret_cast<device ushort*>(p)[idx] = st_f32_to_bf16(v);
-    } else {
-        reinterpret_cast<device half*>(p)[idx] = half(v);
-    }
+    if (fmt == 0u) reinterpret_cast<device float*>(p)[idx] = v;
+    else if (fmt == 1u) reinterpret_cast<device ushort*>(p)[idx] = st_f32_to_bf16(v);
+    else reinterpret_cast<device half*>(p)[idx] = half(v);
 }
 
 static inline void st_store2_dyn(device uchar* p, ulong idx, float2 v, uint fmt) {
-    if (fmt == 0u) {
-        device float* f = reinterpret_cast<device float*>(p) + idx;
-        *reinterpret_cast<device packed_float2*>(f) = packed_float2(v);
-    } else if (fmt == 1u) {
-        device ushort* u = reinterpret_cast<device ushort*>(p) + idx;
-        *reinterpret_cast<device packed_ushort2*>(u) =
-            packed_ushort2(st_f32_to_bf16(v.x), st_f32_to_bf16(v.y));
-    } else {
-        device half* h = reinterpret_cast<device half*>(p) + idx;
-        *reinterpret_cast<device packed_half2*>(h) = packed_half2(half2(v));
-    }
+    if (fmt == 0u) *reinterpret_cast<device packed_float2*>(reinterpret_cast<device float*>(p) + idx) = packed_float2(v);
+    else if (fmt == 1u) *reinterpret_cast<device packed_ushort2*>(reinterpret_cast<device ushort*>(p) + idx) = packed_ushort2(st_f32_to_bf16(v.x), st_f32_to_bf16(v.y));
+    else *reinterpret_cast<device packed_half2*>(reinterpret_cast<device half*>(p) + idx) = packed_half2(half2(v));
 }
 
 static inline void st_store4_dyn(device uchar* p, ulong idx, float4 v, uint fmt) {
-    if (fmt == 0u) {
-        device float* f = reinterpret_cast<device float*>(p) + idx;
-        *reinterpret_cast<device packed_float4*>(f) = packed_float4(v);
-    } else if (fmt == 1u) {
-        device ushort* u = reinterpret_cast<device ushort*>(p) + idx;
-        *reinterpret_cast<device packed_ushort4*>(u) = packed_ushort4(
-            st_f32_to_bf16(v.x),
-            st_f32_to_bf16(v.y),
-            st_f32_to_bf16(v.z),
-            st_f32_to_bf16(v.w));
-    } else {
-        device half* h = reinterpret_cast<device half*>(p) + idx;
-        *reinterpret_cast<device packed_half4*>(h) = packed_half4(half4(v));
-    }
+    if (fmt == 0u) *reinterpret_cast<device packed_float4*>(reinterpret_cast<device float*>(p) + idx) = packed_float4(v);
+    else if (fmt == 1u) *reinterpret_cast<device packed_ushort4*>(reinterpret_cast<device ushort*>(p) + idx) = packed_ushort4(st_f32_to_bf16(v.x), st_f32_to_bf16(v.y), st_f32_to_bf16(v.z), st_f32_to_bf16(v.w));
+    else *reinterpret_cast<device packed_half4*>(reinterpret_cast<device half*>(p) + idx) = packed_half4(half4(v));
 }
 
 template <uint FMT>
 static inline float st_w_load1(const device uchar* p, ulong idx) {
-    if constexpr (FMT == 0u) {
-        return reinterpret_cast<const device float*>(p)[idx];
-    } else if constexpr (FMT == 1u) {
-        return st_bf16_to_f32(reinterpret_cast<const device ushort*>(p)[idx]);
-    } else if constexpr (FMT == 2u) {
-        return float(reinterpret_cast<const device half*>(p)[idx]);
-    } else {
-        return FP8_LUT[p[idx]];
-    }
+    if constexpr (FMT == 0u) return reinterpret_cast<const device float*>(p)[idx];
+    else if constexpr (FMT == 1u) return st_bf16_to_f32(reinterpret_cast<const device ushort*>(p)[idx]);
+    else if constexpr (FMT == 2u) return float(reinterpret_cast<const device half*>(p)[idx]);
+    else return FP8_LUT[p[idx]];
 }
 
 template <uint FMT>
 static inline float2 st_w_load2(const device uchar* p, ulong idx) {
-    if constexpr (FMT == 0u) {
-        const device float* f = reinterpret_cast<const device float*>(p) + idx;
-        return float2(*reinterpret_cast<const device packed_float2*>(f));
-    } else if constexpr (FMT == 1u) {
-        const device ushort* u = reinterpret_cast<const device ushort*>(p) + idx;
-        ushort2 v = ushort2(*reinterpret_cast<const device packed_ushort2*>(u));
-        return float2(st_bf16_to_f32(v.x), st_bf16_to_f32(v.y));
-    } else if constexpr (FMT == 2u) {
-        const device half* h = reinterpret_cast<const device half*>(p) + idx;
-        return float2(half2(*reinterpret_cast<const device packed_half2*>(h)));
-    } else {
-        uchar2 v = uchar2(*reinterpret_cast<const device packed_uchar2*>(p + idx));
-        return float2(FP8_LUT[v.x], FP8_LUT[v.y]);
-    }
+    if constexpr (FMT == 0u) return float2(*reinterpret_cast<const device packed_float2*>(reinterpret_cast<const device float*>(p) + idx));
+    else if constexpr (FMT == 1u) { ushort2 v = ushort2(*reinterpret_cast<const device packed_ushort2*>(reinterpret_cast<const device ushort*>(p) + idx)); return float2(st_bf16_to_f32(v.x), st_bf16_to_f32(v.y)); }
+    else if constexpr (FMT == 2u) return float2(half2(*reinterpret_cast<const device packed_half2*>(reinterpret_cast<const device half*>(p) + idx)));
+    else { uchar2 v = uchar2(*reinterpret_cast<const device packed_uchar2*>(p + idx)); return float2(FP8_LUT[v.x], FP8_LUT[v.y]); }
 }
 
 template <uint FMT>
 static inline float4 st_w_load4(const device uchar* p, ulong idx) {
-    if constexpr (FMT == 0u) {
-        const device float* f = reinterpret_cast<const device float*>(p) + idx;
-        return float4(*reinterpret_cast<const device packed_float4*>(f));
-    } else if constexpr (FMT == 1u) {
-        const device ushort* u = reinterpret_cast<const device ushort*>(p) + idx;
-        ushort4 v = ushort4(*reinterpret_cast<const device packed_ushort4*>(u));
-        return float4(
-            st_bf16_to_f32(v.x),
-            st_bf16_to_f32(v.y),
-            st_bf16_to_f32(v.z),
-            st_bf16_to_f32(v.w));
-    } else if constexpr (FMT == 2u) {
-        const device half* h = reinterpret_cast<const device half*>(p) + idx;
-        return float4(half4(*reinterpret_cast<const device packed_half4*>(h)));
-    } else {
-        uchar4 v = uchar4(*reinterpret_cast<const device packed_uchar4*>(p + idx));
-        return float4(
-            FP8_LUT[v.x],
-            FP8_LUT[v.y],
-            FP8_LUT[v.z],
-            FP8_LUT[v.w]);
-    }
+    if constexpr (FMT == 0u) return float4(*reinterpret_cast<const device packed_float4*>(reinterpret_cast<const device float*>(p) + idx));
+    else if constexpr (FMT == 1u) { ushort4 v = ushort4(*reinterpret_cast<const device packed_ushort4*>(reinterpret_cast<const device ushort*>(p) + idx)); return float4(st_bf16_to_f32(v.x), st_bf16_to_f32(v.y), st_bf16_to_f32(v.z), st_bf16_to_f32(v.w)); }
+    else if constexpr (FMT == 2u) return float4(half4(*reinterpret_cast<const device packed_half4*>(reinterpret_cast<const device half*>(p) + idx)));
+    else { uchar4 v = uchar4(*reinterpret_cast<const device packed_uchar4*>(p + idx)); return float4(FP8_LUT[v.x], FP8_LUT[v.y], FP8_LUT[v.z], FP8_LUT[v.w]); }
 }
 
 // Decode non-transposed stacked weights with 2 columns per warp.
@@ -151,28 +77,19 @@ static inline void st_dec_nt_body(
     if (batch >= batches) {
         return;
     }
-    uint wid = tid >> 5u;
-    uint lane = tid & 31u;
-    uint c0 = tgid.x * 8u + wid * 2u;
-    uint c1 = c0 + 1u;
-    if (c0 >= n) {
-        return;
-    }
+    uint wid = tid >> 5u, lane = tid & 31u;
+    uint c0 = tgid.x * 8u + wid * 2u, c1 = c0 + 1u;
+    if (c0 >= n) return;
     bool has1 = c1 < n;
-    uint x_fmt = flags & 3u;
-    uint o_fmt = (flags >> 2u) & 3u;
+    uint x_fmt = flags & 3u, o_fmt = (flags >> 2u) & 3u;
     ulong w_base = ulong(batch) * ulong(block) + ulong(first);
-    ulong wb0 = w_base + ulong(c0) * ulong(col_step);
-    ulong wb1 = w_base + ulong(c1) * ulong(col_step);
-    ulong x_base = ulong(batch) * ulong(x_b_stride);
-    ulong o_base = ulong(batch) * ulong(o_b_stride);
-    ulong xrs = ulong(x_r_stride);
-    ulong ors = ulong(o_r_stride);
+    ulong wb0 = w_base + ulong(c0) * ulong(col_step), wb1 = w_base + ulong(c1) * ulong(col_step);
+    ulong x_base = ulong(batch) * ulong(x_b_stride), o_base = ulong(batch) * ulong(o_b_stride);
+    ulong xrs = ulong(x_r_stride), ors = ulong(o_r_stride);
     uint k4 = k & ~3u;
 
     if (rows == 1u) {
-        float a0 = 0.0f;
-        float a1 = 0.0f;
+        float a0 = 0.0f, a1 = 0.0f;
         for (uint i = lane * 4u; i < k4; i += 128u) {
             float4 xv = st_load4_dyn(x, x_base + i, x_fmt);
             a0 += dot(xv, st_w_load4<W_FMT>(w, wb0 + i));
@@ -194,12 +111,9 @@ static inline void st_dec_nt_body(
         return;
     }
 
-    float a00 = 0.0f, a01 = 0.0f;
-    float a10 = 0.0f, a11 = 0.0f;
-    float a20 = 0.0f, a21 = 0.0f;
-    float a30 = 0.0f, a31 = 0.0f;
-    bool r2 = rows > 2u;
-    bool r3 = rows > 3u;
+    float a00 = 0.0f, a01 = 0.0f, a10 = 0.0f, a11 = 0.0f;
+    float a20 = 0.0f, a21 = 0.0f, a30 = 0.0f, a31 = 0.0f;
+    bool r2 = rows > 2u, r3 = rows > 3u;
 
     for (uint i = lane * 4u; i < k4; i += 128u) {
         float4 w0 = st_w_load4<W_FMT>(w, wb0 + i);
@@ -233,22 +147,12 @@ static inline void st_dec_nt_body(
                 t1[r] += xv * w1;
             }
         }
-        a00 += t0[0];
-        a01 += t1[0];
-        a10 += t0[1];
-        a11 += t1[1];
-        a20 += t0[2];
-        a21 += t1[2];
-        a30 += t0[3];
-        a31 += t1[3];
+        a00 += t0[0]; a01 += t1[0]; a10 += t0[1]; a11 += t1[1];
+        a20 += t0[2]; a21 += t1[2]; a30 += t0[3]; a31 += t1[3];
     }
 
-    a00 = simd_sum(a00);
-    a10 = simd_sum(a10);
-    if (has1) {
-        a01 = simd_sum(a01);
-        a11 = simd_sum(a11);
-    }
+    a00 = simd_sum(a00); a10 = simd_sum(a10);
+    if (has1) { a01 = simd_sum(a01); a11 = simd_sum(a11); }
     if (lane == 0u) {
         st_store1_dyn(out, o_base + c0, a00, o_fmt);
         st_store1_dyn(out, o_base + ors + c0, a10, o_fmt);
@@ -590,49 +494,73 @@ static inline void st_mma_body(
     x, w, out, batches, rows, n, k, block, first, step, flags,      \
         x_b_stride, x_r_stride, o_b_stride, o_r_stride, tgid, tid
 
-#define DEFINE_ST_DEC_NT(NAME, FMT)                                 \
-    kernel void NAME(ST_KERNEL_PARAMS) {                            \
-        st_dec_nt_body<FMT>(ST_CALL_ARGS);                          \
-    }
-
-#define DEFINE_ST_DEC_T(NAME, FMT)                                  \
-    kernel void NAME(ST_KERNEL_PARAMS) {                            \
-        threadgroup StDecTSmem sm;                                  \
-        st_dec_t_body<FMT>(sm, ST_CALL_ARGS);                       \
-    }
-
-#define DEFINE_ST_MMA(NAME, SWAPPED, FMT, BM, BN, WM, WN)           \
-    kernel void NAME(ST_KERNEL_PARAMS) {                            \
-        threadgroup StMmaSmem<SWAPPED, BM, BN> sm;                  \
-        st_mma_body<SWAPPED, FMT, BM, BN, WM, WN>(sm, ST_CALL_ARGS); \
-    }
+#define DEFINE_ST_DEC_NT(NAME, FMT) \
+    kernel void NAME(ST_KERNEL_PARAMS) { st_dec_nt_body<FMT>(ST_CALL_ARGS); }
+#define DEFINE_ST_DEC_T(NAME, FMT) \
+    kernel void NAME(ST_KERNEL_PARAMS) { threadgroup StDecTSmem sm; st_dec_t_body<FMT>(sm, ST_CALL_ARGS); }
+#define DEFINE_ST_MMA(NAME, SWAPPED, FMT, BM, BN, WM, WN) \
+    kernel void NAME(ST_KERNEL_PARAMS) { threadgroup StMmaSmem<SWAPPED, BM, BN> sm; st_mma_body<SWAPPED, FMT, BM, BN, WM, WN>(sm, ST_CALL_ARGS); }
 
 DEFINE_ST_DEC_NT(st_dec_nt_f32, 0u)
 DEFINE_ST_DEC_NT(st_dec_nt_bf16, 1u)
 DEFINE_ST_DEC_NT(st_dec_nt_f16, 2u)
 DEFINE_ST_DEC_NT(st_dec_nt_fp8, 3u)
-
 DEFINE_ST_DEC_T(st_dec_t_f32, 0u)
 DEFINE_ST_DEC_T(st_dec_t_bf16, 1u)
 DEFINE_ST_DEC_T(st_dec_t_f16, 2u)
 DEFINE_ST_DEC_T(st_dec_t_fp8, 3u)
-
 DEFINE_ST_MMA(st_pf16_nt_f32, false, 0u, 16u, 32u, 1u, 4u)
 DEFINE_ST_MMA(st_pf16_nt_bf16, false, 1u, 16u, 32u, 1u, 4u)
 DEFINE_ST_MMA(st_pf16_nt_f16, false, 2u, 16u, 32u, 1u, 4u)
 DEFINE_ST_MMA(st_pf16_nt_fp8, false, 3u, 16u, 32u, 1u, 4u)
-
 DEFINE_ST_MMA(st_pf16_t_f32, true, 0u, 16u, 32u, 1u, 4u)
 DEFINE_ST_MMA(st_pf16_t_bf16, true, 1u, 16u, 32u, 1u, 4u)
 DEFINE_ST_MMA(st_pf16_t_f16, true, 2u, 16u, 32u, 1u, 4u)
 DEFINE_ST_MMA(st_pf16_t_fp8, true, 3u, 16u, 32u, 1u, 4u)
-
 DEFINE_ST_MMA(st_pf32_nt_f32, false, 0u, 32u, 64u, 2u, 4u)
 DEFINE_ST_MMA(st_pf32_nt_bf16, false, 1u, 32u, 64u, 2u, 4u)
 DEFINE_ST_MMA(st_pf32_nt_f16, false, 2u, 32u, 64u, 2u, 4u)
 DEFINE_ST_MMA(st_pf32_nt_fp8, false, 3u, 32u, 64u, 2u, 4u)
-
 DEFINE_ST_MMA(st_pf32_t_f32, true, 0u, 32u, 64u, 2u, 4u)
 DEFINE_ST_MMA(st_pf32_t_bf16, true, 1u, 32u, 64u, 2u, 4u)
 DEFINE_ST_MMA(st_pf32_t_f16, true, 2u, 32u, 64u, 2u, 4u)
 DEFINE_ST_MMA(st_pf32_t_fp8, true, 3u, 32u, 64u, 2u, 4u)
+
+#if __METAL_VERSION__ >= 400
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace mpp::tensor_ops;
+using StDevF = tensor<device float, dextents<int32_t, 2>, tensor_inline>;
+using StDevB = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>;
+
+template <bool SWAPPED, uint BM, uint BN>
+static inline void st_tx_body(ST_KERNEL_PARAMS) {
+    (void)flags; (void)tid;
+    uint r_tiles = (rows + BM - 1u) / BM, b = tgid.y / r_tiles;
+    uint row0 = (tgid.y - b * r_tiles) * BM, col0 = tgid.x * BN;
+    if (b >= batches || row0 >= rows || col0 >= n) return;
+    uint rem_m = min(BM, rows - row0), rem_n = min(BN, n - col0);
+    constexpr auto desc = matmul2d_descriptor(
+        BM, BN, dynamic_length_v<int>, false, !SWAPPED, true, matmul2d_descriptor::mode::multiply);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    StDevF ta(
+        (device float*)(reinterpret_cast<const device float*>(x) + ulong(b) * x_b_stride + ulong(row0) * x_r_stride),
+        dextents<int32_t, 2>(int(k), int(rem_m)), array<int32_t, 2>({1, int(x_r_stride)}));
+    const device bfloat* wb = reinterpret_cast<const device bfloat*>(w) + ulong(b) * block + first;
+    StDevF tc(
+        reinterpret_cast<device float*>(out) + ulong(b) * o_b_stride + ulong(row0) * o_r_stride + col0,
+        dextents<int32_t, 2>(int(rem_n), int(rem_m)), array<int32_t, 2>({1, int(o_r_stride)}));
+    if constexpr (SWAPPED) {
+        StDevB tb((device bfloat*)(wb + col0), dextents<int32_t, 2>(int(rem_n), int(k)), array<int32_t, 2>({1, int(step)}));
+        op.run(ta, tb, tc);
+    } else {
+        StDevB tb((device bfloat*)(wb + ulong(col0) * step), dextents<int32_t, 2>(int(k), int(rem_n)), array<int32_t, 2>({1, int(step)}));
+        op.run(ta, tb, tc);
+    }
+}
+
+#define DEFINE_ST_TX(NAME, SW) \
+    kernel void NAME(ST_KERNEL_PARAMS) { st_tx_body<SW, 64u, 64u>(ST_CALL_ARGS); }
+DEFINE_ST_TX(st_tx_nt_bf16, false)
+DEFINE_ST_TX(st_tx_t_bf16, true)
+#endif

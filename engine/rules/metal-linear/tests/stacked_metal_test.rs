@@ -8,7 +8,7 @@ use tessera_graph::DimName::{Heads, Hidden, Rows};
 use tessera_graph::{DType, Dim, DimExpr, Graph, PathSeg, TensorType};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM as B, F32_FORM as F, FP8_FORM as P, Load as Stored};
-use tessera_lower::{Backend, Device, Pins, Settings, lower};
+use tessera_lower::{Backend, Compute, Device, Pins, Settings, lower};
 use tessera_run::open;
 use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
@@ -106,7 +106,7 @@ fn stacked_graph(d: [u64; 6], mode: u8) -> Graph {
     m.finish([(Role::Logits, &out)])
 }
 
-fn check_cases(cases: &[Case], seed: u64, exact_single: bool) {
+fn check_cases(cases: &[Case], seed: u64, exact_single: bool, bf16_compute: bool) {
     let Some(settings) = metal_settings() else {
         return;
     };
@@ -146,7 +146,10 @@ fn check_cases(cases: &[Case], seed: u64, exact_single: bool) {
         if act_form.name() != "f32" {
             pins = pins.activations(act_form);
         }
-        let device = Device::guess(&settings).pinned(pins);
+        let mut device = Device::guess(&settings).pinned(pins);
+        if bf16_compute {
+            device = device.with_compute(Compute::Bf16);
+        }
         let plan = lower(&g, 0, &[(Rows, rows as u64)], &device).unwrap();
         let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
         let expected = w_form.suffixed(if swapped {
@@ -196,7 +199,7 @@ fn stacked_metal_matches_cpu() {
         ([4, 64, 128, 0, 64, 0], SW, 16, F, B, 5e-3),
         ([3, 50, 130, 3, 41, 0], SW, 33, F, P, 5e-3),
     ];
-    check_cases(cases, 71, false);
+    check_cases(cases, 71, false, false);
 }
 
 #[test]
@@ -215,5 +218,17 @@ fn stacked_metal_fuses_views() {
         ([8, 192, 128, 0, 128, 64], SW | IN, 6, B, B, 5e-2),
         ([4, 96, 130, 3, 64, 32], SW | IO, 33, F, P, 5e-3),
     ];
-    check_cases(cases, 97, true);
+    check_cases(cases, 97, true, false);
+    // Metal 4 matmul2d prefill parity (non-transposed + transposed + view fusion).
+    check_cases(
+        &[
+            ([4, 128, 128, 0, 128, 0], IO, 64, F, B, 2e-2),
+            ([4, 128, 128, 0, 128, 0], IO, 73, F, B, 2e-2),
+            ([8, 192, 128, 0, 128, 64], SW | IO, 64, F, B, 2e-2),
+            ([4, 192, 128, 16, 128, 0], SW | IO, 73, F, B, 2e-2),
+        ],
+        131,
+        true,
+        true,
+    );
 }
