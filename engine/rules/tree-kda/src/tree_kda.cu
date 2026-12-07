@@ -7,6 +7,7 @@ using namespace tessera;
 #if defined(TESSERA_CUDA)
 
 constexpr u32 TKDA_THREADS = 32u;
+constexpr u32 TKDA_MIN_BLOCKS = 4u;
 constexpr u32 TKDA_MAX_NODES = 32u;
 constexpr u32 TKDA_MAX_SLOTS = 5u;
 constexpr u32 TKDA_NONE = 255u;
@@ -111,7 +112,7 @@ TESSERA_FN float tkda_run(
 
 }  // namespace
 
-extern "C" __global__ __launch_bounds__(TKDA_THREADS, 4) void tessera_tree_kda_rows(
+extern "C" __global__ __launch_bounds__(TKDA_THREADS, TKDA_MIN_BLOCKS) void tessera_tree_kda_rows(
     const void* q, const void* k, const void* v, const void* decay, const void* rate,
     const u32* slots, const u32* positions, const u32* parents,
     const float* state, void* out, float* keep, float scale,

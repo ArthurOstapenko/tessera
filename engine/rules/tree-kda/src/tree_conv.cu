@@ -7,6 +7,7 @@ using namespace tessera;
 #if defined(TESSERA_CUDA)
 
 constexpr u32 TCONV_THREADS = 128u;
+constexpr u32 TCONV_MIN_BLOCKS = 4u;
 constexpr u32 TCONV_MAX_HIST = 8u;
 
 namespace {
@@ -31,7 +32,7 @@ TESSERA_FN void tc_st(void* p, u64 idx, float v, u32 bf16) {
 
 }  // namespace
 
-extern "C" __global__ __launch_bounds__(TCONV_THREADS, 4) void tessera_tree_conv_rows(
+extern "C" __global__ __launch_bounds__(TCONV_THREADS, TCONV_MIN_BLOCKS) void tessera_tree_conv_rows(
     const void* x, const void* w, const u32* slots, const u32* positions, const u32* parents,
     const float* state, void* out, float* keep,
     u32 seqs, u32 rows, u32 max_rows, u32 width, u32 taps, u32 store_flags) {
