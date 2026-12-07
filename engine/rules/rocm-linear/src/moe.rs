@@ -30,6 +30,7 @@ tessera_registry::knob_table! {
     split_goal = 128, chip "gfx1151";
     split_max_groups = 256, knob 1..=4096;
     group_min_rows = 16, knob 1..=256;
+    shared_splits = 8, knob 1..=16;
     waves_per_eu, knob 1..=16, unset;
     prep_waves_per_eu, knob 1..=16, unset;
     reduce_waves_per_eu, knob 1..=16, unset;
@@ -114,7 +115,7 @@ pub(crate) fn tile_smem(bm: usize) -> usize {
     20 * 1024 + 4 * bm
 }
 
-fn tile_key(s: &Coded, bm: usize, ks: usize) -> u64 {
+pub(crate) fn tile_key(s: &Coded, bm: usize, ks: usize) -> u64 {
     tessera_lower::load_key((
         s.rows,
         s.n,
@@ -692,8 +693,22 @@ pub(crate) fn prefill_bm(site: &Coded) -> Option<usize> {
     })
 }
 
-/// Matches rotated ungrouped picked trellis decode feeding an expert Mix.
-fn propose_mix(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+pub(crate) fn shared_tune(knobs: &Knobs, target: Target<'_>) -> (usize, Option<usize>) {
+    let tune = Tune::at(knobs, target);
+    (tune.shared_splits(), tune.waves_per_eu())
+}
+
+pub(crate) struct MixMatch {
+    pub(crate) site: Coded,
+    pub(crate) reads: Vec<T>,
+    pub(crate) w_t: T,
+    pub(crate) bits: u32,
+    pub(crate) book: u32,
+    pub(crate) k_top: usize,
+    pub(crate) toks: usize,
+}
+
+pub(crate) fn match_mix_site(tree: &Tree, at: T) -> Option<MixMatch> {
     let node = tree.node(at);
     let Term::Op(Op::Mix(axis)) = node.term else {
         return None;
@@ -741,6 +756,30 @@ fn propose_mix(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if site.rows >= tune.group_min_rows() || pick_ks(&tree.knobs, target, &site) != 1 {
         return None;
     }
+    Some(MixMatch {
+        site,
+        reads,
+        w_t,
+        bits,
+        book,
+        k_top,
+        toks,
+    })
+}
+
+/// Matches rotated ungrouped picked trellis decode feeding an expert Mix.
+fn propose_mix(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    let MixMatch {
+        site,
+        reads,
+        w_t,
+        bits,
+        book,
+        k_top,
+        toks,
+    } = match_mix_site(tree, at)?;
+    let target = plan_target(tree, site.rows);
+    let tune = Tune::at(&tree.knobs, target);
     let kernel = RocmPickedMix {
         site,
         bits,
@@ -760,6 +799,9 @@ fn propose_mix(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 
 /// Matches rotated or plain picked trellis matmuls on ROCm.
 fn propose_rocm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    if let Some(mixed) = crate::moe_shared::propose_mix_shared(tree, at) {
+        return Some(mixed);
+    }
     if let Some(mixed) = propose_mix(tree, at) {
         return Some(mixed);
     }

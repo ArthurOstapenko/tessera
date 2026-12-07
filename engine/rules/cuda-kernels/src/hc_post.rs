@@ -265,7 +265,7 @@ fn peel_gated_add(
     None
 }
 
-fn match_hc_post(tree: &Tree, at: T) -> Option<PostMatch> {
+fn match_hc_post(tree: &Tree, at: T, peel: bool) -> Option<PostMatch> {
     let node = tree.node(at);
     if node.term != Term::Stage(Stage::Add) {
         return None;
@@ -324,12 +324,19 @@ fn match_hc_post(tree: &Tree, at: T) -> Option<PostMatch> {
             if tree.elements(y) != y_elems || tree.elements(inj) != inj_elems {
                 continue;
             }
-            let (y, yb, gated) =
-                if let Some((ym, y2, g, ymb, y2b, gb)) = peel_gated_add(tree, y, rows, hidden) {
+            let gated_hit = peel_gated_add(tree, y, rows, hidden);
+            if !peel && gated_hit.is_none() {
+                continue;
+            }
+            let (y, yb, gated) = if peel {
+                if let Some((ym, y2, g, ymb, y2b, gb)) = gated_hit {
                     (ym, ymb, Some((y2, g, y2b, gb)))
                 } else {
                     (y, yb, None)
-                };
+                }
+            } else {
+                (y, yb, None)
+            };
             let flags = u8::from(h_bf16)
                 | (u8::from(yb) << 1)
                 | (u8::from(ib) << 2)
@@ -355,8 +362,9 @@ fn check_post_with(
     at: T,
     port: &'static base::Port,
     rocm: bool,
+    peel: bool,
 ) -> Option<Result<Vec<Draft>, String>> {
-    let m = match_hc_post(tree, at)?;
+    let m = match_hc_post(tree, at, peel)?;
     let items = m.rows.checked_mul(row_items(m.hidden))?;
     if i32::try_from(items.div_ceil(THREADS)).is_err() {
         return None;
@@ -393,11 +401,15 @@ fn check_hc_post(
     at: T,
     port: &'static base::Port,
 ) -> Option<Result<Vec<Draft>, String>> {
-    check_post_with(tree, at, port, false)
+    check_post_with(tree, at, port, false, true)
 }
 
 fn check_post_rocm(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
-    check_post_with(tree, at, &PORT, true)
+    check_post_with(tree, at, &PORT, true, true)
+}
+
+fn check_post_plain(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
+    check_post_with(tree, at, &PORT, true, false)
 }
 
 /// Fused HyperConn residual injection and grouped RMSNorm.
@@ -513,7 +525,7 @@ struct PostNormMatch {
     gated: bool,
 }
 
-fn match_hc_post_norm(tree: &Tree, at: T) -> Option<PostNormMatch> {
+fn match_post_norm(tree: &Tree, at: T, peel: bool) -> Option<PostNormMatch> {
     let add = tree.node(at);
     if add.term != Term::Stage(Stage::Add) {
         return None;
@@ -551,7 +563,7 @@ fn match_hc_post_norm(tree: &Tree, at: T) -> Option<PostNormMatch> {
         if !tree.root(post_id) || post_id.0 >= at.0 {
             continue;
         }
-        let Some(pm) = match_hc_post(tree, post_id) else {
+        let Some(pm) = match_hc_post(tree, post_id, peel) else {
             continue;
         };
         if tree.node(rms_id).shape != tree.node(post_id).shape
@@ -593,8 +605,12 @@ fn match_hc_post_norm(tree: &Tree, at: T) -> Option<PostNormMatch> {
     None
 }
 
-fn check_pn_with(tree: &Tree, at: T, rocm: bool) -> Option<Result<Vec<Draft>, String>> {
-    let m = match_hc_post_norm(tree, at)?;
+fn match_hc_post_norm(tree: &Tree, at: T) -> Option<PostNormMatch> {
+    match_post_norm(tree, at, true)
+}
+
+fn check_pn_with(tree: &Tree, at: T, rocm: bool, peel: bool) -> Option<Result<Vec<Draft>, String>> {
+    let m = match_post_norm(tree, at, peel)?;
     let reads = match m.pm.gated {
         Some((y2, gate, _, _)) => vec![m.pm.hyper, m.pm.y, m.pm.inj, m.gain_id, y2, gate],
         None => vec![m.pm.hyper, m.pm.y, m.pm.inj, m.gain_id],
@@ -621,13 +637,19 @@ fn check_pn_with(tree: &Tree, at: T, rocm: bool) -> Option<Result<Vec<Draft>, St
 }
 
 fn check_hc_post_norm(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
-    check_pn_with(tree, at, false)
+    check_pn_with(tree, at, false, true)
 }
 
 fn check_pn_rocm(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
-    check_pn_with(tree, at, true)
+    check_pn_with(tree, at, true, true)
+}
+
+fn check_pn_plain(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
+    check_pn_with(tree, at, true, false)
 }
 
 cuda_rule!("cuda_hc_post_norm", check = check_hc_post_norm);
 rocm_rule!("rocm_hc_post", check = check_post_rocm);
+rocm_rule!("rocm_hc_post_plain", check = check_post_plain);
 rocm_rule!("rocm_hc_post_norm", check = check_pn_rocm);
+rocm_rule!("rocm_hc_pn_plain", check = check_pn_plain);

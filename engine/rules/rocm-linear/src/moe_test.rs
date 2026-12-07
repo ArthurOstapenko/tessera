@@ -1,9 +1,12 @@
 use crate::rocm_test::{GpuEnv, picked_trellis_graph, rdna3_platform, rocm_gpu_setup};
 use crate::softcap_test::inkling_moe_graph;
 use tessera_graph::DimName::Rows;
-use tessera_graph::{DType, DimExpr, Graph, Op, Output, Port, Role, TensorType, View};
+use tessera_graph::{
+    Act, DType, DimExpr, Graph, Op, Output, PathSeg, Port, Role, Row, Stage, TensorType, View,
+    Weight as GraphWeight,
+};
 use tessera_interp::{Tensor, run};
-use tessera_lower::form::named;
+use tessera_lower::form::{BF16_FORM, named};
 use tessera_lower::{Device, Pins, Weight, lower};
 use tessera_mem::trellis;
 use tessera_run::open;
@@ -271,14 +274,13 @@ fn rocm_picked_ks_scoped() {
 #[test]
 fn rocm_picked_mix_parity() {
     let rdna = rdna3_platform();
-    let [experts, top_k, inp, out] = [16usize, 8, 512, 2048];
+    let [experts, top_k, inp, out, k_sh] = [16usize, 8, 512, 2048, 512];
     let form = named("trellis_k4_pmcgx").unwrap();
-    let dev = Device::default()
-        .on(rdna)
-        .pinned(Pins::default().pin("w", form));
+    let pins = Pins::default().pin("w", form).pin("w_sh", BF16_FORM);
+    let dev = Device::default().on(rdna).pinned(pins.clone());
     let gpu = rocm_gpu_setup();
     let mut rng = Noise(99);
-    for post in [0u32, 1u32] {
+    for (post, shared) in [(0u32, false), (1, false), (0, true), (1, true)] {
         let mut g = picked_trellis_graph(
             [experts as u64, top_k as u64, inp as u64, out as u64],
             true,
@@ -286,40 +288,80 @@ fn rocm_picked_mix_parity() {
             post,
         );
         let down = g.entries[0].outputs[0].node;
-        let w_ty = TensorType::new(
-            vec![DimExpr::from(Rows), DimExpr::Const(top_k as u64)],
-            DType::F32,
-        );
-        let port_idx = g.entries[0].inputs.len() as u32;
-        g.entries[0].inputs.push(Port {
-            role: Role::Tokens,
-            ty: w_ty.clone(),
-        });
-        let w_in = tessera_testkit::graphs::push_node(
-            &mut g,
-            Op::Input {
-                entry: 0,
-                port: port_idx,
-            },
-            Vec::new(),
-            w_ty,
-        );
-        let out_ty = TensorType::new(
-            vec![DimExpr::from(Rows), DimExpr::Const(out as u64)],
-            DType::F32,
-        );
-        let mixed =
-            tessera_testkit::graphs::push_node(&mut g, Op::Mix(1), vec![down, w_in], out_ty);
+        let push =
+            |g: &mut Graph, op, args, ty| tessera_testkit::graphs::push_node(g, op, args, ty);
+        let add_in = |g: &mut Graph, ty: TensorType| {
+            let port = g.entries[0].inputs.len() as u32;
+            g.entries[0].inputs.push(Port {
+                role: Role::Tokens,
+                ty: ty.clone(),
+            });
+            push(g, Op::Input { entry: 0, port }, Vec::new(), ty)
+        };
+        let ty2 = |d| {
+            TensorType::new(
+                vec![DimExpr::from(Rows), DimExpr::Const(d as u64)],
+                DType::F32,
+            )
+        };
+        let w_in = add_in(&mut g, ty2(top_k));
+        let out_ty = ty2(out);
+        let mixed = push(&mut g, Op::Mix(1), vec![down, w_in], out_ty.clone());
+        let final_out = if shared {
+            let (x_sh, gate_in) = (add_in(&mut g, ty2(k_sh)), add_in(&mut g, ty2(1)));
+            let w_sh_ty = TensorType::new(
+                vec![DimExpr::Const(out as u64), DimExpr::Const(k_sh as u64)],
+                DType::F32,
+            );
+            let wi = g.weights.len() as u32;
+            g.weights.push(GraphWeight {
+                path: vec![PathSeg::Field("w_sh".into())],
+                ty: w_sh_ty.clone(),
+            });
+            let w_sh = push(&mut g, Op::Weight(wi), vec![], w_sh_ty);
+            let mm = push(&mut g, Op::Matmul, vec![x_sh, w_sh], out_ty.clone());
+            let sig = push(
+                &mut g,
+                Op::Row(Row(vec![Stage::Act(Act::Sigmoid)])),
+                vec![gate_in],
+                ty2(1),
+            );
+            let exp = push(
+                &mut g,
+                Op::View(View::Expand {
+                    axis: 1,
+                    to: DimExpr::Const(out as u64),
+                }),
+                vec![sig],
+                out_ty.clone(),
+            );
+            let mul = push(
+                &mut g,
+                Op::Row(Row(vec![Stage::Mul])),
+                vec![mm, exp],
+                out_ty.clone(),
+            );
+            push(
+                &mut g,
+                Op::Row(Row(vec![Stage::Add])),
+                vec![mixed, mul],
+                out_ty,
+            )
+        } else {
+            mixed
+        };
         g.entries[0].outputs = vec![Output {
             role: Role::Logits,
-            node: mixed,
+            node: final_out,
         }];
+        let want_k = if shared {
+            "rocm_picked_mix_shared_trellis_k4_pmcgx"
+        } else {
+            "rocm_picked_trellis_mix_t_trellis_k4_pmcgx"
+        };
         let plan = lower(&g, 0, &[(Rows, 1)], &dev).unwrap();
         assert_eq!(plan.steps.len(), 1);
-        assert_eq!(
-            plan.steps[0].kernel.name(),
-            "rocm_picked_trellis_mix_t_trellis_k4_pmcgx"
-        );
+        assert_eq!(plan.steps[0].kernel.name(), want_k);
         let Some((settings, platform)) = gpu.as_ref() else {
             continue;
         };
@@ -336,21 +378,39 @@ fn rocm_picked_mix_parity() {
         if post == 1 {
             weights.push(Tensor::f32(vec![out], draw(out)));
         }
-        let inputs = vec![
+        let sh_bf16 = if shared {
+            let raw: Vec<f32> = draw(out * k_sh)
+                .into_iter()
+                .map(|v| f32::from_bits(v.to_bits() & 0xFFFF_0000))
+                .collect();
+            weights.push(Tensor::f32(vec![out, k_sh], raw.clone()));
+            Some(BF16_FORM.pack(&raw))
+        } else {
+            None
+        };
+        let mut inputs = vec![
             Tensor::f32(vec![1, top_k, inp], draw(top_k * inp)),
             Tensor::u32(vec![1, top_k], (0..top_k as u32).collect()),
             Tensor::f32(vec![1, top_k], draw(top_k)),
         ];
+        if shared {
+            inputs.push(Tensor::f32(vec![1, k_sh], draw(k_sh)));
+            inputs.push(Tensor::f32(vec![1, 1], draw(1)));
+        }
         let want = run(&g, &weights, 0, &inputs).unwrap();
-        let live_dev = Device::default()
-            .on(platform.clone())
-            .pinned(Pins::default().pin("w", form));
+        let live_dev = Device::default().on(platform.clone()).pinned(pins.clone());
         let live_plan = lower(&g, 0, &[(Rows, 1)], &live_dev).unwrap();
         assert_eq!(live_plan.steps.len(), 1);
         let mut runner = open(live_plan, settings).unwrap();
         runner.load_weight(0, &Weight::Packed(form, bytes)).unwrap();
-        for (i, w) in weights.iter().enumerate().skip(1) {
+        let last_w = weights.len() - usize::from(shared);
+        for (i, w) in weights.iter().enumerate().take(last_w).skip(1) {
             runner.load(i as u32, w.view()).unwrap();
+        }
+        if let Some(packed) = sh_bf16 {
+            runner
+                .load_weight(last_w as u32, &Weight::Packed(BF16_FORM, packed))
+                .unwrap();
         }
         let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
         let got = runner.run(&views).unwrap().remove(0);
@@ -358,7 +418,7 @@ fn rocm_picked_mix_parity() {
         let diff = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
         assert!(
             cos >= 0.9999 && diff < 1e-2,
-            "post={post} cos={cos} diff={diff}"
+            "post={post} shared={shared} cos={cos} diff={diff}"
         );
     }
 }

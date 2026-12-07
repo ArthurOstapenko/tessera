@@ -768,16 +768,18 @@ fn qwen4_route_gemv() {
     let mut c = qwen4_exp::Config::qwen4_35b_a3b(1, 2048);
     (c.stack.layers, c.layers) = (2, c.layers[..2].to_vec());
     let g = qwen4_exp::stepper::<RotatedMoe>(&c);
-    let mut plat = Platform {
-        backend: "rocm".into(),
-        arch: "gfx1151".into(),
-        units: 40,
-        ..Default::default()
-    };
+    let mut plat = Platform::default();
+    (plat.backend, plat.arch, plat.units) = ("rocm".into(), "gfx1151".into(), 40);
     (plat.limits.lanes, plat.limits.group_bytes) = (32, 64 << 10);
-    let dev = Device::guess(&Settings::default())
-        .on(plat)
-        .pinned(Pins::all(BF16_FORM));
+    let (tf, f32f) = (named("trellis_k4_pmcgx").unwrap(), named("f32").unwrap());
+    let mut pins = Pins::all(BF16_FORM);
+    for k in ["*.moe.gate", "*.moe.up", "*.moe.down"] {
+        pins = pins.pin(k, tf);
+    }
+    for k in ["*_su", "*_sv", "*signs*"] {
+        pins = pins.pin(k, f32f);
+    }
+    let dev = Device::guess(&Settings::default()).on(plat).pinned(pins);
     let p = lower(&g, 0, &[(Seqs, 1), (Rows, 1), (Context, 2048)], &dev).unwrap();
     let n = |k| count(&p, k);
     assert_eq!(
@@ -786,8 +788,10 @@ fn qwen4_route_gemv() {
             n("rocm_moe_route"),
             n("lane_softmax"),
             n("rocm_bf16_swiglu"),
+            n("rocm_picked_mix_shared_trellis_k4_pmcgx"),
+            n("rocm_picked_trellis_mix_t_trellis_k4_pmcgx"),
             n("rocm_bf16_multi_narrow")
         ],
-        [2, 0, 0, 0, 4]
+        [2, 0, 0, 0, 2, 0, 4]
     );
 }

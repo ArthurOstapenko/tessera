@@ -10,6 +10,7 @@ mod listed;
 mod mm;
 mod moe;
 mod moe_glu;
+mod moe_shared;
 #[cfg(test)]
 mod moe_test;
 #[cfg(test)]
