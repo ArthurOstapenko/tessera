@@ -39,25 +39,22 @@ super::entry!(Entry {
     open,
 });
 
-fn draft_recipe(
-    o: &Options,
+pub(super) fn draft_recipe(
+    (o, s): (&Options, &Settings),
     pins: Pins,
     config: &Option<String>,
     share_kept: bool,
-    paged: bool,
 ) -> Recipe {
     let mut r = o.lower.clone().unwrap_or_default();
     if share_kept && let Some(tokens) = o.kv_cache_tokens {
         r.share_kept(tokens);
     }
-    if paged && r.kept.page().is_none() {
+    if super::generate::wants_paged(o, s) && r.kept.page().is_none() {
         r.kept = Engine::paged_layout();
     }
     let mut r = super::generate::draft_recipe(o, pins, r);
     r.require_favored |= o.require_favored;
-    if r.config.is_none() {
-        r.config = config.clone();
-    }
+    r.config = r.config.or_else(|| config.clone());
     r
 }
 
@@ -108,7 +105,7 @@ pub(super) fn open_mtp(
     settings: &Settings,
     shape: Option<&Knobs>,
 ) -> Result<MtpDrafter, String> {
-    let mut recipe = draft_recipe(o, pair.pins.clone(), &pair.config, true, false);
+    let mut recipe = draft_recipe((o, settings), pair.pins.clone(), &pair.config, true);
     if let Some(shape) = shape {
         recipe.shape = shape.clone();
     }
@@ -156,8 +153,7 @@ fn open_hy4_dfly(load: &Load, settings: Settings, depth: usize) -> Result<(), St
         tessera_bundle::hy4_dfly::load(&o.model, (at, b.steps), depth, rules, &config, mf)
             .map_err(|e| e.to_string())
     })?;
-    let paged = super::generate::wants_paged(o, &settings);
-    let recipe = draft_recipe(o, pair.pins.clone(), &pair.target.config, false, paged);
+    let recipe = draft_recipe((o, &settings), pair.pins, &pair.target.config, false);
     let mut drafter = phase(&o.progress, "dfly", |progress| {
         let mut d = phase(progress, "compile", |_| {
             let (g, len, mask) = (pair.graph.clone(), o.max_model_len, pair.mask_token);

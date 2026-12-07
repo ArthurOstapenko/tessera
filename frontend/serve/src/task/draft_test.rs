@@ -44,3 +44,12 @@ fn draft_waiting_metrics() {
     drop(peer);
     assert_eq!(WAITING.get(), 0);
 }
+
+#[test]
+fn mtp_recipe_paged() {
+    let (s, mut o) = (crate::ranks_test::host(), crate::start::Options::default());
+    let d = |o: &_| super::mtp::draft_recipe((o, &s), Default::default(), &None, true);
+    assert!(d(&o).kept.page().is_none());
+    o.kv_stores.push("ram:,size=1M".into());
+    assert!(d(&o).kept.page().is_some());
+}

@@ -446,10 +446,12 @@ impl<'a> BatchMtp<'a> {
         if let Some(lanes) = drafter.lanes_mut() {
             lanes.reset();
         }
-        if let (Some(tl), Some(dl)) = (target.lanes(), drafter.lanes())
-            && (tl.page != dl.page || tl.pages() != dl.pages())
-        {
-            return Err(Error::Rows);
+        match (target.lanes(), drafter.lanes()) {
+            (Some(tl), Some(dl)) if tl.page != dl.page || tl.pages() != dl.pages() => {
+                return Err(Error::Rows);
+            }
+            (Some(_), None) | (None, Some(_)) => return Err(Error::Rows),
+            _ => {}
         }
         let slots = target.slots().min(drafter.slots());
         let spec_len = SpecLen::fixed(depth)

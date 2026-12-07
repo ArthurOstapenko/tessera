@@ -525,3 +525,38 @@ fn stateful_mtp_reuse() {
         assert_eq!(digests[0], digests[1], "drafts diverge, paged={paged}");
     }
 }
+
+/// `BatchMtp::new` rejects paged/dense layout mismatches between target and drafter.
+#[test]
+fn paged_mismatch_err() {
+    let mut c = qwen35::small();
+    (c.stack.max_seqs, c.stack.max_context) = (2, 48);
+    c.stack.taps = vec![qwen35::mtp_tap_layer(&c)];
+    let (tg, mg) = (
+        qwen35::stepper(&c),
+        qwen35::mtp_stepper(&qwen35::mtp_config(&c)),
+    );
+    let (tw, mw) = (float_weights(&tg, 89), float_weights(&mg, 97));
+    let (hs, dense) = (host_settings(), Recipe::default());
+    let mut paged = Recipe::default();
+    paged.share_kept(32);
+    let open = |tr: &Recipe, mr: &Recipe| {
+        let mut t = Engine::open(tg.clone(), 48, tr, &hs).unwrap();
+        t.load(&tw).unwrap();
+        let mut d = MtpDrafter::open(mg.clone(), 48, mr, &hs).unwrap();
+        d.load(&mw).unwrap();
+        (t, d)
+    };
+    let (mut tp, mut dd) = open(&paged, &dense);
+    assert!(matches!(
+        BatchMtp::new(&mut tp, &mut dd, 2),
+        Err(tessera_engine::Error::Rows)
+    ));
+    let (mut td, mut dp) = open(&dense, &paged);
+    assert!(matches!(
+        BatchMtp::new(&mut td, &mut dp, 2),
+        Err(tessera_engine::Error::Rows)
+    ));
+    let (mut t_ok, mut d_ok) = open(&paged, &paged);
+    assert!(BatchMtp::new(&mut t_ok, &mut d_ok, 2).is_ok());
+}

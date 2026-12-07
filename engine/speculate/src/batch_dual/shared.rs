@@ -120,7 +120,9 @@ fn sync_kept_copies(
         )?;
         if !copies.is_empty() {
             core.target.copy_kept_pages(page, &copies, None)?;
-            peer.peer_copy_pages(page, &copies)?;
+            if peer.peer_lanes().is_some() {
+                peer.peer_copy_pages(page, &copies)?;
+            }
         }
         Ok(())
     })

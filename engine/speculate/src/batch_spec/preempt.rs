@@ -396,14 +396,10 @@ impl BatchMtp<'_> {
         };
         let vram = skip / page;
         let local_hit = match self.core.target.kv_prefix_local(&tokens[..limit], skip) {
-            Some((tv, t_hit)) if tv == vram => {
-                if self.drafter.lanes().is_some() {
-                    match self.drafter.kv_prefix_local(tokens, skip) {
-                        Some((dv, d_hit)) if dv == vram => t_hit.min(d_hit),
-                        _ => 0,
-                    }
-                } else {
-                    t_hit
+            Some((tv, t_hit)) if tv == vram && self.drafter.lanes().is_some() => {
+                match self.drafter.kv_prefix_local(tokens, skip) {
+                    Some((dv, d_hit)) if dv == vram => t_hit.min(d_hit),
+                    _ => 0,
                 }
             }
             _ => 0,
