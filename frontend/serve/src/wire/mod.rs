@@ -78,7 +78,7 @@ pub(crate) fn next_id(prefix: &str) -> String {
 /// Whether `value` changes nothing. `None`: an unknown field.
 fn neutral(key: &str, value: &Value) -> Option<bool> {
     let numbers: &[f64] = match key {
-        "user" | "prompt_cache_key" | "safety_identifier" => return Some(true),
+        "user" | "prompt_cache_key" | "safety_identifier" | "client_metadata" => return Some(true),
         "n" | "best_of" => &[1.0],
         "echo" | "store" => return Some(value.is_null() || *value == json!(false)),
         "metadata" => return Some(value.is_null() || *value == json!({})),

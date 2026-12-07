@@ -94,6 +94,8 @@ struct ToolDef {
     parameters: Option<Value>,
     #[serde(default)]
     strict: Option<bool>,
+    #[serde(default)]
+    tools: Option<Vec<ToolDef>>,
     #[serde(flatten)]
     extra: Bag,
 }
@@ -194,9 +196,7 @@ impl Bagged for Create {
     fn bags(&self) -> (&Bag, Vec<String>) {
         let mut nested = Vec::new();
         if let Some(tools) = &self.tools {
-            for (i, t) in tools.iter().enumerate() {
-                nested.extend(paths(&format!("tools[{i}]"), &t.extra));
-            }
+            collect_tool_bags("tools", tools, &mut nested);
         }
         if let Some(r) = &self.reasoning {
             nested.extend(paths("reasoning", &r.extra));
@@ -403,6 +403,15 @@ impl Pending {
     }
 }
 
+/// Extracts string or content-part text from `val`.
+fn value_text(val: Option<&Value>) -> Result<String, Refusal> {
+    match val {
+        Some(Value::String(s)) => Ok(s.clone()),
+        Some(Value::Array(parts)) => part_text(parts, "input"),
+        _ => Ok(String::new()),
+    }
+}
+
 /// Converts instructions and OpenAI items into template messages.
 fn to_messages(instructions: Option<&str>, items: &[Value]) -> Result<Vec<Message>, Refusal> {
     let mut out = Vec::new();
@@ -412,12 +421,14 @@ fn to_messages(instructions: Option<&str>, items: &[Value]) -> Result<Vec<Messag
         out.push(Message::text("system", sys));
     }
     let mut pending = Pending::default();
+    let str_field = |o: &Map<String, Value>, k: &str| {
+        o.get(k).and_then(Value::as_str).unwrap_or("").to_string()
+    };
     for item in items {
         let Some(obj) = item.as_object() else {
             continue;
         };
-        let kind = obj.get("type").and_then(Value::as_str).unwrap_or("");
-        match kind {
+        match obj.get("type").and_then(Value::as_str).unwrap_or("") {
             "reasoning" => {
                 let text = reasoning_text(obj)?;
                 if !text.is_empty() {
@@ -430,11 +441,7 @@ fn to_messages(instructions: Option<&str>, items: &[Value]) -> Result<Vec<Messag
             }
             "message" => {
                 let role = obj.get("role").and_then(Value::as_str).unwrap_or("user");
-                let text = match obj.get("content") {
-                    Some(Value::String(s)) => s.clone(),
-                    Some(Value::Array(parts)) => part_text(parts, "input")?,
-                    _ => String::new(),
-                };
+                let text = value_text(obj.get("content"))?;
                 if role == "assistant" {
                     if !pending.calls.is_empty() {
                         pending.flush(&mut out);
@@ -443,21 +450,14 @@ fn to_messages(instructions: Option<&str>, items: &[Value]) -> Result<Vec<Messag
                     pending.active = true;
                 } else {
                     pending.flush(&mut out);
-                    let mapped = if role == "developer" { "system" } else { role };
-                    out.push(Message::text(mapped, text));
+                    out.push(Message::text(
+                        if role == "developer" { "system" } else { role },
+                        text,
+                    ));
                 }
             }
             "function_call" => {
-                let call_id = obj
-                    .get("call_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let name = obj
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
+                let (call_id, name) = (str_field(obj, "call_id"), str_field(obj, "name"));
                 let raw = obj.get("arguments").cloned().unwrap_or_else(|| json!("{}"));
                 let arguments = wire::parse_args(raw).map_err(|e| bad(e.message, "input"))?;
                 pending.calls.push(ToolCall {
@@ -469,16 +469,7 @@ fn to_messages(instructions: Option<&str>, items: &[Value]) -> Result<Vec<Messag
             }
             "function_call_output" => {
                 pending.flush(&mut out);
-                let call_id = obj
-                    .get("call_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let body = match obj.get("output") {
-                    Some(Value::String(s)) => s.clone(),
-                    Some(Value::Array(parts)) => part_text(parts, "input")?,
-                    _ => String::new(),
-                };
+                let (call_id, body) = (str_field(obj, "call_id"), value_text(obj.get("output"))?);
                 out.push(Message {
                     role: "tool".into(),
                     content: Some(body),
@@ -496,50 +487,90 @@ fn to_messages(instructions: Option<&str>, items: &[Value]) -> Result<Vec<Messag
     Ok(out)
 }
 
+#[derive(Default)]
 struct ParsedTools {
     template: Vec<Value>,
     echoed: Vec<Value>,
     names: Vec<String>,
 }
 
+/// Hosted built-in Responses tools skipped by local servers.
+const HOSTED_TOOLS: &[&str] = &[
+    "web_search",
+    "web_search_preview",
+    "web_search_preview_2025_03_11",
+    "web_search_preview_2025_06_26",
+    "file_search",
+    "code_interpreter",
+    "image_generation",
+    "computer_use_preview",
+    "mcp",
+];
+
+/// Collects unknown fields for function and namespace tools.
+fn collect_tool_bags(prefix: &str, tools: &[ToolDef], nested: &mut Vec<String>) {
+    for (i, t) in tools.iter().enumerate() {
+        if HOSTED_TOOLS.contains(&t.kind.as_str()) {
+            continue;
+        }
+        let here = format!("{prefix}[{i}]");
+        nested.extend(paths(&here, &t.extra));
+        if t.kind == "namespace"
+            && let Some(children) = &t.tools
+        {
+            collect_tool_bags(&format!("{here}.tools"), children, nested);
+        }
+    }
+}
+
+/// Appends one validated `"function"` tool into `out`.
+fn push_function_tool(tool: ToolDef, out: &mut ParsedTools) -> Result<(), Refusal> {
+    let name = tool
+        .name
+        .filter(|n| !n.trim().is_empty())
+        .ok_or_else(|| bad("tool function name is empty", "tools"))?;
+    let mut func = Map::from_iter([("name".into(), Value::String(name.clone()))]);
+    let mut wire_tool = Map::from_iter([
+        ("type".into(), json!("function")),
+        ("name".into(), Value::String(name.clone())),
+    ]);
+    if let Some(desc) = tool.description {
+        func.insert("description".into(), Value::String(desc.clone()));
+        wire_tool.insert("description".into(), Value::String(desc));
+    }
+    if let Some(params) = tool.parameters {
+        func.insert("parameters".into(), params.clone());
+        wire_tool.insert("parameters".into(), params);
+    }
+    if let Some(strict) = tool.strict {
+        wire_tool.insert("strict".into(), Value::Bool(strict));
+    }
+    out.template
+        .push(json!({"type": "function", "function": Value::Object(func)}));
+    out.echoed.push(Value::Object(wire_tool));
+    out.names.push(name);
+    Ok(())
+}
+
 /// Validates tools into template schemas and echoed definitions.
 fn parse_tools(given: Option<Vec<ToolDef>>) -> Result<ParsedTools, Refusal> {
-    let mut template = Vec::new();
-    let mut echoed = Vec::new();
-    let mut names = Vec::new();
+    let mut out = ParsedTools::default();
     for tool in given.unwrap_or_default() {
-        if tool.kind != "function" {
-            return Err(bad("only \"function\" tools are supported", "tools"));
+        match tool.kind.as_str() {
+            "function" => push_function_tool(tool, &mut out)?,
+            "namespace" => {
+                for child in tool.tools.unwrap_or_default() {
+                    if child.kind != "function" {
+                        return Err(bad("only \"function\" tools are supported", "tools"));
+                    }
+                    push_function_tool(child, &mut out)?;
+                }
+            }
+            kind if HOSTED_TOOLS.contains(&kind) => {}
+            _ => return Err(bad("only \"function\" tools are supported", "tools")),
         }
-        let name = tool
-            .name
-            .filter(|n| !n.trim().is_empty())
-            .ok_or_else(|| bad("tool function name is empty", "tools"))?;
-        let mut func = Map::new();
-        func.insert("name".into(), Value::String(name.clone()));
-        let mut wire_tool = Map::new();
-        wire_tool.insert("type".into(), json!("function"));
-        wire_tool.insert("name".into(), Value::String(name.clone()));
-        if let Some(desc) = tool.description {
-            func.insert("description".into(), Value::String(desc.clone()));
-            wire_tool.insert("description".into(), Value::String(desc));
-        }
-        if let Some(params) = tool.parameters {
-            func.insert("parameters".into(), params.clone());
-            wire_tool.insert("parameters".into(), params);
-        }
-        if let Some(strict) = tool.strict {
-            wire_tool.insert("strict".into(), Value::Bool(strict));
-        }
-        template.push(json!({"type": "function", "function": Value::Object(func)}));
-        echoed.push(Value::Object(wire_tool));
-        names.push(name);
     }
-    Ok(ParsedTools {
-        template,
-        echoed,
-        names,
-    })
+    Ok(out)
 }
 
 /// Resolves Responses API `tool_choice` into engine policy.

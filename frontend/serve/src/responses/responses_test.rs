@@ -59,7 +59,9 @@ fn responses_crud_and_chain() {
         "text": {"format": {"type": "json_schema", "name": "ans", "schema": {"type": "object"}}},
         "metadata": {"k": "v"}
     });
-    let (status, first) = send_json(&slot, &store, "POST", "/v1/responses", Some(req));
+    let post = |b| send_json(&slot, &store, "POST", "/v1/responses", Some(b));
+    let get = |p: &str| send_json(&slot, &store, "GET", p, None);
+    let (status, first) = post(req);
     assert_eq!(status, 200, "{first}");
     let id = first["id"].as_str().unwrap().to_string();
     assert_eq!(
@@ -70,36 +72,25 @@ fn responses_crud_and_chain() {
     assert_eq!(first["output"][0]["content"][0]["text"], "hello");
     assert_eq!(first["metadata"]["k"], "v");
 
-    let (gs, got) = send_json(&slot, &store, "GET", &format!("/v1/responses/{id}"), None);
+    let (gs, got) = get(&format!("/v1/responses/{id}"));
     assert_eq!((gs, got["id"].as_str()), (200, Some(id.as_str())));
 
-    let chain = json!({"model": "m", "previous_response_id": id, "input": "next"});
-    let (cs, second) = send_json(&slot, &store, "POST", "/v1/responses", Some(chain));
+    let (cs, second) = post(json!({"model": "m", "previous_response_id": id, "input": "next"}));
     let id2 = second["id"].as_str().unwrap();
     assert_eq!(
         (cs, second["previous_response_id"].as_str()),
         (200, Some(id.as_str()))
     );
-    let (is, items) = send_json(
-        &slot,
-        &store,
-        "GET",
-        &format!("/v1/responses/{id2}/input_items"),
-        None,
-    );
+    let (is, items) = get(&format!("/v1/responses/{id2}/input_items"));
     assert_eq!(
         (is, items["object"].as_str(), items["has_more"].as_bool()),
         (200, Some("list"), Some(false))
     );
     assert_eq!(items["data"].as_array().unwrap().len(), 3);
 
-    let no_store = json!({"model": "m", "input": "ephemeral", "store": false});
-    let (_, temp) = send_json(&slot, &store, "POST", "/v1/responses", Some(no_store));
+    let (_, temp) = post(json!({"model": "m", "input": "ephemeral", "store": false}));
     let tid = temp["id"].as_str().unwrap();
-    assert_eq!(
-        send_json(&slot, &store, "GET", &format!("/v1/responses/{tid}"), None).0,
-        404
-    );
+    assert_eq!(get(&format!("/v1/responses/{tid}")).0, 404);
 
     let (ds, del) = send_json(
         &slot,
@@ -112,44 +103,17 @@ fn responses_crud_and_chain() {
         (ds, del["deleted"].as_bool(), del["object"].as_str()),
         (200, Some(true), Some("response.deleted"))
     );
-    assert_eq!(
-        send_json(&slot, &store, "GET", &format!("/v1/responses/{id}"), None).0,
-        404
-    );
-
-    assert_eq!(
-        send_json(
-            &slot,
-            &store,
-            "POST",
-            "/v1/responses",
-            Some(json!({"model": "x", "input": "a"}))
-        )
-        .0,
-        404
-    );
-    assert_eq!(
-        send_json(
-            &slot,
-            &store,
-            "POST",
-            "/v1/responses",
-            Some(json!({"model": "m", "previous_response_id": "missing", "input": "a"}))
-        )
-        .0,
-        400
-    );
-    assert_eq!(
-        send_json(
-            &slot,
-            &store,
-            "POST",
-            "/v1/responses",
-            Some(json!({"model": "m", "input": "a", "background": true}))
-        )
-        .0,
-        400
-    );
+    assert_eq!(get(&format!("/v1/responses/{id}")).0, 404);
+    for (bad_body, want) in [
+        (json!({"model": "x", "input": "a"}), 404),
+        (
+            json!({"model": "m", "previous_response_id": "missing", "input": "a"}),
+            400,
+        ),
+        (json!({"model": "m", "input": "a", "background": true}), 400),
+    ] {
+        assert_eq!(post(bad_body).0, want);
+    }
 }
 
 #[test]
@@ -185,7 +149,11 @@ fn responses_tools_and_stream() {
     let body = json!({
         "model": "m",
         "input": "go",
-        "tools": [{"type": "function", "name": "save", "parameters": {"type": "object"}}],
+        "client_metadata": {"client": "codex"},
+        "tools": [
+            {"type": "namespace", "name": "ns", "tools": [{"type": "function", "name": "save", "parameters": {"type": "object"}}]},
+            {"type": "web_search", "external_web_access": true}
+        ],
         "tool_choice": {"type": "function", "name": "save"}
     });
     let (status, whole) = send_json(&slot, &store, "POST", "/v1/responses", Some(body.clone()));
@@ -232,6 +200,17 @@ fn responses_tools_and_stream() {
         )
         .0,
         200
+    );
+    assert_eq!(
+        send_json(
+            &slot,
+            &store,
+            "POST",
+            "/v1/responses",
+            Some(json!({"model": "m", "input": "hi", "tools": [{"type": "bogus"}]}))
+        )
+        .0,
+        400
     );
 }
 

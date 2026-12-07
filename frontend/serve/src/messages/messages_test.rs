@@ -49,6 +49,7 @@ fn messages_whole_and_errors() {
 fn messages_tools_and_stream() {
     let turns: Vec<Turn> = serde_json::from_value(json!([
         {"role": "assistant", "content": [
+            {"type": "redacted_thinking", "data": "opaque"},
             {"type": "thinking", "thinking": "p"},
             {"type": "tool_use", "id": "t1", "name": "go", "input": {"x": 0}}
         ]},
@@ -110,6 +111,19 @@ fn messages_tools_and_stream() {
     ] {
         assert!(sse.contains(ev), "missing {ev} in {sse}");
     }
+    let adaptive = json!({"model": "m", "max_tokens": 2, "thinking": {"type": "adaptive", "display": "updates"}, "output_config": {"effort": "high"}, "messages": [{"role": "user", "content": "h"}]});
+    let budgeted = json!({"model": "m", "max_tokens": 2, "thinking": {"type": "enabled", "budget_tokens": 512}, "messages": [{"role": "user", "content": "h"}]});
+    assert_eq!(
+        (
+            json(&slot, "/v1/messages", Some(adaptive)).0,
+            json(&slot, "/v1/messages", Some(budgeted)).0
+        ),
+        (200, 200)
+    );
+    assert_eq!(
+        mock.asked.lock().unwrap().take().unwrap().thinking_budget,
+        Some(512)
+    );
 }
 
 #[test]
@@ -167,35 +181,19 @@ fn messages_stream_tool_deltas() {
 
 #[test]
 fn messages_image_blocks() {
+    let img = |mt: &str| json!({"type": "image", "source": {"type": "base64", "media_type": mt, "data": "AQID"}});
     let turns: Vec<Turn> = serde_json::from_value(json!([
-        {"role": "user", "content": [
-            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AQID"}},
-            {"type": "text", "text": "describe"}
-        ]}
+        {"role": "user", "content": [img("image/png"), {"type": "text", "text": "describe"}]}
     ]))
     .unwrap();
     let (msgs, imgs) = convert(None, turns).unwrap();
     assert_eq!(imgs, vec![vec![1u8, 2, 3]]);
-    assert!(msgs[0].content.is_none());
-    assert_eq!(msgs[0].parts.as_ref().unwrap().len(), 2);
-
-    let bad: Vec<Turn> = serde_json::from_value(json!([
-        {"role": "user", "content": [
-            {"type": "image", "source": {"type": "base64", "media_type": "text/plain", "data": "AQID"}}
-        ]}
-    ]))
-    .unwrap();
+    assert!(msgs[0].content.is_none() && msgs[0].parts.as_ref().unwrap().len() == 2);
+    let bad: Vec<Turn> =
+        serde_json::from_value(json!([{"role": "user", "content": [img("text/plain")]}])).unwrap();
     assert!(convert(None, bad).is_err());
-
-    let mock = Arc::new(MockGenerator::default());
-    let slot = loaded(&mock, true);
-    let req = json!({
-        "model": "m",
-        "max_tokens": 2,
-        "messages": [{"role": "user", "content": [
-            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AQID"}}
-        ]}]
-    });
+    let slot = loaded(&Arc::new(MockGenerator::default()), true);
+    let req = json!({"model": "m", "max_tokens": 2, "messages": [{"role": "user", "content": [img("image/png")]}]});
     assert_eq!(json(&slot, "/v1/messages", Some(req)).0, 400);
 }
 

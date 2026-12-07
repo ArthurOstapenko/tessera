@@ -25,36 +25,24 @@ struct Fail {
 }
 
 impl Fail {
+    fn of(status: u16, kind: &'static str, msg: impl Into<String>) -> Self {
+        Self {
+            status,
+            kind,
+            message: msg.into(),
+        }
+    }
     fn bad(msg: impl Into<String>) -> Self {
-        Self {
-            status: 400,
-            kind: "invalid_request_error",
-            message: msg.into(),
-        }
+        Self::of(400, "invalid_request_error", msg)
     }
-
     fn missing(msg: impl Into<String>) -> Self {
-        Self {
-            status: 404,
-            kind: "not_found_error",
-            message: msg.into(),
-        }
+        Self::of(404, "not_found_error", msg)
     }
-
     fn busy(msg: impl Into<String>) -> Self {
-        Self {
-            status: 503,
-            kind: "overloaded_error",
-            message: msg.into(),
-        }
+        Self::of(503, "overloaded_error", msg)
     }
-
     fn internal(msg: impl Into<String>) -> Self {
-        Self {
-            status: 500,
-            kind: "api_error",
-            message: msg.into(),
-        }
+        Self::of(500, "api_error", msg)
     }
 
     fn body(&self) -> Value {
@@ -112,6 +100,7 @@ enum Block {
     Thinking {
         thinking: String,
     },
+    RedactedThinking {},
     ToolUse {
         id: String,
         name: String,
@@ -159,8 +148,18 @@ enum Choice {
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Think {
-    Enabled,
+    Enabled {
+        #[serde(default)]
+        budget_tokens: Option<u32>,
+    },
+    Adaptive,
     Disabled,
+}
+
+#[derive(Deserialize)]
+struct OutputConfig {
+    #[serde(default, deserialize_with = "crate::wire::effort")]
+    effort: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -177,6 +176,8 @@ struct Input {
     tool_choice: Option<Choice>,
     #[serde(default)]
     thinking: Option<Think>,
+    #[serde(default)]
+    output_config: Option<OutputConfig>,
     #[serde(default)]
     temperature: Option<f32>,
     #[serde(default)]
@@ -265,6 +266,7 @@ fn push_blocks(
                 has_img = true;
             }
             Block::Thinking { thinking: s } => thinking.push_str(&s),
+            Block::RedactedThinking {} => {}
             Block::ToolUse { id, name, input } => {
                 let arguments = match input {
                     Value::Object(m) => Value::Object(m),
@@ -437,12 +439,18 @@ fn start(model: &Model, body: &[u8]) -> Result<Started, Fail> {
         return Err(Fail::bad("model does not support tool calling"));
     }
     let parser = parser.map(|p| p.with_tools(&tools));
-    let think = match input.thinking {
-        Some(Think::Enabled) => Some(true),
-        Some(Think::Disabled) => Some(false),
-        None => None,
+    let (think, enabled_budget) = match input.thinking {
+        Some(Think::Enabled { budget_tokens }) => (Some(true), budget_tokens),
+        Some(Think::Adaptive) => (Some(true), None),
+        Some(Think::Disabled) => (Some(false), None),
+        None => (None, None),
     };
-    let (think, effort) = tessera_chat::choose_effort(think, None, model.default_effort.as_deref());
+    let asked_effort = input
+        .output_config
+        .as_ref()
+        .and_then(|c| c.effort.as_deref());
+    let (think, effort) =
+        tessera_chat::choose_effort(think, asked_effort, model.default_effort.as_deref());
     let sampling = sampling(&input, &model.default_sampling)?;
     let (msgs, images) = convert(input.system, input.messages)?;
     let options = RenderOptions {
@@ -456,7 +464,7 @@ fn start(model: &Model, body: &[u8]) -> Result<Started, Fail> {
         .map_err(|e| Fail::bad(e.to_string()))?;
     let images = crate::reorder_images(images, &order).map_err(Fail::bad)?;
     let off = (think == Some(false), !tools.is_empty());
-    let asked = input.thinking_budget;
+    let asked = input.thinking_budget.or(enabled_budget);
     let thinking_budget = crate::skip_thinking(model, off, &mut rendered, asked);
     let (thinking, content) = crate::answer::prompt_state(parser.as_ref(), &rendered);
     let prompt = model
@@ -642,11 +650,8 @@ impl Started {
                 }
             }
             if let Some((finish, tokens, cached)) = end {
-                if let Some((_, idx)) = open.take() {
-                    let stop = json!({"type": "content_block_stop", "index": idx});
-                    if !send("content_block_stop", stop) {
-                        return;
-                    }
+                if !close_block(&mut open, &send) {
+                    return;
                 }
                 let mut usage = json!({"output_tokens": tokens, "cache_read_input_tokens": cached});
                 crate::answer::insert_spec(&mut usage, spec.as_ref());
@@ -667,6 +672,19 @@ impl Started {
     }
 }
 
+/// Closes any open Anthropic SSE content block.
+fn close_block(
+    open: &mut Option<(&'static str, usize)>,
+    send: &impl Fn(&str, Value) -> bool,
+) -> bool {
+    open.take().is_none_or(|(_, idx)| {
+        send(
+            "content_block_stop",
+            json!({"type": "content_block_stop", "index": idx}),
+        )
+    })
+}
+
 /// Emits one parsed response event as Anthropic SSE blocks.
 fn emit_event(
     event: ResponseEvent,
@@ -676,96 +694,68 @@ fn emit_event(
     send: &impl Fn(&str, Value) -> bool,
 ) -> bool {
     match event {
-        ResponseEvent::Reasoning(s) => {
-            if !open_block(
-                "thinking",
-                json!({"type": "thinking", "thinking": ""}),
-                open,
-                next_idx,
-                send,
-            ) {
+        ResponseEvent::Reasoning(ref s) | ResponseEvent::Content(ref s) => {
+            let (kind, dk, fk) = match &event {
+                ResponseEvent::Reasoning(_) => ("thinking", "thinking_delta", "thinking"),
+                _ => ("text", "text_delta", "text"),
+            };
+            let init = json!({"type": kind, fk: ""});
+            if !open_block(kind, init, open, next_idx, send) {
                 return false;
             }
-            let idx = open.unwrap().1;
-            let delta = json!({"type": "content_block_delta", "index": idx, "delta": {"type": "thinking_delta", "thinking": s}});
-            send("content_block_delta", delta)
-        }
-        ResponseEvent::Content(s) => {
-            if !open_block(
-                "text",
-                json!({"type": "text", "text": ""}),
-                open,
-                next_idx,
-                send,
-            ) {
-                return false;
-            }
-            let idx = open.unwrap().1;
-            let delta = json!({"type": "content_block_delta", "index": idx, "delta": {"type": "text_delta", "text": s}});
-            send("content_block_delta", delta)
+            let Some((_, idx)) = *open else { return false };
+            send(
+                "content_block_delta",
+                json!({"type": "content_block_delta", "index": idx, "delta": {"type": dk, fk: s}}),
+            )
         }
         ResponseEvent::ToolCallStart { id, name, .. } => {
             *called = true;
-            if let Some((_, idx)) = open.take()
-                && !send(
-                    "content_block_stop",
-                    json!({"type": "content_block_stop", "index": idx}),
-                )
-            {
+            if !close_block(open, send) {
                 return false;
             }
             let idx = *next_idx;
             *next_idx += 1;
             *open = Some(("tool_use", idx));
             let id = id.unwrap_or_else(|| next_id("toolu"));
-            let start = json!({"type": "content_block_start", "index": idx, "content_block": {"type": "tool_use", "id": id, "name": name, "input": {}}});
-            send("content_block_start", start)
+            send(
+                "content_block_start",
+                json!({"type": "content_block_start", "index": idx, "content_block": {"type": "tool_use", "id": id, "name": name, "input": {}}}),
+            )
         }
         ResponseEvent::ToolCallArgs(raw) => {
-            if raw.is_empty() {
-                return true;
-            }
             let Some(("tool_use", idx)) = *open else {
                 return true;
             };
-            let delta = json!({"type": "content_block_delta", "index": idx, "delta": {"type": "input_json_delta", "partial_json": raw}});
-            send("content_block_delta", delta)
-        }
-        ResponseEvent::ToolCallEnd => {
-            if let Some(("tool_use", idx)) = open.take() {
-                return send(
-                    "content_block_stop",
-                    json!({"type": "content_block_stop", "index": idx}),
-                );
-            }
-            true
-        }
-        ResponseEvent::ToolCall(tc) => {
-            *called = true;
-            if let Some((_, idx)) = open.take()
-                && !send(
-                    "content_block_stop",
-                    json!({"type": "content_block_stop", "index": idx}),
+            raw.is_empty()
+                || send(
+                    "content_block_delta",
+                    json!({"type": "content_block_delta", "index": idx, "delta": {"type": "input_json_delta", "partial_json": raw}}),
                 )
-            {
-                return false;
-            }
-            let idx = *next_idx;
-            *next_idx += 1;
-            let id = tc.id.clone().unwrap_or_else(|| next_id("toolu"));
-            let start = json!({"type": "content_block_start", "index": idx, "content_block": {"type": "tool_use", "id": id, "name": tc.function.name, "input": {}}});
-            if !send("content_block_start", start) {
-                return false;
-            }
+        }
+        ResponseEvent::ToolCallEnd => match *open {
+            Some(("tool_use", _)) => close_block(open, send),
+            _ => true,
+        },
+        ResponseEvent::ToolCall(tc) => {
             let raw = crate::answer::format_args(&tc.function.arguments);
-            let delta = json!({"type": "content_block_delta", "index": idx, "delta": {"type": "input_json_delta", "partial_json": raw}});
-            if !send("content_block_delta", delta) {
-                return false;
-            }
-            send(
-                "content_block_stop",
-                json!({"type": "content_block_stop", "index": idx}),
-            )
+            emit_event(
+                ResponseEvent::ToolCallStart {
+                    kind: tc.kind,
+                    id: tc.id,
+                    name: tc.function.name,
+                },
+                open,
+                next_idx,
+                called,
+                send,
+            ) && emit_event(
+                ResponseEvent::ToolCallArgs(raw),
+                open,
+                next_idx,
+                called,
+                send,
+            ) && emit_event(ResponseEvent::ToolCallEnd, open, next_idx, called, send)
         }
     }
 }
