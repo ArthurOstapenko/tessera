@@ -851,6 +851,7 @@ static inline void thin_metal_body(
     device const float *x,
     device const W *w,
     device float *out,
+    threadgroup float *partial,
     uint m,
     uint k,
     uint rows_per_sg,
@@ -858,6 +859,32 @@ static inline void thin_metal_body(
     uint tid) {
     uint simd = tid >> 5u;
     uint lane = tid & 31u;
+    if (rows_per_sg == 0u) {
+        if (group >= m) return;
+        device const float *xr = x + ulong(group) * k;
+        float acc[N];
+        #pragma unroll
+        for (uint j = 0u; j < N; j++) acc[j] = 0.0f;
+        for (uint i = tid * 4u; i < k; i += 512u) {
+            float4 xv = *(device const float4 *)(xr + i);
+            #pragma unroll
+            for (uint j = 0u; j < N; j++) {
+                acc[j] += dot(xv, float4(*(device const vec<W, 4> *)(w + ulong(j) * k + i)));
+            }
+        }
+        #pragma unroll
+        for (uint j = 0u; j < N; j++) {
+            float s = simd_sum(acc[j]);
+            if (lane == 0u) partial[simd * N + j] = s;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < N) {
+            out[ulong(group) * N + tid] =
+                partial[tid] + partial[N + tid] + partial[2u * N + tid] + partial[3u * N + tid];
+        }
+        return;
+    }
+    if constexpr (sizeof(W) == 4u && N > 4u) return;
     uint base_row = (group * 4u + simd) * rows_per_sg;
     for (uint off = 0u; off < rows_per_sg; off += 4u) {
         uint row0 = base_row + off;
@@ -913,13 +940,18 @@ static inline void thin_metal_body(
         constant uint &rows_per_sg [[buffer(5)]],                                            \
         uint3 tg [[threadgroup_position_in_grid]],                                           \
         uint tid [[thread_index_in_threadgroup]]) {                                          \
-        thin_metal_body<WTYPE, N>(x, w, out, m, k, rows_per_sg, tg.x, tid);                 \
+        threadgroup float partial[4 * N];                                                    \
+        thin_metal_body<WTYPE, N>(x, w, out, partial, m, k, rows_per_sg, tg.x, tid);         \
     }
 
 THIN_METAL_KERNEL(thin_metal_f32_n1, float, 1u)
 THIN_METAL_KERNEL(thin_metal_f32_n2, float, 2u)
 THIN_METAL_KERNEL(thin_metal_f32_n3, float, 3u)
 THIN_METAL_KERNEL(thin_metal_f32_n4, float, 4u)
+THIN_METAL_KERNEL(thin_metal_f32_n5, float, 5u)
+THIN_METAL_KERNEL(thin_metal_f32_n6, float, 6u)
+THIN_METAL_KERNEL(thin_metal_f32_n7, float, 7u)
+THIN_METAL_KERNEL(thin_metal_f32_n8, float, 8u)
 THIN_METAL_KERNEL(thin_metal_bf16_n1, bfloat, 1u)
 THIN_METAL_KERNEL(thin_metal_bf16_n2, bfloat, 2u)
 THIN_METAL_KERNEL(thin_metal_bf16_n3, bfloat, 3u)

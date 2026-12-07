@@ -461,8 +461,8 @@ fn thin_variants_unfavored() {
             [
                 (1u64, "thin_metal_f32_n1"),
                 (2, "thin_metal_f32_n2"),
-                (3, "thin_metal_f32_n3"),
-                (4, "thin_metal_f32_n4"),
+                (5, "thin_metal_f32_n5"),
+                (8, "thin_metal_f32_n8"),
             ],
         ),
         (
@@ -481,7 +481,8 @@ fn thin_variants_unfavored() {
             assert_eq!(rules(&p), [RULE], "{want}");
             assert_eq!(entries(&p), [want], "{want}");
             let load = p.steps[0].kernel.load(0).unwrap();
-            let want_bytes = 64 + (n as usize) * form.bytes(4);
+            let wb = (n as usize) * form.bytes(4);
+            let want_bytes = if wb > 64 { 16 } else { 64 } + wb;
             assert_eq!(
                 (load.trip.loads * load.trip.width).round() as usize,
                 want_bytes,
@@ -497,8 +498,8 @@ fn thin_variants_unfavored() {
     );
     let narrow_m = lower(&dense(2304, 1), 0, &[(Rows, 15)], &f32_dev).unwrap();
     assert!(!rules(&narrow_m).contains(&RULE), "m < 16 skips thin");
-    let wide_f32 = lower(&dense(2304, 5), 0, &[(Rows, 2048)], &f32_dev).unwrap();
-    assert!(!rules(&wide_f32).contains(&RULE), "f32 n > 4 skips thin");
+    let wide_f32 = lower(&dense(2304, 9), 0, &[(Rows, 2048)], &f32_dev).unwrap();
+    assert!(!rules(&wide_f32).contains(&RULE), "f32 n > 8 skips thin");
     let wide_bf16 = lower(&dense(2304, 9), 0, &[(Rows, 2048)], &bf16_dev).unwrap();
     assert_eq!(entries(&wide_bf16), ["tiled_metal_bf16_32x32"]);
 }
@@ -558,10 +559,12 @@ fn metal_thin_matches_cpu() {
         173,
         F32_FORM,
         &[
+            (24, 8, 1024, 0, "thin_metal_f32_n8"),
             (67, 1, 132, 0, "thin_metal_f32_n1"),
-            (64, 3, 256, 0, "thin_metal_f32_n3"),
+            (64, 5, 256, 0, "thin_metal_f32_n5"),
+            (128, 8, 1024, 0, "thin_metal_f32_n8"),
             (37, 2, 132, 0, "thin_metal_f32_n2"),
-            (1030, 4, 256, 0, "thin_metal_f32_n4"),
+            (1030, 8, 256, 0, "thin_metal_f32_n8"),
         ],
     );
     check_metal_cases(

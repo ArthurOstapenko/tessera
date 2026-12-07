@@ -38,7 +38,8 @@ const SMALL_GATE_COLS: usize = THREADS / SMALL_GATE_SUB;
 const SMALL_GATE_K_TILE: usize = 128;
 const CAT_RMS_MIN_ROWS: usize = 512;
 const THIN_MIN_ROWS: usize = 16;
-const THIN_MAX_W_BYTES: usize = 64;
+const THIN_MAX_N: usize = 8;
+const THIN_SPLIT_MAX_M: usize = 256;
 pub(crate) const LACKS: &[Backend] = Backend::Metal.others();
 const SOURCE: &str = include_str!("tiled_metal.metal");
 const GATE2_SMALL_SOURCE: &str = include_str!("gate2_small.metal");
@@ -237,15 +238,19 @@ fn load(t: &TiledMetal, _: usize) -> Option<Load> {
     Some(tiled_load(m, n, k, t.block(), t.smem(), reads, 1))
 }
 
+fn grid1d(across: usize) -> Shape {
+    Shape::Grid {
+        across,
+        down: 1,
+        threads: THREADS,
+    }
+}
+
 fn launches(t: &TiledMetal, step: &Step) -> Vec<Launch> {
     let Product { m, n, k, .. } = t.product;
     let (gm, gn) = groups(t);
-    let shape = Shape::Grid {
-        across: gm * gn,
-        down: 1,
-        threads: THREADS,
-    };
-    t.product.launch(step, &[m, n, k, t.post as usize], shape)
+    t.product
+        .launch(step, &[m, n, k, t.post as usize], grid1d(gm * gn))
 }
 
 pub(crate) fn cat_accepts(input: usize, form: &dyn Stored) -> bool {
@@ -321,15 +326,10 @@ fn cat_load(t: &TiledMetalCat, _: usize) -> Option<Load> {
 
 fn cat_launches(t: &TiledMetalCat, step: &Step) -> Vec<Launch> {
     let (bm, bn, _) = t.block();
-    let shape = Shape::Grid {
-        across: t.m.div_ceil(bm) * t.n.div_ceil(bn),
-        down: 1,
-        threads: THREADS,
-    };
     vec![Launch::plain(
         step,
         &[t.m, t.n, t.k, t.ka, t.post as usize],
-        shape,
+        grid1d(t.m.div_ceil(bm) * t.n.div_ceil(bn)),
     )]
 }
 
@@ -382,30 +382,15 @@ pub(crate) fn cat_rms_args(
     eps: f32,
     strides: [usize; 4],
 ) -> Vec<Arg> {
-    vec![
-        step.read(0),
-        step.read(1),
-        step.read(2),
-        step.out(),
-        Arg::count(dims[0]),
-        Arg::count(dims[1]),
-        Arg::count(dims[2]),
-        Arg::count(dims[3]),
-        Arg::count(post as usize),
-        Arg::value(&eps),
-        Arg::count(strides[0]),
-        Arg::count(strides[1]),
-        Arg::count(strides[2]),
-        Arg::count(strides[3]),
-    ]
+    let mut args = vec![step.read(0), step.read(1), step.read(2), step.out()];
+    args.extend(dims.map(Arg::count));
+    args.extend([Arg::count(post as usize), Arg::value(&eps)]);
+    args.extend(strides.map(Arg::count));
+    args
 }
 
 fn cat_rms_launches(t: &TiledMetalCatRms, step: &Step) -> Vec<Launch> {
-    let shape = Shape::Grid {
-        across: t.m.div_ceil(BLOCK_32X64.0) * t.n.div_ceil(BLOCK_32X64.1),
-        down: 1,
-        threads: THREADS,
-    };
+    let across = t.m.div_ceil(BLOCK_32X64.0) * t.n.div_ceil(BLOCK_32X64.1);
     let args = cat_rms_args(
         step,
         [t.m, t.n, t.k, t.ka],
@@ -413,7 +398,10 @@ fn cat_rms_launches(t: &TiledMetalCatRms, step: &Step) -> Vec<Launch> {
         t.eps,
         [t.a_off, t.a_stride, t.b_off, t.b_stride],
     );
-    vec![Launch { args, shape }]
+    vec![Launch {
+        args,
+        shape: grid1d(across),
+    }]
 }
 
 /// Fused dual-projection residual gate kernel.
@@ -451,20 +439,25 @@ struct TiledMetalGate2 {
 }
 
 fn small_gate_smem(m: usize) -> usize {
-    let rows = match m {
-        1 => 1,
-        2..=4 => 4,
-        _ => SMALL_GATE_MAX_M,
+    let rows = if m <= 1 {
+        1
+    } else if m <= 4 {
+        4
+    } else {
+        SMALL_GATE_MAX_M
     };
     rows * SMALL_GATE_K_TILE * 4
 }
 
 fn gate2_needs(t: &TiledMetalGate2) -> Needs {
-    if t.small {
-        needs(small_gate_smem(t.m), false)
-    } else {
-        needs(GATE2_SMEM, true)
-    }
+    needs(
+        if t.small {
+            small_gate_smem(t.m)
+        } else {
+            GATE2_SMEM
+        },
+        !t.small,
+    )
 }
 
 fn gate2_source(t: &TiledMetalGate2) -> Source {
@@ -524,15 +517,10 @@ fn gate2_launches(t: &TiledMetalGate2, step: &Step) -> Vec<Launch> {
     } else {
         t.m.div_ceil(BLOCK_32X64.0) * t.n.div_ceil(BLOCK_32X64.1)
     };
-    let shape = Shape::Grid {
-        across,
-        down: 1,
-        threads: THREADS,
-    };
     vec![Launch::plain(
         step,
         &[t.m, t.n, t.k, t.h_off, t.h_stride, t.m_off, t.m_stride],
-        shape,
+        grid1d(across),
     )]
 }
 
@@ -545,7 +533,7 @@ fn gate2_launches(t: &TiledMetalGate2, step: &Step) -> Vec<Launch> {
     guess = GUESS,
     accepts = self.product.accepts(input, form),
     emits = self.product.emits(form),
-    needs = needs(0, false),
+    needs = needs(usize::from(thin_rows_per_sg(&self.product) == 0) * self.product.n * 16, false),
     order = Order::PerConfig,
     source = thin_source(self),
     launches = thin_launches,
@@ -556,11 +544,15 @@ struct ThinMetal {
     product: Product,
 }
 
-const THIN_F32: [&str; 4] = [
+const THIN_F32: [&str; 8] = [
     "thin_metal_f32_n1",
     "thin_metal_f32_n2",
     "thin_metal_f32_n3",
     "thin_metal_f32_n4",
+    "thin_metal_f32_n5",
+    "thin_metal_f32_n6",
+    "thin_metal_f32_n7",
+    "thin_metal_f32_n8",
 ];
 const THIN_BF16: [&str; 8] = [
     "thin_metal_bf16_n1",
@@ -574,48 +566,56 @@ const THIN_BF16: [&str; 8] = [
 ];
 
 fn thin_source(t: &ThinMetal) -> Source {
-    let table: &[&str] = if t.product.form.name() == BF16_FORM.name() {
-        &THIN_BF16
-    } else {
-        &THIN_F32
-    };
-    Source::metal(SOURCE, table[t.product.n - 1])
+    let f = t.product.form.name() == BF16_FORM.name();
+    Source::metal(
+        SOURCE,
+        if f { THIN_BF16 } else { THIN_F32 }[t.product.n - 1],
+    )
 }
 
-fn thin_rows_per_sg(m: usize) -> usize {
-    if m >= 1024 { 16 } else { 4 }
+fn thin_rows_per_sg(p: &Product) -> usize {
+    if p.m <= THIN_SPLIT_MAX_M || p.n * p.form.bytes(4) > 64 {
+        0
+    } else if p.m >= 1024 {
+        16
+    } else {
+        4
+    }
 }
 
 fn thin_load(t: &ThinMetal, _: usize) -> Option<Load> {
     let Product { m, n, k, form, .. } = t.product;
-    let rpsg = thin_rows_per_sg(m);
-    let groups = m.div_ceil(4 * rpsg);
-    let load_count = 4 + n;
-    let load_bytes = 64 + n * form.bytes(4);
+    let r = thin_rows_per_sg(&t.product);
+    let (groups, trips, lc, lb) = if r == 0 {
+        (m, k.div_ceil(512), 1 + n, 16 + n * form.bytes(4))
+    } else {
+        (
+            m.div_ceil(4 * r),
+            (r / 4) * k.div_ceil(128),
+            4 + n,
+            64 + n * form.bytes(4),
+        )
+    };
     let mut load = Load {
         threads: groups * THREADS,
         group: THREADS,
-        trips: ((rpsg / 4) * k.div_ceil(128)) as f64,
+        trips: trips as f64,
         reads: vec![(4 * m * k) as f64, form.bytes(n * k) as f64],
         written: (4 * m * n) as f64,
-        flight: load_bytes as f64,
+        flight: lb as f64,
         ..Load::default()
     };
-    load.trip.loads = load_count as f64;
-    load.trip.width = load_bytes as f64 / load_count as f64;
+    load.trip.loads = lc as f64;
+    load.trip.width = lb as f64 / lc as f64;
     load.trip.fresh = 1.0;
     Some(load)
 }
 
 fn thin_launches(t: &ThinMetal, step: &Step) -> Vec<Launch> {
     let Product { m, k, .. } = t.product;
-    let rpsg = thin_rows_per_sg(m);
-    let shape = Shape::Grid {
-        across: m.div_ceil(4 * rpsg),
-        down: 1,
-        threads: THREADS,
-    };
-    t.product.launch(step, &[m, k, rpsg], shape)
+    let r = thin_rows_per_sg(&t.product);
+    let across = if r == 0 { m } else { m.div_ceil(4 * r) };
+    t.product.launch(step, &[m, k, r], grid1d(across))
 }
 
 /// The underlying matmul node for `at`, matching `sites::Finished`.
@@ -931,7 +931,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let thin_ok = (w_form == F32_FORM.name() || w_form == BF16_FORM.name())
         && product.m >= THIN_MIN_ROWS
         && product.n >= 1
-        && product.n * product.form.bytes(4) <= THIN_MAX_W_BYTES
+        && product.n <= THIN_MAX_N
         && product.k.is_multiple_of(4)
         && product.other_forms.is_empty()
         && product.after.stages.is_empty();
