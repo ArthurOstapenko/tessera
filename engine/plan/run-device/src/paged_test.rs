@@ -38,6 +38,17 @@ fn chain() -> (Plan, Vec<Option<(Slot, usize)>>) {
 }
 
 #[test]
+#[should_panic(expected = "past allocation")]
+fn bound_past_alloc_panics() {
+    crate::paged::bound("hot", 4, 8, 8);
+}
+
+#[test]
+fn bound_within_alloc() {
+    crate::paged::bound("hot", 4, 4, 8);
+}
+
+#[test]
 fn copies_reuse_ring() {
     let (mut plan, weights) = chain();
     let ring = Ring { parts: 2, slots: 1 };

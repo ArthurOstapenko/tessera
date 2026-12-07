@@ -66,6 +66,8 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             self.base.set_plan_buf(slot.buffer, need);
             return self.finish_var_swap(vec![old]);
         }
+        let span = self.base.held.span(slot);
+        assert!(bytes.len() <= span, "upload_weight past slot");
         self.base.held.upload(slot, bytes)
     }
 

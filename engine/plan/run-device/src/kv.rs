@@ -1,5 +1,6 @@
 //! Device buffers for held state, and pinned KV page copies.
 
+use crate::paged::bound;
 use std::sync::Arc;
 use tessera_gpukit::device::{Device, DeviceBuffer, QueueFence};
 use tessera_lower::Plan;
@@ -176,14 +177,19 @@ pub(crate) fn upload_pages<D: Device>(
         let (mut spans, mut rem) = (Vec::new(), buf.bytes_mut());
         for t in &tensors {
             for &(i0, p0, rlen) in if t.linear { &merged } else { &one } {
-                let (dst, tail) = rem.split_at_mut(rlen * t.len);
+                let bytes = rlen.checked_mul(t.len).expect("kv upload size overflow");
+                let (dst, tail) = rem.split_at_mut(bytes);
                 rem = tail;
                 for k in 0..rlen {
                     let at = (i0 + k) * page_bytes + t.page_off;
                     dst[k * t.len..(k + 1) * t.len].copy_from_slice(&src_chunk[at..at + t.len]);
                 }
-                let dev = t.dev_base + t.form.offset(p0 as usize * t.elems) as u64;
-                spans.push((dev, &*dst));
+                let elem = (p0 as usize)
+                    .checked_mul(t.elems)
+                    .expect("kv upload elems overflow");
+                let v_off = t.form.offset(elem);
+                bound("kv upload", v_off, bytes, t.span);
+                spans.push((t.dev_base + v_off as u64, &*dst));
             }
         }
         ctx.upload_batch(&spans)?;
@@ -280,6 +286,8 @@ pub(crate) fn save_host_snap<D: Device>(
 ) -> Result<Vec<u8>, Error> {
     let (mut buf, mut at) = (vec![0u8; total], 0usize);
     for &(s, off, len) in slices {
+        bound("host snap slot", off, len, s.bytes());
+        bound("host snap buf", at, len, buf.len());
         let live = buf_of(s) + (s.at(0) + off) as u64;
         ctx.download(live, &mut buf[at..at + len])?;
         at += len;
@@ -295,11 +303,20 @@ pub(crate) fn load_host_snap<D: Device>(
 ) -> Result<(), Error> {
     let mut at = 0usize;
     for &(s, off, len) in slices {
+        bound("host snap slot", off, len, s.bytes());
+        bound("host snap buf", at, len, buf.len());
         let live = buf_of(s) + (s.at(0) + off) as u64;
         ctx.upload(live, &buf[at..at + len])?;
         at += len;
     }
     Ok(())
+}
+
+/// Snap start `at` past `base`, panicking on overflow.
+pub(crate) fn snap_at(base: u64, at: usize, len: usize) -> u64 {
+    base.checked_add(at as u64)
+        .filter(|start| start.checked_add(len as u64).is_some())
+        .expect("dev snap past snap")
 }
 
 pub(crate) fn copy_dev_snap<D: Device>(
@@ -311,14 +328,12 @@ pub(crate) fn copy_dev_snap<D: Device>(
 ) -> Result<(), Error> {
     let mut at = 0usize;
     for &(s, off, len) in slices {
+        bound("dev snap", off, len, s.bytes());
         let live = buf_of(s) + (s.at(0) + off) as u64;
-        let (dst, src) = if save {
-            (snap_base + at as u64, live)
-        } else {
-            (live, snap_base + at as u64)
-        };
+        let head = snap_at(snap_base, at, len);
+        let (dst, src) = if save { (head, live) } else { (live, head) };
         ctx.copy_d2d(dst, src, len)?;
-        at += len;
+        at = at.checked_add(len).expect("dev snap past snap");
     }
     Ok(())
 }

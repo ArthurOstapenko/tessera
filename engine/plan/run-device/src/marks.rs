@@ -215,6 +215,8 @@ pub(crate) fn prepare_marked<D: Device>(
         *ledger = Some(DeviceBuffer::alloc(ctx, COUNTS + records(BLOCKS))?);
     }
     let ptr = ledger.as_ref().map_or(0, DeviceBuffer::device_ptr);
+    let room = ledger.as_ref().map_or(0, DeviceBuffer::size);
+    assert!(room >= COUNTS + records(BLOCKS), "marks ledger short");
     ctx.finish()?;
     ctx.upload(at, &ptr.to_ne_bytes())?;
     marked.insert(key, Some(kernel.clone()));

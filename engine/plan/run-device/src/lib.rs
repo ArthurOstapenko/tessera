@@ -6,6 +6,8 @@ mod cache_test;
 mod device;
 mod frame;
 mod kv;
+#[cfg(test)]
+mod kv_test;
 mod lanes;
 #[cfg(test)]
 mod lanes_test;

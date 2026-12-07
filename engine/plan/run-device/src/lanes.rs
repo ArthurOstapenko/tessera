@@ -1,5 +1,6 @@
 //! Lanes beside compute: their sync events and staged copies.
 
+use crate::paged::bound;
 use tessera_gpukit::device::COPY_LANE;
 use tessera_gpukit::device::{Device, DeviceBuffer};
 use tessera_lower::Step;
@@ -396,6 +397,8 @@ impl<D: Device> Staging<D> {
                 .mapped()
                 .expect("pinned buffer is host-mapped");
             for (i, &m) in batch.experts.iter().enumerate() {
+                assert!(m < s.slots.len(), "aim expert past table");
+                bound("aim words", (count + i) * 8, 8, words.len());
                 let at = deltas.desc + (s.table + m * 8) as u64;
                 ctx.upload(at, &words[(count + i) * 8..][..8])?;
             }
@@ -415,6 +418,8 @@ impl<D: Device> Staging<D> {
             .expect("pinned buffer is host-mapped");
         let first = if cold { experts.len() } else { 0 };
         for (i, &m) in experts.iter().enumerate() {
+            assert!(m < s.slots.len(), "flip expert past table");
+            bound("flip words", (first + i) * 8, 8, words.len());
             let at = deltas.desc + (s.table + m * 8) as u64;
             ctx.queue_upload(at, &words[(first + i) * 8..][..8])?;
         }
@@ -443,6 +448,8 @@ impl<D: Device> Staging<D> {
         let s = source(batch.weight);
         let ring = pool.device_ptr() + (batch.part * self.part_bytes) as u64;
         for (i, &m) in batch.experts.iter().enumerate() {
+            bound("stage ring", i * s.stride, s.stride, self.part_bytes);
+            bound("stage host", m * s.stride, s.stride, s.host.len());
             let at = ring + (i * s.stride) as u64;
             ctx.queue_upload(at, &s.host[m * s.stride..][..s.stride])?;
         }
@@ -504,6 +511,7 @@ impl Lending {
         if s.desc == 0 || s.slots[loan.expert].is_some() {
             return Ok(());
         }
+        assert!(loan.expert < s.slots.len(), "point expert past table");
         let at = s.desc + (s.table + loan.expert * 8) as u64;
         Ok(ctx.upload(at, &addr.wrapping_sub(s.desc).to_le_bytes())?)
     }
@@ -567,6 +575,8 @@ impl Lending {
             let Some(at) = self.lent.take(weight, m, s.stride, self.need) else {
                 break;
             };
+            bound("loan tail", at, s.stride, self.lent.bytes());
+            bound("loan host", m * s.stride, s.stride, s.host.len());
             queued = ctx.queue_upload(self.base + at as u64, &s.host[m * s.stride..][..s.stride]);
             if queued.is_err() {
                 // The slot holds stale bytes, so drop the loan.

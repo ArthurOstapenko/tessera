@@ -1,5 +1,5 @@
 use crate::held::{Held, scratch_size};
-use tessera_lower::Plan;
+use tessera_lower::{Loaded, Plan, Slot};
 use tessera_mem::{Buffer, Host};
 
 #[test]
@@ -11,6 +11,58 @@ fn scratch_rounds_in_steps() {
         scratch_size((4 << 30) + (300 << 20)),
         (4 << 30) + (320 << 20)
     );
+}
+
+fn bind_scratch(held: &mut Held, bytes: usize) {
+    let plan = Plan {
+        buffers: vec![bytes],
+        ..Plan::default()
+    };
+    let mut retired = Vec::new();
+    held.bind_sized(
+        &plan,
+        |_, _| None,
+        &mut retired,
+        |z, b, _| Ok(Buffer::new(z, Host::new(b))),
+    )
+    .unwrap();
+}
+
+#[test]
+#[should_panic(expected = "upload_at past slot")]
+fn upload_at_oob_panics() {
+    let mut held = Held::default();
+    bind_scratch(&mut held, 256);
+    let _ = held.upload_at(Slot::floats(0, 8), 8, &[0u8; 64]);
+}
+
+#[test]
+#[should_panic(expected = "upload_held past buffer")]
+fn upload_held_oob_panics() {
+    let mut held = Held::default();
+    let plan = Plan {
+        buffers: vec![64],
+        weights: vec![Loaded {
+            weight: 7,
+            slot: Slot {
+                offset: 128,
+                ..Slot::floats(0, 64)
+            },
+            share: None,
+            part: None,
+            bytes: None,
+        }],
+        ..Plan::default()
+    };
+    let mut retired = Vec::new();
+    held.bind_sized(
+        &plan,
+        |_, _| None,
+        &mut retired,
+        |z, b, _| Ok(Buffer::new(z, Host::new(b))),
+    )
+    .unwrap();
+    let _ = held.upload_held(7, None, 256, &vec![0u8; 256]);
 }
 
 #[test]

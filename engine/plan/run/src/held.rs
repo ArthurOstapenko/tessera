@@ -467,6 +467,13 @@ impl Held {
             .filter(|p| p.bytes == slot_bytes && bytes.len() <= p.bytes)
             .collect();
         for p in targets {
+            let buf_bytes = self.all[p.buffer].bytes();
+            assert!(
+                p.offset
+                    .checked_add(bytes.len())
+                    .is_some_and(|e| e <= buf_bytes),
+                "upload_held past buffer"
+            );
             self.all[p.buffer].backing_mut().upload(p.offset, bytes)?;
         }
         Ok(())
