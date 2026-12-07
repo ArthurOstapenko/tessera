@@ -24,6 +24,7 @@ static inline void stage_a(
     uint nt,
     uint lid) {
     uint quads = bm * 8u;
+    #pragma unroll 1
     for (uint i = lid; i < quads; i += nt) {
         uint rl = i >> 3u;
         uint ck = (i & 7u) << 2u;
@@ -65,6 +66,7 @@ static inline void NAME( \
     global const ELEM_TY *w = (global const ELEM_TY *)w_raw; \
     uint bn_blks = bn >> 4u; \
     uint packs = bn * 4u; \
+    _Pragma("unroll 1") \
     for (uint i = lid; i < packs; i += nt) { \
         uint c = i >> 2u; \
         uint p0 = (i & 3u) << 2u; \
@@ -118,6 +120,7 @@ static inline void NAME( \
     uint halves = bn * 2u; \
     uint blocks_k = k >> 5u; \
     uint blk_k = kb >> 5u; \
+    _Pragma("unroll 1") \
     for (uint i = lid; i < halves; i += nt) { \
         uint c = i >> 1u; \
         uint h = i & 1u; \
@@ -154,6 +157,7 @@ static inline void stage_b_int4_fused(
     uint quarters = bn * 4u;
     uint blocks_k = k >> 5u;
     uint blk_k = kb >> 5u;
+    #pragma unroll 1
     for (uint i = lid; i < quarters; i += nt) {
         uint c = i >> 2u;
         uint q = i & 3u;
