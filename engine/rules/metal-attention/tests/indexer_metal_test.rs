@@ -4,8 +4,12 @@ use tessera_attention as _;
 use tessera_kernels as _;
 use tessera_metal_attention as _;
 
+use std::collections::BTreeSet;
 use tessera_graph::DimName::{Context, HeadDim, Heads, Hidden, Rows, Seqs};
-use tessera_graph::{DType, Dim, Graph, TensorType};
+use tessera_graph::{
+    DType, Dim, DimExpr, Entry, EntryKind, Graph, GroupIndex, Node, NodeId, Op, Output, Port, Role,
+    TensorType,
+};
 use tessera_interp::{Store, Tensor, run, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, Load as Stored};
 use tessera_lower::kept::{self, Layout};
@@ -13,7 +17,7 @@ use tessera_lower::{Backend, Device, Knobs, Limits, Pins, Platform, Settings, Sh
 use tessera_run::{Run, open};
 use tessera_run_device::testing::{host, runs};
 use tessera_testkit::Noise;
-use tessera_trace::{Act, EntryKind, Mask, Model, Port, Role};
+use tessera_trace::{Act, Mask, Model};
 
 fn metal_settings() -> Option<Settings> {
     runs().into_iter().find(|s| s.gpu() == Some(Backend::Metal))
@@ -367,6 +371,210 @@ fn knobs_tuned_parity() {
                 let plan = lower(&g, 0, &sizes, &dev).unwrap();
                 let got = run_indexed(&mut runner, plan, &settings, &inputs);
                 assert_close_scores(got.floats().unwrap(), want[0].floats().unwrap(), tol, spec);
+            }
+        }
+    }
+}
+
+fn group_index_graph(heads: u64, dim: u64, seqs: u64, cap: u64, gtopk: u64, ctopk: u64) -> Graph {
+    let (ratio, rope) = (4u64, (dim / 2).min(64));
+    let mut g = Graph::new(vec![
+        Dim::bounded(Seqs, seqs),
+        Dim::bounded(Rows, 256),
+        Dim::bounded(Context, cap),
+        Dim::fixed(Heads, heads),
+        Dim::fixed(HeadDim, dim),
+    ]);
+    let row_d = TensorType::new(vec![Rows.into(), DimExpr::Const(dim)], DType::F32);
+    let ids = TensorType::new([Rows], DType::U32);
+    let tys = [
+        TensorType::new([Rows, Heads, HeadDim], DType::F32),
+        TensorType::new(vec![Rows.into(), DimExpr::Const(heads)], DType::F32),
+        row_d.clone(),
+        row_d,
+        TensorType::new(vec![DimExpr::Const(ratio), DimExpr::Const(dim)], DType::F32),
+        TensorType::new([HeadDim], DType::F32),
+        ids.clone(),
+        ids,
+    ];
+    let inputs: Vec<Port> = tys
+        .iter()
+        .cloned()
+        .map(|ty| Port {
+            role: Role::Tokens,
+            ty,
+        })
+        .collect();
+    let args: Vec<NodeId> = tys
+        .into_iter()
+        .enumerate()
+        .map(|(port, ty)| {
+            let id = NodeId(g.nodes.len() as u32);
+            g.nodes.push(Node {
+                op: Op::Input {
+                    entry: 0,
+                    port: port as u32,
+                },
+                args: Vec::new(),
+                ty,
+                numerics: None,
+            });
+            id
+        })
+        .collect();
+    g.kept = vec![
+        TensorType::new(
+            vec![Seqs.into(), DimExpr::Const(ratio), DimExpr::Const(2 * dim)],
+            DType::F32,
+        ),
+        TensorType::new(
+            vec![Seqs.into(), Context.into(), DimExpr::Const(dim / ratio)],
+            DType::F32,
+        ),
+    ];
+    let out = NodeId(g.nodes.len() as u32);
+    g.nodes.push(Node {
+        op: Op::GroupIndex(GroupIndex {
+            ratio: ratio as u32,
+            rope: rope as u32,
+            theta: 1e4,
+            eps: 1e-5,
+            group_topk: gtopk as u32,
+            candidate_topk: ctopk as u32,
+            raw_state: Some(0),
+            group_cache: Some(1),
+        }),
+        args,
+        ty: TensorType::new(vec![Rows.into(), DimExpr::Const(ctopk)], DType::U32),
+        numerics: None,
+    });
+    g.entries.push(Entry {
+        kind: EntryKind::Step,
+        inputs,
+        outputs: vec![Output {
+            role: Role::Candidates,
+            node: out,
+        }],
+    });
+    g
+}
+
+#[test]
+fn group_index_dispatch() {
+    let g = group_index_graph(16, 128, 4, 2048, 8, 32);
+    let mut dev = Device::guess(&host()).on(Platform {
+        backend: "metal".into(),
+        arch: "applegpu_g17d".into(),
+        name: "Apple M5 Ultra".into(),
+        units: 80,
+        bandwidth: 1228e9,
+        ..Platform::assumed(Limits::assumed())
+    });
+    dev.knobs.parse("group_index_metal:tile_groups=64").unwrap();
+    dev.knobs.parse("group_index_metal:score_batch=4").unwrap();
+    for rows in [1u64, 6, 24] {
+        let plan = lower(&g, 0, &[(Seqs, 4), (Context, 2048), (Rows, rows)], &dev).unwrap();
+        assert!(
+            plan.steps
+                .iter()
+                .any(|s| s.kernel.name() == "metal_group_pool")
+        );
+        assert!(
+            plan.steps
+                .iter()
+                .any(|s| s.kernel.name() == "metal_group_index")
+        );
+        assert!(
+            !plan
+                .steps
+                .iter()
+                .any(|s| s.kernel.name() == "group_pick_rows")
+        );
+    }
+}
+
+#[test]
+fn group_index_parity() {
+    let Some(settings) = metal_settings() else {
+        return;
+    };
+    type Case = (u64, u64, u64, u64, &'static dyn Layout, &'static dyn Stored);
+    let cases: &[Case] = &[
+        (16, 128, 8, 32, kept::DENSE, F32_FORM),
+        (16, 128, 8, 32, &kept::PAGED16, BF16_FORM),
+        (16, 128, 8, 32, &kept::PAGED16, FP8_FORM),
+        (32, 128, 8, 32, kept::DENSE, F32_FORM),
+        (4, 16, 4, 16, kept::DENSE, F32_FORM),
+    ];
+    for &(heads, dim, gtopk, ctopk, layout, gform) in cases {
+        let g = group_index_graph(heads, dim, 2, 256, gtopk, ctopk);
+        let mut rng = Noise(911 + heads + dim);
+        let ape = draw(vec![4, dim as usize], &mut rng);
+        let kn = draw(vec![dim as usize], &mut rng);
+        let mut store = Store::default();
+        let mut runner = None;
+        let step_specs: Vec<(Vec<u32>, Vec<u32>)> = vec![
+            (vec![0; 45], (0..45).collect()),
+            (vec![0; 19], (45..64).collect()),
+            (vec![1; 46], (0..46).collect()),
+            (vec![0, 0, 1, 1, 0, 1], vec![64, 65, 46, 47, 66, 48]),
+            (vec![0, 1], vec![67, 49]),
+            (vec![0], vec![68]),
+            (vec![0, 0], vec![69, 70]),
+        ];
+        for (slots, pos) in step_specs {
+            let n = slots.len();
+            let inputs = [
+                draw(vec![n, heads as usize, dim as usize], &mut rng),
+                draw(vec![n, heads as usize], &mut rng),
+                draw(vec![n, dim as usize], &mut rng),
+                draw(vec![n, dim as usize], &mut rng),
+                ape.clone(),
+                kn.clone(),
+                Tensor::u32(vec![n], slots),
+                Tensor::u32(vec![n], pos),
+            ];
+            let want = run_kept(&g, &[], &mut store, 0, &inputs).unwrap();
+            let mut dev = Device::guess(&settings).pinned(Pins::default().kept(gform));
+            dev.kept = layout;
+            if n >= 16 {
+                dev.knobs.parse("group_index_metal:score_batch=6").unwrap();
+                dev.knobs.parse("group_index_metal:tile_groups=32").unwrap();
+            }
+            let plan = lower(&g, 0, &[(Seqs, 2), (Context, 256), (Rows, n as u64)], &dev).unwrap();
+            assert!(
+                plan.steps
+                    .iter()
+                    .any(|s| s.kernel.name() == "metal_group_index")
+            );
+            let got = run_indexed(&mut runner, plan, &settings, &inputs);
+            let got_u = got.indices().unwrap();
+            let want_u = want[0].indices().unwrap();
+            let k = ctopk as usize;
+            let sentinel = u32::MAX as usize;
+            for r in 0..n {
+                let gs: BTreeSet<usize> = got_u[r * k..(r + 1) * k]
+                    .iter()
+                    .copied()
+                    .filter(|&v| v != sentinel)
+                    .collect();
+                let ws: BTreeSet<usize> = want_u[r * k..(r + 1) * k]
+                    .iter()
+                    .copied()
+                    .filter(|&v| v != sentinel)
+                    .collect();
+                let overlap = gs.intersection(&ws).count();
+                let min_need = if gform.name() == "f32" {
+                    ws.len()
+                } else {
+                    (ws.len() * 3) / 4
+                };
+                assert!(
+                    overlap >= min_need && gs.len() == ws.len(),
+                    "h={heads} d={dim} fmt={} r={r}: overlap={overlap}/{} got={gs:?} want={ws:?}",
+                    gform.name(),
+                    ws.len()
+                );
             }
         }
     }
