@@ -545,7 +545,7 @@ pub(super) fn draft_path<'a>(
 fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let o = load.options;
     let draft_dir = draft_path(load.given("--draft"), &o.model);
-    let b = begin(load, &settings, o.slots > 1)?;
+    let b = begin(load, &settings, false)?;
     let (target_links, draft_links) = split_links(b.links);
     let (start, rules, manifest) = (b.start, b.rules, b.manifest);
     let at = [o.slots as u64, o.max_model_len as u64];

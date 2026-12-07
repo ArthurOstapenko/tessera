@@ -20,7 +20,7 @@ use tessera_lower::Wants;
 
 pub(crate) mod admit;
 mod depth;
-mod guided;
+pub(crate) mod guided;
 
 /// Default maximum rows per prefill chunk.
 pub(crate) const DEFAULT_CHUNK: usize = tessera_engine_settings::FAST_MAX_ROWS;

@@ -1,0 +1,278 @@
+//! Guided decoding and penalties parity tests for `BatchDFlash`.
+
+use super::helpers::open_drafter;
+use super::target_spec;
+use tessera_engine::qwen4_exp::{self, Moe};
+use tessera_engine::testing::{
+    collect_ids, gen_events, gen_ids, host_settings, open_engine, open_target, req,
+};
+use tessera_engine::{
+    Allowed, Engine, Event, Fault, Guide, Penalties, Prefix, Recipe, Request, Sampling, Steps,
+};
+use tessera_models::decoder::{Config, stepper};
+use tessera_models::dflash;
+use tessera_models::shared::Swiglu;
+use tessera_speculate::BatchDFlash;
+use tessera_testkit::{Noise, weights};
+use tessera_trace::Norm;
+
+/// Guide that alternates allowed sets with a mid-stream forced span.
+#[derive(Clone)]
+struct SpanGuide {
+    stage: usize,
+    span: Vec<u32>,
+    picks: Vec<Allowed>,
+    forkable: bool,
+}
+
+impl Guide for SpanGuide {
+    fn allowed(&mut self) -> Result<Allowed, Fault> {
+        let idx = if self.stage == 0 {
+            0
+        } else {
+            self.stage.saturating_sub(1)
+        };
+        Ok(self.picks.get(idx).cloned().unwrap_or(Allowed::Any))
+    }
+
+    fn forced(&mut self) -> Vec<u32> {
+        if self.stage == 1 && !self.span.is_empty() {
+            self.stage = 2;
+            return self.span.clone();
+        }
+        Vec::new()
+    }
+
+    fn accept(&mut self, id: u32) -> Result<(), Fault> {
+        let allow = self.allowed()?;
+        if !allow.allows(id) {
+            return Err("disallowed".into());
+        }
+        self.stage += if self.stage == 0 && self.span.is_empty() {
+            2
+        } else {
+            1
+        };
+        Ok(())
+    }
+
+    fn done(&self) -> bool {
+        self.stage > self.picks.len()
+    }
+
+    fn fork(&self) -> Option<Box<dyn Guide>> {
+        self.forkable.then(|| Box::new(self.clone()) as _)
+    }
+}
+
+/// Guide that emits a fixed prefix and finishes on admission.
+#[derive(Clone)]
+struct ImmediateGuide(Vec<u32>, bool);
+
+impl Guide for ImmediateGuide {
+    fn allowed(&mut self) -> Result<Allowed, Fault> {
+        Ok(Allowed::Any)
+    }
+
+    fn forced(&mut self) -> Vec<u32> {
+        if self.1 {
+            return Vec::new();
+        }
+        self.1 = true;
+        self.0.clone()
+    }
+
+    fn accept(&mut self, _: u32) -> Result<(), Fault> {
+        Err("done".into())
+    }
+
+    fn done(&self) -> bool {
+        self.1
+    }
+
+    fn fork(&self) -> Option<Box<dyn Guide>> {
+        Some(Box::new(self.clone()))
+    }
+}
+
+fn check_guided_batch(
+    batch: &mut BatchDFlash<'_>,
+    baseline: &mut Engine,
+    reqs: impl Fn() -> Vec<Request>,
+    tag: &str,
+) {
+    let wants: Vec<_> = reqs()
+        .into_iter()
+        .map(|r| gen_events(baseline, r))
+        .collect();
+    let rxs: Vec<_> = reqs()
+        .into_iter()
+        .map(|r| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            batch.submit(r, Box::new(move |e| tx.send(e).is_ok()));
+            rx
+        })
+        .collect();
+    while batch.step().unwrap() {}
+    let keep = |e: &Event| !matches!(e, Event::Kept(_) | Event::Spec { .. });
+    for (i, (rx, want)) in rxs.into_iter().zip(wants).enumerate() {
+        let got: Vec<_> = rx.try_iter().filter(keep).collect();
+        assert_eq!(
+            (collect_ids(&got), got.len(), got.last()),
+            (collect_ids(&want), want.len(), want.last()),
+            "{tag} req {i}"
+        );
+    }
+}
+
+/// Guided `BatchDFlash` matches plain decoding across masks and penalties.
+pub fn batch_dflash_guided() {
+    let mut cfg = Config::toy(3, 48);
+    cfg.tied = false;
+    cfg.stack.steps = Steps::Masked;
+    cfg.stack.taps = vec![1, 2];
+    let spec = target_spec(cfg.stack.vocab, cfg.stack.hidden, cfg.stack.layers, false);
+    let d_cfg = dflash::Config::toy(&spec, 4, 0, 3, 48);
+    let (t_graph, d_graph) = (
+        stepper::<Norm, Swiglu>(&cfg),
+        dflash::stepper::<Norm>(&d_cfg),
+    );
+    let (tw, dw, settings) = (
+        weights(&t_graph, &mut Noise(197)),
+        weights(&d_graph, &mut Noise(199)),
+        host_settings(),
+    );
+    let mut baseline = open_target(&t_graph, &tw, 48, &settings);
+    let mut te = open_target(&t_graph, &tw, 48, &settings);
+    let mut dr = open_drafter(&d_graph, &dw, 48, 4, 0, &settings);
+    let mut batch = BatchDFlash::new(&mut te, &mut dr)
+        .unwrap()
+        .with_prefill_chunk(6);
+    batch.reuse();
+
+    // Mixed batch: prefix span, sampled penalties, and unguided slot.
+    let (mut sp, mut pen) = (Sampling::default(), Penalties::default());
+    (sp.temperature, sp.top_p, sp.top_k, sp.seed, pen.presence) = (0.7, 0.95, 8, Some(7), 3.0);
+    let p0 = [2u32, 5, 1, 4, 3];
+    let p1 = [4u32, 1, 6, 2, 7];
+    let plain1 = gen_ids(&mut baseline, req(&p1, 8));
+    let stop1 = [plain1[0]];
+    check_guided_batch(
+        &mut batch,
+        &mut baseline,
+        || {
+            let mut r0 = req(&p0, 14);
+            r0.guide = Some(Box::new(Prefix(vec![1, 2, 3, 4, 5, 6, 7, 8])));
+            let mut r1 = req(&p1, 10);
+            r1.guide = pen.guide(&p1);
+            (r1.sampling, r1.logprobs, r1.stop, r1.min_tokens) = (sp, Some(2), stop1.to_vec(), 4);
+            vec![r0, r1, req(&p0, 8)]
+        },
+        "mixed",
+    );
+
+    // Device-greedy guided batch: long forced queue, early done, unforkable.
+    let long_guide = SpanGuide {
+        stage: 0,
+        span: vec![2, 4, 6, 2, 4, 6, 2, 4],
+        picks: vec![
+            Allowed::Few(vec![1, 3, 5, 7]),
+            Allowed::Few(vec![0, 2, 4, 6]),
+            Allowed::Few(vec![1, 2, 3, 4]),
+        ],
+        forkable: true,
+    };
+    let unfork_guide = SpanGuide {
+        stage: 0,
+        span: Vec::new(),
+        picks: vec![
+            Allowed::Few(vec![1, 2, 3, 4]),
+            Allowed::Few(vec![2, 3, 4, 5]),
+            Allowed::Few(vec![0, 1, 2, 3]),
+        ],
+        forkable: false,
+    };
+    check_guided_batch(
+        &mut batch,
+        &mut baseline,
+        || {
+            let mut r0 = req(&p0, 16);
+            r0.guide = Some(Box::new(long_guide.clone()));
+            let mut r1 = req(&p1, 8);
+            r1.guide = Some(Box::new(ImmediateGuide(vec![3, 5], false)));
+            let mut r2 = req(&p0, 10);
+            r2.guide = Some(Box::new(unfork_guide.clone()));
+            vec![r0, r1, r2]
+        },
+        "scripts",
+    );
+
+    // Follow-up unguided request stays clean after early-done reuse.
+    check_guided_batch(&mut batch, &mut baseline, || vec![req(&p1, 8)], "after");
+}
+
+/// Stateful masked `BatchDFlash` matches plain guided decoding with reuse.
+pub fn stateful_guided_dflash() {
+    let mut cfg = qwen4_exp::Config::tiny();
+    cfg.ple = None;
+    cfg.stack.steps = Steps::Masked;
+    (cfg.stack.max_seqs, cfg.stack.max_context) = (3, 48);
+    let spec = target_spec(
+        cfg.stack.vocab,
+        cfg.stack.hidden,
+        cfg.stack.layers,
+        cfg.tied,
+    );
+    let d_cfg = dflash::Config::toy(&spec, 4, 0, 3, 48);
+    cfg.stack.taps = d_cfg.tap_layers();
+    let (t_graph, d_graph) = (
+        qwen4_exp::stepper::<Moe>(&cfg),
+        dflash::stepper::<Norm>(&d_cfg),
+    );
+    let (tw, dw, settings) = (
+        weights(&t_graph, &mut Noise(211)),
+        weights(&d_graph, &mut Noise(223)),
+        host_settings(),
+    );
+    let recipe = Recipe {
+        kept: &tessera_lower::kept::PAGED16,
+        ..Recipe::default()
+    };
+    let mut baseline = open_target(&t_graph, &tw, 48, &settings);
+    let mut te = open_engine(&t_graph, &tw, 48, &recipe, &settings);
+    let mut dr = open_drafter(&d_graph, &dw, 48, 4, 0, &settings);
+    let mut batch = BatchDFlash::new(&mut te, &mut dr)
+        .unwrap()
+        .with_prefill_chunk(6);
+    batch.reuse();
+
+    let (mut sp, mut pen) = (Sampling::default(), Penalties::default());
+    (sp.temperature, sp.top_p, sp.seed, pen.presence) = (0.8, 0.95, Some(13), 2.5);
+    let p0 = [1u32, 3, 5, 2, 7];
+    let p1 = [4u32, 9, 2, 6, 1];
+    check_guided_batch(
+        &mut batch,
+        &mut baseline,
+        || {
+            let mut r0 = req(&p0, 12);
+            r0.guide = Some(Box::new(Prefix(vec![2, 4, 6, 1, 3, 5])));
+            let mut r1 = req(&p1, 10);
+            (r1.guide, r1.sampling) = (pen.guide(&p1), sp);
+            vec![r0, r1, req(&p0, 8)]
+        },
+        "stateful",
+    );
+    // Prefix reuse on a follow-up guided prompt matches plain decoding.
+    let mut ext = p0.to_vec();
+    ext.extend_from_slice(&[8, 9]);
+    check_guided_batch(
+        &mut batch,
+        &mut baseline,
+        || {
+            let mut r = req(&ext, 10);
+            r.guide = pen.guide(&ext);
+            vec![r]
+        },
+        "stateful_reuse",
+    );
+}

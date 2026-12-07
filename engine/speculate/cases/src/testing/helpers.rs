@@ -149,7 +149,7 @@ pub fn open_tp_dflash<C: Transport + 'static>(
 }
 
 /// Opens a 2-rank TP target and MTP drafter pair.
-pub fn open_tp_mtp<C: Transport + 'static>(
+pub(super) fn open_tp_mtp<C: Transport + 'static>(
     target: (&Graph, u64),
     (m_graph, m_seed): (&Graph, u64),
     ctx: usize,
@@ -163,7 +163,7 @@ pub fn open_tp_mtp<C: Transport + 'static>(
 }
 
 /// Opens a 2-rank TP target with DFlash and MTP drafters.
-pub fn open_tp_dual<C: Transport + 'static>(
+pub(super) fn open_tp_dual<C: Transport + 'static>(
     (t_graph, d_graph, m_graph): (&Graph, &Graph, &Graph),
     (t_seed, d_seed, m_seed): (u64, u64, u64),
     ctx: usize,

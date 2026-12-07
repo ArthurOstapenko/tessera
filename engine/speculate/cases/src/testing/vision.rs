@@ -1,13 +1,12 @@
 //! Multimodal visual prompt tests for speculative decoders.
 
-mod common;
-
-use common::{
-    collect_ids, gen_ids, host_settings, kept_count, loopback_links, open_drafter, open_mtp,
-    open_target, open_tp_dflash, open_tp_dual, open_tp_mtp, req, spec_events,
-};
+use super::helpers::{open_drafter, open_mtp, open_tp_dflash, open_tp_dual, open_tp_mtp};
+use super::{kept_count, spec_events};
 use std::sync::{Arc, Mutex};
 use tessera_engine::comm::{Sockets, Transport};
+use tessera_engine::testing::{
+    collect_ids, gen_ids, host_settings, loopback_links, open_target, req,
+};
 use tessera_engine::{Engine, Event, Request, Sink, VisualPrompt, VisualSpan};
 use tessera_graph::{Bf16, Graph};
 use tessera_interp::Tensor;
@@ -23,6 +22,8 @@ trait BatchDriver {
     fn submit_one(&mut self, request: Request, sink: Sink);
     fn busy_now(&self) -> bool;
     fn step_one(&mut self);
+    fn enable_reuse(&mut self);
+    fn follow_all(&mut self);
 }
 
 impl BatchDriver for BatchDFlash<'_> {
@@ -34,6 +35,12 @@ impl BatchDriver for BatchDFlash<'_> {
     }
     fn step_one(&mut self) {
         self.step().unwrap();
+    }
+    fn enable_reuse(&mut self) {
+        self.reuse();
+    }
+    fn follow_all(&mut self) {
+        self.follow().unwrap();
     }
 }
 
@@ -47,9 +54,15 @@ impl BatchDriver for BatchMtp<'_> {
     fn step_one(&mut self) {
         self.step().unwrap();
     }
+    fn enable_reuse(&mut self) {
+        self.reuse();
+    }
+    fn follow_all(&mut self) {
+        self.follow().unwrap();
+    }
 }
 
-fn run_batch_one(batch: &mut impl BatchDriver, request: Request) -> Vec<Event> {
+fn run_batch_one(batch: &mut (impl BatchDriver + ?Sized), request: Request) -> Vec<Event> {
     let events = Arc::new(Mutex::new(Vec::new()));
     let sink_events = Arc::clone(&events);
     batch.submit_one(
@@ -76,7 +89,12 @@ fn check_solo_seq(
     }
 }
 
-fn check_batch_isolation(batch: &mut impl BatchDriver, prompt: &[u32], text: &[u32], r: &Refs) {
+fn check_batch_isolation(
+    batch: &mut (impl BatchDriver + ?Sized),
+    prompt: &[u32],
+    text: &[u32],
+    r: &Refs,
+) {
     let ev_a = run_batch_one(batch, vis_req(prompt, 5, Some(r.vis_a.clone())));
     assert_eq!(collect_ids(&ev_a), r.want_a);
     let ev_b = run_batch_one(batch, vis_req(prompt, 5, Some(r.vis_b.clone())));
@@ -188,6 +206,101 @@ fn run_tp_pair<D: 'static, F, L>(
     );
 }
 
+type SoloCase<'a> = (Option<VisualPrompt>, &'a [u32]);
+
+trait PairSpec: Sized + 'static {
+    fn open_tp(
+        t: (&Graph, u64),
+        d: (&Graph, u64),
+        ctx: usize,
+        moe_tp: bool,
+        s: &tessera_lower::Settings,
+        links: (Box<dyn Transport>, Sockets),
+    ) -> (Engine, Self);
+    fn follow_solo(te: &mut Engine, dr: &mut Self);
+    fn run_solo(te: &mut Engine, dr: &mut Self, p: &[u32], cases: &[SoloCase<'_>]);
+    fn with_batch(te: &mut Engine, dr: &mut Self, f: &mut dyn FnMut(&mut dyn BatchDriver));
+}
+
+macro_rules! impl_pair_spec {
+    ($dr:ty, $open:ident, $spec:ident, $batch:ident $(, $depth:expr)?) => {
+        impl PairSpec for $dr {
+            fn open_tp(
+                t: (&Graph, u64),
+                d: (&Graph, u64),
+                ctx: usize,
+                moe_tp: bool,
+                s: &tessera_lower::Settings,
+                links: (Box<dyn Transport>, Sockets),
+            ) -> (Engine, Self) {
+                $open(t, d, ctx, moe_tp, s, links)
+            }
+            fn follow_solo(te: &mut Engine, dr: &mut Self) {
+                $spec::new(te, dr $(, $depth)?).unwrap().follow().unwrap();
+            }
+            fn run_solo(te: &mut Engine, dr: &mut Self, p: &[u32], cases: &[SoloCase<'_>]) {
+                let mut tp = $spec::new(te, dr $(, $depth)?).unwrap().with_prefill_chunk(3);
+                check_solo_seq(|q| spec_events(|e| tp.generate(q, e)).0, p, cases);
+            }
+            fn with_batch(te: &mut Engine, dr: &mut Self, f: &mut dyn FnMut(&mut dyn BatchDriver)) {
+                f(&mut $batch::new(te, dr $(, $depth)?).unwrap().with_prefill_chunk(3));
+            }
+        }
+    };
+}
+
+impl_pair_spec!(
+    tessera_speculate::Drafter,
+    open_tp_dflash,
+    Speculate,
+    BatchDFlash
+);
+impl_pair_spec!(
+    tessera_speculate::MtpDrafter,
+    open_tp_mtp,
+    MtpSpeculate,
+    BatchMtp,
+    2
+);
+
+fn run_tp_checks<D: PairSpec>(
+    (t, d): ((&Graph, u64), (&Graph, u64)),
+    (ctx, settings): (usize, &tessera_lower::Settings),
+    (prompt, prompt_text, r): (&[u32], &[u32], &Refs),
+) {
+    let cases = r.tp_cases();
+    run_tp_pair(
+        D::open_tp,
+        t,
+        d,
+        ctx,
+        settings,
+        D::follow_solo,
+        move |te, dr| {
+            D::run_solo(te, dr, prompt, &cases);
+        },
+    );
+    run_tp_pair(
+        D::open_tp,
+        t,
+        d,
+        ctx,
+        settings,
+        |te, dr| {
+            D::with_batch(te, dr, &mut |b| {
+                b.enable_reuse();
+                b.follow_all();
+            });
+        },
+        move |te, dr| {
+            D::with_batch(te, dr, &mut |b| {
+                b.enable_reuse();
+                check_batch_isolation(b, prompt, prompt_text, r);
+            });
+        },
+    );
+}
+
 fn vis_req(prompt: &[u32], max_tokens: usize, visual: Option<VisualPrompt>) -> Request {
     Request {
         visual,
@@ -215,13 +328,8 @@ impl Refs {
 }
 
 fn build_refs(
-    t_graph: &Graph,
-    t_weights: &[Tensor],
-    hidden: usize,
-    ctx: usize,
-    prompt: &[u32],
-    prompt_text: &[u32],
-    settings: &tessera_lower::Settings,
+    (t_graph, t_weights, hidden, ctx): (&Graph, &[Tensor], usize, usize),
+    (prompt, prompt_text, settings): (&[u32], &[u32], &tessera_lower::Settings),
 ) -> Refs {
     let vis_a = vis_prompt(hidden, 2, 2, 4.0);
     let vis_b = vis_prompt(hidden, 2, 2, -6.0);
@@ -242,146 +350,93 @@ fn build_refs(
     }
 }
 
-#[test]
-fn dflash_multimodal_tp() {
+fn run_solo_and_tp<D: PairSpec>(
+    (t_graph, t_weights, t_seed): (&Graph, &[Tensor], u64),
+    (d_graph, d_seed): (&Graph, u64),
+    (hidden, ctx): (usize, usize),
+    (prompt, prompt_text): (&[u32], &[u32]),
+    check_local: impl FnOnce(&mut Engine, &Refs),
+) {
+    let settings = host_settings();
+    let r = build_refs(
+        (t_graph, t_weights, hidden, ctx),
+        (prompt, prompt_text, &settings),
+    );
+    let mut target = open_target(t_graph, t_weights, ctx, &settings);
+    check_local(&mut target, &r);
+    run_tp_checks::<D>(
+        ((t_graph, t_seed), (d_graph, d_seed)),
+        (ctx, &settings),
+        (prompt, prompt_text, &r),
+    );
+}
+
+pub fn dflash_multimodal_tp() {
     let (ctx, t_seed, d_seed) = (24usize, 211, 223);
     let (t_cfg, t_graph, t_weights, d_graph, d_weights) =
         dflash_pair(2, ctx as u64, vec![1, 2], (t_seed, d_seed));
+    let (prompt, prompt_text) = ([3u32, 9, 4, 11, 2, 7], [3u32, 9, 4, 5, 6]);
     let settings = host_settings();
-    let prompt = [3u32, 9, 4, 11, 2, 7];
-    let prompt_text = [3u32, 9, 4, 5, 6];
-    let r = build_refs(
-        &t_graph,
-        &t_weights,
-        t_cfg.stack.hidden as usize,
-        ctx,
-        &prompt,
-        &prompt_text,
-        &settings,
-    );
-
-    let mut target = open_target(&t_graph, &t_weights, ctx, &settings);
-    let mut drafter = open_drafter(&d_graph, &d_weights, ctx, 4, 0, &settings);
-    let mut spec = Speculate::new(&mut target, &mut drafter).unwrap();
-    check_solo_seq(
-        |q| spec_events(|e| spec.generate(q, e)).0,
-        &prompt,
-        &[(Some(r.vis_a.clone()), &r.want_a), (None, &r.want_text)],
-    );
-    let mut chunked = spec.with_prefill_chunk(3);
-    check_solo_seq(
-        |q| spec_events(|e| chunked.generate(q, e)).0,
-        &prompt,
-        &[(Some(r.vis_b.clone()), &r.want_b)],
-    );
-
-    let mut batch = BatchDFlash::new(&mut target, &mut drafter)
-        .unwrap()
-        .with_prefill_chunk(3);
-    batch.reuse();
-    check_batch_isolation(&mut batch, &prompt, &prompt_text, &r);
-
-    let tp_cases = r.tp_cases();
-    run_tp_pair(
-        open_tp_dflash,
-        (&t_graph, t_seed),
+    run_solo_and_tp::<tessera_speculate::Drafter>(
+        (&t_graph, &t_weights, t_seed),
         (&d_graph, d_seed),
-        ctx,
-        &settings,
-        |te, dr| Speculate::new(te, dr).unwrap().follow().unwrap(),
-        |te, dr| {
-            let mut tp = Speculate::new(te, dr).unwrap().with_prefill_chunk(3);
-            check_solo_seq(|q| spec_events(|e| tp.generate(q, e)).0, &prompt, &tp_cases);
-        },
-    );
-
-    run_tp_pair(
-        open_tp_dflash,
-        (&t_graph, t_seed),
-        (&d_graph, d_seed),
-        ctx,
-        &settings,
-        |te, dr| {
-            let mut fb = BatchDFlash::new(te, dr).unwrap().with_prefill_chunk(3);
-            fb.reuse();
-            fb.follow().unwrap();
-        },
-        |te, dr| {
-            let mut b = BatchDFlash::new(te, dr).unwrap().with_prefill_chunk(3);
-            b.reuse();
-            check_batch_isolation(&mut b, &prompt, &prompt_text, &r);
+        (t_cfg.stack.hidden as usize, ctx),
+        (&prompt, &prompt_text),
+        |target, r| {
+            let mut drafter = open_drafter(&d_graph, &d_weights, ctx, 4, 0, &settings);
+            let mut spec = Speculate::new(target, &mut drafter).unwrap();
+            check_solo_seq(
+                |q| spec_events(|e| spec.generate(q, e)).0,
+                &prompt,
+                &[(Some(r.vis_a.clone()), &r.want_a), (None, &r.want_text)],
+            );
+            let mut chunked = spec.with_prefill_chunk(3);
+            check_solo_seq(
+                |q| spec_events(|e| chunked.generate(q, e)).0,
+                &prompt,
+                &[(Some(r.vis_b.clone()), &r.want_b)],
+            );
+            let mut batch = BatchDFlash::new(target, &mut drafter)
+                .unwrap()
+                .with_prefill_chunk(3);
+            batch.reuse();
+            check_batch_isolation(&mut batch, &prompt, &prompt_text, r);
         },
     );
 }
 
-#[test]
-fn mtp_multimodal_tp() {
+pub fn mtp_multimodal_tp() {
     let (ctx, t_seed, m_seed) = (24usize, 227, 229);
     let mut t_cfg = mla_vis_cfg(2, ctx as u64, vec![]);
     t_cfg.stack.taps = vec![mtp::tap_layer(&t_cfg)];
     let t_graph = mla::stepper::<mla::Moe>(&t_cfg);
     let m_graph = mtp::stepper::<mla::Moe>(&mtp::config(&t_cfg, false));
-    let t_weights = weights(&t_graph, &mut Noise(t_seed));
-    let m_weights = weights(&m_graph, &mut Noise(m_seed));
+    let (t_weights, m_weights) = (
+        weights(&t_graph, &mut Noise(t_seed)),
+        weights(&m_graph, &mut Noise(m_seed)),
+    );
+    let (prompt, prompt_text) = ([2u32, 6, 1, 5, 8, 3], [2u32, 6, 1, 7, 4]);
     let settings = host_settings();
-    let prompt = [2u32, 6, 1, 5, 8, 3];
-    let prompt_text = [2u32, 6, 1, 7, 4];
-    let r = build_refs(
-        &t_graph,
-        &t_weights,
-        t_cfg.stack.hidden as usize,
-        ctx,
-        &prompt,
-        &prompt_text,
-        &settings,
-    );
-
-    let mut target = open_target(&t_graph, &t_weights, ctx, &settings);
-    let mut drafter = open_mtp(&m_graph, &m_weights, ctx, &settings);
-    let mut spec = MtpSpeculate::new(&mut target, &mut drafter, 2)
-        .unwrap()
-        .with_prefill_chunk(3);
-    check_solo_seq(
-        |q| spec_events(|e| spec.generate(q, e)).0,
-        &prompt,
-        &[(Some(r.vis_a.clone()), &r.want_a), (None, &r.want_text)],
-    );
-
-    run_tp_pair(
-        open_tp_mtp,
-        (&t_graph, t_seed),
+    run_solo_and_tp::<tessera_speculate::MtpDrafter>(
+        (&t_graph, &t_weights, t_seed),
         (&m_graph, m_seed),
-        ctx,
-        &settings,
-        |te, dr| {
-            let mut fb = BatchMtp::new(te, dr, 2).unwrap().with_prefill_chunk(3);
-            fb.reuse();
-            fb.follow().unwrap();
-        },
-        |te, dr| {
-            let mut b = BatchMtp::new(te, dr, 2).unwrap().with_prefill_chunk(3);
-            b.reuse();
-            check_batch_isolation(&mut b, &prompt, &prompt_text, &r);
-        },
-    );
-
-    let tp_cases = r.tp_cases();
-    run_tp_pair(
-        open_tp_mtp,
-        (&t_graph, t_seed),
-        (&m_graph, m_seed),
-        ctx,
-        &settings,
-        |te, dr| MtpSpeculate::new(te, dr, 2).unwrap().follow().unwrap(),
-        |te, dr| {
-            let mut tp = MtpSpeculate::new(te, dr, 2).unwrap().with_prefill_chunk(3);
-            check_solo_seq(|q| spec_events(|e| tp.generate(q, e)).0, &prompt, &tp_cases);
+        (t_cfg.stack.hidden as usize, ctx),
+        (&prompt, &prompt_text),
+        |target, r| {
+            let mut drafter = open_mtp(&m_graph, &m_weights, ctx, &settings);
+            let mut spec = MtpSpeculate::new(target, &mut drafter, 2)
+                .unwrap()
+                .with_prefill_chunk(3);
+            check_solo_seq(
+                |q| spec_events(|e| spec.generate(q, e)).0,
+                &prompt,
+                &[(Some(r.vis_a.clone()), &r.want_a), (None, &r.want_text)],
+            );
         },
     );
 }
 
-#[test]
-fn dual_multimodal_tp() {
+pub fn dual_multimodal_tp() {
     let (ctx, t_seed, d_seed, m_seed) = (24usize, 233, 239, 241);
     let base_cfg = mla_vis_cfg(2, ctx as u64, vec![]);
     let taps = vec![1, 2, mtp::tap_layer(&base_cfg)];
@@ -390,16 +445,10 @@ fn dual_multimodal_tp() {
     let m_graph = mtp::stepper::<mla::Moe>(&mtp::config(&t_cfg, false));
     let m_weights = weights(&m_graph, &mut Noise(m_seed));
     let settings = host_settings();
-    let prompt = [3u32, 7, 1, 9, 4, 2];
-    let prompt_text = [3u32, 7, 1, 5, 6];
+    let (prompt, prompt_text) = ([3u32, 7, 1, 9, 4, 2], [3u32, 7, 1, 5, 6]);
     let r = build_refs(
-        &t_graph,
-        &t_weights,
-        t_cfg.stack.hidden as usize,
-        ctx,
-        &prompt,
-        &prompt_text,
-        &settings,
+        (&t_graph, &t_weights, t_cfg.stack.hidden as usize, ctx),
+        (&prompt, &prompt_text, &settings),
     );
 
     let mut target = open_target(&t_graph, &t_weights, ctx, &settings);
