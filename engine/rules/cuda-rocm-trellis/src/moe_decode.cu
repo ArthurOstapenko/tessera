@@ -63,6 +63,9 @@ static __device__ __forceinline__ void dec_store_compact(u32* tab, u32 lane, con
 #ifndef DEC_PMCGX_BLK
 #define DEC_PMCGX_BLK 2
 #endif
+#ifndef DEC_PMUL1X_BLK
+#define DEC_PMUL1X_BLK 3
+#endif
 #ifndef DEC_GEN_BLK
 #define DEC_GEN_BLK 2
 #endif
@@ -418,6 +421,22 @@ static __device__ __forceinline__ bool dec_fc1_setup(
                             first, k2, grouped, sm_rids, ds);
 }
 
+#define DEC_FC1_DISPATCH(NAME, BLK, GBOOK, UBOOK, CALL)                                          \
+    extern "C" __global__ __launch_bounds__(DEC_THREADS, BLK) void NAME(DEC_FC1_ARGS) {          \
+        TESSERA_PDL(); (void)gbook; (void)ubook;                                                 \
+        __shared__ dec_fc1_smem<2048u> sm; __shared__ u32 sm_rids[8]; __shared__ u32 sm_last;    \
+        u32 c, mat_id, sk_idx, slot, book; const u8* w; const float* su; dec_slot ds;            \
+        if (!dec_fc1_setup(meta, gate_w, gate_su, up_w, up_su, total_rows, hidden, ffn, count,   \
+                           first, sk, gk2, GBOOK, uk2, UBOOK, flags, c, mat_id, sk_idx, slot,    \
+                           book, w, su, sm_rids, ds)) return;                                    \
+        CALL;                                                                                    \
+        dec_fc1_arrive(gate_sv, up_sv, down_su, mid_part, down_btab, cnt, total_rows, ffn, sk,   \
+                       flags, up_cap, gate_cap, c, mat_id, slot, ds.raw, ds.row0, ds.nr,         \
+                       sm.k.btab, sm.out, sm_last);                                              \
+    }
+#define DEC_FC1_CALL_ARGS                                                                        \
+    x, signs_in, w, ds.mat, su, mid_part, total_rows, hidden, ffn, repeat, sk, flags, c, mat_id, \
+    sk_idx, slot, ds.raw, ds.row0, ds.nr, sm_rids, sm
 #if !defined(DEC_ONLY_K2_GEN)
 #define DEC_FC1_FAST(NAME, K2, BOOK, WT_WORDS, BLK)                                              \
     extern "C" __global__ __launch_bounds__(DEC_THREADS, BLK) void NAME(DEC_FC1_ARGS) {          \
@@ -454,65 +473,30 @@ DEC_FC1_FAST(dec_fc1_k4_pmcgx_v3, 8u, trellis::BOOK_PMCGX, 2048u, DEC_PMCGX_BLK)
 #if !defined(DEC_ONLY_BOOK) || (DEC_ONLY_BOOK == 3 && (!defined(DEC_ONLY_K2) || DEC_ONLY_K2 == 3))
 DEC_FC1_FAST(dec_fc1_k1p5_pmul1x_f16_v3, 3u, trellis::BOOK_PMUL1X_F16, 768u, DEC_FC1_K3_BLK)
 #endif
-#if defined(DEC_ONLY_BOOK) && DEC_ONLY_BOOK == 4
+#if defined(DEC_ONLY_BOOK) && DEC_ONLY_BOOK == 4 && defined(DEC_ONLY_K2)
 DEC_FC1_FAST(DEC_NAME3(dec_fc1_k, DEC_ONLY_K, _pmul1x_v3), DEC_ONLY_K2, trellis::BOOK_PMUL1X,
              256u * DEC_ONLY_K2, (DEC_ONLY_K2 == 8 ? DEC_PMCGX_BLK : DEC_FC1_K3_BLK))
 #endif
 #undef DEC_FC1_FAST
 
 #if !defined(DEC_ONLY_BOOK) || (DEC_ONLY_BOOK == 2 && !defined(DEC_ONLY_K2))
-// Fused decode split-K gate and up for mixed PMCGX.
-extern "C" __global__ __launch_bounds__(DEC_THREADS, DEC_PMCGX_BLK) void dec_fc1_pmcgx_v3(
-    DEC_FC1_ARGS) {
-    TESSERA_PDL(); (void)gbook; (void)ubook;
-    __shared__ dec_fc1_smem<2048u> sm; __shared__ u32 sm_rids[8]; __shared__ u32 sm_last;
-    u32 c, mat_id, sk_idx, slot, book; const u8* w; const float* su; dec_slot ds;
-    if (!dec_fc1_setup(meta, gate_w, gate_su, up_w, up_su, total_rows, hidden, ffn, count, first,
-                       sk, gk2, trellis::BOOK_PMCGX, uk2, trellis::BOOK_PMCGX, flags, c, mat_id,
-                       sk_idx, slot, book, w, su, sm_rids, ds)) return;
-    dec_by_bits<dec_fc1_run, trellis::BOOK_PMCGX>(
-        ds.ek, x, signs_in, w, ds.mat, su, mid_part, total_rows, hidden, ffn, repeat, sk, flags, c,
-        mat_id, sk_idx, slot, ds.raw, ds.row0, ds.nr, sm_rids, sm);
-    dec_fc1_arrive(gate_sv, up_sv, down_su, mid_part, down_btab, cnt, total_rows, ffn, sk, flags,
-                   up_cap, gate_cap, c, mat_id, slot, ds.raw, ds.row0, ds.nr, sm.k.btab, sm.out,
-                   sm_last);
-}
-
+DEC_FC1_DISPATCH(dec_fc1_pmcgx_v3, DEC_PMCGX_BLK, trellis::BOOK_PMCGX, trellis::BOOK_PMCGX,
+                 (dec_by_bits<dec_fc1_run, trellis::BOOK_PMCGX>(ds.ek, DEC_FC1_CALL_ARGS)))
+#endif
+#if !defined(DEC_ONLY_BOOK) || (DEC_ONLY_BOOK == 4 && !defined(DEC_ONLY_K2))
+DEC_FC1_DISPATCH(dec_fc1_pmul1x_v3, DEC_PMUL1X_BLK, trellis::BOOK_PMUL1X, trellis::BOOK_PMUL1X,
+                 (dec_by_bits<dec_fc1_run, trellis::BOOK_PMUL1X>(ds.ek, DEC_FC1_CALL_ARGS)))
 #endif
 #if !defined(DEC_ONLY_BOOK) || DEC_ONLY_BOOK == 0
-// Generic fused decode split-K gate/up for integer-bit codebooks.
-extern "C" __global__ __launch_bounds__(DEC_THREADS, DEC_GEN_BLK) void dec_fc1_gen_v3(
-    DEC_FC1_ARGS) {
-    TESSERA_PDL(); __shared__ dec_fc1_smem<2048u> sm; __shared__ u32 sm_rids[8]; __shared__ u32 sm_last;
-    u32 c, mat_id, sk_idx, slot, book; const u8* w; const float* su; dec_slot ds;
-    if (!dec_fc1_setup(meta, gate_w, gate_su, up_w, up_su, total_rows, hidden, ffn, count, first,
-                       sk, gk2, gbook, uk2, ubook, flags, c, mat_id, sk_idx, slot, book, w, su,
-                       sm_rids, ds)) return;
-    dec_dispatch<dec_fc1_run>(ds.ek, book, x, signs_in, w, ds.mat, su, mid_part, total_rows, hidden,
-                              ffn, repeat, sk, flags, c, mat_id, sk_idx, slot, ds.raw, ds.row0,
-                              ds.nr, sm_rids, sm);
-    dec_fc1_arrive(gate_sv, up_sv, down_su, mid_part, down_btab, cnt, total_rows, ffn, sk, flags,
-                   up_cap, gate_cap, c, mat_id, slot, ds.raw, ds.row0, ds.nr, sm.k.btab, sm.out,
-                   sm_last);
-}
+DEC_FC1_DISPATCH(dec_fc1_gen_v3, DEC_GEN_BLK, gbook, ubook,
+                 (dec_dispatch<dec_fc1_run>(ds.ek, book, DEC_FC1_CALL_ARGS)))
 #endif
 #else
-// Generic fused decode split-K gate/up for half-bit forms.
-extern "C" __global__ __launch_bounds__(DEC_THREADS, DEC_GEN_BLK) void dec_fc1_k2_gen_v3(
-    DEC_FC1_ARGS) {
-    TESSERA_PDL(); __shared__ dec_fc1_smem<2048u> sm; __shared__ u32 sm_rids[8]; __shared__ u32 sm_last;
-    u32 c, mat_id, sk_idx, slot, book; const u8* w; const float* su; dec_slot ds;
-    if (!dec_fc1_setup(meta, gate_w, gate_su, up_w, up_su, total_rows, hidden, ffn, count, first,
-                       sk, gk2, gbook, uk2, ubook, flags, c, mat_id, sk_idx, slot, book, w, su,
-                       sm_rids, ds)) return;
-    dec_k2_dispatch<dec_fc1_run>(ds.ek, book, x, signs_in, w, ds.mat, su, mid_part, total_rows,
-                                 hidden, ffn, repeat, sk, flags, c, mat_id, sk_idx, slot, ds.raw,
-                                 ds.row0, ds.nr, sm_rids, sm);
-    dec_fc1_arrive(gate_sv, up_sv, down_su, mid_part, down_btab, cnt, total_rows, ffn, sk, flags,
-                   up_cap, gate_cap, c, mat_id, slot, ds.raw, ds.row0, ds.nr, sm.k.btab, sm.out,
-                   sm_last);
-}
+DEC_FC1_DISPATCH(dec_fc1_k2_gen_v3, DEC_GEN_BLK, gbook, ubook,
+                 (dec_k2_dispatch<dec_fc1_run>(ds.ek, book, DEC_FC1_CALL_ARGS)))
 #endif
+#undef DEC_FC1_DISPATCH
+#undef DEC_FC1_CALL_ARGS
 #endif // FC1
 
 #if !defined(DEC_ONLY_KIND) || DEC_ONLY_KIND == 2 || DEC_ONLY_KIND == 3
@@ -661,54 +645,32 @@ static __device__ __forceinline__ void dec_down_body(
     u32 nw[8];
     trellis::blk_load_k2<K2, true>(base0, tid, aln0, nw);
 
-    if constexpr (!DUAL) {
-        const u8* gb = base0;
-        float acc[1][4] = {};
-        u32 buf = 0u;
-        uint4 b4 = make_uint4(0u, 0u, 0u, 0u);
-        if (tid < n_v4) b4 = reinterpret_cast<const uint4*>(bbase)[tid];
-        for (u32 c = 0u; c < chunks; c++) {
-            trellis::blk_store_k2<K2>(nw, tid, sm.k.wtiles[buf]);
-            if (tid < n_v4) reinterpret_cast<uint4*>(sm.k.btab[buf])[tid] = b4;
-            prim::block_sync();
-            if (c + 1u < chunks) {
-                gb += sG;
-                trellis::blk_load_k2<K2, true>(gb, tid, aln0, nw);
-                if (tid < n_v4) {
-                    b4 = reinterpret_cast<const uint4*>(bbase + u64(c + 1u) * bstride)[tid];
-                }
-            }
-            dec_down_mma<K2, BOOK>(sm.k.wtiles[buf], sm.k.btab[buf], j, lane, !compact, wm, acc);
-            buf ^= 1u;
+    uint4 b4 = make_uint4(0u, 0u, 0u, 0u);
+    if (tid < n_v4) b4 = reinterpret_cast<const uint4*>(bbase)[tid];
+    u32 ob1 = ob0 + 1u;
+    u64 local1 = (DUAL && has1) ? (input_side ? (u64(ob1) * 64u) : (u64(ob1) * (ffn >> 1u))) : local0;
+    const u8* gb0 = base0;
+    const u8* gb1 = mat + local1 * TB;
+    bool aln1 = DUAL && has1 && ((reinterpret_cast<u64>(gb1) & 15ull) == 0ull);
+    float acc0[1][4] = {}, acc1[1][4] = {};
+    u32 bbuf = 0u;
+    for (u32 c = 0u; c < chunks; c++) {
+        u32 wslot = DUAL ? 0u : bbuf;
+        trellis::blk_store_k2<K2>(nw, tid, sm.k.wtiles[wslot]);
+        if (tid < n_v4) reinterpret_cast<uint4*>(sm.k.btab[bbuf])[tid] = b4;
+        prim::block_sync();
+        if (DUAL && has1) {
+            trellis::blk_load_k2<K2, true>(gb1, tid, aln1, nw);
+            gb1 += sG;
+        } else if (c + 1u < chunks) {
+            gb0 += sG;
+            trellis::blk_load_k2<K2, true>(gb0, tid, aln0, nw);
         }
-        trellis::scale_acc<BOOK, 1u>(acc);
-        dec_down_epilogue(acc, down_sv, signs_out, wts, out, out_dim, k_top, flags, slot, ob0, raw,
-                          nr, sm_rids, j, lane, sm.out);
-    } else {
-        uint4 b4 = make_uint4(0u, 0u, 0u, 0u);
-        if (tid < n_v4) b4 = reinterpret_cast<const uint4*>(bbase)[tid];
-        u32 ob1 = ob0 + 1u;
-        u64 local1 = has1 ? (input_side ? (u64(ob1) * 64u) : (u64(ob1) * (ffn >> 1u))) : local0;
-        const u8* gb0 = base0;
-        const u8* gb1 = mat + local1 * TB;
-        bool aln1 = has1 && ((reinterpret_cast<u64>(gb1) & 15ull) == 0ull);
-        float acc0[1][4] = {}, acc1[1][4] = {};
-        u32 bbuf = 0u;
-        for (u32 c = 0u; c < chunks; c++) {
-            trellis::blk_store_k2<K2>(nw, tid, sm.k.wtiles[0]);
-            if (tid < n_v4) reinterpret_cast<uint4*>(sm.k.btab[bbuf])[tid] = b4;
-            prim::block_sync();
-            if (has1) {
-                trellis::blk_load_k2<K2, true>(gb1, tid, aln1, nw);
-                gb1 += sG;
-            } else if (c + 1u < chunks) {
-                gb0 += sG;
-                trellis::blk_load_k2<K2, true>(gb0, tid, aln0, nw);
-            }
-            if (c + 1u < chunks && tid < n_v4) {
-                b4 = reinterpret_cast<const uint4*>(bbase + u64(c + 1u) * bstride)[tid];
-            }
-            dec_down_mma<K2, BOOK>(sm.k.wtiles[0], sm.k.btab[bbuf], j, lane, !compact, wm, acc0);
+        if (c + 1u < chunks && tid < n_v4) {
+            b4 = reinterpret_cast<const uint4*>(bbase + u64(c + 1u) * bstride)[tid];
+        }
+        dec_down_mma<K2, BOOK>(sm.k.wtiles[wslot], sm.k.btab[bbuf], j, lane, !compact, wm, acc0);
+        if constexpr (DUAL) {
             if (has1) {
                 trellis::blk_store_k2<K2>(nw, tid, sm.k.wtiles[1]);
                 prim::block_sync();
@@ -720,11 +682,13 @@ static __device__ __forceinline__ void dec_down_body(
             } else if (c + 1u < chunks) {
                 prim::block_sync();
             }
-            bbuf ^= 1u;
         }
-        trellis::scale_acc<BOOK, 1u>(acc0);
-        dec_down_epilogue(acc0, down_sv, signs_out, wts, out, out_dim, k_top, flags, slot, ob0,
-                          raw, nr, sm_rids, j, lane, sm.out);
+        bbuf ^= 1u;
+    }
+    trellis::scale_acc<BOOK, 1u>(acc0);
+    dec_down_epilogue(acc0, down_sv, signs_out, wts, out, out_dim, k_top, flags, slot, ob0,
+                      raw, nr, sm_rids, j, lane, sm.out);
+    if constexpr (DUAL) {
         if (has1) {
             trellis::scale_acc<BOOK, 1u>(acc1);
             dec_down_epilogue(acc1, down_sv, signs_out, wts, out, out_dim, k_top, flags, slot, ob1,
@@ -786,43 +750,37 @@ static __device__ __forceinline__ bool dec_down_setup(
             ob0, has1, slot, ds.raw, ds.nr, sm_rids, sm);                                        \
     }
 
-#define DEC_DOWN_PMCGX(NAME, DUAL)                                                               \
-    extern "C" __global__ __launch_bounds__(DEC_THREADS, DEC_PMCGX_BLK) void NAME(DEC_DOWN_ARGS) {\
+#define DEC_DOWN_CALL_ARGS                                                                       \
+    down_btab, down_w, ds.mat, down_sv, wts, signs_out, out, out_dim, ffn, k_top, flags, ob0,    \
+    has1, slot, ds.raw, ds.nr, sm_rids, sm
+#define DEC_DOWN_WRAP(NAME, DUAL, BLK, CALL)                                                     \
+    extern "C" __global__ __launch_bounds__(DEC_THREADS, BLK) void NAME(DEC_DOWN_ARGS) {         \
         TESSERA_PDL(); (void)book;                                                               \
         DEC_DOWN_PROLOGUE(DUAL, k2, 2048u)                                                       \
-        dec_by_bits<dec_down_run<DUAL>::at, trellis::BOOK_PMCGX>(                                \
-            ds.ek, down_btab, down_w, ds.mat, down_sv, wts, signs_out, out, out_dim, ffn, k_top, \
-            flags, ob0, has1, slot, ds.raw, ds.nr, sm_rids, sm);                                 \
+        CALL;                                                                                    \
     }
-
+#define DEC_DOWN_BOOK(NAME, BOOK, DUAL, BLK)                                                     \
+    DEC_DOWN_WRAP(NAME, DUAL, BLK, (dec_by_bits<dec_down_run<DUAL>::at, BOOK>(ds.ek, DEC_DOWN_CALL_ARGS)))
 #define DEC_DOWN_GEN(NAME, DUAL)                                                                 \
-    extern "C" __global__ __launch_bounds__(DEC_THREADS, DEC_GEN_BLK) void NAME(DEC_DOWN_ARGS) { \
-        TESSERA_PDL(); DEC_DOWN_PROLOGUE(DUAL, k2, 2048u)                                        \
-        dec_dispatch<dec_down_run<DUAL>::at>(                                                    \
-            ds.ek, book, down_btab, down_w, ds.mat, down_sv, wts, signs_out, out, out_dim, ffn,  \
-            k_top, flags, ob0, has1, slot, ds.raw, ds.nr, sm_rids, sm);                          \
-    }
-
+    DEC_DOWN_WRAP(NAME, DUAL, DEC_GEN_BLK, (dec_dispatch<dec_down_run<DUAL>::at>(ds.ek, book, DEC_DOWN_CALL_ARGS)))
 #define DEC_DOWN_K2_GEN(NAME, DUAL)                                                              \
-    extern "C" __global__ __launch_bounds__(DEC_THREADS, DEC_GEN_BLK) void NAME(DEC_DOWN_ARGS) { \
-        TESSERA_PDL(); DEC_DOWN_PROLOGUE(DUAL, k2, 2048u)                                        \
-        dec_k2_dispatch<dec_down_run<DUAL>::at>(                                                 \
-            ds.ek, book, down_btab, down_w, ds.mat, down_sv, wts, signs_out, out, out_dim, ffn,  \
-            k_top, flags, ob0, has1, slot, ds.raw, ds.nr, sm_rids, sm);                          \
-    }
+    DEC_DOWN_WRAP(NAME, DUAL, DEC_GEN_BLK, (dec_k2_dispatch<dec_down_run<DUAL>::at>(ds.ek, book, DEC_DOWN_CALL_ARGS)))
 
 #if !defined(DEC_ONLY_K2_GEN)
 #if defined(DEC_ONLY_KIND) && DEC_ONLY_KIND == 2
 #define DEC_DN_EMIT(S, K2, B, W) DEC_DOWN_FAST(dec_down_s_##S, K2, B, false, W)
-#define DEC_DN_PMCGX DEC_DOWN_PMCGX(dec_down_s_pmcgx_v3, false)
+#define DEC_DN_PMCGX DEC_DOWN_BOOK(dec_down_s_pmcgx_v3, trellis::BOOK_PMCGX, false, DEC_PMCGX_BLK)
+#define DEC_DN_PMUL1X DEC_DOWN_BOOK(dec_down_s_pmul1x_v3, trellis::BOOK_PMUL1X, false, DEC_K3_BLK)
 #define DEC_DN_GEN DEC_DOWN_GEN(dec_down_s_gen_v3, false)
 #elif defined(DEC_ONLY_KIND) && DEC_ONLY_KIND == 3
 #define DEC_DN_EMIT(S, K2, B, W) DEC_DOWN_FAST(dec_down_d_##S, K2, B, true, W)
-#define DEC_DN_PMCGX DEC_DOWN_PMCGX(dec_down_d_pmcgx_v3, true)
+#define DEC_DN_PMCGX DEC_DOWN_BOOK(dec_down_d_pmcgx_v3, trellis::BOOK_PMCGX, true, DEC_PMCGX_BLK)
+#define DEC_DN_PMUL1X DEC_DOWN_BOOK(dec_down_d_pmul1x_v3, trellis::BOOK_PMUL1X, true, DEC_PMUL1X_BLK)
 #define DEC_DN_GEN DEC_DOWN_GEN(dec_down_d_gen_v3, true)
 #else
 #define DEC_DN_EMIT(S, K2, B, W) DEC_DOWN_FAST(dec_down_s_##S, K2, B, false, W) DEC_DOWN_FAST(dec_down_d_##S, K2, B, true, W)
-#define DEC_DN_PMCGX DEC_DOWN_PMCGX(dec_down_s_pmcgx_v3, false) DEC_DOWN_PMCGX(dec_down_d_pmcgx_v3, true)
+#define DEC_DN_PMCGX DEC_DOWN_BOOK(dec_down_s_pmcgx_v3, trellis::BOOK_PMCGX, false, DEC_PMCGX_BLK) DEC_DOWN_BOOK(dec_down_d_pmcgx_v3, trellis::BOOK_PMCGX, true, DEC_PMCGX_BLK)
+#define DEC_DN_PMUL1X DEC_DOWN_BOOK(dec_down_s_pmul1x_v3, trellis::BOOK_PMUL1X, false, DEC_K3_BLK) DEC_DOWN_BOOK(dec_down_d_pmul1x_v3, trellis::BOOK_PMUL1X, true, DEC_PMUL1X_BLK)
 #define DEC_DN_GEN DEC_DOWN_GEN(dec_down_s_gen_v3, false) DEC_DOWN_GEN(dec_down_d_gen_v3, true)
 #endif
 #if !defined(DEC_ONLY_BOOK) || (DEC_ONLY_BOOK == 1 && (!defined(DEC_ONLY_K2) || DEC_ONLY_K2 == 4))
@@ -843,11 +801,14 @@ DEC_DN_EMIT(k4_pmcgx_v3, 8u, trellis::BOOK_PMCGX, 2048u)
 #if !defined(DEC_ONLY_BOOK) || (DEC_ONLY_BOOK == 3 && (!defined(DEC_ONLY_K2) || DEC_ONLY_K2 == 3))
 DEC_DN_EMIT(k1p5_pmul1x_f16_v3, 3u, trellis::BOOK_PMUL1X_F16, 768u)
 #endif
-#if defined(DEC_ONLY_BOOK) && DEC_ONLY_BOOK == 4
+#if defined(DEC_ONLY_BOOK) && DEC_ONLY_BOOK == 4 && defined(DEC_ONLY_K2)
 DEC_DN_EMITX(DEC_NAME3(k, DEC_ONLY_K, _pmul1x_v3), DEC_ONLY_K2, trellis::BOOK_PMUL1X, 256u * DEC_ONLY_K2)
 #endif
 #if !defined(DEC_ONLY_BOOK) || (DEC_ONLY_BOOK == 2 && !defined(DEC_ONLY_K2))
 DEC_DN_PMCGX
+#endif
+#if !defined(DEC_ONLY_BOOK) || (DEC_ONLY_BOOK == 4 && !defined(DEC_ONLY_K2))
+DEC_DN_PMUL1X
 #endif
 #if !defined(DEC_ONLY_BOOK) || DEC_ONLY_BOOK == 0
 DEC_DN_GEN
