@@ -1,6 +1,6 @@
 //! Native Metal decode and simdgroup_matrix prefill kernels for stacked matmuls.
 
-use tessera_graph::{Op, Order};
+use tessera_graph::{Op, Order, View};
 use tessera_linear::blocks;
 use tessera_lower::Backend;
 use tessera_lower::form::{Load as Stored, plain, writable};
@@ -99,7 +99,16 @@ fn pick_entry(k: &MetalStacked) -> Entry {
         "stacked_metal"
     }),
     order = Order::PerConfig,
-    sizes = [self.batches, self.rows, self.n, self.k],
+    sizes = [
+        self.batches,
+        self.rows,
+        self.n,
+        self.k,
+        self.x_stride[0],
+        self.x_stride[1],
+        self.o_stride[0],
+        self.o_stride[1],
+    ],
     work = self.batches * self.rows * self.n * self.k,
     needs = metal_needs(self),
     accepts = metal_accepts,
@@ -117,6 +126,8 @@ struct MetalStacked {
     block: usize,
     first: usize,
     step: usize,
+    x_stride: [usize; 2],
+    o_stride: [usize; 2],
     swapped: bool,
     x_form: &'static dyn Stored,
     w_form: &'static dyn Stored,
@@ -199,6 +210,10 @@ fn metal_launches(k: &MetalStacked, step: &Step) -> Vec<Launch> {
         Arg::count(k.first),
         Arg::count(k.step),
         Arg::count(flags),
+        Arg::count(k.x_stride[0]),
+        Arg::count(k.x_stride[1]),
+        Arg::count(k.o_stride[0]),
+        Arg::count(k.o_stride[1]),
     ];
     let shape = Shape::Grid {
         across: n_tiles,
@@ -208,12 +223,46 @@ fn metal_launches(k: &MetalStacked, step: &Step) -> Vec<Launch> {
     vec![Launch { args, shape }]
 }
 
+/// Peels input swap permute and optional leading last-axis slice.
+fn peel_input(tree: &Tree, x: T, batches: usize, rows: usize, k: usize) -> (T, [usize; 2]) {
+    let is_swap = |t: T| matches!(&tree.node(t).term, Term::Op(Op::View(View::Permute(p))) if p[..] == [1, 0, 2]);
+    if !is_swap(x) || tree.root(x) || act_fmt(tree.node(tree.node(x).args[0]).form).is_none() {
+        return (x, [rows * k, k]);
+    }
+    let inner = tree.node(x).args[0];
+    let slice_zero = matches!(
+        &tree.node(inner).term,
+        Term::Op(Op::View(View::Slice { axis: 2, start, .. }))
+            if start.value(&tree.g.dims, &|d| tree.size(d)) == Some(0)
+    );
+    if slice_zero && !tree.root(inner) {
+        let base = tree.node(inner).args[0];
+        let base_node = tree.node(base);
+        if let &[r, b, fk] = base_node.shape.as_slice()
+            && (r, b) == (rows, batches)
+            && act_fmt(base_node.form).is_some()
+            && !matches!(base_node.term, Term::Op(Op::Attend(_)))
+        {
+            return (base, [fk, batches * fk]);
+        }
+    }
+    (inner, [k, batches * k])
+}
+
 /// Proposes a Metal draft when the stacked site fits.
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let node = tree.node(at);
-    if node.term != Term::Op(Op::Matmul) {
-        return None;
-    }
+    let outer = tree.node(at);
+    let (node, out_swap) = match &outer.term {
+        Term::Op(Op::View(View::Permute(p))) if p[..] == [1, 0, 2] => {
+            let inner = outer.args[0];
+            if tree.root(inner) || tree.node(inner).term != Term::Op(Op::Matmul) {
+                return None;
+            }
+            (tree.node(inner), true)
+        }
+        Term::Op(Op::Matmul) => (outer, false),
+        _ => return None,
+    };
     let (x, w) = (node.args[0], node.args[1]);
     let b = blocks(tree, w)?;
     let (&[batches, n, k], xs) = (&tree.node(w).shape[..], &tree.node(x).shape[..]) else {
@@ -229,20 +278,29 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     {
         return None;
     }
+    let rows = xs[1];
+    let (x, x_stride) = peel_input(tree, x, batches, rows, k);
+    let o_stride = if out_swap {
+        [n, batches * n]
+    } else {
+        [rows * n, n]
+    };
     let x_form = plain(tree.node(x).form);
     let w_form = plain(tree.node(b.leaf).form);
-    let out_form = writable(node.form);
+    let out_form = writable(outer.form);
     if act_fmt(x_form).is_none() || weight_fmt(w_form).is_none() || act_fmt(out_form).is_none() {
         return None;
     }
     let kernel = MetalStacked {
         batches,
-        rows: xs[1],
+        rows,
         n,
         k,
         block: b.rows * b.width,
         first: b.first * b.width,
         step: b.width,
+        x_stride,
+        o_stride,
         swapped: b.swapped,
         x_form,
         w_form,

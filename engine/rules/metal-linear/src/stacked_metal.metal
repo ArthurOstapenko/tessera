@@ -142,19 +142,11 @@ static inline float4 st_w_load4(const device uchar* p, ulong idx) {
 // Decode non-transposed stacked weights with 2 columns per warp.
 template <uint W_FMT>
 static inline void st_dec_nt_body(
-    const device uchar* x,
-    const device uchar* w,
-    device uchar* out,
-    uint batches,
-    uint rows,
-    uint n,
-    uint k,
-    uint block,
-    uint first,
-    uint col_step,
-    uint flags,
-    uint2 tgid,
-    uint tid) {
+    const device uchar* x, const device uchar* w, device uchar* out,
+    uint batches, uint rows, uint n, uint k,
+    uint block, uint first, uint col_step, uint flags,
+    uint x_b_stride, uint x_r_stride, uint o_b_stride, uint o_r_stride,
+    uint2 tgid, uint tid) {
     uint batch = tgid.y;
     if (batch >= batches) {
         return;
@@ -172,36 +164,25 @@ static inline void st_dec_nt_body(
     ulong w_base = ulong(batch) * ulong(block) + ulong(first);
     ulong wb0 = w_base + ulong(c0) * ulong(col_step);
     ulong wb1 = w_base + ulong(c1) * ulong(col_step);
-    ulong x_base = ulong(batch) * ulong(rows) * ulong(k);
-    ulong o_base = ulong(batch) * ulong(rows) * ulong(n);
+    ulong x_base = ulong(batch) * ulong(x_b_stride);
+    ulong o_base = ulong(batch) * ulong(o_b_stride);
+    ulong xrs = ulong(x_r_stride);
+    ulong ors = ulong(o_r_stride);
     uint k4 = k & ~3u;
 
     if (rows == 1u) {
         float a0 = 0.0f;
         float a1 = 0.0f;
-        if (x_fmt == 0u && has1) {
-            const device float* xf = reinterpret_cast<const device float*>(x) + x_base;
-            for (uint i = lane * 4u; i < k4; i += 128u) {
-                float4 xv = float4(*reinterpret_cast<const device packed_float4*>(xf + i));
-                a0 += dot(xv, st_w_load4<W_FMT>(w, wb0 + i));
-                a1 += dot(xv, st_w_load4<W_FMT>(w, wb1 + i));
-            }
-        } else {
-            for (uint i = lane * 4u; i < k4; i += 128u) {
-                float4 xv = st_load4_dyn(x, x_base + i, x_fmt);
-                a0 += dot(xv, st_w_load4<W_FMT>(w, wb0 + i));
-                if (has1) {
-                    a1 += dot(xv, st_w_load4<W_FMT>(w, wb1 + i));
-                }
-            }
+        for (uint i = lane * 4u; i < k4; i += 128u) {
+            float4 xv = st_load4_dyn(x, x_base + i, x_fmt);
+            a0 += dot(xv, st_w_load4<W_FMT>(w, wb0 + i));
+            if (has1) a1 += dot(xv, st_w_load4<W_FMT>(w, wb1 + i));
         }
         if (lane == 0u) {
             for (uint i = k4; i < k; ++i) {
                 float xv = st_load1_dyn(x, x_base + i, x_fmt);
                 a0 += xv * st_w_load1<W_FMT>(w, wb0 + i);
-                if (has1) {
-                    a1 += xv * st_w_load1<W_FMT>(w, wb1 + i);
-                }
+                if (has1) a1 += xv * st_w_load1<W_FMT>(w, wb1 + i);
             }
         }
         a0 = simd_sum(a0);
@@ -220,44 +201,24 @@ static inline void st_dec_nt_body(
     bool r2 = rows > 2u;
     bool r3 = rows > 3u;
 
-    if (x_fmt == 0u && has1 && rows == 4u) {
-        const device float* xf = reinterpret_cast<const device float*>(x) + x_base;
-        for (uint i = lane * 4u; i < k4; i += 128u) {
-            float4 w0 = st_w_load4<W_FMT>(w, wb0 + i);
-            float4 w1 = st_w_load4<W_FMT>(w, wb1 + i);
-            float4 x0 = float4(*reinterpret_cast<const device packed_float4*>(xf + i));
-            float4 x1 = float4(*reinterpret_cast<const device packed_float4*>(xf + ulong(k) + i));
-            float4 x2 = float4(*reinterpret_cast<const device packed_float4*>(xf + ulong(2u * k) + i));
-            float4 x3 = float4(*reinterpret_cast<const device packed_float4*>(xf + ulong(3u * k) + i));
-            a00 += dot(x0, w0);
-            a01 += dot(x0, w1);
-            a10 += dot(x1, w0);
-            a11 += dot(x1, w1);
+    for (uint i = lane * 4u; i < k4; i += 128u) {
+        float4 w0 = st_w_load4<W_FMT>(w, wb0 + i);
+        float4 w1 = has1 ? st_w_load4<W_FMT>(w, wb1 + i) : float4(0.0f);
+        float4 x0 = st_load4_dyn(x, x_base + i, x_fmt);
+        float4 x1 = st_load4_dyn(x, x_base + xrs + i, x_fmt);
+        a00 += dot(x0, w0);
+        if (has1) a01 += dot(x0, w1);
+        a10 += dot(x1, w0);
+        if (has1) a11 += dot(x1, w1);
+        if (r2) {
+            float4 x2 = st_load4_dyn(x, x_base + 2ul * xrs + i, x_fmt);
             a20 += dot(x2, w0);
-            a21 += dot(x2, w1);
-            a30 += dot(x3, w0);
-            a31 += dot(x3, w1);
+            if (has1) a21 += dot(x2, w1);
         }
-    } else {
-        for (uint i = lane * 4u; i < k4; i += 128u) {
-            float4 w0 = st_w_load4<W_FMT>(w, wb0 + i);
-            float4 w1 = has1 ? st_w_load4<W_FMT>(w, wb1 + i) : float4(0.0f);
-            float4 x0 = st_load4_dyn(x, x_base + i, x_fmt);
-            float4 x1 = st_load4_dyn(x, x_base + ulong(k) + i, x_fmt);
-            a00 += dot(x0, w0);
-            if (has1) a01 += dot(x0, w1);
-            a10 += dot(x1, w0);
-            if (has1) a11 += dot(x1, w1);
-            if (r2) {
-                float4 x2 = st_load4_dyn(x, x_base + ulong(2u * k) + i, x_fmt);
-                a20 += dot(x2, w0);
-                if (has1) a21 += dot(x2, w1);
-            }
-            if (r3) {
-                float4 x3 = st_load4_dyn(x, x_base + ulong(3u * k) + i, x_fmt);
-                a30 += dot(x3, w0);
-                if (has1) a31 += dot(x3, w1);
-            }
+        if (r3) {
+            float4 x3 = st_load4_dyn(x, x_base + 3ul * xrs + i, x_fmt);
+            a30 += dot(x3, w0);
+            if (has1) a31 += dot(x3, w1);
         }
     }
     if (lane == 0u && k4 < k) {
@@ -267,7 +228,7 @@ static inline void st_dec_nt_body(
             float w0 = st_w_load1<W_FMT>(w, wb0 + i);
             float w1 = has1 ? st_w_load1<W_FMT>(w, wb1 + i) : 0.0f;
             for (uint r = 0u; r < rows; ++r) {
-                float xv = st_load1_dyn(x, x_base + ulong(r) * ulong(k) + i, x_fmt);
+                float xv = st_load1_dyn(x, x_base + ulong(r) * xrs + i, x_fmt);
                 t0[r] += xv * w0;
                 t1[r] += xv * w1;
             }
@@ -290,26 +251,26 @@ static inline void st_dec_nt_body(
     }
     if (lane == 0u) {
         st_store1_dyn(out, o_base + c0, a00, o_fmt);
-        st_store1_dyn(out, o_base + ulong(n) + c0, a10, o_fmt);
+        st_store1_dyn(out, o_base + ors + c0, a10, o_fmt);
         if (has1) {
             st_store1_dyn(out, o_base + c1, a01, o_fmt);
-            st_store1_dyn(out, o_base + ulong(n) + c1, a11, o_fmt);
+            st_store1_dyn(out, o_base + ors + c1, a11, o_fmt);
         }
     }
     if (r2) {
         a20 = simd_sum(a20);
         if (has1) a21 = simd_sum(a21);
         if (lane == 0u) {
-            st_store1_dyn(out, o_base + ulong(2u * n) + c0, a20, o_fmt);
-            if (has1) st_store1_dyn(out, o_base + ulong(2u * n) + c1, a21, o_fmt);
+            st_store1_dyn(out, o_base + 2ul * ors + c0, a20, o_fmt);
+            if (has1) st_store1_dyn(out, o_base + 2ul * ors + c1, a21, o_fmt);
         }
     }
     if (r3) {
         a30 = simd_sum(a30);
         if (has1) a31 = simd_sum(a31);
         if (lane == 0u) {
-            st_store1_dyn(out, o_base + ulong(3u * n) + c0, a30, o_fmt);
-            if (has1) st_store1_dyn(out, o_base + ulong(3u * n) + c1, a31, o_fmt);
+            st_store1_dyn(out, o_base + 3ul * ors + c0, a30, o_fmt);
+            if (has1) st_store1_dyn(out, o_base + 3ul * ors + c1, a31, o_fmt);
         }
     }
 }
@@ -322,19 +283,11 @@ struct StDecTSmem {
 template <uint W_FMT>
 static inline void st_dec_t_body(
     threadgroup StDecTSmem& sm,
-    const device uchar* x,
-    const device uchar* w,
-    device uchar* out,
-    uint batches,
-    uint rows,
-    uint n,
-    uint k,
-    uint block,
-    uint first,
-    uint k_step,
-    uint flags,
-    uint2 tgid,
-    uint tid) {
+    const device uchar* x, const device uchar* w, device uchar* out,
+    uint batches, uint rows, uint n, uint k,
+    uint block, uint first, uint k_step, uint flags,
+    uint x_b_stride, uint x_r_stride, uint o_b_stride, uint o_r_stride,
+    uint2 tgid, uint tid) {
     uint batch = tgid.y;
     if (batch >= batches) {
         return;
@@ -344,8 +297,10 @@ static inline void st_dec_t_body(
     uint x_fmt = flags & 3u;
     uint o_fmt = (flags >> 2u) & 3u;
     ulong w_base = ulong(batch) * ulong(block) + ulong(first);
-    ulong x_base = ulong(batch) * ulong(rows) * ulong(k);
-    ulong o_base = ulong(batch) * ulong(rows) * ulong(n);
+    ulong x_base = ulong(batch) * ulong(x_b_stride);
+    ulong o_base = ulong(batch) * ulong(o_b_stride);
+    ulong xrs = ulong(x_r_stride);
+    ulong ors = ulong(o_r_stride);
     bool r1 = rows > 1u;
     bool r2 = rows > 2u;
     bool r3 = rows > 3u;
@@ -359,9 +314,9 @@ static inline void st_dec_t_body(
         uint k_len = min(128u, k - k0);
         if (tid < k_len) {
             sm.x[0][tid] = st_load1_dyn(x, x_base + k0 + tid, x_fmt);
-            if (r1) sm.x[1][tid] = st_load1_dyn(x, x_base + ulong(k) + k0 + tid, x_fmt);
-            if (r2) sm.x[2][tid] = st_load1_dyn(x, x_base + ulong(2u * k) + k0 + tid, x_fmt);
-            if (r3) sm.x[3][tid] = st_load1_dyn(x, x_base + ulong(3u * k) + k0 + tid, x_fmt);
+            if (r1) sm.x[1][tid] = st_load1_dyn(x, x_base + xrs + k0 + tid, x_fmt);
+            if (r2) sm.x[2][tid] = st_load1_dyn(x, x_base + 2ul * xrs + k0 + tid, x_fmt);
+            if (r3) sm.x[3][tid] = st_load1_dyn(x, x_base + 3ul * xrs + k0 + tid, x_fmt);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -435,14 +390,14 @@ static inline void st_dec_t_body(
 
     if (full2) {
         st_store2_dyn(out, o_base + col, a0, o_fmt);
-        if (r1) st_store2_dyn(out, o_base + ulong(n) + col, a1, o_fmt);
-        if (r2) st_store2_dyn(out, o_base + ulong(2u * n) + col, a2, o_fmt);
-        if (r3) st_store2_dyn(out, o_base + ulong(3u * n) + col, a3, o_fmt);
+        if (r1) st_store2_dyn(out, o_base + ors + col, a1, o_fmt);
+        if (r2) st_store2_dyn(out, o_base + 2ul * ors + col, a2, o_fmt);
+        if (r3) st_store2_dyn(out, o_base + 3ul * ors + col, a3, o_fmt);
     } else if (col < n) {
         st_store1_dyn(out, o_base + col, a0.x, o_fmt);
-        if (r1) st_store1_dyn(out, o_base + ulong(n) + col, a1.x, o_fmt);
-        if (r2) st_store1_dyn(out, o_base + ulong(2u * n) + col, a2.x, o_fmt);
-        if (r3) st_store1_dyn(out, o_base + ulong(3u * n) + col, a3.x, o_fmt);
+        if (r1) st_store1_dyn(out, o_base + ors + col, a1.x, o_fmt);
+        if (r2) st_store1_dyn(out, o_base + 2ul * ors + col, a2.x, o_fmt);
+        if (r3) st_store1_dyn(out, o_base + 3ul * ors + col, a3.x, o_fmt);
     }
 }
 
@@ -459,19 +414,11 @@ union StMmaSmem {
 template <bool SWAPPED, uint W_FMT, uint BM, uint BN, uint WM, uint WN>
 static inline void st_mma_body(
     threadgroup StMmaSmem<SWAPPED, BM, BN>& sm,
-    const device uchar* x,
-    const device uchar* w,
-    device uchar* out,
-    uint batches,
-    uint rows,
-    uint n,
-    uint k,
-    uint block,
-    uint first,
-    uint step,
-    uint flags,
-    uint2 tgid,
-    uint tid) {
+    const device uchar* x, const device uchar* w, device uchar* out,
+    uint batches, uint rows, uint n, uint k,
+    uint block, uint first, uint step, uint flags,
+    uint x_b_stride, uint x_r_stride, uint o_b_stride, uint o_r_stride,
+    uint2 tgid, uint tid) {
     constexpr uint THREADS = WM * WN * 32u;
     constexpr uint RM = BM / (WM * 8u);
     constexpr uint RN = BN / (WN * 8u);
@@ -493,8 +440,10 @@ static inline void st_mma_body(
     uint x_fmt = flags & 3u;
     uint o_fmt = (flags >> 2u) & 3u;
     ulong w_base = ulong(batch) * ulong(block) + ulong(first);
-    ulong x_base = ulong(batch) * ulong(rows) * ulong(k);
-    ulong o_base = ulong(batch) * ulong(rows) * ulong(n);
+    ulong x_base = ulong(batch) * ulong(x_b_stride);
+    ulong o_base = ulong(batch) * ulong(o_b_stride);
+    ulong xrs = ulong(x_r_stride);
+    ulong ors = ulong(o_r_stride);
 
     simdgroup_float8x8 acc[RM][RN];
     for (uint mi = 0u; mi < RM; ++mi) {
@@ -509,7 +458,7 @@ static inline void st_mma_body(
     for (uint k0 = 0u; k0 < k; k0 += 32u) {
         float4 xv = float4(0.0f);
         if (r0 + xr < rows) {
-            ulong xoff = x_base + ulong(r0 + xr) * ulong(k) + k0 + xc;
+            ulong xoff = x_base + ulong(r0 + xr) * xrs + k0 + xc;
             if (k0 + xc + 4u <= k) {
                 xv = st_load4_dyn(x, xoff, x_fmt);
             } else {
@@ -605,7 +554,7 @@ static inline void st_mma_body(
         uint lc = (i % COLS4) << 2u;
         if (r0 + lr < rows && n0 + lc < n) {
             float4 v = *reinterpret_cast<const threadgroup float4*>(&sm.out[lr][lc]);
-            ulong dst = o_base + ulong(r0 + lr) * ulong(n) + n0 + lc;
+            ulong dst = o_base + ulong(r0 + lr) * ors + n0 + lc;
             if (n0 + lc + 4u <= n) {
                 st_store4_dyn(out, dst, v, o_fmt);
             } else {
@@ -618,63 +567,44 @@ static inline void st_mma_body(
     }
 }
 
-#define DEFINE_ST_DEC_NT(NAME, FMT)                                                 \
-    kernel void NAME(                                                               \
-        const device uchar* x [[buffer(0)]],                                        \
-        const device uchar* w [[buffer(1)]],                                        \
-        device uchar* out [[buffer(2)]],                                            \
-        constant uint& batches [[buffer(3)]],                                       \
-        constant uint& rows [[buffer(4)]],                                          \
-        constant uint& n [[buffer(5)]],                                             \
-        constant uint& k [[buffer(6)]],                                             \
-        constant uint& block [[buffer(7)]],                                         \
-        constant uint& first [[buffer(8)]],                                         \
-        constant uint& step [[buffer(9)]],                                          \
-        constant uint& flags [[buffer(10)]],                                        \
-        uint2 tgid [[threadgroup_position_in_grid]],                                \
-        uint tid [[thread_index_in_threadgroup]]) {                                 \
-        st_dec_nt_body<FMT>(                                                        \
-            x, w, out, batches, rows, n, k, block, first, step, flags, tgid, tid);  \
+#define ST_KERNEL_PARAMS                                            \
+    const device uchar* x [[buffer(0)]],                            \
+        const device uchar* w [[buffer(1)]],                        \
+        device uchar* out [[buffer(2)]],                            \
+        constant uint& batches [[buffer(3)]],                       \
+        constant uint& rows [[buffer(4)]],                          \
+        constant uint& n [[buffer(5)]],                             \
+        constant uint& k [[buffer(6)]],                             \
+        constant uint& block [[buffer(7)]],                         \
+        constant uint& first [[buffer(8)]],                         \
+        constant uint& step [[buffer(9)]],                          \
+        constant uint& flags [[buffer(10)]],                        \
+        constant uint& x_b_stride [[buffer(11)]],                   \
+        constant uint& x_r_stride [[buffer(12)]],                   \
+        constant uint& o_b_stride [[buffer(13)]],                   \
+        constant uint& o_r_stride [[buffer(14)]],                   \
+        uint2 tgid [[threadgroup_position_in_grid]],                \
+        uint tid [[thread_index_in_threadgroup]]
+
+#define ST_CALL_ARGS                                                \
+    x, w, out, batches, rows, n, k, block, first, step, flags,      \
+        x_b_stride, x_r_stride, o_b_stride, o_r_stride, tgid, tid
+
+#define DEFINE_ST_DEC_NT(NAME, FMT)                                 \
+    kernel void NAME(ST_KERNEL_PARAMS) {                            \
+        st_dec_nt_body<FMT>(ST_CALL_ARGS);                          \
     }
 
-#define DEFINE_ST_DEC_T(NAME, FMT)                                                  \
-    kernel void NAME(                                                               \
-        const device uchar* x [[buffer(0)]],                                        \
-        const device uchar* w [[buffer(1)]],                                        \
-        device uchar* out [[buffer(2)]],                                            \
-        constant uint& batches [[buffer(3)]],                                       \
-        constant uint& rows [[buffer(4)]],                                          \
-        constant uint& n [[buffer(5)]],                                             \
-        constant uint& k [[buffer(6)]],                                             \
-        constant uint& block [[buffer(7)]],                                         \
-        constant uint& first [[buffer(8)]],                                         \
-        constant uint& step [[buffer(9)]],                                          \
-        constant uint& flags [[buffer(10)]],                                        \
-        uint2 tgid [[threadgroup_position_in_grid]],                                \
-        uint tid [[thread_index_in_threadgroup]]) {                                 \
-        threadgroup StDecTSmem sm;                                                  \
-        st_dec_t_body<FMT>(                                                         \
-            sm, x, w, out, batches, rows, n, k, block, first, step, flags, tgid, tid); \
+#define DEFINE_ST_DEC_T(NAME, FMT)                                  \
+    kernel void NAME(ST_KERNEL_PARAMS) {                            \
+        threadgroup StDecTSmem sm;                                  \
+        st_dec_t_body<FMT>(sm, ST_CALL_ARGS);                       \
     }
 
-#define DEFINE_ST_MMA(NAME, SWAPPED, FMT, BM, BN, WM, WN)                           \
-    kernel void NAME(                                                               \
-        const device uchar* x [[buffer(0)]],                                        \
-        const device uchar* w [[buffer(1)]],                                        \
-        device uchar* out [[buffer(2)]],                                            \
-        constant uint& batches [[buffer(3)]],                                       \
-        constant uint& rows [[buffer(4)]],                                          \
-        constant uint& n [[buffer(5)]],                                             \
-        constant uint& k [[buffer(6)]],                                             \
-        constant uint& block [[buffer(7)]],                                         \
-        constant uint& first [[buffer(8)]],                                         \
-        constant uint& step [[buffer(9)]],                                          \
-        constant uint& flags [[buffer(10)]],                                        \
-        uint2 tgid [[threadgroup_position_in_grid]],                                \
-        uint tid [[thread_index_in_threadgroup]]) {                                 \
-        threadgroup StMmaSmem<SWAPPED, BM, BN> sm;                                  \
-        st_mma_body<SWAPPED, FMT, BM, BN, WM, WN>(                                  \
-            sm, x, w, out, batches, rows, n, k, block, first, step, flags, tgid, tid); \
+#define DEFINE_ST_MMA(NAME, SWAPPED, FMT, BM, BN, WM, WN)           \
+    kernel void NAME(ST_KERNEL_PARAMS) {                            \
+        threadgroup StMmaSmem<SWAPPED, BM, BN> sm;                  \
+        st_mma_body<SWAPPED, FMT, BM, BN, WM, WN>(sm, ST_CALL_ARGS); \
     }
 
 DEFINE_ST_DEC_NT(st_dec_nt_f32, 0u)
