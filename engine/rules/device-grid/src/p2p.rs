@@ -83,6 +83,7 @@ tessera_registry::knob_table! {
     kernel "p2p_sum";
     threads = MAX_THREADS as usize, knob 32..=1024;
     grid, knob 1..=128, unset;
+    collect_grid, knob 1..=128, unset;
     min_blocks, knob 1..=16, unset;
     crossover = CROSS[0], knob 0..=MAX_BYTES as u64;
     scatter_crossover = CROSS[1], knob 0..=MAX_BYTES as u64;
@@ -93,6 +94,7 @@ tessera_registry::knob_table! {
 pub(crate) struct P2pKnobs {
     pub threads: u32,
     pub grid: Option<usize>,
+    pub collect_grid: Option<usize>,
     pub min_blocks: Option<usize>,
     pub cross: [usize; 2],
     pub intel_spins: usize,
@@ -106,11 +108,25 @@ pub(crate) fn resolve_knobs(knobs: &Knobs, arch: &str) -> P2pKnobs {
     P2pKnobs {
         threads: local.threads() as u32,
         grid: local.grid(),
+        collect_grid: local.collect_grid(),
         min_blocks: local.min_blocks(),
         cross: [group.crossover(), group.scatter_crossover()],
         intel_spins: local.intel_spins(),
     }
 }
+pub(crate) fn resolved_grids(resolved: &P2pKnobs, units: u32) -> (u32, u32) {
+    let units = units.max(1);
+    let large_grid = resolved.grid.map_or(LARGE_GRID, |g| g as u32).min(units);
+    let collect_grid = resolved
+        .collect_grid
+        .or(resolved.grid)
+        .map_or((units / 2).clamp(LARGE_GRID, COLLECT_GRID_MAX), |g| {
+            g as u32
+        })
+        .min(units);
+    (large_grid, collect_grid)
+}
+
 pub(crate) const LARGE_GRID: u32 = 16;
 const COLLECT_GRID_MAX: u32 = 64;
 const COLLECT_GRID_BYTES: usize = 1 << 20;
@@ -254,6 +270,8 @@ pub struct P2p<D: Device> {
     cross: [usize; 2],
     timeout_ticks: u64,
     schedule: Schedule,
+    has_pdl: bool,
+    pdl: bool,
     timed: bool,
     last: [u64; 2],
     broken: bool,
@@ -314,11 +332,7 @@ where
         let resolved = resolve_knobs(knobs, &ctx.platform().arch);
         let limit = ctx.platform().limits.group_threads as u32;
         let threads = (limit.min(resolved.threads) & !31).max(32);
-        let units = (ctx.platform().units as u32).max(1);
-        let grid_knob = resolved.grid.map(|g| (g as u32).min(units));
-        let large_grid = grid_knob.unwrap_or(LARGE_GRID.min(units));
-        let collect_grid =
-            grid_knob.unwrap_or((units / 2).clamp(LARGE_GRID, COLLECT_GRID_MAX).min(units));
+        let (large_grid, collect_grid) = resolved_grids(&resolved, ctx.platform().units as u32);
         let cross = resolved.cross;
         let (text, flags): (String, &[&str]) = if D::BACKEND == Gpu::Intel {
             (intel_source(), &["-cl-std=CL2.0"])
@@ -456,6 +470,8 @@ where
             cross,
             timeout_ticks,
             schedule: Schedule::Auto,
+            has_pdl: ctx.platform().limits.pdl,
+            pdl: false,
             timed: false,
             last: [0; 2],
             broken: false,
@@ -524,7 +540,7 @@ where
             .u32(self.rank)
             .u32(sched)
             .u64(self.timeout_ticks);
-        self.ctx.programmatic(false);
+        self.ctx.programmatic(self.pdl);
         Ok(self
             .ctx
             .launch(kernel, (grid, 1, 1), (self.threads, 1, 1), 0, &mut args)?)
@@ -748,10 +764,6 @@ where
         Ok(true)
     }
 
-    fn carries(&self, wire: DType) -> bool {
-        matches!(wire, DType::F32 | DType::Bf16 | DType::F16 | DType::Fp8)
-    }
-
     fn gather(
         &mut self,
         from: u64,
@@ -763,6 +775,14 @@ where
         self.gather_typed(from, to, part, total, rows, false)
     }
 
+    fn carries(&self, wire: DType) -> bool {
+        matches!(wire, DType::F32 | DType::Bf16 | DType::F16 | DType::Fp8)
+    }
+
+    fn gather_parts(&mut self, op: tessera_run::GatherOp<'_>) -> Result<bool, tessera_run::Error> {
+        self.gather_typed(op.from, op.to, op.part, op.total, op.rows, op.bf16)
+    }
+
     fn gather_bf16(
         &mut self,
         from: u64,
@@ -772,10 +792,6 @@ where
         rows: usize,
     ) -> Result<bool, tessera_run::Error> {
         self.gather_typed(from, to, part, total, rows, true)
-    }
-
-    fn gather_parts(&mut self, op: tessera_run::GatherOp<'_>) -> Result<bool, tessera_run::Error> {
-        self.gather_typed(op.from, op.to, op.part, op.total, op.rows, op.bf16)
     }
 
     fn reduce_scatter(&mut self, op: tessera_run::SliceOp) -> Result<bool, tessera_run::Error> {
@@ -826,6 +842,10 @@ where
 
     fn capturable(&self) -> bool {
         true
+    }
+
+    fn set_pdl(&mut self, on: bool) {
+        self.pdl = on && self.has_pdl;
     }
 
     fn check(&mut self) -> Result<(), tessera_run::Error> {

@@ -4,7 +4,7 @@ use crate::arx::{
 };
 use crate::p2p::{
     CROSS, CROSSOVER, LARGE_GRID, SLOT_BYTES, Schedule, ack_offset, area_bytes, intel_source, pick,
-    resolve_knobs as p2p_resolve_knobs, source, spin_limit, wire_bytes,
+    resolve_knobs as p2p_resolve_knobs, resolved_grids, source, spin_limit, wire_bytes,
 };
 use tessera_device::{Backend, Options, flatten};
 use tessera_lower::Knobs;
@@ -96,6 +96,7 @@ fn collective_chip_scoping() {
         "grid_sum:share=4,chip=sm_121",
         "p2p_sum:threads=128,chip=sm_121",
         "p2p_sum:grid=8,chip=sm_121",
+        "p2p_sum:collect_grid=48,chip=sm_121",
         "p2p_sum:min_blocks=4,chip=sm_121",
         "arx_sum:single_cta_bytes=32768,chip=sm_121",
         "arx_sum:max_grid=24,chip=sm_121",
@@ -125,12 +126,22 @@ fn collective_chip_scoping() {
         p2p_resolve_knobs(&knobs, "sm_120"),
     );
     assert_eq!(
-        (p2p_a.threads, p2p_a.grid, p2p_a.min_blocks),
-        (128, Some(8), Some(4)),
+        (
+            p2p_a.threads,
+            p2p_a.grid,
+            p2p_a.collect_grid,
+            p2p_a.min_blocks
+        ),
+        (128, Some(8), Some(48), Some(4)),
     );
     assert_eq!(
-        (p2p_b.threads, p2p_b.grid, p2p_b.min_blocks),
-        (256, None, None),
+        (
+            p2p_b.threads,
+            p2p_b.grid,
+            p2p_b.collect_grid,
+            p2p_b.min_blocks
+        ),
+        (256, None, None, None),
     );
     assert_eq!((p2p_a.cross, p2p_b.cross), (CROSS, CROSS));
     assert_eq!(
@@ -228,4 +239,36 @@ fn spin_units_backend_split() {
         240_000_000,
         "tick budget scales with ticks"
     );
+}
+
+#[test]
+fn p2p_grid_and_packer() {
+    let mut k = Knobs::default();
+    let d = p2p_resolve_knobs(&k, "sm_120");
+    assert_eq!(resolved_grids(&d, 188), (LARGE_GRID, 64));
+    assert_eq!(resolved_grids(&d, 48), (LARGE_GRID, 24));
+    assert_eq!(resolved_grids(&d, 8), (8, 8));
+
+    // Legacy `grid` override caps both all-reduce and collective paths.
+    k.parse("p2p_sum:grid=10").unwrap();
+    let g_only = p2p_resolve_knobs(&k, "sm_120");
+    assert_eq!(resolved_grids(&g_only, 188), (10, 10));
+
+    // Explicit `collect_grid` overrides `grid` for reduce-scatter / gather-rows.
+    k.parse("p2p_sum:collect_grid=48").unwrap();
+    let both = p2p_resolve_knobs(&k, "sm_120");
+    assert_eq!(resolved_grids(&both, 188), (10, 48));
+    assert_eq!(resolved_grids(&both, 32), (10, 32));
+
+    // CUDA/ROCm P2P kernels must keep the shared exact `prim::pack_fp8_blk`.
+    let flat = flatten(
+        "p2p.kernel",
+        &source(),
+        &|_| None,
+        &Options::plain(Backend::Cuda),
+    )
+    .unwrap();
+    assert!(flat.text.contains("using prim::pack_fp8_blk;"));
+    let bits = (598.5_f32 / 448.0_f32).to_bits();
+    assert_eq!(((bits + 0xFFFF) >> 16) as u16, 0x3FAB);
 }

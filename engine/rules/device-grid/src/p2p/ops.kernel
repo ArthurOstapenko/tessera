@@ -3,8 +3,9 @@
 #define H16_MAX_FLOATS ((8u << 20) - 16u)
 #define FP8_MAX_FLOATS (14u << 20)
 #define MAX_BYTES ((ulong)MAX_FLOATS * (ulong)4)
-#define FP8_SCALE_OFF ((ulong)FP8_MAX_FLOATS)
-#define FP8_TAIL_OFF (FP8_SCALE_OFF + (ulong)(FP8_MAX_FLOATS / 16u) * (ulong)2)
+#define FP8_CHUNK_BYTES ((ulong)1152)
+#define FP8_SCALE_OFF ((ulong)1024)
+#define FP8_TAIL_OFF ((ulong)(FP8_MAX_FLOATS / 1024u) * FP8_CHUNK_BYTES)
 #define SLOT_BYTES (MAX_BYTES + (ulong)4096)
 #define RING 4u
 #define CNT_STRIDE (MAX_RANKS + 2u)
@@ -64,58 +65,48 @@ P2P_FN P2P_GLOBAL ulong* ack_of(ulong area, uint nr, uint peer) {
 }
 
 P2P_FN Fp8Blk load_fp8_blk(ulong slot_ptr, uint b) {
+    ulong p = slot_ptr + ((ulong)(b >> 6) * FP8_CHUNK_BYTES);
+    uint i = b & 63u;
     Fp8Blk blk;
-    blk.q = load_u4_at(slot_ptr, b);
-    blk.s = load_u16_at(slot_ptr + FP8_SCALE_OFF, b);
+    blk.q = load_u4_at(p, i);
+    blk.s = load_u16_at(p + FP8_SCALE_OFF, i);
     return blk;
 }
 
 P2P_FN void store_fp8_blk(ulong remote, uint b, Fp8Blk blk) {
-    store_u4_at(remote, b, blk.q);
-    store_u16_at(remote + FP8_SCALE_OFF, b, blk.s);
+    ulong p = remote + ((ulong)(b >> 6) * FP8_CHUNK_BYTES);
+    uint i = b & 63u;
+    store_u4_at(p, i, blk.q);
+    store_u16_at(p + FP8_SCALE_OFF, i, blk.s);
 }
 
 #ifdef P2P_INTEL
 static inline void store_fp8_pair(ulong remote, uint p, Fp8Blk b0, Fp8Blk b1) {
-    ((__global uint4*)remote)[p << 1] = b0.q;
-    ((__global uint4*)remote)[(p << 1) + 1u] = b1.q;
+    ulong ch = remote + ((ulong)(p >> 5) * FP8_CHUNK_BYTES);
+    uint i = p & 31u;
+    ((__global uint4*)ch)[i << 1] = b0.q;
+    ((__global uint4*)ch)[(i << 1) + 1u] = b1.q;
     // Pack two scales per uint into one 64-byte line.
-    ((__global uint*)(remote + FP8_SCALE_OFF))[p] = (uint)b0.s | ((uint)b1.s << 16);
+    ((__global uint*)(ch + FP8_SCALE_OFF))[i] = (uint)b0.s | ((uint)b1.s << 16);
 }
 static inline Fp8Blk load_fp8_local(ulong slot_ptr, uint b) { return load_fp8_blk(slot_ptr, b); }
 static inline void store_fp8_local(ulong slot_ptr, uint b, Fp8Blk blk) { store_fp8_blk(slot_ptr, b, blk); }
 #else
 TESSERA_FN Fp8Blk load_fp8_local(u64 slot_ptr, u32 b) {
-    uint4 q = reinterpret_cast<const uint4*>(slot_ptr)[b];
-    u16 s = reinterpret_cast<const u16*>(slot_ptr + FP8_SCALE_OFF)[b];
+    u64 p = slot_ptr + (u64(b >> 6) * FP8_CHUNK_BYTES);
+    u32 i = b & 63u;
+    uint4 q = reinterpret_cast<const uint4*>(p)[i];
+    u16 s = reinterpret_cast<const u16*>(p + FP8_SCALE_OFF)[i];
     return {q, s};
 }
 
 TESSERA_FN void store_fp8_local(u64 slot_ptr, u32 b, Fp8Blk blk) {
-    reinterpret_cast<uint4*>(slot_ptr)[b] = blk.q;
-    reinterpret_cast<u16*>(slot_ptr + FP8_SCALE_OFF)[b] = blk.s;
+    u64 p = slot_ptr + (u64(b >> 6) * FP8_CHUNK_BYTES);
+    u32 i = b & 63u;
+    reinterpret_cast<uint4*>(p)[i] = blk.q;
+    reinterpret_cast<u16*>(p + FP8_SCALE_OFF)[i] = blk.s;
 }
 #endif
-
-P2P_FN void load_blk4(
-    ulong p, uint b, bool al, bool io_bf16,
-    float4* v0, float4* v1, float4* v2, float4* v3) {
-    uint j = b << 2;
-    *v0 = load_io4(p, j, al, io_bf16);
-    *v1 = load_io4(p, j + 1u, al, io_bf16);
-    *v2 = load_io4(p, j + 2u, al, io_bf16);
-    *v3 = load_io4(p, j + 3u, al, io_bf16);
-}
-
-P2P_FN void store_blk4(
-    ulong p, uint b, bool al, bool io_bf16,
-    float4 v0, float4 v1, float4 v2, float4 v3) {
-    uint j = b << 2;
-    store_io4(p, j, v0, al, io_bf16);
-    store_io4(p, j + 1u, v1, al, io_bf16);
-    store_io4(p, j + 2u, v2, al, io_bf16);
-    store_io4(p, j + 3u, v3, al, io_bf16);
-}
 
 P2P_FN void store_fp8_out(Fp8Blk blk, ulong dst, uint b, bool aligned_dst, bool io_bf16) {
     float4 v0, v1, v2, v3;
@@ -144,13 +135,14 @@ P2P_FN Fp8Blk add_fp8_one(
 
 P2P_FN Fp8Blk fin_fp8_one(
     ulong p0, ulong p1, ulong src, uint b, bool aligned_src, bool io_bf16) {
-    float4 a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3;
+    float4 a0, a1, a2, a3, t0, t1, t2, t3;
+    Fp8Blk f0 = load_fp8_blk(p0, b);
+    Fp8Blk f1 = load_fp8_blk(p1, b);
     load_blk4(src, b, aligned_src, io_bf16, &a0, &a1, &a2, &a3);
-    unpack_fp8_ptr(load_fp8_blk(p0, b), &b0, &b1, &b2, &b3);
-    unpack_fp8_ptr(load_fp8_blk(p1, b), &c0, &c1, &c2, &c3);
-    return pack_fp8_blk(
-        add4(add4(a0, b0), c0), add4(add4(a1, b1), c1),
-        add4(add4(a2, b2), c2), add4(add4(a3, b3), c3));
+    unpack_fp8_ptr(f0, &t0, &t1, &t2, &t3);
+    a0 = add4(a0, t0); a1 = add4(a1, t1); a2 = add4(a2, t2); a3 = add4(a3, t3);
+    unpack_fp8_ptr(f1, &t0, &t1, &t2, &t3);
+    return pack_fp8_blk(add4(a0, t0), add4(a1, t1), add4(a2, t2), add4(a3, t3));
 }
 
 P2P_W_TMPL
@@ -190,7 +182,7 @@ P2P_FN void cta_slice(
 #ifdef P2P_INTEL
     uint fp8_al = (len >= blocks * 128u) ? 128u : ((len >= blocks * 8u) ? 8u : 4u);
 #else
-    uint fp8_al = (len >= blocks * 32u) ? 32u : 4u;
+    uint fp8_al = (len >= blocks * 256u) ? 256u : ((len >= blocks * 32u) ? 32u : 4u);
 #endif
     uint al = (P2P_W_VAL == WIRE_FP8) ? fp8_al : 2u;
     uint per = ((len + blocks - 1u) / blocks + (al - 1u)) & ~(al - 1u);
@@ -598,8 +590,11 @@ P2P_FN void finish_chunk(
         if (is_last_chunk) {
 #ifdef P2P_CPP
             prim::timing_end(timing_of(seq_ptr));
-#endif
+            prim::store_release_gpu64(seq_ptr, seq + 1ull);
+            TESSERA_PDL_GO();
+#else
             store_rel_sys(seq_ptr, seq + (ulong)1);
+#endif
         }
         for (uint k = 1u; k < nr; k++) {
             uint peer = (me + k) % nr;
@@ -746,7 +741,7 @@ P2P_FN void rs_finish(
         for (u32 b = (lo4 >> 2) + tid; b < (hi4 >> 2); b += nt) {
             Fp8Blk f = fin_fp8_one(peer0, peer1, src, b, aligned_src, io_bf16);
             store_fp8_blk(rem1, b, f);
-            store_fp8_blk(self_slot, b, f);
+            store_fp8_local(self_slot, b, f);
             store_fp8_out(f, dst, b, aligned_dst, io_bf16);
         }
 #endif
@@ -921,7 +916,7 @@ P2P_FN void ag_copy(
 #endif
 
 P2P_W_TMPL
-P2P_FN bool rs_ag_4(
+P2P_NOINLINE bool rs_ag_4(
     P2P_GLOBAL const ulong* areas, P2P_GLOBAL uint* ci, ulong mine, ulong seq,
     uint me, uint nr, ulong src, ulong dst_buf,
     uint n, uint vec4s, uint blocks, bool aligned_src, bool aligned_dst, bool io_bf16
@@ -929,7 +924,7 @@ P2P_FN bool rs_ag_4(
 #ifdef P2P_INTEL
     uint fp8_al = (vec4s >= 512u) ? 128u : ((vec4s >= 32u) ? 8u : 4u);
 #else
-    uint fp8_al = (vec4s >= 128u) ? 32u : 4u;
+    uint fp8_al = (vec4s >= 1024u) ? 256u : ((vec4s >= 128u) ? 32u : 4u);
 #endif
     uint al = (P2P_W_VAL == WIRE_FP8) ? fp8_al : 2u;
     uint mask = ~(al - 1u);

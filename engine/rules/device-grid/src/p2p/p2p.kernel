@@ -183,6 +183,47 @@ TESSERA_FN void store_peer4(u64 slot_ptr, u32 j, float4 v) {
         store_vec4(reinterpret_cast<float*>(slot_ptr) + j * 4, v);
 }
 
+TESSERA_FN void load_blk4(
+    ulong p, uint b, bool al, bool io_bf16,
+    float4* v0, float4* v1, float4* v2, float4* v3) {
+    if (io_bf16 && (p & 15ull) == 0ull) {
+        const uint4* q = reinterpret_cast<const uint4*>(p) + (b << 1);
+        uint4 a = q[0], c = q[1];
+        *v0 = make_float4(prim::from_bits(a.x << 16), prim::from_bits(a.x & 0xFFFF0000u),
+                          prim::from_bits(a.y << 16), prim::from_bits(a.y & 0xFFFF0000u));
+        *v1 = make_float4(prim::from_bits(a.z << 16), prim::from_bits(a.z & 0xFFFF0000u),
+                          prim::from_bits(a.w << 16), prim::from_bits(a.w & 0xFFFF0000u));
+        *v2 = make_float4(prim::from_bits(c.x << 16), prim::from_bits(c.x & 0xFFFF0000u),
+                          prim::from_bits(c.y << 16), prim::from_bits(c.y & 0xFFFF0000u));
+        *v3 = make_float4(prim::from_bits(c.z << 16), prim::from_bits(c.z & 0xFFFF0000u),
+                          prim::from_bits(c.w << 16), prim::from_bits(c.w & 0xFFFF0000u));
+        return;
+    }
+    uint j = b << 2;
+    *v0 = load_io4(p, j, al, io_bf16);
+    *v1 = load_io4(p, j + 1u, al, io_bf16);
+    *v2 = load_io4(p, j + 2u, al, io_bf16);
+    *v3 = load_io4(p, j + 3u, al, io_bf16);
+}
+
+TESSERA_FN void store_blk4(
+    ulong p, uint b, bool al, bool io_bf16,
+    float4 v0, float4 v1, float4 v2, float4 v3) {
+    if (io_bf16 && (p & 15ull) == 0ull) {
+        uint4* q = reinterpret_cast<uint4*>(p) + (b << 1);
+        q[0] = make_uint4(prim::to_bf16x2(v0.x, v0.y), prim::to_bf16x2(v0.z, v0.w),
+                          prim::to_bf16x2(v1.x, v1.y), prim::to_bf16x2(v1.z, v1.w));
+        q[1] = make_uint4(prim::to_bf16x2(v2.x, v2.y), prim::to_bf16x2(v2.z, v2.w),
+                          prim::to_bf16x2(v3.x, v3.y), prim::to_bf16x2(v3.z, v3.w));
+        return;
+    }
+    uint j = b << 2;
+    store_io4(p, j, v0, al, io_bf16);
+    store_io4(p, j + 1u, v1, al, io_bf16);
+    store_io4(p, j + 2u, v2, al, io_bf16);
+    store_io4(p, j + 3u, v3, al, io_bf16);
+}
+
 // Spins in thread 0 until `*p >= want`.
 TESSERA_FN bool spin_ge(const u64* p, u64 want, u64 deadline, u32* fault, int* stop) {
     if (prim::leader_thread()) {
@@ -196,7 +237,7 @@ TESSERA_FN bool spin_ge(const u64* p, u64 want, u64 deadline, u32* fault, int* s
                 *stop = 1;
                 break;
             }
-            prim::pause();
+            if (spin >= 4096u) prim::pause();
         }
     }
     prim::block_sync();
@@ -209,6 +250,7 @@ TESSERA_FN bool last_cta(u32* cnt) {
     if constexpr (SYS) prim::fence_sys();
     else __threadfence();
     prim::block_sync();
+    if (prim::blocks() == 1u) return true;
     __shared__ int is_last;
     if (prim::leader_thread()) {
         u32 prev = prim::fetch_add_gpu(cnt, 1u);
@@ -234,7 +276,7 @@ TESSERA_FN bool p2p_begin(u32* fault, u64* seq_ptr, u64 timeout_ticks, u64& base
     deadline = 0ull;
     if (prim::leader_thread()) {
         stop = (*static_cast<volatile u32*>(fault) != 0) ? 1 : 0;
-        seq_s = prim::load_acquire_sys(seq_ptr);
+        seq_s = prim::load_acquire_gpu64(seq_ptr);
         if (timeout_ticks != 0) deadline = prim::clock_ticks() + timeout_ticks;
     }
     prim::block_sync();

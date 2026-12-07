@@ -307,6 +307,26 @@ static inline void store_io1(ulong ptr, uint idx, float v, bool io_bf16) {
     else ((__global float*)ptr)[idx] = v;
 }
 
+static inline void load_blk4(
+    ulong p, uint b, bool al, bool io_bf16,
+    float4* v0, float4* v1, float4* v2, float4* v3) {
+    uint j = b << 2;
+    *v0 = load_io4(p, j, al, io_bf16);
+    *v1 = load_io4(p, j + 1u, al, io_bf16);
+    *v2 = load_io4(p, j + 2u, al, io_bf16);
+    *v3 = load_io4(p, j + 3u, al, io_bf16);
+}
+
+static inline void store_blk4(
+    ulong p, uint b, bool al, bool io_bf16,
+    float4 v0, float4 v1, float4 v2, float4 v3) {
+    uint j = b << 2;
+    store_io4(p, j, v0, al, io_bf16);
+    store_io4(p, j + 1u, v1, al, io_bf16);
+    store_io4(p, j + 2u, v2, al, io_bf16);
+    store_io4(p, j + 3u, v3, al, io_bf16);
+}
+
 static inline float4 load_peer4(ulong slot_ptr, uint j, const uint wire) {
     if (wire == WIRE_BF16) return unpack_bf16x4(((__global const uint2*)slot_ptr)[j]);
     if (wire == WIRE_FP16) return unpack_fp16x4(((__global const uint2*)slot_ptr)[j]);
