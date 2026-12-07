@@ -156,10 +156,9 @@ fn opencl_intrinsic(i: Intrinsic) -> String {
             "#define f_sfield(w, l, n) ((float)(((int)((u32)(w) << (32u - (l) - (n)))) >> (32u - (n))))\n"
         }
         Intrinsic::F16 => "#define f_f16(w, l) ((float)as_half((u16)f_field(w, l, 16)))\n",
-        Intrinsic::E4M3 => {
-            return widen("f_e4m3_bits", 4, 3)
-                + "#define f_e4m3(w, l) f_e4m3_bits(f_field(w, l, 8))\n";
-        }
+        Intrinsic::E4M3 => OPENCL_E4M3,
+        Intrinsic::E2M1 => OPENCL_E2M1,
+        Intrinsic::RoundF16 => OPENCL_ROUND_F16,
         Intrinsic::Bf16Pair => {
             return pair_bits("as_uint") + "#define f_bf16_pair(hi, lo) f_pair_bf16(hi, lo)\n";
         }
@@ -373,6 +372,32 @@ const CUDA_COS: &str = "f_fn float f_trig(float ang, int want_sin) {
     return neg ? (0.0f - v) : v;
 }
 #define f_cos(x) f_trig(x, 0)
+";
+
+/// OpenCL branchless E4M3 decode via native `half`.
+const OPENCL_E4M3: &str = "f_fn float f_e4m3_bits(u32 x) {
+    u32 s = (x & 0x80u) << 8;
+    u32 m = x & 0x7fu;
+    half norm = as_half((u16)(s | ((m << 7) + 0x2000u)));
+    half sub = as_half((u16)(s | 0x1800u)) * (half)m;
+    return (float)(m < 8u ? sub : norm);
+}
+#define f_e4m3(w, l) f_e4m3_bits(f_field(w, l, 8))
+";
+
+/// OpenCL 16-entry constant table for E2M1 nibbles.
+const OPENCL_E2M1: &str = "__constant float f_e2m1_lut[16] = {
+    0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+    -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
+};
+#define f_e2m1(w, l) f_e2m1_lut[f_field(w, l, 4)]
+";
+
+/// OpenCL native `half` cast for `round_f16`.
+const OPENCL_ROUND_F16: &str = "f_fn float f_rounded_f16(float x) {
+    return (float)convert_half_rte(clamp(x, -65504.0f, 65504.0f));
+}
+#define f_round_f16(x) f_rounded_f16(x)
 ";
 
 /// `f_{call}(x)` by soft rounding, or native HIP/CUDA text.

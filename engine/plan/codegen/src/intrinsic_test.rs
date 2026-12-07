@@ -119,6 +119,58 @@ fn zero4_initializes() {
     assert!(wgsl.contains("var o: vec4<f32> = vec4<f32>();"), "{wgsl}");
 }
 
+/// Xe2 gets native `half` and table text for OpenCL.
+#[test]
+fn opencl_native_intrinsics() {
+    let e4m3 = call(Intrinsic::E4M3).text().render(Dialect::OpenCl);
+    assert!(
+        e4m3.contains("half norm = as_half((u16)(s | ((m << 7) + 0x2000u)));"),
+        "{e4m3}"
+    );
+    assert!(e4m3.contains("half sub = as_half((u16)(s | 0x1800u)) * (half)m;"));
+    assert!(e4m3.contains("#define f_e4m3(w, l) f_e4m3_bits(f_field(w, l, 8))"));
+    assert!(!e4m3.contains("ex == 0u"));
+    let e2m1 = call(Intrinsic::E2M1).text().render(Dialect::OpenCl);
+    assert!(e2m1.contains("__constant float f_e2m1_lut[16]"), "{e2m1}");
+    assert!(e2m1.contains("#define f_e2m1(w, l) f_e2m1_lut[f_field(w, l, 4)]"));
+    let round = call(Intrinsic::RoundF16).text().render(Dialect::OpenCl);
+    assert!(
+        round.contains("return (float)convert_half_rte(clamp(x, -65504.0f, 65504.0f));"),
+        "{round}"
+    );
+    let exp = call(Intrinsic::Exp).text().render(Dialect::OpenCl);
+    assert!(exp.contains("#define f_exp(x) exp(x)"));
+}
+
+/// OpenCL half decode matches widen on all 256 bytes.
+#[test]
+fn opencl_e4m3_exact() {
+    for byte in 0u8..=255 {
+        let x = u32::from(byte);
+        let ex = (x >> 3) & 15;
+        let mn = x & 7;
+        let mag = match ex == 0 {
+            true => mn as f32 * 0.001953125,
+            false => f32::from_bits(((ex + 120) << 23) | (mn << 20)),
+        };
+        let want = match x & 128 != 0 {
+            true => -mag,
+            false => mag,
+        };
+        let s = (x & 0x80) << 8;
+        let m = x & 0x7f;
+        let norm = f32::from(tessera_graph::F16((s | ((m << 7) + 0x2000)) as u16));
+        let sub = f32::from(tessera_graph::F16((s | 0x1800) as u16)) * (m as f32);
+        let got = if m < 8 { sub } else { norm };
+        assert_eq!(got.to_bits(), want.to_bits(), "byte {byte:#x}");
+        let refv = f32::from(tessera_graph::E4M3(byte));
+        // GPUs decode 0x7F/0xFF to 480. Host NaNs.
+        if !refv.is_nan() {
+            assert_eq!(got, refv, "byte {byte:#x}");
+        }
+    }
+}
+
 #[test]
 fn hip_fast_intrinsics() {
     let exp = call(Intrinsic::Exp).text().render(Dialect::Cuda);
