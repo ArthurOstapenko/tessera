@@ -762,3 +762,31 @@ fn masked_topk_plans() {
     let mut aw = |r| af(ca.wanting(&g, 0, rw(&g, r), sz, &[], &da).unwrap().0);
     assert_eq!((aw(Keys), aw(Tokens)), (("allow", "f32"), ("allow", "f32")));
 }
+
+#[test]
+fn qwen4_route_gemv() {
+    let mut c = qwen4_exp::Config::qwen4_35b_a3b(1, 2048);
+    (c.stack.layers, c.layers) = (2, c.layers[..2].to_vec());
+    let g = qwen4_exp::stepper::<RotatedMoe>(&c);
+    let mut plat = Platform {
+        backend: "rocm".into(),
+        arch: "gfx1151".into(),
+        units: 40,
+        ..Default::default()
+    };
+    (plat.limits.lanes, plat.limits.group_bytes) = (32, 64 << 10);
+    let dev = Device::guess(&Settings::default())
+        .on(plat)
+        .pinned(Pins::all(BF16_FORM));
+    let p = lower(&g, 0, &[(Seqs, 1), (Rows, 1), (Context, 2048)], &dev).unwrap();
+    let n = |k| count(&p, k);
+    assert_eq!(
+        [
+            n("rocm_route_gemv"),
+            n("rocm_moe_route"),
+            n("lane_softmax"),
+            n("rocm_bf16_multi_narrow")
+        ],
+        [2, 0, 0, 4]
+    );
+}

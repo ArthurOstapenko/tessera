@@ -349,13 +349,14 @@ fn route_gated(
     norm_topk_prob: bool,
 ) -> ([Tensor; 2], Tensor) {
     let scores = h.matmul(router);
-    let gate = h.matmul(scale).act(Act::Sigmoid);
+    let scale_raw = h.matmul(scale);
     let probs = scores.softmax();
     let ids = probs.top_k(TopK);
     let mut gates = probs.take(&ids);
     if norm_topk_prob {
         gates = gates.unit_sum();
     }
+    let gate = scale_raw.act(Act::Sigmoid);
     ([ids, gates], gate)
 }
 

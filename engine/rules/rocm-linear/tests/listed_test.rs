@@ -320,3 +320,106 @@ fn rocm_listed_grp_parity() {
         }
     }
 }
+
+#[test]
+fn rocm_route_gemv_parity() {
+    use tessera_graph::DimName::{Experts, Hidden, TopK};
+    use tessera_lower::Weight;
+    use tessera_trace::{Linear, Weights};
+
+    let dev = Device::default()
+        .on(rdna35_plat())
+        .pinned(Pins::all(BF16_FORM));
+    let gpu = (picked() == Some(Backend::Rocm))
+        .then(|| runs().into_iter().find(|s| s.gpu() == Some(Backend::Rocm)))
+        .flatten();
+    let mut rng = Noise(91);
+    for (rows, experts, hidden, top_k, scaled) in [
+        (1usize, 256usize, 2048usize, 8usize, true),
+        (4, 256, 2048, 8, true),
+        (1, 128, 1024, 4, false),
+    ] {
+        let m = Model::new(vec![
+            Dim::fixed(Rows, rows as u64),
+            Dim::fixed(Hidden, hidden as u64),
+            Dim::fixed(Experts, experts as u64),
+            Dim::fixed(TopK, top_k as u64),
+        ]);
+        let [h] = m.entry(
+            EntryKind::Step,
+            [Port {
+                role: Role::Tokens,
+                ty: TensorType::new([Rows, Hidden], DType::F32),
+            }],
+        );
+        let router = Linear::declare(
+            &m,
+            &mut vec![PathSeg::Field("router".into())],
+            &[Hidden.into(), Experts.into()],
+        );
+        let scale = scaled.then(|| {
+            Linear::declare(
+                &m,
+                &mut vec![PathSeg::Field("scale".into())],
+                &[Hidden.into(), 1u64.into()],
+            )
+        });
+        let (scores, sr) = (h.matmul(&router), scale.as_ref().map(|s| h.matmul(s)));
+        let probs = scores.softmax();
+        let ids = probs.top_k(TopK);
+        let gates = probs.take(&ids).unit_sum();
+        let rg = match sr {
+            Some(s) => {
+                let g_out = s.expand(1, TopK).mul(&gates);
+                m.finish([
+                    (Role::Logits, &gates),
+                    (Role::Tokens, &ids),
+                    (Role::Logits, &g_out),
+                ])
+            }
+            None => m.finish([(Role::Logits, &gates), (Role::Tokens, &ids)]),
+        };
+        let plan = lower(&rg, 0, &[], &dev).unwrap();
+        let names: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+        assert_eq!(
+            plan.steps[0].kernel.name(),
+            "rocm_route_gemv",
+            "names={names:?}"
+        );
+        assert!(!names.contains(&"rocm_gemv_bf16"), "names={names:?}");
+        let Some(settings) = gpu.as_ref() else {
+            continue;
+        };
+        let live_dev = Device::guess(settings).pinned(Pins::all(BF16_FORM));
+        let lp = lower(&rg, 0, &[], &live_dev).unwrap();
+        assert_eq!(lp.steps[0].kernel.name(), "rocm_route_gemv");
+        assert!(!lp.steps.iter().any(|s| s.kernel.name() == "rocm_gemv_bf16"));
+        let mut runner = open(lp, settings).unwrap();
+        let mut load = |id: u32, shape: Vec<usize>| {
+            let n: usize = shape.iter().product();
+            let b = BF16_FORM.pack(&(0..n).map(|_| rng.draw() * 0.4).collect::<Vec<_>>());
+            runner
+                .load_weight(id, &Weight::Packed(BF16_FORM, b.clone()))
+                .unwrap();
+            Tensor::f32(shape, BF16_FORM.unpack_all(&b))
+        };
+        let mut w_refs = vec![load(0, vec![experts, hidden])];
+        if scaled {
+            w_refs.push(load(1, vec![1, hidden]));
+        }
+        let x = Tensor::f32(
+            vec![rows, hidden],
+            (0..rows * hidden).map(|_| rng.draw() * 0.4).collect(),
+        );
+        let want = tessera_interp::run(&rg, &w_refs, 0, std::slice::from_ref(&x)).unwrap();
+        let got = runner.run(&[x.view()]).unwrap();
+        assert_eq!(
+            got[1].view().to_u32().unwrap(),
+            want[1].view().to_u32().unwrap()
+        );
+        assert!(max_abs_diff(got[0].floats().unwrap(), want[0].floats().unwrap()) < 1e-4);
+        if scaled {
+            assert!(max_abs_diff(got[2].floats().unwrap(), want[2].floats().unwrap()) < 1e-4);
+        }
+    }
+}
