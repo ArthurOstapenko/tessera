@@ -8,7 +8,7 @@ use tessera_gpukit::platform::{Asked, Platform};
 use tessera_graph::DimName::{self, Context, HeadDim, Heads, KvHeads, Picks, Rows, Seqs};
 use tessera_graph::{DType, Dim, EntryKind, Graph, Mask, PathSeg, Port, Qsa, Role, TensorType};
 use tessera_interp::{Store, Tensor, run, run_kept};
-use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, Load as Stored};
+use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, INT4_FORM, Load as Stored};
 use tessera_lower::kept::{self, Layout};
 use tessera_lower::{Compute, Device, Limits, Pins, Settings, lower};
 use tessera_run::open;
@@ -523,6 +523,13 @@ fn qsa_dense_declines() {
     )
     .unwrap();
     assert!(!has_step(&p_exact, "fast_qsa_dense_attend"));
+
+    // Paged int4 KV must decline, not read a widened copy.
+    let pins_i4 = pins_with(F32_FORM, INT4_FORM);
+    let dev_i4 = cuda_device(&kept::PAGED16, pins_i4, Compute::Bf16);
+    let sizes = [(Seqs, 1), (Context, 2048), (Rows, 2048)];
+    let p_i4 = lower(&g_ok, 0, &sizes, &dev_i4).unwrap();
+    assert!(!has_step(&p_i4, "fast_qsa_dense_attend"));
 
     // rows < min_rows (16) must decline.
     for rows in [1u64, 8] {

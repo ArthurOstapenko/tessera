@@ -3,7 +3,7 @@
 use crate::decode::{kept_mode, kv_kept_layout};
 use tessera_device::{Backend, cuda_rule, io_defs, needs};
 use tessera_graph::{DimName, Mask, Op, Order};
-use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, plain};
+use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, kv_read};
 use tessera_lower::kept::{self, Layout};
 use tessera_lower::module::Target;
 use tessera_lower::{
@@ -371,7 +371,8 @@ fn check_qsa_dense(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     if !plain_io(q_form) || !plain_io(y_form) {
         return Some(Err("qsa dense query and output require f32 or bf16".into()));
     }
-    let (kv_form, vf) = (plain(tree.node(k).form), plain(tree.node(v).form).name());
+    let kv_form = kv_read(tree.node(k).form);
+    let vf = kv_read(tree.node(v).form).name();
     if vf != kv_form.name() {
         return Some(Err(format!(
             "key form {} and value form {vf} differ",
