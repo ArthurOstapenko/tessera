@@ -1,0 +1,61 @@
+// Intel uint4 pair loop bodies for the wire arms.
+#ifdef P2P_INTEL
+// Strided uint4 pair loop shared by the Intel wire arms.
+#define P2P_U4_PAIRS(lo, hi, t, n, one, pair) do { \
+    uint p0_ = ((lo) & 1u) ? ((lo) + 1u) : (lo); \
+    uint p1_ = (hi) & ~1u; \
+    if ((lo) < (hi) && ((lo) & 1u) != 0u && (t) == 0u) one(lo); \
+    for (uint q_ = ((p0_ >> 1) + (t)); q_ < (p1_ >> 1); q_ += (n)) pair(q_); \
+    if ((p1_) < (hi) && (p1_) >= (p0_) && (t) == 0u) one(p1_); \
+} while (0)
+
+// rs_send pair body: same rounding order as scalar rs_send_one.
+#define P2P_RS_SEND_ONE(j) rs_send_one(remote, peer, src, (j), aligned_src, io_bf16, wire)
+#define P2P_RS_SEND_PAIR(q) do { \
+    uint j = (q) << 1; \
+    uint4 raw = load_u4_at(peer, q); \
+    uint2 w0 = pack_wire4(add4( \
+        round_wire4(load_io4(src, j, aligned_src, io_bf16), wire), \
+        unpack_wire4(((uint2)(raw.x, raw.y)), wire)), wire); \
+    uint2 w1 = pack_wire4(add4( \
+        round_wire4(load_io4(src, j + 1u, aligned_src, io_bf16), wire), \
+        unpack_wire4(((uint2)(raw.z, raw.w)), wire)), wire); \
+    store_u4_at(remote, q, u4_of(w0.x, w0.y, w1.x, w1.y)); \
+} while (0)
+
+// rs_finish pair body: same rounding order as scalar rs_fin_one.
+#define P2P_RS_FIN_ONE(j) \
+    rs_fin_one(rem1, self_slot, peer0, peer1, src, dst, (j), aligned_src, aligned_dst, io_bf16, wire)
+#define P2P_RS_FIN_PAIR(q) do { \
+    uint j = (q) << 1; \
+    uint4 r0 = load_u4_at(peer0, q); \
+    uint4 r1 = load_u4_at(peer1, q); \
+    float4 h0 = round_wire4(add4(round_wire4(load_io4(src, j, aligned_src, io_bf16), wire), \
+                                 unpack_wire4(((uint2)(r0.x, r0.y)), wire)), wire); \
+    float4 h1 = round_wire4(add4(round_wire4(load_io4(src, j + 1u, aligned_src, io_bf16), wire), \
+                                 unpack_wire4(((uint2)(r0.z, r0.w)), wire)), wire); \
+    uint2 w0 = pack_wire4(add4(h0, unpack_wire4(((uint2)(r1.x, r1.y)), wire)), wire); \
+    uint2 w1 = pack_wire4(add4(h1, unpack_wire4(((uint2)(r1.z, r1.w)), wire)), wire); \
+    uint4 pk = u4_of(w0.x, w0.y, w1.x, w1.y); \
+    store_u4_at(rem1, q, pk); \
+    if (wire == WIRE_FP16 && io_bf16) P2P_CAST(P2P_GLOBAL uint4*, self_slot)[q] = pk; \
+    store_io4(dst, j, unpack_wire4(w0, wire), aligned_dst, io_bf16); \
+    store_io4(dst, j + 1u, unpack_wire4(w1, wire), aligned_dst, io_bf16); \
+} while (0)
+
+// ag_copy pair body: pure copy, wire format untouched.
+#define P2P_AG_ONE(j) do { \
+    uint2 raw = ((__global const uint2*)peer)[(j)]; \
+    if (write_remote) ((__global uint2*)remote)[(j)] = raw; \
+    if (write_dst) store_io4(dst, (j), unpack_wire4(raw, wire), aligned_dst, io_bf16); \
+} while (0)
+#define P2P_AG_PAIR(q) do { \
+    uint j = (q) << 1; \
+    uint4 raw = load_u4_at(peer, q); \
+    if (write_remote) store_u4_at(remote, q, raw); \
+    if (write_dst) { \
+        store_io4(dst, j, unpack_wire4(((uint2)(raw.x, raw.y)), wire), aligned_dst, io_bf16); \
+        store_io4(dst, j + 1u, unpack_wire4(((uint2)(raw.z, raw.w)), wire), aligned_dst, io_bf16); \
+    } \
+} while (0)
+#endif

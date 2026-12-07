@@ -13,6 +13,7 @@ use tessera_run::Sum;
 
 const KERNEL: &str = include_str!("p2p/p2p.kernel");
 const OPS: &str = include_str!("p2p/ops.kernel");
+const OPS_U4: &str = include_str!("p2p/ops_u4.kernel");
 const COLLECT: &str = include_str!("p2p/collect.kernel");
 const INTEL: &str = include_str!("p2p/intel.kernel");
 
@@ -23,7 +24,7 @@ pub(crate) fn source() -> String {
 
 /// Full Intel OpenCL P2P kernel source.
 pub(crate) fn intel_source() -> String {
-    format!("{INTEL}\n{OPS}\n{COLLECT}")
+    format!("{INTEL}\n{OPS_U4}\n{OPS}\n{COLLECT}")
 }
 const ENTRY: &str = "tessera_p2p_sum";
 const GATHER_ENTRY: &str = "tessera_p2p_gather";

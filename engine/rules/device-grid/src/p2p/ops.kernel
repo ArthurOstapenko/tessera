@@ -145,6 +145,16 @@ P2P_FN Fp8Blk fin_fp8_one(
     return pack_fp8_blk(add4(a0, t0), add4(a1, t1), add4(a2, t2), add4(a3, t3));
 }
 
+P2P_FN void fin_fp8_blk(
+    ulong rem1, ulong self_slot, ulong peer0, ulong peer1,
+    ulong src, ulong dst, uint b,
+    bool aligned_src, bool aligned_dst, bool io_bf16) {
+    Fp8Blk f = fin_fp8_one(peer0, peer1, src, b, aligned_src, io_bf16);
+    store_fp8_blk(rem1, b, f);
+    store_fp8_local(self_slot, b, f);
+    store_fp8_out(f, dst, b, aligned_dst, io_bf16);
+}
+
 P2P_W_TMPL
 P2P_FN uint2 pack_wire4(float4 v P2P_W_PARAM) {
     return (P2P_W_VAL == WIRE_BF16) ? pack_bf16x4(v) : pack_fp16x4(v);
@@ -651,9 +661,7 @@ P2P_FN void rs_send(
 #endif
     } else P2P_IF_W (P2P_W_VAL != WIRE_F32) {
 #ifdef P2P_INTEL
-        for (uint j = lo4 + tid; j < hi4; j += nt) {
-            rs_send_one(remote, peer, src, j, aligned_src, io_bf16, wire);
-        }
+        P2P_U4_PAIRS(lo4, hi4, tid, nt, P2P_RS_SEND_ONE, P2P_RS_SEND_PAIR);
 #else
         u32 p0 = (lo4 & 1u) ? (lo4 + 1u) : lo4;
         u32 p1 = hi4 & ~1u;
@@ -712,12 +720,8 @@ P2P_FN void rs_finish(
 #ifdef P2P_INTEL
         uint b0 = lo4 >> 2, b1 = hi4 >> 2;
         if ((b0 & 1u) != 0u && b0 < b1) {
-            if (tid == 0u) {
-                Fp8Blk f = fin_fp8_one(peer0, peer1, src, b0, aligned_src, io_bf16);
-                store_fp8_blk(rem1, b0, f);
-                store_fp8_blk(self_slot, b0, f);
-                store_fp8_out(f, dst, b0, aligned_dst, io_bf16);
-            }
+            if (tid == 0u)
+                fin_fp8_blk(rem1, self_slot, peer0, peer1, src, dst, b0, aligned_src, aligned_dst, io_bf16);
             b0++;
         }
         uint p0 = b0 >> 1, p1 = b1 >> 1;
@@ -730,26 +734,15 @@ P2P_FN void rs_finish(
             store_fp8_out(f0, dst, bi0, aligned_dst, io_bf16);
             store_fp8_out(f1, dst, bi1, aligned_dst, io_bf16);
         }
-        if ((b1 & 1u) != 0u && (p1 << 1) < b1 && tid == 0u) {
-            uint bi = b1 - 1u;
-            Fp8Blk f = fin_fp8_one(peer0, peer1, src, bi, aligned_src, io_bf16);
-            store_fp8_blk(rem1, bi, f);
-            store_fp8_blk(self_slot, bi, f);
-            store_fp8_out(f, dst, bi, aligned_dst, io_bf16);
-        }
+        if ((b1 & 1u) != 0u && (p1 << 1) < b1 && tid == 0u)
+            fin_fp8_blk(rem1, self_slot, peer0, peer1, src, dst, b1 - 1u, aligned_src, aligned_dst, io_bf16);
 #else
-        for (u32 b = (lo4 >> 2) + tid; b < (hi4 >> 2); b += nt) {
-            Fp8Blk f = fin_fp8_one(peer0, peer1, src, b, aligned_src, io_bf16);
-            store_fp8_blk(rem1, b, f);
-            store_fp8_local(self_slot, b, f);
-            store_fp8_out(f, dst, b, aligned_dst, io_bf16);
-        }
+        for (u32 b = (lo4 >> 2) + tid; b < (hi4 >> 2); b += nt)
+            fin_fp8_blk(rem1, self_slot, peer0, peer1, src, dst, b, aligned_src, aligned_dst, io_bf16);
 #endif
     } else P2P_IF_W (P2P_W_VAL != WIRE_F32) {
 #ifdef P2P_INTEL
-        for (uint j = lo4 + tid; j < hi4; j += nt) {
-            rs_fin_one(rem1, self_slot, peer0, peer1, src, dst, j, aligned_src, aligned_dst, io_bf16, wire);
-        }
+        P2P_U4_PAIRS(lo4, hi4, tid, nt, P2P_RS_FIN_ONE, P2P_RS_FIN_PAIR);
 #else
         u32 p0 = (lo4 & 1u) ? (lo4 + 1u) : lo4;
         u32 p1 = hi4 & ~1u;
@@ -856,11 +849,7 @@ P2P_FN void ag_copy(
 #endif
     } else P2P_IF_W (P2P_W_VAL != WIRE_F32) {
 #ifdef P2P_INTEL
-        for (uint j = lo4 + tid; j < hi4; j += nt) {
-            uint2 raw = ((__global const uint2*)peer)[j];
-            if (write_remote) ((__global uint2*)remote)[j] = raw;
-            if (write_dst) store_io4(dst, j, unpack_wire4(raw, wire), aligned_dst, io_bf16);
-        }
+        P2P_U4_PAIRS(lo4, hi4, tid, nt, P2P_AG_ONE, P2P_AG_PAIR);
 #else
         u32 p0 = (lo4 & 1u) ? (lo4 + 1u) : lo4;
         u32 p1 = hi4 & ~1u;
