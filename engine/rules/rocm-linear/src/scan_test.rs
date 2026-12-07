@@ -80,6 +80,34 @@ fn rocm_delta_selection() {
     }
 }
 
+fn delta_ab(
+    m: &Model,
+    g: &tessera_trace::Tensor,
+    b: &tessera_trace::Tensor,
+    heads: u64,
+    fuse: bool,
+) -> (tessera_trace::Tensor, tessera_trace::Tensor) {
+    if !fuse {
+        return (g.clone(), b.clone());
+    }
+    let bias = Vector::declare(
+        m,
+        &mut vec![PathSeg::Field("dt_bias".into())],
+        &[heads.into()],
+    );
+    let alog = Vector::declare(
+        m,
+        &mut vec![PathSeg::Field("a_log".into())],
+        &[heads.into()],
+    );
+    let d = g
+        .add_vector(&bias)
+        .act(Act::Softplus)
+        .mul(&alog.stored().act(Act::Exp))
+        .scale(-1.0);
+    (d, b.act(Act::Sigmoid))
+}
+
 fn build_delta(
     [seqs, max_rows, heads, kv, dk]: [u64; 5],
     vec_decay: bool,
@@ -142,26 +170,7 @@ fn build_delta(
             &mut vec![PathSeg::Field("norm".into())],
             &[128u64.into()],
         );
-        let (decay, rate) = if fuse_ab {
-            let bias = Vector::declare(
-                &m,
-                &mut vec![PathSeg::Field("dt_bias".into())],
-                &[heads.into()],
-            );
-            let alog = Vector::declare(
-                &m,
-                &mut vec![PathSeg::Field("a_log".into())],
-                &[heads.into()],
-            );
-            let d = g
-                .add_vector(&bias)
-                .act(Act::Softplus)
-                .mul(&alog.stored().act(Act::Exp))
-                .scale(-1.0);
-            (d, b.act(Act::Sigmoid))
-        } else {
-            (g, b)
-        };
+        let (decay, rate) = delta_ab(&m, &g, &b, heads, fuse_ab);
         m.delta_rows(0.125, &kept, [&q, &k, &v], [&decay, &rate], [&slots, &pos])
             .rms_norm(&w, 1e-6)
             .mul(&z.act(act))
@@ -816,6 +825,161 @@ fn rocm_delta_ng_parity() {
             assert!(
                 cos >= 0.9999 && diff < 1e-3,
                 "fuse_ab={fuse_ab} step={step} cos={cos} diff={diff}"
+            );
+        }
+    }
+}
+
+fn build_delta_conv(act: Act, fuse_ab: bool) -> Graph {
+    let (seqs, heads, kv, d) = (2u64, 4u64, 2u64, 128u64);
+    let m = Model::new(vec![Dim::fixed(Seqs, seqs), Dim::bounded(Rows, 8)]);
+    let r = DimExpr::from(Rows);
+    let tok = |s: &[u64]| Port {
+        role: Role::Tokens,
+        ty: TensorType::new(
+            std::iter::once(r.clone())
+                .chain(s.iter().copied().map(DimExpr::Const))
+                .collect::<Vec<_>>(),
+            DType::F32,
+        ),
+    };
+    let ids = TensorType::new(vec![r.clone()], DType::U32);
+    let [qx, kx, vx, g, b, z, slots, pos] = m.entry(
+        EntryKind::Step,
+        [
+            tok(&[kv * d]),
+            tok(&[kv * d]),
+            tok(&[heads * d]),
+            tok(&[heads]),
+            tok(&[heads]),
+            tok(&[heads, d]),
+            Port {
+                role: Role::Slots,
+                ty: ids.clone(),
+            },
+            Port {
+                role: Role::Positions,
+                ty: ids,
+            },
+        ],
+    );
+    let arm = |name: &str, x: &tessera_trace::Tensor, ch: u64, h: u64, rms: bool| {
+        let w = m.weight(
+            &[PathSeg::Field(name.into())],
+            TensorType::new(vec![ch.into(), 4u64.into()], DType::F32),
+        );
+        let st = m.kept(TensorType::new(
+            vec![Seqs.into(), 3u64.into(), ch.into()],
+            DType::F32,
+        ));
+        let y = x
+            .conv_rows_dynamic(&w, 1, &st, [&slots, &pos])
+            .act(Act::Silu)
+            .reshape(vec![r.clone(), h.into(), d.into()]);
+        if rms {
+            y.rms(1e-6 / d as f32).scale(128f32.sqrt().recip())
+        } else {
+            y
+        }
+    };
+    let (q, k, v) = (
+        arm("wq", &qx, kv * d, kv, true),
+        arm("wk", &kx, kv * d, kv, true),
+        arm("wv", &vx, heads * d, heads, false),
+    );
+    let kept = m.kept(TensorType::new(
+        vec![Seqs.into(), heads.into(), d.into(), d.into()],
+        DType::F32,
+    ));
+    let w = Norm::declare(&m, &mut vec![PathSeg::Field("norm".into())], &[d.into()]);
+    let (decay, rate) = delta_ab(&m, &g, &b, heads, fuse_ab);
+    let out = m
+        .delta_rows(0.125, &kept, [&q, &k, &v], [&decay, &rate], [&slots, &pos])
+        .rms_norm(&w, 1e-6)
+        .mul(&z.act(act));
+    m.finish([(Role::Logits, &out)])
+}
+
+#[test]
+fn rocm_delta_conv_parity() {
+    let (rdna, gpu, mut rng) = (rdna3_platform(), rocm_gpu_setup(), Noise(91));
+    let has_dc =
+        |p: &tessera_lower::Plan| p.steps.iter().any(|s| s.kernel.name() == "rocm_delta_conv");
+    for (act, w_form, fuse_ab) in [
+        (Act::Silu, BF16_FORM, true),
+        (Act::Sigmoid, F32_FORM, false),
+    ] {
+        let (g, pins) = (build_delta_conv(act, fuse_ab), Pins::all(w_form));
+        let dev = Device::guess(&Settings::default())
+            .on(rdna.clone())
+            .pinned(pins.clone());
+        let plan = lower(&g, 0, &[(Rows, 1)], &dev).unwrap();
+        assert_eq!(
+            (plan.steps.len(), plan.steps[0].kernel.name()),
+            (1, "rocm_delta_conv")
+        );
+        let off = dev_knobs(rdna.clone(), &["rocm_delta_rows:conv_fuse=0"]).pinned(pins.clone());
+        assert!(!has_dc(&lower(&g, 0, &[(Rows, 1)], &off).unwrap()));
+        for extra in [vec![(Rows, 2)], vec![(Rows, 1), (PEEK, 1)]] {
+            assert!(!has_dc(&lower(&g, 0, &extra, &dev).unwrap()));
+        }
+        let Some((settings, platform)) = gpu.as_ref() else {
+            continue;
+        };
+        let live_dev = Device::default().on(platform.clone()).pinned(pins);
+        let live_plan = lower(&g, 0, &[(Rows, 1)], &live_dev).unwrap();
+        assert_eq!(
+            (live_plan.steps.len(), live_plan.steps[0].kernel.name()),
+            (1, "rocm_delta_conv")
+        );
+        let mut runner = open(live_plan, settings).unwrap();
+        let mut w_refs = Vec::new();
+        let specs: &[(Vec<usize>, f32, f32)] = if fuse_ab {
+            &[
+                (vec![256, 4], 0.3, 0.0),
+                (vec![256, 4], 0.3, 0.0),
+                (vec![512, 4], 0.3, 0.0),
+                (vec![128], 0.2, 0.5),
+                (vec![4], 0.5, -0.2),
+                (vec![4], 0.4, -1.5),
+            ]
+        } else {
+            &[
+                (vec![256, 4], 0.3, 0.0),
+                (vec![256, 4], 0.3, 0.0),
+                (vec![512, 4], 0.3, 0.0),
+                (vec![128], 0.2, 0.5),
+            ]
+        };
+        for (id, (shape, sc, bi)) in specs.iter().enumerate() {
+            let n: usize = shape.iter().product();
+            let vals: Vec<f32> = (0..n).map(|_| bi + rng.draw() * sc).collect();
+            let bytes = w_form.pack(&vals);
+            w_refs.push(Tensor::f32(shape.clone(), w_form.unpack_all(&bytes)));
+            runner
+                .load_weight(id as u32, &Weight::Packed(w_form, bytes))
+                .unwrap();
+        }
+        let mut store = Store::default();
+        for &(slot, pos) in &[(0u32, 0u32), (0, 1), (1, 0), (0, 2), (1, 1), (0, 3)] {
+            let ins = vec![
+                draw_f32(vec![1, 256], 0.4, 0.0, &mut rng),
+                draw_f32(vec![1, 256], 0.4, 0.0, &mut rng),
+                draw_f32(vec![1, 512], 0.3, 0.0, &mut rng),
+                draw_f32(vec![1, 4], 0.2, -0.3, &mut rng),
+                draw_f32(vec![1, 4], 0.2, 0.3, &mut rng),
+                draw_f32(vec![1, 4, 128], 0.5, 0.0, &mut rng),
+                Tensor::u32(vec![1], vec![slot]),
+                Tensor::u32(vec![1], vec![pos]),
+            ];
+            let want = run_kept(&g, &w_refs, &mut store, 0, &ins).unwrap();
+            let views: Vec<_> = ins.iter().map(Tensor::view).collect();
+            let got = runner.run(&views).unwrap().remove(0);
+            let cos = cosine_f32(got.floats().unwrap(), want[0].floats().unwrap());
+            let diff = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
+            assert!(
+                cos >= 0.9999 && diff < 1e-3,
+                "fuse_ab={fuse_ab} slot={slot} pos={pos} cos={cos} diff={diff}"
             );
         }
     }

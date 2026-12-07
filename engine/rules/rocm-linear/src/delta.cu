@@ -245,6 +245,63 @@ TESSERA_FN float rdl_scalar(const void* p, u32 idx, bool bf16) {
     return static_cast<const float*>(p)[idx];
 }
 
+TESSERA_FN float rdl_dot4_bf16(u32 lo_pair, u32 hi_pair, float h0, float h1, float h2, float cur) {
+    float t0 = __uint_as_float(lo_pair << 16u), t1 = __uint_as_float(lo_pair & 0xffff0000u);
+    float t2 = __uint_as_float(hi_pair << 16u), t3 = __uint_as_float(hi_pair & 0xffff0000u);
+    return fmaf(cur, t3, fmaf(h2, t2, fmaf(h1, t1, h0 * t0)));
+}
+
+// Single-row 4-tap causal conv + SiLU + optional 128-wide RMS into LDS.
+TESSERA_FN void rdl_conv4_head(
+    const float* x, const u8* w, float* st, float* sm_dst,
+    u32 s, u32 ch0, u32 width, u32 pos, bool w_bf16, bool do_rms, float eps, float scale, u32 lane) {
+    u32 c = ch0 + (lane << 2u);
+    u64 base = u64(s) * 3ull * u64(width) + u64(c);
+    float4 z4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 cur = *reinterpret_cast<const float4*>(x + c);
+    float4 h0 = z4, h1 = z4, h2 = z4;
+    if (pos != 0u) {
+        h0 = *reinterpret_cast<const float4*>(st + base);
+        h1 = *reinterpret_cast<const float4*>(st + base + u64(width));
+        h2 = *reinterpret_cast<const float4*>(st + base + 2ull * u64(width));
+    }
+    float4 sum;
+    if (w_bf16) {
+        const uint4* wp = reinterpret_cast<const uint4*>(w + (u64(c) << 3u));
+        uint4 q0 = wp[0], q1 = wp[1];
+        sum = make_float4(
+            rdl_dot4_bf16(q0.x, q0.y, h0.x, h1.x, h2.x, cur.x),
+            rdl_dot4_bf16(q0.z, q0.w, h0.y, h1.y, h2.y, cur.y),
+            rdl_dot4_bf16(q1.x, q1.y, h0.z, h1.z, h2.z, cur.z),
+            rdl_dot4_bf16(q1.z, q1.w, h0.w, h1.w, h2.w, cur.w));
+    } else {
+        const float4* wp = reinterpret_cast<const float4*>(w) + c;
+        float4 t = wp[0];
+        sum.x = fmaf(cur.x, t.w, fmaf(h2.x, t.z, fmaf(h1.x, t.y, h0.x * t.x)));
+        t = wp[1];
+        sum.y = fmaf(cur.y, t.w, fmaf(h2.y, t.z, fmaf(h1.y, t.y, h0.y * t.x)));
+        t = wp[2];
+        sum.z = fmaf(cur.z, t.w, fmaf(h2.z, t.z, fmaf(h1.z, t.y, h0.z * t.x)));
+        t = wp[3];
+        sum.w = fmaf(cur.w, t.w, fmaf(h2.w, t.z, fmaf(h1.w, t.y, h0.w * t.x)));
+    }
+    *reinterpret_cast<float4*>(st + base) = h1;
+    *reinterpret_cast<float4*>(st + base + u64(width)) = h2;
+    *reinterpret_cast<float4*>(st + base + 2ull * u64(width)) = cur;
+    float4 y = make_float4(
+        sum.x / (1.0f + expf(-sum.x)), sum.y / (1.0f + expf(-sum.y)),
+        sum.z / (1.0f + expf(-sum.z)), sum.w / (1.0f + expf(-sum.w)));
+    if (do_rms) {
+        float ss = fmaf(y.x, y.x, fmaf(y.y, y.y, fmaf(y.z, y.z, y.w * y.w)));
+        for (u32 off = 16u; off > 0u; off >>= 1u) ss += prim::wave_xor_f32(ss, off);
+        float inv = rsqrtf(ss * (1.0f / 128.0f) + eps);
+        y = make_float4(
+            __fmul_rn(__fmul_rn(y.x, inv), scale), __fmul_rn(__fmul_rn(y.y, inv), scale),
+            __fmul_rn(__fmul_rn(y.z, inv), scale), __fmul_rn(__fmul_rn(y.w, inv), scale));
+    }
+    *reinterpret_cast<float4*>(sm_dst + (lane << 2u)) = y;
+}
+
 // Coalesced float4 decode body for 128-wide keys with optional norm+gate.
 template <bool FUSE_NG>
 TESSERA_FN void rdl_dec128_body(
@@ -426,6 +483,120 @@ extern "C" __global__ RDL_NG_BOUNDS void rocm_delta_ng128(
     rdl_dec128_body<true>(
         q, k, v, decay, rate, slots, positions, state, w_norm, z_gate, dt_bias, a_log, out, keep,
         scale, seqs, heads, kv_heads, width, rows, store, eps, decay_scale, ng_flags);
+}
+
+// Fused single-row causal conv + 128-wide delta recurrence + RMSNorm + gate.
+extern "C" __global__ RDL_NG_BOUNDS void rocm_delta_conv128(
+    const float* q_raw, const float* k_raw, const float* v_raw,
+    const float* decay, const float* rate, const u32* slots, const u32* positions,
+    const void* w_norm, const float* z_gate, const void* dt_bias, const void* a_log,
+    const u8* wq, const u8* wk, const u8* wv,
+    float* q_st, float* k_st, float* v_st, float* state, float* out,
+    float scale, float eps, float decay_scale,
+    float q_eps, float q_scale, float k_eps, float k_scale,
+    u32 seqs, u32 heads, u32 kv_heads, u32 rows, u32 ng_flags) {
+    constexpr u32 V_WARPS = (RDL_NG_THREADS >> 5u) - 2u;
+    alignas(16) __shared__ float sm_q[128];
+    alignas(16) __shared__ float sm_k[128];
+    alignas(16) __shared__ float sm_v[V_WARPS][128];
+    __shared__ float sm_ss[8];
+
+    u32 sk = blockIdx.x;
+    u32 s = sk / kv_heads;
+    u32 kh = sk % kv_heads;
+    if (s >= seqs || rows == 0u || slots[0] != s) return;
+
+    u32 pos = positions[0];
+    u32 gqa = heads / kv_heads;
+    u32 tid = threadIdx.x, sg = tid >> 5u, lane = tid & 31u;
+    bool conv_bf16 = (ng_flags & 32u) != 0u;
+    if (sg < 2u + gqa) {
+        const float* cx = (sg == 0u) ? q_raw : ((sg == 1u) ? k_raw : v_raw);
+        const u8* cw = (sg == 0u) ? wq : ((sg == 1u) ? wk : wv);
+        float* cst = (sg == 0u) ? q_st : ((sg == 1u) ? k_st : v_st);
+        float* cdst = (sg == 0u) ? sm_q : ((sg == 1u) ? sm_k : sm_v[sg - 2u]);
+        u32 cch = (sg < 2u) ? (kh * 128u) : ((kh * gqa + (sg - 2u)) * 128u);
+        u32 cw_tot = (sg < 2u) ? (kv_heads * 128u) : (heads * 128u);
+        float ceps = (sg == 0u) ? q_eps : k_eps;
+        float csc = (sg == 0u) ? q_scale : k_scale;
+        rdl_conv4_head(cx, cw, cst, cdst, s, cch, cw_tot, pos, conv_bf16, sg < 2u, ceps, csc, lane);
+    }
+
+    u32 j_sub = lane & 3u, i_part = lane >> 2u, i_base = i_part * 16u;
+    u32 j_col = sg * 16u + j_sub * 4u;
+    bool silu = (ng_flags & 1u) != 0u;
+    bool w_bf16 = (ng_flags & 2u) != 0u;
+    prim::block_sync();
+
+    using V4 = RdlVec<4>;
+    for (u32 g = 0u; g < gqa; g++) {
+        u32 h = kh * gqa + g;
+        float fade, beta;
+        if ((ng_flags & 4u) != 0u) {
+            float av = decay[h] + rdl_scalar(dt_bias, h, (ng_flags & 8u) != 0u);
+            float sp = (av > 20.0f) ? av : log1pf(expf(av));
+            float al = rdl_scalar(a_log, h, (ng_flags & 16u) != 0u);
+            fade = expf(decay_scale * expf(al) * sp);
+            beta = 1.0f / (1.0f + expf(-rate[h]));
+        } else {
+            fade = expf(decay[h]);
+            beta = rate[h];
+        }
+
+        u64 state_base = u64(s * heads + h) * 128ull * 128ull;
+        V4 S[16];
+        if (pos == 0u) {
+#pragma unroll
+            for (u32 u = 0u; u < 16u; u++) S[u] = V4{};
+        } else {
+#pragma unroll
+            for (u32 u = 0u; u < 16u; u++) {
+                S[u] = *reinterpret_cast<const V4*>(
+                    state + state_base + u64(i_base + u) * 128ull + u64(j_col));
+            }
+        }
+        V4 v4 = *reinterpret_cast<const V4*>(&sm_v[g][j_col]);
+        V4 last4 = rdl_step<16u, 4u>(S, &sm_k[i_base], &sm_q[i_base], v4, fade, beta, scale);
+#pragma unroll
+        for (u32 u = 0u; u < 16u; u++) {
+            *reinterpret_cast<V4*>(
+                state + state_base + u64(i_base + u) * 128ull + u64(j_col)) = S[u];
+        }
+        if (i_part == 0u) {
+            float ss = last4.v[0] * last4.v[0] + last4.v[1] * last4.v[1] +
+                       last4.v[2] * last4.v[2] + last4.v[3] * last4.v[3];
+            ss += prim::wave_xor_f32(ss, 1u);
+            ss += prim::wave_xor_f32(ss, 2u);
+            if (lane == 0u) sm_ss[sg] = ss;
+        }
+        prim::block_sync();
+        if (i_part == 0u) {
+            float tot = (sm_ss[0] + sm_ss[1]) + (sm_ss[2] + sm_ss[3]) +
+                        (sm_ss[4] + sm_ss[5]) + (sm_ss[6] + sm_ss[7]);
+            float inv = rsqrtf(tot * (1.0f / 128.0f) + eps);
+            float4 w4;
+            if (w_bf16) {
+                uint2 wb = *reinterpret_cast<const uint2*>(static_cast<const u16*>(w_norm) + j_col);
+                w4 = make_float4(__uint_as_float(wb.x << 16u), __uint_as_float(wb.x & 0xFFFF0000u),
+                                 __uint_as_float(wb.y << 16u), __uint_as_float(wb.y & 0xFFFF0000u));
+            } else {
+                w4 = *reinterpret_cast<const float4*>(static_cast<const float*>(w_norm) + j_col);
+            }
+            u64 vo = u64(h) * 128ull + u64(j_col);
+            float4 z4 = *reinterpret_cast<const float4*>(z_gate + vo);
+            auto gate = [&](float zv) {
+                float sgv = 1.0f / (1.0f + expf(-zv));
+                return silu ? (zv * sgv) : sgv;
+            };
+            V4 o4;
+            o4.v[0] = last4.v[0] * inv * w4.x * gate(z4.x);
+            o4.v[1] = last4.v[1] * inv * w4.y * gate(z4.y);
+            o4.v[2] = last4.v[2] * inv * w4.z * gate(z4.z);
+            o4.v[3] = last4.v[3] * inv * w4.w * gate(z4.w);
+            *reinterpret_cast<V4*>(out + vo) = o4;
+        }
+        if (g + 1u < gqa) prim::block_sync();
+    }
 }
 
 extern "C" __global__ RDL_BOUNDS_MIN(3) void rocm_delta_128(
