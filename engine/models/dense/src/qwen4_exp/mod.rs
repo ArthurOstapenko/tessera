@@ -263,11 +263,13 @@ impl Pass<'_> {
 
     fn gdn(&self, d: &DeltaNet, h: &Tensor, step: Option<(&[Kept; 4], &Tensor)>) -> Tensor {
         let (c, lead) = (self.c, self.lead);
-        let (q_raw, k_raw, v_raw, z_raw) = (
+        let (q_raw, k_raw, v_raw, z_raw, a_raw, b_raw) = (
             h.matmul(&d.q),
             h.matmul(&d.k),
             h.matmul(&d.v),
             h.matmul(&d.z),
+            h.matmul(&d.a),
+            h.matmul(&d.b),
         );
         let (q_m, k_m, v_m) = match step {
             Some(([cq, ck, cv, _], sl)) => {
@@ -293,13 +295,12 @@ impl Pass<'_> {
             .rms(L2_EPS / width)
             .scale(width.sqrt().recip());
         let v = v_m.reshape(cat(lead, val.clone()));
-        let decay = h
-            .matmul(&d.a)
+        let decay = a_raw
             .add_vector(&d.dt_bias)
             .act(Act::Softplus)
             .mul(&d.a_log.stored().act(Act::Exp))
             .scale(-1.0);
-        let rate = h.matmul(&d.b).act(Act::Sigmoid);
+        let rate = b_raw.act(Act::Sigmoid);
         let out = match step {
             Some(([_, _, _, st], sl)) => self.m.delta_rows(
                 width.recip(),

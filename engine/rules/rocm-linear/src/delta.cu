@@ -240,13 +240,19 @@ TESSERA_FN void rdl_chunk_body(
 #define RDL_NG_BOUNDS __launch_bounds__(RDL_NG_THREADS)
 #endif
 
+TESSERA_FN float rdl_scalar(const void* p, u32 idx, bool bf16) {
+    if (bf16) return __uint_as_float(u32(static_cast<const u16*>(p)[idx]) << 16u);
+    return static_cast<const float*>(p)[idx];
+}
+
 // Coalesced float4 decode body for 128-wide keys with optional norm+gate.
 template <bool FUSE_NG>
 TESSERA_FN void rdl_dec128_body(
     const float* q, const float* k, const float* v, const float* decay, const float* rate,
     const u32* slots, const u32* positions, const float* state, const void* w_norm,
-    const float* z_gate, float* out, float* keep, float scale, u32 seqs, u32 heads, u32 kv_heads,
-    u32 width, u32 rows, u32 store, float eps, u32 ng_flags) {
+    const float* z_gate, const void* dt_bias, const void* a_log, float* out, float* keep,
+    float scale, u32 seqs, u32 heads, u32 kv_heads, u32 width, u32 rows, u32 store, float eps,
+    float decay_scale, u32 ng_flags) {
     constexpr u32 NW = FUSE_NG ? 8u : 4u;
     __shared__ u32 sm_r[RDL_DEC_MAX];
     __shared__ u32 sm_pos[RDL_DEC_MAX];
@@ -283,8 +289,21 @@ TESSERA_FN void rdl_dec128_body(
     u32 kh = h / (heads / kv_heads);
     if (tid < cnt) {
         u64 rh = u64(sm_r[tid]) * u64(heads) + u64(h);
-        sm_fade[tid] = expf(decay[rh]);
-        sm_rate[tid] = rate[rh];
+        if constexpr (FUSE_NG) {
+            if ((ng_flags & 4u) != 0u) {
+                float av = decay[rh] + rdl_scalar(dt_bias, h, (ng_flags & 8u) != 0u);
+                float sp = (av > 20.0f) ? av : log1pf(expf(av));
+                float al = rdl_scalar(a_log, h, (ng_flags & 16u) != 0u);
+                sm_fade[tid] = expf(decay_scale * expf(al) * sp);
+                sm_rate[tid] = 1.0f / (1.0f + expf(-rate[rh]));
+            } else {
+                sm_fade[tid] = expf(decay[rh]);
+                sm_rate[tid] = rate[rh];
+            }
+        } else {
+            sm_fade[tid] = expf(decay[rh]);
+            sm_rate[tid] = rate[rh];
+        }
     }
     for (u32 c = sg; c < cnt; c += NW) {
         u64 kq_off = u64(sm_r[c] * kv_heads + kh) * 128ull + u64(lane * 4u);
@@ -393,19 +412,20 @@ extern "C" __global__ RDL_BOUNDS_MIN(2) void rocm_delta_dec_128(
     const u32* slots, const u32* positions, const float* state, float* out, float* keep,
     float scale, u32 seqs, u32 heads, u32 kv_heads, u32 width, u32 rows, u32 store) {
     rdl_dec128_body<false>(
-        q, k, v, decay, rate, slots, positions, state, nullptr, nullptr, out, keep, scale, seqs,
-        heads, kv_heads, width, rows, store, 0.0f, 0u);
+        q, k, v, decay, rate, slots, positions, state, nullptr, nullptr, nullptr, nullptr, out,
+        keep, scale, seqs, heads, kv_heads, width, rows, store, 0.0f, 0.0f, 0u);
 }
 
 // Fused 128-wide decode delta recurrence with RMSNorm and gate.
 extern "C" __global__ RDL_NG_BOUNDS void rocm_delta_ng128(
     const float* q, const float* k, const float* v, const float* decay, const float* rate,
     const u32* slots, const u32* positions, const float* state, const void* w_norm,
-    const float* z_gate, float* out, float* keep, float scale, u32 seqs, u32 heads, u32 kv_heads,
-    u32 width, u32 rows, u32 store, float eps, u32 ng_flags) {
+    const float* z_gate, const void* dt_bias, const void* a_log, float* out, float* keep,
+    float scale, u32 seqs, u32 heads, u32 kv_heads, u32 width, u32 rows, u32 store, float eps,
+    float decay_scale, u32 ng_flags) {
     rdl_dec128_body<true>(
-        q, k, v, decay, rate, slots, positions, state, w_norm, z_gate, out, keep, scale, seqs,
-        heads, kv_heads, width, rows, store, eps, ng_flags);
+        q, k, v, decay, rate, slots, positions, state, w_norm, z_gate, dt_bias, a_log, out, keep,
+        scale, seqs, heads, kv_heads, width, rows, store, eps, decay_scale, ng_flags);
 }
 
 extern "C" __global__ RDL_BOUNDS_MIN(3) void rocm_delta_128(

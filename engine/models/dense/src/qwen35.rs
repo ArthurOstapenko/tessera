@@ -337,11 +337,13 @@ impl DeltaNet {
         let shape = |rest: &[DimExpr]| -> Vec<DimExpr> {
             lead.iter().cloned().chain(rest.iter().cloned()).collect()
         };
-        let (q_raw, k_raw, v_raw, z_raw) = (
+        let (q_raw, k_raw, v_raw, z_raw, a_raw, b_raw) = (
             h.matmul(&self.q),
             h.matmul(&self.k),
             h.matmul(&self.v),
             h.matmul(&self.z),
+            h.matmul(&self.a),
+            h.matmul(&self.b),
         );
         let filter = |raw: Tensor, taps: &Taps, idx: usize, pair: [DimExpr; 2]| {
             match step {
@@ -360,12 +362,9 @@ impl DeltaNet {
         let width = linear.key_dim as f32;
         let q = q.rms(L2_EPS / width);
         let k = k.rms(L2_EPS / width).scale(width.sqrt().recip());
-        let a_sp = h
-            .matmul(&self.a)
-            .add_vector(&self.dt_bias)
-            .act(Act::Softplus);
+        let a_sp = a_raw.add_vector(&self.dt_bias).act(Act::Softplus);
         let decay = a_sp.mul(&self.a_log.stored().act(Act::Exp)).scale(-1.0);
-        let rate = h.matmul(&self.b).act(Act::Sigmoid);
+        let rate = b_raw.act(Act::Sigmoid);
         let out = match step {
             Some((_, delta_st, ids)) => {
                 m.delta_rows(width.recip(), delta_st, [&q, &k, &v], [&decay, &rate], ids)

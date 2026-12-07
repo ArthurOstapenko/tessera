@@ -28,6 +28,7 @@ using namespace tessera;
 #endif
 
 constexpr u32 BM_NARROW_STEP = BM_NARROW_WARPS << 8u;
+constexpr u32 BM_COOP_THREADS = 256u;
 
 namespace {
 
@@ -227,19 +228,19 @@ TESSERA_FN void bm_run_narrow(const void* xp, BmSlot s, u32 k) {
     }
 }
 
-template <bool NARROW, bool X_BF16>
-TESSERA_FN void bm_dispatch(
-    const void* xp,
-    const u16* w0, const u16* w1, const u16* w2, const u16* w3,
-    void* y0, void* y1, void* y2, void* y3,
-    u32 n0, u32 n1, u32 n2, u32 n3, u32 k,
-    u32 m0, float a0, float b0,
-    u32 m1, float a1, float b1,
-    u32 m2, float a2, float b2,
-    u32 m3, float a3, float b3,
-    u32 y_mask) {
-    u32 row = NARROW ? blockIdx.x : (blockIdx.x * BM_WARPS + (threadIdx.x >> 5u));
-    BmSlot s;
+#define BM_SLOTS_PARMS                                                                             \
+    const u16* w0, const u16* w1, const u16* w2, const u16* w3, const u16* w4, const u16* w5,     \
+        void* y0, void* y1, void* y2, void* y3, void* y4, void* y5, u32 n0, u32 n1, u32 n2,       \
+        u32 n3, u32 n4, u32 n5, u32 k, u32 m0, float a0, float b0, u32 m1, float a1, float b1,    \
+        u32 m2, float a2, float b2, u32 m3, float a3, float b3, u32 m4, float a4, float b4,       \
+        u32 m5, float a5, float b5, u32 y_mask
+
+#define BM_SLOTS_ARGS                                                                              \
+    w0, w1, w2, w3, w4, w5, y0, y1, y2, y3, y4, y5, n0, n1, n2, n3, n4, n5, k, m0, a0, b0, m1,    \
+        a1, b1, m2, a2, b2, m3, a3, b3, m4, a4, b4, m5, a5, b5, y_mask
+
+TESSERA_FN bool bm_pick_slot(u32 row, BmSlot& s, BM_SLOTS_PARMS) {
+    (void)k;
     if (row < n0) {
         s = {w0, y0, row, n0, m0, a0, b0, (y_mask & 1u) != 0u};
     } else if ((row -= n0) < n1) {
@@ -248,9 +249,21 @@ TESSERA_FN void bm_dispatch(
         s = {w2, y2, row, n2, m2, a2, b2, (y_mask & 4u) != 0u};
     } else if ((row -= n2) < n3) {
         s = {w3, y3, row, n3, m3, a3, b3, (y_mask & 8u) != 0u};
+    } else if ((row -= n3) < n4) {
+        s = {w4, y4, row, n4, m4, a4, b4, (y_mask & 16u) != 0u};
+    } else if ((row -= n4) < n5) {
+        s = {w5, y5, row, n5, m5, a5, b5, (y_mask & 32u) != 0u};
     } else {
-        return;
+        return false;
     }
+    return true;
+}
+
+template <bool NARROW, bool X_BF16>
+TESSERA_FN void bm_dispatch(const void* xp, BM_SLOTS_PARMS) {
+    u32 row = NARROW ? blockIdx.x : (blockIdx.x * BM_WARPS + (threadIdx.x >> 5u));
+    BmSlot s;
+    if (!bm_pick_slot(row, s, BM_SLOTS_ARGS)) return;
     if constexpr (NARROW) {
         bm_run_narrow<X_BF16>(xp, s, k);
     } else {
@@ -300,30 +313,14 @@ TESSERA_FN void bm_swiglu_run(const void* xp, const u16* wg, const u16* wu, void
 
 #if defined(TESSERA_HIP)
 template <bool X_BF16>
-TESSERA_FN void bm_run_coop(
-    const void* xp, const u16* w0, const u16* w1, const u16* w2, const u16* w3,
-    void* y0, void* y1, void* y2, void* y3, u32 n0, u32 n1, u32 n2, u32 n3, u32 k,
-    u32 m0, float a0, float b0, u32 m1, float a1, float b1, u32 m2, float a2, float b2,
-    u32 m3, float a3, float b3, u32 y_mask) {
+TESSERA_FN void bm_run_coop(const void* xp, BM_SLOTS_PARMS) {
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
     u32 g = warp >> 2u, w_in = warp & 3u;
-    u32 total = n0 + n1 + n2 + n3;
+    u32 total = n0 + n1 + n2 + n3 + n4 + n5;
     __shared__ float sm[2][4];
     for (u32 base = blockIdx.x * 2u; base < total; base += gridDim.x * 2u) {
-        u32 row = base + g;
         BmSlot s;
-        bool ok = true;
-        if (row < n0) {
-            s = {w0, y0, row, n0, m0, a0, b0, (y_mask & 1u) != 0u};
-        } else if ((row -= n0) < n1) {
-            s = {w1, y1, row, n1, m1, a1, b1, (y_mask & 2u) != 0u};
-        } else if ((row -= n1) < n2) {
-            s = {w2, y2, row, n2, m2, a2, b2, (y_mask & 4u) != 0u};
-        } else if ((row -= n2) < n3) {
-            s = {w3, y3, row, n3, m3, a3, b3, (y_mask & 8u) != 0u};
-        } else {
-            ok = false;
-        }
+        bool ok = bm_pick_slot(base + g, s, BM_SLOTS_ARGS);
         if (ok) {
             const u16* wr = s.w + u64(s.local) * u64(k);
             float s0 = 0.0f, s1 = 0.0f;
@@ -426,16 +423,8 @@ extern "C" __global__ BM_BOUNDS(BM_WARPS * 32) void bm_swiglu_bf16(
 }
 
 #define BM_ENTRY(NAME, NARROW, XB, TH)                                                             \
-    extern "C" __global__ BM_BOUNDS(TH) void NAME(                                                 \
-        const void* __restrict__ xp, const u16* __restrict__ w0, const u16* __restrict__ w1,       \
-        const u16* __restrict__ w2, const u16* __restrict__ w3, void* __restrict__ y0,             \
-        void* __restrict__ y1, void* __restrict__ y2, void* __restrict__ y3,                       \
-        u32 n0, u32 n1, u32 n2, u32 n3, u32 k,                                                     \
-        u32 m0, float a0, float b0, u32 m1, float a1, float b1, u32 m2, float a2, float b2,        \
-        u32 m3, float a3, float b3, u32 y_mask) {                                                  \
-        bm_dispatch<NARROW, XB>(                                                                   \
-            xp, w0, w1, w2, w3, y0, y1, y2, y3, n0, n1, n2, n3, k,                                 \
-            m0, a0, b0, m1, a1, b1, m2, a2, b2, m3, a3, b3, y_mask);                               \
+    extern "C" __global__ BM_BOUNDS(TH) void NAME(const void* __restrict__ xp, BM_SLOTS_PARMS) {  \
+        bm_dispatch<NARROW, XB>(xp, BM_SLOTS_ARGS);                                                \
     }
 
 BM_ENTRY(bm_wide_f32, false, false, BM_WARPS * 32)
@@ -444,41 +433,31 @@ BM_ENTRY(bm_narrow_f32, true, false, BM_NARROW_WARPS * 32)
 BM_ENTRY(bm_narrow_bf16, true, true, BM_NARROW_WARPS * 32)
 
 #if defined(TESSERA_HIP)
-extern "C" __global__ BM_BOUNDS(256) void bm_coop_f32(
-    const void* __restrict__ xp, const u16* __restrict__ w0, const u16* __restrict__ w1,
-    const u16* __restrict__ w2, const u16* __restrict__ w3, void* __restrict__ y0,
-    void* __restrict__ y1, void* __restrict__ y2, void* __restrict__ y3,
-    u32 n0, u32 n1, u32 n2, u32 n3, u32 k,
-    u32 m0, float a0, float b0, u32 m1, float a1, float b1, u32 m2, float a2, float b2,
-    u32 m3, float a3, float b3, u32 y_mask) {
-    bm_run_coop<false>(xp, w0, w1, w2, w3, y0, y1, y2, y3, n0, n1, n2, n3, k,
-                       m0, a0, b0, m1, a1, b1, m2, a2, b2, m3, a3, b3, y_mask);
-}
+#define BM_COOP_ENTRY(NAME, XB)                                                                    \
+    extern "C" __global__ BM_BOUNDS(BM_COOP_THREADS) void NAME(                                    \
+        const void* __restrict__ xp, BM_SLOTS_PARMS) {                                             \
+        bm_run_coop<XB>(xp, BM_SLOTS_ARGS);                                                        \
+    }
 
-extern "C" __global__ BM_BOUNDS(256) void bm_coop_bf16(
-    const void* __restrict__ xp, const u16* __restrict__ w0, const u16* __restrict__ w1,
-    const u16* __restrict__ w2, const u16* __restrict__ w3, void* __restrict__ y0,
-    void* __restrict__ y1, void* __restrict__ y2, void* __restrict__ y3,
-    u32 n0, u32 n1, u32 n2, u32 n3, u32 k,
-    u32 m0, float a0, float b0, u32 m1, float a1, float b1, u32 m2, float a2, float b2,
-    u32 m3, float a3, float b3, u32 y_mask) {
-    bm_run_coop<true>(xp, w0, w1, w2, w3, y0, y1, y2, y3, n0, n1, n2, n3, k,
-                      m0, a0, b0, m1, a1, b1, m2, a2, b2, m3, a3, b3, y_mask);
-}
+BM_COOP_ENTRY(bm_coop_f32, false)
+BM_COOP_ENTRY(bm_coop_bf16, true)
 
-extern "C" __global__ BM_BOUNDS(256) void bm_swiglu_c_f32(
+extern "C" __global__ BM_BOUNDS(BM_COOP_THREADS) void bm_swiglu_c_f32(
     const void* __restrict__ xp, const u16* __restrict__ wg, const u16* __restrict__ wu,
     void* __restrict__ y, u32 n, u32 k, u32 y_bf16) {
     bm_swiglu_coop<false>(xp, wg, wu, y, n, k, y_bf16);
 }
 
-extern "C" __global__ BM_BOUNDS(256) void bm_swiglu_c_bf16(
+extern "C" __global__ BM_BOUNDS(BM_COOP_THREADS) void bm_swiglu_c_bf16(
     const void* __restrict__ xp, const u16* __restrict__ wg, const u16* __restrict__ wu,
     void* __restrict__ y, u32 n, u32 k, u32 y_bf16) {
     bm_swiglu_coop<true>(xp, wg, wu, y, n, k, y_bf16);
 }
+#undef BM_COOP_ENTRY
 #endif
 
+#undef BM_SLOTS_ARGS
+#undef BM_SLOTS_PARMS
 #undef BM_ENTRY
 #undef BM_BOUNDS
 

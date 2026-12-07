@@ -163,12 +163,19 @@ fn propose_rocm_delta_wy(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     Some(vec![Draft::new(kernel, reads, site.out())])
 }
 
+#[derive(Clone, Copy, Debug)]
+struct AbFuse {
+    bias_bf16: bool,
+    alog_bf16: bool,
+    decay_scale: f32,
+}
+
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = "rocm_delta_ng",
     sizes = [self.site.seqs, self.site.rows.most(), self.site.heads, self.site.width],
     work = self.site.out() * self.site.key_width * 4,
-    guess = GUESS * 0.125,
+    guess = if self.ab.is_some() { GUESS * 0.10 } else { GUESS * 0.125 },
     accepts = ng_accepts,
     emits = f32_only,
     needs = ng_needs(),
@@ -185,12 +192,29 @@ struct RocmDeltaNg {
     silu: bool,
     w_bf16: bool,
     waves: Option<usize>,
+    ab: Option<AbFuse>,
 }
 
 fn ng_accepts(k: &RocmDeltaNg, input: usize, form: &dyn Stored) -> bool {
     match input {
         5 | 6 => !form.narrow(),
         7 => form.name() == if k.w_bf16 { "bf16" } else { "f32" },
+        9 if k.ab.is_some() => {
+            form.name()
+                == if k.ab.unwrap().bias_bf16 {
+                    "bf16"
+                } else {
+                    "f32"
+                }
+        }
+        10 if k.ab.is_some() => {
+            form.name()
+                == if k.ab.unwrap().alog_bf16 {
+                    "bf16"
+                } else {
+                    "f32"
+                }
+        }
         _ => form.name() == "f32",
     }
 }
@@ -208,13 +232,21 @@ fn ng_needs() -> Needs {
 
 fn ng_launches(k: &RocmDeltaNg, step: &Step) -> Vec<Launch> {
     let site = &k.site;
-    let mut args = Vec::with_capacity(21);
+    let mut args = Vec::with_capacity(24);
     for idx in 0..7 {
         args.push(step.read(idx));
     }
-    args.push(step.read(9));
+    let state_idx = if k.ab.is_some() { 11 } else { 9 };
+    args.push(step.read(state_idx));
     args.push(step.read(7));
     args.push(step.read(8));
+    if k.ab.is_some() {
+        args.push(step.read(9));
+        args.push(step.read(10));
+    } else {
+        args.push(step.read(7));
+        args.push(step.read(7));
+    }
     args.push(step.out());
     args.push(k.keeping.keep(step));
     args.push(Arg::value(&site.scale));
@@ -224,7 +256,15 @@ fn ng_launches(k: &RocmDeltaNg, step: &Step) -> Vec<Launch> {
     args.push(Arg::size(k.keeping.rows(site.rows)));
     args.push(Arg::count(usize::from(k.keeping != Keeping::Peeks)));
     args.push(Arg::value(&k.eps));
-    let flags = usize::from(k.silu) | (usize::from(k.w_bf16) << 1);
+    let (decay_scale, ab_flags) = match k.ab {
+        Some(ab) => (
+            ab.decay_scale,
+            4usize | (usize::from(ab.bias_bf16) << 3) | (usize::from(ab.alog_bf16) << 4),
+        ),
+        None => (0.0f32, 0usize),
+    };
+    args.push(Arg::value(&decay_scale));
+    let flags = usize::from(k.silu) | (usize::from(k.w_bf16) << 1) | ab_flags;
     args.push(Arg::count(flags));
     let shape = Shape::Grid {
         across: site.seqs * site.heads,
@@ -248,7 +288,113 @@ fn peel_reshapes(tree: &Tree, mut t: T, len: usize) -> T {
     t
 }
 
-fn propose_rocm_delta_ng(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+fn peel_bcast(tree: &Tree, mut t: T) -> T {
+    while !tree.root(t)
+        && matches!(
+            tree.node(t).term,
+            Term::Op(Op::View(View::Expand { .. } | View::Reshape(_)))
+        )
+    {
+        t = tree.node(t).args[0];
+    }
+    t
+}
+
+fn plain_bf16(form: &'static dyn Stored) -> Option<bool> {
+    match plain(form).name() {
+        "bf16" => Some(true),
+        "f32" => Some(false),
+        _ => None,
+    }
+}
+
+fn only_use(tree: &Tree, t: T) -> bool {
+    let uses = ((t.0 + 1)..tree.len() as u32)
+        .filter(|&u| tree.node(T(u)).args.contains(&t))
+        .count();
+    uses == 1 && !tree.outputs.iter().any(|(o, _)| *o == t)
+}
+
+fn match_ab(tree: &Tree, decay_t: T, rate_t: T, heads: usize) -> Option<(T, T, T, T, AbFuse)> {
+    if tree.root(decay_t)
+        || tree.root(rate_t)
+        || !only_use(tree, decay_t)
+        || !only_use(tree, rate_t)
+    {
+        return None;
+    }
+    if tree.node(rate_t).term != Term::Stage(Stage::Act(Act::Sigmoid)) {
+        return None;
+    }
+    let &[b_raw] = tree.node(rate_t).args.as_slice() else {
+        return None;
+    };
+    if tree.node(b_raw).form.name() != "f32" || tree.elements(b_raw) != tree.elements(rate_t) {
+        return None;
+    }
+    let Term::Stage(Stage::Scale(decay_scale)) = tree.node(decay_t).term else {
+        return None;
+    };
+    if !decay_scale.is_finite() {
+        return None;
+    }
+    let mul_t = tree.node(decay_t).args[0];
+    if tree.root(mul_t) || tree.node(mul_t).term != Term::Stage(Stage::Mul) {
+        return None;
+    }
+    let &[m0, m1] = tree.node(mul_t).args.as_slice() else {
+        return None;
+    };
+    let (e0, e1) = (peel_bcast(tree, m0), peel_bcast(tree, m1));
+    let (sp_t, exp_t) = match (&tree.node(m0).term, &tree.node(e1).term) {
+        (Term::Stage(Stage::Act(Act::Softplus)), Term::Stage(Stage::Act(Act::Exp))) => (m0, e1),
+        _ => match (&tree.node(m1).term, &tree.node(e0).term) {
+            (Term::Stage(Stage::Act(Act::Softplus)), Term::Stage(Stage::Act(Act::Exp))) => (m1, e0),
+            _ => return None,
+        },
+    };
+    if tree.root(sp_t) {
+        return None;
+    }
+    let a_log = peel_bcast(tree, tree.node(exp_t).args[0]);
+    let alog_bf16 = plain_bf16(tree.node(a_log).form)?;
+    if tree.elements(a_log) != heads {
+        return None;
+    }
+    let add_t = tree.node(sp_t).args[0];
+    if tree.root(add_t) || tree.node(add_t).term != Term::Stage(Stage::Add) {
+        return None;
+    }
+    let &[u0, u1] = tree.node(add_t).args.as_slice() else {
+        return None;
+    };
+    let d_len = tree.elements(decay_t);
+    for (cand_a, cand_b) in [(u0, u1), (u1, u0)] {
+        let dt_bias = peel_bcast(tree, cand_b);
+        let Some(bias_bf16) = plain_bf16(tree.node(dt_bias).form) else {
+            continue;
+        };
+        if tree.elements(dt_bias) == heads
+            && tree.elements(cand_a) == d_len
+            && tree.node(cand_a).form.name() == "f32"
+        {
+            return Some((
+                cand_a,
+                b_raw,
+                dt_bias,
+                a_log,
+                AbFuse {
+                    bias_bf16,
+                    alog_bf16,
+                    decay_scale,
+                },
+            ));
+        }
+    }
+    None
+}
+
+fn propose_delta_ng(tree: &Tree, at: T, fuse_ab: bool) -> Option<Vec<Draft>> {
     let node = tree.node(at);
     if node.term != Term::Stage(Stage::Mul) || node.form.name() != "f32" {
         return None;
@@ -343,19 +489,45 @@ fn propose_rocm_delta_ng(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             Read::Node(z),
             Read::Kept(idx),
         ]);
-        let kernel = RocmDeltaNg {
+        let plain_k = RocmDeltaNg {
             site,
             keeping: tree.keeping(),
             eps,
             silu,
             w_bf16,
             waves,
+            ab: None,
         };
-        return Some(vec![Draft::new(kernel, reads, site.out())]);
+        if fuse_ab {
+            let (a_raw, b_raw, dt_bias, a_log, ab) =
+                match_ab(tree, site.reads[3], site.reads[4], site.heads)?;
+            reads[3] = Read::Node(a_raw);
+            reads[4] = Read::Node(b_raw);
+            let kept = reads.pop().unwrap();
+            reads.extend([Read::Node(dt_bias), Read::Node(a_log), kept]);
+            return Some(vec![Draft::new(
+                RocmDeltaNg {
+                    ab: Some(ab),
+                    ..plain_k
+                },
+                reads,
+                site.out(),
+            )]);
+        }
+        return Some(vec![Draft::new(plain_k, reads, site.out())]);
     }
     None
 }
 
+fn propose_rocm_delta_ng(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    propose_delta_ng(tree, at, false)
+}
+
+fn propose_rocm_delta_ab(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    propose_delta_ng(tree, at, true)
+}
+
 rocm_rule!("rocm_delta", propose_rocm_delta);
 rocm_rule!("rocm_delta_ng", propose_rocm_delta_ng);
+rocm_rule!("rocm_delta_ab", propose_rocm_delta_ab);
 rocm_rule!("rocm_delta_wy", propose_rocm_delta_wy);

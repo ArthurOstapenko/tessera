@@ -10,7 +10,7 @@ use tessera_lower::{
 };
 
 const SRC: &str = include_str!("multi.cu");
-const MAX_OUTS: usize = 4;
+const MAX_OUTS: usize = 6;
 const MAX_ROWS: usize = 8;
 
 tessera_device::device_module!(
@@ -497,7 +497,7 @@ fn match_swiglu(tree: &Tree, at: T, rocm: bool) -> Option<Draft> {
         let kernel = Bf16Multi {
             rows,
             count: 2,
-            ns: [gn, 0, 0, 0],
+            ns: [gn, 0, 0, 0, 0, 0],
             modes: [0; MAX_OUTS],
             a: [1.0; MAX_OUTS],
             b: [1.0; MAX_OUTS],
