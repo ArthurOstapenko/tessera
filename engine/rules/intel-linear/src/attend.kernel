@@ -160,6 +160,25 @@ kernel void intel_attn_reduce(
 
 #define IA_D_PER (IA_D / 16u)
 
+#ifndef IA_KPF
+#define IA_KPF 0u
+#endif
+
+#if IA_FMT == IA_FP8
+#define IA_KPF_EB 1u
+#elif IA_FMT == IA_BF16 || IA_FMT == IA_F16
+#define IA_KPF_EB 2u
+#else
+#define IA_KPF_EB 4u
+#endif
+
+// Pull the future K row into cache IA_KPF subgroups early.
+static inline void ia_pf_krow(global const uchar *base, ulong byte0, uint lane) {
+    if (lane < (IA_D * IA_KPF_EB) / 64u) {
+        prefetch((const __global char *)(base + byte0 + ((ulong)lane << 6)), 1);
+    }
+}
+
 IA_ATTN_SIG {
     uint gid = get_group_id(0);
     uint sp = gid % splits;
@@ -198,6 +217,14 @@ IA_ATTN_SIG {
         for (uint kp = k_start + sg; kp < k_end; kp += IA_SGS) {
             uint prow = ia_kept_row(slot, kp, kept_mode, kept_param, page_shift, page_mask, page_table);
             ulong kv_off = ((ulong)prow * kv_heads + kvh) * IA_D;
+#if IA_KPF > 0u
+            uint knf = kp + IA_SGS * IA_KPF;
+            if (knf < k_end) {
+                uint frow = ia_kept_row(slot, knf, kept_mode, kept_param, page_shift, page_mask, page_table);
+                ulong fbytes = ((ulong)frow * kv_heads + kvh) * (IA_D * IA_KPF_EB);
+                ia_pf_krow((global const uchar *)k_buf, fbytes, lane);
+            }
+#endif
             float qk = 0.0f;
             #pragma unroll
             for (uint u = 0u; u < IA_D_PER; u++) {

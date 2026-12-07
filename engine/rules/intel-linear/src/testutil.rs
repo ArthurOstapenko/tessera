@@ -2,14 +2,15 @@
 
 use tessera_gpukit::backend::Backend;
 use tessera_gpukit::platform::{Asked, Platform};
-use tessera_graph::DimName::{Hidden, Rows, Seqs};
+use tessera_graph::DimName::{Context, Hidden, Rows, Seqs};
 use tessera_graph::{DType, Dim, DimExpr, Graph, PathSeg, Role};
 use tessera_interp::{Store, Tensor, run, run_kept};
 pub use tessera_lower::form::named;
 pub use tessera_lower::{Device, Pins};
-use tessera_lower::{Limits, Pick, Settings, Shape, View, lower};
+use tessera_lower::{Limits, Pick, Settings, Shape, Source, View, lower};
 use tessera_run::{Run, open};
 pub use tessera_testkit::Noise;
+use tessera_testkit::graphs::gqa_attend_rows;
 pub use tessera_testkit::graphs::{linear, ragged_delta, with_stage};
 use tessera_testkit::{cosine_f32, delta_inputs, max_abs_diff};
 use tessera_trace::{EntryKind, Model, Port, Taps, TensorType, Weights};
@@ -471,4 +472,405 @@ pub fn check_step4_cpu(dir: &std::path::Path) {
         String::from_utf8_lossy(&run.stderr)
     );
     check_step4_swizzles();
+}
+
+/// Entry names and `IA_KPF` defines for each `kpf` distance.
+pub fn check_attn_kpf() {
+    let graph = gqa_attend_rows(&[Dim::bounded(Rows, 64)], [8, 2, 64], 512, 2);
+    let decode = [(Seqs, 2u64), (Rows, 2), (Context, 512)];
+    let prefill = [(Seqs, 2u64), (Rows, 16), (Context, 512)];
+    let mut texts = Vec::new();
+    for kpf in 0..=4u64 {
+        let dev = attn_device(kpf);
+        let plan = lower(&graph, 0, &decode, &dev).unwrap();
+        let step = plan
+            .steps
+            .iter()
+            .find(|s| s.kernel.name().starts_with("intel_attn_dec"))
+            .expect("a decode step");
+        let want = format!("intel_attn_dec_64_f32_k{kpf}");
+        assert_eq!(&*step.kernel.entry(), want.as_str(), "kpf {kpf} entry");
+        let text = attn_text(step);
+        assert!(
+            text.contains(&format!("#define IA_KPF {kpf}u")),
+            "kpf {kpf} define"
+        );
+        texts.push(text);
+    }
+    assert_eq!(
+        texts.iter().collect::<std::collections::HashSet<_>>().len(),
+        5,
+        "each distance gets its own source"
+    );
+    let plan = lower(&graph, 0, &prefill, &attn_device(3)).unwrap();
+    let step = plan
+        .steps
+        .iter()
+        .find(|s| s.kernel.name().starts_with("intel_attn_pf"))
+        .expect("a prefill step");
+    assert_eq!(
+        &*step.kernel.entry(),
+        "intel_attn_pf_64_f32",
+        "prefill entry"
+    );
+    assert!(
+        !attn_text(step).contains("#define IA_KPF 3u"),
+        "prefill ignores the prefetch distance"
+    );
+    let over = attn_device(0);
+    assert!(
+        over.clone().knobs.parse("intel_attn:kpf=5").is_err(),
+        "kpf stops at four"
+    );
+}
+
+/// A B70 device asking for `kpf` K prefetch lines.
+fn attn_device(kpf: u64) -> Device {
+    let mut dev = Device::default().on(b70());
+    if kpf > 0 {
+        dev.knobs
+            .parse(&format!("intel_attn:kpf={kpf},rows=1..15,chip=0xe223"))
+            .unwrap();
+    }
+    dev
+}
+
+/// The Intel source a step compiles.
+fn attn_text(step: &tessera_lower::Step) -> &'static str {
+    match step.kernel.source() {
+        Source::Fixed { text, .. } => text[Backend::Intel],
+        Source::Made(_) => panic!("intel_attn ships hand-written text"),
+    }
+}
+
+/// C that stands in for the OpenCL runtime.
+const DECODE_HEAD: &str = r##"
+#include <math.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <string.h>
+typedef unsigned char uchar;
+typedef unsigned short ushort;
+typedef unsigned int uint;
+typedef unsigned long ulong;
+typedef float half;
+#define kernel
+#define global
+#define __global
+#define local static
+#define CLK_LOCAL_MEM_FENCE 1
+#define intel_reqd_sub_group_size(x)
+#define INTEL_ATTN_ENTRY ia_decode_run
+#define min(a, b) ((a) < (b) ? (a) : (b))
+#define max(a, b) ((a) > (b) ? (a) : (b))
+#define fma(a, b, c) fmaf((a), (b), (c))
+#define exp2(x) exp2f(x)
+#define barrier(flag) bar_go(&g_grp)
+#define prefetch(line, count) ia_probe((const unsigned char *)(line), 64L * (count))
+static float bf2f(ushort bits) {
+    union { unsigned int u; float f; } cast;
+    cast.u = (unsigned int)bits << 16;
+    return cast.f;
+}
+static float e4m3_f32(uchar byte) {
+    int biased = (byte >> 3) & 15;
+    float unit = (float)(byte & 7) / 8.0f + (biased ? 1.0f : 0.0f);
+    float value = unit * ldexpf(1.0f, biased ? biased - 7 : -6);
+    return (byte & 0x80u) ? -value : value;
+}
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    int arrived;
+    int round;
+    int members;
+} Bar;
+static Bar g_grp, g_sub[8];
+static float g_part[8][16];
+static void bar_go(Bar *bar) {
+    pthread_mutex_lock(&bar->mu);
+    int seen = bar->round;
+    if (++bar->arrived == bar->members) {
+        bar->arrived = 0;
+        bar->round++;
+        pthread_cond_broadcast(&bar->cv);
+    } else {
+        while (seen == bar->round) {
+            pthread_cond_wait(&bar->cv, &bar->mu);
+        }
+    }
+    pthread_mutex_unlock(&bar->mu);
+}
+static void bar_open(Bar *bar, int members) {
+    pthread_mutex_init(&bar->mu, 0);
+    pthread_cond_init(&bar->cv, 0);
+    bar->arrived = 0;
+    bar->round = 0;
+    bar->members = members;
+}
+static __thread uint g_tid, g_sg, g_lane;
+static uint g_group;
+static inline uint get_group_id(uint dim) { (void)dim; return g_group; }
+static inline uint get_local_id(uint dim) { (void)dim; return g_tid; }
+static inline uint get_sub_group_id(void) { return g_sg; }
+static inline uint get_sub_group_local_id(void) { return g_lane; }
+static float sub_group_reduce_add(float x) {
+    float total = 0.0f;
+    g_part[g_sg][g_lane] = x;
+    bar_go(&g_sub[g_sg]);
+    for (int at = 0; at < 16; at++) {
+        total += g_part[g_sg][at];
+    }
+    bar_go(&g_sub[g_sg]);
+    return total;
+}
+static const unsigned char *g_kbase, *g_klive;
+static long g_kspan, g_block;
+static _Atomic long g_probes, g_faults;
+static void ia_probe(const unsigned char *line, long bytes) {
+    long off = line - g_kbase, cut;
+    g_probes++;
+    if (off < 0 || off + bytes > g_kspan) {
+        g_faults++;
+        return;
+    }
+    if ((off % g_block) + bytes > g_block || !g_klive[off / g_block]) {
+        g_faults++;
+    }
+    for (cut = 0; cut + 4 <= bytes; cut += 4) {
+        unsigned int word;
+        memcpy(&word, line + cut, 4);
+        g_faults += word == 0xA5A5A5A5u;
+    }
+}
+"##;
+
+/// A two-row, two-KV-head decode against an exact f64 softmax.
+const DECODE_MAIN: &str = r##"
+#define DK_ROWS 2u
+#define DK_HEADS 4u
+#define DK_KVH 2u
+#define DK_CTX 64u
+#define DK_SLOTS 4u
+#define DK_SPLIT 1u
+#if IA_FMT == IA_F32
+#define DK_EB 4
+#elif IA_FMT == IA_BF16
+#define DK_EB 2
+#else
+#error "the CPU decode harness covers f32 and bf16 keys"
+#endif
+#define DK_BLOCK ((long)IA_D * DK_EB)
+static _Alignas(64) unsigned char kb[DK_SLOTS * DK_CTX * DK_KVH * IA_D * DK_EB];
+static _Alignas(64) unsigned char vb[DK_SLOTS * DK_CTX * DK_KVH * IA_D * DK_EB];
+static unsigned char live[DK_SLOTS * DK_CTX * DK_KVH];
+static float qb[DK_ROWS * DK_HEADS * IA_D], ob[DK_ROWS * DK_HEADS * IA_D];
+static uint slot_of[DK_ROWS], pos_of[DK_ROWS], page[1];
+static unsigned dice = 0x2545F491u;
+static double drand(void) {
+    dice = dice * 1103515245u + 12345u;
+    return (double)(dice >> 9) / 8388608.0 - 1.0;
+}
+static unsigned bits_of(float f) {
+    unsigned bits;
+    memcpy(&bits, &f, 4);
+    return bits;
+}
+static void kv_put(unsigned char *buf, long block, uint d, double x) {
+    unsigned char *at = buf + block * DK_BLOCK + (long)d * DK_EB;
+    float f = (float)x;
+#if IA_FMT == IA_F32
+    memcpy(at, &f, 4);
+#else
+    ushort cut = (ushort)((bits_of(f) + 0x8000u) >> 16);
+    memcpy(at, &cut, 2);
+#endif
+}
+static double kv_at(const unsigned char *buf, long block, uint d) {
+    const unsigned char *at = buf + block * DK_BLOCK + (long)d * DK_EB;
+#if IA_FMT == IA_F32
+    float f;
+    memcpy(&f, at, 4);
+    return (double)f;
+#else
+    ushort cut;
+    memcpy(&cut, at, 2);
+    return (double)bf2f(cut);
+#endif
+}
+static void *lane_main(void *arg) {
+    uint tid = *(const uint *)arg;
+    g_tid = tid;
+    g_sg = tid / 16u;
+    g_lane = tid % 16u;
+    ia_decode_run(qb, kb, vb, slot_of, pos_of, page, ob, 0.125f, DK_ROWS, DK_CTX, DK_HEADS,
+                  DK_KVH, DK_SPLIT, 0u, DK_CTX, 0u, 0u, 1u);
+    return 0;
+}
+static double worst_out(void) {
+    double score[DK_CTX], weight[DK_CTX], worst = 0.0;
+    for (uint row = 0; row < DK_ROWS; row++) {
+        for (uint head = 0; head < DK_HEADS; head++) {
+            uint kvh = head / (DK_HEADS / DK_KVH);
+            uint lim = min(pos_of[row] + 1u, DK_CTX);
+            double top = -INFINITY, denom = 0.0;
+            for (uint key = 0; key < lim; key++) {
+                long block = ((long)slot_of[row] * DK_CTX + key) * DK_KVH + kvh;
+                double dot = 0.0;
+                for (uint d = 0; d < IA_D; d++) {
+                    dot += (double)qb[(size_t)row * DK_HEADS * IA_D + (size_t)head * IA_D + d]
+                        * kv_at(kb, block, d);
+                }
+                score[key] = dot * 0.18033688011112043;
+                top = max(top, score[key]);
+            }
+            for (uint key = 0; key < lim; key++) {
+                weight[key] = pow(2.0, score[key] - top);
+                denom += weight[key];
+            }
+            for (uint d = 0; d < IA_D; d++) {
+                double numer = 0.0;
+                for (uint key = 0; key < lim; key++) {
+                    long block = ((long)slot_of[row] * DK_CTX + key) * DK_KVH + kvh;
+                    numer += weight[key] * kv_at(vb, block, d);
+                }
+                double gap = fabs((double)ob[(size_t)row * DK_HEADS * IA_D + (size_t)head * IA_D + d]
+                    - numer / denom);
+                worst = max(worst, gap);
+            }
+        }
+    }
+    return worst;
+}
+int main(void) {
+    _Static_assert(IA_THREADS == 128u, "one decode group is 128 threads");
+    _Static_assert(IA_SGS == 8u, "one decode group is eight sub groups");
+    _Static_assert(IA_D == 64u, "the harness decodes width 64");
+    _Static_assert(DK_BLOCK % 64 == 0, "prefetch lines tile each K row");
+    bar_open(&g_grp, 128);
+    for (int at = 0; at < 8; at++) {
+        bar_open(&g_sub[at], 16);
+    }
+    memset(kb, 0xA5, sizeof kb);
+    memset(vb, 0xA5, sizeof vb);
+    slot_of[0] = 0u;
+    slot_of[1] = 3u;
+    pos_of[0] = 36u;
+    pos_of[1] = 63u;
+    for (uint row = 0; row < DK_ROWS; row++) {
+        for (uint key = 0; key <= pos_of[row]; key++) {
+            long base = ((long)slot_of[row] * DK_CTX + key) * DK_KVH;
+            for (uint kvh = 0; kvh < DK_KVH; kvh++) {
+                live[base + kvh] = 1;
+                for (uint d = 0; d < IA_D; d++) {
+                    kv_put(kb, base + (long)kvh, d, drand() * 0.7);
+                    kv_put(vb, base + (long)kvh, d, drand() * 0.7);
+                }
+            }
+        }
+    }
+    for (size_t at = 0; at < sizeof qb / sizeof qb[0]; at++) {
+        qb[at] = (float)(drand() * 0.9);
+    }
+    g_kbase = kb;
+    g_klive = live;
+    g_kspan = (long)sizeof kb;
+    g_block = DK_BLOCK;
+    for (uint grp = 0; grp < DK_ROWS * DK_KVH * DK_SPLIT; grp++) {
+        pthread_t th[128];
+        uint ids[128];
+        g_group = grp;
+        for (int at = 0; at < 128; at++) {
+            ids[at] = (uint)at;
+            pthread_create(&th[at], 0, lane_main, &ids[at]);
+        }
+        for (int at = 0; at < 128; at++) {
+            pthread_join(th[at], 0);
+        }
+    }
+    unsigned long long fold = 0xcbf29ce484222325ULL;
+    const unsigned char *raw = (const unsigned char *)ob;
+    for (size_t at = 0; at < sizeof ob; at++) {
+        fold = (fold ^ raw[at]) * 0x100000001b3ULL;
+    }
+    double worst = worst_out();
+    long probes = atomic_load(&g_probes), faults = atomic_load(&g_faults);
+    printf("fmt=%u kpf=%u out_max_abs=%.3e probes=%ld faults=%ld fold=%016llx\n",
+           (unsigned)IA_FMT, (unsigned)IA_KPF, worst, probes, faults, fold);
+    return worst > 1e-3 || faults != 0 || (probes > 0) != (IA_KPF > 0u);
+}
+"##;
+
+/// Runs the decode body on CPU at each `kpf` distance.
+pub fn check_attn_cpu(dir: &std::path::Path) {
+    let kernel = include_str!("attend.kernel");
+    let helpers = kernel
+        .find("static inline float4 ia_load_kv4")
+        .expect("kv4 loader");
+    kernel
+        .find("#if defined(IA_REDUCE)")
+        .expect("reduce branch");
+    let sig = kernel.find("#define IA_ATTN_SIG").expect("signature macro");
+    let prefill = kernel.find("#define IA_DBLKS").expect("prefill branch");
+    let decode = kernel[..prefill].rfind("#else").expect("decode tail");
+    let body = format!(
+        "{}{}\n#endif\n{DECODE_MAIN}",
+        &kernel[..helpers],
+        &kernel[sig..decode]
+    );
+    let dir = dir.join(format!("tessera-attn-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for fmt in [0u32, 1] {
+        let folds: Vec<String> = [0u32, 1, 2, 4]
+            .iter()
+            .map(|kpf| run_decode_cpu(&dir, fmt, *kpf, &body))
+            .collect();
+        assert!(
+            folds.windows(2).all(|pair| pair[0] == pair[1]),
+            "prefetch distance moved the {fmt} decode output: {folds:?}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Compiles and runs one decode build.
+fn run_decode_cpu(dir: &std::path::Path, fmt: u32, kpf: u32, body: &str) -> String {
+    let stem = format!("dec_{fmt}_{kpf}");
+    let c = dir.join(format!("{stem}.c"));
+    let bin = dir.join(&stem);
+    std::fs::write(&c, format!("{DECODE_HEAD}{body}")).unwrap();
+    let built = ["clang", "cc"]
+        .iter()
+        .filter_map(|cc| {
+            std::process::Command::new(cc)
+                .arg(&c)
+                .arg("-O2")
+                .arg("-std=gnu11")
+                .args(["-DIA_DECODE=1", "-DIA_D=64"])
+                .arg(format!("-DIA_FMT={fmt}"))
+                .arg(format!("-DIA_KPF={kpf}"))
+                .args(["-Wno-unknown-attributes", "-Wno-unknown-pragmas"])
+                .arg("-o")
+                .arg(&bin)
+                .arg("-lm")
+                .arg("-lpthread")
+                .output()
+                .ok()
+        })
+        .find(|out| out.status.success())
+        .unwrap_or_else(|| panic!("clang builds the {stem} harness"));
+    let log = String::from_utf8_lossy(&built.stderr).to_string();
+    if let Some(err) = log.split_once("error:") {
+        panic!("{stem}{} did not compile", err.1);
+    }
+    let ran = std::process::Command::new(&bin).output().unwrap();
+    let text = String::from_utf8_lossy(&ran.stdout).trim().to_string();
+    println!("{text}");
+    assert!(ran.status.success(), "{stem} diverged: {text}");
+    text.split("fold=")
+        .last()
+        .unwrap_or_default()
+        .trim()
+        .to_string()
 }

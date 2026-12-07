@@ -23,6 +23,7 @@ tessera_registry::knob_table! {
     split_goal, knob 1..=256, dynamic;
     split_min_keys = 256, knob 64..=4096;
     prefill_min_rows = 16, knob 1..=64;
+    kpf = 0, knob 0..=4;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,22 +107,27 @@ impl KeptInfo {
     }
 }
 
-type AttnCache =
-    std::sync::Mutex<std::collections::HashMap<(bool, usize, u8), (&'static str, &'static str)>>;
+type AttnCache = std::sync::Mutex<
+    std::collections::HashMap<(bool, usize, u8, usize), (&'static str, &'static str)>,
+>;
 
-fn attn_source(prefill: bool, width: usize, fmt: KvFmt) -> Source {
-    // Cache one specialized source per (mode, width, kv_fmt).
+fn attn_source(prefill: bool, width: usize, fmt: KvFmt, kpf: usize) -> Source {
+    // Cache one specialized source per (mode, width, kv_fmt, kpf).
     static CACHE: std::sync::OnceLock<AttnCache> = std::sync::OnceLock::new();
     let map = CACHE.get_or_init(Default::default);
-    let key = (prefill, width, fmt as u8);
+    let kpf = if prefill { 0 } else { kpf.min(4) };
+    let key = (prefill, width, fmt as u8, kpf);
     let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
     let (text, entry) = *guard.entry(key).or_insert_with(|| {
         let kind = if prefill { "pf" } else { "dec" };
-        let entry: &'static str =
-            Box::leak(format!("intel_attn_{kind}_{width}_{}", fmt.tag()).into_boxed_str());
+        let suffix = if prefill { String::new() } else { format!("_k{kpf}") };
+        let entry: &'static str = Box::leak(
+            format!("intel_attn_{kind}_{width}_{}{suffix}", fmt.tag()).into_boxed_str(),
+        );
         let mode_def = if prefill { "IA_PREFILL" } else { "IA_DECODE" };
+        let kpf_def = if prefill { String::new() } else { format!("#define IA_KPF {kpf}u\n") };
         let prefix = format!(
-            "#define {mode_def} 1\n#define IA_D {width}u\n#define IA_FMT {}u\n#define INTEL_ATTN_ENTRY {entry}\n",
+            "#define {mode_def} 1\n#define IA_D {width}u\n#define IA_FMT {}u\n{kpf_def}#define INTEL_ATTN_ENTRY {entry}\n",
             fmt as u8,
         );
         let full = Box::leak(format!("{prefix}{COMMON}{SOURCE}").into_boxed_str());
@@ -172,6 +178,7 @@ struct AttnSpec {
     fmt: KvFmt,
     prefill: bool,
     splits: usize,
+    kpf: usize,
 }
 
 /// Intel Xe2 FlashAttention-2 prefill and split-KV decode kernel.
@@ -185,7 +192,7 @@ struct AttnSpec {
     emits = f32_only,
     needs = attn_needs(&self.0),
     order = Order::PerConfig,
-    source = attn_source(self.0.prefill, self.0.width, self.0.fmt),
+    source = attn_source(self.0.prefill, self.0.width, self.0.fmt, self.0.kpf),
     launches = attn_launches,
     load = attn_load,
 )]
@@ -372,6 +379,7 @@ fn propose_intel_attn(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     } else {
         choose_splits(tune, rows * kv_heads, keys.most())
     };
+    let kpf = if prefill { 0 } else { tune.kpf().min(4) };
     let spec = AttnSpec {
         seqs,
         rows,
@@ -385,6 +393,7 @@ fn propose_intel_attn(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         fmt,
         prefill,
         splits,
+        kpf,
     };
     let out_len = rows * heads * width;
     if splits == 1 {
