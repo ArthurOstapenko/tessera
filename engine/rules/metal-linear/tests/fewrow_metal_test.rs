@@ -77,13 +77,15 @@ fn fewrow_plans() {
         let picked = names(&g, rows, &nine);
         assert!(!picked.contains(&"fewrow_metal_bf16"), "{picked:?}");
     }
-    // BF16 compute and the default row floor also stay elsewhere.
-    let mut bf16 = favored.clone();
+    // Default row floor stays elsewhere. BF16 compute also matches.
+    let picked = names(&linear(2048, 4096, plain), 9, &favored);
+    assert!(!picked.contains(&"fewrow_metal_bf16"), "{picked:?}");
+    let mut bf16 = apple();
     bf16.compute = Compute::Bf16;
-    for (dev, rows) in [(&bf16, 16), (&favored, 9)] {
-        let picked = names(&linear(2048, 4096, plain), rows, dev);
-        assert!(!picked.contains(&"fewrow_metal_bf16"), "{picked:?}");
-    }
+    assert_eq!(
+        names(&linear(2048, 4096, plain), 24, &bf16),
+        ["fewrow_metal_bf16"]
+    );
     // Plan Rows (24) wins over local rows (12).
     let g = tessera_testkit::freeze_local_rows(linear(2048, 4096, plain), 12);
     for (spec, want) in [

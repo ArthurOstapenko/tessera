@@ -2,7 +2,7 @@
   {
     "name": "tiled_bf16_prefill_m4",
     "graph": {"narrow": {"k": 256, "n": 256, "epi": "plain", "prep": false, "batch": 0, "keep_product": false, "max_rows": 128}},
-    "sizes": {"Rows": 32},
+    "sizes": {"Rows": 48},
     "platform": {"mock": {"backend": "metal", "arch": "applegpu_g16g", "name": "Apple M4", "units": 10, "bandwidth": 120000000000.0, "msl_bfloat": true, "tensor_ops": true}},
     "pins": {"weights": "bf16", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
     "compute": "bf16",
@@ -17,7 +17,7 @@
   {
     "name": "tiled_bf16_swiglu_m4",
     "graph": {"swiglu": {"k": 256, "n": 256, "max_rows": 128, "flip": false}},
-    "sizes": {"Rows": 32},
+    "sizes": {"Rows": 48},
     "platform": {"mock": {"backend": "metal", "arch": "applegpu_g16g", "name": "Apple M4", "units": 10, "bandwidth": 120000000000.0, "msl_bfloat": true, "tensor_ops": true}},
     "pins": {"weights": "bf16", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
     "compute": "bf16",

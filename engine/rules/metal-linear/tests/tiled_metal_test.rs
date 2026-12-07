@@ -381,7 +381,7 @@ fn small_m_wins_unfavored() {
         assert_eq!(rules(&p), [RULE], "{shape:?}");
         assert_eq!(entries(&p), ["tiled_bf16_8x64"], "{shape:?}");
     }
-    let mid = plan(m4_pro(), (16, 3072, 2304));
+    let mid = plan(m4_pro(), (33, 3072, 2304));
     assert_eq!(rules(&mid), [RULE]);
     assert_eq!(entries(&mid), ["tiled_metal_bf16"]);
 }
