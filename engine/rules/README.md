@@ -9,6 +9,7 @@
 <tr><td><a href="cuda-attention">cuda-attention/</a></td><td>tessera-cuda-attention</td><td>CUDA MLA, GQA, QSA, and indexer kernels, registered as lowering rules</td></tr>
 <tr><td><a href="cuda-dflash">cuda-dflash/</a></td><td>tessera-cuda-dflash</td><td>CUDA fused DFlash bridge, refine, and selector kernels</td></tr>
 <tr><td><a href="cuda-head">cuda-head/</a></td><td>tessera-cuda-head</td><td>CUDA screened LM head: INT4 screen, exact BF16 pick</td></tr>
+<tr><td><a href="cuda-int8">cuda-int8/</a></td><td>tessera-cuda-int8</td><td>CUDA decode and Tensor-Core matmul for int8 group weights</td></tr>
 <tr><td><a href="cuda-kernels">cuda-kernels/</a></td><td>tessera-cuda-kernels</td><td>CUDA kernel files and their lowering rules</td></tr>
 <tr><td><a href="cuda-linear">cuda-linear/</a></td><td>tessera-cuda-linear</td><td>CUDA MXFP8 and linear lowering rules and kernels</td></tr>
 <tr><td><a href="cuda-rocm-attention">cuda-rocm-attention/</a></td><td>tessera-cuda-rocm-attention</td><td>CUDA and ROCm attention kernels, registered as lowering rules</td></tr>

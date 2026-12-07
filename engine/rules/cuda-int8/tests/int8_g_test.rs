@@ -1,0 +1,92 @@
+//! Lowering and CUDA parity tests for int8 group matmuls.
+
+use std::slice::from_ref;
+use tessera_cuda_int8 as _;
+use tessera_cuda_linear as _;
+use tessera_device_linear as _;
+use tessera_gpukit::backend::{Backend, picked};
+use tessera_graph::{DType, Dim, DimName::Rows, Graph, Op};
+use tessera_interp::{Tensor, run};
+use tessera_kernels as _;
+use tessera_linear as _;
+use tessera_lower::form::{BF16_FORM, named};
+use tessera_lower::{Device, Limits, Pins, Platform, Settings, lower};
+use tessera_run_device::testing::runs;
+use tessera_testkit::{Noise, graphs::linear, max_abs_diff};
+
+fn graph(k: usize, n: usize, bf16: bool) -> Graph {
+    let mut g = linear(&[Dim::bounded(Rows, 4096)], k as u64, n as u64);
+    if bf16 {
+        g.entries[0].inputs[0].ty.dtype = DType::Bf16;
+        for u in &mut g.nodes {
+            if matches!(u.op, Op::Input { port: 0, .. }) {
+                u.ty.dtype = DType::Bf16;
+            }
+        }
+    }
+    g
+}
+
+fn served(n: &str, g: usize, r: usize, k: usize) -> bool {
+    (r <= 8 && k.is_multiple_of(8 * g)) || (r > 8 && n != "int8_g128" && k.is_multiple_of(128))
+}
+
+fn check(set: &Settings, rng: &mut Noise, k: usize, n: usize, name: &str, g: usize) {
+    let form = named(name).unwrap();
+    let wv: Vec<f32> = (0..n * k).map(|_| rng.draw() * 0.05).collect();
+    let w = Tensor::f32(vec![n, k], form.roundtrip(&wv));
+    for (r, bf16) in [(1, false), (3, true), (8, false), (70, false), (130, true)] {
+        let xr: Vec<f32> = (0..r * k).map(|_| rng.draw()).collect();
+        let x = Tensor::f32(vec![r, k], BF16_FORM.roundtrip(&xr));
+        let want = run(&graph(k, n, false), from_ref(&w), 0, from_ref(&x)).unwrap();
+        let mut pins = Pins::default().pin("w", form);
+        if bf16 {
+            pins = pins.activations(BF16_FORM).outputs(BF16_FORM);
+        }
+        let dev = Device::guess(set).pinned(pins);
+        let plan = lower(&graph(k, n, bf16), 0, &[(Rows, r as u64)], &dev).unwrap();
+        let hit = plan.steps.iter().any(|s| s.rule == "cuda_int8_g");
+        let ours = served(name, g, r, k);
+        let narrow = ours && r <= 8 && n < 16 * dev.platform.units as usize;
+        assert!(hit == ours || narrow, "{name} r={r}");
+        let xin = match bf16 {
+            true => Tensor::from_bytes(vec![r, k], DType::Bf16, &BF16_FORM.pack(&xr)),
+            false => x,
+        };
+        let mut rr = tessera_run::open(plan, set).unwrap();
+        rr.load(0, w.view()).unwrap();
+        let out = rr.run(&[xin.view()]).unwrap().remove(0);
+        let diff = max_abs_diff(want[0].floats().unwrap(), &out.view().to_f32().unwrap());
+        assert!(diff <= [2e-3, 0.05][bf16 as usize], "{name} r={r}");
+    }
+}
+
+#[test]
+fn int8_g_parity() {
+    let forms = ["int8_g16", "q8_0", "int8_g64", "int8_g128"];
+    let mut lim = Limits::assumed();
+    (lim.group_bytes, lim.dynamic_group_bytes) = (48 << 10, 99 << 10);
+    let mut plat = Platform::host(lim);
+    (plat.backend, plat.arch, plat.name) = ("cuda".into(), "sm_121a".into(), "NVIDIA GB10".into());
+    (plat.units, plat.bandwidth) = (48, 273e9);
+    for (fi, name) in forms.into_iter().enumerate() {
+        let pins = Pins::default().pin("w", named(name).unwrap());
+        let dev = Device::default().on(plat.clone()).pinned(pins);
+        for r in [1u64, 3, 8, 64, 2048] {
+            let p = lower(&graph(2048, 512, false), 0, &[(Rows, r)], &dev).unwrap();
+            let hit = p.steps.iter().any(|s| s.rule == "cuda_int8_g");
+            let ok = served(name, 16 << fi, r as usize, 2048);
+            assert_eq!(hit, ok, "{name} r={r}");
+        }
+    }
+    let cuda = |s: &Settings| picked() == Some(Backend::Cuda) && s.gpu() == Some(Backend::Cuda);
+    let Some(set) = runs().into_iter().find(cuda) else {
+        return;
+    };
+    let mut rng = Noise(0);
+    for (k, n) in [(2048, 3072), (1152, 132)] {
+        for (fi, name) in forms.into_iter().enumerate() {
+            check(&set, &mut rng, k, n, name, 16 << fi);
+        }
+    }
+}

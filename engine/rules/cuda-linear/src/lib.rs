@@ -30,15 +30,15 @@ pub(crate) const PREFILL_UTIL: &[(&str, &str)] = &[
     ("prefill_util.cuh", include_str!("prefill_util.cuh")),
 ];
 
-pub(crate) struct MatmulSite {
-    pub(crate) x_t: T,
-    pub(crate) w_t: T,
-    pub(crate) form: &'static dyn Stored,
-    pub(crate) m: usize,
-    pub(crate) n: usize,
-    pub(crate) k: usize,
-    pub(crate) x_bf16: bool,
-    pub(crate) y_bf16: bool,
+pub struct MatmulSite {
+    pub x_t: T,
+    pub w_t: T,
+    pub form: &'static dyn Stored,
+    pub m: usize,
+    pub n: usize,
+    pub k: usize,
+    pub x_bf16: bool,
+    pub y_bf16: bool,
 }
 
 pub(crate) fn sm120(chip: &str) -> bool {
@@ -48,7 +48,7 @@ pub(crate) fn sm120(chip: &str) -> bool {
         .is_ok_and(|v| v >= 120)
 }
 
-pub(crate) fn plain_bf16(form: &dyn Stored) -> Option<bool> {
+pub fn plain_bf16(form: &dyn Stored) -> Option<bool> {
     match form.name() {
         n if n == F32_FORM.name() => Some(false),
         n if n == BF16_FORM.name() => Some(true),
@@ -60,12 +60,7 @@ pub(crate) fn flag(cond: bool, bit: u32) -> u32 {
     if cond { bit } else { 0 }
 }
 
-pub(crate) fn match_matmul(
-    tree: &Tree,
-    at: T,
-    form_name: &str,
-    k_mult: usize,
-) -> Option<MatmulSite> {
+pub fn match_matmul(tree: &Tree, at: T, form_name: &str, k_mult: usize) -> Option<MatmulSite> {
     let node = tree.node(at);
     if node.term != Term::Op(Op::Matmul) {
         return None;
