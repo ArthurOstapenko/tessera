@@ -168,3 +168,44 @@ pub fn unit_keys(shape: Vec<usize>, width: usize, noise: &mut Noise) -> Tensor {
     }
     Tensor::f32(shape, vals)
 }
+
+/// Build the seven delta inputs for one ragged batch.
+pub fn delta_inputs(
+    dims: [u64; 4],
+    slots: Vec<u32>,
+    pos: Vec<u32>,
+    draws: &mut Noise,
+) -> [Tensor; 7] {
+    let [heads, kv, dk, dv] = dims;
+    let n = slots.len();
+    let qk = vec![n, kv as usize, dk as usize];
+    let q = unit_keys(qk.clone(), dk as usize, draws);
+    let k = unit_keys(qk, dk as usize, draws);
+    let v = Tensor::f32(
+        vec![n, heads as usize, dv as usize],
+        (0..n * heads as usize * dv as usize)
+            .map(|_| draws.draw())
+            .collect(),
+    );
+    let decay = Tensor::f32(
+        vec![n, heads as usize],
+        (0..n * heads as usize)
+            .map(|_| -draws.draw().abs())
+            .collect(),
+    );
+    let rate = Tensor::f32(
+        vec![n, heads as usize],
+        (0..n * heads as usize)
+            .map(|_| (draws.draw() + 1.0) * 0.5)
+            .collect(),
+    );
+    [
+        q,
+        k,
+        v,
+        decay,
+        rate,
+        Tensor::u32(vec![n], slots),
+        Tensor::u32(vec![n], pos),
+    ]
+}

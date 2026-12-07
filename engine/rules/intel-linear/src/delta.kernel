@@ -57,9 +57,9 @@ static inline float4 idl_step4(
     for (uint g = 0u; g < i_per; g += 4u) {
         float4 k4 = vload4(0, k_row + g);
         float4 q4 = vload4(0, q_row + g);
-        S[g + 2u] = fma((float4)(k4.x), chg, S[g + 2u]);
-        S[g + 3u] = fma((float4)(k4.y), chg, S[g + 3u]);
-        r1 = fma(S[g + 2u], (float4)(q4.x), fma(S[g + 3u], (float4)(q4.y), r1));
+        S[g + 2u] = fma((float4)(k4.z), chg, S[g + 2u]);
+        S[g + 3u] = fma((float4)(k4.w), chg, S[g + 3u]);
+        r1 = fma(S[g + 2u], (float4)(q4.z), fma(S[g + 3u], (float4)(q4.w), r1));
     }
     float4 out = r0 + r1;
     out = (float4)(idl_grp_sum(out.x), idl_grp_sum(out.y),
