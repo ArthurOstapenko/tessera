@@ -107,8 +107,9 @@ pub struct PleTable {
     pub offsets: Vec<i64>,
     /// Per head, its row count.
     pub vocab_sizes: Vec<i64>,
-    /// Optional token-id compression table with `pad_token` fallback.
     pub token_map: Option<Vec<i32>>,
+    pub row_dim: Option<usize>,
+    pub cache_rows: Option<usize>,
 }
 
 impl PleTable {
@@ -118,9 +119,12 @@ impl PleTable {
 
     fn misfit(&self, row_dim: usize) -> Option<String> {
         let heads = self.heads();
+        if row_dim == 0 {
+            return Some("PLE row_dim must be positive".into());
+        }
         if self.vocab_sizes.len() != heads {
             return Some(format!(
-                "{heads} offsets but {} vocab sizes",
+                "{heads} offsets != {} vocab sizes",
                 self.vocab_sizes.len()
             ));
         }
@@ -242,6 +246,8 @@ impl PleConfig {
                 offsets: vec![0],
                 vocab_sizes: vec![vocab as i64],
                 token_map: None,
+                row_dim: None,
+                cache_rows: None,
             }],
             pad_token: 0,
             stop_at_eos: false,
@@ -255,22 +261,19 @@ impl PleConfig {
     }
 
     pub fn embed_dim(&self) -> usize {
-        self.row_dim * self.heads()
+        self.tables
+            .iter()
+            .map(|t| t.row_dim.unwrap_or(self.row_dim) * t.heads())
+            .sum()
     }
 
     fn misfit(&self) -> Option<String> {
         if self.tables.is_empty() {
             return Some("PLE requires at least one table".into());
         }
-        if self.row_dim == 0 {
-            return Some("PLE row_dim must be positive".into());
-        }
-        for t in &self.tables {
-            if let Some(why) = t.misfit(self.row_dim) {
-                return Some(why);
-            }
-        }
-        None
+        self.tables
+            .iter()
+            .find_map(|t| t.misfit(t.row_dim.unwrap_or(self.row_dim)))
     }
 
     #[cfg(test)]
@@ -642,7 +645,6 @@ struct PleInner {
     pool: Option<ReadPool>,
     pad_token: i32,
     stop_at_eos: bool,
-    row_dim: usize,
     embed_dim: usize,
     tokens: Vec<Vec<i32>>,
     prev_pos: Vec<u32>,
@@ -771,18 +773,17 @@ impl PleInner {
     }
 
     fn queue_ids(&mut self, ids: &[u64], row_base: Option<usize>) {
-        let dim = self.row_dim;
-        let mut h_off = 0;
+        let (mut h_off, mut col_off) = (0, 0);
         for (ti, table) in self.tables.iter().enumerate() {
-            let heads = table.cfg.heads();
+            let (heads, dim) = (table.cfg.heads(), table.row_dim);
             for (h, &id) in ids[h_off..h_off + heads].iter().enumerate() {
-                if id == u64::MAX {
-                    continue;
+                if id != u64::MAX {
+                    let dst_off = row_base.map_or(0, |b| b + col_off + h * dim);
+                    self.jobs[ti].push((id, dst_off));
                 }
-                let dst_off = row_base.map_or(0, |b| b + (h_off + h) * dim);
-                self.jobs[ti].push((id, dst_off));
             }
             h_off += heads;
+            col_off += heads * dim;
         }
     }
 
@@ -876,8 +877,11 @@ impl PleStore {
         let mut tables = Vec::with_capacity(n_tables);
         let mut open_files = HashMap::new();
         for table in cfg.tables {
-            let reader = TableReader::open(table, cfg.row_dim, cfg.cache_rows, &mut open_files)?;
-            tables.push(reader);
+            let (rd, cr) = (
+                table.row_dim.unwrap_or(cfg.row_dim),
+                table.cache_rows.unwrap_or(cfg.cache_rows),
+            );
+            tables.push(TableReader::open(table, rd, cr, &mut open_files)?);
         }
         let cache_len = cfg.cache_rows.max(1).next_power_of_two();
         Ok(Self {
@@ -889,7 +893,6 @@ impl PleStore {
                 pool: None,
                 pad_token: cfg.pad_token,
                 stop_at_eos: cfg.stop_at_eos,
-                row_dim: cfg.row_dim,
                 embed_dim,
                 tokens: Vec::new(),
                 prev_pos: Vec::new(),

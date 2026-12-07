@@ -1,7 +1,9 @@
 //! End-to-end parity between qwen4_exp forward and ragged stepper.
 
 use tessera_engine::comm::Sockets;
-use tessera_engine::qwen4_exp::{Config, DenseMlp, Index, Moe, program, stepper};
+use tessera_engine::qwen4_exp::{
+    Config, DenseMlp, Index, Moe, RotatedMoe, program, stepper, stepper_host_embed,
+};
 use tessera_engine::testing::{
     argmax_rows, batch_events, collect_ids, float_weights, host_settings, kept_k, loopback_links,
     open_ranked_target, open_target, ple_table, req, row, two_place,
@@ -572,4 +574,119 @@ fn visual_cut_clears() {
     let ev2 = answer(&mut b2, text_q);
     assert_eq!(kept_k(&ev2), None);
     assert_eq!(collect_ids(&ev2), exp);
+}
+
+#[test]
+fn host_embed_parity() {
+    use tessera_engine::{PleRowFormat, PleShard, PleTable};
+    let dir = tessera_testkit::Scratch::new("qwen4-host-embed");
+    for with_ple in [true, false] {
+        let mut c = Config::tiny();
+        if !with_ple {
+            c.ple = None;
+        }
+        let (dev_step, host_step) = (stepper::<Moe>(&c), stepper_host_embed::<Moe>(&c));
+        let w_dev = weights(&dev_step, &mut Noise(19));
+        let path = dir.join(format!("embed_{with_ple}.bin"));
+        let raw: Vec<u8> = w_dev[0]
+            .floats()
+            .unwrap()
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        std::fs::write(&path, &raw).unwrap();
+        let (vocab, hidden) = (c.stack.vocab, c.stack.hidden as usize);
+        let embed = PleTable {
+            shards: vec![PleShard::new(path, 0, vocab)],
+            format: PleRowFormat::F32,
+            multipliers: Vec::new(),
+            offsets: vec![0],
+            vocab_sizes: vec![vocab as i64],
+            token_map: None,
+            row_dim: Some(hidden),
+            cache_rows: Some(64),
+        };
+        let mut e_dev = open_target(&dev_step, &w_dev, 16, &host_settings());
+        let (ple_path, ple_cfg) = if with_ple {
+            let (p, mut cfg) = ple_table();
+            e_dev.set_ple(PleStore::open(cfg.clone()).unwrap());
+            cfg.tables.push(embed);
+            (Some(p), cfg)
+        } else {
+            (None, PleConfig::single(embed, -1, hidden, 64))
+        };
+        let mut e_host = open_target(&host_step, &w_dev[1..], 16, &host_settings());
+        e_host.set_ple(PleStore::open(ple_cfg).unwrap());
+        let seq = [1u32, 3, 5, 2, 7, 4, 9, 6];
+        let prefill: Vec<_> = (0..5).map(|t| row(0, seq[t], t as u32)).collect();
+        assert_eq!(
+            e_host.step(&prefill).unwrap(),
+            e_dev.step(&prefill).unwrap()
+        );
+        for (pos, &tok) in seq.iter().enumerate().skip(5) {
+            let r = [row(0, tok, pos as u32)];
+            assert_eq!(e_host.step(&r).unwrap(), e_dev.step(&r).unwrap());
+        }
+        ple_path.map(std::fs::remove_file);
+    }
+}
+
+#[test]
+fn metal_lower() {
+    use tessera_engine::{form::named, qwen35::Mixing::*};
+    use tessera_graph::{DimName, PathSeg};
+    use tessera_lower::{Device, Pins, Settings as LowerSettings, lower};
+    let mut c = Config::qwen4_35b_a3b(2, 65_536);
+    c.stack.layers = 4;
+    c.layers = vec![Linear, Linear, Linear, Full];
+    let graph = stepper_host_embed::<RotatedMoe>(&c);
+    let [int4, q4, bf16, fp8, k2] =
+        ["int4_g32", "q4_0", "bf16", "fp8", "trellis_k2_mul1"].map(|s| named(s).unwrap());
+    let mut pins = Pins::all(bf16).kept(fp8);
+    for w in &graph.weights {
+        let mut name = String::new();
+        for s in &w.path {
+            if !name.is_empty() {
+                name.push('.');
+            }
+            match s {
+                PathSeg::Field(f) => name.push_str(f),
+                PathSeg::Index(i) => name.push_str(&i.to_string()),
+            }
+        }
+        let dim = |i: usize| w.ty.shape.0[i].value(&graph.dims, &|_| None).unwrap_or(0);
+        let form = match () {
+            _ if name.contains(".moe.")
+                && !name.contains(".shared.")
+                && ["gate", "up", "down"].iter().any(|k| name.ends_with(k)) =>
+            {
+                k2
+            }
+            _ if name == "head" => q4,
+            _ if w.ty.shape.0.len() == 2
+                && !name.ends_with(".router")
+                && dim(0) % 16 == 0
+                && dim(1) % 256 == 0 =>
+            {
+                int4
+            }
+            _ => bf16,
+        };
+        pins = pins.pin(&name, form);
+    }
+    for (arch, want_bf16) in [("applegpu_g14g", false), ("applegpu_g16g", true)] {
+        let plat = tessera_gpukit::Platform::preset("metal", arch).unwrap();
+        assert_eq!(plat.limits.msl_bfloat, want_bf16, "preset {arch}");
+        let dev = Device::guess(&LowerSettings::default())
+            .on(plat)
+            .pinned(pins.clone());
+        for rows in [1u64, 64] {
+            let dims = [
+                (DimName::Rows, rows),
+                (DimName::Seqs, 2),
+                (DimName::Context, 4096),
+            ];
+            assert!(!lower(&graph, 0, &dims, &dev).unwrap().steps.is_empty());
+        }
+    }
 }

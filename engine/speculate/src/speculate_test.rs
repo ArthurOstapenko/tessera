@@ -221,6 +221,8 @@ fn host_embed_drafter_parity() {
                         offsets: vec![0],
                         vocab_sizes: vec![32],
                         token_map: None,
+                        row_dim: None,
+                        cache_rows: None,
                     },
                     0,
                     16,

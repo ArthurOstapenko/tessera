@@ -301,6 +301,8 @@ pub(crate) fn ple(ask: &Ask, weights: &Weights) -> Result<Option<PleConfig>> {
             offsets: t.offsets,
             vocab_sizes: t.vocab_sizes,
             token_map: Some(lut.into_iter().map(|v| v as i32).collect()),
+            row_dim: None,
+            cache_rows: None,
         });
     }
     Ok(Some(PleConfig {

@@ -20,7 +20,13 @@ pub fn vision_offer(
     sentinel: &str,
 ) -> Result<Option<VisionOffer>, Box<dyn Error + Send + Sync>> {
     let has = |o: &dyn Offer| o.slices().iter().any(|s| s.name == sentinel);
-    if let Some(path) = overrides.vision_path() {
+    if let Some(path) = overrides.vision_path()
+        && path != Path::new("auto")
+        && !path.as_os_str().is_empty()
+    {
+        if path == Path::new("off") || path == Path::new("none") {
+            return Ok(None);
+        }
         let offer = tessera_checkpoint::open(path, None)?;
         if !has(offer.as_ref()) {
             return Err(format!("{}: missing {sentinel}", path.display()).into());

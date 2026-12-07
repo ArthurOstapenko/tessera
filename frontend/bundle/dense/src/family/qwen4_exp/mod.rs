@@ -18,6 +18,7 @@ use tessera_checkpoint::{Error as CpError, Offer, OfferOverlay, Shards, Slice, S
 use tessera_engine::Filed;
 use tessera_engine::qwen4_exp::{
     Config, DenseMlp, KflyMeldConfig, KflyMeldMode, Moe, RotatedMoe, program, stepper,
+    stepper_host_embed,
 };
 use tessera_engine::qwen35::Mixing;
 use tessera_engine::{PleConfig, PleRowFormat, PleShard, PleTable};
@@ -29,6 +30,31 @@ use tessera_bundle_core::family::read_kfly_sidecar;
 
 const LM: &str = "model.language_model";
 const PLAIN: &str = "model";
+const EMBED_STEMS: [&str; 2] = ["model.language_model.embed_tokens", "model.embed_tokens"];
+
+fn find_host_embed(
+    dir: &Path,
+    manifest: Option<&str>,
+    user: &[Rule],
+    overrides: &tessera_bundle_core::Overrides,
+    cfg: &Config,
+) -> Result<Option<PleConfig>> {
+    if cfg.tied || overrides.uses_device_embed() {
+        return Ok(None);
+    }
+    let want = [cfg.stack.vocab as usize, cfg.stack.hidden as usize];
+    match tessera_bundle_core::family::host_embed_named(
+        dir,
+        manifest,
+        user,
+        &EMBED_STEMS,
+        Some(want),
+    ) {
+        Ok(found) => Ok(found),
+        Err(e) if matches!(e.downcast_ref::<CpError>(), Some(CpError::Missing(_))) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
 
 /// Picks `model.language_model` for multimodal checkpoints, else `model`.
 pub fn prefix_of(slices: &[Slice]) -> &'static str {
@@ -78,18 +104,32 @@ fn build(ask: &Ask, is_step: bool) -> Result<Built> {
         base_offer
     };
     let make = rule_maker(&offer.slices());
-    let traces = match cfg.is_dense() {
-        true => [
+    let hosted =
+        is_step && find_host_embed(ask.dir, ask.manifest, ask.user, ask.overrides, &cfg)?.is_some();
+    let traces = match (cfg.is_dense(), hosted) {
+        (true, false) => [
             program::<DenseMlp>,
             stepper::<DenseMlp>,
             program::<DenseMlp>,
             stepper::<DenseMlp>,
         ],
-        false => [
+        (true, true) => [
+            program::<DenseMlp>,
+            stepper_host_embed::<DenseMlp>,
+            program::<DenseMlp>,
+            stepper_host_embed::<DenseMlp>,
+        ],
+        (false, false) => [
             program::<Moe>,
             stepper::<Moe>,
             program::<RotatedMoe>,
             stepper::<RotatedMoe>,
+        ],
+        (false, true) => [
+            program::<Moe>,
+            stepper_host_embed::<Moe>,
+            program::<RotatedMoe>,
+            stepper_host_embed::<RotatedMoe>,
         ],
     };
     streamed(offer, ask, is_step, cfg, |c| &mut c.stack, make, traces)
@@ -118,9 +158,15 @@ fn part(_: &Arch, cut: &Cut) -> Result<Part> {
             values,
         ))
     };
-    let steppers: [fn(&Config) -> _; 2] = match cfg.is_dense() {
-        true => [stepper::<DenseMlp>, stepper::<DenseMlp>],
-        false => [stepper::<Moe>, stepper::<RotatedMoe>],
+    let hosted = find_host_embed(&cut.dir, cut.manifest, &[], cut.overrides, &cfg)?.is_some();
+    let steppers: [fn(&Config) -> _; 2] = match (cfg.is_dense(), hosted) {
+        (true, false) => [stepper::<DenseMlp>, stepper::<DenseMlp>],
+        (true, true) => [
+            stepper_host_embed::<DenseMlp>,
+            stepper_host_embed::<DenseMlp>,
+        ],
+        (false, false) => [stepper::<Moe>, stepper::<RotatedMoe>],
+        (false, true) => [stepper_host_embed::<Moe>, stepper_host_embed::<RotatedMoe>],
     };
     from_opened(cut, cfg, layers, make, steppers, open)
 }
@@ -742,11 +788,12 @@ fn ple_table(
     Err(format!("missing PLE table {bd} and {b0}.ngram_embedding").into())
 }
 
-/// The config's host PLE tables and hash parameters, if any.
+/// Host PLE tables and optional host token embeddings.
 pub(crate) fn ple(ask: &Ask, weights: &Weights) -> Result<Option<PleConfig>> {
     let cfg = parse_config(ask.json, ask.sizes)?;
+    let embed_cfg = find_host_embed(ask.dir, ask.manifest, ask.user, ask.overrides, &cfg)?;
     let Some(ple) = &cfg.ple else {
-        return Ok(None);
+        return Ok(embed_cfg);
     };
     let Weights::Streamed(release) = weights else {
         return Err("PLE hash parameters need the open release".into());
@@ -756,7 +803,10 @@ pub(crate) fn ple(ask: &Ask, weights: &Weights) -> Result<Option<PleConfig>> {
         ple.heads as usize,
         ple.dilation as usize,
     );
-    let (mut opened, mut tables) = (None, Vec::with_capacity(ple.layers.len()));
+    let (mut opened, mut tables) = (
+        None,
+        Vec::with_capacity(ple.layers.len() + usize::from(embed_cfg.is_some())),
+    );
     for (ple_idx, &layer) in ple.layers.iter().enumerate() {
         let tail = format!("layers.{layer}.ple.ple_embedding");
         let (lm_base, plain_base) = (format!("{LM}.{tail}"), format!("{PLAIN}.{tail}"));
@@ -795,7 +845,15 @@ pub(crate) fn ple(ask: &Ask, weights: &Weights) -> Result<Option<PleConfig>> {
             offsets,
             vocab_sizes,
             token_map: None,
+            row_dim: None,
+            cache_rows: None,
         });
+    }
+    if let Some(mut emb) = embed_cfg {
+        let mut table = emb.tables.remove(0);
+        table.row_dim = Some(emb.row_dim);
+        table.cache_rows = Some(emb.cache_rows);
+        tables.push(table);
     }
     let row_dim = ple.dim as usize / heads.max(1);
     Ok(Some(PleConfig {

@@ -499,6 +499,8 @@ pub fn ple_table_in(dir: &std::path::Path) -> (std::path::PathBuf, super::PleCon
         offsets: (0..16).map(|h| h * 8).collect(),
         vocab_sizes: vec![8; 16],
         token_map: None,
+        row_dim: None,
+        cache_rows: None,
     };
     (path, super::PleConfig::single(table, 15, row_dim, 64))
 }
@@ -538,6 +540,8 @@ pub fn engram_tables(dir: &std::path::Path, n_tables: usize) -> super::PleConfig
             offsets: offsets.clone(),
             vocab_sizes: vocab_sizes.clone(),
             token_map: Some(token_map),
+            row_dim: None,
+            cache_rows: None,
         });
     }
     super::PleConfig {

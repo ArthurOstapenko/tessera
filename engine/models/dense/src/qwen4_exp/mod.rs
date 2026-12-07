@@ -2,9 +2,11 @@
 
 mod config;
 mod kfly;
+mod mtp;
 
 pub use config::{Config, Index, Ple, mtp_config, mtp_tap_layer};
 pub use kfly::{KflyMeldConfig, KflyMeldMode};
+pub use mtp::{mtp_stepper, mtp_stepper_host_embed};
 
 use crate::qwen35::{
     DeltaNet, Full, KEY_DIM, KEY_HEADS, L2_EPS, Mixing, VALUE_DIM, VALUE_HEADS, norm, rotate_head,
@@ -14,14 +16,13 @@ use config::{
     PLE_LAYERS, PLE_WINDOW, SHARED_FFN,
 };
 use tessera_models_core::shared::{
-    Attend, CalibTaps, CodedExperts, ExpertSet, NOPE, PlainExperts, Steps, Swiglu, TapSink,
-    base_step_ports, cat, hc_post, part, port, push_visual, routed_calib, rows, step_ports_vis,
-    swiglu_tapped,
+    Attend, CalibTaps, CodedExperts, ExpertSet, NOPE, PlainExperts, Steps, Swiglu, TapSink, cat,
+    hc_post, part, port, push_visual, routed_calib, rows, step_ports_vis, swiglu_tapped,
 };
 use tessera_trace::DimName::*;
 use tessera_trace::{
     Act, CalibTap, Composite, DType, Dim, DimExpr, Embed, EntryKind, Graph, Kept, Linear, Mask,
-    Model, PathSeg, Qsa, QsaMrope, Role, Size, Taps, Tensor, TensorType, Vector, Weights, pick,
+    Model, PathSeg, Qsa, QsaMrope, Role, Taps, Tensor, TensorType, Vector, Weights, pick,
 };
 
 /// Grouped zero-centered RMSNorm over `[..lead, HC, Hidden]`, flattened.
@@ -460,7 +461,7 @@ struct Layer<R: Routed> {
 }
 
 struct Qwen4Exp<R: Routed> {
-    embed: Embed,
+    embed: Option<Embed>,
     layers: Vec<Layer<R>>,
     final_hc: FinalMixer,
     head: Option<Embed>,
@@ -468,9 +469,10 @@ struct Qwen4Exp<R: Routed> {
 }
 
 impl<R: Routed> Qwen4Exp<R> {
-    fn declare(m: &Model, c: &Config, with_kfly_taps: bool) -> Self {
+    fn declare(m: &Model, c: &Config, with_kfly_taps: bool, host_embed: bool) -> Self {
+        assert!(!host_embed || !c.tied, "host embed requires untied head");
         let shape = [Vocab.into(), Hidden.into()];
-        let embed = part(m, &mut Vec::new(), "embed", &shape);
+        let embed = (!host_embed).then(|| part(m, &mut Vec::new(), "embed", &shape));
         let mut layers = Vec::with_capacity(c.layers.len());
         for (i, kind) in c.layers.iter().enumerate() {
             let mut path = vec![PathSeg::Field("layers".into()), PathSeg::Index(i as u32)];
@@ -556,7 +558,15 @@ fn run<R: Routed>(
     };
     let body = || {
         let mut sink = TapSink::new(taps);
-        let base_x = m.embed(tokens, &w.embed);
+        let base_x = match (&w.embed, &c.ple) {
+            (Some(embed), _) => m.embed(tokens, embed),
+            (None, Some(p)) => {
+                ple_in
+                    .expect("ple")
+                    .slice(axis, p.layers.len() as u64 * p.dim, Hidden)
+            }
+            (None, None) => ple_in.expect("ple").clone(),
+        };
         let base_x = match vis {
             Some([_, embeds, mask]) => base_x.mul(&mask.expand(axis, Hidden)).add(embeds),
             None => base_x,
@@ -719,7 +729,7 @@ fn run<R: Routed>(
             Some(kw) => kw.apply_head_lock(h),
             None => h,
         };
-        let logits = h_head.unembed(w.head.as_ref().unwrap_or(&w.embed));
+        let logits = h_head.unembed(w.head.as_ref().or(w.embed.as_ref()).expect("head"));
         (logits, sink.join())
     };
     if taps.is_empty() {
@@ -735,7 +745,7 @@ fn run<R: Routed>(
 
 fn traced<R: Routed>(c: &Config, calib: CalibTaps) -> Graph {
     let m = Model::new(c.dims());
-    let w = Qwen4Exp::<R>::declare(&m, c, false);
+    let w = Qwen4Exp::<R>::declare(&m, c, false, false);
     let mut ports = vec![
         port(Role::Tokens, [Seqs, Context], DType::U32),
         port(Role::Positions, [Seqs, Context], DType::U32),
@@ -769,20 +779,26 @@ pub fn calib_program<R: Routed>(c: &Config) -> Graph {
 
 /// Ragged step graph with kept KV and recurrent states.
 pub fn stepper<R: Routed>(c: &Config) -> Graph {
+    stepper_of::<R>(c, false)
+}
+
+/// Ragged step graph taking token embeddings from host `Role::Ple`.
+pub fn stepper_host_embed<R: Routed>(c: &Config) -> Graph {
+    stepper_of::<R>(c, true)
+}
+
+fn stepper_of<R: Routed>(c: &Config, host_embed: bool) -> Graph {
     let mut dims = c.dims();
-    dims.push(Dim {
-        name: Rows,
-        size: Size::Bounded(c.stack.max_context),
-    });
+    dims.push(Dim::bounded(Rows, c.stack.max_context));
     let m = Model::new(dims);
-    let w = Qwen4Exp::<R>::declare(&m, c, !c.stack.taps.is_empty());
-    let ple = c.ple.as_ref().map(|_| {
-        port(
-            Role::Ple,
-            vec![Rows.into(), PLE_LAYERS * PLE_DIM],
-            DType::F32,
-        )
-    });
+    let w = Qwen4Exp::<R>::declare(&m, c, !c.stack.taps.is_empty(), host_embed);
+    let ple_w: Option<DimExpr> = match (c.ple.is_some(), host_embed) {
+        (true, false) => Some(PLE_LAYERS * PLE_DIM),
+        (true, true) => Some(PLE_LAYERS * PLE_DIM + Hidden),
+        (false, true) => Some(Hidden.into()),
+        (false, false) => None,
+    };
+    let ple = ple_w.map(|d| port(Role::Ple, vec![Rows.into(), d], DType::F32));
     let masked = c.stack.steps == Steps::Masked;
     let ([tokens, positions, slots], ple_in, vis, allowed) =
         step_ports_vis(&m, masked, ple, c.multimodal, true);
@@ -795,11 +811,17 @@ pub fn stepper<R: Routed>(c: &Config) -> Graph {
     let has_qsa = c.qsa.is_some() && c.rotary > 0 && c.layers.contains(&Mixing::Full);
     let mrope_state =
         (c.multimodal && has_qsa).then(|| m.kept(TensorType::new(rows([3u64.into()]), DType::U32)));
-    let (kw, vw) = (KEY_HEADS * KEY_DIM, VALUE_HEADS * VALUE_DIM);
-    let kv_shape = rows([KvHeads.into(), HeadDim.into()]);
-    let mut layers = Vec::with_capacity(c.layers.len());
-    for kind in &c.layers {
-        layers.push(match kind {
+    let (kw, vw, kv) = (
+        KEY_HEADS * KEY_DIM,
+        VALUE_HEADS * VALUE_DIM,
+        rows([KvHeads.into(), HeadDim.into()]),
+    );
+    let qsa = c.qsa;
+    let blks = qsa.filter(|q| q.head_dim.is_multiple_of(q.compress));
+    let layers = c
+        .layers
+        .iter()
+        .map(|kind| match kind {
             Mixing::Linear => LayerCache::Linear([
                 kept(vec![Seqs.into(), GDN_HIST.into(), kw.clone()]),
                 kept(vec![Seqs.into(), GDN_HIST.into(), kw.clone()]),
@@ -812,16 +834,13 @@ pub fn stepper<R: Routed>(c: &Config) -> Graph {
                 ]),
             ]),
             Mixing::Full => LayerCache::Full {
-                k: kept(kv_shape.clone()),
-                v: kept(kv_shape.clone()),
-                index: c.qsa.map(|_| kept(rows([INDEX_DIM.into()]))),
-                blocks: c
-                    .qsa
-                    .filter(|q| q.head_dim.is_multiple_of(q.compress))
-                    .map(|_| kept(rows([INDEX_BLOCK_DIM.into()]))),
+                k: kept(kv.clone()),
+                v: kept(kv.clone()),
+                index: qsa.map(|_| kept(rows([INDEX_DIM.into()]))),
+                blocks: blks.map(|_| kept(rows([INDEX_BLOCK_DIM.into()]))),
             },
-        });
-    }
+        })
+        .collect();
     let state = StepState {
         slots: &slots,
         taps: &c.stack.taps,
@@ -849,138 +868,9 @@ pub fn stepper<R: Routed>(c: &Config) -> Graph {
         EntryKind::Forward,
         [port(Role::Taps, [Rows, Hidden], DType::F32)],
     );
-    let head_logits = h_in.unembed(w.head.as_ref().unwrap_or(&w.embed));
+    let head_logits = h_in.unembed(w.head.as_ref().or(w.embed.as_ref()).expect("head"));
     let head_ids = head_logits.top_k(1u64).reshape([Rows]);
     m.finish([(Role::Tokens, &head_ids), (Role::Logits, &head_logits)])
-}
-
-#[derive(Weights)]
-struct MtpEmbed {
-    #[shape(Vocab, Hidden)]
-    embed: Embed,
-}
-
-struct MtpBody<R: Routed> {
-    enorm: Vector,
-    hnorm: Vector,
-    fc_embedding: Linear,
-    fc_hidden: Linear,
-    attn_hc: HyperConn,
-    attn: FullAttn,
-    mlp_hc: HyperConn,
-    ffn: R,
-    final_hc: FinalMixer,
-}
-
-impl<R: Routed> MtpBody<R> {
-    fn declare(m: &Model, c: &Config) -> Self {
-        let mut root = Vec::new();
-        let enorm = part(m, &mut root, "enorm", &[Hidden.into()]);
-        let hnorm = part(m, &mut root, "hnorm", &[HC * Hidden]);
-        let sq = [Hidden.into(), Hidden.into()];
-        let fc_embedding = part(m, &mut root, "fc_embedding", &sq);
-        let fc_hidden = part(m, &mut root, "fc_hidden", &sq);
-        let attn_hc = part(m, &mut root, "attn_hc", &[]);
-        root.push(PathSeg::Field("attn".into()));
-        let full = Full::declare(m, &mut root, &[]);
-        let indexer = c.qsa.map(|_| part(m, &mut root, "indexer", &[]));
-        root.pop();
-        let attn = FullAttn { full, indexer };
-        let mlp_hc = part(m, &mut root, "mlp_hc", &[]);
-        let ffn = part(m, &mut root, R::FIELD, &[]);
-        let final_hc = part(m, &mut root, "final_hc", &[]);
-        Self {
-            enorm,
-            hnorm,
-            fc_embedding,
-            fc_hidden,
-            attn_hc,
-            attn,
-            mlp_hc,
-            ffn,
-            final_hc,
-        }
-    }
-}
-
-/// Native Qwen4 headless MTP drafter step graph.
-pub fn mtp_stepper<R: Routed>(c: &Config) -> Graph {
-    mtp_stepper_of::<R>(c, false)
-}
-
-/// Native Qwen4 headless MTP drafter with host `Role::Ple`.
-pub fn mtp_stepper_host_embed<R: Routed>(c: &Config) -> Graph {
-    mtp_stepper_of::<R>(c, true)
-}
-
-fn mtp_stepper_of<R: Routed>(c: &Config, host_embed: bool) -> Graph {
-    assert_eq!(c.stack.layers, 1, "qwen4 mtp graph expects one layer");
-    let mut dims = c.dims();
-    dims.push(Dim::bounded(Rows, c.stack.max_context));
-    let m = Model::new(dims);
-    let embed_w = (!host_embed).then(|| tessera_trace::declare::<MtpEmbed>(&m).embed);
-    let w = MtpBody::<R>::declare(&m, c);
-    let mut ports = base_step_ports();
-    ports.push(port(Role::Taps, vec![Rows.into(), HC * Hidden], DType::F32));
-    ports.push(port(Role::Taps, vec![Rows.into(), 1u64.into()], DType::F32));
-    if host_embed {
-        ports.push(port(Role::Ple, [Rows, Hidden], DType::F32));
-    }
-    let mut ins = m.entry_many(EntryKind::Step, &ports).into_iter();
-    let mut next = || ins.next().unwrap();
-    let ([tokens, positions, slots, hidden, scale], ple_in) =
-        ([next(), next(), next(), next(), next()], ins.next());
-    let kept = |shape: Vec<DimExpr>| m.kept(TensorType::new(shape, DType::F32));
-    let kv_shape = rows([KvHeads.into(), HeadDim.into()]);
-    let (k_kept, v_kept) = (kept(kv_shape.clone()), kept(kv_shape));
-    let idx_kept = c.qsa.map(|_| kept(rows([INDEX_DIM.into()])));
-    let blk_kept = c
-        .qsa
-        .filter(|q| q.head_dim.is_multiple_of(q.compress))
-        .map(|_| kept(rows([INDEX_BLOCK_DIM.into()])));
-    let lead = [Rows.into()];
-    let pass = Pass {
-        m: &m,
-        c,
-        pos: &positions,
-        mrope: None,
-        lead: &lead,
-    };
-    let [sample_hidden, multi_hidden] = m.composite(Composite::Model, || {
-        let emb_raw = ple_in.unwrap_or_else(|| m.embed(&tokens, embed_w.as_ref().expect("embed")));
-        let e_n = norm(&emb_raw, &w.enorm, c.eps).mul(&scale.expand(1, Hidden));
-        let h_n = norm(&hidden, &w.hnorm, c.eps);
-        let e_proj = e_n
-            .matmul(&w.fc_embedding)
-            .reshape(vec![Rows.into(), 1u64.into(), Hidden.into()])
-            .expand(1, HC);
-        let h_proj = h_n
-            .reshape(vec![Rows.into(), HC.into(), Hidden.into()])
-            .matmul(&w.fc_hidden);
-        let hyper = h_proj.add(&e_proj);
-        let [out] = m.composite(Composite::Layer, || {
-            let [mixed, inj] = w.attn_hc.pre(&hyper, &lead, c.hc_count, c.eps);
-            let [attn_out] = m.composite(Composite::Attention, || {
-                let step = (
-                    &k_kept,
-                    &v_kept,
-                    idx_kept.as_ref(),
-                    blk_kept.as_ref(),
-                    &slots,
-                );
-                [pass.full(&w.attn, &mixed, Some(step))]
-            });
-            let mid = hc_post(&hyper, &attn_out, &inj, &lead, HC);
-            let [mlp_in, mlp_inj] = w.mlp_hc.pre(&mid, &lead, c.hc_count, c.eps);
-            let calib = CalibTaps::default();
-            let [mlp_out] = m.composite(R::KIND, || [w.ffn.apply_calib(&m, c, &mlp_in, &calib)]);
-            [hc_post(&mid, &mlp_out, &mlp_inj, &lead, HC)]
-        });
-        let sample = w.final_hc.apply(&out, &lead, c.hc_count, c.eps);
-        let multi = out.reshape(vec![Rows.into(), HC * Hidden]);
-        [sample, multi]
-    });
-    m.finish([(Role::Taps, &sample_hidden), (Role::Taps, &multi_hidden)])
 }
 
 tessera_models_core::traced!(
