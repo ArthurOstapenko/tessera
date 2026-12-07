@@ -253,7 +253,10 @@ fn entry_of<'a>(plan: &'a Plan, name: &str) -> &'a str {
 }
 
 fn has_def(plan: &Plan, name: &str, needle: &str) -> bool {
-    step_text(find_step(plan, name)).contains(needle)
+    step_text(find_step(plan, name))
+        .lines()
+        .take_while(|line| line.starts_with("#define "))
+        .any(|line| line == needle)
 }
 
 fn assert_pf_selected(plan: &Plan, label: &str) {
@@ -381,7 +384,23 @@ fn r2_ergo_shards() {
     }
     let f = "trellis_k2_mul1";
     let d89 = r2_device(&sm89_plat(), f, f, true, Compute::Bf16, 4, 0);
-    assert_pf_declined(&lower(&tp, 0, &[(Rows, 256)], &d89).unwrap(), "sm89/tp-r0");
+    let p89 = lower(&tp, 0, &[(Rows, 256)], &d89).unwrap();
+    assert_pf_selected(&p89, "sm89/tp-r0");
+    assert_eq!(entry_of(&p89, "picked_trellis_r2_pf_up"), "r2_pf_up_k2_f16");
+    let (u2, d2) = ("trellis_k2p5_pmul1x_f16", "trellis_k3_pmul1x_f16");
+    let dk2 = r2_device(&sm120_plat(), u2, d2, true, Compute::Bf16, 4, 0);
+    for rows in [512u64, 2048] {
+        let pk2 = lower(&tp, 0, &[(Rows, rows)], &dk2).unwrap();
+        assert_pf_selected(&pk2, &format!("sm120/k2p5/rows={rows}"));
+        assert_eq!(
+            (
+                entry_of(&pk2, "picked_trellis_r2_pf_prep"),
+                entry_of(&pk2, "picked_trellis_r2_pf_up"),
+                entry_of(&pk2, "picked_trellis_r2_pf_down"),
+            ),
+            ("r2_pf_prep_f16", "r2_pf_up_k2_f16", "r2_pf_dn2_k2_f16"),
+        );
+    }
     let mut ep_base = base.clone();
     for w in &mut ep_base.weights {
         if w.path.last() == Some(&PathSeg::Field("expert_norm".into())) {
@@ -439,11 +458,13 @@ fn r2_format_matrix() {
         ("trellis_k4_pmcgx", "trellis_k4_pmcgx", true),
         ("trellis_k2_mul1", "trellis_k3_pmcgx", true),
         ("trellis_k1p5_pmcgx", "trellis_k1p5_pmcgx", false),
+        ("trellis_k2p5_pmul1x_f16", "trellis_k2p5_pmul1x_f16", false),
     ];
     for (si, so) in [(true, true), (true, false), (false, true), (false, false)] {
         let g = ergo_moe_graph(R2Cfg {
             signs_in: si,
             signs_out: so,
+            ffn: 512,
             ..R2Cfg::small()
         });
         for &(up_f, dn_f, mx8_form) in &forms {
@@ -451,11 +472,13 @@ fn r2_format_matrix() {
                 for &(pname, ref plat, has_mx8) in &plats {
                     let p = lower(&g, 0, &[(Rows, 96)], &r2_dev(plat, up_f, dn_f, bf16)).unwrap();
                     let lbl = format!("{pname}/{up_f}/{dn_f}/bf={bf16}/si={si}/so={so}");
-                    if mx8_form && has_mx8 {
-                        assert_pf_selected(&p, &lbl);
+                    assert_pf_selected(&p, &lbl);
+                    let prep = if mx8_form && has_mx8 {
+                        "r2_pf_prep"
                     } else {
-                        assert_pf_declined(&p, &lbl);
-                    }
+                        "r2_pf_prep_f16"
+                    };
+                    assert_eq!(entry_of(&p, "picked_trellis_r2_pf_prep"), prep, "{lbl}");
                 }
             }
         }

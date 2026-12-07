@@ -76,6 +76,7 @@ static __device__ __forceinline__ void r2_pf_group_run(
 #endif
 extern "C" __global__ R2_PF_GROUP_BOUNDS void r2_pf_group(
     const u32* ids, u32* meta, u32 rows, u32 count, u32 first, u32 bm) {
+    TESSERA_PDL();
     __shared__ u32 smem_buf[2048], warp_c[8], warp_t[8];
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u, buckets = count + 1u;
     u32 max_t = min(rows, (rows / bm) + buckets), *tiles = meta + 1u, *order = tiles + 3u * max_t;
