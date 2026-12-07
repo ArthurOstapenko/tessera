@@ -4,7 +4,7 @@
 mod messages_test;
 
 use crate::http::{Body, Request, Response};
-use crate::wire::next_id;
+use crate::wire::{self, next_id};
 use crate::{Model, Slot, thinking_budget};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -158,7 +158,7 @@ enum Think {
 
 #[derive(Deserialize)]
 struct OutputConfig {
-    #[serde(default, deserialize_with = "crate::wire::effort")]
+    #[serde(default, deserialize_with = "wire::effort")]
     effort: Option<String>,
 }
 
