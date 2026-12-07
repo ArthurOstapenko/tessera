@@ -305,6 +305,20 @@ fn repacks_moe_modes() {
         assert_eq!(forms(&out, [&gate, &down, &dp]), [wg, wd, "mxfp8"]);
         assert_sharded(&out, &parts, moe, &[&gate, &down]);
     }
+    let mut cfg = KCfg::kimi_k31_small();
+    cfg.stack = Stack::sized([64, 512, 2, 4, 128, 512], 1, 16);
+    (cfg.routed_hidden, cfg.experts, cfg.layers) = (512, 4, vec![Mixing::Kda; 2]);
+    let b = bundle_of(kstep::<Moe>(&cfg), Weights::Streamed(Box::new(NoStream)));
+    let ec = repack_weights(b, Some("ec_mxfp8"), None, &Parts::even(1), MoeShard::Ep).unwrap();
+    let res = [f("layers"), PathSeg::Index(1), f("attn_res")];
+    let o = [f("layers"), PathSeg::Index(1), f("kda"), f("o")];
+    assert_eq!(
+        (
+            ec.pins.as_ref().unwrap().form(&res).name(),
+            ec.pins.as_ref().unwrap().form(&o).name()
+        ),
+        ("bf16", "ec_mxfp8")
+    );
 }
 
 #[test]

@@ -221,6 +221,24 @@ fn greedy_order(
     earliest_comm: Option<&[u32]>,
 ) -> Vec<usize> {
     let mut waiting = init_waiting.to_vec();
+    let weight_only: Vec<bool> =
+        s.ops
+            .iter()
+            .map(|op| {
+                !op.reads.is_empty()
+                    && op.reads.iter().all(|v| {
+                        matches!(s.values[s.base_val(*v).0 as usize].home, Home::Weight(_))
+                    })
+            })
+            .collect();
+    let mut act_waiting = vec![0usize; s.ops.len()];
+    for (u, next) in after.iter().enumerate() {
+        if !weight_only[u] {
+            for &v in next {
+                act_waiting[v] += 1;
+            }
+        }
+    }
     let mut comm_seq = vec![0u32; s.values.len()];
     let (mut next_seq, mut cur_wave, mut prev) = (0u32, 0u32, usize::MAX);
     let mut min_wave = vec![0u32; s.ops.len()];
@@ -232,6 +250,13 @@ fn greedy_order(
         let tier = |idx: usize| -> u32 {
             if is_comm[idx] {
                 return 0;
+            }
+            // Defer weight-only ops until a consumer's activation inputs finish.
+            if weight_only[idx]
+                && lives.growth(idx) > 0
+                && !after[idx].iter().any(|&c| act_waiting[c] == 0)
+            {
+                return u32::MAX;
             }
             let age = |v: &Val| comm_seq[s.base_val(*v).0 as usize];
             1 + s.ops[idx].reads.iter().map(age).max().unwrap_or(0)
@@ -269,6 +294,9 @@ fn greedy_order(
         for &r in &after[next] {
             if waves {
                 min_wave[r] = min_wave[r].max(done_wave + 1);
+            }
+            if !weight_only[next] {
+                act_waiting[r] -= 1;
             }
             waiting[r] -= 1;
             if waiting[r] == 0 {

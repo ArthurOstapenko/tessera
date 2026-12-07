@@ -583,3 +583,114 @@ fn comm_producer_overlap() {
         assert_eq!(scratch(&plan), 7 * n * 4);
     }
 }
+
+#[test]
+fn unpack_scratch_bounded() {
+    let map = || KernelRef::new(Map::plain(Vec::new()));
+    let ar = |len| {
+        KernelRef::new(AllReduce {
+            len,
+            wire: DType::F32,
+            bf16: false,
+        })
+    };
+    let op = |kernel, reads, write, cover| Op {
+        kernel,
+        rule: "test",
+        site: None,
+        reads,
+        write,
+        also: Vec::new(),
+        counters: 0,
+        covers: vec![NodeId(cover)],
+        zone: 0,
+    };
+    let (layers, act_n, w_n) = (16u32, 64usize, 4096usize);
+    let mut vals = vec![test_val(act_n, Home::Input(0), 0, F32_FORM)];
+    let mut ops = Vec::new();
+    let mut act = Val(0);
+    for l in 0..layers {
+        let w = Val(vals.len() as u32);
+        vals.push(test_val(w_n, Home::Weight(l), 0, F32_FORM));
+        let unpacked = Val(vals.len() as u32);
+        vals.push(test_val(w_n, Home::Temp, 0, F32_FORM));
+        let prep = Val(vals.len() as u32);
+        vals.push(test_val(act_n, Home::Temp, 0, F32_FORM));
+        let mm = Val(vals.len() as u32);
+        vals.push(test_val(act_n, Home::Temp, 0, F32_FORM));
+        let next = Val(vals.len() as u32);
+        vals.push(test_val(act_n, Home::Temp, 0, F32_FORM));
+        ops.push(op(map(), vec![w], unpacked, l * 4));
+        ops.push(op(map(), vec![act], prep, l * 4 + 1));
+        ops.push(op(map(), vec![prep, unpacked], mm, l * 4 + 2));
+        ops.push(op(ar(act_n), vec![mm], next, l * 4 + 3));
+        act = next;
+    }
+    let s = Selected {
+        values: vals,
+        ops,
+        inputs: vec![Val(0)],
+        outputs: vec![(act, vec![act_n])],
+        ranks: 5,
+        ..Selected::default()
+    };
+    let max_bytes = (w_n + 4 * act_n) * 4;
+    for (ord, plan) in [
+        (schedule(&s), assign(&s, &schedule(&s))),
+        (schedule_waves(&s), assign_waves(&s, &schedule_waves(&s))),
+    ] {
+        assert_eq!(ord.len(), s.ops.len());
+        assert!(
+            plan.scratch() <= max_bytes,
+            "hoisted unpack scratch: {} > {max_bytes}",
+            plan.scratch()
+        );
+    }
+    // Two-weight fan-in branches keep scratch bounded in both modes.
+    let (branches, big_n, sm_n) = (32u32, 65_536usize, 256usize);
+    let mut f_vals = vec![test_val(big_n, Home::Input(0), 0, F32_FORM)];
+    let (mut f_ops, mut f_outs) = (Vec::new(), Vec::new());
+    for b in 0..branches {
+        let w1 = Val(f_vals.len() as u32);
+        f_vals.push(test_val(sm_n, Home::Weight(2 * b), 0, F32_FORM));
+        let w2 = Val(f_vals.len() as u32);
+        f_vals.push(test_val(sm_n, Home::Weight(2 * b + 1), 0, F32_FORM));
+        let act = Val(f_vals.len() as u32);
+        f_vals.push(test_val(big_n, Home::Temp, 0, F32_FORM));
+        let u = Val(f_vals.len() as u32);
+        f_vals.push(test_val(sm_n, Home::Temp, 0, F32_FORM));
+        let v = Val(f_vals.len() as u32);
+        f_vals.push(test_val(sm_n, Home::Temp, 0, F32_FORM));
+        let out = Val(f_vals.len() as u32);
+        f_vals.push(test_val(1, Home::Temp, 0, F32_FORM));
+        f_ops.push(op(map(), vec![Val(0)], act, 500 + b * 4));
+        f_ops.push(op(map(), vec![w1], u, 501 + b * 4));
+        f_ops.push(op(map(), vec![w2], v, 502 + b * 4));
+        f_ops.push(op(map(), vec![act, u, v], out, 503 + b * 4));
+        f_outs.push((out, vec![1]));
+    }
+    let fanin = Selected {
+        values: f_vals,
+        ops: f_ops,
+        inputs: vec![Val(0)],
+        outputs: f_outs,
+        ranks: 1,
+        ..Selected::default()
+    };
+    // Stay below the 32-branch baselines in both modes.
+    for (ord, plan, cap) in [
+        (schedule(&fanin), assign(&fanin, &schedule(&fanin)), 590_080),
+        (
+            schedule_waves(&fanin),
+            assign_waves(&fanin, &schedule_waves(&fanin)),
+            852_224,
+        ),
+    ] {
+        assert_eq!(ord.len(), fanin.ops.len());
+        assert!(
+            plan.scratch() <= cap,
+            "two-weight fan-in scratch: {} > {cap}",
+            plan.scratch()
+        );
+    }
+}

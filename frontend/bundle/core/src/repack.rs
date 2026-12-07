@@ -41,7 +41,7 @@ impl Repack {
 
     /// Repack 2D weights into lossless entropy-coded `ec_mxfp8`.
     pub fn ec_mxfp8() -> Option<Self> {
-        Self::named("ec_mxfp8", [1, 512], 512)
+        Self::named("ec_mxfp8", [16, 512], 512)
     }
 
     /// Repack into INT4_G32 with `fast_mm` and `fast_gemv` alignment.
