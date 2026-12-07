@@ -184,22 +184,29 @@ fn mtp_steppers_shard() {
             assert_eq!(e.inputs[5].role, Role::Ple);
             assert_eq!(last_width(&g, &e.inputs[5].ty), cfg.stack.hidden);
         }
-        assert!(!e.outputs.iter().any(|o| o.role == Role::Tokens));
-        assert_eq!(e.outputs.len(), 2);
-        assert_eq!(e.outputs[0].role, Role::Taps);
-        assert_eq!(e.outputs[1].role, Role::Taps);
+        let outs = &e.outputs;
         assert_eq!(
-            last_width(&g, &g.node(e.outputs[0].node).ty),
-            cfg.stack.hidden
+            (outs.len(), outs[0].role, outs[1].role),
+            (2, Role::Taps, Role::Taps)
         );
-        assert_eq!(
-            last_width(&g, &g.node(e.outputs[1].node).ty),
-            cfg.hc_count * cfg.stack.hidden
-        );
+        let ws = [0, 1].map(|i| last_width(&g, &g.node(outs[i].node).ty));
+        assert_eq!(ws, [cfg.stack.hidden, cfg.hc_count * cfg.stack.hidden]);
         assert_eq!(has_field(&g, "embed"), !host);
         assert!(!has_field(&g, "head"));
         let sh = mtp::shard(&g, &parts, &|_, _, _, _| true, mode).unwrap();
         verify(&sh.graph).unwrap();
+        for f in ["fc_embedding", "fc_hidden"] {
+            let wt = sh
+                .graph
+                .weights
+                .iter()
+                .find(|w| PathSeg::dotted(&w.path) == f);
+            assert_eq!(wt.unwrap().ty.placement, Placement::split(0), "{f}");
+        }
+        assert!(sh.whole.iter().all(|w| !matches!(
+            PathSeg::dotted(&sh.graph.weights[w.weight as usize].path).as_str(),
+            "embed" | "fc_embedding" | "fc_hidden"
+        )));
     }
 }
 

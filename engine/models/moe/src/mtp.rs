@@ -2,8 +2,8 @@
 
 use crate::mla::{self, Attention, Config, INDEX_LAYERS, Index, Routed};
 use tessera_graph::{
-    Graph, MoeShard, NodeId, Op, Parts, PathSeg, Placement, Sharded, Shares, Stage, VerifyError,
-    shard_mode, verify,
+    Graph, MoeShard, NodeId, Op, Parts, PathSeg, Placement, Row, Sharded, Shares, Stage,
+    VerifyError, shard_mode, verify,
 };
 use tessera_models_core::dflash_shard::{adopt_split, insert_stage, shard_topk, split_weight};
 use tessera_models_core::shared::Indexer;
@@ -187,7 +187,7 @@ pub fn stepper<R: Routed>(c: &Config) -> Graph {
     ])
 }
 
-/// Shards an MTP graph, splitting `eh_proj` and local argmax.
+/// Shards an MTP graph, splitting `eh_proj`, `fc`, and local argmax.
 pub fn shard(
     g: &Graph,
     parts: &Parts,
@@ -196,6 +196,7 @@ pub fn shard(
 ) -> Result<Sharded, VerifyError> {
     let mut sharded = shard_mode(g, parts, shares, moe)?;
     split_eh_proj(&mut sharded.graph, parts, shares);
+    split_fc_pair(&mut sharded.graph, parts, shares);
     shard_topk(&mut sharded.graph, parts, shares);
     sharded
         .whole
@@ -204,25 +205,69 @@ pub fn shard(
     Ok(sharded)
 }
 
-fn split_eh_proj(g: &mut Graph, parts: &Parts, shares: &Shares) {
-    let target = (0..g.nodes.len()).find_map(|i| {
-        let n = &g.nodes[i];
+fn find_mm(g: &Graph, field: &str) -> Option<(NodeId, NodeId)> {
+    for (i, n) in g.nodes.iter().enumerate() {
         if n.op != Op::Matmul {
-            return None;
+            continue;
         }
         let Op::Weight(w) = g.node(n.args[1]).op else {
-            return None;
+            continue;
         };
         let wt = &g.weights[w as usize];
-        let is_eh = matches!(wt.path.as_slice(), [PathSeg::Field(f)] if f == "eh_proj");
-        (is_eh && wt.ty.placement == Placement::Replicated).then_some((NodeId(i as u32), n.args[1]))
-    });
-    let Some((at, w_node)) = target else {
+        if matches!(wt.path.as_slice(), [PathSeg::Field(f)] if f == field)
+            && wt.ty.placement == Placement::Replicated
+        {
+            return Some((NodeId(i as u32), n.args[1]));
+        }
+    }
+    None
+}
+
+fn split_eh_proj(g: &mut Graph, parts: &Parts, shares: &Shares) {
+    let Some((at, w_node)) = find_mm(g, "eh_proj").or_else(|| find_mm(g, "fc")) else {
         return;
     };
     let mut tried = g.clone();
     if split_weight(&mut tried, w_node, 0) {
         insert_stage(&mut tried, at, Stage::AllGather);
+        adopt_split(g, tried, parts, shares);
+    }
+}
+
+fn split_fc_pair(g: &mut Graph, parts: &Parts, shares: &Shares) {
+    let (Some((e_mm, e_w)), Some((h_mm, h_w))) =
+        (find_mm(g, "fc_embedding"), find_mm(g, "fc_hidden"))
+    else {
+        return;
+    };
+    let add_op = Op::Row(Row(vec![Stage::Add]));
+    let mut hyper = None;
+    for (i, n) in g.nodes.iter().enumerate() {
+        if n.op != add_op || n.args.len() != 2 {
+            continue;
+        }
+        let other = if n.args[0] == h_mm {
+            n.args[1]
+        } else if n.args[1] == h_mm {
+            n.args[0]
+        } else {
+            continue;
+        };
+        let mut cur = other;
+        while let Op::View(_) = g.node(cur).op {
+            cur = g.node(cur).args[0];
+        }
+        if cur == e_mm {
+            hyper = Some(NodeId(i as u32));
+            break;
+        }
+    }
+    let Some(hyper) = hyper else {
+        return;
+    };
+    let mut tried = g.clone();
+    if split_weight(&mut tried, e_w, 0) && split_weight(&mut tried, h_w, 0) {
+        insert_stage(&mut tried, hyper, Stage::AllGather);
         adopt_split(g, tried, parts, shares);
     }
 }
