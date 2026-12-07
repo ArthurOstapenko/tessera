@@ -75,6 +75,22 @@
     "tol": {"abs": 1e-05, "peak": 0.0}
   },
   {
+    "name": "cuda_picked_wide_1280",
+    "reason": "width 1280 exceeds 4-slot register block path and uses streaming fallback",
+    "graph": {"route": {"width": 1280, "top_k": 8, "max_rows": 2048, "bf16": false, "bias": "none", "gates": "picked", "scale": 1.0}},
+    "sizes": {"Rows": 4},
+    "platform": {"mock": {"backend": "cuda", "arch": "sm_120", "name": "sm_120", "units": 188, "bandwidth": 273000000000.0}},
+    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 2.0, "weights": 0.2},
+    "spread": [],
+    "want": {"pick": {"kernel": "cuda_moe_route", "entry": "rocm_route_wide"}},
+    "tol": {"abs": 1e-05, "peak": 0.0}
+  },
+  {
     "name": "cuda_picked_wide_bf16_bias",
     "graph": {"route": {"width": 576, "top_k": 8, "max_rows": 2048, "bf16": true, "bias": "input", "gates": "picked", "scale": 2.5}},
     "sizes": {"Rows": 4},
@@ -285,6 +301,22 @@
     "tol": {"abs": 0.01, "peak": 0.0}
   },
   {
+    "name": "cuda_sum_bf16_wide_896_bias",
+    "reason": "bf16 width 896 top_k 16 hits 8-warp register block path",
+    "graph": {"route": {"width": 896, "top_k": 16, "max_rows": 2048, "bf16": true, "bias": "input", "gates": "sum", "scale": 2.5}},
+    "sizes": {"Rows": 4},
+    "platform": {"mock": {"backend": "cuda", "arch": "sm_120", "name": "sm_120", "units": 188, "bandwidth": 273000000000.0}},
+    "pins": {"weights": "bf16", "activations": "bf16", "outputs": "bf16", "kept": "f32", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 1.0, "weights": 0.2},
+    "spread": [["input:0", 0.5, 0.4], ["input:1", 0.0, 0.0]],
+    "want": {"pick": {"kernel": "cuda_moe_route", "entry": "rocm_route_wide_bf16"}},
+    "tol": {"abs": 0.01, "peak": 0.0}
+  },
+  {
     "name": "cuda_sum_bf16_wide_bias",
     "graph": {"route": {"width": 576, "top_k": 8, "max_rows": 2048, "bf16": true, "bias": "input", "gates": "sum", "scale": 2.5}},
     "sizes": {"Rows": 4},
@@ -386,6 +418,37 @@
     "gain": {"inputs": 1.0, "weights": 0.2},
     "spread": [["input:0", 0.5, 0.4]],
     "want": {"pick": {"kernel": "cuda_moe_route", "entry": "rocm_route_wave"}},
+    "tol": {"abs": 1e-05, "peak": 0.0}
+  },
+  {
+    "name": "cuda_sum_wide_896_bias",
+    "reason": "width 896 top_k 16 hits 8-warp register block path with tail lanes",
+    "graph": {"route": {"width": 896, "top_k": 16, "max_rows": 2048, "bf16": false, "bias": "weight", "gates": "sum", "scale": 2.5}},
+    "sizes": {"Rows": 4},
+    "platform": {"mock": {"backend": "cuda", "arch": "sm_120", "name": "sm_120", "units": 188, "bandwidth": 273000000000.0}},
+    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 1.0, "weights": 0.2},
+    "spread": [["input:0", 0.5, 0.4]],
+    "want": {"pick": {"kernel": "cuda_moe_route", "entry": "rocm_route_wide"}},
+    "tol": {"abs": 1e-05, "peak": 0.0}
+  },
+  {
+    "name": "cuda_sum_wide_896_warps7",
+    "graph": {"route": {"width": 896, "top_k": 16, "max_rows": 2048, "bf16": false, "bias": "weight", "gates": "sum", "scale": 2.5}},
+    "sizes": {"Rows": 3},
+    "platform": {"mock": {"backend": "cuda", "arch": "sm_120", "name": "sm_120", "units": 188, "bandwidth": 273000000000.0}},
+    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "exact",
+    "knobs": ["route:warps=7"],
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 1.0, "weights": 0.2},
+    "spread": [["input:0", 0.5, 0.4]],
+    "want": {"pick": {"kernel": "cuda_moe_route", "entry": "rocm_route_wide"}},
     "tol": {"abs": 1e-05, "peak": 0.0}
   },
   {

@@ -19,6 +19,7 @@ tessera_registry::kernel_base! {
     }
     default {
         standalone: bool = true;
+        wide_block: bool = true;
     }
     concrete {
         // One lane writes each picked entry.
@@ -145,13 +146,29 @@ impl Route {
         }
     }
 
+    /// Small-width wide rows fit 4 register slots per thread.
+    fn wide_block(&self) -> bool {
+        self.port.wide_block
+            && self.wide()
+            && self.tune.warps() <= 32
+            && self.spec.width <= self.tune.warps() * LANES * 4
+            && self.spec.k <= self.tune.max_k()
+    }
+
     /// Static shared memory of the selected entry.
     fn group_bytes(&self) -> usize {
         let max_k = self.tune.max_k();
         if self.wave512() {
             4 * max_k * 12 + 16
         } else if self.wide() {
-            12 * self.tune.warps() + 8 * max_k
+            let warps = self.tune.warps();
+            let stream = (12 * warps + 8 * max_k).next_multiple_of(8);
+            if self.port.wide_block {
+                let blk = (warps * max_k * 12 + warps * 4).next_multiple_of(8);
+                blk.max(stream)
+            } else {
+                stream
+            }
         } else {
             0
         }
@@ -186,7 +203,9 @@ fn route_emits(k: &Route, form: &dyn Stored) -> bool {
 fn route_load(k: &Route, _: usize) -> Option<Load> {
     let s = &k.spec;
     let threads = k.threads();
-    let trips = if k.wide() {
+    let trips = if k.wide_block() {
+        s.width.div_ceil(threads) + s.k
+    } else if k.wide() {
         s.k * s.width.div_ceil(threads)
     } else {
         s.k

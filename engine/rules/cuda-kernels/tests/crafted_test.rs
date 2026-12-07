@@ -103,9 +103,22 @@ fn live() -> Vec<Settings> {
         .collect()
 }
 
-/// A -0.0 winner keeps its sign bit.
+/// Preserves -0.0 sign and wide unit-sum order.
 #[test]
 fn negative_zero_gate() {
+    let gdev = Device::guess(&Settings::default()).on(common::gb10_host());
+    for (w, trips) in [(896u64, 20.0), (1280, 80.0)] {
+        let g = route(&spec(w, 16, false, Bias::None, Gates::Sum));
+        let st = &lower(&g, 0, &[(Rows, 1)], &gdev).unwrap().steps[0];
+        assert_eq!(
+            (
+                st.rule,
+                st.kernel.needs().group_bytes,
+                st.kernel.load(0).unwrap().trips
+            ),
+            ("cuda_route", 3104, trips)
+        );
+    }
     for settings in live() {
         for bf16 in [false, true] {
             let s = spec(256, 2, bf16, Bias::None, Gates::Sum);
@@ -119,6 +132,16 @@ fn negative_zero_gate() {
                 [0x3f80_0000, 0x8000_0000]
             );
         }
+        let mut sc = vec![-33_554_432.0f32; 896];
+        (sc[0], sc[1], sc[2]) = (16_777_216.0, 1.0, -16_777_214.0);
+        let s = spec(896, 3, false, Bias::None, Gates::Sum);
+        check(
+            &settings,
+            &s,
+            &device(&settings, false, Compute::Exact),
+            &sc,
+            0,
+        );
     }
 }
 
@@ -126,7 +149,7 @@ fn negative_zero_gate() {
 #[test]
 fn bf16_bias_tie() {
     for settings in live() {
-        for w in [128usize, 512, 576] {
+        for w in [128usize, 512, 576, 896, 1280] {
             let mut sc = vec![0.25f32; w];
             (sc[0], sc[1]) = (1.0, 1.0);
             let mut bv = vec![0.0f32; w];
@@ -144,7 +167,15 @@ fn bf16_bias_tie() {
 #[test]
 fn special_rows() {
     for settings in live() {
-        for (w, bf16) in [(128usize, false), (512, false), (576, false), (512, true)] {
+        for (w, bf16) in [
+            (128usize, false),
+            (512, false),
+            (576, false),
+            (896, false),
+            (896, true),
+            (1280, false),
+            (512, true),
+        ] {
             let mut sc = vec![-8.0f32; 6 * w];
             (sc[3], sc[5]) = (0.0, 1.0);
             sc[w..2 * w].fill(f32::NEG_INFINITY);

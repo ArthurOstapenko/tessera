@@ -16,4 +16,5 @@ tessera_lower::kernel_module! {
     names = NAMES,
     entries = ENTRIES,
     standalone = false,
+    wide_block = false,
 }

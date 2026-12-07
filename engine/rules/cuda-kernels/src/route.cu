@@ -359,15 +359,28 @@ TESSERA_FN void route_shfl_max64(u64& key, float& sc, int start_mask) {
     }
 }
 
-// 4-warp parallel single-row top-k for width <= 512.
-TESSERA_FN void route_wave512_block(
-    const float* scores, const u8* bias, float* out_gates, u32* out_ids,
+template <u32 WARPS>
+struct RouteBlockSmem {
+    u64 k[ROUTE_MAX_K][WARPS];
+    float s[ROUTE_MAX_K][WARPS];
+    u32 nan[WARPS];
+};
+
+template <u32 WARPS>
+struct RouteStreamSmem {
+    float v[WARPS], sc[ROUTE_MAX_K];
+    u32 i[WARPS], nan[WARPS], pick[ROUTE_MAX_K];
+};
+
+// Register-resident multi-warp single-row top-k for width <= WARPS * 128.
+template <u32 WARPS, bool EXT_BF16>
+TESSERA_FN void route_block_topk(
+    RouteBlockSmem<WARPS>& sm, const float* scores, const u8* bias, float* out_gates, u32* out_ids,
     float route_scale, u32 width, u32 k, u32 first, u32 whole, u32 has_bias,
     u32 bias_bf16, u32 route_mode, u32 write_ids, u32 scores_bf16, u32 out_bf16,
     u32 add_bf16, u32 unit_bf16, u32 row) {
-    __shared__ u64 sm_k[4][ROUTE_MAX_K];
-    __shared__ float sm_s[4][ROUTE_MAX_K];
-    __shared__ u32 sm_nan[4];
+    constexpr u32 THREADS = WARPS * 32u;
+    constexpr int MERGE_MASK = (WARPS <= 1u) ? 0 : (WARPS <= 2u) ? 1 : (WARPS <= 4u) ? 2 : (WARPS <= 8u) ? 4 : (WARPS <= 16u) ? 8 : 16;
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
     float neg_inf = route_neg_inf();
     u64 base = u64(row) * width;
@@ -376,16 +389,18 @@ TESSERA_FN void route_wave512_block(
     bool lane_bad = false;
 #pragma unroll
     for (u32 j = 0u; j < 4u; j++) {
-        u32 idx = tid + (j << 7u);
+        u32 idx = tid + j * THREADS;
         if (idx < width) {
-            float sc = route_score_at(scores, base + idx, scores_bf16);
+            float sc = EXT_BF16 ? route_score_at(scores, base + idx, scores_bf16) : scores[base + idx];
             if (!(sc < route_pos_inf())) lane_bad = true;
-            float v = (has_bias != 0u) ? route_add_bias(sc, bias, idx, bias_bf16, add_bf16) : sc;
+            float v = (has_bias != 0u)
+                ? (EXT_BF16 ? route_add_bias(sc, bias, idx, bias_bf16, add_bf16) : (sc + route_bias_at(bias, idx, bias_bf16)))
+                : sc;
             rk[j] = route_pack_key(v, idx, neg_inf); rs[j] = sc;
         } else { rk[j] = 0ull; rs[j] = 0.0f; }
     }
     bool w_bad = route_warp_any(lane_bad);
-    if (lane == 0u) sm_nan[warp] = w_bad ? 1u : 0u;
+    if (lane == 0u) sm.nan[warp] = w_bad ? 1u : 0u;
 #define ROUTE_SWAP(a, b) if (rk[b] > rk[a]) { u64 tk = rk[a]; rk[a] = rk[b]; rk[b] = tk; float ts = rs[a]; rs[a] = rs[b]; rs[b] = ts; }
     ROUTE_SWAP(0, 1); ROUTE_SWAP(2, 3); ROUTE_SWAP(0, 2); ROUTE_SWAP(1, 3); ROUTE_SWAP(1, 2);
 #undef ROUTE_SWAP
@@ -395,29 +410,39 @@ TESSERA_FN void route_wave512_block(
         float bs = (head == 0u) ? rs[0] : (head == 1u) ? rs[1] : (head == 2u) ? rs[2] : (head == 3u) ? rs[3] : 0.0f, ms = bs;
         route_shfl_max64(mk, ms, 16);
         if (bk == mk && mk != 0ull) head++;
-        if (lane == 0u) { sm_k[warp][p] = mk; sm_s[warp][p] = ms; }
+        if (lane == 0u) { sm.k[p][warp] = mk; sm.s[p][warp] = ms; }
     }
     prim::block_sync();
     if (warp != 0u) return;
     u64 out_base = u64(row) * k;
-    if (route_mode == 3u && (sm_nan[0] | sm_nan[1] | sm_nan[2] | sm_nan[3]) != 0u) return route_emit_poison(out_gates, out_ids, out_base, lane, k, whole, write_ids, out_bf16);
+    if (route_mode == 3u && route_warp_any((lane < WARPS) && (sm.nan[lane] != 0u)))
+        return route_emit_poison(out_gates, out_ids, out_base, lane, k, whole, write_ids, EXT_BF16 ? out_bf16 : 0u);
     u32 ptr = 0u;
-    float my_sc = 0.0f, max_sc = neg_inf;
+    float my_sc = 0.0f, max_sc = neg_inf, ordered_sum = 0.0f;
     bool my_valid = false;
     for (u32 p = 0u; p < k; p++) {
-        u64 ck = (lane < 4u && ptr < k) ? sm_k[lane][ptr] : 0ull, mk = ck;
-        float cs = (lane < 4u && ptr < k) ? sm_s[lane][ptr] : 0.0f, ms = cs;
-        route_shfl_max64(mk, ms, 2);
-        if (lane < 4u && ck == mk && mk != 0ull) ptr++;
+        u64 ck = (lane < WARPS && ptr < k) ? sm.k[ptr][lane] : 0ull, mk = ck;
+        float cs = (lane < WARPS && ptr < k) ? sm.s[ptr][lane] : 0.0f, ms = cs;
+        route_shfl_max64(mk, ms, MERGE_MASK);
+        if (lane < WARPS && ck == mk && mk != 0ull) ptr++;
         bool valid = (route_lane((mk != 0ull) ? 1.0f : 0.0f, 0u) != 0.0f);
         float wsc = route_lane((mk != 0ull) ? ms : 0.0f, 0u);
         if ((valid || route_mode == 2u) && wsc > max_sc) max_sc = wsc;
+        ordered_sum += wsc;
         if (lane == p) { my_valid = valid; my_sc = wsc; }
         u32 bi = (mk != 0ull) ? (0xffffffffu - u32(mk)) : 0xffffffffu;
         if (lane == 0u && write_ids != 0u) out_ids[out_base + p] = (bi < width) ? (first + bi) : whole;
     }
-    if (route_mode != 0u)
-        route_store_wave_gates(out_gates, out_base, lane, k, my_sc, my_valid, max_sc, route_scale, route_mode, unit_bf16, out_bf16);
+    if (route_mode == 1u) {
+        if (lane < k)
+            route_store_norm_gate(
+                out_gates, out_base + lane, my_valid ? my_sc : 0.0f, ordered_sum, route_scale,
+                EXT_BF16 ? unit_bf16 : 0u, EXT_BF16 ? out_bf16 : 0u);
+    } else if (route_mode != 0u) {
+        route_store_wave_gates(
+            out_gates, out_base, lane, k, my_sc, my_valid, max_sc, route_scale, route_mode,
+            EXT_BF16 ? unit_bf16 : 0u, EXT_BF16 ? out_bf16 : 0u);
+    }
 }
 
 }  // namespace
@@ -428,13 +453,14 @@ constexpr u32 ROUTE_WAVE512_MAX_WARPS = ROUTE_WAVE512_WARPS > 8u ? ROUTE_WAVE512
 // Register-resident 1-wave/row or 4-warp/row router for 256 < width <= 512.
 extern "C" __global__ __launch_bounds__(ROUTE_WAVE512_MAX_WARPS * TESSERA_LANES) void
 rocm_route_wave512(ROUTE_PARAMS) {
+    __shared__ RouteBlockSmem<4u> sm_blk;
     u32 scores_bf16 = (route_mode >> 8u) & 1u, out_bf16 = (route_mode >> 9u) & 1u;
     u32 add_bf16 = (route_mode >> 10u) & 1u, unit_bf16 = (route_mode >> 11u) & 1u;
     route_mode &= 0xffu;
     bool fast512 = (width == 512u) && (scores_bf16 != 0u) && (has_bias == 0u) && ((reinterpret_cast<u64>(scores) & 15u) == 0u);
     if (!fast512 && gridDim.x == rows && (blockDim.x >> 5u) == 4u && k <= ROUTE_MAX_K) {
         if (blockIdx.x < rows)
-            route_wave512_block(scores, bias, out_gates, out_ids, route_scale, width, k, first, whole, has_bias,
+            route_block_topk<4u, true>(sm_blk, scores, bias, out_gates, out_ids, route_scale, width, k, first, whole, has_bias,
                 bias_bf16, route_mode, write_ids, scores_bf16, out_bf16, add_bf16, unit_bf16, blockIdx.x);
         return;
     }
@@ -496,8 +522,19 @@ extern "C" __global__ __launch_bounds__(ROUTE_WIDE_WARPS * TESSERA_LANES) void N
     if (EXT_BF16) route_mode &= 0xffu;                                                          \
     u32 row = blockIdx.x;                                                                       \
     if (row >= rows) return;                                                                    \
-    __shared__ float sm_v[ROUTE_WIDE_WARPS], sm_sc[ROUTE_MAX_K];                                \
-    __shared__ u32 sm_i[ROUTE_WIDE_WARPS], sm_nan[ROUTE_WIDE_WARPS], sm_pick[ROUTE_MAX_K];      \
+    __shared__ union {                                                                          \
+        RouteBlockSmem<ROUTE_WIDE_WARPS> blk;                                                   \
+        RouteStreamSmem<ROUTE_WIDE_WARPS> st;                                                   \
+    } sm;                                                                                       \
+    if constexpr (ROUTE_WIDE_WARPS <= 32u) {                                                    \
+        if (width <= ROUTE_WIDE_THREADS * 4u && k <= ROUTE_MAX_K) {                             \
+            route_block_topk<ROUTE_WIDE_WARPS, (EXT_BF16)>(                                     \
+                sm.blk, scores, bias, out_gates, out_ids, route_scale, width, k, first, whole,  \
+                has_bias, bias_bf16, route_mode, write_ids, scores_bf16, out_bf16, add_bf16,    \
+                unit_bf16, row);                                                                \
+            return;                                                                             \
+        }                                                                                       \
+    }                                                                                           \
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;                                  \
     float neg_inf = route_neg_inf();                                                            \
     u64 base = u64(row) * width;                                                                \
@@ -507,7 +544,7 @@ extern "C" __global__ __launch_bounds__(ROUTE_WIDE_WARPS * TESSERA_LANES) void N
         bool lane_bad = false;                                                                  \
         for (u32 idx = tid; idx < width; idx += ROUTE_WIDE_THREADS) {                           \
             bool used = false;                                                                  \
-            for (u32 prev = 0u; prev < p; prev++) if (sm_pick[prev] == idx) { used = true; break; } \
+            for (u32 prev = 0u; prev < p; prev++) if (sm.st.pick[prev] == idx) { used = true; break; } \
             if (!used) {                                                                        \
                 float sc = (EXT_BF16) ? route_score_at(scores, base + idx, scores_bf16) : scores[base + idx]; \
                 if (p == 0u && !(sc < route_pos_inf())) lane_bad = true;                        \
@@ -521,46 +558,46 @@ extern "C" __global__ __launch_bounds__(ROUTE_WIDE_WARPS * TESSERA_LANES) void N
         }                                                                                       \
         bool w_bad = (p == 0u) && route_warp_any(lane_bad);                                     \
         route_wave_best(bv, bi);                                                                \
-        if (lane == 0u) { sm_v[warp] = bv; sm_i[warp] = bi; if (p == 0u) sm_nan[warp] = w_bad ? 1u : 0u; } \
+        if (lane == 0u) { sm.st.v[warp] = bv; sm.st.i[warp] = bi; if (p == 0u) sm.st.nan[warp] = w_bad ? 1u : 0u; } \
         prim::block_sync();                                                                     \
         if (warp == 0u) {                                                                       \
-            float wv = (lane < ROUTE_WIDE_WARPS) ? sm_v[lane] : neg_inf;                        \
-            u32 wi = (lane < ROUTE_WIDE_WARPS) ? sm_i[lane] : 0xffffffffu;                      \
+            float wv = (lane < ROUTE_WIDE_WARPS) ? sm.st.v[lane] : neg_inf;                     \
+            u32 wi = (lane < ROUTE_WIDE_WARPS) ? sm.st.i[lane] : 0xffffffffu;                   \
             route_wave_best(wv, wi);                                                            \
             if (lane == 0u) {                                                                   \
-                sm_pick[p] = wi;                                                                \
-                sm_sc[p] = (wi < width) ? ((EXT_BF16) ? route_score_at(scores, base + wi, scores_bf16) : scores[base + wi]) : 0.0f; \
+                sm.st.pick[p] = wi;                                                             \
+                sm.st.sc[p] = (wi < width) ? ((EXT_BF16) ? route_score_at(scores, base + wi, scores_bf16) : scores[base + wi]) : 0.0f; \
             }                                                                                   \
         }                                                                                       \
         prim::block_sync();                                                                     \
     }                                                                                           \
     if (tid == 0u && route_mode != 0u) {                                                        \
         bool poison = false;                                                                    \
-        if (route_mode == 3u) for (u32 w = 0u; w < ROUTE_WIDE_WARPS; w++) poison |= (sm_nan[w] != 0u); \
+        if (route_mode == 3u) for (u32 w = 0u; w < ROUTE_WIDE_WARPS; w++) poison |= (sm.st.nan[w] != 0u); \
         float sum = 0.0f;                                                                       \
         if (poison) {                                                                           \
-            for (u32 p = 0u; p < k; p++) { sm_pick[p] = width; sm_sc[p] = route_nan(); }        \
+            for (u32 p = 0u; p < k; p++) { sm.st.pick[p] = width; sm.st.sc[p] = route_nan(); }  \
             sum = 1.0f;                                                                         \
         } else if (route_mode >= 2u) {                                                          \
             float mx = neg_inf;                                                                 \
             for (u32 p = 0u; p < k; p++) {                                                      \
-                if ((sm_pick[p] < width || route_mode == 2u) && sm_sc[p] > mx) mx = sm_sc[p];   \
+                if ((sm.st.pick[p] < width || route_mode == 2u) && sm.st.sc[p] > mx) mx = sm.st.sc[p]; \
             }                                                                                   \
             for (u32 p = 0u; p < k; p++) {                                                      \
-                float w = (sm_pick[p] < width || route_mode == 2u) ? expf(sm_sc[p] - mx) : 0.0f; \
-                sm_sc[p] = w; sum += w;                                                         \
+                float w = (sm.st.pick[p] < width || route_mode == 2u) ? expf(sm.st.sc[p] - mx) : 0.0f; \
+                sm.st.sc[p] = w; sum += w;                                                      \
             }                                                                                   \
-        } else for (u32 p = 0u; p < k; p++) sum += sm_sc[p];                                    \
-        sm_v[0] = sum;                                                                          \
+        } else for (u32 p = 0u; p < k; p++) sum += sm.st.sc[p];                                 \
+        sm.st.v[0] = sum;                                                                       \
     }                                                                                           \
     prim::block_sync();                                                                         \
     if (tid < k) {                                                                              \
         u64 out_base = u64(row) * k;                                                            \
-        u32 wi = sm_pick[tid];                                                                  \
+        u32 wi = sm.st.pick[tid];                                                               \
         if (write_ids != 0u) out_ids[out_base + tid] = (wi < width) ? (first + wi) : whole;     \
         if (route_mode != 0u) {                                                                 \
-            if (EXT_BF16) route_store_norm_gate(out_gates, out_base + tid, sm_sc[tid], sm_v[0], route_scale, unit_bf16, out_bf16); \
-            else out_gates[out_base + tid] = (sm_sc[tid] / sm_v[0]) * route_scale;              \
+            if (EXT_BF16) route_store_norm_gate(out_gates, out_base + tid, sm.st.sc[tid], sm.st.v[0], route_scale, unit_bf16, out_bf16); \
+            else out_gates[out_base + tid] = (sm.st.sc[tid] / sm.st.v[0]) * route_scale;        \
         }                                                                                       \
     }                                                                                           \
 }
