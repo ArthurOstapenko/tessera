@@ -755,7 +755,8 @@ fn start(
     let asked = req.reasoning.as_ref().and_then(|r| r.effort.as_deref());
     let (mut think, mut effort) =
         tessera_chat::choose_effort(None, asked, model.default_effort.as_deref());
-    crate::unframe_guided(format.is_some(), &mut parser, &mut think, &mut effort);
+    let guided = format.is_some();
+    crate::unframe_guided(guided, &mut parser, &mut think, &mut effort);
     let summary = req.reasoning.as_ref().and_then(|r| r.summary.clone());
     let msgs = to_messages(req.instructions.as_deref(), &input_items)?;
     let options = RenderOptions {
@@ -768,8 +769,9 @@ fn start(
         .render_options(&msgs, &options)
         .map_err(|e| bad(e.to_string(), "input"))?;
     let off = think == Some(false) && tool_choice == ToolChoice::Auto;
-    let off = (off, !active_tools.is_empty());
-    let thinking_budget = crate::skip_thinking(model, off, &mut rendered, req.thinking_budget);
+    let off = (off, !active_tools.is_empty() && !guided);
+    let thinking_budget =
+        crate::skip_thinking(model, off, &mut rendered, req.thinking_budget).filter(|_| !guided);
     let (thinking, content, forced_prefix, guide_choice) =
         force_prefix(model, parser.as_ref(), &mut rendered, &tool_choice)?;
     let prompt = model

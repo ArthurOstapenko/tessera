@@ -128,18 +128,14 @@ pub(crate) fn reorder_images(
         .collect()
 }
 
-/// Disables thinking and framed parsing for guided structured output.
+/// Disables thinking and response parsing for guided structured output.
 pub(crate) fn unframe_guided(
     guided: bool,
     parser: &mut Option<ResponseParser>,
     think: &mut Option<bool>,
     effort: &mut Option<&str>,
 ) {
-    if guided
-        && parser
-            .as_ref()
-            .is_some_and(ResponseParser::has_framed_content)
-    {
+    if guided {
         *think = Some(false);
         *effort = None;
         *parser = None;
@@ -204,7 +200,13 @@ fn render(
     let images = reorder_images(images, &order).map_err(|e| bad(e, "messages"))?;
     *parser = parser.take().map(|p| p.with_tools(&tools));
     let off = think == Some(false) && *choice == ToolChoice::Auto;
-    let budget = skip_thinking(model, (off, !tools.is_empty()), &mut prompt, asked);
+    let budget = skip_thinking(
+        model,
+        (off, !tools.is_empty() && !guided_format),
+        &mut prompt,
+        asked,
+    )
+    .filter(|_| !guided_format);
     Ok((prompt, images, budget))
 }
 

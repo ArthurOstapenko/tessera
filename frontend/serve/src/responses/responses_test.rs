@@ -1,33 +1,27 @@
 use super::{MemoryStore, ResponseStore, StoreError, StoredResponse, to_messages};
-use crate::mocks::{MockChat, MockGenerator, events, exchange, on_chat};
+use crate::mocks::{
+    MockChat, MockGenerator, MockTokens, TemplateChat, call, events, exchange, loaded_glm53,
+    on_chat,
+};
 use crate::{Slot, route_with};
 use serde_json::{Value, json};
 use std::sync::{Arc, OnceLock};
 use tessera_chat::ResponseParser;
+use tessera_tasks::api::Tokens;
 
 fn make_slot(generator: &Arc<MockGenerator>, response: Option<ResponseParser>) -> Slot {
     let chat = Arc::new(MockChat { response });
     Arc::new(OnceLock::from(on_chat(chat, generator.clone())))
 }
 
-fn send(
-    slot: &Slot,
-    store: &Arc<dyn ResponseStore>,
-    method: &str,
-    path: &str,
-    body: Option<Value>,
-) -> (u16, String) {
+type Route<'a> = (&'a Slot, &'a Arc<dyn ResponseStore>);
+
+fn send((slot, store): Route<'_>, method: &str, path: &str, body: Option<Value>) -> (u16, String) {
     exchange(method, path, body, |r| route_with(slot, store, r))
 }
 
-fn send_json(
-    slot: &Slot,
-    store: &Arc<dyn ResponseStore>,
-    method: &str,
-    path: &str,
-    body: Option<Value>,
-) -> (u16, Value) {
-    let (status, text) = send(slot, store, method, path, body);
+fn send_json(rt: Route<'_>, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
+    let (status, text) = send(rt, method, path, body);
     (status, serde_json::from_str(&text).unwrap())
 }
 
@@ -45,36 +39,30 @@ fn tool_parser() -> ResponseParser {
 fn responses_crud_and_chain() {
     let store: Arc<dyn ResponseStore> = Arc::new(MemoryStore::default());
     let empty: Slot = Arc::new(OnceLock::new());
+    let req_empty = Some(json!({}));
     assert_eq!(
-        send_json(&empty, &store, "POST", "/v1/responses", Some(json!({}))).0,
+        send_json((&empty, &store), "POST", "/v1/responses", req_empty).0,
         503
     );
-
     let slot = make_slot(&Arc::new(MockGenerator::default()), None);
     let req = json!({
-        "model": "m",
-        "instructions": "be brief",
-        "input": "hi",
-        "max_output_tokens": 2,
+        "model": "m", "instructions": "be brief", "input": "hi", "max_output_tokens": 2,
         "text": {"format": {"type": "json_schema", "name": "ans", "schema": {"type": "object"}}},
         "metadata": {"k": "v"}
     });
-    let post = |b| send_json(&slot, &store, "POST", "/v1/responses", Some(b));
-    let get = |p: &str| send_json(&slot, &store, "GET", p, None);
+    let post = |b| send_json((&slot, &store), "POST", "/v1/responses", Some(b));
+    let get = |p: &str| send_json((&slot, &store), "GET", p, None);
     let (status, first) = post(req);
     assert_eq!(status, 200, "{first}");
     let id = first["id"].as_str().unwrap().to_string();
     assert_eq!(
-        (status, first["object"].as_str(), first["status"].as_str()),
-        (200, Some("response"), Some("completed"))
+        (first["object"].as_str(), first["status"].as_str()),
+        (Some("response"), Some("completed"))
     );
-    assert!(id.starts_with("resp_"));
-    assert_eq!(first["output"][0]["content"][0]["text"], "hello");
+    assert!(id.starts_with("resp_") && first["output"][0]["content"][0]["text"] == "hello");
     assert_eq!(first["metadata"]["k"], "v");
-
     let (gs, got) = get(&format!("/v1/responses/{id}"));
     assert_eq!((gs, got["id"].as_str()), (200, Some(id.as_str())));
-
     let (cs, second) = post(json!({"model": "m", "previous_response_id": id, "input": "next"}));
     let id2 = second["id"].as_str().unwrap();
     assert_eq!(
@@ -87,23 +75,18 @@ fn responses_crud_and_chain() {
         (200, Some("list"), Some(false))
     );
     assert_eq!(items["data"].as_array().unwrap().len(), 3);
-
     let (_, temp) = post(json!({"model": "m", "input": "ephemeral", "store": false}));
-    let tid = temp["id"].as_str().unwrap();
-    assert_eq!(get(&format!("/v1/responses/{tid}")).0, 404);
-
-    let (ds, del) = send_json(
-        &slot,
-        &store,
-        "DELETE",
-        &format!("/v1/responses/{id}"),
-        None,
+    assert_eq!(
+        get(&format!("/v1/responses/{}", temp["id"].as_str().unwrap())).0,
+        404
     );
+    let del_path = format!("/v1/responses/{id}");
+    let (ds, del) = send_json((&slot, &store), "DELETE", &del_path, None);
     assert_eq!(
         (ds, del["deleted"].as_bool(), del["object"].as_str()),
         (200, Some(true), Some("response.deleted"))
     );
-    assert_eq!(get(&format!("/v1/responses/{id}")).0, 404);
+    assert_eq!(get(&del_path).0, 404);
     for (bad_body, want) in [
         (json!({"model": "x", "input": "a"}), 404),
         (
@@ -125,91 +108,65 @@ fn responses_tools_and_stream() {
         {"type": "function_call_output", "call_id": "c1", "output": "ok"}
     ]);
     let msgs = to_messages(None, history.as_array().unwrap()).unwrap();
-    assert_eq!(msgs.len(), 3);
-    assert_eq!(
-        (
-            msgs[0].role.as_str(),
-            msgs[1].reasoning.as_deref(),
-            msgs[2].role.as_str()
-        ),
-        ("system", Some("plan"), "tool")
+    let got = (
+        msgs.len(),
+        msgs[0].role.as_str(),
+        msgs[1].reasoning.as_deref(),
+        msgs[2].role.as_str(),
     );
-
+    assert_eq!(got, (3, "system", Some("plan"), "tool"));
+    let pieces = [
+        "<think>plan</think>",
+        "<tool_call>save\n<arg_key>body</arg_key><arg_value>",
+        "alpha ",
+        "beta</arg_value></tool_call>",
+    ];
     let mock = Arc::new(MockGenerator {
-        pieces: vec![
-            "<think>plan</think>".into(),
-            "<tool_call>save\n<arg_key>body</arg_key><arg_value>".into(),
-            "alpha ".into(),
-            "beta</arg_value></tool_call>".into(),
-        ],
+        pieces: pieces.into_iter().map(Into::into).collect(),
         ..MockGenerator::default()
     });
     let slot = make_slot(&mock, Some(tool_parser()));
     let store: Arc<dyn ResponseStore> = Arc::new(MemoryStore::default());
     let body = json!({
-        "model": "m",
-        "input": "go",
-        "client_metadata": {"client": "codex"},
+        "model": "m", "input": "go", "client_metadata": {"client": "codex"},
         "tools": [
             {"type": "namespace", "name": "ns", "tools": [{"type": "function", "name": "save", "parameters": {"type": "object"}}]},
             {"type": "web_search", "external_web_access": true}
         ],
         "tool_choice": {"type": "function", "name": "save"}
     });
-    let (status, whole) = send_json(&slot, &store, "POST", "/v1/responses", Some(body.clone()));
+    let (status, whole) = send_json((&slot, &store), "POST", "/v1/responses", Some(body.clone()));
+    let (o0, o1) = (&whole["output"][0], &whole["output"][1]);
     assert_eq!(
-        (
-            status,
-            whole["output"][0]["type"].as_str(),
-            whole["output"][1]["type"].as_str()
-        ),
+        (status, o0["type"].as_str(), o1["type"].as_str()),
         (200, Some("reasoning"), Some("function_call"))
     );
-    assert_eq!(whole["output"][1]["name"], "save");
-
+    assert_eq!(o1["name"], "save");
     let mut streamed = body;
     streamed["stream"] = Value::Bool(true);
-    let (ss, sse) = send(&slot, &store, "POST", "/v1/responses", Some(streamed));
+    let (ss, sse) = send((&slot, &store), "POST", "/v1/responses", Some(streamed));
     assert_eq!(ss, 200);
-    let mut args = String::new();
-    let mut completed_id = String::new();
+    let (mut args, mut completed_id) = (String::new(), String::new());
     for (seq, v) in events(&sse).into_iter().enumerate() {
         assert_eq!(v["sequence_number"].as_u64(), Some(seq as u64));
         match v["type"].as_str() {
             Some("response.function_call_arguments.delta") => {
-                args.push_str(v["delta"].as_str().unwrap());
+                args.push_str(v["delta"].as_str().unwrap())
             }
             Some("response.completed") => {
-                completed_id = v["response"]["id"].as_str().unwrap().into();
+                completed_id = v["response"]["id"].as_str().unwrap().into()
             }
             _ => {}
         }
     }
     assert!(sse.contains("event: response.reasoning_text.delta\n"));
+    let parsed: Value = serde_json::from_str(&args).unwrap();
+    assert_eq!(parsed, json!({"body": "alpha beta"}));
+    let get_path = format!("/v1/responses/{completed_id}");
+    assert_eq!(send_json((&slot, &store), "GET", &get_path, None).0, 200);
+    let bad = Some(json!({"model": "m", "input": "hi", "tools": [{"type": "bogus"}]}));
     assert_eq!(
-        serde_json::from_str::<Value>(&args).unwrap(),
-        json!({"body": "alpha beta"})
-    );
-    assert_eq!(
-        send_json(
-            &slot,
-            &store,
-            "GET",
-            &format!("/v1/responses/{completed_id}"),
-            None
-        )
-        .0,
-        200
-    );
-    assert_eq!(
-        send_json(
-            &slot,
-            &store,
-            "POST",
-            "/v1/responses",
-            Some(json!({"model": "m", "input": "hi", "tools": [{"type": "bogus"}]}))
-        )
-        .0,
+        send_json((&slot, &store), "POST", "/v1/responses", bad).0,
         400
     );
 }
@@ -217,13 +174,13 @@ fn responses_tools_and_stream() {
 struct FailingStore;
 
 impl ResponseStore for FailingStore {
-    fn save(&self, _record: StoredResponse) -> Result<(), StoreError> {
+    fn save(&self, _: StoredResponse) -> Result<(), StoreError> {
         Err("disk full".into())
     }
-    fn get(&self, _id: &str) -> Result<Option<StoredResponse>, StoreError> {
+    fn get(&self, _: &str) -> Result<Option<StoredResponse>, StoreError> {
         Err("db offline".into())
     }
-    fn delete(&self, _id: &str) -> Result<bool, StoreError> {
+    fn delete(&self, _: &str) -> Result<bool, StoreError> {
         Err("db offline".into())
     }
 }
@@ -232,25 +189,14 @@ impl ResponseStore for FailingStore {
 fn pluggable_store_errors() {
     let slot = make_slot(&Arc::new(MockGenerator::default()), None);
     let store: Arc<dyn ResponseStore> = Arc::new(FailingStore);
-    assert_eq!(
-        send_json(
-            &slot,
-            &store,
-            "POST",
-            "/v1/responses",
-            Some(json!({"model": "m", "input": "hi"}))
-        )
-        .0,
-        500
-    );
-    assert_eq!(
-        send_json(&slot, &store, "GET", "/v1/responses/resp_1", None).0,
-        500
-    );
-    assert_eq!(
-        send_json(&slot, &store, "DELETE", "/v1/responses/resp_1", None).0,
-        500
-    );
+    let hi = json!({"model": "m", "input": "hi"});
+    for (m, p, b) in [
+        ("POST", "/v1/responses", Some(hi)),
+        ("GET", "/v1/responses/resp_1", None),
+        ("DELETE", "/v1/responses/resp_1", None),
+    ] {
+        assert_eq!(send_json((&slot, &store), m, p, b).0, 500);
+    }
 }
 
 /// `--sampling-defaults model` values fill knobs a request leaves out.
@@ -313,4 +259,54 @@ fn model_sampling_fills() {
         let b = json!({"prompt": text, "think_temperature": 0.9});
         assert_eq!(heard(&tslot, "/v1/completions", b).starts_thinking, want);
     }
+}
+
+/// Guided JSON closes thinking on unframed-content models.
+#[test]
+fn guided_disables_thinking() {
+    let payload = r#"{"tag":"<think>raw</think>"}"#;
+    let mock = Arc::new(MockGenerator {
+        pieces: vec![payload.into()],
+        ..MockGenerator::default()
+    });
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/hf/qwen35/chat_template.jinja");
+    let src = std::fs::read_to_string(path).unwrap();
+    let mut m = on_chat(Arc::new(TemplateChat::new(&src, None)), mock.clone());
+    (m.info.context, m.default_thinking_budget) = (2048, Some(12288));
+    let (qwen, glm) = (Arc::new(OnceLock::from(m)), loaded_glm53(&mock));
+    let ask = |slot: &Slot, path: &str, body: Value| {
+        let (st, got) = call(slot, path, Some(body));
+        let asked = mock.asked.lock().unwrap().take().unwrap();
+        let prompt = MockTokens.decode(&mock.prompt.lock().unwrap());
+        (st, prompt, got, asked)
+    };
+    let (chat, msgs) = (
+        "/v1/chat/completions",
+        json!([{"role": "user", "content": "hi"}]),
+    );
+    let text_req = json!({"messages": msgs, "response_format": {"type": "text"}});
+    let (_, pp, _, plain) = ask(&qwen, chat, text_req);
+    assert!(pp.ends_with("<think>\n") && plain.starts_thinking);
+    let mut body = json!({
+        "messages": msgs, "response_format": {"type": "json_object"},
+        "chat_template_kwargs": {"enable_thinking": true}
+    });
+    let (st, p, raw, a) = ask(&qwen, chat, body.clone());
+    let v: Value = serde_json::from_str(&raw).unwrap();
+    let msg = &v["choices"][0]["message"];
+    assert!(st == 200 && p.ends_with("</think>\n\n") && !a.starts_thinking && !a.raw);
+    assert!(a.thinking_budget.is_none() && msg["content"] == payload);
+    assert!(msg.get("reasoning_content").is_none());
+    body["stream"] = json!(true);
+    let (ss, _, sse, sa) = ask(&qwen, chat, body);
+    assert!(ss == 200 && !sa.starts_thinking && sse.contains(r#"\"<think>raw</think>\""#));
+    assert!(!sse.contains("reasoning_content"));
+    let r_req = json!({"input": "hi", "text": {"format": {"type": "json_object"}}});
+    let (rs, rp, _, ra) = ask(&qwen, "/v1/responses", r_req);
+    assert!(rs == 200 && rp.ends_with("</think>\n\n") && !ra.starts_thinking);
+    assert!(ra.thinking_budget.is_none());
+    let g_req = json!({"messages": msgs, "response_format": {"type": "json_object"}});
+    let (gs, gp, _, ga) = ask(&glm, chat, g_req);
+    assert!(gs == 200 && gp.ends_with("</think>") && !ga.starts_thinking);
 }

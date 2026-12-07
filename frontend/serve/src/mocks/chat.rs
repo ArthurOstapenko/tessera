@@ -32,7 +32,7 @@ pub(crate) struct TemplateChat {
 }
 
 impl TemplateChat {
-    fn new(source: &str, own: Option<ResponseParser>) -> Self {
+    pub(crate) fn new(source: &str, own: Option<ResponseParser>) -> Self {
         let template = Some(Template::new(source.into()).unwrap());
         let chat = tessera_chat::Chat::with_parser(template, own).unwrap();
         let (template, response) = (chat.template.unwrap(), chat.response.unwrap());
