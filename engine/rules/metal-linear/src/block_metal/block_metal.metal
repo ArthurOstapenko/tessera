@@ -121,6 +121,46 @@ static inline void bm_q4_half(
     fhb = float4(hb);
 }
 
+static inline void bm_int4_unpack4(ushort2 raw2, thread float4 &fa, thread float4 &fb) {
+    ushort2 lo0 = ushort2(raw2.x & 0xFu, (raw2.x >> 4u) & 0xFu) | ushort2(0x6400u);
+    ushort2 hi0 = ushort2((raw2.x >> 8u) & 0xFu, raw2.x >> 12u) | ushort2(0x6400u);
+    ushort2 lo1 = ushort2(raw2.y & 0xFu, (raw2.y >> 4u) & 0xFu) | ushort2(0x6400u);
+    ushort2 hi1 = ushort2((raw2.y >> 8u) & 0xFu, raw2.y >> 12u) | ushort2(0x6400u);
+    fa = float4(half4(as_type<half2>(lo0), as_type<half2>(hi0)) - half4(1032.0h));
+    fb = float4(half4(as_type<half2>(lo1), as_type<half2>(hi1)) - half4(1032.0h));
+}
+
+static inline void bm_int4_half(
+    device const uchar *bp,
+    uint boff_in,
+    thread float &sc,
+    thread float4 &f0,
+    thread float4 &f1,
+    thread float4 &f2,
+    thread float4 &f3) {
+    sc = float(*(device const half *)bp);
+    ushort2 r0 = *(device const packed_ushort2 *)(bp + boff_in);
+    ushort2 r1 = *(device const packed_ushort2 *)(bp + boff_in + 4u);
+    bm_int4_unpack4(r0, f0, f1);
+    bm_int4_unpack4(r1, f2, f3);
+}
+
+template <uint KIND>
+static inline void bm_decode_half(
+    device const uchar *bp,
+    uint boff_in,
+    thread float &sc,
+    thread float4 &fla,
+    thread float4 &flb,
+    thread float4 &fha,
+    thread float4 &fhb) {
+    if constexpr (KIND == BM_Q4_0) {
+        bm_q4_half(bp, boff_in, sc, fla, flb, fha, fhb);
+    } else {
+        bm_int4_half(bp, boff_in, sc, fla, flb, fha, fhb);
+    }
+}
+
 // NC output columns per warp, MT rows per tile.
 template <uint KIND, uint MT, uint NC>
 static inline void bm_dec_body(
@@ -133,7 +173,8 @@ static inline void bm_dec_body(
     uint2 tg,
     uint tid) {
     constexpr uint BB = bm_block_bytes<KIND>();
-    constexpr uint BLK_STRIDE = (KIND == BM_Q4_0) ? 16u : 8u;
+    constexpr bool HALF_BLK = (KIND == BM_Q4_0) || (KIND == BM_INT4_G32);
+    constexpr uint BLK_STRIDE = HALF_BLK ? 16u : 8u;
     uint sg = tid >> 5u;
     uint lane = tid & 31u;
     uint col0 = (tg.x * 4u + sg) * NC;
@@ -142,10 +183,10 @@ static inline void bm_dec_body(
 
     uint nblk = k >> 5u;
     ulong row_bytes = ulong(nblk) * ulong(BB);
-    uint b0 = (KIND == BM_Q4_0) ? (lane >> 1u) : (lane >> 2u);
-    uint lane_sub = (KIND == BM_Q4_0) ? (lane & 1u) : (lane & 3u);
-    uint elem_sub = lane_sub * 8u;
-    uint boff_in = 2u + elem_sub;
+    uint b0 = HALF_BLK ? (lane >> 1u) : (lane >> 2u);
+    uint lane_sub = HALF_BLK ? (lane & 1u) : (lane & 3u);
+    uint elem_sub = (KIND == BM_INT4_G32) ? (lane_sub * 16u) : (lane_sub * 8u);
+    uint boff_in = 2u + lane_sub * 8u;
     device const uchar *p0 = w + ulong(col0) * row_bytes;
 
     ulong xrow[MT];
@@ -167,8 +208,8 @@ static inline void bm_dec_body(
         ulong boff = ulong(blk) * ulong(BB);
         uint xoff = (blk << 5u) + elem_sub;
 
-        if constexpr (KIND == BM_Q4_0) {
-            uint xoff_hi = xoff + 16u;
+        if constexpr (HALF_BLK) {
+            uint xoff_hi = xoff + ((KIND == BM_Q4_0) ? 16u : 8u);
             if constexpr (MT <= 2u) {
                 float4 xla[MT], xlb[MT], xha[MT], xhb[MT];
                 #pragma unroll
@@ -185,7 +226,7 @@ static inline void bm_dec_body(
                     if (c == 0u || col0 + c < n) {
                         float sc;
                         float4 fla, flb, fha, fhb;
-                        bm_q4_half(p0 + ulong(c) * row_bytes + boff, boff_in, sc, fla, flb, fha, fhb);
+                        bm_decode_half<KIND>(p0 + ulong(c) * row_bytes + boff, boff_in, sc, fla, flb, fha, fhb);
                         #pragma unroll
                         for (uint r = 0u; r < MT; r++) {
                             float d = dot(xla[r], fla) + dot(xlb[r], flb) + dot(xha[r], fha) + dot(xhb[r], fhb);
@@ -199,7 +240,7 @@ static inline void bm_dec_body(
                     if (c == 0u || col0 + c < n) {
                         float sc;
                         float4 fla, flb, fha, fhb;
-                        bm_q4_half(p0 + ulong(c) * row_bytes + boff, boff_in, sc, fla, flb, fha, fhb);
+                        bm_decode_half<KIND>(p0 + ulong(c) * row_bytes + boff, boff_in, sc, fla, flb, fha, fhb);
                         #pragma unroll
                         for (uint r = 0u; r < MT; r++) {
                             device const float *xl = x + xrow[r] + ulong(xoff);
@@ -331,6 +372,15 @@ static inline void bm_mma64_body(
                 *(threadgroup float4 *)(&ws[wc][lo_off + 4u]) = float4(lb) * sc;
                 *(threadgroup float4 *)(&ws[wc][hi_off]) = float4(ha) * sc;
                 *(threadgroup float4 *)(&ws[wc][hi_off + 4u]) = float4(hb) * sc;
+            } else if constexpr (KIND == BM_INT4_G32) {
+                float sc;
+                float4 f0, f1, f2, f3;
+                bm_int4_half(b, 2u + hblk * 8u, sc, f0, f1, f2, f3);
+                uint off = hblk * 16u;
+                *(threadgroup float4 *)(&ws[wc][off]) = f0 * sc;
+                *(threadgroup float4 *)(&ws[wc][off + 4u]) = f1 * sc;
+                *(threadgroup float4 *)(&ws[wc][off + 8u]) = f2 * sc;
+                *(threadgroup float4 *)(&ws[wc][off + 12u]) = f3 * sc;
             } else {
                 float sc0, sc1;
                 half4 wa0, wb0, wa1, wb1;
