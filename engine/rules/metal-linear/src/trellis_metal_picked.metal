@@ -334,22 +334,34 @@ kernel void tm_pick_group(
     uint max_tiles = min(rows, (rows / bm) + buckets);
     device uint *tiles = meta + 1u;
     device uint *order = meta + 1u + 3u * max_tiles;
-    if (tid == 0u) {
-        uint sum = 0u;
-        uint nt = 0u;
-        for (uint b = 0u; b < buckets; b++) {
-            uint c = atomic_load_explicit(&tg_counts[b], memory_order_relaxed);
-            atomic_store_explicit(&tg_cursor[b], sum, memory_order_relaxed);
-            for (uint off = 0u; off < c; off += bm) {
-                tiles[3u * nt] = b;
-                tiles[3u * nt + 1u] = sum + off;
-                tiles[3u * nt + 2u] = min(bm, c - off);
-                nt++;
-            }
-            sum += c;
+    threadgroup uint sg_c[9], sg_t[9];
+    uint simd = tid >> 5u, lane = tid & 31u, carry_c = 0u, carry_t = 0u;
+    for (uint base = 0u; base < buckets; base += 256u) {
+        uint b = base + tid;
+        uint c = (b < buckets) ? atomic_load_explicit(&tg_counts[b], memory_order_relaxed) : 0u;
+        uint tc = (c + bm - 1u) / bm;
+        uint ce = simd_prefix_exclusive_sum(c), te = simd_prefix_exclusive_sum(tc);
+        if (lane == 31u) { sg_c[simd] = ce + c; sg_t[simd] = te + tc; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (simd == 0u) {
+            uint vc = (lane < 8u) ? sg_c[lane] : 0u, vt = (lane < 8u) ? sg_t[lane] : 0u;
+            uint pc = simd_prefix_exclusive_sum(vc), pt = simd_prefix_exclusive_sum(vt);
+            if (lane < 8u) { sg_c[lane] = pc; sg_t[lane] = pt; }
+            if (lane == 7u) { sg_c[8] = pc + vc; sg_t[8] = pt + vt; }
         }
-        meta[0] = nt;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (b < buckets) {
+            uint cur = carry_c + sg_c[simd] + ce, t0 = carry_t + sg_t[simd] + te;
+            atomic_store_explicit(&tg_cursor[b], cur, memory_order_relaxed);
+            for (uint off = 0u; off < c; off += bm) {
+                tiles[3u * t0] = b; tiles[3u * t0 + 1u] = cur + off;
+                tiles[3u * t0 + 2u] = min(bm, c - off); t0++;
+            }
+        }
+        carry_c += sg_c[8]; carry_t += sg_t[8];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+    if (tid == 0u) meta[0] = carry_t;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint r = tid; r < rows; r += 256u) {
         uint raw_id = ids[r];
