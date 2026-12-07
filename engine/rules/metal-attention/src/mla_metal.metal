@@ -39,15 +39,27 @@ static inline void mla_store4(device uchar *base, ulong elem_off, float4 v, uint
     }
 }
 
+static inline float mla_load_sink(device const uchar *sinks, uint h, uint sinks_fmt) {
+    if (sinks_fmt == KV_F32) {
+        return *(device const float *)(sinks + (ulong(h) << 2u));
+    }
+    if (sinks_fmt == KV_BF16) {
+        ushort raw = *(device const ushort *)(sinks + (ulong(h) << 1u));
+        return as_type<float>(uint(raw) << 16u);
+    }
+    return float(*(device const half *)(sinks + (ulong(h) << 1u)));
+}
+
 static inline void mla_init_state(
     thread float &m,
     thread float &l,
-    device const float *sinks,
+    device const uchar *sinks,
     uint has_sinks,
+    uint sinks_fmt,
     uint split,
     uint h) {
     if (has_sinks != 0u && split == 0u) {
-        float sv = sinks[h];
+        float sv = mla_load_sink(sinks, h, sinks_fmt);
         m = (sv > -INFINITY) ? (sv * MLA_LOG2E) : -INFINITY;
         l = (sv > -INFINITY) ? 1.0f : 0.0f;
     } else {
@@ -83,8 +95,9 @@ static inline uint mla_find_stop(
 template <uint NTH>
 static inline void mla_store_empty(
     device uchar *out_buf,
-    device const float *sinks,
+    device const uchar *sinks,
     uint has_sinks,
+    uint sinks_fmt,
     uint out_fmt,
     uint row,
     uint heads,
@@ -107,7 +120,7 @@ static inline void mla_store_empty(
         ulong stride = ulong(out_width + 2u);
         if (tid < nh) {
             float m, l;
-            mla_init_state(m, l, sinks, has_sinks, split, h0 + tid);
+            mla_init_state(m, l, sinks, has_sinks, sinks_fmt, split, h0 + tid);
             ulong ob = ((ulong(row) * heads + h0 + tid) * splits + split) * stride;
             part[ob] = m;
             part[ob + 1u] = l;
@@ -150,7 +163,7 @@ struct MlaCtx {
     device const uint *ids;
     device const uint *slots;
     device const uint *positions;
-    device const float *sinks;
+    device const uchar *sinks;
     device const uint *page_table;
     device uchar *out_buf;
     float scale;
@@ -160,7 +173,7 @@ struct MlaCtx {
 
 struct MlaRange {
     uint row, h0, nh, slot, from, to, p_begin, p_end;
-    uint kept_mode, from_list, has_sinks, q_fmt, out_fmt;
+    uint kept_mode, from_list, has_sinks, q_fmt, out_fmt, sinks_fmt;
     bool active;
 };
 
@@ -178,6 +191,7 @@ static inline MlaRange mla_setup_mma(
     r.has_sinks = (c.flags >> 3u) & 1u;
     r.q_fmt = (c.flags >> 4u) & 3u;
     r.out_fmt = (c.flags >> 6u) & 3u;
+    r.sinks_fmt = (c.flags >> 8u) & 3u;
     uint hgroups = (c.heads + 15u) >> 4u;
     uint split = tg.x;
     r.row = tg.y / hgroups;
@@ -197,7 +211,7 @@ static inline MlaRange mla_setup_mma(
     if (tid < 16u) {
         if (tid < r.nh) {
             float m, l;
-            mla_init_state(m, l, c.sinks, r.has_sinks, split, r.h0 + tid);
+            mla_init_state(m, l, c.sinks, r.has_sinks, r.sinks_fmt, split, r.h0 + tid);
             m_s[tid] = m;
             l_s[tid] = l;
         } else {
@@ -317,8 +331,8 @@ static inline void mla_mma_body(
     if (!r.active) return;
     if (r.p_begin >= r.p_end) {
         mla_store_empty<MLA_MMA_THREADS>(
-            c.out_buf, c.sinks, r.has_sinks, r.out_fmt, r.row, c.heads, r.h0, r.nh, OUT_W, tg.x,
-            c.splits, tid);
+            c.out_buf, c.sinks, r.has_sinks, r.sinks_fmt, r.out_fmt, r.row, c.heads, r.h0, r.nh,
+            OUT_W, tg.x, c.splits, tid);
         return;
     }
 
@@ -499,7 +513,7 @@ static inline void mla_gen_body(
     device const uint *ids,
     device const uint *slots,
     device const uint *positions,
-    device const float *sinks,
+    device const uchar *sinks,
     device const uint *page_table,
     device uchar *out_buf,
     float scale,
@@ -527,6 +541,7 @@ static inline void mla_gen_body(
     uint has_sinks = (flags >> 3u) & 1u;
     uint q_fmt = (flags >> 4u) & 3u;
     uint out_fmt = (flags >> 6u) & 3u;
+    uint sinks_fmt = (flags >> 8u) & 3u;
 
     uint hgroups = (heads + 7u) >> 3u;
     uint split = tg.x;
@@ -558,7 +573,8 @@ static inline void mla_gen_body(
     uint p_end = min(p_begin + per_tiles * BK, stop);
     if (p_begin >= p_end) {
         mla_store_empty<MLA_GEN_THREADS>(
-            out_buf, sinks, has_sinks, out_fmt, row, heads, h0, nh, out_width, split, splits, tid);
+            out_buf, sinks, has_sinks, sinks_fmt, out_fmt, row, heads, h0, nh, out_width, split,
+            splits, tid);
         return;
     }
 
@@ -574,7 +590,7 @@ static inline void mla_gen_body(
     float m_val = -INFINITY;
     float l_val = 0.0f;
     if (simd < nh) {
-        mla_init_state(m_val, l_val, sinks, has_sinks, split, h0 + simd);
+        mla_init_state(m_val, l_val, sinks, has_sinks, sinks_fmt, split, h0 + simd);
         ulong qb = (ulong(row) * heads + h0 + simd) * width;
         #pragma unroll
         for (uint s = 0u; s < MAX_QUADS; s++) {
@@ -712,7 +728,7 @@ kernel void mla_reduce(
     device const uint *ids [[buffer(2)]],                                                    \
     device const uint *slots [[buffer(3)]],                                                  \
     device const uint *positions [[buffer(4)]],                                              \
-    device const float *sinks [[buffer(5)]],                                                 \
+    device const uchar *sinks [[buffer(5)]],                                                 \
     device const uint *page_table [[buffer(6)]],                                             \
     device uchar *out_buf [[buffer(7)]],                                                     \
     constant float &scale [[buffer(8)]],                                                     \

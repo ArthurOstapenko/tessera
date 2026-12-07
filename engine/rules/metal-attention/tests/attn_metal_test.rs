@@ -4,15 +4,16 @@ use tessera_attention as _;
 use tessera_kernels as _;
 use tessera_metal_attention as _;
 
-use tessera_graph::Dim;
-use tessera_graph::DimName::{Context, Rows, Segments, Seqs};
+use tessera_graph::DimName::{Context, HeadDim, Heads, Rows, Segments, Seqs};
+use tessera_graph::{DType, Dim, DimExpr, Graph, Mask, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
-use tessera_lower::form::{BF16_FORM, FP8_FORM, Load};
+use tessera_lower::form::{BF16_FORM, FP8_FORM, Load, named};
 use tessera_lower::kept::{self, Layout};
 use tessera_lower::{Backend, Device, Limits, Pick, Pins, Plan, Platform, Settings, View, lower};
 use tessera_run::{Run, open};
 use tessera_run_device::testing::{host, runs};
 use tessera_testkit::{Noise, graphs, max_abs_diff};
+use tessera_trace::{EntryKind, Model, Port, Role};
 
 fn build_rows(segs: &[(u32, u32, u32)]) -> (Vec<u32>, Vec<u32>) {
     let (mut sl, mut po) = (Vec::new(), Vec::new());
@@ -48,12 +49,15 @@ fn eval_plan(
     state.as_mut().unwrap().run(&views).unwrap().remove(0)
 }
 
-#[test]
-fn attn_metal_matches() {
-    let Some(settings) = runs()
+fn metal_settings() -> Option<Settings> {
+    runs()
         .into_iter()
         .find(|s| matches!(s.backend, Pick::Gpu(Backend::Metal)))
-    else {
+}
+
+#[test]
+fn attn_metal_matches() {
+    let Some(settings) = metal_settings() else {
         return;
     };
     let mut draws = Noise(83);
@@ -294,10 +298,7 @@ fn knobs_scoped_rows_chip() {
 
 #[test]
 fn knobs_tuned_parity() {
-    let Some(settings) = runs()
-        .into_iter()
-        .find(|s| matches!(s.backend, Pick::Gpu(Backend::Metal)))
-    else {
+    let Some(settings) = metal_settings() else {
         return;
     };
     let mut draws = Noise(257);
@@ -347,5 +348,164 @@ fn knobs_tuned_parity() {
         assert!(want_f.iter().all(|v| v.is_finite()));
         let off = max_abs_diff(got_f, want_f);
         assert!(off < 3e-2, "{specs:?} cnt={cnt}: off {off:e}");
+    }
+}
+
+fn mla_sunk_swa_graph(heads: u64, width: u64, out_width: u64, ctx: u64, back: u64) -> Graph {
+    let m = Model::new(vec![
+        Dim::bounded(Seqs, 4),
+        Dim::bounded(Rows, 256),
+        Dim::bounded(Context, ctx),
+        Dim::fixed(Heads, heads),
+        Dim::fixed(HeadDim, width),
+    ]);
+    let ids = TensorType::new([Rows], DType::U32);
+    let one = DimExpr::Const(1);
+    let port = |role, ty| Port { role, ty };
+    let kv_ty = TensorType::new(vec![Rows.into(), one.clone(), HeadDim.into()], DType::F32);
+    let q_ty = TensorType::new([Rows, Heads, HeadDim], DType::F32);
+    let [q, kv, slots, pos] = m.entry(
+        EntryKind::Step,
+        [
+            port(Role::Tokens, q_ty),
+            port(Role::Tokens, kv_ty),
+            port(Role::Slots, ids.clone()),
+            port(Role::Positions, ids),
+        ],
+    );
+    let sinks = m.weight(
+        &[tessera_graph::PathSeg::Field("sinks".into())],
+        TensorType::new([Heads], DType::F32),
+    );
+    let k_ty = TensorType::new(
+        vec![Seqs.into(), Context.into(), one, HeadDim.into()],
+        DType::F32,
+    );
+    let k = kv.append(&m.kept(k_ty), [&slots, &pos]);
+    let raw = m.attend_rows_sinks(
+        Mask::Back(back),
+        1.0 / (width as f32).sqrt(),
+        [&q, &k, &k],
+        [&slots, &pos],
+        None,
+        &sinks,
+    );
+    let out = if out_width < width {
+        raw.slice(2, 0u64, out_width)
+    } else {
+        raw
+    };
+    m.finish([(Role::Logits, &out)])
+}
+
+#[test]
+fn mla_swa_sinks_dispatch() {
+    let g = mla_sunk_swa_graph(64, 576, 512, 131_072, 511);
+    let f16_form = named("f16").expect("f16 form");
+    for sink_form in [BF16_FORM, f16_form] {
+        let mut pins = Pins::default().kept(BF16_FORM);
+        pins.weights = sink_form;
+        let dev = Device::guess(&host())
+            .on(Platform {
+                backend: "metal".into(),
+                arch: "applegpu_g17d".into(),
+                name: "Apple M5 Ultra".into(),
+                units: 80,
+                bandwidth: 1228e9,
+                ..Platform::assumed(Limits::assumed())
+            })
+            .pinned(pins);
+        for rows in [1u64, 6] {
+            let sizes = [(Seqs, 4), (Rows, rows), (Context, 131_072), (Segments, 1)];
+            let plan = lower(&g, 0, &sizes, &dev).unwrap();
+            let mla = plan
+                .steps
+                .iter()
+                .find(|s| s.kernel.name() == "mla_metal")
+                .expect("mla_metal must win for SWA with narrow sinks");
+            assert_eq!(mla.kernel.sizes()[5], 512, "seen must reflect SWA window");
+            assert!(
+                !plan.steps.iter().any(|s| s.kernel.name() == "listed_split"),
+                "SWA must not fall back to listed_split"
+            );
+            assert!(
+                !plan.steps.iter().any(|s| s.kernel.name() == "widen"),
+                "narrow sinks must not widen"
+            );
+            assert!(mla_splits(&plan) <= 4, "splits must be bounded by window");
+        }
+    }
+}
+
+#[test]
+fn mla_bf16_sinks_parity() {
+    let Some(settings) = metal_settings() else {
+        return;
+    };
+    for (heads, width, out_width, back) in [(32u64, 576, 512, 127), (8, 128, 128, 63)] {
+        let g = mla_sunk_swa_graph(heads, width, out_width, 512, back);
+        let mut draws = Noise(409 + heads);
+        let fill = |shape: Vec<usize>, d: &mut Noise| {
+            let len: usize = shape.iter().product();
+            Tensor::f32(shape, (0..len).map(|_| d.draw() * 0.5).collect())
+        };
+        let sinks_f32: Vec<f32> = (0..heads).map(|_| draws.draw() * 2.0).collect();
+        let sinks_bf16_bytes: Vec<u8> = BF16_FORM.pack(&sinks_f32);
+        let sinks_ref: Vec<f32> = (0..heads as usize)
+            .map(|i| BF16_FORM.unpack(&sinks_bf16_bytes, i))
+            .collect();
+        let ref_weights = [Tensor::f32(vec![heads as usize], sinks_ref)];
+        let sinks_w = Tensor::f32(vec![heads as usize], sinks_f32);
+
+        let mut store = Store::default();
+        let mut runner: Option<Box<dyn Run>> = None;
+        type StepCase<'a> = (&'a [(u32, u32, u32)], &'a [&'a str]);
+        let steps: &[StepCase<'_>] = &[
+            (&[(0, 0, 160), (1, 0, 96)], &["mla_metal:splits=1"]),
+            (&[(0, 160, 1), (1, 96, 1)], &["mla_metal:splits=2"]),
+            (&[(0, 161, 4), (1, 97, 2)], &["mla_metal:splits=1"]),
+        ];
+        for &(segs, specs) in steps {
+            let (slots, positions) = build_rows(segs);
+            let n = slots.len();
+            let inputs = [
+                fill(vec![n, heads as usize, width as usize], &mut draws),
+                fill(vec![n, 1, width as usize], &mut draws),
+                Tensor::u32(vec![n], slots),
+                Tensor::u32(vec![n], positions),
+            ];
+            let want = run_kept(&g, &ref_weights, &mut store, 0, &inputs).unwrap();
+            let mut pins = Pins::default().kept(BF16_FORM);
+            pins.weights = BF16_FORM;
+            let mut dev = Device::guess(&settings).pinned(pins);
+            for spec in specs {
+                dev.knobs.parse(spec).unwrap();
+            }
+            let sizes = [(Seqs, 4), (Rows, n as u64), (Context, 512), (Segments, 1)];
+            let plan = lower(&g, 0, &sizes, &dev).unwrap();
+            assert!(
+                plan.steps.iter().any(|s| s.kernel.name() == "mla_metal"),
+                "expected mla_metal for h={heads} w={width}"
+            );
+            let got = if let Some(exec) = runner.as_mut() {
+                exec.replan(&plan).unwrap();
+                let views: Vec<View> = inputs.iter().map(Tensor::view).collect();
+                exec.run(&views).unwrap().remove(0)
+            } else {
+                let mut exec = open(plan.clone(), &settings).unwrap();
+                exec.load(0, sinks_w.view()).unwrap();
+                let views: Vec<View> = inputs.iter().map(Tensor::view).collect();
+                let out = exec.run(&views).unwrap().remove(0);
+                runner = Some(exec);
+                out
+            };
+            let got_f = got.floats().unwrap();
+            let want_f = want[0].floats().unwrap();
+            let off = max_abs_diff(got_f, want_f);
+            assert!(
+                off < 5e-2,
+                "mla_metal bf16 sinks h={heads} w={width} n={n}: off={off:e}"
+            );
+        }
     }
 }

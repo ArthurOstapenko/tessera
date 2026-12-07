@@ -3,7 +3,7 @@
 use crate::indexer_metal::{k_fmt_idx, kept_params, plain_fmt};
 use tessera_codegen::kept::{Dense, Layout};
 use tessera_graph::{Op, Order, View};
-use tessera_lower::form::{Load as Stored, kv_read, plain, writable};
+use tessera_lower::form::{F32_FORM, Load as Stored, kv_read, plain, writable};
 use tessera_lower::{
     Arg, Draft, Extent, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term, Tree,
 };
@@ -112,12 +112,22 @@ struct Spec {
     q_form: &'static dyn Stored,
     kv_form: &'static dyn Stored,
     out_form: &'static dyn Stored,
+    sinks_form: &'static dyn Stored,
     entry: &'static str,
 }
 
 impl Spec {
     fn hgroups(&self) -> usize {
         self.heads.div_ceil(self.group_heads)
+    }
+
+    fn seen(&self) -> usize {
+        let span = self
+            .window
+            .0
+            .saturating_add(self.window.1)
+            .saturating_add(1);
+        self.picks.min(self.keys.most()).min(span).max(1)
     }
 
     fn tile_keys(&self) -> usize {
@@ -132,8 +142,8 @@ impl Spec {
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = "mla_metal",
-    sizes = [self.0.rows, self.0.heads, self.0.width, self.0.out_width, self.0.keys.most(), self.0.picks, self.0.splits],
-    work = self.0.rows * self.0.heads * self.0.picks.min(self.0.keys.most()) * self.0.width,
+    sizes = [self.0.rows, self.0.heads, self.0.width, self.0.out_width, self.0.keys.most(), self.0.seen(), self.0.splits],
+    work = self.0.rows * self.0.heads * self.0.seen() * self.0.width,
     guess = GUESS,
     accepts = mla_accepts,
     emits = mla_emits,
@@ -150,7 +160,7 @@ fn mla_accepts(k: &MetalMla, input: usize, form: &dyn Stored) -> bool {
         0 => form.name() == k.0.q_form.name(),
         1 => form.name() == k.0.kv_form.name(),
         2 if !k.0.from_list => true,
-        5 if !k.0.has_sinks => true,
+        5 => !k.0.has_sinks || form.name() == k.0.sinks_form.name(),
         _ => !form.narrow(),
     }
 }
@@ -171,7 +181,7 @@ fn mla_load(k: &MetalMla, _: usize) -> Option<Load> {
     let s = &k.0;
     let hgroups = s.hgroups();
     let groups = s.rows * hgroups * s.splits;
-    let seen = s.picks.min(s.keys.most()).max(1);
+    let seen = s.seen();
     let q_bytes = s.q_form.bytes(s.rows * s.heads * s.width) as f64;
     let kv_bytes = s.kv_form.bytes(s.rows * hgroups * seen * s.width) as f64;
     let out_bytes = if s.splits == 1 {
@@ -201,11 +211,17 @@ fn mla_launches(k: &MetalMla, step: &Step) -> Vec<Launch> {
     } else {
         0
     };
+    let sinks_fmt = if s.has_sinks {
+        plain_fmt(s.sinks_form).expect("verified sinks_form")
+    } else {
+        0
+    };
     let flags = kept_mode
         | (usize::from(s.from_list) << 2)
         | (usize::from(s.has_sinks) << 3)
         | (q_fmt << 4)
-        | (out_fmt << 6);
+        | (out_fmt << 6)
+        | (sinks_fmt << 8);
     let args = vec![
         step.read(0),
         step.read(1),
@@ -357,19 +373,20 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         }
         None => (positions, most),
     };
-    let sinks = match a.sinks_arg() {
+    let (sinks, sinks_form) = match a.sinks_arg() {
         Some(si) => {
             let s = node.args[si];
-            if tree.node(s).form.name() != "f32" {
-                return None;
-            }
-            s
+            let form = plain(tree.node(s).form);
+            plain_fmt(form)?;
+            (s, form)
         }
-        None => q,
+        None => (q, F32_FORM),
     };
     let keys = tree.node(k).extents[1];
     let hgroups = heads.div_ceil(group_heads);
-    let seen = picks.min(keys.most());
+    let window = a.mask.window(most);
+    let span = window.0.saturating_add(window.1).saturating_add(1);
+    let seen = picks.min(keys.most()).min(span).max(1);
     let splits = split_kv(
         Tune::at(&tree.knobs, tessera_lower::plan_target(tree, rows)),
         rows,
@@ -387,7 +404,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         from_list: a.picked,
         has_sinks: a.sinks,
         scale: a.scale,
-        window: a.mask.window(most),
+        window,
         splits,
         group_heads,
         threads,
@@ -396,6 +413,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         q_form,
         kv_form,
         out_form,
+        sinks_form,
         entry,
     };
     let lists = rows * heads;
