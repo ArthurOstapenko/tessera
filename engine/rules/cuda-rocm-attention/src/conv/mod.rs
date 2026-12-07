@@ -1,6 +1,6 @@
 //! Fused CUDA/ROCm decode conv with SiLU and per-head RMS.
 
-use tessera_device::{Backend, cuda_prefixed, cuda_rule, f32_only, needs, rocm_rule};
+use tessera_device::{Backend, cuda_prefixed, cuda_rule, needs, rocm_rule};
 use tessera_graph::{Act, Op, Order, Stage, View};
 use tessera_lower::form::{Load as Stored, plain};
 use tessera_lower::{
@@ -30,11 +30,15 @@ tessera_registry::knob_table! {
     waves_per_eu, knob 1..=16, unset;
 }
 
-fn rocm_source(waves: Option<usize>, entry: &'static str) -> Source {
-    Source::rocm(
-        cuda_prefixed(rocm_conv_source(), waves.map(|v| ("CF_WAVES", v))),
-        entry,
-    )
+fn conv_source(rocm: bool, bound: Option<usize>, entry: &'static str) -> Source {
+    if rocm {
+        Source::rocm(
+            cuda_prefixed(rocm_conv_source(), bound.map(|v| ("CF_WAVES", v))),
+            entry,
+        )
+    } else {
+        conv_fused_with(entry, bound.map(|mb| ("CF_MIN_BLOCKS", mb)))
+    }
 }
 
 tessera_device::device_module!(
@@ -43,19 +47,30 @@ tessera_device::device_module!(
 );
 tessera_device::device_module!(rocm_conv_source = Rocm("conv_fused.kernel", KERNEL));
 
-fn pick_entry(multi: bool, commit: bool, bf16: bool, rms: bool) -> &'static str {
-    match (multi, commit, rms, bf16) {
-        (false, true, _, _) => "cf_row1_commit",
-        (false, false, false, false) => "cf_row1_silu_f32",
-        (false, false, false, true) => "cf_row1_silu_bf16",
-        (false, false, true, false) => "cf_row1_rms_f32",
-        (false, false, true, true) => "cf_row1_rms_bf16",
-        (true, true, _, _) => "cf_rows_commit",
-        (true, false, false, false) => "cf_rows_silu_f32",
-        (true, false, false, true) => "cf_rows_silu_bf16",
-        (true, false, true, false) => "cf_rows_rms_f32",
-        (true, false, true, true) => "cf_rows_rms_bf16",
-    }
+fn form_bf16(form: &dyn Stored) -> Option<bool> {
+    (form.name() == "bf16")
+        .then_some(true)
+        .or_else(|| (form.name() == "f32").then_some(false))
+}
+
+fn io_matches(io_bf16: bool, form: &dyn Stored) -> bool {
+    form_bf16(form) == Some(io_bf16)
+}
+
+fn pick_entry(multi: bool, commit: bool, bf16: bool, rms: bool, io_bf16: bool) -> &'static str {
+    let pair = match (multi, commit, rms, bf16) {
+        (false, true, _, _) => ["cf_row1_commit", "cf_row1_commit_io"],
+        (false, false, false, false) => ["cf_row1_silu_f32", "cf_row1_silu_f32_io"],
+        (false, false, false, true) => ["cf_row1_silu_bf16", "cf_row1_silu_bf16_io"],
+        (false, false, true, false) => ["cf_row1_rms_f32", "cf_row1_rms_f32_io"],
+        (false, false, true, true) => ["cf_row1_rms_bf16", "cf_row1_rms_bf16_io"],
+        (true, true, _, _) => ["cf_rows_commit", "cf_rows_commit_io"],
+        (true, false, false, false) => ["cf_rows_silu_f32", "cf_rows_silu_f32_io"],
+        (true, false, false, true) => ["cf_rows_silu_bf16", "cf_rows_silu_bf16_io"],
+        (true, false, true, false) => ["cf_rows_rms_f32", "cf_rows_rms_f32_io"],
+        (true, false, true, true) => ["cf_rows_rms_bf16", "cf_rows_rms_bf16_io"],
+    };
+    pair[usize::from(io_bf16)]
 }
 
 /// Multi-row launches run one CTA row per slot.
@@ -110,34 +125,19 @@ fn walk_load(blocks: usize, rows: Extent, seqs: usize, reads: Vec<f64>, written:
         (false, true) => "conv_silu_rms_cuda",
         (false, false) => "conv_silu_cuda",
     }),
-    sizes = [
-        self.seqs,
-        self.rows.most(),
-        self.width,
-        self.taps,
-        self.dilation,
-        self.rms_dim,
-    ],
+    sizes = [self.seqs, self.rows.most(), self.width, self.taps, self.dilation, self.rms_dim, usize::from(self.io_bf16)],
     work = self.rows.most() * self.width * self.taps,
     guess = GUESS * 0.2,
     order = Order::PerConfig,
     needs = fused_needs(self),
     accepts = fused_accepts,
-    emits = f32_only,
+    emits = fused_emits,
     source = fused_source(self),
     launches = fused_launches,
     load = fused_load,
     load_key = load_key((
-        self.keeping == Keeping::Commits,
-        self.seqs,
-        self.rows,
-        self.width,
-        self.taps,
-        self.dilation,
-        self.rms_dim,
-        self.w_form.name(),
-        self.rocm,
-        self.bound,
+        self.keeping == Keeping::Commits, self.seqs, self.rows, self.width, self.taps,
+        self.dilation, self.rms_dim, self.w_form.name(), self.io_bf16, self.rocm, self.bound,
     )),
     commit = fused_commit,
 )]
@@ -152,6 +152,7 @@ struct ConvFused {
     scale: f32,
     keeping: Keeping,
     w_form: &'static dyn Stored,
+    io_bf16: bool,
     rocm: bool,
     bound: Option<usize>,
 }
@@ -162,46 +163,75 @@ fn fused_source(k: &ConvFused) -> Source {
         k.keeping == Keeping::Commits,
         k.w_form.name() == "bf16",
         k.rms_dim > 0,
+        k.io_bf16,
     );
-    if k.rocm {
-        rocm_source(k.bound, entry)
-    } else {
-        conv_fused_with(entry, k.bound.map(|mb| ("CF_MIN_BLOCKS", mb)))
-    }
+    conv_source(k.rocm, k.bound, entry)
 }
 
 fn fused_needs(k: &ConvFused) -> Needs {
-    let backend = if k.rocm { Backend::Rocm } else { Backend::Cuda };
-    needs(backend, 0, WARP_THREADS)
+    needs(
+        if k.rocm { Backend::Rocm } else { Backend::Cuda },
+        0,
+        WARP_THREADS,
+    )
 }
 
 fn fused_accepts(k: &ConvFused, input: usize, form: &dyn Stored) -> bool {
-    k.w_form.taken(input, 1, form)
+    match input {
+        0 => io_matches(k.io_bf16, form),
+        1 => form.name() == k.w_form.name(),
+        2 | 3 => !form.narrow(),
+        4 => form.name() == "f32",
+        _ => false,
+    }
+}
+
+fn fused_emits(k: &ConvFused, form: &dyn Stored) -> bool {
+    io_matches(k.io_bf16, form)
 }
 
 fn fused_commit(k: &ConvFused) -> Option<KernelRef> {
     k.keeping.twin(|keeping| ConvFused { keeping, ..*k })
 }
 
-fn fused_load(k: &ConvFused, _: usize) -> Option<Load> {
-    let c_blocks = k.width.div_ceil(CHANNELS_PER_CTA);
-    let hist = (k.taps - 1) * k.dilation;
-    let row_bytes = (4 * k.rows.most() * k.width) as f64;
-    let state_bytes = (4 * hist * k.width * k.rows.most().min(k.seqs)) as f64;
-    let w_bytes = k.w_form.bytes(k.width * k.taps) as f64;
-    let reads = vec![row_bytes + state_bytes, w_bytes];
+fn conv_load(
+    blocks: usize,
+    rows: Extent,
+    seqs: usize,
+    width: usize,
+    hist: usize,
+    w_bytes: f64,
+    io_bf16: bool,
+) -> Option<Load> {
+    let row_bytes = (if io_bf16 { 2 } else { 4 } * rows.most() * width) as f64;
+    let state_bytes = (4 * hist * width * rows.most().min(seqs)) as f64;
     Some(walk_load(
-        c_blocks,
-        k.rows,
-        k.seqs,
-        reads,
+        blocks,
+        rows,
+        seqs,
+        vec![row_bytes + state_bytes, w_bytes],
         row_bytes + state_bytes,
     ))
 }
 
+fn fused_load(k: &ConvFused, _: usize) -> Option<Load> {
+    conv_load(
+        k.width.div_ceil(CHANNELS_PER_CTA),
+        k.rows,
+        k.seqs,
+        k.width,
+        (k.taps - 1) * k.dilation,
+        k.w_form.bytes(k.width * k.taps) as f64,
+        k.io_bf16,
+    )
+}
+
 fn fused_launches(k: &ConvFused, step: &Step) -> Vec<Launch> {
-    let rows = k.keeping.rows(k.rows);
-    let state = step.read(step.reads.len() - 1);
+    let (rows, state, keep) = (
+        k.keeping.rows(k.rows),
+        step.read(step.reads.len() - 1),
+        k.keeping.keep(step),
+    );
     let shape = Shape::grid(
         (
             k.width.div_ceil(CHANNELS_PER_CTA),
@@ -209,23 +239,18 @@ fn fused_launches(k: &ConvFused, step: &Step) -> Vec<Launch> {
         ),
         WARP_THREADS,
     );
+    let (r0, r2, r3) = (step.read(0), step.read(2), step.read(3));
     let mut args = if k.keeping == Keeping::Commits {
-        vec![
-            step.read(0),
-            step.read(2),
-            step.read(3),
-            state,
-            k.keeping.keep(step),
-        ]
+        vec![r0, r2, r3, state, keep]
     } else {
         vec![
-            step.read(0),
+            r0,
             step.read(1),
-            step.read(2),
-            step.read(3),
+            r2,
+            r3,
             state,
             step.out(),
-            k.keeping.keep(step),
+            keep,
             Arg::value(&k.eps),
             Arg::value(&k.scale),
         ]
@@ -248,75 +273,72 @@ struct FusedSite {
     rms_dim: usize,
     eps: f32,
     scale: f32,
+    io_bf16: bool,
 }
 
 fn match_site(tree: &Tree, at: T) -> Option<FusedSite> {
     let node = tree.node(at);
-    if node.form.name() != "f32" {
-        return None;
-    }
-    if node.term == Term::Stage(Stage::Act(Act::Silu)) {
-        let [conv] = node.args[..] else {
-            return None;
-        };
-        if matches!(tree.node(conv).term, Term::Op(Op::Conv(c)) if c.state.is_some()) {
-            return Some(FusedSite {
-                conv,
-                rms_dim: 0,
-                eps: 0.0,
-                scale: 1.0,
-            });
-        }
-        return None;
-    }
-    let (scale, rms_t) = match node.term {
-        Term::Stage(Stage::Scale(s)) => {
-            let [inner] = node.args[..] else {
-                return None;
-            };
-            if tree.root(inner) {
-                return None;
+    let io_bf16 = form_bf16(node.form)?;
+    let silu_conv = match (&node.term, &node.args[..]) {
+        (Term::Stage(Stage::Act(Act::Silu)), &[conv]) => Some(conv),
+        (Term::Op(Op::View(View::Reshape(_))), &[u]) if io_matches(io_bf16, tree.node(u).form) => {
+            match tree.inner(u, &Term::Stage(Stage::Act(Act::Silu))) {
+                Some(&[conv]) => Some(conv),
+                _ => return None,
             }
-            (s, inner)
         }
-        Term::Stage(Stage::Rms { .. }) => (1.0, at),
+        _ => None,
+    };
+    if let Some(conv) = silu_conv {
+        let kept = matches!(tree.node(conv).term, Term::Op(Op::Conv(c)) if c.state.is_some());
+        return (kept && tree.elements(at) == tree.elements(conv)).then_some(FusedSite {
+            conv,
+            rms_dim: 0,
+            eps: 0.0,
+            scale: 1.0,
+            io_bf16,
+        });
+    }
+    let (scale, rms_t) = match (&node.term, &node.args[..]) {
+        (Term::Stage(Stage::Scale(s)), &[u]) if !tree.root(u) => (*s, u),
+        (Term::Stage(Stage::Rms { .. }), _) => (1.0, at),
         _ => return None,
     };
     let rms_node = tree.node(rms_t);
     let Term::Stage(Stage::Rms { eps }) = rms_node.term else {
         return None;
     };
-    if rms_node.form.name() != "f32" || !eps.is_finite() || eps < 0.0 || !scale.is_finite() {
-        return None;
-    }
     let rms_dim = *rms_node.shape.last()?;
-    if !(4..=CHANNELS_PER_CTA).contains(&rms_dim) || !rms_dim.is_power_of_two() {
+    if !io_matches(io_bf16, rms_node.form)
+        || !eps.is_finite()
+        || eps < 0.0
+        || !scale.is_finite()
+        || !(4..=CHANNELS_PER_CTA).contains(&rms_dim)
+        || !rms_dim.is_power_of_two()
+    {
         return None;
     }
     let [mut mid] = rms_node.args[..] else {
         return None;
     };
     if matches!(tree.node(mid).term, Term::Op(Op::View(View::Reshape(_)))) {
-        if tree.root(mid) || tree.node(mid).form.name() != "f32" {
-            return None;
-        }
-        let [inner] = tree.node(mid).args[..] else {
+        let (&[u], false) = (&tree.node(mid).args[..], tree.root(mid)) else {
             return None;
         };
-        mid = inner;
+        if !io_matches(io_bf16, tree.node(mid).form) {
+            return None;
+        }
+        mid = u;
     }
     let [conv] = *tree.inner(mid, &Term::Stage(Stage::Act(Act::Silu)))? else {
         return None;
     };
-    if tree.node(mid).form.name() != "f32" {
-        return None;
-    }
     let conv_node = tree.node(conv);
-    if !matches!(conv_node.term, Term::Op(Op::Conv(c)) if c.state.is_some()) {
-        return None;
-    }
-    let width = *conv_node.shape.last()?;
-    if !width.is_multiple_of(CHANNELS_PER_CTA) || tree.elements(at) != tree.elements(conv) {
+    if !io_matches(io_bf16, tree.node(mid).form)
+        || !matches!(conv_node.term, Term::Op(Op::Conv(c)) if c.state.is_some())
+        || !conv_node.shape.last()?.is_multiple_of(CHANNELS_PER_CTA)
+        || tree.elements(at) != tree.elements(conv)
+    {
         return None;
     }
     Some(FusedSite {
@@ -324,39 +346,27 @@ fn match_site(tree: &Tree, at: T) -> Option<FusedSite> {
         rms_dim,
         eps,
         scale,
+        io_bf16,
     })
 }
 
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = self.w_form.suffixed(if self.rocm { "conv_silu_tri_rocm" } else { "conv_silu_tri_cuda" }),
-    sizes = [
-        self.seqs,
-        self.rows.most(),
-        self.widths[0] + self.widths[1] + self.widths[2],
-        self.taps,
-        self.dilation,
-    ],
+    sizes = [self.seqs, self.rows.most(), self.widths[0] + self.widths[1] + self.widths[2], self.taps, self.dilation, usize::from(self.io_bf16)],
     work = self.rows.most() * (self.widths[0] + self.widths[1] + self.widths[2]) * self.taps,
     guess = GUESS * 0.18,
     order = Order::PerConfig,
     needs = needs(if self.rocm { Backend::Rocm } else { Backend::Cuda }, 0, WARP_THREADS),
     accepts = tri_accepts,
-    emits = f32_only,
+    emits = tri_emits,
     emits_at = tri_emits_at,
     source = tri_source(self),
     launches = tri_launches,
     load = tri_load,
     load_key = load_key((
-        self.seqs,
-        self.rows,
-        self.widths,
-        self.taps,
-        self.dilation,
-        self.rms_dims,
-        self.w_form.name(),
-        self.rocm,
-        self.bound,
+        self.seqs, self.rows, self.widths, self.taps, self.dilation,
+        self.rms_dims, self.w_form.name(), self.io_bf16, self.rocm, self.bound,
     )),
 )]
 struct ConvTri {
@@ -369,52 +379,50 @@ struct ConvTri {
     eps: [f32; 3],
     scales: [f32; 3],
     w_form: &'static dyn Stored,
+    io_bf16: bool,
     rocm: bool,
     bound: Option<usize>,
 }
 
 fn tri_source(k: &ConvTri) -> Source {
-    let entry = match (multi(k.rows), k.w_form.name() == "bf16") {
-        (false, false) => "cf_row1_tri_f32",
-        (false, true) => "cf_row1_tri_bf16",
-        (true, false) => "cf_rows_tri_f32",
-        (true, true) => "cf_rows_tri_bf16",
+    let pair = match (multi(k.rows), k.w_form.name() == "bf16") {
+        (false, false) => ["cf_row1_tri_f32", "cf_row1_tri_f32_io"],
+        (false, true) => ["cf_row1_tri_bf16", "cf_row1_tri_bf16_io"],
+        (true, false) => ["cf_rows_tri_f32", "cf_rows_tri_f32_io"],
+        (true, true) => ["cf_rows_tri_bf16", "cf_rows_tri_bf16_io"],
     };
-    if k.rocm {
-        rocm_source(k.bound, entry)
-    } else {
-        conv_fused_with(entry, k.bound.map(|mb| ("CF_MIN_BLOCKS", mb)))
-    }
+    conv_source(k.rocm, k.bound, pair[usize::from(k.io_bf16)])
 }
 
 fn tri_accepts(k: &ConvTri, input: usize, form: &dyn Stored) -> bool {
     match input {
         0 | 1 => !form.narrow(),
         3 | 6 | 9 => form.name() == k.w_form.name(),
-        2 | 4 | 5 | 7 | 8 | 10 => form.name() == "f32",
+        2 | 5 | 8 => io_matches(k.io_bf16, form),
+        4 | 7 | 10 => form.name() == "f32",
         _ => false,
     }
 }
 
-fn tri_emits_at(_: &ConvTri, output: usize, form: &dyn Stored) -> bool {
-    output >= 3 || form.name() == "f32"
+fn tri_emits(k: &ConvTri, form: &dyn Stored) -> bool {
+    io_matches(k.io_bf16, form)
+}
+
+fn tri_emits_at(k: &ConvTri, output: usize, form: &dyn Stored) -> bool {
+    output >= 3 || io_matches(k.io_bf16, form)
 }
 
 fn tri_load(k: &ConvTri, _: usize) -> Option<Load> {
-    let blocks: usize = k.widths.iter().map(|w| w.div_ceil(CHANNELS_PER_CTA)).sum();
     let total_w: usize = k.widths.iter().sum();
-    let hist = (k.taps - 1) * k.dilation;
-    let row_bytes = (4 * k.rows.most() * total_w) as f64;
-    let state_bytes = (4 * hist * total_w * k.rows.most().min(k.seqs)) as f64;
-    let w_bytes = k.w_form.bytes(total_w * k.taps) as f64;
-    let reads = vec![row_bytes + state_bytes, w_bytes];
-    Some(walk_load(
-        blocks,
+    conv_load(
+        k.widths.iter().map(|w| w.div_ceil(CHANNELS_PER_CTA)).sum(),
         k.rows,
         k.seqs,
-        reads,
-        row_bytes + state_bytes,
-    ))
+        total_w,
+        (k.taps - 1) * k.dilation,
+        k.w_form.bytes(total_w * k.taps) as f64,
+        k.io_bf16,
+    )
 }
 
 fn tri_launches(k: &ConvTri, step: &Step) -> Vec<Launch> {
@@ -455,6 +463,7 @@ struct ConvInfo {
     eps: f32,
     scale: f32,
     w_form: &'static dyn Stored,
+    io_bf16: bool,
 }
 
 fn match_info(tree: &Tree, at: T, rocm: bool) -> Option<ConvInfo> {
@@ -467,7 +476,10 @@ fn match_info(tree: &Tree, at: T, rocm: bool) -> Option<ConvInfo> {
     let [x, w, slots, positions] = conv.args[..] else {
         return None;
     };
-    if conv.shape.len() != 2 || conv.form.name() != "f32" || tree.node(x).form.name() != "f32" {
+    if conv.shape.len() != 2
+        || !io_matches(site.io_bf16, conv.form)
+        || !io_matches(site.io_bf16, tree.node(x).form)
+    {
         return None;
     }
     let rows = tree.node(x).extents[0];
@@ -503,14 +515,20 @@ fn match_info(tree: &Tree, at: T, rocm: bool) -> Option<ConvInfo> {
         return None;
     }
     let seqs = *tree.fixed_kept(state_idx)?.first()?;
-    let c_blocks = width.div_ceil(CHANNELS_PER_CTA);
-    u32::try_from(seqs).ok()?;
-    u32::try_from(width).ok()?;
-    u32::try_from(taps).ok()?;
-    u32::try_from(dilation).ok()?;
-    u32::try_from(site.rms_dim).ok()?;
-    u32::try_from(c_blocks.checked_mul(CHANNELS_PER_CTA)?).ok()?;
-    u32::try_from(rows.most()).ok()?;
+    let c_end = width
+        .div_ceil(CHANNELS_PER_CTA)
+        .checked_mul(CHANNELS_PER_CTA)?;
+    for v in [
+        seqs,
+        width,
+        taps,
+        dilation,
+        site.rms_dim,
+        c_end,
+        rows.most(),
+    ] {
+        u32::try_from(v).ok()?;
+    }
     seqs.checked_mul(hist)?.checked_mul(width)?;
     rows.most().checked_mul(width)?;
     Some(ConvInfo {
@@ -529,6 +547,7 @@ fn match_info(tree: &Tree, at: T, rocm: bool) -> Option<ConvInfo> {
         eps: site.eps,
         scale: site.scale,
         w_form,
+        io_bf16: site.io_bf16,
     })
 }
 
@@ -547,6 +566,7 @@ fn feeds_post(tree: &Tree, t: T) -> bool {
     match (&tree.node(t).term, &tree.node(r1).term) {
         (Term::Stage(Stage::Rms { .. }), Term::Stage(Stage::Scale(_))) => true,
         (Term::Stage(Stage::Act(Act::Silu)), Term::Stage(Stage::Rms { .. })) => true,
+        (Term::Op(Op::View(View::Reshape(_))), Term::Stage(Stage::Rms { .. })) => true,
         (Term::Stage(Stage::Act(Act::Silu)), Term::Op(Op::View(View::Reshape(_)))) => reader(r1)
             .is_some_and(|r2| matches!(tree.node(r2).term, Term::Stage(Stage::Rms { .. }))),
         _ => false,
@@ -569,6 +589,7 @@ fn find_tri(tree: &Tree, first: &ConvInfo, rocm: bool, bound: Option<usize>) -> 
         if !matches!(
             tree.node(t).term,
             Term::Stage(Stage::Act(Act::Silu) | Stage::Rms { .. } | Stage::Scale(_))
+                | Term::Op(Op::View(View::Reshape(_)))
         ) {
             continue;
         }
@@ -581,6 +602,7 @@ fn find_tri(tree: &Tree, first: &ConvInfo, rocm: bool, bound: Option<usize>) -> 
             || info.taps != first.taps
             || info.dilation != first.dilation
             || info.w_form.name() != first.w_form.name()
+            || info.io_bf16 != first.io_bf16
             || info.state_idx == first.state_idx
             || sibs
                 .iter()
@@ -612,22 +634,14 @@ fn find_tri(tree: &Tree, first: &ConvInfo, rocm: bool, bound: Option<usize>) -> 
         eps: [first.eps, s1.eps, s2.eps],
         scales: [first.scale, s1.scale, s2.scale],
         w_form: first.w_form,
+        io_bf16: first.io_bf16,
         rocm,
         bound,
     };
-    let reads = vec![
-        Read::Node(first.slots),
-        Read::Node(first.positions),
-        Read::Node(first.x),
-        Read::Node(first.w),
-        Read::Kept(first.state_idx),
-        Read::Node(s1.x),
-        Read::Node(s1.w),
-        Read::Kept(s1.state_idx),
-        Read::Node(s2.x),
-        Read::Node(s2.w),
-        Read::Kept(s2.state_idx),
-    ];
+    let mut reads = vec![Read::Node(first.slots), Read::Node(first.positions)];
+    for s in [first, &s1, &s2] {
+        reads.extend([Read::Node(s.x), Read::Node(s.w), Read::Kept(s.state_idx)]);
+    }
     let rows = first.rows.most();
     Some(
         Draft::new(kernel, reads, rows * first.width)
@@ -659,6 +673,7 @@ fn propose_with(tree: &Tree, at: T, rocm: bool) -> Option<Vec<Draft>> {
         scale: info.scale,
         keeping: tree.keeping(),
         w_form: info.w_form,
+        io_bf16: info.io_bf16,
         rocm,
         bound,
     };
