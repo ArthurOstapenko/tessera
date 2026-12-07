@@ -24,13 +24,8 @@ mod warm;
 
 pub use runtime::Hold;
 
+use tessera_engine_settings::metrics::{LoadGauge, MADE, PROMPT, REQUESTS};
 use warm::Visit;
-
-crate::metric_registry!(REQUESTS = "requests");
-crate::metric!(WAITING in REQUESTS = Gauge "tessera:requests_waiting", "Answers waiting for a slot.");
-crate::metric!(RUNNING in REQUESTS = Gauge "tessera:requests_running", "Answers that hold a slot.");
-crate::metric!(PROMPT in REQUESTS = Counter "tessera:prompt_tokens_total", "Prompt tokens of admitted answers.");
-crate::metric!(MADE in REQUESTS = Counter "tessera:generation_tokens_total", "Tokens the answers made.");
 
 /// An answer in flight, in its slot.
 pub struct Seq {
@@ -256,6 +251,7 @@ pub struct Parked {
     waiting: VecDeque<(Request, Sink)>,
     paused: VecDeque<Seq>,
     profile: Option<ParkedProfile>,
+    load: LoadGauge,
 }
 
 impl Drop for Parked {
@@ -289,6 +285,7 @@ pub struct Batch<'a> {
     marks: Option<marks::Marks>,
     /// Coalesced prefix cut targets per slot, ascending.
     coalesce_cuts: CoalesceCuts,
+    load: LoadGauge,
 }
 
 impl Engine {
@@ -438,6 +435,7 @@ impl<'a> Batch<'a> {
             closed: false,
             marks: None,
             coalesce_cuts: cuts,
+            load: LoadGauge::default(),
         };
         if shared {
             batch.init_kept();
@@ -453,6 +451,7 @@ impl<'a> Batch<'a> {
         let mut batch = Self::new(engine, policy);
         batch.waiting = std::mem::take(&mut parked.waiting);
         batch.paused = std::mem::take(&mut parked.paused);
+        batch.load = std::mem::take(&mut parked.load);
         batch
     }
 
@@ -462,10 +461,13 @@ impl<'a> Batch<'a> {
         while let Some(seq) = self.active.pop() {
             self.pause(seq);
         }
+        self.load
+            .set((0, self.waiting.len() + self.paused.len()), 0);
         Ok(Parked {
             waiting: self.waiting,
             paused: self.paused,
             profile,
+            load: self.load,
         })
     }
 
@@ -525,6 +527,7 @@ impl<'a> Batch<'a> {
             return;
         }
         self.waiting.push_back((request, sink));
+        self.publish_load();
     }
 
     /// Whether any answer is queued or in flight.
@@ -533,11 +536,7 @@ impl<'a> Batch<'a> {
     }
 
     fn maybe_shrink_kv_pool(&mut self) {
-        if !self.active.is_empty()
-            || !self.paused.is_empty()
-            || !self.reading.is_empty()
-            || !self.waiting.is_empty()
-        {
+        if self.busy() || !self.reading.is_empty() {
             return;
         }
         let keep = self.engine.keep_percent();
@@ -692,6 +691,7 @@ impl<'a> Batch<'a> {
                 }
             }
         }
+        self.publish_load();
         Ok(())
     }
 
@@ -745,11 +745,8 @@ impl<'a> Batch<'a> {
                 Err(Error::Kept(tessera_kv::Error::NoRoom(extra))) => {
                     let cur = self.kept.as_ref().map_or(0, Kept::pool_pages);
                     let max = self.engine.max_pool_pages();
-                    if cur >= max {
-                        return Err(Error::Kept(tessera_kv::Error::NoRoom(extra)));
-                    }
                     let target = (cur * self.grow_percent() / 100).max(cur + extra).min(max);
-                    if !self.grow_kv_pool(target)? {
+                    if cur >= max || !self.grow_kv_pool(target)? {
                         return Err(Error::Kept(tessera_kv::Error::NoRoom(extra)));
                     }
                 }
@@ -781,14 +778,12 @@ impl<'a> Batch<'a> {
     fn pause(&mut self, mut seq: Seq) {
         let mut all = std::mem::take(&mut seq.history);
         let written = all.len();
-        let cut = visual_cut(seq.request.visual.as_ref(), written);
-        let kept_tokens = all[..cut].to_vec();
+        let kept_tokens = all[..visual_cut(seq.request.visual.as_ref(), written)].to_vec();
         all.extend(seq.pending.drain(..));
         let snaps = std::mem::take(&mut seq.snaps).into_snaps();
         self.release_slot(seq.slot, kept_tokens, snaps, written);
         seq.pending = all.into();
-        seq.fed = 0;
-        seq.refeed = seq.refeed.max(written);
+        (seq.fed, seq.refeed) = (0, seq.refeed.max(written));
         self.paused.push_front(seq);
     }
 
@@ -801,12 +796,18 @@ impl<'a> Batch<'a> {
         self.maybe_shrink_kv_pool();
     }
 
+    /// Publishes current active and waiting request gauges.
+    fn publish_load(&mut self) {
+        let w = self.waiting.len() + self.paused.len();
+        self.load
+            .set((self.active.len() + self.reading.len(), w), 0);
+    }
+
     /// One step of the policy's rows. False when nothing ran.
     pub fn step(&mut self) -> Result<bool, Error> {
         self.engine.settle()?;
         let ran = self.turn();
-        WAITING.set(self.waiting.len() as u64);
-        RUNNING.set(self.active.len() as u64);
+        self.publish_load();
         if let Some(kept) = &self.kept {
             kept.publish();
         }

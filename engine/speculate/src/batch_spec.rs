@@ -15,6 +15,7 @@ use tessera_engine_hooks::{
     SlicedPrefill, SlotSnaps, TapsBuf, TapsIn, TokenLogprob, VerifyOut, VerifyRows, VisualPrompt,
     coalesce_len, release_snaps, replay_mtp_admit, spec_len::LoadDepth, split_len,
 };
+use tessera_engine_settings::metrics::LoadGauge;
 use tessera_lower::Wants;
 
 pub(crate) mod admit;
@@ -55,6 +56,7 @@ pub struct BatchCore<'a> {
     pub(crate) suffix: SuffixCfg,
     pub(crate) gumbel_coupled: bool,
     pub hash: u32,
+    pub load: LoadGauge,
 }
 
 impl<'a> BatchCore<'a> {
@@ -93,6 +95,7 @@ impl<'a> BatchCore<'a> {
             suffix: SuffixCfg::default(),
             gumbel_coupled: false,
             hash: FNV_SEED,
+            load: LoadGauge::default(),
         }
     }
 
@@ -173,6 +176,7 @@ impl<'a> BatchCore<'a> {
 
     pub(crate) fn pop_admitted(&mut self, idx: usize, slot: u32, adopt: ExactAdopt) -> Admitted {
         let (mut request, sink) = self.waiting.remove(idx).expect("waiting request");
+        tessera_engine_settings::metrics::PROMPT.add(request.tokens.len() as u64);
         request.sampling = request.sampling.seeded();
         Admitted {
             slot,
@@ -510,14 +514,13 @@ macro_rules! batch_methods {
             /// Queues an answer. Unfit requests finish at once.
             pub fn submit(&mut self, request: Request, sink: Sink) {
                 $crate::dfly_host::queue_request(&mut self.core.waiting, self.core.max_ctx, request, sink);
+                let counts = $crate::dfly_host::RoundHost::counts(self);
+                self.core.load.set(counts, 0);
             }
 
             /// Whether any answer is waiting, prefilling, decoding, or paused.
             pub fn busy(&self) -> bool {
-                !self.core.waiting.is_empty()
-                    || !self.prefilling.is_empty()
-                    || !self.active.is_empty()
-                    || self.has_paused()
+                $crate::dfly_host::RoundHost::counts(self) != (0, 0)
             }
 
             /// Runs one round: admit, prefill, verify, and draft.

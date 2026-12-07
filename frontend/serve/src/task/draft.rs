@@ -453,7 +453,8 @@ pub(crate) fn drive_tuned(
                 return Ok(None);
             };
             let woke = started.is_empty();
-            for (request, sink) in started {
+            for job in started {
+                let (request, sink) = job.into_parts();
                 batch.submit(request, sink);
             }
             if woke && !batch.busy() && tuner.is_some_and(Tuner::asked) {
@@ -631,7 +632,8 @@ pub(super) fn serve_tuned(
             spec.settle().map_err(|e| e.to_string())?;
             continue;
         }
-        for (request, mut sink) in started {
+        for job in started {
+            let (request, mut sink) = job.into_parts();
             let t0 = Instant::now();
             let s = spec
                 .generate(request, &mut sink)

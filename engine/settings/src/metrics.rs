@@ -139,3 +139,89 @@ macro_rules! declare_metric {
         }
     };
 }
+
+crate::declare_registry!(pub REQUESTS = "requests");
+crate::declare_metric!(
+    pub WAITING in REQUESTS = Gauge "tessera:requests_waiting",
+    "Answers waiting for a slot."
+);
+crate::declare_metric!(
+    pub RUNNING in REQUESTS = Gauge "tessera:requests_running",
+    "Answers that hold a slot."
+);
+crate::declare_metric!(
+    pub PROMPT in REQUESTS = Counter "tessera:prompt_tokens_total",
+    "Prompt tokens of admitted answers."
+);
+crate::declare_metric!(
+    pub MADE in REQUESTS = Counter "tessera:generation_tokens_total",
+    "Tokens the answers made."
+);
+
+/// Applies an atomic delta from `prev` to `next`.
+fn delta(metric: &Metric, prev: &mut usize, next: usize) {
+    if next > *prev {
+        metric.add((next - *prev) as u64);
+    } else if *prev > next {
+        metric.sub((*prev - next) as u64);
+    }
+    *prev = next;
+}
+
+/// Per-scheduler contribution to `RUNNING` and `WAITING`.
+#[derive(Default)]
+pub struct LoadGauge {
+    running: usize,
+    waiting: usize,
+}
+
+impl LoadGauge {
+    /// Updates this scheduler's `RUNNING` and `WAITING` contributions.
+    pub fn set(&mut self, (running, waiting): (usize, usize), admitted: usize) {
+        delta(&RUNNING, &mut self.running, running + admitted);
+        delta(&WAITING, &mut self.waiting, waiting);
+    }
+}
+
+impl Drop for LoadGauge {
+    fn drop(&mut self) {
+        self.set((0, 0), 0);
+    }
+}
+
+/// Decrements `RUNNING` when a single-slot request finishes.
+pub struct RunningGuard(bool);
+
+/// Counts an accepted prompt and marks one request running.
+pub fn enter_request(prompt_tokens: usize, active: bool) -> RunningGuard {
+    if active {
+        PROMPT.add(prompt_tokens as u64);
+        RUNNING.add(1);
+    }
+    RunningGuard(active)
+}
+
+impl Drop for RunningGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            RUNNING.sub(1);
+        }
+    }
+}
+
+/// Keeps one queued job counted in `WAITING` until dropped.
+pub struct QueuedGuard(());
+
+impl QueuedGuard {
+    /// Marks one job waiting in a queue.
+    pub fn enter() -> Self {
+        WAITING.add(1);
+        Self(())
+    }
+}
+
+impl Drop for QueuedGuard {
+    fn drop(&mut self) {
+        WAITING.sub(1);
+    }
+}

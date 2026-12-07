@@ -459,6 +459,7 @@ impl EmitCtx<'_> {
                 *sent += 1;
                 return true;
             };
+            tessera_engine_settings::metrics::MADE.add(1);
             let lp_ok = lp.is_none_or(|e| cb(Event::Logprob(e)));
             *sent += usize::from(lp_ok);
             if !(lp_ok && cb(Event::Token(id))) {

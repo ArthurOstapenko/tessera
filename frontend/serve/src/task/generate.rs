@@ -711,7 +711,8 @@ fn serve(
             seat.stepped((false, batch.running()), batch.bytes());
             return Ok(Stopped::Retune(park(batch)?, Box::new(recipe)));
         }
-        for (request, sink) in jobs.ready(batch.busy()) {
+        for job in jobs.ready(batch.busy()) {
+            let (request, sink) = job.into_parts();
             batch.submit(request, sink);
         }
         if Pager::advance(pager, &mut batch, ranked).map_err(|e| e.to_string())? {

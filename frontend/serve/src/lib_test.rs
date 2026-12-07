@@ -16,7 +16,7 @@ use tessera_engine::{Batch, Engine, Error, Fair, Graph, Norm, Recipe, Request, S
 use tessera_models::decoder::{Config, stepper};
 use tessera_models::shared::Swiglu;
 use tessera_tasks::api::{Info, Params};
-use tessera_tasks::{Generate, Steer};
+use tessera_tasks::{Generate, Job, Steer};
 use tessera_testkit::{Noise, weights};
 use tessera_tokenize::hf::Hf;
 
@@ -319,7 +319,7 @@ fn drain_on_apply(tuner: &Tuner) {
     let mut batch = Answers::default();
     batch.submit(Request::default(), Box::new(|_| true));
     let sink: Sink = Box::new(|_| true);
-    queue.send((Request::default(), sink)).unwrap();
+    queue.send(Job::new(Request::default(), sink)).unwrap();
     // The running answer finishes. The queued one waits.
     let asked = drive_tuned(&mut batch, &mut feed, Some(tuner)).unwrap();
     assert_eq!(

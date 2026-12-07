@@ -272,10 +272,6 @@ impl<'a> BatchDFlash<'a> {
         Ok(())
     }
 
-    fn has_paused(&self) -> bool {
-        false
-    }
-
     fn work(&self) -> Work {
         let least = self.prefilling.iter().map(|s| s.rem()).min();
         Work {

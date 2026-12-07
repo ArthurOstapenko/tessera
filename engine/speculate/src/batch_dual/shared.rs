@@ -344,8 +344,9 @@ macro_rules! dual_round_basics {
         fn core(&mut self) -> &mut crate::batch_spec::BatchCore<'a> {
             &mut self.core
         }
-        fn is_busy(&self) -> bool {
-            self.busy()
+        fn counts(&self) -> (usize, usize) {
+            let running = self.active.len() + self.prefilling.len();
+            (running, self.core.waiting.len())
         }
         fn collect_cancelled(&self) -> Vec<u32> {
             let mut out = Vec::new();

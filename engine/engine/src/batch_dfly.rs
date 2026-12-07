@@ -120,10 +120,6 @@ impl<'a> BatchDfly<'a> {
         self.core.retire(slot, Vec::new(), None);
     }
 
-    fn has_paused(&self) -> bool {
-        false
-    }
-
     fn work(&self) -> Work {
         let least = self.prefilling.iter().map(DflyPrefill::rem).min();
         Work {
@@ -414,8 +410,11 @@ impl<'a> RoundHost<'a> for BatchDfly<'a> {
     fn core(&mut self) -> &mut BatchCore<'a> {
         &mut self.core
     }
-    fn is_busy(&self) -> bool {
-        self.busy()
+    /// Returns active and waiting request counts.
+    fn counts(&self) -> (usize, usize) {
+        let running = self.active.len() + self.prefilling.len();
+        let waiting = self.core.waiting.len();
+        (running, waiting)
     }
     fn collect_cancelled(&self) -> Vec<u32> {
         self.active

@@ -216,6 +216,10 @@ macro_rules! spec_entry {
                     $this.target.settle()?;
                     return Ok($crate::SpecStats::default());
                 }
+                let _guard = tessera_engine_settings::metrics::enter_request(
+                    $req.request.tokens.len(),
+                    $this.target.rank().is_none_or(|r| r == 0),
+                );
                 let ($target, $emit) = (&mut *$this.target, emit);
                 let stats = $body;
                 $target.clear_slot_visual_local(0);

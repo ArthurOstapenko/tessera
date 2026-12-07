@@ -53,7 +53,7 @@ fn speculative_engine_gate() {
     batched
         .generate(vec![0], with(|p| p.logprobs = Some(2)), Box::new(|_| true))
         .unwrap();
-    assert!(queue.try_recv().unwrap().0.guide.is_some());
+    assert!(queue.try_recv().unwrap().request.guide.is_some());
     for (queued, params, field) in [
         (&batched, format, "response_format"),
         (
@@ -94,7 +94,7 @@ fn check_stop_token_identity() {
     queued
         .generate(vec![0], params, Box::new(move |step| tx.send(step).is_ok()))
         .unwrap();
-    let (_, mut engine_sink) = queue.recv().unwrap();
+    let (_, mut engine_sink) = queue.recv().unwrap().into_parts();
     assert!(engine_sink(Event::Spec {
         drafted: 4,
         accepted: 2,

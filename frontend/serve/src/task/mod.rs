@@ -18,6 +18,8 @@ pub(crate) mod sprite;
 pub(crate) mod tune;
 
 #[cfg(test)]
+mod draft_test;
+#[cfg(test)]
 mod generate_test;
 pub(crate) mod intake;
 #[cfg(test)]

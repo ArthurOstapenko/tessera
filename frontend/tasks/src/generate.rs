@@ -17,8 +17,28 @@ use tessera_chat::{
 use tessera_engine::{Event, Read, Reason, Request, SpecStats, Stacked, VisualPrompt};
 use tessera_tokenize::hf::Hf;
 
-/// A request for the engine thread, and its sink.
-pub type Job = (Request, tessera_engine::Sink);
+/// A queued request, its sink, and its waiting guard.
+pub struct Job {
+    pub request: Request,
+    pub sink: tessera_engine::Sink,
+    _queued: tessera_engine::metrics::QueuedGuard,
+}
+
+impl Job {
+    /// Queues a request and counts it as waiting.
+    pub fn new(request: Request, sink: tessera_engine::Sink) -> Self {
+        Self {
+            request,
+            sink,
+            _queued: tessera_engine::metrics::QueuedGuard::enter(),
+        }
+    }
+
+    /// Removes the job and releases its waiting count.
+    pub fn into_parts(self) -> (Request, tessera_engine::Sink) {
+        (self.request, self.sink)
+    }
+}
 
 pub struct Generate {
     pub tokenizer: Hf,
@@ -448,7 +468,7 @@ impl Generator for Queued {
                 }
             }
         };
-        self.send((request, Box::new(each)))
+        self.send(Job::new(request, Box::new(each)))
     }
 }
 
@@ -480,7 +500,7 @@ impl Score for Queued {
             ..Request::default()
         };
         let (sink, taken) = mpsc::channel();
-        self.send((request, Box::new(move |e| sink.send(e).is_ok())))?;
+        self.send(Job::new(request, Box::new(move |e| sink.send(e).is_ok())))?;
         for event in taken {
             match event {
                 Event::Scores(scores) => return Ok(scores),

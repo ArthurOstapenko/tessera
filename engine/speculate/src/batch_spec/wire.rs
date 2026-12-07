@@ -4,7 +4,7 @@ use super::mode::Lone;
 use super::tuned::Policy;
 use super::{Admitted, BatchCore, BatchMtp, retire_from};
 use tessera_engine_comm::{Reader, Writer};
-use tessera_engine_hooks::{Error, ExactAdopt, Request, spec_len::LoadDepth};
+use tessera_engine_hooks::{Error, Event, ExactAdopt, Reason, Request, spec_len::LoadDepth};
 use tessera_run::Error as RunError;
 
 /// Shared coordinator and follower lifecycle for batched speculative loops.
@@ -18,7 +18,7 @@ pub trait RoundHost<'a> {
     fn load(&mut self) -> Option<&mut LoadDepth> {
         None
     }
-    fn is_busy(&self) -> bool;
+    fn counts(&self) -> (usize, usize);
     fn collect_cancelled(&self) -> Vec<u32>;
     fn admit_local(&mut self) -> Vec<Admitted>;
     fn retire_slots(&mut self, slots: &[u32]);
@@ -36,7 +36,8 @@ pub trait RoundHost<'a> {
 /// Executes one coordinator round on `host`.
 pub fn drive_step<'a>(host: &mut impl RoundHost<'a>) -> Result<bool, Error> {
     host.core().target.settle()?;
-    if !host.is_busy() {
+    if host.counts() == (0, 0) {
+        host.core().load.set((0, 0), 0);
         return Ok(false);
     }
     let (cancelled, admitted, timing, ttt) = (
@@ -46,19 +47,23 @@ pub fn drive_step<'a>(host: &mut impl RoundHost<'a>) -> Result<bool, Error> {
         host.take_ttt(),
     );
     let (hash, policy) = (host.core().hash, Policy::of(host));
+    let target = &mut host.core().target;
     for a in &admitted {
-        host.core()
-            .target
-            .set_slot_visual(a.slot, a.request.visual.clone());
+        target.set_slot_visual(a.slot, a.request.visual.clone());
     }
-    if host.core().target.rank().is_some() {
+    if target.rank().is_some() {
         let msg = encode_round(hash, &cancelled, &admitted, timing, policy, &ttt);
-        let _ = host.core().target.told(&msg)?;
+        let _ = target.told(&msg)?;
     }
     host.apply_timing(timing);
     host.apply_ttt(&ttt);
     host.retire_slots(&cancelled);
-    host.run_round(admitted, false)?;
+    let counts = host.counts();
+    host.core().load.set(counts, admitted.len());
+    let res = host.run_round(admitted, false);
+    let counts = host.counts();
+    host.core().load.set(counts, 0);
+    res?;
     host.core().target.settle()?;
     Ok(true)
 }
@@ -66,12 +71,9 @@ pub fn drive_step<'a>(host: &mut impl RoundHost<'a>) -> Result<bool, Error> {
 /// Runs the follower rank loop on `host`.
 pub fn drive_follow<'a>(host: &mut impl RoundHost<'a>) -> Result<(), Error> {
     loop {
-        let mine = host
-            .core()
-            .target
-            .take_held()
-            .map_or_else(Vec::new, |p| p.to_bytes());
-        let Some(told) = host.core().target.told(&mine)? else {
+        let target = &mut host.core().target;
+        let mine = target.take_held().map_or_else(Vec::new, |p| p.to_bytes());
+        let Some(told) = target.told(&mine)? else {
             return Ok(());
         };
         let Some((want_hash, cancelled, admitted, timing, policy, ttt)) = decode_round(&told)
@@ -167,8 +169,11 @@ impl<'a> RoundHost<'a> for BatchMtp<'a> {
     fn lone(&mut self) -> Option<&mut Lone> {
         Some(&mut self.mode)
     }
-    fn is_busy(&self) -> bool {
-        self.busy()
+    fn counts(&self) -> (usize, usize) {
+        let running = self.active.len() + self.prefilling.len();
+        let waiting =
+            self.core.waiting.len() + self.paused_active.len() + self.paused_prefill.len();
+        (running, waiting)
     }
     fn collect_cancelled(&self) -> Vec<u32> {
         self.active
@@ -184,9 +189,7 @@ impl<'a> RoundHost<'a> for BatchMtp<'a> {
         if self.core.target.rank().is_some() || self.dual.is_some() {
             self.core.waiting.retain_mut(|(r, sink)| {
                 if r.guide.is_some() || r.min_tokens > 0 {
-                    let _ = sink(tessera_engine_hooks::Event::Done(
-                        tessera_engine_hooks::Reason::Guide,
-                    ));
+                    let _ = sink(Event::Done(Reason::Guide));
                     return false;
                 }
                 true
