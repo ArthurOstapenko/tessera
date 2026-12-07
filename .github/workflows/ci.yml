@@ -263,6 +263,7 @@ jobs:
         run: |
           cargo clippy --workspace --all-targets --features cuda
           cargo clippy --workspace --all-targets --features rocm
+          cargo clippy --workspace --all-targets --features intel
       - run: cargo nextest run -p tessera-engine --test engine_test --profile ci -E "$SMOKE"
       - if: failure()
         uses: ./.github/actions/cancel-on-failure
