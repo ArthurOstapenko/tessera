@@ -69,6 +69,7 @@ pub(crate) struct RopeTail {
                 r.rope_first, r.theta.to_bits(),
             )),
             self.form.name(),
+            self.i8g,
             (self.x_bf16, self.y_bf16, self.o_bf16),
         ),
     )),
@@ -92,6 +93,7 @@ pub(crate) struct FastStacked {
     pub x_bf16: bool,
     pub y_bf16: bool,
     pub o_bf16: bool,
+    pub i8g: usize,
     pub form: &'static dyn Stored,
 }
 
@@ -115,7 +117,7 @@ impl FastStacked {
     }
 
     fn lanes_tc(&self) -> bool {
-        !self.wide && self.n.is_multiple_of(16) && self.k.is_multiple_of(128)
+        self.i8g == 0 && !self.wide && self.n.is_multiple_of(16) && self.k.is_multiple_of(128)
     }
 }
 
@@ -153,51 +155,36 @@ pub(crate) fn stacked_needs(k: &FastStacked) -> Needs {
 }
 
 pub(crate) fn stacked_source_for(k: &FastStacked) -> Source {
+    let extra = |blk_name: &'static str| {
+        let mut defs = Vec::new();
+        if let Some(v) = k.min_blocks {
+            defs.push((blk_name, v as usize));
+        }
+        if k.i8g > 0 {
+            defs.push(("ST_I8G", k.i8g));
+        }
+        defs
+    };
     match (k.wide, k.tiled_64(), k.lanes_tc()) {
         (true, true, _) => stacked_source_with(
             "tessera_stacked_wide_64",
-            io_defs(
-                k.min_blocks.map(|v| ("ST_WIDE64_BLK", v as usize)),
-                k.x_bf16,
-                k.y_bf16,
-                k.o_bf16,
-            ),
+            io_defs(extra("ST_WIDE64_BLK"), k.x_bf16, k.y_bf16, k.o_bf16),
         ),
         (false, true, _) => stacked_source_with(
             "tessera_stacked_lanes_64",
-            io_defs(
-                k.min_blocks.map(|v| ("ST_LANES64_BLK", v as usize)),
-                k.x_bf16,
-                k.y_bf16,
-                false,
-            ),
+            io_defs(extra("ST_LANES64_BLK"), k.x_bf16, k.y_bf16, false),
         ),
         (true, false, _) => stacked_source_with(
             "tessera_stacked_wide",
-            io_defs(
-                k.min_blocks.map(|v| ("ST_WIDE_BLK", v as usize)),
-                k.x_bf16,
-                k.y_bf16,
-                k.o_bf16,
-            ),
+            io_defs(extra("ST_WIDE_BLK"), k.x_bf16, k.y_bf16, k.o_bf16),
         ),
         (false, false, true) => lanes_source_with(
             "tessera_stacked_lanes_tc",
-            io_defs(
-                k.min_blocks.map(|v| ("ST_TC_BLK", v as usize)),
-                k.x_bf16,
-                k.y_bf16,
-                false,
-            ),
+            io_defs(extra("ST_TC_BLK"), k.x_bf16, k.y_bf16, false),
         ),
         (false, false, false) => lanes_source_with(
             "tessera_stacked_lanes",
-            io_defs(
-                k.min_blocks.map(|v| ("ST_LANES_BLK", v as usize)),
-                k.x_bf16,
-                k.y_bf16,
-                false,
-            ),
+            io_defs(extra("ST_LANES_BLK"), k.x_bf16, k.y_bf16, false),
         ),
     }
 }
@@ -235,20 +222,27 @@ fn stacked_load(k: &FastStacked, _: usize) -> Option<Load> {
             512.0,
         )
     } else {
+        let (wb, xl, xb) = match 16usize.checked_div(k.i8g) {
+            Some(sc) => {
+                let (xl, xb) = if k.x_bf16 { (1, 16) } else { (2, 32) };
+                (8 + sc, xl, xb)
+            }
+            None => (16, 2, 32),
+        };
         (
             (k.batches * k.n).div_ceil(WARPS) * rtiles,
             THREADS,
             k.k as f64 / 256.0,
-            trip(8 * r, 8, 1 + 2 * r, 16 + 32 * r),
+            trip(8 * r, 8, 1 + xl * r, wb + xb * r),
             512.0,
         )
     };
-    trip_ops.fresh = f64::from(u8::from(tiled || tc));
+    trip_ops.fresh = f64::from(u8::from(tiled || tc || k.i8g > 0));
     let x_elem = if k.x_bf16 { 2 } else { 4 };
     let o_elem = if k.o_bf16 { 2 } else { 4 };
     let y_elem = if k.y_bf16 { 2 } else { 4 };
     let mut reads = vec![
-        (2 * k.batches * rtiles * k.n * k.k) as f64,
+        k.form.bytes(k.batches * rtiles * k.n * k.k) as f64,
         (x_elem * k.batches * k.rows * k.k) as f64,
     ];
     if let Some(r) = k.rope {
@@ -552,17 +546,38 @@ pub(crate) fn check_stacked(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, Str
         return Some(Err("reshaped weight is not 3D over 2D leaf".into()));
     };
     let form = tree.node(leaf).form;
-    if !tree.leaf(leaf) || stored_w != width || form.name() != "bf16" {
+    let i8g = match form.name() {
+        "bf16" => 0,
+        "int8_g16" => 16,
+        "q8_0" => 32,
+        "int8_g64" => 64,
+        "int8_g128" => 128,
+        _ => {
+            return Some(Err(
+                "stacked requires direct bf16 or int8_g leaf with matching width".into(),
+            ));
+        }
+    };
+    if !tree.leaf(leaf) || stored_w != width {
         return Some(Err(
-            "stacked requires direct bf16 leaf with matching width".into()
+            "stacked requires direct bf16 or int8_g leaf with matching width".into(),
         ));
     }
-    let (block, first) = (block_rows * width, first_row * width);
-    if ![block, first, width].iter().all(|v| v.is_multiple_of(8)) {
-        return Some(Err(format!(
-            "strides ({width}, {block}, {first}) not multiple of 8"
-        )));
-    }
+    let (block, first, step) = if i8g > 0 {
+        if !width.is_multiple_of(i8g) {
+            return Some(Err(format!("width {width} not multiple of int8_g {i8g}")));
+        }
+        let rb = (width / i8g) * (i8g + 2);
+        (block_rows * rb, first_row * rb, rb)
+    } else {
+        let (b, f) = (block_rows * width, first_row * width);
+        if ![b, f, width].iter().all(|v| v.is_multiple_of(8)) {
+            return Some(Err(format!(
+                "strides ({width}, {b}, {f}) not multiple of 8"
+            )));
+        }
+        (b, f, width)
+    };
     let ok = if wide {
         n > 0 && n.is_multiple_of(WIDE_COLS) && k > 0 && k.is_multiple_of(32)
     } else {
@@ -600,7 +615,7 @@ pub(crate) fn check_stacked(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, Str
         k,
         block,
         first,
-        step: width,
+        step,
         x_stride,
         o_stride,
         wide,
@@ -610,6 +625,7 @@ pub(crate) fn check_stacked(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, Str
         x_bf16,
         y_bf16,
         o_bf16,
+        i8g,
         form,
     };
     k.min_blocks = match (wide, k.tiled_64(), k.lanes_tc()) {

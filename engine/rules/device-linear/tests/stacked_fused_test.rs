@@ -440,3 +440,43 @@ fn stacked_fused_parity() {
         check(mk(sw, 256), 33, &[&mhi, &s3], &[bar], m6, &mut rng);
     }
 }
+
+#[test]
+fn fast_stacked_int8_parity() {
+    let Some((set, _)) = cuda_platform() else {
+        return;
+    };
+    let mut rng = Noise(0x1864_57AC);
+    for fname in ["int8_g16", "q8_0", "int8_g64", "int8_g128"] {
+        let form = tessera_lower::form::named(fname).unwrap();
+        for (sw, rows, bf16) in [
+            (true, 1u64, true),
+            (true, 64, false),
+            (false, 1, false),
+            (false, 64, true),
+        ] {
+            let (b, n, k) = if sw { (4, 512, 192) } else { (4, 256, 512) };
+            let g = stacked_graph((b, n, k, k, 0, sw, false, !sw, F32));
+            let io = if bf16 {
+                BF16_FORM
+            } else {
+                tessera_lower::form::F32_FORM
+            };
+            let dev = Device::guess(&set).pinned(Pins::all(form).activations(io));
+            let p = lower(&g, 0, &[(Rows, rows)], &dev).unwrap();
+            let rules: Vec<&str> = p.steps.iter().map(|s| s.rule).collect();
+            assert!(
+                rules.contains(&"fast_stacked"),
+                "{fname} sw={sw} r={rows} rules={rules:?}"
+            );
+            let (wr, wc) = if sw { (k, n) } else { (n, k) };
+            let w = packed_weight(form, vec![(b * wr) as usize, wc as usize], &mut rng);
+            let x = same(vec![b as usize, rows as usize, k as usize], 0.5, &mut rng);
+            let (cos, _) = parity(&set, p, &g, &[w], &[x], bf16);
+            assert!(
+                cos > 0.9999,
+                "{fname} sw={sw} r={rows} bf16={bf16}: cos={cos}"
+            );
+        }
+    }
+}

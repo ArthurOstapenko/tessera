@@ -29,6 +29,7 @@ fn stacked_kernel(rows: usize, n: usize, k: usize, wide: bool) -> FastStacked {
         x_bf16: false,
         y_bf16: false,
         o_bf16: false,
+        i8g: 0,
         form: BF16_FORM,
     }
 }
@@ -172,5 +173,28 @@ fn stacked_fuses_join_rope() {
             .unwrap();
         assert_eq!(fused.reads.len(), 4);
         assert_eq!(fused.kernel.source().entry(), want);
+    }
+    let i8 = tessera_lower::form::named("int8_g64").unwrap();
+    let dev_i8 = Device::default()
+        .on(Platform {
+            backend: "cuda".into(),
+            arch: "sm_120".into(),
+            name: "NVIDIA RTX".into(),
+            units: 188,
+            bandwidth: 1792e9,
+            ..Platform::host(Limits::assumed())
+        })
+        .pinned(Pins::all(i8).activations(BF16_FORM));
+    for (rows, want) in [
+        (1u64, "tessera_stacked_wide"),
+        (64u64, "tessera_stacked_wide_64"),
+    ] {
+        let p = lower(&g, 0, &[(Rows, rows)], &dev_i8).unwrap();
+        let f = p
+            .steps
+            .iter()
+            .find(|s| s.kernel.name() == "fast_stacked_wide")
+            .unwrap();
+        assert_eq!(f.kernel.source().entry(), want);
     }
 }

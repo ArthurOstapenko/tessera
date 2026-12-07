@@ -24,6 +24,36 @@ static __device__ __forceinline__ uint4 st_ld_nc4(const void* p) {
     return __ldg(reinterpret_cast<const uint4*>(p));
 }
 
+#if defined(ST_I8G) && ST_I8G > 0
+using st_w_t = u8;
+static __device__ __forceinline__ u32 st_i8_pair(u32 p, float s) {
+    float a = static_cast<float>(static_cast<signed char>(p & 0xFFu)) * s;
+    float b = static_cast<float>(static_cast<signed char>(p >> 8u)) * s;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    return mma::f32x2_to_bf16x2(a, b);
+#else
+    return prim::to_fp16x2(a, b);
+#endif
+}
+template <bool EVICT = false>
+static __device__ __forceinline__ uint4 st_ld_row8(const u8* wb, u32 row, u32 col, u32 step) {
+    (void)EVICT;
+    constexpr u32 G = ST_I8G, BLK = G + 2u;
+    u32 g = col / G, off = col - g * G;
+    const u8* blk = wb + u64(row) * step + u64(g) * BLK;
+    float s = mma::f16_to_f32(__ldg(reinterpret_cast<const u16*>(blk)));
+    const u16* q = reinterpret_cast<const u16*>(blk + 2u + off);
+    return make_uint4(st_i8_pair(__ldg(q), s), st_i8_pair(__ldg(q + 1u), s),
+                      st_i8_pair(__ldg(q + 2u), s), st_i8_pair(__ldg(q + 3u), s));
+}
+#else
+using st_w_t = u16;
+template <bool EVICT = false>
+static __device__ __forceinline__ uint4 st_ld_row8(const u16* wb, u32 row, u32 col, u32 step) {
+    return dl_bf16_u4(st_ld_nc4<EVICT>(wb + u64(row) * step + col));
+}
+#endif
+
 static __device__ __forceinline__ void st_stacked_x_bf16(
     const mma::x_t* xb, u32 r0, u32 rows, u32 x_rs, u32 k0, u32 r, u32 xc, u32 xw,
     u32 (*sxh)[18], u32 (*sxl)[18]) {
@@ -120,7 +150,7 @@ constexpr u32 ST_64_THREADS = 256u;
 
 // Tensor-Core BF16 transposed stacked matmul, 16x32 per CTA.
 extern "C" __global__ __launch_bounds__(ST_WIDE_THREADS, ST_WIDE_BLK) void tessera_stacked_wide(
-    const mma::x_t* x, const u16* w, const mma::o_t* rot, const u32* pos,
+    const mma::x_t* x, const st_w_t* w, const mma::o_t* rot, const u32* pos,
     mma::y_t* out, u32 batches, u32 rows, u32 n, u32 k, u32 block, u32 first, u32 k_step,
     u32 x_bs, u32 x_rs, u32 o_bs, u32 o_rs, u32 mat_off, u32 rope_w, u32 rot_stride, u32 rot_off,
     u32 rope_out_off, u32 turned, u32 adjacent, float theta) {
@@ -131,16 +161,16 @@ extern "C" __global__ __launch_bounds__(ST_WIDE_THREADS, ST_WIDE_BLK) void tesse
     u32 xr = tid >> 3u, xc = (tid & 7u) << 2u, xw = (tid & 7u) << 1u;
     u32 wk = tid >> 2u, wc = (tid & 3u) << 3u;
     const mma::x_t* xb = x + u64(batch) * x_bs;
-    const u16* wb = w + u64(batch) * block + first + (tile << 5u) + wc;
+    const st_w_t* wb = w + u64(batch) * block + first;
     mma::y_t* ob = out + u64(batch) * o_bs;
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    uint4 cur = st_ld_nc4<true>(wb + u64(wk) * k_step);
+    uint4 cur = st_ld_row8<true>(wb, wk, (tile << 5u) + wc, k_step);
     for (u32 k0 = 0u; k0 < k; k0 += 32u) {
         st_stacked_x_bf16(xb, r0, rows, x_rs, k0, xr, xc, xw, sm.sxh, st_sxl(sm));
-        st_stacked_w_t(sm.sw, wc, wk, dl_bf16_u4(cur));
+        st_stacked_w_t(sm.sw, wc, wk, cur);
         prim::block_sync();
         if (k0 + 32u < k) {
-            cur = st_ld_nc4<true>(wb + u64(k0 + 32u + wk) * k_step);
+            cur = st_ld_row8<true>(wb, k0 + 32u + wk, (tile << 5u) + wc, k_step);
         }
 #pragma unroll
         for (u32 ks = 0u; ks < 2u; ks++) {
@@ -175,7 +205,7 @@ struct alignas(16) st64_k {
 // Widened 64x64 BF16 Tensor-Core stacked matmul (non-transposed or transposed).
 template <bool TRANSPOSED>
 static __device__ __forceinline__ void st_stacked_64(
-    const mma::x_t* x, const u16* w, mma::y_t* out, u32 batches, u32 rows, u32 n, u32 k,
+    const mma::x_t* x, const st_w_t* w, mma::y_t* out, u32 batches, u32 rows, u32 n, u32 k,
     u32 block, u32 first, u32 step, u32 x_bs, u32 x_rs, u32 o_bs, u32 o_rs, u32 mat_off,
     const mma::o_t* rot, const u32* pos, u32 rope_w, u32 rot_stride, u32 rot_off,
     u32 rope_out_off, u32 turned, u32 adjacent, float theta) {
@@ -191,12 +221,12 @@ static __device__ __forceinline__ void st_stacked_64(
     u32 wm = warp >> 1u, wn = warp & 1u, m_base = wm << 4u, n_base = wn << 5u;
     u32 xr0 = tid >> 3u, xc = (tid & 7u) << 2u, xw = (tid & 7u) << 1u;
     const mma::x_t* xb = x + u64(batch) * x_bs;
-    const u16* wb = w + u64(batch) * block + first;
+    const st_w_t* wb = w + u64(batch) * block + first;
     mma::y_t* ob = out + u64(batch) * o_bs;
     u32 wr_r = tid >> 2u, wr_c = (tid & 3u) << 3u;
     u32 wk = tid >> 3u, wc = (tid & 7u) << 3u;
-    uint4 cur = TRANSPOSED ? st_ld_nc4(wb + u64(wk) * step + n0 + wc)
-                           : st_ld_nc4(wb + u64(n0 + wr_r) * step + wr_c);
+    uint4 cur = TRANSPOSED ? st_ld_row8(wb, wk, n0 + wc, step)
+                           : st_ld_row8(wb, n0 + wr_r, wr_c, step);
     float acc[4][4] = {};
     for (u32 k0 = 0u; k0 < k; k0 += 32u) {
 #pragma unroll
@@ -204,14 +234,14 @@ static __device__ __forceinline__ void st_stacked_64(
             st_stacked_x_bf16(xb, r0, rows, x_rs, k0, xr0 + dr, xc, xw, sm.k.sxh, st_sxl(sm.k));
         }
         if constexpr (TRANSPOSED) {
-            st_stacked_w_t(sm.k.sw, wc, wk, dl_bf16_u4(cur));
+            st_stacked_w_t(sm.k.sw, wc, wk, cur);
         } else {
-            *reinterpret_cast<uint4*>(&sm.k.sw[wr_r][wr_c]) = dl_bf16_u4(cur);
+            *reinterpret_cast<uint4*>(&sm.k.sw[wr_r][wr_c]) = cur;
         }
         prim::block_sync();
         if (k0 + 32u < k) {
-            cur = TRANSPOSED ? st_ld_nc4(wb + u64(k0 + 32u + wk) * step + n0 + wc)
-                             : st_ld_nc4(wb + u64(n0 + wr_r) * step + k0 + 32u + wr_c);
+            cur = TRANSPOSED ? st_ld_row8(wb, k0 + 32u + wk, n0 + wc, step)
+                             : st_ld_row8(wb, n0 + wr_r, k0 + 32u + wr_c, step);
         }
 #pragma unroll
         for (u32 ks = 0u; ks < 2u; ks++) {
@@ -263,14 +293,14 @@ static __device__ __forceinline__ void st_stacked_64(
 }
 
 extern "C" __global__ __launch_bounds__(ST_64_THREADS, ST_LANES64_BLK) void tessera_stacked_lanes_64(
-    const mma::x_t* x, const u16* w, mma::y_t* out, u32 rows, u32 n, u32 k, u32 block,
+    const mma::x_t* x, const st_w_t* w, mma::y_t* out, u32 rows, u32 n, u32 k, u32 block,
     u32 first, u32 col_step, u32 x_bs, u32 x_rs, u32 o_bs, u32 o_rs) {
     st_stacked_64<false>(x, w, out, 1u, rows, n, k, block, first, col_step, x_bs, x_rs, o_bs, o_rs,
                          0u, nullptr, nullptr, 0u, 0u, 0u, 0u, 0u, 0u, 0.0f);
 }
 
 extern "C" __global__ __launch_bounds__(ST_64_THREADS, ST_WIDE64_BLK) void tessera_stacked_wide_64(
-    const mma::x_t* x, const u16* w, const mma::o_t* rot, const u32* pos,
+    const mma::x_t* x, const st_w_t* w, const mma::o_t* rot, const u32* pos,
     mma::y_t* out, u32 batches, u32 rows, u32 n, u32 k, u32 block, u32 first, u32 k_step,
     u32 x_bs, u32 x_rs, u32 o_bs, u32 o_rs, u32 mat_off, u32 rope_w, u32 rot_stride, u32 rot_off,
     u32 rope_out_off, u32 turned, u32 adjacent, float theta) {
