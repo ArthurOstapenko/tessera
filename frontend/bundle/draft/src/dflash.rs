@@ -283,7 +283,7 @@ pub(crate) fn target_mixes(dir: &Path, overrides: &Overrides) -> Result<bool> {
 fn target_melds(dir: &Path, layers: &[u64], depth: u64) -> Result<bool> {
     let sidecar = read_kfly_sidecar(dir, qwen4_exp::KFLY_MELD_TAPS)?;
     let melds = |t: &u64| *t < depth && layers.contains(t);
-    Ok(sidecar.is_some_and(|(_, taps, ..)| taps.iter().any(melds)))
+    Ok(sidecar.is_some_and(|sc| sc.tap_layers.iter().any(melds)))
 }
 
 /// Weight-name rules for DFlash2, KFly, and DSpark extra modules.

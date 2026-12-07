@@ -28,11 +28,38 @@ pub struct KflyMeldConfig {
     pub tap_layers: Vec<u64>,
     /// Apply `kfly.head_signs` before `lm_head`.
     pub head_lock: bool,
+    /// Meld post-next-HC-mix taps instead of plain mean taps.
+    pub next_mix: bool,
 }
 
 impl KflyMeldConfig {
+    /// Tap slot for plain residual-mean tap after `layer`.
     pub fn tap_index(&self, layer: usize) -> Option<usize> {
-        self.tap_layers.iter().position(|&l| l == layer as u64)
+        (!self.next_mix)
+            .then(|| self.tap_layers.iter().position(|&l| l == layer as u64))
+            .flatten()
+    }
+
+    /// Tap slot for post-next-HC-mix tap at `layer`.
+    pub fn mix_tap_index(&self, layer: usize) -> Option<usize> {
+        (self.next_mix && layer > 0)
+            .then(|| {
+                self.tap_layers
+                    .iter()
+                    .position(|&l| l == (layer - 1) as u64)
+            })
+            .flatten()
+    }
+
+    /// Tap slot for final mixer tap after `total_layers`.
+    pub fn final_mix_tap_index(&self, total_layers: usize) -> Option<usize> {
+        (self.next_mix && total_layers > 0)
+            .then(|| {
+                self.tap_layers
+                    .iter()
+                    .position(|&l| l == (total_layers - 1) as u64)
+            })
+            .flatten()
     }
 }
 

@@ -319,6 +319,7 @@ fn dflash_next_mix() {
     assert_eq!(settled("5", NAMED, true, "meld"), Some(vec![3002, 3006]));
     assert_eq!(settled("5", SG, true, "meld"), Some(vec![2, 6]));
     assert_eq!(settled("5", SG, true, "kfly"), Some(vec![2, 6]));
+    assert_eq!(settled("5", NAMED, true, "kfly"), Some(vec![3002, 3006]));
     assert!(settled("5", NAMED, false, "").is_none() && settled("40", SG, true, "").is_none());
     assert_eq!(settled("40", SG, false, ""), Some(vec![2, 41]));
     let ask = |top| draft("5", top).unwrap().mix_ask;

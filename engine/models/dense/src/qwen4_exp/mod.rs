@@ -587,6 +587,15 @@ fn run<R: Routed>(
             mrope: vis.map(|v| (&v[0], mrope_keys.as_ref())),
             lead: &lead,
         };
+        let final_mix_id = 3000 + w.layers.len() as u64;
+        let final_kfly_ti = if step.is_some() && taps.contains(&final_mix_id) {
+            c.kfly_meld
+                .as_ref()
+                .and_then(|kc| kc.final_mix_tap_index(w.layers.len()))
+        } else {
+            None
+        };
+        let mut last_top1: Option<Tensor> = None;
         for (i, l) in w.layers.iter().enumerate() {
             let plain_id = i as u64 + 1;
             let gauge_id = 1000 + plain_id;
@@ -598,9 +607,16 @@ fn run<R: Routed>(
             } else {
                 None
             };
-            let want_router = step.is_some() && taps.contains(&router_id);
-            let need_top1 = kfly_ti.is_some() || want_router;
             let want_mix = step.is_some() && taps.contains(&mix_id);
+            let kfly_mix_ti = if want_mix {
+                c.kfly_meld.as_ref().and_then(|kc| kc.mix_tap_index(i))
+            } else {
+                None
+            };
+            let need_final_top1 = i + 1 == w.layers.len() && final_kfly_ti.is_some();
+            let want_router = step.is_some() && taps.contains(&router_id);
+            let need_top1 =
+                kfly_ti.is_some() || kfly_mix_ti.is_some() || need_final_top1 || want_router;
             let run_attn = |h_in: &Tensor| {
                 let [mixed, inj] = l.attn_hc.pre(h_in, &lead, c.hc_count, c.eps);
                 let [attn_out] = m.composite(Composite::Attention, || {
@@ -684,8 +700,15 @@ fn run<R: Routed>(
                 }
             };
             hyper = next;
+            if need_final_top1 {
+                last_top1 = top1_opt.clone();
+            }
             if let Some(x) = &mix_in {
-                sink.record(mix_id, &lone_copy(x));
+                let tapped = match (kfly_mix_ti, &top1_opt, &w.kfly) {
+                    (Some(ti), Some(r1), Some(kw)) => kw.apply_tap(m, c, x, r1, ti),
+                    _ => lone_copy(x),
+                };
+                sink.record(mix_id, &tapped);
             }
             if !taps.is_empty() {
                 if taps.contains(&plain_id) {
@@ -721,9 +744,12 @@ fn run<R: Routed>(
             if taps.contains(&final_h_id) {
                 sink.record(final_h_id, &h);
             }
-            let final_mix_id = 3000 + w.layers.len() as u64;
             if taps.contains(&final_mix_id) {
-                sink.record(final_mix_id, &lone_copy(&h));
+                let tapped = match (final_kfly_ti, &last_top1, &w.kfly) {
+                    (Some(ti), Some(r1), Some(kw)) => kw.apply_tap(m, c, &h, r1, ti),
+                    _ => lone_copy(&h),
+                };
+                sink.record(final_mix_id, &tapped);
             }
         }
         let h_head = match &w.kfly {

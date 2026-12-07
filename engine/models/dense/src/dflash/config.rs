@@ -567,14 +567,15 @@ impl Config {
 
     /// Grants next-mix taps where the target exports them (`mixes`).
     pub fn settle_taps(&mut self, layers: u64, mixes: bool, melded: bool) -> Result<(), String> {
-        // Gauge and KFly adapters read plain taps.
-        let plain = self.shared_tap_gauge || self.kfly_tap_ffn.is_some();
+        // SGLang implied ask stays off gauge and KFly adapters.
+        let gauge = self.shared_tap_gauge;
+        let plain = gauge || self.kfly_tap_ffn.is_some();
         self.next_mix = match self.mix_ask {
             MixAsk::No => false,
             MixAsk::Sglang => mixes && !plain && !melded,
-            MixAsk::Named if mixes && !plain => true,
+            MixAsk::Named if mixes && !gauge => true,
             MixAsk::Named => {
-                let why = "post_next_hc_mix needs a Qwen4 target and plain drafter taps";
+                let why = "post_next_hc_mix needs a Qwen4 target without shared_tap_gauge";
                 return Err(why.to_string());
             }
         };

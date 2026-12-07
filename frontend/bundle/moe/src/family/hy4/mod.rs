@@ -69,14 +69,17 @@ fn build(ask: &Ask, is_step: bool) -> Result<Built> {
     ];
     if is_step
         && !ask.taps.is_empty()
-        && let Some((mode_str, tap_layers, _, koffer)) =
-            read_kfly_sidecar(ask.dir, "25,29,33,37,41")?
+        && let Some(sc) = read_kfly_sidecar(ask.dir, "25,29,33,37,41")?
     {
-        let mode = KflyMeldMode::parse(&mode_str)
-            .ok_or_else(|| format!("unknown kfly-meld mode: {mode_str}"))?;
-        cfg.kfly_meld = Some(KflyMeldConfig { mode, tap_layers });
+        let mode = KflyMeldMode::parse(&sc.mode)
+            .ok_or_else(|| format!("unknown kfly-meld mode: {}", sc.mode))?;
+        cfg.kfly_meld = Some(KflyMeldConfig {
+            mode,
+            tap_layers: sc.tap_layers,
+        });
         let base = tessera_bundle_core::offer(ask.dir, ask.manifest)?;
-        let merged: Box<dyn tessera_checkpoint::Offer> = Box::new(OfferOverlay::new(koffer, base));
+        let merged: Box<dyn tessera_checkpoint::Offer> =
+            Box::new(OfferOverlay::new(sc.offer, base));
         return streamed(merged, ask, is_step, cfg, |c| &mut c.stack, rules, fns);
     }
     open_streamed(ask, is_step, cfg, |c| &mut c.stack, rules, fns)

@@ -77,19 +77,19 @@ fn rule_maker(slices: &[Slice]) -> impl Fn(&Config, bool) -> Vec<Rule> + use<> {
 pub const KFLY_MELD_TAPS: &str = "3,11,19,27,35,39";
 
 fn read_kfly_meld_sidecar(dir: &Path) -> Result<Option<(KflyMeldConfig, Box<dyn Offer>)>> {
-    let Some((mode_str, tap_layers, head_lock, offer)) = read_kfly_sidecar(dir, KFLY_MELD_TAPS)?
-    else {
+    let Some(sc) = read_kfly_sidecar(dir, KFLY_MELD_TAPS)? else {
         return Ok(None);
     };
-    let mode = KflyMeldMode::parse(&mode_str)
-        .ok_or_else(|| format!("unknown kfly-meld mode: {mode_str}"))?;
+    let mode = KflyMeldMode::parse(&sc.mode)
+        .ok_or_else(|| format!("unknown kfly-meld mode: {}", sc.mode))?;
     Ok(Some((
         KflyMeldConfig {
             mode,
-            tap_layers,
-            head_lock,
+            tap_layers: sc.tap_layers,
+            head_lock: sc.head_lock,
+            next_mix: sc.next_mix,
         },
-        offer,
+        sc.offer,
     )))
 }
 

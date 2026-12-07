@@ -238,7 +238,14 @@ pub fn host_embed_named(
 
 const KFLY_MELD_SIDECARS: [&str; 2] = ["dense/kfly-meld.safetensors", "kfly-meld.safetensors"];
 
-pub(crate) type KflySidecar = (String, Vec<u64>, bool, Box<dyn tessera_checkpoint::Offer>);
+/// Parsed KFly target-tap melding sidecar (`kfly-meld.safetensors`).
+pub struct KflySidecar {
+    pub mode: String,
+    pub tap_layers: Vec<u64>,
+    pub head_lock: bool,
+    pub next_mix: bool,
+    pub offer: Box<dyn tessera_checkpoint::Offer>,
+}
 
 pub fn read_kfly_sidecar(
     dir: &Path,
@@ -254,14 +261,21 @@ pub fn read_kfly_sidecar(
             .meta("mode")
             .ok_or("kfly-meld missing mode")?
             .to_string();
-        let mut taps = Vec::new();
+        let mut tap_layers = Vec::new();
         for tap in file.meta("tap_layers").unwrap_or(default_taps).split(',') {
             let tap = tap.trim();
-            taps.push(tap.parse().map_err(|_| format!("kfly-meld tap {tap:?}"))?);
+            tap_layers.push(tap.parse().map_err(|_| format!("kfly-meld tap {tap:?}"))?);
         }
         let head_lock = file.meta("head_lock") == Some("true");
+        let next_mix = file.meta("tap_source") == Some("post_next_hc_mix");
         let offer = tessera_checkpoint::open(&p, None)?;
-        return Ok(Some((mode, taps, head_lock, offer)));
+        return Ok(Some(KflySidecar {
+            mode,
+            tap_layers,
+            head_lock,
+            next_mix,
+            offer,
+        }));
     }
     Ok(None)
 }
