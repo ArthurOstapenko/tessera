@@ -1,5 +1,6 @@
 //! GQA-shared split-K decode attention with sinks and bias.
 
+use crate::{GateSpec, peel_gate_arm, unwrap_gated};
 use tessera_device::{Backend, cuda_prefixed, cuda_rule, f32_only, needs, rocm_rule};
 use tessera_graph::{DimName, Op, Order};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, kv_read};
@@ -497,6 +498,7 @@ struct DecodeSpec {
     cuda: bool,
     path: Path,
     bound: Option<usize>,
+    gate: GateSpec,
 }
 
 /// Rows per block: one, four, or matrix-unit tiles.
@@ -631,13 +633,29 @@ struct DecodeSunk(DecodeSpec);
     source = self.0.merge_source(),
     launches = merge_launches,
     load = merge_load,
-    load_key = load_key((self.0.m.rows, self.0.m.heads, self.0.m.width, self.0.splits, self.0.cuda)),
+    load_key = load_key((
+        self.0.m.rows,
+        self.0.m.heads,
+        self.0.m.width,
+        self.0.splits,
+        self.0.cuda,
+        self.0.gate.mode,
+        self.0.gate.bf16,
+    )),
 )]
 struct DecodeMerge(DecodeSpec);
 
 fn merge_accepts(k: &DecodeMerge, input: usize, form: &dyn Stored) -> bool {
     match input {
         1 if k.0.m.sink_mode == 0 => true,
+        2 if k.0.gate.mode > 0 => {
+            form.name()
+                == if k.0.gate.bf16 {
+                    BF16_FORM.name()
+                } else {
+                    F32_FORM.name()
+                }
+        }
         _ => form.name() == F32_FORM.name(),
     }
 }
@@ -697,11 +715,15 @@ fn merge_load(k: &DecodeMerge, _: usize) -> Option<Load> {
     let s = &k.0;
     let m = &s.m;
     let lists = m.rows.most().max(1) * m.heads;
+    let mut reads = vec![(4 * lists * s.splits * (m.width + 2)) as f64];
+    if s.gate.mode > 0 {
+        reads.push((if s.gate.bf16 { 2 } else { 4 } * lists * m.width) as f64);
+    }
     Some(Load {
         threads: lists * m.width,
         group: m.width,
         trips: s.splits as f64,
-        reads: vec![(4 * lists * s.splits * (m.width + 2)) as f64],
+        reads,
         written: (4 * lists * m.width) as f64,
         flight: 512.0,
         ..Load::default()
@@ -749,17 +771,22 @@ fn sunk_launches(k: &DecodeSunk, step: &Step) -> Vec<Launch> {
 }
 
 fn merge_launches(k: &DecodeMerge, step: &Step) -> Vec<Launch> {
-    let m = &k.0.m;
+    let (m, g) = (&k.0.m, k.0.gate);
     let lists = m.rows.times(m.heads);
     let args = vec![
         step.read(0),
         step.read(1),
+        step.read(if g.mode > 0 { 2 } else { 0 }),
         step.out(),
         Arg::size(lists),
         Arg::count(m.heads),
         Arg::count(m.width),
         Arg::count(k.0.splits),
         Arg::count(m.sink_mode),
+        Arg::value(&g.mode),
+        Arg::count(g.stride),
+        Arg::count(g.off),
+        Arg::count(usize::from(g.bf16)),
     ];
     let shape = Shape::Grid {
         across: lists.most(),
@@ -776,7 +803,8 @@ fn build_decode_drafts(
     entry: &'static str,
     cuda: bool,
     path: Path,
-) -> Vec<Draft> {
+    gate: Option<(T, GateSpec)>,
+) -> Option<Vec<Draft>> {
     let rows_n = m.rows.most();
     let mut spec = DecodeSpec {
         m,
@@ -785,6 +813,7 @@ fn build_decode_drafts(
         cuda,
         path,
         bound: None,
+        gate: gate.map_or(GateSpec::NONE, |(_, g)| g),
     };
     let rblocks = spec.row_groups(rows_n);
     let target = decode_target(tree, rows_n);
@@ -816,14 +845,18 @@ fn build_decode_drafts(
     let lists = rows_n * m.heads;
     let out_len = lists * m.width;
     if splits == 1 {
-        vec![Draft::new(DecodeSunk(spec), reads, out_len)]
+        gate.is_none()
+            .then(|| vec![Draft::new(DecodeSunk(spec), reads, out_len)])
     } else {
         let parts = lists * splits * (m.width + 2);
-        let merge = [Read::Draft(0), Read::Node(reads[5])];
-        vec![
+        let mut merge = vec![Read::Draft(0), Read::Node(reads[5])];
+        if let Some((g_t, _)) = gate {
+            merge.push(Read::Node(g_t));
+        }
+        Some(vec![
             Draft::new(DecodeSunk(spec), reads, parts),
             Draft::new(DecodeMerge(spec), merge, out_len),
-        ]
+        ])
     }
 }
 
@@ -838,9 +871,18 @@ fn uses_fast_gqa(m: &RaggedMeta) -> bool {
 }
 
 fn check_decode_for(tree: &Tree, at: T, cuda: bool) -> Option<Result<Vec<Draft>, String>> {
-    let (m, reads) = match parse_ragged_with(tree, at, false, true)? {
+    let (att_at, gate_arm) = match unwrap_gated(tree, at) {
+        Some((a, g)) => (a, Some(g)),
+        None => (at, None),
+    };
+    let decline = |msg: String| gate_arm.is_none().then_some(Err(msg));
+    let (m, reads) = match parse_ragged_with(tree, att_at, false, true)? {
         Ok(ok) => ok,
-        Err(e) => return Some(Err(e)),
+        Err(e) => return decline(e),
+    };
+    let gate = match gate_arm {
+        Some(arm) => Some(peel_gate_arm(tree, arm, m.rows.most() * m.heads, m.width)?),
+        None => None,
     };
     let rows_n = m.rows.most();
     let max_rows = if m.picks > 0 {
@@ -854,10 +896,10 @@ fn check_decode_for(tree: &Tree, at: T, cuda: bool) -> Option<Result<Vec<Draft>,
         decode_row_cap(tree, &m, cuda, false)
     };
     if rows_n == 0 || rows_n >= max_rows {
-        return Some(Err(format!("rows {rows_n} outside 1..{max_rows}")));
+        return decline(format!("rows {rows_n} outside 1..{max_rows}"));
     }
     if cuda && uses_fast_gqa(&m) {
-        return Some(Err("handled by fast_gqa_attend".into()));
+        return decline("handled by fast_gqa_attend".into());
     }
     let grp = grp_entry(&m).filter(|_| !cuda && m.picks == 0 && rows_n > WARPS);
     let path = match (grp, m.picks == 0 && rows_n > WARPS) {
@@ -867,13 +909,15 @@ fn check_decode_for(tree: &Tree, at: T, cuda: bool) -> Option<Result<Vec<Draft>,
     };
     let Some(entry) = grp.or_else(|| decode_entry(m.width, m.kv_form.name(), path == Path::Verify))
     else {
-        return Some(Err(format!(
+        return decline(format!(
             "unsupported width {} or kv form {}",
             m.width,
             m.kv_form.name()
-        )));
+        ));
     };
-    Some(Ok(build_decode_drafts(tree, m, reads, entry, cuda, path)))
+    Some(Ok(build_decode_drafts(
+        tree, m, reads, entry, cuda, path, gate,
+    )?))
 }
 
 fn check_decode_verify_tc(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
@@ -902,7 +946,8 @@ fn check_decode_verify_tc(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, Strin
         "cuda_dec_verify_tc_128_fp8",
         true,
         Path::VerifyTc,
-    )))
+        None,
+    )?))
 }
 
 fn check_decode_cuda(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {

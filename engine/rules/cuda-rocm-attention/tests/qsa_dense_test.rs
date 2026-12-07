@@ -2,15 +2,17 @@
 
 use tessera_attention as _;
 use tessera_cuda_attention as _;
+mod common;
+use common::{draw_scaled, f32_port, u32_port, upload_reversed_tables};
 use tessera_cuda_rocm_attention::cuda_qsa_dense_source;
 use tessera_gpukit::backend::{Backend, picked};
-use tessera_gpukit::platform::{Asked, Platform};
+use tessera_gpukit::platform::Platform;
 use tessera_graph::DimName::{self, Context, HeadDim, Heads, KvHeads, Picks, Rows, Seqs};
-use tessera_graph::{DType, Dim, EntryKind, Graph, Mask, PathSeg, Port, Qsa, Role, TensorType};
-use tessera_interp::{Store, Tensor, run, run_kept};
+use tessera_graph::{DType, Dim, EntryKind, Graph, Mask, PathSeg, Qsa, Role, TensorType};
+use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, INT4_FORM, Load as Stored};
 use tessera_lower::kept::{self, Layout};
-use tessera_lower::{Compute, Device, Limits, Pins, Settings, lower};
+use tessera_lower::{Compute, Device, Pins, Settings, lower};
 use tessera_run::open;
 use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
@@ -21,29 +23,16 @@ const INDEX_DIM: DimName = DimName::named("IndexDim");
 const INDEX_BLOCK_DIM: DimName = DimName::named("IndexBlockDim");
 
 fn cuda_platform_arch(arch: &str) -> Platform {
-    let mut limits = Limits::assumed();
-    limits.group_bytes = 99 * 1024;
-    let asked = Asked {
-        backend: "cuda",
-        arch: arch.into(),
-        name: arch.into(),
-        driver: String::new(),
-        limits,
+    Platform {
         units: 170,
-        bandwidth: 1792e9,
-        integrated: false,
         memory: 32 << 30,
-    };
-    Platform::new(asked)
-}
-
-fn cuda_platform() -> Platform {
-    cuda_platform_arch("sm_120")
+        ..common::test_platform("cuda", arch, 99 * 1024)
+    }
 }
 
 fn cuda_device(layout: &'static dyn Layout, pins: Pins, compute: Compute) -> Device {
     let mut dev = Device::default()
-        .on(cuda_platform())
+        .on(cuda_platform_arch("sm_120"))
         .pinned(pins)
         .with_compute(compute);
     dev.kept = layout;
@@ -72,12 +61,6 @@ fn qsa_cfg(compress: u32, budget: u32) -> Qsa {
         mrope: None,
         block_cache: None,
     }
-}
-
-fn draw_scaled(shape: Vec<usize>, scale: f32, rng: &mut Noise) -> Tensor {
-    let n: usize = shape.iter().product();
-    let data = (0..n).map(|_| rng.draw() * scale).collect();
-    Tensor::f32(shape, data)
 }
 
 #[derive(Clone, Copy)]
@@ -211,26 +194,6 @@ fn ragged_qsa_graph(s: RaggedSpec) -> Graph {
     }
 }
 
-fn f32_port(dims: &[DimName]) -> Port {
-    Port {
-        role: Role::Tokens,
-        ty: TensorType::new(
-            dims.iter().copied().map(Into::into).collect::<Vec<_>>(),
-            DType::F32,
-        ),
-    }
-}
-
-fn u32_port(role: Role, dims: &[DimName]) -> Port {
-    Port {
-        role,
-        ty: TensorType::new(
-            dims.iter().copied().map(Into::into).collect::<Vec<_>>(),
-            DType::U32,
-        ),
-    }
-}
-
 fn whole_qsa_graph(
     seqs: u64,
     ctx: u64,
@@ -309,13 +272,6 @@ fn has_step(plan: &tessera_lower::Plan, name: &str) -> bool {
     plan.steps.iter().any(|s| s.kernel.name() == name)
 }
 
-fn count_steps_containing(plan: &tessera_lower::Plan, needle: &str) -> usize {
-    plan.steps
-        .iter()
-        .filter(|s| s.kernel.name().contains(needle))
-        .count()
-}
-
 fn cuda_settings() -> Option<Settings> {
     if picked() != Some(Backend::Cuda) {
         return None;
@@ -333,16 +289,6 @@ fn cuda_settings() -> Option<Settings> {
     .unwrap();
     open(probe, &settings).unwrap().platform().bf16_tile()?;
     Some(settings)
-}
-
-fn upload_reversed_tables(runner: &mut dyn tessera_run::Run, plan: &tessera_lower::Plan) {
-    for slot in [plan.table, plan.index_table].into_iter().flatten() {
-        let pages: Vec<u8> = (0..slot.len as u32)
-            .rev()
-            .flat_map(u32::to_le_bytes)
-            .collect();
-        runner.held_mut().upload(slot, &pages).unwrap();
-    }
 }
 
 fn pins_with(io: &'static dyn Stored, kv: &'static dyn Stored) -> Pins {
@@ -431,11 +377,12 @@ fn qsa_dense_absorption() {
         0,
         "Op::Qsa should be absorbed when picked has no outside reader: {names:?}"
     );
-    assert_eq!(
-        count_steps_containing(&plan, "scatter"),
-        3,
-        "expected all 3 kept appends (idx_kept, k_kept, v_kept) preserved: {names:?}"
-    );
+    let scatters = plan
+        .steps
+        .iter()
+        .filter(|s| s.kernel.name().contains("scatter"))
+        .count();
+    assert_eq!(scatters, 3, "expected 3 kept appends: {names:?}");
 
     // Public `picked` keeps QSA live alongside dense attention.
     let g_public = ragged_qsa_graph(RaggedSpec {
@@ -483,116 +430,79 @@ fn qsa_dense_absorption() {
 fn qsa_dense_declines() {
     let dev_bf16 = cuda_device(kept::DENSE, pins_with(BF16_FORM, FP8_FORM), Compute::Bf16);
     let dev_exact = cuda_device(kept::DENSE, pins_with(F32_FORM, F32_FORM), Compute::Exact);
-
+    let dense = |g: &Graph, sz: &[(DimName, u64)], d: &Device| {
+        has_step(&lower(g, 0, sz, d).unwrap(), "fast_qsa_dense_attend")
+    };
     // Boundary: `ctx=2051` selects dense, `ctx=2052` declines.
     let g_2051 = ragged_qsa_graph(RaggedSpec {
         ctx: 2051,
         rows: 2051,
         ..Default::default()
     });
-    let p_2051 = lower(
+    assert!(dense(
         &g_2051,
-        0,
         &[(Seqs, 1), (Context, 2051), (Rows, 2051)],
-        &dev_bf16,
-    )
-    .unwrap();
-    assert!(has_step(&p_2051, "fast_qsa_dense_attend"));
-
+        &dev_bf16
+    ));
     let g_2052 = ragged_qsa_graph(RaggedSpec {
         ctx: 2052,
         rows: 2052,
         ..Default::default()
     });
-    let p_2052 = lower(
+    assert!(!dense(
         &g_2052,
-        0,
         &[(Seqs, 1), (Context, 2052), (Rows, 2052)],
-        &dev_bf16,
-    )
-    .unwrap();
-    assert!(!has_step(&p_2052, "fast_qsa_dense_attend"));
+        &dev_bf16
+    ));
 
-    // Compute::Exact must decline.
+    // Compute::Exact, paged int4, and rows < 16 must decline.
     let g_ok = ragged_qsa_graph(RaggedSpec::default());
-    let p_exact = lower(
-        &g_ok,
-        0,
-        &[(Seqs, 1), (Context, 2048), (Rows, 2048)],
-        &dev_exact,
-    )
-    .unwrap();
-    assert!(!has_step(&p_exact, "fast_qsa_dense_attend"));
-
-    // Paged int4 KV must decline, not read a widened copy.
-    let pins_i4 = pins_with(F32_FORM, INT4_FORM);
-    let dev_i4 = cuda_device(&kept::PAGED16, pins_i4, Compute::Bf16);
-    let sizes = [(Seqs, 1), (Context, 2048), (Rows, 2048)];
-    let p_i4 = lower(&g_ok, 0, &sizes, &dev_i4).unwrap();
-    assert!(!has_step(&p_i4, "fast_qsa_dense_attend"));
-
-    // rows < min_rows (16) must decline.
+    let sz2048 = [(Seqs, 1), (Context, 2048), (Rows, 2048)];
+    assert!(!dense(&g_ok, &sz2048, &dev_exact));
+    let dev_i4 = cuda_device(
+        &kept::PAGED16,
+        pins_with(F32_FORM, INT4_FORM),
+        Compute::Bf16,
+    );
+    assert!(!dense(&g_ok, &sz2048, &dev_i4));
     for rows in [1u64, 8] {
-        let p_small = lower(
+        assert!(!dense(
             &g_ok,
-            0,
             &[(Seqs, 1), (Context, 2048), (Rows, rows)],
-            &dev_bf16,
-        )
-        .unwrap();
-        assert!(!has_step(&p_small, "fast_qsa_dense_attend"));
+            &dev_bf16
+        ));
     }
 
-    // D != 256 must decline.
+    // D != 256, Mask::Bidirectional, and non-QSA listed ids must decline.
     let g_128 = ragged_qsa_graph(RaggedSpec {
         dim: 128,
         ..Default::default()
     });
-    let p_128 = lower(
+    assert!(!dense(
         &g_128,
-        0,
         &[(Seqs, 1), (Context, 256), (Rows, 64)],
-        &dev_bf16,
-    )
-    .unwrap();
-    assert!(!has_step(&p_128, "fast_qsa_dense_attend"));
-
-    // Mask::Bidirectional must decline.
+        &dev_bf16
+    ));
     let g_bi = whole_qsa_graph(1, 64, 24, 2, Mask::Bidirectional, qsa_cfg(4, 128), false);
-    let p_bi = lower(&g_bi, 0, &[(Seqs, 1), (Context, 64)], &dev_bf16).unwrap();
-    assert!(!has_step(&p_bi, "fast_qsa_dense_attend"));
-
-    // Non-QSA listed attention (ids is a Port) must decline.
+    assert!(!dense(&g_bi, &[(Seqs, 1), (Context, 64)], &dev_bf16));
     let g_port = non_qsa_listed_graph(256, 64, 256);
-    let p_port = lower(
+    assert!(!dense(
         &g_port,
-        0,
         &[(Seqs, 1), (Context, 256), (Rows, 64)],
-        &dev_bf16,
-    )
-    .unwrap();
-    assert!(!has_step(&p_port, "fast_qsa_dense_attend"));
+        &dev_bf16
+    ));
 
-    // Non-ragged whole-sequence selects within `picks`, declines above.
-    let g_whole_eq = whole_qsa_graph(1, 64, 24, 2, Mask::Causal, qsa_cfg(4, 128), false);
-    let p_whole_eq = lower(&g_whole_eq, 0, &[(Seqs, 1), (Context, 64)], &dev_bf16).unwrap();
-    assert!(has_step(&p_whole_eq, "fast_qsa_dense_attend"));
-
-    let g_whole_over = whole_qsa_graph(1, 132, 24, 2, Mask::Causal, qsa_cfg(4, 128), false);
-    let p_whole_over = lower(&g_whole_over, 0, &[(Seqs, 1), (Context, 132)], &dev_bf16).unwrap();
-    assert!(!has_step(&p_whole_over, "fast_qsa_dense_attend"));
-
-    // Pre-Ampere sm_75 without bf16_tile must decline and lower via fallback.
+    // Non-ragged whole-sequence selects within `picks`, declines above or on sm_75.
+    let g_eq = whole_qsa_graph(1, 64, 24, 2, Mask::Causal, qsa_cfg(4, 128), false);
+    assert!(dense(&g_eq, &[(Seqs, 1), (Context, 64)], &dev_bf16));
+    let g_over = whole_qsa_graph(1, 132, 24, 2, Mask::Causal, qsa_cfg(4, 128), false);
+    assert!(!dense(&g_over, &[(Seqs, 1), (Context, 132)], &dev_bf16));
     let mut dev75 = Device::default()
         .on(cuda_platform_arch("sm_75"))
         .pinned(pins_with(BF16_FORM, FP8_FORM))
         .with_compute(Compute::Bf16);
     dev75.kept = kept::DENSE;
-    let p75 = lower(&g_whole_eq, 0, &[(Seqs, 1), (Context, 64)], &dev75).unwrap();
-    assert!(
-        !has_step(&p75, "fast_qsa_dense_attend"),
-        "sm_75 without bf16_tile must decline fast_qsa_dense_attend"
-    );
+    assert!(!dense(&g_eq, &[(Seqs, 1), (Context, 64)], &dev75));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -611,63 +521,51 @@ fn run_ragged_parity(
     let sizes = [(Seqs, spec.seqs), (Context, spec.ctx), (Rows, rows as u64)];
     let mut rng = Noise(seed);
     let kn = draw_scaled(vec![16], 0.5, &mut rng);
-    let qi = draw_scaled(vec![rows, 2, 16], 0.5, &mut rng);
-    let kr = draw_scaled(vec![rows, 16], 0.5, &mut rng);
-    let q = draw_scaled(
-        vec![rows, spec.heads as usize, spec.dim as usize],
-        0.4,
-        &mut rng,
+    let (h, kh, d) = (
+        spec.heads as usize,
+        spec.kv_heads as usize,
+        spec.dim as usize,
     );
-    let k = draw_scaled(
-        vec![rows, spec.kv_heads as usize, spec.dim as usize],
-        0.4,
-        &mut rng,
-    );
-    let v = draw_scaled(
-        vec![rows, spec.kv_heads as usize, spec.dim as usize],
-        0.4,
-        &mut rng,
-    );
-    let sl = Tensor::u32(vec![rows], slot_ids.to_vec());
-    let po = Tensor::u32(vec![rows], pos_ids.to_vec());
-    let mut ins = vec![qi, kr, q, k, v, sl, po];
-    if spec.sink_mode == 1 {
-        let mut s_data: Vec<f32> = (0..spec.heads).map(|_| rng.draw() * 0.8).collect();
-        if !s_data.is_empty() {
+    let mut ins = vec![
+        draw_scaled(vec![rows, 2, 16], 0.5, &mut rng),
+        draw_scaled(vec![rows, 16], 0.5, &mut rng),
+        draw_scaled(vec![rows, h, d], 0.4, &mut rng),
+        draw_scaled(vec![rows, kh, d], 0.4, &mut rng),
+        draw_scaled(vec![rows, kh, d], 0.4, &mut rng),
+        Tensor::u32(vec![rows], slot_ids.to_vec()),
+        Tensor::u32(vec![rows], pos_ids.to_vec()),
+    ];
+    if spec.sink_mode > 0 {
+        let sh = if spec.sink_mode == 1 {
+            vec![h]
+        } else {
+            vec![rows, h]
+        };
+        let n: usize = sh.iter().product();
+        let mut s_data: Vec<f32> = (0..n).map(|_| rng.draw() * 0.8).collect();
+        if !s_data.is_empty() && (spec.sink_mode == 1 || s_data.len() > 2) {
             s_data[0] = f32::NEG_INFINITY;
         }
-        ins.push(Tensor::f32(vec![spec.heads as usize], s_data));
-    } else if spec.sink_mode == 2 {
-        let mut s_data: Vec<f32> = (0..rows * spec.heads as usize)
-            .map(|_| rng.draw() * 0.8)
-            .collect();
-        if s_data.len() > 2 {
-            s_data[0] = f32::NEG_INFINITY;
-        }
-        ins.push(Tensor::f32(vec![rows, spec.heads as usize], s_data));
+        ins.push(Tensor::f32(sh, s_data));
     }
-    let mut store = Store::default();
-    let want = run_kept(&g, std::slice::from_ref(&kn), &mut store, 0, &ins).unwrap();
-
+    let want = run_kept(
+        &g,
+        std::slice::from_ref(&kn),
+        &mut Store::default(),
+        0,
+        &ins,
+    )
+    .unwrap();
     let dev = live_cuda_device(settings, layout, pins, Compute::Bf16);
     let plan = lower(&g, 0, &sizes, &dev).unwrap();
-    assert!(
-        has_step(&plan, "fast_qsa_dense_attend"),
-        "expected fast_qsa_dense_attend on live CUDA"
-    );
+    assert!(has_step(&plan, "fast_qsa_dense_attend"));
     let mut runner = open(plan.clone(), settings).unwrap();
     upload_reversed_tables(runner.as_mut(), &plan);
     runner.load(0, kn.view()).unwrap();
-    let views: Vec<_> = ins.iter().map(Tensor::view).collect();
-    let got = runner.run(&views).unwrap();
-    let g_out = got[0].floats().unwrap();
-    let w_out = want[0].floats().unwrap();
-    assert!(
-        g_out.iter().all(|x| x.is_finite()),
-        "non-finite output in ragged parity"
-    );
-    let diff = max_abs_diff(g_out, w_out);
-    let cos = cosine_f32(g_out, w_out);
+    let got = common::run_step(runner.as_mut(), &ins);
+    let (g_out, w_out) = (got.floats().unwrap(), want[0].floats().unwrap());
+    assert!(g_out.iter().all(|x| x.is_finite()));
+    let (diff, cos) = (max_abs_diff(g_out, w_out), cosine_f32(g_out, w_out));
     assert!(
         diff < tol && cos > 0.995,
         "layout={} h={}/{} rows={rows} sink={}: diff={diff} cos={cos}",
@@ -691,18 +589,18 @@ fn qsa_dense_ragged() {
         (&kept::PAGED16 as &'static dyn Layout, Mask::Causal),
         (kept::RING, Mask::Back(15)),
     ] {
+        let spec = RaggedSpec {
+            seqs: 1,
+            ctx: 64,
+            rows: 64,
+            heads: 24,
+            kv_heads: 2,
+            mask,
+            cfg: qsa_cfg(4, 128),
+            ..Default::default()
+        };
         for &(kv, tol) in &[(F32_FORM, 2.5e-2), (BF16_FORM, 2.5e-2), (FP8_FORM, 6.0e-2)] {
             for &io in &[F32_FORM, BF16_FORM] {
-                let spec = RaggedSpec {
-                    seqs: 1,
-                    ctx: 64,
-                    rows: 64,
-                    heads: 24,
-                    kv_heads: 2,
-                    mask,
-                    cfg: qsa_cfg(4, 128),
-                    ..Default::default()
-                };
                 run_ragged_parity(
                     &settings,
                     spec,
@@ -718,8 +616,7 @@ fn qsa_dense_ragged() {
     }
 
     // Diverse GQA packing ratios at `rows=131`.
-    let sl131 = vec![0u32; 131];
-    let po131: Vec<u32> = (0..131).collect();
+    let (sl131, po131): (Vec<u32>, Vec<u32>) = (vec![0; 131], (0..131).collect());
     for &(heads, kv_heads) in &[(12u64, 1u64), (8, 1), (3, 1)] {
         let spec = RaggedSpec {
             seqs: 1,
@@ -749,15 +646,9 @@ fn qsa_dense_multislot() {
         return;
     };
     // Interleaved 2-slot ragged batch within one CTA.
-    let mut slots = Vec::with_capacity(48);
-    let mut pos = Vec::with_capacity(48);
-    let mut c = [0u32; 2];
-    for i in 0..48 {
-        let s = (i % 2) as u32;
-        slots.push(s);
-        pos.push(c[s as usize]);
-        c[s as usize] += 1;
-    }
+    let slots: Vec<u32> = (0..48).map(|i| (i % 2) as u32).collect();
+    let pos: Vec<u32> = (0..48).map(|i| (i / 2) as u32).collect();
+    let bf16 = pins_with(BF16_FORM, BF16_FORM);
     for sink_mode in [0u8, 1, 2] {
         let spec = RaggedSpec {
             seqs: 2,
@@ -773,7 +664,7 @@ fn qsa_dense_multislot() {
             &settings,
             spec,
             &kept::PAGED16,
-            pins_with(BF16_FORM, BF16_FORM),
+            bf16.clone(),
             &slots,
             &pos,
             303 + sink_mode as u64,
@@ -783,7 +674,6 @@ fn qsa_dense_multislot() {
 
     // Non-ragged whole-sequence parity (seqs=2, ctx=40).
     let g = whole_qsa_graph(2, 40, 24, 2, Mask::Causal, qsa_cfg(4, 128), false);
-    let sizes = [(Seqs, 2), (Context, 40)];
     let mut rng = Noise(404);
     let kn = draw_scaled(vec![16], 0.5, &mut rng);
     let ins = vec![
@@ -793,18 +683,25 @@ fn qsa_dense_multislot() {
         draw_scaled(vec![2, 40, 2, 256], 0.4, &mut rng),
         draw_scaled(vec![2, 40, 2, 256], 0.4, &mut rng),
     ];
-    let want = run(&g, std::slice::from_ref(&kn), 0, &ins).unwrap();
     let dev = Device::guess(&settings)
-        .pinned(pins_with(BF16_FORM, BF16_FORM))
+        .pinned(bf16)
         .with_compute(Compute::Bf16);
-    let plan = lower(&g, 0, &sizes, &dev).unwrap();
+    let plan = lower(&g, 0, &[(Seqs, 2), (Context, 40)], &dev).unwrap();
     assert!(has_step(&plan, "fast_qsa_dense_attend"));
-    let mut runner = open(plan, &settings).unwrap();
-    runner.load(0, kn.view()).unwrap();
-    let views: Vec<_> = ins.iter().map(Tensor::view).collect();
-    let got = runner.run(&views).unwrap();
-    let diff = max_abs_diff(got[0].floats().unwrap(), want[0].floats().unwrap());
+    let (_, diff) = common::compare(&g, plan, &settings, &[kn], &ins);
     assert!(diff < 2.5e-2, "whole-sequence parity diff={diff}");
+}
+
+fn qsa_step_inputs(len: usize, start: u32, scales: [f32; 3], rng: &mut Noise) -> Vec<Tensor> {
+    vec![
+        draw_scaled(vec![len, 2, 16], 0.5, rng),
+        draw_scaled(vec![len, 16], 0.5, rng),
+        draw_scaled(vec![len, 12, 256], scales[0], rng),
+        draw_scaled(vec![len, 1, 256], scales[1], rng),
+        draw_scaled(vec![len, 1, 256], scales[2], rng),
+        Tensor::u32(vec![len], vec![0u32; len]),
+        Tensor::u32(vec![len], (start..start + len as u32).collect()),
+    ]
 }
 
 #[test]
@@ -813,7 +710,6 @@ fn qsa_dense_prescale() {
         return;
     };
     // Large scale with tiny Q verifies FP32 post-QK scaling.
-    let rows = 32usize;
     let spec = RaggedSpec {
         seqs: 1,
         ctx: 32,
@@ -825,23 +721,21 @@ fn qsa_dense_prescale() {
         ..Default::default()
     };
     let g = ragged_qsa_graph(spec);
-    let sizes = [(Seqs, 1), (Context, 32), (Rows, rows as u64)];
+    let sizes = [(Seqs, 1), (Context, 32), (Rows, 32)];
     let mut rng = Noise(505);
     let kn = draw_scaled(vec![16], 0.5, &mut rng);
-    let ins = vec![
-        draw_scaled(vec![rows, 2, 16], 0.5, &mut rng),
-        draw_scaled(vec![rows, 16], 0.5, &mut rng),
-        draw_scaled(vec![rows, 12, 256], 1e-4, &mut rng),
-        draw_scaled(vec![rows, 1, 256], 100.0, &mut rng),
-        draw_scaled(vec![rows, 1, 256], 0.5, &mut rng),
-        Tensor::u32(vec![rows], vec![0u32; rows]),
-        Tensor::u32(vec![rows], (0..rows as u32).collect()),
-    ];
-    let mut store = Store::default();
-    let want = run_kept(&g, std::slice::from_ref(&kn), &mut store, 0, &ins).unwrap();
+    let ins = qsa_step_inputs(32, 0, [1e-4, 100.0, 0.5], &mut rng);
+    let want = run_kept(
+        &g,
+        std::slice::from_ref(&kn),
+        &mut Store::default(),
+        0,
+        &ins,
+    )
+    .unwrap();
 
     // Check mixed F32/BF16 and fully pinned BF16 parity.
-    for &(io, tol) in &[(F32_FORM, 2.5e-2), (BF16_FORM, 2.5e-2)] {
+    for io in [F32_FORM, BF16_FORM] {
         let dev = live_cuda_device(
             &settings,
             kept::DENSE,
@@ -853,15 +747,15 @@ fn qsa_dense_prescale() {
         let mut runner = open(plan.clone(), &settings).unwrap();
         upload_reversed_tables(runner.as_mut(), &plan);
         runner.load(0, kn.view()).unwrap();
-        let views: Vec<_> = ins.iter().map(Tensor::view).collect();
-        let got = runner.run(&views).unwrap();
-        let g_out = got[0].floats().unwrap();
+        let got = common::run_step(runner.as_mut(), &ins);
+        let g_out = got.floats().unwrap();
         assert!(g_out.iter().all(|x| x.is_finite()));
         let diff = max_abs_diff(g_out, want[0].floats().unwrap());
-        assert!(diff < tol, "prescale io={} diff={diff}", io.name());
+        assert!(diff < 2.5e-2, "prescale io={} diff={diff}", io.name());
     }
 
     // Live boundary: `ctx=131` dense vs `ctx=132` sparse.
+    let bf16 = pins_with(BF16_FORM, BF16_FORM);
     for &(ctx, expect_dense) in &[(131u64, true), (132u64, false)] {
         let spec_b = RaggedSpec {
             seqs: 1,
@@ -873,39 +767,29 @@ fn qsa_dense_prescale() {
             ..Default::default()
         };
         let gb = ragged_qsa_graph(spec_b);
-        let sz = [(Seqs, 1), (Context, ctx), (Rows, ctx)];
-        let n = ctx as usize;
         let mut r2 = Noise(600 + ctx);
         let kn2 = draw_scaled(vec![16], 0.5, &mut r2);
-        let ins2 = vec![
-            draw_scaled(vec![n, 2, 16], 0.5, &mut r2),
-            draw_scaled(vec![n, 16], 0.5, &mut r2),
-            draw_scaled(vec![n, 12, 256], 0.3, &mut r2),
-            draw_scaled(vec![n, 1, 256], 0.3, &mut r2),
-            draw_scaled(vec![n, 1, 256], 0.3, &mut r2),
-            Tensor::u32(vec![n], vec![0u32; n]),
-            Tensor::u32(vec![n], (0..n as u32).collect()),
-        ];
-        let mut st2 = Store::default();
-        let want2 = run_kept(&gb, std::slice::from_ref(&kn2), &mut st2, 0, &ins2).unwrap();
-        let dev2 = live_cuda_device(
-            &settings,
-            &kept::PAGED16,
-            pins_with(BF16_FORM, BF16_FORM),
-            Compute::Bf16,
-        );
-        let plan2 = lower(&gb, 0, &sz, &dev2).unwrap();
+        let ins2 = qsa_step_inputs(ctx as usize, 0, [0.3, 0.3, 0.3], &mut r2);
+        let want2 = run_kept(
+            &gb,
+            std::slice::from_ref(&kn2),
+            &mut Store::default(),
+            0,
+            &ins2,
+        )
+        .unwrap();
+        let dev2 = live_cuda_device(&settings, &kept::PAGED16, bf16.clone(), Compute::Bf16);
+        let plan2 = lower(&gb, 0, &[(Seqs, 1), (Context, ctx), (Rows, ctx)], &dev2).unwrap();
         assert_eq!(
             has_step(&plan2, "fast_qsa_dense_attend"),
             expect_dense,
-            "ctx={ctx} expect_dense={expect_dense}"
+            "ctx={ctx}"
         );
         let mut runner2 = open(plan2.clone(), &settings).unwrap();
         upload_reversed_tables(runner2.as_mut(), &plan2);
         runner2.load(0, kn2.view()).unwrap();
-        let views2: Vec<_> = ins2.iter().map(Tensor::view).collect();
-        let got2 = runner2.run(&views2).unwrap();
-        let diff2 = max_abs_diff(got2[0].floats().unwrap(), want2[0].floats().unwrap());
+        let got2 = common::run_step(runner2.as_mut(), &ins2);
+        let diff2 = max_abs_diff(got2.floats().unwrap(), want2[0].floats().unwrap());
         assert!(diff2 < 3.0e-2, "boundary ctx={ctx} diff={diff2}");
     }
 }
@@ -922,36 +806,27 @@ fn qsa_dense_incremental() {
     let Some(settings) = cuda_settings() else {
         return;
     };
-    let cfg = qsa_cfg(4, 64);
     let g = ragged_qsa_graph(RaggedSpec {
         seqs: 1,
         ctx: 96,
         rows: 32,
         heads: 12,
         kv_heads: 1,
-        cfg,
+        cfg: qsa_cfg(4, 64),
         ..Default::default()
     });
     let mut rng = Noise(808);
     let kn = draw_scaled(vec![16], 0.5, &mut rng);
-    let make_step = |start: u32, len: usize, rng: &mut Noise| {
-        vec![
-            draw_scaled(vec![len, 2, 16], 0.5, rng),
-            draw_scaled(vec![len, 16], 0.5, rng),
-            draw_scaled(vec![len, 12, 256], 0.35, rng),
-            draw_scaled(vec![len, 1, 256], 0.35, rng),
-            draw_scaled(vec![len, 1, 256], 0.35, rng),
-            Tensor::u32(vec![len], vec![0u32; len]),
-            Tensor::u32(vec![len], (start..start + len as u32).collect()),
-        ]
-    };
-    let a1 = make_step(0, 32, &mut rng);
-    let a2 = make_step(32, 32, &mut rng);
-    let a3 = make_step(64, 32, &mut rng);
+    let steps = [
+        qsa_step_inputs(32, 0, [0.35; 3], &mut rng),
+        qsa_step_inputs(32, 32, [0.35; 3], &mut rng),
+        qsa_step_inputs(32, 64, [0.35; 3], &mut rng),
+    ];
     let mut st = Store::default();
-    let wa1 = run_kept(&g, std::slice::from_ref(&kn), &mut st, 0, &a1).unwrap();
-    let wa2 = run_kept(&g, std::slice::from_ref(&kn), &mut st, 0, &a2).unwrap();
-    let wa3 = run_kept(&g, std::slice::from_ref(&kn), &mut st, 0, &a3).unwrap();
+    let wants: Vec<_> = steps
+        .iter()
+        .map(|s| run_kept(&g, std::slice::from_ref(&kn), &mut st, 0, s).unwrap())
+        .collect();
 
     for layout in [kept::DENSE, &kept::PAGED16 as &'static dyn Layout] {
         let dev = live_cuda_device(
@@ -968,31 +843,27 @@ fn qsa_dense_incremental() {
             plan_sparse
                 .steps
                 .iter()
-                .any(|s| s.kernel.name().contains("qsa")),
-            "expected sparse QSA on ctx=96 > picks=67"
+                .any(|s| s.kernel.name().contains("qsa"))
         );
         let mut runner = open(plan_dense.clone(), &settings).unwrap();
         upload_identity_tables(runner.as_mut(), &plan_dense);
         runner.load(0, kn.view()).unwrap();
-        let va1: Vec<_> = a1.iter().map(Tensor::view).collect();
-        let va2: Vec<_> = a2.iter().map(Tensor::view).collect();
-        let va3: Vec<_> = a3.iter().map(Tensor::view).collect();
-        let ga1 = runner.run(&va1).unwrap();
-        let ga2 = runner.run(&va2).unwrap();
+        let ga1 = common::run_step(runner.as_mut(), &steps[0]);
+        let ga2 = common::run_step(runner.as_mut(), &steps[1]);
         // Switch to sparse QSA sharing kept idx/K/V caches.
         runner.replan(&plan_sparse).unwrap();
         upload_identity_tables(runner.as_mut(), &plan_sparse);
-        let ga3 = runner.run(&va3).unwrap();
-        let d1 = max_abs_diff(ga1[0].floats().unwrap(), wa1[0].floats().unwrap());
-        let d2 = max_abs_diff(ga2[0].floats().unwrap(), wa2[0].floats().unwrap());
-        let d3 = max_abs_diff(ga3[0].floats().unwrap(), wa3[0].floats().unwrap());
-        let cos3 = cosine_f32(ga3[0].floats().unwrap(), wa3[0].floats().unwrap());
+        let ga3 = common::run_step(runner.as_mut(), &steps[2]);
+        let d1 = max_abs_diff(ga1.floats().unwrap(), wants[0][0].floats().unwrap());
+        let d2 = max_abs_diff(ga2.floats().unwrap(), wants[1][0].floats().unwrap());
+        let d3 = max_abs_diff(ga3.floats().unwrap(), wants[2][0].floats().unwrap());
+        let cos3 = cosine_f32(ga3.floats().unwrap(), wants[2][0].floats().unwrap());
         assert!(d1 < 2.5e-2, "layout={} step 1 diff={d1}", layout.name());
         assert!(d2 < 2.5e-2, "layout={} step 2 diff={d2}", layout.name());
         assert!(
             d3 < 3.5e-2 && cos3 > 0.995,
             "layout={} sparse handoff diff={d3} cos={cos3}",
-            layout.name(),
+            layout.name()
         );
     }
 }

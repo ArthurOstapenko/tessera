@@ -5,6 +5,7 @@ use tessera_cuda_attention as _;
 use tessera_cuda_rocm_attention as _;
 
 mod common;
+use common::upload_reversed_tables;
 
 use tessera_device::Backend;
 use tessera_graph::DimName::{self, Context, HeadDim, Heads, KvHeads, Rows, Seqs};
@@ -21,16 +22,6 @@ use tessera_trace::Model;
 
 const H: DimName = DimName::named("IndexHeads");
 const D: DimName = DimName::named("IndexDim");
-
-fn upload_reversed_tables(runner: &mut dyn tessera_run::Run, plan: &tessera_lower::Plan) {
-    for table in [plan.table, plan.index_table].into_iter().flatten() {
-        let pages: Vec<u8> = (0..table.len as u32)
-            .rev()
-            .flat_map(u32::to_le_bytes)
-            .collect();
-        runner.held_mut().upload(table, &pages).unwrap();
-    }
-}
 
 #[test]
 fn fast_qsa_cached_parity() {

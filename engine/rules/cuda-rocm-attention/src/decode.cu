@@ -831,16 +831,21 @@ ROCM_DEC_ENTRY_AT(
     cuda_dec_verify_tc_128_fp8, dec_verify_tc_body, 128u, 2u, DEC_TC_BOUNDS)
 #endif
 
-// Merges split-K partials and folds optional sinks.
+// Merges split-K partials, folds optional sinks, and applies optional gate.
 extern "C" __global__ __launch_bounds__(DEC_MERGE_THREADS) void rocm_dec_merge(
     const float* parts,
     const float* sinks,
+    const void* gate,
     float* out,
     u32 lists,
     u32 heads,
     u32 width,
     u32 splits,
-    u32 sink_mode) {
+    u32 sink_mode,
+    u32 gate_mode,
+    u32 gate_stride,
+    u32 gate_off,
+    u32 gate_bf16) {
     u32 list = blockIdx.x;
     u32 d = threadIdx.x;
     if (list >= lists || d >= width) return;
@@ -880,7 +885,15 @@ extern "C" __global__ __launch_bounds__(DEC_MERGE_THREADS) void rocm_dec_merge(
         }
     }
     float inv = (any && dec_live(denom)) ? (1.0f / denom) : 0.0f;
-    out[u64(list) * width + d] = sum * inv;
+    float y = sum * inv;
+    if (gate_mode > 0u) {
+        u64 g_at = u64(list) * gate_stride + gate_off + d;
+        float g = (gate_bf16 != 0u) ? prim::from_bf16(static_cast<const u16*>(gate)[g_at])
+                                    : static_cast<const float*>(gate)[g_at];
+        if (gate_mode == 2u) g = 1.0f / (1.0f + expf(-g));
+        y *= g;
+    }
+    out[u64(list) * width + d] = y;
 }
 
 #endif  // defined(TESSERA_HIP)

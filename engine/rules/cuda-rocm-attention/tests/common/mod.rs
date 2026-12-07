@@ -3,12 +3,155 @@
 use tessera_gpukit::backend::Backend;
 use tessera_gpukit::platform::{Asked, Platform};
 use tessera_graph::DimName::{self, Context, HeadDim, Heads, KvHeads, Rows, Seqs};
-use tessera_graph::{DType, Dim, DimExpr, EntryKind, Graph, Mask, Port, Role, TensorType};
+use tessera_graph::{DType, Dim, DimExpr, EntryKind, Graph, Mask, PathSeg, Port, Role, TensorType};
 use tessera_interp::{Tensor, run};
 use tessera_lower::{Device, Limits, Plan, Settings, Source, Step, lower};
 use tessera_run::open;
-use tessera_testkit::{cosine_f32, max_abs_diff};
-use tessera_trace::Model;
+use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
+use tessera_trace::{Linear, Model, Weights};
+
+#[allow(dead_code)]
+pub const REL_DIM: DimName = DimName::named("RelDim");
+#[allow(dead_code)]
+pub const REL_WIN: DimName = DimName::named("RelWin");
+
+#[allow(dead_code)]
+#[derive(Clone, Copy)]
+pub struct RaggedCase(
+    pub u64,
+    pub u64,
+    pub u64,
+    pub u64,
+    pub u64,
+    pub Mask,
+    pub u8,
+    pub u64,
+    pub bool,
+);
+
+#[allow(dead_code)]
+pub fn draw_scaled(shape: Vec<usize>, scale: f32, rng: &mut Noise) -> Tensor {
+    let n: usize = shape.iter().product();
+    Tensor::f32(shape, (0..n).map(|_| rng.draw() * scale).collect())
+}
+
+#[allow(dead_code)]
+pub fn f32_port(dims: &[DimName]) -> Port {
+    Port {
+        role: Role::Tokens,
+        ty: TensorType::new(
+            dims.iter().map(|&d| d.into()).collect::<Vec<_>>(),
+            DType::F32,
+        ),
+    }
+}
+
+#[allow(dead_code)]
+pub fn u32_port(role: Role, dims: &[DimName]) -> Port {
+    Port {
+        role,
+        ty: TensorType::new(
+            dims.iter().map(|&d| d.into()).collect::<Vec<_>>(),
+            DType::U32,
+        ),
+    }
+}
+
+#[allow(dead_code)]
+pub fn run_step(r: &mut dyn tessera_run::Run, ins: &[Tensor]) -> Tensor {
+    let views: Vec<_> = ins.iter().map(Tensor::view).collect();
+    r.run(&views).unwrap().remove(0)
+}
+
+#[allow(dead_code)]
+pub fn upload_reversed_tables(runner: &mut dyn tessera_run::Run, plan: &Plan) {
+    for slot in [plan.table, plan.index_table].into_iter().flatten() {
+        let pages: Vec<u8> = (0..slot.len as u32)
+            .rev()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        runner.held_mut().upload(slot, &pages).unwrap();
+    }
+}
+
+/// Ragged attention with optional kept KV, sinks, and relative bias.
+#[allow(dead_code)]
+pub fn ragged_graph(c: RaggedCase, kept: bool, rows_cap: u64) -> Graph {
+    let RaggedCase(seqs, ctx, heads, kv_heads, width, mask, sink_mode, rel_win, fused_rel) = c;
+    let mut dims = vec![
+        Dim::fixed(Seqs, seqs),
+        Dim::bounded(Context, ctx),
+        Dim::bounded(Rows, rows_cap),
+        Dim::fixed(Heads, heads),
+        Dim::fixed(KvHeads, kv_heads),
+        Dim::fixed(HeadDim, width),
+    ];
+    if rel_win > 0 {
+        dims.push(Dim::fixed(REL_WIN, rel_win));
+        if fused_rel {
+            dims.push(Dim::fixed(REL_DIM, 16));
+        }
+    }
+    let m = Model::new(dims);
+    let kv_ty = TensorType::new([Seqs, Context, KvHeads, HeadDim], DType::F32);
+    let kv_kept = kept.then(|| (m.kept(kv_ty.clone()), m.kept(kv_ty)));
+    let kv_p = if kept {
+        f32_port(&[Rows, KvHeads, HeadDim])
+    } else {
+        f32_port(&[Seqs, Context, KvHeads, HeadDim])
+    };
+    let mut path = vec![PathSeg::Field("rel_proj".into())];
+    let proj = (rel_win > 0 && fused_rel)
+        .then(|| Linear::declare(&m, &mut path, &[REL_DIM.into(), REL_WIN.into()]));
+    let mut ports = vec![
+        f32_port(&[Rows, Heads, HeadDim]),
+        kv_p.clone(),
+        kv_p,
+        u32_port(Role::Slots, &[Rows]),
+        u32_port(Role::Positions, &[Rows]),
+    ];
+    if sink_mode > 0 || rel_win > 0 {
+        ports.push(f32_port(if sink_mode == 1 {
+            &[Heads]
+        } else {
+            &[Rows, Heads]
+        }));
+    }
+    if rel_win > 0 {
+        ports.push(f32_port(&[
+            Rows,
+            Heads,
+            if fused_rel { REL_DIM } else { REL_WIN },
+        ]));
+    }
+    let ins = m.entry_many(EntryKind::Step, &ports);
+    let by = [&ins[3], &ins[4]];
+    let (k, v) = match &kv_kept {
+        Some((kk, vk)) => (ins[1].append(kk, by), ins[2].append(vk, by)),
+        None => (ins[1].clone(), ins[2].clone()),
+    };
+    let scale = (width as f32).sqrt().recip();
+    let out = if rel_win > 0 {
+        let rb = match &proj {
+            Some(p) => ins[6].matmul(p),
+            None => ins[6].clone(),
+        };
+        let sink = (sink_mode > 0).then_some(&ins[5]);
+        m.attend_rows_biased(mask, scale, [&ins[0], &k, &v], by, None, [sink, Some(&rb)])
+    } else if sink_mode > 0 {
+        m.attend_rows_biased(
+            mask,
+            scale,
+            [&ins[0], &k, &v],
+            by,
+            None,
+            [Some(&ins[5]), None],
+        )
+    } else {
+        m.attend_rows(mask, scale, [&ins[0], &k, &v], by, None)
+    };
+    m.finish([(Role::Logits, &out)])
+}
 
 /// A test GPU of `backend`: CUDA discrete, others integrated.
 #[allow(dead_code)]

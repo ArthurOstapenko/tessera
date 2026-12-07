@@ -1,123 +1,73 @@
 //! Selection and GPU parity tests for split-K sunk decode attention.
 
 use tessera_attention as _;
+use tessera_kernels as _;
 
 mod common;
-use common::test_platform;
+use common::{
+    RaggedCase as Case, draw_scaled, f32_port, ragged_graph, run_step, test_platform, u32_port,
+};
 use tessera_cuda_rocm_attention::{cuda_decode_source, rocm_decode_source};
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_gpukit::platform::Platform;
 use tessera_graph::DimName::{self, Context, HeadDim, Heads, KvHeads, Rows, Seqs};
-use tessera_graph::{DType, Dim, EntryKind, Graph, Mask, PathSeg, Port, Role, TensorType};
+use tessera_graph::{Act, Dim, EntryKind, Graph, Mask, Role};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{BF16_FORM, FP8_FORM, INT4_FORM};
 use tessera_lower::{Compute, Device, Pins, Settings, Source, Step, lower};
 use tessera_run::open;
 use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
-use tessera_trace::{Linear, Model, Weights};
-
-const REL_DIM: DimName = DimName::named("RelDim");
-const REL_WIN: DimName = DimName::named("RelWin");
-
-#[derive(Clone, Copy)]
-struct Case(u64, u64, u64, u64, u64, Mask, u8, u64, bool);
-
-fn draw_scaled(shape: Vec<usize>, scale: f32, rng: &mut Noise) -> Tensor {
-    let n: usize = shape.iter().product();
-    Tensor::f32(shape, (0..n).map(|_| rng.draw() * scale).collect())
-}
+use tessera_trace::Model;
 
 fn draw_f32(shape: Vec<usize>, rng: &mut Noise) -> Tensor {
     draw_scaled(shape, 0.4, rng)
 }
 
-fn run_step(r: &mut dyn tessera_run::Run, ins: &[Tensor]) -> Tensor {
-    let views: Vec<_> = ins.iter().map(Tensor::view).collect();
-    r.run(&views).unwrap().remove(0)
+fn decode_graph(c: Case, kept: bool) -> Graph {
+    ragged_graph(c, kept, if kept { 16 } else { 128 })
 }
 
-/// Ragged decode attention with optional kept KV and bias.
-fn decode_graph(c: Case, kept: bool) -> Graph {
-    let Case(seqs, ctx, heads, kv_heads, width, mask, sink_mode, rel_win, fused_rel) = c;
+fn gated_graph(ctx: u64, heads: u64, kv_heads: u64, width: u64, sliced_sig: bool) -> Graph {
+    const DOUBLE_HEAD: DimName = DimName::named("DoubleHead");
     let mut dims = vec![
-        Dim::fixed(Seqs, seqs),
+        Dim::fixed(Seqs, 2),
         Dim::bounded(Context, ctx),
-        Dim::bounded(Rows, if kept { 16 } else { 128 }),
+        Dim::bounded(Rows, 16),
         Dim::fixed(Heads, heads),
         Dim::fixed(KvHeads, kv_heads),
         Dim::fixed(HeadDim, width),
     ];
-    if rel_win > 0 {
-        dims.push(Dim::fixed(REL_WIN, rel_win));
-        if fused_rel {
-            dims.push(Dim::fixed(REL_DIM, 16));
-        }
+    if sliced_sig {
+        dims.push(Dim::fixed(DOUBLE_HEAD, width * 2));
     }
     let m = Model::new(dims);
-    let f32p = |sh: &[DimName]| Port {
-        role: Role::Tokens,
-        ty: TensorType::new(sh.iter().map(|&d| d.into()).collect::<Vec<_>>(), DType::F32),
-    };
-    let u32p = |role| Port {
-        role,
-        ty: TensorType::new([Rows], DType::U32),
-    };
-    let kv_ty = TensorType::new([Seqs, Context, KvHeads, HeadDim], DType::F32);
-    let kv_kept = kept.then(|| (m.kept(kv_ty.clone()), m.kept(kv_ty)));
-    let kv_p = if kept {
-        f32p(&[Rows, KvHeads, HeadDim])
-    } else {
-        f32p(&[Seqs, Context, KvHeads, HeadDim])
-    };
-    let mut path = vec![PathSeg::Field("rel_proj".into())];
-    let proj = (rel_win > 0 && fused_rel)
-        .then(|| Linear::declare(&m, &mut path, &[REL_DIM.into(), REL_WIN.into()]));
-    let mut ports = vec![
-        f32p(&[Rows, Heads, HeadDim]),
+    let kv_p = f32_port(&[Seqs, Context, KvHeads, HeadDim]);
+    let g_p = f32_port(&[Rows, Heads, if sliced_sig { DOUBLE_HEAD } else { HeadDim }]);
+    let ports = vec![
+        f32_port(&[Rows, Heads, HeadDim]),
         kv_p.clone(),
         kv_p,
-        u32p(Role::Slots),
-        u32p(Role::Positions),
+        u32_port(Role::Slots, &[Rows]),
+        u32_port(Role::Positions, &[Rows]),
+        g_p,
     ];
-    if sink_mode > 0 || rel_win > 0 {
-        let sh: &[DimName] = if sink_mode == 1 {
-            &[Heads]
-        } else {
-            &[Rows, Heads]
-        };
-        ports.push(f32p(sh));
-    }
-    if rel_win > 0 {
-        let r_dim = if fused_rel { REL_DIM } else { REL_WIN };
-        ports.push(f32p(&[Rows, Heads, r_dim]));
-    }
     let ins = m.entry_many(EntryKind::Step, &ports);
-    let by = [&ins[3], &ins[4]];
-    let (k, v) = match &kv_kept {
-        Some((kk, vk)) => (ins[1].append(kk, by), ins[2].append(vk, by)),
-        None => (ins[1].clone(), ins[2].clone()),
+    let gate = if sliced_sig {
+        ins[5].slice(2, width, width).act(Act::Sigmoid)
+    } else {
+        ins[5].clone()
     };
     let scale = (width as f32).sqrt().recip();
-    let out = if rel_win > 0 {
-        let rb = match &proj {
-            Some(p) => ins[6].matmul(p),
-            None => ins[6].clone(),
-        };
-        let sink = (sink_mode > 0).then_some(&ins[5]);
-        m.attend_rows_biased(mask, scale, [&ins[0], &k, &v], by, None, [sink, Some(&rb)])
-    } else if sink_mode > 0 {
-        m.attend_rows_biased(
-            mask,
+    let out = m
+        .attend_rows(
+            Mask::Causal,
             scale,
-            [&ins[0], &k, &v],
-            by,
+            [&ins[0], &ins[1], &ins[2]],
+            [&ins[3], &ins[4]],
             None,
-            [Some(&ins[5]), None],
         )
-    } else {
-        m.attend_rows(mask, scale, [&ins[0], &k, &v], by, None)
-    };
+        .mul(&gate);
     m.finish([(Role::Logits, &out)])
 }
 
@@ -154,19 +104,27 @@ fn check_selection(platform: Platform, prefix: &str) {
     let dev = Device::guess(&Settings::default()).on(platform);
     let base = Case(2, 128, 24, 8, 128, Mask::Causal, 2, 1024, true);
     let low = |g: &Graph, c, r, d: &Device| lower(g, 0, &[(Context, c), (Rows, r)], d).unwrap();
+    let (sunk, split, merge) = (
+        format!("{prefix}_sunk"),
+        format!("{prefix}_split"),
+        format!("{prefix}_merge"),
+    );
     // Short context -> single-launch decode_sunk + fused rel_proj.
     let plan = low(&decode_graph(base, false), 64, 1, &dev);
-    assert_eq!(plan.steps.len(), 1, "expected fused single step");
-    assert_eq!(plan.steps[0].kernel.name(), format!("{prefix}_sunk"));
+    assert_eq!((plan.steps.len(), plan.steps[0].kernel.name()), (1, &*sunk));
 
     // Long context -> split-K + merge, still absorbing rel_proj.
-    let c_long = Case(2, 2048, 24, 8, 128, Mask::Back(1023), 2, 1024, true);
-    let g_long = decode_graph(c_long, false);
+    let g_long = decode_graph(
+        Case(2, 2048, 24, 8, 128, Mask::Back(1023), 2, 1024, true),
+        false,
+    );
     for rows in [1u64, 2, 4] {
         let p = low(&g_long, 1024, rows, &dev);
-        assert_eq!(p.steps.len(), 2, "rows={rows}: expected split + merge");
-        assert_eq!(p.steps[0].kernel.name(), format!("{prefix}_split"));
-        assert_eq!(p.steps[1].kernel.name(), format!("{prefix}_merge"));
+        assert_eq!(p.steps.len(), 2);
+        assert_eq!(
+            (p.steps[0].kernel.name(), p.steps[1].kernel.name()),
+            (&*split, &*merge)
+        );
     }
 
     // Prefill rows above the decode limit skip decode.
@@ -181,27 +139,33 @@ fn check_selection(platform: Platform, prefix: &str) {
         &[(1024, 33), (512, 16)]
     };
     for &(ctx, rows) in pf {
-        let p_pf = low(&g_pf, ctx, rows, &dev);
-        assert!(
-            p_pf.steps
-                .iter()
-                .all(|s| !s.kernel.name().starts_with(prefix))
-        );
+        let steps = low(&g_pf, ctx, rows, &dev).steps;
+        assert!(steps.iter().all(|s| !s.kernel.name().starts_with(prefix)));
     }
     let long_rows: &[u64] = if cuda { &[16, 32, 48, 64] } else { &[16, 32] };
     for &rows in long_rows {
-        let pv = low(&g_pf, 1024, rows, &dev);
-        assert!(pv.steps[0].kernel.name().starts_with(prefix), "rows={rows}");
+        assert!(
+            low(&g_pf, 1024, rows, &dev).steps[0]
+                .kernel
+                .name()
+                .starts_with(prefix)
+        );
     }
     if cuda {
         let g_ctx = decode_graph(
             Case(2, 8192, 24, 8, 128, Mask::Causal, 2, 1024, false),
             false,
         );
-        let p64 = low(&g_ctx, 8192, 64, &dev);
-        assert_eq!(p64.steps[0].kernel.name(), "flash_sunk_cuda");
-        let p8 = low(&g_ctx, 8192, 8, &dev);
-        assert!(p8.steps[0].kernel.name().starts_with(prefix));
+        assert_eq!(
+            low(&g_ctx, 8192, 64, &dev).steps[0].kernel.name(),
+            "flash_sunk_cuda"
+        );
+        assert!(
+            low(&g_ctx, 8192, 8, &dev).steps[0]
+                .kernel
+                .name()
+                .starts_with(prefix)
+        );
     }
 
     // Unfused rel_bias and width=64/256 cases must also beat listed_attend.
@@ -250,6 +214,23 @@ fn check_selection(platform: Platform, prefix: &str) {
                 .unwrap_or_else(|| panic!("mask={mask:?} rows={rows}: missing {prefix}"));
             assert_eq!(&*step.kernel.entry(), want_entry);
         }
+    }
+
+    // Gated split-K decode fuses gate slice + sigmoid + mul into decode_merge.
+    for sliced_sig in [true, false] {
+        let gg = gated_graph(1024, 16, 2, 256, sliced_sig);
+        let pg = low(&gg, 1024, 1, &dev);
+        let names: Vec<_> = pg.steps.iter().map(|s| s.kernel.name()).collect();
+        assert!(
+            names.contains(&&*split) && names.contains(&&*merge) && !names.contains(&"map"),
+            "sliced_sig={sliced_sig}: {names:?}"
+        );
+        assert!(
+            low(&gg, 64, 1, &dev)
+                .steps
+                .iter()
+                .any(|s| s.kernel.name() == sunk)
+        );
     }
 }
 
@@ -446,6 +427,39 @@ fn check_gpu_parity(backend: Backend, prefix: &str) {
                 );
             }
         }
+    }
+
+    // Gated split-K decode parity (sliced sigmoid and plain mul).
+    for (sliced_sig, rows) in [(true, 1usize), (false, 2usize)] {
+        let (ctx, heads, kv_heads, dim) = (512usize, 16usize, 2usize, 256usize);
+        let gg = gated_graph(
+            ctx as u64,
+            heads as u64,
+            kv_heads as u64,
+            dim as u64,
+            sliced_sig,
+        );
+        let plan = lower(&gg, 0, &[(Context, ctx as u64), (Rows, rows as u64)], &dev).unwrap();
+        assert!(
+            plan.steps
+                .iter()
+                .any(|s| s.kernel.name() == format!("{prefix}merge"))
+        );
+        assert!(!plan.steps.iter().any(|s| s.kernel.name() == "map"));
+        let g_w = if sliced_sig { dim * 2 } else { dim };
+        let ins = vec![
+            draw_f32(vec![rows, heads, dim], &mut rng),
+            draw_f32(vec![2, ctx, kv_heads, dim], &mut rng),
+            draw_f32(vec![2, ctx, kv_heads, dim], &mut rng),
+            Tensor::u32(vec![rows], (0..rows as u32).collect()),
+            Tensor::u32(vec![rows], vec![ctx as u32 - 1; rows]),
+            draw_f32(vec![rows, heads, g_w], &mut rng),
+        ];
+        let (cos, diff) = common::compare(&gg, plan, &settings, &[], &ins);
+        assert!(
+            cos >= 0.99999 && diff < 1e-4,
+            "gated sliced_sig={sliced_sig} rows={rows}: cos={cos:.6} diff={diff:.3e}"
+        );
     }
 }
 
