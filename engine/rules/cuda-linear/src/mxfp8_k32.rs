@@ -120,7 +120,7 @@ impl ExecMode {
 
     fn smem(self, hc_mix: bool, bw: bool) -> usize {
         match (self, hc_mix) {
-            (Self::M1 | Self::M4 | Self::M8, _) => 0,
+            (Self::M1 | Self::M4 | Self::M8, _) => 2_176,
             (Self::M16, true) => 11_232,
             (Self::M16, false) => 8_032,
             (Self::Hc4Tc, _) | (Self::Tc, false) => [38_144, 37_632][usize::from(bw)],
