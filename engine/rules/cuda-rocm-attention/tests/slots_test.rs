@@ -207,8 +207,7 @@ fn cuda_mixed_spread_parity() {
     };
     let g = common::kept_graph_seqs(40, Mask::Causal, 128, 128, 128, false);
     let sizes = [(Context, 128), (Rows, 128), (Segments, 64)];
-    let probe = lower(&g, 0, &sizes, &Device::guess(&settings)).unwrap();
-    let platform = open(probe, &settings).unwrap().platform();
+    let platform = common::live_platform(&settings, &g, &sizes);
     if platform.bf16_tile().is_none() {
         return;
     }

@@ -12,7 +12,7 @@ use tessera_graph::{DType, Dim, DimExpr, EntryKind, Graph, Port, Role, TensorTyp
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::BF16_FORM;
 use tessera_lower::{COMMIT, Compute, Device, PEEK, Pick, Pins, Plan, Shape, Step, lower};
-use tessera_run::{Run, open};
+use tessera_run::open;
 use tessera_run_device::testing::runs;
 use tessera_testkit::graphs::ragged_delta;
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
@@ -147,11 +147,6 @@ fn head_rows(x: &[Tensor; 7], k: usize) -> [Tensor; 7] {
     })
 }
 
-fn run1(r: &mut dyn Run, x: &[Tensor; 7]) -> Tensor {
-    let vs: Vec<_> = x.iter().map(Tensor::view).collect();
-    r.run(&vs).unwrap().remove(0)
-}
-
 fn chk(got: &Tensor, want: &Tensor, n: usize, lim: (f32, f32), lbl: &str) {
     let g: Vec<f32> = if got.dtype() == DType::Bf16 {
         got.bytes().as_chunks::<2>().0[..n]
@@ -284,7 +279,7 @@ fn fast_delta_wy_knob() {
                 if i > 0 {
                     r.replan(&low(&gk, sl.len() as u64, &dv)).unwrap();
                 }
-                let got = run1(r.as_mut(), &x);
+                let got = common::run_step(r.as_mut(), &x);
                 let n = val * d[0] * d[3];
                 chk(&got, &w, n, lim, &format!("vs{vs}_{i}"));
                 let b: Vec<u32> = got.floats().unwrap()[..n]
@@ -300,7 +295,10 @@ fn fast_delta_wy_knob() {
         }
         let (mut st, mut r) = (Store::default(), open(low(&gk, 4, &cdev), &s).unwrap());
         let (seed, _) = batch(d, &[0, 0, 1, 1], &[0, 1, 0, 1], true, DType::F32, 21);
-        let _ = (ref1(&gk, &mut st, &seed), run1(r.as_mut(), &seed));
+        let _ = (
+            ref1(&gk, &mut st, &seed),
+            common::run_step(r.as_mut(), &seed),
+        );
         let (pk, _) = batch(d, &[0; 4], &[2, 3, 4, 5], true, DType::F32, 22);
         let p_pk = lower(&gk, 0, &[(Rows, 4), (PEEK, 1)], &cdev).unwrap();
         let cm = p_pk.commit();
@@ -321,7 +319,7 @@ fn fast_delta_wy_knob() {
         let _ = ref1(&gk, &mut st, &head_rows(&pk, 2));
         let (nxt, _) = batch(d, &[0, 1], &[4, 2], true, DType::F32, 23);
         r.replan(&low(&gk, 2, &cdev)).unwrap();
-        let gn = run1(r.as_mut(), &nxt);
+        let gn = common::run_step(r.as_mut(), &nxt);
         chk(&gn, &ref1(&gk, &mut st, &nxt), gn.len(), lim, "masked");
 
         let p_bf = Pins::all(BF16_FORM)
@@ -333,7 +331,7 @@ fn fast_delta_wy_knob() {
         let wb = ref1(&g_r, &mut Store::default(), &br);
         for sp in ["v_split=8", "v_split=4"] {
             let db = with_knob(&cdev, sp).pinned(p_bf.clone());
-            let gb = run1(open(low(&g_bf, 8, &db), &s).unwrap().as_mut(), &bi);
+            let gb = common::run_step(open(low(&g_bf, 8, &db), &s).unwrap().as_mut(), &bi);
             chk(&gb, &wb, wb.len(), (5e-3, 0.9995), sp);
         }
         for (du, vd) in [
@@ -361,7 +359,7 @@ fn fast_delta_wy_knob() {
             );
             let (ni, _) = batch(du, &[0, 0, 1, 1], &[0, 1, 0, 1], vd, DType::F32, 41);
             let wn = ref1(&gn, &mut Store::default(), &ni);
-            let got = run1(open(pn, &s).unwrap().as_mut(), &ni);
+            let got = common::run_step(open(pn, &s).unwrap().as_mut(), &ni);
             chk(&got, &wn, wn.len(), lim, "shape");
         }
     }
@@ -466,7 +464,7 @@ fn fast_delta_wy_parity() {
             let mut st = Store::default();
             let wb = run_kept(&g_rf, &[], &mut st, 0, &br).unwrap().remove(0);
             let mut r_bf = open(p_plan.clone(), &s).unwrap();
-            let gb = run1(r_bf.as_mut(), &bi);
+            let gb = common::run_step(r_bf.as_mut(), &bi);
             chk(&gb, &wb, wb.len(), (5e-3, 0.9995), &format!("wy_bf16_{n}"));
             if n == 73 {
                 let p_dec =
@@ -474,7 +472,7 @@ fn fast_delta_wy_parity() {
                 r_bf.replan(&p_dec).unwrap();
                 let (di, dr) = batch(d_bf, &[0], &[n as u32], true, DType::Bf16, 74);
                 let wd = run_kept(&g_rf, &[], &mut st, 0, &dr).unwrap().remove(0);
-                let gd = run1(r_bf.as_mut(), &di);
+                let gd = common::run_step(r_bf.as_mut(), &di);
                 chk(&gd, &wd, wd.len(), (5e-3, 0.9995), "wy_bf16_dec");
             }
             if n == 81 {
@@ -486,7 +484,7 @@ fn fast_delta_wy_parity() {
                 let wu = run_kept(&g_rf, &[], &mut Store::default(), 0, &ur)
                     .unwrap()
                     .remove(0);
-                let gu = run1(open(p_plan, &s).unwrap().as_mut(), &ui);
+                let gu = common::run_step(open(p_plan, &s).unwrap().as_mut(), &ui);
                 chk(&gu, &wu, wu.len(), (5e-3, 0.9995), "wy_bf16_underflow");
             }
         }
@@ -500,13 +498,13 @@ fn fast_delta_wy_parity() {
         let wo = run_kept(&g_odd, &[], &mut Store::default(), 0, &oi)
             .unwrap()
             .remove(0);
-        let go = run1(open(p_odd.clone(), &s).unwrap().as_mut(), &oi);
+        let go = common::run_step(open(p_odd.clone(), &s).unwrap().as_mut(), &oi);
         chk(&go, &wo, wo.len(), (5e-3, 0.9995), "wy_odd_73");
         oi[3] = Tensor::f32(oi[3].shape.clone(), vec![-40.0f32; oi[3].len()]);
         let wu = run_kept(&g_odd, &[], &mut Store::default(), 0, &oi)
             .unwrap()
             .remove(0);
-        let gu = run1(open(p_odd, &s).unwrap().as_mut(), &oi);
+        let gu = common::run_step(open(p_odd, &s).unwrap().as_mut(), &oi);
         chk(&gu, &wu, wu.len(), (5e-3, 0.9995), "wy_underflow");
     }
 }

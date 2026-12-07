@@ -2,10 +2,11 @@ use tessera_attention as _;
 mod common;
 use tessera_cuda_rocm_attention::{packed_cuda_source, packed_rocm_source};
 use tessera_gpukit::backend::{Backend, picked};
+use tessera_gpukit::platform::Platform;
 use tessera_graph::DimName::{HeadDim, Heads, KvHeads, Rows};
 use tessera_graph::{DType, Dim, EntryKind, Graph, Port, Role, Shape, TensorType};
 use tessera_interp::{Tensor, run};
-use tessera_lower::{Device, lower};
+use tessera_lower::{Device, Settings, lower};
 use tessera_registry::module::bare_bounds;
 use tessera_run::open;
 use tessera_run_device::testing::runs;
@@ -37,8 +38,12 @@ fn packed_graph(heads: u64, kv_heads: u64, width: u64, causal: bool) -> Graph {
     m.finish([(Role::Logits, &out)])
 }
 
-fn mock_gpu(backend: &'static str, arch: &str) -> tessera_gpukit::platform::Platform {
+fn mock_gpu(backend: &'static str, arch: &str) -> Platform {
     common::test_platform(backend, arch, 64 * 1024)
+}
+
+fn probe_platform(settings: &Settings) -> Platform {
+    common::live_platform(settings, &packed_graph(4, 2, 16, true), &[(Rows, 16)])
 }
 
 fn draw_tensor(shape: Vec<usize>, rng: &mut Noise) -> Tensor {
@@ -84,13 +89,10 @@ fn packed_gpu_selection() {
 
 #[test]
 fn packed_gpu_parity() {
-    let Some(backend) = picked() else {
+    let Some(backend) = picked().filter(|b| matches!(b, Backend::Cuda | Backend::Rocm)) else {
         return;
     };
-    if !matches!(backend, Backend::Cuda | Backend::Rocm) {
-        return;
-    }
-    let Some(settings) = runs().into_iter().find(|s| s.gpu() == Some(backend)) else {
+    let Some(settings) = common::live(backend) else {
         return;
     };
     let want_name = match backend {
@@ -98,14 +100,7 @@ fn packed_gpu_parity() {
         Backend::Rocm => "flash_packed_rocm",
         _ => return,
     };
-    let probe = lower(
-        &packed_graph(4, 2, 16, true),
-        0,
-        &[(Rows, 16)],
-        &Device::guess(&settings),
-    )
-    .unwrap();
-    let platform = open(probe, &settings).unwrap().platform();
+    let platform = probe_platform(&settings);
     let dev = Device::guess(&settings).on(platform);
     let mut rng = Noise(12345);
     let cases: &[([usize; 3], &[usize], bool)] = &[
@@ -249,23 +244,10 @@ fn packed_launch_bounds_knobs() {
 
 #[test]
 fn packed_bounds_parity() {
-    let Some(backend) = picked() else {
+    let Some(settings) = common::live(Backend::Cuda) else {
         return;
     };
-    if backend != Backend::Cuda {
-        return;
-    }
-    let Some(settings) = runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)) else {
-        return;
-    };
-    let probe = lower(
-        &packed_graph(4, 2, 16, true),
-        0,
-        &[(Rows, 16)],
-        &Device::guess(&settings),
-    )
-    .unwrap();
-    let platform = open(probe, &settings).unwrap().platform();
+    let platform = probe_platform(&settings);
     let mut rng = Noise(98765);
     type BoundsCase<'a> = ([usize; 3], &'a [usize], bool, [usize; 2]);
     let cases: &[BoundsCase<'_>] = &[

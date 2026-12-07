@@ -5,14 +5,13 @@ use tessera_cuda_rocm_attention as _;
 
 mod common;
 use common::test_platform;
-use tessera_gpukit::backend::{Backend, picked};
+use tessera_gpukit::backend::Backend;
 use tessera_graph::DimName::{Context, HeadDim, Heads, KvHeads, Picks, Rows, Seqs};
 use tessera_graph::{DType, Dim, EntryKind, Graph, Mask, Port, Role, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, Load as Stored};
 use tessera_lower::{Device, Knobs, Pins, Recipe, lower};
 use tessera_run::open;
-use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 use tessera_trace::Model;
 
@@ -135,21 +134,11 @@ fn check_step(
 
 #[test]
 fn picked_decode_cuda_parity() {
-    let Some(settings) = (picked() == Some(Backend::Cuda))
-        .then(|| runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)))
-        .flatten()
-    else {
+    let Some(settings) = common::live(Backend::Cuda) else {
         return;
     };
     let g = picked_kept_graph(2, 256, 16, 2, 256, 32);
-    let probe = lower(
-        &g,
-        0,
-        &[(Context, 128), (Rows, 1)],
-        &Device::guess(&settings),
-    )
-    .unwrap();
-    let plat = open(probe, &settings).unwrap().platform();
+    let plat = common::live_platform(&settings, &g, &[(Context, 128), (Rows, 1)]);
 
     let mut rng = Noise(0x95A0_D256);
     for (kv_form, tol) in [(F32_FORM, 1e-4f32), (BF16_FORM, 2e-2), (FP8_FORM, 6e-2)] {

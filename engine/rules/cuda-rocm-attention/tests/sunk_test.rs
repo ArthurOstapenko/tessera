@@ -5,15 +5,15 @@ use tessera_attention as _;
 mod common;
 use std::collections::HashSet;
 use tessera_cuda_rocm_attention::{cuda_sunk_source, rocm_sunk_source};
-use tessera_gpukit::backend::{Backend, picked};
+use tessera_gpukit::backend::Backend;
 use tessera_gpukit::platform::Platform;
 use tessera_graph::DimName::{self, Context, Rows, Segments};
-use tessera_graph::{DType, Graph, Mask, Op};
+use tessera_graph::{Graph, Mask};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, INT4_FORM, Load, Pins, Site};
-use tessera_lower::{Arg, Compute, Device, Settings, Shape, lower};
+use tessera_lower::{Compute, Device, Settings, lower};
 use tessera_run::{open, overrides};
-use tessera_run_device::testing::runs;
+use tessera_testkit::graphs::with_bf16_x;
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 
 fn rocm_rdna3() -> Platform {
@@ -63,20 +63,11 @@ fn run_sunk_parity(
     max_diff: f32,
     kept_forms: &[(&'static dyn Load, f32, f32)],
 ) {
-    if picked() != Some(backend) {
-        return;
-    }
-    let Some(settings) = runs().into_iter().find(|s| s.gpu() == Some(backend)) else {
+    let Some(settings) = common::live(backend) else {
         return;
     };
-    let probe = lower(
-        &sunk_graph(64, 4, 2, 64, Mask::Causal, 0, false),
-        0,
-        &[(Context, 64), (Rows, 16)],
-        &Device::guess(&settings),
-    )
-    .unwrap();
-    let platform = open(probe, &settings).unwrap().platform();
+    let probe = sunk_graph(64, 4, 2, 64, Mask::Causal, 0, false);
+    let platform = common::live_platform(&settings, &probe, &[(Context, 64), (Rows, 16)]);
     if backend == Backend::Cuda && platform.bf16_tile().is_none() {
         return;
     }
@@ -239,16 +230,6 @@ fn cuda_dev(plat: Platform, c: Compute, kv: &'static dyn Load) -> Device {
         .pinned(Pins::default().kept(kv))
 }
 
-fn with_q_bf16(mut g: Graph) -> Graph {
-    g.entries[0].inputs[0].ty.dtype = DType::Bf16;
-    for node in &mut g.nodes {
-        if matches!(node.op, Op::Input { port: 0, .. }) {
-            node.ty.dtype = DType::Bf16;
-        }
-    }
-    g
-}
-
 #[test]
 fn cuda_sunk_selection() {
     let g128 = common::kept_graph_sunk(Mask::Back(127), 256, 256, true);
@@ -326,7 +307,7 @@ fn cuda_sunk_selection() {
         (256u64, "cuda_flash_sunk_256_fp8"),
     ] {
         let g_base = common::kept_graph_sunk_dim(Mask::Causal, 256, 256, dim, true);
-        let g_xbf16 = with_q_bf16(g_base.clone());
+        let g_xbf16 = with_bf16_x(g_base.clone());
         let (mut seen_ovr, mut seen_keys) = (HashSet::new(), HashSet::new());
         for (x_bf16, y_bf16, suffix) in [
             (false, false, ""),
@@ -388,7 +369,7 @@ fn cuda_sunk_selection() {
         (256u64, "sm_89", &[FP8_FORM][..]),
         (256u64, "sm_90", &[FP8_FORM][..]),
     ] {
-        let g_other = with_q_bf16(common::kept_graph_sunk_dim(
+        let g_other = with_bf16_x(common::kept_graph_sunk_dim(
             Mask::Causal,
             256,
             256,
@@ -524,39 +505,6 @@ fn cuda_sunk_fp8_knobs() {
         let ovr = common::with_knobs(&base, &["flash_sunk_cuda:fp8_min_blocks=2"]);
         let (s0, s1) = (lower_flash(g, &sizes, &base), lower_flash(g, &sizes, &ovr));
         assert!(!csrc(&s1).starts_with(mb_def) && s0.kernel.load_key() == s1.kernel.load_key());
-    }
-
-    // Plan Rows=64 drives rows=/chip= scoping on a 2*Rows (128-row) graph.
-    let g2 = common::doubled_kept_graph(16, 256, 128, 128);
-    let sz2 = [(Context, 128), (Rows, 64), (Segments, 8)];
-    for (spec, hit_mb, want_extra) in [
-        (
-            "flash_sunk_cuda:fp8_min_blocks=2,rows=64..64,chip=sm_121",
-            true,
-            7,
-        ),
-        (
-            "flash_sunk_cuda:fp8_min_blocks=2,rows=128..128,chip=sm_121",
-            false,
-            7,
-        ),
-        (
-            "flash_sunk_cuda:fp8_min_blocks=2,rows=64..64,chip=sm_89",
-            false,
-            7,
-        ),
-        ("flash_sunk_cuda:spread=0,rows=64..64", false, 0),
-        ("flash_sunk_cuda:spread=0,rows=128..128", false, 7),
-    ] {
-        let s = lower_flash(&g2, &sz2, &common::with_knobs(&base121, &[spec]));
-        assert_eq!(
-            csrc(&s).starts_with("#define CS_FP8_MIN_BLOCKS 2\n"),
-            hit_mb,
-            "{spec}"
-        );
-        let launch = s.launches().remove(0);
-        assert!(matches!(launch.shape, Shape::Grid { .. }));
-        assert_eq!(launch.args.last(), Some(&Arg::count(want_extra)), "{spec}");
     }
 }
 

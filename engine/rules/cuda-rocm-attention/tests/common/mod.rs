@@ -1,21 +1,20 @@
 //! Graph builders and knob helpers for attention tests.
+#![allow(dead_code)]
 
-use tessera_gpukit::backend::Backend;
+use tessera_gpukit::backend::{Backend, picked};
 use tessera_gpukit::platform::{Asked, Platform};
 use tessera_graph::DimName::{self, Context, HeadDim, Heads, KvHeads, Rows, Seqs};
 use tessera_graph::{DType, Dim, DimExpr, EntryKind, Graph, Mask, PathSeg, Port, Role, TensorType};
 use tessera_interp::{Tensor, run};
 use tessera_lower::{Device, Limits, Plan, Settings, Source, Step, lower};
 use tessera_run::open;
+use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 use tessera_trace::{Linear, Model, Weights};
 
-#[allow(dead_code)]
 pub const REL_DIM: DimName = DimName::named("RelDim");
-#[allow(dead_code)]
 pub const REL_WIN: DimName = DimName::named("RelWin");
 
-#[allow(dead_code)]
 #[derive(Clone, Copy)]
 pub struct RaggedCase(
     pub u64,
@@ -29,13 +28,11 @@ pub struct RaggedCase(
     pub bool,
 );
 
-#[allow(dead_code)]
 pub fn draw_scaled(shape: Vec<usize>, scale: f32, rng: &mut Noise) -> Tensor {
     let n: usize = shape.iter().product();
     Tensor::f32(shape, (0..n).map(|_| rng.draw() * scale).collect())
 }
 
-#[allow(dead_code)]
 pub fn f32_port(dims: &[DimName]) -> Port {
     Port {
         role: Role::Tokens,
@@ -46,7 +43,6 @@ pub fn f32_port(dims: &[DimName]) -> Port {
     }
 }
 
-#[allow(dead_code)]
 pub fn u32_port(role: Role, dims: &[DimName]) -> Port {
     Port {
         role,
@@ -57,13 +53,11 @@ pub fn u32_port(role: Role, dims: &[DimName]) -> Port {
     }
 }
 
-#[allow(dead_code)]
 pub fn run_step(r: &mut dyn tessera_run::Run, ins: &[Tensor]) -> Tensor {
     let views: Vec<_> = ins.iter().map(Tensor::view).collect();
     r.run(&views).unwrap().remove(0)
 }
 
-#[allow(dead_code)]
 pub fn upload_reversed_tables(runner: &mut dyn tessera_run::Run, plan: &Plan) {
     for slot in [plan.table, plan.index_table].into_iter().flatten() {
         let pages: Vec<u8> = (0..slot.len as u32)
@@ -75,7 +69,6 @@ pub fn upload_reversed_tables(runner: &mut dyn tessera_run::Run, plan: &Plan) {
 }
 
 /// Ragged attention with optional kept KV, sinks, and relative bias.
-#[allow(dead_code)]
 pub fn ragged_graph(c: RaggedCase, kept: bool, rows_cap: u64) -> Graph {
     let RaggedCase(seqs, ctx, heads, kv_heads, width, mask, sink_mode, rel_win, fused_rel) = c;
     let mut dims = vec![
@@ -154,7 +147,6 @@ pub fn ragged_graph(c: RaggedCase, kept: bool, rows_cap: u64) -> Graph {
 }
 
 /// A test GPU of `backend`: CUDA discrete, others integrated.
-#[allow(dead_code)]
 pub fn test_platform(backend: &'static str, arch: &str, group_bytes: usize) -> Platform {
     Platform::new(Asked {
         backend,
@@ -172,20 +164,31 @@ pub fn test_platform(backend: &'static str, arch: &str, group_bytes: usize) -> P
     })
 }
 
+/// The live `backend` GPU settings, if `picked()` names it.
+pub fn live(backend: Backend) -> Option<Settings> {
+    if picked() != Some(backend) {
+        return None;
+    }
+    runs().into_iter().find(|s| s.gpu() == Some(backend))
+}
+
+/// Live GPU platform, read by opening a plan of `g`.
+pub fn live_platform(settings: &Settings, g: &Graph, sizes: &[(DimName, u64)]) -> Platform {
+    let probe = lower(g, 0, sizes, &Device::guess(settings)).unwrap();
+    open(probe, settings).unwrap().platform()
+}
+
 /// Kept-KV attention: append K/V by slot, then attend.
-#[allow(dead_code)]
 pub fn kept_graph(mask: Mask, context: u64, rows: u64) -> Graph {
     kept_graph_sunk(mask, context, rows, false)
 }
 
 /// Kept-KV attention with optional per-row sinks.
-#[allow(dead_code)]
 pub fn kept_graph_sunk(mask: Mask, context: u64, rows: u64, sunk: bool) -> Graph {
     kept_graph_sunk_dim(mask, context, rows, 128, sunk)
 }
 
 /// Kept-KV attention with configurable head dimension and optional sinks.
-#[allow(dead_code)]
 pub fn kept_graph_sunk_dim(mask: Mask, context: u64, rows: u64, dim: u64, sunk: bool) -> Graph {
     kept_graph_seqs(2, mask, context, rows, dim, sunk)
 }
@@ -254,19 +257,16 @@ fn kept_graph_scaled(
 }
 
 /// Kept-KV attention over `seqs` slots.
-#[allow(dead_code)]
 pub fn kept_graph_seqs(s: u64, m: Mask, c: u64, r: u64, d: u64, sunk: bool) -> Graph {
     kept_graph_scaled(s, m, c, r, d, sunk, 1)
 }
 
 /// Kept-KV attention with `2 * Rows` query/KV tokens.
-#[allow(dead_code)]
 pub fn doubled_kept_graph(seqs: u64, ctx: u64, rows: u64, dim: u64) -> Graph {
     kept_graph_scaled(seqs, Mask::Causal, ctx, rows, dim, false, 2)
 }
 
 /// Runs `plan` and the interpreter on `g`: (cosine, max diff).
-#[allow(dead_code)]
 pub fn compare(
     g: &Graph,
     plan: Plan,
@@ -286,7 +286,6 @@ pub fn compare(
 }
 
 /// Fixed backend source text of `src`.
-#[allow(dead_code)]
 pub fn fixed_src(src: Source, be: Backend) -> &'static str {
     match src {
         Source::Fixed { text, .. } => text[be],
@@ -295,7 +294,6 @@ pub fn fixed_src(src: Source, be: Backend) -> &'static str {
 }
 
 /// Clones `base` and parses every knob override in `specs`.
-#[allow(dead_code)]
 pub fn with_knobs(base: &Device, specs: &[&str]) -> Device {
     let mut d = base.clone();
     for s in specs {
@@ -305,7 +303,6 @@ pub fn with_knobs(base: &Device, specs: &[&str]) -> Device {
 }
 
 /// Asserts every invalid knob spec in `specs` fails to parse.
-#[allow(dead_code)]
 pub fn assert_bad_knobs(base: &Device, specs: &[&str]) {
     let mut d = base.clone();
     for s in specs {
@@ -314,7 +311,6 @@ pub fn assert_bad_knobs(base: &Device, specs: &[&str]) {
 }
 
 /// Finds first step matching `rule` and optional kernel `name`.
-#[allow(dead_code)]
 pub fn find_step<'a>(plan: &'a Plan, rule: &str, name: Option<&str>) -> &'a Step {
     plan.steps
         .iter()
@@ -323,7 +319,6 @@ pub fn find_step<'a>(plan: &'a Plan, rule: &str, name: Option<&str>) -> &'a Step
 }
 
 /// Target graph, sizes, device, and step selector for knob tests.
-#[allow(dead_code)]
 pub struct KnobTarget<'a> {
     pub g: &'a Graph,
     pub sizes: &'a [(DimName, u64)],
@@ -333,7 +328,6 @@ pub struct KnobTarget<'a> {
     pub name: Option<&'a str>,
 }
 
-#[allow(dead_code)]
 impl<'a> KnobTarget<'a> {
     pub fn new(
         g: &'a Graph,

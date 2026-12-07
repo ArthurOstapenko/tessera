@@ -8,7 +8,7 @@ use common::{
     RaggedCase as Case, draw_scaled, f32_port, ragged_graph, run_step, test_platform, u32_port,
 };
 use tessera_cuda_rocm_attention::{cuda_decode_source, rocm_decode_source};
-use tessera_gpukit::backend::{Backend, picked};
+use tessera_gpukit::backend::Backend;
 use tessera_gpukit::platform::Platform;
 use tessera_graph::DimName::{self, Context, HeadDim, Heads, KvHeads, Rows, Seqs};
 use tessera_graph::{Act, Dim, EntryKind, Graph, Mask, Role};
@@ -16,7 +16,6 @@ use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{BF16_FORM, FP8_FORM, INT4_FORM};
 use tessera_lower::{Compute, Device, Pins, Settings, Source, Step, lower};
 use tessera_run::open;
-use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 use tessera_trace::Model;
 
@@ -280,19 +279,9 @@ fn rocm_decode_selection() {
 }
 
 fn gpu_live(backend: Backend) -> Option<(Settings, Platform)> {
-    if picked() != Some(backend) {
-        return None;
-    }
-    let settings = runs().into_iter().find(|s| s.gpu() == Some(backend))?;
-    let c = Case(1, 64, 4, 2, 64, Mask::Causal, 0, 0, false);
-    let probe = lower(
-        &decode_graph(c, false),
-        0,
-        &[(Context, 64), (Rows, 1)],
-        &Device::guess(&settings),
-    )
-    .unwrap();
-    let platform = open(probe, &settings).unwrap().platform();
+    let settings = common::live(backend)?;
+    let g = decode_graph(Case(1, 64, 4, 2, 64, Mask::Causal, 0, 0, false), false);
+    let platform = common::live_platform(&settings, &g, &[(Context, 64), (Rows, 1)]);
     Some((settings, platform))
 }
 

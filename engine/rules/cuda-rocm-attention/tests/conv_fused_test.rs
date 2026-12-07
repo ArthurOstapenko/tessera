@@ -5,14 +5,14 @@ use tessera_cuda_rocm_attention as _;
 
 mod common;
 
-use tessera_gpukit::backend::{Backend, picked};
+use tessera_gpukit::backend::Backend;
 use tessera_graph::DimName::{Hidden, Rows, Seqs};
 use tessera_graph::{Act, DType, Dim, DimExpr, Graph, PathSeg, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::BF16_FORM;
 use tessera_lower::{COMMIT, Device, PEEK, Pins, Platform, Shape, Source, lower};
 use tessera_run::{Run, open};
-use tessera_run_device::testing::{host, runs};
+use tessera_run_device::testing::host;
 use tessera_testkit::{Noise, max_abs_diff};
 use tessera_trace::{EntryKind, Model, Port, Role};
 
@@ -86,17 +86,6 @@ fn as_f32(t: &Tensor) -> Vec<f32> {
     } else {
         t.floats().unwrap().to_vec()
     }
-}
-
-fn cuda_run() -> Option<tessera_lower::Settings> {
-    (picked() == Some(Backend::Cuda))
-        .then(|| runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)))
-        .flatten()
-}
-
-fn run1(r: &mut dyn Run, inp: &[Tensor]) -> Tensor {
-    let vs: Vec<_> = inp.iter().map(Tensor::view).collect();
-    r.run(&vs).unwrap().remove(0)
 }
 
 fn make_inputs(at: &[(u32, u32)], c: &Case, rng: &mut Noise) -> Vec<Tensor> {
@@ -229,7 +218,9 @@ fn row1_lowering_and_guards() {
 
 #[test]
 fn fused_live_parity() {
-    let Some(settings) = cuda_run() else { return };
+    let Some(settings) = common::live(Backend::Cuda) else {
+        return;
+    };
     let sc = Some(128f32.sqrt().recip());
     let cases = [
         Case(256, 4, 1, 0, None, false),
@@ -311,7 +302,7 @@ fn fused_live_parity() {
                 let inp = make_inputs(batch, c, &mut rng);
                 let want = run_kept(&g, static_w.as_slice(), &mut store, 0, &inp).unwrap();
                 let diff = max_abs_diff(
-                    &as_f32(&run1(runner.as_mut(), &inp)),
+                    &as_f32(&common::run_step(runner.as_mut(), &inp)),
                     want[0].floats().unwrap(),
                 );
                 assert!(
@@ -327,7 +318,9 @@ fn fused_live_parity() {
 
 #[test]
 fn fused_peek_commit() {
-    let Some(settings) = cuda_run() else { return };
+    let Some(settings) = common::live(Backend::Cuda) else {
+        return;
+    };
     let c = Case(256, 4, 1, 128, Some(128f32.sqrt().recip()), false);
     for io_bf16 in [false, true] {
         let g = build_graph_io(&c, None, io_bf16);
@@ -342,7 +335,7 @@ fn fused_peek_commit() {
             for pos in 0..3u32 {
                 let inp = make_inputs(&[(0, pos)], &c, &mut rng);
                 let want = run_kept(&g, &[], &mut store, 0, &inp).unwrap();
-                let got = run1(runner.as_mut(), &inp);
+                let got = common::run_step(runner.as_mut(), &inp);
                 assert!(max_abs_diff(&as_f32(&got), want[0].floats().unwrap()) < tol);
             }
             runner.replan(&pp).unwrap();
@@ -369,7 +362,7 @@ fn fused_peek_commit() {
             let nxt = make_inputs(&[(0, 3 + keep)], &c, &mut rng);
             let want = run_kept(&g, &[], &mut store, 0, &nxt).unwrap();
             let diff = max_abs_diff(
-                &as_f32(&run1(runner.as_mut(), &nxt)),
+                &as_f32(&common::run_step(runner.as_mut(), &nxt)),
                 want[0].floats().unwrap(),
             );
             assert!(diff < tol, "io={io_bf16} rows={rows} diff={diff:e}");
@@ -379,7 +372,9 @@ fn fused_peek_commit() {
 
 #[test]
 fn row1_large_scale_finite() {
-    let Some(s) = cuda_run() else { return };
+    let Some(s) = common::live(Backend::Cuda) else {
+        return;
+    };
     let c = Case(256, 4, 1, 128, Some(3e38), false);
     let g = build_graph_io(&c, None, false);
     let plan = lower(&g, 0, &[(Seqs, 6), (Rows, 1)], &Device::guess(&s)).unwrap();
@@ -395,7 +390,7 @@ fn row1_large_scale_finite() {
         Tensor::u32(vec![1], vec![0]),
     ];
     let want = run_kept(&g, &[], &mut Store::default(), 0, &inp).unwrap();
-    let got = run1(open(plan, &s).unwrap().as_mut(), &inp);
+    let got = common::run_step(open(plan, &s).unwrap().as_mut(), &inp);
     let (gv, wv) = (got.floats().unwrap(), want[0].floats().unwrap());
     assert!(gv.iter().all(|v| v.is_finite()), "got {:?}", &gv[..4]);
     let rel = gv
@@ -498,7 +493,9 @@ fn tri_selection() {
 
 #[test]
 fn tri_parity() {
-    let Some(s) = cuda_run() else { return };
+    let Some(s) = common::live(Backend::Cuda) else {
+        return;
+    };
     let mut rng = Noise(0xC047_3333);
     let s1 = [(0, 0), (0, 1), (0, 2), (1, 0), (0, 3), (1, 1)];
     let mut batches: Vec<&[(u32, u32)]> = s1.chunks(1).collect();
