@@ -4,8 +4,15 @@
 mod gumbel_test;
 
 use crate::sample::{
-    Sampler, Sampling, ThinkPhase, argmax, filter_top, fixed, fixed_scale, weight,
+    Sampler, Sampling, ThinkPhase, Weights, argmax, filter_top, fixed, fixed_scale, weight,
 };
+
+impl Weights {
+    /// Kept `(id, fixed_weight)` pairs in id order.
+    pub fn fixed_weights(&self) -> impl Iterator<Item = (u32, u64)> + '_ {
+        self.cands.iter().map(|&(id, w)| (id, fixed(w, self.scale)))
+    }
+}
 
 const PHILOX_M0: u32 = 0xD251_1F53;
 const PHILOX_M1: u32 = 0xCD9E_8D57;
@@ -183,7 +190,7 @@ fn draw_logits(
                 scratch.extend_from_slice(&logits[slot * vocab..(slot + 1) * vocab]);
                 let id = sampler
                     .weights(scratch, None, &[])
-                    .draw_gumbel(k.seed, k.pos + slot as u64);
+                    .draw_gumbel(k.seed, k.pos.wrapping_add(slot as u64));
                 sampler.saw(&[id]);
                 out.push(id);
                 if markov_greedy.is_some_and(|g| id != g[slot]) {
@@ -296,7 +303,7 @@ fn pick_lattice_slot(
         });
     }
     let scale = fixed_scale(kept.len().max(1));
-    let pos = key.pos + slot as u64;
+    let pos = key.pos.wrapping_add(slot as u64);
     let mut best_id = kept[0].0;
     let mut best_score = f64::NEG_INFINITY;
     let mut found = false;

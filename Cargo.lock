@@ -3425,6 +3425,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "tessera-speculate-tree"
+version = "0.1.0"
+dependencies = [
+ "tessera-engine-hooks",
+ "thiserror",
+]
+
+[[package]]
 name = "tessera-sprite-module"
 version = "0.1.0"
 dependencies = [
