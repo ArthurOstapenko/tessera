@@ -10,6 +10,7 @@ using namespace tessera;
 namespace {
 
 constexpr u32 RDL_THREADS = 128u;
+constexpr u32 RDL_NG_THREADS = 256u;
 constexpr u32 RDL_CHUNK = 8u;
 constexpr u32 RDL_DEC_MAX = 16u;
 
@@ -230,28 +231,35 @@ TESSERA_FN void rdl_chunk_body(
     __launch_bounds__(RDL_THREADS) __attribute__((amdgpu_waves_per_eu(ROCM_DELTA_WAVES, 16)))
 #define RDL_BOUNDS \
     __launch_bounds__(RDL_THREADS) __attribute__((amdgpu_waves_per_eu(ROCM_DELTA_WAVES, 16)))
+#define RDL_NG_BOUNDS \
+    __launch_bounds__(RDL_NG_THREADS) __attribute__((amdgpu_waves_per_eu(ROCM_DELTA_WAVES, 16)))
 #else
 #define RDL_BOUNDS_MIN(MINW) \
     __launch_bounds__(RDL_THREADS) __attribute__((amdgpu_waves_per_eu(MINW, 16)))
 #define RDL_BOUNDS __launch_bounds__(RDL_THREADS)
+#define RDL_NG_BOUNDS __launch_bounds__(RDL_NG_THREADS)
 #endif
 
-// Coalesced float4 decode kernel for 128-wide keys (rows <= 16).
-extern "C" __global__ RDL_BOUNDS_MIN(2) void rocm_delta_dec_128(
+// Coalesced float4 decode body for 128-wide keys with optional norm+gate.
+template <bool FUSE_NG>
+TESSERA_FN void rdl_dec128_body(
     const float* q, const float* k, const float* v, const float* decay, const float* rate,
-    const u32* slots, const u32* positions, const float* state, float* out, float* keep,
-    float scale, u32 seqs, u32 heads, u32 kv_heads, u32 width, u32 rows, u32 store) {
+    const u32* slots, const u32* positions, const float* state, const void* w_norm,
+    const float* z_gate, float* out, float* keep, float scale, u32 seqs, u32 heads, u32 kv_heads,
+    u32 width, u32 rows, u32 store, float eps, u32 ng_flags) {
+    constexpr u32 NW = FUSE_NG ? 8u : 4u;
     __shared__ u32 sm_r[RDL_DEC_MAX];
     __shared__ u32 sm_pos[RDL_DEC_MAX];
     __shared__ float sm_fade[RDL_DEC_MAX];
     __shared__ float sm_rate[RDL_DEC_MAX];
     alignas(16) __shared__ float sm_k[RDL_DEC_MAX][128];
     alignas(16) __shared__ float sm_q[RDL_DEC_MAX][128];
+    __shared__ float sm_ss[FUSE_NG ? 8u : 1u];
     __shared__ u32 sm_cnt;
 
-    u32 j_tiles = (width + 63u) >> 6u;
-    u32 j_tile = blockIdx.x % j_tiles;
-    u32 sh = blockIdx.x / j_tiles;
+    u32 j_tiles = FUSE_NG ? 1u : ((width + 63u) >> 6u);
+    u32 j_tile = FUSE_NG ? 0u : (blockIdx.x % j_tiles);
+    u32 sh = FUSE_NG ? blockIdx.x : (blockIdx.x / j_tiles);
     u32 s = sh / heads;
     u32 h = sh % heads;
     if (s >= seqs || rows == 0u) return;
@@ -278,7 +286,7 @@ extern "C" __global__ RDL_BOUNDS_MIN(2) void rocm_delta_dec_128(
         sm_fade[tid] = expf(decay[rh]);
         sm_rate[tid] = rate[rh];
     }
-    for (u32 c = sg; c < cnt; c += 4u) {
+    for (u32 c = sg; c < cnt; c += NW) {
         u64 kq_off = u64(sm_r[c] * kv_heads + kh) * 128ull + u64(lane * 4u);
         *reinterpret_cast<float4*>(&sm_k[c][lane * 4u]) =
             *reinterpret_cast<const float4*>(k + kq_off);
@@ -305,6 +313,22 @@ extern "C" __global__ RDL_BOUNDS_MIN(2) void rocm_delta_dec_128(
             }
         }
     }
+    float4 w4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    bool silu = false;
+    if constexpr (FUSE_NG) {
+        silu = (ng_flags & 1u) != 0u;
+        bool w_bf16 = (ng_flags & 2u) != 0u;
+        if (i_part == 0u) {
+            if (w_bf16) {
+                uint2 wb = *reinterpret_cast<const uint2*>(static_cast<const u16*>(w_norm) + j_col);
+                w4 = make_float4(__uint_as_float(wb.x << 16u), __uint_as_float(wb.x & 0xFFFF0000u),
+                                 __uint_as_float(wb.y << 16u),
+                                 __uint_as_float(wb.y & 0xFFFF0000u));
+            } else {
+                w4 = *reinterpret_cast<const float4*>(static_cast<const float*>(w_norm) + j_col);
+            }
+        }
+    }
     prim::block_sync();
 
     if (!active_j) return;
@@ -318,13 +342,39 @@ extern "C" __global__ RDL_BOUNDS_MIN(2) void rocm_delta_dec_128(
             for (u32 u = 0u; u < 16u; u++) S[u] = V4{};
         }
         u64 vo = u64(r * heads + h) * u64(width) + u64(j_col);
-        if (pos == prev) {
-            if (i_part == 0u) *reinterpret_cast<V4*>(out + vo) = last4;
-        } else {
+        if (pos != prev) {
             V4 v4 = *reinterpret_cast<const V4*>(v + vo);
             last4 = rdl_step<16u, 4u>(
                 S, &sm_k[c][i_base], &sm_q[c][i_base], v4, sm_fade[c], sm_rate[c], scale);
             prev = pos;
+        }
+        if constexpr (FUSE_NG) {
+            if (i_part == 0u) {
+                float ss = last4.v[0] * last4.v[0] + last4.v[1] * last4.v[1] +
+                           last4.v[2] * last4.v[2] + last4.v[3] * last4.v[3];
+                ss += prim::wave_xor_f32(ss, 1u);
+                ss += prim::wave_xor_f32(ss, 2u);
+                if (lane == 0u) sm_ss[sg] = ss;
+            }
+            prim::block_sync();
+            if (i_part == 0u) {
+                float tot = (sm_ss[0] + sm_ss[1]) + (sm_ss[2] + sm_ss[3]) +
+                            (sm_ss[4] + sm_ss[5]) + (sm_ss[6] + sm_ss[7]);
+                float inv = rsqrtf(tot * (1.0f / 128.0f) + eps);
+                float4 z4 = *reinterpret_cast<const float4*>(z_gate + vo);
+                auto gate = [&](float zv) {
+                    float sgv = 1.0f / (1.0f + expf(-zv));
+                    return silu ? (zv * sgv) : sgv;
+                };
+                V4 o4;
+                o4.v[0] = last4.v[0] * inv * w4.x * gate(z4.x);
+                o4.v[1] = last4.v[1] * inv * w4.y * gate(z4.y);
+                o4.v[2] = last4.v[2] * inv * w4.z * gate(z4.z);
+                o4.v[3] = last4.v[3] * inv * w4.w * gate(z4.w);
+                *reinterpret_cast<V4*>(out + vo) = o4;
+            }
+            if (c + 1u < cnt) prim::block_sync();
+        } else {
             if (i_part == 0u) *reinterpret_cast<V4*>(out + vo) = last4;
         }
     }
@@ -335,6 +385,27 @@ extern "C" __global__ RDL_BOUNDS_MIN(2) void rocm_delta_dec_128(
         *reinterpret_cast<V4*>(
             keep + state_base + u64(i_base + u) * u64(width) + u64(j_col)) = S[u];
     }
+}
+
+// Coalesced float4 decode kernel for 128-wide keys (rows <= 16).
+extern "C" __global__ RDL_BOUNDS_MIN(2) void rocm_delta_dec_128(
+    const float* q, const float* k, const float* v, const float* decay, const float* rate,
+    const u32* slots, const u32* positions, const float* state, float* out, float* keep,
+    float scale, u32 seqs, u32 heads, u32 kv_heads, u32 width, u32 rows, u32 store) {
+    rdl_dec128_body<false>(
+        q, k, v, decay, rate, slots, positions, state, nullptr, nullptr, out, keep, scale, seqs,
+        heads, kv_heads, width, rows, store, 0.0f, 0u);
+}
+
+// Fused 128-wide decode delta recurrence with RMSNorm and gate.
+extern "C" __global__ RDL_NG_BOUNDS void rocm_delta_ng128(
+    const float* q, const float* k, const float* v, const float* decay, const float* rate,
+    const u32* slots, const u32* positions, const float* state, const void* w_norm,
+    const float* z_gate, float* out, float* keep, float scale, u32 seqs, u32 heads, u32 kv_heads,
+    u32 width, u32 rows, u32 store, float eps, u32 ng_flags) {
+    rdl_dec128_body<true>(
+        q, k, v, decay, rate, slots, positions, state, w_norm, z_gate, out, keep, scale, seqs,
+        heads, kv_heads, width, rows, store, eps, ng_flags);
 }
 
 extern "C" __global__ RDL_BOUNDS_MIN(3) void rocm_delta_128(
