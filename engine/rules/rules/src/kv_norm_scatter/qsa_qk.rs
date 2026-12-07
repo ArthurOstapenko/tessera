@@ -116,7 +116,10 @@ pub(super) fn build_scatter(
     } else {
         0
     };
-    if require_cached && chunks == 0 {
+    if (require_cached || out_form.name() == "int4_g32") && chunks == 0 {
+        return None;
+    }
+    if out_form.name() == "int4_g32" && (tree.lanes != 32 || !head_width.is_multiple_of(32)) {
         return None;
     }
     let rr = resolve_rope(rope, head_width, lane_cap, chunks, tree.lanes)?;

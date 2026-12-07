@@ -4,9 +4,9 @@ mod scope;
 use tessera_rules as _;
 
 use tessera_graph::DimName::{Context, HeadDim, Heads, KvHeads, Rows, Seqs};
-use tessera_graph::{DType, Dim, DimExpr, Graph, Pairs, Role, Size, TensorType};
+use tessera_graph::{DType, Dim, DimExpr, Graph, Pairs, Role, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
-use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, Load as Stored};
+use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, INT4_FORM, Load as Stored};
 use tessera_lower::{Compute, Device, Pins, View, lower};
 use tessera_run::{Run, open};
 use tessera_run_device::testing::runs;
@@ -54,33 +54,14 @@ fn partial_rope(
 }
 
 fn scatter_graph(q_heads: u64, heads: u64, dim: u64, window: Option<u64>, mode: Mode) -> Graph {
-    let dims = vec![
-        Dim {
-            name: Seqs,
-            size: Size::Fixed(2),
-        },
-        Dim {
-            name: Context,
-            size: Size::Bounded(32),
-        },
-        Dim {
-            name: Heads,
-            size: Size::Fixed(q_heads),
-        },
-        Dim {
-            name: KvHeads,
-            size: Size::Fixed(heads),
-        },
-        Dim {
-            name: HeadDim,
-            size: Size::Fixed(dim),
-        },
-        Dim {
-            name: Rows,
-            size: Size::Bounded(32),
-        },
-    ];
-    let m = Model::new(dims);
+    let m = Model::new(vec![
+        Dim::fixed(Seqs, 2),
+        Dim::bounded(Context, 32),
+        Dim::fixed(Heads, q_heads),
+        Dim::fixed(KvHeads, heads),
+        Dim::fixed(HeadDim, dim),
+        Dim::bounded(Rows, 32),
+    ]);
     let q_dim_expr = match mode {
         Mode::QkvZeroCenteredPartial {
             strided_q: true, ..
@@ -444,7 +425,7 @@ fn kv_partial_rope_matches() {
             &mut draws,
         );
     }
-    // Verify default lowering (without favoring) picks qkv_rope_scatter on CUDA sm_120.
+    // Verify default lowering picks qkv_rope_scatter on CUDA and ROCm int4_g32.
     let g = scatter_graph(
         16,
         2,
@@ -455,25 +436,71 @@ fn kv_partial_rope_matches() {
             sections: [11, 11, 10],
         },
     );
-    let mut cuda = tessera_lower::Platform::assumed(tessera_lower::Limits::assumed());
-    cuda.backend = "cuda".into();
-    cuda.arch = "sm_120".into();
-    cuda.units = 170;
-    cuda.bandwidth = 1792e9;
-    let dev = Device::default()
-        .on(cuda)
-        .pinned(Pins::all(BF16_FORM).activations(F32_FORM).kept(BF16_FORM));
-    let plan = lower(&g, 0, &[(Context, 32), (Rows, 1)], &dev).unwrap();
-    assert!(
-        plan.steps
-            .iter()
-            .any(|s| s.kernel.name() == "qkv_rope_scatter"),
-        "expected qkv_rope_scatter in {:?}",
-        plan.steps
-            .iter()
-            .map(|s| (s.rule, s.kernel.name()))
-            .collect::<Vec<_>>()
-    );
+    for (be, arch, units, bw, kv) in [
+        ("cuda", "sm_120", 170, 1792e9, BF16_FORM),
+        ("rocm", "gfx1151", 40, 256e9, INT4_FORM),
+    ] {
+        let mut p = tessera_lower::Platform::assumed(tessera_lower::Limits::assumed());
+        (p.backend, p.arch, p.limits.lanes, p.units, p.bandwidth) =
+            (be.into(), arch.into(), 32, units, bw);
+        let dev = Device::default()
+            .on(p)
+            .pinned(Pins::all(BF16_FORM).activations(F32_FORM).kept(kv));
+        let plan = lower(&g, 0, &[(Context, 32), (Rows, 1)], &dev).unwrap();
+        let want_f = if kv.name() == "int4" {
+            "int4_g32"
+        } else {
+            "bf16"
+        };
+        assert!(
+            plan.steps.iter().any(|s| {
+                s.kernel.name() == "qkv_rope_scatter" && s.write.form.name() == want_f
+            })
+        );
+    }
+    if let Some(settings) = runs()
+        .into_iter()
+        .find(|s| s.gpu() == Some(tessera_gpukit::backend::Backend::Rocm))
+    {
+        let fdev = Device::guess(&settings)
+            .with_compute(Compute::Exact)
+            .pinned(Pins::all(F32_FORM).kept(INT4_FORM))
+            .favoring("kv_norm_scatter");
+        let fplan = lower(&g, 0, &[(Context, 32), (Rows, 4)], &fdev).unwrap();
+        let uplan = lower(
+            &g,
+            0,
+            &[(Context, 32), (Rows, 4)],
+            &fdev.without("kv_norm_scatter"),
+        )
+        .unwrap();
+        let (mut fr, mut ur) = (
+            open(fplan, &settings).unwrap(),
+            open(uplan, &settings).unwrap(),
+        );
+        let mut mk = |s: &[usize], k: f32| {
+            Tensor::f32(
+                s.to_vec(),
+                (0..s.iter().product()).map(|_| k * draws.draw()).collect(),
+            )
+        };
+        let ins = [
+            mk(&[4, 16, 512], 1.0),
+            mk(&[4, 2, 256], 1.0),
+            mk(&[4, 2, 256], 1.0),
+            mk(&[256], 0.1),
+            mk(&[256], 0.1),
+            Tensor::u32(vec![4], vec![0, 0, 1, 1]),
+            Tensor::u32(vec![4], vec![0, 1, 0, 1]),
+            Tensor::u32(vec![4, 3], vec![0, 3, 1, 1, 4, 3, 0, 3, 1, 1, 4, 3]),
+        ];
+        let views: Vec<View> = ins.iter().map(Tensor::view).collect();
+        let off = max_abs_diff(
+            fr.run(&views).unwrap().remove(0).floats().unwrap(),
+            ur.run(&views).unwrap().remove(0).floats().unwrap(),
+        );
+        assert!(off < 1e-4, "int4_g32 fused vs unfused off={off:e}");
+    }
 }
 
 fn qsa_indexer_graph() -> Graph {
@@ -486,21 +513,16 @@ fn qsa_indexer_graph() -> Graph {
         vec![DimExpr::from(Seqs), Context.into(), 128u64.into()],
         DType::F32,
     ));
+    let tp = |d: Vec<DimExpr>| Port {
+        role: Role::Tokens,
+        ty: TensorType::new(d, DType::F32),
+    };
     let ins = m.entry_many(
         EntryKind::Step,
         &[
-            Port {
-                role: Role::Tokens,
-                ty: TensorType::new(vec![DimExpr::from(Rows), 640u64.into()], DType::F32),
-            },
-            Port {
-                role: Role::Tokens,
-                ty: TensorType::new(vec![128u64.into()], DType::F32),
-            },
-            Port {
-                role: Role::Tokens,
-                ty: TensorType::new(vec![128u64.into()], DType::F32),
-            },
+            tp(vec![Rows.into(), 640u64.into()]),
+            tp(vec![128u64.into()]),
+            tp(vec![128u64.into()]),
             Port {
                 role: Role::Slots,
                 ty: TensorType::new([Rows], DType::U32),
@@ -511,7 +533,7 @@ fn qsa_indexer_graph() -> Graph {
             },
             Port {
                 role: Role::Positions,
-                ty: TensorType::new(vec![DimExpr::from(Rows), 3u64.into()], DType::U32),
+                ty: TensorType::new(vec![Rows.into(), 3u64.into()], DType::U32),
             },
         ],
     );
@@ -546,34 +568,28 @@ fn qsa_indexer_graph() -> Graph {
 fn qsa_qk_scatter_matches() {
     let g = qsa_indexer_graph();
     let mut plat = tessera_lower::Platform::assumed(tessera_lower::Limits::assumed());
-    plat.backend = "cuda".into();
-    plat.arch = "sm_120".into();
-    plat.units = 170;
-    plat.bandwidth = 1792e9;
+    (plat.backend, plat.arch, plat.units, plat.bandwidth) =
+        ("cuda".into(), "sm_120".into(), 170, 1792e9);
     let dev = Device::default()
         .on(plat)
         .pinned(Pins::all(BF16_FORM).activations(F32_FORM).kept(BF16_FORM));
-    let plan = lower(&g, 0, &[(Context, 32), (Rows, 1)], &dev).unwrap();
-    assert!(
-        plan.steps
+    let has_qk = |p: &tessera_lower::Plan| {
+        p.steps
             .iter()
-            .any(|s| s.kernel.entry().starts_with("plan_qk_rope_half_scatter")),
-        "expected plan_qk_rope_half_scatter in {:?}",
-        plan.steps
-            .iter()
-            .map(|s| (s.rule, s.kernel.entry()))
-            .collect::<Vec<_>>()
-    );
+            .any(|s| s.kernel.entry().starts_with("plan_qk_rope_half_scatter"))
+    };
+    assert!(has_qk(
+        &lower(&g, 0, &[(Context, 32), (Rows, 1)], &dev).unwrap()
+    ));
 
     let mut draws = Noise(0x05A9_4128);
-    let q_w = Tensor::f32(
-        vec![128],
-        (0..128).map(|_| 0.4 + draws.draw() * 0.2).collect(),
-    );
-    let k_w = Tensor::f32(
-        vec![128],
-        (0..128).map(|_| 0.4 + draws.draw() * 0.2).collect(),
-    );
+    let mut mk_w = || {
+        Tensor::f32(
+            vec![128],
+            (0..128).map(|_| 0.4 + draws.draw() * 0.2).collect(),
+        )
+    };
+    let (q_w, k_w) = (mk_w(), mk_w());
     let batches = [
         (vec![0u32, 0, 0], vec![0u32, 1, 2]),
         (vec![0u32], vec![3u32]),
@@ -599,18 +615,7 @@ fn qsa_qk_scatter_matches() {
                 .with_compute(Compute::Exact)
                 .pinned(Pins::all(F32_FORM).kept(F32_FORM));
             let plan = lower(&g, 0, &[(Context, 32), (Rows, n as u64)], &dev).unwrap();
-            if settings.gpu().is_some() {
-                assert!(
-                    plan.steps
-                        .iter()
-                        .any(|s| s.kernel.entry().starts_with("plan_qk_rope_half_scatter")),
-                    "expected plan_qk_rope_half_scatter in {:?}",
-                    plan.steps
-                        .iter()
-                        .map(|s| s.kernel.entry())
-                        .collect::<Vec<_>>()
-                );
-            }
+            assert!(settings.gpu().is_none() || has_qk(&plan));
             if let Some(r) = runner.as_mut() {
                 r.replan(&plan).unwrap();
             } else {

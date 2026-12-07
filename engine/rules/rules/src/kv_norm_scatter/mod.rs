@@ -199,68 +199,40 @@ fn norm_scatter_body(k: &KvNormScatter) -> tessera_codegen::ir::Body {
     let lanes = k.lanes as u32;
     let qkv = k.qkv();
     let has_mrope = k.has_mrope();
+    let out_int4 = k.out_form.name() == "int4_g32";
+    let ir_out = if out_int4 { F32_FORM } else { k.out_form };
+    macro_rules! call_ir {
+        ($w:expr, $c:expr) => {
+            kv_norm_scatter_ir::<$w, $c>(
+                lanes,
+                k.is_clip,
+                k.weighted,
+                k.zero_centered,
+                has_mrope,
+                qkv,
+                k.k_plain,
+                k.rope_mode,
+                k.rope_xor,
+                out_int4,
+                k.x_form,
+                k.w_form,
+                ir_out,
+                k.q_form,
+            )
+        };
+    }
     let mut raw = match (k.vec, k.chunks()) {
-        (1, _) => kv_norm_scatter_ir::<1, 0>(
-            lanes,
-            k.is_clip,
-            k.weighted,
-            k.zero_centered,
-            has_mrope,
-            qkv,
-            k.k_plain,
-            k.rope_mode,
-            k.rope_xor,
-            k.x_form,
-            k.w_form,
-            k.out_form,
-            k.q_form,
-        ),
-        (_, 1) => kv_norm_scatter_ir::<WIDE, 1>(
-            lanes,
-            k.is_clip,
-            k.weighted,
-            k.zero_centered,
-            has_mrope,
-            qkv,
-            k.k_plain,
-            k.rope_mode,
-            k.rope_xor,
-            k.x_form,
-            k.w_form,
-            k.out_form,
-            k.q_form,
-        ),
-        (_, 2) => kv_norm_scatter_ir::<WIDE, 2>(
-            lanes,
-            k.is_clip,
-            k.weighted,
-            k.zero_centered,
-            has_mrope,
-            qkv,
-            k.k_plain,
-            k.rope_mode,
-            k.rope_xor,
-            k.x_form,
-            k.w_form,
-            k.out_form,
-            k.q_form,
-        ),
-        (_, _) => kv_norm_scatter_ir::<WIDE, 0>(
-            lanes,
-            k.is_clip,
-            k.weighted,
-            k.zero_centered,
-            has_mrope,
-            qkv,
-            k.k_plain,
-            k.rope_mode,
-            k.rope_xor,
-            k.x_form,
-            k.w_form,
-            k.out_form,
-            k.q_form,
-        ),
+        (1, _) => call_ir!(1, 0),
+        (_, 1) => call_ir!(WIDE, 1),
+        (_, 2) => call_ir!(WIDE, 2),
+        (_, _) => call_ir!(WIDE, 0),
     };
+    if out_int4 {
+        raw.params.retain(|p| !matches!(p.name(), "out" | "k_out"));
+    } else {
+        raw.params
+            .retain(|p| !matches!(p.name(), "out_b" | "k_out_b"));
+    }
     if !has_mrope {
         raw.params
             .retain(|p| !matches!(p.name(), "mrope" | "mrope_s1" | "mrope_s2"));
@@ -272,13 +244,13 @@ fn norm_scatter_body(k: &KvNormScatter) -> tessera_codegen::ir::Body {
         raw.params.retain(|p| {
             !matches!(
                 p.name(),
-                "q_in" | "v_in" | "q_w" | "k_out" | "q_out" | "q_heads" | "q_stride"
+                "q_in" | "v_in" | "q_w" | "k_out" | "k_out_b" | "q_out" | "q_heads" | "q_stride"
             )
         });
     }
     if k.k_plain {
         raw.params
-            .retain(|p| !matches!(p.name(), "x" | "w" | "k_out"));
+            .retain(|p| !matches!(p.name(), "x" | "w" | "k_out" | "k_out_b"));
     } else {
         raw.params
             .retain(|p| !matches!(p.name(), "q_row_stride" | "v_row_stride" | "v_offset"));
@@ -646,6 +618,16 @@ fn match_norm(tree: &Tree, id: T, allow_clip: bool) -> Option<NormMatch> {
     }
 }
 
+fn kept_out_form(form: &'static dyn Stored) -> Option<&'static dyn Stored> {
+    if form.name() == "int4_g32" {
+        Some(form)
+    } else if qsa_qk::float_ok(form.dtype()) {
+        Some(writable(form))
+    } else {
+        None
+    }
+}
+
 fn find_site(tree: &Tree, at: T) -> Option<(KvNormScatter, Vec<Read>)> {
     let node = tree.node(at);
     let Term::Op(Op::Append(index)) = node.term else {
@@ -683,9 +665,10 @@ fn find_site(tree: &Tree, at: T) -> Option<(KvNormScatter, Vec<Read>)> {
     if tree.elements(input_id) != tok_rows * total_width {
         return None;
     }
-    if !qsa_qk::float_ok(in_node.form.dtype()) || !qsa_qk::float_ok(node.form.dtype()) {
+    if !qsa_qk::float_ok(in_node.form.dtype()) {
         return None;
     }
+    let out_form = kept_out_form(node.form)?;
     qsa_qk::build_scatter(
         tree,
         false,
@@ -699,7 +682,7 @@ fn find_site(tree: &Tree, at: T) -> Option<(KvNormScatter, Vec<Read>)> {
         &nm,
         rope,
         plain(in_node.form),
-        writable(node.form),
+        out_form,
         F32_FORM,
         [input_id, slots, positions],
     )
@@ -762,7 +745,7 @@ fn find_qkv_site(tree: &Tree, at: T) -> Option<Draft> {
         || v_node.shape[0] != k.slots
         || tree.is_sparse_kept(v_index) != k.sparse
         || v_node.shape[2..].iter().product::<usize>() != k.total_width
-        || writable(v_node.form).name() != k.out_form.name()
+        || kept_out_form(v_node.form).map(|f| f.name()) != Some(k.out_form.name())
     {
         return None;
     }
