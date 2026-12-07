@@ -451,7 +451,9 @@ where
                 anchor = chunk[take_n - 1];
                 continue;
             }
-            let speculate = guided.as_ref().is_none_or(|g| g.can_speculate(target));
+            let speculate = guided
+                .as_ref()
+                .is_none_or(|g| g.can_speculate(target, sampling));
             let draft_rem = if speculate {
                 remaining
             } else if remaining > 1 {
@@ -475,6 +477,7 @@ where
                     &request.stop,
                     min_left,
                     ban_stop,
+                    sampling,
                 ),
                 None => WalkPlan::unguided(drafts.unwrap_or_default()),
             };

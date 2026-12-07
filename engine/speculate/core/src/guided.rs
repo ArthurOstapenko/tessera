@@ -182,8 +182,10 @@ impl GuidedSeq {
     }
 
     /// Whether the guide can speculate drafts on `target` now.
-    pub fn can_speculate(&self, target: &dyn Hooks) -> bool {
-        self.queue.is_empty() && self.forks && target.on_device(&self.greedy_next(target.words()))
+    pub fn can_speculate(&self, target: &dyn Hooks, host_logits: bool) -> bool {
+        self.queue.is_empty()
+            && self.forks
+            && (host_logits || target.on_device(&self.greedy_next(target.words())))
     }
 
     /// Drains forced tokens into `queue`, then refreshes `next`.
@@ -242,6 +244,7 @@ impl GuidedSeq {
         stop: &[u32],
         min_left: usize,
         ban_stop: bool,
+        host_logits: bool,
     ) -> WalkPlan {
         let words = target.words();
         let first = if ban_stop {
@@ -264,7 +267,7 @@ impl GuidedSeq {
                 stop,
                 min_left,
                 ban_stop.then_some(words),
-                |r| target.on_device(r),
+                |r| host_logits || target.on_device(r),
             );
         }
         let mut tokens = Vec::new();
@@ -289,7 +292,7 @@ impl GuidedSeq {
             } else {
                 raw
             };
-            if !target.on_device(&next) {
+            if !host_logits && !target.on_device(&next) {
                 break;
             }
             tokens.push(d);
@@ -456,6 +459,7 @@ pub struct GuidedSlot<'a> {
     pub stop: &'a [u32],
     pub min_left: usize,
     pub ban_stop: bool,
+    pub host_logits: bool,
     pub guided: Option<&'a GuidedSeq>,
 }
 
@@ -473,7 +477,15 @@ pub fn pack_guided_batch(target: &dyn Hooks, slots: &[GuidedSlot<'_>]) -> Guided
                 let fixed = g.queue().len();
                 let max_block = s.room.min(MAX_FF_BLOCK);
                 let drafts = (!s.drafts.is_empty()).then_some(s.drafts);
-                let plan = g.plan(target, drafts, max_block, s.stop, s.min_left, s.ban_stop);
+                let plan = g.plan(
+                    target,
+                    drafts,
+                    max_block,
+                    s.stop,
+                    s.min_left,
+                    s.ban_stop,
+                    s.host_logits,
+                );
                 GuidedVerify { plan, fixed }
             }
             None => {

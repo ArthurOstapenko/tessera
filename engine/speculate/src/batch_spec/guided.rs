@@ -87,6 +87,7 @@ pub(crate) fn guided_slots<'a, T>(
                 stop: &s.request.stop,
                 min_left: s.request.min_tokens.saturating_sub(s.emitted),
                 ban_stop: s.request.think.is_none(),
+                host_logits: !s.request.fast_greedy(),
                 guided: s.guided.as_ref(),
             }
         })
@@ -294,7 +295,7 @@ impl BatchMtp<'_> {
         let can_spec = act
             .guided
             .as_ref()
-            .is_none_or(|g| g.can_speculate(self.core.target));
+            .is_none_or(|g| g.can_speculate(self.core.target, !act.request.fast_greedy()));
         if can_spec {
             self.draft_prefill_final(&mut act, pos0, n, shifted, taps)?;
         } else {
@@ -464,7 +465,7 @@ impl BatchMtp<'_> {
             let can_spec = seq
                 .guided
                 .as_ref()
-                .is_none_or(|g| g.can_speculate(self.core.target));
+                .is_none_or(|g| g.can_speculate(self.core.target, !seq.request.fast_greedy()));
             let avail = self.depth.min(seq.room(max_ctx));
             if can_spec && avail > 0 {
                 jobs.push(DraftJob {

@@ -9,3 +9,8 @@ fn batch_dflash_guided() {
 fn stateful_guided_dflash() {
     tessera_speculate_cases::testing::guided::stateful_guided_dflash();
 }
+
+#[test]
+fn unguided_host_penalties() {
+    tessera_speculate_cases::testing::guided::unguided_host_penalties();
+}

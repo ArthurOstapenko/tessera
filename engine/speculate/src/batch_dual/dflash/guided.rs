@@ -323,11 +323,11 @@ impl BatchDFlash<'_> {
                     self.drafter.ttt.clear_cached([slot]);
                 }
             }
-            let can_spec = self.active[i]
-                .seq
+            let seq = &self.active[i].seq;
+            let can_spec = seq
                 .guided
                 .as_ref()
-                .is_none_or(|g| g.can_speculate(self.core.target));
+                .is_none_or(|g| g.can_speculate(self.core.target, !seq.request.fast_greedy()));
             if !can_spec {
                 self.stage_skipped_taps(
                     i,
