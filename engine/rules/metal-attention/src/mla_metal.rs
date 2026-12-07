@@ -452,34 +452,46 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         }
     };
     emit(spec, 0);
-    let tx_entry = match kv_form.name() {
-        "bf16" => Some("mla_tx_512_bf16"),
-        "f16" => Some("mla_tx_512_f16"),
-        "fp8" => Some("mla_tx_512_fp8"),
-        _ => None,
+    let (tx_gh, tx_threads, tx_smem, tx_entry) = if heads <= 32 {
+        let e = match kv_form.name() {
+            "bf16" => Some("mla_tx32_512_bf16"),
+            "f16" => Some("mla_tx32_512_f16"),
+            "fp8" => Some("mla_tx32_512_fp8"),
+            _ => None,
+        };
+        (32, 256, 22_528, e)
+    } else {
+        let e = match kv_form.name() {
+            "bf16" => Some("mla_tx_512_bf16"),
+            "f16" => Some("mla_tx_512_f16"),
+            "fp8" => Some("mla_tx_512_fp8"),
+            _ => None,
+        };
+        (64, 512, 26_624, e)
     };
     if let Some(te) = tx_entry
         && width == MLA_WIDTH
         && out_width == MLA_LATENT
         && q_form.name() == F32_FORM.name()
     {
-        let tx_gh = 64;
         let tx_splits = split_kv(
             Tune::at(&tree.knobs, tessera_lower::plan_target(tree, rows)),
             rows,
             heads.div_ceil(tx_gh),
             seen,
         );
-        let tx_spec = Spec {
-            splits: tx_splits,
-            group_heads: tx_gh,
-            threads: 512,
-            smem: 26_624,
-            entry: te,
-            tensor: true,
-            ..spec
-        };
-        emit(tx_spec, 1);
+        if tx_gh > 32 || tx_splits <= 2 {
+            let tx_spec = Spec {
+                splits: tx_splits,
+                group_heads: tx_gh,
+                threads: tx_threads,
+                smem: tx_smem,
+                entry: te,
+                tensor: true,
+                ..spec
+            };
+            emit(tx_spec, 1);
+        }
     }
     Some(drafts)
 }

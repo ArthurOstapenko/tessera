@@ -973,14 +973,17 @@ static inline void mla_tx_body(
     }
 }
 
-#define MLA_TX_ENTRY(NAME, FMT)                                                                      \
+#define MLA_TX_ENTRY(NAME, FMT, GH, SGS)                                                             \
     kernel void NAME(MLA_ARGS) {                                                                     \
         MLA_BUILD_CTX;                                                                               \
-        threadgroup MlaTxSmem<64u, 16u> sm;                                                          \
-        mla_tx_body<FMT, 64u, 16u, 16u>(c, tg, tid, sm);                                             \
+        threadgroup MlaTxSmem<GH, 16u> sm;                                                           \
+        mla_tx_body<FMT, GH, 16u, SGS>(c, tg, tid, sm);                                              \
     }
 
-MLA_TX_ENTRY(mla_tx_512_bf16, KV_BF16)
-MLA_TX_ENTRY(mla_tx_512_f16, KV_F16)
-MLA_TX_ENTRY(mla_tx_512_fp8, KV_FP8)
+MLA_TX_ENTRY(mla_tx_512_bf16, KV_BF16, 64u, 16u)
+MLA_TX_ENTRY(mla_tx_512_f16, KV_F16, 64u, 16u)
+MLA_TX_ENTRY(mla_tx_512_fp8, KV_FP8, 64u, 16u)
+MLA_TX_ENTRY(mla_tx32_512_bf16, KV_BF16, 32u, 8u)
+MLA_TX_ENTRY(mla_tx32_512_f16, KV_F16, 32u, 8u)
+MLA_TX_ENTRY(mla_tx32_512_fp8, KV_FP8, 32u, 8u)
 #endif
