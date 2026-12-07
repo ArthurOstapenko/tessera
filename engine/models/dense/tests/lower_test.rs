@@ -785,8 +785,9 @@ fn qwen4_route_gemv() {
             n("rocm_route_gemv"),
             n("rocm_moe_route"),
             n("lane_softmax"),
+            n("rocm_bf16_swiglu"),
             n("rocm_bf16_multi_narrow")
         ],
-        [2, 0, 0, 4]
+        [2, 0, 0, 0, 4]
     );
 }

@@ -323,6 +323,7 @@ fn rocm_listed_grp_parity() {
 
 #[test]
 fn rocm_route_gemv_parity() {
+    use tessera_graph::Act;
     use tessera_graph::DimName::{Experts, Hidden, TopK};
     use tessera_lower::Weight;
     use tessera_trace::{Linear, Weights};
@@ -334,11 +335,12 @@ fn rocm_route_gemv_parity() {
         .then(|| runs().into_iter().find(|s| s.gpu() == Some(Backend::Rocm)))
         .flatten();
     let mut rng = Noise(91);
-    for (rows, experts, hidden, top_k, scaled) in [
-        (1usize, 256usize, 2048usize, 8usize, true),
-        (4, 256, 2048, 8, true),
-        (1, 128, 1024, 4, false),
+    for (rows, experts, hidden, top_k, swi_n) in [
+        (1usize, 256usize, 2048usize, 8usize, 128usize),
+        (4, 256, 2048, 8, 128),
+        (1, 128, 1024, 4, 0),
     ] {
+        let scaled = swi_n > 0;
         let m = Model::new(vec![
             Dim::fixed(Rows, rows as u64),
             Dim::fixed(Hidden, hidden as u64),
@@ -364,20 +366,37 @@ fn rocm_route_gemv_parity() {
                 &[Hidden.into(), 1u64.into()],
             )
         });
+        let swi_w = scaled.then(|| {
+            let sg = Linear::declare(
+                &m,
+                &mut vec![PathSeg::Field("sg".into())],
+                &[Hidden.into(), (swi_n as u64).into()],
+            );
+            let su = Linear::declare(
+                &m,
+                &mut vec![PathSeg::Field("su".into())],
+                &[Hidden.into(), (swi_n as u64).into()],
+            );
+            (sg, su)
+        });
         let (scores, sr) = (h.matmul(&router), scale.as_ref().map(|s| h.matmul(s)));
+        let swi = swi_w
+            .as_ref()
+            .map(|(sg, su)| h.matmul(sg).act(Act::Silu).mul(&h.matmul(su)));
         let probs = scores.softmax();
         let ids = probs.top_k(TopK);
         let gates = probs.take(&ids).unit_sum();
-        let rg = match sr {
-            Some(s) => {
+        let rg = match (sr, swi) {
+            (Some(s), Some(sw)) => {
                 let g_out = s.expand(1, TopK).mul(&gates);
                 m.finish([
                     (Role::Logits, &gates),
                     (Role::Tokens, &ids),
                     (Role::Logits, &g_out),
+                    (Role::Logits, &sw),
                 ])
             }
-            None => m.finish([(Role::Logits, &gates), (Role::Tokens, &ids)]),
+            _ => m.finish([(Role::Logits, &gates), (Role::Tokens, &ids)]),
         };
         let plan = lower(&rg, 0, &[], &dev).unwrap();
         let names: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
@@ -387,13 +406,18 @@ fn rocm_route_gemv_parity() {
             "names={names:?}"
         );
         assert!(!names.contains(&"rocm_gemv_bf16"), "names={names:?}");
+        assert!(!names.contains(&"rocm_bf16_swiglu"), "names={names:?}");
         let Some(settings) = gpu.as_ref() else {
             continue;
         };
         let live_dev = Device::guess(settings).pinned(Pins::all(BF16_FORM));
         let lp = lower(&rg, 0, &[], &live_dev).unwrap();
         assert_eq!(lp.steps[0].kernel.name(), "rocm_route_gemv");
-        assert!(!lp.steps.iter().any(|s| s.kernel.name() == "rocm_gemv_bf16"));
+        assert!(
+            !lp.steps
+                .iter()
+                .any(|s| s.kernel.name() == "rocm_bf16_swiglu")
+        );
         let mut runner = open(lp, settings).unwrap();
         let mut load = |id: u32, shape: Vec<usize>| {
             let n: usize = shape.iter().product();
@@ -406,6 +430,8 @@ fn rocm_route_gemv_parity() {
         let mut w_refs = vec![load(0, vec![experts, hidden])];
         if scaled {
             w_refs.push(load(1, vec![1, hidden]));
+            w_refs.push(load(2, vec![swi_n, hidden]));
+            w_refs.push(load(3, vec![swi_n, hidden]));
         }
         let x = Tensor::f32(
             vec![rows, hidden],
@@ -420,6 +446,7 @@ fn rocm_route_gemv_parity() {
         assert!(max_abs_diff(got[0].floats().unwrap(), want[0].floats().unwrap()) < 1e-4);
         if scaled {
             assert!(max_abs_diff(got[2].floats().unwrap(), want[2].floats().unwrap()) < 1e-4);
+            assert!(max_abs_diff(got[3].floats().unwrap(), want[3].floats().unwrap()) < 1e-4);
         }
     }
 }

@@ -17,7 +17,7 @@ use config::{
 };
 use tessera_models_core::shared::{
     Attend, CalibTaps, CodedExperts, ExpertSet, NOPE, PlainExperts, Steps, Swiglu, TapSink, cat,
-    hc_post, part, port, push_visual, routed_calib, rows, step_ports_vis, swiglu_tapped,
+    hc_post, part, port, push_visual, routed_calib, rows, step_ports_vis,
 };
 use tessera_trace::DimName::*;
 use tessera_trace::{
@@ -333,23 +333,27 @@ struct SharedMlp {
 }
 
 impl SharedMlp {
-    fn apply_tapped(&self, h: &Tensor, gate: &Tensor) -> [Tensor; 2] {
+    fn inner(&self, h: &Tensor) -> Tensor {
+        h.matmul(&self.gate).act(Act::Silu).mul(&h.matmul(&self.up))
+    }
+
+    fn down(&self, h: &Tensor, inner: Tensor, gate: &Tensor) -> [Tensor; 2] {
         let last = h.ty().rank() as u32 - 1;
         let g = gate.expand(last, Hidden);
-        let [out, inner] = swiglu_tapped(h, [&self.gate, &self.up, &self.down]);
-        [out.mul(&g), inner]
+        [inner.matmul(&self.down).mul(&g), inner]
     }
 }
 
-/// Softmax top-k router paired with shared gate.
+/// Softmax top-k router paired with shared gate and SwiGLU.
 fn route_gated(
     router: &Linear,
-    scale: &Linear,
+    shared: &SharedMlp,
     h: &Tensor,
     norm_topk_prob: bool,
-) -> ([Tensor; 2], Tensor) {
+) -> ([Tensor; 2], Tensor, Tensor) {
     let scores = h.matmul(router);
-    let scale_raw = h.matmul(scale);
+    let scale_raw = h.matmul(&shared.scale);
+    let sh_in = shared.inner(h);
     let probs = scores.softmax();
     let ids = probs.top_k(TopK);
     let mut gates = probs.take(&ids);
@@ -357,7 +361,7 @@ fn route_gated(
         gates = gates.unit_sum();
     }
     let gate = scale_raw.act(Act::Sigmoid);
-    ([ids, gates], gate)
+    ([ids, gates], gate, sh_in)
 }
 
 /// A layer's feed-forward block (dense MLP or routed MoE).
@@ -423,8 +427,8 @@ impl<E: ExpertSet> Routed for MoeOf<E> {
     const KIND: Composite = Composite::Moe;
 
     fn apply_calib(&self, m: &Model, c: &Config, h: &Tensor, taps: &CalibTaps) -> Tensor {
-        let (picks, gate) = route_gated(&self.router, &self.shared.scale, h, c.norm_topk_prob);
-        let shared = || self.shared.apply_tapped(h, &gate);
+        let (picks, gate, sh_in) = route_gated(&self.router, &self.shared, h, c.norm_topk_prob);
+        let shared = || self.shared.down(h, sh_in, &gate);
         routed_calib(m, &self.experts, h, picks, shared, taps)
     }
 
@@ -435,9 +439,9 @@ impl<E: ExpertSet> Routed for MoeOf<E> {
         h: &Tensor,
         taps: &CalibTaps,
     ) -> (Tensor, Option<Tensor>) {
-        let (picks, gate) = route_gated(&self.router, &self.shared.scale, h, c.norm_topk_prob);
+        let (picks, gate, sh_in) = route_gated(&self.router, &self.shared, h, c.norm_topk_prob);
         let top_ids = picks[0].clone();
-        let shared = || self.shared.apply_tapped(h, &gate);
+        let shared = || self.shared.down(h, sh_in, &gate);
         (
             routed_calib(m, &self.experts, h, picks, shared, taps),
             Some(top_ids),
