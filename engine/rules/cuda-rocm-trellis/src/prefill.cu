@@ -377,8 +377,9 @@ static __device__ __forceinline__ void dtr_pre_body(const float* xpre_f, const u
 template <u32 K, u32 BOOK, u32 NT, bool SPLIT, u32 W>
 static __device__ __noinline__ void dtr_pre_k(
     DTR_PRE_P, u32 turned, u32 mode, u32 ks, dtr_pre_smem<NT, W>& sm) {
-    if (turned != 0u) dtr_pre_body<K, BOOK, NT, true, SPLIT>(DTR_PRE_A, mode, ks, sm);
-    else dtr_pre_body<K, BOOK, NT, false, SPLIT>(DTR_PRE_A, mode, ks, sm);
+    if constexpr (SPLIT) dtr_pre_body<K, BOOK, NT, false, true>(DTR_PRE_A, mode, ks, sm);
+    else if (turned != 0u) dtr_pre_body<K, BOOK, NT, true, false>(DTR_PRE_A, mode, ks, sm);
+    else dtr_pre_body<K, BOOK, NT, false, false>(DTR_PRE_A, mode, ks, sm);
 }
 
 #if !defined(PRE_ONLY_DTR_GEN)
@@ -410,11 +411,19 @@ DTR_PRE_DEF(dtr_pre_k4_t16r, 16u, false, true, DTR_T16_BLK)
 #else
 #define DTR_PK2_W 2048u
 #endif
+#if defined(PRE_ONLY_SPLIT)
+#define DTR_PK2_SPLIT true
+#define DTR_PK2_CAT(A, B) A##B
+#define DTR_PK2_SFX(NAME) DTR_PK2_CAT(NAME, s)
+#else
+#define DTR_PK2_SPLIT false
+#define DTR_PK2_SFX(NAME) NAME
+#endif
 #define DTR_PK2_DEF(NAME, K2, BOOK, NT, BLK)                                                    \
-    extern "C" __global__ __launch_bounds__(DTR_THREADS, BLK) void NAME(                        \
+    extern "C" __global__ __launch_bounds__(DTR_THREADS, BLK) void DTR_PK2_SFX(NAME)(           \
         DTR_PRE_P, u32 bits, u32 book, u32 turned, u32 mode, u32 ks) {                          \
         (void)bits; (void)book; __shared__ dtr_pre_smem<NT, DTR_PK2_W> sm;                      \
-        dtr_pre_k<K2, BOOK, NT, false>(DTR_PRE_A, turned, mode, ks, sm);                        \
+        dtr_pre_k<K2, BOOK, NT, DTR_PK2_SPLIT>(DTR_PRE_A, turned, mode, ks, sm);                \
     }
 
 #if !defined(PRE_ONLY_K2_GEN) && defined(PRE_ONLY_BOOK)

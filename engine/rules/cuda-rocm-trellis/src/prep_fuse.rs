@@ -552,12 +552,10 @@ fn append_trellis_drafts(
     let tile = resolve_tile(tree, rule, m, n, cfg.rocm.is_some())?;
     // K5 and K6 tiles leave shared room for 64 rows.
     let tile = if d.k2 > 8 { tile.min(64) } else { tile };
-    let ks = if d.bits == 4 && d.book == 0 && turned {
-        if cfg.rocm.is_some() {
-            rocm_pre_ks(m, n, k)
-        } else {
-            cuda_pre_ks(tree, rule, m, n, k, tile)
-        }
+    let ks = if !cfg.rocm.is_some() {
+        cuda_pre_ks(tree, rule, m, n, k, tile)
+    } else if d.bits == 4 && d.book == 0 && turned {
+        rocm_pre_ks(m, n, k)
     } else {
         1
     };

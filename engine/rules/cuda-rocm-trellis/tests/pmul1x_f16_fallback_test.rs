@@ -26,7 +26,6 @@ use tessera_testkit::graphs::{linear, picked_trellis, turned};
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 
 const DIMS: [usize; 4] = [8, 4, 256, 256];
-const INP: usize = DIMS[2];
 const OUT: usize = DIMS[3];
 
 fn cuda_sm120() -> Platform {
@@ -57,12 +56,17 @@ fn check_cuda_select(
         let step = plan
             .steps
             .iter()
-            .rfind(|s| s.rule == rule)
-            .unwrap_or_else(|| panic!("{fname} rows={rows} missed {rule}"));
-        let Source::Fixed { text, entry } = step.kernel.source() else {
+            .find(|s| {
+                s.rule == rule
+                    && matches!(
+                        s.kernel.source(),
+                        Source::Fixed { entry, .. } if entry.starts_with(prefix)
+                    )
+            })
+            .unwrap_or_else(|| panic!("{fname} rows={rows} missed {rule} {prefix}"));
+        let Source::Fixed { text, .. } = step.kernel.source() else {
             panic!("{fname}: expected fixed kernel");
         };
-        assert!(entry.starts_with(prefix), "{fname}: got {entry}");
         let fp16 = text[Backend::Cuda].contains("#define DTR_FORCE_FP16 1");
         assert_eq!(fp16, need_fp16, "{fname} rows={rows} DTR_FORCE_FP16");
     }
@@ -127,7 +131,7 @@ fn make_dense_weight(
 
 #[test]
 fn dense_pmul1x_cuda_select() {
-    let g = linear(&[Dim::bounded(Rows, 64)], 256, 256);
+    let g = linear(&[Dim::bounded(Rows, 64)], 1024, 256);
     let fnames = [
         "trellis_k1p5_pmul1x_f16",
         "trellis_k2_pmul1x_f16",
@@ -141,8 +145,10 @@ fn dense_pmul1x_cuda_select() {
     ];
     check_cuda_select(&g, &fnames, 4, "trellis_mma", "dtr_k2_gen", false);
     check_cuda_select(&g, &fnames, 32, "trellis_mma", "dtr_pre_pm", true);
-    let whole = ["trellis_k3_pmul1x", "trellis_k4_pmul1x"];
+    check_cuda_select(&g, &fnames, 32, "trellis_mma", "dtr_reduce_epi", true);
+    let whole = ["trellis_k3_pmul1x", "trellis_k4_pmul1x", "trellis_k4_pmcgx"];
     check_cuda_select(&g, &whole, 32, "trellis_mma", "dtr_pre_gen4_k", false);
+    check_cuda_select(&g, &whole, 32, "trellis_mma", "dtr_reduce_epi", false);
     let (cuda, rocm) = (cuda_sm120(), rocm_gfx942());
     for rows in [4, 32] {
         check_declined(
@@ -331,7 +337,8 @@ fn dense_pmul1x_exact_overflow() {
 #[test]
 fn dense_pmul1x_cuda_parity() {
     let Some(target) = cuda_runs() else { return };
-    let g = linear(&[Dim::bounded(Rows, 64)], INP as u64, OUT as u64);
+    let k_dim = 1024usize;
+    let g = linear(&[Dim::bounded(Rows, 64)], k_dim as u64, OUT as u64);
     let mut draws = Noise(0x5A17_004B);
     for (k2, book) in [
         (3u32, Codebook::Pmul1xF16),
@@ -341,23 +348,24 @@ fn dense_pmul1x_cuda_parity() {
         (8, Codebook::Pmul1xF16),
         (3, Codebook::Pmcgx),
         (5, Codebook::Pmcgx),
+        (8, Codebook::Pmcgx),
         (3, Codebook::Pmul1x),
         (4, Codebook::Pmul1x),
         (5, Codebook::Pmul1x),
         (8, Codebook::Pmul1x),
     ] {
         let (load, w_f32, weight) =
-            make_dense_weight([INP, OUT], k2, book, 1, || draws.word() as u8);
+            make_dense_weight([k_dim, OUT], k2, book, 1, || draws.word() as u8);
         for m in [4usize, 32, 37] {
-            let x_data: Vec<f32> = (0..m * INP).map(|_| draws.draw() * 0.5).collect();
-            let fp8 = book == Codebook::Pmul1x && k2 % 2 == 0 && m > 4;
-            let (max_off, min_cos) = if fp8 { (1.0, 0.998) } else { (5e-2, 0.9999) };
+            let x_data: Vec<f32> = (0..m * k_dim).map(|_| draws.draw() * 0.5).collect();
+            let fp8 = matches!(book, Codebook::Pmul1x | Codebook::Pmcgx) && k2 % 2 == 0 && m > 4;
+            let (max_off, min_cos) = if fp8 { (2.0, 0.998) } else { (1e-1, 0.9999) };
             run_dense_check(
                 &target,
                 &g,
                 (load, &weight, &w_f32),
                 x_data,
-                [m, INP, OUT],
+                [m, k_dim, OUT],
                 (Compute::Bf16, true, max_off, min_cos),
             );
         }
