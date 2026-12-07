@@ -10,6 +10,7 @@ description = "Times kernels on this machine and stores what they cost"
 default = []
 cuda = ["tessera-run/cuda"]
 rocm = ["tessera-run/rocm"]
+intel = ["tessera-run/intel"]
 
 [[bin]]
 name = "tessera-calibrate"
