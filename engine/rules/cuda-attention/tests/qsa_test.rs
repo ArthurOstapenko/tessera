@@ -421,3 +421,49 @@ fn qwen4_mrope_whole() {
         assert_eq!(got, want, "fast_qsa against the portable CUDA plan");
     }
 }
+
+/// Cached QSA with `max_blocks <= block_topk` folds expand into `fast_qsa_keys_inc`.
+#[test]
+fn qsa_inc_all_blocks() {
+    for (nr, batches) in [
+        (4u64, vec![vec![0u32, 1, 2, 3], vec![4, 5, 6, 7]]),
+        (1u64, (0..6u32).map(|p| vec![p]).collect()),
+    ] {
+        let spec = QsaIndex {
+            block_cache: true,
+            ..qsa(1, 16, Some(nr), [4, 16, 64])
+        };
+        let g = qsa_index(&spec);
+        let sizes = [(Seqs, 1), (Context, 16), (Rows, nr)];
+        let mut noise = Noise(41 + nr);
+        let w = weights(&g, &sizes, &mut noise);
+        let mut store = Store::default();
+        let mut steps = Vec::new();
+        for pos_list in batches {
+            let feeds = vec![
+                fill(&g, &g.entries[0].inputs[0].ty, &sizes, &mut noise).unwrap(),
+                fill(&g, &g.entries[0].inputs[1].ty, &sizes, &mut noise).unwrap(),
+                Tensor::u32(vec![nr as usize], vec![0u32; nr as usize]),
+                Tensor::u32(vec![nr as usize], pos_list),
+            ];
+            let want = ids(&run_kept(&g, &w, &mut store, 0, &feeds).unwrap());
+            steps.push((feeds, want));
+        }
+        for settings in runs() {
+            if !matches!(settings.gpu(), Some(Backend::Cuda | Backend::Rocm)) {
+                continue;
+            }
+            let dev = Device::guess(&settings).pinned(Pins::all(F32_FORM));
+            let plan = lower(&g, 0, &sizes, &dev).unwrap();
+            let names: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+            assert!(names.contains(&"fast_qsa_keys_inc"), "names={names:?}");
+            assert!(!names.contains(&"fast_qsa_batch"), "names={names:?}");
+            let mut rt = opened(plan, &settings, &w);
+            for (ci, (feeds, want)) in steps.iter().enumerate() {
+                let views: Vec<_> = feeds.iter().map(Tensor::view).collect();
+                let got = ids(&rt.run(&views).unwrap());
+                assert_eq!(got, *want, "nr={nr} step {ci}");
+            }
+        }
+    }
+}

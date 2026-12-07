@@ -227,7 +227,7 @@ fn qkeys_launches(k: &FastQsaKeys, step: &Step) -> Vec<Launch> {
 #[launch(
     name = "fast_qsa_keys_inc",
     sizes = [self.rows, self.spec.max_blocks, self.spec.dim],
-    work = self.rows * self.spec.dim * self.spec.compress,
+    work = self.rows * (self.spec.dim * self.spec.compress + self.all_picks),
     accepts = qkeys_inc_accepts,
     emits = qkeys_inc_emits,
     needs = qkeys_needs(self.spec.rocm),
@@ -235,7 +235,7 @@ fn qkeys_launches(k: &FastQsaKeys, step: &Step) -> Vec<Launch> {
     source = qsa_source(self.spec.rocm, "tessera_qsa_keys_inc", self.spec.keys_min_blocks.map(|v| ("QSA_KEY_MIN_BLOCKS", v as usize))),
     launches = qkeys_inc_launches,
     load = qkeys_inc_load,
-    load_key = tessera_lower::load_key(((self.spec.seqs, self.rows, self.spec.max_blocks, self.spec.context, self.spec.dim, self.spec.compress, self.spec.rotary), (self.spec.kept.name(), self.spec.k_form.name(), self.spec.kn_bf16, self.bk_bf16, self.spec.theta.to_bits(), self.spec.eps.to_bits()), (self.spec.mrope.map(|m| (m.sections, m.interleaved)), self.spec.axes, self.spec.mrope_stride, self.spec.keys_min_blocks, self.spec.rocm))),
+    load_key = tessera_lower::load_key(((self.spec.seqs, self.rows, self.spec.max_blocks, self.spec.context, self.spec.dim, self.spec.compress, self.spec.rotary, self.all_picks, self.q_bf16), (self.spec.kept.name(), self.spec.k_form.name(), self.spec.kn_bf16, self.bk_bf16, self.spec.theta.to_bits(), self.spec.eps.to_bits()), (self.spec.mrope.map(|m| (m.sections, m.interleaved)), self.spec.axes, self.spec.mrope_stride, self.spec.keys_min_blocks, self.spec.rocm))),
     unproven,
 )]
 struct FastQsaKeysInc {
@@ -243,25 +243,31 @@ struct FastQsaKeysInc {
     rows: usize,
     rows_ext: Extent,
     bk_bf16: bool,
+    q_bf16: bool,
+    all_picks: usize,
 }
 
-fn qkeys_inc_emits(_: &FastQsaKeysInc, form: &dyn Stored) -> bool {
-    form.name() == "f32"
+fn qkeys_inc_emits(k: &FastQsaKeysInc, form: &dyn Stored) -> bool {
+    form.name() == if k.all_picks > 0 { "u32" } else { "f32" }
 }
 
 fn qkeys_inc_accepts(k: &FastQsaKeysInc, input: usize, form: &dyn Stored) -> bool {
+    let q_slot = 5 + usize::from(k.spec.mrope.is_some());
     match input {
         0 => form.name() == k.spec.k_form.name(),
         1 => io_match(k.spec.kn_bf16, form),
         2 | 3 => form.name() == "u32",
         4 => io_match(k.bk_bf16, form),
         5 if k.spec.mrope.is_some() => form.name() == "u32",
+        i if k.all_picks > 0 && i == q_slot => io_match(k.q_bf16, form),
         _ => false,
     }
 }
 
 fn qkeys_inc_load(k: &FastQsaKeysInc, _: usize) -> Option<Load> {
-    k.spec.key_load(k.rows, if k.bk_bf16 { 2 } else { 4 })
+    let mut load = k.spec.key_load(k.rows, if k.bk_bf16 { 2 } else { 4 })?;
+    load.written += (k.rows * k.all_picks * 4) as f64;
+    Some(load)
 }
 
 fn qkeys_inc_launches(k: &FastQsaKeysInc, step: &Step) -> Vec<Launch> {
@@ -286,6 +292,8 @@ fn qkeys_inc_launches(k: &FastQsaKeysInc, step: &Step) -> Vec<Launch> {
     k.spec.append_tail(&mut args, k.rows_ext);
     args.push(Arg::count(usize::from(k.bk_bf16)));
     k.spec.append_mrope(&mut args, step, 5);
+    args.push(step.out());
+    args.push(Arg::count(k.all_picks));
     let shape = Shape::Grid {
         across: k.rows.max(1),
         down: 1,
@@ -788,12 +796,30 @@ fn check_qsa_mode(
         if let Some(mr) = mrope {
             inc_reads.push(Read::Node(mr.node));
         }
+        if all_blocks {
+            inc_reads.push(Read::Node(q));
+            let d0 = Draft::new(
+                FastQsaKeysInc {
+                    spec,
+                    rows: span.rows,
+                    rows_ext,
+                    bk_bf16,
+                    q_bf16,
+                    all_picks: picks,
+                },
+                inc_reads,
+                out_len,
+            );
+            return Some(Ok(vec![d0]));
+        }
         let d0 = Draft::new(
             FastQsaKeysInc {
                 spec,
                 rows: span.rows,
                 rows_ext,
                 bk_bf16,
+                q_bf16,
+                all_picks: 0,
             },
             inc_reads,
             scores_len,
