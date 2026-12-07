@@ -49,9 +49,13 @@ pub trait Kernel: fmt::Debug + Send + Sync {
     fn order(&self) -> Order {
         Order::Fixed
     }
+    /// Its ring and moved elements, when it crosses ranks.
+    fn crossing(&self) -> Option<Crossing> {
+        None
+    }
     /// Whether a step of this kernel crosses ranks.
     fn crosses(&self) -> bool {
-        false
+        self.crossing().is_some()
     }
     /// A cross-rank sum's part dtype on the wire.
     fn wire(&self) -> Option<DType> {
@@ -259,6 +263,22 @@ pub struct Resident {
 pub enum Collective {
     Sum,
     SumBf16,
+}
+
+/// How a crossing step's bytes go round the ranks' ring.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ring {
+    /// Round twice: a sum every rank keeps.
+    Full,
+    /// Round once: a scatter or a gather.
+    Half,
+}
+
+/// A crossing step's ring and the elements it moves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Crossing {
+    pub ring: Ring,
+    pub len: usize,
 }
 
 /// A kernel's needs from the device to run.

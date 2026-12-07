@@ -2,10 +2,9 @@
 
 use crate::form::{BF16_FORM, Load, Pins};
 use crate::kernel_identity;
-use crate::kernels::moved;
 use crate::recipe::{Compute, Knobs, Recipe, Scoped};
 use crate::rule::{Rule, gather, rules_with};
-use crate::{Kernel, KernelRef};
+use crate::{Crossing, Kernel, KernelRef, Ring};
 use crate::{Plan, Step};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -22,6 +21,10 @@ use tessera_sim::{Chip, Cluster, Cost, FIXED, Fit, Sample, Timings, ZoneKind, ge
 
 /// Bumped whenever a stored device changes meaning.
 const VERSION: u32 = 1;
+
+/// Estimated seconds. No default, so missing is never zero.
+#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
+pub struct Secs(pub f64);
 
 /// One device's timed launches, by kernel name.
 #[derive(Serialize, Deserialize, Clone, Debug, derive_more::PartialEq)]
@@ -443,16 +446,37 @@ impl Device {
         }
     }
 
-    /// Seconds the ranks take to sum `bytes`, if linked.
-    pub fn all_reduce(&self, bytes: usize) -> Option<f64> {
+    /// Seconds for `k` to cross the ranks, if they link.
+    pub fn crossing(
+        &self,
+        k: &dyn Kernel,
+        c: Crossing,
+        stored: impl FnOnce(usize) -> usize,
+    ) -> Option<Secs> {
+        let bytes = k
+            .wire()
+            .map_or_else(|| stored(c.len), |w| w.bytes() * c.len) as f64;
         let zones: Vec<usize> = self.ranks.iter().map(|z| *z as usize).collect();
-        self.cluster.all_reduce(&zones, bytes as f64)
+        let secs = match c.ring {
+            Ring::Full => self.cluster.all_reduce(&zones, bytes),
+            Ring::Half => self.cluster.half_ring(&zones, bytes),
+        };
+        secs.map(Secs)
     }
 
-    /// Seconds for a reduce-scatter or row gather of `bytes`.
-    pub fn half_ring(&self, bytes: usize) -> Option<f64> {
-        let zones: Vec<usize> = self.ranks.iter().map(|z| *z as usize).collect();
-        self.cluster.half_ring(&zones, bytes as f64)
+    /// Seconds for one launch, crossing ranks or not.
+    pub(crate) fn launch_secs(
+        &self,
+        zone: u32,
+        k: &KernelRef,
+        len: usize,
+        stored: impl FnOnce(usize) -> usize,
+        cold: bool,
+    ) -> Option<Secs> {
+        match k.crossing() {
+            Some(c) => self.crossing(&**k, c, stored),
+            None => Some(Secs(self.seconds_ref(zone, k, len, cold))),
+        }
     }
 
     /// Seconds to move `bytes` between zones, if linked.
@@ -631,30 +655,22 @@ impl Device {
     }
 
     /// Seconds for one step of `plan`, if its zones link.
-    pub fn step_seconds(&self, plan: &Plan, step: &Step) -> Option<f64> {
+    pub fn step_seconds(&self, plan: &Plan, step: &Step) -> Option<Secs> {
         // A read in another zone makes the step a move.
         let from = step.reads.first().map(|r| plan.zone(r.buffer));
-        let cold = plan.reads_weight(step) && self.streams(plan.weight_bytes());
-        match from.filter(|z| *z != step.zone) {
-            Some(from) => self.transfer(from, step.zone, step.write.bytes()),
-            None if step.kernel.crosses() => match step.kernel.name() {
-                "reduce_scatter" => {
-                    let total = step.kernel.sizes()[1];
-                    let stored = step.reads.first().map_or(step.write.bytes(), |r| r.bytes());
-                    self.half_ring(moved(&*step.kernel, total, stored))
-                }
-                "gather_rows" => self.half_ring(step.write.bytes()),
-                _ => self.all_reduce(moved(&*step.kernel, step.write.len, step.write.bytes())),
-            },
-            None => Some(self.seconds_ref(step.zone, &step.kernel, step.write.len, cold)),
+        if let Some(from) = from.filter(|z| *z != step.zone) {
+            return self.transfer(from, step.zone, step.write.bytes()).map(Secs);
         }
+        let cold = plan.reads_weight(step) && self.streams(plan.weight_bytes());
+        let stored = |n| step.write.form.bytes(n);
+        self.launch_secs(step.zone, &step.kernel, step.write.len, stored, cold)
     }
 
     /// The plan's estimated use of each resource.
     pub fn cost(&self, plan: &Plan) -> Cost {
         let mut total = Cost::default();
         for step in &plan.steps {
-            total.seconds += self.step_seconds(plan, step).unwrap_or(f64::INFINITY);
+            total.seconds += self.step_seconds(plan, step).map_or(f64::INFINITY, |s| s.0);
             total.bytes += step.bytes() as u64;
             total.launches += step.launches().len();
         }

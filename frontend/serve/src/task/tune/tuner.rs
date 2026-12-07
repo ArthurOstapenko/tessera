@@ -404,7 +404,7 @@ fn report(probe: &Probe, recipe: &Recipe, launch: Launch) -> Result<Value, Strin
     let cost = probe.cost.clone().with(recipe);
     // The estimate is timed when available.
     let steps = plan.steps.iter().map(|s| {
-        let est = cost.step_seconds(plan, s).unwrap_or(f64::NAN);
+        let est = cost.step_seconds(plan, s).map_or(f64::NAN, |s| s.0);
         (
             Profile::key(s),
             (est, cost.bound(&*s.kernel, s.write.len).unwrap_or(f64::NAN)),

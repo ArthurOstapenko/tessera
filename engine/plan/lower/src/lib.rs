@@ -46,6 +46,7 @@ pub use tessera_steps::{
     Needs, Output, PEEK, Plan, Resident, RowPlan, Shape, Share, Slot, Source, Step, ToArg,
     WeightShare, define_prefix, kernel_identity, load_key, prefixed, small, source,
 };
+pub(crate) use tessera_steps::{Crossing, Ring};
 pub use tessera_work::{Load, Ops};
 pub use tree::{
     RING_CHUNK, T, Term, Tree, Wants, kept_row_widths, sliding_ring, sliding_ring_slack,

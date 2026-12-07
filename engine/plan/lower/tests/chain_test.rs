@@ -424,7 +424,7 @@ fn made_identity_no_leak() {
     for _ in 0..100 {
         assert_eq!(step.kernel.identity(), id);
         assert_eq!(step.kernel.entry(), id.0);
-        assert!(dev.step_seconds(&plan, &step).unwrap() > 0.0);
+        assert!(dev.step_seconds(&plan, &step).unwrap().0 > 0.0);
     }
     assert_eq!(calls.load(Ordering::Relaxed), 1);
 
@@ -464,7 +464,7 @@ fn unmeasured_skips_source() {
     );
     let plan = Plan::default();
     assert!(dev.seconds(&k, 16) > 0.0);
-    assert!(dev.step_seconds(&plan, &step).unwrap() > 0.0);
+    assert!(dev.step_seconds(&plan, &step).unwrap().0 > 0.0);
     assert_eq!(calls.load(Ordering::Relaxed), 0);
     dev.fit([(&step, 2e-3)]);
     assert!((dev.seconds(&k, 16) - 2e-3).abs() < 1e-9);

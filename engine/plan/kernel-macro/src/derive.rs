@@ -11,7 +11,7 @@ use syn::{
 };
 
 /// Keys that take `= expr`.
-const VALUES: [&str; 24] = [
+const VALUES: [&str; 25] = [
     "name",
     "threads",
     "sizes",
@@ -30,6 +30,7 @@ const VALUES: [&str; 24] = [
     "crate",
     "variant",
     "wire",
+    "crossing",
     "commit",
     "shape",
     "row_slice",
@@ -39,14 +40,7 @@ const VALUES: [&str; 24] = [
 ];
 
 /// Keys that stand alone.
-const FLAGS: [&str; 6] = [
-    "shared",
-    "overwrites",
-    "unproven",
-    "crosses",
-    "no_spare",
-    "pdl",
-];
+const FLAGS: [&str; 5] = ["shared", "overwrites", "unproven", "no_spare", "pdl"];
 
 /// `key`, `key = expr` or `key(args)`. A kernel may take `::<..>`.
 struct Entry {
@@ -282,7 +276,6 @@ pub fn derive(input: DeriveInput) -> Result<Tokens, Error> {
     };
     let shared = flag("shared", quote!(shared));
     let overwrite = flag("overwrites", quote!(overwrites));
-    let crosses = flag("crosses", quote!(crosses));
     let no_spare = flag("no_spare", quote!(no_spare));
     let pdl = flag("pdl", quote!(pdl));
     let work = line
@@ -297,6 +290,9 @@ pub fn derive(input: DeriveInput) -> Result<Tokens, Error> {
     let wire = line
         .expr("wire")
         .map(|e| quote!(fn wire(&self) -> Option<tessera_graph::DType> { Some(#e) }));
+    let crossing = line
+        .expr("crossing")
+        .map(|e| quote!(fn crossing(&self) -> Option<#krate::Crossing> { Some(#e) }));
     let shape = (line.expr("threads").or(line.expr("shape")))
         .map(|e| quote!(fn shape(&self) -> Option<#krate::Shape> { Some((#e).into()) }));
     let guess = guess(&line, &krate)?;
@@ -363,7 +359,7 @@ pub fn derive(input: DeriveInput) -> Result<Tokens, Error> {
             #commit
             #shared
             #overwrite
-            #crosses
+            #crossing
             #no_spare
             #pdl
             #row_plan

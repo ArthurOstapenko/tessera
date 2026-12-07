@@ -22,7 +22,7 @@ pub use abi::{Arg, Launch, Shape, Source, ToArg, define_prefix, prefixed};
 pub use body::{GUESS, small, source};
 pub use extent::Extent;
 pub use kernel::{
-    COMMIT, Collective, Keeping, Kernel, KernelRef, Needs, PEEK, Resident, RowPlan,
+    COMMIT, Collective, Crossing, Keeping, Kernel, KernelRef, Needs, PEEK, Resident, Ring, RowPlan,
     kernel_identity, load_key,
 };
 pub use plan::{

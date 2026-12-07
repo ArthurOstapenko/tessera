@@ -3,9 +3,7 @@
 use super::trace::{Trace, Why};
 use crate::cost::Device;
 use crate::form::{F32_FORM, in_scope};
-use crate::kernels::{
-    AllGather, AllReduce, GatherRows, Narrow, ReduceScatter, Scatter, Widen, moved,
-};
+use crate::kernels::{AllGather, AllReduce, GatherRows, Narrow, ReduceScatter, Scatter, Widen};
 use crate::rule::{Draft, Read, Rule, ways};
 use crate::select::Home;
 use crate::tree::{T, Term, Tree};
@@ -318,15 +316,14 @@ impl<'a> Cover<'a> {
                 let w: usize = n.shape[1..].iter().product();
                 self.tree.parts.rows(rows, self.tree.rank as usize).0 * w
             };
-            let (rule, draft, moved_bytes) = match stage {
+            let (rule, draft) = match stage {
                 Stage::AllReduce => {
                     let sum = AllReduce {
                         len,
                         wire: self.tree.wire(t)?,
                         bf16,
                     };
-                    let bytes = moved(&sum, len, self.tree.bytes(t));
-                    (AllReduce::NAME, Draft::new(sum, [src], len), bytes)
+                    (AllReduce::NAME, Draft::new(sum, [src], len))
                 }
                 Stage::AllGather => {
                     let cols = n.shape.last().copied().unwrap_or(1).max(1);
@@ -338,8 +335,7 @@ impl<'a> Cover<'a> {
                         bf16,
                         widths,
                     };
-                    let bytes = moved(&gather, len, self.tree.bytes(t));
-                    (AllGather::NAME, Draft::new(gather, [src], len), bytes)
+                    (AllGather::NAME, Draft::new(gather, [src], len))
                 }
                 Stage::ReduceScatter => {
                     let (wire, total) = (self.tree.wire(t)?, self.tree.elements(src));
@@ -350,8 +346,7 @@ impl<'a> Cover<'a> {
                         wire,
                         bf16,
                     };
-                    let bytes = moved(&rs, total, self.tree.bytes(src));
-                    (ReduceScatter::NAME, Draft::new(rs, [src], len), bytes)
+                    (ReduceScatter::NAME, Draft::new(rs, [src], len))
                 }
                 Stage::GatherRows => {
                     let (wire, start) = (self.tree.wire(t)?, row_start(n.shape[0]));
@@ -361,15 +356,13 @@ impl<'a> Cover<'a> {
                         wire,
                         bf16,
                     };
-                    let bytes = moved(&gr, len, self.tree.bytes(t));
-                    (GatherRows::NAME, Draft::new(gr, [src], len), bytes)
+                    (GatherRows::NAME, Draft::new(gr, [src], len))
                 }
                 _ => unreachable!(),
             };
-            let moved = match stage {
-                Stage::ReduceScatter | Stage::GatherRows => self.device.half_ring(moved_bytes)?,
-                _ => self.device.all_reduce(moved_bytes)?,
-            };
+            let crossing = draft.kernel.crossing().expect("a collective crosses ranks");
+            let stored = |len| n.form.bytes(len);
+            let moved = self.device.crossing(&*draft.kernel, crossing, stored)?.0;
             let drafts = vec![draft];
             let cast = self.widening(zone, &drafts) + self.narrowing(zone, t, &drafts);
             let cost = moved + cast + self.need(src, zone)?;
@@ -680,15 +673,15 @@ impl<'a> Cover<'a> {
 
     /// Seconds for one draft. A module's sum costs the engine's.
     pub(crate) fn seconds(&self, zone: u32, d: &Draft) -> Option<f64> {
-        if d.kernel.name() == AllReduce::NAME {
-            let form = d.writes.map_or(F32_FORM, |w| self.tree.node(w).form);
-            return self
-                .device
-                .all_reduce(moved(&*d.kernel, d.len, form.bytes(d.len)));
-        }
+        let form = d.writes.map_or(F32_FORM, |w| self.tree.node(w).form);
         let weight = |r: &Read| matches!(r, Read::Node(t) if self.tree.weighed(*t));
         let cold = self.streams && d.reads.iter().any(weight);
-        Some(self.device.seconds_ref(zone, &d.kernel, d.len, cold))
+        let stored = |len| form.bytes(len);
+        Some(
+            self.device
+                .launch_secs(zone, &d.kernel, d.len, stored, cold)?
+                .0,
+        )
     }
 
     /// Seconds to widen reads the drafts cannot take as stored.

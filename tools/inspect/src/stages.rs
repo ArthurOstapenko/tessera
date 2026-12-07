@@ -156,7 +156,9 @@ impl Setup<'_> {
                     zone: step.zone,
                     covers,
                     bytes: step.write.bytes() + step.also.iter().map(|s| s.bytes()).sum::<usize>(),
-                    seconds: device.step_seconds(&plan, step).unwrap_or(0.0),
+                    seconds: device
+                        .step_seconds(&plan, step)
+                        .map_or(f64::INFINITY, |s| s.0),
                     sum: step.kernel.crosses(),
                     text: at,
                 });
