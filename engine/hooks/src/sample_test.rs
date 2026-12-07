@@ -39,7 +39,7 @@ fn top_logprobs_sorted() {
 
 /// Follower ranks decode thinking limits, phase, and logprobs.
 #[test]
-fn think_limit_crosses_ranks() {
+fn think_crosses_ranks() {
     let phase = Some(ThinkPhase {
         open: 1,
         close: 2,

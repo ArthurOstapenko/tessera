@@ -1,6 +1,6 @@
 //! Deterministic adaptive draft length controller for speculative decoding.
 
-pub use batch::{pad_tail, row_lp, take_cols};
+pub use batch::{BatchSkip, pad_tail, row_lp, take_cols};
 pub use depth::{LoadDepth, ProbeHold, batch_should_chain, prune_batch_depths};
 use length::{ADAPTIVE, FIXED, LENGTHS};
 use serde::{Deserialize, Serialize};
@@ -12,9 +12,9 @@ mod depth;
 mod depth_test;
 mod length;
 
-pub use crate::taps::{BatchSkip, StagedTaps};
 pub use length::{DFlashState, DFlashTiming, DraftAction, SkipCooldown, StepTiming};
 use length::{pow2_levels, row_bucket_levels};
+pub use tessera_run::StagedTaps;
 
 tessera_engine_settings::declare_registry!(SPEC = "speculative");
 tessera_engine_settings::declare_metric!(
@@ -75,7 +75,7 @@ impl SpecStats {
         &mut self,
         drafted: usize,
         accepted: usize,
-        emit: &mut dyn FnMut(crate::Event) -> bool,
+        emit: &mut dyn FnMut(tessera_engine_hooks::Event) -> bool,
     ) -> bool {
         self.record(drafted, accepted);
         Self::emit(drafted, accepted, emit)
@@ -85,17 +85,17 @@ impl SpecStats {
     pub fn emit(
         drafted: usize,
         accepted: usize,
-        emit: &mut dyn FnMut(crate::Event) -> bool,
+        emit: &mut dyn FnMut(tessera_engine_hooks::Event) -> bool,
     ) -> bool {
         Self::record_metrics(drafted, accepted);
-        emit(crate::Event::Spec { drafted, accepted })
+        emit(tessera_engine_hooks::Event::Spec { drafted, accepted })
     }
 
     /// Sums `Event::Spec` entries in `events`.
-    pub fn from_events(events: &[crate::Event]) -> Self {
+    pub fn from_events(events: &[tessera_engine_hooks::Event]) -> Self {
         let mut out = Self::default();
         for ev in events {
-            if let crate::Event::Spec { drafted, accepted } = *ev {
+            if let tessera_engine_hooks::Event::Spec { drafted, accepted } = *ev {
                 out.record(drafted, accepted);
             }
         }
@@ -384,7 +384,7 @@ impl SpecLen {
 
     /// Monotonic effective verify latency for `rows` target rows.
     pub fn verify_ms(&self, rows: usize) -> f64 {
-        let b = crate::row_bucket(rows);
+        let b = tessera_engine_hooks::row_bucket(rows);
         if b == 0 {
             return self.cost.verify_ms(0);
         }

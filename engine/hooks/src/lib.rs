@@ -6,27 +6,15 @@ use tessera_graph::Role;
 use tessera_lower::Slot;
 use tessera_run::{Profile, Run};
 
-pub mod adaptive;
-#[cfg(test)]
-mod adaptive_test;
-pub mod admit;
 pub mod coalesce;
-pub mod dfly;
-pub mod draft_vocab;
-#[cfg(test)]
-mod draft_vocab_test;
 pub mod guide;
 #[cfg(test)]
 mod guide_test;
 pub mod gumbel;
-pub mod interleave;
-#[cfg(test)]
-mod interleave_test;
 pub mod kept;
 #[cfg(test)]
 mod kept_test;
 pub mod lanes;
-pub use admit::mode;
 mod place;
 pub mod ple;
 #[cfg(test)]
@@ -37,9 +25,6 @@ mod sample_test;
 mod slot_snaps;
 #[cfg(test)]
 mod slot_snaps_test;
-pub mod spec_len;
-pub mod spec_wire;
-pub mod suffix;
 mod taps;
 #[cfg(test)]
 mod taps_test;

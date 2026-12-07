@@ -7,9 +7,9 @@ use crate::batch_spec::guided::{
 use crate::batch_spec::{ActiveSeq, retire_finished};
 use crate::spec_len::DraftAction;
 use crate::spec_loop::span;
-use tessera_engine_hooks::guide::spec::pack_guided_batch;
 use tessera_engine_hooks::sample::Sampler;
 use tessera_engine_hooks::{Allowed, Error, TapsBuf, TokenLogprob};
+use tessera_speculate_core::guided::pack_guided_batch;
 
 pub(super) use crate::batch_spec::guided::settle_admitted;
 

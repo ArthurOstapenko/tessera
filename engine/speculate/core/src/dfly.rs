@@ -1,6 +1,6 @@
 //! Hy4-flash DFly2 graph preparation and step tensor packing.
 
-use crate::{Error, Place, TapsIn, context_bucket, row_bucket};
+use tessera_engine_hooks::{Error, Place, TapsIn, context_bucket, row_bucket};
 use tessera_graph::DimName::{Context, Hidden, Picks, Rows, Seqs};
 use tessera_graph::{DimName, Graph};
 use tessera_interp::Tensor;

@@ -1,8 +1,8 @@
 //! Whether a batch takes one more request.
 
 use super::{Admitted, BatchMtp};
-pub(crate) use tessera_engine_hooks::admit::{Admit, Ask, Headroom};
 use tessera_engine_hooks::{CoalesceCfg, CoalesceLeader, pick_waiting};
+pub(crate) use tessera_speculate_core::admit::{Admit, Ask, Headroom};
 
 impl BatchMtp<'_> {
     /// Admits waiting requests, coalescing shared cold prefixes.

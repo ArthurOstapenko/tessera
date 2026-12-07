@@ -3,13 +3,13 @@
 use crate::mtp_draft::{MtpDrafter, MtpJob, MtpSpan};
 use crate::spec_len::SpecLen;
 pub(crate) use crate::spec_len::{pad_tail, row_lp, take_cols};
-use tessera_engine_hooks::spec_len::{
-    LoadDepth, ProbeHold, batch_should_chain, prune_batch_depths,
-};
 use tessera_engine_hooks::{Error, Hooks, Row, TapsBuf, TapsIn};
 pub(crate) use tessera_engine_hooks::{mtp_buckets, mtp_row_bucket};
 use tessera_interp::Tensor;
 use tessera_lower::{Slot, Wants};
+use tessera_speculate_core::spec_len::{
+    LoadDepth, ProbeHold, batch_should_chain, prune_batch_depths,
+};
 
 fn push_ple_rows(rows: &mut Vec<Row>, slot: u32, start: usize, anchor: u32, drafts: &[u32]) {
     let row = |(k, &token)| Row {

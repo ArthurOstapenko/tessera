@@ -3,7 +3,7 @@
 use super::mode::Mode;
 use super::{BatchMtp, DraftJob, SpecLen, admit};
 use std::time::Instant;
-use tessera_engine_hooks::spec_len::ProbeHold;
+use tessera_speculate_core::spec_len::ProbeHold;
 
 /// A round's start and its paused sequence count.
 pub(crate) type Mark = (Instant, usize);
@@ -106,7 +106,7 @@ impl BatchMtp<'_> {
             Vec::with_capacity(jobs.len()),
             Vec::with_capacity(jobs.len()),
         );
-        for r in tessera_engine_hooks::guide::spec::chunk_ranges(
+        for r in tessera_speculate_core::guided::chunk_ranges(
             jobs.iter().map(|j| j.committed.len()),
             cap,
         ) {

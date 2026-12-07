@@ -11,9 +11,9 @@ use crate::spec_loop::span;
 use crate::speculate::TapJob;
 use std::collections::VecDeque;
 use std::time::Instant;
-use tessera_engine_hooks::adaptive::{Mode, SlotRates};
 use tessera_engine_hooks::sample::Sampler;
 use tessera_engine_hooks::{Error, TapsBuf, TapsIn, TokenLogprob};
+use tessera_speculate_core::adaptive::{Mode, SlotRates};
 
 /// Per-sequence DFlash + MTP state during multi-slot dual decoding.
 pub(crate) struct BatchDfSeq {
@@ -723,7 +723,7 @@ impl BatchMtp<'_> {
         if depths.iter().all(|&d| d == 0) {
             return Ok(());
         }
-        let hold = tessera_engine_hooks::spec_len::ProbeHold::None;
+        let hold = tessera_speculate_core::spec_len::ProbeHold::None;
         let _ = self.apply_batch_mtp(jobs, raw_taps, &depths, hold, true, |j| {
             (
                 j.active_idx,

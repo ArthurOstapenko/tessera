@@ -2562,6 +2562,7 @@ dependencies = [
  "tessera-run",
  "tessera-run-device",
  "tessera-speculate",
+ "tessera-speculate-core",
  "tessera-testkit",
  "tessera-trace",
  "tessera-turns",
@@ -3401,6 +3402,7 @@ dependencies = [
  "tessera-run",
  "tessera-run-device",
  "tessera-speculate-cases",
+ "tessera-speculate-core",
  "tessera-testkit",
  "tessera-trace",
 ]
@@ -3420,8 +3422,25 @@ dependencies = [
  "tessera-models",
  "tessera-run-device",
  "tessera-speculate",
+ "tessera-speculate-core",
  "tessera-testkit",
  "tessera-trace",
+]
+
+[[package]]
+name = "tessera-speculate-core"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "tessera-engine-comm",
+ "tessera-engine-hooks",
+ "tessera-engine-settings",
+ "tessera-graph",
+ "tessera-interp",
+ "tessera-kv",
+ "tessera-lower",
+ "tessera-models",
+ "tessera-run",
 ]
 
 [[package]]

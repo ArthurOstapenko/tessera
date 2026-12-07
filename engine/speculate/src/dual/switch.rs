@@ -1,7 +1,7 @@
 //! Which drafter a dual selector uses next.
 
 use super::DualSelector;
-use tessera_engine_hooks::adaptive::Mode;
+use tessera_speculate_core::adaptive::Mode;
 
 /// Chooses the drafter. Ranks name a choice by its index.
 pub(super) trait Switch: Sync {

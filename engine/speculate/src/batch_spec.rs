@@ -8,15 +8,16 @@ use crate::spec_len::{CostModel, SpecLen, SpecStats};
 use crate::spec_loop::{FNV_SEED, fnv_u32, span};
 use crate::suffix::{SuffixCfg, SuffixState};
 use std::collections::VecDeque;
-use tessera_engine_hooks::guide::spec::GuidedSeq;
 use tessera_engine_hooks::sample::{Sampler, Target, accept, commit_tokens};
 use tessera_engine_hooks::{
     EXACT_TAIL_SPLIT, Error, Event, ExactAdopt, Hooks, Kept, Pick, Reason, Request, Row, Sink,
     SlicedPrefill, SlotSnaps, TapsBuf, TapsIn, TokenLogprob, VerifyOut, VerifyRows, VisualPrompt,
-    coalesce_len, release_snaps, replay_mtp_admit, spec_len::LoadDepth, split_len,
+    coalesce_len, release_snaps, replay_mtp_admit, split_len,
 };
 use tessera_engine_settings::metrics::LoadGauge;
 use tessera_lower::Wants;
+use tessera_speculate_core::guided::GuidedSeq;
+use tessera_speculate_core::spec_len::LoadDepth;
 
 pub(crate) mod admit;
 mod depth;

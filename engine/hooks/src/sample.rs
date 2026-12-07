@@ -98,6 +98,7 @@ impl Sampling {
 }
 
 pub use crate::taps::{ThinkLimit, ThinkPhase, Thought};
+pub mod plan;
 
 /// Per-sequence deterministic PRNG and token sampler.
 pub struct Sampler {

@@ -1,7 +1,9 @@
 //! Regression tests for adaptive DFlash timing calibration and drift immunity.
 
 use tessera_engine::comm::{Reader, Writer};
-use tessera_engine_hooks::spec_len::{CostModel, DFlashTiming, DraftAction, SkipCooldown, SpecLen};
+use tessera_speculate_core::spec_len::{
+    CostModel, DFlashTiming, DraftAction, SkipCooldown, SpecLen,
+};
 
 fn mk_policy() -> SpecLen {
     SpecLen::adaptive(7, CostModel::dual_dflash())

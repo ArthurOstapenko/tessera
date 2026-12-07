@@ -1,8 +1,8 @@
 //! Draft depth from measured round times.
 
 use super::{MAX_K, SpecLen};
-use crate::{mtp_row_bucket, row_bucket};
 use std::collections::BTreeMap;
+use tessera_engine_hooks::{mtp_row_bucket, row_bucket};
 
 /// Weight of a new round time in the running mean.
 const ALPHA: f64 = 0.1;

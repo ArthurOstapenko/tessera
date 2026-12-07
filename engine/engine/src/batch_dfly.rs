@@ -3,8 +3,6 @@
 use std::collections::VecDeque;
 use std::time::Instant;
 use tessera_engine_hooks::Sink;
-use tessera_engine_hooks::adaptive::{ModeTokens, SlotRates};
-use tessera_engine_hooks::dfly::DflySeq;
 use tessera_engine_hooks::sample::{Sampler, argmax};
 use tessera_engine_hooks::{Error, Hooks, Request, Row};
 use tessera_lower::Wants;
@@ -14,6 +12,8 @@ use tessera_speculate::dfly_host::{
     retire_from, run_prefill_taps, step_verified_seq, taps_slice, verify_rows,
 };
 use tessera_speculate::{CostModel, DflyDrafter, SpecLen};
+use tessera_speculate_core::adaptive::{ModeTokens, SlotRates};
+use tessera_speculate_core::dfly::DflySeq;
 
 crate::metric_registry!(DFLY_METRICS = "dfly");
 crate::metric!(DFLY_ROUNDS in DFLY_METRICS = Counter "tessera:dfly_rounds_total", "DFly2 verify rounds.");

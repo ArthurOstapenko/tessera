@@ -21,8 +21,8 @@ pub use dual::{DualSelector, DualSpeculate};
 pub use mtp_draft::{MtpDrafter, MtpSpeculate};
 pub use spec_len::{CostModel, SpecLen};
 pub use speculate::{Drafter, SpecStats, Speculate};
-pub use tessera_engine_hooks::adaptive::ModeTokens;
-use tessera_engine_hooks::{draft_vocab, spec_len, suffix};
+pub use tessera_speculate_core::adaptive::ModeTokens;
+use tessera_speculate_core::{draft_vocab, spec_len, suffix};
 
 #[doc(hidden)]
 pub mod dfly_host {
@@ -34,5 +34,5 @@ pub mod dfly_host {
         ActiveSeq, Admitted, BatchCore, RoundHost, drive_follow, drive_step, notify_kept,
         queue_request, retire_finished, retire_from, verify_rows,
     };
-    pub use tessera_engine_hooks::interleave::Work;
+    pub use tessera_speculate_core::interleave::Work;
 }

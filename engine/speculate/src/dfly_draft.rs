@@ -5,11 +5,11 @@ use crate::spec_len::{CostModel, SpecLen};
 use crate::spec_loop::{SpecReq, run_speculate, spec_entry};
 use crate::speculate::{DraftCore, draft_methods};
 use tessera_engine_comm::Transport;
-use tessera_engine_hooks::dfly::{DflyBatchArgs, DflySeq, pack_step_batch, prepare_graph};
 use tessera_engine_hooks::{Error, Event, Hooks, Lanes, Place, TapsBuf, open_rank};
 use tessera_graph::{Graph, Role};
 use tessera_lower::{Recipe, Settings, Wants, Weight};
 use tessera_run::{Run, open};
+use tessera_speculate_core::dfly::{DflyBatchArgs, DflySeq, pack_step_batch, prepare_graph};
 
 /// Runs Hy4-flash's 5-layer DFly2 drafter with kept KV.
 pub struct DflyDrafter {

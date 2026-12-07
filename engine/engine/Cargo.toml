@@ -18,6 +18,7 @@ tessera-device = { workspace = true }
 tessera-device-grid = { workspace = true }
 tessera-engine-comm = { workspace = true }
 tessera-engine-hooks = { workspace = true }
+tessera-speculate-core = { workspace = true }
 tessera-engine-settings = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-interp = { workspace = true }

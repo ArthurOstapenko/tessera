@@ -4,12 +4,6 @@ use crate::spec_len::{DFlashState, DFlashTiming, DraftAction, SpecLen};
 use crate::speculate::{Drafter, SpecStats};
 use std::time::Instant;
 use tessera_engine_comm::Transport;
-pub(crate) use tessera_engine_hooks::dfly::DflyCopy as D2dCopy;
-pub(crate) use tessera_engine_hooks::spec_wire::{
-    FNV_SEED, PleRound, SharedSum, SharedTransport, SpecReq, fill_d2d, fnv_u32, follow_loop,
-    ple_all_cached, ple_mark_cached, ple_round, ple_shape, round_ple, run_speculate,
-    run_speculate_timed, span, start_req, validate_ple,
-};
 use tessera_engine_hooks::{
     Error, Event, GumbelKey, Hooks, PleRowFormat, PleStore, Request, TapsBuf,
 };
@@ -17,6 +11,12 @@ use tessera_graph::{Graph, Role};
 use tessera_interp::Tensor;
 use tessera_lower::{Device, Slot};
 use tessera_run::{Error as RunError, Run};
+pub(crate) use tessera_speculate_core::dfly::DflyCopy as D2dCopy;
+pub(crate) use tessera_speculate_core::spec_wire::{
+    FNV_SEED, PleRound, SharedSum, SharedTransport, SpecReq, fill_d2d, fnv_u32, follow_loop,
+    ple_all_cached, ple_mark_cached, ple_round, ple_shape, round_ple, run_speculate,
+    run_speculate_timed, span, start_req, validate_ple,
+};
 
 /// Verifies TP ranks agree on PLE, TTT, and beam modes.
 pub(crate) fn agree_ple_mode(

@@ -11,6 +11,7 @@ members = [
     "engine/settings",
     "engine/speculate",
     "engine/speculate/cases",
+    "engine/speculate/core",
     "engine/speculate/tree",
     "examples/recipes/*/model",
     "frontend/*",
@@ -110,6 +111,7 @@ tessera-serve = { path = "frontend/serve" }
 tessera-sim = { path = "engine/plan/sim" }
 tessera-speculate = { path = "engine/speculate" }
 tessera-speculate-cases = { path = "engine/speculate/cases" }
+tessera-speculate-core = { path = "engine/speculate/core" }
 tessera-speculate-tree = { path = "engine/speculate/tree" }
 tessera-steps = { path = "engine/plan/steps" }
 tessera-work = { path = "engine/gpu/work" }

@@ -11,15 +11,15 @@ use crate::spec_len::SpecLen;
 use crate::spec_loop::span;
 use crate::speculate::{Drafter, TapJob};
 use std::collections::VecDeque;
-use tessera_engine_hooks::adaptive::{BatchAdaptive, SlotAsk, SlotRates};
 use tessera_engine_hooks::{Error, Head, Hooks, Pick, Row, TapsBuf, TapsIn, VerifyOut, split_len};
 use tessera_lower::Wants;
+use tessera_speculate_core::adaptive::{BatchAdaptive, SlotAsk, SlotRates};
 
 mod dflash;
 mod shared;
 pub use shared::*;
 mod dual_batch;
-use tessera_engine_hooks::interleave;
+use tessera_speculate_core::interleave;
 
 pub use dflash::BatchDFlash;
 pub(crate) use dual_batch::BatchDfSeq;
@@ -377,7 +377,7 @@ impl<'a> BatchMtp<'a> {
         taps: &TapsBuf,
         depths: &[usize],
         specs: &[SpecLen],
-        hold: tessera_engine_hooks::spec_len::ProbeHold,
+        hold: tessera_speculate_core::spec_len::ProbeHold,
         vocab: Option<usize>,
     ) -> Result<BatchDrafts, Error> {
         let stride = self
@@ -497,7 +497,7 @@ impl<'a> BatchMtp<'a> {
         items: &'b [T],
         taps: &TapsBuf,
         depths: &[usize],
-        hold: tessera_engine_hooks::spec_len::ProbeHold,
+        hold: tessera_speculate_core::spec_len::ProbeHold,
         dual_spec: bool,
         project: impl Fn(&'b T) -> (usize, MtpJob<'b>),
     ) -> Result<(Vec<usize>, Vec<usize>), Error> {
@@ -632,7 +632,7 @@ impl<'a> BatchMtp<'a> {
             &taps,
             &[avail],
             specs,
-            tessera_engine_hooks::spec_len::ProbeHold::None,
+            tessera_speculate_core::spec_len::ProbeHold::None,
             act.draft_vocab.limit(),
         )?;
         act.draft_lps = lps.pop().unwrap_or_default();

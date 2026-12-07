@@ -2,12 +2,12 @@
 
 use super::{open_dflash as open_dr, open_tp_pair, spec_events, target_spec};
 use tessera_engine::testing::{collect_ids, gen_ids, loopback_links, open_target, req};
-use tessera_engine_hooks::spec_len::StagedTaps;
 use tessera_engine_hooks::{Hooks, Row, TapsIn};
 use tessera_models::decoder::{Config, stepper};
 use tessera_models::dflash;
 use tessera_models::shared::Swiglu;
 use tessera_speculate::{BatchDFlash, CostModel, SpecLen, Speculate};
+use tessera_speculate_core::spec_len::StagedTaps;
 use tessera_testkit::{Noise, weights};
 use tessera_trace::Norm;
 

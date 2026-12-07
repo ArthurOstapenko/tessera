@@ -1,7 +1,8 @@
-use super::spec::{GuidedSeq, WalkPlan, walk_ff};
-use crate::Request;
-use crate::guide::{Allowed, Fault, Guide, Rules};
-use crate::sample::{Sampler, Sampling};
+use crate::guided::{GuidedSeq, walk_ff};
+use tessera_engine_hooks::Request;
+use tessera_engine_hooks::guide::{Allowed, Fault, Guide, Rules};
+use tessera_engine_hooks::sample::plan::WalkPlan;
+use tessera_engine_hooks::sample::{Sampler, Sampling};
 
 #[derive(Clone)]
 struct MockGuide(usize, Vec<Action>);
@@ -79,7 +80,7 @@ fn walk_ff_splices_span() {
 }
 
 #[test]
-fn guided_seq_drains_forced() {
+fn seq_drains_forced() {
     let g = MockGuide(
         0,
         vec![
@@ -183,15 +184,15 @@ fn min_tokens_eos_guide() {
     assert_eq!(gs.greedy_next(None).0, Allowed::Few(vec![7, 8]));
     let mut made = 0usize;
     let done = gs.take_one(7, None, None, |id, _| {
-        crate::sample::take(&req, &mut made, id, || true)
+        tessera_engine_hooks::sample::take(&req, &mut made, id, || true)
     });
-    assert_eq!((made, done), (1, Some(crate::Reason::Stop)));
+    assert_eq!((made, done), (1, Some(tessera_engine_hooks::Reason::Stop)));
     // Think close token survives min_tokens ban.
     let treq = Request {
         stop: vec![2],
         min_tokens: 2,
         max_tokens: 4,
-        think: Some(crate::ThinkLimit {
+        think: Some(tessera_engine_hooks::ThinkLimit {
             open: 1,
             close: 2,
             budget: 0,

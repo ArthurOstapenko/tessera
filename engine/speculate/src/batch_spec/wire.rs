@@ -4,8 +4,9 @@ use super::mode::Lone;
 use super::tuned::Policy;
 use super::{Admitted, BatchCore, BatchMtp, retire_from};
 use tessera_engine_comm::{Reader, Writer};
-use tessera_engine_hooks::{Error, Event, ExactAdopt, Reason, Request, spec_len::LoadDepth};
+use tessera_engine_hooks::{Error, Event, ExactAdopt, Reason, Request};
 use tessera_run::Error as RunError;
+use tessera_speculate_core::spec_len::LoadDepth;
 
 /// Shared coordinator and follower lifecycle for batched speculative loops.
 pub trait RoundHost<'a> {

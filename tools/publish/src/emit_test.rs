@@ -3,7 +3,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::emit::{append_exports, clean, emit_members, prune, relative, resolve_mods, sync_file};
+use crate::emit::{
+    append_exports, clean, emit_members, is_package, prune, relative, resolve_mods, sync_file,
+};
 use crate::lint;
 use crate::meta::{Meta, Package, Target, load};
 use crate::plan::{Kind, Member, Out, Role};
@@ -243,7 +245,7 @@ fn legacy_rewrite(meta: &Meta, out: &Out, m: &Member, dir: &Path) -> BTreeMap<Pa
                     .and_then(|n| n.to_str())
                     .unwrap_or_default();
                 if path.is_dir() {
-                    if !(d == from && skip.contains(&name)) {
+                    if !(d == from && skip.contains(&name)) && !is_package(meta, &path) {
                         todo.push(path);
                     }
                     continue;

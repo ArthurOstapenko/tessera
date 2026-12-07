@@ -7,8 +7,8 @@ use crate::speculate::{Drafter, SpecStats};
 use std::sync::Arc;
 use switch::{DWELL, SWITCHES};
 use tessera_engine_comm::{Reader, Writer};
-use tessera_engine_hooks::adaptive::{Mode, ModeState, ModeTokens};
 use tessera_engine_hooks::{Error, Event, Hooks, TapsBuf, TapsIn};
+use tessera_speculate_core::adaptive::{Mode, ModeState, ModeTokens};
 
 mod switch;
 

@@ -6,17 +6,17 @@ use crate::draft_vocab::DraftVocabState;
 use crate::mtp_draft::MtpSpan;
 use crate::spec_len::SpecStats;
 use crate::spec_loop::{fnv_u32, span};
-use tessera_engine_hooks::guide::spec::{
-    EmitCtx, GuidedBatch, GuidedSeq, GuidedSlot, GuidedVerify, chunk_ranges, finish_guided_step,
-    pack_guided_batch,
-};
 use tessera_engine_hooks::sample::{Sampler, Target, accept};
 use tessera_engine_hooks::{
     Error, Event, Hooks, Reason, Request, Row, Sink, TapsBuf, TokenLogprob,
 };
 use tessera_lower::Wants;
+use tessera_speculate_core::guided::{
+    EmitCtx, GuidedBatch, GuidedSeq, GuidedSlot, GuidedVerify, chunk_ranges, finish_guided_step,
+    pack_guided_batch,
+};
 
-pub(crate) use tessera_engine_hooks::guide::spec::settle_admitted;
+pub(crate) use tessera_speculate_core::guided::settle_admitted;
 
 /// Target verify outputs for a guided batch round.
 pub(crate) struct GuidedRun {

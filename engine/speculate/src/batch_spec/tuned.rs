@@ -5,12 +5,12 @@ use super::mode::Lone;
 use super::{BatchCore, BatchMtp, DEFAULT_SLICES, RoundHost};
 use crate::suffix::SuffixCfg;
 use tessera_engine_comm::{Reader, Writer};
-use tessera_engine_hooks::spec_len::LoadDepth;
 use tessera_models::dflash_beam::{
     DEFAULT_CHAIN_CONF as BEAM_CHAIN_CONF, DEFAULT_FORK_GAP as BEAM_FORK_GAP,
     DEFAULT_PASSES as BEAM_PASSES, DEFAULT_WIDTH as BEAM_WIDTH,
 };
 use tessera_models::dflash_ttt::DEFAULT_EVERY as TTT_EVERY;
+use tessera_speculate_core::spec_len::LoadDepth;
 
 // Admit headroom, solo mode, then rounds between MTP depth probes.
 tessera_registry::knob_table! {

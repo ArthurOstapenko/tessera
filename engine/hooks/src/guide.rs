@@ -1,9 +1,5 @@
 //! Guides: per-answer rules on which tokens come next.
 
-pub mod spec;
-#[cfg(test)]
-mod spec_test;
-
 use crate::Reason;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;

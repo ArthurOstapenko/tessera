@@ -1,8 +1,8 @@
 //! Online EKF step-cost model and batch adaptive draft allocator.
 
-use crate::row_bucket;
 use crate::spec_len::MAX_K;
 use std::collections::HashMap;
+use tessera_engine_hooks::row_bucket;
 
 const ALPHA: f64 = 0.25;
 const GLOBAL_ALPHA: f64 = 0.05;

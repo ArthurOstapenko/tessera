@@ -1,16 +1,17 @@
 //! Shared speculative wire helpers, device copies, and rank transport wrappers.
 
 use crate::dfly::DflyCopy;
-use crate::guide::spec::{GuidedSeq, MAX_FF_BLOCK, WalkPlan};
-use crate::gumbel::GumbelKey;
-use crate::lanes::{Lanes, decode_patches, encode_patches};
-use crate::sample::{Sampler, Target, accept, take_lp};
+use crate::guided::{GuidedSeq, MAX_FF_BLOCK};
 use crate::spec_len::SpecStats;
-use crate::{
-    Error, Event, Head, Hooks, PleRowFormat, PleStore, Reason, Request, Row, TapsBuf, TokenLogprob,
-};
 use std::time::Instant;
 use tessera_engine_comm::{Reader, Writer};
+use tessera_engine_hooks::gumbel::GumbelKey;
+use tessera_engine_hooks::lanes::{Lanes, decode_patches, encode_patches};
+use tessera_engine_hooks::sample::plan::WalkPlan;
+use tessera_engine_hooks::sample::{Sampler, Target, accept, take_lp};
+use tessera_engine_hooks::{
+    Error, Event, Head, Hooks, PleRowFormat, PleStore, Reason, Request, Row, TapsBuf, TokenLogprob,
+};
 use tessera_graph::DimName::Vocab;
 use tessera_graph::{Bf16, E4M3, Graph, Role};
 use tessera_interp::Tensor;

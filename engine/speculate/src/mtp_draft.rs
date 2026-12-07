@@ -551,7 +551,7 @@ pub(crate) fn draft_mtp_batch(
     if !drafter.has_head() {
         let (caps, hold) = (
             vec![chain_n; n],
-            tessera_engine_hooks::spec_len::ProbeHold::None,
+            tessera_speculate_core::spec_len::ProbeHold::None,
         );
         return draft_batch_headless(
             target,
