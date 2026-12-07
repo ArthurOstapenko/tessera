@@ -138,7 +138,7 @@ jobs:
       matrix:
         include:
           - arch: amd64
-            os: blacksmith-4vcpu-ubuntu-2404
+            os: ubuntu-24.04
             platform: linux/amd64
             features: cuda,rocm
             target: prebuilt
@@ -150,7 +150,7 @@ jobs:
             target: prebuilt
             libs: libnvrtc.so.13 libibverbs.so.1
           - arch: intel
-            os: blacksmith-4vcpu-ubuntu-2404
+            os: ubuntu-24.04
             platform: linux/amd64
             # Level Zero and ocloc load at run time. No build-time deps.
             features: intel
@@ -286,7 +286,7 @@ jobs:
         include:
           - backend: cuda
             arch: amd64
-            os: blacksmith-4vcpu-ubuntu-2404
+            os: ubuntu-24.04
             platform: linux/amd64
           - backend: cuda
             arch: arm64
@@ -294,11 +294,11 @@ jobs:
             platform: linux/arm64
           - backend: rocm
             arch: amd64
-            os: blacksmith-4vcpu-ubuntu-2404
+            os: ubuntu-24.04
             platform: linux/amd64
           - backend: intel
             arch: amd64
-            os: blacksmith-4vcpu-ubuntu-2404
+            os: ubuntu-24.04
             platform: linux/amd64
     runs-on: ${{ matrix.os }}
     permissions:
