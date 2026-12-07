@@ -166,6 +166,7 @@ static __device__ __forceinline__ void mx8_prep_f32(
 // Quantizes X[m, k] once to packed E4M3 and UE8M0 scales.
 extern "C" __global__ __launch_bounds__(MM_MX8_THREADS, MM_PREP_BLK) void tessera_mm_mxfp8_prep(
     const mma::x_t* x, float* out, u32 m, u32 k) {
+    TESSERA_PDL();
 #if DTR_MX8
     u64 total = u64(m) * (k >> 5u); u32 lane = threadIdx.x & 31u, warp = threadIdx.x >> 5u;
     u8* xq = reinterpret_cast<u8*>(out); u8* xs = xq + u64(m) * k;
@@ -515,6 +516,7 @@ static __device__ __forceinline__ void fg_mxfp8_mx8(
 extern "C" __global__ __launch_bounds__(MM_MX8_THREADS, MM_MX8_BLK) void tessera_mm_mxfp8_mx8(
     const float* xpre, const u8* w, const mx8_o_t* other, mx8_y_t* out, u32 m, u32 n,
     u32 k, u32 mode) {
+    TESSERA_PDL();
 #if DTR_MX8
     fg_mxfp8_mx8<false, (MM_MX8_BLK < 2)>(xpre, w, other, out, m, n, k, mode, 1u);
 #else
@@ -526,6 +528,7 @@ extern "C" __global__ __launch_bounds__(MM_MX8_THREADS, MM_MX8_BLK) void tessera
 extern "C" __global__ __launch_bounds__(MM_MX8_THREADS, MM_MX8_SK_BLK) void tessera_mm_mxfp8_mx8_sk(
     const float* xpre, const u8* w, const mx8_o_t* other, mx8_y_t* out, u32 m, u32 n,
     u32 k, u32 mode, u32 ks) {
+    TESSERA_PDL();
 #if DTR_MX8
     fg_mxfp8_mx8<true, (MM_MX8_SK_BLK < 2)>(xpre, w, other, out, m, n, k, mode, ks);
 #else
@@ -536,6 +539,7 @@ extern "C" __global__ __launch_bounds__(MM_MX8_THREADS, MM_MX8_SK_BLK) void tess
 // Split-K reduction with optional MXFP8 epilogue and output quantization.
 extern "C" __global__ __launch_bounds__(MM_MX8_THREADS, MM_PREP_BLK) void tessera_mm_reduce_mx8(
     const float* part, const mx8_o_t* other, mx8_y_t* out, u32 m, u32 n, u32 ks, u32 mode) {
+    TESSERA_PDL();
 #if DTR_MX8
     u32 tid = threadIdx.x, row = blockIdx.y, col = (blockIdx.x * 256u + tid) << 2u;
     bool valid = row < m && col < n;
@@ -599,6 +603,7 @@ static __device__ __forceinline__ float4 nmx_load_sum(
 extern "C" __global__ __launch_bounds__(MM_MX8_THREADS, MM_NORM_BLK) void tessera_norm_mxfp8(
     const nmx_a_t* a, const nmx_b_t* b, const nmx_c_t* c, const nmx_w_t* w, u8* out,
     nmx_s_t* sum_out, u32 rows, u32 width, float eps, u32 flags) {
+    TESSERA_PDL();
 #if DTR_MX8
     u32 row = blockIdx.x;
     if (row >= rows) return;
@@ -820,12 +825,12 @@ static __device__ __forceinline__ void mx8_r64_multi_run(
 #define MX8_R64_DEF(NAME, K512) \
     extern "C" __global__ __launch_bounds__(MM_MX8_THREADS, MM_MX8_R64_BLK) void NAME( \
         const float* xpre, const u8* w, const mma::o_t* other, mma::y_t* out, u32 m, u32 n, u32 k, u32 mode) { \
-        MX8_R64_BODY((mx8_r64_s512<false, false, K512>(xpre, w, other, out, nullptr, nullptr, m, n, k, mode, 1u)), \
+        TESSERA_PDL(); MX8_R64_BODY((mx8_r64_s512<false, false, K512>(xpre, w, other, out, nullptr, nullptr, m, n, k, mode, 1u)), \
             ((void)xpre, (void)w, (void)other, (void)out, (void)m, (void)n, (void)k, (void)mode)); }
 #define MX8_R64_SK_DEF(NAME, K512) \
     extern "C" __global__ __launch_bounds__(MM_MX8_THREADS, MM_MX8_R64_BLK) void NAME( \
         const float* xpre, const u8* w, const mma::o_t* other, mma::y_t* out, u32 m, u32 n, u32 k, u32 mode, u32 ks) { \
-        MX8_R64_BODY((mx8_r64_s512<true, false, K512>(xpre, w, other, out, nullptr, nullptr, m, n, k, mode, ks)), \
+        TESSERA_PDL(); MX8_R64_BODY((mx8_r64_s512<true, false, K512>(xpre, w, other, out, nullptr, nullptr, m, n, k, mode, ks)), \
             ((void)xpre, (void)w, (void)other, (void)out, (void)m, (void)n, (void)k, (void)mode, (void)ks)); }
 // Pre-quantized 64x64 MXFP8 matmul for small batches.
 MX8_R64_DEF(tessera_mm_mxfp8_r64_mx8, true)

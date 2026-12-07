@@ -65,14 +65,10 @@ pub(crate) fn check_bounds(
     shape = Shape::grid((self.rows, 1), RGN_PF_THREADS),
     load = cuda_rgn_load,
     load_key = load_key((
-        self.rows,
-        self.width,
-        self.flags,
-        self.eps.map(f32::to_bits),
-        self.forms.map(|f| f.name()),
-        self.min_blocks,
+        (self.rows, self.width, self.flags, self.min_blocks),
+        (self.eps.map(f32::to_bits), self.forms.map(|f| f.name())),
     )),
-    unproven,
+    unproven, pdl,
 )]
 struct CudaResidGateNorm {
     rows: usize,

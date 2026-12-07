@@ -324,7 +324,7 @@ fn plain_bf16(form: &dyn Stored) -> Option<bool> {
         self.eps.map(f32::to_bits),
         self.forms.map(|f| f.name()),
     )),
-    unproven,
+    unproven, pdl,
 )]
 struct CudaResidGateSmall {
     rows: usize,

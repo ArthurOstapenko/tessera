@@ -148,6 +148,7 @@ TESSERA_FN float mxg_row_accum(u32* sm_u32, const mma::x_t* __restrict__ x,
 extern "C" __global__ __launch_bounds__(GEMV_MXFP8_RELU2_THREADS, GEMV_MXFP8_RELU2_BLK) void
 tessera_gemv_mxfp8_relu2(const mma::x_t* __restrict__ x, const u8* __restrict__ w,
                          mma::y_t* __restrict__ out, u32 n, u32 k) {
+    TESSERA_PDL();
     __shared__ __align__(16) u32 sm_buf[8][136];
     u32 warp = threadIdx.x >> 5;
     u32 lane = threadIdx.x & 31u;

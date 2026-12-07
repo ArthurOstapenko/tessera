@@ -68,6 +68,7 @@ tessera_registry::knob_table! {
         self.x_bf16, self.y_bf16, self.mid_bf16, self.form.name(),
     )),
     unproven,
+    pdl,
 )]
 struct Mxfp8GemvRelu2 {
     n: usize,

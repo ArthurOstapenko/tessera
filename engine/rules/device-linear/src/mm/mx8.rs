@@ -117,6 +117,7 @@ pub(super) fn mx8_defs(
     load_key = tessera_lower::load_key((self.m, self.k, self.min_blocks, self.evict, self.x_bf16)),
     shared,
     unproven,
+    pdl,
 )]
 pub(super) struct Mxfp8Prep {
     pub(super) m: usize,
@@ -207,6 +208,7 @@ fn mx8_prep_launches(p: &Mxfp8Prep, step: &Step) -> Vec<Launch> {
         self.x_mx8, self.r64, self.y_io, self.o_io,
     )),
     unproven,
+    pdl,
 )]
 struct Mxfp8Mx8 {
     m: usize,
@@ -331,6 +333,7 @@ fn mx8_mm_launches(k: &Mxfp8Mx8, step: &Step) -> Vec<Launch> {
         self.m, self.n, self.ks, self.mode, self.min_blocks, self.evict, self.y_io, self.o_io,
     )),
     unproven,
+    pdl,
 )]
 pub(super) struct Mxfp8Reduce {
     pub(super) m: usize,

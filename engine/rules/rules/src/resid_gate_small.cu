@@ -270,6 +270,7 @@ TESSERA_FN void rgn_wide_run(
         const u8* a, const u8* b, const u8* resid, const u8* w_inner, const u8* w_post,           \
         const u8* gate, const u8* w_next, u8* out, u8* out_x,                                     \
         u32 rows, u32 width, u32 flags, float eps_inner, float eps_post, float eps_next) {        \
+        TESSERA_PDL();                                                                            \
         rgn_t1_run<IO_MODE, MODE>(a, b, resid, w_inner, w_post, gate, w_next, out, out_x,         \
                                   rows, width, flags, eps_inner, eps_post, eps_next);             \
     }
@@ -279,6 +280,7 @@ TESSERA_FN void rgn_wide_run(
         const u8* a, const u8* b, const u8* resid, const u8* w_inner, const u8* w_post,           \
         const u8* gate, const u8* w_next, u8* out, u8* out_x,                                     \
         u32 rows, u32 width, u32 flags, float eps_inner, float eps_post, float eps_next) {        \
+        TESSERA_PDL();                                                                            \
         rgn_wide_run<MIX>(a, b, resid, w_inner, w_post, gate, w_next, out, out_x,                 \
                           rows, width, flags, eps_inner, eps_post, eps_next);                     \
     }

@@ -37,6 +37,7 @@ const RELOAD_SUM: u32 = 16;
     load = norm_mx8_load,
     load_key = load_key((self.rows, self.width, self.eps.to_bits(), self.flags, self.bf16_mask, self.min_blocks)),
     unproven,
+    pdl,
 )]
 struct NormMxfp8 {
     rows: usize,
