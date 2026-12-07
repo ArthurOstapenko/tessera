@@ -849,13 +849,13 @@ fn dec_ergo_knobs() {
             assert!(!pre.contains(&format!("R2_DEC_{m}")), "{m} in {pre}");
         }
     }
-    let ev0 = inspect("trellis_k2_mul1", "evict=0");
-    assert!(ev0[0].0.contains("#define R2_DEC_EVICT 0") && ev0[0].1 != def_k2[0].1);
-    assert!(ev0[1].0.contains("#define R2_DEC_EVICT 0") && ev0[1].1 != def_k2[1].1);
-    let (bm4, bm8) = (
+    let (ev0, bm4, bm8) = (
+        inspect("trellis_k2_mul1", "evict=0"),
         inspect("trellis_k2_mul1", "bm=4"),
         inspect("trellis_k2_mul1", "bm=8"),
     );
+    assert!(ev0[0].0.contains("#define R2_DEC_EVICT 0") && ev0[0].1 != def_k2[0].1);
+    assert!(ev0[1].0.contains("#define R2_DEC_EVICT 0") && ev0[1].1 != def_k2[1].1);
     assert!(bm4[0].2 & (1 << 8) != 0 && bm8[0].2 & (1 << 8) == 0 && bm4[0].1 != bm8[0].1);
 
     // Block overrides and k2_gen cap to 2.
@@ -870,12 +870,22 @@ fn dec_ergo_knobs() {
         assert!(!def[0].0.contains(&tag) && got[0].0.contains(&tag) && got[0].1 != def[0].1);
         assert!(!both || got[1].0.contains(&tag));
     }
-    scope::off(
-        g,
-        16,
-        32,
-        &k2_dev(&plat, 1, 0),
-        "picked_trellis_relu2_decode:max_rows=1",
-        "",
-    );
+    let off = "picked_trellis_relu2_decode:max_rows=1";
+    scope::off(g, 16, 32, &k2_dev(&plat, 1, 0), off, "");
+}
+
+#[test]
+fn dec_k2_defers_small() {
+    let tp = shard4(&build_relu2_graph(DecSpec::ergo()), MoeShard::Tp);
+    let sm120 = gpu_plat("sm_120", "NVIDIA RTX PRO 6000", 188, 1792e9, true);
+    let (u, d) = ("trellis_k2p5_pmul1x_f16", "trellis_k2_pmul1x_f16");
+    let mut dev = make_dev(&sm120, u, d, true, Compute::Bf16, 4, 0);
+    let run = |r, dv: &Device| lower(&tp, 0, &[(Rows, r)], dv).unwrap();
+    for rows in [1, 4, 8] {
+        let ns = names_of(&run(rows, &dev));
+        assert!(ns.contains(&"picked_trellis_dec_fc1") && ns.contains(&"picked_trellis_dec_down"));
+    }
+    assert_dec_picked(&run(16, &dev), Some(true), "r16");
+    dev.knobs.set("picked_trellis_decode:max_rows", 1).unwrap();
+    assert_dec_picked(&run(4, &dev), Some(true), "ov");
 }

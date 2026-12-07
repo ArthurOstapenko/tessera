@@ -613,7 +613,7 @@ struct r2_dec_up_run {
 
 #define R2_DEC_UP_FAST(NAME, K2, BOOK, DUAL, WT_WORDS, BTAB_W, WT_BUFS, BLK)                       \
     extern "C" __global__ __launch_bounds__(R2_THREADS, BLK) void NAME(R2_DEC_UP_ARGS) {           \
-        (void)uk2; (void)ubook;                                                                    \
+        TESSERA_PDL(); (void)uk2; (void)ubook;                                                     \
         __shared__ r2_dec_smem<WT_WORDS, BTAB_W, WT_BUFS> sm;                                      \
         u32 c, sk_idx, slot, rid_lane; bool has1; r2_dec_slot ds;                                  \
         if (!r2_up_setup<DUAL>(meta, up_w, total_rows, hidden, ffn, count, repeat, first, sk, K2,  \
@@ -626,7 +626,7 @@ struct r2_dec_up_run {
 
 #define R2_DEC_UP_DISP(NAME, DUAL, DISP, BLK)                                                      \
     extern "C" __global__ __launch_bounds__(R2_THREADS, BLK) void NAME(R2_DEC_UP_ARGS) {           \
-        __shared__ r2_dec_smem<2048u, 1024u> sm;                                                   \
+        TESSERA_PDL(); __shared__ r2_dec_smem<2048u, 1024u> sm;                                    \
         u32 c, sk_idx, slot, rid_lane; bool has1; r2_dec_slot ds;                                  \
         if (!r2_up_setup<DUAL>(meta, up_w, total_rows, hidden, ffn, count, repeat, first, sk, uk2, \
                                flags, c, has1, sk_idx, slot, rid_lane, ds)) return;                \
@@ -936,7 +936,7 @@ struct r2_dec_dn_run {
 
 #define R2_DEC_DN_FAST(NAME, K2, BOOK, DUAL, WT_WORDS, BTAB_W, WT_BUFS, BLK)                       \
     extern "C" __global__ __launch_bounds__(R2_THREADS, BLK) void NAME(R2_DEC_DN_ARGS) {           \
-        (void)dk2; (void)dbook;                                                                    \
+        TESSERA_PDL(); (void)dk2; (void)dbook;                                                     \
         __shared__ r2_dec_smem<WT_WORDS, BTAB_W, WT_BUFS> sm;                                      \
         u32 ob0, slot; bool has1; r2_dec_slot ds;                                                  \
         if (!r2_dn_setup<DUAL>(meta, down_w, out, total_rows, out_dim, ffn, count, first, K2,      \
@@ -948,7 +948,7 @@ struct r2_dec_dn_run {
 
 #define R2_DEC_DN_DISP(NAME, DUAL, DISP, BLK)                                                      \
     extern "C" __global__ __launch_bounds__(R2_THREADS, BLK) void NAME(R2_DEC_DN_ARGS) {           \
-        __shared__ r2_dec_smem<2048u, 1024u> sm;                                                   \
+        TESSERA_PDL(); __shared__ r2_dec_smem<2048u, 1024u> sm;                                    \
         u32 ob0, slot; bool has1; r2_dec_slot ds;                                                  \
         if (!r2_dn_setup<DUAL>(meta, down_w, out, total_rows, out_dim, ffn, count, first, dk2,     \
                                flags, ob0, has1, slot, ds)) return;                                \

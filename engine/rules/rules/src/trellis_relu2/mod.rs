@@ -298,7 +298,7 @@ fn dec_up_source(k: &Relu2DecUp) -> Source {
     accepts = dec_up_accepts,
     emits = f32_only,
     needs = dtr_needs(dec_up_entry(self).2),
-    unproven,
+    unproven, pdl,
 )]
 struct Relu2DecUp {
     rows: usize,
@@ -462,7 +462,7 @@ fn dec_dn_source(k: &Relu2DecDown) -> Source {
     accepts = dec_dn_accepts,
     emits = dec_dn_emits,
     needs = dtr_needs(dec_dn_entry(self).2),
-    unproven,
+    unproven, pdl,
 )]
 struct Relu2DecDown {
     rows: usize,
@@ -555,28 +555,28 @@ fn dec_dn_load(k: &Relu2DecDown, _: usize) -> Option<Load> {
 /// Fuses decode rotated trellis 2-projection ReLU^2 MoE stages.
 fn propose_relu2_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let m = match_relu2_chain(tree, at, false)?;
-    let tune = DecodeRelu2Tune::at(&tree.knobs, crate::plan_target(tree, m.x_rows));
-    if m.x_rows > tune.max_rows() || m.total_rows >= m.pre_min {
+    let target = crate::plan_target(tree, m.x_rows);
+    let tune = DecodeRelu2Tune::at(&tree.knobs, target);
+    let dec_max =
+        tree.knobs
+            .read_default("picked_trellis_decode", "max_rows", Some(&target), &[], 8);
+    let k2_plain = (is_k2_form(m.uk2, m.ubook) || is_k2_form(m.dk2, m.dbook)) && m.up.repeat > 1;
+    if m.x_rows > tune.max_rows() || m.total_rows >= m.pre_min || (k2_plain && m.x_rows <= dec_max)
+    {
         return None;
     }
     let grouped = m.x_rows >= tune.group_min_rows() && m.total_rows >= 4;
-    let bm = if grouped {
-        match tune.bm() {
-            Some(4) => 4,
-            Some(DEC_BM) => DEC_BM,
-            _ => {
-                if m.x_rows <= 4
-                    && max_tiles(m.total_rows, m.down.count, 4)
-                        <= max_tiles(m.total_rows, m.down.count, DEC_BM)
-                {
-                    4
-                } else {
-                    DEC_BM
-                }
-            }
+    let bm = match (grouped, tune.bm()) {
+        (true, Some(4)) => 4,
+        (true, Some(DEC_BM)) | (false, _) => DEC_BM,
+        (true, _)
+            if m.x_rows <= 4
+                && max_tiles(m.total_rows, m.down.count, 4)
+                    <= max_tiles(m.total_rows, m.down.count, DEC_BM) =>
+        {
+            4
         }
-    } else {
-        DEC_BM
+        _ => DEC_BM,
     };
     let evict = tune.evict();
     let up_min_blocks = read_min_blocks(&tune, m.ubook, m.uk2);
@@ -586,39 +586,18 @@ fn propose_relu2_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         read_min_blocks(&tune, m.dbook, m.dk2)
     };
 
-    let mut base_up_flags = 0u32;
-    if m.x_bf16 {
-        base_up_flags |= R2_X_BF16;
-    }
+    let flag = |on: bool, bit: u32| if on { bit } else { 0 };
+    let mut base_up_flags = flag(m.x_bf16, R2_X_BF16)
+        | flag(m.up.y_bf16, R2_UP_Y_BF16)
+        | flag(m.relu_bf16, R2_RELU_BF16)
+        | flag(m.down.x_bf16, R2_INNER_BF16);
     if let Some((_, sg_bf16)) = m.signs_in {
-        base_up_flags |= R2_HAS_SIGNS_IN;
-        if sg_bf16 {
-            base_up_flags |= R2_SIGNS_IN_BF16;
-        }
-        if m.up.x_bf16 {
-            base_up_flags |= R2_X_ROUND_BF16;
-        }
+        base_up_flags |=
+            R2_HAS_SIGNS_IN | flag(sg_bf16, R2_SIGNS_IN_BF16) | flag(m.up.x_bf16, R2_X_ROUND_BF16);
     }
-    if m.up.y_bf16 {
-        base_up_flags |= R2_UP_Y_BF16;
-    }
-    if m.relu_bf16 {
-        base_up_flags |= R2_RELU_BF16;
-    }
-    if m.down.x_bf16 {
-        base_up_flags |= R2_INNER_BF16;
-    }
-
-    let mut base_down_flags = 0u32;
-    if m.down.post == 1 {
-        base_down_flags |= R2_HAS_SIGNS_OUT;
-        if m.down.o_bf16 {
-            base_down_flags |= R2_SIGNS_OUT_BF16;
-        }
-    }
-    if m.down.y_bf16 {
-        base_down_flags |= R2_OUT_BF16;
-    }
+    let base_down_flags = flag(m.down.post == 1, R2_HAS_SIGNS_OUT)
+        | flag(m.down.post == 1 && m.down.o_bf16, R2_SIGNS_OUT_BF16)
+        | flag(m.down.y_bf16, R2_OUT_BF16);
 
     let chunks = m.up.n / BLOCK;
     let out_len = m.total_rows * m.down.n;
