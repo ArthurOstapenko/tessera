@@ -276,9 +276,9 @@ fn greedy_order(
         lives.run(next);
         if is_comm[next] {
             next_seq += 1;
-            comm_seq[s.ops[next].write.0 as usize] = next_seq;
+            comm_seq[s.base_val(s.ops[next].write).0 as usize] = next_seq;
             for &v in &s.ops[next].also {
-                comm_seq[v.0 as usize] = next_seq;
+                comm_seq[s.base_val(v).0 as usize] = next_seq;
             }
         } else {
             for &v in &s.ops[next].reads {
@@ -486,6 +486,7 @@ pub(crate) fn strip_l2(s: &mut Selected, budget: usize) {
         also,
         ..o.clone()
     };
+    s.strip_interior = plan.interior().to_vec();
     (s.ops, s.strip_edges) = plan.expand(
         vals.len(),
         &orig,

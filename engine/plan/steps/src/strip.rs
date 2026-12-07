@@ -585,11 +585,17 @@ pub(crate) enum StripEmit {
 pub struct StripPlan {
     pub(crate) emits: Vec<StripEmit>,
     pub(crate) edges: Vec<(usize, usize)>,
+    pub(crate) interior: Vec<bool>,
     #[cfg(test)]
     pub(crate) regions: Vec<Vec<Vec<StripStep>>>,
 }
 
 impl StripPlan {
+    /// Marks ops strictly inside a strip region.
+    pub fn interior(&self) -> &[bool] {
+        &self.interior
+    }
+
     /// Expands this plan into concrete ops and value allocations.
     #[allow(clippy::too_many_arguments)]
     pub fn expand<O, V: Copy>(
@@ -741,11 +747,16 @@ pub fn build_strip_plan(
     let mut orig_end = vec![0usize; ops.len()];
     let mut reg_first = vec![0usize; regions.len()];
     let mut chain_edges = Vec::new();
-    let (mut emits, mut strip_id) = (Vec::with_capacity(ops.len() * 2), 0);
+    let (mut emits, mut interior, mut strip_id) = (
+        Vec::with_capacity(ops.len() * 2),
+        Vec::with_capacity(ops.len() * 2),
+        0,
+    );
     for i in 0..ops.len() {
         if !removed[i] {
             orig_end[i] = emits.len();
             emits.push(StripEmit::Orig(i));
+            interior.push(false);
         } else if let Some(ri) = at_slot[i] {
             reg_first[ri] = emits.len();
             let mut prev: Option<usize> = None;
@@ -764,6 +775,7 @@ pub fn build_strip_plan(
                             writes: st.writes.clone(),
                         },
                     });
+                    interior.push(prev.is_some());
                     prev = Some(cur);
                 }
                 strip_id += 1;
@@ -804,6 +816,7 @@ pub fn build_strip_plan(
     Some(StripPlan {
         emits,
         edges,
+        interior,
         #[cfg(test)]
         regions: expanded,
     })

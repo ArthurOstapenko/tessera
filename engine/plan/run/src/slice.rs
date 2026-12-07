@@ -232,10 +232,11 @@ pub(crate) fn plan_slices(plan: &Plan, slices: usize) -> Option<Vec<Cut>> {
         && plan
             .layer_live
             .iter()
-            .all(|(idx, _)| *idx > 0 && *idx < end && is_cut[*idx]);
+            .all(|(idx, _)| *idx > 0 && *idx < end)
+        && plan.layer_live.windows(2).all(|w| w[0].0 < w[1].0);
     if ssa_valid {
         for (idx, spans) in &plan.layer_live {
-            if !in_win(*idx) {
+            if !targets.iter().any(|&t| idx.abs_diff(t) <= win) {
                 continue;
             }
             let mut clean = Vec::with_capacity(spans.len());

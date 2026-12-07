@@ -87,4 +87,7 @@ fn qwen4_l2_strip() {
     (c.linear.value_heads, c.linear.value_dim) = (32, 128);
     c.layers = vec![tessera_models::qwen35::Mixing::Linear];
     tessera_parity::check_l2_strip(&stepper::<Moe>(&c));
+    c.stack.layers = 2;
+    c.layers = vec![tessera_models::qwen35::Mixing::Linear; 2];
+    tessera_parity::check_l2_strip_live(&stepper::<Moe>(&c));
 }

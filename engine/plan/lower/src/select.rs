@@ -107,6 +107,8 @@ pub struct Selected {
     pub rank: u32,
     /// Extra strip ordering edges `(before_op, after_op)`.
     pub strip_edges: Vec<(usize, usize)>,
+    /// Ops strictly inside a strip region.
+    pub strip_interior: Vec<bool>,
 }
 
 impl Selected {

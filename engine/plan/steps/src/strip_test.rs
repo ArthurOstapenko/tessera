@@ -66,6 +66,7 @@ fn strip_cases() {
             let r = &p.regions[0];
             assert_eq!([p.regions.len(), r.len(), r[0].len()], [1, 4, 7]);
             assert_eq!(p.edges, (0..27).map(|i| (i, i + 1)).collect::<Vec<_>>());
+            assert!(!p.interior()[0] && p.interior()[1..].iter().all(|&x| x));
             let rd = &r[1][0].reads;
             assert!(rd[0] == sl(0, 4194304, 4194304) && rd[3] == Ref::Keep(3));
         } else if f[0] == "tail" {

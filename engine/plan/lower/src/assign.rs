@@ -156,30 +156,40 @@ fn assign_with(s: &Selected, order: &[usize], waves: bool) -> Plan {
     let mut defined = if track_live {
         let mut d = vec![false; s.values.len()];
         for &v in &s.inputs {
-            d[v.0 as usize] = true;
+            d[s.base_val(v).0 as usize] = true;
         }
         d
     } else {
         Vec::new()
     };
     let mut prev_layer: Option<&str> = None;
+    let mut strip_layer: Option<&str> = None;
     for (at, &i) in order.iter().enumerate() {
         if track_live {
             let cur_layer = Step::layer_tag(s.ops[i].site.as_deref());
-            if let (Some(a), Some(c)) = (prev_layer, cur_layer)
-                && a != c
-            {
-                b.record_layer_live(at, &defined);
-            }
-            if cur_layer.is_some() {
-                prev_layer = cur_layer;
+            if s.strip_interior.get(i).copied().unwrap_or(false) {
+                if cur_layer.is_some() && cur_layer != prev_layer {
+                    strip_layer = cur_layer;
+                }
+            } else {
+                let prev = prev_layer.or(strip_layer);
+                let eff = cur_layer.or(strip_layer);
+                if let (Some(a), Some(c)) = (prev, eff)
+                    && a != c
+                {
+                    b.record_layer_live(at, &defined);
+                }
+                if eff.is_some() {
+                    prev_layer = eff;
+                }
+                strip_layer = None;
             }
         }
         b.step(at, i);
         if track_live {
-            defined[s.ops[i].write.0 as usize] = true;
+            defined[s.base_val(s.ops[i].write).0 as usize] = true;
             for &v in &s.ops[i].also {
-                defined[v.0 as usize] = true;
+                defined[s.base_val(v).0 as usize] = true;
             }
         }
     }
@@ -394,7 +404,7 @@ impl Buffers<'_> {
                     .s
                     .ops
                     .iter()
-                    .any(|op| op.write == v && op.kernel.overwrites());
+                    .any(|op| self.s.base_val(op.write) == v && op.kernel.overwrites());
             if plain_u32 {
                 alloc(self, v);
             }
@@ -586,7 +596,7 @@ impl Buffers<'_> {
         // Pre-assigned kept writes must serialize against overlapping wave steps.
         let held_writes = std::iter::once(op.write)
             .chain(op.also.iter().copied())
-            .filter_map(|v| self.slots[v.0 as usize]);
+            .filter_map(|v| self.slots[self.s.base_val(v).0 as usize].map(|_| self.slot(v)));
         held_writes.into_iter().any(|w| {
             active.iter().any(|s| {
                 overlaps(s.write, w)
@@ -609,7 +619,7 @@ impl Buffers<'_> {
         }
         let mut kept = None;
         let write = if op.kernel.overwrites() {
-            let first = op.reads[0];
+            let first = self.s.base_val(op.reads[0]);
             if dying[0] {
                 // Nothing else reads it, so rotate where it lies.
                 kept = Some(first);

@@ -108,3 +108,58 @@ pub fn check_l2_strip(g: &Graph) {
         }
     }
 }
+
+/// Verifies `layer_live` covers stripped residual reads across layers.
+pub fn check_l2_strip_live(g: &Graph) {
+    use tessera_lower::{Compute, Pins, form::*};
+    let m = named("mxfp8").unwrap();
+    let pins = Pins::all(BF16_FORM)
+        .activations(F32_FORM)
+        .pin("*a_log*", F32_FORM)
+        .pin("*hc.down", m)
+        .pin("*hc.up", m)
+        .pin("*.out", m);
+    let mut p0 = Platform::preset("cuda", "sm_121").unwrap();
+    p0.name = "NVIDIA GB10".into();
+    let dev = Device::guess(&Default::default())
+        .on(p0)
+        .pinned(pins)
+        .with_compute(Compute::Bf16);
+    let plan = lower(g, 0, &[(Seqs, 1), (Rows, 512), (Context, 512)], &dev).unwrap();
+    let hc = plan
+        .steps
+        .iter()
+        .filter(|s| s.kernel.name() == "cuda_hc_post_norm_inject")
+        .count();
+    assert!(hc > 2, "expected strip_l2 on cuda_hc_post_norm_inject");
+    assert_eq!(plan.layer_live.len(), 1);
+    let mut non_tr = vec![false; plan.buffers.len()];
+    for l in &plan.weights {
+        non_tr[l.slot.buffer as usize] = true;
+    }
+    for &(_, s) in &plan.kept {
+        non_tr[s.buffer as usize] = true;
+    }
+    for s in [plan.table, plan.index_table, plan.counters]
+        .into_iter()
+        .flatten()
+    {
+        non_tr[s.buffer as usize] = true;
+    }
+    let (cut, spans) = &plan.layer_live[0];
+    let mut covered = 0usize;
+    for &r in &plan.steps[*cut].reads {
+        if non_tr[r.buffer as usize] || r.bytes() == 0 {
+            continue;
+        }
+        let (lo, hi) = (r.offset, r.offset + r.bytes());
+        assert!(
+            spans
+                .iter()
+                .any(|&(b, s, n)| b == r.buffer && s <= lo && s + n >= hi),
+            "layer_live misses transient read {r:?}"
+        );
+        covered += 1;
+    }
+    assert!(covered >= 3);
+}
