@@ -41,21 +41,16 @@ pub use tessera_lower::plan_target as decode_target;
 pub(crate) fn decode_row_cap(tree: &Tree, m: &RaggedMeta, cuda: bool, bf16: bool) -> usize {
     let target = decode_target(tree, m.rows.most());
     let (long_keys, grp_max_rows, max_rows, long_verify_seen) = if cuda {
-        let tune = CudaTune::at(&tree.knobs, target);
+        let t = CudaTune::at(&tree.knobs, target);
         (
-            tune.long_keys(),
-            tune.grp_max_rows(),
-            tune.max_rows(),
-            tune.long_verify_seen(),
+            t.long_keys(),
+            t.grp_max_rows(),
+            t.max_rows(),
+            t.long_verify_seen(),
         )
     } else {
-        let tune = RocmTune::at(&tree.knobs, target);
-        (
-            0,
-            tune.grp_max_rows(),
-            tune.max_rows(),
-            tune.long_verify_seen(),
-        )
+        let t = RocmTune::at(&tree.knobs, target);
+        (0, t.grp_max_rows(), t.max_rows(), t.long_verify_seen())
     };
     if cuda && (m.keys.most() <= long_keys || slot_decode(tree, m)) {
         65
@@ -83,23 +78,29 @@ fn slot_decode(tree: &Tree, m: &RaggedMeta) -> bool {
     decodes && entry && dense && narrow && short && few
 }
 
+macro_rules! dec_table {
+    ($prefix:literal, $w:expr, $f:expr) => {
+        match ($w, $f) {
+            (64, "f32") => Some(concat!($prefix, "_64_f32")),
+            (64, "bf16") => Some(concat!($prefix, "_64_bf16")),
+            (64, "fp8") => Some(concat!($prefix, "_64_fp8")),
+            (64, "int4_g32") => Some(concat!($prefix, "_64_int4")),
+            (128, "f32") => Some(concat!($prefix, "_128_f32")),
+            (128, "bf16") => Some(concat!($prefix, "_128_bf16")),
+            (128, "fp8") => Some(concat!($prefix, "_128_fp8")),
+            (128, "int4_g32") => Some(concat!($prefix, "_128_int4")),
+            (256, "f32") => Some(concat!($prefix, "_256_f32")),
+            (256, "bf16") => Some(concat!($prefix, "_256_bf16")),
+            (256, "fp8") => Some(concat!($prefix, "_256_fp8")),
+            (256, "int4_g32") => Some(concat!($prefix, "_256_int4")),
+            _ => None,
+        }
+    };
+}
+
 /// WMMA verify entry for f32, bf16, fp8, or int4_g32 KV.
 fn grp_entry(m: &RaggedMeta) -> Option<&'static str> {
-    match (m.width, m.kv_form.name()) {
-        (64, "f32") => Some("rocm_dec_grp_64_f32"),
-        (64, "bf16") => Some("rocm_dec_grp_64_bf16"),
-        (64, "fp8") => Some("rocm_dec_grp_64_fp8"),
-        (64, "int4_g32") => Some("rocm_dec_grp_64_int4"),
-        (128, "f32") => Some("rocm_dec_grp_128_f32"),
-        (128, "bf16") => Some("rocm_dec_grp_128_bf16"),
-        (128, "fp8") => Some("rocm_dec_grp_128_fp8"),
-        (128, "int4_g32") => Some("rocm_dec_grp_128_int4"),
-        (256, "f32") => Some("rocm_dec_grp_256_f32"),
-        (256, "bf16") => Some("rocm_dec_grp_256_bf16"),
-        (256, "fp8") => Some("rocm_dec_grp_256_fp8"),
-        (256, "int4_g32") => Some("rocm_dec_grp_256_int4"),
-        _ => None,
-    }
+    dec_table!("rocm_dec_grp", m.width, m.kv_form.name())
 }
 
 tessera_registry::knob_table! {
@@ -130,6 +131,8 @@ tessera_registry::knob_table! {
     grp_max_rows = 33, knob 1..=65;
     long_verify_seen = LONG_VERIFY_SEEN, knob 64..=8192;
     waves_per_eu, knob 1..=3, unset;
+    sunk_gc, knob 2..=8, unset;
+    sunk_gc = 4, chip "gfx1151";
 }
 
 tessera_device::device_module!(
@@ -139,32 +142,10 @@ tessera_device::device_module!(
 tessera_device::device_module!(pub rocm_decode_source = Rocm("decode.kernel", KERNEL, crate::LOCAL));
 
 fn decode_entry(width: usize, kv_form: &str, verify: bool) -> Option<&'static str> {
-    match (verify, width, kv_form) {
-        (false, 64, "f32") => Some("rocm_dec_sunk_64_f32"),
-        (false, 64, "bf16") => Some("rocm_dec_sunk_64_bf16"),
-        (false, 64, "fp8") => Some("rocm_dec_sunk_64_fp8"),
-        (false, 64, "int4_g32") => Some("rocm_dec_sunk_64_int4"),
-        (false, 128, "f32") => Some("rocm_dec_sunk_128_f32"),
-        (false, 128, "bf16") => Some("rocm_dec_sunk_128_bf16"),
-        (false, 128, "fp8") => Some("rocm_dec_sunk_128_fp8"),
-        (false, 128, "int4_g32") => Some("rocm_dec_sunk_128_int4"),
-        (false, 256, "f32") => Some("rocm_dec_sunk_256_f32"),
-        (false, 256, "bf16") => Some("rocm_dec_sunk_256_bf16"),
-        (false, 256, "fp8") => Some("rocm_dec_sunk_256_fp8"),
-        (false, 256, "int4_g32") => Some("rocm_dec_sunk_256_int4"),
-        (true, 64, "f32") => Some("rocm_dec_verify_64_f32"),
-        (true, 64, "bf16") => Some("rocm_dec_verify_64_bf16"),
-        (true, 64, "fp8") => Some("rocm_dec_verify_64_fp8"),
-        (true, 64, "int4_g32") => Some("rocm_dec_verify_64_int4"),
-        (true, 128, "f32") => Some("rocm_dec_verify_128_f32"),
-        (true, 128, "bf16") => Some("rocm_dec_verify_128_bf16"),
-        (true, 128, "fp8") => Some("rocm_dec_verify_128_fp8"),
-        (true, 128, "int4_g32") => Some("rocm_dec_verify_128_int4"),
-        (true, 256, "f32") => Some("rocm_dec_verify_256_f32"),
-        (true, 256, "bf16") => Some("rocm_dec_verify_256_bf16"),
-        (true, 256, "fp8") => Some("rocm_dec_verify_256_fp8"),
-        (true, 256, "int4_g32") => Some("rocm_dec_verify_256_int4"),
-        _ => None,
+    if verify {
+        dec_table!("rocm_dec_verify", width, kv_form)
+    } else {
+        dec_table!("rocm_dec_sunk", width, kv_form)
     }
 }
 
@@ -197,25 +178,23 @@ fn pick_splits(
     seen: usize,
     cuda: bool,
     rdna4: bool,
+    compact: bool,
     path: Path,
 ) -> usize {
     if seen < 256 {
         return 1;
     }
-    let (goal, max_cap) = if cuda {
-        (if seen >= 2048 { 192usize } else { 128usize }, 32usize)
-    } else if rdna4 && path == Path::Single && seen >= 8192 {
-        // Higher split target for single-row long decode on RDNA4.
-        (256usize, 64usize)
-    } else if path == Path::Single && seen >= 2048 {
-        (128usize, 32usize)
-    } else if seen >= 2048 {
-        (128usize, 16usize)
-    } else {
-        (80usize, 16usize)
+    let (goal, max_cap) = match (cuda, rdna4, path == Path::Single, seen >= 2048) {
+        (true, _, _, true) => (192usize, 32usize),
+        (true, _, _, false) => (128, 32),
+        (false, true, true, _) if seen >= 8192 => (256, 64),
+        (false, _, true, true) if compact => (64, 16),
+        (false, _, true, true) => (128, 32),
+        (false, _, _, true) => (128, 16),
+        (false, _, _, false) => (80, 16),
     };
-    let cap = (seen / 64).clamp(1, max_cap);
-    goal.div_ceil((rows * kv_heads).max(1)).clamp(1, cap)
+    goal.div_ceil((rows * kv_heads).max(1))
+        .clamp(1, (seen / 64).clamp(1, max_cap))
 }
 
 /// Shared ragged attention metadata for ROCm decode and prefill.
@@ -498,6 +477,7 @@ struct DecodeSpec {
     cuda: bool,
     path: Path,
     bound: Option<usize>,
+    sunk_gc: Option<usize>,
     gate: GateSpec,
 }
 
@@ -559,8 +539,14 @@ impl DecodeSpec {
             };
             cuda_decode_source_with(self.entry, self.bound.map(|v| (name, v)))
         } else {
-            let defs = self.bound.map(|v| ("DEC_ROCM_WAVES", v));
-            Source::rocm(cuda_prefixed(rocm_decode_source(), defs), self.entry)
+            let defs = [
+                self.bound.map(|v| ("DEC_ROCM_WAVES", v)),
+                self.sunk_gc.map(|v| ("DEC_SUNK_GC", v)),
+            ];
+            Source::rocm(
+                cuda_prefixed(rocm_decode_source(), defs.into_iter().flatten()),
+                self.entry,
+            )
         }
     }
 
@@ -615,7 +601,7 @@ impl DecodeSpec {
         self.0.m.kv_form.name(),
         self.0.cuda,
         self.0.m.rdna4,
-        (self.0.path, self.0.bound),
+        (self.0.path, self.0.bound, self.0.sunk_gc),
     )),
 )]
 struct DecodeSunk(DecodeSpec);
@@ -813,6 +799,7 @@ fn build_decode_drafts(
         cuda,
         path,
         bound: None,
+        sunk_gc: None,
         gate: gate.map_or(GateSpec::NONE, |(_, g)| g),
     };
     let rblocks = spec.row_groups(rows_n);
@@ -824,22 +811,32 @@ fn build_decode_drafts(
         } else {
             tune.min_blocks()
         };
-        // Launches only `slot_decode` admits split every `split_keys` keys.
         let wide =
             path == Path::Verify && rows_n >= tune.max_rows() && m.keys.most() > tune.long_keys();
         let least = match wide {
             true => m.seen().div_ceil(tune.split_keys()).min(32),
             false => 1,
         };
-        spec.splits = tune
-            .splits(|| pick_splits(rblocks, m.kv_heads, m.seen(), true, false, path).max(least));
+        spec.splits = tune.splits(|| {
+            pick_splits(rblocks, m.kv_heads, m.seen(), true, false, false, path).max(least)
+        });
     } else {
         let tune = RocmTune::at(&tree.knobs, target);
         spec.bound = tune
             .waves_per_eu()
             .map(|v| v.min(rocm_waves_cap(&tree.chip)));
-        spec.splits =
-            tune.splits(|| pick_splits(rblocks, m.kv_heads, m.seen(), false, m.rdna4, path));
+        spec.sunk_gc = tune.sunk_gc();
+        spec.splits = tune.splits(|| {
+            pick_splits(
+                rblocks,
+                m.kv_heads,
+                m.seen(),
+                false,
+                m.rdna4,
+                tree.chip == "gfx1151",
+                path,
+            )
+        });
     }
     let splits = spec.splits;
     let lists = rows_n * m.heads;

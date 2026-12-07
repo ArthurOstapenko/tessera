@@ -443,6 +443,10 @@ fn decode_bounds_knobs() {
     let s3_src = common::fixed_src(s3.kernel.source(), Backend::Rocm);
     assert!(s3_src.starts_with("#define DEC_ROCM_WAVES 2\n"));
     assert_eq!(s2.kernel.load_key(), s3.kernel.load_key());
+    let (p11, p12) = (plan(&gr, 2048, 1, 1, &rocm), plan(&gr, 2048, 1, 1, &rocm12));
+    assert_eq!((splits(&p11, rc), splits(&p12, rc)), (8, 16));
+    let k11 = step(&p11, rc).unwrap().kernel.source();
+    assert!(common::fixed_src(k11, Backend::Rocm).contains("DEC_SUNK_GC 4\n"));
 
     // long_verify_seen shifts grouped verify handoff on CUDA and ROCm.
     let has = |gr: &Graph, c, r, d: &Device, rl| step(&plan(gr, c, r, 1, d), rl).is_some();

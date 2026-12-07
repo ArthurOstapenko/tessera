@@ -365,8 +365,9 @@ TESSERA_FN void dec_sunk_body(const DecArgs& a) {
     }
 
     float qscale = a.scale * DEC_LOG2E;
-#if defined(__GFX12__)
-    // Hold 8 GQA heads in one KV pass.
+#if defined(DEC_SUNK_GC)
+    constexpr u32 SUNK_GC = (D == 256u) ? DEC_SUNK_GC : Dim::GC;
+#elif defined(__GFX12__)
     constexpr u32 SUNK_GC = (D == 256u) ? 8u : Dim::GC;
 #else
     constexpr u32 SUNK_GC = Dim::GC;
