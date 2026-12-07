@@ -600,7 +600,7 @@ impl Mock {
         plat.bandwidth = self.bandwidth;
         plat.integrated = self.backend == "metal";
         if let Some(row) = plat.row.as_mut() {
-            row.fp16_tile = self.fp16_tile;
+            row.fp16_tile = self.fp16_tile.or(self.bf16_tile);
             row.bf16_tile = self.bf16_tile;
             row.mxfp8_tile = self.mxfp8_tile;
         }

@@ -19,30 +19,25 @@ use tessera_registry::module::bare_bounds;
 use tessera_run as _;
 use tessera_run_device as _;
 use tessera_testkit::graphs::{linear, push_node, turned, with_bf16_x, with_epi, with_stage};
-
 pub(crate) fn with_knobs(specs: &[&str]) -> Knobs {
     specs.iter().fold(Knobs::default(), |mut k, s| {
         k.parse(s).unwrap();
         k
     })
 }
-
 fn fixed_src(k: &dyn Kernel) -> (&'static str, &'static str) {
     let Source::Fixed { text, entry, .. } = k.source() else {
         panic!("expected fixed source");
     };
     (entry, text[Backend::Cuda])
 }
-
 fn step_names(g: &Graph, m: u64, d: &Device) -> Vec<&'static str> {
     let steps = lower(g, 0, &[(Rows, m)], d).unwrap().steps;
     steps.into_iter().map(|s| s.kernel.name()).collect()
 }
-
 fn mm_entry(g: &Graph, rows: u64, form: &str) -> Option<(&'static str, &'static str, usize)> {
     mm_shaped(g, rows, form, Knobs::default())
 }
-
 pub(crate) fn pinned_tree<'a>(g: &'a Graph, rows: u64, pins: Pins, knobs: Knobs) -> Tree<'a> {
     let dev = Device::default().pinned(pins);
     let parts = dev.division();
@@ -51,13 +46,10 @@ pub(crate) fn pinned_tree<'a>(g: &'a Graph, rows: u64, pins: Pins, knobs: Knobs)
     tree.knobs = knobs;
     tree
 }
-
 fn mm_tree<'a>(g: &'a Graph, rows: u64, form: &str, knobs: Knobs) -> Tree<'a> {
     pinned_tree(g, rows, Pins::all(named(form).expect("known form")), knobs)
 }
-
 type DraftInfo = (&'static str, &'static str, usize, tessera_lower::Load);
-
 fn mm_draft(g: &Graph, rows: u64, form: &str, knobs: Knobs, mx8: bool) -> Option<DraftInfo> {
     let tree = mm_tree(g, rows, form, knobs);
     let root = tree.outputs[0].0;
@@ -70,7 +62,6 @@ fn mm_draft(g: &Graph, rows: u64, form: &str, knobs: Knobs, mx8: bool) -> Option
     let (n, e, r) = (d.kernel.name(), fixed_src(&*d.kernel).0, d.reads.len());
     Some((n, e, r, d.kernel.load(0)?))
 }
-
 fn mm_shaped(
     g: &Graph,
     rows: u64,
@@ -79,7 +70,6 @@ fn mm_shaped(
 ) -> Option<(&'static str, &'static str, usize)> {
     mm_draft(g, rows, form, knobs, false).map(|(n, e, r, _)| (n, e, r))
 }
-
 fn pair_graph(rows: &[Dim], k: u64, n: u64) -> Graph {
     let mut g = linear(rows, k, n);
     let y1 = g.entries[0].outputs[0].node;
@@ -96,7 +86,6 @@ fn pair_graph(rows: &[Dim], k: u64, n: u64) -> Graph {
     g.entries[0].outputs.push(out2);
     g
 }
-
 #[test]
 fn linear_mm_entries() {
     let has = |src: &str, xs: &str| {
@@ -117,7 +106,6 @@ fn linear_mm_entries() {
     has(mx8_source(), mx);
     has(int4_source(), "I4_PAIR(r16, I4_PAIR(r64,");
 }
-
 #[test]
 fn fast_mm_selection() {
     let rows = [Dim::bounded(Rows, 1024)];
@@ -184,7 +172,6 @@ fn fast_mm_selection() {
         Some((bf, "tessera_mm_bf64", 4))
     );
 }
-
 /// Fast-path diagnostics report rule and hardware rejections accurately.
 #[test]
 fn lowering_report_diagnostics() {
@@ -199,13 +186,11 @@ fn lowering_report_diagnostics() {
     let mxfp8 = named("mxfp8").expect("mxfp8 form");
     let exp = |g: &Graph, m, d: &Device| explain(g, 0, &[(Rows, m)], d).unwrap();
     let dev_of = |p, f| Device::default().on(p).pinned(Pins::all(f));
-
     let g_ok = linear(&rows, 512, 256);
     let dev = dev_of(cuda.clone(), BF16_FORM);
     let r = exp(&g_ok, 1, &dev);
     assert!(!r.has_fallbacks(), "{}", r.format(10));
     assert!(r.warning("--explain-lowering").is_none());
-
     let g_unaligned = linear(&rows, 640, 256);
     let r = exp(&g_unaligned, 1, &dev_of(cuda, mxfp8));
     assert!(r.has_fallbacks());
@@ -220,11 +205,9 @@ fn lowering_report_diagnostics() {
         "{warn}"
     );
     assert!(warn.contains("--explain-lowering"), "{warn}");
-
     assert!(!exp(&g_ok, 4096, &dev).has_fallbacks());
     let msg = exp(&g_ok, 1 << 23, &dev).format(9);
     assert!(msg.contains("exceeds 65535"), "{msg}");
-
     let r = exp(&g_ok, 8, &dev_of(cuda_no_bf16, BF16_FORM));
     assert!(r.has_fallbacks());
     let msg = r.format(10);
@@ -233,7 +216,6 @@ fn lowering_report_diagnostics() {
         "{msg}"
     );
     assert!(!exp(&g_unaligned, 1, &dev_of(metal, mxfp8)).has_fallbacks());
-
     let g_mx = linear(&rows, 6144, 6144);
     let sm121 = sm121_platform();
     let sm90 = Platform {
@@ -256,7 +238,6 @@ fn lowering_report_diagnostics() {
         ["fast_mm_mxfp8"]
     );
 }
-
 #[test]
 fn fast_mm_loads() {
     let rows = [Dim::bounded(Rows, 512)];
@@ -364,7 +345,6 @@ fn fast_mm_loads() {
         Some((mn, en))
     );
     assert_eq!(mx(256, &["fast_mm_mxfp8_mx8_sk:splits=2"]), Some((ms, es)));
-
     let k_blk = with_knobs(&["fast_mm_bf16:min_blocks=3"]);
     let g_blk = linear(&rows, 4096, 12288);
     let (_, e_base, _, _) = mm_draft(&g_blk, 16, "bf16", Knobs::default(), false).unwrap();
@@ -378,7 +358,6 @@ fn fast_mm_loads() {
             .contains("#define MM_BF16_BLK 3")
     );
 }
-
 #[test]
 fn mx8_evict_knob() {
     assert_eq!(bare_bounds(mx8_source(), Backend::Cuda), 0);
@@ -440,7 +419,6 @@ fn mx8_evict_knob() {
     let d1 = propose_mm_multi_mx8(&m1, m1.node(m1.outputs[0].0).args[1]).unwrap();
     check_pair(&d0, &d1, true);
 }
-
 fn sm121_platform() -> Platform {
     let limits = Limits {
         group_bytes: 48 * 1024,
@@ -458,7 +436,6 @@ fn sm121_platform() -> Platform {
     sm121.row.as_mut().unwrap().mxfp8_tile = Some([16, 8, 32]);
     sm121
 }
-
 #[test]
 fn bf16_inputs_skip_widen() {
     let g = with_bf16_x(linear(&[Dim::bounded(Rows, 256)], 4096, 4096));
@@ -492,7 +469,6 @@ fn bf16_inputs_skip_widen() {
         }
     }
 }
-
 #[test]
 fn cuda_trellis_selection() {
     let rows = [Dim::bounded(Rows, 2048)];
@@ -538,7 +514,6 @@ fn cuda_trellis_selection() {
     assert!(src(1).contains("#define DTR_T8_BLK 3"));
     assert!(src(2).contains("#define DTR_RED_BLK 5"));
 }
-
 fn norm_mxfp8_graph(rows_max: u64) -> Graph {
     use tessera_graph::{DimExpr, Output, Weight as GWeight};
     let mut g = linear(&[Dim::bounded(Rows, rows_max)], 4096, 4096);
@@ -581,7 +556,6 @@ fn norm_mxfp8_graph(rows_max: u64) -> Graph {
         .into();
     g
 }
-
 fn norm_mxfp8_device(knobs: Knobs) -> Device {
     let mxfp8 = named("mxfp8").expect("mxfp8");
     let f32f = tessera_lower::form::F32_FORM;
@@ -591,7 +565,6 @@ fn norm_mxfp8_device(knobs: Knobs) -> Device {
     dev.knobs = knobs;
     dev
 }
-
 #[test]
 fn mxfp8_edges_skip_prep() {
     let g = norm_mxfp8_graph(128);
@@ -604,7 +577,6 @@ fn mxfp8_edges_skip_prep() {
         "{ns:?}"
     );
 }
-
 #[test]
 fn bf16_norm_blk_knobs() {
     use tessera_graph::DimExpr;
@@ -707,7 +679,6 @@ fn bf16_norm_blk_knobs() {
         assert_eq!(ns.starts_with("#define MM_NORM_BLK 5\n"), want);
     }
 }
-
 #[test]
 fn mx8_epilogue_reads() {
     let base = linear(&[Dim::bounded(Rows, 512)], 6144, 6144);

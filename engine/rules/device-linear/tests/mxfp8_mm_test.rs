@@ -1,28 +1,23 @@
 //! Lowering and CUDA parity tests for small-batch MXFP8 matmul.
-
 mod common;
-
 use common::{
     cuda_bf16, cuda_plat, cuda_platform, device_run, draw, fixed_meta, floats_weight, multi_graph,
     parity, same, tuned,
 };
 use tessera_device_linear as _;
-use tessera_kernels as _;
-use tessera_linear as _;
-
 use tessera_graph::DimName::Rows;
 use tessera_graph::{Act, DType, Dim, DimExpr, Graph, Node, NodeId, Op, Port, Role, Row, Stage};
 use tessera_interp::{Tensor, run};
+use tessera_kernels as _;
+use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, named};
 use tessera_lower::{Arg, Compute, Device, Pins, Platform, Site, Source, lower};
 use tessera_testkit::graphs::{linear, push_node, with_bf16_x, with_epi, with_stage};
 use tessera_testkit::{Noise, cosine_f32, x_pair};
-
 fn mxfp8_graph(rows: &[Dim], k: u64, n: u64, mode: u8, x_bf16: bool) -> Graph {
     let g = linear(rows, k, n);
     with_epi(if x_bf16 { with_bf16_x(g) } else { g }, mode)
 }
-
 /// The sigmoid gate with an RMS-normed gate input.
 fn rms_gate_graph(rows: &[Dim], k: u64, n: u64) -> Graph {
     let mut g = linear(rows, k, n);
@@ -40,7 +35,6 @@ fn rms_gate_graph(rows: &[Dim], k: u64, n: u64) -> Graph {
     g.entries[0].outputs[0].node = push_node(&mut g, row(Stage::Mul), vec![act, rms], ty);
     g
 }
-
 fn mx_pins(y_bf16: bool) -> Pins {
     let p = Pins::all(named("mxfp8").unwrap());
     if y_bf16 {
@@ -49,7 +43,6 @@ fn mx_pins(y_bf16: bool) -> Pins {
         p
     }
 }
-
 /// The activation, then the epilogue input `mode` reads.
 fn epi_ins(m: u64, n: u64, k: u64, mode: u8, xb: bool, rng: &mut Noise) -> Vec<(Tensor, Tensor)> {
     let mut ins = vec![x_pair(m as usize, k as usize, xb, rng)];
@@ -63,7 +56,6 @@ fn epi_ins(m: u64, n: u64, k: u64, mode: u8, xb: bool, rng: &mut Noise) -> Vec<(
     }
     ins
 }
-
 #[test]
 fn mxfp8_small_batch_smem() {
     let rows = [Dim::bounded(Rows, 64)];
@@ -96,7 +88,6 @@ fn mxfp8_small_batch_smem() {
         assert_eq!(step.kernel.needs().group_bytes, smem);
     }
 }
-
 #[test]
 fn cuda_mxfp8_mm_parity() {
     let Some((settings, platform)) = cuda_bf16() else {
@@ -204,7 +195,6 @@ fn cuda_mxfp8_mm_parity() {
         assert!(cos >= 0.995, "{tag}: cos={cos}");
     }
 }
-
 #[test]
 fn cuda_w8a16_bf16_range() {
     let Some((settings, platform)) = cuda_platform() else {
@@ -303,7 +293,6 @@ fn cuda_mxfp8_mx8_k2304() {
     let rows = [Dim::bounded(Rows, 2048)];
     let form = named("mxfp8").unwrap();
     let mut rng = Noise(0x2304_8F08);
-
     // Blackwell MXFP8 split-K (ks=3) & odd-M X_MXFP8 path with K=2304.
     if platform.arch.starts_with("sm_12") {
         for (m, n, k, use_x_mx8) in [(129u64, 2048u64, 2304u64, false), (129, 3072, 2304, true)] {
@@ -434,13 +423,11 @@ fn cuda_mxfp8_mx8_k2304() {
         }
     }
 }
-
 #[test]
 fn cuda_mxfp8_multi_k2304() {
     let rows = [Dim::bounded(Rows, 64)];
     let (m, n, k) = (8u64, 512u64, 2304u64);
     let g = multi_graph(&rows, k, &[n; 3], None, false);
-
     let form = named("mxfp8").unwrap();
     let mut cuda = cuda_plat("sm_120", 170, 1792e9, 0);
     cuda.row.as_mut().unwrap().mxfp8_tile = None;
@@ -451,7 +438,6 @@ fn cuda_mxfp8_multi_k2304() {
         assert_eq!(step.kernel.source().entry(), "tessera_mm_mxfp8_r8_m3_sk");
         assert!(!plan.steps.iter().any(|s| s.kernel.name() == "narrow"));
     }
-
     let Some((settings, platform)) = cuda_bf16() else {
         return;
     };
@@ -498,7 +484,6 @@ fn cuda_mxfp8_multi_k2304() {
         }
     }
 }
-
 #[test]
 fn mxfp8_wide_sm_split() {
     let rows = [Dim::bounded(Rows, 64)];
@@ -602,7 +587,6 @@ fn mxfp8_wide_sm_split() {
             "spark bf16 m={m} n={n}"
         );
     }
-
     let g = linear(&rows, 256, 16_384);
     let mat_ty = g.nodes[g.entries[0].outputs[0].node.0 as usize].ty.clone();
     let mut bias_ty = mat_ty.clone();
@@ -620,13 +604,11 @@ fn mxfp8_wide_sm_split() {
         "r64 has no bias pointer"
     );
 }
-
 fn find_multi(p: &tessera_lower::Plan) -> Option<&tessera_lower::Step> {
     p.steps
         .iter()
         .find(|s| s.kernel.name() == "fast_mm_mxfp8_multi")
 }
-
 #[test]
 fn mxfp8_multi_siblings() {
     let rows = [Dim::bounded(Rows, 64)];
@@ -640,13 +622,11 @@ fn mxfp8_multi_siblings() {
         .with_compute(Compute::Bf16)
         .favoring("fast_mm_multi_mx8");
     let build = |k, ns: &[u64], early, silu| multi_graph(&rows, k, ns, early, silu);
-
     // Four siblings fuse the two closest preceding projections.
     let g4 = build(k, &[256, 512, 640, 1024], None, false);
     let p4 = lower(&g4, 0, &[(Rows, m)], &dev).unwrap();
     let s4 = find_multi(&p4).unwrap();
     assert_eq!(s4.kernel.sizes(), vec![8, 512 + 640 + 1024, 2304]);
-
     // Pre-quantized mx8 multi picks the two closest siblings.
     let g4_mx8 = build(2560, &[256, 512, 640, 1024], None, false);
     let p4_mx8 = lower(&g4_mx8, 0, &[(Rows, 16)], &dev_mx8).expect("lowers mx8 4 siblings");
@@ -662,7 +642,6 @@ fn mxfp8_multi_siblings() {
         s4_mx8.kernel.source().entry(),
         "tessera_mm_mxfp8_r64_mx8_m3"
     );
-
     // Odd chunk splits select k256 multi and static smem.
     assert_eq!(s4_mx8.kernel.needs().group_bytes, 0);
     assert_eq!(s4_mx8.kernel.needs().dynamic_shared, 50_688);
@@ -687,7 +666,6 @@ fn mxfp8_multi_siblings() {
         assert_eq!(sm.kernel.needs().group_bytes, want_static);
         assert_eq!(sm.kernel.needs().dynamic_shared, 50_688);
     }
-
     let early = build(k, &[1024, 768, 1280], Some(1), false);
     let pe = lower(&early, 0, &[(Rows, m)], &dev).unwrap();
     assert_eq!(

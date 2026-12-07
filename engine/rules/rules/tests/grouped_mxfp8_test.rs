@@ -1,8 +1,7 @@
 //! CUDA parity tests for grouped MXFP8 MoE GEMM.
-
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_graph::DimName::{Experts, Ffn, Hidden, Rows, TopK};
-use tessera_graph::{Act, DType, Dim, EntryKind, Graph, Port, Role, TensorType};
+use tessera_graph::{Act, DType, Dim, EntryKind, Graph, Placement, Port, Role, TensorType};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM, named};
 use tessera_lower::{Device, Knobs, Pins, Recipe, Source, Weight, lower};
@@ -11,8 +10,7 @@ use tessera_run::open;
 use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 use tessera_trace::{Model, PathSeg};
-
-fn trace_grouped_moe(fused: bool, exps: u64, topk: u64, n: u64, k: u64) -> Graph {
+fn trace_grouped_moe(fused: bool, ep: bool, exps: u64, topk: u64, n: u64, k: u64) -> Graph {
     let dims = vec![
         Dim::bounded(Rows, 64),
         Dim::fixed(Experts, exps),
@@ -21,7 +19,10 @@ fn trace_grouped_moe(fused: bool, exps: u64, topk: u64, n: u64, k: u64) -> Graph
         Dim::fixed(Ffn, n),
     ];
     let m = Model::new(dims);
-    let w_ty = TensorType::new([Experts, Ffn, Hidden], DType::F32);
+    let mut w_ty = TensorType::new([Experts, Ffn, Hidden], DType::F32);
+    if ep {
+        w_ty.placement = Placement::Split { axis: 0, groups: 0 };
+    }
     let wg = m.weight(&[PathSeg::Field("w_gate".into())], w_ty.clone());
     let io = [
         (Role::Tokens, TensorType::new([Rows, Hidden], DType::F32)),
@@ -40,7 +41,6 @@ fn trace_grouped_moe(fused: bool, exps: u64, topk: u64, n: u64, k: u64) -> Graph
     };
     m.finish([(Role::Logits, &y)])
 }
-
 #[test]
 fn grouped_mxfp8_cuda_parity() {
     let Some(settings) = (picked() == Some(Backend::Cuda))
@@ -51,27 +51,19 @@ fn grouped_mxfp8_cuda_parity() {
     };
     let (exps, topk, n, rows) = (8usize, 4usize, 128usize, 64usize);
     let mxfp8 = named("mxfp8").unwrap();
-    let probe = lower(
-        &trace_grouped_moe(false, exps as u64, topk as u64, n as u64, 128),
-        0,
-        &[(Rows, rows as u64)],
-        &Device::guess(&settings),
-    )
-    .unwrap();
+    let g0 = trace_grouped_moe(false, false, exps as u64, topk as u64, n as u64, 128);
+    let dev = Device::guess(&settings);
+    let probe = lower(&g0, 0, &[(Rows, rows as u64)], &dev).unwrap();
     let plat = open(probe, &settings).unwrap().platform();
-
     let mut rng = Noise(0x910F_8A32);
     let id_vec: Vec<u32> = (0..rows * topk)
         .map(|i| ((i * 5 + i / 3) % exps) as u32)
         .collect();
     let ids = Tensor::u32(vec![rows, topk], id_vec);
-
-    // Cover single partial slab (k=128) and misaligned multi-slab tail (k=288).
-    for k in [128usize, 288usize] {
+    for &k in &[128usize, 288] {
         let x_f32: Vec<f32> = (0..rows * k).map(|_| rng.draw() * 0.5).collect();
         let x_bf16 = Tensor::f32(vec![rows, k], BF16_FORM.unpack_all(&BF16_FORM.pack(&x_f32)));
         let x_f32_t = Tensor::f32(vec![rows, k], x_f32);
-
         let mut pack_exp = || {
             let vals: Vec<f32> = (0..exps * n * k).map(|_| rng.draw() * 0.25).collect();
             let raw = mxfp8.pack(&vals);
@@ -80,9 +72,8 @@ fn grouped_mxfp8_cuda_parity() {
         };
         let (wg_raw, wg_ref) = pack_exp();
         let (wu_raw, wu_ref) = pack_exp();
-
         for fused in [false, true] {
-            let g = trace_grouped_moe(fused, exps as u64, topk as u64, n as u64, k as u64);
+            let g = trace_grouped_moe(fused, false, exps as u64, topk as u64, n as u64, k as u64);
             let ref_w = if fused {
                 vec![wg_ref.clone(), wu_ref.clone()]
             } else {
@@ -103,7 +94,8 @@ fn grouped_mxfp8_cuda_parity() {
                     let dev = Device::default()
                         .on(plat.clone())
                         .with(&recipe)
-                        .pinned(pins);
+                        .pinned(pins)
+                        .favoring("picked_bf16");
                     let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
                     let gemm = plan
                         .steps
@@ -131,11 +123,19 @@ fn grouped_mxfp8_cuda_parity() {
                     let cos = cosine_f32(gv, ev);
                     assert!(
                         max_abs < 3e-2 && cos > 0.9999,
-                        "k={k} fused={fused} act={} spec={spec}: max_abs={max_abs} cos={cos}",
+                        "w=mxfp8 k={k} fused={fused} act={} spec={spec}: max_abs={max_abs} cos={cos}",
                         act.name()
                     );
                 }
             }
         }
+    }
+    let g = trace_grouped_moe(true, true, exps as u64, topk as u64, n as u64, 128);
+    let pins = Pins::all(mxfp8).activations(BF16_FORM).outputs(BF16_FORM);
+    for rank in 0u32..2 {
+        let dev = Device::default().on(plat.clone()).pinned(pins.clone());
+        let dev = dev.ranked(vec![0, 0]).as_rank(rank);
+        let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
+        assert!(plan.steps.iter().any(|s| s.rule == "picked_bf16"));
     }
 }

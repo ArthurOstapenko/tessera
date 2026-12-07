@@ -207,6 +207,20 @@ TESSERA_FN void sm70_btab_b(const u32* xb, u32 off, u32 lane, u32 qb[2]) {
     qb[1] = base[2];
 }
 
+// Loads unswizzled shared u16 A or B quadpair tile.
+template <u32 S>
+TESSERA_FN void sm70_ld_a(const u16 (*m)[S], u32 row, u32 kc, u32 qa[4]) {
+    uint2 v0 = *reinterpret_cast<const uint2*>(&m[row][kc]);
+    uint2 v1 = *reinterpret_cast<const uint2*>(&m[row + 8u][kc]);
+    qa[0] = v0.x; qa[1] = v0.y; qa[2] = v1.x; qa[3] = v1.y;
+}
+
+template <u32 S>
+TESSERA_FN void sm70_ld_b(const u16 (*m)[S], u32 row, u32 kc, u32 qb[2]) {
+    uint2 v = *reinterpret_cast<const uint2*>(&m[row][kc]);
+    qb[0] = v.x; qb[1] = v.y;
+}
+
 template <u32 KS>
 TESSERA_FN uint2 sm70_swiz_ld(const u32 (*s)[KS], u32 r, u32 ch, u32 wo) {
     u32 sw = (ch ^ (KS == 32u ? (r & 7u) : ((r >> 1u) & 3u))) << 2u;
@@ -248,6 +262,56 @@ TESSERA_FN void sm70_swiz_mma(
         sm70_swiz_mma<KS_N, 1u, KS>(sx, sw, mb, nb + (ni << 4u), lane, t);
 #pragma unroll
         for (u32 mi = 0u; mi < 4u; mi++) t[0][mi].flush_add(acc[ni][mi], lane);
+    }
+}
+
+// Volta direct-load MMA step for grouped u16 tiles.
+template <u32 MI, bool FUSED, u32 S>
+TESSERA_FN void sm70_u16_mma(
+    const u16 (*sa)[S], const u16 (*sb)[S], u32 wm, u32 wn, u32 lane,
+    Sm70Acc* acc_q, float acc[MI][8][4]) {
+    u32 r = sm70_qp_r(lane), qp = sm70_qp_id(lane), ar = (wm * MI << 4u) + r;
+    auto b_row = [&](u32 ni) {
+        return FUSED ? (((ni >> 2u) << 6u) + (wn << 5u) + ((ni & 3u) << 3u))
+                     : ((wn << 6u) + (ni << 3u));
+    };
+    if constexpr (MI == 1u) {
+        (void)acc;
+#pragma unroll
+        for (u32 ks = 0u; ks < 2u; ks++) {
+            u32 kc = (ks << 4u) + (qp << 2u), qa[4];
+            sm70_ld_a(sa, ar, kc, qa);
+#pragma unroll
+            for (u32 ni = 0u; ni < 8u; ni++) {
+                u32 qb[2];
+                sm70_ld_b(sb, b_row(ni) + r, kc, qb);
+                acc_q[ni].mma_qp(qa, qb);
+            }
+        }
+    } else {
+        (void)acc_q;
+        u32 qa[2][2][4];
+#pragma unroll
+        for (u32 ks = 0u; ks < 2u; ks++) {
+            u32 kc = (ks << 4u) + (qp << 2u);
+            sm70_ld_a(sa, ar, kc, qa[ks][0]);
+            sm70_ld_a(sa, ar + 16u, kc, qa[ks][1]);
+        }
+#pragma unroll
+        for (u32 ni = 0u; ni < 8u; ni++) {
+            u32 br = b_row(ni) + r;
+            Sm70Acc t0, t1;
+            t0.zero(); t1.zero();
+#pragma unroll
+            for (u32 ks = 0u; ks < 2u; ks++) {
+                u32 qb[2];
+                sm70_ld_b(sb, br, (ks << 4u) + (qp << 2u), qb);
+                t0.mma_qp(qa[ks][0], qb);
+                t1.mma_qp(qa[ks][1], qb);
+            }
+            t0.flush_add(acc[0][ni], lane);
+            t1.flush_add(acc[1][ni], lane);
+        }
     }
 }
 
