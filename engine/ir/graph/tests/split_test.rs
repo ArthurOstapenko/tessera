@@ -349,3 +349,41 @@ fn matmul_weights_gather() {
     );
     assert_eq!(g.matmul_weights(), vec![false, false, true, true]);
 }
+
+#[test]
+fn cached_ops_keep() {
+    use tessera_graph::{GroupIndex, Qsa};
+
+    let qsa = |block_cache| {
+        Op::Qsa(Qsa {
+            compress: 4,
+            budget: 16,
+            rotary: 8,
+            theta: 1e4,
+            eps: 1e-6,
+            ragged: true,
+            mrope: None,
+            block_cache,
+        })
+    };
+    assert!(!qsa(None).keeps() && !qsa(None).stateful());
+    assert!(qsa(Some(0)).keeps() && qsa(Some(0)).stateful() && !qsa(Some(0)).recurrent());
+
+    let gi = |raw_state, group_cache| {
+        Op::GroupIndex(GroupIndex {
+            ratio: 4,
+            rope: 8,
+            theta: 1e4,
+            eps: 1e-6,
+            group_topk: 4,
+            candidate_topk: 16,
+            raw_state,
+            group_cache,
+        })
+    };
+    assert!(!gi(None, None).keeps() && !gi(None, None).stateful());
+    assert!(
+        gi(None, Some(1)).keeps() && gi(None, Some(1)).stateful() && !gi(None, Some(1)).recurrent()
+    );
+    assert!(gi(Some(0), Some(1)).keeps() && gi(Some(0), Some(1)).recurrent());
+}

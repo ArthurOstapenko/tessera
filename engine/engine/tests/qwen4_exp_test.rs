@@ -668,3 +668,31 @@ fn metal_lower() {
         }
     }
 }
+
+/// Multi-chunk `fill` (`Wants::NONE`) populates final full-QSA `block_cache`.
+#[test]
+fn qsa_fill_blocks() {
+    let mut c = Config::dense_tiny();
+    c.stack.max_context = 24;
+    let step = stepper::<DenseMlp>(&c);
+    let w = weights(&step, &mut Noise(29));
+    let prompt = vec![1u32, 17, 5, 22, 7, 41, 9, 6, 33, 2, 58, 13];
+    let mut rows = Vec::new();
+    push_rows(&mut rows, 0, &prompt, 0..prompt.len());
+    for s in runs() {
+        let mut ch = open_target(&step, &w, 24, &s);
+        for chunk in rows[..8].chunks(4) {
+            ch.fill(chunk).unwrap();
+        }
+        let got = ch.last_logits(&rows[8..]).unwrap().0;
+        let want = open_target(&step, &w, 24, &s).last_logits(&rows).unwrap().0;
+        same_floats(&got, &want, s.gpu().is_none());
+        let decode = |cap| {
+            let mut e = open_target(&step, &w, 24, &s);
+            let mut b = Batch::new(&mut e, Box::new(Fair));
+            b.budget(cap);
+            collect_ids(&batch_events(&mut b, &prompt, 6))
+        };
+        assert_eq!(decode(4), decode(24));
+    }
+}

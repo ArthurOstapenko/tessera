@@ -85,7 +85,11 @@ ops! {
         pin: Pin::Attention,
     }
     /// Block-compressed sparse attention indexer.
-    Qsa(q: Qsa) => { args: q.arity(), reduces: true }
+    Qsa(q: Qsa) => {
+        args: q.arity(),
+        reduces: true,
+        appends: q.block_cache.is_some(),
+    }
     /// Each channel sums its last `K` rows, weighted by taps.
     Conv(c: Conv) => {
         args: 2 + 2 * usize::from(c.state.is_some()) + usize::from(c.tree),
@@ -95,6 +99,7 @@ ops! {
     GroupIndex(gi: GroupIndex) => {
         args: 7 + usize::from(gi.raw_state.is_some()),
         reduces: true,
+        appends: gi.group_cache.is_some(),
         state: gi.raw_state,
         pin: Pin::Attention,
     }
