@@ -21,6 +21,10 @@ fn softcap_node(g: &mut Graph, x: NodeId, cap: f32, ty: &TensorType) -> NodeId {
 }
 
 pub(crate) fn inkling_moe_graph(dims: [u64; 4], gcap: f32, ucap: f32) -> Graph {
+    inkling_moe_graph_signed(dims, gcap, ucap, false)
+}
+
+fn inkling_moe_graph_signed(dims: [u64; 4], gcap: f32, ucap: f32, signs_in: bool) -> Graph {
     let [_, top_k, hidden, ffn] = dims;
     let mut g = Graph::new(vec![Dim::bounded(Rows, 2048)]);
     let [row, tk, h_d, f_d] = [
@@ -44,11 +48,17 @@ pub(crate) fn inkling_moe_graph(dims: [u64; 4], gcap: f32, ucap: f32) -> Graph {
         Vec::new(),
         ids_ty.clone(),
     );
+    let x_src = if signs_in {
+        let s_in = add_weight(&mut g, "signs_in", vec![h_d.clone()]);
+        row_stage(&mut g, Stage::Mul, vec![x_in, s_in], x_ty.clone())
+    } else {
+        x_in
+    };
     let one = vec![row.clone(), DimExpr::Const(1), h_d.clone()];
     let rsh = push_node(
         &mut g,
         Op::View(View::Reshape(Shape(one.clone()))),
-        vec![x_in],
+        vec![x_src],
         f32_ty(one),
     );
     let slots = push_node(
@@ -146,6 +156,13 @@ fn rocm_softcap_selection() {
             );
         }
     }
+    let g_signed = inkling_moe_graph_signed([128, 8, 2304, 1152], 4.0, 25.0, true);
+    for (m, want_n) in [(1u64, 2usize), (4, 3)] {
+        let plan = lower(&g_signed, 0, &[(Rows, m)], &dev).unwrap();
+        let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+        assert_eq!(names.len(), want_n, "signed m={m}: got {names:?}");
+        assert!(!names.iter().any(|nm| nm.starts_with("map")));
+    }
 }
 
 fn pack_mix(
@@ -166,7 +183,7 @@ fn pack_mix(
     (bytes, w)
 }
 
-fn check_softcap_parity(cases: &[(u64, f32, f32)]) {
+fn check_softcap_parity(cases: &[(u64, f32, f32, bool)]) {
     let Some((settings, platform)) = rocm_gpu_setup() else {
         return;
     };
@@ -175,14 +192,19 @@ fn check_softcap_parity(cases: &[(u64, f32, f32)]) {
     let widths = [2u32, 3, 4, 3, 2, 4, 3, 4];
     let mut rng = Noise(0x50F7_CA99);
 
-    for &(m, gcap, ucap) in cases {
+    for &(m, gcap, ucap, signs_in) in cases {
         let [ex, tk, h, f] = [8usize, 4, 256, 256];
-        let g = inkling_moe_graph([ex as u64, tk as u64, h as u64, f as u64], gcap, ucap);
+        let g = inkling_moe_graph_signed(
+            [ex as u64, tk as u64, h as u64, f as u64],
+            gcap,
+            ucap,
+            signs_in,
+        );
         let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
         let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
         assert!(
             !names.iter().any(|nm| nm.starts_with("map")),
-            "m={m} got {names:?}"
+            "m={m} signs_in={signs_in} got {names:?}"
         );
 
         let mut ws = Vec::new();
@@ -202,7 +224,7 @@ fn check_softcap_parity(cases: &[(u64, f32, f32)]) {
                 ws.push(wt);
                 packed.push((i as u32, Some(Weight::Packed(mix_form, bytes))));
             } else {
-                let is_sign = name == "signs_out";
+                let is_sign = matches!(name, "signs_out" | "signs_in");
                 let len = if is_sign { h } else { ex * h };
                 let vals: Vec<f32> = (0..len)
                     .map(|_| if rng.word() & 1 == 0 { 1.0 } else { -1.0 })
@@ -237,20 +259,25 @@ fn check_softcap_parity(cases: &[(u64, f32, f32)]) {
 #[test]
 fn rocm_softcap_decode_parity() {
     check_softcap_parity(&[
-        (1, 4.0, 25.0),
-        (4, 6.5, 15.0),
-        (8, 4.0, 25.0),
-        (9, 3.5, 18.0),
+        (1, 4.0, 25.0, false),
+        (4, 6.5, 15.0, false),
+        (8, 4.0, 25.0, false),
+        (9, 3.5, 18.0, false),
     ]);
+}
+
+#[test]
+fn rocm_signs_in_parity() {
+    check_softcap_parity(&[(1, 4.0, 25.0, true), (4, 6.5, 15.0, true)]);
 }
 
 #[test]
 fn rocm_softcap_prefill_parity() {
     check_softcap_parity(&[
-        (16, 4.0, 25.0),
-        (32, 4.0, 25.0),
-        (65, 5.0, 20.0),
-        (100, 4.5, 22.0),
+        (16, 4.0, 25.0, false),
+        (32, 4.0, 25.0, false),
+        (65, 5.0, 20.0, false),
+        (100, 4.5, 22.0, false),
     ]);
 }
 

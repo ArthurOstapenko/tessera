@@ -68,7 +68,12 @@ TESSERA_FN const u8* rocm_picked_mat(const u8* w, u32 n, u32 k, u32 bits, u32 e,
 
 // Rotates four input lanes if turned and stages f16.
 template <bool TURNED>
-TESSERA_FN void rocm_stage_x(float v[4], const float sc[4], _Float16* dst) {
+TESSERA_FN void rocm_stage_x(float v[4], const float sc[4], const float sg[4], bool has_sg,
+                             _Float16* dst) {
+    if (has_sg) {
+#pragma unroll
+        for (u32 i = 0u; i < 4u; i++) v[i] *= sg[i];
+    }
     if constexpr (TURNED) {
 #pragma unroll
         for (u32 i = 0u; i < 4u; i++) v[i] *= sc[i];
@@ -112,7 +117,8 @@ TESSERA_FN u32 rocm_ptr_row(const u32* row_ids, u32 i) {
 template <u32 K, u32 BOOK, bool TURNED, u32 R>
 TESSERA_FN void rocm_ptr_acc(rocm_ptr_smem<R>& sm, const u32* row_ids, const float* x, const u8* w,
                              const u8* mat, const float* sur, u32 n, u32 k, u32 repeat, u32 ob,
-                             u32 nr, u32 ks, u32 split, float (&acc0)[R], float (&acc1)[R]) {
+                             u32 nr, u32 ks, u32 split, float (&acc0)[R], float (&acc1)[R],
+                             const float* signs = nullptr) {
     u32 tid = threadIdx.x, j = tid >> 5u, lane = tid & 31u, p = lane & 3u;
     rocm_walk wk = rocm_walk_init<K>(w, mat, n, k, ob);
     u32 b0 = (split * wk.blk_per) / ks, b1 = ((split + 1u) * wk.blk_per) / ks;
@@ -120,16 +126,18 @@ TESSERA_FN void rocm_ptr_acc(rocm_ptr_smem<R>& sm, const u32* row_ids, const flo
     trellis::word_map wm = trellis::map_word<K>(lane);
     const float* xr = (j < nr) ? (x + u64(rocm_ptr_row<R>(row_ids, j) / repeat) * k) : nullptr;
     u32 put = ((lane >> 2u) << 4u) + ((lane & 1u) << 3u) + (lane & 2u);
+    bool has_sg = (signs != nullptr);
     u32 nw[8];
-    float xv[4], sc[4];
+    float xv[4], sc[4], sg[4];
     if (b0 < b1) {
         trellis::blk_load<K>(wk.gb, tid, wk.aligned, nw);
         trellis::blk_store<K>(nw, tid, sm.k.wtiles[0]);
         if (j < nr) {
             u32 col = (b0 << 7u) + (lane << 2u);
             trellis::load4(xr + col, xv);
+            if (has_sg) trellis::load4(signs + col, sg);
             if constexpr (TURNED) trellis::load4(sur + col, sc);
-            rocm_stage_x<TURNED>(xv, sc, &sm.k.xs[0][j][put]);
+            rocm_stage_x<TURNED>(xv, sc, sg, has_sg, &sm.k.xs[0][j][put]);
         }
         prim::block_sync();
     }
@@ -146,6 +154,7 @@ TESSERA_FN void rocm_ptr_acc(rocm_ptr_smem<R>& sm, const u32* row_ids, const flo
             if (j < nr) {
                 u32 col = ((ib + 1u) << 7u) + (lane << 2u);
                 trellis::load4(xr + col, xv);
+                if (has_sg) trellis::load4(signs + col, sg);
                 if constexpr (TURNED) trellis::load4(sur + col, sc);
             }
         }
@@ -164,7 +173,7 @@ TESSERA_FN void rocm_ptr_acc(rocm_ptr_smem<R>& sm, const u32* row_ids, const flo
         }
         if (ib + 1u < b1) {
             trellis::blk_store<K>(nw, tid, sm.k.wtiles[nxt]);
-            if (j < nr) rocm_stage_x<TURNED>(xv, sc, &sm.k.xs[nxt][j][put]);
+            if (j < nr) rocm_stage_x<TURNED>(xv, sc, sg, has_sg, &sm.k.xs[nxt][j][put]);
             prim::block_sync();
         }
     }

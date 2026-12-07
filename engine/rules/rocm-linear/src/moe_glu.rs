@@ -6,11 +6,11 @@ use crate::moe::{
     tile_smem,
 };
 use crate::{plan_target, reduce_accepts, rocm_source};
-use tessera_graph::Order;
+use tessera_graph::{Order, Stage};
 use tessera_linear::io::{BLOCK, THREADS, rocm_needs};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::sites::Coded;
-use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Read, Shape, Step, T, Tree};
+use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Read, Shape, Step, T, Term, Tree};
 use tessera_mem::trellis::{parse_form, parse_mix_form};
 
 const ROCM_GLU: &str = include_str!("moe_glu.cu");
@@ -77,7 +77,7 @@ fn glu_smem(bm: usize) -> usize {
         self.gate.repeat,
         (self.gate.post, self.up.post),
         (self.gate.form.name(), self.up.form.name()),
-        (self.bm, self.ks, self.book),
+        (self.bm, self.ks, self.book, self.has_signs),
     )),
     unproven,
 )]
@@ -89,6 +89,7 @@ struct RocmPickGlu {
     book: u32,
     bm: usize,
     ks: usize,
+    has_signs: bool,
     min_blocks: Option<usize>,
 }
 
@@ -190,6 +191,12 @@ fn glu_launches(k: &RocmPickGlu, step: &Step) -> Vec<Launch> {
         };
         args.extend([part, cnt]);
     }
+    if k.bm <= GROUPED_BM {
+        args.extend([
+            step.read(if k.has_signs { 8 } else { 0 }),
+            Arg::count(usize::from(k.has_signs)),
+        ]);
+    }
     let down = if k.bm == 0 {
         g.rows
     } else {
@@ -282,6 +289,33 @@ fn up_site(tree: &Tree, gate: &Coded, greads: &[T], gbook: u32) -> Option<(Coded
     same.then_some((up, ureads, ubits))
 }
 
+/// Matches an unshared `x * signs_in` input scaling node.
+fn match_signs_in(tree: &Tree, x_t: T, hidden: usize) -> Option<(T, T)> {
+    if tree.root(x_t) {
+        return None;
+    }
+    let node = tree.node(x_t);
+    if node.term != Term::Stage(Stage::Mul) || node.form.name() != "f32" {
+        return None;
+    }
+    let &[a, b] = node.args.as_slice() else {
+        return None;
+    };
+    for (src, vec) in [(a, b), (b, a)] {
+        let vn = tree.node(vec);
+        let sn = tree.node(src);
+        if tree.leaf(vec)
+            && vn.shape == [hidden]
+            && vn.form.name() == "f32"
+            && sn.form.name() == "f32"
+            && tree.elements(src) == tree.elements(x_t)
+        {
+            return Some((src, vec));
+        }
+    }
+    None
+}
+
 /// Fuses rotated gate, SwiGLU and up matmuls.
 pub(crate) fn propose_glu(
     tree: &Tree,
@@ -300,7 +334,7 @@ pub(crate) fn propose_glu(
     let red_blk = tune.reduce_waves_per_eu();
     let prep_blk = crate::moe::Tune::at(&tree.knobs, target).prep_waves_per_eu();
     let node = |i: &[T], at: usize| Read::Node(i[at]);
-    let glu = |bm, ks| RocmPickGlu {
+    let glu = |bm, ks, has_signs| RocmPickGlu {
         gate: *gate,
         up,
         gbits,
@@ -308,6 +342,7 @@ pub(crate) fn propose_glu(
         book: gbook,
         bm,
         ks,
+        has_signs,
         min_blocks,
     };
     let len = gate.rows * gate.n;
@@ -347,7 +382,7 @@ pub(crate) fn propose_glu(
             group_draft(gate, greads[2], bm),
             prep(node(greads, 3), gate.su_first),
             prep(node(&ureads, 3), up.su_first),
-            Draft::new(glu(bm, 1), reads, len),
+            Draft::new(glu(bm, 1, false), reads, len),
         ]);
     }
     let grouped = gate.count <= MAX_GROUP_EXPERTS && gate.rows >= tune.group_min_rows();
@@ -358,8 +393,10 @@ pub(crate) fn propose_glu(
     } else {
         node(greads, 2)
     };
-    let reads = [
-        node(greads, 0),
+    let signs = match_signs_in(tree, greads[0], gate.k);
+    let x_read = Read::Node(signs.map_or(greads[0], |(src, _)| src));
+    let mut reads = vec![
+        x_read,
         node(greads, 1),
         node(&ureads, 1),
         ids,
@@ -368,6 +405,9 @@ pub(crate) fn propose_glu(
         node(&ureads, 3),
         node(&ureads, 4),
     ];
+    if let Some((_, sg)) = signs {
+        reads.push(Read::Node(sg));
+    }
     let mut drafts = Vec::new();
     if grouped {
         drafts.push(group_draft(gate, greads[2], GROUPED_BM));
@@ -375,7 +415,7 @@ pub(crate) fn propose_glu(
     let fused_sk = !grouped && ks > 1;
     let part = drafts.len();
     let mut main = Draft::new(
-        glu(bm, ks),
+        glu(bm, ks, signs.is_some()),
         reads,
         if grouped && ks > 1 { 2 * ks } else { 1 } * len,
     );
