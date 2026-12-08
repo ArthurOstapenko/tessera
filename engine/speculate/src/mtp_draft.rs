@@ -222,6 +222,7 @@ impl MtpDrafter {
 
     /// Warms MTP drafter plans across decode and catchup row buckets.
     pub fn warm(&mut self, max_rows: usize) -> Result<(), Error> {
+        let _trim = tessera_run::TrimGuard;
         let cap = mtp_row_bucket(max_rows.min(self.core.context)).min(self.core.context);
         let mut rows = mtp_buckets(cap);
         rows.reverse();

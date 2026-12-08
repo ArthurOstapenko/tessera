@@ -14,6 +14,7 @@ impl Engine {
         &mut self,
         warms: impl IntoIterator<Item = (usize, bool, usize)>,
     ) -> Result<(), Error> {
+        let _trim = tessera_run::TrimGuard;
         let mut jobs = Vec::new();
         for (rows, prefill, context) in warms {
             let mut gather = |run: &mut dyn Run, plan: Arc<Plan>| {
@@ -38,6 +39,7 @@ impl Engine {
 
     /// Lowers and compiles plans for `rows` rows at `context`.
     pub fn warm_at(&mut self, rows: usize, prefill: bool, context: usize) -> Result<(), Error> {
+        let _trim = tessera_run::TrimGuard;
         let res = (|| {
             self.warm_once(rows, prefill, context)?;
             if context <= 2048 && (!prefill || rows >= 2048) {

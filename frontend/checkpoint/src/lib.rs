@@ -35,6 +35,7 @@ mod torch;
 mod torch_test;
 mod zip;
 
+pub use disk::trim_read_buffers;
 pub use file::{Error, File, Shards};
 pub use gguf::{Gguf, GgufType, Meta};
 pub use gguf_write::{GgufTensor, write_gguf};

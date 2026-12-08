@@ -108,17 +108,18 @@ impl Weights {
         shares: impl Fn(u32) -> Option<WeightShare>,
         mut take: impl FnMut(u32, &Weight) -> Result<(), E>,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        match self {
-            Weights::Held(all) => {
-                for (at, w) in all.iter().enumerate() {
-                    take(at as u32, w).map_err(Into::into)?;
-                }
-                Ok(())
-            }
+        let res = match self {
+            Weights::Held(all) => all
+                .iter()
+                .enumerate()
+                .try_for_each(|(at, w)| take(at as u32, w).map_err(Into::into)),
             Weights::Streamed(stream) => {
                 stream.stream(&shares, &mut |at, w| take(at, &w).map_err(Into::into))
             }
-        }
+        };
+        tessera_checkpoint::trim_read_buffers();
+        tessera_engine::trim_heap();
+        res
     }
 
     /// As `each_share`, as a step that counts `count` weights.

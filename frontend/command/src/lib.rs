@@ -39,6 +39,7 @@ mod version;
 
 use source::{Stop, split};
 use std::process::ExitCode;
+pub use tessera_engine::configure_heap;
 use tessera_serve::ranks::FLAGS as RANKS;
 use tessera_serve::start::flags;
 use tessera_tasks::task::Shown;

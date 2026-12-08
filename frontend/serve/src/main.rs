@@ -21,6 +21,8 @@ fn args() -> Option<Options> {
 }
 
 fn main() -> ExitCode {
+    // SAFETY: called on the main thread before spawning workers.
+    unsafe { tessera_engine::configure_heap() };
     let Some(options) = args() else {
         eprintln!("usage: tessera-serve --model <dir> {} {RANKS}", flags());
         return ExitCode::from(2);

@@ -122,3 +122,16 @@ fn alignment_and_progress() {
     }
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn stage_pool_cap() {
+    use crate::disk::{MAX_POOLED_STAGES, StagePool, trim_read_buffers};
+
+    let pool = StagePool::shared();
+    for _ in 0..32 {
+        pool.put(vec![0u8; 64]);
+    }
+    assert_eq!(pool.0.lock().unwrap().len(), MAX_POOLED_STAGES);
+    trim_read_buffers();
+    assert!(pool.0.lock().unwrap().is_empty());
+}

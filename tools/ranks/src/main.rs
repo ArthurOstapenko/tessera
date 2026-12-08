@@ -178,6 +178,8 @@ mod mla_test;
 mod parse_test;
 
 fn main() -> ExitCode {
+    // SAFETY: called on the main thread before spawning workers.
+    unsafe { tessera_engine::configure_heap() };
     let Some(args) = parse(std::env::args().skip(1)) else {
         eprintln!("{USAGE}");
         return ExitCode::from(2);

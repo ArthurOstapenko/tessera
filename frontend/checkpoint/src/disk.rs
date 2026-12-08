@@ -91,15 +91,16 @@ pub(crate) fn dir_max_readers(dir: &Path) -> usize {
 }
 
 /// Maximum direct-read staging buffers retained across all open files.
-const MAX_POOLED_STAGES: usize = READERS * 2;
+pub(crate) const MAX_POOLED_STAGES: usize = READERS * 2;
+
+static GLOBAL_STAGES: Mutex<Weak<StagePool>> = Mutex::new(Weak::new());
 
 /// Bounded direct-read staging pool shared by all live `Disk` handles.
-struct StagePool(Mutex<Vec<Vec<u8>>>);
+pub(crate) struct StagePool(pub(crate) Mutex<Vec<Vec<u8>>>);
 
 impl StagePool {
-    fn shared() -> Arc<Self> {
-        static GLOBAL: Mutex<Weak<StagePool>> = Mutex::new(Weak::new());
-        let mut slot = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    pub(crate) fn shared() -> Arc<Self> {
+        let mut slot = GLOBAL_STAGES.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(pool) = slot.upgrade() {
             return pool;
         }
@@ -117,11 +118,22 @@ impl StagePool {
         vec![0u8; need]
     }
 
-    fn put(&self, buf: Vec<u8>) {
+    pub(crate) fn put(&self, buf: Vec<u8>) {
         let mut free = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if free.len() < MAX_POOLED_STAGES {
             free.push(buf);
         }
+    }
+}
+
+/// Releases pooled `O_DIRECT` staging buffers back to the OS.
+pub fn trim_read_buffers() {
+    if let Some(pool) = GLOBAL_STAGES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .upgrade()
+    {
+        pool.0.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 }
 

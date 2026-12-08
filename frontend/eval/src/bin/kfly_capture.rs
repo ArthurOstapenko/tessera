@@ -405,6 +405,8 @@ fn run() -> Result<(), Failure> {
 }
 
 fn main() -> ExitCode {
+    // SAFETY: called on the main thread before spawning workers.
+    unsafe { tessera_engine::configure_heap() };
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

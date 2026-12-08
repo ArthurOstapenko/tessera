@@ -377,14 +377,21 @@ impl<'a> Pager<'a> {
     fn complete(&mut self) {
         self.rx.take();
         self.join();
+        tessera_checkpoint::trim_read_buffers();
+        tessera_engine::trim_heap();
         self.read_step.done();
         self.weights_step.done();
         self.done = true;
     }
 
     fn cancel(&mut self) {
+        if self.done {
+            return;
+        }
         self.rx.take();
         self.join();
+        tessera_checkpoint::trim_read_buffers();
+        tessera_engine::trim_heap();
         self.done = true;
     }
 

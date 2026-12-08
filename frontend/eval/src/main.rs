@@ -326,6 +326,8 @@ fn evaluate(args: &Args) -> Result<Report, Failure> {
 }
 
 fn main() -> ExitCode {
+    // SAFETY: called on the main thread before spawning workers.
+    unsafe { tessera_engine::configure_heap() };
     let Some(args) = args() else {
         eprintln!("{USAGE}");
         return ExitCode::from(2);

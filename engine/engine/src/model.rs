@@ -23,21 +23,7 @@ enum Executor {
     Interpreted(Vec<Tensor>),
 }
 
-/// Releases unused glibc heap pages back to Linux.
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
-pub fn trim_heap() {
-    unsafe extern "C" {
-        fn malloc_trim(pad: usize) -> std::ffi::c_int;
-    }
-    // SAFETY: `malloc_trim(0)` is safe to call anytime.
-    unsafe {
-        let _ = malloc_trim(0);
-    }
-}
-
-/// Non-glibc targets have no `malloc_trim`.
-#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
-pub fn trim_heap() {}
+pub(crate) use tessera_run::trim_heap;
 
 pub struct Model {
     graph: Graph,

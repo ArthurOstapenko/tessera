@@ -41,7 +41,7 @@ pub use batch_dfly::BatchDfly;
 pub use guide::{
     Allowed, Edit, FEW, Fault, Guide, Move, Penalties, Prefix, Program, Scoped, Stacked, Term,
 };
-pub use model::{Model, trim_heap};
+pub use model::Model;
 pub use owned::draft_knobs;
 pub use probe::{Launch, Probe};
 pub use sample::Sampling;
@@ -100,7 +100,8 @@ pub use tessera_models::mtp as mtp_model;
 pub use tessera_models::*;
 pub use tessera_run::{
     CompactOptions, Grid, HostStats, Profile, Ranks, SavedKv, built, check, close_gpu,
-    compact_memory, configure, gpu, missing, pinning, pressure, select, sizer, unbuilt,
+    compact_memory, configure, configure_heap, gpu, missing, pinning, pressure, select, sizer,
+    trim_heap, unbuilt,
 };
 pub use tessera_trace::{Linear, Norm, Vector};
 pub use tessera_turns as turns;
