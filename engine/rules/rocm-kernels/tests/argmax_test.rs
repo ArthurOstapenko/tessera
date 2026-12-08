@@ -9,19 +9,20 @@ use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_lower::form::{BF16_FORM, Pins};
 use tessera_lower::module::module;
-use tessera_lower::{Device, Limits, Settings, lower};
+use tessera_lower::{Device, Kernel, KernelRef, Launch, Limits, Settings, Source, Step, lower};
 use tessera_rocm_kernels as _;
 use tessera_run::open;
 use tessera_run_device::testing::runs;
+use tessera_testkit::Scratch;
 use tessera_trace::{Embed, Model, Weights};
 
 const WIDTH: DimName = DimName::named("Width");
 const UNPAD: DimName = DimName::named("Unpad");
 
-fn rocm_device() -> Device {
+fn rocm_device(name: &str) -> Device {
     Device::guess(&Settings::default()).on(Platform {
         backend: "rocm".into(),
-        name: "gfx1151".into(),
+        name: name.into(),
         memory: 96 << 30,
         integrated: true,
         limits: Limits {
@@ -58,7 +59,7 @@ fn rocm_argmax_lowers() {
 
     let steps = |rows, width, dtype| -> Vec<&'static str> {
         let g = argmax_graph(rows, width, dtype);
-        let plan = lower(&g, 0, &[], &rocm_device()).unwrap();
+        let plan = lower(&g, 0, &[], &rocm_device("gfx1151")).unwrap();
         plan.steps.iter().map(|s| s.kernel.name()).collect()
     };
     // Split-width path for few rows and large unaligned vocab.
@@ -144,7 +145,7 @@ fn rocm_lmhead_lowers() {
     assert!(own.contains("argmax_peaks") && argmax.contains("argmax_peaks"));
     assert!(!argmax.contains("rocm_lmhead"));
 
-    let dev = rocm_device().pinned(Pins::all(BF16_FORM));
+    let dev = rocm_device("gfx1151").pinned(Pins::all(BF16_FORM));
     for (rows, vocab, unpadded, cap) in [
         (1, 201_024, 200_058, Some(30.0)),
         (8, 201_024, 200_058, Some(30.0)),
@@ -223,4 +224,56 @@ fn rocm_lmhead_parity() {
             .unwrap();
         assert_eq!(got, want, "{tune:?} rows={rows}");
     }
+}
+
+/// A stale cost file's launch, timed with two sizes.
+#[derive(Debug)]
+struct Stale;
+
+impl Kernel for Stale {
+    fn name(&self) -> &'static str {
+        "rocm_argmax_part"
+    }
+    fn source(&self) -> Source {
+        Source::only(tessera_lower::Backend::Rocm, "", "rocm_argmax_part")
+    }
+    fn launches(&self, _: &Step) -> Vec<Launch> {
+        Vec::new()
+    }
+    fn sizes(&self) -> Vec<usize> {
+        vec![8, 200_058]
+    }
+}
+
+#[test]
+fn stale_cost_apart() {
+    let dev = rocm_device("Radeon 8060S Graphics");
+    let part = |dtype| {
+        let plan = lower(&argmax_graph(8, 200_058, dtype), 0, &[], &dev).unwrap();
+        let mut steps = plan.steps.into_iter();
+        steps
+            .find(|s| s.kernel.name() == "rocm_argmax_part")
+            .unwrap()
+    };
+    let (a, b) = (part(DType::F32), part(DType::Bf16));
+    let len = a.write.len;
+    // Both launches share the timed key.
+    assert_eq!(a.kernel.identity(), b.kernel.identity());
+    assert_eq!((a.kernel.sizes(), len), (b.kernel.sizes(), b.write.len));
+    assert_eq!(a.kernel.work(len).to_bits(), b.kernel.work(len).to_bits());
+    // A cost file from a build with another size list.
+    let (mut old, mut stale) = (dev.clone(), a.clone());
+    stale.kernel = KernelRef::new(Stale);
+    old.fit([(&stale, 1e-3)]);
+    let dir = Scratch::new("rocm-stale-cost");
+    let file = dir.join("cost.json");
+    old.save(&file).unwrap();
+    let load = || Device::load(&file).unwrap();
+    let (fa, fb, warm) = (load(), load(), load());
+    assert!(warm.known(&stale), "the stale sample survives loading");
+    let price = |d: &Device, s: &Step| d.seconds(&*s.kernel, s.write.len);
+    let want = price(&fb, &b);
+    assert_ne!(price(&fa, &a), want, "f32 and bf16 logits price apart");
+    price(&warm, &a);
+    assert_eq!(price(&warm, &b), want, "a's price under b's key");
 }
