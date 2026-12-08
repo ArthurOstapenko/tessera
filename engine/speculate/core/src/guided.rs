@@ -1,7 +1,7 @@
 //! Speculative grammar fast-forwarding and guided batch verify helpers.
 
 use tessera_engine_hooks::guide::{Rules, settle};
-use tessera_engine_hooks::sample::{Sampler, take};
+use tessera_engine_hooks::sample::{Sampler, emit_token, send_done};
 use tessera_engine_hooks::{
     Allowed, Event, Guide, Hooks, Reason, Request, Row, Sink, TokenLogprob,
 };
@@ -363,33 +363,13 @@ impl EmitCtx<'_> {
         lp: Option<TokenLogprob>,
     ) -> Option<Reason> {
         self.sampler.saw(&[id]);
-        take(self.request, self.emitted, id, || {
-            if *self.cancelled {
-                return true;
-            }
-            let Some(cb) = self.sink else {
-                *sent += 1;
-                return true;
-            };
-            tessera_engine_settings::metrics::MADE.add(1);
-            let lp_ok = lp.is_none_or(|e| cb(Event::Logprob(e)));
-            *sent += usize::from(lp_ok);
-            if !(lp_ok && cb(Event::Token(id))) {
-                *self.cancelled = true;
-                let _ = cb(Event::Done(Reason::Stop));
-            }
-            true
-        })
+        let out = (&mut *self.cancelled, &mut *self.sink);
+        emit_token(self.request, self.emitted, out, sent, id, lp)
     }
 
     /// Sends `Event::Done(reason)` when active and uncancelled.
     pub fn finish(&mut self, done: Option<Reason>) {
-        if let Some(reason) = done
-            && !*self.cancelled
-            && let Some(cb) = self.sink
-        {
-            let _ = cb(Event::Done(reason));
-        }
+        send_done(done, *self.cancelled, self.sink);
     }
 }
 

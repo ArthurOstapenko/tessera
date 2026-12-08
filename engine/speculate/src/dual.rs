@@ -111,7 +111,7 @@ impl DualSelector {
     }
 
     /// Sets relative throughput gain required to switch drafters.
-    pub fn with_margin(mut self, margin: f64) -> Self {
+    pub(crate) fn with_margin(mut self, margin: f64) -> Self {
         self.margin = margin;
         self
     }

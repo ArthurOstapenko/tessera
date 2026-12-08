@@ -18,7 +18,6 @@ pub struct StepCost {
     x: [f64; 4],
     p: [[f64; 4]; 4],
     n: u64,
-    err: f64,
     prev_ms: Option<f64>,
 }
 
@@ -52,7 +51,6 @@ impl StepCost {
             x,
             p,
             n: 0,
-            err: 0.0,
             prev_ms: None,
         }
     }
@@ -104,7 +102,6 @@ impl StepCost {
         if self.n > 0 && (ms <= 0.5 * pred || ms >= 2.0 * pred + 20.0) {
             return;
         }
-        self.err += 0.05 * ((ms - pred).abs() / pred - self.err);
         self.n += 1;
         let t = row_bucket(raw_rows) as f64;
         let moe = self.experts > 0.0 && self.top_k > 0.0;

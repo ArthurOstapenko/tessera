@@ -11,35 +11,19 @@ use tessera_engine_hooks::sample::plan::WalkPlan;
 use tessera_engine_hooks::sample::{Sampler, Target, accept, take_lp};
 use tessera_engine_hooks::{
     Error, Event, Head, Hooks, PleRowFormat, PleStore, Reason, Request, Row, TapsBuf, TokenLogprob,
+    copy_pad_rows,
 };
 use tessera_graph::DimName::Vocab;
 use tessera_graph::{Bf16, E4M3, Graph, Role};
 use tessera_interp::Tensor;
 use tessera_lower::form::writable;
 use tessera_lower::{Device, Slot};
-use tessera_run::{Error as RunError, Run};
+use tessera_run::Run;
 
 /// Copies `rows` at `dst_row` and pads tail to `pad_to`.
 pub fn fill_d2d(runner: &mut dyn Run, dst: Slot, copy: DflyCopy) -> Result<(), Error> {
-    let row_bytes = copy.width * 4;
-    runner.copy_from(
-        dst,
-        copy.dst_row * row_bytes,
-        copy.src,
-        copy.rows * row_bytes,
-    )?;
-    let end = copy.dst_row + copy.rows;
-    if copy.pad_to > end {
-        let base = runner.address(dst).ok_or(RunError::Unaddressed(0))?;
-        let (tail, mut have) = (end - 1, 1usize);
-        let tail_addr = base + (tail * row_bytes) as u64;
-        while tail + have < copy.pad_to {
-            let chunk = have.min(copy.pad_to - (tail + have));
-            runner.copy_from(dst, (tail + have) * row_bytes, tail_addr, chunk * row_bytes)?;
-            have += chunk;
-        }
-    }
-    Ok(())
+    let shape = (copy.dst_row, copy.rows, copy.pad_to, copy.width);
+    copy_pad_rows(runner, dst, copy.src, shape)
 }
 
 /// Wire tag identifying an SPMD speculative request header.

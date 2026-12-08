@@ -98,7 +98,9 @@ impl Sampling {
 }
 
 pub use crate::taps::{ThinkLimit, ThinkPhase, Thought};
+mod emit;
 pub mod plan;
+pub use emit::{commit_tokens, emit_token, send_done};
 
 /// Per-sequence deterministic PRNG and token sampler.
 pub struct Sampler {
@@ -677,52 +679,6 @@ pub fn take_lp(
         }
         true
     })
-}
-
-/// Emits tokens with `lps`. Returns stop reason and delivered count.
-pub fn commit_tokens(
-    request: &Request,
-    emitted: &mut usize,
-    cancelled: &mut bool,
-    sink: &mut Option<crate::Sink>,
-    tokens: &[u32],
-    lps: &[Option<TokenLogprob>],
-    (start, max_ctx): (usize, usize),
-) -> (Option<Reason>, usize) {
-    let (mut done, mut sent) = (None, 0);
-    for (i, &tok) in tokens.iter().enumerate() {
-        let lp = lps.get(i).and_then(Clone::clone);
-        done = take(request, emitted, tok, || {
-            if *cancelled {
-                return true;
-            }
-            let Some(cb) = sink else {
-                sent += 1;
-                return true;
-            };
-            tessera_engine_settings::metrics::MADE.add(1);
-            let lp_ok = lp.is_none_or(|e| cb(Event::Logprob(e)));
-            sent += usize::from(lp_ok);
-            if !(lp_ok && cb(Event::Token(tok))) {
-                *cancelled = true;
-                let _ = cb(Event::Done(Reason::Stop));
-            }
-            true
-        });
-        if done.is_some() {
-            break;
-        }
-    }
-    if done.is_none() && start >= max_ctx {
-        done = Some(Reason::Context);
-    }
-    if let Some(reason) = done
-        && !*cancelled
-        && let Some(cb) = sink
-    {
-        let _ = cb(Event::Done(reason));
-    }
-    (done, sent)
 }
 
 /// Sends optional logprob then token through `emit`.

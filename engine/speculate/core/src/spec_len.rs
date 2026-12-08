@@ -314,7 +314,8 @@ impl SpecLen {
     }
 
     /// Whether this policy targets a single-pass block drafter.
-    pub fn is_block_draft(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn is_block_draft(&self) -> bool {
         self.block_draft
     }
 
