@@ -113,20 +113,19 @@ fn multi_needs(k: &FastMmMulti) -> Needs {
     if k.tier == 3 {
         if k.dbuf {
             return Needs {
-                bf16_tile: true,
                 mxfp8_tile: true,
                 dynamic_shared: super::MX64_DBUF_SMEM,
                 ..needs(Backend::Cuda, split_pad, 256)
             };
         }
         return Needs {
-            bf16_tile: true,
+            fp16_tile: true,
             ..needs(Backend::Cuda, super::MX64_SMEM + split_pad, 256)
         };
     }
     let mx = super::mx_small_smem(k.k.is_multiple_of(512));
     Needs {
-        bf16_tile: true,
+        fp16_tile: true,
         ..needs(Backend::Cuda, mx + split_pad, 128)
     }
 }

@@ -15,14 +15,20 @@
 #define MM_BF16_SK_BLK 4
 #endif
 #ifndef MM_MX_R8_BLK
-#ifdef MM_MX_DBUF
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
+#define MM_MX_R8_BLK 4
+#elif defined(MM_MX_DBUF)
 #define MM_MX_R8_BLK 5
 #else
 #define MM_MX_R8_BLK 6
 #endif
 #endif
 #ifndef MM_MX_R8_SK_BLK
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
+#define MM_MX_R8_SK_BLK 4
+#else
 #define MM_MX_R8_SK_BLK 5
+#endif
 #endif
 #ifndef MM_MX_R16_BLK
 #define MM_MX_R16_BLK 4
@@ -78,8 +84,10 @@ static __device__ __forceinline__ u32 fg_e4m3_bf16(u16 q) {
     u32 nan = ((h & 0x7FFF7FFFu) + 0x04000400u) & 0x80008000u;
     asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(out) : "r"(x), "r"(0x77807780u));
     return out | (nan - (nan >> 10u));
-#else
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     return mma::f32x2_to_bf16x2(mma::f16_to_f32(h & 0xFFFFu), mma::f16_to_f32(h >> 16u));
+#else
+    return h;
 #endif
 }
 

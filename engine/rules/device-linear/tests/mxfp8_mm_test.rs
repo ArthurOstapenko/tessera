@@ -90,7 +90,8 @@ fn mxfp8_small_batch_smem() {
 }
 #[test]
 fn cuda_mxfp8_mm_parity() {
-    let Some((settings, platform)) = cuda_bf16() else {
+    let Some((settings, platform)) = cuda_platform().filter(|(_, p)| p.fp16_tile().is_some())
+    else {
         return;
     };
     let rows = [Dim::bounded(Rows, 2048)];
@@ -158,6 +159,9 @@ fn cuda_mxfp8_mm_parity() {
         ),
     ];
     for &(k, n, m, mode, x_bf16, y_bf16, want_spec) in cases {
+        if !has_mx8 && want_spec == "tessera_mm_mxfp8_prep" {
+            continue;
+        }
         let (want_entry, wide) = match want_spec.strip_suffix(":wide") {
             Some(e) => (e, true),
             None => (want_spec, false),
@@ -197,7 +201,7 @@ fn cuda_mxfp8_mm_parity() {
 }
 #[test]
 fn cuda_w8a16_bf16_range() {
-    let Some((settings, platform)) = cuda_platform() else {
+    let Some((settings, platform)) = cuda_bf16() else {
         return;
     };
     let rows = [Dim::bounded(Rows, 64)];
@@ -438,7 +442,8 @@ fn cuda_mxfp8_multi_k2304() {
         assert_eq!(step.kernel.source().entry(), "tessera_mm_mxfp8_r8_m3_sk");
         assert!(!plan.steps.iter().any(|s| s.kernel.name() == "narrow"));
     }
-    let Some((settings, platform)) = cuda_bf16() else {
+    let Some((settings, platform)) = cuda_platform().filter(|(_, p)| p.fp16_tile().is_some())
+    else {
         return;
     };
     let wide_case = (
