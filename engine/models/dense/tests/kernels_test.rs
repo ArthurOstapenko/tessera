@@ -14,9 +14,10 @@ use tessera_rules as _;
 use tessera_run::kernel_text;
 use tessera_run_device::testing::host;
 use tessera_testkit::tools::{
-    CacheConfig, CompileJob, JobOutcome, Sha256, assemble_ptx, cache_config, compile_jobs,
-    compiler_id, cuda_arch_groups, job_digest, known_digests, parse_cache_config, ptx_digest,
-    read_cache, resolve_jobs, run_jobs, sha256_hex, sha256_parts, tool_version,
+    CUDA_FLAGS, CUDA_SUFFIX_MIN, CacheConfig, CompileJob, HIPRTC_H, JobOutcome, ROCM_FLAGS, Sha256,
+    assemble_ptx, cache_config, compile_jobs, compiler_id, cuda_arch_groups, cuda_sm, job_digest,
+    known_digests, parse_cache_config, ptx_digest, read_cache, resolve_jobs, run_jobs, sha256_hex,
+    sha256_parts, tool_version,
 };
 use tessera_testkit::{graphs, run, scratch, toolkit};
 use tessera_trace::DimName::{Context, Rows, Seqs};
@@ -148,12 +149,7 @@ fn planned(backend: Backend, keep: impl Fn(&str) -> bool) -> BTreeMap<String, BT
     texts
 }
 
-const HIPRTC_H: &str = include_str!("hiprtc.h");
-const CUDA_FLAGS: &str = "nvcc --std=c++17 --diag-suppress=177 -ptx";
 const CUDA_PTXAS_FLAGS: &str = "ptxas -O1 -o /dev/null (retry -O3)";
-const CUDA_SUFFIX_MIN: u32 = 12;
-const ROCM_FLAGS: &str = "clang++ -x hip -std=c++17 --cuda-device-only -nogpulib -nogpuinc \
-    -D__HIPCC_RTC__ -include __clang_hip_runtime_wrapper.h -include hiprtc.h -O3 -S -o /dev/null";
 const METAL_FLAGS: &str = "xcrun -sdk macosx metal -c -o /dev/null";
 
 struct BackendSpec<'a> {
@@ -166,13 +162,6 @@ struct BackendSpec<'a> {
     version_cmd: (&'a str, &'a [&'a str]),
     flags: String,
     header: Option<&'a str>,
-}
-
-fn cuda_sm(target: &str) -> String {
-    let version = target.trim_start_matches("sm_");
-    let major: u32 = version[..version.len() - 1].parse().unwrap();
-    let suffix = if major >= CUDA_SUFFIX_MIN { "a" } else { "" };
-    format!("sm_{version}{suffix}")
 }
 
 fn build_jobs(
@@ -374,7 +363,7 @@ fn rocm_kernels_compile() {
         each: true,
         group_cuda: false,
         version_cmd: ("clang++", &["--version"]),
-        flags: format!("{ROCM_FLAGS} --offload-arch={{target}}"),
+        flags: format!("{ROCM_FLAGS} -o /dev/null --offload-arch={{target}}"),
         header: Some(HIPRTC_H),
     };
     compile_cmd(
@@ -382,6 +371,7 @@ fn rocm_kernels_compile() {
         |_| true,
         |file, target| {
             let mut args = words(ROCM_FLAGS);
+            args.extend(["-o".into(), "/dev/null".into()]);
             args.extend([format!("--offload-arch={target}"), file.into()]);
             args
         },

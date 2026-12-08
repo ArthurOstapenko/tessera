@@ -505,6 +505,19 @@ jobs:
           else
             cargo nextest run -p tessera-models-dense --test kernels_test --profile ci --no-capture
           fi
+      # Attention proof records with assembly. The second pass compares.
+      - env:
+          CUDA: ${{ needs.changes.outputs.platforms_cuda }}
+          ROCM: ${{ needs.changes.outputs.platforms_rocm }}
+        run: |
+          asm=""
+          if [ "$CUDA" = true ]; then asm=cuda; fi
+          if [ "$ROCM" = true ]; then asm="${asm:+$asm,}rocm"; fi
+          export TESSERA_PROOF_ASM="$asm" TESSERA_PROOF="$RUNNER_TEMP/proof"
+          for pass in record compare; do
+            echo "proof: $pass"
+            cargo nextest run -p tessera-cuda-rocm-attention --test proof_test --profile ci --no-capture
+          done
       # Saves digests from a failed or timed-out run too.
       - id: check-digests
         if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.kernel-digests.outputs.cache-hit != 'true'

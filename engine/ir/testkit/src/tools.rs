@@ -797,3 +797,160 @@ pub fn reference(model: &str) -> Option<PathBuf> {
     let dir = references()?.join(model);
     dir.is_dir().then_some(dir)
 }
+
+/// The header hiprtc gives each kernel.
+pub const HIPRTC_H: &str = include_str!("../../../models/dense/src/hiprtc.h");
+/// nvcc flags that emit PTX.
+pub const CUDA_FLAGS: &str = "nvcc --std=c++17 --diag-suppress=177 -ptx";
+/// From this major version, nvcc targets take the `a` suffix.
+pub const CUDA_SUFFIX_MIN: u32 = 12;
+/// clang flags that build HIP assembly as hiprtc would.
+pub const ROCM_FLAGS: &str = "clang++ -x hip -std=c++17 --cuda-device-only -nogpulib -nogpuinc \
+    -D__HIPCC_RTC__ -include __clang_hip_runtime_wrapper.h -include hiprtc.h -O3 -S";
+
+/// The nvcc architecture name of `target`.
+pub fn cuda_sm(target: &str) -> String {
+    let version = target.trim_start_matches("sm_");
+    let major: u32 = version[..version.len() - 1].parse().unwrap();
+    let suffix = if major >= CUDA_SUFFIX_MIN { "a" } else { "" };
+    format!("sm_{version}{suffix}")
+}
+
+/// Backends `TESSERA_PROOF_ASM` names. A missing compiler panics.
+pub fn proof_backends() -> Vec<String> {
+    let Some(list) = env_var("TESSERA_PROOF_ASM") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for backend in list.split(',').filter(|b| !b.is_empty()) {
+        assert!(
+            matches!(backend, "cuda" | "rocm"),
+            "TESSERA_PROOF_ASM: unknown backend {backend}"
+        );
+        assert!(toolkit(backend), "TESSERA_PROOF_ASM: no {backend} compiler");
+        out.push(backend.to_string());
+    }
+    out
+}
+
+/// Normalised assembly of `entry` in `text`, built for `target`.
+pub fn entry_asm(backend: &str, target: &str, text: &str, entry: &str) -> String {
+    let (flags, version, out) = match backend {
+        "cuda" => (CUDA_FLAGS, "nvcc", "kernel.ptx"),
+        "rocm" => (ROCM_FLAGS, "clang++", "kernel.s"),
+        _ => panic!("no assembly for {backend}"),
+    };
+    let compiler = compiler_id(
+        &tool_version(version, &["--version"]),
+        flags,
+        Some(HIPRTC_H),
+    );
+    let dir = crate::scratch(&format!("proof-{}", job_digest(&compiler, target, text)));
+    let path = dir.join(out);
+    if !path.exists() {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("hiprtc.h"), HIPRTC_H).unwrap();
+        std::fs::write(dir.join("kernel.cu"), text).unwrap();
+        let mut args: Vec<String> = flags.split_whitespace().map(String::from).collect();
+        let arch = match backend {
+            "cuda" => format!("--gpu-architecture={}", cuda_sm(target)),
+            _ => format!("--offload-arch={target}"),
+        };
+        args.extend([arch, "-o".into(), "part".into(), "kernel.cu".into()]);
+        let rest: Vec<&str> = args[1..].iter().map(String::as_str).collect();
+        let (ok, log) = run(&args[0], &rest, &dir);
+        assert!(ok, "{backend} {target} {entry}:\n{log}");
+        std::fs::rename(dir.join("part"), &path).unwrap();
+    }
+    normal_asm(&std::fs::read_to_string(&path).unwrap(), entry)
+}
+
+/// `entry`'s body and descriptor, with module-wide names made plain.
+fn normal_asm(asm: &str, entry: &str) -> String {
+    let mut out = String::new();
+    let mut inside = false;
+    for line in asm.lines() {
+        let s = line.trim();
+        let opens = s.starts_with(&format!("{entry}:"))
+            || s.starts_with(&format!(".amdhsa_kernel {entry}"))
+            || s.starts_with(&format!(".visible .entry {entry}("));
+        inside |= opens;
+        if !inside || s.is_empty() || s.starts_with("//") || s.starts_with(';') {
+            continue;
+        }
+        let mut words = Vec::new();
+        for word in s.split_inclusive(|c: char| !(c.is_alphanumeric() || c == '_')) {
+            words.push(plain_word(word, entry));
+        }
+        out.push_str(&words.concat());
+        out.push('\n');
+        inside = !(s == "}" || s.starts_with(".Lfunc_end") || s == ".end_amdhsa_kernel");
+    }
+    assert!(!out.is_empty(), "no {entry} in the assembly");
+    out
+}
+
+/// `word` with entry, mangled and block names made plain.
+fn plain_word(word: &str, entry: &str) -> String {
+    let name = word.trim_end_matches(|c: char| !(c.is_alphanumeric() || c == '_'));
+    let tail = &word[name.len()..];
+    if name == entry || name.starts_with(&format!("{entry}_param_")) {
+        return format!("{}{tail}", name.replacen(entry, "ENTRY", 1));
+    }
+    if name.starts_with("_Z") {
+        return format!("MANGLED{tail}");
+    }
+    for label in ["L__BB", "LBB", "Lfunc_end"] {
+        let Some(rest) = name.strip_prefix(label) else {
+            continue;
+        };
+        return match rest.split_once('_') {
+            Some((_, block)) => format!("{label}_{block}{tail}"),
+            None => format!("{label}{tail}"),
+        };
+    }
+    word.into()
+}
+
+/// Checks each target's site records, one thread per target.
+pub fn proof_sites<T: Sync>(targets: &[T], records: impl Fn(&T) -> Vec<(String, String)> + Sync) {
+    let mut differ = Vec::new();
+    std::thread::scope(|s| {
+        let runs: Vec<_> = targets.iter().map(|t| s.spawn(|| records(t))).collect();
+        for run in runs {
+            for (site, record) in run.join().unwrap() {
+                if !proof_check(&site, &record) {
+                    differ.push(site);
+                }
+            }
+        }
+    });
+    assert!(differ.is_empty(), "records differ: {differ:?}");
+}
+
+/// Writes or compares `record` in `TESSERA_PROOF`. Keeps differences as `.new`.
+fn proof_check(site: &str, record: &str) -> bool {
+    let Some(dir) = env_var("TESSERA_PROOF") else {
+        return true;
+    };
+    let path = Path::new(&dir).join(format!("{site}.txt"));
+    if !path.exists() {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, record).unwrap();
+        return true;
+    }
+    let base = std::fs::read_to_string(&path).unwrap();
+    if base == record {
+        return true;
+    }
+    std::fs::write(sibling_path(&path, ".new"), record).unwrap();
+    let mut line = 1;
+    for (a, b) in base.lines().zip(record.lines()) {
+        if a != b {
+            break;
+        }
+        line += 1;
+    }
+    println!("{site} differs from {} at line {line}", path.display());
+    false
+}
