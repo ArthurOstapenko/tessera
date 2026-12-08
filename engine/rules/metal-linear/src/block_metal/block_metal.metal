@@ -315,7 +315,7 @@ static inline void bm_dec_body(
     }
 }
 
-// FP32 64-column MMA decode for 3..=8 rows.
+// FP32 64-column MMA decode for 5..=8 rows.
 template <uint KIND, uint MT>
 static inline void bm_mma64_body(
     device const float *x,
@@ -477,8 +477,6 @@ kernel void NAME( \
     BM_DEF(PRE##_m2, KIND, 2u, 4u) \
     BM_DEF(PRE##_m3, KIND, 3u, 4u) \
     BM_DEF(PRE##_m4, KIND, 4u, 4u) \
-    BM_DEF_MMA(PRE##_mma3, KIND, 3u) \
-    BM_DEF_MMA(PRE##_mma4, KIND, 4u) \
     BM_DEF_MMA(PRE##_m5, KIND, 5u) \
     BM_DEF_MMA(PRE##_m6, KIND, 6u) \
     BM_DEF_MMA(PRE##_m7, KIND, 7u) \

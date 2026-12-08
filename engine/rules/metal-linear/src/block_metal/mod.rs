@@ -29,20 +29,18 @@ tessera_registry::knob_table! {
     max_splits = SPLIT_K_MAX, knob 1..=32;
 }
 
-const ENTRIES: &[(&str, [&str; 10], Option<&str>)] = &[
+const ENTRIES: &[(&str, [&str; 8], Option<&str>)] = &[
     (
         "mxfp8",
         [
             "bm_mxfp8_m1",
             "bm_mxfp8_m2",
-            "bm_mxfp8_mma3",
-            "bm_mxfp8_mma4",
+            "bm_mxfp8_m3",
+            "bm_mxfp8_m4",
             "bm_mxfp8_m5",
             "bm_mxfp8_m6",
             "bm_mxfp8_m7",
             "bm_mxfp8_m8",
-            "bm_mxfp8_m3",
-            "bm_mxfp8_m4",
         ],
         None,
     ),
@@ -51,14 +49,12 @@ const ENTRIES: &[(&str, [&str; 10], Option<&str>)] = &[
         [
             "bm_q8_0_m1",
             "bm_q8_0_m2",
-            "bm_q8_0_mma3",
-            "bm_q8_0_mma4",
+            "bm_q8_0_m3",
+            "bm_q8_0_m4",
             "bm_q8_0_m5",
             "bm_q8_0_m6",
             "bm_q8_0_m7",
             "bm_q8_0_m8",
-            "bm_q8_0_m3",
-            "bm_q8_0_m4",
         ],
         None,
     ),
@@ -67,14 +63,12 @@ const ENTRIES: &[(&str, [&str; 10], Option<&str>)] = &[
         [
             "bm_int4_g32_m1",
             "bm_int4_g32_m2",
-            "bm_int4_g32_mma3",
-            "bm_int4_g32_mma4",
+            "bm_int4_g32_m3",
+            "bm_int4_g32_m4",
             "bm_int4_g32_m5",
             "bm_int4_g32_m6",
             "bm_int4_g32_m7",
             "bm_int4_g32_m8",
-            "bm_int4_g32_m3",
-            "bm_int4_g32_m4",
         ],
         Some("bm_int4_g32_m1_c2"),
     ),
@@ -83,21 +77,19 @@ const ENTRIES: &[(&str, [&str; 10], Option<&str>)] = &[
         [
             "bm_q4_0_m1",
             "bm_q4_0_m2",
-            "bm_q4_0_mma3",
-            "bm_q4_0_mma4",
+            "bm_q4_0_m3",
+            "bm_q4_0_m4",
             "bm_q4_0_m5",
             "bm_q4_0_m6",
             "bm_q4_0_m7",
             "bm_q4_0_m8",
-            "bm_q4_0_m3",
-            "bm_q4_0_m4",
         ],
         Some("bm_q4_0_m1_c2"),
     ),
 ];
 
 fn uses_mma(m: usize) -> bool {
-    (3..=8).contains(&m)
+    (5..=8).contains(&m)
 }
 
 fn split_k(m: usize, n: usize, k: usize, cfg: BlockKnobs<'_>) -> usize {
@@ -147,7 +139,7 @@ fn entry(form: &str, m: usize, n: usize, small_n: usize) -> Option<&'static str>
     {
         return Some(ent);
     }
-    let idx = if m <= 8 { m.checked_sub(1)? } else { 9 };
+    let idx = if m <= 8 { m.checked_sub(1)? } else { 3 };
     Some(names[idx])
 }
 
