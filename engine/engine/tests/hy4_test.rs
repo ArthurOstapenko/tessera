@@ -102,24 +102,3 @@ fn sparse_step_matches_forward() {
         }
     }
 }
-
-/// Fused MLA KV scatter wraps sliding rings cleanly.
-#[test]
-fn swa_ring_matches_forward() {
-    let mut cfg = Config::hy4_small_sparse();
-    cfg.stack.max_context = 4096;
-    cfg.swa_window = 512;
-    cfg.index = None;
-    let step = stepper::<PlainLatent>(&cfg);
-    assert_eq!(tessera_lower::sliding_ring(&step, 1), Some(2560));
-    let w = weights(&program::<PlainLatent>(&cfg), &mut Noise(71));
-    let prompt: Vec<u32> = (0..2650).map(|i| (i * 11 + 3) % 31).collect();
-    let want = *fwd_argmax(&cfg, &w, &prompt).last().unwrap();
-    let mut r = tessera_engine::Recipe::default();
-    r.share_kept(4096);
-    let mut eng = tessera_engine::testing::open_engine(&step, &w, 4096, &r, &host_settings());
-    assert_eq!(
-        tessera_engine::testing::gen_ids(&mut eng, tessera_engine::testing::req(&prompt, 1))[0],
-        want
-    );
-}

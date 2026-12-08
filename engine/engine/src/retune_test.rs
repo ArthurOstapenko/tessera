@@ -1,30 +1,5 @@
-use crate::retune::Loaded;
 use crate::testing::{gen_ids, open_engine, req, toy_decoder};
-use tessera_graph::DimName::{Context, Rows, Segments, Seqs};
-use tessera_lower::{Device, Launching, Recipe, Settings, lower};
-use tessera_models::decoder::{Config, stepper};
-use tessera_models::shared::Swiglu;
-use tessera_trace::Norm;
-
-#[test]
-fn loaded_rejects_shifted() {
-    let graph = stepper::<Norm, Swiglu>(&Config::toy(1, 16));
-    let device = Device::guess(&Settings::default()).with(&Recipe::default());
-    let sizes = [(Seqs, 1), (Rows, 1), (Context, 16), (Segments, 1)];
-    let plan = lower(&graph, 0, &sizes, &device).unwrap();
-    let loaded = Loaded::from_plan(&plan);
-    assert!(loaded.covers(&plan));
-    assert!(!plan.weights.is_empty());
-
-    let mut shifted = plan.clone();
-    shifted.weights[0].slot.offset += 64;
-    assert!(!loaded.covers(&shifted));
-
-    let mut sized = plan.clone();
-    let cur = sized.weights[0].bytes();
-    sized.weights[0].bytes = Some(cur.saturating_sub(1));
-    assert!(!loaded.covers(&sized));
-}
+use tessera_lower::{Launching, Recipe};
 
 fn check_retune(seed: u64, base: &Recipe, next: &Recipe, warmup: &[u32], prompts: &[&[u32]]) {
     let (graph, w) = toy_decoder(2, 16, seed);

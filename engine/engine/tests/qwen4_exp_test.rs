@@ -1,14 +1,13 @@
 //! End-to-end parity between qwen4_exp forward and ragged stepper.
 
-use tessera_engine::comm::Sockets;
 use tessera_engine::qwen4_exp::{
     Config, DenseMlp, Index, Moe, RotatedMoe, program, stepper, stepper_host_embed,
 };
 use tessera_engine::testing::{
-    argmax_rows, batch_events, collect_ids, float_weights, host_settings, kept_k, loopback_links,
-    open_ranked_target, open_target, ple_table, req, row, two_place,
+    argmax_rows, batch_events, collect_ids, float_weights, host_settings, kept_k, open_target,
+    ple_table, req, row,
 };
-use tessera_engine::{Batch, Engine, Event, Fair, PleConfig, PleStore, Row, Settings, Tensor};
+use tessera_engine::{Batch, Engine, Event, Fair, PleConfig, PleStore, Row, Tensor};
 use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, max_abs_diff, weights};
 
@@ -126,64 +125,6 @@ fn step_matches_forward() {
     let _ = std::fs::remove_file(ple_path2);
 }
 
-/// A tiny model rank with its own PLE store.
-fn ple_engine(links: Option<[Sockets; 2]>) -> Engine {
-    let g = stepper::<Moe>(&Config::tiny());
-    let mut engine = match links {
-        Some([sums, control]) => {
-            let weights = float_weights(&g, 3);
-            open_ranked_target(
-                g,
-                16,
-                &host_settings(),
-                two_place(false),
-                (Box::new(sums), control),
-                &weights,
-            )
-        }
-        None => open_target(&g, &weights(&g, &mut Noise(3)), 16, &host_settings()),
-    };
-    engine.set_ple(PleStore::open(ple_table().1).unwrap());
-    engine
-}
-
-/// Two ranks with PLE step as one engine does.
-#[test]
-fn ranks_feed_ple() {
-    let [[sums, others], [control, told]] = loopback_links();
-    let follower = std::thread::spawn(move || ple_engine(Some([others, told])).follow().unwrap());
-    let mut lead = ple_engine(Some([sums, control]));
-    let mut alone = ple_engine(None);
-    let mut rows = Vec::new();
-    push_rows(&mut rows, 0, &[1, 3, 5, 2], 0..4);
-    push_rows(&mut rows, 1, &[4, 15, 11], 0..3);
-    for rows in [rows, vec![row(0, 7, 4)]] {
-        assert_eq!(lead.step(&rows).unwrap(), alone.step(&rows).unwrap());
-    }
-    assert!(lead.kernels().contains_key("all_reduce"));
-    let g = stepper::<Moe>(&Config::tiny());
-    let at = |name: &str| {
-        g.weights
-            .iter()
-            .position(|w| tessera_engine::PathSeg::dotted(&w.path) == name)
-            .unwrap() as u32
-    };
-    for name in [
-        "layers.0.linear.q",
-        "layers.0.linear.k",
-        "layers.0.linear.v",
-        "layers.0.linear.conv_q",
-        "layers.0.linear.dt_bias",
-        "layers.0.linear.a_log",
-        "layers.0.linear.out",
-    ] {
-        assert!(lead.share(at(name)).is_some(), "expected {name} split");
-    }
-    assert!(lead.share(at("layers.0.linear.norm")).is_none());
-    lead.dismiss().unwrap();
-    follower.join().unwrap();
-}
-
 /// The events of one answer.
 fn answer(batch: &mut Batch, tokens: Vec<u32>) -> Vec<Event> {
     batch_events(batch, &tokens, 3)
@@ -253,13 +194,6 @@ fn bits(floats: &[f32]) -> Vec<u32> {
     floats.iter().map(|x| x.to_bits()).collect()
 }
 
-/// A tapped tiny model with its own PLE store.
-fn tapped_engine(g: &tessera_engine::Graph, settings: &Settings) -> Engine {
-    let mut engine = open_target(g, &weights(g, &mut Noise(3)), 16, settings);
-    engine.set_ple(PleStore::open(ple_table().1).unwrap());
-    engine
-}
-
 /// Equal bits when `exact`, else within 1e-5.
 fn same_floats(got: &[f32], want: &[f32], exact: bool) {
     if exact {
@@ -269,41 +203,6 @@ fn same_floats(got: &[f32], want: &[f32], exact: bool) {
     // A GPU may pick another matmul kernel per row count.
     let diff = tessera_testkit::max_abs_diff(got, want);
     assert!(diff < 1e-5, "diff {diff:e}");
-}
-
-/// A verify then a commit store what plain steps store.
-#[test]
-fn commit_matches_steps() {
-    let mut c = Config::tiny();
-    c.stack.taps = vec![1, 2];
-    let g = stepper::<Moe>(&c);
-    let (mut prompt, mut drafts) = (Vec::new(), Vec::new());
-    let seq = [1u32, 3, 5, 2, 7, 4, 9, 6];
-    push_rows(&mut prompt, 0, &seq, 0..4);
-    push_rows(&mut drafts, 0, &seq, 4..8);
-    for settings in runs() {
-        for kept in 1..=drafts.len() {
-            let mut spec = tapped_engine(&g, &settings);
-            let mut plain = tapped_engine(&g, &settings);
-            spec.step_taps(&prompt).unwrap();
-            plain.step_taps(&prompt).unwrap();
-            let before = spec.recurrent_state().unwrap();
-            let (ids, taps) = spec.verify(&drafts).unwrap();
-            assert_eq!(bits(&spec.recurrent_state().unwrap()), bits(&before));
-            spec.commit(kept).unwrap();
-            let (want_ids, want_taps) = plain.step_taps(&drafts[..kept]).unwrap();
-            // A commit with no verify before it stores nothing.
-            let stored = bits(&plain.recurrent_state().unwrap());
-            spec.commit(kept).unwrap();
-            plain.commit(kept).unwrap();
-            assert_eq!(bits(&plain.recurrent_state().unwrap()), stored);
-            assert_eq!(ids[..kept], want_ids);
-            let exact = settings.gpu().is_none();
-            same_floats(&taps[..want_taps.len()], &want_taps, exact);
-            let (got, want) = (spec.recurrent_state(), plain.recurrent_state());
-            same_floats(&got.unwrap(), &want.unwrap(), exact);
-        }
-    }
 }
 
 /// Multi-slot `commit_rows` keeps per-slot counts and preserves idle slots.

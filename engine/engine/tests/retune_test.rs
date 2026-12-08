@@ -2,14 +2,11 @@
 
 use tessera_engine::comm::Transport;
 use tessera_engine::kv::KvConfig;
-use tessera_engine::qwen4_exp::{
-    Config as QCfg, DenseMlp, mtp_config, mtp_stepper, mtp_tap_layer, stepper as qstepper,
-};
 use tessera_engine::testing::{
     collect_ids, float_weights, gen_ids, host_settings, kept_k, loopback_links, open_engine, req,
     row, run_reuse, toy_decoder, two_place,
 };
-use tessera_engine::{Batch, BatchMtp, Engine, Event, Fair, Knobs, MtpDrafter, Request, Row};
+use tessera_engine::{Batch, Engine, Event, Fair, Knobs, Request, Row};
 use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::{Compute, Dtype, Pins, Recipe, Settings, kept};
 use tessera_models::mla;
@@ -314,72 +311,4 @@ fn inflight_batch_coalesce() {
         collect_ids(&abort_rx.try_iter().collect::<Vec<_>>()),
         cold[1]
     );
-}
-
-#[test]
-fn inflight_mtp_coalesce() {
-    let mut c = QCfg::dense_tiny();
-    (c.stack.max_seqs, c.stack.max_context) = (4, 128);
-    c.stack.taps = vec![mtp_tap_layer(&c)];
-    let (tg, mg) = (
-        qstepper::<DenseMlp>(&c),
-        mtp_stepper::<DenseMlp>(&mtp_config(&c)),
-    );
-    let (st, sm) = (float_weights(&tg, 53), float_weights(&mg, 59));
-    let mut shape = Knobs::default();
-    shape.parse("coalesce:min_prefix=32").unwrap();
-    let recipe = Recipe {
-        kept: &kept::PAGED16,
-        kept_rows: Some(256),
-        shape,
-        ..Recipe::default()
-    };
-    // Exact page multiple 64 backs off to 48 for drop=1.
-    let shared: Vec<u32> = (0..64).map(|i| (i % 7) as u32 + 1).collect();
-    let p0 = [shared.as_slice(), &[2u32; 16]].concat();
-    let p1 = [shared.as_slice(), &[6u32; 16]].concat();
-    let short = vec![2u32, 4, 6, 1];
-    let s = Settings::default();
-    let open = |g: &tessera_engine::Graph, w: &[tessera_lower::Weight]| {
-        let mut eng = Engine::open(g.clone(), 128, &recipe, &s).unwrap();
-        eng.load(w).unwrap();
-        eng
-    };
-    let want: Vec<_> = [&p0, &p1, &short]
-        .iter()
-        .map(|p| gen_ids(&mut open(&tg, &st), req(p, 4)))
-        .collect();
-    let mut eng = open(&tg, &st);
-    let mut mtp = MtpDrafter::open(mg, 128, &recipe, &s).unwrap();
-    mtp.load(&sm).unwrap();
-    let knob = eng.knob_reader();
-    let mut batch = BatchMtp::new(&mut eng, &mut mtp, 2)
-        .unwrap()
-        .with_knobs(knob)
-        .with_admit_headroom(64)
-        .with_prefill_chunk(32);
-    batch.reuse();
-    let rxs: Vec<_> = [&p0, &p1, &short]
-        .iter()
-        .map(|p| {
-            let (tx, rx) = std::sync::mpsc::channel();
-            batch.submit(req(p, 4), Box::new(move |ev| tx.send(ev).is_ok()));
-            rx
-        })
-        .collect();
-    assert!(batch.step().unwrap());
-    let (mut short_first, mut evs) = (false, vec![Vec::new(); 3]);
-    let done = |v: &[Event]| v.iter().any(|e| matches!(e, Event::Done(_)));
-    while batch.step().unwrap() {
-        for (ev, rx) in evs.iter_mut().zip(&rxs) {
-            ev.extend(rx.try_iter());
-        }
-        short_first |= done(&evs[2]) && !done(&evs[1]);
-    }
-    for (ev, rx) in evs.iter_mut().zip(&rxs) {
-        ev.extend(rx.try_iter());
-    }
-    assert!(short_first);
-    assert_eq!(kept_k(&evs[1]), Some(48));
-    assert_eq!(evs.iter().map(|e| collect_ids(e)).collect::<Vec<_>>(), want);
 }

@@ -4,7 +4,7 @@ use tessera_engine::comm::{Sockets, Transport};
 use tessera_engine::testing::{
     collect_ids, float_weights, host_settings, loopback_links, req, row, two_place,
 };
-use tessera_engine::{Asks, Batch, Engine, Event, Fair, PleConfig, PleRowFormat, PleStore, Sink};
+use tessera_engine::{Batch, Engine, Fair, PleConfig, PleRowFormat, PleStore};
 use tessera_graph::Graph;
 use tessera_lower::{Recipe, Settings, kept};
 use tessera_models::decoder::{Config, stepper};
@@ -331,97 +331,6 @@ fn ready_waits_for_ranks() {
     drop(t2);
     let mut lead = opened(graph, Some([s2, c2]), &recipe, 16, false);
     assert!(lead.ready().is_err());
-}
-
-fn open_ranked_pair(settings: Settings) -> (Engine, std::thread::JoinHandle<()>) {
-    let graph = || stepper::<Norm, Swiglu>(&Config::toy(1, 16));
-    let [[s0, s1], [c0, c1]] = loopback_links();
-    let f_settings = settings.clone();
-    let follower = std::thread::spawn(move || {
-        opened_with(
-            graph,
-            Some([s1, c1]),
-            (&Recipe::default(), &f_settings),
-            16,
-            false,
-        )
-        .follow()
-        .unwrap();
-    });
-    let lead = opened_with(
-        graph,
-        Some([s0, c0]),
-        (&Recipe::default(), &settings),
-        16,
-        false,
-    );
-    (lead, follower)
-}
-
-#[test]
-fn ranked_profile_survives_park() {
-    let asks = Asks::default();
-    let (send, got) = std::sync::mpsc::channel();
-    let noop = || -> Sink { Box::new(|_| true) };
-    let close = |mut eng: Engine, f: std::thread::JoinHandle<()>| {
-        eng.dismiss().unwrap();
-        f.join().unwrap();
-    };
-    let (mut eng1, f1) = open_ranked_pair(host_settings());
-    eng1.profile_into(asks.clone(), Box::new(move |r| send.send(r).unwrap()));
-    let check_seg = |launches| {
-        let seg = got.try_recv().unwrap();
-        assert_eq!((seg.launches, seg.profiles.len()), (launches, 2));
-        assert!(seg.profiles.iter().all(Option::is_some));
-    };
-    let mut b1 = Batch::new(&mut eng1, Box::new(Fair));
-    let ask = asks.hold();
-    let (done_tx, done_rx) = std::sync::mpsc::channel();
-    b1.submit(
-        req(&[3, 9, 4], 4),
-        Box::new(move |ev| {
-            if matches!(ev, Event::Done(_)) {
-                let _ = done_tx.send(());
-            }
-            true
-        }),
-    );
-    assert!(b1.step().unwrap() && b1.busy() && got.try_recv().is_err());
-    let parked = b1.park().unwrap();
-    // Ranked park flushes pre-park segment across all ranks.
-    check_seg(1);
-    close(eng1, f1);
-
-    // Resuming onto default-settings ranked engine keeps asks and sink.
-    let (mut eng2, f2) = open_ranked_pair(host_settings());
-    let mut b2 = Batch::resumed(&mut eng2, Box::new(Fair), parked);
-    while b2.step().unwrap() {}
-    done_rx.try_recv().unwrap();
-    assert!(got.try_recv().is_err());
-    drop(ask);
-    assert!(!b2.step().unwrap());
-    check_seg(3);
-
-    // Resuming onto asks-configured ranked engine still restores original sink.
-    let ask2 = asks.hold();
-    b2.submit(req(&[3, 9, 4], 4), noop());
-    assert!(b2.step().unwrap());
-    let parked2 = b2.park().unwrap();
-    assert_eq!(got.try_recv().unwrap().launches, 1);
-    close(eng2, f2);
-
-    let with_asks = Settings {
-        asks: Some(asks.clone()),
-        ..host_settings()
-    };
-    let (mut eng3, f3) = open_ranked_pair(with_asks);
-    let mut b3 = Batch::resumed(&mut eng3, Box::new(Fair), parked2);
-    while b3.step().unwrap() {}
-    assert!(got.try_recv().is_err());
-    drop(ask2);
-    assert!(!b3.step().unwrap());
-    check_seg(3);
-    close(eng3, f3);
 }
 
 #[test]

@@ -13,14 +13,6 @@ fn marks_restore_prefixes() {
     marks_case(16, 8, 4, true);
 }
 
-/// As `marks_restore_prefixes`, with a mark split at the ring wrap.
-#[test]
-#[ignore = "about a minute on the host interpreter"]
-fn marks_restore_rings() {
-    // 2110..2114 wrap the ring. Prompt two resumes past 1057.
-    marks_case(4096, 2114, 1057, false);
-}
-
 /// An evicted tail is saved and resumed on another slot.
 #[test]
 fn marks_keep_tails() {

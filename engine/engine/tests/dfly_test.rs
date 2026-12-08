@@ -5,8 +5,8 @@ use std::sync::mpsc::{Receiver, channel};
 use tessera_engine::comm::Sockets;
 use tessera_engine::qwen4_exp::{Config, Moe, mtp_config, mtp_stepper, mtp_tap_layer, stepper};
 use tessera_engine::testing::{
-    collect_ids, float_weights, gen_ids, host_settings, kept_k, loopback_links, open_target,
-    ple_table, req, two_place,
+    collect_ids, float_weights, gen_ids, host_settings, kept_k, loopback_links, ple_table, req,
+    two_place,
 };
 use tessera_engine::{
     BatchDfly, Engine, Event, Graph, PleStore, Recipe, Request, Settings, ThinkLimit, Weight,
@@ -14,7 +14,6 @@ use tessera_engine::{
 };
 use tessera_models::hy4::{self, PlainLatent, dfly};
 use tessera_speculate::{BatchMtp, DflyDrafter, DflySpeculate, Drafter, MtpDrafter, SpecLen};
-use tessera_testkit::{Noise, weights};
 
 fn dfly_pair_win(
     mut cfg: hy4::Config,
@@ -145,28 +144,6 @@ fn with_tp_dfly<R>(
     target.dismiss().unwrap();
     follower.join().unwrap();
     res
-}
-
-#[test]
-fn dfly_tp_matches_target() {
-    let (plain_g, tapped_g, dfly_g, dcfg) = small_dfly_pair();
-    let target_w = float_weights(&plain_g, 7);
-    let (settings, recipe) = (host_settings(), Recipe::default());
-    let ref_toks = gen_ids(
-        &mut open_loaded(plain_g, 32, &recipe, &settings, &target_w),
-        req(&[1, 3, 5, 7, 9, 11], 6),
-    );
-    let spec_toks = with_tp_dfly(
-        (tapped_g, dfly_g),
-        dcfg.mask_token,
-        &recipe,
-        &settings,
-        |te, dr| {
-            DflySpeculate::new(te, dr).unwrap().follow().unwrap();
-        },
-        |target, drafter| collect_spec(&mut DflySpeculate::new(target, drafter).unwrap(), 6),
-    );
-    assert_eq!(spec_toks, ref_toks);
 }
 
 /// The target and the drafter both wrap sliding rings.
@@ -415,29 +392,23 @@ fn ple_mtp_reuses() {
     follower.join().unwrap();
 }
 
-/// One and two token answers still keep the prompt.
+/// Short answers keep prompts. Shared pools keep tails past drafts.
 #[test]
 fn short_mtp_keeps() {
     let mut base = mtp_pair(&Recipe::default(), None).0;
-    for paged in [false, true] {
-        let recipe = paged_recipe(paged);
-        for max in [1, 2, 3] {
+    let mut shared = Recipe::default();
+    shared.share_kept(32);
+    let cases: [(Recipe, &[usize]); 3] = [
+        (paged_recipe(false), &[1, 2, 3]),
+        (paged_recipe(true), &[1, 2, 3]),
+        (shared, &[1, 3, 4, 5]),
+    ];
+    for (recipe, maxes) in &cases {
+        for &max in *maxes {
             let (asks, want) = turns(&mut base, &[1, 3, 5, 2, 7], max);
-            let k = both(&recipe, &asks, &want);
-            assert_eq!(k, [0, 5 + max - 1], "paged={paged} max={max}");
+            let k = both(recipe, &asks, &want);
+            assert_eq!(k, [0, 5 + max - 1], "{:?} max={max}", recipe.kept);
         }
-    }
-}
-
-/// Shared paged pools keep tails with drafter lookahead.
-#[test]
-fn shared_mtp_keeps() {
-    let mut base = mtp_pair(&Recipe::default(), None).0;
-    let mut recipe = Recipe::default();
-    recipe.share_kept(32);
-    for max in [1, 3, 4, 5] {
-        let (asks, want) = turns(&mut base, &[1, 3, 5, 2, 7], max);
-        assert_eq!(both(&recipe, &asks, &want), [0, 5 + max - 1], "max={max}");
     }
 }
 
@@ -470,57 +441,6 @@ fn mixed_mtp_keeps() {
             let k = run(&mut bt, &next, &want);
             assert_eq!(k, rows.map(|r| r * usize::from(reuse)), "paged={paged}");
             bt.digest()
-        });
-        assert_eq!(digests[0], digests[1], "drafts diverge, paged={paged}");
-    }
-}
-
-/// Stateful Qwen3.5 `BatchMtp` reuses tails and snapshots exactly.
-#[test]
-fn stateful_mtp_reuse() {
-    let mut c = qwen35::small();
-    c.stack.max_seqs = 3;
-    c.stack.max_context = 48;
-    c.stack.taps = vec![qwen35::mtp_tap_layer(&c)];
-    let g = qwen35::stepper(&c);
-    let mg = qwen35::mtp_stepper(&qwen35::mtp_config(&c));
-    let hs = host_settings();
-    let (ts, ms) = (float_weights(&g, 211), float_weights(&mg, 223));
-    let mut base = open_target(&g, &weights(&g, &mut Noise(211)), 48, &hs);
-    let first = vec![1u32, 3, 5, 2, 7];
-    let ids = gen_ids(&mut base, req(&first, 4));
-    let doc: Vec<u32> = (0..13).map(|i| (i % 7) + 1).collect();
-    // Snapshot p adopts only when token p matches.
-    let asks: Vec<_> = [
-        first.clone(),
-        cat(&cat(&first, &ids), &[9]),
-        vec![1, 3, 11, 2, 7],
-        cat(&doc, &[4, 5]),
-        cat(&doc, &[6, 7]),
-        cat(&doc, &[8, 2]),
-        cat(&doc[..7], &[9, 8, 7]),
-        cat(&doc[..6], &[9, 8, 7]),
-    ]
-    .into_iter()
-    .map(|p| (p, 4))
-    .collect();
-    let want = answers(&mut base, &asks);
-    let full = [0, first.len() + ids.len() - 1, 0, 0, 12, 12, 6, 0];
-    for paged in [false, true] {
-        let recipe = paged_recipe(paged);
-        let digests = [false, true].map(|reuse| {
-            let mut target = Engine::open(g.clone(), 48, &recipe, &hs).unwrap();
-            target.load(&ts).unwrap();
-            assert!(target.stateful() && target.exact_tail_reusable());
-            let mut drafter = MtpDrafter::open(mg.clone(), 48, &recipe, &hs).unwrap();
-            drafter.load(&ms).unwrap();
-            let mut b = BatchMtp::new(&mut target, &mut drafter, 2)
-                .unwrap()
-                .with_prefill_chunk(6);
-            reuse.then(|| b.reuse());
-            let k = run(&mut b, &asks, &want);
-            assert_eq!(k, full.map(|k| k * usize::from(reuse)), "paged={paged}");
-            b.digest()
         });
         assert_eq!(digests[0], digests[1], "drafts diverge, paged={paged}");
     }

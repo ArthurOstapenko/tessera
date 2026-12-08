@@ -6,8 +6,8 @@ use tessera_engine::testing::{
     step_feeds as feeds,
 };
 use tessera_engine::{
-    Allowed, Asks, Batch, Compute, Engine, Event, Fair, Fault, Guide, Prefix, Read, Reason,
-    Request, Row, Site, Steps,
+    Allowed, Asks, Batch, Compute, Engine, Event, Fair, Fault, Guide, Read, Reason, Request, Row,
+    Site, Steps,
 };
 use tessera_graph::{Graph, Role};
 use tessera_interp::{Store, Tensor, run_kept};
@@ -115,31 +115,6 @@ fn answers_match(settings: &Settings) {
         events(&mut engine, request(100, Vec::new())).last(),
         Some(&Event::Done(Reason::Context))
     );
-}
-
-/// Profiling names every step's kernel and every launch.
-#[test]
-fn profile_counts_launches() {
-    for mut settings in runs() {
-        let asks = Asks::default();
-        settings.asks = Some(asks.clone());
-        let (g, weights, mut engine) = open(17, 1, &settings);
-        let prompt = [3u32, 9, 4];
-        let want = reference(&g, &weights, &prompt, 3);
-        let request = req(&prompt, 3);
-        let ask = asks.hold();
-        assert_eq!(ids(&events(&mut engine, request)), want);
-        let profile = engine.take_profile().unwrap();
-        drop(ask);
-        engine.settle().unwrap();
-        assert!(engine.take_profile().is_none());
-        assert_eq!(profile.spent["engine: launch"].count, 3);
-        let names = engine.kernels();
-        let kernel = |row: &str| names.contains_key(row.split(' ').next().unwrap_or(row));
-        let rows = profile.spent.iter().filter(|(row, _)| kernel(row));
-        let kernels: f64 = rows.map(|(_, s)| s.seconds).sum();
-        assert!(kernels > 0.0, "{}", engine.device());
-    }
 }
 
 /// Parking mid-request preserves and flushes profile samples across eviction.
@@ -347,31 +322,6 @@ fn solo_wants(
         .collect()
 }
 
-/// Multi-slot MLA stays exact when context bucket < max_context.
-#[test]
-fn mla_multislot_bucketed() {
-    let mut cfg = mla::Config::glm53_small();
-    cfg.stack.max_context = 512;
-    let g = mla::stepper::<mla::RotatedMoe>(&cfg);
-    let w = weights(&g, &mut Noise(7));
-    let prompts: [&[u32]; 4] = [&[3, 9, 4, 11], &[5, 2, 8], &[12, 1, 6, 7, 10], &[2, 14]];
-    for settings in runs() {
-        let want = solo_wants(&g, &w, 512, &settings, &prompts);
-        for paged in [false, true] {
-            let mut recipe = Recipe::default();
-            if paged {
-                recipe.kept = &kept::PAGED16;
-            }
-            let mut multi = open_engine(&g, &w, 512, &recipe, &settings);
-            let mut batch = Batch::new(&mut multi, Box::new(Fair));
-            if paged {
-                batch.reuse();
-            }
-            assert_eq!(asked(&mut batch, &prompts).0, want, "paged={paged}");
-        }
-    }
-}
-
 /// Low-rank attention computes its keys at each launch.
 #[test]
 fn mla_matches_interpreter() {
@@ -512,36 +462,6 @@ impl Guide for Fixed {
 }
 
 #[test]
-fn reads_score() {
-    for s in runs() {
-        let (g, weights, mut engine) = open_on(23, 1, Steps::Scored, Recipe::default(), &s);
-        let rows = [row(0, 3, 0), row(0, 9, 1), row(0, 4, 2)];
-        let full = run_kept(&g, &weights, &mut Store::default(), 0, &feeds(&rows)).unwrap();
-        let logits = full[1].floats().unwrap();
-        let read = |row, ids: &[u32]| Read {
-            row,
-            ids: ids.to_vec(),
-        };
-        let reads = vec![read(0, &[5, 2]), read(2, &[30, 1, 7])];
-        let request = Request {
-            tokens: vec![3, 9, 4],
-            reads: reads.clone(),
-            ..Request::default()
-        };
-        let got = events(&mut engine, request);
-        let [Event::Scores(scores), Event::Done(Reason::Stop)] = got.as_slice() else {
-            panic!("{got:?}");
-        };
-        for (read, scored) in reads.iter().zip(scores) {
-            for (id, s) in read.ids.iter().zip(scored) {
-                let want = logits[32 * read.row as usize + *id as usize];
-                assert!((want - s).abs() < 1e-3 * want.abs().max(1.0), "{want} {s}");
-            }
-        }
-    }
-}
-
-#[test]
 fn heads_agree() {
     let mut c = Config::toy(1, 16);
     c.stack.steps = Steps::Masked;
@@ -575,46 +495,6 @@ fn heads_agree() {
         let got = ids(&events(&mut engine, request(Allowed::Few(set.to_vec()))));
         assert!(got[0] == best && got.iter().all(|i| set.contains(i)));
         assert_eq!(seen.lock().unwrap().len(), 6);
-    }
-}
-
-#[test]
-fn unmasked_picks_agree() {
-    for s in runs() {
-        let (g, weights, mut engine) = open_on(29, 2, Steps::Scored, Recipe::default(), &s);
-        let rows = [row(0, 3, 0), row(1, 9, 0)];
-        let got = run_kept(&g, &weights, &mut Store::default(), 0, &feeds(&rows)).unwrap();
-        let logits = got[1].floats().unwrap();
-        let ranked = |k: usize| {
-            let at = |i: &u32| logits[32 * k + *i as usize];
-            let mut ids: Vec<u32> = (0..32).collect();
-            ids.sort_by(|x, y| at(y).total_cmp(&at(x)));
-            ids
-        };
-        let [a, b] = [ranked(0), ranked(1)];
-        // All device picks stay, then one row falls back.
-        for (ban, want) in [([a[1], b[1]], [a[0], b[0]]), ([a[1], b[0]], [a[0], b[1]])] {
-            let sets = ban.map(|id| Allowed::Except(vec![id]));
-            assert_eq!(engine.last_guided(&rows, &sets).unwrap(), want);
-        }
-    }
-}
-
-#[test]
-fn prefix_comes_first() {
-    for s in runs() {
-        let (g, weights, mut engine) = open(31, 1, &s);
-        let want = reference(&g, &weights, &[3, 9, 5, 7], 3);
-        let request = Request {
-            tokens: vec![3, 9],
-            max_tokens: 5,
-            guide: Some(Box::new(Prefix(vec![5, 7]))),
-            ..Request::default()
-        };
-        assert_eq!(
-            ids(&events(&mut engine, request)),
-            [&[5, 7], &want[..]].concat()
-        );
     }
 }
 

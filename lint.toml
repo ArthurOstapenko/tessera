@@ -53,7 +53,7 @@ max_crate_test_percent = 15
 # measured percent of a crate, rounded up. It may only go down.
 # Each needs a maintainer's approval and a reason.
 crate_test_limits = [
-    { path = "engine/engine/", max = 44, reason = "Measured 44 after removing dominated tests. Target 15." },
+    { path = "engine/engine/", max = 39, reason = "Measured 39 after removing dominated tests. Target 15." },
     { path = "engine/gpu/gpukit/", max = 15, reason = "Frozen at measured 15. Target 15." },
     { path = "engine/gpu/platform/", max = 24, reason = "Measured 24. Target 15." },
     { path = "engine/hooks/", max = 21, reason = "Measured 21 after moving PLE store and tests from engine/engine. Target 15." },
