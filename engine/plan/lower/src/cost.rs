@@ -599,54 +599,53 @@ impl Device {
         let own = kind == self.cluster.kind(0);
         let timed = if own { &self.timed } else { &self.host };
         let chip = self.model.as_ref().filter(|_| own);
-        // Without samples, cache chip-model estimates only for keyed kernels.
-        if !timed.has(k.name()) {
-            let Some(chip) = chip else {
-                return FIXED + k.guess() * k.work(len);
-            };
-            let est = if let Some(load_key) = k.load_key() {
-                let key = (kind, k.name(), load_key, len);
-                let fresh = || k.load(len).map(|l| chip.estimate(&l).seconds);
-                let print = printed(k);
-                let hit = self.model_memo.borrow().get(&key).copied();
-                if let Some((est, seen)) = hit {
-                    // Another kernel under this key must load alike.
-                    if cfg!(debug_assertions) && seen != print {
-                        let (a, b) = (est.map(f64::to_bits), fresh().map(f64::to_bits));
-                        assert_eq!(a, b, "{}: load_key misses a field", k.name());
-                        self.model_memo.borrow_mut().insert(key, (est, print));
-                    }
-                    est
-                } else {
-                    let est = fresh();
+        // Only a matching sample prices under the timed key.
+        if timed.has(k.name()) {
+            let work = k.work(len);
+            let (entry, source) = identity();
+            let key = (
+                kind,
+                k.name(),
+                entry,
+                source,
+                k.sizes(),
+                work.to_bits(),
+                cold,
+            );
+            if let Some(seconds) = self.memo.borrow().get(&key) {
+                return *seconds;
+            }
+            if let Some(s) = timed.estimate(k.name(), Some(source), &key.4, work, cold) {
+                self.memo.borrow_mut().insert(key, s);
+                return s;
+            }
+        }
+        // Otherwise, cache chip-model estimates only for keyed kernels.
+        let Some(chip) = chip else {
+            return FIXED + k.guess() * k.work(len);
+        };
+        let est = if let Some(load_key) = k.load_key() {
+            let key = (kind, k.name(), load_key, len);
+            let fresh = || k.load(len).map(|l| chip.estimate(&l).seconds);
+            let print = printed(k);
+            let hit = self.model_memo.borrow().get(&key).copied();
+            if let Some((est, seen)) = hit {
+                // Another kernel under this key must load alike.
+                if cfg!(debug_assertions) && seen != print {
+                    let (a, b) = (est.map(f64::to_bits), fresh().map(f64::to_bits));
+                    assert_eq!(a, b, "{}: load_key misses a field", k.name());
                     self.model_memo.borrow_mut().insert(key, (est, print));
-                    est
                 }
+                est
             } else {
-                k.load(len).map(|l| chip.estimate(&l).seconds)
-            };
-            return est.unwrap_or_else(|| FIXED + k.guess() * k.work(len));
-        }
-        let work = k.work(len);
-        let modelled = || Some(chip?.estimate(&k.load(len)?).seconds);
-        let (entry, source) = identity();
-        let key = (
-            kind,
-            k.name(),
-            entry,
-            source,
-            k.sizes(),
-            work.to_bits(),
-            cold,
-        );
-        if let Some(seconds) = self.memo.borrow().get(&key) {
-            return *seconds;
-        }
-        let near = timed.estimate(k.name(), Some(source), &key.4, work, cold);
-        // With no matching sample, the chip model speaks.
-        let seconds = near.or_else(modelled).unwrap_or(FIXED + k.guess() * work);
-        self.memo.borrow_mut().insert(key, seconds);
-        seconds
+                let est = fresh();
+                self.model_memo.borrow_mut().insert(key, (est, print));
+                est
+            }
+        } else {
+            k.load(len).map(|l| chip.estimate(&l).seconds)
+        };
+        est.unwrap_or_else(|| FIXED + k.guess() * k.work(len))
     }
 
     /// The least seconds the chip needs for this launch's work.
