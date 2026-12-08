@@ -453,56 +453,89 @@ static __device__ __forceinline__ void topk_warp_merge(
     }
 }
 
+static __device__ __forceinline__ void topk_cswap(u32& k0, u32& i0, u32& k1, u32& i1, bool desc) {
+    bool b1 = (k1 > k0) || (k1 == k0 && i1 < i0);
+    if (desc ? b1 : !b1) { u32 tk = k0; k0 = k1; k1 = tk; u32 ti = i0; i0 = i1; i1 = ti; }
+}
+
+static __device__ __forceinline__ void topk_warp_merge128(u32 k[4], u32 idx[4], u32 lane, bool desc) {
+    topk_cswap(k[0], idx[0], k[2], idx[2], desc); topk_cswap(k[1], idx[1], k[3], idx[3], desc);
+    topk_cswap(k[0], idx[0], k[1], idx[1], desc); topk_cswap(k[2], idx[2], k[3], idx[3], desc);
+#pragma unroll
+    for (u32 q = 0u; q < 4u; q++) topk_warp_merge(k[q], idx[q], lane, 16u, desc);
+}
+
+static __device__ __forceinline__ void topk_warp_step128(
+    u32* pi, u32* pk, u32 cap, u32 warp, u32 lane, u32 size, bool init) {
+    for (u32 base = warp * 128u; base < cap; base += TOPK_WARPS * 128u) {
+        u32 k[4], idx[4];
+#pragma unroll
+        for (u32 q = 0u; q < 4u; q++) { u32 p = base + q * 32u + lane; k[q] = pk[p]; idx[q] = pi[p]; }
+        if (init) {
+#pragma unroll
+            for (u32 q = 0u; q < 4u; q++) {
+#pragma unroll
+                for (u32 sz = 2u; sz <= 16u; sz <<= 1u) topk_warp_merge(k[q], idx[q], lane, sz >> 1u, (lane & sz) == 0u);
+                topk_warp_merge(k[q], idx[q], lane, 16u, (q & 1u) == 0u);
+            }
+            topk_cswap(k[0], idx[0], k[1], idx[1], true); topk_cswap(k[2], idx[2], k[3], idx[3], false);
+            topk_warp_merge(k[0], idx[0], lane, 16u, true); topk_warp_merge(k[1], idx[1], lane, 16u, true);
+            topk_warp_merge(k[2], idx[2], lane, 16u, false); topk_warp_merge(k[3], idx[3], lane, 16u, false);
+        }
+        topk_warp_merge128(k, idx, lane, (base & size) == 0u);
+#pragma unroll
+        for (u32 q = 0u; q < 4u; q++) { u32 p = base + q * 32u + lane; pk[p] = k[q]; pi[p] = idx[q]; }
+    }
+    prim::block_sync();
+}
+
 static __device__ __forceinline__ void topk_bitonic_sort(
     u32* pool_idx, u32* pool_key, u32 count, u32 width, u32 tid) {
     if (count == 0u) return;
     u32 cap = 32u;
     while (cap < count) cap <<= 1u;
-    for (u32 p = count + tid; p < cap; p += TOPK_THREADS) {
-        pool_idx[p] = width;
-        pool_key[p] = 0u;
-    }
+    for (u32 p = count + tid; p < cap; p += TOPK_THREADS) { pool_idx[p] = width; pool_key[p] = 0u; }
     prim::block_sync();
 
-    u32 lane = tid & 31u;
-    for (u32 base = (tid & ~31u); base < cap; base += TOPK_THREADS) {
-        u32 p = base + lane;
-        u32 key = pool_key[p];
-        u32 idx = pool_idx[p];
-#pragma unroll
-        for (u32 sz = 2u; sz <= 32u; sz <<= 1u) {
-            topk_warp_merge(key, idx, lane, sz >> 1u, (p & sz) == 0u);
-        }
-        pool_key[p] = key;
-        pool_idx[p] = idx;
-    }
-    prim::block_sync();
-
-    u32 pairs = cap >> 1u;
-    for (u32 size = 64u; size <= cap; size <<= 1u) {
-        for (u32 stride = size >> 1u; stride >= 32u; stride >>= 1u) {
-            u32 mask = stride - 1u;
-            for (u32 pair = tid; pair < pairs; pair += TOPK_THREADS) {
-                u32 p = ((pair & ~mask) << 1u) | (pair & mask);
-                u32 q = p + stride;
-                u32 ip = pool_idx[p], iq = pool_idx[q];
-                u32 kp = pool_key[p], kq = pool_key[q];
-                bool q_better = (kq > kp) || (kq == kp && iq < ip);
-                bool dir = (p & size) == 0u;
-                if (dir ? q_better : !q_better) {
-                    pool_idx[p] = iq; pool_idx[q] = ip;
-                    pool_key[p] = kq; pool_key[q] = kp;
+    u32 lane = tid & 31u, warp = tid >> 5u;
+    if (cap >= 128u) {
+        topk_warp_step128(pool_idx, pool_key, cap, warp, lane, 128u, true);
+        u32 pairs = cap >> 1u;
+        for (u32 size = 256u; size <= cap; size <<= 1u) {
+            for (u32 stride = size >> 1u; stride >= 128u; stride >>= 1u) {
+                u32 mask = stride - 1u;
+                for (u32 pair = tid; pair < pairs; pair += TOPK_THREADS) {
+                    u32 p = ((pair & ~mask) << 1u) | (pair & mask), q = p + stride;
+                    u32 ip = pool_idx[p], iq = pool_idx[q], kp = pool_key[p], kq = pool_key[q];
+                    if (((p & size) == 0u) ? ((kq > kp) || (kq == kp && iq < ip)) : !((kq > kp) || (kq == kp && iq < ip))) {
+                        pool_idx[p] = iq; pool_idx[q] = ip; pool_key[p] = kq; pool_key[q] = kp;
+                    }
                 }
+                prim::block_sync();
             }
-            prim::block_sync();
+            topk_warp_step128(pool_idx, pool_key, cap, warp, lane, size, false);
         }
-        for (u32 base = (tid & ~31u); base < cap; base += TOPK_THREADS) {
-            u32 p = base + lane;
-            u32 key = pool_key[p];
-            u32 idx = pool_idx[p];
-            topk_warp_merge(key, idx, lane, 16u, (base & size) == 0u);
-            pool_key[p] = key;
-            pool_idx[p] = idx;
+        return;
+    }
+
+    for (u32 base = (tid & ~31u); base < cap; base += TOPK_THREADS) {
+        u32 p = base + lane, key = pool_key[p], idx = pool_idx[p];
+#pragma unroll
+        for (u32 sz = 2u; sz <= 32u; sz <<= 1u) topk_warp_merge(key, idx, lane, sz >> 1u, (p & sz) == 0u);
+        pool_key[p] = key; pool_idx[p] = idx;
+    }
+    prim::block_sync();
+    if (cap == 64u) {
+        if (tid < 32u) {
+            u32 kp = pool_key[tid], ip = pool_idx[tid], kq = pool_key[tid + 32u], iq = pool_idx[tid + 32u];
+            topk_cswap(kp, ip, kq, iq, true);
+            pool_key[tid] = kp; pool_idx[tid] = ip; pool_key[tid + 32u] = kq; pool_idx[tid + 32u] = iq;
+        }
+        prim::block_sync();
+        if (tid < 64u) {
+            u32 key = pool_key[tid], idx = pool_idx[tid];
+            topk_warp_merge(key, idx, lane, 16u, true);
+            pool_key[tid] = key; pool_idx[tid] = idx;
         }
         prim::block_sync();
     }
@@ -691,78 +724,42 @@ extern "C" __global__ __launch_bounds__(TOPK_THREADS, TOPK_ROW_GROUPS) void tess
     u32* out_row = out + u64(row) * k;
 
     if (tid == 0u) {
-        sm.prefix = 0u;
-        sm.mask = 0u;
-        sm.need = k;
-        sm.gt_count = 0u;
-        sm.eq_shift = 0u;
-        sm.eq_count = 0u;
-        sm.strict_min = 1u;
-        sm.thresh = 0u;
-        sm.need_eq = 0u;
-        sm.mode = 0u;
+        sm.prefix = sm.mask = sm.gt_count = sm.eq_shift = sm.eq_count = sm.thresh = sm.need_eq = sm.mode = 0u;
+        sm.need = k; sm.strict_min = 1u;
     }
     prim::block_sync();
 
     for (u32 pass = 0u; pass < 3u; pass++) {
         if (sm.mode != 0u) break;
-        u32 shift = (pass == 0u) ? 21u : ((pass == 1u) ? 10u : 0u);
-        u32 bmask = (pass < 2u) ? 2047u : 1023u;
+        u32 shift = (pass == 0u) ? 21u : ((pass == 1u) ? 10u : 0u), bmask = (pass < 2u) ? 2047u : 1023u;
 #pragma unroll
         for (u32 j = 0u; j < 8u; j++) sm.hist[j * TOPK_THREADS + tid] = 0u;
         prim::block_sync();
 
         u32 g_min = 0xffffffffu, g_max = 0u;
-        if (pass == 0u) {
-            topk_hist_span(xr, 0u, width, sm.hist, tid);
-            prim::block_sync();
-        } else {
+        if (pass == 0u) { topk_hist_span(xr, 0u, width, sm.hist, tid); prim::block_sync(); }
+        else {
             u32 bmin = 0xffffffffu, bmax = 0u;
             topk_hist_masked(xr, width, aligned, sm.hist, sm.prefix, sm.mask, shift, bmask, tid, bmin, bmax);
             prim::block_sync();
-            if (pass == 1u) {
-                topk_minmax_block(bmin, bmax, tid, sm.w_sum, sm.w_aux, g_min, g_max);
-                prim::block_sync();
-            }
+            if (pass == 1u) { topk_minmax_block(bmin, bmax, tid, sm.w_sum, sm.w_aux, g_min, g_max); prim::block_sync(); }
         }
 
         u32 fin = 0u, b = 0u, cnt = 0u, rem = 0u, above = 0u;
         bool found = topk_hist_find(sm.hist, sm.t_sum, sm.w_sum, tid, sm.need, fin, b, cnt, rem, above);
         if (tid == 0u) {
-            if (pass == 0u && fin <= k) {
-                sm.mode = 1u;
-                sm.gt_count = fin;
-                sm.strict_min = 1u;
-                sm.need_eq = 0u;
-            } else if (found) {
-                sm.prefix |= (b << shift);
-                sm.mask |= (bmask << shift);
-                sm.gt_count += above;
-                sm.need = rem;
-                if (cnt == rem) {
-                    sm.mode = 2u;
-                    sm.strict_min = (sm.prefix > 0u) ? sm.prefix : 1u;
-                    sm.need_eq = 0u;
-                } else if (pass == 2u) {
-                    sm.mode = 4u;
-                    sm.strict_min = sm.prefix + 1u;
-                    sm.thresh = sm.prefix;
-                    sm.need_eq = rem;
-                } else if (pass == 1u && g_min == g_max && g_min != 0xffffffffu) {
-                    sm.mode = 4u;
-                    sm.strict_min = g_min + 1u;
-                    sm.thresh = g_min;
-                    sm.need_eq = rem;
+            if (pass == 0u && fin <= k) { sm.mode = 1u; sm.gt_count = fin; sm.strict_min = 1u; sm.need_eq = 0u; }
+            else if (found) {
+                sm.prefix |= (b << shift); sm.mask |= (bmask << shift); sm.gt_count += above; sm.need = rem;
+                if (cnt == rem) { sm.mode = 2u; sm.strict_min = (sm.prefix > 0u) ? sm.prefix : 1u; sm.need_eq = 0u; }
+                else if (pass == 2u) { sm.mode = 4u; sm.strict_min = sm.prefix + 1u; sm.thresh = sm.prefix; sm.need_eq = rem; }
+                else if (pass == 1u && g_min == g_max && g_min != 0xffffffffu) {
+                    sm.mode = 4u; sm.strict_min = g_min + 1u; sm.thresh = g_min; sm.need_eq = rem;
                 } else {
                     u32 gt_cap = 0u;
-                    if (sm.gt_count > 0u) {
-                        gt_cap = 32u;
-                        while (gt_cap < sm.gt_count) gt_cap <<= 1u;
-                    }
+                    if (sm.gt_count > 0u) { gt_cap = 32u; while (gt_cap < sm.gt_count) gt_cap <<= 1u; }
                     if (cnt <= TOPK_ROW_EQ_MAX && gt_cap + cnt <= TOPK_ROW_BUF) {
-                        sm.mode = 3u;
-                        sm.eq_shift = shift;
-                        sm.eq_count = cnt;
+                        sm.mode = 3u; sm.eq_shift = shift; sm.eq_count = cnt;
                     }
                 }
             }

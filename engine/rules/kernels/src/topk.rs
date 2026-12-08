@@ -25,8 +25,14 @@ const TIE_WORDS: usize = 2048;
 tessera_lower::knob_table! {
     kernel "fast_top_k" as PlanTune;
     target_ctas = TARGET_GROUPS, knob 1..=1024;
+    small_target_ctas, knob 1..=1024, unset;
     splits, knob 1..=MAX_SPLITS as u64, dynamic;
+    target_splits = TARGET_SPLITS, knob 1..=MAX_SPLITS as u64;
     min_width = MIN_WIDTH, knob 1024..=1_048_576;
+    min_row_width = MIN_ROW_WIDTH, knob 1024..=1_048_576;
+    small_target_ctas = 64, chip "sm_121";
+    target_splits = 16, chip "sm_121";
+    min_row_width = 4096, chip "sm_121";
 }
 
 tessera_lower::kernel_base! {
@@ -288,10 +294,16 @@ pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft
             tree.node(x).form.name()
         )));
     }
-    let target = plan.target_ctas();
+    let base_target = plan.target_ctas();
+    let target = if rows <= 8 {
+        plan.small_target_ctas()
+            .map_or(base_target, |s| s.min(base_target))
+    } else {
+        base_target
+    };
     let max_splits = (width / SPLIT_WIDTH).clamp(1, text.tune.max_splits());
     let splits = plan
-        .splits(|| (target / rows).clamp(1, max_splits.min(TARGET_SPLITS)))
+        .splits(|| (target / rows).clamp(1, max_splits.min(plan.target_splits())))
         .clamp(1, max_splits);
     let stage = |stage, splits| Topk {
         text,
@@ -304,7 +316,7 @@ pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft
         whole,
     };
     if splits < 2 {
-        if rows < MIN_ROW_ROWS || width < MIN_ROW_WIDTH {
+        if rows < MIN_ROW_ROWS || width < plan.min_row_width() {
             return None;
         }
         let row = stage(ROW, 1);
