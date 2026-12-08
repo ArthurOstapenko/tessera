@@ -453,6 +453,7 @@ fn fast_stacked_int8_parity() {
             (true, 1u64, true),
             (true, 64, false),
             (false, 1, false),
+            (false, 8, true),
             (false, 64, true),
         ] {
             let (b, n, k) = if sw { (4, 512, 192) } else { (4, 256, 512) };

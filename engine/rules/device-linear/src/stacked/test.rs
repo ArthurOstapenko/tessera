@@ -24,6 +24,7 @@ fn stacked_kernel(rows: usize, n: usize, k: usize, wide: bool) -> FastStacked {
         o_stride: [rows * n, n],
         wide,
         tiled64_min_rows: 32,
+        lanes16_min_rows: 5,
         min_blocks: None,
         rope: None,
         x_bf16: false,

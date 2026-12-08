@@ -25,6 +25,7 @@ tessera_registry::knob_table! {
 tessera_registry::knob_table! {
     kernel "fast_stacked_lanes" as LanesTune;
     tiled64_min_rows = 32, knob 1..=4096;
+    lanes16_min_rows = 5, knob 1..=64;
     min_blocks, knob 1..=16, unset;
     tc_min_blocks, knob 1..=16, unset;
     l64_min_blocks, knob 1..=16, unset;
@@ -62,7 +63,7 @@ pub(crate) struct RopeTail {
     load = stacked_load,
     load_key = tessera_lower::load_key((
         (self.len, self.batches, self.rows, self.n, self.k, self.block, self.first, self.step),
-        (self.x_stride, self.o_stride, self.wide, self.tiled64_min_rows, self.min_blocks),
+        (self.x_stride, self.o_stride, self.wide, self.tiled64_min_rows, self.lanes16_min_rows, self.min_blocks),
         (
             self.rope.map(|r| (
                 r.width, r.rot_stride, r.rot_off, r.turned, r.adjacent,
@@ -88,6 +89,7 @@ pub(crate) struct FastStacked {
     pub o_stride: [usize; 2],
     pub wide: bool,
     pub tiled64_min_rows: usize,
+    pub lanes16_min_rows: usize,
     pub min_blocks: Option<u32>,
     pub rope: Option<RopeTail>,
     pub x_bf16: bool,
@@ -119,6 +121,15 @@ impl FastStacked {
     fn lanes_tc(&self) -> bool {
         self.i8g == 0 && !self.wide && self.n.is_multiple_of(16) && self.k.is_multiple_of(128)
     }
+
+    fn lanes_16(&self) -> bool {
+        self.i8g > 0
+            && !self.wide
+            && !self.lanes_64()
+            && self.rows >= self.lanes16_min_rows
+            && self.n.is_multiple_of(WIDE_COLS)
+            && self.k.is_multiple_of(32)
+    }
 }
 
 fn stacked_accepts(k: &FastStacked, input: usize, form: &dyn Stored) -> bool {
@@ -139,11 +150,13 @@ pub(crate) fn stacked_needs(k: &FastStacked) -> Needs {
             ..cuda_needs(64 * 18 * 4 * xp + 64 * 40 * 2)
         };
     }
-    if !(k.wide || k.lanes_tc()) {
+    if !(k.wide || k.lanes_tc() || k.lanes_16()) {
         return cuda_needs(0);
     }
     let group_bytes = if k.wide {
         16 * 18 * 4 * xp + 32 * 34 * 2
+    } else if k.lanes_16() {
+        16 * 18 * 4 * xp + 32 * 40 * 2
     } else {
         (xp * 2 * 16 * 36 + 4 * 8 * 36) * 4
     };
@@ -165,24 +178,28 @@ pub(crate) fn stacked_source_for(k: &FastStacked) -> Source {
         }
         defs
     };
-    match (k.wide, k.tiled_64(), k.lanes_tc()) {
-        (true, true, _) => stacked_source_with(
+    match (k.wide, k.tiled_64(), k.lanes_tc(), k.lanes_16()) {
+        (true, true, _, _) => stacked_source_with(
             "tessera_stacked_wide_64",
             io_defs(extra("ST_WIDE64_BLK"), k.x_bf16, k.y_bf16, k.o_bf16),
         ),
-        (false, true, _) => stacked_source_with(
+        (false, true, _, _) => stacked_source_with(
             "tessera_stacked_lanes_64",
             io_defs(extra("ST_LANES64_BLK"), k.x_bf16, k.y_bf16, false),
         ),
-        (true, false, _) => stacked_source_with(
+        (true, false, _, _) => stacked_source_with(
             "tessera_stacked_wide",
             io_defs(extra("ST_WIDE_BLK"), k.x_bf16, k.y_bf16, k.o_bf16),
         ),
-        (false, false, true) => lanes_source_with(
+        (false, false, _, true) => stacked_source_with(
+            "tessera_stacked_lanes_16",
+            io_defs(extra("ST_WIDE_BLK"), k.x_bf16, k.y_bf16, false),
+        ),
+        (false, false, true, false) => lanes_source_with(
             "tessera_stacked_lanes_tc",
             io_defs(extra("ST_TC_BLK"), k.x_bf16, k.y_bf16, false),
         ),
-        (false, false, false) => lanes_source_with(
+        (false, false, false, false) => lanes_source_with(
             "tessera_stacked_lanes",
             io_defs(extra("ST_LANES_BLK"), k.x_bf16, k.y_bf16, false),
         ),
@@ -190,8 +207,8 @@ pub(crate) fn stacked_source_for(k: &FastStacked) -> Source {
 }
 
 fn stacked_load(k: &FastStacked, _: usize) -> Option<Load> {
-    let (tiled, tc) = (k.tiled_64(), k.lanes_tc());
-    let rtiles = k.rows.div_ceil(match (tiled, k.wide || tc) {
+    let (tiled, tc, l16) = (k.tiled_64(), k.lanes_tc(), k.lanes_16());
+    let rtiles = k.rows.div_ceil(match (tiled, k.wide || tc || l16) {
         (true, _) => 64,
         (false, true) => 16,
         (false, false) => 8,
@@ -213,7 +230,7 @@ fn stacked_load(k: &FastStacked, _: usize) -> Option<Load> {
             Ops::default(),
             1024.0,
         )
-    } else if k.wide {
+    } else if k.wide || l16 {
         (
             (k.n / WIDE_COLS) * k.batches * rtiles,
             WIDE_THREADS,
@@ -321,10 +338,16 @@ fn stacked_launches(k: &FastStacked, step: &Step) -> Vec<Launch> {
         };
         return vec![Launch { args, shape }];
     }
-    let tc = k.lanes_tc() || k.lanes_64();
+    let tc = k.lanes_tc() || k.lanes_64() || k.lanes_16();
     let bn = k.batches * k.n;
     let (across, down, threads) = if k.lanes_64() {
         (k.n / 64, k.batches * k.rows.div_ceil(64), THREADS)
+    } else if k.lanes_16() {
+        (
+            k.n / WIDE_COLS,
+            k.batches * k.rows.div_ceil(16),
+            WIDE_THREADS,
+        )
     } else if k.lanes_tc() {
         (k.n / 16, k.batches * k.rows.div_ceil(16), WIDE_THREADS)
     } else {
@@ -337,6 +360,7 @@ fn stacked_launches(k: &FastStacked, step: &Step) -> Vec<Launch> {
     };
     let mut args = vec![step.read(0), step.read(1), step.out()];
     args.extend((!tc).then(|| Arg::count(bn)));
+    args.extend(k.lanes_64().then(|| Arg::count(k.batches)));
     args.extend(dims.map(Arg::count));
     vec![Launch { args, shape }]
 }
@@ -620,6 +644,7 @@ pub(crate) fn check_stacked(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, Str
         o_stride,
         wide,
         tiled64_min_rows,
+        lanes16_min_rows: l.lanes16_min_rows(),
         min_blocks: None,
         rope,
         x_bf16,
@@ -628,7 +653,7 @@ pub(crate) fn check_stacked(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, Str
         i8g,
         form,
     };
-    k.min_blocks = match (wide, k.tiled_64(), k.lanes_tc()) {
+    k.min_blocks = match (wide, k.tiled_64(), k.lanes_tc() || k.lanes_16()) {
         (true, true, _) => w.w64_min_blocks().or_else(|| w.min_blocks()),
         (true, false, _) => w.min_blocks(),
         (false, true, _) => l.l64_min_blocks().or_else(|| l.min_blocks()),
