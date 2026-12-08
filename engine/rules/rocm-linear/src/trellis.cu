@@ -546,44 +546,26 @@ TESSERA_FN void rocm_dtr_gen_run(dtr_smem<NT>& sm, const float* x, const u8* w, 
         [&](const u32* tile, u32* wb) { return decode_tile_dyn<12u>(tile, c.lane, bits, book, wb); });
 
     prim::block_sync();
-    if (rot && split_on) {
-        store_out_block<16u * NT, true, false, false, true>(acc, sm.out, svh, nullptr, nullptr, y,
-                                                            c.r0, m, n, c.ob, c.split, 0u, c.j,
-                                                            c.lane, part, cnt, ks);
-    } else if (split_on) {
-        store_out_block<16u * NT, false, false, false, true>(acc, sm.out, svh, nullptr, nullptr, y,
-                                                             c.r0, m, n, c.ob, c.split, 0u, c.j,
-                                                             c.lane, part, cnt, ks);
-    } else if (rot) {
-        store_out_block<16u * NT, true, false>(acc, sm.out, svh, nullptr, nullptr, y, c.r0, m, n,
-                                               c.ob, 0u, 0u, c.j, c.lane);
-    } else {
-        store_out_block<16u * NT, false, false>(acc, sm.out, svh, nullptr, nullptr, y, c.r0, m, n,
-                                                c.ob, 0u, 0u, c.j, c.lane);
-    }
+    if (rot && split_on) store_out_block<16u * NT, true, false, false, true>(acc, sm.out, svh, nullptr, nullptr, y, c.r0, m, n, c.ob, c.split, 0u, c.j, c.lane, part, cnt, ks);
+    else if (split_on) store_out_block<16u * NT, false, false, false, true>(acc, sm.out, svh, nullptr, nullptr, y, c.r0, m, n, c.ob, c.split, 0u, c.j, c.lane, part, cnt, ks);
+    else if (rot) store_out_block<16u * NT, true, false>(acc, sm.out, svh, nullptr, nullptr, y, c.r0, m, n, c.ob, 0u, 0u, c.j, c.lane);
+    else store_out_block<16u * NT, false, false>(acc, sm.out, svh, nullptr, nullptr, y, c.r0, m, n, c.ob, 0u, 0u, c.j, c.lane);
 }
 
-// Decodes staged K4 MCG tile `tw` into a WMMA fragment.
-TESSERA_FN wmma_frag decode_k4_mcg_hip(const u32* tw, const trellis::word_map& wm, u32 lane,
-                                       u32* w_lds) {
+// Decodes staged K4 scalar tile `tw` into a WMMA fragment.
+template <u32 BOOK>
+TESSERA_FN wmma_frag decode_k4_hip(const u32* tw, const trellis::word_map& wm, u32 lane,
+                                   u32* w_lds) {
     u32 a = tw[wm.i0], raw = tw[wm.i1];
-    u32 hi = __builtin_amdgcn_alignbit(a, raw, 12u);
-    u32 lo = raw << 20u;
+    u32 hi = __builtin_amdgcn_alignbit(a, raw, 12u), lo = raw << 20u;
     u32 mid = __builtin_amdgcn_alignbit(hi, lo, 16u);
-    u32 fa0 = trellis::decode_pair<trellis::BOOK_MCG>(__builtin_amdgcn_ubfe(hi, 16u, 16u),
-                                                      __builtin_amdgcn_ubfe(hi, 12u, 16u));
-    u32 fa2 = trellis::decode_pair<trellis::BOOK_MCG>(__builtin_amdgcn_ubfe(hi, 8u, 16u),
-                                                      __builtin_amdgcn_ubfe(hi, 4u, 16u));
-    u32 fa1 = trellis::decode_pair<trellis::BOOK_MCG>(__builtin_amdgcn_ubfe(hi, 0u, 16u),
-                                                      __builtin_amdgcn_ubfe(mid, 12u, 16u));
-    u32 fa3 = trellis::decode_pair<trellis::BOOK_MCG>(__builtin_amdgcn_ubfe(mid, 8u, 16u),
-                                                      __builtin_amdgcn_ubfe(mid, 4u, 16u));
-    u32 g = lane >> 2u;
-    u32 p = lane & 3u;
-    w_lds[g * 10u + p] = fa0;
-    w_lds[(g + 8u) * 10u + p] = fa1;
-    w_lds[g * 10u + p + 4u] = fa2;
-    w_lds[(g + 8u) * 10u + p + 4u] = fa3;
+    u32 fa0 = trellis::decode_pair<BOOK>(__builtin_amdgcn_ubfe(hi, 16u, 16u), __builtin_amdgcn_ubfe(hi, 12u, 16u));
+    u32 fa2 = trellis::decode_pair<BOOK>(__builtin_amdgcn_ubfe(hi, 8u, 16u), __builtin_amdgcn_ubfe(hi, 4u, 16u));
+    u32 fa1 = trellis::decode_pair<BOOK>(__builtin_amdgcn_ubfe(hi, 0u, 16u), __builtin_amdgcn_ubfe(mid, 12u, 16u));
+    u32 fa3 = trellis::decode_pair<BOOK>(__builtin_amdgcn_ubfe(mid, 8u, 16u), __builtin_amdgcn_ubfe(mid, 4u, 16u));
+    u32 g = lane >> 2u, p = lane & 3u;
+    w_lds[g * 10u + p] = fa0; w_lds[(g + 8u) * 10u + p] = fa1;
+    w_lds[g * 10u + p + 4u] = fa2; w_lds[(g + 8u) * 10u + p + 4u] = fa3;
     asm volatile("" ::: "memory");
     return load_w_frag<10u>(w_lds, lane);
 }
@@ -591,8 +573,8 @@ TESSERA_FN wmma_frag decode_k4_mcg_hip(const u32* tw, const trellis::word_map& w
 template <u32 K, u32 BOOK>
 TESSERA_FN wmma_frag decode_pre_tile(const u32* tw, const trellis::word_map& wm, u32 lane,
                                      u32* w_buf) {
-    if constexpr (K == 4u && BOOK == trellis::BOOK_MCG) {
-        return decode_k4_mcg_hip(tw, wm, lane, w_buf);
+    if constexpr (K == 4u && (BOOK == trellis::BOOK_MCG || BOOK == trellis::BOOK_MUL1)) {
+        return decode_k4_hip<BOOK>(tw, wm, lane, w_buf);
     }
     return decode_tile_dyn<10u>(tw, lane, K, BOOK, w_buf);
 }
@@ -630,17 +612,13 @@ TESSERA_FN void init_pre_ptrs(const u16* pre, const dtr_cta& c, u32 m, u32 mode,
                               const _Float16* (&pre_p)[NT / 4u], v8f (&acc)[NT]) {
     u32 n_mb = (m + 63u) >> 6u;
     pre += u64((mode >> EPI_SLOT_SHIFT) & 3u) * u64(n_mb) * c.ibs * 8192u;
-    u32 mb0 = blockIdx.y * (NT / 4u);
-    u32 lane16 = c.lane & 15u;
-    u32 koff = prim::wmma_koff(c.lane);
+    u32 mb0 = blockIdx.y * (NT / 4u), lane16 = c.lane & 15u, koff = prim::wmma_koff(c.lane);
 #pragma unroll
     for (u32 ti = 0u; ti < NT; ti++) acc[ti] = (v8f){0, 0, 0, 0, 0, 0, 0, 0};
 #pragma unroll
     for (u32 h = 0u; h < NT / 4u; h++) {
-        u32 mb = mb0 + h;
-        if (mb >= n_mb) mb = n_mb - 1u;
-        pre_p[h] = reinterpret_cast<const _Float16*>(pre + (u64(mb) * c.ibs + c.c0) * 8192u) +
-                   lane16 * 16u + koff;
+        u32 mb = (mb0 + h < n_mb) ? (mb0 + h) : (n_mb - 1u);
+        pre_p[h] = reinterpret_cast<const _Float16*>(pre + (u64(mb) * c.ibs + c.c0) * 8192u) + lane16 * 16u + koff;
     }
 }
 
@@ -653,9 +631,7 @@ TESSERA_FN void rocm_dtr_pre_run(pre_smem& sm, const u16* pre, const u8* w, cons
     v8f acc[NT];
     const _Float16* pre_p[NT / 4u];
     init_pre_ptrs<NT>(pre, c, m, mode, pre_p, acc);
-
-    constexpr u32 TW = 8u * K;
-    constexpr u32 HALVES_64 = 8192u;
+    constexpr u32 TW = 8u * K, HALVES_64 = 8192u;
     trellis::word_map wm = trellis::map_word<K>(c.lane);
     u32 nw[8];
     if (c.nb > 0u) {
@@ -663,14 +639,11 @@ TESSERA_FN void rocm_dtr_pre_run(pre_smem& sm, const u16* pre, const u8* w, cons
         trellis::blk_store<K>(nw, c.tid, sm.k.wtiles[0]);
         prim::block_sync();
     }
-
     u32* w_buf = sm.k.w_lds[c.j];
     u32 rem_t = (c.r0 < m) ? ((m - c.r0 + 15u) >> 4u) : 0u;
     bool full_m = rem_t >= NT;
-
     for (u32 g = 0u; g < c.nb; g++) {
-        u32 cur = g & 1u;
-        u32 nxt = cur ^ 1u;
+        u32 cur = g & 1u, nxt = cur ^ 1u;
         if (g + 1u < c.nb) {
             c.gb += c.sG;
             trellis::blk_load<K>(c.gb, c.tid, c.aligned, nw);
@@ -773,13 +746,9 @@ TESSERA_FN void rocm_dtr_pre_gen_run(pre_smem& sm, const u16* pre, const u8* w, 
         }
     }
 
-    if (turned != 0u && ks <= 1u) {
-        store_pre_tiles<NT, true, false>(acc, sm.out, svh, other, bias_p, y, c, m, n, mode);
-    } else if (ks > 1u) {
-        store_pre_tiles<NT, false, true>(acc, sm.out, svh, other, bias_p, y, c, m, n, 0u);
-    } else {
-        store_pre_tiles<NT, false, false>(acc, sm.out, svh, other, bias_p, y, c, m, n, mode);
-    }
+    if (turned != 0u && ks <= 1u) store_pre_tiles<NT, true, false>(acc, sm.out, svh, other, bias_p, y, c, m, n, mode);
+    else if (ks > 1u) store_pre_tiles<NT, false, true>(acc, sm.out, svh, other, bias_p, y, c, m, n, 0u);
+    else store_pre_tiles<NT, false, false>(acc, sm.out, svh, other, bias_p, y, c, m, n, mode);
 }
 
 }  // namespace
@@ -813,24 +782,43 @@ TESSERA_FN void rocm_dtr_pre_gen_run(pre_smem& sm, const u16* pre, const u8* w, 
     ROCM_DTR_ROWS(A, K, BKS, T, false, NT, R)          \
     ROCM_DTR_ROWS(B, K, BKS, T, true, NT, R)
 #define ROCM_DTR_DEF(A, B, K, BKS, T, NT) ROCM_DTR_PAIR(A, B, K, BKS, T, NT, 16u * NT)
+#define ROCM_DTR_SET(P, K, B)                              \
+    ROCM_DTR_DEF(P##t1, P##t1s, K, B, true, 1u)            \
+    ROCM_DTR_PAIR(P##v1, P##v1s, K, B, true, 1u, 1u)       \
+    ROCM_DTR_PAIR(P##v3, P##v3s, K, B, true, 1u, 3u)       \
+    ROCM_DTR_PAIR(P##n1, P##n1s, K, B, true, 1u, 4u)       \
+    ROCM_DTR_PAIR(P##n2, P##n2s, K, B, true, 1u, 8u)
 
-ROCM_DTR_DEF(rocm_dtr_k4_t1, rocm_dtr_k4_t1s, 4u, trellis::BOOK_MCG, true, 1u)
+#ifndef TRELLIS_BOOK
+#define ROCM_DTR_DEC(B, K) 1
+#define ROCM_DTR_PRE(B, K) 1
+#else
+#define ROCM_DTR_DEC(B, K) (TRELLIS_PHASE == 1 && TRELLIS_BOOK == (B) && TRELLIS_BITS == (K))
+#define ROCM_DTR_PRE(B, K) (TRELLIS_PHASE == 2 && TRELLIS_BOOK == (B) && TRELLIS_BITS == (K))
+#endif
+
+#if ROCM_DTR_DEC(0, 4)
+ROCM_DTR_SET(rocm_dtr_k4_, 4u, trellis::BOOK_MCG)
 ROCM_DTR_DEF(rocm_dtr_k4_p1, rocm_dtr_k4_p1s, 4u, trellis::BOOK_MCG, false, 1u)
 ROCM_DTR_DEF(rocm_dtr_k4_t2, rocm_dtr_k4_t2s, 4u, trellis::BOOK_MCG, true, 2u)
-ROCM_DTR_DEF(rocm_dtr_k3_pmcgx_t1, rocm_dtr_k3_pmcgx_t1s, 3u, trellis::BOOK_PMCGX, true, 1u)
-ROCM_DTR_DEF(rocm_dtr_k2_pmcgx_t1, rocm_dtr_k2_pmcgx_t1s, 2u, trellis::BOOK_PMCGX, true, 1u)
-ROCM_DTR_PAIR(rocm_dtr_k4_v1, rocm_dtr_k4_v1s, 4u, trellis::BOOK_MCG, true, 1u, 1u)
-ROCM_DTR_PAIR(rocm_dtr_k3_pmcgx_v1, rocm_dtr_k3_pmcgx_v1s, 3u, trellis::BOOK_PMCGX, true, 1u, 1u)
-ROCM_DTR_PAIR(rocm_dtr_k2_pmcgx_v1, rocm_dtr_k2_pmcgx_v1s, 2u, trellis::BOOK_PMCGX, true, 1u, 1u)
-ROCM_DTR_PAIR(rocm_dtr_k4_v3, rocm_dtr_k4_v3s, 4u, trellis::BOOK_MCG, true, 1u, 3u)
-ROCM_DTR_PAIR(rocm_dtr_k3_pmcgx_v3, rocm_dtr_k3_pmcgx_v3s, 3u, trellis::BOOK_PMCGX, true, 1u, 3u)
-ROCM_DTR_PAIR(rocm_dtr_k2_pmcgx_v3, rocm_dtr_k2_pmcgx_v3s, 2u, trellis::BOOK_PMCGX, true, 1u, 3u)
-ROCM_DTR_PAIR(rocm_dtr_k4_n1, rocm_dtr_k4_n1s, 4u, trellis::BOOK_MCG, true, 1u, 4u)
-ROCM_DTR_PAIR(rocm_dtr_k3_pmcgx_n1, rocm_dtr_k3_pmcgx_n1s, 3u, trellis::BOOK_PMCGX, true, 1u, 4u)
-ROCM_DTR_PAIR(rocm_dtr_k2_pmcgx_n1, rocm_dtr_k2_pmcgx_n1s, 2u, trellis::BOOK_PMCGX, true, 1u, 4u)
-ROCM_DTR_PAIR(rocm_dtr_k4_n2, rocm_dtr_k4_n2s, 4u, trellis::BOOK_MCG, true, 1u, 8u)
-ROCM_DTR_PAIR(rocm_dtr_k3_pmcgx_n2, rocm_dtr_k3_pmcgx_n2s, 3u, trellis::BOOK_PMCGX, true, 1u, 8u)
-ROCM_DTR_PAIR(rocm_dtr_k2_pmcgx_n2, rocm_dtr_k2_pmcgx_n2s, 2u, trellis::BOOK_PMCGX, true, 1u, 8u)
+#endif
+#if ROCM_DTR_DEC(2, 3)
+ROCM_DTR_SET(rocm_dtr_k3_pmcgx_, 3u, trellis::BOOK_PMCGX)
+#endif
+#if ROCM_DTR_DEC(2, 2)
+ROCM_DTR_SET(rocm_dtr_k2_pmcgx_, 2u, trellis::BOOK_PMCGX)
+#endif
+#if ROCM_DTR_DEC(1, 4)
+ROCM_DTR_SET(rocm_dtr_k4_mul1_, 4u, trellis::BOOK_MUL1)
+ROCM_DTR_DEF(rocm_dtr_k4_mul1_t2, rocm_dtr_k4_mul1_t2s, 4u, trellis::BOOK_MUL1, true, 2u)
+#endif
+#if ROCM_DTR_DEC(1, 3)
+ROCM_DTR_SET(rocm_dtr_k3_mul1_, 3u, trellis::BOOK_MUL1)
+#endif
+#if ROCM_DTR_DEC(1, 2)
+ROCM_DTR_SET(rocm_dtr_k2_mul1_, 2u, trellis::BOOK_MUL1)
+#endif
+#undef ROCM_DTR_SET
 #undef ROCM_DTR_DEF
 #undef ROCM_DTR_PAIR
 #undef ROCM_DTR_ROWS
@@ -842,19 +830,18 @@ ROCM_DTR_PAIR(rocm_dtr_k2_pmcgx_n2, rocm_dtr_k2_pmcgx_n2s, 2u, trellis::BOOK_PMC
         __shared__ dtr_smem<NT> sm;                                                           \
         rocm_dtr_gen_run<NT>(sm, x, w, suh, svh, y, m, n, k, ks, bits, book, turned, part, cnt); \
     }
+#if ROCM_DTR_DEC(99, 0)
 ROCM_DTR_GEN(rocm_dtr_gen1, 1u)
 ROCM_DTR_GEN(rocm_dtr_gen2, 2u)
+#endif
 #undef ROCM_DTR_GEN
 
+#if !defined(TRELLIS_BOOK) || TRELLIS_PHASE == 2
 extern "C" __global__ ROCM_DTR_RED_BOUNDS void rocm_dtr_reduce_epi(
     const float* part, const float* svh, const float* other, const u8* bias_p, float* y, u32 m,
     u32 n, u32 ks, u32 turned, u32 mode) {
-    u32 tid = threadIdx.x;
-    u32 j = tid >> 5u;
-    u32 lane = tid & 31u;
-    u32 r = (blockIdx.y << 3u) + j;
-    u32 ob = blockIdx.x;
-    u32 nblk = n >> 7u;
+    u32 tid = threadIdx.x, j = tid >> 5u, lane = tid & 31u;
+    u32 r = (blockIdx.y << 3u) + j, ob = blockIdx.x, nblk = n >> 7u;
     if (ob >= nblk) return;
     bool rot_out = epi::rot_out(mode);
     if (!rot_out && r >= m) return;
@@ -887,10 +874,7 @@ extern "C" __global__ ROCM_DTR_RED_BOUNDS void rocm_dtr_reduce_epi(
             float4 ev = apply_epi4(other, u64(r) * n + c_base,
                                    make_float4(bias[0], bias[1], bias[2], bias[3]),
                                    make_float4(acc[0], acc[1], acc[2], acc[3]), mode);
-            acc[0] = ev.x;
-            acc[1] = ev.y;
-            acc[2] = ev.z;
-            acc[3] = ev.w;
+            acc[0] = ev.x; acc[1] = ev.y; acc[2] = ev.z; acc[3] = ev.w;
         }
         if (rot_out) {
             float suh_n[4];
@@ -926,21 +910,13 @@ extern "C" __global__ ROCM_DTR_RED_BOUNDS void rocm_dtr_reduce_epi(
 
 extern "C" __global__ ROCM_DTR_PREP_BOUNDS void rocm_dtr_prep(
     const float* x, const float* suh, u16* out, u32 m, u32 k, u32 turned) {
-    u32 tid = threadIdx.x;
-    u32 j = tid >> 5u;
-    u32 lane = tid & 31u;
-    u32 ib = blockIdx.x;
-    u32 mb = blockIdx.y;
-    u32 ibs = k >> 7u;
-    u32 r0 = mb * 64u;
-    u32 k_off = ib * 128u + lane * 4u;
-
+    u32 tid = threadIdx.x, j = tid >> 5u, lane = tid & 31u;
+    u32 ib = blockIdx.x, mb = blockIdx.y, ibs = k >> 7u;
+    u32 r0 = mb * 64u, k_off = ib * 128u + lane * 4u;
     __shared__ alignas(16) _Float16 sh[8][64][16];
     float sv[4];
     if (turned != 0u) trellis::load4(suh + k_off, sv);
-
-    u32 u = lane >> 2u;
-    u32 kk = (lane & 3u) << 2u;
+    u32 u = lane >> 2u, kk = (lane & 3u) << 2u;
     for (u32 r = j; r < 64u; r += 8u) {
         float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         if (r0 + r < m) {
@@ -955,29 +931,43 @@ extern "C" __global__ ROCM_DTR_PREP_BOUNDS void rocm_dtr_prep(
         for (u32 i = 0u; i < 4u; i++) sh[u][r][kk + i] = static_cast<_Float16>(v[i]);
     }
     prim::block_sync();
-
     const uint4* src = reinterpret_cast<const uint4*>(sh);
     uint4* dst = reinterpret_cast<uint4*>(out + (u64(mb) * ibs + ib) * 8192u);
 #pragma unroll
     for (u32 v = 0u; v < 4u; v++) dst[v * 256u + tid] = src[v * 256u + tid];
 }
+#endif
 
-#define ROCM_DTR_PRE_DEF(NAME, NT, SPLIT, ROT)                                                    \
+#define ROCM_DTR_PRE_DEF(NAME, K, B, NT, SPLIT, ROT)                                              \
     extern "C" __global__ ROCM_DTR_BOUNDS void NAME(                                              \
         const u16* pre, const u8* w, const float* svh, const float* other, const u8* bias_p,      \
         float* y, u32 m, u32 n, u32 k, u32, u32, u32, u32 mode, u32 ks) {                         \
         __shared__ pre_smem sm;                                                                   \
-        rocm_dtr_pre_run<4u, trellis::BOOK_MCG, true, SPLIT, NT, ROT>(                            \
+        rocm_dtr_pre_run<K, B, true, SPLIT, NT, ROT>(                                             \
             sm, pre, w, svh, other, bias_p, y, m, n, k, mode, ks);                                \
     }
-ROCM_DTR_PRE_DEF(rocm_dtr_pre_k4_t4, 4u, false, false)
-ROCM_DTR_PRE_DEF(rocm_dtr_pre_k4_t4s, 4u, true, false)
-ROCM_DTR_PRE_DEF(rocm_dtr_pre_k4_t4r, 4u, false, true)
-ROCM_DTR_PRE_DEF(rocm_dtr_pre_k4_t8, 8u, false, false)
-ROCM_DTR_PRE_DEF(rocm_dtr_pre_k4_t8s, 8u, true, false)
-ROCM_DTR_PRE_DEF(rocm_dtr_pre_k4_t8r, 8u, false, true)
-ROCM_DTR_PRE_DEF(rocm_dtr_pre_k4_t16, 16u, false, false)
-ROCM_DTR_PRE_DEF(rocm_dtr_pre_k4_t16r, 16u, false, true)
+#define ROCM_DTR_PRE_SET(P, K, B)                                 \
+    ROCM_DTR_PRE_DEF(P##t4, K, B, 4u, false, false)               \
+    ROCM_DTR_PRE_DEF(P##t4s, K, B, 4u, true, false)               \
+    ROCM_DTR_PRE_DEF(P##t4r, K, B, 4u, false, true)               \
+    ROCM_DTR_PRE_DEF(P##t8, K, B, 8u, false, false)               \
+    ROCM_DTR_PRE_DEF(P##t8s, K, B, 8u, true, false)               \
+    ROCM_DTR_PRE_DEF(P##t8r, K, B, 8u, false, true)               \
+    ROCM_DTR_PRE_DEF(P##t16, K, B, 16u, false, false)             \
+    ROCM_DTR_PRE_DEF(P##t16r, K, B, 16u, false, true)
+#if ROCM_DTR_PRE(0, 4)
+ROCM_DTR_PRE_SET(rocm_dtr_pre_k4_, 4u, trellis::BOOK_MCG)
+#endif
+#if ROCM_DTR_PRE(1, 4)
+ROCM_DTR_PRE_SET(rocm_dtr_pre_k4_mul1_, 4u, trellis::BOOK_MUL1)
+#endif
+#if ROCM_DTR_PRE(1, 3)
+ROCM_DTR_PRE_SET(rocm_dtr_pre_k3_mul1_, 3u, trellis::BOOK_MUL1)
+#endif
+#if ROCM_DTR_PRE(1, 2)
+ROCM_DTR_PRE_SET(rocm_dtr_pre_k2_mul1_, 2u, trellis::BOOK_MUL1)
+#endif
+#undef ROCM_DTR_PRE_SET
 #undef ROCM_DTR_PRE_DEF
 
 #define ROCM_DTR_PGEN_DEF(NAME, NT)                                                             \
@@ -987,10 +977,14 @@ ROCM_DTR_PRE_DEF(rocm_dtr_pre_k4_t16r, 16u, false, true)
         __shared__ pre_smem sm;                                                                 \
         rocm_dtr_pre_gen_run<NT>(sm, pre, w, svh, other, bias_p, y, m, n, k, mode, ks, bits, book, turned); \
     }
+#if ROCM_DTR_PRE(99, 0)
 ROCM_DTR_PGEN_DEF(rocm_dtr_pre_gen4, 4u)
 ROCM_DTR_PGEN_DEF(rocm_dtr_pre_gen8, 8u)
 ROCM_DTR_PGEN_DEF(rocm_dtr_pre_gen16, 16u)
+#endif
 #undef ROCM_DTR_PGEN_DEF
+#undef ROCM_DTR_DEC
+#undef ROCM_DTR_PRE
 #undef ROCM_DTR_WAVES_ATTR
 #undef ROCM_DTR_BOUNDS
 #undef ROCM_DTR_PREP_BOUNDS

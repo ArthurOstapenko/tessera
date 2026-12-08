@@ -49,38 +49,30 @@ fn dtr_entry(t: &TrellisMma) -> &'static str {
 }
 
 fn rocm_small_entry(t: &TrellisMma) -> &'static str {
-    let generic = if t.tile == 16 {
-        "rocm_dtr_gen1"
-    } else {
-        "rocm_dtr_gen2"
-    };
+    let generic = ["rocm_dtr_gen2", "rocm_dtr_gen1"][usize::from(t.tile == 16)];
     let set = match (t.bits, t.book, t.turned) {
         (4, 0, true) => entry_set!("rocm_dtr_k4_", "t1", "v1", "v3", "n1", "n2"),
         (4, 0, false) => entry_set!("rocm_dtr_k4_", "p1", "p1", "p1", "p1", "p1"),
         (3, 2, true) => entry_set!("rocm_dtr_k3_pmcgx_", "t1", "v1", "v3", "n1", "n2"),
         (2, 2, true) => entry_set!("rocm_dtr_k2_pmcgx_", "t1", "v1", "v3", "n1", "n2"),
+        (4, 1, true) => entry_set!("rocm_dtr_k4_mul1_", "t1", "v1", "v3", "n1", "n2"),
+        (3, 1, true) => entry_set!("rocm_dtr_k3_mul1_", "t1", "v1", "v3", "n1", "n2"),
+        (2, 1, true) => entry_set!("rocm_dtr_k2_mul1_", "t1", "v1", "v3", "n1", "n2"),
         _ => return generic,
     };
-    let mut rows = 0;
-    for (at, &most) in ROCM_NARROW_ROWS.iter().enumerate().rev() {
-        if t.m <= most {
-            rows = 2 * (at + 1);
-        }
-    }
-    match (t.tile, t.ks > 1, t.bits, t.turned) {
-        (16, split, _, _) => set[usize::from(split) + rows],
-        (32, false, 4, true) => "rocm_dtr_k4_t2",
-        (32, true, 4, true) => "rocm_dtr_k4_t2s",
+    let rows = ROCM_NARROW_ROWS.iter().position(|&m| t.m <= m);
+    let rows = rows.map_or(0, |a| 2 * a + 2);
+    let s = usize::from(t.ks > 1);
+    match (t.tile, t.bits, t.book, t.turned) {
+        (16, ..) => set[s + rows],
+        (32, 4, 0, true) => ["rocm_dtr_k4_t2", "rocm_dtr_k4_t2s"][s],
+        (32, 4, 1, true) => ["rocm_dtr_k4_mul1_t2", "rocm_dtr_k4_mul1_t2s"][s],
         _ => generic,
     }
 }
 
 fn rocm_small_needs(tile: usize) -> Needs {
-    let smem = if tile == 16 {
-        ROCM_SMEM_T1
-    } else {
-        ROCM_SMEM_T2
-    };
+    let smem = [ROCM_SMEM_T2, ROCM_SMEM_T1][usize::from(tile == 16)];
     rocm_needs(smem, THREADS, true)
 }
 
@@ -385,20 +377,26 @@ const PGEN: [[[[&str; 4]; 3]; 3]; 2] = [pgen_names!(""; 4, 8, 16), pgen_names!("
 /// The books of `PGEN`'s last index.
 const PGEN_BOOKS: [u32; 4] = [0, 1, 2, 4];
 
+macro_rules! rocm_pre_set {
+    ($p:literal) => { rocm_pre_set!($p; "t4", "t4s", "t4r", "t8", "t8s", "t8r", "t16") };
+    ($p:literal; $($s:literal),*) => { [$(concat!($p, $s)),*, "rocm_dtr_pre_gen16", concat!($p, "t16r")] };
+}
+
 fn rocm_pre_entry(t: &TrellisPreMma) -> &'static str {
-    match (t.tile, t.bits, t.book, t.turned, t.ks > 1, t.rot_out) {
-        (256, 4, 0, true, false, true) => "rocm_dtr_pre_k4_t16r",
-        (256, 4, 0, true, false, false) => "rocm_dtr_pre_k4_t16",
-        (128, 4, 0, true, false, true) => "rocm_dtr_pre_k4_t8r",
-        (128, 4, 0, true, true, _) => "rocm_dtr_pre_k4_t8s",
-        (128, 4, 0, true, false, false) => "rocm_dtr_pre_k4_t8",
-        (64, 4, 0, true, false, true) => "rocm_dtr_pre_k4_t4r",
-        (64, 4, 0, true, true, _) => "rocm_dtr_pre_k4_t4s",
-        (64, 4, 0, true, false, false) => "rocm_dtr_pre_k4_t4",
-        (256, _, _, _, _, _) => "rocm_dtr_pre_gen16",
-        (128, _, _, _, _, _) => "rocm_dtr_pre_gen8",
-        (_, _, _, _, _, _) => "rocm_dtr_pre_gen4",
-    }
+    let ti = usize::from(t.tile == 128) + 2 * usize::from(t.tile == 256);
+    let generic = [
+        "rocm_dtr_pre_gen4",
+        "rocm_dtr_pre_gen8",
+        "rocm_dtr_pre_gen16",
+    ];
+    let set = match (t.bits, t.book, t.turned, t.tile) {
+        (4, 0, true, 64 | 128 | 256) => rocm_pre_set!("rocm_dtr_pre_k4_"),
+        (4, 1, true, 64 | 128 | 256) => rocm_pre_set!("rocm_dtr_pre_k4_mul1_"),
+        (3, 1, true, 64 | 128 | 256) => rocm_pre_set!("rocm_dtr_pre_k3_mul1_"),
+        (2, 1, true, 64 | 128 | 256) => rocm_pre_set!("rocm_dtr_pre_k2_mul1_"),
+        _ => return generic[ti],
+    };
+    set[3 * ti + usize::from(t.ks > 1) + 2 * usize::from(t.ks <= 1 && t.rot_out)]
 }
 
 fn dtr_pre_source(t: &TrellisPreMma) -> Source {

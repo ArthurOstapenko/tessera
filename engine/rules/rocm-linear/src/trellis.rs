@@ -6,7 +6,7 @@ use tessera_cuda_rocm_trellis::{
 };
 use tessera_device::{cuda_prefixed, rocm_rule};
 use tessera_linear::Dense;
-use tessera_linear::io::{BLOCK, RocmSource, pick_divisor};
+use tessera_linear::io::{BLOCK, RocmSource};
 use tessera_linear::match_epi_site;
 use tessera_lower::{Draft, T, Tree};
 
@@ -28,12 +28,31 @@ tessera_registry::knob_table! {
     reduce_waves_per_eu, knob 1..=16, unset;
 }
 
+fn trellis_slice(m: usize, bits: u32, book: u32, turned: bool) -> (usize, usize, usize) {
+    let phase = if m >= 33 { 2 } else { 1 };
+    let spec = match (phase, bits, book, turned) {
+        (1, 4, 0, true) | (1, 4, 1, true) => true,
+        (1, 4, 0, false) | (1, 2 | 3, 1 | 2, true) => m <= 16,
+        (2, 4, 0, true) | (2, 2..=4, 1, true) => true,
+        _ => false,
+    };
+    if spec {
+        (phase, book as usize, bits as usize)
+    } else {
+        (phase, 99, 0)
+    }
+}
+
 fn trellis_text(
+    slice: (usize, usize, usize),
     waves: Option<usize>,
     prep_waves: Option<usize>,
     red_waves: Option<usize>,
 ) -> &'static str {
     let defs = [
+        Some(("TRELLIS_PHASE", slice.0)),
+        Some(("TRELLIS_BOOK", slice.1)),
+        Some(("TRELLIS_BITS", slice.2)),
         waves.map(|v| ("ROCM_DTR_WAVES", v)),
         prep_waves.map(|v| ("ROCM_DTR_PREP_WAVES", v)),
         red_waves.map(|v| ("ROCM_DTR_RED_WAVES", v)),
@@ -52,8 +71,7 @@ fn dtr_ks_for(m: usize, n: usize, k: usize, narrow_m: usize, targets: [usize; 2]
         targets[1]
     };
     let cap = ibs.min(16);
-    let want = target.div_ceil(n / BLOCK).clamp(1, cap);
-    pick_divisor(ibs, want, cap)
+    target.div_ceil(n / BLOCK).clamp(1, cap)
 }
 
 fn small_tile(m: usize) -> usize {
@@ -70,6 +88,7 @@ fn eval_rocm_trellis(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     }
     let tune = Tune::at(&tree.knobs, plan_target(tree, m));
     let rocm = RocmSource(Some(trellis_text(
+        trellis_slice(m, d.bits, d.book, turned),
         tune.waves_per_eu(),
         tune.prep_waves_per_eu(),
         tune.reduce_waves_per_eu(),

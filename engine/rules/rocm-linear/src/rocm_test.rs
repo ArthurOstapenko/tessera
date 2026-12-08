@@ -107,22 +107,21 @@ fn epi_graphs(base: &Graph, with_bias: bool, with_swiglu: bool) -> Vec<(Graph, b
 fn rocm_sources_list_entries() {
     let tr = rocm_trellis_source();
     for entry in [
-        "rocm_dtr_k4_t1",
-        "rocm_dtr_k4_t1s",
+        "ROCM_DTR_SET(rocm_dtr_k4_, 4u, trellis::BOOK_MCG)",
+        "ROCM_DTR_SET(rocm_dtr_k4_mul1_, 4u, trellis::BOOK_MUL1)",
+        "ROCM_DTR_SET(rocm_dtr_k3_mul1_, 3u, trellis::BOOK_MUL1)",
+        "ROCM_DTR_SET(rocm_dtr_k2_mul1_, 2u, trellis::BOOK_MUL1)",
         "rocm_dtr_k4_p1",
         "rocm_dtr_k4_t2",
+        "rocm_dtr_k4_mul1_t2",
         "rocm_dtr_gen1",
         "rocm_dtr_gen2",
         "rocm_dtr_reduce_epi",
         "rocm_dtr_prep",
-        "rocm_dtr_pre_k4_t4",
-        "rocm_dtr_pre_k4_t4s",
-        "rocm_dtr_pre_k4_t4r",
-        "rocm_dtr_pre_k4_t8",
-        "rocm_dtr_pre_k4_t8s",
-        "rocm_dtr_pre_k4_t8r",
-        "rocm_dtr_pre_k4_t16",
-        "rocm_dtr_pre_k4_t16r",
+        "ROCM_DTR_PRE_SET(rocm_dtr_pre_k4_, 4u, trellis::BOOK_MCG)",
+        "ROCM_DTR_PRE_SET(rocm_dtr_pre_k4_mul1_, 4u, trellis::BOOK_MUL1)",
+        "ROCM_DTR_PRE_SET(rocm_dtr_pre_k3_mul1_, 3u, trellis::BOOK_MUL1)",
+        "ROCM_DTR_PRE_SET(rocm_dtr_pre_k2_mul1_, 2u, trellis::BOOK_MUL1)",
         "rocm_dtr_pre_gen4",
         "rocm_dtr_pre_gen8",
         "rocm_dtr_pre_gen16",
@@ -522,7 +521,7 @@ fn check_gpu_case(
     );
 }
 
-fn check_trellis_case(
+pub(crate) fn check_trellis_case(
     spec: (u32, &str, bool, u32),
     [inp, out]: [usize; 2],
     m: u64,

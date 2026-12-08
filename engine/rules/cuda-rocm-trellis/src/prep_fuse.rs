@@ -552,7 +552,7 @@ fn append_trellis_drafts(
     let tile = resolve_tile(tree, rule, m, n, cfg.rocm.is_some())?;
     let ks = if !cfg.rocm.is_some() {
         cuda_pre_ks(tree, rule, m, n, k, tile)
-    } else if d.bits == 4 && d.book == 0 && turned {
+    } else if turned && ((d.book == 1 && matches!(d.bits, 2..=4)) || (d.bits == 4 && d.book == 0)) {
         rocm_pre_ks(m, n, k)
     } else {
         1
@@ -641,23 +641,20 @@ fn try_fuse_chain(
     if tree.root(d.x) || tree.compute_at(d.x) != tree.compute_at(at) {
         return None;
     }
-    let pick = if cfg.rocm.is_some() {
-        rocm_dense_pick
-    } else {
-        dense_pick
+    let rocm = cfg.rocm.is_some();
+    let pick = if rocm { rocm_dense_pick } else { dense_pick };
+    let (p, p_epi) = match rocm {
+        true => match_epi_site(tree, d.x, pick)?,
+        false => match_cuda_site(tree, d.x, pick)?,
     };
-    let (p, p_epi) = if cfg.rocm.is_some() {
-        match_epi_site(tree, d.x, pick)?
-    } else {
-        match_cuda_site(tree, d.x, pick)?
-    };
+    let same = (p.bits, p.book) == (d.bits, d.book);
+    let mul1 = rocm && same && p.book == 1 && matches!(p.bits, 2..=4);
+    let ok = mul1 || (p.bits == 4 && p.book == 0 && (!rocm || same));
     if p_epi.bias2.is_some()
         || !p.turned()
-        || p.bits != 4
-        || p.book != 0
+        || !ok
         || is_k2_form(d.k2, d.book)
-        || p.m != d.m
-        || p.n != d.k
+        || (p.m, p.n) != (d.m, d.k)
     {
         return None;
     }
@@ -669,10 +666,8 @@ fn try_fuse_chain(
         && tree.compute_at(up_t) == tree.compute_at(at)
         && let Some(up) = pick(tree, up_t)
         && !is_k2_form(up.k2, up.book)
-        && up.x == p.x
-        && up.m == p.m
-        && up.n == p.n
-        && up.k == p.k
+        && (!rocm || (up.bits, up.book) == (p.bits, p.book))
+        && (up.x, up.m, up.n, up.k) == (p.x, p.m, p.n, p.k)
         && let Some([up_suh, _]) = up.turn
     {
         let (prep_d, up_slot, gate_slot) =
