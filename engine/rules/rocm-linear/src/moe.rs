@@ -2,15 +2,14 @@
 
 use crate::trellis::DOT_CUH;
 use crate::{plan_target, reduce_accepts, rocm_source};
+use tessera_cuda_rocm_trellis::{MixSite, match_mix};
 use tessera_device::{f32_only, rocm_rule};
-use tessera_graph::{Op, Order};
+use tessera_graph::Order;
 use tessera_linear::io::{BLOCK, THREADS, rocm_needs};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
 use tessera_lower::sites::{Coded, group_launch, group_load};
-use tessera_lower::{
-    Arg, Draft, Kernel, Knobs, Launch, Load, Read, Shape, Source, Step, T, Term, Tree,
-};
+use tessera_lower::{Arg, Draft, Kernel, Knobs, Launch, Load, Read, Shape, Source, Step, T, Tree};
 use tessera_mem::trellis::{parse_form, parse_mix_form};
 
 pub(crate) const MAX_GROUP_EXPERTS: usize = 2047;
@@ -709,32 +708,16 @@ pub(crate) struct MixMatch {
 }
 
 pub(crate) fn match_mix_site(tree: &Tree, at: T) -> Option<MixMatch> {
-    let node = tree.node(at);
-    let Term::Op(Op::Mix(axis)) = node.term else {
-        return None;
-    };
-    if node.form.name() != "f32" {
-        return None;
-    }
-    let &[down_at, w_t] = node.args.as_slice() else {
-        return None;
-    };
-    if tree.root(down_at) || tree.node(w_t).form.name() != "f32" {
-        return None;
-    }
-    let ax = axis as usize;
-    let xs = &tree.node(down_at).shape;
-    if xs.len() < 2 || ax + 2 != xs.len() {
-        return None;
-    }
-    let k_top = xs[ax];
-    let toks: usize = xs[..ax].iter().product();
-    let out_dim = xs[ax + 1];
-    if toks == 0
-        || k_top <= 1
-        || tree.elements(w_t) != toks * k_top
-        || tree.elements(at) != toks * out_dim
-    {
+    let MixSite {
+        down_at,
+        w_t,
+        rows: toks,
+        k_top,
+        out_dim,
+        w_bf16,
+        out_bf16,
+    } = match_mix(tree, at)?;
+    if w_bf16 || out_bf16 {
         return None;
     }
     let (site, reads) = Coded::find_capped(tree, down_at, BLOCK)?;

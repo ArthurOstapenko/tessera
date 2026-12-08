@@ -770,17 +770,17 @@ pub(crate) fn walk_chain(tree: &Tree, down_at: T) -> Option<CodedChain> {
 }
 
 /// A Mix over the top-k axis of down rows.
-pub(crate) struct MixSite {
-    pub(crate) down_at: T,
-    pub(crate) w_t: T,
-    pub(crate) rows: usize,
-    pub(crate) k_top: usize,
-    pub(crate) out_dim: usize,
-    pub(crate) w_bf16: bool,
-    pub(crate) out_bf16: bool,
+pub struct MixSite {
+    pub down_at: T,
+    pub w_t: T,
+    pub rows: usize,
+    pub k_top: usize,
+    pub out_dim: usize,
+    pub w_bf16: bool,
+    pub out_bf16: bool,
 }
 
-pub(crate) fn match_mix(tree: &Tree, at: T) -> Option<MixSite> {
+pub fn match_mix(tree: &Tree, at: T) -> Option<MixSite> {
     let node = tree.node(at);
     let Term::Op(Op::Mix(axis)) = node.term else {
         return None;
