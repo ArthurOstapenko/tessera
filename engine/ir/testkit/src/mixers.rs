@@ -304,3 +304,62 @@ fn whole_delta(spec: &DeltaRule, m: Model, scale: f32) -> Graph {
     let out = m.delta(scale, [&q, &k, &v], [&decay, &rate]);
     m.finish([(Role::Logits, &out)])
 }
+
+/// Selective state-space recurrence, whole or over ragged rows.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SsmScan {
+    pub seqs: u64,
+    pub context: u64,
+    /// Ragged step rows. A null builds a whole forward.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub max_rows: Option<u64>,
+    pub heads: u64,
+    pub groups: u64,
+    pub state_dim: u64,
+    pub head_dim: u64,
+}
+
+/// The graph `spec` names.
+pub fn ssm_scan(spec: &SsmScan) -> Graph {
+    let fixed = [
+        Dim::fixed(KvHeads, spec.groups),
+        Dim::fixed(Heads, spec.heads),
+        Dim::fixed(HeadDim, spec.state_dim),
+        Dim::fixed(Hidden, spec.head_dim),
+    ];
+    if let Some(max_rows) = spec.max_rows {
+        let mut dims = vec![Dim::bounded(Seqs, spec.seqs), Dim::bounded(Rows, max_rows)];
+        dims.extend(fixed);
+        let m = Model::new(dims);
+        let ports = [
+            floats([Rows, Heads, Hidden]),
+            floats([Rows, KvHeads, HeadDim]),
+            floats([Rows, KvHeads, HeadDim]),
+            floats([Rows, Heads]),
+            floats([Rows, Heads]),
+            port(Role::Slots, [Rows], DType::U32),
+            port(Role::Positions, [Rows], DType::U32),
+        ];
+        let [x, b, c, decay, dt, slots, pos] = m.entry(EntryKind::Step, ports);
+        let kept = m.kept(TensorType::new([Seqs, Heads, HeadDim, Hidden], DType::F32));
+        let out = m.ssm_rows(&kept, [&x, &b, &c], [&decay, &dt], [&slots, &pos]);
+        return m.finish([(Role::Logits, &out)]);
+    }
+    let mut dims = vec![
+        Dim::bounded(Seqs, spec.seqs),
+        Dim::bounded(Context, spec.context),
+    ];
+    dims.extend(fixed);
+    let m = Model::new(dims);
+    let ports = [
+        floats([Seqs, Context, Heads, Hidden]),
+        floats([Seqs, Context, KvHeads, HeadDim]),
+        floats([Seqs, Context, KvHeads, HeadDim]),
+        floats([Seqs, Context, Heads]),
+        floats([Seqs, Context, Heads]),
+    ];
+    let [x, b, c, decay, dt] = m.entry(EntryKind::Forward, ports);
+    let out = m.ssm([&x, &b, &c], [&decay, &dt]);
+    m.finish([(Role::Logits, &out)])
+}

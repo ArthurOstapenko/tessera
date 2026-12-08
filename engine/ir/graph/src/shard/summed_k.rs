@@ -363,6 +363,9 @@ fn kept_update(g: &Graph, i: usize) -> Option<(usize, Placement)> {
         Op::Delta(d) => d
             .state
             .map(|k| (k as usize, g.node(g.nodes[i].args[2]).ty.placement)),
+        Op::Ssm(s) => s
+            .state
+            .map(|k| (k as usize, g.node(g.nodes[i].args[0]).ty.placement)),
         _ => None,
     }
 }
@@ -372,6 +375,7 @@ fn op_kept_indices(op: &Op) -> [Option<usize>; 2] {
         Op::Append(k) => [Some(*k as usize), None],
         Op::Conv(c) => [c.state.map(|k| k as usize), None],
         Op::Delta(d) => [d.state.map(|k| k as usize), None],
+        Op::Ssm(s) => [s.state.map(|k| k as usize), None],
         Op::GroupIndex(gi) => [
             gi.raw_state.map(|k| k as usize),
             gi.group_cache.map(|k| k as usize),

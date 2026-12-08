@@ -234,3 +234,84 @@ fn ragged_grid_parity() {
         .graph;
     assert_eq!(sh.weights[3].ty.placement, Placement::Replicated);
 }
+
+#[test]
+fn ssm_tp_sharding_matches() {
+    use tessera_graph::{Parts, PathSeg, Placement, shard};
+    use tessera_trace::{Act, Dim, Linear, Model, Port, Weights};
+    let m = Model::new(vec![
+        Dim::bounded(Seqs, 2),
+        Dim::bounded(Rows, 4),
+        Dim::fixed(Hidden, 4),
+        Dim::fixed(Heads, 4),
+        Dim::fixed(KvHeads, 2),
+        Dim::fixed(HeadDim, 4),
+    ]);
+    let [h, sl, ps] = m.entry(
+        EntryKind::Step,
+        [
+            port([Rows, Hidden], F32),
+            Port {
+                role: Role::Slots,
+                ty: TensorType::new([Rows], U32),
+            },
+            Port {
+                role: Role::Positions,
+                ty: TensorType::new([Rows], U32),
+            },
+        ],
+    );
+    let lin = |n: &str, o: u64, k: u64| {
+        let mut p = vec![PathSeg::Field(n.into())];
+        Linear::declare(&m, &mut p, &[k.into(), o.into()])
+    };
+    let (wx, wb, wc) = (lin("x", 8, 4), lin("b", 8, 4), lin("c", 8, 4));
+    let (wd, wt, wo) = (lin("d", 4, 4), lin("t", 4, 4), lin("o", 4, 8));
+    let kept = m.kept(TensorType::new(
+        vec![Seqs.into(), Heads.into(), HeadDim.into(), 2u64.into()],
+        F32,
+    ));
+    let x = h
+        .matmul(&wx)
+        .reshape(vec![Rows.into(), Heads.into(), 2u64.into()]);
+    let b = h.matmul(&wb).reshape([Rows, KvHeads, HeadDim]);
+    let c = h.matmul(&wc).reshape([Rows, KvHeads, HeadDim]);
+    let dec = h.matmul(&wd).act(Act::Softplus).scale(-1.0);
+    let dt = h.matmul(&wt).act(Act::Softplus);
+    let y = m
+        .ssm_rows(&kept, [&x, &b, &c], [&dec, &dt], [&sl, &ps])
+        .reshape(vec![Rows.into(), 8u64.into()])
+        .matmul(&wo);
+    let g = m.finish([(Role::Logits, &h.add(&y))]);
+    let sh = shard(&g, &Parts::even(2)).unwrap();
+    assert!(matches!(
+        sh.graph.kept[0].placement,
+        Placement::Split { axis: 1, .. }
+    ));
+    let fill = |sh: Vec<usize>, f: f32| {
+        let n: usize = sh.iter().product();
+        Tensor::f32(sh, (0..n).map(|i| (i as f32 * f).sin() * 0.3).collect())
+    };
+    let ws = [
+        fill(vec![8, 4], 0.13),
+        fill(vec![8, 4], 0.17),
+        fill(vec![8, 4], 0.19),
+        fill(vec![4, 4], 0.23),
+        fill(vec![4, 4], 0.29),
+        fill(vec![4, 8], 0.11),
+    ];
+    let ins = [
+        fill(vec![4, 4], 0.37),
+        Tensor::u32(vec![4], vec![0, 0, 0, 1]),
+        Tensor::u32(vec![4], vec![0, 1, 1, 0]),
+    ];
+    let want = run(&g, &ws, 0, &ins).unwrap().remove(0);
+    let got = run_parts(&sh.graph, &ws, 0, &ins, &Parts::even(2))
+        .unwrap()
+        .remove(0);
+    let (wf, hf) = (want.floats().unwrap(), ins[0].floats().unwrap());
+    for k in 0..4 {
+        assert!(((wf[4 + k] - hf[4 + k]) - (wf[8 + k] - hf[8 + k])).abs() < 1e-6);
+    }
+    close(&got, wf);
+}

@@ -315,6 +315,82 @@ impl Delta {
     }
 }
 
+/// A selective state-space site, whole-sequence or ragged.
+#[derive(Clone, Copy, Debug)]
+pub struct Ssm {
+    /// Inputs, `B`, `C`, log decays and step sizes.
+    pub reads: [T; 5],
+    /// Kept state index and row `[slots, positions]` when ragged.
+    pub state: Option<(u32, [T; 2])>,
+    pub seqs: usize,
+    pub rows: Extent,
+    pub heads: usize,
+    pub groups: usize,
+    pub state_dim: usize,
+    pub head_dim: usize,
+}
+
+impl Pattern for Ssm {
+    fn find(tree: &Tree, at: T) -> Option<Self> {
+        let node = tree.node(at);
+        let Term::Op(Op::Ssm(s)) = &node.term else {
+            return None;
+        };
+        if let Some(idx) = s.state {
+            let [x_t, b_t, c_t, dec_t, dt_t, slots, positions] = node.args[..] else {
+                return None;
+            };
+            let (x, b) = (tree.node(x_t), tree.node(b_t));
+            let (&[_, heads, head_dim], &[_, groups, state_dim]) = (&x.shape[..], &b.shape[..])
+            else {
+                return None;
+            };
+            let seqs = *tree.fixed_kept(idx)?.first()?;
+            return Some(Self {
+                reads: [x_t, b_t, c_t, dec_t, dt_t],
+                state: Some((idx, [slots, positions])),
+                seqs,
+                rows: x.extents[0],
+                heads,
+                groups,
+                state_dim,
+                head_dim,
+            });
+        }
+        let reads: [T; 5] = node.args[..].try_into().ok()?;
+        let (x, b) = (tree.node(reads[0]), tree.node(reads[1]));
+        if x.extents[0].runtime() {
+            return None;
+        }
+        let (&[seqs, _, heads, head_dim], &[_, _, groups, state_dim]) =
+            (&x.shape[..], &b.shape[..])
+        else {
+            return None;
+        };
+        Some(Self {
+            reads,
+            state: None,
+            seqs,
+            rows: x.extents[1],
+            heads,
+            groups,
+            state_dim,
+            head_dim,
+        })
+    }
+}
+
+impl Ssm {
+    /// Output elements at the most rows.
+    pub fn out(&self) -> usize {
+        let count = match self.state {
+            Some(_) => self.rows.most(),
+            None => self.seqs * self.rows.most(),
+        };
+        count * self.heads * self.head_dim
+    }
+}
+
 /// A compressed group DSA indexer site, whole-sequence or ragged.
 #[derive(Clone, Copy, Debug)]
 pub struct GroupIndex {

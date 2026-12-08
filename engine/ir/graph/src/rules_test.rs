@@ -511,3 +511,79 @@ fn routed_norms() {
         Err(ErrorKind::Placement)
     );
 }
+
+#[test]
+fn ssm_typing_and_sharding() {
+    let whole = Op::Ssm(Ssm { state: None });
+    let x = f32s([Seqs, Context, Heads, HeadDim], Replicated);
+    let bc = f32s([Seqs, Context, Heads, Hidden], Replicated);
+    let gate = f32s([Seqs, Context, Heads], Replicated);
+    assert_eq!(
+        placed(
+            vec![
+                x.clone(),
+                bc.clone(),
+                bc.clone(),
+                gate.clone(),
+                gate.clone()
+            ],
+            whole.clone()
+        ),
+        Ok(Replicated)
+    );
+    let sp2 = Split { axis: 2, groups: 1 };
+    assert_eq!(
+        placed(
+            vec![
+                f32s([Seqs, Context, Heads, HeadDim], sp2),
+                f32s([Seqs, Context, Heads, Hidden], sp2),
+                f32s([Seqs, Context, Heads, Hidden], sp2),
+                f32s([Seqs, Context, Heads], sp2),
+                f32s([Seqs, Context, Heads], sp2),
+            ],
+            whole.clone()
+        ),
+        Ok(sp2)
+    );
+    let bad_gate = f32s([Seqs, Context, Hidden], Replicated);
+    assert_eq!(
+        placed(vec![x, bc.clone(), bc, bad_gate, gate], whole),
+        Err(ErrorKind::Shape)
+    );
+    let mut g = Graph::new(vec![
+        Dim::bounded(Seqs, 2),
+        Dim::bounded(Rows, 8),
+        Dim::fixed(Heads, 4),
+        Dim::fixed(KvHeads, 2),
+        Dim::fixed(HeadDim, 8),
+        Dim::fixed(Hidden, 4),
+    ]);
+    g.kept
+        .push(TensorType::new([Seqs, Heads, HeadDim, Hidden], DType::F32));
+    let sp1 = Split { axis: 1, groups: 1 };
+    let u32_r = TensorType::new([Rows], DType::U32);
+    let rag_ok = [
+        f32s([Rows, Heads, Hidden], sp1),
+        f32s([Rows, KvHeads, HeadDim], sp1),
+        f32s([Rows, KvHeads, HeadDim], sp1),
+        f32s([Rows, Heads], sp1),
+        f32s([Rows, Heads], sp1),
+        u32_r.clone(),
+        u32_r,
+    ];
+    g.kept[0].placement = sp1;
+    let refs: Vec<_> = rag_ok.iter().collect();
+    assert_eq!(
+        infer(&g, &Op::Ssm(Ssm { state: Some(0) }), &refs)
+            .unwrap()
+            .placement,
+        sp1
+    );
+    g.kept[0].dtype = DType::Bf16;
+    assert_eq!(
+        infer(&g, &Op::Ssm(Ssm { state: Some(0) }), &refs)
+            .unwrap_err()
+            .kind,
+        ErrorKind::DType
+    );
+}

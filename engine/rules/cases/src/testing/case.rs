@@ -11,10 +11,11 @@ use tessera_testkit::graphs::{
     AbsorbedQ, Attend, AttnRes, ConvRows, ConvWhole, DeltaRule, DflashConv, Gate, GateBlend,
     GateDown, GdnAb, HcMix, HcPost, Hyper, Lightning, Listed, Matmul, MlaKv, Multi, Narrow, Near,
     NormGate, PartialQ, PickedRows, QsaAttend, QsaIndex, RmsMix, Route, Routed, SharedMlp,
-    SplitMla, Swiglu, WideTopK, absorbed_q, attend, attn_res, conv_rows, conv_whole, delta_rule,
-    dflash_conv, gate_blend, gate_down, gdn_ab, hc_mix, hc_post, hyper, lightning, listed, matmul,
-    mla_kv, multi, narrow, near, norm_gate, partial_q, picked_rows, qsa_attend, qsa_index,
-    resid_gate, rms_mix, route, routed_spec, shared_mlp, split_mla, swiglu, wide_top_k,
+    SplitMla, SsmScan, Swiglu, WideTopK, absorbed_q, attend, attn_res, conv_rows, conv_whole,
+    delta_rule, dflash_conv, gate_blend, gate_down, gdn_ab, hc_mix, hc_post, hyper, lightning,
+    listed, matmul, mla_kv, multi, narrow, near, norm_gate, partial_q, picked_rows, qsa_attend,
+    qsa_index, resid_gate, rms_mix, route, routed_spec, shared_mlp, split_mla, ssm_scan, swiglu,
+    wide_top_k,
 };
 
 /// One graph, its sizes, one device, one expected plan.
@@ -125,6 +126,7 @@ pub enum Graph {
     ConvWhole(ConvWhole),
     DflashConv(DflashConv),
     DeltaRule(DeltaRule),
+    SsmScan(SsmScan),
 }
 
 /// The device the pick check lowers for.
@@ -249,6 +251,7 @@ impl Graph {
             Graph::ConvWhole(spec) => conv_whole(spec),
             Graph::DflashConv(spec) => dflash_conv(spec),
             Graph::DeltaRule(spec) => delta_rule(spec),
+            Graph::SsmScan(spec) => ssm_scan(spec),
         }
     }
 
@@ -337,6 +340,7 @@ impl Graph {
             Graph::ConvWhole(spec) => sizeless!(spec, sized, seqs, context),
             Graph::DflashConv(spec) => sizeless!(spec, sized, max_picks; max_rows),
             Graph::DeltaRule(spec) => sizeless!(spec, sized, seqs, context; max_rows),
+            Graph::SsmScan(spec) => sizeless!(spec, sized, seqs, context; max_rows),
         }
     }
 }

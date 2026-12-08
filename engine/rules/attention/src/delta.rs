@@ -1,4 +1,4 @@
-//! The gated delta rule: one thread per value column.
+//! Gated delta and selective SSM recurrences: one thread per column.
 
 use crate::slots::slot_scan;
 use tessera_codegen::prelude::*;
@@ -8,11 +8,17 @@ use tessera_lower::{
 };
 use tessera_lower::{GUESS, small, source};
 
-/// Keys wider than this do not fit a thread's column.
+/// Keys or state wider than this exceed a thread column.
 const WIDEST: usize = 128;
 
 tessera_registry::knob_table! {
     kernel "delta";
+    // Threads in a GPU group.
+    threads = 128, knob 32..=1024;
+}
+
+tessera_registry::knob_table! {
+    kernel "ssm" as SsmTune;
     // Threads in a GPU group.
     threads = 128, knob 32..=1024;
 }
@@ -35,6 +41,7 @@ fn delta_rule(
     #[build] width: u32,
     #[build] decay_stride: u32,
     #[build] decay_step: u32,
+    #[build] erase: bool,
 ) {
     if gid() >= jobs {
         return;
@@ -52,24 +59,34 @@ fn delta_rule(
         let row = (s * rows + t) * heads + h;
         let at = ((s * rows + t) * kv_heads + kh) as u64 * key_width as u64;
         let d_base = row as u64 * decay_stride as u64;
-        let mut seen = 0.0f32;
-        for i in 0..key_width {
-            col[i as usize] *= exp(decay[d_base + (i * decay_step) as u64]);
-            seen += col[i as usize] * k[at + i as u64];
-        }
         let o = row as u64 * width as u64 + j as u64;
-        let change = (v[o] - seen) * rate[row as u64];
         let mut read = 0.0f32;
-        for i in 0..key_width {
-            col[i as usize] += k[at + i as u64] * change;
-            read += col[i as usize] * q[at + i as u64];
+        if erase {
+            let mut seen = 0.0f32;
+            for i in 0..key_width {
+                col[i as usize] *= exp(decay[d_base + (i * decay_step) as u64]);
+                seen += col[i as usize] * k[at + i as u64];
+            }
+            let change = (v[o] - seen) * rate[row as u64];
+            for i in 0..key_width {
+                col[i as usize] += k[at + i as u64] * change;
+                read += col[i as usize] * q[at + i as u64];
+            }
+            read *= scale;
+        } else {
+            let da = exp(decay[d_base]);
+            let dx = rate[row as u64] * v[o];
+            for i in 0..key_width {
+                col[i as usize] = col[i as usize] * da + dx * k[at + i as u64];
+                read += col[i as usize] * q[at + i as u64];
+            }
         }
-        out[o] = read * scale;
+        out[o] = read;
     }
 }
 
 slot_scan!(
-    /// Ragged delta rule updating kept per-slot state in place.
+    /// Ragged recurrence updating kept per-slot state in place.
     fn delta_rule_rows(
         q: Buf<F32>,
         k: Buf<F32>,
@@ -90,6 +107,7 @@ slot_scan!(
         #[build] width: u32,
         #[build] decay_stride: u32,
         #[build] decay_step: u32,
+        #[build] erase: bool,
     ),
     [slots, positions, out, rows],
     [s, r, pos, o, last],
@@ -128,18 +146,28 @@ slot_scan!(
     step: {
         let at = (r * kv_heads + kh) as u64 * key_width as u64;
         let d_base = row as u64 * decay_stride as u64;
-        let mut seen = 0.0f32;
-        for i in 0..key_width {
-            col[i as usize] *= exp(decay[d_base + (i * decay_step) as u64]);
-            seen += col[i as usize] * k[at + i as u64];
-        }
-        let change = (v[o] - seen) * rate[row as u64];
         let mut read = 0.0f32;
-        for i in 0..key_width {
-            col[i as usize] += k[at + i as u64] * change;
-            read += col[i as usize] * q[at + i as u64];
+        if erase {
+            let mut seen = 0.0f32;
+            for i in 0..key_width {
+                col[i as usize] *= exp(decay[d_base + (i * decay_step) as u64]);
+                seen += col[i as usize] * k[at + i as u64];
+            }
+            let change = (v[o] - seen) * rate[row as u64];
+            for i in 0..key_width {
+                col[i as usize] += k[at + i as u64] * change;
+                read += col[i as usize] * q[at + i as u64];
+            }
+            read *= scale;
+        } else {
+            let da = exp(decay[d_base]);
+            let dx = rate[row as u64] * v[o];
+            for i in 0..key_width {
+                col[i as usize] = col[i as usize] * da + dx * k[at + i as u64];
+                read += col[i as usize] * q[at + i as u64];
+            }
         }
-        last = read * scale;
+        last = read;
     },
 );
 
@@ -166,6 +194,7 @@ slot_scan!(
         self.site.vector_decay,
         self.site.state.is_some(),
         self.threads,
+        self.erase,
     )),
     commit = commit,
 )]
@@ -174,15 +203,20 @@ pub(crate) struct Delta {
     zone: ZoneKind,
     keeping: Keeping,
     threads: usize,
+    erase: bool,
 }
 
 impl Delta {
     fn name(&self) -> &'static str {
-        match (self.zone, self.site.state.is_some()) {
-            (ZoneKind::Cpu, true) => "cpu_delta_rows",
-            (ZoneKind::Cpu, false) => "cpu_delta",
-            (_, true) => "delta_rows",
-            (_, false) => "delta",
+        match (self.erase, self.zone, self.site.state.is_some()) {
+            (true, ZoneKind::Cpu, true) => "cpu_delta_rows",
+            (true, ZoneKind::Cpu, false) => "cpu_delta",
+            (true, _, true) => "delta_rows",
+            (true, _, false) => "delta",
+            (false, ZoneKind::Cpu, true) => "cpu_ssm_rows",
+            (false, ZoneKind::Cpu, false) => "cpu_ssm",
+            (false, _, true) => "ssm_rows",
+            (false, _, false) => "ssm",
         }
     }
 
@@ -200,10 +234,24 @@ impl Delta {
             (1, 0)
         };
         match d.state {
-            Some(_) => {
-                delta_rule_rows_ir(heads, kv_heads, key_width, width, decay_stride, decay_step)
-            }
-            None => delta_rule_ir(heads, kv_heads, key_width, width, decay_stride, decay_step),
+            Some(_) => delta_rule_rows_ir(
+                heads,
+                kv_heads,
+                key_width,
+                width,
+                decay_stride,
+                decay_step,
+                self.erase,
+            ),
+            None => delta_rule_ir(
+                heads,
+                kv_heads,
+                key_width,
+                width,
+                decay_stride,
+                decay_step,
+                self.erase,
+            ),
         }
     }
 }
@@ -230,9 +278,9 @@ fn launches(k: &Delta, step: &Step) -> Vec<Launch> {
     vec![launch]
 }
 
-/// F32 state and input traffic for vector-decay fallback delta.
+/// F32 state and input traffic for vector-decay or SSM scan.
 fn delta_load(k: &Delta, _: usize) -> Option<Load> {
-    if k.zone != ZoneKind::Gpu || !k.site.vector_decay {
+    if k.zone != ZoneKind::Gpu || (!k.site.vector_decay && k.erase) {
         return None;
     }
     let d = &k.site;
@@ -268,8 +316,12 @@ fn commit(k: &Delta) -> Option<KernelRef> {
     k.keeping.twin(|keeping| Delta { keeping, ..*k })
 }
 
-fn propose(zone: ZoneKind, tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let site: sites::Delta = tree.site(at)?;
+fn propose_site(
+    zone: ZoneKind,
+    tree: &Tree,
+    site: sites::Delta,
+    erase: bool,
+) -> Option<Vec<Draft>> {
     if site.key_width > WIDEST {
         return None;
     }
@@ -286,23 +338,55 @@ fn propose(zone: ZoneKind, tree: &Tree, at: T) -> Option<Vec<Draft>> {
         Some(_) => site.rows.most(),
         None => site.seqs * site.rows.most(),
     };
-    let threads = Tune::at(&tree.knobs, crate::plan_target(tree, rows)).threads();
+    let tgt = crate::plan_target(tree, rows);
+    let threads = if erase {
+        Tune::at(&tree.knobs, tgt).threads()
+    } else {
+        SsmTune::at(&tree.knobs, tgt).threads()
+    };
     let kernel = Delta {
         site,
         zone,
         keeping,
         threads,
+        erase,
     };
     Some(vec![Draft::new(kernel, reads, len)])
 }
 
+fn ssm_site(s: sites::Ssm) -> sites::Delta {
+    let [x, b, c, decay, dt] = s.reads;
+    sites::Delta {
+        scale: 1.0,
+        reads: [c, b, x, decay, dt],
+        state: s.state,
+        seqs: s.seqs,
+        rows: s.rows,
+        heads: s.heads,
+        kv_heads: s.groups,
+        key_width: s.state_dim,
+        width: s.head_dim,
+        vector_decay: false,
+    }
+}
+
 fn on_cpu(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    propose(ZoneKind::Cpu, tree, at)
+    propose_site(ZoneKind::Cpu, tree, tree.site(at)?, true)
 }
 
 fn on_gpu(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    propose(ZoneKind::Gpu, tree, at)
+    propose_site(ZoneKind::Gpu, tree, tree.site(at)?, true)
+}
+
+fn ssm_cpu(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    propose_site(ZoneKind::Cpu, tree, ssm_site(tree.site(at)?), false)
+}
+
+fn ssm_gpu(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    propose_site(ZoneKind::Gpu, tree, ssm_site(tree.site(at)?), false)
 }
 
 tessera_lower::rule!("cpu_delta", on_cpu);
 tessera_lower::rule!("delta", on_gpu);
+tessera_lower::rule!("cpu_ssm", ssm_cpu);
+tessera_lower::rule!("ssm", ssm_gpu);

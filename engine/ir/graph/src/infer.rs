@@ -7,7 +7,7 @@ use crate::dims::{Dim, DimExpr, DimName, Poly, Shape};
 use crate::node::{Graph, GroupIndex, Op, Qsa, View};
 use crate::select;
 use crate::types::{DType, EpPart, Outer, Placement, TensorType};
-use attend::{attend, heads_fit};
+use attend::{attend, heads_fit, ssm, ssm_rows};
 pub(crate) use rows::keeps_zero;
 use rows::{mean, mix, row, shift};
 
@@ -165,6 +165,13 @@ pub fn infer(g: &Graph, op: &Op, args: &[&TensorType]) -> Result<TensorType, Typ
                 None => delta(&g.dims, args),
             }
         }
+        Op::Ssm(s) => match s.state {
+            Some(i) => {
+                let kept = g.kept.get(i as usize).ok_or_else(missing)?;
+                ssm_rows(&g.dims, kept, args)
+            }
+            None => ssm(&g.dims, args),
+        },
         Op::GroupIndex(gi) => group_index(g, *gi, args),
         Op::Qsa(q) => qsa(g, q, args),
         Op::Row(r) => row(&g.dims, &r.0, args),

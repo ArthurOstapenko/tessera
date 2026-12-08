@@ -963,6 +963,10 @@ pub(crate) fn retype_node(out: &mut Graph, i: usize) -> Result<(), crate::infer:
         && let Some(k) = d.state
     {
         out.kept[k as usize].placement = out.node(out.nodes[i].args[2]).ty.placement;
+    } else if let Op::Ssm(s) = out.nodes[i].op
+        && let Some(k) = s.state
+    {
+        out.kept[k as usize].placement = out.node(out.nodes[i].args[0]).ty.placement;
     } else if let Op::GroupIndex(gi) = out.nodes[i].op
         && let (Some(rk), Some(gk)) = (gi.raw_state, gi.group_cache)
     {

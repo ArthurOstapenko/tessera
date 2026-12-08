@@ -310,6 +310,28 @@ fn kept_split(
     Ok(shape)
 }
 
+/// Runs a kept-state op on rank `r`.
+#[allow(clippy::too_many_arguments)]
+fn state_op(
+    g: &Graph,
+    sizes: &Sizes,
+    parts: &Parts,
+    store: &mut Store,
+    outs: &[Tensor],
+    r: usize,
+    n: &Node,
+    state: Option<u32>,
+    body: impl FnOnce((usize, &mut [f32])) -> Result<Tensor, Error>,
+) -> Result<Tensor, Error> {
+    if r > 0 && n.ty.placement == Placement::Replicated {
+        return Ok(outs[0].clone());
+    }
+    let idx = state.expect("checked") as usize;
+    let shape = kept_split(g, idx, sizes, parts, r)?;
+    let seqs = shape[0];
+    store.rank(r).state(idx, shape, |s| body((seqs, s)))
+}
+
 /// Rank `r`'s part of a `whole` axis.
 pub(crate) fn part(
     parts: &Parts,
@@ -620,28 +642,22 @@ fn run_on(
                     store.rank(r).append(*i as usize, rows, seqs, ctx)?
                 }
                 Op::Conv(c) if c.state.is_some() => {
-                    if r > 0 && n.ty.placement == Placement::Replicated {
-                        outs[0].clone()
-                    } else {
-                        let idx = c.state.expect("checked") as usize;
-                        let shape = kept_split(g, idx, &sizes, parts, r)?;
-                        let seqs = shape[0];
-                        store.rank(r).state(idx, shape, |s| {
-                            crate::cpu_tree::run_conv(*c, &args, seqs, s)
-                        })?
-                    }
+                    state_op(g, &sizes, parts, store, &outs, r, n, c.state, |s| {
+                        crate::cpu_tree::run_conv(*c, &args, s.0, s.1)
+                    })?
                 }
                 Op::Delta(d) if d.state.is_some() => {
-                    if r > 0 && n.ty.placement == Placement::Replicated {
-                        outs[0].clone()
-                    } else {
-                        let idx = d.state.expect("checked") as usize;
-                        let shape = kept_split(g, idx, &sizes, parts, r)?;
-                        let seqs = shape[0];
-                        store.rank(r).state(idx, shape, |s| {
-                            crate::cpu_tree::run_delta(&num, d, &args, seqs, s)
-                        })?
-                    }
+                    state_op(g, &sizes, parts, store, &outs, r, n, d.state, |s| {
+                        crate::cpu_tree::run_delta(&num, d, &args, s.0, s.1)
+                    })?
+                }
+                Op::Ssm(s) if s.state.is_some() => {
+                    let a = [
+                        args[0], args[1], args[2], args[3], args[4], args[5], args[6],
+                    ];
+                    state_op(g, &sizes, parts, store, &outs, r, n, s.state, |st| {
+                        crate::ssm::ssm_rows(&num, a, st.0, st.1)
+                    })?
                 }
                 Op::GroupIndex(gi) if gi.raw_state.is_some() => {
                     if r > 0 && n.ty.placement == Placement::Replicated {
@@ -914,6 +930,7 @@ impl Context<'_> {
             }
             Op::Conv(c) => cpu::conv(args[0], args[1], c.dilation as usize),
             Op::Delta(d) => cpu::delta(num, d, [args[0], args[1], args[2], args[3], args[4]]),
+            Op::Ssm(_) => crate::ssm::ssm(num, [args[0], args[1], args[2], args[3], args[4]]),
             Op::GroupIndex(gi) => crate::group_index::group_index(
                 *gi,
                 [

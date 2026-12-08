@@ -2,10 +2,11 @@
 
 use crate::dims::Dim;
 use crate::infer::{
-    ErrorKind, TypeError, front, groups, key_lists, need, poly, row_ids, same, same_shape, valued,
+    ErrorKind, TypeError, front, groups, key_lists, need, poly, row_ids, same, same_shape, side,
+    valued,
 };
 use crate::node::Attend;
-use crate::types::{Placement, TensorType};
+use crate::types::{DType, Placement, TensorType};
 
 /// Keys match values, heads group, split by query head.
 pub(crate) fn heads_fit(
@@ -206,4 +207,85 @@ fn per_head(
     need(t.placement == q.placement, ErrorKind::Placement, || {
         format!("{what} {:?} want {:?}", t.placement, q.placement)
     })
+}
+
+/// Selective state-space recurrence over whole sequences.
+pub(crate) fn ssm(dims: &[Dim], a: &[&TensorType]) -> Result<TensorType, TypeError> {
+    let (x, b, c) = (a[0], a[1], a[2]);
+    let fits = [x, b, c].iter().all(|t| t.rank() == 4)
+        && same_shape(dims, &b.shape, &c.shape)?
+        && same_shape(dims, &front(&x.shape, 2), &front(&b.shape, 2))?;
+    need(fits, ErrorKind::Shape, || {
+        format!(
+            "ssm takes [Seqs, Context, Heads, Dim] and [.., Groups, State], got {}, {}, {}",
+            x.shape, b.shape, c.shape
+        )
+    })?;
+    heads_fit(dims, [x, b, c], 2, 2, false)?;
+    ssm_gates(dims, x, [a[3], a[4]], 3)?;
+    Ok(x.clone())
+}
+
+/// Ragged selective state-space recurrence with kept per-slot state.
+pub(crate) fn ssm_rows(
+    dims: &[Dim],
+    kept: &TensorType,
+    a: &[&TensorType],
+) -> Result<TensorType, TypeError> {
+    let (x, b, c) = (a[0], a[1], a[2]);
+    let fits = [x, b, c].iter().all(|t| t.rank() == 3)
+        && kept.rank() == 4
+        && same_shape(dims, &b.shape, &c.shape)?
+        && same(dims, &x.shape.0[0], &b.shape.0[0])?
+        && same(dims, &kept.shape.0[1], &x.shape.0[1])?
+        && same(dims, &kept.shape.0[2], &b.shape.0[2])?
+        && same(dims, &kept.shape.0[3], &x.shape.0[2])?;
+    need(fits, ErrorKind::Shape, || {
+        format!(
+            "ragged ssm takes [Rows, H, P], [Rows, G, N] and [Seqs, H, N, P], got {}, {}, {}, {}",
+            x.shape, b.shape, c.shape, kept.shape
+        )
+    })?;
+    let base = groups(dims, &x.shape.0[1], &b.shape.0[1], "ssm", "group")?;
+    need(
+        x.dtype.is_float() && x.dtype == b.dtype && b.dtype == c.dtype && kept.dtype == DType::F32,
+        ErrorKind::DType,
+        || "ragged ssm needs matching floats and f32 state".into(),
+    )?;
+    let p = [x.placement, b.placement, c.placement, kept.placement];
+    let split = matches!(
+        x.placement,
+        Placement::Split { axis: 1, groups } if p == [Placement::Split { axis: 1, groups }; 4]
+    );
+    let shared = base == Some(1)
+        && matches!(x.placement, Placement::Split { axis: 1, .. })
+        && kept.placement == x.placement
+        && b.placement == Placement::Replicated
+        && c.placement == Placement::Replicated;
+    need(
+        p == [Placement::Replicated; 4] || split || shared,
+        ErrorKind::Placement,
+        || format!("ragged ssm needs whole or head-split tensors, got {p:?}"),
+    )?;
+    ssm_gates(dims, x, [a[3], a[4]], 2)?;
+    row_ids(dims, &x.shape, a[5], a[6])?;
+    Ok(x.clone())
+}
+
+fn ssm_gates(
+    dims: &[Dim],
+    x: &TensorType,
+    gates: [&TensorType; 2],
+    lead: usize,
+) -> Result<(), TypeError> {
+    let base = front(&x.shape, lead);
+    for gate in gates {
+        need(
+            same_shape(dims, &gate.shape, &base)?,
+            ErrorKind::Shape,
+            || format!("ssm gate {} does not match {}", gate.shape, x.shape),
+        )?;
+        side("ssm gates", gate, x.dtype, x.placement)?;
+    }
+    Ok(())
 }

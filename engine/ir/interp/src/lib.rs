@@ -20,6 +20,9 @@ mod round_test;
 mod run;
 #[cfg(test)]
 mod run_test;
+mod ssm;
+#[cfg(test)]
+mod ssm_test;
 mod tensor;
 
 pub use fold::fold;

@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use tessera_graph::{
     Attend, Composite, Delta, Dim, DimName, Entry, EntryKind, Graph, GroupIndex, Mask, Node,
-    NodeId, Numerics, Op, Output, PathSeg, Port, Qsa, Region, Role, Select, Size, TensorType,
+    NodeId, Numerics, Op, Output, PathSeg, Port, Qsa, Region, Role, Select, Size, Ssm, TensorType,
     Weight, infer, verify,
 };
 
@@ -284,6 +284,26 @@ impl Model {
             op,
             &[q, k, v, decay, rate, slots, positions, parents],
         )
+    }
+
+    /// Selective state-space recurrence with log decays and step sizes.
+    pub fn ssm(&self, [x, b, c]: [&Tensor; 3], [decay, dt]: [&Tensor; 2]) -> Tensor {
+        let op = Op::Ssm(Ssm { state: None });
+        push(&self.g, op, &[x, b, c, decay, dt])
+    }
+
+    /// Ragged selective state-space recurrence updating kept state per slot.
+    pub fn ssm_rows(
+        &self,
+        state: &Kept,
+        [x, b, c]: [&Tensor; 3],
+        [decay, dt]: [&Tensor; 2],
+        [slots, positions]: [&Tensor; 2],
+    ) -> Tensor {
+        let op = Op::Ssm(Ssm {
+            state: Some(state.0),
+        });
+        push(&self.g, op, &[x, b, c, decay, dt, slots, positions])
     }
 
     /// Compressed group DSA indexer over whole sequences.

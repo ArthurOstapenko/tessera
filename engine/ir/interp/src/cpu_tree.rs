@@ -5,7 +5,7 @@ use crate::{Error, Tensor};
 use std::borrow::Cow;
 use tessera_graph::{Bf16, Conv, DType, Delta, F16, Numerics};
 
-fn f32_cow<'a>(t: &'a Tensor) -> Result<Cow<'a, [f32]>, Error> {
+pub(crate) fn f32_cow<'a>(t: &'a Tensor) -> Result<Cow<'a, [f32]>, Error> {
     if t.dtype() == DType::F32 {
         Ok(Cow::Borrowed(t.floats()?))
     } else {

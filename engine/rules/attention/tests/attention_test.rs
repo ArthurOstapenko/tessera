@@ -854,3 +854,60 @@ fn splice(t: &Tensor, head: &[f32]) -> Vec<f32> {
     out[..head.len()].copy_from_slice(head);
     out
 }
+
+/// CPU `ssm` and `ssm_rows` match the reference interpreter.
+#[test]
+fn cpu_ssm_matches_interp() {
+    let whole = graphs::ssm_scan(&graphs::SsmScan {
+        seqs: 2,
+        context: 12,
+        max_rows: None,
+        heads: 4,
+        groups: 2,
+        state_dim: 8,
+        head_dim: 4,
+    });
+    let ragged = graphs::ssm_scan(&graphs::SsmScan {
+        seqs: 2,
+        context: 0,
+        max_rows: Some(8),
+        heads: 4,
+        groups: 2,
+        state_dim: 8,
+        head_dim: 4,
+    });
+    let mut draws = Noise(19);
+    let native = Settings {
+        backend: Pick::Cpu,
+        ..host()
+    };
+    let device = Device::guess(&native);
+    let ins = [
+        noise(vec![2, 6, 4, 4], &mut draws),
+        noise(vec![2, 6, 2, 8], &mut draws),
+        noise(vec![2, 6, 2, 8], &mut draws),
+        Tensor::f32(vec![2, 6, 4], vec![-0.25; 48]),
+        Tensor::f32(vec![2, 6, 4], vec![0.35; 48]),
+    ];
+    let want = run(&whole, &[], 0, &ins).unwrap();
+    let plan = lower(&whole, 0, &[(Seqs, 2), (Context, 6)], &device).unwrap();
+    assert_eq!(plan.steps[0].kernel.name(), "cpu_ssm");
+    let got = step_plan(&mut None, plan, &native, &ins);
+    assert!(max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap()) < 1e-5);
+
+    let r_ins = [
+        noise(vec![4, 4, 4], &mut draws),
+        noise(vec![4, 2, 8], &mut draws),
+        noise(vec![4, 2, 8], &mut draws),
+        Tensor::f32(vec![4, 4], vec![-0.25; 16]),
+        Tensor::f32(vec![4, 4], vec![0.35; 16]),
+        Tensor::u32(vec![4], vec![0, 0, 1, 0]),
+        Tensor::u32(vec![4], vec![0, 1, 0, 2]),
+    ];
+    let mut store = Store::default();
+    let want_r = run_kept(&ragged, &[], &mut store, 0, &r_ins).unwrap();
+    let plan_r = lower(&ragged, 0, &[(Seqs, 2), (Rows, 4)], &device).unwrap();
+    assert_eq!(plan_r.steps[0].kernel.name(), "cpu_ssm_rows");
+    let got_r = step_plan(&mut None, plan_r, &native, &r_ins);
+    assert!(max_abs_diff(got_r.floats().unwrap(), want_r[0].floats().unwrap()) < 1e-5);
+}

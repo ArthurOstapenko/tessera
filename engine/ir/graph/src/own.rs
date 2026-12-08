@@ -75,24 +75,18 @@ fn can_own_attn(g: &Graph, r: &Region) -> bool {
                     return false;
                 }
             }
-            Op::Conv(c) if c.state.is_some() => {
-                let k = c.state.expect("checked") as usize;
-                if g.kept[k].placement != Placement::Replicated {
-                    return false;
-                }
-            }
-            Op::Delta(d) if d.state.is_some() => {
-                let k = d.state.expect("checked") as usize;
-                if g.kept[k].placement != Placement::Replicated {
-                    return false;
-                }
-            }
             Op::GroupIndex(gi) if gi.raw_state.is_some() => {
                 let rk = gi.raw_state.expect("checked") as usize;
                 let gk = gi.group_cache.expect("checked") as usize;
                 if g.kept[rk].placement != Placement::Replicated
                     || g.kept[gk].placement != Placement::Replicated
                 {
+                    return false;
+                }
+            }
+            op if op.facts().state.is_some() => {
+                let k = op.facts().state.expect("checked") as usize;
+                if g.kept[k].placement != Placement::Replicated {
                     return false;
                 }
             }

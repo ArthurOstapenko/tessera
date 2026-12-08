@@ -220,6 +220,15 @@ pub struct Delta {
     pub tree: bool,
 }
 
+/// Selective state-space recurrence. Each head keeps a state.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Ssm {
+    /// Kept state `[Seqs, Heads, StateDim, HeadDim]`, for ragged rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<u32>,
+}
+
 /// Compressed group DSA indexer pooling `ratio` tokens per group.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]

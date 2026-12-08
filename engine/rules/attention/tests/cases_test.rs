@@ -13,6 +13,7 @@ tessera_rule_cases::cases_test!(
         "indexer",
         "join_rope",
         "mla_kv_scatter",
-        "qsa"
+        "qsa",
+        "ssm"
     ]
 );

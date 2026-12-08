@@ -26,7 +26,7 @@ pub use infer::{ErrorKind, TypeError, infer};
 pub use json::{FormatError, VERSION};
 pub use node::{
     Act, Attend, CalibTap, Composite, Conv, Delta, Entry, EntryKind, Graph, GroupIndex, Mask, Node,
-    NodeId, Op, Output, Pairs, PathSeg, Port, Qsa, QsaMrope, Region, Role, Row, Select, View,
+    NodeId, Op, Output, Pairs, PathSeg, Port, Qsa, QsaMrope, Region, Role, Row, Select, Ssm, View,
     Weight, erf,
 };
 pub use numerics::{Math, Numerics, Order, sums_ranks};

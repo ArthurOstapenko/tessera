@@ -1,7 +1,7 @@
 //! Ops: one table row each, with their facts.
 
 use crate::dims::{DimExpr, Shape};
-use crate::node::{Attend, Conv, Delta, GroupIndex, Mask, Qsa, Row, Select, View};
+use crate::node::{Attend, Conv, Delta, GroupIndex, Mask, Qsa, Row, Select, Ssm, View};
 use crate::stages::{Pin, Stage};
 use crate::types::DType;
 use serde::{Deserialize, Serialize};
@@ -82,6 +82,13 @@ ops! {
         args: 5 + 2 * usize::from(d.state.is_some()) + usize::from(d.tree),
         reduces: true,
         state: d.state,
+        pin: Pin::Attention,
+    }
+    /// Inputs, state projections, log decays and step sizes.
+    Ssm(s: Ssm) => {
+        args: 5 + 2 * usize::from(s.state.is_some()),
+        reduces: true,
+        state: s.state,
         pin: Pin::Attention,
     }
     /// Block-compressed sparse attention indexer.
@@ -167,6 +174,7 @@ impl Op {
             | Op::Matmul
             | Op::Attend(_)
             | Op::Delta(_)
+            | Op::Ssm(_)
             | Op::Qsa(_)
             | Op::Conv(_)
             | Op::Mask(_)

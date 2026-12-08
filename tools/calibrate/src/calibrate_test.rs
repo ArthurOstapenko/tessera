@@ -43,19 +43,17 @@ fn grid_reaches_rules() {
         "qsa",
         "resid_gate",
         "rms_gather_mix",
+        "ssm",
         "stacked_fused",
     ];
-    let mut missed = Vec::new();
-    for rule in rules().iter() {
-        // CPU and backend-only rules need matching hardware.
-        let hardware = rule.name.starts_with("cpu_") || !rule.propose.lacks().is_empty();
-        if hardware || unmatched.contains(&rule.name) {
-            continue;
-        }
-        if !timed.iter().any(|(step, _)| step.rule == rule.name) {
-            missed.push(rule.name);
-        }
-    }
+    // CPU and backend-only rules need matching hardware.
+    let missed: Vec<_> = rules()
+        .iter()
+        .filter(|r| !r.name.starts_with("cpu_") && r.propose.lacks().is_empty())
+        .filter(|r| !unmatched.contains(&r.name))
+        .filter(|r| !timed.iter().any(|(step, _)| step.rule == r.name))
+        .map(|r| r.name)
+        .collect();
     let on = &device.platform.backend;
     assert!(missed.is_empty(), "the grid on {on} never ran {missed:?}");
     // Everything is known now, so a second pass times nothing.
