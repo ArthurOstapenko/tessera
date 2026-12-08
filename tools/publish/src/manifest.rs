@@ -46,7 +46,18 @@ pub(crate) fn manifest(meta: &Meta, out: &Out, owners: &Owners, rel: &Release) -
     let mut doc = Table::new();
     doc.insert("package".into(), package.into());
     let mut target = Table::new();
-    if matches!(out.kind, Kind::Bin | Kind::Lint) {
+    if out.kind == Kind::Lint
+        && let Some(plan) = &out.shards
+    {
+        let mut bins = Vec::with_capacity(plan.shards.len());
+        for sh in &plan.shards {
+            let mut entry = Table::new();
+            entry.insert("name".into(), sh.name.clone().into());
+            entry.insert("path".into(), sh.file.clone().into());
+            bins.push(Value::from(entry));
+        }
+        doc.insert("bin".into(), Value::Array(bins));
+    } else if matches!(out.kind, Kind::Bin | Kind::Lint) {
         let bins = [crate::plan::BIN].map(|name| {
             let mut target = Table::new();
             target.insert("name".into(), name.into());
@@ -86,7 +97,7 @@ pub(crate) fn manifest(meta: &Meta, out: &Out, owners: &Owners, rel: &Release) -
     // `dep:` names only dependencies that stay optional.
     let kept = |e: &String| e.strip_prefix("dep:").is_none_or(|d| optional.contains(d));
     let (features, gone) = features(meta, out, owners);
-    let features: Table = features
+    let mut features: Table = features
         .into_iter()
         .map(|(f, e)| {
             (
@@ -95,6 +106,13 @@ pub(crate) fn manifest(meta: &Meta, out: &Out, owners: &Owners, rel: &Release) -
             )
         })
         .collect();
+    if let Some(plan) = &out.shards {
+        for sh in &plan.shards {
+            if let Some(feat) = &sh.test_feature {
+                features.insert(feat.clone(), Value::Array(Vec::new()));
+            }
+        }
+    }
     doc.insert("features".into(), features.into());
     if !gone.is_empty() {
         // The code keeps its `cfg(feature = ...)` for the left-out features.

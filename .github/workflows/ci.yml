@@ -274,10 +274,10 @@ jobs:
     name: features (${{ matrix.features }})
     needs: changes
     if: needs.changes.outputs.build == 'true' && needs.changes.outputs.features == 'true' && github.event_name != 'merge_group'
-    # The org's build-pool runners for this org's branches: cuda, rocm, and combined
-    # main legs peak at ~3.5 GiB (large tier), none at ~1.8 GiB (medium tier).
+    # The org's build-pool runners for this org's branches: every leg runs
+    # clippy on the merged tessera-engine crate (large tier).
     # A fork's code runs on a hosted runner instead.
-    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && fromJSON(matrix.features == 'none' && '["cpu","x64","md"]' || '["cpu","x64","lg"]') || 'ubuntu-latest' }}
+    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && fromJSON('["cpu","x64","lg"]') || 'ubuntu-latest' }}
     strategy:
       fail-fast: false
       matrix:
@@ -285,6 +285,8 @@ jobs:
     env:
       # The pod gets at least 4 CPUs, but nproc shows the host's cores.
       CARGO_BUILD_JOBS: 4
+      # Return freed jemalloc arenas promptly in rustc and clippy-driver.
+      _RJEM_MALLOC_CONF: dirty_decay_ms:0,muzzy_decay_ms:0
     steps:
       - uses: actions/checkout@v4
         with:

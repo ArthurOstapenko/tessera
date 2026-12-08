@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use crate::Result;
 use crate::meta::{Meta, Package};
+use crate::shard::ShardPlan;
 
 pub(crate) const ENGINE: &str = "tessera-engine";
 pub(crate) const FRONTEND: &str = "tessera-frontend";
@@ -29,7 +30,7 @@ pub(crate) enum Kind {
 }
 
 /// The kind of a member's root file.
-#[derive(PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Role {
     Lib,
     /// A binary or example, whose `main` is a `dead_code` root.
@@ -48,6 +49,8 @@ pub(crate) struct Out {
     pub names: BTreeMap<String, String>,
     /// A member whose items the root re-exports.
     pub glob: Option<String>,
+    /// Downward-closed shard plan for lint binaries.
+    pub shards: Option<ShardPlan>,
 }
 
 /// A workspace crate inside a published crate.
@@ -164,6 +167,7 @@ pub(crate) fn single(meta: &Meta, p: usize, kind: Kind, names: BTreeMap<String, 
         members: vec![member],
         names,
         glob: None,
+        shards: None,
     }
 }
 
@@ -206,5 +210,6 @@ fn merged(meta: &Meta, name: &str, pkgs: &[usize], top: &str) -> Result<Out> {
         members,
         names,
         glob,
+        shards: None,
     })
 }

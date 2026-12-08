@@ -109,7 +109,7 @@ pub(crate) fn emit(
     }
     write_included(out, &included, keep)?;
     if out.kind == Kind::Lint {
-        lint::write(meta, &dir, &mod_items(&mods, lint::LIBS)?, keep)?;
+        lint::write(meta, out, &dir, &mods, keep)?;
         lint::write_sources(meta, out, &dir, keep)?;
     } else if !mods.is_empty() {
         write_root(out, &mods, &dir.join("src/lib.rs"), keep)?;
@@ -636,11 +636,12 @@ fn member_mod(m: &Member, to: &Path) -> std::result::Result<Option<Mod>, String>
     }
     let root = to.join(&m.root);
     let rel = root.strip_prefix("src").map_err(|e| e.to_string())?;
-    Ok(Some((
-        m.module.clone(),
-        rel.to_path_buf(),
-        m.role == Role::Test,
-    )))
+    Ok(Some(Mod {
+        name: m.module.clone(),
+        path: rel.to_path_buf(),
+        pkg: m.pkg,
+        role: m.role,
+    }))
 }
 
 fn write_included(
@@ -656,6 +657,7 @@ fn write_included(
                 names: &out.names,
                 dir: "",
                 include: &none,
+                test_feature: None,
             };
             let text = rewrite(&fs::read_to_string(src)?, &moves)
                 .map_err(|e| format!("{}: {e}", src.display()))?;
@@ -706,11 +708,18 @@ impl RewriteCtx<'_> {
     ) -> std::result::Result<crate::rewrite::Rewritten, String> {
         let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
         let include = |old: &str| self.moved(path, to, old, included, extra_rs);
+        let test_feature = self
+            .out
+            .shards
+            .as_ref()
+            .and_then(|s| s.pkg_feature.get(&self.pkg))
+            .map(String::as_str);
         let moves = Moves {
             module: self.module,
             names: &self.out.names,
             dir: self.manifest_rel,
             include: &include,
+            test_feature,
         };
         rewrite_all(&text, &moves).map_err(|e| format!("{}: {e}", path.display()))
     }
@@ -843,16 +852,22 @@ pub(crate) fn append_exports(text: &mut String, names: &BTreeSet<String>) {
     text.push('\n');
 }
 
-/// A member's module name, root under `src`, and test-only flag.
-type Mod = (String, PathBuf, bool);
+/// A member's module name, root under `src`, package and role.
+#[derive(Clone)]
+pub(crate) struct Mod {
+    pub name: String,
+    pub path: PathBuf,
+    pub pkg: usize,
+    pub role: Role,
+}
 
 /// One `pub mod` per member, with paths under `src/<under>`.
-fn mod_items(mods: &[Mod], under: &str) -> Result<Vec<TokenStream>> {
+pub(crate) fn mod_items(mods: &[Mod], under: &str) -> Result<Vec<TokenStream>> {
     let mut items = Vec::new();
-    for (name, path, test) in mods {
-        let ident = format_ident!("{name}");
-        let path = path.strip_prefix(under)?.to_string_lossy().into_owned();
-        let cfg = test.then(|| quote! { #[cfg(test)] });
+    for m in mods {
+        let ident = format_ident!("{}", m.name);
+        let path = m.path.strip_prefix(under)?.to_string_lossy().into_owned();
+        let cfg = (m.role == Role::Test).then(|| quote! { #[cfg(test)] });
         items.push(quote! {
             #cfg
             #[doc(hidden)]

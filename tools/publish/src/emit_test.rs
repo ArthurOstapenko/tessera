@@ -143,14 +143,15 @@ fn main() {
         ],
         names: BTreeMap::from([("demo".into(), "crate::merged::demo".into())]),
         glob: None,
+        shards: None,
     };
 
     let res = emit_members(&meta, &out, &out_dir, None).unwrap();
     let lib_entry = res[0].entry.as_ref().unwrap();
     let bin_entry = res[1].entry.as_ref().unwrap();
-    assert_eq!(lib_entry.1, Path::new("merged/demo/src/lib.rs"));
+    assert_eq!(lib_entry.path, Path::new("merged/demo/src/lib.rs"));
     assert_eq!(
-        bin_entry.1,
+        bin_entry.path,
         Path::new("merged/demo_bin_tool/src/bin/tool.rs")
     );
     let lib_shared = fs::read_to_string(out_dir.join("src/merged/demo/src/shared.rs")).unwrap();
@@ -171,14 +172,26 @@ fn lint_matches_legacy() {
     let meta = load(&ws).unwrap();
     let outs = lint::plan(&meta).unwrap();
     let out = outs.iter().find(|o| o.kind == Kind::Lint).unwrap();
+    let plan = out.shards.as_ref().unwrap();
+    assert!(plan.shards.len() > 1);
+    let mut owned = BTreeSet::new();
+    for sh in &plan.shards {
+        for &p in &sh.owners {
+            assert!(owned.insert(p), "duplicate owner pkg {p}");
+            assert!(sh.pkgs.contains(&p));
+        }
+    }
+    let want_pkgs: BTreeSet<usize> = out.members.iter().map(|m| m.pkg).collect();
+    assert_eq!(owned, want_pkgs);
+
     let tmp = TempDir::new("legacy");
     let out_dir = tmp.0.join(&out.name);
     let results = emit_members(&meta, out, &out_dir, None).unwrap();
 
     for res in &results {
         let m = &out.members[res.index];
-        let (_, rel_root, _) = res.entry.as_ref().unwrap();
-        let emitted_root = out_dir.join("src").join(rel_root);
+        let entry = res.entry.as_ref().unwrap();
+        let emitted_root = out_dir.join("src").join(&entry.path);
         let member_dir = emitted_root
             .to_str()
             .unwrap()
@@ -215,11 +228,17 @@ fn legacy_rewrite(meta: &Meta, out: &Out, m: &Member, dir: &Path) -> BTreeMap<Pa
                 .join(target.strip_prefix(&meta.workspace_root).ok()?);
             Some(relative(to.parent()?, &copy))
         };
+        let test_feature = out
+            .shards
+            .as_ref()
+            .and_then(|s| s.pkg_feature.get(&m.pkg))
+            .map(String::as_str);
         let moves = Moves {
             module: &module,
             names: &out.names,
             dir: &manifest_rel,
             include: &include,
+            test_feature,
         };
         let mut rew = rewrite_all(&text, &moves).unwrap();
         if m.role == Role::Lib {

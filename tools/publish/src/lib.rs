@@ -7,6 +7,7 @@ mod manifest;
 mod meta;
 mod plan;
 mod rewrite;
+mod shard;
 mod tokens;
 
 #[cfg(test)]

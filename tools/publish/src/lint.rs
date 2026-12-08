@@ -3,13 +3,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
 
 use crate::Result;
-use crate::emit::sync_file;
+use crate::emit::{Mod, mod_items, sync_file};
 use crate::meta::Meta;
 use crate::plan::{Kind, Member, Out, Role, lib_name, module, single};
+use crate::shard;
 
 pub(crate) const NAME: &str = "tessera-lint";
 /// The module that holds the members.
@@ -52,14 +52,17 @@ pub(crate) fn plan(meta: &Meta) -> Result<Vec<Out>> {
             outs.push(single(meta, p, Kind::Macro, names.clone()));
         }
     }
-    outs.push(Out {
+    let mut lint_out = Out {
         name: NAME.into(),
         kind: Kind::Lint,
         description: "Every workspace crate, for dead code checks".into(),
         members,
         names,
         glob: None,
-    });
+        shards: None,
+    };
+    lint_out.shards = Some(shard::plan(meta, &lint_out)?);
+    outs.push(lint_out);
     Ok(outs)
 }
 
@@ -108,25 +111,46 @@ pub(crate) fn write_sources(
     Ok(())
 }
 
-/// Writes `src/main.rs` with the member modules, and `build.rs`.
+/// Writes shard roots, `shards.tsv`, and `build.rs`.
 pub(crate) fn write(
     meta: &Meta,
+    out: &Out,
     dir: &Path,
-    items: &[TokenStream],
+    mods: &[Mod],
     keep: &mut BTreeSet<PathBuf>,
 ) -> Result<()> {
     let libs = format_ident!("{LIBS}");
-    // Overrides `-D warnings`. tools/scripts/merged-lint.sh decides.
-    let main = quote! {
-        #![warn(warnings)]
-        mod #libs {
-            #(#items)*
+    let plan = out.shards.as_ref().ok_or("lint crate needs a shard plan")?;
+    let mut rows = String::new();
+    for sh in &plan.shards {
+        let mut kept = Vec::new();
+        for m in mods {
+            if !sh.pkgs.contains(&m.pkg) {
+                continue;
+            }
+            if m.role != Role::Lib && !sh.owners.contains(&m.pkg) {
+                continue;
+            }
+            kept.push(m.clone());
         }
-        fn main() {}
-    };
-    let main_path = dir.join("src/main.rs");
-    sync_file(&main_path, main.to_string().as_bytes())?;
-    keep.insert(main_path);
+        let items = mod_items(&kept, LIBS)?;
+        // Overrides `-D warnings`. tools/scripts/merged-lint.sh decides.
+        let root = quote! {
+            #![warn(warnings)]
+            mod #libs {
+                #(#items)*
+            }
+            fn main() {}
+        };
+        let path = dir.join(&sh.file);
+        sync_file(&path, root.to_string().as_bytes())?;
+        keep.insert(path);
+        let feat = sh.test_feature.as_deref().unwrap_or("");
+        rows.push_str(&format!("{}\t{feat}\n", sh.name));
+    }
+    let shards_path = dir.join("shards.tsv");
+    sync_file(&shards_path, rows.as_bytes())?;
+    keep.insert(shards_path);
     // Cargo sets these only for integration tests.
     let set = "cargo::rustc-env=";
     let mut vars = vec![format!("{set}CARGO_TARGET_TMPDIR=.")];

@@ -13,6 +13,7 @@ fn moved(src: &str, module: &str, dir: &str) -> Rewritten {
         names: &names,
         dir,
         include: &include,
+        test_feature: None,
     };
     rewrite_all(src, &moves).unwrap()
 }
@@ -82,4 +83,29 @@ fn finds_external_submods() {
             (vec![], vec!["mac.rs".into()], true, "in_macro"),
         ]
     );
+}
+
+#[test]
+fn rewrites_positive_cfg_test() {
+    let names = BTreeMap::new();
+    let none = |_: &str| None;
+    let moves = Moves {
+        module: "m",
+        names: &names,
+        dir: "",
+        include: &none,
+        test_feature: Some("__lint_t_0"),
+    };
+    let src = "\
+#[cfg(test)] mod a;
+#[cfg(all(test, target_os = \"linux\"))] mod b;
+#[cfg(not(test))] fn c() {}
+#[cfg(any(test, feature = \"testing\"))] pub mod d;
+#[cfg_attr(not(test), allow(dead_code))] fn e() {}";
+    let got = rewrite_all(src, &moves).unwrap().text;
+    assert!(got.contains("#[cfg(feature = \"__lint_t_0\")] mod a;"));
+    assert!(got.contains("#[cfg(all(feature = \"__lint_t_0\", target_os = \"linux\"))] mod b;"));
+    assert!(got.contains("#[cfg(not(test))] fn c() {}"));
+    assert!(got.contains("#[cfg(any(test, feature = \"testing\"))] pub mod d;"));
+    assert!(got.contains("#[cfg_attr(not(test), allow(dead_code))] fn e() {}"));
 }

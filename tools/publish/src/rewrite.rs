@@ -36,6 +36,8 @@ pub(crate) struct Moves<'a> {
     pub dir: &'a str,
     /// New paths for `include!` files, by their old path.
     pub include: &'a dyn Fn(&str) -> Option<String>,
+    /// Feature replacing positive `#[cfg(test)]` gates in lint shards.
+    pub test_feature: Option<&'a str>,
 }
 
 type Edit = (Range<usize>, String);
@@ -69,6 +71,11 @@ fn rewrite_toks(src: &str, toks: &[Token], moves: &Moves) -> Result<(String, boo
             i = end + 1;
             continue;
         }
+        if let Some((next, edit)) = cfg_test(src, &t, i, moves) {
+            edits.extend(edit);
+            i = next;
+            continue;
+        }
         let edit = if let Some(e) = in_crate(&t, i, moves) {
             uses_crate = true;
             Some(e)
@@ -81,6 +88,53 @@ fn rewrite_toks(src: &str, toks: &[Token], moves: &Moves) -> Result<(String, boo
         i += 1;
     }
     Ok((apply(src, edits)?, uses_crate))
+}
+
+/// Rewrites `#[cfg(test)]` and `#[cfg(all(test, ...))]` to `moves.test_feature`.
+fn cfg_test(src: &str, t: &Cursor, i: usize, m: &Moves) -> Option<(usize, Option<Edit>)> {
+    let feat = m.test_feature?;
+    if !t.punct(i, '#')
+        || t.tok(i + 1) != Some(&Tok::Open)
+        || &src[t.0[i + 1].at.clone()] != "["
+        || !t.is(i + 2, "cfg")
+        || t.tok(i + 3) != Some(&Tok::Open)
+        || &src[t.0[i + 3].at.clone()] != "("
+    {
+        return None;
+    }
+    let attr_end = skip_group(t.0, i + 1);
+    let cfg_end = skip_group(t.0, i + 3);
+    if cfg_end + 1 != attr_end {
+        return None;
+    }
+    let repl = format!("feature = \"{feat}\"");
+    if i + 6 == cfg_end && t.is(i + 4, "test") {
+        return Some((attr_end, Some((t.0[i + 4].at.clone(), repl))));
+    }
+    if t.is(i + 4, "all") && t.tok(i + 5) == Some(&Tok::Open) && &src[t.0[i + 5].at.clone()] == "("
+    {
+        let all_end = skip_group(t.0, i + 5);
+        if all_end + 1 == cfg_end {
+            let mut depth = 0usize;
+            let mut j = i + 6;
+            while j + 1 < all_end {
+                match t.tok(j) {
+                    Some(Tok::Open) => depth += 1,
+                    Some(Tok::Close) => depth = depth.saturating_sub(1),
+                    _ if depth == 0 && t.is(j, "test") => {
+                        let prev_ok = j == i + 6 || t.punct(j - 1, ',');
+                        let next_ok = j + 2 == all_end || t.punct(j + 1, ',');
+                        if prev_ok && next_ok {
+                            return Some((attr_end, Some((t.0[j].at.clone(), repl))));
+                        }
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+        }
+    }
+    None
 }
 
 /// The last token of an alias of a merged crate.
