@@ -388,7 +388,7 @@ impl QHeal {
                         ),
                         None => (
                             format!("dense/exlr8-dense-{layer:03}"),
-                            local.to_string(),
+                            dense.layer_key(layer, local),
                             Kind::Dense(layer),
                         ),
                     }
@@ -597,8 +597,8 @@ fn check_dense(
         return Ok(());
     }
     let (layer, rel_stem) = match kind {
-        Kind::Dense(l) => (Some(l), stem),
-        Kind::Single => {
+        Kind::Dense(l) if !dense.dense_full_names => (Some(l), stem),
+        Kind::Single | Kind::Dense(_) => {
             split_layer(stem, &dense.prefix).map_or((None, stem), |(l, rest)| (Some(l), rest))
         }
         _ => (None, stem),

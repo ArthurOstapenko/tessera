@@ -136,6 +136,7 @@ impl Release {
         let found = self.with(WHOLE, |f| Ok(layer_prefix(f)))?;
         Ok(Dense {
             prefix: named.or(found).unwrap_or_else(|| "model.layers.".into()),
+            dense_full_names: false,
             vocab_prefix: String::new(),
             vocab: Vec::new(),
             single: Some(WHOLE.into()),
@@ -224,10 +225,17 @@ impl Release {
         let single_file = "dense/exlr8-dense";
         let found = self.with(single_file, |f| Ok(layer_prefix(f))).ok();
         let single = found.is_some().then(|| single_file.to_string());
-        let first = "dense/exlr8-dense-000";
+        let first = self
+            .with("dense/exlr8-dense-000", |f| {
+                let p = layer_prefix(f);
+                let l0 = format!("{}0.", p.as_deref().unwrap_or("model.layers."));
+                Ok((p, f.slices().iter().any(|s| s.name.starts_with(&l0))))
+            })
+            .ok();
+        let dense_full_names = single.is_none() && first.as_ref().is_some_and(|x| x.1);
         let prefix = found
             .flatten()
-            .or_else(|| self.with(first, |f| Ok(layer_prefix(f))).ok().flatten())
+            .or_else(|| first.and_then(|x| x.0))
             .unwrap_or_else(|| "model.layers.".into());
         let mut extras = self.extras_in("dense/");
         if let Some(s) = &single {
@@ -236,6 +244,7 @@ impl Release {
         extras.sort();
         Ok(Dense {
             prefix,
+            dense_full_names,
             vocab_prefix: if full_names {
                 String::new()
             } else {
@@ -716,10 +725,17 @@ impl Release {
             if !self.exists(&file) {
                 break;
             }
-            let mut shard = Shard::new(file, format!("{}{layer}.", d.prefix));
+            let mut shard = Shard::new(
+                file,
+                if d.dense_full_names {
+                    String::new()
+                } else {
+                    format!("{}{layer}.", d.prefix)
+                },
+            );
             for ((at, matrix), k) in &d.widths {
                 if *at == layer {
-                    shard.picked.push((matrix.clone(), *k));
+                    shard.picked.push((d.layer_key(layer, matrix), *k));
                 }
             }
             out.push(shard);

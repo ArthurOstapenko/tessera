@@ -87,6 +87,8 @@ impl Shard {
 pub(crate) struct Dense {
     /// Before a layer's index, from the files' `tensor_prefix`.
     pub(crate) prefix: String,
+    /// Whether per-layer dense shards store full HF names (already prefixed).
+    pub(crate) dense_full_names: bool,
     /// Prefix added to unrenamed tensors in `VOCAB`.
     pub(crate) vocab_prefix: String,
     /// Vocabulary file stems and their HF names.
@@ -169,6 +171,7 @@ impl Dense {
     pub(crate) fn empty(prefix: &str) -> Self {
         Self {
             prefix: prefix.into(),
+            dense_full_names: false,
             vocab_prefix: String::new(),
             vocab: Vec::new(),
             single: None,
@@ -179,9 +182,19 @@ impl Dense {
         }
     }
 
+    /// Prefixes `local` when per-layer dense shards store full HF names.
+    pub(crate) fn layer_key(&self, layer: usize, local: &str) -> String {
+        let head = format!("{}{layer}.", self.prefix);
+        if self.dense_full_names && !local.starts_with(&head) {
+            format!("{head}{local}")
+        } else {
+            local.into()
+        }
+    }
+
     /// Layer `layer`'s stored name for `local`, at its picked width.
     pub(crate) fn stored(&self, layer: usize, local: &str) -> String {
-        stored_width(&self.widths, layer, local)
+        self.layer_key(layer, &stored_width(&self.widths, layer, local))
     }
 }
 
