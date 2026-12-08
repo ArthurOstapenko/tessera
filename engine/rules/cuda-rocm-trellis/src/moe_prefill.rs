@@ -2,7 +2,8 @@
 
 use super::moe::{BLOCK, THREADS, group_draft};
 use super::{
-    cast_kernel, dtr_needs, elem, max_tiles, meta_len, mx8_codes, pre_len, pre_needs, sm120,
+    cast_kernel, dtr_needs, elem, is_k2_form, max_tiles, meta_len, mx8_codes, pre_len, pre_needs,
+    sm120,
 };
 use crate::{cuda_rule, f32_only};
 use tessera_graph::Order;
@@ -57,9 +58,16 @@ tessera_registry::knob_table! {
     bm, knob 16..=64, unset;
     min_rows_per_expert = 0, knob 0..=1024;
     down_swizzle = 0, knob 0..=16;
+    mx8_f16 = 0, knob 0..=1;
     min_rows_per_expert = 8, chip "sm_121";
     down_swizzle = 1, chip "sm_121";
     ordered_max_mb = 8, chip "sm_121";
+}
+
+fn pf_mx8_codes(codes: &[(u32, u32)], f16: bool) -> bool {
+    codes
+        .iter()
+        .all(|&(k2, b)| !is_k2_form(k2, b) || (f16 && b == 3 && matches!(k2, 4 | 6 | 8)))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -248,12 +256,15 @@ macro_rules! pf_fast {
 
 type PfFast = ((u32, u32), [[&'static str; 2]; 5], usize);
 
-const PF_FAST: [PfFast; 8] = pf_fast![
+const PF_FAST: [PfFast; 11] = pf_fast![
     (1, 4, "k2_mul1", 1024),
     (1, 6, "k3_mul1", 1536),
     (1, 8, "k4_mul1", 2048),
     (2, 6, "k3", 1536),
     (2, 8, "k4", 2048),
+    (3, 4, "k2_pmul1xf", 1024),
+    (3, 6, "k3_pmul1xf", 1536),
+    (3, 8, "k4_pmul1xf", 2048),
     (4, 4, "k2_pmul1x", 1024),
     (4, 6, "k3_pmul1x", 1536),
     (4, 8, "k4_pmul1x", 2048)
@@ -267,7 +278,7 @@ fn pf_pick(slot: usize, codes: &[(u32, u32)], mx8: bool, bm: usize) -> (&'static
     let pick = |pair: [&'static str; 2]| pair[usize::from(!mx8)];
     let (k2, book) = codes[0];
     let uniform = codes.iter().all(|&c| c == (k2, book));
-    if !mx8_codes(codes) {
+    if !pf_mx8_codes(codes, mx8) {
         let ww = if k2 != 0 && uniform {
             256 * k2 as usize
         } else {
@@ -654,7 +665,10 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         return None;
     }
     let fp8_cost = sm120(&tree.chip);
-    let mx8 = fp8_cost && mx8_codes(&[(m.gk2, m.gbook), (m.uk2, m.ubook), (m.dk2, m.dbook)]);
+    let allow_f16 = tune.mx8_f16() != 0
+        && (m.gbook != 3 && m.ubook != 3 || (m.gk2, m.gbook) == (m.uk2, m.ubook));
+    let codes = [(m.gk2, m.gbook), (m.uk2, m.ubook), (m.dk2, m.dbook)];
+    let mx8 = fp8_cost && pf_mx8_codes(&codes, allow_f16);
 
     let mut prep_flags = bit(m.x_bf16, PF_X_BF16);
     let mut prep_reads = vec![

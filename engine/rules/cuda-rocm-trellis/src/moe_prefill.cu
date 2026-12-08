@@ -32,6 +32,13 @@ using namespace tessera;
 #define PF_FC1_PFX pf_fc1_
 #endif
 #define PF_FC1_NAME(tail) PF_NAME2(PF_FC1_PFX, tail)
+#if defined(PF_ONLY_BOOK) && PF_ONLY_BOOK == 3
+#define PF_PMUL_SFX _pmul1xf
+#define PF_PMUL_BK trellis::BOOK_PMUL1X_F16
+#elif defined(PF_ONLY_BOOK) && PF_ONLY_BOOK == 4
+#define PF_PMUL_SFX _pmul1x
+#define PF_PMUL_BK trellis::BOOK_PMUL1X
+#endif
 #if !defined(PF_FORCE_FP16) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 #define PF_MX8 1
 constexpr u32 PF_TILE = trellis::MX8_TILE;
@@ -95,7 +102,7 @@ static __device__ __forceinline__ void pf_run_mma(
     const u32* wtiles, const u32* btab, u32 j, u32 lane, u32 active_ti,
     const trellis::word_map& wm, float acc[PF_NT][4]) {
 #if PF_MX8
-    if constexpr ((K2 % 2u) == 0u && BOOK != trellis::BOOK_PMUL1X_F16) {
+    if constexpr ((K2 % 2u) == 0u) {
         constexpr u32 K = K2 / 2u;
         #define PF_MM(N) trellis::blk_mma_mx8<K, BOOK, N, false>(wtiles, btab, j, lane, wm, acc)
         if constexpr (PF_NT == 2u) { if (active_ti <= 1u) PF_MM(1u); else PF_MM(2u); }
@@ -588,8 +595,8 @@ PF_FC1_FAST(PF_XFN(PF_FC1_NAME(k3_mul1)), 6u, trellis::BOOK_MUL1, 1536u)
 PF_FC1_FAST(PF_XFN(PF_FC1_NAME(k4_mul1)), 8u, trellis::BOOK_MUL1, 2048u)
 #endif
 #endif
-#if defined(PF_ONLY_BOOK) && PF_ONLY_BOOK == 4
-PF_FC1_FAST(PF_XFN(PF_NAME3(PF_FC1_PFX, PF_NAME2(k, PF_ONLY_K), _pmul1x)), PF_ONLY_K2, trellis::BOOK_PMUL1X, 256u * PF_ONLY_K2)
+#ifdef PF_PMUL_BK
+PF_FC1_FAST(PF_XFN(PF_NAME3(PF_FC1_PFX, PF_NAME2(k, PF_ONLY_K), PF_PMUL_SFX)), PF_ONLY_K2, PF_PMUL_BK, 256u * PF_ONLY_K2)
 #endif
 #if !defined(PF_ONLY_BOOK) || PF_ONLY_BOOK == 0
 #if defined(PF_FUSE_PREP)
@@ -818,8 +825,8 @@ PF_DN_EMIT(k3_mul1, 6u, trellis::BOOK_MUL1, 1536u)
 PF_DN_EMIT(k4_mul1, 8u, trellis::BOOK_MUL1, 2048u)
 #endif
 #endif
-#if defined(PF_ONLY_BOOK) && PF_ONLY_BOOK == 4
-PF_DN_EMITX(PF_NAME3(k, PF_ONLY_K, _pmul1x), PF_ONLY_K2, trellis::BOOK_PMUL1X, 256u * PF_ONLY_K2)
+#ifdef PF_PMUL_BK
+PF_DN_EMITX(PF_NAME3(k, PF_ONLY_K, PF_PMUL_SFX), PF_ONLY_K2, PF_PMUL_BK, 256u * PF_ONLY_K2)
 #endif
 #if !defined(PF_ONLY_BOOK) || PF_ONLY_BOOK == 0
 PF_DN_EMIT_G

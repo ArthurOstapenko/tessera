@@ -115,6 +115,9 @@ TESSERA_FN u32 decode_pair_e4m3(u32 a, u32 b) {
 
 template <u32 BOOK>
 TESSERA_FN u32 decode_state_e4m3(u32 w) {
+    if constexpr (BOOK == BOOK_PMUL1X_F16) {
+        return h2_e4m3x2(fma_f16x2(pmul1x_sums(w), 0x38003800u, 0xE1FEE1FEu));
+    }
     return h2_e4m3x2(decode_state_f16x2<BOOK>(w));
 }
 
@@ -123,7 +126,7 @@ TESSERA_FN void decode_word_e4m3(u32 raw, const word_map& wm, u32& r_lo, u32& r_
     u32 a = __shfl_sync(0xFFFFFFFFu, raw, wm.i0);
     u32 b = (K == 4u) ? raw : __shfl_sync(0xFFFFFFFFu, raw, wm.i1);
     u32 s0 = (K == 4u) ? 20u : wm.sh;
-    if constexpr (e4m3_pair(BOOK)) {
+    if constexpr (e4m3_pair(BOOK) || BOOK == BOOK_PMUL1X_F16) {
         u32 sp = s0 - (4u - K), hi = shf_l(b, a, sp), lo = b << sp;
         r_lo = decode_state_e4m3<BOOK>(word_at<12u>(hi, lo, 0u)) |
                (decode_state_e4m3<BOOK>(word_at<12u>(hi, lo, 2u * K)) << 16u);
@@ -199,7 +202,8 @@ TESSERA_FN void blk_mma_mx8(const u32* wtiles, const u32* btab, u32 j, u32 lane,
                 const u32* tile = btab + ti * MX8_TILE;
                 uint2 b2 = *reinterpret_cast<const uint2*>(tile + p * 64u + (lane << 1u));
                 u32 fb[2] = {b2.x, b2.y};
-                mma_mx8_bt(acc[ti], fa, fb, 127u, sb4[q], u16(p), u16(t_i));
+                constexpr u32 SA = (BOOK == BOOK_PMUL1X_F16) ? 128u : 127u;
+                mma_mx8_bt(acc[ti], fa, fb, SA, sb4[q], u16(p), u16(t_i));
             }
         }
     }

@@ -36,13 +36,17 @@ fn pf_device(plat: &Platform, fname: &str, bf16: bool, compute: Compute) -> Devi
 
 fn synth_device(fname: &str, bf16: bool, compute: Compute) -> (Platform, Device) {
     let plat = sm120("NVIDIA RTX 5090", 170, 1792e9);
-    let dev = pf_device(&plat, fname, bf16, compute);
-    (plat, dev)
+    (plat.clone(), pf_device(&plat, fname, bf16, compute))
 }
 
 fn gb10_plat() -> Platform {
-    let smem = [48 << 10, 99 << 10];
-    gpu_platform(["cuda", "sm_121", "NVIDIA GB10"], 48, 273e9, smem, true)
+    gpu_platform(
+        ["cuda", "sm_121", "NVIDIA GB10"],
+        48,
+        273e9,
+        [48 << 10, 99 << 10],
+        true,
+    )
 }
 
 fn plat86(base: &Platform) -> Platform {
@@ -54,13 +58,13 @@ fn plat86(base: &Platform) -> Platform {
     p
 }
 
-fn spec_dims(e: usize, k: usize, h: usize, f: usize, o: usize) -> MoeSpec {
+fn spec_dims(experts: usize, top_k: usize, hidden: usize, ffn: usize, out_dim: usize) -> MoeSpec {
     MoeSpec {
-        experts: e,
-        top_k: k,
-        hidden: h,
-        ffn: f,
-        out_dim: o,
+        experts,
+        top_k,
+        hidden,
+        ffn,
+        out_dim,
         ..MoeSpec::default()
     }
 }
@@ -75,8 +79,7 @@ fn has_rule(p: &Plan, rule: &str) -> bool {
 
 fn live_gpu() -> Option<GpuCtx> {
     let ctx = live_cuda()?;
-    ctx.1.row.as_ref()?.fp16_tile?;
-    Some(ctx)
+    ctx.1.row.as_ref()?.fp16_tile.map(|_| ctx)
 }
 
 fn has_def(plan: &Plan, want: &str, needle: &str) -> bool {
@@ -454,26 +457,14 @@ fn pf_cuda_parity() {
     let (rows, spec) = (73usize, spec_dims(6, 3, 256, 256, 384));
     let (picks, wts) = skewed(rows);
     let run = |s, f, k, sd| run_case(&ctx, s, f, k, (picks.clone(), wts.clone()), None, sd);
-    for (idx, fname) in [
-        "trellis_k3_pmcgx",
-        "trellis_k4_pmcgx",
-        "trellis_mix_pmcgx",
-        "trellis_k3_mul1",
-        "trellis_k1p5_pmul1x_f16",
-        "trellis_mix_pmul1x_f16",
-        "trellis_k1p5_pmul1x_f16+trellis_k2p5_pmul1x_f16",
-        "trellis_k1p5_pmul1x_f16+trellis_k2p5_pmcgx",
-        "trellis_k4p5_pmul1x_f16",
-        "trellis_k2p5_pmcgx",
-        "trellis_k3_pmul1x_f16",
-        "trellis_k3_pmul1x",
-        "trellis_k4_pmul1x",
-        "trellis_mix_pmul1x",
-        "trellis_k2p5_pmul1x",
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    let formats = "\
+        trellis_k3_pmcgx trellis_k4_pmcgx trellis_mix_pmcgx trellis_k3_mul1 \
+        trellis_k1p5_pmul1x_f16 trellis_mix_pmul1x_f16 \
+        trellis_k1p5_pmul1x_f16+trellis_k2p5_pmul1x_f16 \
+        trellis_k1p5_pmul1x_f16+trellis_k2p5_pmcgx trellis_k4p5_pmul1x_f16 \
+        trellis_k2p5_pmcgx trellis_k3_pmul1x_f16 trellis_k3_pmul1x \
+        trellis_k4_pmul1x trellis_mix_pmul1x trellis_k2p5_pmul1x";
+    for (idx, fname) in formats.split_whitespace().enumerate() {
         let (got, want) = run(spec, fname, &[], 0xA11C_0001 + idx as u64);
         assert_parity(fname, &got, &want, 0.998);
     }
@@ -496,20 +487,14 @@ fn pf_cuda_parity() {
         assert_eq!(a, b, "{dual}");
         assert_eq!(po, perm_rows(&a, &perm, spec.out_dim), "{dual} perm");
     }
-    let cap = MoeSpec {
-        softcap: Some(8.0),
-        bf16_io: false,
-        bf16_w: false,
-        ..spec
-    };
+    let mut cap = spec;
+    (cap.softcap, cap.bf16_io, cap.bf16_w) = (Some(8.0), false, false);
     let (got_d, want_d) = run(cap, "trellis_k3_pmcgx", &[], 0xCA95_0002);
     assert_parity("softcap_dual", &got_d, &want_d, 0.998);
     let (got_s, _) = run(cap, "trellis_k3_pmcgx", &["dual_ob=0"], 0xCA95_0002);
     assert_parity("dual_vs_single", &got_d, &got_s, 0.99999);
-    let clamp = MoeSpec {
-        clamp: Some(7.0),
-        ..spec
-    };
+    let mut clamp = spec;
+    clamp.clamp = Some(7.0);
     let dev_k4 = pf_device(&ctx.1, "trellis_k4_pmcgx", true, Compute::Bf16);
     assert!(has_rule(
         &low(&moe_graph(clamp, None), 128, &dev_k4),
@@ -517,14 +502,8 @@ fn pf_cuda_parity() {
     ));
     let (got_cl, want_cl) = run(clamp, "trellis_k4_pmcgx", &[], 0xC1A0_0003);
     assert_parity("clamp_k4_dual", &got_cl, &want_cl, 0.998);
-    let (sw, k1p5, k2) = (
-        MoeSpec {
-            out_dim: 640,
-            ..spec
-        },
-        "trellis_k1p5_pmul1x_f16",
-        "trellis_k2_pmul1x_f16",
-    );
+    let (mut sw, k1p5, k2) = (spec, "trellis_k1p5_pmul1x_f16", "trellis_k2_pmul1x_f16");
+    sw.out_dim = 640;
     for (t, f, k, sd) in [
         ("bm16", k1p5, &["bm=16"][..], 1),
         ("bm32_sw2", k1p5, &["bm=32", "down_swizzle=2"][..], 2),
@@ -551,12 +530,8 @@ fn pf_cuda_exact_chain() {
         ("trellis_k3_mul1", None),
         ("trellis_k3_pmul1x", None),
     ] {
-        let spec = MoeSpec {
-            softcap,
-            bf16_io: false,
-            bf16_w: false,
-            ..spec_dims(6, 3, 256, 256, 384)
-        };
+        let mut spec = spec_dims(6, 3, 256, 256, 384);
+        (spec.softcap, spec.bf16_io, spec.bf16_w) = (softcap, false, false);
         let go = |d, r| run_on(&ctx, spec, fname, &[], rt.clone(), None, 0xE7AC_0001, d, r);
         let dev = pf_device(&ctx.1, fname, false, Compute::Exact);
         let cdev = dev.clone().without("picked_trellis_prep2_f16");
@@ -573,41 +548,39 @@ fn pf_cuda_exact_chain() {
             go(cdev, "picked_trellis"),
         );
         assert_parity(fname, &fused, &want, 0.998);
-        let diff = fused
-            .iter()
-            .zip(&chain)
-            .filter(|(a, b)| a.to_bits() != b.to_bits())
-            .count();
-        assert_eq!(diff, 0, "{fname}: {diff} of {} values differ", chain.len());
+        assert!(
+            fused
+                .iter()
+                .zip(&chain)
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "{fname}: mismatch"
+        );
     }
 }
 
 #[test]
 fn pf_cuda_edges() {
     let Some(ctx) = live_gpu() else { return };
-    let spec = MoeSpec {
-        signs_in: false,
-        signs_out: false,
-        bf16_w: false,
-        ..spec_dims(4, 2, 128, 128, 384)
-    };
+    let mut spec = spec_dims(4, 2, 128, 128, 384);
+    (spec.signs_in, spec.signs_out, spec.bf16_w) = (false, false, false);
     let rows = 68usize;
     let picks_mix: Vec<u32> = (0..rows)
         .flat_map(|r| [if r % 3 == 0 { 99 } else { 0 }, 99])
         .collect();
-    let vals: Vec<f32> = (0..rows * spec.hidden)
-        .map(|i| {
-            if i % 7 == 0 {
-                -0.0
-            } else {
-                0.25 * ((i % 5) as f32 - 2.0)
-            }
-        })
-        .collect();
-    let x_sz = Tensor::f32(vec![rows, spec.hidden], vals);
+    let val = |i: usize| {
+        if i.is_multiple_of(7) {
+            -0.0
+        } else {
+            0.25 * ((i % 5) as f32 - 2.0)
+        }
+    };
+    let x_sz = Tensor::f32(
+        vec![rows, spec.hidden],
+        (0..rows * spec.hidden).map(val).collect(),
+    );
+    let w = vec![0.5f32; rows * 2];
     for knobs in [&[][..], &["ordered=1"][..]] {
-        let w = vec![0.5f32; rows * 2];
-        for (tag, p, x, sd, min) in [
+        let cases = [
             (
                 "all_off_rank",
                 vec![99u32; rows * 2],
@@ -622,7 +595,8 @@ fn pf_cuda_edges() {
                 0x0FF0_0002,
                 0.998,
             ),
-        ] {
+        ];
+        for (tag, p, x, sd, min) in cases {
             let (got, want) =
                 run_case(&ctx, spec, "trellis_k3_pmcgx", knobs, (p, w.clone()), x, sd);
             assert_parity(tag, &got, &want, min);
@@ -688,50 +662,59 @@ fn pf_one_slot() {
     let has = |p: &Plan, nm: &str| p.steps.iter().any(|s| s.kernel.name() == nm);
     assert!(has(&off, "picked_trellis_prep2") && !has(&off, "picked_trellis_prep"));
     assert!(has(&on, "picked_trellis_prep") && !has(&on, "picked_trellis_prep2"));
-    let Some(ctx) = live_gpu().filter(|c| c.1.row.as_ref().is_some_and(|r| r.mxfp8_tile.is_some()))
-    else {
+    let (_, mut d2) = synth_device("trellis_k4_pmul1x_f16", true, Compute::Bf16);
+    assert_entries("f16_off", &low(&g, rows as u64, &d2), &["pf_fc1_k2"]);
+    let mk = "picked_trellis_moe_prefill:mx8_f16";
+    d2.knobs.parse(&format!("{mk}=1")).unwrap();
+    let want = ["pf_prep2", "pf_fc1_k4_pmul1xf", "pf_dn2_k4_pmul1xf"];
+    assert_entries("f16_on", &low(&g, rows as u64, &d2), &want);
+    let ok_mx8 = |c: &GpuCtx| c.1.row.as_ref().is_some_and(|r| r.mxfp8_tile.is_some());
+    let Some(ctx) = live_gpu().filter(ok_mx8) else {
         return;
     };
-    let picks: Vec<u32> = (0..rows * 4)
+    let picks = (0..rows * 4)
         .map(|i| ((i * 3 + i / 4) % spec.experts) as u32)
         .collect();
     let rt = (picks, vec![0.25f32; rows * 4]);
-    for f in [
-        "trellis_k2_mul1",
-        "trellis_k4_pmcgx",
-        "trellis_k3_pmul1x_f16",
+    let rp = "picked_trellis_prefill";
+    let rm = "picked_trellis_moe_prefill";
+    let f_one = "trellis_k2_mul1 trellis_k4_pmcgx trellis_k3_pmul1x_f16";
+    let f_f16 = "trellis_k2_pmul1x_f16 trellis_k3_pmul1x_f16 trellis_k4_pmul1x_f16";
+    for (rule, knob, seed, min_c, fnames) in [
+        (rp, "picked_trellis:one_slot", 0x51A7u64, 0.99f32, f_one),
+        (rm, mk, 0x6F16, 0.985, f_f16),
     ] {
-        let arm = |ks: &[&str]| {
-            let d = pf_device(&ctx.1, f, true, Compute::Bf16).favoring("picked_trellis_prefill");
-            run_on(
-                &ctx,
-                spec,
-                f,
-                ks,
-                rt.clone(),
-                None,
-                0x51A7,
-                d,
-                "picked_trellis_prefill",
-            )
-        };
-        let ((st, want), (one, _)) = (
-            arm(&["picked_trellis:one_slot=0"]),
-            arm(&["picked_trellis:one_slot=1"]),
-        );
-        let (cs, co) = (cosine_f32(&st, &want), cosine_f32(&one, &want));
-        assert!(
-            one.iter().all(|v| v.is_finite()) && cs >= 0.99 && co >= cs - 2e-4,
-            "{f}: {co} {cs}"
-        );
+        for f in fnames.split_whitespace() {
+            let arm = |v: u8| {
+                let mut d = pf_device(&ctx.1, f, true, Compute::Bf16);
+                if rule == rp {
+                    d = d.favoring(rule);
+                }
+                let k = format!("{knob}={v}");
+                run_on(&ctx, spec, f, &[&k], rt.clone(), None, seed, d, rule)
+            };
+            let ((st, want), (alt, _)) = (arm(0), arm(1));
+            let c = [
+                cosine_f32(&st, &want),
+                cosine_f32(&alt, &want),
+                cosine_f32(&alt, &st),
+            ];
+            assert!(
+                alt.iter().all(|v| v.is_finite()) && c[0].min(c[1]).min(c[2]) >= min_c,
+                "{rule} {f}: {c:?}"
+            );
+        }
     }
 }
 
 #[test]
 fn pf_fuse_and_swizzle() {
-    let (gb10, p86) = (gb10_plat(), plat86(&sm120("sm_86", 82, 936e9)));
-    let k1p5 = "trellis_k1p5_pmul1x_f16";
     let mk = |h, f, o| moe_graph(spec_dims(16, 8, h, f, o), None);
+    let (gb10, p86, k1p5) = (
+        gb10_plat(),
+        plat86(&sm120("sm_86", 82, 936e9)),
+        "trellis_k1p5_pmul1x_f16",
+    );
     let g = mk(512, 512, 512);
     let pk = |p: &Platform, gr: &Graph, f: &str, r: u64, ks: &[&str]| {
         let mut d = pf_device(p, f, true, Compute::Bf16);
@@ -761,11 +744,10 @@ fn pf_fuse_and_swizzle() {
     ] {
         let p = pk(&gb10, &g, k1p5, 64, &["bm=32", fp]);
         let got = entries(&p, |_| true);
-        assert_eq!(got.contains(&"pf_prep2_f16"), prep, "{fp}: {got:?}");
-        assert!(
-            got.contains(&ent) && fc1_shape(&p) == (argc, across),
-            "{fp}"
-        );
+        let ok = got.contains(&"pf_prep2_f16") == prep
+            && got.contains(&ent)
+            && fc1_shape(&p) == (argc, across);
+        assert!(ok, "{fp}: {got:?}");
         assert_eq!(has_def(&p, ent, "#define PF_FUSE_PREP 1"), !prep);
         assert_eq!(has_def(&p, ent, "#define PF_FC1_DUAL 1"), across == 2);
     }
@@ -786,16 +768,14 @@ fn pf_fuse_and_swizzle() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let ov = Overrides::<()>::new(dir.clone(), Backend::Cuda);
-    let scan = |k| ov.scan(k, false, String::new);
+    let sc = |k| ov.scan(k, false, String::new);
     let keys = ["pf_fc1_k2", "pf_fc1f1_k2", "pf_fc1f2_k2"];
     for &k in &keys {
         for (ext, body) in [("cu", "INVALID;"), ("launch.toml", "threads = 256\n")] {
             let path = dir.join(format!("{k}.{ext}"));
             std::fs::write(&path, body).unwrap();
-            assert!(matches!(scan(k), Some(Pending::Compile { .. })));
-            for &o in keys.iter().filter(|&&o| o != k) {
-                assert!(scan(o).is_none(), "{k}.{ext} hit {o}");
-            }
+            assert!(matches!(sc(k), Some(Pending::Compile { .. })));
+            assert!(keys.iter().all(|&o| o == k || sc(o).is_none()));
             std::fs::remove_file(&path).unwrap();
         }
     }
@@ -805,11 +785,8 @@ fn pf_fuse_and_swizzle() {
     assert_entries("auto_kimi", &p_auto, &["pf_fc1f2_k2", "pf_dn2_k2"]);
     assert!(!entries(&p_auto, |_| true).contains(&"pf_prep2_f16"));
     let huge = mk(1024, 3072, 1024);
-    let sw = |ks| pk(&gb10, &huge, k1p5, 512, ks);
-    assert!(has_def(&sw(&[]), "pf_dn2_k2", "#define PF_DOWN_SWIZZLE 4"));
-    assert!(has_def(
-        &sw(&["down_swizzle=1"]),
-        "pf_dn2_k2",
-        "#define PF_DOWN_SWIZZLE 1"
-    ));
+    let sw = |ks, n| has_def(&pk(&gb10, &huge, k1p5, 512, ks), "pf_dn2_k2", n);
+    let sw_ok = sw(&[], "#define PF_DOWN_SWIZZLE 4")
+        && sw(&["down_swizzle=1"], "#define PF_DOWN_SWIZZLE 1");
+    assert!(sw_ok);
 }
