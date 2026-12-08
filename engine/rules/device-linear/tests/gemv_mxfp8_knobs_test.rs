@@ -286,6 +286,10 @@ fn mxfp8_knobs_parity() {
         (768, 256, false, true, 1, 1, 1, 8),
         (256, 128, true, true, 4, 0, 2, 2),
         (1024, 256, false, true, 4, 0, 1, 4),
+        (128, 37, false, false, 4, 1, 2, 4),
+        (384, 37, true, false, 1, 0, 1, 2),
+        (896, 37, false, true, 2, 1, 0, 4),
+        (2688, 257, true, true, 8, 1, 2, 4),
     ];
     for (k, n, x_bf16, y_bf16, warps, pf, lh, unroll) in cases {
         let specs = [

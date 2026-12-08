@@ -240,10 +240,11 @@ fn repacks_head_and_body() {
         Parts::even(6),
         [f("layers"), PathSeg::Index(0), f("mlp"), f("up")],
     );
-    for (h, heads, wh) in [(384, 6, "bf16"), (512, 4, "mxfp8")] {
+    for (h, heads, wh) in [(192, 6, "bf16"), (384, 6, "mxfp8"), (512, 4, "mxfp8")] {
         let b = toy_sized(1600, h, heads, 384);
         let out = repack_weights(b, Some("mxfp8"), Some("mxfp8"), &p6, ep).unwrap();
-        assert_eq!(forms(&out, [&head, &up, &dn]), [wh, "mxfp8", "mxfp8"]);
+        let wu = if h >= 256 { "mxfp8" } else { "bf16" };
+        assert_eq!(forms(&out, [&head, &up, &dn]), [wh, wu, "mxfp8"]);
         assert_sharded(&out, &p6, ep, &[&head, &up, &dn]);
     }
     // Uneven parts fit mxfp8_body but not int4_g32.

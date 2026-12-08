@@ -522,7 +522,7 @@ fn propose_hc_up(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Dr
 
 fn propose_mm_k32(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let site = match_matmul(tree, at, "mxfp8", 32)?;
-    if site.k.is_multiple_of(256) {
+    if site.k.is_multiple_of(256) || (site.m == 1 && site.k >= 640 && site.k.is_multiple_of(128)) {
         return None;
     }
     check_bounds(site.m, site.n, site.k, 1)?;

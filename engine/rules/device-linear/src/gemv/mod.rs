@@ -490,8 +490,8 @@ fn cuda_kind(tree: &Tree, mat: T, n: usize, k: usize) -> Option<Result<GemvPick,
         // A part trip leaves warp lanes idle: lanes is faster.
         "bf16" if k.is_multiple_of(8) => return None,
         "bf16" => return Some(Err(format!("k={k} is not a multiple of 8 for bf16"))),
-        "mxfp8" if k.is_multiple_of(256) => GemvKind::Mxfp8,
-        "mxfp8" => return Some(Err(format!("k={k} is not a multiple of 256 for mxfp8"))),
+        "mxfp8" if k.is_multiple_of(128) => GemvKind::Mxfp8,
+        "mxfp8" => return Some(Err(format!("k={k} is not a multiple of 128 for mxfp8"))),
         "int4_g32" if k.is_multiple_of(256) && n.is_multiple_of(2) => GemvKind::Int4,
         "int4_g32" if !k.is_multiple_of(256) => {
             return Some(Err(format!("k={k} is not a multiple of 256 for int4_g32")));

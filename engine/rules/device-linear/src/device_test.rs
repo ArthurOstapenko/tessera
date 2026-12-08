@@ -191,12 +191,12 @@ fn lowering_report_diagnostics() {
     let r = exp(&g_ok, 1, &dev);
     assert!(!r.has_fallbacks(), "{}", r.format(10));
     assert!(r.warning("--explain-lowering").is_none());
-    let g_unaligned = linear(&rows, 640, 256);
+    let g_unaligned = linear(&rows, 608, 256);
     let r = exp(&g_unaligned, 1, &dev_of(cuda, mxfp8));
     assert!(r.has_fallbacks());
     let msg = r.format(10);
     assert!(
-        msg.contains("fast_gemv") && msg.contains("k=640 is not a multiple of 256"),
+        msg.contains("fast_gemv") && msg.contains("k=608 is not a multiple of 128"),
         "{msg}"
     );
     let warn = r.warning("--explain-lowering").expect("warning");

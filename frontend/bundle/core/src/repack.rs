@@ -236,7 +236,7 @@ fn weight_repack(form: &str) -> Result<Repack, Failure> {
 fn head_repack(form: &str) -> Result<Repack, Failure> {
     match form {
         "int4_g32" => Repack::int4_g32().ok_or("int4_g32 weight form unavailable".into()),
-        "mxfp8" => Repack::mxfp8().ok_or("mxfp8 weight form unavailable".into()),
+        "mxfp8" => Repack::mxfp8_body().ok_or("mxfp8 weight form unavailable".into()),
         "ec_mxfp8" => Repack::ec_mxfp8().ok_or("ec_mxfp8 weight form unavailable".into()),
         other => {
             let form = named(other)
