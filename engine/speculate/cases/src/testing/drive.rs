@@ -4,6 +4,7 @@ use super::build::Drafters;
 use super::case::{Ask, Case, Kind, Len, Mode, Side};
 use super::spec_events;
 use std::sync::mpsc::{Receiver, channel};
+use tessera_engine::testing::{collect_ids, req};
 use tessera_engine::{Engine, Event, Request};
 use tessera_engine_hooks::Sink;
 use tessera_speculate::{
@@ -21,7 +22,7 @@ trait Solo {
 }
 
 /// A speculator that runs many requests in rounds.
-trait Many {
+pub trait Many {
     fn put(&mut self, r: Request, sink: Sink);
     fn round(&mut self) -> bool;
     fn keep(&mut self);
@@ -245,6 +246,43 @@ pub fn drive(
         }
     }
     out
+}
+
+/// A sink that sends each event to the receiver.
+pub fn sink() -> (Sink, Receiver<Event>) {
+    let (tx, rx) = channel();
+    (Box::new(move |e| tx.send(e).is_ok()), rx)
+}
+
+/// Submits `reqs` together, steps until idle, and gives each answer.
+pub fn run_all(b: &mut dyn Many, reqs: Vec<Request>) -> Vec<Vec<Event>> {
+    let mut rxs = Vec::new();
+    for r in reqs {
+        let (s, rx) = sink();
+        b.put(r, s);
+        rxs.push(rx);
+    }
+    while b.round() {}
+    rxs.into_iter().map(|rx| rx.try_iter().collect()).collect()
+}
+
+/// Runs `reqs` one after another and gives each answer.
+pub fn run_each(b: &mut dyn Many, reqs: Vec<Request>) -> Vec<Vec<Event>> {
+    let mut out = Vec::new();
+    for r in reqs {
+        out.extend(run_all(b, vec![r]));
+    }
+    out
+}
+
+/// Each prompt as a request.
+pub fn asks<P: AsRef<[u32]>>(prompts: &[(P, usize)]) -> Vec<Request> {
+    prompts.iter().map(|(p, n)| req(p.as_ref(), *n)).collect()
+}
+
+/// The token ids of each answer.
+pub fn ids_of(answers: &[Vec<Event>]) -> Vec<Vec<u32>> {
+    answers.iter().map(|a| collect_ids(a)).collect()
 }
 
 /// A copy of `r` with a fresh guide for `ask`.

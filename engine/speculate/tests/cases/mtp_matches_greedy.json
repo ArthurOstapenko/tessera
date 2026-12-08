@@ -18,7 +18,11 @@
     "depths": [1, 2, 3],
     "modes": ["single"],
     "side": {"chunk": {"rows": 2}},
-    "asks": [{"prompt": [3, 9, 4, 11], "max_tokens": 8}]
+    "asks": [
+      {"prompt": [3, 9, 4, 11], "max_tokens": 8},
+      {"prompt": [2, 5, 1, 8, 3, 6, 4], "max_tokens": 1},
+      {"prompt": [2, 5, 1, 8, 3, 6, 4], "max_tokens": 6}
+    ]
   },
   {
     "name": "indexed",

@@ -1,14 +1,14 @@
 //! Host `Role::Ple` DFlash/DSpark GPU, TP, and DualSpeculate parity tests.
 
-use crate::testing::{dspark_cfg, spec_events};
+use crate::testing::{dspark_cfg, open_mtp, spec_events, stored};
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
 use tessera_engine::comm::{Error as CommError, Transport};
 use tessera_engine::testing::{
-    collect_ids, gen_ids, host_settings, loopback_links, open_ranked_target, open_target, req,
-    two_place,
+    collect_ids, float_weights, gen_ids, host_settings, loopback_links, open_ranked_target,
+    open_target, req, two_place,
 };
 use tessera_engine::{Event, Recipe};
 use tessera_graph::DimName::{Context, Picks, Rows, Segments, Seqs};
@@ -25,7 +25,7 @@ use tessera_trace::Norm;
 pub fn host_embed_tp_dual() {
     use tessera_engine_hooks::{PleConfig, PleRowFormat, PleStore};
     use tessera_models::mtp;
-    use tessera_speculate::{DualSpeculate, MtpDrafter};
+    use tessera_speculate::DualSpeculate;
 
     let mut t_cfg = mla::Config::deepseek_small();
     (
@@ -74,7 +74,7 @@ pub fn host_embed_tp_dual() {
         pins: Pins::default().activations(BF16_FORM),
         ..Recipe::default()
     };
-    let dw_load: Vec<Weight> = dw.iter().cloned().map(Weight::Floats).collect();
+    let dw_load = stored(&dw);
     let prompt = [3u32, 7, 1, 9, 4, 2];
     let want_ids = gen_ids(
         &mut open_target(&t_graph, &t_weights, 32, &host_settings()),
@@ -124,9 +124,7 @@ pub fn host_embed_tp_dual() {
     dh.set_ple(PleStore::open(ple_cfg.clone()).unwrap())
         .unwrap();
     dh.load(&dw_load[1..]).unwrap();
-    let mut mtp_dr = MtpDrafter::open(m_graph, 32, &Recipe::default(), &hs).unwrap();
-    let mw: Vec<Weight> = m_weights.into_iter().map(Weight::Floats).collect();
-    mtp_dr.load(&mw).unwrap();
+    let mut mtp_dr = open_mtp(&m_graph, &m_weights, 32, &hs);
     let (dual_ids, _) = spec_events(|e| {
         DualSpeculate::new(&mut target, &mut dh, &mut mtp_dr, 2)
             .unwrap()
@@ -175,10 +173,7 @@ pub fn host_embed_tp_dual() {
         );
         let h1 = std::thread::spawn(move || {
             let [ts, ds] = Drafter::share_transport(Box::new(s1));
-            let tw_w: Vec<Weight> = weights(&tg1, &mut Noise(71))
-                .into_iter()
-                .map(Weight::Floats)
-                .collect();
+            let tw_w = float_weights(&tg1, 71);
             let mut te = open_ranked_target(tg1, 32, &hs1, two_place(false), (ts, c1), &tw_w);
             let mut dr = Drafter::open_ranked(
                 if host_mode { gh1 } else { gd1.clone() },
@@ -206,17 +201,15 @@ pub fn host_embed_tp_dual() {
                 if bad_rank1 {
                     std::fs::write(&bad_path, []).unwrap();
                 }
-                let lw: Vec<Weight> = d_w.into_iter().skip(1).map(Weight::Floats).collect();
-                dr.load(&lw).unwrap();
+                dr.load(&stored(&d_w[1..])).unwrap();
             } else {
-                let lw: Vec<Weight> = d_w.into_iter().map(Weight::Floats).collect();
-                dr.load(&lw).unwrap();
+                dr.load(&stored(&d_w)).unwrap();
             }
             Speculate::new(&mut te, &mut dr).unwrap().follow()
         });
         let [ts0, ds0] = Drafter::share_transport(Box::new(s0));
         let ds_ex = Arc::new(AtomicUsize::new(0));
-        let tw_w: Vec<Weight> = t_weights.iter().cloned().map(Weight::Floats).collect();
+        let tw_w = stored(&t_weights);
         let mut te0 =
             open_ranked_target(t_graph.clone(), 32, &hs, two_place(false), (ts0, c0), &tw_w);
         let mut dr0 = Drafter::open_ranked(

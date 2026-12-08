@@ -1,6 +1,6 @@
 //! Tests for deterministic SpecLen and dual-drafter decoding.
 
-use crate::testing::{open_drafter, open_mtp, target_spec};
+use crate::testing::{asks, ids_of, open_drafter, open_mtp, run_all, target_spec};
 use tessera_engine::qwen4_exp;
 use tessera_engine::testing::{
     collect_ids, gen_ids, host_settings, open_target, ple_table, req, row, step_feeds,
@@ -211,20 +211,11 @@ fn stateful_batch_sampled() {
             te.set_ple(PleStore::open(ple.clone()).unwrap());
             let mut dr = open_drafter(&d_graph, &dw, 32, 4, 0, &settings);
             let mut batch = BatchDFlash::new(&mut te, &mut dr).unwrap();
-            let mut rxs = Vec::new();
-            for &(p, max) in prompts {
-                let (tx, rx) = std::sync::mpsc::channel();
-                let r = Request {
-                    sampling: sampled,
-                    ..req(p, max)
-                };
-                batch.submit(r, Box::new(move |ev| tx.send(ev).is_ok()));
-                rxs.push(rx);
-            }
-            while batch.step().unwrap() {}
-            rxs.into_iter()
-                .map(|r| collect_ids(&r.try_iter().collect::<Vec<_>>()))
-                .collect::<Vec<_>>()
+            let reqs = asks(prompts).into_iter().map(|r| Request {
+                sampling: sampled,
+                ..r
+            });
+            ids_of(&run_all(&mut batch, reqs.collect()))
         };
         let a = run_sampled();
         assert_eq!(a, run_sampled());

@@ -4,16 +4,17 @@ mod common;
 mod dflash_batch;
 
 use common::{
-    check_sharded_head, collect_ids, dflash2_cfg, dim_max, dspark_cfg, gen_ids, host_settings,
-    kept_count, kfly_cfg, loopback_links, open_drafter, open_engine, open_target, open_tp_dflash,
-    plan_gathers, req, spec_events, target_spec,
+    asks, check_sharded_head, collect_ids, dflash2_cfg, dim_max, dspark_cfg, gen_ids,
+    host_settings, ids_of, kept_count, kfly_cfg, loopback_links, open_drafter, open_engine,
+    open_target, open_tp_dflash, plan_gathers, req, run_all, run_each, sink, spec_events,
+    target_spec,
 };
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
 use tessera_engine::comm::{Error as CommError, Sockets, Transport};
-use tessera_engine::{Engine, Event, Reason, Recipe, Request, ThinkLimit};
+use tessera_engine::{Event, Reason, Recipe, Request, ThinkLimit};
 use tessera_engine_hooks::open_rank;
 use tessera_graph::DimName::{Context, Embedding, Picks, Rows, Segments, Seqs, Vocab};
 use tessera_graph::{Graph, Parts, PathSeg, Role};
@@ -24,7 +25,7 @@ use tessera_models::decoder::{Config, stepper};
 use tessera_models::dflash;
 use tessera_models::shared::Swiglu;
 use tessera_run_device::testing::runs;
-use tessera_speculate::{BatchDFlash, Drafter, Speculate};
+use tessera_speculate::Speculate;
 use tessera_testkit::{Noise, weights};
 use tessera_trace::Norm;
 
@@ -42,6 +43,25 @@ fn kfly_reads_config() {
     let mut k = tessera_models::keys::Keys::new(std::slice::from_ref(&o));
     let kcfg = dflash::Config::read(&mut k, &spec, 1, 24);
     assert_eq!(kcfg.bridge, kfly_cfg(&spec, 24).bridge);
+}
+
+/// Asserts `got` is near `want`, with tolerance scaled past 1.
+fn assert_close(got: &Tensor, want: &Tensor, tol: f32) {
+    for (a, b) in got.floats().unwrap().iter().zip(want.floats().unwrap()) {
+        assert!((a - b).abs() < tol * b.abs().max(1.0), "{a} vs {b}");
+    }
+}
+
+/// A rotated DFlash2 drafter config with 128-wide heads.
+fn rotated_cfg() -> dflash::Config {
+    let mut rot_cfg = dflash2_cfg(&target_spec(32, 256, 2, false), 24);
+    rot_cfg.stack.head_dim = 128;
+    rot_cfg.stack.ffn = 256;
+    rot_cfg.conv = Some(dflash::ConvConfig {
+        taps: 2,
+        group_size: 16,
+    });
+    rot_cfg
 }
 
 fn toy_feeds(tap_w: usize) -> Vec<Tensor> {
@@ -66,14 +86,7 @@ fn verify_local_topk(g: &Graph, seed: u64, k: usize, selector: bool) {
     let w = weights(g, &mut Noise(seed));
     let feeds = toy_feeds(tap_w);
     let (want, got) = check_sharded_head(g, &sharded, &w, &feeds);
-    for (a, b) in got[1]
-        .floats()
-        .unwrap()
-        .iter()
-        .zip(want[1].floats().unwrap())
-    {
-        assert!((a - b).abs() < 1e-3 * b.abs().max(1.0), "{a} vs {b}");
-    }
+    assert_close(&got[1], &want[1], 1e-3);
     let wants = match selector {
         true => Wants::roles(&sharded, 0, &[Role::Candidates, Role::Taps]),
         false => Wants::role(&sharded, 0, Role::Tokens),
@@ -120,14 +133,7 @@ fn tp_drafter_matches_one() {
     let d4_w = weights(&d4_g, &mut Noise(79));
     let d4_feeds = toy_feeds(d4_tap_w);
     let (d4_want, d4_got) = check_sharded_head(&d4_g, &d4_sharded, &d4_w, &d4_feeds);
-    for (a, b) in d4_got[1]
-        .floats()
-        .unwrap()
-        .iter()
-        .zip(d4_want[1].floats().unwrap())
-    {
-        assert!((a - b).abs() < 1e-3 * b.abs().max(1.0), "{a} vs {b}");
-    }
+    assert_close(&d4_got[1], &d4_want[1], 1e-3);
     let d4_gathers = plan_gathers(
         &d4_sharded,
         &parts,
@@ -161,14 +167,7 @@ fn tp_drafter_matches_one() {
         .unwrap();
     assert!(w2.ty.placement != tessera_graph::Placement::Replicated);
 
-    let rot_spec = target_spec(32, 256, 2, false);
-    let mut rot_cfg = dflash2_cfg(&rot_spec, 24);
-    rot_cfg.stack.head_dim = 128;
-    rot_cfg.stack.ffn = 256;
-    rot_cfg.conv = Some(dflash::ConvConfig {
-        taps: 2,
-        group_size: 16,
-    });
+    let mut rot_cfg = rotated_cfg();
     for causal in [false, true] {
         rot_cfg.causal = causal;
         let rot_g = dflash::stepper_rotated::<Norm>(&rot_cfg);
@@ -204,15 +203,7 @@ fn tp_drafter_matches_one() {
 
 #[test]
 fn rotated_hadamard_guard() {
-    let rot_spec = target_spec(32, 256, 2, false);
-    let mut rot_cfg = dflash2_cfg(&rot_spec, 24);
-    rot_cfg.stack.head_dim = 128;
-    rot_cfg.stack.ffn = 256;
-    rot_cfg.conv = Some(dflash::ConvConfig {
-        taps: 2,
-        group_size: 16,
-    });
-    let rot_g = dflash::stepper_rotated::<Norm>(&rot_cfg);
+    let rot_g = dflash::stepper_rotated::<Norm>(&rotated_cfg());
     // TP=4 cuts 128-wide Hadamard blocks, leaving weights replicated.
     let sharded =
         tessera_models::dflash_shard::shard(&rot_g, &Parts::even(4), &|_, _, _, count| {
@@ -250,14 +241,7 @@ fn rotated_hadamard_guard() {
     let want = run(&rot_g, &w, 0, &feeds).unwrap();
     let got = run_ranks(&sharded, &w, 0, &feeds, 4).unwrap();
     assert_eq!(got[0].indices().unwrap(), want[0].indices().unwrap());
-    for (a, b) in got[1]
-        .floats()
-        .unwrap()
-        .iter()
-        .zip(want[1].floats().unwrap())
-    {
-        assert!((a - b).abs() < 1e-3 * b.abs().max(1.0), "{a} vs {b}");
-    }
+    assert_close(&got[1], &want[1], 1e-3);
 }
 
 struct Counting(Sockets, Arc<AtomicUsize>);

@@ -3,8 +3,9 @@
 mod common;
 
 use common::{
-    check_sharded_head, collect_ids, dim_max, gen_ids, greedy_answers, host_settings, kept_count,
-    mla_cfg, open_mtp, open_target, plan_gathers, req, spec_events, zero_last,
+    asks, check_sharded_head, collect_ids, dim_max, gen_ids, greedy_answers, host_settings, ids_of,
+    kept_count, mla_cfg, open_mtp, open_target, plan_gathers, req, run_all, sink, spec_events,
+    zero_last,
 };
 use tessera_engine::{Event, Request};
 use tessera_graph::DimName::{Context, Hidden, Picks, Rows, Segments, Seqs, Vocab};
@@ -86,12 +87,12 @@ fn chunked_prefill_interleaves() {
         .unwrap()
         .with_prefill_chunk(3);
     batch.reuse();
-    let (tx0, rx0) = std::sync::mpsc::channel();
-    batch.submit(req(&short, 10), Box::new(move |e| tx0.send(e).is_ok()));
+    let (s0, rx0) = sink();
+    batch.submit(req(&short, 10), s0);
     assert!(batch.step().unwrap());
     let before: Vec<_> = rx0.try_iter().collect();
-    let (tx1, rx1) = std::sync::mpsc::channel();
-    batch.submit(req(&long, 5), Box::new(move |e| tx1.send(e).is_ok()));
+    let (s1, rx1) = sink();
+    batch.submit(req(&long, 5), s1);
     // One step runs one chunk plus active decode.
     assert!(batch.step().unwrap());
     let mid0: Vec<_> = rx0.try_iter().collect();
@@ -111,33 +112,27 @@ fn chunked_prefill_interleaves() {
         (&[1u32, 3, 4, 6, 14, 15][..], 3usize),
     ] {
         let want = gen_ids(&mut baseline, req(prompt, 5));
-        let (tx, rx) = std::sync::mpsc::channel();
-        batch.submit(req(prompt, 5), Box::new(move |e| tx.send(e).is_ok()));
-        while batch.step().unwrap() {}
-        let got: Vec<_> = rx.try_iter().collect();
+        let got = run_all(&mut batch, vec![req(prompt, 5)]).remove(0);
         assert!(kept_count(&got) >= min_kept, "got={got:?}");
         assert_eq!(collect_ids(&got), want);
     }
 }
 
-fn run_batch_seq(
-    batch: &mut BatchMtp<'_>,
-    prompts: &[(Vec<u32>, usize)],
-    want: &[Vec<u32>],
-) -> bool {
-    let mut kept_hit = false;
-    for ((toks, max_tokens), expected) in prompts.iter().zip(want) {
-        let (tx, rx) = std::sync::mpsc::channel();
-        batch.submit(
-            req(toks, *max_tokens),
-            Box::new(move |e| tx.send(e).is_ok()),
-        );
-        while batch.step().unwrap() {}
-        let evs: Vec<_> = rx.try_iter().collect();
-        kept_hit |= kept_count(&evs) > 0;
-        assert_eq!(&collect_ids(&evs), expected);
-    }
-    kept_hit
+/// Head and argmax launches in `prof` on an 80-word vocab.
+fn head_counts(prof: &tessera_run::Profile) -> (u64, u64) {
+    let cnt = |f: fn(&str) -> bool| -> u64 {
+        prof.spent
+            .iter()
+            .filter(|(k, _)| f(k))
+            .map(|(_, v)| v.count)
+            .sum()
+    };
+    let total: u64 = prof.spent.values().map(|v| v.count).sum();
+    assert!(total > 0, "expected profiled kernels");
+    (
+        cnt(|k| k.contains("x80x64")),
+        cnt(|k| k.starts_with("argmax ")),
+    )
 }
 
 #[test]
@@ -170,29 +165,6 @@ fn taps_only_skips_head() {
     let (ts, tv) = count(Wants::role(&tg, 0, Role::Taps));
     let (bs, bv) = count(Wants::roles(&tg, 0, &[Role::Tokens, Role::Taps]));
     assert!(ts < bs && bv && !tv);
-    // Multi-chunk prefill with max_tokens=1 and max_tokens=6 matches baseline.
-    let mut c1 = mla_cfg(false, 16);
-    c1.stack.max_seqs = 2;
-    let g1 = mla::stepper::<mla::Moe>(&c1);
-    let m1 = mtp::stepper::<mla::Moe>(&mtp::config(&c1, false));
-    let (tw, mw, s) = (
-        weights(&g1, &mut Noise(173)),
-        weights(&m1, &mut Noise(179)),
-        host_settings(),
-    );
-    let mut base = open_target(&g1, &tw, 24, &s);
-    let mut target = open_target(&g1, &tw, 24, &s);
-    let mut drafter = open_mtp(&m1, &mw, 24, &s);
-    let prompt = [2u32, 5, 1, 8, 3, 6, 4];
-    let mut sp = MtpSpeculate::new(&mut target, &mut drafter, 2).unwrap();
-    sp = sp.with_prefill_chunk(2);
-    for max_tokens in [1, 6] {
-        let (got, _) = spec_events(|e| sp.generate(req(&prompt, max_tokens), e));
-        assert_eq!(
-            collect_ids(&got),
-            gen_ids(&mut base, req(&prompt, max_tokens))
-        );
-    }
 }
 
 #[test]
@@ -276,24 +248,11 @@ fn glm53_tp4_skips_head() {
     let expected = greedy_answers(&mut base, &[(prompt.clone(), 1)]);
     let mut batch = BatchMtp::new(&mut target, &mut drafter, 2).unwrap();
     batch = batch.with_prefill_chunk(2);
-    run_batch_seq(&mut batch, &[(prompt, 1)], &expected);
+    assert_eq!(ids_of(&run_all(&mut batch, asks(&[(prompt, 1)]))), expected);
     drop(batch);
     let prof = target.take_profile().expect("profile active");
-    let cnt = |f: fn(&str) -> bool| -> u64 {
-        prof.spent
-            .iter()
-            .filter(|(k, _)| f(k))
-            .map(|(_, v)| v.count)
-            .sum()
-    };
     assert_eq!(prof.spent.get("engine: launch").map_or(0, |v| v.count), 4);
-    assert_eq!(
-        (
-            cnt(|k| k.contains("x80x64")),
-            cnt(|k| k.starts_with("argmax "))
-        ),
-        (1, 1)
-    );
+    assert_eq!(head_counts(&prof), (1, 1));
 }
 
 #[test]
@@ -334,35 +293,19 @@ fn mtp_prefill_skips_head() {
     let exp2_2 = greedy_answers(&mut base, &[(prompt2.clone(), 2)]);
     let exp2_6 = greedy_answers(&mut base, &[(prompt2.clone(), 6)]);
 
-    let head_counts = |prof: tessera_run::Profile| {
-        let cnt = |f: fn(&str) -> bool| -> u64 {
-            prof.spent
-                .iter()
-                .filter(|(k, _)| f(k))
-                .map(|(_, v)| v.count)
-                .sum()
-        };
-        let total: u64 = prof.spent.values().map(|v| v.count).sum();
-        assert!(total > 0, "expected drafter prefill kernels");
-        (
-            cnt(|k| k.contains("x80x64")),
-            cnt(|k| k.starts_with("argmax ")),
-        )
-    };
-
     let mut target = open_target(&g1, &tw, 24, &hs);
     let mut drafter = open_mtp(&m1, &mw, 24, &ps);
     let mut batch = BatchMtp::new(&mut target, &mut drafter, 2)
         .unwrap()
         .with_prefill_chunk(2);
-    run_batch_seq(&mut batch, &[(prompt.clone(), 1)], &exp1);
+    assert_eq!(ids_of(&run_all(&mut batch, asks(&[(&prompt, 1)]))), exp1);
     drop(batch);
-    assert_eq!(head_counts(drafter.take_profile().unwrap()), (0, 0));
+    assert_eq!(head_counts(&drafter.take_profile().unwrap()), (0, 0));
 
     let mut batch = BatchMtp::new(&mut target, &mut drafter, 2)
         .unwrap()
         .with_prefill_chunk(2);
-    run_batch_seq(&mut batch, &[(prompt.clone(), 6)], &exp6);
+    assert_eq!(ids_of(&run_all(&mut batch, asks(&[(&prompt, 6)]))), exp6);
     drop(batch);
     let _ = drafter.take_profile();
 
@@ -375,7 +318,7 @@ fn mtp_prefill_skips_head() {
     assert_eq!(collect_ids(&got2), exp2_2[0]);
     drop(sp);
     // Non-final prefill chunks run KV fill only.
-    assert_eq!(head_counts(drafter2.take_profile().unwrap()), (0, 0));
+    assert_eq!(head_counts(&drafter2.take_profile().unwrap()), (0, 0));
 
     let mut sp = MtpSpeculate::new(&mut target2, &mut drafter2, 2)
         .unwrap()

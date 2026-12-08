@@ -1,12 +1,11 @@
 //! End-to-end two-pass causal DSpark cached-KV beam-tree verification harness.
 
-use crate::testing::{spec_events, target_spec};
-use tessera_engine::comm::Transport;
+use super::helpers::{open_dflash_on, open_tp_dflash_on};
+use crate::testing::{spec_events, stored, target_spec};
 use tessera_engine::testing::{
-    collect_ids, float_weights, gen_ids, host_settings, loopback_links, open_ranked_target,
-    open_target, req, two_place,
+    collect_ids, gen_ids, host_settings, loopback_links, open_target, req, two_place,
 };
-use tessera_engine::{Engine, Recipe, Sampling, Settings, Weight};
+use tessera_engine::{Recipe, Sampling, Settings};
 use tessera_graph::Graph;
 use tessera_interp::Tensor;
 use tessera_models::decoder::{Config, stepper};
@@ -36,27 +35,9 @@ fn beam_recipe(passes: usize, width: usize, chain_conf: usize, paged: bool) -> R
 }
 
 fn open_dr(g: &Graph, w: &[Tensor], ctx: usize, recipe: &Recipe, s: &Settings) -> Drafter {
-    let mut dr = Drafter::open(g.clone(), ctx, 4, 0, recipe, s).unwrap();
+    let mut dr = open_dflash_on(g, w, ctx, recipe, s);
     dr.set_causal(true);
-    let ws: Vec<Weight> = w.iter().cloned().map(Weight::Floats).collect();
-    dr.load(&ws).unwrap();
     dr
-}
-
-fn open_tp<C: Transport + 'static>(
-    (tg, ts): (&Graph, u64),
-    (dg, ds): (&Graph, u64),
-    recipe: &Recipe,
-    s: &Settings,
-    (sums, ctl): (Box<dyn Transport>, C),
-) -> (Engine, Drafter) {
-    let [t_sum, d_sum] = Drafter::share_transport(sums);
-    let p = || two_place(false);
-    let te = open_ranked_target(tg.clone(), 48, s, p(), (t_sum, ctl), &float_weights(tg, ts));
-    let mut dr = Drafter::open_ranked(dg.clone(), 48, 4, 0, (recipe, s), p(), d_sum, None).unwrap();
-    dr.set_causal(true);
-    dr.load(&float_weights(dg, ds)).unwrap();
-    (te, dr)
 }
 
 fn sample_req(
@@ -218,8 +199,7 @@ pub fn run_beam_checks() {
     let b2_w = weights(&b2_g, &mut Noise(305));
     let mut dr_b2 = Drafter::open(b2_g, 48, 2, 0, &beam_recipe(2, 2, 1, false), &settings).unwrap();
     dr_b2.set_causal(true);
-    let b2_ws: Vec<Weight> = b2_w.into_iter().map(Weight::Floats).collect();
-    dr_b2.load(&b2_ws).unwrap();
+    dr_b2.load(&stored(&b2_w)).unwrap();
     let mut target = open_target(&t_graph, &t_w, 48, &settings);
     let (got_b2, _) = spec_events(|e| {
         Speculate::new(&mut target, &mut dr_b2)
@@ -270,14 +250,17 @@ pub fn run_beam_checks() {
         settings.clone(),
     );
     let worker = std::thread::spawn(move || {
-        let (mut te, mut dr) = open_tp((&tg1, 301), (&dg1, 303), &r1, &s1, (Box::new(sum1), ctl1));
+        let links = (Box::new(sum1) as _, ctl1);
+        let (mut te, mut dr) =
+            open_tp_dflash_on((&tg1, 301), (&dg1, 303), 48, true, (&r1, &s1), links);
         Speculate::new(&mut te, &mut dr).unwrap().follow().unwrap();
     });
-    let (mut te0, mut dr0) = open_tp(
+    let (mut te0, mut dr0) = open_tp_dflash_on(
         (&t_graph, 301),
         (&d1_graph, 303),
-        &r_seq,
-        &settings,
+        48,
+        true,
+        (&r_seq, &settings),
         (Box::new(sum0), ctl0),
     );
     let (got_tp, _) = spec_events(|e| {

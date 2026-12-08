@@ -4,7 +4,7 @@ use super::*;
 
 #[test]
 fn dflash_sampling_seeded() {
-    let (t_graph, d_graph) = toy_pair(24);
+    let (t_graph, d_graph) = toy_pair(24, None);
     let tw = weights(&t_graph, &mut Noise(113));
     let dw = weights(&d_graph, &mut Noise(127));
     let settings = host_settings();
@@ -58,32 +58,21 @@ fn dflash_sampling_seeded() {
             .count(),
         4
     );
-    let got_tp = with_tp_batch(
-        (&t_graph, &d_graph),
-        24,
-        (113, 127),
-        None,
-        (false, false),
-        |batch| {
-            let (tx, rx) = std::sync::mpsc::channel();
-            batch.submit(
-                Request {
-                    sampling: sampled,
-                    ..req(&prompt, 8)
-                },
-                Box::new(move |e| tx.send(e).is_ok()),
-            );
-            while batch.step().unwrap() {}
-            collect_ids(&rx.try_iter().collect::<Vec<_>>())
-        },
-    );
-    assert_eq!(got_tp, a);
+    let lead = |batch: &mut BatchDFlash<'_>| {
+        let r = Request {
+            sampling: sampled,
+            ..req(&prompt, 8)
+        };
+        ids_of(&run_all(batch, vec![r]))
+    };
+    let got_tp = with_tp_batch((&t_graph, &d_graph), 24, (113, 127), None, lead);
+    assert_eq!(got_tp, [a]);
 }
 
 /// Batched DFlash forces close at the budget, then bans stops.
 #[test]
 fn dflash_holds_think_limit() {
-    let (t_graph, d_graph) = toy_pair(24);
+    let (t_graph, d_graph) = toy_pair(24, None);
     let (tw, dw) = (
         weights(&t_graph, &mut Noise(131)),
         weights(&d_graph, &mut Noise(137)),
@@ -115,13 +104,16 @@ fn dflash_holds_think_limit() {
         open_drafter(&d_graph, &dw, 24, 4, 0, &s),
     );
     let mut batch = BatchDFlash::new(&mut te, &mut dr).unwrap();
-    let got = run_batch(&mut batch, vec![ask(think, &stop), ask(None, &[])]);
+    let got = ids_of(&run_all(
+        &mut batch,
+        vec![ask(think, &stop), ask(None, &[])],
+    ));
     assert_eq!(got, [want, plain]);
 }
 
 #[test]
 fn batch_dflash_packs_prefill() {
-    let (t_graph, d_graph) = toy_pair(32);
+    let (t_graph, d_graph) = toy_pair(32, None);
     let tw = weights(&t_graph, &mut Noise(131));
     let dw = weights(&d_graph, &mut Noise(137));
     let settings = host_settings();
@@ -136,9 +128,9 @@ fn batch_dflash_packs_prefill() {
             .unwrap()
             .with_prefill_chunk(10);
         let mut rxs = Vec::new();
-        for &(p, max) in items {
-            let (tx, rx) = std::sync::mpsc::channel();
-            batch.submit(req(p, max), Box::new(move |e| tx.send(e).is_ok()));
+        for r in asks(items) {
+            let (s, rx) = sink();
+            batch.submit(r, s);
             rxs.push(rx);
         }
         assert!(batch.step().unwrap());
@@ -176,21 +168,11 @@ fn batch_dflash_packs_prefill() {
         ..Default::default()
     };
     let run_sampled = |batch: &mut BatchDFlash<'_>| {
-        let mut chans = Vec::new();
-        for &(p, max) in pair {
-            let (tx, rx) = std::sync::mpsc::channel();
-            let r = Request {
-                sampling: sampled,
-                ..req(p, max)
-            };
-            batch.submit(r, Box::new(move |e| tx.send(e).is_ok()));
-            chans.push(rx);
-        }
-        while batch.step().unwrap() {}
-        chans
-            .into_iter()
-            .map(|r| collect_ids(&r.try_iter().collect::<Vec<_>>()))
-            .collect::<Vec<_>>()
+        let reqs = asks(pair).into_iter().map(|r| Request {
+            sampling: sampled,
+            ..r
+        });
+        ids_of(&run_all(batch, reqs.collect()))
     };
     let mut te = open_target(&t_graph, &tw, 32, &settings);
     let mut dr = open_drafter(&d_graph, &dw, 32, 4, 0, &settings);
@@ -198,14 +180,7 @@ fn batch_dflash_packs_prefill() {
         .unwrap()
         .with_prefill_chunk(10);
     let want_sampled = run_sampled(&mut solo_batch);
-    let got_tp = with_tp_batch(
-        (&t_graph, &d_graph),
-        32,
-        (131, 137),
-        Some(10),
-        (false, false),
-        run_sampled,
-    );
+    let got_tp = with_tp_batch((&t_graph, &d_graph), 32, (131, 137), Some(10), run_sampled);
     assert_eq!(got_tp, want_sampled);
 }
 
@@ -272,19 +247,7 @@ fn batch_dflash2_and_kfly() {
             let mut te = open_target(&t_graph, &tw, 32, &settings);
             let mut dr = open_drafter(&d_graph, &dw, 32, 4, 0, &settings);
             let mut batch = BatchDFlash::new(&mut te, &mut dr).unwrap();
-            let chans: Vec<_> = prompts
-                .iter()
-                .map(|&(p, max)| {
-                    let (tx, rx) = std::sync::mpsc::channel();
-                    batch.submit(req(p, max), Box::new(move |e| tx.send(e).is_ok()));
-                    rx
-                })
-                .collect();
-            while batch.step().unwrap() {}
-            let got: Vec<Vec<u32>> = chans
-                .into_iter()
-                .map(|r| collect_ids(&r.try_iter().collect::<Vec<_>>()))
-                .collect();
+            let got = ids_of(&run_all(&mut batch, asks(prompts)));
             assert_eq!(got, want, "{label}");
             assert!(
                 dr.launches() < solo_launches,
@@ -341,7 +304,13 @@ fn stateful_exact_reuse() {
         for slice in [&prompts[..1], prompts] {
             let mut te = open_engine(&t_graph, &tw, 32, &recipe, &settings);
             let mut dr = open_drafter(&d_graph, &dw, 32, 4, 0, &settings);
-            assert_eq!(run_batch_reqs(&mut te, &mut dr, slice), want[..slice.len()]);
+            let mut batch = BatchDFlash::new(&mut te, &mut dr)
+                .unwrap()
+                .with_prefill_chunk(3);
+            assert_eq!(
+                ids_of(&run_all(&mut batch, asks(slice))),
+                want[..slice.len()]
+            );
         }
         let mut te = open_engine(&t_graph, &tw, 32, &recipe, &settings);
         assert!(te.stateful() && te.exact_tail_reusable());
@@ -425,7 +394,7 @@ fn sampled_tail_split() {
 
 #[test]
 fn batch_dflash_knobs() {
-    let (t_graph, d_graph) = toy_pair(32);
+    let (t_graph, d_graph) = toy_pair(32, None);
     let tw = weights(&t_graph, &mut Noise(83));
     let dw = weights(&d_graph, &mut Noise(89));
     let prompts: &[(&[u32], usize)] = &[(&[2, 5, 1, 7, 3, 4, 6], 6), (&[4, 2, 6], 5)];
@@ -460,16 +429,7 @@ fn batch_dflash_knobs() {
 
 #[test]
 fn sliding_window_matches_solo() {
-    let mut cfg = Config::toy(2, 48);
-    cfg.tied = false;
-    cfg.stack.taps = vec![1, 2];
-    let spec = target_spec(cfg.stack.vocab, cfg.stack.hidden, cfg.stack.layers, false);
-    let mut d_cfg = dflash::Config::toy(&spec, 4, 0, 2, 48);
-    d_cfg.sliding_window = Some(6);
-    let (t_graph, d_graph) = (
-        stepper::<Norm, Swiglu>(&cfg),
-        dflash::stepper::<Norm>(&d_cfg),
-    );
+    let (t_graph, d_graph) = toy_pair(48, Some(6));
     let (tw, dw) = (
         weights(&t_graph, &mut Noise(157)),
         weights(&d_graph, &mut Noise(163)),
@@ -488,17 +448,7 @@ fn sliding_window_matches_solo() {
         let mut batch = BatchDFlash::new(&mut te, &mut dr)
             .unwrap()
             .with_prefill_chunk(chunk);
-        let mut rxs = Vec::new();
-        for &(p, max) in prompts {
-            let (tx, rx) = std::sync::mpsc::channel();
-            batch.submit(req(p, max), Box::new(move |e| tx.send(e).is_ok()));
-            rxs.push(rx);
-        }
-        while batch.step().unwrap() {}
-        let got: Vec<Vec<u32>> = rxs
-            .into_iter()
-            .map(|r| collect_ids(&r.try_iter().collect::<Vec<_>>()))
-            .collect();
+        let got = ids_of(&run_all(&mut batch, asks(prompts)));
         assert_eq!(got, want, "chunk={chunk}");
         let (tap_rows, max_tap_end) = dr.tap_stats();
         assert!(
@@ -574,5 +524,5 @@ fn dflash_qsa_sampling() {
     let mut te = open_target(&t_graph, &tw, 24, &settings);
     let mut dr = open_drafter(&d_graph, &dw, 24, 4, 0, &settings);
     let mut batch = BatchDFlash::new(&mut te, &mut dr).unwrap();
-    assert_eq!(run_batch(&mut batch, vec![ask()]), vec![want]);
+    assert_eq!(ids_of(&run_all(&mut batch, vec![ask()])), vec![want]);
 }

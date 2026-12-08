@@ -10,7 +10,8 @@ use tessera_models::shared::Swiglu;
 use tessera_speculate::{BatchDFlash, Speculate};
 use tessera_speculate_cases::testing::d2d::fast_skip_policy;
 use tessera_speculate_cases::testing::{
-    dflash2_cfg, open_dflash as open_dr, open_tp_pair, spec_events, target_spec,
+    asks, dflash2_cfg, ids_of, open_dflash as open_dr, open_tp_pair, run_all, spec_events,
+    target_spec,
 };
 use tessera_testkit::{Noise, weights};
 use tessera_trace::Norm;
@@ -93,18 +94,7 @@ fn dflash_batch_skip() {
         .map(|&(p, m)| gen_ids(&mut base, req(p, m)))
         .collect();
     let run_checked = |batch: &mut BatchDFlash<'_>, ps: &[(&[u32], usize)], ws: &[Vec<u32>]| {
-        let rxs: Vec<_> = ps
-            .iter()
-            .map(|&(p, m)| {
-                let (tx, rx) = std::sync::mpsc::channel();
-                batch.submit(req(p, m), Box::new(move |e| tx.send(e).is_ok()));
-                rx
-            })
-            .collect();
-        while batch.step().unwrap() {}
-        for (rx, want) in rxs.into_iter().zip(ws) {
-            assert_eq!(&collect_ids(&rx.try_iter().collect::<Vec<_>>()), want);
-        }
+        assert_eq!(ids_of(&run_all(batch, asks(ps))), ws);
     };
     let mut base_c2 = 0u64;
     for (count, d_ctx) in [(1usize, 48usize), (2, 48), (1, 16)] {
@@ -334,24 +324,21 @@ fn dflash_single_metrics() {
 /// Plain `Batch` preemption keeps paused requests counted in `WAITING`.
 #[test]
 fn dflash_preempt_metrics() {
-    use tessera_engine::{Batch, Engine, Event, Fair, Recipe, Settings, Weight};
+    use tessera_engine::testing::open_engine;
+    use tessera_engine::{Batch, Event, Fair, Recipe, Settings};
     use tessera_engine_settings::metrics::{RUNNING, WAITING};
     use tessera_lower::kept;
     use tessera_models::mla;
     let mut cfg = mla::Config::glm53_small();
     cfg.stack.max_context = 32;
     let g = mla::stepper::<mla::RotatedMoe>(&cfg);
-    let ws: Vec<_> = weights(&g, &mut Noise(11))
-        .into_iter()
-        .map(Weight::Floats)
-        .collect();
     let recipe = Recipe {
         kept: &kept::PAGED16,
         kept_rows: Some(32),
         ..Recipe::default()
     };
-    let mut eng = Engine::open(g, 32, &recipe, &Settings::default()).unwrap();
-    eng.load(&ws).unwrap();
+    let ws = weights(&g, &mut Noise(11));
+    let mut eng = open_engine(&g, &ws, 32, &recipe, &Settings::default());
     let mut batch = Batch::new(&mut eng, Box::new(Fair));
     let prompts: [&[u32]; 4] = [
         &[1, 4, 7, 2, 5, 8, 3, 6, 9, 10],

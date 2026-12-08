@@ -1,20 +1,16 @@
 //! End-to-end online TTT drafter head verification harness.
 
-use crate::testing::{spec_events, target_spec};
-use tessera_engine::comm::Transport;
+use super::helpers::{open_dflash_on as open_dr, open_tp_dflash_on};
+use crate::testing::{asks, ids_of, open_mtp, run_all, spec_events, target_spec};
 use tessera_engine::testing::{
-    collect_ids, float_weights, gen_ids, host_settings, loopback_links, open_ranked_target,
-    open_target, req, two_place,
+    collect_ids, gen_ids, host_settings, loopback_links, open_target, req, two_place,
 };
-use tessera_engine::{Engine, Recipe, Sampling, Settings, Weight};
-use tessera_graph::{Graph, PathSeg};
-use tessera_interp::Tensor;
+use tessera_engine::{Engine, Recipe, Sampling};
+use tessera_graph::PathSeg;
 use tessera_models::decoder::{Config, stepper};
 use tessera_models::dflash;
 use tessera_models::shared::Swiglu;
-use tessera_speculate::{
-    BatchDFlash, CostModel, Drafter, DualSpeculate, MtpDrafter, SpecLen, Speculate,
-};
+use tessera_speculate::{BatchDFlash, CostModel, Drafter, DualSpeculate, SpecLen, Speculate};
 use tessera_testkit::{Noise, weights};
 use tessera_trace::Norm;
 
@@ -25,28 +21,6 @@ fn ttt_recipe(lr_bps: usize, every: usize) -> Recipe {
         r.shape.parse(&format!("spec:ttt_every={every}")).unwrap();
     }
     r
-}
-
-fn open_dr(g: &Graph, w: &[Tensor], ctx: usize, recipe: &Recipe, s: &Settings) -> Drafter {
-    let mut dr = Drafter::open(g.clone(), ctx, 4, 0, recipe, s).unwrap();
-    let ws: Vec<Weight> = w.iter().cloned().map(Weight::Floats).collect();
-    dr.load(&ws).unwrap();
-    dr
-}
-
-fn open_tp_ttt<C: Transport + 'static>(
-    (tg, ts): (&Graph, u64),
-    (dg, ds): (&Graph, u64),
-    recipe: &Recipe,
-    s: &Settings,
-    (sums, ctl): (Box<dyn Transport>, C),
-) -> (Engine, Drafter) {
-    let [t_sum, d_sum] = Drafter::share_transport(sums);
-    let p = || two_place(false);
-    let te = open_ranked_target(tg.clone(), 48, s, p(), (t_sum, ctl), &float_weights(tg, ts));
-    let mut dr = Drafter::open_ranked(dg.clone(), 48, 4, 0, (recipe, s), p(), d_sum, None).unwrap();
-    dr.load(&float_weights(dg, ds)).unwrap();
-    (te, dr)
 }
 
 /// Runs solo, sampling, skip, TP=2 batch, and dual TTT checks.
@@ -197,8 +171,9 @@ fn check_batch_tp2() {
             settings.clone(),
         );
         let h = std::thread::spawn(move || {
+            let links = (Box::new(s1) as _, c1);
             let (mut te, mut dr) =
-                open_tp_ttt((&tg_f, 211), (&dg_f, 213), &rf, &sf, (Box::new(s1), c1));
+                open_tp_dflash_on((&tg_f, 211), (&dg_f, 213), 48, false, (&rf, &sf), links);
             if batched {
                 BatchDFlash::new(&mut te, &mut dr)
                     .unwrap()
@@ -208,11 +183,12 @@ fn check_batch_tp2() {
                 Speculate::new(&mut te, &mut dr).unwrap().follow().unwrap();
             }
         });
-        let (mut te, mut dr) = open_tp_ttt(
+        let (mut te, mut dr) = open_tp_dflash_on(
             (&t_graph, 211),
             (&d_graph, 213),
-            &r_on,
-            &settings,
+            48,
+            false,
+            (&r_on, &settings),
             (Box::new(s0), c0),
         );
         assert!(dr.ttt_enabled());
@@ -233,18 +209,7 @@ fn check_batch_tp2() {
         );
         if batched {
             let mut batch = BatchDFlash::new(&mut te, &mut dr).unwrap();
-            let rxs: Vec<_> = prompts
-                .iter()
-                .map(|&(p, m)| {
-                    let (tx, rx) = std::sync::mpsc::channel();
-                    batch.submit(req(p, m), Box::new(move |e| tx.send(e).is_ok()));
-                    rx
-                })
-                .collect();
-            while batch.step().unwrap() {}
-            for (rx, want) in rxs.into_iter().zip(&wants) {
-                assert_eq!(&collect_ids(&rx.try_iter().collect::<Vec<_>>()), want);
-            }
+            assert_eq!(ids_of(&run_all(&mut batch, asks(&prompts))), wants);
         } else {
             let mut spec = Speculate::new(&mut te, &mut dr).unwrap();
             for ((p, m), want) in prompts.iter().zip(&wants) {
@@ -310,18 +275,9 @@ fn check_batch_tp2() {
         let mut batch = BatchDFlash::new(te_m, dr_m)
             .unwrap()
             .with_knobs(|k, n| (k == "spec" && n == "gumbel_coupled").then_some(1));
-        let (tx0, rx0) = std::sync::mpsc::channel();
-        let (tx1, rx1) = std::sync::mpsc::channel();
-        batch.submit(
-            req(prompts[0].0, prompts[0].1),
-            Box::new(move |e| tx0.send(e).is_ok()),
-        );
-        batch.submit(sampled_r(), Box::new(move |e| tx1.send(e).is_ok()));
-        while batch.step().unwrap() {}
-        (
-            collect_ids(&rx0.try_iter().collect::<Vec<_>>()),
-            collect_ids(&rx1.try_iter().collect::<Vec<_>>()),
-        )
+        let reqs = vec![req(prompts[0].0, prompts[0].1), sampled_r()];
+        let mut got = ids_of(&run_all(&mut batch, reqs));
+        (got.remove(0), got.remove(0))
     };
     let (g1, s1) = run_mix(&mut te_m, &mut dr_m);
     assert_eq!(g1, wants[0]);
@@ -354,12 +310,7 @@ fn check_batch_tp2() {
     let mtp_g = tessera_models::mtp::stepper::<tessera_models::mla::Moe>(
         &tessera_models::mtp::config(&dual_cfg, false),
     );
-    let mtp_w: Vec<Weight> = weights(&mtp_g, &mut Noise(229))
-        .into_iter()
-        .map(Weight::Floats)
-        .collect();
-    let mut mtp = MtpDrafter::open(mtp_g, 48, &Recipe::default(), &settings).unwrap();
-    mtp.load(&mtp_w).unwrap();
+    let mut mtp = open_mtp(&mtp_g, &weights(&mtp_g, &mut Noise(229)), 48, &settings);
     let mut te2 = open_target(&dual_t, &dual_tw, 48, &settings);
     let (got_dual, _) = spec_events(|e| {
         DualSpeculate::new(&mut te2, &mut dr1, &mut mtp, 2)

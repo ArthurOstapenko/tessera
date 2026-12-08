@@ -3,22 +3,21 @@
 mod common;
 
 use common::{
-    collect_ids, float_weights, greedy_answers, host_settings, kept_count, loopback_links, mla_cfg,
-    open_target, req, two_place,
+    asks, collect_ids, greedy_answers, host_settings, kept_count, loopback_links, mla_cfg,
+    open_mtp_pair, open_target, req, run_each, sink, ssd_stores, tight_paged,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use tessera_engine::{Engine, Recipe};
+use tessera_engine::Engine;
 use tessera_engine_hooks::lanes::Lanes;
 use tessera_engine_hooks::sample::Sampler;
 use tessera_engine_hooks::{
     Allowed, Edit, Error, Head, Hooks, Kept, Pick, Row, Rules, TapsBuf, VerifyOut, VisualPrompt,
 };
-use tessera_graph::Graph;
 use tessera_lower::Slot;
 use tessera_models::{mla, mtp};
 use tessera_run::{Profile, Run};
-use tessera_speculate::{BatchMtp, Drafter, MtpDrafter};
+use tessera_speculate::BatchMtp;
 use tessera_testkit::{Noise, weights};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -123,30 +122,8 @@ impl Hooks for FaultHooks<'_> {
     }
 }
 
-fn open_pair(
-    (tg, mg, ctx): (Graph, Graph, usize),
-    (r, s): (&Recipe, &tessera_lower::Settings),
-    (tk, mk): (&tessera_kv::KvConfig, &tessera_kv::KvConfig),
-    sum: Box<dyn tessera_engine::comm::Transport>,
-    ctl: Box<dyn tessera_engine::comm::Transport>,
-) -> (Engine, MtpDrafter) {
-    let [ts, ms] = Drafter::share_transport(sum);
-    let (tw, mw) = (float_weights(&tg, 271), float_weights(&mg, 277));
-    let mut te = Engine::open_ranked(tg, ctx, (r, s), two_place(true), ts, ctl).unwrap();
-    te.load(&tw).unwrap();
-    te.set_kv_store(tk).unwrap();
-    let mut dr = MtpDrafter::open_ranked(mg, ctx, (r, s), two_place(true), ms).unwrap();
-    dr.load(&mw).unwrap();
-    dr.set_kv_store(mk).unwrap();
-    (te, dr)
-}
-
 fn run_fault_case(fault: Fault, tag: &str) {
-    let (mut paged, settings) = (Recipe::default(), host_settings());
-    paged.share_kept(1);
-    let page = paged.kept.page().expect("paged layout");
-    paged.share_kept(page * 4);
-    let ctx = page * 3;
+    let ((paged, page, ctx), settings) = (tight_paged(4, 3), host_settings());
     let mut t_cfg = mla_cfg(true, 512);
     (
         t_cfg.stack.vocab,
@@ -157,16 +134,7 @@ fn run_fault_case(fault: Fault, tag: &str) {
         mla::stepper::<mla::Moe>(&t_cfg),
         mtp::stepper::<mla::Moe>(&mtp::config(&t_cfg, true)),
     );
-    let tmp = tessera_testkit::scratch(&format!("{}-{tag}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
-    let mk_cfg = |sub: &str| {
-        let spec = format!(
-            "ssd:{},size=64M,persist=off,keep=all",
-            tmp.join(sub).display()
-        );
-        tessera_kv::KvConfig::parse_all(&[spec], None).unwrap()
-    };
-    let (tk, mk) = (mk_cfg("target"), mk_cfg("mtp"));
+    let (_tmp, tk, mk) = ssd_stores(tag);
     // Seed SSD with `a`, evict RAM, retain partial `a_short`.
     let a: Vec<u32> = (0..(page * 2 + 3) as u32)
         .map(|i| (i * 5 + 1) % 64)
@@ -198,13 +166,10 @@ fn run_fault_case(fault: Fault, tag: &str) {
     let (armed_f, hits_f) = (Arc::clone(&armed), Arc::clone(&hits));
     let clean = |l: Option<&Lanes>| l.is_some_and(|l| l.pending().is_empty());
     let follower = std::thread::spawn(move || -> (Result<(), Error>, bool, bool) {
-        let (mut te, mut dr) = open_pair(
-            (tg_f, mg_f, ctx),
-            (&r_f, &s_f),
-            (&tk_f, &mk_f),
-            Box::new(s1),
-            Box::new(c1),
-        );
+        let kv = Some((&tk_f, &mk_f));
+        let links = (Box::new(s1) as _, Box::new(c1) as _);
+        let (mut te, mut dr) =
+            open_mtp_pair((tg_f, mg_f, ctx), (&r_f, &s_f), (271, 277), kv, links);
         let res = {
             let mut w = FaultHooks {
                 inner: &mut te,
@@ -220,25 +185,22 @@ fn run_fault_case(fault: Fault, tag: &str) {
         };
         (res, clean(te.lanes()), clean(dr.lanes()))
     });
-    let (mut target, mut drafter) = open_pair(
+    let links = (Box::new(s0) as _, Box::new(c0) as _);
+    let (mut target, mut drafter) = open_mtp_pair(
         (t_graph, m_graph, ctx),
         (&paged, &settings),
-        (&tk, &mk),
-        Box::new(s0),
-        Box::new(c0),
+        (271, 277),
+        Some((&tk, &mk)),
+        links,
     );
     let mut batch = BatchMtp::new(&mut target, &mut drafter, 2)
         .unwrap()
         .with_prefill_chunk(page + 3);
     batch.reuse();
-    for (toks, max_tok) in [(&a, 4usize), (&b, 4), (&a_short, 4)] {
-        let (tx, _rx) = std::sync::mpsc::channel();
-        batch.submit(req(toks, max_tok), Box::new(move |e| tx.send(e).is_ok()));
-        while batch.step().unwrap() {}
-    }
+    run_each(&mut batch, asks(&[(&a, 4), (&b, 4), (&a_short, 4)]));
     armed.store(true, Ordering::SeqCst);
-    let (tx, rx) = std::sync::mpsc::channel();
-    batch.submit(req(&a_long, 6), Box::new(move |e| tx.send(e).is_ok()));
+    let (s, rx) = sink();
+    batch.submit(req(&a_long, 6), s);
     let lead_res = loop {
         match batch.step() {
             Ok(true) => continue,
@@ -274,7 +236,6 @@ fn run_fault_case(fault: Fault, tag: &str) {
             );
         }
     }
-    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 #[test]

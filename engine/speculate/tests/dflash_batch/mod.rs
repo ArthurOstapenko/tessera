@@ -3,13 +3,15 @@
 mod batch_test;
 
 use super::*;
+use tessera_speculate::BatchDFlash;
 
-fn toy_pair(ctx: usize) -> (Graph, Graph) {
+fn toy_pair(ctx: usize, window: Option<u64>) -> (Graph, Graph) {
     let mut cfg = Config::toy(2, ctx as u64);
     cfg.tied = false;
     cfg.stack.taps = vec![1, 2];
     let spec = target_spec(cfg.stack.vocab, cfg.stack.hidden, cfg.stack.layers, false);
-    let d_cfg = dflash::Config::toy(&spec, 4, 0, 2, ctx as u64);
+    let mut d_cfg = dflash::Config::toy(&spec, 4, 0, 2, ctx as u64);
+    d_cfg.sliding_window = window;
     (
         stepper::<Norm, Swiglu>(&cfg),
         dflash::stepper::<Norm>(&d_cfg),
@@ -44,43 +46,15 @@ fn run_solo_refs(
         .collect()
 }
 
-fn run_batch(batch: &mut BatchDFlash<'_>, reqs: Vec<Request>) -> Vec<Vec<u32>> {
-    let rxs: Vec<_> = reqs
-        .into_iter()
-        .map(|r| {
-            let (tx, rx) = std::sync::mpsc::channel();
-            batch.submit(r, Box::new(move |e| tx.send(e).is_ok()));
-            rx
-        })
-        .collect();
-    while batch.step().unwrap() {}
-    rxs.into_iter()
-        .map(|r| collect_ids(&r.try_iter().collect::<Vec<_>>()))
-        .collect()
-}
-
-fn run_batch_reqs(te: &mut Engine, dr: &mut Drafter, prompts: &[(&[u32], usize)]) -> Vec<Vec<u32>> {
-    let mut batch = BatchDFlash::new(te, dr).unwrap().with_prefill_chunk(3);
-    run_batch(
-        &mut batch,
-        prompts.iter().map(|&(p, m)| req(p, m)).collect(),
-    )
-}
-
 fn run_reuse_seq(
     batch: &mut BatchDFlash<'_>,
     prompts: &[(&[u32], usize)],
 ) -> (Vec<Vec<u32>>, Vec<usize>) {
-    let (mut ids, mut kept) = (Vec::new(), Vec::new());
-    for &(p, max) in prompts {
-        let (tx, rx) = std::sync::mpsc::channel();
-        batch.submit(req(p, max), Box::new(move |e| tx.send(e).is_ok()));
-        while batch.step().unwrap() {}
-        let evs: Vec<_> = rx.try_iter().collect();
-        kept.push(kept_count(&evs));
-        ids.push(collect_ids(&evs));
-    }
-    (ids, kept)
+    let got = run_each(batch, asks(prompts));
+    (
+        ids_of(&got),
+        got.iter().map(|evs| kept_count(evs)).collect(),
+    )
 }
 
 /// Runs `lead` on rank 0 with rank 1 following `BatchDFlash`.
@@ -89,9 +63,14 @@ fn with_tp_batch<R>(
     ctx: usize,
     seeds: (u64, u64),
     chunk: Option<usize>,
-    (reuse, adaptive): (bool, bool),
     lead: impl FnOnce(&mut BatchDFlash<'_>) -> R,
 ) -> R {
+    fn setup(batch: BatchDFlash<'_>, chunk: Option<usize>) -> BatchDFlash<'_> {
+        match chunk {
+            Some(c) => batch.with_prefill_chunk(c),
+            None => batch,
+        }
+    }
     let settings = host_settings();
     let [[s0, s1], [c0, c1]] = loopback_links();
     let (tg_f, dg_f, s_f) = (t_graph.clone(), d_graph.clone(), settings.clone());
@@ -104,20 +83,8 @@ fn with_tp_batch<R>(
             &s_f,
             (Box::new(s1), c1),
         );
-        let mut batch = BatchDFlash::new(&mut te, &mut dr).unwrap();
-        if adaptive {
-            batch = batch.with_spec_len(tessera_speculate::SpecLen::adaptive(
-                3,
-                tessera_speculate::CostModel::dflash(),
-            ));
-        }
-        if let Some(c) = chunk {
-            batch = batch.with_prefill_chunk(c);
-        }
-        if reuse {
-            batch.reuse();
-        }
-        batch.follow().unwrap();
+        let batch = BatchDFlash::new(&mut te, &mut dr).unwrap();
+        setup(batch, chunk).follow().unwrap();
     });
     let (mut te, mut dr) = open_tp_dflash(
         (t_graph, seeds.0),
@@ -127,22 +94,10 @@ fn with_tp_batch<R>(
         &settings,
         (Box::new(s0), c0),
     );
-    let out = {
-        let mut batch = BatchDFlash::new(&mut te, &mut dr).unwrap();
-        if adaptive {
-            batch = batch.with_spec_len(tessera_speculate::SpecLen::adaptive(
-                3,
-                tessera_speculate::CostModel::dflash(),
-            ));
-        }
-        if let Some(c) = chunk {
-            batch = batch.with_prefill_chunk(c);
-        }
-        if reuse {
-            batch.reuse();
-        }
-        lead(&mut batch)
-    };
+    let out = lead(&mut setup(
+        BatchDFlash::new(&mut te, &mut dr).unwrap(),
+        chunk,
+    ));
     te.dismiss().unwrap();
     follower.join().unwrap();
     out
@@ -150,20 +105,16 @@ fn with_tp_batch<R>(
 
 /// Runs `prompts` on `batch`. Gives its steps and tokens.
 fn stepped(batch: &mut BatchDFlash<'_>, prompts: &[(&[u32], usize)]) -> (usize, Vec<Vec<u32>>) {
-    let rxs: Vec<_> = prompts
-        .iter()
-        .map(|&(p, max)| {
-            let (tx, rx) = std::sync::mpsc::channel();
-            batch.submit(req(p, max), Box::new(move |e| tx.send(e).is_ok()));
-            rx
-        })
-        .collect();
+    let mut rxs = Vec::new();
+    for r in asks(prompts) {
+        let (s, rx) = sink();
+        batch.submit(r, s);
+        rxs.push(rx);
+    }
     let mut steps = 1;
     while batch.step().unwrap() {
         steps += 1;
     }
-    let ids = rxs
-        .into_iter()
-        .map(|r| collect_ids(&r.try_iter().collect::<Vec<_>>()));
-    (steps, ids.collect())
+    let ids = rxs.iter().map(|r| r.try_iter().collect::<Vec<_>>());
+    (steps, ids_of(&ids.collect::<Vec<_>>()))
 }

@@ -1,12 +1,10 @@
 //! End-to-end Gumbel-Max coupled speculation verification harness.
 
-use crate::testing::{spec_events, target_spec, thirds_guide};
-use tessera_engine::comm::Transport;
-use tessera_engine::testing::{
-    collect_ids, float_weights, host_settings, loopback_links, open_ranked_target, open_target,
-    req, two_place,
+use crate::testing::{
+    ids_of, open_dflash, open_tp_pair, run_all, spec_events, target_spec, thirds_guide,
 };
-use tessera_engine::{Engine, Recipe, Request, Sampling, Settings, Weight};
+use tessera_engine::testing::{collect_ids, host_settings, loopback_links, open_target, req};
+use tessera_engine::{Request, Sampling};
 use tessera_engine_hooks::gumbel;
 use tessera_engine_hooks::sample::{Sampler, argmax};
 use tessera_graph::Graph;
@@ -14,33 +12,9 @@ use tessera_interp::Tensor;
 use tessera_models::decoder::{Config, stepper};
 use tessera_models::dflash;
 use tessera_models::shared::Swiglu;
-use tessera_speculate::{BatchDFlash, Drafter, SpecLen, SpecStats, Speculate};
+use tessera_speculate::{BatchDFlash, SpecLen, SpecStats, Speculate};
 use tessera_testkit::{Noise, weights};
 use tessera_trace::Norm;
-
-/// Opens a host DFlash drafter loaded with `w`.
-pub fn open_dflash(g: &Graph, w: &[Tensor], ctx: usize, s: &Settings) -> Drafter {
-    let mut dr = Drafter::open(g.clone(), ctx, 4, 0, &Recipe::default(), s).unwrap();
-    let ws: Vec<Weight> = w.iter().cloned().map(Weight::Floats).collect();
-    dr.load(&ws).unwrap();
-    dr
-}
-
-/// Opens a 2-rank TP target and DFlash drafter pair.
-pub fn open_tp_pair<C: Transport + 'static>(
-    (tg, ts): (&Graph, u64),
-    (dg, ds): (&Graph, u64),
-    s: &Settings,
-    (sums, ctl): (Box<dyn Transport>, C),
-) -> (Engine, Drafter) {
-    let [t_sum, d_sum] = Drafter::share_transport(sums);
-    let p = || two_place(false);
-    let te = open_ranked_target(tg.clone(), 48, s, p(), (t_sum, ctl), &float_weights(tg, ts));
-    let r = (&Recipe::default(), s);
-    let mut dr = Drafter::open_ranked(dg.clone(), 48, 4, 0, r, p(), d_sum, None).unwrap();
-    dr.load(&float_weights(dg, ds)).unwrap();
-    (te, dr)
-}
 
 /// Verifies Gumbel invariance, BPE gain, guided chunks, DSpark, and TP.
 pub fn run_gumbel_checks() {
@@ -146,22 +120,12 @@ pub fn run_gumbel_checks() {
     let mut batch = BatchDFlash::new(&mut te, &mut dr)
         .unwrap()
         .with_knobs(knob_on);
-    let (tx0, rx0) = std::sync::mpsc::channel();
-    let (tx1, rx1) = std::sync::mpsc::channel();
-    batch.submit(
-        Request {
-            sampling: sampled,
-            ..req(&prompt, 16)
-        },
-        Box::new(move |e| tx0.send(e).is_ok()),
-    );
-    batch.submit(req(&greedy_p, 12), Box::new(move |e| tx1.send(e).is_ok()));
-    while batch.step().unwrap() {}
-    assert_eq!(collect_ids(&rx0.try_iter().collect::<Vec<_>>()), seq_k3);
-    assert_eq!(
-        collect_ids(&rx1.try_iter().collect::<Vec<_>>()),
-        collect_ids(&want_g)
-    );
+    let sampled_r = Request {
+        sampling: sampled,
+        ..req(&prompt, 16)
+    };
+    let got = ids_of(&run_all(&mut batch, vec![sampled_r, req(&greedy_p, 12)]));
+    assert_eq!(got, [seq_k3, collect_ids(&want_g)]);
     te.dismiss().unwrap();
     h.join().unwrap();
 }
