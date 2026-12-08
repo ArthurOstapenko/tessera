@@ -26,32 +26,20 @@ TESSERA_FN _Float16 to_f16_safe(float x) {
     return static_cast<_Float16>(fminf(fmaxf(x, -65504.0f), 65504.0f));
 }
 
-// Loads FP16 activation tile into LDS buffers.
-template <u32 BM, u32 NT, bool HI_LO>
-TESSERA_FN void load_x_tile(const float* x, _Float16 s_xh[BM][40],
-                            _Float16 s_xl[HI_LO ? BM : 1u][40], u32 r0, u32 kb, u32 m, u32 k,
+// Loads FP16 activation tile into LDS.
+template <u32 BM, u32 NT>
+TESSERA_FN void load_x_tile(const float* x, _Float16 s_xh[BM][40], u32 r0, u32 kb, u32 m, u32 k,
                             u32 tid) {
     typedef _Float16 f16x4 __attribute__((ext_vector_type(4)));
     constexpr u32 RSTEP = NT / 8u;
-    u32 tr = tid >> 3u;
-    u32 tc = (tid & 7u) << 2u;
+    u32 tr = tid >> 3u, tc = (tid & 7u) << 2u;
 #pragma unroll
     for (u32 s = 0u; s < BM / RSTEP; s++) {
-        u32 rl = s * RSTEP + tr;
-        u32 row = r0 + rl;
-        u32 ck = kb + tc;
+        u32 rl = s * RSTEP + tr, row = r0 + rl, ck = kb + tc;
         float4 v = (row < m && ck < k) ? *reinterpret_cast<const float4*>(x + u64(row) * k + ck)
                                        : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        _Float16 h0 = to_f16_safe(v.x);
-        _Float16 h1 = to_f16_safe(v.y);
-        _Float16 h2 = to_f16_safe(v.z);
-        _Float16 h3 = to_f16_safe(v.w);
-        *reinterpret_cast<f16x4*>(&s_xh[rl][tc]) = (f16x4){h0, h1, h2, h3};
-        if constexpr (HI_LO) {
-            *reinterpret_cast<f16x4*>(&s_xl[rl][tc]) = (f16x4){
-                to_f16_safe(v.x - float(h0)), to_f16_safe(v.y - float(h1)),
-                to_f16_safe(v.z - float(h2)), to_f16_safe(v.w - float(h3))};
-        }
+        *reinterpret_cast<f16x4*>(&s_xh[rl][tc]) =
+            (f16x4){to_f16_safe(v.x), to_f16_safe(v.y), to_f16_safe(v.z), to_f16_safe(v.w)};
     }
 }
 
@@ -138,47 +126,107 @@ TESSERA_FN void wmma_bf16_k(const short s_x[BM][BK], const short s_w[BN][BK], u3
     }
 }
 
-// Loads INT4_G32, Q4_0 or MXFP8 weights into FP16 LDS.
-template <bool IS_MXFP8, u32 BN, u32 NT, bool Q4_0>
-TESSERA_FN void load_w_blk(const u8* w, _Float16 s_w[BN][40], float s_sc[IS_MXFP8 ? BN : 1u],
-                           const _Float16* lut, u32 c0, u32 g, u32 ng, u32 n, u32 tid) {
-    constexpr u32 TPC = NT / BN;
-    constexpr u32 ELEMS = 32u / TPC;
-    constexpr u32 BLK_BYTES = IS_MXFP8 ? 33u : 18u;
-    u32 cl = tid / TPC;
-    u32 part = tid % TPC;
-    u32 col = c0 + cl;
+// Loads INT4_G32 or Q4_0 weights into FP16 LDS.
+template <u32 BN, u32 NT, bool Q4_0>
+TESSERA_FN void load_w_int4(const u8* w, _Float16 s_w[BN][40], u32 c0, u32 g, u32 ng, u32 n,
+                            u32 tid) {
+    constexpr u32 TPC = NT / BN, ELEMS = 32u / TPC;
+    u32 cl = tid / TPC, part = tid % TPC, col = c0 + cl;
     _Float16* wd = &s_w[cl][part * ELEMS];
     if (col < n) {
-        const u8* bp = w + (u64(col) * ng + g) * BLK_BYTES;
-        if constexpr (IS_MXFP8) {
-            if (part == 0u) s_sc[cl] = __uint_as_float(u32(bp[0]) << 23u);
-            const u8* qp = bp + 1u + part * ELEMS;
+        const u16* b16 = reinterpret_cast<const u16*>(w + (u64(col) * ng + g) * 18u);
+        _Float16 hsc = __builtin_bit_cast(_Float16, b16[0]);
+        const u16* qp = b16 + 1u + part * (ELEMS / 4u);
 #pragma unroll
-            for (u32 i = 0u; i < ELEMS; i++) wd[i] = lut[qp[i]];
-        } else {
-            const u16* b16 = reinterpret_cast<const u16*>(bp);
-            _Float16 hsc = __builtin_bit_cast(_Float16, b16[0]);
-            const u16* qp = b16 + 1u + part * (ELEMS / 4u);
+        for (u32 q = 0u; q < ELEMS / 4u; q++) {
+            u32 w2 = qp[q], n0 = (part * (ELEMS / 4u) + q) * 4u;
 #pragma unroll
-            for (u32 q = 0u; q < ELEMS / 4u; q++) {
-                u32 w2 = qp[q];
-                u32 n0 = (part * (ELEMS / 4u) + q) * 4u;
-#pragma unroll
-                for (u32 s = 0u; s < 4u; s++) {
-                    s_w[cl][int4_elem<Q4_0>(n0 + s)] =
-                        hsc * static_cast<_Float16>(int4_nib(w2, s));
-                }
+            for (u32 s = 0u; s < 4u; s++) {
+                s_w[cl][int4_elem<Q4_0>(n0 + s)] = hsc * static_cast<_Float16>(int4_nib(w2, s));
             }
         }
     } else {
-        if constexpr (IS_MXFP8) {
-            if (part == 0u) s_sc[cl] = 0.0f;
-        }
 #pragma unroll
         for (u32 i = 0u; i < ELEMS; i++) wd[i] = static_cast<_Float16>(0.0f);
     }
 }
+
+#if !defined(__GFX12__)
+// Pipelined BK=64 BF16-WMMA GEMM for MXFP8 on RDNA 3/3.5.
+template <u32 BM, u32 BN, u32 NT, bool SPLIT>
+TESSERA_FN void mm_mxfp8_k64_g11_run(const float* __restrict__ x, const u8* __restrict__ w,
+                                     const float* other, const u8* bias_p, float* __restrict__ y,
+                                     u32 m, u32 n, u32 k, u32 mode, u32 ks) {
+    static_assert(NT == BN * 2u);
+    u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u, bm, bn, split;
+    swizzle_cta<BM, SPLIT, 3u>(ks, bm, bn, split);
+    u32 r0 = bm * BM, c0 = bn * BN, ng = k >> 5u;
+    u32 g0 = SPLIT ? (split * ng) / ks : 0u, g1 = SPLIT ? ((split + 1u) * ng) / ks : ng;
+
+    constexpr u32 WN_W = (BM == 16u || BN == 128u) ? 4u : 2u;
+    constexpr u32 WM = BM / ((NT / 32u / WN_W) * 16u), WN = BN / (WN_W * 16u);
+    u32 wm_id = warp / WN_W, wn_id = warp % WN_W, sw = bf16_swizzle<64u>(lane & 15u);
+    u32 cl = tid >> 1u, part = tid & 1u, col = c0 + cl, k0 = part << 5u;
+    u32 rsw = bf16_swizzle<64u>(cl);
+    v8f acc[WM][WN] = {};
+    alignas(16) __shared__ short s_x[BM][64];
+    alignas(16) __shared__ short s_w[BN][64];
+
+    if (g0 < g1) {
+        bool full_m = (r0 + BM <= m), full_n = (c0 + BN <= n);
+        float4 rx[BM / (NT / 16u)];
+        uint4 rw0, rw1;
+        u8 rw_sc = 0u;
+        auto fetch = [&](u32 gb) {
+            fetch_x_fast<BM, 64u, NT>(x, rx, r0, gb << 5u, m, k, tid, full_m);
+            u32 g = gb + part;
+            if ((full_n && gb + 2u <= g1) || (col < n && g < g1)) {
+                const u8* bp = w + (u64(col) * ng + g) * 33u;
+                rw_sc = bp[0];
+                __builtin_memcpy(&rw0, bp + 1u, 16u);
+                __builtin_memcpy(&rw1, bp + 17u, 16u);
+            } else {
+                rw_sc = 0u;
+                rw0 = rw1 = make_uint4(0u, 0u, 0u, 0u);
+            }
+        };
+        auto store = [&]() {
+            store_x_bf16<BM, 64u, NT>(rx, s_x, tid);
+            float sc = __uint_as_float(u32(rw_sc) << 23u);
+            u32 ws[8] = {rw0.x, rw0.y, rw0.z, rw0.w, rw1.x, rw1.y, rw1.z, rw1.w};
+#pragma unroll
+            for (u32 q = 0u; q < 4u; q++) {
+                float4 a = prim::from_e4m3x4(ws[q * 2u]);
+                float4 b = prim::from_e4m3x4(ws[q * 2u + 1u]);
+                u32 p0 = __builtin_amdgcn_perm(__float_as_uint(a.y * sc),
+                                               __float_as_uint(a.x * sc), 0x07060302u);
+                u32 p1 = __builtin_amdgcn_perm(__float_as_uint(a.w * sc),
+                                               __float_as_uint(a.z * sc), 0x07060302u);
+                u32 p2 = __builtin_amdgcn_perm(__float_as_uint(b.y * sc),
+                                               __float_as_uint(b.x * sc), 0x07060302u);
+                u32 p3 = __builtin_amdgcn_perm(__float_as_uint(b.w * sc),
+                                               __float_as_uint(b.z * sc), 0x07060302u);
+                *reinterpret_cast<uint4*>(&s_w[cl][(k0 + q * 8u) ^ rsw]) =
+                    make_uint4(p0, p1, p2, p3);
+            }
+        };
+        fetch(g0);
+        store();
+        lds_sync();
+        for (u32 g = g0; g < g1; g += 2u) {
+            if (g + 2u < g1) fetch(g + 2u);
+            wmma_bf16_k<WM, WN, BM, BN, 64u>(s_x, s_w, wm_id, wn_id, lane, sw, acc);
+            if (g + 2u < g1) {
+                lds_sync();
+                store();
+                lds_sync();
+            }
+        }
+    }
+    store_wmma_grid<WM, WN, SPLIT>(acc, other, bias_p, y, r0, c0, wm_id, wn_id, m, n, mode, split,
+                                   lane);
+}
+#endif
 
 template <u32 BM, u32 BN, u32 BK, u32 NT, bool SPLIT, bool DBUF, u32 GRP>
 TESSERA_FN void rocm_mm_bf16_run(const float* __restrict__ x, const u16* __restrict__ w,
@@ -243,36 +291,25 @@ TESSERA_FN void rocm_mm_bf16_run(const float* __restrict__ x, const u16* __restr
         acc, other, bias_p, y, r0, c0, wm_id, wn_id, m, n, mode, split, lane);
 }
 
-template <u32 WM, u32 WN, u32 BM, u32 BN, bool HI_LO>
-TESSERA_FN void wmma_blk_k32(const _Float16 (&s_xh)[BM][40],
-                             const _Float16 (&s_xl)[HI_LO ? BM : 1u][40],
-                             const _Float16 (&s_w)[BN][40], u32 wm_id, u32 wn_id, u32 lane,
-                             v8f (&dst)[WM][WN]) {
-    u32 lane16 = lane & 15u;
-    u32 koff = prim::wmma_koff(lane);
+template <u32 WM, u32 WN, u32 BM, u32 BN>
+TESSERA_FN void wmma_blk_k32(const _Float16 (&s_xh)[BM][40], const _Float16 (&s_w)[BN][40],
+                             u32 wm_id, u32 wn_id, u32 lane, v8f (&dst)[WM][WN]) {
+    u32 lane16 = lane & 15u, koff = prim::wmma_koff(lane);
 #pragma unroll
     for (u32 kk = 0u; kk < 32u; kk += 16u) {
         f16_frag xh[WM], wf[WN];
 #pragma unroll
         for (u32 mi = 0u; mi < WM; mi++) {
-            u32 lr = (wm_id * WM + mi) * 16u + lane16;
-            xh[mi] = *reinterpret_cast<const f16_frag*>(&s_xh[lr][kk + koff]);
+            xh[mi] = *reinterpret_cast<const f16_frag*>(&s_xh[(wm_id * WM + mi) * 16u + lane16][kk + koff]);
         }
 #pragma unroll
         for (u32 ni = 0u; ni < WN; ni++) {
-            u32 lc = (wn_id * WN + ni) * 16u + lane16;
-            wf[ni] = *reinterpret_cast<const f16_frag*>(&s_w[lc][kk + koff]);
+            wf[ni] = *reinterpret_cast<const f16_frag*>(&s_w[(wn_id * WN + ni) * 16u + lane16][kk + koff]);
         }
 #pragma unroll
         for (u32 mi = 0u; mi < WM; mi++) {
 #pragma unroll
-            for (u32 ni = 0u; ni < WN; ni++) {
-                dst[mi][ni] = prim::mma_f16(dst[mi][ni], xh[mi], wf[ni]);
-            }
-        }
-        if constexpr (HI_LO) {
-            f16_frag xl = *reinterpret_cast<const f16_frag*>(&s_xl[lane16][kk + koff]);
-            dst[0][0] = prim::mma_f16(dst[0][0], xl, wf[0]);
+            for (u32 ni = 0u; ni < WN; ni++) dst[mi][ni] = prim::mma_f16(dst[mi][ni], xh[mi], wf[ni]);
         }
     }
 }
@@ -287,66 +324,32 @@ TESSERA_FN void rocm_mm_blk_run(const float* x, const u8* w, const float* other,
         mm_int4_k64_run<BM, BN, NT, SPLIT, Q4_0>(x, w, other, bias_p, y, m, n, k, mode, ks);
     }
 #else
-    u32 tid = threadIdx.x;
-    u32 warp = tid >> 5u;
-    u32 lane = tid & 31u;
-    u32 bx = blockIdx.x;
-    u32 bn = SPLIT ? bx / ks : bx;
-    u32 split = SPLIT ? bx - bn * ks : 0u;
-    u32 r0 = blockIdx.y * BM;
-    u32 c0 = bn * BN;
-    u32 ng = k >> 5u;
-    u32 g0 = SPLIT ? (split * ng) / ks : 0u;
-    u32 g1 = SPLIT ? ((split + 1u) * ng) / ks : ng;
-
-    constexpr bool HI_LO = (BM == 16u);
-    alignas(16) __shared__ _Float16 s_xh[BM][40];
-    alignas(16) __shared__ _Float16 s_xl[HI_LO ? BM : 1u][40];
-    alignas(16) __shared__ _Float16 s_w[BN][40];
-    __shared__ float s_sc[IS_MXFP8 ? BN : 1u];
-    __shared__ _Float16 lut[IS_MXFP8 ? 256u : 1u];
-
     if constexpr (IS_MXFP8) {
-        for (u32 i = tid; i < 256u; i += NT) {
-            lut[i] = static_cast<_Float16>(prim::from_e4m3(static_cast<u8>(i)));
+        mm_mxfp8_k64_g11_run<BM, BN, NT, SPLIT>(x, w, other, bias_p, y, m, n, k, mode, ks);
+    } else {
+        u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u, bx = blockIdx.x;
+        u32 bn = SPLIT ? bx / ks : bx, split = SPLIT ? bx - bn * ks : 0u;
+        u32 r0 = blockIdx.y * BM, c0 = bn * BN, ng = k >> 5u;
+        u32 g0 = SPLIT ? (split * ng) / ks : 0u, g1 = SPLIT ? ((split + 1u) * ng) / ks : ng;
+
+        alignas(16) __shared__ _Float16 s_xh[BM][40];
+        alignas(16) __shared__ _Float16 s_w[BN][40];
+
+        constexpr u32 WARPS_N = (BN == 128u) ? 4u : 2u;
+        constexpr u32 WM = BM / ((NT / 32u / WARPS_N) * 16u), WN = BN / (WARPS_N * 16u);
+        u32 wm_id = warp / WARPS_N, wn_id = warp % WARPS_N;
+        v8f acc[WM][WN] = {};
+
+        for (u32 g = g0; g < g1; g++) {
+            load_x_tile<BM, NT>(x, s_xh, r0, g << 5u, m, k, tid);
+            load_w_int4<BN, NT, Q4_0>(w, s_w, c0, g, ng, n, tid);
+            prim::block_sync();
+            wmma_blk_k32<WM, WN, BM, BN>(s_xh, s_w, wm_id, wn_id, lane, acc);
+            prim::block_sync();
         }
-        prim::block_sync();
+        store_wmma_grid<WM, WN, SPLIT>(acc, other, bias_p, y, r0, c0, wm_id, wn_id, m, n, mode,
+                                       split, lane);
     }
-
-    constexpr u32 WARPS_N = (BM == 16u) ? 4u : (BN == 128u ? 4u : 2u);
-    constexpr u32 WARPS_M = (NT / 32u) / WARPS_N;
-    constexpr u32 WM = BM / (WARPS_M * 16u);
-    constexpr u32 WN = BN / (WARPS_N * 16u);
-    u32 wm_id = warp / WARPS_N;
-    u32 wn_id = warp % WARPS_N;
-
-    v8f acc[WM][WN] = {};
-
-    u32 lane16 = lane & 15u;
-    for (u32 g = g0; g < g1; g++) {
-        load_x_tile<BM, NT, HI_LO>(x, s_xh, s_xl, r0, g << 5u, m, k, tid);
-        load_w_blk<IS_MXFP8, BN, NT, Q4_0>(w, s_w, s_sc, lut, c0, g, ng, n, tid);
-        prim::block_sync();
-        if constexpr (!IS_MXFP8) {
-            wmma_blk_k32<WM, WN, BM, BN, HI_LO>(s_xh, s_xl, s_w, wm_id, wn_id, lane, acc);
-        } else {
-            v8f tmp[WM][WN] = {};
-            wmma_blk_k32<WM, WN, BM, BN, HI_LO>(s_xh, s_xl, s_w, wm_id, wn_id, lane, tmp);
-#pragma unroll
-            for (u32 ni = 0u; ni < WN; ni++) {
-                float sc = s_sc[(wn_id * WN + ni) * 16u + lane16];
-#pragma unroll
-                for (u32 mi = 0u; mi < WM; mi++) {
-#pragma unroll
-                    for (u32 e = 0u; e < 8u; e++) acc[mi][ni][e] += sc * tmp[mi][ni][e];
-                }
-            }
-        }
-        prim::block_sync();
-    }
-
-    store_wmma_grid<WM, WN, SPLIT>(acc, other, bias_p, y, r0, c0, wm_id, wn_id, m, n, mode, split,
-                                   lane);
 #endif
 }
 

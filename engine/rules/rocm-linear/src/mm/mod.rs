@@ -132,16 +132,13 @@ impl RocmMmForm {
             return if bm == 64 { 48 * 1024 } else { 64 * 1024 };
         }
         match (self, bm, bn) {
+            (RocmMmForm::Mxfp8, 16, _) => 10 * 1024,
             (RocmMmForm::Bf16 | RocmMmForm::Int4 | RocmMmForm::Q4_0, 16, _) => 20 * 1024,
             (RocmMmForm::Bf16 | RocmMmForm::Int4 | RocmMmForm::Q4_0, 32, _) => 24 * 1024,
-            (RocmMmForm::Bf16 | RocmMmForm::Int4 | RocmMmForm::Q4_0, 64, 64) => 16 * 1024,
-            (RocmMmForm::Bf16 | RocmMmForm::Int4 | RocmMmForm::Q4_0, 64, _) => 24 * 1024,
-            (RocmMmForm::Bf16 | RocmMmForm::Int4 | RocmMmForm::Q4_0, _, _) => 32 * 1024,
             (RocmMmForm::F32, _, _) => 9 * 1024,
-            (RocmMmForm::Mxfp8, 64, 128) => 18 * 1024,
-            (_, 16, _) => 10 * 1024,
-            (_, 64, _) => 12 * 1024,
-            (_, _, _) => 22 * 1024,
+            (_, 64, 64) => 16 * 1024,
+            (_, 64, _) => 24 * 1024,
+            (_, _, _) => 32 * 1024,
         }
     }
 }
@@ -422,12 +419,8 @@ fn mm_bk(kind: RocmMmForm, bm: usize, iu8: bool, rdna4: bool) -> usize {
         256
     } else if matches!(kind, RocmMmForm::Bf16 | RocmMmForm::Int4 | RocmMmForm::Q4_0) && bm <= 32 {
         128
-    } else if kind == RocmMmForm::Bf16
-        || (rdna4
-            && matches!(
-                kind,
-                RocmMmForm::Int4 | RocmMmForm::Q4_0 | RocmMmForm::Mxfp8
-            ))
+    } else if matches!(kind, RocmMmForm::Bf16 | RocmMmForm::Mxfp8)
+        || (rdna4 && matches!(kind, RocmMmForm::Int4 | RocmMmForm::Q4_0))
     {
         64
     } else {

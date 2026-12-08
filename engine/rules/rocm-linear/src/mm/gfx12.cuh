@@ -4,6 +4,28 @@
 
 namespace {
 
+template <u32 BM, u32 BK, u32 NT>
+TESSERA_FN void fetch_x_fast(const float* __restrict__ x, float4 rx[BM / (NT / (BK / 4u))], u32 r0,
+                             u32 kb, u32 m, u32 k, u32 tid, bool full_m) {
+    constexpr u32 XTP = BK / 4u;
+    constexpr u32 RSTEP = NT / XTP;
+    u32 tr = tid / XTP, tc = (tid & (XTP - 1u)) << 2u;
+    if (full_m && kb + BK <= k) {
+        const float* xp = x + u64(r0 + tr) * k + kb + tc;
+#pragma unroll
+        for (u32 s = 0u; s < BM / RSTEP; s++) {
+            rx[s] = *reinterpret_cast<const float4*>(xp + u64(s * RSTEP) * k);
+        }
+    } else {
+#pragma unroll
+        for (u32 s = 0u; s < BM / RSTEP; s++) {
+            u32 row = r0 + s * RSTEP + tr, ck = kb + tc;
+            rx[s] = (row < m && ck < k) ? *reinterpret_cast<const float4*>(x + u64(row) * k + ck)
+                                        : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+    }
+}
+
 #if defined(__GFX12__)
 template <u32 BM, u32 NT>
 TESSERA_FN void fetch_x_mxfp8_g12(const float* x, float4 rx0[(BM + NT / 4u - 1u) / (NT / 4u)],
@@ -265,28 +287,6 @@ TESSERA_FN void fetch_w_k64(const u8* __restrict__ w, uint4& rw_q, u16& rw_sc, u
     } else {
         rw_sc = 0u;
         rw_q = make_uint4(0u, 0u, 0u, 0u);
-    }
-}
-
-template <u32 BM, u32 BK, u32 NT>
-TESSERA_FN void fetch_x_fast(const float* __restrict__ x, float4 rx[BM / (NT / (BK / 4u))], u32 r0,
-                             u32 kb, u32 m, u32 k, u32 tid, bool full_m) {
-    constexpr u32 XTP = BK / 4u;
-    constexpr u32 RSTEP = NT / XTP;
-    u32 tr = tid / XTP, tc = (tid & (XTP - 1u)) << 2u;
-    if (full_m && kb + BK <= k) {
-        const float* xp = x + u64(r0 + tr) * k + kb + tc;
-#pragma unroll
-        for (u32 s = 0u; s < BM / RSTEP; s++) {
-            rx[s] = *reinterpret_cast<const float4*>(xp + u64(s * RSTEP) * k);
-        }
-    } else {
-#pragma unroll
-        for (u32 s = 0u; s < BM / RSTEP; s++) {
-            u32 row = r0 + s * RSTEP + tr, ck = kb + tc;
-            rx[s] = (row < m && ck < k) ? *reinterpret_cast<const float4*>(x + u64(row) * k + ck)
-                                        : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        }
     }
 }
 
