@@ -18,11 +18,12 @@ use tessera_engine::turns::{Rules, Turns};
 use tessera_engine::wasm::Module;
 use tessera_engine::{Memory, Recipe};
 use tessera_tasks::api::{Info, SamplingSource};
+use tessera_tasks::loopguard::Spec as LoopGuard;
 
 /// The flags for `Options::flag` and `Options::switch`.
 pub fn flags() -> String {
     let head = "[--host <addr>] [--port <n>] [--port-file <path>] [--max-model-len <tokens>] [--slots <n>] \
-[--max-batch-rows <n>] [--layers <n>] [--kv-dtype <f32|bf16|fp8|int4|nvfp4>] [--head-dtype <form>] [--dtype <spot>=<dtype>]... [--shape <kernel>:<knob>=<n>[,rows=<first>..<last>][,chip=<arch>]]... [--overlay <spec>]... [--lora <spec>]... [--kv-cache-tokens <tokens>] [--kv-store <spec>]... [--kv-keep <system|sessions|all>] [--kv-system-after <n>] [--served-model-name <name>] [--default-reasoning-effort <effort>] [--default-thinking-budget <tokens>] [--sampling-defaults <model|greedy>]";
+[--max-batch-rows <n>] [--layers <n>] [--kv-dtype <f32|bf16|fp8|int4|nvfp4>] [--head-dtype <form>] [--dtype <spot>=<dtype>]... [--shape <kernel>:<knob>=<n>[,rows=<first>..<last>][,chip=<arch>]]... [--overlay <spec>]... [--lora <spec>]... [--kv-cache-tokens <tokens>] [--kv-store <spec>]... [--kv-keep <system|sessions|all>] [--kv-system-after <n>] [--loop-guard <spec>]... [--served-model-name <name>] [--default-reasoning-effort <effort>] [--default-thinking-budget <tokens>] [--sampling-defaults <model|greedy>]";
     let tail = "[--max-connections <n>] [--api-key <key>] [--cors-origin <origin>] [--reject-unknown-fields] [--require-favored] [--explain-lowering] [--require-fast-path] [--allow-weight-streaming] [--stage-weights] [--reads <cached|direct|mmap>] [--read-threads <n>] [--no-host-embed] [--trust-chat-template] [--attic] [--kernel-cache <dir|off>] \
 [--priority <n>] [--swap-quantum <x>] [--also <model and its flags>]...";
     format!("{head} {} {tail}", task::usage())
@@ -58,6 +59,8 @@ pub struct Options {
     pub kv_keep: Option<tessera_engine::kv::Keep>,
     /// Conversations before `keep=system` stores a prefix.
     pub kv_system_after: Option<u32>,
+    /// Repeatable `--loop-guard` specs, or `off`/`none`.
+    pub loop_guards: Vec<String>,
     /// The `--default-reasoning-effort` value.
     pub default_effort: Option<String>,
     /// The `--default-thinking-budget` value.
@@ -139,6 +142,7 @@ impl Default for Options {
             kv_stores: Vec::new(),
             kv_keep: None,
             kv_system_after: None,
+            loop_guards: Vec::new(),
             default_effort: None,
             default_thinking_budget: None,
             sampling_source: SamplingSource::Auto,
@@ -294,6 +298,7 @@ impl Options {
                 let n: u32 = value.parse().ok().filter(|&n| n > 0)?;
                 self.kv_system_after = Some(n);
             }
+            "--loop-guard" => LoopGuard::add(&mut self.loop_guards, value)?,
             "--max-connections" => self.max_connections = value.parse().ok()?,
             "--api-key" => self.api_key = Some((!value.is_empty()).then_some(value)?),
             "--cors-origin" => {

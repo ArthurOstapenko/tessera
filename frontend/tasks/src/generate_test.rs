@@ -27,6 +27,7 @@ fn make_queued(file: &[u8], steer: Steer, jobs: mpsc::Sender<crate::generate::Jo
             sampling: false,
             vision: None,
             audio: None,
+            loop_guard: None,
         }),
         jobs: Mutex::new(jobs),
         sent: None,
@@ -237,4 +238,154 @@ fn grammar_guide_forks() {
     fork.accept(0).unwrap();
     assert_eq!(fork.allowed().unwrap(), tessera_engine::Allowed::One(2));
     assert_eq!(g.allowed().unwrap(), tessera_engine::Allowed::One(0));
+}
+
+/// A thinking model with a loop guard, and its queue.
+fn guarded(server: Option<&str>) -> (Queued, mpsc::Receiver<crate::generate::Job>) {
+    let vocab = r#"{"model":{"type":"WordLevel","unk_token":"a","vocab":{"a":0,"b":1,"c":2,"x":3,"z":4,"<think>":5,"</think>":6,"y":7}},"pre_tokenizer":{"type":"WhitespaceSplit"}}"#;
+    let cfg =
+        r#"{"response_template":{"fields":{"thinking":{"open":"<think>","close":"</think>"}}}}"#;
+    let (jobs, queue) = mpsc::channel();
+    let mut queued = make_queued(vocab.as_bytes(), Steer::Guided(None), jobs);
+    let g = Arc::get_mut(&mut queued.generate).unwrap();
+    g.response = ResponseParser::from_config(cfg).unwrap();
+    g.loop_guard = server.map(|s| crate::loopguard::Spec::parse(s).unwrap().unwrap());
+    (queued, queue)
+}
+
+/// A looping answer's run requests, client ids and last step.
+fn guard_run(mode: &str, after: &[u32]) -> (Vec<tessera_engine::Request>, Vec<u32>, Step) {
+    let (queued, queue) = guarded(Some(&format!("{mode},min=4,text=z")));
+    let params = Params {
+        max_tokens: 40,
+        starts_thinking: true,
+        thinking_budget: Some(100),
+        ..Params::default()
+    };
+    let (tx, rx) = mpsc::channel();
+    let sink = Box::new(move |step| tx.send(step).is_ok());
+    queued.generate(vec![7, 7], params, sink).unwrap();
+    let (first, mut engine) = queue.try_recv().unwrap().into_parts();
+    assert!(engine(Event::Kept(2)));
+    let fed: Vec<bool> = [0, 1, 2, 3]
+        .repeat(3)
+        .into_iter()
+        .map(|t| engine(Event::Token(t)))
+        .collect();
+    assert_eq!(
+        fed.iter().filter(|&&f| f).count(),
+        11,
+        "the 12th token fires"
+    );
+    assert!(!engine(Event::Done(Reason::Stop)));
+    let (second, mut engine) = queue.try_recv().unwrap().into_parts();
+    assert!(engine(Event::Kept(14)));
+    after.iter().for_each(|&t| _ = engine(Event::Token(t)));
+    engine(Event::Done(Reason::Stop));
+    let steps: Vec<Step> = rx.try_iter().collect();
+    let ids = steps.iter().filter_map(|s| match s {
+        Step::Token { id, .. } => Some(*id),
+        _ => None,
+    });
+    (
+        vec![first, second],
+        ids.collect(),
+        steps.last().unwrap().clone(),
+    )
+}
+
+#[test]
+fn guard_resumes_run() {
+    let (runs, ids, last) = guard_run("phrase", &[6, 7]);
+    let reply = [[0, 1, 2, 3].repeat(3), vec![4]].concat();
+    assert_eq!(runs[1].tokens, [vec![7, 7], reply.clone()].concat());
+    assert_eq!((runs[1].max_tokens, runs[0].max_tokens), (40 - 13, 40));
+    let limit = runs[0].think.unwrap();
+    assert_eq!(
+        runs[1].think,
+        Some(ThinkLimit {
+            budget: 100 - 13,
+            ..limit
+        })
+    );
+    assert_eq!(ids, [reply, vec![6, 7]].concat());
+    let done = Step::Done {
+        text: String::new(),
+        finish: Finish::Stop,
+        tokens: 15,
+        cached: 2,
+    };
+    assert_eq!(last, done);
+    // A close goes on outside the block.
+    let (runs, ids, _) = guard_run("close", &[7]);
+    assert_eq!(runs[1].tokens[2 + 13..], [6]);
+    assert!(!runs[1].think.unwrap().inside);
+    assert_eq!(ids[12..], [4, 6, 7]);
+}
+
+#[test]
+fn guard_keeps_budget() {
+    let (queued, queue) = guarded(Some("phrase,min=4,text=z"));
+    let feed = |budget, ids: &[u32]| {
+        let params = Params {
+            max_tokens: 40,
+            starts_thinking: true,
+            thinking_budget: Some(budget),
+            ..Params::default()
+        };
+        queued
+            .generate(vec![7, 7], params, Box::new(|_| true))
+            .unwrap();
+        let (_, mut engine) = queue.try_recv().unwrap().into_parts();
+        let fed = ids.iter().all(|&t| engine(Event::Token(t)));
+        engine(Event::Done(Reason::Stop));
+        (fed, queue.try_recv().ok().map(|j| j.into_parts().0))
+    };
+    let loops = [0, 1, 2, 3].repeat(3);
+    // The phrase fits budget 13 only: one token.
+    assert!(matches!(feed(12, &loops), (true, None)));
+    let (fed, next) = feed(13, &loops);
+    assert!(!fed && next.unwrap().think.unwrap().budget == 0);
+    // Copies in an earlier think block do not count.
+    let blocks = [[0, 1, 2, 3].repeat(2), vec![6, 7, 5, 0, 1, 2, 3]].concat();
+    assert!(matches!(feed(100, &blocks), (true, None)));
+}
+
+#[test]
+fn guard_steps_aside() {
+    let (queued, queue) = guarded(Some("phrase,min=4"));
+    let logprobs = Params {
+        logprobs: Some(1),
+        starts_thinking: true,
+        max_tokens: 40,
+        ..Params::default()
+    };
+    queued
+        .generate(vec![7], logprobs.clone(), Box::new(|_| true))
+        .unwrap();
+    let (_, mut engine) = queue.try_recv().unwrap().into_parts();
+    assert!(
+        [0, 1, 2, 3]
+            .repeat(6)
+            .into_iter()
+            .all(|t| engine(Event::Token(t)))
+    );
+    let asked = Params {
+        loop_guard: crate::loopguard::Ask::On,
+        ..logprobs
+    };
+    let error = queued
+        .generate(vec![7], asked.clone(), Box::new(|_| true))
+        .unwrap_err();
+    assert_eq!(error.downcast_ref::<Refused>().unwrap().1, "loop_guard");
+    let file = br#"{"model": {"type": "WordLevel", "vocab": {"a": 0}, "unk_token": "a"}}"#;
+    let plain = make_queued(file, Steer::Guided(None), mpsc::channel().0);
+    let asked = Params {
+        logprobs: None,
+        ..asked
+    };
+    let error = plain
+        .generate(vec![0], asked, Box::new(|_| true))
+        .unwrap_err();
+    assert!(error.to_string().contains("think markers"));
 }

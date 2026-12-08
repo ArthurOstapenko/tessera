@@ -228,7 +228,7 @@ fn marks(parser: &ResponseParser, tokenizer: &Hf) -> Marks {
 }
 
 /// Single-token `(think_open, think_close)` markers, if both exist.
-fn think_markers(parser: Option<&ResponseParser>, tokenizer: &Hf) -> Option<(u32, u32)> {
+pub(crate) fn think_markers(parser: Option<&ResponseParser>, tokenizer: &Hf) -> Option<(u32, u32)> {
     let one = |ids: Option<Vec<u32>>| match ids.as_deref() {
         Some(&[id]) => Some(id),
         _ => None,

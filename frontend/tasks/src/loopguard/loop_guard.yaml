@@ -1,0 +1,5 @@
+# guard
+loop_guard:
+  mode: phrase-close
+  min: 16 # short
+  text: "a \"b\"\n"

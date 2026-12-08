@@ -77,10 +77,8 @@ fn health_boot_phases() {
     load.fill(Arc::new(MockTokens), |_| {});
     assert_eq!(slot.get().unwrap().default_sampling.temperature, Some(0.5));
     assert!(open.steps().is_empty());
-    assert_eq!(
-        models_call(&models, Some(&open), "/health", None),
-        (200, json!({"status": "ok"}))
-    );
+    let health = models_call(&models, Some(&open), "/health", None);
+    assert_eq!(health, (200, json!({"status": "ok"})));
     assert_eq!(ready_line("m", None, 12.34), "ready: m in 12.3 s");
     assert_eq!(ready_line("m", Some(1), 12.34), "rank 1: ready m in 12.3 s");
 }
@@ -171,10 +169,8 @@ fn models_fault_routes() {
         assert_eq!(body["error"]["message"], msg);
     }
     let (status, body) = models_call(&models, None, "/v1/messages", Some(json!({})));
-    assert_eq!(
-        (status, body["error"]["type"].as_str()),
-        (500, Some("api_error"))
-    );
+    let kind = body["error"]["type"].as_str();
+    assert_eq!((status, kind), (500, Some("api_error")));
     assert_eq!(models_call(&models, None, "/version", None).0, 200);
 
     // Post-load crash flips `/health` from 200 to 500.
@@ -186,14 +182,10 @@ fn models_fault_routes() {
     assert_eq!(models_call(&live, None, "/health", None).0, 200);
     let _ = crashed.set(msg.into());
     let (status, body) = models_call(&live, None, "/health", None);
-    assert_eq!(
-        (status, body["error"]["type"].as_str()),
-        (500, Some("server_error"))
-    );
-    assert_eq!(
-        models_call(&live, None, "/v1/chat/completions", Some(json!({}))).0,
-        500
-    );
+    let kind = body["error"]["type"].as_str();
+    assert_eq!((status, kind), (500, Some("server_error")));
+    let chat = models_call(&live, None, "/v1/chat/completions", Some(json!({})));
+    assert_eq!(chat.0, 500);
 }
 
 #[test]
@@ -205,19 +197,15 @@ fn stopped_worker_errors() {
         let (status, body) = json(&slot, "/v1/chat/completions", Some(chat.clone()));
         assert_eq!((status, body["error"]["code"].as_u64()), (500, Some(500)));
         let (status, body) = json(&slot, "/v1/messages", Some(msg.clone()));
-        assert_eq!(
-            (status, body["error"]["type"].as_str()),
-            (500, Some("api_error"))
-        );
+        let kind = body["error"]["type"].as_str();
+        assert_eq!((status, kind), (500, Some("api_error")));
     }
     let dropped = dead_slot(false);
     let mut sse_chat = chat;
     sse_chat["stream"] = json!(true);
     let (_, sse) = call(&dropped, "/v1/chat/completions", Some(sse_chat));
-    assert!(
-        sse.contains("\"code\":500") && sse.contains("InternalServerError"),
-        "{sse}"
-    );
+    let failed = sse.contains("\"code\":500") && sse.contains("InternalServerError");
+    assert!(failed, "{sse}");
     let mut sse_msg = msg;
     sse_msg["stream"] = json!(true);
     let (_, sse) = call(&dropped, "/v1/messages", Some(sse_msg));
@@ -252,4 +240,6 @@ fn loading_flags() {
     assert!(o.flag("--reads", "bogus".into()).is_none());
     assert!(o.flag("--read-threads", "8".into()).is_some() && o.read_threads == Some(8));
     assert!(o.flag("--read-threads", "0".into()).is_none());
+    assert!(o.flag("--loop-guard", "min=16".into()).is_some());
+    assert!(o.flag("--loop-guard", "min=8".into()).is_none() && o.loop_guards == ["min=16"]);
 }

@@ -191,6 +191,7 @@ fn start(
         penalties,
         thinking,
         sequence,
+        loop_guard: common.loop_guard.clone().unwrap_or_default(),
         starts_thinking: parsing.thinking,
         starts_content: parsing.content,
         logprobs,

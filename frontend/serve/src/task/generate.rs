@@ -543,7 +543,7 @@ pub(super) fn seated(
                 let nudge = s.clone();
                 asks.on_empty(move || nudge.nudge());
             }
-            let sent = Some(Box::new(move || s.asked()) as Box<dyn Fn() + Send + Sync>);
+            let sent = Some(Arc::new(move || s.asked()) as Arc<dyn Fn() + Send + Sync>);
             (sent, Feed::new(jobs, Box::new(Arrival::default())))
         }
         Waker::Feed(wake) => {
@@ -552,7 +552,7 @@ pub(super) fn seated(
                 asks.on_empty(move || flush.notify());
             }
             let guard = WakeGuard(wake.clone());
-            let sent = Some(Box::new(move || guard.0.notify()) as Box<dyn Fn() + Send + Sync>);
+            let sent = Some(Arc::new(move || guard.0.notify()) as Arc<dyn Fn() + Send + Sync>);
             (
                 sent,
                 Feed::with_wake(jobs, Box::new(Arrival::default()), wake),
@@ -841,6 +841,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         sampling: true,
         vision,
         audio,
+        loop_guard: tessera_tasks::loopguard::Spec::parse_all(&o.loop_guards)?,
     };
     let config = loaded.config.as_deref();
     generate.mark_data(config).map_err(|e| e.to_string())?;

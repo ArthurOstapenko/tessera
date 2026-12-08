@@ -102,6 +102,10 @@
           "takes": true
         },
         {
+          "flag": "--loop-guard",
+          "takes": true
+        },
+        {
           "flag": "--served-model-name",
           "takes": true
         },
@@ -385,6 +389,10 @@
         },
         {
           "flag": "--kv-system-after",
+          "takes": true
+        },
+        {
+          "flag": "--loop-guard",
           "takes": true
         },
         {
@@ -738,6 +746,10 @@
           "takes": true
         },
         {
+          "flag": "--loop-guard",
+          "takes": true
+        },
+        {
           "flag": "--served-model-name",
           "takes": true
         },
@@ -1079,6 +1091,10 @@
         },
         {
           "flag": "--kv-system-after",
+          "takes": true
+        },
+        {
+          "flag": "--loop-guard",
           "takes": true
         },
         {

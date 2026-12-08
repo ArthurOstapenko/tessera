@@ -247,6 +247,7 @@ fn words() -> Generate {
         sampling: false,
         vision: None,
         audio: None,
+        loop_guard: None,
     }
 }
 
