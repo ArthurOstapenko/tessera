@@ -23,6 +23,8 @@ use tessera_speculate_core::adaptive::{BatchAdaptive, ModeTokens, SlotRates};
 use tessera_speculate_core::guided::GuidedSeq;
 
 mod guided;
+#[cfg(test)]
+mod guided_test;
 
 struct DFlashPrefill {
     slot: u32,
@@ -739,6 +741,27 @@ impl<'a> BatchDFlash<'a> {
         }
         self.core.target.commit_rows(&keep)?;
         let verify_ms = t0.elapsed().as_secs_f64() * 1e3;
+        self.finish_draft_round(
+            rows.len(),
+            verify_ms,
+            jobs,
+            &raw_taps,
+            cached_host,
+            &finished,
+        )
+    }
+
+    /// Runs draft jobs, records adaptive timing, and retires slots.
+    fn finish_draft_round(
+        &mut self,
+        rows_len: usize,
+        verify_ms: f64,
+        jobs: Vec<DFlashJob>,
+        raw_taps: &TapsBuf,
+        cached_host: Option<Vec<f32>>,
+        finished: &[bool],
+    ) -> Result<(), Error> {
+        let s_count = self.active.len();
         let (adaptive, any_fin) = (self.spec_len.is_adaptive(), finished.iter().any(|&f| f));
         let (any_draft, max_f) = (
             !jobs.is_empty(),
@@ -746,23 +769,18 @@ impl<'a> BatchDFlash<'a> {
         );
         let steady_all = jobs.len() == s_count && !any_fin && max_f <= self.block;
         let draft_t0 = Instant::now();
-        self.run_draft_jobs(jobs, &raw_taps, cached_host, Some(&finished))?;
+        self.run_draft_jobs(jobs, raw_taps, cached_host, Some(finished))?;
         let draft_ms = draft_t0.elapsed().as_secs_f64() * 1e3;
         if adaptive && !any_fin && self.core.target.rank().is_none_or(|r| r == 0) {
             self.pending_timing = if s_count == 1 {
                 Some(StepTiming::pack_single(
-                    any_draft,
-                    rows.len(),
-                    max_f,
-                    self.block,
-                    verify_ms,
-                    draft_ms,
+                    any_draft, rows_len, max_f, self.block, verify_ms, draft_ms,
                 ))
             } else {
-                steady_all.then_some((rows.len() as u32, verify_ms + draft_ms))
+                steady_all.then_some((rows_len as u32, verify_ms + draft_ms))
             };
         }
-        for item in retire_finished(&mut self.active, &finished) {
+        for item in retire_finished(&mut self.active, finished) {
             self.free_slot(item.seq.slot, item.seq.history, item.peak_rows);
         }
         Ok(())

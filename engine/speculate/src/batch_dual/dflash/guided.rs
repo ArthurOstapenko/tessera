@@ -1,12 +1,13 @@
 //! Guided prefill, fast-forwarding verify, and DFlash tap sync.
 
 use super::{BatchDFlash, DFlashJob, DFlashPrefill};
+use crate::batch_spec::ActiveSeq;
 use crate::batch_spec::guided::{
     emit_guided_verify, guided_slots, long_queue_rows, run_guided_target, settle_guided_anchor,
 };
-use crate::batch_spec::{ActiveSeq, retire_finished};
 use crate::spec_len::DraftAction;
 use crate::spec_loop::span;
+use std::time::Instant;
 use tessera_engine_hooks::sample::Sampler;
 use tessera_engine_hooks::{Allowed, Error, TapsBuf, TokenLogprob};
 use tessera_speculate_core::guided::pack_guided_batch;
@@ -264,6 +265,7 @@ impl BatchDFlash<'_> {
         );
         let peek = self.exact_reuse() || (self.core.target.stateful() && any_spec);
         let all_greedy = self.active.iter().all(|s| s.seq.request.fast_greedy());
+        let t0 = Instant::now();
         let mut run = run_guided_target(self.core.target, &batch, all_greedy, peek)?;
         let (ranked, rank) = (self.core.target.rank().is_some(), self.core.target.rank());
         let (mut jobs, mut finished) = (Vec::with_capacity(s_count), vec![false; s_count]);
@@ -349,10 +351,14 @@ impl BatchDFlash<'_> {
         if peek {
             self.core.target.commit_rows(&keep)?;
         }
-        self.run_draft_jobs(jobs, &run.raw_taps, cached_host, Some(&finished))?;
-        for item in retire_finished(&mut self.active, &finished) {
-            self.free_slot(item.seq.slot, item.seq.history, item.peak_rows);
-        }
-        Ok(())
+        let verify_ms = t0.elapsed().as_secs_f64() * 1e3;
+        self.finish_draft_round(
+            batch.rows.len(),
+            verify_ms,
+            jobs,
+            &run.raw_taps,
+            cached_host,
+            &finished,
+        )
     }
 }
