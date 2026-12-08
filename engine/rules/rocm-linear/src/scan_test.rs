@@ -41,10 +41,11 @@ fn rocm_delta_selection() {
         let plan = lower(&g, 0, &[(Rows, rows)], &dev).unwrap();
         let step = &plan.steps[0];
         assert_eq!(step.kernel.name(), "rocm_delta_rows");
-        let Source::Fixed { entry, .. } = step.kernel.source() else {
-            panic!("dk={dk} rows={rows}: not a fixed source");
-        };
-        assert_eq!(entry, want, "dk={dk} rows={rows}");
+        assert_eq!(
+            fixed_rocm(step.kernel.source()).0,
+            want,
+            "dk={dk} rows={rows}"
+        );
         let peek = lower(&g, 0, &[(Rows, rows), (PEEK, 1)], &dev).unwrap();
         assert!(
             peek.steps[0].kernel.commit().is_some(),
@@ -63,20 +64,21 @@ fn rocm_delta_selection() {
             (2048, "rocm_delta_wy128"),
         ] {
             let plan = lower(&g128, 0, &[(Rows, rows)], &dev_wy).unwrap();
-            let Source::Fixed { entry, .. } = plan.steps[0].kernel.source() else {
-                panic!("rows={rows}: not a fixed source");
-            };
-            assert_eq!(entry, want, "rows={rows}");
+            assert_eq!(
+                fixed_rocm(plan.steps[0].kernel.source()).0,
+                want,
+                "rows={rows}"
+            );
         }
         let mut knobs = Knobs::default();
         knobs.parse("rocm_delta_rows:wy_min_rows=128").unwrap();
         let mut dev_tuned = dev_wy;
         dev_tuned.knobs = knobs;
         let plan = lower(&g128, 0, &[(Rows, 64)], &dev_tuned).unwrap();
-        let Source::Fixed { entry, .. } = plan.steps[0].kernel.source() else {
-            panic!("tuned rows=64: not a fixed source");
-        };
-        assert_eq!(entry, "rocm_delta_128");
+        assert_eq!(
+            fixed_rocm(plan.steps[0].kernel.source()).0,
+            "rocm_delta_128"
+        );
     }
 }
 
@@ -365,10 +367,14 @@ fn conv_graph_rows(
             w
         };
         let conv = x.conv_rows_dynamic(&w_in, dilation, &state, [&slots, &pos]);
-        if post == "silu" {
-            conv.act(Act::Silu)
-        } else {
-            conv
+        match post {
+            "silu" => conv.act(Act::Silu),
+            "bias_silu" => {
+                let b =
+                    Vector::declare(&m, &mut vec![PathSeg::Field("b".into())], &[Hidden.into()]);
+                conv.add_vector(&b).act(Act::Silu)
+            }
+            _ => conv,
         }
     };
     m.finish([(Role::Logits, &out)])
@@ -387,6 +393,8 @@ fn rocm_conv_selection() {
         for (seqs, width, dil, rows, post, want) in [
             (8u64, 8192u64, 1u32, 1u64, "silu", "rocm_conv_t4_d1"),
             (8, 8192, 1, 2048, "silu", "rocm_conv_t4_d1"),
+            (8, 8192, 1, 2048, "bias_silu", "rocm_conv_t4_d1"),
+            (2, 64, 1, 8, "bias_silu", "rocm_conv_t4_d1"),
             (8, 8192, 3, 8, "plain", "rocm_conv_t4_d3"),
             (8, 8192, 1, 8, "sconv_res", "rocm_conv_t4_d1"),
             (2, 64, 1, 8, "silu", "rocm_conv_t4_d1"),
@@ -396,10 +404,7 @@ fn rocm_conv_selection() {
             let plan = lower(&g, 0, &[(Rows, rows)], &dev).unwrap();
             assert_eq!(plan.steps.len(), 1, "w={width} d={dil} rows={rows} {post}");
             assert_eq!(plan.steps[0].kernel.name(), "rocm_conv_rows");
-            let Source::Fixed { entry, .. } = plan.steps[0].kernel.source() else {
-                panic!("w={width} d={dil} rows={rows}: not a fixed source");
-            };
-            assert_eq!(entry, want, "w={width} d={dil} rows={rows} {post}");
+            assert_eq!(fixed_rocm(plan.steps[0].kernel.source()).0, want, "{post}");
         }
     }
 }
@@ -412,24 +417,43 @@ fn rocm_conv_parity() {
     let dev = Device::guess(&settings).without("conv_silu_rocm");
     let mut rng = Noise(0xC047_1D35);
     let (seqs, width) = (2usize, 64usize);
-    for (dil, rows, post) in [
-        (1u32, 8usize, "silu"),
-        (3, 64, "plain"),
-        (1, 8, "sconv_res"),
+    for (dil, rows, post, b_form) in [
+        (1u32, 8usize, "silu", None),
+        (3, 64, "plain", None),
+        (1, 8, "sconv_res", None),
+        (1, 64, "bias_silu", Some(F32_FORM)),
+        (1, 64, "bias_silu", Some(BF16_FORM)),
+        (1, 8, "bias_silu", Some(BF16_FORM)),
     ] {
         let g = conv_graph(seqs as u64, width as u64, dil, post);
-        let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
+        let d = b_form.map_or_else(
+            || dev.clone(),
+            |f| dev.clone().pinned(Pins::default().pin("b", f)),
+        );
+        let plan = lower(&g, 0, &[(Rows, rows as u64)], &d).unwrap();
         assert_eq!(plan.steps[0].kernel.name(), "rocm_conv_rows");
-        let mut store = Store::default();
-        let mut runner = open(plan, &settings).unwrap();
+        let (mut store, mut runner, mut w_refs) =
+            (Store::default(), open(plan, &settings).unwrap(), Vec::new());
+        if let Some(bf) = b_form {
+            let bb = bf.pack(
+                &(0..width)
+                    .map(|_| rng.draw() * 0.5 - 0.1)
+                    .collect::<Vec<_>>(),
+            );
+            w_refs.push(Tensor::f32(vec![width], bf.unpack_all(&bb)));
+            runner.load_weight(0, &Weight::Packed(bf, bb)).unwrap();
+        }
         let w = draw_f32(vec![width, 4], 0.4, 0.0, &mut rng);
         for step in 0..3u32 {
             let per = (rows / seqs).max(1) as u32;
             let slots = (0..rows).map(|r| (r % seqs) as u32).collect();
             let pos = (0..rows)
-                .map(|r| match (step, r < seqs) {
-                    (0, true) => 0,
-                    _ => step * per + (r / seqs) as u32,
+                .map(|r| {
+                    if step == 0 && r < seqs {
+                        0
+                    } else {
+                        step * per + (r / seqs) as u32
+                    }
                 })
                 .collect();
             let mut inputs = vec![
@@ -441,7 +465,7 @@ fn rocm_conv_parity() {
             if post == "sconv_res" {
                 inputs.push(draw_f32(vec![rows, width], 0.4, 0.0, &mut rng));
             }
-            let want = run_kept(&g, &[], &mut store, 0, &inputs).unwrap();
+            let want = run_kept(&g, &w_refs, &mut store, 0, &inputs).unwrap();
             let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
             let got = runner.run(&views).unwrap().remove(0);
             let (got, want) = (got.floats().unwrap(), want[0].floats().unwrap());
@@ -575,24 +599,18 @@ fn rocm_delta_knobs() {
         &dev_r4_scope,
     )
     .unwrap();
-    assert!(
-        fixed_rocm(p_abs.steps[0].kernel.source())
-            .1
-            .starts_with("#define ROCM_DELTA_WAVES 6\n")
-    );
+    let has_waves =
+        |p: &tessera_lower::Plan, s| fixed_rocm(p.steps[0].kernel.source()).1.starts_with(s);
+    assert!(has_waves(&p_abs, "#define ROCM_DELTA_WAVES 6\n"));
     let g_div = delta_graph(128, false, Some(4), true, false);
-    let p_div_hit = lower(&g_div, 0, &[(Rows, 9)], &dev_r9_scope).unwrap();
-    assert!(
-        fixed_rocm(p_div_hit.steps[0].kernel.source())
-            .1
-            .starts_with("#define ROCM_DELTA_WAVES 6\n")
-    );
-    let p_div_miss = lower(&g_div, 0, &[(Rows, 9)], &dev_r4_scope).unwrap();
-    assert!(
-        !fixed_rocm(p_div_miss.steps[0].kernel.source())
-            .1
-            .starts_with("#define ROCM_DELTA_WAVES ")
-    );
+    assert!(has_waves(
+        &lower(&g_div, 0, &[(Rows, 9)], &dev_r9_scope).unwrap(),
+        "#define ROCM_DELTA_WAVES 6\n"
+    ));
+    assert!(!has_waves(
+        &lower(&g_div, 0, &[(Rows, 9)], &dev_r4_scope).unwrap(),
+        "#define ROCM_DELTA_WAVES "
+    ));
 
     // Unrelated trailing nodes must not pollute explain knob traces.
     let g_tail = delta_graph(128, false, Some(4), false, true);
@@ -633,14 +651,7 @@ fn rocm_conv_knobs() {
         let ls = step.kernel.launches(step);
         assert_eq!(
             (ls.len(), ls[0].shape),
-            (
-                n,
-                Shape::Grid {
-                    across,
-                    down,
-                    threads
-                }
-            )
+            (n, Shape::grid((across, down), threads))
         );
     };
     let g = conv_graph(8, 1024, 1, "silu");

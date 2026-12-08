@@ -50,6 +50,7 @@ static METAL_CONV: ConvKernels = ConvKernels {
     group_bytes: 64,
     entry: conv_entry,
     silu: true,
+    bias_silu: false,
 };
 
 fn propose_conv(tree: &Tree, at: T) -> Option<Vec<Draft>> {

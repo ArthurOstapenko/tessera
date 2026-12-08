@@ -35,6 +35,7 @@ static ROCM_CONV: ConvKernels = ConvKernels {
     group_bytes: 256,
     entry: conv_entry,
     silu: true,
+    bias_silu: true,
 };
 
 fn propose_rocm_conv(tree: &Tree, at: T) -> Option<Vec<Draft>> {

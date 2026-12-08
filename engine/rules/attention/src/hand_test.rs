@@ -17,6 +17,7 @@ static TEST_KERNELS: ConvKernels = ConvKernels {
     group_bytes: 0,
     entry: stub_entry,
     silu: true,
+    bias_silu: false,
 };
 
 fn make_conv(rows: usize, keeping: Keeping) -> HandConv {
@@ -78,4 +79,10 @@ fn hand_conv_decode_load() {
     assert_eq!(peeks.written, 512.0);
     assert_eq!(stores.written, 5120.0);
     assert!(stores.written > peeks.written);
+    let mut b_f32 = make_conv(1, Keeping::Peeks);
+    b_f32.post_mode = 4;
+    let mut b_bf16 = make_conv(1, Keeping::Peeks);
+    b_bf16.post_mode = 5;
+    assert_eq!(b_f32.load(len).unwrap().reads.last().copied(), Some(512.0));
+    assert_eq!(b_bf16.load(len).unwrap().reads.last().copied(), Some(256.0));
 }

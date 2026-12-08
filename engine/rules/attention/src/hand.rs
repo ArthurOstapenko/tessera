@@ -170,6 +170,8 @@ pub struct ConvKernels {
     pub entry: fn(usize, usize) -> Option<&'static str>,
     /// Whether a following SiLU fuses as post mode 3.
     pub silu: bool,
+    /// Whether 1D bias + SiLU fuses as modes 4/5.
+    pub bias_silu: bool,
 }
 
 #[derive(Clone, Copy, Debug, Kernel)]
@@ -213,6 +215,7 @@ fn conv_accepts(k: &HandConv, input: usize, form: &dyn Stored) -> bool {
     match input {
         1 => form.name() == if k.w_bf16 { "bf16" } else { "f32" },
         2 | 3 => !form.narrow(),
+        4 if k.post_mode == 5 => form.name() == "bf16",
         _ => form.name() == "f32",
     }
 }
@@ -307,6 +310,8 @@ fn conv_load(k: &HandConv, _len: usize) -> Option<Load> {
     );
     if k.post_mode == 2 {
         reads.push(row_bytes);
+    } else if k.post_mode >= 4 {
+        reads.push((if k.post_mode == 5 { 2 } else { 4 } * k.width) as f64);
     }
     if is_scan && writes_state {
         // Stores emits scan and commit launches.
@@ -363,10 +368,30 @@ fn conv_post(kernels: &ConvKernels, tree: &Tree, at: T) -> Option<(T, u32, f32, 
     if kernels.silu
         && node.term == Term::Stage(Stage::Act(Act::Silu))
         && node.form.name() == "f32"
-        && let [conv] = node.args[..]
-        && matches!(tree.node(conv).term, Term::Op(Op::Conv(_)))
+        && let [u] = node.args[..]
     {
-        return Some((conv, 3, 1.0, None));
+        if matches!(tree.node(u).term, Term::Op(Op::Conv(_))) {
+            return Some((u, 3, 1.0, None));
+        }
+        if kernels.bias_silu
+            && tree.node(u).form.name() == "f32"
+            && let Some(&[a, b]) = tree.inner(u, &Term::Stage(Stage::Add))
+        {
+            for (conv, bias) in [(a, b), (b, a)] {
+                let (cn, bn) = (tree.node(conv), tree.node(bias));
+                let mode = match bn.form.name() {
+                    "f32" => 4,
+                    "bf16" => 5,
+                    _ => continue,
+                };
+                if matches!(cn.term, Term::Op(Op::Conv(c)) if c.state.is_some())
+                    && bn.shape.len() == 1
+                    && cn.shape.last() == Some(&bn.shape[0])
+                {
+                    return Some((conv, mode, 1.0, Some(bias)));
+                }
+            }
+        }
     }
     if node.term == Term::Stage(Stage::Add) && node.form.name() == "f32" && node.args.len() == 2 {
         let [a, b] = [node.args[0], node.args[1]];

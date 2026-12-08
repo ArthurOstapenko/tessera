@@ -18,6 +18,7 @@ static INTEL_CONV: ConvKernels = ConvKernels {
         _ => None,
     },
     silu: true,
+    bias_silu: false,
 };
 
 fn propose_intel_conv(tree: &Tree, at: T) -> Option<Vec<Draft>> {

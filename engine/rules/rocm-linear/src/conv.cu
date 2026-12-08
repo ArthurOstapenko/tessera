@@ -12,16 +12,10 @@ constexpr u32 RCV_BR = 16u;
 constexpr u32 RCV_MAX_H = 16u;
 constexpr u32 RCV_THREADS = 256u;
 
-TESSERA_FN int rcv_warp_max(int v) {
-    return prim::wave_max_i32(v);
-}
-
-TESSERA_FN float rcv_load_w(const u8* w_raw, u64 idx, u32 w_bf16) {
-    if (w_bf16 != 0u) {
-        u16 bits = reinterpret_cast<const u16*>(w_raw)[idx];
-        return __uint_as_float(static_cast<u32>(bits) << 16u);
-    }
-    return reinterpret_cast<const float*>(w_raw)[idx];
+TESSERA_FN float4 rcv_bf16x4(uint2 u) {
+    return make_float4(
+        __uint_as_float(u.x << 16u), __uint_as_float(u.x & 0xffff0000u),
+        __uint_as_float(u.y << 16u), __uint_as_float(u.y & 0xffff0000u));
 }
 
 TESSERA_FN float4 rcv_fma4(float4 a, float4 b, float4 c) {
@@ -38,9 +32,18 @@ TESSERA_FN float4 rcv_add4(float4 a, float4 b) {
     return make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
 }
 
+TESSERA_FN float4 rcv_load_bias4(const float* res, u32 c0, u32 post_mode) {
+    if (post_mode == 4u) return *reinterpret_cast<const float4*>(res + c0);
+    if (post_mode == 5u) {
+        return rcv_bf16x4(*reinterpret_cast<const uint2*>(reinterpret_cast<const u16*>(res) + c0));
+    }
+    return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+}
+
 TESSERA_FN float4 rcv_post(float4 last4, float4 cur, const float* res, u64 at,
-                           u32 post_mode, float post_scale) {
-    if (post_mode == 3u) {
+                           u32 post_mode, float post_scale, float4 bias4) {
+    if (post_mode >= 3u) {
+        if (post_mode >= 4u) last4 = rcv_add4(last4, bias4);
         return make_float4(
             last4.x / (1.0f + expf(-last4.x)), last4.y / (1.0f + expf(-last4.y)),
             last4.z / (1.0f + expf(-last4.z)), last4.w / (1.0f + expf(-last4.w)));
@@ -60,15 +63,10 @@ TESSERA_FN void rcv_load_taps_const(const u8* w_raw, u32 c0, u32 w_bf16, float4 
         float4 r0, r1, r2, r3;
         if (w_bf16 != 0u) {
             const uint2* wb = reinterpret_cast<const uint2*>(w_raw);
-            uint2 u0 = wb[c0], u1 = wb[c0 + 1u], u2 = wb[c0 + 2u], u3 = wb[c0 + 3u];
-            r0 = make_float4(__uint_as_float(u0.x << 16u), __uint_as_float(u0.x & 0xffff0000u),
-                             __uint_as_float(u0.y << 16u), __uint_as_float(u0.y & 0xffff0000u));
-            r1 = make_float4(__uint_as_float(u1.x << 16u), __uint_as_float(u1.x & 0xffff0000u),
-                             __uint_as_float(u1.y << 16u), __uint_as_float(u1.y & 0xffff0000u));
-            r2 = make_float4(__uint_as_float(u2.x << 16u), __uint_as_float(u2.x & 0xffff0000u),
-                             __uint_as_float(u2.y << 16u), __uint_as_float(u2.y & 0xffff0000u));
-            r3 = make_float4(__uint_as_float(u3.x << 16u), __uint_as_float(u3.x & 0xffff0000u),
-                             __uint_as_float(u3.y << 16u), __uint_as_float(u3.y & 0xffff0000u));
+            r0 = rcv_bf16x4(wb[c0]);
+            r1 = rcv_bf16x4(wb[c0 + 1u]);
+            r2 = rcv_bf16x4(wb[c0 + 2u]);
+            r3 = rcv_bf16x4(wb[c0 + 3u]);
         } else {
             const float4* wf = reinterpret_cast<const float4*>(w_raw);
             r0 = wf[c0]; r1 = wf[c0 + 1u]; r2 = wf[c0 + 2u]; r3 = wf[c0 + 3u];
@@ -172,6 +170,7 @@ TESSERA_FN void rcv_fixed_body(
         if (!any) return;
         float4 tw[4];
         rcv_load_taps_const<4u>(w_raw, c0, w_bf16, tw);
+        float4 bias4 = rcv_load_bias4(res, c0, post_mode);
         u64 sbase = u64(s) * u64(HLEN) * u64(width) + u64(c0);
         float4 hist[HLEN];
         bool loaded = false;
@@ -204,7 +203,8 @@ TESSERA_FN void rcv_fixed_body(
             } else if (post_mode == 1u || post_mode == 2u) {
                 cur = *reinterpret_cast<const float4*>(x + at);
             }
-            *reinterpret_cast<float4*>(out + at) = rcv_post(last4, cur, res, at, post_mode, post_scale);
+            *reinterpret_cast<float4*>(out + at) =
+                rcv_post(last4, cur, res, at, post_mode, post_scale, bias4);
         }
         if (loaded && store) {
 #pragma unroll
@@ -221,7 +221,11 @@ TESSERA_FN void rcv_fixed_body(
         u32 r1 = (rows < r0 + RCV_BR) ? rows : (r0 + RCV_BR);
         bool active = (c0 < width);
         float4 tw[4];
-        if (active) rcv_load_taps_const<4u>(w_raw, c0, w_bf16, tw);
+        float4 bias4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (active) {
+            rcv_load_taps_const<4u>(w_raw, c0, w_bf16, tw);
+            bias4 = rcv_load_bias4(res, c0, post_mode);
+        }
         u32 cur_s = 0xFFFFFFFFu, prev = 0xFFFFFFFFu;
         float4 hist[HLEN];
         float4 last4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -234,9 +238,10 @@ TESSERA_FN void rcv_fixed_body(
                     fill_hist(s, false, hist);
                     float4 eff_cur = *reinterpret_cast<const float4*>(x + u64(sm.eff_r) * u64(width) + u64(c0));
                     last4 = step_fn(eff_cur, hist, tw);
-                    float4 cur = (sm.eff_r == r || post_mode == 0u || post_mode == 3u)
+                    float4 cur = (sm.eff_r == r || post_mode == 0u || post_mode >= 3u)
                         ? eff_cur : *reinterpret_cast<const float4*>(x + at);
-                    *reinterpret_cast<float4*>(out + at) = rcv_post(last4, cur, res, at, post_mode, post_scale);
+                    *reinterpret_cast<float4*>(out + at) =
+                        rcv_post(last4, cur, res, at, post_mode, post_scale, bias4);
                 }
                 prev = pos;
                 cur_s = s;
@@ -254,7 +259,8 @@ TESSERA_FN void rcv_fixed_body(
                     } else if (post_mode == 1u || post_mode == 2u) {
                         cur = *reinterpret_cast<const float4*>(x + at);
                     }
-                    *reinterpret_cast<float4*>(out + at) = rcv_post(last4, cur, res, at, post_mode, post_scale);
+                    *reinterpret_cast<float4*>(out + at) =
+                        rcv_post(last4, cur, res, at, post_mode, post_scale, bias4);
                 }
                 prev = pos;
             }
@@ -269,7 +275,7 @@ TESSERA_FN void rcv_fixed_body(
     for (int r = static_cast<int>(rows) - 1 - static_cast<int>(tid); r >= 0; r -= static_cast<int>(blockDim.x)) {
         if (slots[r] == s) { my_last = r; break; }
     }
-    int sg_last = rcv_warp_max(my_last);
+    int sg_last = prim::wave_max_i32(my_last);
     u32 n_sg = blockDim.x >> 5u;
     if ((tid & 31u) == 0u) tg_last_sg[tid >> 5u] = sg_last;
     prim::block_sync();
