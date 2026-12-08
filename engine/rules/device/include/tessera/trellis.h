@@ -380,9 +380,8 @@ TESSERA_FN u32 decode_pmul1x_f16x2(u32 w) {
     return fma_f16x2(pmul1x_sums(w), 0x1EEE1EEEu, 0xC931C931u);
 }
 
-TESSERA_FN u32 narrow_pair_e4m3(u32 h) {
-    return narrow_f16x2_e4m3(h);
-}
+template <bool SIGNED_ZERO = true>
+TESSERA_FN u32 narrow_pair_e4m3(u32 h) { return narrow_f16x2_e4m3(h); }
 
 TESSERA_FN float narrow_f32_sw(float v) {
     return prim::from_e4m3(prim::to_e4m3(f16_to_f32(f32x2_to_f16x2(v, v) & 0xFFFFu)));
@@ -426,16 +425,15 @@ TESSERA_FN u32 ld_nc_u32(const u8* p) {
     return *reinterpret_cast<const u32*>(p);
 }
 
-TESSERA_FN u32 narrow_pair_e4m3(u32 h) {
-    return narrow_f16x2_e4m3_sw(h);
-}
+template <bool SIGNED_ZERO = true>
+TESSERA_FN u32 narrow_pair_e4m3(u32 h) { return narrow_f16x2_e4m3_sw<SIGNED_ZERO>(h); }
 
 // Decodes two mul1-f16 states to exact fp16x2 integers `sum - 510`.
 TESSERA_FN u32 decode_mul1_f16_int_f16x2(u32 a, u32 b) {
-    u32 za = mul_u24_const<MUL1>(a & 0xFFFFu), zb = mul_u24_const<MUL1>(b & 0xFFFFu);
-    u32 sa = (za & 255u) + ((za >> 8u) & 255u) + ((za >> 16u) & 255u) + (za >> 24u);
-    u32 sb = (zb & 255u) + ((zb >> 8u) & 255u) + ((zb >> 16u) & 255u) + (zb >> 24u);
-    return f32x2_to_f16x2(float(int(sa) - 510), float(int(sb) - 510));
+    u32 sx = __builtin_amdgcn_sad_u8(mul_u24_const<MUL1>(a & 0xFFFFu), 0u, 0x6400u);
+    u32 sy = __builtin_amdgcn_sad_u8(mul_u24_const<MUL1>(b & 0xFFFFu), 0u, 0x6400u);
+    f16x2 d = __builtin_bit_cast(f16x2, __builtin_amdgcn_perm(sy, sx, 0x05040100u)) - __builtin_bit_cast(f16x2, 0x65FE65FEu);
+    return __builtin_bit_cast(u32, d);
 }
 
 // Rounds one f16 value to E4M3, saturated at 448.
@@ -451,11 +449,9 @@ TESSERA_FN float narrow_f32(float v) {
 template <u32 BOOK>
 TESSERA_FN u32 decode_pair_f16x2(u32 a, u32 b) {
     if constexpr (BOOK == BOOK_MUL1) {
-        u32 za = mul_u24_const<MUL1>(a), zb = mul_u24_const<MUL1>(b);
-        u32 sa = (za & 255u) + ((za >> 8u) & 255u) + ((za >> 16u) & 255u) + (za >> 24u);
-        u32 sb = (zb & 255u) + ((zb >> 8u) & 255u) + ((zb >> 16u) & 255u) + (zb >> 24u);
-        return f32x2_to_f16x2(float(1024u + sa) * MUL1_SCALE + MUL1_OFFSET,
-                              float(1024u + sb) * MUL1_SCALE + MUL1_OFFSET);
+        u32 sx = __builtin_amdgcn_sad_u8(mul_u24_const<MUL1>(a), 0u, 0x6400u);
+        u32 sy = __builtin_amdgcn_sad_u8(mul_u24_const<MUL1>(b), 0u, 0x6400u);
+        return fma_f16x2(__builtin_amdgcn_perm(sy, sx, 0x05040100u), 0x1EEE1EEEu, 0xC931C931u);
     } else {
         u32 x = (mul_u24_const<MCG>(a) & 0x8FFF8FFFu) ^ 0x3B603B60u;
         u32 y = (mul_u24_const<MCG>(b) & 0x8FFF8FFFu) ^ 0x3B603B60u;
@@ -477,11 +473,11 @@ TESSERA_FN u32 decode_pmcgx_f16x2(u32 w) {
 template <bool INT>
 TESSERA_FN u32 pmul1x_pair(u32 w) {
     u32 x1 = mul_u24_const<PMUL1X_1>(w), x2 = mul_u24_const<PMUL1X_2>(w);
-    u32 s0 = (x1 & 255u) + ((x1 >> 8u) & 255u) + ((x2 >> 16u) & 255u) + (x2 >> 24u);
-    u32 s1 = ((x1 >> 16u) & 255u) + (x1 >> 24u) + (x2 & 255u) + ((x2 >> 8u) & 255u);
-    if (INT) return f32x2_to_f16x2(float(int(s0) - 510), float(int(s1) - 510));
-    return f32x2_to_f16x2(float(1024u + s0) * MUL1_SCALE + MUL1_OFFSET,
-                          float(1024u + s1) * MUL1_SCALE + MUL1_OFFSET);
+    u32 s0 = __builtin_amdgcn_sad_u8(__builtin_amdgcn_perm(x2, x1, 0x07060100u), 0u, 0x6400u);
+    u32 s1 = __builtin_amdgcn_sad_u8(__builtin_amdgcn_perm(x2, x1, 0x05040302u), 0u, 0x6400u);
+    u32 pk = __builtin_amdgcn_perm(s1, s0, 0x05040100u);
+    if constexpr (INT) return __builtin_bit_cast(u32, __builtin_bit_cast(f16x2, pk) - __builtin_bit_cast(f16x2, 0x65FE65FEu));
+    return fma_f16x2(pk, 0x1EEE1EEEu, 0xC931C931u);
 }
 
 // Decodes one pmul1x-f16 state to exact fp16x2 integers `S_j - 510`.
@@ -519,10 +515,10 @@ TESSERA_FN void wht128(float v[4], float scale) {
     for (u32 i = 0u; i < 4u; i++) v[i] *= scale;
 }
 
-template <u32 BOOK>
+template <u32 BOOK, bool SIGNED_ZERO = true>
 TESSERA_FN u32 decode_pair(u32 a, u32 b) {
     if constexpr (BOOK == BOOK_MUL1_F16) return decode_mul1_f16_int_f16x2(a, b);
-    else return narrow_pair_e4m3(decode_pair_f16x2<BOOK>(a, b));
+    else return narrow_pair_e4m3<SIGNED_ZERO>(decode_pair_f16x2<BOOK>(a, b));
 }
 
 TESSERA_FN u32 decode_pmcgx(u32 w) {
@@ -613,15 +609,23 @@ TESSERA_FN void decode_words(u32 a, u32 b, const word_map& wm, u32 frag[4]) {
         frag[3] = decode_state<BOOK>(word_at<12u>(hi, lo, 6u * K));
 #endif
     } else {
-        u32 hi = shf_l(b, a, s0);
-        u32 lo = b << s0;
         u32 st[8];
+#if defined(TESSERA_HIP)
+        if constexpr (K == 4u) {
+            u32 hi = __builtin_amdgcn_alignbit(a, b, 12u), mid = __builtin_amdgcn_alignbit(hi, b << 20u, 16u);
+            st[0] = hi >> 16u; st[1] = __builtin_amdgcn_ubfe(hi, 12u, 16u);
+            st[2] = __builtin_amdgcn_ubfe(hi, 8u, 16u); st[3] = __builtin_amdgcn_ubfe(hi, 4u, 16u);
+            st[4] = hi & 0xFFFFu; st[5] = __builtin_amdgcn_ubfe(mid, 12u, 16u);
+            st[6] = __builtin_amdgcn_ubfe(mid, 8u, 16u); st[7] = __builtin_amdgcn_ubfe(mid, 4u, 16u);
+        } else
+#endif
+        {
+            u32 hi = shf_l(b, a, s0), lo = b << s0;
 #pragma unroll
-        for (u32 s = 0u; s < 8u; s++) st[s] = word_at<16u>(hi, lo, K * s);
-        frag[0] = decode_pair<BOOK>(st[0], st[1]);
-        frag[1] = decode_pair<BOOK>(st[4], st[5]);
-        frag[2] = decode_pair<BOOK>(st[2], st[3]);
-        frag[3] = decode_pair<BOOK>(st[6], st[7]);
+            for (u32 s = 0u; s < 8u; s++) st[s] = word_at<16u>(hi, lo, K * s);
+        }
+        frag[0] = decode_pair<BOOK, false>(st[0], st[1]); frag[1] = decode_pair<BOOK, false>(st[4], st[5]);
+        frag[2] = decode_pair<BOOK, false>(st[2], st[3]); frag[3] = decode_pair<BOOK, false>(st[6], st[7]);
     }
 }
 
