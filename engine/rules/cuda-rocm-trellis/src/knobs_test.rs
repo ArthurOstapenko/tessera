@@ -238,4 +238,14 @@ fn scoped_trellis_knobs() {
     assert_eq!(eval(&hit), (2, 16, Ok(64), 2, 512, 128, 32));
     assert_eq!(eval(&miss_rows), miss_want);
     assert_eq!(eval(&miss_chip), miss_want);
+
+    for (chip, tile, qa, o) in [("sm_120", 128, 6, 2), ("sm_121", 64, 1, 1)] {
+        let t = scoped_tree(&g, 512, chip, &[]);
+        let got = (
+            resolve_tile(&t, "trellis_turned", 512, 512, false),
+            cuda_pre_ks(&t, "trellis_turned", 512, 2048, 6144, 128),
+            cuda_pre_ks(&t, "trellis_turned", 512, 6144, 4096, 128),
+        );
+        assert_eq!(got, (Ok(tile), qa, o));
+    }
 }

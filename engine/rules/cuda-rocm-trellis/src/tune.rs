@@ -24,14 +24,17 @@ pub struct DtrTune<'a>(DtrTuneInner<'a>);
 macro_rules! dtr_knobs {
     (@ret) => { usize };
     (@ret unset) => { Option<usize> };
-    ($($name:ident $(= $default:expr)?, knob $range:expr $(, $unset:ident)?;)*) => {
+    ($($name:ident $(= $default:expr)?, knob $range:expr $(, $unset:ident)?;)*
+     $(@chip $($cname:ident = $cval:expr, chip $chip:literal;)*)?) => {
         tessera_registry::knob_table! {
             kernel "trellis_mma" as MmaTune;
             $($name $(= $default)?, knob $range $(, $unset)?;)*
+            $($($cname = $cval, chip $chip;)*)?
         }
         tessera_registry::knob_table! {
             kernel "trellis_turned" as TurnedTune;
             $($name $(= $default)?, knob $range $(, $unset)?;)*
+            $($($cname = $cval, chip $chip;)*)?
         }
         impl<'a> DtrTune<'a> {
             $(pub fn $name(self) -> dtr_knobs!(@ret $($unset)?) {
@@ -69,6 +72,8 @@ dtr_knobs! {
     t16_min_blocks, knob 1..=16, unset;
     prep_min_blocks, knob 1..=16, unset;
     reduce_min_blocks, knob 1..=16, unset;
+    @chip
+    prefill_min_groups = 1, chip "sm_120";
 }
 
 tessera_registry::knob_table! {
@@ -81,6 +86,10 @@ tessera_registry::knob_table! {
     cap_small = 8, knob 1..=16;
     cap_t128 = 4, knob 1..=16;
     cap = 6, knob 1..=16;
+    max_base = 256, chip "sm_120";
+    mid_base = 64, chip "sm_120";
+    target = 384, chip "sm_120";
+    cap_t128 = 6, chip "sm_120";
 }
 
 tessera_registry::knob_table! {
