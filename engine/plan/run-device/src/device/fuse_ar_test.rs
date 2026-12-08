@@ -1,23 +1,23 @@
-use super::fuse_ar::{bind_args, check_add_norm, direct_slot, slot_dead_after};
+use super::fuse_ar::{bind_args, check_add_norm, check_hc_post, direct_slot, slot_dead_after};
+use tessera_gpukit::launch::Bound;
 use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::kernels::AllReduce;
 use tessera_lower::{
-    Arg, ByBackend, Extent, Kernel, KernelRef, Launch, Needs, Output, Plan, Resident, Slot, Source,
-    Step,
+    Arg, ByBackend, Extent, Kernel, KernelRef, Launch, Needs, Output, Plan, Slot, Source, Step,
 };
 use tessera_mem::DType;
 
 #[derive(Clone, Debug)]
 struct K(&'static str);
+
 impl Kernel for K {
     fn name(&self) -> &'static str {
         self.0
     }
     fn source(&self) -> Source {
-        Source::Fixed {
-            text: ByBackend::from_fn(|_| ""),
-            entry: self.0,
-        }
+        let text = ByBackend::from_fn(|_| "");
+        let entry = self.0;
+        Source::Fixed { text, entry }
     }
     fn launches(&self, _: &Step) -> Vec<Launch> {
         vec![]
@@ -25,144 +25,252 @@ impl Kernel for K {
     fn needs(&self) -> Needs {
         Needs::text()
     }
-    fn resident(&self) -> Option<Resident> {
-        None
+}
+
+fn kr(k: &'static str, w: Slot) -> KernelRef {
+    let len = w.len;
+    let wire = DType::F32;
+    let bf16 = w.form.name() == "bf16";
+    let ar = AllReduce { len, wire, bf16 };
+    if k.is_empty() {
+        KernelRef::new(ar)
+    } else {
+        KernelRef::new(K(k))
+    }
+}
+
+fn base(kr: KernelRef, write: Slot) -> Step {
+    let (rule, site) = ("t", None);
+    let (reads, also, covers) = (vec![], vec![], vec![]);
+    let (zone, lane, table, index_table) = (0, 0, None, None);
+    Step {
+        kernel: kr,
+        rule,
+        site,
+        reads,
+        write,
+        also,
+        covers,
+        zone,
+        lane,
+        table,
+        index_table,
     }
 }
 
 fn st(r: &[Slot], w: Slot, a: &[Slot], k: &'static str) -> Step {
-    let kr = if k.is_empty() {
-        KernelRef::new(AllReduce {
-            len: w.len,
-            wire: DType::F32,
-            bf16: w.form.name() == "bf16",
-        })
-    } else {
-        KernelRef::new(K(k))
-    };
-    Step {
-        kernel: kr,
-        rule: "t",
-        site: None,
-        reads: r.into(),
-        write: w,
-        also: a.into(),
-        covers: vec![],
-        zone: 0,
-        lane: 0,
-        table: None,
-        index_table: None,
-    }
+    let mut s = base(kr(k, w), w);
+    s.reads = r.into();
+    s.also = a.into();
+    s
+}
+
+fn out(slot: Slot) -> Output {
+    let shape = vec![6144];
+    Output { slot, shape }
 }
 
 fn pl(steps: Vec<Step>, o: Option<Slot>) -> Plan {
+    let outputs = o.into_iter().map(out).collect();
     Plan {
-        outputs: o
-            .map(|slot| Output {
-                slot,
-                shape: vec![6144],
-            })
-            .into_iter()
-            .collect(),
+        outputs,
         steps,
         ..Default::default()
     }
+}
+
+fn two(a: Step, b: Step) -> Plan {
+    pl(vec![a, b], None)
+}
+
+fn slot(b: u32, w: usize, bf16: bool) -> Slot {
+    let form = if bf16 { BF16_FORM } else { F32_FORM };
+    let s = Slot::floats(b, w);
+    Slot { form, ..s }
+}
+
+fn win(s: Slot, offset: usize, len: usize) -> Slot {
+    Slot { offset, len, ..s }
+}
+
+fn ptr(b: Bound<'_>) -> u64 {
+    let Bound::Pointer(p) = b else {
+        panic!("expected Pointer")
+    };
+    p
 }
 
 #[test]
 fn fuse_ar_checks() {
     let [s0, s1, s2, s3] = [0, 1, 2, 3].map(|b| Slot::floats(b, 6144));
     let (sm0, sm3) = (Slot::floats(0, 2048), Slot::floats(3, 2048));
-    let tl = Slot {
-        offset: 8192,
-        len: 4096,
-        ..s1
-    };
     let (b0, b1) = (st(&[s1, s2], s3, &[s2], ""), st(&[s3], sm0, &[], ""));
-    let a = pl(
-        vec![st(&[s1, s2], s1, &[s2], ""), st(&[s1], s3, &[], "")],
-        Some(s1),
-    );
+    let a = two(st(&[s1, s2], s1, &[s2], ""), st(&[s1], s3, &[], ""));
     let b = pl(vec![b0.clone(), b1.clone(), st(&[sm0], sm3, &[], "")], None);
     let c = pl(
-        vec![b0, b1, st(&[tl], Slot::floats(3, 4096), &[], "")],
+        vec![
+            b0,
+            b1,
+            st(&[win(s1, 8192, 4096)], Slot::floats(3, 4096), &[], ""),
+        ],
         None,
     );
     assert!(slot_dead_after(&a, 0, s1));
     assert!(slot_dead_after(&b, 0, s1));
     assert!(!slot_dead_after(&c, 0, s1));
-    let v = [1, 6144, 1e-5f32.to_bits()];
-    let p = pl(
-        vec![st(&[s0], s1, &[], ""), st(&[s1, s2], s3, &[], "block_norm")],
-        None,
-    );
-    let g = check_add_norm(&p, &p.steps[0], 1, &p.steps[1], &v, |s| {
-        s.buffer as u64 + 10
-    })
-    .unwrap();
-    assert_eq!(
-        (g.from, g.resid, g.weight, g.out, g.rows, g.width),
-        (10, 0, 12, 13, 1, 6144)
-    );
     let p_id = |s: Slot| s.buffer as u64;
+    let off = |s: Slot| s.buffer as u64 + 10;
+    let v = [1, 6144, 1e-5f32.to_bits()];
+    let p = two(st(&[s0], s1, &[], ""), st(&[s1, s2], s3, &[], "block_norm"));
+    let g = check_add_norm(&p, &p.steps[0], 1, &p.steps[1], &v, off).unwrap();
+    let got = (g.from, g.resid, g.weight, g.out, g.rows, g.width);
+    assert_eq!(got, (10, 0, 12, 13, 1, 6144));
     let bad = st(&[s1, Slot::floats(2, 2048)], s3, &[], "lane_norm");
     assert!(check_add_norm(&p, &p.steps[0], 1, &bad, &v, p_id).is_none());
     let live = pl(p.steps, Some(s1));
     assert!(check_add_norm(&live, &live.steps[0], 1, &live.steps[1], &v, p_id).is_none());
-    let slot = |b, w, bf16| Slot {
-        form: if bf16 { BF16_FORM } else { F32_FORM },
-        ..Slot::floats(b, w)
-    };
+    // Uncached BF16 re-reads residual, so overlapping save corrupts it.
     let alias = |w, bf16, save| {
         let [s0, s1, s2, s3, s4] = [0, 1, 2, 3, 4].map(|b| slot(b, w, bf16));
-        let p = pl(
-            vec![
-                st(&[s0], s1, &[], ""),
-                st(&[s1, s2, s3], s4, &[save], "block_add_norm_save"),
-            ],
-            None,
+        let p = two(
+            st(&[s0], s1, &[], ""),
+            st(&[s1, s2, s3], s4, &[save], "block_add_norm_save"),
         );
         check_add_norm(&p, &p.steps[0], 1, &p.steps[1], &[1, w as u32, v[2]], p_id)
     };
     let r = slot(2, 8256, true);
     assert!(alias(8256, true, r).is_none());
-    assert!(alias(8256, true, Slot { offset: 64, ..r }).is_none());
+    assert!(alias(8256, true, win(r, 64, r.len)).is_none());
     assert!(alias(8256, true, slot(5, 8256, true)).is_some());
     assert!(alias(8192, true, slot(2, 8192, true)).is_some());
     assert!(alias(8256, false, slot(2, 8256, false)).is_some());
+    // The fused kernel re-reads `src` while writing `out` and `save`.
 
+    // The unfused consumer reads `src` once.
+    let over = |write: Slot, also: Slot| {
+        let p = two(
+            st(&[s0], s1, &[], ""),
+            st(&[s1, s2, s3], write, &[also], "block_add_norm_save"),
+        );
+        check_add_norm(&p, &p.steps[0], 1, &p.steps[1], &v, p_id)
+    };
+    assert!(over(s0, Slot::floats(4, 6144)).is_none());
+    assert!(over(Slot::floats(4, 6144), s0).is_none());
     // Three-slot direct schedule avoids consecutive and wrap-around reuse.
     for count in [2usize, 3, 4, 5, 17, 278] {
         let sched: Vec<usize> = (0..count).map(|i| direct_slot(i, count)).collect();
-        for w in sched.windows(2) {
-            assert_ne!(w[0], w[1]);
-        }
+        assert!(sched.windows(2).all(|w| w[0] != w[1]), "count {count}");
         assert_ne!(sched[count - 1], sched[0]);
-        assert!(sched.iter().all(|&s| s < 3));
+        assert!(sched.iter().all(|&s| s < 3), "count {count}");
     }
-    let target = Slot {
-        offset: 64,
-        form: BF16_FORM,
-        ..Slot::floats(1, 128)
-    };
     let other = Slot::floats(2, 64);
+    let target = win(slot(1, 128, true), 64, 128);
+    let zero = Extent::Fixed(0);
     let args = [
-        Arg::Buffer(other, Extent::Fixed(0)),
+        Arg::Buffer(other, zero),
         Arg::Buffer(target, Extent::Fixed(16)),
     ];
-    let bound = bind_args(
-        &args,
-        Some((target, 0x8000_0000)),
-        |s| (s.buffer as u64 + 1) * 0x1000,
-        |s| s.buffer as u64,
-    )
-    .unwrap();
-    let ptrs: Vec<u64> = bound
-        .bound()
-        .map(|b| match b {
-            tessera_gpukit::launch::Bound::Pointer(p) => p,
-            _ => panic!("expected Pointer"),
-        })
-        .collect();
+    let face = Some((target, 0x8000_0000));
+    let scale = |s: Slot| (s.buffer as u64 + 1) * 0x1000;
+    let base = |s: Slot| s.buffer as u64;
+    let bound = bind_args(&args, face, scale, base).unwrap();
+    let ptrs: Vec<u64> = bound.bound().map(ptr).collect();
     assert_eq!(ptrs, vec![0x3000, 0x8000_0000 + 32]);
+}
+
+#[test]
+fn hc_post_needs_vec4() {
+    let hc = 4usize;
+    let ptr = |s: Slot| s.buffer as u64 + 10;
+    let plan = |hidden: usize| {
+        let (src, ar) = (Slot::floats(0, hidden), Slot::floats(1, hidden));
+        let (hyper, inj) = (Slot::floats(2, hc * hidden), Slot::floats(3, hc));
+        let out = Slot::floats(4, hc * hidden);
+        let p = two(
+            st(&[src], ar, &[], ""),
+            st(&[hyper, ar, inj], out, &[], "intel_hc_post"),
+        );
+        (p, [1u32, hc as u32, hidden as u32])
+    };
+    // A whole number of vec4 columns fuses.
+    let (p, vals) = plan(6144);
+    let gate = check_hc_post(&p, &p.steps[0], 1, &p.steps[1], &vals, ptr);
+    assert_eq!(gate.map(|g| g.hidden), Some(6144));
+    // `hidden % 4 != 0` declines the fused fold.
+
+    // The planner and the launch gate must agree.
+    let (p, vals) = plan(6143);
+    assert!(check_hc_post(&p, &p.steps[0], 1, &p.steps[1], &vals, ptr).is_none());
+    let (p, vals) = plan(1);
+    assert!(check_hc_post(&p, &p.steps[0], 1, &p.steps[1], &vals, ptr).is_none());
+}
+
+#[test]
+fn hc_post_gates() {
+    let (hidden, hc) = (6144usize, 4usize);
+    let vals = [1u32, hc as u32, hidden as u32];
+    let at = |s: Slot| s.buffer as u64 + 10;
+    let post = |p: &Plan, step: &Step, v: &[u32]| check_hc_post(p, &p.steps[0], 1, step, v, at);
+    let case = |hyper_b, y_b, inj_b, out_b| {
+        let (src, ar) = (slot(0, hidden, y_b), slot(1, hidden, y_b));
+        let hyper = slot(2, hc * hidden, hyper_b);
+        let inj = slot(3, hc, inj_b);
+        let out = slot(4, hc * hidden, out_b);
+        let p = two(
+            st(&[src], ar, &[], ""),
+            st(&[hyper, ar, inj], out, &[], "intel_hc_post"),
+        );
+        (p, (src, hyper, inj, out))
+    };
+    // Uniform f32 leaves flags at zero.
+    let (p, _) = case(false, false, false, false);
+    let g = post(&p, &p.steps[1], &vals).unwrap();
+    let got = (
+        g.from, g.hyper, g.inj, g.out, g.rows, g.hc, g.hidden, g.flags, g.io_bf16, g.wire,
+    );
+    assert_eq!(got, (10, 12, 13, 14, 1, hc, hidden, 0, false, DType::F32));
+    // Uniform bf16 leaves flags at 0xF.
+    let (p, _) = case(true, true, true, true);
+    let g = post(&p, &p.steps[1], &vals).unwrap();
+    assert_eq!((g.flags, g.io_bf16), (0xF, true));
+    // Mixed forms need the flags argument.
+    let (p, _) = case(true, true, false, true);
+    assert!(post(&p, &p.steps[1], &vals).is_none());
+    let mut four = vals.to_vec();
+    four.push(0b1011);
+    assert_eq!(post(&p, &p.steps[1], &four).unwrap().flags, 0b1011);
+    four[3] = 0;
+    assert!(post(&p, &p.steps[1], &four).is_none());
+    // `y` must be the all-reduce output slot.
+    let (p, (src, hyper, inj, out)) = case(false, false, false, false);
+    let swapped = st(&[hyper, inj, src], out, &[], "intel_hc_post");
+    assert!(post(&p, &swapped, &vals).is_none());
+    // Writing over `inj` corrupts later lanes.
+    let alias = win(out, 0, hc);
+    let aliased = st(
+        &[hyper, Slot::floats(1, hidden), alias],
+        out,
+        &[],
+        "intel_hc_post",
+    );
+    assert!(post(&p, &aliased, &vals).is_none());
+    // `out` over `src` corrupts the fused re-read.
+    let over = st(
+        &[hyper, Slot::floats(1, hidden), inj],
+        src,
+        &[],
+        "intel_hc_post",
+    );
+    assert!(post(&p, &over, &vals).is_none());
+    // Counts must describe the all-reduce output exactly.
+    let short = [1, hc as u32, hidden as u32 - 4];
+    let wide = [1, hc as u32 + 1, hidden as u32];
+    assert!(post(&p, &p.steps[1], &short).is_none());
+    assert!(post(&p, &p.steps[1], &wide).is_none());
+    // A plain `hc_post` entry never matches the fused path.
+    let other = st(&[hyper, Slot::floats(1, hidden), inj], out, &[], "hc_post");
+    assert!(post(&p, &other, &vals).is_none());
+    // A live all-reduce output blocks the fold.
+    let live = pl(p.steps, Some(Slot::floats(1, hidden)));
+    assert!(post(&live, &live.steps[1], &vals).is_none());
 }

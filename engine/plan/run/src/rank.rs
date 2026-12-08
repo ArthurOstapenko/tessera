@@ -30,6 +30,22 @@ pub struct AddNorm {
     pub io_bf16: bool,
 }
 
+/// Parameters for a fused all-reduce and hyper-connection post-mix.
+#[derive(Clone, Copy, Debug)]
+pub struct HcPostSum {
+    pub from: u64,
+    pub hyper: u64,
+    pub inj: u64,
+    pub out: u64,
+    pub rows: usize,
+    pub hc: usize,
+    pub hidden: usize,
+    /// Bits 0..3 mark `hyper`, `y`, `inj`, `out` as BF16.
+    pub flags: u8,
+    pub wire: DType,
+    pub io_bf16: bool,
+}
+
 /// Parameters for a reduce-scatter or contiguous row gather.
 #[derive(Clone, Copy, Debug)]
 pub struct SliceOp {
@@ -64,6 +80,10 @@ pub trait Sum {
     }
     /// Queues a fused all-reduce, residual add, and RMS norm.
     fn sum_add_norm(&mut self, _args: AddNorm) -> Result<bool, Error> {
+        Ok(false)
+    }
+    /// Queues a fused all-reduce and hyper-connection post-mix.
+    fn sum_hc_post(&mut self, _args: HcPostSum) -> Result<bool, Error> {
         Ok(false)
     }
     /// Whether split-phase send and wait handles this sum.

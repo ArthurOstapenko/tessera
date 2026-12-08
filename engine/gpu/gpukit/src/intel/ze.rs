@@ -9,6 +9,11 @@ use std::sync::OnceLock;
 #[repr(transparent)]
 pub(super) struct Handle(pub *mut c_void);
 
+/// A context handle, so a driver handle cannot be passed.
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+pub(super) struct Ctx(pub Handle);
+
 // Callers serialize list and kernel changes.
 unsafe impl Send for Handle {}
 unsafe impl Sync for Handle {}
@@ -108,6 +113,9 @@ tessera_dl::library! {
         pub ipc_put: unsafe extern "C" fn(Handle, IpcMemHandle) -> ResultCode = "zeMemPutIpcHandle",
         pub ipc_open: unsafe extern "C" fn(Handle, Handle, IpcMemHandle, u32, *mut *mut c_void) -> ResultCode = "zeMemOpenIpcHandle",
         pub ipc_close: unsafe extern "C" fn(Handle, *const c_void) -> ResultCode = "zeMemCloseIpcHandle",
+        pub make_resident: unsafe extern "C" fn(Handle, Handle, *mut c_void, usize) -> ResultCode = "zeContextMakeMemoryResident",
+        pub evict: unsafe extern "C" fn(Handle, Handle, *mut c_void, usize) -> ResultCode = "zeContextEvictMemory",
+        pub page_size: unsafe extern "C" fn(Ctx, Handle, usize, *mut usize) -> ResultCode = "zeVirtualMemQueryPageSize",
         pub copy: unsafe extern "C" fn(Handle, *mut c_void, *const c_void, usize, Handle, u32, WaitList) -> ResultCode = "zeCommandListAppendMemoryCopy",
         pub fill: unsafe extern "C" fn(Handle, *mut c_void, *const c_void, usize, usize, Handle, u32, WaitList) -> ResultCode = "zeCommandListAppendMemoryFill",
         pub module_create: unsafe extern "C" fn(Handle, Handle, *const ModuleDesc, *mut Handle, *mut Handle) -> ResultCode = "zeModuleCreate",

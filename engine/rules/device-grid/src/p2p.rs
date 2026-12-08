@@ -9,23 +9,18 @@ use tessera_gpukit::device::{Device, DeviceBuffer, IpcHandle, cached_context};
 use tessera_gpukit::launch::{KernelArgs, Launch};
 use tessera_lower::Knobs;
 use tessera_mem::DType;
-use tessera_run::Sum;
+use tessera_run::{AddNorm, HcPostSum, Sum};
 
-const KERNEL: &str = include_str!("p2p/p2p.kernel");
-const OPS: &str = include_str!("p2p/ops.kernel");
-const OPS_U4: &str = include_str!("p2p/ops_u4.kernel");
-const COLLECT: &str = include_str!("p2p/collect.kernel");
-const INTEL: &str = include_str!("p2p/intel.kernel");
+mod fused;
+#[cfg(test)]
+mod fused_test;
 
-/// Full P2P kernel source combining sum and collective kernels.
-pub(crate) fn source() -> String {
-    format!("{KERNEL}\n{OPS}\n{COLLECT}")
-}
+use fused::{FUSED_MAX_WIDTH, Peers};
+pub(crate) use fused::{
+    HC_POST_BF16_ENTRY, HC_POST_ENTRY, ONE_SHOT_MAX, SUM_NORM_BF16_ENTRY, SUM_NORM_ENTRY,
+    ack_offset, area_bytes, intel_sched, intel_source, resident_payload, resident_ranges, source,
+};
 
-/// Full Intel OpenCL P2P kernel source.
-pub(crate) fn intel_source() -> String {
-    format!("{INTEL}\n{OPS_U4}\n{OPS}\n{COLLECT}")
-}
 const ENTRY: &str = "tessera_p2p_sum";
 const GATHER_ENTRY: &str = "tessera_p2p_gather";
 const GATHER_ROWS_ENTRY: &str = "tessera_p2p_gather_rows";
@@ -46,7 +41,7 @@ const MAX_RANKS: usize = 8;
 const MAX_FLOATS: usize = 4 << 20;
 const H16_MAX_FLOATS: usize = (8 << 20) - 16;
 const FP8_MAX_FLOATS: usize = 14 << 20;
-const MAX_BYTES: usize = MAX_FLOATS * 4;
+pub(crate) const MAX_BYTES: usize = MAX_FLOATS * 4;
 
 fn wire_chunk(wire: DType) -> usize {
     match wire {
@@ -89,6 +84,11 @@ tessera_registry::knob_table! {
     crossover = CROSS[0], knob 0..=MAX_BYTES as u64;
     scatter_crossover = CROSS[1], knob 0..=MAX_BYTES as u64;
     intel_spins = INTEL_SPINS, knob 1..=usize::MAX as u64;
+    one_shot_max_bytes = ONE_SHOT_MAX, knob 0..=MAX_BYTES as u64;
+    resident = 1, knob 0..=1;
+    sum_add_norm = 1, knob 0..=1;
+    hc_post_sum = 1, knob 0..=1;
+    fused_max_width = FUSED_MAX_WIDTH, knob 1..=MAX_BYTES as u64;
 }
 
 /// Rank-local launch knobs and group-wide schedule thresholds.
@@ -99,6 +99,11 @@ pub(crate) struct P2pKnobs {
     pub min_blocks: Option<usize>,
     pub cross: [usize; 2],
     pub intel_spins: usize,
+    pub one_shot_max: usize,
+    pub resident: bool,
+    pub sum_add_norm: bool,
+    pub hc_post_sum: bool,
+    pub fused_max_width: usize,
 }
 
 /// Resolves local launch knobs by `chip`, protocol thresholds group-wide.
@@ -113,6 +118,12 @@ pub(crate) fn resolve_knobs(knobs: &Knobs, arch: &str) -> P2pKnobs {
         min_blocks: local.min_blocks(),
         cross: [group.crossover(), group.scatter_crossover()],
         intel_spins: local.intel_spins(),
+        one_shot_max: group.one_shot_max_bytes(),
+        resident: local.resident() != 0,
+        // Fusion changes the wire protocol, so it stays group-wide.
+        sum_add_norm: group.sum_add_norm() != 0,
+        hc_post_sum: group.hc_post_sum() != 0,
+        fused_max_width: group.fused_max_width(),
     }
 }
 pub(crate) fn resolved_grids(resolved: &P2pKnobs, units: u32) -> (u32, u32) {
@@ -159,16 +170,6 @@ pub enum Schedule {
     Butterfly,
     /// Reduce-scatter and all-gather for four ranks, butterfly otherwise.
     Scatter,
-}
-
-/// Bytes in one rank's IPC area.
-pub(crate) const fn area_bytes(ranks: u32) -> usize {
-    ack_offset(ranks) + 4096
-}
-
-/// Ack array offset in one rank's IPC area.
-pub(crate) const fn ack_offset(ranks: u32) -> usize {
-    2 * ranks as usize * SLOT_BYTES
 }
 
 /// Picks `(sched_code, grid_blocks)` from payload and wire bytes.
@@ -227,20 +228,6 @@ pub(crate) const fn pick(
     (sched, grid)
 }
 
-/// Peer IPC mappings, closed on drop.
-struct Peers<D: Device> {
-    ctx: D,
-    opened: Vec<u64>,
-}
-
-impl<D: Device> Drop for Peers<D> {
-    fn drop(&mut self) {
-        for ptr in self.opened.drain(..) {
-            self.ctx.ipc_close(ptr);
-        }
-    }
-}
-
 /// Direct P2P all-reduce over CUDA or HIP IPC.
 pub struct P2p<D: Device> {
     ctx: D,
@@ -257,6 +244,11 @@ pub struct P2p<D: Device> {
     rs_bf16_kernel: D::Kernel,
     rs_fp16_kernel: D::Kernel,
     rs_fp8_kernel: D::Kernel,
+    /// Fused all-reduce consumers, absent when the backend lacks one.
+    sum_norm_kernel: Option<D::Kernel>,
+    sum_norm_bf16_kernel: Option<D::Kernel>,
+    hc_post_kernel: Option<D::Kernel>,
+    hc_post_bf16_kernel: Option<D::Kernel>,
     _peers: Peers<D>,
     _area: DeviceBuffer<D>,
     areas: DeviceBuffer<D>,
@@ -269,12 +261,20 @@ pub struct P2p<D: Device> {
     large_grid: u32,
     collect_grid: u32,
     cross: [usize; 2],
+    one_shot_max: usize,
+    /// Whether the fused norm / hc-post consumers are enabled.
+    fused_norm: bool,
+    fused_hc_post: bool,
+    /// Widest row the fused norm caches in registers.
+    fused_max_width: usize,
     timeout_ticks: u64,
     schedule: Schedule,
     has_pdl: bool,
     pdl: bool,
     timed: bool,
     last: [u64; 2],
+    /// Distinct sum paths already reported for this rank.
+    seen_paths: u64,
     broken: bool,
 }
 
@@ -370,8 +370,34 @@ where
         let rs_bf16_kernel = compile(RS_BF16_ENTRY)?;
         let rs_fp16_kernel = compile(RS_FP16_ENTRY)?;
         let rs_fp8_kernel = compile(RS_FP8_ENTRY)?;
+        // Fused consumers are Intel-only and best effort.
 
-        let area = DeviceBuffer::alloc(ctx, area_bytes(ranks))?;
+        // A compile failure leaves the unfused path in place.
+        let (sum_norm_kernel, sum_norm_bf16_kernel, hc_post_kernel, hc_post_bf16_kernel) =
+            if D::BACKEND == Gpu::Intel {
+                let best = |entry: &'static str| match compile(entry) {
+                    Ok(kernel) => Some(kernel),
+                    Err(e) => {
+                        eprintln!("rank {rank}: p2p fused kernel {entry} unavailable: {e}");
+                        None
+                    }
+                };
+                (
+                    best(SUM_NORM_ENTRY),
+                    best(SUM_NORM_BF16_ENTRY),
+                    best(HC_POST_ENTRY),
+                    best(HC_POST_BF16_ENTRY),
+                )
+            } else {
+                (None, None, None, None)
+            };
+
+        // Residency is Intel-only, like the fused consumers above.
+        let resident = resolved.resident && D::BACKEND == Gpu::Intel;
+        let page = ctx.resident_page(area_bytes(ranks));
+        let payload = resident_payload(resolved.one_shot_max);
+        // Page padding keeps every residency range aligned in bounds.
+        let area = DeviceBuffer::alloc(ctx, area_bytes(ranks).next_multiple_of(page))?;
         area.zero()?;
         let ack_stride = if D::BACKEND == Gpu::Intel { 8 } else { 1 };
         let acks = vec![BASE - 1; ranks as usize * ack_stride];
@@ -399,8 +425,10 @@ where
         let mut peers = Peers {
             ctx: ctx.clone(),
             opened: Vec::with_capacity(ranks as usize - 1),
+            resident: Vec::new(),
         };
         let mut open_err: Option<Error> = None;
+        let mut residency_err: Option<Error> = None;
         for (p, raw) in raw_handles.iter().enumerate() {
             if p == rank as usize {
                 continue;
@@ -410,6 +438,18 @@ where
                 Ok(ptr) => {
                     peers.opened.push(ptr);
                     table[p] = ptr;
+                    // Best effort: residency must never fail the transport.
+                    if resident && residency_err.is_none() {
+                        for (off, len) in resident_ranges(ranks, payload, page) {
+                            match ctx.make_resident(ptr + off as u64, len) {
+                                Ok(()) => peers.resident.push((ptr + off as u64, len)),
+                                Err(e) => {
+                                    residency_err = Some(Error::Gpu(e));
+                                    break;
+                                }
+                            }
+                        }
+                    }
                 }
                 Err(e) => {
                     open_err = Some(e.into());
@@ -424,6 +464,9 @@ where
         }
         if verdicts.iter().any(|v| v.first().copied() != Some(1)) {
             return Err(Error::Comm(CommError::Fit("peer IPC open failed".into())));
+        }
+        if let Some(e) = residency_err {
+            eprintln!("rank {rank}: peer residency unavailable, first-touch faults stay: {e}");
         }
         let areas = DeviceBuffer::alloc(ctx, size_of_val(&table))?;
         areas.write_bytes(bytes_of(&table))?;
@@ -457,6 +500,10 @@ where
             rs_bf16_kernel,
             rs_fp16_kernel,
             rs_fp8_kernel,
+            sum_norm_kernel,
+            sum_norm_bf16_kernel,
+            hc_post_kernel,
+            hc_post_bf16_kernel,
             _peers: peers,
             _area: area,
             areas,
@@ -469,12 +516,17 @@ where
             large_grid,
             collect_grid,
             cross,
+            one_shot_max: resolved.one_shot_max,
+            fused_norm: resolved.sum_add_norm,
+            fused_hc_post: resolved.hc_post_sum,
+            fused_max_width: resolved.fused_max_width,
             timeout_ticks,
             schedule: Schedule::Auto,
             has_pdl: ctx.platform().limits.pdl,
             pdl: false,
             timed: false,
             last: [0; 2],
+            seen_paths: 0,
             broken: false,
         })
     }
@@ -500,26 +552,7 @@ where
         to: u64,
         large_grid: Option<u32>,
     ) -> Result<(u32, u32, KernelArgs), Error> {
-        if self.broken {
-            return Err(Error::Plan("an earlier p2p sum failed".into()));
-        }
-        let (mut sched, mut grid) =
-            pick(bytes, scatter_bytes, self.ranks, self.schedule, self.cross);
-        if D::BACKEND == Gpu::Intel
-            && self.schedule == Schedule::Auto
-            && sched == 0
-            && self.ranks >= 4
-            && self.ranks.is_power_of_two()
-        {
-            sched = 2;
-        }
-        if grid > 1 {
-            grid = large_grid.unwrap_or(grid);
-            if self.ctx.active_lane() != 0 {
-                let cap = (self.ctx.platform().units as u32 / 6).clamp(4, 16);
-                grid = grid.min(cap);
-            }
-        }
+        let (sched, grid) = self.plan_launch(bytes, scatter_bytes, large_grid)?;
         let mut args = KernelArgs::new();
         args.device_ptr(self.areas.device_ptr())
             .device_ptr(self.counters.device_ptr())
@@ -528,6 +561,32 @@ where
             .u64(from)
             .u64(to);
         Ok((sched, grid, args))
+    }
+
+    /// Picks `(sched, grid)` for one payload.
+    fn plan_launch(
+        &self,
+        bytes: usize,
+        scatter_bytes: usize,
+        large_grid: Option<u32>,
+    ) -> Result<(u32, u32), Error> {
+        if self.broken {
+            return Err(Error::Plan("an earlier p2p sum failed".into()));
+        }
+        let (mut sched, mut grid) =
+            pick(bytes, scatter_bytes, self.ranks, self.schedule, self.cross);
+        if D::BACKEND == Gpu::Intel {
+            let auto = self.schedule == Schedule::Auto;
+            sched = intel_sched(auto, sched, grid, self.ranks, bytes, self.one_shot_max);
+        }
+        if grid > 1 {
+            grid = large_grid.unwrap_or(grid);
+            if self.ctx.active_lane() != 0 {
+                let cap = (self.ctx.platform().units as u32 / 6).clamp(4, 16);
+                grid = grid.min(cap);
+            }
+        }
+        Ok((sched, grid))
     }
 
     fn finish_launch(
@@ -566,6 +625,7 @@ where
         )?;
         let sched = if bf16 { sched | SCHED_IO_BF16 } else { sched };
         args.u32(n);
+        fused::report_path(&mut self.seen_paths, self.rank, sched, bf16, wire, grid, n);
         let kernel = match wire {
             DType::Bf16 => &self.bf16_kernel,
             DType::F16 => &self.fp16_kernel,
@@ -765,6 +825,24 @@ where
         Ok(true)
     }
 
+    fn carries(&self, wire: DType) -> bool {
+        matches!(wire, DType::F32 | DType::Bf16 | DType::F16 | DType::Fp8)
+    }
+
+    fn sum_add_norm(&mut self, args: AddNorm) -> Result<bool, tessera_run::Error> {
+        if !self.carries(args.wire) {
+            return Err(tessera_run::Error::Wire(args.wire));
+        }
+        fused::launch_sum_add_norm(self, args).map_err(|e| tessera_run::Error::Sums(Box::new(e)))
+    }
+
+    fn sum_hc_post(&mut self, args: HcPostSum) -> Result<bool, tessera_run::Error> {
+        if !self.carries(args.wire) {
+            return Err(tessera_run::Error::Wire(args.wire));
+        }
+        fused::launch_hc_post(self, args).map_err(|e| tessera_run::Error::Sums(Box::new(e)))
+    }
+
     fn gather(
         &mut self,
         from: u64,
@@ -774,10 +852,6 @@ where
         rows: usize,
     ) -> Result<bool, tessera_run::Error> {
         self.gather_typed(from, to, part, total, rows, false)
-    }
-
-    fn carries(&self, wire: DType) -> bool {
-        matches!(wire, DType::F32 | DType::Bf16 | DType::F16 | DType::Fp8)
     }
 
     fn gather_parts(&mut self, op: tessera_run::GatherOp<'_>) -> Result<bool, tessera_run::Error> {

@@ -708,6 +708,48 @@ impl Device for Context {
         unsafe { (self.0.api.ipc_close)(self.0.context.raw(), ptr as *const c_void) };
     }
 
+    fn make_resident(&self, ptr: u64, len: usize) -> Result<(), Error> {
+        // At import time no store is in flight yet.
+        let mut queues = self.0.queues.lock().unwrap_or_else(|e| e.into_inner());
+        queues.wait(self.0.api)?;
+        check(
+            unsafe {
+                (self.0.api.make_resident)(
+                    self.0.context.raw(),
+                    self.0.device,
+                    ptr as *mut c_void,
+                    len,
+                )
+            },
+            "zeContextMakeMemoryResident",
+        )
+    }
+
+    fn evict(&self, ptr: u64, len: usize) {
+        let mut queues = self.0.queues.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = queues.wait(self.0.api);
+        unsafe { (self.0.api.evict)(self.0.context.raw(), self.0.device, ptr as *mut c_void, len) };
+    }
+
+    fn resident_page(&self, size: usize) -> usize {
+        // Residency ranges align to the page size this query reports.
+
+        // A failed query falls back to the smallest device page.
+        let state = &self.0;
+        let mut page = 0usize;
+        let queried = check(
+            unsafe {
+                (state.api.page_size)(ze::Ctx(state.context.raw()), state.device, size, &mut page)
+            },
+            "zeVirtualMemQueryPageSize",
+        );
+        if queried.is_ok() && page.is_power_of_two() {
+            page
+        } else {
+            64 * 1024
+        }
+    }
+
     fn stats(&self, kernel: &Kernel) -> Option<KernelStats> {
         let mut props = ze::KernelProps::default();
         check(

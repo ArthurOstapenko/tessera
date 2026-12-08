@@ -227,6 +227,19 @@ pub trait Device: Clone + Send + Sync + 'static {
     /// Unmaps a peer GPU allocation opened with `ipc_open`.
     fn ipc_close(&self, _ptr: u64) {}
 
+    /// Makes a mapped peer allocation resident on this device.
+    fn make_resident(&self, _ptr: u64, _len: usize) -> Result<(), Error> {
+        Err(Self::error("this device has no residency control".into()))
+    }
+
+    /// Drops residency for a range `make_resident` pinned. Best effort.
+    fn evict(&self, _ptr: u64, _len: usize) {}
+
+    /// Page size residency ranges of `size` bytes must align to.
+    fn resident_page(&self, _size: usize) -> usize {
+        64 * 1024
+    }
+
     /// Blocks of `kernel` one unit holds at once.
     fn resident(&self, _kernel: &Self::Kernel, _threads: u32, _shared: u32) -> Result<u32, Error> {
         Err(Self::error("this device has no persistent grids".into()))

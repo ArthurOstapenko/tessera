@@ -345,21 +345,53 @@ static inline void store_peer4(ulong slot_ptr, uint j, float4 v, const uint wire
     ((__global float4*)slot_ptr)[j] = v;
 }
 
+// Upper bound on the delay inserted between two peer-flag polls.
+#define P2P_SPIN_BACKOFF_MAX 64u
+
+// Delays the next peer-flag poll to pace a long wait.
+
+// Polls stay sys-scope acquire loads at a slower cadence.
+
+// `spin_delay` chains 64-bit multiplies from the spin value.
+
+// IGC keeps the chain without asm, scratch or volatile spills.
+
+// The high bit feeds the poll counter, keeping it observable.
+static inline ulong spin_delay(ulong spin, uint steps) {
+    ulong acc = spin | 1ul;
+    for (uint i = 0u; i < steps; i++) {
+        acc = acc * 6364136223846793005ul + 1442695040888963407ul;
+    }
+    return acc >> 63u;
+}
+
 // Thread 0 spins to want or the spin cap.
 static inline bool spin_ge(
     __global const ulong* p, ulong want, ulong max_spins,
     __global uint* fault, __local int* stop) {
     if (get_local_id(0) == 0u) {
-        for (ulong spin = 1ul; load_acq_sys(p) < want; spin++) {
+        ulong spin = 1ul;
+        uint steps = 1u;
+        // `spin` can advance by more than one per turn.
+
+        // The cap checks an explicit counter, not `spin & 255`.
+        ulong next_check = 256ul;
+        while (load_acq_sys(p) < want) {
             if (load_fault(fault) != 0u) {
                 *stop = 1;
                 break;
             }
-            if ((spin & 255ul) == 0ul && max_spins != 0ul && spin > max_spins) {
-                cas_fault(fault, STATUS_TIMEOUT);
-                *stop = 1;
-                break;
+            if (spin >= next_check) {
+                next_check += 256ul;
+                if (max_spins != 0ul && spin > max_spins) {
+                    cas_fault(fault, STATUS_TIMEOUT);
+                    *stop = 1;
+                    break;
+                }
             }
+            spin += spin_delay(spin, steps);
+            steps = steps < P2P_SPIN_BACKOFF_MAX ? (steps << 1u) : P2P_SPIN_BACKOFF_MAX;
+            spin++;
         }
     }
     work_group_barrier(CLK_LOCAL_MEM_FENCE);

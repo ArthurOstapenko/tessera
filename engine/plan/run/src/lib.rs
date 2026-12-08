@@ -30,7 +30,7 @@ pub use held::Held;
 pub use loopback::Loopback;
 pub use overrides::{set_flattener, text as kernel_text};
 pub use rank::{
-    AddNorm, GatherOp, Rank, RankRun, SharedSum, SharedTransport, SliceOp, Sum, sum_wire,
+    AddNorm, GatherOp, HcPostSum, Rank, RankRun, SharedSum, SharedTransport, SliceOp, Sum, sum_wire,
 };
 
 /// Epilogue-direct staging slots inside the RDMA send region.

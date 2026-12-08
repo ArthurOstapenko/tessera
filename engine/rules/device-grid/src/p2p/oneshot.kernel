@@ -1,0 +1,50 @@
+// One-shot push allreduce for small four-rank sums.
+
+// Flush this CTA's writes then sync its threads.
+P2P_FN void one_shot_gate(bool sys) {
+#ifdef P2P_CPP
+    if (sys) prim::fence_sys();
+    else __threadfence();
+    prim::block_sync();
+#else
+    fence_rel(sys);
+    barrier(CLK_GLOBAL_MEM_FENCE);
+#endif
+}
+
+P2P_W_TMPL
+P2P_FN bool one_shot(
+    P2P_GLOBAL const ulong* areas, P2P_GLOBAL ulong* seq_ptr, ulong mine, ulong seq,
+    uint me, uint nr, ulong src, ulong dst,
+    uint n, uint lo4, uint hi4,
+    bool aligned_src, bool aligned_dst, bool io_bf16, bool last P2P_SYNC_PARAMS
+    P2P_TIMING_PARAM P2P_W_PARAM) {
+    for (uint k = 1u; k < nr; k++) {
+        uint peer = (me + k) % nr;
+        P2P_W_CALL(write_slice)(
+            areas[peer], seq, me, nr, src, n, lo4, hi4, aligned_src, io_bf16 P2P_W_ARG);
+    }
+    one_shot_gate(true);
+    if (is_leader_thread()) {
+        for (uint k = 1u; k < nr; k++) {
+            uint peer = (me + k) % nr;
+            store_rel_sys(tail_of(areas[peer], seq, me, nr), seq);
+        }
+    }
+    for (uint k = 1u; k < nr; k++) {
+        uint peer = (me + nr - k) % nr;
+        if (!P2P_SPIN_GE(tail_of(mine, seq, peer, nr), seq)) return false;
+    }
+    P2P_TIMING_MARK(tm);
+    P2P_W_CALL(sum_slice)(
+        areas, seq, me, nr, src, dst, n, lo4, hi4, aligned_src, aligned_dst, io_bf16 P2P_W_ARG);
+    one_shot_gate(true);
+    if (is_leader_thread()) {
+        if (last) store_rel_sys(seq_ptr, seq + (ulong)1);
+        for (uint k = 1u; k < nr; k++) {
+            uint peer = (me + k) % nr;
+            store_rel_sys(ack_of(areas[peer], nr, me), seq);
+        }
+    }
+    return true;
+}
