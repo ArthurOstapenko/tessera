@@ -1,4 +1,4 @@
-// Native CUDA Gated DeltaNet ragged recurrence and WY kernels.
+// Native CUDA Gated DeltaNet and Mamba-2 SSM kernels.
 
 #include <tessera/1/core>
 
@@ -44,29 +44,32 @@ static_assert(sizeof(CdlSmem<128u, 16u>) == 16672u, "dec128 smem");
 static_assert(sizeof(CdlSmem<128u, 8u>) == 8352u, "chunk128 smem");
 static_assert(sizeof(CdlSmem<64u, 8u>) == 4256u, "chunk64 smem");
 
-// One F32 delta recurrence step over I_PER key rows.
-template <u32 I_PER, u32 N>
+// One F32 delta or SSM step over I_PER rows.
+template <u32 I_PER, u32 N, bool ERASE>
 TESSERA_FN CdlVec<N> cdl_step(
     CdlVec<N> st[I_PER], const float* kr, const float* qr,
     CdlVec<N> vin, float fade, float beta, float scale) {
-    CdlVec<N> a0 = {}, a1 = {};
-#pragma unroll
-    for (u32 g = 0u; g < I_PER; g += 4u) {
-        float4 k4 = *reinterpret_cast<const float4*>(kr + g);
-#pragma unroll
-        for (u32 n = 0u; n < N; n++) {
-            st[g].v[n] *= fade;
-            st[g + 1u].v[n] *= fade;
-            st[g + 2u].v[n] *= fade;
-            st[g + 3u].v[n] *= fade;
-            a0.v[n] = fmaf(st[g].v[n], k4.x, fmaf(st[g + 1u].v[n], k4.y, a0.v[n]));
-            a1.v[n] = fmaf(st[g + 2u].v[n], k4.z, fmaf(st[g + 3u].v[n], k4.w, a1.v[n]));
-        }
-    }
     CdlVec<N> chg;
+    if constexpr (ERASE) {
+        CdlVec<N> a0 = {}, a1 = {};
 #pragma unroll
-    for (u32 n = 0u; n < N; n++) {
-        chg.v[n] = (vin.v[n] - cdl_sum(a0.v[n] + a1.v[n])) * beta;
+        for (u32 g = 0u; g < I_PER; g += 4u) {
+            float4 k4 = *reinterpret_cast<const float4*>(kr + g);
+#pragma unroll
+            for (u32 n = 0u; n < N; n++) {
+                st[g].v[n] *= fade;
+                st[g + 1u].v[n] *= fade;
+                st[g + 2u].v[n] *= fade;
+                st[g + 3u].v[n] *= fade;
+                a0.v[n] = fmaf(st[g].v[n], k4.x, fmaf(st[g + 1u].v[n], k4.y, a0.v[n]));
+                a1.v[n] = fmaf(st[g + 2u].v[n], k4.z, fmaf(st[g + 3u].v[n], k4.w, a1.v[n]));
+            }
+        }
+#pragma unroll
+        for (u32 n = 0u; n < N; n++) chg.v[n] = (vin.v[n] - cdl_sum(a0.v[n] + a1.v[n])) * beta;
+    } else {
+#pragma unroll
+        for (u32 n = 0u; n < N; n++) chg.v[n] = vin.v[n] * beta;
     }
     CdlVec<N> o0 = {}, o1 = {};
 #pragma unroll
@@ -75,17 +78,17 @@ TESSERA_FN CdlVec<N> cdl_step(
         float4 q4 = *reinterpret_cast<const float4*>(qr + g);
 #pragma unroll
         for (u32 n = 0u; n < N; n++) {
-            st[g].v[n] = fmaf(k4.x, chg.v[n], st[g].v[n]);
-            st[g + 1u].v[n] = fmaf(k4.y, chg.v[n], st[g + 1u].v[n]);
-            st[g + 2u].v[n] = fmaf(k4.z, chg.v[n], st[g + 2u].v[n]);
-            st[g + 3u].v[n] = fmaf(k4.w, chg.v[n], st[g + 3u].v[n]);
+            st[g].v[n] = fmaf(k4.x, chg.v[n], ERASE ? st[g].v[n] : st[g].v[n] * fade);
+            st[g + 1u].v[n] = fmaf(k4.y, chg.v[n], ERASE ? st[g + 1u].v[n] : st[g + 1u].v[n] * fade);
+            st[g + 2u].v[n] = fmaf(k4.z, chg.v[n], ERASE ? st[g + 2u].v[n] : st[g + 2u].v[n] * fade);
+            st[g + 3u].v[n] = fmaf(k4.w, chg.v[n], ERASE ? st[g + 3u].v[n] : st[g + 3u].v[n] * fade);
             o0.v[n] = fmaf(st[g].v[n], q4.x, fmaf(st[g + 1u].v[n], q4.y, o0.v[n]));
             o1.v[n] = fmaf(st[g + 2u].v[n], q4.z, fmaf(st[g + 3u].v[n], q4.w, o1.v[n]));
         }
     }
 #pragma unroll
     for (u32 n = 0u; n < N; n++) {
-        o0.v[n] = cdl_sum(o0.v[n] + o1.v[n]) * scale;
+        o0.v[n] = ERASE ? cdl_sum(o0.v[n] + o1.v[n]) * scale : cdl_sum(o0.v[n] + o1.v[n]);
     }
     return o0;
 }
@@ -133,7 +136,7 @@ TESSERA_FN void cdl_stage(
 }
 
 // Unified F32 coalesced decode and multi-chunk recurrence body.
-template <u32 DK, u32 CHUNK, u32 VEC, bool SINGLE_PASS, bool ONE>
+template <u32 DK, u32 CHUNK, u32 VEC, bool SINGLE_PASS, bool ONE, bool ERASE>
 TESSERA_FN void cdl_run(
     const float* q, const float* k, const float* v, const float* decay, const float* rate,
     const u32* slots, const u32* positions, const float* state, float* out, float* keep,
@@ -190,7 +193,7 @@ TESSERA_FN void cdl_run(
         else cdl_load<I_PER>(st, state + tile_off, width);
         u64 vo = u64(h) * u64(width) + u64(j_col), kq = u64(kh) * u64(DK) + u64(i_base);
         V vin = *reinterpret_cast<const V*>(v + vo);
-        last = cdl_step<I_PER, VEC>(st, k + kq, q + kq, vin, expf(decay[h]), rate[h], scale);
+        last = cdl_step<I_PER, VEC, ERASE>(st, k + kq, q + kq, vin, expf(decay[h]), rate[h], scale);
         if (i_part == 0u) *reinterpret_cast<V*>(out + vo) = last;
         if (store) cdl_store<I_PER>(st, keep + tile_off, width);
         return;
@@ -239,7 +242,7 @@ TESSERA_FN void cdl_run(
                 u64 vo = u64(sm.r[c] * heads + h) * u64(width) + u64(j_col);
                 if (pos != prev) {
                     V vin = *reinterpret_cast<const V*>(v + vo);
-                    last = cdl_step<I_PER, VEC>(
+                    last = cdl_step<I_PER, VEC, ERASE>(
                         st, &sm.k[c][i_base], &sm.q[c][i_base],
                         vin, sm.fade[c], sm.rate[c], scale);
                     prev = pos;
@@ -510,17 +513,21 @@ TESSERA_FN void dwy_seq_chunk(
     const u32* slots, const u32* positions, const float* state, float* out, float* keep,        \
     float scale, u32 seqs, u32 heads, u32 kv_heads, u32 width, u32 rows, u32 store
 
-#define CDL_ENTRY(NAME, MG, DK, CH, VL, DEC, ONE)                                               \
+#define CDL_ENTRY(NAME, MG, DK, CH, VL, DEC, ONE, ER)                                           \
 extern "C" __global__ __launch_bounds__(CDL_THREADS, MG) void NAME(CDL_PARAMS) {                \
-    TESSERA_PDL(); cdl_run<DK, CH, VL, DEC, ONE>(                                               \
+    TESSERA_PDL(); cdl_run<DK, CH, VL, DEC, ONE, ER>(                                           \
         q, k, v, decay, rate, slots, positions, state, out, keep,                               \
         scale, seqs, heads, kv_heads, width, rows, store);                                      \
 }
 
-CDL_ENTRY(cuda_delta_one128, CDL_DEC_GROUPS, 128u, 16u, 4u, true, true)
-CDL_ENTRY(cuda_delta_dec128, CDL_DEC_GROUPS, 128u, 16u, 4u, true, false)
-CDL_ENTRY(cuda_delta_128, CDL_C128_GROUPS, 128u, 8u, 2u, false, false)
-CDL_ENTRY(cuda_delta_64, CDL_C64_GROUPS, 64u, 8u, 2u, false, false)
+CDL_ENTRY(cuda_delta_one128, CDL_DEC_GROUPS, 128u, 16u, 4u, true, true, true)
+CDL_ENTRY(cuda_delta_dec128, CDL_DEC_GROUPS, 128u, 16u, 4u, true, false, true)
+CDL_ENTRY(cuda_delta_128, CDL_C128_GROUPS, 128u, 8u, 2u, false, false, true)
+CDL_ENTRY(cuda_delta_64, CDL_C64_GROUPS, 64u, 8u, 2u, false, false, true)
+CDL_ENTRY(cuda_ssm_one128, CDL_DEC_GROUPS, 128u, 16u, 4u, true, true, false)
+CDL_ENTRY(cuda_ssm_dec128, CDL_DEC_GROUPS, 128u, 16u, 4u, true, false, false)
+CDL_ENTRY(cuda_ssm_128, CDL_C128_GROUPS, 128u, 8u, 2u, false, false, false)
+CDL_ENTRY(cuda_ssm_64, CDL_C64_GROUPS, 64u, 8u, 2u, false, false, false)
 
 // Chunkwise WY BF16 tensor-core prefill with F32 state.
 extern "C" __global__ __launch_bounds__(DWY_THREADS, DWY_GROUPS) void cuda_delta_wy128(

@@ -1,5 +1,6 @@
 //! JSON lowering cases under `tests/cases` for `tessera-cuda-kernels`.
 
+use tessera_attention as _;
 use tessera_cuda_kernels as _;
 use tessera_kernels as _;
 use tessera_linear as _;
@@ -17,6 +18,7 @@ const KERNELS: &[&str] = &[
     "cuda_hc_up_mix",
     "cuda_mm_bf16_narrow",
     "cuda_route",
+    "cuda_ssm",
     "fast_top_k",
     "norm_gate_cuda",
     "rocm_gate",

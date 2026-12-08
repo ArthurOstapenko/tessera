@@ -1,7 +1,8 @@
-//! CUDA Gated DeltaNet decode, chunk, and WY parity checks.
+//! CUDA Gated DeltaNet and Mamba-2 SSM parity checks.
 
 mod common;
 
+use tessera_attention as _;
 use tessera_cuda_kernels as _;
 use tessera_kernels as _;
 
@@ -11,7 +12,8 @@ use tessera_graph::{DimExpr, DimName::Rows, Graph, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::{Backend, Compute, Device, Settings, lower};
 use tessera_run::{Run, open};
-use tessera_testkit::{Noise, graphs::ragged_delta};
+use tessera_testkit::Noise;
+use tessera_testkit::graphs::{SsmScan, ragged_delta, ssm_scan};
 
 fn pack(d: [usize; 5], qkv: [Vec<f32>; 3], gb: [Vec<f32>; 2], sp: [Vec<u32>; 2]) -> [Tensor; 7] {
     let ([r, h, kh, dk, dv], [q, k, v], [g, b], [s, p]) = (d, qkv, gb, sp);
@@ -138,6 +140,8 @@ fn cuda_delta_launch_knobs() {
     chk(&g128, 4, "delta:cdl_dec_groups=3", "CDL_DEC_GROUPS 3");
     chk(&g128, 64, "delta:cdl_c128_groups=4", "CDL_C128_GROUPS 4");
     chk(&g64, 64, "delta:cdl_c64_groups=7", "CDL_C64_GROUPS 7");
+    let gs = ssm_nem(2, 64);
+    chk(&gs, 4, "delta:cdl_dec_groups=3", "CDL_DEC_GROUPS 3");
     let mut g2x = ragged_delta(2, [4, 2, 128, 128], 128);
     let r2 = DimExpr::Mul(Box::new(Rows.into()), Box::new(2u64.into()));
     let dbl = |ty: &mut TensorType| {
@@ -302,35 +306,56 @@ fn cuda_delta_parity() {
     let w64 = run_kept(&g64, &[], &mut Store::default(), 0, &in64).unwrap();
     let p64 = lower(&g64, 0, &[(Rows, 32)], &dev).unwrap();
     let g = exec(p64, &[], &in64, &settings);
-    assert_close(
-        g[0].floats().unwrap(),
-        w64[0].floats().unwrap(),
-        1e-4,
-        0.999999,
-        "d64",
-    );
+    let (gf, wf) = (g[0].floats().unwrap(), w64[0].floats().unwrap());
+    assert_close(gf, wf, 1e-4, 0.999999, "d64");
 }
 
-/// The one-row entry matches dec128 bit for bit.
+fn ssm_nem(seqs: u64, rows: u64) -> Graph {
+    let s = SsmScan {
+        seqs,
+        context: 0,
+        max_rows: Some(rows),
+        heads: 64,
+        groups: 8,
+        state_dim: 128,
+        head_dim: 64,
+    };
+    ssm_scan(&s)
+}
+
+/// One-row delta and SSM entries match dec128 bit-for-bit.
 #[test]
 fn cuda_delta_one_exact() {
     let Some(settings) = gpu_runs(Backend::Cuda) else {
         return;
     };
     let dev = Device::guess(&settings);
-    let g = ragged_delta(4, [4, 2, 128, 128], 256);
-    let ds = [dev.clone(), tuned(&dev, &["cuda_delta_rows:one_row=0"])];
-    let plans = ds.map(|d| lower(&g, 0, &[(Rows, 1)], &d).unwrap());
-    let ents = plans.each_ref().map(|p| step_entry(&p.steps[0]));
-    assert_eq!(ents, ["cuda_delta_one128", "cuda_delta_dec128"]);
-    let mut runners = plans.map(|p| open(p, &settings).unwrap());
-    let seq = [(0, 0), (0, 1), (2, 0), (0, 2), (2, 1), (0, 0)];
-    for (i, &(slot, pos)) in seq.iter().enumerate() {
-        let inputs = make_inputs([4, 2, 128, 128], vec![slot], vec![pos], 300 + i as u64);
-        let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
-        let [a, b] = runners.each_mut().map(|r| r.run(&views).unwrap().remove(0));
-        let (af, bf) = (a.floats().unwrap(), b.floats().unwrap());
-        let eq = af.iter().zip(bf).all(|(x, y)| x.to_bits() == y.to_bits());
-        assert!(eq, "step {i}");
-    }
+    let chk = |g: Graph, dims, ssm: bool, tag| {
+        let ds = [
+            dev.clone(),
+            tuned(&dev, &[format!("cuda_{tag}_rows:one_row=0")]),
+        ];
+        let plans = ds.map(|d| lower(&g, 0, &[(Rows, 1)], &d).unwrap());
+        let ents = plans.each_ref().map(|p| step_entry(&p.steps[0]));
+        assert_eq!(
+            ents,
+            [format!("cuda_{tag}_one128"), format!("cuda_{tag}_dec128")]
+        );
+        let mut runners = plans.map(|p| open(p, &settings).unwrap());
+        let seq = [(0, 0), (0, 1), (2, 0), (0, 2), (2, 1), (0, 0)];
+        for (i, &(slot, pos)) in seq.iter().enumerate() {
+            let mut ins = make_inputs(dims, vec![slot], vec![pos], 300 + i as u64);
+            if ssm {
+                ins.swap(0, 2);
+            }
+            let vs: Vec<_> = ins.iter().map(Tensor::view).collect();
+            let [a, b] = runners.each_mut().map(|r| r.run(&vs).unwrap().remove(0));
+            let (af, bf) = (a.floats().unwrap(), b.floats().unwrap());
+            let eq = af.iter().zip(bf).all(|(x, y)| x.to_bits() == y.to_bits());
+            assert!(eq, "{tag} {i}");
+        }
+    };
+    let gd = ragged_delta(4, [4, 2, 128, 128], 256);
+    chk(gd, [4, 2, 128, 128], false, "delta");
+    chk(ssm_nem(4, 256), [64, 8, 128, 64], true, "ssm");
 }
