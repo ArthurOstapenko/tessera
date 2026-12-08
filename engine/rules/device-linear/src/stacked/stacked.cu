@@ -14,6 +14,34 @@
 #define ST_WIDE64_BLK 4
 #endif
 
+static __device__ __forceinline__ u32 st_ld_cs_u32(const void* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    u32 v;
+    asm("ld.global.nc.L1::no_allocate.b32 %0, [%1];" : "=r"(v) : "l"(p));
+    return v;
+#else
+    return __ldg(reinterpret_cast<const u32*>(p));
+#endif
+}
+
+static __device__ __forceinline__ void st_store_y4_cs(float* p, float4 v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("st.global.cs.v4.f32 [%0], {%1,%2,%3,%4};" :: "l"(p), "f"(v.x), "f"(v.y), "f"(v.z),
+                 "f"(v.w) : "memory");
+#else
+    mma::store_y4(p, v);
+#endif
+}
+
+static __device__ __forceinline__ void st_store_y4_cs(u16* p, float4 v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    u32 lo = mma::f32x2_to_bf16x2(v.x, v.y), hi = mma::f32x2_to_bf16x2(v.z, v.w);
+    asm volatile("st.global.cs.v2.u32 [%0], {%1,%2};" :: "l"(p), "r"(lo), "r"(hi) : "memory");
+#else
+    mma::store_y4(p, v);
+#endif
+}
+
 template <bool EVICT = false>
 static __device__ __forceinline__ uint4 st_ld_nc4(const void* p) {
     if constexpr (EVICT) {
@@ -26,37 +54,42 @@ static __device__ __forceinline__ uint4 st_ld_nc4(const void* p) {
 
 #if defined(ST_I8G) && ST_I8G > 0
 using st_w_t = u8;
-static __device__ __forceinline__ u32 st_i8_pair(u32 p, float s) {
+static __device__ __forceinline__ u32 st_i8_pair(u32 p, u32 s2, float s) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    (void)s;
+    u32 v = __byte_perm(p ^ 0x8080u, 0x64646464u, 0x4140u), out;
+    asm("sub.rn.f16x2 %0, %1, %2;" : "=r"(out) : "r"(v), "r"(0x64806480u));
+    asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(out) : "r"(out), "r"(s2));
+    return mma::f32x2_to_bf16x2(mma::f16_to_f32(u16(out)), mma::f16_to_f32(u16(out >> 16u)));
+#else
+    (void)s2;
     float a = static_cast<float>(static_cast<signed char>(p & 0xFFu)) * s;
     float b = static_cast<float>(static_cast<signed char>(p >> 8u)) * s;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    return mma::f32x2_to_bf16x2(a, b);
-#else
     return prim::to_fp16x2(a, b);
 #endif
 }
 template <bool EVICT = false>
 static __device__ __forceinline__ uint4 st_ld_row8(const u8* wb, u32 row, u32 col, u32 step) {
-    (void)EVICT;
     constexpr u32 G = ST_I8G, BLK = G + 2u;
     u32 g = col / G, off = col - g * G;
     const u8* blk = wb + u64(row) * step + u64(g) * BLK;
-    float s = mma::f16_to_f32(__ldg(reinterpret_cast<const u16*>(blk)));
+    u32 sh = __ldg(reinterpret_cast<const u16*>(blk));
+    u32 s2 = sh | (sh << 16u);
+    float s = mma::f16_to_f32(u16(sh));
     const u8* p = blk + 2u + off;
     u32 w0, w1;
     if ((reinterpret_cast<u64>(p) & 3ull) == 0ull) {
-        const u32* q = reinterpret_cast<const u32*>(p);
-        w0 = __ldg(q);
-        w1 = __ldg(q + 1u);
+        w0 = EVICT ? st_ld_cs_u32(p) : __ldg(reinterpret_cast<const u32*>(p));
+        w1 = EVICT ? st_ld_cs_u32(p + 4u) : __ldg(reinterpret_cast<const u32*>(p + 4u));
     } else {
         u32 h0 = __ldg(reinterpret_cast<const u16*>(p));
-        u32 mid = __ldg(reinterpret_cast<const u32*>(p + 2u));
+        u32 mid = EVICT ? st_ld_cs_u32(p + 2u) : __ldg(reinterpret_cast<const u32*>(p + 2u));
         u32 h3 = __ldg(reinterpret_cast<const u16*>(p + 6u));
         w0 = h0 | (mid << 16u);
         w1 = (mid >> 16u) | (h3 << 16u);
     }
-    return make_uint4(st_i8_pair(w0 & 0xFFFFu, s), st_i8_pair(w0 >> 16u, s),
-                      st_i8_pair(w1 & 0xFFFFu, s), st_i8_pair(w1 >> 16u, s));
+    return make_uint4(st_i8_pair(w0 & 0xFFFFu, s2, s), st_i8_pair(w0 >> 16u, s2, s),
+                      st_i8_pair(w1 & 0xFFFFu, s2, s), st_i8_pair(w1 >> 16u, s2, s));
 }
 #else
 using st_w_t = u16;
@@ -108,22 +141,14 @@ static __device__ __forceinline__ void st_stacked_a(const u32 (*sxh)[18], const 
 
 template <u32 BM, u32 BN, u32 SW_STRIDE>
 struct alignas(16) st_tile_smem {
-    u32 sxh[BM][18];
-#if !defined(X_BF16)
-    u32 sxl[BM][18];
-#endif
-    u16 sw[BN][SW_STRIDE];
-};
-
-template <typename S>
-static __device__ __forceinline__ u32 (*st_sxl(S& sm))[18] {
 #if defined(X_BF16)
-    (void)sm;
-    return nullptr;
+    u32 sxh[2][BM][18];
+    u16 sw[2][BN][SW_STRIDE];
 #else
-    return sm.sxl;
+    u32 sxh[BM][18], sxl[BM][18];
+    u16 sw[BN][SW_STRIDE];
 #endif
-}
+};
 
 template <u32 SW_STRIDE>
 static __device__ __forceinline__ void st_mma_tile(
@@ -136,6 +161,22 @@ static __device__ __forceinline__ void st_mma_tile(
 #else
     (void)al;
 #endif
+}
+
+template <u32 NI, u32 SW_STRIDE>
+static __device__ __forceinline__ void st_mma_step(
+    const u32 (*sxh)[18], const u32 (*sxl)[18], const u16 (*sw)[SW_STRIDE], float (&acc)[NI][4],
+    u32 m_base, u32 n_base, u32 g, u32 t) {
+#pragma unroll
+    for (u32 ks = 0u; ks < 2u; ks++) {
+        u32 ah[4], al[4];
+        st_stacked_a(sxh, sxl, m_base + g, (ks << 3u) + t, ah, al);
+        u32 wk0 = (ks << 4u) + (t << 1u);
+#pragma unroll
+        for (u32 ni = 0u; ni < NI; ni++) {
+            st_mma_tile(acc[ni], ah, al, sw, n_base + (ni << 3u) + g, wk0);
+        }
+    }
 }
 
 static __device__ __forceinline__ void st_rope_tail(
@@ -189,35 +230,64 @@ template <u32 BM, u32 BN, u32 X_STEP, u32 NI, bool TRANSPOSED, bool EVICT, u32 S
 static __device__ __forceinline__ void st_kloop(
     st_tile_smem<BM, BN, SW_STRIDE>& sm, float (&acc)[NI][4], const mma::x_t* xb,
     const st_w_t* wb, u32 r0, u32 rows, u32 n0, u32 k, u32 step, u32 x_rs, u32 m_base, u32 n_base) {
-    constexpr u32 BN_SH = (BN == 32u) ? 2u : 3u;
-    constexpr u32 XOR_MASK = 1u << BN_SH;
+    constexpr u32 BN_SH = (BN == 32u) ? 2u : 3u, XOR_MASK = 1u << BN_SH;
     u32 tid = threadIdx.x, lane = tid & 31u, g = lane >> 2u, t = lane & 3u;
     u32 xr0 = tid >> 3u, xc = (tid & 7u) << 2u, xw = (tid & 7u) << 1u;
     u32 wr_r = tid >> 2u, wr_c = (tid & 3u) << 3u;
     u32 wk = tid >> BN_SH, wc = (tid & (XOR_MASK - 1u)) << 3u;
     uint4 cur = st_fetch_w<TRANSPOSED, EVICT>(wb, 0u, n0, wk, wc, wr_r, wr_c, step);
+#if defined(X_BF16)
+    constexpr u32 NX = BM / X_STEP;
+    uint2 xr[NX];
+    auto fetch_x = [&](u32 ko) {
+#pragma unroll
+        for (u32 i = 0u; i < NX; i++) {
+            u32 r = xr0 + i * X_STEP;
+            xr[i] = (r0 + r < rows)
+                ? *reinterpret_cast<const uint2*>(xb + u64(r0 + r) * x_rs + ko + xc)
+                : make_uint2(0u, 0u);
+        }
+    };
+    auto put_x = [&](u32 st) {
+#pragma unroll
+        for (u32 i = 0u; i < NX; i++) {
+            u32 r = xr0 + i * X_STEP;
+            sm.sxh[st][r][xw] = xr[i].x;
+            sm.sxh[st][r][xw + 1u] = xr[i].y;
+        }
+    };
+    fetch_x(0u);
+    put_x(0u);
+    st_put_w<TRANSPOSED, SW_STRIDE, XOR_MASK>(sm.sw[0], wc, wk, wr_r, wr_c, cur);
+    prim::block_sync();
+    for (u32 k0 = 0u, st = 0u; k0 < k; k0 += 32u, st ^= 1u) {
+        bool has_next = (k0 + 32u < k);
+        if (has_next) {
+            cur = st_fetch_w<TRANSPOSED, EVICT>(wb, k0 + 32u, n0, wk, wc, wr_r, wr_c, step);
+            fetch_x(k0 + 32u);
+        }
+        st_mma_step<NI, SW_STRIDE>(sm.sxh[st], nullptr, sm.sw[st], acc, m_base, n_base, g, t);
+        if (has_next) {
+            put_x(st ^ 1u);
+            st_put_w<TRANSPOSED, SW_STRIDE, XOR_MASK>(sm.sw[st ^ 1u], wc, wk, wr_r, wr_c, cur);
+            prim::block_sync();
+        }
+    }
+#else
     for (u32 k0 = 0u; k0 < k; k0 += 32u) {
 #pragma unroll
         for (u32 dr = 0u; dr < BM; dr += X_STEP) {
-            st_stacked_x_bf16(xb, r0, rows, x_rs, k0, xr0 + dr, xc, xw, sm.sxh, st_sxl(sm));
+            st_stacked_x_bf16(xb, r0, rows, x_rs, k0, xr0 + dr, xc, xw, sm.sxh, sm.sxl);
         }
         st_put_w<TRANSPOSED, SW_STRIDE, XOR_MASK>(sm.sw, wc, wk, wr_r, wr_c, cur);
         prim::block_sync();
         if (k0 + 32u < k) {
             cur = st_fetch_w<TRANSPOSED, EVICT>(wb, k0 + 32u, n0, wk, wc, wr_r, wr_c, step);
         }
-#pragma unroll
-        for (u32 ks = 0u; ks < 2u; ks++) {
-            u32 ah[4], al[4];
-            st_stacked_a(sm.sxh, st_sxl(sm), m_base + g, (ks << 3u) + t, ah, al);
-            u32 wk0 = (ks << 4u) + (t << 1u);
-#pragma unroll
-            for (u32 ni = 0u; ni < NI; ni++) {
-                st_mma_tile(acc[ni], ah, al, sm.sw, n_base + (ni << 3u) + g, wk0);
-            }
-        }
+        st_mma_step<NI, SW_STRIDE>(sm.sxh, sm.sxl, sm.sw, acc, m_base, n_base, g, t);
         prim::block_sync();
     }
+#endif
 }
 
 // Tensor-Core BF16 stacked matmul, 16x32 per CTA (non-transposed or transposed).
@@ -297,6 +367,7 @@ static __device__ __forceinline__ void st_stacked_64(
     float acc[4][4] = {};
     st_kloop<64u, 64u, 32u, 4u, TRANSPOSED, false>(sm.k, acc, xb, wb, r0, rows, n0, k, step, x_rs,
                                                    m_base, n_base);
+    bool cs_out = u64(rows) * batches * n * sizeof(mma::y_t) >= (8ull << 20u);
     u32 sr = tid >> 4u, sc4 = (tid & 15u) << 2u;
 #pragma unroll
     for (u32 half = 0u; half < 2u; half++) {
@@ -317,7 +388,8 @@ static __device__ __forceinline__ void st_stacked_64(
                 float4 v = *reinterpret_cast<const float4*>(&sm.out[sr + dr][sc4]);
                 mma::y_t* d = ob + u64(r) * o_rs + mat_off + n0 + sc4;
                 if (((o_rs | o_bs | mat_off) & 3u) == 0u) {
-                    mma::store_y4(d, v);
+                    if (cs_out) st_store_y4_cs(d, v);
+                    else mma::store_y4(d, v);
                 } else {
                     mma::store_y(d, 0u, v.x); mma::store_y(d, 1u, v.y);
                     mma::store_y(d, 2u, v.z); mma::store_y(d, 3u, v.w);

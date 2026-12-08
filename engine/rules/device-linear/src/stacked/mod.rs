@@ -145,18 +145,22 @@ fn stacked_accepts(k: &FastStacked, input: usize, form: &dyn Stored) -> bool {
 pub(crate) fn stacked_needs(k: &FastStacked) -> Needs {
     let xp = if k.x_bf16 { 1 } else { 2 };
     if k.tiled_64() {
+        let base = 64 * 18 * 4 * xp + 64 * 40 * 2;
+        let bytes = if k.x_bf16 { 2 * base } else { base };
         return Needs {
             fp16_tile: true,
-            ..cuda_needs(64 * 18 * 4 * xp + 64 * 40 * 2)
+            ..cuda_needs(bytes)
         };
     }
     if !(k.wide || k.lanes_tc() || k.lanes_16()) {
-        return cuda_needs(0);
+        return cuda_needs(if k.i8g == 64 { WARPS * 544 } else { 0 });
     }
     let group_bytes = if k.wide {
-        16 * 18 * 4 * xp + 32 * 34 * 2
+        let base = 16 * 18 * 4 * xp + 32 * 34 * 2;
+        if k.x_bf16 { 2 * base } else { base }
     } else if k.lanes_16() {
-        16 * 18 * 4 * xp + 32 * 40 * 2
+        let base = 16 * 18 * 4 * xp + 32 * 40 * 2;
+        if k.x_bf16 { 2 * base } else { base }
     } else {
         (xp * 2 * 16 * 36 + 4 * 8 * 36) * 4
     };
@@ -199,10 +203,22 @@ pub(crate) fn stacked_source_for(k: &FastStacked) -> Source {
             "tessera_stacked_lanes_tc",
             io_defs(extra("ST_TC_BLK"), k.x_bf16, k.y_bf16, false),
         ),
-        (false, false, false, false) => lanes_source_with(
-            "tessera_stacked_lanes",
-            io_defs(extra("ST_LANES_BLK"), k.x_bf16, k.y_bf16, false),
-        ),
+        (false, false, false, false) => {
+            let entry = if k.i8g > 0 {
+                match k.rows {
+                    1 => "tessera_stacked_lanes_r1",
+                    2 => "tessera_stacked_lanes_r2",
+                    3..=4 => "tessera_stacked_lanes_r4",
+                    _ => "tessera_stacked_lanes",
+                }
+            } else {
+                "tessera_stacked_lanes"
+            };
+            lanes_source_with(
+                entry,
+                io_defs(extra("ST_LANES_BLK"), k.x_bf16, k.y_bf16, false),
+            )
+        }
     }
 }
 
