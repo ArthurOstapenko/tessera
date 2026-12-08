@@ -22,10 +22,12 @@ pub enum Row {
     Exp,
     Tanh,
     SignedSqrt,
+    Sin,
+    Cos,
 }
 
 impl Row {
-    const ALL: [Row; 16] = [
+    const ALL: [Row; 18] = [
         Row::Add,
         Row::Mul,
         Row::Square,
@@ -42,6 +44,8 @@ impl Row {
         Row::Exp,
         Row::Tanh,
         Row::SignedSqrt,
+        Row::Sin,
+        Row::Cos,
     ];
 
     pub fn code(self) -> u32 {
@@ -128,5 +132,7 @@ pub fn apply(stage: Row, out: &mut [f32], b: &[f32], s: f32) {
                 0.0
             }
         }),
+        Row::Sin => each(out, f32::sin),
+        Row::Cos => each(out, f32::cos),
     }
 }

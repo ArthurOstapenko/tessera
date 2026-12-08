@@ -1,6 +1,7 @@
 //! Embedding, document and tagging models.
 
 pub mod inkling2_vision;
+pub mod modded_dac;
 pub mod nemotron_asr_stream;
 pub mod nemotron_parse;
 pub mod nemotron_transcribe;

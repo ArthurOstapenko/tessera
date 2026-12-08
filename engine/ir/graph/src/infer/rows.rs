@@ -307,7 +307,6 @@ fn place(
             let o = operand.expect("joining stages take an operand");
             combine(rule == Place::Sum, s, p, o.placement, x.rank() - o.rank())
         }
-        Place::Replicated => nonlinear(p == Placement::Replicated),
         Place::Nonlinear(keeps_zero) => nonlinear(
             p != Placement::Partial
                 && !matches!(

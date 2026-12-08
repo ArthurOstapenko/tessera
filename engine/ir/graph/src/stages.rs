@@ -27,8 +27,6 @@ pub enum Place {
     Sum,
     /// Joins the operand's placement as a product.
     Product,
-    /// Reads replicated values only.
-    Replicated,
     /// No partial sums. Routed only if zero maps to zero.
     Nonlinear(bool),
     /// Partial sums become replicated.
@@ -196,10 +194,10 @@ macro_rules! stages {
                 blocks: 2,
             }
             Act(a: Act = Act::Silu) as act => Map { place: Nonlinear(a.keeps_zero()) }
-            /// Sine of each element. Fold it away before lowering.
-            Sin as sin => Fold { place: Replicated }
-            /// Cosine of each element. Fold it away before lowering.
-            Cos as cos => Fold { place: Replicated }
+            /// Sine of each element.
+            Sin as sin => Map { place: Nonlinear(true) }
+            /// Cosine of each element.
+            Cos as cos => Map { place: Nonlinear(false) }
             Softmax as softmax => "softmax" { whole: true, reduces: true, pin: Prob }
             AllReduce => Crossing { reduces: true, place: Reduce }
             /// Joins each rank's part of the last axis.

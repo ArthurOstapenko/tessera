@@ -80,6 +80,8 @@ pub enum MapStage {
     Min(f32),
     Max(f32),
     Act(Act),
+    Sin,
+    Cos,
 }
 
 /// `out = stages(x, operands..)`. Empty `stages` makes a copy.
@@ -128,6 +130,8 @@ impl MapStage {
             MapStage::Act(Act::Exp) => (Row::Exp, 0.0),
             MapStage::Act(Act::Tanh) => (Row::Tanh, 0.0),
             MapStage::Act(Act::SignedSqrt) => (Row::SignedSqrt, 0.0),
+            MapStage::Sin => (Row::Sin, 0.0),
+            MapStage::Cos => (Row::Cos, 0.0),
         }
     }
 }
@@ -265,6 +269,8 @@ fn stage_stmts(stages: &[MapStage], operand: &dyn Fn(usize) -> Expr) -> Vec<Stmt
                 vec![Expr::var("v"), Expr::Float(f64::from(*lo))],
             )),
             MapStage::Act(a) => assign(act_expr(*a)),
+            MapStage::Sin => assign(Expr::Call(Intrinsic::Sin, vec![Expr::var("v")])),
+            MapStage::Cos => assign(Expr::Call(Intrinsic::Cos, vec![Expr::var("v")])),
         })
         .collect()
 }
@@ -323,6 +329,8 @@ pub fn hash_stages(stages: &[MapStage], h: &mut impl Hasher) {
             MapStage::Min(v) => (4u8, v.to_bits()).hash(h),
             MapStage::Max(v) => (5u8, v.to_bits()).hash(h),
             MapStage::Act(_) => (6u8, stage.row().0.code()).hash(h),
+            MapStage::Sin => 8u8.hash(h),
+            MapStage::Cos => 9u8.hash(h),
         }
     }
 }

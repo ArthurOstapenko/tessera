@@ -20,7 +20,7 @@ struct Planned {
 enum Executor {
     Planned(Box<Planned>),
     /// The interpreter, for graphs without a lowering rule yet.
-    Interpreted(Vec<Tensor>),
+    Interpreted(Vec<Tensor>, tessera_interp::Store),
 }
 
 pub(crate) use tessera_run::trim_heap;
@@ -34,6 +34,16 @@ pub struct Model {
     bounded: Vec<DimName>,
     /// Dimensions planned at power-of-two buckets.
     buckets: Vec<DimName>,
+}
+
+/// Whether `name` appears bare on entry 0 inputs.
+fn ported(g: &Graph, name: DimName) -> bool {
+    g.entries[0].inputs.iter().any(|p| {
+        p.ty.shape
+            .0
+            .iter()
+            .any(|e| matches!(e, DimExpr::Dim(d) if *d == name))
+    })
 }
 
 /// Each bounded dimension's size, read off the inputs' shapes.
@@ -51,6 +61,14 @@ fn sizes_of(
             {
                 sizes.push((*name, *n as u64));
             }
+        }
+    }
+    for d in &g.dims {
+        if let Size::Bounded(max) = d.size
+            && !ported(g, d.name)
+            && !sizes.iter().any(|(n, _)| *n == d.name)
+        {
+            sizes.push((d.name, max));
         }
     }
     if sizes.len() != bounded.len() {
@@ -120,7 +138,14 @@ impl Model {
             .filter(|d| matches!(d.size, Size::Bounded(_)))
             .map(|d| d.name)
             .collect();
-        let least: Vec<(DimName, u64)> = bounded.iter().map(|d| (*d, 1)).collect();
+        let least: Vec<(DimName, u64)> = graph
+            .dims
+            .iter()
+            .filter_map(|d| match d.size {
+                Size::Bounded(max) => Some((d.name, if ported(&graph, d.name) { 1 } else { max })),
+                Size::Fixed(_) => None,
+            })
+            .collect();
         let mut plans = Cache::default();
         let planned = match resolve_activations(&device, &graph, 0, &least) {
             Ok(dev) => plans.lower(&graph, 0, &least, &dev).map_err(Error::from),
@@ -128,7 +153,7 @@ impl Model {
         };
         let executor = match planned {
             Err(Error::Lower(tessera_lower::Error::Unsupported(_))) => {
-                Executor::Interpreted(Vec::new())
+                Executor::Interpreted(Vec::new(), tessera_interp::Store::default())
             }
             planned => {
                 let mut runner = open(planned?, settings)?;
@@ -190,7 +215,7 @@ impl Model {
     pub fn load_one(&mut self, at: u32, w: &Weight) -> Result<(), Error> {
         match &mut self.executor {
             Executor::Planned(p) => p.runner.load_weight(at, w)?,
-            Executor::Interpreted(kept) => {
+            Executor::Interpreted(kept, _) => {
                 let read = w.held(self.reads);
                 let read = read.map_err(|e| tessera_run::Error::WeightRead(at, e))?;
                 let w = read.as_ref().unwrap_or(w);
@@ -206,14 +231,14 @@ impl Model {
 
     /// Whether the interpreter runs the graph.
     pub fn interpreted(&self) -> bool {
-        matches!(self.executor, Executor::Interpreted(_))
+        matches!(self.executor, Executor::Interpreted(..))
     }
 
     /// The backend and hardware under the runner, or the interpreter.
     pub fn device(&self) -> String {
         match &self.executor {
             Executor::Planned(p) => p.runner.device(),
-            Executor::Interpreted(_) => "interpreter".into(),
+            Executor::Interpreted(..) => "interpreter".into(),
         }
     }
 
@@ -236,8 +261,8 @@ impl Model {
         let g = &self.graph;
         let sizes = sizes_of(g, &self.bounded, inputs)?;
         match &mut self.executor {
-            Executor::Interpreted(weights) => {
-                tessera_interp::run(g, weights, 0, inputs).map_err(Error::from)
+            Executor::Interpreted(weights, store) => {
+                tessera_interp::run_kept(g, weights, store, 0, inputs).map_err(Error::from)
             }
             Executor::Planned(p) => {
                 let (plan, bound) = p
