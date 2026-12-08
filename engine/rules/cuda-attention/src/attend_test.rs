@@ -764,3 +764,39 @@ fn sm121_mla_wave_splits() {
         assert_eq!(tune::wave_splits(groups, seen, 96, 24, 128), want);
     }
 }
+
+#[test]
+fn sm121_indexer_qt_plan() {
+    let g = indexer_graph();
+    let dev_for = |arch: &str, form| {
+        let mut d = Device::default().pinned(Pins::default().kept(form));
+        d.platform.arch = arch.into();
+        d
+    };
+    for (arch, form, needle) in [
+        ("sm_121", BF16_FORM, "tessera_indexer_qt_bf16"),
+        ("sm_121", FP8_FORM, "tessera_indexer_mx8"),
+        ("sm_120", BF16_FORM, "tessera_indexer_bf16"),
+    ] {
+        let d = dev_for(arch, form);
+        let t = ring_tree(&g, &d, 1);
+        let drafts = check_indexer(&t, t.outputs[0].0).unwrap().unwrap();
+        let Source::Fixed { entry, .. } = drafts[0].kernel.source() else {
+            panic!("expected fixed source");
+        };
+        assert_eq!(entry, needle, "{arch} {}", form.name());
+    }
+    let d121 = dev_for("sm_121", BF16_FORM);
+    let t = ring_tree(&g, &d121, 1);
+    let tune = tune::indexer(&t, 1);
+    for (rows, ctx, want) in [
+        (1, 2048, 64),
+        (1, 8192, 128),
+        (1, 32768, 384),
+        (8, 8192, 192),
+        (8, 32768, 704),
+        (64, 8192, 1024),
+    ] {
+        assert_eq!(tune::indexer_qt_tile(rows, ctx, tune), want);
+    }
+}

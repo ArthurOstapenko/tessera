@@ -60,8 +60,10 @@ tessera_registry::knob_table! {
     qt_short_tile = 256, knob 32..=4096;
     qt_mid_tile = 1024, knob 32..=4096;
     qt_long_tile = 2048, knob 32..=4096;
+    qt_wave, knob 1..=512, unset;
     min_blocks, knob 1..=16, unset;
     qt_min_rows = 2, knob 1..=65_536;
+    qt_bf16_min_rows, knob 1..=65_536, unset;
     qt_min_blocks, knob 1..=16, unset;
     tile_keys, knob 16..=4096, unset;
     small_rows = 4, knob 1..=4096;
@@ -69,6 +71,8 @@ tessera_registry::knob_table! {
     large_tile_keys = 256, knob 16..=4096;
     qt_tile_keys, knob 32..=4096, dynamic;
     fp8_q = 1, knob 0..=1;
+    qt_bf16_min_rows = 1, chip "sm_121";
+    qt_wave = 96, chip "sm_121";
 }
 
 #[derive(Clone, Copy)]
@@ -179,6 +183,23 @@ impl<'a> AttendTune<'a> {
 
 pub(super) fn indexer<'a>(tree: &'a Tree<'_>, rows: usize) -> IndexerTune<'a> {
     IndexerTune::at(&tree.knobs, plan_target(tree, rows))
+}
+
+pub(super) fn indexer_qt_tile(rows: usize, out_keys: usize, tune: IndexerTune<'_>) -> usize {
+    if rows <= tune.qt_small_rows() {
+        if let Some(wave) = tune.qt_wave() {
+            let blocks_y = rows.div_ceil(8).max(1);
+            let active_scale = if rows > 4 { 2 } else { 1 };
+            let target_x = (wave / (blocks_y * active_scale)).max(1);
+            (out_keys.div_ceil(target_x).div_ceil(64).max(1) * 64).min(4096)
+        } else {
+            tune.qt_short_tile()
+        }
+    } else if out_keys > tune.qt_long_keys() {
+        tune.qt_long_tile()
+    } else {
+        tune.qt_mid_tile()
+    }
 }
 
 pub(super) fn split_count(
