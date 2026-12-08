@@ -7,7 +7,7 @@ use tessera_metal_attention as _;
 use tessera_graph::DimName::{Context, HeadDim, Heads, Rows, Segments, Seqs};
 use tessera_graph::{DType, Dim, DimExpr, Graph, Mask, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
-use tessera_lower::form::{BF16_FORM, FP8_FORM, Load, named};
+use tessera_lower::form::{BF16_FORM, FP8_FORM, Load, NVFP4_FORM, named};
 use tessera_lower::kept::{self, Layout};
 use tessera_lower::{Backend, Device, Limits, Pick, Pins, Plan, Platform, Settings, View, lower};
 use tessera_run::{Run, open};
@@ -66,10 +66,11 @@ fn attn_metal_matches() {
         Tensor::f32(shape, (0..len).map(|_| d.draw()).collect())
     };
     let layouts: [&'static dyn Layout; 2] = [&kept::Dense, &kept::PAGED16];
-    let forms: [(Option<&'static dyn Load>, f32); 3] = [
+    let forms: [(Option<&'static dyn Load>, f32); 4] = [
         (None, 5e-3),
         (Some(BF16_FORM), 3e-2),
         (Some(FP8_FORM), 5e-2),
+        (Some(NVFP4_FORM), 2e-1),
     ];
     for &(heads, kv_heads, width) in &[(4u64, 2u64, 64u64), (8, 2, 128), (6, 1, 256)] {
         let g =

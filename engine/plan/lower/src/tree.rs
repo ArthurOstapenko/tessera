@@ -5,7 +5,7 @@ mod pin;
 
 use crate::Extent;
 use crate::Share;
-use crate::form::{F32_FORM, FP8_FORM, INT4_FORM, Load, Pins};
+use crate::form::{F32_FORM, Load, Pins};
 use crate::kernels::MapStage;
 use crate::recipe::{Compute, Knobs};
 use crate::rule::Rule;
@@ -348,7 +348,7 @@ impl<'a> Tree<'a> {
         let outputs: Vec<usize> = wanted.clone().map(|(_, o)| o.node.0 as usize).collect();
         let all: Vec<usize> = e.outputs.iter().map(|o| o.node.0 as usize).collect();
         let full = match all.is_empty() {
-            true => own::entry_owned(g, entry),
+            true => pin::entry_owned(g, entry),
             false => needed(g, &all),
         };
         let mut roots = outputs.clone();
@@ -366,13 +366,11 @@ impl<'a> Tree<'a> {
         let (roles, role_clash) =
             pin::output_roles(g, entry, base_pins, labels.as_deref(), &mut spotted);
         let in_moe = moe_nodes(g);
-        let exact = own::exact_f32(g);
+        let exact = pin::exact_f32(g);
         let masked_topk = pin::masked_topk_f32(g, &full, parts.ranks());
-        let wants_int4 = pins.kept.name() == "int4"
-            || pins
-                .spots
-                .iter()
-                .any(|s| s.kept.is_some_and(|f| f.name() == "int4"));
+        let is_quant = |f: &'static dyn Load| matches!(f.name(), "int4" | "nvfp4");
+        let wants_int4 =
+            is_quant(pins.kept) || pins.spots.iter().any(|s| s.kept.is_some_and(is_quant));
         let mla_int4 = if wants_int4 {
             own::mla_int4_plan(g, sizes, entry, &needed)
         } else {
@@ -451,16 +449,8 @@ impl<'a> Tree<'a> {
                 Op::Input { .. } => tessera_codegen::form::of(n.ty.dtype),
                 Op::View(View::Reshape(_)) => tree.node(args[0]).form,
                 _ if !n.ty.dtype.is_float() => tessera_codegen::form::of(n.ty.dtype),
-                Op::Append(k) if pins.kept.name() == "int4" => {
-                    match mla_int4.mla_kept.get(*k as usize).copied().unwrap_or(0) as usize {
-                        tessera_mem::form::MLA_WIDTH => INT4_FORM,
-                        tessera_mem::form::MLA_LATENT => crate::form::INT4_512_FORM,
-                        _ if mla_int4.gqa_kept.get(*k as usize).copied().unwrap_or(false) => {
-                            crate::form::INT4_G32_FORM
-                        }
-                        _ if mla_int4.has_mla_kept || mla_int4.has_gqa_kept => FP8_FORM,
-                        _ => INT4_FORM,
-                    }
+                Op::Append(k) if matches!(pins.kept.name(), "int4" | "nvfp4") => {
+                    pin::kept_quant(&mla_int4, *k, pins.kept)
                 }
                 Op::Append(_) => pins.kept,
                 _ if exact[i] || role_clash[i] => F32_FORM,

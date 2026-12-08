@@ -12,7 +12,7 @@ use tessera_graph::DimName::{self, Context, HeadDim, Heads, KvHeads, Picks, Rows
 use tessera_graph::Mask::{self, Back, Causal};
 use tessera_graph::{Act, DType, Dim, EntryKind, Graph, Role, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
-use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, INT4_FORM, Load};
+use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, INT4_FORM, Load, NVFP4_FORM};
 use tessera_lower::{Compute, Device, Pins, Plan, Settings, Step, lower};
 use tessera_run::open;
 use tessera_testkit::{Noise, cosine_f32, fill, max_abs_diff, weights_with};
@@ -367,10 +367,12 @@ fn sunk_selects() {
         s120, g128, EX.kv(F32_FORM), 256, [128], None => e(FLASH, "cuda_flash_sunk_128_f32");
         s120, g128, EX.kv(BF16_FORM), 256, [128], None => e(FLASH, "cuda_flash_sunk_128_bf16");
         s120, g128, EX.kv(FP8_FORM), 256, [128], None => e(FLASH, "cuda_flash_sunk_128_fp8");
+        s120, g128, EX.kv(NVFP4_FORM), 256, [128], None => e(FLASH, "cuda_flash_sunk_128_nvfp4");
         s80, g128, EX.kv(BF16_FORM), 256, [128], None => e(FLASH, "cuda_flash_sunk_128_bf16");
         s120, g256, BF.kv(F32_FORM), 256, [128], None => e(FLASH, "cuda_flash_sunk_256_f32");
         s120, g256, BF.kv(BF16_FORM), 256, [128], None => e(FLASH, "cuda_flash_sunk_256_bf16");
         s120, g256, BF.kv(FP8_FORM), 256, [128], None => e(FLASH, "cuda_flash_sunk_256_fp8");
+        s120, g256, BF.kv(NVFP4_FORM), 256, [128], None => e(FLASH, "cuda_flash_sunk_256_nvfp4");
         s80, g256, BF.kv(FP8_FORM), 256, [128], None => e(FB, "cuda_flash_sunk_256_fp8_bf16");
         s89, g256, BF.kv(FP8_FORM), 256, [128], None => e(FB, "cuda_flash_sunk_256_fp8_bf16");
         s90, g256, BF.kv(FP8_FORM), 256, [128], None => e(FB, "cuda_flash_sunk_256_fp8_bf16");
@@ -657,6 +659,7 @@ fn decode_table(rocm: bool) -> Vec<Par> {
             k, FP8, 512, 8, 4, run, (-1.0, 6e-2), None => [];
             k, M0.kv(INT4_FORM), 512, 2, 8, pair, (-1.0, 0.15), None => [];
             k, M0.kv(INT4_FORM), 512, 8, 4, run, (-1.0, 0.15), None => [];
+            k, M0.kv(NVFP4_FORM), 512, 2, 8, pair, (-1.0, 0.2), None => [];
         });
     }
     t
@@ -733,13 +736,21 @@ fn sunk_table(cuda: bool) -> Vec<Par> {
         &[(128, M0)]
     };
     let (rows, ctx) = if cuda { (72, 160) } else { (40, 128) };
-    let forms = match cuda {
-        true => [(BF16_FORM, (0.9995, 2e-2)), (FP8_FORM, (0.995, 8e-2))],
-        false => [(F32_FORM, (0.9999, 2e-3)), (INT4_FORM, (0.98, 1.5e-1))],
+    let forms: &[(&'static dyn Load, (f32, f32))] = match cuda {
+        true => &[
+            (BF16_FORM, (0.9995, 2e-2)),
+            (FP8_FORM, (0.995, 8e-2)),
+            (NVFP4_FORM, (0.97, 2e-1)),
+        ],
+        false => &[
+            (F32_FORM, (0.9999, 2e-3)),
+            (INT4_FORM, (0.98, 1.5e-1)),
+            (NVFP4_FORM, (0.97, 2e-1)),
+        ],
     };
     let (feed, has) = (Feed(0.35, 0.35, false, false, Run), [Has(Name(name))]);
     for &(d, m) in dims {
-        for (form, tol) in forms {
+        for &(form, tol) in forms {
             for mask in [Back(31), Causal] {
                 let g = G::Kept(2, mask, ctx, rows as u64, d, cuda);
                 t.extend(par! { g, m.kv(form), ctx, rows, 2, feed, tol, tile => has; });

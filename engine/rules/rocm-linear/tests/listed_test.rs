@@ -11,7 +11,8 @@ use tessera_graph::DimName::{self, Context, HeadDim, Heads, KvHeads, Picks, Rows
 use tessera_graph::{DType, Dim, EntryKind, Graph, Mask, PathSeg, Port, Qsa, Role, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{
-    BF16_FORM, F32_FORM, FP8_FORM, INT4_FORM, INT4_G32_FORM, Load as Stored,
+    BF16_FORM, F32_FORM, FP8_FORM, INT4_FORM, INT4_G32_FORM, Load as Stored, NVFP4_FORM,
+    NVFP4_G16_FORM,
 };
 use tessera_lower::{Device, Limits, Pins, Source, lower};
 use tessera_run::open;
@@ -174,6 +175,7 @@ fn rocm_listed_selection() {
         (BF16_FORM, "bf16"),
         (FP8_FORM, "fp8"),
         (INT4_FORM, "int4"),
+        (NVFP4_FORM, "nvfp4"),
     ] {
         let dev = Device::default()
             .on(plat.clone())
@@ -201,11 +203,12 @@ fn rocm_listed_selection() {
     }
 }
 
-const PARITY_CASES: [(&dyn Stored, &dyn Stored, &dyn Stored, f32); 4] = [
+const PARITY_CASES: [(&dyn Stored, &dyn Stored, &dyn Stored, f32); 5] = [
     (F32_FORM, F32_FORM, F32_FORM, 3e-2),
     (BF16_FORM, BF16_FORM, BF16_FORM, 4e-2),
     (FP8_FORM, FP8_FORM, FP8_FORM, 8e-2),
     (INT4_FORM, INT4_G32_FORM, FP8_FORM, 1.5e-1),
+    (NVFP4_FORM, NVFP4_G16_FORM, FP8_FORM, 2e-1),
 ];
 
 fn rocm_live(g: &Graph, rows: u64) -> Option<(tessera_lower::Settings, Platform)> {

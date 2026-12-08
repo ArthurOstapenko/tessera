@@ -498,6 +498,26 @@ TESSERA_FN float4 from_e4m3x4(u32 p) {
 #endif
 }
 
+// Widens one 4-bit OCP E2M1 nibble to FP32.
+TESSERA_FN float from_e2m1(u32 nib) {
+    u32 sign = (nib & 0x8u) << 28u;
+    u32 mag = nib & 0x7u;
+    u32 body = (mag == 0u) ? 0u : ((mag == 1u) ? 0x3F000000u : ((mag + 252u) << 22u));
+    return from_bits(sign | body);
+}
+
+// Decodes four elements from a headless group-16 NVFP4 buffer.
+TESSERA_FN float4 load_nvfp4x4(const u8* buf, u64 off) {
+    const u8* p = buf + (off >> 4u) * 9ull;
+    float sc = from_e4m3(p[0]);
+    u32 bo = 1u + (static_cast<u32>(off & 15u) >> 1u);
+    u32 b0 = p[bo];
+    u32 b1 = p[bo + 1u];
+    return make_float4(
+        from_e2m1(b0 & 0xFu) * sc, from_e2m1(b0 >> 4u) * sc,
+        from_e2m1(b1 & 0xFu) * sc, from_e2m1(b1 >> 4u) * sc);
+}
+
 struct Fp8Blk {
     uint4 q;
     u16 s;

@@ -228,3 +228,111 @@ pub(super) fn output_form(
     check_align(o, &tree.node(t).shape, form)?;
     Ok(form)
 }
+
+/// Resolves quantized kept cache form for `int4` or `nvfp4`.
+pub(super) fn kept_quant(
+    plan: &super::own::MlaInt4Plan,
+    k: u32,
+    kept: &'static dyn Load,
+) -> &'static dyn Load {
+    let gqa_w = plan.gqa_kept.get(k as usize).copied().unwrap_or(0) as usize;
+    if kept.name() == "nvfp4" {
+        if gqa_w != 0 {
+            crate::form::NVFP4_G16_FORM
+        } else if plan.has_gqa_16 {
+            crate::form::FP8_FORM
+        } else {
+            kept
+        }
+    } else {
+        match plan.mla_kept.get(k as usize).copied().unwrap_or(0) as usize {
+            tessera_mem::form::MLA_WIDTH => crate::form::INT4_FORM,
+            tessera_mem::form::MLA_LATENT => crate::form::INT4_512_FORM,
+            _ if gqa_w != 0 && gqa_w.is_multiple_of(32) => crate::form::INT4_G32_FORM,
+            _ if plan.has_mla_kept || plan.has_gqa_32 => crate::form::FP8_FORM,
+            _ => crate::form::INT4_FORM,
+        }
+    }
+}
+
+/// Whether `op` carries float elements unchanged without arithmetic.
+fn exact_carry(op: &Op) -> bool {
+    match op {
+        Op::View(_) | Op::Select(tessera_graph::Select::Take | tessera_graph::Select::Gather) => {
+            true
+        }
+        Op::Row(r) => {
+            !r.0.is_empty()
+                && r.0.iter().all(|s| {
+                    matches!(
+                        s,
+                        tessera_graph::Stage::AllGather
+                            | tessera_graph::Stage::GatherRows
+                            | tessera_graph::Stage::OwnRows
+                    )
+                })
+        }
+        _ => false,
+    }
+}
+
+/// Float nodes carrying integer round-trips that must stay f32.
+pub(super) fn exact_f32(g: &Graph) -> Vec<bool> {
+    let len = g.nodes.len();
+    let mut fwd = vec![false; len];
+    for (i, n) in g.nodes.iter().enumerate() {
+        if n.op == Op::Cast(tessera_graph::DType::F32)
+            && n.args
+                .first()
+                .is_some_and(|a| !g.nodes[a.0 as usize].ty.dtype.is_float())
+        {
+            fwd[i] = true;
+            continue;
+        }
+        if !n.ty.dtype.is_float() || !exact_carry(&n.op) {
+            continue;
+        }
+        fwd[i] = match &n.op {
+            Op::View(_) => n.args.iter().any(|a| fwd[a.0 as usize]),
+            _ => n.args.first().is_some_and(|a| fwd[a.0 as usize]),
+        };
+    }
+    let mut bwd = vec![false; len];
+    for (i, n) in g.nodes.iter().enumerate().rev() {
+        if let Op::Cast(to) = n.op
+            && !to.is_float()
+            && let Some(a) = n.args.first()
+        {
+            bwd[a.0 as usize] = true;
+            continue;
+        }
+        if !bwd[i] || !n.ty.dtype.is_float() || !exact_carry(&n.op) {
+            continue;
+        }
+        match &n.op {
+            Op::View(_) => {
+                for a in &n.args {
+                    bwd[a.0 as usize] = true;
+                }
+            }
+            _ => {
+                if let Some(a) = n.args.first() {
+                    bwd[a.0 as usize] = true;
+                }
+            }
+        }
+    }
+    (0..len).map(|i| fwd[i] && bwd[i]).collect()
+}
+
+/// Nodes owned by `entry`, for append-only entries without outputs.
+pub(super) fn entry_owned(g: &Graph, entry: usize) -> Vec<bool> {
+    let mut owned = vec![false; g.nodes.len()];
+    for (i, n) in g.nodes.iter().enumerate() {
+        owned[i] = match n.op {
+            Op::Input { entry: en, .. } => en as usize == entry,
+            _ => n.args.iter().any(|a| owned[a.0 as usize]),
+        };
+    }
+    owned
+}

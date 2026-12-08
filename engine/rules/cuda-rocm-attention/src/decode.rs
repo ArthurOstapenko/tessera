@@ -85,14 +85,17 @@ macro_rules! dec_table {
             (64, "bf16") => Some(concat!($prefix, "_64_bf16")),
             (64, "fp8") => Some(concat!($prefix, "_64_fp8")),
             (64, "int4_g32") => Some(concat!($prefix, "_64_int4")),
+            (64, "nvfp4_g16") => Some(concat!($prefix, "_64_nvfp4")),
             (128, "f32") => Some(concat!($prefix, "_128_f32")),
             (128, "bf16") => Some(concat!($prefix, "_128_bf16")),
             (128, "fp8") => Some(concat!($prefix, "_128_fp8")),
             (128, "int4_g32") => Some(concat!($prefix, "_128_int4")),
+            (128, "nvfp4_g16") => Some(concat!($prefix, "_128_nvfp4")),
             (256, "f32") => Some(concat!($prefix, "_256_f32")),
             (256, "bf16") => Some(concat!($prefix, "_256_bf16")),
             (256, "fp8") => Some(concat!($prefix, "_256_fp8")),
             (256, "int4_g32") => Some(concat!($prefix, "_256_int4")),
+            (256, "nvfp4_g16") => Some(concat!($prefix, "_256_nvfp4")),
             _ => None,
         }
     };

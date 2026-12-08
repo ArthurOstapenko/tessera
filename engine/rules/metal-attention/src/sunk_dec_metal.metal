@@ -87,6 +87,9 @@ static inline float sd_load_v_scalar(
     uint kv_fmt) {
     uint kv_row = kv_kept_row(slot, key, kept_mode, kept_param, page_shift, page_mask, page_table);
     ulong elem_off = (ulong(kv_row) * kv_heads + kvh) * SD_D + col;
+    if (kv_fmt == 3u) {
+        return kv_nvfp4_scalar((device const uchar *)src, elem_off);
+    }
     if (kv_fmt == 2u) {
         uchar raw = ((device const uchar *)src)[elem_off];
         return kv_fp8_f4(uchar4(raw)).x;

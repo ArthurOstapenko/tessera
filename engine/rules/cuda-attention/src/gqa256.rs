@@ -85,6 +85,7 @@ fn gqa256_entry(exact: bool, kv: &str, x_bf16: bool, y_bf16: bool) -> Option<&'s
         (false, "fp8") => "tessera_gqa256_attend_fp8",
         (false, "bf16") => "tessera_gqa256_attend_bf16",
         (false, "f32") => "tessera_gqa256_attend_f32",
+        (false, "nvfp4_g16") => "tessera_gqa256_attend_nvfp4",
         (true, "fp8") => "tessera_gqa256_f32_fp8",
         (true, "bf16") => "tessera_gqa256_f32_bf16",
         (true, "f32") => "tessera_gqa256_f32_f32",

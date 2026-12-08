@@ -8,6 +8,15 @@ pub(super) const ROPE_NONE: u32 = 0;
 pub(super) const ROPE_ADJ: u32 = 1;
 pub(super) const ROPE_HALF: u32 = 2;
 
+#[kernel]
+fn quant_code(x: f32, #[build] out_quant: u32) -> u32 {
+    if out_quant == 1u32 {
+        clamp(x + 8.5f32, 0.0f32, 15.0f32) as u32
+    } else {
+        to_e2m1(x)
+    }
+}
+
 /// Normalizes each head row, applies optional RoPE, writes cache.
 #[kernel]
 #[allow(clippy::too_many_arguments)]
@@ -49,7 +58,7 @@ pub(super) fn kv_norm_scatter<const WIDE: u32, const CHUNKS: u32>(
     #[build] k_plain: bool,
     #[build] rope_mode: u32,
     #[build] rope_xor: u32,
-    #[build] out_int4: bool,
+    #[build] out_quant: u32,
     #[build] x_form: &'static dyn Stored,
     #[build] w_form: &'static dyn Stored,
     #[build] out_form: &'static dyn Stored,
@@ -93,7 +102,7 @@ pub(super) fn kv_norm_scatter<const WIDE: u32, const CHUNKS: u32>(
             } else {
                 (tok * heads + vh) as u64 * head_width as u64
             };
-            if out_int4 {
+            if out_quant != 0u32 {
                 is_v = true;
                 h = vh;
                 if col < head_width {
@@ -147,7 +156,7 @@ pub(super) fn kv_norm_scatter<const WIDE: u32, const CHUNKS: u32>(
         }
     }
     let mut out_at = 0u64;
-    if !out_int4 {
+    if out_quant == 0u32 {
         if !is_q {
             out_at = kept_row(slots[tok as u64], pos_u) as u64 * total_width as u64
                 + h as u64 * head_width as u64;
@@ -375,7 +384,7 @@ pub(super) fn kv_norm_scatter<const WIDE: u32, const CHUNKS: u32>(
                 }
             }
         }
-        if out_int4 {
+        if out_quant != 0u32 {
             if qkv {
                 if is_q {
                     if col < head_width {
@@ -387,10 +396,17 @@ pub(super) fn kv_norm_scatter<const WIDE: u32, const CHUNKS: u32>(
                 }
             }
             if !is_q {
-                let row_b = kept_row(slots[tok as u64], pos_u) as u64
-                    * ((total_width / 32u32) * 18u32) as u64
-                    + h as u64 * ((head_width / 32u32) * 18u32) as u64;
-                let sub = l & 7u32;
+                let row_id = kept_row(slots[tok as u64], pos_u) as u64;
+                let g_elems = if out_quant == 1u32 { 32u32 } else { 16u32 };
+                let g_bytes = if out_quant == 1u32 { 18u32 } else { 9u32 };
+                let s_bytes = if out_quant == 1u32 { 2u64 } else { 1u64 };
+                let sub = if out_quant == 1u32 {
+                    l & 7u32
+                } else {
+                    l & 3u32
+                };
+                let row_b = row_id * ((total_width / g_elems) * g_bytes) as u64
+                    + h as u64 * ((head_width / g_elems) * g_bytes) as u64;
                 for c in 0u32..CHUNKS {
                     let a0 = if c == 0u32 { o0 } else { r0 };
                     let a1 = if c == 0u32 { o1 } else { r1 };
@@ -401,31 +417,32 @@ pub(super) fn kv_norm_scatter<const WIDE: u32, const CHUNKS: u32>(
                     let mut hi = max(0.0f32, max(max(a0, a1), max(a2, a3)));
                     neg_lo = max(neg_lo, shfl_xor(neg_lo, 1u32));
                     neg_lo = max(neg_lo, shfl_xor(neg_lo, 2u32));
-                    neg_lo = max(neg_lo, shfl_xor(neg_lo, 4u32));
                     hi = max(hi, shfl_xor(hi, 1u32));
                     hi = max(hi, shfl_xor(hi, 2u32));
-                    hi = max(hi, shfl_xor(hi, 4u32));
-                    let raw = if neg_lo >= hi {
-                        max(neg_lo / 8.0f32, hi / 7.0f32)
+                    let mut s_bits = 0u32;
+                    let mut sc = 0.0f32;
+                    if out_quant == 1u32 {
+                        neg_lo = max(neg_lo, shfl_xor(neg_lo, 4u32));
+                        hi = max(hi, shfl_xor(hi, 4u32));
+                        let raw = if neg_lo >= hi {
+                            max(neg_lo / 8.0f32, hi / 7.0f32)
+                        } else {
+                            -max(hi / 8.0f32, neg_lo / 7.0f32)
+                        };
+                        s_bits = to_f16(raw);
+                        sc = s_bits.f16(0u32);
                     } else {
-                        -max(hi / 8.0f32, neg_lo / 7.0f32)
-                    };
-                    let s_bits = to_f16(raw);
-                    let scale = s_bits.f16(0u32);
-                    let inv = if scale == 0.0f32 {
-                        0.0f32
-                    } else {
-                        1.0f32 / scale
-                    };
+                        s_bits = to_e4m3(max(neg_lo, hi) / 6.0f32);
+                        sc = s_bits.e4m3(0u32);
+                    }
+                    let inv = if sc == 0.0f32 { 0.0f32 } else { 1.0f32 / sc };
                     if col_c < head_width {
-                        let dst_g = row_b + (c * 4u32 + (l >> 3u32)) as u64 * 18u64;
-                        let q0 = clamp(a0 * inv + 8.5f32, 0.0f32, 15.0f32) as u32;
-                        let q1 = clamp(a1 * inv + 8.5f32, 0.0f32, 15.0f32) as u32;
-                        let q2 = clamp(a2 * inv + 8.5f32, 0.0f32, 15.0f32) as u32;
-                        let q3 = clamp(a3 * inv + 8.5f32, 0.0f32, 15.0f32) as u32;
-                        let b0 = (q0 & 0xfu32) | ((q1 & 0xfu32) << 4u32);
-                        let b1 = (q2 & 0xfu32) | ((q3 & 0xfu32) << 4u32);
-                        let nib = dst_g + 2u64 + (sub * 2u32) as u64;
+                        let dst_g = row_b + (col_c / g_elems) as u64 * g_bytes as u64;
+                        let b0 = (quant_code(a0 * inv, out_quant) & 0xfu32)
+                            | ((quant_code(a1 * inv, out_quant) & 0xfu32) << 4u32);
+                        let b1 = (quant_code(a2 * inv, out_quant) & 0xfu32)
+                            | ((quant_code(a3 * inv, out_quant) & 0xfu32) << 4u32);
+                        let nib = dst_g + s_bytes + (sub * 2u32) as u64;
                         let mut to_k = false;
                         if qkv {
                             if !k_plain {
@@ -433,7 +450,9 @@ pub(super) fn kv_norm_scatter<const WIDE: u32, const CHUNKS: u32>(
                                     to_k = true;
                                     if sub == 0u32 {
                                         k_out_b[dst_g] = s_bits & 0xffu32;
-                                        k_out_b[dst_g + 1u64] = (s_bits >> 8u32) & 0xffu32;
+                                        if out_quant == 1u32 {
+                                            k_out_b[dst_g + 1u64] = (s_bits >> 8u32) & 0xffu32;
+                                        }
                                     }
                                     k_out_b[nib] = b0;
                                     k_out_b[nib + 1u64] = b1;
@@ -443,7 +462,9 @@ pub(super) fn kv_norm_scatter<const WIDE: u32, const CHUNKS: u32>(
                         if !to_k {
                             if sub == 0u32 {
                                 out_b[dst_g] = s_bits & 0xffu32;
-                                out_b[dst_g + 1u64] = (s_bits >> 8u32) & 0xffu32;
+                                if out_quant == 1u32 {
+                                    out_b[dst_g + 1u64] = (s_bits >> 8u32) & 0xffu32;
+                                }
                             }
                             out_b[nib] = b0;
                             out_b[nib + 1u64] = b1;

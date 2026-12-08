@@ -28,23 +28,23 @@ fn flags_pick_entries() {
     assert!(o.flag("--max-batch-rows", "0".into()).is_none());
     o.flag("--max-batch-rows", "64".into()).unwrap();
     assert_eq!(o.max_batch_rows, Some(64));
-    assert!(o.flag("--kv-dtype", "int4_g32".into()).is_none());
-    assert!(o.flag("--kv-dtype", "bogus".into()).is_none());
-    let bf16 = Pins::default().kept(BF16_FORM);
-    let kept = |o: &Options, pins| draft_recipe(o, pins, Recipe::default()).pins.kept.name();
-    o.flag("--kv-dtype", "int4".into()).unwrap();
-    assert_eq!(kept(&o, Pins::default()), "fp8");
-    o.flag("--kv-dtype", "f32".into()).unwrap();
-    assert_eq!(kept(&o, bf16.clone()), "f32");
+    for bad in ["int4_g32", "nvfp4_g16", "bogus"] {
+        assert!(o.flag("--kv-dtype", bad.into()).is_none());
+    }
+    let bf = Pins::default().kept(BF16_FORM);
+    let kept = |o: &Options, p| draft_recipe(o, p, Recipe::default()).pins.kept.name();
+    assert!(o.flag("--kv-dtype", "f32".into()).is_some() && kept(&o, bf.clone()) == "f32");
     o.dtypes = vec![Dtype::parse("@kept=fp8").unwrap()];
-    assert_eq!(kept(&o, bf16.clone()), "bf16");
-    o.flag("--kv-dtype", "bf16".into()).unwrap();
-    assert_eq!(kept(&o, Pins::default()), "fp8");
+    assert_eq!(kept(&o, bf.clone()), "bf16");
+    assert!(o.flag("--kv-dtype", "bf16".into()).is_some() && kept(&o, Pins::default()) == "fp8");
     o.dtypes.clear();
-    o.flag("--kv-dtype", "fp8".into()).unwrap();
-    assert_eq!((kept(&o, bf16), kept(&o, Pins::default())), ("bf16", "fp8"));
-    assert!(o.flag("--head-dtype", "bogus".into()).is_none());
-    assert!(o.flag("--head-dtype", "int4".into()).is_none());
+    for k in ["int4", "nvfp4", "fp8"] {
+        o.flag("--kv-dtype", k.into()).unwrap();
+        assert!(kept(&o, bf.clone()) == "bf16" && kept(&o, Pins::default()) == "fp8");
+    }
+    for bad in ["bogus", "int4"] {
+        assert!(o.flag("--head-dtype", bad.into()).is_none());
+    }
     let _ = ["ec_mxfp8", "int4_g32"].map(|d| o.flag("--head-dtype", d.into()).unwrap());
     assert_eq!(o.head_dtype.as_deref(), Some("int4_g32"));
     let base = Pins::all(BF16_FORM).pin("*.down", BF16_FORM);
@@ -126,13 +126,7 @@ fn dtypes_fold() {
     assert_eq!(recipe.compute, Compute::Bf16);
     let l0 = recipe.pins.at("layer.0.attention");
     assert_eq!(l0.site_form(Site::Norm).map(|f| f.name()), Some("bf16"));
-    assert_eq!(
-        (
-            l0.kept.name(),
-            recipe.pins.at("layer.1.attention").kept.name()
-        ),
-        ("bf16", "fp8")
-    );
+    assert!(l0.kept.name() == "bf16" && recipe.pins.at("layer.1.attention").kept.name() == "fp8");
     assert!(recipe.scoped.len() == 1 && recipe.scoped[0].at == "layer.1-26");
     assert_eq!(recipe.scoped[0].compute, Some(Compute::Bf16));
     for bad in [

@@ -149,6 +149,11 @@ TESSERA_FN uint4 cs_load8_bf16(const u8* buf, u64 off) {
         return make_uint4(cs_pack_bf16(lo.x, lo.y), cs_pack_bf16(lo.z, lo.w),
                           cs_pack_bf16(hi.x, hi.y), cs_pack_bf16(hi.z, hi.w));
     }
+    if constexpr (KV_FMT == 4u) {
+        float4 lo = prim::load_nvfp4x4(buf, off), hi = prim::load_nvfp4x4(buf, off + 4ull);
+        return make_uint4(cs_pack_bf16(lo.x, lo.y), cs_pack_bf16(lo.z, lo.w),
+                          cs_pack_bf16(hi.x, hi.y), cs_pack_bf16(hi.z, hi.w));
+    }
     const float* fp = reinterpret_cast<const float*>(buf + (off << 2u));
     float4 v0 = *reinterpret_cast<const float4*>(fp), v1 = *reinterpret_cast<const float4*>(fp + 4u);
     return make_uint4(cs_pack_bf16(v0.x, v0.y), cs_pack_bf16(v0.z, v0.w),
@@ -913,9 +918,11 @@ extern "C" __global__ __launch_bounds__(CS_THREADS, MINB) void NAME(            
 CS_SUNK_ENTRY(cuda_flash_sunk_64_f32, 64u, 0u, CS_MIN_BLOCKS)
 CS_SUNK_ENTRY(cuda_flash_sunk_64_bf16, 64u, 1u, CS_MIN_BLOCKS)
 CS_SUNK_ENTRY(cuda_flash_sunk_64_fp8, 64u, 2u, CS_FP8_MIN_BLOCKS)
+CS_SUNK_ENTRY_OPT(cuda_flash_sunk_64_nvfp4, 64u, 4u, CS_MIN_BLOCKS, false)
 CS_SUNK_ENTRY(cuda_flash_sunk_128_f32, 128u, 0u, CS_MIN_BLOCKS)
 CS_SUNK_ENTRY(cuda_flash_sunk_128_bf16, 128u, 1u, CS_MIN_BLOCKS)
 CS_SUNK_ENTRY(cuda_flash_sunk_128_fp8, 128u, 2u, CS_FP8_MIN_BLOCKS)
+CS_SUNK_ENTRY_OPT(cuda_flash_sunk_128_nvfp4, 128u, 4u, CS_MIN_BLOCKS, false)
 CS_SUNK_ENTRY_IO(cuda_flash_sunk_128_fp8_xbf16, 128u, 2u, CS_FP8_MIN_BLOCKS, true, u16, float)
 CS_SUNK_ENTRY_IO(cuda_flash_sunk_128_fp8_ybf16, 128u, 2u, CS_FP8_MIN_BLOCKS, true, float, u16)
 CS_SUNK_ENTRY_IO(cuda_flash_sunk_128_fp8_xbf16_ybf16, 128u, 2u, CS_FP8_MIN_BLOCKS, true, u16, u16)
@@ -926,4 +933,5 @@ CS_SUNK_ENTRY_IO(cuda_flash_sunk_256_fp8_xbf16, 256u, 2u, CS_MIN_BLOCKS, true, u
 CS_SUNK_ENTRY_IO(cuda_flash_sunk_256_fp8_ybf16, 256u, 2u, CS_MIN_BLOCKS, true, float, u16)
 CS_SUNK_ENTRY_IO(cuda_flash_sunk_256_fp8_xbf16_ybf16, 256u, 2u, CS_MIN_BLOCKS, true, u16, u16)
 CS_SUNK_ENTRY_OPT(cuda_flash_sunk_256_fp8_bf16, 256u, 2u, CS_MIN_BLOCKS, false)
+CS_SUNK_ENTRY_OPT(cuda_flash_sunk_256_nvfp4, 256u, 4u, CS_MIN_BLOCKS, false)
 #endif  // defined(TESSERA_CUDA)

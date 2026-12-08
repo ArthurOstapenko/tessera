@@ -9,8 +9,7 @@ use crate::{Error, Size, Unsupported};
 use std::collections::HashMap;
 use tessera_codegen::kept::{self, Layout};
 use tessera_graph::{
-    DType, DimExpr, DimName, EpPart, Graph, Mask, NodeId, Op, Outer, Parts, Placement, Select,
-    Stage, View,
+    DimExpr, DimName, EpPart, Graph, Mask, NodeId, Op, Outer, Parts, Placement, Select, Stage, View,
 };
 use tessera_mem::form::{MLA_LATENT, MLA_ROPE, MLA_WIDTH};
 
@@ -609,7 +608,7 @@ impl<'a> Tree<'a> {
     /// Storage form for `GroupIndex`'s compressed group cache.
     pub fn group_cache_form(&self, q: T) -> &'static dyn Load {
         match self.kept_form.name() {
-            "fp8" | "int4" => crate::form::FP8_FORM,
+            "fp8" | "int4" | "nvfp4" => crate::form::FP8_FORM,
             "bf16" => crate::form::BF16_FORM,
             _ if self.node(q).form.name() == "bf16" => crate::form::BF16_FORM,
             _ => F32_FORM,
@@ -712,8 +711,9 @@ impl<'a> Tree<'a> {
 pub(crate) struct MlaInt4Plan {
     pub mla_kept: Vec<u16>,
     pub has_mla_kept: bool,
-    pub gqa_kept: Vec<bool>,
-    pub has_gqa_kept: bool,
+    pub gqa_kept: Vec<u16>,
+    pub has_gqa_32: bool,
+    pub has_gqa_16: bool,
     pub rot_arg0: Vec<bool>,
     pub rot_prefix_arg0: Vec<bool>,
     pub rot_out: Vec<bool>,
@@ -752,12 +752,14 @@ pub(crate) fn mla_int4_plan(
             _ => 0,
         })
         .collect();
-    let gqa_ok: Vec<bool> = g
+    let gqa_w: Vec<u16> = g
         .kept
         .iter()
         .map(|k| match k.shape.0.as_slice() {
-            [_, _, _, b] | [_, _, b] => dim_val(b).is_some_and(|w| w > 0 && w.is_multiple_of(32)),
-            _ => false,
+            [_, _, _, b] | [_, _, b] => {
+                dim_val(b).filter(|&w| w > 0 && w % 16 == 0).unwrap_or(0) as u16
+            }
+            _ => 0,
         })
         .collect();
     let mut kept_of: Vec<Option<u32>> = vec![None; n_nodes];
@@ -798,16 +800,26 @@ pub(crate) fn mla_int4_plan(
     let mla_kept: Vec<u16> = (0..n_kept)
         .map(|k| if found[k] && !bad[k] { shape_w[k] } else { 0 })
         .collect();
-    let gqa_kept: Vec<bool> = (0..n_kept)
-        .map(|k| gqa_found[k] && !found[k] && !bad[k] && gqa_ok[k])
+    let gqa_kept: Vec<u16> = (0..n_kept)
+        .map(|k| {
+            if gqa_found[k] && !found[k] && !bad[k] {
+                gqa_w[k]
+            } else {
+                0
+            }
+        })
         .collect();
     let width_of = |k: u32| mla_kept.get(k as usize).copied().unwrap_or(0) as usize;
     let has_mla_kept = mla_kept.iter().any(|&w| w != 0);
-    let has_gqa_kept = gqa_kept.iter().any(|&ok| ok);
+    let (has_gqa_32, has_gqa_16) = (
+        gqa_kept.iter().any(|&w| w != 0 && w.is_multiple_of(32)),
+        gqa_kept.iter().any(|&w| w != 0),
+    );
     if !has_mla_kept {
         return MlaInt4Plan {
             gqa_kept,
-            has_gqa_kept,
+            has_gqa_32,
+            has_gqa_16,
             ..MlaInt4Plan::default()
         };
     }
@@ -910,85 +922,11 @@ pub(crate) fn mla_int4_plan(
         mla_kept,
         has_mla_kept,
         gqa_kept,
-        has_gqa_kept,
+        has_gqa_32,
+        has_gqa_16,
         rot_arg0,
         rot_prefix_arg0,
         rot_out,
         rot_prefix_out,
     }
-}
-
-/// Whether `op` carries float elements unchanged without arithmetic.
-fn exact_carry(op: &Op) -> bool {
-    match op {
-        Op::View(_) | Op::Select(Select::Take | Select::Gather) => true,
-        Op::Row(r) => {
-            !r.0.is_empty()
-                && r.0
-                    .iter()
-                    .all(|s| matches!(s, Stage::AllGather | Stage::GatherRows | Stage::OwnRows))
-        }
-        _ => false,
-    }
-}
-
-/// Float nodes carrying integer round-trips that must stay f32.
-pub(super) fn exact_f32(g: &Graph) -> Vec<bool> {
-    let len = g.nodes.len();
-    let mut fwd = vec![false; len];
-    for (i, n) in g.nodes.iter().enumerate() {
-        if n.op == Op::Cast(DType::F32)
-            && n.args
-                .first()
-                .is_some_and(|a| !g.nodes[a.0 as usize].ty.dtype.is_float())
-        {
-            fwd[i] = true;
-            continue;
-        }
-        if !n.ty.dtype.is_float() || !exact_carry(&n.op) {
-            continue;
-        }
-        fwd[i] = match &n.op {
-            Op::View(_) => n.args.iter().any(|a| fwd[a.0 as usize]),
-            _ => n.args.first().is_some_and(|a| fwd[a.0 as usize]),
-        };
-    }
-    let mut bwd = vec![false; len];
-    for (i, n) in g.nodes.iter().enumerate().rev() {
-        if let Op::Cast(to) = n.op
-            && !to.is_float()
-            && let Some(a) = n.args.first()
-        {
-            bwd[a.0 as usize] = true;
-            continue;
-        }
-        if !bwd[i] || !n.ty.dtype.is_float() || !exact_carry(&n.op) {
-            continue;
-        }
-        match &n.op {
-            Op::View(_) => {
-                for a in &n.args {
-                    bwd[a.0 as usize] = true;
-                }
-            }
-            _ => {
-                if let Some(a) = n.args.first() {
-                    bwd[a.0 as usize] = true;
-                }
-            }
-        }
-    }
-    (0..len).map(|i| fwd[i] && bwd[i]).collect()
-}
-
-/// Nodes owned by `entry`, for append-only entries without outputs.
-pub(super) fn entry_owned(g: &Graph, entry: usize) -> Vec<bool> {
-    let mut owned = vec![false; g.nodes.len()];
-    for (i, n) in g.nodes.iter().enumerate() {
-        owned[i] = match n.op {
-            Op::Input { entry: en, .. } => en as usize == entry,
-            _ => n.args.iter().any(|a| owned[a.0 as usize]),
-        };
-    }
-    owned
 }

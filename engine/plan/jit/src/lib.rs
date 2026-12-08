@@ -116,6 +116,7 @@ helpers! {
     round_e4m3(F32) -> F32;
     to_e4m3(F32) -> I32;
     to_f16(F32) -> I32;
+    to_e2m1(F32) -> I32;
     shfl_xor(P, P, P, P, P);
     sum32(P, P, P, P);
     tiles_new(P, P, P, P) -> P;

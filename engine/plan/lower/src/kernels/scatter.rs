@@ -131,6 +131,48 @@ fn scatter_int4(
     }
 }
 
+/// Quantizes rows into headless group-16 NVFP4 kept rows.
+#[kernel]
+#[allow(clippy::too_many_arguments)]
+fn scatter_nvfp4(
+    #[form(in_form)] x: Buf<Dyn>,
+    slots: Buf<U32>,
+    positions: Buf<U32>,
+    mut out: BufMut<U8>,
+    rows: u32,
+    groups: u32,
+    #[build] in_form: &'static dyn Stored,
+) {
+    if gid() >= rows * groups {
+        return;
+    }
+    let r = gid() / groups;
+    let g = gid() % groups;
+    let src = (r as u64 * groups as u64 + g as u64) * 16u64;
+    let dst = kept_row(slots[r as u64], positions[r as u64]) as u64 * groups as u64 * 9u64
+        + g as u64 * 9u64;
+    let mut vals = [0.0f32; 16];
+    let mut amax = 0.0f32;
+    for j in 0..16u32 {
+        let v = x[src + j as u64];
+        vals[j as usize] = v;
+        amax = max(amax, max(v, -v));
+    }
+    let s_bits = to_e4m3(amax / 6.0f32);
+    let scale = s_bits.e4m3(0u32);
+    let inv = if scale == 0.0f32 {
+        0.0f32
+    } else {
+        1.0f32 / scale
+    };
+    out[dst] = s_bits & 0xffu32;
+    for j in 0..8u32 {
+        let q0 = to_e2m1(vals[(j * 2u32) as usize] * inv);
+        let q1 = to_e2m1(vals[(j * 2u32 + 1u32) as usize] * inv);
+        out[dst + 1u64 + j as u64] = (q0 & 0xfu32) | ((q1 & 0xfu32) << 4u32);
+    }
+}
+
 /// `rows` of `width` elements into `slots` of `context` rows.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
@@ -179,7 +221,8 @@ impl Scatter {
             "int4" if width == 576 => (plain(sf), nf),
             "int4_512" if width == 512 => (plain(sf), nf),
             "int4_g32" if width > 0 && width.is_multiple_of(32) => (plain(sf), nf),
-            "int4" | "int4_512" | "int4_g32" => return None,
+            "nvfp4_g16" if width > 0 && width.is_multiple_of(16) => (plain(sf), nf),
+            "int4" | "int4_512" | "int4_g32" | "nvfp4" | "nvfp4_g16" => return None,
             _ => (plain(sf), writable(nf)),
         };
         let wide = width.is_multiple_of(4)
@@ -211,6 +254,11 @@ fn scatter_emits(k: &Scatter, form: &dyn Stored) -> bool {
 }
 
 fn scatter_source(k: &Scatter) -> Source {
+    if k.output.name() == "nvfp4_g16" {
+        let body = kept::attach(scatter_nvfp4_ir(k.input), k.kept);
+        let (o, kn, i) = (k.output.name(), k.kept.name(), k.input.name());
+        return Source::named(body, format!("plan_scatter_{o}_{kn}_{i}"));
+    }
     if matches!(k.output.name(), "int4" | "int4_512" | "int4_g32") {
         let rope = k.output.name() == "int4";
         let interleaved = k.output.name() == "int4_g32";
@@ -238,11 +286,14 @@ fn scatter_launches(k: &Scatter, step: &Step) -> Vec<Launch> {
     let kept = values.into_iter().map(|v| Arg::count(v as usize));
     let args = [step.read(0), step.read(1), step.read(2), step.out()];
     let table = step.kept_for(k.kept, !k.sparse);
-    if matches!(k.output.name(), "int4" | "int4_512" | "int4_g32") {
-        let groups = if k.output.name() == "int4" {
-            16
-        } else {
-            k.width / 32
+    if matches!(
+        k.output.name(),
+        "int4" | "int4_512" | "int4_g32" | "nvfp4_g16"
+    ) {
+        let groups = match k.output.name() {
+            "int4" => 16,
+            "nvfp4_g16" => k.width / 16,
+            _ => k.width / 32,
         };
         let a = args
             .into_iter()

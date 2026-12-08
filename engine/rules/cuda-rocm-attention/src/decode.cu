@@ -24,10 +24,24 @@ TESSERA_FN float dec_warp_sum(float v) {
 #endif
 }
 
-// KV_FMT: 0 = f32, 1 = bf16, 2 = fp8 e4m3, 3 = int4_g32.
+// KV_FMT: f32(0), bf16(1), fp8(2), int4(3), nvfp4(4).
 template <u32 CW, u32 KV_FMT>
 TESSERA_FN void dec_load(const u8* buf, u64 off, float dst[CW]) {
-    if constexpr (KV_FMT == 3u) {
+    if constexpr (KV_FMT == 4u) {
+        if constexpr (CW == 2u) {
+            const u8* p = buf + (off >> 4u) * 9ull;
+            float sc = prim::from_e4m3(p[0]);
+            u32 b = p[1u + (static_cast<u32>(off & 15u) >> 1u)];
+            dst[0] = prim::from_e2m1(b & 0xfu) * sc;
+            dst[1] = prim::from_e2m1(b >> 4u) * sc;
+        } else {
+            float4 v = prim::load_nvfp4x4(buf, off);
+            dst[0] = v.x;
+            dst[1] = v.y;
+            dst[2] = v.z;
+            dst[3] = v.w;
+        }
+    } else if constexpr (KV_FMT == 3u) {
         const u8* p = buf + (off >> 5u) * 18ull;
         float sc = prim::from_fp16(*reinterpret_cast<const u16*>(p));
         u32 bo = 2u + (static_cast<u32>(off & 31u) >> 1u);
@@ -790,41 +804,50 @@ ROCM_DEC_ENTRY(rocm_dec_sunk_64_f32, dec_sunk_body, 64u, 0u)
 ROCM_DEC_ENTRY(rocm_dec_sunk_64_bf16, dec_sunk_body, 64u, 1u)
 ROCM_DEC_ENTRY(rocm_dec_sunk_64_fp8, dec_sunk_body, 64u, 2u)
 ROCM_DEC_ENTRY(rocm_dec_sunk_64_int4, dec_sunk_body, 64u, 3u)
+ROCM_DEC_ENTRY(rocm_dec_sunk_64_nvfp4, dec_sunk_body, 64u, 4u)
 ROCM_DEC_ENTRY(rocm_dec_sunk_128_f32, dec_sunk_body, 128u, 0u)
 ROCM_DEC_ENTRY(rocm_dec_sunk_128_bf16, dec_sunk_body, 128u, 1u)
 ROCM_DEC_ENTRY(rocm_dec_sunk_128_fp8, dec_sunk_body, 128u, 2u)
 ROCM_DEC_ENTRY(rocm_dec_sunk_128_int4, dec_sunk_body, 128u, 3u)
+ROCM_DEC_ENTRY(rocm_dec_sunk_128_nvfp4, dec_sunk_body, 128u, 4u)
 ROCM_DEC_ENTRY(rocm_dec_sunk_256_f32, dec_sunk_body, 256u, 0u)
 ROCM_DEC_ENTRY(rocm_dec_sunk_256_bf16, dec_sunk_body, 256u, 1u)
 ROCM_DEC_ENTRY(rocm_dec_sunk_256_fp8, dec_sunk_body, 256u, 2u)
 ROCM_DEC_ENTRY(rocm_dec_sunk_256_int4, dec_sunk_body, 256u, 3u)
+ROCM_DEC_ENTRY(rocm_dec_sunk_256_nvfp4, dec_sunk_body, 256u, 4u)
 
 ROCM_DEC_ENTRY(rocm_dec_verify_64_f32, dec_verify_body, 64u, 0u)
 ROCM_DEC_ENTRY(rocm_dec_verify_64_bf16, dec_verify_body, 64u, 1u)
 ROCM_DEC_ENTRY(rocm_dec_verify_64_fp8, dec_verify_body, 64u, 2u)
 ROCM_DEC_ENTRY(rocm_dec_verify_64_int4, dec_verify_body, 64u, 3u)
+ROCM_DEC_ENTRY(rocm_dec_verify_64_nvfp4, dec_verify_body, 64u, 4u)
 ROCM_DEC_ENTRY(rocm_dec_verify_128_f32, dec_verify_body, 128u, 0u)
 ROCM_DEC_ENTRY(rocm_dec_verify_128_bf16, dec_verify_body, 128u, 1u)
 ROCM_DEC_ENTRY(rocm_dec_verify_128_fp8, dec_verify_body, 128u, 2u)
 ROCM_DEC_ENTRY(rocm_dec_verify_128_int4, dec_verify_body, 128u, 3u)
+ROCM_DEC_ENTRY(rocm_dec_verify_128_nvfp4, dec_verify_body, 128u, 4u)
 ROCM_DEC_ENTRY(rocm_dec_verify_256_f32, dec_verify_body, 256u, 0u)
 ROCM_DEC_ENTRY(rocm_dec_verify_256_bf16, dec_verify_body, 256u, 1u)
 ROCM_DEC_ENTRY(rocm_dec_verify_256_fp8, dec_verify_body, 256u, 2u)
 ROCM_DEC_ENTRY(rocm_dec_verify_256_int4, dec_verify_body, 256u, 3u)
+ROCM_DEC_ENTRY(rocm_dec_verify_256_nvfp4, dec_verify_body, 256u, 4u)
 
 #if defined(TESSERA_HIP)
 ROCM_DEC_ENTRY_AT(rocm_dec_grp_64_f32, dec_grp_body, 64u, 0u, ROCM_DEC_GRP_BOUNDS)
 ROCM_DEC_ENTRY_AT(rocm_dec_grp_64_bf16, dec_grp_body, 64u, 1u, ROCM_DEC_GRP_BOUNDS)
 ROCM_DEC_ENTRY_AT(rocm_dec_grp_64_fp8, dec_grp_body, 64u, 2u, ROCM_DEC_GRP_BOUNDS)
 ROCM_DEC_ENTRY_AT(rocm_dec_grp_64_int4, dec_grp_body, 64u, 3u, ROCM_DEC_GRP_BOUNDS)
+ROCM_DEC_ENTRY_AT(rocm_dec_grp_64_nvfp4, dec_grp_body, 64u, 4u, ROCM_DEC_GRP_BOUNDS)
 ROCM_DEC_ENTRY_AT(rocm_dec_grp_128_f32, dec_grp_body, 128u, 0u, ROCM_DEC_GRP_BOUNDS)
 ROCM_DEC_ENTRY_AT(rocm_dec_grp_128_bf16, dec_grp_body, 128u, 1u, ROCM_DEC_GRP_BOUNDS)
 ROCM_DEC_ENTRY_AT(rocm_dec_grp_128_fp8, dec_grp_body, 128u, 2u, ROCM_DEC_GRP_BOUNDS)
 ROCM_DEC_ENTRY_AT(rocm_dec_grp_128_int4, dec_grp_body, 128u, 3u, ROCM_DEC_GRP_BOUNDS)
+ROCM_DEC_ENTRY_AT(rocm_dec_grp_128_nvfp4, dec_grp_body, 128u, 4u, ROCM_DEC_GRP_BOUNDS)
 ROCM_DEC_ENTRY_AT(rocm_dec_grp_256_f32, dec_grp_body, 256u, 0u, ROCM_DEC_GRP_BOUNDS)
 ROCM_DEC_ENTRY_AT(rocm_dec_grp_256_bf16, dec_grp_body, 256u, 1u, ROCM_DEC_GRP_BOUNDS)
 ROCM_DEC_ENTRY_AT(rocm_dec_grp_256_fp8, dec_grp_body, 256u, 2u, ROCM_DEC_GRP_BOUNDS)
 ROCM_DEC_ENTRY_AT(rocm_dec_grp_256_int4, dec_grp_body, 256u, 3u, ROCM_DEC_GRP_BOUNDS)
+ROCM_DEC_ENTRY_AT(rocm_dec_grp_256_nvfp4, dec_grp_body, 256u, 4u, ROCM_DEC_GRP_BOUNDS)
 #endif
 
 #if defined(TESSERA_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700

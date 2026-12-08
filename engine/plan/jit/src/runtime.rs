@@ -407,6 +407,10 @@ pub extern "C" fn to_f16(x: f32) -> u32 {
     lockstep::to_f16(x)
 }
 
+pub extern "C" fn to_e2m1(x: f32) -> u32 {
+    lockstep::to_e2m1(x)
+}
+
 /// Lane arrays, as compiled code keeps them on its stack.
 type Lanes<T> = [T; THREADS];
 

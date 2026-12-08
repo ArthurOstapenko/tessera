@@ -238,4 +238,10 @@ fn hip_fast_intrinsics() {
         let want = tessera_graph::E4M3::from(x).0;
         assert_eq!(got, want, "to_e4m3({x})");
     }
+    assert!(
+        call(Intrinsic::ToE2M1)
+            .text()
+            .render(Dialect::Cuda)
+            .contains("f_e2m1_nib")
+    );
 }

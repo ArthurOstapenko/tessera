@@ -491,7 +491,9 @@ kernel void flash_sunk_metal(
                                 if (key >= from_s[r] && key < to_s[r]) {
                                     ulong vb = (row0 + ulong(tt) * kv_heads) * FS_D + col;
                                     float vv;
-                                    if (kv_fmt == 2u) {
+                                    if (kv_fmt == 3u) {
+                                        vv = kv_nvfp4_scalar((device const uchar *)values, vb);
+                                    } else if (kv_fmt == 2u) {
                                         uchar raw = ((device const uchar *)values)[vb];
                                         vv = kv_fp8_f4(uchar4(raw)).x;
                                     } else if (kv_fmt == 1u) {

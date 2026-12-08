@@ -511,6 +511,7 @@ impl Lowerer<'_, '_> {
             Intrinsic::RoundE4M3 => math(self, "round_e4m3")?,
             Intrinsic::ToE4M3 => math(self, "to_e4m3")?,
             Intrinsic::ToF16 => math(self, "to_f16")?,
+            Intrinsic::ToE2M1 => math(self, "to_e2m1")?,
             Intrinsic::Rsqrt => {
                 let x = self.floats(args, t)?[0];
                 let root = self.b.ins().sqrt(x);

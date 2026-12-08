@@ -9,7 +9,8 @@ use tessera_mem::Tensor;
 
 pub(crate) use tessera_codegen::form::INT4_512_FORM;
 pub use tessera_codegen::form::{
-    BF16_FORM, F32_FORM, FP8_FORM, INT4_FORM, INT4_G32_FORM, LOADS, Load, U32_FORM, named,
+    BF16_FORM, F32_FORM, FP8_FORM, INT4_FORM, INT4_G32_FORM, LOADS, Load, NVFP4_FORM,
+    NVFP4_G16_FORM, U32_FORM, named,
 };
 pub use tessera_registry::module::{E4M3_TABLE, METAL_HEAD};
 
@@ -239,9 +240,12 @@ impl Pins {
 
     /// Estimated KV form for `native_bf16` hardware before lowering.
     pub fn estimated_kept(&self, native_bf16: bool) -> &'static dyn Load {
-        match self.is_native_kept() && native_bf16 {
-            true => BF16_FORM,
-            false => self.kept,
+        if self.is_native_kept() && native_bf16 {
+            BF16_FORM
+        } else if self.kept.name() == NVFP4_FORM.name() {
+            NVFP4_G16_FORM
+        } else {
+            self.kept
         }
     }
 
@@ -307,6 +311,7 @@ pub fn kv_read(form: &'static dyn Load) -> &'static dyn Load {
     if form.name() == INT4_FORM.name()
         || form.name() == INT4_512_FORM.name()
         || form.name() == INT4_G32_FORM.name()
+        || form.name() == NVFP4_G16_FORM.name()
     {
         form
     } else {
@@ -319,6 +324,7 @@ pub fn kept_writable(form: &'static dyn Load) -> bool {
     (form.stores() && form.dtype().is_float() && form.block() == 1)
         || form.name() == INT4_FORM.name()
         || form.name() == INT4_512_FORM.name()
+        || form.name() == NVFP4_FORM.name()
 }
 
 /// `form` if an element-writable float form, else `F32_FORM`.

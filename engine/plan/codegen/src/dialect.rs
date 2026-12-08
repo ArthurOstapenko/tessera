@@ -301,6 +301,20 @@ const CUDA_TO_F16: &str = "f_fn u32 f_f16_bits(float x) {
 #define f_to_f16(x) f_f16_bits(x)
 ";
 
+/// Branchless float-to-e2m1 nibble conversion matching OCP e2m1.
+const TO_E2M1: &str = "f_fn u32 f_e2m1_nib(float x) {
+    u32 bits = f_asbits(x);
+    u32 sign = (bits >> 28) & 8u;
+    u32 mag = bits & 0x7fffffffu;
+    u32 code = (u32)(mag > 0x3e800000u) + (u32)(mag >= 0x3f400000u)
+        + (u32)(mag > 0x3fa00000u) + (u32)(mag >= 0x3fe00000u)
+        + (u32)(mag > 0x40200000u) + (u32)(mag >= 0x40600000u)
+        + (u32)(mag > 0x40a00000u);
+    return sign | code;
+}
+#define f_to_e2m1(x) f_e2m1_nib(x)
+";
+
 /// Register-only CUDA trig avoiding libdevice's 32B local-memory reduction frame.
 const CUDA_COS: &str = "f_fn float f_trig(float ang, int want_sin) {
     float abs_a = fabsf(ang);

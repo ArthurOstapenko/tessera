@@ -828,6 +828,17 @@ f_fn u32 f_pair_bf16(float hi, float lo) {{
                 },
                 count: |c, _| c.tally(Ops { f16: 1.0, ..Ops::default() }, true),
             }
+            /// `to_e2m1(x)`: `x` encoded as an OCP e2m1 nibble.
+            ToE2M1 = fn to_e2m1(f32) -> u32 {
+                device: spelled(TO_E2M1, TO_E2M1),
+                text: |p, args| p.spell("f_to_e2m1", args),
+                wgsl: None,
+                host: |g, args, mask| {
+                    let v = g.eval(&args[0], mask);
+                    v.into_iter().map(|x| Val::U(to_e2m1(x.f()))).collect()
+                },
+                count: |c, _| c.tally(Ops { e2m1: 1.0, ..Ops::default() }, true),
+            }
         }
     };
 }

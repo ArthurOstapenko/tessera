@@ -41,7 +41,10 @@ fn rocm_decode_entries() {
         "rocm_dec_grp_256_bf16",
         "rocm_dec_grp_256_fp8",
         "rocm_dec_grp_256_int4",
+        "rocm_dec_grp_256_nvfp4",
         "rocm_dec_sunk_256_int4",
+        "rocm_dec_sunk_256_nvfp4",
+        "rocm_dec_verify_256_nvfp4",
     ];
     for entry in dec_entries().iter().map(String::as_str).chain(grp) {
         assert!(src.contains(entry), "missing {entry}");

@@ -94,6 +94,7 @@ pub(crate) fn sunk_kv_fmt(form: &dyn Stored) -> Option<u32> {
         "f32" => Some(0),
         "bf16" => Some(1),
         "fp8" => Some(2),
+        "nvfp4_g16" => Some(3),
         _ => None,
     }
 }

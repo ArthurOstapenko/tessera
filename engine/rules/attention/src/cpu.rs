@@ -334,6 +334,9 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         )]);
     }
     if site.rows.is_some() {
+        if site.sizes.k_form.block() > 1 || site.sizes.v_form.block() > 1 {
+            return None;
+        }
         return site.ragged(AttendRows(site.sizes));
     }
     if site.sizes.keys.runtime() {

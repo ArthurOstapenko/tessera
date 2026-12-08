@@ -9,6 +9,12 @@ enum KvFmt : uint {
     KV_F16 = 2u,
     KV_FP8 = 3u,
     KV_INT4 = 4u,
+    KV_NVFP4 = 5u,
+};
+
+constant float KV_E2M1_LUT[16] = {
+    0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+    -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
 };
 
 static inline uint kv_kept_row(
@@ -45,13 +51,49 @@ static inline float4 kv_fp8_f4(uchar4 raw) {
     return select(float4(kv_fp8_h4(raw)), float4(NAN), is_nan);
 }
 
-// Loads 8 bf16 or fp8 elements into packed bf16 ulong2.
+// Decodes one element from headless group-16 NVFP4.
+static inline float kv_nvfp4_scalar(device const uchar *base, ulong elem_off) {
+    device const uchar *p = base + (elem_off >> 4ul) * 9ul;
+    float sc = kv_fp8_f4(uchar4(p[0], 0u, 0u, 0u)).x;
+    uint j = uint(elem_off & 15ul);
+    uint b = p[1u + (j >> 1u)];
+    uint nib = ((j & 1u) != 0u) ? (b >> 4u) : (b & 0xFu);
+    return KV_E2M1_LUT[nib] * sc;
+}
+
+// Decodes four elements from headless group-16 NVFP4.
+static inline float4 kv_nvfp4_f4(device const uchar *base, ulong elem_off) {
+    device const uchar *p = base + (elem_off >> 4ul) * 9ul;
+    float sc = kv_fp8_f4(uchar4(p[0], 0u, 0u, 0u)).x;
+    uint bo = 1u + (uint(elem_off & 15ul) >> 1u);
+    uint b0 = p[bo];
+    uint b1 = p[bo + 1u];
+    return float4(
+        KV_E2M1_LUT[b0 & 0xFu],
+        KV_E2M1_LUT[b0 >> 4u],
+        KV_E2M1_LUT[b1 & 0xFu],
+        KV_E2M1_LUT[b1 >> 4u]) * sc;
+}
+
+// Loads 8 kv elements into packed bf16 ulong2.
 template <bool CHECK_V>
 static inline ulong2 kv_load8_bf16(
     device const void *src,
     ulong off,
     uint kv_fmt,
     thread bool &odd) {
+    if (kv_fmt == 3u) {
+        device const uchar *base = (device const uchar *)src;
+        float4 f0 = kv_nvfp4_f4(base, off);
+        float4 f1 = kv_nvfp4_f4(base, off + 4ul);
+        if constexpr (CHECK_V) {
+            device const uchar *p = base + (off >> 4ul) * 9ul;
+            odd = odd || ((p[0] & 0x7Fu) == 0x7Fu);
+            f0 *= 0.25f;
+            f1 *= 0.25f;
+        }
+        return ulong2(as_type<ulong>(bfloat4(f0)), as_type<ulong>(bfloat4(f1)));
+    }
     if (kv_fmt == 2u) {
         device const uchar *p = (device const uchar *)src + off;
         uchar4 r0 = *(device const uchar4 *)p;

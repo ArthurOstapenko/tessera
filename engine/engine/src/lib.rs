@@ -111,16 +111,16 @@ pub fn graph_stateful(graph: &Graph) -> bool {
     graph.nodes.iter().any(|n| n.op.recurrent()) || schedule::ring_chunk(graph) > 0
 }
 
-/// Restores BF16 KV when rules downgraded it to FP8/INT4.
+/// Restores BF16 KV when rules downgraded it to FP8/INT4/NVFP4.
 pub fn keep_bf16_kept(recipe: &mut Recipe) {
     let bf16 = form::BF16_FORM;
-    if matches!(recipe.pins.kept.name(), "fp8" | "int4") {
+    if matches!(recipe.pins.kept.name(), "fp8" | "int4" | "nvfp4") {
         recipe.pins = std::mem::take(&mut recipe.pins).kept(bf16);
     }
     for spot in &mut recipe.pins.spots {
         if spot
             .kept
-            .is_some_and(|f| matches!(f.name(), "fp8" | "int4"))
+            .is_some_and(|f| matches!(f.name(), "fp8" | "int4" | "nvfp4"))
         {
             spot.kept = Some(bf16);
         }
@@ -566,19 +566,6 @@ impl Engine {
         let (ids, taps) = self.launch_local(rows, &all, Head::Full(None), true, true)?;
         let taps = taps.expect("taps were asked for");
         Ok((ids, taps.into_host(self.runner.as_ref(), width)?))
-    }
-
-    /// One launch of `rows`: full logits and tapped states.
-    pub fn step_logits(&mut self, rows: &[Row]) -> Result<(Vec<f32>, Vec<f32>), Error> {
-        let width = self.taps.ok_or(Error::Taps)?;
-        let vocab = self.vocab.ok_or(Error::Scores)?;
-        let all: Vec<u32> = (0..rows.len() as u32).collect();
-        let wants = Wants::roles(&self.graph, self.full, &[Role::Logits, Role::Taps]);
-        let outputs = self.run(rows, &all, Head::Full(None), wants)?;
-        let logits = self.read_floats(outputs[0], rows.len() * vocab)?;
-        let taps = self.read_floats(outputs[1], rows.len() * width)?;
-        self.report();
-        Ok((logits, taps))
     }
 
     /// One launch: the likeliest token after each slot's last row.

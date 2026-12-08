@@ -158,6 +158,15 @@ TESSERA_FN uint4 qd_load8_kv(const void* buf, u64 off) {
             qd_e4m3x2_to_bf16x2(u16(raw.y >> 16u)));
     } else if constexpr (KV_FMT == 1u) {
         return __ldg(reinterpret_cast<const uint4*>(static_cast<const u16*>(buf) + off));
+    } else if constexpr (KV_FMT == 3u) {
+        const u8* bp = static_cast<const u8*>(buf);
+        float4 v0 = prim::load_nvfp4x4(bp, off);
+        float4 v1 = prim::load_nvfp4x4(bp, off + 4ull);
+        return make_uint4(
+            qd_bf16x2(v0.x, v0.y),
+            qd_bf16x2(v0.z, v0.w),
+            qd_bf16x2(v1.x, v1.y),
+            qd_bf16x2(v1.z, v1.w));
     } else {
         const float* fp = static_cast<const float*>(buf) + off;
         float4 v0 = __ldg(reinterpret_cast<const float4*>(fp));
@@ -592,5 +601,6 @@ TESSERA_FN void qsa_dense_body(
 QSA_DENSE_ENTRY(tessera_qsa_dense_256_fp8, 0u)
 QSA_DENSE_ENTRY(tessera_qsa_dense_256_bf16, 1u)
 QSA_DENSE_ENTRY(tessera_qsa_dense_256_f32, 2u)
+QSA_DENSE_ENTRY(tessera_qsa_dense_256_nvfp4, 3u)
 
 #endif

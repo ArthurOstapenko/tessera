@@ -7,7 +7,7 @@ use tessera_metal_attention as _;
 use tessera_graph::DimName::{self, Context, HeadDim, Heads, KvHeads, Rows, Segments, Seqs};
 use tessera_graph::{DType, Dim, Graph, Size, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
-use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM};
+use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, NVFP4_FORM};
 use tessera_lower::{Device, Dialect, Limits, Pins, Platform, Source, lower};
 use tessera_run::{Run, open};
 use tessera_run_device::testing::{host, runs};
@@ -958,38 +958,37 @@ fn empty_picks_zero() {
     }
 }
 
-/// Runs on Metal with f32, bf16, and fp8 KV.
+/// Runs on Metal with f32, bf16, fp8, and nvfp4 KV.
 #[test]
 fn sunk_metal_matches() {
-    let Some(settings) = runs().into_iter().find(|s| s.gpu().is_some()) else {
+    let Some(settings) = runs().into_iter().find(|s| {
+        let p = Device::guess(s).platform;
+        s.gpu().is_some() && p.backend == "metal" && p.limits.msl_bfloat
+    }) else {
         return;
     };
-    let plat = Device::guess(&settings).platform;
-    if plat.backend != "metal" || !plat.limits.msl_bfloat {
-        return;
-    }
     let mut draws = Noise(73);
-    let wide = [
+    for c in [
         case(Mask::Back(20), [6, 2, 128, 0, 4]),
         case(Mask::Causal, [3, 1, 128, 0, 0]),
         case(Mask::Causal, [4, 2, 128, 1, 3]),
         case(Mask::Back(37), [4, 4, 128, 2, 5]),
-    ];
-    for c in wide {
+    ] {
         let g = graph(c);
         for (kv_form, min_cos) in [
             (F32_FORM, 0.9999f32),
             (BF16_FORM, 0.9999),
             (FP8_FORM, 0.995),
+            (NVFP4_FORM, 0.97),
         ] {
-            let (mut store, mut runner): (Store, Option<Box<dyn Run>>) = (Store::default(), None);
+            let (mut store, mut runner) = (Store::default(), None);
+            let dev = Device::guess(&settings)
+                .favoring(METAL)
+                .pinned(Pins::all(F32_FORM).kept(kv_form));
             for launch in LAUNCHES {
                 let inputs = feeds(c, launch, &mut draws);
                 let want = run_kept(&g, &[], &mut store, 0, &inputs).unwrap();
-                let device = Device::guess(&settings)
-                    .favoring(METAL)
-                    .pinned(Pins::all(F32_FORM).kept(kv_form));
-                let plan = lower(&g, 0, &sizes(launch), &device).unwrap();
+                let plan = lower(&g, 0, &sizes(launch), &dev).unwrap();
                 assert!(kernels(&plan).contains(&METAL), "{c:?}: {launch:?}");
                 let got = advance(&mut runner, plan, |p| open(p, &settings).unwrap(), &inputs);
                 let cos = cosine_f32(got.floats().unwrap(), want[0].floats().unwrap());

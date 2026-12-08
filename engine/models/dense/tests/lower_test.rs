@@ -2,7 +2,7 @@
 use tessera_graph::DimName::{Context, Rows, Seqs};
 use tessera_graph::{DType, Dim, Mask, Op, Parts, Role, TensorType, shard_mode};
 use tessera_interp::{Store, Tensor, run_kept};
-use tessera_lower::form::{BF16_FORM, INT4_FORM, named};
+use tessera_lower::form::{BF16_FORM, INT4_FORM, NVFP4_FORM, named};
 use tessera_lower::{Cluster, Device, Limits, Pins, Plan, Platform, Recipe, Settings, lower};
 use tessera_models_core::Stack;
 use tessera_models_core::shared::Swiglu;
@@ -599,27 +599,24 @@ fn mla_int4_runs() {
     let pins = Pins::default().activations(BF16_FORM).kept(INT4_FORM);
     let sizes = [(Seqs, 2), (Rows, 2), (Context, 16)];
 
-    // GQA lowers 32-aligned heads to int4_g32 and rejects others.
+    // GQA lowers aligned heads to int4_g32 / nvfp4_g16 and rejects others.
     let g_gqa = stepper::<Norm, Swiglu>(&Config::qwen3_small());
-    let gqa_plan = lower(&g_gqa, 0, &sizes, &Device::default().pinned(pins.clone())).unwrap();
-    assert!(
-        !gqa_plan.kept.is_empty()
-            && gqa_plan
-                .kept
-                .iter()
-                .all(|(_, s)| s.form.name() == "int4_g32")
-    );
-    let mut bad_gqa = Config::qwen3_small();
-    bad_gqa.stack.head_dim = 16;
-    assert!(
-        lower(
-            &stepper::<Norm, Swiglu>(&bad_gqa),
-            0,
-            &sizes,
-            &Device::default().pinned(pins.clone())
-        )
-        .is_err()
-    );
+    for (kv, want, bad_d) in [(INT4_FORM, "int4_g32", 16u64), (NVFP4_FORM, "nvfp4_g16", 8)] {
+        let p = Pins::default().activations(BF16_FORM).kept(kv);
+        let plan = lower(&g_gqa, 0, &sizes, &Device::default().pinned(p.clone())).unwrap();
+        assert!(!plan.kept.is_empty() && plan.kept.iter().all(|(_, s)| s.form.name() == want));
+        let mut bad = Config::qwen3_small();
+        bad.stack.head_dim = bad_d;
+        assert!(
+            lower(
+                &stepper::<Norm, Swiglu>(&bad),
+                0,
+                &sizes,
+                &Device::default().pinned(p)
+            )
+            .is_err()
+        );
+    }
 
     // CUDA GB10 lowers INT4 MLA and keeps indexers FP8.
     let mut sm121 = sm121_plat();

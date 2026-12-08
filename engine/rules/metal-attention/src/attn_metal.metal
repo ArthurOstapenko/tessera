@@ -15,6 +15,12 @@ enum AmFmt : uint {
     AM_BF16 = 1u,
     AM_F16 = 2u,
     AM_FP8 = 3u,
+    AM_NVFP4 = 4u,
+};
+
+constant half AM_E2M1_LUT[16] = {
+    0.0h, 0.5h, 1.0h, 1.5h, 2.0h, 3.0h, 4.0h, 6.0h,
+    -0.0h, -0.5h, -1.0h, -1.5h, -2.0h, -3.0h, -4.0h, -6.0h,
 };
 
 static inline uint am_kept_row(
@@ -46,6 +52,11 @@ static inline half2 am_load2_half(device const uchar *base, ulong off) {
         return half2(as_type<float2>(uint2(bits) << 16u));
     } else if constexpr (FMT == AM_F16) {
         return *(device const half2 *)(base + (off << 1u));
+    } else if constexpr (FMT == AM_NVFP4) {
+        device const uchar *p = base + (off >> 4ul) * 9ul;
+        half sc = am_fp8_pair(uchar2(p[0], 0u)).x;
+        uint b = p[1u + (uint(off & 15ul) >> 1u)];
+        return half2(AM_E2M1_LUT[b & 0xFu], AM_E2M1_LUT[b >> 4u]) * sc;
     } else {
         return am_fp8_pair(*(device const uchar2 *)(base + off));
     }
@@ -53,7 +64,18 @@ static inline half2 am_load2_half(device const uchar *base, ulong off) {
 
 template <uint FMT>
 static inline half4 am_load4_half(device const uchar *base, ulong off) {
-    if constexpr (FMT == AM_FP8) {
+    if constexpr (FMT == AM_NVFP4) {
+        device const uchar *p = base + (off >> 4ul) * 9ul;
+        half sc = am_fp8_pair(uchar2(p[0], 0u)).x;
+        uint bo = 1u + (uint(off & 15ul) >> 1u);
+        uint b0 = p[bo];
+        uint b1 = p[bo + 1u];
+        return half4(
+            AM_E2M1_LUT[b0 & 0xFu],
+            AM_E2M1_LUT[b0 >> 4u],
+            AM_E2M1_LUT[b1 & 0xFu],
+            AM_E2M1_LUT[b1 >> 4u]) * sc;
+    } else if constexpr (FMT == AM_FP8) {
         uchar4 raw = *(device const uchar4 *)(base + off);
         return half4(am_fp8_pair(raw.xy), am_fp8_pair(raw.zw));
     } else if constexpr (FMT == AM_F16) {
@@ -834,7 +856,8 @@ kernel void am_dec_m256(AM_DEC_ARGS) {
     AM_DEC_ENTRY(am_dec_##D##_f32, D##u, AM_F32) \
     AM_DEC_ENTRY(am_dec_##D##_bf16, D##u, AM_BF16) \
     AM_DEC_ENTRY(am_dec_##D##_f16, D##u, AM_F16) \
-    AM_DEC_ENTRY(am_dec_##D##_fp8, D##u, AM_FP8)
+    AM_DEC_ENTRY(am_dec_##D##_fp8, D##u, AM_FP8) \
+    AM_DEC_ENTRY(am_dec_##D##_nvfp4, D##u, AM_NVFP4)
 
 AM_DEC_DIM(64)
 AM_DEC_DIM(128)
@@ -847,6 +870,7 @@ AM_DEC_MULTI_ENTRY(am_dec_m256_f32, AM_F32)
 AM_DEC_MULTI_ENTRY(am_dec_m256_bf16, AM_BF16)
 AM_DEC_MULTI_ENTRY(am_dec_m256_f16, AM_F16)
 AM_DEC_MULTI_ENTRY(am_dec_m256_fp8, AM_FP8)
+AM_DEC_MULTI_ENTRY(am_dec_m256_nvfp4, AM_NVFP4)
 
 #define AM_PF_ENTRY(NAME, D, FMT)                                                            \
     kernel void NAME(AM_DEC_ARGS) {                                                          \
@@ -863,7 +887,8 @@ AM_DEC_MULTI_ENTRY(am_dec_m256_fp8, AM_FP8)
     AM_PF_ENTRY(am_pf_##D##_f32, D##u, AM_F32) \
     AM_PF_ENTRY(am_pf_##D##_bf16, D##u, AM_BF16) \
     AM_PF_ENTRY(am_pf_##D##_f16, D##u, AM_F16) \
-    AM_PF_ENTRY(am_pf_##D##_fp8, D##u, AM_FP8)
+    AM_PF_ENTRY(am_pf_##D##_fp8, D##u, AM_FP8) \
+    AM_PF_ENTRY(am_pf_##D##_nvfp4, D##u, AM_NVFP4)
 
 AM_PF_DIM(64)
 AM_PF_DIM(128)

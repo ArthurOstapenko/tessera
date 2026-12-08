@@ -1,6 +1,6 @@
 use crate::block::{
-    INT2_G32, INT4_G32, INT4_G128, INT8_G16, INT8_G64, INT8_G128, MXFP4, MXFP8, NVFP4, Q4_0, Q8_0,
-    join_nvfp4,
+    INT2_G32, INT4_G32, INT4_G128, INT8_G16, INT8_G64, INT8_G128, MXFP4, MXFP8, NVFP4, NVFP4_G16,
+    Q4_0, Q8_0, join_nvfp4,
 };
 use crate::form::Form;
 
@@ -14,6 +14,7 @@ fn blocks_round_trip() {
         (&Q8_0 as &dyn Form, 0.005),
         (&Q4_0, 0.07),
         (&NVFP4, 0.17),
+        (&NVFP4_G16, 0.17),
         (&MXFP8, 0.07),
         (&MXFP4, 0.17),
         (&INT4_G32, 0.07),
@@ -57,6 +58,14 @@ fn blocks_round_trip() {
         (Q4_0.elements(36), NVFP4.offset(32), NVFP4.offset(0)),
         (64, 22, 0)
     );
+    assert_eq!(
+        (
+            NVFP4_G16.bytes(64),
+            NVFP4_G16.offset(32),
+            NVFP4_G16.offset(0)
+        ),
+        (36, 18, 0)
+    );
 }
 
 /// A part decodes as the same elements of the whole.
@@ -83,7 +92,14 @@ fn shares_round_trip() {
     let data: Vec<f32> = (0..256)
         .map(|i| ((i * 37) % 23) as f32 * 0.01 - 0.1)
         .collect();
-    for form in [&Q8_0 as &dyn Form, &Q4_0, &NVFP4, &MXFP8, &INT4_G32] {
+    for form in [
+        &Q8_0 as &dyn Form,
+        &Q4_0,
+        &NVFP4,
+        &NVFP4_G16,
+        &MXFP8,
+        &INT4_G32,
+    ] {
         let bytes = form.pack(&data);
         same_part(form, &bytes, [2, 4, 32], [1, 2]);
         same_part(form, &bytes, [4, 2, 32], [1, 1]);
@@ -111,8 +127,8 @@ fn pack_and_dot_edges() {
     use crate::block::{FP8_G128, INT2_G128, Nibble};
 
     let forms: &[&dyn Form] = &[
-        &Q8_0, &Q4_0, &NVFP4, &MXFP8, &MXFP4, &INT4_G32, &INT4_G128, &INT2_G32, &INT2_G128,
-        &FP8_G128, &INT8_G16, &INT8_G64, &INT8_G128,
+        &Q8_0, &Q4_0, &NVFP4, &NVFP4_G16, &MXFP8, &MXFP4, &INT4_G32, &INT4_G128, &INT2_G32,
+        &INT2_G128, &FP8_G128, &INT8_G16, &INT8_G64, &INT8_G128,
     ];
     // Zero blocks must unpack to zero for every code bias.
     let zeros = vec![0.0f32; 128];

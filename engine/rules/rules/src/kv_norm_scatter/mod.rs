@@ -199,8 +199,12 @@ fn norm_scatter_body(k: &KvNormScatter) -> tessera_codegen::ir::Body {
     let lanes = k.lanes as u32;
     let qkv = k.qkv();
     let has_mrope = k.has_mrope();
-    let out_int4 = k.out_form.name() == "int4_g32";
-    let ir_out = if out_int4 { F32_FORM } else { k.out_form };
+    let out_quant: u32 = match k.out_form.name() {
+        "int4_g32" => 1,
+        "nvfp4_g16" => 2,
+        _ => 0,
+    };
+    let ir_out = if out_quant != 0 { F32_FORM } else { k.out_form };
     macro_rules! call_ir {
         ($w:expr, $c:expr) => {
             kv_norm_scatter_ir::<$w, $c>(
@@ -213,7 +217,7 @@ fn norm_scatter_body(k: &KvNormScatter) -> tessera_codegen::ir::Body {
                 k.k_plain,
                 k.rope_mode,
                 k.rope_xor,
-                out_int4,
+                out_quant,
                 k.x_form,
                 k.w_form,
                 ir_out,
@@ -227,7 +231,7 @@ fn norm_scatter_body(k: &KvNormScatter) -> tessera_codegen::ir::Body {
         (_, 2) => call_ir!(WIDE, 2),
         (_, _) => call_ir!(WIDE, 0),
     };
-    if out_int4 {
+    if out_quant != 0 {
         raw.params.retain(|p| !matches!(p.name(), "out" | "k_out"));
     } else {
         raw.params
@@ -619,7 +623,7 @@ fn match_norm(tree: &Tree, id: T, allow_clip: bool) -> Option<NormMatch> {
 }
 
 fn kept_out_form(form: &'static dyn Stored) -> Option<&'static dyn Stored> {
-    if form.name() == "int4_g32" {
+    if matches!(form.name(), "int4_g32" | "nvfp4_g16") {
         Some(form)
     } else if qsa_qk::float_ok(form.dtype()) {
         Some(writable(form))

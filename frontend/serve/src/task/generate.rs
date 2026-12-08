@@ -227,8 +227,8 @@ pub(super) fn kv_pin(options: &Options, pins: Pins) -> Pins {
 pub(super) fn draft_recipe(o: &Options, pins: Pins, mut base: Recipe) -> Recipe {
     let keep = pins.kept.name() == "bf16";
     base.pins = match o.kv_dtype.as_deref() {
-        Some("fp8" | "int4") if keep => pins,
-        Some("int4") => pins.kept(tessera_engine::form::FP8_FORM),
+        Some("fp8" | "int4" | "nvfp4") if keep => pins,
+        Some("int4" | "nvfp4") => pins.kept(tessera_engine::form::FP8_FORM),
         _ => kv_pin(o, pins),
     };
     base.pins = base.pins.default_native();

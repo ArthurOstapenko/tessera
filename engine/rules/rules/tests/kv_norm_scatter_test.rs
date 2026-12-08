@@ -6,7 +6,7 @@ use tessera_rules as _;
 use tessera_graph::DimName::{Context, HeadDim, Heads, KvHeads, Rows, Seqs};
 use tessera_graph::{DType, Dim, DimExpr, Graph, Pairs, Role, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
-use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, INT4_FORM, Load as Stored};
+use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, INT4_FORM, Load as Stored, NVFP4_FORM};
 use tessera_lower::{Compute, Device, Pins, View, lower};
 use tessera_run::{Run, open};
 use tessera_run_device::testing::runs;
@@ -425,20 +425,17 @@ fn kv_partial_rope_matches() {
             &mut draws,
         );
     }
-    // Verify default lowering picks qkv_rope_scatter on CUDA and ROCm int4_g32.
-    let g = scatter_graph(
-        16,
-        2,
-        256,
-        None,
-        Mode::QkvMropePartial {
-            rotary: 64,
-            sections: [11, 11, 10],
-        },
-    );
-    for (be, arch, units, bw, kv) in [
-        ("cuda", "sm_120", 170, 1792e9, BF16_FORM),
-        ("rocm", "gfx1151", 40, 256e9, INT4_FORM),
+    // Verify default lowering picks qkv_rope_scatter on CUDA and ROCm int4/nvfp4.
+    let mode = Mode::QkvMropePartial {
+        rotary: 64,
+        sections: [11, 11, 10],
+    };
+    let g = scatter_graph(16, 2, 256, None, mode);
+    for (be, arch, units, bw, kv, want_f) in [
+        ("cuda", "sm_120", 170, 1792e9, BF16_FORM, "bf16"),
+        ("cuda", "sm_120", 170, 1792e9, NVFP4_FORM, "nvfp4_g16"),
+        ("rocm", "gfx1151", 40, 256e9, INT4_FORM, "int4_g32"),
+        ("rocm", "gfx1151", 40, 256e9, NVFP4_FORM, "nvfp4_g16"),
     ] {
         let mut p = tessera_lower::Platform::assumed(tessera_lower::Limits::assumed());
         (p.backend, p.arch, p.limits.lanes, p.units, p.bandwidth) =
@@ -447,59 +444,57 @@ fn kv_partial_rope_matches() {
             .on(p)
             .pinned(Pins::all(BF16_FORM).activations(F32_FORM).kept(kv));
         let plan = lower(&g, 0, &[(Context, 32), (Rows, 1)], &dev).unwrap();
-        let want_f = if kv.name() == "int4" {
-            "int4_g32"
-        } else {
-            "bf16"
-        };
         assert!(
-            plan.steps.iter().any(|s| {
-                s.kernel.name() == "qkv_rope_scatter" && s.write.form.name() == want_f
-            })
+            plan.steps
+                .iter()
+                .any(|s| s.kernel.name() == "qkv_rope_scatter" && s.write.form.name() == want_f)
         );
     }
-    if let Some(settings) = runs()
-        .into_iter()
-        .find(|s| s.gpu() == Some(tessera_gpukit::backend::Backend::Rocm))
-    {
-        let fdev = Device::guess(&settings)
-            .with_compute(Compute::Exact)
-            .pinned(Pins::all(F32_FORM).kept(INT4_FORM))
-            .favoring("kv_norm_scatter");
-        let fplan = lower(&g, 0, &[(Context, 32), (Rows, 4)], &fdev).unwrap();
-        let uplan = lower(
-            &g,
-            0,
-            &[(Context, 32), (Rows, 4)],
-            &fdev.without("kv_norm_scatter"),
-        )
-        .unwrap();
-        let (mut fr, mut ur) = (
-            open(fplan, &settings).unwrap(),
-            open(uplan, &settings).unwrap(),
-        );
-        let mut mk = |s: &[usize], k: f32| {
-            Tensor::f32(
-                s.to_vec(),
-                (0..s.iter().product()).map(|_| k * draws.draw()).collect(),
+    if let Some(settings) = runs().into_iter().find(|s| s.gpu().is_some()) {
+        for kv in [INT4_FORM, NVFP4_FORM] {
+            if kv.name() == "int4" && settings.gpu() != Some(tessera_gpukit::backend::Backend::Rocm)
+            {
+                continue;
+            }
+            let fdev = Device::guess(&settings)
+                .with_compute(Compute::Exact)
+                .pinned(Pins::all(F32_FORM).kept(kv))
+                .favoring("kv_norm_scatter");
+            let fplan = lower(&g, 0, &[(Context, 32), (Rows, 4)], &fdev).unwrap();
+            let uplan = lower(
+                &g,
+                0,
+                &[(Context, 32), (Rows, 4)],
+                &fdev.without("kv_norm_scatter"),
             )
-        };
-        let ins = [
-            mk(&[4, 16, 512], 1.0),
-            mk(&[4, 2, 256], 1.0),
-            mk(&[4, 2, 256], 1.0),
-            mk(&[256], 0.1),
-            mk(&[256], 0.1),
-            Tensor::u32(vec![4], vec![0, 0, 1, 1]),
-            Tensor::u32(vec![4], vec![0, 1, 0, 1]),
-            Tensor::u32(vec![4, 3], vec![0, 3, 1, 1, 4, 3, 0, 3, 1, 1, 4, 3]),
-        ];
-        let views: Vec<View> = ins.iter().map(Tensor::view).collect();
-        let off = max_abs_diff(
-            fr.run(&views).unwrap().remove(0).floats().unwrap(),
-            ur.run(&views).unwrap().remove(0).floats().unwrap(),
-        );
-        assert!(off < 1e-4, "int4_g32 fused vs unfused off={off:e}");
+            .unwrap();
+            let (mut fr, mut ur) = (
+                open(fplan, &settings).unwrap(),
+                open(uplan, &settings).unwrap(),
+            );
+            let mut mk = |s: &[usize], k: f32| {
+                Tensor::f32(
+                    s.to_vec(),
+                    (0..s.iter().product()).map(|_| k * draws.draw()).collect(),
+                )
+            };
+            let ins = [
+                mk(&[4, 16, 512], 1.0),
+                mk(&[4, 2, 256], 1.0),
+                mk(&[4, 2, 256], 1.0),
+                mk(&[256], 0.1),
+                mk(&[256], 0.1),
+                Tensor::u32(vec![4], vec![0, 0, 1, 1]),
+                Tensor::u32(vec![4], vec![0, 1, 0, 1]),
+                Tensor::u32(vec![4, 3], vec![0, 3, 1, 1, 4, 3, 0, 3, 1, 1, 4, 3]),
+            ];
+            let views: Vec<View> = ins.iter().map(Tensor::view).collect();
+            let off = max_abs_diff(
+                fr.run(&views).unwrap().remove(0).floats().unwrap(),
+                ur.run(&views).unwrap().remove(0).floats().unwrap(),
+            );
+            assert!(off < 1e-4, "{} fused vs unfused off={off:e}", kv.name());
+        }
     }
 }
 

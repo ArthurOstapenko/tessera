@@ -505,6 +505,7 @@ macro_rules! block_forms {
             (Q8_0, "q8_0", 1, F16, I8, 32, true, false, "GGUF Q8_0: an f16 scale, then 32 signed bytes."),
             (Q4_0, "q4_0", 2, F16, Nibble, 32, true, false, "GGUF Q4_0: an f16 scale, then 32 nibbles."),
             (NVFP4, "nvfp4", 3, E4M3, E2M1, 16, false, true, "nvfp4: an f32 head, then e4m3 scales over e2m1 codes."),
+            (NVFP4_G16, "nvfp4_g16", 53, E4M3, E2M1, 16, false, false, "Group-wise nvfp4: an e4m3 scale, then 16 e2m1 codes."),
             (MXFP8, "mxfp8", 4, E8M0, E4M3, 32, false, false, "OCP mxfp8: an e8m0 scale, then 32 e4m3 codes."),
             (MXFP4, "mxfp4", 5, E8M0, E2M1, 32, false, false, "OCP mxfp4: an e8m0 scale, then 32 e2m1 codes."),
             (INT4_G32, "int4_g32", 6, F16, Nibble, 32, false, false, "Group-wise int4: an f16 scale, then 32 nibbles."),

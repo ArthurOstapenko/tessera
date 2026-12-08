@@ -116,10 +116,15 @@ pub(super) fn build_scatter(
     } else {
         0
     };
-    if (require_cached || out_form.name() == "int4_g32") && chunks == 0 {
+    let is_int4 = out_form.name() == "int4_g32";
+    let is_nvfp4 = out_form.name() == "nvfp4_g16";
+    if (require_cached || is_int4 || is_nvfp4) && chunks == 0 {
         return None;
     }
-    if out_form.name() == "int4_g32" && (tree.lanes != 32 || !head_width.is_multiple_of(32)) {
+    if is_int4 && (tree.lanes != 32 || !head_width.is_multiple_of(32)) {
+        return None;
+    }
+    if is_nvfp4 && (!matches!(tree.lanes, 32 | 64) || !head_width.is_multiple_of(16)) {
         return None;
     }
     let rr = resolve_rope(rope, head_width, lane_cap, chunks, tree.lanes)?;

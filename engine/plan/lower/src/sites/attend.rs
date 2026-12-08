@@ -1,7 +1,7 @@
 use super::Pattern;
 use crate::Extent;
 use crate::Kernel;
-use crate::form::{Load, plain, writable};
+use crate::form::{Load, kv_read, plain, writable};
 use crate::kernels::Map;
 use crate::rule::{Attn, Draft, Read};
 use crate::tree::{T, Term, Tree};
@@ -54,8 +54,8 @@ impl Pattern for Attend {
                 kept: tree.kept,
                 segments: 1,
                 mask: a.mask,
-                k_form: plain(tree.node(k).form),
-                v_form: plain(tree.node(v).form),
+                k_form: kv_read(tree.node(k).form),
+                v_form: kv_read(tree.node(v).form),
                 out_form: writable(node.form),
             };
             return Some(Self {
@@ -103,8 +103,8 @@ impl Pattern for Attend {
                 kept,
                 segments,
                 mask: a.mask,
-                k_form: plain(tree.node(k).form),
-                v_form: plain(tree.node(v).form),
+                k_form: kv_read(tree.node(k).form),
+                v_form: kv_read(tree.node(v).form),
                 out_form: writable(node.form),
             };
             return Some(Self {
@@ -377,17 +377,6 @@ impl Pattern for Ssm {
             state_dim,
             head_dim,
         })
-    }
-}
-
-impl Ssm {
-    /// Output elements at the most rows.
-    pub fn out(&self) -> usize {
-        let count = match self.state {
-            Some(_) => self.rows.most(),
-            None => self.seqs * self.rows.most(),
-        };
-        count * self.heads * self.head_dim
     }
 }
 

@@ -24,8 +24,8 @@ const SOURCE: &str = include_str!("attn_metal.metal");
 /// Low default guess so Metal prefers native attention kernels.
 const GUESS: f64 = 1.0e-12;
 
-const KV_FORMS: [&str; 4] = ["f32", "bf16", "f16", "fp8"];
-const DEC_ENTRIES: [(usize, [&str; 4]); 3] = [
+const KV_FORMS: [&str; 5] = ["f32", "bf16", "f16", "fp8", "nvfp4_g16"];
+const DEC_ENTRIES: [(usize, [&str; 5]); 3] = [
     (
         64,
         [
@@ -33,6 +33,7 @@ const DEC_ENTRIES: [(usize, [&str; 4]); 3] = [
             "am_dec_64_bf16",
             "am_dec_64_f16",
             "am_dec_64_fp8",
+            "am_dec_64_nvfp4",
         ],
     ),
     (
@@ -42,6 +43,7 @@ const DEC_ENTRIES: [(usize, [&str; 4]); 3] = [
             "am_dec_128_bf16",
             "am_dec_128_f16",
             "am_dec_128_fp8",
+            "am_dec_128_nvfp4",
         ],
     ),
     (
@@ -51,19 +53,21 @@ const DEC_ENTRIES: [(usize, [&str; 4]); 3] = [
             "am_dec_256_bf16",
             "am_dec_256_f16",
             "am_dec_256_fp8",
+            "am_dec_256_nvfp4",
         ],
     ),
 ];
-const DEC_MULTI_ENTRIES: [(usize, [&str; 4]); 1] = [(
+const DEC_MULTI_ENTRIES: [(usize, [&str; 5]); 1] = [(
     256,
     [
         "am_dec_m256_f32",
         "am_dec_m256_bf16",
         "am_dec_m256_f16",
         "am_dec_m256_fp8",
+        "am_dec_m256_nvfp4",
     ],
 )];
-const PF_ENTRIES: [(usize, [&str; 4]); 3] = [
+const PF_ENTRIES: [(usize, [&str; 5]); 3] = [
     (
         64,
         [
@@ -71,6 +75,7 @@ const PF_ENTRIES: [(usize, [&str; 4]); 3] = [
             "am_pf_64_bf16",
             "am_pf_64_f16",
             "am_pf_64_fp8",
+            "am_pf_64_nvfp4",
         ],
     ),
     (
@@ -80,6 +85,7 @@ const PF_ENTRIES: [(usize, [&str; 4]); 3] = [
             "am_pf_128_bf16",
             "am_pf_128_f16",
             "am_pf_128_fp8",
+            "am_pf_128_nvfp4",
         ],
     ),
     (
@@ -89,6 +95,7 @@ const PF_ENTRIES: [(usize, [&str; 4]); 3] = [
             "am_pf_256_bf16",
             "am_pf_256_f16",
             "am_pf_256_fp8",
+            "am_pf_256_nvfp4",
         ],
     ),
 ];
@@ -98,7 +105,7 @@ fn fixed(entry: &'static str) -> Source {
 }
 
 fn find_entry(
-    table: &[(usize, [&'static str; 4])],
+    table: &[(usize, [&'static str; 5])],
     width: usize,
     form: &str,
 ) -> Option<&'static str> {
@@ -437,7 +444,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
     let multi_g6 =
         !prefill && rows >= 2 && width == 256 && heads / kv_heads == 6 && seqs <= rows * 4;
-    let table: &[(usize, [&str; 4])] = if prefill {
+    let table: &[(usize, [&str; 5])] = if prefill {
         &PF_ENTRIES
     } else if multi_g6 {
         &DEC_MULTI_ENTRIES

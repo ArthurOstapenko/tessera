@@ -514,6 +514,21 @@ static __device__ __forceinline__ void gqa256_stage(
                 attn_cp_async16(dst + q8 * 8u, rp + u64(q8) * 8ull, bytes);
             }
         }
+    } else if constexpr (KV_FMT == 3u) {
+        const u8* rp = (j != 0xFFFFFFFFu)
+            ? (static_cast<const u8*>(base) + row_idx * 144ull)
+            : nullptr;
+        u32* d32 = reinterpret_cast<u32*>(dst);
+#pragma unroll
+        for (u32 step = 0u; step < 4u; step++) {
+            u32 q4 = l16 + step * 16u;
+            uint2 o2 = make_uint2(0u, 0u);
+            if (rp != nullptr) {
+                float4 r = prim::load_nvfp4x4(rp, u64(q4) * 4ull);
+                o2 = make_uint2(attn_pack2<true>(r.x, r.y), attn_pack2<true>(r.z, r.w));
+            }
+            *reinterpret_cast<uint2*>(d32 + q4 * 2u) = o2;
+        }
     } else {
         const float* rp = (j != 0xFFFFFFFFu)
             ? (static_cast<const float*>(base) + row_idx * 256ull)
@@ -720,6 +735,7 @@ extern "C" __global__ __launch_bounds__(GQA256_THREADS, GQA256_FP8_MIN_BLOCKS) v
 }
 GQA256_DEF(tessera_gqa256_attend_bf16, u16, 1u)
 GQA256_DEF(tessera_gqa256_attend_f32, float, 2u)
+GQA256_DEF(tessera_gqa256_attend_nvfp4, u8, 3u)
 
 // Warp-level reduction of split-K GQA-256 partials.
 extern "C" __global__ __launch_bounds__(GQA256_REDUCE_THREADS, GQA256_REDUCE_MIN_BLOCKS) void GQA256_RED_NAME(

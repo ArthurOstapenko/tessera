@@ -39,6 +39,10 @@ fn qsa_dense_entry(kv: &str, x_bf16: bool, y_bf16: bool) -> Option<&'static str>
         ("f32", true, false) => Some("bf16x_tessera_qsa_dense_256_f32"),
         ("f32", false, true) => Some("bf16y_tessera_qsa_dense_256_f32"),
         ("f32", true, true) => Some("bf16xy_tessera_qsa_dense_256_f32"),
+        ("nvfp4_g16", false, false) => Some("tessera_qsa_dense_256_nvfp4"),
+        ("nvfp4_g16", true, false) => Some("bf16x_tessera_qsa_dense_256_nvfp4"),
+        ("nvfp4_g16", false, true) => Some("bf16y_tessera_qsa_dense_256_nvfp4"),
+        ("nvfp4_g16", true, true) => Some("bf16xy_tessera_qsa_dense_256_nvfp4"),
         _ => None,
     }
 }
