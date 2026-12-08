@@ -118,21 +118,76 @@ pub fn resample_probs(probs: &[f32], src_frames: usize, dst_frames: usize, ns: u
     out
 }
 
+#[inline(always)]
+fn exp_neg(x: f32) -> f32 {
+    let x = x.max(-88.0);
+    let kf = (x * std::f32::consts::LOG2_E).round();
+    let r = x - kf * std::f32::consts::LN_2;
+    let p = 1.0
+        + r * (1.0
+            + r * (0.5 + r * (1.0 / 6.0 + r * (1.0 / 24.0 + r * (1.0 / 120.0 + r / 720.0)))));
+    p * f32::from_bits(((kf as i32 + 127) as u32) << 23)
+}
+
+fn log_softmax_chunk(src_all: &[f32], dst_all: &mut [f32], vocab: usize) {
+    for (src, dst) in src_all
+        .chunks_exact(vocab)
+        .zip(dst_all.chunks_exact_mut(vocab))
+    {
+        let (chunks, rem) = src.as_chunks::<8>();
+        let mut m8 = [f32::NEG_INFINITY; 8];
+        for c in chunks {
+            for j in 0..8 {
+                m8[j] = m8[j].max(c[j]);
+            }
+        }
+        let mut max = m8.into_iter().fold(f32::NEG_INFINITY, f32::max);
+        for &v in rem {
+            max = max.max(v);
+        }
+        let mut s8 = [0.0f32; 8];
+        for c in chunks {
+            for j in 0..8 {
+                s8[j] += exp_neg(c[j] - max);
+            }
+        }
+        let mut sum: f32 = s8.iter().sum();
+        for &v in rem {
+            sum += exp_neg(v - max);
+        }
+        let lse = max + sum.ln();
+        for (d, &v) in dst.iter_mut().zip(src) {
+            *d = v - lse;
+        }
+    }
+}
+
 /// Row-wise log-softmax over `[frames, vocab]` logits.
 pub fn log_softmax_rows(logits: &[f32], frames: usize, vocab: usize) -> Vec<f32> {
     let mut out = vec![0.0f32; frames * vocab];
-    for f in 0..frames {
-        let src = &logits[f * vocab..(f + 1) * vocab];
-        let dst = &mut out[f * vocab..(f + 1) * vocab];
-        let max = src.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        let mut sum = 0.0f64;
-        for &v in src {
-            sum += ((v - max) as f64).exp();
-        }
-        let lse = max + sum.ln() as f32;
-        for i in 0..vocab {
-            dst[i] = src[i] - lse;
-        }
+    if frames == 0 || vocab == 0 {
+        return out;
+    }
+    let avail = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(8);
+    let nt = ((frames * vocab) / 262_144).clamp(1, avail).min(frames);
+    if nt == 1 {
+        log_softmax_chunk(&logits[..frames * vocab], &mut out, vocab);
+    } else {
+        let chunk = frames.div_ceil(nt);
+        std::thread::scope(|s| {
+            let mut rem = out.as_mut_slice();
+            let mut f0 = 0usize;
+            while f0 < frames {
+                let take = chunk.min(frames - f0);
+                let (dst, rest) = rem.split_at_mut(take * vocab);
+                rem = rest;
+                let src = &logits[f0 * vocab..(f0 + take) * vocab];
+                s.spawn(move || log_softmax_chunk(src, dst, vocab));
+                f0 += take;
+            }
+        });
     }
     out
 }
@@ -217,7 +272,7 @@ pub fn linear_sum_assignment(cost: &[f64], rows: usize, cols: usize) -> Vec<(usi
 
 /// Matches transcript speaker streams one-to-one to diarization speakers.
 pub fn match_speakers(
-    log_probs: &[f32],
+    scores: &[f32],
     [frames, vocab, num_speakers]: [usize; 3],
     streams: &[Vec<u32>],
     speaker_probs: &[f32],
@@ -228,51 +283,57 @@ pub fn match_speakers(
     if n_tags == 0 || num_speakers == 0 || frames == 0 {
         return vec![None; n_tags];
     }
-    let mut classes = vec![blank_id];
-    let mut uniq: Vec<u32> = streams.iter().flat_map(|s| s.iter().copied()).collect();
+    let mut uniq: Vec<u32> = streams
+        .iter()
+        .flat_map(|s| s.iter().copied())
+        .filter(|&c| c != blank_id)
+        .collect();
     uniq.sort_unstable();
     uniq.dedup();
-    classes.extend(uniq);
-    let mut greedy = Vec::with_capacity(frames);
+    let u_len = uniq.len();
+    let blank = blank_id as usize;
+    let mut spk_cnt = vec![vec![0.0f64; u_len]; num_speakers];
+    let mut prev_tok: Option<usize> = None;
     for f in 0..frames {
-        let row = &log_probs[f * vocab..(f + 1) * vocab];
-        let mut best = blank_id;
-        let mut best_v = f32::NEG_INFINITY;
-        for &c in &classes {
+        let row = &scores[f * vocab..(f + 1) * vocab];
+        let mut best_v = row[blank];
+        let mut best_idx: Option<usize> = None;
+        for (ui, &c) in uniq.iter().enumerate() {
             let v = row[c as usize];
             if v > best_v {
                 best_v = v;
-                best = c;
+                best_idx = Some(ui);
             }
         }
-        greedy.push(best);
+        if let Some(ui) = best_idx
+            && prev_tok != Some(ui)
+        {
+            for s in 0..num_speakers {
+                if speaker_probs[f * num_speakers + s] >= threshold {
+                    spk_cnt[s][ui] += 1.0;
+                }
+            }
+        }
+        prev_tok = best_idx;
     }
-    let mut tag_cnt = vec![vec![0.0f64; vocab]; n_tags];
+    let mut tag_cnt = vec![vec![0.0f64; u_len]; n_tags];
+    let mut tag_sums = vec![0.0f64; n_tags];
     for (ti, st) in streams.iter().enumerate() {
+        tag_sums[ti] = st.len() as f64;
         for &tok in st {
-            tag_cnt[ti][tok as usize] += 1.0;
-        }
-    }
-    let mut spk_cnt = vec![vec![0.0f64; vocab]; num_speakers];
-    for f in 0..frames {
-        let tok = greedy[f];
-        if tok == blank_id || (f > 0 && greedy[f - 1] == tok) {
-            continue;
-        }
-        for s in 0..num_speakers {
-            if speaker_probs[f * num_speakers + s] >= threshold {
-                spk_cnt[s][tok as usize] += 1.0;
+            if let Ok(ui) = uniq.binary_search(&tok) {
+                tag_cnt[ti][ui] += 1.0;
             }
         }
     }
-    let mut idf = vec![0.0f64; vocab];
-    for v in 0..vocab {
-        let df = spk_cnt.iter().filter(|c| c[v] > 0.0).count() as f64;
-        idf[v] = (num_speakers as f64 / (1.0 + df)).ln_1p();
+    let mut idf = vec![0.0f64; u_len];
+    for ui in 0..u_len {
+        let df = spk_cnt.iter().filter(|c| c[ui] > 0.0).count() as f64;
+        idf[ui] = (num_speakers as f64 / (1.0 + df)).ln_1p();
     }
     let mut cost = vec![0.0f64; n_tags * num_speakers];
     for t in 0..n_tags {
-        let t_sum: f64 = tag_cnt[t].iter().sum();
+        let t_sum = tag_sums[t];
         let t_norm = tag_cnt[t]
             .iter()
             .zip(&idf)
@@ -288,9 +349,9 @@ pub fn match_speakers(
                 .sum::<f64>()
                 .sqrt();
             let mut dot = 0.0f64;
-            for v in 0..vocab {
-                if tag_cnt[t][v] > 0.0 && spk_cnt[s][v] > 0.0 {
-                    dot += (tag_cnt[t][v] * idf[v]).sqrt() * (spk_cnt[s][v] * idf[v]).sqrt();
+            for ui in 0..u_len {
+                if tag_cnt[t][ui] > 0.0 && spk_cnt[s][ui] > 0.0 {
+                    dot += (tag_cnt[t][ui] * idf[ui]).sqrt() * (spk_cnt[s][ui] * idf[ui]).sqrt();
                 }
             }
             let sim = dot / (t_norm * s_norm).max(1e-8)
@@ -307,7 +368,7 @@ pub fn match_speakers(
 
 /// Viterbi CTC forced alignment returning `(start, end)` per token.
 pub fn ctc_forced_align(
-    log_probs: &[f32],
+    scores: &[f32],
     frames: usize,
     vocab: usize,
     target: &[u32],
@@ -324,46 +385,46 @@ pub fn ctc_forced_align(
     }
     let t_len = active.len();
     let s_len = 2 * target.len() + 1;
-    let sym = |s: usize| {
-        if s.is_multiple_of(2) {
-            blank_id
-        } else {
-            target[s / 2]
-        }
-    };
-    let emit = |ti: usize, s: usize| -> f32 {
-        let f = active[ti];
-        let tok = sym(s) as usize;
-        let lp = log_probs[f * vocab + tok];
-        if s.is_multiple_of(2) {
-            lp
-        } else {
-            lp + speaker_prob[f].max(1e-6).ln()
-        }
-    };
+    let blank = blank_id as usize;
+    let toks: Vec<usize> = target.iter().map(|&t| t as usize).collect();
+    let skip_ok: Vec<bool> = (0..target.len())
+        .map(|i| i > 0 && target[i] != target[i - 1])
+        .collect();
     let mut prev = vec![f32::NEG_INFINITY; s_len];
     let mut curr = vec![f32::NEG_INFINITY; s_len];
     let mut back = vec![0u8; t_len * s_len];
-    prev[0] = emit(0, 0);
+    // Subtracting `row[blank]` per frame leaves all Viterbi paths invariant.
+    let f0 = active[0];
+    let row0 = &scores[f0 * vocab..(f0 + 1) * vocab];
+    prev[0] = 0.0;
     if s_len > 1 {
-        prev[1] = emit(0, 1);
+        prev[1] = row0[toks[0]] - row0[blank] + speaker_prob[f0].max(1e-6).ln();
     }
     for ti in 1..t_len {
         curr.fill(f32::NEG_INFINITY);
-        for s in 0..s_len {
+        let f = active[ti];
+        let row = &scores[f * vocab..(f + 1) * vocab];
+        let bias = speaker_prob[f].max(1e-6).ln() - row[blank];
+        let back_row = &mut back[ti * s_len..(ti + 1) * s_len];
+        curr[0] = prev[0];
+        for s in 1..s_len {
             let mut best = prev[s];
             let mut step = 0u8;
-            if s >= 1 && prev[s - 1] > best {
+            if prev[s - 1] > best {
                 best = prev[s - 1];
                 step = 1;
             }
-            if s >= 2 && s % 2 == 1 && sym(s) != sym(s - 2) && prev[s - 2] > best {
+            if !s.is_multiple_of(2) && skip_ok[s / 2] && prev[s - 2] > best {
                 best = prev[s - 2];
                 step = 2;
             }
             if best.is_finite() {
-                curr[s] = best + emit(ti, s);
-                back[ti * s_len + s] = step;
+                curr[s] = if s.is_multiple_of(2) {
+                    best
+                } else {
+                    best + row[toks[s / 2]] + bias
+                };
+                back_row[s] = step;
             }
         }
         std::mem::swap(&mut prev, &mut curr);

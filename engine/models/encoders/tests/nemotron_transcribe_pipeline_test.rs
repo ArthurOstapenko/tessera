@@ -9,7 +9,7 @@ use tessera_models_encoders::nemotron_transcribe::align::{
 use tessera_models_encoders::nemotron_transcribe::cache::SpeakerCache;
 use tessera_models_encoders::nemotron_transcribe::dsp::{
     N_MELS, chunk_windows, default_hann_bf16, default_mel_fb_bf16, nemo_log_mel,
-    normalize_per_feature, project_pre_encode,
+    normalize_per_feature, pack_pre_encode, project_packed, project_pre_encode,
 };
 
 #[test]
@@ -29,6 +29,36 @@ fn dsp_checks() {
 
     let proj = project_pre_encode(&[1.0, 2.0, 3.0, 4.0], &[1.0, 0.0, 0.0, 1.0], 2, 2, 2);
     assert_eq!(proj, vec![1.0, 2.0, 3.0, 4.0]);
+
+    // Packed GEMM parity on tail and multi-threaded shapes.
+    for (frames, od, id) in [(19usize, 13usize, 32usize), (75, 64, 128)] {
+        let x: Vec<f32> = (0..frames * id)
+            .map(|i| ((i * 31) % 97) as f32 * 0.01 - 0.5)
+            .collect();
+        let w: Vec<f32> = (0..od * id)
+            .map(|i| ((i * 17) % 89) as f32 * 0.01 - 0.4)
+            .collect();
+        let got = project_packed(&x, &pack_pre_encode(&w, od, id), frames, od, id);
+        assert_eq!(got, project_pre_encode(&x, &w, frames, od, id));
+        for f in 0..frames {
+            for r in 0..od {
+                let mut ref_v = 0.0f32;
+                for c in 0..id {
+                    ref_v += w[r * id + c] * x[f * id + c];
+                }
+                assert!((got[f * od + r] - ref_v).abs() < 1e-4);
+            }
+        }
+    }
+
+    // Odd and parallel frame counts stay finite and zero-padded.
+    let pcm_odd: Vec<f32> = (0..301 * 160)
+        .map(|i| (i as f32 * 0.03).sin() * 0.3)
+        .collect();
+    let (mel_o, vo, po) = nemo_log_mel(&pcm_odd, &win, &fb, N_MELS, 8);
+    assert_eq!((vo, po), (301, 304));
+    assert!(mel_o[..vo * N_MELS].iter().all(|v| v.is_finite()));
+    assert!(mel_o[vo * N_MELS..].iter().all(|&v| v == 0.0));
 
     let chunks = chunk_windows(1200, 500, 50, 50);
     assert_eq!(chunks.len(), 3);
@@ -111,6 +141,19 @@ fn align_and_match() {
         raw[f * vocab + tok as usize] = 5.0;
     }
     let lp = log_softmax_rows(&raw, frames, vocab);
+    for f in 0..frames {
+        let row = &raw[f * vocab..(f + 1) * vocab];
+        let mx = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let lse = mx
+            + row
+                .iter()
+                .map(|&v| ((v - mx) as f64).exp())
+                .sum::<f64>()
+                .ln() as f32;
+        for c in 0..vocab {
+            assert!((lp[f * vocab + c] - (row[c] - lse)).abs() < 1e-5);
+        }
+    }
     let mut spk_p = vec![0.0f32; frames * 2];
     for f in 0..4 {
         spk_p[f * 2 + 1] = 0.9; // tag 0 speaks on diar speaker 1
@@ -121,10 +164,23 @@ fn align_and_match() {
     let streams = vec![vec![0u32, 0], vec![1, 2]];
     let matched = match_speakers(&lp, [frames, vocab, 2], &streams, &spk_p, 0.5, blank);
     assert_eq!(matched, vec![Some(1), Some(0)]);
+    let shifted: Vec<f32> = raw
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| v + (i / vocab) as f32 * 7.5 - 3.0)
+        .collect();
+    assert_eq!(
+        match_speakers(&shifted, [frames, vocab, 2], &streams, &spk_p, 0.5, blank),
+        matched
+    );
 
     let p0: Vec<f32> = (0..frames).map(|f| spk_p[f * 2 + 1]).collect();
     let aligned = ctc_forced_align(&lp, frames, vocab, &[0, 0], &p0, blank).unwrap();
     assert_eq!(aligned, vec![(1, 2), (3, 4)]);
+    assert_eq!(
+        ctc_forced_align(&shifted, frames, vocab, &[0, 0], &p0, blank),
+        Some(aligned)
+    );
     // Insufficient active frames for repeated token must fail cleanly.
     assert!(ctc_forced_align(&lp, frames, vocab, &[0, 0, 0], &p0, blank).is_none());
 

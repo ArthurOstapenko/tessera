@@ -9,13 +9,13 @@ use std::sync::{Mutex, mpsc};
 use tessera_bundle::{DecoderAudio, LoadedAudio, LoadedVision};
 use tessera_engine::keys::{Keys, Offered};
 use tessera_engine::nemotron_transcribe::align::{
-    AlignedWord, ctc_forced_align, diarization_segments, extract_speaker_turns, log_softmax_rows,
-    match_speakers, refine_word_timestamps, resample_probs,
+    AlignedWord, ctc_forced_align, diarization_segments, extract_speaker_turns, match_speakers,
+    refine_word_timestamps, resample_probs,
 };
 use tessera_engine::nemotron_transcribe::cache::SpeakerCache;
 use tessera_engine::nemotron_transcribe::dsp::{
     HOP_LEN, SAMPLE_RATE, chunk_windows, default_hann_bf16, default_mel_fb_bf16, nemo_log_mel,
-    normalize_per_feature, project_pre_encode,
+    normalize_per_feature, pack_pre_encode, project_packed,
 };
 use tessera_engine::nemotron_transcribe::{AudioConfig, speaker_table, subpixel_inputs};
 use tessera_engine::progress::Progress;
@@ -23,9 +23,19 @@ use tessera_engine::{Model, Recipe, Settings, Tensor, VisualPrompt};
 use tessera_tokenize::hf::Hf;
 
 struct NemotronJob {
-    pcm: Vec<f32>,
+    asr_mel: Vec<f32>,
+    diar_all: Vec<f32>,
+    valid_mel: usize,
+    padded_mel: usize,
     need_ctc: bool,
     reply: mpsc::Sender<Result<NemotronOut, String>>,
+}
+
+struct NemotronPrep {
+    cfg: AudioConfig,
+    window: Vec<f32>,
+    fb: Vec<f32>,
+    diar_pre: Vec<f32>,
 }
 
 struct NemotronOut {
@@ -43,9 +53,6 @@ struct NemotronState {
     proj: Model,
     ctc: Model,
     cfg: AudioConfig,
-    window: Vec<f32>,
-    fb: Vec<f32>,
-    diar_pre: Vec<f32>,
     silence: Vec<f32>,
     table: Vec<f32>,
 }
@@ -88,7 +95,7 @@ fn packed_pos_bounds(frames: usize) -> (Tensor, Tensor) {
 }
 
 impl NemotronState {
-    fn open(aud: &DecoderAudio, settings: &Settings) -> Result<Self, String> {
+    fn open(aud: &DecoderAudio, settings: &Settings) -> Result<(Self, NemotronPrep), String> {
         let off = [Offered::parse("config.json", &aud.json).map_err(|e| e.to_string())?];
         let mut keys = Keys::new(&off);
         let cfg = AudioConfig::read(&mut keys, aud.max_frames as u64);
@@ -105,31 +112,40 @@ impl NemotronState {
         let find = |k: &str| tensors.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
         let window = find("window").unwrap_or_else(default_hann_bf16);
         let fb = find("fb").unwrap_or_else(default_mel_fb_bf16);
-        let diar_pre = find("diar_pre_proj").ok_or("missing diar pre_encode proj")?;
-        let silence =
-            find("silence_embeds").unwrap_or_else(|| vec![0.0; cfg.diar.encoder.hidden as usize]);
+        let raw_pre = find("diar_pre_proj").ok_or("missing diar pre_encode proj")?;
+        let diar_h = cfg.diar.encoder.hidden as usize;
+        let sub_in = (cfg.asr.subsampling * cfg.asr.mel_bins) as usize;
+        let diar_pre = pack_pre_encode(&raw_pre, diar_h, sub_in);
+        let silence = find("silence_embeds").unwrap_or_else(|| vec![0.0; diar_h]);
         let table = speaker_table(cfg.proj.num_speakers as usize, cfg.proj.hidden as usize);
-        Ok(Self {
+        let prep = NemotronPrep {
+            cfg: cfg.clone(),
+            window,
+            fb,
+            diar_pre,
+        };
+        let state = Self {
             asr,
             diar,
             proj,
             ctc,
             cfg,
-            window,
-            fb,
-            diar_pre,
             silence,
             table,
-        })
+        };
+        Ok((state, prep))
     }
 
-    fn encode(&mut self, pcm: &[f32], need_ctc: bool) -> Result<NemotronOut, String> {
+    fn encode(
+        &mut self,
+        asr_mel: &[f32],
+        diar_all: &[f32],
+        valid_mel: usize,
+        padded_mel: usize,
+        need_ctc: bool,
+    ) -> Result<NemotronOut, String> {
         let sub = self.cfg.asr.subsampling as usize;
         let n_mels = self.cfg.asr.mel_bins as usize;
-        let (mel, valid_mel, padded_mel) = nemo_log_mel(pcm, &self.window, &self.fb, n_mels, sub);
-        if valid_mel == 0 {
-            return Err("audio clip is too short".into());
-        }
         let num_frames = padded_mel / sub;
         let cache_cfg = &self.cfg.diar.cache;
         let (clen, left, right) = (
@@ -139,29 +155,42 @@ impl NemotronState {
         );
 
         // 1. Chunked ASR encoder on per-feature normalized log-mel.
-        let asr_mel = normalize_per_feature(&mel, valid_mel, padded_mel, n_mels);
         let asr_h = self.cfg.asr.hidden as usize;
         let sub_in = sub * n_mels;
-        let mut asr_hidden = vec![0.0f32; num_frames * asr_h];
         let windows = chunk_windows(num_frames, clen, left, right);
-        for w in &windows {
-            let len = w.ctx_end - w.ctx_start;
-            let (pos, bounds) = packed_pos_bounds(len);
-            let slice = asr_mel[w.ctx_start * sub_in..w.ctx_end * sub_in].to_vec();
-            let out = run_flat(
+        let single_win =
+            windows.len() == 1 && windows[0].out_start == 0 && windows[0].out_end == num_frames;
+        let asr_hidden = if single_win {
+            let (pos, bounds) = packed_pos_bounds(num_frames);
+            run_flat(
                 &mut self.asr,
-                &[Tensor::f32(vec![len, sub_in], slice), pos, bounds],
-            )?;
-            let dst = (w.ctx_start + w.out_start) * asr_h;
-            let take = (w.out_end - w.out_start) * asr_h;
-            asr_hidden[dst..dst + take]
-                .copy_from_slice(&out[w.out_start * asr_h..w.out_start * asr_h + take]);
-        }
+                &[
+                    Tensor::f32(vec![num_frames, sub_in], asr_mel.to_vec()),
+                    pos,
+                    bounds,
+                ],
+            )?
+        } else {
+            let mut hidden = vec![0.0f32; num_frames * asr_h];
+            for w in &windows {
+                let len = w.ctx_end - w.ctx_start;
+                let (pos, bounds) = packed_pos_bounds(len);
+                let slice = asr_mel[w.ctx_start * sub_in..w.ctx_end * sub_in].to_vec();
+                let out = run_flat(
+                    &mut self.asr,
+                    &[Tensor::f32(vec![len, sub_in], slice), pos, bounds],
+                )?;
+                let dst = (w.ctx_start + w.out_start) * asr_h;
+                let take = (w.out_end - w.out_start) * asr_h;
+                hidden[dst..dst + take]
+                    .copy_from_slice(&out[w.out_start * asr_h..w.out_start * asr_h + take]);
+            }
+            hidden
+        };
 
         // 2. Chunked Sortformer diarizer with speaker cache on mel.
         let diar_h = self.cfg.diar.encoder.hidden as usize;
         let ns = self.cfg.diar.num_speakers as usize;
-        let diar_all = project_pre_encode(&mel, &self.diar_pre, num_frames, diar_h, sub_in);
         let mut cache = SpeakerCache::new(cache_cfg, diar_h, ns, sub);
         let mut spk_logits = Vec::with_capacity(padded_mel * ns);
         let mut start = 0usize;
@@ -216,24 +245,36 @@ impl NemotronState {
         }
         let llm_h = self.cfg.proj.out_dim as usize;
         let max_p = self.cfg.proj.max_frames as usize;
-        let mut embeds = Vec::with_capacity(num_frames * llm_h);
-        let mut at = 0usize;
-        while at < num_frames {
-            let take = max_p.min(num_frames - at);
-            let out = run_flat(
+        let mut embeds = if num_frames <= max_p {
+            run_flat(
                 &mut self.proj,
                 &[
-                    Tensor::f32(
-                        vec![take, asr_h],
-                        asr_hidden[at * asr_h..(at + take) * asr_h].to_vec(),
-                    ),
-                    Tensor::f32(vec![take, ns], activity[at * ns..(at + take) * ns].to_vec()),
+                    Tensor::f32(vec![num_frames, asr_h], asr_hidden.clone()),
+                    Tensor::f32(vec![num_frames, ns], activity),
                     Tensor::f32(vec![ns, asr_h], self.table.clone()),
                 ],
-            )?;
-            embeds.extend_from_slice(&out);
-            at += take;
-        }
+            )?
+        } else {
+            let mut all = Vec::with_capacity(num_frames * llm_h);
+            let mut at = 0usize;
+            while at < num_frames {
+                let take = max_p.min(num_frames - at);
+                let out = run_flat(
+                    &mut self.proj,
+                    &[
+                        Tensor::f32(
+                            vec![take, asr_h],
+                            asr_hidden[at * asr_h..(at + take) * asr_h].to_vec(),
+                        ),
+                        Tensor::f32(vec![take, ns], activity[at * ns..(at + take) * ns].to_vec()),
+                        Tensor::f32(vec![ns, asr_h], self.table.clone()),
+                    ],
+                )?;
+                all.extend_from_slice(&out);
+                at += take;
+            }
+            all
+        };
         let valid_enc = valid_mel.div_ceil(sub);
         embeds.truncate(valid_enc * llm_h);
 
@@ -241,29 +282,42 @@ impl NemotronState {
         let ctc_logits = if need_ctc {
             let up = self.cfg.ctc.upsample as usize;
             let vocab = self.cfg.ctc.vocab as usize;
-            let mut all = vec![0.0f32; num_frames * up * vocab];
-            for w in &windows {
-                let len = w.ctx_end - w.ctx_start;
-                let up_len = len * up;
+            if single_win {
+                let up_len = num_frames * up;
                 let (pos, bounds) = packed_pos_bounds(up_len);
-                let out = run_flat(
+                Some(run_flat(
                     &mut self.ctc,
                     &[
-                        Tensor::f32(
-                            vec![len, asr_h],
-                            asr_hidden[w.ctx_start * asr_h..w.ctx_end * asr_h].to_vec(),
-                        ),
+                        Tensor::f32(vec![num_frames, asr_h], asr_hidden),
                         pos,
                         bounds,
                     ],
-                )?;
-                let dst = (w.ctx_start + w.out_start) * up * vocab;
-                let take = (w.out_end - w.out_start) * up * vocab;
-                all[dst..dst + take].copy_from_slice(
-                    &out[w.out_start * up * vocab..w.out_start * up * vocab + take],
-                );
+                )?)
+            } else {
+                let mut all = vec![0.0f32; num_frames * up * vocab];
+                for w in &windows {
+                    let len = w.ctx_end - w.ctx_start;
+                    let up_len = len * up;
+                    let (pos, bounds) = packed_pos_bounds(up_len);
+                    let out = run_flat(
+                        &mut self.ctc,
+                        &[
+                            Tensor::f32(
+                                vec![len, asr_h],
+                                asr_hidden[w.ctx_start * asr_h..w.ctx_end * asr_h].to_vec(),
+                            ),
+                            pos,
+                            bounds,
+                        ],
+                    )?;
+                    let dst = (w.ctx_start + w.out_start) * up * vocab;
+                    let take = (w.out_end - w.out_start) * up * vocab;
+                    all[dst..dst + take].copy_from_slice(
+                        &out[w.out_start * up * vocab..w.out_start * up * vocab + take],
+                    );
+                }
+                Some(all)
             }
-            Some(all)
         } else {
             None
         };
@@ -289,7 +343,7 @@ enum Backend {
     },
     Nemotron {
         jobs: Mutex<mpsc::Sender<NemotronJob>>,
-        cfg: Box<AudioConfig>,
+        prep: Box<NemotronPrep>,
         align_tok: Option<Box<Hf>>,
     },
 }
@@ -350,14 +404,14 @@ impl AudioTower {
             .then(|| Hf::open(&tok_path).map(Box::new))
             .transpose()?;
         let (tx, rx) = mpsc::channel::<NemotronJob>();
-        let (ready_tx, ready_rx) = mpsc::channel::<Result<AudioConfig, String>>();
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<NemotronPrep, String>>();
         let open = crate::worker::scoped(move || NemotronState::open(&aud, &settings));
         std::thread::Builder::new()
             .name("tessera-audio-nemotron".into())
             .spawn(move || {
                 let mut state = match open() {
-                    Ok(s) => {
-                        let _ = ready_tx.send(Ok(s.cfg.clone()));
+                    Ok((s, prep)) => {
+                        let _ = ready_tx.send(Ok(prep));
                         s
                     }
                     Err(e) => {
@@ -366,18 +420,24 @@ impl AudioTower {
                     }
                 };
                 while let Ok(job) = rx.recv() {
-                    let res = state.encode(&job.pcm, job.need_ctc);
+                    let res = state.encode(
+                        &job.asr_mel,
+                        &job.diar_all,
+                        job.valid_mel,
+                        job.padded_mel,
+                        job.need_ctc,
+                    );
                     let _ = job.reply.send(res);
                 }
             })?;
-        let cfg = ready_rx
+        let prep = ready_rx
             .recv()
             .map_err(|_| "nemotron audio worker exited before loading")?
             .map_err(Error::from)?;
         Ok(Self {
             backend: Backend::Nemotron {
                 jobs: Mutex::new(tx),
-                cfg: Box::new(cfg),
+                prep: Box::new(prep),
                 align_tok,
             },
             audio_token,
@@ -401,14 +461,29 @@ impl AudioTower {
     }
 
     fn run_nemotron(&self, pcm_16k: &[f32], need_ctc: bool) -> Result<NemotronOut, Error> {
-        let Backend::Nemotron { jobs, .. } = &self.backend else {
+        let Backend::Nemotron { jobs, prep, .. } = &self.backend else {
             return Err("model does not support Nemotron audio encoding".into());
         };
+        // Prep CPU features outside worker to overlap GPU stages.
+        let sub = prep.cfg.asr.subsampling as usize;
+        let n_mels = prep.cfg.asr.mel_bins as usize;
+        let (mel, valid_mel, padded_mel) =
+            nemo_log_mel(pcm_16k, &prep.window, &prep.fb, n_mels, sub);
+        if valid_mel == 0 {
+            return Err("audio clip is too short".into());
+        }
+        let num_frames = padded_mel / sub;
+        let asr_mel = normalize_per_feature(&mel, valid_mel, padded_mel, n_mels);
+        let diar_h = prep.cfg.diar.encoder.hidden as usize;
+        let diar_all = project_packed(&mel, &prep.diar_pre, num_frames, diar_h, sub * n_mels);
         let (reply, rx) = mpsc::channel();
         jobs.lock()
             .map_err(|_| "audio worker poisoned")?
             .send(NemotronJob {
-                pcm: pcm_16k.to_vec(),
+                asr_mel,
+                diar_all,
+                valid_mel,
+                padded_mel,
                 need_ctc,
                 reply,
             })
@@ -499,9 +574,13 @@ impl AudioTower {
         req: &DiarizeRequest,
         run_llm: impl FnOnce(Vec<u32>, VisualPrompt, Params) -> Result<Vec<u32>, Error>,
     ) -> Result<Diarization, Error> {
-        let Backend::Nemotron { cfg, align_tok, .. } = &self.backend else {
+        let Backend::Nemotron {
+            prep, align_tok, ..
+        } = &self.backend
+        else {
             return Err("the model does not diarize audio".into());
         };
+        let cfg = &prep.cfg;
         let mut out = self.run_nemotron(&req.pcm_16k, req.timestamps || align_tok.is_some())?;
         let n_spk = req
             .max_speakers
@@ -646,7 +725,8 @@ fn align_turns(
     if by_tag.is_empty() {
         return Vec::new();
     }
-    let log_probs = log_softmax_rows(&ctc_logits[..n_ctc * vocab], n_ctc, vocab);
+    // Raw CTC logits match log-softmax for argmax and Viterbi.
+    let scores = &ctc_logits[..n_ctc * vocab];
     let inv_sub = 1.0 / sub as f32;
     let mut enc_probs = vec![0.0f32; out.frames * ns];
     for f in 0..out.frames {
@@ -671,7 +751,7 @@ fn align_turns(
         })
         .collect();
     let matched = match_speakers(
-        &log_probs,
+        scores,
         [n_ctc, vocab, ns],
         &streams,
         &spk_probs,
@@ -684,8 +764,7 @@ fn align_turns(
             continue;
         };
         let p_col: Vec<f32> = (0..n_ctc).map(|f| spk_probs[f * ns + spk]).collect();
-        let Some(spans) =
-            ctc_forced_align(&log_probs, n_ctc, vocab, &streams[ti], &p_col, blank_id)
+        let Some(spans) = ctc_forced_align(scores, n_ctc, vocab, &streams[ti], &p_col, blank_id)
         else {
             continue;
         };

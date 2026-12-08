@@ -1,6 +1,7 @@
 //! Pure-Rust NeMo streaming log-mel frontend and frame utilities.
 
 use std::f64::consts::PI;
+use std::sync::OnceLock;
 
 /// NeMo streaming feature extractor STFT constants.
 pub const SAMPLE_RATE: usize = 16_000;
@@ -84,44 +85,165 @@ pub fn default_mel_fb_bf16() -> Vec<f32> {
     fb
 }
 
-/// In-place radix-2 Cooley-Tukey FFT for power-of-two `N_FFT`.
-fn fft_radix2(re: &mut [f64; N_FFT], im: &mut [f64; N_FFT]) {
-    let mut j = 0usize;
-    for i in 1..N_FFT {
-        let mut bit = N_FFT >> 1;
-        while j & bit != 0 {
-            j ^= bit;
-            bit >>= 1;
+struct Fft512 {
+    rev: [u16; N_FFT],
+    wr: [f32; N_FFT],
+    wi: [f32; N_FFT],
+}
+
+fn fft512() -> &'static Fft512 {
+    static TAB: OnceLock<Fft512> = OnceLock::new();
+    TAB.get_or_init(|| {
+        let mut rev = [0u16; N_FFT];
+        let shift = 16 - N_FFT.trailing_zeros();
+        for (i, dst) in rev.iter_mut().enumerate() {
+            *dst = (i as u16).reverse_bits() >> shift;
         }
-        j ^= bit;
-        if i < j {
-            re.swap(i, j);
-            im.swap(i, j);
-        }
-    }
-    let mut len = 2usize;
-    while len <= N_FFT {
-        let ang = -2.0 * PI / len as f64;
-        let (w_re, w_im) = (ang.cos(), ang.sin());
-        let half = len / 2;
-        let mut i = 0usize;
-        while i < N_FFT {
-            let (mut ur, mut ui) = (1.0, 0.0);
+        let mut wr = [0.0f32; N_FFT];
+        let mut wi = [0.0f32; N_FFT];
+        let mut half = 1usize;
+        while half < N_FFT {
+            let step = -PI / half as f64;
             for k in 0..half {
-                let (a, b) = (i + k, i + k + half);
-                let tr = ur * re[b] - ui * im[b];
-                let ti = ur * im[b] + ui * re[b];
-                re[b] = re[a] - tr;
-                im[b] = im[a] - ti;
-                re[a] += tr;
-                im[a] += ti;
-                let nr = ur * w_re - ui * w_im;
-                ui = ur * w_im + ui * w_re;
-                ur = nr;
+                let (s, c) = (step * k as f64).sin_cos();
+                wr[half + k] = c as f32;
+                wi[half + k] = s as f32;
             }
-            i += len;
+            half <<= 1;
         }
-        len <<= 1;
+        Fft512 { rev, wr, wi }
+    })
+}
+
+fn workers(units: usize, min_per_thread: usize) -> usize {
+    let avail = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(8);
+    (units / min_per_thread.max(1)).clamp(1, avail)
+}
+
+/// Runs in-place 512-point radix-2 FFT on bit-reversed input arrays.
+fn fft_stages(re: &mut [f32; N_FFT], im: &mut [f32; N_FFT], tab: &Fft512) {
+    for i in (0..N_FFT).step_by(2) {
+        let (ar, ai, br, bi) = (re[i], im[i], re[i + 1], im[i + 1]);
+        (re[i], im[i], re[i + 1], im[i + 1]) = (ar + br, ai + bi, ar - br, ai - bi);
+    }
+    for i in (0..N_FFT).step_by(4) {
+        let (r0, i0, r2, i2) = (re[i], im[i], re[i + 2], im[i + 2]);
+        (re[i], im[i], re[i + 2], im[i + 2]) = (r0 + r2, i0 + i2, r0 - r2, i0 - i2);
+        let (r1, i1, r3, i3) = (re[i + 1], im[i + 1], re[i + 3], im[i + 3]);
+        (re[i + 1], im[i + 1], re[i + 3], im[i + 3]) = (r1 + i3, i1 - r3, r1 - i3, i1 + r3);
+    }
+    let mut half = 4usize;
+    while half < N_FFT {
+        let len = half * 2;
+        let (wr, wi) = (&tab.wr[half..len], &tab.wi[half..len]);
+        for i in (0..N_FFT).step_by(len) {
+            let (lo_r, hi_r) = re[i..i + len].split_at_mut(half);
+            let (lo_i, hi_i) = im[i..i + len].split_at_mut(half);
+            for k in 0..half {
+                let (ar, ai, br, bi) = (lo_r[k], lo_i[k], hi_r[k], hi_i[k]);
+                let (cr, ci) = (wr[k], wi[k]);
+                let tr = cr * br - ci * bi;
+                let ti = cr * bi + ci * br;
+                lo_r[k] = ar + tr;
+                lo_i[k] = ai + ti;
+                hi_r[k] = ar - tr;
+                hi_i[k] = ai - ti;
+            }
+        }
+        half = len;
+    }
+}
+
+fn mel_spans(mel_fb: &[f32], n_mels: usize) -> Vec<(usize, usize)> {
+    (0..n_mels)
+        .map(|m| {
+            let row = &mel_fb[m * N_BINS..(m + 1) * N_BINS];
+            match row.iter().position(|&v| v != 0.0) {
+                Some(lo) => {
+                    let hi = row.iter().rposition(|&v| v != 0.0).unwrap_or(lo) + 1;
+                    (lo, hi)
+                }
+                None => (0, 0),
+            }
+        })
+        .collect()
+}
+
+fn apply_mel(power: &[f32; N_BINS], mel_fb: &[f32], spans: &[(usize, usize)], dst: &mut [f32]) {
+    for (m, &(lo, hi)) in spans.iter().enumerate() {
+        let row = &mel_fb[m * N_BINS + lo..m * N_BINS + hi];
+        let mut acc = 0.0f32;
+        for (&w, &p) in row.iter().zip(&power[lo..hi]) {
+            acc += w * p;
+        }
+        dst[m] = (acc + LOG_GUARD).ln();
+    }
+}
+
+fn mel_range(
+    sig: &[f32],
+    window: &[f32],
+    mel_fb: &[f32],
+    spans: &[(usize, usize)],
+    range: (usize, usize),
+    out: &mut [f32],
+) {
+    let tab = fft512();
+    let n_mels = spans.len();
+    let w_pad = (N_FFT - window.len()) / 2;
+    let (start, end) = range;
+    let mut re = [0.0f32; N_FFT];
+    let mut im = [0.0f32; N_FFT];
+    let mut pow_a = [0.0f32; N_BINS];
+    let mut pow_b = [0.0f32; N_BINS];
+    let mut t = start;
+    while t < end {
+        re.fill(0.0);
+        im.fill(0.0);
+        let has_b = t + 1 < end;
+        let base_a = t * HOP_LEN + w_pad;
+        if has_b {
+            let base_b = (t + 1) * HOP_LEN + w_pad;
+            for (i, &w) in window.iter().enumerate() {
+                let r = tab.rev[w_pad + i] as usize;
+                re[r] = sig[base_a + i] * w;
+                im[r] = sig[base_b + i] * w;
+            }
+        } else {
+            for (i, &w) in window.iter().enumerate() {
+                re[tab.rev[w_pad + i] as usize] = sig[base_a + i] * w;
+            }
+        }
+        fft_stages(&mut re, &mut im, tab);
+        pow_a[0] = re[0] * re[0];
+        pow_a[N_FFT / 2] = re[N_FFT / 2] * re[N_FFT / 2];
+        if has_b {
+            pow_b[0] = im[0] * im[0];
+            pow_b[N_FFT / 2] = im[N_FFT / 2] * im[N_FFT / 2];
+            for k in 1..N_FFT / 2 {
+                let (r1, i1, r2, i2) = (re[k], im[k], re[N_FFT - k], im[N_FFT - k]);
+                let (ar, ai, br, bi) = (r1 + r2, i1 - i2, i1 + i2, r2 - r1);
+                pow_a[k] = 0.25 * (ar * ar + ai * ai);
+                pow_b[k] = 0.25 * (br * br + bi * bi);
+            }
+            let off = (t - start) * n_mels;
+            apply_mel(&pow_a, mel_fb, spans, &mut out[off..off + n_mels]);
+            apply_mel(
+                &pow_b,
+                mel_fb,
+                spans,
+                &mut out[off + n_mels..off + 2 * n_mels],
+            );
+        } else {
+            for k in 1..N_FFT / 2 {
+                pow_a[k] = re[k] * re[k] + im[k] * im[k];
+            }
+            let off = (t - start) * n_mels;
+            apply_mel(&pow_a, mel_fb, spans, &mut out[off..off + n_mels]);
+        }
+        t += 2;
     }
 }
 
@@ -144,32 +266,29 @@ pub fn nemo_log_mel(
     for i in 1..pcm.len() {
         sig[half + i] = pcm[i] - PREEMPH * pcm[i - 1];
     }
-    let w_pad = (N_FFT - window.len()) / 2;
+    let spans = mel_spans(mel_fb, n_mels);
+    let _ = fft512();
     let mut out = vec![0.0f32; padded_frames * n_mels];
-    let mut re = [0.0f64; N_FFT];
-    let mut im = [0.0f64; N_FFT];
-    let mut power = [0.0f32; N_BINS];
-    for t in 0..valid_frames {
-        re.fill(0.0);
-        im.fill(0.0);
-        let base = t * HOP_LEN;
-        for (i, &w) in window.iter().enumerate() {
-            re[w_pad + i] = (sig[base + w_pad + i] * w) as f64;
-        }
-        fft_radix2(&mut re, &mut im);
-        for k in 0..N_BINS {
-            let p = (re[k] * re[k] + im[k] * im[k]) as f32;
-            power[k] = p;
-        }
-        let dst = &mut out[t * n_mels..(t + 1) * n_mels];
-        for m in 0..n_mels {
-            let row = &mel_fb[m * N_BINS..(m + 1) * N_BINS];
-            let mut acc = 0.0f32;
-            for k in 0..N_BINS {
-                acc += row[k] * power[k];
+    let nt = workers(valid_frames / 2, 64);
+    if nt == 1 {
+        mel_range(&sig, window, mel_fb, &spans, (0, valid_frames), &mut out);
+    } else {
+        let pairs = valid_frames.div_ceil(2);
+        let chunk_frames = pairs.div_ceil(nt) * 2;
+        std::thread::scope(|s| {
+            let mut rem = &mut out[..valid_frames * n_mels];
+            let mut f0 = 0usize;
+            while f0 < valid_frames {
+                let take = chunk_frames.min(valid_frames - f0);
+                let (dst, rest) = rem.split_at_mut(take * n_mels);
+                rem = rest;
+                let (sig_ref, spans_ref) = (&sig, &spans);
+                s.spawn(move || {
+                    mel_range(sig_ref, window, mel_fb, spans_ref, (f0, f0 + take), dst);
+                });
+                f0 += take;
             }
-            dst[m] = (acc + LOG_GUARD).ln();
-        }
+        });
     }
     (out, valid_frames, padded_frames)
 }
@@ -187,22 +306,143 @@ pub fn normalize_per_feature(
     }
     let inv_n = 1.0 / valid_frames as f64;
     let inv_u = 1.0 / valid_frames.saturating_sub(1).max(1) as f64;
-    for m in 0..n_mels {
-        let mut sum = 0.0f64;
-        for t in 0..valid_frames {
-            sum += mel[t * n_mels + m] as f64;
+    let active = &mel[..valid_frames * n_mels];
+    let mut sum = vec![0.0f64; n_mels];
+    for row in active.chunks_exact(n_mels) {
+        for (s, &v) in sum.iter_mut().zip(row) {
+            *s += v as f64;
         }
-        let mean = sum * inv_n;
-        let mut var = 0.0f64;
-        for t in 0..valid_frames {
-            let d = mel[t * n_mels + m] as f64 - mean;
-            var += d * d;
+    }
+    let mean: Vec<f64> = sum.iter().map(|&s| s * inv_n).collect();
+    let mut var = vec![0.0f64; n_mels];
+    for row in active.chunks_exact(n_mels) {
+        for ((vr, &mn), &v) in var.iter_mut().zip(&mean).zip(row) {
+            let d = v as f64 - mn;
+            *vr += d * d;
         }
-        let std = (var * inv_u).sqrt() as f32 + 1e-5;
-        let mean = mean as f32;
-        for t in 0..valid_frames {
-            out[t * n_mels + m] = (mel[t * n_mels + m] - mean) / std;
+    }
+    let mean_f: Vec<f32> = mean.iter().map(|&m| m as f32).collect();
+    let inv_std: Vec<f32> = var
+        .iter()
+        .map(|&v| 1.0 / ((v * inv_u).sqrt() as f32 + 1e-5))
+        .collect();
+    for (dst, src) in out[..valid_frames * n_mels]
+        .chunks_exact_mut(n_mels)
+        .zip(active.chunks_exact(n_mels))
+    {
+        for m in 0..n_mels {
+            dst[m] = (src[m] - mean_f[m]) * inv_std[m];
         }
+    }
+    out
+}
+
+fn gemm_chunk(
+    stacked: &[f32],
+    b_pack: &[f32],
+    out: &mut [f32],
+    frames: usize,
+    out_dim: usize,
+    in_dim: usize,
+) {
+    let n_panels = out_dim.div_ceil(8);
+    let panel_stride = in_dim * 8;
+    for p in 0..n_panels {
+        let bp = &b_pack[p * panel_stride..(p + 1) * panel_stride];
+        let r0 = p * 8;
+        let cols = (out_dim - r0).min(8);
+        let mut f = 0usize;
+        while f + 4 <= frames {
+            let a0 = &stacked[f * in_dim..(f + 1) * in_dim];
+            let a1 = &stacked[(f + 1) * in_dim..(f + 2) * in_dim];
+            let a2 = &stacked[(f + 2) * in_dim..(f + 3) * in_dim];
+            let a3 = &stacked[(f + 3) * in_dim..(f + 4) * in_dim];
+            let (mut c0, mut c1, mut c2, mut c3) =
+                ([0.0f32; 8], [0.0f32; 8], [0.0f32; 8], [0.0f32; 8]);
+            for k in 0..in_dim {
+                let bv = &bp[k * 8..k * 8 + 8];
+                let (v0, v1, v2, v3) = (a0[k], a1[k], a2[k], a3[k]);
+                for j in 0..8 {
+                    let b = bv[j];
+                    c0[j] += v0 * b;
+                    c1[j] += v1 * b;
+                    c2[j] += v2 * b;
+                    c3[j] += v3 * b;
+                }
+            }
+            for (df, c) in [c0, c1, c2, c3].into_iter().enumerate() {
+                let dst = &mut out[(f + df) * out_dim + r0..(f + df) * out_dim + r0 + cols];
+                dst.copy_from_slice(&c[..cols]);
+            }
+            f += 4;
+        }
+        while f < frames {
+            let a0 = &stacked[f * in_dim..(f + 1) * in_dim];
+            let mut c0 = [0.0f32; 8];
+            for k in 0..in_dim {
+                let bv = &bp[k * 8..k * 8 + 8];
+                let v0 = a0[k];
+                for j in 0..8 {
+                    c0[j] += v0 * bv[j];
+                }
+            }
+            let dst = &mut out[f * out_dim + r0..f * out_dim + r0 + cols];
+            dst.copy_from_slice(&c0[..cols]);
+            f += 1;
+        }
+    }
+}
+
+/// Packs `weight [out_dim, in_dim]` into 8-wide panels for `project_packed`.
+pub fn pack_pre_encode(weight: &[f32], out_dim: usize, in_dim: usize) -> Vec<f32> {
+    if out_dim == 0 || in_dim == 0 {
+        return Vec::new();
+    }
+    let n_panels = out_dim.div_ceil(8);
+    let mut b_pack = vec![0.0f32; n_panels * in_dim * 8];
+    for p in 0..n_panels {
+        let r0 = p * 8;
+        let cols = (out_dim - r0).min(8);
+        let dst_p = &mut b_pack[p * in_dim * 8..(p + 1) * in_dim * 8];
+        for j in 0..cols {
+            let src = &weight[(r0 + j) * in_dim..(r0 + j + 1) * in_dim];
+            for (k, &v) in src.iter().enumerate() {
+                dst_p[k * 8 + j] = v;
+            }
+        }
+    }
+    b_pack
+}
+
+/// Projects `[frames, in_dim]` by a pre-packed `pack_pre_encode` matrix.
+pub fn project_packed(
+    stacked: &[f32],
+    packed: &[f32],
+    frames: usize,
+    out_dim: usize,
+    in_dim: usize,
+) -> Vec<f32> {
+    let mut out = vec![0.0f32; frames * out_dim];
+    if frames == 0 || out_dim == 0 || in_dim == 0 {
+        return out;
+    }
+    let nt = workers(frames, 16);
+    if nt == 1 {
+        gemm_chunk(stacked, packed, &mut out, frames, out_dim, in_dim);
+    } else {
+        let chunk = frames.div_ceil(nt).div_ceil(4) * 4;
+        std::thread::scope(|s| {
+            let mut rem = out.as_mut_slice();
+            let mut f0 = 0usize;
+            while f0 < frames {
+                let take = chunk.min(frames - f0);
+                let (dst, rest) = rem.split_at_mut(take * out_dim);
+                rem = rest;
+                let src = &stacked[f0 * in_dim..(f0 + take) * in_dim];
+                s.spawn(move || gemm_chunk(src, packed, dst, take, out_dim, in_dim));
+                f0 += take;
+            }
+        });
     }
     out
 }
@@ -215,20 +455,8 @@ pub fn project_pre_encode(
     out_dim: usize,
     in_dim: usize,
 ) -> Vec<f32> {
-    let mut out = vec![0.0f32; frames * out_dim];
-    for f in 0..frames {
-        let src = &stacked[f * in_dim..(f + 1) * in_dim];
-        let dst = &mut out[f * out_dim..(f + 1) * out_dim];
-        for r in 0..out_dim {
-            let row = &weight[r * in_dim..(r + 1) * in_dim];
-            let mut acc = 0.0f32;
-            for c in 0..in_dim {
-                acc += row[c] * src[c];
-            }
-            dst[r] = acc;
-        }
-    }
-    out
+    let packed = pack_pre_encode(weight, out_dim, in_dim);
+    project_packed(stacked, &packed, frames, out_dim, in_dim)
 }
 
 /// Online chunk windows with left and right context frames.
