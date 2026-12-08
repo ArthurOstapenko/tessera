@@ -24,7 +24,11 @@ tessera_device::device_module!(rocm_text = Rocm("rocm_fp8_g128.kernel", SRC, &[]
 tessera_registry::knob_table! {
     kernel "fp8_g128_mv" as Tune;
     warps = 4, knob 1..=8;
-    rn = 4, knob 1..=4;
+    rn, knob 1..=4, dynamic;
+}
+
+fn default_rn(rocm: bool) -> usize {
+    if rocm { 4 } else { 1 }
 }
 
 fn entry_for(m: usize) -> &'static str {
@@ -66,8 +70,11 @@ struct Fp8G128Mv {
 }
 
 fn kernel_needs(k: &Fp8G128Mv) -> Needs {
-    let backend = if k.rocm { Backend::Rocm } else { Backend::Cuda };
-    needs(backend, LUT_SMEM, k.warps * 32)
+    if k.rocm {
+        needs(Backend::Rocm, LUT_SMEM, k.warps * 32)
+    } else {
+        needs(Backend::Cuda, 0, k.warps * 32)
+    }
 }
 
 fn kernel_source(k: &Fp8G128Mv) -> Source {
@@ -139,7 +146,7 @@ fn propose(tree: &Tree, at: T, rocm: bool) -> Option<Vec<Draft>> {
         k: site.k,
         flags,
         warps: tune.warps(),
-        rn: tune.rn(),
+        rn: tune.rn(|| default_rn(rocm)),
         form: site.form,
     };
     Some(vec![Draft::new(

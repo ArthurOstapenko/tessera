@@ -1,0 +1,501 @@
+[
+  {
+    "name": "cuda_r16_n1027_f32",
+    "graph": {
+      "matmul": {
+        "max_seqs": null,
+        "k": 256,
+        "n": 1027,
+        "max_rows": 16,
+        "then": "plain"
+      }
+    },
+    "sizes": {
+      "Rows": 16
+    },
+    "platform": {
+      "mock": {
+        "backend": "cuda",
+        "arch": "sm_121",
+        "name": "NVIDIA GB10",
+        "units": 48,
+        "bandwidth": 273000000000.0,
+        "bf16_tile": [
+          16,
+          8,
+          16
+        ]
+      }
+    },
+    "pins": {
+      "weights": "fp8_g128",
+      "activations": "f32",
+      "outputs": "f32",
+      "kept": "f32",
+      "named": []
+    },
+    "compute": "exact",
+    "knobs": [],
+    "layout": "dense",
+    "calls": [],
+    "gain": {
+      "inputs": 0.5,
+      "weights": 0.5
+    },
+    "spread": [],
+    "want": {
+      "pick": {
+        "kernel": "cuda_fp8_g128",
+        "entry": "tessera_fp8_g128_r16"
+      }
+    },
+    "tol": {
+      "abs": 0.0005,
+      "peak": 0.0
+    }
+  },
+  {
+    "name": "cuda_r1_n1024_bf16",
+    "graph": {
+      "matmul": {
+        "max_seqs": null,
+        "k": 2048,
+        "n": 1024,
+        "max_rows": 16,
+        "then": "plain"
+      }
+    },
+    "sizes": {
+      "Rows": 1
+    },
+    "platform": {
+      "mock": {
+        "backend": "cuda",
+        "arch": "sm_121",
+        "name": "NVIDIA GB10",
+        "units": 48,
+        "bandwidth": 273000000000.0,
+        "bf16_tile": [
+          16,
+          8,
+          16
+        ]
+      }
+    },
+    "pins": {
+      "weights": "fp8_g128",
+      "activations": "bf16",
+      "outputs": "bf16",
+      "kept": "f32",
+      "named": []
+    },
+    "compute": "exact",
+    "knobs": [],
+    "layout": "dense",
+    "calls": [],
+    "gain": {
+      "inputs": 0.5,
+      "weights": 0.5
+    },
+    "spread": [],
+    "want": {
+      "pick": {
+        "kernel": "cuda_fp8_g128",
+        "entry": "tessera_fp8_g128_r1"
+      }
+    },
+    "tol": {
+      "abs": 0.05,
+      "peak": 0.01
+    }
+  },
+  {
+    "name": "cuda_r1_n1024_f32",
+    "graph": {
+      "matmul": {
+        "max_seqs": null,
+        "k": 2048,
+        "n": 1024,
+        "max_rows": 16,
+        "then": "plain"
+      }
+    },
+    "sizes": {
+      "Rows": 1
+    },
+    "platform": {
+      "mock": {
+        "backend": "cuda",
+        "arch": "sm_121",
+        "name": "NVIDIA GB10",
+        "units": 48,
+        "bandwidth": 273000000000.0,
+        "bf16_tile": [
+          16,
+          8,
+          16
+        ]
+      }
+    },
+    "pins": {
+      "weights": "fp8_g128",
+      "activations": "f32",
+      "outputs": "f32",
+      "kept": "f32",
+      "named": []
+    },
+    "compute": "exact",
+    "knobs": [],
+    "layout": "dense",
+    "calls": [],
+    "gain": {
+      "inputs": 0.5,
+      "weights": 0.5
+    },
+    "spread": [],
+    "want": {
+      "pick": {
+        "kernel": "cuda_fp8_g128",
+        "entry": "tessera_fp8_g128_r1"
+      }
+    },
+    "tol": {
+      "abs": 0.0005,
+      "peak": 0.0
+    }
+  },
+  {
+    "name": "cuda_r1_n1024_rn2_knob",
+    "graph": {
+      "matmul": {
+        "max_seqs": null,
+        "k": 256,
+        "n": 1024,
+        "max_rows": 16,
+        "then": "plain"
+      }
+    },
+    "sizes": {
+      "Rows": 1
+    },
+    "platform": {
+      "mock": {
+        "backend": "cuda",
+        "arch": "sm_121",
+        "name": "NVIDIA GB10",
+        "units": 48,
+        "bandwidth": 273000000000.0,
+        "bf16_tile": [
+          16,
+          8,
+          16
+        ]
+      }
+    },
+    "pins": {
+      "weights": "fp8_g128",
+      "activations": "f32",
+      "outputs": "f32",
+      "kept": "f32",
+      "named": []
+    },
+    "compute": "exact",
+    "knobs": [
+      "fp8_g128_mv:rn=2"
+    ],
+    "layout": "dense",
+    "calls": [],
+    "gain": {
+      "inputs": 0.5,
+      "weights": 0.5
+    },
+    "spread": [],
+    "want": {
+      "pick": {
+        "kernel": "cuda_fp8_g128",
+        "entry": "tessera_fp8_g128_r1"
+      }
+    },
+    "tol": {
+      "abs": 0.0005,
+      "peak": 0.0
+    }
+  },
+  {
+    "name": "cuda_r2_n1027_f32",
+    "graph": {
+      "matmul": {
+        "max_seqs": null,
+        "k": 256,
+        "n": 1027,
+        "max_rows": 16,
+        "then": "plain"
+      }
+    },
+    "sizes": {
+      "Rows": 2
+    },
+    "platform": {
+      "mock": {
+        "backend": "cuda",
+        "arch": "sm_121",
+        "name": "NVIDIA GB10",
+        "units": 48,
+        "bandwidth": 273000000000.0,
+        "bf16_tile": [
+          16,
+          8,
+          16
+        ]
+      }
+    },
+    "pins": {
+      "weights": "fp8_g128",
+      "activations": "f32",
+      "outputs": "f32",
+      "kept": "f32",
+      "named": []
+    },
+    "compute": "exact",
+    "knobs": [],
+    "layout": "dense",
+    "calls": [],
+    "gain": {
+      "inputs": 0.5,
+      "weights": 0.5
+    },
+    "spread": [],
+    "want": {
+      "pick": {
+        "kernel": "cuda_fp8_g128",
+        "entry": "tessera_fp8_g128_r2"
+      }
+    },
+    "tol": {
+      "abs": 0.0005,
+      "peak": 0.0
+    }
+  },
+  {
+    "name": "cuda_r4_n4112_bf16",
+    "graph": {
+      "matmul": {
+        "max_seqs": null,
+        "k": 2048,
+        "n": 4112,
+        "max_rows": 16,
+        "then": "plain"
+      }
+    },
+    "sizes": {
+      "Rows": 4
+    },
+    "platform": {
+      "mock": {
+        "backend": "cuda",
+        "arch": "sm_121",
+        "name": "NVIDIA GB10",
+        "units": 48,
+        "bandwidth": 273000000000.0,
+        "bf16_tile": [
+          16,
+          8,
+          16
+        ]
+      }
+    },
+    "pins": {
+      "weights": "fp8_g128",
+      "activations": "bf16",
+      "outputs": "bf16",
+      "kept": "f32",
+      "named": []
+    },
+    "compute": "exact",
+    "knobs": [],
+    "layout": "dense",
+    "calls": [],
+    "gain": {
+      "inputs": 0.5,
+      "weights": 0.5
+    },
+    "spread": [],
+    "want": {
+      "pick": {
+        "kernel": "cuda_fp8_g128",
+        "entry": "tessera_fp8_g128_r4"
+      }
+    },
+    "tol": {
+      "abs": 0.05,
+      "peak": 0.01
+    }
+  },
+  {
+    "name": "cuda_r4_n9216_rn4",
+    "graph": {
+      "matmul": {
+        "max_seqs": null,
+        "k": 256,
+        "n": 9216,
+        "max_rows": 16,
+        "then": "plain"
+      }
+    },
+    "sizes": {
+      "Rows": 4
+    },
+    "platform": {
+      "mock": {
+        "backend": "cuda",
+        "arch": "sm_121",
+        "name": "NVIDIA GB10",
+        "units": 48,
+        "bandwidth": 273000000000.0,
+        "bf16_tile": [
+          16,
+          8,
+          16
+        ]
+      }
+    },
+    "pins": {
+      "weights": "fp8_g128",
+      "activations": "f32",
+      "outputs": "f32",
+      "kept": "f32",
+      "named": []
+    },
+    "compute": "exact",
+    "knobs": [
+      "fp8_g128_mv:rn=4"
+    ],
+    "layout": "dense",
+    "calls": [],
+    "gain": {
+      "inputs": 0.5,
+      "weights": 0.5
+    },
+    "spread": [],
+    "want": {
+      "pick": {
+        "kernel": "cuda_fp8_g128",
+        "entry": "tessera_fp8_g128_r4"
+      }
+    },
+    "tol": {
+      "abs": 0.0005,
+      "peak": 0.0
+    }
+  },
+  {
+    "name": "cuda_r8_n1024_bf16",
+    "graph": {
+      "matmul": {
+        "max_seqs": null,
+        "k": 2048,
+        "n": 1024,
+        "max_rows": 16,
+        "then": "plain"
+      }
+    },
+    "sizes": {
+      "Rows": 8
+    },
+    "platform": {
+      "mock": {
+        "backend": "cuda",
+        "arch": "sm_121",
+        "name": "NVIDIA GB10",
+        "units": 48,
+        "bandwidth": 273000000000.0,
+        "bf16_tile": [
+          16,
+          8,
+          16
+        ]
+      }
+    },
+    "pins": {
+      "weights": "fp8_g128",
+      "activations": "bf16",
+      "outputs": "bf16",
+      "kept": "f32",
+      "named": []
+    },
+    "compute": "exact",
+    "knobs": [],
+    "layout": "dense",
+    "calls": [],
+    "gain": {
+      "inputs": 0.5,
+      "weights": 0.5
+    },
+    "spread": [],
+    "want": {
+      "pick": {
+        "kernel": "cuda_fp8_g128",
+        "entry": "tessera_fp8_g128_r8"
+      }
+    },
+    "tol": {
+      "abs": 0.05,
+      "peak": 0.01
+    }
+  },
+  {
+    "name": "cuda_r8_n9216_rn1",
+    "graph": {
+      "matmul": {
+        "max_seqs": null,
+        "k": 256,
+        "n": 9216,
+        "max_rows": 16,
+        "then": "plain"
+      }
+    },
+    "sizes": {
+      "Rows": 8
+    },
+    "platform": {
+      "mock": {
+        "backend": "cuda",
+        "arch": "sm_121",
+        "name": "NVIDIA GB10",
+        "units": 48,
+        "bandwidth": 273000000000.0,
+        "bf16_tile": [
+          16,
+          8,
+          16
+        ]
+      }
+    },
+    "pins": {
+      "weights": "fp8_g128",
+      "activations": "f32",
+      "outputs": "f32",
+      "kept": "f32",
+      "named": []
+    },
+    "compute": "exact",
+    "knobs": [],
+    "layout": "dense",
+    "calls": [],
+    "gain": {
+      "inputs": 0.5,
+      "weights": 0.5
+    },
+    "spread": [],
+    "want": {
+      "pick": {
+        "kernel": "cuda_fp8_g128",
+        "entry": "tessera_fp8_g128_r8"
+      }
+    },
+    "tol": {
+      "abs": 0.0005,
+      "peak": 0.0
+    }
+  }
+]
