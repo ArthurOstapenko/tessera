@@ -7,35 +7,41 @@ use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::kernels::MapStage;
 use tessera_lower::{Arg, Draft, GUESS, Kernel, Launch, Load, Needs, Read, Shape, Source, Step};
 
-const SOURCE: &str = include_str!("lanes_bf16.metal");
+const SOURCE: &str = concat!(
+    include_str!("../post.metal"),
+    "\n",
+    include_str!("lanes_bf16.metal")
+);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct Post {
-    code: u32,
-    s0: u32,
-    s1: u32,
+pub(crate) struct Post {
+    pub(crate) code: u32,
+    pub(crate) s0: u32,
+    pub(crate) s1: u32,
 }
 
 impl Post {
-    fn from_product(p: &Product) -> Option<Self> {
-        if p.after.sum != 0 {
-            return None;
-        }
+    pub(crate) fn from_product(p: &Product, allow_bin: bool) -> Option<Self> {
         let f32_o = p.other_forms.len() == 1 && p.other_forms[0].name() == F32_FORM.name();
         use MapStage as S;
-        let (code, s0, s1): (u32, f32, f32) =
-            match (p.other_forms.as_slice(), p.after.stages.as_slice()) {
-                ([], []) => (0, 1.0, 1.0),
-                ([], [S::Act(Act::Tanh)]) => (1, 1.0, 1.0),
-                ([], [S::Act(Act::Sigmoid)]) => (2, 1.0, 1.0),
-                (_, [S::Act(Act::Sigmoid), S::Mul]) if f32_o => (3, 1.0, 1.0),
-                (_, [S::Act(Act::Tanh), S::Mul]) if f32_o => (4, 1.0, 1.0),
-                ([], [S::Act(Act::Silu)]) => (5, 1.0, 1.0),
-                ([], [S::Scale(s), S::Act(Act::Silu)]) => (5, *s, 1.0),
-                ([], [S::Scale(a), S::Act(Act::Sigmoid), S::Scale(b)]) => (6, *a, *b),
-                (_, [S::Act(Act::Silu), S::Mul]) if f32_o => (7, 1.0, 1.0),
-                _ => return None,
-            };
+        let (code, s0, s1): (u32, f32, f32) = match (
+            p.after.sum,
+            p.other_forms.as_slice(),
+            p.after.stages.as_slice(),
+        ) {
+            (0, [], []) => (0, 1.0, 1.0),
+            (0, [], [S::Act(Act::Tanh)]) => (1, 1.0, 1.0),
+            (0, [], [S::Act(Act::Sigmoid)]) => (2, 1.0, 1.0),
+            (0, _, [S::Act(Act::Sigmoid), S::Mul]) if f32_o => (3, 1.0, 1.0),
+            (0, _, [S::Act(Act::Tanh), S::Mul]) if f32_o => (4, 1.0, 1.0),
+            (0, [], [S::Act(Act::Silu)]) => (5, 1.0, 1.0),
+            (0, [], [S::Scale(s), S::Act(Act::Silu)]) => (5, *s, 1.0),
+            (0, [], [S::Scale(a), S::Act(Act::Sigmoid), S::Scale(b)]) => (6, *a, *b),
+            (0, _, [S::Act(Act::Silu), S::Mul]) if f32_o => (7, 1.0, 1.0),
+            (0 | 1, _, [S::Add]) if allow_bin && f32_o => (8, 1.0, 1.0),
+            (0 | 1, _, [S::Mul]) if allow_bin && f32_o => (9, 1.0, 1.0),
+            _ => return None,
+        };
         Some(Self {
             code,
             s0: s0.to_bits(),
@@ -43,8 +49,21 @@ impl Post {
         })
     }
 
-    fn has_other(self) -> bool {
-        matches!(self.code, 3 | 4 | 7)
+    pub(crate) fn has_other(self) -> bool {
+        matches!(self.code, 3 | 4 | 7 | 8 | 9)
+    }
+
+    pub(crate) fn launch(self, step: &Step, dims: &[usize], shape: Shape) -> Vec<Launch> {
+        let (s0, s1) = (f32::from_bits(self.s0), f32::from_bits(self.s1));
+        let other = if self.has_other() {
+            step.read(2)
+        } else {
+            step.read(0)
+        };
+        let mut args = vec![step.read(0), step.read(1), other, step.out()];
+        args.extend(dims.iter().map(|&d| Arg::count(d)));
+        args.extend([Arg::value(&self.code), Arg::value(&s0), Arg::value(&s1)]);
+        vec![Launch { args, shape }]
     }
 }
 
@@ -70,25 +89,20 @@ struct NativeBf16Mrow {
 }
 
 fn native_source(k: &NativeBf16Mrow) -> Source {
-    let entry = match (k.product.m, k.post.has_other()) {
-        (2, false) => "lm_mrow2",
-        (2, true) => "lm_mrow2_g",
-        (3, false) => "lm_mrow3",
-        (3, true) => "lm_mrow3_g",
-        (4, false) => "lm_mrow4",
-        (4, true) => "lm_mrow4_g",
-        (5, false) => "lm_mrow5",
-        (5, true) => "lm_mrow5_g",
-        (6, false) => "lm_mrow6",
-        (6, true) => "lm_mrow6_g",
-        (7, false) => "lm_mrow7",
-        (7, true) => "lm_mrow7_g",
-        (8, false) => "lm_mrow8",
-        (8, true) => "lm_mrow8_g",
-        (_, false) => "lm_mrow9",
-        (_, true) => "lm_mrow9_g",
-    };
-    Source::metal(SOURCE, entry)
+    const ENTRIES: [[&str; 2]; 8] = [
+        ["lm_mrow2", "lm_mrow2_g"],
+        ["lm_mrow3", "lm_mrow3_g"],
+        ["lm_mrow4", "lm_mrow4_g"],
+        ["lm_mrow5", "lm_mrow5_g"],
+        ["lm_mrow6", "lm_mrow6_g"],
+        ["lm_mrow7", "lm_mrow7_g"],
+        ["lm_mrow8", "lm_mrow8_g"],
+        ["lm_mrow9", "lm_mrow9_g"],
+    ];
+    Source::metal(
+        SOURCE,
+        ENTRIES[k.product.m - 2][usize::from(k.post.has_other())],
+    )
 }
 
 fn native_load(k: &NativeBf16Mrow, _: usize) -> Option<Load> {
@@ -113,29 +127,15 @@ fn native_load(k: &NativeBf16Mrow, _: usize) -> Option<Load> {
 
 fn native_launches(k: &NativeBf16Mrow, step: &Step) -> Vec<Launch> {
     let Product { n, k: depth, .. } = k.product;
-    let (s0, s1) = (f32::from_bits(k.post.s0), f32::from_bits(k.post.s1));
-    let other = if k.post.has_other() {
-        step.read(2)
-    } else {
-        step.read(0)
-    };
-    let args = vec![
-        step.read(0),
-        step.read(1),
-        other,
-        step.out(),
-        Arg::count(n),
-        Arg::count(depth),
-        Arg::value(&k.post.code),
-        Arg::value(&s0),
-        Arg::value(&s1),
-    ];
-    let shape = Shape::Grid {
-        across: n.div_ceil(k.simds * 2),
-        down: 1,
-        threads: k.simds * 32,
-    };
-    vec![Launch { args, shape }]
+    k.post.launch(
+        step,
+        &[n, depth],
+        Shape::Grid {
+            across: n.div_ceil(k.simds * 2),
+            down: 1,
+            threads: k.simds * 32,
+        },
+    )
 }
 
 /// Optional native MSL 3.1 2-col/SIMD multi-row BF16 GEMV.
@@ -150,7 +150,7 @@ pub(super) fn native_draft(product: &Product, reads: &[Read], tune: Tune<'_>) ->
     {
         return None;
     }
-    let post = Post::from_product(product)?;
+    let post = Post::from_product(product, false)?;
     Some(Draft::new(
         NativeBf16Mrow {
             product: product.clone(),

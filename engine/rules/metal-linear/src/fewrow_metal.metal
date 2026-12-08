@@ -1,21 +1,16 @@
-#include <metal_stdlib>
-using namespace metal;
 // Sums keep the printed order, as in generated kernels.
 #pragma clang fp reassociate(off)
 
 // Few rows times BF16 weights, F32 sums, depth split.
-template <uint MT, uint NB, uint S, uint KC>
+template <uint MT, uint NB, uint S, uint KC, bool HAS_POST>
 kernel void fewrow_metal(
-    device const float *x [[buffer(0)]],
-    device const ushort *w [[buffer(1)]],
-    device float *out [[buffer(2)]],
-    constant uint &m [[buffer(3)]],
-    constant uint &n [[buffer(4)]],
-    constant uint &k [[buffer(5)]],
-    uint tg [[threadgroup_position_in_grid]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint tid [[thread_index_in_threadgroup]]) {
+    device const float *x [[buffer(0)]], device const ushort *w [[buffer(1)]],
+    device const float *other [[buffer(2)]], device float *out [[buffer(3)]],
+    constant uint &m [[buffer(4)]], constant uint &n [[buffer(5)]],
+    constant uint &k [[buffer(6)]], constant uint &post [[buffer(7)]],
+    constant float &s0 [[buffer(8)]], constant float &s1 [[buffer(9)]],
+    uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]]) {
     threadgroup float shm[S * NB * KC];
     threadgroup float *tile = shm + sg * (NB * KC);
     constexpr uint E = NB * KC / 32u;
@@ -69,14 +64,22 @@ kernel void fewrow_metal(
         if (r < i * 8u || col0 + c >= n) continue;
         float t = 0.0f;
         for (uint q = 0; q < S; q++) t += shm[q * (NB * KC) + (e / NB) * NB + c];
-        out[ulong(r) * n + col0 + c] = t;
+        ulong off = ulong(r) * n + col0 + c;
+        if constexpr (HAS_POST) {
+            float ov = (post == 3u || post == 4u || post >= 7u) ? other[off] : 0.0f;
+            t = ml_post(t, post, s0, s1, ov);
+        }
+        out[off] = t;
     }
 }
 
 #define FEWROW(MT, NB, S)                                                                          \
     template [[host_name("fewrow_metal_" #MT "_" #NB "_" #S)]] [[kernel]]                         \
-    decltype(fewrow_metal<MT, NB, S, 32>) fewrow_metal<MT, NB, S, 32>;
+    decltype(fewrow_metal<MT, NB, S, 32, false>) fewrow_metal<MT, NB, S, 32, false>;              \
+    template [[host_name("fewrow_metal_" #MT "_" #NB "_" #S "_p")]] [[kernel]]                    \
+    decltype(fewrow_metal<MT, NB, S, 32, true>) fewrow_metal<MT, NB, S, 32, true>;
 #define FEWROW_TILES(MT) FEWROW(MT, 16, 4) FEWROW(MT, 16, 8) FEWROW(MT, 32, 4) FEWROW(MT, 32, 8)
+FEWROW_TILES(8)
 FEWROW_TILES(16)
 FEWROW_TILES(24)
 FEWROW_TILES(32)

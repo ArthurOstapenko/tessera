@@ -1,29 +1,8 @@
-#include <metal_stdlib>
-
-using namespace metal;
-
 // Loads 8 bfloats in one 128-bit read as two float4s.
 static inline void lm_load8(device const bfloat *p, thread float4 &w0, thread float4 &w1) {
     ulong2 raw = *(device const ulong2 *)p;
     w0 = float4(as_type<bfloat4>(raw.x));
     w1 = float4(as_type<bfloat4>(raw.y));
-}
-
-static inline float lm_post(float v, uint post, float s0, float s1, float ov) {
-    if (post == 1u) return tanh(clamp(v, -10.0f, 10.0f));
-    if (post == 2u) return 1.0f / (1.0f + exp(-v));
-    if (post == 3u) return (1.0f / (1.0f + exp(-v))) * ov;
-    if (post == 4u) return tanh(clamp(v, -10.0f, 10.0f)) * ov;
-    if (post == 5u) {
-        float x = v * s0;
-        return x / (1.0f + exp(-x));
-    }
-    if (post == 6u) {
-        float x = v * s0;
-        return (1.0f / (1.0f + exp(-x))) * s1;
-    }
-    if (post == 7u) return (v / (1.0f + exp(-v))) * ov;
-    return v;
 }
 
 // Multi-row wide-N GEMV (M=2..9): 2 cols/SIMD, zero spills.
@@ -60,11 +39,11 @@ static inline void lm_mrow2c_body(
         if (lane == 0u) {
             ulong i0 = ulong(r) * n + col0;
             float o0 = HAS_OTHER ? other[i0] : 0.0f;
-            out[i0] = (post == 0u) ? v0 : lm_post(v0, post, s0, s1, o0);
+            out[i0] = (post == 0u) ? v0 : ml_post(v0, post, s0, s1, o0);
             if (col0 + 1u < n) {
                 ulong i1 = i0 + 1u;
                 float o1 = HAS_OTHER ? other[i1] : 0.0f;
-                out[i1] = (post == 0u) ? v1 : lm_post(v1, post, s0, s1, o1);
+                out[i1] = (post == 0u) ? v1 : ml_post(v1, post, s0, s1, o1);
             }
         }
     }
@@ -82,19 +61,6 @@ static inline void lm_mrow2c_body(
         lm_mrow2c_body<M, GATE>(x, w, other, out, n, k, post, s0, s1, tg, tid, tgsz);      \
     }
 
-LM_MROW(lm_mrow2, 2u, false)
-LM_MROW(lm_mrow2_g, 2u, true)
-LM_MROW(lm_mrow3, 3u, false)
-LM_MROW(lm_mrow3_g, 3u, true)
-LM_MROW(lm_mrow4, 4u, false)
-LM_MROW(lm_mrow4_g, 4u, true)
-LM_MROW(lm_mrow5, 5u, false)
-LM_MROW(lm_mrow5_g, 5u, true)
-LM_MROW(lm_mrow6, 6u, false)
-LM_MROW(lm_mrow6_g, 6u, true)
-LM_MROW(lm_mrow7, 7u, false)
-LM_MROW(lm_mrow7_g, 7u, true)
-LM_MROW(lm_mrow8, 8u, false)
-LM_MROW(lm_mrow8_g, 8u, true)
-LM_MROW(lm_mrow9, 9u, false)
-LM_MROW(lm_mrow9_g, 9u, true)
+#define LM_MROW_PAIR(M) LM_MROW(lm_mrow##M, M##u, false) LM_MROW(lm_mrow##M##_g, M##u, true)
+LM_MROW_PAIR(2) LM_MROW_PAIR(3) LM_MROW_PAIR(4) LM_MROW_PAIR(5)
+LM_MROW_PAIR(6) LM_MROW_PAIR(7) LM_MROW_PAIR(8) LM_MROW_PAIR(9)
