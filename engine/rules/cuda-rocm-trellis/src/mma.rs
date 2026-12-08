@@ -96,9 +96,17 @@ fn gen1_groups() -> usize {
         .min(SM_SHARED / DTR_SMEM)
 }
 
+fn is_k2_spec(bits: u32, book: u32) -> bool {
+    is_k2_form(bits, book) && !is_mul1_f16(book) && matches!(bits, 3 | 4)
+}
+
 fn dtr_source(t: &TrellisMma) -> Source {
     let entry = dtr_entry(t);
-    let def = if entry.starts_with("dtr_k4_") || entry.starts_with("dtr_m1f") {
+    let spec_k2 = is_k2_spec(t.bits, t.book);
+    let def = if entry.starts_with("dtr_k4_")
+        || entry.starts_with("dtr_m1f")
+        || (spec_k2 && entry.starts_with("dtr_k2_gen"))
+    {
         ["DTR_T1_BLK", "DTR_T2_BLK", "DTR_T4_BLK"]
             [usize::from(t.tile > 8) + usize::from(t.tile > 16)]
     } else {
@@ -118,6 +126,11 @@ fn dtr_source(t: &TrellisMma) -> Source {
         defs.push(("MMA_ONLY_K2_GEN", 1));
         if t.bits == 9 {
             defs.push(("TRELLIS_K4P5", 1));
+        } else if spec_k2 {
+            defs.push(("MMA_K2_BOOK", t.book as usize));
+            defs.push(("MMA_K2_BITS", t.bits as usize));
+            defs.push(("MMA_K2_TURNED", usize::from(t.turned)));
+            defs.push(("MMA_K2_SPLIT", usize::from(t.ks > 1)));
         }
     }
     if t.epi != 0 {
@@ -212,7 +225,18 @@ dtr_mma_kernel! {
         accepts: mma_accepts,
         emits: mma_emits,
         rocm_needs: |t: &TrellisMma| rocm_small_needs(t.tile),
-        cuda_smem: |t: &TrellisMma| if is_mul1_f16(t.book) { DTR_WIDE_SMEM } else if t.bits == 9 { DTR_SMEM + 1024 } else { DTR_SMEM },
+        cuda_smem: |t: &TrellisMma| {
+            let base = if is_mul1_f16(t.book) {
+                DTR_WIDE_SMEM
+            } else if t.bits == 9 {
+                DTR_SMEM + 1024
+            } else if is_k2_spec(t.bits, t.book) && t.tile < 32 {
+                (2048 + 2 * 256 * t.bits as usize) * 4
+            } else {
+                DTR_SMEM
+            };
+            base + usize::from(t.ks > 1) * 4
+        },
         rocm_entry: rocm_small_entry,
         cuda_source: dtr_source,
         launches: mma_launches,
@@ -432,6 +456,9 @@ fn dtr_pre_source(t: &TrellisPreMma) -> Source {
         if k2 {
             defs.push(("PRE_ONLY_K2_GEN", 1));
         }
+        if k2 && t.ks == 1 && matches!(bits, 3 | 4) {
+            defs.push(("PRE_ONLY_TURNED", usize::from(t.turned)));
+        }
     }
     prefill_source_with(entry, defs)
 }
@@ -447,8 +474,12 @@ dtr_mma_kernel! {
             (128, _) if t.bits > 8 => 45_056,
             _ if t.bits > 8 => 40_960,
             (32, true) => 25_088,
+            (32, false) if is_k2_form(t.bits, t.book) && matches!(t.bits, 3 | 4) => 24_576,
             (32, false) => 32_768,
             (_, true) => 33_792,
+            (_, false) if is_k2_form(t.bits, t.book) && matches!(t.bits, 3 | 4) => {
+                32_768 + 2 * 256 * t.bits as usize * 4
+            }
             (_, false) => 49_152,
         },
         rocm_entry: rocm_pre_entry,

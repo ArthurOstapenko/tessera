@@ -4,6 +4,12 @@
 using namespace tessera;
 #if defined(TESSERA_CUDA)
 #define DTR_THREADS 256
+#ifndef DTR_T4_BLK
+#define DTR_T4_BLK 2
+#endif
+#ifndef DTR_RED_BLK
+#define DTR_RED_BLK 4
+#endif
 #if defined(DTR_FORCE_FP16)
 #define DTR_MX8 0
 #else
@@ -20,9 +26,6 @@ constexpr u32 DTR_TILE = 512u;
 #else
 #define DTR_PREP_BLK 4
 #endif
-#endif
-#ifndef DTR_T4_BLK
-#define DTR_T4_BLK 2
 #endif
 #ifdef DTR_T8_BLK
 #define DTR_T8_K2_BLK DTR_T8_BLK
@@ -55,9 +58,6 @@ constexpr u32 DTR_TILE = 512u;
 #define PTR_GEN16_BLK DTR_GEN16_BLK
 #else
 #define PTR_GEN16_BLK 1
-#endif
-#ifndef DTR_RED_BLK
-#define DTR_RED_BLK 4
 #endif
 
 constexpr u32 DTR_STRIDE = 8u * DTR_TILE;
@@ -423,57 +423,57 @@ DTR_PRE_DEF(dtr_pre_k4_t16r, 16u, false, true, DTR_T16_BLK)
 #if !defined(PRE_ONLY_DTR_K4)
 #if defined(PRE_ONLY_K2) && PRE_ONLY_K2 > 8
 #define DTR_PK2_W 3072u
+#elif defined(PRE_ONLY_K2_GEN) && !DTR_MX8 && defined(PRE_ONLY_K2) && (PRE_ONLY_K2 == 3 || PRE_ONLY_K2 == 4)
+#define DTR_PK2_W (256u * PRE_ONLY_K2)
 #else
 #define DTR_PK2_W 2048u
 #endif
 #if defined(PRE_ONLY_SPLIT)
 #define DTR_PK2_SPLIT true
-#define DTR_PK2_CAT(A, B) A##B
-#define DTR_PK2_SFX(NAME) DTR_PK2_CAT(NAME, s)
+#define DTR_SFX2(A, B) A##B
+#define DTR_PK2_SFX(NAME) DTR_SFX2(NAME, s)
 #else
 #define DTR_PK2_SPLIT false
 #define DTR_PK2_SFX(NAME) NAME
 #endif
+#if DTR_PK2_W <= 1024u
+#define DTR_PK2_16_BLK ((__CUDA_ARCH__ == 750) ? 1 : (DTR_GEN16_BLK < 2 ? DTR_GEN16_BLK : 2))
+#else
+#define DTR_PK2_16_BLK PTR_GEN16_BLK
+#endif
+#if PRE_ONLY_NT == 16
+#define DTR_PK2_BLK DTR_PK2_16_BLK
+#elif PRE_ONLY_NT == 8
+#define DTR_PK2_BLK DTR_GEN8_BLK
+#else
+#define DTR_PK2_BLK DTR_GEN4_BLK
+#endif
+#if defined(PRE_ONLY_TURNED)
+#define DTR_PK2_BODY(K2, BOOK, NT) dtr_pre_body<K2, BOOK, NT, !DTR_PK2_SPLIT && (PRE_ONLY_TURNED != 0), DTR_PK2_SPLIT>(DTR_PRE_A, mode, ks, sm)
+#else
+#define DTR_PK2_BODY(K2, BOOK, NT) dtr_pre_k<K2, BOOK, NT, DTR_PK2_SPLIT>(DTR_PRE_A, turned, mode, ks, sm)
+#endif
 #define DTR_PK2_DEF(NAME, K2, BOOK, NT, BLK)                                                    \
     extern "C" __global__ __launch_bounds__(DTR_THREADS, BLK) void DTR_PK2_SFX(NAME)(           \
         DTR_PRE_P, u32 bits, u32 book, u32 turned, u32 mode, u32 ks) {                          \
-        (void)bits; (void)book; __shared__ dtr_pre_smem<NT, DTR_PK2_W> sm;                      \
-        dtr_pre_k<K2, BOOK, NT, DTR_PK2_SPLIT>(DTR_PRE_A, turned, mode, ks, sm);                \
+        (void)bits; (void)book; (void)turned; __shared__ dtr_pre_smem<NT, DTR_PK2_W> sm;        \
+        DTR_PK2_BODY(K2, BOOK, NT);                                                             \
     }
 
 #if !defined(PRE_ONLY_K2_GEN) && defined(PRE_ONLY_BOOK)
 #define DTR_PGEN_CAT(NT, K2, BOOK) dtr_pre_gen##NT##_k##K2##_b##BOOK
 #define DTR_PGEN_NAME(NT, K2, BOOK) DTR_PGEN_CAT(NT, K2, BOOK)
-#if PRE_ONLY_NT == 16
-#define DTR_PGEN_BLK PTR_GEN16_BLK
-#elif PRE_ONLY_NT == 8
-#define DTR_PGEN_BLK DTR_GEN8_BLK
-#else
-#define DTR_PGEN_BLK DTR_GEN4_BLK
-#endif
 // Only the `bits` and `book` branch of this launch.
 DTR_PK2_DEF(DTR_PGEN_NAME(PRE_ONLY_NT, PRE_ONLY_K2, PRE_ONLY_BOOK), PRE_ONLY_K2, PRE_ONLY_BOOK,
-            PRE_ONLY_NT, DTR_PGEN_BLK)
+            PRE_ONLY_NT, DTR_PK2_BLK)
 #elif defined(PRE_ONLY_K2_GEN) && !DTR_MX8
-#if PRE_ONLY_NT == 16
-#define DTR_PK2_T(P, K2, BOOK) DTR_PK2_DEF(P##_16, K2, BOOK, 16u, PTR_GEN16_BLK)
-#elif PRE_ONLY_NT == 8
-#define DTR_PK2_T(P, K2, BOOK) DTR_PK2_DEF(P##_8, K2, BOOK, 8u, DTR_GEN8_BLK)
-#else
-#define DTR_PK2_T(P, K2, BOOK) DTR_PK2_DEF(P##_4, K2, BOOK, 4u, DTR_GEN4_BLK)
-#endif
-#if PRE_ONLY_BOOK == 3 && PRE_ONLY_K2 == 3
-DTR_PK2_T(dtr_pre_pmul_k3, 3u, trellis::BOOK_PMUL1X_F16)
-#elif PRE_ONLY_BOOK == 3 && PRE_ONLY_K2 == 4
-DTR_PK2_T(dtr_pre_pmul_k4, 4u, trellis::BOOK_PMUL1X_F16)
-#elif PRE_ONLY_BOOK == 3 && PRE_ONLY_K2 == 5
-DTR_PK2_T(dtr_pre_pmul_k5, 5u, trellis::BOOK_PMUL1X_F16)
-#elif PRE_ONLY_BOOK == 3 && PRE_ONLY_K2 == 6
-DTR_PK2_T(dtr_pre_pmul_k6, 6u, trellis::BOOK_PMUL1X_F16)
-#elif PRE_ONLY_BOOK == 3 && PRE_ONLY_K2 == 9
-DTR_PK2_T(dtr_pre_pmul_k9, 9u, trellis::BOOK_PMUL1X_F16)
-#elif PRE_ONLY_BOOK == 3 && PRE_ONLY_K2 == 8
-DTR_PK2_T(dtr_pre_pmul_k8, 8u, trellis::BOOK_PMUL1X_F16)
+#define DTR_PK2_N2(P, NT) P##_##NT
+#define DTR_PK2_N(P, NT) DTR_PK2_N2(P, NT)
+#define DTR_PK2_T(P, K2, BOOK) DTR_PK2_DEF(DTR_PK2_N(P, PRE_ONLY_NT), K2, BOOK, PRE_ONLY_NT, DTR_PK2_BLK)
+#define DTR_PMUL_N2(K2) dtr_pre_pmul_k##K2
+#define DTR_PMUL_N(K2) DTR_PMUL_N2(K2)
+#if PRE_ONLY_BOOK == 3
+DTR_PK2_T(DTR_PMUL_N(PRE_ONLY_K2), PRE_ONLY_K2, trellis::BOOK_PMUL1X_F16)
 #elif PRE_ONLY_BOOK == 4 && PRE_ONLY_K2 == 3
 DTR_PK2_T(dtr_pre_pmul1x_k3, 3u, trellis::BOOK_PMUL1X)
 #elif PRE_ONLY_BOOK == 4

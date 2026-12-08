@@ -535,6 +535,26 @@ struct block_rescale {
 template <u32 NT>
 TESSERA_FN void no_rescale(u32, float[NT][4]) {}
 
+#if defined(TESSERA_CUDA)
+// Streams `nb` 64-tile blocks through double-buffered `wtiles`.
+template <u32 K2, u32 BOOK, u32 NT, u32 WW, bool EVICT = false, typename Acc>
+TESSERA_FN void blk_stream_db_k2(const u8*& gb, u64 sG, u32 c0, u32 nb, u32 total, u32 tid, u32 j,
+                                 bool aligned, const word_map& wm, u32* nw,
+                                 u32 wtiles[2][WW], u32& buf, const u32* xb, u32 xts,
+                                 Acc* acc) {
+    for (u32 g = 0u; g < nb; g++) {
+        blk_store_k2<K2>(nw, tid, wtiles[buf]);
+        prim::block_sync();
+        if (c0 + g + 1u < total) {
+            gb += sG;
+            blk_load_k2<K2, EVICT>(gb, tid, aligned, nw);
+        }
+        blk_mma_k2<K2, BOOK, NT>(wtiles[buf], xb + g * 512u, xts, j, wm, acc);
+        buf ^= 1u;
+    }
+}
+#endif
+
 }  // namespace trellis
 }  // namespace tessera
 
