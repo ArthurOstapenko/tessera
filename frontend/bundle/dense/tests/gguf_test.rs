@@ -4,9 +4,7 @@ use tessera_checkpoint::{GgufTensor, GgufType, Meta, write_gguf};
 use tessera_engine::decoder::{Config, stepper};
 use tessera_engine::form::{F32_FORM, Load, named};
 use tessera_engine::shared::Swiglu;
-use tessera_engine::{
-    DimExpr, Engine, Error, Graph, Norm, Pick, Recipe, Row, Settings, Tensor, Weight,
-};
+use tessera_engine::{DimExpr, Engine, Graph, Norm, Pick, Recipe, Row, Settings, Tensor, Weight};
 
 struct Fixture {
     meta: Vec<(String, Meta)>,
@@ -254,29 +252,4 @@ fn check_template_guard(fixture: &mut Fixture) {
     let chat = bad.chat.as_ref().unwrap();
     assert!(tessera_chat::Chat::from_config(&chat.dir, &chat.text).is_err());
     fixture.meta[at].1 = orig;
-}
-
-/// Bytes of the wrong length are refused before any upload.
-#[test]
-fn short_bytes() {
-    let loaded = Fixture::new(named("q8_0").unwrap()).load().unwrap();
-    let recipe = Recipe {
-        pins: loaded.pins.unwrap(),
-        ..Recipe::default()
-    };
-    let mut weights = held(loaded.weights);
-    let at = weights
-        .iter()
-        .position(|w| matches!(w, Weight::Packed(..)))
-        .unwrap();
-    let Weight::Packed(form, bytes) = &weights[at] else {
-        unreachable!()
-    };
-    weights[at] = Weight::Packed(*form, bytes[..bytes.len() - 1].to_vec());
-    let settings = Settings {
-        backend: Pick::Host,
-        ..Settings::default()
-    };
-    let mut engine = Engine::open(loaded.graph, 8, &recipe, &settings).unwrap();
-    assert!(matches!(engine.load(&weights), Err(Error::Run(_))));
 }

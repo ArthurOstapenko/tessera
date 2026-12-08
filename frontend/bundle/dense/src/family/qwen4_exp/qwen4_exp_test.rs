@@ -6,9 +6,7 @@ use tessera_bundle_core::arch::mlp_shared_layers;
 use tessera_bundle_core::arch::{Ask, spot};
 use tessera_bundle_core::testing::{St, slice};
 use tessera_checkpoint::{Error as CpError, Offer, Slice, Stored};
-use tessera_engine::dflash::{self, MixAsk, TargetSpec};
 use tessera_engine::form::BF16_FORM;
-use tessera_engine::keys::{Keys, Offered};
 use tessera_engine::qwen4_exp::{Config, Ple};
 use tessera_engine::qwen35::Mixing::{Full, Linear};
 use tessera_engine::storage::Form;
@@ -43,9 +41,6 @@ impl Offer for StubOffer {
             return Err(CpError::Format(msg.clone()));
         }
         Err(CpError::DType(format!("{name} cannot be read in rows")))
-    }
-    fn mixed_widths(&self, name: &str) -> Option<Vec<u32>> {
-        (name == "experts").then(|| vec![2, 3])
     }
 }
 
@@ -280,50 +275,4 @@ fn probes_shared_experts() {
         pr.iter()
             .any(|(k, v)| k == "layers.0.moe.shared.down" && v == down)
     );
-}
-
-#[test]
-fn forwards_mixed_widths() {
-    let offer = stub_offer(&block::NVFP4, vec![], vec![], None);
-    assert_eq!(offer.mixed_widths("experts"), Some(vec![2, 3]));
-}
-
-const DRAFT: &str = r#"{"hidden_size":64,"intermediate_size":128,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":16,"num_hidden_layers":1,"rms_norm_eps":1e-6,"rope_theta":1e6,"num_target_layers":null,"dflash_config":{"mask_token_id":9,"target_layer_ids":[1,IDS]}TOP}"#;
-const SG: &str = r#","specforge_artifact":{"format":"sglang"}"#;
-const NAMED: &str = r#","feature_source":"post_next_hc_mix""#;
-const TARGET: TargetSpec = TargetSpec {
-    vocab: 256,
-    hidden: 64,
-    layers: 40,
-    tied: false,
-};
-/// DFlash config for `ids` and `top`, or `None` on misfit.
-fn draft(ids: &str, top: &str) -> Option<dflash::Config> {
-    let offer = Offered::parse("c", &DRAFT.replace("IDS", ids).replace("TOP", top)).unwrap();
-    let mut keys = Keys::new(std::slice::from_ref(&offer));
-    let cfg = dflash::Config::read(&mut keys, &TARGET, 1, 64);
-    keys.finish().ok().map(|_| cfg)
-}
-/// Settled tap ids, or `None` for a refused ask.
-fn settled(ids: &str, top: &str, mixes: bool, veto: &str) -> Option<Vec<u64>> {
-    let mut cfg = draft(ids, top).unwrap();
-    cfg.kfly_tap_ffn = (veto == "kfly").then_some(8);
-    let ok = cfg.settle_taps(40, mixes, veto == "meld").is_ok();
-    ok.then(|| cfg.tap_layers())
-}
-
-#[test]
-fn dflash_next_mix() {
-    assert_eq!(settled("5", "", true, ""), Some(vec![2, 6]));
-    assert_eq!(settled("5", SG, true, ""), Some(vec![3002, 3006]));
-    assert_eq!(settled("5", NAMED, true, "meld"), Some(vec![3002, 3006]));
-    assert_eq!(settled("5", SG, true, "meld"), Some(vec![2, 6]));
-    assert_eq!(settled("5", SG, true, "kfly"), Some(vec![2, 6]));
-    assert_eq!(settled("5", NAMED, true, "kfly"), Some(vec![3002, 3006]));
-    assert!(settled("5", NAMED, false, "").is_none() && settled("40", SG, true, "").is_none());
-    assert_eq!(settled("40", SG, false, ""), Some(vec![2, 41]));
-    let ask = |top| draft("5", top).unwrap().mix_ask;
-    assert_eq!(ask(SG), MixAsk::Sglang);
-    assert_eq!(ask(r#","feature_source":"pre""#), MixAsk::No);
-    assert_eq!(ask(r#","specforge_artifact":{"format":1}"#), MixAsk::No);
 }

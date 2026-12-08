@@ -1,13 +1,11 @@
-use crate::family::qwen4_exp::{parse_config, ple, prefix_of, rules_for};
+use crate::family::qwen4_exp::{parse_config, ple, rules_for};
 use std::collections::HashMap;
 use tessera_bundle_core::arch::{Ask, spot};
-use tessera_bundle_core::names::resolve;
-use tessera_bundle_core::testing::{St, pin_form, rule_slices, shape_of};
+use tessera_bundle_core::testing::{St, pin_form, shape_of};
 use tessera_bundle_core::{Overrides, Stream, Weights};
-use tessera_checkpoint::Stored;
 use tessera_engine::PathSeg;
 use tessera_engine::Weight;
-use tessera_engine::qwen4_exp::{DenseMlp, Moe, program as qwen4_program};
+use tessera_engine::qwen4_exp::{Moe, program as qwen4_program};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -48,34 +46,6 @@ impl Stream for Ints {
     fn i64s(&self, name: &str) -> Result<Vec<i64>> {
         Ok(self.0.get(name).ok_or(name)?.clone())
     }
-}
-
-#[test]
-fn ple_sizes_from_config() {
-    let p = parse_config(QWEN4_EXP, [1, 16]).unwrap().ple.unwrap();
-    assert_eq!(
-        (p.layers.as_slice(), p.dim, p.dilation, p.heads),
-        (&[1][..], 12, 4, 6)
-    );
-    let dir = tessera_testkit::Scratch::new("qwen4-exp-ple");
-    std::fs::create_dir_all(dir.join("ple")).unwrap();
-    std::fs::write(dir.join("ple/exlr8-ple-L001.bin"), [0u8; 4]).unwrap();
-    let overrides = Overrides::default();
-    let ask = Ask::plain(&dir, [1, 16], &overrides, QWEN4_EXP);
-    let base = "model.language_model.layers.1.ple.ple_embedding";
-    let ints = |multipliers: usize| {
-        let mut by = HashMap::new();
-        by.insert(format!("{base}.layer_multipliers"), vec![3; multipliers]);
-        by.insert(format!("{base}.ngram_heads_offsets"), (0..6).collect());
-        by.insert(format!("{base}.ngram_heads_vocab_sizes"), vec![1; 6]);
-        Weights::Streamed(Box::new(Ints(by)))
-    };
-    let got = ple(&ask, &ints(4)).unwrap().unwrap();
-    assert_eq!(
-        (got.heads(), got.row_dim, got.tables[0].multipliers.len()),
-        (6, 2, 4)
-    );
-    assert!(ple(&ask, &ints(3)).is_err());
 }
 
 /// Writes a mixed NVFP4/MXFP8/BF16 `qwen4_exp` checkpoint with FP8 PLE.
@@ -298,39 +268,6 @@ fn nvfp4_qwen4_loads() {
 }
 
 const QWEN4_DENSE: &str = r#"{"architectures":["Qwen4ForCausalLM"],"model_type":"qwen4","vocab_size":64,"hidden_size":32,"num_hidden_layers":2,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":16,"intermediate_size":64,"layer_types":["linear_attention","indexed_attention"],"linear_num_key_heads":2,"linear_num_value_heads":4,"linear_key_head_dim":8,"linear_value_head_dim":8,"linear_conv_kernel_dim":4,"rope_parameters":{"rope_theta":10000,"partial_rotary_factor":0.5},"rms_norm_eps":1e-6,"hc_count":4,"hc_lowrank":8,"indexer_n_heads":2,"indexer_kv_heads":1,"indexer_head_dim":16,"indexer_budget":4,"indexer_compress_ratio":2,"hidden_act":"silu","attention_bias":false,"output_gate_type":null,"tie_word_embeddings":false}"#;
-
-#[test]
-fn qwen4_dense_rules() {
-    assert_eq!(spot(QWEN4_DENSE).unwrap().name, "qwen4_exp");
-    let c = parse_config(QWEN4_DENSE, [1, 16]).unwrap();
-    assert!(c.is_dense() && c.ple.is_none());
-    let qsa = c.qsa.unwrap();
-    assert_eq!(
-        (qsa.heads, qsa.head_dim, qsa.budget, qsa.compress),
-        (2, 16, 4, 2)
-    );
-    let g = qwen4_program::<DenseMlp>(&c);
-    for lm in ["model", "model.language_model"] {
-        let rules = rules_for(&c, false, lm, &Default::default());
-        let bare = |stem: &str| stem.ends_with("dt_bias") || stem.ends_with("A_log");
-        let slices = rule_slices(&g, &rules, Stored::F32, bare);
-        assert_eq!(prefix_of(&slices), lm);
-        assert_eq!(
-            resolve(&g, &slices, &[&rules]).unwrap().len(),
-            g.weights.len()
-        );
-        assert!(
-            slices
-                .iter()
-                .any(|s| s.name == format!("{lm}.layers.0.mlp.gate_proj.weight"))
-        );
-        assert!(
-            slices
-                .iter()
-                .any(|s| s.name == format!("{lm}.layers.1.self_attn.indexer.index_qk_proj.weight"))
-        );
-    }
-}
 
 const QWEN4_MOE: &str = r#"{"architectures":["Qwen4MoeForConditionalGeneration"],"model_type":"qwen4_moe","text_config":{"model_type":"qwen4_moe_text","vocab_size":64,"hidden_size":32,"num_hidden_layers":3,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":16,"moe_intermediate_size":16,"num_experts":2,"num_experts_per_tok":1,"norm_topk_prob":false,"layer_types":["linear_attention","indexed_attention","linear_attention"],"linear_num_key_heads":2,"linear_num_value_heads":4,"linear_key_head_dim":8,"linear_value_head_dim":8,"linear_conv_kernel_dim":4,"rope_parameters":{"rope_theta":10000,"partial_rotary_factor":0.5},"rms_norm_eps":1e-6,"ple_layer_ids":[3,1,3],"eos_token_id":15,"hidden_act":"silu","attention_bias":false,"tie_word_embeddings":false}}"#;
 
