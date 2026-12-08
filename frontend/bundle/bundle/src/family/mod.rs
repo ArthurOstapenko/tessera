@@ -2,6 +2,7 @@
 
 pub mod encoder;
 pub mod flux2;
+pub mod nemotron_asr_stream;
 pub mod nemotron_parse;
 pub(crate) mod qwen3_vl;
 pub mod tagger;

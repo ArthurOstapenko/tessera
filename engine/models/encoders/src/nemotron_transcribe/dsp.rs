@@ -30,12 +30,20 @@ pub fn round_bf16(v: f32) -> f32 {
     f32::from_bits(rounded)
 }
 
+/// Periodic=false Hann window (`WIN_LEN`), optionally rounded to BF16.
+pub(crate) fn hann_window(bf16: bool) -> Vec<f32> {
+    let denom = (WIN_LEN - 1) as f64;
+    let mut out = Vec::with_capacity(WIN_LEN);
+    for n in 0..WIN_LEN {
+        let v = (0.5 * (1.0 - (2.0 * PI * n as f64 / denom).cos())) as f32;
+        out.push(if bf16 { round_bf16(v) } else { v });
+    }
+    out
+}
+
 /// Periodic=false Hann window (`WIN_LEN`) rounded to BF16.
 pub fn default_hann_bf16() -> Vec<f32> {
-    let denom = (WIN_LEN - 1) as f64;
-    (0..WIN_LEN)
-        .map(|n| round_bf16((0.5 * (1.0 - (2.0 * PI * n as f64 / denom).cos())) as f32))
-        .collect()
+    hann_window(true)
 }
 
 /// Slaney Hz-to-mel frequency conversion.
@@ -64,8 +72,8 @@ pub fn mel_to_hz(mel: f64) -> f64 {
     }
 }
 
-/// Slaney-normalized mel filterbank `[N_MELS, N_BINS]` rounded to BF16.
-pub fn default_mel_fb_bf16() -> Vec<f32> {
+/// Slaney-normalized mel filterbank `[N_MELS, N_BINS]`.
+pub(crate) fn mel_filterbank(bf16: bool) -> Vec<f32> {
     let (lo, hi) = (hz_to_mel(0.0), hz_to_mel(SAMPLE_RATE as f64 * 0.5));
     let pts: Vec<f64> = (0..N_MELS + 2)
         .map(|i| mel_to_hz(lo + (hi - lo) * i as f64 / (N_MELS + 1) as f64))
@@ -78,11 +86,16 @@ pub fn default_mel_fb_bf16() -> Vec<f32> {
             let f = k as f64 * SAMPLE_RATE as f64 / N_FFT as f64;
             let up = (f - fl) / (fc - fl);
             let dn = (fr - f) / (fr - fc);
-            let w = up.min(dn).max(0.0) * norm;
-            fb[m * N_BINS + k] = round_bf16(w as f32);
+            let w = (up.min(dn).max(0.0) * norm) as f32;
+            fb[m * N_BINS + k] = if bf16 { round_bf16(w) } else { w };
         }
     }
     fb
+}
+
+/// Slaney-normalized mel filterbank `[N_MELS, N_BINS]` rounded to BF16.
+pub fn default_mel_fb_bf16() -> Vec<f32> {
+    mel_filterbank(true)
 }
 
 struct Fft512 {
@@ -156,7 +169,7 @@ fn fft_stages(re: &mut [f32; N_FFT], im: &mut [f32; N_FFT], tab: &Fft512) {
     }
 }
 
-fn mel_spans(mel_fb: &[f32], n_mels: usize) -> Vec<(usize, usize)> {
+pub(crate) fn mel_spans(mel_fb: &[f32], n_mels: usize) -> Vec<(usize, usize)> {
     (0..n_mels)
         .map(|m| {
             let row = &mel_fb[m * N_BINS..(m + 1) * N_BINS];
@@ -182,7 +195,7 @@ fn apply_mel(power: &[f32; N_BINS], mel_fb: &[f32], spans: &[(usize, usize)], ds
     }
 }
 
-fn mel_range(
+pub(crate) fn mel_range(
     sig: &[f32],
     window: &[f32],
     mel_fb: &[f32],
