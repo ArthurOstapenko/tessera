@@ -67,6 +67,8 @@ static inline void tm_picked_body(
     acc0 += simd_shuffle_xor(acc0, ushort(2u));
     acc1 += simd_shuffle_xor(acc1, ushort(1u));
     acc1 += simd_shuffle_xor(acc1, ushort(2u));
+    acc0 *= tm_book_scale<BOOK>();
+    acc1 *= tm_book_scale<BOOK>();
     uint lcol = (simd << 4u) + cc;
     if constexpr (!TURNED) {
         if (rr == 0u) {
@@ -161,6 +163,13 @@ kernel void tm_pickmix_pmul1x_t(TM_PICKED_ARGS) {
     TM_PICKED_K(TM_BOOK_PMUL1X, true, post)
 }
 
+// Rotated PMUL1X-F16 experts, each at its own width.
+kernel void tm_pickmix_pmul1xf16_t(TM_PICKED_ARGS) {
+    (void)book; (void)turned;
+    TM_PICKED_START
+    TM_PICKED_K(TM_BOOK_PMUL1X_F16, true, post)
+}
+
 // Rotated MUL1 experts, each at its own width.
 kernel void tm_pickmix_mul1_t(TM_PICKED_ARGS) {
     (void)book; (void)turned;
@@ -203,6 +212,8 @@ static inline void tm_picked_sk_body(
     acc0 += simd_shuffle_xor(acc0, ushort(2u));
     acc1 += simd_shuffle_xor(acc1, ushort(1u));
     acc1 += simd_shuffle_xor(acc1, ushort(2u));
+    acc0 *= tm_book_scale<BOOK>();
+    acc1 *= tm_book_scale<BOOK>();
     if (rr == 0u) {
         uint lcol = (simd << 4u) + cc;
         device float *dst = partial + (ulong(p) * rows + r) * n + (ob << 7u);
@@ -252,6 +263,7 @@ static inline void tm_picked_sk_body(
 TM_PICK_SK_KERNEL(tm_pick_sk_mul1_t, TM_BOOK_MUL1)
 TM_PICK_SK_KERNEL(tm_pick_sk_pmcgx_t, TM_BOOK_PMCGX)
 TM_PICK_SK_KERNEL(tm_pick_sk_pmul1x_t, TM_BOOK_PMUL1X)
+TM_PICK_SK_KERNEL(tm_pick_sk_pmul1xf16_t, TM_BOOK_PMUL1X_F16)
 
 // Split-K reduction, Hadamard rotation and post-op for picked experts.
 kernel void tm_pick_reduce(
@@ -302,6 +314,8 @@ kernel void tm_picked_gen(TM_PICKED_ARGS) {
         TM_PICKED_BOOK(TM_BOOK_PMCGX)
     } else if (book == TM_BOOK_PMUL1X) {
         TM_PICKED_BOOK(TM_BOOK_PMUL1X)
+    } else if (book == TM_BOOK_PMUL1X_F16) {
+        TM_PICKED_BOOK(TM_BOOK_PMUL1X_F16)
     } else if (book == TM_BOOK_MUL1) {
         TM_PICKED_BOOK(TM_BOOK_MUL1)
     } else {
@@ -396,7 +410,8 @@ static inline void tm_pickmix_pf_out(
     uint ob,
     uint nr,
     uint simd,
-    uint lane) {
+    uint lane,
+    float scale) {
     constexpr uint chunk_tm = MAX_TM / 2u;
     constexpr uint chunk_rows = chunk_tm * 8u;
     constexpr uint passes = (TM > chunk_tm) ? 2u : 1u;
@@ -423,7 +438,7 @@ static inline void tm_pickmix_pf_out(
         uint r_end = min(chunk_rows, nr - r_off);
         for (uint r = simd; r < r_end; r += 4u) {
             uint rr_idx = row_ids[r_off + r];
-            float4 y = tm_turn_out(tm_get4(out_s + r * 128u + (lane << 2u)), sv_sc, lane);
+            float4 y = tm_turn_out(tm_get4(out_s + r * 128u + (lane << 2u)) * scale, sv_sc, lane);
             if (post == 1u) y *= ex1;
             else if (post == 2u) {
                 float4 ex = *(device const float4 *)(extra + ulong(rr_idx) * n + base);
@@ -548,7 +563,8 @@ static inline void tm_pickmix_pf_body(
         }
         gb += walk.stride;
     }
-    tm_pickmix_pf_out<TM, MAX_TM>(acc, xs, row_ids, sv, extra, out, n, post, e, ob, nr, simd, lane);
+    tm_pickmix_pf_out<TM, MAX_TM>(
+        acc, xs, row_ids, sv, extra, out, n, post, e, ob, nr, simd, lane, tm_book_scale<BOOK>());
 }
 
 // One general work tile using 8x8 f32 MMA.
@@ -575,7 +591,7 @@ static inline void tm_pick_pf_body(
         x, su + ulong(e) * k, walk, wm, k, 0u, nr, repeat, TURNED, simd, lane, wr0, wown, xs, row_ids);
     for (uint r = simd; r < nr; r += 8u) {
         uint rr_idx = row_ids[r];
-        float4 y = tm_get4(&xs[r][lane << 2u]);
+        float4 y = tm_get4(&xs[r][lane << 2u]) * tm_book_scale<BOOK>();
         if constexpr (TURNED) {
             y = tm_turn_out(y, sv_sc, lane);
             if (post == 1u) y *= ex1;
@@ -720,6 +736,8 @@ static inline void tm_pick_grp_body(
         acc0[r] += simd_shuffle_xor(acc0[r], ushort(2u));
         acc1[r] += simd_shuffle_xor(acc1[r], ushort(1u));
         acc1[r] += simd_shuffle_xor(acc1[r], ushort(2u));
+        acc0[r] *= tm_book_scale<BOOK>();
+        acc1[r] *= tm_book_scale<BOOK>();
     }
 
     uint lcol = (simd << 4u) + cc;
@@ -786,6 +804,8 @@ static inline void tm_pick_grp_body(
         TM_PICK_GRP_BOOK(TM_BOOK_PMCGX, M, KB)                                               \
     } else if (book == TM_BOOK_PMUL1X) {                                                     \
         TM_PICK_GRP_BOOK(TM_BOOK_PMUL1X, M, KB)                                              \
+    } else if (book == TM_BOOK_PMUL1X_F16) {                                                 \
+        TM_PICK_GRP_BOOK(TM_BOOK_PMUL1X_F16, M, KB)                                          \
     } else if (book == TM_BOOK_MUL1) {                                                       \
         TM_PICK_GRP_BOOK(TM_BOOK_MUL1, M, KB)                                                \
     } else {                                                                                 \
@@ -812,6 +832,7 @@ static inline void tm_pick_grp_body(
 TM_PICK_GRP_PAIR_KERNEL(tm_pickgrp_mul1_t, TM_BOOK_MUL1)
 TM_PICK_GRP_PAIR_KERNEL(tm_pickgrp_pmcgx_t, TM_BOOK_PMCGX)
 TM_PICK_GRP_PAIR_KERNEL(tm_pickgrp_pmul1x_t, TM_BOOK_PMUL1X)
+TM_PICK_GRP_PAIR_KERNEL(tm_pickgrp_pmul1xf16_t, TM_BOOK_PMUL1X_F16)
 
 // Grouped decode for any width, book and rotation.
 kernel void tm_pickgrp_gen(TM_PICKED_ARGS) {
@@ -884,6 +905,8 @@ kernel void tm_pickgrp_gen(TM_PICKED_ARGS) {
             TM_PICK_PF_BOOK(TM_BOOK_PMCGX, TM)                                               \
         } else if (book == TM_BOOK_PMUL1X) {                                                 \
             TM_PICK_PF_BOOK(TM_BOOK_PMUL1X, TM)                                              \
+        } else if (book == TM_BOOK_PMUL1X_F16) {                                             \
+            TM_PICK_PF_BOOK(TM_BOOK_PMUL1X_F16, TM)                                          \
         } else if (book == TM_BOOK_MUL1) {                                                   \
             TM_PICK_PF_BOOK(TM_BOOK_MUL1, TM)                                                \
         } else {                                                                             \
@@ -897,5 +920,7 @@ TM_PICKMIX_PF_KERNEL(tm_pickmix_pf16_pmcgx_t, TM_BOOK_PMCGX, 2u)
 TM_PICKMIX_PF_KERNEL(tm_pickmix_pf32_pmcgx_t, TM_BOOK_PMCGX, 4u)
 TM_PICKMIX_PF_KERNEL(tm_pickmix_pf16_pmul1x_t, TM_BOOK_PMUL1X, 2u)
 TM_PICKMIX_PF_KERNEL(tm_pickmix_pf32_pmul1x_t, TM_BOOK_PMUL1X, 4u)
+TM_PICKMIX_PF_KERNEL(tm_pickmix_pf16_pmul1xf16_t, TM_BOOK_PMUL1X_F16, 2u)
+TM_PICKMIX_PF_KERNEL(tm_pickmix_pf32_pmul1xf16_t, TM_BOOK_PMUL1X_F16, 4u)
 TM_PICK_PF_GEN_KERNEL(tm_pick_pf16_gen, 2u)
 TM_PICK_PF_GEN_KERNEL(tm_pick_pf32_gen, 4u)

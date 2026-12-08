@@ -26,11 +26,18 @@ enum TmBook : uint {
     TM_BOOK_MCG = 0u,
     TM_BOOK_MUL1 = 1u,
     TM_BOOK_PMCGX = 2u,
+    TM_BOOK_PMUL1X_F16 = 3u,
     TM_BOOK_PMUL1X = 4u,
 };
 
 static inline constexpr bool tm_is_pair(uint book) {
-    return book == TM_BOOK_PMCGX || book == TM_BOOK_PMUL1X;
+    return book == TM_BOOK_PMCGX || book == TM_BOOK_PMUL1X_F16 || book == TM_BOOK_PMUL1X;
+}
+
+// The accumulator factor: pmul1x-f16 is `128 * half(0x1EEE)`.
+template <uint BOOK>
+static inline constexpr float tm_book_scale() {
+    return BOOK == TM_BOOK_PMUL1X_F16 ? 0.8662109375f : 1.0f;
 }
 
 // Rounds four half values (|v| < 448) to E4M3.
@@ -83,13 +90,23 @@ static inline half4 tm_decode_pmcgx2(uint w0, uint w1) {
     return tm_round_e4m3_4(as_type<half4>(x) + as_type<half4>(y).yxwz);
 }
 
-static inline half4 tm_decode_pmul1x2(uint w0, uint w1) {
+// Crossed byte sums of two pmul1x pairs, in pair order.
+static inline uint4 tm_pmul1x_sums(uint w0, uint w1) {
     uint2 w = uint2(w0, w1);
     uint2 x1 = w * TM_PMUL1X_1;
     uint2 x2 = w * TM_PMUL1X_2;
     uint2 s0 = (x1 & 255u) + ((x1 >> 8u) & 255u) + ((x2 >> 16u) & 255u) + (x2 >> 24u);
     uint2 s1 = ((x1 >> 16u) & 255u) + (x1 >> 24u) + (x2 & 255u) + ((x2 >> 8u) & 255u);
-    uint4 s = uint4(s0.x, s1.x, s0.y, s1.y);
+    return uint4(s0.x, s1.x, s0.y, s1.y);
+}
+
+// Two pmul1x-f16 pairs as `(sum - 510) / 128`, exact in half.
+static inline half4 tm_decode_pmul1x_f16_2(uint w0, uint w1) {
+    return (half4(tm_pmul1x_sums(w0, w1)) - 510.0h) * 0.0078125h;
+}
+
+static inline half4 tm_decode_pmul1x2(uint w0, uint w1) {
+    uint4 s = tm_pmul1x_sums(w0, w1);
     half4 sc = half4(as_type<half>(ushort(0x1EEEu)));
     half4 of = half4(as_type<half>(ushort(0xC931u)));
     return tm_round_e4m3_4(fma(half4(1024u + s), sc, of));
@@ -98,6 +115,7 @@ static inline half4 tm_decode_pmul1x2(uint w0, uint w1) {
 template <uint BOOK>
 static inline half4 tm_decode_pair2(uint w0, uint w1) {
     if constexpr (BOOK == TM_BOOK_PMUL1X) return tm_decode_pmul1x2(w0, w1);
+    if constexpr (BOOK == TM_BOOK_PMUL1X_F16) return tm_decode_pmul1x_f16_2(w0, w1);
     return tm_decode_pmcgx2(w0, w1);
 }
 
@@ -619,6 +637,8 @@ static inline void tm_decM_swiz_body(
         acc0[r] += simd_shuffle_xor(acc0[r], ushort(2u));
         acc1[r] += simd_shuffle_xor(acc1[r], ushort(1u));
         acc1[r] += simd_shuffle_xor(acc1[r], ushort(2u));
+        acc0[r] *= tm_book_scale<BOOK>();
+        acc1[r] *= tm_book_scale<BOOK>();
     }
 
     uint lcol = (simd << 4u) + cc;
@@ -766,7 +786,7 @@ static inline void tm_pf_dense_body(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         uint r = tm * 8u + simd;
         if (r < nr) {
-            float4 y = tm_get4(os + simd * 128u + (lane << 2u));
+            float4 y = tm_get4(os + simd * 128u + (lane << 2u)) * tm_book_scale<BOOK>();
             if (turn_out) y = tm_turn_out(y, sc, lane);
             *(device float4 *)(out + ulong(r0 + r) * n + base) = y;
         }
@@ -863,6 +883,8 @@ TM_PF_DEF(tm_pmcgx_k4_pf64, 4u, TM_BOOK_PMCGX, 8u, true)
             TM_DISPATCH_K_DM(TM_BOOK_PMCGX, M##u)                                            \
         } else if (book == TM_BOOK_PMUL1X) {                                                 \
             TM_DISPATCH_K_DM(TM_BOOK_PMUL1X, M##u)                                           \
+        } else if (book == TM_BOOK_PMUL1X_F16) {                                             \
+            TM_DISPATCH_K_DM(TM_BOOK_PMUL1X_F16, M##u)                                       \
         } else if (book == TM_BOOK_MUL1) {                                                   \
             TM_DISPATCH_K_DM(TM_BOOK_MUL1, M##u)                                             \
         } else {                                                                             \
@@ -899,6 +921,8 @@ TM_GEN_DM(8)
             TM_DISPATCH_PF(TM_BOOK_PMCGX, TM, HI)                                            \
         } else if (book == TM_BOOK_PMUL1X) {                                                 \
             TM_DISPATCH_PF(TM_BOOK_PMUL1X, TM, HI)                                           \
+        } else if (book == TM_BOOK_PMUL1X_F16) {                                             \
+            TM_DISPATCH_PF(TM_BOOK_PMUL1X_F16, TM, HI)                                       \
         } else if (book == TM_BOOK_MUL1) {                                                   \
             TM_DISPATCH_PF(TM_BOOK_MUL1, TM, HI)                                             \
         } else {                                                                             \

@@ -97,7 +97,8 @@ static inline void tm_pickmix_tx_body(
         uint r_end = min(TM_TX_OUT_ROWS, nr - r_off);
         for (uint r = simd; r < r_end; r += 4u) {
             uint rr_idx = row_ids[r_off + r];
-            float4 y = tm_turn_out(tm_get4(os + r * 128u + (lane << 2u)), sv_sc, lane);
+            float4 y = tm_get4(os + r * 128u + (lane << 2u)) * tm_book_scale<BOOK>();
+            y = tm_turn_out(y, sv_sc, lane);
             if (post == 1u) {
                 y *= *(device const float4 *)(extra + base);
             } else if (post == 2u) {
@@ -134,6 +135,7 @@ static inline void tm_pickmix_tx_body(
 TM_PICKTX_KERNEL(tm_picktx_mul1_t, TM_BOOK_MUL1)
 TM_PICKTX_KERNEL(tm_picktx_pmcgx_t, TM_BOOK_PMCGX)
 TM_PICKTX_KERNEL(tm_picktx_pmul1x_t, TM_BOOK_PMUL1X)
+TM_PICKTX_KERNEL(tm_picktx_pmul1xf16_t, TM_BOOK_PMUL1X_F16)
 
 // Rotates each tile's rows once into half, zeros past `nr`.
 kernel void tm_pick_turn_x(

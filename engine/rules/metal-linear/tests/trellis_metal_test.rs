@@ -108,6 +108,9 @@ fn metal_trellis_matches_cpu() {
         ("trellis_k4_pmul1x", 4, 0, &[1, 12, 40]),
         ("trellis_k3", 3, 0, &[1, 6, 12, 40]),
         ("trellis_k2_mul1", 2, 1, &[1, 4, 24]),
+        ("trellis_k2_pmul1x_f16", 2, 1, &[1, 3, 24]),
+        ("trellis_k3_pmul1x_f16", 3, 2, &[2, 12]),
+        ("trellis_k4_pmul1x_f16", 4, 0, &[1, 8, 40]),
     ];
 
     for &(form_name, bits, mode, row_counts) in cases {
@@ -140,10 +143,18 @@ fn metal_trellis_matches_cpu() {
             runner.load_weight(1, &Weight::Floats(su.clone())).unwrap();
             runner.load_weight(2, &Weight::Floats(sv.clone())).unwrap();
             let got = runner.run(&[x.view()]).unwrap().remove(0);
-            let cos = cosine_f32(got.floats().unwrap(), want[0].floats().unwrap());
+            let (got, want) = (got.floats().unwrap(), want[0].floats().unwrap());
+            let cos = cosine_f32(got, want);
             assert!(
                 cos > 0.999,
                 "{form_name} mode={mode} m={rows}: cosine {cos}"
+            );
+            // Cosine misses a wrong overall scale.
+            let norm = |v: &[f32]| v.iter().map(|a| a * a).sum::<f32>().sqrt();
+            let ratio = norm(got) / norm(want);
+            assert!(
+                (ratio - 1.0).abs() < 1e-2,
+                "{form_name} mode={mode} m={rows}: norm ratio {ratio}"
             );
         }
     }

@@ -8,7 +8,7 @@ use tessera_lower::Backend;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::sites::{Coded, Unscaled, group_launch, group_load};
 use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Tree};
-use tessera_mem::trellis::{parse_form, parse_mix_form};
+use tessera_mem::trellis::{MUL1_F16_BOOK, parse_form, parse_form_half, parse_mix_form};
 
 pub(crate) const BLOCK: usize = 128;
 pub(crate) const THREADS: usize = 256;
@@ -27,6 +27,21 @@ const GROUP_SMEM: usize = (2 * (MAX_GROUP_EXPERTS + 1) + 18) * 4;
 const GRP_BM: usize = 4;
 const GRP_SMEM: usize = 8 * BLOCK * 4 + GRP_BM * 4;
 pub(crate) const GUESS: f64 = 2.0e-11;
+/// The pmul1x-f16 book, decoded as integers and scaled once.
+const PMUL1X_F16: u32 = 3;
+
+/// `parse_form`'s forms plus whole-width 2-, 3- and 4-bit pmul1x-f16.
+fn metal_form(name: &str) -> Option<(u32, u32)> {
+    parse_form(name).or_else(|| match parse_form_half(name)? {
+        (k2 @ (4 | 6 | 8), PMUL1X_F16) => Some((k2 / 2, PMUL1X_F16)),
+        _ => None,
+    })
+}
+
+/// Books with dedicated rotated kernels: mul1 and the pair books.
+fn fast_book(book: u32) -> bool {
+    matches!(book, 1 | 2 | PMUL1X_F16 | 4)
+}
 
 tessera_registry::knob_table! {
     kernel "trellis_metal" as TrellisTune;
@@ -607,7 +622,7 @@ fn eval_unscaled_rotated(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String
     if node.form.name() != "f32" {
         return Some(Err(format!("output form {}", node.form.name())));
     }
-    let Some((bits, book)) = parse_form(form.name()) else {
+    let Some((bits, book)) = metal_form(form.name()) else {
         return Some(Err(format!("unsupported trellis form {}", form.name())));
     };
     let [n, k] = tree.node(w).shape[..] else {
@@ -650,8 +665,14 @@ fn eval_unscaled_rotated(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String
 }
 
 fn eval_metal(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
-    if let Some(res) = Dense::find(tree, at, BLOCK) {
-        return Some(res.map(|d| drafts(&d, tree)));
+    if let Some(res) = Dense::find_half(tree, at, BLOCK, false) {
+        return Some(res.and_then(|d| {
+            // Half widths and mul1-f16 have no Metal decoder.
+            if d.k2 % 2 == 1 || d.k2 > 8 || d.book == MUL1_F16_BOOK {
+                return Err(format!("unsupported trellis form {}", d.form.name()));
+            }
+            Ok(drafts(&d, tree))
+        }));
     }
     eval_unscaled_rotated(tree, at)
 }
@@ -755,7 +776,7 @@ fn picked_pf_accepts(p: &PickedTrellisPfMetal, input: usize, form: &dyn Stored) 
 }
 
 fn picked_pf_fast(p: &PickedTrellisPfMetal) -> bool {
-    matches!(p.book, 1 | 2 | 4) && p.site.turned
+    fast_book(p.book) && p.site.turned
 }
 
 fn picked_pf_entry(p: &PickedTrellisPfMetal) -> &'static str {
@@ -763,13 +784,16 @@ fn picked_pf_entry(p: &PickedTrellisPfMetal) -> &'static str {
         (true, 1, GRP_BM) => "tm_pickgrp_mul1_t",
         (true, 2, GRP_BM) => "tm_pickgrp_pmcgx_t",
         (true, 4, GRP_BM) => "tm_pickgrp_pmul1x_t",
+        (true, PMUL1X_F16, GRP_BM) => "tm_pickgrp_pmul1xf16_t",
         (_, _, GRP_BM) => "tm_pickgrp_gen",
         (true, 1, 16) => "tm_pickmix_pf16_mul1_t",
         (true, 2, 16) => "tm_pickmix_pf16_pmcgx_t",
         (true, 4, 16) => "tm_pickmix_pf16_pmul1x_t",
+        (true, PMUL1X_F16, 16) => "tm_pickmix_pf16_pmul1xf16_t",
         (true, 1, _) => "tm_pickmix_pf32_mul1_t",
         (true, 2, _) => "tm_pickmix_pf32_pmcgx_t",
         (true, 4, _) => "tm_pickmix_pf32_pmul1x_t",
+        (true, PMUL1X_F16, _) => "tm_pickmix_pf32_pmul1xf16_t",
         (_, _, 16) => "tm_pick_pf16_gen",
         _ => "tm_pick_pf32_gen",
     }
@@ -877,7 +901,7 @@ fn propose_picked(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
     let name = site.form.name();
     let mixed = parse_mix_form(name).map(|book| (0, book));
-    let (bits, book) = parse_form(name).or(mixed)?;
+    let (bits, book) = metal_form(name).or(mixed)?;
     let tune = PickedTune::at(&tree.knobs, tessera_lower::plan_target(tree, site.rows));
     if site.count <= MAX_GROUP_EXPERTS && site.rows >= tune.group_min_rows() {
         let pf_min = tune.pf_min_rows();
@@ -912,12 +936,12 @@ fn propose_picked(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             Draft::new(group, [Read::Node(reads[2])], meta_len),
             Draft::new(grouped, grouped_reads, site.rows * site.n),
         ];
-        if prefill && matches!(book, 1 | 2 | 4) && site.turned {
+        if prefill && fast_book(book) && site.turned {
             drafts.extend(tensor_way(site, &node_reads, (bits, book)));
         }
         return Some(drafts);
     }
-    if site.turned && matches!(book, 1 | 2 | 4) {
+    if site.turned && fast_book(book) {
         let cfg = SplitConfig {
             splits: tune.dec_splits(),
             goal: tune.dec_split_goal(),

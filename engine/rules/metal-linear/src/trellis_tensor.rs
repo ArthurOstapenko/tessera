@@ -116,6 +116,7 @@ fn turn_launches(t: &PickTurn, step: &Step) -> Vec<Launch> {
     order = Order::PerConfig,
     source = source(match self.book {
         1 => "tm_picktx_mul1_t",
+        3 => "tm_picktx_pmul1xf16_t",
         4 => "tm_picktx_pmul1x_t",
         _ => "tm_picktx_pmcgx_t",
     }),
