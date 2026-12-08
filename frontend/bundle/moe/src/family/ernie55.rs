@@ -20,14 +20,10 @@ const HCA_COS: &str = "__ernie55.hca_cos";
 const HCA_SIN: &str = "__ernie55.hca_sin";
 
 fn needs_transpose(s: &Slice) -> bool {
-    let is_hc = s.name.ends_with(".mapping_proj.weight")
+    let hc = s.name.ends_with(".mapping_proj.weight")
         || s.name.ends_with(".hc_head_fn")
         || s.name.ends_with(".vha_postmix_U");
-    is_hc && s.shape.len() == 2 && s.shape[0] > s.shape[1]
-}
-
-fn is_route_scale(s: &Slice) -> bool {
-    s.name.ends_with(".routed_scaling_factor_param") && s.shape.len() == 1
+    hc && s.shape.len() == 2 && s.shape[0] > s.shape[1]
 }
 
 fn elem_bytes(name: &str, stored: Stored) -> Read<usize> {
@@ -35,7 +31,7 @@ fn elem_bytes(name: &str, stored: Stored) -> Read<usize> {
         Stored::Form(f) if f.name() == "f32" => Ok(4),
         Stored::Form(f) if matches!(f.name(), "bf16" | "f16") => Ok(2),
         _ => Err(tessera_checkpoint::Error::DType(format!(
-            "{name}: cannot transpose packed mHC tensor"
+            "{name}: packed mHC"
         ))),
     }
 }
@@ -64,27 +60,24 @@ pub(crate) struct ErnieOffer {
 }
 
 impl ErnieOffer {
-    pub(crate) fn new(inner: Box<dyn Offer>) -> Self {
+    pub(crate) fn with_rope(inner: Box<dyn Offer>, cfg: &Config) -> Self {
         let transposed = inner
             .slices()
             .into_iter()
             .filter(needs_transpose)
             .map(|s| (s.name, (s.shape[0], s.shape[1], s.stored)))
             .collect();
+        let [cos, sin] = hca_rope_tables(cfg);
+        let shape = vec![cfg.stack.max_context as usize, (cfg.rope / 2) as usize];
+        let synthetic = HashMap::from([
+            (HCA_COS.into(), (shape.clone(), cos)),
+            (HCA_SIN.into(), (shape, sin)),
+        ]);
         Self {
             inner,
             transposed,
-            synthetic: HashMap::new(),
+            synthetic,
         }
-    }
-
-    pub(crate) fn with_rope(inner: Box<dyn Offer>, cfg: &Config) -> Self {
-        let mut offer = Self::new(inner);
-        let [cos, sin] = hca_rope_tables(cfg);
-        let shape = vec![cfg.stack.max_context as usize, (cfg.rope / 2) as usize];
-        offer.synthetic.insert(HCA_COS.into(), (shape.clone(), cos));
-        offer.synthetic.insert(HCA_SIN.into(), (shape, sin));
-        offer
     }
 
     fn is_virtual(&self, name: &str) -> bool {
@@ -92,9 +85,21 @@ impl ErnieOffer {
     }
 
     fn no_slice(name: &str) -> tessera_checkpoint::Error {
-        tessera_checkpoint::Error::DType(format!(
-            "{name}: sliced read of virtual or transposed tensor unsupported"
-        ))
+        tessera_checkpoint::Error::DType(format!("{name}: sliced read unsupported"))
+    }
+
+    fn row_range(
+        name: &str,
+        (first, count): (usize, usize),
+        stride: usize,
+        len: usize,
+    ) -> Read<(usize, usize)> {
+        let lo = first.checked_mul(stride);
+        let hi = first.checked_add(count).and_then(|e| e.checked_mul(stride));
+        match (lo, hi) {
+            (Some(lo), Some(hi)) if hi <= len => Ok((lo, hi)),
+            _ => Err(Self::no_slice(name)),
+        }
     }
 }
 
@@ -136,7 +141,7 @@ impl Offer for ErnieOffer {
             .map(|mut s| {
                 if let Some(&(r, c, _)) = self.transposed.get(&s.name) {
                     s.shape = vec![c, r];
-                } else if is_route_scale(&s) {
+                } else if s.name.ends_with(".routed_scaling_factor_param") && s.shape.len() == 1 {
                     s.shape = vec![s.shape[0], 1];
                 }
                 s
@@ -191,32 +196,18 @@ impl Offer for ErnieOffer {
             .flatten()
     }
 
-    fn packed_rows(&self, name: &str, (first, count): (usize, usize)) -> Read<Vec<u8>> {
-        let Some(end) = first.checked_add(count) else {
-            return Err(Self::no_slice(name));
-        };
+    fn packed_rows(&self, name: &str, rows: (usize, usize)) -> Read<Vec<u8>> {
         if let Some((shape, v)) = self.synthetic.get(name) {
-            let cols = shape[1];
-            let (Some(lo), Some(hi)) = (first.checked_mul(cols), end.checked_mul(cols)) else {
-                return Err(Self::no_slice(name));
-            };
-            if hi > v.len() {
-                return Err(Self::no_slice(name));
-            }
+            let (lo, hi) = Self::row_range(name, rows, shape[1], v.len())?;
             return Ok(f32_bytes(&v[lo..hi]));
         }
         if let Some(&(orig_rows, _, stored)) = self.transposed.get(name) {
             let full = self.packed(name)?;
             let stride = orig_rows * elem_bytes(name, stored)?;
-            let (Some(lo), Some(hi)) = (first.checked_mul(stride), end.checked_mul(stride)) else {
-                return Err(Self::no_slice(name));
-            };
-            if hi > full.len() {
-                return Err(Self::no_slice(name));
-            }
+            let (lo, hi) = Self::row_range(name, rows, stride, full.len())?;
             return Ok(full[lo..hi].to_vec());
         }
-        self.inner.packed_rows(name, (first, count))
+        self.inner.packed_rows(name, rows)
     }
 
     fn notes(&self) -> Vec<String> {
@@ -270,7 +261,7 @@ const FAMILY: Family<Config> = Family {
         program::<RotatedMoe>,
         stepper::<RotatedMoe>,
     ],
-    part_context: 127,
+    part_context: 4096,
 };
 
 tessera_bundle_core::arch!(
@@ -342,43 +333,40 @@ struct HfErnie {
 /// Parses an ERNIE 5.5 Flash `config.json`.
 pub(crate) fn parse_config(json: &str, [seqs, context]: [u64; 2]) -> Result<Config> {
     let h: HfErnie = serde_json::from_str(json)?;
-    let n_layers = h.num_hidden_layers as usize;
-    let n_mtp = h.num_nextn_predict_layers.unwrap_or(0) as usize;
-    if n_layers == 0
-        || (h.compress_ratios.len() != n_layers && h.compress_ratios.len() != n_layers + n_mtp)
-    {
+    let (n, n_mtp) = (
+        h.num_hidden_layers as usize,
+        h.num_nextn_predict_layers.unwrap_or(0) as usize,
+    );
+    if n == 0 || ![n, n + n_mtp].contains(&h.compress_ratios.len()) {
         return Err(format!(
-            "compress_ratios len {} != num_hidden_layers {} (+ {} mtp)",
-            h.compress_ratios.len(),
-            n_layers,
-            n_mtp
+            "compress_ratios len {} != {n} (+ {n_mtp} mtp)",
+            h.compress_ratios.len()
         )
         .into());
     }
-    let layers: Vec<Mixing> = h.compress_ratios[..n_layers]
+    let ratios = &h.compress_ratios[..n];
+    let layers: Vec<_> = ratios
         .iter()
         .map(|&r| if r <= 0 { Mixing::Mla } else { Mixing::Hca })
         .collect();
-    let sliding_window = h.sliding_window.unwrap_or(128);
-    let min_compress = h.compress_ratios[..n_layers]
+    let hca_r: HashSet<u64> = ratios
         .iter()
-        .copied()
-        .filter(|&r| r > 0)
-        .min()
-        .map(|r| r as u64);
-    if let Some(ratio) = min_compress
-        && context >= ratio
-    {
-        return Err(
-            format!("HCA context {context} >= compress_ratio {ratio} without compressor").into(),
-        );
+        .filter(|&&r| r > 0)
+        .map(|&r| r as u64)
+        .collect();
+    if hca_r.len() > 1 {
+        return Err(format!("non-uniform HCA compress_ratios: {hca_r:?}").into());
     }
+    let compress_ratio = hca_r.into_iter().next().unwrap_or(128);
     let hca_yarn = h.rope_scaling.as_ref().and_then(|rs| {
-        let is_yarn = h.hca_rope_type.as_deref() == Some("yarn")
-            || rs.kind.as_deref() == Some("yarn")
-            || rs.rope_type.as_deref() == Some("yarn");
+        let yarn = [
+            h.hca_rope_type.as_deref(),
+            rs.kind.as_deref(),
+            rs.rope_type.as_deref(),
+        ]
+        .contains(&Some("yarn"));
         let factor = rs.factor.unwrap_or(1.0);
-        (is_yarn && factor > 1.0).then_some(Yarn {
+        (yarn && factor > 1.0).then_some(Yarn {
             factor,
             original_max_position: rs.original_max_position_embeddings.unwrap_or(65_536),
             beta_fast: rs.beta_fast.unwrap_or(32.0),
@@ -390,7 +378,7 @@ pub(crate) fn parse_config(json: &str, [seqs, context]: [u64; 2]) -> Result<Conf
         .zip(h.index_head_dim)
         .zip(h.index_topk)
         .map(|((heads, dim), keep)| Index { heads, dim, keep });
-    let sizes = [
+    let sz = [
         h.vocab_size,
         h.hidden_size,
         h.num_hidden_layers,
@@ -399,7 +387,7 @@ pub(crate) fn parse_config(json: &str, [seqs, context]: [u64; 2]) -> Result<Conf
         h.moe_intermediate_size,
     ];
     Ok(Config {
-        stack: Stack::sized(sizes, seqs, context),
+        stack: Stack::sized(sz, seqs, context),
         dense_layers: h.first_k_dense_replace.unwrap_or(1),
         dense_ffn: h.intermediate_size,
         shared_ffn: h.n_shared_experts.unwrap_or(1) * h.moe_intermediate_size,
@@ -412,7 +400,8 @@ pub(crate) fn parse_config(json: &str, [seqs, context]: [u64; 2]) -> Result<Conf
         o_groups: h.o_groups,
         o_rank: h.o_lora_rank,
         vha_rank: h.vha_rank.unwrap_or(16),
-        sliding_window,
+        compress_ratio,
+        sliding_window: h.sliding_window.unwrap_or(128),
         hca_rope_theta: h.compress_rope_theta.unwrap_or(160_000.0),
         hca_yarn,
         mla_heads: h.hybrid_mla_num_attention_heads,
@@ -433,7 +422,11 @@ pub(crate) fn parse_config(json: &str, [seqs, context]: [u64; 2]) -> Result<Conf
     })
 }
 
-const HCA: &str = "kv_proj=linear_kv_proj kv_norm=kv_layernorm sinks=core_attention.attn_sink q_down=linear_q_down_proj q_norm=q_layernorm q_up=linear_q_up_proj gate=gate_proj vha_u=vha_postmix_U vha_v=vha_postmix_V o_group=linear_o_group_proj o=o_proj";
+const HCA: &str = "kv_proj=linear_kv_proj kv_norm=kv_layernorm sinks=core_attention.attn_sink \
+    comp_kv=core_attention.compressor.linear_wkv comp_gate=core_attention.compressor.linear_wgate \
+    comp_ape=core_attention.compressor.ape comp_norm=core_attention.compressor.norm \
+    q_down=linear_q_down_proj q_norm=q_layernorm q_up=linear_q_up_proj gate=gate_proj \
+    vha_u=vha_postmix_U vha_v=vha_postmix_V o_group=linear_o_group_proj o=o_proj";
 const MHC: &str = "mapping_proj alpha_pre alpha_post alpha_res bias";
 const MLA: &str = "sinks=core_attention.softmax_offset vha_u=vha_postmix_U vha_v=vha_postmix_V gate=gate_proj o=o_proj q_a=q_a_proj q_norm=q_a_layernorm q_b=q_b_proj kv_a=kv_a_proj_with_mqa kv_norm=kv_a_layernorm kv_b=kv_b_proj";
 const MOE_FIELDS: &str = "router=gate router_1=gate.weight_1 router_bias=e_score_correction_bias route_scale=gate.routed_scaling_factor_param down_proj=fc1_latent_proj routed_norm=latent_norm up_proj=fc2_latent_proj";
@@ -517,12 +510,12 @@ pub(crate) fn rules_with(c: &Config, rotated: bool, mlp_shared: &HashSet<usize>)
         if (l as u64) < c.dense_layers {
             push_rules(&mut r, &format!("{p}.dense"), &format!("{at}.mlp"), MLP);
         } else {
-            let shared_root = if mlp_shared.contains(&l) {
+            let root = if mlp_shared.contains(&l) {
                 "mlp"
             } else {
                 "block_sparse_moe"
             };
-            push_moe_rules(&mut r, &p, &at, rotated, shared_root);
+            push_moe_rules(&mut r, &p, &at, rotated, root);
         }
     }
     r

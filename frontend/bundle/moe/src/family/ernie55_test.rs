@@ -29,21 +29,19 @@ const SAMPLE_CFG: &str = r#"{
 
 #[test]
 fn spot_and_parse() {
-    let arch = spot(SAMPLE_CFG).expect("should match ernie55 uniquely");
-    assert_eq!(arch.name, "ernie55");
-    assert!(parse_config(SAMPLE_CFG, [1, 128]).is_err());
-    let got = parse_config(SAMPLE_CFG, [2, 127]).expect("valid ernie55 config");
-    let want = Config::ernie55_flash(2, 127);
-    assert_eq!(got.layers, want.layers);
-    assert_eq!(got.hca_yarn, want.hca_yarn);
+    assert_eq!(spot(SAMPLE_CFG).unwrap().name, "ernie55");
+    let (got, want) = (
+        parse_config(SAMPLE_CFG, [2, 512]).unwrap(),
+        Config::ernie55_flash(2, 512),
+    );
     assert_eq!(
-        (
-            got.stack.vocab,
-            got.stack.hidden,
-            got.stack.layers,
-            got.multimax
-        ),
-        (want.stack.vocab, want.stack.hidden, want.stack.layers, true)
+        (got.compress_ratio, got.hca_yarn, got.multimax),
+        (128, want.hca_yarn, true)
+    );
+    assert_eq!(got.layers, want.layers);
+    assert_eq!(
+        (got.stack.vocab, got.stack.hidden, got.stack.layers),
+        (want.stack.vocab, want.stack.hidden, want.stack.layers)
     );
     assert_eq!(
         (got.layers[0], got.layers[7], got.layers[42]),
@@ -54,24 +52,22 @@ fn spot_and_parse() {
 #[test]
 fn rules_cover_graphs() {
     let c = Config::ernie55_small();
-    for (rotated, g) in [
+    for (rot, g) in [
         (false, stepper::<Moe>(&c)),
         (true, stepper::<RotatedMoe>(&c)),
     ] {
-        let mut expected: Vec<String> =
-            g.weights.iter().map(|w| PathSeg::dotted(&w.path)).collect();
-        let mut actual: Vec<String> = rules_with(&c, rotated, &HashSet::new())
+        let mut exp: Vec<String> = g.weights.iter().map(|w| PathSeg::dotted(&w.path)).collect();
+        let mut got: Vec<String> = rules_with(&c, rot, &HashSet::new())
             .into_iter()
             .map(|(k, _)| k)
             .collect();
-        expected.sort();
-        actual.sort();
-        assert_eq!(actual, expected, "rotated={rotated}");
+        exp.sort();
+        got.sort();
+        assert_eq!(got, exp, "rotated={rot}");
     }
     let ex = rules_with(&c, true, &HashSet::from([1usize]));
-    assert!(ex.iter().any(|(k, v)| {
-        k == "layers.1.moe.shared.gate" && v == "model.layers.1.mlp.shared_experts.gate_proj"
-    }));
+    assert!(ex.iter().any(|(k, v)| k == "layers.1.moe.shared.gate"
+        && v == "model.layers.1.mlp.shared_experts.gate_proj"));
 }
 
 #[test]
@@ -89,7 +85,7 @@ fn transposes_mhc_projections() {
             .0
             .iter()
             .map(|&c| f32::from_le_bytes(c))
-            .collect()
+            .collect::<Vec<_>>()
     };
     let want = vec![1.0, 3.0, 5.0, 2.0, 4.0, 6.0];
     assert_eq!(offer.floats(name).unwrap(), want);

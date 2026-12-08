@@ -659,6 +659,11 @@ fn run_on(
                         crate::ssm::ssm_rows(&num, a, st.0, st.1)
                     })?
                 }
+                Op::Hca(h) if h.state.is_some() => {
+                    state_op(g, &sizes, parts, store, &outs, r, n, h.state, |s| {
+                        crate::hca::hca_rows(*h, &args, s.1)
+                    })?
+                }
                 Op::GroupIndex(gi) if gi.raw_state.is_some() => {
                     if r > 0 && n.ty.placement == Placement::Replicated {
                         outs[0].clone()
@@ -937,6 +942,7 @@ impl Context<'_> {
                     args[0], args[1], args[2], args[3], args[4], args[5], args[6],
                 ],
             ),
+            Op::Hca(h) => crate::hca::hca(*h, args),
             Op::Qsa(q) if q.ragged => {
                 let mrope = q.mrope_arg().map(|i| args[i]);
                 qsa::qsa_rows(q, [args[0], args[1], args[2]], [args[3], args[4]], mrope)

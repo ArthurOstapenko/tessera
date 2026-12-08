@@ -1,7 +1,7 @@
 //! Ops: one table row each, with their facts.
 
 use crate::dims::{DimExpr, Shape};
-use crate::node::{Attend, Conv, Delta, GroupIndex, Mask, Qsa, Row, Select, Ssm, View};
+use crate::node::{Attend, Conv, Delta, GroupIndex, Hca, Mask, Qsa, Row, Select, Ssm, View};
 use crate::stages::{Pin, Stage};
 use crate::types::DType;
 use serde::{Deserialize, Serialize};
@@ -110,6 +110,13 @@ ops! {
         state: gi.raw_state,
         pin: Pin::Attention,
     }
+    /// Hierarchical compressed attention (block compressor + SWA + sinks).
+    Hca(h: Hca) => {
+        args: 9 + 2 * usize::from(h.state.is_some()),
+        reduces: true,
+        state: h.state,
+        pin: Pin::Attention,
+    }
     /// Scores `[.., Queries, Keys]`. Unseen keys become negative infinity.
     Mask(m: Mask) => {}
     /// Appends rows to kept rows. The result holds all.
@@ -183,7 +190,8 @@ impl Op {
             | Op::Cast(_)
             | Op::Mean(_)
             | Op::Mix(_)
-            | Op::GroupIndex(_) => self.clone(),
+            | Op::GroupIndex(_)
+            | Op::Hca(_) => self.clone(),
         }
     }
 }

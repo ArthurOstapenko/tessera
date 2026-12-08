@@ -90,6 +90,7 @@ tessera-overlay = { path = "frontend/overlay" }
 tessera-rocm-kernels = { path = "engine/rules/rocm-kernels" }
 tessera-rocm-linear = { path = "engine/rules/rocm-linear" }
 tessera-attention = { path = "engine/rules/attention" }
+tessera-hca = { path = "engine/rules/hca" }
 tessera-rules = { path = "engine/rules/rules" }
 tessera-rule-cases = { path = "engine/rules/cases" }
 tessera-registry = { path = "engine/plan/registry" }
