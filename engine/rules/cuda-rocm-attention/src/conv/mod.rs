@@ -57,20 +57,28 @@ fn io_matches(io_bf16: bool, form: &dyn Stored) -> bool {
     form_bf16(form) == Some(io_bf16)
 }
 
-fn pick_entry(multi: bool, commit: bool, bf16: bool, rms: bool, io_bf16: bool) -> &'static str {
-    let pair = match (multi, commit, rms, bf16) {
-        (false, true, _, _) => ["cf_row1_commit", "cf_row1_commit_io"],
-        (false, false, false, false) => ["cf_row1_silu_f32", "cf_row1_silu_f32_io"],
-        (false, false, false, true) => ["cf_row1_silu_bf16", "cf_row1_silu_bf16_io"],
-        (false, false, true, false) => ["cf_row1_rms_f32", "cf_row1_rms_f32_io"],
-        (false, false, true, true) => ["cf_row1_rms_bf16", "cf_row1_rms_bf16_io"],
-        (true, true, _, _) => ["cf_rows_commit", "cf_rows_commit_io"],
-        (true, false, false, false) => ["cf_rows_silu_f32", "cf_rows_silu_f32_io"],
-        (true, false, false, true) => ["cf_rows_silu_bf16", "cf_rows_silu_bf16_io"],
-        (true, false, true, false) => ["cf_rows_rms_f32", "cf_rows_rms_f32_io"],
-        (true, false, true, true) => ["cf_rows_rms_bf16", "cf_rows_rms_bf16_io"],
+fn bias_mode(form: Option<&'static dyn Stored>) -> usize {
+    form.map_or(0, |f| if f.name() == "bf16" { 2 } else { 1 })
+}
+
+fn pick_entry(m: bool, commit: bool, bf16: bool, rms: bool, io: bool, bias: bool) -> &'static str {
+    let pair = match (m, commit, bias, rms, bf16) {
+        (false, true, _, _, _) => ["cf_row1_commit", "cf_row1_commit_io"],
+        (true, true, _, _, _) => ["cf_rows_commit", "cf_rows_commit_io"],
+        (false, false, false, false, false) => ["cf_row1_silu_f32", "cf_row1_silu_f32_io"],
+        (false, false, false, false, true) => ["cf_row1_silu_bf16", "cf_row1_silu_bf16_io"],
+        (false, false, false, true, false) => ["cf_row1_rms_f32", "cf_row1_rms_f32_io"],
+        (false, false, false, true, true) => ["cf_row1_rms_bf16", "cf_row1_rms_bf16_io"],
+        (true, false, false, false, false) => ["cf_rows_silu_f32", "cf_rows_silu_f32_io"],
+        (true, false, false, false, true) => ["cf_rows_silu_bf16", "cf_rows_silu_bf16_io"],
+        (true, false, false, true, false) => ["cf_rows_rms_f32", "cf_rows_rms_f32_io"],
+        (true, false, false, true, true) => ["cf_rows_rms_bf16", "cf_rows_rms_bf16_io"],
+        (false, false, true, _, false) => ["cf_row1_bsilu_f32", "cf_row1_bsilu_f32_io"],
+        (false, false, true, _, true) => ["cf_row1_bsilu_bf16", "cf_row1_bsilu_bf16_io"],
+        (true, false, true, _, false) => ["cf_rows_bsilu_f32", "cf_rows_bsilu_f32_io"],
+        (true, false, true, _, true) => ["cf_rows_bsilu_bf16", "cf_rows_bsilu_bf16_io"],
     };
-    pair[usize::from(io_bf16)]
+    pair[usize::from(io)]
 }
 
 /// Multi-row launches run one CTA row per slot.
@@ -137,7 +145,8 @@ fn walk_load(blocks: usize, rows: Extent, seqs: usize, reads: Vec<f64>, written:
     load = fused_load,
     load_key = load_key((
         self.keeping == Keeping::Commits, self.seqs, self.rows, self.width, self.taps,
-        self.dilation, self.rms_dim, self.w_form.name(), self.io_bf16, self.rocm, self.bound,
+        self.dilation, self.rms_dim, self.w_form.name(), bias_mode(self.bias_form),
+        self.io_bf16, self.rocm, self.bound,
     )),
     commit = fused_commit,
 )]
@@ -152,6 +161,7 @@ struct ConvFused {
     scale: f32,
     keeping: Keeping,
     w_form: &'static dyn Stored,
+    bias_form: Option<&'static dyn Stored>,
     io_bf16: bool,
     rocm: bool,
     bound: Option<usize>,
@@ -164,6 +174,7 @@ fn fused_source(k: &ConvFused) -> Source {
         k.w_form.name() == "bf16",
         k.rms_dim > 0,
         k.io_bf16,
+        k.bias_form.is_some(),
     );
     conv_source(k.rocm, k.bound, entry)
 }
@@ -181,7 +192,8 @@ fn fused_accepts(k: &ConvFused, input: usize, form: &dyn Stored) -> bool {
         0 => io_matches(k.io_bf16, form),
         1 => form.name() == k.w_form.name(),
         2 | 3 => !form.narrow(),
-        4 => form.name() == "f32",
+        4 if k.bias_form.is_some() => k.bias_form.is_some_and(|bf| form.name() == bf.name()),
+        i if i == 4 + usize::from(k.bias_form.is_some()) => form.name() == "f32",
         _ => false,
     }
 }
@@ -215,13 +227,14 @@ fn conv_load(
 }
 
 fn fused_load(k: &ConvFused, _: usize) -> Option<Load> {
+    let b_bytes = k.bias_form.map_or(0, |f| f.bytes(k.width));
     conv_load(
         k.width.div_ceil(CHANNELS_PER_CTA),
         k.rows,
         k.seqs,
         k.width,
         (k.taps - 1) * k.dilation,
-        k.w_form.bytes(k.width * k.taps) as f64,
+        (k.w_form.bytes(k.width * k.taps) + b_bytes) as f64,
         k.io_bf16,
     )
 }
@@ -264,35 +277,69 @@ fn fused_launches(k: &ConvFused, step: &Step) -> Vec<Launch> {
             Arg::count(k.dilation),
             Arg::count(k.rms_dim),
         ]);
+        if k.bias_form.is_some() {
+            args.extend([step.read(4), Arg::count(bias_mode(k.bias_form))]);
+        }
     }
     vec![Launch { args, shape }]
 }
 
+type Bias = (T, &'static dyn Stored);
+
 struct FusedSite {
     conv: T,
+    bias: Option<Bias>,
     rms_dim: usize,
     eps: f32,
     scale: f32,
     io_bf16: bool,
 }
 
-fn match_site(tree: &Tree, at: T) -> Option<FusedSite> {
+fn unwrap_conv(tree: &Tree, u: T, io_bf16: bool, allow_bias: bool) -> Option<(T, Option<Bias>)> {
+    if matches!(tree.node(u).term, Term::Op(Op::Conv(c)) if c.state.is_some()) {
+        return Some((u, None));
+    }
+    if !allow_bias || !io_matches(io_bf16, tree.node(u).form) {
+        return None;
+    }
+    let &[a, b] = tree.inner(u, &Term::Stage(Stage::Add))? else {
+        return None;
+    };
+    for (conv, bias) in [(a, b), (b, a)] {
+        let cn = tree.node(conv);
+        if !matches!(cn.term, Term::Op(Op::Conv(c)) if c.state.is_some()) {
+            continue;
+        }
+        let bn = tree.node(bias);
+        let bf = plain(bn.form);
+        if matches!(bf.name(), "f32" | "bf16")
+            && bn.shape.len() == 1
+            && cn.shape.last() == Some(&bn.shape[0])
+        {
+            return Some((conv, Some((bias, bf))));
+        }
+    }
+    None
+}
+
+fn match_site(tree: &Tree, at: T, allow_bias: bool) -> Option<FusedSite> {
     let node = tree.node(at);
     let io_bf16 = form_bf16(node.form)?;
     let silu_conv = match (&node.term, &node.args[..]) {
-        (Term::Stage(Stage::Act(Act::Silu)), &[conv]) => Some(conv),
+        (Term::Stage(Stage::Act(Act::Silu)), &[u]) => Some(u),
         (Term::Op(Op::View(View::Reshape(_))), &[u]) if io_matches(io_bf16, tree.node(u).form) => {
             match tree.inner(u, &Term::Stage(Stage::Act(Act::Silu))) {
-                Some(&[conv]) => Some(conv),
+                Some(&[v]) => Some(v),
                 _ => return None,
             }
         }
         _ => None,
     };
-    if let Some(conv) = silu_conv {
-        let kept = matches!(tree.node(conv).term, Term::Op(Op::Conv(c)) if c.state.is_some());
-        return (kept && tree.elements(at) == tree.elements(conv)).then_some(FusedSite {
+    if let Some(u) = silu_conv {
+        let (conv, bias) = unwrap_conv(tree, u, io_bf16, allow_bias)?;
+        return (tree.elements(at) == tree.elements(conv)).then_some(FusedSite {
             conv,
+            bias,
             rms_dim: 0,
             eps: 0.0,
             scale: 1.0,
@@ -343,6 +390,7 @@ fn match_site(tree: &Tree, at: T) -> Option<FusedSite> {
     }
     Some(FusedSite {
         conv,
+        bias: None,
         rms_dim,
         eps,
         scale,
@@ -366,7 +414,8 @@ fn match_site(tree: &Tree, at: T) -> Option<FusedSite> {
     load = tri_load,
     load_key = load_key((
         self.seqs, self.rows, self.widths, self.taps, self.dilation,
-        self.rms_dims, self.w_form.name(), self.io_bf16, self.rocm, self.bound,
+        self.rms_dims, self.w_form.name(), self.bias_forms.map(bias_mode),
+        self.io_bf16, self.rocm, self.bound,
     )),
 )]
 struct ConvTri {
@@ -379,17 +428,26 @@ struct ConvTri {
     eps: [f32; 3],
     scales: [f32; 3],
     w_form: &'static dyn Stored,
+    bias_forms: [Option<&'static dyn Stored>; 3],
     io_bf16: bool,
     rocm: bool,
     bound: Option<usize>,
 }
 
+fn tri_has_bias(k: &ConvTri) -> bool {
+    k.bias_forms.iter().any(Option::is_some)
+}
+
 fn tri_source(k: &ConvTri) -> Source {
-    let pair = match (multi(k.rows), k.w_form.name() == "bf16") {
-        (false, false) => ["cf_row1_tri_f32", "cf_row1_tri_f32_io"],
-        (false, true) => ["cf_row1_tri_bf16", "cf_row1_tri_bf16_io"],
-        (true, false) => ["cf_rows_tri_f32", "cf_rows_tri_f32_io"],
-        (true, true) => ["cf_rows_tri_bf16", "cf_rows_tri_bf16_io"],
+    let pair = match (tri_has_bias(k), multi(k.rows), k.w_form.name() == "bf16") {
+        (false, false, false) => ["cf_row1_tri_f32", "cf_row1_tri_f32_io"],
+        (false, false, true) => ["cf_row1_tri_bf16", "cf_row1_tri_bf16_io"],
+        (false, true, false) => ["cf_rows_tri_f32", "cf_rows_tri_f32_io"],
+        (false, true, true) => ["cf_rows_tri_bf16", "cf_rows_tri_bf16_io"],
+        (true, false, false) => ["cf_row1_btri_f32", "cf_row1_btri_f32_io"],
+        (true, false, true) => ["cf_row1_btri_bf16", "cf_row1_btri_bf16_io"],
+        (true, true, false) => ["cf_rows_btri_f32", "cf_rows_btri_f32_io"],
+        (true, true, true) => ["cf_rows_btri_bf16", "cf_rows_btri_bf16_io"],
     };
     conv_source(k.rocm, k.bound, pair[usize::from(k.io_bf16)])
 }
@@ -400,6 +458,10 @@ fn tri_accepts(k: &ConvTri, input: usize, form: &dyn Stored) -> bool {
         3 | 6 | 9 => form.name() == k.w_form.name(),
         2 | 5 | 8 => io_matches(k.io_bf16, form),
         4 | 7 | 10 => form.name() == "f32",
+        11..=13 if tri_has_bias(k) => k.bias_forms[input - 11].map_or_else(
+            || io_matches(k.io_bf16, form),
+            |bf| form.name() == bf.name(),
+        ),
         _ => false,
     }
 }
@@ -414,13 +476,19 @@ fn tri_emits_at(k: &ConvTri, output: usize, form: &dyn Stored) -> bool {
 
 fn tri_load(k: &ConvTri, _: usize) -> Option<Load> {
     let total_w: usize = k.widths.iter().sum();
+    let b_bytes: usize = k
+        .bias_forms
+        .iter()
+        .zip(k.widths)
+        .map(|(bf, w)| bf.map_or(0, |f| f.bytes(w)))
+        .sum();
     conv_load(
         k.widths.iter().map(|w| w.div_ceil(CHANNELS_PER_CTA)).sum(),
         k.rows,
         k.seqs,
         total_w,
         (k.taps - 1) * k.dilation,
-        k.w_form.bytes(total_w * k.taps) as f64,
+        (k.w_form.bytes(total_w * k.taps) + b_bytes) as f64,
         k.io_bf16,
     )
 }
@@ -440,6 +508,12 @@ fn tri_launches(k: &ConvTri, step: &Step) -> Vec<Launch> {
     ]);
     args.extend(k.widths.into_iter().chain(k.rms_dims).map(Arg::count));
     args.extend([Arg::count(b[0]), Arg::count(b[1])]);
+    if tri_has_bias(k) {
+        let bm = bias_mode(k.bias_forms[0])
+            | (bias_mode(k.bias_forms[1]) << 2)
+            | (bias_mode(k.bias_forms[2]) << 4);
+        args.extend([step.read(11), step.read(12), step.read(13), Arg::count(bm)]);
+    }
     let shape = Shape::grid(
         (b[0] + b[1] + b[2], grid_down(k.rows, k.seqs)),
         WARP_THREADS,
@@ -451,6 +525,7 @@ struct ConvInfo {
     out: T,
     x: T,
     w: T,
+    bias: Option<Bias>,
     slots: T,
     positions: T,
     state_idx: u32,
@@ -467,7 +542,7 @@ struct ConvInfo {
 }
 
 fn match_info(tree: &Tree, at: T, rocm: bool) -> Option<ConvInfo> {
-    let site = match_site(tree, at)?;
+    let site = match_site(tree, at, rocm)?;
     let conv = tree.node(site.conv);
     let Term::Op(Op::Conv(c)) = conv.term else {
         return None;
@@ -535,6 +610,7 @@ fn match_info(tree: &Tree, at: T, rocm: bool) -> Option<ConvInfo> {
         out: at,
         x,
         w,
+        bias: site.bias,
         slots,
         positions,
         state_idx,
@@ -624,6 +700,11 @@ fn find_tri(tree: &Tree, first: &ConvInfo, rocm: bool, bound: Option<usize>) -> 
         return None;
     }
     let [s1, s2] = [sibs.remove(0), sibs.remove(0)];
+    let bias_forms = [
+        first.bias.map(|(_, f)| f),
+        s1.bias.map(|(_, f)| f),
+        s2.bias.map(|(_, f)| f),
+    ];
     let kernel = ConvTri {
         seqs: first.seqs,
         rows: first.rows,
@@ -634,6 +715,7 @@ fn find_tri(tree: &Tree, first: &ConvInfo, rocm: bool, bound: Option<usize>) -> 
         eps: [first.eps, s1.eps, s2.eps],
         scales: [first.scale, s1.scale, s2.scale],
         w_form: first.w_form,
+        bias_forms,
         io_bf16: first.io_bf16,
         rocm,
         bound,
@@ -641,6 +723,11 @@ fn find_tri(tree: &Tree, first: &ConvInfo, rocm: bool, bound: Option<usize>) -> 
     let mut reads = vec![Read::Node(first.slots), Read::Node(first.positions)];
     for s in [first, &s1, &s2] {
         reads.extend([Read::Node(s.x), Read::Node(s.w), Read::Kept(s.state_idx)]);
+    }
+    if bias_forms.iter().any(Option::is_some) {
+        for s in [first, &s1, &s2] {
+            reads.push(Read::Node(s.bias.map_or(s.x, |(b, _)| b)));
+        }
     }
     let rows = first.rows.most();
     Some(
@@ -673,17 +760,21 @@ fn propose_with(tree: &Tree, at: T, rocm: bool) -> Option<Vec<Draft>> {
         scale: info.scale,
         keeping: tree.keeping(),
         w_form: info.w_form,
+        bias_form: info.bias.map(|(_, f)| f),
         io_bf16: info.io_bf16,
         rocm,
         bound,
     };
-    let reads = vec![
+    let mut reads = vec![
         Read::Node(info.x),
         Read::Node(info.w),
         Read::Node(info.slots),
         Read::Node(info.positions),
-        Read::Kept(info.state_idx),
     ];
+    if let Some((b, _)) = info.bias {
+        reads.push(Read::Node(b));
+    }
+    reads.push(Read::Kept(info.state_idx));
     Some(vec![Draft::new(
         kernel,
         reads,

@@ -401,8 +401,16 @@ fn row1_large_scale_finite() {
     assert!(rel < 1e-5, "rel={rel:e} got={} want={}", gv[0], wv[0]);
 }
 
-fn build_tri_io(wq: u64, wk: u64, wv: u64, rms: u64, scale_in: bool, kimi: bool) -> Graph {
-    let m = Model::new(vec![Dim::bounded(Seqs, 6), Dim::bounded(Rows, 16)]);
+fn build_tri_io(
+    wq: u64,
+    wk: u64,
+    wv: u64,
+    rms: u64,
+    scale_in: bool,
+    kimi: bool,
+    bias: bool,
+) -> Graph {
+    let m = Model::new(vec![Dim::bounded(Seqs, 6), Dim::bounded(Rows, 64)]);
     let r: DimExpr = Rows.into();
     let ins = m.entry_many(
         EntryKind::Step,
@@ -414,39 +422,42 @@ fn build_tri_io(wq: u64, wk: u64, wv: u64, rms: u64, scale_in: bool, kimi: bool)
             port(Role::Positions, vec![r.clone()], DType::U32),
         ],
     );
-    let mk_w = |nm: &str, w: u64| {
-        let ty = TensorType::new(vec![w.into(), 4u64.into()], DType::F32);
-        m.weight(&[PathSeg::Field(nm.into())], ty)
+    let mk_w = |nm: &str, sh: Vec<DimExpr>| {
+        m.weight(
+            &[PathSeg::Field(nm.into())],
+            TensorType::new(sh, DType::F32),
+        )
     };
     let mk_k = |w: u64| {
-        let sh = vec![Seqs.into(), 3u64.into(), w.into()];
-        m.kept(TensorType::new(sh, DType::F32))
+        m.kept(TensorType::new(
+            vec![Seqs.into(), 3u64.into(), w.into()],
+            DType::F32,
+        ))
     };
-    let (cwq, cwk, cwv) = (mk_w("cq", wq), mk_w("ck", wk), mk_w("cv", wv));
-    let (kq, kk, kv) = (mk_k(wq), mk_k(wk), mk_k(wv));
-    let filt = |i: usize, cw: &tessera_trace::Tensor, k: &tessera_trace::Kept, w: u64| {
+    let filt = |i: usize, nm: &str, w: u64| {
+        let cw = mk_w(nm, vec![w.into(), 4u64.into()]);
+        let cb = bias.then(|| mk_w(&format!("{nm}_b"), vec![w.into()]));
+        let k = mk_k(w);
         let x = if scale_in {
             ins[i].scale(1.0)
         } else {
             ins[i].clone()
         };
+        let c = x.conv_rows_dynamic(&cw, 1, &k, [&ins[3], &ins[4]]);
+        let c = cb.as_ref().map_or(c.clone(), |b| c.add(b));
         let sh = vec![r.clone(), (w / rms).into(), rms.into()];
-        x.conv_rows_dynamic(cw, 1, k, [&ins[3], &ins[4]])
-            .act(Act::Silu)
-            .reshape(sh)
+        c.act(Act::Silu).reshape(sh)
     };
     let (eps, sc) = (1e-6 / rms as f32, (rms as f32).sqrt().recip());
-    let (q, k, v) = if kimi {
-        let (q, k, v) = (
-            filt(0, &cwq, &kq, wq),
-            filt(1, &cwk, &kk, wk),
-            filt(2, &cwv, &kv, wv),
-        );
+    let (q, k, v) = if bias {
+        (filt(0, "cq", wq), filt(1, "ck", wk), filt(2, "cv", wv))
+    } else if kimi {
+        let (q, k, v) = (filt(0, "cq", wq), filt(1, "ck", wk), filt(2, "cv", wv));
         (q.rms(eps), k.rms(eps).scale(sc), v)
     } else {
-        let q = filt(0, &cwq, &kq, wq).rms(eps);
-        let k = filt(1, &cwk, &kk, wk).rms(eps).scale(sc);
-        (q, k, filt(2, &cwv, &kv, wv))
+        let q = filt(0, "cq", wq).rms(eps);
+        let k = filt(1, "ck", wk).rms(eps).scale(sc);
+        (q, k, filt(2, "cv", wv))
     };
     let [oq, ok, ov] = [&q, &k, &v].map(|t| t.add(t));
     m.finish([&oq, &ok, &ov].map(|t| (Role::Logits, t)))
@@ -470,7 +481,7 @@ fn tri_selection() {
         (true, true, 1, true, "cf_row1_tri_bf16_io"),
         (true, true, 8, true, "cf_rows_tri_bf16_io"),
     ] {
-        let g = build_tri_io(2048, 2048, 4096, 128, io_bf, kimi);
+        let g = build_tri_io(2048, 2048, 4096, 128, io_bf, kimi, false);
         let dev = Device::default()
             .on(plat.clone())
             .pinned(io_pins(w_bf, io_bf, false));
@@ -478,24 +489,120 @@ fn tri_selection() {
         assert_eq!(cuda_entry(conv_step(&plan).kernel.source()), want);
     }
     // Kimi PEEK verify lowers via single-stream _io and commit twins.
-    let g_k = build_tri_io(2048, 2048, 4096, 128, true, true);
+    let g_k = build_tri_io(2048, 2048, 4096, 128, true, true, false);
     let d_k = Device::default()
         .on(plat)
         .pinned(io_pins(true, true, false));
     let pk = lower(&g_k, 0, &[(Seqs, 2), (Rows, 6), (PEEK, 1)], &d_k).unwrap();
-    let n_cmt = pk.steps[pk.commit()]
-        .iter()
-        .filter(|s| cuda_entry(s.kernel.source()) == "cf_rows_commit_io")
-        .count();
+    let cnt = |sl: &[tessera_lower::Step], e| sl.iter().filter(|s| &*s.kernel.entry() == e).count();
     // Only q and k fuse because v uses map.
-    assert_eq!(n_cmt, 2);
+    assert_eq!(cnt(&pk.steps[pk.commit()], "cf_rows_commit_io"), 2);
+    // ROCm fuses 1D bias into tri and single-stream convs.
+    let g_b = build_tri_io(4096, 1024, 1024, 64, false, false, true);
+    for chip in ["gfx1151", "gfx1100", "gfx1201"] {
+        let rp = Platform {
+            units: 40,
+            ..common::test_platform("rocm", chip, 64 * 1024)
+        };
+        for (w_bf, rows, want) in [
+            (false, 1u64, "cf_row1_btri_f32"),
+            (true, 1, "cf_row1_btri_bf16"),
+            (false, 4, "cf_rows_btri_f32"),
+            (true, 4, "cf_rows_btri_bf16"),
+        ] {
+            let d = Device::default()
+                .on(rp.clone())
+                .pinned(io_pins(w_bf, false, false));
+            let p = lower(&g_b, 0, &[(Seqs, 4), (Rows, rows)], &d).unwrap();
+            assert_eq!(cnt(&p.steps, want), 1, "{chip}/{want}");
+        }
+        let d = Device::default().on(rp).pinned(io_pins(true, false, false));
+        let pk = lower(&g_b, 0, &[(Seqs, 2), (Rows, 4), (PEEK, 1)], &d).unwrap();
+        assert_eq!(cnt(&pk.steps, "cf_rows_bsilu_bf16"), 3, "{chip}");
+        assert_eq!(cnt(&pk.steps[pk.commit()], "cf_rows_commit"), 3, "{chip}");
+    }
+    let cd = synthetic_cuda_device().pinned(io_pins(true, false, false));
+    let cp = lower(&g_b, 0, &[(Seqs, 2), (Rows, 1)], &cd).unwrap();
+    assert!(cp.steps.iter().all(|s| s.rule != "conv_silu_rms_cuda"));
+}
+
+fn load_packed(
+    r: &mut dyn Run,
+    slot: usize,
+    sh: Vec<usize>,
+    w_bf: bool,
+    rng: &mut Noise,
+) -> Tensor {
+    let vals: Vec<f32> = (0..sh.iter().product()).map(|_| rng.draw() * 0.5).collect();
+    let (form, bytes, ref_v) = if w_bf {
+        let p = BF16_FORM.pack(&vals);
+        (BF16_FORM, p.clone(), BF16_FORM.unpack_all(&p))
+    } else {
+        (
+            tessera_lower::form::F32_FORM,
+            vals.iter().flat_map(|v| v.to_le_bytes()).collect(),
+            vals,
+        )
+    };
+    r.load_weight(slot as u32, &tessera_lower::Weight::Packed(form, bytes))
+        .unwrap();
+    Tensor::f32(sh, ref_v)
+}
+
+fn run_tri_batches(
+    s: &tessera_lower::Settings,
+    g: &Graph,
+    ws: [usize; 3],
+    flags: [bool; 4],
+    sub: &str,
+    batches: &[&[(u32, u32)]],
+    rng: &mut Noise,
+) {
+    let [w_bf, io_bf, bias, peek] = flags;
+    let dev = Device::guess(s).pinned(io_pins(w_bf, io_bf, false));
+    let plan_for = |rows: usize| {
+        let mut sz = vec![(Seqs, 2), (Rows, rows as u64)];
+        if peek {
+            sz.push((PEEK, 1));
+        }
+        lower(g, 0, &sz, &dev).unwrap()
+    };
+    let mut runner = open(plan_for(4), s).unwrap();
+    let mut ref_w = Vec::new();
+    for (i, w) in ws.into_iter().enumerate() {
+        let b = if bias { 2 * i } else { i };
+        ref_w.push(load_packed(runner.as_mut(), b, vec![w, 4], w_bf, rng));
+        if bias {
+            ref_w.push(load_packed(runner.as_mut(), b + 1, vec![w], w_bf, rng));
+        }
+    }
+    let (mut store, tol) = (Store::default(), if io_bf { 1e-2 } else { 1e-4 });
+    for &batch in batches {
+        let (n, p) = (batch.len(), plan_for(batch.len()));
+        assert!(p.steps.iter().any(|st| st.kernel.name().contains(sub)));
+        runner.replan(&p).unwrap();
+        let mut mk = |w: usize| {
+            let v: Vec<f32> = (0..n * w).map(|_| rng.draw()).collect();
+            Tensor::f32(vec![n, w], if io_bf { BF16_FORM.roundtrip(&v) } else { v })
+        };
+        let s_u = Tensor::u32(vec![n], batch.iter().map(|&(a, _)| a).collect());
+        let p_u = Tensor::u32(vec![n], batch.iter().map(|&(_, b)| b).collect());
+        let inp = [mk(ws[0]), mk(ws[1]), mk(ws[2]), s_u, p_u];
+        let want = run_kept(g, &ref_w, &mut store, 0, &inp).unwrap();
+        let vs: Vec<_> = inp.iter().map(Tensor::view).collect();
+        if peek {
+            runner.bind(COMMIT, n as u32);
+        }
+        for (oi, (gt, wt)) in runner.run(&vs).unwrap().iter().zip(&want).enumerate() {
+            let wv = wt.floats().unwrap();
+            let top = wv.iter().fold(1.0f32, |m, v| m.max(v.abs()));
+            assert!(max_abs_diff(&as_f32(gt), wv) < tol * top, "{sub} #{oi}");
+        }
+    }
 }
 
 #[test]
 fn tri_parity() {
-    let Some(s) = common::live(Backend::Cuda) else {
-        return;
-    };
     let mut rng = Noise(0xC047_3333);
     let s1 = [(0, 0), (0, 1), (0, 2), (1, 0), (0, 3), (1, 1)];
     let mut batches: Vec<&[(u32, u32)]> = s1.chunks(1).collect();
@@ -504,62 +611,47 @@ fn tri_parity() {
         &[(1, 3), (1, 4), (0, 5), (0, 6)],
         &[(0, 7), (0, 7), (1, 0)],
     ]);
-    for (w_bf, io_bf, kimi) in [
-        (false, false, false),
-        (true, false, false),
-        (false, true, false),
-        (true, true, true),
-    ] {
-        let (wq, wk, wv, rms) = (512usize, 512usize, 1024usize, 128usize);
-        let g = build_tri_io(wq as u64, wk as u64, wv as u64, rms as u64, io_bf, kimi);
-        let dev = Device::guess(&s).pinned(io_pins(w_bf, io_bf, false));
-        let plan_at = |rows: usize| {
-            let p = lower(&g, 0, &[(Seqs, 2), (Rows, rows as u64)], &dev).unwrap();
-            assert!(
-                p.steps
-                    .iter()
-                    .any(|st| st.kernel.name().contains("conv_silu_tri_cuda"))
+    if let Some(s) = common::live(Backend::Cuda) {
+        for (w_bf, io_bf, kimi) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (true, true, true),
+        ] {
+            let g = build_tri_io(512, 512, 1024, 128, io_bf, kimi, false);
+            run_tri_batches(
+                &s,
+                &g,
+                [512, 512, 1024],
+                [w_bf, io_bf, false, false],
+                "conv_silu_tri_cuda",
+                &batches,
+                &mut rng,
             );
-            p
-        };
-        let mut runner = open(plan_at(4), &s).unwrap();
-        let mut ref_w = Vec::new();
-        for (idx, w) in [wq, wk, wv].into_iter().enumerate() {
-            let vals: Vec<f32> = (0..w * 4).map(|_| rng.draw() * 0.5).collect();
-            let (form, packed, ref_v) = if w_bf {
-                let p = BF16_FORM.pack(&vals);
-                (BF16_FORM, p.clone(), BF16_FORM.unpack_all(&p))
-            } else {
-                let b: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-                (tessera_lower::form::F32_FORM, b, vals)
-            };
-            ref_w.push(Tensor::f32(vec![w, 4], ref_v));
-            runner
-                .load_weight(idx as u32, &tessera_lower::Weight::Packed(form, packed))
-                .unwrap();
         }
-        let (mut store, tol) = (Store::default(), if io_bf { 1e-2 } else { 1e-4 });
-        for &batch in &batches {
-            runner.replan(&plan_at(batch.len())).unwrap();
-            let n = batch.len();
-            let mut mk_x = |w: usize| {
-                let v: Vec<f32> = (0..n * w).map(|_| rng.draw()).collect();
-                Tensor::f32(vec![n, w], if io_bf { BF16_FORM.roundtrip(&v) } else { v })
+    }
+    if let Some(s) = common::live(Backend::Rocm) {
+        for (w_bf, io_bf, peek) in [
+            (false, false, false),
+            (true, false, false),
+            (true, true, false),
+            (true, false, true),
+        ] {
+            let g = build_tri_io(512, 256, 256, 64, io_bf, false, true);
+            let sub = if peek {
+                "conv_silu_rocm"
+            } else {
+                "conv_silu_tri_rocm"
             };
-            let s_u = Tensor::u32(vec![n], batch.iter().map(|&(s, _)| s).collect());
-            let p_u = Tensor::u32(vec![n], batch.iter().map(|&(_, p)| p).collect());
-            let inp = [mk_x(wq), mk_x(wk), mk_x(wv), s_u, p_u];
-            let want = run_kept(&g, &ref_w, &mut store, 0, &inp).unwrap();
-            let vs: Vec<_> = inp.iter().map(Tensor::view).collect();
-            for (oi, (gt, wt)) in runner.run(&vs).unwrap().iter().zip(&want).enumerate() {
-                let wv = wt.floats().unwrap();
-                let diff = max_abs_diff(&as_f32(gt), wv);
-                let top = wv.iter().fold(1.0f32, |m, v| m.max(v.abs()));
-                assert!(
-                    diff < tol * top,
-                    "tri {w_bf}/{io_bf}/{kimi} #{oi}: {diff:e}"
-                );
-            }
+            run_tri_batches(
+                &s,
+                &g,
+                [512, 256, 256],
+                [w_bf, io_bf, true, peek],
+                sub,
+                &batches,
+                &mut rng,
+            );
         }
     }
 }
@@ -595,7 +687,7 @@ fn row1_knobs() {
 
     // Tri conv honors min_blocks and tri=0 disables tri fusion.
     let (g_tri, sz_tri) = (
-        build_tri_io(2048, 2048, 4096, 128, false, false),
+        build_tri_io(2048, 2048, 4096, 128, false, false, false),
         [(Seqs, 2), (Rows, 1)],
     );
     let mb6 = ["conv_silu_rms_cuda:min_blocks=6"];

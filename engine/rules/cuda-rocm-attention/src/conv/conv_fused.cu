@@ -92,6 +92,19 @@ struct Tap4<false> {
 
 TESSERA_FN float apply_silu(float v) { return v / (1.0f + expf(-v)); }
 
+TESSERA_FN float4 add_bias4(float4 s, const u8* bias, u32 c, u32 bm) {
+    if (bm == 0u) return s;
+    float4 b;
+    if (bm == 2u) {
+        uint2 p = *reinterpret_cast<const uint2*>(reinterpret_cast<const u16*>(bias) + c);
+        b = make_float4(__uint_as_float(p.x << 16u), __uint_as_float(p.x & 0xffff0000u),
+                        __uint_as_float(p.y << 16u), __uint_as_float(p.y & 0xffff0000u));
+    } else {
+        b = ld_f4(reinterpret_cast<const float*>(bias) + c);
+    }
+    return make_float4(s.x + b.x, s.y + b.y, s.z + b.z, s.w + b.w);
+}
+
 template <bool POST_RMS>
 TESSERA_FN float4 finish_post(float4 sum, float eps, float scale, u32 rms_dim) {
     float4 y = make_float4(
@@ -130,12 +143,12 @@ TESSERA_FN float4 fma_tap4(float4 acc, float4 v, const u8* w, u32 c, u32 taps, u
 }
 
 // Single-row zero-smem decode kernel launching only active channel CTAs.
-template <bool W_BF16, bool POST_RMS, bool IO_BF16>
+template <bool W_BF16, bool POST_RMS, bool IO_BF16, bool HAS_BIAS = false>
 TESSERA_FN void row1_fused_impl(
     const float* __restrict__ x, const u8* __restrict__ w, const u32* __restrict__ slots,
     const u32* __restrict__ positions, const float* state, float* __restrict__ out, float* keep,
     float eps, float scale, u32 rows, u32 seqs, u32 width, u32 taps, u32 dilation, u32 rms_dim,
-    u32 cta_x) {
+    u32 cta_x, const u8* __restrict__ bias = nullptr, u32 b_mode = 0u) {
     if (rows == 0u) return;
     u32 s = slots[0], c = (cta_x * WARP_SZ + threadIdx.x) << 2u;
     if (s >= seqs || c >= width) return;
@@ -151,6 +164,7 @@ TESSERA_FN void row1_fused_impl(
         Tap4<W_BF16> taps4;
         taps4.load(w, c);
         sum = taps4.sum(h0, h1, h2, cur);
+        if constexpr (HAS_BIAS) sum = add_bias4(sum, bias, c, b_mode);
         st_io4<IO_BF16>(out, u64(c), finish_post<POST_RMS>(sum, eps, scale, rms_dim));
         if (dilation == 1u) {
             st_f4(keep + base, h1); st_f4(keep + base + width, h2); st_f4(keep + base + 2ull * width, cur);
@@ -164,22 +178,24 @@ TESSERA_FN void row1_fused_impl(
             sum = fma_tap4<W_BF16>(sum, ld_f4(state + base + u64(j * dilation) * width), w, c, taps, j);
     }
     sum = fma_tap4<W_BF16>(sum, cur, w, c, taps, taps - 1u);
+    if constexpr (HAS_BIAS) sum = add_bias4(sum, bias, c, b_mode);
     st_io4<IO_BF16>(out, u64(c), finish_post<POST_RMS>(sum, eps, scale, rms_dim));
     shift_history(state, keep, base, width, hist, pos, cur);
 }
 
 // Walks the rows of slot `s`. Repeats copy prior output.
-template <bool W_BF16, bool POST_RMS, bool COMMIT, bool IO_BF16>
+template <bool W_BF16, bool POST_RMS, bool COMMIT, bool IO_BF16, bool HAS_BIAS = false>
 TESSERA_FN void rows_fused_impl(
     const float* __restrict__ x, const u8* __restrict__ w, const u32* __restrict__ slots,
     const u32* __restrict__ positions, const float* state, float* __restrict__ out, float* keep,
-    float eps, float scale, u32 rows, u32 seqs, u32 width, u32 rms_dim, u32 cta_x, u32 s) {
+    float eps, float scale, u32 rows, u32 seqs, u32 width, u32 rms_dim, u32 cta_x, u32 s,
+    const u8* __restrict__ bias = nullptr, u32 b_mode = 0u) {
     if (s >= seqs) return;
     u32 lane = threadIdx.x, c = (cta_x * WARP_SZ + lane) << 2u, prev = 0u;
     bool on = c < width, seen = false;
     u64 base = (u64(s) * 3ull) * width + c;
     Tap4<W_BF16> taps4;
-    float4 h0 = zero4(), h1 = zero4(), h2 = zero4(), y = zero4();
+    float4 h0 = zero4(), h1 = zero4(), h2 = zero4(), y = zero4(), bv = zero4();
     for (u64 b = 0ull; b < rows; b += WARP_SZ) {
         bool hit = (b + lane < rows) && (slots[b + lane] == s);
 #if defined(TESSERA_CUDA)
@@ -196,7 +212,12 @@ TESSERA_FN void rows_fused_impl(
                 continue;
             }
             // Idle slots skip the tap loads.
-            if constexpr (!COMMIT) { if (!seen && on) taps4.load(w, c); }
+            if constexpr (!COMMIT) {
+                if (!seen && on) {
+                    taps4.load(w, c);
+                    if constexpr (HAS_BIAS) bv = add_bias4(zero4(), bias, c, b_mode);
+                }
+            }
             if (!seen && pos != 0u && on) {
                 h0 = ld_f4(state + base); h1 = ld_f4(state + base + width);
                 h2 = ld_f4(state + base + 2ull * width);
@@ -204,7 +225,10 @@ TESSERA_FN void rows_fused_impl(
             if (pos == 0u) h0 = h1 = h2 = zero4();
             float4 cur = on ? ld_io4<IO_BF16>(x, off) : zero4();
             if constexpr (!COMMIT) {
-                y = finish_post<POST_RMS>(taps4.sum(h0, h1, h2, cur), eps, scale, rms_dim);
+                float4 sum = taps4.sum(h0, h1, h2, cur);
+                if constexpr (HAS_BIAS)
+                    sum = make_float4(sum.x + bv.x, sum.y + bv.y, sum.z + bv.z, sum.w + bv.w);
+                y = finish_post<POST_RMS>(sum, eps, scale, rms_dim);
                 if (on) st_io4<IO_BF16>(out, off, y);
             }
             h0 = h1; h1 = h2; h2 = cur; prev = pos; seen = true;
@@ -215,18 +239,20 @@ TESSERA_FN void rows_fused_impl(
 }
 
 // Picks the single-row or the multi-row body.
-template <bool W_BF16, bool POST_RMS, bool ROWS, bool IO_BF16>
+template <bool W_BF16, bool POST_RMS, bool ROWS, bool IO_BF16, bool HAS_BIAS = false>
 TESSERA_FN void fused_body(
     const float* __restrict__ x, const u8* __restrict__ w, const u32* __restrict__ slots,
     const u32* __restrict__ positions, const float* state, float* __restrict__ out, float* keep,
     float eps, float scale, u32 rows, u32 seqs, u32 width, u32 taps, u32 dilation, u32 rms_dim,
-    u32 cta_x) {
+    u32 cta_x, const u8* __restrict__ bias = nullptr, u32 b_mode = 0u) {
     if constexpr (ROWS)
-        rows_fused_impl<W_BF16, POST_RMS, false, IO_BF16>(
-            x, w, slots, positions, state, out, keep, eps, scale, rows, seqs, width, rms_dim, cta_x, blockIdx.y);
+        rows_fused_impl<W_BF16, POST_RMS, false, IO_BF16, HAS_BIAS>(
+            x, w, slots, positions, state, out, keep, eps, scale, rows, seqs, width, rms_dim, cta_x,
+            blockIdx.y, bias, b_mode);
     else
-        row1_fused_impl<W_BF16, POST_RMS, IO_BF16>(
-            x, w, slots, positions, state, out, keep, eps, scale, rows, seqs, width, taps, dilation, rms_dim, cta_x);
+        row1_fused_impl<W_BF16, POST_RMS, IO_BF16, HAS_BIAS>(
+            x, w, slots, positions, state, out, keep, eps, scale, rows, seqs, width, taps, dilation,
+            rms_dim, cta_x, bias, b_mode);
 }
 
 }  // namespace
@@ -273,7 +299,24 @@ CF_FUSED_PAIR(cf_rows_silu_bf16, true, false, true)
 CF_FUSED_PAIR(cf_rows_rms_f32, false, true, true)
 CF_FUSED_PAIR(cf_rows_rms_bf16, true, true, true)
 
-template <bool W_BF16, bool ROWS, bool IO_BF16>
+#define CF_BFUSED_ENTRY(NAME, W_BF16, ROWS, IO_BF16)                                               \
+extern "C" __global__ CF_BOUNDS void NAME(                                                         \
+    const float* __restrict__ x, const u8* __restrict__ w, const u32* __restrict__ slots,          \
+    const u32* __restrict__ positions, const float* state, float* __restrict__ out, float* keep,   \
+    float eps, float scale, u32 rows, u32 seqs, u32 width, u32 taps, u32 dilation, u32 rms_dim,    \
+    const u8* __restrict__ bias, u32 b_mode) {                                                     \
+    fused_body<W_BF16, false, ROWS, IO_BF16, true>(                                                \
+        x, w, slots, positions, state, out, keep, eps, scale, rows, seqs, width, taps, dilation,   \
+        rms_dim, blockIdx.x, bias, b_mode);                                                        \
+}
+#define CF_BFUSED_PAIR(B, W, R) CF_BFUSED_ENTRY(B, W, R, false) CF_BFUSED_ENTRY(B##_io, W, R, true)
+
+CF_BFUSED_PAIR(cf_row1_bsilu_f32, false, false)
+CF_BFUSED_PAIR(cf_row1_bsilu_bf16, true, false)
+CF_BFUSED_PAIR(cf_rows_bsilu_f32, false, true)
+CF_BFUSED_PAIR(cf_rows_bsilu_bf16, true, true)
+
+template <bool W_BF16, bool ROWS, bool IO_BF16, bool HAS_BIAS = false>
 TESSERA_FN void tri_impl(
     const u32* __restrict__ slots, const u32* __restrict__ positions,
     const float* __restrict__ x0, const u8* __restrict__ w0, float* st0,
@@ -282,22 +325,23 @@ TESSERA_FN void tri_impl(
     float* __restrict__ out0, float* __restrict__ out1, float* __restrict__ out2,
     float eps0, float sc0, float eps1, float sc1, float eps2, float sc2,
     u32 rows, u32 seqs, u32 taps, u32 dilation,
-    u32 w_0, u32 w_1, u32 w_2, u32 r_0, u32 r_1, u32 r_2, u32 b0, u32 b1) {
-    u32 b = blockIdx.x, wid, rms, lb;
-    const float* x; const u8* w; float *st, *out; float eps, sc;
-    if (b < b0) { x = x0; w = w0; st = st0; out = out0; eps = eps0; sc = sc0; wid = w_0; rms = r_0; lb = b; }
-    else if (b < b0 + b1) { x = x1; w = w1; st = st1; out = out1; eps = eps1; sc = sc1; wid = w_1; rms = r_1; lb = b - b0; }
-    else { x = x2; w = w2; st = st2; out = out2; eps = eps2; sc = sc2; wid = w_2; rms = r_2; lb = b - b0 - b1; }
+    u32 w_0, u32 w_1, u32 w_2, u32 r_0, u32 r_1, u32 r_2, u32 b0, u32 b1,
+    const u8* __restrict__ bias0 = nullptr, const u8* __restrict__ bias1 = nullptr,
+    const u8* __restrict__ bias2 = nullptr, u32 b_modes = 0u) {
+    u32 b = blockIdx.x, wid, rms, lb, bm;
+    const float* x; const u8 *w, *bias; float *st, *out; float eps, sc;
+    if (b < b0) { x = x0; w = w0; st = st0; out = out0; eps = eps0; sc = sc0; wid = w_0; rms = r_0; lb = b; bias = bias0; bm = b_modes & 3u; }
+    else if (b < b0 + b1) { x = x1; w = w1; st = st1; out = out1; eps = eps1; sc = sc1; wid = w_1; rms = r_1; lb = b - b0; bias = bias1; bm = (b_modes >> 2u) & 3u; }
+    else { x = x2; w = w2; st = st2; out = out2; eps = eps2; sc = sc2; wid = w_2; rms = r_2; lb = b - b0 - b1; bias = bias2; bm = (b_modes >> 4u) & 3u; }
     if (rms > 0u)
-        fused_body<W_BF16, true, ROWS, IO_BF16>(
-            x, w, slots, positions, st, out, st, eps, sc, rows, seqs, wid, taps, dilation, rms, lb);
+        fused_body<W_BF16, true, ROWS, IO_BF16, HAS_BIAS>(
+            x, w, slots, positions, st, out, st, eps, sc, rows, seqs, wid, taps, dilation, rms, lb, bias, bm);
     else
-        fused_body<W_BF16, false, ROWS, IO_BF16>(
-            x, w, slots, positions, st, out, st, 0.0f, 1.0f, rows, seqs, wid, taps, dilation, 0u, lb);
+        fused_body<W_BF16, false, ROWS, IO_BF16, HAS_BIAS>(
+            x, w, slots, positions, st, out, st, 0.0f, 1.0f, rows, seqs, wid, taps, dilation, 0u, lb, bias, bm);
 }
 
-#define CF_TRI_ENTRY(NAME, W_BF16, ROWS, IO_BF16)                                                  \
-extern "C" __global__ CF_BOUNDS void NAME(                                                         \
+#define CF_TRI_PARAMS                                                                              \
     const u32* __restrict__ slots, const u32* __restrict__ positions,                              \
     const float* __restrict__ x0, const u8* __restrict__ w0, float* st0,                           \
     const float* __restrict__ x1, const u8* __restrict__ w1, float* st1,                           \
@@ -305,11 +349,16 @@ extern "C" __global__ CF_BOUNDS void NAME(                                      
     float* __restrict__ out0, float* __restrict__ out1, float* __restrict__ out2,                  \
     float eps0, float sc0, float eps1, float sc1, float eps2, float sc2,                           \
     u32 rows, u32 seqs, u32 taps, u32 dilation,                                                    \
-    u32 w_0, u32 w_1, u32 w_2, u32 r_0, u32 r_1, u32 r_2, u32 b0, u32 b1) {                        \
-    tri_impl<W_BF16, ROWS, IO_BF16>(                                                               \
-        slots, positions, x0, w0, st0, x1, w1, st1, x2, w2, st2, out0, out1, out2,                 \
-        eps0, sc0, eps1, sc1, eps2, sc2, rows, seqs, taps, dilation,                               \
-        w_0, w_1, w_2, r_0, r_1, r_2, b0, b1);                                                     \
+    u32 w_0, u32 w_1, u32 w_2, u32 r_0, u32 r_1, u32 r_2, u32 b0, u32 b1
+
+#define CF_TRI_ARGS                                                                                \
+    slots, positions, x0, w0, st0, x1, w1, st1, x2, w2, st2, out0, out1, out2,                     \
+    eps0, sc0, eps1, sc1, eps2, sc2, rows, seqs, taps, dilation,                                   \
+    w_0, w_1, w_2, r_0, r_1, r_2, b0, b1
+
+#define CF_TRI_ENTRY(NAME, W_BF16, ROWS, IO_BF16)                                                  \
+extern "C" __global__ CF_BOUNDS void NAME(CF_TRI_PARAMS) {                                         \
+    tri_impl<W_BF16, ROWS, IO_BF16>(CF_TRI_ARGS);                                                  \
 }
 #define CF_TRI_PAIR(B, W, R) CF_TRI_ENTRY(B, W, R, false) CF_TRI_ENTRY(B##_io, W, R, true)
 
@@ -318,12 +367,31 @@ CF_TRI_PAIR(cf_row1_tri_bf16, true, false)
 CF_TRI_PAIR(cf_rows_tri_f32, false, true)
 CF_TRI_PAIR(cf_rows_tri_bf16, true, true)
 
+#define CF_BTRI_ENTRY(NAME, W_BF16, ROWS, IO_BF16)                                                 \
+extern "C" __global__ CF_BOUNDS void NAME(                                                         \
+    CF_TRI_PARAMS, const u8* __restrict__ bias0, const u8* __restrict__ bias1,                     \
+    const u8* __restrict__ bias2, u32 b_modes) {                                                   \
+    tri_impl<W_BF16, ROWS, IO_BF16, true>(CF_TRI_ARGS, bias0, bias1, bias2, b_modes);              \
+}
+#define CF_BTRI_PAIR(B, W, R) CF_BTRI_ENTRY(B, W, R, false) CF_BTRI_ENTRY(B##_io, W, R, true)
+
+CF_BTRI_PAIR(cf_row1_btri_f32, false, false)
+CF_BTRI_PAIR(cf_row1_btri_bf16, true, false)
+CF_BTRI_PAIR(cf_rows_btri_f32, false, true)
+CF_BTRI_PAIR(cf_rows_btri_bf16, true, true)
+
 #undef CF_BOUNDS
 #undef CF_COMMIT_ENTRY
 #undef CF_COMMIT_PAIR
 #undef CF_FUSED_ENTRY
 #undef CF_FUSED_PAIR
+#undef CF_BFUSED_ENTRY
+#undef CF_BFUSED_PAIR
+#undef CF_TRI_PARAMS
+#undef CF_TRI_ARGS
 #undef CF_TRI_ENTRY
 #undef CF_TRI_PAIR
+#undef CF_BTRI_ENTRY
+#undef CF_BTRI_PAIR
 
 #endif
