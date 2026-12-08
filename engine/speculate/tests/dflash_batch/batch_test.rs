@@ -523,3 +523,56 @@ fn sliding_window_matches_solo() {
         "reuse: expected windowed taps <= 24 / end <= 12, got {tap_rows} / {max_tap_end}"
     );
 }
+
+/// DFlash2 sampling with pre-QSA taps populates final `block_cache`.
+#[test]
+fn dflash_qsa_sampling() {
+    use tessera_engine::qwen4_exp::{self, DenseMlp};
+
+    let mut cfg = qwen4_exp::Config::dense_tiny();
+    (cfg.stack.max_seqs, cfg.stack.max_context) = (2, 24);
+    let spec = target_spec(
+        cfg.stack.vocab,
+        cfg.stack.hidden,
+        cfg.stack.layers,
+        cfg.tied,
+    );
+    let mut d_cfg = dflash2_cfg(&spec, 24);
+    d_cfg.stack.max_seqs = 2;
+    d_cfg.target_layers = vec![0];
+    cfg.stack.taps = d_cfg.tap_layers();
+    let (t_graph, d_graph) = (
+        qwen4_exp::stepper::<DenseMlp>(&cfg),
+        dflash::stepper::<Norm>(&d_cfg),
+    );
+    let (tw, dw, settings) = (
+        weights(&t_graph, &mut Noise(29)),
+        weights(&d_graph, &mut Noise(31)),
+        host_settings(),
+    );
+    let prompt = [1u32, 17, 5, 22, 7, 41, 9, 6, 33, 2, 58, 13];
+    let want = gen_ids(
+        &mut open_target(&t_graph, &tw, 24, &settings),
+        req(&prompt, 6),
+    );
+    let ask = || Request {
+        sampling: tessera_engine::Sampling {
+            temperature: 0.9,
+            top_k: 1,
+            seed: Some(7),
+            ..Default::default()
+        },
+        ..req(&prompt, 6)
+    };
+    assert!(!ask().fast_greedy());
+    let mut te = open_target(&t_graph, &tw, 24, &settings);
+    let mut dr = open_drafter(&d_graph, &dw, 24, 4, 0, &settings);
+    let solo = collect_ids(
+        &spec_events(|e| Speculate::new(&mut te, &mut dr).unwrap().generate(ask(), e)).0,
+    );
+    assert_eq!(solo, want);
+    let mut te = open_target(&t_graph, &tw, 24, &settings);
+    let mut dr = open_drafter(&d_graph, &dw, 24, 4, 0, &settings);
+    let mut batch = BatchDFlash::new(&mut te, &mut dr).unwrap();
+    assert_eq!(run_batch(&mut batch, vec![ask()]), vec![want]);
+}
