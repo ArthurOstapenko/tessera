@@ -2,8 +2,11 @@
 template <uint K>
 static inline TmWalk tm_picked_walk_sk(
     device const uchar *w, device const uchar *mat, uint n, uint k, uint ks, uint ob, uint p) {
-    uint blocks = (k >> 7u) / ks;
-    uint first = p * blocks;
+    uint total = k >> 7u;
+    uint base_b = total / ks;
+    uint rem_b = total % ks;
+    uint blocks = base_b + (p < rem_b ? 1u : 0u);
+    uint first = p * base_b + min(p, rem_b);
     uint side = *(device const uint *)(w + 8u);
     bool input_side = (side & TM_SIDE_MASK) == TM_INPUT_SIDE;
     ulong local = input_side ? (ulong(first) * (n >> 1u) + ulong(ob) * 64u)
@@ -31,6 +34,18 @@ static inline device const uchar *tm_picked_mat(
     uint side = *(device const uint *)(w + 8u);
     if (side & TM_PAGED) return w + *(device const ulong *)(w + TM_TABLE + ulong(e) * 8u);
     return w + TM_HEAD + ulong(e) * ulong(k >> 4u) * ulong(n >> 4u) * ulong(32u * bits);
+}
+
+// Applies optional scale, SiLU gate or ReLU^2 post-op.
+static inline float4 tm_pick_post(
+    float4 y, uint post, device const float *extra, uint base, ulong off) {
+    if (post == 1u) return y * *(device const float4 *)(extra + base);
+    if (post == 2u) return (y / (1.0f + exp(-y))) * *(device const float4 *)(extra + off);
+    if (post == 5u) {
+        y = max(y, float4(0.0f));
+        return y * y;
+    }
+    return y;
 }
 
 // One output row and block on its picked matrix.
@@ -87,12 +102,7 @@ static inline void tm_picked_body(
             uint base = (ob << 7u) + (lane << 2u);
             float4 sc = *(device const float4 *)(sv + ulong(e) * n + base);
             float4 y = tm_turn_out(tm_get4(&xs[0][lane << 2u]), sc, lane);
-            if (post == 1u) {
-                y *= *(device const float4 *)(extra + base);
-            } else if (post == 2u) {
-                float4 ex = *(device const float4 *)(extra + ulong(r) * n + base);
-                y = (y / (1.0f + exp(-y))) * ex;
-            }
+            y = tm_pick_post(y, post, extra, base, ulong(r) * n + base);
             *(device float4 *)(out + ulong(r) * n + base) = y;
         }
     }
@@ -298,13 +308,7 @@ kernel void tm_pick_reduce(
     }
     float4 sc = *(device const float4 *)(sv + ulong(e) * n + base);
     float4 y = tm_turn_out(sum, sc, lane);
-    if (post == 1u) {
-        y *= *(device const float4 *)(extra + base);
-    } else if (post == 2u) {
-        float4 ex = *(device const float4 *)(extra + off);
-        y = (y / (1.0f + exp(-y))) * ex;
-    }
-    *(device float4 *)(out + off) = y;
+    *(device float4 *)(out + off) = tm_pick_post(y, post, extra, base, off);
 }
 
 // Picked experts of any width, book and rotation.
@@ -417,7 +421,6 @@ static inline void tm_pickmix_pf_out(
     constexpr uint passes = (TM > chunk_tm) ? 2u : 1u;
     uint base = (ob << 7u) + (lane << 2u);
     float4 sv_sc = *(device const float4 *)(sv + ulong(e) * n + base);
-    float4 ex1 = (post == 1u) ? *(device const float4 *)(extra + base) : float4(1.0f);
     threadgroup float *out_s = (threadgroup float *)&xs[0][0];
     #pragma unroll
     for (uint p = 0u; p < passes; p++) {
@@ -438,13 +441,9 @@ static inline void tm_pickmix_pf_out(
         uint r_end = min(chunk_rows, nr - r_off);
         for (uint r = simd; r < r_end; r += 4u) {
             uint rr_idx = row_ids[r_off + r];
+            ulong off = ulong(rr_idx) * n + base;
             float4 y = tm_turn_out(tm_get4(out_s + r * 128u + (lane << 2u)) * scale, sv_sc, lane);
-            if (post == 1u) y *= ex1;
-            else if (post == 2u) {
-                float4 ex = *(device const float4 *)(extra + ulong(rr_idx) * n + base);
-                y = (y / (1.0f + exp(-y))) * ex;
-            }
-            *(device float4 *)(out + ulong(rr_idx) * n + base) = y;
+            *(device float4 *)(out + off) = tm_pick_post(y, post, extra, base, off);
         }
     }
 }
@@ -585,22 +584,17 @@ static inline void tm_pick_pf_body(
     uint wr0 = (rr << 1u) * TM_WS_STRIDE + cc;
     uint base = (ob << 7u) + (lane << 2u);
     float4 sv_sc = TURNED ? *(device const float4 *)(sv + ulong(e) * n + base) : float4(1.0f);
-    float4 ex1 = (TURNED && post == 1u) ? *(device const float4 *)(extra + base) : float4(1.0f);
 
     tm_pf_tile<K, BOOK, TM, true>(
         x, su + ulong(e) * k, walk, wm, k, 0u, nr, repeat, TURNED, simd, lane, wr0, wown, xs, row_ids);
     for (uint r = simd; r < nr; r += 8u) {
         uint rr_idx = row_ids[r];
+        ulong off = ulong(rr_idx) * n + base;
         float4 y = tm_get4(&xs[r][lane << 2u]) * tm_book_scale<BOOK>();
         if constexpr (TURNED) {
-            y = tm_turn_out(y, sv_sc, lane);
-            if (post == 1u) y *= ex1;
-            else if (post == 2u) {
-                float4 ex = *(device const float4 *)(extra + ulong(rr_idx) * n + base);
-                y = (y / (1.0f + exp(-y))) * ex;
-            }
+            y = tm_pick_post(tm_turn_out(y, sv_sc, lane), post, extra, base, off);
         }
-        *(device float4 *)(out + ulong(rr_idx) * n + base) = y;
+        *(device float4 *)(out + off) = y;
     }
 }
 
@@ -769,14 +763,9 @@ static inline void tm_pick_grp_body(
             uint r_out = row_ids[simd];
             uint base = (ob << 7u) + (lane << 2u);
             float4 sc = *(device const float4 *)(sv + ulong(e) * n + base);
+            ulong off = ulong(r_out) * n + base;
             float4 y = tm_turn_out(tm_get4(&xs[simd][lane << 2u]), sc, lane);
-            if (post == 1u) {
-                y *= *(device const float4 *)(extra + base);
-            } else if (post == 2u) {
-                float4 ex = *(device const float4 *)(extra + ulong(r_out) * n + base);
-                y = (y / (1.0f + exp(-y))) * ex;
-            }
-            *(device float4 *)(out + ulong(r_out) * n + base) = y;
+            *(device float4 *)(out + off) = tm_pick_post(y, post, extra, base, off);
         }
     }
 }

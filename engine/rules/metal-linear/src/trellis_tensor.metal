@@ -97,15 +97,10 @@ static inline void tm_pickmix_tx_body(
         uint r_end = min(TM_TX_OUT_ROWS, nr - r_off);
         for (uint r = simd; r < r_end; r += 4u) {
             uint rr_idx = row_ids[r_off + r];
+            ulong off = ulong(rr_idx) * n + base;
             float4 y = tm_get4(os + r * 128u + (lane << 2u)) * tm_book_scale<BOOK>();
-            y = tm_turn_out(y, sv_sc, lane);
-            if (post == 1u) {
-                y *= *(device const float4 *)(extra + base);
-            } else if (post == 2u) {
-                float4 ex = *(device const float4 *)(extra + ulong(rr_idx) * n + base);
-                y = (y / (1.0f + exp(-y))) * ex;
-            }
-            *(device float4 *)(out + ulong(rr_idx) * n + base) = y;
+            y = tm_pick_post(tm_turn_out(y, sv_sc, lane), post, extra, base, off);
+            *(device float4 *)(out + off) = y;
         }
     }
 }

@@ -24,8 +24,7 @@ pub(crate) fn split_k_picked(cfg: SplitConfig, rows: usize, n: usize, k: usize) 
         return 1;
     }
     if let Some(s) = cfg.splits {
-        let s = s.min(ibs);
-        return if ibs.is_multiple_of(s) { s } else { 1 };
+        return s.min(ibs);
     }
     if k < cfg.min_k {
         return 1;
@@ -35,10 +34,10 @@ pub(crate) fn split_k_picked(cfg: SplitConfig, rows: usize, n: usize, k: usize) 
         return 1;
     }
     let want = cfg.goal.div_ceil(base.max(1)).clamp(1, cfg.cap).min(ibs);
-    (1..=ibs.min(cfg.cap))
+    (2..=ibs.min(cfg.cap))
         .filter(|d| ibs.is_multiple_of(*d))
         .min_by_key(|d| (d.abs_diff(want), *d < want))
-        .unwrap_or(1)
+        .unwrap_or(want)
 }
 
 /// Picked expert matmuls on Metal. Zero `bits` means mixed.
@@ -147,7 +146,7 @@ fn sk_load(k: &PickedTrellisSkMetal, _: usize) -> Option<Load> {
     let mut load = Load {
         threads: (s.n / BLOCK) * k.splits * s.rows * THREADS,
         group: THREADS,
-        trips: (s.k / BLOCK / k.splits) as f64,
+        trips: (s.k / BLOCK).div_ceil(k.splits) as f64,
         reads: vec![
             s.form.bytes(out * s.k) as f64,
             (4 * (s.rows / s.repeat) * s.k) as f64,

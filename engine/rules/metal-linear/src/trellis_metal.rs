@@ -71,18 +71,11 @@ fn split_k(tune: TrellisTune<'_>, m: usize, n: usize, k: usize) -> usize {
         return 1;
     }
     if let Some(s) = tune.splits() {
-        let s = s.min(ibs);
-        if ibs.is_multiple_of(s) {
-            return s;
-        }
+        return s.min(ibs);
     }
     let goal = tune.split_goal();
     let cap = tune.split_cap();
-    let want = goal.div_ceil(n / BLOCK).clamp(1, cap).min(ibs);
-    (1..=ibs.min(cap))
-        .filter(|d| ibs.is_multiple_of(*d))
-        .min_by_key(|d| (d.abs_diff(want), *d < want))
-        .unwrap_or(1)
+    goal.div_ceil(n / BLOCK).clamp(1, cap).min(ibs)
 }
 
 pub(crate) fn fixed(entry: &'static str) -> Source {
@@ -101,77 +94,78 @@ fn tile_rows(m: usize, mid_rows: usize, pf32_max_rows: usize) -> usize {
     }
 }
 
+const DENSE_D_MUL1: [[&str; 3]; 8] = [
+    ["tm_mul1_k2_d1", "tm_mul1_k3_d1", "tm_mul1_k4_d1"],
+    ["tm_mul1_k2_d2", "tm_mul1_k3_d2", "tm_mul1_k4_d2"],
+    ["tm_mul1_k2_d3", "tm_mul1_k3_d3", "tm_mul1_k4_d3"],
+    ["tm_mul1_k2_d4", "tm_mul1_k3_d4", "tm_mul1_k4_d4"],
+    ["tm_mul1_k2_d5", "tm_mul1_k3_d5", "tm_mul1_k4_d5"],
+    ["tm_mul1_k2_d6", "tm_mul1_k3_d6", "tm_mul1_k4_d6"],
+    ["tm_mul1_k2_d7", "tm_mul1_k3_d7", "tm_mul1_k4_d7"],
+    ["tm_mul1_k2_d8", "tm_mul1_k3_d8", "tm_mul1_k4_d8"],
+];
+const DENSE_D_PMCGX: [[&str; 3]; 8] = [
+    ["tm_pmcgx_k2_d1", "tm_pmcgx_k3_d1", "tm_pmcgx_k4_d1"],
+    ["tm_pmcgx_k2_d2", "tm_pmcgx_k3_d2", "tm_pmcgx_k4_d2"],
+    ["tm_pmcgx_k2_d3", "tm_pmcgx_k3_d3", "tm_pmcgx_k4_d3"],
+    ["tm_pmcgx_k2_d4", "tm_pmcgx_k3_d4", "tm_pmcgx_k4_d4"],
+    ["tm_pmcgx_k2_d5", "tm_pmcgx_k3_d5", "tm_pmcgx_k4_d5"],
+    ["tm_pmcgx_k2_d6", "tm_pmcgx_k3_d6", "tm_pmcgx_k4_d6"],
+    ["tm_pmcgx_k2_d7", "tm_pmcgx_k3_d7", "tm_pmcgx_k4_d7"],
+    ["tm_pmcgx_k2_d8", "tm_pmcgx_k3_d8", "tm_pmcgx_k4_d8"],
+];
+const DENSE_D_GEN: [&str; 8] = [
+    "tm_gen_d1",
+    "tm_gen_d2",
+    "tm_gen_d3",
+    "tm_gen_d4",
+    "tm_gen_d5",
+    "tm_gen_d6",
+    "tm_gen_d7",
+    "tm_gen_d8",
+];
+const DENSE_PF: [[[&str; 3]; 3]; 3] = [
+    [
+        ["tm_k2_pf16", "tm_k3_pf16", "tm_k4_pf16"],
+        ["tm_mul1_k2_pf16", "tm_mul1_k3_pf16", "tm_mul1_k4_pf16"],
+        ["tm_pmcgx_k2_pf16", "tm_pmcgx_k3_pf16", "tm_pmcgx_k4_pf16"],
+    ],
+    [
+        ["tm_k2_pf32", "tm_k3_pf32", "tm_k4_pf32"],
+        ["tm_mul1_k2_pf32", "tm_mul1_k3_pf32", "tm_mul1_k4_pf32"],
+        ["tm_pmcgx_k2_pf32", "tm_pmcgx_k3_pf32", "tm_pmcgx_k4_pf32"],
+    ],
+    [
+        ["tm_k2_pf64", "tm_k3_pf64", "tm_k4_pf64"],
+        ["tm_mul1_k2_pf64", "tm_mul1_k3_pf64", "tm_mul1_k4_pf64"],
+        ["tm_pmcgx_k2_pf64", "tm_pmcgx_k3_pf64", "tm_pmcgx_k4_pf64"],
+    ],
+];
+
 fn entry(t: &TrellisMetal) -> &'static str {
     let m = t.shape[0];
+    let ki = t.bits.checked_sub(2).filter(|&i| i < 3).map(|i| i as usize);
     if m <= 8 {
-        return match (m, t.book, t.bits) {
-            (1, 0, 2) => "tm_k2_d1",
-            (1, 0, 3) => "tm_k3_d1",
-            (1, 0, 4) => "tm_k4_d1",
-            (1, 2, 2) => "tm_pmcgx_k2_d1",
-            (1, 2, 3) => "tm_pmcgx_k3_d1",
-            (1, 2, 4) => "tm_pmcgx_k4_d1",
-            (1, _, _) => "tm_gen_d1",
-            (2, 2, 2) => "tm_pmcgx_k2_d2",
-            (2, 2, 3) => "tm_pmcgx_k3_d2",
-            (2, 2, 4) => "tm_pmcgx_k4_d2",
-            (2, _, _) => "tm_gen_d2",
-            (3, 2, 2) => "tm_pmcgx_k2_d3",
-            (3, 2, 3) => "tm_pmcgx_k3_d3",
-            (3, 2, 4) => "tm_pmcgx_k4_d3",
-            (3, _, _) => "tm_gen_d3",
-            (4, 2, 2) => "tm_pmcgx_k2_d4",
-            (4, 2, 3) => "tm_pmcgx_k3_d4",
-            (4, 2, 4) => "tm_pmcgx_k4_d4",
-            (4, _, _) => "tm_gen_d4",
-            (5, 2, 2) => "tm_pmcgx_k2_d5",
-            (5, 2, 3) => "tm_pmcgx_k3_d5",
-            (5, 2, 4) => "tm_pmcgx_k4_d5",
-            (5, _, _) => "tm_gen_d5",
-            (6, 2, 2) => "tm_pmcgx_k2_d6",
-            (6, 2, 3) => "tm_pmcgx_k3_d6",
-            (6, 2, 4) => "tm_pmcgx_k4_d6",
-            (6, _, _) => "tm_gen_d6",
-            (7, 2, 2) => "tm_pmcgx_k2_d7",
-            (7, 2, 3) => "tm_pmcgx_k3_d7",
-            (7, 2, 4) => "tm_pmcgx_k4_d7",
-            (7, _, _) => "tm_gen_d7",
-            (8, 2, 2) => "tm_pmcgx_k2_d8",
-            (8, 2, 3) => "tm_pmcgx_k3_d8",
-            (8, 2, 4) => "tm_pmcgx_k4_d8",
-            _ => "tm_gen_d8",
-        };
+        if let Some(k) = ki {
+            match t.book {
+                0 if m == 1 => return ["tm_k2_d1", "tm_k3_d1", "tm_k4_d1"][k],
+                1 => return DENSE_D_MUL1[m - 1][k],
+                2 => return DENSE_D_PMCGX[m - 1][k],
+                _ => {}
+            }
+        }
+        return DENSE_D_GEN[m - 1];
     }
-    if m <= t.mid_rows {
-        return match (t.book, t.bits) {
-            (0, 2) => "tm_k2_pf16",
-            (0, 3) => "tm_k3_pf16",
-            (0, 4) => "tm_k4_pf16",
-            (2, 2) => "tm_pmcgx_k2_pf16",
-            (2, 3) => "tm_pmcgx_k3_pf16",
-            (2, 4) => "tm_pmcgx_k4_pf16",
-            _ => "tm_gen_pf16",
-        };
-    }
-    if m <= t.pf32_max_rows {
-        return match (t.book, t.bits) {
-            (0, 2) => "tm_k2_pf32",
-            (0, 3) => "tm_k3_pf32",
-            (0, 4) => "tm_k4_pf32",
-            (2, 2) => "tm_pmcgx_k2_pf32",
-            (2, 3) => "tm_pmcgx_k3_pf32",
-            (2, 4) => "tm_pmcgx_k4_pf32",
-            _ => "tm_gen_pf32",
-        };
-    }
-    match (t.book, t.bits) {
-        (0, 2) => "tm_k2_pf64",
-        (0, 3) => "tm_k3_pf64",
-        (0, 4) => "tm_k4_pf64",
-        (2, 2) => "tm_pmcgx_k2_pf64",
-        (2, 3) => "tm_pmcgx_k3_pf64",
-        (2, 4) => "tm_pmcgx_k4_pf64",
-        _ => "tm_gen_pf64",
+    let tier = if m <= t.mid_rows {
+        0
+    } else if m <= t.pf32_max_rows {
+        1
+    } else {
+        2
+    };
+    match ki {
+        Some(k) if t.book <= 2 => DENSE_PF[tier][t.book as usize][k],
+        _ => ["tm_gen_pf16", "tm_gen_pf32", "tm_gen_pf64"][tier],
     }
 }
 
@@ -268,7 +262,7 @@ fn load(t: &TrellisMetal, _: usize) -> Option<Load> {
     Some(Load {
         threads: groups * THREADS,
         group: THREADS,
-        trips: (k / BLOCK / t.splits) as f64,
+        trips: (k / BLOCK).div_ceil(t.splits) as f64,
         reads,
         written: (4 * t.splits * m * n) as f64,
         flight: 1024.0,
@@ -895,8 +889,8 @@ fn picked_pf_launches(p: &PickedTrellisPfMetal, step: &Step) -> Vec<Launch> {
 
 /// Matches rotated or plain picked trellis matmuls of either kind.
 fn propose_picked(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let (site, reads) = Coded::find(tree, at, BLOCK)?;
-    if site.any_bf16() {
+    let (site, reads) = Coded::find_capped(tree, at, BLOCK)?;
+    if site.any_bf16() || !matches!(site.post, 0 | 1 | 2 | 5) {
         return None;
     }
     let name = site.form.name();

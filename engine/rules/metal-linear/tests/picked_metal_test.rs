@@ -114,6 +114,10 @@ fn picked_graph_sized(
     match post {
         1 => out = out.mul_vector(&set.signs),
         2 => out = out.act(Act::Silu).mul(extra.as_ref().unwrap()),
+        5 => {
+            let r = out.act(Act::Relu);
+            out = r.mul(&r);
+        }
         _ => {}
     }
     m.finish([(Role::Logits, &out)])
@@ -614,12 +618,14 @@ fn check_ways(form: &str, book: &str, seed: u64) {
         };
         check_case(&settings, c, &mut draws);
     };
-    // Direct decode (small K, no split-K).
-    case([256, 256], 4, 2, 1, 0, &[&direct], false);
-    // Split-K decode across all post modes.
-    for post in [0, 1, 2] {
+    // Direct decode (small K, no split-K), plain and ReLU^2.
+    for post in [0, 5] {
+        case([256, 256], 4, 2, 1, post, &[&direct], false);
+    }
+    // Split-K decode across all post modes, including prime-K uneven split.
+    for post in [0, 1, 2, 5] {
         case(
-            [1024, 512],
+            [1408, 512],
             8,
             1,
             8,
@@ -628,20 +634,23 @@ fn check_ways(form: &str, book: &str, seed: u64) {
             false,
         );
     }
-    // Grouped decode.
-    case([256, 256], 8, 4, 4, 0, &["tm_pick_group", &grp], false);
+    // Grouped decode, plain and ReLU^2.
+    for post in [0, 5] {
+        case([256, 256], 8, 4, 4, post, &["tm_pick_group", &grp], false);
+    }
     // Half-MMA prefill, 16 and 32 rows a tile.
     case([256, 256], 4, 64, 1, 2, &["tm_pick_group", &pf16], false);
-    case([256, 256], 4, 80, 1, 1, &["tm_pick_group", &pf32], false);
+    case([256, 256], 4, 80, 1, 5, &["tm_pick_group", &pf32], false);
     // Metal 4 tensor-op prefill.
     if tensor_ops {
         let want = ["tm_pick_group", "tm_pick_turn_x", &tx];
-        case([256, 256], 4, 64, 1, 2, &want, true);
+        case([256, 256], 4, 64, 1, 5, &want, true);
     }
 }
 
 #[test]
 fn mul1_split_matches_cpu() {
+    check_ways("trellis_k3_mul1", "mul1", 0x51a7_3001);
     check_ways("trellis_k4_mul1", "mul1", 0x51a7_4001);
 }
 

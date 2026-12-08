@@ -108,6 +108,7 @@ fn metal_trellis_matches_cpu() {
         ("trellis_k4_pmul1x", 4, 0, &[1, 12, 40]),
         ("trellis_k3", 3, 0, &[1, 6, 12, 40]),
         ("trellis_k2_mul1", 2, 1, &[1, 4, 24]),
+        ("trellis_k3_mul1", 3, 1, &[1, 4, 24, 40]),
         ("trellis_k2_pmul1x_f16", 2, 1, &[1, 3, 24]),
         ("trellis_k3_pmul1x_f16", 3, 2, &[2, 12]),
         ("trellis_k4_pmul1x_f16", 4, 0, &[1, 8, 40]),
@@ -387,30 +388,41 @@ fn knobs_tuned_parity() {
         return;
     }
     let mut draws = Noise(193);
-    let form = named("trellis_k3_pmcgx").unwrap();
 
-    // Dense tuned cases: mid_rows=24, pf32_max_rows=64, and split_cap=16.
-    let cases: &[(usize, usize, &[&str], &[&str])] = &[
+    // Dense tuned cases: mid_rows=24, pf32_max_rows=64, split_cap=16, uneven mul1 split-K.
+    type Case<'a> = (&'a str, usize, usize, &'a [&'a str], &'a [&'a str]);
+    let cases: &[Case<'_>] = &[
         (
+            "trellis_k3_pmcgx",
             24,
             INP,
             &["trellis_metal:mid_rows=24"],
             &["tm_pmcgx_k3_pf16"],
         ),
         (
+            "trellis_k3_pmcgx",
             40,
             INP,
             &["trellis_metal:pf32_max_rows=64"],
             &["tm_turn_in_pf", "tm_pmcgx_k3_pf32"],
         ),
         (
+            "trellis_k3_pmcgx",
             1,
             2048,
             &["trellis_metal:split_goal=128", "trellis_metal:split_cap=16"],
             &["tm_turn_in_swiz", "tm_pmcgx_k3_d1", "tm_reduce"],
         ),
+        (
+            "trellis_k3_mul1",
+            1,
+            640,
+            &["trellis_metal:splits=3"],
+            &["tm_turn_in_swiz", "tm_mul1_k3_d1", "tm_reduce"],
+        ),
     ];
-    for &(rows, inp, specs, expect) in cases {
+    for &(form_name, rows, inp, specs, expect) in cases {
+        let form = named(form_name).unwrap();
         let g = dense_graph_shape(1, inp, OUT);
         let len = OUT * inp * 3 / 8;
         let codes: Vec<u8> = (0..len).map(|_| (draws.draw() * 256.0) as u8).collect();
