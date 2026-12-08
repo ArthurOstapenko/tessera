@@ -447,7 +447,7 @@ DEC_FC1_DISPATCH(dec_fc1_pmcgx_v3, DEC_PMCGX_BLK, trellis::BOOK_PMCGX, trellis::
                  (trellis::by_width<dec_fc1_run, trellis::BOOK_PMCGX>(ds.ek, DEC_FC1_CALL_ARGS)))
 #endif
 #if !defined(DEC_ONLY_BOOK) || (DEC_ONLY_BOOK == 4 && !defined(DEC_ONLY_K2))
-DEC_FC1_DISPATCH(dec_fc1_pmul1x_v3, DEC_PMUL1X_BLK, trellis::BOOK_PMUL1X, trellis::BOOK_PMUL1X,
+DEC_FC1_DISPATCH(dec_fc1_pmul1x_v3, (__CUDA_ARCH__ >= 1200 && DEC_PMUL1X_BLK > 2 ? 2 : DEC_PMUL1X_BLK), trellis::BOOK_PMUL1X, trellis::BOOK_PMUL1X,
                  (trellis::by_width<dec_fc1_run, trellis::BOOK_PMUL1X>(ds.ek, DEC_FC1_CALL_ARGS)))
 #endif
 #if !defined(DEC_ONLY_BOOK) || DEC_ONLY_BOOK == 0
