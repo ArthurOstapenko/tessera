@@ -1,5 +1,9 @@
 //! Nemotron-3.5-Transcribe ASR, Sortformer diarizer, projector, and CTC encoders.
 
+pub mod align;
+pub mod cache;
+pub mod dsp;
+
 use serde_json::json;
 use tessera_models_core::keys::{At, Keys};
 use tessera_models_core::shared::{Dense, Ln, NOPE, ROPE, affine, layer_norm, packed_block, port};

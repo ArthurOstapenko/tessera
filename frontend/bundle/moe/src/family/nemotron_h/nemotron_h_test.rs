@@ -7,7 +7,7 @@ use tessera_checkpoint::{Error as CpError, Offer, Slice, Stored};
 use tessera_engine::nemotron_h::{Config, program, program_rotated};
 use tessera_engine::trellis::{self, Codebook};
 
-struct Mem(Vec<Slice>, HashMap<String, Vec<f32>>);
+pub(super) struct Mem(pub(super) Vec<Slice>, pub(super) HashMap<String, Vec<f32>>);
 
 impl Offer for Mem {
     fn slices(&self) -> Vec<Slice> {

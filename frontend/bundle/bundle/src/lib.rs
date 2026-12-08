@@ -4,10 +4,10 @@ pub mod family;
 pub mod sprite;
 
 pub use tessera_bundle_core::{
-    Bundle, ChatConfig, DecoderAudio, DecoderVision, LoraSpec, OverlayConfig, Overrides, Pager,
-    Weights, apply_overlays, architectures, each, forward, load, load_audio, load_module,
-    load_named, load_tapped, load_vision, overlays_touch_embed, parts, prepare_bundle, pull,
-    repack_head,
+    Bundle, ChatConfig, DecoderAudio, DecoderVision, LoadedAudio, LoadedVision, LoraSpec,
+    OverlayConfig, Overrides, Pager, Weights, apply_overlays, architectures, each, forward, load,
+    load_audio, load_module, load_named, load_tapped, load_vision, overlays_touch_embed, parts,
+    prepare_bundle, pull, repack_head,
 };
 // Only the cuda build of tessera-hessians names this.
 #[allow(unused_imports)]

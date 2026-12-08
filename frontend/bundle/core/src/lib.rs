@@ -240,10 +240,16 @@ pub struct DecoderAudio {
     pub max_frames: usize,
 }
 
+/// Audio encoder stage(s) and optional host tensors.
+pub struct LoadedAudio {
+    pub stages: Vec<LoadedVision>,
+    pub tensors: Vec<(String, Vec<f32>)>,
+}
+
 /// One registered audio encoder weight loader.
 pub struct AudioLoader {
     pub kind: &'static str,
-    pub load: fn(&DecoderAudio) -> Result<LoadedVision, Failure>,
+    pub load: fn(&DecoderAudio) -> Result<LoadedAudio, Failure>,
 }
 
 arch::gather! {
@@ -269,7 +275,7 @@ macro_rules! audio {
 }
 
 /// Loads audio encoder weights from a `DecoderAudio` descriptor.
-pub fn load_audio(aud: &DecoderAudio) -> Result<LoadedVision, Failure> {
+pub fn load_audio(aud: &DecoderAudio) -> Result<LoadedAudio, Failure> {
     let loader = AUDIO_LOADERS
         .iter()
         .find(|l| l.kind == aud.kind)

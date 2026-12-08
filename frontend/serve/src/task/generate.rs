@@ -17,7 +17,7 @@ use tessera_engine::{
     Batch, Engine, Error, Fair, Graph, Parked, Pins, PleConfig, PleStore, Recipe, SavedKv,
     Settings, Steps,
 };
-use tessera_tasks::api::{Score, Tune};
+use tessera_tasks::api::{Diarize, Score, Tune};
 use tessera_tasks::{AudioTower, Generate, Guides, Job, Queued, Steer, VisionTower};
 use tessera_tokenize::hf::Hf;
 
@@ -567,6 +567,9 @@ pub(super) fn seated(
     load.fill(generate.clone(), |m| {
         m.chat = Some(generate);
         m.generator = Some(queued.clone());
+        m.diarize = queued
+            .diarizer_model()
+            .map(|_| queued.clone() as Arc<dyn Diarize>);
         m.score = score.then_some(queued as Arc<dyn Score>);
         m.tune = tune;
     });

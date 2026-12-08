@@ -1,5 +1,8 @@
 //! Nemotron-H and Nemotron-3.5-Transcribe weight loading and EXLR8 mapping.
 
+mod audio;
+#[cfg(test)]
+mod audio_test;
 #[cfg(test)]
 mod nemotron_h_test;
 
@@ -31,6 +34,7 @@ tessera_bundle_core::arch!(
     forward: |_, ask| build(ask, false),
     part: part,
     ple: ple,
+    audio: audio::descriptor,
 );
 
 const EMBED_STEMS: [&str; 3] = [
@@ -88,6 +92,7 @@ fn adjust_padded_ffn(cfg: &mut Config, slices: &[Slice]) {
 
 fn build(ask: &Ask, is_step: bool) -> Result<Built> {
     let mut cfg = parse_config(ask.json, ask.sizes)?;
+    cfg.multimodal |= audio::has_audio(ask.json);
     let offer = open(ask.dir, ask.manifest)?;
     let slices = offer.slices();
     adjust_padded_ffn(&mut cfg, &slices);
@@ -111,6 +116,7 @@ fn build(ask: &Ask, is_step: bool) -> Result<Built> {
 
 fn part(_: &Arch, cut: &Cut) -> Result<Part> {
     let mut cfg = parse_config(cut.json, cut.sized(256))?;
+    cfg.multimodal |= audio::has_audio(cut.json);
     let slices = open(&cut.dir, cut.manifest)?.slices();
     adjust_padded_ffn(&mut cfg, &slices);
     let layers = cfg.stack.layers;

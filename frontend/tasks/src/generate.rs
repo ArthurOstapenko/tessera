@@ -1,8 +1,8 @@
 //! Generation through the engine thread's queue.
 
 use crate::api::{
-    Chat, Finish, Generator, Params, Refused, Score, Sink, Step, StepLogprob, Tokens, ToolChoice,
-    TopLogprob,
+    Chat, Diarization, Diarize, DiarizeRequest, Finish, Generator, Params, Refused, Score, Sink,
+    Step, StepLogprob, Tokens, ToolChoice, TopLogprob,
 };
 use crate::audio::AudioTower;
 use crate::guided::Guides;
@@ -204,6 +204,41 @@ impl Queued {
             sent();
         }
         Ok(())
+    }
+}
+
+impl Diarize for Queued {
+    fn diarizer_model(&self) -> Option<&'static str> {
+        self.generate
+            .audio
+            .as_deref()
+            .and_then(AudioTower::diarizer_model)
+    }
+
+    fn diarize(&self, req: &DiarizeRequest) -> Result<Diarization, Error> {
+        let aud = self
+            .generate
+            .audio
+            .as_ref()
+            .ok_or("the model does not diarize audio")?;
+        aud.diarize_with(&self.generate.tokenizer, req, |prompt, vis, params| {
+            let (tx, rx) = mpsc::channel();
+            self.generate_visual(
+                prompt,
+                Some(vis),
+                params,
+                Box::new(move |s| tx.send(s).is_ok()),
+            )?;
+            let mut ids = Vec::new();
+            for step in rx {
+                match step {
+                    Step::Token { id, .. } => ids.push(id),
+                    Step::Done { .. } => break,
+                    _ => {}
+                }
+            }
+            Ok(ids)
+        })
     }
 }
 

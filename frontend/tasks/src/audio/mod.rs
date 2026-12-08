@@ -18,6 +18,7 @@ use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 use tessera_engine::Tensor;
+use tessera_engine::nemotron_transcribe::dsp::{hz_to_mel, mel_to_hz};
 
 #[cfg(test)]
 use diarize::format_diarize;
@@ -213,30 +214,6 @@ struct MelTables {
     ranges: [(usize, usize); N_MELS],
     dft_cos: Vec<f64>,
     dft_sin: Vec<f64>,
-}
-
-fn hz_to_mel(freq: f64) -> f64 {
-    let f_sp = 200.0 / 3.0;
-    let min_log_hz = 1000.0;
-    let min_log_mel = min_log_hz / f_sp;
-    let logstep = 6.4f64.ln() / 27.0;
-    if freq >= min_log_hz {
-        min_log_mel + (freq / min_log_hz).ln() / logstep
-    } else {
-        freq / f_sp
-    }
-}
-
-fn mel_to_hz(mel: f64) -> f64 {
-    let f_sp = 200.0 / 3.0;
-    let min_log_hz = 1000.0;
-    let min_log_mel = min_log_hz / f_sp;
-    let logstep = 6.4f64.ln() / 27.0;
-    if mel >= min_log_mel {
-        min_log_hz * ((mel - min_log_mel) * logstep).exp()
-    } else {
-        mel * f_sp
-    }
 }
 
 fn build_tables() -> MelTables {
@@ -730,6 +707,24 @@ pub(crate) fn trim_field(data: &[u8]) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
+fn build_nemotron_prompt(prompt: Option<&str>, language: Option<&str>) -> String {
+    let clean = |s: &str| s.replace("<|im_start|>", "").replace("<|im_end|>", "");
+    let instr = match prompt.map(clean).filter(|s| !s.is_empty()) {
+        Some(p) => p,
+        None => {
+            let lang = language.unwrap_or("as spoken");
+            format!(
+                "Audio transcription. Language: {lang}. Wording: verbatim, including fillers \
+                 and repetitions. Formatting: punctuation and capitalization. Output: transcript only."
+            )
+        }
+    };
+    format!(
+        "<|im_start|>system\n<|im_end|>\n<|im_start|>user\n{instr} <|audio|><|im_end|>\n\
+         <|im_start|>assistant\n<think></think>"
+    )
+}
+
 fn build_asr_prompt(prompt: Option<&str>, language: Option<&str>) -> String {
     let sys = prompt
         .map(|p| p.replace("<|im_start|>", "").replace("<|im_end|>", ""))
@@ -806,9 +801,10 @@ pub(crate) fn transcribe_audio(
     let generator = model.generator.as_ref().ok_or_else(|| {
         TranscribeError::err(400, "this model does not support audio transcription")
     })?;
-    if generator.audio_model().is_none() {
-        return Err(TranscribeError::err(400, "this model has no audio encoder"));
-    }
+    let audio_kind = generator
+        .audio_model()
+        .ok_or_else(|| TranscribeError::err(400, "this model has no audio encoder"))?;
+    let is_nemotron = audio_kind == "nemotron_transcribe";
     let forced_lang = match form.language.as_deref() {
         Some(raw) => Some(normalize_language(raw).ok_or_else(|| {
             TranscribeError::bad(format!("unsupported language: {raw}"), "language")
@@ -817,20 +813,29 @@ pub(crate) fn transcribe_audio(
     };
     let (pcm, duration) = decode_pcm(&form.file, form.ext.as_deref())
         .map_err(|e| TranscribeError::bad(e.to_string(), "file"))?;
-    let prompt_str = build_asr_prompt(form.prompt.as_deref(), forced_lang);
+    let prompt_str = if is_nemotron {
+        build_nemotron_prompt(form.prompt.as_deref(), forced_lang)
+    } else {
+        build_asr_prompt(form.prompt.as_deref(), forced_lang)
+    };
     let prompt_ids = model
         .tokens
         .encode(&prompt_str)
         .map_err(|e| TranscribeError::err(500, format!("encode prompt: {e}")))?;
 
-    let chunks = split_chunks(&pcm, SAMPLE_RATE as usize * MAX_CHUNK_SECS);
+    let chunks = if is_nemotron {
+        vec![pcm.as_slice()]
+    } else {
+        split_chunks(&pcm, SAMPLE_RATE as usize * MAX_CHUNK_SECS)
+    };
     let mut parts = Vec::with_capacity(chunks.len());
     let mut detected_lang = forced_lang.map(str::to_string);
     for chunk in chunks {
         let (expanded, visual) = generator
             .prepare_audio(prompt_ids.clone(), chunk)
             .map_err(|e| TranscribeError::bad(e.to_string(), "file"))?;
-        let max_tokens = model.info.context.saturating_sub(expanded.len()).min(1024);
+        let rem = model.info.context.saturating_sub(expanded.len());
+        let max_tokens = if is_nemotron { rem } else { rem.min(1024) };
         let params = crate::api::Params {
             max_tokens,
             sampling: tessera_engine::Sampling {

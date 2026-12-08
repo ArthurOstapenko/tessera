@@ -1,4 +1,5 @@
 use tessera_bundle::names::rules;
+use tessera_bundle_core::{AUDIO_LOADERS, VISION_LOADERS};
 
 /// Every family name, grouped by registering crate.
 const DENSE: [&str; 10] = [
@@ -26,12 +27,10 @@ fn families_register() {
         assert!(known.iter().any(|k| k.name == *name), "{name}");
     }
     for kind in TOWERS {
-        let found = tessera_bundle_core::VISION_LOADERS
-            .iter()
-            .any(|l| l.kind == kind);
-        assert!(found, "{kind}");
+        assert!(VISION_LOADERS.iter().any(|l| l.kind == kind), "{kind}");
     }
-    let audio = tessera_bundle_core::AUDIO_LOADERS.iter();
-    assert_eq!(audio.map(|l| l.kind).collect::<Vec<_>>(), ["qwen3_asr"]);
+    let mut audio: Vec<_> = AUDIO_LOADERS.iter().map(|l| l.kind).collect();
+    audio.sort_unstable();
+    assert_eq!(audio, ["nemotron_transcribe", "qwen3_asr"]);
     assert!(rules(include_str!("../names/qwen3_vl.json")).unwrap().len() >= 40);
 }

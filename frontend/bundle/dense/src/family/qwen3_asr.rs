@@ -3,7 +3,7 @@
 use tessera_bundle_core::arch::{Arch, Ask, Built, Spot, parse_keys};
 use tessera_bundle_core::names::{Rule, rules as parse_rules};
 use tessera_bundle_core::parts::{Cut, Part, from_offer};
-use tessera_bundle_core::{DecoderAudio, Loaded, LoadedVision, pull_raw, streamed};
+use tessera_bundle_core::{DecoderAudio, Loaded, LoadedAudio, LoadedVision, pull_raw, streamed};
 use tessera_checkpoint::Offer;
 use tessera_engine::Linear;
 use tessera_engine::qwen3_asr::{AudioConfig, Config, audio_program, text_program, text_stepper};
@@ -81,19 +81,22 @@ fn audio(ask: &Ask) -> Result<Option<DecoderAudio>> {
 tessera_bundle_core::audio!("qwen3_asr", load_audio);
 
 /// Loads audio encoder weights from a `DecoderAudio` descriptor.
-fn load_audio(aud: &DecoderAudio) -> Result<LoadedVision> {
+fn load_audio(aud: &DecoderAudio) -> Result<LoadedAudio> {
     let acfg = parse_keys(&aud.json, |k| AudioConfig::read(k, aud.max_frames as u64))?;
     let offer = tessera_bundle_core::offer(&aud.dir, aud.manifest.as_deref())?;
     let graph = audio_program::<Linear>(&acfg);
     let rules = parse_rules(AUDIO_RULES).expect("the repository has Qwen3-ASR audio rules");
     let (raw, pins) = pull_raw(&graph, offer.as_ref(), acfg.layers, &[&rules], &|_| None)?;
     let weights = raw.into_iter().map(Loaded::into_weight).collect();
-    Ok(LoadedVision {
-        graph,
-        weights,
-        pins,
-        newline: None,
-        pos_embed: None,
+    Ok(LoadedAudio {
+        stages: vec![LoadedVision {
+            graph,
+            weights,
+            pins,
+            newline: None,
+            pos_embed: None,
+        }],
+        tensors: Vec::new(),
     })
 }
 
