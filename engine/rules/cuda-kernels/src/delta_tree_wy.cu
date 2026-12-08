@@ -53,11 +53,14 @@ struct alignas(16) TwySmem {
     u32 row_idx[TWY_CHUNK], meta[12], buf_k[TWY_CHUNK][TWY_STRIDE_K];
     union {
         u32 buf_q[TWY_CHUNK][TWY_STRIDE_K];
-        struct { float rhs[TWY_CHUNK][16], out_s0[TWY_CHUNK][16]; u32 u_hilo[2][32][TWY_STRIDE_U]; } solve;
+        struct { float rhs[TWY_CHUNK][16], pad[TWY_CHUNK][16]; u32 u_hilo[2][32][TWY_STRIDE_U]; } solve;
         struct { float q[TWY_DK], k[TWY_DK], v[32], pred[4][32], out[4][32]; } seq;
     } work_a;
     union { struct { float L[TWY_CHUNK][TWY_CHUNK], CQ[TWY_CHUNK][TWY_CHUNK]; } tri; u32 kdec_hi[TWY_DK][TWY_STRIDE_U]; } work_lcq;
-    union { u32 buf_s[2][16][TWY_STRIDE_K], kdec_lo[TWY_DK][TWY_STRIDE_U]; float u_sol[TWY_CHUNK][16]; } work_b;
+    union {
+        u32 buf_s[2][16][TWY_STRIDE_K], kdec_lo[TWY_DK][TWY_STRIDE_U];
+        struct { u32 l_hi[TWY_CHUNK][TWY_STRIDE_U], l_lo[TWY_CHUNK][TWY_STRIDE_U], cq_bf[TWY_CHUNK][TWY_STRIDE_U], rhs_hilo[2][16][TWY_STRIDE_U]; } tc;
+    } work_b;
 };
 static_assert(sizeof(TwySmem) == 32944u, "TwySmem size");
 // 32-row, 32-col Mamba-2 SSD shared workspace (29,360 B).
@@ -249,6 +252,18 @@ TESSERA_FN void twy_gemm_kq_s_k64(float pk[4], float pq[4], u32 a_k, u32 a_q, u3
         twy_ldm2(b0, bs0_row + b_off); twy_ldm2(b1, bs1_row + b_off);
         twy_ldm4(ka, ak_row + a_off); twy_mma(pk, ka, b0); twy_mma(pk, ka, b1);
         twy_ldm4(qa, aq_row + a_off); twy_mma(pq, qa, b0); twy_mma(pq, qa, b1);
+    }
+}
+template <bool HILO_A>
+TESSERA_FN void twy_gemm_32x16_tc(float acc[4], u32 a0, u32 a1, u32 b0, u32 b1, u32 wm, u32 wn, u32 lane, u32 k_steps) {
+    u32 ar = (wm << 4u) + (lane & 15u), br = (wn << 3u) + (lane & 7u), a_sw = (ar >> 1u) & 3u, b_sw = (br >> 1u) & 3u;
+    u32 ac = lane >> 4u, bc = (lane >> 3u) & 1u, ra0 = a0 + (ar << 6u), ra1 = a1 + (ar << 6u), rb0 = b0 + (br << 6u), rb1 = b1 + (br << 6u);
+#pragma unroll 1
+    for (u32 st = 0u; st < k_steps; st++) {
+        u32 a_off = (((st << 1u) | ac) ^ a_sw) << 4u, b_off = (((st << 1u) | bc) ^ b_sw) << 4u, fa0[4], fb0[2], fb1[2];
+        twy_ldm4(fa0, ra0 + a_off); twy_ldm2(fb0, rb0 + b_off); twy_ldm2(fb1, rb1 + b_off);
+        twy_mma(acc, fa0, fb0); twy_mma(acc, fa0, fb1);
+        if constexpr (HILO_A) { u32 fa1[4]; twy_ldm4(fa1, ra1 + a_off); twy_mma(acc, fa1, fb0); }
     }
 }
 TESSERA_FN void twy_gemm_state_update(float s_reg[2][TWY_NT][4], u32 a_kd0, u32 a_kd1, u32 a_u0, u32 a_u1, u32 warp, u32 k_steps) {
@@ -553,8 +568,15 @@ TESSERA_FN void twy_run(
         }
         __syncthreads();
         twy_invert_32x32(sm.work_lcq.tri.L, cnt, tid, warp, lane);
-        u32 c0 = (wn << 3u) + (t << 1u), c1 = c0 + 1u, rows2[2] = {r0, r1};
-        u32 r_lo = tid >> 3u, r_hi = 31u - r_lo, col0 = (tid & 7u) << 1u, col1 = col0 + 1u;
+#pragma unroll 1
+        for (u32 it = 0u; it < 4u; it++) {
+            u32 lin = tid + (it << 7u), r = lin >> 4u, ap = lin & 15u, a0 = ap << 1u, a1 = a0 + 1u, hi, lo, sw = twy_sw16(r, ap);
+            float l0 = (r < cnt && a0 <= r) ? sm.work_lcq.tri.L[r][twy_sw32(r, a0)] : 0.0f, l1 = (r < cnt && a1 <= r) ? sm.work_lcq.tri.L[r][twy_sw32(r, a1)] : 0.0f;
+            float q0 = (r < cnt && a0 <= r) ? sm.work_lcq.tri.CQ[r][twy_sw32(r, a0)] : 0.0f, q1 = (r < cnt && a1 <= r) ? sm.work_lcq.tri.CQ[r][twy_sw32(r, a1)] : 0.0f;
+            twy_pack_hilo(l0, l1, hi, lo);
+            sm.work_b.tc.l_hi[r][sw] = hi; sm.work_b.tc.l_lo[r][sw] = lo; sm.work_b.tc.cq_bf[r][sw] = twy_pack_bf16(q0, q1);
+        }
+        u32 c0 = (wn << 3u) + (t << 1u), c1 = c0 + 1u, rows2[2] = {r0, r1}, ks = (cnt <= 16u) ? 1u : 2u;
         bool need_state = (store != 0u) || (sm.meta[7] < rows);
 #pragma unroll
         for (u32 vh = 0u; vh < TWY_VH; vh++) {
@@ -562,51 +584,45 @@ TESSERA_FN void twy_run(
             if (vh > 0u) __syncthreads();
 #pragma unroll
             for (u32 ri = 0u; ri < 2u; ri++) {
-                u32 rr = rows2[ri];
-                float br = twy_aux(sm, 1u, rr), eg = twy_aux(sm, 2u, rr);
-                float pk0 = pk[vh][ri << 1u], pk1 = pk[vh][(ri << 1u) + 1u], pq0 = pq[vh][ri << 1u], pq1 = pq[vh][(ri << 1u) + 1u];
+                u32 rr = rows2[ri]; float br = twy_aux(sm, 1u, rr), eg = twy_aux(sm, 2u, rr);
+                float pk0 = pk[vh][ri << 1u], pk1 = pk[vh][(ri << 1u) + 1u];
+                pq[vh][ri << 1u] *= eg; pq[vh][(ri << 1u) + 1u] *= eg;
                 if (rr < cnt && vb + c1 < width) {
                     u64 v_off = (u64(sm.row_idx[rr]) * u64(heads) + u64(h)) * u64(width) + u64(vb + c0);
                     float2 vv = ((v_off & 1ull) == 0ull) ? twy_load_pair(v, v_off >> 1u, v_fmt) : make_float2(twy_load_io(v, v_off, v_fmt), twy_load_io(v, v_off + 1ull, v_fmt));
                     sm.work_a.solve.rhs[rr][c0] = br * (vv.x - eg * pk0); sm.work_a.solve.rhs[rr][c1] = br * (vv.y - eg * pk1);
-                    sm.work_a.solve.out_s0[rr][c0] = eg * pq0; sm.work_a.solve.out_s0[rr][c1] = eg * pq1;
                 } else {
-                    if (rr < cnt && vb + c0 < width) {
-                        u64 v_off = (u64(sm.row_idx[rr]) * u64(heads) + u64(h)) * u64(width) + u64(vb + c0);
-                        sm.work_a.solve.rhs[rr][c0] = br * (twy_load_io(v, v_off, v_fmt) - eg * pk0); sm.work_a.solve.out_s0[rr][c0] = eg * pq0;
-                    } else { sm.work_a.solve.rhs[rr][c0] = 0.0f; sm.work_a.solve.out_s0[rr][c0] = 0.0f; }
-                    sm.work_a.solve.rhs[rr][c1] = 0.0f; sm.work_a.solve.out_s0[rr][c1] = 0.0f;
+                    sm.work_a.solve.rhs[rr][c0] = (rr < cnt && vb + c0 < width) ? br * (twy_load_io(v, (u64(sm.row_idx[rr]) * u64(heads) + u64(h)) * u64(width) + u64(vb + c0), v_fmt) - eg * pk0) : 0.0f;
+                    sm.work_a.solve.rhs[rr][c1] = 0.0f;
                 }
             }
             __syncthreads();
-            {
-                float u0a = 0.0f, u1a = 0.0f, u0b = 0.0f, u1b = 0.0f;
-                if (r_lo < cnt) for (u32 a = 0u; a <= r_lo; a++) { float tv = sm.work_lcq.tri.L[r_lo][twy_sw32(r_lo, a)]; u0a = fmaf(tv, sm.work_a.solve.rhs[a][col0], u0a); u1a = fmaf(tv, sm.work_a.solve.rhs[a][col1], u1a); }
-                if (r_hi < cnt) for (u32 a = 0u; a <= r_hi; a++) { float tv = sm.work_lcq.tri.L[r_hi][twy_sw32(r_hi, a)]; u0b = fmaf(tv, sm.work_a.solve.rhs[a][col0], u0b); u1b = fmaf(tv, sm.work_a.solve.rhs[a][col1], u1b); }
-                sm.work_b.u_sol[r_lo][col0] = (r_lo < cnt) ? u0a : 0.0f; sm.work_b.u_sol[r_lo][col1] = (r_lo < cnt) ? u1a : 0.0f;
-                sm.work_b.u_sol[r_hi][col0] = (r_hi < cnt) ? u0b : 0.0f; sm.work_b.u_sol[r_hi][col1] = (r_hi < cnt) ? u1b : 0.0f;
-            }
-            __syncthreads();
-            {
-                u32 pr_rows[2] = {r_lo, r_hi};
-#pragma unroll
-                for (u32 ri = 0u; ri < 2u; ri++) {
-                    u32 m = pr_rows[ri];
-                    if (m < cnt && vb + col0 < width) {
-                        float o0 = sm.work_a.solve.out_s0[m][col0], o1 = sm.work_a.solve.out_s0[m][col1];
-                        for (u32 a = 0u; a <= m; a++) { float cv = sm.work_lcq.tri.CQ[m][twy_sw32(m, a)]; o0 = fmaf(cv, sm.work_b.u_sol[a][col0], o0); o1 = fmaf(cv, sm.work_b.u_sol[a][col1], o1); }
-                        twy_store_pair(out, (u64(sm.row_idx[m]) * u64(heads) + u64(h)) * u64(width) + u64(vb + col0), o0 * scale, o1 * scale, o_fmt, vb + col1 < width);
-                    }
-                }
-            }
-            if (need_state) {
 #pragma unroll 1
-                for (u32 it = 0u; it < 2u; it++) {
-                    u32 lin = tid + (it << 7u), j = lin >> 4u, ap = lin & 15u, a0 = ap << 1u, a1 = a0 + 1u, hi, lo;
-                    twy_pack_hilo((a0 < cnt) ? sm.work_b.u_sol[a0][j] : 0.0f, (a1 < cnt) ? sm.work_b.u_sol[a1][j] : 0.0f, hi, lo);
-                    u32 row_u = (vh << 4u) + j, sw = twy_sw16(row_u, ap);
-                    sm.work_a.solve.u_hilo[0][row_u][sw] = hi; sm.work_a.solve.u_hilo[1][row_u][sw] = lo;
-                }
+            for (u32 it = 0u; it < 2u; it++) {
+                u32 lin = tid + (it << 7u), j = lin >> 4u, ap = lin & 15u, a0 = ap << 1u, a1 = a0 + 1u, hi, lo, sw = twy_sw16(j, ap);
+                twy_pack_hilo((a0 < cnt) ? sm.work_a.solve.rhs[a0][j] : 0.0f, (a1 < cnt) ? sm.work_a.solve.rhs[a1][j] : 0.0f, hi, lo);
+                sm.work_b.tc.rhs_hilo[0][j][sw] = hi; sm.work_b.tc.rhs_hilo[1][j][sw] = lo;
+            }
+            __syncthreads();
+            float u_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            twy_gemm_32x16_tc<true>(u_acc, twy_smem_addr(&sm.work_b.tc.l_hi[0][0]), twy_smem_addr(&sm.work_b.tc.l_lo[0][0]),
+                                    twy_smem_addr(&sm.work_b.tc.rhs_hilo[0][0][0]), twy_smem_addr(&sm.work_b.tc.rhs_hilo[1][0][0]), wm, wn, lane, ks);
+            sm.work_a.solve.rhs[r0][c0] = (r0 < cnt) ? u_acc[0] : 0.0f; sm.work_a.solve.rhs[r0][c1] = (r0 < cnt) ? u_acc[1] : 0.0f;
+            sm.work_a.solve.rhs[r1][c0] = (r1 < cnt) ? u_acc[2] : 0.0f; sm.work_a.solve.rhs[r1][c1] = (r1 < cnt) ? u_acc[3] : 0.0f;
+            __syncthreads();
+#pragma unroll 1
+            for (u32 it = 0u; it < 2u; it++) {
+                u32 lin = tid + (it << 7u), j = lin >> 4u, ap = lin & 15u, a0 = ap << 1u, a1 = a0 + 1u, hi, lo;
+                twy_pack_hilo((a0 < cnt) ? sm.work_a.solve.rhs[a0][j] : 0.0f, (a1 < cnt) ? sm.work_a.solve.rhs[a1][j] : 0.0f, hi, lo);
+                u32 row_u = (vh << 4u) + j, sw = twy_sw16(row_u, ap);
+                sm.work_a.solve.u_hilo[0][row_u][sw] = hi; sm.work_a.solve.u_hilo[1][row_u][sw] = lo;
+            }
+            __syncthreads();
+            twy_gemm_32x16_tc<false>(pq[vh], twy_smem_addr(&sm.work_b.tc.cq_bf[0][0]), 0u,
+                                     twy_smem_addr(&sm.work_a.solve.u_hilo[0][vh << 4u][0]), twy_smem_addr(&sm.work_a.solve.u_hilo[1][vh << 4u][0]), wm, wn, lane, ks);
+            if (vb + c0 < width) {
+                if (r0 < cnt) twy_store_pair(out, (u64(sm.row_idx[r0]) * u64(heads) + u64(h)) * u64(width) + u64(vb + c0), pq[vh][0] * scale, pq[vh][1] * scale, o_fmt, vb + c1 < width);
+                if (r1 < cnt) twy_store_pair(out, (u64(sm.row_idx[r1]) * u64(heads) + u64(h)) * u64(width) + u64(vb + c0), pq[vh][2] * scale, pq[vh][3] * scale, o_fmt, vb + c1 < width);
             }
         }
         if (!need_state) break;
