@@ -496,10 +496,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             if let Some(grid) = sums.as_deref_mut() {
                 grid.pause()?;
             }
-            let graph = match self.ctx.capture_l2(l2, || {
-                let cap = if cross { sums.as_deref_mut() } else { None };
-                self.launch_all(steps.clone(), cap, profiled)
-            }) {
+            let graph = match self.capture_steps(l2, &steps, cross, sums.as_deref_mut(), profiled) {
                 Ok(graph) => graph,
                 Err(Capture::Split(at)) => return Ok((None, Some(at))),
                 Err(Capture::Err(e)) => return Err(e),

@@ -109,6 +109,36 @@ fn growth_clears_graphs() {
     assert_eq!((allocs, frees, captures, replays), (2, 1, 3, 5));
 }
 
+/// Capture out of memory frees cached graphs, then retries once.
+#[test]
+fn capture_oom_retries() {
+    // CUDA text and L0 hex both trigger the retry.
+    for msg in ["out of memory", "zeMemAllocDevice returned 0x70000003"] {
+        let plan = scratch_plan(&[256, 256]);
+        let (_guard, mut runner, ctx) = open_mock(plan.clone());
+        // Empty cache frees nothing, so the failure reaches the caller.
+        ctx.state().fail_capture = true;
+        ctx.state().capture_msg = Some(msg.to_string());
+        let err = runner.submit(0..2).unwrap_err().to_string();
+        assert!(err.contains(msg), "{err}");
+        assert_eq!((counts(ctx).3, counts(ctx).4), (0, 0));
+
+        // Cached graphs make room, so one retry captures and replays.
+        runner.submit(0..2).unwrap();
+        assert_eq!((counts(ctx).3, counts(ctx).4), (1, 1));
+        ctx.state().fail_capture = true;
+        runner.submit(0..1).unwrap();
+        let events = ctx.state().events.clone();
+        // Each failing capture is one-shot: two attempts, then success.
+        assert_eq!(events.iter().filter(|e| **e == "capture_err").count(), 2);
+        assert!(
+            events.iter().any(|e| e.starts_with("drop_graph:")),
+            "cached graphs survived: {events:?}"
+        );
+        assert_eq!((counts(ctx).3, counts(ctx).4), (2, 2));
+    }
+}
+
 #[derive(Default)]
 struct SumLog {
     starts: usize,
@@ -238,6 +268,27 @@ impl Sum for MockSum {
 
     fn spent(&mut self) -> Result<Option<[f64; 2]>, RunError> {
         Ok(self.timed.then_some([0.001, 0.002]))
+    }
+}
+
+/// One [`MockSum`] grid driven by ranks sharing a device.
+struct Share(Rc<RefCell<MockSum>>);
+
+impl Sum for Share {
+    fn sum(&mut self, f: u64, t: u64, n: usize, w: DType) -> Result<(), RunError> {
+        self.0.borrow_mut().sum(f, t, n, w)
+    }
+    fn gather(&mut self, f: u64, t: u64, p: usize, k: usize, r: usize) -> Result<bool, RunError> {
+        self.0.borrow_mut().gather(f, t, p, k, r)
+    }
+    fn capturable(&self) -> bool {
+        self.0.borrow().capturable()
+    }
+    fn pause(&mut self) -> Result<(), RunError> {
+        self.0.borrow_mut().pause()
+    }
+    fn check(&mut self) -> Result<(), RunError> {
+        self.0.borrow_mut().check()
     }
 }
 
@@ -483,31 +534,6 @@ fn sums_split_fallbacks() {
 
     // Shared grid pauses on cold peer replan, stays hot warm.
     {
-        struct Share(Rc<RefCell<MockSum>>);
-        impl Sum for Share {
-            fn sum(&mut self, f: u64, t: u64, n: usize, w: DType) -> Result<(), RunError> {
-                self.0.borrow_mut().sum(f, t, n, w)
-            }
-            fn gather(
-                &mut self,
-                f: u64,
-                t: u64,
-                p: usize,
-                k: usize,
-                r: usize,
-            ) -> Result<bool, RunError> {
-                self.0.borrow_mut().gather(f, t, p, k, r)
-            }
-            fn capturable(&self) -> bool {
-                self.0.borrow().capturable()
-            }
-            fn pause(&mut self) -> Result<(), RunError> {
-                self.0.borrow_mut().pause()
-            }
-            fn check(&mut self) -> Result<(), RunError> {
-                self.0.borrow_mut().check()
-            }
-        }
         let (_guard, ctx) = lock_ctx();
         ctx.state().fixed_stats = Some((40, 2048, 4));
         let (mock_sum, log, job) = MockSum::new(ctx, true, true);
@@ -538,6 +564,72 @@ fn sums_split_fallbacks() {
         drop(r1);
         drop(r2);
     }
+}
+
+/// OOM on one rank frees only that rank's cached graphs.
+#[test]
+fn rank_oom_evicts() {
+    let (_guard, ctx) = lock_ctx();
+    ctx.state().fixed_stats = Some((40, 2048, 4));
+    let (mock_sum, log, job) = MockSum::new(ctx, true, true);
+    let shared = Rc::new(RefCell::new(mock_sum));
+    let make = |p: Plan| {
+        let t = CountTransport(Arc::new(Mutex::new(0)));
+        let mut r =
+            tessera_run_device::testing::rank::<TinyDevice, _>(p, &settings(None), t).unwrap();
+        r = r.with_grid(Some(Box::new(Share(shared.clone())))).unwrap();
+        r.launching(graphed(true));
+        r
+    };
+    let plan = ranked_plan(256);
+    let steps = plan.steps.len();
+    let (mut peer, mut tight) = (make(plan.clone()), make(plan.clone()));
+    peer.submit(0..steps).unwrap();
+    let peer_ptr = peer.address(plan.steps[0].write).unwrap();
+    tight.submit(0..steps).unwrap();
+    let tight_ptr = tight.address(plan.steps[0].write).unwrap();
+    assert_ne!(peer_ptr, tight_ptr, "ranks share one pool");
+    assert_eq!(counts(ctx).3, 2, "one graph per rank");
+
+    // Pool runs dry while the second rank records a shape.
+    let paused = sum_counts(&log).1;
+    let hot = ctx.state().grid_running;
+    ctx.state().fail_capture = true;
+    ctx.state().capture_msg = Some("zeMemAllocDevice returned 0x70000003".into());
+    tight.submit(0..steps - 1).unwrap();
+
+    let events = ctx.state().events.clone();
+    assert_eq!(
+        events.iter().filter(|e| **e == "capture_err").count(),
+        1,
+        "expected one OOM attempt: {events:?}"
+    );
+    let dropped: Vec<String> = events
+        .iter()
+        .filter(|e| e.starts_with("drop_graph:"))
+        .cloned()
+        .collect();
+    assert_eq!(
+        dropped,
+        [format!("drop_graph:{tight_ptr:#x}")],
+        "peer graphs survived: {events:?}"
+    );
+    // The eviction had to quiesce the peer's running grid.
+    assert!(hot, "peer left the shared grid cold");
+    assert!(
+        sum_counts(&log).1 > paused,
+        "shared grid never paused for the eviction"
+    );
+    assert!(read_u64(ctx, job) > 0, "sums stopped after recovery");
+
+    // Peer replays warm, the evicted rank recaptures its graph.
+    let (captures, replays) = (counts(ctx).3, counts(ctx).4);
+    peer.submit(0..steps).unwrap();
+    assert_eq!((counts(ctx).3, counts(ctx).4), (captures, replays + 1));
+    tight.submit(0..steps).unwrap();
+    assert_eq!((counts(ctx).3, counts(ctx).4), (captures + 1, replays + 2));
+    drop(peer);
+    drop(tight);
 }
 
 #[test]

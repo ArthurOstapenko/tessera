@@ -5,6 +5,7 @@ use super::tally::Tally;
 use crate::cache::Prepared;
 use crate::marks;
 use crate::paged;
+use crate::tap_stage::is_alloc_oom;
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -588,12 +589,17 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         };
         let bound = match bind_once(self, &mut sum) {
             Ok(r) => Ok(r),
-            Err(_)
+            Err(e)
                 if self.stash.alloc_bytes() > 0
                     || self.tap_stage.alloc_bytes() > 0
-                    || self.base.held.grows_large_scratch(plan) =>
+                    || self.base.held.grows_large_scratch(plan)
+                    || (is_alloc_oom(&e)
+                        && !(self.graphs.is_empty()
+                            && self.evicted.is_empty()
+                            && self.retired.is_empty())) =>
             {
                 // Free scratch or stash before retrying bind.
+                eprintln!("warning: buffer bind failed, freeing graphs and scratch: {e}");
                 if let Some(pager) = &mut self.pager {
                     pager.unlend(self.ctx, None)?;
                 }

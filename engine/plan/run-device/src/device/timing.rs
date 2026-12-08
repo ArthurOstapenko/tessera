@@ -3,6 +3,7 @@
 use super::{Runner, device_buf};
 use crate::cache::Lru;
 use crate::marks;
+use crate::tap_stage::is_alloc_oom;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::ops::Range;
@@ -14,7 +15,7 @@ use tessera_profile::Marks;
 use tessera_run::Error;
 use tessera_run::kernels;
 use tessera_run::overrides::{self, Pending, Ready};
-use tessera_run::rank::Sum;
+use tessera_run::rank::{Capture, Sum};
 use tessera_run::run::{Reload, Run};
 
 struct PreparedMarks<K> {
@@ -502,6 +503,32 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             }
         }
         self.finish_evicted()
+    }
+
+    /// Records `steps` as a graph, retrying once after freeing graphs.
+    pub(super) fn capture_steps(
+        &mut self,
+        l2: (u64, usize, usize),
+        steps: &Range<usize>,
+        cross: bool,
+        mut sums: Option<&mut (dyn Sum + 'static)>,
+        profiled: bool,
+    ) -> Result<D::Graph, Capture> {
+        let mut freed = false;
+        loop {
+            let captured = self.ctx.capture_l2(l2, || {
+                let cap = if cross { sums.as_deref_mut() } else { None };
+                self.launch_all(steps.clone(), cap, profiled)
+            });
+            match captured {
+                Err(Capture::Err(e)) if !freed && !self.graphs.is_empty() && is_alloc_oom(&e) => {
+                    eprintln!("warning: graph capture out of memory, freeing cached graphs: {e}");
+                    self.clear_graphs().map_err(Capture::Err)?;
+                    freed = true;
+                }
+                other => return other,
+            }
+        }
     }
 
     /// Clears all graphs after syncing. Keeps ownership on sync error.

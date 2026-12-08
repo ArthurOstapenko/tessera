@@ -32,6 +32,8 @@ struct StampOp {
 pub struct MockState {
     pub events: Vec<String>,
     pub fail_alloc: Option<usize>,
+    pub fail_capture: bool,
+    pub capture_msg: Option<String>,
     pub fail_finish: usize,
     pub grid_running: bool,
     pub attr_calls: Vec<(u32, u32)>,
@@ -417,6 +419,14 @@ impl Device for TinyDevice {
         {
             let mut s = self.state();
             assert!(!s.grid_running, "capture while grid ran");
+            if std::mem::take(&mut s.fail_capture) {
+                s.events.push("capture_err".into());
+                let msg = s
+                    .capture_msg
+                    .clone()
+                    .unwrap_or_else(|| "out of memory".into());
+                return Err(GpuError::Cuda(msg).into());
+            }
             s.recording = Some((Vec::new(), Vec::new(), Vec::new()));
         }
         let res = record();

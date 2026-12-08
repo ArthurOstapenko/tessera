@@ -19,6 +19,8 @@ mod paged;
 mod paged_test;
 mod rank;
 mod tap_stage;
+#[cfg(test)]
+mod tap_stage_test;
 pub mod testing;
 
 pub use device::DeviceSampler;
