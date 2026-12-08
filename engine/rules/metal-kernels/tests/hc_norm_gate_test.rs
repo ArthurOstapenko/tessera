@@ -14,6 +14,18 @@ use tessera_testkit::{Noise, max_abs_diff};
 use tessera_trace::{Model, Norm, Port, Vector, Weights};
 
 const HC: DimName = DimName::named("Hc");
+const GRP: DimName = DimName::named("Grp");
+const GRP_W: DimName = DimName::named("GrpW");
+const HEADS_D: DimName = DimName::named("HeadsD");
+const HDIM: DimName = DimName::named("HDim");
+
+#[derive(Weights)]
+struct GateNormW {
+    #[shape(HEADS_D)]
+    d: Vector,
+    #[shape(Hidden)]
+    norm: Vector,
+}
 
 #[derive(Weights)]
 struct GainW {
@@ -162,6 +174,120 @@ fn hc_post_norm_parity() {
             let off = max_abs_diff(g_t.floats().unwrap(), w_t.floats().unwrap());
             assert!(off < 5e-4, "out[{idx}] {rows}x{hc}x{hidden}: off {off:e}");
         }
+    }
+}
+
+fn gate_norm_graph(groups: u64, width: u64, heads: u64, head_dim: u64, has_d: bool) -> Graph {
+    let total = groups * width;
+    let m = Model::new(vec![
+        Dim::bounded(Rows, 256),
+        Dim::fixed(Hidden, total),
+        Dim::fixed(GRP, groups),
+        Dim::fixed(GRP_W, width),
+        Dim::fixed(HEADS_D, heads),
+        Dim::fixed(HDIM, head_dim),
+    ]);
+    let w: GateNormW = tessera_trace::declare(&m);
+    let ty_h = TensorType::new([Rows, HEADS_D, HDIM], DType::F32);
+    let ty_f = TensorType::new([Rows, Hidden], DType::F32);
+    let out = if has_d {
+        let [scan, x, gate] = m.entry(
+            EntryKind::Forward,
+            [port(ty_h.clone()), port(ty_h), port(ty_f)],
+        );
+        let d_exp =
+            w.d.stored()
+                .reshape(vec![HEADS_D.into(), 1u64.into()])
+                .expand(1, HDIM);
+        scan.add(&x.mul(&d_exp))
+            .reshape(vec![Rows.into(), Hidden.into()])
+            .mul(&gate.act(Act::Silu))
+            .reshape(vec![Rows.into(), GRP.into(), GRP_W.into()])
+            .rms(1e-5)
+            .reshape(vec![Rows.into(), Hidden.into()])
+            .mul_vector(&w.norm)
+    } else {
+        let [scan, gate] = m.entry(EntryKind::Forward, [port(ty_f.clone()), port(ty_f)]);
+        scan.mul(&gate.act(Act::Silu))
+            .reshape(vec![Rows.into(), GRP.into(), GRP_W.into()])
+            .rms(1e-5)
+            .reshape(vec![Rows.into(), Hidden.into()])
+            .mul_vector(&w.norm)
+    };
+    m.finish([(Role::Logits, &out)])
+}
+
+#[test]
+fn gate_norm_parity() {
+    let Some(settings) = runs()
+        .into_iter()
+        .find(|s| Device::guess(s).platform.backend == "metal")
+    else {
+        return;
+    };
+    let mut rng = Noise(0x6a7e_9001);
+    for &(rows, groups, width, heads, head_dim, has_d, bf16, want_entry) in &[
+        (
+            1usize,
+            8usize,
+            512usize,
+            64usize,
+            64usize,
+            true,
+            true,
+            "mng_post_w1",
+        ),
+        (4, 8, 512, 64, 64, true, false, "mng_post_w1"),
+        (40, 8, 512, 64, 64, true, true, "mng_post_w4"),
+        (4, 4, 256, 16, 64, false, true, "mng_post_w1"),
+        (80, 4, 384, 24, 64, true, false, "mng_post_w4"),
+    ] {
+        let total = groups * width;
+        let g = gate_norm_graph(
+            groups as u64,
+            width as u64,
+            heads as u64,
+            head_dim as u64,
+            has_d,
+        );
+        let form = if bf16 { BF16_FORM } else { F32_FORM };
+        let dev = Device::guess(&settings).pinned(Pins::all(form));
+        let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
+        let entries: Vec<_> = plan
+            .steps
+            .iter()
+            .filter_map(|s| match s.kernel.source() {
+                Source::Fixed { entry, .. } => Some(entry),
+                Source::Made(_) => None,
+            })
+            .collect();
+        assert_eq!(entries, [want_entry], "{rows}x{groups}x{width} d={has_d}");
+        let d_raw = fill(vec![heads], &mut rng);
+        let d_w = Tensor::f32(d_raw.shape.clone(), form.roundtrip(d_raw.floats().unwrap()));
+        let n_raw = fill(vec![total], &mut rng);
+        let n_w = Tensor::f32(n_raw.shape.clone(), form.roundtrip(n_raw.floats().unwrap()));
+        let ins = if has_d {
+            vec![
+                fill(vec![rows, heads, head_dim], &mut rng),
+                fill(vec![rows, heads, head_dim], &mut rng),
+                fill(vec![rows, total], &mut rng),
+            ]
+        } else {
+            vec![
+                fill(vec![rows, total], &mut rng),
+                fill(vec![rows, total], &mut rng),
+            ]
+        };
+        let want = run(&g, &[d_w.clone(), n_w.clone()], 0, &ins).unwrap();
+        let mut runner = open(plan, &settings).unwrap();
+        if has_d {
+            runner.load(0, d_w.view()).unwrap();
+        }
+        runner.load(1, n_w.view()).unwrap();
+        let views: Vec<_> = ins.iter().map(Tensor::view).collect();
+        let got = runner.run(&views).unwrap().remove(0);
+        let off = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
+        assert!(off < 5e-4, "{rows}x{groups}x{width} d={has_d}: off {off:e}");
     }
 }
 
