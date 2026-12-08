@@ -1,0 +1,171 @@
+// Intel Xe2 EXLR8 picked MoE decode kernels.
+
+#ifndef INTEL_TRELLIS_MOE
+#define INTEL_TRELLIS_MOE
+
+#define TRELLIS_X_BF16 1u
+#define TRELLIS_UP_CAP 2u
+#define TRELLIS_UP_BF16 4u
+#define TRELLIS_GATE_CAP 8u
+#define TRELLIS_INNER_BF16 16u
+#define TRELLIS_UP_CLAMP 32u
+#define TRELLIS_GATE_CLAMP 64u
+
+#define TRELLIS_DOWN_BF16 1u
+#define TRELLIS_WEIGHT_BF16 2u
+#define TRELLIS_OUT_BF16 4u
+
+// Gate, up, SwiGLU and the down input rotation.
+#ifdef TRELLIS_FC1
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void intel_trellis_fc1(
+    global const float *x,
+    global const uint *ids,
+    global const uchar *gw,
+    global const float *gsu,
+    global const float *gsv,
+    global const uchar *uw,
+    global const float *usu,
+    global const float *usv,
+    global const float *dsu,
+    global float *mid,
+    uint hidden,
+    uint ffn,
+    uint count,
+    uint first,
+    uint repeat,
+    uint flags,
+    float up_cap,
+    float gate_cap)
+{
+    uint slot = get_global_id(1);
+    uint lid = get_local_id(0);
+    uint col = (get_group_id(0) << 7u) + lid;
+    uint rid = ids[slot];
+    if (rid < first || rid - first >= count) {
+        return;
+    }
+    uint raw = rid - first, b = raw;
+    bool x_bf = (flags & TRELLIS_X_BF16) != 0u;
+    bool up_capf = (flags & TRELLIS_UP_CAP) != 0u;
+    bool up_bf = (flags & TRELLIS_UP_BF16) != 0u;
+    bool gate_capf = (flags & TRELLIS_GATE_CAP) != 0u;
+    bool inner_bf = (flags & TRELLIS_INNER_BF16) != 0u;
+    bool up_clamp = (flags & TRELLIS_UP_CLAMP) != 0u;
+    bool gate_clamp = (flags & TRELLIS_GATE_CLAMP) != 0u;
+    uint c = col & 15u, to = col >> 4u;
+    uint gwc = 4u * TRELLIS_GK2, uwc = 4u * TRELLIS_UK2;
+    uint gst = (TRELLIS_GBOOK >= BOOK_PMCGX) ? 12u : 16u;
+    uint ust = (TRELLIS_UBOOK >= BOOK_PMCGX) ? 12u : 16u;
+    uint gside = (*(global const uint *)(gw + 8u) & TRELLIS_SIDE_MASK);
+    uint uside = (*(global const uint *)(uw + 8u) & TRELLIS_SIDE_MASK);
+    global const uchar *gbase = gw + twbase(gw, b, hidden, ffn, TRELLIS_GK2);
+    global const uchar *ubase = uw + twbase(uw, b, hidden, ffn, TRELLIS_UK2);
+    local float sa[128];
+    local float sa_u[128];
+    local float sm[128];
+    float gacc = 0.0f, uacc = 0.0f;
+    for (uint cb = 0u; cb < hidden; cb += 128u) {
+        float xv = tloadf(x, (ulong)(slot / repeat) * hidden + cb + lid, x_bf);
+        sa[lid] = twht(xv * gsu[(ulong)raw * hidden + cb + lid], sm, lid);
+        sa_u[lid] = twht(xv * usu[(ulong)raw * hidden + cb + lid], sm, lid);
+        barrier(CLK_LOCAL_MEM_FENCE);
+        uint base = cb >> 7u;
+        for (uint t = 0u; t < 8u; t++) {
+            TRELLIS_TILE(gbase, (base << 3u) + t, sa, gacc, to, hidden, ffn, gside, TRELLIS_GK2, TRELLIS_GBOOK,
+                         gst, gwc, c);
+        }
+        for (uint t = 0u; t < 8u; t++) {
+            TRELLIS_TILE(ubase, (base << 3u) + t, sa_u, uacc, to, hidden, ffn, uside, TRELLIS_UK2, TRELLIS_UBOOK,
+                         ust, uwc, c);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    float g = twht(gacc, sm, lid) * gsv[(ulong)raw * ffn + col];
+    float u = twht(uacc, sm, lid) * usv[(ulong)raw * ffn + col];
+    if (up_capf) {
+        u = up_cap * tanh(u / up_cap);
+    } else if (up_clamp) {
+        u = clamp(u, -up_cap, up_cap);
+    }
+    if (up_bf) {
+        u = tbf(tbfbits(u));
+    }
+    float act;
+    if (gate_capf) {
+        float sc = (gate_cap * tanh(g / gate_cap)) * 0.5f;
+        act = (sc + sc * tanh(0.5f * g)) * u;
+    } else if (gate_clamp) {
+        float t = fmin(g, gate_cap);
+        act = (t / (1.0f + exp(-t))) * u;
+    } else {
+        act = (g / (1.0f + exp(-g))) * u;
+    }
+    if (inner_bf) {
+        act = tbf(tbfbits(act));
+    }
+    float a = act * dsu[(ulong)raw * ffn + col];
+    mid[(ulong)slot * ffn + col] = twht(a, sm, lid);
+}
+#endif
+
+// Down projection, rotations and the Mix sum over slots.
+#ifdef TRELLIS_DOWN
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void intel_trellis_down(
+    global const float *mid,
+    global const uint *ids,
+    global const uchar *dw,
+    global const float *dsv,
+    global const float *wts,
+    global float *out,
+    uint out_dim,
+    uint ffn,
+    uint count,
+    uint first,
+    uint k_top,
+    uint flags)
+{
+    uint lid = get_local_id(0);
+    uint ob = get_group_id(0), tok = get_global_id(1);
+    uint col = (ob << 7u) + lid;
+    uint c = col & 15u, to = col >> 4u;
+    bool down_bf = (flags & TRELLIS_DOWN_BF16) != 0u;
+    bool w_bf = (flags & TRELLIS_WEIGHT_BF16) != 0u;
+    bool out_bf = (flags & TRELLIS_OUT_BF16) != 0u;
+    uint dwc = 4u * TRELLIS_DK2, dst = (TRELLIS_DBOOK >= BOOK_PMCGX) ? 12u : 16u;
+    uint dside = (*(global const uint *)(dw + 8u) & TRELLIS_SIDE_MASK);
+    local float sa[128];
+    local float sm[128];
+    float acc = 0.0f;
+    for (uint s = 0u; s < k_top; s++) {
+        uint slot = tok * k_top + s;
+        uint rid = ids[slot];
+        if (rid < first || rid - first >= count) {
+            continue;
+        }
+        uint raw = rid - first, b = raw;
+        global const uchar *dbase = dw + twbase(dw, b, ffn, out_dim, TRELLIS_DK2);
+        float sacc = 0.0f;
+        for (uint cb = 0u; cb < ffn; cb += 128u) {
+            sa[lid] = mid[(ulong)slot * ffn + cb + lid];
+            barrier(CLK_LOCAL_MEM_FENCE);
+            uint base = cb >> 7u;
+            for (uint t = 0u; t < 8u; t++) {
+                TRELLIS_TILE(dbase, (base << 3u) + t, sa, sacc, to, ffn, out_dim, dside, TRELLIS_DK2,
+                             TRELLIS_DBOOK, dst, dwc, c);
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        float v = twht(sacc, sm, lid) * dsv[(ulong)raw * out_dim + col];
+        if (down_bf) {
+            v = tbf(tbfbits(v));
+        }
+        float wt = w_bf ? tbf(((global const ushort *)wts)[slot]) : wts[slot];
+        acc += v * wt;
+    }
+    tstoref(out, (ulong)tok * out_dim + col, acc, out_bf);
+}
+#endif
+
+#endif

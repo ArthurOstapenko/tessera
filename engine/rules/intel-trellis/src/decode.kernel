@@ -1,0 +1,313 @@
+// Intel Xe2 EXLR8 dense decode kernel.
+
+#ifndef INTEL_TRELLIS_DECODE
+#define INTEL_TRELLIS_DECODE
+
+#define TRELLIS_FLAG_XBF16 1u
+#define TRELLIS_FLAG_YBF16 2u
+#define TRELLIS_FLAG_TURNED 4u
+
+#ifndef TRELLIS_KSTRIPES
+#define TRELLIS_KSTRIPES 1u
+#endif
+
+#ifndef TRELLIS_TILE_READ
+#define TRELLIS_TILE_READ 0u
+#endif
+
+// Word `q`, fetched per half then selected.
+static inline uint tword(uint q, uint w0, uint w1) {
+    uint lo = sub_group_shuffle(w0, q & 15u);
+    uint hi = sub_group_shuffle(w1, q & 15u);
+    return q < 16u ? lo : hi;
+}
+
+#define TRELLIS_WORD(Q, W0, W1) tword((Q), (W0), (W1))
+
+#if TRELLIS_SPLIT
+// tsub, tnarrow_fast, TRELLIS_HADD and tweight_fast come from trellis.kernel.
+
+// One column per work-item, K split across grid.y stripes.
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void INTEL_TRELLIS_ENTRY(
+    global const float *x,
+    global const uchar *w,
+    global const float *suh,
+    global float *part,
+    uint m,
+    uint n,
+    uint k,
+    uint flags)
+{
+    uint lid = get_local_id(0);
+    ulong gc = ((ulong)get_group_id(0) << 7u) + lid;
+    uint col = (uint)(gc < (ulong)n ? gc : (ulong)(n - 1u));
+    uint stripe = get_group_id(1);
+    uint k2 = TRELLIS_K2, book = TRELLIS_BOOK;
+    uint wc = 4u * k2, st_sh = (book >= BOOK_PMCGX) ? 12u : 16u;
+    uint c = col & 15u, to = col >> 4u;
+    uint side = (*(global const uint *)(w + 8u) & TRELLIS_SIDE_MASK);
+    bool turned = (flags & TRELLIS_FLAG_TURNED) != 0u;
+    bool x_bf = (flags & TRELLIS_FLAG_XBF16) != 0u;
+    ulong wbase = twbase(w, 0u, k, n, k2);
+    local float sa[128];
+    local float sm[128];
+    uint blocks = k >> 7u;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    for (uint b = stripe; b < blocks; b += TRELLIS_KSTRIPES) {
+        uint cb = b << 7u;
+        float v = tloadf(x, (ulong)cb + lid, x_bf);
+        if (turned) {
+            sa[lid] = twht(v * suh[cb + lid], sm, lid);
+        } else {
+            sa[lid] = v;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (uint t = 0u; t < 8u; t++) {
+            uint ti = (b << 3u) + t;
+            global const uint *tw =
+                (global const uint *)(w + wbase + tlocal(ti, to, k, n, side) * (16u * k2));
+            uint lane = get_sub_group_local_id();
+            uint w0 = lane < wc ? tw[lane] : 0u;
+            uint w1 = (lane + 16u) < wc ? tw[lane + 16u] : 0u;
+#if TRELLIS_BOOK == BOOK_PMCGX
+            // Rows pair up on one window for this codebook.
+#pragma unroll
+            for (uint rp = 0u; rp < 8u; rp++) {
+                uint re = rp << 1u;
+                uint s_ = tstart(tslot(re, c), k2, book);
+                uint q_ = s_ >> 5u, sh_ = s_ & 31u;
+                uint qn_ = (q_ + 1u == wc) ? 0u : q_ + 1u;
+                uint wa_ = TRELLIS_WORD(q_, w0, w1);
+                uint wb_ = TRELLIS_WORD(qn_, w0, w1);
+                uint win_ = sh_ == 0u ? wa_ : (wa_ << sh_) | (wb_ >> (32u - sh_));
+                uint st_ = win_ >> st_sh;
+                float v0 = tweight_fast(st_, 0u, book);
+                float v1 = tweight_fast(st_, 1u, book);
+                a0 = fma(v0, sa[(t << 4u) + re], a0);
+                a1 = fma(v1, sa[(t << 4u) + re + 1u], a1);
+            }
+#else
+#pragma unroll
+            for (uint r = 0u; r < 16u; r++) {
+                uint s_ = tstart(tslot(r, c), k2, book);
+                uint q_ = s_ >> 5u, sh_ = s_ & 31u;
+                uint qn_ = (q_ + 1u == wc) ? 0u : q_ + 1u;
+                uint wa_ = TRELLIS_WORD(q_, w0, w1);
+                uint wb_ = TRELLIS_WORD(qn_, w0, w1);
+                uint win_ = sh_ == 0u ? wa_ : (wa_ << sh_) | (wb_ >> (32u - sh_));
+#if TRELLIS_BOOK == BOOK_MCG
+                float v = tweight_fast(win_ >> st_sh, r & 1u, book);
+#else
+                float v = tweight(win_ >> st_sh, r & 1u, book);
+#endif
+                float av = sa[(t << 4u) + r];
+                if ((r & 3u) == 0u) {
+                    a2 = fma(v, av, a2);
+                } else if ((r & 3u) == 1u) {
+                    a3 = fma(v, av, a3);
+                } else if ((r & 3u) == 2u) {
+                    a0 = fma(v, av, a0);
+                } else {
+                    a1 = fma(v, av, a1);
+                }
+            }
+#endif
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    part[(ulong)stripe * n + col] = a0 + a1 + a2 + a3;
+}
+
+// Sums the stripes and applies the output rotation.
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void INTEL_TRELLIS_ENTRY_RED(
+    global const float *part,
+    global const float *svh,
+    global float *out,
+    uint n,
+    uint flags)
+{
+    uint lid = get_local_id(0);
+    ulong gc = ((ulong)get_group_id(0) << 7u) + lid;
+    uint col = (uint)(gc < (ulong)n ? gc : (ulong)(n - 1u));
+    bool turned = (flags & TRELLIS_FLAG_TURNED) != 0u;
+    bool y_bf = (flags & TRELLIS_FLAG_YBF16) != 0u;
+    local float sm[128];
+    float acc = 0.0f;
+#pragma unroll
+    for (uint s = 0u; s < TRELLIS_KSTRIPES; s++) {
+        acc += part[(ulong)s * n + col];
+    }
+    if (turned) {
+        acc = twht(acc, sm, lid) * svh[col];
+    }
+    tstoref(out, col, acc, y_bf);
+}
+
+#else
+
+// Decodes one weight of row `R` from the cached tile.
+#define TRELLIS_DEC(R, ODD, W0, W1, WC, STSH, BOOK, C, K2, OUT)              \
+    do {                                                                     \
+        uint s_ = tstart(tslot((R), (C)), (K2), (BOOK));                     \
+        uint q_ = s_ >> 5u, sh_ = s_ & 31u;                                  \
+        uint qn_ = (q_ + 1u == (WC)) ? 0u : q_ + 1u;                         \
+        uint wa_ = TRELLIS_WORD(q_, (W0), (W1));                             \
+        uint wb_ = TRELLIS_WORD(qn_, (W0), (W1));                            \
+        uint win_ = sh_ == 0u ? wa_ : (wa_ << sh_) | (wb_ >> (32u - sh_));   \
+        (OUT) = tweight(win_ >> (STSH), (ODD), (BOOK));                      \
+    } while (0)
+
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void INTEL_TRELLIS_ENTRY(
+    global const float *x,
+    global const uchar *w,
+    global const float *suh,
+    global const float *svh,
+    global float *out,
+    uint m,
+    uint n,
+    uint k,
+    uint flags)
+{
+    uint lid = get_local_id(0);
+    uint sg_k = lid >> 7u;
+    uint cl = lid & 127u;
+    // Clamp keeps every barrier uniform across the workgroup.
+    ulong gc = ((ulong)get_group_id(0) << 7u) + cl;
+    uint col = (uint)(gc < (ulong)n ? gc : (ulong)(n - 1u));
+    uint k2 = TRELLIS_K2, book = TRELLIS_BOOK;
+    uint wc = 4u * k2, st_sh = (book >= BOOK_PMCGX) ? 12u : 16u;
+    uint c = col & 15u, to = col >> 4u;
+    uint side = (*(global const uint *)(w + 8u) & TRELLIS_SIDE_MASK);
+    bool turned = (flags & TRELLIS_FLAG_TURNED) != 0u;
+    bool x_bf = (flags & TRELLIS_FLAG_XBF16) != 0u;
+    bool y_bf = (flags & TRELLIS_FLAG_YBF16) != 0u;
+    ulong wbase = twbase(w, 0u, k, n, k2);
+    local float sa[TRELLIS_ROWS][TRELLIS_KSTRIPES][128];
+    local float sm[TRELLIS_KSTRIPES][128];
+#if TRELLIS_KSTRIPES > 1u
+    local float red[TRELLIS_KSTRIPES][128];
+#endif
+#if TRELLIS_ROWS == 1u
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+#else
+    float acc[TRELLIS_ROWS];
+#pragma unroll
+    for (uint r = 0u; r < TRELLIS_ROWS; r++) {
+        acc[r] = 0.0f;
+    }
+#endif
+    uint blocks = k >> 7u;
+    uint iters = blocks / TRELLIS_KSTRIPES;
+    for (uint it = 0u; it < iters; it++) {
+        uint b = it * TRELLIS_KSTRIPES + sg_k;
+        uint cb = b << 7u;
+#pragma unroll
+        for (uint r = 0u; r < TRELLIS_ROWS; r++) {
+            float v = (r < m) ? tloadf(x, (ulong)r * k + cb + cl, x_bf) : 0.0f;
+            if (turned) {
+                v *= suh[cb + cl];
+            }
+            sa[r][sg_k][cl] = v;
+        }
+        if (turned) {
+#pragma unroll
+            for (uint r = 0u; r < TRELLIS_ROWS; r++) {
+                sa[r][sg_k][cl] = twht(sa[r][sg_k][cl], sm[sg_k], cl);
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (uint t = 0u; t < 8u; t++) {
+            uint ti = (b << 3u) + t;
+            global const uint *tw =
+                (global const uint *)(w + wbase + tlocal(ti, to, k, n, side) * (16u * k2));
+            uint w0, w1;
+#if TRELLIS_TILE_READ
+            // Aligned base, tile at coord (4, 0).
+            ulong twu = (ulong)tw;
+            global void *tb = (global void *)(twu & ~63ul);
+            int2 tc = (int2)((int)((twu & 63ul) >> 2u), 0);
+            uint2 wv = (uint2)(0u, 0u);
+            if (TRELLIS_K2 == 8u) {
+                intel_sub_group_2d_block_read_32b_2r16x1c(tb, 64, 2, 64, tc, (private uint *)&wv);
+            } else {
+                intel_sub_group_2d_block_read_32b_1r16x1c(tb, 64, 1, 64, tc, (private uint *)&wv);
+            }
+            w0 = wv.x;
+            w1 = wv.y;
+#else
+            uint lane = get_sub_group_local_id();
+            w0 = lane < wc ? tw[lane] : 0u;
+            w1 = (lane + 16u) < wc ? tw[lane + 16u] : 0u;
+#endif
+#if TRELLIS_ROWS == 1u
+#pragma unroll
+            for (uint r = 0u; r < 16u; r += 4u) {
+                float v0, v1, v2, v3;
+                TRELLIS_DEC(r + 0u, 0u, w0, w1, wc, st_sh, book, c, k2, v0);
+                TRELLIS_DEC(r + 1u, 1u, w0, w1, wc, st_sh, book, c, k2, v1);
+                TRELLIS_DEC(r + 2u, 0u, w0, w1, wc, st_sh, book, c, k2, v2);
+                TRELLIS_DEC(r + 3u, 1u, w0, w1, wc, st_sh, book, c, k2, v3);
+                a0 = fma(v0, sa[0][sg_k][(t << 4u) + r + 0u], a0);
+                a1 = fma(v1, sa[0][sg_k][(t << 4u) + r + 1u], a1);
+                a2 = fma(v2, sa[0][sg_k][(t << 4u) + r + 2u], a2);
+                a3 = fma(v3, sa[0][sg_k][(t << 4u) + r + 3u], a3);
+            }
+#else
+#pragma unroll 4
+            for (uint r = 0u; r < 16u; r++) {
+                float v;
+                TRELLIS_DEC(r, r & 1u, w0, w1, wc, st_sh, book, c, k2, v);
+#pragma unroll
+                for (uint mm = 0u; mm < TRELLIS_ROWS; mm++) {
+                    acc[mm] = fma(v, sa[mm][sg_k][(t << 4u) + r], acc[mm]);
+                }
+            }
+#endif
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+#if TRELLIS_KSTRIPES > 1u
+    red[sg_k][cl] = a0 + a1 + a2 + a3;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float tot = 0.0f;
+    if (sg_k == 0u) {
+#pragma unroll
+        for (uint i = 0u; i < TRELLIS_KSTRIPES; i++) {
+            tot += red[i][cl];
+        }
+    }
+#elif TRELLIS_ROWS == 1u
+    float tot = a0 + a1 + a2 + a3;
+#endif
+#if TRELLIS_ROWS == 1u
+    if (turned) {
+        float v = (sg_k == 0u) ? tot : 0.0f;
+        v = twht(v, sm[sg_k], cl);
+        if (sg_k == 0u) {
+            tstoref(out, col, v * svh[col], y_bf);
+        }
+    } else if (sg_k == 0u) {
+        tstoref(out, col, tot, y_bf);
+    }
+#else
+    if (turned) {
+#pragma unroll
+        for (uint r = 0u; r < TRELLIS_ROWS; r++) {
+            acc[r] = twht(acc[r], sm[sg_k], cl) * svh[col];
+        }
+    }
+#pragma unroll
+    for (uint r = 0u; r < TRELLIS_ROWS; r++) {
+        if (r < m) {
+            tstoref(out, (ulong)r * n + col, acc[r], y_bf);
+        }
+    }
+#endif
+}
+
+#endif
+
+#endif

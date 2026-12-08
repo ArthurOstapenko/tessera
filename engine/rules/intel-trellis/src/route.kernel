@@ -1,0 +1,36 @@
+// Expert row groups: (b, off, nr) tiles and slot order.
+
+#ifndef INTEL_TRELLIS_ROUTE
+#define INTEL_TRELLIS_ROUTE
+
+#ifndef INTEL_TRELLIS_PTR_GROUP
+#define INTEL_TRELLIS_PTR_GROUP intel_ptr_group
+#endif
+
+__attribute__((intel_reqd_sub_group_size(16)))
+__attribute__((reqd_work_group_size(16, 1, 1)))
+kernel void INTEL_TRELLIS_PTR_GROUP(global const uint *ids, global uint *meta,
+                                    uint total_rows, uint count, uint first, uint bm,
+                                    uint max_t) {
+    if (get_local_id(0) != 0u) return;
+    uint t = 0u;
+    uint ord = 0u;
+    for (uint b = 0u; b < count; b++) {
+        uint n = 0u;
+        for (uint s = 0u; s < total_rows; s++) {
+            if (ids[s] == first + b) n++;
+        }
+        for (uint p = 0u; p < n; p += bm) {
+            meta[1u + 3u * t] = b;
+            meta[2u + 3u * t] = ord + p;
+            meta[3u + 3u * t] = min(bm, n - p);
+            t++;
+        }
+        for (uint s = 0u; s < total_rows; s++) {
+            if (ids[s] == first + b) meta[1u + 3u * max_t + ord++] = s;
+        }
+    }
+    meta[0] = t;
+}
+
+#endif

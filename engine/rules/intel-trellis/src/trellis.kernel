@@ -1,0 +1,265 @@
+// Portable EXLR8 trellis decode helpers for Intel Xe2.
+
+#ifndef INTEL_TRELLIS_COMMON
+#define INTEL_TRELLIS_COMMON
+
+#define TRELLIS_HEAD 16u
+#define TRELLIS_TABLE 24u
+#define TRELLIS_INPUT_SIDE 2u
+#define TRELLIS_SIDE_MASK 0xFFFFu
+#define TRELLIS_PAGED 0x80000000u
+#define TRELLIS_INV_SQRT128 0.08838834764831844f
+#define TRELLIS_MUL1_SCALE (1774.0f / 262144.0f)
+#define TRELLIS_MUL1_OFFSET (-1329.0f / 128.0f)
+
+#define TRELLIS_MCG 0xCBAC1FEDu
+#define TRELLIS_MUL1 0x83DCD12Du
+#define TRELLIS_PMCG2 0xBCA14C51u
+#define TRELLIS_PMUL1X1 0x13755EC1u
+#define TRELLIS_PMUL1X2 0xF8D9B559u
+
+#define BOOK_MCG 0u
+#define BOOK_MUL1 1u
+#define BOOK_PMCGX 2u
+#define BOOK_PMUL1X_F16 3u
+#define BOOK_PMUL1X 4u
+
+// fp16 bits to f32.
+static inline float tf16(uint h) {
+    return (float)as_half((ushort)(h & 0xFFFFu));
+}
+
+// bf16 bits to f32.
+static inline float tbf(uint h) {
+    return as_float((h & 0xFFFFu) << 16u);
+}
+
+// f32 to bf16 bits, round to nearest even.
+static inline uint tbfbits(float v) {
+    uint b = as_uint(v);
+    return (b + 0x7fffu + ((b >> 16u) & 1u)) >> 16u;
+}
+
+// f32 to f16 bits, nearest even, inf on overflow.
+static inline uint tf16b(float v) {
+    uint sign = (as_uint(v) >> 16u) & 0x8000u;
+    uint mag = as_uint(v) & 0x7FFFFFFFu;
+    if (mag > 0x7F800000u) {
+        return 0x7E00u;
+    }
+    if (mag >= 0x47800000u) {
+        return sign | 0x7C00u;
+    }
+    uint e = mag >> 23u;
+    if (e < 102u) {
+        return sign;
+    }
+    if (e >= 113u) {
+        uint m = mag & 0x7FFFFFu, mant = m >> 13u, rem = m & 0x1FFFu;
+        if (rem > 0x1000u || (rem == 0x1000u && (mant & 1u) != 0u)) {
+            mant += 1u;
+            if (mant == 0x400u) {
+                mant = 0u;
+                e += 1u;
+            }
+        }
+        return sign | ((e - 112u) << 10u) | mant;
+    }
+    uint m = (mag & 0x7FFFFFu) | 0x800000u, sh = 126u - e;
+    uint n = m >> sh, rem = m & ((1u << sh) - 1u), hmid = 1u << (sh - 1u);
+    if (rem > hmid || (rem == hmid && (n & 1u) != 0u)) {
+        n += 1u;
+    }
+    return sign | n;
+}
+
+// f16 bits to e4m3, nearest even, saturating at 448.
+static inline float te4m3(uint h) {
+    uint sgn = (h & 0x8000u) << 16u, ae = (h >> 10u) & 0x1Fu, am = h & 0x3FFu;
+    if (ae == 0x1Fu) {
+        return am != 0u ? as_float(0x7FC00000u) : as_float(sgn | 0x43E00000u);
+    }
+    if (ae == 0u) {
+        return as_float(sgn);
+    }
+    int ee = (int)ae - 15;
+    if (ae < 9u) {
+        uint m = 1024u + am, sh = 16u - ae;
+        uint n = m >> sh, rem = m & ((1u << sh) - 1u), hmid = 1u << (sh - 1u);
+        if (rem > hmid || (rem == hmid && (n & 1u) != 0u)) {
+            n += 1u;
+        }
+        if (n == 8u) {
+            return as_float(sgn | 0x3C800000u);
+        }
+        return as_float(as_uint((float)n * 0.001953125f) | sgn);
+    }
+    uint mant = am >> 7u, rem = am & 0x7Fu;
+    if (rem > 0x40u || (rem == 0x40u && (mant & 1u) != 0u)) {
+        mant += 1u;
+        if (mant == 8u) {
+            mant = 0u;
+            ee += 1u;
+        }
+    }
+    // Signed `ee` compares against signed literals.
+    if (ee > 8 || (ee == 8 && mant > 6)) {
+        return as_float(sgn | 0x43E00000u);
+    }
+    return as_float(sgn | ((ee + 127u) << 23u) | (mant << 20u));
+}
+
+// f16 then e4m3 narrowing of a decoded weight, bit exact.
+static inline float tnarrow(float v) {
+    return te4m3(tf16b(v));
+}
+
+// Stream position of tile element `(r, c)`.
+static inline uint tslot(uint r, uint c) {
+    return 8u * (4u * (c & 7u) + ((r & 7u) >> 1u)) + 4u * (c >> 3u) + 2u * (r >> 3u) + (r & 1u);
+}
+
+// First bit of code `j`'s state, wrapping in the ring.
+static inline uint tstart(uint j, uint k2, uint book) {
+    uint ring = 128u * k2;
+    uint base = (book >= BOOK_PMCGX) ? k2 * ((j >> 1u) + 1u) + ring - 20u
+                                     : (k2 >> 1u) * (j + 1u) + ring - 16u;
+    return base >= ring ? base - ring : base;
+}
+
+// Tile of element `(row, col)` within one matrix.
+static inline ulong tlocal(uint ti, uint to, uint in_dim, uint out_dim, uint side) {
+    return (side == TRELLIS_INPUT_SIDE)
+               ? (ulong)(ti >> 3u) * (out_dim >> 1u) + (ulong)(to >> 3u) * 64u +
+                     (ulong)((ti & 7u) << 3u) + (to & 7u)
+               : (ulong)(to >> 3u) * (in_dim >> 1u) + (ulong)ti * 8u + (to & 7u);
+}
+
+// Byte offset of matrix `b`'s tiles.
+static inline ulong twbase(global const uchar *w, uint b, uint in_dim, uint out_dim, uint k2) {
+    uint side = *(global const uint *)(w + 8u);
+    if ((side & TRELLIS_PAGED) != 0u) {
+        return *(global const ulong *)(w + TRELLIS_TABLE + (ulong)b * 8u);
+    }
+    return TRELLIS_HEAD + (ulong)b * (in_dim >> 4u) * (out_dim >> 4u) * (16u * k2);
+}
+
+// Weight of a decoded state in `book`.
+static inline float tweight(uint st, uint odd, uint book) {
+    if (book == BOOK_PMUL1X_F16 || book == BOOK_PMUL1X) {
+        uint a = st * TRELLIS_PMUL1X1;
+        uint b = st * TRELLIS_PMUL1X2;
+        uint s = odd ? (((a >> 16u) & 255u) + (a >> 24u) + (b & 255u) + ((b >> 8u) & 255u))
+                     : ((a & 255u) + ((a >> 8u) & 255u) + ((b >> 16u) & 255u) + (b >> 24u));
+        if (book == BOOK_PMUL1X) {
+            return tnarrow((float)(1024u + s) * TRELLIS_MUL1_SCALE + TRELLIS_MUL1_OFFSET);
+        }
+        return (float)((int)s - 510) * TRELLIS_MUL1_SCALE;
+    }
+    if (book == BOOK_PMCGX) {
+        uint a = ((st * TRELLIS_MCG) & 0x8FFF8FFFu) ^ 0x3B603B60u;
+        uint b = ((st * TRELLIS_PMCG2) & 0x8FFF8FFFu) ^ 0x3B603B60u;
+        float raw = odd ? (tf16(a >> 16u) + tf16(b)) : (tf16(a) + tf16(b >> 16u));
+        return tnarrow(raw);
+    }
+    if (book == BOOK_MUL1) {
+        uint z = st * TRELLIS_MUL1;
+        uint sum = (z & 255u) + ((z >> 8u) & 255u) + ((z >> 16u) & 255u) + (z >> 24u);
+        return tnarrow((float)(1024u + sum) * TRELLIS_MUL1_SCALE + TRELLIS_MUL1_OFFSET);
+    }
+    uint a = ((st * TRELLIS_MCG) & 0x8FFF8FFFu) ^ 0x3B603B60u;
+    return tnarrow(tf16(a) + tf16(a >> 16u));
+}
+
+// Rare: magnitude under the smallest normal e4m3 step.
+__attribute__((noinline))
+static float tsub(uint h) {
+    uint m = 1024u + (h & 0x3FFu), sh = 16u - ((h >> 10u) & 0x1Fu);
+    uint q = m >> sh, rem = m & ((1u << sh) - 1u), hmid = 1u << (sh - 1u);
+    if (rem > hmid || (rem == hmid && (q & 1u) != 0u)) {
+        q += 1u;
+    }
+    return as_float(((h & 0x8000u) << 16u) | as_uint((float)q * 0.001953125f));
+}
+
+// Narrowed f16 weight, bit exact for MCG and PMCGX.
+static inline float tnarrow_fast(uint h) {
+    uint ae = (h >> 10u) & 0x1Fu;
+    if (ae < 9u) {
+        return tsub(h);
+    }
+    uint mant = (h >> 7u) & 7u;
+    uint m2 = mant + (((h & 0x7Fu) + 0x3Fu + (mant & 1u)) >> 7u);
+    uint ee = ae - 15u + (m2 >> 3u);
+    return as_float(((h & 0x8000u) << 16u) | ((ee + 127u) << 23u) | ((m2 & 7u) << 20u));
+}
+
+// Sum of two masked codebook halves in f16.
+#define TRELLIS_HADD(X, Y) (uint)(ushort)(as_ushort(as_half((ushort)(X)) + as_half((ushort)(Y))))
+
+// Codebook weight of books MCG and PMCGX, narrowed.
+static inline float tweight_fast(uint st, uint odd, uint book) {
+    if (book == BOOK_PMCGX) {
+        uint a = ((st * TRELLIS_MCG) & 0x8FFF8FFFu) ^ 0x3B603B60u;
+        uint b = ((st * TRELLIS_PMCG2) & 0x8FFF8FFFu) ^ 0x3B603B60u;
+        return tnarrow_fast(TRELLIS_HADD(odd ? (a >> 16u) : a, odd ? b : (b >> 16u)));
+    }
+    uint a = ((st * TRELLIS_MCG) & 0x8FFF8FFFu) ^ 0x3B603B60u;
+    return tnarrow_fast(TRELLIS_HADD(a, a >> 16u));
+}
+
+// Weight of a decoded state, fast for MCG and PMCGX.
+static inline float tweight_any(uint st, uint odd, uint book) {
+    if (book == BOOK_MCG || book == BOOK_PMCGX) {
+        return tweight_fast(st, odd, book);
+    }
+    return tweight(st, odd, book);
+}
+
+// 128-point Walsh-Hadamard over one value per work-item.
+static inline float twht(float v, local float *sm, uint lid) {
+    for (uint mask = 1u; mask < 16u; mask <<= 1u) {
+        float o = sub_group_shuffle_xor(v, mask);
+        v = (lid & mask) ? o - v : v + o;
+    }
+    for (uint mask = 16u; mask < 128u; mask <<= 1u) {
+        sm[lid] = v;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        float o = sm[lid ^ mask];
+        v = (lid & mask) ? o - v : v + o;
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    return v * TRELLIS_INV_SQRT128;
+}
+
+// Loads element `i`, as f32 or bf16.
+static inline float tloadf(global const float *p, ulong i, bool bf) {
+    return bf ? tbf(((global const ushort *)p)[i]) : p[i];
+}
+
+// Stores element `i`, as f32 or bf16.
+static inline void tstoref(global float *p, ulong i, float v, bool bf) {
+    if (bf) {
+        ((global ushort *)p)[i] = (ushort)tbfbits(v);
+    } else {
+        p[i] = v;
+    }
+}
+
+// One 16-row tile dot for a fixed column.
+#define TRELLIS_TILE(WB, TI, SA, ACC, TO, IN, OUT, SIDE, K2, BOOK, STSH, WC, C)            \
+    do {                                                                                   \
+        global const uint *tw_ =                                                            \
+            (global const uint *)((WB) + tlocal((TI), (TO), (IN), (OUT), (SIDE)) * (16u * (K2))); \
+        _Pragma("unroll(4)")                                                               \
+        for (uint r_ = 0u; r_ < 16u; r_++) {                                               \
+            uint s_ = tstart(tslot(r_, (C)), (K2), (BOOK));                                \
+            uint q_ = s_ >> 5u, h_ = s_ & 31u;                                             \
+            uint a_ = tw_[q_], b_ = tw_[q_ + 1u == (WC) ? 0u : q_ + 1u];                   \
+            uint win_ = h_ == 0u ? a_ : (a_ << h_) | (b_ >> (32u - h_));                   \
+            float v_ = tweight_any(win_ >> (STSH), r_ & 1u, (BOOK));                       \
+            (ACC) = fma(v_, (SA)[(r_) + (((TI) & 7u) << 4u)], (ACC));                      \
+        }                                                                                  \
+    } while (0)
+
+#endif

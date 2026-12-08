@@ -1,0 +1,167 @@
+// Fused picked EXLR8 mix matmul over expert row buckets.
+
+#ifndef INTEL_TRELLIS_MIX
+#define INTEL_TRELLIS_MIX
+
+#ifndef TRELLIS_BOOK
+#error "intel_trellis_mix is built per codebook: define TRELLIS_BOOK"
+#endif
+
+#define MIX_ROW 16u
+#define MIX_ROWS 4u
+#define MIX_SLOTS 64u
+#define MIX_WORDS 32u
+
+#define MIX_X_BF16 1u
+#define MIX_OTHER_BF16 2u
+#define MIX_OUT_BF16 4u
+#define MIX_POST_AT 3u
+#define MIX_POST_MASK 7u
+
+// One bucket row block, one column per work-item.
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void intel_trellis_mix(
+    global const float *x,
+    global const uint *ids,
+    global const uchar *w,
+    global const float *su,
+    global const float *sv,
+    global const float *other,
+    global const uint *meta,
+    global float *out,
+    uint n,
+    uint k,
+    uint first,
+    uint repeat,
+    uint max_t,
+    uint flags,
+    float cap,
+    uint book)
+{
+    uint lid = get_local_id(0);
+    uint col = (get_group_id(0) << 7u) + lid;
+    uint t = get_group_id(1);
+    uint c = col & 15u, to = col >> 4u, sg = lid >> 4u;
+    if (t >= meta[0]) {
+        return;
+    }
+    uint b = meta[1u + 3u * t], off = meta[2u + 3u * t], nr = meta[3u + 3u * t];
+    uint raw = b;
+    (void)first;
+    uint row = TRELLIS_TABLE + MIX_ROW * b;
+    ulong at = *(global const ulong *)(w + row);
+    uint k2 = 2u * (*(global const uint *)(w + row + 8u));
+    uint wc = 4u * k2;
+    uint stsh = 32u - ((TRELLIS_BOOK >= BOOK_PMCGX) ? 20u : 16u);
+    uint side = *(global const uint *)(w + 8u) & TRELLIS_SIDE_MASK;
+    global const uint *order = meta + 1u + 3u * max_t + off;
+    bool x_bf = (flags & MIX_X_BF16) != 0u;
+    bool o_bf = (flags & MIX_OTHER_BF16) != 0u;
+    bool y_bf = (flags & MIX_OUT_BF16) != 0u;
+    uint post = (flags >> MIX_POST_AT) & MIX_POST_MASK;
+    local float sa[MIX_ROWS * 128u];
+    local uint sw[MIX_SLOTS * MIX_WORDS];
+    local float sm[128u];
+    for (uint chunk = 0u; chunk < nr; chunk += MIX_ROWS) {
+        uint m = min(MIX_ROWS, nr - chunk);
+        float acc[MIX_ROWS];
+#pragma unroll
+        for (uint j = 0u; j < MIX_ROWS; j++) {
+            acc[j] = 0.0f;
+        }
+        for (uint cb = 0u; cb < k; cb += 128u) {
+#pragma unroll
+            for (uint j = 0u; j < MIX_ROWS; j++) {
+                float xv = 0.0f;
+                if (j < m) {
+                    uint s = order[chunk + j] / repeat;
+                    xv = tloadf(x, (ulong)s * k + cb + lid, x_bf) * su[(ulong)raw * k + cb + lid];
+                }
+                sa[j * 128u + lid] = twht(xv, sm, lid);
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+            uint ti = cb >> 4u;
+            for (uint tt = 0u; tt < 8u; tt++) {
+                global const uint *tp = (global const uint *)(
+                    w + at + tlocal(ti + tt, to, k, n, side) * 32u * (k2 >> 1u));
+                local uint *tw = sw + ((sg * 8u + tt) * wc);
+                for (uint i = lid & 15u; i < wc; i += 16u) {
+                    tw[i] = tp[i];
+                }
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+            for (uint tt = 0u; tt < 8u; tt++) {
+                local const uint *tw = sw + ((sg * 8u + tt) * wc);
+#if TRELLIS_BOOK == BOOK_PMCGX
+                // Rows pair up on one window for this codebook.
+#pragma unroll
+                for (uint rp = 0u; rp < 8u; rp++) {
+                    uint re = rp << 1u;
+                    uint s = tstart(tslot(re, c), k2, TRELLIS_BOOK);
+                    uint q = s >> 5u, h = s & 31u;
+                    uint a = tw[q], bb = tw[q + 1u == wc ? 0u : q + 1u];
+                    uint win = h == 0u ? a : ((a << h) | (bb >> (32u - h)));
+                    uint st = win >> stsh;
+                    float v0 = tweight_fast(st, 0u, TRELLIS_BOOK);
+                    float v1 = tweight_fast(st, 1u, TRELLIS_BOOK);
+#pragma unroll
+                    for (uint j = 0u; j < MIX_ROWS; j++) {
+                        acc[j] = fma(v0, sa[j * 128u + tt * 16u + re], acc[j]);
+                        acc[j] = fma(v1, sa[j * 128u + tt * 16u + re + 1u], acc[j]);
+                    }
+                }
+#else
+#pragma unroll 4
+                for (uint r = 0u; r < 16u; r++) {
+                    uint s = tstart(tslot(r, c), k2, TRELLIS_BOOK);
+                    uint q = s >> 5u, h = s & 31u;
+                    uint a = tw[q], bb = tw[q + 1u == wc ? 0u : q + 1u];
+                    uint win = h == 0u ? a : ((a << h) | (bb >> (32u - h)));
+#if TRELLIS_BOOK == BOOK_MCG
+                    float wv = tweight_fast(win >> stsh, r & 1u, TRELLIS_BOOK);
+#else
+                    float wv = tweight(win >> stsh, r & 1u, TRELLIS_BOOK);
+#endif
+#pragma unroll
+                    for (uint j = 0u; j < MIX_ROWS; j++) {
+                        if (j < m) {
+                            acc[j] = fma(wv, sa[j * 128u + tt * 16u + r], acc[j]);
+                        }
+                    }
+                }
+#endif
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+#pragma unroll
+        for (uint j = 0u; j < MIX_ROWS; j++) {
+            if (j < m) {
+                ulong slot = order[chunk + j];
+                float v = twht(acc[j], sm, lid) * sv[(ulong)raw * n + col];
+                if (post == 1u) {
+                    v *= tloadf(other, col, o_bf);
+                } else if (post == 2u) {
+                    v = (v / (1.0f + exp(-v))) * tloadf(other, slot * n + col, o_bf);
+                } else if (post == 3u) {
+                    float inv = 1.0f / cap;
+                    v = cap * tanh(v * inv);
+                } else if (post == 4u) {
+                    float inv = 1.0f / cap;
+                    float h = (cap * tanh(v * inv)) * 0.5f;
+                    v = (h + h * tanh(0.5f * v)) * tloadf(other, slot * n + col, o_bf);
+                } else if (post == 5u) {
+                    float rel = fmax(v, 0.0f);
+                    v = rel * rel;
+                } else if (post == 6u) {
+                    v = fmin(fmax(v, -cap), cap);
+                } else if (post == 7u) {
+                    float g = fmin(v, cap);
+                    v = (g / (1.0f + exp(-g))) * tloadf(other, slot * n + col, o_bf);
+                }
+                tstoref(out, slot * n + col, v, y_bf);
+            }
+        }
+    }
+}
+
+#endif
