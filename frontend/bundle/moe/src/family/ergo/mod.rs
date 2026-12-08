@@ -225,17 +225,17 @@ struct QkvPart {
 
 /// Matrix stored as `[.., in, out]` that needs last-two-axis transpose.
 #[derive(Clone, Copy)]
-struct Swap {
+pub(crate) struct Swap {
     /// Leading count: `1` for 2D, `experts` for 3D.
-    outer: usize,
+    pub(crate) outer: usize,
     /// Original rows (`in`) and cols (`out`).
-    rows: usize,
-    cols: usize,
+    pub(crate) rows: usize,
+    pub(crate) cols: usize,
     /// Bytes per element (`2` for bf16/f16, `4` for f32).
-    elem: usize,
+    pub(crate) elem: usize,
 }
 
-fn plain_elem(stored: Stored) -> Option<usize> {
+pub(crate) fn plain_elem(stored: Stored) -> Option<usize> {
     match stored {
         Stored::Form(f) if matches!(f.name(), "bf16" | "f16") => Some(2),
         Stored::Form(f) if f.name() == "f32" => Some(4),
@@ -328,6 +328,29 @@ pub(crate) struct ErgoOffer {
 }
 
 impl ErgoOffer {
+    /// Wraps `inner`, transposing every slice for which `pick` returns `Some`.
+    pub(crate) fn swapping(inner: Box<dyn Offer>, pick: impl Fn(&Slice) -> Option<Swap>) -> Self {
+        let mut slices = Vec::new();
+        let mut swaps = HashMap::new();
+        for mut s in inner.slices() {
+            if let Some(sw) = pick(&s) {
+                s.shape = if sw.outer > 1 {
+                    vec![sw.outer, sw.cols, sw.rows]
+                } else {
+                    vec![sw.cols, sw.rows]
+                };
+                swaps.insert(s.name.clone(), sw);
+            }
+            slices.push(s);
+        }
+        Self {
+            inner,
+            slices,
+            qkv: HashMap::new(),
+            swaps,
+        }
+    }
+
     pub(crate) fn new(inner: Box<dyn Offer>, c: &Config) -> Self {
         let q = (c.stack.heads * c.stack.head_dim) as usize;
         let kv = (c.kv_heads * c.stack.head_dim) as usize;

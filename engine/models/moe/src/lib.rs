@@ -11,3 +11,4 @@ pub mod kimi_k31;
 mod kimi_k31_test;
 pub mod mla;
 pub mod mtp;
+pub mod nemotron_h;

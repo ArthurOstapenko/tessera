@@ -13,3 +13,4 @@ mod kimi_k31_test;
 pub mod mla;
 #[cfg(test)]
 mod mla_test;
+pub mod nemotron_h;
