@@ -10,12 +10,12 @@ use tessera_testkit::Placed;
 use tessera_testkit::graphs::{
     AbsorbedQ, Attend, AttnRes, ConvRows, ConvWhole, DeltaRule, DflashConv, Gate, GateBlend,
     GateDown, GdnAb, HcMix, HcPost, Hyper, Lightning, Listed, Matmul, MlaKv, Multi, Narrow, Near,
-    NormGate, PartialQ, PickedRows, QsaAttend, QsaIndex, RmsMix, Route, Routed, SharedMlp,
-    SplitMla, SsmScan, Swiglu, WideTopK, absorbed_q, attend, attn_res, conv_rows, conv_whole,
-    delta_rule, dflash_conv, gate_blend, gate_down, gdn_ab, hc_mix, hc_post, hyper, lightning,
-    listed, matmul, mla_kv, multi, narrow, near, norm_gate, partial_q, picked_rows, qsa_attend,
-    qsa_index, resid_gate, rms_mix, route, routed_spec, shared_mlp, split_mla, ssm_scan, swiglu,
-    wide_top_k,
+    NormGate, PartialQ, PickedRows, PostGateNorm, QsaAttend, QsaIndex, RmsMix, Route, Routed,
+    SharedMlp, SplitMla, SsmScan, Swiglu, WideTopK, absorbed_q, attend, attn_res, conv_rows,
+    conv_whole, delta_rule, dflash_conv, gate_blend, gate_down, gdn_ab, hc_mix, hc_post, hyper,
+    lightning, listed, matmul, mla_kv, multi, narrow, near, norm_gate, partial_q, picked_rows,
+    post_gate_norm, qsa_attend, qsa_index, resid_gate, rms_mix, route, routed_spec, shared_mlp,
+    split_mla, ssm_scan, swiglu, wide_top_k,
 };
 
 /// One graph, its sizes, one device, one expected plan.
@@ -111,6 +111,7 @@ pub enum Graph {
     SharedMlp(SharedMlp),
     AttnRes(AttnRes),
     NormGate(NormGate),
+    PostGateNorm(PostGateNorm),
     QsaIndex(QsaIndex),
     Listed(Listed),
     SplitMla(SplitMla),
@@ -236,6 +237,7 @@ impl Graph {
             Graph::SharedMlp(spec) => shared_mlp(spec),
             Graph::AttnRes(spec) => attn_res(spec),
             Graph::NormGate(spec) => norm_gate(spec),
+            Graph::PostGateNorm(spec) => post_gate_norm(spec),
             Graph::QsaIndex(spec) => qsa_index(spec),
             Graph::Listed(spec) => listed(spec),
             Graph::SplitMla(spec) => split_mla(spec),
@@ -325,6 +327,7 @@ impl Graph {
             Graph::SharedMlp(spec) => sizeless!(spec, sized, k, n, max_rows),
             Graph::AttnRes(spec) => sizeless!(spec, sized, prev, width, max_rows),
             Graph::NormGate(spec) => sizeless!(spec, sized, heads, width, max_rows),
+            Graph::PostGateNorm(spec) => sizeless!(spec, sized, heads, head_dim, groups, max_rows),
             Graph::QsaIndex(spec) => sizeless!(spec, sized, seqs, context),
             Graph::Listed(spec) => sizeless!(spec, sized, seqs, context),
             Graph::SplitMla(spec) => sizeless!(spec, sized, seqs, context, max_rows),

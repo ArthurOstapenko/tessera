@@ -1,6 +1,6 @@
 //! WY GDN rule: BF16 QK MMA, F32 state.
 
-use crate::kit::{kernel_file, plan_target};
+use crate::kit::{delta_args, kernel_file, plan_target, ssm_io_load, ssm_to_delta};
 use tessera_device::{Backend, cuda_rule, needs};
 use tessera_graph::Order;
 use tessera_lower::form::{Load as Stored, writable};
@@ -64,28 +64,28 @@ fn slot_matches(io_mask: u32, slot: usize, form: &dyn Stored) -> bool {
 /// Validates grid and dimension bounds against u32 wraparound.
 pub(crate) fn check_twy_bounds(
     seqs: usize,
-    dims: [usize; 4],
+    [heads, kv_heads, key_width, width]: [usize; 4],
     rows: usize,
-    bounds: [usize; 2],
+    [min_rows, max_rows]: [usize; 2],
 ) -> Option<usize> {
-    let [heads, kv_heads, key_width, width] = dims;
-    let [min_rows, max_rows] = bounds;
-    if key_width != 128 || seqs == 0 || heads == 0 || kv_heads == 0 {
+    let bad = key_width != 128
+        || seqs == 0
+        || heads == 0
+        || kv_heads == 0
+        || !heads.is_multiple_of(kv_heads)
+        || width == 0
+        || width > MAX_WIDTH
+        || !width.is_multiple_of(8)
+        || rows < min_rows
+        || rows > MAX_ROWS
+        || (max_rows != 0 && rows > max_rows);
+    if bad {
         return None;
     }
-    if !heads.is_multiple_of(kv_heads) {
-        return None;
-    }
-    if width == 0 || width > MAX_WIDTH || !width.is_multiple_of(8) {
-        return None;
-    }
-    if rows < min_rows || rows > MAX_ROWS || (max_rows != 0 && rows > max_rows) {
-        return None;
-    }
-    let v_tiles = width.div_ceil(TWY_VTILE);
-    let blocks = seqs.checked_mul(heads)?.checked_mul(v_tiles)?;
-    u32::try_from(blocks).ok()?;
-    Some(blocks)
+    let blocks = seqs
+        .checked_mul(heads)?
+        .checked_mul(width.div_ceil(TWY_VTILE))?;
+    u32::try_from(blocks).ok().map(|_| blocks)
 }
 
 #[derive(Clone, Copy, Debug, Kernel)]
@@ -121,15 +121,6 @@ struct CudaDeltaTreeWy {
     erase: bool,
 }
 
-fn slot_bytes(io_mask: u32, slot: usize, elems: usize) -> f64 {
-    (elems
-        * if ((io_mask >> (slot * 2)) & 3) == 0 {
-            4
-        } else {
-            2
-        }) as f64
-}
-
 fn twy_load_key(k: &CudaDeltaTreeWy) -> u64 {
     let d = &k.site;
     load_key((
@@ -149,18 +140,12 @@ fn twy_load(k: &CudaDeltaTreeWy, _: usize) -> Option<Load> {
         return None;
     }
     let d = &k.site;
-    let (rows, active) = (d.rows.most().max(1), d.seqs.min(d.rows.most().max(1)));
-    let state_b = (active * d.heads * d.key_width * d.width * 4) as f64;
-    let v_b = slot_bytes(k.io_mask, 2, rows * d.heads * d.width);
-    let o_b = slot_bytes(k.io_mask, 5, rows * d.heads * d.width);
-    let qk = rows * d.kv_heads * d.key_width;
-    let qkd_b = slot_bytes(k.io_mask, 0, qk)
-        + slot_bytes(k.io_mask, 1, qk)
-        + slot_bytes(k.io_mask, 3, rows * d.heads)
-        + slot_bytes(k.io_mask, 4, rows * d.heads);
-    let v_tiles = d.width.div_ceil(SSD_VTILE);
+    let narrow = (0..6u8).fold(0u8, |m, i| {
+        m | (u8::from(((k.io_mask >> (i * 2)) & 3) != 0) << i)
+    });
+    let (rows, active, reads, written) = ssm_io_load(d, k.keeping, narrow);
     Some(Load {
-        threads: active * d.heads * v_tiles * TWY_THREADS_DEF,
+        threads: active * d.heads * d.width.div_ceil(SSD_VTILE) * TWY_THREADS_DEF,
         group: TWY_THREADS_DEF,
         trips: rows.div_ceil(32) as f64,
         trip: Ops {
@@ -170,12 +155,8 @@ fn twy_load(k: &CudaDeltaTreeWy, _: usize) -> Option<Load> {
             held: 136.0,
             ..Ops::default()
         },
-        reads: vec![state_b + v_b, qkd_b],
-        written: if k.keeping == Keeping::Peeks {
-            o_b
-        } else {
-            state_b + o_b
-        },
+        reads,
+        written,
         flight: 64.0,
         group_bytes: SSD_SMEM_BYTES as f64,
     })
@@ -195,21 +176,8 @@ fn twy_emits(k: &CudaDeltaTreeWy, form: &dyn Stored) -> bool {
 }
 
 fn twy_launches(k: &CudaDeltaTreeWy, step: &Step) -> Vec<Launch> {
-    let site = &k.site;
-    let rows = k.keeping.rows(site.rows);
     let store = usize::from(k.keeping != Keeping::Peeks);
-    let mut args = Vec::with_capacity(18);
-    for idx in 0..8 {
-        args.push(step.read(idx));
-    }
-    args.push(step.out());
-    args.push(k.keeping.keep(step));
-    args.push(Arg::value(&site.scale));
-    for count in [site.seqs, site.heads, site.kv_heads, site.width] {
-        args.push(Arg::count(count));
-    }
-    args.push(Arg::size(rows));
-    args.push(Arg::count(store));
+    let mut args = delta_args(&k.site, k.keeping, step, store);
     args.push(Arg::count(k.io_mask as usize));
     vec![Launch {
         args,
@@ -228,19 +196,7 @@ fn propose_site(tree: &Tree, at: T, port: &'static base::Port, erase: bool) -> O
     let site = if erase {
         tree.site(at)?
     } else {
-        let s: sites::Ssm = tree.site(at)?;
-        sites::Delta {
-            scale: 1.0,
-            reads: [s.reads[2], s.reads[1], s.reads[0], s.reads[3], s.reads[4]],
-            state: s.state,
-            seqs: s.seqs,
-            rows: s.rows,
-            heads: s.heads,
-            kv_heads: s.groups,
-            key_width: s.state_dim,
-            width: s.head_dim,
-            vector_decay: false,
-        }
+        ssm_to_delta(tree.site(at)?)
     };
     if site.vector_decay {
         return None;

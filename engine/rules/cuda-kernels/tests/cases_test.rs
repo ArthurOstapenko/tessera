@@ -19,6 +19,7 @@ const KERNELS: &[&str] = &[
     "cuda_mm_bf16_narrow",
     "cuda_route",
     "cuda_ssm",
+    "cuda_ssm_gate_norm",
     "fast_top_k",
     "norm_gate_cuda",
     "rocm_gate",

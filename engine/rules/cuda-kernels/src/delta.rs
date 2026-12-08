@@ -1,12 +1,14 @@
 //! Native CUDA Gated DeltaNet and Mamba-2 SSM recurrence rules.
 
-use crate::kit::{flag_bf16, flag_bytes, form_bf16, kernel_file, plan_target};
+use crate::kit::{
+    delta_args, flag_bf16, form_bf16, kernel_file, plan_target, ssm_io_load, ssm_to_delta,
+};
 use tessera_device::{Backend, cuda_rule, needs};
 use tessera_graph::Order;
 use tessera_lower::form::{Load as Stored, writable};
 use tessera_lower::{
-    Arg, Compute, Draft, GUESS, Keeping, Kernel, KernelRef, Launch, Load, Needs, Ops, Read, Shape,
-    Step, T, Tree, load_key, sites,
+    Compute, Draft, GUESS, Keeping, Kernel, KernelRef, Launch, Load, Needs, Ops, Read, Shape, Step,
+    T, Tree, load_key, sites,
 };
 
 const DEC_MAX_ROWS: usize = 16;
@@ -159,41 +161,25 @@ fn delta_load(k: &CudaDelta, _: usize) -> Option<Load> {
     }
     let d = &k.site;
     let [threads, cols] = k.mode.group();
-    let vec = cols / 16;
-    let v_tiles = d.width.div_ceil(cols);
-    let rows_n = d.rows.most().max(1);
-    let rows = rows_n as f64;
-    let active = d.seqs.min(rows_n);
-    let state_bytes = (active * d.heads * d.key_width * d.width * 4) as f64;
-    let v_bytes = flag_bytes(k.io_flags, 2, rows_n * d.heads * d.width);
-    let o_bytes = flag_bytes(k.io_flags, 5, rows_n * d.heads * d.width);
-    let qkd_bytes = flag_bytes(k.io_flags, 0, rows_n * d.kv_heads * d.key_width)
-        + flag_bytes(k.io_flags, 1, rows_n * d.kv_heads * d.key_width)
-        + flag_bytes(k.io_flags, 3, rows_n * d.heads)
-        + flag_bytes(k.io_flags, 4, rows_n * d.heads);
-    let written = if k.keeping == Keeping::Peeks {
-        o_bytes
-    } else {
-        state_bytes + o_bytes
-    };
+    let (rows, active, reads, written) = ssm_io_load(d, k.keeping, k.io_flags);
     let shared = if matches!(k.mode, DeltaMode::One128 | DeltaMode::Dec128) {
         2.0
     } else {
         4.0
     };
     Some(Load {
-        threads: active * d.heads * v_tiles * threads,
+        threads: active * d.heads * d.width.div_ceil(cols) * threads,
         group: threads,
-        trips: rows,
+        trips: rows as f64,
         trip: Ops {
-            float: ((d.key_width / 8) * vec * 3) as f64,
+            float: ((d.key_width / 8) * (cols / 16) * 3) as f64,
             special: 1.0 / threads as f64,
             loads: 4.0,
             shared,
             held: 128.0,
             ..Ops::default()
         },
-        reads: vec![state_bytes + v_bytes, qkd_bytes],
+        reads,
         written,
         flight: 32.0,
         group_bytes: k.mode.smem() as f64,
@@ -213,23 +199,10 @@ fn delta_emits(k: &CudaDelta, form: &dyn Stored) -> bool {
 }
 
 fn delta_launches(k: &CudaDelta, step: &Step) -> Vec<Launch> {
-    let site = &k.site;
     let [threads, cols] = k.mode.group();
-    let rows = k.keeping.rows(site.rows);
     let store = usize::from(k.keeping != Keeping::Peeks) | (usize::from(k.io_flags) << 1);
-    let blocks = site.seqs * site.heads * site.width.div_ceil(cols);
-    let mut args = Vec::with_capacity(17);
-    for idx in 0..8 {
-        args.push(step.read(idx));
-    }
-    args.push(step.out());
-    args.push(k.keeping.keep(step));
-    args.push(Arg::value(&site.scale));
-    for count in [site.seqs, site.heads, site.kv_heads, site.width] {
-        args.push(Arg::count(count));
-    }
-    args.push(Arg::size(rows));
-    args.push(Arg::count(store));
+    let blocks = k.site.seqs * k.site.heads * k.site.width.div_ceil(cols);
+    let args = delta_args(&k.site, k.keeping, step, store);
     vec![Launch {
         args,
         shape: Shape::grid((blocks, 1), threads),
@@ -283,19 +256,7 @@ fn propose_scan(tree: &Tree, at: T, port: &'static base::Port, erase: bool) -> O
     let site = if erase {
         tree.site(at)?
     } else {
-        let s: sites::Ssm = tree.site(at)?;
-        sites::Delta {
-            scale: 1.0,
-            reads: [s.reads[2], s.reads[1], s.reads[0], s.reads[3], s.reads[4]],
-            state: s.state,
-            seqs: s.seqs,
-            rows: s.rows,
-            heads: s.heads,
-            kv_heads: s.groups,
-            key_width: s.state_dim,
-            width: s.head_dim,
-            vector_decay: false,
-        }
+        ssm_to_delta(tree.site(at)?)
     };
     let (site, reads, io_flags) = check_site(tree, at, site, !erase)?;
     let plan = plan_target(tree, site.rows.most());

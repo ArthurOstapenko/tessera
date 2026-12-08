@@ -20,7 +20,7 @@ pub use crate::mixers::{
     delta_rule, dflash_conv, ssm_scan,
 };
 pub use crate::narrow::{Narrow, NarrowEpi, narrow};
-pub use crate::norm_gate::{NormGate, norm_gate};
+pub use crate::norm_gate::{NormGate, PostGateNorm, norm_gate, post_gate_norm};
 pub use crate::picked::{PickedRows, picked_ffn, picked_rows};
 pub use crate::route::{Bias, Gates, Route, WideTopK, route, wide_top_k};
 pub use crate::shared_mlp::{MlpPart, SharedMlp, shared_mlp};
