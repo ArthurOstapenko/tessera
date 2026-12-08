@@ -154,21 +154,6 @@ static __device__ __forceinline__ void pf_ld_w(
 }
 
 #if !defined(PF_ONLY_KIND) || PF_ONLY_KIND == 1
-#if PF_MX8
-static __device__ __forceinline__ void pf_st_u32(u32* dst, u32 v) { asm volatile("st.global.cs.u32 [%0], %1;" :: "l"(dst), "r"(v) : "memory"); }
-static __device__ __forceinline__ void pf_st_mx8(u32* g_tile, u8* sm_sb, u32 row, u32 lane, const float v[4]) {
-    float inv, amax = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
-#pragma unroll
-    for (u32 off = 4u; off > 0u; off >>= 1u) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off, 8));
-    u32 sb = trellis::mx_scale(amax, inv), ks32 = lane >> 3u, sub = lane & 7u;
-    u32 q0 = trellis::f2_e4m3x2(v[0] * inv, v[1] * inv), q1 = trellis::f2_e4m3x2(v[2] * inv, v[3] * inv);
-    u32 q0_m = __shfl_xor_sync(0xFFFFFFFFu, q0, 2), q1_m = __shfl_xor_sync(0xFFFFFFFFu, q1, 2);
-    u32 word = ((sub >> 1u) & 1u) ? (q1_m | (q1 << 16u)) : (q0 | (q0_m << 16u));
-    u32 src_lane = (ks32 << 3u) | ((sub & 1u) << 2u) | (sub & 2u) | (sub >> 2u);
-    pf_st_u32(g_tile + ks32 * 64u + row * 8u + sub, __shfl_sync(0xFFFFFFFFu, word, src_lane));
-    if (sub == 0u) sm_sb[ks32 * 8u + row] = u8(sb);
-}
-#endif
 static __device__ __forceinline__ void pf_load_su(
     const float* gate_su, const float* up_su, const void* signs_in, u32 raw, u32 hidden, u32 col,
     u32 flags, bool has_sg, bool x_rnd, float gsu[4], float usu[4]) {
@@ -184,21 +169,23 @@ static __device__ __forceinline__ void pf_load_su(
 extern "C" __global__ __launch_bounds__(PF_THREADS, PF_PREP_BLK) void PF_FN(pf_prep2)(
     const void* x, const u32* meta, const float* gate_su, const float* up_su, const void* signs_in,
     float* out, u32 rows, u32 hidden, u32 count, u32 repeat, u32 first, u32 flags) {
-    u32 c0 = blockIdx.x, t = blockIdx.y, nblk = hidden >> 7u;
+    bool x_bf16 = (flags & PF_X_BF16) != 0u;
+    bool tile_inner = u64(rows / repeat) * hidden * (x_bf16 ? 2u : 4u) >= (16ull << 20u);
+    u32 c0 = tile_inner ? blockIdx.y : blockIdx.x, t = tile_inner ? blockIdx.x : blockIdx.y;
+    u32 nblk = hidden >> 7u;
     if (c0 >= nblk || t >= meta[0]) return;
     u32 max_t = min(rows, (rows / PF_BM) + count + 1u);
     const u32 *tiles = meta + 1u, *order = tiles + 3u * max_t;
     u32 b = tiles[3u * t], off = tiles[3u * t + 1u], nr = tiles[3u * t + 2u];
     if (b >= count || nr == 0u) return;
+    constexpr u32 PREP_STEP = PF_MX8 ? ((PF_NT < 2u) ? PF_NT : 2u) : ((PF_NT < 4u) ? PF_NT : 4u);
     __shared__ u32 sm_rids[PF_BM];
-#if PF_MX8
-    __shared__ alignas(16) u8 sm_sb[2][PF_NT][32]; __shared__ alignas(16) float sm_su[2][128];
-#else
-    constexpr u32 PREP_STEP = (PF_NT < 4u) ? PF_NT : 4u;
     __shared__ alignas(16) u32 btab[2][PREP_STEP * PF_TILE];
+#if PF_MX8
+    __shared__ alignas(16) float sm_su[2][128];
 #endif
     u32 tid = threadIdx.x, lane = tid & 31u, j = tid >> 5u, col = (c0 << 7u) + (lane << 2u);
-    bool x_bf16 = (flags & PF_X_BF16) != 0u, has_sg = (flags & PF_HAS_SIGNS_IN) != 0u, x_rnd = has_sg && ((flags & PF_X_ROUND_BF16) != 0u);
+    bool has_sg = (flags & PF_HAS_SIGNS_IN) != 0u, x_rnd = has_sg && ((flags & PF_X_ROUND_BF16) != 0u);
     if (tid < nr) sm_rids[tid] = order[off + tid] / repeat;
     (void)first;
 #if PF_MX8
@@ -227,21 +214,6 @@ extern "C" __global__ __launch_bounds__(PF_THREADS, PF_PREP_BLK) void PF_FN(pf_p
         for (u32 i = 0u; i < 4u; i++) v[i] = xv[i] * su[i];
         trellis::wht128(v, trellis::INV_SQRT128);
     };
-#if PF_MX8
-    for (u32 ti = 0u; ti < active_ti; ti++) {
-        u32 lr = (ti << 3u) + j; float xv[4] = {}, v[4] = {};
-        if (lr < nr) { load_x(sm_rids[lr], xv); float su[4]; trellis::load4(&sm_su[0][lane << 2u], su); scale_rot(xv, su, v); }
-        pf_st_mx8(base_out + ti * PF_TILE, sm_sb[0][ti], j, lane, v);
-        if (lr < nr) { float su[4]; trellis::load4(&sm_su[1][lane << 2u], su); scale_rot(xv, su, v); }
-        pf_st_mx8(base_out + PF_STRIDE + ti * PF_TILE, sm_sb[1][ti], j, lane, v);
-    }
-    prim::block_sync();
-    u32 ti_s = tid >> 3u, w = tid & 7u;
-    if (ti_s < active_ti) {
-        pf_st_u32(base_out + ti_s * PF_TILE + 256u + w, reinterpret_cast<const u32*>(sm_sb[0][ti_s])[w]);
-        pf_st_u32(base_out + PF_STRIDE + ti_s * PF_TILE + 256u + w, reinterpret_cast<const u32*>(sm_sb[1][ti_s])[w]);
-    }
-#else
     for (u32 t0 = 0u; t0 < active_ti; t0 += PREP_STEP) {
         if (t0 > 0u) prim::block_sync();
         u32 cnt = min(PREP_STEP, active_ti - t0);
@@ -249,17 +221,37 @@ extern "C" __global__ __launch_bounds__(PF_THREADS, PF_PREP_BLK) void PF_FN(pf_p
         for (u32 dt = 0u; dt < PREP_STEP; dt++) {
             if (dt >= cnt) break;
             u32 lr = ((t0 + dt) << 3u) + j; float xv[4] = {}, v[4] = {};
-            if (lr < nr) { load_x(sm_rids[lr], xv); scale_rot(xv, gsu, v); }
+            if (lr < nr) {
+                load_x(sm_rids[lr], xv);
+#if PF_MX8
+                float su[4]; trellis::load4(&sm_su[0][lane << 2u], su); scale_rot(xv, su, v);
+#else
+                scale_rot(xv, gsu, v);
+#endif
+            }
             pf_store_frag(btab[0] + dt * PF_TILE, j, lane, lr < nr, v);
-            if (lr < nr) scale_rot(xv, usu, v);
+            if (lr < nr) {
+#if PF_MX8
+                float su[4]; trellis::load4(&sm_su[1][lane << 2u], su); scale_rot(xv, su, v);
+#else
+                scale_rot(xv, usu, v);
+#endif
+            }
             pf_store_frag(btab[1] + dt * PF_TILE, j, lane, lr < nr, v);
         }
         prim::block_sync();
         u32 n_v4 = cnt * (PF_TILE >> 2u), off_v4 = t0 * (PF_TILE >> 2u);
         uint4 *dst0 = reinterpret_cast<uint4*>(base_out) + off_v4, *dst1 = reinterpret_cast<uint4*>(base_out + PF_STRIDE) + off_v4;
-        for (u32 i = tid; i < n_v4; i += 256u) { dst0[i] = reinterpret_cast<const uint4*>(btab[0])[i]; dst1[i] = reinterpret_cast<const uint4*>(btab[1])[i]; }
-    }
+        for (u32 i = tid; i < n_v4; i += 256u) {
+            uint4 a = reinterpret_cast<const uint4*>(btab[0])[i], b = reinterpret_cast<const uint4*>(btab[1])[i];
+#if PF_MX8
+            asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};" :: "l"(dst0 + i), "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w) : "memory");
+            asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};" :: "l"(dst1 + i), "r"(b.x), "r"(b.y), "r"(b.z), "r"(b.w) : "memory");
+#else
+            dst0[i] = a; dst1[i] = b;
 #endif
+        }
+    }
 }
 #endif
 

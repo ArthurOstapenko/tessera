@@ -61,7 +61,7 @@ tessera_registry::knob_table! {
 fn prep_smem(mx8: bool, bm: usize) -> usize {
     let nt = bm / 8;
     if mx8 {
-        bm * 4 + 2 * nt * 32 + 1024
+        bm * 4 + 2 * nt.min(2) * 272 * 4 + 1024
     } else {
         bm * 4 + 2 * nt.min(4) * 512 * 4
     }
@@ -173,6 +173,13 @@ fn prep2_accepts(p: &PfPrep2, input: usize, form: &dyn Stored) -> bool {
 
 fn prep2_launches(p: &PfPrep2, step: &Step) -> Vec<Launch> {
     let has_sg = (p.flags & PF_HAS_SIGNS_IN) != 0;
+    let (tiles, nblk) = (max_tiles(p.rows, p.count, p.bm), p.hidden / BLOCK);
+    let x_bytes = (p.rows / p.repeat) * p.hidden * elem((p.flags & PF_X_BF16) != 0);
+    let (across, down) = if x_bytes >= 16 << 20 {
+        (tiles, nblk)
+    } else {
+        (nblk, tiles)
+    };
     vec![Launch {
         args: vec![
             step.read(0),
@@ -189,8 +196,8 @@ fn prep2_launches(p: &PfPrep2, step: &Step) -> Vec<Launch> {
             Arg::value(&p.flags),
         ],
         shape: Shape::Grid {
-            across: p.hidden / BLOCK,
-            down: max_tiles(p.rows, p.count, p.bm),
+            across,
+            down,
             threads: THREADS,
         },
     }]
