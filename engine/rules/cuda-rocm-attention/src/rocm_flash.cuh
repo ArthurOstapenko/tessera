@@ -207,15 +207,18 @@ TESSERA_FN void flash_stage(_Float16 (&s_k)[BK][D + 8u], _Float16 (&s_vt)[D][BK]
 // Loads one V fragment for WMMA from swizzled LDS.
 template <u32 D, u32 BK>
 TESSERA_FN flash_frag flash_vf(const _Float16 (&s_vt)[D][BK], u32 dt, u32 nt, u32 lane) {
-    u32 d = dt * 16u + (lane & 15u);
-    u32 sw = flash_swiz<BK>(d);
+    static_assert(BK <= 32u, "swizzle invariant requires BK <= 32");
+    u32 d0 = lane & 15u;
+    u32 sw = flash_swiz<BK>(d0);
 #if defined(__GFX12__)
-    flash_u32x4 v = *reinterpret_cast<const flash_u32x4*>(
-        &s_vt[d][(nt * 16u + prim::wmma_koff(lane)) ^ sw]);
+    const _Float16* base = &s_vt[d0][(nt * 16u + prim::wmma_koff(lane)) ^ sw];
+    flash_u32x4 v = *reinterpret_cast<const flash_u32x4*>(base + dt * (16u * BK));
     return __builtin_bit_cast(flash_frag, v);
 #else
-    flash_u32x4 lo = *reinterpret_cast<const flash_u32x4*>(&s_vt[d][(nt * 16u) ^ sw]);
-    flash_u32x4 hi = *reinterpret_cast<const flash_u32x4*>(&s_vt[d][(nt * 16u + 8u) ^ sw]);
+    const _Float16* base_lo = &s_vt[d0][(nt * 16u) ^ sw];
+    const _Float16* base_hi = &s_vt[d0][(nt * 16u + 8u) ^ sw];
+    flash_u32x4 lo = *reinterpret_cast<const flash_u32x4*>(base_lo + dt * (16u * BK));
+    flash_u32x4 hi = *reinterpret_cast<const flash_u32x4*>(base_hi + dt * (16u * BK));
     flash_u32x8 bits = {lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]};
     return __builtin_bit_cast(flash_frag, bits);
 #endif
@@ -358,6 +361,7 @@ TESSERA_FN void flash_write(float* op, const flash_f32x8 o_acc[DT], float inv, u
     for (u32 dt = 0u; dt < DT; dt++) {
         #pragma unroll
         for (u32 e = 0u; e < 8u; e++) op[dt * 16u + prim::wmma_row(half, e)] = o_acc[dt][e] * inv;
+        asm volatile("" ::: "memory");
     }
 }
 
@@ -412,26 +416,25 @@ TESSERA_FN void rocm_flash_pv(const flash_f32x8 sc[NT_K], flash_f32x8 o_acc[DT],
     float m_new = Soft::max2(m_max, rm);
     float m_safe = (m_new > Soft::CUT) ? m_new : 0.0f;
     float alpha = Soft::alpha(m_max, m_safe);
-#pragma unroll
-    for (u32 dt = 0u; dt < DT; dt++) {
-#pragma unroll
-        for (u32 e = 0u; e < 8u; e++) o_acc[dt][e] *= alpha;
-    }
-
     float rsum = 0.0f;
 #if defined(__GFX12__)
     if constexpr (DT >= 16u && NT_K == 2u) {
+#pragma unroll
+        for (u32 dt = 0u; dt < DT; dt++) {
+#pragma unroll
+            for (u32 e = 0u; e < 8u; e++) o_acc[dt][e] *= alpha;
+            asm volatile("" ::: "memory");
+        }
 #pragma nounroll
         for (u32 nt = 0u; nt < 2u; nt++) {
             flash_frag pf =
                 flash_prob_frag<Soft>((nt == 0u) ? sc[0] : sc[1], m_safe, sel0, sel1, rsum);
-            flash_frag vf0 = Soft::load_v(src, 0u, nt, lane);
+            asm volatile("" ::: "memory");
 #pragma unroll
             for (u32 dt = 0u; dt < DT; dt++) {
-                flash_frag vf_next;
-                if (dt + 1u < DT) vf_next = Soft::load_v(src, dt + 1u, nt, lane);
-                o_acc[dt] = prim::mma_f16(o_acc[dt], vf0, pf);
-                vf0 = vf_next;
+                flash_frag vf = Soft::load_v(src, dt, nt, lane);
+                o_acc[dt] = prim::mma_f16(o_acc[dt], vf, pf);
+                asm volatile("" ::: "memory");
             }
         }
     } else
@@ -441,6 +444,13 @@ TESSERA_FN void rocm_flash_pv(const flash_f32x8 sc[NT_K], flash_f32x8 o_acc[DT],
         for (u32 nt = 0u; nt < NT_K; nt++) {
             flash_frag pf = flash_prob_frag<Soft>(sc[nt], m_safe, sel0, sel1, rsum);
             if constexpr (Soft::V_PREFETCH) {
+                if (nt == 0u) {
+#pragma unroll
+                    for (u32 dt = 0u; dt < DT; dt++) {
+#pragma unroll
+                        for (u32 e = 0u; e < 8u; e++) o_acc[dt][e] *= alpha;
+                    }
+                }
                 flash_frag vf0 = Soft::load_v(src, 0u, nt, lane);
 #pragma unroll
                 for (u32 dt = 0u; dt < DT; dt++) {
@@ -450,10 +460,14 @@ TESSERA_FN void rocm_flash_pv(const flash_f32x8 sc[NT_K], flash_f32x8 o_acc[DT],
                     vf0 = vf_next;
                 }
             } else {
-                // Compiler barriers stop the scheduler from hoisting all V loads.
+                // Fuse alpha scaling per tile to avoid D=256 spills.
                 asm volatile("" ::: "memory");
 #pragma unroll
                 for (u32 dt = 0u; dt < DT; dt++) {
+                    if (nt == 0u) {
+#pragma unroll
+                        for (u32 e = 0u; e < 8u; e++) o_acc[dt][e] *= alpha;
+                    }
                     flash_frag vf = Soft::load_v(src, dt, nt, lane);
                     o_acc[dt] = prim::mma_f16(o_acc[dt], vf, pf);
                     asm volatile("" ::: "memory");
