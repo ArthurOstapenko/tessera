@@ -85,8 +85,8 @@ fn is_plain_bf16(form: &dyn Stored) -> Option<bool> {
 
 fn peel_reshape(tree: &Tree, mut id: T, len: usize, absorb: bool) -> Option<T> {
     while let Term::Op(Op::View(View::Reshape(_))) = tree.node(id).term {
-        if absorb && tree.root(id) {
-            return None;
+        if tree.root(id) {
+            return (!absorb).then_some(id);
         }
         let next = tree.node(id).args[0];
         if tree.node(next).form.name() != F32_FORM.name() || tree.elements(next) != len {

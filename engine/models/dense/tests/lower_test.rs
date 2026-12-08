@@ -9,7 +9,7 @@ use tessera_models_core::shared::Swiglu;
 use tessera_models_dense::decoder::{Config, Moe, stepper};
 use tessera_models_dense::qwen4_exp::{self, Ple, RotatedMoe};
 use tessera_models_dense::qwen35::Recurrent;
-use tessera_models_moe::mla;
+use tessera_models_moe::{mla, nemotron_h};
 use tessera_rules as _;
 use tessera_run_device::testing::{host, runs};
 use tessera_testkit::{Noise, weights};
@@ -791,4 +791,23 @@ fn qwen4_route_gemv() {
         ],
         [2, 0, 0, 0, 2, 0, 4]
     );
+}
+
+#[test]
+fn nemotron_rocm_conv_norm() {
+    let mut c = nemotron_h::Config::nemotron3_5_transcribe(4, 256);
+    (c.stack.layers, c.blocks) = (1, vec![nemotron_h::BlockKind::Mamba]);
+    let g = nemotron_h::stepper(&c);
+    let mut plat = Platform::default();
+    (plat.backend, plat.arch, plat.units) = ("rocm".into(), "gfx1151".into(), 40);
+    (plat.limits.lanes, plat.limits.group_bytes) = (32, 64 << 10);
+    let dev = Device::guess(&Settings::default()).on(plat).pinned(Pins {
+        weights: BF16_FORM,
+        ..Pins::default()
+    });
+    for rows in [1u64, 4] {
+        let p = lower(&g, 0, &[(Seqs, 4), (Rows, rows), (Context, 256)], &dev).unwrap();
+        assert_eq!(count(&p, "conv_silu_tri_rocm_bf16"), 1, "rows={rows}");
+        assert_eq!(count(&p, "rocm_ssm_gate_norm"), 1, "rows={rows}");
+    }
 }
