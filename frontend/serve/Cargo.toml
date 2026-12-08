@@ -32,6 +32,7 @@ serde_json = { version = "1", features = ["preserve_order"] }
 tessera-frontend-comm = { workspace = true }
 tessera-frontend-settings = { workspace = true }
 tessera-http = { workspace = true }
+tessera-speech = { workspace = true }
 scattered-collect = "0.22"
 tessera-tasks = { workspace = true }
 

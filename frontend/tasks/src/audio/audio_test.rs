@@ -46,7 +46,7 @@ fn make_wav(sr: u32, n: usize) -> Vec<u8> {
 #[test]
 fn decode_resample_pack() {
     let wav = make_wav(8_000, 8_000);
-    let clip = decode_audio(&wav, Some("wav")).unwrap();
+    let clip = decode_audio(&wav, Some("wav"), None).unwrap();
     assert_eq!(clip.sample_rate, 8_000);
     let pcm = resample(&clip.samples, clip.sample_rate, SAMPLE_RATE);
     assert_eq!(pcm.len(), 16_000);
@@ -276,6 +276,7 @@ fn stub_model(diarize: Option<std::sync::Arc<dyn crate::api::Diarize>>) -> crate
         image: None,
         score: None,
         diarize,
+        speech: None,
         strict: false,
         asks: None,
         tune: None,

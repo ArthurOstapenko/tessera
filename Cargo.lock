@@ -3421,6 +3421,7 @@ dependencies = [
  "tessera-frontend-settings",
  "tessera-http",
  "tessera-models",
+ "tessera-speech",
  "tessera-tasks",
  "tessera-testkit",
  "tessera-tokenize",
@@ -3499,6 +3500,19 @@ version = "0.1.0"
 dependencies = [
  "tessera-engine-hooks",
  "thiserror",
+]
+
+[[package]]
+name = "tessera-speech"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tessera-frontend-settings",
+ "tessera-http",
+ "tessera-tasks",
+ "tessera-testkit",
+ "tessera-tokenize",
 ]
 
 [[package]]

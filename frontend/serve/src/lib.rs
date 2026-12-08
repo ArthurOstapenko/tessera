@@ -310,6 +310,13 @@ fn card(m: &Model, turns: Option<&Turns>) -> Value {
             out["diarizer_model"] = dm.into();
         }
     }
+    if let Some(s) = m.speech.as_deref() {
+        let info = s.info();
+        out["speech"] = true.into();
+        out["speech_model"] = info.model.into();
+        out["sample_rate"] = info.sample_rate.into();
+        out["codebooks"] = info.codebooks.into();
+    }
     if let Some(seat) = turns.and_then(|t| t.status(&m.info.name)) {
         out["resident"] = seat.resident.into();
         out["bytes"] = seat.bytes.into();
@@ -320,25 +327,7 @@ fn card(m: &Model, turns: Option<&Turns>) -> Value {
 }
 
 /// Decodes `%XX` escapes in a URL path segment.
-pub(crate) fn decode_id(raw: &str) -> String {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
-            && let Ok(b) = u8::from_str_radix(hex, 16)
-        {
-            out.push(b);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8(out).unwrap_or_else(|_| raw.to_string())
-}
+pub(crate) use http::decode_pct as decode_id;
 
 /// A card for each loaded model, with its seat's numbers.
 fn cards<'a>(slots: impl Iterator<Item = &'a Slot>, turns: Option<&Turns>) -> Response {

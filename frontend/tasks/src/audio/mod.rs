@@ -40,7 +40,11 @@ struct AudioClip {
     sample_rate: u32,
 }
 
-fn decode_audio(bytes: &[u8], ext: Option<&str>) -> Result<AudioClip, Error> {
+fn decode_audio(
+    bytes: &[u8],
+    ext: Option<&str>,
+    max_secs: Option<f64>,
+) -> Result<AudioClip, Error> {
     let cursor = Cursor::new(bytes.to_vec());
     let mss = MediaSourceStream::new(Box::new(cursor), Default::default());
     let mut hint = Hint::new();
@@ -64,6 +68,15 @@ fn decode_audio(bytes: &[u8], ext: Option<&str>) -> Result<AudioClip, Error> {
         .codec_params
         .sample_rate
         .ok_or("audio missing sample rate")?;
+    if sample_rate == 0 {
+        return Err("audio has zero sample rate".into());
+    }
+    if let (Some(limit), Some(n_frames)) = (max_secs, track.codec_params.n_frames) {
+        let dur = n_frames as f64 / sample_rate as f64;
+        if dur > limit + 1e-6 {
+            return Err(format!("audio duration {dur:.2}s exceeds maximum of {limit:.0}s").into());
+        }
+    }
     let mut decoder = symphonia::default::get_codecs()
         .make(&track.codec_params, &DecoderOptions::default())
         .map_err(|e| format!("audio codec unsupported: {e}"))?;
@@ -164,9 +177,35 @@ fn resample(samples: &[f32], src_sr: u32, dst_sr: u32) -> Vec<f32> {
     out
 }
 
+/// Decodes audio bytes to `target_sr` mono PCM and duration.
+pub fn decode_pcm_rate(
+    bytes: &[u8],
+    ext: Option<&str>,
+    target_sr: u32,
+    max_secs: Option<f64>,
+) -> Result<(Vec<f32>, f64), Error> {
+    let clip = decode_audio(bytes, ext, max_secs)?;
+    let duration = clip.samples.len() as f64 / clip.sample_rate as f64;
+    if let Some(limit) = max_secs
+        && duration > limit + 1e-6
+    {
+        return Err(format!("audio duration {duration:.2}s exceeds maximum of {limit:.0}s").into());
+    }
+    let mut pcm = resample(&clip.samples, clip.sample_rate, target_sr);
+    for s in &mut pcm {
+        *s = if s.is_finite() {
+            s.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+    }
+    let out_dur = pcm.len() as f64 / target_sr as f64;
+    Ok((pcm, out_dur))
+}
+
 /// Decodes audio bytes to 16 kHz mono PCM and duration.
 pub(crate) fn decode_pcm(bytes: &[u8], ext: Option<&str>) -> Result<(Vec<f32>, f64), Error> {
-    let clip = decode_audio(bytes, ext)?;
+    let clip = decode_audio(bytes, ext, None)?;
     let pcm = resample(&clip.samples, clip.sample_rate, SAMPLE_RATE);
     let duration = pcm.len() as f64 / SAMPLE_RATE as f64;
     Ok((pcm, duration))

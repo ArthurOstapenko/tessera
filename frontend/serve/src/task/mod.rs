@@ -237,6 +237,7 @@ impl<'a> Load<'a> {
             image: None,
             score: None,
             diarize: None,
+            speech: None,
             strict: self.options.strict,
             asks: self.asks.clone(),
             tune: None,

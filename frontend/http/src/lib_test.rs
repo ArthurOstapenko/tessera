@@ -20,6 +20,19 @@ fn stub(r: &Request) -> Response {
             }
         }
         ("POST", "/echo") => Response::json(200, &json!({ "len": r.body.len() })),
+        ("POST", "/audio") => {
+            let (tx, rx) = mpsc::channel();
+            let _ = tx.send(b"ABCD".to_vec());
+            let _ = tx.send(Vec::new());
+            let _ = tx.send(b"EF".to_vec());
+            Response {
+                status: 200,
+                body: Body::Stream {
+                    content_type: "audio/pcm",
+                    chunks: rx,
+                },
+            }
+        }
         _ => Response::json(404, &json!({ "error": "not found" })),
     }
 }
@@ -68,6 +81,20 @@ fn keep_alive_stream() {
     assert!(second.starts_with(r#"{"status":"ok"}HTTP/1.1 200 OK"#));
     assert!(second.contains("Transfer-Encoding: chunked"));
     assert!(second.ends_with("data: [DONE]\n\n\r\n0\r\n\r\n"));
+    let audio = exchange("POST /audio HTTP/1.1\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+    assert!(audio.contains("Content-Type: audio/pcm\r\n"));
+    assert!(audio.ends_with("\r\n\r\n4\r\nABCD\r\n2\r\nEF\r\n0\r\n\r\n"));
+    for (raw, want) in [
+        (&b""[..], ""),
+        (b"f", "Zg=="),
+        (b"fo", "Zm8="),
+        (b"foobar", "Zm9vYmFy"),
+    ] {
+        assert_eq!(crate::base64(raw), want);
+    }
+    let big: Vec<u8> = (0..100).map(|i| (i * 37 + 13) as u8).collect();
+    assert_eq!(crate::base64(&big).len(), 136);
+    assert_eq!(crate::decode_pct("a%20b%2Fc"), "a b/c");
 }
 
 #[test]

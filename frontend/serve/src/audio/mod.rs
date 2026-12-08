@@ -1,4 +1,4 @@
-//! Audio transcription and speaker diarization endpoints.
+//! Audio transcription, speaker diarization, and text-to-speech endpoints.
 
 use crate::http::{Body, Request, Response};
 use crate::wire::refuse;
@@ -7,6 +7,10 @@ use tessera_tasks::audio::{AudioBody, TranscribeError, handle_diarize, handle_tr
 
 crate::endpoint!("POST", "/v1/audio/transcriptions", "tessera:audio_requests_total", "Requests to /v1/audio/transcriptions." => |ctx| audio(ctx.slot, ctx.request, handle_transcribe));
 crate::endpoint!("POST", "/v1/diarize", "tessera:diarize_requests_total", "Requests to /v1/diarize." => |ctx| audio(ctx.slot, ctx.request, handle_diarize));
+crate::endpoint!("POST", "/v1/audio/speech", "tessera:speech_requests_total", "Requests to /v1/audio/speech." => |ctx| speech(ctx.slot, ctx.request));
+crate::endpoint!("GET", "/v1/audio/voices" => |ctx| speech(ctx.slot, ctx.request));
+crate::endpoint!("POST", "/v1/audio/voices" => |ctx| speech(ctx.slot, ctx.request));
+crate::endpoint!(prefix "/v1/audio/voices/" => |ctx| Some(speech(ctx.slot, ctx.request)));
 
 type Run = fn(&crate::Model, Option<&str>, &[u8]) -> Result<AudioBody, TranscribeError>;
 
@@ -21,4 +25,8 @@ fn audio(slot: &Slot, req: &Request, f: Run) -> Response {
         Ok(Response { status: 200, body })
     })
     .unwrap_or_else(Into::into)
+}
+
+fn speech(slot: &Slot, req: &Request) -> Response {
+    with_model(slot, |m| Ok(tessera_speech::route(m, req))).unwrap_or_else(Into::into)
 }

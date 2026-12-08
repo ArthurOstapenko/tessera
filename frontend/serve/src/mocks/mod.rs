@@ -67,6 +67,7 @@ pub(crate) fn on_chat(chat: Arc<dyn Chat>, generator: Arc<dyn Generator>) -> Mod
         image: None,
         score: None,
         diarize: None,
+        speech: None,
         strict: true,
         asks: None,
         tune: None,
@@ -110,6 +111,10 @@ pub(crate) fn exchange(
                 false => format!("data: {e}\n\n"),
             })
             .collect(),
+        Body::Stream { chunks, .. } => {
+            let bytes: Vec<u8> = chunks.into_iter().flatten().collect();
+            String::from_utf8_lossy(&bytes).into_owned()
+        }
     };
     (response.status, text)
 }

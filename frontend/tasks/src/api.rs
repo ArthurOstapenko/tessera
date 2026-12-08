@@ -511,6 +511,67 @@ pub trait Diarize: Send + Sync {
     }
 }
 
+/// Static audio geometry for a speech synthesis model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpeechInfo {
+    pub sample_rate: u32,
+    pub codebooks: usize,
+    pub frame_samples: usize,
+    pub eos_token: u32,
+    pub semantic_start: u32,
+    pub max_prompt_rows: usize,
+    pub model: &'static str,
+}
+
+/// Sampling and output controls for one speech chunk.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpeechParams {
+    pub max_frames: usize,
+    pub temperature: f32,
+    pub top_p: f32,
+    pub top_k: usize,
+    pub repetition_penalty: f32,
+    pub seed: Option<u64>,
+    pub emit_pcm: bool,
+    pub emit_codes: bool,
+}
+
+/// One streamed chunk of PCM bytes and optional codes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpeechChunk {
+    pub frames: usize,
+    pub pcm: Vec<u8>,
+    pub codes: Vec<i32>,
+}
+
+/// One step emitted during speech synthesis.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SpeechStep {
+    Chunk(SpeechChunk),
+    Done { finish: Finish, frames: usize },
+    Error { status: u16, message: String },
+}
+
+/// Takes each speech step. Returns false to cancel.
+pub type SpeechSink = Box<dyn FnMut(SpeechStep) -> bool + Send>;
+
+/// Text-to-speech synthesis and reference audio encoding.
+pub trait Speech: Send + Sync {
+    fn info(&self) -> SpeechInfo;
+
+    fn synthesize(
+        &self,
+        rows: Vec<i32>,
+        num_rows: usize,
+        params: SpeechParams,
+        sink: SpeechSink,
+    ) -> Result<(), Error>;
+
+    fn encode_audio(&self, _pcm_44k: &[f32]) -> Result<Vec<i32>, Error> {
+        Err("this speech model cannot encode reference audio".into())
+    }
+}
+
 /// Reads and changes a running model's recipe, as JSON.
 pub trait Tune: Send + Sync {
     /// The choices a recipe can make here.
@@ -675,6 +736,7 @@ pub struct Model {
     pub image: Option<Arc<dyn GenerateImage>>,
     pub score: Option<Arc<dyn Score>>,
     pub diarize: Option<Arc<dyn Diarize>>,
+    pub speech: Option<Arc<dyn Speech>>,
     /// Unknown request fields refuse the request. Else they warn.
     pub strict: bool,
     /// Counts requests that ask for a profile, when enabled.

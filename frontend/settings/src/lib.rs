@@ -526,6 +526,24 @@ pub fn home_dir() -> Option<PathBuf> {
     std::env::home_dir()
 }
 
+/// Voice store directory, honoring `TESSERA_VOICES_DIR`.
+#[allow(clippy::disallowed_methods, reason = "the one sanctioned reader")]
+pub fn voices_dir() -> PathBuf {
+    match std::env::var("TESSERA_VOICES_DIR") {
+        Ok(dir) if !dir.trim().is_empty() => PathBuf::from(dir),
+        _ => std::env::temp_dir().join("tessera-voices"),
+    }
+}
+
+/// Optional check directory, honoring `TESSERA_CHECK`.
+#[allow(clippy::disallowed_methods, reason = "the one sanctioned reader")]
+pub fn check_dir() -> Option<PathBuf> {
+    std::env::var_os("TESSERA_CHECK")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| Some(std::env::home_dir()?.join(".cache/tessera/check")))
+}
+
 /// Default carveout lender settings, honoring lender environment overrides.
 #[allow(clippy::disallowed_methods, reason = "the one sanctioned reader")]
 pub fn attic_default() -> Attic {

@@ -1,8 +1,32 @@
 //! HTTP/1.1 on std threads: one thread per connection.
 
+mod base64;
 pub mod client;
 #[cfg(test)]
 mod lib_test;
+
+pub use base64::encode as base64;
+
+/// Decodes `%XX` escapes in a URL path segment.
+pub fn decode_pct(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(b) = u8::from_str_radix(hex, 16)
+        {
+            out.push(b);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.to_string())
+}
 
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -43,6 +67,11 @@ pub enum Body {
     },
     /// One `data:` line per item, until the sender drops.
     Events(Receiver<String>),
+    /// Raw binary chunks written with chunked transfer encoding.
+    Stream {
+        content_type: &'static str,
+        chunks: Receiver<Vec<u8>>,
+    },
 }
 
 pub struct Response {
@@ -664,6 +693,25 @@ fn answer(
             return stream.write_all(&bytes);
         }
         Body::Events(events) => events,
+        Body::Stream {
+            content_type,
+            chunks,
+        } => {
+            head(
+                stream,
+                response.status,
+                content_type,
+                None,
+                close,
+                limits.cors.as_deref(),
+            )?;
+            while let Ok(bytes) = chunks.recv() {
+                if !bytes.is_empty() {
+                    chunk(stream, &bytes)?;
+                }
+            }
+            return stream.write_all(b"0\r\n\r\n");
+        }
     };
     head(
         stream,
