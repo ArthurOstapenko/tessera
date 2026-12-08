@@ -467,7 +467,9 @@ impl Product {
         self.picked
             .map(|p| (p.count, p.stride, p.offset, p.repeat, p.first))
             .hash(h);
-        self.near.map(|n| (n.pixels, n.cin, n.taps)).hash(h);
+        self.near
+            .map(|n| (n.pixels, n.in_pixels, n.cin, n.taps))
+            .hash(h);
     }
 
     /// Hash of every product field affecting `load()`.

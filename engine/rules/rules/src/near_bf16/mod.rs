@@ -1,10 +1,10 @@
-//! Pipelined CUDA BF16 Tensor-Core 3x3 convolution over gathered neighbours.
+//! Pipelined CUDA BF16/F16 Tensor-Core convolution over gathered neighbours.
 
 use tessera_device::epilogue::{self, EPI_ROW_SCALE_ADD, has_bias2, has_other};
 use tessera_graph::Order;
 use tessera_linear::io::{THREADS, cuda_needs, epi_accepts, push_epi_reads, x_accepts};
-use tessera_linear::{MatmulBase, MmDims, check_mm_base_with, match_cuda_scaled_site};
-use tessera_lower::form::Load as Stored;
+use tessera_linear::{MmDims, check_mm_base_rows, match_cuda_scaled_site, peel_near_concat};
+use tessera_lower::form::{F16_FORM, Load as Stored};
 use tessera_lower::module::Target;
 use tessera_lower::sites::Near;
 use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Shape, Step, T, Tree};
@@ -18,7 +18,6 @@ tessera_registry::knob_table! {
     min_m = 1, knob 1..=4096;
 }
 
-const TAPS: usize = 9;
 const SMEM: usize = 48 * 1024;
 const MAX_MN: usize = (u32::MAX as usize) - 128;
 const MAX_K: usize = (u32::MAX as usize) - 32;
@@ -29,61 +28,78 @@ tessera_device::device_module!(
     near_bf16_with = Cuda("near_bf16.kernel", NEAR_BF16, &[])
 );
 
-/// 3-stage pipelined BF16 Tensor-Core 3x3 conv, 128x128 per block.
+/// 3-stage pipelined half Tensor-Core near conv, 128x128 per block.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = "fast_mm_bf16_near",
+    name = if self.flags[3] { "fast_mm_f16_near" } else { "fast_mm_bf16_near" },
     sizes = [self.dims[0], self.dims[1], self.dims[2]],
     work = self.dims[0] * self.dims[1] * self.dims[2],
     accepts = near_accepts,
     emits = x_accepts(self.flags[0], form),
-    needs = Needs { bf16_tile: true, ..cuda_needs(SMEM) },
+    needs = Needs {
+        fp16_tile: self.flags[3],
+        bf16_tile: true,
+        ..cuda_needs(SMEM)
+    },
     order = Order::PerConfig,
     source = near_source(self),
     launches = near_launches,
     shape = Shape::grid((self.dims[1].div_ceil(128), self.dims[0].div_ceil(128)), THREADS),
     load = near_load,
-    load_key = tessera_lower::load_key((self.dims, self.mode, self.flags, self.cfg)),
+    load_key = tessera_lower::load_key((self.dims, self.pre_pixels, self.mode, self.flags, self.cfg)),
     unproven,
 )]
 struct FastMmNear {
-    dims: [usize; 5],
+    dims: [usize; 7],
+    pre_pixels: usize,
     mode: u32,
-    flags: [bool; 3],
+    flags: [bool; 4],
     cfg: [usize; 2],
 }
 
 fn near_accepts(k: &FastMmNear, input: usize, form: &dyn Stored) -> bool {
+    let (x_want, w_want) = if k.flags[3] {
+        ("f32", F16_FORM.name())
+    } else {
+        ("bf16", "bf16")
+    };
+    let epi_base = 3 + usize::from(k.pre_pixels > 0);
     match input {
-        0 | 1 => form.name() == "bf16",
+        0 => form.name() == x_want,
+        1 => form.name() == w_want,
         2 => !form.narrow(),
-        _ => epi_accepts(k.mode, input, 3, k.flags[1], form),
+        3 if k.pre_pixels > 0 => form.name() == x_want,
+        _ => epi_accepts(k.mode, input, epi_base, k.flags[1], form),
     }
 }
 
 fn near_source(k: &FastMmNear) -> tessera_lower::Source {
     let mut defs = vec![
-        ("X_BF16", 1usize),
         ("MM_NEAR_BLK", k.cfg[0]),
         ("MM_NEAR_SWIZZLE", k.cfg[1]),
         ("MM_NEAR_STORE_CS", usize::from(k.flags[2])),
+        (if k.flags[3] { "W_F16" } else { "X_BF16" }, 1),
     ];
-    if k.flags[0] {
-        defs.push(("Y_BF16", 1));
-    }
-    if k.flags[1] {
-        defs.push(("O_BF16", 1));
-    }
+    let opt = [
+        (k.pre_pixels > 0, "HAS_PRE"),
+        (k.flags[0], "Y_BF16"),
+        (k.flags[1], "O_BF16"),
+    ];
+    defs.extend(opt.into_iter().filter(|(on, _)| *on).map(|(_, s)| (s, 1)));
     near_bf16_with("tessera_mm_bf128x128_near", defs)
 }
 
 fn near_load(k: &FastMmNear, _: usize) -> Option<Load> {
-    let [m, n, kk, pixels, cin] = k.dims;
+    let [m, n, kk, pixels, in_pixels, cin, taps] = k.dims;
+    let x_elem = if k.flags[3] { 4 } else { 2 };
     let mut reads = vec![
         (2 * n * kk) as f64,
-        (2 * m * cin) as f64,
-        (4 * pixels * TAPS) as f64,
+        (x_elem * (m / pixels) * (in_pixels - k.pre_pixels) * cin) as f64,
+        (4 * pixels * taps) as f64,
     ];
+    if k.pre_pixels > 0 {
+        reads.push((x_elem * (m / pixels) * k.pre_pixels * cin) as f64);
+    }
     push_epi_reads(&mut reads, k.mode, k.flags[1], m, n);
     let mut load = Load {
         threads: n.div_ceil(128) * m.div_ceil(128) * THREADS,
@@ -100,16 +116,21 @@ fn near_load(k: &FastMmNear, _: usize) -> Option<Load> {
 }
 
 fn near_launches(k: &FastMmNear, step: &Step) -> Vec<Launch> {
+    let epi_base = 3 + usize::from(k.pre_pixels > 0);
     let pick = |ok, i| step.read(if ok { i } else { 0 });
-    let mut args = vec![
-        step.read(0),
-        step.read(1),
-        step.read(2),
-        pick(has_other(k.mode), 3),
-        pick(has_bias2(k.mode), 4),
+    let mut args = vec![step.read(0), step.read(1), step.read(2)];
+    if k.pre_pixels > 0 {
+        args.push(step.read(3));
+    }
+    args.extend([
+        pick(has_other(k.mode), epi_base),
+        pick(has_bias2(k.mode), epi_base + 1),
         step.out(),
-    ];
+    ]);
     args.extend(k.dims.map(Arg::count));
+    if k.pre_pixels > 0 {
+        args.push(Arg::count(k.pre_pixels));
+    }
     args.push(Arg::value(&k.mode));
     let shape = Shape::grid((k.dims[1].div_ceil(128), k.dims[0].div_ceil(128)), THREADS);
     vec![Launch { args, shape }]
@@ -117,7 +138,9 @@ fn near_launches(k: &FastMmNear, step: &Step) -> Vec<Launch> {
 
 struct NearSite {
     nodes: [T; 3],
-    dims: [usize; 5],
+    pre: Option<(T, usize)>,
+    dims: [usize; 7],
+    w_f16: bool,
 }
 
 impl MmDims for NearSite {
@@ -127,44 +150,46 @@ impl MmDims for NearSite {
 }
 
 fn near_site(tree: &Tree, mat: T) -> Option<NearSite> {
-    let MatmulBase {
-        x,
-        w,
-        m,
-        n,
-        k,
-        form,
-        ..
-    } = check_mm_base_with(tree, mat, true, false)?.ok()?;
-    if form.name() != "bf16" || !n.is_multiple_of(16) || m > MAX_MN || n > MAX_MN || k > MAX_K {
+    let base = check_mm_base_rows(tree, mat, true, false, 1)?.ok()?;
+    let (x, w, m, n, k) = (base.x, base.w, base.m, base.n, base.k);
+    let w_f16 = match base.form.name() {
+        "bf16" => false,
+        "f16" => true,
+        _ => return None,
+    };
+    if (!w_f16 && m < 2) || !n.is_multiple_of(16) || m > MAX_MN || n > MAX_MN || k > MAX_K {
         return None;
     }
     let near: Near = tree.site(x)?;
-    if near.taps != TAPS
-        || near.pixels == 0
-        || near.cin == 0
+    let x_want = if w_f16 { "f32" } else { "bf16" };
+    let ok_dims = [near.pixels, near.in_pixels, near.cin, near.taps]
+        .into_iter()
+        .all(|v| v > 0 && u32::try_from(v).is_ok());
+    if !ok_dims
         || !near.cin.is_multiple_of(32)
-        || k != TAPS * near.cin
-        || tree.node(near.src).form.name() != "bf16"
+        || k != near.taps * near.cin
+        || tree.node(near.src).form.name() != x_want
         || m.checked_mul(n).is_none()
-        || u32::try_from(near.pixels).is_err()
-        || u32::try_from(near.cin).is_err()
     {
         return None;
     }
-    let tune = NearTune::at(
-        &tree.knobs,
-        Target {
-            rows: m as u64,
-            chip: &tree.chip,
-        },
-    );
+    let target = Target {
+        rows: m as u64,
+        chip: &tree.chip,
+    };
+    let tune = NearTune::at(&tree.knobs, target);
     if m < tune.min_m() || n < tune.min_n() {
         return None;
     }
+    let (src, pre) = match peel_near_concat(&near, tree) {
+        Some((p, body, pp)) if u32::try_from(pp).is_ok() => (body, Some((p, pp))),
+        _ => (near.src, None),
+    };
     Some(NearSite {
-        nodes: [near.src, w, near.ids],
-        dims: [m, n, k, near.pixels, near.cin],
+        nodes: [src, w, near.ids],
+        pre,
+        dims: [m, n, k, near.pixels, near.in_pixels, near.cin, near.taps],
+        w_f16,
     })
 }
 
@@ -173,20 +198,25 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if epilogue::code(epi.mode) == EPI_ROW_SCALE_ADD {
         return None;
     }
-    let tune = NearTune::at(
-        &tree.knobs,
-        Target {
-            rows: site.dims[0] as u64,
-            chip: &tree.chip,
-        },
-    );
+    let target = Target {
+        rows: site.dims[0] as u64,
+        chip: &tree.chip,
+    };
+    let tune = NearTune::at(&tree.knobs, target);
+    let pre_pixels = site.pre.map_or(0, |(_, pp)| pp);
     let mm = FastMmNear {
         dims: site.dims,
+        pre_pixels,
         mode: epi.mode,
-        flags: [epi.y_bf16, epi.o_bf16, tune.store_cs() != 0],
+        flags: [epi.y_bf16, epi.o_bf16, tune.store_cs() != 0, site.w_f16],
         cfg: [tune.min_blocks(), tune.swizzle()],
     };
-    let reads = site.nodes.into_iter().chain(epi.other).chain(epi.bias2);
+    let reads = site
+        .nodes
+        .into_iter()
+        .chain(site.pre.map(|(p, _)| p))
+        .chain(epi.other)
+        .chain(epi.bias2);
     Some(vec![Draft::new(mm, reads, site.dims[0] * site.dims[1])])
 }
 

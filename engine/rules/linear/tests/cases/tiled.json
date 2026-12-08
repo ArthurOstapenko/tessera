@@ -30,6 +30,36 @@
     "tol": {"abs": 0.000148, "peak": 0.0}
   },
   {
+    "name": "near_f16_pre_gb10",
+    "graph": {"near": {"max_rows": 4, "pixels": 32, "taps": 7, "width": 64, "pre_pixels": 6, "bf16_y": false}},
+    "sizes": {"Rows": 2},
+    "platform": {"mock": {"backend": "cuda", "arch": "sm_121", "name": "NVIDIA GB10", "units": 48, "bandwidth": 273000000000.0}},
+    "pins": {"weights": "f32", "activations": "f32", "outputs": "f32", "kept": "f32", "named": [["w", "f16"]]},
+    "compute": "exact",
+    "knobs": [],
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [["ids", 19.5, 19.5]],
+    "want": {"kernel": "near_64x64_w16_f16"},
+    "tol": {"abs": 0.04, "peak": 0.0}
+  },
+  {
+    "name": "neighbours_f16_pre_host",
+    "graph": {"near": {"max_rows": 4, "pixels": 12, "taps": 7, "width": 24, "pre_pixels": 6, "bf16_y": false}},
+    "sizes": {"Rows": 2},
+    "platform": "host",
+    "pins": {"weights": "f32", "activations": "f32", "outputs": "f32", "kept": "f32", "named": [["w", "f16"]]},
+    "compute": "exact",
+    "knobs": [],
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [["ids", 9.5, 9.5]],
+    "want": {"kernel": "neighbours"},
+    "tol": {"abs": 0.04, "peak": 0.0}
+  },
+  {
     "name": "table_gb10_3072_r256_bf16",
     "graph": {"matmul": {"max_seqs": null, "k": 3072, "n": 3072, "max_rows": 640, "then": "plain"}},
     "sizes": {"Rows": 256},

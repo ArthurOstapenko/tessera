@@ -186,11 +186,10 @@ fn dense_parity(
 ) {
     let (k, n, m, mode, x_bf16, y_bf16) = shape;
     let base_g = with_epi(linear(&[Dim::bounded(Rows, 2048)], k, n), mode);
-    let g = if x_bf16 {
-        with_bf16_x(base_g.clone())
-    } else {
-        base_g.clone()
-    };
+    let mut g = base_g.clone();
+    if x_bf16 {
+        g = with_bf16_x(g);
+    }
     let mut pins = Pins::all(form);
     if (mode & 16) != 0 {
         pins = pins.pin("bias", BF16_FORM);
@@ -209,8 +208,7 @@ fn dense_parity(
         assert_eq!(plan.steps[0].kernel.source().entry(), want);
     }
     let (mu, nu) = (m as usize, n as usize);
-    let mut ins = vec![x_pair(mu, k as usize, x_bf16, rng)];
-    let mut ws = vec![w];
+    let (mut ins, mut ws) = (vec![x_pair(mu, k as usize, x_bf16, rng)], vec![w]);
     if matches!(mode & 15, 2 | 6 | 7 | 8) {
         if (mode & 16) != 0 {
             let bias = BF16_FORM.roundtrip(&draw(nu, 0.25, rng));
@@ -229,7 +227,7 @@ fn dense_parity(
 
 #[test]
 fn cuda_dense_parity() {
-    let Some((settings, platform)) = cuda_platform() else {
+    let Some((set, plat)) = cuda_platform() else {
         return;
     };
     let mut rng = Noise(0xC0DA_4304);
@@ -245,12 +243,17 @@ fn cuda_dense_parity() {
         ("int4_g32", 2048, 1024, 64, 1, true, true),
         ("int4_g32", 1024, 1024, 40, 3, false, false),
         ("int4_g32", 1024, 2048, 128, 8 | 16, true, false),
+        ("f16", 1024, 1024, 1, 8, false, false),
+        ("f16", 1024, 1024, 64, 2, false, false),
+        ("f16", 1024, 1024, 1024, 0, false, false),
     ] {
         let form = named(fname).unwrap();
         let w = floats_weight(form, vec![n as usize, k as usize], 0.5, &mut rng);
         let want = (fname == "bf16" && m >= 192).then_some("tessera_mm_bf128");
+        let want = want.or((fname == "f16" && m < 1024).then_some("tessera_mm_bf64"));
+        let want = want.or((fname == "f16").then_some("tessera_mm_bf128x128"));
         let sh = (k, n, m, mode, x_bf16, y_bf16);
-        dense_parity(&settings, &platform, form, w, sh, want, &mut rng);
+        dense_parity(&set, &plat, form, w, sh, want, &mut rng);
     }
 }
 

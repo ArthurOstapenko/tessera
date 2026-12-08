@@ -6,20 +6,24 @@ use tessera_lower::form::{Load as Stored, plain, writable};
 use tessera_lower::sites::Near;
 use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Shape, Step, T, Term, Tree};
 
-/// Pixels a 3x3 kernel reads.
+/// Pixels a 3x3 ported kernel reads.
 const TAPS: u32 = 9;
 
 /// One thread per output channel. Missing pixels read zero.
 #[kernel]
+#[allow(clippy::too_many_arguments)]
 fn neighbours(
     x: Buf<F32>,
     ids: Buf<U32>,
-    w: Buf<F32>,
+    #[form(w_form)] w: Buf<Dyn>,
     mut out: BufMut<F32>,
     len: u32,
     pixels: u32,
+    in_pixels: u32,
     cin: u32,
     cout: u32,
+    taps: u32,
+    #[build] w_form: &'static dyn Stored,
 ) {
     if gid() >= len {
         return;
@@ -27,13 +31,13 @@ fn neighbours(
     let co = gid() % cout;
     let row = gid() / cout;
     let p = row % pixels;
-    let first = (row - p) * cin;
+    let first = (row / pixels) * in_pixels * cin;
     let mut sum = 0.0f32;
-    for t in 0..TAPS {
-        let id = ids[(p * TAPS + t) as u64];
-        if id < pixels {
+    for t in 0..taps {
+        let id = ids[(p * taps + t) as u64];
+        if id < in_pixels {
             let at = first + id * cin;
-            let wat = (co * TAPS + t) * cin;
+            let wat = (co * taps + t) * cin;
             for c in 0..cin {
                 sum += x[(at + c) as u64] * w[(wat + c) as u64];
             }
@@ -42,33 +46,52 @@ fn neighbours(
     out[gid() as u64] = sum;
 }
 
-/// `[Seqs, pixels, cin]` through `TAPS` neighbours to `cout` channels.
+/// `[Seqs, in_pixels, cin]` through `taps` neighbours to `cout` channels.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    neighbours,
+    neighbours(self.w_form),
     threads = self.len,
-    work = self.len * TAPS as usize * self.cin,
+    work = self.len * self.taps * self.cin,
+    accepts = match input {
+        0 => form.name() == "f32",
+        1 => !form.narrow(),
+        _ => form.name() == self.w_form.name(),
+    },
     // Each output reads its neighbours and its weights afresh.
     load = Some(Load {
         threads: self.len,
         group: 256,
-        trips: (TAPS as usize * self.cin) as f64,
+        trips: (self.taps * self.cin) as f64,
         trip: body.trip(),
-        reads: vec![4.0 * (self.len * TAPS as usize * self.cin) as f64; 2],
+        reads: vec![
+            4.0 * (self.len * self.taps * self.cin) as f64,
+            self.w_form.bytes(self.len * self.taps * self.cin) as f64,
+        ],
         written: 4.0 * len as f64,
         flight: 4.0,
         ..Load::default()
     }),
-    load_key = tessera_lower::load_key((self.len, self.pixels, self.cin, self.cout)),
+    load_key = tessera_lower::load_key((
+        self.len,
+        self.pixels,
+        self.in_pixels,
+        self.cin,
+        self.cout,
+        self.taps,
+        self.w_form.name(),
+    )),
 )]
 pub(crate) struct Neighbours {
     pub len: usize,
     pub pixels: usize,
+    pub in_pixels: usize,
     pub cin: usize,
     pub cout: usize,
+    pub taps: usize,
+    pub w_form: &'static dyn Stored,
 }
 
-/// Matmuls of each pixel's 3x3 neighbours, gathered by id.
+/// Matmuls of each pixel's neighbours, gathered by id.
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let node = tree.node(at);
     if node.term != Term::Op(Op::Matmul) {
@@ -76,17 +99,26 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
     let (flat, w) = (node.args[0], node.args[1]);
     let near: Near = tree.site(flat)?;
-    let plain = tree.node(w).form.dtype().is_float() && !tree.node(near.src).form.narrow();
-    if !(near.taps == TAPS as usize && plain) {
+    let w_form = plain(tree.node(w).form);
+    let ok = w_form.dtype().is_float() && !tree.node(near.src).form.narrow();
+    if !ok {
         return None;
     }
     let len = tree.elements(at);
-    let cout = len * near.cin / tree.elements(near.src);
+    let batch = tree.elements(near.src) / (near.in_pixels * near.cin);
+    let rows = batch * near.pixels;
+    if rows == 0 {
+        return None;
+    }
+    let cout = len / rows;
     let k = Neighbours {
         len,
         pixels: near.pixels,
+        in_pixels: near.in_pixels,
         cin: near.cin,
         cout,
+        taps: near.taps,
+        w_form,
     };
     Some(vec![Draft::new(k, [near.src, near.ids, w], len)])
 }
@@ -229,7 +261,11 @@ pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft
     }
     let (flat, w) = (node.args[0], node.args[1]);
     let near: Near = tree.site(flat)?;
-    if near.taps != TAPS as usize || near.cin == 0 || near.pixels == 0 {
+    if near.taps != TAPS as usize
+        || near.in_pixels != near.pixels
+        || near.cin == 0
+        || near.pixels == 0
+    {
         return None;
     }
     let x_form = plain(tree.node(near.src).form);

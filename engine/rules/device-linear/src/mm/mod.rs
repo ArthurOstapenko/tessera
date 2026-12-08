@@ -6,7 +6,7 @@ use tessera_device::epilogue::{self, EPI_BIAS_ADD, EPI_GELU, EPI_GELU_TANH, EPI_
 use tessera_linear::io::{
     RocmSource, epi_accepts, push_epi_reads, push_epi_reads_sized, weight_x_accepts, x_accepts,
 };
-use tessera_linear::{Epi, MatmulBase, MmDims, check_mm_base_with, match_cuda_site, match_mm_site};
+use tessera_linear::{Epi, MatmulBase, MmDims, check_mm_base_rows, match_cuda_site, match_mm_site};
 mod multi;
 mod mx8;
 mod norm;
@@ -24,7 +24,7 @@ pub(crate) use mx8::{propose_mm_mxfp8_wide, propose_r64_mx8};
 use reduce::FastMmReduce;
 pub use reduce::mm_draft;
 use tessera_graph::Order;
-use tessera_lower::form::Load as Stored;
+use tessera_lower::form::{F16_FORM, Load as Stored};
 use tessera_lower::{Arg, Compute, Draft, Kernel, Launch, Load, Needs, Read, Shape, Step, T, Tree};
 
 const LINEAR: &str = include_str!("linear.cu");
@@ -142,13 +142,16 @@ impl MmKind {
         self,
         blk: Option<u32>,
         [xb, yb, ob]: [bool; 3],
-        [dbuf, w8a16]: [bool; 2],
+        [dbuf, w8a16, w_f16]: [bool; 3],
         mode: u32,
         rms_eps: Option<f32>,
     ) -> tessera_lower::Source {
         if self.in_bf16_mm() {
             let blk_def = mm_blk_def(self).and_then(|d| blk.map(|v| (d, v as usize)));
             let mut defs = io_defs(blk_def, xb, yb, ob);
+            if w_f16 {
+                defs.push(("W_F16", 1));
+            }
             let entry = if epilogue::code(mode) == EPI_ROW_SCALE_ADD {
                 defs.push(("MM_ROW_SCALE_ADD", 1));
                 match self {
@@ -334,7 +337,7 @@ fn bf16_ks(m: usize, n: usize, k: usize, target: usize) -> usize {
 /// Streaming BF16 and MXFP8 Tensor-Core small-batch matmul.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = self.kind.name(),
+    name = if is_f16(self.form) { "fast_mm_f16" } else { self.kind.name() },
     sizes = [self.m, self.n, self.k],
     work = self.m * self.n * self.k,
     accepts = mm_accepts,
@@ -344,12 +347,15 @@ fn bf16_ks(m: usize, n: usize, k: usize, target: usize) -> usize {
     source = self.kind.source(
         self.min_blocks,
         [self.x_bf16, self.y_bf16, self.o_bf16],
-        [self.k.is_multiple_of(512), self.w8a16],
+        [self.k.is_multiple_of(512), self.w8a16, is_f16(self.form)],
         self.mode,
         self.rms_eps,
     ),
     launches = mm_launches,
-    shape = Shape::grid(self.kind.grid(self.m, self.n, self.k, self.ks), self.kind.threads()),
+    shape = Shape::grid(
+        self.kind.grid(self.m, self.n, self.k, self.ks),
+        self.kind.threads(),
+    ),
     load = mm_load,
     load_key = tessera_lower::load_key((
         self.m, self.n, self.k, self.ks, self.mode, self.min_blocks, self.kind, self.form.name(),
@@ -373,6 +379,10 @@ struct FastMm {
     form: &'static dyn Stored,
 }
 
+fn is_f16(form: &dyn Stored) -> bool {
+    form.name() == F16_FORM.name()
+}
+
 fn mm_accepts(k: &FastMm, input: usize, form: &dyn Stored) -> bool {
     if input >= 2 {
         return epi_accepts(k.mode, input, 2, k.o_bf16, form);
@@ -381,14 +391,16 @@ fn mm_accepts(k: &FastMm, input: usize, form: &dyn Stored) -> bool {
 }
 
 fn mm_needs(k: &FastMm) -> Needs {
+    let w_f16 = is_f16(k.form);
     let mxfp8 = k.kind.needs_mxfp8_tile();
     Needs {
         fp16_tile: !mxfp8 && k.kind != MmKind::F32Narrow,
+        bf16_tile: w_f16,
         mxfp8_tile: mxfp8,
         dynamic_shared: k.kind.dynamic_smem(),
         ..needs(
             Backend::Cuda,
-            k.kind.smem(k.x_bf16, k.k.is_multiple_of(512)),
+            k.kind.smem(k.x_bf16 || w_f16, k.k.is_multiple_of(512)),
             k.kind.threads(),
         )
     }
@@ -396,16 +408,17 @@ fn mm_needs(k: &FastMm) -> Needs {
 
 fn mm_load(k: &FastMm, _: usize) -> Option<Load> {
     use MmKind::*;
+    let w_f16 = is_f16(k.form);
     let ((across, down), threads) = (k.kind.grid(k.m, k.n, k.k, k.ks), k.kind.threads());
     let x_bytes = (if k.x_bf16 { 2 } else { 4 } * k.m * k.k) as f64;
     let (xt, xc) = match k.kind {
-        Bf16Tall | Bf16TallSplit => (64, 2),
-        Bf16Wide | Bf16Big => (128, 2),
+        Bf16Tall | Bf16TallSplit => (64, if w_f16 && k.m > k.n * 8 { 0 } else { 2 }),
+        Bf16Wide | Bf16Big => (128, if w_f16 && k.m > k.n * 8 { 0 } else { 2 }),
         Mxfp8Tall | Mxfp8TallSplit | Mxfp8TallDbuf | Mxfp8TallDbufSplit if k.m > 64 => (64, 63),
         _ => (0, 0),
     };
     let mut reads = vec![k.form.bytes(k.n * k.k) as f64, x_bytes];
-    if xt > 0 {
+    if xt > 0 && xc > 0 {
         reads.resize(2 + k.n.div_ceil(xt).saturating_sub(1).min(xc), x_bytes);
     }
     push_epi_reads(&mut reads, k.mode, k.o_bf16, k.m, k.n);
@@ -424,13 +437,17 @@ fn mm_load(k: &FastMm, _: usize) -> Option<Load> {
     let set = |t: &mut tessera_lower::Ops, f: usize, ld: f64| {
         (t.bf16_flops, t.loads, t.width) = (f as f64, ld, 16.0);
     };
-    let bf16_f = if k.x_bf16 { 512 } else { 1024 };
+    let bf16_f = if k.x_bf16 || w_f16 { 512 } else { 1024 };
     match k.kind {
         Bf16 => set(t, bf16_f, 4.0),
         Bf16Split | Bf16SplitK => set(t, bf16_f, 6.0),
         Bf16Big | Bf16Wide | Bf16Tall | Bf16TallSplit if xt == 128 || k.m > 64 => set(
             t,
-            if !k.x_bf16 && xt == 64 { 2560 } else { 32 * xt },
+            if !k.x_bf16 && !w_f16 && xt == 64 {
+                2560
+            } else {
+                32 * xt
+            },
             if k.kind == Bf16Big { 4.0 } else { 6.0 },
         ),
         Bf16Big | Bf16Wide | Bf16Tall | Bf16TallSplit => {}
@@ -608,10 +625,13 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
         mut x_bf16,
         x_mx8,
         form,
-    } = match check_mm_base_with(tree, mat, true, allow_mx8)? {
+    } = match check_mm_base_rows(tree, mat, true, allow_mx8, 1)? {
         Ok(b) => b,
         Err(e) => return Some(Err(e)),
     };
+    if !is_f16(form) && m < 2 {
+        return None;
+    }
     let mut rms_eps = None;
     let target = crate::plan_target(tree, m);
     let bf16_tune = Bf16Tune::at(&tree.knobs, target);
@@ -660,6 +680,20 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
             (knd, ks)
         }
         "bf16" => return Some(Err(format!("k={k} is not a multiple of 16 for bf16"))),
+        "f16" if x_bf16 => return None,
+        "f16" if k.is_multiple_of(16) => {
+            let big = n.is_multiple_of(16)
+                && m >= 128
+                && n >= 128
+                && m.div_ceil(128) * n.div_ceil(128) >= 48;
+            let knd = if big {
+                MmKind::Bf16Big
+            } else {
+                MmKind::Bf16Tall
+            };
+            (knd, 1)
+        }
+        "f16" => return Some(Err(format!("k={k} is not a multiple of 16 for f16"))),
         "mxfp8" if n.is_multiple_of(16) && k.is_multiple_of(256) => {
             let set = fit_splits(Mxfp8SkTune::at(&tree.knobs, target).splits(), k / 256);
             let mx_tune = Mxfp8Tune::at(&tree.knobs, target);
@@ -742,7 +776,7 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
         "f32" if n <= 128 => return None,
         other => {
             return Some(Err(format!(
-                "weight form {other} (supports bf16, mxfp8, int4_g32)"
+                "weight form {other} (supports bf16, f16, mxfp8, int4_g32)"
             )));
         }
     };
@@ -782,18 +816,25 @@ pub(crate) fn propose_mm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let code = epilogue::code(epi.mode);
     if (site.kind.is_mx_small()
         && (matches!(code, EPI_GELU_TANH | EPI_GELU | EPI_BIAS_ADD) || has_bias2(epi.mode)))
-        || (code == EPI_ROW_SCALE_ADD && site.form.name() != "bf16")
+        || (code == EPI_ROW_SCALE_ADD && !matches!(site.form.name(), "bf16" | "f16"))
     {
         return None;
     }
-    if !site.kind.is_split() && !site.kind.takes_bias2() && has_bias2(epi.mode) {
-        (site.form.name() == "bf16").then_some(())?;
-        let steps = site.k.div_ceil(32);
-        let ks = fit_splits(
-            Bf16SkTune::at(&tree.knobs, crate::plan_target(tree, site.m)).splits(),
-            steps,
-        )
-        .unwrap_or_else(|| r64_ks(site.m, site.n, steps));
+    if !site.kind.is_split()
+        && !site.kind.takes_bias2()
+        && (has_bias2(epi.mode) || code == EPI_ROW_SCALE_ADD)
+    {
+        matches!(site.form.name(), "bf16" | "f16").then_some(())?;
+        let ks = if is_f16(site.form) {
+            1
+        } else {
+            let steps = site.k.div_ceil(32);
+            fit_splits(
+                Bf16SkTune::at(&tree.knobs, crate::plan_target(tree, site.m)).splits(),
+                steps,
+            )
+            .unwrap_or_else(|| r64_ks(site.m, site.n, steps))
+        };
         site.rebind(tree, if ks > 1 { Bf16TallSplit } else { Bf16Tall }, ks);
     }
     Some(site.draft(epi))
@@ -801,7 +842,7 @@ pub(crate) fn propose_mm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 
 fn bf128_site(tree: &Tree, mat: T) -> Option<MmSite> {
     let mut site = mm_site(tree, mat)?;
-    if site.form.name() != "bf16"
+    if !matches!(site.form.name(), "bf16" | "f16")
         || site.kind == MmKind::Bf16Big
         || !site.n.is_multiple_of(16)
         || site.m <= 64
@@ -822,7 +863,7 @@ pub(crate) fn propose_mm_bf128(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 pub(crate) fn propose_mm_r64_fallback(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (mut site, epi) = tessera_linear::match_cuda_scaled_site(tree, at, mm_site)?;
     let kind = site.kind.fallback_r64()?;
-    if has_bias2(epi.mode) && (!kind.takes_bias2() || site.form.name() != "bf16") {
+    if has_bias2(epi.mode) && (!kind.takes_bias2() || !matches!(site.form.name(), "bf16" | "f16")) {
         return None;
     }
     site.rebind(tree, kind, site.ks);

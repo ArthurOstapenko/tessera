@@ -8,7 +8,8 @@ use tessera_device::epilogue::{
 };
 use tessera_graph::{Act, Op, Stage, View};
 use tessera_lower::form::Load as Stored;
-use tessera_lower::{Compute, T, Term, Tree};
+use tessera_lower::sites::Near;
+use tessera_lower::{Compute, Home, T, Term, Tree};
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Epi {
@@ -68,6 +69,17 @@ pub fn check_mm_base_with(
     allow_bf16_io: bool,
     allow_mx8: bool,
 ) -> Option<Result<MatmulBase, String>> {
+    check_mm_base_rows(tree, mat, allow_bf16_io, allow_mx8, 2)
+}
+
+/// Checks common 2D matmul preconditions requiring at least `min_m` rows.
+pub fn check_mm_base_rows(
+    tree: &Tree,
+    mat: T,
+    allow_bf16_io: bool,
+    allow_mx8: bool,
+    min_m: usize,
+) -> Option<Result<MatmulBase, String>> {
     let node = tree.node(mat);
     if node.term != Term::Op(Op::Matmul) {
         return None;
@@ -84,7 +96,7 @@ pub fn check_mm_base_with(
         return None;
     }
     let m = elems / k;
-    if m < 2 {
+    if m < min_m {
         return None;
     }
     let y_name = node.form.name();
@@ -587,4 +599,47 @@ pub fn epi_mid_bf16(tree: &Tree, at: T, skip: [Option<T>; 3]) -> Option<bool> {
         }
     }
     Some(mid)
+}
+
+/// Peels a `reshape(concat(pre, body))` activation source into `(pre, body, pre_pixels)`.
+pub fn peel_near_concat(near: &Near, tree: &Tree) -> Option<(T, T, usize)> {
+    let is_reshape = |t: T| matches!(tree.node(t).term, Term::Op(Op::View(View::Reshape(_))));
+    let mut cur = near.src;
+    while !tree.root(cur) && is_reshape(cur) {
+        cur = tree.node(cur).args[0];
+    }
+    let cat = tree.node(cur);
+    if cat.term != Term::Op(Op::View(View::Concat)) || cat.args.len() != 2 || tree.root(cur) {
+        return None;
+    }
+    let (mut pre, mut body) = (cat.args[0], cat.args[1]);
+    let (form, batch) = (tree.node(near.src).form, tree.node(near.src).shape[0]);
+    let px = |t: T| {
+        let c = *tree.node(t).shape.last()?;
+        let ok = tree.node(t).form == form
+            && batch > 0
+            && tree.elements(t) == batch * c
+            && c.is_multiple_of(near.cin);
+        ok.then_some(c / near.cin).filter(|&p| p > 0)
+    };
+    let (pp, bp) = (px(pre)?, px(body)?);
+    if pp + bp != near.in_pixels {
+        return None;
+    }
+    for slot in [&mut pre, &mut body] {
+        while !tree.root(*slot) && is_reshape(*slot) {
+            let inner = tree.node(*slot).args[0];
+            if tree.node(inner).form != form {
+                break;
+            }
+            *slot = inner;
+        }
+        if matches!(
+            tree.node(*slot).term,
+            Term::Leaf(Home::Weight(_) | Home::Part(..))
+        ) {
+            return None;
+        }
+    }
+    Some((pre, body, pp))
 }

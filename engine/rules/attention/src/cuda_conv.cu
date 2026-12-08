@@ -551,10 +551,11 @@ TESSERA_FN void cc_rows_body(
         if (i == 0u || pos != prev) {
             if (c < width) {
                 u64 wc_base = DYNAMIC ? row_off : u64(c);
-                float4 sum = cc_fma4(cc_ld4(x, row_off, x_bf16), cc_ld_wt<W_BF16>(w, wc_base, taps, taps - 1u), cc_f4_zero());
+                float4 sum = cc_f4_zero();
                 for (u32 j = 0u; j + 1u < taps; j++)
                     sum = cc_fma4(cc_ld_hist(sm_h[j * dilation], x, state, base, width, c, x_bf16),
                                   cc_ld_wt<W_BF16>(w, wc_base, taps, j), sum);
+                sum = cc_fma4(cc_ld4(x, row_off, x_bf16), cc_ld_wt<W_BF16>(w, wc_base, taps, taps - 1u), sum);
                 last = sum;
             }
             __syncwarp();

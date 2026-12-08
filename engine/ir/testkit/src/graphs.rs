@@ -12,7 +12,7 @@ pub use crate::gate_down::{GateDown, gate_down};
 pub use crate::hc_mix::{HcMix, HcPart, hc_mix};
 pub use crate::hc_post::{HcInject, HcPost, hc_post};
 pub use crate::hyper::{Hyper, hyper};
-pub use crate::matmul::{Matmul, Routed, matmul, routed_spec};
+pub use crate::matmul::{Matmul, Near, Routed, matmul, near, routed_spec};
 pub use crate::matvec::{GdnAb, Multi, Swiglu, gdn_ab, multi, swiglu};
 pub use crate::mix::{RmsMix, rms_mix};
 pub use crate::mixers::{
@@ -478,29 +478,6 @@ pub fn neighbours(bounded: &[Dim], [rows, taps, width]: [u64; 3]) -> Graph {
     m.finish([(Role::Logits, &near.mean(1)), (Role::Logits, &conv)])
 }
 
-/// A `neighbours` graph over `Rows`.
-#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Near {
-    pub max_rows: u64,
-    pub pixels: u64,
-    pub taps: u64,
-    pub width: u64,
-    /// The convolution input `y` arrives as bf16.
-    pub bf16_y: bool,
-}
-
-/// The graph `spec` names.
-pub fn near(spec: &Near) -> Graph {
-    let dims = [Dim::bounded(Rows, spec.max_rows)];
-    let g = neighbours(&dims, [spec.pixels, spec.taps, spec.width]);
-    if spec.bf16_y {
-        with_bf16_input(g, 1)
-    } else {
-        g
-    }
-}
-
 /// Scores pick each query's best keys for attention.
 pub fn indexed(bounded: &[Dim], [heads, width, keep]: [u64; 3]) -> Graph {
     let fixed = [(Heads, heads), (HeadDim, width), (INDEX_KEEP, keep)];
@@ -939,7 +916,7 @@ pub fn with_bf16_x(g: Graph) -> Graph {
 }
 
 /// Entry 0's input `port` as bf16.
-fn with_bf16_input(mut g: Graph, port: u32) -> Graph {
+pub(crate) fn with_bf16_input(mut g: Graph, port: u32) -> Graph {
     g.entries[0].inputs[port as usize].ty.dtype = DType::Bf16;
     for n in &mut g.nodes {
         if matches!(n.op, Op::Input { port: p, .. } if p == port) {

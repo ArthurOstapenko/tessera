@@ -117,9 +117,6 @@ const PAD: u32 = 4;
 /// Elements one wide load brings.
 const WIDE: u32 = 4;
 
-/// Pixels a 3x3 kernel reads.
-const TAPS: u32 = 9;
-
 /// Row blocks in one band when `x` outweighs `w`.
 const BAND: u32 = 8;
 
@@ -172,6 +169,7 @@ fn stage<F: Elems<Elem = f32>>(
 
 /// Stages rows of neighbours, one tap: `bk` divides `cin`.
 #[kernel]
+#[allow(clippy::too_many_arguments)]
 fn stage_near<F: Elems<Elem = f32>>(
     dst: &mut Shared<f32>,
     #[form(form)] src: Buf<F>,
@@ -180,7 +178,9 @@ fn stage_near<F: Elems<Elem = f32>>(
     k0: u32,
     limit: u32,
     pixels: u32,
+    in_pixels: u32,
     cin: u32,
+    taps: u32,
     #[build] span: u32,
     #[build] bk: u32,
     #[build] threads: u32,
@@ -194,12 +194,13 @@ fn stage_near<F: Elems<Elem = f32>>(
         let at = r * (bk + PAD) + c;
         let row = r0 + r;
         let p = row % pixels;
-        let mut id = pixels;
+        let batch = row / pixels;
+        let mut id = in_pixels;
         if row < limit {
-            id = ids[(p * TAPS + tap) as u64];
+            id = ids[(p * taps + tap) as u64];
         }
-        if id < pixels {
-            let v = src.load4((row - p + id) as u64 * cin as u64 + (c0 + c) as u64);
+        if id < in_pixels {
+            let v = src.load4((batch * in_pixels + id) as u64 * cin as u64 + (c0 + c) as u64);
             dst[at] = v.x;
             dst[at + 1] = v.y;
             dst[at + 2] = v.z;
@@ -283,77 +284,82 @@ fn fetch_rows(
     }
 }
 
-/// This thread's words of a block of bf16 neighbours.
-#[kernel]
-fn fetch_near_bf16(
-    regs: &mut [u32; WORDS],
-    #[form(form)] src: Buf<Dyn>,
-    r0: u32,
-    k0: u32,
-    limit: u32,
-    ids: Buf<U32>,
-    pixels: u32,
-    cin: u32,
-    #[build] count: u32,
-    #[build] bk: u32,
-    #[build] threads: u32,
-    #[build] form: &'static dyn Stored,
-) {
-    let tap = k0 / cin;
-    let c0 = k0 % cin;
-    for j in 0..count {
-        let i = lid() + j * threads;
-        let r = i / (bk / 2);
-        let c = (i % (bk / 2)) * 2;
-        let row = r0 + r;
-        let p = row % pixels;
-        regs[j as usize] = 0u32;
-        if row < limit {
-            let id = ids[(p * TAPS + tap) as u64];
-            if id < pixels {
-                regs[j as usize] = src.word(((row - p + id) * cin + c0 + c) * 2);
+/// Neighbour block fetch helper for `fetch_near_bf16` and `fetch_near_rows`.
+macro_rules! fetch_near_kernel {
+    (
+        $name:ident, [$elem:ident; $cap:ident], $div:tt, $step:tt,
+        [$regs:ident, $src:ident, $j:ident, $batch:ident, $in_pixels:ident, $id:ident, $cin:ident, $c0:ident, $c:ident],
+        [$($zero:tt)*], [$($load:tt)*]
+    ) => {
+        #[kernel]
+        #[allow(clippy::too_many_arguments)]
+        fn $name(
+            $regs: &mut [$elem; $cap],
+            #[form(form)] $src: Buf<Dyn>,
+            r0: u32,
+            k0: u32,
+            limit: u32,
+            ids: Buf<U32>,
+            pixels: u32,
+            $in_pixels: u32,
+            $cin: u32,
+            taps: u32,
+            #[build] count: u32,
+            #[build] bk: u32,
+            #[build] threads: u32,
+            #[build] form: &'static dyn Stored,
+        ) {
+            let tap = k0 / $cin;
+            let $c0 = k0 % $cin;
+            for $j in 0..count / $div {
+                let i = lid() + $j * threads;
+                let r = i / (bk / $step);
+                let $c = (i % (bk / $step)) * $step;
+                let row = r0 + r;
+                let p = row % pixels;
+                let $batch = row / pixels;
+                $($zero)*
+                if row < limit {
+                    let $id = ids[(p * taps + tap) as u64];
+                    if $id < $in_pixels {
+                        $($load)*
+                    }
+                }
             }
         }
-    }
+    };
 }
 
-/// This thread's floats of a block of neighbours.
-#[kernel]
-fn fetch_near_rows(
-    regs: &mut [f32; FLOATS],
-    #[form(form)] src: Buf<Dyn>,
-    r0: u32,
-    k0: u32,
-    limit: u32,
-    ids: Buf<U32>,
-    pixels: u32,
-    cin: u32,
-    #[build] count: u32,
-    #[build] bk: u32,
-    #[build] threads: u32,
-    #[build] form: &'static dyn Stored,
-) {
-    let tap = k0 / cin;
-    let c0 = k0 % cin;
-    for j in 0..count / 4 {
-        let i = lid() + j * threads;
-        let r = i / (bk / WIDE);
-        let c = (i % (bk / WIDE)) * WIDE;
-        let row = r0 + r;
-        let p = row % pixels;
-        let mut v = F32x4::new(0.0, 0.0, 0.0, 0.0);
-        if row < limit {
-            let id = ids[(p * TAPS + tap) as u64];
-            if id < pixels {
-                v = src.load4((row - p + id) as u64 * cin as u64 + (c0 + c) as u64);
-            }
-        }
+fetch_near_kernel!(
+    fetch_near_bf16,
+    [u32; WORDS],
+    1,
+    2,
+    [regs, src, j, batch, in_pixels, id, cin, c0, c],
+    [regs[j as usize] = 0u32;],
+    [regs[j as usize] = src.word(((batch * in_pixels + id) * cin + c0 + c) * 2);]
+);
+
+fetch_near_kernel!(
+    fetch_near_rows,
+    [f32; FLOATS],
+    4,
+    WIDE,
+    [regs, src, j, batch, in_pixels, id, cin, c0, c],
+    [
+        regs[(4 * j) as usize] = 0.0;
+        regs[(4 * j + 1) as usize] = 0.0;
+        regs[(4 * j + 2) as usize] = 0.0;
+        regs[(4 * j + 3) as usize] = 0.0;
+    ],
+    [
+        let v = src.load4((batch * in_pixels + id) as u64 * cin as u64 + (c0 + c) as u64);
         regs[(4 * j) as usize] = v.x;
         regs[(4 * j + 1) as usize] = v.y;
         regs[(4 * j + 2) as usize] = v.z;
         regs[(4 * j + 3) as usize] = v.w;
-    }
-}
+    ]
+);
 
 /// Stores `fetch_rows` floats as `parts` bf16 slabs.
 #[kernel]
@@ -480,14 +486,14 @@ tiled_kernel!(
     [bm, bk, threads, wide],
     [w, b_s, col0, n, bn, wm0, wn0, acc, x_form, form, out_form],
     [ids: Buf<U32>,],
-    [pixels: u32, cin: u32,],
+    [pixels: u32, in_pixels: u32, cin: u32, taps: u32,],
     [],
     [
         let mut a_s = shared::<f32>(bm * (bk + PAD));
         let mut b_s = shared::<f32>(bn * (bk + PAD));
     ],
     [
-        stage_near(&mut a_s, x, ids, row0, k0, m, pixels, cin, bm, bk, threads, x_form);
+        stage_near(&mut a_s, x, ids, row0, k0, m, pixels, in_pixels, cin, taps, bm, bk, threads, x_form);
         stage(&mut b_s, w, col0, k0, n, k, bn, bk, threads, wide, form);
     ],
     [acc.block(&a_s, wm0 * (bk + PAD), &b_s, wn0 * (bk + PAD), bk + PAD, bk);]
@@ -587,10 +593,10 @@ tiled_parts_kernel!(
     tiled_near_parts,
     k,
     [ids: Buf<U32>,],
-    [pixels: u32, cin: u32,],
+    [pixels: u32, in_pixels: u32, cin: u32, taps: u32,],
     fetch_near_bf16,
     fetch_near_rows,
-    [ids, pixels, cin]
+    [ids, pixels, in_pixels, cin, taps]
 );
 
 /// `x[m, k]` times `w[n, k]` transposed, by tiles.
@@ -760,7 +766,7 @@ impl Tiled {
 /// Elements stored in `x` before neighbour gathering.
 fn x_elems(product: &Product) -> usize {
     match product.near {
-        Some(near) => product.m * near.cin,
+        Some(near) => (product.m / near.pixels) * near.in_pixels * near.cin,
         None => product.m * product.k,
     }
 }
@@ -798,7 +804,7 @@ fn tiled_load(t: &Tiled, _: usize) -> Option<Load> {
     let (bm, _, bk) = t.schedule.block;
     // `x` stays cached. `w` streams once per band.
     let rows = match t.product.near {
-        Some(near) => x_form.bytes(m * near.cin) as f64,
+        Some(near) => x_form.bytes((m / near.pixels) * near.in_pixels * near.cin) as f64,
         None => x_form.bytes(m * k) as f64,
     };
     let mut reads = vec![rows];
@@ -837,9 +843,11 @@ fn tiled_launches(t: &Tiled, step: &Step) -> Vec<Launch> {
     let Product { m, n, k, .. } = t.product;
     let shape = tiled_shape(t);
     match t.product.near {
-        Some(near) => t
-            .product
-            .launch(step, &[m, n, k, near.pixels, near.cin], shape),
+        Some(near) => t.product.launch(
+            step,
+            &[m, n, k, near.pixels, near.in_pixels, near.cin, near.taps],
+            shape,
+        ),
         None => t.product.launch(step, &[m, n, k], shape),
     }
 }
@@ -946,7 +954,7 @@ fn gathered(tree: &Tree, product: &Product, reads: &[Read]) -> Option<(Near, Vec
     };
     let near: Near = tree.site(x)?;
     let fits = |s: &Schedule| near.cin.is_multiple_of(s.block.2);
-    if near.taps != TAPS as usize || !SCHEDULES.iter().all(fits) || product.picked.is_some() {
+    if near.taps == 0 || !SCHEDULES.iter().all(fits) || product.picked.is_some() {
         return None;
     }
     let mut reads = reads.to_vec();

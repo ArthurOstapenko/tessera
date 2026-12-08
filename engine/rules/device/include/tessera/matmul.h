@@ -119,6 +119,129 @@ TESSERA_FN void swizzle(u32 nb, u32 mb, u32 ob_in, u32 by_in, u32& bx,
     bx = first_n + (rem - by * width);
 }
 
+template <u32 KS> TESSERA_FN u32 swiz(u32 r, u32 c) {
+    return (c ^ (KS == 32u ? (r & 7u) : ((r >> 1u) & 3u))) << 2u;
+}
+
+TESSERA_FN void mma_half(float d[4], const u32 a[4], const u32 b[2]) {
+#if defined(W_F16)
+    mma::mma_m16n8k16(d, a, b);
+#else
+    mma::mma_staged_m16n8k16(d, a, b);
+#endif
+}
+
+TESSERA_FN uint4 pk8_f32(float4 a, float4 b) {
+#if defined(W_F16)
+    return make_uint4(mma::f32x2_to_f16x2(a.x, a.y), mma::f32x2_to_f16x2(a.z, a.w),
+                      mma::f32x2_to_f16x2(b.x, b.y), mma::f32x2_to_f16x2(b.z, b.w));
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    return make_uint4(mma::f32x2_to_bf16x2(a.x, a.y), mma::f32x2_to_bf16x2(a.z, a.w),
+                      mma::f32x2_to_bf16x2(b.x, b.y), mma::f32x2_to_bf16x2(b.z, b.w));
+#else
+    return make_uint4(prim::to_fp16x2(a.x, a.y), prim::to_fp16x2(a.z, a.w),
+                      prim::to_fp16x2(b.x, b.y), prim::to_fp16x2(b.z, b.w));
+#endif
+}
+
+template <u32 KS_N, u32 NI, u32 KS, typename Acc>
+TESSERA_FN void mma_stage(
+    const u32 (*sx)[KS], const u32 (*sw)[KS], u32 mb, u32 nb, u32 lane, Acc& acc) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    mma::sm70_swiz_mma<KS_N, NI, KS>(sx, sw, mb, nb, lane, acc);
+#else
+    u32 lar = lane & 15u, lah = lane >> 4u, lbr = (lah << 3u) | (lane & 7u), lbh = (lane >> 3u) & 1u;
+#pragma unroll
+    for (u32 k = 0u; k < KS_N; k++) {
+        u32 b[4][2];
+#pragma unroll
+        for (u32 q = 0u; q < 2u; q++) {
+            u32 br = mb + (q << 4u) + lbr, t[4];
+            mma::ldmatrix_x4(t, &sx[br][swiz<KS>(br, (k << 1u) | lbh)]);
+            b[q << 1u][0] = t[0]; b[q << 1u][1] = t[1]; b[(q << 1u) + 1u][0] = t[2]; b[(q << 1u) + 1u][1] = t[3];
+        }
+#pragma unroll
+        for (u32 ni = 0u; ni < NI; ni++) {
+            u32 ar = nb + (ni << 4u) + lar, a[4];
+            mma::ldmatrix_x4(a, &sw[ar][swiz<KS>(ar, (k << 1u) | lah)]);
+#pragma unroll
+            for (u32 mi = 0u; mi < 4u; mi++) mma_half(acc[ni][mi], a, b[mi]);
+        }
+    }
+#endif
+}
+
+template <u32 NI, u32 OS>
+TESSERA_FN void stage_out(
+    float (&sm)[64][OS], const float acc[NI][4][4], u32 ro, u32 nb, u32 lane) {
+    u32 g = lane >> 2u, t = lane & 3u;
+#pragma unroll
+    for (u32 ni = 0u; ni < NI; ni++) {
+        u32 c0 = nb + (ni << 4u) + g, c1 = c0 + 8u;
+#pragma unroll
+        for (u32 mi = 0u; mi < 4u; mi++) {
+            u32 r = ro + (mi << 3u) + (t << 1u);
+            sm[r][c0] = acc[ni][mi][0]; sm[r][c1] = acc[ni][mi][2];
+            sm[r + 1u][c0] = acc[ni][mi][1]; sm[r + 1u][c1] = acc[ni][mi][3];
+        }
+    }
+}
+
+template <u32 SH, u32 OS, bool SPLIT, bool STORE_CS = true>
+TESSERA_FN void drain_out(
+    const float (&sm)[64][OS], const mma::o_t* other, const u8* bias_p,
+    mma::y_t* out, u32 br, u32 n0, u32 m, u32 n, u32 mode, u32 p, u32 tid) {
+    u32 sr = tid >> SH, sc4 = (tid & ((1u << SH) - 1u)) << 2u, col = n0 + sc4;
+    bool vec4 = (n & 3u) == 0u;
+#pragma unroll
+    for (u32 dr = 0u; dr < 64u; dr += (256u >> SH)) {
+        u32 row = br + sr + dr;
+        if (row >= m || col >= n) continue;
+        float4 v = *reinterpret_cast<const float4*>(&sm[sr + dr][sc4]);
+        float vals[4] = {v.x, v.y, v.z, v.w};
+        u64 off = u64(SPLIT ? (p * m + row) : row) * n + col;
+        if (vec4 && col + 3u < n) {
+#if defined(MM_ROW_SCALE_ADD)
+            if (!SPLIT) {
+                float s = load_b1(bias_p, row, epi::bias_bf16(mode)), o[4];
+                mma::load_o4(other + off, o);
+                for (u32 j = 0u; j < 4u; j++) vals[j] = vals[j] * s + o[j];
+            }
+#else
+            if (!SPLIT && mode != 0u) {
+                u32 code = epi::code(mode); float b[4] = {0, 0, 0, 0};
+                if (code == EPI_BIAS_ADD) load_b4(bias_p, col, epi::bias_bf16(mode), b);
+                else if (epi::per_col(code)) mma::load_o4(other + col, b);
+                apply_epi4(other, off, b, vals, mode);
+            }
+#endif
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            if constexpr (STORE_CS) {
+#if defined(Y_BF16)
+                u32 lo = mma::f32x2_to_bf16x2(vals[0], vals[1]), hi = mma::f32x2_to_bf16x2(vals[2], vals[3]);
+                asm volatile("st.global.cs.v2.u32 [%0], {%1,%2};" :: "l"(out + off), "r"(lo), "r"(hi));
+#else
+                asm volatile("st.global.cs.v4.f32 [%0], {%1,%2,%3,%4};" :: "l"(out + off), "f"(vals[0]), "f"(vals[1]), "f"(vals[2]), "f"(vals[3]));
+#endif
+            } else {
+                mma::store_y4(out + off, make_float4(vals[0], vals[1], vals[2], vals[3]));
+            }
+#else
+            mma::store_y4(out + off, make_float4(vals[0], vals[1], vals[2], vals[3]));
+#endif
+        } else {
+#if defined(MM_ROW_SCALE_ADD)
+            float s = SPLIT ? 1.0f : load_b1(bias_p, row, epi::bias_bf16(mode));
+            for (u32 j = 0u; j < 4u; j++) if (col + j < n) mma::store_y(out, off + j, SPLIT ? vals[j] : (vals[j] * s + mma::load_o(other, off + j)));
+#else
+#pragma unroll
+            for (u32 j = 0u; j < 4u; j++) if (col + j < n)
+                mma::store_y(out, off + j, SPLIT ? vals[j] : epilogue(vals[j], other, off + j, col + j, mode, bias_p));
+#endif
+        }
+    }
+}
+
 #endif
 
 }  // namespace matmul

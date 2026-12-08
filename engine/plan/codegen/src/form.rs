@@ -357,6 +357,7 @@ form!(U32);
 /// The builtin forms, by name.
 pub const F32_FORM: &dyn Load = &F32;
 pub const BF16_FORM: &dyn Load = &Bf16;
+pub const F16_FORM: &dyn Load = &F16;
 pub const FP8_FORM: &dyn Load = &Fp8;
 pub const INT4_FORM: &dyn Load = &MlaInt4;
 pub const INT4_512_FORM: &dyn Load = &MlaInt4NoPe;
