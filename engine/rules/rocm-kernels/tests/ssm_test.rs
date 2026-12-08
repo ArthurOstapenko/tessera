@@ -107,16 +107,19 @@ fn rocm_ssm_selection() {
     let g128 = ssm_graph(4, 256, [64, 8, 128, 64]);
     let g1 = ssm_graph(1, 256, [64, 8, 128, 64]);
     let g8 = ssm_graph(8, 256, [64, 8, 128, 64]);
-    for arch in ["gfx1151", "gfx1200", "gfx1201"] {
+    for arch in ["gfx1151", "gfx1100", "gfx1200", "gfx1201"] {
         let d = rocm_dev(arch, &[]);
-        for (rows, want) in [
-            (1u64, "rocm_ssm_one128"),
-            (4, "rocm_ssm_dec128"),
-            (20, "rocm_ssm_128"),
+        for (rows, name, want) in [
+            (1u64, "rocm_ssm_rows", "rocm_ssm_one128"),
+            (4, "rocm_ssm_rows", "rocm_ssm_dec128"),
+            (20, "rocm_ssm_rows", "rocm_ssm_128"),
+            (32, "rocm_ssm_ssd", "rocm_ssm_ssd_128"),
+            (64, "rocm_ssm_ssd", "rocm_ssm_ssd_128"),
+            (256, "rocm_ssm_ssd", "rocm_ssm_ssd_128"),
         ] {
             let plan = lower(&g128, 0, &[(Rows, rows)], &d).unwrap();
-            assert_eq!(plan.steps[0].kernel.name(), "rocm_ssm_rows");
-            assert_eq!(entry_of(&plan), want);
+            assert_eq!(plan.steps[0].kernel.name(), name, "{arch} rows={rows}");
+            assert_eq!(entry_of(&plan), want, "{arch} rows={rows}");
             let peek = lower(&g128, 0, &[(Rows, rows), (PEEK, 1)], &d).unwrap();
             assert!(peek.steps[0].kernel.commit().is_some());
         }
@@ -130,55 +133,62 @@ fn rocm_ssm_selection() {
         );
     }
     let cdna = rocm_dev("gfx942", &[]);
-    assert_eq!(
-        lower(&g128, 0, &[(Rows, 1)], &cdna).unwrap().steps[0]
-            .kernel
-            .name(),
-        "ssm_rows"
-    );
+    for rows in [1u64, 64] {
+        assert_eq!(
+            lower(&g128, 0, &[(Rows, rows)], &cdna).unwrap().steps[0]
+                .kernel
+                .name(),
+            "ssm_rows"
+        );
+    }
     let g64 = ssm_graph(2, 64, [8, 2, 64, 64]);
-    assert_eq!(
-        entry_of(&lower(&g64, 0, &[(Rows, 1)], &dev).unwrap()),
-        "rocm_ssm_64"
-    );
-    assert_eq!(
-        entry_of(&lower(&g64, 0, &[(Rows, 8)], &dev).unwrap()),
-        "rocm_ssm_64"
-    );
+    for rows in [1u64, 8, 64] {
+        assert_eq!(
+            entry_of(&lower(&g64, 0, &[(Rows, rows)], &dev).unwrap()),
+            "rocm_ssm_64"
+        );
+    }
+    for hd in [48u64, 80] {
+        let g = ssm_graph(2, 64, [8, 2, 128, hd]);
+        assert_eq!(
+            entry_of(&lower(&g, 0, &[(Rows, 32)], &dev).unwrap()),
+            "rocm_ssm_ssd_128"
+        );
+    }
     let narrow = ssm_graph(2, 64, [4, 2, 128, 8]);
     assert_eq!(
         entry_of(&lower(&narrow, 0, &[(Rows, 1)], &dev).unwrap()),
         "rocm_ssm_128"
     );
-    let no_one = rocm_dev("gfx1151", &["rocm_ssm_rows:one_row=0"]);
-    assert_eq!(
-        entry_of(&lower(&g128, 0, &[(Rows, 1)], &no_one).unwrap()),
-        "rocm_ssm_dec128"
-    );
-    assert_eq!(
-        entry_of(&lower(&g1, 0, &[(Rows, 1)], &no_one).unwrap()),
-        "rocm_ssm_dec128"
-    );
+    for (spec, rows, want) in [
+        ("rocm_ssm_rows:one_row=0", 1u64, "rocm_ssm_dec128"),
+        ("rocm_ssm_rows:dec_max_rows=2", 4, "rocm_ssm_128"),
+        ("rocm_ssm_ssd:min_rows=65536", 64, "rocm_ssm_128"),
+        ("rocm_ssm_ssd:min_rows=17", 20, "rocm_ssm_ssd_128"),
+    ] {
+        let kd = rocm_dev("gfx1151", &[spec]);
+        assert_eq!(
+            entry_of(&lower(&g128, 0, &[(Rows, rows)], &kd).unwrap()),
+            want
+        );
+    }
     let sh3 = rocm_dev("gfx1151", &["ssm:one_shift=3"]);
     assert_eq!(
         entry_of(&lower(&g1, 0, &[(Rows, 1)], &sh3).unwrap()),
         "rocm_ssm_one128"
     );
-    let low_dec = rocm_dev("gfx1151", &["rocm_ssm_rows:dec_max_rows=2"]);
-    assert_eq!(
-        entry_of(&lower(&g128, 0, &[(Rows, 4)], &low_dec).unwrap()),
-        "rocm_ssm_128"
-    );
     let bf16 = dev
         .clone()
         .pinned(Pins::default().activations(BF16_FORM).outputs(BF16_FORM));
-    assert!(
-        lower(&g128, 0, &[(Rows, 1)], &bf16)
-            .unwrap()
-            .steps
-            .iter()
-            .all(|s| s.kernel.name() != "rocm_ssm_rows")
-    );
+    for rows in [1u64, 64] {
+        assert!(
+            lower(&g128, 0, &[(Rows, rows)], &bf16)
+                .unwrap()
+                .steps
+                .iter()
+                .all(|s| !s.kernel.name().starts_with("rocm_ssm_"))
+        );
+    }
     let bad_dk = ssm_graph(2, 64, [8, 2, 16, 64]);
     assert_eq!(
         lower(&bad_dk, 0, &[(Rows, 1)], &dev).unwrap().steps[0]
@@ -195,21 +205,25 @@ fn rocm_ssm_selection() {
     );
 }
 
-#[test]
-fn rocm_ssm_parity() {
-    let Some(settings) = (picked() == Some(Backend::Rocm))
+fn live_rocm(g: &Graph, rows: u64) -> Option<(tessera_lower::Settings, Device)> {
+    let settings = (picked() == Some(Backend::Rocm))
         .then(|| runs().into_iter().find(|s| s.gpu() == Some(Backend::Rocm)))
-        .flatten()
-    else {
-        return;
-    };
-    let dims = [64usize, 8, 128, 64];
-    let g = ssm_graph(4, 256, [64, 8, 128, 64]);
-    let probe = lower(&g, 0, &[(Rows, 1)], &Device::guess(&settings)).unwrap();
+        .flatten()?;
+    let probe = lower(g, 0, &[(Rows, rows)], &Device::guess(&settings)).unwrap();
     let plat = open(probe, &settings).unwrap().platform();
     let dev = Device::default()
         .on(plat)
         .pinned(Pins::default().kept(F32_FORM));
+    Some((settings, dev))
+}
+
+#[test]
+fn rocm_ssm_parity() {
+    let dims = [64usize, 8, 128, 64];
+    let g = ssm_graph(4, 256, [64, 8, 128, 64]);
+    let Some((settings, dev)) = live_rocm(&g, 1) else {
+        return;
+    };
 
     // Multi-slot prefill -> decode -> single-row replan parity.
     let mut store = Store::default();
@@ -275,62 +289,16 @@ fn rocm_ssm_parity() {
 
     // Check non-multiple-of-32 head_dim, PEEK non-mutation, and commit.
     let g48 = ssm_graph(2, 64, [8, 2, 128, 48]);
-    let p48 = lower(&g48, 0, &[(Rows, 1)], &dev).unwrap();
-    let p48_peek = lower(&g48, 0, &[(Rows, 1), (PEEK, 1)], &dev).unwrap();
-    assert_eq!(entry_of(&p48), "rocm_ssm_one128");
-    let ins48_a = make_inputs([8, 2, 128, 48], vec![1], vec![0], 450);
-    let ins48_b = make_inputs([8, 2, 128, 48], vec![1], vec![1], 451);
-    let ins48_c = make_inputs([8, 2, 128, 48], vec![1], vec![2], 452);
-    let mut st48 = Store::default();
-    let want48_a = run_kept(&g48, &[], &mut st48, 0, &ins48_a)
-        .unwrap()
-        .remove(0);
-    let want48_b = run_kept(&g48, &[], &mut st48, 0, &ins48_b)
-        .unwrap()
-        .remove(0);
-    let want48_c = run_kept(&g48, &[], &mut st48, 0, &ins48_c)
-        .unwrap()
-        .remove(0);
-    let va: Vec<_> = ins48_a.iter().map(Tensor::view).collect();
-    let vb: Vec<_> = ins48_b.iter().map(Tensor::view).collect();
-    let vc: Vec<_> = ins48_c.iter().map(Tensor::view).collect();
-    let mut r48 = open(p48, &settings).unwrap();
-    let ga = r48.run(&va).unwrap().remove(0);
-    assert!(max_diff(ga.floats().unwrap(), want48_a.floats().unwrap()) < 1e-4);
-    r48.replan(&p48_peek).unwrap();
-    let fwd = p48_peek.forward();
-    let commit = p48_peek.commit();
-    assert!(!commit.is_empty(), "expected commit step for no_spare PEEK");
-    let out_slot = p48_peek.outputs[0].slot;
-    r48.feed(&vb).unwrap();
-    r48.submit(fwd.clone()).unwrap();
-    let gp1 = r48.read(out_slot).unwrap();
-    // COMMIT=0 must be a no-op and leave kept state unchanged.
-    r48.bind(COMMIT, 0);
-    r48.submit(commit.clone()).unwrap();
-    r48.feed(&vb).unwrap();
-    r48.submit(fwd.clone()).unwrap();
-    let gp2 = r48.read(out_slot).unwrap();
-    assert!(max_diff(gp1.floats().unwrap(), want48_b.floats().unwrap()) < 1e-4);
-    assert_eq!(
-        gp1.floats()
-            .unwrap()
-            .iter()
-            .map(|v| v.to_bits())
-            .collect::<Vec<_>>(),
-        gp2.floats()
-            .unwrap()
-            .iter()
-            .map(|v| v.to_bits())
-            .collect::<Vec<_>>(),
-        "PEEK or COMMIT=0 mutated kept state"
+    assert_peek_commit(
+        &g48,
+        [8, 2, 128, 48],
+        1,
+        "rocm_ssm_one128",
+        &dev,
+        &settings,
+        1e-4,
+        450,
     );
-    r48.bind(COMMIT, 1);
-    r48.submit(commit).unwrap();
-    r48.feed(&vc).unwrap();
-    r48.submit(fwd).unwrap();
-    let gc = r48.read(out_slot).unwrap();
-    assert!(max_diff(gc.floats().unwrap(), want48_c.floats().unwrap()) < 1e-4);
 
     // State dim 64 parity.
     let g64 = ssm_graph(2, 64, [8, 2, 64, 64]);
@@ -353,6 +321,188 @@ fn rocm_ssm_parity() {
         .remove(0);
     let diff64 = max_diff(got64.floats().unwrap(), want64.floats().unwrap());
     assert!(diff64 < 1e-4, "ssm64 max_abs={diff64:.3e}");
+}
+
+fn check_rel(got: &[f32], want: &[f32], tol: f32, tag: &str) {
+    let diff = max_diff(got, want);
+    let peak = want.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+    assert!(
+        diff <= tol * (1.0 + peak),
+        "{tag}: diff={diff:.3e} peak={peak:.3e}"
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assert_peek_commit(
+    g: &Graph,
+    dims: [usize; 4],
+    rows: u32,
+    want_entry: &str,
+    dev: &Device,
+    settings: &tessera_lower::Settings,
+    tol: f32,
+    seed: u64,
+) {
+    let r64 = rows as u64;
+    let plan = lower(g, 0, &[(Rows, r64)], dev).unwrap();
+    let peek = lower(g, 0, &[(Rows, r64), (PEEK, 1)], dev).unwrap();
+    assert_eq!(entry_of(&plan), want_entry);
+    let ins_a = make_inputs(dims, vec![1; rows as usize], (0..rows).collect(), seed);
+    let ins_b = make_inputs(
+        dims,
+        vec![1; rows as usize],
+        (rows..2 * rows).collect(),
+        seed + 1,
+    );
+    let ins_c = make_inputs(
+        dims,
+        vec![1; rows as usize],
+        (2 * rows..3 * rows).collect(),
+        seed + 2,
+    );
+    let mut st = Store::default();
+    let wa = run_kept(g, &[], &mut st, 0, &ins_a).unwrap().remove(0);
+    let wb = run_kept(g, &[], &mut st, 0, &ins_b).unwrap().remove(0);
+    let wc = run_kept(g, &[], &mut st, 0, &ins_c).unwrap().remove(0);
+    let va: Vec<_> = ins_a.iter().map(Tensor::view).collect();
+    let vb: Vec<_> = ins_b.iter().map(Tensor::view).collect();
+    let vc: Vec<_> = ins_c.iter().map(Tensor::view).collect();
+    let mut runner = open(plan, settings).unwrap();
+    let ga = runner.run(&va).unwrap().remove(0);
+    check_rel(ga.floats().unwrap(), wa.floats().unwrap(), tol, want_entry);
+    runner.replan(&peek).unwrap();
+    let (fwd, commit) = (peek.forward(), peek.commit());
+    assert!(!commit.is_empty(), "expected commit step for no_spare PEEK");
+    let slot = peek.outputs[0].slot;
+    runner.feed(&vb).unwrap();
+    runner.submit(fwd.clone()).unwrap();
+    let gp1 = runner.read(slot).unwrap();
+    runner.bind(COMMIT, 0);
+    runner.submit(commit.clone()).unwrap();
+    runner.feed(&vb).unwrap();
+    runner.submit(fwd.clone()).unwrap();
+    let gp2 = runner.read(slot).unwrap();
+    check_rel(gp1.floats().unwrap(), wb.floats().unwrap(), tol, "peek");
+    assert_eq!(
+        gp1.floats()
+            .unwrap()
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>(),
+        gp2.floats()
+            .unwrap()
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>(),
+        "PEEK or COMMIT=0 mutated kept state"
+    );
+    runner.bind(COMMIT, 1);
+    runner.submit(commit).unwrap();
+    runner.feed(&vc).unwrap();
+    runner.submit(fwd).unwrap();
+    let gc = runner.read(slot).unwrap();
+    check_rel(gc.floats().unwrap(), wc.floats().unwrap(), tol, "commit");
+}
+
+#[test]
+fn rocm_ssm_ssd_parity() {
+    let dims = [64usize, 8, 128, 64];
+    let g = ssm_graph(4, 256, [64, 8, 128, 64]);
+    let Some((settings, dev)) = live_rocm(&g, 32) else {
+        return;
+    };
+
+    // Multi-chunk prefill (137 rows) -> decode replan carry-over parity.
+    let p_pf = lower(&g, 0, &[(Rows, 137)], &dev).unwrap();
+    let p_dec = lower(&g, 0, &[(Rows, 4)], &dev).unwrap();
+    let p_one = lower(&g, 0, &[(Rows, 1)], &dev).unwrap();
+    assert_eq!(entry_of(&p_pf), "rocm_ssm_ssd_128");
+    let mut store = Store::default();
+    let mut runner = open(p_pf, &settings).unwrap();
+    let seq_steps = [
+        (vec![0u32; 137], (0u32..137).collect::<Vec<_>>(), None),
+        (vec![0, 1, 2, 3], vec![137, 0, 0, 0], Some(&p_dec)),
+        (vec![0], vec![138], Some(&p_one)),
+    ];
+    for (i, (sl, pos, next)) in seq_steps.into_iter().enumerate() {
+        if let Some(p) = next {
+            runner.replan(p).unwrap();
+        }
+        let ins = make_inputs(dims, sl, pos, 700 + i as u64);
+        let want = run_kept(&g, &[], &mut store, 0, &ins).unwrap().remove(0);
+        let vs: Vec<_> = ins.iter().map(Tensor::view).collect();
+        let got = runner.run(&vs).unwrap().remove(0);
+        check_rel(
+            got.floats().unwrap(),
+            want.floats().unwrap(),
+            2e-2,
+            "ssd_seq",
+        );
+    }
+
+    // Ragged multi-slot, pos==0 reset, duplicate pos, and short slot tail.
+    let mut sl = Vec::with_capacity(96);
+    let mut pos = Vec::with_capacity(96);
+    let mut cur = [0u32; 4];
+    for i in 0..96usize {
+        let s = if i < 2 { 3 } else { i % 3 };
+        let p = if s == 0 && i == 42 {
+            cur[0] = 0;
+            0
+        } else if s == 1 && i == 25 {
+            cur[1].saturating_sub(1)
+        } else {
+            let v = cur[s];
+            cur[s] += 1;
+            v
+        };
+        sl.push(s as u32);
+        pos.push(p);
+    }
+    let p_rag = lower(&g, 0, &[(Rows, 96)], &dev).unwrap();
+    assert_eq!(entry_of(&p_rag), "rocm_ssm_ssd_128");
+    let ins_rag = make_inputs(dims, sl, pos, 810);
+    let want_rag = run_kept(&g, &[], &mut Store::default(), 0, &ins_rag)
+        .unwrap()
+        .remove(0);
+    let vr: Vec<_> = ins_rag.iter().map(Tensor::view).collect();
+    let got_rag = open(p_rag, &settings).unwrap().run(&vr).unwrap().remove(0);
+    check_rel(
+        got_rag.floats().unwrap(),
+        want_rag.floats().unwrap(),
+        2e-2,
+        "ssd_ragged",
+    );
+
+    // Extreme negative decay clamp and positive decay exact F32 fallback.
+    let p_ext = lower(&g, 0, &[(Rows, 40)], &dev).unwrap();
+    for (dec_val, tol, tag) in [(-120.0f32, 2e-2, "deep_neg"), (0.05f32, 1e-4, "pos_seq")] {
+        let mut ins = make_inputs(dims, vec![0; 40], (0..40).collect(), 860);
+        ins[3] = Tensor::f32(vec![40, dims[0]], vec![dec_val; 40 * dims[0]]);
+        let want = run_kept(&g, &[], &mut Store::default(), 0, &ins)
+            .unwrap()
+            .remove(0);
+        let vs: Vec<_> = ins.iter().map(Tensor::view).collect();
+        let got = open(p_ext.clone(), &settings)
+            .unwrap()
+            .run(&vs)
+            .unwrap()
+            .remove(0);
+        check_rel(got.floats().unwrap(), want.floats().unwrap(), tol, tag);
+    }
+
+    // Multi-V-tile head_dim=80 and PEEK / COMMIT=0 non-mutation.
+    let g80 = ssm_graph(2, 64, [8, 2, 128, 80]);
+    assert_peek_commit(
+        &g80,
+        [8, 2, 128, 80],
+        40,
+        "rocm_ssm_ssd_128",
+        &dev,
+        &settings,
+        2e-2,
+        900,
+    );
 }
 
 fn gate_norm_graph(

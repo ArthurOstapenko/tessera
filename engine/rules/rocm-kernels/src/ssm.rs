@@ -184,35 +184,47 @@ fn ssm_load(k: &RocmSsm, _: usize) -> Option<Load> {
     })
 }
 
-fn ssm_accepts(_: &RocmSsm, input: usize, form: &dyn Stored) -> bool {
+pub(crate) fn ssm_accepts_form(input: usize, form: &dyn Stored) -> bool {
     match input {
         5 | 6 => !form.narrow(),
         _ => form.name() == "f32",
     }
 }
 
-fn ssm_launches(k: &RocmSsm, step: &Step) -> Vec<Launch> {
-    let s = &k.site;
-    let [threads, cols] = k.mode.group(k.tune.one_shift());
-    let rows = k.keeping.rows(s.rows);
-    let store = usize::from(k.keeping != Keeping::Peeks);
-    let launched = if k.mode == SsmMode::One128 { 1 } else { s.seqs };
-    let blocks = launched * s.heads * s.head_dim.div_ceil(cols);
+fn ssm_accepts(_: &RocmSsm, input: usize, form: &dyn Stored) -> bool {
+    ssm_accepts_form(input, form)
+}
+
+pub(crate) fn ssm_launch(
+    s: &sites::Ssm,
+    keeping: Keeping,
+    step: &Step,
+    blocks: usize,
+    threads: usize,
+) -> Vec<Launch> {
     let mut args = Vec::with_capacity(16);
     for idx in 0..8 {
         args.push(step.read(idx));
     }
     args.push(step.out());
-    args.push(k.keeping.keep(step));
+    args.push(keeping.keep(step));
     for count in [s.seqs, s.heads, s.groups, s.head_dim] {
         args.push(Arg::count(count));
     }
-    args.push(Arg::size(rows));
-    args.push(Arg::count(store));
+    args.push(Arg::size(keeping.rows(s.rows)));
+    args.push(Arg::count(usize::from(keeping != Keeping::Peeks)));
     vec![Launch {
         args,
         shape: Shape::grid((blocks, 1), threads),
     }]
+}
+
+fn ssm_launches(k: &RocmSsm, step: &Step) -> Vec<Launch> {
+    let s = &k.site;
+    let [threads, cols] = k.mode.group(k.tune.one_shift());
+    let launched = if k.mode == SsmMode::One128 { 1 } else { s.seqs };
+    let blocks = launched * s.heads * s.head_dim.div_ceil(cols);
+    ssm_launch(s, k.keeping, step, blocks, threads)
 }
 
 fn ssm_commit(k: &RocmSsm) -> Option<KernelRef> {
@@ -233,7 +245,7 @@ fn pick_mode(s: &sites::Ssm, dec_max: usize, one_row: usize) -> Option<SsmMode> 
     }
 }
 
-fn propose_ssm(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Draft>> {
+pub(crate) fn match_ssm_site(tree: &Tree, at: T) -> Option<(sites::Ssm, [Read; 8])> {
     let s: sites::Ssm = tree.site(at)?;
     if s.head_dim == 0
         || !s.head_dim.is_multiple_of(8)
@@ -243,18 +255,11 @@ fn propose_ssm(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Draf
         return None;
     }
     let (idx, [slots, positions]) = s.state?;
-    if tree.node(at).form.name() != "f32" {
+    if tree.node(at).form.name() != "f32"
+        || s.reads.iter().any(|&r| tree.node(r).form.name() != "f32")
+    {
         return None;
     }
-    if s.reads.iter().any(|&r| tree.node(r).form.name() != "f32") {
-        return None;
-    }
-    let target = Target {
-        rows: tree.size(DimName::Rows).unwrap_or(s.rows.most() as u64),
-        chip: &tree.chip,
-    };
-    let st = SsmTune::at(&tree.knobs, target);
-    let mode = pick_mode(&s, st.dec_max_rows(), st.one_row())?;
     let reads = [
         Read::Node(s.reads[0]),
         Read::Node(s.reads[1]),
@@ -265,6 +270,17 @@ fn propose_ssm(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Draf
         Read::Node(positions),
         Read::Kept(idx),
     ];
+    Some((s, reads))
+}
+
+fn propose_ssm(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Draft>> {
+    let (s, reads) = match_ssm_site(tree, at)?;
+    let target = Target {
+        rows: tree.size(DimName::Rows).unwrap_or(s.rows.most() as u64),
+        chip: &tree.chip,
+    };
+    let st = SsmTune::at(&tree.knobs, target);
+    let mode = pick_mode(&s, st.dec_max_rows(), st.one_row())?;
     let kernel = RocmSsm {
         site: s,
         keeping: tree.keeping(),

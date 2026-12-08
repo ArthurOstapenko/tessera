@@ -8,6 +8,7 @@ mod qsa;
 mod route;
 mod route_gemv;
 mod ssm;
+mod ssm_ssd;
 
 use tessera_device::module_text as kernel_text;
 
