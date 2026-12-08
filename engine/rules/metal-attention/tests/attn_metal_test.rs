@@ -514,3 +514,71 @@ fn mla_bf16_sinks_parity() {
         }
     }
 }
+
+#[test]
+fn attn_d128_routing() {
+    let g = graphs::gqa_attend_rows(&[Dim::bounded(Rows, 2048)], [8, 2, 128], 2048, 2);
+    for (arch, rows, want) in [
+        ("applegpu_g14s", 64u64, "attn_metal_pf"),
+        ("applegpu_g14s", 2048, "attn_metal_pf"),
+        ("apple8", 64, "attn_metal_pf"),
+        ("apple9", 64, "flash_sunk_metal"),
+        ("applegpu_g16s", 2048, "flash_sunk_metal"),
+    ] {
+        let mut limits = Limits::assumed();
+        limits.msl_bfloat = true;
+        let dev = Device::guess(&host())
+            .on(Platform {
+                backend: "metal".into(),
+                arch: arch.into(),
+                name: format!("Apple {arch}"),
+                units: 38,
+                bandwidth: 400e9,
+                ..Platform::assumed(limits)
+            })
+            .pinned(Pins::default().kept(BF16_FORM));
+        let sizes = [(Seqs, 2), (Rows, rows), (Context, 2048), (Segments, 1)];
+        let plan = lower(&g, 0, &sizes, &dev).unwrap();
+        assert!(
+            plan.steps.iter().any(|s| s.kernel.name() == want),
+            "{arch} rows={rows}: expected {want}, got {:?}",
+            plan.steps
+                .iter()
+                .map(|s| s.kernel.name())
+                .collect::<Vec<_>>()
+        );
+    }
+    let Some(settings) = metal_settings() else {
+        return;
+    };
+    let mut draws = Noise(313);
+    let fill = |shape: Vec<usize>, d: &mut Noise| {
+        let len: usize = shape.iter().product();
+        Tensor::f32(shape, (0..len).map(|_| d.draw()).collect())
+    };
+    let mut store = Store::default();
+    let mut runner = None;
+    let (slots, positions) = build_rows(&[(0, 0, 33), (1, 0, 17)]);
+    let n = slots.len();
+    let inputs = [
+        fill(vec![n, 8, 128], &mut draws),
+        fill(vec![n, 2, 128], &mut draws),
+        fill(vec![n, 2, 128], &mut draws),
+        Tensor::u32(vec![n], slots),
+        Tensor::u32(vec![n], positions),
+    ];
+    let want = run_kept(&g, &[], &mut store, 0, &inputs).unwrap();
+    let dev = Device::guess(&settings)
+        .pinned(Pins::default().kept(BF16_FORM))
+        .favoring("attn_metal");
+    let sizes = [(Seqs, 2), (Rows, n as u64), (Context, 64), (Segments, 2)];
+    let plan = lower(&g, 0, &sizes, &dev).unwrap();
+    assert!(
+        plan.steps
+            .iter()
+            .any(|s| s.kernel.name() == "attn_metal_pf")
+    );
+    let got = eval_plan(&mut runner, plan, &settings, &inputs);
+    let off = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
+    assert!(off < 3e-2, "d=128 multi-slot n={n}: off {off:e}");
+}

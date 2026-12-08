@@ -18,11 +18,24 @@ tessera_registry::knob_table! {
 
 const THREADS: usize = 256;
 const BQ: usize = 16;
+const BQ32: usize = 32;
 const BK: usize = 32;
 const LACKS: &[Backend] = Backend::Metal.others();
 const SOURCE: &str = include_str!("attn_metal.metal");
 /// Low default guess so Metal prefers native attention kernels.
 const GUESS: f64 = 1.0e-12;
+
+/// Apple9+ executes `simdgroup_bfloat8x8` in hardware, while Apple7/8 emulates it.
+pub(crate) fn native_bf16(arch: &str) -> bool {
+    !(arch.starts_with("apple7")
+        || arch.starts_with("apple8")
+        || arch.starts_with("applegpu_g13")
+        || arch.starts_with("applegpu_g14"))
+}
+
+fn pf_bq(width: usize) -> usize {
+    if width <= 128 { BQ32 } else { BQ }
+}
 
 const KV_FORMS: [&str; 5] = ["f32", "bf16", "f16", "fp8", "nvfp4_g16"];
 const DEC_ENTRIES: [(usize, [&str; 5]); 3] = [
@@ -145,7 +158,11 @@ pub(crate) fn kept_params(
 
 fn pf_smem(width: usize) -> usize {
     let stride = width + 8;
-    (BQ * stride + BK * stride) * 2 + BQ * 36 * 6 + BQ * 16
+    if width <= 128 {
+        (BK * stride + BQ32 * 36) * 2 + (64 + 64 + 256 + BQ32 * 2) * 4
+    } else {
+        (BQ * stride + BK * stride) * 2 + BQ * 36 * 6 + BQ * 16 + 128 * 4
+    }
 }
 
 fn dec_smem(width: usize, multi_g6: bool) -> usize {
@@ -179,7 +196,7 @@ struct Spec {
     name = if self.0.prefill { "attn_metal_pf" } else { "attn_metal_dec" },
     sizes = [self.0.rows, self.0.keys.most(), self.0.heads, self.0.width],
     work = self.0.rows * self.0.heads * self.0.keys.most() * self.0.width,
-    guess = GUESS,
+    guess = if self.0.prefill && self.0.width <= 128 { GUESS / 2.0 } else { GUESS },
     accepts = attn_accepts,
     emits = f32_only,
     needs = attn_needs(&self.0),
@@ -223,7 +240,7 @@ fn attn_load(k: &MetalAttn, _: usize) -> Option<Load> {
     let keys = s.keys.most() as f64;
     let kv_eb = s.kv_form.element_bytes();
     if s.prefill {
-        let blocks = s.rows.div_ceil(BQ);
+        let blocks = s.rows.div_ceil(pf_bq(s.width));
         let groups = blocks * s.heads;
         let kv_bytes = 2.0 * kv_eb * keys * (s.kv_heads * s.width) as f64 * blocks as f64;
         Some(Load {
@@ -285,7 +302,7 @@ fn attn_launches(k: &MetalAttn, step: &Step) -> Vec<Launch> {
         .next()
         .unwrap_or_else(|| step.read(3));
     let across = if s.prefill {
-        s.rows.div_ceil(BQ) * s.heads
+        s.rows.div_ceil(pf_bq(s.width)) * s.heads
     } else if s.multi_g6 {
         let q_blocks = (s.rows * 6).div_ceil(BQ);
         s.seqs * s.kv_heads * q_blocks * s.splits
@@ -437,8 +454,12 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 
     let tune = Tune::at(&tree.knobs, tessera_lower::plan_target(tree, rows));
     let prefill = rows >= tune.prefill_min_rows();
-    // Dense width-128 f32/bf16 prefill defers to flash_sunk_metal.
-    if prefill && kept.name() == "dense" && width == 128 && matches!(kv_form.name(), "f32" | "bf16")
+    // Dense width-128 f32/bf16 prefill defers on Apple9+.
+    if prefill
+        && kept.name() == "dense"
+        && width == 128
+        && matches!(kv_form.name(), "f32" | "bf16")
+        && native_bf16(&tree.chip)
     {
         return None;
     }

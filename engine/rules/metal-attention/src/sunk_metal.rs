@@ -33,7 +33,7 @@ const SOURCE: &str = concat!(include_str!("kv.metal"), include_str!("sunk_metal.
     order = Order::PerConfig,
     sizes = [self.sunk.0.len, self.sunk.0.keys.most(), self.sunk.seen(), self.sunk.1],
     work = self.sunk.0.len * self.sunk.seen() * self.sunk.1,
-    guess = GUESS / SPEEDUP,
+    guess = if self.emulated_bf16 { GUESS * 0.95 } else { GUESS / SPEEDUP },
     needs = needs(),
     accepts = accepts(self, input, form),
     emits = sunk_emits(&self.sunk, form),
@@ -46,6 +46,8 @@ struct SunkMetal {
     rel_mode: u32,
     /// KV storage format: 0 f32, 1 bf16, 2 fp8.
     kv_fmt: u32,
+    /// True on Apple7/8 where `simdgroup_bfloat8x8` is software-emulated.
+    emulated_bf16: bool,
 }
 
 fn source() -> Source {
@@ -210,11 +212,13 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         },
         _ => (rel, rel, 0),
     };
+    let emulated_bf16 = !crate::attn_metal::native_bf16(&tree.chip);
     Some(vec![Draft::new(
         SunkMetal {
             sunk,
             rel_mode,
             kv_fmt,
+            emulated_bf16,
         },
         [q, k, v, slots, pos, sinks, rel_a, rel_b],
         len,
