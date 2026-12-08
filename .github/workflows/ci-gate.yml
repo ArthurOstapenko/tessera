@@ -38,7 +38,7 @@ jobs:
       (github.event_name == 'pull_request_target' &&
         github.event.pull_request.draft != true &&
         (github.event.action != 'labeled' || startsWith(github.event.label.name, 'held-')))
-    runs-on: orble-1
+    runs-on: [cpu, x64, sm]
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
