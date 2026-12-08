@@ -15,14 +15,20 @@ const HEADER: &str = r#"{"__metadata__":{"format":"pt"},
 "b":{"dtype":"BF16","shape":[1,2],"data_offsets":[8,12]},
 "c":{"dtype":"I64","shape":[1],"data_offsets":[12,20]}}"#;
 
-#[test]
-fn widens_to_f32() {
-    let mut data = Vec::new();
-    data.extend(1.5f32.to_le_bytes());
-    data.extend((-2.0f32).to_le_bytes());
+/// `HEADER` bytes: a = [1.5, -2.0], b = [1.0, -0.5], c = 7.
+fn header_data() -> Vec<u8> {
+    let mut data = [1.5f32, -2.0]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect::<Vec<_>>();
     data.extend([0x80, 0x3f, 0x00, 0xbf]);
     data.extend(7i64.to_le_bytes());
-    let path = write("widen", HEADER, &data);
+    data
+}
+
+#[test]
+fn widens_to_f32() {
+    let path = write("widen", HEADER, &header_data());
     let f = File::open(&path).unwrap();
     assert_eq!(f.floats("a").unwrap(), [1.5, -2.0]);
     assert_eq!(f.floats("b").unwrap(), [1.0, -0.5]);
@@ -135,12 +141,7 @@ fn widens_large_tensors() {
 
 #[test]
 fn honors_reads_mode() {
-    let mut data = Vec::new();
-    data.extend(1.5f32.to_le_bytes());
-    data.extend((-2.0f32).to_le_bytes());
-    data.extend([0x80, 0x3f, 0x00, 0xbf]);
-    data.extend(7i64.to_le_bytes());
-    let path = write("reads_mode", HEADER, &data);
+    let path = write("reads_mode", HEADER, &header_data());
     for reads in [Reads::Cached, Reads::Direct, Reads::Mmap] {
         let f = File::open_with(&path, reads).unwrap();
         assert_eq!(f.reads(), reads);

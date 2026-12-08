@@ -153,10 +153,7 @@ fn clip_matches_safetensors() {
 fn reads_contiguous_and_strided() {
     use tessera_engine::{Bf16, F16};
     let vals: Vec<f32> = (0..18).map(|i| i as f32 * 0.5 - 4.0).collect();
-    let bf16: Vec<u8> = vals
-        .iter()
-        .flat_map(|&v| Bf16::from(v).0.to_le_bytes())
-        .collect();
+    let bf16 = crate::exlr8_fixture::bf16_bytes(&vals);
     let open = |name, st, meta: (u32, u32, &[u32], &[u32]), body: Vec<u8>| {
         let pkl = pickle_as(st, meta.0, meta.1, meta.2, meta.3);
         Torch::open(&archive(name, &[("data.pkl", pkl), ("data/0", body)])).unwrap()

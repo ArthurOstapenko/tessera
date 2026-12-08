@@ -1,6 +1,6 @@
 use crate::exlr8::{self, Release};
 use crate::exlr8_fixture::{
-    e4m3, floats, halves, ramp, record, serve, trellis_record, write, write_meta,
+    bf16_bytes, e4m3, floats, halves, ramp, record, serve, trellis_record, write, write_meta,
 };
 use crate::{Offer, Stored};
 use std::path::Path;
@@ -133,11 +133,7 @@ fn write_entries(path: &Path, meta: &[(&str, &str)], items: &[Entry]) {
         .iter()
         .map(|(n, d, s, b)| (n.as_str(), *d, s.clone(), b.clone()))
         .collect();
-    if meta.is_empty() {
-        write(path, &refs);
-    } else {
-        write_meta(path, meta, &refs);
-    }
+    write_meta(path, meta, &refs);
 }
 
 fn pmcgx_pair(stem: &str, k2: Vec<u8>, k3: Vec<u8>, side: &[u8]) -> Vec<Entry> {
@@ -274,11 +270,6 @@ fn remote_manifest_loads() {
 
 /// Builds a synthetic `qwen3_vl` multi-group exlr8 v2 release.
 fn write_qwen3_vl(dir: &Path) {
-    let bf16 = |xs: &[f32]| -> Vec<u8> {
-        xs.iter()
-            .flat_map(|x| Bf16::from(*x).0.to_le_bytes())
-            .collect()
-    };
     let tr4 = |side: i64| {
         let mut r = record(1, 128, 128, side);
         r[24..32].copy_from_slice(&4i64.to_le_bytes());
@@ -318,7 +309,12 @@ fn write_qwen3_vl(dir: &Path) {
                 vec![4],
                 floats(&[0.5, 1.0, 2.0, 4.0]),
             ),
-            ("norm.weight", "BF16", vec![4], bf16(&[1.0, 2.0, 3.0, 4.0])),
+            (
+                "norm.weight",
+                "BF16",
+                vec![4],
+                bf16_bytes(&[1.0, 2.0, 3.0, 4.0]),
+            ),
         ],
     );
     let mut t0 = Vec::new();
@@ -328,7 +324,7 @@ fn write_qwen3_vl(dir: &Path) {
         "self_attn.q_norm.weight".into(),
         "BF16",
         vec![4],
-        bf16(&[1.5; 4]),
+        bf16_bytes(&[1.5; 4]),
     ));
     wm("exlr8-dense-text-000.safetensors", &t0);
     write_meta(
@@ -369,7 +365,7 @@ fn write_qwen3_vl(dir: &Path) {
             vec![6],
             floats(&[0.25; 6]),
         ),
-        ("norm1.bias".into(), "BF16", vec![4], bf16(&[0.5; 4])),
+        ("norm1.bias".into(), "BF16", vec![4], bf16_bytes(&[0.5; 4])),
     ]);
     wm("exlr8-dense-vision-000.safetensors", &v0);
     let mut g0 = vec![
@@ -377,7 +373,7 @@ fn write_qwen3_vl(dir: &Path) {
             "model.visual.patch_embed.proj.weight".into(),
             "BF16",
             vec![2, 3, 2, 2, 2],
-            bf16(&[0.25; 48]),
+            bf16_bytes(&[0.25; 48]),
         ),
         (
             "model.visual.pos_embed.record".into(),
@@ -389,7 +385,7 @@ fn write_qwen3_vl(dir: &Path) {
             "model.visual.pos_embed.bf16".into(),
             "BF16",
             vec![4, 4],
-            bf16(&[2.0; 16]),
+            bf16_bytes(&[2.0; 16]),
         ),
     ];
     add_tr(&mut g0, "model.visual.merger.linear_fc2", 2, ramp(8192, 11));

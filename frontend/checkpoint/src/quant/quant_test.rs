@@ -1,54 +1,16 @@
+use crate::exlr8_fixture::{Tensor, bf16_bytes, write as write_st};
 use crate::quant::{Quant, Scheme};
 use crate::{File, Offer, Shards, Stored};
 use std::path::PathBuf;
 use tessera_engine::storage::Form;
-use tessera_engine::{Bf16, E4M3, block};
+use tessera_engine::{E4M3, block};
 
-struct TensorSpec<'a> {
-    name: &'a str,
-    dtype: &'a str,
-    shape: &'a [usize],
-    data: Vec<u8>,
-}
-
-fn spec<'a>(name: &'a str, dtype: &'a str, shape: &'a [usize], data: Vec<u8>) -> TensorSpec<'a> {
-    TensorSpec {
-        name,
-        dtype,
-        shape,
-        data,
-    }
-}
-
-/// Writes one safetensors file from raw tensor specs.
-fn write_st(path: &std::path::Path, tensors: &[TensorSpec<'_>]) {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).unwrap();
-    }
-    let mut header = serde_json::Map::new();
-    let mut data = Vec::new();
-    for t in tensors {
-        let start = data.len();
-        data.extend_from_slice(&t.data);
-        let end = data.len();
-        header.insert(
-            t.name.to_string(),
-            serde_json::json!({
-                "dtype": t.dtype,
-                "shape": t.shape,
-                "data_offsets": [start, end],
-            }),
-        );
-    }
-    let json = serde_json::to_vec(&serde_json::Value::Object(header)).unwrap();
-    let mut bytes = (json.len() as u64).to_le_bytes().to_vec();
-    bytes.extend_from_slice(&json);
-    bytes.extend_from_slice(&data);
-    std::fs::write(path, bytes).unwrap();
+fn spec<'a>(name: &'a str, dtype: &'a str, shape: &[usize], data: Vec<u8>) -> Tensor<'a> {
+    (name, dtype, shape.to_vec(), data)
 }
 
 /// Builds a safetensors directory with optional `config.json`.
-fn stage_dir(tag: &str, config: Option<&str>, tensors: &[TensorSpec<'_>]) -> PathBuf {
+fn stage_dir(tag: &str, config: Option<&str>, tensors: &[Tensor<'_>]) -> PathBuf {
     let dir = tessera_testkit::stage(&format!("quant_{tag}.stamp"), b"")
         .parent()
         .unwrap()
@@ -88,12 +50,6 @@ fn sample_data(n: usize) -> Vec<f32> {
             let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
             sign * (((i * 29 + 7) % 100) as f32 / 25.0)
         })
-        .collect()
-}
-
-fn bf16_bytes(vals: &[f32]) -> Vec<u8> {
-    vals.iter()
-        .flat_map(|&v| Bf16::from(v).0.to_le_bytes())
         .collect()
 }
 
