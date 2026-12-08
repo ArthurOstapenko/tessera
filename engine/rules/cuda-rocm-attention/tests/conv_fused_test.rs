@@ -497,33 +497,41 @@ fn tri_selection() {
     let cnt = |sl: &[tessera_lower::Step], e| sl.iter().filter(|s| &*s.kernel.entry() == e).count();
     // Only q and k fuse because v uses map.
     assert_eq!(cnt(&pk.steps[pk.commit()], "cf_rows_commit_io"), 2);
-    // ROCm fuses 1D bias into tri and single-stream convs.
+    // CUDA and ROCm fuse 1D bias into tri/single convs.
     let g_b = build_tri_io(4096, 1024, 1024, 64, false, false, true);
-    for chip in ["gfx1151", "gfx1100", "gfx1201"] {
-        let rp = Platform {
-            units: 40,
-            ..common::test_platform("rocm", chip, 64 * 1024)
-        };
-        for (w_bf, rows, want) in [
-            (false, 1u64, "cf_row1_btri_f32"),
-            (true, 1, "cf_row1_btri_bf16"),
-            (false, 4, "cf_rows_btri_f32"),
-            (true, 4, "cf_rows_btri_bf16"),
+    let g_b_io = build_tri_io(4096, 1024, 1024, 64, true, false, true);
+    for (be, chip, smem) in [
+        ("cuda", "sm_121", 96 << 10),
+        ("cuda", "sm_120", 96 << 10),
+        ("rocm", "gfx1151", 64 << 10),
+        ("rocm", "gfx1100", 64 << 10),
+        ("rocm", "gfx1201", 64 << 10),
+    ] {
+        let mut rp = common::test_platform(be, chip, smem);
+        rp.units = 48;
+        for (w_bf, io_bf, rows, want) in [
+            (false, false, 1u64, "cf_row1_btri_f32"),
+            (true, false, 1, "cf_row1_btri_bf16"),
+            (false, false, 4, "cf_rows_btri_f32"),
+            (true, false, 4, "cf_rows_btri_bf16"),
+            (true, true, 1, "cf_row1_btri_bf16_io"),
+            (true, true, 4, "cf_rows_btri_bf16_io"),
         ] {
+            let g = if io_bf { &g_b_io } else { &g_b };
             let d = Device::default()
                 .on(rp.clone())
-                .pinned(io_pins(w_bf, false, false));
-            let p = lower(&g_b, 0, &[(Seqs, 4), (Rows, rows)], &d).unwrap();
-            assert_eq!(cnt(&p.steps, want), 1, "{chip}/{want}");
+                .pinned(io_pins(w_bf, io_bf, false));
+            let p = lower(g, 0, &[(Seqs, 4), (Rows, rows)], &d).unwrap();
+            assert_eq!(cnt(&p.steps, want), 1, "{be}/{chip}/{want}");
         }
         let d = Device::default().on(rp).pinned(io_pins(true, false, false));
         let pk = lower(&g_b, 0, &[(Seqs, 2), (Rows, 4), (PEEK, 1)], &d).unwrap();
-        assert_eq!(cnt(&pk.steps, "cf_rows_bsilu_bf16"), 3, "{chip}");
-        assert_eq!(cnt(&pk.steps[pk.commit()], "cf_rows_commit"), 3, "{chip}");
+        let (s, c) = (&pk.steps, &pk.steps[pk.commit()]);
+        assert_eq!(
+            (cnt(s, "cf_rows_bsilu_bf16"), cnt(c, "cf_rows_commit")),
+            (3, 3)
+        );
     }
-    let cd = synthetic_cuda_device().pinned(io_pins(true, false, false));
-    let cp = lower(&g_b, 0, &[(Seqs, 2), (Rows, 1)], &cd).unwrap();
-    assert!(cp.steps.iter().all(|s| s.rule != "conv_silu_rms_cuda"));
 }
 
 fn load_packed(
@@ -538,11 +546,8 @@ fn load_packed(
         let p = BF16_FORM.pack(&vals);
         (BF16_FORM, p.clone(), BF16_FORM.unpack_all(&p))
     } else {
-        (
-            tessera_lower::form::F32_FORM,
-            vals.iter().flat_map(|v| v.to_le_bytes()).collect(),
-            vals,
-        )
+        let raw = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        (tessera_lower::form::F32_FORM, raw, vals)
     };
     r.load_weight(slot as u32, &tessera_lower::Weight::Packed(form, bytes))
         .unwrap();
@@ -611,47 +616,37 @@ fn tri_parity() {
         &[(1, 3), (1, 4), (0, 5), (0, 6)],
         &[(0, 7), (0, 7), (1, 0)],
     ]);
-    if let Some(s) = common::live(Backend::Cuda) {
-        for (w_bf, io_bf, kimi) in [
-            (false, false, false),
-            (true, false, false),
-            (false, true, false),
-            (true, true, true),
-        ] {
-            let g = build_tri_io(512, 512, 1024, 128, io_bf, kimi, false);
-            run_tri_batches(
-                &s,
-                &g,
-                [512, 512, 1024],
-                [w_bf, io_bf, false, false],
-                "conv_silu_tri_cuda",
-                &batches,
-                &mut rng,
-            );
+    for (be, tag) in [(Backend::Cuda, "cuda"), (Backend::Rocm, "rocm")] {
+        let Some(s) = common::live(be) else { continue };
+        let run = |g, ws, f, sub: &str, r: &mut Noise| {
+            run_tri_batches(&s, &g, ws, f, sub, &batches, r);
+        };
+        if be == Backend::Cuda {
+            for (wb, ib, km) in [
+                (false, false, false),
+                (true, false, false),
+                (false, true, false),
+                (true, true, true),
+            ] {
+                let g = build_tri_io(512, 512, 1024, 128, ib, km, false);
+                run(
+                    g,
+                    [512, 512, 1024],
+                    [wb, ib, false, false],
+                    "conv_silu_tri_cuda",
+                    &mut rng,
+                );
+            }
         }
-    }
-    if let Some(s) = common::live(Backend::Rocm) {
-        for (w_bf, io_bf, peek) in [
+        for (wb, ib, pk) in [
             (false, false, false),
             (true, false, false),
             (true, true, false),
             (true, false, true),
         ] {
-            let g = build_tri_io(512, 256, 256, 64, io_bf, false, true);
-            let sub = if peek {
-                "conv_silu_rocm"
-            } else {
-                "conv_silu_tri_rocm"
-            };
-            run_tri_batches(
-                &s,
-                &g,
-                [512, 256, 256],
-                [w_bf, io_bf, true, peek],
-                sub,
-                &batches,
-                &mut rng,
-            );
+            let g = build_tri_io(512, 256, 256, 64, ib, false, true);
+            let sub = format!("conv_silu_{}{tag}", if pk { "" } else { "tri_" });
+            run(g, [512, 256, 256], [wb, ib, true, pk], &sub, &mut rng);
         }
     }
 }

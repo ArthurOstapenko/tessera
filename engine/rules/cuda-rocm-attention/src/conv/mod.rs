@@ -295,13 +295,11 @@ struct FusedSite {
     io_bf16: bool,
 }
 
-fn unwrap_conv(tree: &Tree, u: T, io_bf16: bool, allow_bias: bool) -> Option<(T, Option<Bias>)> {
+fn unwrap_conv(tree: &Tree, u: T) -> Option<(T, Option<Bias>)> {
     if matches!(tree.node(u).term, Term::Op(Op::Conv(c)) if c.state.is_some()) {
         return Some((u, None));
     }
-    if !allow_bias || !io_matches(io_bf16, tree.node(u).form) {
-        return None;
-    }
+    form_bf16(tree.node(u).form)?;
     let &[a, b] = tree.inner(u, &Term::Stage(Stage::Add))? else {
         return None;
     };
@@ -322,7 +320,7 @@ fn unwrap_conv(tree: &Tree, u: T, io_bf16: bool, allow_bias: bool) -> Option<(T,
     None
 }
 
-fn match_site(tree: &Tree, at: T, allow_bias: bool) -> Option<FusedSite> {
+fn match_site(tree: &Tree, at: T) -> Option<FusedSite> {
     let node = tree.node(at);
     let io_bf16 = form_bf16(node.form)?;
     let silu_conv = match (&node.term, &node.args[..]) {
@@ -336,7 +334,7 @@ fn match_site(tree: &Tree, at: T, allow_bias: bool) -> Option<FusedSite> {
         _ => None,
     };
     if let Some(u) = silu_conv {
-        let (conv, bias) = unwrap_conv(tree, u, io_bf16, allow_bias)?;
+        let (conv, bias) = unwrap_conv(tree, u)?;
         return (tree.elements(at) == tree.elements(conv)).then_some(FusedSite {
             conv,
             bias,
@@ -542,7 +540,7 @@ struct ConvInfo {
 }
 
 fn match_info(tree: &Tree, at: T, rocm: bool) -> Option<ConvInfo> {
-    let site = match_site(tree, at, rocm)?;
+    let site = match_site(tree, at)?;
     let conv = tree.node(site.conv);
     let Term::Op(Op::Conv(c)) = conv.term else {
         return None;
