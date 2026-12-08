@@ -47,10 +47,10 @@ static __device__ __forceinline__ void dec_store_compact(u32* tab, u32 lane, con
     p[2] = trellis::f32x2_to_f16x2(v[2], v[3]);
 }
 
-#ifdef DEC_CHUNK
-#define DEC_COMPACT_CHUNK DEC_CHUNK
-#else
+#ifndef DEC_CHUNK
 #define DEC_CHUNK 4u
+#endif
+#ifndef DEC_COMPACT_CHUNK
 #define DEC_COMPACT_CHUNK 8u
 #endif
 #ifndef DEC_K3_BLK

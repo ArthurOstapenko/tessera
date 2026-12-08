@@ -347,6 +347,7 @@ fn decode_moe_knobs() {
 
     let dev = dev_knobs(&[
         ("picked_trellis_decode:chunk", 2),
+        ("picked_trellis_decode:compact_chunk", 6),
         ("picked_trellis_decode:fc1_k3_min_blocks", 2),
         ("picked_trellis_decode:k3_min_blocks", 3),
     ]);
@@ -362,8 +363,8 @@ fn decode_moe_knobs() {
         }
     };
     let (fc1, down) = (text_of(&plan, s_u[0]), text_of(&plan, s_u[1]));
-    assert!(fc1.contains("#define DEC_CHUNK 2") && fc1.contains("#define DEC_FC1_K3_BLK 2"));
-    assert!(down.contains("#define DEC_K3_BLK 3") && !down.contains("#define DEC_CHUNK 2"));
+    assert!(fc1.contains("FC1_K3_BLK 2\n#define DEC_CHUNK 2\n#define DEC_COMPACT_CHUNK 6"));
+    assert!(down.contains("K3_BLK 3") && !(down.contains("CHUNK 2") || down.contains("CHUNK 6")));
 
     // Specialized k1p5_pmul1x_f16 prunes defines and routes block knobs.
     let mut d15 = dev;

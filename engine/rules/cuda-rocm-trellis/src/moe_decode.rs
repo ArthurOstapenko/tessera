@@ -56,6 +56,7 @@ tessera_registry::knob_table! {
     atomic_mix = 0, knob 0..=1;
     compact_one = 1, knob 0..=1;
     chunk, knob 1..=4, unset;
+    compact_chunk, knob 1..=8, unset;
     k3_min_blocks, knob 1..=16, unset;
     fc1_k3_min_blocks, knob 1..=16, unset;
     pmcgx_min_blocks, knob 1..=16, unset;
@@ -66,7 +67,7 @@ tessera_registry::knob_table! {
 /// Decode kernel defines that knobs set.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct DecKnobs {
-    chunk: Option<usize>,
+    chunks: [Option<usize>; 2],
     k3_blk: Option<usize>,
     fc1_k3_blk: Option<usize>,
     pmcgx_blk: Option<usize>,
@@ -76,7 +77,7 @@ pub(crate) struct DecKnobs {
 impl DecKnobs {
     pub(crate) fn read(tune: &DecodeMoeTune<'_>) -> Self {
         Self {
-            chunk: tune.chunk(),
+            chunks: [tune.chunk(), tune.compact_chunk().or(tune.chunk())],
             k3_blk: tune.k3_min_blocks(),
             fc1_k3_blk: tune.fc1_k3_min_blocks(),
             pmcgx_blk: tune.pmcgx_min_blocks(),
@@ -113,8 +114,8 @@ impl DecKnobs {
         if let (def, Some(v)) = self.blk(entry) {
             defs.push((def, v));
         }
-        if let Some(c) = self.chunk.filter(|_| entry.starts_with("dec_fc1_")) {
-            defs.push(("DEC_CHUNK", c));
+        for (def, c) in std::iter::zip(["DEC_CHUNK", "DEC_COMPACT_CHUNK"], self.chunks) {
+            defs.extend(c.and_then(|c| entry.starts_with("dec_fc1_").then_some((def, c))));
         }
     }
 }
