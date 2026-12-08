@@ -471,13 +471,9 @@ fn rotated_scoped_exact_declined() {
     let mut g = turned(&[Dim::bounded(Rows, 64)]);
     let i = g.nodes.iter().position(|n| n.op == Op::Matmul).unwrap() as u32;
     let (a, b) = (NodeId(i), NodeId(i + 1));
-    g.regions.push(Region {
-        kind: Composite::Layer,
-        start: a,
-        end: b,
-        inputs: g.reads(a, b),
-        outputs: vec![a],
-    });
+    let reads = g.reads(a, b);
+    g.regions
+        .push(Region::new(Composite::Layer, [a, b], reads, vec![a]));
     let cuda = cuda_sm120();
     let recipe = Recipe {
         compute: Compute::Bf16,

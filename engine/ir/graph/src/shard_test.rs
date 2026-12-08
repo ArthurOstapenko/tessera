@@ -143,6 +143,7 @@ fn gather_leaves_region() {
         end: NodeId(out.0 + 1),
         inputs: vec![NodeId(0), NodeId(1)],
         outputs: vec![out],
+        named: None,
     });
     finish(&mut g, out);
     let g = shard(&g, &Parts::even(2)).unwrap().graph;

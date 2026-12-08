@@ -457,6 +457,53 @@ pub struct Region {
     pub inputs: Vec<NodeId>,
     /// Later nodes may read these and no other inside values.
     pub outputs: Vec<NodeId>,
+    /// Set for `Composite::Named` alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub named: Option<Named>,
+}
+
+impl Region {
+    /// A region with no name.
+    pub fn new(
+        kind: Composite,
+        [start, end]: [NodeId; 2],
+        inputs: Vec<NodeId>,
+        outputs: Vec<NodeId>,
+    ) -> Self {
+        Region {
+            kind,
+            start,
+            end,
+            inputs,
+            outputs,
+            named: None,
+        }
+    }
+}
+
+/// A composite's name, port names and values.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Named {
+    pub name: String,
+    /// One name per region input, in the same order.
+    pub inputs: Vec<String>,
+    /// One name per region output, in the same order.
+    pub outputs: Vec<String>,
+    pub values: Vec<Value>,
+    /// `body_hash` of the region as traced.
+    pub body: u64,
+}
+
+/// A named constant, held by one inside node.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Value {
+    pub name: String,
+    /// The output whose first-argument chain holds the node.
+    pub output: u32,
+    /// Steps back from that output.
+    pub back: u32,
 }
 
 /// Matchers find regions by kind. Inside nodes are the fallback.
@@ -469,12 +516,14 @@ pub enum Composite {
     Layer,
     /// Embedding to logits.
     Model,
+    /// A kind its model package names in `Region::named`.
+    Named,
 }
 
 impl Composite {
     /// Whether it spans one block at most, through any trim.
     pub fn block(self) -> bool {
-        !matches!(self, Composite::Layer | Composite::Model)
+        !matches!(self, Composite::Layer | Composite::Model | Composite::Named)
     }
 }
 

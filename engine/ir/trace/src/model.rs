@@ -7,7 +7,7 @@ use std::rc::Rc;
 use tessera_graph::{
     Attend, Composite, Delta, Dim, DimName, Entry, EntryKind, Graph, GroupIndex, Hca, Mask, Node,
     NodeId, Numerics, Op, Output, PathSeg, Port, Qsa, Region, Role, Select, Size, Ssm, TensorType,
-    Weight, infer, verify,
+    Weight, infer, name_region, verify,
 };
 
 /// Shared by every tensor the description creates.
@@ -432,6 +432,32 @@ impl Model {
         )
     }
 
+    /// Marks `body`'s nodes as composite `name`, with named ports.
+    pub fn named<'v, const N: usize>(
+        &self,
+        name: &str,
+        inputs: &[(&str, &Tensor)],
+        outputs: [&str; N],
+        body: impl FnOnce() -> ([Tensor; N], Vec<(&'v str, Tensor)>),
+    ) -> [Tensor; N] {
+        let mut values = Vec::new();
+        let outs = self.composite(Composite::Named, || {
+            let (outs, named) = body();
+            values = named;
+            outs
+        });
+        let mut g = self.g.borrow_mut();
+        let mut region = g.regions.pop().expect("the region just marked");
+        let ports: Vec<_> = inputs.iter().map(|(port, t)| (*port, t.id)).collect();
+        let values: Vec<_> = values.iter().map(|(value, t)| (*value, t.id)).collect();
+        if let Err(why) = name_region(&g, &mut region, name, &ports, &outputs, &values) {
+            panic!("{why}");
+        }
+        g.regions.push(region);
+        drop(g);
+        outs
+    }
+
     /// Marks the nodes `body` traces as one composite region.
     pub fn composite<const N: usize>(
         &self,
@@ -453,6 +479,7 @@ impl Model {
             end,
             inputs,
             outputs,
+            named: None,
         });
         drop(g);
         outs

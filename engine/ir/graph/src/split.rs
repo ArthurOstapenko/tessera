@@ -278,6 +278,7 @@ pub fn split_batch(g: &Graph, entry: usize) -> Result<Graph, VerifyError> {
                 end,
                 inputs,
                 outputs,
+                named: r.named.clone(),
             });
         }
     }

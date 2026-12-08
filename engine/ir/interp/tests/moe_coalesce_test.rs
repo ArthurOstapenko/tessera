@@ -132,6 +132,7 @@ fn moe_graph(kind: Composite, n_branches: usize) -> Graph {
         end,
         inputs: g.reads(start, end),
         outputs: vec![acc],
+        named: None,
     });
     g
 }
@@ -298,6 +299,7 @@ fn moe_edge_cases() {
             end: NodeId(4),
             inputs: vec![NodeId(0)],
             outputs: vec![NodeId(3)],
+            named: None,
         }],
     };
     assert_eq!(sum_count(&coalesce_moe_sums(&dep, 2)), 2);
@@ -385,6 +387,7 @@ fn mixed_rank_graph() -> Graph {
             end: NodeId(6),
             inputs: vec![NodeId(0), NodeId(1)],
             outputs: vec![NodeId(5)],
+            named: None,
         }],
     }
 }
@@ -504,6 +507,7 @@ fn moe_region_bounds() {
         end: NodeId(2),
         inputs: vec![],
         outputs: vec![NodeId(0), NodeId(1)],
+        named: None,
     });
     let next_inputs = adj.reads(NodeId(4), NodeId(6));
     adj.regions.push(Region {
@@ -512,6 +516,7 @@ fn moe_region_bounds() {
         end: NodeId(6),
         inputs: next_inputs,
         outputs: vec![NodeId(5)],
+        named: None,
     });
     verify(&adj).unwrap();
     let adj_out = coalesce_moe_sums(&adj, 2);
@@ -529,6 +534,7 @@ fn moe_region_bounds() {
         end: NodeId(3),
         inputs: vec![NodeId(0)],
         outputs: vec![NodeId(2)],
+        named: None,
     });
     verify(&split_nest).unwrap();
     let split_out = coalesce_moe_sums(&split_nest, 2);
@@ -543,6 +549,7 @@ fn moe_region_bounds() {
         end: NodeId(4),
         inputs: vec![NodeId(0), NodeId(1)],
         outputs: vec![NodeId(2), NodeId(3)],
+        named: None,
     });
     verify(&shared_nest).unwrap();
     let shared_out = coalesce_moe_sums(&shared_nest, 2);

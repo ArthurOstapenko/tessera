@@ -43,16 +43,16 @@ struct FinalMixer {
 }
 
 impl FinalMixer {
-    fn mix(&self, hn: &Tensor, lead: &[DimExpr], inv_hc: f32) -> Tensor {
-        let mix_w = hn
-            .matmul(&self.down)
-            .scale(inv_hc)
-            .act(Act::Silu)
-            .matmul(&self.up)
-            .act(Act::Sigmoid);
+    fn up_mix(&self, hn: &Tensor, down: &Tensor, lead: &[DimExpr]) -> Tensor {
+        let mix_w = down.matmul(&self.up).act(Act::Sigmoid);
         hn.mul(&mix_w)
             .reshape(cat(lead, [HC.into(), Hidden.into()]))
             .mean(lead.len() as u32)
+    }
+
+    fn mix(&self, hn: &Tensor, lead: &[DimExpr], inv_hc: f32) -> Tensor {
+        let down = hn.matmul(&self.down).scale(inv_hc).act(Act::Silu);
+        self.up_mix(hn, &down, lead)
     }
 
     fn apply(&self, hyper: &Tensor, lead: &[DimExpr], hc_count: u64, eps: f32) -> Tensor {
@@ -70,16 +70,31 @@ struct HyperConn {
     inject: Linear,
 }
 
+/// The composite `HyperConn::pre` marks: down rows and inject gates.
+pub const HC_DOWN_INJECT: &str = "hc_down_inject";
+
 impl HyperConn {
-    fn pre(&self, hyper: &Tensor, lead: &[DimExpr], hc_count: u64, eps: f32) -> [Tensor; 2] {
-        let inv_hc = (hc_count as f32).recip();
-        let hn = grouped_norm(hyper, &self.mix.norm, lead, eps);
-        let inj = hn
-            .matmul(&self.inject)
-            .scale(inv_hc)
-            .act(Act::Sigmoid)
-            .scale(2.0);
-        [self.mix.mix(&hn, lead, inv_hc), inj]
+    fn pre(&self, m: &Model, hyper: &Tensor, lead: &[DimExpr], c: &Config) -> [Tensor; 2] {
+        let inv_hc = (c.hc_count as f32).recip();
+        let hn = grouped_norm(hyper, &self.mix.norm, lead, c.eps);
+        let inputs = [
+            ("x", &hn),
+            ("down", self.mix.down.stored()),
+            ("inject", self.inject.stored()),
+        ];
+        let body = || {
+            let inj_in = hn.matmul(&self.inject).scale(inv_hc);
+            let inj = inj_in.act(Act::Sigmoid).scale(2.0);
+            let down_in = hn.matmul(&self.mix.down).scale(inv_hc);
+            let values = vec![
+                ("down_scale", down_in.clone()),
+                ("inject_scale", inj_in),
+                ("inject_gain", inj.clone()),
+            ];
+            ([down_in.act(Act::Silu), inj], values)
+        };
+        let [down, inj] = m.named(HC_DOWN_INJECT, &inputs, ["down", "inject"], body);
+        [self.mix.up_mix(&hn, &down, lead), inj]
     }
 }
 
@@ -632,7 +647,7 @@ fn run<R: Routed>(
             let need_top1 =
                 kfly_ti.is_some() || kfly_mix_ti.is_some() || need_final_top1 || want_router;
             let run_attn = |h_in: &Tensor| {
-                let [mixed, inj] = l.attn_hc.pre(h_in, &lead, c.hc_count, c.eps);
+                let [mixed, inj] = l.attn_hc.pre(m, h_in, &lead, c);
                 let [attn_out] = m.composite(Composite::Attention, || {
                     let out = match (&l.mixer, step.map(|s| (&s.layers[i], s.slots))) {
                         (Mixer::Linear(net), Some((LayerCache::Linear(st), sl))) => {
@@ -672,7 +687,7 @@ fn run<R: Routed>(
                     h_in = ple.apply(c, &h_in, &ple_emb, &lead, ple_step);
                 }
                 let (mid, mixed) = run_attn(&h_in);
-                let [mlp_in, mlp_inj] = l.mlp_hc.pre(&mid, &lead, c.hc_count, c.eps);
+                let [mlp_in, mlp_inj] = l.mlp_hc.pre(m, &mid, &lead, c);
                 calib.note(CalibTap::MlpIn, &mlp_in);
                 let (mlp_out, top1) = if need_top1 {
                     let [mo, t1] = m.composite(R::KIND, || {

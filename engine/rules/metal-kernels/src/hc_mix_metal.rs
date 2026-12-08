@@ -49,15 +49,10 @@ struct Bf16Gemv {
     rows: usize,
     n: usize,
     k: usize,
-    scale: f32,
 }
 
-fn decode_bf16_mm(tree: &Tree, mat_id: T) -> Option<Bf16Gemv> {
-    let mat = tree.node(mat_id);
-    if mat.term != Term::Op(Op::Matmul) {
-        return None;
-    }
-    let [x, w] = mat.args[..] else { return None };
+/// Rows, width and depth of F32 `x` by BF16 `w`.
+fn gemv_sizes(tree: &Tree, x: T, w: T, out: T) -> Option<[usize; 3]> {
     if !tree.leaf(w) || !is_bf16(tree.node(w).form) || !is_f32(tree.node(x).form) {
         return None;
     }
@@ -72,33 +67,18 @@ fn decode_bf16_mm(tree: &Tree, mat_id: T) -> Option<Bf16Gemv> {
         return None;
     }
     let rows = x_elems / k;
-    if !(1..=MAX_ROWS).contains(&rows) || tree.elements(mat_id) != rows * n {
-        return None;
-    }
-    Some(Bf16Gemv {
-        x,
-        w,
-        rows,
-        n,
-        k,
-        scale: 1.0,
-    })
+    let fits = (1..=MAX_ROWS).contains(&rows) && tree.elements(out) == rows * n;
+    fits.then_some([rows, n, k])
 }
 
-fn scaled_gemv(tree: &Tree, sc_id: T) -> Option<Bf16Gemv> {
-    let Term::Stage(Stage::Scale(scale)) = tree.node(sc_id).term else {
-        return None;
-    };
-    let mat_id = tree.node(sc_id).args[0];
-    if tree.root(mat_id) {
+fn decode_bf16_mm(tree: &Tree, mat_id: T) -> Option<Bf16Gemv> {
+    let mat = tree.node(mat_id);
+    if mat.term != Term::Op(Op::Matmul) {
         return None;
     }
-    let mut g = decode_bf16_mm(tree, mat_id)?;
-    if tree.elements(sc_id) != g.rows * g.n {
-        return None;
-    }
-    g.scale = scale;
-    Some(g)
+    let [x, w] = mat.args[..] else { return None };
+    let [rows, n, k] = gemv_sizes(tree, x, w, mat_id)?;
+    Some(Bf16Gemv { x, w, rows, n, k })
 }
 
 /// Single-launch Metal 4-stream HyperConn up-projection and stream collapse.
@@ -343,85 +323,51 @@ fn di_load(k: &MetalHcDownInject, _: usize) -> Option<Load> {
     })
 }
 
-fn peel_inject(tree: &Tree, at: T) -> Option<(Bf16Gemv, f32)> {
-    let Term::Stage(Stage::Scale(s2)) = tree.node(at).term else {
-        return None;
-    };
-    if !is_f32(tree.node(at).form) {
-        return None;
+tessera_composites::want! {
+    /// HyperConn down rows and inject gates of one input.
+    const DOWN_INJECT = "metal_hc_down_inject" reads "hc_down_inject" {
+        inputs: ["x", "down", "inject"],
+        outputs: ["down", "inject"],
+        values: ["down_scale", "inject_scale", "inject_gain"],
+        bodies: [0x475b_f638_685d_629b],
     }
-    let sig_id = tree.node(at).args[0];
-    let sig = (!tree.root(sig_id)).then(|| tree.node(sig_id))?;
-    if sig.term != Term::Stage(Stage::Act(Act::Sigmoid)) {
-        return None;
-    }
-    let sc_id = sig.args[0];
-    let g = (!tree.root(sc_id)).then(|| scaled_gemv(tree, sc_id))??;
-    (tree.elements(at) == g.rows * g.n && u32::try_from(g.k).is_ok()).then_some((g, s2))
-}
-
-fn peel_down(tree: &Tree, at: T) -> Option<Bf16Gemv> {
-    let dn = tree.node(at);
-    if dn.term != Term::Stage(Stage::Act(Act::Silu)) || !is_f32(dn.form) {
-        return None;
-    }
-    let sc_id = dn.args[0];
-    let g = (!tree.root(sc_id)).then(|| scaled_gemv(tree, sc_id))??;
-    (tree.elements(at) == g.rows * g.n && u32::try_from(g.k).is_ok()).then_some(g)
-}
-
-fn untouched_between(tree: &Tree, first: T, second: T) -> bool {
-    !((first.0 + 1)..second.0)
-        .map(T)
-        .any(|u| tree.node(u).args.contains(&first))
-}
-
-fn build_di_draft(
-    tree: &Tree,
-    dn: &Bf16Gemv,
-    inj: &Bf16Gemv,
-    s2_inj: f32,
-    down_first: bool,
-    partner: T,
-) -> Option<Vec<Draft>> {
-    if dn.x != inj.x || dn.rows != inj.rows || dn.k != inj.k {
-        return None;
-    }
-    u32::try_from(dn.n.checked_add(inj.n)?).ok()?;
-    let (main_elems, aux_elems) = if down_first {
-        (dn.rows * dn.n, inj.rows * inj.n)
-    } else {
-        (inj.rows * inj.n, dn.rows * dn.n)
-    };
-    let kernel = MetalHcDownInject {
-        rows: dn.rows,
-        k: dn.k,
-        n_dn: dn.n,
-        n_inj: inj.n,
-        s1_dn: dn.scale,
-        s1_inj: inj.scale,
-        s2_inj,
-        down_first,
-        tune: PORT.tune(&tree.knobs, &plan_target(tree, dn.rows)),
-    };
-    Some(vec![
-        Draft::new(kernel, [dn.x, dn.w, inj.w], main_elems).also(partner, aux_elems),
-    ])
 }
 
 fn propose_down_inject(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    if let Some((inj, s2)) = peel_inject(tree, at) {
-        return ((inj.x.0 + 1)..at.0).rev().map(T).find_map(|id| {
-            let dn = peel_down(tree, id)?;
-            untouched_between(tree, id, at)
-                .then(|| build_di_draft(tree, &dn, &inj, s2, false, id))?
-        });
+    let tessera_composites::Named {
+        inputs: [x, w_dn, w_inj],
+        outputs: [down, inject],
+        values: [s1_dn, s1_inj, s2_inj],
+        counts: [],
+        ..
+    } = tessera_composites::Named::find(tree, at, &DOWN_INJECT)?;
+    let [rows, n_dn, k] = gemv_sizes(tree, x, w_dn, down)?;
+    let [_, n_inj, k_inj] = gemv_sizes(tree, x, w_inj, inject)?;
+    let f32_out = is_f32(tree.node(down).form) && is_f32(tree.node(inject).form);
+    if k != k_inj || !f32_out || u32::try_from(k).is_err() {
+        return None;
     }
-    let dn = peel_down(tree, at)?;
-    ((dn.x.0 + 1)..at.0).rev().map(T).find_map(|id| {
-        let (inj, s2) = peel_inject(tree, id)?;
-        untouched_between(tree, id, at).then(|| build_di_draft(tree, &dn, &inj, s2, true, id))?
-    })
+    u32::try_from(n_dn.checked_add(n_inj)?).ok()?;
+    let down_first = down == at;
+    let (main, partner, aux) = if down_first {
+        (rows * n_dn, inject, rows * n_inj)
+    } else {
+        (rows * n_inj, down, rows * n_dn)
+    };
+    let kernel = MetalHcDownInject {
+        rows,
+        k,
+        n_dn,
+        n_inj,
+        s1_dn,
+        s1_inj,
+        s2_inj,
+        down_first,
+        tune: PORT.tune(&tree.knobs, &plan_target(tree, rows)),
+    };
+    Some(vec![
+        Draft::new(kernel, [x, w_dn, w_inj], main).also(partner, aux),
+    ])
 }
 
 fn why(_: &Tree, _: T) -> Option<String> {

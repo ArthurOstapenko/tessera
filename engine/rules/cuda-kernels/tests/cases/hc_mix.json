@@ -402,6 +402,21 @@
     "tol": {"abs": 0.025, "peak": 0.0}
   },
   {
+    "name": "tail_f_bf16_inject_first",
+    "graph": {"hc_mix": {"part": "down_inject", "hidden": 96, "rank": 640, "inject": 4, "batch": 0, "bf16_down": false, "bf16_hn": false, "bf16_weights": true, "max_rows": 2048, "inject_first": true}},
+    "sizes": {"Rows": 33},
+    "platform": {"mock": {"backend": "cuda", "arch": "sm_121", "name": "NVIDIA GB10", "units": 48, "bandwidth": 273000000000.0, "bf16_tile": [16, 8, 16]}},
+    "pins": {"weights": "bf16", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "bf16",
+    "knobs": [],
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 0.4, "weights": 0.2},
+    "spread": [],
+    "want": {"pick": {"kernel": "cuda_hc_down_inject", "entry": "cuda_hc_down_inject_f32"}},
+    "tol": {"abs": 0.025, "peak": 0.0}
+  },
+  {
     "name": "up_128_320_r130_bb_out16_exact",
     "graph": {"hc_mix": {"part": "up_mix", "hidden": 128, "rank": 320, "inject": 0, "batch": 0, "bf16_down": true, "bf16_hn": true, "bf16_weights": true, "max_rows": 2048}},
     "sizes": {"Rows": 130},

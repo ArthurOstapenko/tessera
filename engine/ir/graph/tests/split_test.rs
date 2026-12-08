@@ -157,6 +157,7 @@ fn splits_sharded_step() {
         end: r_end,
         inputs: g.reads(r_start, r_end),
         outputs: vec![out],
+        named: None,
     });
     g.entries[0].outputs.push(Output {
         role: Role::Logits,

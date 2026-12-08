@@ -186,6 +186,7 @@ pub fn with_matmul_layer(mut g: Graph) -> Graph {
         end: NodeId(id.0 + 1),
         inputs: g.nodes[mm_idx].args.clone(),
         outputs: vec![id],
+        named: None,
     });
     g
 }

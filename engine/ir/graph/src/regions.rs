@@ -1,7 +1,14 @@
 //! Checks composite regions, and cuts them out of a graph.
 
+use crate::dims::DimExpr;
 use crate::infer::{ErrorKind, TypeError};
-use crate::node::{Entry, EntryKind, Graph, Node, NodeId, Op, Output, Port, Region, Role};
+use crate::node::{
+    Act, Attend, Composite, Conv, Delta, Entry, EntryKind, Graph, GroupIndex, Hca, Mask, Named,
+    Node, NodeId, Op, Output, Pairs, Port, Qsa, QsaMrope, Region, Role, Row, Select, Ssm, Value,
+    View,
+};
+use crate::stages::Stage;
+use crate::types::DType;
 
 fn inside(r: &Region, id: NodeId) -> bool {
     r.start <= id && id < r.end
@@ -50,6 +57,9 @@ pub(crate) fn check(g: &Graph) -> Result<(), TypeError> {
         if r.outputs.is_empty() || !r.outputs.iter().all(|&o| inside(r, o)) {
             return fail(i, format!("outputs {:?} must be inside it", r.outputs));
         }
+        if let Err(msg) = check_named(r) {
+            return fail(i, msg);
+        }
         for u in r.start.0..r.end.0 {
             if last_use[u as usize] >= r.end.0 && !r.outputs.contains(&NodeId(u)) {
                 return fail(i, format!("node {u} leaks out"));
@@ -57,6 +67,413 @@ pub(crate) fn check(g: &Graph) -> Result<(), TypeError> {
         }
     }
     check_nesting(&g.regions)
+}
+
+/// A named kind has one name per input and output.
+fn check_named(r: &Region) -> Result<(), String> {
+    let Some(named) = &r.named else {
+        return match r.kind {
+            Composite::Named => Err("a named kind needs a name".into()),
+            _ => Ok(()),
+        };
+    };
+    if r.kind != Composite::Named {
+        return Err(format!("a name needs kind `Named`, found {:?}", r.kind));
+    }
+    if named.inputs.len() != r.inputs.len() || named.outputs.len() != r.outputs.len() {
+        return Err(format!("`{}` must name each port once", named.name));
+    }
+    Ok(())
+}
+
+/// The inside node that `v` points at.
+fn value_node(g: &Graph, r: &Region, v: &Value) -> Option<NodeId> {
+    let mut id = *r.outputs.get(v.output as usize)?;
+    for _ in 0..v.back {
+        id = *g.node(id).args.first()?;
+    }
+    inside(r, id).then_some(id)
+}
+
+/// A named value, read from its node.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Number {
+    Float(f32),
+    Count(u64),
+}
+
+impl Number {
+    pub fn float(self) -> Option<f32> {
+        match self {
+            Number::Float(value) => Some(value),
+            Number::Count(_) => None,
+        }
+    }
+
+    pub fn count(self) -> Option<u64> {
+        match self {
+            Number::Count(count) => Some(count),
+            Number::Float(_) => None,
+        }
+    }
+}
+
+/// Reads value `name` of `r` from its node.
+pub fn value(g: &Graph, r: &Region, name: &str) -> Result<Number, String> {
+    let named = r.named.as_ref().ok_or("the region has no name")?;
+    let lost = |why: &str| format!("composite `{}`: value `{name}` {why}", named.name);
+    let v = named.values.iter().find(|v| v.name == name);
+    let v = v.ok_or_else(|| lost("is undeclared"))?;
+    let id = value_node(g, r, v).ok_or_else(|| lost("points outside the composite"))?;
+    match &g.node(id).op {
+        Op::Row(Row(stages)) => match stages[..] {
+            [Stage::Scale(by)] => Ok(Number::Float(by)),
+            _ => Err(lost("points at a node without one constant")),
+        },
+        Op::Conv(c) => Ok(Number::Count(c.dilation.into())),
+        Op::Select(Select::TopK {
+            k: DimExpr::Const(k),
+        }) => Ok(Number::Count(*k)),
+        _ => Err(lost("points at a node without one constant")),
+    }
+}
+
+/// Names region `r` of `g`. `ports` and `values` give nodes.
+pub fn name_region(
+    g: &Graph,
+    r: &mut Region,
+    name: &str,
+    ports: &[(&str, NodeId)],
+    outputs: &[&str],
+    values: &[(&str, NodeId)],
+) -> Result<(), String> {
+    if ports.len() != r.inputs.len() {
+        return Err(format!("`{name}` must name each value it reads"));
+    }
+    let mut inputs = Vec::with_capacity(ports.len());
+    for id in &r.inputs {
+        let port = ports.iter().find(|(_, p)| p == id);
+        let port = port.ok_or_else(|| format!("`{name}` reads node {} unnamed", id.0))?;
+        inputs.push(port.0.to_string());
+    }
+    let mut found = Vec::with_capacity(values.len());
+    for (value, at) in values {
+        let chain = |output: usize| {
+            let mut id = r.outputs[output];
+            let mut back = 0;
+            while id != *at {
+                id = *g.node(id).args.first().filter(|a| inside(r, **a))?;
+                back += 1;
+            }
+            Some(Value {
+                name: value.to_string(),
+                output: output as u32,
+                back,
+            })
+        };
+        let v = (0..r.outputs.len()).find_map(chain);
+        found
+            .push(v.ok_or_else(|| format!("`{name}`: value `{value}` is off every output chain"))?);
+    }
+    (r.kind, r.named) = (
+        Composite::Named,
+        Some(Named {
+            name: name.into(),
+            inputs,
+            outputs: outputs.iter().map(|o| o.to_string()).collect(),
+            values: found,
+            body: 0,
+        }),
+    );
+    for (value_name, _) in values {
+        value(g, r, value_name)?;
+    }
+    let body = body_hash(g, r);
+    r.named.as_mut().expect("just named").body = body;
+    Ok(())
+}
+
+/// FNV-1a over bytes this file lays out.
+struct Fnv(u64);
+
+impl Fnv {
+    fn write(&mut self, bytes: &[u8]) {
+        for b in bytes {
+            self.0 = (self.0 ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+
+    fn u32(&mut self, n: u32) {
+        self.write(&n.to_le_bytes());
+    }
+
+    fn u64(&mut self, n: u64) {
+        self.write(&n.to_le_bytes());
+    }
+
+    fn flag(&mut self, on: bool) {
+        self.write(&[u8::from(on)]);
+    }
+
+    /// A name, as its length then its bytes.
+    fn tag(&mut self, name: &str) {
+        self.u64(name.len() as u64);
+        self.write(name.as_bytes());
+    }
+}
+
+/// Hashes what fixes a formula. Counts and ids stay out.
+trait Keyed {
+    fn key(&self, h: &mut Fnv);
+}
+
+impl Keyed for bool {
+    fn key(&self, h: &mut Fnv) {
+        h.flag(*self);
+    }
+}
+
+impl Keyed for f32 {
+    fn key(&self, _: &mut Fnv) {}
+}
+
+impl<T: Keyed> Keyed for Option<T> {
+    fn key(&self, h: &mut Fnv) {
+        h.flag(self.is_some());
+        if let Some(inner) = self {
+            inner.key(h);
+        }
+    }
+}
+
+/// Tags an enum of plain variants by name.
+macro_rules! key_tags {
+    ($ty:ident { $($variant:ident),* }) => {
+        impl Keyed for $ty {
+            fn key(&self, h: &mut Fnv) {
+                h.tag(match self {$($ty::$variant => stringify!($variant),)*});
+            }
+        }
+    };
+}
+
+key_tags!(Act {
+    Gelu,
+    GeluTanh,
+    Silu,
+    Sigmoid,
+    Relu,
+    Softplus,
+    Exp,
+    Tanh,
+    SignedSqrt
+});
+key_tags!(DType {
+    F32,
+    Bf16,
+    F16,
+    Fp8,
+    I32,
+    U32,
+    U8,
+    Bool
+});
+key_tags!(Pairs { Adjacent, Halves });
+
+/// Keys the first fields. `kept` fields count as set.
+macro_rules! key_fields {
+    ($ty:ident { $($f:ident),* } counts { $($c:ident),* } kept { $($k:ident),* }) => {
+        impl Keyed for $ty {
+            fn key(&self, h: &mut Fnv) {
+                let $ty { $($f,)* $($c: _,)* $($k,)* } = self;
+                $($f.key(h);)*
+                $(h.flag($k.is_some());)*
+            }
+        }
+    };
+}
+
+key_fields!(Attend { mask, scale, picked, ragged, sinks, rel_bias } counts {} kept {});
+key_fields!(Conv { tree } counts { dilation } kept { state });
+key_fields!(Delta { scale, tree } counts {} kept { state });
+key_fields!(Ssm {} counts {} kept { state });
+key_fields!(GroupIndex { theta, eps } counts { ratio, rope, group_topk, candidate_topk } kept { raw_state, group_cache });
+key_fields!(Hca { scale, eps } counts { ratio, window, rope } kept { state });
+key_fields!(Qsa { theta, eps, ragged, mrope } counts { compress, budget, rotary } kept { block_cache });
+key_fields!(QsaMrope { interleaved } counts { sections } kept {});
+
+/// A stage field. Integers there are counts.
+trait StageField {
+    fn field(&self, h: &mut Fnv);
+}
+
+macro_rules! stage_fields {
+    (counts { $($c:ty),* } keyed { $($k:ty),* }) => {
+        $(impl StageField for $c {
+            fn field(&self, _: &mut Fnv) {}
+        })*
+        $(impl StageField for $k {
+            fn field(&self, h: &mut Fnv) {
+                self.key(h);
+            }
+        })*
+    };
+}
+
+stage_fields!(counts { u32, [u32; 3] } keyed { f32, bool, Act, Pairs });
+
+impl StageField for Option<u32> {
+    fn field(&self, h: &mut Fnv) {
+        h.flag(self.is_some());
+    }
+}
+
+macro_rules! key_stages {
+    ($(
+        $(#[$m:meta])*
+        $name:ident
+        $(($tb:ident: $tty:ty = $ts:expr))?
+        $({$($(#[$fm:meta])* $f:ident: $fty:ty = $fs:expr),* $(,)?})?
+        $(as $method:ident)?
+        => $lower:tt {$($col:tt)*}
+    )*) => {
+        impl Stage {
+            /// The variant's name, whatever its position.
+            pub(crate) fn tag(&self) -> &'static str {
+                match self {$(Stage::$name { .. } => stringify!($name),)*}
+            }
+        }
+
+        impl Keyed for Stage {
+            fn key(&self, h: &mut Fnv) {
+                h.tag(self.tag());
+                match self {$(
+                    Stage::$name $(($tb))? $({$($f),*})? => {
+                        $($tb.field(h);)?
+                        $($($f.field(h);)*)?
+                    }
+                )*}
+            }
+        }
+    };
+}
+
+crate::stages!(key_stages);
+
+impl Keyed for Mask {
+    fn key(&self, h: &mut Fnv) {
+        match self {
+            Mask::Causal => h.tag("Causal"),
+            Mask::Bidirectional => h.tag("Bidirectional"),
+            // The distance is a count.
+            Mask::Within(_) => h.tag("Within"),
+            Mask::Back(_) => h.tag("Back"),
+            Mask::Packed { causal } => {
+                h.tag("Packed");
+                causal.key(h);
+            }
+        }
+    }
+}
+
+impl Keyed for Select {
+    fn key(&self, h: &mut Fnv) {
+        match self {
+            Select::Gather => h.tag("Gather"),
+            Select::Take => h.tag("Take"),
+            Select::TopK { k: _ } => h.tag("TopK"),
+            Select::Balance {
+                experts: _,
+                extra: _,
+            } => h.tag("Balance"),
+        }
+    }
+}
+
+impl Keyed for View {
+    fn key(&self, h: &mut Fnv) {
+        match self {
+            View::Reshape(_) => h.tag("Reshape"),
+            View::Slice {
+                axis,
+                start: _,
+                len: _,
+            } => {
+                h.tag("Slice");
+                h.u32(*axis);
+            }
+            View::Permute(order) => {
+                h.tag("Permute");
+                h.u64(order.len() as u64);
+                order.iter().for_each(|axis| h.u32(*axis));
+            }
+            View::Expand { axis, to: _ } => {
+                h.tag("Expand");
+                h.u32(*axis);
+            }
+            View::Concat => h.tag("Concat"),
+        }
+    }
+}
+
+impl Keyed for Op {
+    fn key(&self, h: &mut Fnv) {
+        h.tag(self.tag());
+        match self {
+            // Ports, weights and kept rows are ids.
+            Op::Input { .. } | Op::Weight(_) | Op::Append(_) | Op::Matmul => {}
+            Op::Attend(a) => a.key(h),
+            Op::Delta(d) => d.key(h),
+            Op::Ssm(s) => s.key(h),
+            Op::Qsa(q) => q.key(h),
+            Op::Conv(c) => c.key(h),
+            Op::GroupIndex(g) => g.key(h),
+            Op::Hca(a) => a.key(h),
+            Op::Mask(m) => m.key(h),
+            Op::Row(Row(stages)) => stages.iter().for_each(|s| s.key(h)),
+            Op::Select(s) => s.key(h),
+            Op::View(v) => v.key(h),
+            Op::Cast(to) => to.key(h),
+            Op::Mean(axis) | Op::Mix(axis) => h.u32(*axis),
+        }
+    }
+}
+
+/// Hashes op kinds, wiring, ports and value places of `r`.
+pub fn body_hash(g: &Graph, r: &Region) -> u64 {
+    const SEED: u64 = 0xcbf2_9ce4_8422_2325;
+    let named = r.named.as_ref().expect("a named region");
+    let mut hashes = vec![0u64; (r.end.0 - r.start.0) as usize];
+    for i in r.start.0..r.end.0 {
+        let node = g.node(NodeId(i));
+        let mut h = Fnv(SEED);
+        node.op.key(&mut h);
+        for a in &node.args {
+            match r.inputs.iter().position(|p| p == a) {
+                Some(port) => {
+                    h.write(&[0]);
+                    h.tag(&named.inputs[port]);
+                }
+                None => {
+                    h.write(&[1]);
+                    h.u64(hashes[(a.0 - r.start.0) as usize]);
+                }
+            }
+        }
+        for v in &named.values {
+            if value_node(g, r, v) == Some(NodeId(i)) {
+                h.write(&[2]);
+                h.tag(&v.name);
+            }
+        }
+        hashes[(i - r.start.0) as usize] = h.0;
+    }
+    let mut all = Fnv(SEED);
+    for (name, o) in named.outputs.iter().zip(&r.outputs) {
+        all.tag(name);
+        all.u64(hashes[(o.0 - r.start.0) as usize]);
+    }
+    all.0
 }
 
 fn check_nesting(regions: &[Region]) -> Result<(), TypeError> {
@@ -239,6 +656,7 @@ fn carve(g: &Graph, nodes: &[NodeId], outputs: &[NodeId], keep: bool) -> Graph {
             end: NodeId(moved(&NodeId(r.end.0 - 1)).0 + 1),
             inputs: r.inputs.iter().map(moved).collect(),
             outputs: r.outputs.iter().map(moved).collect(),
+            named: r.named.clone(),
         });
     }
     let mut out_list: Vec<Output> = outputs

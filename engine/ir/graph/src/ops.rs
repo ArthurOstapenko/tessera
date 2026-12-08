@@ -50,6 +50,13 @@ macro_rules! ops {
         )*}
 
         impl Op {
+            /// The variant's name, whatever its position.
+            pub fn tag(&self) -> &'static str {
+                match self {$(
+                    Op::$name { .. } => stringify!($name),
+                )*}
+            }
+
             pub fn facts(&self) -> OpFacts {
                 match self {$(
                     Op::$name $(($tb))? $({$($f),*})? => {

@@ -8,7 +8,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::BTreeMap;
 use std::path::Path;
 use tessera_codegen::kept::{self, Layout};
-use tessera_graph::{DType, Graph, NodeId, Op, PathSeg, Region, layers, sums_ranks};
+use tessera_graph::{Composite, DType, Graph, NodeId, Op, PathSeg, Region, layers, sums_ranks};
 pub use tessera_registry::{
     KNOB_TABLES, Knob, KnobRead, KnobTable, Knobs, find_knob, knob_faults, knobs, register_knob,
 };
@@ -115,7 +115,9 @@ pub fn labels(g: &Graph) -> Vec<String> {
     for (k, i) in &layers {
         let layer = &g.regions[*i];
         set(layer, format!("layer.{k}"));
-        for r in g.regions.iter().filter(|r| inside(r, layer)) {
+        // Named composites keep their layer's label.
+        let named = |r: &Region| r.kind == Composite::Named;
+        for r in g.regions.iter().filter(|r| !named(r) && inside(r, layer)) {
             set(r, format!("layer.{k}.{}", kind(r)));
         }
     }

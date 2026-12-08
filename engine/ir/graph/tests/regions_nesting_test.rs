@@ -41,6 +41,7 @@ fn region(g: &Graph, kind: Composite, start: u32, end: u32, out: u32) -> Region 
         end,
         inputs: g.reads(start, end),
         outputs: vec![NodeId(out)],
+        named: None,
     }
 }
 

@@ -3,12 +3,14 @@
 // Linking these registers their lowering rules.
 use tessera_rules as _;
 
+mod composite;
 mod golden;
 mod gpu;
 mod resident;
 mod shard;
 mod step;
 
+pub use composite::{fused, swapped};
 pub use golden::{Case, Check, Compare, Golden, LOGITS, Reference, Tolerance, golden};
 pub use golden::{pulled, tensor, turn, unit};
 pub use gpu::gpu;
@@ -167,6 +169,13 @@ pub fn traces(spec: &Spec) {
     let marked = |kind| g.regions.iter().filter(|r| r.kind == kind).count();
     for &(kind, n) in spec.regions {
         assert_eq!(marked(kind), n, "{} {kind:?} regions", spec.name);
+    }
+    for want in tessera_composites::WANTS.iter() {
+        let named = g.regions.iter().filter_map(|r| r.named.as_ref());
+        if named.clone().any(|n| n.name == want.name) {
+            let lost = tessera_composites::unmet(want, &[&g]);
+            assert_eq!(lost, None, "{} composites", spec.name);
+        }
     }
     let all: usize = spec.regions.iter().map(|(_, n)| n).sum();
     assert_eq!(g.regions.len(), all, "{} regions", spec.name);

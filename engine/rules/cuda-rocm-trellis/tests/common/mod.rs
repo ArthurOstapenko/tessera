@@ -142,13 +142,9 @@ pub fn entries(plan: &Plan, keep: impl Fn(&str) -> bool) -> Vec<&'static str> {
 /// Wraps node `at` in a layer region of its own.
 #[allow(dead_code)]
 pub fn scope_node(g: &mut Graph, at: NodeId) {
-    g.regions.push(Region {
-        kind: Composite::Layer,
-        start: at,
-        end: NodeId(at.0 + 1),
-        inputs: g.nodes[at.0 as usize].args.clone(),
-        outputs: vec![at],
-    });
+    let (span, reads) = ([at, NodeId(at.0 + 1)], g.nodes[at.0 as usize].args.clone());
+    g.regions
+        .push(Region::new(Composite::Layer, span, reads, vec![at]));
 }
 
 /// A `layer.0` scope that sets `compute`.

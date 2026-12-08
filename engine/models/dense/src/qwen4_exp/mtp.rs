@@ -115,7 +115,7 @@ fn mtp_stepper_of<R: Routed>(c: &Config, host_embed: bool) -> Graph {
             .matmul(&w.fc_hidden);
         let hyper = h_proj.add(&e_proj);
         let [out] = m.composite(Composite::Layer, || {
-            let [mixed, inj] = w.attn_hc.pre(&hyper, &lead, c.hc_count, c.eps);
+            let [mixed, inj] = w.attn_hc.pre(&m, &hyper, &lead, c);
             let [attn_out] = m.composite(Composite::Attention, || {
                 let step = (
                     &k_kept,
@@ -127,7 +127,7 @@ fn mtp_stepper_of<R: Routed>(c: &Config, host_embed: bool) -> Graph {
                 [pass.full(&w.attn, &mixed, Some(step))]
             });
             let mid = hc_post(&hyper, &attn_out, &inj, &lead, HC);
-            let [mlp_in, mlp_inj] = w.mlp_hc.pre(&mid, &lead, c.hc_count, c.eps);
+            let [mlp_in, mlp_inj] = w.mlp_hc.pre(&m, &mid, &lead, c);
             let calib = CalibTaps::default();
             let [mlp_out] = m.composite(R::KIND, || [w.ffn.apply_calib(&m, c, &mlp_in, &calib)]);
             [hc_post(&mid, &mlp_out, &mlp_inj, &lead, HC)]

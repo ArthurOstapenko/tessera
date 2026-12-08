@@ -86,13 +86,12 @@ fn router_pin_graph() -> Graph {
                 node: NodeId(5),
             }],
         }],
-        regions: vec![Region {
-            kind: Composite::Moe,
-            start: NodeId(2),
-            end: NodeId(6),
-            inputs: vec![NodeId(0), NodeId(1)],
-            outputs: vec![NodeId(5)],
-        }],
+        regions: vec![Region::new(
+            Composite::Moe,
+            [NodeId(2), NodeId(6)],
+            vec![NodeId(0), NodeId(1)],
+            vec![NodeId(5)],
+        )],
     }
 }
 

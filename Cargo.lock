@@ -2340,6 +2340,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "tessera-composites"
+version = "0.1.0"
+dependencies = [
+ "scattered-collect",
+ "tessera-graph",
+ "tessera-lower",
+]
+
+[[package]]
 name = "tessera-cpu"
 version = "0.1.0"
 dependencies = [
@@ -2432,6 +2441,7 @@ name = "tessera-cuda-kernels"
 version = "0.1.0"
 dependencies = [
  "tessera-attention",
+ "tessera-composites",
  "tessera-device",
  "tessera-gpukit",
  "tessera-graph",
@@ -2970,6 +2980,7 @@ dependencies = [
 name = "tessera-metal-kernels"
 version = "0.1.0"
 dependencies = [
+ "tessera-composites",
  "tessera-graph",
  "tessera-interp",
  "tessera-kernels",
@@ -3115,6 +3126,7 @@ dependencies = [
  "tessera-chat",
  "tessera-checkpoint",
  "tessera-codegen",
+ "tessera-composites",
  "tessera-device-grid",
  "tessera-engine",
  "tessera-engine-settings",

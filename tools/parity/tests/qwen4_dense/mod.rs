@@ -2,7 +2,7 @@
 
 use tessera_models::qwen4_exp::{Config, DenseMlp, program, stepper};
 use tessera_parity::{DRIFT, Spec, Stepper, suite};
-use tessera_trace::Composite::{Attention, Layer, Mlp, Model};
+use tessera_trace::Composite::{Attention, Layer, Mlp, Model, Named};
 use tessera_trace::Graph;
 
 fn small() -> Graph {
@@ -23,7 +23,13 @@ const SPEC: Spec = Spec {
     name: "qwen4_dense",
     release,
     parameters: 30_342_556_160,
-    regions: &[(Attention, 64), (Layer, 64), (Mlp, 64), (Model, 1)],
+    regions: &[
+        (Attention, 64),
+        (Layer, 64),
+        (Mlp, 64),
+        (Model, 1),
+        (Named, 128),
+    ],
     small: Some(small),
     stepper: Some(STEPPER),
     files: &[],

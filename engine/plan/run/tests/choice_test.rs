@@ -450,6 +450,7 @@ fn sites_separate_layers() {
         end: NodeId(mm0.0 + 1),
         inputs: vec![x],
         outputs: vec![mm0],
+        named: None,
     });
     let w1 = push(Op::Weight(1), vec![], w_ty);
     let mm1 = push(Op::Matmul, vec![mm0, w1], x_ty.clone());
@@ -459,6 +460,7 @@ fn sites_separate_layers() {
         end: NodeId(mm1.0 + 1),
         inputs: vec![mm0],
         outputs: vec![mm1],
+        named: None,
     });
     g.entries.push(Entry {
         kind: EntryKind::Step,

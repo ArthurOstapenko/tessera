@@ -10,6 +10,7 @@ fn applies_and_shards_overlays() {
         end: NodeId(10),
         inputs: g.reads(NodeId(7), NodeId(10)),
         outputs: vec![NodeId(9)],
+        named: None,
     };
     g.regions.push(r);
     verify(&g).unwrap();

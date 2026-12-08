@@ -478,6 +478,7 @@ mod hc_mix {
             end: NodeId(id.0 + 1),
             inputs: g.nodes[at].args.clone(),
             outputs: vec![id],
+            named: None,
         });
         g
     }
@@ -507,6 +508,7 @@ mod hc_mix {
             bf16_hn: false,
             bf16_weights: true,
             max_rows: 2048,
+            inject_first: false,
         });
         let banned = [
             "cuda_hc_down_inject",

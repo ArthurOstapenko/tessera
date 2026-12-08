@@ -88,6 +88,7 @@ fn moe_coalesces_sums() {
         end,
         inputs: g.reads(start, end),
         outputs: vec![out],
+        named: None,
     });
     let res = push(
         &mut g,

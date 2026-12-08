@@ -54,6 +54,7 @@ fn with_regions(spans: &[Span]) -> Graph {
             end,
             inputs: g.reads(start, end),
             outputs: outputs.iter().copied().map(NodeId).collect(),
+            named: None,
         });
     }
     g
@@ -92,4 +93,41 @@ fn regions_seal() {
 fn numerics_only_on_reductions() {
     assert_eq!(mlp().nodes[7].numerics, Some(STRICT));
     NUMERICS.iter().for_each(numerics_case);
+}
+
+/// `mlp()`'s matmuls, named, around a conv of `dilation`.
+fn conv_region(dilation: u32) -> (Graph, Region) {
+    let mut g = with_regions(&[(7, 10, &[9])]);
+    g.nodes[8].op = Op::Conv(Conv {
+        dilation,
+        state: None,
+        tree: false,
+    });
+    let mut r = g.regions.pop().expect("one region");
+    let ports = [("h", NodeId(6)), ("up", NodeId(3)), ("down", NodeId(4))];
+    let values = [("dilation", NodeId(8))];
+    name_region(&g, &mut r, "probe", &ports, &["y"], &values).expect("a named region");
+    (g, r)
+}
+
+#[test]
+fn named_counts_stay_out() {
+    let (g, r) = conv_region(3);
+    assert_eq!(value(&g, &r, "dilation"), Ok(Number::Count(3)));
+    let (_, wide) = conv_region(5);
+    let body = r.named.unwrap().body;
+    assert_eq!(body, wide.named.unwrap().body);
+    assert_eq!(
+        body, 0x2b9d_e0fe_8b73_38d5,
+        "the hasher or its byte layout changed"
+    );
+}
+
+#[test]
+fn tags_stay() {
+    let why = "a renamed variant changes every listed body hash";
+    assert_eq!(Op::Matmul.tag(), "Matmul", "{why}");
+    assert_eq!(Op::Cast(DType::F32).tag(), "Cast", "{why}");
+    assert_eq!(Stage::Scale(1.0).tag(), "Scale", "{why}");
+    assert_eq!(Stage::Act(Act::Silu).tag(), "Act", "{why}");
 }

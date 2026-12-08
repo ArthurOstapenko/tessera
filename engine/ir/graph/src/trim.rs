@@ -2,7 +2,10 @@
 
 use crate::dims::{Dim, DimExpr, DimName, Shape};
 use crate::infer::{ErrorKind, infer};
-use crate::node::{Composite, EntryKind, Graph, Node, NodeId, Op, Port, Role, Select, View};
+use crate::node::{
+    Composite, EntryKind, Graph, Node, NodeId, Op, Port, Region, Role, Select, View,
+};
+use crate::regions::body_hash;
 use crate::types::{DType, TensorType};
 use crate::verify::{VerifyError, verify};
 use DimName::{Picks, Rows};
@@ -57,7 +60,8 @@ pub fn trim(g: &Graph, entry: usize) -> Result<Graph, VerifyError> {
     for (r, was) in regions.into_iter().zip(&g.regions) {
         let mut span = was.start.0 as usize..was.end.0 as usize;
         let whole = was.kind.block() || was.kind == Composite::Model;
-        if whole || !span.any(|i| need[i] == Need::Picked) {
+        let named = named_whole(&out, &r, &need[span.clone()]);
+        if whole || named || !span.any(|i| need[i] == Need::Picked) {
             out.regions.push(r);
         }
     }
@@ -70,6 +74,15 @@ pub fn trim(g: &Graph, entry: usize) -> Result<Graph, VerifyError> {
     retype(&mut out)?;
     verify(&out)?;
     Ok(out)
+}
+
+/// A named region whose nodes all moved to picked rows.
+fn named_whole(out: &Graph, r: &Region, need: &[Need]) -> bool {
+    let Some(named) = &r.named else {
+        return false;
+    };
+    let same = need.iter().all(|n| *n == Need::Picked);
+    same && r.inputs.len() == named.inputs.len() && body_hash(out, r) == named.body
 }
 
 fn earliest(was: &mut Option<usize>, at: usize) {

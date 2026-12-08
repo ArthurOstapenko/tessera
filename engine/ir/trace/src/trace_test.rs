@@ -119,6 +119,28 @@ fn composites_own_outputs() {
     });
 }
 
+/// Hashes a named cast to `to`. `value` names the cast.
+fn cast_body(to: DType, value: bool) -> u64 {
+    let m = model();
+    let ids = traced_ids(&m);
+    let [y] = m.named("probe", &[("x", &ids)], ["y"], || {
+        let y = ids.cast(to);
+        (
+            [y.clone()],
+            [("gain", y)].into_iter().filter(|_| value).collect(),
+        )
+    });
+    let g = m.finish([(Role::Logits, &y)]);
+    g.regions[0].named.as_ref().expect("a named region").body
+}
+
+#[test]
+#[should_panic(expected = "value `gain` points at a node without one constant")]
+fn named_bodies_checked() {
+    assert_ne!(cast_body(DType::F32, false), cast_body(DType::I32, false));
+    cast_body(DType::F32, true);
+}
+
 #[derive(Weights)]
 struct Grouped {
     #[shape(Hidden, (S0 + 1) * 2)]

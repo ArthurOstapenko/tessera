@@ -1,12 +1,11 @@
 //! Fused CUDA HyperConn pre-mix kernels: down+inject and up-mix.
 
-use crate::kit::{flag_bf16, flag_bytes, form_bf16, kernel_file, leaf_mm, plan_target};
+use crate::kit::{flag_bf16, flag_bytes, form_bf16, kernel_file, plan_target};
 use tessera_device::{Backend, needs};
-use tessera_graph::{Act, Op, Order, Stage};
+use tessera_graph::Order;
 use tessera_lower::form::{BF16_FORM, Load as Stored};
 use tessera_lower::{
-    Arg, Compute, Draft, GUESS, Kernel, Launch, Load, Needs, Ops, Shape, Step, T, Term, Tree,
-    load_key,
+    Arg, Compute, Draft, GUESS, Kernel, Launch, Load, Needs, Ops, Shape, Step, T, Tree, load_key,
 };
 
 mod up_mix;
@@ -18,7 +17,6 @@ const HC_STREAMS: usize = 4;
 const MIN_ROWS: usize = 32;
 const MAX_ROWS: usize = 1 << 24;
 const MAX_DIM: usize = 1 << 20;
-const MAX_DOWN_INJ_COLS: usize = 512;
 
 kernel_file! {
     file = "hc_mix.cu",
@@ -53,7 +51,7 @@ kernel_file! {
     ),
     launches = hc_di_launches,
     load = hc_di_load,
-    load_key = load_key((self.rows, self.k, self.n_dn, self.n_inj, self.flags, self.tune)),
+    load_key = load_key((self.rows, self.k, self.n_dn, self.n_inj, self.flags, self.down_main, self.tune)),
     pdl,
 )]
 struct HcDownInject {
@@ -66,7 +64,20 @@ struct HcDownInject {
     s2_inj: f32,
     /// Bitmask: bit0=hn_bf16, bit1=inj_bf16, bit2=down_bf16.
     flags: u8,
+    /// Whether the step's first output is the down rows.
+    down_main: bool,
     tune: base::Tune,
+}
+
+impl HcDownInject {
+    /// The flag bit of output `output`'s form.
+    fn out_bit(&self, output: usize) -> u8 {
+        if (output == 0) == self.down_main {
+            2
+        } else {
+            1
+        }
+    }
 }
 
 fn hc_di_accepts(k: &HcDownInject, i: usize, f: &dyn Stored) -> bool {
@@ -78,15 +89,11 @@ fn hc_di_accepts(k: &HcDownInject, i: usize, f: &dyn Stored) -> bool {
 }
 
 fn hc_di_emits(k: &HcDownInject, f: &dyn Stored) -> bool {
-    form_bf16(f) == Some(flag_bf16(k.flags, 1))
+    hc_di_emits_at(k, 0, f)
 }
 
 fn hc_di_emits_at(k: &HcDownInject, output: usize, f: &dyn Stored) -> bool {
-    match output {
-        0 => form_bf16(f) == Some(flag_bf16(k.flags, 1)),
-        1 => form_bf16(f) == Some(flag_bf16(k.flags, 2)),
-        _ => false,
-    }
+    output < 2 && form_bf16(f) == Some(flag_bf16(k.flags, k.out_bit(output)))
 }
 
 fn hc_di_launches(k: &HcDownInject, step: &Step) -> Vec<Launch> {
@@ -99,8 +106,8 @@ fn hc_di_launches(k: &HcDownInject, step: &Step) -> Vec<Launch> {
         step.read(0),
         step.read(1),
         step.read(2),
-        step.out_at(0),
-        step.out_at(1),
+        step.out_at(usize::from(k.down_main)),
+        step.out_at(usize::from(!k.down_main)),
         Arg::count(k.rows),
         Arg::count(k.k),
         Arg::count(k.n_dn),
@@ -136,24 +143,37 @@ fn hc_di_load(k: &HcDownInject, _: usize) -> Option<Load> {
     })
 }
 
-fn match_scaled_mm(tree: &Tree, at: T) -> Option<(T, T, usize, usize, usize, f32)> {
-    let sc = tree.node(at);
-    let Term::Stage(Stage::Scale(scale)) = sc.term else {
+tessera_composites::want! {
+    /// HyperConn down rows and inject gates of one input.
+    const DOWN_INJECT = "cuda_hc_down_inject" reads "hc_down_inject" {
+        inputs: ["x", "down", "inject"],
+        outputs: ["down", "inject"],
+        values: ["down_scale", "inject_scale", "inject_gain"],
+        bodies: [0x475b_f638_685d_629b],
+    }
+}
+
+/// Rows, width and depth of `x` by BF16 leaf `w`.
+fn sizes(tree: &Tree, x: T, w: T, at: T) -> Option<[usize; 3]> {
+    if !tree.leaf(w) || tree.node(w).form.name() != BF16_FORM.name() {
+        return None;
+    }
+    let [n, k] = tree.node(w).shape[..] else {
         return None;
     };
-    let mat_id = sc.args[0];
-    if tree.root(mat_id) || tree.node(mat_id).term != Term::Op(Op::Matmul) {
+    if n == 0 || k == 0 || k > MAX_DIM || !k.is_multiple_of(32) {
         return None;
     }
-    let limits = |n: usize, k: usize| n != 0 && k != 0 && k <= MAX_DIM && k.is_multiple_of(32);
-    let m = leaf_mm(tree, mat_id, at, limits)?;
-    if !m.x_bf16 && tree.compute_at(mat_id) != Compute::Bf16 {
+    if tree.node(x).shape.last() != Some(&k) || tree.node(at).shape.last() != Some(&n) {
         return None;
     }
-    if !(MIN_ROWS..=MAX_ROWS).contains(&m.rows) || tree.elements(at) != m.rows * m.n {
+    let total_x = tree.elements(x);
+    if !total_x.is_multiple_of(k) {
         return None;
     }
-    Some((m.x, m.w, m.rows, m.n, m.k, scale))
+    let rows = total_x / k;
+    let fits = (MIN_ROWS..=MAX_ROWS).contains(&rows) && tree.elements(at) == rows * n;
+    fits.then_some([rows, n, k])
 }
 
 fn check_hc_down_inject(
@@ -161,76 +181,49 @@ fn check_hc_down_inject(
     at: T,
     port: &'static base::Port,
 ) -> Option<Result<Vec<Draft>, String>> {
-    let node = tree.node(at);
-    let Term::Stage(Stage::Scale(s2_inj)) = node.term else {
+    let tessera_composites::Named {
+        inputs: [x, w_dn, w_inj],
+        outputs: [down, inject],
+        values: [s1_dn, s1_inj, s2_inj],
+        counts: [],
+        compute,
+    } = tessera_composites::Named::find(tree, at, &DOWN_INJECT)?;
+    let hn_bf16 = form_bf16(tree.node(x).form)?;
+    if !hn_bf16 && compute != Some(Compute::Bf16) {
         return None;
+    }
+    let [rows, n_dn, k] = sizes(tree, x, w_dn, down)?;
+    let [_, n_inj, k_inj] = sizes(tree, x, w_inj, inject)?;
+    let (dn_bf16, inj_bf16) = (
+        form_bf16(tree.node(down).form)?,
+        form_bf16(tree.node(inject).form)?,
+    );
+    let down_main = down == at;
+    let (main, other) = if down_main {
+        (n_dn, (inject, rows * n_inj))
+    } else {
+        (n_inj, (down, rows * n_dn))
     };
-    let inj_bf16 = form_bf16(node.form)?;
-    let sig_id = node.args[0];
-    if tree.root(sig_id) {
+    if n_dn < 32
+        || n_inj > 64
+        || k != k_inj
+        || u32::try_from(n_dn + n_inj).is_err()
+        || tree.outputs.iter().any(|(o, _)| *o == other.0)
+    {
         return None;
     }
-    let sig = tree.node(sig_id);
-    if sig.term != Term::Stage(Stage::Act(Act::Sigmoid)) {
-        return None;
-    }
-    let sc_inj_id = sig.args[0];
-    if tree.root(sc_inj_id) {
-        return None;
-    }
-    let (hn_id, w_inj_id, rows, n_inj, k, s1_inj) = match_scaled_mm(tree, sc_inj_id)?;
-    if n_inj > 64 || tree.elements(at) != rows * n_inj {
-        return None;
-    }
-    let hn_bf16 = form_bf16(tree.node(hn_id).form)?;
-
-    for i in ((hn_id.0 + 1)..at.0).rev() {
-        let down_id = T(i);
-        let dnode = tree.node(down_id);
-        if dnode.term != Term::Stage(Stage::Act(Act::Silu)) {
-            continue;
-        }
-        let Some(dn_bf16) = form_bf16(dnode.form) else {
-            continue;
-        };
-        let sc_dn_id = dnode.args[0];
-        if tree.root(sc_dn_id) {
-            continue;
-        }
-        let Some((dx, w_dn_id, drows, n_dn, dk, s1_dn)) = match_scaled_mm(tree, sc_dn_id) else {
-            continue;
-        };
-        if dx != hn_id
-            || drows != rows
-            || dk != k
-            || n_dn < 32
-            || n_dn + n_inj > MAX_DOWN_INJ_COLS
-            || tree.elements(down_id) != rows * n_dn
-        {
-            continue;
-        }
-        if tree.outputs.iter().any(|(o, _)| *o == down_id)
-            || ((down_id.0 + 1)..at.0)
-                .map(T)
-                .any(|u| tree.node(u).args.contains(&down_id))
-        {
-            continue;
-        }
-        let flags = u8::from(hn_bf16) | (u8::from(inj_bf16) << 1) | (u8::from(dn_bf16) << 2);
-        let kernel = HcDownInject {
-            rows,
-            k,
-            n_dn,
-            n_inj,
-            s1_dn,
-            s1_inj,
-            s2_inj,
-            flags,
-            tune: port.tune(&tree.knobs, &plan_target(tree, rows)),
-        };
-        let draft =
-            Draft::new(kernel, [hn_id, w_dn_id, w_inj_id], rows * n_inj).also(down_id, rows * n_dn);
-        return Some(Ok(vec![draft]));
-    }
-    None
+    let kernel = HcDownInject {
+        rows,
+        k,
+        n_dn,
+        n_inj,
+        s1_dn,
+        s1_inj,
+        s2_inj,
+        flags: u8::from(hn_bf16) | (u8::from(inj_bf16) << 1) | (u8::from(dn_bf16) << 2),
+        down_main,
+        tune: port.tune(&tree.knobs, &plan_target(tree, rows)),
+    };
+    let draft = Draft::new(kernel, [x, w_dn, w_inj], rows * main).also(other.0, other.1);
+    Some(Ok(vec![draft]))
 }
