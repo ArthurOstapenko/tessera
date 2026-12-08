@@ -13,6 +13,8 @@ fn views_gates_non_views() {
     assert!(!views(&args(&["tune", "-h"])));
     assert!(!views(&args(&["teleport", "--host", "a@h", "models"])));
     assert!(views(&args(&["teleport", "a@h"])));
+    assert!(views(&args(&["transcribe", "a.wav"])));
+    assert!(!views(&args(&["transcribe", "a.wav", "--format", "json"])));
     assert!(views(&args(&[])));
     assert!(views(&args(&["task", "ask", "hi"])));
 }

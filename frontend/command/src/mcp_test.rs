@@ -39,6 +39,7 @@ fn answers_the_protocol() {
             "recipe",
             "size",
             "teleport",
+            "transcribe",
             "tune",
             "ask",
             "embed",

@@ -20,10 +20,11 @@ use symphonia::core::probe::Hint;
 use tessera_engine::Tensor;
 use tessera_engine::nemotron_transcribe::dsp::{hz_to_mel, mel_to_hz};
 
-#[cfg(test)]
-use diarize::format_diarize;
-pub use diarize::{AudioBody, handle_diarize};
-use diarize::{AudioForm, parse_form, run_diarize};
+pub use diarize::{
+    AudioBody, AudioForm, AudioOutcome, DiarizeMode, format_diarize, format_plain, handle_diarize,
+    run_audio,
+};
+use diarize::{parse_form, run_diarize};
 pub use tower::AudioTower;
 
 const SAMPLE_RATE: u32 = 16_000;
@@ -681,7 +682,7 @@ pub(crate) struct FormPart<'a> {
 }
 
 /// Lowercase file extension extracted from an upload filename.
-pub(crate) fn file_ext(filename: Option<&str>) -> Option<String> {
+pub fn file_ext(filename: Option<&str>) -> Option<String> {
     let (_, ext) = filename?.rsplit_once('.')?;
     (!ext.is_empty()).then(|| ext.to_ascii_lowercase())
 }
@@ -800,7 +801,7 @@ fn parse_asr_output(raw: &str, forced: Option<&str>) -> (Option<String>, String)
 }
 
 /// Result of transcribing an audio clip.
-pub(crate) struct Transcription {
+pub struct Transcription {
     pub text: String,
     pub language: Option<String>,
     pub duration: f64,
@@ -813,6 +814,14 @@ pub struct TranscribeError {
     pub message: String,
     pub field: Option<&'static str>,
 }
+
+impl std::fmt::Display for TranscribeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for TranscribeError {}
 
 impl TranscribeError {
     pub(crate) fn bad(message: impl Into<String>, field: &'static str) -> Self {
@@ -934,34 +943,6 @@ pub fn handle_transcribe(
         return run_diarize(model, &form, fmt);
     }
     let out = transcribe_audio(model, &form)?;
-    let lang = out.language.unwrap_or_default();
     let fmt = form.response_format.as_deref().unwrap_or("json");
-    match fmt {
-        "text" => Ok(AudioBody {
-            content_type: "text/plain; charset=utf-8",
-            bytes: out.text.into_bytes(),
-        }),
-        "verbose_json" => {
-            let v = serde_json::json!({
-                "task": "transcribe",
-                "language": lang,
-                "duration": out.duration,
-                "text": out.text,
-            });
-            Ok(AudioBody {
-                content_type: "application/json",
-                bytes: v.to_string().into_bytes(),
-            })
-        }
-        "json" => Ok(AudioBody {
-            content_type: "application/json",
-            bytes: serde_json::json!({ "text": out.text })
-                .to_string()
-                .into_bytes(),
-        }),
-        other => Err(TranscribeError::bad(
-            format!("unsupported response_format: {other}"),
-            "response_format",
-        )),
-    }
+    format_plain(&out, fmt)
 }

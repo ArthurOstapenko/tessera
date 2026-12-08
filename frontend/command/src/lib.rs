@@ -34,6 +34,7 @@ mod task;
 mod teleport;
 #[cfg(test)]
 mod teleport_test;
+mod transcribe;
 mod tune;
 mod version;
 
@@ -80,6 +81,9 @@ fn views(given: &[String]) -> bool {
         return false;
     }
     if verb == "tune" && args.iter().any(|a| a == "--json") {
+        return false;
+    }
+    if verb == "transcribe" && !transcribe::uses_views(&args[1..]) {
         return false;
     }
     !matches!(verb.as_str(), "mcp" | "recipe" | "-h" | "--help" | "help")

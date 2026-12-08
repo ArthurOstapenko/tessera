@@ -1,11 +1,15 @@
 //! Multipart parsing, dispatch, and formatting for speaker diarization.
 
-use super::{TranscribeError, decode_pcm, file_ext, multipart_parts, trim_field};
+use super::{
+    TranscribeError, Transcription, decode_pcm, file_ext, multipart_parts, transcribe_audio,
+    trim_field,
+};
 use crate::api::{Diarization, DiarizeRequest, Model, Refused};
 use serde::Serialize;
 
-/// Parsed multipart audio transcription or diarization fields.
-pub(crate) struct AudioForm {
+/// Parsed audio transcription or diarization request fields.
+#[derive(Default)]
+pub struct AudioForm {
     pub file: Vec<u8>,
     pub filename: Option<String>,
     pub ext: Option<String>,
@@ -17,6 +21,23 @@ pub(crate) struct AudioForm {
     pub temperature: f32,
     pub timestamps: bool,
     pub diarize: bool,
+}
+
+/// Controls whether transcription runs speaker diarization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiarizeMode {
+    /// Diarize when supported, else fall back to plain ASR.
+    Auto,
+    /// Require speaker diarization and fail if unsupported.
+    Require,
+    /// Skip diarization even when the model supports it.
+    Off,
+}
+
+/// Output from [`run_audio`], either diarized or plain text.
+pub enum AudioOutcome {
+    Diarized(Diarization),
+    Plain(Transcription),
 }
 
 /// Rendered HTTP body for one audio response.
@@ -189,11 +210,11 @@ pub(crate) fn parse_form(content_type: &str, body: &[u8]) -> Result<AudioForm, T
 }
 
 /// Decodes audio and runs the model's speaker diarizer.
-pub(crate) fn run_diarize(
+pub(crate) fn diarize_audio(
     model: &Model,
     form: &AudioForm,
     format: &str,
-) -> Result<AudioBody, TranscribeError> {
+) -> Result<Diarization, TranscribeError> {
     let diarizer = model
         .diarize
         .as_ref()
@@ -213,13 +234,50 @@ pub(crate) fn run_diarize(
         temperature: form.temperature,
         timestamps: form.timestamps,
     };
-    let out = diarizer
+    diarizer
         .diarize(&req)
         .map_err(|e| match e.downcast_ref::<Refused>() {
             Some(r) => TranscribeError::bad(r.0.clone(), r.1),
             None => TranscribeError::err(500, e.to_string()),
-        })?;
+        })
+}
+
+/// Decodes, diarizes, and formats an audio request.
+pub(crate) fn run_diarize(
+    model: &Model,
+    form: &AudioForm,
+    format: &str,
+) -> Result<AudioBody, TranscribeError> {
+    let out = diarize_audio(model, form, format)?;
     format_diarize(&out, format, &model.info.name, form.filename.as_deref())
+}
+
+/// Runs diarized or plain transcription based on `mode`.
+pub fn run_audio(
+    model: &Model,
+    form: &AudioForm,
+    mode: DiarizeMode,
+    format: &str,
+) -> Result<AudioOutcome, TranscribeError> {
+    check_format(format)?;
+    validate_form(form)?;
+    let use_diarize = match mode {
+        DiarizeMode::Require => true,
+        DiarizeMode::Off => false,
+        DiarizeMode::Auto => model.diarize.is_some(),
+    };
+    if use_diarize {
+        return diarize_audio(model, form, format).map(AudioOutcome::Diarized);
+    }
+    if matches!(format, "diarized_json" | "rttm") {
+        let msg = match mode {
+            DiarizeMode::Off => format!("format {format} requires diarization"),
+            DiarizeMode::Auto => format!("format {format} requires a diarizing model"),
+            DiarizeMode::Require => unreachable!(),
+        };
+        return Err(TranscribeError::bad(msg, "response_format"));
+    }
+    transcribe_audio(model, form).map(AudioOutcome::Plain)
 }
 
 #[derive(Serialize)]
@@ -335,8 +393,41 @@ fn format_openai(out: &Diarization) -> Result<Vec<u8>, TranscribeError> {
         .map_err(|e| TranscribeError::err(500, format!("encode diarization: {e}")))
 }
 
+/// Formats a plain transcription result into a response body.
+pub fn format_plain(out: &Transcription, format: &str) -> Result<AudioBody, TranscribeError> {
+    let lang = out.language.as_deref().unwrap_or_default();
+    match format {
+        "text" => Ok(AudioBody {
+            content_type: "text/plain; charset=utf-8",
+            bytes: out.text.as_bytes().to_vec(),
+        }),
+        "verbose_json" => {
+            let v = serde_json::json!({
+                "task": "transcribe",
+                "language": lang,
+                "duration": out.duration,
+                "text": out.text,
+            });
+            Ok(AudioBody {
+                content_type: "application/json",
+                bytes: v.to_string().into_bytes(),
+            })
+        }
+        "json" => Ok(AudioBody {
+            content_type: "application/json",
+            bytes: serde_json::json!({ "text": out.text })
+                .to_string()
+                .into_bytes(),
+        }),
+        other => Err(TranscribeError::bad(
+            format!("unsupported response_format: {other}"),
+            "response_format",
+        )),
+    }
+}
+
 /// Formats a diarization result into an HTTP response body.
-pub(crate) fn format_diarize(
+pub fn format_diarize(
     out: &Diarization,
     format: &str,
     model: &str,
