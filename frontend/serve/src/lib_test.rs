@@ -70,6 +70,7 @@ fn health_waits() {
     assert_eq!(loading["error"]["type"], "unavailable_error");
     let (status, _) = call(&empty, "/v1/completions", Some(json!({"prompt": "a"})));
     assert_eq!(status, 503);
+    assert_eq!(call(&empty, "/v1/diarize", Some(json!({}))).0, 503);
     let slot = loaded(&Arc::new(MockGenerator::default()), false);
     assert_eq!(json(&slot, "/ping", None).1, json!({"status": "ok"}));
     let (_, version) = json(&slot, "/version", None);
@@ -101,6 +102,7 @@ fn small_routes() {
     );
     assert_eq!(embedded["data"][1]["embedding"], json!([3.0]));
     assert_eq!(embedded["usage"]["prompt_tokens"], 2);
+    assert_eq!(call(&slot, "/v1/diarize", Some(json!({}))).0, 404);
 }
 
 #[test]
@@ -113,6 +115,7 @@ fn metrics_text() {
     assert!(has("# TYPE tessera:requests_running gauge"));
     assert!(has("# TYPE tessera:http_connections_open gauge"));
     assert!(has("# TYPE tessera:completion_requests_total counter"));
+    assert!(has("# TYPE tessera:diarize_requests_total counter"));
     assert!(has("# TYPE tessera:spec_verify_steps_total counter"));
     assert!(has("# TYPE tessera:spec_draft_tokens_total counter"));
     assert!(has("# TYPE tessera:spec_accepted_tokens_total counter"));

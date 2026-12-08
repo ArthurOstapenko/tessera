@@ -304,6 +304,12 @@ fn card(m: &Model, turns: Option<&Turns>) -> Value {
         out["audio"] = true.into();
         out["audio_model"] = am.into();
     }
+    if let Some(d) = m.diarize.as_deref() {
+        out["diarize"] = true.into();
+        if let Some(dm) = d.diarizer_model() {
+            out["diarizer_model"] = dm.into();
+        }
+    }
     if let Some(seat) = turns.and_then(|t| t.status(&m.info.name)) {
         out["resident"] = seat.resident.into();
         out["bytes"] = seat.bytes.into();

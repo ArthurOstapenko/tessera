@@ -451,6 +451,64 @@ pub trait GenerateImage: Send + Sync {
     -> Result<Vec<Image>, Error>;
 }
 
+/// Input to a speaker diarization model.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DiarizeRequest {
+    pub pcm_16k: Vec<f32>,
+    pub duration: f64,
+    pub language: Option<String>,
+    pub prompt: Option<String>,
+    pub min_speakers: Option<usize>,
+    pub max_speakers: Option<usize>,
+    pub response_format: String,
+    pub temperature: f32,
+    pub timestamps: bool,
+}
+
+/// One timestamped word with optional speaker label.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct WordTimestamp {
+    pub word: String,
+    pub start: f64,
+    pub end: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speaker: Option<String>,
+}
+
+/// One speaker turn with optional text and word times.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SpeakerSegment {
+    pub speaker: String,
+    pub start: f64,
+    pub end: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub words: Option<Vec<WordTimestamp>>,
+}
+
+/// Result of diarizing an audio clip.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Diarization {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    pub duration: f64,
+    pub speakers: Vec<String>,
+    pub segments: Vec<SpeakerSegment>,
+}
+
+/// Segments audio by speaker, with optional transcription.
+pub trait Diarize: Send + Sync {
+    fn diarize(&self, req: &DiarizeRequest) -> Result<Diarization, Error>;
+
+    /// Diarizer identifier advertised on `/v1/models`, when attached.
+    fn diarizer_model(&self) -> Option<&'static str> {
+        None
+    }
+}
+
 /// Reads and changes a running model's recipe, as JSON.
 pub trait Tune: Send + Sync {
     /// The choices a recipe can make here.
@@ -614,6 +672,7 @@ pub struct Model {
     pub embed: Option<Arc<dyn Embed>>,
     pub image: Option<Arc<dyn GenerateImage>>,
     pub score: Option<Arc<dyn Score>>,
+    pub diarize: Option<Arc<dyn Diarize>>,
     /// Unknown request fields refuse the request. Else they warn.
     pub strict: bool,
     /// Counts requests that ask for a profile, when enabled.
