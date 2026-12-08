@@ -125,16 +125,14 @@ fn kimi_k31_ep_scales() {
             .ty
             .placement
     };
-    for (experts, ranks, want_p) in [
-        (8u64, 2usize, Placement::split(0)),
-        (
-            14,
-            6,
-            Placement::Split {
-                axis: 0,
-                groups: 14,
-            },
-        ),
+    let ep14 = Placement::Split {
+        axis: 0,
+        groups: 14,
+    };
+    for (experts, ranks, moe, want_p) in [
+        (8u64, 2usize, MoeShard::Ep, Placement::split(0)),
+        (14, 6, MoeShard::Ep, ep14),
+        (14, 6, MoeShard::EpBal(1), Placement::Overlap { extra: 1 }),
     ] {
         let mut cfg = kimi_k31::Config::kimi_k31_small();
         cfg.experts = experts;
@@ -142,14 +140,14 @@ fn kimi_k31_ep_scales() {
         let w = weights(&g, &mut Noise(3100 + experts));
         let want = run(&g, &w, 0, &[toks.clone(), pos.clone()]).unwrap();
         let parts = Parts::even(ranks);
-        let sh = shard_mode(&g, &parts, &|_, _, _, _| true, MoeShard::Ep).unwrap();
+        let sh = shard_mode(&g, &parts, &|_, _, _, _| true, moe).unwrap();
         assert_eq!(place(&sh.graph, "embed"), Placement::Replicated);
         for s in ["gate_su", "gate_sv", "up_su", "up_sv", "down_su", "down_sv"] {
             assert_eq!(place(&sh.graph, &format!("layers.1.moe.{s}")), want_p);
         }
         let got = run_parts(&sh.graph, &w, 0, &[toks.clone(), pos.clone()], &parts).unwrap();
         let diff = max_abs_diff(got[0].floats().unwrap(), want[0].floats().unwrap());
-        assert!(diff < 1e-4, "kimi_k31 ep ranks={ranks} diff={diff:.3e}");
+        assert!(diff < 1e-4, "{moe:?} r={ranks} diff={diff:.3e}");
     }
     let mut gcfg = kimi_k31::Config::kimi_k31_small();
     gcfg.stack.ffn = 512;

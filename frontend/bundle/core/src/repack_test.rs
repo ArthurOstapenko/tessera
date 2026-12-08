@@ -98,12 +98,17 @@ fn assert_sharded(b: &Bundle, parts: &Parts, moe: MoeShard, paths: &[&[PathSeg]]
     let kind = |p: Placement| match p {
         Placement::Split { axis, .. } => (1, axis, 0),
         Placement::Group { axis, tp, .. } => (2, axis, tp),
+        Placement::Overlap { extra } => (3, extra, 0),
         _ => (0, 0, 0),
     };
     for path in paths {
         let bw = base.graph.weights.iter().find(|w| w.path == *path).unwrap();
         let w = sh.graph.weights.iter().find(|w| w.path == *path).unwrap();
         assert_ne!(w.ty.placement, Placement::Replicated, "path={path:?}");
+        if let MoeShard::EpBal(extra) = moe {
+            let ov = Placement::Overlap { extra };
+            assert_eq!((bw.ty.placement, w.ty.placement), (ov, ov), "{path:?}");
+        }
         assert_eq!(kind(w.ty.placement), kind(bw.ty.placement), "path={path:?}");
     }
 }
@@ -291,6 +296,7 @@ fn repacks_moe_modes() {
     );
     for (ffn, exp, r, moe, wg, wd) in [
         (512, 4, 4, MoeShard::Ep, "mxfp8", "mxfp8"),
+        (512, 14, 6, MoeShard::EpBal(1), "mxfp8", "mxfp8"),
         (512, 4, 4, MoeShard::Grid(2), "mxfp8", "mxfp8"),
         (1088, 4, 4, MoeShard::Tp, "mxfp8", "bf16"),
         (1600, 4, 6, MoeShard::Tp, "mxfp8", "mxfp8"),

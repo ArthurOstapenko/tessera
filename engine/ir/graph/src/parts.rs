@@ -104,20 +104,16 @@ impl Parts {
     pub fn overlap_part(&self, whole: usize, extra: u32, rank: usize) -> Option<(usize, usize)> {
         let ranks = self.ranks();
         let extra = extra as usize;
-        if ranks < 2
-            || rank >= ranks
-            || !self.is_even()
-            || extra == 0
-            || !whole.is_multiple_of(ranks)
-        {
+        if ranks < 2 || rank >= ranks || !self.is_even() || extra == 0 {
             return None;
         }
-        let count = whole / ranks + extra;
-        if count > whole || (ranks > 2 && count > (2 * whole) / (ranks + 1)) {
+        let count = whole.div_ceil(ranks).checked_add(extra)?;
+        let cap = (2 * whole as u128 / (ranks as u128 + 1)) as usize;
+        if count > whole || (ranks > 2 && count > cap) {
             return None;
         }
         let span = whole - count;
-        let start = |r: usize| r * span / (ranks - 1);
+        let start = |r: usize| (r as u128 * span as u128 / (ranks - 1) as u128) as usize;
         for r in 0..ranks.saturating_sub(2) {
             if start(r + 2) < start(r) + count {
                 return None;

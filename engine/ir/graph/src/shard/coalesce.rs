@@ -1,6 +1,8 @@
 //! Coalesces two independent MoE `AllReduce` sums into one.
 
-use crate::dims::{DimExpr, Shape};
+use super::Fit;
+use crate::dims::{Dim, DimExpr, Shape};
+use crate::infer::{poly, same};
 use crate::node::{Composite, Graph, Node, NodeId, Op, Region, Row, View};
 use crate::stages::Stage;
 use crate::types::{DType, Placement, TensorType};
@@ -372,4 +374,88 @@ pub(super) fn coalesce_moe_sums(g: &Graph, ranks: usize) -> Graph {
         }
     }
     g
+}
+
+/// Strips identity reshapes from a routing-id node.
+pub(super) fn canon_ids(g: &Graph, mut id: NodeId) -> NodeId {
+    while let Op::View(View::Reshape(_)) = &g.node(id).op {
+        let a = g.node(id).args[0];
+        let (src, dst) = (&g.node(a).ty.shape.0, &g.node(id).ty.shape.0);
+        if src.len() != dst.len()
+            || !(0..src.len()).all(|k| same(&g.dims, &src[k], &dst[k]).unwrap_or(false))
+        {
+            break;
+        }
+        id = a;
+    }
+    id
+}
+
+/// Upper bound of `e` using checked arithmetic.
+pub(super) fn checked_max_dim(dims: &[Dim], e: &DimExpr) -> Option<u64> {
+    match e {
+        DimExpr::Const(c) => Some(*c),
+        DimExpr::Dim(name) => dims.iter().find(|d| d.name == *name).map(|d| d.size.max()),
+        DimExpr::Add(a, b) => checked_max_dim(dims, a)?.checked_add(checked_max_dim(dims, b)?),
+        DimExpr::Mul(a, b) => checked_max_dim(dims, a)?.checked_mul(checked_max_dim(dims, b)?),
+    }
+}
+
+/// Validates an overlap-placed weight against `fit`.
+pub(super) fn overlap_misfit(g: &Graph, n: &Node, extra: u32, fit: &Fit) -> Option<String> {
+    let shape = &n.ty.shape;
+    let whole = poly(&g.dims, &shape.0[0]).ok()?.as_const()? as usize;
+    let ranks = fit.parts.ranks();
+    let bad = || {
+        format!(
+            "overlap extra {extra} does not fit {whole} over {:?}",
+            fit.parts.0
+        )
+    };
+    if ranks < 2 {
+        return Some(bad());
+    }
+    let wins: Option<Vec<_>> = (0..ranks)
+        .map(|r| fit.parts.overlap_part(whole, extra, r))
+        .collect();
+    let Some(wins) = wins else { return Some(bad()) };
+    let Op::Weight(w) = n.op else { return None };
+    let sizes = shape
+        .0
+        .iter()
+        .map(|d| poly(&g.dims, d).ok()?.as_const().map(|s| s as usize))
+        .collect::<Option<Vec<_>>>()?;
+    for (first, count) in wins {
+        if !(fit.shares)(w, &sizes, 0, first) || !(fit.shares)(w, &sizes, 0, count) {
+            return Some(format!(
+                "overlap axis 0 of {shape} slice ({first}, {count}) cuts its form's blocks"
+            ));
+        }
+    }
+    None
+}
+
+/// Whether `fit` accepts sharding rank-2 scale weight `w` with `place`.
+pub(super) fn scale_fits(g: &Graph, w: u32, place: Placement, fit: &Fit) -> bool {
+    let Placement::Overlap { extra } = place else {
+        return true;
+    };
+    let Some(sizes) = g.weights[w as usize]
+        .ty
+        .shape
+        .0
+        .iter()
+        .map(|d| poly(&g.dims, d).ok()?.as_const().map(|v| v as usize))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return false;
+    };
+    fit.parts.ranks() >= 2
+        && (0..fit.parts.ranks()).all(|r| {
+            fit.parts
+                .overlap_part(sizes[0], extra, r)
+                .is_some_and(|(f, c)| {
+                    (f == 0 || (fit.shares)(w, &sizes, 0, f)) && (fit.shares)(w, &sizes, 0, c)
+                })
+        })
 }

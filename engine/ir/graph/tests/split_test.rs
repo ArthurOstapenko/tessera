@@ -387,3 +387,30 @@ fn cached_ops_keep() {
     );
     assert!(gi(Some(0), Some(1)).keeps() && gi(Some(0), Some(1)).recurrent());
 }
+
+#[test]
+fn overlap_part_windows() {
+    let (p4, p6) = (Parts::even(4), Parts::even(6));
+    assert_eq!(p4.overlap_part(16, 2, 1), Some((3, 6)));
+    for bad in [
+        p4.overlap_part(16, 3, 0),
+        p6.overlap_part(896, 107, 0),
+        p6.overlap_part(13, 1, 0),
+        p6.overlap_part(0, 1, 0),
+        Parts(vec![2, 1]).overlap_part(12, 1, 0),
+    ] {
+        assert!(bad.is_none());
+    }
+    for (whole, extra, want) in [(896, 16, 166), (896, 24, 174), (896, 106, 256), (14, 1, 4)] {
+        let ws: Vec<_> = (0..6)
+            .map(|r| p6.overlap_part(whole, extra, r).unwrap())
+            .collect();
+        assert_eq!((ws[0].0, ws[5].0 + ws[5].1), (0, whole));
+        assert!(ws.iter().all(|&(_, c)| c == want));
+        assert!(
+            ws.windows(2)
+                .all(|w| w[0].0 + w[0].1 >= w[1].0 + extra as usize)
+        );
+        assert!(ws.windows(3).all(|w| w[2].0 >= w[0].0 + w[0].1));
+    }
+}

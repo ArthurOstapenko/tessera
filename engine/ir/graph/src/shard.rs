@@ -6,11 +6,10 @@ mod coalesce_test;
 mod ragged;
 mod summed_k;
 
-use coalesce::coalesce_moe_sums as coalesce_pass;
+use coalesce::{canon_ids, coalesce_moe_sums as coalesce_pass, overlap_misfit, scale_fits};
 use ragged::{
-    axis_misfit, claimed_weights, fits_ep_weight, meets_min, only_gathers, outer_misfit,
-    overlap_misfit, route_overlap, same_axis0, split_coupled_tx, split_ep_scales, sum_weight_tx,
-    try_ragged,
+    axis_misfit, claimed_weights, fits_ep_weight, meets_min, only_gathers, outer_misfit, route_ep,
+    route_overlap, same_axis0, split_coupled_tx, split_ep_scales, sum_weight_tx, try_ragged,
 };
 use summed_k::{
     Tx, adopt_tx, count_uses, is_typed, leave_region, merge, retype_tx, settle_tx, split_summed_k,
@@ -105,17 +104,8 @@ pub fn shard_mode(
         let moved = |n: NodeId| tx.moved(n);
         let (head_in, id) = (moved(head_in), moved(id));
         let res = settle_tx(&mut out, &mut tx, split_res, Some(head_in), fast);
-        if adopt_tx(
-            &mut out,
-            &mut uses,
-            tx,
-            res,
-            fit,
-            0,
-            Some(&mut whole),
-            fast,
-            base_clean,
-        ) {
+        let w = Some(&mut whole);
+        if adopt_tx(&mut out, &mut uses, tx, res, fit, 0, w, fast, base_clean) {
             fast = true;
             base_clean = true;
             at = id.0 as usize + 2;
@@ -149,16 +139,14 @@ pub fn shard_mode(
         }
     }
     if let MoeShard::EpBal(extra) = moe {
-        let bal = route_overlap(&out, extra, fit.parts);
+        let bal = route_overlap(&out, extra, fit);
         if adopt(&mut out, bal, fit, 0, None) {
-            fast = true;
-            base_clean = true;
+            (fast, base_clean) = (true, true);
         }
     }
-    let routed = settle(route(&out), &out, None);
+    let routed = settle(route_ep(&out, fit), &out, None);
     if adopt(&mut out, routed, fit, 0, Some(&mut whole)) {
-        fast = true;
-        base_clean = true;
+        (fast, base_clean) = (true, true);
     }
     split_summed_k(&mut out, fit, fast, base_clean);
     gather(&mut out, fit, &mut whole);
@@ -603,43 +591,57 @@ fn split_moe_tx(
     Some((tx, res))
 }
 
-/// Every gathered set split by matrix, each mix summed back.
-fn route(g: &Graph) -> Graph {
-    let mut out = g.clone();
-    let mut changed = false;
-    for i in 0..g.nodes.len() {
-        if let Some(w) = gathered(g, NodeId(i as u32), 3) {
-            out.weights[w as usize].ty.placement = Placement::split(0);
-            changed = true;
-        }
-    }
-    if !changed {
-        return out;
-    }
-    let mixes: Vec<(NodeId, NodeId, u32)> = (0..g.nodes.len())
-        .filter_map(|i| {
-            let id = NodeId(i as u32);
-            let n = g.node(id);
-            (matches!(n.op, Op::Mix(_)) && n.ty.placement != Placement::Partial)
-                .then(|| down_matmul(g, n.args[0]).map(|(d, w, _)| (id, d, w)))
-                .flatten()
-        })
-        .collect();
+/// Places rank-2 per-expert scale tables matched under `mixes`.
+pub(super) fn shard_gathered_scales(
+    g: &Graph,
+    out: &mut Graph,
+    mixes: &[(NodeId, NodeId, u32)],
+    place: Placement,
+    fit: &Fit,
+) {
     // Bit 0: matched mix ids and dim. Bit 1: mismatched.
     let mut tag = vec![0u8; g.nodes.len()];
-    for &(id, down, down_w) in &mixes {
+    for &(id, down, down_w) in mixes {
         let down_ids = g.node(g.node(down).args[1]).args[1];
-        let (mut pending, mut seen) = (vec![g.node(id).args[0]], vec![false; g.nodes.len()]);
-        while let Some(n) = pending.pop() {
-            if std::mem::replace(&mut seen[n.0 as usize], true) {
+        let (ids_rank, init_bad) = ragged::lead_match(g, g.node(id).args[0], down_ids);
+        let (mut pending, mut seen) = (
+            vec![(g.node(id).args[0], init_bad)],
+            vec![0u8; g.nodes.len()],
+        );
+        while let Some((n, bad)) = pending.pop() {
+            let bit = 1u8 << u8::from(bad);
+            if seen[n.0 as usize] & bit != 0 {
                 continue;
             }
+            seen[n.0 as usize] |= bit;
             let node = g.node(n);
             if let Some(w) = gathered(g, n, 2) {
-                let ok = node.args[1] == down_ids && same_axis0(g, w, down_w);
+                let ok = !bad
+                    && canon_ids(g, node.args[1]) == canon_ids(g, down_ids)
+                    && same_axis0(g, w, down_w);
                 tag[n.0 as usize] |= if ok { 1 } else { 2 };
             } else if !matches!(node.op, Op::Mix(_) | Op::Select(Select::Gather)) {
-                pending.extend(node.args.iter().copied());
+                for (pos, &arg) in node.args.iter().enumerate() {
+                    pending.push((
+                        arg,
+                        bad || !ragged::preserves_lead(g, node, pos, arg, ids_rank),
+                    ));
+                }
+            }
+        }
+    }
+    let (users, is_out) = (ragged::node_users(g), ragged::entry_out_mask(g));
+    let mut is_mix = vec![false; g.nodes.len()];
+    for &(id, _, _) in mixes {
+        is_mix[id.0 as usize] = true;
+    }
+    let in_cone = ragged::mix_cone(g, mixes.iter().map(|&(id, _, _)| g.node(id).args[0]));
+    for (i, t) in tag.iter_mut().enumerate() {
+        if *t == 1 {
+            let gid = NodeId(i as u32);
+            let r = g.node(g.node(gid).args[1]).ty.shape.0.len();
+            if ragged::escapes_cone(g, &users, gid, r, &in_cone, &is_mix, &is_out) {
+                *t = 2;
             }
         }
     }
@@ -647,14 +649,11 @@ fn route(g: &Graph) -> Graph {
         if t == 1
             && let Some(w) = gathered(g, NodeId(i as u32), 2)
             && only_gathers(g, w, |id| tag[id.0 as usize] == 1)
+            && scale_fits(g, w, place, fit)
         {
-            out.weights[w as usize].ty.placement = Placement::split(0);
+            out.weights[w as usize].ty.placement = place;
         }
     }
-    for (id, _, _) in mixes.into_iter().rev() {
-        insert_sum(&mut out, id, Some(Numerics::default()));
-    }
-    out
 }
 
 /// Returned matmuls of shared or lone weights split, then gather.

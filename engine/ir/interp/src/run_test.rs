@@ -160,28 +160,30 @@ fn moe_fixture(experts: usize, hid: usize, ffn: usize, with_rms: bool) -> (Graph
 
 #[test]
 fn overlap_balance_parity() {
-    use tessera_graph::{MoeShard, Parts, shard_mode};
-    let (g, weights) = moe_fixture(16, 4, 4, true);
-    let parts = Parts::even(4);
-    assert_eq!(parts.overlap_part(16, 2, 1), Some((3, 6)));
-    assert_eq!(parts.overlap_part(16, 3, 0), None);
-    let sharded = shard_mode(&g, &parts, &|_, _, _, _| true, MoeShard::EpBal(2))
-        .unwrap()
-        .graph;
-    let ov = tessera_graph::Placement::Overlap { extra: 2 };
-    assert!(sharded.weights[1..].iter().all(|w| w.ty.placement == ov));
-    for rows in [4usize, 80] {
-        let x = fill_seq(vec![rows, 4], 0.03);
-        let want = run(&g, &weights, 0, std::slice::from_ref(&x)).unwrap();
-        let got = run_ranks(&sharded, &weights, 0, &[x], 4).unwrap();
-        close(&got[0], want[0].floats().unwrap());
+    use tessera_graph::{MoeShard, Parts, Placement, shard_mode};
+    let p4 = Parts::even(4);
+    for (experts, ranks, extra) in [(16, 4, 2), (20, 6, 1), (14, 6, 1)] {
+        let ((g, ws), p) = (moe_fixture(experts, 4, 4, true), Parts::even(ranks));
+        let sh = shard_mode(&g, &p, &|_, _, _, _| true, MoeShard::EpBal(extra))
+            .unwrap()
+            .graph;
+        assert!(
+            sh.weights[1..]
+                .iter()
+                .all(|w| w.ty.placement == Placement::Overlap { extra })
+        );
+        for rows in [4usize, 80] {
+            let x = fill_seq(vec![rows, 4], 0.03);
+            let want = run(&g, &ws, 0, std::slice::from_ref(&x)).unwrap();
+            let got = run_ranks(&sh, &ws, 0, &[x], ranks).unwrap();
+            close(&got[0], want[0].floats().unwrap());
+        }
     }
-    // Skewed picks on `[3..6)` rebalance onto rank 1.
-    let skewed = Tensor::u32(vec![2, 4], vec![0, 1, 2, 3, 4, 5, 0, 1]);
+    let sk = Tensor::u32(vec![2, 4], vec![0, 1, 2, 3, 4, 5, 0, 1]);
     let loads: Vec<usize> = (0..4)
         .map(|r| {
-            let mut s: Vec<usize> = crate::balance::balance(&skewed, 16, 2, &parts, r)
-                .unwrap()
+            let b = crate::balance::balance(&sk, 16, 2, &p4, r).unwrap();
+            let mut s: Vec<_> = b
                 .indices()
                 .unwrap()
                 .into_iter()
@@ -192,8 +194,7 @@ fn overlap_balance_parity() {
             s.len()
         })
         .collect();
-    assert_eq!(loads.iter().sum::<usize>(), 6);
-    assert!(*loads.iter().max().unwrap() <= 3);
+    assert!(loads.iter().sum::<usize>() == 6 && *loads.iter().max().unwrap() <= 3);
 }
 
 #[test]

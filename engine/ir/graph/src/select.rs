@@ -286,6 +286,12 @@ pub(crate) fn view(dims: &[Dim], v: &View, x: &TensorType) -> Result<TensorType,
                     outer,
                     groups,
                 };
+            } else if matches!(x.placement, Placement::Overlap { .. }) {
+                let kept =
+                    !x.shape.0.is_empty() && !s.0.is_empty() && same(dims, &x.shape.0[0], &s.0[0])?;
+                need(kept, ErrorKind::Placement, || {
+                    format!("reshape {} to {s} breaks overlap axis 0", x.shape)
+                })?;
             }
             out.shape = s.clone();
         }
@@ -317,6 +323,12 @@ pub(crate) fn view(dims: &[Dim], v: &View, x: &TensorType) -> Result<TensorType,
                     Placement::Split { axis: p, .. }
                         | Placement::Owned { axis: p }
                         | Placement::Group { axis: p, .. } if p == *axis
+                ) && !matches!(
+                    x.placement,
+                    Placement::Group {
+                        outer: Outer::Split,
+                        ..
+                    } | Placement::Overlap { .. } if *axis == 0
                 ),
                 ErrorKind::Placement,
                 || "slice along a split or owned axis".into(),
@@ -374,6 +386,10 @@ pub(crate) fn view(dims: &[Dim], v: &View, x: &TensorType) -> Result<TensorType,
                     outer,
                     groups,
                 };
+            } else if matches!(x.placement, Placement::Overlap { .. }) {
+                need(perm.first() == Some(&0), ErrorKind::Placement, || {
+                    format!("permute {perm:?} moves overlap axis 0")
+                })?;
             }
         }
     }
@@ -414,7 +430,15 @@ pub(crate) fn concat(
         Placement::Split { axis, .. }
             | Placement::Owned { axis }
             | Placement::Group { axis, .. } if axis == lead as u32
-    );
+    ) || (lead == 0
+        && matches!(
+            a.placement,
+            Placement::Overlap { .. }
+                | Placement::Group {
+                    outer: Outer::Split,
+                    ..
+                }
+        ));
     need(
         a.placement == b.placement && !on_last,
         ErrorKind::Placement,

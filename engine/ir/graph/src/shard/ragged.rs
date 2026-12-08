@@ -1,9 +1,12 @@
 //! Ragged group sizing for uneven tensor-parallel splits.
 
-use super::summed_k::{Tx, misfit_touched, retype_tx};
+use super::coalesce::{canon_ids, checked_max_dim};
+use super::summed_k::{Tx, misfit_touched, refresh_regions, retype_tx};
 use super::{
-    Fit, Shares, down_matmul, gathered, insert, misfit, open, returns, retype, set_of, whole_weight,
+    Fit, Shares, down_matmul, gathered, insert, misfit, open, returns, retype,
+    shard_gathered_scales, whole_weight,
 };
+use crate::dims::DimExpr;
 use crate::infer::{TypeError, poly, same};
 use crate::node::{Graph, Node, NodeId, Op, Row, Select};
 use crate::numerics::Numerics;
@@ -372,6 +375,13 @@ pub(super) fn same_axis0(g: &Graph, a: u32, b: u32) -> bool {
 /// Whether every reader of weight `w` is a matching gather.
 pub(super) fn only_gathers(g: &Graph, w: u32, ok: impl Fn(NodeId) -> bool) -> bool {
     let is_w = |a: NodeId| g.node(a).op == Op::Weight(w);
+    if g.entries
+        .iter()
+        .flat_map(|e| &e.outputs)
+        .any(|o| is_w(o.node))
+    {
+        return false;
+    }
     g.nodes.iter().enumerate().all(|(j, n)| {
         !n.args.iter().any(|&a| is_w(a))
             || (n.op == Op::Select(Select::Gather) && is_w(n.args[0]) && ok(NodeId(j as u32)))
@@ -503,134 +513,480 @@ pub(super) fn axis_misfit(
     None
 }
 
-/// Validates an overlap-placed weight against `fit`.
-pub(super) fn overlap_misfit(g: &Graph, n: &Node, extra: u32, fit: &Fit) -> Option<String> {
-    let shape = &n.ty.shape;
-    let whole = poly(&g.dims, &shape.0[0]).ok()?.as_const()? as usize;
-    let Some((_, count)) = fit.parts.overlap_part(whole, extra, 0) else {
-        return Some(format!(
-            "overlap extra {extra} does not fit {whole} over {:?}",
-            fit.parts.0
-        ));
-    };
-    let Op::Weight(w) = n.op else {
-        return None;
-    };
-    let size = |d| poly(&g.dims, d).ok()?.as_const().map(|s| s as usize);
-    let sizes = shape.0.iter().map(size).collect::<Option<Vec<usize>>>()?;
-    if !(fit.shares)(w, &sizes, 0, count) {
-        return Some(format!(
-            "overlap axis 0 of {shape} count {count} cuts its form's blocks"
-        ));
-    }
-    None
+/// Leading routing rank and whether `root` mismatches `ids` shape.
+pub(super) fn lead_match(g: &Graph, root: NodeId, ids: NodeId) -> (usize, bool) {
+    let (ids_sh, root_sh) = (&g.node(ids).ty.shape.0, &g.node(root).ty.shape.0);
+    let r = ids_sh.len();
+    let bad = root_sh.len() <= r
+        || !(0..r).all(|k| same(&g.dims, &root_sh[k], &ids_sh[k]).unwrap_or(false));
+    (r, bad)
 }
 
-/// Splits eligible MoE sets into overlapping windows and balances ids.
-pub(super) fn route_overlap(g: &Graph, extra: u32, parts: &Parts) -> Graph {
-    if extra == 0 || parts.ranks() < 2 {
-        return g.clone();
+/// Whether `node` maps leading `ids_rank` axes of `arg` 1-to-1.
+pub(super) fn preserves_lead(g: &Graph, node: &Node, pos: usize, arg: NodeId, r: usize) -> bool {
+    let (dst, src) = (&node.ty.shape.0, &g.node(arg).ty.shape.0);
+    if dst.len() <= r
+        || src.len() <= r
+        || !(0..r).all(|k| same(&g.dims, &src[k], &dst[k]).unwrap_or(false))
+    {
+        return false;
     }
-    let mut out = g.clone();
-    let mut bal_ids: Vec<(NodeId, u32)> = Vec::new();
-    let mut mixes: Vec<NodeId> = Vec::new();
-    let mut changed = false;
+    match &node.op {
+        Op::View(crate::node::View::Expand { axis, .. }) => {
+            src.len() == dst.len() && *axis as usize >= r
+        }
+        Op::View(crate::node::View::Slice { axis, start, .. }) => {
+            src.len() == dst.len()
+                && (*axis as usize >= r
+                    || same(&g.dims, start, &DimExpr::Const(0)).unwrap_or(false))
+        }
+        Op::View(crate::node::View::Permute(p)) => {
+            src.len() == dst.len() && p.len() > r && (0..r).all(|k| p[k] == k as u32)
+        }
+        Op::View(crate::node::View::Reshape(_)) => true,
+        Op::View(crate::node::View::Concat) | Op::Row(_) => src.len() == dst.len(),
+        Op::Cast(to) => to.is_float() && src.len() == dst.len(),
+        Op::Matmul => src.len() == dst.len() + usize::from(pos == 1),
+        Op::Mean(axis) => src.len() == dst.len() + 1 && *axis as usize >= r,
+        _ => false,
+    }
+}
 
-    for i in 0..g.nodes.len() {
-        let id = NodeId(i as u32);
-        if !matches!(g.node(id).op, Op::Mix(_)) || g.node(id).ty.placement == Placement::Partial {
-            continue;
-        }
-        let Some((down, down_w, sum_at)) = down_matmul(g, g.node(id).args[0]) else {
-            continue;
-        };
-        let Some(experts) = poly(&g.dims, &g.weights[down_w as usize].ty.shape.0[0])
-            .ok()
-            .and_then(|p| p.as_const())
-            .map(|v| v as usize)
-        else {
-            continue;
-        };
-        if parts.overlap_part(experts, extra, 0).is_none() {
-            continue;
-        }
-        let down_ids = g.node(g.node(down).args[1]).args[1];
-        if g.node(down_ids).ty.placement != Placement::Replicated {
-            continue;
-        }
-        let mut layer_changed = false;
-        for n in &g.nodes {
-            if n.op != Op::Select(Select::Gather) || n.args.get(1) != Some(&down_ids) {
+/// Whether forward consumers of `start` escape `in_cone` or `is_mix`.
+pub(super) fn escapes_cone(
+    g: &Graph,
+    users: &[Vec<usize>],
+    start: NodeId,
+    ids_rank: usize,
+    in_cone: &[bool],
+    is_mix: &[bool],
+    is_out: &[bool],
+) -> bool {
+    let s = start.0 as usize;
+    if is_out[s] {
+        return true;
+    }
+    let (mut stack, mut seen) = (vec![s], vec![false; g.nodes.len()]);
+    seen[s] = true;
+    while let Some(u) = stack.pop() {
+        let uid = NodeId(u as u32);
+        for &v in &users[u] {
+            let vn = &g.nodes[v];
+            if is_mix[v] && vn.args.first() == Some(&uid) {
                 continue;
             }
-            let Op::Weight(w) = g.node(set_of(g, n.args[0])).op else {
-                continue;
-            };
-            let ty = &out.weights[w as usize].ty;
-            if ty.rank() == 3 && ty.placement == Placement::Replicated {
-                out.weights[w as usize].ty.placement = Placement::Overlap { extra };
-                layer_changed = true;
+            let ok = vn
+                .args
+                .iter()
+                .enumerate()
+                .filter(|&(_, &a)| a == uid)
+                .all(|(pos, _)| preserves_lead(g, vn, pos, uid, ids_rank));
+            if is_out[v] || !in_cone[v] || !ok || vn.ty.placement != Placement::Replicated {
+                return true;
+            }
+            if !std::mem::replace(&mut seen[v], true) {
+                stack.push(v);
             }
         }
-        if !layer_changed {
+    }
+    false
+}
+
+/// Forward user adjacency list for every node in `g`.
+pub(super) fn node_users(g: &Graph) -> Vec<Vec<usize>> {
+    let mut users = vec![Vec::new(); g.nodes.len()];
+    for (i, n) in g.nodes.iter().enumerate() {
+        for &a in &n.args {
+            users[a.0 as usize].push(i);
+        }
+    }
+    users
+}
+
+/// Entry output mask for every node in `g`.
+pub(super) fn entry_out_mask(g: &Graph) -> Vec<bool> {
+    let mut out = vec![false; g.nodes.len()];
+    for o in g.entries.iter().flat_map(|e| &e.outputs) {
+        out[o.node.0 as usize] = true;
+    }
+    out
+}
+
+fn crosses_ranks(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::Row(r) if r.0.iter().any(|s| matches!(
+            s,
+            Stage::AllReduce | Stage::AllGather | Stage::ReduceScatter | Stage::GatherRows
+        ))
+    )
+}
+
+/// Backward-reachable cone from `roots`, stopping at `Op::Mix`.
+pub(super) fn mix_cone(g: &Graph, roots: impl IntoIterator<Item = NodeId>) -> Vec<bool> {
+    let (mut cone, mut stack) = (
+        vec![false; g.nodes.len()],
+        roots.into_iter().collect::<Vec<_>>(),
+    );
+    while let Some(n) = stack.pop() {
+        if std::mem::replace(&mut cone[n.0 as usize], true) {
             continue;
         }
-        changed = true;
-        mixes.push(id);
-        if let Some(stop) = sum_at {
-            let mut cur = g.node(id).args[0];
-            while cur != stop {
-                let node = g.node(cur);
-                for &arg in &node.args[1..] {
-                    if let Some(w) = gathered(g, arg, 2)
-                        && g.node(arg).args[1] == down_ids
-                    {
-                        out.weights[w as usize].ty.placement = Placement::Overlap { extra };
-                    }
+        let node = g.node(n);
+        if !matches!(node.op, Op::Mix(_) | Op::Select(Select::Gather)) && !crosses_ranks(&node.op) {
+            stack.extend(node.args.iter().copied());
+        }
+    }
+    cone
+}
+
+fn overlap_weight_of(g: &Graph, mut id: NodeId) -> Option<u32> {
+    loop {
+        match &g.node(id).op {
+            Op::Weight(w) => return Some(*w),
+            Op::View(crate::node::View::Slice { axis, .. }) if *axis != 0 => {
+                id = g.node(id).args[0]
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn only_overlap_gathers(g: &Graph, w: u32, ok: impl Fn(NodeId) -> bool) -> bool {
+    let mut stack: Vec<NodeId> = g
+        .nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| n.op == Op::Weight(w))
+        .map(|(i, _)| NodeId(i as u32))
+        .collect();
+    while let Some(cur) = stack.pop() {
+        if g.entries
+            .iter()
+            .flat_map(|e| &e.outputs)
+            .any(|o| o.node == cur)
+        {
+            return false;
+        }
+        for (j, n) in g.nodes.iter().enumerate() {
+            if !n.args.contains(&cur) {
+                continue;
+            }
+            match &n.op {
+                Op::Select(Select::Gather) if n.args[0] == cur && ok(NodeId(j as u32)) => {}
+                Op::View(crate::node::View::Slice { axis, .. })
+                    if *axis != 0 && n.args == [cur] =>
+                {
+                    stack.push(NodeId(j as u32));
                 }
-                cur = node.args[0];
+                _ => return false,
             }
         }
-        if !bal_ids.iter().any(|&(nid, _)| nid == down_ids) {
-            bal_ids.push((down_ids, experts as u32));
+    }
+    true
+}
+
+fn mix_overlap_weights(
+    g: &Graph,
+    id: NodeId,
+    down_w: u32,
+    down_ids: NodeId,
+) -> Option<(Vec<u32>, Vec<NodeId>)> {
+    let (ids_rank, init_bad) = lead_match(g, g.node(id).args[0], down_ids);
+    let (mut weights, mut gathers) = (Vec::new(), Vec::new());
+    let (mut pending, mut seen) = (
+        vec![(g.node(id).args[0], init_bad)],
+        vec![0u8; g.nodes.len()],
+    );
+    while let Some((n, reordered)) = pending.pop() {
+        let bit = 1u8 << u8::from(reordered);
+        if seen[n.0 as usize] & bit != 0 {
+            continue;
+        }
+        seen[n.0 as usize] |= bit;
+        let node = g.node(n);
+        if node.ty.placement != Placement::Replicated {
+            return None;
+        }
+        if node.op == Op::Select(Select::Gather) {
+            if g.node(node.args[0]).ty.rank() == 3
+                && let Some(w) = overlap_weight_of(g, node.args[0])
+            {
+                if reordered
+                    || canon_ids(g, node.args[1]) != canon_ids(g, down_ids)
+                    || g.weights[w as usize].ty.placement != Placement::Replicated
+                    || !same_axis0(g, w, down_w)
+                    || !only_overlap_gathers(g, w, |_| true)
+                {
+                    return None;
+                }
+                weights.push(w);
+                gathers.push(n);
+            }
+        } else if !matches!(node.op, Op::Mix(_)) && !crosses_ranks(&node.op) {
+            for (pos, &arg) in node.args.iter().enumerate() {
+                pending.push((
+                    arg,
+                    reordered || !preserves_lead(g, node, pos, arg, ids_rank),
+                ));
+            }
         }
     }
-    if !changed {
-        return out;
+    (!weights.is_empty()).then_some((weights, gathers))
+}
+
+fn mix_gather_ids(g: &Graph, id: NodeId, into: &mut Vec<NodeId>) {
+    let (mut pending, mut seen) = (vec![g.node(id).args[0]], vec![false; g.nodes.len()]);
+    while let Some(n) = pending.pop() {
+        if std::mem::replace(&mut seen[n.0 as usize], true) {
+            continue;
+        }
+        let node = g.node(n);
+        if node.op == Op::Select(Select::Gather) {
+            if g.node(node.args[0]).ty.rank() == 3 {
+                into.push(canon_ids(g, node.args[1]));
+            }
+        } else if !matches!(node.op, Op::Mix(_)) && !crosses_ranks(&node.op) {
+            pending.extend(node.args.iter().copied());
+        }
     }
-    bal_ids.sort_by_key(|&(nid, _)| std::cmp::Reverse(nid.0));
-    for (ids_node, experts) in bal_ids {
-        let new = NodeId(ids_node.0 + 1);
-        let src_ty = out.node(ids_node).ty.clone();
-        let node = Node {
-            op: Op::Select(Select::Balance { experts, extra }),
-            args: vec![ids_node],
-            ty: TensorType {
-                placement: Placement::Routed,
-                ..src_ty
-            },
-            numerics: None,
+}
+
+struct MixCand {
+    mix: NodeId,
+    down: NodeId,
+    down_w: u32,
+    ids: NodeId,
+    experts: u32,
+    weights: Vec<u32>,
+    gathers: Vec<NodeId>,
+}
+
+fn prune_ep_cands(g: &Graph, cands: &mut Vec<MixCand>, bad_ids: Option<&mut Vec<NodeId>>) {
+    let (users, is_out) = (node_users(g), entry_out_mask(g));
+    let mut bad = bad_ids;
+    loop {
+        let before = cands.len();
+        if let Some(ref mut bad_v) = bad {
+            for c in cands.iter() {
+                if cands
+                    .iter()
+                    .any(|o| o.ids == c.ids && o.experts != c.experts)
+                {
+                    bad_v.push(c.ids);
+                }
+            }
+            cands.retain(|c| !bad_v.contains(&c.ids));
+        }
+        let (mut covered, mut is_mix) = (vec![false; g.nodes.len()], vec![false; g.nodes.len()]);
+        for c in cands.iter() {
+            is_mix[c.mix.0 as usize] = true;
+            for &gid in &c.gathers {
+                covered[gid.0 as usize] = true;
+            }
+        }
+        let in_cone = mix_cone(g, cands.iter().map(|c| g.node(c.mix).args[0]));
+        let mut drop_any = false;
+        let ok_cand = |c: &MixCand| {
+            let r = g.node(c.ids).ty.shape.0.len();
+            c.weights
+                .iter()
+                .all(|&w| only_overlap_gathers(g, w, |gid| covered[gid.0 as usize]))
+                && c.gathers
+                    .iter()
+                    .all(|&gid| !escapes_cone(g, &users, gid, r, &in_cone, &is_mix, &is_out))
         };
-        open(&mut out, new, node);
-        for m in &mut mixes {
-            if *m >= new {
-                m.0 += 1;
+        if let Some(ref mut bad_v) = bad {
+            for c in cands.iter() {
+                if !ok_cand(c) {
+                    bad_v.push(c.ids);
+                    drop_any = true;
+                }
             }
+        } else {
+            cands.retain(ok_cand);
         }
-        for n in &mut out.nodes[new.0 as usize + 1..] {
-            if n.op == Op::Select(Select::Gather) && n.args.get(1) == Some(&ids_node) {
-                n.args[1] = new;
-            }
+        if !drop_any && cands.len() == before {
+            break;
         }
     }
-    for id in mixes.into_iter().rev() {
+}
+
+fn insert_ep_reduces(out: &mut Graph, mix_ids: Vec<NodeId>) {
+    for id in mix_ids.into_iter().rev() {
         let sum = Node {
             op: Op::Row(Row(vec![Stage::AllReduce])),
             args: vec![id],
             ty: out.node(id).ty.clone(),
             numerics: Some(Numerics::default()),
         };
-        insert(&mut out, id, sum);
+        insert(out, id, sum);
     }
+    refresh_regions(out);
+}
+
+/// Splits eligible MoE sets into overlapping windows and balances ids.
+pub(super) fn route_overlap(g: &Graph, extra: u32, fit: &Fit) -> Graph {
+    let parts = fit.parts;
+    if extra == 0 || parts.ranks() < 2 {
+        return g.clone();
+    }
+    let (mut cands, mut bad_ids) = (Vec::new(), Vec::new());
+    for i in 0..g.nodes.len() {
+        let id = NodeId(i as u32);
+        if !matches!(g.node(id).op, Op::Mix(_)) || g.node(id).ty.placement == Placement::Partial {
+            continue;
+        }
+        let Some((down, down_w, _)) = down_matmul(g, g.node(id).args[0]) else {
+            continue;
+        };
+        let down_ids = canon_ids(g, g.node(g.node(down).args[1]).args[1]);
+        let experts = poly(&g.dims, &g.weights[down_w as usize].ty.shape.0[0])
+            .ok()
+            .and_then(|p| p.as_const())
+            .and_then(|v| usize::try_from(v).ok())
+            .and_then(|e| {
+                let (e32, r, e64) = (u32::try_from(e).ok()?, parts.ranks() as u64, e as u64);
+                let fits = e64.checked_mul(r).is_some_and(|v| v <= u32::MAX as u64)
+                    && e64
+                        .checked_add(r.saturating_mul(3))
+                        .is_some_and(|v| v <= u32::MAX as u64);
+                fits.then(|| parts.overlap_part(e, extra, 0).map(|_| e32))
+                    .flatten()
+            });
+        let max_ids = g
+            .node(down_ids)
+            .ty
+            .shape
+            .0
+            .iter()
+            .try_fold(1u64, |acc, d| acc.checked_mul(checked_max_dim(&g.dims, d)?));
+        let ok = experts.and_then(|e| {
+            let ty = &g.node(down_ids).ty;
+            let fits_ids = max_ids.is_some_and(|n| n <= (u32::MAX - 256) as u64);
+            (ty.placement == Placement::Replicated
+                && ty.dtype == crate::types::DType::U32
+                && fits_ids)
+                .then(|| mix_overlap_weights(g, id, down_w, down_ids).map(|(ws, gs)| (e, ws, gs)))
+                .flatten()
+        });
+        match ok {
+            Some((experts, weights, gathers)) => {
+                cands.push(MixCand {
+                    mix: id,
+                    down,
+                    down_w,
+                    ids: down_ids,
+                    experts,
+                    weights,
+                    gathers,
+                });
+            }
+            None => mix_gather_ids(g, id, &mut bad_ids),
+        }
+    }
+    prune_ep_cands(g, &mut cands, Some(&mut bad_ids));
+    let mut out = g.clone();
+    let (mut bal_ids, mut mixes) = (Vec::new(), Vec::new());
+    for c in cands {
+        for w in c.weights {
+            out.weights[w as usize].ty.placement = Placement::Overlap { extra };
+        }
+        mixes.push((c.mix, c.down, c.down_w));
+        if !bal_ids.iter().any(|&(nid, _)| nid == c.ids) {
+            bal_ids.push((c.ids, c.experts));
+        }
+    }
+    if mixes.is_empty() {
+        return out;
+    }
+    shard_gathered_scales(g, &mut out, &mixes, Placement::Overlap { extra }, fit);
+    let mut mix_ids: Vec<NodeId> = mixes.into_iter().map(|(id, _, _)| id).collect();
+    bal_ids.sort_by_key(|&(nid, _)| std::cmp::Reverse(nid.0));
+    for (ids_node, experts) in bal_ids {
+        let new = NodeId(ids_node.0 + 1);
+        let node = Node {
+            op: Op::Select(Select::Balance { experts, extra }),
+            args: vec![ids_node],
+            ty: TensorType {
+                placement: Placement::Routed,
+                ..out.node(ids_node).ty.clone()
+            },
+            numerics: None,
+        };
+        open(&mut out, new, node);
+        for r in &mut out.regions {
+            if r.end.0 == new.0 + 1 && r.start < new {
+                r.end = new;
+            }
+        }
+        for m in &mut mix_ids {
+            if *m >= new {
+                m.0 += 1;
+            }
+        }
+        let mut last_read = 0u32;
+        for j in new.0 as usize + 1..out.nodes.len() {
+            if out.nodes[j].op == Op::Select(Select::Gather)
+                && out.nodes[j]
+                    .args
+                    .get(1)
+                    .is_some_and(|&a| canon_ids(&out, a) == ids_node)
+                && overlap_weight_of(&out, out.nodes[j].args[0]).is_some_and(|w| {
+                    out.weights[w as usize].ty.placement == Placement::Overlap { extra }
+                })
+            {
+                out.nodes[j].args[1] = new;
+                last_read = j as u32;
+            }
+        }
+        for r in &mut out.regions {
+            if r.start <= new && new < r.end && last_read >= r.end.0 && !r.outputs.contains(&new) {
+                r.outputs.push(new);
+            }
+        }
+    }
+    insert_ep_reduces(&mut out, mix_ids);
+    out
+}
+
+/// Splits eligible MoE sets on axis 0.
+pub(super) fn route_ep(g: &Graph, fit: &Fit) -> Graph {
+    let mut cands = Vec::new();
+    for i in 0..g.nodes.len() {
+        let id = NodeId(i as u32);
+        if !matches!(g.node(id).op, Op::Mix(_)) || g.node(id).ty.placement == Placement::Partial {
+            continue;
+        }
+        let Some((down, down_w, _)) = down_matmul(g, g.node(id).args[0]) else {
+            continue;
+        };
+        let down_ids = canon_ids(g, g.node(g.node(down).args[1]).args[1]);
+        if let Some((weights, gathers)) = mix_overlap_weights(g, id, down_w, down_ids) {
+            cands.push(MixCand {
+                mix: id,
+                down,
+                down_w,
+                ids: down_ids,
+                experts: 0,
+                weights,
+                gathers,
+            });
+        }
+    }
+    prune_ep_cands(g, &mut cands, None);
+    let mut out = g.clone();
+    if cands.is_empty() {
+        return out;
+    }
+    let mut mixes = Vec::new();
+    for c in cands {
+        for w in c.weights {
+            out.weights[w as usize].ty.placement = Placement::split(0);
+        }
+        mixes.push((c.mix, c.down, c.down_w));
+    }
+    shard_gathered_scales(g, &mut out, &mixes, Placement::split(0), fit);
+    insert_ep_reduces(&mut out, mixes.into_iter().map(|(id, _, _)| id).collect());
     out
 }

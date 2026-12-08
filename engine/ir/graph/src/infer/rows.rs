@@ -494,9 +494,10 @@ fn collapse(axis: u32, x: &TensorType) -> Result<TensorType, TypeError> {
                     kind: EpPart::Split | EpPart::Routed,
                     ..
                 }
-        ) && !matches!(x.placement, Placement::Owned { axis: owned } if owned == axis),
+        ) && !matches!(x.placement, Placement::Owned { axis: owned } if owned == axis)
+            && !matches!(x.placement, Placement::Overlap { .. } if axis == 0),
         ErrorKind::Placement,
-        || "a mean cannot collapse owned or grouped rows".into(),
+        || "a mean cannot collapse owned, grouped, or overlap rows".into(),
     )?;
     let mut shape = x.shape.0.clone();
     shape.remove(axis as usize);
@@ -526,6 +527,11 @@ pub(crate) fn mix(
     x: &TensorType,
     w: &TensorType,
 ) -> Result<TensorType, TypeError> {
+    need(
+        !matches!(x.placement, Placement::Overlap { .. }),
+        ErrorKind::Placement,
+        || "a mix cannot read overlap rows directly".into(),
+    )?;
     let out = collapse(axis, x)?;
     let lead = axis as usize + 1;
     let fits = w.rank() == lead && same_shape(dims, &front(&x.shape, lead), &w.shape)?;

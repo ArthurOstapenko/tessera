@@ -34,6 +34,7 @@ fn grid_reaches_rules() {
     // The tiny grid does not build these rules' ops.
     let unmatched = [
         "balance_ids",
+        "balance_ids_wide",
         "conv_span",
         "dflash_conv",
         "group_index",
@@ -79,11 +80,8 @@ fn guess_picks_trellis() {
     }
     let pins = Pins::default().pin("set", &trellis::TRELLIS_K3_PMCGX);
     let device = Device::guess(&settings).pinned(pins);
-    assert!(
-        device.platform.fp16_tile().is_some(),
-        "{:?}",
-        device.platform
-    );
+    let plat = &device.platform;
+    assert!(plat.fp16_tile().is_some(), "{plat:?}");
     let g = picked(&crate::grid::bounded(&[Rows]), [4, 128, 128]);
     let plan = lower(&g, 0, &[(Rows, 1)], &device).unwrap();
     assert!(plan.steps.iter().any(|s| s.rule == "picked_trellis"));

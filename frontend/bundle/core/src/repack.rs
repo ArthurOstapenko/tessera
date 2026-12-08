@@ -328,18 +328,26 @@ fn fits_placement(target: Repack, dims: MatrixDims, placement: Placement, parts:
             tp,
             kind: EpPart::Split,
         } => {
-            let n0 = outer.unwrap_or(r);
-            let Some(counts) = parts.outer_counts(n0, tp) else {
-                return false;
+            let (n0, align, shape): (usize, usize, &[usize]) = match outer {
+                Some(e) => (e, 1, &[e, r, c]),
+                None => (r, target.align[0], &[r, c]),
             };
-            let align = if outer.is_some() { 1 } else { target.align[0] };
-            let shape: &[usize] = match outer {
-                Some(_) => &[n0, r, c],
-                None => &[r, c],
+            parts.outer_counts(n0, tp).is_some_and(|cs| {
+                cs.into_iter()
+                    .all(|n| n > 0 && n.is_multiple_of(align) && target.form.shares(shape, 0, n))
+            })
+        }
+        Placement::Overlap { extra } => {
+            let (whole, align, shape): (usize, usize, &[usize]) = match outer {
+                Some(e) => (e, 1, &[e, r, c]),
+                None => (r, target.align[0].max(1), &[r, c]),
             };
-            counts
-                .into_iter()
-                .all(|n| n > 0 && n.is_multiple_of(align) && target.form.shares(shape, 0, n))
+            let ok = |x: usize| x.is_multiple_of(align) && target.form.shares(shape, 0, x);
+            (0..parts.ranks()).all(|rk| {
+                parts
+                    .overlap_part(whole, extra, rk)
+                    .is_some_and(|(f, n)| n > 0 && ok(f) && ok(n))
+            })
         }
         _ => false,
     }
@@ -382,7 +390,7 @@ fn degraded_split(before: Placement, after: Placement) -> bool {
                 groups: g1,
             },
         ) => a0 != a1 || t0 != t1 || o0 != o1 || (g0 == 0 && g1 > 0),
-        (Placement::Group { .. }, Placement::Split { .. }) => true,
+        (Placement::Group { .. } | Placement::Overlap { .. }, Placement::Split { .. }) => true,
         (Placement::GroupEp { tp: t0, kind: k0 }, Placement::GroupEp { tp: t1, kind: k1 }) => {
             t0 != t1 || k0 != k1
         }
