@@ -1,7 +1,7 @@
 //! Routed and shared exlr8 expert storage and manifest widths.
 
 use super::format::{Xxh64, coded, read_checksums};
-use super::qheal::View;
+use super::overlay::View;
 use crate::file::{Error, File};
 use crate::offer::{Offer, Slice, Stored};
 use std::collections::{BTreeMap, BTreeSet, HashMap};

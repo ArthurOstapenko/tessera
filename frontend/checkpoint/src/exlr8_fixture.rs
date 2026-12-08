@@ -89,7 +89,7 @@ pub(crate) fn sum_u64(parts: &[&[u8]]) -> Vec<u8> {
     u64s(&[xxh64(parts)])
 }
 
-pub(crate) fn write_qheal(dir: &Path, name: &str, meta: &[(&str, &str)], tensors: &[Tensor]) {
+pub(crate) fn write_overlay(dir: &Path, name: &str, meta: &[(&str, &str)], tensors: &[Tensor]) {
     write_meta(
         &dir.join(format!("manifests/exlr8-manifest-{name}.safetensors")),
         meta,
@@ -98,7 +98,7 @@ pub(crate) fn write_qheal(dir: &Path, name: &str, meta: &[(&str, &str)], tensors
 }
 
 /// Synthetic multi-format release with `bit225` and `qh225` manifests.
-pub(crate) fn make_qheal_release(dir: &Path) {
+pub(crate) fn make_overlay_release(dir: &Path) {
     let fp8 = ramp(2 * 128, 7);
     let side = halves(&[0.5; 128]);
     let mut tr = record(1, 128, 128, 1);
@@ -208,7 +208,7 @@ pub(crate) fn make_qheal_release(dir: &Path) {
     std::fs::create_dir_all(mpath.parent().unwrap()).unwrap();
     std::fs::write(mpath, base_json).unwrap();
     let qh_json = r#"{"format":"exlr8-v4-manifest","name":"qh225","set_id":"s1","requires":{"trellis":["k3 pmcgx"]},"dense":{"0":{"q":3}}}"#;
-    write_qheal(
+    write_overlay(
         dir,
         "qh225",
         &[

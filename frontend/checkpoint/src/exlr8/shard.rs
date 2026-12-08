@@ -2,7 +2,7 @@
 
 use super::experts;
 use super::format::{ROWS, coded, dense_stored, record};
-use super::qheal::View;
+use super::overlay::View;
 use crate::file::{Error, File};
 use crate::offer::{Offer, Slice, Stored};
 use std::collections::HashMap;

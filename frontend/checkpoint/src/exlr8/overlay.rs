@@ -1,4 +1,4 @@
-//! Single-file safetensors manifests with qheal tensor overrides.
+//! Single-file safetensors manifests with overlay tensor overrides.
 
 use super::experts::{self, Manifest};
 use super::format;
@@ -27,8 +27,8 @@ pub(crate) enum Kind {
     Expert,
 }
 
-/// Validated qheal overrides from a safetensors manifest.
-pub(crate) struct QHeal {
+/// Validated overlay overrides from a safetensors manifest.
+pub(crate) struct Overlay {
     file: Arc<File>,
     /// Per-shard map from stored tensor name to manifest key.
     shards: HashMap<String, HashMap<String, String>>,
@@ -42,11 +42,11 @@ pub(crate) struct QHeal {
     all_finite: bool,
 }
 
-/// One shard with optional qheal tensor overrides applied.
+/// One shard with optional overlay tensor overrides applied.
 #[derive(Clone, Copy)]
 pub(crate) struct View<'a> {
     base: &'a File,
-    qheal: Option<&'a QHeal>,
+    overlay: Option<&'a Overlay>,
     shard: &'a str,
     map: Option<&'a HashMap<String, String>>,
 }
@@ -55,24 +55,24 @@ impl<'a> View<'a> {
     pub(crate) fn plain(base: &'a File) -> Self {
         Self {
             base,
-            qheal: None,
+            overlay: None,
             shard: "",
             map: None,
         }
     }
 
-    pub(crate) fn with(base: &'a File, qheal: Option<&'a QHeal>, shard: &'a str) -> Self {
-        let map = qheal.and_then(|q| q.shards.get(shard));
+    pub(crate) fn with(base: &'a File, overlay: Option<&'a Overlay>, shard: &'a str) -> Self {
+        let map = overlay.and_then(|q| q.shards.get(shard));
         Self {
             base,
-            qheal,
+            overlay,
             shard,
             map,
         }
     }
 
     fn target<'b>(&'b self, name: &'b str) -> Result<(&'a File, &'b str), Error> {
-        if let (Some(q), Some(map)) = (self.qheal, self.map)
+        if let (Some(q), Some(map)) = (self.overlay, self.map)
             && let Some(full) = map.get(name)
         {
             q.ensure_base(self.shard, self.base, name, full)?;
@@ -87,7 +87,7 @@ impl<'a> View<'a> {
     }
 
     pub(crate) fn verify_matrix(&self, stem: &str) -> Result<(), Error> {
-        match self.qheal {
+        match self.overlay {
             Some(q) => q.ensure_dense(self.shard, self.base, stem),
             None => Ok(()),
         }
@@ -338,12 +338,12 @@ pub(crate) fn read_meta(file: &File, source: &str) -> Result<serde_json::Value, 
 
 /// Output of indexing one safetensors manifest.
 pub(crate) struct Built {
-    pub(crate) qheal: QHeal,
+    pub(crate) overlay: Overlay,
     pub(crate) targets: Vec<(String, Kind)>,
     pub(crate) extras: Vec<String>,
 }
 
-impl QHeal {
+impl Overlay {
     /// Indexes and validates manifest tensor namespaces and optional finiteness.
     pub(crate) fn build(
         file: File,
@@ -377,7 +377,7 @@ impl QHeal {
                 Entry::Dense(layer, local) => {
                     if is_banned(local) {
                         return Err(Error::Format(format!(
-                            "{source}: qheal {full}: not an eligible dense scale or vector"
+                            "{source}: overlay {full}: not an eligible dense scale or vector"
                         )));
                     }
                     match &dense.single {
@@ -399,7 +399,7 @@ impl QHeal {
                         && split_layer(local, &dense.prefix).is_some_and(|(_, t)| is_banned(t));
                     if is_banned(local) || layer_banned {
                         return Err(Error::Format(format!(
-                            "{source}: qheal {full}: not an eligible dense scale or vector"
+                            "{source}: overlay {full}: not an eligible dense scale or vector"
                         )));
                     }
                     match &dense.single {
@@ -412,7 +412,7 @@ impl QHeal {
                 Entry::Extra(extra, local) => {
                     if is_banned(local) {
                         return Err(Error::Format(format!(
-                            "{source}: qheal {full}: not an eligible dense scale or vector"
+                            "{source}: overlay {full}: not an eligible dense scale or vector"
                         )));
                     }
                     let shard = format!("dense/exlr8-extra-{extra}");
@@ -424,7 +424,7 @@ impl QHeal {
                 Entry::Expert(layer, local) => {
                     if !is_expert(local) {
                         return Err(Error::Format(format!(
-                            "{source}: qheal {full}: not an eligible expert side vector"
+                            "{source}: overlay {full}: not an eligible expert side vector"
                         )));
                     }
                     (experts::index_file(layer), local.to_string(), Kind::Expert)
@@ -451,7 +451,7 @@ impl QHeal {
         }
         let mut ordered: Vec<(String, Kind)> = kinds.into_iter().collect();
         ordered.sort_by(|a, b| a.0.cmp(&b.0));
-        let qheal = Self {
+        let overlay = Self {
             file: Arc::new(file),
             shards,
             stems,
@@ -460,7 +460,7 @@ impl QHeal {
             all_finite: eager_finite,
         };
         Ok(Built {
-            qheal,
+            overlay,
             targets: ordered,
             extras,
         })
@@ -480,7 +480,7 @@ impl QHeal {
         for (stored, full) in map {
             let (Some(b_dt), Some(b_sh)) = (base.dtype(stored), base.shape(stored)) else {
                 return Err(Error::Format(format!(
-                    "qheal {full}: absent from {shard}.safetensors"
+                    "overlay {full}: absent from {shard}.safetensors"
                 )));
             };
             let (Some(o_dt), Some(o_sh)) = (self.file.dtype(full), self.file.shape(full)) else {
@@ -488,7 +488,7 @@ impl QHeal {
             };
             if o_dt != b_dt || o_sh != b_sh {
                 return Err(Error::Format(format!(
-                    "qheal {full}: expected {b_dt} {b_sh:?}, got {o_dt} {o_sh:?}"
+                    "overlay {full}: expected {b_dt} {b_sh:?}, got {o_dt} {o_sh:?}"
                 )));
             }
             if !matches!(kind, Kind::Expert) {
@@ -502,13 +502,13 @@ impl QHeal {
         if self.all_finite {
             return Ok(());
         }
-        if self.checked.lock().expect("qheal checked").contains(full) {
+        if self.checked.lock().expect("checked lock").contains(full) {
             return Ok(());
         }
         check_finite(&self.file, full)?;
         self.checked
             .lock()
-            .expect("qheal checked")
+            .expect("checked lock")
             .insert(full.to_string());
         Ok(())
     }
@@ -521,11 +521,11 @@ impl QHeal {
         if base.shape(&format!("{stem}.record")).is_none() {
             return Ok(());
         }
-        if self.verified.lock().expect("qheal verified").contains(&key) {
+        if self.verified.lock().expect("verified lock").contains(&key) {
             return Ok(());
         }
         format::verify_dense(base, shard, stem)?;
-        self.verified.lock().expect("qheal verified").insert(key);
+        self.verified.lock().expect("verified lock").insert(key);
         Ok(())
     }
 
@@ -533,15 +533,15 @@ impl QHeal {
         if let Some(layer) = expert_layer(shard) {
             let Some((shared, k, proj)) = parse_expert(stored) else {
                 return Err(Error::Format(format!(
-                    "qheal {full}: invalid expert target"
+                    "overlay {full}: invalid expert target"
                 )));
             };
             let key = expert_key(layer, shared, k, proj);
-            if self.verified.lock().expect("qheal verified").contains(&key) {
+            if self.verified.lock().expect("verified lock").contains(&key) {
                 return Ok(());
             }
             return Err(Error::Format(format!(
-                "qheal {full}: unverified base expert checksum"
+                "overlay {full}: unverified base expert checksum"
             )));
         }
         let Some((stem, _)) = stored.rsplit_once('.') else {
@@ -561,7 +561,7 @@ impl QHeal {
             return false;
         }
         let key = expert_key(spec.layer, spec.shared, spec.k, spec.proj);
-        !self.verified.lock().expect("qheal verified").contains(&key)
+        !self.verified.lock().expect("verified lock").contains(&key)
     }
 
     /// Verifies unmodified base expert checksums before substituting overrides.
@@ -573,11 +573,11 @@ impl QHeal {
         codes: &File,
     ) -> Result<(), Error> {
         let key = expert_key(spec.layer, spec.shared, spec.k, spec.proj);
-        if self.verified.lock().expect("qheal verified").contains(&key) {
+        if self.verified.lock().expect("verified lock").contains(&key) {
             return Ok(());
         }
         experts::verify_base(spec, mix, idx, codes)?;
-        self.verified.lock().expect("qheal verified").insert(key);
+        self.verified.lock().expect("verified lock").insert(key);
         Ok(())
     }
 }
@@ -613,7 +613,7 @@ fn check_dense(
             .copied();
         if picked.is_none() || w.parse::<u32>().ok() != picked {
             return Err(Error::Format(format!(
-                "qheal {full}: unpicked dense width {stem}"
+                "overlay {full}: unpicked dense width {stem}"
             )));
         }
     }
@@ -629,7 +629,7 @@ fn check_dense(
     };
     if !ok {
         return Err(Error::Format(format!(
-            "qheal {full}: not an eligible dense scale or vector"
+            "overlay {full}: not an eligible dense scale or vector"
         )));
     }
     Ok(())
@@ -775,7 +775,7 @@ fn check_finite(file: &File, name: &str) -> Result<(), Error> {
         _ => true,
     };
     if !finite {
-        return Err(Error::Format(format!("qheal {name}: non-finite values")));
+        return Err(Error::Format(format!("overlay {name}: non-finite values")));
     }
     Ok(())
 }

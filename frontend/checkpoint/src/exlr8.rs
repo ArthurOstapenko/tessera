@@ -2,10 +2,10 @@
 
 mod experts;
 mod format;
-mod pack;
-mod qheal;
+mod overlay;
 #[cfg(test)]
-mod qheal_test;
+mod overlay_test;
+mod pack;
 mod shard;
 
 use crate::file::{Error, File};
@@ -14,8 +14,8 @@ pub use experts::Manifest;
 #[cfg(test)]
 pub(crate) use format::Xxh64;
 use format::{BF16, FP32, codes, halves, matrix, packed_dense, packed_dense_axis0, record};
+use overlay::{Overlay, View};
 use pack::open_local;
-use qheal::{QHeal, View};
 use shard::{
     Dense, Groups, Shard, expert_layers, layer_prefix, merge_extras, offered, past, scan_extras,
 };
@@ -47,8 +47,8 @@ pub struct Release {
     width: u32,
     /// Disk read mode for local shard files.
     reads: Reads,
-    /// Optional qheal tensor overrides from a safetensors manifest.
-    qheal: Option<QHeal>,
+    /// Optional overlay tensor overrides from a safetensors manifest.
+    overlay: Option<Overlay>,
 }
 
 /// The `dense/` layout's vocabulary file. Its presence marks the layout.
@@ -123,7 +123,7 @@ impl Release {
             layout: Layout::Groups(Groups::fallback()),
             width: 3,
             reads,
-            qheal: None,
+            overlay: None,
         };
         release.layout = release.detect_layout();
         release
@@ -262,7 +262,7 @@ impl Release {
     /// The manifests a local release holds, by name.
     pub fn manifests(&self) -> Vec<String> {
         match &self.at {
-            Where::Dir(dir) => qheal::list_manifests(dir),
+            Where::Dir(dir) => overlay::list_manifests(dir),
             Where::Url(_) => Vec::new(),
         }
     }
@@ -270,17 +270,17 @@ impl Release {
     /// Matrices and experts at the widths manifest `name` picks.
     pub fn manifest(mut self, name: &str) -> Result<Self, Error> {
         let opened = match &self.at {
-            Where::Dir(dir) => qheal::open_dir(dir, name, self.reads)?,
-            Where::Url(base) => qheal::open_url(base, name)?,
+            Where::Dir(dir) => overlay::open_dir(dir, name, self.reads)?,
+            Where::Url(base) => overlay::open_url(base, name)?,
         };
-        let (source, m, safe) = qheal::decode_opened(opened)?;
+        let (source, m, safe) = overlay::decode_opened(opened)?;
         let local = matches!(self.at, Where::Dir(_));
         let (built, meta_for_check) = match &mut self.layout {
             Layout::Dense(dense) => {
-                qheal::apply_meta(&m, &source, dense)?;
+                overlay::apply_meta(&m, &source, dense)?;
                 let built = match safe {
                     Some(file) => {
-                        let built = QHeal::build(file, &source, dense, local)?;
+                        let built = Overlay::build(file, &source, dense, local)?;
                         merge_extras(&mut dense.extras, &built.extras);
                         Some(built)
                     }
@@ -290,11 +290,11 @@ impl Release {
             }
             Layout::Groups(groups) => {
                 let mut meta = Dense::empty(groups.text_prefix().unwrap_or("model.layers."));
-                qheal::apply_meta(&m, &source, &mut meta)?;
+                overlay::apply_meta(&m, &source, &mut meta)?;
                 let built = match safe {
                     Some(file) => {
                         groups.check_overrides(file.names(), &source)?;
-                        let built = QHeal::build(file, &source, &meta, local)?;
+                        let built = Overlay::build(file, &source, &meta, local)?;
                         merge_extras(&mut groups.extras, &built.extras);
                         Some(built)
                     }
@@ -306,7 +306,7 @@ impl Release {
                 (built, Some(meta))
             }
         };
-        self.qheal = None;
+        self.overlay = None;
         if let Some(built) = built {
             let names: Vec<&str> = built.targets.iter().map(|(s, _)| s.as_str()).collect();
             self.open_names(&names);
@@ -316,10 +316,10 @@ impl Release {
                 .expect("manifest check metadata");
             for (shard, kind) in built.targets {
                 self.with(&shard, |base| {
-                    built.qheal.check_shard(&shard, base, kind, dense)
+                    built.overlay.check_shard(&shard, base, kind, dense)
                 })?;
             }
-            self.qheal = Some(built.qheal);
+            self.overlay = Some(built.overlay);
         }
         *self.slices.lock().expect("exlr8 slices") = None;
         Ok(self)
@@ -428,7 +428,7 @@ impl Release {
         })
     }
 
-    /// Verifies unmodified base expert checksums when qheal targets them.
+    /// Verifies unmodified base expert checksums when overlay targets them.
     fn check_expert(
         &self,
         layer: usize,
@@ -437,7 +437,7 @@ impl Release {
         width: u32,
         mix: Option<&[u32]>,
     ) -> Result<(), Error> {
-        let Some(qheal) = &self.qheal else {
+        let Some(overlay) = &self.overlay else {
             return Ok(());
         };
         let widths = match mix {
@@ -452,12 +452,12 @@ impl Release {
                 k,
                 proj,
             };
-            if !qheal.needs_expert(spec) {
+            if !overlay.needs_expert(spec) {
                 continue;
             }
             let codes = experts::codes_file(layer, k);
             self.with(&index, |idx| {
-                self.with(&codes, |c| qheal.check_expert(spec, mix, idx, c))
+                self.with(&codes, |c| overlay.check_expert(spec, mix, idx, c))
             })?;
         }
         Ok(())
@@ -543,7 +543,7 @@ impl Release {
         file: &str,
         read: impl FnOnce(View<'_>) -> Result<T, Error>,
     ) -> Result<T, Error> {
-        self.with(file, |f| read(View::with(f, self.qheal.as_ref(), file)))
+        self.with(file, |f| read(View::with(f, self.overlay.as_ref(), file)))
     }
 
     /// Whether release file `file` opens.

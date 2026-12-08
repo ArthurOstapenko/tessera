@@ -1,7 +1,7 @@
 //! Parallel packing helpers for exlr8 block and fp8-row matrices.
 
 use super::format::coded;
-use super::qheal::View;
+use super::overlay::View;
 use crate::file::{Error, File, Shards};
 use crate::offer::{Offer, narrow};
 use std::path::Path;

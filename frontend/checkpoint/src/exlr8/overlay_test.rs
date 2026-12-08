@@ -1,11 +1,11 @@
-//! Tests single-file safetensors manifests, qheal overrides and checksums.
+//! Tests single-file safetensors manifests, overlay overrides and checksums.
 
 use super::format;
-use super::qheal::View;
+use super::overlay::View;
 use crate::exlr8::{self, Release};
 use crate::exlr8_fixture::{
-    Tensor, bf16_bytes, floats, halves, i64s, make_qheal_release, ramp, record, serve, serve_with,
-    sum_u64, u64s, write, write_meta, write_qheal, xxh64,
+    Tensor, bf16_bytes, floats, halves, i64s, make_overlay_release, ramp, record, serve,
+    serve_with, sum_u64, u64s, write, write_meta, write_overlay, xxh64,
 };
 use crate::{File, Offer, Stored};
 use std::path::Path;
@@ -35,8 +35,8 @@ fn check_xxh64_vectors() {
     );
 }
 
-fn check_qheal_dense(dir: &Path) {
-    make_qheal_release(dir);
+fn check_overlay_dense(dir: &Path) {
+    make_overlay_release(dir);
     assert_eq!(Release::open(dir).manifests(), ["bit225", "qh225"]);
     let base = Release::open(dir).manifest("bit225").unwrap();
     let healed = Release::open(dir).manifest("qh225").unwrap();
@@ -116,7 +116,7 @@ fn check_qheal_dense(dir: &Path) {
             "{name} row"
         );
     }
-    // Switching back to a JSON manifest clears qheal overrides.
+    // Switching back to a JSON manifest clears overlay overrides.
     let reset = healed.manifest("bit225").unwrap();
     assert_eq!(reset.floats("model.norm.weight").unwrap(), [1.0; 4]);
     assert_eq!(
@@ -125,7 +125,7 @@ fn check_qheal_dense(dir: &Path) {
     );
 }
 
-fn check_qheal_single(dir: &Path) {
+fn check_overlay_single(dir: &Path) {
     let key = "model.language_model.layers.0.norm.weight";
     let f3 = |k, v: &[f32]| (k, "F32", vec![v.len()], floats(v));
     let (d, v) = ([f3(key, &[1.0, 2.0])], [f3("norm.weight", &[1.0])]);
@@ -203,26 +203,26 @@ fn check_whole_manifest(dir: &Path) {
     }
 }
 
-fn check_qheal_remote(dir: &Path) {
+fn check_overlay_remote(dir: &Path) {
     let f = "exlr8-v4-manifest";
     let pad = "x".repeat(70_000);
     let big_json = format!(r#"{{"format":"{f}","note":"{pad}","dense":{{"0":{{"q":3}}}}}}"#);
     let b4 = [("vocab.norm.weight", "BF16", vec![4], bf16_bytes(&[4.0; 4]))];
-    write_qheal(dir, "big", &[("format", f), ("manifest", &big_json)], &b4);
+    write_overlay(dir, "big", &[("format", f), ("manifest", &big_json)], &b4);
     let nan = [(
         "vocab.norm.weight",
         "BF16",
         vec![4],
         [0xC0u8, 0x7F].repeat(4),
     )];
-    write_qheal(
+    write_overlay(
         dir,
         "rnan",
         &[("format", f), ("manifest", r#"{"dense":{"0":{"q":3}}}"#)],
         &nan,
     );
     std::fs::write(dir.join("manifests/exlr8-manifest-rdup.json"), "{}").unwrap();
-    write_qheal(dir, "rdup", &[("format", f), ("manifest", "{}")], &[]);
+    write_overlay(dir, "rdup", &[("format", f), ("manifest", "{}")], &[]);
     let (base, server) = serve(dir.to_path_buf());
     let qh = Release::from_url(&base).manifest("qh225").unwrap();
     assert_eq!(qh.floats("model.norm.weight").unwrap(), [3.0; 4]);
@@ -377,12 +377,12 @@ fn check_remote_range_faults(dir: &Path) {
     }
 }
 
-fn check_qheal_bad(dir: &Path) {
+fn check_overlay_bad(dir: &Path) {
     let valid_json =
         r#"{"format":"exlr8-v4-manifest","name":"qh","set_id":"s1","dense":{"0":{"q":3}}}"#;
     let ok_meta = [("format", "exlr8-v4-manifest"), ("manifest", valid_json)];
     let check_err = |name: &str, meta: &[(&str, &str)], tensors: &[Tensor], want: &str| {
-        write_qheal(dir, name, meta, tensors);
+        write_overlay(dir, name, meta, tensors);
         let err = Release::open(dir).manifest(name).err().expect(name);
         assert!(err.to_string().contains(want), "{name}: {err}");
         let _ =
@@ -392,7 +392,7 @@ fn check_qheal_bad(dir: &Path) {
     write(&dup_dir.join("dense/exlr8-vocab.safetensors"), &[]);
     std::fs::create_dir_all(dup_dir.join("manifests")).unwrap();
     std::fs::write(dup_dir.join("manifests/exlr8-manifest-a.json"), "{}").unwrap();
-    write_qheal(
+    write_overlay(
         &dup_dir,
         "a",
         &[("format", "exlr8-v4-manifest"), ("manifest", "{}")],
@@ -539,7 +539,7 @@ fn flip_tensor_byte(path: &Path, tensor: &str) {
 /// Corrupted base matrices must fail checksum verification before substitution.
 fn check_corrupt_base(dir: &Path) {
     let d1 = dir.join("corrupt_dense");
-    make_qheal_release(&d1);
+    make_overlay_release(&d1);
     let dense_path = d1.join("dense/exlr8-dense-000.safetensors");
     flip_tensor_byte(&dense_path, "tr.trellis");
     flip_tensor_byte(&dense_path, "i4.q4");
@@ -586,7 +586,7 @@ fn check_corrupt_base(dir: &Path) {
         vec![2],
         floats(&[2.0, 4.0]),
     )];
-    write_qheal(&d2, "qh", &empty, &o2);
+    write_overlay(&d2, "qh", &empty, &o2);
     let err = Release::open(&d2)
         .manifest("qh")
         .unwrap()
@@ -611,7 +611,7 @@ fn check_corrupt_base(dir: &Path) {
         vec![rows],
         floats(&vec![2.0; rows]),
     )];
-    write_qheal(&d3, "qh", &empty, &o3);
+    write_overlay(&d3, "qh", &empty, &o3);
     let r3 = Release::open(&d3).manifest("qh").unwrap();
     let err = Offer::packed_rows(&r3, "model.embed_tokens.weight", (0, 1)).unwrap_err();
     assert!(err.to_string().contains("block 1: base checksum"), "{err}");
@@ -645,22 +645,22 @@ fn check_malformed_record(dir: &Path) {
         ];
         write(&sub.join("dense/exlr8-dense-000.safetensors"), &dn);
         let ov = [("dense.L000.tr.suh", "F16", vec![128], halves(&[1.0; 128]))];
-        write_qheal(&sub, "qh", &empty, &ov);
+        write_overlay(&sub, "qh", &empty, &ov);
         let err = Release::open(&sub).manifest("qh").err().expect(tag);
         assert!(err.to_string().contains(want), "{tag}: {err}");
     }
 }
 
 #[test]
-fn qheal_manifest() {
-    let dir = tessera_testkit::scratch(&format!("{}-qheal-exlr8", std::process::id()));
+fn overlay_manifest() {
+    let dir = tessera_testkit::scratch(&format!("{}-overlay-exlr8", std::process::id()));
     let main = dir.join("main");
     check_xxh64_vectors();
-    check_qheal_dense(&main);
-    check_qheal_single(&dir.join("single"));
+    check_overlay_dense(&main);
+    check_overlay_single(&dir.join("single"));
     check_whole_manifest(&dir.join("whole"));
-    check_qheal_remote(&main);
-    check_qheal_bad(&main);
+    check_overlay_remote(&main);
+    check_overlay_bad(&main);
     check_corrupt_base(&dir.join("corrupt"));
     check_malformed_record(&dir.join("malformed"));
     check_int8(&dir.join("int8"));
@@ -784,7 +784,7 @@ fn check_int8(dir: &Path) {
 )]
 fn encoder_weights_match() {
     use super::format::{codes, halves as read_halves, record};
-    use super::qheal::View;
+    use super::overlay::View;
     use tessera_engine::trellis::rotated;
     let dir = std::env::var("TESSERA_K56_SAMPLES").unwrap();
     let names = [

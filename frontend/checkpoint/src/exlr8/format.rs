@@ -1,7 +1,7 @@
 //! exlr8 matrix formats: records and their decoders.
 
+use super::overlay::View;
 use super::pack::{e4m3_lut, fp8_row_bf16, fp8_row_g128, pack_blocks, pack_turned};
-use super::qheal::View;
 use crate::file::{Error, File};
 use crate::offer::narrow;
 use std::collections::BTreeMap;

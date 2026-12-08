@@ -527,8 +527,8 @@ fn check_missing_codes(dir: &Path) {
     );
 }
 
-/// Qheal overrides apply to routed, mixed and shared experts.
-fn check_qheal_experts(dir: &Path) {
+/// Overlay overrides apply to routed, mixed and shared experts.
+fn check_overlay_experts(dir: &Path) {
     write_dense_stubs(dir, 2);
     write_layer(dir, 1, &[2, 3, 4], ".mul1");
     let mjson = r#"{
@@ -721,7 +721,7 @@ fn experts_and_manifests() {
     check_latent_moe(&dir.join("latent"));
     check_mixed_widths(&dir.join("mixed"));
     check_missing_codes(&dir.join("missing"));
-    check_qheal_experts(&dir.join("qheal"));
+    check_overlay_experts(&dir.join("overlay"));
     std::fs::remove_dir_all(dir).unwrap();
 }
 
