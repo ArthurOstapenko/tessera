@@ -16,7 +16,6 @@ const RGN_PF_ELEMS: usize = RGN_PF_THREADS * 8;
 const RGN_PF_SMEM: usize = 128;
 
 pub(crate) const MIN_ROWS: usize = 9;
-pub(crate) const MAX_ROWS: usize = 1024;
 pub(crate) const MAX_WIDTH: usize = 2 * RGN_PF_ELEMS;
 
 tessera_device::device_module!(
@@ -27,7 +26,7 @@ tessera_device::device_module!(
 tessera_registry::knob_table! {
     kernel "cuda_resid_gate_norm" as ResidGateNormTune;
     min_rows = MIN_ROWS, knob 1..=64;
-    max_rows = MAX_ROWS, knob 64..=4096;
+    max_rows = 0, knob 0..=65536;
     min_blocks, knob 1..=2, unset;
 }
 
@@ -38,7 +37,8 @@ pub(crate) fn check_bounds(
     min_rows: usize,
     max_rows: usize,
 ) -> Option<usize> {
-    if !(min_rows..=max_rows).contains(&rows)
+    if rows < min_rows
+        || (max_rows != 0 && rows > max_rows)
         || width == 0
         || !width.is_multiple_of(8)
         || width > MAX_WIDTH
