@@ -915,75 +915,65 @@ fn half_width_book(book: &str) {
 fn non_gated_experts() {
     let dir = tessera_testkit::scratch(&format!("{}-exlr8-2proj", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    write(
-        &dir.join("dense/exlr8-vocab.safetensors"),
-        &[
-            (
-                "tok_embeddings.weight",
-                "F32",
-                vec![2, 2],
-                floats(&[1.0; 4]),
-            ),
-            ("norm.weight", "F32", vec![2], floats(&[1.0; 2])),
-            ("output.weight", "F32", vec![2, 2], floats(&[1.0; 4])),
-        ],
-    );
-    write(
-        &dir.join("dense/exlr8-dense-000.safetensors"),
-        &[("layers.0.norm.weight", "F32", vec![2], floats(&[1.0; 2]))],
-    );
+    let put = |p: &Path, sub: &str, ns: &str| {
+        let ts: Vec<_> = ns
+            .split_whitespace()
+            .map(|n| (n, "F32", vec![2], floats(&[1.0; 2])))
+            .collect();
+        write(&p.join(format!("dense/{sub}.safetensors")), &ts);
+    };
+    let h = |n, sh, v: &[f32]| (n, "F16", sh, halves(v));
+    let vocab = "tok_embeddings.weight norm.weight output.weight";
+    put(&dir, "exlr8-vocab", vocab);
+    put(&dir, "exlr8-dense-000", "layers.0.norm.weight");
     write_layer_projs(&dir, 1, &[2, 3, 4], ".mul1", false);
     let mjson = r#"{"format":"exlr8-v4-manifest","layers":{"1":{"up":[[3,3],[2,2]],"down":[3,2],"shared":{"up":[4,4],"down":4}}}}"#;
-    write_meta(
-        &dir.join("manifests/exlr8-manifest-ng.safetensors"),
-        &[("format", "exlr8-v4-manifest"), ("manifest", mjson)],
-        &[
-            (
-                "experts.L001.k3.up.su_block",
-                "F16",
-                vec![2, 1],
-                halves(&[9.0, 9.0]),
-            ),
-            (
-                "experts.L001.shared.k4.down.sv_block",
-                "F16",
-                vec![1, 1],
-                halves(&[7.0]),
-            ),
-        ],
-    );
+    let ov = [
+        h("experts.L001.k3.up.su_block", vec![2, 1], &[9.0, 9.0]),
+        h("experts.L001.shared.k4.down.sv_block", vec![1, 1], &[7.0]),
+    ];
+    let hdr = [("format", "exlr8-v4-manifest"), ("manifest", mjson)];
+    let mpath = dir.join("manifests/exlr8-manifest-ng.safetensors");
+    write_meta(&mpath, &hdr, &ov);
     let r = Release::open(&dir).manifest("ng").unwrap();
     let names: Vec<String> = r.slices().into_iter().map(|s| s.name).collect();
-    assert!(names.iter().any(|n| n == "tok_embeddings.weight"));
-    assert!(names.iter().any(|n| n == "norm.weight"));
-    assert!(names.iter().any(|n| n == "output.weight"));
     assert!(!names.iter().any(|n| n.contains(".gate")));
     let at = "layers.1.mlp.";
-    for k in [
-        "experts.up.weight",
-        "experts.down.weight",
-        "shared_experts.up_proj.weight",
-        "shared_experts.down_proj.weight",
-    ] {
+    for k in vocab.split_whitespace() {
+        assert!(names.iter().any(|n| n == k), "missing {k}");
+    }
+    let exp = "experts.up.weight experts.down.weight shared_experts.up_proj.weight shared_experts.down_proj.weight";
+    for k in exp.split_whitespace() {
         assert!(names.contains(&format!("{at}{k}")), "missing {k}");
     }
     assert_eq!(r.floats(&format!("{at}experts.up.su")).unwrap()[0], 9.0);
     assert!(r.packed(&format!("{at}experts.up.weight"), None).is_ok());
-    assert!(
-        r.packed(&format!("{at}shared_experts.down_proj.weight"), None)
-            .is_ok()
-    );
+    let sdown = format!("{at}shared_experts.down_proj.weight");
+    assert!(r.packed(&sdown, None).is_ok());
     let k3 = dir.join("experts/exlr8-layer-001.k3.safetensors");
-    let off = File::open(&k3)
-        .unwrap()
-        .data_range("trellis.up.mul1")
-        .unwrap()
-        .0;
+    let f = File::open(&k3).unwrap();
+    let off = f.data_range("trellis.up.mul1").unwrap().0;
     let mut raw = std::fs::read(&k3).unwrap();
     raw[off as usize] ^= 1;
     std::fs::write(&k3, raw).unwrap();
     let bad = Release::open(&dir).manifest("ng").unwrap();
     assert!(bad.floats(&format!("{at}experts.up.su")).is_err());
+    let llm = dir.join("llm");
+    let v = "llm.model.embed_tokens.weight llm.model.norm.weight llm.lm_head.weight";
+    let d = "llm.model.layers.0.norm.weight llm.model.layers.1.norm.weight";
+    put(&llm, "exlr8-vocab", v);
+    put(&llm, "exlr8-dense", d);
+    put(&llm, "exlr8-extra-perception", "perception.proj.weight");
+    write_layer_projs(&llm, 1, &[4], ".mul1", false);
+    let km = r#"{"format":"exlr8-v4-manifest","layers":{"1":{"up":[[4],[4]],"down":[4,4],"shared":{"up":[4],"down":4}}}}"#;
+    write_manifest(&llm, "k4", km);
+    let lr = Release::open(&llm).manifest("k4").unwrap();
+    assert!(lr.notes().is_empty(), "{:?}", lr.notes());
+    for k in format!("{v} perception.proj.weight").split_whitespace() {
+        assert_eq!(lr.floats(k).unwrap()[0], 1.0, "{k}");
+    }
+    let up = "llm.model.layers.1.mlp.experts.up.weight";
+    assert!(lr.packed(up, None).is_ok());
     std::fs::remove_dir_all(dir).unwrap();
 }
 

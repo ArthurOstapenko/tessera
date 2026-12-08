@@ -205,6 +205,7 @@ impl Release {
             let hf = f.meta("hf_names").map(String::from);
             let full = f.slices().iter().any(|s| {
                 s.name.starts_with("model.")
+                    || s.name.starts_with("llm.")
                     || matches!(s.name.as_str(), "lm_head.weight" | "tok_embeddings.weight")
             });
             Ok((hf, full))
