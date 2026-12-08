@@ -29,6 +29,13 @@ fn count(plan: &Plan, name: &str) -> usize {
         .filter(|s| s.kernel.name() == name)
         .count()
 }
+fn assert_qkv(p: &Plan, w: &str) {
+    let n = p
+        .steps
+        .iter()
+        .filter(|s| s.kernel.name() == w && s.also.len() == 2);
+    assert_eq!((n.count(), count(p, "qkv_rope_scatter")), (1, 1), "{w}");
+}
 /// Bars every `add_rms_norm` kernel variant from `d`.
 fn without_add_norm(mut d: Device) -> Device {
     for p in ["block", "lane"] {
@@ -509,23 +516,25 @@ fn bf16_edges_stay() {
         bandwidth: 1e12,
         ..Platform::assumed(Limits::assumed())
     };
-    for (tag, g, recipe, rows, want_casts) in [
-        ("glm53 m=1", &g_mla, &r_mla, 1u64, 0usize),
-        ("glm53 m=64", &g_mla, &r_mla, 64u64, 0usize),
-        ("qwen3 m=1", &g_qwen, &r_qwen, 1u64, 0usize),
-        ("qwen3 m=64", &g_qwen, &r_qwen, 64u64, 0usize),
+    let mut rocm = Platform::default();
+    (rocm.backend, rocm.arch, rocm.units) = ("rocm".into(), "gfx1151".into(), 40);
+    (rocm.limits.lanes, rocm.limits.group_bytes) = (32, 64 << 10);
+    for (tag, p, g, recipe, rows, qkv) in [
+        ("glm53 m=1", &gpu, &g_mla, &r_mla, 1u64, ""),
+        ("glm53 m=64", &gpu, &g_mla, &r_mla, 64, ""),
+        ("qwen3 m=1", &gpu, &g_qwen, &r_qwen, 1, "cuda_bf16_multi"),
+        ("qwen3 m=64", &gpu, &g_qwen, &r_qwen, 64, ""),
+        ("rocm m=1", &rocm, &g_qwen, &r_qwen, 1, "rocm_bf16_multi"),
+        ("rocm m=8", &rocm, &g_qwen, &r_qwen, 8, "rocm_bf16_multi"),
     ] {
-        let dev = Device::stored(gpu.clone(), &Settings::default())
+        let dev = Device::stored(p.clone(), &Settings::default())
             .unwrap()
             .with(recipe);
         let plan = lower(g, 0, &[(Seqs, 1), (Rows, rows), (Context, 256)], &dev).unwrap();
-        let casts: Vec<&str> = plan
-            .steps
-            .iter()
-            .map(|s| s.kernel.name())
-            .filter(|n| matches!(*n, "widen" | "narrow"))
-            .collect();
-        assert_eq!(casts.len(), want_casts, "{tag}: unexpected casts {casts:?}");
+        assert_eq!(count(&plan, "widen") + count(&plan, "narrow"), 0, "{tag}");
+        if !qkv.is_empty() {
+            assert_qkv(&plan, qkv);
+        }
     }
 }
 
@@ -545,12 +554,13 @@ fn mxfp8_edges_stay() {
     assert!(tessera_lower::Dtype::parse("@kept=mxfp8").is_err());
 
     let g_qwen = qwen3_2048();
+    let pins = Pins::all(named("mxfp8").unwrap())
+        .pin("embed", BF16_FORM)
+        .pin("head", BF16_FORM)
+        .pin("*norm*", tessera_lower::form::F32_FORM)
+        .kept(BF16_FORM);
     let mut recipe = Recipe {
-        pins: Pins::all(named("mxfp8").unwrap())
-            .pin("embed", BF16_FORM)
-            .pin("head", BF16_FORM)
-            .pin("*norm*", tessera_lower::form::F32_FORM)
-            .kept(BF16_FORM),
+        pins: pins.clone(),
         dtype: parse_dtypes(&[
             "@activation=bf16",
             "@norm=mxfp8",
@@ -565,15 +575,18 @@ fn mxfp8_edges_stay() {
     recipe.settle();
 
     let mut sm121 = sm121_plat();
-    sm121.row.as_mut().unwrap().mxfp8_tile = Some([16, 8, 32]);
-    let dev = Device::stored(sm121, &Settings::default())
-        .unwrap()
-        .with(&recipe);
+    let r = sm121.row.as_mut().unwrap();
+    (r.fp16_tile, r.bf16_tile, r.mxfp8_tile) =
+        (Some([16, 8, 16]), Some([16, 8, 16]), Some([16, 8, 32]));
+    let s = Settings::default();
+    let dev = Device::stored(sm121.clone(), &s).unwrap().with(&recipe);
     let plan = lower(&g_qwen, 0, &[(Seqs, 1), (Rows, 128), (Context, 256)], &dev).unwrap();
-    let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
-    assert!(names.contains(&"fast_norm_mxfp8"), "{names:?}");
-    let preps = names.iter().filter(|&&n| n == "fast_mm_mxfp8_prep").count();
-    assert!(preps <= 2, "got {preps}: {names:?}");
+    assert!(count(&plan, "fast_norm_mxfp8") > 0 && count(&plan, "fast_mm_mxfp8_prep") <= 2);
+    let d = Device::guess(&s).on(sm121).pinned(pins.default_native());
+    for (rows, want) in [(1, "cuda_gemv_mxfp8_multi"), (8, "fast_mm_mxfp8_multi")] {
+        let p = lower(&g_qwen, 0, &[(Seqs, 1), (Rows, rows), (Context, 256)], &d).unwrap();
+        assert_qkv(&p, want);
+    }
 }
 
 #[test]

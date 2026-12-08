@@ -532,20 +532,21 @@ impl Pass<'_> {
         };
         let root = 1.0 / (c.stack.head_dim as f32).sqrt();
         let scale = c.scales.attention.unwrap_or(root);
-        let proj = |w: &Linear, b: &B, side: Side| {
+        let (ql, kl, vl) = (l.q.apply(h), l.k.apply(h), l.v.apply(h));
+        let finish = |raw: Tensor, b: &B, side: Side| {
             let count: DimExpr = match side {
                 Side::Query => Heads.into(),
                 Side::Key | Side::Value => KvHeads.into(),
             };
-            let t = turn(heads.split(b.add(w.apply(h)), count, HeadDim), side);
+            let t = turn(heads.split(b.add(raw), count, HeadDim), side);
             match side {
                 Side::Query | Side::Key => heads.rotate(t),
                 Side::Value => t,
             }
         };
-        let q = proj(&l.q, &l.q_bias, Side::Query);
-        let k = proj(&l.k, &l.k_bias, Side::Key);
-        let v = proj(&l.v, &l.v_bias, Side::Value);
+        let q = finish(ql, &l.q_bias, Side::Query);
+        let k = finish(kl, &l.k_bias, Side::Key);
+        let v = finish(vl, &l.v_bias, Side::Value);
         let out = match (kept, self.slots) {
             (Some([keys, values]), Some(slots)) => {
                 let by = [slots, self.positions];
