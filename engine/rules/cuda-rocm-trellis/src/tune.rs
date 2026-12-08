@@ -74,6 +74,7 @@ dtr_knobs! {
     reduce_min_blocks, knob 1..=16, unset;
     @chip
     prefill_min_groups = 1, chip "sm_120";
+    prefill_min_groups = 16, chip "sm_121";
 }
 
 tessera_registry::knob_table! {
@@ -90,6 +91,10 @@ tessera_registry::knob_table! {
     mid_base = 64, chip "sm_120";
     target = 384, chip "sm_120";
     cap_t128 = 6, chip "sm_120";
+    max_base = 65, chip "sm_121";
+    mid_base = 8, chip "sm_121";
+    target = 192, chip "sm_121";
+    cap_t128 = 3, chip "sm_121";
 }
 
 tessera_registry::knob_table! {

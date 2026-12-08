@@ -497,7 +497,7 @@ fn cuda_trellis_selection() {
     assert_eq!(step_names(&with_epi(g2k.clone(), 6), 64, &dev_rot), red);
     let g4k = linear(&rows, 4096, 4096);
     assert_eq!(
-        step_names(&with_epi(g4k, 8), 65, &dev_rot),
+        step_names(&with_epi(g4k, 8), 257, &dev_rot),
         ["trellis_prep_f16", "trellis_turned_f16_trellis_k4"]
     );
     let mut dev_k = Device::default().on(cuda).pinned(Pins::all(tr_rot));
