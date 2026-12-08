@@ -148,16 +148,18 @@ impl Release {
     }
 
     fn detect_layout(&self) -> Layout {
-        if let Ok(Some(mut g)) = self.with(VOCAB, |f| Groups::read(f, "dense/")) {
-            g.extras = self.extras_in("dense/");
-            return Layout::Groups(g);
-        }
-        if let Ok(d) = self.read_dense() {
-            return Layout::Dense(d);
-        }
-        if let Ok(Some(mut g)) = self.with("exlr8-vocab", |f| Groups::read(f, "")) {
-            g.extras = self.extras_in("");
-            return Layout::Groups(g);
+        for (vocab, subdir) in [(VOCAB, "dense/"), ("exlr8-vocab", "")] {
+            if let Ok(Some(mut g)) = self.with(vocab, |f| Groups::read(f, subdir)) {
+                if let Where::Dir(dir) = &self.at {
+                    g.scan_dir(dir);
+                }
+                return Layout::Groups(g);
+            }
+            if subdir == "dense/"
+                && let Ok(d) = self.read_dense()
+            {
+                return Layout::Dense(d);
+            }
         }
         Layout::Groups(Groups::fallback())
     }
@@ -783,7 +785,7 @@ impl Release {
                 Layout::Dense(d) => {
                     d.single.is_none() && self.has(&format!("dense/exlr8-dense-{layer:03}"))
                 }
-                Layout::Groups(g) => self.has(&g.text_file(layer)),
+                Layout::Groups(g) => g.has_text(layer, |f| self.has(f)),
             };
             if !has_idx && !has_dense {
                 break;

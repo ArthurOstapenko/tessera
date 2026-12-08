@@ -67,7 +67,7 @@ pub(crate) const VALUE_DIM: DimName = DimName::named("ValueDim");
 /// Rows a causal filter reads, its own included.
 pub(crate) const WINDOW: DimName = DimName::named("Window");
 /// Kept conv history rows per linear layer.
-const GDN_HIST: DimName = DimName::named("GdnHist");
+pub(crate) const GDN_HIST: DimName = DimName::named("GdnHist");
 /// Active vocabulary prefix for headless MTP unembed.
 const DRAFT_VOCAB: DimName = DimName::named("DraftVocab");
 

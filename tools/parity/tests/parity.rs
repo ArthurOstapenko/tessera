@@ -1,6 +1,7 @@
 //! Every model's tests, one folder each.
 
 mod deepseek;
+mod drama3;
 mod eg2;
 mod ergo;
 mod ernie55;

@@ -32,17 +32,17 @@ const LM: &str = "model.language_model";
 const PLAIN: &str = "model";
 const EMBED_STEMS: [&str; 2] = ["model.language_model.embed_tokens", "model.embed_tokens"];
 
-fn find_host_embed(
+pub(crate) fn find_host_embed_sized(
     dir: &Path,
     manifest: Option<&str>,
     user: &[Rule],
     overrides: &tessera_bundle_core::Overrides,
-    cfg: &Config,
+    (tied, vocab, hidden): (bool, u64, u64),
 ) -> Result<Option<PleConfig>> {
-    if cfg.tied || overrides.uses_device_embed() {
+    if tied || overrides.uses_device_embed() {
         return Ok(None);
     }
-    let want = [cfg.stack.vocab as usize, cfg.stack.hidden as usize];
+    let want = [vocab as usize, hidden as usize];
     match tessera_bundle_core::family::host_embed_named(
         dir,
         manifest,
@@ -54,6 +54,22 @@ fn find_host_embed(
         Err(e) if matches!(e.downcast_ref::<CpError>(), Some(CpError::Missing(_))) => Ok(None),
         Err(e) => Err(e),
     }
+}
+
+fn find_host_embed(
+    dir: &Path,
+    manifest: Option<&str>,
+    user: &[Rule],
+    overrides: &tessera_bundle_core::Overrides,
+    cfg: &Config,
+) -> Result<Option<PleConfig>> {
+    find_host_embed_sized(
+        dir,
+        manifest,
+        user,
+        overrides,
+        (cfg.tied, cfg.stack.vocab, cfg.stack.hidden),
+    )
 }
 
 /// Picks `model.language_model` for multimodal checkpoints, else `model`.
@@ -198,8 +214,8 @@ const HC: &str = "norm=hc_norm down=input_mix_weight_down up=input_mix_weight_up
 const HC_INJ: &str =
     "norm=hc_norm down=input_mix_weight_down up=input_mix_weight_up inject=block_inject_weight";
 const PLE: &str = "key_proj value_proj conv=conv1d norm_key norm_query norm_conv";
-const LIN: &str = "q=in_proj_q k=in_proj_k v=in_proj_v z=in_proj_z b=in_proj_b a=in_proj_a conv_q=conv1d_q conv_k=conv1d_k conv_v=conv1d_v dt_bias a_log=A_log norm out=out_proj";
-const FULL: &str = "q=q_proj k=k_proj v=v_proj q_norm k_norm o=o_proj";
+pub(crate) const LIN: &str = "q=in_proj_q k=in_proj_k v=in_proj_v z=in_proj_z b=in_proj_b a=in_proj_a conv_q=conv1d_q conv_k=conv1d_k conv_v=conv1d_v dt_bias a_log=A_log norm out=out_proj";
+pub(crate) const FULL: &str = "q=q_proj k=k_proj v=v_proj q_norm k_norm o=o_proj";
 const IDX: &str = "qk=index_qk_proj q_norm=q_layernorm k_norm=k_layernorm";
 const MLP: &str = "gate=gate_proj up=up_proj down=down_proj";
 

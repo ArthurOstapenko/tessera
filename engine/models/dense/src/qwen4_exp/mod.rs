@@ -422,6 +422,15 @@ pub struct MoeOf<E: ExpertSet> {
 pub type Moe = MoeOf<PlainExperts>;
 pub type RotatedMoe = MoeOf<CodedExperts>;
 
+impl<E: ExpertSet> MoeOf<E> {
+    /// Applies routed and gated shared experts without calibration taps.
+    pub(crate) fn apply(&self, m: &Model, h: &Tensor, norm_topk_prob: bool) -> Tensor {
+        let (picks, gate, sh_in) = route_gated(&self.router, &self.shared, h, norm_topk_prob);
+        let shared = || self.shared.down(h, sh_in, &gate);
+        routed_calib(m, &self.experts, h, picks, shared, &CalibTaps::default())
+    }
+}
+
 impl<E: ExpertSet> Routed for MoeOf<E> {
     const FIELD: &'static str = "moe";
     const KIND: Composite = Composite::Moe;

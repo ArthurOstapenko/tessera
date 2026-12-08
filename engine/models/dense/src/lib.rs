@@ -2,6 +2,7 @@
 
 pub mod decoder;
 pub mod dflash;
+pub mod drama3;
 pub mod eg2;
 pub mod gemma4;
 pub mod nanogpt;

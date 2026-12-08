@@ -86,6 +86,7 @@ Other weights can be automatically loaded with `tessera --model hf:<owner>/<name
 
 | Architecture | `model_type` | `architectures` or `_class_name` |
 | --- | --- | --- |
+| `drama3` | `fish_omni`, `fish_omni_text` | `FishOmniModel` |
 | `eg2` |  | `EmbeddingGemma2Model` |
 | `ergo` | `ergo` | `ErgoForCausalLM` |
 | `ernie55` | `ernie5_5_moe` | `Ernie5_5_MoeForCausalLM` |

@@ -2,7 +2,7 @@ use tessera_bundle::names::rules;
 use tessera_bundle_core::{AUDIO_LOADERS, VISION_LOADERS};
 
 /// Every family name, grouped by registering crate.
-const DENSE: [&str; 10] = [
+const DENSE: [&str; 11] = [
     "qwen2",
     "qwen3",
     "qwen3_moe",
@@ -13,6 +13,7 @@ const DENSE: [&str; 10] = [
     "qwen35",
     "qwen3_asr",
     "qwen4_exp",
+    "drama3",
 ];
 const MOE: [&str; 7] = [
     "mla", "kimi_k31", "ernie55", "glm53f", "hy4", "inkling2", "ergo",

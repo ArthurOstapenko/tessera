@@ -116,24 +116,34 @@ fn stored_width(widths: &HashMap<(usize, String), u32>, layer: usize, local: &st
     }
 }
 
-/// Scans `subdir` for `exlr8-extra-*.safetensors` and `exlr8-mtp.safetensors`.
-pub(crate) fn scan_extras(dir: &Path, subdir: &str) -> Vec<String> {
-    let mut extras = Vec::new();
+/// Lists `(stem, file)` for `.safetensors` files directly in `dir/subdir`.
+fn dir_stems(dir: &Path, subdir: &str) -> Vec<String> {
     let path = if subdir.is_empty() {
         dir.to_path_buf()
     } else {
         dir.join(subdir.trim_end_matches('/'))
     };
-    if let Ok(listed) = std::fs::read_dir(path) {
-        for entry in listed.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if let Some(stem) = name.strip_suffix(".safetensors")
-                && (stem.starts_with("exlr8-extra-") || stem == "exlr8-mtp")
-            {
-                extras.push(format!("{subdir}{stem}"));
-            }
-        }
-    }
+    let Ok(listed) = std::fs::read_dir(path) else {
+        return Vec::new();
+    };
+    listed
+        .flatten()
+        .filter_map(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .strip_suffix(".safetensors")
+                .map(str::to_string)
+        })
+        .collect()
+}
+
+/// Scans `subdir` for `exlr8-extra-*.safetensors` and `exlr8-mtp.safetensors`.
+pub(crate) fn scan_extras(dir: &Path, subdir: &str) -> Vec<String> {
+    let mut extras: Vec<String> = dir_stems(dir, subdir)
+        .into_iter()
+        .filter(|s| s.starts_with("exlr8-extra-") || s == "exlr8-mtp")
+        .map(|s| format!("{subdir}{s}"))
+        .collect();
     extras.sort();
     extras
 }
@@ -226,6 +236,19 @@ const NEMOTRON_PARSE: &[(&str, &str)] = &[
     ("vision", "encoder.model_encoder.radio_model.model.blocks."),
 ];
 
+/// Whether `group` holds text backbone layers.
+fn is_text(group: &str) -> bool {
+    matches!(group, "text" | "gdn" | "attn")
+}
+
+/// Group prefixes for `fish_omni` releases.
+const FISH_OMNI: &[(&str, &str)] = &[
+    ("gdn", "model.language_model.layers."),
+    ("attn", "model.language_model.layers."),
+    ("mtp_shared", "audio_decoder_mtp_shared.layers."),
+    ("mtp", "audio_decoder_mtp.layers."),
+];
+
 /// Multi-group dense layout: vocab, global, and per-group layer files.
 pub(crate) struct Groups {
     dir: String,
@@ -233,6 +256,8 @@ pub(crate) struct Groups {
     vocab_prefix: String,
     vocab: Vec<(String, String)>,
     pub(crate) extras: Vec<String>,
+    /// Local layer indices discovered per group, sorted.
+    layers: HashMap<&'static str, Vec<usize>>,
     /// Manifest width for each text `(layer, matrix)`.
     pub(crate) widths: HashMap<(usize, String), u32>,
     /// Manifest expert widths, by layer and projection.
@@ -248,6 +273,7 @@ impl Groups {
             vocab_prefix: "language_model.".into(),
             vocab: Vec::new(),
             extras: Vec::new(),
+            layers: HashMap::new(),
             widths: HashMap::new(),
             experts: experts::Widths::default(),
         }
@@ -260,6 +286,11 @@ impl Groups {
             "qwen3_vl" | "qwen4" | "qwen4_moe" | "qwen4_exp" => {
                 (QWEN3_VL, "model.language_model.", &[("lm_head", "lm_head")])
             }
+            "fish_omni" => (
+                FISH_OMNI,
+                "model.language_model.",
+                &[("lm_head", "lm_head")],
+            ),
             "qwen4_text" | "qwen4_moe_text" | "qwen4_exp_text" => {
                 (QWEN4_TEXT, "model.", &[("lm_head", "lm_head")])
             }
@@ -303,9 +334,28 @@ impl Groups {
             vocab_prefix,
             vocab,
             extras: Vec::new(),
+            layers: HashMap::new(),
             widths: HashMap::new(),
             experts: experts::Widths::default(),
         }))
+    }
+
+    /// Scans local shards for extras and per-group layer indices.
+    pub(crate) fn scan_dir(&mut self, root: &Path) {
+        for stem in dir_stems(root, &self.dir) {
+            if stem.starts_with("exlr8-extra-") || stem == "exlr8-mtp" {
+                self.extras.push(format!("{}{stem}", self.dir));
+            } else if let Some((grp, n)) = stem
+                .strip_prefix("exlr8-dense-")
+                .and_then(|r| r.rsplit_once('-'))
+                && let Ok(idx) = n.parse()
+                && let Some(&(g, _)) = self.groups.iter().find(|&&(g, _)| g == grp)
+            {
+                self.layers.entry(g).or_default().push(idx);
+            }
+        }
+        self.extras.sort();
+        self.layers.values_mut().for_each(|v| v.sort_unstable());
     }
 
     /// Stem of the vocabulary shard file.
@@ -317,12 +367,14 @@ impl Groups {
     pub(crate) fn text_prefix(&self) -> Option<&'static str> {
         self.groups
             .iter()
-            .find_map(|&(group, prefix)| (group == "text").then_some(prefix))
+            .find_map(|&(g, p)| is_text(g).then_some(p))
     }
 
-    /// Stem of text layer `layer`'s dense shard file.
-    pub(crate) fn text_file(&self, layer: usize) -> String {
-        format!("{}exlr8-dense-text-{layer:03}", self.dir)
+    /// Whether a text backbone layer shard exists.
+    pub(crate) fn has_text(&self, layer: usize, has: impl Fn(&str) -> bool) -> bool {
+        self.groups
+            .iter()
+            .any(|&(g, _)| is_text(g) && has(&format!("{}exlr8-dense-{g}-{layer:03}", self.dir)))
     }
 
     /// Rejects manifest tensor overrides targeting single-group dense shards.
@@ -350,19 +402,25 @@ impl Groups {
         name: &str,
         has_tensor: impl Fn(&str, &str) -> bool,
     ) -> (String, String) {
+        let mut fallback = None;
         for &(group, prefix) in self.groups {
             if let Some(rest) = name.strip_prefix(prefix)
                 && let Some((layer, local)) = rest.split_once('.')
                 && let Ok(layer) = layer.parse::<usize>()
             {
                 let file = format!("{}exlr8-dense-{group}-{layer:03}", self.dir);
-                let stored = if group == "text" {
-                    stored_width(&self.widths, layer, local)
-                } else {
-                    local.into()
+                let stored = match group {
+                    "text" | "gdn" | "attn" => stored_width(&self.widths, layer, local),
+                    _ => local.into(),
                 };
-                return (file, stored);
+                if has_tensor(&file, &stored) {
+                    return (file, stored);
+                }
+                fallback.get_or_insert((file, stored));
             }
+        }
+        if let Some(pair) = fallback {
+            return pair;
         }
         for (stem, hf) in &self.vocab {
             if let Some(end) = past(name, hf) {
@@ -400,20 +458,26 @@ impl Groups {
             out.push(Shard::new(extra.clone(), String::new()));
         }
         for &(group, prefix) in self.groups {
-            for layer in 0.. {
-                let file = format!("{}exlr8-dense-{group}-{layer:03}", self.dir);
-                if !exists(&file) {
-                    break;
-                }
-                let mut shard = Shard::new(file, format!("{prefix}{layer}."));
-                if group == "text" {
-                    for ((at, matrix), k) in &self.widths {
-                        if *at == layer {
-                            shard.picked.push((matrix.clone(), *k));
-                        }
-                    }
+            let push = |layer: usize| {
+                let mut shard = Shard::new(
+                    format!("{}exlr8-dense-{group}-{layer:03}", self.dir),
+                    format!("{prefix}{layer}."),
+                );
+                if is_text(group) {
+                    shard.picked.extend(
+                        self.widths
+                            .iter()
+                            .filter(|&(&(at, _), _)| at == layer)
+                            .map(|((_, m), &k)| (m.clone(), k)),
+                    );
                 }
                 out.push(shard);
+            };
+            match self.layers.get(group) {
+                Some(found) => found.iter().copied().for_each(push),
+                None => (0..)
+                    .take_while(|l| exists(&format!("{}exlr8-dense-{group}-{l:03}", self.dir)))
+                    .for_each(push),
             }
         }
         out
