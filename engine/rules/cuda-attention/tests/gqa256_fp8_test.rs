@@ -1,4 +1,4 @@
-//! CUDA FP8 listed GQA-256 kernel parity and edge-case tests.
+//! CUDA FP8 and NVFP4 listed GQA-256 kernel parity tests.
 
 use tessera_attention as _;
 use tessera_cuda_attention as _;
@@ -8,7 +8,7 @@ use tessera_gpukit::platform::{Asked, Platform};
 use tessera_graph::DimName::{Context, HeadDim, Heads, KvHeads, Picks, Rows, Seqs};
 use tessera_graph::{DType, Dim, EntryKind, Graph, Mask, PathSeg, Port, Role, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
-use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM};
+use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, Load, NVFP4_FORM};
 use tessera_lower::{Compute, Device, Limits, Pins, Source, kept, lower};
 use tessera_run::{Backed, HostPool, open};
 use tessera_run_device::testing::runs;
@@ -170,114 +170,125 @@ fn upload_pages(runner: &mut dyn tessera_run::Run, plan: &tessera_lower::Plan, p
 #[test]
 fn gqa256_fp8_io_variants() {
     // Distinct entry names and load_keys across all 4 I/O combos.
-    let (mut entries, mut keys) = (Vec::new(), Vec::new());
-    for (q_dt, y_form, splits, want) in [
-        (DType::F32, F32_FORM, 1, "tessera_gqa256_attend_fp8"),
-        (DType::Bf16, F32_FORM, 1, "bf16x_tessera_gqa256_attend_fp8"),
-        (DType::F32, BF16_FORM, 1, "bf16y_tessera_gqa256_attend_fp8"),
-        (
-            DType::Bf16,
-            BF16_FORM,
-            1,
-            "bf16xy_tessera_gqa256_attend_fp8",
-        ),
-        (DType::Bf16, BF16_FORM, 2, "bf16x_tessera_gqa256_attend_fp8"),
-    ] {
-        let mut g = ragged_graph(1, 64, 4, 24, 2, 64, false);
-        (g.entries[0].inputs[0].ty.dtype, g.nodes[0].ty.dtype) = (q_dt, q_dt);
-        let mut dev = cuda_dev("sm_121").pinned(Pins::default().kept(FP8_FORM).outputs(y_form));
-        dev.knobs
-            .parse(&format!("fast_gqa256_attend:splits={splits}"))
-            .unwrap();
-        let plan = lower(&g, 0, &[(Seqs, 1), (Context, 64), (Rows, 4)], &dev).unwrap();
-        let (entry, key) = find_entry(&plan, "fast_gqa256_attend");
-        assert_eq!(entry, want);
-        if splits == 1 {
-            entries.push(entry);
-            keys.push(key.unwrap());
-        } else {
-            assert_eq!(
-                find_entry(&plan, "fast_gqa256_reduce").0,
-                "bf16_tessera_gqa256_reduce"
-            );
+    for (kv_form, suffix) in [(FP8_FORM, "fp8"), (NVFP4_FORM, "nvfp4")] {
+        let (mut entries, mut keys) = (Vec::new(), Vec::new());
+        for (q_dt, y_form, splits, prefix) in [
+            (DType::F32, F32_FORM, 1, ""),
+            (DType::Bf16, F32_FORM, 1, "bf16x_"),
+            (DType::F32, BF16_FORM, 1, "bf16y_"),
+            (DType::Bf16, BF16_FORM, 1, "bf16xy_"),
+            (DType::Bf16, BF16_FORM, 2, "bf16x_"),
+        ] {
+            let want = format!("{prefix}tessera_gqa256_attend_{suffix}");
+            let mut g = ragged_graph(1, 64, 4, 24, 2, 64, false);
+            (g.entries[0].inputs[0].ty.dtype, g.nodes[0].ty.dtype) = (q_dt, q_dt);
+            let mut dev = cuda_dev("sm_121").pinned(Pins::default().kept(kv_form).outputs(y_form));
+            dev.knobs
+                .parse(&format!("fast_gqa256_attend:splits={splits}"))
+                .unwrap();
+            let plan = lower(&g, 0, &[(Seqs, 1), (Context, 64), (Rows, 4)], &dev).unwrap();
+            let (entry, key) = find_entry(&plan, "fast_gqa256_attend");
+            assert_eq!(entry, want);
+            if splits == 1 {
+                entries.push(entry);
+                keys.push(key.unwrap());
+            } else {
+                assert_eq!(
+                    find_entry(&plan, "fast_gqa256_reduce").0,
+                    "bf16_tessera_gqa256_reduce"
+                );
+            }
         }
+        entries.sort_unstable();
+        entries.dedup();
+        keys.sort_unstable();
+        keys.dedup();
+        assert_eq!((entries.len(), keys.len()), (4, 4));
     }
-    entries.sort_unstable();
-    entries.dedup();
-    keys.sort_unstable();
-    keys.dedup();
-    assert_eq!((entries.len(), keys.len()), (4, 4));
 
     // Live CUDA parity across all 4 I/O variants.
     let (ctx, rows, picks) = (64usize, 16usize, 64usize);
     let sizes = [(Seqs, 1), (Context, ctx as u64), (Rows, rows as u64)];
     let g_ref = ragged_graph(1, ctx as u64, rows as u64, 24, 2, picks as u64, false);
-    let mut noise = Noise(701);
-    let q_t = fill(&g_ref, &g_ref.entries[0].inputs[0].ty, &sizes, &mut noise).unwrap();
-    let k_t = fill(&g_ref, &g_ref.entries[0].inputs[1].ty, &sizes, &mut noise).unwrap();
-    let v_t = fill(&g_ref, &g_ref.entries[0].inputs[2].ty, &sizes, &mut noise).unwrap();
-    let mut ids = vec![SKIP; rows * picks];
-    for r in 0..rows {
-        for i in 0..=r {
-            ids[r * picks + i] = ((i * 5 + r) % (r + 1)) as u32;
-        }
-    }
-    let q_bf16_bytes: Vec<u8> = q_t
-        .floats()
-        .unwrap()
-        .iter()
-        .flat_map(|&v| {
-            let b = v.to_bits();
-            ((b.wrapping_add(0x7fff + ((b >> 16) & 1)) >> 16) as u16).to_le_bytes()
-        })
-        .collect();
-    let q_bf16 = Tensor::from_bytes(vec![rows, 24, 256], DType::Bf16, &q_bf16_bytes);
-    let feeds = pack_feeds(
-        q_t,
-        k_t,
-        v_t,
-        ids,
-        vec![0; rows],
-        (0..rows as u32).collect(),
-        picks,
-    );
-    let want = run_kept(&g_ref, &[], &mut Store::default(), 0, &feeds).unwrap();
-    let expected = want[0].floats().unwrap();
-    let views_f32: Vec<_> = feeds.iter().map(Tensor::view).collect();
-    let mut views_bf16 = views_f32.clone();
-    views_bf16[0] = q_bf16.view();
-
-    for settings in cuda_runs!() {
-        for (q_form, y_form, splits, want_entry) in [
-            (F32_FORM, F32_FORM, 1, "tessera_gqa256_attend_fp8"),
-            (BF16_FORM, F32_FORM, 1, "bf16x_tessera_gqa256_attend_fp8"),
-            (F32_FORM, BF16_FORM, 1, "bf16y_tessera_gqa256_attend_fp8"),
-            (BF16_FORM, BF16_FORM, 1, "bf16xy_tessera_gqa256_attend_fp8"),
-            (BF16_FORM, BF16_FORM, 2, "bf16x_tessera_gqa256_attend_fp8"),
-        ] {
-            let mut g = g_ref.clone();
-            let bf16_q = q_form.name() == "bf16";
-            if bf16_q {
-                (g.entries[0].inputs[0].ty.dtype, g.nodes[0].ty.dtype) = (DType::Bf16, DType::Bf16);
+    for (kv_form, suffix, snap, tol) in [
+        (FP8_FORM, "fp8", false, 4.0e-2f32),
+        (NVFP4_FORM, "nvfp4", true, 1.5e-2),
+        (NVFP4_FORM, "nvfp4", false, 2.5e-1),
+    ] {
+        let mut noise = Noise(701);
+        let q_t = fill(&g_ref, &g_ref.entries[0].inputs[0].ty, &sizes, &mut noise).unwrap();
+        let raw_k = fill(&g_ref, &g_ref.entries[0].inputs[1].ty, &sizes, &mut noise).unwrap();
+        let raw_v = fill(&g_ref, &g_ref.entries[0].inputs[2].ty, &sizes, &mut noise).unwrap();
+        let (k_t, v_t) = if snap {
+            (snap_nvfp4(raw_k), snap_nvfp4(raw_v))
+        } else {
+            (raw_k, raw_v)
+        };
+        let mut ids = vec![SKIP; rows * picks];
+        for r in 0..rows {
+            for i in 0..=r {
+                ids[r * picks + i] = ((i * 5 + r) % (r + 1)) as u32;
             }
-            let dev = fp8_dev(
-                Device::guess(&settings),
-                Pins::default().kept(FP8_FORM).outputs(y_form),
-                Some(splits),
-            );
-            let plan = lower(&g, 0, &sizes, &dev).unwrap();
-            assert_eq!(find_entry(&plan, "fast_gqa256_attend").0, want_entry);
-            let views = if bf16_q { &views_bf16 } else { &views_f32 };
-            let got = open(plan, &settings).unwrap().run(views).unwrap()[0]
-                .view()
-                .to_f32()
-                .unwrap();
-            assert_close(
-                &format!("{want_entry} splits={splits}"),
-                &got,
-                expected,
-                4.0e-2,
-            );
+        }
+        let q_bf16_bytes: Vec<u8> = q_t
+            .floats()
+            .unwrap()
+            .iter()
+            .flat_map(|&v| {
+                let b = v.to_bits();
+                ((b.wrapping_add(0x7fff + ((b >> 16) & 1)) >> 16) as u16).to_le_bytes()
+            })
+            .collect();
+        let q_bf16 = Tensor::from_bytes(vec![rows, 24, 256], DType::Bf16, &q_bf16_bytes);
+        let feeds = pack_feeds(
+            q_t,
+            k_t,
+            v_t,
+            ids,
+            vec![0; rows],
+            (0..rows as u32).collect(),
+            picks,
+        );
+        let want = run_kept(&g_ref, &[], &mut Store::default(), 0, &feeds).unwrap();
+        let expected = want[0].floats().unwrap();
+        let views_f32: Vec<_> = feeds.iter().map(Tensor::view).collect();
+        let mut views_bf16 = views_f32.clone();
+        views_bf16[0] = q_bf16.view();
+
+        for settings in cuda_runs!() {
+            for (q_form, y_form, splits, prefix) in [
+                (F32_FORM, F32_FORM, 1, ""),
+                (BF16_FORM, F32_FORM, 1, "bf16x_"),
+                (F32_FORM, BF16_FORM, 1, "bf16y_"),
+                (BF16_FORM, BF16_FORM, 1, "bf16xy_"),
+                (BF16_FORM, BF16_FORM, 2, "bf16x_"),
+            ] {
+                let want_entry = format!("{prefix}tessera_gqa256_attend_{suffix}");
+                let mut g = g_ref.clone();
+                let bf16_q = q_form.name() == "bf16";
+                if bf16_q {
+                    (g.entries[0].inputs[0].ty.dtype, g.nodes[0].ty.dtype) =
+                        (DType::Bf16, DType::Bf16);
+                }
+                let dev = fp8_dev(
+                    Device::guess(&settings),
+                    Pins::default().kept(kv_form).outputs(y_form),
+                    Some(splits),
+                );
+                let plan = lower(&g, 0, &sizes, &dev).unwrap();
+                assert_eq!(find_entry(&plan, "fast_gqa256_attend").0, want_entry);
+                let views = if bf16_q { &views_bf16 } else { &views_f32 };
+                let got = open(plan, &settings).unwrap().run(views).unwrap()[0]
+                    .view()
+                    .to_f32()
+                    .unwrap();
+                assert_close(
+                    &format!("{want_entry} splits={splits} snap={snap}"),
+                    &got,
+                    expected,
+                    tol,
+                );
+            }
         }
     }
 }
@@ -293,72 +304,103 @@ fn snap_fp8(t: Tensor) -> Tensor {
     Tensor::f32(shape, vals)
 }
 
+fn snap_nvfp4(t: Tensor) -> Tensor {
+    // Exact E2M1 * 0.5 grid for lossless NVFP4 parity.
+    const GRID: [f32; 8] = [0.0, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0];
+    let shape = t.shape.clone();
+    let mut vals: Vec<f32> = t
+        .floats()
+        .unwrap()
+        .iter()
+        .map(|&x| {
+            let ax = x.abs();
+            let best = *GRID
+                .iter()
+                .min_by(|a, b| (ax - **a).abs().total_cmp(&(ax - **b).abs()))
+                .unwrap();
+            best.copysign(x)
+        })
+        .collect();
+    for blk in vals.as_chunks_mut::<16>().0 {
+        blk[0] = 3.0f32.copysign(if blk[0] == 0.0 { 1.0 } else { blk[0] });
+    }
+    Tensor::f32(shape, vals)
+}
+
+type SnapCase = (&'static dyn Load, fn(Tensor) -> Tensor, f32);
+
 #[test]
 fn gqa256_fp8_picks_holes() {
     // Non-multiple-of-32 picks, interior holes, empty tiles, empty rows.
-    for (picks, splits) in [
-        (1usize, 1usize),
-        (17, 1),
-        (33, 1),
-        (33, 2),
-        (65, 1),
-        (65, 3),
-    ] {
-        let (ctx, rows) = (96usize, 16usize);
-        let sizes = [(Seqs, 1), (Context, ctx as u64), (Rows, rows as u64)];
-        let g = ragged_graph(1, ctx as u64, rows as u64, 24, 2, picks as u64, false);
-        let mut noise = Noise(811 + picks as u64 * 13 + splits as u64);
-        let q_t = fill(&g, &g.entries[0].inputs[0].ty, &sizes, &mut noise).unwrap();
-        let k_t = snap_fp8(fill(&g, &g.entries[0].inputs[1].ty, &sizes, &mut noise).unwrap());
-        let v_t = snap_fp8(fill(&g, &g.entries[0].inputs[2].ty, &sizes, &mut noise).unwrap());
-        let slots = vec![0u32; rows];
-        let positions: Vec<u32> = (0..rows as u32).collect();
-        let mut ids = vec![SKIP; rows * picks];
-        for (r, &pos) in positions.iter().enumerate() {
-            let row = &mut ids[r * picks..(r + 1) * picks];
-            if r == rows - 1 {
-                continue;
-            }
-            if picks >= 65 && r == 4 {
-                // Empty leading and middle tiles, valid trailing tail.
-                row[64] = pos;
-                continue;
-            }
-            if picks >= 33 && r == 5 {
-                // Empty first tile, scattered hits in second tile.
-                row[32] = 0;
-                continue;
-            }
-            for (i, dst) in row.iter_mut().enumerate() {
-                if (i + r) % 3 == 0 {
-                    *dst = ((pos as usize + i * 7) % (pos as usize + 1)) as u32;
+    let forms: [SnapCase; 2] = [
+        (FP8_FORM, snap_fp8, 1.0e-2),
+        (NVFP4_FORM, snap_nvfp4, 1.5e-2),
+    ];
+    for (kv_form, snap, tol) in forms {
+        for (picks, splits) in [
+            (1usize, 1usize),
+            (17, 1),
+            (33, 1),
+            (33, 2),
+            (65, 1),
+            (65, 3),
+        ] {
+            let (ctx, rows) = (96usize, 16usize);
+            let sizes = [(Seqs, 1), (Context, ctx as u64), (Rows, rows as u64)];
+            let g = ragged_graph(1, ctx as u64, rows as u64, 24, 2, picks as u64, false);
+            let mut noise = Noise(811 + picks as u64 * 13 + splits as u64);
+            let q_t = fill(&g, &g.entries[0].inputs[0].ty, &sizes, &mut noise).unwrap();
+            let k_t = snap(fill(&g, &g.entries[0].inputs[1].ty, &sizes, &mut noise).unwrap());
+            let v_t = snap(fill(&g, &g.entries[0].inputs[2].ty, &sizes, &mut noise).unwrap());
+            let slots = vec![0u32; rows];
+            let positions: Vec<u32> = (0..rows as u32).collect();
+            let mut ids = vec![SKIP; rows * picks];
+            for (r, &pos) in positions.iter().enumerate() {
+                let row = &mut ids[r * picks..(r + 1) * picks];
+                if r == rows - 1 {
+                    continue;
+                }
+                if picks >= 65 && r == 4 {
+                    // Empty leading and middle tiles, valid trailing tail.
+                    row[64] = pos;
+                    continue;
+                }
+                if picks >= 33 && r == 5 {
+                    // Empty first tile, scattered hits in second tile.
+                    row[32] = 0;
+                    continue;
+                }
+                for (i, dst) in row.iter_mut().enumerate() {
+                    if (i + r) % 3 == 0 {
+                        *dst = ((pos as usize + i * 7) % (pos as usize + 1)) as u32;
+                    }
                 }
             }
-        }
-        let feeds = pack_feeds(q_t, k_t, v_t, ids, slots, positions, picks);
-        let want = run_kept(&g, &[], &mut Store::default(), 0, &feeds).unwrap();
-        let expected = want[0].floats().unwrap();
-        let views: Vec<_> = feeds.iter().map(Tensor::view).collect();
+            let feeds = pack_feeds(q_t, k_t, v_t, ids, slots, positions, picks);
+            let want = run_kept(&g, &[], &mut Store::default(), 0, &feeds).unwrap();
+            let expected = want[0].floats().unwrap();
+            let views: Vec<_> = feeds.iter().map(Tensor::view).collect();
 
-        for settings in cuda_runs!() {
-            let dev = fp8_dev(
-                Device::guess(&settings),
-                Pins::all(BF16_FORM).kept(FP8_FORM),
-                Some(splits),
-            );
-            let plan = lower(&g, 0, &sizes, &dev).unwrap();
-            assert!(
-                plan.steps
-                    .iter()
-                    .any(|s| s.kernel.name() == "fast_gqa256_attend")
-            );
-            let got = open(plan, &settings).unwrap().run(&views).unwrap();
-            assert_close(
-                &format!("picks={picks} splits={splits}"),
-                got[0].floats().unwrap(),
-                expected,
-                1.0e-2,
-            );
+            for settings in cuda_runs!() {
+                let dev = fp8_dev(
+                    Device::guess(&settings),
+                    Pins::all(BF16_FORM).kept(kv_form),
+                    Some(splits),
+                );
+                let plan = lower(&g, 0, &sizes, &dev).unwrap();
+                assert!(
+                    plan.steps
+                        .iter()
+                        .any(|s| s.kernel.name() == "fast_gqa256_attend")
+                );
+                let got = open(plan, &settings).unwrap().run(&views).unwrap();
+                assert_close(
+                    &format!("{} picks={picks} splits={splits}", kv_form.name()),
+                    got[0].floats().unwrap(),
+                    expected,
+                    tol,
+                );
+            }
         }
     }
 }
@@ -414,30 +456,35 @@ fn gqa256_fp8_sinks_splitk() {
         }
 
         for settings in cuda_runs!() {
-            let dev = fp8_dev(
-                Device::guess(&settings),
-                Pins::all(F32_FORM).kept(FP8_FORM),
-                Some(splits),
-            );
-            let plan = lower(&g, 0, &sizes, &dev).unwrap();
-            assert!(
-                splits == 1
-                    || plan
-                        .steps
-                        .iter()
-                        .any(|s| s.kernel.name() == "fast_gqa256_reduce")
-            );
-            let mut runner = open(plan, &settings).unwrap();
-            runner.load(0, w_sink.view()).unwrap();
-            for (ci, (feeds, want)) in feed_sets.iter().zip(&ref_outs).enumerate() {
-                let views: Vec<_> = feeds.iter().map(Tensor::view).collect();
-                let got = runner.run(&views).unwrap();
-                assert_close(
-                    &format!("sinks picks={picks} splits={splits} call={ci}"),
-                    got[0].floats().unwrap(),
-                    want[0].floats().unwrap(),
-                    3.0e-2,
+            for (kv_form, tol) in [(FP8_FORM, 3.0e-2f32), (NVFP4_FORM, 5.0e-2)] {
+                let dev = fp8_dev(
+                    Device::guess(&settings),
+                    Pins::all(F32_FORM).kept(kv_form),
+                    Some(splits),
                 );
+                let plan = lower(&g, 0, &sizes, &dev).unwrap();
+                assert!(
+                    splits == 1
+                        || plan
+                            .steps
+                            .iter()
+                            .any(|s| s.kernel.name() == "fast_gqa256_reduce")
+                );
+                let mut runner = open(plan, &settings).unwrap();
+                runner.load(0, w_sink.view()).unwrap();
+                for (ci, (feeds, want)) in feed_sets.iter().zip(&ref_outs).enumerate() {
+                    let views: Vec<_> = feeds.iter().map(Tensor::view).collect();
+                    let got = runner.run(&views).unwrap();
+                    assert_close(
+                        &format!(
+                            "{} sinks picks={picks} splits={splits} call={ci}",
+                            kv_form.name()
+                        ),
+                        got[0].floats().unwrap(),
+                        want[0].floats().unwrap(),
+                        tol,
+                    );
+                }
             }
         }
     }
@@ -487,26 +534,28 @@ fn gqa256_fp8_range_nan() {
     let views_nan: Vec<_> = feeds_nan.iter().map(Tensor::view).collect();
 
     for settings in cuda_runs!() {
-        let dev = fp8_dev(
-            Device::guess(&settings),
-            Pins::all(F32_FORM).kept(FP8_FORM),
-            None,
-        );
-        let plan = lower(&g, 0, &sizes, &dev).unwrap();
-        let got_r = open(plan.clone(), &settings)
-            .unwrap()
-            .run(&views_range)
-            .unwrap();
-        assert_close(
-            "extreme range",
-            got_r[0].floats().unwrap(),
-            exp_range[0].floats().unwrap(),
-            1.0e-2,
-        );
-        let got_n = open(plan, &settings).unwrap().run(&views_nan).unwrap();
-        let out = got_n[0].floats().unwrap();
-        assert!(out[5 * 256..6 * 256].iter().all(|v| v.is_nan()));
-        assert!(out[0..256].iter().all(|v| (*v - 3.0).abs() <= 1.0e-2));
+        for kv_form in [FP8_FORM, NVFP4_FORM] {
+            let dev = fp8_dev(
+                Device::guess(&settings),
+                Pins::all(F32_FORM).kept(kv_form),
+                None,
+            );
+            let plan = lower(&g, 0, &sizes, &dev).unwrap();
+            let got_r = open(plan.clone(), &settings)
+                .unwrap()
+                .run(&views_range)
+                .unwrap();
+            assert_close(
+                &format!("{} extreme range", kv_form.name()),
+                got_r[0].floats().unwrap(),
+                exp_range[0].floats().unwrap(),
+                1.0e-2,
+            );
+            let got_n = open(plan, &settings).unwrap().run(&views_nan).unwrap();
+            let out = got_n[0].floats().unwrap();
+            assert!(out[5 * 256..6 * 256].iter().all(|v| v.is_nan()));
+            assert!(out[0..256].iter().all(|v| (*v - 3.0).abs() <= 1.0e-2));
+        }
     }
 }
 
@@ -540,68 +589,78 @@ fn gqa256_fp8_layouts_host() {
     let views: Vec<_> = feeds.iter().map(Tensor::view).collect();
 
     for settings in cuda_runs!() {
-        for (label, layout) in [
-            ("dense", kept::DENSE),
-            ("ring", kept::RING),
-            ("paged16", &kept::PAGED16),
+        for (kv_form, tol, host_tol) in [
+            (FP8_FORM, 4.0e-2f32, 1.0e-2f32),
+            (NVFP4_FORM, 2.5e-1, 5.0e-2),
         ] {
+            for (label, layout) in [
+                ("dense", kept::DENSE),
+                ("ring", kept::RING),
+                ("paged16", &kept::PAGED16),
+            ] {
+                let mut dev = fp8_dev(
+                    Device::guess(&settings),
+                    Pins::all(BF16_FORM).kept(kv_form),
+                    None,
+                );
+                dev.kept = layout;
+                let plan = lower(&g, 0, &sizes, &dev).unwrap();
+                let mut runner = open(plan.clone(), &settings).unwrap();
+                if label == "paged16" {
+                    let len = plan.table.unwrap().len;
+                    let rev: Vec<u32> = (0..len as u32).rev().collect();
+                    upload_pages(runner.as_mut(), &plan, &rev);
+                }
+                let got = runner.run(&views).unwrap();
+                assert_close(
+                    &format!("{} {label}", kv_form.name()),
+                    got[0].floats().unwrap(),
+                    expected,
+                    tol,
+                );
+            }
+
+            // Mixed TIER_HOST (page 0 zeroed, VRAM poisoned) + VRAM (page 1).
+            let g_host = ragged_graph(1, 32, 1, 24, 2, 32, false);
+            let h_sizes = [(Seqs, 1), (Context, 32), (Rows, 1)];
             let mut dev = fp8_dev(
                 Device::guess(&settings),
-                Pins::all(BF16_FORM).kept(FP8_FORM),
+                Pins::all(F32_FORM).kept(kv_form),
                 None,
             );
-            dev.kept = layout;
-            let plan = lower(&g, 0, &sizes, &dev).unwrap();
+            dev.kept = &kept::PAGED16;
+            let plan = lower(&g_host, 0, &h_sizes, &dev).unwrap();
             let mut runner = open(plan.clone(), &settings).unwrap();
-            if label == "paged16" {
-                let len = plan.table.unwrap().len;
-                let rev: Vec<u32> = (0..len as u32).rev().collect();
-                upload_pages(runner.as_mut(), &plan, &rev);
+            if runner.open_host_kv(2, 16, Backed::Lead).unwrap() == HostPool::None {
+                continue;
             }
-            let got = runner.run(&views).unwrap();
-            assert_close(label, got[0].floats().unwrap(), expected, 4.0e-2);
-        }
+            let z1 = |h, val| Tensor::f32(vec![1, h, 256], vec![val; h * 256]);
+            let one_step = |k: f32, v: f32, ids: Vec<u32>, pos: u32| {
+                pack_feeds(z1(24, 1.0), z1(2, k), z1(2, v), ids, vec![0], vec![pos], 32)
+            };
+            // Populate VRAM page 0 with poisoned K and V.
+            upload_pages(runner.as_mut(), &plan, &[0, 1]);
+            let mut ids_p0 = vec![SKIP; 32];
+            ids_p0[0] = 0;
+            let f_p = one_step(4.0, 8.0, ids_p0, 0);
+            let v_p: Vec<_> = f_p.iter().map(Tensor::view).collect();
+            runner.run(&v_p).unwrap();
 
-        // Mixed TIER_HOST (page 0 zeroed, VRAM poisoned) + VRAM (page 1).
-        let g_host = ragged_graph(1, 32, 1, 24, 2, 32, false);
-        let h_sizes = [(Seqs, 1), (Context, 32), (Rows, 1)];
-        let mut dev = fp8_dev(
-            Device::guess(&settings),
-            Pins::all(F32_FORM).kept(FP8_FORM),
-            None,
-        );
-        dev.kept = &kept::PAGED16;
-        let plan = lower(&g_host, 0, &h_sizes, &dev).unwrap();
-        let mut runner = open(plan.clone(), &settings).unwrap();
-        if runner.open_host_kv(2, 16, Backed::Lead).unwrap() == HostPool::None {
-            continue;
+            // Remap page 0 to zeroed host tier.
+            upload_pages(runner.as_mut(), &plan, &[TIER_HOST_BIT, 1]);
+            let mut ids_m = vec![SKIP; 32];
+            (ids_m[0], ids_m[1]) = (0, 16);
+            let f_m = one_step(0.0, 2.0, ids_m, 16);
+            let v_m: Vec<_> = f_m.iter().map(Tensor::view).collect();
+            let got = runner.run(&v_m).unwrap();
+            let out = got[0].floats().unwrap();
+            assert_close(
+                &format!("{} tier_host mixed tile", kv_form.name()),
+                out,
+                &vec![1.0f32; out.len()],
+                host_tol,
+            );
         }
-        let z1 = |h, val| Tensor::f32(vec![1, h, 256], vec![val; h * 256]);
-        let one_step = |k: f32, v: f32, ids: Vec<u32>, pos: u32| {
-            pack_feeds(z1(24, 1.0), z1(2, k), z1(2, v), ids, vec![0], vec![pos], 32)
-        };
-        // Populate VRAM page 0 with poisoned K and V.
-        upload_pages(runner.as_mut(), &plan, &[0, 1]);
-        let mut ids_p0 = vec![SKIP; 32];
-        ids_p0[0] = 0;
-        let f_p = one_step(4.0, 8.0, ids_p0, 0);
-        let v_p: Vec<_> = f_p.iter().map(Tensor::view).collect();
-        runner.run(&v_p).unwrap();
-
-        // Remap page 0 to zeroed host tier.
-        upload_pages(runner.as_mut(), &plan, &[TIER_HOST_BIT, 1]);
-        let mut ids_m = vec![SKIP; 32];
-        (ids_m[0], ids_m[1]) = (0, 16);
-        let f_m = one_step(0.0, 2.0, ids_m, 16);
-        let v_m: Vec<_> = f_m.iter().map(Tensor::view).collect();
-        let got = runner.run(&v_m).unwrap();
-        let out = got[0].floats().unwrap();
-        assert_close(
-            "tier_host mixed tile",
-            out,
-            &vec![1.0f32; out.len()],
-            1.0e-2,
-        );
     }
 }
 
@@ -719,43 +778,49 @@ fn gqa256_fp8_accum() {
 #[test]
 fn gqa256_fp8_ring_wrap() {
     // Stress >8 consecutive leading and internal empty tiles.
-    let (ctx, rows, picks) = (64usize, 16usize, 640usize);
-    let sizes = [(Seqs, 1), (Context, ctx as u64), (Rows, rows as u64)];
-    let g = ragged_graph(1, ctx as u64, rows as u64, 24, 2, picks as u64, false);
-    let mut noise = Noise(1021);
-    let q_t = fill(&g, &g.entries[0].inputs[0].ty, &sizes, &mut noise).unwrap();
-    let k_t = snap_fp8(fill(&g, &g.entries[0].inputs[1].ty, &sizes, &mut noise).unwrap());
-    let v_t = snap_fp8(fill(&g, &g.entries[0].inputs[2].ty, &sizes, &mut noise).unwrap());
-    let positions: Vec<u32> = (0..rows as u32).collect();
-    let mut ids = vec![SKIP; rows * picks];
-    for (r, &pos) in positions.iter().enumerate() {
-        let row = &mut ids[r * picks..(r + 1) * picks];
-        match r % 4 {
-            0 => (row[384], row[423], row[639]) = (0, pos, pos / 2),
-            1 => (row[3], row[421], row[577]) = (0, pos, pos / 2),
-            2 => (row[105], row[416], row[620]) = (pos, 0, pos / 2),
-            _ => {}
+    let forms: [SnapCase; 2] = [
+        (FP8_FORM, snap_fp8, 1.0e-2),
+        (NVFP4_FORM, snap_nvfp4, 1.5e-2),
+    ];
+    for (kv_form, snap, tol) in forms {
+        let (ctx, rows, picks) = (64usize, 16usize, 640usize);
+        let sizes = [(Seqs, 1), (Context, ctx as u64), (Rows, rows as u64)];
+        let g = ragged_graph(1, ctx as u64, rows as u64, 24, 2, picks as u64, false);
+        let mut noise = Noise(1021);
+        let q_t = fill(&g, &g.entries[0].inputs[0].ty, &sizes, &mut noise).unwrap();
+        let k_t = snap(fill(&g, &g.entries[0].inputs[1].ty, &sizes, &mut noise).unwrap());
+        let v_t = snap(fill(&g, &g.entries[0].inputs[2].ty, &sizes, &mut noise).unwrap());
+        let positions: Vec<u32> = (0..rows as u32).collect();
+        let mut ids = vec![SKIP; rows * picks];
+        for (r, &pos) in positions.iter().enumerate() {
+            let row = &mut ids[r * picks..(r + 1) * picks];
+            match r % 4 {
+                0 => (row[384], row[423], row[639]) = (0, pos, pos / 2),
+                1 => (row[3], row[421], row[577]) = (0, pos, pos / 2),
+                2 => (row[105], row[416], row[620]) = (pos, 0, pos / 2),
+                _ => {}
+            }
         }
-    }
-    let feeds = pack_feeds(q_t, k_t, v_t, ids, vec![0; rows], positions, picks);
-    let want = run_kept(&g, &[], &mut Store::default(), 0, &feeds).unwrap();
-    let views: Vec<_> = feeds.iter().map(Tensor::view).collect();
-    for settings in cuda_runs!() {
-        for splits in [1usize, 2] {
-            let dev = fp8_dev(
-                Device::guess(&settings),
-                Pins::all(BF16_FORM).kept(FP8_FORM),
-                Some(splits),
-            );
-            let mut runner = open(lower(&g, 0, &sizes, &dev).unwrap(), &settings).unwrap();
-            for rep in 0..8 {
-                let got = runner.run(&views).unwrap();
-                assert_close(
-                    &format!("ring splits={splits} rep={rep}"),
-                    got[0].floats().unwrap(),
-                    want[0].floats().unwrap(),
-                    1.0e-2,
+        let feeds = pack_feeds(q_t, k_t, v_t, ids, vec![0; rows], positions, picks);
+        let want = run_kept(&g, &[], &mut Store::default(), 0, &feeds).unwrap();
+        let views: Vec<_> = feeds.iter().map(Tensor::view).collect();
+        for settings in cuda_runs!() {
+            for splits in [1usize, 2] {
+                let dev = fp8_dev(
+                    Device::guess(&settings),
+                    Pins::all(BF16_FORM).kept(kv_form),
+                    Some(splits),
                 );
+                let mut runner = open(lower(&g, 0, &sizes, &dev).unwrap(), &settings).unwrap();
+                for rep in 0..8 {
+                    let got = runner.run(&views).unwrap();
+                    assert_close(
+                        &format!("{} ring splits={splits} rep={rep}", kv_form.name()),
+                        got[0].floats().unwrap(),
+                        want[0].floats().unwrap(),
+                        tol,
+                    );
+                }
             }
         }
     }

@@ -16,6 +16,7 @@ const GQA256_WIDTH: usize = 256;
 const GQA256_STRIDE: usize = GQA256_WIDTH + 4;
 const GQA256_SMEM: usize = 22_016;
 const GQA256_FP8_SMEM: usize = 27_952;
+const GQA256_NVFP4_SMEM: usize = 28_976;
 const GQA256_F32_FP8_SMEM: usize = 8_208;
 const GQA256_F32_SMEM: usize = 16_400;
 const GQA256_THREADS: usize = 256;
@@ -167,7 +168,7 @@ struct FastGqa256 {
 fn gqa256_tile(exact: bool, kv: &str) -> usize {
     match (exact, kv) {
         (true, "f32") => 8,
-        (false, "fp8") => GQA256_FP8_TILE,
+        (false, "fp8" | "nvfp4_g16") => GQA256_FP8_TILE,
         _ => 16,
     }
 }
@@ -184,6 +185,7 @@ impl FastGqa256 {
     fn smem(&self) -> usize {
         match (self.exact, self.kv_form.name()) {
             (false, "fp8") => GQA256_FP8_SMEM,
+            (false, "nvfp4_g16") => GQA256_NVFP4_SMEM,
             (false, _) => GQA256_SMEM,
             (true, "fp8") => GQA256_F32_FP8_SMEM,
             (true, _) => GQA256_F32_SMEM,
@@ -216,7 +218,7 @@ fn gqa256_needs(k: &FastGqa256) -> Needs {
 fn gqa256_attn_source(k: &FastGqa256) -> Source {
     let (base, key) = match (k.exact, k.kv_form.name()) {
         (true, _) => (gqa256_f32_source(), "GQA256_F32_MIN_BLOCKS"),
-        (false, "fp8") => (gqa256_source(), "GQA256_FP8_MIN_BLOCKS"),
+        (false, "fp8" | "nvfp4_g16") => (gqa256_source(), "GQA256_FP8_MIN_BLOCKS"),
         (false, _) => (gqa256_source(), "GQA256_MIN_BLOCKS"),
     };
     let def = k.min_blocks.map(|v| (key, v as usize));
@@ -482,7 +484,7 @@ fn check_gqa256_mode(tree: &Tree, at: T, exact: bool) -> Option<Result<Vec<Draft
     let attend_y_bf16 = splits == 1 && y_bf16;
     let Some(entry) = gqa256_entry(exact, kv_form.name(), x_bf16, attend_y_bf16) else {
         return Some(Err(format!(
-            "gqa256 kv form {} (supports fp8, bf16, f32)",
+            "gqa256 kv form {} (supports fp8, bf16, f32, nvfp4_g16)",
             kv_form.name()
         )));
     };

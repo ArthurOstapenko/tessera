@@ -580,7 +580,12 @@ fn qsa_dense_ragged() {
             cfg: qsa_cfg(4, 128),
             ..Default::default()
         };
-        for &(kv, tol) in &[(F32_FORM, 2.5e-2), (BF16_FORM, 2.5e-2), (FP8_FORM, 6.0e-2)] {
+        for &(kv, tol) in &[
+            (F32_FORM, 2.5e-2),
+            (BF16_FORM, 2.5e-2),
+            (FP8_FORM, 6.0e-2),
+            (NVFP4_FORM, 1.5e-1),
+        ] {
             for &io in &[F32_FORM, BF16_FORM] {
                 run_ragged_parity(
                     &settings,
