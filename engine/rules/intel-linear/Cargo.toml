@@ -10,7 +10,9 @@ description = "Intel Xe2 OpenCL C linear matmul and GEMV lowering rules"
 testutil = [
     "dep:tessera-gpukit",
     "dep:tessera-interp",
+    "dep:tessera-kernels",
     "dep:tessera-run",
+    "dep:tessera-run-device",
     "dep:tessera-testkit",
     "dep:tessera-trace",
 ]
@@ -22,10 +24,12 @@ tessera-device = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-gpukit = { workspace = true, optional = true }
 tessera-interp = { workspace = true, optional = true }
+tessera-kernels = { workspace = true, optional = true }
 tessera-linear = { workspace = true }
 tessera-lower = { workspace = true }
 tessera-registry = { workspace = true }
 tessera-run = { workspace = true, optional = true }
+tessera-run-device = { workspace = true, optional = true }
 tessera-testkit = { workspace = true, optional = true }
 tessera-trace = { workspace = true, optional = true }
 

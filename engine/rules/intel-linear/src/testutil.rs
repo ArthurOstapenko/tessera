@@ -6,10 +6,12 @@ use tessera_gpukit::platform::{Asked, Platform};
 use tessera_graph::DimName::{self, Context, Hidden, Rows, Seqs};
 use tessera_graph::{Act, DType, Dim, DimExpr, Graph, Op, PathSeg, Role, Row, Stage};
 use tessera_interp::{Store, Tensor, run, run_kept};
+use tessera_kernels as _;
 pub use tessera_lower::form::named;
 pub use tessera_lower::{Device, Pins};
 use tessera_lower::{Limits, Pick, Settings, Shape, Source, View, lower};
 use tessera_run::{Run, open};
+use tessera_run_device as _;
 pub use tessera_testkit::Noise;
 use tessera_testkit::graphs::gqa_attend_rows;
 use tessera_testkit::graphs::push_node;
@@ -948,3 +950,6 @@ fn run_decode_cpu(dir: &std::path::Path, fmt: u32, kpf: u32, body: &str) -> Stri
         .trim()
         .to_string()
 }
+
+mod gemv_harness;
+pub use gemv_harness::{mxfp4_off, parity, xe2_gemv_dispatch};
