@@ -79,8 +79,14 @@ fn native_source(k: &NativeBf16Mrow) -> Source {
         (4, true) => "lm_mrow4_g",
         (5, false) => "lm_mrow5",
         (5, true) => "lm_mrow5_g",
-        (_, false) => "lm_mrow6",
-        (_, true) => "lm_mrow6_g",
+        (6, false) => "lm_mrow6",
+        (6, true) => "lm_mrow6_g",
+        (7, false) => "lm_mrow7",
+        (7, true) => "lm_mrow7_g",
+        (8, false) => "lm_mrow8",
+        (8, true) => "lm_mrow8_g",
+        (_, false) => "lm_mrow9",
+        (_, true) => "lm_mrow9_g",
     };
     Source::metal(SOURCE, entry)
 }
@@ -137,7 +143,7 @@ pub(super) fn native_draft(product: &Product, reads: &[Read], tune: Tune<'_>) ->
     if product.form.name() != BF16_FORM.name()
         || product.x_form.name() != F32_FORM.name()
         || product.out_form.name() != F32_FORM.name()
-        || !matches!(product.m, 2..=6)
+        || !matches!(product.m, 2..=9)
         || product.k <= tune.small_k()
         || product.n <= tune.small_n()
         || !product.k.is_multiple_of(8)

@@ -26,7 +26,7 @@ static inline float lm_post(float v, uint post, float s0, float s1, float ov) {
     return v;
 }
 
-// Multi-row wide-N GEMV (M=2,3,4): 2 cols/SIMD, zero spills.
+// Multi-row wide-N GEMV (M=2..9): 2 cols/SIMD, zero spills.
 template <uint M, bool HAS_OTHER>
 static inline void lm_mrow2c_body(
     device const float *x, device const bfloat *w, device const float *other,
@@ -92,3 +92,9 @@ LM_MROW(lm_mrow5, 5u, false)
 LM_MROW(lm_mrow5_g, 5u, true)
 LM_MROW(lm_mrow6, 6u, false)
 LM_MROW(lm_mrow6_g, 6u, true)
+LM_MROW(lm_mrow7, 7u, false)
+LM_MROW(lm_mrow7_g, 7u, true)
+LM_MROW(lm_mrow8, 8u, false)
+LM_MROW(lm_mrow8_g, 8u, true)
+LM_MROW(lm_mrow9, 9u, false)
+LM_MROW(lm_mrow9_g, 9u, true)

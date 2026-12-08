@@ -102,12 +102,12 @@ fn lanes_metal_fuses_after() {
         let w = noise(vec![n as usize, k as usize], &mut draws);
         let rounded = BF16_FORM.roundtrip(w.floats().unwrap());
         let weights = [Tensor::f32(w.shape.clone(), rounded)];
-        let x_full = noise(vec![8, k as usize], &mut draws);
+        let x_full = noise(vec![9, k as usize], &mut draws);
         let settings = host();
         let device = Device::guess(&settings)
             .favoring("lanes_metal")
             .pinned(Pins::all(BF16_FORM));
-        for rows in [1usize, 4, 8] {
+        for rows in [1usize, 4, 7, 8, 9] {
             let x = Tensor::f32(
                 vec![rows, k as usize],
                 x_full.floats().unwrap()[..rows * k as usize].to_vec(),
@@ -215,7 +215,7 @@ fn multi_row_exact() {
         run1.load(0, weights[0].view()).unwrap();
         let out1 = run1.run(&[x1.view()]).unwrap().remove(0);
         let bits1: Vec<u32> = out1.floats().unwrap().iter().map(|v| v.to_bits()).collect();
-        for rows in [4usize, 8, 16] {
+        for rows in [4usize, 7, 8, 9, 16] {
             let xm = Tensor::f32(
                 vec![rows, k as usize],
                 x16.floats().unwrap()[..rows * k as usize].to_vec(),
