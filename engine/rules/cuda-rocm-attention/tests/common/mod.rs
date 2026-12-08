@@ -15,7 +15,7 @@ use tessera_trace::{Linear, Model, Weights};
 pub const REL_DIM: DimName = DimName::named("RelDim");
 pub const REL_WIN: DimName = DimName::named("RelWin");
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct RaggedCase(
     pub u64,
     pub u64,
@@ -164,6 +164,17 @@ pub fn test_platform(backend: &'static str, arch: &str, group_bytes: usize) -> P
     })
 }
 
+/// A GB10-like integrated GPU.
+pub fn igpu() -> Platform {
+    Platform {
+        units: 48,
+        bandwidth: 273e9,
+        integrated: true,
+        memory: 128 << 30,
+        ..test_platform("cuda", "sm_121", 96 * 1024)
+    }
+}
+
 /// The live `backend` GPU settings, if `picked()` names it.
 pub fn live(backend: Backend) -> Option<Settings> {
     if picked() != Some(backend) {
@@ -176,16 +187,6 @@ pub fn live(backend: Backend) -> Option<Settings> {
 pub fn live_platform(settings: &Settings, g: &Graph, sizes: &[(DimName, u64)]) -> Platform {
     let probe = lower(g, 0, sizes, &Device::guess(settings)).unwrap();
     open(probe, settings).unwrap().platform()
-}
-
-/// Kept-KV attention: append K/V by slot, then attend.
-pub fn kept_graph(mask: Mask, context: u64, rows: u64) -> Graph {
-    kept_graph_sunk(mask, context, rows, false)
-}
-
-/// Kept-KV attention with optional per-row sinks.
-pub fn kept_graph_sunk(mask: Mask, context: u64, rows: u64, sunk: bool) -> Graph {
-    kept_graph_sunk_dim(mask, context, rows, 128, sunk)
 }
 
 /// Kept-KV attention with configurable head dimension and optional sinks.
