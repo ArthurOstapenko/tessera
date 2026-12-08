@@ -1,11 +1,13 @@
-//! K-sharding of summed matmuls and incremental transactional retyping.
+//! K-sharding, column-gathered sharding, and incremental transactional retyping.
 
 use super::ragged::{meets_min, try_ragged_tx};
 use super::{
-    Fit, Whole, feeders, insert_sum, misfit, misfit_node, overlay_weight, retype_node, whole_weight,
+    Fit, Whole, adopt, feeders, insert, insert_sum, misfit, misfit_node, overlay_weight, place,
+    retype_node, whole_weight,
 };
-use crate::infer::{TypeError, infer};
-use crate::node::{Graph, Node, NodeId, Op, Row};
+use crate::infer::{TypeError, infer, poly};
+use crate::node::{Graph, Node, NodeId, Op, PathSeg, Row};
+use crate::numerics::Numerics;
 use crate::stages::Stage;
 use crate::types::{Placement, TensorType};
 
@@ -525,6 +527,13 @@ pub(super) fn misfit_touched(
     None
 }
 
+/// Minimum weight elements (`N * K`) to amortize an added `AllGather`.
+const MIN_GATHER_ELEMS: usize = 3_500_000;
+/// Minimum input width (`K`) for column-sharding a replicated matmul.
+const MIN_GATHER_K: usize = 1024;
+/// Minimum per-rank output width (`N_r`) for column-sharding a replicated matmul.
+const MIN_GATHER_PART: usize = 64;
+
 /// Whether `id` is an entry or region output.
 pub(super) fn is_boundary(g: &Graph, id: NodeId) -> bool {
     g.entries
@@ -686,6 +695,57 @@ pub(super) fn refresh_regions(g: &mut Graph) {
     }
 }
 
+/// Whether weight `wi` is read once and not exported.
+fn sole_weight(g: &Graph, wi: u32) -> bool {
+    let uses = g
+        .nodes
+        .iter()
+        .filter(|n| n.args.iter().any(|&arg| g.node(arg).op == Op::Weight(wi)))
+        .count();
+    let exported = g
+        .nodes
+        .iter()
+        .enumerate()
+        .any(|(i, n)| n.op == Op::Weight(wi) && is_boundary(g, NodeId(i as u32)));
+    uses == 1 && !exported
+}
+
+/// Whether `a` and `b` belong to the exact same regions.
+fn same_regions(g: &Graph, a: NodeId, b: NodeId) -> bool {
+    g.regions.iter().all(|r| {
+        let in_a = r.start <= a && a < r.end;
+        let in_b = r.start <= b && b < r.end;
+        in_a == in_b
+    })
+}
+
+/// Sole unary activation reader of `id`, if any.
+fn sole_unary_act(g: &Graph, id: NodeId) -> Option<NodeId> {
+    if is_boundary(g, id) {
+        return None;
+    }
+    let mut hit = None;
+    for (i, n) in g.nodes.iter().enumerate() {
+        if !n.args.contains(&id) {
+            continue;
+        }
+        if hit.is_some() {
+            return None;
+        }
+        hit = Some(NodeId(i as u32));
+    }
+    let u = hit?;
+    if !same_regions(g, id, u) {
+        return None;
+    }
+    match &g.node(u).op {
+        Op::Row(r) if matches!(r.0.as_slice(), [Stage::Act(_)]) && g.node(u).args == [id] => {
+            Some(u)
+        }
+        _ => None,
+    }
+}
+
 /// K-shards replicated matmuls added into an existing `AllReduce`.
 pub(super) fn split_summed_k(out: &mut Graph, fit: &Fit, mut fast: bool, mut base_clean: bool) {
     if fit.parts.ranks() <= 1 {
@@ -771,4 +831,138 @@ pub(super) fn split_summed_k(out: &mut Graph, fit: &Fit, mut fast: bool, mut bas
             at += 1;
         }
     }
+}
+
+/// Whether `target` reaches an entry output through reshapes only.
+fn reaches_entry_out(g: &Graph, target: NodeId) -> bool {
+    g.entries.iter().flat_map(|e| &e.outputs).any(|o| {
+        let mut cur = o.node;
+        loop {
+            if cur == target {
+                return true;
+            }
+            match &g.node(cur).op {
+                Op::View(crate::node::View::Reshape(_)) => cur = g.node(cur).args[0],
+                _ => return false,
+            }
+        }
+    })
+}
+
+/// Whether `mm` feeds a fusible bias or rotation.
+fn feeds_fused_tail(g: &Graph, mm: NodeId) -> bool {
+    g.nodes.iter().any(|n| {
+        let Op::Row(r) = &n.op else {
+            return false;
+        };
+        if n.args.first() != Some(&mm) {
+            return false;
+        }
+        (matches!(r.0.first(), Some(Stage::Add))
+            && n.args.get(1).is_some_and(|&b| g.node(b).ty.rank() == 1))
+            || r.0.iter().any(|s| matches!(s, Stage::Hadamard { .. }))
+    })
+}
+
+/// Splits axis 0, preferring 32-element groups accepted by fit.
+pub(super) fn place_gather(g: &mut Graph, weight: NodeId, fit: &Fit) {
+    let Op::Weight(wi) = g.node(weight).op else {
+        return;
+    };
+    let sizes = g.weights[wi as usize]
+        .ty
+        .shape
+        .0
+        .iter()
+        .map(|d| poly(&g.dims, d).ok()?.as_const().map(|v| v as usize))
+        .collect::<Option<Vec<_>>>();
+    let Some(sizes) = sizes else {
+        place(g, weight, 0);
+        return;
+    };
+    let n = sizes[0];
+    let ranks = fit.parts.ranks();
+    if n.is_multiple_of(32)
+        && !fit
+            .parts
+            .split_counts(n, 0)
+            .is_some_and(|cs| cs.iter().all(|c| c.is_multiple_of(32)))
+    {
+        let g32 = n / 32;
+        if g32 >= ranks
+            && g32 <= u32::MAX as usize
+            && fit
+                .parts
+                .split_counts(n, g32 as u32)
+                .is_some_and(|cs| cs.iter().all(|&c| c > 0 && (fit.shares)(wi, &sizes, 0, c)))
+        {
+            g.weights[wi as usize].ty.placement = Placement::Split {
+                axis: 0,
+                groups: g32 as u32,
+            };
+            return;
+        }
+    }
+    place(g, weight, 0);
+}
+
+/// Column-shards large remaining replicated matmuls with `AllGather`.
+pub(super) fn gather_heavy(out: &mut Graph, fit: &Fit, whole: &mut Vec<Whole>) {
+    if fit.parts.ranks() <= 1 {
+        return;
+    }
+    let mut at = 0;
+    while at < out.nodes.len() {
+        let id = NodeId(at as u32);
+        at += 1;
+        let node = out.node(id);
+        if node.op != Op::Matmul
+            || node.ty.placement != Placement::Replicated
+            || out.node(node.args[0]).ty.placement != Placement::Replicated
+            || !whole_weight(out, node.args[1], 2)
+            || overlay_weight(out, node.args[1])
+        {
+            continue;
+        }
+        let w = node.args[1];
+        let Op::Weight(wi) = out.node(w).op else {
+            continue;
+        };
+        if !sole_weight(out, wi)
+            || matches!(
+                out.weights[wi as usize].path.as_slice(),
+                [PathSeg::Field(f)] if f == "head"
+            )
+        {
+            continue;
+        }
+        let shape = &out.weights[wi as usize].ty.shape.0;
+        let (Some(n), Some(k)) = (
+            poly(&out.dims, &shape[0]).ok().and_then(|p| p.as_const()),
+            poly(&out.dims, &shape[1]).ok().and_then(|p| p.as_const()),
+        ) else {
+            continue;
+        };
+        let (n, k) = (n as usize, k as usize);
+        if k < MIN_GATHER_K || n.checked_mul(k).is_none_or(|e| e < MIN_GATHER_ELEMS) {
+            continue;
+        }
+        let gather_at = sole_unary_act(out, id).unwrap_or(id);
+        if reaches_entry_out(out, gather_at) || (gather_at == id && feeds_fused_tail(out, id)) {
+            continue;
+        }
+        let mut tried = out.clone();
+        place_gather(&mut tried, w, fit);
+        let joined = Node {
+            op: Op::Row(Row(vec![Stage::AllGather])),
+            args: vec![gather_at],
+            ty: tried.node(gather_at).ty.clone(),
+            numerics: Some(Numerics::default()),
+        };
+        insert(&mut tried, gather_at, joined);
+        if adopt(out, tried, fit, MIN_GATHER_PART, None) && gather_at == id {
+            at += 1;
+        }
+    }
+    whole.retain(|w| out.weights[w.weight as usize].ty.placement == Placement::Replicated);
 }

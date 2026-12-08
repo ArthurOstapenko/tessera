@@ -103,7 +103,7 @@ fn can_own_attn(g: &Graph, r: &Region) -> bool {
 }
 
 /// Removes dropped pass-through nodes and remaps ids.
-fn compact(g: &mut Graph, drop: &[bool]) {
+fn compact(g: &mut Graph, drop: &[bool], keep: &mut Vec<bool>) {
     let mut map = vec![NodeId(0); g.nodes.len()];
     let mut kept = Vec::with_capacity(g.nodes.len());
     for (i, node) in g.nodes.iter().enumerate() {
@@ -124,20 +124,29 @@ fn compact(g: &mut Graph, drop: &[bool]) {
             o.node = map[o.node.0 as usize];
         }
     }
-    for r in 0..g.regions.len() {
-        let span = g.regions[r].start.0 as usize..g.regions[r].end.0 as usize;
+    let mut regions = Vec::with_capacity(g.regions.len());
+    let mut flags = Vec::with_capacity(keep.len());
+    for (mut r, flag) in std::mem::take(&mut g.regions)
+        .into_iter()
+        .zip(std::mem::take(keep))
+    {
+        let span = r.start.0 as usize..r.end.0 as usize;
         let first = span.clone().find(|&i| !drop[i]);
         let last = span.rev().find(|&i| !drop[i]);
-        if let (Some(first), Some(last)) = (first, last) {
-            g.regions[r].start = map[first];
-            g.regions[r].end = NodeId(map[last].0 + 1);
-        }
-        for o in &mut g.regions[r].outputs {
+        let (Some(first), Some(last)) = (first, last) else {
+            continue;
+        };
+        r.start = map[first];
+        r.end = NodeId(map[last].0 + 1);
+        for o in &mut r.outputs {
             *o = map[o.0 as usize];
         }
-        let (start, end) = (g.regions[r].start, g.regions[r].end);
-        g.regions[r].inputs = g.reads(start, end);
+        r.inputs = g.reads(r.start, r.end);
+        regions.push(r);
+        flags.push(flag);
     }
+    g.regions = regions;
+    *keep = flags;
 }
 
 /// Weight index under `id` through any views.
@@ -158,42 +167,120 @@ fn unshard_attn(g: &mut Graph) -> Vec<bool> {
     if !eligible.iter().any(|&ok| ok) {
         return eligible;
     }
-    let mut in_attn = vec![false; g.nodes.len()];
-    for (ri, r) in g.regions.iter().enumerate() {
-        if eligible[ri] {
-            for flag in &mut in_attn[r.start.0 as usize..r.end.0 as usize] {
-                *flag = true;
-            }
-        }
-    }
-    let mut outside = vec![false; g.weights.len()];
-    for (i, n) in g.nodes.iter().enumerate() {
-        if in_attn[i] {
-            continue;
-        }
-        for &a in &n.args {
-            if let Some(w) = weight_of(g, a) {
-                outside[w as usize] = true;
-            }
-        }
-    }
-    for (ri, r) in g.regions.iter().enumerate() {
-        if !eligible[ri] {
-            continue;
-        }
-        'region: for i in r.start.0 as usize..r.end.0 as usize {
-            for &a in &g.nodes[i].args {
-                if let Some(w) = weight_of(g, a)
-                    && g.weights[w as usize].ty.placement != Placement::Replicated
-                    && outside[w as usize]
-                {
-                    eligible[ri] = false;
-                    break 'region;
+    let sum = Op::Row(Row(vec![Stage::AllReduce]));
+    let join = Op::Row(Row(vec![Stage::AllGather]));
+    loop {
+        let mut in_attn = vec![false; g.nodes.len()];
+        for (ri, r) in g.regions.iter().enumerate() {
+            if eligible[ri] {
+                for flag in &mut in_attn[r.start.0 as usize..r.end.0 as usize] {
+                    *flag = true;
                 }
             }
         }
+        let mut outside = vec![false; g.weights.len()];
+        for (i, n) in g.nodes.iter().enumerate() {
+            if in_attn[i] {
+                continue;
+            }
+            for &a in &n.args {
+                if let Some(w) = weight_of(g, a) {
+                    outside[w as usize] = true;
+                }
+            }
+        }
+        let mut changed = false;
+        let drop_cand: Vec<bool> = (0..g.nodes.len())
+            .map(|i| in_attn[i] && (g.nodes[i].op == sum || g.nodes[i].op == join))
+            .collect();
+        let spans: Vec<Option<(usize, usize)>> = g
+            .regions
+            .iter()
+            .map(|r| {
+                let sp = r.start.0 as usize..r.end.0 as usize;
+                sp.clone()
+                    .find(|&i| !drop_cand[i])
+                    .zip(sp.rev().find(|&i| !drop_cand[i]))
+            })
+            .collect();
+        for a in 0..spans.len() {
+            let Some(sa) = spans[a] else { continue };
+            for (b, &sb) in spans.iter().enumerate().skip(a + 1) {
+                if sb != Some(sa) {
+                    continue;
+                }
+                for (ri, r) in g.regions.iter().enumerate() {
+                    let hit = |k: usize| r.start < g.regions[k].end && g.regions[k].start < r.end;
+                    if eligible[ri] && (hit(a) || hit(b)) {
+                        eligible[ri] = false;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        for r2 in &g.regions {
+            let span = r2.start.0 as usize..r2.end.0 as usize;
+            if !span.clone().any(|i| !drop_cand[i]) {
+                continue;
+            }
+            for &o in &r2.outputs {
+                let mut src = o;
+                while drop_cand[src.0 as usize] {
+                    src = g.node(src).args[0];
+                }
+                if src < r2.start || src >= r2.end {
+                    for (ri, r) in g.regions.iter().enumerate() {
+                        if eligible[ri] && r.start <= o && o < r.end {
+                            eligible[ri] = false;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        for (ri, r) in g.regions.iter().enumerate() {
+            if !eligible[ri] {
+                continue;
+            }
+            if r.outputs
+                .iter()
+                .any(|&o| g.node(o).ty.placement != Placement::Replicated)
+            {
+                eligible[ri] = false;
+                changed = true;
+                continue;
+            }
+            'region: for i in r.start.0 as usize..r.end.0 as usize {
+                if matches!(g.nodes[i].op, Op::Input { .. })
+                    && g.nodes[i].ty.placement != Placement::Replicated
+                {
+                    eligible[ri] = false;
+                    changed = true;
+                    break 'region;
+                }
+                for &a in &g.nodes[i].args {
+                    if let Some(w) = weight_of(g, a) {
+                        if g.weights[w as usize].ty.placement != Placement::Replicated
+                            && outside[w as usize]
+                        {
+                            eligible[ri] = false;
+                            changed = true;
+                            break 'region;
+                        }
+                    } else if (a < r.start || a >= r.end)
+                        && g.node(a).ty.placement != Placement::Replicated
+                    {
+                        eligible[ri] = false;
+                        changed = true;
+                        break 'region;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
     }
-    let sum = Op::Row(Row(vec![Stage::AllReduce]));
     let mut drop = vec![false; g.nodes.len()];
     let mut dropped = false;
     for (ri, r) in g.regions.iter().enumerate() {
@@ -202,7 +289,7 @@ fn unshard_attn(g: &mut Graph) -> Vec<bool> {
         }
         let span = r.start.0 as usize..r.end.0 as usize;
         for (node, flag) in g.nodes[span.clone()].iter().zip(&mut drop[span]) {
-            if node.op == sum {
+            if node.op == sum || node.op == join {
                 *flag = true;
                 dropped = true;
             }
@@ -214,7 +301,7 @@ fn unshard_attn(g: &mut Graph) -> Vec<bool> {
         }
     }
     if dropped {
-        compact(g, &drop);
+        compact(g, &drop, &mut eligible);
     }
     eligible
 }

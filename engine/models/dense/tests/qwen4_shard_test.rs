@@ -116,7 +116,7 @@ fn qwen4_35b_shard() {
     let plain = qwen4_exp::stepper::<Moe>(&cfg);
     let rot = qwen4_exp::stepper::<RotatedMoe>(&cfg);
     let p0 = Placement::split(0);
-    for (kind, g, ep_n, tp_n) in [("plain", &plain, 641, 641), ("rot", &rot, 881, 761)] {
+    for (kind, g, ep_n, tp_n) in [("plain", &plain, 643, 643), ("rot", &rot, 883, 763)] {
         for (mode, want_split, gu, dn) in [
             (MoeShard::Ep, ep_n, p0, p0),
             (MoeShard::Tp, tp_n, Placement::split(1), Placement::split(2)),
@@ -151,16 +151,16 @@ fn qwen4_35b_shard() {
         groups: 0,
     };
     for (kind, g, ep4_split, grid_split) in [
-        ("plain", &plain, 601usize, 601usize),
-        ("rot", &rot, 841, 841),
+        ("plain", &plain, 623usize, 623usize),
+        ("rot", &rot, 863, 863),
     ] {
         let ep = shard_mode(g, &Parts::even(4), &|_, _, _, _| true, MoeShard::Ep).unwrap();
-        assert_eq!((ep.whole.len(), splits(&ep)), (40, ep4_split), "{kind}/ep4");
+        assert_eq!((ep.whole.len(), splits(&ep)), (20, ep4_split), "{kind}/ep4");
         assert_eq!(place(&ep, "layers.0.moe.gate"), Placement::split(0));
         let grid = shard_mode(g, &Parts::even(4), &|_, _, _, _| true, MoeShard::Grid(2)).unwrap();
         assert_eq!(
             (grid.whole.len(), splits(&grid)),
-            (40, grid_split),
+            (20, grid_split),
             "{kind}/grid4"
         );
         assert_eq!(place(&grid, "layers.0.moe.gate"), grid_p(1));
@@ -234,20 +234,22 @@ fn dflash_rotated_tp2_clean() {
     let sh =
         tessera_models_core::dflash_shard::shard(&g, &Parts::even(2), &|_, _, _, _| true).unwrap();
     assert_clean_shard(&sh, 10, "dflash");
-    for suffix in [
-        "q.w", "q.svh", "k.w", "k.svh", "v.w", "v.svh", "o.w", "o.suh",
-    ] {
-        let count = sh
-            .graph
+    let has = |suf: &str| {
+        sh.graph
             .weights
             .iter()
             .filter(|w| {
-                PathSeg::dotted(&w.path).ends_with(suffix)
-                    && w.ty.placement != Placement::Replicated
+                let p = PathSeg::dotted(&w.path);
+                (p.ends_with(suf) || p == suf) && w.ty.placement != Placement::Replicated
             })
-            .count();
-        assert_eq!(count, 5, "{suffix}");
+            .count()
+    };
+    for s in [
+        ".q.w", ".q.svh", ".k.w", ".k.svh", ".v.w", ".v.svh", ".o.w", ".o.suh",
+    ] {
+        assert_eq!(has(s), 5, "{s}");
     }
+    assert_eq!((has("fc.w"), has("fc.svh")), (1, 1));
 }
 
 /// Checks exact f32 forms on integer-cast chains and bf16 elsewhere.

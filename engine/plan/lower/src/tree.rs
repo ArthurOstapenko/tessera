@@ -16,8 +16,8 @@ pub use own::{kept_row_widths, sliding_ring, sliding_ring_slack};
 use std::collections::HashMap;
 use tessera_codegen::kept::Layout;
 use tessera_graph::{
-    Composite, DType, DimName, Graph, Lower, NodeId, Op, Parts, Placement, Region, Role, Select,
-    Shape, Stage, View,
+    Composite, DType, DimName, Graph, NodeId, Op, Parts, Placement, Region, Role, Select, Shape,
+    Stage, View,
 };
 
 /// Max rows per launch a sliding ring reserves.
@@ -412,7 +412,6 @@ impl<'a> Tree<'a> {
             kept_rings: Vec::new(),
             screens: Vec::new(),
         };
-        let ranks = parts.ranks();
         for port in &e.inputs {
             let extents = sized(g, sizes, upto, &port.ty.shape)?;
             let shape: Vec<usize> = extents.iter().map(Extent::most).collect();
@@ -435,6 +434,7 @@ impl<'a> Tree<'a> {
             let n = &g.nodes[i];
             let mut extents = sized(g, sizes, upto, &n.ty.shape)?;
             let share = own::split_extents(n, &mut extents, parts, rank)?;
+            let full_row = extents.first().copied();
             own::own_extents(n, &mut extents, parts, rank)?;
             let shape: Vec<usize> = extents.iter().map(Extent::most).collect();
             let from = NodeId(i as u32);
@@ -442,7 +442,9 @@ impl<'a> Tree<'a> {
             let args: Result<Vec<T>, Error> =
                 (n.args.iter().map(|a| at[a.0 as usize].ok_or_else(missing))).collect();
             let mut args = args?;
-            own::slice_owned_args(&mut tree, g, n, &mut args, &mut sliced);
+            if !matches!(&n.op, Op::Row(_)) {
+                own::slice_owned_args(&mut tree, g, n, &mut args, &mut sliced);
+            }
             own::slice_matmul_k(&mut tree, g, n, &mut args);
             let form = match &n.op {
                 Op::Weight(w) => base_pins.form(&g.weights[*w as usize].path),
@@ -471,9 +473,15 @@ impl<'a> Tree<'a> {
                 op => pin::pinned_form(pins, op, None, roles[i], in_moe[i]),
             };
             // Kernels read whole blocks, so a row holds whole ones.
-            if !matches!(n.op, Op::Row(_)) {
-                pin::check_align(i, &shape, form)?;
-            }
+            let split = matches!(n.ty.placement, Placement::Split { .. })
+                && !matches!(
+                    &n.op,
+                    Op::View(View::Reshape(_)) | Op::Weight(_) | Op::Input { .. }
+                );
+            let form = match &n.op {
+                Op::Row(_) => form,
+                _ => pin::fit_align(form, &shape, split, n.ty.dtype.is_float(), i)?,
+            };
             let rotated = |a: &NodeId| turned[a.0 as usize].is_some();
             let read = |(j, a): (usize, &NodeId)| rotated(a) && (n.op != Op::Matmul || j != 1);
             if n.args.iter().enumerate().any(read) {
@@ -517,73 +525,24 @@ impl<'a> Tree<'a> {
                 }
                 Op::Weight(w) => push(Term::Leaf(Home::Weight(*w)), args, form),
                 Op::Input { .. } => return Err(Unsupported::EntryInput.into()),
-                Op::Row(r) => {
-                    let (mut cur, mut rest) = (args[0], args[1..].iter());
-                    // One rank holds the whole value already.
-                    let crossing = |s: &Stage| s.facts().lower == Lower::Crossing;
-                    let stages: Vec<(usize, &Stage)> =
-                        r.0.iter()
-                            .enumerate()
-                            .filter(|(_, s)| ranks > 1 || !crossing(s))
-                            .collect();
-                    let wired = n.numerics.and_then(|num| num.wire).is_some();
-                    let needs_wire = stages
-                        .iter()
-                        .any(|(_, s)| matches!(s, Stage::AllReduce | Stage::ReduceScatter));
-                    if needs_wire && !wired {
-                        return Err(Unsupported::Wire { node: i }.into());
-                    }
-                    let has_cross = stages.iter().any(|(_, s)| crossing(s));
-                    let mut crossed = !has_cross;
-                    let (in_shape, in_extents) = (
-                        tree.node(args[0]).shape.clone(),
-                        tree.node(args[0]).extents.clone(),
-                    );
-                    let last_emit = stages
-                        .iter()
-                        .rposition(|(_, s)| !matches!(s, Stage::OwnRows));
-                    let keep_from = masked_topk[i];
-                    for (idx, (orig_idx, stage)) in stages.into_iter().enumerate() {
-                        if matches!(stage, Stage::OwnRows) {
-                            crossed = true;
-                            let whole = tree.node(cur).shape[0];
-                            let (first, count) = parts.rows(whole, rank as usize);
-                            if count != whole || first != 0 {
-                                cur = own::slice_axis0(&mut tree, cur, first, count, &mut sliced);
-                            }
-                            continue;
-                        }
-                        if crossing(stage) {
-                            crossed = true;
-                        }
-                        let operand = (stage.operands() == 1).then(|| rest.next());
-                        let operand = operand.flatten().copied();
-                        let stage_args = [cur].into_iter().chain(operand).collect();
-                        let is_last = Some(idx) == last_emit;
-                        let stage_role = is_last.then_some(roles[i]).flatten();
-                        let masked = keep_from.is_some_and(|k| orig_idx >= k);
-                        let keep_f32 = masked || (is_last && role_clash[i]);
-                        let stage_form = match n.ty.dtype.is_float() {
-                            true if exact[i] || keep_f32 => F32_FORM,
-                            true => {
-                                pin::pinned_form(pins, &n.op, Some(stage), stage_role, in_moe[i])
-                            }
-                            false => tessera_codegen::form::of(n.ty.dtype),
-                        };
-                        let (sh, ex) = match crossed {
-                            true => (shape.clone(), extents.clone()),
-                            false => (in_shape.clone(), in_extents.clone()),
-                        };
-                        pin::check_align(i, &sh, stage_form)?;
-                        let term = Term::Stage(stage.clone());
-                        let node = Node::new(term, stage_args, (sh, ex), stage_form, from);
-                        cur = tree.add(node, None);
-                        if masked && matches!(stage, Stage::GatherRows) {
-                            tree.f32_wires.push(cur);
-                        }
-                    }
-                    cur
-                }
+                Op::Row(r) => pin::lower_row(
+                    &mut tree,
+                    g,
+                    i,
+                    r,
+                    &args,
+                    (&shape, &extents),
+                    full_row,
+                    (
+                        pins,
+                        roles[i],
+                        role_clash[i],
+                        masked_topk[i],
+                        exact[i],
+                        in_moe[i],
+                    ),
+                    &mut sliced,
+                )?,
                 Op::Attend(a) if bypass => {
                     let mut plain = a.clone();
                     plain.picked = false;

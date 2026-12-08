@@ -112,6 +112,12 @@ fn ragged_cands(
     fit: &Fit,
 ) -> Option<Vec<usize>> {
     let has_3d = claimed.iter().any(|&w| typed.weights[w].ty.rank() == 3);
+    let is_gather = typed.nodes.iter().any(|n| {
+        n.args
+            .iter()
+            .any(|a| active_nodes.contains(&(a.0 as usize)))
+            && matches!(&n.op, Op::Row(r) if r.0.contains(&Stage::AllGather))
+    });
     let mut base_g = 0usize;
     let mut pref_g = 0usize;
     for &i in active_nodes {
@@ -138,13 +144,14 @@ fn ragged_cands(
             let wa = weight_align(w, &sizes, axis, fit.shares);
             req = lcm(req, wa);
             pref = req;
-            if wa == 1
-                && !has_3d
-                && sizes.len() == 2
-                && whole.is_multiple_of(16)
-                && whole / 16 >= split_ranks * 16
-            {
-                pref = lcm(pref, 16);
+            if wa == 1 && !has_3d && sizes.len() == 2 {
+                if is_gather && whole.is_multiple_of(32) && whole / 32 >= split_ranks {
+                    pref = lcm(pref, 32);
+                } else if whole.is_multiple_of(16)
+                    && whole / 16 >= split_ranks * if is_gather { 8 } else { 16 }
+                {
+                    pref = lcm(pref, 16);
+                }
             }
         }
         if req == 0 || !whole.is_multiple_of(req) {

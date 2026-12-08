@@ -167,6 +167,7 @@ pub fn shard_mode(
     {
         out = merged;
     }
+    summed_k::gather_heavy(&mut out, fit, &mut whole);
     verify(&out)?;
     Ok(Sharded { graph: out, whole })
 }
@@ -675,7 +676,7 @@ fn gather(out: &mut Graph, fit: &Fit, whole: &mut Vec<Whole>) {
             continue;
         };
         let mut tried = out.clone();
-        place(&mut tried, weight, 0);
+        summed_k::place_gather(&mut tried, weight, fit);
         for &reader in readers.iter().rev() {
             let joined = Node {
                 op: Op::Row(Row(vec![Stage::AllGather])),

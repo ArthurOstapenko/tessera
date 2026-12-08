@@ -1,10 +1,14 @@
 //! Output role pinning and f32 preservation for masked top-k scores.
 
 use crate::form::{F32_FORM, Load};
-use crate::tree::Tree;
-use crate::{Error, Pins, Site, Unsupported};
+use crate::tree::{Node as TreeNode, T, Term, Tree, own};
+use crate::{Error, Pins, Site, Size, Unsupported};
 use std::collections::HashMap;
-use tessera_graph::{Graph, Lower, Op, Output, Pin, Role, Select, Stage, View};
+use tessera_graph::{
+    Graph, Lower, Node, NodeId, Op, Output, Parts, Pin, Placement, Role, Row, Select, Stage, Takes,
+    View,
+};
+use tessera_steps::Extent;
 
 /// The pinned form for a float node or stage.
 pub(super) fn pinned_form(
@@ -103,9 +107,18 @@ pub(super) fn output_roles<'l>(
                 clash[id] = true;
             }
             roles[id] = (!clash[id]).then_some(o.role);
-            let Op::View(View::Reshape(_)) = g.nodes[id].op else {
-                break;
+            let pass = match &g.nodes[id].op {
+                Op::View(View::Reshape(_)) => true,
+                Op::Row(r) if r.0.as_slice() == [Stage::AllGather] => {
+                    let arg = g.nodes[id].args[0].0 as usize;
+                    let arg_p = pins_for(arg, base, labels, spotted);
+                    matches!(role_form(o.role, arg_p).name(), "f32" | "bf16")
+                }
+                _ => false,
             };
+            if !pass {
+                break;
+            }
             id = g.nodes[id].args[0].0 as usize;
         }
     }
@@ -335,4 +348,229 @@ pub(super) fn entry_owned(g: &Graph, entry: usize) -> Vec<bool> {
         };
     }
     owned
+}
+
+/// Enforces block alignment, falling back to F32 on misaligned splits.
+pub(super) fn fit_align(
+    mut form: &'static dyn Load,
+    shape: &[usize],
+    split: bool,
+    is_float: bool,
+    node: usize,
+) -> Result<&'static dyn Load, Error> {
+    let ok = |x: &dyn Load| shape.last().is_none_or(|k| k.is_multiple_of(x.align()));
+    if split && is_float && form.align() > 1 && !ok(form) {
+        form = F32_FORM;
+    }
+    check_align(node, shape, form)?;
+    Ok(form)
+}
+
+/// Updates stage `(shape, extents)` across a crossing stage.
+fn advance_stage(
+    stage: &Stage,
+    cur: (&mut Vec<usize>, &mut Vec<Extent>),
+    out: (&[usize], &[Extent]),
+    full_row: Option<Extent>,
+    (n, parts, rank): (&Node, &Parts, u32),
+) -> Result<(), Error> {
+    if cur.0.is_empty() || out.0.is_empty() {
+        return Ok(());
+    }
+    match stage {
+        Stage::AllGather => {
+            let (ci, oi) = (cur.0.len() - 1, out.0.len() - 1);
+            (cur.0[ci], cur.1[ci]) = (out.0[oi], out.1[oi]);
+        }
+        Stage::ReduceScatter => {
+            let (_, cnt) = parts.rows(cur.0[0], rank as usize);
+            if cur.1[0] != Extent::Fixed(cur.0[0]) || cnt == 0 {
+                return Err(Size::Split {
+                    axis: 0,
+                    shape: n.ty.shape.clone(),
+                    parts: parts.clone(),
+                }
+                .into());
+            }
+            (cur.0[0], cur.1[0]) = (cnt, Extent::Fixed(cnt));
+        }
+        Stage::GatherRows => {
+            let row = full_row.unwrap_or(out.1[0]);
+            (cur.0[0], cur.1[0]) = (row.most(), row);
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Lowers a graph `Op::Row` node into per-stage tree nodes.
+#[allow(clippy::too_many_arguments, reason = "row lowering context")]
+pub(super) fn lower_row(
+    tree: &mut Tree<'_>,
+    g: &Graph,
+    i: usize,
+    r: &Row,
+    args: &[T],
+    (shape, extents): (&[usize], &[Extent]),
+    full_row: Option<Extent>,
+    (pins, role, role_clash, keep_from, exact, in_moe): (
+        &Pins,
+        Option<Role>,
+        bool,
+        Option<usize>,
+        bool,
+        bool,
+    ),
+    sliced: &mut HashMap<(T, usize, usize), T>,
+) -> Result<T, Error> {
+    let n = &g.nodes[i];
+    let from = NodeId(i as u32);
+    let ranks = tree.parts.ranks();
+    let mut cur = args[0];
+    let mut rest = n.args[1..].iter().copied().zip(args[1..].iter().copied());
+    let crossing = |s: &Stage| s.facts().lower == Lower::Crossing;
+    let stages: Vec<(usize, &Stage)> =
+        r.0.iter()
+            .enumerate()
+            .filter(|(_, s)| ranks > 1 || !crossing(s))
+            .collect();
+    let wired = n.numerics.and_then(|num| num.wire).is_some();
+    let needs_wire = stages
+        .iter()
+        .any(|(_, s)| matches!(s, Stage::AllReduce | Stage::ReduceScatter));
+    if needs_wire && !wired {
+        return Err(Unsupported::Wire { node: i }.into());
+    }
+    let (mut cur_sh, mut cur_ex) = (
+        tree.node(args[0]).shape.clone(),
+        tree.node(args[0]).extents.clone(),
+    );
+    let mut stage_split = matches!(g.node(n.args[0]).ty.placement, Placement::Split { .. });
+    let mut cur_owned = g.node(n.args[0]).ty.placement == Placement::Owned { axis: 0 };
+    let last_emit = stages
+        .iter()
+        .rposition(|(_, s)| !matches!(s, Stage::OwnRows));
+    for (idx, (orig_idx, stage)) in stages.into_iter().enumerate() {
+        if matches!(stage, Stage::OwnRows) {
+            let whole = tree.node(cur).shape[0];
+            let (first, count) = tree.parts.rows(whole, tree.rank as usize);
+            if count != whole || first != 0 {
+                cur = own::slice_axis0(tree, cur, first, count, sliced);
+            }
+            cur_sh = tree.node(cur).shape.clone();
+            cur_ex = tree.node(cur).extents.clone();
+            cur_owned = ranks > 1;
+            continue;
+        }
+        advance_stage(
+            stage,
+            (&mut cur_sh, &mut cur_ex),
+            (shape, extents),
+            full_row,
+            (n, &tree.parts, tree.rank),
+        )?;
+        match stage {
+            Stage::ReduceScatter => cur_owned = ranks > 1,
+            Stage::GatherRows => cur_owned = false,
+            _ => {}
+        }
+        let op_pair = (stage.operands() == 1).then(|| rest.next()).flatten();
+        let op_split = op_pair
+            .is_some_and(|(ga, _)| matches!(g.node(ga).ty.placement, Placement::Split { .. }));
+        stage_split = (stage_split || op_split)
+            && !matches!(
+                stage,
+                Stage::AllGather | Stage::AllReduce | Stage::GatherRows
+            );
+        let op_t = align_owned_op(
+            tree,
+            g,
+            n,
+            stage,
+            full_row,
+            &mut cur,
+            &mut cur_sh,
+            &mut cur_ex,
+            &mut cur_owned,
+            op_pair,
+            sliced,
+        );
+        let stage_args = [cur].into_iter().chain(op_t).collect();
+        let is_last = Some(idx) == last_emit;
+        let stage_role = is_last.then_some(role).flatten();
+        let masked = keep_from.is_some_and(|k| orig_idx >= k);
+        let keep_f32 = masked || (is_last && role_clash);
+        let stage_form = match n.ty.dtype.is_float() {
+            true if exact
+                || keep_f32
+                || (matches!(stage, Stage::AllGather)
+                    && stage_role.is_none()
+                    && tree.node(cur).form.name() != "bf16") =>
+            {
+                F32_FORM
+            }
+            true => pinned_form(pins, &n.op, Some(stage), stage_role, in_moe),
+            false => tessera_codegen::form::of(n.ty.dtype),
+        };
+        let stage_form = fit_align(stage_form, &cur_sh, stage_split, n.ty.dtype.is_float(), i)?;
+        let node = TreeNode::new(
+            Term::Stage(stage.clone()),
+            stage_args,
+            (cur_sh.clone(), cur_ex.clone()),
+            stage_form,
+            from,
+        );
+        cur = tree.add(node, None);
+        if masked && matches!(stage, Stage::GatherRows) {
+            tree.f32_wires.push(cur);
+        }
+    }
+    Ok(cur)
+}
+
+/// Aligns row-stage operands to current axis-0 ownership.
+#[allow(clippy::too_many_arguments, reason = "stage operand alignment state")]
+fn align_owned_op(
+    tree: &mut Tree<'_>,
+    g: &Graph,
+    n: &Node,
+    stage: &Stage,
+    full_row: Option<Extent>,
+    cur: &mut T,
+    cur_sh: &mut Vec<usize>,
+    cur_ex: &mut Vec<Extent>,
+    cur_owned: &mut bool,
+    op_pair: Option<(NodeId, T)>,
+    sliced: &mut HashMap<(T, usize, usize), T>,
+) -> Option<T> {
+    let (ga, mut ta) = op_pair?;
+    if tree.parts.ranks() <= 1 {
+        return Some(ta);
+    }
+    let op_ty = &g.node(ga).ty;
+    let slice_t = |tree: &mut Tree<'_>, slot: T, sliced: &mut HashMap<(T, usize, usize), T>| {
+        let whole = tree.node(slot).shape[0];
+        let (first, count) = tree.parts.rows(whole, tree.rank as usize);
+        if count == whole && first == 0 {
+            slot
+        } else {
+            own::slice_axis0(tree, slot, first, count, sliced)
+        }
+    };
+    let has_row = matches!(stage.facts().operand, Takes::Positions | Takes::Axes)
+        || op_ty.shape.0.len() == cur_sh.len();
+    let same_lead = tree.node(ta).extents.first() == full_row.as_ref();
+    if *cur_owned {
+        if op_ty.placement == Placement::Replicated && has_row && same_lead {
+            ta = slice_t(tree, ta, sliced);
+        }
+    } else if op_ty.placement == (Placement::Owned { axis: 0 })
+        && cur_sh.len() == n.ty.shape.0.len()
+    {
+        *cur = slice_t(tree, *cur, sliced);
+        *cur_sh = tree.node(*cur).shape.clone();
+        *cur_ex = tree.node(*cur).extents.clone();
+        *cur_owned = true;
+    }
+    Some(ta)
 }
