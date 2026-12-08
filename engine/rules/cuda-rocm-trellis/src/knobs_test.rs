@@ -106,24 +106,9 @@ fn prefill_moe_knobs() {
     let pks = |t: &Tree, m, n, tile| cuda_pre_ks(t, "trellis_turned", m, n, 4096, tile);
     let base = tree_with(&g, "trellis_pre_sk", &[]);
     assert_eq!(pks(&base, 64, 1024, 64), 8);
-    assert_eq!(
-        pks(
-            &tree_with(&g, "trellis_pre_sk", &[("min_ibs", 64)]),
-            64,
-            1024,
-            64
-        ),
-        1
-    );
-    assert_eq!(
-        pks(
-            &tree_with(&g, "trellis_pre_sk", &[("max_base", 8)]),
-            64,
-            1024,
-            64
-        ),
-        1
-    );
+    let hi = tree_with(&g, "trellis_pre_sk", &[("min_ibs", 64)]);
+    let lo = tree_with(&g, "trellis_pre_sk", &[("max_base", 8)]);
+    assert_eq!((pks(&hi, 64, 1024, 64), pks(&lo, 64, 1024, 64)), (1, 1));
 
     let capped = tree_with(
         &g,
@@ -238,19 +223,30 @@ fn scoped_trellis_knobs() {
     assert_eq!(eval(&miss_rows), miss_want);
     assert_eq!(eval(&miss_chip), miss_want);
 
-    for (chip, sm, md, qa, o, rpe, sw) in [
-        ("sm_120", 128, 128, 6, 2, 0, 0),
-        ("sm_121", 64, 128, 3, 1, 8, 1),
-        ("sm_90", 64, 64, 1, 1, 0, 0),
+    for (chip, sm, md, qa, o, rpe, sw, dks, fsk) in [
+        ("sm_120", 128, 128, 6, 2, 0, 0, (8, 16), 0),
+        ("sm_121", 64, 128, 3, 1, 8, 1, (2, 8), 8),
+        ("sm_90", 64, 64, 1, 1, 0, 0, (8, 16), 0),
     ] {
         let t = scoped_tree(&g, 512, chip, &[] as &[&str]);
-        let pf = super::moe_prefill::PrefillMoeTune::at(&t.knobs, super::plan_target(&t, 512));
+        let tgt = super::plan_target(&t, 512);
+        let pf = super::moe_prefill::PrefillMoeTune::at(&t.knobs, tgt);
+        let dm = super::moe_decode::DecodeMoeTune::at(&t.knobs, tgt);
         let tile = |n| resolve_tile(&t, "trellis_turned", 512, n, false);
         let sk = |n, k| cuda_pre_ks(&t, "trellis_turned", 512, n, k, 128);
         assert_eq!(
             (tile(128), tile(512), sk(2048, 6144), sk(6144, 4096)),
             (Ok(sm), Ok(md), qa, o)
         );
-        assert_eq!((pf.min_rows_per_expert(), pf.down_swizzle()), (rpe, sw));
+        assert_eq!(
+            (
+                pf.min_rows_per_expert(),
+                pf.down_swizzle(),
+                dtr_ks(1, 6144, 4096, &t, "trellis_turned"),
+                dtr_ks(4, 1536, 6144, &t, "trellis_turned"),
+                dm.fc1_split_k(),
+            ),
+            (rpe, sw, dks.0, dks.1, fsk)
+        );
     }
 }

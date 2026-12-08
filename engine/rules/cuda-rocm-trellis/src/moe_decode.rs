@@ -62,6 +62,7 @@ tessera_registry::knob_table! {
     pmcgx_min_blocks, knob 1..=16, unset;
     gen_min_blocks, knob 1..=16, unset;
     group_min_rows = 2, chip "sm_121";
+    fc1_split_k = 8, chip "sm_121";
 }
 
 /// Decode kernel defines that knobs set.
@@ -394,6 +395,7 @@ fn fc1_load(k: &DecFc1, _: usize) -> Option<Load> {
         4 * k.total_rows
     };
     let mid_bytes = (4 * mats * k.split_k * k.total_rows * k.ffn) as f64;
+    let mid_dram = if plain { mid_bytes } else { 0.0 };
     let btab_bytes = (4 * k.max_slots * chunks * bwords) as f64;
     let mut reads = vec![
         gate_bytes,
@@ -401,7 +403,7 @@ fn fc1_load(k: &DecFc1, _: usize) -> Option<Load> {
         ids_bytes as f64,
         (4 * mats * k.max_slots * k.hidden) as f64,
         (4 * (mats + 1) * k.max_slots * k.ffn) as f64,
-        mid_bytes,
+        mid_dram,
     ];
     if !plain {
         reads.push(up_bytes);
@@ -423,7 +425,7 @@ fn fc1_load(k: &DecFc1, _: usize) -> Option<Load> {
         group: THREADS,
         trips,
         reads,
-        written: btab_bytes + mid_bytes,
+        written: btab_bytes + mid_dram,
         flight: 6.5,
         group_bytes: fc1_smem(k) as f64,
         ..Load::default()

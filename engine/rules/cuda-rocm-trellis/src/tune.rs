@@ -75,6 +75,8 @@ dtr_knobs! {
     @chip
     prefill_min_groups = 1, chip "sm_120";
     prefill_min_groups = 16, chip "sm_121";
+    target_small = 96, chip "sm_121";
+    target_mid = 96, chip "sm_121";
 }
 
 tessera_registry::knob_table! {
