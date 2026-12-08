@@ -232,6 +232,19 @@ fn multi_snap_prefix_adopt() {
         (f1.source_slot, f1.skip, f1.restored),
         (p0.slot, 8, Some(4))
     );
+    // Sliding rings adopt in place instead of cross-slot forking.
+    let mut rk = Kept::paged(2, 64, 16, 4).with_slack(16);
+    let r0 = rk.admit_exact_snap(&doc, 15).unwrap().slot;
+    rk.grow(r0, 16).unwrap();
+    rk.finish_exact_snaps(r0, doc, vec![(8, 4), (12, 6)], 16);
+    let r1 = rk.admit_exact_snap(&[50; 9], 0).unwrap().slot;
+    rk.grow(r1, 9).unwrap();
+    rk.finish_exact_snaps(r1, vec![50; 9], vec![], 9);
+    let q: Vec<u32> = (1..=12).chain([99]).collect();
+    let ra = rk.admit_exact_snap(&q, 12).unwrap();
+    assert_eq!((ra.slot, ra.source_slot, ra.skip), (r0, r0, 12));
+    assert_eq!((ra.restored, ra.snaps.len()), (Some(6), 2));
+    assert_eq!(rk.admit_exact_snap(&[50; 10], 9).unwrap().slot, r1);
 }
 
 #[test]

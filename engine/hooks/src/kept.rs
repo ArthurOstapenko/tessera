@@ -479,8 +479,10 @@ impl Kept {
                     .expect("matched exact slot");
                 (e.run, e.tail.len().saturating_sub(drop))
             };
+            // Sliding rings are slot-addressed and not copied by restore_state.
             if skip > 0
                 && skip < src_len
+                && self.ring_slack == usize::MAX
                 && restored.is_some_and(|id| id >= 4)
                 && let Some(dst_idx) = self.pick_fork_slot(idx, src_len)
             {
