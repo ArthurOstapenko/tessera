@@ -5,7 +5,8 @@ use tessera_graph::DimName::{self, Context, Rows, Segments, Seqs};
 use tessera_graph::{Act, Dim, Graph, Stage};
 use tessera_intel_linear as _;
 use tessera_intel_linear::testutil::{
-    Device, Noise, Pins, b70_platform, check_linear_parity, intel_gpu, linear, named, with_stage,
+    Device, Noise, Pins, b70_platform, check_linear_parity, has_prefix, intel_gpu, linear, named,
+    with_stage,
 };
 use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
@@ -17,11 +18,6 @@ use tessera_testkit::graphs::gqa_attend_rows;
 use tessera_testkit::{cosine_f32, freeze_local_rows};
 
 const FORMS: &[&str] = &["bf16", "f16", "fp8", "int4_g32", "q4_0", "q8_0", "mxfp8"];
-
-fn has_prefix(g: &Graph, dims: &[(DimName, u64)], dev: &Device, pfx: &str) -> bool {
-    let p = lower(g, 0, dims, dev).unwrap();
-    p.steps.iter().any(|s| s.kernel.name().starts_with(pfx))
-}
 
 #[test]
 fn xe2_selection() {

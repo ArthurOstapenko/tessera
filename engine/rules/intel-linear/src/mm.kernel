@@ -233,6 +233,7 @@ static inline void store_acc(
     bool is_per_out = (code == EPI_ADD || code == EPI_SILU_MUL || code == EPI_MUL ||
                        code == EPI_BIAS_ADD || code == EPI_SIGMOID_MUL || code == EPI_TANH_MUL);
     bool is_per_col = (code == EPI_BIAS || code == EPI_GELU_TANH || code == EPI_GELU);
+    // EPI_RELU2 uses zero operands, so neither list holds it.
     float bv = 0.0f;
     if (is_per_col) {
         bv = load_bias_1((global const uchar *)other, col, bf16);

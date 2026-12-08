@@ -1,9 +1,10 @@
 //! Shared builders for Intel Xe2 rule and parity tests.
 
+use tessera_device::epilogue::EPI_RELU2;
 use tessera_gpukit::backend::Backend;
 use tessera_gpukit::platform::{Asked, Platform};
-use tessera_graph::DimName::{Context, Hidden, Rows, Seqs};
-use tessera_graph::{DType, Dim, DimExpr, Graph, PathSeg, Role};
+use tessera_graph::DimName::{self, Context, Hidden, Rows, Seqs};
+use tessera_graph::{Act, DType, Dim, DimExpr, Graph, Op, PathSeg, Role, Row, Stage};
 use tessera_interp::{Store, Tensor, run, run_kept};
 pub use tessera_lower::form::named;
 pub use tessera_lower::{Device, Pins};
@@ -11,6 +12,7 @@ use tessera_lower::{Limits, Pick, Settings, Shape, Source, View, lower};
 use tessera_run::{Run, open};
 pub use tessera_testkit::Noise;
 use tessera_testkit::graphs::gqa_attend_rows;
+use tessera_testkit::graphs::push_node;
 pub use tessera_testkit::graphs::{linear, ragged_delta, with_stage};
 use tessera_testkit::{cosine_f32, delta_inputs, max_abs_diff};
 use tessera_trace::{EntryKind, Model, Port, Taps, TensorType, Weights};
@@ -58,6 +60,78 @@ pub fn across(g: &Graph, rows: u64) -> usize {
         Shape::Grid { across, .. } => across,
         _ => panic!("delta runs a grid"),
     }
+}
+
+/// `x.relu()` squared on `g`'s output: the relu^2 epilogue (`EPI_RELU2`).
+fn with_relu2(mut g: Graph) -> Graph {
+    let mat = g.entries[0].outputs[0].node;
+    let ty = g.nodes[mat.0 as usize].ty.clone();
+    let relu = push_node(
+        &mut g,
+        Op::Row(Row(vec![Stage::Act(Act::Relu)])),
+        vec![mat],
+        ty.clone(),
+    );
+    let square = push_node(&mut g, Op::Row(Row(vec![Stage::Mul])), vec![relu, relu], ty);
+    g.entries[0].outputs[0].node = square;
+    g
+}
+
+/// True when a `g` kernel name starts with `pfx`.
+pub fn has_prefix(g: &Graph, dims: &[(DimName, u64)], dev: &Device, pfx: &str) -> bool {
+    lower(g, 0, dims, dev)
+        .unwrap()
+        .steps
+        .iter()
+        .any(|s| s.kernel.name().starts_with(pfx))
+}
+
+/// relu^2 text: `fmax` clamps, then the value squares itself.
+fn relu2_text(src: &str, where_: &str) {
+    assert!(
+        src.contains("#define EPI_RELU2 14u")
+            && src.contains("float r = fmax(v, 0.0f);")
+            && src.contains("return r * r;")
+            && !src.contains("fmaxf("),
+        "{where_} lacks the relu^2 branch"
+    );
+}
+
+/// relu^2 on the CPU reference, both signs.
+pub fn check_relu2_cpu() {
+    relu2_text(include_str!("common.kernel"), "common.kernel");
+    let g = with_relu2(linear(&[Dim::bounded(Rows, 1)], 1, 1));
+    let w = Tensor::f32(vec![1, 1], vec![1.0]);
+    let at = |v: f32| {
+        run(
+            &g,
+            std::slice::from_ref(&w),
+            0,
+            &[Tensor::f32(vec![1, 1], vec![v])],
+        )
+        .unwrap()[0]
+            .floats()
+            .unwrap()[0]
+    };
+    assert_eq!((at(3.0), at(-2.0)), (9.0, 0.0), "relu^2 of 3.0 and -2.0");
+}
+
+/// relu^2 fuses into `pfx` with no operand read.
+pub fn check_relu2_fuses(dev: &Device, rows: u64, pfx: &str) {
+    let g = with_relu2(linear(&[Dim::bounded(Rows, 256)], 128, 128));
+    let plan = lower(&g, 0, &[(Rows, rows)], dev).unwrap();
+    assert_eq!(plan.steps.len(), 1, "{pfx} fuses relu^2 into the matmul");
+    let step = &plan.steps[0];
+    let name = step.kernel.name();
+    assert!(name.starts_with(pfx), "got {name}, want {pfx}");
+    let args = &step.launches()[0].args;
+    assert_eq!(args[8].u32(), Some(EPI_RELU2), "{pfx} epi code");
+    assert_eq!(args[2], args[0], "{pfx} must not read an other operand");
+    assert_eq!(args[3], args[0], "{pfx} must not read a bias operand");
+    let Source::Fixed { text, .. } = step.kernel.source() else {
+        panic!("{pfx} is hand-written");
+    };
+    relu2_text(text[Backend::Intel], name);
 }
 
 pub fn conv_graph(seqs: u64, width: u64, taps: u64, dilation: u64, max_rows: u64) -> Graph {
