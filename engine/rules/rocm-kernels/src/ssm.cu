@@ -30,6 +30,13 @@ constexpr u32 RSM_ONE_THREADS = 32u;
 #define RSM_CHUNK_BOUNDS __launch_bounds__(RSM_THREADS)
 #endif
 
+#if RSM_GN_WAVES > 0
+#define RSM_GN_BOUNDS(NT) \
+    __launch_bounds__(NT) __attribute__((amdgpu_waves_per_eu(RSM_GN_WAVES, 16)))
+#else
+#define RSM_GN_BOUNDS(NT) __launch_bounds__(NT)
+#endif
+
 namespace {
 
 // Aligned vector of N head-dim columns per state row.
@@ -309,6 +316,165 @@ TESSERA_FN void rsm_scan_body(
     if (store != 0u && loaded && active) rsm_store<I_PER>(st, keep + st_off, head_dim);
 }
 
+TESSERA_FN float rsm_gn_maxf(float a, float b) {
+    return (a != a || b != b) ? (a + b) : fmaxf(a, b);
+}
+
+TESSERA_FN float rsm_gn_wave_max(float v) {
+#pragma unroll
+    for (u32 d = 16u; d > 0u; d >>= 1u) {
+        v = rsm_gn_maxf(v, prim::wave_xor_f32(v, d));
+    }
+    return v;
+}
+
+TESSERA_FN float rsm_gn_max4(float cur, float4 v) {
+    float a = rsm_gn_maxf(fabsf(v.x), fabsf(v.y));
+    float b = rsm_gn_maxf(fabsf(v.z), fabsf(v.w));
+    return rsm_gn_maxf(cur, rsm_gn_maxf(a, b));
+}
+
+TESSERA_FN float rsm_gn_sum4(float cur, float4 v) {
+    return fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, cur))));
+}
+
+TESSERA_FN float4 rsm_gn_w4(const u8* w, u32 off, bool bf16) {
+    if (bf16) {
+        uint2 p = *reinterpret_cast<const uint2*>(reinterpret_cast<const u16*>(w) + off);
+        return make_float4(
+            prim::from_bf16(u16(p.x)), prim::from_bf16(u16(p.x >> 16u)),
+            prim::from_bf16(u16(p.y)), prim::from_bf16(u16(p.y >> 16u)));
+    }
+    return *reinterpret_cast<const float4*>(reinterpret_cast<const float*>(w) + off);
+}
+
+TESSERA_FN float rsm_gn_act(float z, bool silu) {
+    float sig = 1.0f / (1.0f + expf(-z));
+    return silu ? (z * sig) : sig;
+}
+
+TESSERA_FN float4 rsm_gn_eval4(
+    const float* scan, const float* x, const u8* d_raw, const float* gate,
+    u64 base, u32 g_off, u32 col, u32 head_dim, u32 hd_shift, u32 flags) {
+    float4 sv = *reinterpret_cast<const float4*>(scan + base + col);
+    if ((flags & 4u) != 0u) {
+        u32 idx = g_off + col;
+        u32 h = (hd_shift != 0xFFFFFFFFu) ? (idx >> hd_shift) : (idx / head_dim);
+        float dv = ((flags & 8u) != 0u)
+            ? prim::from_bf16(reinterpret_cast<const u16*>(d_raw)[h])
+            : reinterpret_cast<const float*>(d_raw)[h];
+        float4 xv = *reinterpret_cast<const float4*>(x + base + col);
+        sv = make_float4(
+            fmaf(xv.x, dv, sv.x), fmaf(xv.y, dv, sv.y),
+            fmaf(xv.z, dv, sv.z), fmaf(xv.w, dv, sv.w));
+    }
+    float4 zv = *reinterpret_cast<const float4*>(gate + base + col);
+    bool silu = (flags & 1u) != 0u;
+    return make_float4(
+        sv.x * rsm_gn_act(zv.x, silu), sv.y * rsm_gn_act(zv.y, silu),
+        sv.z * rsm_gn_act(zv.z, silu), sv.w * rsm_gn_act(zv.w, silu));
+}
+
+// Zero-SMEM wave32 fused grouped norm-after-gate with optional per-head D skip.
+template <u32 WARPS>
+TESSERA_FN void rsm_gate_norm_body(
+    const float* __restrict__ scan, const float* __restrict__ x, const u8* __restrict__ d_raw,
+    const float* __restrict__ gate, const u8* __restrict__ w_raw, float* __restrict__ out,
+    float eps, u32 rows, u32 groups, u32 width, u32 head_dim, u32 flags) {
+    u32 wg = blockIdx.x * WARPS + (threadIdx.x >> 5u);
+    if (wg >= rows * groups) return;
+    u32 lane = threadIdx.x & 31u;
+    u32 row = wg / groups;
+    u32 grp = wg - row * groups;
+    u32 g_off = grp * width;
+    u64 base = u64(row) * u64(groups * width) + u64(g_off);
+    float inv_w = 1.0f / static_cast<float>(width);
+    bool w_bf16 = (flags & 2u) != 0u;
+    u32 hd_shift = ((head_dim & (head_dim - 1u)) == 0u)
+                       ? static_cast<u32>(__builtin_ctz(head_dim))
+                       : 0xFFFFFFFFu;
+
+    if (width <= 512u) {
+        float4 buf[4];
+        float ss = 0.0f;
+#pragma unroll
+        for (u32 t = 0u; t < 4u; t++) {
+            u32 col = (t << 7u) + (lane << 2u);
+            if (col < width) {
+                buf[t] = rsm_gn_eval4(scan, x, d_raw, gate, base, g_off, col, head_dim, hd_shift,
+                                      flags);
+                ss = rsm_gn_sum4(ss, buf[t]);
+            }
+        }
+        float mean_sq = prim::wave_sum_f32(ss) * inv_w + eps;
+        float inv = rsqrtf(mean_sq);
+        if (!isfinite(mean_sq) || mean_sq <= 1e-30f) {
+            float amax = 0.0f;
+#pragma unroll
+            for (u32 t = 0u; t < 4u; t++) {
+                if (((t << 7u) + (lane << 2u)) < width) amax = rsm_gn_max4(amax, buf[t]);
+            }
+            amax = rsm_gn_wave_max(amax);
+            if (amax > 0.0f && isfinite(amax)) {
+                float inv_a = 1.0f / amax;
+                float ss2 = 0.0f;
+#pragma unroll
+                for (u32 t = 0u; t < 4u; t++) {
+                    if (((t << 7u) + (lane << 2u)) < width) {
+                        buf[t] = make_float4(buf[t].x * inv_a, buf[t].y * inv_a,
+                                             buf[t].z * inv_a, buf[t].w * inv_a);
+                        ss2 = rsm_gn_sum4(ss2, buf[t]);
+                    }
+                }
+                inv = rsqrtf(prim::wave_sum_f32(ss2) * inv_w + (eps * inv_a) * inv_a);
+            }
+        }
+#pragma unroll
+        for (u32 t = 0u; t < 4u; t++) {
+            u32 col = (t << 7u) + (lane << 2u);
+            if (col < width) {
+                float4 wv = rsm_gn_w4(w_raw, g_off + col, w_bf16);
+                *reinterpret_cast<float4*>(out + base + col) = make_float4(
+                    (buf[t].x * inv) * wv.x, (buf[t].y * inv) * wv.y,
+                    (buf[t].z * inv) * wv.z, (buf[t].w * inv) * wv.w);
+            }
+        }
+        return;
+    }
+
+    float ss = 0.0f;
+    float amax = 0.0f;
+    for (u32 col = lane << 2u; col < width; col += 128u) {
+        float4 v = rsm_gn_eval4(scan, x, d_raw, gate, base, g_off, col, head_dim, hd_shift, flags);
+        ss = rsm_gn_sum4(ss, v);
+        amax = rsm_gn_max4(amax, v);
+    }
+    float mean_sq = prim::wave_sum_f32(ss) * inv_w + eps;
+    float inv = rsqrtf(mean_sq);
+    float pre = 1.0f;
+    if (!isfinite(mean_sq) || mean_sq <= 1e-30f) {
+        amax = rsm_gn_wave_max(amax);
+        if (amax > 0.0f && isfinite(amax)) {
+            pre = 1.0f / amax;
+            float ss2 = 0.0f;
+            for (u32 col = lane << 2u; col < width; col += 128u) {
+                float4 v = rsm_gn_eval4(scan, x, d_raw, gate, base, g_off, col, head_dim, hd_shift,
+                                        flags);
+                v = make_float4(v.x * pre, v.y * pre, v.z * pre, v.w * pre);
+                ss2 = rsm_gn_sum4(ss2, v);
+            }
+            inv = rsqrtf(prim::wave_sum_f32(ss2) * inv_w + (eps * pre) * pre);
+        }
+    }
+    for (u32 col = lane << 2u; col < width; col += 128u) {
+        float4 v = rsm_gn_eval4(scan, x, d_raw, gate, base, g_off, col, head_dim, hd_shift, flags);
+        float4 wv = rsm_gn_w4(w_raw, g_off + col, w_bf16);
+        *reinterpret_cast<float4*>(out + base + col) = make_float4(
+            ((v.x * pre) * inv) * wv.x, ((v.y * pre) * inv) * wv.y,
+            ((v.z * pre) * inv) * wv.z, ((v.w * pre) * inv) * wv.w);
+    }
+}
+
 }  // namespace
 
 #define RSM_PARAMS                                                                                 \
@@ -337,6 +503,23 @@ extern "C" __global__ RSM_CHUNK_BOUNDS void rocm_ssm_64(RSM_PARAMS) {
     rsm_scan_body<64u, 16u, 2u, false>(RSM_ARGS);
 }
 
+#define RSM_GN_PARAMS                                                                              \
+    const float* __restrict__ scan, const float* __restrict__ x, const u8* __restrict__ d_raw,     \
+        const float* __restrict__ gate, const u8* __restrict__ w_raw, float* __restrict__ out,     \
+        float eps, u32 rows, u32 groups, u32 width, u32 head_dim, u32 flags
+
+extern "C" __global__ RSM_GN_BOUNDS(RSM_ONE_THREADS) void rocm_ssm_gn_w1(RSM_GN_PARAMS) {
+    rsm_gate_norm_body<1u>(scan, x, d_raw, gate, w_raw, out, eps, rows, groups, width, head_dim,
+                           flags);
+}
+
+extern "C" __global__ RSM_GN_BOUNDS(RSM_THREADS) void rocm_ssm_gn_w4(RSM_GN_PARAMS) {
+    rsm_gate_norm_body<4u>(scan, x, d_raw, gate, w_raw, out, eps, rows, groups, width, head_dim,
+                           flags);
+}
+
+#undef RSM_GN_PARAMS
+#undef RSM_GN_BOUNDS
 #undef RSM_ARGS
 #undef RSM_PARAMS
 

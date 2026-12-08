@@ -12,6 +12,7 @@ use tessera_lower::{
 const DEC_MAX_ROWS: usize = 16;
 const SSM128_SMEM: usize = 16_672;
 const SSM64_SMEM: usize = 8_480;
+const GN_SMALL_GROUPS: usize = 256;
 
 tessera_registry::knob_table! {
     kernel "rocm_ssm_rows" as SsmTune;
@@ -30,6 +31,7 @@ mod base {
             one_waves: RSM_ONE_WAVES = 0, knob 1..=7, unset;
             dec_waves: RSM_DEC_WAVES = 0, knob 1..=7, unset;
             chunk_waves: RSM_CHUNK_WAVES = 0, knob 1..=7, unset;
+            gn_waves: RSM_GN_WAVES = 0, knob 1..=16, unset;
         }
     }
 
@@ -38,7 +40,9 @@ mod base {
     }
 
     pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft>, String>> {
-        super::propose_ssm(tree, at, port).map(Ok)
+        super::propose_ssm(tree, at, port)
+            .or_else(|| super::propose_gate_norm(tree, at, port))
+            .map(Ok)
     }
 }
 
@@ -268,4 +272,49 @@ fn propose_ssm(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Draf
         tune: port.tune(&tree.knobs, &target),
     };
     Some(vec![Draft::new(kernel, reads, ssm_out(&s))])
+}
+
+/// Zero-SMEM wave32 fused grouped norm-after-gate with optional D skip.
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    name = "rocm_ssm_gate_norm",
+    sizes = [self.spec.rows, self.spec.groups, self.spec.width, usize::from(self.spec.has_d)],
+    work = self.spec.elem_count(),
+    guess = GUESS * 0.15,
+    order = Order::PerConfig,
+    accepts = self.spec.accepts(input, form),
+    emits = f32_only,
+    needs = needs(Backend::Rocm, 0, self.warps * 32),
+    source = PORT.source(self.tune, if self.warps == 1 { "rocm_ssm_gn_w1" } else { "rocm_ssm_gn_w4" }),
+    launches = vec![self.spec.launch(step, self.warps)],
+    load = Some(self.spec.load(self.warps)),
+    load_key = load_key((self.spec.load_key_bits(self.warps), self.tune)),
+)]
+struct RocmSsmGateNorm {
+    spec: sites::PostGateNorm,
+    warps: usize,
+    tune: base::Tune,
+}
+
+fn propose_gate_norm(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Draft>> {
+    let spec: sites::PostGateNorm = tree.site(at)?;
+    let warps = if spec.groups_total() <= GN_SMALL_GROUPS {
+        1
+    } else {
+        4
+    };
+    let target = Target {
+        rows: tree.size(DimName::Rows).unwrap_or(spec.rows as u64),
+        chip: &tree.chip,
+    };
+    let kernel = RocmSsmGateNorm {
+        spec,
+        warps,
+        tune: port.tune(&tree.knobs, &target),
+    };
+    Some(vec![Draft::new(
+        kernel,
+        spec.read_slice().iter().copied(),
+        spec.elem_count(),
+    )])
 }

@@ -6,13 +6,13 @@ use tessera_rocm_kernels as _;
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_gpukit::platform::Platform;
 use tessera_graph::DimName::{Rows, Seqs};
-use tessera_graph::{DType, Dim, EntryKind, Graph, Port, Role, TensorType};
-use tessera_interp::{Store, Tensor, run_kept};
+use tessera_graph::{Act, DType, Dim, DimExpr, EntryKind, Graph, PathSeg, Port, Role, TensorType};
+use tessera_interp::{Store, Tensor, run, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::{COMMIT, Device, Knobs, PEEK, Pins, Source, lower};
 use tessera_run::{Run, open};
 use tessera_run_device::testing::runs;
-use tessera_trace::Model;
+use tessera_trace::{Model, Vector};
 
 fn ssm_graph(seqs: u64, max_rows: u64, [h, g, dk, dv]: [u64; 4]) -> Graph {
     let m = Model::new(vec![Dim::fixed(Seqs, seqs), Dim::bounded(Rows, max_rows)]);
@@ -353,4 +353,180 @@ fn rocm_ssm_parity() {
         .remove(0);
     let diff64 = max_diff(got64.floats().unwrap(), want64.floats().unwrap());
     assert!(diff64 < 1e-4, "ssm64 max_abs={diff64:.3e}");
+}
+
+fn gate_norm_graph(
+    max_rows: u64,
+    [heads, head_dim, groups]: [u64; 3],
+    has_d: bool,
+    silu: bool,
+) -> Graph {
+    let dim = heads * head_dim;
+    let width = dim / groups;
+    let m = Model::new(vec![Dim::bounded(Rows, max_rows)]);
+    let wt = |name: &str, n: u64| {
+        Vector::of(m.weight(
+            &[PathSeg::Field(name.into())],
+            TensorType::new(vec![DimExpr::from(n)], DType::F32),
+        ))
+    };
+    let port = |rest: &[u64]| Port {
+        role: Role::Tokens,
+        ty: TensorType::new(
+            std::iter::once(DimExpr::from(Rows))
+                .chain(rest.iter().copied().map(DimExpr::from))
+                .collect::<Vec<_>>(),
+            DType::F32,
+        ),
+    };
+    let norm = wt("norm", dim);
+    let act = if silu { Act::Silu } else { Act::Sigmoid };
+    let out = if has_d {
+        let d = wt("d", heads);
+        let [scan, x, gate] = m.entry(
+            EntryKind::Step,
+            [
+                port(&[heads, head_dim]),
+                port(&[heads, head_dim]),
+                port(&[dim]),
+            ],
+        );
+        let d_exp = d
+            .stored()
+            .reshape(vec![heads.into(), 1u64.into()])
+            .expand(1, head_dim);
+        scan.add(&x.mul(&d_exp))
+            .reshape(vec![Rows.into(), dim.into()])
+            .mul(&gate.act(act))
+            .reshape(vec![Rows.into(), groups.into(), width.into()])
+            .rms(1e-5)
+            .reshape(vec![Rows.into(), dim.into()])
+            .mul_vector(&norm)
+    } else {
+        let [scan, gate] = m.entry(EntryKind::Step, [port(&[dim]), port(&[dim])]);
+        scan.mul(&gate.act(act))
+            .reshape(vec![Rows.into(), groups.into(), width.into()])
+            .rms(1e-5)
+            .reshape(vec![Rows.into(), dim.into()])
+            .mul_vector(&norm)
+    };
+    m.finish([(Role::Logits, &out)])
+}
+
+#[test]
+fn rocm_gate_norm_selection() {
+    assert!(tessera_lower::knob_faults().is_empty());
+    let g_skip = gate_norm_graph(256, [64, 64, 8], true, true);
+    let g_plain = gate_norm_graph(256, [16, 64, 4], false, false);
+    for arch in ["gfx1151", "gfx1100", "gfx1201"] {
+        let mut dev = rocm_dev(arch, &[]);
+        dev = dev.pinned(Pins::default().pin("norm", BF16_FORM).pin("d", BF16_FORM));
+        for (rows, want) in [
+            (1u64, "rocm_ssm_gn_w1"),
+            (4, "rocm_ssm_gn_w1"),
+            (64, "rocm_ssm_gn_w4"),
+        ] {
+            let plan = lower(&g_skip, 0, &[(Rows, rows)], &dev).unwrap();
+            assert_eq!(plan.steps.len(), 1, "{arch} rows={rows}");
+            assert_eq!(plan.steps[0].kernel.name(), "rocm_ssm_gate_norm");
+            assert_eq!(entry_of(&plan), want, "{arch} rows={rows}");
+        }
+        let dev_f32 = rocm_dev(arch, &[]).pinned(Pins::default().pin("norm", F32_FORM));
+        let p = lower(&g_plain, 0, &[(Rows, 8)], &dev_f32).unwrap();
+        assert_eq!(p.steps.len(), 1);
+        assert_eq!(p.steps[0].kernel.name(), "rocm_ssm_gate_norm");
+        assert_eq!(entry_of(&p), "rocm_ssm_gn_w1");
+    }
+}
+
+#[test]
+fn rocm_gate_norm_parity() {
+    let Some(settings) = (picked() == Some(Backend::Rocm))
+        .then(|| runs().into_iter().find(|s| s.gpu() == Some(Backend::Rocm)))
+        .flatten()
+    else {
+        return;
+    };
+    let probe_g = gate_norm_graph(16, [8, 16, 2], false, true);
+    let probe = lower(&probe_g, 0, &[(Rows, 1)], &Device::guess(&settings)).unwrap();
+    let plat = open(probe, &settings).unwrap().platform();
+
+    let mut seed = 0x55AA_3311u64;
+    for (rows, cfg, has_d, silu, bf16, scale, want_entry) in [
+        (
+            1usize,
+            [64u64, 64, 8],
+            true,
+            true,
+            true,
+            1.0f32,
+            "rocm_ssm_gn_w1",
+        ),
+        (4, [64, 64, 8], true, true, true, 1.0, "rocm_ssm_gn_w1"),
+        (40, [64, 64, 8], true, true, false, 1.0, "rocm_ssm_gn_w4"),
+        (3, [16, 64, 4], false, false, true, 1.0, "rocm_ssm_gn_w1"),
+        (2, [32, 64, 2], true, true, false, 1.0, "rocm_ssm_gn_w1"),
+        (2, [16, 32, 4], true, true, false, 1e15, "rocm_ssm_gn_w1"),
+        (2, [16, 32, 4], true, true, false, 1e-15, "rocm_ssm_gn_w1"),
+    ] {
+        let [heads, hd, _groups] = cfg;
+        let dim = (heads * hd) as usize;
+        let g = gate_norm_graph(rows as u64, cfg, has_d, silu);
+        let form = if bf16 { BF16_FORM } else { F32_FORM };
+        let pins = Pins::default().pin("norm", form).pin("d", form);
+        let dev = Device::default().on(plat.clone()).pinned(pins);
+        let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
+        assert_eq!(plan.steps.len(), 1);
+        assert_eq!(entry_of(&plan), want_entry);
+
+        let w_raw = lcg_vec(dim, &mut seed, 1.0, 0.5);
+        let w_q = Tensor::f32(vec![dim], form.unpack_all(&form.pack(&w_raw)));
+        let mut weights = vec![w_q];
+        let mut ins = Vec::new();
+        if has_d {
+            let d_raw = lcg_vec(heads as usize, &mut seed, 1.0, 0.2);
+            weights.push(Tensor::f32(
+                vec![heads as usize],
+                form.unpack_all(&form.pack(&d_raw)),
+            ));
+            ins.push(Tensor::f32(
+                vec![rows, heads as usize, hd as usize],
+                lcg_vec(rows * dim, &mut seed, 1.2 * scale, 0.0),
+            ));
+            ins.push(Tensor::f32(
+                vec![rows, heads as usize, hd as usize],
+                lcg_vec(rows * dim, &mut seed, 0.8 * scale, 0.0),
+            ));
+            ins.push(Tensor::f32(
+                vec![rows, dim],
+                lcg_vec(rows * dim, &mut seed, 2.0, 0.0),
+            ));
+        } else {
+            ins.push(Tensor::f32(
+                vec![rows, dim],
+                lcg_vec(rows * dim, &mut seed, 1.2 * scale, 0.0),
+            ));
+            ins.push(Tensor::f32(
+                vec![rows, dim],
+                lcg_vec(rows * dim, &mut seed, 2.0, 0.0),
+            ));
+        }
+        let want = run(&g, &weights, 0, &ins).unwrap().remove(0);
+        let mut runner = open(plan, &settings).unwrap();
+        for (idx, w) in weights.iter().enumerate() {
+            runner.load(idx as u32, w.view()).unwrap();
+        }
+        let iv: Vec<_> = ins.iter().map(Tensor::view).collect();
+        let got = runner.run(&iv).unwrap().remove(0);
+        let diff = max_diff(got.floats().unwrap(), want.floats().unwrap());
+        let peak = want
+            .floats()
+            .unwrap()
+            .iter()
+            .fold(0.0f32, |m, &v| m.max(v.abs()));
+        assert!(
+            diff <= 5e-4 * (1.0 + peak),
+            "gn rows={rows} cfg={cfg:?} has_d={has_d} scale={scale:.0e} diff={diff:.3e} peak={peak:.3e}"
+        );
+    }
 }
