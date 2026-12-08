@@ -20,8 +20,8 @@ pub use build::stored;
 pub use drive::{Many, asks, ids_of, run_all, run_each, sink};
 pub use gumbel::run_gumbel_checks;
 pub use helpers::{
-    check_sharded_head, dim_max, greedy_answers, open_dflash, open_drafter, open_mtp, open_mtp_on,
-    open_mtp_pair, open_tp_dflash, open_tp_pair, plan_gathers, ple_file, ssd_stores, tight_paged,
+    greedy_answers, open_dflash, open_drafter, open_mtp, open_mtp_on, open_mtp_pair,
+    open_tp_dflash, open_tp_pair, ple_file, ssd_stores, tight_paged,
 };
 pub use spec_len::run_spec_len_checks;
 pub use ttt::run_ttt_checks;

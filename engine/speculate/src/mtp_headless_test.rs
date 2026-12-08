@@ -1,6 +1,6 @@
 use crate::mtp_draft::{MtpDrafter, MtpJob, draft_mtp, draft_mtp_batch};
 use crate::mtp_headless::{draft_batch_headless, read_last_ext};
-use crate::spec_len::{CostModel, ProbeHold, SpecLen, prune_batch_depths};
+use crate::spec_len::{CostModel, ProbeHold, SpecLen};
 use crate::speculate::Drafter;
 use tessera_engine::testing::{
     host_settings, loopback_links, open_ranked_target, open_target, ple_table, two_place,
@@ -11,21 +11,6 @@ use tessera_interp::Tensor;
 use tessera_models::{mla, mtp, qwen4_exp};
 use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, max_abs_diff, weights};
-
-#[test]
-fn prune_favors_confident() {
-    let spec = SpecLen::adaptive(4, CostModel::mtp_metal())
-        .with_levels(&[1, 2, 3, 4])
-        .with_conf_prior()
-        .with_allow_zero();
-    let specs = [spec.clone(), spec];
-    let lps = vec![
-        vec![-0.01, -0.01, -0.01, -0.01],
-        vec![-3.0, -3.0, -3.0, -3.0],
-    ];
-    let kept = prune_batch_depths(&specs, &[4, 4], &lps, None, ProbeHold::None);
-    assert!(kept[0] > kept[1]);
-}
 
 fn cfg_mla() -> mla::Config {
     let mut c = mla::Config::deepseek_small();

@@ -4,26 +4,13 @@ use super::build::stored;
 use std::path::Path;
 use tessera_engine::comm::Transport;
 use tessera_engine::kv::KvConfig;
-use tessera_engine::testing::{
-    float_weights, gen_ids, host_settings, open_ranked_target, req, two_place,
-};
+use tessera_engine::testing::{float_weights, gen_ids, open_ranked_target, req, two_place};
 use tessera_engine::{Engine, PleConfig, PleRowFormat, Recipe};
-use tessera_graph::DimName::{Context, Picks, Rows, Segments, Seqs};
-use tessera_graph::{DimName, Graph, Parts, PathSeg};
-use tessera_interp::{Tensor, run, run_ranks};
-use tessera_lower::{Cache, Cluster, Device, Settings, Wants};
+use tessera_graph::Graph;
+use tessera_interp::Tensor;
+use tessera_lower::Settings;
 use tessera_speculate::{Drafter, MtpDrafter};
 use tessera_testkit::Scratch;
-
-/// Zeros the weight matching `field` inside `w`.
-fn zero_weight(g: &Graph, w: &mut [Tensor], field: &str) {
-    let at = g
-        .weights
-        .iter()
-        .position(|wt| matches!(wt.path.last(), Some(PathSeg::Field(f)) if f == field))
-        .unwrap();
-    w[at] = Tensor::f32(w[at].shape.clone(), vec![0.0; w[at].len()]);
-}
 
 /// Opens a host DFlash drafter loaded with `w`.
 pub fn open_drafter(
@@ -106,32 +93,6 @@ pub fn ple_file(dir: &Path, embed: &[f32], vocab: usize, hidden: usize) -> PleCo
     let bytes: Vec<u8> = embed.iter().flat_map(|v| v.to_le_bytes()).collect();
     std::fs::write(&path, bytes).unwrap();
     PleConfig::direct(path, 0, PleRowFormat::F32, vocab, hidden, 64)
-}
-
-/// Returns the maximum size of dimension `name` in `g`.
-pub fn dim_max(g: &Graph, name: DimName) -> usize {
-    g.dims.iter().find(|d| d.name == name).unwrap().size.max() as usize
-}
-
-/// Verifies sharded head argmax and tied-head tie-breaking match `g`.
-pub fn check_sharded_head(
-    g: &Graph,
-    sharded: &Graph,
-    w: &[Tensor],
-    feeds: &[Tensor],
-) -> (Vec<Tensor>, Vec<Tensor>) {
-    let want = run(g, w, 0, feeds).unwrap();
-    let got = run_ranks(sharded, w, 0, feeds, 2).unwrap();
-    assert_eq!(got[0].indices().unwrap(), want[0].indices().unwrap());
-    let mut tied = w.to_vec();
-    zero_weight(g, &mut tied, "head");
-    let want_tie = run(g, &tied, 0, feeds).unwrap();
-    let got_tie = run_ranks(sharded, &tied, 0, feeds, 2).unwrap();
-    assert_eq!(
-        got_tie[0].indices().unwrap(),
-        want_tie[0].indices().unwrap()
-    );
-    (want, got)
 }
 
 /// Opens a host DFlash drafter on `r`, loaded with `w`.
@@ -287,28 +248,6 @@ pub(super) fn open_tp_dual<C: Transport + 'static>(
         ),
         open_ranked_mtp(m_graph, m_seed, ctx, false, settings, ms),
     )
-}
-
-/// Returns `all_gather` output lengths for a 2-rank sharded plan.
-pub fn plan_gathers(g: &Graph, parts: &Parts, rows: u64, wants: Wants) -> Vec<usize> {
-    let dev = Device::guess(&host_settings())
-        .zoned(Cluster::two("a", "b"))
-        .ranked(vec![0, 1])
-        .uneven(parts.0.clone())
-        .as_rank(0);
-    let mut cache = Cache::default();
-    let mut dims = vec![(Seqs, 1), (Rows, rows), (Context, rows), (Segments, 1)];
-    if g.dims.iter().any(|d| d.name == Picks) {
-        dims.push((Picks, 1));
-    }
-    let (plan, _) = cache
-        .wanting(g, 0, wants, &dims, &[Context, Segments], &dev)
-        .unwrap();
-    plan.steps
-        .iter()
-        .filter(|s| s.kernel.name() == "all_gather")
-        .map(|s| s.write.len)
-        .collect()
 }
 
 /// Generates greedy reference answers for each prompt.

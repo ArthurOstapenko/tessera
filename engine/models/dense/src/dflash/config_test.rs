@@ -1,4 +1,4 @@
-use super::{Config, MarkovConfig, TargetSpec, stepper, stepper_host_embed};
+use super::{BridgeConfig, Config, MarkovConfig, TargetSpec, stepper, stepper_host_embed};
 use tessera_graph::{Op, Parts, Placement, Role, Stage};
 use tessera_models_core::dflash_shard;
 use tessera_models_core::keys::{Keys, Offered};
@@ -192,4 +192,25 @@ fn speculators_dspark() {
         };
         assert_eq!((after(Stage::AllGather), after(Stage::AllReduce)), (1, 1));
     }
+}
+
+#[test]
+fn kfly_reads_config() {
+    let t_cfg = crate::decoder::Config::toy(1, 24);
+    let spec = TargetSpec {
+        vocab: t_cfg.stack.vocab,
+        hidden: t_cfg.stack.hidden,
+        layers: t_cfg.stack.layers,
+        tied: t_cfg.tied,
+    };
+    let o = Offered::parse("c", r#"{"block_size":4,"hidden_size":16,"intermediate_size":32,"num_attention_heads":2,"num_key_value_heads":2,"head_dim":8,"num_hidden_layers":2,"rms_norm_eps":1e-6,"rope_theta":1e6,"dflash_config":{"draft_block_causal":true,"mask_token_id":0,"target_layer_ids":[0,1]},"kfly_config":{"transfer_rank":16,"message_size":8,"top_k":4}}"#).unwrap();
+    let mut k = Keys::new(std::slice::from_ref(&o));
+    let kcfg = Config::read(&mut k, &spec, 1, 24);
+    let want = BridgeConfig {
+        code_size: 16,
+        rank: 8,
+        top_k: 4,
+        eps: 1e-6,
+    };
+    assert_eq!(kcfg.bridge, Some(want));
 }

@@ -1,17 +1,18 @@
-//! TP=2 sharding regressions for Qwen 3.8 and rotated DFlash.
+//! TP sharding regressions for Qwen 3.8, DFlash and MTP.
 
-use tessera_graph::DimName::{Context, Embedding, Picks, Rows, Segments, Seqs};
+use tessera_graph::DimName::{Context, Embedding, Hidden, Picks, Rows, Segments, Seqs, Vocab};
 use tessera_graph::{
-    DType, Dim, DimExpr, EntryKind, MoeShard, NodeId, Op, Outer, Parts, PathSeg, Placement, Port,
-    Role, Select, Sharded, Stage, TensorType, View, shard_mode,
+    DType, Dim, DimExpr, DimName, EntryKind, Graph, MoeShard, NodeId, Op, Outer, Parts, PathSeg,
+    Placement, Port, Role, Select, Sharded, Stage, TensorType, View, shard_mode,
 };
-use tessera_interp::{Tensor, run, run_parts};
+use tessera_interp::{Tensor, run, run_parts, run_ranks};
 use tessera_lower::form::BF16_FORM;
-use tessera_lower::{Cache, Device, Pins, T, Term, Tree, Wants, lower};
-use tessera_models_core::Stack;
-use tessera_models_dense::dflash;
+use tessera_lower::{Cache, Cluster, Device, Pins, Settings, T, Term, Tree, Wants, lower};
+use tessera_models_core::{Stack, dflash_shard};
 use tessera_models_dense::qwen4_exp::{self, Moe, Ple, RotatedMoe};
 use tessera_models_dense::qwen35::Recurrent;
+use tessera_models_dense::{decoder, dflash};
+use tessera_models_moe::{mla, mtp};
 use tessera_rules as _;
 use tessera_run::open;
 use tessera_run_device::testing::runs;
@@ -508,4 +509,432 @@ fn bf16_store_roundtrip() {
             want_ids.iter().map(|&v| v as usize).collect::<Vec<_>>()
         );
     }
+}
+
+fn target_spec(vocab: u64, hidden: u64, layers: u64, tied: bool) -> dflash::TargetSpec {
+    dflash::TargetSpec {
+        vocab,
+        hidden,
+        layers,
+        tied,
+    }
+}
+
+/// One-slot toy DFlash drafter configs, one per variant.
+fn dflash2_cfg(spec: &dflash::TargetSpec) -> dflash::Config {
+    let mut cfg = dflash::Config::toy(spec, 4, 0, 1, 24);
+    (cfg.sliding_window, cfg.conv) = (Some(16), Some(conv4()));
+    cfg.selector = Some(dflash::SelectorConfig {
+        rank: 8,
+        top_k: 4,
+        svd_rank: None,
+    });
+    cfg
+}
+
+fn kfly_cfg(spec: &dflash::TargetSpec) -> dflash::Config {
+    let mut cfg = dflash::Config::toy(spec, 4, 0, 1, 24);
+    (cfg.stack.layers, cfg.causal, cfg.conv) = (2, true, Some(conv4()));
+    cfg.bridge = Some(dflash::BridgeConfig {
+        code_size: 16,
+        rank: 8,
+        top_k: 4,
+        eps: 1e-6,
+    });
+    cfg
+}
+
+fn dspark_cfg(spec: &dflash::TargetSpec) -> dflash::Config {
+    let mut cfg = dflash::Config::toy(spec, 4, 0, 1, 24);
+    (cfg.sliding_window, cfg.sample_from_anchor) = (Some(16), true);
+    cfg.markov = Some(dflash::MarkovConfig {
+        rank: 8,
+        confidence: Some(true),
+    });
+    cfg
+}
+
+fn conv4() -> dflash::ConvConfig {
+    dflash::ConvConfig {
+        taps: 2,
+        group_size: 4,
+    }
+}
+
+/// An indexed MLA toy target with an MTP tap.
+fn mla_cfg(vocab: u64) -> mla::Config {
+    let mut cfg = mla::Config::deepseek_small();
+    (cfg.stack.max_seqs, cfg.stack.max_context) = (1, 24);
+    cfg.stack.ffn = 512;
+    cfg.index = Some(mla::Index {
+        heads: 2,
+        dim: 16,
+        keep: 8,
+        every: 1,
+        rope_interleave: true,
+    });
+    cfg.stack.taps = vec![mtp::tap_layer(&cfg)];
+    cfg.stack.vocab = vocab;
+    cfg
+}
+
+/// Zeros the weight matching `field` inside `w`.
+fn zero_weight(g: &Graph, w: &mut [Tensor], field: &str) {
+    let at = g
+        .weights
+        .iter()
+        .position(|wt| matches!(wt.path.last(), Some(PathSeg::Field(f)) if f == field))
+        .unwrap();
+    w[at] = Tensor::f32(w[at].shape.clone(), vec![0.0; w[at].len()]);
+}
+
+/// Returns the maximum size of dimension `name` in `g`.
+fn dim_max(g: &Graph, name: DimName) -> usize {
+    g.dims.iter().find(|d| d.name == name).unwrap().size.max() as usize
+}
+
+/// Verifies sharded head argmax and tied-head tie-breaking match `g`.
+fn check_sharded_head(
+    g: &Graph,
+    sharded: &Graph,
+    w: &[Tensor],
+    feeds: &[Tensor],
+) -> (Vec<Tensor>, Vec<Tensor>) {
+    let want = run(g, w, 0, feeds).unwrap();
+    let got = run_ranks(sharded, w, 0, feeds, 2).unwrap();
+    assert_eq!(got[0].indices().unwrap(), want[0].indices().unwrap());
+    let mut tied = w.to_vec();
+    zero_weight(g, &mut tied, "head");
+    let want_tie = run(g, &tied, 0, feeds).unwrap();
+    let got_tie = run_ranks(sharded, &tied, 0, feeds, 2).unwrap();
+    assert_eq!(
+        got_tie[0].indices().unwrap(),
+        want_tie[0].indices().unwrap()
+    );
+    (want, got)
+}
+
+/// Returns `all_gather` output lengths for a 2-rank sharded plan.
+fn plan_gathers(g: &Graph, parts: &Parts, rows: u64, wants: Wants) -> Vec<usize> {
+    let dev = Device::guess(&Settings::default())
+        .zoned(Cluster::two("a", "b"))
+        .ranked(vec![0, 1])
+        .uneven(parts.0.clone())
+        .as_rank(0);
+    let mut cache = Cache::default();
+    let mut dims = vec![(Seqs, 1), (Rows, rows), (Context, rows), (Segments, 1)];
+    if g.dims.iter().any(|d| d.name == Picks) {
+        dims.push((Picks, 1));
+    }
+    let (plan, _) = cache
+        .wanting(g, 0, wants, &dims, &[Context, Segments], &dev)
+        .unwrap();
+    plan.steps
+        .iter()
+        .filter(|s| s.kernel.name() == "all_gather")
+        .map(|s| s.write.len)
+        .collect()
+}
+
+/// Asserts `got` is near `want`, with tolerance scaled past 1.
+fn assert_close(got: &Tensor, want: &Tensor, tol: f32) {
+    for (a, b) in got.floats().unwrap().iter().zip(want.floats().unwrap()) {
+        assert!((a - b).abs() < tol * b.abs().max(1.0), "{a} vs {b}");
+    }
+}
+
+/// A rotated DFlash2 drafter config with 128-wide heads.
+fn rotated_cfg() -> dflash::Config {
+    let mut rot_cfg = dflash2_cfg(&target_spec(32, 256, 2, false));
+    rot_cfg.stack.head_dim = 128;
+    rot_cfg.stack.ffn = 256;
+    rot_cfg.conv = Some(dflash::ConvConfig {
+        taps: 2,
+        group_size: 16,
+    });
+    rot_cfg
+}
+
+fn toy_feeds(tap_w: usize) -> Vec<Tensor> {
+    vec![
+        Tensor::u32(vec![4], vec![2, 0, 0, 0]),
+        Tensor::u32(vec![4], vec![2, 3, 4, 5]),
+        Tensor::u32(vec![4], vec![0; 4]),
+        Tensor::u32(vec![4], vec![5; 4]),
+        Tensor::f32(vec![2, tap_w], vec![0.1; 2 * tap_w]),
+        Tensor::u32(vec![6], vec![0, 1, 2, 3, 4, 5]),
+        Tensor::u32(vec![6], vec![0; 6]),
+    ]
+}
+
+fn verify_local_topk(g: &Graph, seed: u64, k: usize, selector: bool) {
+    let parts = Parts::even(2);
+    let sharded = dflash_shard::shard(g, &parts, &|_, _, _, _| true)
+        .unwrap()
+        .graph
+        .wired(DType::F32);
+    let (vocab, tap_w) = (dim_max(g, Vocab), dim_max(g, Embedding));
+    let w = weights(g, &mut Noise(seed));
+    let feeds = toy_feeds(tap_w);
+    let (want, got) = check_sharded_head(g, &sharded, &w, &feeds);
+    assert_close(&got[1], &want[1], 1e-3);
+    let wants = match selector {
+        true => Wants::roles(&sharded, 0, &[Role::Candidates, Role::Taps]),
+        false => Wants::role(&sharded, 0, Role::Tokens),
+    };
+    let gathers = plan_gathers(&sharded, &parts, 4, wants);
+    assert!(
+        gathers.contains(&(2 * 3 * 2 * k)),
+        "missing top-k gather: {gathers:?}"
+    );
+    assert!(
+        !gathers.contains(&(3 * vocab)),
+        "full logits gather remained: {gathers:?}"
+    );
+    let logits_gathers = plan_gathers(&sharded, &parts, 4, Wants::role(&sharded, 0, Role::Logits));
+    assert!(logits_gathers.contains(&(3 * vocab)));
+}
+
+#[test]
+fn dflash_tp2_parity() {
+    let mut t_cfg = decoder::Config::toy(1, 24);
+    t_cfg.tied = false;
+    t_cfg.stack.taps = vec![1, 2];
+    let spec = target_spec(
+        t_cfg.stack.vocab,
+        t_cfg.stack.hidden,
+        t_cfg.stack.layers,
+        false,
+    );
+
+    let d1_g = dflash::stepper::<Norm>(&dflash::Config::toy(&spec, 4, 0, 1, 24));
+    verify_local_topk(&d1_g, 67, 1, false);
+
+    let d2_g = dflash::stepper::<Norm>(&dflash2_cfg(&spec));
+    verify_local_topk(&d2_g, 71, 4, true);
+
+    let d4_g = dflash::stepper::<Norm>(&dspark_cfg(&spec));
+    let parts = Parts::even(2);
+    let d4_sharded = dflash_shard::shard(&d4_g, &parts, &|_, _, _, _| true)
+        .unwrap()
+        .graph
+        .wired(DType::F32);
+    let d4_vocab = dim_max(&d4_g, Vocab);
+    let d4_tap_w = dim_max(&d4_g, Embedding);
+    let d4_w = weights(&d4_g, &mut Noise(79));
+    let d4_feeds = toy_feeds(d4_tap_w);
+    let (d4_want, d4_got) = check_sharded_head(&d4_g, &d4_sharded, &d4_w, &d4_feeds);
+    assert_close(&d4_got[1], &d4_want[1], 1e-3);
+    let d4_gathers = plan_gathers(
+        &d4_sharded,
+        &parts,
+        4,
+        Wants::roles(&d4_sharded, 0, &[Role::Tokens, Role::Taps]),
+    );
+    assert_eq!(
+        d4_gathers.iter().filter(|&&n| n == 4).count(),
+        4,
+        "missing per-step top-k gathers: {d4_gathers:?}"
+    );
+    assert!(
+        !d4_gathers.contains(&(4 * d4_vocab))
+            && d4_gathers.iter().filter(|&&n| n == d4_vocab).count() <= 1,
+        "full logits gather remained: {d4_gathers:?}"
+    );
+    let d4_logits_gathers = plan_gathers(
+        &d4_sharded,
+        &parts,
+        4,
+        Wants::role(&d4_sharded, 0, Role::Logits),
+    );
+    assert!(
+        d4_logits_gathers.iter().filter(|&&n| n == d4_vocab).count() >= 4,
+        "missing logits gathers: {d4_logits_gathers:?}"
+    );
+    let w2 = d4_sharded
+        .weights
+        .iter()
+        .find(|w| PathSeg::dotted(&w.path) == "markov_head.markov_w2")
+        .unwrap();
+    assert!(w2.ty.placement != Placement::Replicated);
+
+    let mut rot_cfg = rotated_cfg();
+    for causal in [false, true] {
+        rot_cfg.causal = causal;
+        let rot_g = dflash::stepper_rotated::<Norm>(&rot_cfg);
+        let sharded = dflash_shard::shard(&rot_g, &Parts::even(2), &|_, _, _, _| true)
+            .unwrap()
+            .graph;
+        for name in [
+            "fc.w",
+            "fc.svh",
+            "layers.0.o.w",
+            "layers.0.o.suh",
+            "layers.0.mlp.down.w",
+            "layers.0.mlp.down.suh",
+            "head",
+        ] {
+            let w = sharded
+                .weights
+                .iter()
+                .find(|w| PathSeg::dotted(&w.path) == name)
+                .unwrap_or_else(|| panic!("missing {name} (causal={causal})"));
+            assert_ne!(
+                w.ty.placement,
+                Placement::Replicated,
+                "{name} (causal={causal})"
+            );
+        }
+        if !causal {
+            verify_local_topk(&rot_g, 79, 4, true);
+        }
+    }
+}
+
+#[test]
+fn rotated_hadamard_guard() {
+    let rot_g = dflash::stepper_rotated::<Norm>(&rotated_cfg());
+    // TP=4 cuts 128-wide Hadamard blocks, leaving weights replicated.
+    let sharded = dflash_shard::shard(&rot_g, &Parts::even(4), &|_, _, _, count| {
+        count.is_multiple_of(16)
+    })
+    .unwrap()
+    .graph
+    .wired(DType::F32);
+    for name in [
+        "fc.w",
+        "fc.svh",
+        "layers.0.o.w",
+        "layers.0.o.suh",
+        "layers.0.mlp.gate.w",
+        "layers.0.mlp.gate.svh",
+        "layers.0.mlp.up.w",
+        "layers.0.mlp.up.svh",
+        "layers.0.mlp.down.w",
+        "layers.0.mlp.down.suh",
+    ] {
+        let w = sharded
+            .weights
+            .iter()
+            .find(|w| PathSeg::dotted(&w.path) == name)
+            .unwrap_or_else(|| panic!("missing {name}"));
+        assert_eq!(
+            w.ty.placement,
+            Placement::Replicated,
+            "{name} cut Hadamard block"
+        );
+    }
+    let tap_w = dim_max(&rot_g, Embedding);
+    let w = weights(&rot_g, &mut Noise(83));
+    let feeds = toy_feeds(tap_w);
+    let want = run(&rot_g, &w, 0, &feeds).unwrap();
+    let got = run_ranks(&sharded, &w, 0, &feeds, 4).unwrap();
+    assert_eq!(got[0].indices().unwrap(), want[0].indices().unwrap());
+    assert_close(&got[1], &want[1], 1e-3);
+}
+
+#[test]
+fn dflash_tp3_ragged() {
+    let spec = target_spec(64, 32, 2, false);
+    for mut cfg in [dflash2_cfg(&spec), kfly_cfg(&spec)] {
+        cfg.stack.heads = 8;
+        cfg.kv_heads = 4;
+        cfg.stack.head_dim = 4;
+        cfg.stack.ffn = 64;
+        let g = dflash::stepper::<Norm>(&cfg);
+        let sh = dflash_shard::shard(&g, &Parts::even(3), &|_, _, _, _| true).unwrap();
+        assert!(sh.whole.is_empty(), "{:?}", sh.whole);
+        let sharded = sh.graph.wired(DType::F32);
+        let tap_w = dim_max(&g, Embedding);
+        let w = weights(&g, &mut Noise(91));
+        let feeds = toy_feeds(tap_w);
+        let want = run(&g, &w, 0, &feeds).unwrap();
+        let got = run_ranks(&sharded, &w, 0, &feeds, 3).unwrap();
+        assert_eq!(got[0].indices().unwrap(), want[0].indices().unwrap());
+        for (a, b) in got[1]
+            .floats()
+            .unwrap()
+            .iter()
+            .zip(want[1].floats().unwrap())
+        {
+            assert!((a - b).abs() < 1e-4, "dflash tp3 {a} vs {b}");
+        }
+    }
+}
+
+fn verify_local_argmax(g: &Graph, seed: u64, moe_tp: bool) {
+    let parts = Parts::even(2);
+    let sharded = mtp::shard(g, &parts, &|_, _, _, _| true, moe_tp)
+        .unwrap()
+        .graph
+        .wired(DType::F32);
+    let (vocab, hidden) = (dim_max(g, Vocab), dim_max(g, Hidden));
+    let w = weights(g, &mut Noise(seed));
+    for rows in [1usize, 3] {
+        let feeds = vec![
+            Tensor::u32(vec![rows], (0..rows as u32).map(|i| i + 1).collect()),
+            Tensor::u32(vec![rows], (0..rows as u32).collect()),
+            Tensor::u32(vec![rows], vec![0; rows]),
+            Tensor::f32(vec![rows, hidden], vec![0.25; rows * hidden]),
+            Tensor::f32(vec![rows, 1], vec![1.0; rows]),
+        ];
+        check_sharded_head(g, &sharded, &w, &feeds);
+    }
+    for rows in [1u64, 4] {
+        let expect = vec![rows as usize * hidden, 2 * rows as usize * 2];
+        for wants in [
+            Wants::role(&sharded, 0, Role::Tokens),
+            Wants::roles(&sharded, 0, &[Role::Tokens, Role::Taps]),
+        ] {
+            let gathers = plan_gathers(&sharded, &parts, rows, wants);
+            assert_eq!(gathers, expect, "rows={rows}");
+            assert!(!gathers.contains(&(rows as usize * vocab)), "rows={rows}");
+        }
+        let logits_gathers = plan_gathers(
+            &sharded,
+            &parts,
+            rows,
+            Wants::role(&sharded, 0, Role::Logits),
+        );
+        assert!(logits_gathers.contains(&(rows as usize * vocab)));
+    }
+}
+
+#[test]
+fn mtp_tp_local_argmax() {
+    let t_cfg = mla_cfg(128);
+    let m_graph = mtp::stepper::<mla::Moe>(&mtp::config(&t_cfg, true));
+    verify_local_argmax(&m_graph, 67, false);
+    verify_local_argmax(&m_graph, 73, true);
+}
+
+#[test]
+fn taps_only_skips_head() {
+    let cfg = mla_cfg(600);
+    let tg = mla::stepper::<mla::Moe>(&cfg);
+    let mg = mtp::stepper::<mla::Moe>(&mtp::config(&cfg, true));
+    let parts = Parts::even(2);
+    let sh = mtp::shard(&mg, &parts, &|_, _, _, _| true, true)
+        .unwrap()
+        .graph;
+    let sharded = sh.wired(DType::F32);
+    let rows = 4u64;
+    let g = plan_gathers(&sharded, &parts, rows, Wants::role(&sharded, 0, Role::Taps));
+    assert!(!g.contains(&(2 * rows as usize * 2)) && !g.contains(&(rows as usize * 600)));
+    let dev = Device::guess(&Settings::default());
+    let dims = [(Seqs, 1), (Rows, rows), (Context, rows), (Segments, 1)];
+    let mut cache = Cache::default();
+    let mut count = |w| {
+        let p = cache
+            .wanting(&tg, 0, w, &dims, &[Context, Segments], &dev)
+            .unwrap()
+            .0;
+        (
+            p.steps.len(),
+            p.steps.iter().any(|s| s.write.len == rows as usize * 600),
+        )
+    };
+    let (ts, tv) = count(Wants::role(&tg, 0, Role::Taps));
+    let (bs, bv) = count(Wants::roles(&tg, 0, &[Role::Tokens, Role::Taps]));
+    assert!(ts < bs && bv && !tv);
 }

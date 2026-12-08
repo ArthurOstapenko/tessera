@@ -358,3 +358,30 @@ fn failed_adopt_reports_gone() {
         (1, Some(vec![6]))
     );
 }
+
+#[test]
+fn atomic_batch_grow() {
+    let mut kept = Kept::paged(2, 16, 3, 4);
+    let (a, _) = kept.admit(&[1; 4], 0).unwrap();
+    let (b, _) = kept.admit(&[2; 4], 0).unwrap();
+    let mut lanes = vec![Vec::<u32>::new(); 2];
+    kept.grow_rows_with(&[row(a, 3), row(b, 3)], |s, p| {
+        lanes[s as usize] = p.to_vec();
+    })
+    .unwrap();
+    let err = kept
+        .grow_rows_with(&[row(a, 4), row(b, 4)], |s, p| {
+            lanes[s as usize] = p.to_vec();
+        })
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        crate::Error::Kept(tessera_kv::Error::NoRoom(_))
+    ));
+    assert_eq!(kept.pages(a).unwrap(), lanes[a as usize].as_slice());
+    kept.finish(b, vec![]);
+    kept.grow_rows_with(&[row(a, 4)], |s, p| lanes[s as usize] = p.to_vec())
+        .unwrap();
+    assert_eq!(kept.pages(a).unwrap().len(), 2);
+    assert_eq!(kept.pages(a).unwrap(), lanes[a as usize].as_slice());
+}

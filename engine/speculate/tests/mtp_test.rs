@@ -3,67 +3,18 @@
 mod common;
 
 use common::{
-    asks, check_sharded_head, collect_ids, dim_max, gen_ids, greedy_answers, host_settings, ids_of,
-    kept_count, mla_cfg, open_mtp, open_target, plan_gathers, req, run_all, sink, spec_events,
-    zero_last,
+    asks, collect_ids, gen_ids, greedy_answers, host_settings, ids_of, kept_count, mla_cfg,
+    open_mtp, open_target, req, run_all, sink, spec_events, zero_last,
 };
 use tessera_engine::{Event, Request};
-use tessera_graph::DimName::{Context, Hidden, Picks, Rows, Segments, Seqs, Vocab};
-use tessera_graph::{DType, Graph, Parts, Role, shard_mode, trim};
-use tessera_interp::Tensor;
+use tessera_graph::DimName::{Context, Picks, Rows, Segments, Seqs};
+use tessera_graph::{DType, Parts, Role, shard_mode, trim};
 use tessera_lower::form::{BF16_FORM, named};
 use tessera_lower::{Cache, Cluster, Device, Limits, Pins, Platform, Wants, ZoneKind};
 use tessera_models::{mla, mtp};
 use tessera_run_device::testing::runs;
 use tessera_speculate::{BatchMtp, MtpSpeculate};
 use tessera_testkit::{Noise, weights};
-
-fn verify_local_argmax(g: &Graph, seed: u64, moe_tp: bool) {
-    let parts = Parts::even(2);
-    let sharded = mtp::shard(g, &parts, &|_, _, _, _| true, moe_tp)
-        .unwrap()
-        .graph
-        .wired(tessera_graph::DType::F32);
-    let (vocab, hidden) = (dim_max(g, Vocab), dim_max(g, Hidden));
-    let w = weights(g, &mut Noise(seed));
-    for rows in [1usize, 3] {
-        let feeds = vec![
-            Tensor::u32(vec![rows], (0..rows as u32).map(|i| i + 1).collect()),
-            Tensor::u32(vec![rows], (0..rows as u32).collect()),
-            Tensor::u32(vec![rows], vec![0; rows]),
-            Tensor::f32(vec![rows, hidden], vec![0.25; rows * hidden]),
-            Tensor::f32(vec![rows, 1], vec![1.0; rows]),
-        ];
-        check_sharded_head(g, &sharded, &w, &feeds);
-    }
-    for rows in [1u64, 4] {
-        let expect = vec![rows as usize * hidden, 2 * rows as usize * 2];
-        for wants in [
-            Wants::role(&sharded, 0, Role::Tokens),
-            Wants::roles(&sharded, 0, &[Role::Tokens, Role::Taps]),
-        ] {
-            let gathers = plan_gathers(&sharded, &parts, rows, wants);
-            assert_eq!(gathers, expect, "rows={rows}");
-            assert!(!gathers.contains(&(rows as usize * vocab)), "rows={rows}");
-        }
-        let logits_gathers = plan_gathers(
-            &sharded,
-            &parts,
-            rows,
-            Wants::role(&sharded, 0, Role::Logits),
-        );
-        assert!(logits_gathers.contains(&(rows as usize * vocab)));
-    }
-}
-
-#[test]
-fn mtp_tp_local_argmax() {
-    let mut t_cfg = mla_cfg(true, 512);
-    t_cfg.stack.vocab = 128;
-    let m_graph = mtp::stepper::<mla::Moe>(&mtp::config(&t_cfg, true));
-    verify_local_argmax(&m_graph, 67, false);
-    verify_local_argmax(&m_graph, 73, true);
-}
 
 /// Active decode steps interleave with a new prompt's prefill chunks.
 #[test]
@@ -133,38 +84,6 @@ fn head_counts(prof: &tessera_run::Profile) -> (u64, u64) {
         cnt(|k| k.contains("x80x64")),
         cnt(|k| k.starts_with("argmax ")),
     )
-}
-
-#[test]
-fn taps_only_skips_head() {
-    let mut cfg = mla_cfg(true, 512);
-    cfg.stack.vocab = 600;
-    let tg = mla::stepper::<mla::Moe>(&cfg);
-    let mg = mtp::stepper::<mla::Moe>(&mtp::config(&cfg, true));
-    let parts = Parts::even(2);
-    let sh = mtp::shard(&mg, &parts, &|_, _, _, _| true, true)
-        .unwrap()
-        .graph;
-    let sharded = sh.wired(DType::F32);
-    let rows = 4u64;
-    let g = plan_gathers(&sharded, &parts, rows, Wants::role(&sharded, 0, Role::Taps));
-    assert!(!g.contains(&(2 * rows as usize * 2)) && !g.contains(&(rows as usize * 600)));
-    let dev = Device::guess(&host_settings());
-    let dims = [(Seqs, 1), (Rows, rows), (Context, rows), (Segments, 1)];
-    let mut cache = Cache::default();
-    let mut count = |w| {
-        let p = cache
-            .wanting(&tg, 0, w, &dims, &[Context, Segments], &dev)
-            .unwrap()
-            .0;
-        (
-            p.steps.len(),
-            p.steps.iter().any(|s| s.write.len == rows as usize * 600),
-        )
-    };
-    let (ts, tv) = count(Wants::role(&tg, 0, Role::Taps));
-    let (bs, bv) = count(Wants::roles(&tg, 0, &[Role::Tokens, Role::Taps]));
-    assert!(ts < bs && bv && !tv);
 }
 
 #[test]

@@ -282,3 +282,18 @@ fn calibrated_timing_cooldown() {
     cd.on_step_result(&code, 15, DraftAction::Probe, 7, 7);
     assert_eq!(cd.decide(&code, 15), DraftAction::Run);
 }
+
+#[test]
+fn prune_favors_confident() {
+    let spec = SpecLen::adaptive(4, CostModel::mtp_metal())
+        .with_levels(&[1, 2, 3, 4])
+        .with_conf_prior()
+        .with_allow_zero();
+    let specs = [spec.clone(), spec];
+    let lps = vec![
+        vec![-0.01, -0.01, -0.01, -0.01],
+        vec![-3.0, -3.0, -3.0, -3.0],
+    ];
+    let kept = prune_batch_depths(&specs, &[4, 4], &lps, None, ProbeHold::None);
+    assert!(kept[0] > kept[1]);
+}

@@ -4,10 +4,9 @@ mod common;
 mod dflash_batch;
 
 use common::{
-    asks, check_sharded_head, collect_ids, dflash2_cfg, dim_max, dspark_cfg, gen_ids,
-    host_settings, ids_of, kept_count, kfly_cfg, loopback_links, open_drafter, open_engine,
-    open_target, open_tp_dflash, plan_gathers, req, run_all, run_each, sink, spec_events,
-    target_spec,
+    asks, collect_ids, dflash2_cfg, gen_ids, host_settings, ids_of, kept_count, loopback_links,
+    open_drafter, open_engine, open_target, open_tp_dflash, req, run_all, run_each, sink,
+    spec_events, target_spec,
 };
 use std::sync::{
     Arc,
@@ -16,9 +15,9 @@ use std::sync::{
 use tessera_engine::comm::{Error as CommError, Sockets, Transport};
 use tessera_engine::{Event, Reason, Recipe, Request, ThinkLimit};
 use tessera_engine_hooks::open_rank;
-use tessera_graph::DimName::{Context, Embedding, Picks, Rows, Segments, Seqs, Vocab};
+use tessera_graph::DimName::{Context, Embedding, Picks, Rows, Segments, Seqs};
 use tessera_graph::{Graph, Parts, PathSeg, Role};
-use tessera_interp::{Tensor, run, run_ranks};
+use tessera_interp::{Tensor, run_ranks};
 use tessera_lower::form::BF16_FORM;
 use tessera_lower::{Cache, Cluster, Device, Pins, Settings, Wants, Weight};
 use tessera_models::decoder::{Config, stepper};
@@ -28,221 +27,6 @@ use tessera_run_device::testing::runs;
 use tessera_speculate::Speculate;
 use tessera_testkit::{Noise, weights};
 use tessera_trace::Norm;
-
-#[test]
-fn kfly_reads_config() {
-    let mut t_cfg = Config::toy(1, 24);
-    t_cfg.stack.taps = vec![1, 2];
-    let spec = target_spec(
-        t_cfg.stack.vocab,
-        t_cfg.stack.hidden,
-        t_cfg.stack.layers,
-        t_cfg.tied,
-    );
-    let o = tessera_models::keys::Offered::parse("c", r#"{"block_size":4,"hidden_size":16,"intermediate_size":32,"num_attention_heads":2,"num_key_value_heads":2,"head_dim":8,"num_hidden_layers":2,"rms_norm_eps":1e-6,"rope_theta":1e6,"dflash_config":{"draft_block_causal":true,"mask_token_id":0,"target_layer_ids":[0,1]},"kfly_config":{"transfer_rank":16,"message_size":8,"top_k":4}}"#).unwrap();
-    let mut k = tessera_models::keys::Keys::new(std::slice::from_ref(&o));
-    let kcfg = dflash::Config::read(&mut k, &spec, 1, 24);
-    assert_eq!(kcfg.bridge, kfly_cfg(&spec, 24).bridge);
-}
-
-/// Asserts `got` is near `want`, with tolerance scaled past 1.
-fn assert_close(got: &Tensor, want: &Tensor, tol: f32) {
-    for (a, b) in got.floats().unwrap().iter().zip(want.floats().unwrap()) {
-        assert!((a - b).abs() < tol * b.abs().max(1.0), "{a} vs {b}");
-    }
-}
-
-/// A rotated DFlash2 drafter config with 128-wide heads.
-fn rotated_cfg() -> dflash::Config {
-    let mut rot_cfg = dflash2_cfg(&target_spec(32, 256, 2, false), 24);
-    rot_cfg.stack.head_dim = 128;
-    rot_cfg.stack.ffn = 256;
-    rot_cfg.conv = Some(dflash::ConvConfig {
-        taps: 2,
-        group_size: 16,
-    });
-    rot_cfg
-}
-
-fn toy_feeds(tap_w: usize) -> Vec<Tensor> {
-    vec![
-        Tensor::u32(vec![4], vec![2, 0, 0, 0]),
-        Tensor::u32(vec![4], vec![2, 3, 4, 5]),
-        Tensor::u32(vec![4], vec![0; 4]),
-        Tensor::u32(vec![4], vec![5; 4]),
-        Tensor::f32(vec![2, tap_w], vec![0.1; 2 * tap_w]),
-        Tensor::u32(vec![6], vec![0, 1, 2, 3, 4, 5]),
-        Tensor::u32(vec![6], vec![0; 6]),
-    ]
-}
-
-fn verify_local_topk(g: &Graph, seed: u64, k: usize, selector: bool) {
-    let parts = Parts::even(2);
-    let sharded = tessera_models::dflash_shard::shard(g, &parts, &|_, _, _, _| true)
-        .unwrap()
-        .graph
-        .wired(tessera_graph::DType::F32);
-    let (vocab, tap_w) = (dim_max(g, Vocab), dim_max(g, Embedding));
-    let w = weights(g, &mut Noise(seed));
-    let feeds = toy_feeds(tap_w);
-    let (want, got) = check_sharded_head(g, &sharded, &w, &feeds);
-    assert_close(&got[1], &want[1], 1e-3);
-    let wants = match selector {
-        true => Wants::roles(&sharded, 0, &[Role::Candidates, Role::Taps]),
-        false => Wants::role(&sharded, 0, Role::Tokens),
-    };
-    let gathers = plan_gathers(&sharded, &parts, 4, wants);
-    assert!(
-        gathers.contains(&(2 * 3 * 2 * k)),
-        "missing top-k gather: {gathers:?}"
-    );
-    assert!(
-        !gathers.contains(&(3 * vocab)),
-        "full logits gather remained: {gathers:?}"
-    );
-    let logits_gathers = plan_gathers(&sharded, &parts, 4, Wants::role(&sharded, 0, Role::Logits));
-    assert!(logits_gathers.contains(&(3 * vocab)));
-}
-
-#[test]
-fn tp_drafter_matches_one() {
-    let mut t_cfg = Config::toy(1, 24);
-    t_cfg.tied = false;
-    t_cfg.stack.taps = vec![1, 2];
-    let spec = target_spec(
-        t_cfg.stack.vocab,
-        t_cfg.stack.hidden,
-        t_cfg.stack.layers,
-        false,
-    );
-
-    let d1_g = dflash::stepper::<Norm>(&dflash::Config::toy(&spec, 4, 0, 1, 24));
-    verify_local_topk(&d1_g, 67, 1, false);
-
-    let d2_g = dflash::stepper::<Norm>(&dflash2_cfg(&spec, 24));
-    verify_local_topk(&d2_g, 71, 4, true);
-
-    let d4_g = dflash::stepper::<Norm>(&dspark_cfg(&spec, 24));
-    let parts = Parts::even(2);
-    let d4_sharded = tessera_models::dflash_shard::shard(&d4_g, &parts, &|_, _, _, _| true)
-        .unwrap()
-        .graph
-        .wired(tessera_graph::DType::F32);
-    let d4_vocab = dim_max(&d4_g, Vocab);
-    let d4_tap_w = dim_max(&d4_g, Embedding);
-    let d4_w = weights(&d4_g, &mut Noise(79));
-    let d4_feeds = toy_feeds(d4_tap_w);
-    let (d4_want, d4_got) = check_sharded_head(&d4_g, &d4_sharded, &d4_w, &d4_feeds);
-    assert_close(&d4_got[1], &d4_want[1], 1e-3);
-    let d4_gathers = plan_gathers(
-        &d4_sharded,
-        &parts,
-        4,
-        Wants::roles(&d4_sharded, 0, &[Role::Tokens, Role::Taps]),
-    );
-    assert_eq!(
-        d4_gathers.iter().filter(|&&n| n == 4).count(),
-        4,
-        "missing per-step top-k gathers: {d4_gathers:?}"
-    );
-    assert!(
-        !d4_gathers.contains(&(4 * d4_vocab))
-            && d4_gathers.iter().filter(|&&n| n == d4_vocab).count() <= 1,
-        "full logits gather remained: {d4_gathers:?}"
-    );
-    let d4_logits_gathers = plan_gathers(
-        &d4_sharded,
-        &parts,
-        4,
-        Wants::role(&d4_sharded, 0, Role::Logits),
-    );
-    assert!(
-        d4_logits_gathers.iter().filter(|&&n| n == d4_vocab).count() >= 4,
-        "missing logits gathers: {d4_logits_gathers:?}"
-    );
-    let w2 = d4_sharded
-        .weights
-        .iter()
-        .find(|w| PathSeg::dotted(&w.path) == "markov_head.markov_w2")
-        .unwrap();
-    assert!(w2.ty.placement != tessera_graph::Placement::Replicated);
-
-    let mut rot_cfg = rotated_cfg();
-    for causal in [false, true] {
-        rot_cfg.causal = causal;
-        let rot_g = dflash::stepper_rotated::<Norm>(&rot_cfg);
-        let sharded =
-            tessera_models::dflash_shard::shard(&rot_g, &Parts::even(2), &|_, _, _, _| true)
-                .unwrap()
-                .graph;
-        for name in [
-            "fc.w",
-            "fc.svh",
-            "layers.0.o.w",
-            "layers.0.o.suh",
-            "layers.0.mlp.down.w",
-            "layers.0.mlp.down.suh",
-            "head",
-        ] {
-            let w = sharded
-                .weights
-                .iter()
-                .find(|w| PathSeg::dotted(&w.path) == name)
-                .unwrap_or_else(|| panic!("missing {name} (causal={causal})"));
-            assert_ne!(
-                w.ty.placement,
-                tessera_graph::Placement::Replicated,
-                "{name} (causal={causal})"
-            );
-        }
-        if !causal {
-            verify_local_topk(&rot_g, 79, 4, true);
-        }
-    }
-}
-
-#[test]
-fn rotated_hadamard_guard() {
-    let rot_g = dflash::stepper_rotated::<Norm>(&rotated_cfg());
-    // TP=4 cuts 128-wide Hadamard blocks, leaving weights replicated.
-    let sharded =
-        tessera_models::dflash_shard::shard(&rot_g, &Parts::even(4), &|_, _, _, count| {
-            count.is_multiple_of(16)
-        })
-        .unwrap()
-        .graph
-        .wired(tessera_graph::DType::F32);
-    for name in [
-        "fc.w",
-        "fc.svh",
-        "layers.0.o.w",
-        "layers.0.o.suh",
-        "layers.0.mlp.gate.w",
-        "layers.0.mlp.gate.svh",
-        "layers.0.mlp.up.w",
-        "layers.0.mlp.up.svh",
-        "layers.0.mlp.down.w",
-        "layers.0.mlp.down.suh",
-    ] {
-        let w = sharded
-            .weights
-            .iter()
-            .find(|w| PathSeg::dotted(&w.path) == name)
-            .unwrap_or_else(|| panic!("missing {name}"));
-        assert_eq!(
-            w.ty.placement,
-            tessera_graph::Placement::Replicated,
-            "{name} cut Hadamard block"
-        );
-    }
-    let tap_w = dim_max(&rot_g, Embedding);
-    let w = weights(&rot_g, &mut Noise(83));
-    let feeds = toy_feeds(tap_w);
-    let want = run(&rot_g, &w, 0, &feeds).unwrap();
-    let got = run_ranks(&sharded, &w, 0, &feeds, 4).unwrap();
-    assert_eq!(got[0].indices().unwrap(), want[0].indices().unwrap());
-    assert_close(&got[1], &want[1], 1e-3);
-}
 
 struct Counting(Sockets, Arc<AtomicUsize>);
 
@@ -319,34 +103,16 @@ fn tp_early_stop() {
     follower.join().unwrap();
 }
 
-#[test]
-fn dflash_tp3_ragged() {
-    let spec = target_spec(64, 32, 2, false);
-    for mut cfg in [dflash2_cfg(&spec, 24), kfly_cfg(&spec, 24)] {
-        cfg.stack.heads = 8;
-        cfg.kv_heads = 4;
-        cfg.stack.head_dim = 4;
-        cfg.stack.ffn = 64;
-        let g = dflash::stepper::<Norm>(&cfg);
-        let sh =
-            tessera_models::dflash_shard::shard(&g, &Parts::even(3), &|_, _, _, _| true).unwrap();
-        assert!(sh.whole.is_empty(), "{:?}", sh.whole);
-        let sharded = sh.graph.wired(tessera_graph::DType::F32);
-        let tap_w = dim_max(&g, Embedding);
-        let w = weights(&g, &mut Noise(91));
-        let feeds = toy_feeds(tap_w);
-        let want = run(&g, &w, 0, &feeds).unwrap();
-        let got = run_ranks(&sharded, &w, 0, &feeds, 3).unwrap();
-        assert_eq!(got[0].indices().unwrap(), want[0].indices().unwrap());
-        for (a, b) in got[1]
-            .floats()
-            .unwrap()
-            .iter()
-            .zip(want[1].floats().unwrap())
-        {
-            assert!((a - b).abs() < 1e-4, "dflash tp3 {a} vs {b}");
-        }
-    }
+fn toy_feeds(tap_w: usize) -> Vec<Tensor> {
+    vec![
+        Tensor::u32(vec![4], vec![2, 0, 0, 0]),
+        Tensor::u32(vec![4], vec![2, 3, 4, 5]),
+        Tensor::u32(vec![4], vec![0; 4]),
+        Tensor::u32(vec![4], vec![5; 4]),
+        Tensor::f32(vec![2, tap_w], vec![0.1; 2 * tap_w]),
+        Tensor::u32(vec![6], vec![0, 1, 2, 3, 4, 5]),
+        Tensor::u32(vec![6], vec![0; 6]),
+    ]
 }
 
 #[test]
@@ -357,7 +123,8 @@ fn bf16_store_tp2() {
         .unwrap()
         .graph
         .wired(tessera_graph::DType::F32);
-    let tap_w = dim_max(&g, Embedding);
+    let tap_w = g.dims.iter().find(|d| d.name == Embedding).unwrap();
+    let tap_w = tap_w.size.max() as usize;
     let mk_w = |g: &Graph, pos: usize, neg: usize| {
         let mut w = weights(g, &mut Noise(83));
         let at = g
