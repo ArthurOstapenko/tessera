@@ -7,13 +7,12 @@ use tessera_linear::io::{weight_x_accepts, x_accepts};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
 use tessera_lower::{
-    Arg, Draft, GUESS, Kernel, Launch, Load, Needs, Ops, Shape, Source, Step, T, Tree, load_key,
+    Arg, Draft, GUESS, Kernel, Launch, Load, Ops, Shape, Source, Step, T, Tree, load_key,
 };
 
 const SRC: &str = include_str!("fp8_g128.cu");
 const FLAG_X_BF16: u32 = 1 << 0;
 const FLAG_Y_BF16: u32 = 1 << 1;
-const LUT_SMEM: usize = 256 * 4;
 
 tessera_device::device_module!(
     cuda_text,
@@ -27,20 +26,6 @@ tessera_registry::knob_table! {
     rn, knob 1..=4, dynamic;
 }
 
-fn default_rn(rocm: bool) -> usize {
-    if rocm { 4 } else { 1 }
-}
-
-fn entry_for(m: usize) -> &'static str {
-    match m {
-        1 => "tessera_fp8_g128_r1",
-        2 => "tessera_fp8_g128_r2",
-        3..=4 => "tessera_fp8_g128_r4",
-        5..=8 => "tessera_fp8_g128_r8",
-        _ => "tessera_fp8_g128_r16",
-    }
-}
-
 /// Coalesced warp-per-group `fp8_g128` decode matmul kernel.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
@@ -49,7 +34,11 @@ fn entry_for(m: usize) -> &'static str {
     work = self.m * self.n * self.k,
     guess = GUESS * 0.15,
     order = Order::PerConfig,
-    needs = kernel_needs(self),
+    needs = needs(
+        if self.rocm { Backend::Rocm } else { Backend::Cuda },
+        if self.rocm { 256 * 4 } else { self.warps * 264 * 4 },
+        self.warps * 32,
+    ),
     accepts = weight_x_accepts(input, self.flags & FLAG_X_BF16 != 0, self.form, form),
     emits = x_accepts(self.flags & FLAG_Y_BF16 != 0, form),
     source = kernel_source(self),
@@ -69,17 +58,15 @@ struct Fp8G128Mv {
     form: &'static dyn Stored,
 }
 
-fn kernel_needs(k: &Fp8G128Mv) -> Needs {
-    if k.rocm {
-        needs(Backend::Rocm, LUT_SMEM, k.warps * 32)
-    } else {
-        needs(Backend::Cuda, 0, k.warps * 32)
-    }
-}
-
 fn kernel_source(k: &Fp8G128Mv) -> Source {
     let defs = [("FG128_WARPS", k.warps), ("FG128_RN", k.rn)];
-    let entry = entry_for(k.m);
+    let entry = match k.m {
+        1 => "tessera_fp8_g128_r1",
+        2 => "tessera_fp8_g128_r2",
+        3..=4 => "tessera_fp8_g128_r4",
+        5..=8 => "tessera_fp8_g128_r8",
+        _ => "tessera_fp8_g128_r16",
+    };
     if k.rocm {
         Source::rocm(tessera_device::cuda_prefixed(rocm_text(), defs), entry)
     } else {
@@ -104,11 +91,7 @@ fn kernel_launches(k: &Fp8G128Mv, step: &Step) -> Vec<Launch> {
 fn kernel_load(k: &Fp8G128Mv, _: usize) -> Option<Load> {
     let x_w = if (k.flags & FLAG_X_BF16) != 0 { 2 } else { 4 };
     let y_w = if (k.flags & FLAG_Y_BF16) != 0 { 2 } else { 4 };
-    let w_bytes = k.form.bytes(k.n * k.k) as f64;
-    let x_bytes = (k.m * k.k * x_w) as f64;
-    let y_bytes = (k.m * k.n * y_w) as f64;
-    let across = k.n.div_ceil(k.warps * k.rn);
-    let threads = k.warps * 32;
+    let (across, threads) = (k.n.div_ceil(k.warps * k.rn), k.warps * 32);
     Some(Load {
         threads: across * threads,
         group: threads,
@@ -121,48 +104,41 @@ fn kernel_load(k: &Fp8G128Mv, _: usize) -> Option<Load> {
             fresh: 1.0,
             ..Ops::default()
         },
-        reads: vec![w_bytes, x_bytes],
-        written: y_bytes,
+        reads: vec![k.form.bytes(k.n * k.k) as f64, (k.m * k.k * x_w) as f64],
+        written: (k.m * k.n * y_w) as f64,
         flight: 512.0,
         ..Load::default()
     })
 }
 
-fn propose(tree: &Tree, at: T, rocm: bool) -> Option<Vec<Draft>> {
+fn propose<const ROCM: bool>(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let site = match_matmul(tree, at, "fp8_g128", 128)?;
     if site.m == 0 || site.m > 16 {
         return None;
     }
     let flags = flag(site.x_bf16, FLAG_X_BF16) | flag(site.y_bf16, FLAG_Y_BF16);
-    let target = Target {
-        rows: site.m as u64,
-        chip: &tree.chip,
-    };
-    let tune = Tune::at(&tree.knobs, target);
-    let kernel = Fp8G128Mv {
-        rocm,
-        m: site.m,
-        n: site.n,
-        k: site.k,
-        flags,
-        warps: tune.warps(),
-        rn: tune.rn(|| default_rn(rocm)),
-        form: site.form,
-    };
+    let tune = Tune::at(
+        &tree.knobs,
+        Target {
+            rows: site.m as u64,
+            chip: &tree.chip,
+        },
+    );
     Some(vec![Draft::new(
-        kernel,
+        Fp8G128Mv {
+            rocm: ROCM,
+            m: site.m,
+            n: site.n,
+            k: site.k,
+            flags,
+            warps: tune.warps(),
+            rn: tune.rn(|| if ROCM { 4 } else { 1 }),
+            form: site.form,
+        },
         [site.x_t, site.w_t],
         site.m * site.n,
     )])
 }
 
-fn propose_cuda(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    propose(tree, at, false)
-}
-
-fn propose_rocm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    propose(tree, at, true)
-}
-
-cuda_rule!("cuda_fp8_g128", propose_cuda);
-rocm_rule!("rocm_fp8_g128", propose_rocm);
+cuda_rule!("cuda_fp8_g128", propose::<false>);
+rocm_rule!("rocm_fp8_g128", propose::<true>);
