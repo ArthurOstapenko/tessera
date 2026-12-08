@@ -533,6 +533,58 @@ impl Offer for SplitQkvOffer {
 #[derive(Deserialize)]
 struct PleMeta {
     dim: usize,
+    dtype: Option<String>,
+    row_bytes: Option<usize>,
+    scale: Option<f32>,
+}
+
+fn ple_format(meta: &PleMeta) -> Result<(PleRowFormat, usize)> {
+    let dim = meta.dim;
+    if dim == 0 {
+        return Err("PLE dim must be positive".into());
+    }
+    let check_fixed = |min: usize, label: &str| -> Result<()> {
+        if let Some(rb) = meta.row_bytes
+            && rb != min
+        {
+            return Err(format!("PLE {label} row_bytes {rb} != {min}").into());
+        }
+        Ok(())
+    };
+    let check_stride = |min: usize, label: &str| -> Result<usize> {
+        let stride = meta.row_bytes.unwrap_or(min);
+        if stride < min {
+            return Err(format!("PLE {label} row_bytes {stride} < {min}").into());
+        }
+        Ok(stride)
+    };
+    let fmt = match meta.dtype.as_deref().unwrap_or("bf16") {
+        "bf16" => {
+            check_fixed(dim * 2, "bf16")?;
+            PleRowFormat::Bf16
+        }
+        "fp8" => {
+            check_fixed(dim, "fp8")?;
+            let sc = meta
+                .scale
+                .filter(|s| s.is_finite() && *s > 0.0)
+                .ok_or("PLE fp8 requires finite positive scale")?;
+            PleRowFormat::Fp8(sc)
+        }
+        "fp8_row" => PleRowFormat::Fp8RowScale {
+            stride: check_stride(dim + 2, "fp8_row")?,
+        },
+        "nf4_row" => {
+            if !dim.is_multiple_of(2) {
+                return Err(format!("PLE nf4_row dim {dim} must be even").into());
+            }
+            PleRowFormat::Nf4RowScale {
+                stride: check_stride(dim / 2 + 2, "nf4_row")?,
+            }
+        }
+        other => return Err(format!("unknown PLE dtype {other}").into()),
+    };
+    Ok((fmt, dim))
 }
 
 fn splitmix64(mut v: u64) -> u64 {
@@ -752,19 +804,20 @@ fn ple_table(
     if bin.is_file() {
         let meta = stem.with_extension("json");
         let md = meta.display();
-        let row_dim = match std::fs::read_to_string(&meta) {
+        let (format, row_dim) = match std::fs::read_to_string(&meta) {
             Ok(t) => {
-                serde_json::from_str::<PleMeta>(&t)
-                    .map_err(|e| format!("{md}: {e}"))?
-                    .dim
+                let parsed =
+                    serde_json::from_str::<PleMeta>(&t).map_err(|e| format!("{md}: {e}"))?;
+                ple_format(&parsed).map_err(|e| format!("{md}: {e}"))?
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                ple.dim as usize / (ple.heads as usize).max(1)
-            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (
+                PleRowFormat::Bf16,
+                ple.dim as usize / (ple.heads as usize).max(1),
+            ),
             Err(e) => return Err(format!("{md}: {e}").into()),
         };
-        let sh = PleShard::from_file(bin, 0, row_dim * 2)?;
-        return Ok((vec![sh], PleRowFormat::Bf16, row_dim));
+        let sh = PleShard::from_file(bin, 0, format.disk_bytes(row_dim))?;
+        return Ok((vec![sh], format, row_dim));
     }
     let (shards, names) = match opened {
         Some(pair) => pair,

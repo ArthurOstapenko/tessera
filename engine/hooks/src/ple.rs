@@ -7,47 +7,17 @@ use std::io;
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tessera_graph::{Bf16, E4M3};
 use tessera_interp::Tensor;
 
+mod format;
+#[cfg(test)]
+mod format_test;
 mod pool;
 #[cfg(test)]
 mod pool_test;
+pub use format::PleRowFormat;
 use pool::{MultiSpan, ReadPool, Span, StoreState, check_extent, open_shard_files, read_multi};
 pub use pool::{engram_tables, ple_table_in};
-
-/// On-disk row encoding for a PLE table.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum PleRowFormat {
-    /// Unscaled little-endian F32 values (`row_dim * 4` bytes/row).
-    F32,
-    /// Unscaled little-endian BF16 values (`row_dim * 2` bytes/row).
-    Bf16,
-    /// FP8 E4M3 values (`row_dim` bytes/row) with one global scale.
-    Fp8(f32),
-    /// Per-row BF16-scaled FP8 E4M3 padded to `stride` bytes.
-    Fp8RowScale { stride: usize },
-}
-
-impl PleRowFormat {
-    fn disk_bytes(self, row_dim: usize) -> usize {
-        match self {
-            Self::F32 => row_dim * 4,
-            Self::Bf16 => row_dim * 2,
-            Self::Fp8(_) => row_dim,
-            Self::Fp8RowScale { stride } => stride,
-        }
-    }
-
-    fn cache_bytes(self, row_dim: usize) -> usize {
-        match self {
-            Self::F32 => row_dim * 4,
-            Self::Bf16 => row_dim * 2,
-            Self::Fp8(_) => row_dim,
-            Self::Fp8RowScale { .. } => row_dim + 2,
-        }
-    }
-}
 
 /// One contiguous row shard of an on-disk PLE table.
 #[derive(Clone, Debug)]
@@ -85,6 +55,9 @@ impl PleShard {
             .len()
             .checked_sub(data_offset)
             .ok_or_else(|| bad("PLE shard offset exceeds file size"))?;
+        if !avail.is_multiple_of(row_bytes as u64) {
+            return Err(bad("PLE shard size is not divisible by row_bytes"));
+        }
         Ok(Self::new(path, data_offset, avail / row_bytes as u64))
     }
 
@@ -146,18 +119,8 @@ impl PleTable {
                 ));
             }
         }
-        if let PleRowFormat::Fp8(scale) = self.format
-            && !scale.is_finite()
-        {
-            return Some("FP8 scale must be finite".into());
-        }
-        if let PleRowFormat::Fp8RowScale { stride } = self.format
-            && stride < row_dim + 2
-        {
-            return Some(format!(
-                "row stride {stride} smaller than row_dim + 2 ({})",
-                row_dim + 2
-            ));
+        if let Some(err) = self.format.validate(row_dim) {
+            return Some(err);
         }
         let mut needed_rows = 0u64;
         for (&offset, &vocab) in self.offsets.iter().zip(&self.vocab_sizes) {
@@ -461,32 +424,7 @@ impl TableReader {
     }
 
     fn decode(&self, raw: &[u8], fp8_scale: f32, dst: &mut [f32]) {
-        match self.cfg.format {
-            PleRowFormat::F32 => {
-                let (quads, _) = raw[..self.row_dim * 4].as_chunks::<4>();
-                for (o, b) in dst.iter_mut().zip(quads) {
-                    *o = f32::from_le_bytes(*b);
-                }
-            }
-            PleRowFormat::Bf16 => {
-                let (pairs, _) = raw[..self.row_dim * 2].as_chunks::<2>();
-                for (o, b) in dst.iter_mut().zip(pairs) {
-                    *o = f32::from(Bf16(u16::from_le_bytes(*b)));
-                }
-            }
-            PleRowFormat::Fp8(_) => {
-                for (o, &b) in dst.iter_mut().zip(&raw[..self.row_dim]) {
-                    *o = f32::from(E4M3(b)) * fp8_scale;
-                }
-            }
-            PleRowFormat::Fp8RowScale { .. } => {
-                let sb = [raw[self.row_dim], raw[self.row_dim + 1]];
-                let scale = f32::from(Bf16(u16::from_le_bytes(sb)));
-                for (o, &b) in dst.iter_mut().zip(&raw[..self.row_dim]) {
-                    *o = f32::from(E4M3(b)) * scale;
-                }
-            }
-        }
+        self.cfg.format.decode(self.row_dim, raw, fp8_scale, dst);
     }
 
     fn slot_index(&self, row_id: u64) -> usize {

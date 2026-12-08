@@ -222,6 +222,43 @@ fn sharded_ple_tables() {
         .zeros(&s2, "BF16", &[2, 4])
         .write(&pa);
     assert!(ple_table(&dir, &mut None, 1, &ple_cfg, bases, None).is_err());
+
+    // Host exlr8 binary PLE dispatch and metadata validation.
+    use PleRowFormat::{Bf16, Fp8, Fp8RowScale as F8r, Nf4RowScale as Nf4};
+    let p = dir.join("ple");
+    std::fs::create_dir_all(&p).unwrap();
+    let b = p.join("exlr8-ple-L001.bin");
+    let m = p.join("exlr8-ple-L001.json");
+    let run = |n, js: &str| {
+        std::fs::write(&b, vec![0u8; n]).unwrap();
+        let _ = match js {
+            "" => std::fs::remove_file(&m),
+            t => std::fs::write(&m, t),
+        };
+        ple_table(&dir, &mut None, 1, &ple_cfg, bases, None)
+    };
+    let ok = |n, js, wf, wr| {
+        let (sh, fmt, dim) = run(n, js).unwrap();
+        assert_eq!((fmt, dim, sh[0].rows), (wf, 4, wr));
+    };
+    let pad = r#"{"dim":4,"dtype":"nf4_row","row_bytes":6}"#;
+    ok(16, "", Bf16, 2);
+    ok(16, r#"{"dim":4}"#, Bf16, 2);
+    ok(12, r#"{"dim":4,"dtype":"nf4_row"}"#, Nf4 { stride: 4 }, 3);
+    ok(12, pad, Nf4 { stride: 6 }, 2);
+    ok(12, r#"{"dim":4,"dtype":"fp8","scale":0.25}"#, Fp8(0.25), 3);
+    ok(12, r#"{"dim":4,"dtype":"fp8_row"}"#, F8r { stride: 6 }, 2);
+    for (n, js) in [
+        (12, r#"{"dim":4,"dtype":"bogus"}"#),
+        (12, r#"{"dim":3,"dtype":"nf4_row"}"#),
+        (12, r#"{"dim":4,"dtype":"nf4_row","row_bytes":3}"#),
+        (12, r#"{"dim":4,"dtype":"fp8"}"#),
+        (12, r#"{"dim":4,"dtype":"fp8","scale":0.0}"#),
+        (12, r#"{"dim":4,"dtype":"bf16","row_bytes":10}"#),
+        (5, r#"{"dim":4,"dtype":"nf4_row"}"#),
+    ] {
+        assert!(run(n, js).is_err(), "{js}");
+    }
 }
 
 #[test]
