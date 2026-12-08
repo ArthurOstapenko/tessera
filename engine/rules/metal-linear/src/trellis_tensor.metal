@@ -131,36 +131,3 @@ TM_PICKTX_KERNEL(tm_picktx_mul1_t, TM_BOOK_MUL1)
 TM_PICKTX_KERNEL(tm_picktx_pmcgx_t, TM_BOOK_PMCGX)
 TM_PICKTX_KERNEL(tm_picktx_pmul1x_t, TM_BOOK_PMUL1X)
 TM_PICKTX_KERNEL(tm_picktx_pmul1xf16_t, TM_BOOK_PMUL1X_F16)
-
-// Rotates each tile's rows once into half, zeros past `nr`.
-kernel void tm_pick_turn_x(
-    device const float *x [[buffer(0)]],
-    device const uint *ids [[buffer(1)]],
-    device const float *su [[buffer(2)]],
-    device half *xh [[buffer(3)]],
-    constant uint &rows [[buffer(4)]],
-    constant uint &k [[buffer(5)]],
-    constant uint &count [[buffer(6)]],
-    constant uint &repeat [[buffer(7)]],
-    constant uint &first [[buffer(8)]],
-    uint3 tg [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]]) {
-    uint blk = tg.x, t = tg.y;
-    if (t >= ids[0] || blk >= (k >> 7u)) return;
-    uint b = ids[1u + 3u * t], start = ids[2u + 3u * t], nr = ids[3u + 3u * t];
-    if (b == count) return;
-    uint max_tiles = min(rows, rows / TM_TX_ROWS + count + 1u);
-    device const uint *order = ids + 1u + 3u * max_tiles;
-    uint simd = tid >> 5u, lane = tid & 31u;
-    uint col = (blk << 7u) + (lane << 2u);
-    (void)first;
-    float4 sc = *(device const float4 *)(su + ulong(b) * k + col);
-    for (uint r = simd; r < TM_TX_ROWS; r += 4u) {
-        float4 v = float4(0.0f);
-        if (r < nr) {
-            uint xr = order[start + r] / repeat;
-            v = tm_turn_in(*(device const float4 *)(x + ulong(xr) * k + col), sc, lane);
-        }
-        *(device half4 *)(xh + (ulong(t) * TM_TX_ROWS + r) * k + col) = half4(v);
-    }
-}

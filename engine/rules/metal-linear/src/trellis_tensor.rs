@@ -1,6 +1,8 @@
 //! Picked trellis prefill on Metal 4 tensor ops (`matmul2d`).
 
-use crate::trellis_metal::{BLOCK, GUESS, MetalPickGroup, max_pick_tiles};
+use crate::trellis_metal::{
+    BLOCK, GUESS, MetalPickGroup, THREADS as TURN_THREADS, fixed, max_pick_tiles,
+};
 use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::sites::Coded;
@@ -28,18 +30,18 @@ fn f32_reads<K>(_: &K, _: usize, form: &dyn Stored) -> bool {
     form.name() == "f32"
 }
 
-/// Rotates each tile's rows once into half, for tensor ops.
+/// Rotates each tile's rows once into half for prefill.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = "picked_metal_turn_x",
-    sizes = [self.rows, self.k, self.count, self.repeat],
+    sizes = [self.rows, self.k, self.count, self.repeat, self.bm],
     work = self.rows * self.k,
     guess = GUESS,
     accepts = f32_reads,
     emits = crate::f32_only,
-    needs = turn_needs(),
+    needs = Needs::metal(TURN_THREADS, 0),
     order = Order::PerConfig,
-    source = source("tm_pick_turn_x"),
+    source = fixed("tm_pick_turn_x"),
     launches = turn_launches,
     load = turn_load,
 )]
@@ -48,52 +50,63 @@ struct PickTurn {
     k: usize,
     count: usize,
     repeat: usize,
-    first: usize,
+    bm: usize,
     su_first: usize,
 }
 
-/// The MSL 4.0 source needs a tensor-op device.
-fn turn_needs() -> Needs {
-    Needs {
-        tensor_ops: true,
-        ..Needs::metal(THREADS, 0)
-    }
-}
-
 fn turn_load(t: &PickTurn, _: usize) -> Option<Load> {
-    let tiles = max_pick_tiles(t.rows, t.count, ROWS);
+    let tiles = max_pick_tiles(t.rows, t.count, t.bm);
     Some(Load {
-        threads: (t.k / BLOCK) * tiles * THREADS,
-        group: THREADS,
+        threads: (t.k / BLOCK) * tiles * TURN_THREADS,
+        group: TURN_THREADS,
         trips: 1.0,
         reads: vec![
             (4 * (t.rows / t.repeat) * t.k) as f64,
             (4 * (1 + 3 * tiles + t.rows)) as f64,
             (4 * t.count * t.k) as f64,
         ],
-        written: (2 * tiles * ROWS * t.k) as f64,
+        written: (2 * tiles * t.bm * t.k) as f64,
         flight: 512.0,
         ..Load::default()
     })
 }
 
 fn turn_launches(t: &PickTurn, step: &Step) -> Vec<Launch> {
-    let tiles = max_pick_tiles(t.rows, t.count, ROWS);
+    let tiles = max_pick_tiles(t.rows, t.count, t.bm);
     let mut args = vec![
         step.read(0),
         step.read(1),
         Arg::at(step.reads[2], t.su_first * t.k),
         step.out(),
     ];
-    for c in [t.rows, t.k, t.count, t.repeat, t.first] {
+    for c in [t.rows, t.k, t.count, t.repeat, t.bm] {
         args.push(Arg::count(c));
     }
     let shape = Shape::Grid {
         across: t.k / BLOCK,
         down: tiles,
-        threads: THREADS,
+        threads: TURN_THREADS,
     };
     vec![Launch { args, shape }]
+}
+
+/// Hoisted rotation draft for grouped prefill tiles of height `bm`.
+pub(crate) fn pick_turn_draft(site: Coded, reads: &[Read], bm: usize) -> Draft {
+    let tiles = max_pick_tiles(site.rows, site.count, bm);
+    let turn = PickTurn {
+        rows: site.rows,
+        k: site.k,
+        count: site.count,
+        repeat: site.repeat,
+        bm,
+        su_first: site.su_first,
+    };
+    // Rotated rows: two halves to each f32 element.
+    Draft::new(
+        turn,
+        [reads[0], Read::Draft(0), reads[3]],
+        tiles * bm * site.k / 2,
+    )
 }
 
 /// Rotated PMCGX picked prefill, multiplied on tensor ops.
@@ -210,17 +223,8 @@ pub(crate) fn tensor_way(site: Coded, reads: &[Read], (bits, book): (u32, u32)) 
         first: site.first,
         bm: ROWS,
     };
-    let turn = PickTurn {
-        rows: site.rows,
-        k: site.k,
-        count: site.count,
-        repeat: site.repeat,
-        first: site.first,
-        su_first: site.su_first,
-    };
     let tiles = max_pick_tiles(site.rows, site.count, ROWS);
     let meta = 1 + 3 * tiles + site.rows;
-    let turn_reads = [reads[0], Read::Draft(0), reads[3]];
     let mut tx_reads = reads.to_vec();
     tx_reads[2] = Read::Draft(0);
     tx_reads.push(Read::Draft(1));
@@ -232,8 +236,7 @@ pub(crate) fn tensor_way(site: Coded, reads: &[Read], (bits, book): (u32, u32)) 
     };
     vec![
         Draft::new(group, [reads[2]], meta).choice(1),
-        // Rotated rows: two halves to each f32 element.
-        Draft::new(turn, turn_reads, tiles * ROWS * site.k / 2).choice(1),
+        pick_turn_draft(site, reads, ROWS).choice(1),
         Draft::new(tx, tx_reads, site.rows * site.n).choice(1),
     ]
 }

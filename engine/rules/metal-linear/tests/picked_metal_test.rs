@@ -25,8 +25,6 @@ const MIXED: &str = "tm_pickmix_pmcgx_t";
 const GENERAL: &str = "tm_picked_gen";
 /// The tensor-op prefill launches.
 const TENSOR: [&str; 3] = ["tm_pick_group", "tm_pick_turn_x", "tm_picktx_pmcgx_t"];
-/// Barring this kernel removes the tensor-op way.
-const TURN: &str = "picked_metal_turn_x";
 const INP: usize = 256;
 const OUT: usize = 256;
 const COUNT: usize = 4;
@@ -219,18 +217,32 @@ fn uniform_takes_general_entry() {
 #[test]
 fn prefill_takes_mma() {
     let pf16 = plan_rows(&picked(true, true), "trellis_mix_pmcgx", 64, apple());
-    assert_eq!(entries(&pf16), ["tm_pick_group", "tm_pickmix_pf16_pmcgx_t"]);
-    let pf16_needs = pf16.steps[1].kernel.needs();
+    assert_eq!(
+        entries(&pf16),
+        ["tm_pick_group", "tm_pick_turn_x", "tm_pickmix_pf16_pmcgx_t"]
+    );
+    let pf16_needs = pf16.steps[2].kernel.needs();
     assert_eq!(
         (pf16_needs.group_threads, pf16_needs.group_bytes),
-        (128, 9280)
+        (256, 9536)
     );
     let pf32 = plan_rows(&picked(true, false), "trellis_mix_pmcgx", 80, apple());
-    assert_eq!(entries(&pf32), ["tm_pick_group", "tm_pickmix_pf32_pmcgx_t"]);
+    assert_eq!(
+        entries(&pf32),
+        ["tm_pick_group", "tm_pick_turn_x", "tm_pickmix_pf32_pmcgx_t"]
+    );
+    let pf32_needs = pf32.steps[2].kernel.needs();
+    assert_eq!(
+        (pf32_needs.group_threads, pf32_needs.group_bytes),
+        (256, 13952)
+    );
     let wide = plan_rows(&picked(true, false), "trellis_mix_pmcgx", 256, apple());
-    assert_eq!(entries(&wide), ["tm_pick_group", "tm_pickmix_pf32_pmcgx_t"]);
-    let needs = wide.steps[1].kernel.needs();
-    assert_eq!((needs.group_threads, needs.group_bytes), (128, 13440));
+    assert_eq!(
+        entries(&wide),
+        ["tm_pick_group", "tm_pick_turn_x", "tm_pickmix_pf64_pmcgx_t"]
+    );
+    let needs = wide.steps[2].kernel.needs();
+    assert_eq!((needs.group_threads, needs.group_bytes), (256, 22784));
     let plain = plan_rows(&picked(false, false), "trellis_k3_pmcgx", 80, apple());
     assert_eq!(entries(&plain), ["tm_pick_group", "tm_pick_pf32_gen"]);
 }
@@ -247,7 +259,7 @@ fn prefill_takes_tensor_ops() {
     let needs = tx.kernel.needs();
     assert!(needs.tensor_ops);
     // Unbarred, wide experts switch between 16 and 32 rows each.
-    let pf16 = ["tm_pick_group", "tm_pickmix_pf16_pmcgx_t"];
+    let pf16 = ["tm_pick_group", "tm_pick_turn_x", "tm_pickmix_pf16_pmcgx_t"];
     for (count, want) in [(8, &TENSOR[..]), (16, &pf16[..])] {
         let wide = picked_graph_sized([2048, 2048], count, true, 0, 1);
         let plan = lower(&wide, 0, &[(Rows, 256)], &device).unwrap();
@@ -283,7 +295,7 @@ fn grouped_decode_select() {
     }
     assert_eq!(
         entries(&plan_rows(&mix, "trellis_mix_pmcgx", 32, apple())),
-        ["tm_pick_group", "tm_pickmix_pf16_pmcgx_t"]
+        ["tm_pick_group", "tm_pick_turn_x", "tm_pickmix_pf16_pmcgx_t"]
     );
     assert_eq!(
         entries(&plan_rows(&mix, "trellis_k3_pmcgx", 8, apple())),
@@ -355,12 +367,21 @@ const ONE_GEN: &[&str] = &[GENERAL];
 const ONE_P1X: &[&str] = &["tm_pickmix_pmul1x_t"];
 const GRP: &[&str] = &["tm_pick_group", "tm_pickgrp_pmcgx_t"];
 const GRP_GEN: &[&str] = &["tm_pick_group", "tm_pickgrp_gen"];
-const PF16: &[&str] = &["tm_pick_group", "tm_pickmix_pf16_pmcgx_t"];
-const PF32: &[&str] = &["tm_pick_group", "tm_pickmix_pf32_pmcgx_t"];
+const PF16: &[&str] = &["tm_pick_group", "tm_pick_turn_x", "tm_pickmix_pf16_pmcgx_t"];
+const PF32: &[&str] = &["tm_pick_group", "tm_pick_turn_x", "tm_pickmix_pf32_pmcgx_t"];
+const PF64: &[&str] = &["tm_pick_group", "tm_pick_turn_x", "tm_pickmix_pf64_pmcgx_t"];
 const PF32_GEN: &[&str] = &["tm_pick_group", "tm_pick_pf32_gen"];
 const GRP_P1X: &[&str] = &["tm_pick_group", "tm_pickgrp_pmul1x_t"];
-const PF16_P1X: &[&str] = &["tm_pick_group", "tm_pickmix_pf16_pmul1x_t"];
-const PF32_P1X: &[&str] = &["tm_pick_group", "tm_pickmix_pf32_pmul1x_t"];
+const PF16_P1X: &[&str] = &[
+    "tm_pick_group",
+    "tm_pick_turn_x",
+    "tm_pickmix_pf16_pmul1x_t",
+];
+const PF32_P1X: &[&str] = &[
+    "tm_pick_group",
+    "tm_pick_turn_x",
+    "tm_pickmix_pf32_pmul1x_t",
+];
 
 #[test]
 fn metal_picked_matches_cpu() {
@@ -407,10 +428,10 @@ fn metal_picked_matches_cpu() {
             // Skewed counts hit all four pf32 TM sizes.
             (COUNT, true, true, 2, 2, 40, 1, PF32),
             // Uniform K3 codes take the same fast entry.
-            (COUNT, false, true, 0, 2, 128, 0, PF32),
-            // One expert spans four tensor-op tiles.
-            (COUNT, true, true, 1, 2, 128, 1, PF32),
-            (COUNT, true, true, 1, 2, 128, 0, PF32),
+            (COUNT, false, true, 0, 2, 128, 0, PF64),
+            // One expert spans multiple pf64/tensor-op tiles.
+            (COUNT, true, true, 1, 2, 128, 1, PF64),
+            (COUNT, true, true, 1, 2, 128, 0, PF64),
             (COUNT, false, false, 0, 1, 80, 0, PF32_GEN),
             (COUNT, true, true, 2, 2, 5, 0, ONE_P1X),
             (GRP_COUNT, true, true, 1, 1, 32, 2, GRP_P1X),
@@ -469,7 +490,10 @@ fn metal_picked_matches_cpu() {
             let pins = Pins::default().pin("codes", form);
             let device = Device::guess(&settings).pinned(pins);
             // A second leg checks tensor-op prefill where available.
-            let mut legs = vec![(device.clone().without(TURN), want_entries.to_vec())];
+            let mut legs = vec![(
+                device.clone().without(form.suffixed("picked_metal_tx_t")),
+                want_entries.to_vec(),
+            )];
             let fast_pf = want_entries.iter().any(|e| e.starts_with("tm_pickmix_pf"));
             if device.platform.limits.tensor_ops && fast_pf {
                 let classic = device.without(form.suffixed("picked_metal_pf_t"));
@@ -563,7 +587,7 @@ fn check_case(settings: &tessera_lower::Settings, c: Case<'_>, draws: &mut Noise
     if c.tensor {
         device = device.without(form.suffixed("picked_metal_pf_t"));
     } else {
-        device = device.without(TURN);
+        device = device.without(form.suffixed("picked_metal_tx_t"));
     }
     let plan = lower(&g, 0, &[(Rows, rows as u64)], &device).unwrap();
     let want_entries = c.want;
@@ -604,7 +628,11 @@ fn check_ways(form: &str, book: &str, seed: u64) {
     let entry = |kind: &str| format!("tm_{kind}_{book}_t");
     let (direct, split) = (entry("pickmix"), entry("pick_sk"));
     let (grp, tx) = (entry("pickgrp"), entry("picktx"));
-    let (pf16, pf32) = (entry("pickmix_pf16"), entry("pickmix_pf32"));
+    let (pf16, pf32, pf64) = (
+        entry("pickmix_pf16"),
+        entry("pickmix_pf32"),
+        entry("pickmix_pf64"),
+    );
     let mut case = |io, count, rows, repeat, post, want: &[&str], tensor| {
         let c = Case {
             form,
@@ -638,9 +666,34 @@ fn check_ways(form: &str, book: &str, seed: u64) {
     for post in [0, 5] {
         case([256, 256], 8, 4, 4, post, &["tm_pick_group", &grp], false);
     }
-    // Half-MMA prefill, 16 and 32 rows a tile.
-    case([256, 256], 4, 64, 1, 2, &["tm_pick_group", &pf16], false);
-    case([256, 256], 4, 80, 1, 5, &["tm_pick_group", &pf32], false);
+    // Half-MMA prefill, 16, 32 and 64 rows a tile.
+    case(
+        [256, 256],
+        4,
+        64,
+        1,
+        2,
+        &["tm_pick_group", "tm_pick_turn_x", &pf16],
+        false,
+    );
+    case(
+        [256, 256],
+        4,
+        80,
+        1,
+        5,
+        &["tm_pick_group", "tm_pick_turn_x", &pf32],
+        false,
+    );
+    case(
+        [256, 256],
+        4,
+        200,
+        1,
+        5,
+        &["tm_pick_group", "tm_pick_turn_x", &pf64],
+        false,
+    );
     // Metal 4 tensor-op prefill.
     if tensor_ops {
         let want = ["tm_pick_group", "tm_pick_turn_x", &tx];

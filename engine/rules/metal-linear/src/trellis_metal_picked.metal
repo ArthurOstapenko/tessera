@@ -390,180 +390,119 @@ kernel void tm_pick_group(
 }
 
 constant uint TM_PF_WST_STRIDE = 20u;
+constant uint TM_PF_XS_STRIDE = 136u;
 
-// Stores two decoded quads into transposed stride-20 scratch.
-static inline void tm_wst_put(threadgroup half *d, half4 wa, half4 wb) {
-    *(threadgroup half2 *)(d) = wa.xy;
-    *(threadgroup half2 *)(d + 8u) = wa.zw;
-    *(threadgroup half2 *)(d + 8u * TM_PF_WST_STRIDE) = wb.xy;
-    *(threadgroup half2 *)(d + 8u * TM_PF_WST_STRIDE + 8u) = wb.zw;
-}
-
-// Writes accumulators out through `xs` reused as floats.
-template <uint TM, uint MAX_TM>
-static inline void tm_pickmix_pf_out(
-    thread simdgroup_float8x8 acc[TM][4],
-    threadgroup half xs[MAX_TM * 8u][128],
-    threadgroup const uint *row_ids,
-    device const float *sv,
-    device const float *extra,
-    device float *out,
-    uint n,
-    uint post,
-    uint e,
-    uint ob,
-    uint nr,
-    uint simd,
-    uint lane,
-    float scale) {
-    constexpr uint chunk_tm = MAX_TM / 2u;
-    constexpr uint chunk_rows = chunk_tm * 8u;
-    constexpr uint passes = (TM > chunk_tm) ? 2u : 1u;
-    uint base = (ob << 7u) + (lane << 2u);
-    float4 sv_sc = *(device const float4 *)(sv + ulong(e) * n + base);
-    threadgroup float *out_s = (threadgroup float *)&xs[0][0];
-    #pragma unroll
-    for (uint p = 0u; p < passes; p++) {
-        uint r_off = p * chunk_rows;
-        if (r_off >= nr) break;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        #pragma unroll
-        for (uint i = 0u; i < chunk_tm; i++) {
-            if (p * chunk_tm + i < TM) {
-                threadgroup float *dst = out_s + (i * 8u) * 128u + simd * 32u;
-                #pragma unroll
-                for (uint j = 0u; j < 4u; j++) {
-                    simdgroup_store(acc[p * chunk_tm + i][j], dst + j * 8u, 128u);
-                }
-            }
+// Rotates each tile's rows once into half, zeros past `nr`.
+kernel void tm_pick_turn_x(
+    device const float *x [[buffer(0)]],
+    device const uint *ids [[buffer(1)]],
+    device const float *su [[buffer(2)]],
+    device half *xh [[buffer(3)]],
+    constant uint &rows [[buffer(4)]],
+    constant uint &k [[buffer(5)]],
+    constant uint &count [[buffer(6)]],
+    constant uint &repeat [[buffer(7)]],
+    constant uint &bm [[buffer(8)]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    uint blk = tg.x, t = tg.y;
+    if (t >= ids[0] || blk >= (k >> 7u)) return;
+    uint b = ids[1u + 3u * t], start = ids[2u + 3u * t], nr = ids[3u + 3u * t];
+    if (b == count) return;
+    uint max_tiles = min(rows, rows / bm + count + 1u);
+    device const uint *order = ids + 1u + 3u * max_tiles;
+    uint simd = tid >> 5u, lane = tid & 31u;
+    uint col = (blk << 7u) + (lane << 2u);
+    float4 sc = *(device const float4 *)(su + ulong(b) * k + col);
+    for (uint r = simd; r < bm; r += 8u) {
+        float4 v = float4(0.0f);
+        if (r < nr) {
+            uint xr = order[start + r] / repeat;
+            v = tm_turn_in(*(device const float4 *)(x + ulong(xr) * k + col), sc, lane);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        uint r_end = min(chunk_rows, nr - r_off);
-        for (uint r = simd; r < r_end; r += 4u) {
-            uint rr_idx = row_ids[r_off + r];
-            ulong off = ulong(rr_idx) * n + base;
-            float4 y = tm_turn_out(tm_get4(out_s + r * 128u + (lane << 2u)) * scale, sv_sc, lane);
-            *(device float4 *)(out + off) = tm_pick_post(y, post, extra, base, off);
-        }
+        *(device half4 *)(xh + (ulong(t) * bm + r) * k + col) = half4(v);
     }
 }
 
-// One rotated pair-book tile with pipelined transposed weights.
+// Hoisted rotated picked tile with 256-thread half MMA.
 template <uint K, uint BOOK, uint TM, uint MAX_TM>
 static inline void tm_pickmix_pf_body(
-    device const float *x, device const uchar *w, device const uchar *mat,
-    device const float *su, device const float *sv,
-    device const float *extra, device float *out,
-    uint n, uint k, uint repeat, uint post, uint e, uint ob,
-    uint nr, uint tid,
-    threadgroup half xs[MAX_TM * 8u][128],
-    threadgroup half ws[4][32 * TM_PF_WST_STRIDE],
+    device const half *xh, device const uchar *w, device const uchar *mat,
+    device const float *sv, device const float *extra, device float *out,
+    uint n, uint k, uint post, uint e, uint ob,
+    uint nr, uint t, uint tid,
+    threadgroup half xs[MAX_TM * 8u][TM_PF_XS_STRIDE],
+    threadgroup half ws[8][16 * TM_PF_WST_STRIDE],
     threadgroup const uint *row_ids) {
-    constexpr uint tw = 8u * K;
+    constexpr uint bm = MAX_TM * 8u, tw = 8u * K;
     uint simd = tid >> 5u, lane = tid & 31u, cc = lane >> 2u, rr = lane & 3u;
     TmWalk walk = tm_picked_walk<K>(w, mat, n, k, ob);
     TmWordMap wm = tm_word_map<K, BOOK>(lane);
-    threadgroup half *wown = ws[simd];
-    uint wrt0 = cc * TM_PF_WST_STRIDE + (rr << 1u);
     uint sh = (K == 4u) ? 20u : wm.sh;
     uint rsh = 32u - sh, rsh3 = 26u - sh;
     uint i0 = wm.i0, i1 = wm.i1;
-    device const float *sue = su + ulong(e) * k;
-    simdgroup_float8x8 acc[TM][4];
+    simdgroup_float8x8 acc[TM][2];
     #pragma unroll
     for (uint tm = 0u; tm < TM; tm++) {
-        #pragma unroll
-        for (uint j = 0u; j < 4u; j++) {
-            acc[tm][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-        }
+        acc[tm][0] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        acc[tm][1] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     }
-
+    uint wt0 = cc * TM_PF_WST_STRIDE + (rr << 1u);
+    uint wt1 = (cc + 8u) * TM_PF_WST_STRIDE + (rr << 1u);
+    threadgroup half *wown = ws[simd];
     device const uchar *gb = walk.at;
-    uint p0 = 0u, p1 = 0u, q0 = 0u, q1 = 0u;
-    if (walk.blocks > 0u) {
-        device const uint *t0p = (device const uint *)gb;
-        uint at = (simd * 2u) * tw;
-        p0 = t0p[at + i0];
-        p1 = t0p[at + i1];
-        q0 = t0p[at + tw + i0];
-        q1 = t0p[at + tw + i1];
-    }
-
+    device const half *xt = xh + ulong(t) * bm * k;
     for (uint b = 0u; b < walk.blocks; b++) {
         if (b > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
-        tm_pf_stage<TM, true, half, 128u>(
-            x, sue, k, b, 0u, nr, repeat, true, simd, 4u, lane, xs, row_ids);
-        half4 wa0, wb0;
-        tm_decode_words<K, BOOK>(p0, p1, sh, rsh, rsh3, wa0, wb0);
-        tm_wst_put(wown + wrt0, wa0, wb0);
+        uint col = (b << 7u) + (lane << 2u);
+        for (uint r = simd; r < TM * 8u; r += 8u) {
+            *(threadgroup half4 *)(&xs[r][lane << 2u]) =
+                (r < nr) ? *(device const half4 *)(xt + ulong(r) * k + col) : half4(0.0h);
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-
         device const uint *tiles = (device const uint *)gb;
         for (uint u = 0u; u < 8u; u++) {
-            half4 wa1, wb1;
-            tm_decode_words<K, BOOK>(q0, q1, sh, rsh, rsh3, wa1, wb1);
-            tm_wst_put(wown + 16u * TM_PF_WST_STRIDE + wrt0, wa1, wb1);
-            if (u + 1u < 8u) {
-                uint nat = ((u + 1u) * 8u + simd * 2u) * tw;
-                p0 = tiles[nat + i0];
-                p1 = tiles[nat + i1];
-                q0 = tiles[nat + tw + i0];
-                q1 = tiles[nat + tw + i1];
-            } else if (b + 1u < walk.blocks) {
-                device const uint *ntiles = (device const uint *)(gb + walk.stride);
-                uint nat = (simd * 2u) * tw;
-                p0 = ntiles[nat + i0];
-                p1 = ntiles[nat + i1];
-                q0 = ntiles[nat + tw + i0];
-                q1 = ntiles[nat + tw + i1];
-            }
-
-            simdgroup_half8x8 ta0[TM], ta1[TM];
-            #pragma unroll
-            for (uint tm = 0u; tm < TM; tm++) {
-                simdgroup_load(ta0[tm], &xs[tm * 8u][u * 16u + 0u], 128u);
-                simdgroup_load(ta1[tm], &xs[tm * 8u][u * 16u + 8u], 128u);
-            }
-            {
-                simdgroup_half8x8 tb00, tb01, tb10, tb11;
-                simdgroup_load(tb00, wown + 0u * TM_PF_WST_STRIDE + 0u, TM_PF_WST_STRIDE, ulong2(0ul), true);
-                simdgroup_load(tb01, wown + 8u * TM_PF_WST_STRIDE + 0u, TM_PF_WST_STRIDE, ulong2(0ul), true);
-                simdgroup_load(tb10, wown + 0u * TM_PF_WST_STRIDE + 8u, TM_PF_WST_STRIDE, ulong2(0ul), true);
-                simdgroup_load(tb11, wown + 8u * TM_PF_WST_STRIDE + 8u, TM_PF_WST_STRIDE, ulong2(0ul), true);
-                #pragma unroll
-                for (uint tm = 0u; tm < TM; tm++) {
-                    simdgroup_multiply_accumulate(acc[tm][0], ta0[tm], tb00, acc[tm][0]);
-                    simdgroup_multiply_accumulate(acc[tm][1], ta0[tm], tb01, acc[tm][1]);
-                    simdgroup_multiply_accumulate(acc[tm][0], ta1[tm], tb10, acc[tm][0]);
-                    simdgroup_multiply_accumulate(acc[tm][1], ta1[tm], tb11, acc[tm][1]);
-                }
-            }
+            uint at = (u * 8u + simd) * tw;
+            half4 wa, wb;
+            tm_decode_words<K, BOOK>(tiles[at + i0], tiles[at + i1], sh, rsh, rsh3, wa, wb);
+            *(threadgroup half2 *)(wown + wt0) = wa.xy;
+            *(threadgroup half2 *)(wown + wt0 + 8u) = wa.zw;
+            *(threadgroup half2 *)(wown + wt1) = wb.xy;
+            *(threadgroup half2 *)(wown + wt1 + 8u) = wb.zw;
             simdgroup_barrier(mem_flags::mem_threadgroup);
-
-            if (u + 1u < 8u) {
-                tm_decode_words<K, BOOK>(p0, p1, sh, rsh, rsh3, wa0, wb0);
-                tm_wst_put(wown + wrt0, wa0, wb0);
-            }
-            {
-                simdgroup_half8x8 tb20, tb21, tb30, tb31;
-                simdgroup_load(tb20, wown + 16u * TM_PF_WST_STRIDE + 0u, TM_PF_WST_STRIDE, ulong2(0ul), true);
-                simdgroup_load(tb21, wown + 24u * TM_PF_WST_STRIDE + 0u, TM_PF_WST_STRIDE, ulong2(0ul), true);
-                simdgroup_load(tb30, wown + 16u * TM_PF_WST_STRIDE + 8u, TM_PF_WST_STRIDE, ulong2(0ul), true);
-                simdgroup_load(tb31, wown + 24u * TM_PF_WST_STRIDE + 8u, TM_PF_WST_STRIDE, ulong2(0ul), true);
+            #pragma unroll
+            for (uint k8 = 0u; k8 < 16u; k8 += 8u) {
+                simdgroup_half8x8 tb0, tb1;
+                simdgroup_load(tb0, wown + k8, TM_PF_WST_STRIDE, ulong2(0ul), true);
+                simdgroup_load(
+                    tb1, wown + 8u * TM_PF_WST_STRIDE + k8, TM_PF_WST_STRIDE, ulong2(0ul), true);
                 #pragma unroll
                 for (uint tm = 0u; tm < TM; tm++) {
-                    simdgroup_multiply_accumulate(acc[tm][2], ta0[tm], tb20, acc[tm][2]);
-                    simdgroup_multiply_accumulate(acc[tm][3], ta0[tm], tb21, acc[tm][3]);
-                    simdgroup_multiply_accumulate(acc[tm][2], ta1[tm], tb30, acc[tm][2]);
-                    simdgroup_multiply_accumulate(acc[tm][3], ta1[tm], tb31, acc[tm][3]);
+                    simdgroup_half8x8 ta;
+                    simdgroup_load(ta, &xs[tm * 8u][u * 16u + k8], TM_PF_XS_STRIDE);
+                    simdgroup_multiply_accumulate(acc[tm][0], ta, tb0, acc[tm][0]);
+                    simdgroup_multiply_accumulate(acc[tm][1], ta, tb1, acc[tm][1]);
                 }
             }
-            if (u + 1u < 8u) simdgroup_barrier(mem_flags::mem_threadgroup);
         }
         gb += walk.stride;
     }
-    tm_pickmix_pf_out<TM, MAX_TM>(
-        acc, xs, row_ids, sv, extra, out, n, post, e, ob, nr, simd, lane, tm_book_scale<BOOK>());
+    threadgroup float *os = (threadgroup float *)&xs[0][0];
+    uint base = (ob << 7u) + (lane << 2u);
+    float4 sc = *(device const float4 *)(sv + ulong(e) * n + base);
+    for (uint tm = 0u; tm < TM; tm++) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_store(acc[tm][0], os + simd * 16u, 128u);
+        simdgroup_store(acc[tm][1], os + simd * 16u + 8u, 128u);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint r = tm * 8u + simd;
+        if (r < nr) {
+            uint rr_idx = row_ids[r];
+            ulong off = ulong(rr_idx) * n + base;
+            float4 y = tm_get4(os + simd * 128u + (lane << 2u)) * tm_book_scale<BOOK>();
+            *(device float4 *)(out + off) = tm_pick_post(tm_turn_out(y, sc, lane), post, extra, base, off);
+        }
+    }
 }
 
 // One general work tile using 8x8 f32 MMA.
@@ -857,33 +796,40 @@ kernel void tm_pickgrp_gen(TM_PICKED_ARGS) {
 #define TM_PICKMIX_PF_DISPATCH(BOOK, TM, MAX_TM)                                             \
     if (ek == 2u)                                                                            \
         tm_pickmix_pf_body<2u, BOOK, TM, MAX_TM>(                                            \
-            x, w, mat, su, sv, extra, out, n, k, repeat, post, e, ob, nr, tid, xs, ws,       \
-            row_ids);                                                                        \
+            xh, w, mat, sv, extra, out, n, k, post, e, ob, nr, t, tid, xs, ws, row_ids);     \
     else if (ek == 3u)                                                                       \
         tm_pickmix_pf_body<3u, BOOK, TM, MAX_TM>(                                            \
-            x, w, mat, su, sv, extra, out, n, k, repeat, post, e, ob, nr, tid, xs, ws,       \
-            row_ids);                                                                        \
+            xh, w, mat, sv, extra, out, n, k, post, e, ob, nr, t, tid, xs, ws, row_ids);     \
     else                                                                                     \
         tm_pickmix_pf_body<4u, BOOK, TM, MAX_TM>(                                            \
-            x, w, mat, su, sv, extra, out, n, k, repeat, post, e, ob, nr, tid, xs, ws,       \
-            row_ids);
+            xh, w, mat, sv, extra, out, n, k, post, e, ob, nr, t, tid, xs, ws, row_ids);
 
 #define TM_PICKMIX_PF_KERNEL(NAME, BOOK, MAX_TM)                                             \
-    kernel void NAME(TM_PICKED_ARGS) {                                                       \
-        (void)book; (void)turned;                                                            \
-        threadgroup half xs[MAX_TM * 8u][128];                                               \
-        threadgroup half ws[4][32 * TM_PF_WST_STRIDE];                                       \
-        TM_PICK_TILE_START(MAX_TM * 8u)                                                      \
-        if (MAX_TM > 2u && nr > 24u) {                                                       \
-            TM_PICKMIX_PF_DISPATCH(BOOK, MAX_TM, MAX_TM)                                     \
-        } else if (MAX_TM > 2u && nr > 16u) {                                                \
-            TM_PICKMIX_PF_DISPATCH(BOOK, ((MAX_TM > 2u) ? 3u : MAX_TM), MAX_TM)              \
-        } else if (nr > 8u) {                                                                \
-            TM_PICKMIX_PF_DISPATCH(BOOK, 2u, MAX_TM)                                         \
+    kernel void NAME(TM_PICKED_ARGS, device const half *xh [[buffer(17)]]) {                 \
+        (void)x; (void)su; (void)repeat; (void)book; (void)turned;                           \
+        threadgroup half xs[MAX_TM * 8u][TM_PF_XS_STRIDE];                                   \
+        threadgroup half ws[8][16 * TM_PF_WST_STRIDE];                                       \
+        TM_PICK_TILE_START_EX(MAX_TM * 8u, (MAX_TM > 4u))                                    \
+        if constexpr (MAX_TM == 8u) {                                                        \
+            if (nr > 48u) { TM_PICKMIX_PF_DISPATCH(BOOK, 8u, 8u) }                           \
+            else if (nr > 32u) { TM_PICKMIX_PF_DISPATCH(BOOK, 6u, 8u) }                      \
+            else if (nr > 16u) { TM_PICKMIX_PF_DISPATCH(BOOK, 4u, 8u) }                      \
+            else { TM_PICKMIX_PF_DISPATCH(BOOK, 2u, 8u) }                                    \
+        } else if constexpr (MAX_TM == 4u) {                                                 \
+            if (nr > 24u) { TM_PICKMIX_PF_DISPATCH(BOOK, 4u, 4u) }                           \
+            else if (nr > 16u) { TM_PICKMIX_PF_DISPATCH(BOOK, 3u, 4u) }                      \
+            else if (nr > 8u) { TM_PICKMIX_PF_DISPATCH(BOOK, 2u, 4u) }                       \
+            else { TM_PICKMIX_PF_DISPATCH(BOOK, 1u, 4u) }                                    \
         } else {                                                                             \
-            TM_PICKMIX_PF_DISPATCH(BOOK, 1u, MAX_TM)                                         \
+            if (nr > 8u) { TM_PICKMIX_PF_DISPATCH(BOOK, 2u, 2u) }                            \
+            else { TM_PICKMIX_PF_DISPATCH(BOOK, 1u, 2u) }                                    \
         }                                                                                    \
     }
+
+#define TM_PICKMIX_PF_BOOK(PFX, BOOK)                                                        \
+    TM_PICKMIX_PF_KERNEL(tm_pickmix_pf16_##PFX##_t, BOOK, 2u)                                \
+    TM_PICKMIX_PF_KERNEL(tm_pickmix_pf32_##PFX##_t, BOOK, 4u)                                \
+    TM_PICKMIX_PF_KERNEL(tm_pickmix_pf64_##PFX##_t, BOOK, 8u)
 
 #define TM_PICK_PF_GEN_KERNEL(NAME, TM)                                                      \
     kernel void NAME(TM_PICKED_ARGS) {                                                       \
@@ -903,13 +849,9 @@ kernel void tm_pickgrp_gen(TM_PICKED_ARGS) {
         }                                                                                    \
     }
 
-TM_PICKMIX_PF_KERNEL(tm_pickmix_pf16_mul1_t, TM_BOOK_MUL1, 2u)
-TM_PICKMIX_PF_KERNEL(tm_pickmix_pf32_mul1_t, TM_BOOK_MUL1, 4u)
-TM_PICKMIX_PF_KERNEL(tm_pickmix_pf16_pmcgx_t, TM_BOOK_PMCGX, 2u)
-TM_PICKMIX_PF_KERNEL(tm_pickmix_pf32_pmcgx_t, TM_BOOK_PMCGX, 4u)
-TM_PICKMIX_PF_KERNEL(tm_pickmix_pf16_pmul1x_t, TM_BOOK_PMUL1X, 2u)
-TM_PICKMIX_PF_KERNEL(tm_pickmix_pf32_pmul1x_t, TM_BOOK_PMUL1X, 4u)
-TM_PICKMIX_PF_KERNEL(tm_pickmix_pf16_pmul1xf16_t, TM_BOOK_PMUL1X_F16, 2u)
-TM_PICKMIX_PF_KERNEL(tm_pickmix_pf32_pmul1xf16_t, TM_BOOK_PMUL1X_F16, 4u)
+TM_PICKMIX_PF_BOOK(mul1, TM_BOOK_MUL1)
+TM_PICKMIX_PF_BOOK(pmcgx, TM_BOOK_PMCGX)
+TM_PICKMIX_PF_BOOK(pmul1x, TM_BOOK_PMUL1X)
+TM_PICKMIX_PF_BOOK(pmul1xf16, TM_BOOK_PMUL1X_F16)
 TM_PICK_PF_GEN_KERNEL(tm_pick_pf16_gen, 2u)
 TM_PICK_PF_GEN_KERNEL(tm_pick_pf32_gen, 4u)

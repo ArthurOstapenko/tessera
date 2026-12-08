@@ -1,7 +1,7 @@
 //! Metal tile-streaming trellis matmul for decode and prefill.
 
 use crate::trellis_picked_sk::{PickedTrellisMetal, SplitConfig, split_k_picked, split_way};
-use crate::trellis_tensor::tensor_way;
+use crate::trellis_tensor::{pick_turn_draft, tensor_way};
 use tessera_graph::Order;
 use tessera_linear::Dense;
 use tessera_lower::Backend;
@@ -59,6 +59,7 @@ tessera_registry::knob_table! {
     pf_min_rows = 64, knob 1..=2048;
     pf_density = 2, knob 1..=32;
     pf_bm32_per_expert = 16, knob 1..=1024;
+    pf_bm64_per_expert = 32, knob 1..=1024;
     dec_splits, knob 1..=16, unset;
     dec_split_goal = 128, knob 1..=1024;
     dec_split_min_k = 1024, knob 256..=8192;
@@ -751,6 +752,7 @@ struct PickedTrellisPfMetal {
     bits: u32,
     book: u32,
     bm: usize,
+    turned_at: Option<usize>,
 }
 
 fn picked_grouped_name(p: &PickedTrellisPfMetal) -> &'static str {
@@ -765,6 +767,7 @@ fn picked_grouped_name(p: &PickedTrellisPfMetal) -> &'static str {
 fn picked_pf_accepts(p: &PickedTrellisPfMetal, input: usize, form: &dyn Stored) -> bool {
     match input {
         2 => form.name() == "f32",
+        i if Some(i) == p.turned_at => form.name() == "f32",
         _ => p.site.accepts(input, form),
     }
 }
@@ -784,6 +787,10 @@ fn picked_pf_entry(p: &PickedTrellisPfMetal) -> &'static str {
         (true, 2, 16) => "tm_pickmix_pf16_pmcgx_t",
         (true, 4, 16) => "tm_pickmix_pf16_pmul1x_t",
         (true, PMUL1X_F16, 16) => "tm_pickmix_pf16_pmul1xf16_t",
+        (true, 1, 64) => "tm_pickmix_pf64_mul1_t",
+        (true, 2, 64) => "tm_pickmix_pf64_pmcgx_t",
+        (true, 4, 64) => "tm_pickmix_pf64_pmul1x_t",
+        (true, PMUL1X_F16, 64) => "tm_pickmix_pf64_pmul1xf16_t",
         (true, 1, _) => "tm_pickmix_pf32_mul1_t",
         (true, 2, _) => "tm_pickmix_pf32_pmcgx_t",
         (true, 4, _) => "tm_pickmix_pf32_pmul1x_t",
@@ -797,17 +804,9 @@ fn picked_pf_smem(p: &PickedTrellisPfMetal) -> usize {
     if p.bm == GRP_BM {
         GRP_SMEM
     } else if picked_pf_fast(p) {
-        (p.bm * 128 + 4 * 32 * 20) * 2 + p.bm * 4
+        (p.bm * 136 + 8 * 16 * 20) * 2 + p.bm * 4
     } else {
         (p.bm * 132 + 8 * 16 * 20) * 4 + p.bm * 4
-    }
-}
-
-fn picked_pf_threads(p: &PickedTrellisPfMetal) -> usize {
-    if p.bm != GRP_BM && picked_pf_fast(p) {
-        128
-    } else {
-        THREADS
     }
 }
 
@@ -815,7 +814,7 @@ fn picked_pf_needs(p: &PickedTrellisPfMetal) -> Needs {
     Needs {
         lanes: 32,
         group_bytes: picked_pf_smem(p),
-        group_threads: picked_pf_threads(p),
+        group_threads: THREADS,
         tile: p.bm != GRP_BM,
         compiler: true,
         lacks: LACKS,
@@ -836,13 +835,21 @@ fn picked_pf_load(p: &PickedTrellisPfMetal, _: usize) -> Option<Load> {
     };
     let groups = (s.n / BLOCK) * tiles;
     let out = s.rows * s.n;
+    let x_bytes = if p.turned_at.is_some() {
+        2 * tiles * p.bm * s.k
+    } else {
+        4 * (s.rows / s.repeat) * s.k
+    };
     let mut reads = vec![
         s.form.bytes(active * s.n * s.k) as f64,
-        (4 * (s.rows / s.repeat) * s.k) as f64,
+        x_bytes as f64,
         (4 * (1 + 3 * tiles + s.rows)) as f64,
     ];
     if s.turned {
-        reads.extend([(4 * active * s.k) as f64, (4 * active * s.n) as f64]);
+        if p.turned_at.is_none() {
+            reads.push((4 * active * s.k) as f64);
+        }
+        reads.push((4 * active * s.n) as f64);
     }
     match s.post {
         1 => reads.push((4 * s.n) as f64),
@@ -850,8 +857,8 @@ fn picked_pf_load(p: &PickedTrellisPfMetal, _: usize) -> Option<Load> {
         _ => {}
     }
     let mut load = Load {
-        threads: groups * picked_pf_threads(p),
-        group: picked_pf_threads(p),
+        threads: groups * THREADS,
+        group: THREADS,
         trips: (s.k / BLOCK) as f64,
         reads,
         written: (4 * out) as f64,
@@ -859,8 +866,12 @@ fn picked_pf_load(p: &PickedTrellisPfMetal, _: usize) -> Option<Load> {
         group_bytes: picked_pf_smem(p) as f64,
         ..Load::default()
     };
-    // The fast path's last tile multiplies its rows by eights.
-    let step = if picked_pf_fast(p) { 8 } else { p.bm };
+    // Last tile rounds rows to 8 (16 for pf64).
+    let step = match (picked_pf_fast(p), p.bm) {
+        (true, 64) => 16,
+        (true, _) => 8,
+        (false, bm) => bm,
+    };
     let flops = crate::trellis_tensor::mma_flops(&s, p.bm, step, &load);
     match (p.bm == GRP_BM, picked_pf_fast(p)) {
         (true, _) => {}
@@ -873,7 +884,7 @@ fn picked_pf_load(p: &PickedTrellisPfMetal, _: usize) -> Option<Load> {
 fn picked_pf_launches(p: &PickedTrellisPfMetal, step: &Step) -> Vec<Launch> {
     let tiles = max_pick_tiles(p.site.rows, p.site.count, p.bm);
     let nblk = p.site.n / BLOCK;
-    let (across, down) = if p.bm == GRP_BM {
+    let (across, down) = if p.bm == GRP_BM || p.bm == 64 {
         (tiles, nblk)
     } else {
         (nblk, tiles)
@@ -881,9 +892,12 @@ fn picked_pf_launches(p: &PickedTrellisPfMetal, step: &Step) -> Vec<Launch> {
     let shape = Shape::Grid {
         across,
         down,
-        threads: picked_pf_threads(p),
+        threads: THREADS,
     };
-    let args = p.site.args(step, p.bits, p.book);
+    let mut args = p.site.args(step, p.bits, p.book);
+    if let Some(at) = p.turned_at {
+        args.push(step.read(at));
+    }
     vec![Launch { args, shape }]
 }
 
@@ -901,9 +915,13 @@ fn propose_picked(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         let pf_min = tune.pf_min_rows();
         let pf_density = tune.pf_density();
         let bm32_per = tune.pf_bm32_per_expert();
+        let bm64_per = tune.pf_bm64_per_expert();
         let prefill = site.rows >= pf_min && site.rows >= site.count.saturating_mul(pf_density);
+        let fast_pf = prefill && fast_book(book) && site.turned;
         let bm = if !prefill {
             GRP_BM
+        } else if fast_pf && site.rows > site.count.saturating_mul(bm64_per) {
+            64
         } else if site.rows > site.count.saturating_mul(bm32_per) {
             32
         } else {
@@ -917,20 +935,24 @@ fn propose_picked(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             first: site.first,
             bm,
         };
+        let mut grouped_reads: Vec<Read> = reads.iter().copied().map(Read::Node).collect();
+        let node_reads = grouped_reads.clone();
+        grouped_reads[2] = Read::Draft(0);
+        let mut drafts = vec![Draft::new(group, [Read::Node(reads[2])], meta_len)];
+        let turned_at = fast_pf.then(|| {
+            drafts.push(pick_turn_draft(site, &node_reads, bm));
+            grouped_reads.push(Read::Draft(1));
+            grouped_reads.len() - 1
+        });
         let grouped = PickedTrellisPfMetal {
             site,
             bits,
             book,
             bm,
+            turned_at,
         };
-        let mut grouped_reads: Vec<Read> = reads.iter().copied().map(Read::Node).collect();
-        let node_reads = grouped_reads.clone();
-        grouped_reads[2] = Read::Draft(0);
-        let mut drafts = vec![
-            Draft::new(group, [Read::Node(reads[2])], meta_len),
-            Draft::new(grouped, grouped_reads, site.rows * site.n),
-        ];
-        if prefill && fast_book(book) && site.turned {
+        drafts.push(Draft::new(grouped, grouped_reads, site.rows * site.n));
+        if fast_pf {
             drafts.extend(tensor_way(site, &node_reads, (bits, book)));
         }
         return Some(drafts);

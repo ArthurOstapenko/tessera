@@ -256,14 +256,22 @@ fn knobs_override_picked_schedule() {
                 "picked_trellis_metal:pf_density=1",
             ]
         ),
-        ["tm_pick_group", "tm_pickmix_pf16_pmcgx_t"]
+        ["tm_pick_group", "tm_pick_turn_x", "tm_pickmix_pf16_pmcgx_t"]
     );
 
     // pf_bm32_per_expert=32 switches 200 routed rows from pf32 to pf16.
-    assert_eq!(pick(100, &[]), ["tm_pick_group", "tm_pickmix_pf32_pmcgx_t"]);
+    assert_eq!(
+        pick(100, &[]),
+        ["tm_pick_group", "tm_pick_turn_x", "tm_pickmix_pf32_pmcgx_t"]
+    );
     assert_eq!(
         pick(100, &["picked_trellis_metal:pf_bm32_per_expert=32"]),
-        ["tm_pick_group", "tm_pickmix_pf16_pmcgx_t"]
+        ["tm_pick_group", "tm_pick_turn_x", "tm_pickmix_pf16_pmcgx_t"]
+    );
+    // pf_bm64_per_expert=20 switches 200 routed rows to pf64.
+    assert_eq!(
+        pick(100, &["picked_trellis_metal:pf_bm64_per_expert=20"]),
+        ["tm_pick_group", "tm_pick_turn_x", "tm_pickmix_pf64_pmcgx_t"]
     );
 }
 
