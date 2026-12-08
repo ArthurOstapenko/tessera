@@ -1,0 +1,73 @@
+//! Qwen3-TTS 12Hz checkpoint rules and Dual-AR runner.
+
+mod prompt;
+mod runner;
+#[cfg(test)]
+mod runner_test;
+mod sample;
+
+pub use prompt::{PromptInputs, VoicePrompt};
+pub use runner::{Qwen3TtsMeta, Qwen3TtsRunner};
+pub use sample::Q3Sampling;
+
+use std::error::Error;
+use tessera_bundle_core::arch::{parse_keys, push_rules};
+use tessera_bundle_core::names::Rule;
+use tessera_engine::qwen3_tts::{CodePredictorConfig, Config};
+
+type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
+
+const LAYER_MAP: &str = "\
+    ln1=input_layernorm ln2=post_attention_layernorm \
+    q=self_attn.q_proj k=self_attn.k_proj v=self_attn.v_proj o=self_attn.o_proj \
+    q_norm=self_attn.q_norm k_norm=self_attn.k_norm \
+    mlp.gate=mlp.gate_proj mlp.up=mlp.up_proj mlp.down=mlp.down_proj";
+
+/// Parses Qwen3-TTS `config.json` with `[max_seqs, max_context]` bounds.
+pub fn parse_config(json: &str, [seqs, context]: [u64; 2]) -> Result<Config> {
+    parse_keys(json, |keys| Config::read(keys, seqs, context))
+}
+
+/// Weight-mapping rules for the 28-layer Qwen3-TTS Talker backbone.
+pub(crate) fn talker_rules(layers: u64) -> Vec<Rule> {
+    let mut rules = vec![
+        ("norm".into(), "talker.model.norm".into()),
+        ("head".into(), "talker.codec_head".into()),
+    ];
+    for i in 0..layers {
+        push_rules(
+            &mut rules,
+            &format!("layers.{i}"),
+            &format!("talker.model.layers.{i}"),
+            LAYER_MAP,
+        );
+    }
+    rules
+}
+
+/// Weight-mapping rules for the 5-layer Qwen3-TTS Code Predictor.
+pub(crate) fn code_predictor_rules(cfg: &CodePredictorConfig) -> Vec<Rule> {
+    let mut rules = vec![
+        ("norm".into(), "talker.code_predictor.model.norm".into()),
+        ("lm_heads".into(), "talker.code_predictor.lm_head.{}".into()),
+    ];
+    if cfg.needs_proj() {
+        rules.push((
+            "proj.weight".into(),
+            "talker.code_predictor.small_to_mtp_projection".into(),
+        ));
+        rules.push((
+            "proj.bias".into(),
+            "talker.code_predictor.small_to_mtp_projection.bias".into(),
+        ));
+    }
+    for i in 0..cfg.layers {
+        push_rules(
+            &mut rules,
+            &format!("layers.{i}"),
+            &format!("talker.code_predictor.model.layers.{i}"),
+            LAYER_MAP,
+        );
+    }
+    rules
+}

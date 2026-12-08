@@ -9,4 +9,7 @@ pub mod gemma4;
 pub mod nanogpt;
 pub mod qwen35;
 pub mod qwen3_asr;
+pub mod qwen3_tts;
+#[cfg(test)]
+mod qwen3_tts_test;
 pub mod qwen4_exp;

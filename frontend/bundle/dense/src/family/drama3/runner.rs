@@ -3,6 +3,7 @@
 use super::sample::{FrameSampling, RasRing, sample_main_ras, sample_residual};
 use super::sliced::{ArcOffer, SlicedHeadOffer};
 use super::{parse_config, rules_for};
+use crate::family::host_rows::HostRows;
 use crate::family::qwen4_exp::{SplitQkvOffer, prefix_of};
 use std::error::Error;
 use std::f32::consts::FRAC_1_SQRT_2;
@@ -11,13 +12,12 @@ use std::sync::Arc;
 use tessera_bundle_core::arch::{mlp_shared_layers, push_rules};
 use tessera_bundle_core::names::Rule;
 use tessera_bundle_core::{numbered, pins};
-use tessera_checkpoint::{Offer, Stored};
+use tessera_checkpoint::Offer;
 use tessera_engine::drama3::{
     Config, TowerConfig, tower_residual_stepper, tower_shared_stepper, tts_stepper,
     tts_stepper_rotated,
 };
 use tessera_engine::shared::PlainExperts;
-use tessera_engine::storage::Form;
 use tessera_engine::{Graph, Recipe, Role, Settings, StepRunner, Tensor, Wants, trim_heap};
 use tessera_tokenize::hf::Hf;
 
@@ -48,76 +48,6 @@ pub struct Drama3Meta {
     pub semantic_end_id: u32,
     pub num_codebooks: usize,
     pub vocab_size: usize,
-}
-
-enum HostRows {
-    Packed {
-        form: &'static dyn Form,
-        bytes: Vec<u8>,
-        row_bytes: usize,
-        rows: usize,
-        cols: usize,
-    },
-    Floats {
-        data: Vec<f32>,
-        rows: usize,
-        cols: usize,
-    },
-}
-
-impl HostRows {
-    fn load(offer: &dyn Offer, name: &str) -> Result<Self> {
-        let slices = offer.slices();
-        let Some(s) = slices.iter().find(|s| s.name == name) else {
-            return Err(format!("{name}: missing host embedding table").into());
-        };
-        if s.shape.len() != 2 {
-            return Err(format!("{name}: expected 2D table, got {:?}", s.shape).into());
-        }
-        let (rows, cols) = (s.shape[0], s.shape[1]);
-        if let Stored::Form(form) = s.stored
-            && cols.is_multiple_of(form.block())
-        {
-            let row_bytes = form.bytes(cols);
-            let bytes = offer.packed(name)?;
-            if bytes.len() == rows * row_bytes {
-                return Ok(Self::Packed {
-                    form,
-                    bytes,
-                    row_bytes,
-                    rows,
-                    cols,
-                });
-            }
-        }
-        let data = offer.floats(name)?;
-        Ok(Self::Floats { data, rows, cols })
-    }
-
-    fn unpack_row(&self, row: usize) -> Vec<f32> {
-        match self {
-            Self::Packed {
-                form,
-                bytes,
-                row_bytes,
-                rows,
-                ..
-            } => {
-                let r = row.min(rows.saturating_sub(1));
-                form.unpack_all(&bytes[r * row_bytes..(r + 1) * row_bytes])
-            }
-            Self::Floats { data, rows, cols } => {
-                let r = row.min(rows.saturating_sub(1));
-                data[r * cols..(r + 1) * cols].to_vec()
-            }
-        }
-    }
-
-    fn cols(&self) -> usize {
-        match self {
-            Self::Packed { cols, .. } | Self::Floats { cols, .. } => *cols,
-        }
-    }
 }
 
 #[derive(Clone)]
