@@ -84,10 +84,10 @@ fn collectives_serialize() {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct StubCommit {
-    name: &'static str,
-    keeping: Keeping,
-    no_spare: bool,
+pub(crate) struct StubCommit {
+    pub(crate) name: &'static str,
+    pub(crate) keeping: Keeping,
+    pub(crate) no_spare: bool,
 }
 
 impl Kernel for StubCommit {
@@ -119,7 +119,7 @@ impl Kernel for StubCommit {
     }
 }
 
-fn val(len: usize, home: Home) -> Value {
+pub(crate) fn val(len: usize, home: Home) -> Value {
     Value {
         len,
         home,
@@ -150,7 +150,7 @@ fn kept(index: u32, len: usize) -> Value {
     )
 }
 
-fn peek(name: &'static str, no_spare: bool, reads: Vec<Val>, write: Val) -> Op {
+pub(crate) fn peek(name: &'static str, no_spare: bool, reads: Vec<Val>, write: Val) -> Op {
     Op {
         kernel: KernelRef::new(StubCommit {
             name,

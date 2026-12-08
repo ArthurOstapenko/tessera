@@ -20,7 +20,7 @@ mod select;
 pub mod sites;
 mod tree;
 
-pub use assign::{assign, assign_waves};
+pub use assign::{assign, assign_side, assign_waves, router_side};
 pub use cache::Cache;
 pub use cost::{ASKERS, Ask, Device, UNPROVEN};
 pub use error::{Size, Uncovered, Unsupported};
@@ -119,7 +119,12 @@ fn pack(
     let mut plan = if Backend::named(&device.platform.backend) == Some(Backend::Metal) {
         assign_waves(picked, &schedule_waves(picked))
     } else {
-        assign(picked, &schedule(picked))
+        let side = assign::router_side(
+            &device.knobs,
+            &device.platform.arch,
+            batch_rows.unwrap_or(0),
+        );
+        assign::assign_side(picked, &schedule(picked), side)
     };
     plan.batch_rows = batch_rows;
     plan

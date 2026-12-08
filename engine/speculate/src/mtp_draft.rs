@@ -215,6 +215,24 @@ impl MtpDrafter {
         self.core.plans.hits
     }
 
+    /// Whether the active plan runs a step on `lane`.
+    pub fn has_lane(&self, lane: u8) -> bool {
+        self.core.runner.plan().steps.iter().any(|s| s.lane == lane)
+    }
+
+    /// Runs one tapped step and returns every tap output tensor.
+    pub fn step_taps(
+        &mut self,
+        target: &mut dyn Hooks,
+        pos: u32,
+        tokens: &[u32],
+        hidden: &[f32],
+    ) -> Result<Vec<Vec<f32>>, Error> {
+        let w = Wants::role(&self.core.graph, 0, Role::Taps);
+        let o = self.run_taps(target, (0, pos), tokens, TapsIn::Host(hidden), w, true)?;
+        o.into_iter().map(|s| self.read_floats(s)).collect()
+    }
+
     /// Takes the accumulated kernel profile from the MTP drafter.
     pub fn take_profile(&mut self) -> Option<tessera_run::Profile> {
         self.core.runner.take_profile()
@@ -224,18 +242,13 @@ impl MtpDrafter {
     pub fn warm(&mut self, max_rows: usize) -> Result<(), Error> {
         let _trim = tessera_run::TrimGuard;
         let cap = mtp_row_bucket(max_rows.min(self.core.context)).min(self.core.context);
-        let mut rows = mtp_buckets(cap);
-        rows.reverse();
         let mut want_list = vec![Wants::NONE, self.wants()];
-        if let Some((w, _)) = self.wants_conf() {
-            want_list.push(w);
-        }
-        for filled in rows {
+        want_list.extend(self.wants_conf().map(|(w, _)| w));
+        for filled in mtp_buckets(cap).into_iter().rev() {
             for &wants in &want_list {
-                let cap_p = if self.has_head && wants != Wants::NONE {
-                    mtp_row_bucket(self.core.slots.min(filled)).min(filled)
-                } else {
-                    1
+                let cap_p = match self.has_head && wants != Wants::NONE {
+                    true => mtp_row_bucket(self.core.slots.min(filled)).min(filled),
+                    false => 1,
                 };
                 for picks in mtp_buckets(cap_p) {
                     let c = &mut self.core;
@@ -879,15 +892,8 @@ fn run_mtp_req(
         emit,
         |target, drafter, pos, prompt, len, taps| {
             if prompt.len() <= max_ctx {
-                let shifted = &prompt[pos + 1..pos + len + 1];
-                drafter.run_taps(
-                    target,
-                    (0, pos as u32),
-                    shifted,
-                    taps.as_in(),
-                    Wants::NONE,
-                    true,
-                )?;
+                let t = &prompt[pos + 1..pos + len + 1];
+                drafter.run_taps(target, (0, pos as u32), t, taps.as_in(), Wants::NONE, true)?;
             }
             Ok(())
         },
@@ -897,38 +903,22 @@ fn run_mtp_req(
             let suffix = SuffixState::new(scfg, &hist);
             let mut vocab = DraftVocabState::new(prompt, target.draft_vocab_cap());
             vocab.observe(&[anchor]);
-            let pending: Vec<u32> = prompt[pos + 1..].iter().copied().chain([anchor]).collect();
-            let (start, pending, taps) =
-                split_tail_prefill(target, drafter, 0, pos, pending, taps, hidden)?;
-            Ok((
-                start,
-                pending,
-                taps,
-                spec,
-                None::<Vec<f32>>,
-                vocab,
-                hist,
-                suffix,
-            ))
+            let pend: Vec<u32> = prompt[pos + 1..].iter().copied().chain([anchor]).collect();
+            let (s, p, t) = split_tail_prefill(target, drafter, 0, pos, pend, taps, hidden)?;
+            Ok((s, p, t, spec, None::<Vec<f32>>, vocab, hist, suffix))
         },
         |target,
          drafter,
-         (pending_start, pending_tokens, pending_taps, spec, last_lp, vocab, hist, suffix),
+         (pstart, ptoks, ptaps, spec, last_lp, vocab, hist, suffix),
          start,
          anchor,
          remaining| {
+            let flush = |d: &mut MtpDrafter, t: &mut dyn Hooks| {
+                d.run_taps(t, (0, *pstart), ptoks, ptaps.as_in(), Wants::NONE, true)
+            };
             if remaining == 0 {
-                if !pending_tokens.is_empty()
-                    && (*pending_start as usize + pending_tokens.len()) <= max_ctx
-                {
-                    drafter.run_taps(
-                        target,
-                        (0, *pending_start),
-                        pending_tokens,
-                        pending_taps.as_in(),
-                        Wants::NONE,
-                        true,
-                    )?;
+                if !ptoks.is_empty() && (*pstart as usize + ptoks.len()) <= max_ctx {
+                    flush(drafter, target)?;
                 }
                 *last_lp = None;
                 return Ok(None);
@@ -942,14 +932,7 @@ fn run_mtp_req(
             }
             let slim = room.min(target.exact_tail_slack());
             if let Some(drafts) = suffix.peek_direct(hist, slim) {
-                drafter.run_taps(
-                    target,
-                    (0, *pending_start),
-                    pending_tokens,
-                    pending_taps.as_in(),
-                    Wants::NONE,
-                    true,
-                )?;
+                flush(drafter, target)?;
                 suffix.set_direct(drafts.len());
                 *last_lp = None;
                 warm_solo_ple(target, 0, start, anchor, &drafts);
@@ -960,9 +943,9 @@ fn run_mtp_req(
                 drafter,
                 spec,
                 0,
-                *pending_start,
-                pending_tokens,
-                pending_taps,
+                *pstart,
+                ptoks,
+                ptaps,
                 None,
                 start,
                 avail,

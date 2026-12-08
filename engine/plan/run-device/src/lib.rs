@@ -18,6 +18,8 @@ mod paged;
 #[cfg(test)]
 mod paged_test;
 mod rank;
+#[cfg(test)]
+mod router_lane_test;
 mod tap_stage;
 #[cfg(test)]
 mod tap_stage_test;
