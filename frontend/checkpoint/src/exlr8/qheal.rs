@@ -356,6 +356,12 @@ impl QHeal {
         let mut kinds: HashMap<String, Kind> = HashMap::new();
         let mut extras = Vec::new();
         for full in file.names() {
+            let pad = full
+                .strip_prefix("__pad.")
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+            if pad && file.dtype(full) == Some("U8") {
+                continue;
+            }
             let entry = parse_key(full).ok_or_else(|| {
                 Error::Format(format!(
                     "{source}: invalid manifest tensor namespace {full}"
@@ -669,24 +675,20 @@ fn is_slice(full: &str) -> bool {
 /// Splits one manifest safetensors tensor key into its namespace.
 fn parse_key(full: &str) -> Option<Entry<'_>> {
     if is_slice(full) {
-        return Some(Entry::Slice);
+        Some(Entry::Slice)
+    } else if let Some(rest) = full.strip_prefix("dense.") {
+        parse_layer(rest).map(|(l, k)| Entry::Dense(l, k))
+    } else if let Some(rest) = full.strip_prefix("experts.") {
+        parse_layer(rest).map(|(l, k)| Entry::Expert(l, k))
+    } else if let Some(local) = full.strip_prefix("vocab.") {
+        (!local.is_empty()).then_some(Entry::Vocab(local))
+    } else if let Some(rest) = full.strip_prefix("extra.") {
+        rest.split_once('.')
+            .filter(|(e, k)| !e.is_empty() && !k.is_empty())
+            .map(|(e, k)| Entry::Extra(e, k))
+    } else {
+        None
     }
-    if let Some(rest) = full.strip_prefix("dense.") {
-        let (layer, local) = parse_layer(rest)?;
-        return Some(Entry::Dense(layer, local));
-    }
-    if let Some(rest) = full.strip_prefix("experts.") {
-        let (layer, local) = parse_layer(rest)?;
-        return Some(Entry::Expert(layer, local));
-    }
-    if let Some(local) = full.strip_prefix("vocab.") {
-        return (!local.is_empty()).then_some(Entry::Vocab(local));
-    }
-    if let Some(rest) = full.strip_prefix("extra.") {
-        let (extra, local) = rest.split_once('.')?;
-        return (!extra.is_empty() && !local.is_empty()).then_some(Entry::Extra(extra, local));
-    }
-    None
 }
 
 /// Whether `w` is an integer or half-integer width tag.

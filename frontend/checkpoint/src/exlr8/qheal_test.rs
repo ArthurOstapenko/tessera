@@ -135,6 +135,7 @@ fn check_qheal_single(dir: &Path) {
     let meta = [("format", "exlr8-v4-manifest"), ("manifest", "{}")];
     let ov = [
         f3("dense.L000.norm.weight", &[5.0, 6.0]),
+        ("__pad.0", "U8", vec![8], vec![0u8; 8]),
         f3("vocab.norm.weight", &[7.0]),
     ];
     write_meta(&m, &meta, &ov);
