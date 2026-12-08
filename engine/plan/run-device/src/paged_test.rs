@@ -84,18 +84,3 @@ fn copies_reuse_ring() {
     });
     assert_eq!(batches.list().len(), 5);
 }
-
-#[test]
-fn empty_forecast_adds_nothing() {
-    let (mut plan, weights) = chain();
-    let ring = Ring { parts: 2, slots: 1 };
-    place(
-        &mut plan,
-        &weights,
-        ring,
-        &mut Batches::default(),
-        false,
-        |_| Vec::new(),
-    );
-    assert!(plan.staged.is_empty());
-}

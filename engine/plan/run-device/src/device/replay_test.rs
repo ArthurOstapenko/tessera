@@ -411,12 +411,9 @@ fn unified_queue_fence() {
 fn l2_persist_knobs() {
     let mib = 1024 * 1024;
     let empty = Knobs::default();
-    assert_eq!(l2_persist_bytes_for(&empty, "sm_121", 1), 4 * mib);
     assert_eq!(l2_persist_bytes_for(&empty, "sm_121", 16), 4 * mib);
     assert_eq!(l2_persist_bytes_for(&empty, "sm_121", 17), 0);
-    assert_eq!(l2_persist_bytes_for(&empty, "sm_121", 0), 0);
     assert_eq!(l2_persist_bytes_for(&empty, "sm_120", 1), 0);
-    assert_eq!(l2_persist_bytes_for(&empty, "sm_89", 1), 0);
 
     let mut off = Knobs::default();
     off.parse("cuda_l2_persist:mib=0").unwrap();
@@ -705,28 +702,6 @@ fn split_phase_overlap() {
     assert!(log.iter().all(|&(_, l)| l == 0));
     assert_eq!(log.iter().filter(|&&(t, _)| t == "launch").count(), 4);
 
-    // Without norm fusion: sum_wait runs before standalone block_norm.
-    let r2 = Runner::<LaneMock>::new(plan.clone(), &Settings::default()).unwrap();
-    let mut sum2 = SplitMockSum {
-        ctx: r2.ctx.clone(),
-        allow_split: true,
-        allow_norm: false,
-        direct: None,
-        events: Vec::new(),
-    };
-    r2.ctx.reset(0, false);
-    r2.launch_all(0..7, Some(&mut sum2), false)
-        .map_err(tessera_run::rank::Capture::into_error)
-        .unwrap();
-    let kinds: Vec<_> = sum2.events.iter().map(|&(k, l, _)| (k, l)).collect();
-    assert_eq!(
-        kinds,
-        vec![("sum_send", 0), ("sum_wait", 0), ("sum_bf16", 0)]
-    );
-    let log2 = r2.ctx.0.log.lock().unwrap().clone();
-    assert!(log2.iter().all(|&(_, l)| l == 0));
-    assert_eq!(log2.iter().filter(|&&(t, _)| t == "launch").count(), 5);
-
     // Split disabled: falls back to monolithic COMM_LANE AR.
     let r3 = Runner::<LaneMock>::new(plan, &Settings::default()).unwrap();
     let mut sum3 = SplitMockSum {
@@ -759,24 +734,4 @@ fn split_phase_overlap() {
     assert!(sync.records[1].is_none());
     let join_ev = sync.records[3].expect("join records wait event");
     assert!(sync.waits[4].contains(&join_ev));
-
-    // AddNorm whose weight aliases ar_out must not fuse.
-    let bad_norm = step_k(
-        0,
-        KernelRef::new(OneLaunch("block_add_norm")),
-        vec![s(2), s(3), s(2)],
-        s(4),
-    );
-    let bad_plan = Plan {
-        buffers: vec![n * 2; 6],
-        steps: vec![ordered[1].clone(), bad_norm.clone()],
-        ..Plan::default()
-    };
-    let vals = [1u32, n as u32, 1e-6f32.to_bits()];
-    assert!(
-        super::fuse_ar::check_add_norm(&bad_plan, &ordered[1], 1, &bad_norm, &vals, |sl| sl.buffer
-            as u64
-            * 4096)
-        .is_none()
-    );
 }

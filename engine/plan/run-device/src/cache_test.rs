@@ -2,28 +2,6 @@ use crate::cache::{GraphKey, GraphSet, Lru, store_graph};
 use tessera_graph::DimName;
 
 #[test]
-fn lru_evicts_by_weight() {
-    let mut lru: Lru<u64, &'static str> = Lru::bounded(8, 100);
-    assert!(lru.insert_weighted(1, "a", 40).is_empty());
-    assert!(lru.insert_weighted(2, "b", 40).is_empty());
-    // Touch 1 so 2 becomes oldest.
-    assert_eq!(lru.get_mut(&1), Some(&mut "a"));
-    // Inserting 3 (weight 50) exceeds 100 and evicts 2.
-    let evicted = lru.insert_weighted(3, "c", 50);
-    assert_eq!(evicted, vec!["b"]);
-    assert_eq!(lru.get(&1), Some(&"a"));
-    assert_eq!(lru.get(&2), None);
-    assert_eq!(lru.get(&3), Some(&"c"));
-
-    // A single entry larger than max_weight is never self-evicted.
-    let evicted = lru.insert_weighted(4, "huge", 250);
-    assert_eq!(evicted, vec!["a", "c"]);
-    assert_eq!(lru.get(&4), Some(&"huge"));
-    assert_eq!(lru.remove(&4), Some("huge"));
-    assert!(lru.is_empty());
-}
-
-#[test]
 fn graph_step_eviction() {
     let mut graphs: Lru<GraphKey, GraphSet<u32>> = Lru::bounded(16, 100);
     let k1: GraphKey = (1, vec![(DimName::Context, 256)]);

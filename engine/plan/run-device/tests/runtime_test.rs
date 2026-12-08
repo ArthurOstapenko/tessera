@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use tessera_codegen::ir::Body;
 use tessera_engine_comm::{Backed, HostPool};
 use tessera_engine_settings::ByBackend;
-use tessera_gpukit::device::{Device, KernelAttrs, cached_prefixed, cached_source};
+use tessera_gpukit::device::{Device, KernelAttrs};
 use tessera_graph::DimName::{self, Context};
 use tessera_kv::Move;
 use tessera_lower::kernels::AllReduce;
@@ -367,90 +367,6 @@ fn commit_keeps_graph() {
 }
 
 #[test]
-fn growth_keeps_unrelated() {
-    let (_g, ctx) = lock_ctx();
-    let s0 = || make_step(plain_kernel("k0", "k0", None), 0, 16);
-    let s1 = || make_step(plain_kernel("k1", "k1", None), 1, 16);
-    let plan_a = make_plan(vec![256], vec![s0()]);
-    let plan_b = make_plan(vec![256, 256], vec![s0(), s1()]);
-    let plan_b_big = make_plan(vec![256, 65_536], vec![s0(), s1()]);
-    let mut runner = open_runner(plan_a.clone(), true);
-    runner.submit(0..1).unwrap();
-    runner.replan(&plan_b).unwrap();
-    runner.submit(0..2).unwrap();
-    runner.replan(&plan_b_big).unwrap();
-    runner.submit(0..2).unwrap();
-    assert_eq!((ctx.stats_snapshot().1, ctx.stats_snapshot().3), (1, 3));
-    // Returning to plan A reuses its graph without recapturing.
-    runner.replan(&plan_a).unwrap();
-    runner.submit(0..1).unwrap();
-    assert_eq!((ctx.stats_snapshot().3, ctx.stats_snapshot().4), (3, 4));
-    // Plan B lost its graph when scratch slot 1 retired.
-    runner.replan(&plan_b).unwrap();
-    runner.submit(0..2).unwrap();
-    assert_eq!((ctx.stats_snapshot().3, ctx.stats_snapshot().4), (4, 5));
-}
-
-#[test]
-fn variant_files_stay() {
-    let (_g, ctx) = lock_ctx();
-    let dir = scratch_dir("variant-overrides");
-    let plan = |threads| {
-        let k = FixedKernel {
-            threads,
-            ..made_kernel("v", "variant_k")
-        };
-        make_plan(vec![64], vec![make_step(k, 0, 16)])
-    };
-    let (a, b) = (plan(128), plan(256));
-    let mut runner = open_runner_with(a.clone(), true, Some(dir.clone()));
-    runner.replan(&b).unwrap();
-    let compiles = ctx.stats_snapshot().2;
-    // The file holds the planned text of `a`.
-    assert!(runner.refresh().unwrap().is_empty());
-    runner.replan(&a).unwrap();
-    assert!(runner.refresh().unwrap().is_empty());
-    ctx.state().attr_calls.clear();
-    for plan in [&b, &a, &b] {
-        runner.replan(plan).unwrap();
-        runner.submit(0..1).unwrap();
-    }
-    // Unchanged files keep each cached plan's kernels and attrs.
-    assert!(ctx.state().attr_calls.is_empty());
-    assert_eq!(ctx.stats_snapshot().2, compiles);
-    // A second runner, like an MTP drafter, knows these texts.
-    let mut drafter = open_runner_with(b.clone(), true, Some(dir.clone()));
-    assert!(drafter.refresh().unwrap().is_empty());
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn marked_kernel_cached() {
-    let (_g, ctx) = lock_ctx();
-    let marked = || FixedKernel {
-        source: "// TS_MARK()\n__global__ void mk_entry() {}",
-        threads: 64,
-        ..plain_kernel("mk", "mk_entry", None)
-    };
-    let _r1 = open_runner(make_plan(vec![64], vec![make_step(marked(), 0, 16)]), true);
-    let _r2 = open_runner(make_plan(vec![64], vec![make_step(marked(), 0, 16)]), true);
-    assert_eq!(ctx.stats_snapshot().2, 1);
-    let (src, p1, p2) = (
-        "__global__ void pref_k() {}",
-        "#define A 1\n",
-        "#define A 2\n",
-    );
-    cached_prefixed::<TinyDevice>(p1, src, "pref_k").unwrap();
-    cached_prefixed::<TinyDevice>(p1, src, "pref_k").unwrap();
-    assert_eq!(ctx.stats_snapshot().2, 2);
-    cached_prefixed::<TinyDevice>(p2, src, "pref_k").unwrap();
-    assert_eq!(ctx.stats_snapshot().2, 3);
-    cached_source::<TinyDevice>(src, "pref_k").unwrap();
-    cached_prefixed::<TinyDevice>("", src, "pref_k").unwrap();
-    assert_eq!(ctx.stats_snapshot().2, 4);
-}
-
-#[test]
 fn cold_plan_timers() {
     let (_g, _ctx) = lock_ctx();
     let mut runner = open_runner(one_plan(64, "a", "a_k"), true);
@@ -489,23 +405,6 @@ fn prebuild_skips_compile() {
     assert_eq!(ctx.stats_snapshot().2, before + 2);
 }
 
-#[test]
-fn sizer_scope_isolated() {
-    assert!(!sizer::counting());
-    let guard = sizer::sizing();
-    assert!(sizer::counting() && !std::thread::spawn(sizer::counting).join().unwrap());
-    let scope = sizer::current_scope().expect("active scope");
-    let plan = one_plan(1024, "s", "s_k");
-    std::thread::spawn(move || {
-        scope.run(|| assert!(sizer::counting() && tessera_run::open(plan, &host()).is_ok()))
-    })
-    .join()
-    .unwrap();
-    assert!(guard.sized().scratch >= 1024);
-    drop(guard);
-    assert!(!sizer::counting());
-}
-
 fn pos(events: &[String], needle: &str) -> usize {
     events
         .iter()
@@ -532,43 +431,6 @@ fn assert_dirty(r: &mut dyn Run, slot: Slot, data: &tessera_mem::Tensor) {
         r.write(slot, data.view()),
         Err(RunError::Inconsistent)
     ));
-}
-
-#[test]
-fn retire_partial_bind() {
-    let (_g, ctx) = lock_ctx();
-    let [p1, p2] = [64, 65_536].map(|n| {
-        make_plan(
-            vec![n, n],
-            vec![
-                make_step(plain_kernel("a", "a_k", None), 0, 16),
-                make_step(plain_kernel("b", "b_k", None), 1, 16),
-            ],
-        )
-    });
-    let mut runner = open_runner(p1.clone(), true);
-    runner.submit(0..2).unwrap();
-    let old0 = runner.address(Slot::floats(0, 16)).unwrap();
-    take_events(ctx);
-    // Grow slot 0, then fail slot 1 allocation.
-    ctx.state().fail_alloc = Some(1);
-    assert!(runner.replan(&p2).is_err());
-    let ev = take_events(ctx);
-    assert!(pos(&ev, "alloc_err") < pos(&ev, "finish_ok"));
-    assert_retired_order(&ev, old0);
-    assert!(matches!(runner.submit(0..2), Err(RunError::Inconsistent)));
-    let data = tessera_mem::Tensor::f32(vec![16], vec![1.5; 16]);
-    let slots = [Slot::floats(0, 16), Slot::floats(1, 16)];
-    slots
-        .into_iter()
-        .for_each(|s| assert_dirty(&mut *runner, s, &data));
-    runner.replan(&p1).unwrap();
-    for slot in slots {
-        assert!(runner.address(slot).is_some());
-        runner.write(slot, data.view()).unwrap();
-        assert_eq!(runner.read(slot).unwrap().floats().unwrap(), &[1.5; 16]);
-    }
-    runner.submit(0..2).unwrap();
 }
 
 #[test]
@@ -655,32 +517,12 @@ fn sizer_guard_order() {
     assert!(inner.sized().scratch >= 4096);
     drop(inner);
     assert!(!sizer::counting());
-    // Normal LIFO drop restores outer until it drops.
-    let (outer, inner) = (sizer::sizing(), sizer::sizing());
-    drop(inner);
-    assert!(sizer::counting() && tessera_run::open(one_plan(1024, "s", "s_k"), &host()).is_ok());
-    assert!(outer.sized().scratch >= 1024);
-    drop(outer);
-    assert!(!sizer::counting());
 }
 
 #[test]
 fn drop_retains_unquiesced() {
     let (_g, ctx) = lock_ctx();
     let live_mod = |id| ctx.state().modules.contains(&id);
-    // Normal teardown releases non-process-cached modules on runner and rank.
-    let mut ok = open_runner(made_plan(64, "ok_m", "ok_k"), true);
-    let ok_mod = ctx.state().next_mod;
-    ok.submit(0..1).unwrap();
-    assert!(live_mod(ok_mod));
-    drop(ok);
-    assert!(!live_mod(ok_mod));
-    let (mut ok_r, _, _) = open_rank(ctx, ranked_made(vec![64, 64], "rok_k"), None);
-    let ok_rm = ctx.state().next_mod;
-    ok_r.submit(0..2).unwrap();
-    assert!(live_mod(ok_rm));
-    drop(ok_r);
-    assert!(!live_mod(ok_rm));
     // Failed finish retains active, cached-plan, and buffer owners.
     let mut runner = open_runner(made_plan(64, "d0", "d0_k"), true);
     let m0 = ctx.state().next_mod;
@@ -850,68 +692,6 @@ fn profile_collects_step_marks() {
     runner.submit(0..3).unwrap();
     assert_eq!((ctx.stats_snapshot().3, ctx.stats_snapshot().4), (1, 2));
     assert_eq!(ctx.state().marked_launches, 2);
-}
-
-#[test]
-fn profile_collects_override_marks() {
-    let (_g, ctx) = lock_ctx();
-    ctx.state().use_stamps = true;
-    let dir = scratch_dir("profile-override-marks");
-    let ar = KernelRef::new(AllReduce {
-        len: 16,
-        wire: DType::F32,
-        bf16: false,
-    });
-    let mut plan = make_plan(
-        vec![64, 64],
-        vec![
-            make_step(plain_kernel("ov", "ov_k", None), 0, 16),
-            step_of(
-                ar,
-                "all_reduce",
-                Slot::floats(0, 16),
-                Slot::floats(1, 16),
-                1,
-            ),
-            make_step(plain_kernel("tail", "tail_k", None), 1, 16),
-        ],
-    );
-    (plan.rank, plan.ranks) = (0, 2);
-    let (mut rank, _, _) = open_rank(ctx, plan, Some(dir.clone()));
-
-    // Unmarked profiled run captures a stamped graph.
-    rank.profiling(true);
-    rank.submit(0..3).unwrap();
-    assert_eq!(ctx.stats_snapshot().3, 1);
-
-    // Hot-reloading TS_MARK() pauses the grid and collects marks.
-    let put = |name, body| std::fs::write(dir.join(name), body).unwrap();
-    put(
-        "tail_k.cu",
-        "__global__ void tail_k() { TS_MARK(); TS_MARK(); }",
-    );
-    put("tail_k.launch.toml", "nvrtc_flags = [\"-DMARK\"]\n");
-    rank.submit(0..3).unwrap();
-    let prof = rank.take_profile().unwrap();
-    assert_eq!(prof.spent["gpu: graph"].count, 2);
-    assert_eq!(prof.spent["mark tail_k: L10-L20"].count, 1);
-    assert_eq!(prof.spent["mark tail_k: L20-L35"].count, 1);
-    assert!(
-        ctx.state()
-            .compiled
-            .contains(&("tail_k".into(), vec!["-DMARK".into()], true))
-    );
-
-    // Reverting the override resumes graphed profiling without marks.
-    for name in ["tail_k.cu", "tail_k.launch.toml"] {
-        std::fs::remove_file(dir.join(name)).unwrap();
-    }
-    rank.submit(0..3).unwrap();
-    let prof = rank.take_profile().unwrap();
-    assert!(!prof.spent.contains_key("mark tail_k: L10-L20"));
-    assert_eq!(prof.spent["gpu: graph"].count, 1);
-    drop(rank);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

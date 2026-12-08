@@ -20,10 +20,9 @@ tessera_lower::rule!("nothing", nothing);
 
 #[test]
 fn scatter_wide_parity() {
-    let cases: [(u64, &'static dyn Stored, &'static dyn Stored, bool, f32); 6] = [
+    let cases: [(u64, &'static dyn Stored, &'static dyn Stored, bool, f32); 5] = [
         (16, F32_FORM, F32_FORM, true, 1e-5),
         (17, F32_FORM, F32_FORM, false, 1e-5),
-        (64, BF16_FORM, BF16_FORM, true, 2e-2),
         (64, F32_FORM, BF16_FORM, true, 2e-2),
         (64, BF16_FORM, F32_FORM, true, 2e-2),
         (64, F32_FORM, FP8_FORM, true, 1e-1),

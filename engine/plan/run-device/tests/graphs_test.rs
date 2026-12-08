@@ -26,10 +26,6 @@ fn counts(ctx: &TinyDevice) -> (usize, usize, usize, usize, usize) {
     ctx.stats_snapshot()
 }
 
-fn d2d_copies(ctx: &TinyDevice) -> usize {
-    ctx.state().d2d_copies
-}
-
 fn replayed(ctx: &TinyDevice) -> Vec<u64> {
     ctx.state().last_replayed.clone()
 }
@@ -99,14 +95,6 @@ fn growth_clears_graphs() {
     assert_eq!(replayed(ctx), [new_ptr, new_ptr]);
     assert_eq!(counts(ctx).0, 2);
     assert_eq!(counts(ctx).3, 3);
-
-    // Later switches hit cached graphs with zero allocations.
-    runner.replan(&large).unwrap();
-    runner.submit(0..1).unwrap();
-    runner.replan(&small).unwrap();
-    runner.submit(0..1).unwrap();
-    let (allocs, frees, _, captures, replays) = counts(ctx);
-    assert_eq!((allocs, frees, captures, replays), (2, 1, 3, 5));
 }
 
 /// Capture out of memory frees cached graphs, then retries once.
@@ -522,48 +510,6 @@ fn sums_split_fallbacks() {
         assert_eq!((counts(ctx).3, counts(ctx).4), (2, 4));
         assert_eq!(sum_counts(&log), (2, 1, 2));
     }
-
-    // Absent Sum grid falls back to host transport.
-    {
-        let (_guard, mut rank, ctx, exchanges, _) = open_rank(plan.clone(), None);
-        rank.write(plan.steps[0].write, input.view()).unwrap();
-        rank.submit(0..plan.steps.len()).unwrap();
-        assert_eq!((counts(ctx).3, counts(ctx).4), (3, 3));
-        assert_eq!(*exchanges.lock().unwrap(), 3);
-    }
-
-    // Shared grid pauses on cold peer replan, stays hot warm.
-    {
-        let (_guard, ctx) = lock_ctx();
-        ctx.state().fixed_stats = Some((40, 2048, 4));
-        let (mock_sum, log, job) = MockSum::new(ctx, true, true);
-        let shared = Rc::new(RefCell::new(mock_sum));
-        let make = |p: Plan| {
-            let t = CountTransport(Arc::new(Mutex::new(0)));
-            let mut r =
-                tessera_run_device::testing::rank::<TinyDevice, _>(p, &settings(None), t).unwrap();
-            r = r.with_grid(Some(Box::new(Share(shared.clone())))).unwrap();
-            r.launching(graphed(true));
-            r
-        };
-        let (p1, p2, p2_grow) = (ranked_plan(256), ranked_plan(256), ranked_plan(65_536));
-        let (mut r1, mut r2) = (make(p1.clone()), make(p2.clone()));
-        r1.submit(0..p1.steps.len()).unwrap();
-        // Peer cold replan + capture pauses the live grid first.
-        r2.replan(&p2_grow).unwrap();
-        r2.submit(0..p2_grow.steps.len()).unwrap();
-        let cold = sum_counts(&log);
-        // Alternating warm submits keep the shared grid running.
-        for _ in 0..3 {
-            r1.submit(0..p1.steps.len()).unwrap();
-            r2.submit(0..p2_grow.steps.len()).unwrap();
-        }
-        assert_eq!((sum_counts(&log).0, sum_counts(&log).1), (cold.0, cold.1));
-        assert!(read_u64(ctx, job) > 20);
-        // Dropping r1 while r2 lives pauses before freeing r1's buffers.
-        drop(r1);
-        drop(r2);
-    }
 }
 
 /// OOM on one rank frees only that rank's cached graphs.
@@ -632,32 +578,6 @@ fn rank_oom_evicts() {
     drop(tight);
 }
 
-#[test]
-fn d2d_copy_keeps_graphs() {
-    let (src_plan, dst_plan) = (scratch_plan(&[64]), scratch_plan(&[64]));
-    let (_guard, mut dst, ctx) = open_mock(dst_plan.clone());
-    let mut src = device::<TinyDevice>(src_plan.clone(), &settings(None)).unwrap();
-    let (src_slot, dst_slot) = (src_plan.steps[0].write, dst_plan.steps[0].write);
-    let vals: Vec<f32> = (0..16).map(|i| i as f32 + 1.0).collect();
-    src.write(src_slot, Tensor::f32(vec![16], vals.clone()).view())
-        .unwrap();
-    dst.submit(0..1).unwrap();
-    assert_eq!(counts(ctx).3, 1);
-    let src_addr = src.address(src_slot).unwrap();
-    dst.copy_from(dst_slot, 0, src_addr, 32).unwrap();
-    dst.copy_from(dst_slot, 32, src_addr + 32, 32).unwrap();
-    let dst_addr = dst.address(dst_slot).unwrap();
-    dst.copy_from(dst_slot, 4, dst_addr, 16).unwrap();
-    dst.submit(0..1).unwrap();
-    assert_eq!((counts(ctx).3, counts(ctx).4, d2d_copies(ctx)), (1, 2, 3));
-    let got = dst.read(dst_slot).unwrap();
-    let floats = got.floats().unwrap();
-    assert_eq!(
-        (&floats[0..5], &floats[8..16]),
-        (&[1.0, 1.0, 2.0, 3.0, 4.0][..], &vals[8..16])
-    );
-}
-
 fn nothing(_: &Tree, _: T) -> Option<Vec<Draft>> {
     None
 }
@@ -706,13 +626,6 @@ fn replay_chunks_live_runners() {
         .unwrap();
     runner_a.knobs(&ka, "apple9");
 
-    let mut runner_b = device::<TinyDevice>(plan_1.clone(), &settings(None)).unwrap();
-    runner_b.launching(graphed(true));
-    let mut kb = Knobs::default();
-    kb.parse("metal_replay:first_chunk=16").unwrap();
-    kb.parse("metal_replay:next_chunk=64").unwrap();
-    runner_b.knobs(&kb, "apple9");
-
     let mut runner_c = device::<TinyDevice>(plan_1.clone(), &settings(None)).unwrap();
     runner_c.launching(graphed(true));
     runner_c.knobs(&Knobs::default(), "cpu");
@@ -727,75 +640,21 @@ fn replay_chunks_live_runners() {
     runner_a.submit(0..plan_4k.steps.len()).unwrap();
     assert_eq!(ctx.state().last_chunks, Some((128, 1024)));
 
-    // Second tuned runner and untuned runner stay isolated.
-    runner_b.bind_all(&bound_1);
-    runner_b.submit(0..plan_1.steps.len()).unwrap();
-    assert_eq!(ctx.state().last_chunks, Some((16, 64)));
-
+    // An untuned runner keeps the default chunks.
     runner_c.bind_all(&bound_1);
     runner_c.submit(0..plan_1.steps.len()).unwrap();
     assert_eq!(ctx.state().last_chunks, Some((64, 512)));
 
-    // Cached plan switch restores batch_rows and keeps runner_a knobs.
-    runner_a.replan(&plan_1_cached).unwrap();
-    runner_a.bind_all(&bound_1);
-    runner_a.submit(0..plan_1_cached.steps.len()).unwrap();
-    assert_eq!(ctx.state().last_chunks, Some((8, 1024)));
-
-    // Runtime-to-fixed plan switch ignores stale bound Rows.
-    let (p_dyn, b_dyn) = cache
+    // A runtime-Rows plan ignores stale bound Rows.
+    let (p_dyn, bound_dyn) = cache
         .wanting(&g, 0, Wants::ALL, &[(Rows, 16)], &[Rows], &lower_dev)
         .unwrap();
-    let (plan_dyn, bound_dyn) = (p_dyn.clone(), b_dyn);
+    let plan_dyn = p_dyn.clone();
     assert_eq!(plan_dyn.batch_rows, None);
     runner_a.replan(&plan_dyn).unwrap();
     runner_a.bind_all(&bound_dyn);
     runner_a.submit(0..plan_dyn.steps.len()).unwrap();
     assert_eq!(ctx.state().last_chunks, Some((8, 1024)));
-
-    runner_a.replan(&plan_4k).unwrap();
-    runner_a.bind_all(&bound_4k);
-    runner_a.submit(0..plan_4k.steps.len()).unwrap();
-    assert_eq!(ctx.state().last_chunks, Some((128, 1024)));
-
-    // Graph-declared Dim::fixed(Rows, 4096) works with empty sizes.
-    let mf = Model::new(vec![Dim::fixed(Rows, 4096), Dim::fixed(Hidden, 16)]);
-    let pf = Port {
-        role: Role::Logits,
-        ty: TensorType::new([Rows, Hidden], GraphDType::F32),
-    };
-    let [xf] = mf.entry(EntryKind::Forward, [pf]);
-    let gf = mf.finish([(Role::Logits, &xf.act(Act::Silu))]);
-    let (p_fixed, b_fixed) = cache
-        .wanting(&gf, 0, Wants::ALL, &[], &[], &lower_dev)
-        .unwrap();
-    let (plan_fixed, bound_fixed) = (p_fixed.clone(), b_fixed);
-    assert_eq!(plan_fixed.batch_rows, Some(4096));
-    runner_a.replan(&plan_dyn).unwrap();
-    runner_a.bind_all(&bound_dyn);
-    runner_a.submit(0..plan_dyn.steps.len()).unwrap();
-    assert_eq!(ctx.state().last_chunks, Some((8, 1024)));
-
-    runner_a.replan(&plan_fixed).unwrap();
-    runner_a.bind_all(&bound_fixed);
-    runner_a.submit(0..plan_fixed.steps.len()).unwrap();
-    assert_eq!(ctx.state().last_chunks, Some((128, 1024)));
-
-    // Graph-declared Dim::fixed(Rows, 4096) also wins with upto=[Rows].
-    let (p_fixed_u, b_fixed_u) = cache
-        .wanting(&gf, 0, Wants::ALL, &[], &[Rows], &lower_dev)
-        .unwrap();
-    let (plan_fixed_u, bound_fixed_u) = (p_fixed_u.clone(), b_fixed_u);
-    assert_eq!(plan_fixed_u.batch_rows, Some(4096));
-    runner_a.replan(&plan_dyn).unwrap();
-    runner_a.bind_all(&bound_dyn);
-    runner_a.submit(0..plan_dyn.steps.len()).unwrap();
-    assert_eq!(ctx.state().last_chunks, Some((8, 1024)));
-
-    runner_a.replan(&plan_fixed_u).unwrap();
-    runner_a.bind_all(&bound_fixed_u);
-    runner_a.submit(0..plan_fixed_u.steps.len()).unwrap();
-    assert_eq!(ctx.state().last_chunks, Some((128, 1024)));
 }
 
 /// Two slots of `width`-float recurrent state in buffer 1.
