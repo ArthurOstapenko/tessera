@@ -330,7 +330,7 @@ TESSERA_FN void cmx_128_run(const float* __restrict__ xpre, const u8* __restrict
     u32 nb = (n + 127u) >> 7u, mb = (m + 127u) >> 7u, ob = SPLIT ? (blockIdx.x % nb) : blockIdx.x, p = SPLIT ? (blockIdx.x / nb) : 0u;
     if (ob >= nb || p >= ks || blockIdx.y >= mb) return;
     u32 bx = ob, by = blockIdx.y;
-    if constexpr (!SPLIT) matmul::swizzle(nb, mb, ob, blockIdx.y, bx, by);
+    matmul::swizzle(nb, mb, ob, blockIdx.y, bx, by);
     cmx_128_tile<EPI, SPLIT>(sm, xpre, w, other, bias_p, out, m, n, k, mode, by, bx, p, ks);
 }
 template <u32 COUNT, bool SPLIT>
@@ -340,7 +340,7 @@ TESSERA_FN void cmx_128_multi_run(const float* __restrict__ xpre, const u8* __re
     u32 nb = nb0 + nb1 + nb2, mb = (m + 127u) >> 7u, ob = SPLIT ? (blockIdx.x % nb) : blockIdx.x, p = SPLIT ? (blockIdx.x / nb) : 0u;
     if (ob >= nb || p >= ks || blockIdx.y >= mb) return;
     u32 bx = ob, by = blockIdx.y;
-    if constexpr (!SPLIT) matmul::swizzle(nb, mb, ob, blockIdx.y, bx, by);
+    matmul::swizzle(nb, mb, ob, blockIdx.y, bx, by);
     const u8* w;
     mma::y_t* out;
     u32 n, lbx;
@@ -372,7 +372,7 @@ TESSERA_FN void cmx_multi_reduce_run(const float* __restrict__ part, mma::y_t* _
     u64 off = u64(row) * n + lcol, mn = u64(m) * n;
     float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     for (u32 p = 0u; p < ks; p++) {
-        float4 s = *reinterpret_cast<const float4*>(base + u64(p) * mn + off);
+        float4 s = __ldcs(reinterpret_cast<const float4*>(base + u64(p) * mn + off));
         acc.x += s.x; acc.y += s.y; acc.z += s.z; acc.w += s.w;
     }
     prefill_st_cs4(dst + off, acc);

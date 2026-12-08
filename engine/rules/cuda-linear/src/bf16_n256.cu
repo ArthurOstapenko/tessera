@@ -162,7 +162,7 @@ TESSERA_FN void cbf_reduce_run(
     u64 off = u64(row) * n + col, mn = u64(m) * n;
     float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     for (u32 p = 0u; p < ks; p++) {
-        float4 s = *reinterpret_cast<const float4*>(part + u64(p) * mn + off);
+        float4 s = __ldcs(reinterpret_cast<const float4*>(part + u64(p) * mn + off));
         acc.x += s.x; acc.y += s.y; acc.z += s.z; acc.w += s.w;
     }
     if constexpr (OUT_MODE == 0u) {

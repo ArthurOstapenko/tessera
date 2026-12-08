@@ -41,6 +41,15 @@ TESSERA_FN void prefill_mma_mx8(
           "r"(sa), "h"(z), "h"(z), "r"(sb), "h"(bb), "h"(z));
 }
 #endif
+TESSERA_FN void prefill_st_l2_4(mma::y_t* p, float4 v) {
+#if defined(Y_BF16)
+    u32 lo = mma::f32x2_to_bf16x2(v.x, v.y);
+    u32 hi = mma::f32x2_to_bf16x2(v.z, v.w);
+    *reinterpret_cast<uint2*>(p) = make_uint2(lo, hi);
+#else
+    *reinterpret_cast<float4*>(p) = v;
+#endif
+}
 TESSERA_FN void prefill_st_cs4(mma::y_t* p, float4 v) {
 #if defined(Y_BF16)
     u32 lo = mma::f32x2_to_bf16x2(v.x, v.y);
@@ -111,7 +120,9 @@ TESSERA_FN void prefill_store_2pass(
             if (row < m && col < n) {
                 float4 v = *reinterpret_cast<const float4*>(&out_sm[sr + dr][sc4]);
                 u64 off = u64(SPLIT ? (p * m + row) : row) * n + col;
-                if constexpr (SPLIT || OUT_MODE == 0u) {
+                if constexpr (SPLIT) {
+                    prefill_st_l2_4(out + off, v);
+                } else if constexpr (OUT_MODE == 0u) {
                     prefill_st_cs4(out + off, v);
                 } else if constexpr (OUT_MODE == 1u) {
                     v.x = epi::apply(v.x, EPI_SIGMOID, 0.0f);
