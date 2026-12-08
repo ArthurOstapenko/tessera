@@ -1,4 +1,4 @@
-// RDNA 4 vectorized INT4, Q4_0, and MXFP8 GEMV kernels.
+// RDNA 3/3.5/4 vectorized INT4, Q4_0, and MXFP8 GEMV kernels.
 
 #include <tessera/1/core>
 #include "common.cuh"

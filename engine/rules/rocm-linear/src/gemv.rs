@@ -1,4 +1,4 @@
-//! RDNA 4 vectorized INT4, Q4_0, and MXFP8 decode GEMV.
+//! RDNA 3/3.5/4 vectorized INT4, Q4_0, and MXFP8 decode GEMV.
 
 use crate::{plan_target, rocm_source};
 use tessera_device::{f32_only, rocm_rule};
@@ -94,7 +94,7 @@ fn spec(form: G12Form, shape: G12Shape, n: usize) -> G12Spec {
     }
 }
 
-/// RDNA 4 streaming decode GEMV kernel.
+/// RDNA 3/3.5/4 streaming decode GEMV kernel.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = self.spec().name,
@@ -187,7 +187,7 @@ fn pick_shape(n: usize, k: usize) -> G12Shape {
 }
 
 fn check_gemv_g12(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
-    if !tree.chip.starts_with("gfx12") {
+    if !tree.chip.starts_with("gfx11") && !tree.chip.starts_with("gfx12") {
         return None;
     }
     let (mat, mode, a, b, other) = gemv_epi(tree, at)?;

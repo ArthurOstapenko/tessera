@@ -522,7 +522,9 @@ fn rocm_kind(
         return Some(Err("rocm_gemv requires f32 io and leaf weight".into()));
     }
     let w_form = tree.node(w).form.name();
-    if tree.chip.starts_with("gfx12") && matches!(w_form, "int4_g32" | "q4_0" | "mxfp8") {
+    if (tree.chip.starts_with("gfx11") || tree.chip.starts_with("gfx12"))
+        && matches!(w_form, "int4_g32" | "q4_0" | "mxfp8")
+    {
         return None;
     }
     let tune = RocmBf16Tune::at(&tree.knobs, crate::plan_target(tree, 1));

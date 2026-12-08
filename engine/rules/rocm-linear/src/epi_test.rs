@@ -165,7 +165,7 @@ fn rocm_epi_gpu_parity() {
         }
         check_epi_gpu(&g, bf16_pins(), m, &shapes, 0.99999, &mut env);
     }
-    if platform.arch.starts_with("gfx12") {
+    if platform.arch.starts_with("gfx11") || platform.arch.starts_with("gfx12") {
         let mxfp8 = Pins::all(named("mxfp8").unwrap());
         let dev_mx = Device::default().on(platform.clone()).pinned(mxfp8.clone());
         for (k, n, mul) in [
@@ -205,7 +205,7 @@ fn rocm_bf16_wmma_selection() {
     let int4 = tessera_lower::form::named("int4_g32").unwrap();
     let int4_dev = dev.pinned(Pins::default().pin("w", int4));
     for (k, n, m, want_entry) in [
-        (2304u64, 2304u64, 1u64, "rocm_gemv_int4"),
+        (2304u64, 2304u64, 1u64, "rocm_g12_int4_r4"),
         (2304, 2304, 8, "rocm_mm_int4_r16_sk"),
         (2304, 3072, 32, "rocm_mm_int4_r32_sk"),
         (2304, 200058, 32, "rocm_mm_int4_r32"),
@@ -332,32 +332,34 @@ fn rocm_rdna4_selection() {
             );
         }
     }
-    for (fname, k, n, want) in [
-        ("int4_g32", 4096u64, 128u64, "rocm_g12_int4_narrow"),
-        ("int4_g32", 5120, 2048, "rocm_g12_int4_r2"),
-        ("int4_g32", 5120, 12288, "rocm_g12_int4_r4"),
-        ("int4_g32", 17408, 5120, "rocm_g12_int4"),
-        ("q4_0", 4096, 2048, "rocm_g12_q40_r2"),
-        ("mxfp8", 4096, 128, "rocm_g12_mxfp8_narrow"),
-        ("mxfp8", 5120, 2048, "rocm_g12_mxfp8_r2"),
-        ("mxfp8", 4096, 4096, "rocm_g12_mxfp8_r4"),
-        ("mxfp8", 17408, 5120, "rocm_g12_mxfp8"),
-    ] {
-        let dev = Device::default()
-            .on(rdna4.clone())
-            .pinned(Pins::all(named(fname).unwrap()));
-        let plan = lower(&linear(&rows, k, n), 0, &[(Rows, 1)], &dev).unwrap();
-        let kernel = &plan.steps[0].kernel;
-        let Source::Fixed { entry, .. } = kernel.source() else {
-            panic!("{fname} {k}x{n}: not fixed");
-        };
-        assert_eq!(entry, want, "{fname} {k}x{n}");
-        let load = kernel.load(0).expect("gemv load");
-        assert_eq!(load.trip.special, 0.0, "{fname} {k}x{n} special ops");
-        assert_eq!(load.trip.loads, 1.0, "{fname} {k}x{n} load ops");
-        assert!(load.trip.shared > 0.0, "{fname} {k}x{n} shared ops");
-        if fname == "mxfp8" {
-            assert!(load.trip.e4m3 > 0.0, "{fname} {k}x{n} e4m3 ops");
+    for plat in [rdna4.clone(), rdna3_platform()] {
+        for (fname, k, n, want) in [
+            ("int4_g32", 4096u64, 128u64, "rocm_g12_int4_narrow"),
+            ("int4_g32", 5120, 2048, "rocm_g12_int4_r2"),
+            ("int4_g32", 5120, 12288, "rocm_g12_int4_r4"),
+            ("int4_g32", 17408, 5120, "rocm_g12_int4"),
+            ("q4_0", 4096, 2048, "rocm_g12_q40_r2"),
+            ("mxfp8", 4096, 128, "rocm_g12_mxfp8_narrow"),
+            ("mxfp8", 5120, 2048, "rocm_g12_mxfp8_r2"),
+            ("mxfp8", 4096, 4096, "rocm_g12_mxfp8_r4"),
+            ("mxfp8", 17408, 5120, "rocm_g12_mxfp8"),
+        ] {
+            let dev = Device::default()
+                .on(plat.clone())
+                .pinned(Pins::all(named(fname).unwrap()));
+            let plan = lower(&linear(&rows, k, n), 0, &[(Rows, 1)], &dev).unwrap();
+            let kernel = &plan.steps[0].kernel;
+            let Source::Fixed { entry, .. } = kernel.source() else {
+                panic!("{fname} {k}x{n}: not fixed");
+            };
+            assert_eq!(entry, want, "{fname} {k}x{n}");
+            let load = kernel.load(0).expect("gemv load");
+            assert_eq!(load.trip.special, 0.0, "{fname} {k}x{n} special ops");
+            assert_eq!(load.trip.loads, 1.0, "{fname} {k}x{n} load ops");
+            assert!(load.trip.shared > 0.0, "{fname} {k}x{n} shared ops");
+            if fname == "mxfp8" {
+                assert!(load.trip.e4m3 > 0.0, "{fname} {k}x{n} e4m3 ops");
+            }
         }
     }
     let mxfp8 = named("mxfp8").unwrap();
