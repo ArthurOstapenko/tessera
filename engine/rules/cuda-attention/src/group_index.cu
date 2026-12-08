@@ -38,9 +38,7 @@ static __device__ __forceinline__ void gi_store_f(void* p, u64 idx, float v, u32
         static_cast<u8*>(p)[idx] = prim::to_e4m3(v);
 #endif
     } else if (fmt == 1u) {
-        u32 bits;
-        asm("cvt.rn.bf16x2.f32 %0, %1, %1;" : "=r"(bits) : "f"(v));
-        static_cast<u16*>(p)[idx] = u16(bits & 0xFFFFu);
+        static_cast<u16*>(p)[idx] = prim::to_bf16(v);
     } else {
         static_cast<float*>(p)[idx] = v;
     }

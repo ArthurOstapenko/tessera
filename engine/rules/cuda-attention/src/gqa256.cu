@@ -8,7 +8,11 @@
 #define GQA256_MIN_BLOCKS 2
 #endif
 #ifndef GQA256_FP8_MIN_BLOCKS
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
+#define GQA256_FP8_MIN_BLOCKS 2
+#else
 #define GQA256_FP8_MIN_BLOCKS 3
+#endif
 #endif
 #ifndef GQA256_REDUCE_MIN_BLOCKS
 #define GQA256_REDUCE_MIN_BLOCKS 4
@@ -50,6 +54,26 @@ static __device__ __forceinline__ float gqa_exp2(float x) {
     float r;
     asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
     return r;
+}
+
+static __device__ __forceinline__ u32 gqa_pack_p(float lo, float hi) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    return attn_pack2<true>(lo * 32768.0f, hi * 32768.0f);
+#else
+    return attn_pack2<true>(lo, hi);
+#endif
+}
+
+static __device__ __forceinline__ void gqa_unscale_acc(float acc[4][4]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+#pragma unroll
+    for (u32 nt = 0u; nt < 4u; nt++) {
+        acc[nt][0] *= (1.0f / 32768.0f); acc[nt][1] *= (1.0f / 32768.0f);
+        acc[nt][2] *= (1.0f / 32768.0f); acc[nt][3] *= (1.0f / 32768.0f);
+    }
+#else
+    (void)acc;
+#endif
 }
 
 static __device__ __forceinline__ float gqa_fmax(float a, float b) {
@@ -277,18 +301,15 @@ static __device__ __forceinline__ void gqa_fp8_softmax_row(
     float om = sm.m[tk], nm = gqa_fmax(om, tmax);
     float p0 = (FULL || ok0) ? gqa_exp2(x0 - nm) : 0.0f;
     float p1 = (FULL || ok1) ? gqa_exp2(x1 - nm) : 0.0f;
-    sm.p16[tk][l16] = attn_pack2<true>(p0, p1);
+    sm.p16[tk][l16] = gqa_pack_p(p0, p1);
     float ps = p0 + p1;
     ps += __shfl_xor_sync(0xFFFFFFFFu, ps, 1u);
     ps += __shfl_xor_sync(0xFFFFFFFFu, ps, 2u);
     ps += __shfl_xor_sync(0xFFFFFFFFu, ps, 4u);
     ps += __shfl_xor_sync(0xFFFFFFFFu, ps, 8u);
     if (l16 == 0u) {
-        float ol = sm.l[tk];
-        float alpha = (ol != 0.0f) ? gqa_exp2(om - nm) : 0.0f;
-        sm.m[tk] = nm;
-        sm.l[tk] = ol * alpha + ps;
-        sm.corr[tk] = alpha;
+        float ol = sm.l[tk], alpha = (ol != 0.0f) ? gqa_exp2(om - nm) : 0.0f;
+        sm.m[tk] = nm; sm.l[tk] = ol * alpha + ps; sm.corr[tk] = alpha;
     }
 }
 
@@ -337,16 +358,8 @@ static __device__ __forceinline__ void gqa256_fp8_body(
     if (p_end > picks) p_end = picks;
     u32 total_tiles = (p_end > p_begin) ? ((p_end - p_begin + 31u) >> 5u) : 0u;
     if (tid == 0u) {
-        sm.row = row;
-        sm.h0 = h0;
-        sm.nh = nh;
-        sm.slot = slot;
-        sm.kv_head = kv_head;
-        sm.from = from;
-        sm.to = to;
-        sm.p_begin = p_begin;
-        sm.p_end = p_end;
-        sm.total_tiles = total_tiles;
+        sm.row = row; sm.h0 = h0; sm.nh = nh; sm.slot = slot; sm.kv_head = kv_head;
+        sm.from = from; sm.to = to; sm.p_begin = p_begin; sm.p_end = p_end; sm.total_tiles = total_tiles;
     }
     if (tid < 16u) {
         float neg_inf = attn_neg_inf();
@@ -392,41 +405,25 @@ static __device__ __forceinline__ void gqa256_fp8_body(
         u32 dc = ks << 2u;
         uint2 a0 = v0 ? attn_load_pack4_bf16(qp0 + dc) : make_uint2(0u, 0u);
         uint2 a1 = v1 ? attn_load_pack4_bf16(qp1 + dc) : make_uint2(0u, 0u);
-        qf[ks][0] = a0.x;
-        qf[ks][1] = a1.x;
-        qf[ks][2] = a0.y;
-        qf[ks][3] = a1.y;
+        qf[ks][0] = a0.x; qf[ks][1] = a1.x; qf[ks][2] = a0.y; qf[ks][3] = a1.y;
     }
     prim::block_sync();
 
-    u32 t_cur = 0u;
-    u32 n_tiles = sm.total_tiles;
-    u32 resolved_end = (n_tiles < 8u) ? n_tiles : 8u;
+    u32 t_cur = 0u, n_tiles = sm.total_tiles, resolved_end = (n_tiles < 8u) ? n_tiles : 8u;
     while (t_cur < n_tiles) {
         if (t_cur >= resolved_end) {
             prim::block_sync();
             u32 ds = (t_cur + warp) & 7u;
             if (t_cur + warp < n_tiles) {
-                u32 p_end_l = sm.p_end;
-                u32 p = sm.p_begin + ((t_cur + warp) << 5u) + lane;
+                u32 p_end_l = sm.p_end, p = sm.p_begin + ((t_cur + warp) << 5u) + lane;
                 u32 c = (p < p_end_l) ? __ldg(ids + u64(sm.row) * picks + p) : 0xFFFFFFFFu;
-                bool ok = (p < p_end_l) && (c >= sm.from) && (c < sm.to);
+                bool ok = (p < p_end_l) && (c >= sm.from) && (c < sm.to), ih = false;
                 u32 vm = __ballot_sync(0xFFFFFFFFu, ok);
-                bool ih = false;
-                u64 off = ok
-                    ? ((kv_row_tier(page_table, sm.slot, c, context, page_shift, ih) * kv_heads
-                        + sm.kv_head) * ROW_BYTES)
-                    : 0ull;
+                u64 off = ok ? ((kv_row_tier(page_table, sm.slot, c, context, page_shift, ih) * kv_heads + sm.kv_head) * ROW_BYTES) : 0ull;
                 u32 hm = __ballot_sync(0xFFFFFFFFu, ih);
                 sm.row_off[ds][lane] = off;
-                if (lane == 0u) {
-                    sm.vmask[ds] = vm;
-                    sm.host_mask[ds] = hm;
-                }
-            } else if (lane == 0u) {
-                sm.vmask[ds] = 0u;
-                sm.host_mask[ds] = 0u;
-            }
+                if (lane == 0u) { sm.vmask[ds] = vm; sm.host_mask[ds] = hm; }
+            } else if (lane == 0u) { sm.vmask[ds] = 0u; sm.host_mask[ds] = 0u; }
             resolved_end = t_cur + 8u;
             prim::block_sync();
         }
@@ -644,6 +641,7 @@ static __device__ __forceinline__ void gqa256_fp8_body(
         hmask = next_hmask;
     }
     u32 nh_out = sm.nh;
+    gqa_unscale_acc(acc);
     if (splits > 1u && tid < nh_out) sm.m[tid] *= LN2;
     attn_store_partials<4u, 256u, 260u>(
         part, acc, sm.m, sm.l, sm.row, heads, sm.h0, nh_out, split, splits, warp << 5u, g, t, tid);
@@ -797,7 +795,7 @@ static __device__ __forceinline__ void gqa256_attend_body(
         float cv = (ol > 0.0f) ? __expf(om - nm) : 0.0f;
         float pv = ok ? __expf(sc - nm) : 0.0f;
         float pvn = __shfl_xor_sync(0xFFFFFFFFu, pv, 1u);
-        if ((c & 1u) == 0u) sm.p16[h][c >> 1u] = attn_pack2<USE_BF16>(pv, pvn);
+        if ((c & 1u) == 0u) sm.p16[h][c >> 1u] = gqa_pack_p(pv, pvn);
         float ps = pv;
         ps += __shfl_xor_sync(0xFFFFFFFFu, ps, 1u);
         ps += __shfl_xor_sync(0xFFFFFFFFu, ps, 2u);
@@ -848,6 +846,7 @@ static __device__ __forceinline__ void gqa256_attend_body(
         p_cur = p_next;
         vmask = next_mask;
     }
+    gqa_unscale_acc(o);
     attn_store_partials<4u, 256u, 260u>(
         part, o, sm.m, sm.l, row, heads, h0, nh, split, splits, d_base, g, t, tid);
 }

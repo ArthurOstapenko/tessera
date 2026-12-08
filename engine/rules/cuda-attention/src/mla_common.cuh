@@ -34,7 +34,7 @@ static __device__ __forceinline__ void attn_unpack_fp8(uint4 r, u32* d) {
 
 template <bool BF16>
 static __device__ __forceinline__ u32 attn_pack2(float lo, float hi) {
-    if constexpr (BF16) { u32 o; asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(o) : "f"(lo), "f"(hi)); return o; }
+    if constexpr (BF16) return prim::to_bf16x2(lo, hi);
     return mma::f32x2_to_f16x2(lo, hi);
 }
 
@@ -76,10 +76,8 @@ static __device__ __forceinline__ uint2 attn_load_pack4_bf16(const mma::x_t* p) 
 
 template <bool BF16>
 static __device__ __forceinline__ void attn_mma(float d[4], const u32 a[4], const u32 b[2]) {
-    if constexpr (BF16) {
-        asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-            : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
-    } else { mma::mma_m16n8k16(d, a, b); }
+    if constexpr (BF16) { mma::mma_bf16_m16n8k16(d, a, b); }
+    else { mma::mma_m16n8k16(d, a, b); }
 }
 
 template <u32 NT, u32 WIDTH, u32 STRIDE>
@@ -134,45 +132,48 @@ static __device__ __forceinline__ void attn_store_empty(
 }
 
 static __device__ __forceinline__ void attn_ldm_x2(u32 d[2], const void* s) {
-    u32 a = u32(__cvta_generic_to_shared(s));
-    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
-                 : "=r"(d[0]), "=r"(d[1]) : "r"(a));
+    mma::ldmatrix_x2(d, s);
 }
 
 static __device__ __forceinline__ void attn_ldm_x4(u32 d[4], const void* s) {
-    u32 a = u32(__cvta_generic_to_shared(s));
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                 : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]) : "r"(a));
+    mma::ldmatrix_x4(d, s);
 }
 
 static __device__ __forceinline__ void attn_ldm_x2_t(u32 d[2], const void* s) {
-    u32 a = u32(__cvta_generic_to_shared(s));
-    asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];\n"
-                 : "=r"(d[0]), "=r"(d[1]) : "r"(a));
+    mma::ldmatrix_x2_trans(d, s);
 }
 
 static __device__ __forceinline__ void attn_ldm_x4_t(u32 d[4], const void* s) {
-    u32 a = u32(__cvta_generic_to_shared(s));
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                 : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]) : "r"(a));
+    mma::ldmatrix_x4_trans(d, s);
 }
 
 static __device__ __forceinline__ void attn_cp_async16(void* dst, const void* src, u32 bytes) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     u32 a = u32(__cvta_generic_to_shared(dst));
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
                  :: "r"(a), "l"(src), "r"(bytes) : "memory");
+#else
+    *reinterpret_cast<uint4*>(dst) =
+        (bytes != 0u) ? *reinterpret_cast<const uint4*>(src) : make_uint4(0u, 0u, 0u, 0u);
+#endif
 }
 
 static __device__ __forceinline__ void attn_cp_commit() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
 }
 
 static __device__ __forceinline__ void attn_cp_wait1() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+#endif
 }
 
 static __device__ __forceinline__ void attn_cp_wait0() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+#endif
 }
 
 static __device__ __forceinline__ u32 mla_pick_id(

@@ -265,7 +265,7 @@ struct FlashSunk(SunkSpec);
 fn pf_needs(s: &SunkSpec) -> Needs {
     if s.cuda {
         return Needs {
-            bf16_tile: true,
+            fp16_tile: true,
             mxfp8_tile: s.fp8_mma,
             ..needs(Backend::Cuda, s.smem(), THREADS)
         };

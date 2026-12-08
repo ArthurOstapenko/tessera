@@ -42,7 +42,7 @@ kernel_file! {
     accepts = hc_di_accepts,
     emits = hc_di_emits,
     emits_at = hc_di_emits_at,
-    needs = Needs { bf16_tile: true, ..needs(Backend::Cuda, DOWN_INJ_SMEM, THREADS) },
+    needs = Needs { fp16_tile: true, ..needs(Backend::Cuda, DOWN_INJ_SMEM, THREADS) },
     source = PORT.source(
         self.tune,
         if flag_bf16(self.flags, 0) {

@@ -112,7 +112,8 @@
     "calls": [],
     "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
-    "want": {"decline": "fast_gqa256_f32_attend"}
+    "want": {"kernel": "fast_gqa256_f32_attend"},
+    "tol": {"abs": 0.02, "peak": 0.0}
   },
   {
     "name": "parity_bf16_io_paged16",

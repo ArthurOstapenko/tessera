@@ -164,11 +164,12 @@ fn sort_source(entry: &'static str, def: &'static str, min_blocks: Option<u32>) 
     tessera_device::cuda_source_with(cuda_source(), entry, defs)
 }
 
-fn picked_bm(tune: Tune<'_>, rows: usize, count: usize) -> usize {
+fn picked_bm(tune: Tune<'_>, chip: &str, rows: usize, count: usize) -> usize {
     match (tune.bm(), tune.bm128_rows_per_expert()) {
         (Some(v), _) if v >= TILE => TILE,
         (Some(_), _) => BM_SMALL,
         (None, Some(r)) if rows < count.saturating_mul(r) => BM_SMALL,
+        (None, None) if chip == "sm_70" => BM_SMALL,
         (None, _) => TILE,
     }
 }
@@ -606,7 +607,7 @@ fn build_drafts(
     );
     let u = |v: Option<usize>| v.map(|x| x as u32);
     let sort_blocks = tune.sort_blocks();
-    let tile_m = picked_bm(tune, site.rows, site.count);
+    let tile_m = picked_bm(tune, &tree.chip, site.rows, site.count);
     let max_tiles = site.count + site.rows.div_ceil(tile_m);
     let hist = SortHist {
         rows: site.rows,

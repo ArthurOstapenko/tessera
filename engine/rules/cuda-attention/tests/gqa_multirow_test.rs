@@ -69,7 +69,7 @@ fn cuda_live() -> Option<(Settings, Platform)> {
     )
     .unwrap();
     let platform = open(probe, &settings).unwrap().platform();
-    platform.bf16_tile()?;
+    platform.fp16_tile()?;
     Some((settings, platform))
 }
 

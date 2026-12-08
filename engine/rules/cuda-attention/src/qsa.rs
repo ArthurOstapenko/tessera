@@ -357,7 +357,7 @@ fn qbatch_source(k: &FastQsaBatch) -> Source {
 
 fn qbatch_needs(k: &FastQsaBatch) -> Needs {
     Needs {
-        bf16_tile: k.tc_bf16,
+        fp16_tile: k.tc_bf16,
         ..needs(
             if k.rocm { Backend::Rocm } else { Backend::Cuda },
             QSA_BATCH_SMEM,

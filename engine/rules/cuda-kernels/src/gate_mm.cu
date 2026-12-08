@@ -1,6 +1,7 @@
 // CUDA fused low-rank gate, blend and RMS norm kernels.
 
 #include <tessera/1/core>
+#include <tessera/1/mma>
 
 using namespace tessera;
 
@@ -17,17 +18,24 @@ TESSERA_FN float4 cuda_gate_weight4(const u8* w, u32 idx4, u32 w_bf16) {
     return *reinterpret_cast<const float4*>(reinterpret_cast<const float*>(w) + idx4);
 }
 
-TESSERA_FN void gate_mma_bf16(float d[4], const u32 a[4], const u32 b[2]) {
+TESSERA_FN u32 gate_pack_mma(float lo, float hi) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+    return mma::f32x2_to_bf16x2(lo, hi);
 #else
-    (void)d;
-    (void)a;
-    (void)b;
+    return prim::to_fp16x2(lo, hi);
 #endif
+}
+
+TESSERA_FN u32 gate_ld_w2(const u16* p) {
+    u32 raw = *reinterpret_cast<const u32*>(p);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    return raw;
+#else
+    return mma::bf16x2_to_f16x2(raw);
+#endif
+}
+TESSERA_FN void gate_mma_bf16(float d[4], const u32 a[4], const u32 b[2]) {
+    mma::mma_staged_m16n8k16(d, a, b);
 }
 
 TESSERA_FN float gate_tanh(float x) {
@@ -69,33 +77,17 @@ TESSERA_FN void gate_store_f4_cs(float* p, float4 v) {
 
 template <u32 KS>
 TESSERA_FN void cuda_gate_mm_norm_body(
-    const float* __restrict__ h,
-    const float* __restrict__ m,
-    const float* __restrict__ g,
-    const u16* __restrict__ w_fg,
-    const u16* __restrict__ w_mg,
-    const u8* __restrict__ norm_w,
-    float* __restrict__ out,
-    float scale_a,
-    float eps,
-    u32 rows,
-    u32 width,
-    u32 stride_h,
-    u32 off_h,
-    u32 stride_m,
-    u32 off_m,
-    u32 w_bf16) {
+    const float* __restrict__ h, const float* __restrict__ m, const float* __restrict__ g,
+    const u16* __restrict__ w_fg, const u16* __restrict__ w_mg, const u8* __restrict__ norm_w,
+    float* __restrict__ out, float scale_a, float eps, u32 rows, u32 width,
+    u32 stride_h, u32 off_h, u32 stride_m, u32 off_m, u32 w_bf16) {
     constexpr u32 RANK = KS * 16u;
     u32 row0 = blockIdx.x * GATE_MM_WARPS;
     if (row0 >= rows) return;
 
     __shared__ float sm_fg[2][GATE_MM_WARPS][GATE_MM_PITCH];
     __shared__ float sm_mg[2][GATE_MM_WARPS][GATE_MM_PITCH];
-    u32 tid = threadIdx.x;
-    u32 warp = tid >> 5u;
-    u32 lane = tid & 31u;
-    u32 grp = lane >> 2u;
-    u32 l = lane & 3u;
+    u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u, grp = lane >> 2u, l = lane & 3u;
 
     u32 b_frag[KS][2];
     const float* gp =
@@ -106,17 +98,15 @@ TESSERA_FN void cuda_gate_mm_norm_body(
         if (gp != nullptr) {
             float2 v0 = *reinterpret_cast<const float2*>(gp + k0);
             float2 v1 = *reinterpret_cast<const float2*>(gp + k0 + 8u);
-            b_frag[ks][0] = prim::to_bf16x2(v0.x, v0.y);
-            b_frag[ks][1] = prim::to_bf16x2(v1.x, v1.y);
+            b_frag[ks][0] = gate_pack_mma(v0.x, v0.y);
+            b_frag[ks][1] = gate_pack_mma(v1.x, v1.y);
         } else {
             b_frag[ks][0] = 0u;
             b_frag[ks][1] = 0u;
         }
     }
 
-    u32 my_r = warp;
-    u32 my_c4 = lane << 2u;
-    u32 abs_r = row0 + my_r;
+    u32 my_r = warp, my_c4 = lane << 2u, abs_r = row0 + my_r;
     bool row_ok = abs_r < rows;
     u64 h_base = u64(abs_r) * stride_h + off_h;
     u64 m_base = u64(abs_r) * stride_m + off_m;
@@ -133,20 +123,19 @@ TESSERA_FN void cuda_gate_mm_norm_body(
             u32 c_local = sub * (GATE_MM_WARPS * 8u) + (warp << 3u);
             u32 wn = c_base + c_local + grp;
             float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-            if (wn < width) {
-                const u16* wf_row = w_fg + u64(wn) * RANK;
-                const u16* wm_row = w_mg + u64(wn) * RANK;
+            const u16* wf_row = (wn < width) ? (w_fg + u64(wn) * RANK) : nullptr;
+            const u16* wm_row = (wn < width) ? (w_mg + u64(wn) * RANK) : nullptr;
 #pragma unroll
-                for (u32 ks = 0u; ks < KS; ks++) {
-                    u32 k0 = (ks << 4u) + (l << 1u);
-                    u32 a[4] = {
-                        *reinterpret_cast<const u32*>(wf_row + k0),
-                        *reinterpret_cast<const u32*>(wm_row + k0),
-                        *reinterpret_cast<const u32*>(wf_row + k0 + 8u),
-                        *reinterpret_cast<const u32*>(wm_row + k0 + 8u),
-                    };
-                    gate_mma_bf16(d, a, b_frag[ks]);
+            for (u32 ks = 0u; ks < KS; ks++) {
+                u32 k0 = (ks << 4u) + (l << 1u);
+                u32 a[4] = {0u, 0u, 0u, 0u};
+                if (wf_row != nullptr) {
+                    a[0] = gate_ld_w2(wf_row + k0);
+                    a[1] = gate_ld_w2(wm_row + k0);
+                    a[2] = gate_ld_w2(wf_row + k0 + 8u);
+                    a[3] = gate_ld_w2(wm_row + k0 + 8u);
                 }
+                gate_mma_bf16(d, a, b_frag[ks]);
             }
             u32 rl = l << 1u;
             if (rl >= GATE_MM_WARPS) continue;

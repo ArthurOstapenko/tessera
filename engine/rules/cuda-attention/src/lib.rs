@@ -264,7 +264,7 @@ fn attend_emits(k: &SplitAttend, form: &dyn Stored) -> bool {
 fn attend_needs(k: &SplitAttend) -> Needs {
     Needs {
         dynamic_shared: k.kind.dynamic_smem(),
-        bf16_tile: true,
+        fp16_tile: true,
         mxfp8_tile: k.entry == MLA_I4_32_ENTRY,
         ..needs(Backend::Cuda, k.kind.smem(), k.threads())
     }
@@ -776,7 +776,7 @@ fn idx_emits(k: &FastIndexer, form: &dyn Stored) -> bool {
 
 fn idx_needs(k: &FastIndexer) -> Needs {
     Needs {
-        bf16_tile: true,
+        fp16_tile: true,
         ..needs(
             Backend::Cuda,
             if k.qt { IDX_QT_SMEM } else { IDX_SMEM },

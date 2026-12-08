@@ -1,21 +1,17 @@
 //! Checks on crafted inputs, outside the JSON case format.
-
 mod common;
-
-use tessera_cuda_kernels as _;
-use tessera_kernels as _;
-use tessera_linear as _;
-use tessera_rocm_kernels as _;
-
 use common::{exec, live_runs, to_f32, typed};
+use tessera_cuda_kernels as _;
 use tessera_gpukit::backend::Backend;
 use tessera_graph::DType;
 use tessera_graph::DimName::Rows;
 use tessera_interp::{Tensor, run};
+use tessera_kernels as _;
+use tessera_linear as _;
 use tessera_lower::form::BF16_FORM;
 use tessera_lower::{Compute, Device, Pins, Plan, Settings, lower};
+use tessera_rocm_kernels as _;
 use tessera_testkit::graphs::{Bias, Gates, Route, route};
-
 fn spec(width: u64, top_k: u64, bf16: bool, bias: Bias, gates: Gates) -> Route {
     let max_rows = if gates == Gates::None { 64 } else { 2048 };
     Route {
@@ -28,7 +24,6 @@ fn spec(width: u64, top_k: u64, bf16: bool, bias: Bias, gates: Gates) -> Route {
         scale: 1.0,
     }
 }
-
 fn device(settings: &Settings, bf16: bool, compute: Compute) -> Device {
     let pins = match bf16 {
         true => Pins::all(BF16_FORM)
@@ -38,7 +33,6 @@ fn device(settings: &Settings, bf16: bool, compute: Compute) -> Device {
     };
     Device::guess(settings).pinned(pins).with_compute(compute)
 }
-
 fn tensor(bf16: bool, shape: Vec<usize>, vals: &[f32]) -> Tensor {
     typed(
         shape,
@@ -46,7 +40,6 @@ fn tensor(bf16: bool, shape: Vec<usize>, vals: &[f32]) -> Tensor {
         vals.to_vec(),
     )
 }
-
 /// Moves input 0 to `shift` bytes into a new buffer.
 fn shift_input(plan: &mut Plan, shift: usize) {
     let buf = plan.buffers.len() as u32;
@@ -58,7 +51,6 @@ fn shift_input(plan: &mut Plan, shift: usize) {
         (loc.buffer, loc.offset) = (buf, shift);
     }
 }
-
 /// Runs `spec` on `scores` and the interpreter. NaN matches NaN.
 fn check(settings: &Settings, spec: &Route, dev: &Device, scores: &[f32], shift: usize) {
     let g = route(spec);
@@ -95,14 +87,12 @@ fn check(settings: &Settings, spec: &Route, dev: &Device, scores: &[f32], shift:
         assert!(w == 0.0 || gi[i] == wi[i], "{spec:?} slot {i}");
     }
 }
-
 fn live() -> Vec<Settings> {
     [Backend::Cuda, Backend::Rocm]
         .into_iter()
         .filter_map(live_runs)
         .collect()
 }
-
 /// Preserves -0.0 sign and wide unit-sum order.
 #[test]
 fn negative_zero_gate() {
@@ -144,7 +134,6 @@ fn negative_zero_gate() {
         );
     }
 }
-
 /// A bf16 bias add rounds a near tie down.
 #[test]
 fn bf16_bias_tie() {
@@ -162,7 +151,6 @@ fn bf16_bias_tie() {
         }
     }
 }
-
 /// Rows with -inf, NaN, inf and signed zeros.
 #[test]
 fn special_rows() {
@@ -211,7 +199,6 @@ fn special_rows() {
         }
     }
 }
-
 /// A bf16 view two bytes past its buffer start.
 #[test]
 fn misaligned_bf16() {
@@ -231,7 +218,6 @@ fn misaligned_bf16() {
         }
     }
 }
-
 /// Gate-down checks on overflow, cancellation and leakage.
 mod gate_down {
     use super::common::{exec, live_platform};
@@ -242,9 +228,7 @@ mod gate_down {
     use tessera_lower::form::{BF16_FORM, named};
     use tessera_lower::{Compute, Device, Pins, Plan, Settings, Site, lower};
     use tessera_testkit::graphs::{GateDown, gate_down};
-
     const RULE: &str = "cuda_gate_down_mxfp8";
-
     fn graph(widths: [u64; 2], rank: u64) -> Graph {
         gate_down(&GateDown {
             widths,
@@ -254,11 +238,9 @@ mod gate_down {
             max_rows: 4096,
         })
     }
-
     fn pins() -> Pins {
         Pins::all(named("mxfp8").expect("mxfp8 form"))
     }
-
     fn live() -> Option<(Settings, Device)> {
         let mx = |d: Device| d.pinned(pins()).with_compute(Compute::Bf16);
         let (settings, platform) = live_platform(Backend::Cuda, |s| {
@@ -274,7 +256,6 @@ mod gate_down {
         let dev = mx(Device::guess(&settings).on(platform));
         Some((settings, dev))
     }
-
     /// An mxfp8 weight of `shape`, zero outside `set`.
     fn sparse(shape: [usize; 2], set: &[(usize, f32)]) -> Tensor {
         let mut raw = vec![0.0f32; shape[0] * shape[1]];
@@ -284,24 +265,19 @@ mod gate_down {
         let mx = named("mxfp8").expect("mxfp8 form");
         Tensor::f32(shape.to_vec(), mx.roundtrip(&raw))
     }
-
     fn fused(plan: &Plan) -> bool {
         plan.steps.iter().any(|s| s.kernel.name() == RULE)
     }
-
     fn out(plan: Plan, w: &Tensor, ins: &[Tensor], settings: &Settings) -> Vec<f32> {
         let got = exec(plan, std::slice::from_ref(w), ins, settings);
         got[0].floats().unwrap().to_vec()
     }
-
     fn row(rows: usize, width: usize, val: f32) -> Tensor {
         Tensor::f32(vec![rows, width], vec![val; rows * width])
     }
-
     fn rel(g: f32, w: f32) -> f32 {
         (g - w).abs() / w.abs().max(1.0)
     }
-
     /// Huge weights and inputs stay finite. Overflowing squares give zero.
     #[test]
     fn extreme_values() {
@@ -329,7 +305,6 @@ mod gate_down {
         let got = out(plan, &half(1.0), &[a, b], &settings);
         assert!(got.iter().all(|&g| g == 0.0));
     }
-
     /// An extreme row or column leaves others bit-exact.
     #[test]
     fn no_leakage() {
@@ -401,7 +376,6 @@ mod gate_down {
             }
         }
     }
-
     /// Outputs of `dev`'s plan and of the unfused plan.
     fn with_parent(g: &Graph, dev: &Device, w: &Tensor, ins: &[Tensor; 2]) -> [Vec<f32>; 2] {
         let (settings, _) = live().expect("a live device");
@@ -411,7 +385,6 @@ mod gate_down {
         assert!(!fused(&parent));
         [out(plan, w, ins, &settings), out(parent, w, ins, &settings)]
     }
-
     /// A declined plan matches its parent and `first` exactly.
     fn declines(g: &Graph, dev: &Device, w: &Tensor, ins: &[Tensor; 2], first: f32) {
         let rows = [(Rows, ins[0].shape[0] as u64)];
@@ -420,7 +393,6 @@ mod gate_down {
         assert_eq!(got[0].to_bits(), want[0].to_bits());
         assert!((got[0] - first).abs() < 1e-4, "{} vs {first}", got[0]);
     }
-
     /// Rows of one huge lane and many large lanes.
     fn overflow_rows(rows: usize, width: usize, lanes: &[usize]) -> Tensor {
         let mut a = vec![0.0f32; rows * width];
@@ -430,7 +402,6 @@ mod gate_down {
         }
         Tensor::f32(vec![rows, width], a)
     }
-
     /// Fused and declined plans match the unfused plan.
     #[test]
     fn parent_parity() {
@@ -483,7 +454,6 @@ mod gate_down {
         declines(&narrow, &site, &w1, &ins1, 0.0);
     }
 }
-
 /// Hyper-connection mix under a per-node compute scope.
 mod hc_mix {
     use super::common::gb10_host;
@@ -492,7 +462,6 @@ mod hc_mix {
     use tessera_lower::form::BF16_FORM;
     use tessera_lower::{Compute, Device, Pins, Recipe, Scoped, Settings, lower};
     use tessera_testkit::graphs::{HcMix, HcPart, hc_mix};
-
     /// `g` with its matmul `which` in a layer region.
     fn scoped(mut g: Graph, which: usize) -> Graph {
         let mut mats = Vec::new();
@@ -512,7 +481,6 @@ mod hc_mix {
         });
         g
     }
-
     /// Exact compute on one matmul rejects its rule.
     #[test]
     fn exact_matmul_rejects() {
@@ -551,7 +519,6 @@ mod hc_mix {
         }
     }
 }
-
 /// Wide top-k on rows with many equal values.
 mod wide_top_k {
     use super::common::{exec, live_runs};
@@ -561,7 +528,6 @@ mod wide_top_k {
     use tessera_lower::{Device, lower};
     use tessera_testkit::Noise;
     use tessera_testkit::graphs::{WideTopK, wide_top_k};
-
     /// Values on a 1/8 grid tie at the threshold.
     #[test]
     fn ties_match() {
@@ -601,7 +567,6 @@ mod wide_top_k {
         }
     }
 }
-
 /// Narrow matmul on exact, extreme and rounding inputs.
 mod narrow {
     use super::common::{exec, live_runs};
@@ -611,7 +576,6 @@ mod narrow {
     use tessera_lower::form::BF16_FORM;
     use tessera_lower::{Device, Pins, Plan, Settings, lower};
     use tessera_testkit::graphs::{Narrow, NarrowEpi, narrow};
-
     fn spec(epi: NarrowEpi) -> Narrow {
         Narrow {
             k: 64,
@@ -623,7 +587,6 @@ mod narrow {
             max_rows: 4096,
         }
     }
-
     fn plan(g: &tessera_graph::Graph, rows: usize, pins: Pins, s: &Settings) -> Plan {
         let plan = lower(g, 0, &[(Rows, rows as u64)], &Device::guess(s).pinned(pins)).unwrap();
         assert!(
@@ -633,12 +596,10 @@ mod narrow {
         );
         plan
     }
-
     fn bf16(v: f32) -> f32 {
         let bits = v.to_bits();
         f32::from_bits(bits.wrapping_add(((bits >> 16) & 1) + 0x7fff) & 0xffff_0000)
     }
-
     /// Fp32 range stays bit-exact. Huge inputs avoid NaN.
     #[test]
     fn exact_range() {
@@ -693,7 +654,6 @@ mod narrow {
             );
         }
     }
-
     /// Bf16 activations round at each stage boundary.
     #[test]
     fn bf16_rounding() {
@@ -733,7 +693,6 @@ mod narrow {
         }
     }
 }
-
 /// Shared MLP pieces on inputs near the f32 limit.
 mod shared_mlp {
     use super::common::{exec, live_runs};
@@ -743,7 +702,6 @@ mod shared_mlp {
     use tessera_lower::form::named;
     use tessera_lower::{Device, Pins, lower};
     use tessera_testkit::graphs::{MlpPart, SharedMlp, shared_mlp};
-
     /// A huge input times a block scale stays finite.
     #[test]
     fn finite_range() {
@@ -815,7 +773,6 @@ mod shared_mlp {
         }
     }
 }
-
 /// Norm gate rounding and range on crafted values.
 mod norm_gate {
     use super::common::{exec, live_runs};
@@ -826,7 +783,6 @@ mod norm_gate {
     use tessera_lower::form::{BF16_FORM, F32_FORM};
     use tessera_lower::{Device, Pins, Settings, lower};
     use tessera_testkit::graphs::{NormGate, norm_gate};
-
     const PROBES: [u32; 8] = [
         0x3f80_8000,
         0x3f81_8000,
@@ -837,7 +793,6 @@ mod norm_gate {
         0xff7f_c000,
         0,
     ];
-
     /// One row through a norm gate of weight `w`.
     fn go(s: &Settings, pins: Pins, eps: f32, ins: [Vec<f32>; 3]) -> Vec<f32> {
         let [w, x, z] = ins;
@@ -859,7 +814,6 @@ mod norm_gate {
         let got = exec(plan, &[Tensor::f32(vec![width], w)], &[row(x), row(z)], s);
         got[0].view().to_f32().unwrap()
     }
-
     /// Bf16 outputs round half to even and saturate.
     #[test]
     fn bf16_rounding() {
@@ -876,7 +830,6 @@ mod norm_gate {
             assert_eq!(g.to_bits(), u32::from(Bf16::from(*w).0) << 16);
         }
     }
-
     /// Huge, tiny, NaN and inf rows follow the norm.
     #[test]
     fn extreme_rows() {

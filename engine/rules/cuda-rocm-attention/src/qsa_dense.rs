@@ -161,7 +161,7 @@ fn qsa_dense_emits(k: &FastQsaDense, form: &dyn Stored) -> bool {
 fn qsa_dense_needs() -> Needs {
     Needs {
         dynamic_shared: QSA_DENSE_SMEM,
-        bf16_tile: true,
+        fp16_tile: true,
         ..needs(Backend::Cuda, 0, QSA_DENSE_THREADS)
     }
 }

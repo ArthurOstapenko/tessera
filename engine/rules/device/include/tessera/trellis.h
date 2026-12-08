@@ -864,7 +864,7 @@ template <u32 K2, u32 BOOK, u32 NT, typename Acc>
 TESSERA_FN void blk_mma_k2(const u32* wtiles, const u32* xb, u32 xts, u32 j, const word_map& wm,
                            Acc* acc) {
     constexpr u32 TW = 4u * K2;
-#pragma unroll
+TESSERA_SM70_U1
     for (u32 u = 0u; u < 8u; u++) {
         u32 fa[4]; decode_tile_k2<K2, BOOK>(wtiles + (u * 8u + j) * TW, wm, fa);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
@@ -884,7 +884,7 @@ template <u32 K, u32 BOOK, u32 NT, typename Acc>
 TESSERA_FN void blk_mma(const u32* wtiles, const u32* xb, u32 xts, u32 j, u32 lane,
                         const word_map& wm, Acc* acc) {
     constexpr u32 TW = 8u * K;
-#pragma unroll
+TESSERA_SM70_U1
     for (u32 u = 0u; u < 8u; u++) {
         u32 raw = (K == 4u || lane < TW) ? wtiles[(u * 8u + j) * TW + lane] : 0u, fa[4];
         decode_word<K, BOOK>(raw, wm, fa);

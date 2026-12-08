@@ -257,7 +257,7 @@ struct FastGroupBatch {
 
 fn gbatch_needs(k: &FastGroupBatch) -> Needs {
     Needs {
-        bf16_tile: k.tc,
+        fp16_tile: k.tc,
         ..needs(Backend::Cuda, if k.tc { QT_SMEM } else { 1088 }, 256)
     }
 }

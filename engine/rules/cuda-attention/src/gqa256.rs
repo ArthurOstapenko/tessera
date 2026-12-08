@@ -210,7 +210,7 @@ fn gqa256_emits(k: &FastGqa256, form: &dyn Stored) -> bool {
 
 fn gqa256_needs(k: &FastGqa256) -> Needs {
     Needs {
-        bf16_tile: !k.exact || k.y_bf16,
+        fp16_tile: !k.exact,
         ..needs(Backend::Cuda, k.smem(), GQA256_THREADS)
     }
 }
@@ -328,11 +328,8 @@ fn gqa256_red_emits(r: &FastGqa256Reduce, form: &dyn Stored) -> bool {
     io_match(r.y_bf16, form)
 }
 
-fn gqa256_red_needs(r: &FastGqa256Reduce) -> Needs {
-    Needs {
-        bf16_tile: r.y_bf16,
-        ..needs(Backend::Cuda, 0, GQA256_REDUCE_THREADS)
-    }
+fn gqa256_red_needs(_: &FastGqa256Reduce) -> Needs {
+    needs(Backend::Cuda, 0, GQA256_REDUCE_THREADS)
 }
 
 fn gqa256_red_source(r: &FastGqa256Reduce) -> Source {

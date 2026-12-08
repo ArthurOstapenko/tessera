@@ -106,6 +106,12 @@ TESSERA_FN u16 f32_to_bf16(float v) {
 }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+#define TESSERA_SM70_U1 _Pragma("unroll 1")
+#else
+#define TESSERA_SM70_U1 _Pragma("unroll")
+#endif
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
 TESSERA_FN u32 sm70_qp_r(u32 lane) { return (lane & 3u) | ((lane & 16u) >> 2u); }
 TESSERA_FN u32 sm70_qp_id(u32 lane) { return (lane >> 2u) & 3u; }
 

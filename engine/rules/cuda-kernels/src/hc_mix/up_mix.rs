@@ -78,7 +78,7 @@ fn hc_up_mix_needs(k: &HcUpMix) -> Needs {
     let backend = if k.rocm { Backend::Rocm } else { Backend::Cuda };
     Needs {
         tile: k.rocm && dec.is_none(),
-        bf16_tile: !k.rocm,
+        fp16_tile: !k.rocm,
         ..needs(backend, smem, THREADS)
     }
 }

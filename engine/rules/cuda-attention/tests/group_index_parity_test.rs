@@ -167,7 +167,7 @@ fn tc_heads32_launch() {
         .find(|s| s.kernel.name() == "fast_group_index")
         .expect("fast_group_index");
     assert_eq!(batch.kernel.sizes(), &[128, 2048, 32, 128]);
-    assert!(batch.kernel.needs().bf16_tile);
+    assert!(batch.kernel.needs().fp16_tile);
 }
 
 #[test]
@@ -231,7 +231,7 @@ fn check_group_index_parity(heads: u64, kept_form: &'static dyn Load, min_overla
     )
     .unwrap();
     let platform = open(probe, &settings).unwrap().platform();
-    if platform.bf16_tile().is_none() {
+    if platform.fp16_tile().is_none() {
         return;
     }
     let mut pins = Pins::default().kept(kept_form);

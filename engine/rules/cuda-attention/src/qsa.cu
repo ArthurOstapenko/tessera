@@ -5,19 +5,22 @@
 
 #if defined(TESSERA_CUDA) || defined(TESSERA_HIP)
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
+#define QSA_TC_DEF 2
+#else
+#define QSA_TC_DEF 4
+#endif
 #ifndef QSA_KEY_THREADS
 #define QSA_KEY_THREADS 128
 #endif
+constexpr u32 QSA_SKIP = 0xFFFFFFFFu;
 #ifndef QSA_BATCH_THREADS
 #define QSA_BATCH_THREADS 256
 #endif
+constexpr u32 QSA_MAX_TOPK = 2048u, QSA_KEY_SMEM = 512u;
 #ifndef QSA_TC_MIN_BLOCKS
-#define QSA_TC_MIN_BLOCKS 4
+#define QSA_TC_MIN_BLOCKS QSA_TC_DEF
 #endif
-
-constexpr u32 QSA_SKIP = 0xFFFFFFFFu;
-constexpr u32 QSA_MAX_TOPK = 2048u;
-constexpr u32 QSA_KEY_SMEM = 512u;
 
 static __device__ __forceinline__ u16 qsa_f32_to_bf16_rn(float v) {
     u32 bits = __float_as_uint(v);
@@ -488,7 +491,7 @@ static __device__ __forceinline__ const void* qsa_bk_row_ptr(
     return static_cast<const float*>(bk) + (u64(cur_slot) * u64(max_blocks) + u64(b)) * u64(dim);
 }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
 
 static __device__ __forceinline__ void qsa_load_bf16_8(
     const void* row_ptr, u32 d0, u32 di, u32 dim, u32 is_bf16, u16* dst) {
@@ -496,10 +499,7 @@ static __device__ __forceinline__ void qsa_load_bf16_8(
     if (c + 8u <= dim) {
         if (is_bf16 != 0u) {
             const u16* p = static_cast<const u16*>(row_ptr) + c;
-            if ((reinterpret_cast<u64>(p) & 15ull) == 0ull) {
-                *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(p);
-                return;
-            }
+            if ((reinterpret_cast<u64>(p) & 15ull) == 0ull) { *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(p); return; }
             for (u32 i = 0u; i < 8u; i++) dst[i] = p[i];
             return;
         }
@@ -516,7 +516,7 @@ static __device__ __forceinline__ void qsa_load_bf16_8(
     }
     for (u32 i = 0u; i < 8u; i++) {
         u32 col = c + i;
-        dst[i] = (col < dim) ? ((is_bf16 != 0u) ? static_cast<const u16*>(row_ptr)[col]
+        dst[i] = (col < dim) ? (is_bf16 ? static_cast<const u16*>(row_ptr)[col]
             : qsa_f32_to_bf16_rn(static_cast<const float*>(row_ptr)[col])) : 0u;
     }
 }
@@ -988,7 +988,8 @@ static __device__ __forceinline__ void qsa_topk_expand_body(
 #define QSA_BATCH_BOUNDS __launch_bounds__(QSA_BATCH_THREADS)
 #endif
 QSA_BATCH_KERNEL(tessera_qsa_batch_v2, QSA_BATCH_BOUNDS, qsa_batch_smem, qsa_score_body)
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
 QSA_BATCH_KERNEL(
     tessera_qsa_batch_tc_v2, __launch_bounds__(QSA_BATCH_THREADS, QSA_TC_MIN_BLOCKS),
     qsa_batch_tc_smem, qsa_score_tc_body)

@@ -16,6 +16,8 @@ use tessera_run::{Run, open};
 use tessera_testkit::Noise;
 use tessera_testkit::graphs::{SsmScan, ragged_delta, ssm_scan};
 
+const WY128_SMEM: usize = 99_872;
+
 fn pack(d: [usize; 5], qkv: [Vec<f32>; 3], gb: [Vec<f32>; 2], sp: [Vec<u32>; 2]) -> [Tensor; 7] {
     let ([r, h, kh, dk, dv], [q, k, v], [g, b], [s, p]) = (d, qkv, gb, sp);
     [
@@ -111,7 +113,6 @@ fn cuda_delta_lowering() {
     assert_eq!(re(4, &row_dec), "cuda_delta_128");
     assert_eq!(re(12, &row_dec), "cuda_delta_dec128");
 }
-
 #[test]
 fn cuda_delta_launch_knobs() {
     assert!(tessera_lower::knob_faults().is_empty());
@@ -168,6 +169,8 @@ fn cuda_delta_parity() {
         return;
     };
     let dev = Device::guess(&settings);
+    let has_wy =
+        dev.platform.bf16_tile().is_some() && dev.platform.limits.dynamic_group_bytes >= WY128_SMEM;
     let g = ragged_delta(4, [4, 2, 128, 128], 256);
     let dev_bf16 = dev.clone().with_compute(Compute::Bf16);
     let wy = |g, inp: [Tensor; 7], dec: Option<&[Tensor; 7]>, tol, name| {
@@ -186,10 +189,13 @@ fn cuda_delta_parity() {
     let v_pf: Vec<_> = in_pf.iter().map(Tensor::view).collect();
     let v_dec: Vec<_> = in_dec.iter().map(Tensor::view).collect();
     let plan_dec = lower(&g, 0, &[(Rows, 4)], &dev_bf16).unwrap();
-    let cases = [
-        (&dev_bf16, "cuda_delta_wy128", 5e-3, 0.9995, "wy", "dec_wy"),
-        (&dev, "cuda_delta_128", 1e-4, 0.999999, "d128", "dec_ex"),
-    ];
+    let mut cases = vec![(&dev, "cuda_delta_128", 1e-4, 0.999999, "d128", "dec_ex")];
+    if has_wy {
+        cases.insert(
+            0,
+            (&dev_bf16, "cuda_delta_wy128", 5e-3, 0.9995, "wy", "dec_wy"),
+        );
+    }
     for (d, entry, tol, cos, t0, t1) in cases {
         let plan = lower(&g, 0, &[(Rows, rows as u64)], d).unwrap();
         assert_eq!(step_entry(&plan.steps[0]), entry);
@@ -201,97 +207,99 @@ fn cuda_delta_parity() {
         r.replan(&plan_dec).unwrap();
         chk(&r.run(&v_dec).unwrap()[0], &want_dec, t1);
     }
-    let (un_rows, z, f) = (64usize, |n| vec![0.0f32; n], |n, v| vec![v; n]);
-    let sp64 = || [vec![0; 64], (0..64).collect()];
-    let s4 = [64, 4, 2, 128, 128];
-    let wy4 = |qkv, gb, dec, t, nm| wy(&g, pack(s4, qkv, gb, sp64()), dec, t, nm);
-    let (z32, z256, o256) = (z(32768), z(256), f(256, 1.0));
-    let mut qk = z(un_rows * 256);
-    (0..un_rows).for_each(|r| (qk[r * 256], qk[r * 256 + 128]) = (4.0, 4.0));
-    wy4(
-        [qk.clone(), qk, z32.clone()],
-        [z256.clone(), o256.clone()],
-        None,
-        1e-5,
-        "un",
-    );
-    let (mut qk, mut v_nz) = (z(un_rows * 256), z(un_rows * 512));
-    for r in 0..un_rows {
-        let d = r % 128;
-        (qk[r * 256 + d], qk[r * 256 + 128 + d]) = (2.0, 2.0);
-        (0..4).for_each(|h| v_nz[(r * 4 + h) * 128 + (d ^ 1)] = 0.25 * ((r & 3) as f32 + 1.0));
-    }
-    let gb = [f(256, -0.1), o256.clone()];
-    wy4([qk.clone(), qk, v_nz], gb, Some(&in_dec), 1e-4, "nz");
-    let (mut qk, mut dec_sw) = (z(un_rows * 256), z(256));
-    for r in 0..un_rows {
-        (qk[r * 256], qk[r * 256 + 128]) = (2.0, 2.0);
-        dec_sw[r * 4..r * 4 + 4].fill([-5.5f32, 5.5, -5.5, 0.0][r / 16]);
-    }
-    wy4(
-        [qk.clone(), qk, z32],
-        [dec_sw, z256.clone()],
-        Some(&in_dec),
-        1e-4,
-        "sw",
-    );
-    let (mut q_dr, mut k_dr, mut v_dr) = (z(un_rows * 256), z(un_rows * 256), z(un_rows * 512));
-    for r in 0..un_rows {
-        (k_dr[r * 256], k_dr[r * 256 + 128]) = (1.0, 1.0);
-        if r == un_rows - 1 {
-            (q_dr[r * 256], q_dr[r * 256 + 128]) = (1.0, 1.0);
-        } else {
-            let vv = [-1.0f32, 1.0, 1.0 / 256.0][r % 3];
-            (0..4).for_each(|h| v_dr[(r * 4 + h) * 128] = vv);
+    if has_wy {
+        let (un_rows, z, f) = (64usize, |n| vec![0.0f32; n], |n, v| vec![v; n]);
+        let sp64 = || [vec![0; 64], (0..64).collect()];
+        let s4 = [64, 4, 2, 128, 128];
+        let wy4 = |qkv, gb, dec, t, nm| wy(&g, pack(s4, qkv, gb, sp64()), dec, t, nm);
+        let (z32, z256, o256) = (z(32768), z(256), f(256, 1.0));
+        let mut qk = z(un_rows * 256);
+        (0..un_rows).for_each(|r| (qk[r * 256], qk[r * 256 + 128]) = (4.0, 4.0));
+        wy4(
+            [qk.clone(), qk, z32.clone()],
+            [z256.clone(), o256.clone()],
+            None,
+            1e-5,
+            "un",
+        );
+        let (mut qk, mut v_nz) = (z(un_rows * 256), z(un_rows * 512));
+        for r in 0..un_rows {
+            let d = r % 128;
+            (qk[r * 256 + d], qk[r * 256 + 128 + d]) = (2.0, 2.0);
+            (0..4).for_each(|h| v_nz[(r * 4 + h) * 128 + (d ^ 1)] = 0.25 * ((r & 3) as f32 + 1.0));
         }
+        let gb = [f(256, -0.1), o256.clone()];
+        wy4([qk.clone(), qk, v_nz], gb, Some(&in_dec), 1e-4, "nz");
+        let (mut qk, mut dec_sw) = (z(un_rows * 256), z(256));
+        for r in 0..un_rows {
+            (qk[r * 256], qk[r * 256 + 128]) = (2.0, 2.0);
+            dec_sw[r * 4..r * 4 + 4].fill([-5.5f32, 5.5, -5.5, 0.0][r / 16]);
+        }
+        wy4(
+            [qk.clone(), qk, z32],
+            [dec_sw, z256.clone()],
+            Some(&in_dec),
+            1e-4,
+            "sw",
+        );
+        let (mut q_dr, mut k_dr, mut v_dr) = (z(un_rows * 256), z(un_rows * 256), z(un_rows * 512));
+        for r in 0..un_rows {
+            (k_dr[r * 256], k_dr[r * 256 + 128]) = (1.0, 1.0);
+            if r == un_rows - 1 {
+                (q_dr[r * 256], q_dr[r * 256 + 128]) = (1.0, 1.0);
+            } else {
+                let vv = [-1.0f32, 1.0, 1.0 / 256.0][r % 3];
+                (0..4).for_each(|h| v_dr[(r * 4 + h) * 128] = vv);
+            }
+        }
+        let mut qp = z(1024);
+        (qp[0], qp[128]) = (1.0, 1.0);
+        let (qkv, sp4) = ([qp, z(1024), z(2048)], [vec![0, 1, 2, 3], vec![64; 4]]);
+        let dr_d = pack([4, 4, 2, 128, 128], qkv, [z(16), z(16)], sp4);
+        wy4([q_dr, k_dr, v_dr], [z256, o256], Some(&dr_d), 1e-5, "drift");
+        let h1 = |rows: usize, qkv, gb, p0: u32| {
+            let sp = [vec![0; rows], (p0..p0 + rows as u32).collect()];
+            pack([rows, 1, 1, 128, 128], qkv, gb, sp)
+        };
+        let h1_dec = |pos: u32| {
+            let mut q = z(128);
+            q[0] = 1.0;
+            h1(1, [q, z(128), z(128)], [z(1), z(1)], pos)
+        };
+        let (ow_rows, g1) = (128usize, ragged_delta(1, [1, 1, 128, 128], 128));
+        let wy1 = |r, qkv, gb, dec, tol, nm| wy(&g1, h1(r, qkv, gb, 0), dec, tol, nm);
+        let in_ow_dec = h1_dec(ow_rows as u32);
+        let ow = [(0.0f32, 1e-5, "overwrite"), (-1.0 / 16.0, 1e-4, "cross")];
+        for (decay64, tol, name) in ow {
+            let [mut q, mut k, mut v] = [(); 3].map(|_| z(ow_rows * 128));
+            let [mut g_in, mut b] = [(); 2].map(|_| z(ow_rows));
+            (k[0], v[0], b[0], k[64 * 128], b[64], g_in[64]) = (0.75, 43.5, 1.0, 1.0, 1.0, decay64);
+            (q[64 * 128], q[65 * 128], q[127 * 128]) = (1.0, 1.0, 1.0);
+            wy1(ow_rows, [q, k, v], [g_in, b], Some(&in_ow_dec), tol, name);
+        }
+        let (tb_rows, in_tb_dec) = (64usize, h1_dec(64));
+        let [mut q_tb, mut k_tb, mut v_tb] = [(); 3].map(|_| z(tb_rows * 128));
+        let mut r_tb = z(tb_rows);
+        q_tb[63 * 128] = 1.0;
+        for i in 0..63 {
+            k_tb[i * 128] = 1.0;
+            r_tb[i] = if i % 3 == 2 { 1.0 } else { 17.0 / 32.0 };
+            v_tb[i * 128] = if i % 3 == 0 { 4.0 } else { 0.0 };
+        }
+        wy1(
+            64,
+            [q_tb, k_tb, v_tb],
+            [z(64), r_tb],
+            Some(&in_tb_dec),
+            1e-5,
+            "tb",
+        );
+        let [mut q, mut k, mut v] = [(); 3].map(|_| z(tb_rows * 128));
+        let [mut g_d2, mut b_d2] = [(); 2].map(|_| z(tb_rows));
+        (k[0], k[128], v[0], b_d2[0], b_d2[1]) = (1.0, 1.0, 40.0, 1.0, 1.0);
+        (g_d2[1], q[63 * 128]) = (-1.0 / 16.0, 1.0);
+        wy1(64, [q, k, v], [g_d2, b_d2], Some(&in_tb_dec), 1e-4, "dec");
     }
-    let mut qp = z(1024);
-    (qp[0], qp[128]) = (1.0, 1.0);
-    let (qkv, sp4) = ([qp, z(1024), z(2048)], [vec![0, 1, 2, 3], vec![64; 4]]);
-    let dr_d = pack([4, 4, 2, 128, 128], qkv, [z(16), z(16)], sp4);
-    wy4([q_dr, k_dr, v_dr], [z256, o256], Some(&dr_d), 1e-5, "drift");
-    let h1 = |rows: usize, qkv, gb, p0: u32| {
-        let sp = [vec![0; rows], (p0..p0 + rows as u32).collect()];
-        pack([rows, 1, 1, 128, 128], qkv, gb, sp)
-    };
-    let h1_dec = |pos: u32| {
-        let mut q = z(128);
-        q[0] = 1.0;
-        h1(1, [q, z(128), z(128)], [z(1), z(1)], pos)
-    };
-    let (ow_rows, g1) = (128usize, ragged_delta(1, [1, 1, 128, 128], 128));
-    let wy1 = |r, qkv, gb, dec, tol, nm| wy(&g1, h1(r, qkv, gb, 0), dec, tol, nm);
-    let in_ow_dec = h1_dec(ow_rows as u32);
-    let ow = [(0.0f32, 1e-5, "overwrite"), (-1.0 / 16.0, 1e-4, "cross")];
-    for (decay64, tol, name) in ow {
-        let [mut q, mut k, mut v] = [(); 3].map(|_| z(ow_rows * 128));
-        let [mut g_in, mut b] = [(); 2].map(|_| z(ow_rows));
-        (k[0], v[0], b[0], k[64 * 128], b[64], g_in[64]) = (0.75, 43.5, 1.0, 1.0, 1.0, decay64);
-        (q[64 * 128], q[65 * 128], q[127 * 128]) = (1.0, 1.0, 1.0);
-        wy1(ow_rows, [q, k, v], [g_in, b], Some(&in_ow_dec), tol, name);
-    }
-    let (tb_rows, in_tb_dec) = (64usize, h1_dec(64));
-    let [mut q_tb, mut k_tb, mut v_tb] = [(); 3].map(|_| z(tb_rows * 128));
-    let mut r_tb = z(tb_rows);
-    q_tb[63 * 128] = 1.0;
-    for i in 0..63 {
-        k_tb[i * 128] = 1.0;
-        r_tb[i] = if i % 3 == 2 { 1.0 } else { 17.0 / 32.0 };
-        v_tb[i * 128] = if i % 3 == 0 { 4.0 } else { 0.0 };
-    }
-    wy1(
-        64,
-        [q_tb, k_tb, v_tb],
-        [z(64), r_tb],
-        Some(&in_tb_dec),
-        1e-5,
-        "tb",
-    );
-    let [mut q, mut k, mut v] = [(); 3].map(|_| z(tb_rows * 128));
-    let [mut g_d2, mut b_d2] = [(); 2].map(|_| z(tb_rows));
-    (k[0], k[128], v[0], b_d2[0], b_d2[1]) = (1.0, 1.0, 40.0, 1.0, 1.0);
-    (g_d2[1], q[63 * 128]) = (-1.0 / 16.0, 1.0);
-    wy1(64, [q, k, v], [g_d2, b_d2], Some(&in_tb_dec), 1e-4, "dec");
     let g64 = ragged_delta(2, [4, 2, 64, 64], 64);
     let s64 = (0..32).map(|i| i & 1).collect();
     let p64 = (0..32).map(|i| i >> 1).collect();

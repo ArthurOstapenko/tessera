@@ -264,7 +264,7 @@ fn cuda_settings() -> Option<Settings> {
         &Device::guess(&settings),
     )
     .unwrap();
-    open(probe, &settings).unwrap().platform().bf16_tile()?;
+    open(probe, &settings).unwrap().platform().fp16_tile()?;
     Some(settings)
 }
 
@@ -469,17 +469,23 @@ fn qsa_dense_declines() {
         &dev_bf16
     ));
 
-    // Non-ragged whole-sequence selects within `picks`, declines above or on sm_75.
+    // Non-ragged whole-sequence selects within `picks`, declines above or on sm_61.
     let g_eq = whole_qsa_graph(1, 64, 24, 2, Mask::Causal, qsa_cfg(4, 128), false);
     assert!(dense(&g_eq, &[(Seqs, 1), (Context, 64)], &dev_bf16));
     let g_over = whole_qsa_graph(1, 132, 24, 2, Mask::Causal, qsa_cfg(4, 128), false);
     assert!(!dense(&g_over, &[(Seqs, 1), (Context, 132)], &dev_bf16));
-    let mut dev75 = Device::default()
-        .on(cuda_platform_arch("sm_75"))
-        .pinned(pins_with(BF16_FORM, FP8_FORM))
-        .with_compute(Compute::Bf16);
-    dev75.kept = kept::DENSE;
-    assert!(!dense(&g_eq, &[(Seqs, 1), (Context, 64)], &dev75));
+    for (arch, want) in [("sm_61", false), ("sm_70", true), ("sm_75", true)] {
+        let mut dev = Device::default()
+            .on(cuda_platform_arch(arch))
+            .pinned(pins_with(BF16_FORM, FP8_FORM))
+            .with_compute(Compute::Bf16);
+        dev.kept = kept::DENSE;
+        assert_eq!(
+            dense(&g_eq, &[(Seqs, 1), (Context, 64)], &dev),
+            want,
+            "{arch}"
+        );
+    }
 }
 
 /// Live `fast_qsa_dense_attend` output and interpreter output.

@@ -1,6 +1,7 @@
 // Fused 4-stream mHC Sinkhorn and post-mix CUDA kernels.
 
 #include <tessera/1/core>
+#include <tessera/1/mma>
 
 using namespace tessera;
 
@@ -20,31 +21,20 @@ using namespace tessera;
 namespace {
 
 TESSERA_FN float mhc_load_f(const void* p, u64 idx, u32 is_bf16) {
-    if (is_bf16 != 0u) {
-        u16 bits = static_cast<const u16*>(p)[idx];
-        return __uint_as_float(u32(bits) << 16u);
-    }
-    return static_cast<const float*>(p)[idx];
+    return (is_bf16 != 0u) ? __uint_as_float(u32(static_cast<const u16*>(p)[idx]) << 16u)
+                           : static_cast<const float*>(p)[idx];
 }
 
 TESSERA_FN void mhc_store_f(void* p, u64 idx, float v, u32 is_bf16) {
-    if (is_bf16 != 0u) {
-        u32 bits;
-        asm("cvt.rn.bf16x2.f32 %0, %1, %1;" : "=r"(bits) : "f"(v));
-        static_cast<u16*>(p)[idx] = u16(bits & 0xFFFFu);
-    } else {
-        static_cast<float*>(p)[idx] = v;
-    }
+    if (is_bf16 != 0u) static_cast<u16*>(p)[idx] = mma::f32_to_bf16(v);
+    else static_cast<float*>(p)[idx] = v;
 }
 
 TESSERA_FN float4 mhc_load4(const void* p, u64 idx, u32 is_bf16) {
     if (is_bf16 != 0u) {
         uint2 v = *reinterpret_cast<const uint2*>(static_cast<const u16*>(p) + idx);
-        return make_float4(
-            __uint_as_float(v.x << 16u),
-            __uint_as_float(v.x & 0xFFFF0000u),
-            __uint_as_float(v.y << 16u),
-            __uint_as_float(v.y & 0xFFFF0000u));
+        return make_float4(__uint_as_float(v.x << 16u), __uint_as_float(v.x & 0xFFFF0000u),
+                           __uint_as_float(v.y << 16u), __uint_as_float(v.y & 0xFFFF0000u));
     }
     return *reinterpret_cast<const float4*>(static_cast<const float*>(p) + idx);
 }
@@ -52,7 +42,7 @@ TESSERA_FN float4 mhc_load4(const void* p, u64 idx, u32 is_bf16) {
 TESSERA_FN void mhc_store4(void* p, u64 idx, float4 v, u32 is_bf16) {
     if (is_bf16 != 0u) {
         *reinterpret_cast<uint2*>(static_cast<u16*>(p) + idx) =
-            make_uint2(prim::to_bf16x2(v.x, v.y), prim::to_bf16x2(v.z, v.w));
+            make_uint2(mma::f32x2_to_bf16x2(v.x, v.y), mma::f32x2_to_bf16x2(v.z, v.w));
     } else {
         *reinterpret_cast<float4*>(static_cast<float*>(p) + idx) = v;
     }
@@ -121,23 +111,16 @@ extern "C" __global__ MHC_MIX_BOUNDS void tessera_mhc_post_mix(
     u32 c_bf16,
     u32 o_bf16) {
     u32 d4_count = dim >> 2u;
-    u64 idx = u64(blockIdx.x) * 256ull + u64(threadIdx.x);
-    u64 total = u64(rows) * u64(d4_count);
+    u64 idx = u64(blockIdx.x) * 256ull + u64(threadIdx.x), total = u64(rows) * u64(d4_count);
     if (idx >= total) return;
-    u32 row = u32(idx / d4_count);
-    u32 d4 = u32(idx - u64(row) * d4_count) << 2u;
-
-    u64 y_off = u64(row) * u64(dim) + u64(d4);
-    float4 yv = mhc_load4(y, y_off, y_bf16);
-
+    u32 row = u32(idx / d4_count), d4 = u32(idx - u64(row) * d4_count) << 2u;
+    float4 yv = mhc_load4(y, u64(row) * u64(dim) + u64(d4), y_bf16);
     u64 h_base = u64(row) * 4ull * u64(dim) + u64(d4);
     float4 h0 = mhc_load4(hyper, h_base + 0ull * u64(dim), h_bf16);
     float4 h1 = mhc_load4(hyper, h_base + 1ull * u64(dim), h_bf16);
     float4 h2 = mhc_load4(hyper, h_base + 2ull * u64(dim), h_bf16);
     float4 h3 = mhc_load4(hyper, h_base + 3ull * u64(dim), h_bf16);
-
-    u64 p_base = u64(row) * 4ull;
-    u64 c_base = u64(row) * 16ull;
+    u64 p_base = u64(row) * 4ull, c_base = u64(row) * 16ull;
 
     #pragma unroll
     for (u32 i = 0u; i < 4u; i++) {
@@ -155,7 +138,6 @@ extern "C" __global__ MHC_MIX_BOUNDS void tessera_mhc_post_mix(
     }
 }
 
-
 // Fused mHC projection scale and bias kernel.
 extern "C" __global__ MHC_MIX_BOUNDS void tessera_mhc_scale_bias(
     const void* proj,
@@ -170,12 +152,9 @@ extern "C" __global__ MHC_MIX_BOUNDS void tessera_mhc_scale_bias(
     u64 idx = u64(blockIdx.x) * 256ull + u64(threadIdx.x);
     u64 total = u64(rows) * 24ull;
     if (idx >= total) return;
-    u32 col = u32(idx % 24ull);
-    u32 si = (col < 4u) ? 0u : ((col < 8u) ? 1u : 2u);
-    float v = fmaf(
-        mhc_load_f(proj, idx, p_bf16),
-        mhc_load_f(scale, u64(si), s_bf16),
-        mhc_load_f(base, u64(col), b_bf16));
+    u32 col = u32(idx % 24ull), si = (col < 4u) ? 0u : ((col < 8u) ? 1u : 2u);
+    float v = fmaf(mhc_load_f(proj, idx, p_bf16), mhc_load_f(scale, u64(si), s_bf16),
+                   mhc_load_f(base, u64(col), b_bf16));
     mhc_store_f(out, idx, v, o_bf16);
 }
 

@@ -97,9 +97,12 @@ fn assert_tc_selection(g: &Graph, ctx: u64, rows_list: &[u64]) {
     let pins = Pins::all(BF16_FORM).activations(BF16_FORM).kept(FP8_FORM);
     for &rows in rows_list {
         let sz = [(Seqs, 2), (Context, ctx), (Rows, rows)];
-        for arch in ["sm_75", "sm_80", "sm_89", "sm_90", "sm_120", "sm_121"] {
+        let a = [
+            "sm_61", "sm_70", "sm_75", "sm_80", "sm_89", "sm_90", "sm_120", "sm_121",
+        ];
+        for arch in a {
             let ex = common::cuda_dev(arch, Compute::Exact).pinned(pins.clone());
-            let want = if arch == "sm_75" { V2 } else { TC };
+            let want = if arch == "sm_61" { V2 } else { TC };
             assert_eq!(qsa_entry(g, &sz, &ex), V2);
             assert_eq!(qsa_entry(g, &sz, &ex.with_compute(Compute::Bf16)), want);
         }
@@ -114,7 +117,7 @@ fn qsa_tc_selection() {
     assert_tc_selection(&uncached, 524_288, &[1]);
     let long = with_block_cache(uncached);
     assert_tc_selection(&long, 524_288, &[1, 8, 64]);
-    // Shared timing or required favor on sm_75 behaves cleanly.
+    // Shared timing or required favor without fp16_tile behaves cleanly.
     let pins = Pins::all(BF16_FORM).activations(BF16_FORM).kept(FP8_FORM);
     let bf = |a| common::cuda_dev(a, Compute::Bf16).pinned(pins.clone());
     let sz = [(Seqs, 2), (Context, 524_288), (Rows, 1)];
@@ -122,8 +125,8 @@ fn qsa_tc_selection() {
     let scalar = lower(&long, 0, &sz, &dev.clone().with_compute(Compute::Exact)).unwrap();
     dev.fit([(common::step_named(&scalar, "fast_qsa_batch"), 1.5e-4)]);
     assert_eq!(qsa_entry(&long, &sz, &dev), TC);
-    let sm75 = bf("sm_75").favoring("fast_qsa").requiring_favored(true);
-    assert_eq!(qsa_entry(&long, &sz, &sm75), V2);
+    let no_tile = bf("sm_61").favoring("fast_qsa").requiring_favored(true);
+    assert_eq!(qsa_entry(&long, &sz, &no_tile), V2);
 }
 
 #[test]
@@ -149,7 +152,7 @@ fn qsa_tc_parity() {
     let chunks = [mk(0, &mut n), mk(16, &mut n), mk(32, &mut n)];
     let pins = Pins::all(BF16_FORM).activations(BF16_FORM).kept(FP8_FORM);
     for cfg in runs() {
-        if cfg.gpu() != Some(Backend::Cuda) || Device::guess(&cfg).platform.bf16_tile().is_none() {
+        if cfg.gpu() != Some(Backend::Cuda) || Device::guess(&cfg).platform.fp16_tile().is_none() {
             continue;
         }
         let mut de = Device::guess(&cfg).pinned(pins.clone());
@@ -158,8 +161,11 @@ fn qsa_tc_parity() {
             let pl = lower(&g, 0, &sz, d).unwrap();
             let mut r = open(pl.clone(), &cfg).unwrap();
             for slot in [pl.table, pl.index_table].into_iter().flatten() {
-                let pages: Vec<u8> = (0..slot.len as u32).flat_map(u32::to_le_bytes).collect();
-                r.held_mut().upload(slot, &pages).unwrap();
+                let ids: Vec<u8> = (0..slot.len as u32)
+                    .rev()
+                    .flat_map(u32::to_le_bytes)
+                    .collect();
+                r.held_mut().upload(slot, &ids).unwrap();
             }
             r.load(0, w.view()).unwrap();
             r

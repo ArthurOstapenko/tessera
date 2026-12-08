@@ -376,8 +376,9 @@ fn sunk_selects() {
         s80, g256, BF.kv(FP8_FORM), 256, [128], None => e(FB, "cuda_flash_sunk_256_fp8_bf16");
         s89, g256, BF.kv(FP8_FORM), 256, [128], None => e(FB, "cuda_flash_sunk_256_fp8_bf16");
         s90, g256, BF.kv(FP8_FORM), 256, [128], None => e(FB, "cuda_flash_sunk_256_fp8_bf16");
-        // sm_75 lacks BF16 MMA tiles.
-        &[Cu("sm_75", 96)], g128, EX.kv(BF16_FORM), 256, [128], None => [Lacks(Rule(FLASH))];
+        // sm_61 lacks FP16 MMA tiles while sm_70 and sm_75 select.
+        &[Cu("sm_61", 96)], g128, EX.kv(BF16_FORM), 256, [128], None => [Lacks(Rule(FLASH))];
+        &[Cu("sm_70", 96), Cu("sm_75", 96)], g128, EX.kv(BF16_FORM), 256, [128], None => e(FLASH, "cuda_flash_sunk_128_bf16");
     }
     // D=256 CUDA falls back under Compute::Exact.
     for form in [F32_FORM, BF16_FORM, FP8_FORM] {
@@ -707,7 +708,7 @@ fn sunk_table(cuda: bool) -> Vec<Par> {
         false => ((0.9999, 2e-3), ROCM_SUNK, [Names(&[ROCM_SUNK])], M0),
     };
     let (off, tile) = if cuda {
-        (48, Some(Platform::bf16_tile as _))
+        (48, Some(Platform::fp16_tile as _))
     } else {
         (0, None)
     };
