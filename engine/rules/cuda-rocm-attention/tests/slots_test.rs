@@ -6,12 +6,13 @@ use tessera_cuda_rocm_attention as _;
 mod common;
 use tessera_gpukit::backend::Backend;
 use tessera_graph::DimName::{self, Context, Rows, Segments};
-use tessera_graph::{DType, Graph, Mask, Op};
+use tessera_graph::{DType, Graph, Mask};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{BF16_FORM, FP8_FORM, Pins, Site};
 use tessera_lower::{Arg, Compute, Device, Plan, Settings, Shape, Step, lower};
 use tessera_run::open;
 use tessera_run_device::testing::runs;
+use tessera_testkit::graphs::with_bf16_x;
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 
 /// Plans `g` with `rows` rows, `segments` slots, `ctx` keys.
@@ -32,24 +33,23 @@ fn splits(p: &Plan, rule: &str) -> usize {
 #[test]
 fn cuda_slot_io() {
     // One row per slot past 4096 keys keeps BF16-I/O flash.
-    let mut g = common::kept_graph_seqs(64, Mask::Causal, 8192, 64, 256, true);
-    g.entries[0].inputs[0].ty.dtype = DType::Bf16;
-    for node in &mut g.nodes {
-        if matches!(node.op, Op::Input { port: 0, .. }) {
-            node.ty.dtype = DType::Bf16;
-        }
-    }
-    let pins = Pins::default()
-        .kept(FP8_FORM)
-        .site(Site::Attention, BF16_FORM)
-        .outputs(BF16_FORM);
+    let g = with_bf16_x(common::kept_graph_seqs(
+        64,
+        Mask::Causal,
+        8192,
+        64,
+        256,
+        true,
+    ));
+    let pins = Pins::default().kept(FP8_FORM);
+    let pins = pins.site(Site::Attention, BF16_FORM).outputs(BF16_FORM);
     let dev = Device::guess(&Settings::default())
         .on(common::igpu())
         .with_compute(Compute::Bf16)
         .pinned(pins);
     let p = plan(&g, 8192, 32, 32, &dev);
-    let hit = step(&p, "flash_sunk_cuda").unwrap();
-    assert_eq!(&*hit.kernel.entry(), "cuda_flash_sunk_256_fp8_xbf16_ybf16");
+    let e = step(&p, "flash_sunk_cuda").unwrap().kernel.entry();
+    assert_eq!(&*e, "cuda_flash_sunk_256_fp8_xbf16_ybf16");
 }
 
 /// Flash grid blocks and the extra block argument.
@@ -212,6 +212,34 @@ fn cuda_mixed_spread_parity() {
     assert!(!native || entry.as_deref() == Some("cuda_flash_sunk_256_fp8"));
     let case = (&g256, &sizes256[..]);
     spread_parity(&settings, case, &dev8, &[fill, late], (0.995, 8e-2));
+
+    // BF16 KV + BF16 I/O live parity across d=64/128/256.
+    let pins = Pins::default()
+        .kept(BF16_FORM)
+        .site(Site::Attention, BF16_FORM)
+        .outputs(BF16_FORM);
+    let dev_bf = dev.with_compute(Compute::Bf16).pinned(pins);
+    let sz_bf = [(Context, 128), (Rows, 72), (Segments, 2)];
+    let sl: Vec<u32> = [0; 40].into_iter().chain([1; 32]).collect();
+    let ps: Vec<u32> = (0..40).chain(0..32).collect();
+    for (d, m, e) in [
+        (64u64, Mask::Causal, "cuda_flash_sunk_64_bf16_xbf16_ybf16"),
+        (128, Mask::Back(31), "cuda_flash_sunk_128_bf16_xbf16_ybf16"),
+        (256, Mask::Causal, "cuda_flash_sunk_256_bf16_xbf16_ybf16"),
+    ] {
+        let g = common::kept_graph_sunk_dim(m, 128, 72, d, false);
+        let p = lower(&with_bf16_x(g.clone()), 0, &sz_bf, &dev_bf).unwrap();
+        let got_e = step(&p, "flash_sunk_cuda").map(|s| s.kernel.entry());
+        assert_eq!(got_e.as_deref(), Some(e));
+        let mut ins = rows_in(&mut rng, d as usize, sl.clone(), ps.clone());
+        let want = run_kept(&g, &[], &mut Store::default(), 0, &ins).unwrap();
+        let q = BF16_FORM.pack(ins[0].floats().unwrap());
+        ins[0] = Tensor::from_bytes(ins[0].shape.clone(), DType::Bf16, &q);
+        let vs: Vec<_> = ins.iter().map(Tensor::view).collect();
+        let out = open(p, &settings).unwrap().run(&vs).unwrap();
+        let (got, w) = (out[0].floats().unwrap(), want[0].floats().unwrap());
+        assert!(cosine_f32(w, got) >= 0.999 && max_abs_diff(w, got) <= 3e-2);
+    }
 }
 
 fn check_dec_bound(

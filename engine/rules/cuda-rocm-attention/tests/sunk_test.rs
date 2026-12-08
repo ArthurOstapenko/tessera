@@ -66,10 +66,13 @@ fn cuda_sunk_selection() {
     assert_ne!(s_fp8.kernel.load_key(), s_fb.kernel.load_key());
     assert_eq!(s_fb.kernel.load_key(), s_ada.kernel.load_key());
 
-    // Distinct keys across all 4 I/O ABIs for d=128/256 FP8.
-    for (dim, prefix) in [
-        (128u64, "cuda_flash_sunk_128_fp8"),
-        (256u64, "cuda_flash_sunk_256_fp8"),
+    // Distinct keys across 4 I/O ABIs for BF16/FP8 KV.
+    for (dim, kv, prefix) in [
+        (64u64, BF16_FORM, "cuda_flash_sunk_64_bf16"),
+        (128u64, BF16_FORM, "cuda_flash_sunk_128_bf16"),
+        (128u64, FP8_FORM, "cuda_flash_sunk_128_fp8"),
+        (256u64, BF16_FORM, "cuda_flash_sunk_256_bf16"),
+        (256u64, FP8_FORM, "cuda_flash_sunk_256_fp8"),
     ] {
         let g_base = common::kept_graph_sunk_dim(Mask::Causal, 256, 256, dim, true);
         let g_xbf16 = with_bf16_x(g_base.clone());
@@ -81,55 +84,32 @@ fn cuda_sunk_selection() {
             (true, true, "_xbf16_ybf16"),
         ] {
             let want_entry = format!("{prefix}{suffix}");
-            let mut pins = Pins::default().kept(FP8_FORM);
+            let mut pins = Pins::default().kept(kv);
             if y_bf16 {
                 pins = pins.site(Site::Attention, BF16_FORM).outputs(BF16_FORM);
             }
-            let dev_io = Device::guess(&Settings::default())
-                .on(gb10.clone())
-                .with_compute(bf)
-                .pinned(pins);
-            let plan_io = lower(
-                if x_bf16 { &g_xbf16 } else { &g_base },
-                0,
-                &sizes128,
-                &dev_io,
-            )
-            .unwrap();
-            let step_io = plan_io
-                .steps
-                .iter()
-                .find(|s| s.rule == r_cu)
-                .unwrap_or_else(|| panic!("expected {r_cu} d={dim} x={x_bf16} y={y_bf16}"));
-            let src = step_io.kernel.source();
+            let dev_io = cuda_dev(gb10.clone(), bf, kv).pinned(pins);
+            let g = if x_bf16 { &g_xbf16 } else { &g_base };
+            let plan_io = lower(g, 0, &sizes128, &dev_io).unwrap();
+            let k = &common::find_step(&plan_io, r_cu, None).kernel;
+            let src = k.source();
             let ovr = overrides::entry(&src);
-            assert_eq!(
-                (&*step_io.kernel.entry(), ovr),
-                (&*want_entry, &*want_entry)
+            assert_eq!((&*k.entry(), ovr), (&*want_entry, &*want_entry));
+            assert!(seen_ovr.insert(ovr.to_string()) && seen_keys.insert(k.load_key()));
+            let fs = [F32_FORM, BF16_FORM];
+            assert!(
+                k.accepts(0, fs[usize::from(x_bf16)]) && !k.accepts(0, fs[usize::from(!x_bf16)])
             );
-            assert!(seen_ovr.insert(ovr.to_string()));
-            assert!(seen_keys.insert(step_io.kernel.load_key()));
-            let (wq, oq) = if x_bf16 {
-                (BF16_FORM, F32_FORM)
-            } else {
-                (F32_FORM, BF16_FORM)
-            };
-            let (wy, oy) = if y_bf16 {
-                (BF16_FORM, F32_FORM)
-            } else {
-                (F32_FORM, BF16_FORM)
-            };
-            assert!(step_io.kernel.accepts(0, wq) && !step_io.kernel.accepts(0, oq));
-            assert!(step_io.kernel.emits(wy) && !step_io.kernel.emits(oy));
+            assert!(k.emits(fs[usize::from(y_bf16)]) && !k.emits(fs[usize::from(!y_bf16)]));
         }
         assert_eq!((seen_ovr.len(), seen_keys.len()), (4, 4));
     }
 
-    // BF16 I/O stays confined to cuda_flash_sunk_{128,256}_fp8.
+    // BF16 I/O stays off F32 and older FP8 entries.
     for (dim, arch, kv_forms) in [
-        (64u64, "sm_121", &[F32_FORM, BF16_FORM, FP8_FORM][..]),
-        (128u64, "sm_121", &[F32_FORM, BF16_FORM][..]),
-        (256u64, "sm_121", &[F32_FORM, BF16_FORM][..]),
+        (64u64, "sm_121", &[F32_FORM, FP8_FORM][..]),
+        (128u64, "sm_121", &[F32_FORM][..]),
+        (256u64, "sm_121", &[F32_FORM][..]),
         (256u64, "sm_80", &[FP8_FORM][..]),
         (256u64, "sm_89", &[FP8_FORM][..]),
         (256u64, "sm_90", &[FP8_FORM][..]),
