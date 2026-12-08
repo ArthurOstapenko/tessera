@@ -24,6 +24,7 @@ fn mm_metal_matches() {
     let mut draws = Noise(97);
     let forms = [
         ("f16", false, 64usize, 5e-2f32),
+        ("bf16", false, 32, 0.1),
         ("fp8", false, 32, 0.4),
         ("mxfp8", true, 9, 0.4),
         ("q8_0", true, 9, 0.1),
@@ -140,6 +141,8 @@ fn small_tile_select() {
         ("q4_0", 16, "mm16_q4_0", 32, 6_912),
         ("int4_g32", 17, "mm32_int4_g32", 16, 13_824),
         ("int4_g32", 33, "mm64_int4_g32", 16, 18_432),
+        ("bf16", 32, "mm32_bf16", 16, 7_680),
+        ("bf16", 33, "mm64_bf16", 16, 10_240),
     ];
     for (fname, m, want_entry, want_across, want_smem) in cases {
         let dev = Device::guess(&host())
@@ -163,4 +166,30 @@ fn small_tile_select() {
         };
         assert_eq!(across, want_across, "{fname} m={m}");
     }
+    // BF16 wins exact mode and yields under Bf16 compute.
+    let bf16_pins = Pins {
+        weights: named("bf16").unwrap(),
+        ..Default::default()
+    };
+    let dev_f32 = Device::guess(&host())
+        .on(m4.clone())
+        .pinned(bf16_pins.clone());
+    assert_eq!(
+        lower(&g, 0, &[(Rows, 64)], &dev_f32).unwrap().steps[0].rule,
+        "mm_metal"
+    );
+    let dev_bf16 = Device::guess(&host())
+        .on(Platform {
+            limits: Limits {
+                msl_bfloat: true,
+                ..Limits::assumed()
+            },
+            ..m4
+        })
+        .pinned(bf16_pins)
+        .with_compute(tessera_lower::Compute::Bf16);
+    assert_eq!(
+        lower(&g, 0, &[(Rows, 64)], &dev_bf16).unwrap().steps[0].rule,
+        "tiled_metal"
+    );
 }

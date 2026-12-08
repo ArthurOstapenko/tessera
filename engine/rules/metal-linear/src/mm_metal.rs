@@ -1,79 +1,54 @@
 //! Native Metal simdgroup_matrix prefill matmul across dense and block forms.
 
 use tessera_graph::Order;
-use tessera_lower::Backend;
 use tessera_lower::form::Load as Stored;
-use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Step, T, Tree, sites};
+use tessera_lower::{
+    Arg, Backend, Compute, Draft, Kernel, Launch, Load, Needs, Read, Shape, Step, T, Tree, sites,
+};
 
 const THREADS_32: usize = 128;
 const THREADS_64: usize = 256;
 const BN_16: usize = 32;
 const BN: usize = 64;
 const BK: usize = 32;
-const STRIDE: usize = 36;
+const BK_BF16: usize = 16;
 const LACKS: &[Backend] = Backend::Metal.others();
 const SOURCE: &str = include_str!("mm_metal.metal");
 /// Low default guess so Metal prefers native prefill matmul.
 const GUESS: f64 = 1.0e-12;
 
-struct EntrySet {
-    form: &'static str,
-    block: bool,
-    min_m: usize,
-    e16: Option<&'static str>,
-    e32: &'static str,
-    e64: &'static str,
-}
+/// `(form, bk, min_m, e16_if_block, e32, e64)`.
+type Entry = (
+    &'static str,
+    usize,
+    usize,
+    Option<&'static str>,
+    &'static str,
+    &'static str,
+);
 
-const ENTRIES: &[EntrySet] = &[
-    EntrySet {
-        form: "f16",
-        block: false,
-        min_m: 64,
-        e16: None,
-        e32: "mm32_f16",
-        e64: "mm64_f16",
-    },
-    EntrySet {
-        form: "fp8",
-        block: false,
-        min_m: 32,
-        e16: None,
-        e32: "mm32_fp8",
-        e64: "mm64_fp8",
-    },
-    EntrySet {
-        form: "mxfp8",
-        block: true,
-        min_m: 9,
-        e16: Some("mm16_mxfp8"),
-        e32: "mm32_mxfp8",
-        e64: "mm64_mxfp8",
-    },
-    EntrySet {
-        form: "q8_0",
-        block: true,
-        min_m: 9,
-        e16: Some("mm16_q8_0"),
-        e32: "mm32_q8_0",
-        e64: "mm64_q8_0",
-    },
-    EntrySet {
-        form: "int4_g32",
-        block: true,
-        min_m: 9,
-        e16: Some("mm16_int4_g32"),
-        e32: "mm32_int4_g32",
-        e64: "mm64_int4_g32",
-    },
-    EntrySet {
-        form: "q4_0",
-        block: true,
-        min_m: 9,
-        e16: Some("mm16_q4_0"),
-        e32: "mm32_q4_0",
-        e64: "mm64_q4_0",
-    },
+const ENTRIES: &[Entry] = &[
+    ("f16", BK, 64, None, "mm32_f16", "mm64_f16"),
+    ("bf16", BK_BF16, 32, None, "mm32_bf16", "mm64_bf16"),
+    ("fp8", BK, 32, None, "mm32_fp8", "mm64_fp8"),
+    (
+        "mxfp8",
+        BK,
+        9,
+        Some("mm16_mxfp8"),
+        "mm32_mxfp8",
+        "mm64_mxfp8",
+    ),
+    ("q8_0", BK, 9, Some("mm16_q8_0"), "mm32_q8_0", "mm64_q8_0"),
+    (
+        "int4_g32",
+        BK,
+        9,
+        Some("mm16_int4_g32"),
+        "mm32_int4_g32",
+        "mm64_int4_g32",
+    ),
+    ("q4_0", BK, 9, Some("mm16_q4_0"), "mm32_q4_0", "mm64_q4_0"),
 ];
 
 #[derive(Clone, Copy, Debug, Kernel)]
@@ -96,6 +71,7 @@ struct MetalMm {
     k: usize,
     bm: usize,
     bn: usize,
+    bk: usize,
     form: &'static dyn Stored,
     entry: &'static str,
 }
@@ -112,10 +88,14 @@ fn mm_threads(bm: usize) -> usize {
     if bm <= 32 { THREADS_32 } else { THREADS_64 }
 }
 
+fn mm_smem(k: &MetalMm) -> usize {
+    (k.bm + k.bn) * (k.bk + 4) * 4
+}
+
 fn mm_needs(k: &MetalMm) -> Needs {
     Needs {
         lanes: 32,
-        group_bytes: (k.bm + k.bn) * STRIDE * 4,
+        group_bytes: mm_smem(k),
         group_threads: mm_threads(k.bm),
         tile: true,
         compiler: true,
@@ -132,14 +112,14 @@ fn mm_load(k: &MetalMm, _: usize) -> Option<Load> {
     Some(Load {
         threads: gm * gn * threads,
         group: threads,
-        trips: k.k.div_ceil(BK) as f64,
+        trips: k.k.div_ceil(k.bk) as f64,
         reads: vec![
             (4 * k.m * k.k) as f64,
             (bands * k.form.bytes(k.n * k.k)) as f64,
         ],
         written: (4 * k.m * k.n) as f64,
         flight: 64.0,
-        group_bytes: ((k.bm + k.bn) * STRIDE * 4) as f64,
+        group_bytes: mm_smem(k) as f64,
         ..Load::default()
     })
 }
@@ -171,18 +151,21 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if tree.node(site.x).form.name() != "f32" || tree.node(at).form.name() != "f32" {
         return None;
     }
-    let set = ENTRIES.iter().find(|e| e.form == site.form.name())?;
-    if site.m < set.min_m || (set.block && !site.k.is_multiple_of(BK)) {
+    let &(_, bk, min_m, e16, e32, e64) = ENTRIES.iter().find(|e| e.0 == site.form.name())?;
+    if site.form.name() == "bf16" && tree.compute_at(at) == Compute::Bf16 {
         return None;
     }
-    let (bm, bn, entry) = if let Some(e16) = set.e16
+    if site.m < min_m || (e16.is_some() && !site.k.is_multiple_of(bk)) {
+        return None;
+    }
+    let (bm, bn, entry) = if let Some(e16) = e16
         && site.m <= 16
     {
         (16, BN_16, e16)
     } else if site.m <= 32 {
-        (32, BN, set.e32)
+        (32, BN, e32)
     } else {
-        (64, BN, set.e64)
+        (64, BN, e64)
     };
     let kernel = MetalMm {
         m: site.m,
@@ -190,6 +173,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         k: site.k,
         bm,
         bn,
+        bk,
         form: site.form,
         entry,
     };

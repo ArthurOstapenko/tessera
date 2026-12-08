@@ -14,6 +14,7 @@ enum MmKind : uint {
     MM_Q8_0 = 3u,
     MM_INT4_G32 = 4u,
     MM_Q4_0 = 5u,
+    MM_BF16 = 6u,
 };
 
 // Branchless E4M3FN byte quad to float4.
@@ -47,6 +48,12 @@ static inline void mm_load_w8(
         device const half *p = (device const half *)w + ulong(r) * k + k0 + sub * 8u;
         v0 = float4(half4(*(device const packed_half4 *)(p)));
         v1 = float4(half4(*(device const packed_half4 *)(p + 4u)));
+    } else if constexpr (KIND == MM_BF16) {
+        device const ushort *p = (device const ushort *)w + ulong(r) * k + k0 + sub * 8u;
+        ushort4 q0 = ushort4(*(device const packed_ushort4 *)(p));
+        ushort4 q1 = ushort4(*(device const packed_ushort4 *)(p + 4u));
+        v0 = as_type<float4>(uint4(q0) << 16u);
+        v1 = as_type<float4>(uint4(q1) << 16u);
     } else if constexpr (KIND == MM_FP8) {
         device const uchar *p = w + ulong(r) * k + k0 + sub * 8u;
         v0 = mm_e4m3_4(uchar4(*(device const packed_uchar4 *)(p)));
@@ -101,11 +108,13 @@ static inline void mm_load_w8_tail(
         return;
     }
     float tmp[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    if constexpr (KIND == MM_F16 || KIND == MM_FP8) {
+    if constexpr (KIND == MM_F16 || KIND == MM_BF16 || KIND == MM_FP8) {
         for (uint i = 0u; i < 8u && c0 + i < k; i++) {
             ulong idx = ulong(r) * k + c0 + i;
             if constexpr (KIND == MM_F16) {
                 tmp[i] = float(((device const half *)w)[idx]);
+            } else if constexpr (KIND == MM_BF16) {
+                tmp[i] = as_type<float>(uint(((device const ushort *)w)[idx]) << 16u);
             } else {
                 tmp[i] = mm_e4m3_4(uchar4(w[idx], 0, 0, 0)).x;
             }
@@ -116,7 +125,7 @@ static inline void mm_load_w8_tail(
 }
 
 // Direct simdgroup_float8x8 tiled GEMM (max 8 accs/warp to avoid spills).
-template <uint KIND, uint BM, uint BN, uint WM_WARPS, uint WN_WARPS>
+template <uint KIND, uint BM, uint BN, uint BK, uint STRIDE, uint WM_WARPS, uint WN_WARPS>
 static inline void mm_body(
     device const float *x,
     device const uchar *w,
@@ -126,12 +135,13 @@ static inline void mm_body(
     uint k,
     uint tg_id,
     uint tid,
-    threadgroup float sa[BM][MM_STRIDE],
-    threadgroup float sb[BN][MM_STRIDE]) {
+    threadgroup float sa[BM][STRIDE],
+    threadgroup float sb[BN][STRIDE]) {
     constexpr uint WARPS = WM_WARPS * WN_WARPS;
     constexpr uint THREADS = WARPS * 32u;
     constexpr uint TM = (BM / WM_WARPS) / 8u;
     constexpr uint TN = (BN / WN_WARPS) / 8u;
+    constexpr uint SUB_SHIFT = (BK == 16u) ? 1u : 2u;
     uint tiles_m = (m + BM - 1u) / BM;
     uint tiles_n = (n + BN - 1u) / BN;
     // Banded 8-row scheduling keeps weights hot in L2.
@@ -160,12 +170,12 @@ static inline void mm_body(
         }
     }
 
-    uint sub = tid & 3u;
-    uint row_step = THREADS >> 2u;
+    uint sub = tid & ((BK >> 3u) - 1u);
+    uint row_step = THREADS >> SUB_SHIFT;
 
-    for (uint k0 = 0u; k0 < k; k0 += MM_BK) {
-        bool full_k = (k0 + MM_BK <= k);
-        for (uint r = tid >> 2u; r < BM; r += row_step) {
+    for (uint k0 = 0u; k0 < k; k0 += BK) {
+        bool full_k = (k0 + BK <= k);
+        for (uint r = tid >> SUB_SHIFT; r < BM; r += row_step) {
             uint gr = row0 + r;
             uint c = sub * 8u;
             float4 a0 = float4(0.0f), a1 = float4(0.0f);
@@ -187,7 +197,7 @@ static inline void mm_body(
             *(threadgroup float4 *)(&sa[r][c + 4u]) = a1;
         }
 
-        for (uint r = tid >> 2u; r < BN; r += row_step) {
+        for (uint r = tid >> SUB_SHIFT; r < BN; r += row_step) {
             uint gc = col0 + r;
             uint c = sub * 8u;
             float4 b0 = float4(0.0f), b1 = float4(0.0f);
@@ -204,16 +214,16 @@ static inline void mm_body(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         #pragma unroll
-        for (uint kk = 0u; kk < MM_BK; kk += 8u) {
+        for (uint kk = 0u; kk < BK; kk += 8u) {
             simdgroup_float8x8 ta[TM];
             simdgroup_float8x8 tb[TN];
             #pragma unroll
             for (uint i = 0u; i < TM; i++) {
-                simdgroup_load(ta[i], &sa[wm + i * 8u][kk], MM_STRIDE);
+                simdgroup_load(ta[i], &sa[wm + i * 8u][kk], STRIDE);
             }
             #pragma unroll
             for (uint j = 0u; j < TN; j++) {
-                simdgroup_load(tb[j], &sb[wn + j * 8u][kk], MM_STRIDE, ulong2(0, 0), true);
+                simdgroup_load(tb[j], &sb[wn + j * 8u][kk], STRIDE, ulong2(0, 0), true);
             }
             #pragma unroll
             for (uint i = 0u; i < TM; i++) {
@@ -257,27 +267,30 @@ static inline void mm_body(
     uint tg_id [[threadgroup_position_in_grid]],            \
     uint tid [[thread_index_in_threadgroup]]
 
-#define MM_PAIR(SUFFIX, KIND)                               \
+#define MM_PAIR_BK(SUFFIX, KIND, BK, ST)                    \
 kernel void mm32_##SUFFIX(MM_ARGS) {                        \
-    threadgroup float sa[32u][MM_STRIDE];                   \
-    threadgroup float sb[MM_BN][MM_STRIDE];                 \
-    mm_body<KIND, 32u, MM_BN, 2u, 2u>(x, w, out, m, n, k, tg_id, tid, sa, sb); \
+    threadgroup float sa[32u][ST];                          \
+    threadgroup float sb[MM_BN][ST];                        \
+    mm_body<KIND, 32u, MM_BN, BK, ST, 2u, 2u>(x, w, out, m, n, k, tg_id, tid, sa, sb); \
 }                                                           \
 kernel void mm64_##SUFFIX(MM_ARGS) {                        \
-    threadgroup float sa[64u][MM_STRIDE];                   \
-    threadgroup float sb[MM_BN][MM_STRIDE];                 \
-    mm_body<KIND, 64u, MM_BN, 2u, 4u>(x, w, out, m, n, k, tg_id, tid, sa, sb); \
+    threadgroup float sa[64u][ST];                          \
+    threadgroup float sb[MM_BN][ST];                        \
+    mm_body<KIND, 64u, MM_BN, BK, ST, 2u, 4u>(x, w, out, m, n, k, tg_id, tid, sa, sb); \
 }
+
+#define MM_PAIR(SUFFIX, KIND) MM_PAIR_BK(SUFFIX, KIND, MM_BK, MM_STRIDE)
 
 #define MM_BLOCK(SUFFIX, KIND)                              \
 kernel void mm16_##SUFFIX(MM_ARGS) {                        \
     threadgroup float sa[16u][MM_STRIDE];                   \
     threadgroup float sb[32u][MM_STRIDE];                   \
-    mm_body<KIND, 16u, 32u, 1u, 4u>(x, w, out, m, n, k, tg_id, tid, sa, sb); \
+    mm_body<KIND, 16u, 32u, MM_BK, MM_STRIDE, 1u, 4u>(x, w, out, m, n, k, tg_id, tid, sa, sb); \
 }                                                           \
 MM_PAIR(SUFFIX, KIND)
 
 MM_PAIR(f16, MM_F16)
+MM_PAIR_BK(bf16, MM_BF16, 16u, 20u)
 MM_PAIR(fp8, MM_FP8)
 MM_BLOCK(mxfp8, MM_MXFP8)
 MM_BLOCK(q8_0, MM_Q8_0)
