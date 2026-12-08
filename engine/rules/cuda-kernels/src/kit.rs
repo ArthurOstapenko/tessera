@@ -153,6 +153,9 @@ macro_rules! kernel_file {
         $(optional {
             $($oname:ident : $odefine:ident = $ovalue:expr, knob $olo:literal..=$ohi:literal, unset;)*
         })?
+        $(entries {
+            $($entry:tt)*
+        })?
     ) => {
         mod base {
             use tessera_lower::{Draft, T, Tree};
@@ -162,6 +165,7 @@ macro_rules! kernel_file {
                 concrete {
                     $($name: $define = $value $(, knob $lo..=$hi)?;)*
                     $($($oname: $odefine = $ovalue, knob $olo..=$ohi, unset;)*)?
+                    $($($entry)*)?
                 }
             }
 

@@ -44,17 +44,19 @@ kernel_file! {
     concrete {
         twy_threads: TWY_THREADS = 128;
         twy_groups: TWY_GROUPS = 3, knob 1..=3;
+        twy_wide: TWY_WIDE = 0, knob 0..=1;
+    }
+    entries {
+        twy_wide = 1, chip "sm_121";
     }
 }
 
 /// Encodes plain float forms: 0=f32, 1=bf16, 2=f16.
 fn form_code(form: &dyn Stored) -> Option<u32> {
-    match form.name() {
-        "f32" => Some(0),
-        "bf16" => Some(1),
-        "f16" => Some(2),
-        _ => None,
-    }
+    ["f32", "bf16", "f16"]
+        .iter()
+        .position(|&n| n == form.name())
+        .map(|i| i as u32)
 }
 
 fn slot_matches(io_mask: u32, slot: usize, form: &dyn Stored) -> bool {
@@ -68,7 +70,7 @@ pub(crate) fn check_twy_bounds(
     rows: usize,
     [min_rows, max_rows]: [usize; 2],
 ) -> Option<usize> {
-    let bad = key_width != 128
+    if key_width != 128
         || seqs == 0
         || heads == 0
         || kv_heads == 0
@@ -78,8 +80,8 @@ pub(crate) fn check_twy_bounds(
         || !width.is_multiple_of(8)
         || rows < min_rows
         || rows > MAX_ROWS
-        || (max_rows != 0 && rows > max_rows);
-    if bad {
+        || (max_rows != 0 && rows > max_rows)
+    {
         return None;
     }
     let blocks = seqs
@@ -124,14 +126,8 @@ struct CudaDeltaTreeWy {
 fn twy_load_key(k: &CudaDeltaTreeWy) -> u64 {
     let d = &k.site;
     load_key((
-        k.erase,
-        d.seqs,
-        d.rows,
-        d.heads,
-        d.kv_heads,
-        d.width,
-        k.keeping as u8,
-        k.io_mask,
+        (k.erase, d.seqs, d.rows, d.heads, d.kv_heads, d.width),
+        (k.keeping as u8, k.io_mask, k.tune),
     ))
 }
 
@@ -203,41 +199,40 @@ fn propose_site(tree: &Tree, at: T, port: &'static base::Port, erase: bool) -> O
     }
     let (idx, [slots, positions]) = site.state?;
 
-    let mut io_mask = 0u32;
+    let mut io_mask = form_code(writable(tree.node(at).form))? << 10;
     for (i, &r) in site.reads.iter().enumerate() {
         io_mask |= form_code(tree.node(r).form)? << (i * 2);
     }
-    io_mask |= form_code(writable(tree.node(at).form))? << 10;
     // Leave pure-F32 delta sites to `cuda_delta_rows` (`cuda_delta_wy128`).
     if erase && io_mask == 0 {
         return None;
     }
 
-    let rows = site.rows.most();
-    let plan = plan_target(tree, rows);
+    let (rows, plan) = (site.rows.most(), plan_target(tree, site.rows.most()));
     let (min_rows, min_slot_rows, max_rows) = if erase {
-        let cfg = Tune::at(&tree.knobs, plan);
-        (cfg.min_rows(), cfg.min_slot_rows(), cfg.max_rows())
+        let c = Tune::at(&tree.knobs, plan);
+        (c.min_rows(), c.min_slot_rows(), c.max_rows())
     } else {
-        let cfg = SsmWyTune::at(&tree.knobs, plan);
-        (cfg.min_rows(), cfg.min_slot_rows(), cfg.max_rows())
+        let c = SsmWyTune::at(&tree.knobs, plan);
+        (c.min_rows(), c.min_slot_rows(), c.max_rows())
     };
-    let twy_blocks = check_twy_bounds(
+    let tune = port.tune(&tree.knobs, &plan);
+    let _ = check_twy_bounds(
         site.seqs,
         [site.heads, site.kv_heads, site.key_width, site.width],
         rows,
         [min_rows, max_rows],
     )?;
-    let blocks = if erase {
-        twy_blocks
+    let vtile = if !erase || tune.twy_wide() != 0 {
+        SSD_VTILE
     } else {
-        site.seqs * site.heads * site.width.div_ceil(SSD_VTILE)
+        TWY_VTILE
     };
+    let blocks = site.seqs * site.heads * site.width.div_ceil(vtile);
     let keeping = tree.keeping();
     let preferred = rows > DEC_FAST_MAX_ROWS
         || keeping == Keeping::Peeks
         || rows >= site.seqs.saturating_mul(min_slot_rows);
-
     let mut reads: Vec<Read> = site.reads.into_iter().map(Read::Node).collect();
     reads.extend([Read::Node(slots), Read::Node(positions), Read::Kept(idx)]);
     let kernel = CudaDeltaTreeWy {
@@ -246,7 +241,7 @@ fn propose_site(tree: &Tree, at: T, port: &'static base::Port, erase: bool) -> O
         io_mask,
         blocks,
         preferred,
-        tune: port.tune(&tree.knobs, &plan),
+        tune,
         erase,
     };
     Some(vec![Draft::new(kernel, reads, site.out())])
