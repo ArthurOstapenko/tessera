@@ -47,7 +47,8 @@ TESSERA_FN u32 flash_pack_f16(float a, float b) {
 TESSERA_FN u32 flash_e4m3x2_to_f16x2(u32 p, bool hi) {
 #if defined(__GFX12__)
     typedef float v2f __attribute__((ext_vector_type(2)));
-    v2f v = __builtin_amdgcn_cvt_pk_f32_fp8(p, hi);
+    v2f v = hi ? __builtin_amdgcn_cvt_pk_f32_fp8(p, true)
+               : __builtin_amdgcn_cvt_pk_f32_fp8(p, false);
     return __builtin_bit_cast(u32, __builtin_amdgcn_cvt_pkrtz(v[0], v[1]));
 #else
     u32 sel = hi ? 0x04030402u : 0x04010400u;

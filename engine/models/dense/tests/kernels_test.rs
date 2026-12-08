@@ -18,7 +18,7 @@ use tessera_testkit::tools::{
     compiler_id, cuda_arch_groups, job_digest, known_digests, parse_cache_config, ptx_digest,
     read_cache, resolve_jobs, run_jobs, sha256_hex, sha256_parts, tool_version,
 };
-use tessera_testkit::{run, scratch, toolkit};
+use tessera_testkit::{graphs, run, scratch, toolkit};
 use tessera_trace::DimName::{Context, Rows, Seqs};
 use tessera_trace::Norm;
 
@@ -61,12 +61,18 @@ fn wide(backend: Backend) -> Option<Platform> {
     (backend.name() == "rocm").then(|| platform(backend, "gfx942", 64))
 }
 
+/// One decode step of sink attention.
+const SINK_DECODE: &str = r#"{"queries": {"step": 1}, "seqs": 4, "context": 64, "heads": 24,
+    "kv_heads": 8, "head_dim": 128, "picks": 0, "sinks": true, "scale": 0.1, "mask": "Causal"}"#;
+
 /// Each kernel text small models plan for matching targets.
 fn planned(backend: Backend, keep: impl Fn(&str) -> bool) -> BTreeMap<String, BTreeSet<String>> {
     let graphs = [
         stepper::<Norm, Swiglu>(&Config::qwen3_small()),
         stepper::<Norm, Moe>(&Config::qwen3_moe_small()),
         mla::stepper::<mla::RotatedMoe>(&mla::Config::glm53_small()),
+        // Sink attention plans the ROCm ragged decode and flash kernels.
+        graphs::listed(&serde_json::from_str(SINK_DECODE).unwrap()),
     ];
     // MXFP8 weights and FP8 KV cover the e4m3 kernels.
     let mxfp8 = Pins::all(named("mxfp8").unwrap())
