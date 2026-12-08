@@ -418,15 +418,15 @@ static __device__ __forceinline__ u32 pbf16_mx8_pair(u32 q, float sc) {
 struct pbf16_w_loader {
     const u8 *w0, *w1;
     u64 rb;
-    bool fused;
-    __device__ __forceinline__ void init(const u8* a, const u8* b, u64 s, bool f) { w0 = a; w1 = b; rb = s; fused = f; }
+    bool fused, has_hi;
+    __device__ __forceinline__ void init(const u8* a, const u8* b, u64 s, bool f, bool h) { w0 = a; w1 = b; rb = s; fused = f; has_hi = h; }
     __device__ __forceinline__ void load(u32 kb, u32 k_blks, u32 dst[CALIB_TILE][PBF16_MX8_ROW_U32]) const {
         u32 rem_blks = k_blks - kb, slab_bytes = min(PBF16_MX8_SLAB_BLKS, rem_blks) * 33u;
         bool last_slab = rem_blks <= PBF16_MX8_SLAB_BLKS;
         u64 bo = u64(kb) * 33ull;
-        u32 w_id = threadIdx.x >> 5, c = threadIdx.x & 31u;
+        u32 w_id = threadIdx.x >> 5, c = threadIdx.x & 31u, np = has_hi ? 16u : 8u;
 #pragma unroll 1
-        for (u32 p = 0u; p < 16u; p++) {
+        for (u32 p = 0u; p < np; p++) {
             u32 wr = (p << 3) + w_id;
             const u8* bp = ((fused && wr >= 64u) ? (w1 + u64(wr - 64u) * rb) : (w0 + u64(wr) * rb)) + bo;
             u32 rem = static_cast<u32>(reinterpret_cast<u64>(bp) & 15ull), tot = rem + slab_bytes, n_ch = (tot + 15u) >> 4;
@@ -451,11 +451,14 @@ static __device__ __forceinline__ void pbf16_mx8_b_frag_k32(
 }
 #else
 static __device__ __forceinline__ void pbf16_load_w(
-    const u16* w0, const u16* w1, u32 k0, u32 k, bool fused, u16 dst[CALIB_TILE][CALIB_GEMM_STRIDE]) {
+    const u16* w0, const u16* w1, u32 k0, u32 k, bool fused, bool has_hi,
+    u16 dst[CALIB_TILE][CALIB_GEMM_STRIDE]) {
     u32 r_base = threadIdx.x >> 2, k_sub = (threadIdx.x & 3u) << 3;
     matmul::cp16_bf16(&dst[r_base][k_sub], w0 + u64(r_base) * k + k0 + k_sub, true);
-    const u16* p1 = fused ? (w1 + u64(r_base) * k) : (w0 + u64(r_base + 64u) * k);
-    matmul::cp16_bf16(&dst[r_base + 64u][k_sub], p1 + k0 + k_sub, true);
+    if (has_hi) {
+        const u16* p1 = fused ? (w1 + u64(r_base) * k) : (w0 + u64(r_base + 64u) * k);
+        matmul::cp16_bf16(&dst[r_base + 64u][k_sub], p1 + k0 + k_sub, true);
+    }
 }
 #endif
 
@@ -484,6 +487,7 @@ static __device__ __forceinline__ void pbf16_grouped_body(
     u32 n_tile = rem / gm_size, m_tile = mg * gm + (rem - n_tile * gm_size);
     u32 e = tile_meta[1u + 2u * m_tile], m0 = tile_meta[2u + 2u * m_tile];
     u32 start = offsets[e], n_tok = offsets[e + 1u] - start, n0 = FUSED ? (n_tile << 6) : (n_tile << 7);
+    bool has_hi = FUSED || (n0 + 64u < n);
 #if defined(PBF16_W_MXFP8)
     u64 rb_mx = u64(k >> 5) * 33ull, w_shift = (u64(e) * stride + w_off + n0) * rb_mx;
     const u8* wb0 = reinterpret_cast<const u8*>(w0) + w_shift;
@@ -504,13 +508,13 @@ static __device__ __forceinline__ void pbf16_grouped_body(
     float acc[MI][8][4] = {};
     u32 warp = threadIdx.x >> 5, lane = threadIdx.x & 31u, wm = warp >> 1, wn = warp & 1u;
     u32 warp_m0 = m0 + ((wm * MI) << 4);
-    bool warp_active = warp_m0 < n_tok;
+    bool warp_active = warp_m0 < n_tok && (has_hi || wn == 0u);
 
 #if defined(PBF16_W_MXFP8)
     u32 a_ld_r = lane & 15u;
     bool mi1_active = (MI == 2u) && ((warp_m0 + 16u) < n_tok);
     pbf16_w_loader wld;
-    wld.init(wb0, wb1, rb_mx, FUSED);
+    wld.init(wb0, wb1, rb_mx, FUSED, has_hi);
     u32 rem_pack = static_cast<u32>(reinterpret_cast<u64>(wb0) & 15ull)
         | ((FUSED ? static_cast<u32>(reinterpret_cast<u64>(wb1) & 15ull) : 0u) << 8)
         | (static_cast<u32>(rb_mx & 15ull) << 16), half_c = lane >> 4;
@@ -550,12 +554,12 @@ static __device__ __forceinline__ void pbf16_grouped_body(
 #endif
     u32 stage = 0u;
     pbf16_load_x<X_F32, BM>(x_ptr, sm.rows, 0u, k, sm.a[0]);
-    pbf16_load_w(wb0, wb1, 0u, k, FUSED, sm.b[0]);
+    pbf16_load_w(wb0, wb1, 0u, k, FUSED, has_hi, sm.b[0]);
     matmul::cp_commit(); matmul::cp_wait0(); prim::block_sync();
     for (u32 k0 = 0u; k0 < k; k0 += CALIB_BK) {
         u32 next_stage = stage ^ 1u;
         bool has_next = (k0 + CALIB_BK < k);
-        if (has_next) { pbf16_load_x<X_F32, BM>(x_ptr, sm.rows, k0 + CALIB_BK, k, sm.a[next_stage]); pbf16_load_w(wb0, wb1, k0 + CALIB_BK, k, FUSED, sm.b[next_stage]); matmul::cp_commit(); }
+        if (has_next) { pbf16_load_x<X_F32, BM>(x_ptr, sm.rows, k0 + CALIB_BK, k, sm.a[next_stage]); pbf16_load_w(wb0, wb1, k0 + CALIB_BK, k, FUSED, has_hi, sm.b[next_stage]); matmul::cp_commit(); }
         if (warp_active) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
             mma::sm70_u16_mma<MI, FUSED, CALIB_GEMM_STRIDE>(sm.a[stage], sm.b[stage], wm, wn, lane, acc_q, acc);

@@ -455,7 +455,7 @@ fn gemm_load(k: &PickedBf16, _: usize) -> Option<Load> {
     let n_tile = if k.fused { 64 } else { TILE };
     let active = k.count.min(k.rows);
     let est_tiles = k.rows.div_ceil(k.tile_m).max(active);
-    let groups = (k.n / n_tile) * est_tiles;
+    let groups = k.n.div_ceil(n_tile) * est_tiles;
     let w_factor = if k.fused { 2 } else { 1 };
     let w_row = if k.w_mxfp8 { (k.k / 32) * 33 } else { 2 * k.k };
     let x_bytes = if k.x_f32 { 4 } else { 2 };
@@ -509,7 +509,7 @@ fn gemm_launches(k: &PickedBf16, step: &Step) -> Vec<Launch> {
     };
     let main = Launch {
         args: make_args(k.k, k.repeat),
-        shape: Shape::grid((k.n / n_tile, k.max_tiles), THREADS),
+        shape: Shape::grid((k.n.div_ceil(n_tile), k.max_tiles), THREADS),
     };
     if !k.shared {
         return vec![main];
@@ -701,7 +701,7 @@ pub(crate) fn propose_picked_bf16(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if let Some(drafts) = match_fused_gu(tree, at, out_form) {
         return Some(drafts);
     }
-    let site = match_bf16_pick(tree, at, TILE)?;
+    let site = match_bf16_pick(tree, at, 64)?;
     Some(build_drafts(tree, &site, out_form, None))
 }
 

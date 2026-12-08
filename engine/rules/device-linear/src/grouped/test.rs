@@ -108,6 +108,17 @@ fn picked_bf16_selection() {
             assert_eq!(load.trip.e4m3 > 0.0, w_form.name() == "mxfp8");
         }
     }
+    for (n, tiles) in [(64u64, 1usize), (192, 2), (1856, 15)] {
+        let g = picked_ffn(64, [8, 4, 256, n], false);
+        for wf in [BF16_FORM, mxfp8] {
+            let t = pinned_tree(&g, 16, Pins::all(wf), Knobs::default());
+            let ld = propose_picked_bf16(&t, t.outputs[0].0).unwrap()[3]
+                .kernel
+                .load(0)
+                .unwrap();
+            assert_eq!(ld.threads / ld.group, tiles * 8);
+        }
+    }
 }
 
 fn build_tree<'a>(g: &'a Graph, rows: u64, chip: &str, specs: &[&str]) -> Tree<'a> {
