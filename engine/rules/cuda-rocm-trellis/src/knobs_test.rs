@@ -1,5 +1,5 @@
 use super::prep_fuse::resolve_tile;
-use super::{cuda_pre_ks, dtr_ks, dtr_tile, moe};
+use super::{cuda_pre_ks, dtr_ks, dtr_tile, moe, plan_target, tune::PickedTune};
 use tessera_graph::{Dim, DimName::Rows, Graph};
 use tessera_lower::kept::Dense;
 use tessera_lower::{Knobs, Pins, Tree};
@@ -172,10 +172,7 @@ fn prefill_moe_knobs() {
 fn scoped_tree<'a>(g: &'a Graph, rows: u64, chip: &str, specs: &[impl AsRef<str>]) -> Tree<'a> {
     let mut knobs = Knobs::default();
     for spec in specs {
-        let s = spec.as_ref();
-        knobs
-            .parse(s)
-            .unwrap_or_else(|e| panic!("parse {s} failed: {e}"));
+        knobs.parse(spec.as_ref()).unwrap();
     }
     let mut tree = Tree::new(g, 0, &[(Rows, rows)], &Pins::default(), &Dense).unwrap();
     tree.knobs = knobs;
@@ -223,13 +220,14 @@ fn scoped_trellis_knobs() {
     assert_eq!(eval(&miss_rows), miss_want);
     assert_eq!(eval(&miss_chip), miss_want);
 
-    for (chip, sm, md, qa, o, rpe, sw, dks, fsk) in [
-        ("sm_120", 128, 128, 6, 2, 0, 0, (8, 16), 0),
-        ("sm_121", 64, 128, 3, 1, 8, 1, (2, 8), 8),
-        ("sm_90", 64, 64, 1, 1, 0, 0, (8, 16), 0),
+    let gm = |t: &Tree| PickedTune::at(&t.knobs, plan_target(t, 512)).group_min_rows();
+    for (chip, sm, md, qa, o, rpe, sw, dks, fsk, gmr) in [
+        ("sm_120", 128, 128, 6, 2, 0, 0, (8, 16), 0, 32),
+        ("sm_121", 64, 128, 3, 1, 8, 1, (2, 8), 8, 12),
+        ("sm_90", 64, 64, 1, 1, 0, 0, (8, 16), 0, 32),
     ] {
         let t = scoped_tree(&g, 512, chip, &[] as &[&str]);
-        let tgt = super::plan_target(&t, 512);
+        let tgt = plan_target(&t, 512);
         let pf = super::moe_prefill::PrefillMoeTune::at(&t.knobs, tgt);
         let dm = super::moe_decode::DecodeMoeTune::at(&t.knobs, tgt);
         let tile = |n| resolve_tile(&t, "trellis_turned", 512, n, false);
@@ -245,8 +243,11 @@ fn scoped_trellis_knobs() {
                 dtr_ks(1, 6144, 4096, &t, "trellis_turned"),
                 dtr_ks(4, 1536, 6144, &t, "trellis_turned"),
                 dm.fc1_split_k(),
+                gm(&t),
             ),
-            (rpe, sw, dks.0, dks.1, fsk)
+            (rpe, sw, dks.0, dks.1, fsk, gmr)
         );
     }
+    let lo = scoped_tree(&g, 16, "sm_120", &["picked_trellis:group_min_rows=8"]);
+    assert_eq!(gm(&lo), 8);
 }

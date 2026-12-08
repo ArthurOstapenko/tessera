@@ -104,7 +104,7 @@ tessera_registry::knob_table! {
     chunk, knob 1..=4, unset;
     min_blocks, knob 1..=16, unset;
     gen_min_blocks, knob 1..=16, unset;
-    group_min_rows = 32, knob 16..=512;
+    group_min_rows = 32, knob 8..=512;
     group_bm32_per_expert = 12, knob 1..=256;
     group_bm16_per_expert = 4, knob 1..=256;
     pre_min_rows, knob 64..=65536, dynamic;
@@ -121,6 +121,7 @@ tessera_registry::knob_table! {
     one_slot = 0, knob 0..=1;
     group_min_blocks, knob 1..=8, unset;
     cast_min_blocks, knob 1..=8, unset;
+    group_min_rows = 12, chip "sm_121";
 }
 
 impl<'a> DtrTune<'a> {
