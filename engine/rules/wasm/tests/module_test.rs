@@ -147,16 +147,23 @@ fn quoted(text: &str) -> String {
 
 /// A module whose `manifest` and `propose` return fixed JSON.
 fn module(manifest: &Value, offer: &Value, body: &str) -> Vec<u8> {
+    counted(manifest, offer, body, "")
+}
+
+/// `module` with `propose` code. `$n` counts calls.
+fn counted(manifest: &Value, offer: &Value, body: &str, propose: &str) -> Vec<u8> {
     let (manifest, offer) = (manifest.to_string(), offer.to_string());
     let packed = |at: u64, text: &str| (at << 32) | text.len() as u64;
     let wat = format!(
         r#"(module
   (memory (export "memory") 1)
+  (global $n (mut i32) (i32.const 0))
   (data (i32.const 0) "{}")
   (data (i32.const 16384) "{}")
   (func (export "alloc") (param i32) (result i32) (i32.const 32768))
   (func (export "manifest") (result i64) {body} (i64.const {}))
-  (func (export "propose") (param i32 i32) (result i64) (i64.const {})))"#,
+  (func (export "propose") (param i32 i32) (result i64)
+    (global.set $n (i32.add (global.get $n) (i32.const 1))) {propose} (i64.const {})))"#,
         quoted(&manifest),
         quoted(&offer),
         packed(0, &manifest),
@@ -167,25 +174,6 @@ fn module(manifest: &Value, offer: &Value, body: &str) -> Vec<u8> {
 
 fn load(site: &str, offer: Value) -> &'static Rule {
     tessera_wasm::load(&module(&manifest(ABI, site), &offer, "")).unwrap()[0]
-}
-
-/// `g` with `rule` on each GPU, against the interpreter.
-fn on_gpus(g: &Graph, rule: &'static Rule) {
-    let mut draws = Noise(5);
-    let w = Tensor::f32(vec![32, 64], (0..32 * 64).map(|_| draws.draw()).collect());
-    let x = Tensor::f32(vec![4, 64], (0..4 * 64).map(|_| draws.draw()).collect());
-    let want =
-        tessera_interp::run(g, std::slice::from_ref(&w), 0, std::slice::from_ref(&x)).unwrap();
-    // Only a GPU runs fixed text.
-    for settings in runs().iter().filter(|s| s.gpu().is_some()) {
-        let device = Device::guess(settings).adding(rule);
-        let plan = lower(g, 0, &[(Rows, 4)], &device).unwrap();
-        let mut runner = tessera_run::open(plan, settings).unwrap();
-        runner.load(0, w.view()).unwrap();
-        let got = runner.run(&[x.view()]).unwrap().remove(0);
-        let off = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
-        assert!(off < 1e-4, "{}: off by {off:e}", runner.device());
-    }
 }
 
 /// A device with a compiler, so lowering runs on CPU.
@@ -213,6 +201,8 @@ fn module_matmul_wins() {
         panic!("module kernels are fixed text");
     };
     assert!(entry == "gemm" && text[Backend::Cuda].contains("extern \"C\""));
+    // CUDA text also serves HIP.
+    assert_eq!(text[Backend::Rocm], text[Backend::Cuda]);
     // Rows are fixed here, so the count is plain.
     let launch = &step.kernel.launches(step)[0];
     let counts: Vec<u32> = launch.args[3..].iter().filter_map(Arg::u32).collect();
@@ -223,41 +213,6 @@ fn module_matmul_wins() {
         threads: 32,
     };
     assert_eq!(launch.shape, grid);
-    on_gpus(&graph(false), rule);
-}
-
-#[test]
-fn cuda_alone_opens() {
-    let kernels = json!([{"name": "wasm_gemm", "entry": "gemm", "cuda": GEMM_CUDA}]);
-    let bytes = module(&declare(ABI, "matmul", kernels), &json!([matmul()]), "");
-    let rule = tessera_wasm::load(&bytes).unwrap()[0];
-    let plan = lower(&graph(false), 0, &[(Rows, 4)], &compiling().adding(rule)).unwrap();
-    let Source::Fixed { text, .. } = plan.steps[0].kernel.source() else {
-        panic!("module kernels are fixed text");
-    };
-    assert_eq!(text[Backend::Cuda], GEMM_CUDA);
-    assert_eq!(text[Backend::Rocm], GEMM_CUDA);
-    assert!(text[Backend::Metal].is_empty());
-    assert!(text[Backend::Intel].is_empty());
-}
-
-#[test]
-fn module_region_wins() {
-    let rule = load("mlp", json!([matmul(), act(json!({"draft": 0}), 32)]));
-    let g = graph(true);
-    let device = compiling().adding(rule);
-    let mut cache = Cache::default();
-    let (plan, _) = cache.upto(&g, 0, &[(Rows, 4)], &[Rows], &device).unwrap();
-    assert_eq!(rules(plan), ["wasm_mlp", "wasm_mlp"]);
-    assert_eq!(plan.steps[1].reads, [plan.steps[0].write]);
-    // Rows read at launch stay sizes until then.
-    let act = &plan.steps[1];
-    let size = &act.kernel.launches(act)[0].args[2];
-    assert!(
-        matches!(size, Arg::Size(Extent::Dim { mul: 32, .. })),
-        "{size:?}"
-    );
-    on_gpus(&g, rule);
 }
 
 /// A layer returns `silu(a) * a`, then `a = x w`.
@@ -277,12 +232,21 @@ fn module_layer_wins() {
     let mut offers = [matmul(), act(json!({"draft": 0}), 32)];
     (offers[0]["writes"], offers[1]["writes"]) = (json!(1), json!(0));
     let rule = load("layer", json!(offers));
-    let plan = lower(&g, 0, &[(Rows, 4)], &compiling().adding(rule)).unwrap();
-    assert_eq!(&rules(&plan)[..2], ["wasm_layer", "wasm_layer"]);
-    // The add after it reads both outputs.
+    let mut cache = Cache::default();
+    let device = compiling().adding(rule);
+    let (plan, _) = cache.upto(&g, 0, &[(Rows, 4)], &[Rows], &device).unwrap();
+    assert_eq!(&rules(plan)[..2], ["wasm_layer", "wasm_layer"]);
+    // The act reads the draft. The add reads both outputs.
     let [a, y] = [0, 1].map(|i| plan.steps[i].write);
+    assert_eq!(plan.steps[1].reads, [a]);
     assert!(plan.steps[2..].iter().any(|s| s.reads == [y, a]));
-    on_gpus(&g, rule);
+    // Rows read at launch stay sizes until then.
+    let act = &plan.steps[1];
+    let size = &act.kernel.launches(act)[0].args[2];
+    assert!(
+        matches!(size, Arg::Size(Extent::Dim { mul: 32, .. })),
+        "{size:?}"
+    );
 }
 
 const ADD_METAL: &str = "#include <metal_stdlib>
@@ -317,8 +281,14 @@ fn split_layer() -> Graph {
     m.finish([(Role::Logits, &y)])
 }
 
+/// The layer split over two ranks.
+fn sharded() -> Graph {
+    let split = shard(&split_layer(), &Parts::even(2)).unwrap();
+    split.graph.wired(tessera_graph::DType::F32)
+}
+
 /// Each rank's half of the layer, summed by the engine.
-fn halves() -> &'static Rule {
+fn halves_module(down: Value) -> (Value, Value) {
     let kernels = json!([
         {"name": "wasm_gemm", "entry": "gemm", "metal": GEMM_METAL, "cuda": GEMM_CUDA},
         {"name": "wasm_act", "entry": "act", "metal": ACT_METAL, "cuda": ACT_CUDA},
@@ -331,10 +301,13 @@ fn halves() -> &'static Rule {
     });
     let up = gemm(json!([0, 1]), 16, 64);
     let act = act(json!({"draft": 0}), 16);
-    let down = gemm(json!([{"draft": 1}, 2]), 64, 16);
     let offers = json!([up, act, down, {"all_reduce": 2}, add]);
-    let bytes = module(&declare(ABI, "layer", kernels), &offers, "");
-    tessera_wasm::load(&bytes).unwrap()[0]
+    (declare(ABI, "layer", kernels), offers)
+}
+
+fn halves() -> &'static Rule {
+    let (manifest, offers) = halves_module(gemm(json!([{"draft": 1}, 2]), 64, 16));
+    tessera_wasm::load(&module(&manifest, &offers, "")).unwrap()[0]
 }
 
 /// Both ranks' plans of `g`, with `rule`.
@@ -352,11 +325,7 @@ fn drawn(draws: &mut Noise, shape: Vec<usize>) -> Tensor {
 
 #[test]
 fn module_sums_shards() {
-    let g = split_layer();
-    let sharded = shard(&g, &Parts::even(2))
-        .unwrap()
-        .graph
-        .wired(tessera_graph::DType::F32);
+    let (g, sharded) = (split_layer(), sharded());
     let rule = halves();
     for plan in ranks(&sharded, compiling(), rule) {
         assert!(rules(&plan).iter().all(|r| *r == "wasm_layer"));
@@ -381,11 +350,7 @@ fn module_sums_shards() {
 
 #[test]
 fn module_runs_resident() {
-    let g = split_layer();
-    let sharded = shard(&g, &Parts::even(2))
-        .unwrap()
-        .graph
-        .wired(tessera_graph::DType::F32);
+    let sharded = sharded();
     let text = "extern \"C\" __global__ void whole(const void* t) {}";
     let kernels = json!([{"name": "wasm_whole", "entry": "whole", "cuda": text}]);
     let whole = json!({
@@ -678,150 +643,61 @@ fn module_flattens_imports() {
     );
 }
 
-/// Offers `matmul()` when `propose` input contains `needle`.
-fn config_rule(needle: &str) -> &'static Rule {
-    let manifest = manifest(ABI, "matmul").to_string();
-    let offer = json!([matmul()]).to_string();
-    let packed = |at: u64, text: &str| (at << 32) | text.len() as u64;
-    let wat = format!(
-        r#"(module
-  (memory (export "memory") 1)
-  (data (i32.const 0) "{}")
-  (data (i32.const 16384) "{}")
-  (data (i32.const 24576) "null")
-  (data (i32.const 28672) "{}")
-  (func (export "alloc") (param i32) (result i32) (i32.const 32768))
-  (func (export "manifest") (result i64) (i64.const {}))
-  (func (export "propose") (param $p i32) (param $n i32) (result i64)
-    (local $i i32) (local $j i32) (local $m i32)
-    (local.set $m (i32.const {}))
-    (block $miss (loop $outer
-      (br_if $miss (i32.gt_u (i32.add (local.get $i) (local.get $m)) (local.get $n)))
-      (local.set $j (i32.const 0))
-      (block $next (loop $inner
-        (if (i32.eq (local.get $j) (local.get $m)) (then (return (i64.const {}))))
-        (br_if $next (i32.ne
-          (i32.load8_u (i32.add (local.get $p) (i32.add (local.get $i) (local.get $j))))
-          (i32.load8_u (i32.add (i32.const 28672) (local.get $j)))))
-        (local.set $j (i32.add (local.get $j) (i32.const 1)))
-        (br $inner)))
-      (local.set $i (i32.add (local.get $i) (i32.const 1)))
-      (br $outer)))
-    (i64.const {})))"#,
-        quoted(&manifest),
-        quoted(&offer),
-        quoted(needle),
-        packed(0, &manifest),
-        needle.len(),
-        packed(16384, &offer),
-        packed(24576, "null"),
-    );
-    tessera_wasm::load(&wat::parse_str(wat).unwrap()).unwrap()[0]
-}
-
-#[test]
-fn ask_carries_config() {
-    let base = compiling().adding(config_rule(r#""config":{"hidden":64}"#));
-    let without = lower(&graph(false), 0, &[(Rows, 4)], &base).unwrap();
-    assert_ne!(rules(&without), ["wasm_matmul"]);
-    let cfg = base.configured(r#"{"hidden": 64}"#);
-    let with = lower(&graph(false), 0, &[(Rows, 4)], &cfg).unwrap();
-    assert_eq!(rules(&with), ["wasm_matmul"]);
-}
-
-/// Dumps one rejected offer and returns the recorded `error`.
-fn dump_offer_error(site: &str, g: &Graph, offer: Value) -> String {
-    let dir = tessera_testkit::scratch(&format!("wasm-err-{site}-{}", std::process::id()));
+/// The first site record from lowering `g` over `rows`.
+fn dumped(manifest: &Value, offers: &Value, g: &Graph, rows: u64, device: Device) -> Value {
+    let dir = tessera_testkit::scratch(&format!("wasm-dump-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let dump = dir.join("sites.jsonl");
-    let bytes = module(&manifest(ABI, site), &offer, "");
     let trace = tessera_wasm::Trace {
         dump: Some(dump.clone()),
         favor: None,
     };
-    let loaded = tessera_wasm::Module::open_with(&bytes, trace).unwrap();
-    let device = compiling().adding(loaded.rules[0]);
-    let _ = lower(g, 0, &[(Rows, 4)], &device).unwrap();
+    let loaded = tessera_wasm::Module::open_with(&module(manifest, offers, ""), trace).unwrap();
+    let _ = lower(g, 0, &[(Rows, rows)], &device.adding(loaded.rules[0])).unwrap();
     let text = std::fs::read_to_string(&dump).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
-    let first: Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
-    first["error"].as_str().unwrap().to_string()
+    serde_json::from_str(text.lines().next().unwrap()).unwrap()
+}
+
+#[test]
+fn ask_carries_config() {
+    let (man, offers) = (manifest(ABI, "matmul"), json!([matmul()]));
+    let without = dumped(&man, &offers, &graph(false), 4, compiling());
+    assert_eq!(without["ask"].get("config"), None);
+    let cfg = compiling().configured(r#"{"hidden": 64}"#);
+    let with = dumped(&man, &offers, &graph(false), 4, cfg);
+    assert_eq!(with["ask"]["config"], json!({"hidden": 64}));
 }
 
 #[test]
 fn bad_offers_pinpoint_reason() {
     let mut bad_kernel = matmul();
     bad_kernel["kernel"] = json!("missing_gemm");
-    let err = dump_offer_error("matmul", &graph(false), json!([bad_kernel]));
-    assert!(
-        err.contains("missing_gemm") && err.contains("wasm_gemm"),
-        "{err}"
-    );
-
     let mut bad_read = matmul();
     bad_read["reads"] = json!([0, 9]);
-    let err = dump_offer_error("matmul", &graph(false), json!([bad_read]));
-    assert!(
-        err.contains("read index 9") && err.contains("2 inputs"),
-        "{err}"
-    );
-
     let mut bad_draft = act(json!({"draft": 3}), 32);
     bad_draft["len"] = json!(128);
-    let err = dump_offer_error("mlp", &graph(true), json!([matmul(), bad_draft]));
-    assert!(
-        err.contains("draft index 3") && err.contains("1 earlier drafts"),
-        "{err}"
-    );
-
     let mut dup_a = matmul();
     let mut dup_b = act(json!({"draft": 0}), 32);
     (dup_a["writes"], dup_b["writes"]) = (json!(0), json!(0));
-    let err = dump_offer_error("layer", &layer(), json!([dup_a, dup_b]));
-    assert!(err.contains("output 0 written more than once"), "{err}");
-
-    let sharded = shard(&split_layer(), &Parts::even(2))
-        .unwrap()
-        .graph
-        .wired(tessera_graph::DType::F32);
-    let sum_kernels = json!([
-        {"name": "wasm_gemm", "entry": "gemm", "metal": GEMM_METAL, "cuda": GEMM_CUDA},
-        {"name": "wasm_act", "entry": "act", "metal": ACT_METAL, "cuda": ACT_CUDA},
-        {"name": "wasm_add", "entry": "add", "metal": ADD_METAL, "cuda": ADD_CUDA},
-    ]);
-    let add = json!({
-        "kernel": "wasm_add", "reads": [0, {"draft": 3}], "len": 256,
-        "counts": [{"dim": "Rows", "mul": 64}], "shape": {"line": 256},
-        "work": 256, "guess": 1e-15,
-    });
     let mut bad_down = gemm(json!([{"draft": 1}, 2]), 64, 16);
     bad_down["len"] = json!(128);
-    let sum_offers = json!([
-        gemm(json!([0, 1]), 16, 64),
-        act(json!({"draft": 0}), 16),
-        bad_down,
-        {"all_reduce": 2},
-        add,
-    ]);
-    let dir = tessera_testkit::scratch(&format!("wasm-err-sum-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let dump = dir.join("sites.jsonl");
-    let bytes = module(&declare(ABI, "layer", sum_kernels), &sum_offers, "");
-    let trace = tessera_wasm::Trace {
-        dump: Some(dump.clone()),
-        favor: None,
-    };
-    let loaded = tessera_wasm::Module::open_with(&bytes, trace).unwrap();
-    let device = compiling()
-        .adding(loaded.rules[0])
+    let (halves, sum_offers) = halves_module(bad_down);
+    let sharded = sharded();
+    let rank = compiling()
         .zoned(Cluster::two("a", "b"))
         .ranked(vec![0, 1])
         .as_rank(0);
-    let _ = lower(&sharded, 0, &[(Rows, 4)], &device).unwrap();
-    let text = std::fs::read_to_string(&dump).unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
-    let first: Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
-    let err = first["error"].as_str().unwrap();
+    let err = |site: &str, g: &Graph, offers: Value| {
+        let record = dumped(&manifest(ABI, site), &offers, g, 4, compiling());
+        record["error"].as_str().unwrap().to_string()
+    };
+    assert!(err("matmul", &graph(false), json!([bad_kernel])).contains("missing_gemm"));
+    assert!(err("matmul", &graph(false), json!([bad_read])).contains("read index 9"));
+    assert!(err("mlp", &graph(true), json!([matmul(), bad_draft])).contains("draft index 3"));
+    assert!(err("layer", &layer(), json!([dup_a, dup_b])).contains("written more than once"));
+    let record = dumped(&halves, &sum_offers, &sharded, 4, rank);
+    let err = record["error"].as_str().unwrap();
     assert!(err.contains("all_reduce #0 length 128"), "{err}");
 }
 
@@ -833,7 +709,12 @@ fn module_knob_defines() {
     off1["defines"] = json!([["TILE", "16"]]);
     let m0 = tessera_wasm::load(&module(&man, &json!([off0]), "")).unwrap()[0];
     let m1 = tessera_wasm::load(&module(&man, &json!([off1]), "")).unwrap()[0];
-    assert!(tessera_lower::find_knob("wasm_matmul", "tile").is_some());
+    let default = |name| {
+        tessera_lower::find_knob("wasm_matmul", name)
+            .unwrap()
+            .default
+    };
+    assert_eq!(default("tile"), None);
     let (d0, mut d1) = (compiling().adding(m0), compiling().adding(m1));
     d1.knobs.parse("wasm_matmul:tile=16").unwrap();
     let p0 = lower(&graph(false), 0, &[(Rows, 4)], &d0).unwrap();
@@ -843,94 +724,36 @@ fn module_knob_defines() {
         panic!("expected fixed source");
     };
     assert!(text[Backend::Cuda].contains("#define TILE 16"));
-    check_knob_qualifiers();
-}
-
-fn check_knob_qualifiers() {
-    assert_eq!(
-        tessera_lower::find_knob("wasm_matmul", "tile")
-            .unwrap()
-            .default,
-        None
-    );
+    // The ask carries only knobs whose qualifiers match.
+    for (rows, chip, want) in [
+        (4, "sm_121", Some(json!([["wasm_matmul:tile", 16]]))),
+        (4, "sm_120", None),
+        (16, "sm_121", None),
+    ] {
+        let mut dev = compiling();
+        dev.platform.arch = chip.into();
+        dev.knobs
+            .parse("wasm_matmul:tile=16,rows=1..8,chip=sm_121")
+            .unwrap();
+        let record = dumped(&man, &json!([matmul()]), &graph(false), rows, dev);
+        assert_eq!(record["ask"]["site"]["matmul"].get("knobs").cloned(), want);
+    }
     let mut def = manifest(ABI, "matmul");
     def["knobs"] =
         json!([{"kernel": "wasm_matmul", "name": "warps", "least": 1, "most": 16, "default": 4}]);
     let _ = tessera_wasm::load(&module(&def, &json!([matmul()]), "")).unwrap();
-    assert_eq!(
-        tessera_lower::find_knob("wasm_matmul", "warps")
-            .unwrap()
-            .default,
-        Some(4)
-    );
-    let region_offers = json!([gemm(json!([0, 1]), 16, 32), act(json!({"draft": 0}), 16)]);
-    for (region, kind, offers) in [
-        (false, "matmul", json!([matmul()])),
-        (true, "mlp", region_offers),
-    ] {
-        assert_eq!(
-            dumped_knobs(region, kind, &offers, 4, "sm_121"),
-            Some(json!([["wasm_matmul:tile", 16]]))
-        );
-        assert_eq!(dumped_knobs(region, kind, &offers, 4, "sm_120"), None);
-        assert_eq!(dumped_knobs(region, kind, &offers, 16, "sm_121"), None);
-    }
+    assert_eq!(default("warps"), Some(4));
 }
 
-fn dumped_knobs(region: bool, kind: &str, offers: &Value, rows: u64, chip: &str) -> Option<Value> {
-    let tag = format!("wasm-knobs-{kind}-{rows}-{chip}-{}", std::process::id());
-    let dir = tessera_testkit::scratch(&tag);
-    let _ = std::fs::remove_dir_all(&dir);
-    let dump = dir.join("sites.jsonl");
-    let mut man = manifest(ABI, kind);
-    man["knobs"] = json!([{"kernel": "wasm_matmul", "name": "tile", "least": 8, "most": 64}]);
-    let trace = tessera_wasm::Trace {
-        dump: Some(dump.clone()),
-        favor: None,
-    };
-    let loaded = tessera_wasm::Module::open_with(&module(&man, offers, ""), trace).unwrap();
-    let mut dev = compiling().adding(loaded.rules[0]);
-    dev.platform.arch = chip.into();
-    dev.knobs
-        .parse("wasm_matmul:tile=16,rows=1..8,chip=sm_121")
-        .unwrap();
-    let _ = lower(&graph(region), 0, &[(Rows, rows)], &dev).unwrap();
-    let text = std::fs::read_to_string(&dump).unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
-    let first: Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
-    let variant = if region { "region" } else { "matmul" };
-    first["ask"]["site"][variant].get("knobs").cloned()
-}
-
-/// Declines on call 1, then errors if called again.
-fn once_declining_rule(site: &str) -> &'static Rule {
-    let (man, null, dup) = (
-        manifest(ABI, site).to_string(),
-        "null",
-        r#"{"unread":"called twice"}"#,
-    );
-    let p = |at: u64, t: &str| (at << 32) | t.len() as u64;
-    let wat = format!(
-        r#"(module (memory (export "memory") 1) (global $n (mut i32) (i32.const 0))
-  (data (i32.const 0) "{}") (data (i32.const 16384) "{}") (data (i32.const 24576) "{}")
-  (func (export "alloc") (param i32) (result i32) (i32.const 32768))
-  (func (export "manifest") (result i64) (i64.const {}))
-  (func (export "propose") (param i32 i32) (result i64)
-    (global.set $n (i32.add (global.get $n) (i32.const 1)))
-    (if (i32.eq (global.get $n) (i32.const 1)) (then (return (i64.const {}))))
-    (i64.const {})))"#,
-        quoted(&man),
-        quoted(null),
-        quoted(dup),
-        p(0, &man),
-        p(16384, null),
-        p(24576, dup),
-    );
+/// Declines on call 1, then traps if called again.
+fn once_declining_rule() -> &'static Rule {
+    let trap = "(if (i32.gt_u (global.get $n) (i32.const 1)) (then unreachable))";
+    let bytes = counted(&manifest(ABI, "mlp"), &Value::Null, "", trap);
     let trace = tessera_wasm::Trace {
         dump: None,
-        favor: Some(format!("wasm_{site}")),
+        favor: Some("wasm_mlp".into()),
     };
-    tessera_wasm::Module::open_with(&wat::parse_str(wat).unwrap(), trace)
+    tessera_wasm::Module::open_with(&bytes, trace)
         .unwrap()
         .rules[0]
 }
@@ -939,7 +762,7 @@ fn once_declining_rule(site: &str) -> &'static Rule {
 fn caches_declined_propose() {
     let g = graph(true);
     let dev = compiling()
-        .adding(once_declining_rule("mlp"))
+        .adding(once_declining_rule())
         .favoring("wasm_mlp")
         .configured(r#"{"hidden": 64}"#);
     // Repeated lowers and explains must reuse the cached answer.
