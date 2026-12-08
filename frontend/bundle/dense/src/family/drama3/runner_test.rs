@@ -1,0 +1,244 @@
+use super::runner::{Drama3Runner, residual_tower_rules, shared_tower_rules};
+use super::sample::FrameSampling;
+use super::sliced::{ArcOffer, SlicedHeadOffer};
+use std::path::Path;
+use std::sync::Arc;
+use tessera_bundle_core::pins;
+use tessera_checkpoint::{Error as CpError, Offer, Slice, Stored};
+use tessera_engine::Settings;
+use tessera_engine::drama3::{Config, tower_residual_stepper, tower_shared_stepper};
+use tessera_tokenize::hf::Hf;
+
+struct Mem(Vec<(Slice, Vec<f32>)>);
+
+impl Offer for Mem {
+    fn slices(&self) -> Vec<Slice> {
+        self.0.iter().map(|(s, _)| s.clone()).collect()
+    }
+    fn floats(&self, name: &str) -> std::result::Result<Vec<f32>, CpError> {
+        let hit = self.0.iter().find(|(s, _)| s.name == name);
+        hit.map(|(_, v)| v.clone())
+            .ok_or_else(|| CpError::Missing(name.into()))
+    }
+    fn float_rows(
+        &self,
+        name: &str,
+        (first, count): (usize, usize),
+    ) -> std::result::Result<Vec<f32>, CpError> {
+        let (s, v) = self
+            .0
+            .iter()
+            .find(|(s, _)| s.name == name)
+            .ok_or_else(|| CpError::Missing(name.into()))?;
+        let cols: usize = s.shape[1..].iter().product();
+        Ok(v[first * cols..(first + count) * cols].to_vec())
+    }
+    fn packed(&self, name: &str) -> std::result::Result<Vec<u8>, CpError> {
+        Ok(self
+            .floats(name)?
+            .iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect())
+    }
+    fn packed_rows(
+        &self,
+        name: &str,
+        rows: (usize, usize),
+    ) -> std::result::Result<Vec<u8>, CpError> {
+        Ok(self
+            .float_rows(name, rows)?
+            .iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect())
+    }
+}
+
+fn push(out: &mut Vec<(Slice, Vec<f32>)>, prefix: &str, table: &str, seed: &mut u64) {
+    for entry in table.split_whitespace() {
+        let (tail, dims) = entry.split_once(':').unwrap();
+        let name = if prefix.is_empty() {
+            tail.into()
+        } else {
+            format!("{prefix}.{tail}")
+        };
+        let shape: Vec<usize> = dims.split(',').map(|n| n.parse().unwrap()).collect();
+        let len: usize = shape.iter().product();
+        let vals: Vec<f32> = (0..len)
+            .map(|_| {
+                *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                (((*seed >> 33) as f32) / (u32::MAX as f32) - 0.5) * 0.1
+            })
+            .collect();
+        out.push((
+            Slice {
+                name,
+                shape,
+                stored: Stored::F32,
+            },
+            vals,
+        ));
+    }
+}
+
+fn tiny_offer() -> Arc<dyn Offer> {
+    let (h, f, v, e) = (32, 8, 64, 4);
+    let mut seed = 17u64;
+    let mut out = Vec::new();
+    push(
+        &mut out,
+        "",
+        &format!(
+            "model.language_model.embed_tokens.weight:{v},{h} model.language_model.norm.weight:{h} lm_head.weight:{v},{h} audio_decoder.codebook_embeddings.weight:48,{h}"
+        ),
+        &mut seed,
+    );
+    let common = format!(
+        "input_layernorm.weight:{h} post_attention_layernorm.weight:{h} mlp.gate.weight:{e},{h} mlp.shared_expert_gate.weight:1,{h} mlp.shared_experts.gate_proj.weight:{f},{h} mlp.shared_experts.up_proj.weight:{f},{h} mlp.shared_experts.down_proj.weight:{h},{f}"
+    );
+    let lin = format!(
+        "in_proj_qkv.weight:64,{h} in_proj_z.weight:32,{h} in_proj_a.weight:4,{h} in_proj_b.weight:4,{h} conv1d.weight:64,1,4 dt_bias:4 A_log:4 norm.weight:8 out_proj.weight:{h},32"
+    );
+    let full = format!(
+        "q_proj.weight:128,{h} k_proj.weight:32,{h} v_proj.weight:32,{h} q_norm.weight:16 k_norm.weight:16 o_proj.weight:{h},64"
+    );
+    for i in 0..2 {
+        let p = format!("model.language_model.layers.{i}");
+        push(&mut out, &p, &common, &mut seed);
+        for exp in 0..e {
+            push(
+                &mut out,
+                &format!("{p}.mlp.experts.{exp}"),
+                &format!(
+                    "gate_proj.weight:{f},{h} up_proj.weight:{f},{h} down_proj.weight:{h},{f}"
+                ),
+                &mut seed,
+            );
+        }
+        let (sub, spec) = if i == 0 {
+            ("linear_attn", lin.as_str())
+        } else {
+            ("self_attn", full.as_str())
+        };
+        push(&mut out, &format!("{p}.{sub}"), spec, &mut seed);
+    }
+    let tw = format!(
+        "enorm.weight:{h} hnorm.weight:{h} eh_proj.weight:{h},64 transformer_layer.attention_norm.weight:{h} transformer_layer.attention.wqkv.weight:192,{h} transformer_layer.attention.q_norm.weight:16 transformer_layer.attention.k_norm.weight:16 transformer_layer.attention.wo.weight:{h},64 transformer_layer.ffn_norm.weight:{h} transformer_layer.feed_forward.w1.weight:64,{h} transformer_layer.feed_forward.w2.weight:{h},64 transformer_layer.feed_forward.w3.weight:64,{h} final_layernorm.weight:{h}"
+    );
+    push(
+        &mut out,
+        "audio_decoder_mtp_shared.layers.0",
+        &format!("semantic_embedding.weight:16,{h} {tw}"),
+        &mut seed,
+    );
+    for r in 0..2 {
+        push(
+            &mut out,
+            &format!("audio_decoder_mtp.layers.{r}"),
+            &format!("codebook_embedding.weight:16,{h} {tw}"),
+            &mut seed,
+        );
+        push(
+            &mut out,
+            "",
+            &format!("audio_decoder_mtp.heads.{r}.weight:16,{h}"),
+            &mut seed,
+        );
+    }
+    Arc::new(Mem(out))
+}
+
+#[test]
+fn sliced_head_pins() {
+    let vals: Vec<f32> = (0..8).flat_map(|r| [r as f32, r as f32 + 0.5]).collect();
+    let inner = Box::new(Mem(vec![(
+        Slice {
+            name: "lm_head.weight".into(),
+            shape: vec![8, 2],
+            stored: Stored::F32,
+        },
+        vals,
+    )]));
+    let wrapped = SlicedHeadOffer::wrap(inner, "lm_head.weight", &[1, 4, 5], 4).unwrap();
+    assert_eq!(wrapped.slices()[0].shape, [4, 2]);
+    let got = wrapped.floats("lm_head.weight").unwrap();
+    assert_eq!(got, [1.0, 1.5, 4.0, 4.5, 5.0, 5.5, 0.0, 0.0]);
+    let want: Vec<u8> = got.iter().flat_map(|x| x.to_le_bytes()).collect();
+    assert_eq!(wrapped.packed("lm_head.weight").unwrap(), want);
+
+    let cfg = Config::small();
+    let offer = tiny_offer();
+    pins(
+        &tower_shared_stepper(&cfg.tower, 2, 16),
+        &*offer,
+        1,
+        &[&shared_tower_rules(1)],
+    )
+    .unwrap();
+    pins(
+        &tower_residual_stepper(&cfg.tower, 2, 16),
+        &ArcOffer(offer),
+        1,
+        &[&residual_tower_rules(0)],
+    )
+    .unwrap();
+}
+
+#[test]
+fn runner_prefill_and_step() {
+    let cfg = Config::small();
+    let tok_json = r#"{"version":"1.0","model":{"type":"BPE","vocab":{"a":0},"merges":[]}}"#;
+    let tok = Hf::from_json(tok_json.as_bytes()).unwrap();
+    let offer = tiny_offer();
+    let settings = Settings::default();
+    let mut r1 =
+        Drama3Runner::from_parts(cfg.clone(), tok, Arc::clone(&offer), 2, 16, &settings).unwrap();
+    let tok2 = Hf::from_json(tok_json.as_bytes()).unwrap();
+    let mut r2 = Drama3Runner::from_parts(cfg.clone(), tok2, offer, 2, 16, &settings).unwrap();
+
+    let mut prompt = vec![0i32; 3 * 11];
+    (
+        prompt[0], prompt[11], prompt[12], prompt[13], prompt[14], prompt[22],
+    ) = (3, 17, 1, 2, 3, 5);
+    let samp = FrameSampling {
+        temperature: 0.7,
+        top_p: 0.9,
+        top_k: 8,
+        repetition_penalty: 1.0,
+        seed: 99,
+    };
+    r1.prefill_slot(0, &prompt, 3, &samp).unwrap();
+    r2.prefill_slot(0, &prompt, 3, &samp).unwrap();
+    let f0_a = r1.step_tower(&[0]).unwrap();
+    let f0_b = r2.step_tower(&[0]).unwrap();
+    assert_eq!(f0_a, f0_b);
+    r1.step_backbone(&[0]).unwrap();
+    r2.step_backbone(&[0]).unwrap();
+    let f1_a = r1.step_frames(&[0]).unwrap();
+    let f1_b = r2.step_frames(&[0]).unwrap();
+    assert_eq!(f1_a, f1_b);
+    let valid_main = |t: i32| t == cfg.special.eos as i32 || cfg.special.is_semantic(t as u32);
+    assert!(valid_main(f0_a[0][0]) && valid_main(f1_a[0][0]));
+    r1.deactivate_slot(0);
+    assert_eq!(r1.step_tower(&[0]).unwrap()[0][0], cfg.special.eos as i32);
+    assert!(Drama3Runner::open(Path::new("/nonexistent/drama3"), None, 1, 16, &settings).is_err());
+    let m = r1.meta();
+    assert_eq!(
+        (
+            m.eos_token_id,
+            m.pad_token_id,
+            m.semantic_start_id,
+            m.semantic_end_id,
+            m.num_codebooks,
+            m.vocab_size,
+        ),
+        (
+            cfg.special.eos,
+            cfg.special.pad,
+            cfg.special.semantic_start,
+            cfg.special.semantic_end,
+            3,
+            64,
+        )
+    );
+    assert!(r1.tokenizer().encode("a").is_ok());
+}

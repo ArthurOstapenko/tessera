@@ -1,5 +1,7 @@
 //! Fish Audio Drama-3 (`fish_omni`) 40-layer hybrid GDN/GQA MoE backbone.
 
+mod runner_test;
+
 use tessera_models::drama3::{Config, program, stepper};
 use tessera_models::shared::PlainExperts;
 use tessera_parity::{DRIFT, Spec, Stepper, suite};

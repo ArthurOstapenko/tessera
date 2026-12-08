@@ -11,8 +11,8 @@ use tessera_engine_hooks::{guide, kept, lanes, sample, visual};
 use tessera_graph::DimName::{
     Candidates, Context, EditWords, Picks, Rows, Segments, Seqs, VocabWords,
 };
-use tessera_graph::{EntryKind, Role};
-use tessera_lower::{Cache, Device, PEEK, Slot, Wants};
+use tessera_graph::EntryKind;
+use tessera_lower::{Cache, Device, PEEK, Slot};
 use tessera_run::{Run, open};
 use tessera_run_device as _;
 
@@ -32,6 +32,7 @@ mod retune;
 #[cfg(test)]
 mod retune_test;
 mod schedule;
+mod step_graph;
 mod target;
 #[cfg(test)]
 mod target_test;
@@ -46,6 +47,7 @@ pub use owned::draft_knobs;
 pub use probe::{Launch, Probe};
 pub use sample::Sampling;
 pub use schedule::{Batch, Fair, Parked};
+pub use step_graph::StepRunner;
 pub use tessera_engine_hooks::{
     Error, Event, Place, Read, Reason, Request, Row, Sink, ThinkLimit, ThinkPhase, VisualPrompt,
     VisualSpan, row_bucket,
@@ -83,7 +85,7 @@ macro_rules! metric {
 }
 pub use tessera_graph::{
     Bf16, DType, DimExpr, DimName, E4M3, EpPart, F16, Graph, GraphOverlay, MoeShard, Op, Outer,
-    Parts, PathSeg, Placement, Shape, apply_overlays, layers, shard_mode,
+    Parts, PathSeg, Placement, Role, Shape, apply_overlays, layers, shard_mode,
 };
 pub use tessera_interp::{Tensor, bind, fold};
 pub use tessera_kv as kv;
@@ -91,8 +93,8 @@ pub use tessera_lower::kept::LAYOUTS;
 pub use tessera_lower::module::{BASES, Entry as KnobEntry, MODULES, Target};
 pub use tessera_lower::{
     Compute, Dtype, Filed, KNOB_TABLES, KnobRead, KnobTable, Knobs, Pick, Pins, Plan, Recipe,
-    Report, SITES, Settings, Site, Tag, Weight, WeightShare, form, kept_row_widths, knobs, labels,
-    rules,
+    Report, SITES, Settings, Site, Tag, Wants, Weight, WeightShare, form, kept_row_widths, knobs,
+    labels, rules,
 };
 pub use tessera_mem::{block, ec_mxfp8, form as storage, mxfp8, trellis};
 // The front end's name for `mtp`.

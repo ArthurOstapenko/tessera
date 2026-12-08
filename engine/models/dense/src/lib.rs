@@ -3,6 +3,7 @@
 pub mod decoder;
 pub mod dflash;
 pub mod drama3;
+mod drama3_tower;
 pub mod eg2;
 pub mod gemma4;
 pub mod nanogpt;

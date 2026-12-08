@@ -2,6 +2,16 @@
 
 #[cfg(test)]
 mod drama3_test;
+mod runner;
+#[cfg(test)]
+mod runner_test;
+mod sample;
+#[cfg(test)]
+mod sample_test;
+mod sliced;
+
+pub use runner::{Drama3Meta, Drama3Runner};
+pub use sample::FrameSampling;
 
 use super::qwen4_exp::{FULL, LIN, SplitQkvOffer, find_host_embed_sized, prefix_of};
 use std::collections::HashSet;

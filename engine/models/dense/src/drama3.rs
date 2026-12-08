@@ -1,5 +1,7 @@
 //! Fish Audio Drama-3 (`fish_omni`): hybrid GDN/GQA MoE backbone.
 
+pub use crate::drama3_tower::{tower_residual_stepper, tower_shared_stepper};
+
 use crate::qwen4_exp::MoeOf;
 use crate::qwen35::{
     self, DeltaNet, Full, GDN_HIST, KEY_DIM, KEY_HEADS, Mixing, Recurrent, VALUE_DIM, VALUE_HEADS,
@@ -568,10 +570,5 @@ pub fn tts_stepper<E: ExpertSet>(c: &Config) -> Graph {
 pub fn tts_stepper_rotated(c: &Config) -> Graph {
     tts_stepper::<CodedExperts>(c)
 }
-
-/// Plain-expert backbone preset for model tooling.
-pub type Moe = MoeOf<PlainExperts>;
-/// Rotated EXLR8 backbone preset for model tooling.
-pub type RotatedMoe = MoeOf<CodedExperts>;
 
 tessera_models_core::model_preset!("drama3", small: || stepper::<PlainExperts>(&Config::small()));

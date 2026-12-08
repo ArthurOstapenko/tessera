@@ -12,6 +12,7 @@ pub use tessera_bundle_core::{
 // Only the cuda build of tessera-hessians names this.
 #[allow(unused_imports)]
 pub use tessera_bundle_core::pins;
+pub use tessera_bundle_dense::family::drama3;
 pub use tessera_bundle_dense::taps;
 pub use tessera_bundle_draft::{dflash, hy4_dfly, mtp};
 
