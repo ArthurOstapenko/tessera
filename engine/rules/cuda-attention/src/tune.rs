@@ -14,6 +14,8 @@ tessera_registry::knob_table! {
     splits, knob 1..=32, unset;
     split_goal, knob 1..=2048, unset;
     split_cap = 32, knob 1..=32;
+    split_wave, knob 1..=512, unset;
+    split_min_keys = 0, knob 0..=4096;
     min_blocks, knob 1..=16, unset;
     reduce_min_blocks, knob 1..=16, unset;
     reduce_threads = 160, knob 32..=1024;
@@ -23,6 +25,9 @@ tessera_registry::knob_table! {
     host_stage_min_rows = 16, knob 0..=4096;
     host_stage_mb = 48, knob 1..=512;
     host_stage_min_blocks, knob 1..=6, unset;
+    split_wave = 96, chip "sm_121";
+    split_cap = 24, chip "sm_121";
+    split_min_keys = 128, chip "sm_121";
 }
 
 tessera_registry::knob_table! {
@@ -104,6 +109,18 @@ impl<'a> AttendTune<'a> {
     pub(super) fn split_cap(self) -> usize {
         dispatch!(self, split_cap)
     }
+    pub(super) fn split_wave(self) -> Option<usize> {
+        match self {
+            Self::Mla(t) => t.split_wave(),
+            _ => None,
+        }
+    }
+    pub(super) fn split_min_keys(self) -> usize {
+        match self {
+            Self::Mla(t) => t.split_min_keys(),
+            _ => 0,
+        }
+    }
     pub(super) fn min_blocks(self) -> Option<usize> {
         dispatch!(self, min_blocks)
     }
@@ -162,4 +179,71 @@ impl<'a> AttendTune<'a> {
 
 pub(super) fn indexer<'a>(tree: &'a Tree<'_>, rows: usize) -> IndexerTune<'a> {
     IndexerTune::at(&tree.knobs, plan_target(tree, rows))
+}
+
+pub(super) fn split_count(
+    kind: AttendKind,
+    groups: usize,
+    seen: usize,
+    tune: AttendTune<'_>,
+) -> usize {
+    if let Some(n) = tune.splits() {
+        return n;
+    }
+    let cap = tune.split_cap();
+    if let Some(goal) = tune.split_goal() {
+        return goal.div_ceil(groups.max(1)).next_power_of_two().min(cap);
+    }
+    if let Some(wave) = tune.split_wave() {
+        return wave_splits(groups, seen, wave, cap, tune.split_min_keys());
+    }
+    let ends: &[usize] = match kind {
+        AttendKind::Mla => &[8, 16, 64, 128],
+        AttendKind::Mla64 | AttendKind::Mla64NoPe => &[1, 2, 4, 8, 16],
+        AttendKind::Gqa if seen > 2048 => &[2, 8, 16, 32, 64, 128],
+        AttendKind::Gqa => &[16, 32, 64, 128],
+    };
+    (1usize << ends.iter().filter(|&&end| groups <= end).count()).min(cap)
+}
+
+pub(super) fn wave_splits(
+    groups: usize,
+    seen: usize,
+    wave: usize,
+    cap: usize,
+    min_keys: usize,
+) -> usize {
+    let groups = groups.max(1);
+    let cap = cap.min(seen.div_ceil(16).max(1));
+    let floor = (wave / 4).div_ceil(groups).clamp(1, cap);
+    let key_cap = seen
+        .checked_div(min_keys)
+        .map_or(cap, |n| n.clamp(floor, cap));
+    if groups <= wave / 2 {
+        let full = wave / groups;
+        if full <= key_cap {
+            return full.max(1);
+        }
+        let half = (wave / 2) / groups;
+        if half >= 1 && half <= key_cap {
+            return half;
+        }
+        return key_cap;
+    }
+    if groups <= 2 * wave {
+        let mut best = 1usize;
+        let mut best_num = groups;
+        let mut best_den = groups.div_ceil(wave) * wave;
+        for s in 2..=3.min(key_cap) {
+            let ctas = groups * s;
+            let den = ctas.div_ceil(wave) * wave;
+            if ctas * best_den > best_num * den {
+                best = s;
+                best_num = ctas;
+                best_den = den;
+            }
+        }
+        return best;
+    }
+    1
 }

@@ -163,28 +163,6 @@ fn io_match(bf16: bool, form: &dyn Stored) -> bool {
     form.name() == if bf16 { "bf16" } else { "f32" }
 }
 
-fn split_count(
-    kind: AttendKind,
-    groups: usize,
-    window: usize,
-    tune: tune::AttendTune<'_>,
-) -> usize {
-    if let Some(n) = tune.splits() {
-        return n;
-    }
-    let cap = tune.split_cap();
-    if let Some(goal) = tune.split_goal() {
-        return goal.div_ceil(groups.max(1)).next_power_of_two().min(cap);
-    }
-    let ends: &[usize] = match kind {
-        AttendKind::Mla => &[8, 16, 64, 128],
-        AttendKind::Mla64 | AttendKind::Mla64NoPe => &[1, 2, 4, 8, 16],
-        AttendKind::Gqa if window > 2048 => &[2, 8, 16, 32, 64, 128],
-        AttendKind::Gqa => &[16, 32, 64, 128],
-    };
-    (1usize << ends.iter().filter(|&&end| groups <= end).count()).min(cap)
-}
-
 fn attend_source(k: &SplitAttend) -> Source {
     let def = k.min_blocks.map(|v| {
         let name = match k.kind {
@@ -623,7 +601,13 @@ fn check(tree: &Tree, at: T, kind: AttendKind, fb: bool) -> Option<Result<Vec<Dr
     let r_groups = kind.row_groups(rows, heads, kv_heads, kv_form);
     let keys = tree.node(k).extents[1];
     let window = a.mask.window(most);
-    let splits = split_count(kind, r_groups * eff, window.0, tune);
+    let span = window
+        .0
+        .saturating_add(window.1)
+        .saturating_add(1)
+        .min(most);
+    let seen = picks.min(span).max(1);
+    let splits = tune::split_count(kind, r_groups * eff, seen, tune);
     let min_blocks = tune.min_blocks().map(|v| v as u32);
     let reduce_min_blocks = tune.reduce_min_blocks().map(|v| v as u32);
     let red_threads = tune.reduce_threads();

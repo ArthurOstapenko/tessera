@@ -713,3 +713,54 @@ fn plan_rows_scoping() {
     check_stage_knobs();
     check_attend_scoping();
 }
+
+#[test]
+fn sm121_mla_wave_splits() {
+    let mut g = ring_graph(16, 1, MLA_WIDTH as u64, true);
+    g.dims[1] = Dim::bounded(Rows, 256);
+    let mut sm121 = Device::default().pinned(Pins::default().kept(BF16_FORM));
+    sm121.platform.arch = "sm_121".into();
+    let mut sm120 = sm121.clone();
+    sm120.platform.arch = "sm_120".into();
+    // ring_graph has Mask::Back(511) (window = 512).
+    for (rows, want_121, want_120) in [
+        (1, 24, 16),
+        (2, 12, 16),
+        (4, 6, 16),
+        (8, 4, 16),
+        (16, 3, 8),
+        (64, 3, 4),
+        (256, 1, 1),
+    ] {
+        let t1 = ring_tree(&g, &sm121, rows);
+        let d1 = check_mla(&t1, t1.outputs[0].0).unwrap().unwrap();
+        assert_eq!(
+            d1[0].kernel.sizes().last(),
+            Some(&want_121),
+            "sm_121 rows={rows}"
+        );
+        let t0 = ring_tree(&g, &sm120, rows);
+        let d0 = check_mla(&t0, t0.outputs[0].0).unwrap().unwrap();
+        assert_eq!(
+            d0[0].kernel.sizes().last(),
+            Some(&want_120),
+            "sm_120 rows={rows}"
+        );
+    }
+    for (groups, seen, want) in [
+        (1, 2048, 24),
+        (2, 2048, 16),
+        (4, 2048, 12),
+        (8, 2048, 12),
+        (16, 2048, 6),
+        (32, 2048, 3),
+        (48, 2048, 2),
+        (64, 2048, 3),
+        (128, 2048, 3),
+        (256, 2048, 1),
+        (2, 8192, 24),
+        (4, 8192, 24),
+    ] {
+        assert_eq!(tune::wave_splits(groups, seen, 96, 24, 128), want);
+    }
+}
