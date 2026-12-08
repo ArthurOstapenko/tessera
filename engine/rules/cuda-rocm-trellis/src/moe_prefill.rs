@@ -30,6 +30,7 @@ const PF_SIGNS_OUT_BF16: u32 = 1 << 1;
 const PF_DOWN_Y_BF16: u32 = 1 << 2;
 const PF_W_BF16: u32 = 1 << 3;
 const PF_ORDER: u32 = 1 << 6;
+const PF_OUT_BF16: u32 = 1 << 7;
 const PF_ZERO_PHASE: u32 = 1 << 24;
 
 tessera_device::device_module!(
@@ -52,11 +53,13 @@ tessera_registry::knob_table! {
     down_min_blocks, knob 1..=8, unset;
     ordered, knob 0..=1, unset;
     fuse_prep, knob 0..=2, unset;
+    ordered_max_mb = 0, knob 0..=64;
     bm, knob 16..=64, unset;
     min_rows_per_expert = 0, knob 0..=1024;
     down_swizzle = 0, knob 0..=16;
     min_rows_per_expert = 8, chip "sm_121";
     down_swizzle = 1, chip "sm_121";
+    ordered_max_mb = 8, chip "sm_121";
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -534,7 +537,7 @@ fn down_key(k: &PfDown) -> u64 {
     load_key = down_key(self),
     needs = pf_needs(self.b.mx8, down_entry(self).2),
     accepts = down_accepts,
-    emits = f32_only,
+    emits = form.name() == if self.b.has(PF_OUT_BF16) { "bf16" } else { "f32" },
     sizes = [self.b.rows, self.out_dim, self.ffn],
     work = self.b.rows * self.out_dim * self.ffn,
     unproven,
@@ -625,7 +628,7 @@ fn down_load(k: &PfDown, _: usize) -> Option<Load> {
     }
     pf_load(
         reads,
-        (4 * (k.b.rows / k.k_top) * k.out_dim) as f64,
+        (bpe(PF_OUT_BF16) * (k.b.rows / k.k_top) * k.out_dim) as f64,
         across * tiles * THREADS,
         k.ffn / BLOCK,
         down_entry(k).2,
@@ -676,11 +679,14 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     } | bit(m.gate.o_bf16, PF_UP_Y_BF16)
         | bit(m.down.x_bf16, PF_INNER_BF16);
 
-    // Ordered mode sums per-pick rows in route order.
-    let order = tune.ordered() == Some(1);
+    // Ordered mode sums picks in route order when L2 fits.
+    let (out_len, out_bf16) = (m.rows * m.out_dim, tree.node(at).form.name() == "bf16");
+    let auto_ord =
+        mx8 && out_bf16 && m.total_rows.saturating_mul(BLOCK * 4) <= (tune.ordered_max_mb() << 20);
+    let order = tune.ordered().map_or(auto_ord, |v| v != 0);
     let mut down_flags = bit(m.down.y_bf16, PF_DOWN_Y_BF16)
         | bit(tree.node(m.w_t).form.name() == "bf16", PF_W_BF16)
-        | bit(order, PF_ORDER);
+        | bit(order, PF_ORDER | bit(out_bf16, PF_OUT_BF16));
     let mut down_step_reads = vec![
         Read::Draft(2),
         Read::Draft(0),
@@ -692,7 +698,6 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         down_flags |= PF_HAS_SIGNS_OUT | bit(m.down.o_bf16, PF_SIGNS_OUT_BF16);
         down_step_reads.push(Read::Node(m.down_reads[5]));
     }
-
     let total_experts = global_experts(tree, m.down_reads[1], m.down.count);
     let has_fast =
         !mx8_codes(&[(m.gk2, m.gbook)]) || PF_FAST.iter().any(|f| f.0 == (m.gbook, m.gk2));
@@ -763,7 +768,6 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         fc1_reads.extend_from_slice(&prep_reads[2..]);
     }
     down_step_reads[0] = Read::Draft(if fused { 1 } else { 2 });
-    let (out_len, out_bf16) = (m.rows * m.out_dim, tree.node(at).form.name() == "bf16");
     let mut drafts = vec![group_draft(tree, &m.down, m.down_reads[2], bm)];
     if !fused {
         drafts.push(Draft::new(
@@ -822,7 +826,7 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 .counters(m.out_dim / BLOCK * m.rows),
         );
     }
-    if out_bf16 {
+    if out_bf16 && !order {
         let down_idx = drafts.len() - 1;
         drafts.push(Draft::new(
             cast_kernel(tree, out_len, m.rows),

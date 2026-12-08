@@ -426,14 +426,11 @@ fn pf_knobs_route() {
     let p_ord = low(&g, 128, &d_ord);
     assert_entries("ordered_default", &p_ord, &["pf_dn1_k3"]);
     assert!(!has_def(&p_ord, "pf_dn1_k3", "#define PF_DOWN_SWIZZLE 2"));
-    assert!(p_ord.steps.iter().any(
-        |s| s.kernel.order() == Order::PerConfig && s.kernel.name() == "picked_trellis_pf_down"
-    ));
-    let sp = MoeSpec {
-        experts: 32,
-        top_k: 4,
-        ..MoeSpec::default()
-    };
+    let down = p_ord.steps.last().unwrap();
+    assert_eq!(down.kernel.name(), "picked_trellis_pf_down");
+    assert_eq!(down.kernel.order(), Order::PerConfig);
+    let mut sp = MoeSpec::default();
+    (sp.experts, sp.top_k) = (32, 4);
     let (_, d_sp) = synth_device("trellis_k1p5_pmul1x_f16", true, Compute::Bf16);
     let p_sp = low(&moe_graph(sp, None), 256, &d_sp);
     chk(

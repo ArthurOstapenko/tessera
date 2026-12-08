@@ -691,7 +691,7 @@ template <u32 WW> static __device__ __forceinline__ void pf_down_epilogue(
 #endif
         }
     }
-    if (order) pf_order_finish(o, ob, sm.e.rids, nr, out, n);
+    if (order) pf_order_finish(o, ob, sm.e.rids, nr, out, n, (flags & PF_OUT_BF16) != 0u);
 }
 
 template <u32 K2, u32 BOOK, bool DUAL, u32 WW>
@@ -773,7 +773,7 @@ template <u32 BOOK, bool DUAL> static __device__ __forceinline__ void pf_down_bi
     __shared__ pf_down_tile pt; __shared__ pf_order o; __shared__ bool ok; \
     if (threadIdx.x == 0u) { o = pf_order{pick, done, rows, k_top}; ok = pf_down_start<DUAL>(meta, down_w, rows, n, ffn, count, first, K2ARG, flags, pt); } \
     prim::block_sync(); \
-    if (!ok && pt.off && pt.nr > 0u && (flags & PF_ORDER) != 0u) pf_order_off(o, pt.rids, pt.nr, pt.ob0, pt.has1, out, n); \
+    if (!ok && pt.off && pt.nr > 0u && (flags & PF_ORDER) != 0u) pf_order_off(o, pt.rids, pt.nr, pt.ob0, pt.has1, out, n, (flags & PF_OUT_BF16) != 0u); \
     if (!ok) return;
 #define PF_DOWN_FAST(NAME, K2, BOOK, DUAL, WW) extern "C" __global__ __launch_bounds__(PF_THREADS, PF_DOWN_BLK) void NAME(PF_DOWN_ARGS) { (void)dk2; (void)dbook; PF_DOWN_PROLOGUE(DUAL, K2) __shared__ pf_down_smem<WW> sm; pf_down_body<K2, BOOK, DUAL, WW>(PF_DN_A); }
 #if !defined(PF_ONLY_K2_GEN)

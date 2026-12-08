@@ -7,7 +7,7 @@ using namespace tessera;
 #ifndef PF_DOWN_SWIZZLE
 #define PF_DOWN_SWIZZLE 0u
 #endif
-namespace { constexpr u32 PF_THREADS = 256u, PF_ORDER = 1u << 6u, PF_ZERO_PHASE = 1u << 24u; }
+namespace { constexpr u32 PF_THREADS = 256u, PF_ORDER = 1u << 6u, PF_OUT_BF16 = 1u << 7u, PF_ZERO_PHASE = 1u << 24u; }
 struct pf_order { float* pick; u32* done; u32 rows, k_top; };
 
 static __device__ __forceinline__ bool pf_down_zero(float* out, u32 rows, u32 k_top, u32 n, u32 flags) {
@@ -42,7 +42,7 @@ static __device__ __forceinline__ void pf_order_st(float* dst, float4 v) {
 }
 // Counts tile routes per token and sums completed tokens.
 static __device__ __forceinline__ void pf_order_finish(
-    const pf_order& o, u32 ob, const u32* rids, u32 nr, float* out, u32 n) {
+    const pf_order& o, u32 ob, const u32* rids, u32 nr, float* out, u32 n, bool out_bf16) {
     __shared__ u32 toks[PF_BM], ntok;
     u32 tid = threadIdx.x, tokens = o.rows / o.k_top;
     if (tid == 0u) ntok = 0u;
@@ -63,7 +63,12 @@ static __device__ __forceinline__ void pf_order_finish(
             float4 v = __ldcg(reinterpret_cast<const float4*>(base + u64(m * o.k_top + s) * 128u + c));
             acc.x += v.x; acc.y += v.y; acc.z += v.z; acc.w += v.w;
         }
-        *reinterpret_cast<float4*>(out + u64(m) * n + (ob << 7u) + c) = acc;
+        if (out_bf16) {
+            u16* dst = reinterpret_cast<u16*>(out) + u64(m) * n + (ob << 7u) + c;
+            u32 p0 = prim::to_bf16x2(acc.x, acc.y), p1 = prim::to_bf16x2(acc.z, acc.w);
+            if (u64(tokens) * n >= (8ull << 20u)) asm volatile("st.global.cs.v2.u32 [%0], {%1,%2};" :: "l"(dst), "r"(p0), "r"(p1) : "memory");
+            else *reinterpret_cast<uint2*>(dst) = make_uint2(p0, p1);
+        } else *reinterpret_cast<float4*>(out + u64(m) * n + (ob << 7u) + c) = acc;
         __syncwarp();
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         if ((lane & 7u) == 0u)
@@ -75,7 +80,7 @@ static __device__ __forceinline__ void pf_order_finish(
 }
 // Writes zeros for off-rank routes so tokens still complete.
 static __device__ __forceinline__ void pf_order_off(
-    const pf_order& o, const u32* rids, u32 nr, u32 ob0, bool has1, float* out, u32 n) {
+    const pf_order& o, const u32* rids, u32 nr, u32 ob0, bool has1, float* out, u32 n, bool out_bf16) {
     __shared__ u32 rids_sh[PF_BM];
     if (threadIdx.x < nr) rids_sh[threadIdx.x] = rids[threadIdx.x];
     for (u32 ob = ob0; ob < ob0 + (has1 ? 2u : 1u); ob++) {
@@ -83,7 +88,7 @@ static __device__ __forceinline__ void pf_order_off(
         float* base = o.pick + u64(ob) * o.rows * 128u;
         for (u32 i = threadIdx.x; i < nr * 32u; i += PF_THREADS)
             pf_order_st(base + u64(rids_sh[i >> 5u]) * 128u + ((i & 31u) << 2u), make_float4(0.f, 0.f, 0.f, 0.f));
-        pf_order_finish(o, ob, rids_sh, nr, out, n);
+        pf_order_finish(o, ob, rids_sh, nr, out, n, out_bf16);
     }
 }
 #endif
