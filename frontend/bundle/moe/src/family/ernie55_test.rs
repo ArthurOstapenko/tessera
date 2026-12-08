@@ -93,9 +93,12 @@ fn transposes_mhc_projections() {
     assert_eq!(to_f32(offer.packed_rows(name, (0, 1)).unwrap()), want[..3]);
     assert_eq!(to_f32(offer.packed_rows(name, (1, 1)).unwrap()), want[3..]);
     assert!(offer.packed_rows(name, (1, 2)).is_err());
-    assert!(offer.packed_axis(name, 1, (0, 1)).is_err());
-    assert!(offer.packed_axes(name, (0, 1), (1, 0, 1)).is_err());
-    assert!(offer.packed_share(name, (0, 1)).is_err());
+    assert_eq!(to_f32(offer.packed_axis(name, 1, (0, 1)).unwrap()), want);
+    assert_eq!(
+        to_f32(offer.packed_axes(name, (0, 1), (1, 0, 1)).unwrap()),
+        want
+    );
+    assert_eq!(to_f32(offer.packed_share(name, (0, 1)).unwrap()), want);
     let (cos, sin) = (
         offer.floats("__ernie55.hca_cos").unwrap(),
         offer.floats("__ernie55.hca_sin").unwrap(),

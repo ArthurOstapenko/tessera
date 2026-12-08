@@ -84,6 +84,11 @@ impl ErnieOffer {
         self.transposed.contains_key(name) || self.synthetic.contains_key(name)
     }
 
+    /// Whole bytes for virtual slices. The runner cuts rank shares.
+    fn whole(&self, name: &str) -> Option<Read<Vec<u8>>> {
+        self.is_virtual(name).then(|| self.packed(name))
+    }
+
     fn no_slice(name: &str) -> tessera_checkpoint::Error {
         tessera_checkpoint::Error::DType(format!("{name}: sliced read unsupported"))
     }
@@ -127,8 +132,8 @@ impl Offer for ErnieOffer {
         axis0: (usize, usize),
         inner: (u32, usize, usize),
     ) -> Read<Vec<u8>> {
-        if self.is_virtual(name) {
-            return Err(Self::no_slice(name));
+        if let Some(whole) = self.whole(name) {
+            return whole;
         }
         self.inner.packed_axes(name, axis0, inner)
     }
@@ -158,8 +163,8 @@ impl Offer for ErnieOffer {
     }
 
     fn packed_axis(&self, name: &str, axis: u32, range: (usize, usize)) -> Read<Vec<u8>> {
-        if self.is_virtual(name) {
-            return Err(Self::no_slice(name));
+        if let Some(whole) = self.whole(name) {
+            return whole;
         }
         self.inner.packed_axis(name, axis, range)
     }
@@ -184,8 +189,8 @@ impl Offer for ErnieOffer {
     }
 
     fn packed_share(&self, name: &str, rows: (usize, usize)) -> Read<Vec<u8>> {
-        if self.is_virtual(name) {
-            return Err(Self::no_slice(name));
+        if let Some(whole) = self.whole(name) {
+            return whole;
         }
         self.inner.packed_share(name, rows)
     }
