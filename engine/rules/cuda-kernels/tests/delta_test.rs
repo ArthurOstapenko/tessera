@@ -8,9 +8,10 @@ use tessera_kernels as _;
 
 use common::{diff_cos, exec, gpu_runs, step_entry, step_text, tuned};
 use tessera_gpukit::platform::Platform;
-use tessera_graph::{DimExpr, DimName::Rows, Graph, TensorType};
+use tessera_graph::{DType::Bf16 as Bf, DType::F32, DimExpr, DimName::Rows, Graph, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
-use tessera_lower::{Backend, Compute, Device, Settings, lower};
+use tessera_lower::form::BF16_FORM;
+use tessera_lower::{Arg, Backend, Compute, Device, PEEK, Pins, Settings, lower};
 use tessera_run::{Run, open};
 use tessera_testkit::Noise;
 use tessera_testkit::graphs::{SsmScan, ragged_delta, ssm_scan};
@@ -27,7 +28,6 @@ fn pack(d: [usize; 5], qkv: [Vec<f32>; 3], gb: [Vec<f32>; 2], sp: [Vec<u32>; 2])
         Tensor::u32(vec![r], p),
     ]
 }
-
 fn make_inputs([h, kh, dk, dv]: [usize; 4], sl: Vec<u32>, pos: Vec<u32>, seed: u64) -> [Tensor; 7] {
     let (r, mut rng) = (sl.len(), Noise(seed));
     let mut v = |n: usize, f: fn(f32) -> f32| (0..n).map(|_| f(rng.draw())).collect();
@@ -43,16 +43,13 @@ fn make_inputs([h, kh, dk, dv]: [usize; 4], sl: Vec<u32>, pos: Vec<u32>, seed: u
     ];
     pack([r, h, kh, dk, dv], qkv, gb, [sl, pos])
 }
-
 fn assert_close(got: &[f32], want: &[f32], lim: f32, min_cos: f32, lbl: &str) {
     let (off, cos) = diff_cos(got, want);
     let ok = got.len() == want.len() && got.iter().all(|x| x.is_finite());
     assert!(ok && off < lim && cos > min_cos, "{lbl}: {off:.3e}");
 }
-
 type WyEnv<'a> = (&'a Graph, &'a Device, &'a Settings);
 type WyIo<'a> = ([Tensor; 7], Option<&'a [Tensor; 7]>);
-
 fn check_wy(env: WyEnv<'_>, io: WyIo<'_>, (max_err, label): (f32, &str)) {
     let ((g, dev_bf16, settings), (in_pf, in_dec)) = (env, io);
     let mut store = Store::default();
@@ -84,13 +81,9 @@ fn cuda_plat(arch: &str, dyn_kb: usize) -> Platform {
     p.limits.dynamic_group_bytes = dyn_kb * 1024;
     p
 }
-
-/// The entry of step 0 at `rows` rows.
 fn row_entry(g: &Graph, rows: u64, dev: &Device) -> String {
     step_entry(&lower(g, 0, &[(Rows, rows)], dev).unwrap().steps[0]).to_string()
 }
-
-/// Lowering selects dec128, wy128, fallbacks, chunk64, and scoped knobs.
 #[test]
 fn cuda_delta_lowering() {
     let s = Settings::default();
@@ -311,16 +304,17 @@ fn cuda_delta_parity() {
 }
 
 fn ssm_nem(seqs: u64, rows: u64) -> Graph {
-    let s = SsmScan {
+    let [context, heads, groups, state_dim, head_dim] = [0, 64, 8, 128, 64];
+    let max_rows = Some(rows);
+    ssm_scan(&SsmScan {
         seqs,
-        context: 0,
-        max_rows: Some(rows),
-        heads: 64,
-        groups: 8,
-        state_dim: 128,
-        head_dim: 64,
-    };
-    ssm_scan(&s)
+        context,
+        max_rows,
+        heads,
+        groups,
+        state_dim,
+        head_dim,
+    })
 }
 
 /// One-row delta and SSM entries match dec128 bit-for-bit.
@@ -331,11 +325,8 @@ fn cuda_delta_one_exact() {
     };
     let dev = Device::guess(&settings);
     let chk = |g: Graph, dims, ssm: bool, tag| {
-        let ds = [
-            dev.clone(),
-            tuned(&dev, &[format!("cuda_{tag}_rows:one_row=0")]),
-        ];
-        let plans = ds.map(|d| lower(&g, 0, &[(Rows, 1)], &d).unwrap());
+        let d0 = tuned(&dev, &[format!("cuda_{tag}_rows:one_row=0")]);
+        let plans = [dev.clone(), d0].map(|d| lower(&g, 0, &[(Rows, 1)], &d).unwrap());
         let ents = plans.each_ref().map(|p| step_entry(&p.steps[0]));
         assert_eq!(
             ents,
@@ -351,11 +342,27 @@ fn cuda_delta_one_exact() {
             let vs: Vec<_> = ins.iter().map(Tensor::view).collect();
             let [a, b] = runners.each_mut().map(|r| r.run(&vs).unwrap().remove(0));
             let (af, bf) = (a.floats().unwrap(), b.floats().unwrap());
-            let eq = af.iter().zip(bf).all(|(x, y)| x.to_bits() == y.to_bits());
-            assert!(eq, "{tag} {i}");
+            assert!(
+                af.iter().zip(bf).all(|(x, y)| x.to_bits() == y.to_bits()),
+                "{tag} {i}"
+            );
         }
     };
     let gd = ragged_delta(4, [4, 2, 128, 128], 256);
     chk(gd, [4, 2, 128, 128], false, "delta");
     chk(ssm_nem(4, 256), [64, 8, 128, 64], true, "ssm");
+    let (f, mut gbf) = (BF16_FORM, ssm_nem(4, 128));
+    let dbf = dev.pinned(Pins::all(f).activations(f).outputs(f));
+    gbf.entries[0].inputs[..5]
+        .iter_mut()
+        .for_each(|p| p.ty.dtype = Bf);
+    gbf.nodes.iter_mut().for_each(|n| {
+        if n.ty.dtype == F32 {
+            n.ty.dtype = Bf;
+        }
+    });
+    let pk = lower(&gbf, 0, &[(Rows, 1), (PEEK, 1)], &dbf).unwrap();
+    let st = |i: usize| pk.steps[i].kernel.launches(&pk.steps[i])[0].args[16].clone();
+    assert!(matches!(st(0), Arg::Value(b) if b.as_slice() == 126u32.to_ne_bytes()));
+    assert!(matches!(st(pk.commit().start), Arg::Value(b) if b.as_slice() == 127u32.to_ne_bytes()));
 }
