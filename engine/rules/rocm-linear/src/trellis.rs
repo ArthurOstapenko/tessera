@@ -65,17 +65,12 @@ fn dtr_ks_for(m: usize, n: usize, k: usize, narrow_m: usize, targets: [usize; 2]
     if m > 16 || ibs <= 1 {
         return 1;
     }
-    let target = if m <= narrow_m {
-        targets[0]
-    } else {
-        targets[1]
-    };
-    let cap = ibs.min(16);
-    target.div_ceil(n / BLOCK).clamp(1, cap)
-}
-
-fn small_tile(m: usize) -> usize {
-    if m <= 16 { 16 } else { 32 }
+    let cap = ibs.min(8);
+    let raw = targets[usize::from(m > narrow_m)]
+        .div_ceil(n / BLOCK)
+        .clamp(1, cap);
+    let hi = if m <= narrow_m { cap.min(raw * 2) } else { raw };
+    (raw..=hi).find(|&ks| ibs.is_multiple_of(ks)).unwrap_or(raw)
 }
 
 fn eval_rocm_trellis(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
@@ -109,7 +104,7 @@ fn eval_rocm_trellis(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         n,
         k,
         ks,
-        tile: small_tile(m),
+        tile: if m <= 16 { 16 } else { 32 },
         min_blocks: None,
         bits: d.bits,
         book: d.book,
