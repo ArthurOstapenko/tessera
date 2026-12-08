@@ -55,6 +55,6 @@ fn twy_bounds_reject_wrap() {
     assert!(ok(u32::MAX as usize, q, 16, b).is_none());
     assert_eq!(
         (ok(1, q, 16, [4, 0]), ok(1, m, TWY_R, [4, 0])),
-        (Some(128), Some(TWY_W))
+        (Some(256), Some(TWY_W * 2))
     );
 }

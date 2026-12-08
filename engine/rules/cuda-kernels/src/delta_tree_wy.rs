@@ -10,8 +10,8 @@ use tessera_lower::{
 };
 
 const TWY_THREADS_DEF: usize = 128;
-const TWY_VTILE: usize = 32;
-const TWY_SMEM_BYTES: usize = 43_680;
+const TWY_VTILE: usize = 16;
+const TWY_SMEM_BYTES: usize = 32_944;
 const DEC_FAST_MAX_ROWS: usize = 16;
 const MIN_ROWS_DEF: usize = 4;
 const MIN_SLOT_ROWS_DEF: usize = 4;
@@ -33,7 +33,7 @@ kernel_file! {
     check = propose_tree_wy,
     concrete {
         twy_threads: TWY_THREADS = 128;
-        twy_groups: TWY_GROUPS = 2, knob 1..=2;
+        twy_groups: TWY_GROUPS = 3, knob 1..=3;
     }
 }
 

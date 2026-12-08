@@ -127,7 +127,7 @@ fn twy_cuda_parity() {
     assert!(!hit(&q4, 4, &d_m, TWY) && hit(&q4, 8, &d_m, TWY));
     assert!(!hit(&q4, 32, &td(&s1, cap), TWY) && hit(&q4, 32, &td(&s0, cap), TWY));
     let txt = |d| step_text(&lo(&q4, &[(Rows, 16)], d).unwrap().steps[0]);
-    assert!(txt(&s1).contains("TWY_GROUPS 2\n"));
+    assert!(txt(&s1).contains("TWY_GROUPS 3\n"));
     assert!(txt(&td(&s1, "delta_tree_wy:twy_groups=1")).contains("TWY_GROUPS 1\n"));
     let Some(set) = gpu_runs(Backend::Cuda) else {
         return;
