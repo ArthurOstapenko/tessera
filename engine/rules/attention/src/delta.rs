@@ -303,6 +303,7 @@ fn delta_load(k: &Delta, _: usize) -> Option<Load> {
         trip: Ops {
             float: (d.key_width * 4) as f64,
             special: d.key_width as f64,
+            loads: d.key_width as f64,
             ..Ops::default()
         },
         reads: vec![state_bytes + vo_bytes + qkd_bytes],
