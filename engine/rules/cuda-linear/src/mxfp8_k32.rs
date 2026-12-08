@@ -32,6 +32,7 @@ const FLAG_Y_BF16: u32 = 1 << 2;
 const FLAG_R_MM: u32 = 1 << 3;
 const FLAG_R_SIG: u32 = 1 << 4;
 const FLAG_R_MUL: u32 = 1 << 5;
+const FLAG_EARLY: u32 = 1 << 6;
 
 mod base {
     use super::*;
@@ -222,6 +223,7 @@ pub(crate) fn check_grid(grid: Shape) -> Option<()> {
     load = hc_load,
     load_key = load_key((self.m, self.hc, self.h, self.k, self.flags, self.mode, self.blackwell, self.tune)),
     row_slice = (m, 1, 1, 5, 0, 0),
+    pdl,
 )]
 struct HcUpMixMx8 {
     m: usize,
@@ -362,6 +364,7 @@ fn hc_load(k: &HcUpMixMx8, _: usize) -> Option<Load> {
     shape = self.mode.grid(self.m, self.n, false),
     load = mm_load,
     load_key = load_key((self.m, self.n, self.k, self.flags, self.mode, self.blackwell, self.tune)),
+    pdl,
 )]
 struct MmMx8K32 {
     m: usize,
@@ -498,7 +501,8 @@ fn propose_hc_up(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Dr
             | flag(y_bf16, FLAG_Y_BF16)
             | flag(mm_bf16, FLAG_R_MM)
             | flag(sig_bf16, FLAG_R_SIG)
-            | flag(mul_bf16 || r_bf16, FLAG_R_MUL);
+            | flag(mul_bf16 || r_bf16, FLAG_R_MUL)
+            | flag(tree.weighed(up_t), FLAG_EARLY);
         let allow_tc = tree.compute_at(mm_t) == Compute::Bf16;
         let target = plan_target(tree, m);
         let dispatch = DispatchTune::at(&tree.knobs, target);
@@ -526,7 +530,9 @@ fn propose_mm_k32(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         return None;
     }
     check_bounds(site.m, site.n, site.k, 1)?;
-    let flags = flag(site.x_bf16, FLAG_X_BF16) | flag(site.y_bf16, FLAG_Y_BF16);
+    let flags = flag(site.x_bf16, FLAG_X_BF16)
+        | flag(site.y_bf16, FLAG_Y_BF16)
+        | flag(tree.weighed(site.w_t), FLAG_EARLY);
     let allow_tc = tree.compute_at(at) == Compute::Bf16;
     let target = plan_target(tree, site.m);
     let dispatch = DispatchTune::at(&tree.knobs, target);

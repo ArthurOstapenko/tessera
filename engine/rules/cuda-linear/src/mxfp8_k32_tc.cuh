@@ -44,6 +44,7 @@ constexpr u32 MK_Y_BF16 = 1u << 2u;
 constexpr u32 MK_R_MM = 1u << 3u;
 constexpr u32 MK_R_SIG = 1u << 4u;
 constexpr u32 MK_R_MUL = 1u << 5u;
+constexpr u32 MK_EARLY = 1u << 6u;
 
 TESSERA_FN float mk_r_bf16(float v) {
     return __uint_as_float(u32(mma::f32_to_bf16(v)) << 16u);
@@ -570,8 +571,10 @@ TESSERA_FN void mk_tc_fast(
     __shared__ MkFastSmem<BM> sm;
     u32 nchunks = (nblk + 1u) >> 1u;
     u32 st = 0u;
+    if ((flags & MK_EARLY) == 0u) TESSERA_PDL();
     mk_stage_fast<HC4>(sm.k.sw[0], sm.k.w_ph[0], w, n0, out_cols, row_bytes, w_total, 0u,
                        min(2u, nblk), tid);
+    if ((flags & MK_EARLY) != 0u) TESSERA_PDL();
 #if MK_BLACKWELL
     mk_quant_fast<BM>(sm.k.sx[0], sm.k.sxs[0], x, m, r0, k, 0u, min(2u, nblk), x_bf16, tid);
 #endif

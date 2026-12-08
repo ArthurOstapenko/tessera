@@ -98,7 +98,7 @@ TESSERA_FN void mk_accum_one(float acc[RM], const u32* sm_u32, const u8* sm_u8,
 template <bool PREFETCH, u32 RM>
 TESSERA_FN void mk_stream_row(float acc[RM], u32* sm_u32, const u8* __restrict__ x_base,
                               const u8* __restrict__ w_a, bool x_bf16, u32 phase, u64 w_rem,
-                              u32 nblk, u32 k, u32 active_m, u32 lane, u64 pol) {
+                              u32 nblk, u32 k, u32 active_m, u32 lane, u64 pol, bool early) {
     u32 tail_lanes = (phase == 0u) ? 1u : 2u, chunks = nblk >> 4u, tail_blk = nblk & 15u;
     u32 b_off0 = phase + (lane >> 2u) * 33u;
     u32 q_off0 = b_off0 + 1u + ((lane & 3u) << 3u), w0_idx = q_off0 >> 2u, sh = (q_off0 & 3u) << 3u;
@@ -114,8 +114,12 @@ TESSERA_FN void mk_stream_row(float acc[RM], u32* sm_u32, const u8* __restrict__
             d0 = mk_ld_evict4_safe(w_a, u64(chunks) * 528ull + u64(lane << 4u), w_rem, pol);
     };
     if constexpr (PREFETCH) {
+        if (!early) TESSERA_PDL();
         if (chunks > 0u) ld_full(0u, cur0, cur1);
         else if (tail_blk > 0u) ld_tail(cur0);
+        if (early) TESSERA_PDL();
+    } else {
+        (void)early;
     }
     for (u32 ch = 0u; ch < chunks; ch++) {
         if constexpr (PREFETCH) {
@@ -177,73 +181,77 @@ TESSERA_FN void mk_stream(const u8* __restrict__ x, const u8* __restrict__ w,
         else { const float* xf = reinterpret_cast<const float*>(x_base) + c; a = *reinterpret_cast<const float4*>(xf); b = *reinterpret_cast<const float4*>(xf + 4u); }
     };
     if constexpr (HC_MIX && RM == 1u) {
+        if (nblk <= 8u && streams <= 4u) {
+            uint4 wv[4]; u32 ph[4];
+            if ((flags & MK_EARLY) == 0u) TESSERA_PDL();
+#pragma unroll
+            for (u32 s = 0u; s < 4u; s++) if (s < streams) {
+                u64 ro = u64(s * out_cols + col) * row_bytes, wa = ro & ~15ull;
+                ph[s] = u32(ro & 15ull);
+                if (lane < ((ph[s] + u32(row_bytes) + 15u) >> 4u)) wv[s] = mk_ld_evict4_safe(w + wa, u64(lane << 4u), w_total - wa, pol);
+            }
+            if ((flags & MK_EARLY) != 0u) TESSERA_PDL();
+            u32 blk0 = lane >> 2u; if (blk0 < nblk) ld_x8(lane << 3u, rx0, rx1);
+            float hvl = (lane < streams) ? mk_ld_e(hn, u64(m0) * u64(total_w_rows) + u64(lane * out_cols + col), hn_bf16) : 0.0f, sum0 = 0.0f;
+            const u8* sm_u8 = reinterpret_cast<const u8*>(sm_u32);
+#pragma unroll
+            for (u32 s = 0u; s < 4u; s++) {
+                float hv = __shfl_sync(0xFFFFFFFFu, hvl, s);
+                if (s < streams) {
+                    u32 phase = ph[s], b_off0 = phase + blk0 * 33u, q_off0 = b_off0 + 1u + ((lane & 3u) << 3u);
+                    if (lane < ((phase + u32(row_bytes) + 15u) >> 4u)) *reinterpret_cast<uint4*>(sm_u32 + (lane << 2u)) = wv[s];
+                    __syncwarp();
+                    float a0 = (blk0 < nblk) ? mk_dot8(0.0f, mk_ld_sm2(sm_u32, q_off0 >> 2u, (q_off0 & 3u) << 3u), lu_e8m0(sm_u8[b_off0]), rx0, rx1) : 0.0f;
+                    if (s + 1u < streams) __syncwarp();
+                    a0 = lu_warp_sum(a0); if (lane == 0u) sum0 += mk_mix_val(a0, hv, flags);
+                }
+            }
+            if (lane == 0u) mk_st_e(out, u64(m0) * u64(out_cols) + u64(col), sum0 * (1.0f / float(streams)), y_bf16);
+            return;
+        }
+    }
+    constexpr bool DO_PREFETCH = (RM <= 4u) && !HC_MIX;
+    if constexpr (!DO_PREFETCH) TESSERA_PDL();
+    if constexpr (HC_MIX && RM == 1u) {
         if (reg_x) {
-            u32 blk0 = lane >> 2u;
-            if (blk0 < nblk) ld_x8(lane << 3u, rx0, rx1);
+            u32 blk0 = lane >> 2u; if (blk0 < nblk) ld_x8(lane << 3u, rx0, rx1);
             if (nblk > 8u && (8u + blk0) < nblk) ld_x8(256u + (lane << 3u), rx2, rx3);
         }
     }
     float sum[RM];
-    if constexpr (HC_MIX) {
-#pragma unroll
-        for (u32 r = 0u; r < RM; r++) sum[r] = 0.0f;
-    }
-    constexpr bool DO_PREFETCH = (RM <= 4u) && !HC_MIX;
+    if constexpr (HC_MIX) { for (u32 r = 0u; r < RM; r++) sum[r] = 0.0f; }
     for (u32 s = 0u; s < streams; s++) {
         u32 w_row = s * out_cols + col;
         u64 row_off = u64(w_row) * row_bytes, w0_a_off = row_off & ~15ull, w_rem = w_total - w0_a_off;
-        u32 phase = u32(row_off & 15ull);
-        const u8* w_a = w + w0_a_off;
-        float acc[RM];
-#pragma unroll
-        for (u32 r = 0u; r < RM; r++) acc[r] = 0.0f;
+        u32 phase = u32(row_off & 15ull); const u8* w_a = w + w0_a_off;
+        float acc[RM]; for (u32 r = 0u; r < RM; r++) acc[r] = 0.0f;
         if (HC_MIX && RM == 1u && reg_x) {
             u32 nvecs = (phase + u32(row_bytes) + 15u) >> 4u;
             if (lane < nvecs) *reinterpret_cast<uint4*>(sm_u32 + (lane << 2u)) = mk_ld_evict4_safe(w_a, u64(lane << 4u), w_rem, pol);
             if (nvecs > 32u && lane < (nvecs - 32u)) *reinterpret_cast<uint4*>(sm_u32 + 128u + (lane << 2u)) = mk_ld_evict4_safe(w_a, 512ull + u64(lane << 4u), w_rem, pol);
             __syncwarp();
             const u8* sm_u8 = reinterpret_cast<const u8*>(sm_u32);
-            u32 blk0 = lane >> 2u, b_off0 = phase + blk0 * 33u, q_off0 = b_off0 + 1u + ((lane & 3u) << 3u);
-            u32 w0_idx = q_off0 >> 2u, sh = (q_off0 & 3u) << 3u;
+            u32 blk0 = lane >> 2u, b_off0 = phase + blk0 * 33u, q_off0 = b_off0 + 1u + ((lane & 3u) << 3u), w0_idx = q_off0 >> 2u, sh = (q_off0 & 3u) << 3u;
             if (blk0 < nblk) acc[0] = mk_dot8(acc[0], mk_ld_sm2(sm_u32, w0_idx, sh), lu_e8m0(sm_u8[b_off0]), rx0, rx1);
             if (nblk > 8u && (8u + blk0) < nblk) acc[0] = mk_dot8(acc[0], mk_ld_sm2(sm_u32, w0_idx + 66u, sh), lu_e8m0(sm_u8[b_off0 + 264u]), rx2, rx3);
             __syncwarp();
-        } else {
-            mk_stream_row<DO_PREFETCH, RM>(acc, sm_u32, x_base, w_a, x_bf16, phase, w_rem, nblk, k, active_m, lane, pol);
-        }
+        } else mk_stream_row<DO_PREFETCH, RM>(acc, sm_u32, x_base, w_a, x_bf16, phase, w_rem, nblk, k, active_m, lane, pol, (flags & MK_EARLY) != 0u);
 #pragma unroll
         for (u32 r = 0u; r < RM; r++) if (r < active_m) acc[r] = lu_warp_sum(acc[r]);
-        if (lane == 0u) {
-#pragma unroll
-            for (u32 r = 0u; r < RM; r++) {
-                if (r < active_m) {
-                    if constexpr (HC_MIX) sum[r] += mk_mix_val(acc[r], mk_ld_e(hn, u64(m0 + r) * u64(total_w_rows) + u64(w_row), hn_bf16), flags);
-                    else mk_st_e(out, u64(m0 + r) * u64(out_cols) + u64(col), acc[r], y_bf16);
-                }
-            }
+        if (lane == 0u) for (u32 r = 0u; r < RM; r++) if (r < active_m) {
+            if constexpr (HC_MIX) sum[r] += mk_mix_val(acc[r], mk_ld_e(hn, u64(m0 + r) * u64(total_w_rows) + u64(w_row), hn_bf16), flags);
+            else mk_st_e(out, u64(m0 + r) * u64(out_cols) + u64(col), acc[r], y_bf16);
         }
     }
-    if constexpr (HC_MIX) {
-        if (lane == 0u) {
-            float inv_hc = 1.0f / float(streams);
-#pragma unroll
-            for (u32 r = 0u; r < RM; r++) if (r < active_m) mk_st_e(out, u64(m0 + r) * u64(out_cols) + u64(col), sum[r] * inv_hc, y_bf16);
-        }
+    if constexpr (HC_MIX) if (lane == 0u) {
+        float inv_hc = 1.0f / float(streams);
+        for (u32 r = 0u; r < RM; r++) if (r < active_m) mk_st_e(out, u64(m0 + r) * u64(out_cols) + u64(col), sum[r] * inv_hc, y_bf16);
     }
 }
 
 template <u32 BN, u32 SW_W, u32 THREADS, u32 MAX_NB>
-TESSERA_FN void mk_stage_w(
-    u32 (&sw)[BN][SW_W],
-    u8 (&w_ph)[BN],
-    const u8* w,
-    u32 w_row0,
-    u32 row_limit,
-    u64 row_bytes,
-    u64 w_total,
-    u32 b0,
-    u32 nb,
-    u32 tid) {
+TESSERA_FN void mk_stage_w(u32 (&sw)[BN][SW_W], u8 (&w_ph)[BN], const u8* w, u32 w_row0,
+                           u32 row_limit, u64 row_bytes, u64 w_total, u32 b0, u32 nb, u32 tid) {
     constexpr u32 MAX_VECS = (MAX_NB * 33u + 30u) >> 4u;
     constexpr u32 V_TOT = BN * MAX_VECS;
     u32 active_vecs = (nb * 33u + 30u) >> 4u;
@@ -411,21 +419,9 @@ TESSERA_FN void mk_mma_f16(
 #endif
 
 template <u32 WM, u32 WN>
-TESSERA_FN void mk_tc_mix(
-    float (&mix)[WM][WN][4],
-    const float (&acc)[WM][WN][4],
-    const u8* hn,
-    u32 m,
-    u32 out_cols,
-    u32 total_w_rows,
-    u32 r0,
-    u32 n0,
-    u32 s_off,
-    u32 m_base,
-    u32 n_base,
-    u32 g,
-    u32 t,
-    u32 flags) {
+TESSERA_FN void mk_tc_mix(float (&mix)[WM][WN][4], const float (&acc)[WM][WN][4], const u8* hn,
+                          u32 m, u32 out_cols, u32 total_w_rows, u32 r0, u32 n0, u32 s_off,
+                          u32 m_base, u32 n_base, u32 g, u32 t, u32 flags) {
     bool hn_bf16 = (flags & MK_HN_BF16) != 0u;
 #pragma unroll
     for (u32 mi = 0u; mi < WM; mi++) {
@@ -452,19 +448,9 @@ TESSERA_FN void mk_tc_mix(
 }
 
 template <u32 WM, u32 WN>
-TESSERA_FN void mk_tc_store(
-    const float (&vals)[WM][WN][4],
-    u8* out,
-    u32 m,
-    u32 out_cols,
-    u32 r0,
-    u32 n0,
-    u32 m_base,
-    u32 n_base,
-    u32 g,
-    u32 t,
-    float scale,
-    bool y_bf16) {
+TESSERA_FN void mk_tc_store(const float (&vals)[WM][WN][4], u8* out, u32 m, u32 out_cols, u32 r0,
+                            u32 n0, u32 m_base, u32 n_base, u32 g, u32 t, float scale,
+                            bool y_bf16) {
 #pragma unroll
     for (u32 mi = 0u; mi < WM; mi++) {
         u32 row0 = r0 + m_base + (mi << 4u) + g;
@@ -487,16 +473,8 @@ TESSERA_FN void mk_tc_store(
 }
 
 template <bool HC_MIX, u32 BM, u32 BN, u32 WM, u32 WN, u32 WN_WARPS, u32 THREADS, bool CACHE_X>
-TESSERA_FN void mk_tc(
-    const u8* __restrict__ x,
-    const u8* __restrict__ w,
-    const u8* __restrict__ hn,
-    u8* __restrict__ out,
-    u32 m,
-    u32 out_cols,
-    u32 k,
-    u32 hc,
-    u32 flags) {
+TESSERA_FN void mk_tc(const u8* __restrict__ x, const u8* __restrict__ w, const u8* __restrict__ hn,
+                      u8* __restrict__ out, u32 m, u32 out_cols, u32 k, u32 hc, u32 flags) {
     u32 nb_tiles = (out_cols + BN - 1u) / BN;
     u32 mb_tiles = (m + BM - 1u) / BM;
     u32 bx;
@@ -538,11 +516,6 @@ TESSERA_FN void mk_tc(
     constexpr u32 SX_W = CACHE_X ? 84u : 36u;
     constexpr u32 SXS_W = CACHE_X ? 12u : 4u;
     __shared__ MkMx8Smem<BM, BN, SX_W, SXS_W> sm;
-    bool cached_x = CACHE_X && (nblk <= 10u);
-    if (cached_x) {
-        mk_quant_tile<BM, SX_W, SXS_W, THREADS>(sm.sx, sm.sxs, x, m, r0, k, 0u, 0u, nblk, x_bf16,
-                                                tid);
-    }
 #else
     constexpr u32 CH_SH = 1u;
     constexpr u32 CH_NB = 2u;
@@ -552,8 +525,17 @@ TESSERA_FN void mk_tc(
 
     u32 nchunks = (nblk + CH_NB - 1u) >> CH_SH;
     u32 st = 0u;
+    if ((flags & MK_EARLY) == 0u) TESSERA_PDL();
     mk_stage_w<BN, SW_W, THREADS, CH_NB>(sm.sw[0], sm.w_ph[0], w, n0, out_cols, row_bytes, w_total,
                                          0u, min(CH_NB, nblk), tid);
+    if ((flags & MK_EARLY) != 0u) TESSERA_PDL();
+#if MK_BLACKWELL
+    bool cached_x = CACHE_X && (nblk <= 10u);
+    if (cached_x) {
+        mk_quant_tile<BM, SX_W, SXS_W, THREADS>(sm.sx, sm.sxs, x, m, r0, k, 0u, 0u, nblk, x_bf16,
+                                                tid);
+    }
+#endif
 
     for (u32 s = 0u; s < streams; s++) {
         float acc[WM][WN][4];
