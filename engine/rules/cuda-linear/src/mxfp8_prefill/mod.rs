@@ -203,8 +203,8 @@ pub fn split_red_draft(
 pub(crate) const SRC: &str = include_str!("../mxfp8_prefill.cu");
 const SMEM_256: usize = 81_952;
 const SMEM_256_K32: usize = 94_240;
-pub(crate) const SMEM_128: usize = 37_904;
-pub(crate) const SMEM_128_K32: usize = 46_096;
+pub(crate) const SMEM_128: usize = 37_936;
+pub(crate) const SMEM_128_K32: usize = 46_128;
 const MIN_ROWS_256: usize = 256;
 const MIN_ROWS_128: usize = 128;
 const MIN_GROUPS_256: usize = 48;
@@ -225,7 +225,7 @@ const fn smem_256(k: usize) -> usize {
 
 pub(crate) const MAX_M: usize = (u32::MAX as usize) - 256;
 pub(crate) const MAX_N: usize = (u32::MAX as usize) - 128;
-pub(crate) const MAX_K: usize = (u32::MAX as usize) - 256;
+pub(crate) const MAX_K: usize = ((u32::MAX as usize / 33) * 32) & !255;
 
 tessera_device::device_module!(
     pub(crate) mxfp8_prefill_source,
@@ -307,7 +307,7 @@ pub fn check_bounds(m: usize, n: usize, k: usize, ks: usize) -> Option<()> {
     u32::try_from(n.div_ceil(128).checked_mul(mb128)?).ok()?;
     i32::try_from(n.div_ceil(128).checked_mul(ks)?).ok()?;
     i32::try_from((out_elems / 4).div_ceil(256)).ok()?;
-    for v in [m, n, k, kp, ks] {
+    for v in [m, n, k, kp, ks, (k / 32) * 33] {
         u32::try_from(v).ok()?;
     }
     Some(())

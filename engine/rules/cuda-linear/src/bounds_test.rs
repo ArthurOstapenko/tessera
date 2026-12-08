@@ -182,12 +182,14 @@ fn fp8_g128_lowers() {
 
 #[test]
 fn mxfp8_multi_bounds() {
-    use crate::mxfp8_prefill::{MAX_N, check_bounds as pf_bounds, check_multi_bounds};
+    use crate::mxfp8_prefill::{MAX_K, MAX_N, check_bounds as pf_bounds, check_multi_bounds};
     assert!(check_multi_bounds(2048, &[2048, 256, 256], 8192, 1).is_some());
     assert!(check_multi_bounds(128, &[2048, 256, 256], 8192, 5).is_some());
     assert!(check_multi_bounds(256, &[512, 512], 576, 1).is_some());
     assert!(check_multi_bounds(256, &[512, 512], 608, 1).is_some());
     assert!(pf_bounds(128, 128, 32, 1).is_some());
+    assert!(pf_bounds(128, 128, MAX_K, 1).is_some());
+    assert!(pf_bounds(128, 128, MAX_K + 32, 1).is_none());
     assert!(pf_bounds(128, 128, 48, 1).is_none());
     assert!(pf_bounds(128, 128, 32, 2).is_none());
     assert!(pf_bounds(2_097_024, 128, 576, 1).is_some());
