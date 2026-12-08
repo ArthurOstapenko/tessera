@@ -290,6 +290,7 @@ struct dtr_run {
     }
 
 #if !defined(MMA_ONLY_KIND) || MMA_ONLY_KIND == 1
+#define DTR_K4_PAIR(N, B, NT, BLK) DTR_DEF(N##s, 8u, B, NT, true, true, BLK) DTR_DEF(N, 8u, B, NT, true, false, BLK)
 #if defined(MMA_ONLY_M1F)
 #define DTR_M1F_DEF(NAME, NT, MIN_BLK)                                                        \
     extern "C" __global__ __launch_bounds__(DTR_THREADS, MIN_BLK) void NAME(                          \
@@ -306,19 +307,20 @@ struct dtr_run {
 DTR_M1F_DEF(dtr_m1f1, 1u, DTR_T1_BLK)
 DTR_M1F_DEF(dtr_m1f2, 2u, DTR_T2_BLK)
 DTR_M1F_DEF(dtr_m1f4, 4u, DTR_T4_BLK)
+#elif defined(MMA_ONLY_DTR_PMUL1X)
+DTR_K4_PAIR(dtr_k4_pmul1x_t1, trellis::BOOK_PMUL1X, 1u, DTR_T1_BLK)
+DTR_K4_PAIR(dtr_k4_pmul1x_t2, trellis::BOOK_PMUL1X, 2u, DTR_T2_BLK)
+DTR_K4_PAIR(dtr_k4_pmul1x_t4, trellis::BOOK_PMUL1X, 4u, DTR_T4_BLK)
 #elif !defined(MMA_ONLY_K2_GEN)
-DTR_DEF(dtr_k4_t1s, 8u, trellis::BOOK_MCG, 1u, true, true, DTR_T1_BLK)
-DTR_DEF(dtr_k4_t1, 8u, trellis::BOOK_MCG, 1u, true, false, DTR_T1_BLK)
+DTR_K4_PAIR(dtr_k4_t1, trellis::BOOK_MCG, 1u, DTR_T1_BLK)
 DTR_DEF(dtr_k4_p1s, 8u, trellis::BOOK_MCG, 1u, false, true, DTR_T1_BLK)
 DTR_DEF(dtr_k4_p1, 8u, trellis::BOOK_MCG, 1u, false, false, DTR_T1_BLK)
-DTR_DEF(dtr_k4_t2s, 8u, trellis::BOOK_MCG, 2u, true, true, DTR_T2_BLK)
-DTR_DEF(dtr_k4_t2, 8u, trellis::BOOK_MCG, 2u, true, false, DTR_T2_BLK)
+DTR_K4_PAIR(dtr_k4_t2, trellis::BOOK_MCG, 2u, DTR_T2_BLK)
 DTR_DEF(dtr_k4_t4s, 8u, trellis::BOOK_MCG, 4u, true, true, DTR_T4_BLK)
 DTR_DEF(dtr_k4_t4, 8u, trellis::BOOK_MCG, 4u, true, false, DTR_T4_BLK)
 DTR_DEF(dtr_k4_mul1_t1s, 8u, trellis::BOOK_MUL1, 1u, true, true, DTR_T1_BLK)
 DTR_DEF(dtr_k4_mul1_t1, 8u, trellis::BOOK_MUL1, 1u, true, false, DTR_T1_BLK)
-DTR_DEF(dtr_k4_mul1_t2s, 8u, trellis::BOOK_MUL1, 2u, true, true, DTR_T2_BLK)
-DTR_DEF(dtr_k4_mul1_t2, 8u, trellis::BOOK_MUL1, 2u, true, false, DTR_T2_BLK)
+DTR_K4_PAIR(dtr_k4_mul1_t2, trellis::BOOK_MUL1, 2u, DTR_T2_BLK)
 DTR_DEF(dtr_k4_mul1_t4s, 8u, trellis::BOOK_MUL1, 4u, true, true, DTR_T4_BLK)
 DTR_DEF(dtr_k4_mul1_t4, 8u, trellis::BOOK_MUL1, 4u, true, false, DTR_T4_BLK)
 
