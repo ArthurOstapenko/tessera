@@ -1,4 +1,4 @@
-//! E4M3 copies of PMCGX prefill experts, made on first use.
+//! E4M3 copies of PMCGX/MUL1 prefill experts, made on first use.
 
 use std::collections::HashMap;
 use std::ffi::CStr;
@@ -26,11 +26,13 @@ fn made() -> Box<dyn Interposer> {
     Box::new(E4m3Cache::default())
 }
 
-/// Maps compute-bound `rocm_pick_pf{64,128}_pmcgx` entries to cache slots.
-fn pf_slot(name: &str) -> Option<usize> {
+/// Maps compute-bound prefill entries to `(pf_slot, book_slot)` indices.
+fn pf_slot(name: &str) -> Option<(usize, usize)> {
     match name {
-        "rocm_pick_pf64_pmcgx" => Some(0),
-        "rocm_pick_pf128_pmcgx" => Some(1),
+        "rocm_pick_pf64_pmcgx" => Some((0, 0)),
+        "rocm_pick_pf128_pmcgx" => Some((1, 0)),
+        "rocm_pick_pf64_mul1" => Some((0, 1)),
+        "rocm_pick_pf128_mul1" => Some((1, 1)),
         _ => None,
     }
 }
@@ -42,6 +44,7 @@ struct CacheKey {
     k: u32,
     count: u32,
     bits: u32,
+    book: u8,
 }
 
 #[derive(Clone, Copy)]
@@ -55,7 +58,7 @@ struct CachedBuf {
 
 #[derive(Clone, Copy)]
 struct ModuleFns {
-    decode: Handle,
+    decode: [Handle; 2],
     pf: [Handle; 2],
 }
 
@@ -175,12 +178,13 @@ impl State {
         if let Some(&cached) = self.modules.get(&key) {
             return cached;
         }
-        const NAMES: [&CStr; 3] = [
+        const NAMES: [&CStr; 4] = [
             c"rocm_decode_e4m3",
+            c"rocm_decode_e4m3_mul1",
             c"rocm_pick_pf64_e4m3",
             c"rocm_pick_pf128_e4m3",
         ];
-        let mut handles = [std::ptr::null_mut(); 3];
+        let mut handles = [std::ptr::null_mut(); 4];
         for (i, name) in NAMES.iter().enumerate() {
             let Ok(h) = raw.function(module, name) else {
                 self.modules.insert(key, None);
@@ -189,8 +193,8 @@ impl State {
             handles[i] = h;
         }
         let fns = ModuleFns {
-            decode: handles[0],
-            pf: [handles[1], handles[2]],
+            decode: [handles[0], handles[1]],
+            pf: [handles[2], handles[3]],
         };
         self.modules.insert(key, Some(fns));
         Some(fns)
@@ -313,7 +317,7 @@ impl Interposer for E4m3Cache {
         spec: LaunchSpec,
         args: &mut KernelArgs,
     ) -> Result<bool, Error> {
-        let Some(slot) = pf_slot(name) else {
+        let Some((slot, book)) = pf_slot(name) else {
             return Ok(false);
         };
         let (Some(w_ptr), Some(n), Some(k), Some(count), Some(bits)) = (
@@ -334,6 +338,7 @@ impl Interposer for E4m3Cache {
             k,
             count,
             bits,
+            book: book as u8,
         };
         let capturing = raw.capturing();
         let (pf_fn, e4m3_ptr) = {
@@ -416,7 +421,7 @@ impl Interposer for E4m3Cache {
                     shared_bytes: 0,
                     stream,
                 };
-                if let Err(e) = raw.launch(fns.decode, decode, &mut dec_args) {
+                if let Err(e) = raw.launch(fns.decode[book], decode, &mut dec_args) {
                     raw.free(ptr);
                     return Err(e);
                 }

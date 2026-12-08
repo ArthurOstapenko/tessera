@@ -214,7 +214,7 @@ struct alignas(16) rocm_dec_smem {
 };
 
 // Decodes one expert's 128-col trellis strip into tile-packed E4M3.
-template <u32 K>
+template <u32 K, u32 BOOK>
 TESSERA_FN void rocm_dec_e4m3_body(rocm_dec_smem& sm, const u8* w, const u8* mat, u8* dst, u32 n,
                                    u32 k, u32 e, u32 ob) {
     constexpr u32 TW = 8u * K;
@@ -238,7 +238,7 @@ TESSERA_FN void rocm_dec_e4m3_body(rocm_dec_smem& sm, const u8* w, const u8* mat
         for (u32 u = 0u; u < 8u; u++) {
             u32 raw = (K == 4u || lane < TW) ? sm.wtiles[cur][(u * 8u + j) * TW + lane] : 0u;
             u32 fa[4];
-            trellis::decode_word<K, trellis::BOOK_PMCGX>(raw, wm, fa);
+            trellis::decode_word<K, BOOK>(raw, wm, fa);
             sm.tile[j][g][p] = rocm_pack_e4m3x2(fa[0]);
             sm.tile[j][g + 8u][p] = rocm_pack_e4m3x2(fa[1]);
             sm.tile[j][g][p + 4u] = rocm_pack_e4m3x2(fa[2]);
@@ -782,17 +782,25 @@ ROCM_PF_GEN_DEF(rocm_pick_pf16_gen, 1u)
 ROCM_PF_GEN_DEF(rocm_pick_pf32_gen, 2u)
 ROCM_PF_GEN_DEF(rocm_pick_pf64_gen, 4u)
 ROCM_PF_GEN_DEF(rocm_pick_pf128_gen, 8u)
-// Decodes PMCGX trellis experts into tile-packed E4M3 weights.
-extern "C" __global__ ROCM_MOE_AUX_BOUNDS void rocm_decode_e4m3(
-    const u8* w, u8* dst, u32 n, u32 k, u32 count, u32 bits) {
+// Decodes trellis experts into tile-packed E4M3 weights.
+template <u32 BOOK>
+TESSERA_FN void rocm_dec_e4m3_run(const u8* w, u8* dst, u32 n, u32 k, u32 count, u32 bits) {
     __shared__ rocm_dec_smem sm;
     u32 ob = blockIdx.x, e = blockIdx.y;
     if (ob >= (n >> 7u) || e >= count) return;
     u32 ek;
     const u8* mat = rocm_picked_mat(w, n, k, bits, e, ek);
-    if (ek == 2u) rocm_dec_e4m3_body<2u>(sm, w, mat, dst, n, k, e, ob);
-    else if (ek == 3u) rocm_dec_e4m3_body<3u>(sm, w, mat, dst, n, k, e, ob);
-    else rocm_dec_e4m3_body<4u>(sm, w, mat, dst, n, k, e, ob);
+    if (ek == 2u) rocm_dec_e4m3_body<2u, BOOK>(sm, w, mat, dst, n, k, e, ob);
+    else if (ek == 3u) rocm_dec_e4m3_body<3u, BOOK>(sm, w, mat, dst, n, k, e, ob);
+    else rocm_dec_e4m3_body<4u, BOOK>(sm, w, mat, dst, n, k, e, ob);
+}
+extern "C" __global__ ROCM_MOE_AUX_BOUNDS void rocm_decode_e4m3(
+    const u8* w, u8* dst, u32 n, u32 k, u32 count, u32 bits) {
+    rocm_dec_e4m3_run<trellis::BOOK_PMCGX>(w, dst, n, k, count, bits);
+}
+extern "C" __global__ ROCM_MOE_AUX_BOUNDS void rocm_decode_e4m3_mul1(
+    const u8* w, u8* dst, u32 n, u32 k, u32 count, u32 bits) {
+    rocm_dec_e4m3_run<trellis::BOOK_MUL1>(w, dst, n, k, count, bits);
 }
 
 #define ROCM_PF_E4M3_DEF(NAME, NT)                                                             \

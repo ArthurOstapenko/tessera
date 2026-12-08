@@ -346,9 +346,11 @@ fn rocm_e4m3_pf_parity() {
         ctx.upload(dsu, &f32_bytes(&su)).unwrap();
         ctx.upload(dsv, &f32_bytes(&sv)).unwrap();
 
-        for (bm, pm_entry, gen_entry) in [
-            (64usize, "rocm_pick_pf64_pmcgx", "rocm_pick_pf64_gen"),
-            (128, "rocm_pick_pf128_pmcgx", "rocm_pick_pf128_gen"),
+        for (book, bm, pm_entry, gen_entry) in [
+            (2u32, 64usize, "rocm_pick_pf64_pmcgx", "rocm_pick_pf64_gen"),
+            (2, 128, "rocm_pick_pf128_pmcgx", "rocm_pick_pf128_gen"),
+            (1, 64, "rocm_pick_pf64_mul1", "rocm_pick_pf64_gen"),
+            (1, 128, "rocm_pick_pf128_mul1", "rocm_pick_pf128_gen"),
         ] {
             let rows = bm * ex - 7;
             let mt = rows.min(rows / bm + ex + 1);
@@ -404,7 +406,7 @@ fn rocm_e4m3_pf_parity() {
                     .u32(k as u32)
                     .u32(ex as u32)
                     .u32(bits)
-                    .u32(2)
+                    .u32(book)
                     .u32(1)
                     .u32(0)
                     .f32(0.0);
@@ -426,7 +428,10 @@ fn rocm_e4m3_pf_parity() {
             let mut want = vec![0u8; rows * n * 4];
             ctx.download(do_cache, &mut got).unwrap();
             ctx.download(do_ref, &mut want).unwrap();
-            assert_eq!(got, want, "bits={bits} bm={bm}: E4M3 cache mismatch");
+            assert_eq!(
+                got, want,
+                "book={book} bits={bits} bm={bm}: E4M3 cache mismatch"
+            );
 
             for p in [dx, dids, dmeta, dpre, do_cache, do_ref] {
                 ctx.free(p);
