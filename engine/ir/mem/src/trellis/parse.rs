@@ -33,12 +33,14 @@ pub fn parse_form_half(name: &str) -> Option<(u32, u32)> {
         ("2p5", 5),
         ("3", 6),
         ("4", 8),
+        ("4p5", 9),
         ("5", 10),
         ("6", 12),
     ];
     let fits = |v: u32| match book {
         MUL1_F16_BOOK => v.is_multiple_of(2),
-        2 | 3 | PMUL1X_BOOK => v <= 8,
+        3 => v <= 9,
+        2 | PMUL1X_BOOK => v <= 8,
         _ => v.is_multiple_of(2) && v <= 8,
     };
     let k2 = widths

@@ -41,7 +41,7 @@ impl DecodeKnobs {
             }
             return out;
         }
-        self.push_plain(&mut out, entry == "ptr_gen" || entry == "ptr_k2_gen");
+        self.push_plain(&mut out, entry.ends_with("_gen"));
         out
     }
 
@@ -154,7 +154,6 @@ pub(super) fn split_load(k: &PickedTrellisSplit, _: usize) -> Option<Load> {
         trips: (s.k / BLOCK).div_ceil(k.ks) as f64,
         reads,
         written: (4 * out * k.ks) as f64,
-        flight: 1024.0,
         ..Load::default()
     };
     apply_decode_trip(s, &mut load);

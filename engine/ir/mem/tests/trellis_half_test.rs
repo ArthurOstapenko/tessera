@@ -187,3 +187,44 @@ fn half_width_shares() {
         [codes, floats(&suh), floats(&svh)]
     );
 }
+
+/// All 256 gate weights match the EXLR8 loader.
+#[test]
+fn k4p5_gate_tile() {
+    let words: [u32; 36] = [
+        0xc4f04b2e, 0x62498d86, 0x3bd0f29, 0xbc1759f3, 0x6880340f, 0x98e45dee, 0xf15e4e32,
+        0x3178f407, 0xfc77a318, 0xf3cf048f, 0xc58b0c9a, 0x2b518568, 0x758837df, 0xdebbc0e4,
+        0x4c5c1f7a, 0xf99c13eb, 0x1c5af095, 0x803e2f3d, 0x2adc5a33, 0xcc2bf80b, 0x74cc0c67,
+        0xf2af8ce0, 0x7c8ccb23, 0x87749a8a, 0xd6e4d9cd, 0xc29b812b, 0x1048b782, 0x52ee44e1,
+        0x6d9664c6, 0x23c4d45a, 0x7bd1f2ef, 0x9d0b2cf8, 0x82d137c5, 0x68b5ddaf, 0x1c5c7dce,
+        0x214da540,
+    ];
+    let tile = words
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect::<Vec<_>>();
+    let (k2, cb) = (9, Codebook::Pmul1xF16);
+    let form = form_for_half(k2, cb).unwrap();
+    let bytes = packed(16, 16, 1, &tile);
+    let values = form.unpack_all(&bytes);
+    assert_eq!(values.len(), 256);
+    let hash = values
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .fold(0xcbf29ce484222325_u64, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+        });
+    assert_eq!(hash, 0xd6f9a6656a490f17);
+    assert_eq!(parse_form_half(form.name()), Some((9, 3)));
+    for book in Codebook::ALL {
+        assert_eq!(form_for_half(k2, book).is_some(), book == cb);
+        assert_eq!(turned_for_half(k2, book).is_some(), book == cb);
+    }
+    for name in [
+        "trellis_k4p5_mul1_f16",
+        "trellis_k4p5_pmcgx",
+        "trellis_k4p5_pmul1x",
+    ] {
+        assert_eq!(parse_form_half(name), None);
+    }
+}

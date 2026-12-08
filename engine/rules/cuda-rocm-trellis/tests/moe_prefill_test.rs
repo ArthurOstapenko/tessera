@@ -325,14 +325,20 @@ fn pf_select_rules() {
     }
     for (fname, book, bits) in [
         ("trellis_k1p5_pmul1x_f16", 3, Some(3)),
+        ("trellis_k4p5_pmul1x_f16", 3, Some(9)),
         ("trellis_mix_pmul1x_f16", 3, None),
         ("trellis_k2p5_pmcgx", 2, Some(5)),
         ("trellis_k3_pmul1x_f16", 3, Some(6)),
         ("trellis_k2p5_pmul1x", 4, Some(5)),
     ] {
         let p = plan_bf16(&plat, fname, 128);
-        assert_entries(fname, &p, &["pf_prep2_f16", "pf_fc1_k2", "pf_dn2_k2"]);
-        for entry in ["pf_fc1_k2", "pf_dn2_k2"] {
+        let pair = if bits == Some(9) {
+            ["pf_fc1_k4p5", "pf_dn2_k4p5"]
+        } else {
+            ["pf_fc1_k2", "pf_dn2_k2"]
+        };
+        assert_entries(fname, &p, &["pf_prep2_f16", pair[0], pair[1]]);
+        for entry in pair {
             assert!(has_def(&p, entry, &format!("#define PF_K2_BOOK {book}")));
             let want = bits.map(|b| format!("#define PF_K2_BITS {b}"));
             assert_eq!(
@@ -340,6 +346,12 @@ fn pf_select_rules() {
                 bits.is_some()
             );
         }
+    }
+    for other in ["trellis_k2p5_pmcgx", "trellis_k2p5_pmul1x_f16"] {
+        let tag = format!("trellis_k4p5_pmul1x_f16+{other}");
+        let p = plan_bf16(&plat, &tag, 128);
+        let fused = "picked_trellis_moe_prefill";
+        assert!(!p.steps.iter().any(|s| s.rule == fused));
     }
     // Whole pmul1x widths stay on MXFP8 tiles.
     for k in [2, 3, 4] {
@@ -481,6 +493,7 @@ fn pf_cuda_parity() {
         "trellis_mix_pmul1x_f16",
         "trellis_k1p5_pmul1x_f16+trellis_k2p5_pmul1x_f16",
         "trellis_k1p5_pmul1x_f16+trellis_k2p5_pmcgx",
+        "trellis_k4p5_pmul1x_f16",
         "trellis_k2p5_pmcgx",
         "trellis_k3_pmul1x_f16",
         "trellis_k3_pmul1x",

@@ -3,7 +3,7 @@
 mod common;
 
 use common::{
-    MoeSpec, PickedCase, cuda_runs, gpu_platform, layer_scope, moe_graph, probe_platform, sm120,
+    MoeSpec, PickedCase, gpu_platform, layer_scope, live_cuda, moe_graph, probe_platform, sm120,
 };
 use tessera_cuda_rocm_trellis as _;
 use tessera_device_linear as _;
@@ -45,13 +45,18 @@ fn check_cuda_select(
     prefix: &str,
     need_fp16: bool,
 ) {
-    let cuda = cuda_sm120();
+    let base = Device::default()
+        .on(cuda_sm120())
+        .with_compute(Compute::Bf16);
     for fname in fnames {
-        let form = named(fname).unwrap();
-        let dev = Device::default()
-            .on(cuda.clone())
-            .with_compute(Compute::Bf16)
-            .pinned(Pins::default().pin("w", form));
+        let prefix = match (*fname, prefix) {
+            ("trellis_k4p5_pmul1x_f16", "ptr_k2_gen") => "ptr_k4p5_gen",
+            ("trellis_k4p5_pmul1x_f16", "dtr_k2_gen") => "dtr_k4p5_gen",
+            _ => prefix,
+        };
+        let dev = base
+            .clone()
+            .pinned(Pins::default().pin("w", named(fname).unwrap()));
         let plan = lower(g, 0, &[(Rows, rows)], &dev).unwrap();
         let step = plan
             .steps
@@ -138,6 +143,7 @@ fn dense_pmul1x_cuda_select() {
         "trellis_k2p5_pmul1x_f16",
         "trellis_k3_pmul1x_f16",
         "trellis_k4_pmul1x_f16",
+        "trellis_k4p5_pmul1x_f16",
         "trellis_k1p5_pmcgx",
         "trellis_k2p5_pmcgx",
         "trellis_k1p5_pmul1x",
@@ -180,6 +186,7 @@ fn picked_pmul1x_cuda_select() {
         "trellis_k2p5_pmul1x_f16",
         "trellis_k3_pmul1x_f16",
         "trellis_k4_pmul1x_f16",
+        "trellis_k4p5_pmul1x_f16",
         "trellis_mix_pmul1x_f16",
         "trellis_k1p5_pmcgx",
         "trellis_k2p5_pmcgx",
@@ -205,9 +212,20 @@ fn picked_pmul1x_cuda_select() {
     }
 }
 
+fn assert_close(tag: &str, got: &[f32], want: &[f32], (max_off, min_cos): (f32, f32)) {
+    assert_eq!(got.len(), want.len(), "{tag}");
+    assert!(got.iter().all(|v| v.is_finite()), "{tag}: non-finite");
+    let (off, cos) = (max_abs_diff(got, want), cosine_f32(got, want));
+    assert!(off < max_off && cos > min_cos, "{tag}: off={off} cos={cos}");
+}
+
 #[test]
 fn half_width_codegen_parity() {
     let g = linear(&[Dim::bounded(Rows, 16)], 128, 128);
+    let targets: Vec<_> = runs()
+        .into_iter()
+        .filter(|s| s.gpu() != Some(Backend::Cuda) || probe_platform(s).is_some())
+        .collect();
     let mut draws = Noise(17);
     let x = Tensor::f32(vec![4, 128], (0..4 * 128).map(|_| draws.draw()).collect());
     let native = Settings {
@@ -219,6 +237,7 @@ fn half_width_codegen_parity() {
         (5, Codebook::Pmcgx),
         (3, Codebook::Pmul1xF16),
         (5, Codebook::Pmul1xF16),
+        (9, Codebook::Pmul1xF16),
     ] {
         let form = form_for_half(k2, book).unwrap();
         let mut s = 13u32 + k2 * 31;
@@ -228,8 +247,8 @@ fn half_width_codegen_parity() {
         });
         let want = ref_matmul(x.floats().unwrap(), &w_f32, [4, 128, 128]);
         assert!(want.iter().all(|v| v.is_finite()));
-        for target in runs().into_iter().chain([native.clone()]) {
-            let mut dev = Device::guess(&target)
+        for target in targets.iter().chain([&native]) {
+            let mut dev = Device::guess(target)
                 .with_compute(Compute::Exact)
                 .pinned(Pins::default().pin("w", load));
             // Keep coded weights on host instead of widening.
@@ -238,41 +257,15 @@ fn half_width_codegen_parity() {
             }
             let plan = lower(&g, 0, &[(Rows, 4)], &dev).unwrap();
             assert_eq!(plan.weights[0].slot.form.name(), form.name());
-            let mut runner = open(plan, &target).unwrap();
+            let mut runner = open(plan, target).unwrap();
             runner.load_weight(0, &weight).unwrap();
-            let got = runner
-                .run(&[x.view()])
-                .unwrap()
-                .remove(0)
-                .floats()
-                .unwrap()
-                .to_vec();
-            assert_eq!(got.len(), want.len());
-            assert!(
-                got.iter().all(|v| v.is_finite()),
-                "{} {:?}: non-finite",
-                form.name(),
-                target.backend
-            );
-            let off = max_abs_diff(&got, &want);
-            let cos = cosine_f32(&got, &want);
-            let (max_off, min_cos) = if target.gpu() == Some(Backend::Cuda) {
+            let got = runner.run(&[x.view()]).unwrap();
+            let limits = if target.gpu() == Some(Backend::Cuda) {
                 (2e-2, 0.9999)
             } else {
                 (1e-4, 0.999999)
             };
-            assert!(
-                off < max_off,
-                "{} {:?}: off={off:e}",
-                form.name(),
-                target.backend
-            );
-            assert!(
-                cos > min_cos,
-                "{} {:?}: cos={cos}",
-                form.name(),
-                target.backend
-            );
+            assert_close(form.name(), got[0].floats().unwrap(), &want, limits);
         }
     }
 }
@@ -296,24 +289,20 @@ fn run_dense_check(
     assert_eq!(hit_mma, want_mma, "{} m={m} mma={hit_mma}", load.name());
     let mut runner = open(plan, target).unwrap();
     runner.load_weight(0, weight).unwrap();
-    let got = runner
-        .run(&[x.view()])
-        .unwrap()
-        .remove(0)
-        .floats()
-        .unwrap()
-        .to_vec();
-    let (off, cos) = (max_abs_diff(&got, &want), cosine_f32(&got, &want));
-    assert!(
-        got.iter().all(|v| v.is_finite()) && off < max_off && cos > min_cos,
-        "{} m={m}: off={off:e} cos={cos}",
-        load.name()
+    let got = runner.run(&[x.view()]).unwrap();
+    assert_close(
+        load.name(),
+        got[0].floats().unwrap(),
+        &want,
+        (max_off, min_cos),
     );
 }
 
 #[test]
 fn dense_pmul1x_exact_overflow() {
-    let Some(target) = cuda_runs() else { return };
+    let Some((target, _)) = live_cuda() else {
+        return;
+    };
     let g = linear(&[Dim::bounded(Rows, 64)], 128, 128);
     let mut draws = Noise(0xE1AC_7001);
     for (k2, book) in [(3u32, Codebook::Pmul1xF16), (5, Codebook::Pmcgx)] {
@@ -336,7 +325,9 @@ fn dense_pmul1x_exact_overflow() {
 
 #[test]
 fn dense_pmul1x_cuda_parity() {
-    let Some(target) = cuda_runs() else { return };
+    let Some((target, _)) = live_cuda() else {
+        return;
+    };
     let k_dim = 1024usize;
     let g = linear(&[Dim::bounded(Rows, 64)], k_dim as u64, OUT as u64);
     let mut draws = Noise(0x5A17_004B);
@@ -346,6 +337,7 @@ fn dense_pmul1x_cuda_parity() {
         (5, Codebook::Pmul1xF16),
         (6, Codebook::Pmul1xF16),
         (8, Codebook::Pmul1xF16),
+        (9, Codebook::Pmul1xF16),
         (3, Codebook::Pmcgx),
         (5, Codebook::Pmcgx),
         (8, Codebook::Pmcgx),
@@ -373,16 +365,17 @@ fn dense_pmul1x_cuda_parity() {
 }
 #[test]
 fn picked_pmul1x_cuda_parity() {
-    let Some(target) = cuda_runs() else {
+    let Some((target, _)) = live_cuda() else {
         return;
     };
     let mut rng = Noise(0xC0DA_4B01);
     let mix_w = [2u32, 4, 3, 2, 4, 3, 2, 3];
-    let cases: [(&str, Option<&[u32]>); 7] = [
+    let cases: [(&str, Option<&[u32]>); 8] = [
         ("trellis_k1p5_pmul1x_f16", None),
         ("trellis_k2_pmul1x_f16", None),
         ("trellis_k2p5_pmul1x_f16", None),
         ("trellis_k4_pmul1x_f16", None),
+        ("trellis_k4p5_pmul1x_f16", None),
         ("trellis_k1p5_pmcgx", None),
         ("trellis_k2p5_pmcgx", None),
         ("trellis_mix_pmul1x_f16", Some(&mix_w[..])),
@@ -405,23 +398,13 @@ fn picked_pmul1x_cuda_parity() {
                 "{fname} m={m} missed {want_rule}"
             );
             let gf = fix.run(plan, &target, &inputs);
-            assert!(
-                gf.iter().all(|v| v.is_finite()),
-                "{fname} m={m}: non-finite"
-            );
-            let off = max_abs_diff(&gf, &wf);
-            let cos = cosine_f32(&gf, &wf);
-            assert!(off < 5e-2, "{fname} m={m}: off={off:e}");
-            assert!(cos > 0.9999, "{fname} m={m}: cos={cos}");
+            assert_close(fname, &gf, &wf, (5e-2, 0.9999));
         }
     }
 }
 
 fn check_picked_prefill(bm: u64) {
-    let Some(target) = cuda_runs() else {
-        return;
-    };
-    let Some(platform) = probe_platform(&target) else {
+    let Some((target, platform)) = live_cuda() else {
         return;
     };
     if platform.row.as_ref().and_then(|r| r.mxfp8_tile).is_none() {
@@ -433,9 +416,10 @@ fn check_picked_prefill(bm: u64) {
     // FP8 activations: E4M3 whole widths run on MXFP8 tiles.
     let (f16, fp8) = ((5e-2, 0.9999), (0.15, 0.998));
     type Case<'a> = (&'a str, Option<&'a [u32]>, (f32, f32));
-    let cases: [Case<'_>; 7] = [
+    let cases: [Case<'_>; 8] = [
         ("trellis_k1p5_pmul1x_f16", None, f16),
         ("trellis_k4_pmul1x_f16", None, f16),
+        ("trellis_k4p5_pmul1x_f16", None, f16),
         ("trellis_k2p5_pmcgx", None, f16),
         ("trellis_mix_pmul1x_f16", Some(&mix_w[..]), f16),
         ("trellis_k1p5_pmul1x", None, f16),
@@ -468,22 +452,18 @@ fn check_picked_prefill(bm: u64) {
             "{fname} bm={bm} m={m} missed picked_trellis_prefill: {rules:?}"
         );
         let gf = fix.run(plan, &target, &inputs);
-        assert!(
-            gf.iter().all(|v| v.is_finite()),
-            "{fname} bm={bm}: non-finite"
-        );
-        let off = max_abs_diff(&gf, &wf);
-        let cos = cosine_f32(&gf, &wf);
-        assert!(off < max_off, "{fname} bm={bm} m={m}: off={off:e}");
-        assert!(cos > min_cos, "{fname} bm={bm} m={m}: cos={cos}");
+        assert_close(fname, &gf, &wf, (max_off, min_cos));
     }
 }
 
 #[test]
-fn picked_pmul1x_pre_parity() {
-    for bm in [64, 128] {
-        check_picked_prefill(bm);
-    }
+fn picked_prefill_parity_bm64() {
+    check_picked_prefill(64);
+}
+
+#[test]
+fn picked_prefill_parity_bm128() {
+    check_picked_prefill(128);
 }
 
 #[test]
@@ -524,7 +504,7 @@ fn picked_prepack_abi_separation() {
     let mx8_form = named("trellis_k3_pmcgx").unwrap();
     let f16_form = named("trellis_k2p5_pmul1x_f16").unwrap();
     let single = picked_trellis([8, 4, 128, 128], true, true, 0);
-    let entries_of = |g: &tessera_graph::Graph, pins: Pins| -> Vec<String> {
+    let entries_of = |g: &tessera_graph::Graph, pins: Pins| {
         let recipe = Recipe {
             pins,
             compute: Compute::Bf16,
@@ -533,21 +513,13 @@ fn picked_prepack_abi_separation() {
             ..Recipe::default()
         };
         let dev = Device::default().on(cuda.clone()).with(&recipe);
-        lower(g, 0, &[(Rows, 512)], &dev)
-            .unwrap()
-            .steps
-            .into_iter()
-            .filter_map(|s| match s.kernel.source() {
-                Source::Fixed { entry, .. } => Some(entry.to_string()),
-                _ => None,
-            })
-            .collect()
+        common::entries(&lower(g, 0, &[(Rows, 512)], &dev).unwrap(), |_| true)
     };
     let e_mx8 = entries_of(&single, Pins::default().pin("w", mx8_form));
     let e_f16 = entries_of(&single, Pins::default().pin("w", f16_form));
-    assert!(e_mx8.iter().any(|e| e == "ptr_prep"), "{e_mx8:?}");
-    assert!(e_f16.iter().any(|e| e == "ptr_prep_f16"), "{e_f16:?}");
-    assert!(!e_f16.iter().any(|e| e == "ptr_prep"), "{e_f16:?}");
+    assert!(e_mx8.contains(&"ptr_prep"), "{e_mx8:?}");
+    assert!(e_f16.contains(&"ptr_prep_f16"), "{e_f16:?}");
+    assert!(!e_f16.contains(&"ptr_prep"), "{e_f16:?}");
 
     let fused = moe_graph(
         MoeSpec {
@@ -574,15 +546,12 @@ fn picked_prepack_abi_separation() {
         entries_of(&fused, pins(mx8_form)),
         entries_of(&fused, pins(f16_form)),
     );
-    assert!(mx8_fused.iter().any(|e| e == "ptr_prep2"), "{mx8_fused:?}");
-    assert!(
-        mix_fused.iter().any(|e| e == "ptr_prep2_f16"),
-        "{mix_fused:?}"
-    );
+    assert!(mx8_fused.contains(&"ptr_prep2"), "{mx8_fused:?}");
+    assert!(mix_fused.contains(&"ptr_prep2_f16"), "{mix_fused:?}");
     assert!(
         !mix_fused
             .iter()
-            .any(|e| e == "ptr_prep2" || e == "ptr_pre8_t" || e == "ptr_pre16_t"),
+            .any(|&e| matches!(e, "ptr_prep2" | "ptr_pre8_t" | "ptr_pre16_t")),
         "{mix_fused:?}"
     );
     assert_eq!(
@@ -652,7 +621,7 @@ fn dense_prepack_abi_separation() {
     rms_mm.entries[0].outputs[0].node =
         add_n(Op::Row(Row(vec![Stage::Add])), vec![mm1, mm2], old_mm.ty);
 
-    let entries = |g: &tessera_graph::Graph, pins: Pins| -> Vec<(String, bool)> {
+    let entries = |g: &tessera_graph::Graph, pins: Pins| -> Vec<(&'static str, bool)> {
         let dev = Device::default()
             .on(cuda.clone())
             .with_compute(Compute::Bf16)
@@ -663,53 +632,34 @@ fn dense_prepack_abi_separation() {
             .into_iter()
             .filter_map(|s| match s.kernel.source() {
                 Source::Fixed { text, entry } => Some((
-                    entry.to_string(),
+                    entry,
                     text[Backend::Cuda].contains("#define DTR_FORCE_FP16 1"),
                 )),
                 _ => None,
             })
             .collect()
     };
-    let (p_mx8, p_f16) = (
-        entries(&plain, Pins::default().pin("w", mx8_form)),
-        entries(&plain, Pins::default().pin("w", f16_form)),
-    );
-    assert!(
-        p_mx8.iter().any(|(e, f)| e == "dtr_prep" && !f),
-        "{p_mx8:?}"
-    );
-    assert!(
-        p_f16.iter().any(|(e, f)| e == "dtr_prep_f16" && *f),
-        "{p_f16:?}"
-    );
-    assert!(!p_f16.iter().any(|(e, _)| e == "dtr_prep"), "{p_f16:?}");
-
-    let (rot_mx8, rot_f16) = (
-        named("trellis_k3_pmcgx_rot").unwrap(),
-        named("trellis_k2p5_pmul1x_f16_rot").unwrap(),
-    );
-    let (f_mx8, f_f16) = (
-        entries(
+    for (base, graph, mx, half, fused) in [
+        ("dtr_prep", &plain, mx8_form, f16_form, false),
+        (
+            "dtr_prep_fused",
             &rms_mm,
-            Pins::default().pin("w", rot_mx8).pin("w2", rot_mx8),
+            named("trellis_k3_pmcgx_rot").unwrap(),
+            named("trellis_k2p5_pmul1x_f16_rot").unwrap(),
+            true,
         ),
-        entries(
-            &rms_mm,
-            Pins::default().pin("w", rot_f16).pin("w2", rot_f16),
-        ),
-    );
-    assert!(
-        f_mx8.iter().any(|(e, f)| e == "dtr_prep_fused" && !f),
-        "{f_mx8:?}"
-    );
-    assert!(
-        f_f16.iter().any(|(e, f)| e == "dtr_prep_fused_f16" && *f),
-        "{f_f16:?}"
-    );
-    assert!(
-        !f_f16.iter().any(|(e, _)| e == "dtr_prep_fused"),
-        "{f_f16:?}"
-    );
+    ] {
+        let pins = |f| {
+            let p = Pins::default().pin("w", f);
+            if fused { p.pin("w2", f) } else { p }
+        };
+        let old = entries(graph, pins(mx));
+        let new = entries(graph, pins(half));
+        assert!(old.contains(&(base, false)), "{old:?}");
+        let fp16 = format!("{base}_f16");
+        assert!(new.contains(&(fp16.as_str(), true)), "{new:?}");
+        assert!(new.iter().all(|&(e, _)| e != base), "{new:?}");
+    }
 }
 
 #[test]
@@ -762,7 +712,9 @@ fn mul1_f16_cuda() {
             "{fname}"
         );
     }
-    let Some(target) = cuda_runs() else { return };
+    let Some((target, _)) = live_cuda() else {
+        return;
+    };
     let native = Settings {
         backend: Pick::Cpu,
         ..host()

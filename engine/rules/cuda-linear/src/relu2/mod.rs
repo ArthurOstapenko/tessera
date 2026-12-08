@@ -175,7 +175,7 @@ pub fn match_relu2_chain(tree: &Tree, at: T, _prefill_only: bool) -> Option<Relu
             == (down.rows, down.k, down.count, down.first, down_reads[2]);
     let down_c = coded_compute(tree, at, down_reads.get(5).copied())?;
     let up_c = coded_compute(tree, up_t, None)?;
-    if !up_ok || down_c != Compute::Bf16 || up_c != Compute::Bf16 {
+    if !up_ok || uk2 == 9 || dk2 == 9 || down_c != Compute::Bf16 || up_c != Compute::Bf16 {
         return None;
     }
     let (x_in, x_bf16, signs_in) = resolve_signs_in(tree, up_reads[0], up.k, up.x_bf16);

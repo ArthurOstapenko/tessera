@@ -104,8 +104,7 @@ static __device__ __forceinline__ void r2_scale_acc(float acc[1][4]) {
 
 template <template <u32, u32> class Run, class... A>
 static __device__ void r2_dispatch(u32 k2, u32 book, A&&... a) {
-    u32 ek = (k2 == 4u || k2 == 6u) ? k2 : 8u;
-    switch ((book << 4u) | ek) {
+    switch ((book << 4u) | k2) {
         case (trellis::BOOK_PMCGX << 4u) | 4u: Run<4u, trellis::BOOK_PMCGX>::run(static_cast<A&&>(a)...); break;
         case (trellis::BOOK_PMCGX << 4u) | 6u: Run<6u, trellis::BOOK_PMCGX>::run(static_cast<A&&>(a)...); break;
         case (trellis::BOOK_PMCGX << 4u) | 8u: Run<8u, trellis::BOOK_PMCGX>::run(static_cast<A&&>(a)...); break;
@@ -118,7 +117,7 @@ static __device__ void r2_dispatch(u32 k2, u32 book, A&&... a) {
         case (trellis::BOOK_MCG << 4u) | 4u: Run<4u, trellis::BOOK_MCG>::run(static_cast<A&&>(a)...); break;
         case (trellis::BOOK_MCG << 4u) | 6u: Run<6u, trellis::BOOK_MCG>::run(static_cast<A&&>(a)...); break;
         case (trellis::BOOK_MCG << 4u) | 8u: Run<8u, trellis::BOOK_MCG>::run(static_cast<A&&>(a)...); break;
-        default: break;
+        default: __trap();
     }
 }
 
@@ -127,8 +126,7 @@ static __device__ void r2_k2_dispatch(u32 k2, u32 book, A&&... a) {
     if (book != trellis::BOOK_PMUL1X_F16 && !trellis::e4m3_pair(book)) {
         r2_dispatch<Run>(k2, book, static_cast<A&&>(a)...); return;
     }
-    u32 hk = (k2 >= 3u && k2 <= 6u) ? k2 : 8u;
-    switch ((book << 4u) | hk) {
+    switch ((book << 4u) | k2) {
         case (trellis::BOOK_PMUL1X_F16 << 4u) | 3u: Run<3u, trellis::BOOK_PMUL1X_F16>::run(static_cast<A&&>(a)...); break;
         case (trellis::BOOK_PMUL1X_F16 << 4u) | 4u: Run<4u, trellis::BOOK_PMUL1X_F16>::run(static_cast<A&&>(a)...); break;
         case (trellis::BOOK_PMUL1X_F16 << 4u) | 5u: Run<5u, trellis::BOOK_PMUL1X_F16>::run(static_cast<A&&>(a)...); break;
@@ -143,7 +141,8 @@ static __device__ void r2_k2_dispatch(u32 k2, u32 book, A&&... a) {
         case (trellis::BOOK_PMUL1X << 4u) | 5u: Run<5u, trellis::BOOK_PMUL1X>::run(static_cast<A&&>(a)...); break;
         case (trellis::BOOK_PMUL1X << 4u) | 6u: Run<6u, trellis::BOOK_PMUL1X>::run(static_cast<A&&>(a)...); break;
         case (trellis::BOOK_PMUL1X << 4u) | 8u: Run<8u, trellis::BOOK_PMUL1X>::run(static_cast<A&&>(a)...); break;
-        default: Run<8u, trellis::BOOK_PMCGX>::run(static_cast<A&&>(a)...); break;
+        case (trellis::BOOK_PMCGX << 4u) | 8u: Run<8u, trellis::BOOK_PMCGX>::run(static_cast<A&&>(a)...); break;
+        default: __trap();
     }
 }
 

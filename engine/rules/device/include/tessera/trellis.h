@@ -82,6 +82,11 @@ TESSERA_FN bool from_form_kind_k2(u32 form_kind, u32* k2_out, u32* book_out) {
         *book_out = BOOK_PMUL1X;
         return true;
     }
+    if (form_kind == FORM_TRELLIS_K4P5_PMUL1X_F16) {
+        *k2_out = 9u;
+        *book_out = BOOK_PMUL1X_F16;
+        return true;
+    }
     if (form_kind < FORM_TRELLIS_K2_MUL1_F16 || form_kind > FORM_TRELLIS_K6_MUL1_F16) return false;
     *k2_out = 2u * (2u + (form_kind - FORM_TRELLIS_K2_MUL1_F16));
     *book_out = BOOK_MUL1_F16;
@@ -155,6 +160,13 @@ TESSERA_FN word_map map_word_pair(u32 lane) {
     u32 i0 = b0 >> 5u;
     return {i0, (i0 + 1u) % words, b0 & 31u};
 }
+
+// Weight words per 64-tile block, selected at compile time.
+#ifdef TRELLIS_K4P5
+constexpr u32 runtime_words = 256u * 9u;
+#else
+constexpr u32 runtime_words = 256u * 8u;
+#endif
 
 // Registers one thread loads of a 64-tile block (`K2`).
 template <u32 K2>
@@ -644,13 +656,14 @@ TESSERA_FN void decode_tile_wide(const u32* tw, const word_map& wm, u32 frag[4])
 // Decodes the staged tile `tw` (`K2`) into four f16x2 pairs.
 template <u32 K2, u32 BOOK>
 TESSERA_FN void decode_tile_k2(const u32* tw, const word_map& wm, u32 frag[4]) {
-    if constexpr (K2 > 8u) {
+    if constexpr (K2 > 8u && BOOK == BOOK_MUL1_F16) {
         decode_tile_wide<K2, BOOK>(tw, wm, frag);
     } else if constexpr (e4m3_pair(BOOK) || BOOK == BOOK_PMUL1X_F16) {
         u32 a = tw[wm.i0];
         u32 b = tw[wm.i1];
         u32 hi = shf_l(b, a, wm.sh);
         u32 lo = b << wm.sh;
+        if constexpr (K2 == 9u) lo = shf_l(tw[(wm.i1 + 1u) % (4u * K2)], b, wm.sh);
         auto dec = [](u32 st) {
             if constexpr (BOOK == BOOK_PMUL1X_F16) return decode_pmul1x_f16_int_f16x2(st);
             else return decode_state<BOOK>(st);

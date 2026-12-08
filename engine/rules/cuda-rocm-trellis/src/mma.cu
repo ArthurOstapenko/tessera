@@ -2,6 +2,15 @@
 #include <tessera/1/epilogue>
 #include <tessera/1/trellis>
 using namespace tessera;
+#ifdef TRELLIS_K4P5
+#define dtr_k2_gen1 dtr_k4p5_gen1
+#define dtr_k2_gen2 dtr_k4p5_gen2
+#define dtr_k2_gen4 dtr_k4p5_gen4
+#define ptr_k2_gen ptr_k4p5_gen
+#define ptr_pf1_k2_gen ptr_pf1_k4p5_gen
+#define ptr_pf2_k2_gen ptr_pf2_k4p5_gen
+#define ptr_pf4_k2_gen ptr_pf4_k4p5_gen
+#endif
 constexpr u32 DTR_THREADS = 256u;
 constexpr u32 PTR_RED_THREADS = 32u;
 #ifndef DTR_EPI
@@ -90,42 +99,9 @@ static __device__ __forceinline__ void stage_row(const trellis::x_t* xp, const f
     trellis::store_bfrag(tab, row, lane, v);
 }
 
-template <template <u32, u32> class Run, u32 BOOK, class... A>
-static __device__ void trellis_by_bits(u32 k2, A&&... a) {
-    if (k2 == 4u) Run<4u, BOOK>::run(static_cast<A&&>(a)...);
-    else if (k2 == 6u) Run<6u, BOOK>::run(static_cast<A&&>(a)...);
-    else Run<8u, BOOK>::run(static_cast<A&&>(a)...);
-}
-
-template <template <u32, u32> class Run, u32 BOOK, class... A>
-static __device__ void trellis_k2_by_bits(u32 k2, A&&... a) {
-    if (k2 == 3u) Run<3u, BOOK>::run(static_cast<A&&>(a)...);
-    else if (k2 == 4u) Run<4u, BOOK>::run(static_cast<A&&>(a)...);
-    else if (k2 == 5u) Run<5u, BOOK>::run(static_cast<A&&>(a)...);
-    else if (k2 == 6u) Run<6u, BOOK>::run(static_cast<A&&>(a)...);
-    else Run<8u, BOOK>::run(static_cast<A&&>(a)...);
-}
-
-// Legacy runtime dispatch for integer-bit codebooks.
-template <template <u32, u32> class Run, class... A>
-static __device__ void trellis_dispatch(u32 k2, u32 book, A&&... a) {
-    if (book == trellis::BOOK_PMCGX) { trellis_by_bits<Run, trellis::BOOK_PMCGX>(k2, static_cast<A&&>(a)...); return; }
-    if (book == trellis::BOOK_PMUL1X) { trellis_by_bits<Run, trellis::BOOK_PMUL1X>(k2, static_cast<A&&>(a)...); return; }
-    if (book == trellis::BOOK_MUL1) { trellis_by_bits<Run, trellis::BOOK_MUL1>(k2, static_cast<A&&>(a)...); return; }
-    if (book == trellis::BOOK_MCG) trellis_by_bits<Run, trellis::BOOK_MCG>(k2, static_cast<A&&>(a)...);
-}
-
-// Runtime dispatch for half-bit and pmul1x-f16 codebooks.
-template <template <u32, u32> class Run, class... A>
-static __device__ void trellis_k2_dispatch(u32 k2, u32 book, A&&... a) {
-    if (book == trellis::BOOK_PMUL1X_F16) { trellis_k2_by_bits<Run, trellis::BOOK_PMUL1X_F16>(k2, static_cast<A&&>(a)...); return; }
-    if (book == trellis::BOOK_PMUL1X) { trellis_k2_by_bits<Run, trellis::BOOK_PMUL1X>(k2, static_cast<A&&>(a)...); return; }
-    if (book == trellis::BOOK_PMCGX) trellis_k2_by_bits<Run, trellis::BOOK_PMCGX>(k2, static_cast<A&&>(a)...);
-}
-
-using dtr_smem = trellis::stage_smem<float[32][128]>;
+using dtr_smem = trellis::stage_smem<float[32][128], trellis::runtime_words>;
 using dtr_wide_smem = trellis::stage_smem<float[32][128], 3072u>;
-using ptr_smem = trellis::stage_smem<float[128]>;
+using ptr_smem = trellis::stage_smem<float[128], trellis::runtime_words>;
 
 #ifndef PTR_ONLY_SPLIT
 
@@ -353,7 +329,7 @@ DTR_DEF(dtr_k4_mul1_t4, 8u, trellis::BOOK_MUL1, 4u, true, false, DTR_T4_BLK)
         float* part, u32* cnt) {                                                              \
         __shared__ dtr_smem sm;                                                               \
         __shared__ u32 is_last;                                                               \
-        trellis_dispatch<dtr_run<NT>::at>(2u * bits, book, x, w, suh, svh, out, part, cnt, m, \
+        trellis::by_book<dtr_run<NT>::at>(2u * bits, book, x, w, suh, svh, out, part, cnt, m, \
                                           n, k, ks, turned, sm, is_last);                     \
     }
 
@@ -369,7 +345,7 @@ DTR_GEN_DEF(dtr_gen4, 4u)
         float* part, u32* cnt) {                                                              \
         __shared__ dtr_smem sm;                                                               \
         __shared__ u32 is_last;                                                               \
-        trellis_k2_dispatch<dtr_run<NT>::at>(k2, book, x, w, suh, svh, out, part, cnt, m, n,  \
+        trellis::by_book<dtr_run<NT>::at, true, false>(k2, book, x, w, suh, svh, out, part, cnt, m, n,  \
                                              k, ks, turned, sm, is_last);                     \
     }
 
@@ -398,7 +374,6 @@ static __device__ __forceinline__ bool ptr_start(
 }
 
 #endif // !PTR_ONLY_SPLIT
-
 template <u32 K2, u32 BOOK, bool TURNED>
 static __device__ __forceinline__ void ptr_accum(
     const trellis::x_t* x, const u8* w, const u8* mat, const float* su, u32 n, u32 k, u32 repeat,
@@ -409,7 +384,7 @@ static __device__ __forceinline__ void ptr_accum(
     u64 local = input_side ? (u64(ob) * 64u) : (u64(ob) * (k >> 1u));
     u64 sG = (input_side ? u64(n >> 1u) : 64ull) * u64(TB);
     const u8* gb = mat + local * TB + u64(ib0) * sG; bool aligned = (reinterpret_cast<u64>(gb) & 15ull) == 0ull;
-    u32 nw[8]; trellis::blk_load_k2<K2, EVICT>(gb, tid, aligned, nw);
+    u32 nw[trellis::blk_regs<K2>]; trellis::blk_load_k2<K2, EVICT>(gb, tid, aligned, nw);
     trellis::word_map wm = trellis::book_map<K2, BOOK>(lane);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
     trellis::Sm70Acc acc_q[1]; trellis::sm70_zero<1u>(acc_q); auto& dst_acc = acc_q;
@@ -581,7 +556,7 @@ extern "C" __global__ __launch_bounds__(DTR_THREADS, PTR_SK_GEN_BLK) void ptr_ge
     const u8* mat;
     if (!ptr_split_start(w, ids, rows, n, k, count, first, 2u * bits, ks, ob, p, r, raw, ek, mat))
         return;
-    trellis_dispatch<ptr_split_run>(ek, book, x, w, mat, su, part, n, k, repeat, turned, ks, raw,
+    trellis::by_book<ptr_split_run>(ek, book, x, w, mat, su, part, n, k, repeat, turned, ks, raw,
                                     ob, p, r, sm);
 }
 #endif
@@ -672,7 +647,7 @@ extern "C" __global__ __launch_bounds__(DTR_THREADS, PTR_GEN_MIN_BLOCKS) void pt
     u32 ob, r, raw, ek;
     const u8* mat;
     if (!ptr_start(w, ids, out, rows, n, k, count, first, 2u * bits, ob, r, raw, ek, mat)) return;
-    trellis_dispatch<ptr_run>(ek, book, x, w, mat, su, sv, extra, out, n, k, repeat, turned, post,
+    trellis::by_book<ptr_run>(ek, book, x, w, mat, su, sv, extra, out, n, k, repeat, turned, post,
                               cap, raw, ob, r, sm);
 }
 #else
@@ -685,7 +660,7 @@ extern "C" __global__ __launch_bounds__(DTR_THREADS, PTR_GEN_MIN_BLOCKS) void pt
     u32 ob, r, raw, ek;
     const u8* mat;
     if (!ptr_start(w, ids, out, rows, n, k, count, first, k2, ob, r, raw, ek, mat)) return;
-    trellis_k2_dispatch<ptr_run>(ek, book, x, w, mat, su, sv, extra, out, n, k, repeat, turned,
+    trellis::by_book<ptr_run, true, false>(ek, book, x, w, mat, su, sv, extra, out, n, k, repeat, turned,
                                  post, cap, raw, ob, r, sm);
 }
 #endif
@@ -949,7 +924,7 @@ static __device__ void ptr_pf_pmcgx_go(
         u32 ob, raw, nr, ek; const u8* mat;                                                   \
         if (!ptr_pf_start<NT>(w, meta, out, rows, n, k, count, first, 2u * bits, ob, raw, nr, \
                               ek, mat, r)) return;                                            \
-        trellis_dispatch<ptr_pf_run<NT>::at>(ek, book, x, w, mat, su, sv, extra, out, n, k,   \
+        trellis::by_book<ptr_pf_run<NT>::at>(ek, book, x, w, mat, su, sv, extra, out, n, k,   \
                                              repeat, turned, post, cap, raw, ob, nr, sm, r);  \
     }
 #define PTR_PF_K2_GEN(NAME, NT)                                                               \
@@ -958,7 +933,7 @@ static __device__ void ptr_pf_pmcgx_go(
         u32 ob, raw, nr, ek; const u8* mat;                                                   \
         if (!ptr_pf_start<NT>(w, meta, out, rows, n, k, count, first, bits, ob, raw, nr, ek,  \
                               mat, r)) return;                                                \
-        trellis_k2_dispatch<ptr_pf_run<NT>::at>(ek, book, x, w, mat, su, sv, extra, out, n,   \
+        trellis::by_book<ptr_pf_run<NT>::at, true, false>(ek, book, x, w, mat, su, sv, extra, out, n,   \
                                                 k, repeat, turned, post, cap, raw, ob, nr,    \
                                                 sm, r);                                       \
     }

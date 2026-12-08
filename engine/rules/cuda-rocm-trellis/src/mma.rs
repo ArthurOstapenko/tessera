@@ -25,6 +25,9 @@ fn dtr_entry(t: &TrellisMma) -> &'static str {
     if is_mul1_f16(t.book) {
         return ["dtr_m1f1", "dtr_m1f2", "dtr_m1f4"][ti];
     }
+    if t.bits == 9 {
+        return ["dtr_k4p5_gen1", "dtr_k4p5_gen2", "dtr_k4p5_gen4"][ti];
+    }
     if is_k2_form(t.bits, t.book) {
         return ["dtr_k2_gen1", "dtr_k2_gen2", "dtr_k2_gen4"][ti];
     }
@@ -122,6 +125,9 @@ fn dtr_source(t: &TrellisMma) -> Source {
         defs.push(("MMA_ONLY_M1F", t.bits as usize));
     } else if is_k2_form(t.bits, t.book) {
         defs.push(("MMA_ONLY_K2_GEN", 1));
+        if t.bits == 9 {
+            defs.push(("TRELLIS_K4P5", 1));
+        }
     }
     if t.epi != 0 {
         defs.push(("DTR_EPI", t.epi as usize));
@@ -215,7 +221,7 @@ dtr_mma_kernel! {
         accepts: mma_accepts,
         emits: mma_emits,
         rocm_needs: |t: &TrellisMma| rocm_small_needs(t.tile),
-        cuda_smem: |t: &TrellisMma| if is_mul1_f16(t.book) { DTR_WIDE_SMEM } else { DTR_SMEM },
+        cuda_smem: |t: &TrellisMma| if is_mul1_f16(t.book) { DTR_WIDE_SMEM } else if t.bits == 9 { DTR_SMEM + 1024 } else { DTR_SMEM },
         rocm_entry: rocm_small_entry,
         cuda_source: dtr_source,
         launches: mma_launches,
@@ -307,6 +313,7 @@ macro_rules! pre_k2_entry {
             (3, 4) => pre_k2_entry!(@pair "dtr_pre_pmul_k4_", $nt, $t.ks > 1),
             (3, 5) => pre_k2_entry!(@pair "dtr_pre_pmul_k5_", $nt, $t.ks > 1),
             (3, 6) => pre_k2_entry!(@pair "dtr_pre_pmul_k6_", $nt, $t.ks > 1),
+            (3, 9) => pre_k2_entry!(@pair "dtr_pre_pmul_k9_", $nt, $t.ks > 1),
             (3, _) => pre_k2_entry!(@pair "dtr_pre_pmul_k8_", $nt, $t.ks > 1),
             (4, 3) => pre_k2_entry!(@pair "dtr_pre_pmul1x_k3_", $nt, $t.ks > 1),
             (4, _) => pre_k2_entry!(@pair "dtr_pre_pmul1x_k5_", $nt, $t.ks > 1),

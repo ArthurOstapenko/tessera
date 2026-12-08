@@ -259,7 +259,11 @@ fn pf_pick(slot: usize, codes: &[(u32, u32)], mx8: bool, bm: usize) -> (&'static
             2048
         };
         let smem = pf_smem(slot, false, bm, ww);
-        return (["pf_fc1_k2", "pf_dn1_k2", "pf_dn2_k2"][slot], true, smem);
+        let names = match (k2, book) {
+            (9, 3) => ["pf_fc1_k4p5", "pf_dn1_k4p5", "pf_dn2_k4p5"],
+            _ => ["pf_fc1_k2", "pf_dn1_k2", "pf_dn2_k2"],
+        };
+        return (names[slot], true, smem);
     }
     if codes.iter().all(|&c| c == (k2, book)) {
         for (code, names, ww) in PF_FAST {
@@ -327,6 +331,9 @@ fn pf_source(
     }
     if k2_gen {
         defs.push(("PF_ONLY_K2_GEN", 1));
+        if codes.contains(&(9, 3)) {
+            defs.push(("TRELLIS_K4P5", 1));
+        }
         let (k2, book) = codes[0];
         if codes.iter().all(|&(_, b)| b == book) {
             defs.push(("PF_K2_BOOK", book as usize));
@@ -665,6 +672,10 @@ fn down_load(k: &PfDown, _: usize) -> Option<Load> {
 /// Fuses prefill rotated trellis MoE with Mix.
 fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let m = crate::moe_decode::match_moe_chain(tree, at)?;
+    // Mixed wide FC1 needs local memory. Keep projections separate.
+    if (m.gk2 == 9 || m.uk2 == 9) && (m.gk2, m.gbook) != (m.uk2, m.ubook) {
+        return None;
+    }
     if m.total_rows < m.pre_min || m.gate.rows <= m.gate.repeat {
         return None;
     }

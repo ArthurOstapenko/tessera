@@ -66,7 +66,11 @@ pub fn probe_platform(settings: &Settings) -> Option<Platform> {
     let plan = lower(&probe, 0, &[(Rows, 1)], &Device::guess(settings)).unwrap();
     match open(plan, settings) {
         Ok(runner) => Some(runner.platform()),
-        Err(err) if is_no_cuda_device(&err) => None,
+        Err(err)
+            if is_no_cuda_device(&err) && !tessera_gpukit::testing::gpu_required(Backend::Cuda) =>
+        {
+            None
+        }
         Err(err) => panic!("open CUDA probe failed: {err}"),
     }
 }
@@ -74,6 +78,7 @@ pub fn probe_platform(settings: &Settings) -> Option<Platform> {
 /// Settings and platform of a ready CUDA device.
 #[allow(dead_code)]
 pub fn live_cuda() -> Option<(Settings, Platform)> {
+    tessera_gpukit::testing::require_gpu();
     if picked() != Some(Backend::Cuda) {
         return None;
     }

@@ -214,6 +214,7 @@ fn decode_moe_selection() {
         ("trellis_k3_mul1", "k3_mul1"),
         ("trellis_k4_mul1", "k4_mul1"),
         ("trellis_k1p5_pmul1x_f16", "k1p5_pmul1x_f16"),
+        ("trellis_k4p5_pmul1x_f16", "k4p5_pmul1x_f16"),
         ("trellis_k2p5_pmcgx", "k2_gen"),
         ("trellis_k2p5_pmul1x_f16", "k2_gen"),
         ("trellis_k4_pmul1x", "k4_pmul1x"),
@@ -241,6 +242,11 @@ fn decode_moe_selection() {
     let p_k15 = || moe_pins("trellis_k1p5_pmul1x_f16", false);
     for (pins, want, smems) in [
         (p_k15(), [e_f, e_d], [14_384, 10_272]),
+        (
+            p_k15().pin("w", named("trellis_k4p5_pmul1x_f16").unwrap()),
+            ["dec_fc1_k4p5_gen_v3", e_d],
+            [26_672, 10_272],
+        ),
         (
             p_k15().pin("w", k2p5),
             ["dec_fc1_k2_gen_v3", e_d],
@@ -406,6 +412,7 @@ fn decode_moe_cuda_parity() {
         ("k1p5_pmul1x_f16", 512, 7, &[1, 2, 4, 8]),
         ("k1p5_pmul1x_f16", 256, 55, &[1, 2, 4, 8]),
         ("k2p5_pmul1x_f16", 256, 3, &[1, 6]),
+        ("k4p5_pmul1x_f16", 256, 3, &[1, 4, 8]),
         ("k3_pmul1x", 512, 3, &[1, 4]),
         ("k2_pmul1x", 256, 17, &[1, 8]),
         ("mix_pmul1x", 256, 35, &[1, 6]),
@@ -774,6 +781,28 @@ fn decode_abi_override_isolation() {
             ov.scan(e, false, String::new),
             Some(Pending::Compile { .. })
         ));
+    }
+    // Narrow overrides must not bind the wide FC1.
+    let pins = moe_pins("trellis_k2p5_pmul1x_f16", false)
+        .pin("w", named("trellis_k4p5_pmul1x_f16").unwrap());
+    let wide = lower(&g, 0, &[(Rows, 1)], &base.pinned(pins)).unwrap();
+    let [actual, down] = plan_entries(&wide)[..] else {
+        panic!("mixed decode")
+    };
+    assert_eq!(
+        [actual, down],
+        ["dec_fc1_k4p5_gen_v3", "dec_down_s_k2_gen_v3"]
+    );
+    let narrow = "dec_fc1_k2_gen_v3";
+    for (ext, data) in [("cu", "INVALID;"), ("launch.toml", "threads = 128")] {
+        for key in [down, narrow] {
+            std::fs::write(dir.join(format!("{key}.{ext}")), data).unwrap();
+            assert!(ov.scan(key, false, String::new).is_some());
+        }
+        assert!(ov.scan(actual, false, String::new).is_none());
+        for key in [down, narrow] {
+            std::fs::remove_file(dir.join(format!("{key}.{ext}"))).unwrap();
+        }
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

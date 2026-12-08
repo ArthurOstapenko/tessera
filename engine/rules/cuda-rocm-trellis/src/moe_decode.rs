@@ -92,6 +92,7 @@ impl DecKnobs {
             .trim_start_matches("dec_down_d_");
         let fc1 = entry.starts_with("dec_fc1_");
         match (fc1, kind) {
+            (true, "k4p5_pmul1x_f16_v3") => ("DEC_GEN_BLK", self.gen_blk),
             (_, k) if k.contains("gen") => ("DEC_GEN_BLK", self.gen_blk),
             (
                 true,
@@ -174,13 +175,14 @@ macro_rules! dec_fast {
 
 type DecFast = ((u32, u32), [&'static str; 3], [usize; 3]);
 
-const DEC_FAST: [DecFast; 9] = dec_fast![
+const DEC_FAST: [DecFast; 10] = dec_fast![
     (1, 4, "k2_mul1", 1024),
     (1, 6, "k3_mul1", 1536),
     (1, 8, "k4_mul1", 2048),
     (2, 6, "k3_pmcgx", 1536),
     (2, 8, "k4_pmcgx", 2048),
     (3, 3, "k1p5_pmul1x_f16", 768),
+    (3, 9, "k4p5_pmul1x_f16", 2304),
     (4, 4, "k2_pmul1x", 1024),
     (4, 6, "k3_pmul1x", 1536),
     (4, 8, "k4_pmul1x", 2048)
@@ -202,6 +204,9 @@ fn dec_pick(slot: usize, codes: &[(u32, u32)]) -> (&'static str, bool, usize) {
                 return (names[slot], false, smem[slot]);
             }
         }
+    }
+    if slot == 0 && codes.contains(&(9, 3)) {
+        return ("dec_fc1_k4p5_gen_v3", true, dec_smem(2304)[slot]);
     }
     let k2_gen = codes.iter().any(|&(k2, book)| is_k2_form(k2, book));
     let idx = if k2_gen {
@@ -245,6 +250,9 @@ fn fc1_smem(k: &DecFc1) -> usize {
 fn fc1_source(k: &DecFc1) -> Source {
     let (entry, k2_gen) = fc1_entry(k);
     let mut defs = vec![("DEC_ONLY_KIND", 1usize)];
+    if k2_gen && (k.gk2 == 9 || k.uk2 == 9) {
+        defs.push(("TRELLIS_K4P5", 1));
+    }
     if k2_gen {
         defs.push(("DEC_ONLY_K2_GEN", 1));
     } else {

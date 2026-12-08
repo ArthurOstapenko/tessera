@@ -50,6 +50,9 @@ use super::tune::PickedTune;
 
 fn pre_smem_of(k: &PickedPrefill) -> usize {
     let k2 = k.mx8 && k.site.turned && k.bits == 4 && k.book == 1;
+    if k.bits == 9 {
+        return ((k.bm / 8) * 512 * 4 + 2304 * 4).max(25088);
+    }
     pre_smem(k.bm, k.mx8, k2 && k2_l2_ok(k.bm, k.min_blocks))
 }
 
@@ -66,6 +69,7 @@ fn picked_name(turned: bool, grouped: bool) -> &'static str {
 macro_rules! pf_entry {
     ($tile:literal, $k2:expr, $book:expr, $bits:expr) => {
         match ($k2, $book, $bits) {
+            (true, _, 9) => concat!("ptr_pf", $tile, "_k4p5_gen"),
             (true, _, _) => concat!("ptr_pf", $tile, "_k2_gen"),
             (false, 2, 6) => concat!("ptr_pf", $tile, "_t"),
             (false, 2, 8) => concat!("ptr_pf", $tile, "_k4_t"),
@@ -89,6 +93,7 @@ fn entry_name(k: &PickedTrellis) -> &'static str {
         Some(16) => pf_entry!(2, k2, book, k.bits),
         Some(_) => pf_entry!(4, k2, book, k.bits),
         None => match (k2, book, k.bits) {
+            (true, _, 9) => "ptr_k4p5_gen",
             (true, _, _) => "ptr_k2_gen",
             (false, 2, 6) => "ptr_k3_pmcgx_t",
             (false, 2, 8) => "ptr_k4_pmcgx_t",
@@ -124,6 +129,9 @@ pub(crate) fn pmul1x_only(
 fn picked_source(k: &PickedTrellis) -> Source {
     let entry = entry_name(k);
     let mut defs = k.dk.defs(entry, k.bm);
+    if k.bits == 9 {
+        defs.push(("TRELLIS_K4P5", 1));
+    }
     defs.push(("MMA_ONLY_KIND", if k.bm.is_some() { 3 } else { 2 }));
     if is_k2_form(k.bits, k.book) {
         defs.push(("MMA_ONLY_K2_GEN", 1));
@@ -148,7 +156,7 @@ fn picked_source(k: &PickedTrellis) -> Source {
     work = self.site.rows * self.site.n * self.site.k,
     accepts = self.site.accepts(input, form),
     emits = self.site.emits(form),
-    needs = picked_needs(self.bm.is_some()),
+    needs = picked_width_needs(self),
     order = Order::PerConfig,
     source = picked_source(self),
     launches = launches,
@@ -187,6 +195,14 @@ pub(crate) fn picked_needs(grouped: bool) -> Needs {
         fp16_tile: true,
         ..needs(Backend::Cuda, if grouped { PF_SMEM } else { SMEM }, THREADS)
     }
+}
+
+fn picked_width_needs(k: &PickedTrellis) -> Needs {
+    let mut need = picked_needs(k.bm.is_some());
+    if k.bits == 9 {
+        need.group_bytes += 1024;
+    }
+    need
 }
 
 fn load(k: &PickedTrellis, _: usize) -> Option<Load> {
@@ -419,6 +435,7 @@ macro_rules! pre_row {
 macro_rules! pre_rows {
     ($nt:literal, $k:expr, $k2:expr) => {
         match ($k2, $k.site.turned, $k.book, $k.bits) {
+            (true, _, 3, 9) => pre_row!("ptr_pre", $nt, "_pmul_k9"),
             (true, _, 3, _) => pre_row!("ptr_pre", $nt, "_pmul_k2"),
             (true, _, 4, _) => pre_row!("ptr_pre", $nt, "_pmul1x_k2"),
             (true, _, 2, _) => pre_row!("ptr_pre", $nt, "_pmcgx_k2"),
@@ -474,6 +491,9 @@ fn pre_source(k: &PickedPrefill) -> Source {
         k.min_blocks.map(|v| (blk_def, v)),
         [false, s.y_bf16, s.o_bf16],
     );
+    if k.bits == 9 {
+        defs.push(("TRELLIS_K4P5", 1));
+    }
     if mix_bf16 {
         defs.push(("PTR_MIX_W_BF16_KEY", 1));
     }

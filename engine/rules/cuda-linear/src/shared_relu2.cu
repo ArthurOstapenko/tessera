@@ -3,11 +3,9 @@
 #include <tessera/1/matmul>
 using namespace tessera;
 #if defined(TESSERA_CUDA)
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-#define DTR_MX8 1
+#define DTR_MX8 TESSERA_TRELLIS_NATIVE_MX8
+#if DTR_MX8
 constexpr u32 DTR_TILE = trellis::MX8_TILE, DTR_STRIDE = 8u * DTR_TILE;
-#else
-#define DTR_MX8 0
 #endif
 #ifndef SR2_THREADS
 #define SR2_THREADS 256

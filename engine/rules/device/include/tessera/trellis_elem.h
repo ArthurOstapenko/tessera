@@ -1,4 +1,4 @@
-// Portable scalar trellis decode of one matrix element.
+// Trellis form dispatch and scalar element decoding.
 
 #ifndef TESSERA_CAP_TRELLIS
 #error "import <tessera/1/trellis>"
@@ -6,6 +6,46 @@
 
 #ifndef TESSERA_TRELLIS_ELEM_H
 #define TESSERA_TRELLIS_ELEM_H
+
+// Width and book selection for CUDA trellis MMA.
+
+#if defined(TESSERA_CUDA)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#define TESSERA_TRELLIS_NATIVE_MX8 1
+#else
+#define TESSERA_TRELLIS_NATIVE_MX8 0
+#endif
+namespace tessera::trellis {
+template <template <u32, u32> class Run, u32 BOOK, bool PAIRS = false, class... A>
+static __device__ void by_width(u32 k2, A&&... a) {
+    if constexpr (PAIRS) {
+        if (k2 == 3u) { Run<3u, BOOK>::run(static_cast<A&&>(a)...); return; }
+        if (k2 == 5u) { Run<5u, BOOK>::run(static_cast<A&&>(a)...); return; }
+        if constexpr (BOOK == BOOK_PMUL1X_F16 && runtime_words >= 2304u) {
+            if (k2 == 9u) { Run<9u, BOOK>::run(static_cast<A&&>(a)...); return; }
+        }
+    }
+    if (k2 == 4u) Run<4u, BOOK>::run(static_cast<A&&>(a)...);
+    else if (k2 == 6u) Run<6u, BOOK>::run(static_cast<A&&>(a)...);
+    else if (k2 == 8u) Run<8u, BOOK>::run(static_cast<A&&>(a)...);
+    else __trap();
+}
+
+template <template <u32, u32> class Run, bool PAIRS = false, bool SCALAR = true, class... A>
+static __device__ void by_book(u32 k2, u32 book, A&&... a) {
+    if (book == BOOK_PMCGX) { by_width<Run, BOOK_PMCGX, PAIRS>(k2, static_cast<A&&>(a)...); return; }
+    if (book == BOOK_PMUL1X) { by_width<Run, BOOK_PMUL1X, PAIRS>(k2, static_cast<A&&>(a)...); return; }
+    if constexpr (PAIRS) {
+        if (book == BOOK_PMUL1X_F16) { by_width<Run, BOOK_PMUL1X_F16, true>(k2, static_cast<A&&>(a)...); return; }
+    }
+    if constexpr (SCALAR) {
+        if (book == BOOK_MCG) { by_width<Run, BOOK_MCG>(k2, static_cast<A&&>(a)...); return; }
+        if (book == BOOK_MUL1) { by_width<Run, BOOK_MUL1>(k2, static_cast<A&&>(a)...); return; }
+    }
+    __trap();
+}
+}  // namespace tessera::trellis
+#endif
 
 namespace tessera {
 namespace trellis {
@@ -57,7 +97,7 @@ TESSERA_FN float scalar_elem(const u8* base, u32 in_dim, u32 out_dim, u32 k, u32
     return narrow_f32(half_to_f32(x & 0xFFFFu) + half_to_f32(x >> 16u));
 }
 
-#if defined(TESSERA_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if TESSERA_TRELLIS_NATIVE_MX8
 constexpr u32 MX8_TILE = 272u;
 
 TESSERA_FN u32 h2_e4m3x2(u32 h2) {
@@ -243,7 +283,7 @@ static __device__ __forceinline__ void store_frag(u32* tile, u32 row, u32 lane, 
 
 #endif
 
-#if defined(TESSERA_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if TESSERA_TRELLIS_NATIVE_MX8
 
 // L2 eviction policy for repeated vs single-tile experts.
 TESSERA_FN u64 w_cache_pol(bool keep_l2) {

@@ -673,6 +673,7 @@ macro_rules! trellis_forms {
             (Mul1F16, "_mul1_f16", 8, "4", TRELLIS_K4_MUL1_F16, TRELLIS_K4_MUL1_F16_ROT, 45),
             (Mul1F16, "_mul1_f16", 10, "5", TRELLIS_K5_MUL1_F16, TRELLIS_K5_MUL1_F16_ROT, 46),
             (Mul1F16, "_mul1_f16", 12, "6", TRELLIS_K6_MUL1_F16, TRELLIS_K6_MUL1_F16_ROT, 47),
+            (Pmul1xF16, "_pmul1x_f16", 9, "4p5", TRELLIS_K4P5_PMUL1X_F16, TRELLIS_K4P5_PMUL1X_F16_ROT, 52),
         }
     };
 }
