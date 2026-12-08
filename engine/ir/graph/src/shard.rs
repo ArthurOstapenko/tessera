@@ -102,6 +102,8 @@ pub fn shard_mode(
         let Some((mut tx, split_res)) = split_tx(&mut out, &mut uses, id, has_overlay, fast) else {
             continue;
         };
+        let moved = |n: NodeId| tx.moved(n);
+        let (head_in, id) = (moved(head_in), moved(id));
         let res = settle_tx(&mut out, &mut tx, split_res, Some(head_in), fast);
         if adopt_tx(
             &mut out,
@@ -116,7 +118,7 @@ pub fn shard_mode(
         ) {
             fast = true;
             base_clean = true;
-            at += 1;
+            at = id.0 as usize + 2;
         }
     }
     let moe_grid = match moe {
@@ -781,6 +783,12 @@ fn collect_split(g: &Graph, id: NodeId, has_overlay: bool) -> Option<(Vec<usize>
             continue;
         }
         if matches!(node.op, Op::Mix(_)) {
+            continue;
+        }
+        if let Op::Hca(_) = node.op {
+            // HCA splits q and sinks by heads, keys stay whole.
+            pending.push(node.args[0]);
+            col_weights.extend(whole_weight(g, node.args[8], 1).then(|| weight_idx(node.args[8])));
             continue;
         }
         if node.op == Op::Select(Select::Gather) {

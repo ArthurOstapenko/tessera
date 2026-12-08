@@ -499,3 +499,19 @@ fn summed_k_splits() {
     assert_eq!(sums.count(), 1);
     assert_eq!(placements(&s.graph)[2], Split { axis: 1, groups: 7 });
 }
+
+#[test]
+fn low_rank_sum_order() {
+    let mut g = graph(&[[Ffn, Hidden], [Hidden, Ffn], [Ffn, Hidden], [Hidden, Ffn]]);
+    let h = push(&mut g, Op::Matmul, &[NodeId(0), NodeId(1)]);
+    let low = push(&mut g, Op::Matmul, &[h, NodeId(2)]);
+    let delta = push(&mut g, Op::Matmul, &[low, NodeId(3)]);
+    let bent = row(&mut g, vec![Stage::Act(Act::Relu)], &[delta]);
+    let mixed = row(&mut g, vec![Stage::Add], &[h, bent]);
+    let o = push(&mut g, Op::Matmul, &[mixed, NodeId(4)]);
+    let out = row(&mut g, vec![Stage::Add], &[NodeId(0), o]);
+    finish(&mut g, out);
+    let s = shard(&g, &Parts::even(2)).unwrap();
+    let (p0, p1) = (Placement::split(0), Placement::split(1));
+    assert_eq!(placements(&s.graph), [p0, p1, p0, p1], "{:?}", s.whole);
+}

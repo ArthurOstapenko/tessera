@@ -106,6 +106,19 @@ impl Tx {
         self.inserted_pos.push(new);
     }
 
+    /// Where node `n` from before this transaction sits now.
+    pub(super) fn moved(&self, n: NodeId) -> NodeId {
+        let mut pos = self.inserted_pos.clone();
+        pos.sort_unstable();
+        let mut at = n.0 as usize;
+        for p in pos {
+            if p <= at {
+                at += 1;
+            }
+        }
+        NodeId(at as u32)
+    }
+
     /// First entry output that lost replicated placement.
     pub(super) fn lost_rep_out(&self, g: &Graph) -> Option<usize> {
         g.entries

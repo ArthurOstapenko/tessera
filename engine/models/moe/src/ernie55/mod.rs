@@ -450,9 +450,8 @@ fn scale_by_one(x: &Tensor, s: &Vector, shape: Vec<DimExpr>) -> Tensor {
 fn rope_tail(
     x: &Tensor,
     ax: u32,
-    cos: &Tensor,
-    sin: &Tensor,
-    pre: &[DimExpr],
+    [cos, sin]: [&Tensor; 2],
+    [pre, lead]: [&[DimExpr]; 2],
     inv: bool,
 ) -> Tensor {
     let last = pre.len() as u32 + 1;
@@ -460,13 +459,25 @@ fn rope_tail(
         .slice(ax, HCA_NOPE, ROPE)
         .reshape(cat(pre, [ROPE_HALF.into(), 2u64.into()]));
     let (even, odd) = (pairs.slice(last, 0u64, 1u64), pairs.slice(last, 1u64, 1u64));
-    let c = cos.reshape(cat(pre, [ROPE_HALF.into(), 1u64.into()]));
-    let s = sin.reshape(cat(pre, [ROPE_HALF.into(), 1u64.into()]));
+    let c = cos.reshape(cat(lead, [ROPE_HALF.into(), 1u64.into()]));
+    let s = sin.reshape(cat(lead, [ROPE_HALF.into(), 1u64.into()]));
     let sign = if inv { 1.0 } else { -1.0 };
     let re = even.mul(&c).add(&odd.mul(&s).scale(sign));
     let ro = odd.mul(&c).add(&even.mul(&s).scale(-sign));
     x.slice(ax, 0u64, HCA_NOPE)
         .concat(&re.concat(&ro).reshape(cat(pre, [ROPE.into()])))
+}
+
+/// Rotates per-head tails with heads leading so tables broadcast.
+fn rope_heads(x: &Tensor, cs: [&Tensor; 2], lead: &[DimExpr], inv: bool) -> Tensor {
+    let r = lead.len() as u32;
+    let to: Vec<u32> = [r].into_iter().chain(0..r).chain([r + 1]).collect();
+    let back: Vec<u32> = (1..=r).chain([0, r + 1]).collect();
+    let pre: Vec<DimExpr> = [Heads.into()]
+        .into_iter()
+        .chain(lead.iter().cloned())
+        .collect();
+    rope_tail(&x.permute(&to), r + 1, cs, [&pre, lead], inv).permute(&back)
 }
 
 fn mhc_rms_proj(
@@ -599,25 +610,18 @@ impl Pass<'_> {
     fn hca(&self, l: usize, w: &Hca, [cos_e, sin_e]: [&Embed; 2], h: &Tensor) -> Tensor {
         let (m, c) = (self.m, self.c);
         let lead = self.lead([]);
-        let (feat, head_ax) = (lead.len() as u32, lead.len() as u32 + 1);
-        let prefix = cat(&lead, [Heads.into()]);
+        let feat = lead.len() as u32;
         let cos = m.embed(self.positions, cos_e);
         let sin = m.embed(self.positions, sin_e);
-        let h_cos = cos
-            .reshape(cat(&lead, [1u64.into(), ROPE_HALF.into()]))
-            .expand(feat, Heads);
-        let h_sin = sin
-            .reshape(cat(&lead, [1u64.into(), ROPE_HALF.into()]))
-            .expand(feat, Heads);
         let q_lora = h.matmul(&w.q_down).rms_norm(&w.q_norm, c.eps);
         let gate = q_lora.matmul(&w.gate).act(Act::Sigmoid);
         let q_raw = q_lora
             .matmul(&w.q_up)
             .reshape(cat(&lead, [Heads.into(), HeadDim.into()]))
             .rms(c.eps);
-        let q = rope_tail(&q_raw, head_ax, &h_cos, &h_sin, &prefix, false);
+        let q = rope_heads(&q_raw, [&cos, &sin], &lead, false);
         let kv_raw = h.matmul(&w.kv_proj).rms_norm(&w.kv_norm, c.eps);
-        let kv = rope_tail(&kv_raw, feat, &cos, &sin, &lead, false)
+        let kv = rope_tail(&kv_raw, feat, [&cos, &sin], [&lead, &lead], false)
             .reshape(cat(&lead, [1u64.into(), HeadDim.into()]));
         let (c_kv, c_sc) = (h.matmul(&w.comp_kv), h.matmul(&w.comp_gate));
         let cfg = tessera_trace::Hca {
@@ -661,7 +665,7 @@ impl Pass<'_> {
             }
         };
         let mixed = vha_mix(&out, &w.vha_u, &w.vha_v, &lead);
-        let o = rope_tail(&mixed, head_ax, &h_cos, &h_sin, &prefix, true);
+        let o = rope_heads(&mixed, [&cos, &sin], &lead, true);
         self.group_out(&o, &w.o_group).mul(&gate).matmul(&w.o)
     }
 

@@ -1,7 +1,9 @@
 //! Ragged group sizing for uneven tensor-parallel splits.
 
 use super::summed_k::{Tx, misfit_touched, retype_tx};
-use super::{Fit, Shares, down_matmul, gathered, insert, misfit, open, returns, retype, set_of};
+use super::{
+    Fit, Shares, down_matmul, gathered, insert, misfit, open, returns, retype, set_of, whole_weight,
+};
 use crate::infer::{TypeError, poly, same};
 use crate::node::{Graph, Node, NodeId, Op, Row, Select};
 use crate::numerics::Numerics;
@@ -320,7 +322,7 @@ pub(super) fn split_coupled_tx(
             Ok(()) => return Ok(()),
             Err((at, err)) => {
                 let nid = NodeId(at as u32);
-                let ok = returns(g, uses, nid) && {
+                let ok = (returns(g, uses, nid) || low_rank_down(g, tx, nid)) && {
                     let x = g.node(g.node(nid).args[0]);
                     matches!(
                         x.ty.placement,
@@ -338,6 +340,20 @@ pub(super) fn split_coupled_tx(
             }
         }
     }
+}
+
+/// A whole down half whose up half is claimed.
+fn low_rank_down(g: &Graph, tx: &Tx, nid: NodeId) -> bool {
+    let node = g.node(nid);
+    if node.op != Op::Matmul || !whole_weight(g, node.args[1], 2) {
+        return false;
+    }
+    let claimed = tx.claimed(g);
+    g.nodes.iter().any(|up| {
+        up.op == Op::Matmul
+            && up.args[0] == nid
+            && matches!(g.node(up.args[1]).op, Op::Weight(w) if claimed.contains(&(w as usize)))
+    })
 }
 
 /// Whether two weights share the same axis-0 length.
