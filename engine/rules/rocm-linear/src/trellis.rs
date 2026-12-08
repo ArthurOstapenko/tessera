@@ -31,9 +31,9 @@ tessera_registry::knob_table! {
 fn trellis_slice(m: usize, bits: u32, book: u32, turned: bool) -> (usize, usize, usize) {
     let phase = if m >= 33 { 2 } else { 1 };
     let spec = match (phase, bits, book, turned) {
-        (1, 4, 0, true) | (1, 4, 1, true) => true,
+        (1, 4, 0..=2, true) => true,
         (1, 4, 0, false) | (1, 2 | 3, 1 | 2, true) => m <= 16,
-        (2, 4, 0, true) | (2, 2..=4, 1, true) => true,
+        (2, 4, 0, true) | (2, 2..=4, 1 | 2, true) => true,
         _ => false,
     };
     if spec {

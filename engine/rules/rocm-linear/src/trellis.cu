@@ -552,31 +552,19 @@ TESSERA_FN void rocm_dtr_gen_run(dtr_smem<NT>& sm, const float* x, const u8* w, 
     else store_out_block<16u * NT, false, false>(acc, sm.out, svh, nullptr, nullptr, y, c.r0, m, n, c.ob, 0u, 0u, c.j, c.lane);
 }
 
-// Decodes staged K4 scalar tile `tw` into a WMMA fragment.
-template <u32 BOOK>
-TESSERA_FN wmma_frag decode_k4_hip(const u32* tw, const trellis::word_map& wm, u32 lane,
-                                   u32* w_lds) {
-    u32 a = tw[wm.i0], raw = tw[wm.i1];
-    u32 hi = __builtin_amdgcn_alignbit(a, raw, 12u), lo = raw << 20u;
-    u32 mid = __builtin_amdgcn_alignbit(hi, lo, 16u);
-    u32 fa0 = trellis::decode_pair<BOOK>(__builtin_amdgcn_ubfe(hi, 16u, 16u), __builtin_amdgcn_ubfe(hi, 12u, 16u));
-    u32 fa2 = trellis::decode_pair<BOOK>(__builtin_amdgcn_ubfe(hi, 8u, 16u), __builtin_amdgcn_ubfe(hi, 4u, 16u));
-    u32 fa1 = trellis::decode_pair<BOOK>(__builtin_amdgcn_ubfe(hi, 0u, 16u), __builtin_amdgcn_ubfe(mid, 12u, 16u));
-    u32 fa3 = trellis::decode_pair<BOOK>(__builtin_amdgcn_ubfe(mid, 8u, 16u), __builtin_amdgcn_ubfe(mid, 4u, 16u));
-    u32 g = lane >> 2u, p = lane & 3u;
-    w_lds[g * 10u + p] = fa0; w_lds[(g + 8u) * 10u + p] = fa1;
-    w_lds[g * 10u + p + 4u] = fa2; w_lds[(g + 8u) * 10u + p + 4u] = fa3;
-    asm volatile("" ::: "memory");
-    return load_w_frag<10u>(w_lds, lane);
-}
-
+// Decodes staged tile `tw` into a prefill WMMA fragment.
 template <u32 K, u32 BOOK>
 TESSERA_FN wmma_frag decode_pre_tile(const u32* tw, const trellis::word_map& wm, u32 lane,
                                      u32* w_buf) {
-    if constexpr (K == 4u && (BOOK == trellis::BOOK_MCG || BOOK == trellis::BOOK_MUL1)) {
-        return decode_k4_hip<BOOK>(tw, wm, lane, w_buf);
-    }
-    return decode_tile_dyn<10u>(tw, lane, K, BOOK, w_buf);
+    u32 fa[4];
+    trellis::decode_tile<K, BOOK>(tw, wm, fa);
+    u32 g = lane >> 2u, p = lane & 3u;
+    w_buf[g * 10u + p] = fa[0];
+    w_buf[(g + 8u) * 10u + p] = fa[1];
+    w_buf[g * 10u + p + 4u] = fa[2];
+    w_buf[(g + 8u) * 10u + p + 4u] = fa[3];
+    asm volatile("" ::: "memory");
+    return load_w_frag<10u>(w_buf, lane);
 }
 
 template <u32 NT>
@@ -802,6 +790,10 @@ ROCM_DTR_SET(rocm_dtr_k4_, 4u, trellis::BOOK_MCG)
 ROCM_DTR_DEF(rocm_dtr_k4_p1, rocm_dtr_k4_p1s, 4u, trellis::BOOK_MCG, false, 1u)
 ROCM_DTR_DEF(rocm_dtr_k4_t2, rocm_dtr_k4_t2s, 4u, trellis::BOOK_MCG, true, 2u)
 #endif
+#if ROCM_DTR_DEC(2, 4)
+ROCM_DTR_SET(rocm_dtr_k4_pmcgx_, 4u, trellis::BOOK_PMCGX)
+ROCM_DTR_DEF(rocm_dtr_k4_pmcgx_t2, rocm_dtr_k4_pmcgx_t2s, 4u, trellis::BOOK_PMCGX, true, 2u)
+#endif
 #if ROCM_DTR_DEC(2, 3)
 ROCM_DTR_SET(rocm_dtr_k3_pmcgx_, 3u, trellis::BOOK_PMCGX)
 #endif
@@ -966,6 +958,15 @@ ROCM_DTR_PRE_SET(rocm_dtr_pre_k3_mul1_, 3u, trellis::BOOK_MUL1)
 #endif
 #if ROCM_DTR_PRE(1, 2)
 ROCM_DTR_PRE_SET(rocm_dtr_pre_k2_mul1_, 2u, trellis::BOOK_MUL1)
+#endif
+#if ROCM_DTR_PRE(2, 4)
+ROCM_DTR_PRE_SET(rocm_dtr_pre_k4_pmcgx_, 4u, trellis::BOOK_PMCGX)
+#endif
+#if ROCM_DTR_PRE(2, 3)
+ROCM_DTR_PRE_SET(rocm_dtr_pre_k3_pmcgx_, 3u, trellis::BOOK_PMCGX)
+#endif
+#if ROCM_DTR_PRE(2, 2)
+ROCM_DTR_PRE_SET(rocm_dtr_pre_k2_pmcgx_, 2u, trellis::BOOK_PMCGX)
 #endif
 #undef ROCM_DTR_PRE_SET
 #undef ROCM_DTR_PRE_DEF

@@ -457,43 +457,47 @@ fn plan_entries(g: &Graph, m: u64, dev: &Device) -> Vec<&'static str> {
 fn rocm_mul1_trellis_selection() {
     let rows = [Dim::bounded(Rows, 2048)];
     let rdna = rdna3_platform();
-    let dev_of = |b| {
-        let f = named(&format!("trellis_k{b}_mul1_rot")).unwrap();
+    let dev_of = |b, sfx| {
+        let f = named(&format!("trellis_k{b}{sfx}_rot")).unwrap();
         Device::default().on(rdna.clone()).pinned(Pins::all(f))
     };
-    for (b, k, n, m, want) in [
-        (4, 512, 512, 1, "rocm_dtr_k4_mul1_v1s"),
-        (4, 3712, 2688, 1, "rocm_dtr_k4_mul1_v1s"),
-        (4, 512, 512, 3, "rocm_dtr_k4_mul1_v3s"),
-        (4, 512, 512, 4, "rocm_dtr_k4_mul1_n1s"),
-        (4, 512, 512, 8, "rocm_dtr_k4_mul1_n2s"),
-        (4, 512, 512, 16, "rocm_dtr_k4_mul1_t1s"),
-        (4, 512, 512, 24, "rocm_dtr_k4_mul1_t2"),
-        (3, 512, 512, 1, "rocm_dtr_k3_mul1_v1s"),
-        (2, 512, 512, 4, "rocm_dtr_k2_mul1_n1s"),
-        (3, 512, 512, 24, "rocm_dtr_gen2"),
-        (4, 512, 512, 64, "rocm_dtr_pre_k4_mul1_t4"),
-        (4, 1024, 512, 64, "rocm_dtr_pre_k4_mul1_t4s"),
-        (4, 256, 1280, 130, "rocm_dtr_pre_k4_mul1_t8"),
-        (4, 256, 2560, 512, "rocm_dtr_pre_k4_mul1_t16"),
-        (3, 256, 2560, 512, "rocm_dtr_pre_k3_mul1_t16"),
-        (2, 256, 2560, 512, "rocm_dtr_pre_k2_mul1_t16"),
-    ] {
-        let got = plan_entries(&linear(&rows, k, n), m, &dev_of(b));
-        assert!(got.contains(&want), "k{b} {k}x{n} m={m} got {got:?}");
+    for sfx in ["_mul1", "_pmcgx"] {
+        for (b, k, n, m, suf) in [
+            (4, 512, 512, 1, "k4{s}_v1s"),
+            (4, 3712, 2688, 1, "k4{s}_v1s"),
+            (4, 512, 512, 3, "k4{s}_v3s"),
+            (4, 512, 512, 4, "k4{s}_n1s"),
+            (4, 512, 512, 8, "k4{s}_n2s"),
+            (4, 512, 512, 16, "k4{s}_t1s"),
+            (4, 512, 512, 24, "k4{s}_t2"),
+            (3, 512, 512, 1, "k3{s}_v1s"),
+            (2, 512, 512, 4, "k2{s}_n1s"),
+            (3, 512, 512, 24, "gen2"),
+            (4, 512, 512, 64, "pre_k4{s}_t4"),
+            (4, 1024, 512, 64, "pre_k4{s}_t4s"),
+            (4, 256, 1280, 130, "pre_k4{s}_t8"),
+            (4, 256, 2560, 512, "pre_k4{s}_t16"),
+            (3, 256, 2560, 512, "pre_k3{s}_t16"),
+            (2, 256, 2560, 512, "pre_k2{s}_t16"),
+        ] {
+            let want = format!("rocm_dtr_{}", suf.replace("{s}", sfx));
+            let got = plan_entries(&linear(&rows, k, n), m, &dev_of(b, sfx));
+            assert!(
+                got.contains(&want.as_str()),
+                "k{b}{sfx} {k}x{n} m={m} got {got:?}"
+            );
+        }
+        let mut g_ch = with_stage(linear(&rows, 512, 512), Stage::Act(Act::Relu), None);
+        let r = g_ch.entries[0].outputs[0].node;
+        let ty = g_ch.nodes[r.0 as usize].ty.clone();
+        let sq = crate::rocm_test::row_stage(&mut g_ch, Stage::Mul, vec![r, r], ty.clone());
+        let w2 = crate::rocm_test::add_weight(&mut g_ch, "w2", vec![512.into(), 512.into()]);
+        g_ch.entries[0].outputs[0].node =
+            tessera_testkit::graphs::push_node(&mut g_ch, Op::Matmul, vec![sq, w2], ty);
+        let want = format!("rocm_dtr_pre_k4{sfx}_t8r");
+        let got = plan_entries(&g_ch, 256, &dev_of(4, sfx));
+        assert!(got.contains(&want.as_str()), "chain{sfx} got {got:?}");
     }
-    let mut g_ch = with_stage(linear(&rows, 512, 512), Stage::Act(Act::Relu), None);
-    let r = g_ch.entries[0].outputs[0].node;
-    let ty = g_ch.nodes[r.0 as usize].ty.clone();
-    let sq = crate::rocm_test::row_stage(&mut g_ch, Stage::Mul, vec![r, r], ty.clone());
-    let w2 = crate::rocm_test::add_weight(&mut g_ch, "w2", vec![512.into(), 512.into()]);
-    g_ch.entries[0].outputs[0].node =
-        tessera_testkit::graphs::push_node(&mut g_ch, Op::Matmul, vec![sq, w2], ty);
-    let got = plan_entries(&g_ch, 256, &dev_of(4));
-    assert!(
-        got.contains(&"rocm_dtr_pre_k4_mul1_t8r"),
-        "chain got {got:?}"
-    );
 }
 
 #[test]
@@ -506,24 +510,26 @@ fn rocm_mul1_trellis_parity() {
         platform: &platform,
         draws: Noise(99),
     };
-    for (b, dims, m) in [
-        (4, [512, 512], 1),
-        (4, [3712, 256], 1),
-        (4, [3712, 256], 4),
-        (4, [512, 512], 3),
-        (4, [512, 512], 8),
-        (4, [512, 512], 16),
-        (4, [512, 512], 24),
-        (4, [1024, 512], 64),
-        (4, [256, 1280], 130),
-        (4, [256, 2560], 512),
-        (3, [512, 512], 1),
-        (3, [512, 512], 4),
-        (3, [256, 2560], 512),
-        (2, [512, 512], 1),
-        (2, [512, 512], 8),
-        (2, [256, 2560], 512),
-    ] {
-        check_trellis_case((b, "_mul1", true, 1), dims, m, &mut env);
+    for sfx in ["_mul1", "_pmcgx"] {
+        for (b, dims, m) in [
+            (4, [512, 512], 1),
+            (4, [3712, 256], 1),
+            (4, [3712, 256], 4),
+            (4, [512, 512], 3),
+            (4, [512, 512], 8),
+            (4, [512, 512], 16),
+            (4, [512, 512], 24),
+            (4, [1024, 512], 64),
+            (4, [256, 1280], 130),
+            (4, [256, 2560], 512),
+            (3, [512, 512], 1),
+            (3, [512, 512], 4),
+            (3, [256, 2560], 512),
+            (2, [512, 512], 1),
+            (2, [512, 512], 8),
+            (2, [256, 2560], 512),
+        ] {
+            check_trellis_case((b, sfx, true, 1), dims, m, &mut env);
+        }
     }
 }
