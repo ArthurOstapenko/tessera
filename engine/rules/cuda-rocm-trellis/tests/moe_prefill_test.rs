@@ -362,6 +362,7 @@ fn pf_select_rules() {
         ("trellis_k2_mul1", "k2_mul1"),
         ("trellis_k3_mul1", "k3_mul1"),
         ("trellis_k4_mul1", "k4_mul1"),
+        ("trellis_mix_mul1", "mul1"),
         ("trellis_k3_pmcgx", "k3"),
         ("trellis_k4_pmul1x", "k4_pmul1x"),
     ] {
@@ -446,7 +447,7 @@ fn pf_cuda_parity() {
     let (picks, wts) = skewed(rows);
     let run = |s, f, k, sd| run_case(&ctx, s, f, k, (picks.clone(), wts.clone()), None, sd);
     let formats = "\
-        trellis_k3_pmcgx trellis_k4_pmcgx trellis_mix_pmcgx trellis_k3_mul1 \
+        trellis_k3_pmcgx trellis_k4_pmcgx trellis_mix_pmcgx trellis_k3_mul1 trellis_mix_mul1 \
         trellis_k1p5_pmul1x_f16 trellis_mix_pmul1x_f16 \
         trellis_k1p5_pmul1x_f16+trellis_k2p5_pmul1x_f16 \
         trellis_k1p5_pmul1x_f16+trellis_k2p5_pmcgx trellis_k4p5_pmul1x_f16 \

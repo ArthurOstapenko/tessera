@@ -185,6 +185,7 @@ fn decode_moe_selection() {
         ("trellis_mix_pmcgx", "pmcgx"),
         ("trellis_k3_mul1", "k3_mul1"),
         ("trellis_k4_mul1", "k4_mul1"),
+        ("trellis_mix_mul1", "mul1"),
         ("trellis_k1p5_pmul1x_f16", "k1p5_pmul1x_f16"),
         ("trellis_k4p5_pmul1x_f16", "k4p5_pmul1x_f16"),
         ("trellis_k2p5_pmcgx", "k2_gen"),
@@ -364,6 +365,7 @@ fn decode_moe_cuda_parity() {
         ("k4_pmcgx", 256, 25, &[1, 4]),
         ("mix_pmcgx", 256, 35, &[1, 6]),
         ("k3_mul1", 256, 1, &[1, 4]),
+        ("mix_mul1", 256, 51, &[1, 6]),
         ("k1p5_pmul1x_f16", 512, 7, &[1, 2, 4, 8]),
         ("k1p5_pmul1x_f16", 256, 55, &[1, 2, 4, 8]),
         ("k2p5_pmul1x_f16", 256, 3, &[1, 6]),
@@ -487,7 +489,11 @@ fn decode_moe_edges_cuda() {
     let cfg = moe_spec([8, 4, 1152, 256], [true, true], None, false);
     let (e, tk, h) = (8usize, 4usize, 1152usize);
     let g = decode_moe_graph(cfg);
-    for fname in ["trellis_k3_pmcgx", "trellis_k1p5_pmul1x_f16"] {
+    for fname in [
+        "trellis_k3_pmcgx",
+        "trellis_k1p5_pmul1x_f16",
+        "trellis_mix_mul1",
+    ] {
         let weights = MoeWeights::make(cfg, fname, 1, &mut rng);
         let ref_w = weights.ref_tensors(cfg);
 

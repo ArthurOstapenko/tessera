@@ -101,8 +101,8 @@ impl DecKnobs {
                 "k1p5_pmul1x_f16_v3" | "k2_mul1_v3" | "k3_mul1_v3" | "k3_pmcgx_v3" | "k2_pmul1x_v3"
                 | "k3_pmul1x_v3",
             ) => ("DEC_FC1_K3_BLK", self.fc1_k3_blk),
-            (true, "pmul1x_v3") => ("DEC_PMUL1X_BLK", self.pmcgx_blk),
-            (false, "pmul1x_v3") if entry.starts_with("dec_down_d_") => {
+            (true, "mul1_v3" | "pmul1x_v3") => ("DEC_PMUL1X_BLK", self.pmcgx_blk),
+            (false, "mul1_v3" | "pmul1x_v3") if entry.starts_with("dec_down_d_") => {
                 ("DEC_PMUL1X_BLK", self.pmcgx_blk)
             }
             (true, _) | (false, "pmcgx_v3") => ("DEC_PMCGX_BLK", self.pmcgx_blk),
@@ -190,8 +190,9 @@ const DEC_FAST: [DecFast; 10] = dec_fast![
     (4, 8, "k4_pmul1x", 2048)
 ];
 
-const DEC_FALLBACK: [[&str; 3]; 4] = [
+const DEC_FALLBACK: [[&str; 3]; 5] = [
     dec_names!("k2_gen"),
+    dec_names!("mul1"),
     dec_names!("pmcgx"),
     dec_names!("pmul1x"),
     dec_names!("gen"),
@@ -213,12 +214,14 @@ fn dec_pick(slot: usize, codes: &[(u32, u32)]) -> (&'static str, bool, usize) {
     let k2_gen = codes.iter().any(|&(k2, book)| is_k2_form(k2, book));
     let idx = if k2_gen {
         0
-    } else if codes.iter().all(|&(_, b)| b == 2) {
+    } else if codes.iter().all(|&(_, b)| b == 1) {
         1
-    } else if codes.iter().all(|&(_, b)| b == 4) {
+    } else if codes.iter().all(|&(_, b)| b == 2) {
         2
-    } else {
+    } else if codes.iter().all(|&(_, b)| b == 4) {
         3
+    } else {
+        4
     };
     (DEC_FALLBACK[idx][slot], k2_gen, dec_smem(2048)[slot])
 }
@@ -227,6 +230,7 @@ fn push_dec_prune(defs: &mut Vec<(&'static str, usize)>, entry: &str) {
     let fast = DEC_FAST.iter().find(|f| f.1.contains(&entry));
     let (book, k2) = match fast {
         Some(&((book, k2), ..)) => (book as usize, Some(k2 as usize)),
+        None if entry.ends_with("_mul1_v3") => (1, None),
         None if entry.ends_with("_pmcgx_v3") => (2, None),
         None if entry.ends_with("_pmul1x_v3") => (4, None),
         None => (0, None),
