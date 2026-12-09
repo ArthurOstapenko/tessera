@@ -21,7 +21,7 @@ jobs:
     runs-on: ${{ fromJSON(vars.RUNNERS_X64)['simcheck-warm-warm'] || fromJSON(vars.RUNNERS_X64).default }}
     steps:
       - uses: actions/checkout@v4
-      - uses: kindlingai/tessera-stickler@v0.4.25
+      - uses: kindlingai/tessera-stickler@v0.4.27
         with:
           include: simcheck
           artifact-name: checks-simcheck

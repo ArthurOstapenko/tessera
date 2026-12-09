@@ -1,7 +1,7 @@
 # Rules that stickler checks in CI and in the pre-commit hook.
 
 # The stickler release that checks this repository.
-stickler.version = "0.4.25"
+stickler.version = "0.4.27"
 stickler.releases = "https://github.com/kindlingai/tessera-stickler/releases/download"
 
 # Words in one comment block. Adjacent comment lines are one block.
@@ -156,6 +156,8 @@ publish_groups = true
 # Style rule files and the tag patterns they use.
 style.rules = "stickler/style/rules"
 style.tags = "stickler/style/tags.txt"
+# Style skips generated files, such as release notes.
+style.skip = ["CHANGELOG.md"]
 
 # Task maps: their folder and limits. Ids also use max_name_segments.
 maps_dir = "maps/"
