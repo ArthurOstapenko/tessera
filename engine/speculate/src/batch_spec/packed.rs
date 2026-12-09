@@ -1,6 +1,6 @@
 //! Several prompts prefilled in one launch of the target.
 
-use super::{BatchMtp, DraftJob, PrefillSeq};
+use super::{BatchMtp, DraftJob, PrefillPhase, PrefillSeq};
 use crate::batch_dual::{PackedSlice, pack_prefill, run_prefill_taps, taps_slice};
 use crate::mtp_draft::MtpJob;
 use std::collections::VecDeque;
@@ -58,7 +58,8 @@ impl BatchMtp<'_> {
         // Resumed, guided, sliced or cut prompts take the one-prompt path.
         let cuts = &self.coalesce_cuts;
         let fresh = (self.prefilling.iter()).all(|s| {
-            let plain = s.resumed.is_none() && s.guided.is_none() && s.sliced.is_none();
+            let plain = matches!(s.phase, PrefillPhase::Fresh | PrefillPhase::SoloDual)
+                && s.guided.is_none();
             plain && cuts[s.slot as usize].is_empty()
         });
         self.core.pack && alone && fits && fresh && self.prefilling.len() > 1

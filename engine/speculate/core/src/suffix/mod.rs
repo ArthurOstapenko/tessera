@@ -3,7 +3,7 @@
 #[cfg(test)]
 mod suffix_test;
 
-use crate::spec_len::{BatchSkip, DFlashState, DFlashTiming, DraftAction, SpecLen, SpecStats};
+use crate::spec_len::{BatchSkip, DFlashState, DFlashTiming, SkipEvent, SpecLen, SpecStats};
 use std::collections::HashMap;
 use tessera_engine_comm::{Reader, Writer};
 use tessera_engine_hooks::{Error, Hooks, TapsBuf};
@@ -523,8 +523,7 @@ impl SuffixState {
             skip.staged.release(stage);
         }
         self.set_direct(drafts.len());
-        skip.last_action = DraftAction::Skip;
-        skip.batch_throttled = false;
+        skip.state.step(SkipEvent::Hold);
         Ok(Some(drafts))
     }
 
@@ -696,7 +695,7 @@ impl DFlashSuffix {
         }
         self.suffix.set_direct(drafts.len());
         self.state.last_lp = None;
-        self.state.last_action = DraftAction::Skip;
+        self.state.skip.step(SkipEvent::Hold);
         Ok(Some(drafts))
     }
 

@@ -6,7 +6,7 @@ use crate::batch_spec::guided::{
     guided_slots, long_queue_rows, run_guided_target, settle_guided_anchor,
 };
 use crate::batch_spec::{ActiveSeq, KeepRule};
-use crate::spec_len::DraftAction;
+use crate::spec_len::SkipEvent;
 use crate::spec_loop::span;
 use std::time::Instant;
 use tessera_engine_hooks::sample::Sampler;
@@ -164,7 +164,8 @@ impl BatchDFlash<'_> {
     ) -> Result<Option<DFlashJob>, Error> {
         let avail = self.active[idx].seq.room(self.core.max_ctx);
         let item = &mut self.active[idx];
-        item.skip.on_step(&item.spec, avail, spec_n, spec_acc);
+        let verified = SkipEvent::Verified(&item.spec, avail, spec_n, spec_acc);
+        item.skip.state.step(verified);
         let (d_new, fits) = self.sync_d_base(idx, old_start);
         let slim = self
             .core
@@ -213,7 +214,7 @@ impl BatchDFlash<'_> {
     ) -> Result<(), Error> {
         let (_, fits) = self.sync_d_base(idx, old_start);
         let item = &mut self.active[idx];
-        item.skip.last_action = DraftAction::Skip;
+        item.skip.state.step(SkipEvent::Hold);
         if fits && commit > 0 {
             item.skip.staged.push_slice(
                 self.drafter.runner_mut(),

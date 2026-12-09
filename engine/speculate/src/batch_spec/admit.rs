@@ -1,6 +1,6 @@
 //! Whether a batch takes one more request.
 
-use super::{Admitted, BatchMtp};
+use super::{Admitted, BatchMtp, PrefillPhase, SeqMode};
 use tessera_engine_hooks::{CoalesceCfg, CoalesceLeader, pick_waiting};
 pub(crate) use tessera_speculate_core::admit::{Admit, Ask, Headroom};
 
@@ -21,7 +21,10 @@ impl BatchMtp<'_> {
             let mut ls = Vec::new();
             let tgt = &self.core.target;
             for s in &self.prefilling {
-                if on && s.resumed.is_none() && !s.solo_mode && !tgt.has_slot_visual(s.slot) {
+                if on
+                    && matches!(s.phase, PrefillPhase::Fresh | PrefillPhase::Sliced(_))
+                    && !tgt.has_slot_visual(s.slot)
+                {
                     let (t, sn) = (&s.request.tokens, Some(self.snaps.track(s.slot)));
                     let d = (t.len(), s.pos, s.mtp_valid);
                     ls.push(CoalesceLeader::of(s.slot, t, d, sn));
@@ -34,7 +37,7 @@ impl BatchMtp<'_> {
                 }
             }
             for a in &self.active {
-                if on && a.solo.is_none() && !tgt.has_slot_visual(a.slot) {
+                if on && !matches!(a.mode, SeqMode::Solo(_)) && !tgt.has_slot_visual(a.slot) {
                     let d = (a.request.tokens.len(), a.start, a.mtp_valid);
                     let sn = Some(self.snaps.track(a.slot));
                     ls.push(CoalesceLeader::of(a.slot, &a.history, d, sn).fixed());

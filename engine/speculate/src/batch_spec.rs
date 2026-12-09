@@ -1,6 +1,6 @@
 //! Generic continuous-batching MTP and dual speculative decoding.
 
-use crate::batch_dual::{BatchDfSeq, DualPeer};
+use crate::batch_dual::DualPeer;
 use crate::draft_vocab::DraftVocabState;
 use crate::dual::DualState;
 use crate::mtp_draft::MtpDrafter;
@@ -10,9 +10,8 @@ use crate::suffix::{SuffixCfg, SuffixState};
 use std::collections::VecDeque;
 use tessera_engine_hooks::sample::{Sampler, commit_tokens};
 use tessera_engine_hooks::{
-    EXACT_TAIL_SPLIT, Error, ExactAdopt, Hooks, Kept, Pick, Reason, Request, Row, Sink,
-    SlicedPrefill, SlotSnaps, TapsBuf, TapsIn, TokenLogprob, coalesce_len, prompt_tail_split,
-    replay_mtp_admit, split_len,
+    EXACT_TAIL_SPLIT, Error, ExactAdopt, Hooks, Kept, Pick, Reason, Request, Row, Sink, SlotSnaps,
+    TapsBuf, TapsIn, TokenLogprob, coalesce_len, prompt_tail_split, replay_mtp_admit, split_len,
 };
 use tessera_engine_settings::metrics::LoadGauge;
 use tessera_lower::Wants;
@@ -29,7 +28,7 @@ pub(crate) const DEFAULT_CHUNK: usize = tessera_engine_settings::FAST_MAX_ROWS;
 pub(crate) const DEFAULT_SLICES: usize = 7;
 
 pub mod mode;
-use mode::Mode;
+use mode::{Mode, PrefillPhase, SeqMode};
 mod packed;
 mod preempt;
 pub(crate) mod tuned;
@@ -37,7 +36,7 @@ pub(crate) mod tuned;
 mod tuned_test;
 mod verified;
 mod wire;
-use preempt::{PausedActive, PausedPrefill, ResumeState};
+use preempt::{PausedActive, PausedPrefill};
 pub use tessera_engine_hooks::{notify_kept, queue_request};
 pub use verified::{KeepRule, Verified};
 pub use wire::{RoundHost, drive_follow, drive_step};
@@ -266,10 +265,7 @@ pub struct ActiveSeq {
     pub(crate) emitted: usize,
     /// Set on rank 0 when client drops the stream.
     pub cancelled: bool,
-    /// Active solo DFlash/MTP state when decoding alone.
-    pub(crate) solo: Option<DualState>,
-    /// Multi-slot DFlash + deferred MTP state when `dflash.slots() > 1`.
-    pub(crate) batch_df: Option<BatchDfSeq>,
+    pub(crate) mode: SeqMode,
     /// Rolling recent DFlash taps for tail promotion.
     pub(crate) d_tail: Vec<f32>,
     /// Prompt plus emitted tokens for prefix reuse.
@@ -372,16 +368,14 @@ pub(crate) struct PrefillSeq {
     pub(crate) pos: usize,
     pub(crate) start_pos: usize,
     pub(crate) mtp_valid: usize,
-    pub(crate) solo_mode: bool,
+    pub(crate) phase: PrefillPhase,
     pub(crate) drop_before: usize,
     pub(crate) d_ctx_pos: usize,
     pub(crate) d_buf: Vec<f32>,
-    pub(crate) resumed: Option<ResumeState>,
     pub(crate) guided: Option<GuidedSeq>,
     pub(crate) sampler: Option<Sampler>,
     pub(crate) emitted: usize,
     pub(crate) cancelled: bool,
-    pub(crate) sliced: Option<SlicedPrefill>,
 }
 
 /// Multi-slot continuous-batching MTP and optional DFlash decoder.
@@ -528,10 +522,12 @@ impl BatchMtp<'_> {
         follower: bool,
     ) -> Result<(), Error> {
         if !admitted.is_empty() {
-            if self.active.len() == 1 && self.active[0].solo.is_some() {
+            if self.active.len() == 1 && matches!(self.active[0].mode, SeqMode::Solo(_)) {
                 self.demote_solo()?;
             }
-            if self.prefilling.len() == 1 && self.prefilling[0].solo_mode {
+            if self.prefilling.len() == 1
+                && matches!(self.prefilling[0].phase, PrefillPhase::SoloDual)
+            {
                 self.demote_prefill();
             }
             let solo_admit = self.dual.is_some()
@@ -601,8 +597,12 @@ impl BatchMtp<'_> {
                     item.slot,
                     item.request,
                     item.sink,
-                    (skip, drop_before, item_solo),
-                    None,
+                    (skip, drop_before),
+                    if item_solo {
+                        PrefillPhase::SoloDual
+                    } else {
+                        PrefillPhase::Fresh
+                    },
                 );
                 seq.sampler = guided.is_some().then_some(sampler);
                 seq.guided = guided;
@@ -616,8 +616,8 @@ impl BatchMtp<'_> {
         }
         self.resume_paused()?;
         if !self.prefilling.is_empty() {
-            if !self.prefilling[0].solo_mode
-                && self.prefilling[0].resumed.is_none()
+            let phase = &self.prefilling[0].phase;
+            if !matches!(phase, PrefillPhase::SoloDual | PrefillPhase::Resumed(_))
                 && self.can_batch_dflash()
             {
                 self.dual_prefill_step()?;
@@ -630,7 +630,7 @@ impl BatchMtp<'_> {
         self.active.sort_by_key(|s| s.slot);
         let res = if self.active.is_empty() {
             Ok(())
-        } else if self.active.len() == 1 && self.active[0].solo.is_some() {
+        } else if self.active.len() == 1 && matches!(self.active[0].mode, SeqMode::Solo(_)) {
             self.verify_solo()
         } else if self.can_batch_dflash() {
             self.dual_verify_and_draft()
@@ -646,11 +646,10 @@ impl BatchMtp<'_> {
     /// Advances the head prefilling sequence by one chunk.
     fn prefill_step(&mut self) -> Result<(), Error> {
         let mut seq = self.prefilling.pop_front().expect("prefill seq");
-        if seq.resumed.is_some() {
-            return self.prefill_resumed_step(seq);
-        }
-        if seq.sliced.is_some() {
-            return self.resume_slice(seq);
+        match seq.phase {
+            PrefillPhase::Resumed(_) => return self.prefill_resumed_step(seq),
+            PrefillPhase::Sliced(_) => return self.resume_slice(seq),
+            PrefillPhase::Fresh | PrefillPhase::SoloDual => {}
         }
         let (n, pos0) = (seq.request.tokens.len(), seq.pos);
         let split = prompt_tail_split(
@@ -690,7 +689,7 @@ impl BatchMtp<'_> {
             let shifted = &seq.request.tokens[pos0 + 1..pos0 + len + 1];
             if let Some((d_w, m_w)) = dual_widths {
                 let end = pos0 + len;
-                if seq.solo_mode && end > seq.drop_before {
+                if matches!(seq.phase, PrefillPhase::SoloDual) && end > seq.drop_before {
                     let (dt, mt) = self.split_dual_taps(taps, len)?;
                     if let Some(peer) = self.dual.as_mut() {
                         if (n - seq.drop_before) + peer.block <= peer.dflash.context() {
@@ -762,21 +761,23 @@ impl BatchMtp<'_> {
             return Err(e);
         }
         self.fresh_drafts(&mut act);
-        if seq.solo_mode {
+        if matches!(seq.phase, PrefillPhase::SoloDual) {
             let (dt, mt) = self.split_dual_taps(taps, len)?;
             let skip = seq.drop_before.saturating_sub(pos0);
             let d_pending = dt[skip * dual_widths.expect("dual widths").0..].to_vec();
             let selector = self.dual.as_ref().expect("dual peer").selector.fresh();
-            act.solo = Some(DualState::new(
+            let solo = DualState::new(
                 selector,
                 (seq.drop_before, seq.d_ctx_pos, d_pending),
                 (pos0 as u32, shifted, mt),
-            ));
+            );
+            act.mode = seq.phase.decode(SeqMode::Solo(Box::new(solo)));
             self.active.push(act);
             let idx = self.active.len() - 1;
             self.solo_draft(idx)?;
             return Ok(());
         }
+        act.mode = seq.phase.decode(SeqMode::Shared);
         self.prefill_tail(&mut seq.d_buf, &taps, len)?;
         self.draft_prefill_final(&mut act, pos0, n, shifted, taps)?;
         act.d_tail = seq.d_buf;

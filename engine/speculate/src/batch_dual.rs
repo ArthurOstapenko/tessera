@@ -1,6 +1,6 @@
 //! Solo DFlash/MTP promotion and paged KV growth for `BatchMtp`.
 
-use crate::batch_spec::mode::Mode;
+use crate::batch_spec::mode::{Mode, PrefillPhase, SeqEvent, SeqMode, SeqStep};
 use crate::batch_spec::{ActiveSeq, BatchMtp, DraftJob, KeepRule, prefill_len};
 use crate::dual::{DualSelector, DualState, DualStep, split_taps};
 use crate::mtp_draft::{MtpDrafter, MtpJob, draft_mtp_batch, flush_mtp, take_cols};
@@ -101,7 +101,10 @@ impl<'a> BatchMtp<'a> {
 
     fn drop_sliced_growth(&mut self, before: usize) {
         if self.has_sliced() && self.core.kept.as_ref().map_or(0, |k| k.pool_pages()) != before {
-            let idx = self.prefilling.iter().position(|s| s.sliced.is_some());
+            let idx = self
+                .prefilling
+                .iter()
+                .position(|s| s.phase.step() == SeqStep::Sliced);
             if let Some(seq) = idx.and_then(|i| self.prefilling.remove(i)) {
                 self.pause_prefill_seq(seq);
             }
@@ -185,8 +188,8 @@ impl<'a> BatchMtp<'a> {
 
     /// Switches solo sequence to shared MTP.
     pub(crate) fn demote_solo(&mut self) -> Result<(), Error> {
-        let Some(solo) = self.active[0].solo.take() else {
-            return Ok(());
+        let SeqMode::Solo(solo) = self.active[0].mode.go(SeqEvent::Join, SeqMode::Shared) else {
+            unreachable!("a join moves a solo answer");
         };
         let slot = self.active[0].slot;
         if self.drafter.lanes().is_some() && !solo.m_tokens.is_empty() {
@@ -215,7 +218,7 @@ impl<'a> BatchMtp<'a> {
     /// Clears solo prefill mode when another request joins.
     pub(crate) fn demote_prefill(&mut self) {
         if let Some(p) = self.prefilling.front_mut() {
-            p.solo_mode = false;
+            p.phase.go(SeqEvent::Join, PrefillPhase::Fresh);
         }
     }
 
@@ -258,11 +261,13 @@ impl<'a> BatchMtp<'a> {
         let seq = &mut self.active[job.active_idx];
         let d_pending = std::mem::take(&mut seq.d_tail);
         let w_rows = d_pending.len() / d_w;
-        seq.solo = Some(DualState::new(
+        let solo = DualState::new(
             selector,
             (seq.start - w_rows, 0, d_pending),
             (job.old_start, job.committed, m_taps),
-        ));
+        );
+        seq.mode
+            .go(SeqEvent::Promote, SeqMode::Solo(Box::new(solo)));
         self.solo_draft(job.active_idx)
     }
 
@@ -292,7 +297,7 @@ impl<'a> BatchMtp<'a> {
         if fin {
             let mut seq = self.active.remove(0);
             if self.core.kept.is_some()
-                && let Some(solo) = seq.solo.take()
+                && let SeqMode::Solo(solo) = seq.mode
             {
                 flush_mtp(
                     self.core.target,
@@ -318,7 +323,7 @@ impl<'a> BatchMtp<'a> {
             seq.suffix.reset_round();
             (0, 0)
         };
-        let solo = seq.solo.as_mut().expect("solo state");
+        let solo = seq.mode.solo();
         let used_mtp = solo.selector.use_mtp();
         solo.observe_tokens(dk, da, &committed, None);
         if let Some(peer) = &mut self.dual {
@@ -359,10 +364,7 @@ impl<'a> BatchMtp<'a> {
         }
         let slim = self.core.suffix_room(&self.active[idx], 1);
         let seq = &mut self.active[idx];
-        let (solo, peer) = (
-            seq.solo.as_mut().expect("solo"),
-            self.dual.as_mut().expect("dual peer"),
-        );
+        let (solo, peer) = (seq.mode.solo(), self.dual.as_mut().expect("dual peer"));
         if let Some(d) = seq
             .suffix
             .peek_bypass(&seq.history, &[], &solo.selector.dflash, slim)
@@ -572,7 +574,7 @@ impl<'a> BatchMtp<'a> {
             for &idx in &active_idxs {
                 let seq = &self.active[idx];
                 let spec = if dual_spec {
-                    &seq.batch_df.as_ref().expect("batch_df").selector.mtp
+                    &seq.mode.df().selector.mtp
                 } else {
                     &seq.spec
                 };
@@ -597,7 +599,7 @@ impl<'a> BatchMtp<'a> {
             seq.drafts = drafts;
             seq.mtp_valid = job.new_start;
             if dual_spec {
-                let df = seq.batch_df.as_mut().expect("batch_df");
+                let df = seq.mode.df_mut();
                 df.last_lp = (!lps.is_empty()).then_some(lps);
                 df.m_start = job.new_start as u32;
             } else {

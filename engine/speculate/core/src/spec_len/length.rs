@@ -659,6 +659,53 @@ impl SkipCooldown {
     }
 }
 
+/// Input to one `SkipState` step.
+#[derive(Clone, Copy, Debug)]
+pub enum SkipEvent<'a> {
+    /// The drafter can run with `avail` drafts.
+    Ready(&'a SpecLen, usize),
+    /// The drafter skips this round.
+    Hold,
+    /// Verify result: spec, avail, verified drafts, accepted.
+    Verified(&'a SpecLen, usize, usize, usize),
+    /// Batch allocation gave zero drafts when true.
+    Throttle(bool),
+}
+
+/// Skip cooldown, last action and batch throttle of one stream.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SkipState {
+    cooldown: SkipCooldown,
+    action: DraftAction,
+    throttled: bool,
+}
+
+impl SkipState {
+    /// Applies `event` and returns the action of this round.
+    pub fn step(&mut self, event: SkipEvent<'_>) -> DraftAction {
+        match event {
+            SkipEvent::Ready(spec, avail) => self.action = self.cooldown.decide(spec, avail),
+            SkipEvent::Hold => (self.action, self.throttled) = (DraftAction::Skip, false),
+            SkipEvent::Verified(spec, avail, k, accepted) => {
+                let throttled = std::mem::take(&mut self.throttled);
+                if throttled && k == 0 && self.action == DraftAction::Run {
+                    self.cooldown.clear_zero_streak();
+                } else {
+                    self.cooldown
+                        .on_step_result(spec, avail, self.action, k, accepted);
+                }
+            }
+            SkipEvent::Throttle(zero) => self.throttled = zero,
+        }
+        self.action
+    }
+
+    /// The action of the last step.
+    pub fn action(&self) -> DraftAction {
+        self.action
+    }
+}
+
 /// Request-scoped timing accumulator for single-stream DFlash.
 pub struct DFlashTiming {
     ranked: bool,
@@ -752,8 +799,7 @@ pub struct DFlashState {
     pub taps: TapAccum,
     pub spec: SpecLen,
     pub last_lp: Option<Vec<f32>>,
-    pub cooldown: SkipCooldown,
-    pub last_action: DraftAction,
+    pub skip: SkipState,
     pub rounds: usize,
 }
 
@@ -770,8 +816,7 @@ impl DFlashState {
             taps: TapAccum::new(ctx_pos, skip, taps, max_stage_rows),
             spec,
             last_lp: None,
-            cooldown: SkipCooldown::default(),
-            last_action: DraftAction::Run,
+            skip: SkipState::default(),
             rounds: 0,
         }
     }
@@ -787,12 +832,12 @@ impl DFlashState {
         avail: usize,
     ) -> Result<Option<usize>, Error> {
         if remaining == 1 || !fits || avail == 0 {
-            (self.last_lp, self.last_action) = (None, DraftAction::Skip);
+            self.last_lp = None;
+            self.skip.step(SkipEvent::Hold);
             self.taps.clear(stage);
             return Ok(None);
         }
-        self.last_action = self.cooldown.decide(&self.spec, avail);
-        if self.last_action == DraftAction::Skip {
+        if self.skip.step(SkipEvent::Ready(&self.spec, avail)) == DraftAction::Skip {
             self.taps.materialize(stage, target, width)?;
             self.last_lp = None;
             return Ok(None);
@@ -814,7 +859,7 @@ impl DFlashState {
         }
         let k = self
             .spec
-            .choose_for(self.last_action, lp.as_deref(), avail, drafts.len());
+            .choose_for(self.skip.action(), lp.as_deref(), avail, drafts.len());
         self.last_lp = lp;
         drafts.truncate(k);
         Some(drafts)
@@ -843,8 +888,8 @@ impl DFlashState {
         }
         timing.observe_verify(&mut self.spec, verify_rows, verify_ms);
         timing.sync_rank(target, &mut self.spec, self.rounds)?;
-        self.cooldown
-            .on_step_result(&self.spec, next_avail, self.last_action, spec_n, spec_acc);
+        let verified = SkipEvent::Verified(&self.spec, next_avail, spec_n, spec_acc);
+        self.skip.step(verified);
         match (fits, block_taps) {
             (true, Ok(taps)) => {
                 self.taps

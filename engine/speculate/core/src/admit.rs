@@ -60,6 +60,59 @@ pub mod mode {
         pub prefilling: usize,
     }
 
+    /// Step of one batch answer, from prefill to decode.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum SeqStep {
+        /// Prefill of a new prompt.
+        Fresh,
+        /// Prefill of one chunk in slices.
+        Sliced,
+        /// Prefill of a paused answer's history.
+        Resumed,
+        /// Prefill of a lone prompt for solo dual decode.
+        SoloDual,
+        /// Decode with shared MTP drafts.
+        Shared,
+        /// Decode of one answer alone with dual drafts.
+        Solo,
+        /// Decode with batched DFlash drafts.
+        BatchDf,
+    }
+
+    /// Event that moves one batch answer.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum SeqEvent {
+        /// A prefill chunk starts in slices.
+        Slice,
+        /// The last slice of a chunk ends.
+        Unslice,
+        /// Another request joins the batch.
+        Join,
+        /// The lone answer moves to solo decode.
+        Promote,
+        /// Prefill ends. True for batched DFlash.
+        Decode(bool),
+    }
+
+    /// The next step on `event`. Panics on a bad move.
+    pub fn next(step: SeqStep, event: SeqEvent) -> SeqStep {
+        match (step, event) {
+            (SeqStep::Fresh, SeqEvent::Slice) => SeqStep::Sliced,
+            (SeqStep::Sliced, SeqEvent::Unslice) | (SeqStep::SoloDual, SeqEvent::Join) => {
+                SeqStep::Fresh
+            }
+            (SeqStep::Solo, SeqEvent::Join) => SeqStep::Shared,
+            // A resumed answer can share rounds with a solo answer.
+            (SeqStep::Shared | SeqStep::Solo, SeqEvent::Promote)
+            | (SeqStep::SoloDual, SeqEvent::Decode(false)) => SeqStep::Solo,
+            (SeqStep::Fresh | SeqStep::Resumed, SeqEvent::Decode(df)) => match df {
+                true => SeqStep::BatchDf,
+                false => SeqStep::Shared,
+            },
+            _ => panic!("batch answer cannot move from {step:?} on {event:?}"),
+        }
+    }
+
     /// Chooses solo or batched drafting. Ranks must agree.
     pub trait Mode: Send {
         /// Whether `admitted` requests start in solo mode.

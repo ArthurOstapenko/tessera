@@ -4,6 +4,7 @@ use super::{
     ChunkTaps, DualPeer, alloc_batch_drafts, initial_dflash_base, pack_prefill, run_dflash_chunks,
     run_prefill_taps,
 };
+use crate::batch_spec::mode::SeqMode;
 use crate::batch_spec::{BatchMtp, KeepRule, PrefillSeq, retire_finished, verify_rows};
 use crate::dual::{DualSelector, read_dev_cols};
 use crate::mtp_draft::{MtpJob, flush_mtp, take_cols};
@@ -451,7 +452,7 @@ impl BatchMtp<'_> {
         selector.scan_tokens(&[act.anchor]);
         rates.scan(tokens_ref, &[act.anchor]);
         let (slot, anchor) = (act.slot, act.anchor);
-        act.batch_df = Some(BatchDfSeq {
+        act.mode = SeqMode::BatchDf(Box::new(BatchDfSeq {
             selector,
             rates,
             last_lp: None,
@@ -460,7 +461,7 @@ impl BatchMtp<'_> {
             m_start: (n - 1) as u32,
             m_tokens: vec![anchor],
             m_taps: last_m,
-        });
+        }));
         let active_idx = self.active.len();
         self.active.push(act);
         can_df.then(|| DualDfJob {
@@ -511,7 +512,7 @@ impl BatchMtp<'_> {
             let v = seq.verified(span, &mut out, ctx, rule);
             let (old_start, accepted, committed) = (v.old_start, v.accepted, v.committed);
             {
-                let df = seq.batch_df.as_mut().expect("batch_df state");
+                let df = seq.mode.df_mut();
                 let peer = self.dual.as_mut().expect("dual peer");
                 if k > 0 {
                     let (dk, da) = seq.suffix.observe(k, accepted);
@@ -540,7 +541,7 @@ impl BatchMtp<'_> {
                 continue;
             }
             let avail = seq.room(self.core.max_ctx);
-            let df = seq.batch_df.as_mut().expect("batch_df state");
+            let df = seq.mode.df_mut();
             if seq.start - df.d_base + block > draft_ctx {
                 df.d_base = old_start;
                 df.d_ctx_pos = 0;
@@ -569,10 +570,7 @@ impl BatchMtp<'_> {
         let mut any_switched = false;
         let active_rows: usize = jobs.iter().map(|j| 1 + spans[j.active_idx].1).sum();
         let any_dflash = jobs.iter().any(|job| {
-            let df = self.active[job.active_idx]
-                .batch_df
-                .as_ref()
-                .expect("batch_df");
+            let df = self.active[job.active_idx].mode.df();
             let can_df = if df.selector.use_mtp() {
                 job.commit + block <= draft_ctx
             } else {
@@ -583,10 +581,7 @@ impl BatchMtp<'_> {
         for mut job in jobs {
             let (want_mtp, switched) = {
                 let peer = self.dual.as_ref().expect("dual peer");
-                let df = self.active[job.active_idx]
-                    .batch_df
-                    .as_mut()
-                    .expect("batch_df");
+                let df = self.active[job.active_idx].mode.df_mut();
                 let can_df = if df.selector.use_mtp() {
                     job.commit + block <= draft_ctx
                 } else {
@@ -605,10 +600,7 @@ impl BatchMtp<'_> {
                 mtp_jobs.push(job);
             } else {
                 if switched {
-                    let df = self.active[job.active_idx]
-                        .batch_df
-                        .as_mut()
-                        .expect("batch_df");
+                    let df = self.active[job.active_idx].mode.df_mut();
                     df.d_base = job.old_start;
                     df.d_ctx_pos = 0;
                     job.d_old = 0;
@@ -671,7 +663,7 @@ impl BatchMtp<'_> {
             }
             let slim = self.core.suffix_room(&self.active[i], live);
             let seq = &mut self.active[i];
-            if let Some(df) = seq.batch_df.as_ref() {
+            if let SeqMode::BatchDf(df) = &seq.mode {
                 let sp = if df.selector.use_mtp() {
                     &df.selector.mtp
                 } else {
@@ -686,10 +678,7 @@ impl BatchMtp<'_> {
         }
         for (job, (_, m_taps)) in df_jobs.iter().zip(staged_m) {
             let need_flush = {
-                let df = self.active[job.active_idx]
-                    .batch_df
-                    .as_mut()
-                    .expect("batch_df");
+                let df = self.active[job.active_idx].mode.df_mut();
                 df.d_ctx_pos = job.d_new;
                 df.m_tokens.extend_from_slice(&job.committed);
                 df.m_taps.extend_from_slice(&m_taps);
@@ -715,7 +704,7 @@ impl BatchMtp<'_> {
     fn flush_df_mtp(&mut self, idx: usize) -> Result<(), Error> {
         let (slot, start) = (self.active[idx].slot, self.active[idx].start);
         let (ms, toks, taps) = {
-            let df = self.active[idx].batch_df.as_mut().expect("batch_df");
+            let df = self.active[idx].mode.df_mut();
             let ms = df.m_start;
             df.m_start = start as u32;
             (
@@ -804,7 +793,7 @@ impl BatchMtp<'_> {
             for (job, (mut drafts, lp)) in jobs.iter().zip(raw) {
                 let avail = drafts.len().min(job.avail);
                 let seq = &mut self.active[job.active_idx];
-                let df = seq.batch_df.as_mut().expect("batch_df");
+                let df = seq.mode.df_mut();
                 let k = df
                     .selector
                     .dflash
@@ -829,7 +818,7 @@ impl BatchMtp<'_> {
                 let k = seq.drafts.len().min(seq.room(self.core.max_ctx));
                 fixed_rows += 1 + k;
                 fixed_slots += 1;
-                let e = if let Some(df) = &seq.batch_df {
+                let e = if let SeqMode::BatchDf(df) = &seq.mode {
                     if df.selector.use_mtp() {
                         df.selector.mtp.ratio(k, None, k).0
                     } else {
@@ -845,10 +834,7 @@ impl BatchMtp<'_> {
             .iter()
             .zip(&raw)
             .map(|(job, (drafts, lp))| {
-                let df = self.active[job.active_idx]
-                    .batch_df
-                    .as_ref()
-                    .expect("batch_df");
+                let df = self.active[job.active_idx].mode.df();
                 (
                     &df.rates,
                     &df.selector.dflash,
@@ -866,7 +852,7 @@ impl BatchMtp<'_> {
             drafts.truncate(k);
             let seq = &mut self.active[job.active_idx];
             seq.drafts = drafts;
-            seq.batch_df.as_mut().expect("batch_df").last_lp = lp;
+            seq.mode.df_mut().last_lp = lp;
         }
     }
 }

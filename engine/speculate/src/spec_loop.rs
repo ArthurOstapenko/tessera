@@ -1,6 +1,6 @@
 //! Shared SPMD speculative entry macro and re-exports.
 
-use crate::spec_len::{DFlashState, DFlashTiming, DraftAction, SpecLen};
+use crate::spec_len::{DFlashState, DFlashTiming, SkipEvent, SpecLen};
 use crate::speculate::{Drafter, SpecStats};
 use crate::suffix::{DFlashSuffix, MtpPolicy};
 use std::time::Instant;
@@ -294,7 +294,8 @@ impl DFlashCtx {
                     st.state.taps.clear(dr.runner_mut());
                 }
             }
-            (st.state.last_lp, st.state.last_action) = (None, DraftAction::Skip);
+            st.state.last_lp = None;
+            st.state.skip.step(SkipEvent::Hold);
             dr.ttt.clear_cached([0]);
             self.last_anchor.set(None);
             return Ok(None);

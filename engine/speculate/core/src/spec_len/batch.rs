@@ -1,6 +1,6 @@
 //! Shared batch drafting helpers for `SpecLen`.
 
-use super::{DraftAction, SkipCooldown, SpecLen};
+use super::{DraftAction, SkipEvent, SkipState, SpecLen};
 use tessera_engine_hooks::{Error, TapsBuf};
 use tessera_run::{Run, StagedTaps};
 
@@ -45,9 +45,7 @@ pub fn row_lp(vals: &[f32], row: usize, k: usize) -> f32 {
 pub struct BatchSkip {
     pub d_ctx_pos: usize,
     pub staged: StagedTaps,
-    pub cooldown: SkipCooldown,
-    pub last_action: DraftAction,
-    pub batch_throttled: bool,
+    pub state: SkipState,
 }
 
 impl BatchSkip {
@@ -56,9 +54,7 @@ impl BatchSkip {
         Self {
             d_ctx_pos,
             staged: StagedTaps::new(slot, max_stage_rows),
-            cooldown: SkipCooldown::default(),
-            last_action: DraftAction::Run,
-            batch_throttled: false,
+            state: SkipState::default(),
         }
     }
 
@@ -112,17 +108,6 @@ impl BatchSkip {
             .map_err(Error::from)
     }
 
-    /// Records the previous round's drafter outcome in skip cooldown.
-    pub fn on_step(&mut self, spec: &SpecLen, avail: usize, k: usize, accepted: usize) {
-        let throttled = std::mem::take(&mut self.batch_throttled);
-        if throttled && k == 0 && self.last_action == DraftAction::Run {
-            self.cooldown.clear_zero_streak();
-        } else {
-            self.cooldown
-                .on_step_result(spec, avail, self.last_action, k, accepted);
-        }
-    }
-
     /// Stages taps for next draft, returning `Some((d_old, use_pending))`.
     #[allow(clippy::too_many_arguments)]
     pub fn stage_next(
@@ -137,13 +122,11 @@ impl BatchSkip {
         span: (usize, usize, usize),
     ) -> Result<Option<(usize, bool)>, Error> {
         if !fits || avail == 0 {
-            self.last_action = DraftAction::Skip;
+            self.state.step(SkipEvent::Hold);
             self.staged.release(stage);
             return Ok(None);
         }
-        let action = self.cooldown.decide(spec, avail);
-        self.last_action = action;
-        if action == DraftAction::Skip {
+        if self.state.step(SkipEvent::Ready(spec, avail)) == DraftAction::Skip {
             self.buffer_taps(stage, target, raw_taps, cached_host, span)?;
             return Ok(None);
         }

@@ -10,7 +10,7 @@ use crate::batch_spec::{
     ActiveSeq, Admitted, BatchCore, RoundHost, batch_methods, notify_kept, retire_finished,
     retire_from, verify_rows,
 };
-use crate::spec_len::{BatchSkip, CostModel, DraftAction, SpecLen, StepTiming};
+use crate::spec_len::{BatchSkip, CostModel, DraftAction, SkipEvent, SpecLen, StepTiming};
 use crate::speculate::{Drafter, TapJob};
 use crate::suffix::SuffixState;
 use std::collections::VecDeque;
@@ -423,7 +423,7 @@ impl<'a> BatchDFlash<'a> {
         let mut skip = BatchSkip::new(slot, tap_start - d_base, self.drafter.stage_cap());
         let fits = tap_start < n && n - d_base + self.block <= self.draft_ctx;
         if !can_spec {
-            skip.last_action = DraftAction::Skip;
+            skip.state.step(SkipEvent::Hold);
             if fits && commit > 0 {
                 skip.buffer_taps(
                     self.drafter.runner_mut(),
@@ -596,9 +596,8 @@ impl<'a> BatchDFlash<'a> {
         if jobs.len() == 1 && fixed_slots == 0 {
             let (job, (mut drafts, lp)) = jobs.iter().zip(raw).next().unwrap();
             let item = &mut self.active[job.active_idx];
-            item.skip.batch_throttled = false;
             let k = item.spec.choose_for(
-                item.skip.last_action,
+                item.skip.state.step(SkipEvent::Throttle(false)),
                 lp.as_deref(),
                 drafts.len().min(job.avail),
                 drafts.len(),
@@ -622,10 +621,10 @@ impl<'a> BatchDFlash<'a> {
         );
         for ((job, (mut drafts, lp)), mut k) in jobs.iter().zip(raw).zip(ks) {
             let item = &mut self.active[job.active_idx];
-            if item.skip.last_action == DraftAction::Probe && k == 0 {
+            if item.skip.state.action() == DraftAction::Probe && k == 0 {
                 k = item.spec.probe_floor(drafts.len().min(job.avail));
             }
-            item.skip.batch_throttled = k == 0;
+            item.skip.state.step(SkipEvent::Throttle(k == 0));
             drafts.truncate(k);
             (item.seq.drafts, item.last_lp) = (drafts, lp);
         }
