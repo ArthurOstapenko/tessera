@@ -1,29 +1,16 @@
 //! Validates ROCm tuning knob bounds, scoping, and lowering effects.
 
 use tessera_gpukit::backend::Backend;
-use tessera_gpukit::platform::{Asked, Platform};
+use tessera_gpukit::platform::Platform;
 use tessera_graph::DimName::Rows;
 use tessera_graph::{Act, Dim, Graph, Op, Output, PathSeg, Role, Row, Stage};
 use tessera_lower::form::BF16_FORM;
-use tessera_lower::{Device, Knobs, Limits, Pins, Shape, Source, lower};
+use tessera_lower::{Device, Knobs, Pins, Shape, Source, lower};
 use tessera_rules as _;
 use tessera_testkit::graphs::{linear, push_node};
 
 fn run_plan(g: &Graph, specs: &[&str]) -> (Shape, &'static str, &'static str) {
-    let p = Platform::new(Asked {
-        backend: "rocm",
-        arch: "gfx1100".into(),
-        name: "RDNA3".into(),
-        driver: String::new(),
-        limits: Limits {
-            group_bytes: 64 * 1024,
-            ..Limits::assumed()
-        },
-        units: 96,
-        bandwidth: 960e9,
-        integrated: false,
-        memory: 24 << 30,
-    });
+    let p = Platform::preset("rocm", "gfx1100").unwrap();
     let mut dev = Device::default().on(p).pinned(Pins::all(BF16_FORM));
     for s in specs {
         dev.knobs.parse(s).unwrap();

@@ -96,7 +96,7 @@ crate_test_limits = [
     { path = "engine/rules/metal-linear/", max = 26, reason = "Measured 26. Target 10." },
     { path = "engine/rules/rocm-kernels/", max = 23, reason = "Measured 23. Target 10." },
     { path = "engine/rules/rocm-linear/", max = 24, reason = "Measured 24. Target 10." },
-    { path = "engine/rules/rules/", max = 23, reason = "Measured 23. Target 10." },
+    { path = "engine/rules/rules/", max = 22, reason = "Measured 22. Target 10." },
     { path = "engine/rules/wasm/", max = 38, reason = "Measured 38. Target 10." },
     { path = "engine/settings/", max = 10, reason = "Frozen at measured 10. Target 15." },
     { path = "engine/speculate/", max = 22, reason = "Measured 22. Target 15." },

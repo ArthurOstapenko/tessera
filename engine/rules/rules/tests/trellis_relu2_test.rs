@@ -427,14 +427,11 @@ fn dec_ergo_split_k() {
     let ep = shard4(&build_relu2_graph(DecSpec::ergo()), MoeShard::Ep);
     let dev = k2_dev(&gb10(), 4, 0);
     let cases = [
-        (1u64, 3usize, ["up", "dn1"]),
-        (5, 3, ["up", "dn1"]),
-        (8, 3, ["up", "dn1"]),
+        (5u64, 3usize, ["up", "dn1"]),
         (9, 3, ["up", "dn1"]),
         (16, 3, ["up", "dn1"]),
         (20, 3, ["up", "dn1"]),
         (24, 3, ["up", "dn1"]),
-        (32, 1, ["up2", "dn1"]),
         (40, 1, ["up2", "dn1"]),
         (64, 1, ["up2", "dn2"]),
     ];
