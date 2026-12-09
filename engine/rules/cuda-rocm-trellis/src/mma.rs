@@ -121,7 +121,11 @@ fn dtr_source(t: &TrellisMma) -> Source {
     let mut defs = vec![("MMA_ONLY_KIND", 1)];
     defs.extend(t.min_blocks.map(|v| v as usize).or(fit).map(|v| (def, v)));
     if is_mul1_f16(t.book) {
-        defs.push(("MMA_ONLY_M1F", t.bits as usize));
+        defs.extend([
+            ("MMA_ONLY_M1F", t.bits as usize),
+            ("MMA_M1F_TURNED", usize::from(t.turned)),
+            ("MMA_M1F_SPLIT", usize::from(t.ks > 1)),
+        ]);
     } else if entry.starts_with("dtr_k4_pmcgx_") {
         defs.push(("MMA_ONLY_DTR_PMCGX", 1));
     } else if entry.starts_with("dtr_k4_pmul1x_") {

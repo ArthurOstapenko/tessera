@@ -688,7 +688,7 @@ fn mul1_f16_cuda() {
     let turned_cases: &[(u32, Codebook, &[usize])] = &[
         (8, Codebook::Mul1F16, &[4, 37]),
         (10, Codebook::Mul1F16, &[4, 37]),
-        (12, Codebook::Mul1F16, &[4, 37]),
+        (12, Codebook::Mul1F16, &[4, 9, 12, 16, 37]),
         (8, Codebook::Mcg, &[1, 4, 12]),
         (8, Codebook::Pmcgx, &[1, 4, 12]),
     ];

@@ -26,7 +26,11 @@ constexpr u32 PTR_RED_THREADS = 32u;
 #define DTR_T1_BLK DTR_T1_DEF
 #endif
 #ifndef DTR_T2_BLK
+#if defined(MMA_ONLY_M1F) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#define DTR_T2_BLK 4
+#else
 #define DTR_T2_BLK 2
+#endif
 #endif
 #ifndef DTR_T4_BLK
 #define DTR_T4_BLK 2
@@ -223,7 +227,21 @@ static __device__ __forceinline__ void mma_tile(
             u32 col = ((ib0 + c0 + b) << 7u) + (lane << 2u);
             float sc[4];
             if constexpr (TURNED) trellis::load4(su + col, sc);
-            for (u32 r = r_base; r < nr; r += wpb)
+            u32 r = r_base;
+            if constexpr (NT == 2u && BOOK == trellis::BOOK_MUL1_F16) {
+                for (; r + wpb < nr; r += 2u * wpb) {
+                    float v0[4], v1[4]; u32 r2 = r + wpb;
+                    trellis::load_x4(x + u64(row_of(r)) * k + col, v0);
+                    trellis::load_x4(x + u64(row_of(r2)) * k + col, v1);
+                    if constexpr (TURNED) {
+                        for (u32 i = 0u; i < 4u; i++) { v0[i] *= sc[i]; v1[i] *= sc[i]; }
+                        trellis::wht128(v0, trellis::INV_SQRT128); trellis::wht128(v1, trellis::INV_SQRT128);
+                    }
+                    trellis::store_bfrag(sm.k.btab + ((r >> 3u) * nb + b) * 512u, r & 7u, lane, v0);
+                    trellis::store_bfrag(sm.k.btab + ((r2 >> 3u) * nb + b) * 512u, r2 & 7u, lane, v1);
+                }
+            }
+            for (; r < nr; r += wpb)
                 stage_row<TURNED>(x + u64(row_of(r)) * k + col, sc, sm.k.btab + ((r >> 3u) * nb + b) * 512u, r & 7u, lane);
         }
         if constexpr (is_db_smem<S>::value) {
@@ -273,14 +291,8 @@ static __device__ __forceinline__ void dtr_body(const trellis::x_t* x, const u8*
 #pragma unroll
         for (u32 ti = 0u; ti < NT; ti++) {
             u32 r = r0 + (ti << 3u) + (c << 1u);
-            if (r < m) {
-                pp[u64(r) * 128u + col] = acc[ti][0];
-                pp[u64(r) * 128u + col + 8u] = acc[ti][2];
-            }
-            if (r + 1u < m) {
-                pp[u64(r + 1u) * 128u + col] = acc[ti][1];
-                pp[u64(r + 1u) * 128u + col + 8u] = acc[ti][3];
-            }
+            if (r < m) { pp[u64(r) * 128u + col] = acc[ti][0]; pp[u64(r) * 128u + col + 8u] = acc[ti][2]; }
+            if (r + 1u < m) { pp[u64(r + 1u) * 128u + col] = acc[ti][1]; pp[u64(r + 1u) * 128u + col + 8u] = acc[ti][3]; }
         }
         dtr_finish_split<TURNED>(part, svh, other, bias_p, out, cnt, is_last, ob, nblk, r0, nr, m, n, ks, mode, tid, j, lane);
     } else if constexpr (!TURNED && (DTR_EPI == 0)) {
@@ -291,14 +303,9 @@ static __device__ __forceinline__ void dtr_body(const trellis::x_t* x, const u8*
         float sc[4] = {1.0f, 1.0f, 1.0f, 1.0f};
         if constexpr (TURNED) trellis::load4(svh + base, sc);
         for (u32 r = j; r < nr; r += 8u) {
-            float v[4];
-            trellis::load4(&sm.out[r][lane << 2u], v);
-            if constexpr (TURNED) {
-                trellis::wht128(v, trellis::INV_SQRT128);
-                for (u32 i = 0u; i < 4u; i++) v[i] *= sc[i];
-            }
-            float4 y = dtr_apply_epi4(
-                other, bias_p, r0 + r, n, base, mode, make_float4(v[0], v[1], v[2], v[3]));
+            float v[4]; trellis::load4(&sm.out[r][lane << 2u], v);
+            if constexpr (TURNED) { trellis::wht128(v, trellis::INV_SQRT128); for (u32 i = 0u; i < 4u; i++) v[i] *= sc[i]; }
+            float4 y = dtr_apply_epi4(other, bias_p, r0 + r, n, base, mode, make_float4(v[0], v[1], v[2], v[3]));
             trellis::store_y4(out + u64(r0 + r) * n + base, y);
         }
     }
@@ -338,15 +345,20 @@ struct dtr_run {
 #if !defined(MMA_ONLY_KIND) || MMA_ONLY_KIND == 1
 #define DTR_K4_PAIR(N, B, NT, BLK) DTR_DEF(N##s, 8u, B, NT, true, true, BLK) DTR_DEF(N, 8u, B, NT, true, false, BLK)
 #if defined(MMA_ONLY_M1F)
+#if defined(MMA_M1F_TURNED) && defined(MMA_M1F_SPLIT)
+#define DTR_M1F_RUN(NT) dtr_body<MMA_ONLY_M1F, trellis::BOOK_MUL1_F16, NT, MMA_M1F_TURNED != 0, MMA_M1F_SPLIT != 0>( \
+    x, w, suh, svh, out, part, cnt, other, bias_p, mode, m, n, k, ks, sm, is_last)
+#else
+#define DTR_M1F_RUN(NT) dtr_run<NT>::at<MMA_ONLY_M1F, trellis::BOOK_MUL1_F16>::run( \
+    x, w, suh, svh, out, part, cnt, other, bias_p, mode, m, n, k, ks, turned, sm, is_last)
+#endif
 #define DTR_M1F_DEF(NAME, NT, MIN_BLK)                                                        \
     extern "C" __global__ __launch_bounds__(DTR_THREADS, MIN_BLK) void NAME(                  \
         const trellis::x_t* x, const u8* w, const float* suh, const float* svh,               \
         trellis::y_t* out, u32 m, u32 n, u32 k, u32 ks, u32 k2, u32 book, u32 turned,         \
         float* part, u32* cnt, const trellis::o_t* other, const u8* bias_p, u32 mode) {       \
-        (void)k2, (void)book;                                                                 \
-        __shared__ dtr_wide_smem sm; __shared__ u32 is_last;                                  \
-        dtr_run<NT>::at<MMA_ONLY_M1F, trellis::BOOK_MUL1_F16>::run(                           \
-            x, w, suh, svh, out, part, cnt, other, bias_p, mode, m, n, k, ks, turned, sm, is_last); \
+        (void)k2; (void)book; (void)turned; __shared__ dtr_wide_smem sm; __shared__ u32 is_last; \
+        DTR_M1F_RUN(NT);                                                                      \
     }
 
 // mul1-f16 at half-bit width `MMA_ONLY_M1F`, 8 to 32 rows.
