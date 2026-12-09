@@ -31,7 +31,7 @@ permissions:
 
 jobs:
   release:
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(vars.RUNNERS_X64)['release-release'] || fromJSON(vars.RUNNERS_X64).default }}
     timeout-minutes: 10
     concurrency:
       group: ${{ github.event_name == 'push' && 'release-please' || format('release-dispatch-{0}', github.run_id) }}
@@ -123,10 +123,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, npm: linux-x64, features: "cuda,rocm" }
-          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, npm: linux-arm64, features: "cuda,rocm" }
-          - { os: macos-15, target: aarch64-apple-darwin, npm: darwin-arm64, features: "" }
-    runs-on: ${{ matrix.os }}
+          - { runners: X64, target: x86_64-unknown-linux-gnu, npm: linux-x64, features: "cuda,rocm" }
+          - { runners: ARM, target: aarch64-unknown-linux-gnu, npm: linux-arm64, features: "cuda,rocm" }
+          - { runners: MAC, target: aarch64-apple-darwin, npm: darwin-arm64, features: "" }
+    runs-on: ${{ fromJSON(vars[format('RUNNERS_{0}', matrix.runners)])['release-build'] || fromJSON(vars[format('RUNNERS_{0}', matrix.runners)]).default }}
     environment: release
     env:
       VERSION: ${{ needs.release.outputs.version }}
@@ -201,7 +201,7 @@ jobs:
 
   crates:
     needs: [release, build]
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(vars.RUNNERS_X64)['release-crates'] || fromJSON(vars.RUNNERS_X64).default }}
     environment: release
     concurrency:
       group: release-crates-${{ needs.release.outputs.version }}
@@ -287,7 +287,7 @@ jobs:
       fail-fast: false
       matrix:
         npm: [linux-x64, linux-arm64, darwin-arm64]
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(vars.RUNNERS_X64)['release-npm-platform'] || fromJSON(vars.RUNNERS_X64).default }}
     environment: release
     concurrency:
       group: release-npm-${{ needs.release.outputs.version }}-${{ matrix.npm }}
@@ -323,7 +323,7 @@ jobs:
   npm:
     # The launcher goes last, after npm serves every platform package.
     needs: [release, npm-platform]
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(vars.RUNNERS_X64)['release-npm'] || fromJSON(vars.RUNNERS_X64).default }}
     environment: release
     concurrency:
       group: release-npm-${{ needs.release.outputs.version }}
@@ -358,16 +358,16 @@ jobs:
       matrix:
         include:
           - arch: amd64
-            os: ubuntu-latest
+            runners: X64
             platform: linux/amd64
             bin: bin-linux-x64
             libs: libnvrtc.so.13 libamdhip64.so.7 libhiprtc.so.7 libibverbs.so.1
           - arch: arm64
-            os: ubuntu-24.04-arm
+            runners: ARM
             platform: linux/arm64
             bin: bin-linux-arm64
             libs: libnvrtc.so.13 libibverbs.so.1
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ fromJSON(vars[format('RUNNERS_{0}', matrix.runners)])['release-docker'] || fromJSON(vars[format('RUNNERS_{0}', matrix.runners)]).default }}
     permissions:
       contents: read
       packages: write
@@ -413,7 +413,7 @@ jobs:
     # promote.yml moves the latest tag after verification.
     needs: [release, docker]
     if: needs.release.outputs.publish == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(vars.RUNNERS_X64)['release-docker-manifest'] || fromJSON(vars.RUNNERS_X64).default }}
     concurrency:
       group: release-docker-${{ needs.release.outputs.version }}
       cancel-in-progress: false
@@ -475,9 +475,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { arch: amd64, os: ubuntu-24.04, platform: linux/amd64, bin: bin-linux-x64 }
-          - { arch: arm64, os: ubuntu-24.04-arm, platform: linux/arm64, bin: bin-linux-arm64 }
-    runs-on: ${{ matrix.os }}
+          - { arch: amd64, runners: X64, platform: linux/amd64, bin: bin-linux-x64 }
+          - { arch: arm64, runners: ARM, platform: linux/arm64, bin: bin-linux-arm64 }
+    runs-on: ${{ fromJSON(vars[format('RUNNERS_{0}', matrix.runners)])['release-docker-dev'] || fromJSON(vars[format('RUNNERS_{0}', matrix.runners)]).default }}
     permissions:
       contents: read
       packages: write
@@ -578,7 +578,7 @@ jobs:
     # Publishes the multi-arch development image under vX.Y.Z-dev, X.Y.Z-dev and dev.
     needs: [release, docker-dev]
     if: needs.release.outputs.publish == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(vars.RUNNERS_X64)['release-docker-dev-manifest'] || fromJSON(vars.RUNNERS_X64).default }}
     concurrency:
       group: release-docker-dev-${{ needs.release.outputs.version }}
       cancel-in-progress: false
@@ -639,11 +639,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { backend: cuda, arch: amd64, os: ubuntu-24.04, platform: linux/amd64, bin: bin-linux-x64 }
-          - { backend: cuda, arch: arm64, os: ubuntu-24.04-arm, platform: linux/arm64, bin: bin-linux-arm64 }
-          - { backend: rocm, arch: amd64, os: ubuntu-24.04, platform: linux/amd64, bin: bin-linux-x64 }
-          - { backend: intel, arch: amd64, os: ubuntu-24.04, platform: linux/amd64, bin: "" }
-    runs-on: ${{ matrix.os }}
+          - { backend: cuda, arch: amd64, runners: X64, platform: linux/amd64, bin: bin-linux-x64 }
+          - { backend: cuda, arch: arm64, runners: ARM, platform: linux/arm64, bin: bin-linux-arm64 }
+          - { backend: rocm, arch: amd64, runners: X64, platform: linux/amd64, bin: bin-linux-x64 }
+          - { backend: intel, arch: amd64, runners: X64, platform: linux/amd64, bin: "" }
+    runs-on: ${{ fromJSON(vars[format('RUNNERS_{0}', matrix.runners)])['release-hwtest'] || fromJSON(vars[format('RUNNERS_{0}', matrix.runners)]).default }}
     permissions:
       contents: read
       packages: write
@@ -720,7 +720,7 @@ jobs:
     # Publishes versioned macOS Metal prebuilt OCI bundle alongside releases.
     name: hwtest (metal/arm64)
     needs: [release, build]
-    runs-on: macos-15
+    runs-on: ${{ fromJSON(vars.RUNNERS_MAC)['release-hwtest-metal'] || fromJSON(vars.RUNNERS_MAC).default }}
     permissions:
       contents: read
       packages: write
@@ -805,7 +805,7 @@ jobs:
       !cancelled()
       && needs.release.outputs.publish == 'true'
       && needs.build.result == 'success'
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(vars.RUNNERS_X64)['release-github-release'] || fromJSON(vars.RUNNERS_X64).default }}
     concurrency:
       group: release-github-${{ needs.release.outputs.tag }}
       cancel-in-progress: false

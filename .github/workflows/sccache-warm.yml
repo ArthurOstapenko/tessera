@@ -35,7 +35,7 @@ env:
 jobs:
   linux-x64:
     if: github.repository == 'kindlingai/tessera' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(vars.RUNNERS_X64)['sccache-warm-linux-x64'] || fromJSON(vars.RUNNERS_X64).default }}
     environment: sccache-ci
     steps:
       - uses: actions/checkout@v4
@@ -65,7 +65,7 @@ jobs:
 
   linux-arm64:
     if: github.repository == 'kindlingai/tessera' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-24.04-arm
+    runs-on: ${{ fromJSON(vars.RUNNERS_ARM)['sccache-warm-linux-arm64'] || fromJSON(vars.RUNNERS_ARM).default }}
     environment: sccache-ci
     steps:
       - uses: actions/checkout@v4
@@ -92,7 +92,7 @@ jobs:
 
   macos-arm64:
     if: github.repository == 'kindlingai/tessera' && github.ref == 'refs/heads/main'
-    runs-on: macos-15
+    runs-on: ${{ fromJSON(vars.RUNNERS_MAC)['sccache-warm-macos-arm64'] || fromJSON(vars.RUNNERS_MAC).default }}
     environment: sccache-ci
     steps:
       - uses: actions/checkout@v4

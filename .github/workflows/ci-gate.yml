@@ -58,7 +58,7 @@ jobs:
       (github.event_name == 'pull_request_target' &&
         github.event.pull_request.draft != true &&
         (github.event.action != 'labeled' || startsWith(github.event.label.name, 'held-')))
-    runs-on: [cpu, x64, sm]
+    runs-on: ${{ fromJSON(vars.RUNNERS_SMALL)['ci-gate-gate'] || fromJSON(vars.RUNNERS_SMALL).default }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
