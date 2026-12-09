@@ -245,7 +245,13 @@ pub(crate) fn propose_plain_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let pre_min = prefill_min_rows(tree, rows, down.count);
     let tgt = crate::plan_target(tree, rows);
     let tune = DecodeMoeTune::at(&tree.knobs, tgt);
-    if rows == 0 || rows > tune.max_rows() || down.rows >= pre_min {
+    let max_rpe = tune.max_rows_per_expert();
+    let rpe_cap = (rows > 8 && max_rpe > 0).then(|| down.count.saturating_mul(max_rpe));
+    if rows == 0
+        || rows > tune.max_rows()
+        || down.rows >= pre_min
+        || rpe_cap.is_some_and(|cap| down.rows >= cap)
+    {
         return None;
     }
     if coded_compute(tree, at, down_reads.get(5).copied()) != Some(Compute::Bf16)

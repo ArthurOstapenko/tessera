@@ -51,6 +51,7 @@ tessera_device::device_module!(
 tessera_registry::knob_table! {
     kernel "picked_trellis_decode" as DecodeMoeTune;
     max_rows = 8, knob 1..=32;
+    max_rows_per_expert = 0, knob 0..=32;
     group_min_rows = 4, knob 2..=33;
     dual_ob_min_rows = 33, knob 1..=33;
     fc1_split_k = 0, knob 0..=8;
@@ -63,6 +64,8 @@ tessera_registry::knob_table! {
     fc1_k3_min_blocks, knob 1..=16, unset;
     pmcgx_min_blocks, knob 1..=16, unset;
     gen_min_blocks, knob 1..=16, unset;
+    max_rows = 32, chip "sm_121";
+    max_rows_per_expert = 2, chip "sm_121";
     group_min_rows = 2, chip "sm_121";
     fc1_split_k = 8, chip "sm_121";
     fc1_split_k_wide = 2, chip "sm_121";
@@ -928,7 +931,12 @@ fn propose_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     };
     let tgt = crate::plan_target(tree, m.rows);
     let tune = DecodeMoeTune::at(&tree.knobs, tgt);
-    if m.rows > tune.max_rows() || m.total_rows >= m.pre_min {
+    let max_rpe = tune.max_rows_per_expert();
+    let rpe_cap = (m.rows > 8 && max_rpe > 0).then(|| m.down.count.saturating_mul(max_rpe));
+    if m.rows > tune.max_rows()
+        || m.total_rows >= m.pre_min
+        || rpe_cap.is_some_and(|cap| m.total_rows >= cap)
+    {
         return None;
     }
     let (grouped, max_slots) = decode_slots(&tune, m.rows, m.total_rows, m.down.count);

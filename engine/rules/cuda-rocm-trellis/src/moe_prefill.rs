@@ -63,12 +63,18 @@ tessera_registry::knob_table! {
     fused_cast = 0, knob 0..=1;
     single_ob_max_k = 0, knob 0..=4096;
     single_ob_pick_mb = 8, knob 1..=64;
+    bm16_max_rpe = 0, knob 0..=32;
+    bm32_max_rpe = 0, knob 0..=64;
+    fuse_wide_max_rpe = 0, knob 0..=32;
     min_rows_per_expert = 8, chip "sm_120";
-    min_rows_per_expert = 8, chip "sm_121";
+    min_rows_per_expert = 2, chip "sm_121";
     down_swizzle = 1, chip "sm_121";
     ordered_max_mb = 11, chip "sm_121";
     fused_cast = 1, chip "sm_121";
     single_ob_max_k = 512, chip "sm_121";
+    bm16_max_rpe = 3, chip "sm_121";
+    bm32_max_rpe = 6, chip "sm_121";
+    fuse_wide_max_rpe = 6, chip "sm_121";
 }
 
 fn pf_mx8_codes(codes: &[(u32, u32)], f16: bool) -> bool {
@@ -737,15 +743,23 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         !mx8_codes(&[(m.gk2, m.gbook)]) || PF_FAST.iter().any(|f| f.0 == (m.gbook, m.gk2));
     let can_fuse = has_fast && m.gk2 != 0 && m.gk2 <= 8 && m.gk2 == m.uk2 && m.gbook == m.ubook;
     let ffn_ok = (256..=512).contains(&m.gate.n);
+    let x_bytes = (m.total_rows / m.gate.repeat) * m.gate.k * elem(m.x_bf16);
     let bm_lim = 32 + 16 * usize::from(can_fuse && ffn_ok);
     let hi = ex.saturating_mul(24);
-    let mx8_f2 =
-        mx8 && can_fuse && ffn_ok && m.total_rows > ex.saturating_mul(8) && m.total_rows <= hi;
+    let mx8_f2 = mx8
+        && can_fuse
+        && ffn_ok
+        && x_bytes <= (16 << 20)
+        && m.total_rows >= ex.saturating_mul(8)
+        && m.total_rows <= hi;
+    let bm16_ok = mx8 && m.total_rows <= ex.saturating_mul(tune.bm16_max_rpe());
+    let bm32_ok = mx8 && m.total_rows <= ex.saturating_mul(tune.bm32_max_rpe());
     let bm = match tune.bm() {
         Some(v) if v <= 16 => 16,
         Some(v) if v <= 32 => 32,
         Some(_) => 64,
-        None if (!mx8 && m.total_rows <= ex.saturating_mul(bm_lim)) || mx8_f2 => 32,
+        None if bm16_ok => 16,
+        None if (!mx8 && m.total_rows <= ex.saturating_mul(bm_lim)) || bm32_ok || mx8_f2 => 32,
         None => PF_BM_DEFAULT,
     };
     let base = |flags, min_blocks| PfBase {
@@ -807,12 +821,13 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if fused_cast {
         down_flags |= PF_OUT_BF16;
     }
-    let x_bytes = (m.total_rows / m.gate.repeat) * m.gate.k * elem(m.x_bf16);
     let pre_bytes = 2 * pre_len(m.total_rows, m.down.count, m.gate.k, bm, mx8) * 4;
+    let wide_fuse = mx8 && m.total_rows <= ex.saturating_mul(tune.fuse_wide_max_rpe());
     let can_dual_c = bm <= 32 && m.gate.n >= 256 && (m.gk2 <= 4 || (mx8 && m.gk2 <= 8));
-    let fuse_ok = m.gate.n <= 512 && x_bytes <= (16 << 20) && pre_bytes >= (4 << 20);
+    let fuse_ok = (m.gate.n <= 512 || wide_fuse) && x_bytes <= (16 << 20) && pre_bytes >= (4 << 20);
     let max_fuse = 1 + u8::from(can_dual_c);
-    let auto_f = u8::from(fuse_ok && (!mx8 || m.total_rows <= hi)) * max_fuse;
+    let auto_ways = if bm == 16 && mx8 { 1 } else { max_fuse };
+    let auto_f = u8::from(fuse_ok && (!mx8 || m.total_rows <= hi)) * auto_ways;
     let fuse_prep =
         u8::from(can_fuse) * tune.fuse_prep().map_or(auto_f, |v| (v as u8).min(max_fuse));
     let fused = fuse_prep != 0;

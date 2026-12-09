@@ -181,7 +181,7 @@ fn scoped_trellis_knobs() {
     let gm = |t: &Tree| PickedTune::at(&t.knobs, plan_target(t, 512)).group_min_rows();
     for (chip, sm, md, qa, o, rpe, sw, dks, fsk, gmr) in [
         ("sm_120", 128, 128, 6, 2, 8, 0, (8, 16), 0, 32),
-        ("sm_121", 64, 128, 1, 1, 8, 1, (2, 8), 8, 12),
+        ("sm_121", 64, 128, 1, 1, 2, 1, (2, 8), 8, 12),
         ("sm_90", 64, 64, 1, 1, 0, 0, (8, 16), 0, 32),
     ] {
         let t = scoped_tree(&g, 512, chip, &[] as &[&str]);
@@ -214,6 +214,18 @@ fn scoped_trellis_knobs() {
                 gmr
             )
         );
+        if chip == "sm_121" {
+            assert_eq!(
+                (
+                    dm.max_rows(),
+                    dm.max_rows_per_expert(),
+                    pf.bm16_max_rpe(),
+                    pf.bm32_max_rpe(),
+                    pf.fuse_wide_max_rpe(),
+                ),
+                (32, 2, 3, 6, 6)
+            );
+        }
     }
     for (ovr, want) in [
         (&[] as &[&str], [8, 7, 2]),

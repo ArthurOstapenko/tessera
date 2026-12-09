@@ -786,10 +786,23 @@ fn pf_fuse_and_swizzle() {
         "pf_dn2_k4_mul1",
         "#define PF_DOWN_SWIZZLE 1"
     ));
-    // Non-MX8 lowers at 2 rows/expert on sm_121.
+    // Both MX8 and non-MX8 lower at 2 rows/expert on sm_121.
     let g128 = moe_graph(spec_dims(128, 8, 512, 512, 512), None);
     let has_pf = |f, r, ks| has_rule(&pk(&gb10, &g128, f, r, ks), "picked_trellis_moe_prefill");
     assert!(has_pf(k1p5, 32, &[]) && !has_pf(k1p5, 24, &[]));
     assert!(!has_pf(k1p5, 32, &["min_rows_per_expert=8"]));
-    assert!(!has_pf("trellis_k4_pmul1x", 32, &[]) && has_pf("trellis_k4_pmul1x", 128, &[]));
+    assert!(has_pf("trellis_k4_pmul1x", 32, &[]) && !has_pf("trellis_k4_pmul1x", 24, &[]));
+    assert!(!has_pf("trellis_k4_pmul1x", 32, &["min_rows_per_expert=8"]));
+    // Low-M decode handoff and low-rpe bm/fuse selection.
+    let p_dec = pk(&gb10, &tp4, "trellis_k4_mul1", 24, &[]);
+    assert!(has_rule(&p_dec, "picked_trellis_decode"));
+    let p_64 = pk(&gb10, &tp4, "trellis_k4_mul1", 64, &[]);
+    assert_entries("tp4_64_b16f1", &p_64, &["pf_fc1f1_k4_mul1"]);
+    assert!(has_def(&p_64, "pf_fc1f1_k4_mul1", "#define PF_BM 16"));
+    let p_192 = pk(&gb10, &tp4, "trellis_k4_mul1", 192, &[]);
+    assert_entries("tp4_192_b32f2", &p_192, &["pf_fc1f2_k4_mul1"]);
+    assert!(has_def(&p_192, "pf_fc1f2_k4_mul1", "#define PF_BM 32"));
+    let p_256 = pk(&gb10, &tp4, "trellis_k4_mul1", 256, &[]);
+    assert_entries("tp4_256_b32f2", &p_256, &["pf_fc1f2_k4_mul1"]);
+    assert!(has_def(&p_256, "pf_fc1f2_k4_mul1", "#define PF_BM 32"));
 }
