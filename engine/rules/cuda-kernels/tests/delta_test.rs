@@ -6,9 +6,9 @@ use tessera_attention as _;
 use tessera_cuda_kernels as _;
 use tessera_kernels as _;
 
-use common::{diff_cos, exec, gpu_runs, step_entry, step_text, tuned};
+use common::{diff_cos, exec, gpu_runs, retyped, step_entry, step_text, tuned};
 use tessera_gpukit::platform::Platform;
-use tessera_graph::{DType::Bf16 as Bf, DType::F32, DimExpr, DimName::Rows, Graph, TensorType};
+use tessera_graph::{DType::Bf16 as Bf, DimExpr, DimName::Rows, Graph, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::BF16_FORM;
 use tessera_lower::{Arg, Backend, Compute, Device, PEEK, Pins, Settings, lower};
@@ -87,33 +87,6 @@ fn row_entry(g: &Graph, rows: u64, dev: &Device) -> String {
     step_entry(&lower(g, 0, &[(Rows, rows)], dev).unwrap().steps[0]).to_string()
 }
 #[test]
-fn cuda_delta_lowering() {
-    let s = Settings::default();
-    let dev = |a, kb| Device::guess(&s).on(cuda_plat(a, kb));
-    let bf = |a, kb| dev(a, kb).with_compute(Compute::Bf16);
-    let (sm121, dev_bf16) = (dev("sm_121", 99), bf("sm_121", 99));
-    let g128 = ragged_delta(2, [4, 2, 128, 128], 256);
-    let g64 = ragged_delta(2, [4, 2, 64, 64], 128);
-    let re = |r, d: &Device| row_entry(&g128, r, d);
-    let dec = lower(&g128, 0, &[(Rows, 4)], &dev_bf16).unwrap();
-    assert_eq!(dec.steps[0].kernel.name(), "cuda_delta_rows");
-    assert_eq!(step_entry(&dec.steps[0]), "cuda_delta_dec128");
-    assert_eq!(re(128, &dev_bf16), "cuda_delta_wy128");
-    assert_eq!(re(128, &sm121), "cuda_delta_128");
-    assert_eq!(re(128, &bf("sm_75", 99)), "cuda_delta_128");
-    assert_eq!(re(128, &bf("sm_121", 48)), "cuda_delta_128");
-    assert_eq!(row_entry(&g64, 64, &dev_bf16), "cuda_delta_64");
-    let row_wy = tuned(&dev_bf16, &["cuda_delta_rows:wy_min_rows=65,rows=17..64"]);
-    assert_eq!(re(32, &row_wy), "cuda_delta_128");
-    assert_eq!(re(128, &row_wy), "cuda_delta_wy128");
-    let ck = ["cuda_delta_rows:wy_min_rows=256,chip=sm_121"];
-    assert_eq!(re(128, &tuned(&dev_bf16, &ck)), "cuda_delta_128");
-    assert_eq!(re(128, &tuned(&bf("sm_120", 99), &ck)), "cuda_delta_wy128");
-    let row_dec = tuned(&dev_bf16, &["cuda_delta_rows:dec_max_rows=2,rows=1..8"]);
-    assert_eq!(re(4, &row_dec), "cuda_delta_128");
-    assert_eq!(re(12, &row_dec), "cuda_delta_dec128");
-}
-#[test]
 fn cuda_delta_launch_knobs() {
     assert!(tessera_lower::knob_faults().is_empty());
     let bare =
@@ -155,6 +128,9 @@ fn cuda_delta_launch_knobs() {
         assert_eq!(src(&g2x, 4, &d).contains("#define CDL_DEC_GROUPS 3\n"), hit);
     }
     let bf16 = sm121.with_compute(Compute::Bf16);
+    let small = Device::guess(&Settings::default()).on(cuda_plat("sm_121", 48));
+    let small = small.with_compute(Compute::Bf16);
+    assert_eq!(row_entry(&g128, 128, &small), "cuda_delta_128");
     for (sc, hit) in [(32, true), (64, false)] {
         let k = format!("cuda_delta_rows:wy_min_rows=100,rows={sc}..{sc}");
         let got = row_entry(&g2x, 32, &tuned(&bf16, &[k]));
@@ -191,10 +167,8 @@ fn cuda_delta_parity() {
     let plan_dec = lower(&g, 0, &[(Rows, 4)], &dev_bf16).unwrap();
     let mut cases = vec![(&dev, "cuda_delta_128", 1e-4, 0.999999, "d128", "dec_ex")];
     if has_wy {
-        cases.insert(
-            0,
-            (&dev_bf16, "cuda_delta_wy128", 5e-3, 0.9995, "wy", "dec_wy"),
-        );
+        let wy_case = (&dev_bf16, "cuda_delta_wy128", 5e-3, 0.9995, "wy", "dec_wy");
+        cases.insert(0, wy_case);
     }
     for (d, entry, tol, cos, t0, t1) in cases {
         let plan = lower(&g, 0, &[(Rows, rows as u64)], d).unwrap();
@@ -215,13 +189,8 @@ fn cuda_delta_parity() {
         let (z32, z256, o256) = (z(32768), z(256), f(256, 1.0));
         let mut qk = z(un_rows * 256);
         (0..un_rows).for_each(|r| (qk[r * 256], qk[r * 256 + 128]) = (4.0, 4.0));
-        wy4(
-            [qk.clone(), qk, z32.clone()],
-            [z256.clone(), o256.clone()],
-            None,
-            1e-5,
-            "un",
-        );
+        let gb = [z256.clone(), o256.clone()];
+        wy4([qk.clone(), qk, z32.clone()], gb, None, 1e-5, "un");
         let (mut qk, mut v_nz) = (z(un_rows * 256), z(un_rows * 512));
         for r in 0..un_rows {
             let d = r % 128;
@@ -235,13 +204,8 @@ fn cuda_delta_parity() {
             (qk[r * 256], qk[r * 256 + 128]) = (2.0, 2.0);
             dec_sw[r * 4..r * 4 + 4].fill([-5.5f32, 5.5, -5.5, 0.0][r / 16]);
         }
-        wy4(
-            [qk.clone(), qk, z32],
-            [dec_sw, z256.clone()],
-            Some(&in_dec),
-            1e-4,
-            "sw",
-        );
+        let gb = [dec_sw, z256.clone()];
+        wy4([qk.clone(), qk, z32], gb, Some(&in_dec), 1e-4, "sw");
         let (mut q_dr, mut k_dr, mut v_dr) = (z(un_rows * 256), z(un_rows * 256), z(un_rows * 512));
         for r in 0..un_rows {
             (k_dr[r * 256], k_dr[r * 256 + 128]) = (1.0, 1.0);
@@ -286,14 +250,8 @@ fn cuda_delta_parity() {
             r_tb[i] = if i % 3 == 2 { 1.0 } else { 17.0 / 32.0 };
             v_tb[i * 128] = if i % 3 == 0 { 4.0 } else { 0.0 };
         }
-        wy1(
-            64,
-            [q_tb, k_tb, v_tb],
-            [z(64), r_tb],
-            Some(&in_tb_dec),
-            1e-5,
-            "tb",
-        );
+        let gb = [z(64), r_tb];
+        wy1(64, [q_tb, k_tb, v_tb], gb, Some(&in_tb_dec), 1e-5, "tb");
         let [mut q, mut k, mut v] = [(); 3].map(|_| z(tb_rows * 128));
         let [mut g_d2, mut b_d2] = [(); 2].map(|_| z(tb_rows));
         (k[0], k[128], v[0], b_d2[0], b_d2[1]) = (1.0, 1.0, 40.0, 1.0, 1.0);
@@ -359,16 +317,8 @@ fn cuda_delta_one_exact() {
     let gd = ragged_delta(4, [4, 2, 128, 128], 256);
     chk(gd, [4, 2, 128, 128], false, "delta");
     chk(ssm_nem(4, 256), [64, 8, 128, 64], true, "ssm");
-    let (f, mut gbf) = (BF16_FORM, ssm_nem(4, 128));
+    let (f, gbf) = (BF16_FORM, retyped(ssm_nem(4, 128), Bf, Bf));
     let dbf = dev.pinned(Pins::all(f).activations(f).outputs(f));
-    gbf.entries[0].inputs[..5]
-        .iter_mut()
-        .for_each(|p| p.ty.dtype = Bf);
-    gbf.nodes.iter_mut().for_each(|n| {
-        if n.ty.dtype == F32 {
-            n.ty.dtype = Bf;
-        }
-    });
     let pk = lower(&gbf, 0, &[(Rows, 1), (PEEK, 1)], &dbf).unwrap();
     let st = |i: usize| pk.steps[i].kernel.launches(&pk.steps[i])[0].args[16].clone();
     assert!(matches!(st(0), Arg::Value(b) if b.as_slice() == 126u32.to_ne_bytes()));

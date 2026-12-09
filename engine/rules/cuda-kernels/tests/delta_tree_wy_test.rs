@@ -1,11 +1,11 @@
 //! Lowering, knob, and CUDA parity tests for `cuda_delta_tree_wy`.
 
 mod common;
-use common::{diff_cos, gpu_runs, step_entry, step_text, to_f32, tuned};
+use common::{diff_cos, gpu_runs, retyped, step_entry, step_text, to_f32, tuned};
 use tessera_cuda_kernels as _;
 use tessera_gpukit::platform::Platform;
 use tessera_graph::DType::{self, Bf16 as Bf, F16 as Fh, F32};
-use tessera_graph::{Bf16, DimName::HeadDim, DimName::Rows, F16, Graph, Op};
+use tessera_graph::{Bf16, DimName::HeadDim, DimName::Rows, F16, Graph};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_kernels as _;
 use tessera_lower::Compute::{self, Bf16 as Cbf, Exact};
@@ -28,14 +28,7 @@ fn dev(arch: &str, kb: usize, c: Compute, pins: Pins) -> Device {
     d.with_compute(c).pinned(pins)
 }
 fn dg(seqs: u64, dims: [u64; 4], dt: DType, odt: DType) -> Graph {
-    let mut g = ragged_delta(seqs, dims, 128);
-    g.entries[0].inputs[..5]
-        .iter_mut()
-        .for_each(|p| p.ty.dtype = dt);
-    for n in g.nodes.iter_mut().filter(|n| n.ty.dtype == F32) {
-        n.ty.dtype = [odt, dt][usize::from(matches!(n.op, Op::Input { .. }))];
-    }
-    g
+    retyped(ragged_delta(seqs, dims, 128), dt, odt)
 }
 fn pack(sh: &[usize], dt: DType, xs: &[f32]) -> (Tensor, Tensor) {
     let f = |x: f32| match dt {
@@ -99,10 +92,9 @@ fn twy_cuda_parity() {
     assert!(!hit(&q4, 1, &s1, TWY) && !hit(&q4, 2, &s1, TWY));
     let pf16 = Pins::all(named("f16").unwrap()).outputs(BF16_FORM);
     let (d16, d_mx) = (d1(pf16.clone()), d1(pin(BF16_FORM, F32_FORM)));
-    let (df, d4) = (d1(pin(F32_FORM, F32_FORM)), [4, 2, 128, 128]);
+    let d4 = [4, 2, 128, 128];
     assert!(hit(&dg(2, [4, 2, 128, 24], Fh, Bf), 16, &d16, TWY));
     assert!(hit(&dg(1, [32, 16, 128, 128], Bf, F32), 16, &d_mx, TWY));
-    assert!(hit(&ragged_delta(2, d4, 32), 16, &df, "cuda_delta_dec128"));
     let no_d = |a, kb, c| !hit(&q4, 16, &dev(a, kb, c, p_bf.clone()), TWY);
     assert!(no_d("sm_121", 48, Exact) && no_d("sm_75", 48, Cbf) && no_d("sm_121", 32, Cbf));
     let mut gvd = dg(2, [4, 2, 128, 128], Bf, Bf);

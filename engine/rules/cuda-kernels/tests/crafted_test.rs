@@ -1,17 +1,21 @@
 //! Checks on crafted inputs, outside the JSON case format.
 mod common;
-use common::{exec, live_runs, to_f32, typed};
+use common::{exec, gb10_host, live_platform, live_runs, to_f32, typed};
 use tessera_cuda_kernels as _;
 use tessera_gpukit::backend::Backend;
-use tessera_graph::DType;
-use tessera_graph::DimName::Rows;
+use tessera_graph::DimName::{Context, Rows};
+use tessera_graph::{Act, Bf16, Composite, DType, Graph, NodeId, Op, Region};
 use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_linear as _;
-use tessera_lower::form::BF16_FORM;
-use tessera_lower::{Compute, Device, Pins, Plan, Settings, lower};
+use tessera_lower::form::{BF16_FORM, F32_FORM, named};
+use tessera_lower::{Compute, Device, Pins, Plan, Recipe, Scoped, Settings, Site, lower};
 use tessera_rocm_kernels as _;
+use tessera_testkit::Noise;
 use tessera_testkit::graphs::{Bias, Gates, Route, route};
+use tessera_testkit::graphs::{GateDown, HcMix, HcPart, MlpPart, Narrow, NarrowEpi, NormGate};
+use tessera_testkit::graphs::{SharedMlp, WideTopK, gate_down, hc_mix, narrow, norm_gate};
+use tessera_testkit::graphs::{shared_mlp, wide_top_k};
 fn spec(width: u64, top_k: u64, bf16: bool, bias: Bias, gates: Gates) -> Route {
     let max_rows = if gates == Gates::None { 64 } else { 2048 };
     Route {
@@ -96,7 +100,7 @@ fn live() -> Vec<Settings> {
 /// Preserves -0.0 sign and wide unit-sum order.
 #[test]
 fn negative_zero_gate() {
-    let gdev = Device::guess(&Settings::default()).on(common::gb10_host());
+    let gdev = Device::guess(&Settings::default()).on(gb10_host());
     for (w, trips) in [(896u64, 20.0), (1280, 80.0)] {
         let g = route(&spec(w, 16, false, Bias::None, Gates::Sum));
         let st = &lower(&g, 0, &[(Rows, 1)], &gdev).unwrap().steps[0];
@@ -196,14 +200,7 @@ fn misaligned_bf16() {
 }
 /// Gate-down checks on overflow, cancellation and leakage.
 mod gate_down {
-    use super::common::{exec, live_platform};
-    use tessera_gpukit::backend::Backend;
-    use tessera_graph::DimName::Rows;
-    use tessera_graph::Graph;
-    use tessera_interp::{Tensor, run};
-    use tessera_lower::form::{BF16_FORM, named};
-    use tessera_lower::{Compute, Device, Pins, Plan, Settings, Site, lower};
-    use tessera_testkit::graphs::{GateDown, gate_down};
+    use super::*;
     const RULE: &str = "cuda_gate_down_mxfp8";
     fn graph(widths: [u64; 2], rank: u64) -> Graph {
         gate_down(&GateDown {
@@ -417,12 +414,7 @@ mod gate_down {
 }
 /// Hyper-connection mix under a per-node compute scope.
 mod hc_mix {
-    use super::common::gb10_host;
-    use tessera_graph::DimName::Rows;
-    use tessera_graph::{Composite, Graph, NodeId, Op, Region};
-    use tessera_lower::form::BF16_FORM;
-    use tessera_lower::{Compute, Device, Pins, Recipe, Scoped, Settings, lower};
-    use tessera_testkit::graphs::{HcMix, HcPart, hc_mix};
+    use super::*;
     /// `g` with its matmul `which` in a layer region.
     fn scoped(mut g: Graph, which: usize) -> Graph {
         let mut mats = Vec::new();
@@ -484,13 +476,7 @@ mod hc_mix {
 }
 /// Wide top-k on rows with many equal values.
 mod wide_top_k {
-    use super::common::{exec, live_runs};
-    use tessera_gpukit::backend::Backend;
-    use tessera_graph::DimName::{Context, Rows};
-    use tessera_interp::{Tensor, run};
-    use tessera_lower::{Device, lower};
-    use tessera_testkit::Noise;
-    use tessera_testkit::graphs::{WideTopK, wide_top_k};
+    use super::*;
     /// Values on a 1/8 grid tie at the threshold.
     #[test]
     fn ties_match() {
@@ -532,13 +518,7 @@ mod wide_top_k {
 }
 /// Narrow matmul on exact, extreme and rounding inputs.
 mod narrow {
-    use super::common::{exec, live_runs};
-    use tessera_gpukit::backend::Backend;
-    use tessera_graph::DimName::Rows;
-    use tessera_interp::{Tensor, run};
-    use tessera_lower::form::BF16_FORM;
-    use tessera_lower::{Device, Pins, Plan, Settings, lower};
-    use tessera_testkit::graphs::{Narrow, NarrowEpi, narrow};
+    use super::*;
     fn spec(epi: NarrowEpi) -> Narrow {
         Narrow {
             k: 64,
@@ -560,8 +540,7 @@ mod narrow {
         plan
     }
     fn bf16(v: f32) -> f32 {
-        let bits = v.to_bits();
-        f32::from_bits(bits.wrapping_add(((bits >> 16) & 1) + 0x7fff) & 0xffff_0000)
+        f32::from(Bf16::from(v))
     }
     /// Fp32 range stays bit-exact. Huge inputs avoid NaN.
     #[test]
@@ -649,13 +628,7 @@ mod narrow {
 }
 /// Shared MLP pieces on inputs near the f32 limit.
 mod shared_mlp {
-    use super::common::{exec, live_runs};
-    use tessera_gpukit::backend::Backend;
-    use tessera_graph::DimName::Rows;
-    use tessera_interp::{Tensor, run};
-    use tessera_lower::form::named;
-    use tessera_lower::{Device, Pins, lower};
-    use tessera_testkit::graphs::{MlpPart, SharedMlp, shared_mlp};
+    use super::*;
     /// A huge input times a block scale stays finite.
     #[test]
     fn finite_range() {
@@ -725,14 +698,7 @@ mod shared_mlp {
 }
 /// Norm gate rounding and range on crafted values.
 mod norm_gate {
-    use super::common::{exec, live_runs};
-    use tessera_gpukit::backend::Backend;
-    use tessera_graph::DimName::Rows;
-    use tessera_graph::{Act, Bf16};
-    use tessera_interp::Tensor;
-    use tessera_lower::form::{BF16_FORM, F32_FORM};
-    use tessera_lower::{Device, Pins, Settings, lower};
-    use tessera_testkit::graphs::{NormGate, norm_gate};
+    use super::*;
     const PROBES: [u32; 8] = [
         0x3f80_8000,
         0x3f81_8000,

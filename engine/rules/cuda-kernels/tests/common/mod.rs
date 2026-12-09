@@ -5,7 +5,7 @@ use std::borrow::Borrow;
 
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_gpukit::platform::Platform;
-use tessera_graph::{Bf16, DType};
+use tessera_graph::{Bf16, DType, Graph, Op};
 use tessera_interp::Tensor;
 use tessera_lower::{Device, Limits, Plan, Settings, Source, Step};
 use tessera_run::open;
@@ -108,4 +108,15 @@ pub fn step_text_for(step: &Step, backend: Backend) -> &'static str {
 /// Fixed CUDA source of `step`, or empty if made.
 pub fn step_text(step: &Step) -> &'static str {
     step_text_for(step, Backend::Cuda)
+}
+
+/// First five inputs as `dt`, other floats as `out`.
+pub fn retyped(mut g: Graph, dt: DType, out: DType) -> Graph {
+    g.entries[0].inputs[..5]
+        .iter_mut()
+        .for_each(|p| p.ty.dtype = dt);
+    for n in g.nodes.iter_mut().filter(|n| n.ty.dtype == DType::F32) {
+        n.ty.dtype = [out, dt][usize::from(matches!(n.op, Op::Input { .. }))];
+    }
+    g
 }
