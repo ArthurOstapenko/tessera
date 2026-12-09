@@ -204,6 +204,7 @@ fn rowwise(op: &Op, j: usize, arg: &TensorType) -> bool {
         | Op::Weight(_)
         | Op::Mask(_)
         | Op::Append(_)
+        | Op::Compact(_)
         | Op::Delta(_)
         | Op::Ssm(_)
         | Op::Qsa(_)

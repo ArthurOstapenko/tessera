@@ -3,6 +3,7 @@
 use tessera_attention as _;
 use tessera_kernels as _;
 use tessera_linear as _;
+use tessera_tree_attn as _;
 
 use std::slice::from_ref;
 use tessera_graph::DimName::{Context, HeadDim, Heads, Rows, Seqs};

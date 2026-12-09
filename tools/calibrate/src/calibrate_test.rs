@@ -46,6 +46,7 @@ fn grid_reaches_rules() {
         "rms_gather_mix",
         "ssm",
         "stacked_fused",
+        "tree_causal",
     ];
     // CPU and backend-only rules need matching hardware.
     let missed: Vec<_> = rules()
@@ -107,12 +108,10 @@ fn cpu_matmuls_compete() {
     }
     // A GPU's host zone reads the host's samples.
     let mut cluster = Cluster::one("gpu");
-    let kind = ZoneKind::Cpu;
-    let parent = None;
     cluster.add(Zone {
         name: "host".into(),
-        kind,
-        parent,
+        kind: ZoneKind::Cpu,
+        parent: None,
     });
     let gpu = Device::guess(&tessera_run_device::testing::host())
         .zoned(cluster)

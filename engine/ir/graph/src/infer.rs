@@ -146,6 +146,11 @@ pub fn infer(g: &Graph, op: &Op, args: &[&TensorType]) -> Result<TensorType, Typ
                 format!("ragged attention is causal only, got {:?}", a.mask)
             })?;
             need(
+                !a.tree || (a.ragged && a.mask.causal() && !a.packed() && !a.rel_bias),
+                ErrorKind::Value,
+                || "tree attention requires causal ragged attention without rel_bias".into(),
+            )?;
+            need(
                 !a.packed() || (!a.ragged && !a.picked && !a.sinks && !a.rel_bias),
                 ErrorKind::Value,
                 || "packed attention cannot combine with ragged, picked, sinks or rel_bias".into(),
@@ -180,6 +185,10 @@ pub fn infer(g: &Graph, op: &Op, args: &[&TensorType]) -> Result<TensorType, Typ
         Op::Append(i) => {
             let kept = g.kept.get(*i as usize).ok_or_else(missing)?;
             append(&g.dims, kept, args)
+        }
+        Op::Compact(i) => {
+            let kept = g.kept.get(*i as usize).ok_or_else(missing)?;
+            compact_kept(&g.dims, kept, args)
         }
         Op::Select(s) => select::select(&g.dims, s, args),
         Op::View(View::Concat) => select::concat(&g.dims, args[0], args[1]),
@@ -870,6 +879,28 @@ fn append(dims: &[Dim], kept: &TensorType, a: &[&TensorType]) -> Result<TensorTy
         },
     )?;
     Ok(kept.clone())
+}
+
+/// Compacts kept `[Seqs, Context, ..]` rows from `src_pos` to `dst_pos`.
+fn compact_kept(
+    dims: &[Dim],
+    kept: &TensorType,
+    a: &[&TensorType],
+) -> Result<TensorType, TypeError> {
+    let (slots, src_pos, dst_pos) = (a[0], a[1], a[2]);
+    need(kept.rank() >= 2, ErrorKind::Shape, || {
+        format!("compact kept {} needs rank >= 2", kept.shape)
+    })?;
+    row_ids(dims, &slots.shape, slots, src_pos)?;
+    row_ids(dims, &slots.shape, slots, dst_pos)?;
+    for (what, t) in [
+        ("compact slots", slots),
+        ("compact src_pos", src_pos),
+        ("compact dst_pos", dst_pos),
+    ] {
+        side(what, t, DType::U32, Placement::Replicated)?;
+    }
+    Ok(dst_pos.clone())
 }
 
 /// Validates a compressed group indexer in forward or ragged mode.

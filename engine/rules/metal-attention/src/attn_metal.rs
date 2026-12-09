@@ -408,7 +408,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let Term::Op(Op::Attend(a)) = &node.term else {
         return None;
     };
-    if !a.ragged || a.picked || a.sinks || a.rel_bias || a.mask != Mask::Causal {
+    if !a.ragged || a.tree || a.picked || a.sinks || a.rel_bias || a.mask != Mask::Causal {
         return None;
     }
     if node.form.name() != "f32" {

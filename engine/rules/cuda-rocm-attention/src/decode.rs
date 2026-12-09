@@ -374,7 +374,7 @@ pub fn parse_ragged_with(
     let Term::Op(Op::Attend(a)) = &node.term else {
         return None;
     };
-    if !a.ragged || (a.picked && (!allow_picked || a.rel_bias)) {
+    if !a.ragged || a.tree || (a.picked && (!allow_picked || a.rel_bias)) {
         return None;
     }
     let [q, k, v, slots, positions] = node.args[..5] else {

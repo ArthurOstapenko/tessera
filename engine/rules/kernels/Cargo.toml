@@ -20,3 +20,4 @@ tessera-run = { workspace = true }
 tessera-rule-cases = { workspace = true }
 tessera-trace = { workspace = true }
 tessera-testkit = { workspace = true }
+tessera-tree-attn = { workspace = true }

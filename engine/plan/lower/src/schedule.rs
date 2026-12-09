@@ -238,13 +238,26 @@ fn order(s: &Selected, waves: bool) -> Vec<usize> {
             }
             readers_since[v.0 as usize].push(i);
         }
-        for v in std::iter::once(op.write).chain(op.also.iter().copied()) {
+        let mut writes: Vec<Val> = std::iter::once(op.write)
+            .chain(op.also.iter().copied())
+            .collect();
+        if op.rule.contains("kv_compact") {
+            for &r in &op.reads {
+                let base = s.base_val(r);
+                if matches!(s.values[base.0 as usize].home, Home::Kept { .. }) {
+                    writes.push(base);
+                }
+            }
+        }
+        for v in writes {
             let v = s.base_val(v);
             if let Some(prev_w) = last_writer[v.0 as usize] {
                 link(&mut after, &mut waiting, prev_w, i);
             }
             for prev_r in readers_since[v.0 as usize].drain(..) {
-                link(&mut after, &mut waiting, prev_r, i);
+                if prev_r != i {
+                    link(&mut after, &mut waiting, prev_r, i);
+                }
             }
             last_writer[v.0 as usize] = Some(i);
         }

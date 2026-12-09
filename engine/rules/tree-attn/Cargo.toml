@@ -1,0 +1,22 @@
+[package]
+name = "tessera-tree-attn"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Exact tree-topology MLA/GQA/DSA attention, tree-causal masking, and accepted-path KV compaction rules"
+
+[dependencies]
+tessera-codegen = { workspace = true }
+tessera-device = { workspace = true }
+tessera-graph = { workspace = true }
+tessera-lower = { workspace = true }
+
+[dev-dependencies]
+tessera-interp = { workspace = true }
+tessera-kv = { workspace = true }
+tessera-mem = { workspace = true }
+tessera-rules = { workspace = true }
+tessera-run = { workspace = true }
+tessera-run-device = { workspace = true }
+tessera-trace = { workspace = true }

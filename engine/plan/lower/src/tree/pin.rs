@@ -127,7 +127,7 @@ pub(super) fn output_roles<'l>(
 
 /// Masking stage whose scores feed top-k without narrow rounding.
 fn mask_stage(s: &Stage) -> bool {
-    matches!(s, Stage::Causal | Stage::Allow)
+    matches!(s, Stage::Causal | Stage::TreeCausal | Stage::Allow)
 }
 
 /// Copy-only row stage that preserves exact element values.
@@ -240,6 +240,45 @@ pub(super) fn output_form(
     let form = role_form(out.role, p);
     check_align(o, &tree.node(t).shape, form)?;
     Ok(form)
+}
+
+/// Resolves per-kept storage forms across all graph entries.
+pub(super) fn kept_forms<'a>(
+    g: &Graph,
+    base_pins: &Pins,
+    labels: Option<&'a [String]>,
+    spotted: &mut HashMap<&'a str, Pins>,
+    mla_int4: &super::own::MlaInt4Plan,
+) -> Vec<&'static dyn Load> {
+    let mut forms = Vec::with_capacity(g.kept.len());
+    for k in &g.kept {
+        forms.push(if k.dtype.is_float() {
+            base_pins.kept
+        } else {
+            tessera_codegen::form::of(k.dtype)
+        });
+    }
+    for (i, n) in g.nodes.iter().enumerate() {
+        if let Op::Append(k) = n.op
+            && g.kept.get(k as usize).is_some_and(|kt| kt.dtype.is_float())
+        {
+            let p = match labels {
+                Some(l) => spotted
+                    .entry(l[i].as_str())
+                    .or_insert_with(|| base_pins.at(&l[i])),
+                None => base_pins,
+            };
+            let form = if matches!(p.kept.name(), "int4" | "nvfp4") {
+                kept_quant(mla_int4, k, p.kept)
+            } else {
+                p.kept
+            };
+            if let Some(slot) = forms.get_mut(k as usize) {
+                *slot = form;
+            }
+        }
+    }
+    forms
 }
 
 /// Resolves quantized kept cache form for `int4` or `nvfp4`.

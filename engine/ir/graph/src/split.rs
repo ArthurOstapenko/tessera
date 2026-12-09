@@ -126,18 +126,18 @@ pub fn split_batch(g: &Graph, entry: usize) -> Result<Graph, VerifyError> {
                     .iter()
                     .any(|a| row_input[a.0 as usize] || is_split[a.0 as usize]);
                 if from_entry[i] && (has_rows(&node.ty.shape) || (node.op.keeps() && reads_row)) {
-                    if node.op.recurrent() {
+                    if node.op.recurrent() || matches!(node.op, Op::Compact(_)) {
                         return Err(err(
                             Some(i as u32),
-                            "split_batch does not support recurrent state ops".into(),
+                            "split_batch does not support recurrent or compact ops".into(),
                         ));
                     }
                     if let Op::Attend(ref a) = node.op
-                        && !a.mask.causal()
+                        && (!a.mask.causal() || a.tree)
                     {
                         return Err(err(
                             Some(i as u32),
-                            "split_batch requires causal attention".into(),
+                            "split_batch requires non-tree causal attention".into(),
                         ));
                     }
                     is_split[i] = true;

@@ -2,70 +2,14 @@
 
 use crate::cpu::{self, concat, expand, permute, slice};
 use crate::qsa;
+use crate::sizes::Sizes;
 use crate::tensor::Error;
 use std::borrow::Cow;
-use std::collections::BTreeMap;
 use tessera_graph::{
-    DType, DimExpr, DimName, EpPart, Graph, Lower, Node, NodeId, Numerics, Op, Outer, Parts,
-    PathSeg, Placement, Row, Select, Shape, Size, Stage, View,
+    DType, EpPart, Graph, Lower, Node, NodeId, Numerics, Op, Outer, Parts, PathSeg, Placement, Row,
+    Select, Shape, Stage, View,
 };
 use tessera_mem::Tensor;
-
-/// Dimension sizes for one launch.
-struct Sizes<'a> {
-    g: &'a Graph,
-    bound: BTreeMap<DimName, u64>,
-}
-
-impl<'a> Sizes<'a> {
-    fn new(g: &'a Graph) -> Self {
-        Self {
-            g,
-            bound: BTreeMap::new(),
-        }
-    }
-
-    fn of(&self, name: DimName) -> Option<u64> {
-        match self.g.dims.iter().find(|d| d.name == name)?.size {
-            Size::Fixed(n) => Some(n),
-            // A bounded axis no port names is its bound.
-            Size::Bounded(max) => Some(self.bound.get(&name).copied().unwrap_or(max)),
-        }
-    }
-
-    fn expr(&self, e: &DimExpr) -> Result<usize, Error> {
-        let unknown = || Error::Mismatch(format!("{e} has no size in this launch"));
-        let poly = e.poly(&self.g.dims).map_err(|_| unknown())?;
-        let n = poly.eval(&|name| self.of(name)).ok_or_else(unknown)?;
-        Ok(n as usize)
-    }
-
-    fn shape(&self, s: &Shape) -> Result<Vec<usize>, Error> {
-        s.0.iter().map(|e| self.expr(e)).collect()
-    }
-
-    /// Binds bounded names that appear bare in `s`.
-    fn learn(&mut self, s: &Shape, actual: &[usize]) -> Result<(), Error> {
-        if s.rank() != actual.len() {
-            return Err(Error::Mismatch(format!("{actual:?} does not fit {s}")));
-        }
-        for (e, &n) in s.0.iter().zip(actual) {
-            let DimExpr::Dim(name) = e else { continue };
-            let Some(dim) = self.g.dims.iter().find(|d| d.name == *name) else {
-                continue;
-            };
-            if let Size::Bounded(max) = dim.size {
-                let n = n as u64;
-                let seen = *self.bound.entry(*name).or_insert(n);
-                if n > max || seen != n {
-                    let msg = format!("{name:?} = {n} (bound {max}, seen {seen})");
-                    return Err(Error::Mismatch(msg));
-                }
-            }
-        }
-        Ok(())
-    }
-}
 
 /// Weights in graph order, found by path and shaped here.
 pub fn bind(g: &Graph, find: impl Fn(&[PathSeg]) -> Option<Tensor>) -> Result<Vec<Tensor>, Error> {
@@ -641,6 +585,23 @@ fn run_on(
                     let rows = [args[0], args[1], args[2]];
                     store.rank(r).append(*i as usize, rows, seqs, ctx)?
                 }
+                Op::Compact(i)
+                    if r > 0 && g.kept[*i as usize].placement == Placement::Replicated =>
+                {
+                    outs[0].clone()
+                }
+                Op::Compact(i) => {
+                    let seqs = sizes.expr(&g.kept[*i as usize].shape.0[0])?;
+                    let h = store.rank(r);
+                    let a = [args[0], args[1], args[2]];
+                    crate::cpu_tree_attn::compact_slot(
+                        &mut h.kept,
+                        &mut h.written,
+                        *i as usize,
+                        a,
+                        seqs,
+                    )?
+                }
                 Op::Conv(c) if c.state.is_some() => {
                     state_op(g, &sizes, parts, store, &outs, r, n, c.state, |s| {
                         crate::cpu_tree::run_conv(*c, &args, s.0, s.1)
@@ -916,6 +877,7 @@ impl Context<'_> {
             Op::Attend(a) if a.packed() => {
                 cpu::attend_packed(num, a, [args[0], args[1], args[2]], args[3])
             }
+            Op::Attend(a) if a.tree => crate::cpu_tree_attn::eval_attend(num, a, args),
             Op::Attend(a) if a.ragged => {
                 let keys = a.ids_arg().map(|i| args[i]);
                 let extra = [a.sinks_arg(), a.rel_bias_arg()].map(|i| i.map(|i| args[i]));
@@ -960,7 +922,7 @@ impl Context<'_> {
                 cpu::top_k(args[0], self.sizes.expr(k)?, 0, width)
             }
             Op::Select(Select::Balance { .. }) => Ok(args[0].clone()),
-            Op::Append(_) => lacks("kept rows outside a launch"),
+            Op::Append(_) | Op::Compact(_) => lacks("kept rows outside a launch"),
             Op::View(View::Concat) => concat(args[0], args[1]),
             Op::View(v) => self.view(v, args[0]),
             Op::Cast(dtype) => Ok(args[0].cast(*dtype)?),

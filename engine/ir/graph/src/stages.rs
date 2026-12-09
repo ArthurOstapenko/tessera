@@ -17,6 +17,8 @@ pub enum Takes {
     Axes,
     /// A `u32` mask word per 32 entries, then edits.
     Bits,
+    /// Per-row `[base, mask_lo, mask_hi]` tree ancestor masks.
+    TreeMeta,
 }
 
 /// How a stage changes the row's placement.
@@ -210,6 +212,8 @@ macro_rules! stages {
             OwnRows => Crossing { place: Own }
             /// Entries past the position in the argument become -inf.
             Causal as causal => "causal" { operand: Positions, whole: true }
+            /// Entries past `base` outside the 64-bit ancestor mask become -inf.
+            TreeCausal as tree_causal => "tree_causal" { operand: TreeMeta, whole: true }
             /// Masks entries to -inf, then applies packed edits.
             Allow as allow => "allow" { operand: Bits, whole: true }
         }

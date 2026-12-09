@@ -254,7 +254,7 @@ fn check_qsa_dense(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     let Term::Op(Op::Attend(a)) = &node.term else {
         return None;
     };
-    if !a.picked || a.rel_bias {
+    if !a.picked || a.rel_bias || a.tree {
         return None;
     }
     let ids = node.args[a.ids_arg()?];

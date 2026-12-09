@@ -73,6 +73,7 @@ fn ring_graph(heads: u64, kv_heads: u64, width: u64, mla: bool) -> Graph {
         ragged: true,
         sinks: false,
         rel_bias: false,
+        tree: false,
     });
     let out = push_node(&mut g, op, vec![q, k, v, slots, pos], q_ty);
     g.entries.push(Entry {

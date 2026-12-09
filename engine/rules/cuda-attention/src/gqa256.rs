@@ -396,7 +396,7 @@ fn check_gqa256_mode(tree: &Tree, at: T, exact: bool) -> Option<Result<Vec<Draft
     let Term::Op(Op::Attend(a)) = &node.term else {
         return None;
     };
-    if !a.picked || a.rel_bias {
+    if !a.picked || a.rel_bias || a.tree {
         return None;
     }
     let (q, k, v) = (node.args[0], node.args[1], node.args[2]);

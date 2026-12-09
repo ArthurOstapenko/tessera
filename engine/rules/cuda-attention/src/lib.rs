@@ -476,7 +476,7 @@ fn check(tree: &Tree, at: T, kind: AttendKind, fb: bool) -> Option<Result<Vec<Dr
     else {
         return None;
     };
-    if !a.ragged || !own {
+    if !a.ragged || a.tree || !own {
         return None;
     }
     let (q, q_split) = if matches!(kind, AttendKind::Mla | AttendKind::Mla64) {

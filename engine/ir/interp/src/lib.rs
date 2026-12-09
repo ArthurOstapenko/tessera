@@ -5,6 +5,9 @@ mod cpu;
 #[cfg(test)]
 mod cpu_test;
 mod cpu_tree;
+mod cpu_tree_attn;
+#[cfg(test)]
+mod cpu_tree_attn_test;
 #[cfg(test)]
 mod cpu_tree_test;
 mod fold;
@@ -21,6 +24,7 @@ mod round_test;
 mod run;
 #[cfg(test)]
 mod run_test;
+mod sizes;
 mod ssm;
 #[cfg(test)]
 mod ssm_test;

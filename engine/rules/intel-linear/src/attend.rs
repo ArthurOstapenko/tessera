@@ -343,7 +343,13 @@ fn propose_intel_attn(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let Term::Op(Op::Attend(a)) = &node.term else {
         return None;
     };
-    if !a.ragged || a.picked || a.sinks || a.mask != Mask::Causal || node.form.name() != "f32" {
+    if !a.ragged
+        || a.tree
+        || a.picked
+        || a.sinks
+        || a.mask != Mask::Causal
+        || node.form.name() != "f32"
+    {
         return None;
     }
     let (q, k, v, slots, positions) = (

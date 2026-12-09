@@ -107,6 +107,26 @@ fn allowed(dims: &[Dim], x: &TensorType, bits: &TensorType) -> Result<(), TypeEr
     side("masks", bits, DType::U32, Placement::Replicated)
 }
 
+/// Per-row `[base, mask_lo, mask_hi]` tree metadata matching leading axes.
+fn tree_meta(
+    dims: &[Dim],
+    x: &TensorType,
+    meta: &TensorType,
+    p: Placement,
+) -> Result<(), TypeError> {
+    let lead = x.rank() - 1;
+    let fits = meta.rank() == x.rank()
+        && same_shape(dims, &front(&x.shape, lead), &front(&meta.shape, lead))?
+        && poly(dims, &meta.shape.0[lead])?.as_const() == Some(3);
+    need(fits, ErrorKind::Shape, || {
+        format!("tree_meta {} does not match {}", meta.shape, x.shape)
+    })?;
+    side("tree_meta", meta, DType::U32, Placement::Replicated)?;
+    need(p == Placement::Replicated, ErrorKind::Placement, || {
+        format!("{p:?} rows cannot follow replicated tree_meta")
+    })
+}
+
 pub(crate) fn row(
     dims: &[Dim],
     stages: &[Stage],
@@ -211,6 +231,7 @@ fn takes(
         Takes::Positions => positions(dims, x, o, p),
         Takes::Axes => mrope_axes(dims, s, x, o, p),
         Takes::Bits => allowed(dims, x, o),
+        Takes::TreeMeta => tree_meta(dims, x, o, p),
     }
 }
 

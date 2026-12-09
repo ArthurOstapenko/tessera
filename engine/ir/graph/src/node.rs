@@ -152,6 +152,9 @@ pub struct Attend {
     /// Final argument biases each query's nearest `RelWin` keys.
     #[serde(default)]
     pub rel_bias: bool,
+    /// Final argument carries `[Rows, 3]` tree masks `[base, lo, hi]`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tree: bool,
 }
 
 impl Attend {
@@ -162,7 +165,10 @@ impl Attend {
 
     /// Expected argument count.
     pub fn arity(&self) -> usize {
-        self.listed() + usize::from(self.sinks) + usize::from(self.rel_bias)
+        self.listed()
+            + usize::from(self.sinks)
+            + usize::from(self.rel_bias)
+            + usize::from(self.tree)
     }
 
     /// Arguments before any sinks or bias.
@@ -184,6 +190,12 @@ impl Attend {
     pub fn rel_bias_arg(&self) -> Option<usize> {
         self.rel_bias
             .then_some(self.listed() + usize::from(self.sinks))
+    }
+
+    /// Argument index of the `[Rows, 3]` tree metadata, if `tree`.
+    pub fn tree_meta_arg(&self) -> Option<usize> {
+        self.tree
+            .then_some(self.listed() + usize::from(self.sinks) + usize::from(self.rel_bias))
     }
 }
 

@@ -185,6 +185,21 @@ pub(crate) fn attend(
     if let Some(i) = op.rel_bias_arg() {
         per_head(dims, "relative bias", a[i], q, q_heads + 2)?;
     }
+    if let Some(i) = op.tree_meta_arg() {
+        let m = a[i];
+        let fits = m.rank() == 2
+            && same(dims, &m.shape.0[0], &q.shape.0[0])?
+            && poly(dims, &m.shape.0[1])?.as_const() == Some(3);
+        need(fits, ErrorKind::Shape, || {
+            format!("tree_meta {} must be [Rows, 3] for {}", m.shape, q.shape)
+        })?;
+        crate::infer::side(
+            "tree_meta",
+            m,
+            crate::types::DType::U32,
+            Placement::Replicated,
+        )?;
+    }
     Ok(valued(q, v))
 }
 

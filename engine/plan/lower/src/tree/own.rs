@@ -455,16 +455,21 @@ impl<'a> Tree<'a> {
                 _ => None,
             };
             if let Some(k) = k
-                && let Some(slot) = kept_appends.get_mut(k as usize)
-                && slot.is_none()
+                && let Some(slot @ None) = kept_appends.get_mut(k as usize)
+            {
+                *slot = Some(T(idx as u32));
+            }
+        }
+        // Standalone compact entries may touch kept caches with no Append.
+        for (idx, n) in self.nodes.iter().enumerate() {
+            if let Term::Op(Op::Compact(k)) = &n.term
+                && let Some(slot @ None) = kept_appends.get_mut(*k as usize)
             {
                 *slot = Some(T(idx as u32));
             }
         }
         self.kept_appends = kept_appends;
-        let (sparse_kept, kept_rings) = kept_flags(self.g);
-        self.sparse_kept = sparse_kept;
-        self.kept_rings = kept_rings;
+        (self.sparse_kept, self.kept_rings) = kept_flags(self.g);
     }
 
     /// A screened weight's leaves: BF16 rows, then INT4 records.
@@ -599,6 +604,26 @@ impl<'a> Tree<'a> {
             Some(ring) => Some((t, kept::RING, ring)),
             None => Some((t, self.kept, context)),
         }
+    }
+
+    /// Storage form for `Op::Compact` on kept cache `index`.
+    pub fn kept_row_form(&self, index: u32) -> &'static dyn Load {
+        if let Some((t, _)) = self.kept_rows(index) {
+            let n = self.node(t);
+            match n.term {
+                Term::Op(Op::Append(_)) => return n.form,
+                Term::Op(Op::GroupIndex(_)) => return self.group_cache_form(n.args[0]),
+                Term::Op(Op::Qsa(_)) => {
+                    let bf = self.node(n.args[1]).form.name() != "f32";
+                    return [F32_FORM, BF16_FORM][usize::from(bf)];
+                }
+                _ => {}
+            }
+        }
+        self.kept_forms
+            .get(index as usize)
+            .copied()
+            .unwrap_or(self.kept_form)
     }
 
     /// Storage form for `GroupIndex`'s compressed group cache.

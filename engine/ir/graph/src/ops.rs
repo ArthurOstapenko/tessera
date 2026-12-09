@@ -128,6 +128,8 @@ ops! {
     Mask(m: Mask) => {}
     /// Appends rows to kept rows. The result holds all.
     Append(kept: u32) => { args: 3, appends: true }
+    /// Compacts accepted rows in kept cache: `[slots, src_pos, dst_pos]`.
+    Compact(kept: u32) => { args: 3 }
     Row(r: Row) => {
         args: 1 + r.0.iter().map(Stage::operands).sum::<usize>(),
         reduces: r.0.iter().any(Stage::reduces),
@@ -157,7 +159,7 @@ impl Op {
 
     /// Whether the op writes kept rows or state.
     pub fn keeps(&self) -> bool {
-        self.facts().appends || self.recurrent()
+        self.facts().appends || self.recurrent() || matches!(self, Op::Compact(_))
     }
 
     /// Whether the op carries slot state across launches.
@@ -193,6 +195,7 @@ impl Op {
             | Op::Conv(_)
             | Op::Mask(_)
             | Op::Append(_)
+            | Op::Compact(_)
             | Op::Row(_)
             | Op::Cast(_)
             | Op::Mean(_)

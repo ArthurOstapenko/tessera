@@ -355,7 +355,7 @@ pub fn qsa_dense_ok(tree: &Tree, at: T, m: &RaggedMeta, reads: &[T; 8]) -> bool 
     let Term::Op(Op::Attend(a)) = &tree.node(at).term else {
         return false;
     };
-    if !matches!(a.mask, Mask::Causal | Mask::Back(_)) {
+    if a.tree || !matches!(a.mask, Mask::Causal | Mask::Back(_)) {
         return false;
     }
     let qsa_node = tree.node(reads[6]);

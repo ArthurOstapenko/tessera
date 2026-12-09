@@ -156,6 +156,7 @@ impl Model {
             ragged: by.is_some(),
             sinks: sinks.is_some(),
             rel_bias: rel_bias.is_some(),
+            tree: false,
         });
         let args: Vec<&Tensor> = qkv
             .into_iter()
@@ -217,6 +218,46 @@ impl Model {
         self.attend_all(mask, scale, qkv, Some(by), [keys, sinks, None])
     }
 
+    /// Ragged attention with exact `[Rows, 3]` tree ancestor masks.
+    pub fn attend_tree_rows(
+        &self,
+        mask: Mask,
+        scale: f32,
+        qkv: [&Tensor; 3],
+        by: [&Tensor; 2],
+        [keys, sinks]: [Option<&Tensor>; 2],
+        tree_meta: &Tensor,
+    ) -> Tensor {
+        let op = Op::Attend(Attend {
+            mask,
+            scale,
+            picked: keys.is_some(),
+            ragged: true,
+            sinks: sinks.is_some(),
+            rel_bias: false,
+            tree: true,
+        });
+        let args: Vec<&Tensor> = qkv
+            .into_iter()
+            .chain(by)
+            .chain(keys)
+            .chain(sinks)
+            .chain(Some(tree_meta))
+            .collect();
+        push(&self.g, op, &args)
+    }
+
+    /// Compacts accepted rows in kept cache from `src` to `dst`.
+    pub fn compact_kept(
+        &self,
+        kept: &Kept,
+        slots: &Tensor,
+        src_pos: &Tensor,
+        dst_pos: &Tensor,
+    ) -> Tensor {
+        push(&self.g, Op::Compact(kept.0), &[slots, src_pos, dst_pos])
+    }
+
     /// Packed variable-length attention over `[Rows, Heads, HeadDim]` and `bounds[Rows, 2]`.
     pub fn attend_packed(
         &self,
@@ -232,6 +273,7 @@ impl Model {
             ragged: false,
             sinks: false,
             rel_bias: false,
+            tree: false,
         });
         push(&self.g, op, &[q, k, v, bounds])
     }

@@ -150,6 +150,7 @@ struct KeptUse {
     more_appends: Vec<AppendKey>,
     first_state: Option<Option<u32>>,
     more_states: Vec<Option<u32>>,
+    compact_owners: Vec<Option<u32>>,
     dup_append: bool,
     dup_state: bool,
 }
@@ -215,6 +216,10 @@ fn check_kept(g: &Graph, owners: &[Option<u32>]) -> Result<(), TypeError> {
                     key,
                 );
             }
+        } else if let Op::Compact(idx) = n.op {
+            if let Some(u) = uses.get_mut(idx as usize) {
+                u.compact_owners.push(*own);
+            }
         } else if let Some(idx) = n.op.facts().state
             && let Some(u) = uses.get_mut(idx as usize)
         {
@@ -233,11 +238,18 @@ fn check_kept(g: &Graph, owners: &[Option<u32>]) -> Result<(), TypeError> {
         need(!u.dup_state, ErrorKind::Reference, || {
             format!("kept state {i} is updated twice")
         })?;
+        let compacted = !u.compact_owners.is_empty();
         need(
-            u.first_append.is_none() || u.first_state.is_none(),
+            (u.first_append.is_none() && !compacted) || u.first_state.is_none(),
             ErrorKind::Reference,
             || format!("kept {i} mixes appends and state"),
         )?;
+        let same_entry = u.compact_owners.iter().any(|c| {
+            u.first_append.is_some_and(|a| a.0 == *c) || u.more_appends.iter().any(|a| a.0 == *c)
+        });
+        need(!same_entry, ErrorKind::Reference, || {
+            format!("kept rows {i} cannot be appended and compacted in one entry")
+        })?;
         if u.first_state.is_some() {
             let fixed = k.shape.0.len() >= 2 && fixed_tail(&g.dims, &k.shape.0[1..])?;
             need(fixed, ErrorKind::Shape, || {

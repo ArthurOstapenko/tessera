@@ -123,6 +123,7 @@ fn splits_sharded_step() {
             ragged: true,
             sinks: false,
             rel_bias: false,
+            tree: false,
         }),
         vec![qh, ka, va, slots, pos],
         qh_ty,

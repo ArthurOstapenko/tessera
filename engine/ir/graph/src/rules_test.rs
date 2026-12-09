@@ -123,6 +123,7 @@ fn decode_and_constants() {
             ragged: false,
             sinks: false,
             rel_bias: false,
+            tree: false,
         })
     };
     let tys = vec![q.clone(), kv.clone(), kv.clone()];
@@ -190,6 +191,7 @@ fn picks_by_index() {
         ragged: false,
         sinks: false,
         rel_bias: false,
+        tree: false,
     });
     let tys = vec![q, kv.clone(), kv];
     assert_eq!(placed(tys.clone(), attend.clone()), Err(ErrorKind::Arity));
@@ -211,6 +213,7 @@ fn ragged_causal() {
             ragged: true,
             sinks: false,
             rel_bias: false,
+            tree: false,
         })
     };
     assert!(result(tys.clone(), attend(Mask::Causal)).is_ok());
@@ -308,6 +311,7 @@ fn attend_sinks_infer() {
         ragged: true,
         sinks: true,
         rel_bias: false,
+        tree: false,
     });
     let tys = vec![
         q.clone(),
@@ -348,6 +352,7 @@ fn biased(sinks: TensorType, win: DimName) -> (Vec<TensorType>, Op) {
         ragged: true,
         sinks: true,
         rel_bias: true,
+        tree: false,
     });
     (vec![q, kv.clone(), kv, by.clone(), by, sinks, rel], op)
 }
@@ -392,6 +397,7 @@ fn attend_bias_infer() {
         ragged: false,
         sinks: true,
         rel_bias: true,
+        tree: false,
     });
     let sinks = f32s([Seqs, Context, Heads], Replicated);
     let rel = f32s([Seqs, Context, Heads, Ffn], Replicated);

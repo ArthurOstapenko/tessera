@@ -864,6 +864,9 @@ pub(crate) fn site(tree: &Tree, at: T) -> Option<(Sizes, [T; 8])> {
     let Term::Op(Op::Attend(a)) = &node.term else {
         return None;
     };
+    if a.tree {
+        return None;
+    }
     let (q, k, v) = (node.args[0], node.args[1], node.args[2]);
     let wide = |t: T| &tree.node(t).shape;
     let &[seqs, most, kv_heads, _] = &wide(k)[..] else {

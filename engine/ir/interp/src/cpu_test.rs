@@ -276,6 +276,10 @@ fn every_stage_runs() {
                 ports.push(port(Shape(vec![Rows.into(), 1u64.into()]), U32));
                 inputs.push(Tensor::u32(vec![2, 1], vec![0b1011, 0xff]));
             }
+            Takes::TreeMeta => {
+                ports.push(port(Shape(vec![Rows.into(), 3u64.into()]), U32));
+                inputs.push(Tensor::u32(vec![2, 3], vec![2, 0b01, 0, 2, 0b11, 0]));
+            }
         }
         let mut g = Graph::new(vec![Dim::bounded(Rows, 2), Dim::fixed(Ffn, 8)]);
         let mut ids = Vec::new();

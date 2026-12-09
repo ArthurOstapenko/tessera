@@ -757,7 +757,9 @@ impl<'a> Cover<'a> {
                             if !matches!(
                                 self.tree.node(t).term,
                                 Term::Op(
-                                    tessera_graph::Op::GroupIndex(_) | tessera_graph::Op::Qsa(_)
+                                    tessera_graph::Op::GroupIndex(_)
+                                        | tessera_graph::Op::Qsa(_)
+                                        | tessera_graph::Op::Compact(_)
                                 )
                             ) =>
                         {

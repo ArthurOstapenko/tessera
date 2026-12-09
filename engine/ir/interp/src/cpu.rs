@@ -764,6 +764,10 @@ pub(crate) fn stage(
                 }
             }
         }
+        Stage::TreeCausal => {
+            let meta = operand()?.indices()?;
+            crate::cpu_tree_attn::apply_tree_causal(&mut out, width, &meta)?;
+        }
         Stage::Allow => {
             let bits = operand()?.indices()?;
             let words = width.div_ceil(32);

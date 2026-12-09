@@ -22,6 +22,7 @@ use tessera_metal_kernels as _;
 use tessera_metal_linear as _;
 use tessera_rocm_kernels as _;
 use tessera_rocm_linear as _;
+use tessera_tree_attn as _;
 use tessera_tree_kda as _;
 
 mod bf16_multi;

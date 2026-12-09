@@ -28,6 +28,9 @@ impl Pattern for Attend {
         let Term::Op(Op::Attend(a)) = &node.term else {
             return None;
         };
+        if a.tree {
+            return None;
+        }
         let wide = |t: T| &tree.node(t).shape;
         let (q, k, v) = (node.args[0], node.args[1], node.args[2]);
         // Kernels read one head width for all three.
@@ -132,6 +135,9 @@ impl Attend {
         let Term::Op(Op::Attend(a)) = &node.term else {
             return None;
         };
+        if a.tree {
+            return None;
+        }
         let site = Self::whole(tree, at).filter(|_| a.picked && !a.ragged)?;
         Some((site, node.args[3]))
     }
@@ -142,6 +148,9 @@ impl Attend {
         let Term::Op(Op::Attend(a)) = &node.term else {
             return None;
         };
+        if a.tree {
+            return None;
+        }
         if a.sinks || a.rel_bias {
             return None;
         }

@@ -137,6 +137,8 @@ pub struct Tree<'a> {
     pub kept: &'static dyn Layout,
     /// Pinned storage form for kept KV caches.
     pub kept_form: &'static dyn Load,
+    /// Per-kept resolved storage forms across all entries.
+    pub(crate) kept_forms: Vec<&'static dyn Load>,
     /// Shared paged KV row capacity across all slots.
     pub kept_rows: Option<usize>,
     /// Current physical paged KV rows when growing dynamically.
@@ -376,6 +378,7 @@ impl<'a> Tree<'a> {
         } else {
             own::MlaInt4Plan::default()
         };
+        let kept_forms = pin::kept_forms(g, base_pins, labels.as_deref(), &mut spotted, &mla_int4);
         let mut tree = Tree {
             g,
             nodes: Vec::with_capacity(g.nodes.len()),
@@ -391,6 +394,7 @@ impl<'a> Tree<'a> {
             sizes: sizes.to_vec(),
             kept,
             kept_form: pins.kept,
+            kept_forms,
             kept_rows: None,
             kept_alloc_rows: None,
             index_rows: None,
@@ -513,7 +517,7 @@ impl<'a> Tree<'a> {
             }
             let bypass = matches!(
                 &n.op,
-                Op::Attend(a) if a.ragged && a.picked && a.mask == tessera_graph::Mask::Causal
+                Op::Attend(a) if a.ragged && a.picked && !a.tree && a.mask == tessera_graph::Mask::Causal
             ) && all_causal(&tree, &args);
             let mut push = |term: Term, args: Vec<T>, node_form: &'static dyn Load| {
                 let (shape, extents) = (shape.clone(), extents.clone());

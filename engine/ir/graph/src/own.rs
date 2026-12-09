@@ -65,11 +65,12 @@ fn can_own_attn(g: &Graph, r: &Region) -> bool {
     for i in r.start.0 as usize..r.end.0 as usize {
         match &g.nodes[i].op {
             Op::Attend(a) => {
-                if !a.ragged {
+                if !a.ragged || a.tree {
                     return false;
                 }
                 has_attend = true;
             }
+            Op::Compact(_) => return false,
             Op::Append(k) => {
                 if g.kept[*k as usize].placement != Placement::Replicated {
                     return false;

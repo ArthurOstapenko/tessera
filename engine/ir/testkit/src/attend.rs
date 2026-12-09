@@ -347,6 +347,7 @@ mod split_mla {
             ragged: true,
             sinks: false,
             rel_bias: false,
+            tree: false,
         });
         let att = push_node(&mut g, attend, vec![q, k, k, slots, pos], q_ty);
         let slice = Op::View(View::Slice {
