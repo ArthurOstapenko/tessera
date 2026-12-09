@@ -3,7 +3,7 @@
 mod common;
 
 use common::{
-    CancelFix, MoeSpec, PickedCase, cuda_runs, entries, moe_graph, moe_pins, probe_platform, sm120,
+    CancelFix, MoeSpec, PickedCase, cuda_runs, entries, low, moe_graph, probe_platform, sm120,
 };
 use tessera_cuda_rocm_trellis as _;
 use tessera_device_linear as _;
@@ -12,8 +12,8 @@ use tessera_graph::Graph;
 use tessera_interp::Tensor;
 use tessera_kernels as _;
 use tessera_linear as _;
-use tessera_lower::form::{BF16_FORM, named};
-use tessera_lower::{Compute, Device, Pins, Recipe, Source, lower};
+use tessera_lower::form::named;
+use tessera_lower::{Compute, Device, Pins, Recipe, Source};
 use tessera_mem::trellis;
 use tessera_run::open;
 use tessera_testkit::graphs::{linear, picked_trellis};
@@ -35,7 +35,7 @@ fn picked_group_default() {
         (8, vec!["ptr_group", "ptr_pf1_t"]),
         (24, vec!["ptr_group", "ptr_pf1_t"]),
     ] {
-        let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
+        let plan = low(&g, m, &dev);
         let got = entries(&plan, |rule| rule.starts_with("picked_trellis"));
         assert_eq!(got, want, "512-expert m={m}");
     }
@@ -77,7 +77,7 @@ fn ptr_group_large_buckets() {
             .on(platform.clone())
             .with_compute(Compute::Exact)
             .pinned(Pins::default().pin("w", fix.form));
-        let plan = lower(&g, 0, &[(Rows, M as u64)], &dev).unwrap();
+        let plan = low(&g, M as u64, &dev);
         assert!(
             entries(&plan, |_| true).contains(&"ptr_group"),
             "count={count} expected ptr_group"
@@ -138,7 +138,7 @@ extern "C" __global__ void check_sw(float* out) {
     }
     let n = 65536usize;
     let g = linear(&[tessera_graph::Dim::bounded(Rows, n as u64)], 1, 6);
-    let mut plan = lower(&g, 0, &[(Rows, n as u64)], &Device::guess(&settings)).unwrap();
+    let mut plan = low(&g, n as u64, &Device::guess(&settings));
     let mut step = plan.steps.pop().unwrap();
     step.kernel = KernelRef::new(CheckSw);
     step.reads.clear();
@@ -195,19 +195,14 @@ fn cuda_mix_bf16_cancel() {
         moe_graph(spec, None)
     };
     let run_graph = |g: &Graph, out_bf16: bool, sv_down: &Tensor, with_wts: bool| -> Vec<f32> {
-        let mut pins = moe_pins("trellis_k3_pmcgx", false);
-        pins.activations = BF16_FORM;
-        if out_bf16 {
-            pins.outputs = BF16_FORM;
-        }
         let recipe = Recipe {
-            pins,
+            pins: CancelFix::pins(out_bf16),
             compute: Compute::Bf16,
             favor: with_wts.then(|| "picked_trellis_prefill".into()),
             ..Recipe::default()
         };
         let dev = base_dev.clone().with(&recipe);
-        let plan = lower(g, 0, &[(Rows, m as u64)], &dev).unwrap();
+        let plan = low(g, m as u64, &dev);
         if with_wts {
             let got = entries(&plan, |_| true);
             assert!(got.iter().any(|e| e.ends_with("_mwb")), "{got:?}");

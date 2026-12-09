@@ -2,17 +2,19 @@
 
 mod common;
 
-use common::{MoeSpec, PickedCase, entries, live_cuda, moe_graph, moe_pins, sm120};
+use common::{
+    PickedCase, entries, entry_of, live_cuda, low, moe_dev, moe_graph, moe_spec, pre_step, sm120,
+};
 use tessera_cuda_rocm_trellis as _;
 use tessera_device_linear as _;
 use tessera_graph::DimName::Rows;
-use tessera_graph::{DimExpr, Graph};
+use tessera_graph::Graph;
 use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, named};
 use tessera_lower::{Compute, Device, Knobs, Pins, Platform, Settings, Source, lower};
 use tessera_testkit::graphs::picked_trellis;
-use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
+use tessera_testkit::{Noise, cosine_f32, freeze_local_rows, max_abs_diff};
 
 const DIMS: [usize; 4] = [8, 4, 640, 256];
 
@@ -46,13 +48,6 @@ fn preamble(step: &tessera_lower::Step) -> String {
     cuda.split("#line 1 ").next().unwrap_or("").to_string()
 }
 
-fn entry_of(step: &tessera_lower::Step) -> String {
-    let Source::Fixed { entry, .. } = step.kernel.source() else {
-        panic!("expected fixed source");
-    };
-    entry.to_string()
-}
-
 fn ptr_steps(
     plat: &Platform,
     g: &Graph,
@@ -62,7 +57,7 @@ fn ptr_steps(
     specs: &str,
 ) -> Vec<tessera_lower::Step> {
     let dev = dev_with(plat.clone(), form, false, specs).with_compute(compute);
-    let plan = lower(g, 0, &[(Rows, rows)], &dev).unwrap();
+    let plan = low(g, rows, &dev);
     plan.steps
         .into_iter()
         .filter(|s| s.rule == "picked_trellis")
@@ -75,27 +70,17 @@ fn picked_knobs_lower() {
     let g = picked_trellis([128, 8, 2304, 1152], true, true, 0);
     let g_gen = picked_trellis([128, 8, 2304, 1152], false, true, 0);
     let check = |gr, f, rows, specs| ptr_steps(&plat, gr, f, rows, Compute::Exact, specs);
+    let (k3, mx) = ("trellis_k3_pmcgx", "trellis_mix_pmcgx");
 
     // Default, split+clamp, generic split+clamp, and max_blocks cap.
-    let ptr0 = check(&g, "trellis_k3_pmcgx", 1, "");
-    assert_eq!(
-        (ptr0.len(), entry_of(&ptr0[0]).as_str()),
-        (1, "ptr_k3_pmcgx_t")
-    );
+    let ptr0 = check(&g, k3, 1, "");
+    assert_eq!((ptr0.len(), entry_of(&ptr0[0])), (1, "ptr_k3_pmcgx_t"));
     assert!(!preamble(&ptr0[0]).contains("PTR_EVICT"));
 
-    let sk = check(
-        &g,
-        "trellis_k3_pmcgx",
-        1,
-        "split_k=2,split_k_max_blocks=72,evict=0,min_blocks=8,reduce_min_blocks=4",
-    );
+    let sk_spec = "split_k=2,split_k_max_blocks=72,evict=0,min_blocks=8,reduce_min_blocks=4";
+    let sk = check(&g, k3, 1, sk_spec);
     assert_eq!(
-        (
-            sk.len(),
-            entry_of(&sk[0]).as_str(),
-            entry_of(&sk[1]).as_str()
-        ),
+        (sk.len(), entry_of(&sk[0]), entry_of(&sk[1])),
         (2, "ptr_k3_pmcgx_sk_t", "ptr_split_reduce")
     );
     assert!(
@@ -104,23 +89,12 @@ fn picked_knobs_lower() {
     );
     assert!(preamble(&sk[1]).contains("#define PTR_RED_MIN_BLOCKS 4"));
 
-    let gen_sk = check(&g_gen, "trellis_k3_pmcgx", 1, "split_k=2,gen_min_blocks=13");
-    assert_eq!(
-        (gen_sk.len(), entry_of(&gen_sk[0]).as_str()),
-        (2, "ptr_gen_sk")
-    );
+    let gen_sk = check(&g_gen, k3, 1, "split_k=2,gen_min_blocks=13");
+    assert_eq!((gen_sk.len(), entry_of(&gen_sk[0])), (2, "ptr_gen_sk"));
     assert!(preamble(&gen_sk[0]).contains("#define PTR_GEN_MIN_BLOCKS 4"));
 
-    let cap = check(
-        &g,
-        "trellis_k3_pmcgx",
-        1,
-        "split_k=2,split_k_max_blocks=64,evict=0",
-    );
-    assert_eq!(
-        (cap.len(), entry_of(&cap[0]).as_str()),
-        (1, "ptr_k3_pmcgx_t")
-    );
+    let cap = check(&g, k3, 1, "split_k=2,split_k_max_blocks=64,evict=0");
+    assert_eq!((cap.len(), entry_of(&cap[0])), (1, "ptr_k3_pmcgx_t"));
     assert!(preamble(&cap[0]).contains("#define PTR_EVICT 0"));
 
     // Grouped path applies 7-arch 0-spill pf_min_blocks caps.
@@ -130,34 +104,10 @@ fn picked_knobs_lower() {
             .is_err()
     );
     for (gr, f, rows, entry, def) in [
-        (
-            &g,
-            "trellis_k3_pmcgx",
-            8,
-            "ptr_pf1_t",
-            "#define DTR_T1_BLK 4",
-        ),
-        (
-            &g,
-            "trellis_mix_pmcgx",
-            64,
-            "ptr_pf2_pmcgx_t",
-            "#define DTR_T2_BLK 3",
-        ),
-        (
-            &g,
-            "trellis_k3_pmcgx",
-            192,
-            "ptr_pf4_t",
-            "#define DTR_T4_BLK 2",
-        ),
-        (
-            &g_gen,
-            "trellis_k3_pmcgx",
-            8,
-            "ptr_pf1_gen",
-            "#define DTR_GEN_BLK 2",
-        ),
+        (&g, k3, 8, "ptr_pf1_t", "DTR_T1_BLK 4"),
+        (&g, mx, 64, "ptr_pf2_pmcgx_t", "DTR_T2_BLK 3"),
+        (&g, k3, 192, "ptr_pf4_t", "DTR_T4_BLK 2"),
+        (&g_gen, k3, 8, "ptr_pf1_gen", "DTR_GEN_BLK 2"),
     ] {
         let steps = check(gr, f, rows, "pf_min_blocks=4,split_k=2");
         let pf = steps
@@ -165,11 +115,12 @@ fn picked_knobs_lower() {
             .find(|s| s.kernel.name() != "picked_trellis_group")
             .unwrap();
         assert_eq!(entry_of(pf), entry);
-        assert!(preamble(pf).contains(def), "{entry}: missing {def}");
+        let def = format!("#define {def}");
+        assert!(preamble(pf).contains(&def), "{entry}: missing {def}");
     }
 
-    let dev_pre = dev_with(plat.clone(), "trellis_k3_pmcgx", false, "split_k=2");
-    let plan_pre = lower(&g, 0, &[(Rows, 256)], &dev_pre).unwrap();
+    let dev_pre = dev_with(plat.clone(), k3, false, "split_k=2");
+    let plan_pre = low(&g, 256, &dev_pre);
     assert!(
         plan_pre
             .steps
@@ -180,11 +131,7 @@ fn picked_knobs_lower() {
     // Half-width K2 and pmul1x-f16 forms skip split-K and keep ptr_k2_gen.
     for form in ["trellis_k2p5_pmcgx", "trellis_k3_pmul1x_f16"] {
         let ptr = ptr_steps(&plat, &g, form, 1, Compute::Bf16, "split_k=2");
-        assert_eq!(
-            (ptr.len(), entry_of(&ptr[0]).as_str()),
-            (1, "ptr_k2_gen"),
-            "{form}"
-        );
+        assert_eq!((ptr.len(), entry_of(&ptr[0])), (1, "ptr_k2_gen"), "{form}");
     }
 }
 
@@ -213,7 +160,7 @@ fn check_one(plat: &Platform, settings: &Settings, spec: Spec, rng: &mut Noise) 
     let args = case.inputs(m as usize, None, rng);
     let expected = fix.want(&graph, &args);
     let dev = dev_with(plat.clone(), form, bf16_out, specs);
-    let plan = lower(&graph, 0, &[(Rows, m)], &dev).unwrap();
+    let plan = low(&graph, m, &dev);
     let stages: Vec<_> = plan
         .steps
         .iter()
@@ -221,7 +168,7 @@ fn check_one(plat: &Platform, settings: &Settings, spec: Spec, rng: &mut Noise) 
         .collect();
     assert_eq!(stages.len(), 2, "{form}: expected split+reduce");
     assert_eq!(
-        (entry_of(stages[0]).as_str(), entry_of(stages[1]).as_str()),
+        (entry_of(stages[0]), entry_of(stages[1])),
         (want_entry, "ptr_split_reduce")
     );
     let got_f = fix.run(plan, settings, &args);
@@ -315,22 +262,14 @@ fn picked_auto_split_lower() {
 
     let up_auto = run(&sm120, &g_up, 1, "");
     assert_eq!(
-        (
-            up_auto.len(),
-            entry_of(&up_auto[0]).as_str(),
-            entry_of(&up_auto[1]).as_str()
-        ),
+        (up_auto.len(), entry_of(&up_auto[0]), entry_of(&up_auto[1])),
         (2, "ptr_k2_mul1_sk", "ptr_split_reduce")
     );
     assert_eq!(up_auto[0].kernel.sizes(), vec![8, 1024, 8192, 8]);
 
     let up_c2 = run(&sm120, &g_up, 2, "");
     assert_eq!(
-        (
-            up_c2.len(),
-            entry_of(&up_c2[0]).as_str(),
-            entry_of(&up_c2[1]).as_str()
-        ),
+        (up_c2.len(), entry_of(&up_c2[0]), entry_of(&up_c2[1])),
         (2, "ptr_k2_mul1_sk", "ptr_split_reduce")
     );
     assert!(up_c2[0].kernel.sizes()[3] >= 2);
@@ -342,10 +281,7 @@ fn picked_auto_split_lower() {
         (&sm120, &g_down, 1, ""),
     ] {
         let got = run(p, g, rows, s);
-        assert_eq!(
-            (got.len(), entry_of(&got[0]).as_str()),
-            (1, "ptr_k2_mul1_t")
-        );
+        assert_eq!((got.len(), entry_of(&got[0])), (1, "ptr_k2_mul1_t"));
     }
 }
 
@@ -357,16 +293,13 @@ fn picked_k2_smem_lower() {
         picked_trellis(dims, true, true, 0),
         picked_trellis(dims, false, true, 0),
     );
-    let pre_step = |g, form, rows, specs| {
+    let pre = |g, form, rows, specs| {
         let dev = dev_with(plat.clone(), form, false, specs)
             .with_compute(Compute::Bf16)
             .favoring("picked_trellis_prefill");
-        lower(g, 0, &[(Rows, rows)], &dev)
-            .unwrap()
-            .steps
-            .into_iter()
-            .find(|s| s.rule == "picked_trellis_prefill" && s.kernel.name().contains("picked_pre"))
-            .unwrap()
+        let plan = low(g, rows, &dev);
+        let step = pre_step(&plan);
+        (entry_of(step), step.kernel.needs().group_bytes)
     };
     let (k2, k3) = ("trellis_k2_mul1", "trellis_k3_mul1");
     for (g, f, rows, sp, want, smem) in [
@@ -392,11 +325,7 @@ fn picked_k2_smem_lower() {
         ),
         (&g_u, k2, 48, "", "ptr_pre8_gen", 25_600),
     ] {
-        let step = pre_step(g, f, rows, sp);
-        assert_eq!(
-            (entry_of(&step).as_str(), step.kernel.needs().group_bytes),
-            (want, smem)
-        );
+        assert_eq!(pre(g, f, rows, sp), (want, smem));
     }
 }
 
@@ -454,13 +383,11 @@ fn check_prefill(
         let dev = dev_with(plat.clone(), form, bf16_out, &format!("pre_bm={bm}"))
             .with_compute(Compute::Bf16)
             .favoring("picked_trellis_prefill");
-        let plan = lower(&graph, 0, &[(Rows, m as u64)], &dev).unwrap();
-        let pre = plan
-            .steps
-            .iter()
-            .find(|s| s.rule == "picked_trellis_prefill" && s.kernel.name().contains("picked_pre"))
-            .unwrap();
-        assert_eq!(entry_of(pre), format!("ptr_pre{nt}_{tag}_t{yb}"));
+        let plan = low(&graph, m as u64, &dev);
+        assert_eq!(
+            entry_of(pre_step(&plan)),
+            format!("ptr_pre{nt}_{tag}_t{yb}")
+        );
         let got_f = fix.run(plan, settings, &args);
         assert!(
             cosine_f32(&got_f, &want) >= 0.995,
@@ -489,11 +416,7 @@ fn picked_scoped_knobs() {
             let mut dev = b.clone();
             let spec = format!("{key},rows={r}..{r},chip={chip}");
             dev.knobs.parse(&spec).unwrap();
-            assert_eq!(
-                f(&lower(g, 0, &[(Rows, rows)], &dev).unwrap()),
-                hit,
-                "{spec}"
-            );
+            assert_eq!(f(&low(g, rows, &dev)), hit, "{spec}");
         }
     };
     let g = picked_trellis([128, 8, 2304, 1152], true, true, 0);
@@ -526,23 +449,14 @@ fn picked_scoped_knobs() {
             (512, "sm_120", false),
             (64, "sm_121", false),
         ],
-        &|p| {
-            preamble(
-                p.steps
-                    .iter()
-                    .find(|s| {
-                        s.rule == "picked_trellis_prefill" && s.kernel.name().contains("picked_pre")
-                    })
-                    .unwrap(),
-            )
-            .contains("#define DTR_T8_BLK 3")
-        },
+        &|p| preamble(pre_step(p)).contains("#define DTR_T8_BLK 3"),
     );
-    let g_dec = moe_graph(test_moe_spec([512, 10, 2560, 512], true), None);
-    let dec_base = Device::default()
-        .on(sm120("NVIDIA sm_120", 170, 1792e9))
-        .with_compute(Compute::Bf16)
-        .pinned(moe_pins("trellis_k3_pmcgx", false));
+    let g_dec = moe_graph(
+        moe_spec([512, 10, 2560, 512], [true, true], None, false),
+        None,
+    );
+    let dec_plat = sm120("NVIDIA sm_120", 170, 1792e9);
+    let dec_base = moe_dev(&dec_plat, Compute::Bf16, "trellis_k3_pmcgx", false);
     check_scope(
         &g_dec,
         &dec_base,
@@ -561,67 +475,26 @@ fn picked_scoped_knobs() {
     );
 }
 
-fn subst_rows(d: &mut DimExpr, n: u64) {
-    match d {
-        DimExpr::Dim(Rows) => *d = DimExpr::Const(n),
-        DimExpr::Dim(_) | DimExpr::Const(_) => {}
-        DimExpr::Mul(a, b) | DimExpr::Add(a, b) => {
-            subst_rows(a, n);
-            subst_rows(b, n);
-        }
-    }
-}
-
-fn freeze_rows(g: &mut Graph, n: u64) {
-    g.dims.retain(|d| d.name != Rows);
-    for d in g.nodes.iter_mut().flat_map(|x| &mut x.ty.shape.0).chain(
-        g.entries
-            .iter_mut()
-            .flat_map(|e| &mut e.inputs)
-            .flat_map(|p| &mut p.ty.shape.0),
-    ) {
-        subst_rows(d, n);
-    }
-}
-
-fn test_moe_spec([experts, top_k, hidden, ffn]: [usize; 4], signs: bool) -> MoeSpec {
-    MoeSpec {
-        experts,
-        top_k,
-        hidden,
-        ffn,
-        out_dim: hidden,
-        signs_in: signs,
-        signs_out: signs,
-        bf16_io: false,
-        bf16_w: false,
-        ..MoeSpec::default()
-    }
-}
-
 #[test]
 fn picked_mix_no_rows() {
     let plat = cuda_platform();
     // Fixed 64 mix rows (down.rows=256), no named Rows.
-    let mut g = moe_graph(test_moe_spec([8, 4, 256, 256], false), None);
-    freeze_rows(&mut g, 64);
+    let mut g = freeze_local_rows(
+        moe_graph(
+            moe_spec([8, 4, 256, 256], [false, false], None, false),
+            None,
+        ),
+        64,
+    );
+    g.dims.retain(|d| d.name != Rows);
     let lower_mix = |specs: &[&str]| {
-        let mut dev = Device::default()
-            .on(plat.clone())
-            .with_compute(Compute::Bf16)
-            .pinned(moe_pins("trellis_k3_pmcgx", false))
+        let mut dev = moe_dev(&plat, Compute::Bf16, "trellis_k3_pmcgx", false)
             .without("picked_trellis_moe_prefill")
             .favoring("picked_trellis_prefill");
         for s in specs {
             dev.knobs.parse(s).unwrap();
         }
-        let plan = lower(&g, 0, &[], &dev).unwrap();
-        let pre = plan
-            .steps
-            .iter()
-            .find(|s| s.rule == "picked_trellis_prefill" && s.kernel.name().contains("picked_pre"))
-            .expect("expected fused picked_trellis_prefill step");
-        entry_of(pre)
+        entry_of(pre_step(&lower(&g, 0, &[], &dev).unwrap()))
     };
     let base = lower_mix(&[]);
     assert!(base.contains("ptr_pre8_"), "default bm=64: {base}");

@@ -9,10 +9,11 @@ use tessera_graph::{
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, Load, named};
 use tessera_lower::{
-    Compute, Device, Limits, Pins, Plan, Platform, Recipe, Scoped, Settings, Source, Weight, lower,
+    Compute, Device, Limits, Pins, Plan, Platform, Recipe, Scoped, Settings, Source, Step, Weight,
+    lower,
 };
 use tessera_mem::trellis;
-use tessera_run::open;
+use tessera_run::{Run, open};
 use tessera_run_device::testing::runs;
 use tessera_testkit::Noise;
 use tessera_testkit::graphs::{linear, picked_trellis, push_node};
@@ -139,6 +140,68 @@ pub fn entries(plan: &Plan, keep: impl Fn(&str) -> bool) -> Vec<&'static str> {
     out
 }
 
+/// Lowers `g` at `rows` rows.
+#[allow(dead_code)]
+pub fn low(g: &Graph, rows: u64, dev: &Device) -> Plan {
+    lower(g, 0, &[(Rows, rows)], dev).unwrap()
+}
+
+/// Whether the text of fixed entry `want` contains `needle`.
+#[allow(dead_code)]
+pub fn has_def(plan: &Plan, want: &str, needle: &str) -> bool {
+    plan.steps.iter().any(|s| match s.kernel.source() {
+        Source::Fixed { entry, text, .. } if entry == want => {
+            text.0.iter().any(|t| t.contains(needle))
+        }
+        _ => false,
+    })
+}
+
+/// A `plat` device with `w` pinned to `fname`.
+#[allow(dead_code)]
+pub fn pinned(plat: &Platform, compute: Compute, fname: &str) -> Device {
+    Device::default()
+        .on(plat.clone())
+        .with_compute(compute)
+        .pinned(Pins::default().pin("w", named(fname).unwrap()))
+}
+
+/// The fixed entry of `step`.
+#[allow(dead_code)]
+pub fn entry_of(step: &Step) -> &'static str {
+    let Source::Fixed { entry, .. } = step.kernel.source() else {
+        panic!("{}: expected fixed source", step.kernel.name());
+    };
+    entry
+}
+
+/// The `picked_pre` step of the `picked_trellis_prefill` rule.
+#[allow(dead_code)]
+pub fn pre_step(plan: &Plan) -> &Step {
+    let pre =
+        |s: &&Step| s.rule == "picked_trellis_prefill" && s.kernel.name().contains("picked_pre");
+    plan.steps.iter().find(pre).expect("a picked_pre step")
+}
+
+/// Runs `inputs` and returns the first output.
+#[allow(dead_code)]
+pub fn first_out(runner: &mut dyn Run, inputs: &[Tensor]) -> Vec<f32> {
+    let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
+    let got = runner.run(&views).unwrap().remove(0);
+    got.floats().unwrap().to_vec()
+}
+
+/// Adds an F32 weight named `name` and its node.
+#[allow(dead_code)]
+pub fn push_weight(g: &mut Graph, name: &str, ty: TensorType) -> NodeId {
+    let idx = g.weights.len() as u32;
+    g.weights.push(tessera_graph::Weight {
+        path: vec![PathSeg::Field(name.into())],
+        ty: ty.clone(),
+    });
+    push_node(g, Op::Weight(idx), Vec::new(), ty)
+}
+
 /// Wraps node `at` in a layer region of its own.
 #[allow(dead_code)]
 pub fn scope_node(g: &mut Graph, at: NodeId) {
@@ -180,6 +243,20 @@ pub fn moe_pins(fname: &str, bf16: bool) -> Pins {
         (pins.activations, pins.outputs) = (BF16_FORM, BF16_FORM);
     }
     pins
+}
+
+/// A MoE device. `fname` may name `up+gate` forms.
+#[allow(dead_code)]
+pub fn moe_dev(plat: &Platform, compute: Compute, fname: &str, bf16: bool) -> Device {
+    let (up, gate) = fname.split_once('+').unwrap_or((fname, fname));
+    let mut pins = moe_pins(up, bf16);
+    if gate != up {
+        pins = pins.pin("w.gate", named(gate).unwrap());
+    }
+    Device::default()
+        .on(plat.clone())
+        .with_compute(compute)
+        .pinned(pins)
 }
 
 /// The shape of a gated MoE test graph.
@@ -238,6 +315,24 @@ impl MoeSpec {
             bf16_w: false,
             ..Self::default()
         }
+    }
+}
+
+/// A MoE spec. `dims` is experts, top-k, hidden, ffn.
+#[allow(dead_code)]
+pub fn moe_spec(dims: [usize; 4], signs: [bool; 2], softcap: Option<f32>, bf16: bool) -> MoeSpec {
+    MoeSpec {
+        experts: dims[0],
+        top_k: dims[1],
+        hidden: dims[2],
+        ffn: dims[3],
+        out_dim: dims[2],
+        signs_in: signs[0],
+        signs_out: signs[1],
+        softcap,
+        bf16_io: bf16,
+        bf16_w: bf16,
+        ..MoeSpec::default()
     }
 }
 
@@ -601,9 +696,7 @@ impl PickedFix {
         for (idx, w) in self.extra.iter().enumerate() {
             runner.load((idx + 1) as u32, w.view()).unwrap();
         }
-        let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
-        let got = runner.run(&views).unwrap().remove(0);
-        got.floats().unwrap().to_vec()
+        first_out(&mut *runner, inputs)
     }
 
     /// The interpreter output of `g`.
@@ -639,6 +732,16 @@ impl CancelFix {
         }
     }
 
+    /// BF16 activation pins, with BF16 outputs if `out_bf16`.
+    pub fn pins(out_bf16: bool) -> Pins {
+        let mut pins = moe_pins("trellis_k3_pmcgx", false);
+        pins.activations = BF16_FORM;
+        if out_bf16 {
+            pins.outputs = BF16_FORM;
+        }
+        pins
+    }
+
     /// Runs `m` rows of both experts, mixed by `wts`.
     pub fn run(
         &self,
@@ -663,9 +766,7 @@ impl CancelFix {
         if let Some(vals) = wts {
             inputs.push(Tensor::f32(vec![m, 2], vals.to_vec()));
         }
-        let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
-        let got = runner.run(&views).unwrap().remove(0);
-        got.floats().unwrap().to_vec()
+        first_out(&mut *runner, &inputs)
     }
 
     /// Down scales that cancel `raw`, and their channels.

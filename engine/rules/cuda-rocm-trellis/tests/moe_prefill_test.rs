@@ -3,7 +3,7 @@
 mod common;
 
 use common::{
-    MoeSpec, entries, fill_f32, gpu_platform, layer_scope, live_cuda, moe_graph, moe_pins,
+    MoeSpec, entries, fill_f32, gpu_platform, layer_scope, live_cuda, moe_dev, moe_graph,
     pack_cycled, sm120,
 };
 use tessera_cuda_rocm_trellis as _;
@@ -22,21 +22,9 @@ use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 
 type GpuCtx = (Settings, Platform);
 
-fn pf_device(plat: &Platform, fname: &str, bf16: bool, compute: Compute) -> Device {
-    let (up, gate) = fname.split_once('+').unwrap_or((fname, fname));
-    let mut pins = moe_pins(up, bf16);
-    if gate != up {
-        pins = pins.pin("w.gate", named(gate).unwrap());
-    }
-    Device::default()
-        .on(plat.clone())
-        .with_compute(compute)
-        .pinned(pins)
-}
-
 fn synth_device(fname: &str, bf16: bool, compute: Compute) -> (Platform, Device) {
     let plat = sm120("NVIDIA RTX 5090", 170, 1792e9);
-    (plat.clone(), pf_device(&plat, fname, bf16, compute))
+    (plat.clone(), moe_dev(&plat, compute, fname, bf16))
 }
 
 fn gb10_plat() -> Platform {
@@ -115,7 +103,7 @@ fn run_case(
     x_in: Option<Tensor>,
     seed: u64,
 ) -> (Vec<f32>, Vec<f32>) {
-    let dev = pf_device(&ctx.1, fname, spec.bf16_io, Compute::Bf16);
+    let dev = moe_dev(&ctx.1, Compute::Bf16, fname, spec.bf16_io);
     run_on(
         ctx,
         spec,
@@ -238,7 +226,7 @@ fn pf_select_rules() {
     let spec = MoeSpec::default();
     let g = moe_graph(spec, None);
     let pfor = |p: &Platform, g: &Graph, f: &str, r: u64, bf: bool, c: Compute| {
-        low(g, r, &pf_device(p, f, bf, c))
+        low(g, r, &moe_dev(p, c, f, bf))
     };
     let plan = low(&g, 128, &dev);
     assert_entries(
@@ -273,7 +261,7 @@ fn pf_select_rules() {
         },
         None,
     );
-    let mut d_f32 = pf_device(&plat, "trellis_mix_pmcgx", false, Compute::Exact);
+    let mut d_f32 = moe_dev(&plat, Compute::Exact, "trellis_mix_pmcgx", false);
     let p_f16 = low(&g_f32, 128, &d_f32);
     assert_entries("exact_f16", &p_f16, &["ptr_prep2_f16", "ptr_pre8_pmcgx_k2"]);
     let p_pm = pfor(
@@ -299,7 +287,7 @@ fn pf_select_rules() {
     for proj in ["up", "gate", "down"] {
         for bf16_io in [true, false] {
             let gs = moe_graph(MoeSpec { bf16_io, ..spec }, Some(proj));
-            let mut rec = pf_device(&plat, "trellis_k3_pmcgx", bf16_io, Compute::Bf16).recipe();
+            let mut rec = moe_dev(&plat, Compute::Bf16, "trellis_k3_pmcgx", bf16_io).recipe();
             rec.scoped.push(layer_scope(Compute::Exact));
             let ps = low(&gs, 128, &Device::default().on(plat.clone()).with(&rec));
             let es = entries(&ps, |_| true);
@@ -495,7 +483,7 @@ fn pf_cuda_parity() {
     assert_parity("dual_vs_single", &got_d, &got_s, 0.99999);
     let mut clamp = spec;
     clamp.clamp = Some(7.0);
-    let dev_k4 = pf_device(&ctx.1, "trellis_k4_pmcgx", true, Compute::Bf16);
+    let dev_k4 = moe_dev(&ctx.1, Compute::Bf16, "trellis_k4_pmcgx", true);
     assert!(has_rule(
         &low(&moe_graph(clamp, None), 128, &dev_k4),
         "picked_trellis_moe_prefill"
@@ -533,7 +521,7 @@ fn pf_cuda_exact_chain() {
         let mut spec = spec_dims(6, 3, 256, 256, 384);
         (spec.softcap, spec.bf16_io, spec.bf16_w) = (softcap, false, false);
         let go = |d, r| run_on(&ctx, spec, fname, &[], rt.clone(), None, 0xE7AC_0001, d, r);
-        let dev = pf_device(&ctx.1, fname, false, Compute::Exact);
+        let dev = moe_dev(&ctx.1, Compute::Exact, fname, false);
         let cdev = dev.clone().without("picked_trellis_prep2_f16");
         let grp = entries(&low(&moe_graph(spec, None), rows as u64, &cdev), |r| {
             r == "picked_trellis"
@@ -686,7 +674,7 @@ fn pf_one_slot() {
     ] {
         for f in fnames.split_whitespace() {
             let arm = |v: u8| {
-                let mut d = pf_device(&ctx.1, f, true, Compute::Bf16);
+                let mut d = moe_dev(&ctx.1, Compute::Bf16, f, true);
                 if rule == rp {
                     d = d.favoring(rule);
                 }
@@ -717,7 +705,7 @@ fn pf_fuse_and_swizzle() {
     );
     let g = mk(512, 512, 512);
     let pk = |p: &Platform, gr: &Graph, f: &str, r: u64, ks: &[&str]| {
-        let mut d = pf_device(p, f, true, Compute::Bf16);
+        let mut d = moe_dev(p, Compute::Bf16, f, true);
         for k in ks {
             let s = format!("picked_trellis_moe_prefill:{k}");
             d.knobs.parse(&s).unwrap();
