@@ -902,9 +902,24 @@ pub(super) fn route_overlap(g: &Graph, extra: u32, fit: &Fit) -> Graph {
     }
     shard_gathered_scales(g, &mut out, &mixes, Placement::Overlap { extra }, fit);
     let mut mix_ids: Vec<NodeId> = mixes.into_iter().map(|(id, _, _)| id).collect();
-    bal_ids.sort_by_key(|&(nid, _)| std::cmp::Reverse(nid.0));
-    for (ids_node, experts) in bal_ids {
-        let new = NodeId(ids_node.0 + 1);
+    let is_ov = |g: &Graph, j: usize, ids: NodeId| {
+        let n = &g.nodes[j];
+        n.op == Op::Select(Select::Gather)
+            && n.args.get(1).is_some_and(|&a| canon_ids(g, a) == ids)
+            && overlap_weight_of(g, n.args[0])
+                .is_some_and(|w| g.weights[w as usize].ty.placement == Placement::Overlap { extra })
+    };
+    let mut inserts: Vec<_> = bal_ids
+        .into_iter()
+        .map(|(ids, experts)| {
+            let at = (ids.0 as usize + 1..out.nodes.len())
+                .find(|&j| is_ov(&out, j, ids))
+                .map_or(ids.0 + 1, |j| j as u32);
+            (NodeId(at), ids, experts)
+        })
+        .collect();
+    inserts.sort_by_key(|&(at, _, _)| std::cmp::Reverse(at.0));
+    for (new, ids_node, experts) in inserts {
         let node = Node {
             op: Op::Select(Select::Balance { experts, extra }),
             args: vec![ids_node],
@@ -915,27 +930,17 @@ pub(super) fn route_overlap(g: &Graph, extra: u32, fit: &Fit) -> Graph {
             numerics: None,
         };
         open(&mut out, new, node);
-        for r in &mut out.regions {
-            if r.end.0 == new.0 + 1 && r.start < new {
-                r.end = new;
-            }
-        }
-        for m in &mut mix_ids {
-            if *m >= new {
-                m.0 += 1;
-            }
-        }
+        out.regions
+            .iter_mut()
+            .filter(|r| r.end.0 == new.0 + 1 && r.start < new)
+            .for_each(|r| r.end = new);
+        mix_ids
+            .iter_mut()
+            .filter(|m| **m >= new)
+            .for_each(|m| m.0 += 1);
         let mut last_read = 0u32;
         for j in new.0 as usize + 1..out.nodes.len() {
-            if out.nodes[j].op == Op::Select(Select::Gather)
-                && out.nodes[j]
-                    .args
-                    .get(1)
-                    .is_some_and(|&a| canon_ids(&out, a) == ids_node)
-                && overlap_weight_of(&out, out.nodes[j].args[0]).is_some_and(|w| {
-                    out.weights[w as usize].ty.placement == Placement::Overlap { extra }
-                })
-            {
+            if is_ov(&out, j, ids_node) {
                 out.nodes[j].args[1] = new;
                 last_read = j as u32;
             }

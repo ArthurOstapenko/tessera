@@ -416,3 +416,123 @@ fn overlap_part_windows() {
         assert!(ws.windows(3).all(|w| w[2].0 >= w[0].0 + w[0].1));
     }
 }
+
+#[test]
+fn overlap_balance_after_route() {
+    use tessera_graph::DimName::{Experts, Ffn, TopK};
+    use tessera_graph::{MoeShard, Select, shard_mode};
+
+    let mut g = Graph::new(vec![
+        Dim::bounded(Rows, 8),
+        Dim::fixed(Hidden, 16),
+        Dim::fixed(Experts, 16),
+        Dim::fixed(TopK, 2),
+        Dim::fixed(Ffn, 8),
+    ]);
+    g.weights.push(Weight {
+        path: vec![PathSeg::Field("down".into())],
+        ty: TensorType::new([Experts, Hidden, Ffn], DType::F32),
+    });
+    g.entries.push(Entry {
+        kind: EntryKind::Step,
+        inputs: vec![
+            Port {
+                role: Role::Tokens,
+                ty: TensorType::new([Rows, TopK, Ffn], DType::F32),
+            },
+            Port {
+                role: Role::Tokens,
+                ty: TensorType::new([Rows, Experts], DType::F32),
+            },
+        ],
+        outputs: Vec::new(),
+    });
+    let mut add = |op: Op, args: Vec<NodeId>, ty: TensorType| {
+        let num = op.reduces();
+        g.nodes.push(Node {
+            op,
+            args,
+            ty,
+            numerics: num.then(Numerics::default),
+        });
+        NodeId(g.nodes.len() as u32 - 1)
+    };
+    let h = add(
+        Op::Input { entry: 0, port: 0 },
+        vec![],
+        TensorType::new([Rows, TopK, Ffn], DType::F32),
+    );
+    let scores = add(
+        Op::Input { entry: 0, port: 1 },
+        vec![],
+        TensorType::new([Rows, Experts], DType::F32),
+    );
+    let w_down = add(
+        Op::Weight(0),
+        vec![],
+        TensorType::new([Experts, Hidden, Ffn], DType::F32),
+    );
+    let ids = add(
+        Op::Select(Select::TopK { k: TopK.into() }),
+        vec![scores],
+        TensorType::new([Rows, TopK], DType::U32),
+    );
+    let picked = add(
+        Op::Select(Select::Take),
+        vec![scores, ids],
+        TensorType::new([Rows, TopK], DType::F32),
+    );
+    let unit = add(
+        Op::Row(Row(vec![Stage::UnitSum])),
+        vec![picked],
+        TensorType::new([Rows, TopK], DType::F32),
+    );
+    let scaled = add(
+        Op::Row(Row(vec![Stage::Scale(2.5)])),
+        vec![unit],
+        TensorType::new([Rows, TopK], DType::F32),
+    );
+    let w_pick = add(
+        Op::Select(Select::Gather),
+        vec![w_down, ids],
+        TensorType::new([Rows, TopK, Hidden, Ffn], DType::F32),
+    );
+    let out_exp = add(
+        Op::Matmul,
+        vec![h, w_pick],
+        TensorType::new([Rows, TopK, Hidden], DType::F32),
+    );
+    let mixed = add(
+        Op::Mix(1),
+        vec![out_exp, scaled],
+        TensorType::new([Rows, Hidden], DType::F32),
+    );
+    g.entries[0].outputs.push(Output {
+        role: Role::Logits,
+        node: mixed,
+    });
+
+    let sharded = shard_mode(&g, &Parts::even(4), &|_, _, _, _| true, MoeShard::EpBal(2)).unwrap();
+    let scale_pos = sharded
+        .graph
+        .nodes
+        .iter()
+        .position(|n| n.op == Op::Row(Row(vec![Stage::Scale(2.5)])))
+        .expect("scale node");
+    let bal_pos = sharded
+        .graph
+        .nodes
+        .iter()
+        .position(|n| matches!(n.op, Op::Select(Select::Balance { .. })))
+        .expect("balance node");
+    let gather_pos = sharded
+        .graph
+        .nodes
+        .iter()
+        .position(|n| n.op == Op::Select(Select::Gather))
+        .expect("gather node");
+    assert!(
+        scale_pos < bal_pos && bal_pos < gather_pos,
+        "expected scale ({scale_pos}) < balance ({bal_pos}) < gather ({gather_pos})"
+    );
+}
