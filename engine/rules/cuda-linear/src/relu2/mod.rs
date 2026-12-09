@@ -225,12 +225,10 @@ fn pf_source(
 }
 
 fn pf_f16_smem(book: u32, k2: u32, extra: usize) -> usize {
-    let ww = if book != 0 && k2 != 0 {
-        256 * k2 as usize
-    } else {
-        2048
-    };
-    (2 * 8 * 512 + ww) * 4 + extra
+    let fast = book != 0 && k2 != 0;
+    let ww = if fast { 256 * k2 as usize } else { 2048 };
+    let ws = if fast && ww <= 2048 { 2 } else { 1 };
+    (2 * 8 * 512 + ws * ww) * 4 + extra
 }
 
 #[derive(Clone, Copy, Debug, Hash)]
@@ -558,7 +556,8 @@ fn pf_dn_entry(k: &Relu2PfDown) -> (&'static str, usize) {
         } else {
             "r2_pf_dn1_k2_f16"
         };
-        return (name, pf_f16_smem(k.dbook, k.dk2, 128));
+        let extra = usize::from(k.dbook == 0 || k.dk2 == 0) * 128;
+        return (name, pf_f16_smem(k.dbook, k.dk2, extra));
     }
     let full = k.d.bm == 128 && (k.flags & R2_DN_SPLIT_HALF) == 0;
     let (names, smems) = match (full, k.dual_ob) {

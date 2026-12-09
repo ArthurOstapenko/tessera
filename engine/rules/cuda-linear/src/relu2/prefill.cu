@@ -133,21 +133,38 @@ template <u32 K2> static __device__ __forceinline__ void r2p_pref_next(
     const u8*& base, u64 stride, bool has_nxt, u32 tid, bool aln, bool keep_l2, u32 pref[8]) {
     if (has_nxt) { base += stride; r2p_ld_w<K2>(base, tid, aln, keep_l2, pref); }
 }
-template <u32 NT> static __device__ __forceinline__ void r2p_cp_btab(
+template <u32 NT> static __device__ __forceinline__ void r2p_cp_btab_nc(
     u32* dst, const u32* src, u32 tid, u32 active_ti) {
     constexpr u32 PAD = (NT == 16u) ? 4u : 2u;
     u32 n_v4 = active_ti * (R2_PF_TILE >> 2u);
     u32 tot_v4 = ((active_ti + PAD - 1u) & ~(PAD - 1u)) * (R2_PF_TILE >> 2u);
     for (u32 i = tid; i < tot_v4; i += 256u) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-        u32 sm = static_cast<u32>(__cvta_generic_to_shared(dst + (i << 2u))), sz = (i < n_v4) ? 16u : 0u;
+        u32* p = dst + (i << 2u); asm volatile("" : "+l"(p));
+        u32 sm = static_cast<u32>(__cvta_generic_to_shared(p)), sz = (i < n_v4) ? 16u : 0u;
         asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(sm), "l"(src + (i << 2u)), "r"(sz));
 #else
         matmul::cp16(dst + (i << 2u), src + (i << 2u), i < n_v4);
 #endif
     }
-    matmul::cp_commit();
 }
+template <u32 NT> static __device__ __forceinline__ void r2p_cp_btab(
+    u32* dst, const u32* src, u32 tid, u32 active_ti) { r2p_cp_btab_nc<NT>(dst, src, tid, active_ti); matmul::cp_commit(); }
+#if !R2_PF_MX8 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+template <u32 K2> static __device__ __forceinline__ void r2p_cp_w(u32* dst, const u8* blk, u32 tid) {
+#pragma unroll
+    for (u32 c = 0u; c < trellis::blk_regs<K2> / 4u; c++) {
+        if (!trellis::blk_part<K2>(c, tid)) continue;
+        u32* p = dst + 1024u * c + (tid << 2u); asm volatile("" : "+l"(p));
+        asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" ::
+                     "r"(static_cast<u32>(__cvta_generic_to_shared(p))), "l"(blk + 4096u * c + (tid << 4u)));
+    }
+}
+template <u32 K2, u32 NT> static __device__ __forceinline__ void r2p_cp_bw(
+    u32* bd, u32* wd, const u32* xs, const u8* wb, u32 tid, u32 active_ti) {
+    r2p_cp_btab_nc<NT>(bd, xs, tid, active_ti); r2p_cp_w<K2>(wd, wb, tid); matmul::cp_commit();
+}
+#endif
 template <u32 NT> static __device__ __forceinline__ void r2p_step_btab(
     u32* dst, const u32*& slot, u64 c_step, bool has_nxt, u32 tid, u32 active_ti) {
     if (has_nxt) { slot += c_step; r2p_cp_btab<NT>(dst, slot, tid, active_ti); matmul::cp_wait1(); }
@@ -213,11 +230,28 @@ static __device__ void r2p_dispatch(u32 k2, u32 book, A&&... a) {
     else r2p_dispatch_b<Run, trellis::BOOK_MCG>(k2, static_cast<A&&>(a)...);
 #endif
 }
+#if !R2_PF_MX8 && defined(R2_PF_K2_BOOK) && defined(R2_PF_K2_BITS)
+static constexpr bool R2P_F16_WDB = true;
+#else
+static constexpr bool R2P_F16_WDB = false;
+#endif
 template <u32 WW, u32 NT> struct r2p_k_smem {
     static constexpr u32 BS = (R2_PF_MX8 && NT == 8u) ? 3u : 2u;
-    static constexpr u32 WS = (R2_PF_MX8 && NT == 8u) ? 2u : 1u;
+    static constexpr u32 WS = (NT == 8u && (R2_PF_MX8 || (R2P_F16_WDB && WW <= 2048u))) ? 2u : 1u;
     u32 btab[BS][NT * R2_PF_TILE]; u32 wtiles[WS][WW];
 };
+#if !R2_PF_MX8 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+template <u32 K2, u32 BOOK, u32 WW, u32 NT> static __device__ __forceinline__ void r2p_cp_loop_1(
+    r2p_k_smem<WW, NT>& ksm, const u32* xs, u64 xs_step, const u8* wb, u64 wb_step, u32 nblk,
+    u32 tid, u32 j, u32 lane, u32 active_ti, const trellis::word_map& wm, float acc[NT][4]) {
+    if (nblk > 0u) r2p_cp_bw<K2, NT>(ksm.btab[0], ksm.wtiles[0], xs, wb, tid, active_ti);
+    for (u32 b = 0u; b < nblk; b++) {
+        u32 st = b & 1u; matmul::cp_wait0(); prim::block_sync();
+        if (b + 1u < nblk) { xs += xs_step; wb += wb_step; r2p_cp_bw<K2, NT>(ksm.btab[st ^ 1u], ksm.wtiles[st ^ 1u], xs, wb, tid, active_ti); }
+        r2p_run_mma<K2, BOOK, NT>(ksm.wtiles[st], ksm.btab[st], j, lane, active_ti, wm, acc);
+    }
+}
+#endif
 template <u32 NT> struct r2p_k_smem<0u, NT> {
     static constexpr u32 BS = 2u; static constexpr u32 WS = 0u;
     u32 btab[2][NT * R2_PF_TILE];
@@ -363,28 +397,28 @@ template <u32 K2, u32 BOOK, u32 WW, u32 NT> static __device__ __forceinline__ vo
     } else
 #endif
     {
-        trellis::word_map wm = trellis::book_map<K2, BOOK, R2_PF_MX8 != 0>(lane); u32 pref[8];
+        trellis::word_map wm = trellis::book_map<K2, BOOK, R2_PF_MX8 != 0>(lane);
         const u32* xslot = pt.xslot;
-        r2p_cp_btab<NT>(sm.k.btab[0], xslot, tid, pt.active_ti);
-        r2p_ld_w<K2>(u_base, tid, u_aln, pt.keep_l2, pref);
-        if constexpr (WS == 2u) trellis::blk_store_k2<K2>(pref, tid, sm.k.wtiles[0]);
-        for (u32 blk = 0u, bs = 0u; blk < nblk; blk++) {
-            u32 bs_nxt = (BS == 3u) ? ((bs + 1u == 3u) ? 0u : (bs + 1u)) : (bs ^ 1u);
-            u32* wt0 = (WS == 2u && (blk & 1u)) ? sm.k.wtiles[1] : sm.k.wtiles[0];
-            bool has_nxt = (blk + 1u < nblk);
-            if constexpr (WS == 1u) {
-                trellis::blk_store_k2<K2>(pref, tid, wt0);
-                r2p_pref_next<K2>(u_base, u_stride, has_nxt, tid, u_aln, pt.keep_l2, pref);
+#if !R2_PF_MX8 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        if constexpr (WS == 2u) { if (u_aln) { r2p_cp_loop_1<K2, BOOK, WW, NT>(sm.k, xslot, STRIDE, u_base, u_stride, nblk, tid, j, lane, pt.active_ti, wm, acc); goto up_done; } }
+#endif
+        {
+            u32 pref[8]; r2p_cp_btab<NT>(sm.k.btab[0], xslot, tid, pt.active_ti); r2p_ld_w<K2>(u_base, tid, u_aln, pt.keep_l2, pref);
+            if constexpr (WS == 2u) trellis::blk_store_k2<K2>(pref, tid, sm.k.wtiles[0]);
+            for (u32 blk = 0u, bs = 0u; blk < nblk; blk++) {
+                u32 bs_nxt = (BS == 3u) ? ((bs + 1u == 3u) ? 0u : (bs + 1u)) : (bs ^ 1u);
+                u32* wt0 = (WS == 2u && (blk & 1u)) ? sm.k.wtiles[1] : sm.k.wtiles[0]; bool has_nxt = (blk + 1u < nblk);
+                if constexpr (WS == 1u) { trellis::blk_store_k2<K2>(pref, tid, wt0); r2p_pref_next<K2>(u_base, u_stride, has_nxt, tid, u_aln, pt.keep_l2, pref); }
+                r2p_step_btab<NT>(sm.k.btab[bs_nxt], xslot, STRIDE, has_nxt, tid, pt.active_ti);
+                if constexpr (WS == 2u) r2p_pref_next<K2>(u_base, u_stride, has_nxt, tid, u_aln, pt.keep_l2, pref);
+                r2p_run_mma<K2, BOOK, NT>(wt0, sm.k.btab[bs], j, lane, pt.active_ti, wm, acc);
+                if (has_nxt) { if constexpr (WS == 2u) trellis::blk_store_k2<K2>(pref, tid, (blk & 1u) ? sm.k.wtiles[0] : sm.k.wtiles[1]); else prim::block_sync(); }
+                bs = bs_nxt;
             }
-            r2p_step_btab<NT>(sm.k.btab[bs_nxt], xslot, STRIDE, has_nxt, tid, pt.active_ti);
-            if constexpr (WS == 2u) r2p_pref_next<K2>(u_base, u_stride, has_nxt, tid, u_aln, pt.keep_l2, pref);
-            r2p_run_mma<K2, BOOK, NT>(wt0, sm.k.btab[bs], j, lane, pt.active_ti, wm, acc);
-            if (has_nxt) {
-                if constexpr (WS == 2u) trellis::blk_store_k2<K2>(pref, tid, (blk & 1u) ? sm.k.wtiles[0] : sm.k.wtiles[1]);
-                else prim::block_sync();
-            }
-            bs = bs_nxt;
         }
+#if !R2_PF_MX8 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    up_done:;
+#endif
     }
     trellis::scale_acc<BOOK, NT>(acc);
     prim::block_sync();
@@ -487,31 +521,33 @@ struct r2_pf_dn_tile {
     u32 ob0, t, half, b, raw, nr, active_ti, ek; bool has1, keep_l2;
     const u8* mat; const u32* rids;
 };
+template <bool DUAL, u32 NT> static __device__ __forceinline__ bool r2p_dn_loc(
+    const u32* meta, u32 rows, u32 n, u32 count, u32 flags, u32& ob0, bool& has1,
+    u32& t, u32& half, const u32*& td, u32& nr, const u32*& rids) {
+    bool split = (flags & R2_DN_SPLIT_HALF) != 0u; u32 n_ob = n >> 7u, across = DUAL ? ((n_ob + 1u) >> 1u) : n_ob;
+    u32 num_t = meta[0], num_ht = split ? (num_t << 1u) : num_t;
+    if (blockIdx.x >= across || blockIdx.y >= num_ht) return false; u32 bx = blockIdx.x, ht = blockIdx.y;
+#if R2_PF_DN_SWIZZLE > 0
+    matmul::swizzle(across, num_ht, blockIdx.x, blockIdx.y, bx, ht, u32(R2_PF_DN_SWIZZLE));
+#endif
+    ob0 = DUAL ? (bx << 1u) : bx; has1 = DUAL && ((ob0 + 1u) < n_ob);
+    t = split ? (ht >> 1u) : ht; half = split ? (ht & 1u) : 0u;
+    u32 tile_bm = split ? (NT * 16u) : (NT * 8u), max_t = min(rows, (rows / tile_bm) + count + 1u);
+    td = meta + 1u + 3u * t; u32 row_off = half * (NT * 8u);
+    if (td[2] <= row_off) return false;
+    nr = min(NT * 8u, td[2] - row_off); rids = meta + 1u + 3u * max_t + td[1] + row_off;
+    return true;
+}
 template <bool DUAL, u32 NT> static __device__ __forceinline__ u32 r2p_dn_start(
     const u32* meta, const u8* down_w, u32 rows, u32 n, u32 ffn, u32 count, u32 first, u32 dk2,
     u32 flags, r2_pf_dn_tile& pt) {
-    bool split = (flags & R2_DN_SPLIT_HALF) != 0u; u32 n_ob = n >> 7u, across = DUAL ? ((n_ob + 1u) >> 1u) : n_ob;
-    u32 num_t = meta[0], num_ht = split ? (num_t << 1u) : num_t;
-    if (blockIdx.x >= across || blockIdx.y >= num_ht) return 0u; u32 bx, ht;
-#if R2_PF_DN_SWIZZLE > 0
-    matmul::swizzle(across, num_ht, blockIdx.x, blockIdx.y, bx, ht, u32(R2_PF_DN_SWIZZLE));
-#else
-    bx = blockIdx.x; ht = blockIdx.y;
-#endif
-    pt.ob0 = DUAL ? (bx << 1u) : bx; pt.has1 = DUAL && ((pt.ob0 + 1u) < n_ob);
-    pt.t = split ? (ht >> 1u) : ht; pt.half = split ? (ht & 1u) : 0u;
-    u32 tile_bm = split ? (NT * 16u) : (NT * 8u); u32 max_t = min(rows, (rows / tile_bm) + count + 1u);
-    const u32* td = meta + 1u + 3u * pt.t; pt.b = td[0]; u32 off = td[1]; u32 tile_nr = td[2];
-    u32 row_off = pt.half * (NT * 8u);
-    if (tile_nr <= row_off) return 0u; pt.nr = min(NT * 8u, tile_nr - row_off);
-    pt.rids = meta + 1u + 3u * max_t + off + row_off;
-    if (pt.b >= count) return ((flags & R2_SKIP_ZERO) != 0u) ? 0u : 1u; (void)first; pt.raw = pt.b;
+    const u32* td;
+    if (!r2p_dn_loc<DUAL, NT>(meta, rows, n, count, flags, pt.ob0, pt.has1, pt.t, pt.half, td, pt.nr, pt.rids)) return 0u;
+    pt.b = td[0]; if (pt.b >= count) return ((flags & R2_SKIP_ZERO) != 0u) ? 0u : 1u; (void)first; pt.raw = pt.b;
     pt.active_ti = (pt.nr + 7u) >> 3u;
-    pt.keep_l2 = (split && pt.half == 0u && tile_nr > (NT * 8u))
-                 || (pt.t + 1u < num_t && td[3] == pt.b);
-    if (dk2 != 0u && pt.ob0 == 0u && pt.half == 0u && (pt.t == 0u || td[-3] != pt.b)) {
-        trellis::note_hit(down_w, pt.b);
-    }
+    pt.keep_l2 = ((flags & R2_DN_SPLIT_HALF) != 0u && pt.half == 0u && td[2] > (NT * 8u))
+                 || (pt.t + 1u < meta[0] && td[3] == pt.b);
+    if (threadIdx.x == 0u && dk2 != 0u && pt.ob0 == 0u && pt.half == 0u && (pt.t == 0u || td[-3] != pt.b)) trellis::note_hit(down_w, pt.b);
     pt.mat = r2p_mat(down_w, n, ffn, dk2, pt.b, pt.ek);
     return 2u;
 }
@@ -528,18 +564,16 @@ template <bool DUAL, u32 NT> static __device__ __forceinline__ void r2p_dn_zero(
 }
 template <u32 WW, u32 NT> static __device__ __forceinline__ void r2p_dn_epi(
     const float acc[NT][4], const float* down_sv, const void* signs_out, void* out, u32 ob,
-    const r2_pf_dn_tile& pt, u32 n, u32 flags, bool sync0, u32 j, u32 lane, r2_pf_dn_smem<WW, NT>& sm) {
+    u32 raw, u32 nr, u32 n, u32 flags, bool sync0, u32 j, u32 lane, r2_pf_dn_smem<WW, NT>& sm) {
     u32 base_col = (ob << 7u) + (lane << 2u), col = (j << 4u) + (lane >> 2u), rc = (lane & 3u) << 1u;
-    bool out_bf16 = (flags & R2_OUT_BF16) != 0u;
-    float sc[4], sg[4];
-    trellis::load4(down_sv + u64(pt.raw) * n + base_col, sc);
+    bool out_bf16 = (flags & R2_OUT_BF16) != 0u; float sc[4], sg[4];
+    trellis::load4(down_sv + u64(raw) * n + base_col, sc);
     if ((flags & R2_HAS_SIGNS_OUT) != 0u) {
         trellis::load_e4_as(signs_out, base_col, (flags & R2_SIGNS_OUT_BF16) != 0u, sg);
         sc[0] *= sg[0]; sc[1] *= sg[1]; sc[2] *= sg[2]; sc[3] *= sg[3];
     }
-    for (u32 h = 0u; h < NT && (h << 3u) < pt.nr; h += 4u) {
-        u32 r_off = h << 3u, cnt = min(32u, pt.nr - r_off);
-        if (sync0 || h > 0u) prim::block_sync();
+    for (u32 h = 0u; h < NT && (h << 3u) < nr; h += 4u) {
+        u32 r_off = h << 3u, cnt = min(32u, nr - r_off); if (sync0 || h > 0u) prim::block_sync();
 #pragma unroll
         for (u32 dt = 0u; dt < 4u; dt++) {
             u32 lr = (dt << 3u) + rc;
@@ -549,27 +583,26 @@ template <u32 WW, u32 NT> static __device__ __forceinline__ void r2p_dn_epi(
         prim::block_sync();
 #pragma unroll 1
         for (u32 r = j; r < cnt; r += 8u) {
-            float v[4]; trellis::load4(&sm.e.out[r][lane << 2u], v);
-            trellis::wht128(v, trellis::INV_SQRT128);
-            float4 o = make_float4(v[0] * sc[0], v[1] * sc[1], v[2] * sc[2], v[3] * sc[3]);
-            r2p_store4(out, u64(sm.e.rids[r_off + r]) * n + base_col, out_bf16, o);
+            float v[4]; trellis::load4(&sm.e.out[r][lane << 2u], v); trellis::wht128(v, trellis::INV_SQRT128);
+            r2p_store4(out, u64(sm.e.rids[r_off + r]) * n + base_col, out_bf16,
+                       make_float4(v[0] * sc[0], v[1] * sc[1], v[2] * sc[2], v[3] * sc[3]));
         }
     }
 }
-template <u32 WW, u32 NT> static __device__ __forceinline__ void r2p_dn_flush(
-    float acc0[NT][4], float (*acc1)[4], bool do_second, const float* down_sv,
-    const void* signs_out, void* out, u32 n, u32 flags, u32 tid, u32 j, u32 lane,
-    const r2_pf_dn_tile& pt, r2_pf_dn_smem<WW, NT>& sm) {
-    prim::block_sync();
-    if (tid < pt.nr) sm.e.rids[tid] = pt.rids[tid];
-    r2p_dn_epi<WW, NT>(acc0, down_sv, signs_out, out, pt.ob0, pt, n, flags, false, j, lane, sm);
-    if (do_second && pt.has1) {
-        r2p_dn_epi<WW, NT>(acc1, down_sv, signs_out, out, pt.ob0 + 1u, pt, n, flags, true, j, lane, sm);
-    }
+template <bool DUAL, u32 WW, u32 NT> static __device__ __forceinline__ void r2p_dn_flush(
+    float acc0[NT][4], float (*acc1)[4], const u32* meta, const float* down_sv,
+    const void* signs_out, void* out, u32 rows, u32 n, u32 count, u32 flags, u32 tid, u32 j,
+    u32 lane, r2_pf_dn_smem<WW, NT>& sm) {
+    u32 ob0, t, half, nr; bool has1; const u32* td; const u32* rids;
+    r2p_dn_loc<DUAL, NT>(meta, rows, n, count, flags, ob0, has1, t, half, td, nr, rids);
+    prim::block_sync(); if (tid < nr) sm.e.rids[tid] = rids[tid];
+    r2p_dn_epi<WW, NT>(acc0, down_sv, signs_out, out, ob0, td[0], nr, n, flags, false, j, lane, sm);
+    if (DUAL && has1) r2p_dn_epi<WW, NT>(acc1, down_sv, signs_out, out, ob0 + 1u, td[0], nr, n, flags, true, j, lane, sm);
 }
 template <u32 K2, u32 BOOK, bool DUAL, u32 WW, u32 NT> static __device__ __forceinline__ void r2p_dn_body(
-    const float* down_pre_f, const u8* down_w, const float* down_sv, const void* signs_out,
-    void* out, u32 n, u32 ffn, u32 flags, const r2_pf_dn_tile& pt, r2_pf_dn_smem<WW, NT>& sm) {
+    const float* down_pre_f, const u32* meta, const u8* down_w, const float* down_sv,
+    const void* signs_out, void* out, u32 rows, u32 n, u32 ffn, u32 count, u32 flags,
+    const r2_pf_dn_tile& pt, r2_pf_dn_smem<WW, NT>& sm) {
     constexpr u32 TB = 16u * K2; constexpr u32 BS = r2p_k_smem<WW, NT>::BS;
     constexpr u32 WS = r2p_k_smem<WW, NT>::WS; constexpr u32 STRIDE = NT * R2_PF_TILE;
     u32 tid = threadIdx.x, j = tid >> 5u, lane = tid & 31u, chunks = ffn >> 7u;
@@ -611,58 +644,68 @@ template <u32 K2, u32 BOOK, bool DUAL, u32 WW, u32 NT> static __device__ __force
             else if constexpr (K2 == 4u) r2p_run_mma_k2_mul1_dual<NT>(wg0, wg1, has_nxt, pt.has1, pol, sm.k.btab[bst], lane, i0, i1, sh, pt.active_ti, raw0, raw1, acc0, acc1);
             else trellis::run_mma_k3_mul1_mx8<NT, true>(wg0, has_nxt, pol, sm.k.btab[bst], lane, wm, pt.active_ti, raw0, raw1, acc0);
         }
-        r2p_dn_flush<WW, NT>(acc0, DUAL ? acc1 : nullptr, DUAL, down_sv, signs_out, out, n, flags, tid, j, lane, pt, sm);
+        r2p_dn_flush<DUAL, WW, NT>(acc0, DUAL ? acc1 : nullptr, meta, down_sv, signs_out, out, rows, n, count, flags, tid, j, lane, sm);
         return;
     } else
 #endif
     {
-        trellis::word_map wm = trellis::book_map<K2, BOOK, R2_PF_MX8 != 0>(lane); u32 pref[8];
-        r2p_cp_btab<NT>(sm.k.btab[0], dslot, tid, pt.active_ti); r2p_ld_w<K2>(base0, tid, aln, pt.keep_l2, pref);
-        if constexpr (WS == 2u) trellis::blk_store_k2<K2>(pref, tid, sm.k.wtiles[0]); u32 bs = 0u;
+        trellis::word_map wm = trellis::book_map<K2, BOOK, R2_PF_MX8 != 0>(lane);
         float acc0[NT][4] = {}, acc1[DUAL ? NT : 1u][4] = {};
-        for (u32 c = 0u; c < chunks; c++) {
-            u32 bs_nxt = (BS == 3u) ? ((bs + 1u == 3u) ? 0u : (bs + 1u)) : (bs ^ 1u);
-            bool has_nxt = (c + 1u < chunks);
-            u32* wt0 = (!DUAL && WS == 2u && (c & 1u)) ? sm.k.wtiles[1] : sm.k.wtiles[0];
-            if constexpr (WS == 1u) {
-                trellis::blk_store_k2<K2>(pref, tid, wt0);
-                if constexpr (!DUAL) r2p_pref_next<K2>(base0, stride, has_nxt, tid, aln, pt.keep_l2, pref);
-            }
-            r2p_step_btab<NT>(sm.k.btab[bs_nxt], dslot, c_step, has_nxt, tid, pt.active_ti);
-            if constexpr (DUAL) {
-                if (pt.has1) r2p_ld_w<K2>(base0 + ob_step, tid, aln, pt.keep_l2, pref);
-            } else if constexpr (WS == 2u) {
-                r2p_pref_next<K2>(base0, stride, has_nxt, tid, aln, pt.keep_l2, pref);
-            }
-            r2p_run_mma<K2, BOOK, NT>(wt0, sm.k.btab[bs], j, lane, pt.active_ti, wm, acc0);
-            if constexpr (DUAL) {
-                u32* wt1 = (WS == 2u) ? sm.k.wtiles[1] : sm.k.wtiles[0];
-                if (pt.has1) { if constexpr (WS == 1u) prim::block_sync(); trellis::blk_store_k2<K2>(pref, tid, wt1); prim::block_sync(); }
-                r2p_pref_next<K2>(base0, stride, has_nxt, tid, aln, pt.keep_l2, pref);
-                if (pt.has1) r2p_run_mma<K2, BOOK, NT>(wt1, sm.k.btab[bs], j, lane, pt.active_ti, wm, acc1);
-            }
-            if (has_nxt) {
-                if constexpr (WS == 2u) {
-                    if constexpr (DUAL) { if (!pt.has1) prim::block_sync(); }
-                    u32* dst_w = (!DUAL && (c & 1u) == 0u) ? sm.k.wtiles[1] : sm.k.wtiles[0];
-                    trellis::blk_store_k2<K2>(pref, tid, dst_w);
-                } else {
-                    prim::block_sync();
+#if !R2_PF_MX8 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        if constexpr (WS == 2u) { if (aln) {
+            if constexpr (!DUAL) r2p_cp_loop_1<K2, BOOK, WW, NT>(sm.k, dslot, c_step, base0, stride, chunks, tid, j, lane, pt.active_ti, wm, acc0);
+            else {
+                if (chunks > 0u) r2p_cp_bw<K2, NT>(sm.k.btab[0], sm.k.wtiles[0], dslot, base0, tid, pt.active_ti);
+                for (u32 c = 0u; c < chunks; c++) {
+                    u32 bs = c & 1u; bool has_nxt = (c + 1u < chunks); matmul::cp_wait0(); prim::block_sync();
+                    if (pt.has1) { r2p_cp_w<K2>(sm.k.wtiles[1], base0 + ob_step, tid); matmul::cp_commit(); }
+                    r2p_run_mma<K2, BOOK, NT>(sm.k.wtiles[0], sm.k.btab[bs], j, lane, pt.active_ti, wm, acc0);
+                    if (pt.has1) { matmul::cp_wait0(); prim::block_sync(); } else if (has_nxt) prim::block_sync();
+                    if (has_nxt) { dslot += c_step; base0 += stride; r2p_cp_bw<K2, NT>(sm.k.btab[bs ^ 1u], sm.k.wtiles[0], dslot, base0, tid, pt.active_ti); }
+                    if (pt.has1) r2p_run_mma<K2, BOOK, NT>(sm.k.wtiles[1], sm.k.btab[bs], j, lane, pt.active_ti, wm, acc1);
                 }
             }
-            bs = bs_nxt;
+            goto dn_done;
+        } }
+#endif
+        {
+            u32 pref[8]; r2p_cp_btab<NT>(sm.k.btab[0], dslot, tid, pt.active_ti); r2p_ld_w<K2>(base0, tid, aln, pt.keep_l2, pref);
+            if constexpr (WS == 2u) trellis::blk_store_k2<K2>(pref, tid, sm.k.wtiles[0]); u32 bs = 0u;
+            for (u32 c = 0u; c < chunks; c++) {
+                u32 bs_nxt = (BS == 3u) ? ((bs + 1u == 3u) ? 0u : (bs + 1u)) : (bs ^ 1u); bool has_nxt = (c + 1u < chunks);
+                u32* wt0 = (!DUAL && WS == 2u && (c & 1u)) ? sm.k.wtiles[1] : sm.k.wtiles[0];
+                if constexpr (WS == 1u) { trellis::blk_store_k2<K2>(pref, tid, wt0); if constexpr (!DUAL) r2p_pref_next<K2>(base0, stride, has_nxt, tid, aln, pt.keep_l2, pref); }
+                r2p_step_btab<NT>(sm.k.btab[bs_nxt], dslot, c_step, has_nxt, tid, pt.active_ti);
+                if constexpr (DUAL) { if (pt.has1) r2p_ld_w<K2>(base0 + ob_step, tid, aln, pt.keep_l2, pref); }
+                else if constexpr (WS == 2u) r2p_pref_next<K2>(base0, stride, has_nxt, tid, aln, pt.keep_l2, pref);
+                r2p_run_mma<K2, BOOK, NT>(wt0, sm.k.btab[bs], j, lane, pt.active_ti, wm, acc0);
+                if constexpr (DUAL) {
+                    u32* wt1 = (WS == 2u) ? sm.k.wtiles[1] : sm.k.wtiles[0];
+                    if (pt.has1) { if constexpr (WS == 1u) prim::block_sync(); trellis::blk_store_k2<K2>(pref, tid, wt1); prim::block_sync(); }
+                    r2p_pref_next<K2>(base0, stride, has_nxt, tid, aln, pt.keep_l2, pref);
+                    if (pt.has1) r2p_run_mma<K2, BOOK, NT>(wt1, sm.k.btab[bs], j, lane, pt.active_ti, wm, acc1);
+                }
+                if (has_nxt) {
+                    if constexpr (WS == 2u) { if constexpr (DUAL) { if (!pt.has1) prim::block_sync(); } trellis::blk_store_k2<K2>(pref, tid, (!DUAL && (c & 1u) == 0u) ? sm.k.wtiles[1] : sm.k.wtiles[0]); }
+                    else prim::block_sync();
+                }
+                bs = bs_nxt;
+            }
         }
+#if !R2_PF_MX8 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    dn_done:;
+#endif
         trellis::scale_acc<BOOK, NT>(acc0);
         if constexpr (DUAL) { if (pt.has1) trellis::scale_acc<BOOK, NT>(acc1); }
-        r2p_dn_flush<WW, NT>(acc0, DUAL ? acc1 : nullptr, DUAL, down_sv, signs_out, out, n, flags, tid, j, lane, pt, sm);
+        r2p_dn_flush<DUAL, WW, NT>(acc0, DUAL ? acc1 : nullptr, meta, down_sv, signs_out, out, rows, n, count, flags, tid, j, lane, sm);
     }
 }
 template <bool DUAL, u32 NT> struct r2_pf_dn_run {
     template <u32 K2, u32 BOOK> struct at {
-        static __device__ __noinline__ void run(const float* down_pre_f, const u8* down_w, const float* down_sv,
-            const void* signs_out, void* out, u32 n, u32 ffn, u32 flags, const r2_pf_dn_tile& pt,
-            r2_pf_dn_smem<2048u, NT>& sm) {
-            r2p_dn_body<K2, BOOK, DUAL, 2048u, NT>(down_pre_f, down_w, down_sv, signs_out, out, n, ffn, flags, pt, sm);
+        static __device__ __noinline__ void run(const float* down_pre_f, const u32* meta, const u8* down_w,
+            const float* down_sv, const void* signs_out, void* out, u32 rows, u32 n, u32 ffn, u32 count,
+            u32 flags, const r2_pf_dn_tile& pt, r2_pf_dn_smem<2048u, NT>& sm) {
+            r2p_dn_body<K2, BOOK, DUAL, 2048u, NT>(down_pre_f, meta, down_w, down_sv, signs_out, out, rows, n, ffn, count, flags, pt, sm);
         }
     };
 };
@@ -681,14 +724,20 @@ template <bool DUAL, u32 NT> struct r2_pf_dn_run {
     if (status == 1u) { r2p_dn_zero<DUAL, NT>(pt, out, n, flags, sm.e.rids); return; }
 #define R2_PF_DN_FAST(NAME, K2, BOOK, DUAL, WW, NT)                                                \
     extern "C" __global__ __launch_bounds__(R2_THREADS, R2_PF_DN_BLK) void NAME(R2_PF_DN_ARGS) {   \
-        (void)dk2; (void)dbook; R2_PF_DN_PROLOGUE(DUAL, K2, WW, NT)                                \
-        r2p_dn_body<K2, BOOK, DUAL, WW, NT>(down_pre_f, down_w, down_sv, signs_out, out, n, ffn, flags, pt, sm); \
+        TESSERA_PDL(); (void)dk2; (void)dbook;                                                     \
+        if (blockIdx.y >= (meta[0] << (((flags & R2_DN_SPLIT_HALF) != 0u) ? 1u : 0u))) return;     \
+        r2_pf_dn_tile pt;                                                                          \
+        u32 status = r2p_dn_start<DUAL, NT>(meta, down_w, rows, n, ffn, count, first, K2, flags, pt); \
+        if (status == 0u) return;                                                                  \
+        __shared__ r2_pf_dn_smem<WW, NT> sm;                                                       \
+        if (status == 1u) { r2p_dn_zero<DUAL, NT>(pt, out, n, flags, sm.e.rids); return; }         \
+        r2p_dn_body<K2, BOOK, DUAL, WW, NT>(down_pre_f, meta, down_w, down_sv, signs_out, out, rows, n, ffn, count, flags, pt, sm); \
     }
 #define R2_PF_DN_GEN(NAME, DUAL, NT)                                                               \
     extern "C" __global__ __launch_bounds__(R2_THREADS, R2_PF_DN_BLK) void NAME(R2_PF_DN_ARGS) {   \
         R2_PF_DN_PROLOGUE(DUAL, dk2, 2048u, NT)                                                    \
-        r2p_dispatch<r2_pf_dn_run<DUAL, NT>::at>(pt.ek, dbook, down_pre_f, down_w, down_sv,        \
-                                                 signs_out, out, n, ffn, flags, pt, sm);           \
+        r2p_dispatch<r2_pf_dn_run<DUAL, NT>::at>(pt.ek, dbook, down_pre_f, meta, down_w, down_sv,  \
+                                                 signs_out, out, rows, n, ffn, count, flags, pt, sm); \
     }
 #if R2_PF_MX8
 #define R2_PF_DN_FAMILY(PRE, DUAL, NT)                                                             \
