@@ -18,6 +18,7 @@ const LANES: &str = include_str!("lanes.cu");
 tessera_registry::knob_table! {
     kernel "fast_stacked_wide" as WideTune;
     tiled64_min_rows = 17, knob 1..=4096;
+    tiled128_min_rows = 128, knob 64..=4096;
     min_blocks, knob 1..=16, unset;
     w64_min_blocks, knob 1..=16, unset;
 }
@@ -25,6 +26,7 @@ tessera_registry::knob_table! {
 tessera_registry::knob_table! {
     kernel "fast_stacked_lanes" as LanesTune;
     tiled64_min_rows = 32, knob 1..=4096;
+    tiled128_min_rows = 128, knob 64..=4096;
     lanes16_min_rows = 5, knob 1..=64;
     min_blocks, knob 1..=16, unset;
     tc_min_blocks, knob 1..=16, unset;
@@ -34,7 +36,7 @@ tessera_registry::knob_table! {
 tessera_device::device_module!(pub(crate) stacked_source, stacked_source_with = Cuda("stacked.kernel", STACKED, crate::LOCAL));
 tessera_device::device_module!(pub(crate) lanes_source, lanes_source_with = Cuda("lanes.kernel", LANES, crate::LOCAL));
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct RopeTail {
     width: usize,
     rot_stride: usize,
@@ -71,6 +73,7 @@ pub(crate) struct RopeTail {
             )),
             self.form.name(),
             self.i8g,
+            self.i8g64_bn,
             (self.x_bf16, self.y_bf16, self.o_bf16),
         ),
     )),
@@ -96,6 +99,7 @@ pub(crate) struct FastStacked {
     pub y_bf16: bool,
     pub o_bf16: bool,
     pub i8g: usize,
+    pub i8g64_bn: usize,
     pub form: &'static dyn Stored,
 }
 
@@ -144,9 +148,16 @@ fn stacked_accepts(k: &FastStacked, input: usize, form: &dyn Stored) -> bool {
 
 pub(crate) fn stacked_needs(k: &FastStacked) -> Needs {
     let xp = if k.x_bf16 { 1 } else { 2 };
+    let tiled_bytes = |bm: usize, bn: usize, sw: usize| {
+        let base = bm * 18 * 4 * xp + bn * sw * 2;
+        if k.x_bf16 { 2 * base } else { base }
+    };
     if k.tiled_64() {
-        let base = 64 * 18 * 4 * xp + 64 * 40 * 2;
-        let bytes = if k.x_bf16 { 2 * base } else { base };
+        let bytes = match k.i8g64_bn {
+            128 => 24 * 1024,
+            64 => 16 * 1024,
+            _ => tiled_bytes(64, 64, 40),
+        };
         return Needs {
             fp16_tile: true,
             ..cuda_needs(bytes)
@@ -156,11 +167,9 @@ pub(crate) fn stacked_needs(k: &FastStacked) -> Needs {
         return cuda_needs(if k.i8g == 64 { WARPS * 544 } else { 0 });
     }
     let group_bytes = if k.wide {
-        let base = 16 * 18 * 4 * xp + 32 * 34 * 2;
-        if k.x_bf16 { 2 * base } else { base }
+        tiled_bytes(16, 32, 34)
     } else if k.lanes_16() {
-        let base = 16 * 18 * 4 * xp + 32 * 40 * 2;
-        if k.x_bf16 { 2 * base } else { base }
+        tiled_bytes(16, 32, 40)
     } else {
         (xp * 2 * 16 * 36 + 4 * 8 * 36) * 4
     };
@@ -180,61 +189,55 @@ pub(crate) fn stacked_source_for(k: &FastStacked) -> Source {
         if k.i8g > 0 {
             defs.push(("ST_I8G", k.i8g));
         }
+        if k.i8g64_bn > 0 {
+            defs.push(("ST_I8G64_BN", k.i8g64_bn));
+        }
         defs
     };
-    match (k.wide, k.tiled_64(), k.lanes_tc(), k.lanes_16()) {
-        (true, true, _, _) => stacked_source_with(
-            "tessera_stacked_wide_64",
-            io_defs(extra("ST_WIDE64_BLK"), k.x_bf16, k.y_bf16, k.o_bf16),
-        ),
-        (false, true, _, _) => stacked_source_with(
-            "tessera_stacked_lanes_64",
-            io_defs(extra("ST_LANES64_BLK"), k.x_bf16, k.y_bf16, false),
-        ),
-        (true, false, _, _) => stacked_source_with(
-            "tessera_stacked_wide",
-            io_defs(extra("ST_WIDE_BLK"), k.x_bf16, k.y_bf16, k.o_bf16),
-        ),
-        (false, false, _, true) => stacked_source_with(
-            "tessera_stacked_lanes_16",
-            io_defs(extra("ST_WIDE_BLK"), k.x_bf16, k.y_bf16, false),
-        ),
-        (false, false, true, false) => lanes_source_with(
-            "tessera_stacked_lanes_tc",
-            io_defs(extra("ST_TC_BLK"), k.x_bf16, k.y_bf16, false),
-        ),
+    let (entry, blk, o_bf16, src) = match (k.wide, k.tiled_64(), k.lanes_tc(), k.lanes_16()) {
+        (true, true, _, _) => ("tessera_stacked_wide_64", "ST_WIDE64_BLK", k.o_bf16, true),
+        (false, true, _, _) => ("tessera_stacked_lanes_64", "ST_LANES64_BLK", false, true),
+        (true, false, _, _) => ("tessera_stacked_wide", "ST_WIDE_BLK", k.o_bf16, true),
+        (false, false, _, true) => ("tessera_stacked_lanes_16", "ST_WIDE_BLK", false, true),
+        (false, false, true, false) => ("tessera_stacked_lanes_tc", "ST_TC_BLK", false, false),
         (false, false, false, false) => {
-            let entry = if k.i8g > 0 {
-                match k.rows {
-                    1 => "tessera_stacked_lanes_r1",
-                    2 => "tessera_stacked_lanes_r2",
-                    3..=4 => "tessera_stacked_lanes_r4",
-                    _ => "tessera_stacked_lanes",
-                }
-            } else {
-                "tessera_stacked_lanes"
+            let e = match (k.i8g > 0, k.rows) {
+                (true, 1) => "tessera_stacked_lanes_r1",
+                (true, 2) => "tessera_stacked_lanes_r2",
+                (true, 3..=4) => "tessera_stacked_lanes_r4",
+                _ => "tessera_stacked_lanes",
             };
-            lanes_source_with(
-                entry,
-                io_defs(extra("ST_LANES_BLK"), k.x_bf16, k.y_bf16, false),
-            )
+            (e, "ST_LANES_BLK", false, false)
         }
+    };
+    let defs = io_defs(extra(blk), k.x_bf16, k.y_bf16, o_bf16);
+    if src {
+        stacked_source_with(entry, defs)
+    } else {
+        lanes_source_with(entry, defs)
     }
 }
 
 fn stacked_load(k: &FastStacked, _: usize) -> Option<Load> {
     let (tiled, tc, l16) = (k.tiled_64(), k.lanes_tc(), k.lanes_16());
-    let rtiles = k.rows.div_ceil(match (tiled, k.wide || tc || l16) {
-        (true, _) => 64,
-        (false, true) => 16,
-        (false, false) => 8,
+    let rtiles = k.rows.div_ceil(if tiled {
+        64
+    } else if k.wide || tc || l16 {
+        16
+    } else {
+        8
     });
     let r = k.rows.min(8);
     let (groups, group, trips, mut trip_ops, flight) = if tiled {
+        let (bn, bk) = if k.i8g64_bn > 0 {
+            (k.i8g64_bn, 64.0)
+        } else {
+            (64, 32.0)
+        };
         (
-            (k.n / 64) * k.batches * rtiles,
+            (k.n / bn) * k.batches * rtiles,
             THREADS,
-            k.k as f64 / 32.0,
+            k.k as f64 / bk,
             Ops::default(),
             1024.0,
         )
@@ -257,8 +260,11 @@ fn stacked_load(k: &FastStacked, _: usize) -> Option<Load> {
     } else {
         let (wb, xl, xb) = match 16usize.checked_div(k.i8g) {
             Some(sc) => {
-                let (xl, xb) = if k.x_bf16 { (1, 16) } else { (2, 32) };
-                (8 + sc, xl, xb)
+                if k.x_bf16 {
+                    (8 + sc, 1, 16)
+                } else {
+                    (8 + sc, 2, 32)
+                }
             }
             None => (16, 2, 32),
         };
@@ -271,16 +277,16 @@ fn stacked_load(k: &FastStacked, _: usize) -> Option<Load> {
         )
     };
     trip_ops.fresh = f64::from(u8::from(tiled || tc || k.i8g > 0));
-    let x_elem = if k.x_bf16 { 2 } else { 4 };
-    let o_elem = if k.o_bf16 { 2 } else { 4 };
-    let y_elem = if k.y_bf16 { 2 } else { 4 };
+    let elem = |bf16| if bf16 { 2 } else { 4 };
     let mut reads = vec![
         k.form.bytes(k.batches * rtiles * k.n * k.k) as f64,
-        (x_elem * k.batches * k.rows * k.k) as f64,
+        (elem(k.x_bf16) * k.batches * k.rows * k.k) as f64,
     ];
     if let Some(r) = k.rope {
-        reads.push((o_elem * k.batches * k.rows * r.width) as f64);
-        reads.push((4 * k.rows) as f64);
+        reads.extend([
+            (elem(k.o_bf16) * k.batches * k.rows * r.width) as f64,
+            (4 * k.rows) as f64,
+        ]);
     }
     Some(Load {
         threads: groups * group,
@@ -288,7 +294,7 @@ fn stacked_load(k: &FastStacked, _: usize) -> Option<Load> {
         trips,
         trip: trip_ops,
         reads,
-        written: (y_elem * k.len) as f64,
+        written: (elem(k.y_bf16) * k.len) as f64,
         flight,
         ..Load::default()
     })
@@ -297,9 +303,10 @@ fn stacked_load(k: &FastStacked, _: usize) -> Option<Load> {
 fn stacked_launches(k: &FastStacked, step: &Step) -> Vec<Launch> {
     let ([xb, xr], [ob, or]) = (k.x_stride, k.o_stride);
     let dims = [k.rows, k.n, k.k, k.block, k.first, k.step, xb, xr, ob, or];
+    let tile_n = if k.i8g64_bn > 0 { k.i8g64_bn } else { 64 };
     if k.wide {
         let (across, down, threads) = if k.wide_64() {
-            (k.n / 64, k.batches * k.rows.div_ceil(64), THREADS)
+            (k.n / tile_n, k.batches * k.rows.div_ceil(64), THREADS)
         } else {
             (
                 k.n / WIDE_COLS,
@@ -318,13 +325,8 @@ fn stacked_launches(k: &FastStacked, step: &Step) -> Vec<Launch> {
                 0,
                 0,
                 RopeTail {
-                    width: 0,
-                    rot_stride: 0,
-                    rot_off: 0,
-                    turned: 0,
-                    adjacent: false,
-                    rope_first: false,
                     theta: 1.0,
+                    ..RopeTail::default()
                 },
             ),
         };
@@ -347,17 +349,19 @@ fn stacked_launches(k: &FastStacked, step: &Step) -> Vec<Launch> {
             Arg::count(usize::from(r.adjacent)),
             Arg::value(&r.theta),
         ]);
-        let shape = Shape::Grid {
-            across,
-            down,
-            threads,
-        };
-        return vec![Launch { args, shape }];
+        return vec![Launch {
+            args,
+            shape: Shape::Grid {
+                across,
+                down,
+                threads,
+            },
+        }];
     }
     let tc = k.lanes_tc() || k.lanes_64() || k.lanes_16();
     let bn = k.batches * k.n;
     let (across, down, threads) = if k.lanes_64() {
-        (k.n / 64, k.batches * k.rows.div_ceil(64), THREADS)
+        (k.n / tile_n, k.batches * k.rows.div_ceil(64), THREADS)
     } else if k.lanes_16() {
         (
             k.n / WIDE_COLS,
@@ -369,16 +373,18 @@ fn stacked_launches(k: &FastStacked, step: &Step) -> Vec<Launch> {
     } else {
         (bn.div_ceil(WARPS), k.rows.div_ceil(8), THREADS)
     };
-    let shape = Shape::Grid {
-        across,
-        down,
-        threads,
-    };
     let mut args = vec![step.read(0), step.read(1), step.out()];
     args.extend((!tc).then(|| Arg::count(bn)));
     args.extend(k.lanes_64().then(|| Arg::count(k.batches)));
     args.extend(dims.map(Arg::count));
-    vec![Launch { args, shape }]
+    vec![Launch {
+        args,
+        shape: Shape::Grid {
+            across,
+            down,
+            threads,
+        },
+    }]
 }
 
 fn peel_input(tree: &Tree, x: T, batches: usize, rows: usize, k: usize) -> (T, [usize; 2]) {
@@ -426,25 +432,15 @@ fn peel_input(tree: &Tree, x: T, batches: usize, rows: usize, k: usize) -> (T, [
 
 /// Peels an optional single-reader last-axis slice from `t`.
 fn peel_rot_slice(tree: &Tree, t: T) -> Option<(T, usize, usize)> {
-    if tree.root(t) {
-        return None;
-    }
-    let n = tree.node(t);
-    let Term::Op(Op::View(View::Slice {
-        axis: 2,
-        start: off,
-        ..
-    })) = &n.term
-    else {
+    let n = (!tree.root(t)).then(|| tree.node(t))?;
+    let Term::Op(Op::View(View::Slice { axis: 2, start, .. })) = &n.term else {
         return None;
     };
     let parent = n.args[0];
-    if tree.node(parent).form.name() != n.form.name() {
-        return None;
-    }
-    let off = off.value(&tree.g.dims, &|d| tree.size(d))? as usize;
-    let stride = *tree.node(parent).shape.last()?;
-    Some((parent, off, stride))
+    (tree.node(parent).form.name() == n.form.name()).then(|| {
+        let off = start.value(&tree.g.dims, &|d| tree.size(d))? as usize;
+        Some((parent, off, *tree.node(parent).shape.last()?))
+    })?
 }
 
 /// Matches `concat(permute(matmul), rope)` or `concat(rope, permute(matmul))`.
@@ -454,23 +450,17 @@ fn match_rope_concat(tree: &Tree, at: T) -> Option<(T, RopeTail, T, T)> {
     if outer.term != Term::Op(Op::View(View::Concat)) || !plain(outer.form) {
         return None;
     }
-    let [a, b] = outer.args[..] else {
-        return None;
-    };
+    let [a, b] = outer.args[..] else { return None };
     let is_rope = |t: T| matches!(tree.node(t).term, Term::Stage(Stage::Rope { .. }));
     let (plain_t, rope_t, rope_first) = match (is_rope(a), is_rope(b)) {
         (false, true) => (a, b, false),
         (true, false) => (b, a, true),
         _ => return None,
     };
-    if tree.root(plain_t) || tree.root(rope_t) {
-        return None;
-    }
-    let perm = tree.node(plain_t);
-    let Term::Op(Op::View(View::Permute(order))) = &perm.term else {
-        return None;
-    };
-    if order[..] != [1, 0, 2] || !plain(perm.form) {
+    let perm = (!tree.root(plain_t) && !tree.root(rope_t)).then(|| tree.node(plain_t))?;
+    if !matches!(&perm.term, Term::Op(Op::View(View::Permute(o))) if o[..] == [1, 0, 2])
+        || !plain(perm.form)
+    {
         return None;
     }
     let mat = perm.args[0];
@@ -485,7 +475,7 @@ fn match_rope_concat(tree: &Tree, at: T) -> Option<(T, RopeTail, T, T)> {
             turned,
         }),
         &[rot_in, pos_t],
-        &[r_rows, r_heads, rope_w],
+        &[rr, rh, rw],
     ) = (&rope.term, rope.args.as_slice(), rope.shape.as_slice())
     else {
         return None;
@@ -493,20 +483,19 @@ fn match_rope_concat(tree: &Tree, at: T) -> Option<(T, RopeTail, T, T)> {
     let ok = plain(rope.form)
         && plain(tree.node(rot_in).form)
         && tree.node(pos_t).form.dtype() == DType::U32
-        && rope_w > 0
-        && rope_w.is_multiple_of(2)
-        && tree.elements(pos_t) == r_rows
-        && perm.shape[..2] == [r_rows, r_heads];
+        && rw > 0
+        && rw.is_multiple_of(2)
+        && tree.elements(pos_t) == rr
+        && perm.shape[..2] == [rr, rh];
     if !ok {
         return None;
     }
-    let (rot_src, rot_off, rot_stride) =
-        peel_rot_slice(tree, rot_in).unwrap_or((rot_in, 0, rope_w));
+    let (rot_src, rot_off, rot_stride) = peel_rot_slice(tree, rot_in).unwrap_or((rot_in, 0, rw));
     let tail = RopeTail {
-        width: rope_w,
+        width: rw,
         rot_stride,
         rot_off,
-        turned: turned.map_or(rope_w / 2, |t| t as usize),
+        turned: turned.map_or(rw / 2, |t| t as usize),
         adjacent: pairs == Pairs::Adjacent,
         rope_first,
         theta,
@@ -586,22 +575,17 @@ pub(crate) fn check_stacked(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, Str
         return Some(Err("reshaped weight is not 3D over 2D leaf".into()));
     };
     let form = tree.node(leaf).form;
+    let leaf_err = "stacked requires direct bf16 or int8_g leaf with matching width";
     let i8g = match form.name() {
         "bf16" => 0,
         "int8_g16" => 16,
         "q8_0" => 32,
         "int8_g64" => 64,
         "int8_g128" => 128,
-        _ => {
-            return Some(Err(
-                "stacked requires direct bf16 or int8_g leaf with matching width".into(),
-            ));
-        }
+        _ => return Some(Err(leaf_err.into())),
     };
     if !tree.leaf(leaf) || stored_w != width {
-        return Some(Err(
-            "stacked requires direct bf16 or int8_g leaf with matching width".into(),
-        ));
+        return Some(Err(leaf_err.into()));
     }
     let (block, first, step) = if i8g > 0 {
         if !width.is_multiple_of(i8g) {
@@ -618,21 +602,23 @@ pub(crate) fn check_stacked(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, Str
         }
         (b, f, width)
     };
-    let ok = if wide {
-        n > 0 && n.is_multiple_of(WIDE_COLS) && k > 0 && k.is_multiple_of(32)
-    } else {
-        n > 0 && k > 0 && k.is_multiple_of(8)
-    };
+    let ok = n > 0
+        && k > 0
+        && if wide {
+            n.is_multiple_of(WIDE_COLS) && k.is_multiple_of(32)
+        } else {
+            k.is_multiple_of(8)
+        };
     if !ok {
         return Some(Err(format!(
             "stacked shape n={n} k={k} wide={wide} unsupported"
         )));
     }
     let (rope, o_bf16, reads) = match rope_match {
-        Some((tail, rot, pos)) => (
-            Some(tail),
-            tree.node(rot).form.name() == "bf16",
-            vec![x, leaf, rot, pos],
+        Some((t, r, p)) => (
+            Some(t),
+            tree.node(r).form.name() == "bf16",
+            vec![x, leaf, r, p],
         ),
         None => (None, false, vec![x, leaf]),
     };
@@ -642,11 +628,20 @@ pub(crate) fn check_stacked(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, Str
         WideTune::at(&tree.knobs, target),
         LanesTune::at(&tree.knobs, target),
     );
-    let tiled64_min_rows = if wide {
-        w.tiled64_min_rows()
+    let (tiled64_min_rows, tiled128_min_rows) = if wide {
+        (w.tiled64_min_rows(), w.tiled128_min_rows())
     } else {
-        l.tiled64_min_rows()
+        (l.tiled64_min_rows(), l.tiled128_min_rows())
     };
+    let sm80 = tree
+        .chip
+        .strip_prefix("sm_")
+        .and_then(|s| {
+            s.trim_end_matches(|c: char| !c.is_ascii_digit())
+                .parse::<u32>()
+                .ok()
+        })
+        .is_some_and(|v| v >= 80);
     let mut k = FastStacked {
         len,
         batches,
@@ -667,8 +662,16 @@ pub(crate) fn check_stacked(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, Str
         y_bf16,
         o_bf16,
         i8g,
+        i8g64_bn: 0,
         form,
     };
+    if k.tiled_64() && i8g == 64 && x_bf16 && k.k.is_multiple_of(64) && sm80 {
+        k.i8g64_bn = if k.n.is_multiple_of(128) && rows >= tiled128_min_rows {
+            128
+        } else {
+            64
+        };
+    }
     k.min_blocks = match (wide, k.tiled_64(), k.lanes_tc() || k.lanes_16()) {
         (true, true, _) => w.w64_min_blocks().or_else(|| w.min_blocks()),
         (true, false, _) => w.min_blocks(),

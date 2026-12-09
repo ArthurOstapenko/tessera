@@ -30,6 +30,7 @@ fn stacked_kernel(rows: usize, n: usize, k: usize, wide: bool) -> FastStacked {
         y_bf16: false,
         o_bf16: false,
         i8g: 0,
+        i8g64_bn: 0,
         form: BF16_FORM,
     }
 }
