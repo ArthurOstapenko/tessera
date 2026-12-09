@@ -212,29 +212,34 @@ static inline void tm_decode_words(
         }
         wa = tm_decode_pair2<BOOK>(e0, e1);
         wb = tm_decode_pair2<BOOK>(e2, e3);
+    } else if constexpr (K == 4u) {
+        uint hi = (w0 << 20u) | (w1 >> 12u);
+        wa = tm_decode_quad<BOOK>(
+            hi >> 16u, extract_bits(hi, 12u, 16u), extract_bits(hi, 8u, 16u), w1 >> 16u, lut);
+        wb = tm_decode_quad<BOOK>(
+            extract_bits(w1, 12u, 16u), extract_bits(w1, 8u, 16u),
+            extract_bits(w1, 4u, 16u), w1 & 0xFFFFu, lut);
     } else {
         uint hi = (sh == 0u) ? w0 : ((w0 << sh) | (w1 >> rsh));
         uint lo = w1 << sh;
-        uint s0 = tm_extract<16u, 0u>(hi, lo);
-        uint s1 = tm_extract<16u, K>(hi, lo);
-        uint s2 = tm_extract<16u, 2u * K>(hi, lo);
-        uint s3 = tm_extract<16u, 3u * K>(hi, lo);
-        uint s4 = tm_extract<16u, 4u * K>(hi, lo);
-        uint s5 = tm_extract<16u, 5u * K>(hi, lo);
-        uint s6 = tm_extract<16u, 6u * K>(hi, lo);
-        uint s7 = tm_extract<16u, 7u * K>(hi, lo);
-        wa = tm_decode_quad<BOOK>(s0, s1, s2, s3, lut);
-        wb = tm_decode_quad<BOOK>(s4, s5, s6, s7, lut);
+        wa = tm_decode_quad<BOOK>(
+            tm_extract<16u, 0u>(hi, lo), tm_extract<16u, K>(hi, lo),
+            tm_extract<16u, 2u * K>(hi, lo), tm_extract<16u, 3u * K>(hi, lo), lut);
+        wb = tm_decode_quad<BOOK>(
+            tm_extract<16u, 4u * K>(hi, lo), tm_extract<16u, 5u * K>(hi, lo),
+            tm_extract<16u, 6u * K>(hi, lo), tm_extract<16u, 7u * K>(hi, lo), lut);
     }
 }
 
 // Decodes one SIMD-held tile word.
 template <uint K, uint BOOK>
-static inline void tm_decode_tile(uint raw, TmWordMap wm, thread half4 &wa, thread half4 &wb) {
+static inline void tm_decode_tile(
+    uint raw, TmWordMap wm, thread half4 &wa, thread half4 &wb,
+    const threadgroup ushort *lut = nullptr) {
     uint w0 = simd_shuffle(raw, wm.i0);
     uint w1 = (K == 4u) ? raw : simd_shuffle(raw, wm.i1);
     uint sh = (K == 4u) ? 20u : wm.sh;
-    tm_decode_words<K, BOOK>(w0, w1, sh, 32u - sh, 26u - sh, wa, wb);
+    tm_decode_words<K, BOOK>(w0, w1, sh, 32u - sh, 26u - sh, wa, wb, lut);
 }
 
 // Loads direct L1 bit window for PMCGX K=2 or K=3.
@@ -333,25 +338,18 @@ static inline float4 tm_get4(threadgroup const float *src) {
     return float4(src[0], src[1], src[2], src[3]);
 }
 
+static inline void tm_put_swiz(threadgroup half *dst, half4 v) {
+    dst[0] = v.x; dst[1] = v.y; dst[4] = v.z; dst[5] = v.w;
+}
+
 // Stages four input blocks per barrier, then streams their tiles.
 template <uint K, uint BOOK>
 static inline void tm_dec1_run(
-    device const float *x,
-    device const float *scale,
-    bool turned,
-    TmWalk walk,
-    TmWordMap wm,
-    uint simd,
-    uint lane,
-    threadgroup float xs[4][128],
-    thread float &acc0,
-    thread float &acc1) {
+    device const float *x, device const float *scale, bool turned, TmWalk walk, TmWordMap wm,
+    uint simd, uint lane, threadgroup half xs[4][128], thread float &acc0, thread float &acc1) {
     constexpr uint tw = 8u * K;
-    uint rr = lane & 3u;
-    // Each lane's four inputs per tile sit together.
-    uint put = ((lane >> 2u) << 4u) + ((lane & 1u) << 3u) + (lane & 2u);
-    uint sh = (K == 4u) ? 20u : wm.sh;
-    uint rsh = 32u - sh, rsh3 = 26u - sh;
+    uint rr = lane & 3u, put = ((lane >> 2u) << 4u) + ((lane & 1u) << 3u) + (lane & 2u);
+    uint sh = (K == 4u) ? 20u : wm.sh, rsh = 32u - sh, rsh3 = 26u - sh;
     uint i0 = wm.i0, i1 = wm.i1;
     device const uchar *gb = walk.at;
     for (uint c0 = 0u; c0 < walk.blocks; c0 += 4u) {
@@ -361,31 +359,30 @@ static inline void tm_dec1_run(
             uint col = ((c0 + simd) << 7u) + (lane << 2u);
             float4 v = *(device const float4 *)(x + col);
             if (turned) v = tm_turn_in(v, *(device const float4 *)(scale + col), lane);
-            threadgroup float *dst = &xs[simd][put];
-            dst[0] = v.x;
-            dst[1] = v.y;
-            dst[4] = v.z;
-            dst[5] = v.w;
+            tm_put_swiz(&xs[simd][put], half4(v));
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-
         for (uint b = 0u; b < nb; b++) {
-            // Each lane loads its own two ring words.
+            half2 h0 = half2(0.0h), h1 = half2(0.0h);
             device const uint *tiles = (device const uint *)gb;
             uint ra[8], rb[8];
+            #pragma unroll
             for (uint u = 0u; u < 8u; u++) {
                 uint at = (u * 8u + simd) * tw;
-                ra[u] = tiles[at + i0];
-                rb[u] = tiles[at + i1];
+                if constexpr (K == 4u) ra[u] = tiles[at + lane];
+                else { ra[u] = tiles[at + i0]; rb[u] = tiles[at + i1]; }
             }
+            #pragma unroll
             for (uint u = 0u; u < 8u; u++) {
                 half4 wa, wb;
-                tm_decode_words<K, BOOK>(ra[u], rb[u], sh, rsh, rsh3, wa, wb);
-                uint xb = u * 16u + (rr << 2u);
-                float4 xv = float4(*(threadgroup const packed_float4 *)&xs[b][xb]);
-                acc0 += dot(xv, float4(wa));
-                acc1 += dot(xv, float4(wb));
+                if constexpr (K == 4u) tm_decode_tile<4u, BOOK>(ra[u], wm, wa, wb);
+                else tm_decode_words<K, BOOK>(ra[u], rb[u], sh, rsh, rsh3, wa, wb);
+                half4 xv = *(threadgroup const half4 *)(&xs[b][u * 16u + (rr << 2u)]);
+                h0 = fma(xv.xy, wa.xy, fma(xv.zw, wa.zw, h0));
+                h1 = fma(xv.xy, wb.xy, fma(xv.zw, wb.zw, h1));
             }
+            acc0 += float(h0.x) + float(h0.y);
+            acc1 += float(h1.x) + float(h1.y);
             gb += walk.stride;
         }
     }
@@ -586,35 +583,19 @@ static inline void tm_dec_fma(
 // Barrier-free low-register decode for M in 1..=8.
 template <uint K, uint BOOK, uint M>
 static inline void tm_decM_swiz_body(
-    device const half4 *xh4,
-    device const uchar *w,
-    device const float *svh,
-    device float *out,
-    uint n,
-    uint k,
-    uint ks,
-    uint turned,
-    uint tg_x,
-    uint tid,
+    device const half4 *xh4, device const uchar *w, device const float *svh, device float *out,
+    uint n, uint k, uint ks, uint turned, uint tg_x, uint tid,
     threadgroup float os[M < 4u ? M : 4u][128],
     threadgroup ushort *mul1_lut = nullptr) {
     constexpr uint tb = 32u * K;
-    uint nblk = n >> 7u;
-    uint ob = tg_x % nblk;
-    uint p = tg_x / nblk;
+    uint nblk = n >> 7u, ob = tg_x % nblk, p = tg_x / nblk;
     if (ob >= nblk || p >= ks) return;
-    uint simd = tid >> 5u;
-    uint lane = tid & 31u;
-    uint cc = lane >> 2u;
-    uint rr = lane & 3u;
+    uint simd = tid >> 5u, lane = tid & 31u, cc = lane >> 2u, rr = lane & 3u;
     TmWalk walk = tm_walk<K>(w, n, k, ks, ob, p);
-    bool turn_out = (turned & 2u) != 0u;
-    bool scale_out = (turned & 4u) != 0u;
+    bool turn_out = (turned & 2u) != 0u, scale_out = (turned & 4u) != 0u;
     device const uchar *gb = walk.at;
     TmWordMap wm = tm_word_map<K, BOOK>(lane);
-    uint rsh = 32u - wm.sh;
-    uint lswap = lane ^ 1u;
-    uint pswap = ((lane + 31u) & 31u) ^ 1u;
+    uint rsh = 32u - wm.sh, lswap = lane ^ 1u, pswap = ((lane + 31u) & 31u) ^ 1u;
     if constexpr (BOOK == TM_BOOK_MUL1 && M == 8u) {
         if (mul1_lut) {
             #pragma unroll
@@ -625,18 +606,12 @@ static inline void tm_decM_swiz_body(
 
     float acc0[M], acc1[M];
     #pragma unroll
-    for (uint r = 0u; r < M; r++) {
-        acc0[r] = 0.0f;
-        acc1[r] = 0.0f;
-    }
+    for (uint r = 0u; r < M; r++) { acc0[r] = 0.0f; acc1[r] = 0.0f; }
 
     for (uint b = 0u; b < walk.blocks; b++) {
         half2 h0[M], h1[M];
         #pragma unroll
-        for (uint r = 0u; r < M; r++) {
-            h0[r] = half2(0.0h);
-            h1[r] = half2(0.0h);
-        }
+        for (uint r = 0u; r < M; r++) { h0[r] = half2(0.0h); h1[r] = half2(0.0h); }
         device const half4 *xb = xh4 + ulong((walk.first + b) * M) * 32u + rr;
         if constexpr (tm_is_pair(BOOK) && (K == 2u || K == 3u) && M <= 2u) {
             #pragma unroll
@@ -655,6 +630,20 @@ static inline void tm_decM_swiz_body(
                 half4 wa, wb;
                 tm_decode_pmcgx_hilo<2u, BOOK>(hi, lo, wa, wb);
                 tm_dec_fma<3u>(xb, u, wa, wb, h0, h1);
+            }
+        } else if constexpr (K == 4u) {
+            device const uint *tiles = (device const uint *)gb;
+            constexpr uint CHUNK = (M <= 4u) ? 8u : 4u;
+            for (uint u0 = 0u; u0 < 8u; u0 += CHUNK) {
+                uint rw[CHUNK];
+                #pragma unroll
+                for (uint j = 0u; j < CHUNK; j++) rw[j] = tiles[((u0 + j) * 8u + simd) * 32u + lane];
+                #pragma unroll
+                for (uint j = 0u; j < CHUNK; j++) {
+                    half4 wa, wb;
+                    tm_decode_tile<4u, BOOK>(rw[j], wm, wa, wb, mul1_lut);
+                    tm_dec_fma<M>(xb, u0 + j, wa, wb, h0, h1);
+                }
             }
         } else {
             for (uint u = 0u; u < 8u; u++) {
@@ -755,18 +744,8 @@ static inline void tm_pf_mma_step(
 // Dense prefill matmul with 8x8 half->f32 simdgroup MMA.
 template <uint K, uint BOOK, uint TM, bool HALF_IN>
 static inline void tm_pf_dense_body(
-    device const float *x,
-    device const uchar *w,
-    device const float *suh,
-    device const float *svh,
-    device float *out,
-    uint m,
-    uint n,
-    uint k,
-    uint turned,
-    uint tg_x,
-    uint tg_y,
-    uint tid,
+    device const float *x, device const uchar *w, device const float *suh, device const float *svh,
+    device float *out, uint m, uint n, uint k, uint turned, uint tg_x, uint tg_y, uint tid,
     threadgroup half xs[TM * 8u][TM_XS_STRIDE],
     threadgroup half ws[8][16 * TM_PF_WS_STRIDE]) {
     constexpr uint bm = TM * 8u;
@@ -817,8 +796,12 @@ static inline void tm_pf_dense_body(
 
         for (uint u = 0u; u < 8u; u++) {
             half4 wa, wb;
-            tm_decode_tile_direct<K, BOOK>(
-                gb + (u * 8u + simd) * tb, wm, rsh, lswap, pswap, wa, wb);
+            if constexpr (K == 4u) {
+                tm_decode_tile<4u, BOOK>(((device const uint *)gb)[(u * 8u + simd) * 32u + lane], wm, wa, wb);
+            } else {
+                tm_decode_tile_direct<K, BOOK>(
+                    gb + (u * 8u + simd) * tb, wm, rsh, lswap, pswap, wa, wb);
+            }
             tm_pf_mma_step<TM, TM_PF_WS_STRIDE, TM_XS_STRIDE>(
                 wown, wt0, wt1, wa, wb, &xs[0][0], u, acc);
         }

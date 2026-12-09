@@ -18,14 +18,14 @@ const SOURCE: &str = concat!(
     "\n",
     include_str!("trellis_metal_picked.metal")
 );
-pub(crate) const DEC_SMEM: usize = 4 * 128 * 4;
+pub(crate) const DEC_SMEM: usize = 4 * 128 * 2;
 const PF16_SMEM: usize = (16 * 132 + 8 * 16 * 18) * 2;
 const PF32_SMEM: usize = (32 * 132 + 8 * 16 * 18) * 2;
 const PF64_SMEM: usize = (64 * 132 + 8 * 16 * 18) * 2;
 const MAX_GROUP_EXPERTS: usize = 1024;
 const GROUP_SMEM: usize = (2 * (MAX_GROUP_EXPERTS + 1) + 18) * 4;
 const GRP_BM: usize = 4;
-const GRP_SMEM: usize = 8 * BLOCK * 4 + GRP_BM * 4;
+const GRP_SMEM: usize = 8 * BLOCK * 2 + GRP_BM * 4;
 pub(crate) const GUESS: f64 = 2.0e-11;
 /// The pmul1x-f16 book, decoded as integers and scaled once.
 const PMUL1X_F16: u32 = 3;

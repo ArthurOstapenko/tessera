@@ -24,17 +24,22 @@ static inline void tm_tx_put(threadgroup half *d, half4 wa, half4 wb) {
 // Decodes one chunk of group `cg` into shared weights.
 template <uint K, uint BOOK>
 static inline void tm_tx_decode(
-    device const uint *tiles, uint c, uint cg, threadgroup half *ws, uint wrt0,
-    uint sh, uint rsh, uint rsh3, uint i0, uint i1) {
+    device const uint *tiles, uint c, uint cg, uint lane, threadgroup half *ws, uint wrt0,
+    TmWordMap wm, uint sh, uint rsh, uint rsh3) {
     constexpr uint tw = 8u * K;
     constexpr uint steps = TM_TX_KC / 16u;
     #pragma unroll
     for (uint s = 0u; s < steps; s++) {
         uint at = ((c * steps + s) * 8u + cg * 2u) * tw;
         half4 wa0, wb0, wa1, wb1;
-        tm_decode_words<K, BOOK>(tiles[at + i0], tiles[at + i1], sh, rsh, rsh3, wa0, wb0);
-        tm_decode_words<K, BOOK>(
-            tiles[at + tw + i0], tiles[at + tw + i1], sh, rsh, rsh3, wa1, wb1);
+        if constexpr (K == 4u) {
+            tm_decode_tile<4u, BOOK>(tiles[at + lane], wm, wa0, wb0);
+            tm_decode_tile<4u, BOOK>(tiles[at + tw + lane], wm, wa1, wb1);
+        } else {
+            tm_decode_words<K, BOOK>(tiles[at + wm.i0], tiles[at + wm.i1], sh, rsh, rsh3, wa0, wb0);
+            tm_decode_words<K, BOOK>(
+                tiles[at + tw + wm.i0], tiles[at + tw + wm.i1], sh, rsh, rsh3, wa1, wb1);
+        }
         tm_tx_put(ws + s * 16u + wrt0, wa0, wb0);
         tm_tx_put(ws + 16u * TM_TX_WS + s * 16u + wrt0, wa1, wb1);
     }
@@ -69,7 +74,7 @@ static inline void tm_pickmix_tx_body(
     for (uint b = 0u; b < walk.blocks; b++) {
         for (uint c = 0u; c < 128u / TM_TX_KC; c++) {
             tm_tx_decode<K, BOOK>(
-                (device const uint *)gb, c, simd, ws, wrt0, sh, rsh, rsh3, wm.i0, wm.i1);
+                (device const uint *)gb, c, simd, lane, ws, wrt0, wm, sh, rsh, rsh3);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             TmTxDev ta((device half *)(xt + (b << 7u) + c * TM_TX_KC),
                        dextents<int32_t, 2>(TM_TX_KC, TM_TX_ROWS), array<int32_t, 2>({1, int(k)}));
