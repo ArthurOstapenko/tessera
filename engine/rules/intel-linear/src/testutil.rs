@@ -952,4 +952,11 @@ fn run_decode_cpu(dir: &std::path::Path, fmt: u32, kpf: u32, body: &str) -> Stri
 }
 
 mod gemv_harness;
+mod qsa_keys_gpu;
+mod qsa_keys_harness;
 pub use gemv_harness::{mxfp4_off, parity, xe2_gemv_dispatch};
+pub use qsa_keys_gpu::{intel_settings, keys_parity_ragged, keys_parity_whole};
+pub use qsa_keys_harness::{
+    emits_slm_tables, prepares_exlr8_keys, prepares_expand_short_context, prepares_ragged_keys,
+    prepares_split_mrope, prepares_whole_keys, runs_bf16_pinned, table_port_bits,
+};

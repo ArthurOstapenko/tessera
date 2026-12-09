@@ -5,6 +5,7 @@ mod conv;
 mod delta;
 mod gemv;
 mod mm;
+mod qsa_keys;
 
 #[cfg(any(test, feature = "testutil"))]
 pub mod testutil;

@@ -1,0 +1,308 @@
+// Intel Xe2 QSA pooled block keys with norm and rotary.
+
+#pragma OPENCL EXTENSION cl_intel_subgroups : enable
+
+#ifndef QK_THREADS
+#define QK_THREADS 256u
+#endif
+#define QK_SCALE_UP 0x5f800000u
+#define QK_SCALE_DN 0x1f800000u
+
+// Scalar key load, f32 or bf16.
+static inline float qk_ld1(global const uchar *base, ulong idx, uint bf16) {
+    if (bf16 != 0u) {
+        return as_float((uint)((global const ushort *)base)[idx] << 16u);
+    }
+    return ((global const float *)base)[idx];
+}
+
+// Kept row of one slot position.
+static inline ulong qk_row(
+    uint mode,
+    uint param,
+    uint shift,
+    uint mask,
+    global const uint *table,
+    uint slot,
+    uint pos) {
+    if (mode == 1u) {
+        uint page = table[slot * param + (pos >> shift)] & 0x3FFFFFFFu;
+        return (ulong)((page << shift) | (pos & mask));
+    }
+    if (mode == 2u) {
+        return (ulong)(slot * param + (pos % param));
+    }
+    if (mode == 3u) {
+        return (ulong)(pos * param + slot);
+    }
+    return (ulong)(slot * param + pos);
+}
+
+typedef struct qk_acc {
+    float hi;
+    float lo;
+    float hi_err;
+    float lo_err;
+} qk_acc;
+
+// Scaled TwoSum accumulation, matching the interpreter.
+static inline void qk_acc_add(__private qk_acc *acc, float val) {
+    if (val > -1.0f && val < 1.0f) {
+        float x = val * as_float(QK_SCALE_UP);
+        float t = acc->lo + x;
+        float bb = t - acc->lo;
+        acc->lo_err += (acc->lo - (t - bb)) + (x - bb);
+        acc->lo = t;
+    } else {
+        float x = val * as_float(QK_SCALE_DN);
+        float t = acc->hi + x;
+        if ((as_uint(t) & 0x7F800000u) != 0x7F800000u) {
+            float bb = t - acc->hi;
+            acc->hi_err += (acc->hi - (t - bb)) + (x - bb);
+        }
+        acc->hi = t;
+    }
+}
+
+// Mean of the pooled channels.
+static inline float qk_acc_done(__private qk_acc *acc, uint r) {
+    float rf = (float)r;
+    float up = (acc->hi / rf + acc->hi_err / rf) * as_float(QK_SCALE_UP);
+    float dn = (acc->lo / rf + acc->lo_err / rf) * as_float(QK_SCALE_DN);
+    return up + dn;
+}
+
+// Rotary angle of pair `j` at position `base`.
+static inline float qk_ang(
+    uint j,
+    uint base,
+    uint rotary,
+    float theta,
+    uint flags,
+    uint s0,
+    uint s1,
+    uint s2,
+    uint axes,
+    local const uint *mr) {
+    float pos = (float)base;
+    uint local_j = j;
+    uint denom = rotary;
+    if (((flags >> 4u) & 1u) != 0u) {
+        uint axis = 0u;
+        if (((flags >> 5u) & 1u) != 0u) {
+            uint rem = j % 3u;
+            if (rem == 1u && j < s1 * 3u) {
+                axis = 1u;
+            } else if (rem == 2u && j < s2 * 3u) {
+                axis = 2u;
+            }
+        } else if (j >= s0) {
+            if (j < s0 + s1) {
+                axis = 1u;
+                local_j = j - s0;
+                denom = s1 << 1u;
+            } else {
+                axis = 2u;
+                local_j = j - s0 - s1;
+                denom = s2 << 1u;
+            }
+        } else {
+            denom = s0 << 1u;
+        }
+        pos = (axis < axes) ? (float)mr[axis] : (float)base;
+    }
+    return pos * pow(theta, -((float)(local_j << 1u)) / (float)denom);
+}
+
+// Workgroup butterfly max, bit-identical to the serial scan.
+static inline void qk_grp_max_store(float m, local float *red) {
+    m = fmax(m, sub_group_shuffle_xor(m, 16u));
+    m = fmax(m, sub_group_shuffle_xor(m, 8u));
+    m = fmax(m, sub_group_shuffle_xor(m, 4u));
+    m = fmax(m, sub_group_shuffle_xor(m, 2u));
+    m = fmax(m, sub_group_shuffle_xor(m, 1u));
+    if (get_sub_group_local_id() == 0u) {
+        red[get_sub_group_id()] = m;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+}
+
+// Pool, normalize, rotate and write one block key.
+static inline void qk_emit(
+    uint inc,
+    global const uchar *k_buf,
+    global const uchar *kn_buf,
+    global float *out_buf,
+    ulong dst_base,
+    global const uint *table,
+    float theta,
+    float eps,
+    uint slot,
+    uint start,
+    uint dim,
+    uint compress,
+    uint rotary,
+    uint param,
+    uint shift,
+    uint mask,
+    uint flags,
+    global const uint *mrope_buf,
+    uint mrope_stride,
+    uint axes,
+    uint s0,
+    uint s1,
+    uint s2,
+    local float *pool,
+    local float *norm,
+    local uint *mr,
+    local float *ang,
+    local ulong *rows,
+    local ulong *dstt,
+    local float *red) {
+    uint tid = get_local_id(0);
+    uint mode = flags & 3u;
+    uint row_w = dim / compress;
+    uint k_bf = (flags >> 2u) & 1u;
+    uint n_bf = (flags >> 3u) & 1u;
+    // Block kept rows staged once, not per (d, o).
+    for (uint o = tid; o < compress; o += QK_THREADS) {
+        rows[o] = qk_row(mode, param, shift, mask, table, slot, start + o);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint d = tid; d < dim; d += QK_THREADS) {
+        qk_acc acc;
+        acc.hi = 0.0f;
+        acc.lo = 0.0f;
+        acc.hi_err = 0.0f;
+        acc.lo_err = 0.0f;
+        for (uint o = 0u; o < compress; ++o) {
+            qk_acc_add(&acc, qk_ld1(k_buf, rows[o] * dim + d, k_bf));
+        }
+        pool[d] = qk_acc_done(&acc, compress);
+    }
+    // Output element indices once, reusing the hoisted rows.
+    for (uint e = tid; e < dim; e += QK_THREADS) {
+        dstt[e] = (inc == 0u) ? dst_base + (ulong)e
+                              : rows[e / row_w] * (ulong)row_w + (e % row_w);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float m = 0.0f;
+    for (uint d = tid; d < dim; d += QK_THREADS) {
+        m = fmax(m, fabs(pool[d]));
+    }
+    qk_grp_max_store(m, red);
+    if (tid == 0u) {
+        float max_abs = red[0];
+        for (uint i = 1u; i < QK_THREADS / 32u; ++i) {
+            max_abs = fmax(max_abs, red[i]);
+        }
+        float guard = (eps > 0.0f) ? eps * rsqrt(eps) : 0.0f;
+        float sc = 1.0f;
+        if (isfinite(max_abs) && (max_abs > 1e10f || (max_abs > 0.0f && max_abs < 1e-10f))) {
+            sc = fmax(max_abs, guard);
+        }
+        float sq = 0.0f;
+        for (uint d = 0u; d < dim; ++d) {
+            float u = pool[d] / sc;
+            sq += u * u;
+        }
+        norm[0] = sc;
+        norm[1] = rsqrt(sq / (float)dim + (eps / sc) / sc);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float sc = norm[0];
+    float inv = norm[1];
+    for (uint d = tid; d < dim; d += QK_THREADS) {
+        float raw = pool[d];
+        float v = ((sc == 1.0f) ? raw : (raw / sc)) * inv * (1.0f + qk_ld1(kn_buf, d, n_bf));
+        pool[d] = v;
+    }
+    uint pairs = rotary >> 1u;
+    if (((flags >> 4u) & 1u) != 0u && tid < 3u && tid < axes) {
+        ulong mrow = (mrope_stride == 0u) ? rows[0] : (ulong)(slot * mrope_stride + start);
+        mr[tid] = mrope_buf[mrow * axes + tid];
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    // One rotary angle per pair, staged once.
+    for (uint j = tid; j < pairs; j += QK_THREADS) {
+        ang[j] = qk_ang(j, start, rotary, theta, flags, s0, s1, s2, axes, mr);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint j = tid; j < pairs; j += QK_THREADS) {
+        float sn = sin(ang[j]);
+        float cs = cos(ang[j]);
+        float a = pool[j];
+        float c = pool[j + pairs];
+        out_buf[dstt[j]] = a * cs - c * sn;
+        out_buf[dstt[j + pairs]] = a * sn + c * cs;
+    }
+    for (uint e = rotary + tid; e < dim; e += QK_THREADS) {
+        out_buf[dstt[e]] = pool[e];
+    }
+}
+
+// Whole-buffer keys, or one appended block key each live row.
+__attribute__((intel_reqd_sub_group_size(32)))
+kernel void qk_keys(
+    global const uchar *k_buf,
+    global const uchar *kn_buf,
+    global const uint *slots,
+    global const uint *positions,
+    global float *out_buf,
+    global const uint *page_table,
+    global const uint *mrope_buf,
+    float theta,
+    float eps,
+    uint jobs,
+    uint max_blocks,
+    uint live_keys,
+    uint dim,
+    uint compress,
+    uint rotary,
+    uint kept_param,
+    uint page_shift,
+    uint page_mask,
+    uint flags,
+    uint mrope_stride,
+    uint axes,
+    uint s0,
+    uint s1,
+    uint s2) {
+    local float qk_pool[QK_DIM];
+    local float qk_norm[2];
+    local uint qk_mr[3];
+    local float qk_ang[(QK_DIM + 1u) / 2u];
+    local ulong qk_rows[QK_DIM];
+    local ulong qk_dstt[QK_DIM];
+    local float qk_red[QK_THREADS / 32u];
+    uint inc = (flags >> 6u) & 1u;
+    uint slot = get_group_id(1);
+    uint blk = get_group_id(0);
+    uint row_w = dim / compress;
+    ulong base;
+    if (inc != 0u) {
+        uint g = get_group_id(0);
+        if (g >= jobs) {
+            return;
+        }
+        slot = slots[g];
+        blk = positions[g] / compress;
+        if (blk >= max_blocks || blk >= live_keys / compress) {
+            return;
+        }
+        base = qk_row(flags & 3u, kept_param, page_shift, page_mask, page_table, slot,
+                      blk * compress) * row_w;
+    } else {
+        if (blk >= live_keys / compress) {
+            for (uint e = get_local_id(0); e < dim; e += QK_THREADS) {
+                out_buf[((ulong)slot * max_blocks + blk) * dim + e] = 0.0f;
+            }
+            return;
+        }
+        base = ((ulong)slot * max_blocks + blk) * dim;
+    }
+    qk_emit(inc, k_buf, kn_buf, out_buf, base, page_table, theta, eps, slot,
+            blk * compress, dim, compress, rotary, kept_param, page_shift, page_mask,
+            flags, mrope_buf, mrope_stride, axes, s0, s1, s2, qk_pool, qk_norm, qk_mr,
+            qk_ang, qk_rows, qk_dstt, qk_red);
+}
