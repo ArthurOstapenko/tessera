@@ -373,32 +373,26 @@ fn shared_prep_plan(
     cfg: PrepCfg,
     absorb_norm: bool,
 ) -> Option<(Draft, Vec<T>)> {
-    if tree.outputs.iter().any(|(o, _)| *o == h) || tree.appends(h) {
-        return None;
-    }
-    let mut direct = Vec::new();
+    let h_live = tree.outputs.iter().any(|(o, _)| *o == h) || tree.appends(h);
+    let mut direct = 0usize;
+    let mut all_mul = !h_live;
     for i in (h.0 + 1)..(tree.len() as u32) {
         let t = T(i);
-        if tree.node(t).args.contains(&h) {
-            direct.push(t);
-            if direct.len() > 3 {
-                return None;
+        let n = tree.node(t);
+        if n.args.contains(&h) {
+            direct += 1;
+            if tree.root(t) || n.term != Term::Stage(Stage::Mul) || n.args.first() != Some(&h) {
+                all_mul = false;
             }
         }
     }
-    if direct.is_empty() {
+    if direct == 0 {
         return None;
-    }
-    for &dr in &direct {
-        let n = tree.node(dr);
-        if tree.root(dr) || n.term != Term::Stage(Stage::Mul) || n.args.first() != Some(&h) {
-            return None;
-        }
     }
     let want_c = tree.compute_at(at);
     let allow_bf16 = !cfg.rocm.is_some();
     let mut found = 0usize;
-    let mut suhs = Vec::with_capacity(direct.len());
+    let mut suhs = Vec::with_capacity(direct.min(4));
     for i in (h.0 + 1)..(tree.len() as u32) {
         let t = T(i);
         let n = tree.node(t);
@@ -434,14 +428,15 @@ fn shared_prep_plan(
             suhs.push(suh);
         }
     }
-    if found != direct.len() {
-        return None;
-    }
     suhs.sort_by_key(|t| t.0);
     suhs.dedup();
-    // Fuse norm only when 8-row CTAs saturate SMs.
+    if suhs.is_empty() || suhs.len() > 3 {
+        return None;
+    }
+    let all_trellis = all_mul && found == direct;
+    // Fuse norm only when all readers are rotated trellis.
     let norm_fits_sm = m >= 384 && m * k >= 1_500_000;
-    let can_absorb = absorb_norm && norm_fits_sm && direct.len() <= 2;
+    let can_absorb = absorb_norm && all_trellis && norm_fits_sm && direct <= 2;
     let norm = if can_absorb {
         match_norm_input(tree, h, m, k, allow_bf16)
     } else {

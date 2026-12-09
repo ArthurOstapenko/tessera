@@ -119,6 +119,24 @@ fn fuse_test_graph(kind: u8, k: u64, h: u64) -> Graph {
             let out = push_row(&mut g, Stage::Add, vec![qk, v], h_ty);
             g.entries[0].outputs[0].node = out;
         }
+        // Trellis pair with sibling BF16 router reader.
+        4 => {
+            let norm = push_row(
+                &mut g,
+                Stage::RmsNorm { eps: 1e-6 },
+                vec![x, nw],
+                x_ty.clone(),
+            );
+            let w_rt = push_weight(&mut g, "rt", w_kh.clone());
+            let w_up = push_weight(&mut g, "up", w_kh.clone());
+            let w_gt = push_weight(&mut g, "gate", w_kh);
+            let rt = push_mm(&mut g, norm, w_rt, h_ty.clone());
+            let up = push_mm(&mut g, norm, w_up, h_ty.clone());
+            let gt = push_mm(&mut g, norm, w_gt, h_ty.clone());
+            let ug = push_row(&mut g, Stage::Add, vec![up, gt], h_ty.clone());
+            let out = push_row(&mut g, Stage::Add, vec![ug, rt], h_ty);
+            g.entries[0].outputs[0].node = out;
+        }
         // ViT QKV: ln(x, nw, nb) -> qkv + b1
         _ => {
             let nb = push_weight(&mut g, "nb", vec_k);
@@ -172,7 +190,8 @@ fn check_prep_fuse(backend: Backend, cases: &[FuseCase], min_cos: f32) {
             .pin("nw", BF16_FORM)
             .pin("nb", BF16_FORM)
             .pin("b1", BF16_FORM)
-            .pin("b2", BF16_FORM);
+            .pin("b2", BF16_FORM)
+            .pin("rt", BF16_FORM);
         if y_bf16 {
             pins = pins.site(Site::Matmul, BF16_FORM).outputs(BF16_FORM);
         }
@@ -210,6 +229,11 @@ fn check_prep_fuse(backend: Backend, cases: &[FuseCase], min_cos: f32) {
                 let raw: Vec<f32> = (0..len).map(|_| rng.draw() * 0.4 + 0.5).collect();
                 let rt = BF16_FORM.roundtrip(&raw);
                 ws.push(Tensor::f32(vec![len], rt.clone()));
+                packed.push((i, Weight::Packed(BF16_FORM, BF16_FORM.pack(&rt))));
+            } else if name == "rt" {
+                let raw: Vec<f32> = (0..h * k).map(|_| rng.draw() * 0.05).collect();
+                let rt = BF16_FORM.roundtrip(&raw);
+                ws.push(Tensor::f32(vec![h, k], rt.clone()));
                 packed.push((i, Weight::Packed(BF16_FORM, BF16_FORM.pack(&rt))));
             } else {
                 let (in_d, out_d) = if matches!(name, "down" | "fc2") {
@@ -261,6 +285,7 @@ fn cuda_fuse_parity() {
             (2, 512, 512, 65, "trellis_prep_multi", false, false, false),
             (2, 512, 512, 192, "trellis_prep_multi", false, false, false),
             (3, 2048, 1024, 768, "trellis_prep_ln", true, false, false),
+            (4, 2048, 1024, 512, "trellis_prep_pair", false, false, false),
         ],
         0.99999,
     );
@@ -270,6 +295,7 @@ fn cuda_fuse_parity() {
             (0, 2048, 1024, 768, "trellis_prep_rms2", true, true, true),
             (1, 2048, 1024, 768, "trellis_prep_ln", true, true, false),
             (3, 2048, 1024, 768, "trellis_prep_ln", true, true, true),
+            (4, 2048, 1024, 512, "trellis_prep_pair", false, true, true),
         ],
         0.9999,
     );
