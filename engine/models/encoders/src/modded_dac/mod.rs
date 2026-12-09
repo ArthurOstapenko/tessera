@@ -5,14 +5,12 @@ mod decode;
 mod encode;
 mod rvq;
 
+pub use crate::audio_codec::{BATCH, FRAMES, STRIDE, causal_conv_ids, f32_to_s16, slot_axes};
 pub use decode::decode_program;
 pub use encode::encode_program;
-pub use rvq::{
-    RvqStage, RvqWeights, causal_conv_ids, f32_to_s16, offset_codes, rvq_encode, slot_axes,
-    tail_conv_ids,
-};
+pub use rvq::{RvqStage, RvqWeights, offset_codes, rvq_encode, tail_conv_ids};
 
-use tessera_graph::{DimName, PathSeg};
+use crate::audio_codec::{bigvgan_state_floats, checked_hop, decoder_tail_specs, tail_ids_len};
 
 /// Native PCM sample rate in Hz.
 pub const SAMPLE_RATE: u32 = 44_100;
@@ -20,13 +18,6 @@ pub const SAMPLE_RATE: u32 = 44_100;
 pub const FRAME_SAMPLES: usize = 2048;
 /// Quantizer codebooks per frame (1 semantic + 9 acoustic).
 pub const NUM_CODEBOOKS: usize = 10;
-
-/// Active utterances decoded in one launch.
-pub const BATCH: DimName = DimName::named("Batch");
-/// Consecutive frames decoded per utterance.
-pub const STRIDE: DimName = DimName::named("Stride");
-/// Encoded frames in one whole-clip launch.
-pub const FRAMES: DimName = DimName::named("Frames");
 
 /// Architecture parameters for `modded_dac`.
 #[derive(Clone, Debug, PartialEq)]
@@ -107,10 +98,7 @@ impl Config {
 
     /// PCM samples per codec frame.
     pub fn frame_samples(&self) -> usize {
-        let up = 4 * self.dec_strides.iter().product::<u64>();
-        let dn = 4 * self.enc_strides.iter().product::<u64>();
-        assert_eq!(up, dn, "encoder and decoder hop sizes differ");
-        up as usize
+        checked_hop(4, &self.dec_strides, 4, &self.enc_strides)
     }
 
     /// Combined rows in `quantizer.projected_codes`.
@@ -120,56 +108,16 @@ impl Config {
 
     /// `(mult, pad)` pairs slicing decoder conv tails directly from `x`.
     pub(crate) fn tail_specs(&self) -> Vec<(u64, u64)> {
-        let mut specs = Vec::new();
-        let mut mult = 4u64;
-        if mult >= 6 {
-            specs.push((mult, 6));
-        }
-        for b in 0..4 {
-            if mult >= 1 {
-                specs.push((mult, 1));
-            }
-            mult *= self.dec_strides[b];
-            for &dil in &self.dilations {
-                let pad = 6 * dil;
-                if mult >= pad {
-                    specs.push((mult, pad));
-                }
-            }
-        }
-        if mult >= 6 {
-            specs.push((mult, 6));
-        }
-        specs
+        decoder_tail_specs(4, &self.dec_strides, &self.dilations)
     }
 
     /// Total per-batch entries in the packed decoder tail-gather table.
     pub fn tail_ids_per_batch(&self) -> usize {
-        self.tail_specs().iter().map(|&(_, p)| p as usize).sum()
+        tail_ids_len(&self.tail_specs())
     }
 
     /// Packed streaming conv and carry floats per decoder slot.
     pub fn state_floats(&self) -> usize {
-        let mut total = 6 * self.latent;
-        for b in 0..4 {
-            let ic = self.dec_channels[b];
-            let oc = self.dec_channels[b + 1];
-            total += ic;
-            for d in self.dilations {
-                total += 6 * d * oc;
-            }
-        }
-        total += 6 * self.dec_channels[4];
-        total as usize
+        bigvgan_state_floats(self.latent, &self.dec_channels, &self.dilations)
     }
-}
-
-/// Splits a dotted tensor name into `PathSeg` steps.
-pub(crate) fn weight_path(name: &str) -> Vec<PathSeg> {
-    name.split('.')
-        .map(|seg| match seg.parse::<u32>() {
-            Ok(idx) => PathSeg::Index(idx),
-            Err(_) => PathSeg::Field(seg.into()),
-        })
-        .collect()
 }

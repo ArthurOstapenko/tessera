@@ -1,6 +1,7 @@
-//! Host RVQ quantizer and PCM conversion helpers for `modded_dac`.
+//! Host RVQ quantizer helpers for `modded_dac`.
 
 use super::Config;
+use crate::audio_codec::tail_ids_for;
 
 /// Pre-normalized codebook parameters for one RVQ stage.
 #[derive(Clone, Debug)]
@@ -140,57 +141,7 @@ pub fn offset_codes(cfg: &Config, codes: &[i32]) -> Vec<u32> {
     out
 }
 
-/// Builds flat `(slots, positions)` arrays at upsample factor `scale`.
-pub fn slot_axes(
-    slots: &[usize],
-    pos: &[u32],
-    stride: usize,
-    scale: usize,
-) -> (Vec<u32>, Vec<u32>) {
-    let rows = slots.len() * stride * scale;
-    let mut s_out = Vec::with_capacity(rows);
-    let mut p_out = Vec::with_capacity(rows);
-    for &slot in slots {
-        let base = pos[slot] * scale as u32;
-        for t in 0..(stride * scale) {
-            s_out.push(slot as u32);
-            p_out.push(base + t as u32);
-        }
-    }
-    (s_out, p_out)
-}
-
-/// Builds `[len, taps]` causal Conv1d neighbour indices.
-pub fn causal_conv_ids(len: usize, taps: usize, dilation: usize) -> Vec<u32> {
-    let mut out = Vec::with_capacity(len * taps);
-    for p in 0..len {
-        for k in 0..taps {
-            out.push((p + k * dilation) as u32);
-        }
-    }
-    out
-}
-
 /// Builds `[batch * tail_ids_per_batch]` flat gather indices for decoder conv tails.
 pub fn tail_conv_ids(cfg: &Config, batch: usize, stride: usize) -> Vec<u32> {
-    let specs = cfg.tail_specs();
-    let mut out = Vec::with_capacity(batch * cfg.tail_ids_per_batch());
-    for (mult, pad) in specs {
-        let len = stride * mult as usize;
-        let p = pad as usize;
-        for b in 0..batch {
-            let base = b * len + (len - p);
-            for j in 0..p {
-                out.push((base + j) as u32);
-            }
-        }
-    }
-    out
-}
-
-/// Converts unit-range float PCM to rounded signed 16-bit PCM.
-pub fn f32_to_s16(pcm: &[f32]) -> Vec<i16> {
-    pcm.iter()
-        .map(|&y| (y.clamp(-1.0, 1.0) * 32767.0).round_ties_even() as i16)
-        .collect()
+    tail_ids_for(&cfg.tail_specs(), batch, stride)
 }

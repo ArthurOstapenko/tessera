@@ -1,101 +1,13 @@
 //! Whole-clip reference-voice encoder graph for `modded_dac`.
 
-use super::blocks::{
-    attn_out, concat_tree, conv_near, conv1, convnext_tail, ffn_block, mat_w, norm_w, qkv_proj,
-    snake, vec_w, weight,
+use super::Config;
+use super::blocks::{attn_out, ffn_block, qkv_proj, snake};
+use crate::audio_codec::{
+    FRAMES, conv1, convnext_tail, key_port, mat_w, mul_dim, norm_w, port, stem_conv7, strided_conv,
+    vec_w, weight, whole_conv,
 };
-use super::{Config, FRAMES};
-use tessera_graph::{DType, Dim, DimExpr, EntryKind, Graph, Mask, Port, Role, Shape, TensorType};
+use tessera_graph::{DType, Dim, DimExpr, EntryKind, Graph, Mask, Role, Shape};
 use tessera_trace::{Model, Tensor};
-
-fn port(role: Role, shape: impl Into<Shape>, dtype: DType) -> Port {
-    Port {
-        role,
-        ty: TensorType::new(shape, dtype),
-    }
-}
-
-fn mul_frames(factor: u64) -> DimExpr {
-    if factor == 1 {
-        FRAMES.into()
-    } else {
-        DimExpr::from(FRAMES) * factor
-    }
-}
-
-/// Prepends `pad` zero frames to `[T, c]`.
-fn zero_pad(zero: &Tensor, x: &Tensor, t_len: DimExpr, pad: u64, c: u64) -> Tensor {
-    let left = zero.expand(0, pad * c);
-    let flat = x.reshape(Shape(vec![t_len.clone() * c]));
-    left.concat(&flat)
-        .reshape(Shape(vec![t_len + pad, c.into()]))
-}
-
-/// Whole-sequence causal Conv1d over `[T, ci]`.
-#[allow(clippy::too_many_arguments)]
-fn whole_conv(
-    m: &Model,
-    zero: &Tensor,
-    x: &Tensor,
-    ids_full: &Tensor,
-    full_len: bool,
-    prefix: &str,
-    t_len: DimExpr,
-    co: u64,
-    ci: u64,
-    taps: u64,
-    dilation: u64,
-) -> Tensor {
-    let pad = (taps - 1) * dilation;
-    let x_pad = zero_pad(zero, x, t_len.clone(), pad, ci).reshape(Shape(vec![
-        1u64.into(),
-        t_len.clone() + pad,
-        ci.into(),
-    ]));
-    let ids = if full_len {
-        ids_full.clone()
-    } else {
-        ids_full.slice(0, 0u64, t_len.clone())
-    };
-    conv_near(
-        m,
-        &x_pad,
-        &ids,
-        prefix,
-        1u64.into(),
-        t_len.clone(),
-        co,
-        ci,
-        taps,
-    )
-    .reshape(Shape(vec![t_len, co.into()]))
-}
-
-/// Strided causal Conv1d (`k = 2 * s`, `stride = s`, `pad = s`).
-#[allow(clippy::too_many_arguments)]
-fn strided_conv(
-    m: &Model,
-    zero: &Tensor,
-    x: &Tensor,
-    prefix: &str,
-    t_in: DimExpr,
-    t_out: DimExpr,
-    ci: u64,
-    co: u64,
-    s: u64,
-) -> Tensor {
-    let x_pad = zero_pad(zero, x, t_in.clone(), s, ci);
-    let w_lo = mat_w(m, &format!("{prefix}.weight.lo"), co, s * ci);
-    let w_hi = mat_w(m, &format!("{prefix}.weight.hi"), co, s * ci);
-    let b = vec_w(m, &format!("{prefix}.bias"), co);
-    let lo = x_pad
-        .slice(0, 0u64, t_in.clone())
-        .reshape(Shape(vec![t_out.clone(), (s * ci).into()]));
-    let hi = x_pad
-        .slice(0, s, t_in)
-        .reshape(Shape(vec![t_out, (s * ci).into()]));
-    lo.matmul_rows(&w_lo).add(&hi.matmul_rows(&w_hi)).add(&b)
-}
 
 /// Whole-sequence causal sliding-window transformer over `[T, latent]`.
 #[allow(clippy::too_many_arguments)]
@@ -153,27 +65,11 @@ pub fn encode_program(cfg: &Config, max_frames: usize) -> Graph {
                 DType::F32,
             ),
             port(Role::Ple, Shape(vec![1u64.into()]), DType::F32),
-            port(Role::Positions, Shape(vec![mul_frames(4)]), DType::U32),
-            port(
-                Role::Keys,
-                Shape(vec![mul_frames(hop), 7u64.into()]),
-                DType::U32,
-            ),
-            port(
-                Role::Keys,
-                Shape(vec![mul_frames(hop), 7u64.into()]),
-                DType::U32,
-            ),
-            port(
-                Role::Keys,
-                Shape(vec![mul_frames(hop), 7u64.into()]),
-                DType::U32,
-            ),
-            port(
-                Role::Keys,
-                Shape(vec![mul_frames(4), 3u64.into()]),
-                DType::U32,
-            ),
+            port(Role::Positions, Shape(vec![mul_dim(FRAMES, 4)]), DType::U32),
+            key_port(mul_dim(FRAMES, hop), 7),
+            key_port(mul_dim(FRAMES, hop), 7),
+            key_port(mul_dim(FRAMES, hop), 7),
+            key_port(mul_dim(FRAMES, 4), 3),
         ],
     );
     let ids_dil = [&ids_d0, &ids_d1, &ids_d2];
@@ -181,18 +77,14 @@ pub fn encode_program(cfg: &Config, max_frames: usize) -> Graph {
 
     // 1. encoder.block.0: CausalConv1d(1 -> c0, k=7, pad=6).
     let mut mult = hop;
-    let flat = pcm.reshape(Shape(vec![mul_frames(mult)]));
-    let padded = zero.expand(0, 6u64).concat(&flat);
-    let cols: Vec<Tensor> = (0..7u64)
-        .map(|k| {
-            padded
-                .slice(0, k, mul_frames(mult))
-                .reshape(Shape(vec![mul_frames(mult), 1u64.into()]))
-        })
-        .collect();
-    let in_w = mat_w(&m, "encoder.block.0.conv.weight", cfg.enc_channels[0], 7);
-    let in_b = vec_w(&m, "encoder.block.0.conv.bias", cfg.enc_channels[0]);
-    let mut x = concat_tree(cols).matmul_rows(&in_w).add(&in_b);
+    let mut x = stem_conv7(
+        &m,
+        &pcm,
+        &zero,
+        "encoder.block.0.conv",
+        mul_dim(FRAMES, mult),
+        cfg.enc_channels[0],
+    );
 
     // 2. encoder.block.{1..4} with dilated ResUnits and strided convs.
     for b in 0..4 {
@@ -210,7 +102,7 @@ pub fn encode_program(cfg: &Config, max_frames: usize) -> Graph {
                 ids_dil[r],
                 mult == hop,
                 &format!("{ru}.1.conv"),
-                mul_frames(mult),
+                mul_dim(FRAMES, mult),
                 ic,
                 ic,
                 7,
@@ -227,8 +119,8 @@ pub fn encode_program(cfg: &Config, max_frames: usize) -> Graph {
             &zero,
             &h,
             &format!("{blk}.4.conv"),
-            mul_frames(mult),
-            mul_frames(next_mult),
+            mul_dim(FRAMES, mult),
+            mul_dim(FRAMES, next_mult),
             ic,
             oc,
             st,
@@ -241,7 +133,7 @@ pub fn encode_program(cfg: &Config, max_frames: usize) -> Graph {
                 "encoder.block.4.block.5",
                 cfg.enc_layers,
                 cfg.enc_window,
-                mul_frames(mult),
+                mul_dim(FRAMES, mult),
                 &enc_pos,
                 cfg,
             );
@@ -257,7 +149,7 @@ pub fn encode_program(cfg: &Config, max_frames: usize) -> Graph {
         &ids_k3,
         true,
         "encoder.block.6.conv",
-        mul_frames(mult),
+        mul_dim(FRAMES, mult),
         d,
         d,
         3,
@@ -275,15 +167,15 @@ pub fn encode_program(cfg: &Config, max_frames: usize) -> Graph {
         let b = vec_w(&m, &format!("quantizer.downsample.{u}.0.conv.bias"), d);
         mult /= 2;
         x = x
-            .reshape(Shape(vec![mul_frames(mult), (2 * d).into()]))
+            .reshape(Shape(vec![mul_dim(FRAMES, mult), (2 * d).into()]))
             .matmul_rows(&w)
             .add(&b);
         let cn = format!("quantizer.downsample.{u}.1");
         let dw_w = weight(&m, &format!("{cn}.dwconv.conv.weight"), &[d, 7]);
         let dw = x
-            .reshape(Shape(vec![1u64.into(), mul_frames(mult), d.into()]))
+            .reshape(Shape(vec![1u64.into(), mul_dim(FRAMES, mult), d.into()]))
             .conv_dynamic(&dw_w, 1)
-            .reshape(Shape(vec![mul_frames(mult), d.into()]));
+            .reshape(Shape(vec![mul_dim(FRAMES, mult), d.into()]));
         x = convnext_tail(&m, &x, &dw, &cn, d, cfg.ln_eps);
     }
 
@@ -294,7 +186,7 @@ pub fn encode_program(cfg: &Config, max_frames: usize) -> Graph {
         "quantizer.pre_module",
         cfg.pre_layers,
         cfg.post_window,
-        mul_frames(mult),
+        mul_dim(FRAMES, mult),
         &pre_pos,
         cfg,
     );
