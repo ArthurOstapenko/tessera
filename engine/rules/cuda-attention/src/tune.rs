@@ -42,6 +42,7 @@ tessera_registry::knob_table! {
     host_stage_mb = 48, knob 1..=512;
     host_stage_min_blocks, knob 1..=6, unset;
     multirow_min_rows = 128, knob 1..=4096;
+    fp8_q = 0, knob 0..=1;
 }
 
 tessera_registry::knob_table! {
@@ -140,6 +141,7 @@ impl<'a> AttendTune<'a> {
     pub(super) fn fp8_q(self) -> bool {
         match self {
             Self::Mla(t) => t.fp8_q() != 0,
+            Self::Mla64(t) => t.fp8_q() != 0,
             _ => false,
         }
     }
@@ -317,6 +319,7 @@ impl AttendKind {
             (Self::MlaNoPe, "bf16", MLA_LATENT, _, _) => Some("tessera_mla_attend_nope_bf16"),
             (Self::MlaNoPe, "f32", MLA_LATENT, _, _) => Some("tessera_mla_attend_nope_f32"),
             (Self::MlaNoPe, "int4_512", MLA_LATENT, _, _) => Some("tessera_mla_attend_nope_int4"),
+            (Self::Mla64, "fp8", MLA_LATENT, false, true) => Some("tessera_mla_attend_64_fp8_v512"),
             (Self::Mla64, "fp8", MLA_LATENT, _, _) => Some("tessera_mla_attend_64_512_fp8"),
             (Self::Mla64, "bf16", MLA_LATENT, _, _) => Some("tessera_mla_attend_64_512_bf16"),
             (Self::Mla64, "f32", MLA_LATENT, _, _) => Some("tessera_mla_attend_64_512_f32"),
@@ -325,6 +328,9 @@ impl AttendKind {
             (Self::Mla64, "bf16", _, _, _) => Some("tessera_mla_attend_64_bf16"),
             (Self::Mla64, "f32", _, _, _) => Some("tessera_mla_attend_64_f32"),
             (Self::Mla64, "int4", _, _, _) => Some("tessera_mla_attend_64_int4"),
+            (Self::Mla64NoPe, "fp8", MLA_LATENT, false, true) => {
+                Some("tessera_mla_attend_64_nope_fp8_v512")
+            }
             (Self::Mla64NoPe, "fp8", MLA_LATENT, _, _) => Some("tessera_mla_attend_64_nope_fp8"),
             (Self::Mla64NoPe, "bf16", MLA_LATENT, _, _) => Some("tessera_mla_attend_64_nope_bf16"),
             (Self::Mla64NoPe, "f32", MLA_LATENT, _, _) => Some("tessera_mla_attend_64_nope_f32"),

@@ -272,6 +272,26 @@ fn mla_fp8_opt() {
         (e0.as_str(), e1.as_str()),
         ("tessera_mla_attend_512_fp8", "tessera_mla_attend_fp8_v512")
     );
+    let mut g64 = ring_graph(64, 1, MLA_WIDTH as u64, true);
+    slice_latent(&mut g64);
+    let opt64 = with_knob(base.clone(), "fast_mla_attend_64:fp8_q=1");
+    assert_eq!(
+        entry_of(&ring_tree(&g64, &base, 4), check_mla64),
+        "tessera_mla_attend_64_512_fp8"
+    );
+    assert_eq!(
+        entry_of(&ring_tree(&g64, &opt64, 4), check_mla64),
+        "tessera_mla_attend_64_fp8_v512"
+    );
+    assert_eq!(
+        entry_of(&ring_tree(&g, &opt64, 128), check_mla64),
+        "tessera_mla_attend_64_fp8_v512"
+    );
+    let gnp = ring_graph(64, 1, MLA_LATENT as u64, true);
+    assert_eq!(
+        entry_of(&ring_tree(&gnp, &opt64, 4), check_mla64),
+        "tessera_mla_attend_64_nope_fp8_v512"
+    );
     let i4 = with_knob(kept_dev(INT4_FORM), "fast_mla_attend:fp8_q=1");
     let ti = ring_tree(&g, &i4, 16);
     let oi = ti.node(ti.outputs[0].0).args[0];
@@ -383,6 +403,8 @@ GQA_DEF(tessera_gqa_attend_fp8,|GQA_DEF(tessera_gqa_attend_bf16,|GQA_DEF(tessera
             "missing {e}"
         );
     }
+    assert!(flat64.contains("MLA64_FP8_MX8_DEF(tessera_mla_attend_64_fp8_v512,"));
+    assert!(flat64.contains("MLA64_FP8_MX8_DEF(tessera_mla_attend_64_nope_fp8_v512,"));
     assert!(super::stage::stage_text().contains("tessera_mla_stage("));
 }
 
