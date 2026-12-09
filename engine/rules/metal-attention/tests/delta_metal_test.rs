@@ -4,7 +4,7 @@ use tessera_attention as _;
 use tessera_kernels as _;
 use tessera_metal_attention as _;
 
-use tessera_graph::DimName::{Hidden, Rows, Seqs};
+use tessera_graph::DimName::{HeadDim, Heads, Hidden, KvHeads, Rows, Seqs};
 use tessera_graph::{DType, Dim, DimExpr, Graph, PathSeg, Role};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{BF16_FORM, Load};
@@ -408,6 +408,121 @@ fn conv_sconv_modes() {
             let got = r.run(&views).unwrap().remove(0);
             let off = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
             assert!(off < 1e-4, "metal mode={mode} n={n}: off {off:e}");
+        }
+    }
+}
+
+fn kda_graph(seqs: u64, [h, kh, dk, dv]: [u64; 4]) -> Graph {
+    let m = Model::new(vec![
+        Dim::bounded(Rows, 64),
+        Dim::fixed(Seqs, seqs),
+        Dim::fixed(Heads, h),
+        Dim::fixed(KvHeads, kh),
+        Dim::fixed(HeadDim, dk),
+        Dim::fixed(Hidden, dv),
+    ]);
+    let p = |role, ty| Port { role, ty };
+    let qk = TensorType::new([Rows, KvHeads, HeadDim], DType::F32);
+    let x = m.entry(
+        EntryKind::Step,
+        [
+            p(Role::Tokens, qk.clone()),
+            p(Role::Tokens, qk),
+            p(
+                Role::Tokens,
+                TensorType::new([Rows, Heads, Hidden], DType::F32),
+            ),
+            p(
+                Role::Tokens,
+                TensorType::new([Rows, Heads, HeadDim], DType::F32),
+            ),
+            p(Role::Tokens, TensorType::new([Rows, Heads], DType::F32)),
+            p(Role::Slots, TensorType::new([Rows], DType::U32)),
+            p(Role::Positions, TensorType::new([Rows], DType::U32)),
+        ],
+    );
+    let kept = m.kept(TensorType::new([Seqs, Heads, HeadDim, Hidden], DType::F32));
+    let out = m.delta_rows(
+        (dk as f32).recip(),
+        &kept,
+        [&x[0], &x[1], &x[2]],
+        [&x[3], &x[4]],
+        [&x[5], &x[6]],
+    );
+    m.finish([(Role::Logits, &out)])
+}
+
+#[test]
+fn kda_metal_matches() {
+    let Some(settings) = metal_settings() else {
+        return;
+    };
+    let mut draws = Noise(137);
+    type KdaCase<'a> = (u64, u64, Option<&'static dyn Load>, &'a str, f32);
+    let cases: &[KdaCase<'_>] = &[
+        (64, 64, None, "kda_metal:v_split=1", 3e-4),
+        (128, 128, None, "kda_metal:v_split=2", 3e-4),
+        (128, 128, None, "kda_metal:v_split=4", 3e-4),
+        (128, 128, Some(BF16_FORM), "", 5e-2),
+    ];
+    for &(dk, dv, act_pin, knob, tol) in cases {
+        let (seqs, heads, kv) = (4u64, 4u64, 4u64);
+        let g = kda_graph(seqs, [heads, kv, dk, dv]);
+        let mut store = Store::default();
+        let mut runner: Option<Box<dyn Run>> = None;
+        let batches: [(Vec<u32>, Vec<u32>); 3] = [
+            (
+                (0..12).map(|_| 0).chain((0..10).map(|_| 2)).collect(),
+                (0..12).chain(0..10).collect(),
+            ),
+            (vec![0, 0, 2], vec![12, 12, 10]),
+            (vec![0, 2, 2], vec![0, 11, 12]),
+        ];
+        for (slots, pos) in batches {
+            let n = slots.len();
+            let mut mk = |sh: Vec<usize>, sc: f32, bias: f32| {
+                let len: usize = sh.iter().product();
+                Tensor::f32(sh, (0..len).map(|_| draws.draw() * sc + bias).collect())
+            };
+            let inputs = [
+                mk(vec![n, kv as usize, dk as usize], 0.2, 0.0),
+                mk(vec![n, kv as usize, dk as usize], 0.2, 0.0),
+                mk(vec![n, heads as usize, dv as usize], 0.5, 0.0),
+                mk(vec![n, heads as usize, dk as usize], 0.5, -0.5),
+                mk(vec![n, heads as usize], 0.2, 0.5),
+                Tensor::u32(vec![n], slots),
+                Tensor::u32(vec![n], pos),
+            ];
+            let want = run_kept(&g, &[], &mut store, 0, &inputs).unwrap();
+            let mut pins = Pins::default();
+            if let Some(f) = act_pin {
+                pins.activations = f;
+                pins.outputs = f;
+            }
+            let mut dev = Device::guess(&settings).pinned(pins);
+            if !knob.is_empty() {
+                dev.knobs.parse(knob).unwrap();
+            }
+            let plan = lower(&g, 0, &[(Seqs, seqs), (Rows, n as u64)], &dev).unwrap();
+            assert!(
+                plan.steps
+                    .iter()
+                    .any(|s| s.kernel.name() == "kda_metal_rows"),
+                "expected kda_metal_rows for dk={dk} {knob}"
+            );
+            let r = match runner.as_mut() {
+                Some(r) => {
+                    r.replan(&plan).unwrap();
+                    r
+                }
+                None => runner.insert(open(plan, &settings).unwrap()),
+            };
+            let views: Vec<View> = inputs.iter().map(Tensor::view).collect();
+            let got = r.run(&views).unwrap().remove(0);
+            let got_f = got.floats().unwrap();
+            assert!(got_f.iter().all(|v| v.is_finite()), "non-finite dk={dk}");
+            let off = max_abs_diff(got_f, want[0].floats().unwrap());
+            assert!(off < tol, "dk={dk} n={n} {knob}: off {off:e}");
         }
     }
 }

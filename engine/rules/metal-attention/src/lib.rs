@@ -4,6 +4,7 @@ mod attn_metal;
 mod delta_metal;
 mod group_index_metal;
 mod indexer_metal;
+mod kda;
 mod mla_metal;
 mod qsa_keys_metal;
 mod qsa_metal;
