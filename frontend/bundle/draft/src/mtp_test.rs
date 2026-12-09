@@ -156,7 +156,12 @@ fn check_qwen4_mtp() {
         let slices = mock_slices(&g, &r, Stored::BF16);
         assert_eq!(resolve(&g, &slices, &[&r]).unwrap().len(), g.weights.len());
         if !rot {
-            let off = MockOffer(slices);
+            // One stacked tensor per expert set, like the release checkpoint.
+            let flat: Vec<_> = r
+                .iter()
+                .map(|(p, s)| (p.clone(), s.replace(".{}.", ".")))
+                .collect();
+            let off = MockOffer(mock_slices(&g, &flat, Stored::BF16));
             let pins = crate::mtp::qwen4_mtp_pins(&g, &off, &[&r]).unwrap();
             assert!(!pins.mixed.is_empty(), "MTP pins keep mixed widths");
             let f = |p: &[&str]| {
@@ -167,6 +172,7 @@ fn check_qwen4_mtp() {
                 (f(&["embed"]), f(&["moe", "router"]), f(&["fc_hidden"])),
                 ("bf16", "bf16", "mxfp8")
             );
+            assert_eq!((f(&["moe", "up"]), f(&["moe", "down"])), ("mxfp8", "mxfp8"));
             let fc = [PathSeg::Field("fc_hidden".into())];
             let fc_at = g.weights.iter().position(|w| w.path == fc).unwrap() as u32;
             let s = Streamed {
