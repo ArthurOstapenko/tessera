@@ -10,11 +10,8 @@ use common::*;
 use tessera_graph::DimName::Rows;
 use tessera_graph::{Dim, Graph};
 use tessera_interp::{Tensor, run};
-use tessera_lower::form::{BF16_FORM, F32_FORM};
-use tessera_lower::{
-    Backend, Compute, Device, Knobs, Limits, Pins, Plan, Platform, Recipe, Scoped, Shape, Step,
-    lower,
-};
+use tessera_lower::form::{BF16_FORM, F32_FORM, Load};
+use tessera_lower::{Backend, Compute, Device, Knobs, Pins, Plan, Shape, Step, lower};
 use tessera_run_device::testing::{emulations as runs, host};
 use tessera_testkit::graphs::{Finish, linear_then};
 use tessera_testkit::{Noise, max_abs_diff};
@@ -53,6 +50,46 @@ fn apple() -> Device {
         .pinned(Pins::all(BF16_FORM))
 }
 
+/// `g` with `specs` matches the CPU on each run.
+fn parity(
+    g: &Graph,
+    form: &'static dyn Load,
+    weights: &[Tensor],
+    x: &[Tensor],
+    specs: &[&str],
+    threads: Option<usize>,
+) {
+    let want = run(g, weights, 0, x).unwrap();
+    let rows = x[0].shape[0];
+    for settings in runs() {
+        let mut device = Device::guess(&settings)
+            .favoring("lanes_metal")
+            .pinned(Pins::all(form));
+        for spec in specs {
+            device.knobs.parse(&format!("lanes_metal:{spec}")).unwrap();
+        }
+        let plan = lower(g, 0, &[(Rows, rows as u64)], &device).unwrap();
+        let names = names(&plan);
+        let case = format!("{specs:?} {rows} rows {} on {settings:?}", form.name());
+        if settings.gpu().is_none() || settings.gpu() == Some(Backend::Metal) {
+            assert_eq!(names, [form.suffixed("lanes_metal")], "{case}");
+            if threads.is_some() {
+                assert_eq!(lanes_threads(&plan), threads, "{case}");
+            }
+        } else {
+            assert!(
+                !names.iter().any(|n| n.starts_with("lanes_metal")),
+                "{case}"
+            );
+        }
+        let got = run_floats(plan, &settings, weights, x);
+        let (got, want) = (got.floats().unwrap(), want[0].floats().unwrap());
+        assert!(got.iter().chain(want).all(|v| v.is_finite()), "{case}");
+        let off = max_abs_diff(got, want);
+        assert!(off < 5e-3, "{case}: off {off:e}");
+    }
+}
+
 #[test]
 fn lanes_metal_matches_cpu() {
     let mut draws = Noise(71);
@@ -73,30 +110,7 @@ fn lanes_metal_matches_cpu() {
             let weights = [rounded(form, &w)];
             let x_full = noise(vec![8, k as usize], &mut draws);
             for rows in [1usize, 4, 8] {
-                let x = [head(&x_full, rows)];
-                let want = run(&g, &weights, 0, &x).unwrap();
-                for settings in runs() {
-                    let device = Device::guess(&settings)
-                        .favoring("lanes_metal")
-                        .pinned(Pins::all(form));
-                    let plan = lower(&g, 0, &[(Rows, rows as u64)], &device).unwrap();
-                    let names = names(&plan);
-                    if settings.gpu().is_none() || settings.gpu() == Some(Backend::Metal) {
-                        assert_eq!(names, [form.suffixed("lanes_metal")]);
-                    } else {
-                        assert!(
-                            names.iter().all(|n| !n.starts_with("lanes_metal")),
-                            "non-Metal runner picked lanes_metal: {names:?}"
-                        );
-                    }
-                    let got = run_floats(plan, &settings, &weights, &x);
-                    let off = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
-                    let form = form.name();
-                    assert!(
-                        off < 5e-3,
-                        "{rows}x{k}->{n} {form} on {settings:?}: off {off:e}"
-                    );
-                }
+                parity(&g, form, &weights, &[head(&x_full, rows)], &[], None);
             }
         }
     }
@@ -174,12 +188,7 @@ fn metal_picks_lanes_metal() {
     assert!(missed.is_empty(), "missed: {missed:?}");
     for (backend, arch) in [("cuda", "sm_121"), ("rocm", "gfx1151")] {
         let other = Device::guess(&host())
-            .on(Platform {
-                backend: backend.into(),
-                arch: arch.into(),
-                name: arch.into(),
-                ..Platform::assumed(Limits::assumed())
-            })
+            .on(platform(backend, arch, arch))
             .favoring("lanes_metal")
             .pinned(Pins::all(BF16_FORM));
         for (k, n) in [(64, 2304), (2304, 1024)] {
@@ -318,30 +327,18 @@ fn knobs_tuned_parity() {
     let mut draws = Noise(137);
     let cases: &[(usize, u64, u64, &[&str], usize)] = &[
         // Tuned single-row WideN with wide_simds=8 and non-multiple N tail.
-        (1, 256, 771, &["lanes_metal:wide_simds=8"], 256),
+        (1, 256, 771, &["wide_simds=8"], 256),
         // wide_single=1 and native m=3 with odd N tail.
-        (
-            1,
-            256,
-            771,
-            &["lanes_metal:wide_single=1", "lanes_metal:wide_simds=4"],
-            128,
-        ),
-        (3, 256, 771, &["lanes_metal:mrow_simds=4"], 128),
-        (5, 256, 771, &["lanes_metal:mrow_simds=4"], 128),
-        (6, 256, 771, &["lanes_metal:mrow_simds=4"], 128),
+        (1, 256, 771, &["wide_single=1", "wide_simds=4"], 128),
+        (3, 256, 771, &["mrow_simds=4"], 128),
+        (5, 256, 771, &["mrow_simds=4"], 128),
+        (6, 256, 771, &["mrow_simds=4"], 128),
         // Newly eligible m=18 with mrow_simds=8 and odd N tail.
-        (
-            18,
-            256,
-            771,
-            &["lanes_metal:max_rows=20", "lanes_metal:mrow_simds=8"],
-            256,
-        ),
+        (18, 256, 771, &["max_rows=20", "mrow_simds=8"], 256),
         // Tuned small_n shifts n=771 into SmallN mode.
-        (1, 256, 771, &["lanes_metal:small_n=1024"], 128),
+        (1, 256, 771, &["small_n=1024"], 128),
         // Tuned small_k shifts k=256 into SmallK mode.
-        (2, 256, 131, &["lanes_metal:small_k=256"], 128),
+        (2, 256, 131, &["small_k=256"], 128),
     ];
     for &(rows, k, n, specs, expect_threads) in cases {
         let g = linear(k, n);
@@ -349,32 +346,7 @@ fn knobs_tuned_parity() {
         let x = [noise(vec![rows, k as usize], &mut draws)];
         for form in [BF16_FORM, F32_FORM] {
             let weights = [rounded(form, &w)];
-            let want = run(&g, &weights, 0, &x).unwrap();
-            for settings in runs() {
-                let mut device = Device::guess(&settings)
-                    .favoring("lanes_metal")
-                    .pinned(Pins::all(form));
-                for spec in specs {
-                    device.knobs.parse(spec).unwrap();
-                }
-                let plan = lower(&g, 0, &[(Rows, rows as u64)], &device).unwrap();
-                if settings.gpu().is_none() || settings.gpu() == Some(Backend::Metal) {
-                    let s = plan
-                        .steps
-                        .iter()
-                        .find(|s| s.kernel.name() == form.suffixed("lanes_metal"))
-                        .unwrap_or_else(|| panic!("expected lanes_metal for {specs:?}"));
-                    assert_eq!(s.kernel.needs().group_threads, expect_threads);
-                }
-                let got = run_floats(plan, &settings, &weights, &x);
-                let (got_f, want_f) = (got.floats().unwrap(), want[0].floats().unwrap());
-                let case = format!("tuned {specs:?} {rows}x{k}->{n} {}", form.name());
-                assert_eq!(got_f.len(), want_f.len());
-                assert!(got_f.iter().all(|v| v.is_finite()), "{case}: non-finite");
-                assert!(want_f.iter().all(|v| v.is_finite()));
-                let off = max_abs_diff(got_f, want_f);
-                assert!(off < 5e-3, "{case} on {settings:?}: off {off:e}");
-            }
+            parity(&g, form, &weights, &x, specs, Some(expect_threads));
         }
     }
 }
@@ -382,18 +354,7 @@ fn knobs_tuned_parity() {
 #[test]
 fn cap_follows_matmul() {
     let rules_at = |global, inner| {
-        let recipe = Recipe {
-            pins: Pins::all(BF16_FORM),
-            compute: global,
-            favor: Some("lanes_metal".into()),
-            scoped: vec![Scoped {
-                at: "layer.0".into(),
-                compute: Some(inner),
-                ..Scoped::default()
-            }],
-            ..Recipe::default()
-        };
-        let dev = Device::guess(&host()).with(&recipe);
+        let dev = Device::guess(&host()).with(&layered("lanes_metal", global, inner));
         let g = layer_then_sigmoid(640, 64, 64);
         rules(&lower(&g, 0, &[(Rows, 10)], &dev).unwrap())
     };
@@ -403,8 +364,7 @@ fn cap_follows_matmul() {
     assert!(!bf16_mm.contains(&"lanes_metal"), "Bf16 matmul, Exact tail");
     // Plan Rows (16) wins over local rows (2).
     let g = tessera_testkit::freeze_local_rows(linear(256, 771), 2);
-    let mut plat = Platform::assumed(Limits::assumed());
-    (plat.backend, plat.arch, plat.units) = ("metal".into(), "apple9".into(), 20);
+    let plat = platform("metal", "apple9", "apple9");
     for (spec, want) in [
         ("lanes_metal:max_rows=1,rows=16,chip=apple9", false),
         ("lanes_metal:max_rows=1,rows=2,chip=apple9", true),

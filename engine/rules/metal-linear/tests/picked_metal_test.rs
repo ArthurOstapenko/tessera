@@ -217,10 +217,6 @@ fn prefill_takes_tensor_ops() {
 #[test]
 fn grouped_decode_select() {
     let mix = picked_graph_experts(128, true, 0, 8);
-    assert_eq!(
-        entries(&plan_rows(&mix, "trellis_mix_pmcgx", 1, apple())),
-        [MIXED]
-    );
     for m in [2u64, 4, 8, 16] {
         let p = plan_rows(&mix, "trellis_mix_pmcgx", m, apple());
         assert_eq!(entries(&p), GRP, "m={m}");
@@ -236,23 +232,20 @@ fn grouped_decode_select() {
             "tight max_pick_tiles for m={m}"
         );
     }
-    assert_eq!(
-        entries(&plan_rows(&mix, "trellis_mix_pmcgx", 32, apple())),
-        PF16
-    );
-    assert_eq!(
-        entries(&plan_rows(&mix, "trellis_k3_pmcgx", 8, apple())),
-        GRP
-    );
     let plain = picked_graph_experts(128, false, 0, 8);
-    assert_eq!(
-        entries(&plan_rows(&plain, "trellis_k3_pmcgx", 8, apple())),
-        GRP_GEN
-    );
-    assert_eq!(
-        entries(&plan_rows(&plain, "trellis_mix_pmcgx", 4, apple())),
-        GRP_GEN
-    );
+    for (g, form, m, want) in [
+        (&mix, "trellis_mix_pmcgx", 1, ONE_MIX),
+        (&mix, "trellis_mix_pmcgx", 32, PF16),
+        (&mix, "trellis_k3_pmcgx", 8, GRP),
+        (&plain, "trellis_k3_pmcgx", 8, GRP_GEN),
+        (&plain, "trellis_mix_pmcgx", 4, GRP_GEN),
+    ] {
+        assert_eq!(
+            entries(&plan_rows(g, form, m, apple())),
+            want,
+            "{form} m={m}"
+        );
+    }
 }
 
 #[test]

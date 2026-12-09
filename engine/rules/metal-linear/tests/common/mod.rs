@@ -2,11 +2,14 @@
 #![allow(dead_code)]
 
 use tessera_gpukit::platform::Asked;
-use tessera_graph::DimName::{Ffn, Hidden, Rows};
+use tessera_graph::DimName::{self, Ffn, Hidden, Rows};
 use tessera_graph::{Act, Composite};
 use tessera_interp::Tensor;
+use tessera_lower::form::BF16_FORM;
 use tessera_lower::form::Load as Stored;
-use tessera_lower::{Backend, Limits, Plan, Platform, Settings, Source, Weight};
+use tessera_lower::{
+    Backend, Compute, Limits, Pins, Plan, Platform, Recipe, Scoped, Settings, Source, Weight,
+};
 use tessera_run::open;
 use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, cosine_f32};
@@ -181,10 +184,11 @@ pub fn dense(k: u64, n: u64, post: u32) -> Graph {
                 _ => prod,
             }
         }
-        3 | 4 | 7 | 8 | 9 => {
+        3 | 4 | 7..=10 => {
             let [x, other] = m.entry(EntryKind::Forward, [logits(x_ty), logits(o_ty)]);
             let prod = x.matmul(&w.w);
             match post {
+                10 => other.act(Act::Sigmoid).mul(&prod),
                 3 => prod.act(Act::Sigmoid).mul(&other),
                 4 => prod.act(Act::Tanh).mul(&other),
                 7 => prod.act(Act::Silu).mul(&other),
@@ -199,7 +203,7 @@ pub fn dense(k: u64, n: u64, post: u32) -> Graph {
 
 /// Whether `dense` with `post` takes a second input.
 pub fn two_inputs(post: u32) -> bool {
-    matches!(post, 3 | 4 | 7 | 8 | 9)
+    matches!(post, 3 | 4 | 7..=10)
 }
 
 /// Matmul inside `layer.0` followed by a sigmoid outside it.
@@ -216,4 +220,64 @@ pub fn layer_then_sigmoid(max_rows: u64, k: u64, n: u64) -> Graph {
     );
     let [mm] = m.composite(Composite::Layer, || [x.matmul(&w.w)]);
     m.finish([(Role::Logits, &mm.act(Act::Sigmoid))])
+}
+
+/// Two sides joined along K, maybe normed, into a matmul.
+pub fn concat_k(
+    max_rows: u64,
+    [ka, kb, n]: [u64; 3],
+    slots: u64,
+    rms: Option<f32>,
+    act: Option<Act>,
+) -> Graph {
+    let (left, right) = (DimName::named("Left"), DimName::named("Right"));
+    let slot = DimName::named("Slots");
+    let mut dims = vec![
+        Dim::bounded(Rows, max_rows),
+        Dim::fixed(left, ka),
+        Dim::fixed(right, kb),
+        Dim::fixed(Hidden, ka + kb),
+        Dim::fixed(Ffn, n),
+    ];
+    if slots > 1 {
+        dims.push(Dim::fixed(slot, slots));
+    }
+    let m = Model::new(dims);
+    let w: Layer = tessera_trace::declare(&m);
+    let [a, b] = if slots > 1 {
+        let ty = |d| logits(TensorType::new([Rows, slot, d], DType::F32));
+        let [sa, sb] = m.entry(EntryKind::Forward, [ty(left), ty(right)]);
+        [
+            sa.slice(1, 0u64, 1u64).reshape([Rows, left]),
+            sb.slice(1, 1u64, 1u64).reshape([Rows, right]),
+        ]
+    } else {
+        let ty = |d| logits(TensorType::new([Rows, d], DType::F32));
+        m.entry(EntryKind::Forward, [ty(left), ty(right)])
+    };
+    let joined = match rms {
+        Some(eps) => a.rms(eps).concat(&b.rms(eps)),
+        None => a.concat(&b),
+    };
+    let mm = joined.reshape([Rows, Hidden]).matmul(&w.w);
+    let out = match act {
+        Some(kind) => mm.act(kind),
+        None => mm,
+    };
+    m.finish([(Role::Logits, &out)])
+}
+
+/// A bf16 recipe favoring `rule`, with `layer.0` on `inner`.
+pub fn layered(rule: &str, compute: Compute, inner: Compute) -> Recipe {
+    Recipe {
+        pins: Pins::all(BF16_FORM),
+        compute,
+        favor: Some(rule.into()),
+        scoped: vec![Scoped {
+            at: "layer.0".into(),
+            compute: Some(inner),
+            ..Scoped::default()
+        }],
+        ..Recipe::default()
+    }
 }

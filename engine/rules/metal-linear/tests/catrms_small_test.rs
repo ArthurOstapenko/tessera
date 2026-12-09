@@ -6,60 +6,20 @@ use tessera_metal_linear as _;
 
 use common::*;
 use tessera_graph::Act;
-use tessera_graph::DimName::{self, Ffn, Hidden, Rows};
+use tessera_graph::DimName::Rows;
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::BF16_FORM;
 use tessera_lower::{Compute, Device, Pins, Plan, lower};
 use tessera_run_device::testing::host;
 use tessera_testkit::{Noise, max_abs_diff};
-use tessera_trace::{DType, Dim, EntryKind, Graph, Model, Role, TensorType};
+use tessera_trace::Graph;
 
 const KERNEL: &str = "tiled_metal_cat_rms_bf16";
 
-fn cat_rms_graph(ka: u64, kb: u64, n: u64, slots_n: u64, eps: f32, post: u32) -> Graph {
-    let left = DimName::named("Left");
-    let right = DimName::named("Right");
-    let slots = DimName::named("Slots");
-    let mut dims = vec![
-        Dim::bounded(Rows, 64),
-        Dim::fixed(left, ka),
-        Dim::fixed(right, kb),
-        Dim::fixed(Hidden, ka + kb),
-        Dim::fixed(Ffn, n),
-    ];
-    if slots_n > 1 {
-        dims.push(Dim::fixed(slots, slots_n));
-    }
-    let m = Model::new(dims);
-    let w: Layer = tessera_trace::declare(&m);
-    let (ta, tb) = if slots_n > 1 {
-        (
-            TensorType::new([Rows, slots, left], DType::F32),
-            TensorType::new([Rows, slots, right], DType::F32),
-        )
-    } else {
-        (
-            TensorType::new([Rows, left], DType::F32),
-            TensorType::new([Rows, right], DType::F32),
-        )
-    };
-    let [aa, bb] = m.entry(EntryKind::Forward, [ta, tb].map(logits));
-    let (a, b) = if slots_n > 1 {
-        (
-            aa.slice(1, 0u64, 1u64).reshape([Rows, left]),
-            bb.slice(1, 1u64, 1u64).reshape([Rows, right]),
-        )
-    } else {
-        (aa, bb)
-    };
-    let cat = a.rms(eps).concat(&b.rms(eps));
-    let raw = cat.matmul(&w.w);
-    let out = match post {
-        1 => raw.act(Act::Tanh),
-        2 => raw.act(Act::Sigmoid),
-        _ => raw,
-    };
-    m.finish([(Role::Logits, &out)])
+/// Cat-rms graph. `post`: 0 plain, 1 tanh, 2 sigmoid.
+fn cat_rms_graph(ka: u64, kb: u64, n: u64, slots: u64, eps: f32, post: u32) -> Graph {
+    let act = [None, Some(Act::Tanh), Some(Act::Sigmoid)][post as usize];
+    concat_k(64, [ka, kb, n], slots, Some(eps), act)
 }
 
 /// The plan for `g`: one small cat-rms step.

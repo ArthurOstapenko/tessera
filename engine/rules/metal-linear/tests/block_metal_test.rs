@@ -39,93 +39,90 @@ fn matches_cpu(
     assert!(off < 2e-3 && cos > 0.99999, "{case}: off={off:e} cos={cos}");
 }
 
-fn check_cases(
-    seed: u64,
-    forms: &[&str],
-    cases: &[(u64, u64)],
-    rows: &[usize],
-    split: bool,
-    knobs: &[&str],
-) {
+/// Seed, forms, `(k, n)` shapes, rows, and `block_metal` knobs.
+type Run<'a> = (
+    u64,
+    &'a [&'a str],
+    &'a [(u64, u64)],
+    &'a [usize],
+    &'a [&'a str],
+);
+
+fn check_runs(split: bool, runs: &[Run]) {
     let Some(settings) = metal() else {
         return;
     };
-    let mut draws = Noise(seed);
-    for &(k, n) in cases {
-        let g = linear(16, k, n);
-        let w = noise(vec![n as usize, k as usize], &mut draws);
-        for &name in forms {
-            let form = named(name).unwrap();
-            let weights = [rounded(form, &w)];
-            for &m in rows {
-                let x = noise(vec![m, k as usize], &mut draws);
-                let mut device = Device::guess(&settings)
-                    .favoring("block_metal")
-                    .pinned(Pins::all(form));
-                for spec in knobs {
-                    device.knobs.parse(spec).unwrap();
+    for &(seed, forms, cases, rows, knobs) in runs {
+        let mut draws = Noise(seed);
+        for &(k, n) in cases {
+            let g = linear(16, k, n);
+            let w = noise(vec![n as usize, k as usize], &mut draws);
+            for &name in forms {
+                let form = named(name).unwrap();
+                let weights = [rounded(form, &w)];
+                for &m in rows {
+                    let x = noise(vec![m, k as usize], &mut draws);
+                    let mut device = Device::guess(&settings)
+                        .favoring("block_metal")
+                        .pinned(Pins::all(form));
+                    for spec in knobs {
+                        device.knobs.parse(&format!("block_metal:{spec}")).unwrap();
+                    }
+                    let plan = lower(&g, 0, &[(Rows, m as u64)], &device).unwrap();
+                    let mut expected = vec![form.suffixed("block_metal")];
+                    if split {
+                        expected.push("block_metal_reduce");
+                    }
+                    assert_eq!(names(&plan), expected, "m={m} {name} {k}x{n} {knobs:?}");
+                    let case = format!("{name} {m}x{k}->{n} {knobs:?}");
+                    matches_cpu(&settings, plan, &g, &weights, x, &case);
                 }
-                let plan = lower(&g, 0, &[(Rows, m as u64)], &device).unwrap();
-                let mut expected = vec![form.suffixed("block_metal")];
-                if split {
-                    expected.push("block_metal_reduce");
-                }
-                assert_eq!(names(&plan), expected, "m={m} {name} {k}x{n}");
-                let case = format!("{name} {m}x{k}->{n}");
-                matches_cpu(&settings, plan, &g, &weights, x, &case);
             }
         }
     }
 }
 
 const G32: &[&str] = &["mxfp8", "q8_0", "int4_g32", "q4_0"];
+const FP8: &[&str] = &["fp8_g128"];
+const INT4: &[&str] = &["int4_g32"];
+const ROWS: &[usize] = &[1, 2, 3, 4, 5, 7, 8, 9];
 
 #[test]
 fn block_metal_matches() {
-    check_cases(
-        77,
-        G32,
-        &[(32, 7), (96, 17), (512, 96), (64, 2112), (128, 3200)],
-        &[1, 2, 3, 4, 5, 7, 8, 9],
+    check_runs(
         false,
-        &[],
-    );
-    check_cases(
-        313,
-        &["fp8_g128"],
-        &[(128, 7), (256, 17), (512, 96), (128, 3200), (1024, 577)],
-        &[1, 2, 3, 4, 5, 7, 8, 9],
-        false,
-        &[],
+        &[
+            (
+                77,
+                G32,
+                &[(32, 7), (96, 17), (512, 96), (64, 2112), (128, 3200)],
+                ROWS,
+                &[],
+            ),
+            (
+                313,
+                FP8,
+                &[(128, 7), (256, 17), (512, 96), (128, 3200), (1024, 577)],
+                ROWS,
+                &[],
+            ),
+            (271, INT4, &[(256, 1025)], &[1], &["small_n=512"]),
+            (272, INT4, &[(2080, 577)], &[5], &["splits=1"]),
+        ],
     );
 }
 
 #[test]
 fn split_k_matches() {
     // Odd nblk, non-multiple-of-32 N, and drafter split-K geometry.
-    check_cases(
-        131,
-        G32,
-        &[(2080, 577), (2304, 576)],
-        &[5, 6, 7, 8],
+    check_runs(
         true,
-        &[],
-    );
-    check_cases(
-        353,
-        &["fp8_g128"],
-        &[(2176, 577), (2560, 576)],
-        &[5, 6, 7, 8],
-        true,
-        &[],
-    );
-    check_cases(
-        389,
-        &["fp8_g128"],
-        &[(512, 577)],
-        &[5, 8],
-        true,
-        &["block_metal:splits=3"],
+        &[
+            (131, G32, &[(2080, 577), (2304, 576)], &[5, 6, 7, 8], &[]),
+            (353, FP8, &[(2176, 577), (2560, 576)], &[5, 6, 7, 8], &[]),
+            (389, FP8, &[(512, 577)], &[5, 8], &["splits=3"]),
+            (273, INT4, &[(2080, 577)], &[5], &["splits=4"]),
+        ],
     );
 }
 
@@ -214,37 +211,19 @@ fn knobs_override_schedule() {
         ("bm_int4_g32_m1", 32, 1)
     );
 
-    // Direct splits overrides auto split-K on MMA rows.
-    assert_eq!(
-        first_launch(8, 576, 2304, "apple9", &["block_metal:splits=4"]).2,
-        4
-    );
-    assert_eq!(
-        first_launch(8, 576, 2304, "apple9", &["block_metal:splits=1"]).2,
-        1
-    );
-
-    // Threshold knobs control auto split-K eligibility and ceiling.
-    assert_eq!(
-        first_launch(8, 576, 1024, "apple9", &["block_metal:split_min_k=1024"]).2,
-        4
-    );
-    assert_eq!(
-        first_launch(8, 576, 2304, "apple9", &["block_metal:max_splits=3"]).2,
-        3
-    );
-    assert_eq!(
-        first_launch(8, 576, 2304, "apple9", &["block_metal:goal_tgs=36"]).2,
-        2
-    );
-    assert_eq!(
-        first_launch(8, 576, 2304, "apple9", &["block_metal:min_kblocks=24"]).2,
-        3
-    );
-    assert_eq!(
-        first_launch(8, 4096, 2304, "apple9", &["block_metal:max_ntiles=128"]).2,
-        4
-    );
+    // Direct splits, then the auto split-K thresholds.
+    for (n, k, spec, want) in [
+        (576, 2304, "splits=4", 4),
+        (576, 2304, "splits=1", 1),
+        (576, 1024, "split_min_k=1024", 4),
+        (576, 2304, "max_splits=3", 3),
+        (576, 2304, "goal_tgs=36", 2),
+        (576, 2304, "min_kblocks=24", 3),
+        (4096, 2304, "max_ntiles=128", 4),
+    ] {
+        let spec = format!("block_metal:{spec}");
+        assert_eq!(first_launch(8, n, k, "apple9", &[&spec]).2, want, "{spec}");
+    }
 }
 
 #[test]
@@ -279,46 +258,9 @@ fn knobs_scoped_rows_chip() {
 }
 
 #[test]
-fn knobs_tuned_parity() {
-    let Some(settings) = metal() else {
-        return;
-    };
-    let form = named("int4_g32").unwrap();
-    let mut draws = Noise(271);
-    let cases: &[(usize, u64, u64, &str)] = &[
-        (1, 256, 1025, "block_metal:small_n=512"),
-        (5, 2080, 577, "block_metal:splits=1"),
-        (5, 2080, 577, "block_metal:splits=4"),
-    ];
-    for &(m, k, n, spec) in cases {
-        let g = linear(16, k, n);
-        let w = [rounded(
-            form,
-            &noise(vec![n as usize, k as usize], &mut draws),
-        )];
-        let x = noise(vec![m, k as usize], &mut draws);
-        let mut dev = Device::guess(&settings)
-            .favoring("block_metal")
-            .pinned(Pins::all(form));
-        dev.knobs.parse(spec).unwrap();
-        let plan = lower(&g, 0, &[(Rows, m as u64)], &dev).unwrap();
-        matches_cpu(&settings, plan, &g, &w, x, spec);
-    }
-}
-
-#[test]
 fn fp8_g128_schedule() {
     let form = named("fp8_g128").unwrap();
-    let dev = |specs: &[&str]| {
-        let mut d = Device::guess(&host())
-            .on(asked("metal", "apple9"))
-            .favoring("block_metal")
-            .pinned(Pins::all(form));
-        for spec in specs {
-            d.knobs.parse(spec).unwrap();
-        }
-        d
-    };
+    let dev = |specs: &[&str]| metal_dev("apple9", specs).pinned(Pins::all(form));
     assert!(lower(&linear(16, 64, 128), 0, &[(Rows, 4)], &dev(&[])).is_err());
     let clamp = lower(
         &linear(16, 128, 576),

@@ -11,9 +11,7 @@ use tessera_graph::DimName::{self, Ffn, Hidden, Rows};
 use tessera_graph::{Act, Composite};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
-use tessera_lower::{
-    Compute, Device, Pins, Plan, Platform, Recipe, Scoped, Settings, Shape, Weight, lower,
-};
+use tessera_lower::{Compute, Device, Pins, Plan, Platform, Settings, Shape, Weight, lower};
 use tessera_run_device::testing::host;
 use tessera_testkit::{Noise, max_abs_diff};
 use tessera_trace::{DType, Dim, EntryKind, Graph, Linear, Model, Role, TensorType, Weights};
@@ -39,18 +37,6 @@ fn plan(on: Platform, (m, n, k): (u64, u64, u64)) -> Plan {
     lower(&dense(k, n, 0), 0, &[(Rows, m)], &device(on)).unwrap()
 }
 
-/// `sigmoid(other) * matmul(x, w)` with activation on `other`.
-fn reversed_gate(k: u64, n: u64) -> Graph {
-    let rows = Dim::bounded(Rows, 4096);
-    let m = Model::new(vec![rows, Dim::fixed(Hidden, k), Dim::fixed(Ffn, n)]);
-    let w: Layer = tessera_trace::declare(&m);
-    let x_ty = TensorType::new([Rows, Hidden], DType::F32);
-    let o_ty = TensorType::new([Rows, Ffn], DType::F32);
-    let [x, other] = m.entry(EntryKind::Forward, [logits(x_ty), logits(o_ty)]);
-    let out = other.act(Act::Sigmoid).mul(&x.matmul(&w.w));
-    m.finish([(Role::Logits, &out)])
-}
-
 #[test]
 fn prefill_wins_unfavored() {
     for shape in PREFILL {
@@ -73,13 +59,7 @@ fn post_ops_win_unfavored() {
         };
         assert_eq!(entries(&p), [want], "post={post}");
     }
-    let rev = lower(
-        &reversed_gate(64, 64),
-        0,
-        &[(Rows, 64)],
-        &dev.favoring(RULE),
-    )
-    .unwrap();
+    let rev = lower(&dense(64, 64, 10), 0, &[(Rows, 64)], &dev.favoring(RULE)).unwrap();
     assert!(
         !entries(&rev).iter().any(|e| e.ends_with("_gate")),
         "sigmoid(other) * mm must not fuse as mm-gated: {:?}",
@@ -111,51 +91,16 @@ fn launch_covers_tiles() {
 #[test]
 fn tile_variants() {
     let cases = [
-        ((8, 1024, 256), 0u32, "tiled_bf16_8x64", 64 * 160),
-        ((8, 1024, 256), 3, "tiled_bf16_8x64_gate", 64 * 160),
-        (
-            (64, 32, 64),
-            0u32,
-            "tiled_metal_bf16_32x32",
-            32 * (4 * 32 + 2 * 32),
-        ),
-        (
-            (512, 96, 64),
-            0,
-            "tiled_metal_bf16_64x32",
-            32 * (4 * 64 + 2 * 32),
-        ),
-        ((64, 128, 64), 0, "tiled_metal_bf16", 32 * (4 * 32 + 2 * 64)),
-        (
-            (1024, 1024, 64),
-            0,
-            "tiled_metal_bf16_64x64",
-            32 * (4 * 64 + 2 * 64),
-        ),
-        (
-            (64, 32, 64),
-            3,
-            "tiled_metal_bf16_32x32_gate",
-            32 * (4 * 32 + 2 * 32),
-        ),
-        (
-            (512, 96, 64),
-            4,
-            "tiled_metal_bf16_64x32_gate",
-            32 * (4 * 64 + 2 * 32),
-        ),
-        (
-            (64, 128, 64),
-            4,
-            "tiled_metal_bf16_gate",
-            32 * (4 * 32 + 2 * 64),
-        ),
-        (
-            (1024, 1024, 64),
-            3,
-            "tiled_metal_bf16_64x64_gate",
-            32 * (4 * 64 + 2 * 64),
-        ),
+        ((8, 1024, 256), 0u32, "tiled_bf16_8x64", 10_240),
+        ((8, 1024, 256), 3, "tiled_bf16_8x64_gate", 10_240),
+        ((64, 32, 64), 0, "tiled_metal_bf16_32x32", 6_144),
+        ((512, 96, 64), 0, "tiled_metal_bf16_64x32", 10_240),
+        ((64, 128, 64), 0, "tiled_metal_bf16", 8_192),
+        ((1024, 1024, 64), 0, "tiled_metal_bf16_64x64", 12_288),
+        ((64, 32, 64), 3, "tiled_metal_bf16_32x32_gate", 6_144),
+        ((512, 96, 64), 4, "tiled_metal_bf16_64x32_gate", 10_240),
+        ((64, 128, 64), 4, "tiled_metal_bf16_gate", 8_192),
+        ((1024, 1024, 64), 3, "tiled_metal_bf16_64x64_gate", 12_288),
     ];
     let dev = device(m4_pro(true)).favoring(RULE);
     for ((m, n, k), post, want, want_bytes) in cases {
@@ -190,17 +135,7 @@ fn exact_skips_bf16() {
     let plain = lower(&dense(64, 64, 0), 0, &[(Rows, 64)], &exact).unwrap();
     assert!(!rules(&plain).contains(&RULE), "all-exact matmul");
 
-    let recipe = Recipe {
-        pins: Pins::all(BF16_FORM),
-        compute: Compute::Bf16,
-        favor: Some(RULE.into()),
-        scoped: vec![Scoped {
-            at: "layer.0".into(),
-            compute: Some(Compute::Exact),
-            ..Scoped::default()
-        }],
-        ..Recipe::default()
-    };
+    let recipe = layered(RULE, Compute::Bf16, Compute::Exact);
     let scoped = Device::guess(&host()).on(m4_pro(true)).with(&recipe);
     let p = lower(&layer_then_sigmoid(4096, 64, 64), 0, &[(Rows, 64)], &scoped).unwrap();
     assert!(
@@ -392,16 +327,6 @@ fn metal_tiled_matches_cpu() {
             (512, 512, 64, 0, "tiled_metal_bf16_64x64"),
             (37, 100, 40, 0, "tiled_metal_bf16"),
             (95, 70, 72, 0, "tiled_metal_bf16"),
-        ],
-    );
-}
-
-#[test]
-fn metal_post_matches_cpu() {
-    check_metal_cases(
-        197,
-        BF16_FORM,
-        &[
             (8, 1024, 256, 1, "tiled_bf16_8x64"),
             (8, 1024, 256, 2, "tiled_bf16_8x64"),
             (8, 1024, 256, 3, "tiled_bf16_8x64_gate"),
@@ -546,17 +471,7 @@ fn gate2_wins_unfavored() {
     }
 
     let scoped_graph = gate2_graph(64, 256, false, true);
-    let recipe = Recipe {
-        pins: Pins::all(BF16_FORM),
-        compute: Compute::Bf16,
-        favor: Some(RULE.into()),
-        scoped: vec![Scoped {
-            at: "layer.0".into(),
-            compute: Some(Compute::Exact),
-            ..Scoped::default()
-        }],
-        ..Recipe::default()
-    };
+    let recipe = layered(RULE, Compute::Bf16, Compute::Exact);
     let dev = Device::guess(&host()).on(m4_pro(true)).with(&recipe);
     for (rows_n, banned) in [
         (64u64, "tiled_metal_gate2_32x64"),
@@ -619,80 +534,21 @@ fn metal_gate2_matches_cpu() {
     }
 }
 
-fn concat_k_graph(
-    ka: u64,
-    kb: u64,
-    n: u64,
-    with_rms: bool,
-    sliced: bool,
-    act: Option<Act>,
-) -> Graph {
-    let left = DimName::named("Left");
-    let right = DimName::named("Right");
-    let slots = DimName::named("Slots");
-    let rows = Dim::bounded(Rows, 4096);
-    let mut dims = vec![
-        rows,
-        Dim::fixed(left, ka),
-        Dim::fixed(right, kb),
-        Dim::fixed(Hidden, ka + kb),
-        Dim::fixed(Ffn, n),
-    ];
-    if sliced {
-        dims.push(Dim::fixed(slots, 2));
-    }
-    let m = Model::new(dims);
-    let w: Layer = tessera_trace::declare(&m);
-    let (a, b) = if sliced {
-        let [sa, sb] = m.entry(
-            EntryKind::Forward,
-            [
-                logits(TensorType::new([Rows, slots, left], DType::F32)),
-                logits(TensorType::new([Rows, slots, right], DType::F32)),
-            ],
-        );
-        (
-            sa.slice(1, 0u64, 1u64).reshape([Rows, left]),
-            sb.slice(1, 1u64, 1u64).reshape([Rows, right]),
-        )
-    } else {
-        m.entry(
-            EntryKind::Forward,
-            [
-                logits(TensorType::new([Rows, left], DType::F32)),
-                logits(TensorType::new([Rows, right], DType::F32)),
-            ],
-        )
-        .into()
-    };
-    let joined = if with_rms {
-        a.rms(1e-6).concat(&b.rms(1e-6))
-    } else {
-        a.concat(&b)
-    };
-    let mm = joined.reshape([Rows, Hidden]).matmul(&w.w);
-    let out = match act {
-        Some(kind) => mm.act(kind),
-        None => mm,
-    };
-    m.finish([(Role::Logits, &out)])
-}
-
 #[test]
 fn cat_wins_unfavored() {
-    let plain = concat_k_graph(64, 64, 64, false, false, None);
+    let plain = concat_k(4096, [64, 64, 64], 1, None, None);
     let p = lower(&plain, 0, &[(Rows, 2048)], &device(m4_pro(true))).unwrap();
     assert_eq!(rules(&p), [RULE]);
     assert_eq!(entries(&p), ["tiled_metal_cat_32x64"]);
     assert_eq!(p.steps[0].kernel.work(0), (2048 * 64 * 128) as f64);
     assert_eq!(p.steps[0].kernel.load(0).unwrap().trip.width, 16.0);
 
-    let wide = concat_k_graph(2304, 2304, 256, false, false, Some(Act::Tanh));
+    let wide = concat_k(4096, [2304, 2304, 256], 1, None, Some(Act::Tanh));
     let pw = lower(&wide, 0, &[(Rows, 2048)], &device(m4_pro(true))).unwrap();
     assert_eq!(rules(&pw), [RULE]);
     assert_eq!(entries(&pw), ["tiled_metal_cat_64x64"]);
 
-    let rms = concat_k_graph(2304, 2304, 64, true, false, None);
+    let rms = concat_k(4096, [2304, 2304, 64], 1, Some(1e-6), None);
     let pr_small = lower(&rms, 0, &[(Rows, 256)], &device(m4_pro(true))).unwrap();
     assert!(!entries(&pr_small).contains(&"tiled_metal_cat_rms"));
     assert!(entries(&pr_small).contains(&"tiled_metal_bf16"));
@@ -703,7 +559,7 @@ fn cat_wins_unfavored() {
         assert_eq!(pr.steps[0].kernel.needs().group_bytes, 7_936);
     }
 
-    let sliced = concat_k_graph(2304, 2304, 64, true, true, None);
+    let sliced = concat_k(4096, [2304, 2304, 64], 2, Some(1e-6), None);
     let ps = lower(&sliced, 0, &[(Rows, 2048)], &device(m4_pro(true))).unwrap();
     assert_eq!(rules(&ps), [RULE], "sliced cat_rms peels slices");
     assert_eq!(entries(&ps), ["tiled_metal_cat_rms"]);
@@ -711,7 +567,7 @@ fn cat_wins_unfavored() {
     let tail: Vec<_> = launch.args[10..].iter().map(|a| a.u32()).collect();
     assert_eq!(tail, [Some(0), Some(4608), Some(2304), Some(4608)]);
 
-    let wide_rms = concat_k_graph(2304, 2304, 256, true, false, None);
+    let wide_rms = concat_k(4096, [2304, 2304, 256], 1, Some(1e-6), None);
     let pwr = lower(&wide_rms, 0, &[(Rows, 2048)], &device(m4_pro(true))).unwrap();
     assert!(!entries(&pwr).contains(&"tiled_metal_cat_rms"));
     assert!(entries(&pwr).contains(&"tiled_metal_bf16_64x64"));
@@ -733,7 +589,13 @@ fn metal_cat_matches_cpu() {
         (517, 51, 64, 40, true, true, None, "rms"),
     ];
     for (rows, n, ka, kb, with_rms, sliced, act, tail) in cases {
-        let g = concat_k_graph(ka, kb, n, with_rms, sliced, act);
+        let g = concat_k(
+            4096,
+            [ka, kb, n],
+            1 + u64::from(sliced),
+            with_rms.then_some(1e-6),
+            act,
+        );
         let weights = [rounded(
             BF16_FORM,
             &noise(vec![n as usize, (ka + kb) as usize], &mut draws),
@@ -763,7 +625,7 @@ fn metal_cat_matches_cpu() {
 
 #[test]
 fn cat_rms_finite() {
-    let g = concat_k_graph(64, 64, 64, true, false, None);
+    let g = concat_k(4096, [64, 64, 64], 1, Some(1e-6), None);
     let Some(settings) = gpu() else {
         return;
     };
