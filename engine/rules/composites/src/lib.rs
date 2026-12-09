@@ -1,6 +1,7 @@
 //! Named composites: what a rule reads from one.
 
 pub mod gate_norm;
+pub mod resid_gate;
 
 use tessera_graph::{Graph, NodeId, Number, Region, body_hash, value};
 use tessera_lower::rule::{Declines, gather};
