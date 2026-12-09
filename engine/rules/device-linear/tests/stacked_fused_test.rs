@@ -438,11 +438,17 @@ fn fast_stacked_int8_parity() {
         for (sw, rows, bf16) in [
             (true, 1u64, true),
             (true, 64, false),
+            (true, 64, true),
             (false, 1, false),
             (false, 8, true),
             (false, 64, true),
         ] {
-            let (b, n, k) = if sw { (4, 512, 192) } else { (4, 256, 512) };
+            let b = if rows == 64 && bf16 && fname == "int8_g64" {
+                32
+            } else {
+                4
+            };
+            let (n, k) = if sw { (512, 192) } else { (256, 512) };
             let g = stacked_graph((b, n, k, k, 0, sw, false, !sw, F32));
             let io = if bf16 {
                 BF16_FORM

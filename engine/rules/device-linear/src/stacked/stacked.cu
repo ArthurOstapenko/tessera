@@ -367,6 +367,7 @@ static __device__ __forceinline__ void st_stacked_64(
     float acc[4][4] = {};
     st_kloop<64u, 64u, 32u, 4u, TRANSPOSED, false>(sm.k, acc, xb, wb, r0, rows, n0, k, step, x_rs,
                                                    m_base, n_base);
+    prim::block_sync();
     bool cs_out = u64(rows) * batches * n * sizeof(mma::y_t) >= (8ull << 20u);
     u32 sr = tid >> 4u, sc4 = (tid & 15u) << 2u;
 #pragma unroll
