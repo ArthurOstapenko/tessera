@@ -2,19 +2,19 @@ use super::tuner::{
     Asked, Measure, Reload, Tuner, plain_entries, prepare, prompts, reopen, run, step_us, values,
 };
 use crate::Slot;
-use crate::mocks::{MockGenerator, MockTokens, json, loaded_as};
+use crate::mocks::{MockGenerator, MockTokens, RULES, done, json, loaded_as, token};
 use crate::task::intake::Waker;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
-use tessera_engine::turns::{Rules, Turns};
+use tessera_engine::turns::Turns;
 use tessera_engine::{
     Engine, Graph, KnobEntry, KnobTable, Knobs, Norm, Pick, Recipe, Settings, Target,
 };
 use tessera_models::decoder::{Config, stepper};
 use tessera_models::shared::Swiglu;
-use tessera_tasks::api::{Finish, Generator, Params, Sink, Step};
+use tessera_tasks::api::{Generator, Params, Sink};
 
 /// The mocks, with a tuner over a host toy model.
 fn slot() -> Slot {
@@ -40,12 +40,7 @@ fn toy() -> (Engine, Graph, Recipe) {
 /// The same, with the tuner. The running recipe bars `k`.
 fn tuned_slot() -> (Slot, Arc<Tuner>) {
     let (engine, g, recipe) = toy();
-    let rules = Rules {
-        budget: None,
-        learn: false,
-        quantum: 4.0,
-    };
-    let asker = Turns::new(rules).seat("m", 0, 0).asker();
+    let asker = Turns::new(RULES).seat("m", 0, 0).asker();
     let tuner = Tuner::new("m", &engine, &g, 4, &recipe, (Waker::Seat(asker), None));
     let tuner = Arc::new(tuner.slots(4));
     let generator = Arc::new(MockGenerator::default());
@@ -323,18 +318,10 @@ struct Delayed(usize, usize);
 impl Generator for Delayed {
     fn generate(&self, _: Vec<u32>, _: Params, mut sink: Sink) -> Result<(), tessera_tasks::Error> {
         for id in 0..self.0 as u32 {
-            sink(Step::Token {
-                id,
-                text: "".into(),
-            });
+            sink(token(id, ""));
         }
         std::thread::sleep(Duration::from_millis(20));
-        sink(Step::Done {
-            text: "".into(),
-            finish: Finish::Stop,
-            tokens: self.1,
-            cached: 0,
-        });
+        sink(done("", self.1));
         Ok(())
     }
 }

@@ -1,25 +1,16 @@
-use crate::mocks::{MockGenerator, call, json, loaded_glm53};
+use crate::mocks::{call, glm53v, json};
 use crate::start::Options;
 use crate::task::generate::{config_with_vision, open_towers};
 use crate::task::{Pick, flags_of, pick};
 use serde_json::json;
 use std::path::Path;
-use std::sync::Arc;
 use tessera_bundle::DecoderVision;
 use tessera_engine::Settings;
 use tessera_tasks::api::Finish;
 
 #[test]
 fn glm53_vision_chat() {
-    let mock = |pieces: &[&str], finish| {
-        Arc::new(MockGenerator {
-            pieces: pieces.iter().map(|&s| s.into()).collect(),
-            vision_model: Some("glm53v"),
-            finish,
-            ..MockGenerator::default()
-        })
-    };
-    let slot = loaded_glm53(&mock(&["Red square, ", "blue circle."], None));
+    let slot = glm53v(&["Red square, ", "blue circle."], None);
     let img_url = "data:image/png;base64,AQID";
     let msg = |extras: serde_json::Value| {
         json!({"model": "m", "chat_template_kwargs": extras, "messages": [{"role": "user", "content": [
@@ -46,14 +37,14 @@ fn glm53_vision_chat() {
     let forced = msg(json!({"enable_thinking": true, "reasoning_effort": "low"}));
     check_direct(forced.clone());
     // Length truncation mid-thought keeps reasoning_content instead of promoting.
-    let cut = loaded_glm53(&mock(&["Checking shapes..."], Some(Finish::Length)));
+    let cut = glm53v(&["Checking shapes..."], Some(Finish::Length));
     let (c_st, cut_got) = json(&cut, "/v1/chat/completions", Some(forced));
     let c0 = &cut_got["choices"][0];
     assert!(c_st == 200 && c0["finish_reason"] == "length");
     assert!(c0["message"]["content"] == "");
     assert_eq!(c0["message"]["reasoning_content"], "Checking shapes...");
     // Text-only GLM-5.3 still starts in thinking and splits </think> normally.
-    let tslot = loaded_glm53(&mock(&["2+2=4", "</think>4"], None));
+    let tslot = glm53v(&["2+2=4", "</think>4"], None);
     let treq = json!({"model": "m", "chat_template_kwargs": {"reasoning_effort": "low"}, "messages": [{"role": "user", "content": "2+2?"}]});
     let (t_st, t_got) = json(&tslot, "/v1/chat/completions", Some(treq));
     let tm = &t_got["choices"][0]["message"];

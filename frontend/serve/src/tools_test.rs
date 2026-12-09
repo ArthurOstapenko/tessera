@@ -11,13 +11,10 @@ fn chat_string_tool_args() {
     let parser = tessera_chat::ResponseParser::from_config(&cfg)
         .unwrap()
         .unwrap();
-    let mock = Arc::new(MockGenerator {
-        pieces: vec![
-            "<tool_call>write_file<arg_key>content</arg_key><arg_value>84".into(),
-            "43</arg_value></tool_call>".into(),
-        ],
-        ..MockGenerator::default()
-    });
+    let mock = Arc::new(MockGenerator::saying(&[
+        "<tool_call>write_file<arg_key>content</arg_key><arg_value>84",
+        "43</arg_value></tool_call>",
+    ]));
     let slot = loaded_with(&mock, true, Some(parser));
     let body = json!({
         "messages": [{"role": "user", "content": "hi"}],

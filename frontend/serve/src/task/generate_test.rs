@@ -5,16 +5,16 @@ use super::generate::{Opened, check_lowering, draft_recipe, kv_ready, lowering};
 use super::tune::reopen;
 use super::{Pick, pick};
 use crate::ranks::Ranks;
-use crate::ranks_test::{host, pair};
+use crate::ranks_test::pair;
 use crate::start::{Options, flags};
 use std::sync::{Arc, Mutex};
 use tessera_engine::form::{BF16_FORM, F32_FORM};
 use tessera_engine::progress::{Event, Open, Progress, Report, State};
+use tessera_engine::testing::{float_weights, host_settings};
 use tessera_engine::{Backend, Compute, DType, Dtype, Engine, Pick as DevicePick, Pins, Recipe};
-use tessera_engine::{Norm, Settings, Site, Weight, mla};
+use tessera_engine::{Norm, Settings, Site, mla};
 use tessera_models::decoder::{Config, stepper};
 use tessera_models::shared::Swiglu;
-use tessera_testkit::{Noise, weights};
 
 /// Owned flags parse, and the most given flags pick.
 #[test]
@@ -199,7 +199,7 @@ fn deep_warm_fails_offline() {
         progress: Progress::new(open.clone()).also(spy),
         ..Options::default()
     };
-    let host = with_backend(DevicePick::Host);
+    let host = host_settings();
     let mut serving = Engine::open(g.clone(), 1024, &recipe, &host).unwrap();
     check_lowering(&opts, &mut serving, None).unwrap();
     assert!(open.steps().is_empty());
@@ -299,12 +299,9 @@ fn reloaded(o: &Options, now: &Recipe) -> (Opened, Recipe, Option<String>) {
 
 /// Opens a faux model under `r`, as `Source::engine_as` does.
 fn opened(o: &Options, r: &Recipe) -> Result<Opened, String> {
-    let settings = host();
+    let settings = host_settings();
     let g = stepper::<Norm, Swiglu>(&Config::toy(2, 128));
-    let stored: Vec<Weight> = weights(&g, &mut Noise(3))
-        .into_iter()
-        .map(Weight::Floats)
-        .collect();
+    let stored = float_weights(&g, 3);
     let links = o.ranks.rejoin(&settings, r)?;
     let mut engine = o.ranks.open(links, g, 128, (r, &settings))?;
     engine.load(&stored).map_err(|e| e.to_string())?;

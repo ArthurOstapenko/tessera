@@ -1,6 +1,6 @@
 use super::{System, Turn, convert};
 use crate::Slot;
-use crate::mocks::{MockGenerator, call, events, json, loaded, loaded_with};
+use crate::mocks::{MockGenerator, call, events, json, loaded, loaded_with, tags_parser};
 use serde_json::{Value, json};
 use std::sync::{Arc, OnceLock};
 use tessera_chat::ResponseParser;
@@ -66,13 +66,10 @@ fn messages_tools_and_stream() {
         ),
         (Some("p"), "tool")
     );
-    let mock = Arc::new(MockGenerator {
-        pieces: vec![
-            "<think>plan</think>".into(),
-            "<call:go>{\"x\":1}</call>".into(),
-        ],
-        ..MockGenerator::default()
-    });
+    let mock = Arc::new(MockGenerator::saying(&[
+        "<think>plan</think>",
+        "<call:go>{\"x\":1}</call>",
+    ]));
     let slot = loaded_with(&mock, true, Some(tool_parser()));
     let body = json!({
         "model": "m",
@@ -128,22 +125,13 @@ fn messages_tools_and_stream() {
 
 #[test]
 fn messages_stream_tool_deltas() {
-    let cfg = r#"{"response_template":{"fields":{
-      "tool_calls":{"open_pattern":"<tool_call>\\s*(?P<name>[^<\\s]+)","close":"</tool_call>",
-        "content":"tags","content_args":{"pattern":"<arg_key>(?P<key>[\\s\\S]*?)</arg_key>\\s*<arg_value>(?P<value>[\\s\\S]*?)</arg_value>"},
-        "transform":{"type":"function","function":{"name":"{name}","arguments":"{content}"}}}
-    }}}"#;
-    let parser = ResponseParser::from_config(cfg).unwrap().unwrap();
-    let mock = Arc::new(MockGenerator {
-        pieces: vec![
-            "<tool_call>save\n<arg_key>body</arg_key><arg_value>".into(),
-            "alpha ".into(),
-            "beta".into(),
-            "</arg_value><arg_key>ok</arg_key><arg_value>true</arg_value></tool_call>".into(),
-        ],
-        ..MockGenerator::default()
-    });
-    let slot = loaded_with(&mock, true, Some(parser));
+    let mock = Arc::new(MockGenerator::saying(&[
+        "<tool_call>save\n<arg_key>body</arg_key><arg_value>",
+        "alpha ",
+        "beta",
+        "</arg_value><arg_key>ok</arg_key><arg_value>true</arg_value></tool_call>",
+    ]));
+    let slot = loaded_with(&mock, true, Some(tags_parser(false)));
     let body = json!({
         "model": "m",
         "max_tokens": 2,
@@ -199,15 +187,10 @@ fn messages_image_blocks() {
 
 #[test]
 fn glm53_vision_messages() {
-    use crate::mocks::loaded_glm53;
+    use crate::mocks::glm53v;
     use tessera_tasks::api::Finish;
 
-    let direct = Arc::new(MockGenerator {
-        pieces: vec!["TESSERA 60000 ".into(), "and blue.".into()],
-        vision_model: Some("glm53v"),
-        ..MockGenerator::default()
-    });
-    let slot = loaded_glm53(&direct);
+    let slot = glm53v(&["TESSERA 60000 ", "and blue."], None);
 
     // Default multimodal request emits text blocks on whole and SSE.
     let img_req = json!({
@@ -243,13 +226,8 @@ fn glm53_vision_messages() {
     );
 
     // Length truncation mid-thought preserves the thinking block.
-    let cut = Arc::new(MockGenerator {
-        pieces: vec!["Reading bottom text...".into()],
-        vision_model: Some("glm53v"),
-        finish: Some(Finish::Length),
-        ..MockGenerator::default()
-    });
-    let (c_status, c_whole) = json(&loaded_glm53(&cut), "/v1/messages", Some(enabled));
+    let cut = glm53v(&["Reading bottom text..."], Some(Finish::Length));
+    let (c_status, c_whole) = json(&cut, "/v1/messages", Some(enabled));
     assert_eq!(c_status, 200);
     assert_eq!(c_whole["stop_reason"], "max_tokens");
     assert_eq!(
@@ -258,17 +236,13 @@ fn glm53_vision_messages() {
     );
 
     // Text-only GLM-5.3 still emits thinking + text when </think> is present.
-    let text_gen = Arc::new(MockGenerator {
-        pieces: vec!["plan".into(), "</think>answer".into()],
-        vision_model: Some("glm53v"),
-        ..MockGenerator::default()
-    });
+    let text_gen = glm53v(&["plan", "</think>answer"], None);
     let text_req = json!({
         "model": "m",
         "max_tokens": 32,
         "messages": [{"role": "user", "content": "hi"}]
     });
-    let (t_status, t_whole) = json(&loaded_glm53(&text_gen), "/v1/messages", Some(text_req));
+    let (t_status, t_whole) = json(&text_gen, "/v1/messages", Some(text_req));
     assert_eq!(t_status, 200);
     assert_eq!(
         t_whole["content"],

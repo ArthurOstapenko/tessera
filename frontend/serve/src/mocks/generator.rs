@@ -21,6 +21,17 @@ pub struct MockGenerator {
     pub spec: Option<tessera_engine::SpecStats>,
 }
 
+impl MockGenerator {
+    /// Answers `pieces`, the last sent in `Done`.
+    pub(crate) fn saying(pieces: &[&str]) -> Self {
+        let pieces = pieces.iter().map(|&p| p.into()).collect();
+        Self {
+            pieces,
+            ..Self::default()
+        }
+    }
+}
+
 impl Generator for MockGenerator {
     fn vision_model(&self) -> Option<&'static str> {
         self.vision_model
@@ -65,21 +76,12 @@ impl Generator for MockGenerator {
         let finish = self.finish.unwrap_or(Finish::Stop);
         let (text, finish, tokens, cached) = if let Some((last, head)) = self.pieces.split_last() {
             for (i, piece) in head.iter().enumerate() {
-                sink(Step::Token {
-                    id: i as u32 + 1,
-                    text: piece.clone(),
-                });
+                sink(token(i as u32 + 1, piece));
             }
             (last.clone(), finish, self.pieces.len(), 0)
         } else {
-            sink(Step::Token {
-                id: 1,
-                text: "he".into(),
-            });
-            sink(Step::Token {
-                id: 2,
-                text: String::new(),
-            });
+            sink(token(1, "he"));
+            sink(token(2, ""));
             ("llo".into(), Finish::Stop, 2, 3)
         };
         if let Some(spec) = &self.spec {
@@ -100,5 +102,43 @@ impl Score for MockGenerator {
     fn score(&self, _prompt: Vec<u32>, reads: Vec<Read>) -> Result<Vec<Vec<f32>>, Error> {
         let rising = |r: &Read| (0..r.ids.len()).map(|i| i as f32).collect();
         Ok(reads.iter().map(rising).collect())
+    }
+}
+
+/// A token step.
+pub(crate) fn token(id: u32, text: &str) -> Step {
+    let text = text.into();
+    Step::Token { id, text }
+}
+
+/// A `Stop` end after `tokens`, with nothing cached.
+pub(crate) fn done(text: &str, tokens: usize) -> Step {
+    let (text, finish, cached) = (text.into(), Finish::Stop, 0);
+    Step::Done {
+        text,
+        finish,
+        tokens,
+        cached,
+    }
+}
+
+/// Sends `steps` until the sink stops. `guides` answers `supports_guides`.
+pub(crate) struct StepsMock {
+    pub(crate) steps: Vec<Step>,
+    pub(crate) guides: bool,
+}
+
+impl Generator for StepsMock {
+    fn supports_guides(&self) -> bool {
+        self.guides
+    }
+
+    fn generate(&self, _: Vec<u32>, _: Params, mut sink: Sink) -> Result<(), Error> {
+        for step in &self.steps {
+            if !sink(step.clone()) {
+                break;
+            }
+        }
+        Ok(())
     }
 }

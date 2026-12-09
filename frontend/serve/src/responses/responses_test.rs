@@ -1,18 +1,12 @@
 use super::{MemoryStore, ResponseStore, StoreError, StoredResponse, to_messages};
 use crate::mocks::{
-    MockChat, MockGenerator, MockTokens, TemplateChat, call, events, exchange, loaded_glm53,
-    on_chat,
+    MockGenerator, MockTokens, TemplateChat, call, chat_slot, events, exchange, loaded_glm53,
+    on_chat, tags_parser,
 };
 use crate::{Slot, route_with};
 use serde_json::{Value, json};
 use std::sync::{Arc, OnceLock};
-use tessera_chat::ResponseParser;
 use tessera_tasks::api::Tokens;
-
-fn make_slot(generator: &Arc<MockGenerator>, response: Option<ResponseParser>) -> Slot {
-    let chat = Arc::new(MockChat { response });
-    Arc::new(OnceLock::from(on_chat(chat, generator.clone())))
-}
 
 type Route<'a> = (&'a Slot, &'a Arc<dyn ResponseStore>);
 
@@ -25,16 +19,6 @@ fn send_json(rt: Route<'_>, method: &str, path: &str, body: Option<Value>) -> (u
     (status, serde_json::from_str(&text).unwrap())
 }
 
-fn tool_parser() -> ResponseParser {
-    let cfg = r#"{"response_template":{"fields":{
-      "thinking":{"open":"<think>","close":"</think>","content":"text"},
-      "tool_calls":{"open_pattern":"<tool_call>\\s*(?P<name>[^<\\s]+)","close":"</tool_call>",
-        "content":"tags","content_args":{"pattern":"<arg_key>(?P<key>[\\s\\S]*?)</arg_key>\\s*<arg_value>(?P<value>[\\s\\S]*?)</arg_value>"},
-        "transform":{"type":"function","function":{"name":"{name}","arguments":"{content}"}}}
-    }}}"#;
-    ResponseParser::from_config(cfg).unwrap().unwrap()
-}
-
 #[test]
 fn responses_crud_and_chain() {
     let store: Arc<dyn ResponseStore> = Arc::new(MemoryStore::default());
@@ -44,7 +28,7 @@ fn responses_crud_and_chain() {
         send_json((&empty, &store), "POST", "/v1/responses", req_empty).0,
         503
     );
-    let slot = make_slot(&Arc::new(MockGenerator::default()), None);
+    let slot = chat_slot(Arc::new(MockGenerator::default()), None);
     let req = json!({
         "model": "m", "instructions": "be brief", "input": "hi", "max_output_tokens": 2,
         "text": {"format": {"type": "json_schema", "name": "ans", "schema": {"type": "object"}}},
@@ -121,11 +105,8 @@ fn responses_tools_and_stream() {
         "alpha ",
         "beta</arg_value></tool_call>",
     ];
-    let mock = Arc::new(MockGenerator {
-        pieces: pieces.into_iter().map(Into::into).collect(),
-        ..MockGenerator::default()
-    });
-    let slot = make_slot(&mock, Some(tool_parser()));
+    let mock = Arc::new(MockGenerator::saying(&pieces));
+    let slot = chat_slot(mock, Some(tags_parser(true)));
     let store: Arc<dyn ResponseStore> = Arc::new(MemoryStore::default());
     let body = json!({
         "model": "m", "input": "go", "client_metadata": {"client": "codex"},
@@ -187,7 +168,7 @@ impl ResponseStore for FailingStore {
 
 #[test]
 fn pluggable_store_errors() {
-    let slot = make_slot(&Arc::new(MockGenerator::default()), None);
+    let slot = chat_slot(Arc::new(MockGenerator::default()), None);
     let store: Arc<dyn ResponseStore> = Arc::new(FailingStore);
     let hi = json!({"model": "m", "input": "hi"});
     for (m, p, b) in [
@@ -202,10 +183,7 @@ fn pluggable_store_errors() {
 /// `--sampling-defaults model` values fill knobs a request leaves out.
 #[test]
 fn model_sampling_fills() {
-    let generator = Arc::new(MockGenerator {
-        pieces: vec!["Yes.<|end_message|>".into()],
-        ..MockGenerator::default()
-    });
+    let generator = Arc::new(MockGenerator::saying(&["Yes.<|end_message|>"]));
     let mut slot = crate::mocks::inkling(&generator, "none", None);
     let model = Arc::get_mut(&mut slot).and_then(|s| s.get_mut()).unwrap();
     model.default_sampling = tessera_tasks::api::SamplingDefaults {
@@ -265,10 +243,7 @@ fn model_sampling_fills() {
 #[test]
 fn guided_disables_thinking() {
     let payload = r#"{"tag":"<think>raw</think>"}"#;
-    let mock = Arc::new(MockGenerator {
-        pieces: vec![payload.into()],
-        ..MockGenerator::default()
-    });
+    let mock = Arc::new(MockGenerator::saying(&[payload]));
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../fixtures/hf/qwen35/chat_template.jinja");
     let src = std::fs::read_to_string(path).unwrap();

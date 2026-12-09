@@ -1,4 +1,6 @@
-use crate::mocks::{MockChat, MockGenerator, MockTokens, call, exchange, json, loaded, on_chat};
+use crate::mocks::{
+    MockChat, MockGenerator, MockTokens, RULES, call, exchange, json, loaded, on_chat,
+};
 use crate::ranks::Ranks;
 use crate::start::{Options, panic_message, spawn_worker, worker_name};
 use crate::task::{Load, ready_line};
@@ -6,7 +8,7 @@ use crate::{Fault, Model, Models, Slot};
 use serde_json::{Value, json};
 use std::sync::{Arc, OnceLock, mpsc};
 use tessera_engine::progress::{Open, Progress, Unit};
-use tessera_engine::turns::{Rules, Turns};
+use tessera_engine::turns::Turns;
 use tessera_tasks::Error;
 use tessera_tasks::api::{Generator, Info, Params, Read, SamplingSource, Score, Sink};
 
@@ -23,15 +25,10 @@ fn models_call(
 
 /// Model `m` on `slot`, with `fault`.
 fn served(slot: Slot, fault: Fault) -> Models {
-    let rules = Rules {
-        budget: None,
-        learn: false,
-        quantum: 4.0,
-    };
     Models {
         named: vec![("m".into(), slot)],
         fault,
-        turns: Turns::new(rules),
+        turns: Turns::new(RULES),
         responses: Arc::new(crate::responses::MemoryStore::default()),
     }
 }
@@ -46,20 +43,12 @@ fn health_boot_phases() {
     let bucket = warm.progress().step("warm decode 1", Unit::Items, None);
     let (status, body) = models_call(&models, Some(&open), "/health", None);
     assert_eq!(status, 503);
-    assert_eq!(body["progress"].as_array().unwrap().len(), 3);
+    let steps = body["progress"].as_array().unwrap();
+    let names: Vec<_> = steps.iter().map(|s| s["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["load m", "warm plans", "warm decode 1"]);
     assert_eq!(
-        (
-            &body["progress"][1]["name"],
-            &body["progress"][1]["done"],
-            &body["progress"][1]["total"],
-            &body["progress"][2]["name"],
-        ),
-        (
-            &json!("warm plans"),
-            &json!(1),
-            &json!(2),
-            &json!("warm decode 1")
-        )
+        (&steps[1]["done"], &steps[1]["total"]),
+        (&json!(1), &json!(2))
     );
     bucket.finish();
     warm.finish();

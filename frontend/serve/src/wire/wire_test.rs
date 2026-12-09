@@ -1,8 +1,9 @@
-use crate::mocks::{MockGenerator, MockTokens, call, json, loaded, loaded_as, loaded_with};
+use crate::mocks::{
+    MockGenerator, MockTokens, call, json, loaded, loaded_as, loaded_with, tags_parser,
+};
 use crate::wire::{ResponseFormat, parse_args};
 use serde_json::json;
 use std::sync::Arc;
-use tessera_chat::ResponseParser;
 use tessera_tasks::api::{Format, Tokens};
 
 #[test]
@@ -73,34 +74,13 @@ fn tool_wire_checks() {
         {"role": "tool", "tool_call_id": "c1", "name": "ping", "content": "ok"}
     ]});
     assert_eq!(json(&slot, "/tokenize", Some(history)).0, 200);
-    for truncated in [
-        "{\"text\":\"ummitsay hrubsay ago",
-        "{\"text\":\"ok   ",
-        "{\"text\":\"cut\\",
-        "{\"a\":1,\"b\":",
-        "{\"a\":1,\"b\"",
-    ] {
-        let cut = json!({"messages": [
-            {"role": "user", "content": "hi"},
-            {"role": "assistant", "content": null, "tool_calls": [
-                {"id": "c2", "type": "function", "function": {"name": "submit", "arguments": truncated}}
-            ]}
-        ]});
-        assert_eq!(json(&slot, "/tokenize", Some(cut)).0, 200, "{truncated}");
-    }
-    for invalid in ["{\"a\":1} trailing", "{\"a\":[1}", "{\"a\":1,}", "[1,2"] {
-        let bad_args = json!({"messages": [
-            {"role": "user", "content": "hi"},
-            {"role": "assistant", "content": null, "tool_calls": [
-                {"id": "c3", "type": "function", "function": {"name": "submit", "arguments": invalid}}
-            ]}
-        ]});
-        let (status, error) = json(&slot, "/tokenize", Some(bad_args));
-        assert_eq!(
-            (status, &error["error"]["param"]),
-            (400, &json!("messages")),
-            "{invalid}"
-        );
+    // `truncated_args_recover` covers each argument form.
+    for (args, want) in [("{\"a\":1,\"b\":", 200), ("{\"a\":1} trailing", 400)] {
+        let call = json!({"id": "c2", "type": "function", "function": {"name": "submit", "arguments": args}});
+        let turns = json!([{"role": "user", "content": "hi"}, {"role": "assistant", "content": null, "tool_calls": [call]}]);
+        let (status, error) = json(&slot, "/tokenize", Some(json!({"messages": turns})));
+        assert_eq!(status, want, "{args}");
+        assert_eq!(want == 400, error["error"]["param"] == "messages");
     }
 }
 
@@ -135,7 +115,8 @@ fn truncated_args_recover() {
     }
 }
 
-fn check_thinking_kwargs() {
+#[test]
+fn clear_thinking_forwards() {
     for strict in [false, true] {
         let mock = Arc::new(MockGenerator::default());
         let slot = loaded_as(&mock, |m| {
@@ -178,11 +159,6 @@ fn check_thinking_kwargs() {
         let bad = json!({"messages": msg, "chat_template_kwargs": {"preserve_thinking": "no"}});
         assert_eq!(json(&slot, "/v1/chat/completions", Some(bad)).0, 400);
     }
-}
-
-#[test]
-fn clear_thinking_forwards() {
-    check_thinking_kwargs();
 }
 
 #[test]
@@ -256,19 +232,11 @@ fn tool_choice_validation() {
 
 #[test]
 fn caps_parallel_calls() {
-    let cfg = r#"{"response_template":{"fields":{"tool_calls":{
-      "open_pattern":"<tool_call>\\s*(?P<name>[^<\\s]+)","close":"</tool_call>","content":"tags",
-      "content_args":{"pattern":"<arg_key>(?P<key>[\\s\\S]*?)</arg_key>\\s*<arg_value>(?P<value>[\\s\\S]*?)</arg_value>"},
-      "transform":{"type":"function","function":{"name":"{name}","arguments":"{content}"}}}}}}"#;
-    let parser = ResponseParser::from_config(cfg).unwrap().unwrap();
-    let mock = Arc::new(MockGenerator {
-        pieces: vec![
-            "<tool_call>ping<arg_key>a</arg_key><arg_value>one</arg_value></tool_call>".into(),
-            "<tool_call>ping<arg_key>a</arg_key><arg_value>two</arg_value></tool_call>".into(),
-        ],
-        ..MockGenerator::default()
-    });
-    let slot = loaded_with(&mock, true, Some(parser));
+    let mock = Arc::new(MockGenerator::saying(&[
+        "<tool_call>ping<arg_key>a</arg_key><arg_value>one</arg_value></tool_call>",
+        "<tool_call>ping<arg_key>a</arg_key><arg_value>two</arg_value></tool_call>",
+    ]));
+    let slot = loaded_with(&mock, true, Some(tags_parser(false)));
     let tool = json!({"type": "function", "function": {"name": "ping"}});
     let mut body = json!({
         "messages": [{"role": "user", "content": "hi"}],
@@ -308,6 +276,11 @@ fn openai_neutral_fields() {
         ("top_logprobs", json!(21)),
         ("modalities", json!(["text", "audio"])),
     ];
+    // `top_logprobs` needs `logprobs`.
+    for (flag, want) in [(true, 200), (false, 400)] {
+        let body = json!({"messages": [{"role": "user", "content": "hi"}], "logprobs": flag, "top_logprobs": 3});
+        assert_eq!(json(&slot, "/v1/chat/completions", Some(body)).0, want);
+    }
     for (key, value) in bad {
         let body = json!({"messages": [{"role": "user", "content": "hi"}], key: value});
         let (status, error) = json(&slot, "/v1/chat/completions", Some(body));
@@ -335,13 +308,4 @@ fn embeddings_mrl_and_multimodal() {
     assert_eq!(json(&slot, "/v1/embeddings", Some(bad_dim)).0, 400);
     let bad_fmt = json!({"input": "a", "encoding_format": "int8"});
     assert_eq!(json(&slot, "/v1/embeddings", Some(bad_fmt)).0, 400);
-}
-
-#[test]
-fn logprobs_wire_checks() {
-    let slot = loaded(&Arc::new(MockGenerator::default()), true);
-    for (flag, want) in [(true, 200), (false, 400)] {
-        let body = json!({"messages": [{"role": "user", "content": "hi"}], "logprobs": flag, "top_logprobs": 3});
-        assert_eq!(json(&slot, "/v1/chat/completions", Some(body)).0, want);
-    }
 }

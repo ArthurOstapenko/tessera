@@ -1,5 +1,5 @@
 use crate::Slot;
-use crate::mocks::{MockGenerator, call, json, loaded};
+use crate::mocks::{MockGenerator, RULES, call, json, loaded};
 use crate::start::Options;
 use crate::task::Load;
 use crate::task::draft::{SpecBatch, drive_batch, drive_tuned};
@@ -11,7 +11,7 @@ use std::sync::{Arc, OnceLock, mpsc};
 use tessera_engine::progress::{Open, Progress, Unit};
 use tessera_engine::settings::FAST_MAX_ROWS;
 use tessera_engine::testing::{host_settings, open_engine};
-use tessera_engine::turns::{Rules, Turns};
+use tessera_engine::turns::Turns;
 use tessera_engine::{Batch, Engine, Error, Fair, Graph, Norm, Recipe, Request, Sink};
 use tessera_models::decoder::{Config, stepper};
 use tessera_models::shared::Swiglu;
@@ -37,35 +37,26 @@ fn api_key_auth() {
     let mut o = crate::start::Options::default();
     assert!(o.flag("--api-key", String::new()).is_none());
     assert!(o.flag("--api-key", "k".into()).is_some());
-    assert_eq!(auth_status("GET", "/health", None), None);
-    assert_eq!(auth_status("POST", "/v1/chat/completions", None), Some(401));
-    for (method, path) in [("GET", "/tune/schema"), ("POST", "/tune/apply")] {
-        assert_eq!(auth_status(method, path, None), Some(401));
+    let (chat, messages) = ("/v1/chat/completions", "/v1/messages");
+    let ws = (
+        "sec-websocket-protocol",
+        "realtime, openai-insecure-api-key.k",
+    );
+    for (method, path, header, want) in [
+        ("GET", "/health", None, None),
+        ("POST", chat, None, Some(401)),
+        ("GET", "/tune/schema", None, Some(401)),
+        ("POST", "/tune/apply", None, Some(401)),
+        ("POST", messages, Some(("x-api-key", "x")), Some(401)),
+        ("POST", chat, Some(("authorization", "Bearer k")), None),
+        ("POST", messages, Some(("x-api-key", "k")), None),
+        ("GET", "/v1/realtime", Some(ws), None),
+    ] {
+        assert_eq!(auth_status(method, path, header), want, "{path}");
     }
     let slot = loaded(&Arc::new(MockGenerator::default()), false);
     assert_eq!(json(&slot, "/tune/schema", None).0, 404);
     assert_eq!(json(&slot, "/tune/apply", Some(json!({}))).0, 404);
-    assert_eq!(
-        auth_status("POST", "/v1/messages", Some(("x-api-key", "x"))),
-        Some(401)
-    );
-    assert_eq!(
-        auth_status(
-            "POST",
-            "/v1/chat/completions",
-            Some(("authorization", "Bearer k"))
-        ),
-        None
-    );
-    assert_eq!(
-        auth_status("POST", "/v1/messages", Some(("x-api-key", "k"))),
-        None
-    );
-    let ws_hdr = Some((
-        "sec-websocket-protocol",
-        "realtime, openai-insecure-api-key.k",
-    ));
-    assert_eq!(auth_status("GET", "/v1/realtime", ws_hdr), None);
 }
 
 #[test]
@@ -175,14 +166,10 @@ fn retrieve_model() {
     assert_eq!(missing["error"]["type"], "NotFoundError");
     assert_eq!(missing["error"]["param"], "model");
 
-    let vis = Arc::new(MockGenerator {
-        vision_model: Some("glm53v"),
-        ..MockGenerator::default()
-    });
-    let (status, card) = json(&loaded(&vis, false), "/v1/models/m", None);
+    let (status, card) = json(&crate::mocks::glm53v(&[], None), "/v1/models/m", None);
     assert_eq!(
         (status, &card["vision"], &card["vision_model"]),
-        (200, &serde_json::json!(true), &serde_json::json!("glm53v"))
+        (200, &json!(true), &json!("glm53v"))
     );
     let reordered = crate::reorder_images(vec![vec![1], vec![2]], &[1, 0]).unwrap();
     assert_eq!(reordered, vec![vec![2], vec![1]]);
@@ -397,12 +384,6 @@ fn ask(slot: &Slot, stop: &AtomicBool) -> (Result<Value, String>, Result<Value, 
         .generate(vec![1], Params::default(), Box::new(|_| true));
     (got, refused)
 }
-
-const RULES: Rules = Rules {
-    budget: None,
-    learn: false,
-    quantum: 4.0,
-};
 
 const INFO: Info = Info {
     name: String::new(),

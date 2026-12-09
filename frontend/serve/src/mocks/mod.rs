@@ -11,12 +11,21 @@ use crate::{Model, Slot, route};
 pub(crate) use chat::{MockChat, TemplateChat};
 use embed::MockEmbed;
 pub use generator::MockGenerator;
+pub(crate) use generator::{StepsMock, done, token};
 use image::MockImage;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::sync::{Arc, OnceLock};
 use tessera_chat::ResponseParser;
-use tessera_tasks::api::{Chat, Generator, Info};
+use tessera_engine::turns::Rules;
+use tessera_tasks::api::{Chat, Finish, Generator, Info};
 pub(crate) use tokens::MockTokens;
+
+/// Seating rules with no memory budget.
+pub(crate) const RULES: Rules = Rules {
+    budget: None,
+    learn: false,
+    quantum: 4.0,
+};
 
 /// The mocks as model `m`, 16 tokens of context.
 pub fn loaded(generator: &Arc<MockGenerator>, strict: bool) -> Slot {
@@ -75,6 +84,12 @@ pub(crate) fn on_chat(chat: Arc<dyn Chat>, generator: Arc<dyn Generator>) -> Mod
     }
 }
 
+/// Model `m` on `MockChat` with `response`, 256 tokens of context.
+pub(crate) fn chat_slot(generator: Arc<dyn Generator>, response: Option<ResponseParser>) -> Slot {
+    let chat = Arc::new(MockChat { response });
+    Arc::new(OnceLock::from(on_chat(chat, generator)))
+}
+
 /// Inkling-2's layout, served with default effort and thinking budget.
 pub(crate) fn inkling(generator: &Arc<MockGenerator>, effort: &str, budget: Option<u32>) -> Slot {
     let mut model = on_chat(Arc::new(TemplateChat::inkling2()), generator.clone());
@@ -87,6 +102,34 @@ pub(crate) fn inkling(generator: &Arc<MockGenerator>, effort: &str, budget: Opti
 pub(crate) fn loaded_glm53(generator: &Arc<MockGenerator>) -> Slot {
     let chat = Arc::new(TemplateChat::glm53());
     Arc::new(OnceLock::from(on_chat(chat, generator.clone())))
+}
+
+/// GLM-5.3 with a vision tower, saying `pieces`, ending on `finish`.
+pub(crate) fn glm53v(pieces: &[&str], finish: Option<Finish>) -> Slot {
+    let generator = MockGenerator {
+        vision_model: Some("glm53v"),
+        finish,
+        ..MockGenerator::saying(pieces)
+    };
+    loaded_glm53(&Arc::new(generator))
+}
+
+/// GLM-style `<tool_call>` tags, after `<think>` blocks when `thinking`.
+pub(crate) fn tags_parser(thinking: bool) -> ResponseParser {
+    let mut fields = serde_json::Map::new();
+    if thinking {
+        let think = json!({"open": "<think>", "close": "</think>", "content": "text"});
+        fields.insert("thinking".into(), think);
+    }
+    let pair = r"<arg_key>(?P<key>[\s\S]*?)</arg_key>\s*<arg_value>(?P<value>[\s\S]*?)</arg_value>";
+    let calls = json!({
+        "open_pattern": r"<tool_call>\s*(?P<name>[^<\s]+)", "close": "</tool_call>",
+        "content": "tags", "content_args": {"pattern": pair},
+        "transform": {"type": "function", "function": {"name": "{name}", "arguments": "{content}"}},
+    });
+    fields.insert("tool_calls".into(), calls);
+    let cfg = json!({"response_template": {"fields": fields}}).to_string();
+    ResponseParser::from_config(&cfg).unwrap().unwrap()
 }
 
 /// The status and body of `method` on `path`, through `route`.

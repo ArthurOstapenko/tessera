@@ -1,8 +1,11 @@
-use crate::mocks::{MockGenerator, MockTokens, call, events, inkling, json, loaded, loaded_with};
+use crate::mocks::{
+    MockGenerator, MockTokens, StepsMock, call, chat_slot, done, events, inkling, json, loaded,
+    loaded_with, token,
+};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use tessera_chat::ResponseParser;
-use tessera_tasks::api::Tokens;
+use tessera_tasks::api::{Step, Tokens};
 
 #[test]
 fn completion_whole() {
@@ -107,14 +110,11 @@ fn tool_parser() -> ResponseParser {
 
 #[test]
 fn chat_tool_calls() {
-    let mock = Arc::new(MockGenerator {
-        pieces: vec![
-            "<|channel>thought\ncheck<channel|>".into(),
-            "<|tool_call>call:ping{a:<|\"|>o".into(),
-            "k<|\"|>}<tool_call|><|tool_call>call:go{}<tool_call|>".into(),
-        ],
-        ..MockGenerator::default()
-    });
+    let mock = Arc::new(MockGenerator::saying(&[
+        "<|channel>thought\ncheck<channel|>",
+        "<|tool_call>call:ping{a:<|\"|>o",
+        "k<|\"|>}<tool_call|><|tool_call>call:go{}<tool_call|>",
+    ]));
     let slot = loaded_with(&mock, true, Some(tool_parser()));
     let tool = json!({"type": "function", "function": {"name": "ping"}});
     let mut body = json!({
@@ -177,43 +177,12 @@ fn sampling_params_accepted() {
     assert_eq!(json(&slot, "/v1/completions", Some(body)).0, 200);
 }
 
-struct UnguidedMock(&'static str);
-
-impl tessera_tasks::api::Generator for UnguidedMock {
-    fn supports_guides(&self) -> bool {
-        false
-    }
-
-    fn generate(
-        &self,
-        _prompt: Vec<u32>,
-        _params: tessera_tasks::api::Params,
-        mut sink: tessera_tasks::api::Sink,
-    ) -> Result<(), tessera_tasks::Error> {
-        sink(tessera_tasks::api::Step::Done {
-            text: self.0.into(),
-            finish: tessera_tasks::api::Finish::Stop,
-            tokens: 1,
-            cached: 0,
-        });
-        Ok(())
-    }
+fn steps_slot(steps: Vec<Step>, guides: bool, parser: ResponseParser) -> crate::Slot {
+    chat_slot(Arc::new(StepsMock { steps, guides }), Some(parser))
 }
 
-fn custom_slot(
-    generator: Arc<dyn tessera_tasks::api::Generator>,
-    parser: ResponseParser,
-) -> crate::Slot {
-    let chat = Arc::new(crate::mocks::MockChat {
-        response: Some(parser),
-    });
-    Arc::new(std::sync::OnceLock::from(crate::mocks::on_chat(
-        chat, generator,
-    )))
-}
-
-fn unguided_slot(text: &'static str, parser: ResponseParser) -> crate::Slot {
-    custom_slot(Arc::new(UnguidedMock(text)), parser)
+fn unguided_slot(text: &str, parser: ResponseParser) -> crate::Slot {
+    steps_slot(vec![done(text, 1)], false, parser)
 }
 
 #[test]
@@ -295,10 +264,7 @@ fn check_think_with_content(
     }
     let cfg = json!({"response_template": {"fields": fields}}).to_string();
     let parser = ResponseParser::from_config(&cfg).unwrap().unwrap();
-    let mock = Arc::new(MockGenerator {
-        pieces: pieces.iter().map(|s| (*s).into()).collect(),
-        ..MockGenerator::default()
-    });
+    let mock = Arc::new(MockGenerator::saying(pieces));
     let slot = loaded_with(&mock, true, Some(parser));
     check_slot_think(&slot, want_reason, want_content, want_tokens);
 }
@@ -320,106 +286,31 @@ fn check_slot_think(slot: &crate::Slot, want_reason: &str, want_content: &str, w
     body["stream_options"] = json!({"include_usage": true});
     let (s_status, sse) = call(slot, "/v1/chat/completions", Some(body));
     assert_eq!(s_status, 200);
-    let mut content = String::new();
-    let mut reasoning = String::new();
-    for v in events(&sse) {
-        if let Some(c) = v["choices"][0]["delta"]["content"].as_str() {
-            content.push_str(c);
-        }
-        if let Some(r) = v["choices"][0]["delta"]["reasoning_content"].as_str() {
-            reasoning.push_str(r);
-        }
-    }
-    assert_eq!(content, want_content);
-    assert_eq!(reasoning, want_reason);
+    let ([content, reasoning], _) = streamed(&sse, 0);
+    assert_eq!((&*content, &*reasoning), (want_content, want_reason));
     assert!(
         sse.contains(&format!("\"reasoning_tokens\":{want_tokens}")),
         "sse: {sse}"
     );
 }
 
-struct StepsMock(Vec<tessera_tasks::api::Step>);
-
-impl tessera_tasks::api::Generator for StepsMock {
-    fn generate(
-        &self,
-        _prompt: Vec<u32>,
-        _params: tessera_tasks::api::Params,
-        mut sink: tessera_tasks::api::Sink,
-    ) -> Result<(), tessera_tasks::Error> {
-        for step in &self.0 {
-            if !sink(step.clone()) {
-                break;
-            }
-        }
-        Ok(())
-    }
-}
-
-fn steps_slot(steps: Vec<tessera_tasks::api::Step>, parser: ResponseParser) -> crate::Slot {
-    custom_slot(Arc::new(StepsMock(steps)), parser)
-}
-
 fn check_stop_tail_usage() {
-    use tessera_tasks::api::{Finish, Step};
     let cfg = json!({"response_template": {"fields": {
         "reasoning_content": {"open": "<think>", "close_pattern": "</think>", "content": "text"},
     }}})
     .to_string();
     let parser = ResponseParser::from_config(&cfg).unwrap().unwrap();
-    let flush = steps_slot(
-        vec![
-            Step::Token {
-                id: 1,
-                text: "preface".into(),
-            },
-            Step::Token {
-                id: 2,
-                text: " <think>".into(),
-            },
-            Step::Done {
-                text: "é".into(),
-                finish: Finish::Stop,
-                tokens: 2,
-                cached: 0,
-            },
-        ],
-        parser.clone(),
-    );
-    check_slot_think(&flush, "é", "preface ", 1);
+    let steps = vec![token(1, "preface"), token(2, " <think>"), done("é", 2)];
+    check_slot_think(&steps_slot(steps, true, parser.clone()), "é", "preface ", 1);
     // Tagged stop pieces keep third non-reasoning token uncounted.
-    let tagged = steps_slot(
-        vec![
-            Step::Text {
-                token: 1,
-                text: "<think>".into(),
-            },
-            Step::Text {
-                token: 1,
-                text: "a".into(),
-            },
-            Step::Text {
-                token: 2,
-                text: "</think".into(),
-            },
-            Step::Text {
-                token: 2,
-                text: ">".into(),
-            },
-            Step::Text {
-                token: 3,
-                text: "b".into(),
-            },
-            Step::Done {
-                text: String::new(),
-                finish: Finish::Stop,
-                tokens: 3,
-                cached: 0,
-            },
-        ],
-        parser,
-    );
-    check_slot_think(&tagged, "a", "b", 2);
+    let text = |token, text: &str| Step::Text {
+        token,
+        text: text.into(),
+    };
+    let pieces = [(1, "<think>"), (1, "a"), (2, "</think"), (2, ">"), (3, "b")];
+    let mut steps: Vec<Step> = pieces.iter().map(|&(t, s)| text(t, s)).collect();
+    steps.push(done("", 3));
+    check_slot_think(&steps_slot(steps, true, parser), "a", "b", 2);
 }
 
 fn check_xml_tool_case(
@@ -437,10 +328,7 @@ fn check_xml_tool_case(
         "transform": {"type": "function", "function": {"name": "{name}", "arguments": "{content}"}},
     }}}})
     .to_string();
-    let mock = Arc::new(MockGenerator {
-        pieces: pieces.iter().map(|s| (*s).into()).collect(),
-        ..MockGenerator::default()
-    });
+    let mock = Arc::new(MockGenerator::saying(pieces));
     let slot = loaded_with(&mock, true, ResponseParser::from_config(&tool_cfg).unwrap());
     let mut body = json!({
         "messages": [{"role": "user", "content": "hi"}],
@@ -463,21 +351,23 @@ fn check_xml_tool_case(
     body["stream"] = json!(true);
     let (s_status, sse) = call(&slot, "/v1/chat/completions", Some(body));
     assert_eq!(s_status, 200);
-    let (content, args) = streamed(&sse, want_args.len());
+    let ([content, _], args) = streamed(&sse, want_args.len());
     for ((raw, _), want) in args.iter().zip(want_args) {
         assert_eq!(&serde_json::from_str::<Value>(raw).unwrap(), want);
     }
     assert_eq!(content, want_content);
 }
 
-/// Streamed text, and each call's arguments and chunk count.
-fn streamed(sse: &str, calls: usize) -> (String, Vec<(String, usize)>) {
-    let mut content = String::new();
+/// Streamed text and reasoning, and each call's arguments and chunks.
+fn streamed(sse: &str, calls: usize) -> ([String; 2], Vec<(String, usize)>) {
+    let mut text = [String::new(), String::new()];
     let mut args = vec![(String::new(), 0); calls];
     for v in events(sse) {
         let delta = &v["choices"][0]["delta"];
-        if let Some(c) = delta["content"].as_str() {
-            content.push_str(c);
+        for (out, key) in text.iter_mut().zip(["content", "reasoning_content"]) {
+            if let Some(piece) = delta[key].as_str() {
+                out.push_str(piece);
+            }
         }
         for item in delta["tool_calls"].as_array().into_iter().flatten() {
             let i = item["index"].as_u64().unwrap() as usize;
@@ -487,7 +377,7 @@ fn streamed(sse: &str, calls: usize) -> (String, Vec<(String, usize)>) {
             }
         }
     }
-    (content, args)
+    (text, args)
 }
 
 fn check_lookahead_tools() {
@@ -663,7 +553,7 @@ fn lookahead_closer_usage() {
 
 #[test]
 fn chat_logprobs_content() {
-    use tessera_tasks::api::{Finish, Step, StepLogprob, TopLogprob};
+    use tessera_tasks::api::{StepLogprob, TopLogprob};
     let cfg = json!({"response_template": {"fields": {}}}).to_string();
     let parser = ResponseParser::from_config(&cfg).unwrap().unwrap();
     let entry = |tok: &str, lp: f32| StepLogprob {
@@ -683,22 +573,12 @@ fn chat_logprobs_content() {
             },
         ],
     };
-    let slot = steps_slot(
-        vec![
-            Step::Logprob(entry("hi", -0.2)),
-            Step::Token {
-                id: 1,
-                text: "hi".into(),
-            },
-            Step::Done {
-                text: String::new(),
-                finish: Finish::Stop,
-                tokens: 1,
-                cached: 0,
-            },
-        ],
-        parser,
-    );
+    let steps = vec![
+        Step::Logprob(entry("hi", -0.2)),
+        token(1, "hi"),
+        done("", 1),
+    ];
+    let slot = steps_slot(steps, true, parser);
     let req = json!({
         "messages": [{"role": "user", "content": "hi"}],
         "logprobs": true,
@@ -721,10 +601,7 @@ fn chat_logprobs_content() {
 /// Thinking off ends the prompt by tools, and budgets resolve.
 #[test]
 fn thinking_off_prefills() {
-    let generator = Arc::new(MockGenerator {
-        pieces: vec!["Yes.<|end_message|>".into()],
-        ..MockGenerator::default()
-    });
+    let generator = Arc::new(MockGenerator::saying(&["Yes.<|end_message|>"]));
     let slots = [None, Some(32)].map(|flag| inkling(&generator, "none", flag));
     let heard = |at: usize, path: &str, body: Value| {
         let got = call(&slots[at], path, Some(body)).1;

@@ -2,47 +2,32 @@ use crate::ranks::{Links, Ranks};
 use std::net::TcpListener;
 use tessera_engine::decoder::stepper;
 use tessera_engine::shared::Swiglu;
-use tessera_engine::{Asks, Engine, Norm, Pick, Recipe, Row, Settings, Weight};
+use tessera_engine::testing::{float_weights, host_settings, row};
+use tessera_engine::{Asks, Engine, Norm, Recipe, Settings};
 use tessera_models::decoder;
-use tessera_testkit::{Noise, tcp_bind, tcp_pair, weights};
+use tessera_testkit::{tcp_bind, tcp_pair};
 
-/// A faux-weight engine as `rank` of `peers`, or alone.
-fn engine(place: Option<(u32, &str, TcpListener)>, asks: Option<Asks>) -> Engine {
-    let mut ranks = Ranks::default();
-    if let Some((rank, peers, listener)) = place {
-        ranks.flag("--rank", &rank.to_string()).unwrap();
-        ranks.flag("--peers", peers).unwrap();
-        ranks.listen(listener);
-    }
+/// A faux-weight engine as one of `ranks`.
+fn engine(ranks: &Ranks, asks: Option<Asks>) -> Engine {
     let settings = Settings {
-        backend: Pick::Host,
         asks,
-        ..Settings::default()
+        ..host_settings()
     };
     let links = ranks
         .join(&settings, &Default::default(), &Default::default())
         .unwrap();
-    opened(&ranks, links, &settings).unwrap()
+    opened(ranks, links, &settings).unwrap()
 }
 
 /// Opens and loads the faux engine, then syncs ranks.
 fn opened(ranks: &Ranks, links: Option<Links>, settings: &Settings) -> Result<Engine, String> {
     let g = stepper::<Norm, Swiglu>(&decoder::Config::qwen3_small());
-    let stored = weights(&g, &mut Noise(3)).into_iter().map(Weight::Floats);
-    let stored: Vec<Weight> = stored.collect();
+    let stored = float_weights(&g, 3);
     let at = (&Recipe::default(), settings);
     let mut engine = ranks.open(links, g, 16, at)?;
     engine.load(&stored).map_err(|e| e.to_string())?;
     engine.ready().map_err(|e| e.to_string())?;
     Ok(engine)
-}
-
-/// Settings for the host backend.
-pub(crate) fn host() -> Settings {
-    Settings {
-        backend: Pick::Host,
-        ..Settings::default()
-    }
 }
 
 /// Rank 0 and rank 1 of two, on loopback listeners.
@@ -63,23 +48,11 @@ pub(crate) fn pair() -> [Ranks; 2] {
 #[test]
 fn ranks_match() {
     tcp_pair().unwrap();
-    let [mine, theirs] = [(); 2].map(|()| tcp_bind().unwrap());
-    let addr = |l: &TcpListener| l.local_addr().unwrap().to_string();
-    let peers = format!("{},{}", addr(&mine), addr(&theirs));
-    let their_peers = peers.clone();
-    let follower = std::thread::spawn(move || {
-        engine(Some((1, &their_peers, theirs)), None)
-            .follow()
-            .unwrap();
-    });
+    let [mine, theirs] = pair();
+    let follower = std::thread::spawn(move || engine(&theirs, None).follow().unwrap());
     let asks = Asks::default();
-    let mut lead = engine(Some((0, &peers, mine)), Some(asks.clone()));
-    let mut alone = engine(None, None);
-    let row = |slot, token, position| Row {
-        slot,
-        token,
-        position,
-    };
+    let mut lead = engine(&mine, Some(asks.clone()));
+    let mut alone = engine(&Ranks::default(), None);
     for rows in [vec![row(0, 5, 0), row(1, 7, 0)], vec![row(0, 4, 1)]] {
         assert_eq!(lead.step(&rows).unwrap(), alone.step(&rows).unwrap());
     }
@@ -129,7 +102,7 @@ fn sizes_ranks_offline() {
     ranks.flag("--peers", "127.0.0.1:1,127.0.0.2:1").unwrap();
     ranks.flag("--sums", "arx").unwrap();
     assert!(!ranks.follows());
-    let settings = host();
+    let settings = host_settings();
     let links = ranks
         .join(&settings, &Default::default(), &Default::default())
         .unwrap();
@@ -142,7 +115,7 @@ fn sizes_ranks_offline() {
 #[test]
 fn ranks_reload_together() {
     let [lead, other] = pair();
-    let settings = host();
+    let settings = host_settings();
     let rejoin = |ranks: &Ranks| ranks.rejoin(&settings, &Default::default()).unwrap();
     let theirs = settings.clone();
     let follower = std::thread::spawn(move || {
@@ -165,11 +138,7 @@ fn ranks_reload_together() {
     assert!(opened(&lead, rejoin(&lead), &settings).is_err());
     let mut eng = opened(&lead, rejoin(&lead), &settings).unwrap();
     let mut alone = opened(&Ranks::default(), None, &settings).unwrap();
-    let rows = [Row {
-        slot: 0,
-        token: 5,
-        position: 0,
-    }];
+    let rows = [row(0, 5, 0)];
     assert_eq!(eng.step(&rows).unwrap(), alone.step(&rows).unwrap());
     eng.dismiss().unwrap();
     assert_eq!(follower.join().unwrap().as_deref(), Some(&b"{}"[..]));

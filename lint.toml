@@ -116,7 +116,7 @@ crate_test_limits = [
     { path = "frontend/overlay/", max = 22, reason = "Measured 22. Target 15." },
     { path = "frontend/recipe/", max = 30, reason = "Measured 30. Target 15." },
     { path = "frontend/script/", max = 16, reason = "Measured 16. Target 15." },
-    { path = "frontend/serve/", max = 27, reason = "Measured 27. Target 15." },
+    { path = "frontend/serve/", max = 25, reason = "Measured 25. Target 15." },
     { path = "frontend/settings/", max = 19, reason = "Measured 19. Target 15." },
     { path = "frontend/tasks/", max = 17, reason = "Measured 17. Target 15." },
     { path = "frontend/tern/", max = 11, reason = "Frozen at measured 11. Target 15." },
