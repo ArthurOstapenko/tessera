@@ -96,7 +96,7 @@ impl<'a> AttendTune<'a> {
     pub(super) fn at(tree: &'a Tree, kind: AttendKind, rows: usize) -> Self {
         let target = plan_target(tree, rows);
         match kind {
-            AttendKind::Mla => Self::Mla(MlaTune::at(&tree.knobs, target)),
+            AttendKind::Mla | AttendKind::MlaNoPe => Self::Mla(MlaTune::at(&tree.knobs, target)),
             AttendKind::Mla64 | AttendKind::Mla64NoPe => {
                 Self::Mla64(Mla64Tune::at(&tree.knobs, target))
             }
@@ -219,7 +219,7 @@ pub(super) fn split_count(
         return wave_splits(groups, seen, wave, cap, tune.split_min_keys());
     }
     let ends: &[usize] = match kind {
-        AttendKind::Mla => &[8, 16, 64, 128],
+        AttendKind::Mla | AttendKind::MlaNoPe => &[8, 16, 64, 128],
         AttendKind::Mla64 | AttendKind::Mla64NoPe => &[1, 2, 4, 8, 16],
         AttendKind::Gqa if seen > 2048 => &[2, 8, 16, 32, 64, 128],
         AttendKind::Gqa => &[16, 32, 64, 128],
