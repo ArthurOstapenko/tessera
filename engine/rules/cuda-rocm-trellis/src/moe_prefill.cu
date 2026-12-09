@@ -688,6 +688,7 @@ template <u32 WW, bool DUAL> static __device__ __forceinline__ void pf_down_epil
     const float acc[PF_NT][4], const float* down_sv, const void* signs_out, float* out, u32 ob,
     u32 nr, u32 raw, u32 n, u32 flags, u32 j, u32 lane, pf_down_smem<WW, DUAL>& sm, const pf_order& o) {
     bool order = (flags & PF_ORDER) != 0u, down_bf16 = (flags & PF_DOWN_Y_BF16) != 0u, fcast = !order && (flags & PF_OUT_BF16) != 0u;
+    if (fcast) pf_cast_wait(o, ob, n);
     u32 base_col = (ob << 7u) + (lane << 2u), col = (j << 4u) + (lane >> 2u), rc = (lane & 3u) << 1u;
     u64 fcast_off = fcast ? (u64(ob) * (o.rows / o.k_top) * 128ull + (lane << 2u)) : 0ull;
     float sc[4]; trellis::load4(down_sv + u64(raw) * n + base_col, sc);
@@ -803,13 +804,17 @@ template <u32 BOOK, bool DUAL> static __device__ __forceinline__ void pf_down_bi
 }
 #define PF_DOWN_FINISH(DUAL) \
     if ((flags & PF_ORDER) == 0u && (flags & PF_OUT_BF16) != 0u) { \
-        for (u32 d = 0u; d < ((DUAL && pt.has1) ? 2u : 1u); d++) pf_cast_finish(o, pt.ob0 + d, pt.num_t, out, n); \
+        for (u32 d = 0u; d < ((DUAL && pt.has1) ? 2u : 1u); d++) { pf_cast_wait(o, pt.ob0 + d, n); pf_cast_finish(o, pt.ob0 + d, pt.num_t, out, n); } \
     }
 #define PF_DOWN_PROLOGUE(DUAL, K2ARG) \
     if (pf_down_zero(((flags & PF_ORDER) == 0u && (flags & PF_OUT_BF16) != 0u) ? pick : out, rows, k_top, n, flags)) return; \
     __shared__ pf_down_tile pt; __shared__ pf_order o; __shared__ bool ok; \
     if (threadIdx.x == 0u) { o = pf_order{pick, done, rows, k_top}; ok = pf_down_start<DUAL>(meta, down_w, rows, n, ffn, count, first, K2ARG, flags, pt); } \
     prim::block_sync(); \
+    if ((flags & PF_ORDER) == 0u && (flags & PF_OUT_BF16) != 0u) { \
+        if (pt.in_grid) { for (u32 d = 0u; d < ((DUAL && pt.has1) ? 2u : 1u); d++) pf_cast_init(o, pt.ob0 + d, n); } \
+        else if (pt.num_t == 0u) { pf_cast_empty(out, n, rows, k_top, DUAL); return; } \
+    } \
     if (!ok && pt.off && pt.nr > 0u && (flags & PF_ORDER) != 0u) pf_order_off(o, pt.rids, pt.nr, pt.ob0, pt.has1, out, n, (flags & PF_OUT_BF16) != 0u); \
     if (!ok) { if (pt.in_grid) { PF_DOWN_FINISH(DUAL) } return; }
 #define PF_DOWN_FAST(NAME, K2, BOOK, DUAL, WW) extern "C" __global__ __launch_bounds__(PF_THREADS, (DUAL) ? PF_DOWN_BLK : PF_DN1_BLK) void NAME(PF_DOWN_ARGS) { (void)dk2; (void)dbook; PF_DOWN_PROLOGUE(DUAL, K2) { __shared__ pf_down_smem<WW, DUAL> sm; pf_down_body<K2, BOOK, DUAL, WW>(PF_DN_A); } PF_DOWN_FINISH(DUAL) }

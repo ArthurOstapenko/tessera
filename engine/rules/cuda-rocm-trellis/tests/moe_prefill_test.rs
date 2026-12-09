@@ -523,6 +523,7 @@ fn pf_cuda_edges() {
         &[][..],
         &["ordered=1"][..],
         &["ordered=0", "fused_cast=1"][..],
+        &["ordered=0", "fused_cast=1", "dual_ob=1"][..],
     ] {
         let cases = [
             (
@@ -765,13 +766,26 @@ fn pf_fuse_and_swizzle() {
     let tp4 = moe_graph(spec_dims(256, 8, 6144, 512, 6144), None);
     let p_2304 = pk(&gb10, &tp4, "trellis_k4_mul1", 2304, &[]);
     assert_entries("tp4_2304_ord", &p_2304, &["pf_dn1_k4_mul1"]);
-    let p_4096 = pk(&gb10, &tp4, "trellis_k4_mul1", 4096, &[]);
+    for (rows, want_sw) in [
+        (4096u64, "#define PF_DOWN_SWIZZLE 4"),
+        (8192, "#define PF_DOWN_SWIZZLE 2"),
+    ] {
+        let p = pk(&gb10, &tp4, "trellis_k4_mul1", rows, &[]);
+        assert!(has_def(&p, "pf_dn1_k4_mul1", want_sw), "rows={rows}");
+        assert!(!entries(&p, |_| true).contains(&"ptr_cast_bf16"));
+        let dn = p
+            .steps
+            .iter()
+            .find(|s| s.kernel.name() == "picked_trellis_pf_down")
+            .unwrap();
+        assert_eq!(dn.kernel.launches(dn).len(), 1);
+    }
+    let p_d2 = pk(&gb10, &tp4, "trellis_k4_mul1", 4096, &["single_ob_max_k=0"]);
     assert!(has_def(
-        &p_4096,
+        &p_d2,
         "pf_dn2_k4_mul1",
         "#define PF_DOWN_SWIZZLE 1"
     ));
-    assert!(!entries(&p_4096, |_| true).contains(&"ptr_cast_bf16"));
     // Non-MX8 lowers at 2 rows/expert on sm_121.
     let g128 = moe_graph(spec_dims(128, 8, 512, 512, 512), None);
     let has_pf = |f, r, ks| has_rule(&pk(&gb10, &g128, f, r, ks), "picked_trellis_moe_prefill");

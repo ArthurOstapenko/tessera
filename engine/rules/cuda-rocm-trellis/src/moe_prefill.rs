@@ -61,11 +61,14 @@ tessera_registry::knob_table! {
     swizzle_wide_mb = 20, knob 0..=64;
     mx8_f16 = 0, knob 0..=1;
     fused_cast = 0, knob 0..=1;
+    single_ob_max_k = 0, knob 0..=4096;
+    single_ob_pick_mb = 8, knob 1..=64;
     min_rows_per_expert = 8, chip "sm_120";
     min_rows_per_expert = 8, chip "sm_121";
     down_swizzle = 1, chip "sm_121";
     ordered_max_mb = 11, chip "sm_121";
     fused_cast = 1, chip "sm_121";
+    single_ob_max_k = 512, chip "sm_121";
 }
 
 fn pf_mx8_codes(codes: &[(u32, u32)], f16: bool) -> bool {
@@ -636,8 +639,8 @@ fn down_launches(k: &PfDown, step: &Step) -> Vec<Launch> {
         args_with(k.b.flags | PF_ZERO_PHASE),
         args_with(k.b.flags),
     );
-    // Ordered sums write every output directly.
-    if order {
+    // Ordered sums and fused-cast slices initialize in L2.
+    if order || k.b.has(PF_OUT_BF16) {
         launches.remove(0);
     }
     launches
@@ -773,28 +776,34 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         down_flags |= PF_HAS_SIGNS_OUT | bit(m.down.o_bf16, PF_SIGNS_OUT_BF16);
         down_step_reads.push(Read::Node(m.down_reads[5]));
     }
-    let dual_ob = tune.dual_ob().map_or(!order, |v| v != 0);
-    let d3 = (!mx8 && bm <= 32 && m.dk2 == 3).then_some(3);
-    let down_min_blocks = tune.down_min_blocks().map(|v| v as u32).or(d3);
     let sw_set = tree
         .knobs
         .lookup_at("picked_trellis_moe_prefill", "down_swizzle", &tgt)
         .is_some();
+    let can_fcast = out_bf16 && !order && tune.fused_cast() != 0;
+    let single_ob =
+        can_fcast && mx8 && m.down.k <= tune.single_ob_max_k() && tune.down_swizzle() > 0;
+    let dual_ob = tune.dual_ob().map_or(!order && !single_ob, |v| v != 0);
+    let d3 = (!mx8 && bm <= 32 && m.dk2 == 3).then_some(3);
+    let down_min_blocks = tune.down_min_blocks().map(|v| v as u32).or(d3);
     let mut down_swizzle = if order { 0 } else { tune.down_swizzle() as u32 };
     let sw_mb = if !mx8 { 16 } else { tune.swizzle_wide_mb() };
-    if !sw_set && down_swizzle == 1 && down_pre > (sw_mb << 20) {
-        down_swizzle = if !mx8 { 7 } else { 4 };
+    let ob_bytes = m.rows * BLOCK * 4 * (1 + usize::from(dual_ob));
+    if !sw_set && down_swizzle == 1 {
+        if !dual_ob && single_ob {
+            let want = if down_pre >= (12 << 20) { 4 } else { 2 };
+            let cap = ((tune.single_ob_pick_mb() << 20) / ob_bytes.max(1)).max(1);
+            down_swizzle = want.min(cap) as u32;
+        } else if down_pre > (sw_mb << 20) {
+            down_swizzle = if !mx8 { 7 } else { 4 };
+        }
     }
     let fc_set = tree
         .knobs
         .lookup_at("picked_trellis_moe_prefill", "fused_cast", &tgt)
         .is_some();
-    let fc_active =
-        m.rows * BLOCK * 4 * (1 + usize::from(dual_ob)) * (down_swizzle as usize).max(1);
-    let fused_cast = out_bf16
-        && !order
-        && tune.fused_cast() != 0
-        && (fc_set || (down_swizzle > 0 && fc_active <= (16 << 20)));
+    let fc_active = ob_bytes * (down_swizzle as usize).max(1);
+    let fused_cast = can_fcast && (fc_set || (down_swizzle > 0 && fc_active <= (16 << 20)));
     if fused_cast {
         down_flags |= PF_OUT_BF16;
     }
@@ -883,7 +892,7 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         let (scratch, counters) = if order {
             (m.total_rows * m.out_dim, m.out_dim / BLOCK * m.rows)
         } else {
-            (m.rows * m.out_dim, m.out_dim / BLOCK)
+            (m.rows * m.out_dim, 2 * (m.out_dim / BLOCK))
         };
         drafts.push(down.scratch(scratch).counters(counters));
     }

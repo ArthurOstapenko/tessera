@@ -78,6 +78,53 @@ static __device__ __forceinline__ void pf_order_finish(
         if (lane == 0u) o.done[u64(ob) * tokens + m] = 0u;
     }
 }
+static __device__ __forceinline__ u32 pf_ld_acq(const u32* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    u32 v; asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p)); return v;
+#else
+    return atomicAdd(const_cast<u32*>(p), 0u);
+#endif
+}
+// First CTA per output block zeroes its L2 scratch slice.
+static __device__ __forceinline__ void pf_cast_init(const pf_order& o, u32 ob, u32 n) {
+    u32* flag = o.done + (n >> 7u) + ob;
+    if (pf_ld_acq(flag) == 2u) return;
+    __shared__ bool mine;
+    if (threadIdx.x == 0u) mine = (atomicCAS(flag, 0u, 1u) == 0u);
+    prim::block_sync();
+    if (!mine) return;
+    u32 tokens = o.rows / o.k_top, n_v4 = tokens * 32u;
+    float* base = o.pick + u64(ob) * tokens * 128u;
+    for (u32 i = threadIdx.x; i < n_v4; i += PF_THREADS)
+        pf_order_st(base + (i << 2u), make_float4(0.f, 0.f, 0.f, 0.f));
+    prim::block_sync();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    if (threadIdx.x == 0u) asm volatile("st.release.gpu.global.u32 [%0], 2;" :: "l"(flag) : "memory");
+#else
+    __threadfence();
+    if (threadIdx.x == 0u) atomicExch(flag, 2u);
+#endif
+}
+static __device__ __forceinline__ void pf_cast_wait(const pf_order& o, u32 ob, u32 n) {
+    const u32* flag = o.done + (n >> 7u) + ob;
+    if (threadIdx.x == 0u) {
+        while (pf_ld_acq(flag) != 2u) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+            __nanosleep(64u);
+#endif
+        }
+    }
+    prim::block_sync();
+}
+static __device__ __forceinline__ void pf_cast_empty(float* out, u32 n, u32 rows, u32 k_top, bool dual) {
+    u32 n_ob = n >> 7u, across = dual ? ((n_ob + 1u) >> 1u) : n_ob;
+    if (blockIdx.y != 0u || blockIdx.x >= across) return;
+    u32 ob0 = dual ? (blockIdx.x << 1u) : blockIdx.x, lim = min(n_ob, ob0 + (dual ? 2u : 1u));
+    u32 tokens = rows / k_top, j = threadIdx.x >> 5u, c = (threadIdx.x & 31u) << 2u;
+    for (u32 ob = ob0; ob < lim; ob++)
+        for (u32 m = j; m < tokens; m += 8u)
+            *reinterpret_cast<uint2*>(reinterpret_cast<u16*>(out) + u64(m) * n + (ob << 7u) + c) = make_uint2(0u, 0u);
+}
 // Casts finished f32 scratch slice to BF16 and discards L2.
 static __device__ __forceinline__ void pf_cast_finish(
     const pf_order& o, u32 ob, u32 num_t, float* out, u32 n) {
@@ -103,7 +150,7 @@ static __device__ __forceinline__ void pf_cast_finish(
 #endif
     }
     prim::block_sync();
-    if (tid == 0u) o.done[ob] = 0u;
+    if (tid == 0u) { o.done[ob] = 0u; o.done[(n >> 7u) + ob] = 0u; }
 }
 // Writes zeros for off-rank routes so tokens still complete.
 static __device__ __forceinline__ void pf_order_off(
