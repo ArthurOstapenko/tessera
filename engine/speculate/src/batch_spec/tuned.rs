@@ -31,6 +31,7 @@ tessera_registry::knob_table! {
     beam_width = BEAM_WIDTH, knob 1..=4;
     beam_chain_conf = BEAM_CHAIN_CONF, knob 0..=100;
     beam_fork_gap = BEAM_FORK_GAP, knob 0..=1000;
+    pack_prefill = 1, knob 0..=1;
 }
 
 /// Reads `kernel:name` from the recipe of the target.
@@ -44,6 +45,9 @@ impl BatchCore<'_> {
         }
         if let Some(slices) = knob("spec", "prefill_slices") {
             self.prefill_slices = slices.clamp(1, 64);
+        }
+        if let Some(pack) = knob("spec", "pack_prefill") {
+            self.pack = pack > 0;
         }
         let percent = |name| knob("kv", name).unwrap_or(200);
         self.pool = [percent("grow_percent"), percent("keep_percent")];

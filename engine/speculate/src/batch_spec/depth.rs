@@ -112,16 +112,7 @@ impl BatchMtp<'_> {
         ) {
             let (ex, kp) =
                 self.apply_batch_mtp(&jobs[r.clone()], raw_taps, &depths[r], hold, false, |j| {
-                    (
-                        j.active_idx,
-                        crate::mtp_draft::MtpJob {
-                            slot: j.slot,
-                            old_start: j.old_start,
-                            new_start: j.new_start,
-                            tokens: &j.committed,
-                            tap_row_off: j.tap_row_off,
-                        },
-                    )
+                    (j.active_idx, j.job())
                 })?;
             executed.extend(ex);
             kept.extend(kp);

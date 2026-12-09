@@ -4,9 +4,10 @@ mod common;
 
 use common::{
     asks, collect_ids, gen_ids, greedy_answers, host_settings, ids_of, kept_count, mla_cfg,
-    open_mtp, open_target, req, run_all, sink, spec_events, zero_last,
+    open_mtp, open_target, ple_table, req, run_all, run_each, sink, spec_events, zero_last,
 };
-use tessera_engine::{Event, Request};
+use tessera_engine::qwen4_exp::{Config, Moe, mtp_config, mtp_stepper, mtp_tap_layer, stepper};
+use tessera_engine::{Event, PleStore, Request};
 use tessera_graph::DimName::{Context, Picks, Rows, Segments, Seqs};
 use tessera_graph::{DType, Parts, Role, shard_mode, trim};
 use tessera_lower::form::{BF16_FORM, named};
@@ -325,5 +326,95 @@ fn verify_rows_mixed() {
         let top = |r: &[f32]| (0..r.len()).fold(0, |b, i| if r[i] > r[b] { i } else { b });
         let want: Vec<u32> = all.chunks(vocab).map(|r| top(r) as u32).collect();
         assert_eq!(ids, want);
+    }
+}
+
+/// One round prefills several prompts, as each would alone.
+#[test]
+fn qwen4_mtp_packs_prefill() {
+    let mut c = Config::tiny();
+    (c.stack.max_seqs, c.stack.max_context) = (4, 32);
+    c.stack.taps = vec![mtp_tap_layer(&c)];
+    let (tg, mg) = (stepper::<Moe>(&c), mtp_stepper::<Moe>(&mtp_config(&c)));
+    let (tw, mw) = (weights(&tg, &mut Noise(51)), weights(&mg, &mut Noise(53)));
+    let s = host_settings();
+    let prompts: [(&[u32], usize); 4] = [
+        (&[1, 3, 5, 2, 7], 6),
+        (&[4, 2, 6], 6),
+        (&[9, 8, 7, 6, 5, 4, 3], 6),
+        (&[9], 1),
+    ];
+    let ask = || {
+        let mut rs = asks(&prompts);
+        // Only the anchor, which the host samples inside the pack.
+        let p = &mut rs[3].sampling;
+        (p.temperature, p.top_k, p.seed) = (0.7, 4, Some(3));
+        rs
+    };
+    let run = |pack: usize, each: bool| {
+        let mut target = open_target(&tg, &tw, 32, &s);
+        target.set_ple(PleStore::open(ple_table().1).unwrap());
+        let mut drafter = open_mtp(&mg, &mw, 32, &s);
+        let knob = move |k: &str, n: &str| (k, n) == ("spec", "pack_prefill");
+        let batch = BatchMtp::new(&mut target, &mut drafter, 2).unwrap();
+        let mut batch = batch.with_knobs(move |k, n| knob(k, n).then_some(pack));
+        if each {
+            return ids_of(&run_each(&mut batch, ask()));
+        }
+        let mut rxs = Vec::new();
+        for r in ask() {
+            let (tx, rx) = sink();
+            batch.submit(r, tx);
+            rxs.push(rx);
+        }
+        let take = || ids_of(&Vec::from_iter(rxs.iter().map(|r| r.try_iter().collect())));
+        assert!(batch.step().unwrap());
+        let first = take();
+        // With packing off only the oldest prompt starts.
+        let started = first.iter().filter(|g| !g.is_empty()).count();
+        assert_eq!(started, 1 + 3 * pack, "one round: {first:?}");
+        while batch.step().unwrap() {}
+        let rest = first.into_iter().zip(take());
+        rest.map(|(a, b)| [a, b].concat()).collect::<Vec<_>>()
+    };
+    let alone = run(1, true);
+    assert_eq!(run(1, false), alone);
+    assert_eq!(run(0, false), alone);
+}
+
+/// Packed chunks under exact reuse restore as a cold prefill.
+#[test]
+fn qwen4_mtp_packs_reuse() {
+    let mut c = Config::tiny();
+    (c.stack.max_seqs, c.stack.max_context) = (4, 48);
+    c.stack.taps = vec![mtp_tap_layer(&c)];
+    let (tg, mg) = (stepper::<Moe>(&c), mtp_stepper::<Moe>(&mtp_config(&c)));
+    let (tw, mw) = (weights(&tg, &mut Noise(61)), weights(&mg, &mut Noise(67)));
+    let s = host_settings();
+    let open_t = || {
+        let mut target = open_target(&tg, &tw, 48, &s);
+        target.set_ple(PleStore::open(ple_table().1).unwrap());
+        target
+    };
+    let (mut target, mut drafter) = (open_t(), open_mtp(&mg, &mw, 48, &s));
+    let mut batch = BatchMtp::new(&mut target, &mut drafter, 2)
+        .unwrap()
+        .with_prefill_chunk(3);
+    batch.reuse();
+    let firsts = [
+        vec![1, 3, 5, 2, 7, 4, 6, 8, 2],
+        vec![4, 2, 6, 8, 1, 3, 5, 7],
+        vec![9, 8, 7, 6, 5, 4, 3, 2, 1, 6],
+    ];
+    // Each prompt leaves its first turn one token early.
+    let cut = |p: Vec<u32>| [&p[..p.len() - 1], &[5, 9]].concat();
+    let seconds = firsts.clone().map(cut);
+    for (turn, ps) in [firsts, seconds].into_iter().enumerate() {
+        let ps = ps.map(|p| (p, 4));
+        // All prompts prefill together, three rows a round.
+        let got = run_all(&mut batch, asks(&ps));
+        let kept = got.iter().all(|e| kept_count(e) > 0);
+        assert!(turn == 0 || kept, "no reuse: {got:?}");
+        assert_eq!(ids_of(&got), greedy_answers(&mut open_t(), &ps));
     }
 }
