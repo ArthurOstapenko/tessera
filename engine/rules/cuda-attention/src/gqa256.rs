@@ -16,6 +16,7 @@ const GQA256_WIDTH: usize = 256;
 const GQA256_STRIDE: usize = GQA256_WIDTH + 4;
 const GQA256_SMEM: usize = 22_016;
 const GQA256_FP8_SMEM: usize = 27_952;
+const GQA256_FP8_MMA_SMEM: usize = 19_504;
 const GQA256_NVFP4_SMEM: usize = 28_976;
 const GQA256_F32_FP8_SMEM: usize = 8_208;
 const GQA256_F32_SMEM: usize = 16_400;
@@ -36,6 +37,7 @@ tessera_registry::knob_table! {
     split_cap = 32, knob 1..=32;
     min_blocks, knob 1..=4, unset;
     reduce_min_blocks, knob 1..=8, unset;
+    fp8_mma = 0, knob 0..=1;
 }
 
 tessera_registry::knob_table! {
@@ -52,6 +54,7 @@ struct GqaKnobs {
     min_blocks: Option<usize>,
     min_groups: usize,
     reduce_min_blocks: Option<usize>,
+    fp8_mma: bool,
 }
 
 impl GqaKnobs {
@@ -66,6 +69,7 @@ impl GqaKnobs {
                 min_blocks: t.min_blocks(),
                 min_groups: t.min_groups(),
                 reduce_min_blocks: None,
+                fp8_mma: false,
             }
         } else {
             let t = Bf16Tune::at(&tree.knobs, target);
@@ -76,6 +80,7 @@ impl GqaKnobs {
                 min_blocks: t.min_blocks(),
                 min_groups: 1,
                 reduce_min_blocks: t.reduce_min_blocks(),
+                fp8_mma: t.fp8_mma() != 0,
             }
         }
     }
@@ -139,7 +144,7 @@ fn gqa256_fixed(
     source = gqa256_attn_source(self),
     launches = gqa256_launches,
     load = gqa256_load,
-    load_key = tessera_lower::load_key(((self.exact, self.rows, self.queries, self.heads, self.kv_heads, self.keys, self.context), (self.kept.name(), self.is_index, self.picks, self.ragged, self.has_sinks, self.scale.to_bits()), (self.window, self.splits, self.min_blocks, self.x_bf16, self.y_bf16, self.kv_form.name(), self.entry))),
+    load_key = tessera_lower::load_key(((self.exact, self.rows, self.queries, self.heads, self.kv_heads, self.keys, self.context), (self.kept.name(), self.is_index, self.picks, self.ragged, self.has_sinks, self.scale.to_bits()), (self.window, self.splits, self.min_blocks, self.fp8_mma, self.x_bf16, self.y_bf16, self.kv_form.name(), self.entry))),
     unproven,
 )]
 struct FastGqa256 {
@@ -159,6 +164,7 @@ struct FastGqa256 {
     window: (usize, usize),
     splits: usize,
     min_blocks: Option<u32>,
+    fp8_mma: bool,
     x_bf16: bool,
     y_bf16: bool,
     kv_form: &'static dyn Stored,
@@ -184,6 +190,7 @@ impl FastGqa256 {
 
     fn smem(&self) -> usize {
         match (self.exact, self.kv_form.name()) {
+            (false, "fp8") if self.fp8_mma => GQA256_FP8_MMA_SMEM,
             (false, "fp8") => GQA256_FP8_SMEM,
             (false, "nvfp4_g16") => GQA256_NVFP4_SMEM,
             (false, _) => GQA256_SMEM,
@@ -211,6 +218,7 @@ fn gqa256_emits(k: &FastGqa256, form: &dyn Stored) -> bool {
 fn gqa256_needs(k: &FastGqa256) -> Needs {
     Needs {
         fp16_tile: !k.exact,
+        mxfp8_tile: k.fp8_mma,
         ..needs(Backend::Cuda, k.smem(), GQA256_THREADS)
     }
 }
@@ -221,8 +229,15 @@ fn gqa256_attn_source(k: &FastGqa256) -> Source {
         (false, "fp8" | "nvfp4_g16") => (gqa256_source(), "GQA256_FP8_MIN_BLOCKS"),
         (false, _) => (gqa256_source(), "GQA256_MIN_BLOCKS"),
     };
-    let def = k.min_blocks.map(|v| (key, v as usize));
-    gqa256_fixed(base, k.entry, io_defs(def, k.x_bf16, k.y_bf16, false))
+    let mut defs: Vec<(&'static str, usize)> = k
+        .min_blocks
+        .map(|v| (key, v as usize))
+        .into_iter()
+        .collect();
+    if k.fp8_mma {
+        defs.push(("GQA256_FP8_MMA", 1));
+    }
+    gqa256_fixed(base, k.entry, io_defs(defs, k.x_bf16, k.y_bf16, false))
 }
 
 fn gqa256_load(k: &FastGqa256, _: usize) -> Option<Load> {
@@ -524,6 +539,7 @@ fn check_gqa256_mode(tree: &Tree, at: T, exact: bool) -> Option<Result<Vec<Draft
         window,
         splits,
         min_blocks: tune.min_blocks.map(|v| v as u32),
+        fp8_mma: !exact && kv_form.name() == "fp8" && tune.fp8_mma,
         x_bf16,
         y_bf16: attend_y_bf16,
         kv_form,

@@ -806,20 +806,39 @@ fn gqa256_fp8_ring_wrap() {
         let views: Vec<_> = feeds.iter().map(Tensor::view).collect();
         for settings in cuda_runs!() {
             for splits in [1usize, 2] {
-                let dev = fp8_dev(
+                let base = fp8_dev(
                     Device::guess(&settings),
                     Pins::all(BF16_FORM).kept(kv_form),
                     Some(splits),
                 );
-                let mut runner = open(lower(&g, 0, &sizes, &dev).unwrap(), &settings).unwrap();
-                for rep in 0..8 {
-                    let got = runner.run(&views).unwrap();
-                    assert_close(
-                        &format!("{} ring splits={splits} rep={rep}", kv_form.name()),
-                        got[0].floats().unwrap(),
-                        want[0].floats().unwrap(),
-                        tol,
-                    );
+                let has_mma = kv_form.name() == "fp8"
+                    && base
+                        .platform
+                        .row
+                        .as_ref()
+                        .is_some_and(|r| r.mxfp8_tile.is_some());
+                for fp8_mma in [false, true] {
+                    if fp8_mma && !has_mma {
+                        continue;
+                    }
+                    let mut dev = base.clone();
+                    if fp8_mma {
+                        dev.knobs.parse("fast_gqa256_attend:fp8_mma=1").unwrap();
+                    }
+                    let mut runner = open(lower(&g, 0, &sizes, &dev).unwrap(), &settings).unwrap();
+                    let t = if fp8_mma { tol.max(3.0e-2) } else { tol };
+                    for rep in 0..8 {
+                        let got = runner.run(&views).unwrap();
+                        assert_close(
+                            &format!(
+                                "{} ring mma={fp8_mma} splits={splits} rep={rep}",
+                                kv_form.name()
+                            ),
+                            got[0].floats().unwrap(),
+                            want[0].floats().unwrap(),
+                            t,
+                        );
+                    }
                 }
             }
         }

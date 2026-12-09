@@ -10,6 +10,8 @@
 #ifndef GQA256_FP8_MIN_BLOCKS
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
 #define GQA256_FP8_MIN_BLOCKS 2
+#elif defined(GQA256_FP8_MMA)
+#define GQA256_FP8_MIN_BLOCKS 4
 #else
 #define GQA256_FP8_MIN_BLOCKS 3
 #endif
@@ -75,6 +77,42 @@ static __device__ __forceinline__ void gqa_unscale_acc(float acc[4][4]) {
     (void)acc;
 #endif
 }
+
+#if defined(GQA256_FP8_MMA) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 890 || __CUDA_ARCH__ >= 1200)
+#define GQA_HAVE_FP8_MMA 1
+#else
+#define GQA_HAVE_FP8_MMA 0
+#endif
+
+static __device__ __forceinline__ u16 gqa_e4m3x2(float lo, float hi) {
+#if GQA_HAVE_FP8_MMA
+    u16 out; asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(out) : "f"(lo), "f"(hi)); return out;
+#else
+    (void)lo; (void)hi; return 0u;
+#endif
+}
+static __device__ __forceinline__ u32 gqa_pack_e4m3x4(float4 v, float inv) {
+    return u32(gqa_e4m3x2(v.x * inv, v.y * inv)) | (u32(gqa_e4m3x2(v.z * inv, v.w * inv)) << 16u);
+}
+static __device__ __forceinline__ void gqa_mma_fp8(float d[4], const u32 a[4], const u32 b[2]) {
+#if GQA_HAVE_FP8_MMA
+    asm("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+#else
+    (void)d; (void)a; (void)b;
+#endif
+}
+static __device__ __forceinline__ float4 gqa_load_q4_f32(const mma::x_t* p) {
+#if defined(X_BF16)
+    uint2 h = *reinterpret_cast<const uint2*>(p);
+    return make_float4(__uint_as_float(h.x << 16u), __uint_as_float(h.x & 0xFFFF0000u),
+                       __uint_as_float(h.y << 16u), __uint_as_float(h.y & 0xFFFF0000u));
+#else
+    return *reinterpret_cast<const float4*>(p);
+#endif
+}
+static __device__ __forceinline__ float gqa_max4(float4 v) { return fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))); }
 
 static __device__ __forceinline__ float gqa_fmax(float a, float b) {
     return (a >= b || isnan(a)) ? a : b;
@@ -145,40 +183,37 @@ static __device__ __forceinline__ uint4 gqa_nvfp4_unpack8(u32 q, u32 sc_f16x2) {
 
 struct alignas(16) gqa256_fp8_smem {
     union {
+#if defined(GQA256_FP8_MMA)
+        u8 v_u8[32][256];
+#else
         u16 v_bf16[32][256];
+#endif
         float s[16][4][32];
     } sv;
     u8 k_u8[32][256];
+#if defined(GQA256_FP8_MMA)
+    u16 p8[16][16]; float q_scale[16][4];
+#else
     u32 p16[16][16];
+#endif
     u64 row_off[8][32];
-    float m[16];
-    float l[16];
-    float corr[16];
-    u32 vmask[8];
-    u32 host_mask[8];
+    float m[16], l[16], corr[16];
+    u32 vmask[8], host_mask[8];
     u32 row, h0, nh, slot, kv_head, from, to, p_begin, p_end, total_tiles;
 };
 
 struct alignas(16) gqa256_nvfp4_smem {
-    union {
-        u16 v_bf16[32][256];
-        float s[16][4][32];
-    } sv;
-    u8 k_u8[32][144];
-    u8 v_u8[32][144];
+    union { u16 v_bf16[32][256]; float s[16][4][32]; } sv;
+    u8 k_u8[32][144], v_u8[32][144];
     u32 p16[16][16];
     u64 row_off[8][32];
-    float m[16];
-    float l[16];
-    float corr[16];
-    u32 vmask[8];
-    u32 host_mask[8];
+    float m[16], l[16], corr[16];
+    u32 vmask[8], host_mask[8];
     u32 row, h0, nh, slot, kv_head, from, to, p_begin, p_end, total_tiles;
 };
 
 static __device__ __forceinline__ void gqa_nvfp4_cp(
-    const u8* dev, const u8* host, const u64 row_off[32], u32 vmask, u32 hmask,
-    u32 tk, u32 l16, u8 dst[32][144]) {
+    const u8* dev, const u8* host, const u64 row_off[32], u32 vmask, u32 hmask, u32 tk, u32 l16, u8 dst[32][144]) {
     if (l16 < 9u) {
         u32 c_off = l16 << 4u;
         if (__builtin_expect(hmask == 0u && vmask == 0xFFFFFFFFu, 1)) {
@@ -188,54 +223,33 @@ static __device__ __forceinline__ void gqa_nvfp4_cp(
 #pragma unroll
             for (u32 it = 0u; it < 2u; it++) {
                 u32 rr = tk + (it << 4u);
-                if (((vmask >> rr) & 1u) != 0u) {
-                    if (((hmask >> rr) & 1u) != 0u) {
-                        *reinterpret_cast<uint4*>(&dst[rr][c_off]) =
-                            *reinterpret_cast<const uint4*>(host + row_off[rr] + c_off);
-                    } else {
-                        attn_cp_async16(&dst[rr][c_off], dev + row_off[rr] + c_off, 16u);
-                    }
-                } else {
-                    attn_cp_async16(&dst[rr][c_off], dev, 0u);
-                }
+                if (((vmask >> rr) & 1u) == 0u) attn_cp_async16(&dst[rr][c_off], dev, 0u);
+                else if (((hmask >> rr) & 1u) != 0u) *reinterpret_cast<uint4*>(&dst[rr][c_off]) = *reinterpret_cast<const uint4*>(host + row_off[rr] + c_off);
+                else attn_cp_async16(&dst[rr][c_off], dev + row_off[rr] + c_off, 16u);
             }
         }
     }
     attn_cp_commit();
 }
-
 static __device__ __forceinline__ void gqa_fp8_cp_k(
-    const u8* dev, const u8* host, const u64 row_off[32], u32 vmask, u32 hmask,
-    u32 tk, u32 l16, u8 k_u8[32][256]) {
-    u32 c_off = l16 << 4u;
-    u32 sw_k = (l16 ^ (tk & 7u)) << 4u;
+    const u8* dev, const u8* host, const u64 row_off[32], u32 vmask, u32 hmask, u32 tk, u32 l16, u8 k_u8[32][256]) {
+    u32 c_off = l16 << 4u, sw_k = (l16 ^ (tk & 7u)) << 4u;
     if (__builtin_expect(hmask == 0u && vmask == 0xFFFFFFFFu, 1)) {
         attn_cp_async16(&k_u8[tk][sw_k], dev + row_off[tk] + c_off, 16u);
         attn_cp_async16(&k_u8[tk + 16u][sw_k], dev + row_off[tk + 16u] + c_off, 16u);
-        attn_cp_commit();
-        return;
+        attn_cp_commit(); return;
     }
 #pragma unroll
     for (u32 it = 0u; it < 2u; it++) {
         u32 rr = tk + (it << 4u);
-        if (((vmask >> rr) & 1u) != 0u) {
-            bool is_host = ((hmask >> rr) & 1u) != 0u;
-            if (is_host) {
-                const u8* p = host + row_off[rr] + c_off;
-                *reinterpret_cast<uint4*>(&k_u8[rr][sw_k]) = *reinterpret_cast<const uint4*>(p);
-            } else {
-                attn_cp_async16(&k_u8[rr][sw_k], dev + row_off[rr] + c_off, 16u);
-            }
-        } else {
-            attn_cp_async16(&k_u8[rr][sw_k], dev, 0u);
-        }
+        if (((vmask >> rr) & 1u) == 0u) attn_cp_async16(&k_u8[rr][sw_k], dev, 0u);
+        else if (((hmask >> rr) & 1u) != 0u) *reinterpret_cast<uint4*>(&k_u8[rr][sw_k]) = *reinterpret_cast<const uint4*>(host + row_off[rr] + c_off);
+        else attn_cp_async16(&k_u8[rr][sw_k], dev + row_off[rr] + c_off, 16u);
     }
     attn_cp_commit();
 }
-
 static __device__ __forceinline__ void gqa_fp8_load_u4(
-    const u8* dev, const u8* host, const u64 row_off[32], u32 vmask, u32 hmask,
-    u32 tk, u32 l16, uint4 out[2]) {
+    const u8* dev, const u8* host, const u64 row_off[32], u32 vmask, u32 hmask, u32 tk, u32 l16, uint4 out[2]) {
     u64 c_off = u64(l16) << 4u;
     if (__builtin_expect(hmask == 0u && vmask == 0xFFFFFFFFu, 1)) {
         out[0] = __ldg(reinterpret_cast<const uint4*>(dev + row_off[tk] + c_off));
@@ -248,39 +262,26 @@ static __device__ __forceinline__ void gqa_fp8_load_u4(
         if (((vmask >> rr) & 1u) != 0u) {
             bool is_host = ((hmask >> rr) & 1u) != 0u;
             const u8* p = (is_host ? host : dev) + row_off[rr] + c_off;
-            out[it] = is_host ? *reinterpret_cast<const uint4*>(p)
-                              : __ldg(reinterpret_cast<const uint4*>(p));
-        } else {
-            out[it] = make_uint4(0u, 0u, 0u, 0u);
-        }
+            out[it] = is_host ? *reinterpret_cast<const uint4*>(p) : __ldg(reinterpret_cast<const uint4*>(p));
+        } else out[it] = make_uint4(0u, 0u, 0u, 0u);
     }
 }
-
 template <u64 ROW_BYTES, typename Smem>
 static __device__ __forceinline__ void gqa_fp8_resolve_half4(
     const u32* ids, const u32* pt, u32 picks, u32 kv_heads, u32 ctx, u32 sh,
     u32 tile_base, u32 warp, u32 lane, u32 dst_half, Smem& sm) {
     if (warp >= 4u) return;
-    u32 p_end = sm.p_end;
-    u32 p = sm.p_begin + ((tile_base + warp) << 5u) + lane;
-    const u32* ids_row = ids + u64(sm.row) * picks;
-    u32 c = (p < p_end) ? __ldg(ids_row + p) : 0xFFFFFFFFu;
-    bool ok = (p < p_end) && (c >= sm.from) && (c < sm.to);
+    u32 p_end = sm.p_end, p = sm.p_begin + ((tile_base + warp) << 5u) + lane;
+    u32 c = (p < p_end) ? __ldg(ids + u64(sm.row) * picks + p) : 0xFFFFFFFFu;
+    bool ok = (p < p_end) && (c >= sm.from) && (c < sm.to), ih = false;
     u32 vm = __ballot_sync(0xFFFFFFFFu, ok);
-    bool ih = false;
-    u64 off = ok
-        ? ((kv_row_tier(pt, sm.slot, c, ctx, sh, ih) * kv_heads + sm.kv_head) * ROW_BYTES)
-        : 0ull;
-    u32 hm = __ballot_sync(0xFFFFFFFFu, ih);
-    u32 s = dst_half + warp;
+    u64 off = ok ? ((kv_row_tier(pt, sm.slot, c, ctx, sh, ih) * kv_heads + sm.kv_head) * ROW_BYTES) : 0ull;
+    u32 hm = __ballot_sync(0xFFFFFFFFu, ih), s = dst_half + warp;
     sm.row_off[s][lane] = off;
-    if (lane == 0u) {
-        sm.vmask[s] = vm;
-        sm.host_mask[s] = hm;
-    }
+    if (lane == 0u) { sm.vmask[s] = vm; sm.host_mask[s] = hm; }
 }
 
-template <bool FULL, typename Smem>
+template <bool FULL, bool FP8_MMA, typename Smem>
 static __device__ __forceinline__ void gqa_fp8_softmax_row(
     float sum0, float sum1, u32 vmask, u32 tk, u32 l16, Smem& sm) {
     float x0 = sum0, x1 = sum1;
@@ -294,23 +295,20 @@ static __device__ __forceinline__ void gqa_fp8_softmax_row(
         if (!ok1) x1 = neg_inf;
     }
     float tmax = gqa_fmax(x0, x1);
-    tmax = gqa_fmax(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, 1u));
-    tmax = gqa_fmax(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, 2u));
-    tmax = gqa_fmax(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, 4u));
-    tmax = gqa_fmax(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, 8u));
-    float om = sm.m[tk], nm = gqa_fmax(om, tmax);
-    float p0 = (FULL || ok0) ? gqa_exp2(x0 - nm) : 0.0f;
-    float p1 = (FULL || ok1) ? gqa_exp2(x1 - nm) : 0.0f;
+#pragma unroll
+    for (u32 o1 = 1u; o1 <= 8u; o1 <<= 1u) tmax = gqa_fmax(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, o1));
+    float om = sm.m[tk], nm = gqa_fmax(om, tmax), nm_e = FP8_MMA ? (nm - 8.0f) : nm;
+    float p0 = (FULL || ok0) ? gqa_exp2(x0 - nm_e) : 0.0f, p1 = (FULL || ok1) ? gqa_exp2(x1 - nm_e) : 0.0f;
+#if defined(GQA256_FP8_MMA)
+    if constexpr (FP8_MMA) sm.p8[tk][l16] = gqa_e4m3x2(p0, p1);
+    else sm.p16[tk][l16] = gqa_pack_p(p0, p1);
+#else
     sm.p16[tk][l16] = gqa_pack_p(p0, p1);
-    float ps = p0 + p1;
-    ps += __shfl_xor_sync(0xFFFFFFFFu, ps, 1u);
-    ps += __shfl_xor_sync(0xFFFFFFFFu, ps, 2u);
-    ps += __shfl_xor_sync(0xFFFFFFFFu, ps, 4u);
-    ps += __shfl_xor_sync(0xFFFFFFFFu, ps, 8u);
-    if (l16 == 0u) {
-        float ol = sm.l[tk], alpha = (ol != 0.0f) ? gqa_exp2(om - nm) : 0.0f;
-        sm.m[tk] = nm; sm.l[tk] = ol * alpha + ps; sm.corr[tk] = alpha;
-    }
+#endif
+    float ps = FP8_MMA ? ((p0 + p1) * (1.0f / 256.0f)) : (p0 + p1);
+#pragma unroll
+    for (u32 o1 = 1u; o1 <= 8u; o1 <<= 1u) ps += __shfl_xor_sync(0xFFFFFFFFu, ps, o1);
+    if (l16 == 0u) { float ol = sm.l[tk], alpha = (ol != 0.0f) ? gqa_exp2(om - nm) : 0.0f; sm.m[tk] = nm; sm.l[tk] = ol * alpha + ps; sm.corr[tk] = alpha; }
 }
 
 static __device__ __forceinline__ void gqa256_store_empty(
@@ -394,18 +392,51 @@ static __device__ __forceinline__ void gqa256_fp8_body(
         sm.host_mask[warp] = 0u;
     }
 
-    // Load permuted BF16 Q directly for FP32-accum QK MMA.
+    // Load Q (FP8 per 64-dim slice when GQA256_FP8_MMA, else BF16).
+    constexpr bool USE_FP8_MMA = !NVFP4 && (GQA_HAVE_FP8_MMA != 0);
     bool v0 = g < nh, v1 = (g + 8u) < nh;
-    u32 q_col = (wl << 6u) + (t << 4u);
-    const mma::x_t* qp0 = v0 ? (q + u64(row * heads + h0 + g) * 256ull + q_col) : nullptr;
-    const mma::x_t* qp1 = v1 ? (q + u64(row * heads + h0 + g + 8u) * 256ull + q_col) : nullptr;
     u32 qf[4][4];
+#if defined(GQA256_FP8_MMA)
+    if constexpr (USE_FP8_MMA) {
+        u32 qb = (wl << 6u) + (t << 2u);
+        const mma::x_t* qp0 = v0 ? (q + u64(row * heads + h0 + g) * 256ull + qb) : nullptr;
+        const mma::x_t* qp1 = v1 ? (q + u64(row * heads + h0 + g + 8u) * 256ull + qb) : nullptr;
+        float4 f0[4], f1[4];
+        float am0 = 0.0f, am1 = 0.0f;
 #pragma unroll
-    for (u32 ks = 0u; ks < 4u; ks++) {
-        u32 dc = ks << 2u;
-        uint2 a0 = v0 ? attn_load_pack4_bf16(qp0 + dc) : make_uint2(0u, 0u);
-        uint2 a1 = v1 ? attn_load_pack4_bf16(qp1 + dc) : make_uint2(0u, 0u);
-        qf[ks][0] = a0.x; qf[ks][1] = a1.x; qf[ks][2] = a0.y; qf[ks][3] = a1.y;
+        for (u32 i = 0u; i < 4u; i++) {
+            u32 dc = i << 4u;
+            f0[i] = v0 ? gqa_load_q4_f32(qp0 + dc) : make_float4(0.f, 0.f, 0.f, 0.f);
+            f1[i] = v1 ? gqa_load_q4_f32(qp1 + dc) : make_float4(0.f, 0.f, 0.f, 0.f);
+            am0 = fmaxf(am0, gqa_max4(f0[i])); am1 = fmaxf(am1, gqa_max4(f1[i]));
+        }
+        am0 = fmaxf(am0, __shfl_xor_sync(0xFFFFFFFFu, am0, 1u));
+        am0 = fmaxf(am0, __shfl_xor_sync(0xFFFFFFFFu, am0, 2u));
+        am1 = fmaxf(am1, __shfl_xor_sync(0xFFFFFFFFu, am1, 1u));
+        am1 = fmaxf(am1, __shfl_xor_sync(0xFFFFFFFFu, am1, 2u));
+        float iq0 = (am0 > 0.0f) ? (448.0f / am0) : 0.0f, iq1 = (am1 > 0.0f) ? (448.0f / am1) : 0.0f;
+        if (wg == 0u && t == 0u) {
+            sm.q_scale[g][wl] = ((am0 > 0.0f) ? (am0 * (1.0f / 448.0f)) : 1.0f) * sc_h;
+            sm.q_scale[g + 8u][wl] = ((am1 > 0.0f) ? (am1 * (1.0f / 448.0f)) : 1.0f) * sc_h;
+        }
+#pragma unroll
+        for (u32 ks = 0u; ks < 2u; ks++) {
+            qf[ks][0] = gqa_pack_e4m3x4(f0[ks << 1u], iq0); qf[ks][1] = gqa_pack_e4m3x4(f1[ks << 1u], iq1);
+            qf[ks][2] = gqa_pack_e4m3x4(f0[(ks << 1u) + 1u], iq0); qf[ks][3] = gqa_pack_e4m3x4(f1[(ks << 1u) + 1u], iq1);
+        }
+    } else
+#endif
+    {
+        u32 q_col = (wl << 6u) + (t << 4u);
+        const mma::x_t* qp0 = v0 ? (q + u64(row * heads + h0 + g) * 256ull + q_col) : nullptr;
+        const mma::x_t* qp1 = v1 ? (q + u64(row * heads + h0 + g + 8u) * 256ull + q_col) : nullptr;
+#pragma unroll
+        for (u32 ks = 0u; ks < 4u; ks++) {
+            u32 dc = ks << 2u;
+            uint2 a0 = v0 ? attn_load_pack4_bf16(qp0 + dc) : make_uint2(0u, 0u);
+            uint2 a1 = v1 ? attn_load_pack4_bf16(qp1 + dc) : make_uint2(0u, 0u);
+            qf[ks][0] = a0.x; qf[ks][1] = a1.x; qf[ks][2] = a0.y; qf[ks][3] = a1.y;
+        }
     }
     prim::block_sync();
 
@@ -458,6 +489,13 @@ static __device__ __forceinline__ void gqa256_fp8_body(
     u32 s_rd2 = (l16 ^ ((tk & 3u) << 2u)) << 1u;
     u32 vr_sub = lane & 15u;
     u32 v_sw0 = (((warp << 2u) + (lane >> 4u)) ^ (vr_sub & 7u)) << 3u;
+#if defined(GQA256_FP8_MMA)
+    float qs0 = 0.0f, qs1 = 0.0f, qs2 = 0.0f, qs3 = 0.0f;
+    if constexpr (USE_FP8_MMA) {
+        qs0 = sm.q_scale[tk][0]; qs1 = sm.q_scale[tk][1];
+        qs2 = sm.q_scale[tk][2]; qs3 = sm.q_scale[tk][3];
+    }
+#endif
 
     while (true) {
         // Stage 1: QK BF16->FP32 MMA and background offset resolve.
@@ -487,6 +525,14 @@ static __device__ __forceinline__ void gqa256_fp8_body(
                     nb1[1] = gqa_nvfp4_bf16x2(k1b[ks + 1u] >> 8u, ksc1);
                 }
                 attn_mma<true>(s0[1], qf[ks], c1);
+            }
+        } else if constexpr (USE_FP8_MMA) {
+            u32 kr = (wg << 4u) + ((lane >> 4u) << 3u) + (lane & 7u), ksw = kr & 7u, kbit = (lane >> 3u) & 1u;
+#pragma unroll
+            for (u32 ks = 0u; ks < 2u; ks++) {
+                u32 col16 = (wl << 2u) + (ks << 1u) + kbit, kb[4];
+                attn_ldm_x4(kb, &sm.k_u8[kr][(col16 ^ ksw) << 4u]);
+                gqa_mma_fp8(s0[0], qf[ks], kb); gqa_mma_fp8(s0[1], qf[ks], kb + 2u);
             }
         } else {
             u32 k_sw = (k_grp ^ (k_r0 & 7u)) << 4u;
@@ -552,82 +598,95 @@ static __device__ __forceinline__ void gqa256_fp8_body(
 
         // Stage 2: cp.async K[nxt], softmax, and unpack V[cur].
         if (has_nxt) {
-            if constexpr (NVFP4) {
-                gqa_nvfp4_cp(
-                    k_ptr, k_host, sm.row_off[slot_nxt], next_vmask, next_hmask,
-                    tk, l16, sm.k_u8);
-            } else {
-                gqa_fp8_cp_k(
-                    k_ptr, k_host, sm.row_off[slot_nxt], next_vmask, next_hmask,
-                    tk, l16, sm.k_u8);
-            }
+            if constexpr (NVFP4) gqa_nvfp4_cp(k_ptr, k_host, sm.row_off[slot_nxt], next_vmask, next_hmask, tk, l16, sm.k_u8);
+            else gqa_fp8_cp_k(k_ptr, k_host, sm.row_off[slot_nxt], next_vmask, next_hmask, tk, l16, sm.k_u8);
         }
         float2 s_0 = *reinterpret_cast<const float2*>(&sm.sv.s[tk][0][s_rd2]);
         float2 s_1 = *reinterpret_cast<const float2*>(&sm.sv.s[tk][1][s_rd2]);
         float2 s_2 = *reinterpret_cast<const float2*>(&sm.sv.s[tk][2][s_rd2]);
         float2 s_3 = *reinterpret_cast<const float2*>(&sm.sv.s[tk][3][s_rd2]);
-        float sum0 = ((s_0.x + s_1.x) + (s_2.x + s_3.x)) * sc_h;
-        float sum1 = ((s_0.y + s_1.y) + (s_2.y + s_3.y)) * sc_h;
+        float sum0, sum1;
+#if defined(GQA256_FP8_MMA)
+        if constexpr (USE_FP8_MMA) {
+            sum0 = fmaf(s_0.x, qs0, fmaf(s_1.x, qs1, fmaf(s_2.x, qs2, s_3.x * qs3)));
+            sum1 = fmaf(s_0.y, qs0, fmaf(s_1.y, qs1, fmaf(s_2.y, qs2, s_3.y * qs3)));
+        } else
+#endif
+        {
+            sum0 = ((s_0.x + s_1.x) + (s_2.x + s_3.x)) * sc_h;
+            sum1 = ((s_0.y + s_1.y) + (s_2.y + s_3.y)) * sc_h;
+        }
         if (__builtin_expect(vmask == 0xFFFFFFFFu, 1)) {
-            gqa_fp8_softmax_row<true>(sum0, sum1, vmask, tk, l16, sm);
+            gqa_fp8_softmax_row<true, USE_FP8_MMA>(sum0, sum1, vmask, tk, l16, sm);
         } else {
-            gqa_fp8_softmax_row<false>(sum0, sum1, vmask, tk, l16, sm);
+            gqa_fp8_softmax_row<false, USE_FP8_MMA>(sum0, sum1, vmask, tk, l16, sm);
         }
         __syncwarp();
         asm volatile("" ::: "memory");
         if constexpr (NVFP4) {
             u32 vsc0, v0q0, v0q1, vsc1, v1q0, v1q1;
             gqa_nvfp4_grp(sm.v_u8[tk], l16, vsc0, v0q0, v0q1);
-            *reinterpret_cast<uint4*>(&sm.sv.v_bf16[tk][sw_v0]) =
-                gqa_nvfp4_unpack8(v0q0, vsc0);
-            *reinterpret_cast<uint4*>(&sm.sv.v_bf16[tk][sw_v0 ^ 8u]) =
-                gqa_nvfp4_unpack8(v0q1, vsc0);
+            *reinterpret_cast<uint4*>(&sm.sv.v_bf16[tk][sw_v0]) = gqa_nvfp4_unpack8(v0q0, vsc0);
+            *reinterpret_cast<uint4*>(&sm.sv.v_bf16[tk][sw_v0 ^ 8u]) = gqa_nvfp4_unpack8(v0q1, vsc0);
             gqa_nvfp4_grp(sm.v_u8[tk + 16u], l16, vsc1, v1q0, v1q1);
-            *reinterpret_cast<uint4*>(&sm.sv.v_bf16[tk + 16u][sw_v0]) =
-                gqa_nvfp4_unpack8(v1q0, vsc1);
-            *reinterpret_cast<uint4*>(&sm.sv.v_bf16[tk + 16u][sw_v0 ^ 8u]) =
-                gqa_nvfp4_unpack8(v1q1, vsc1);
-        } else {
-            *reinterpret_cast<uint4*>(&sm.sv.v_bf16[tk][sw_v0]) =
-                gqa_fp8_unpack8_bf16(make_uint2(vr[0].x, vr[0].y));
-            *reinterpret_cast<uint4*>(&sm.sv.v_bf16[tk][sw_v0 ^ 8u]) =
-                gqa_fp8_unpack8_bf16(make_uint2(vr[0].z, vr[0].w));
-            *reinterpret_cast<uint4*>(&sm.sv.v_bf16[tk + 16u][sw_v0]) =
-                gqa_fp8_unpack8_bf16(make_uint2(vr[1].x, vr[1].y));
-            *reinterpret_cast<uint4*>(&sm.sv.v_bf16[tk + 16u][sw_v0 ^ 8u]) =
-                gqa_fp8_unpack8_bf16(make_uint2(vr[1].z, vr[1].w));
+            *reinterpret_cast<uint4*>(&sm.sv.v_bf16[tk + 16u][sw_v0]) = gqa_nvfp4_unpack8(v1q0, vsc1);
+            *reinterpret_cast<uint4*>(&sm.sv.v_bf16[tk + 16u][sw_v0 ^ 8u]) = gqa_nvfp4_unpack8(v1q1, vsc1);
+        } else
+#if defined(GQA256_FP8_MMA)
+        if constexpr (USE_FP8_MMA) {
+            u32 sw_v8 = (l16 ^ tk) << 4u;
+            *reinterpret_cast<uint4*>(&sm.sv.v_u8[tk][sw_v8]) = vr[0];
+            *reinterpret_cast<uint4*>(&sm.sv.v_u8[tk + 16u][sw_v8]) = vr[1];
+        } else
+#endif
+        {
+            *reinterpret_cast<uint4*>(&sm.sv.v_bf16[tk][sw_v0]) = gqa_fp8_unpack8_bf16(make_uint2(vr[0].x, vr[0].y));
+            *reinterpret_cast<uint4*>(&sm.sv.v_bf16[tk][sw_v0 ^ 8u]) = gqa_fp8_unpack8_bf16(make_uint2(vr[0].z, vr[0].w));
+            *reinterpret_cast<uint4*>(&sm.sv.v_bf16[tk + 16u][sw_v0]) = gqa_fp8_unpack8_bf16(make_uint2(vr[1].x, vr[1].y));
+            *reinterpret_cast<uint4*>(&sm.sv.v_bf16[tk + 16u][sw_v0 ^ 8u]) = gqa_fp8_unpack8_bf16(make_uint2(vr[1].z, vr[1].w));
         }
         prim::block_sync();
 
         // Stage 3: prefetch V[nxt] and PV BF16->FP32 MMA.
         if (has_nxt) {
-            if constexpr (NVFP4) {
-                gqa_nvfp4_cp(
-                    v_ptr, v_host, sm.row_off[slot_nxt], next_vmask, next_hmask,
-                    tk, l16, sm.v_u8);
-            } else {
-                gqa_fp8_load_u4(
-                    v_ptr, v_host, sm.row_off[slot_nxt], next_vmask, next_hmask, tk, l16, vr);
-            }
+            if constexpr (NVFP4) gqa_nvfp4_cp(v_ptr, v_host, sm.row_off[slot_nxt], next_vmask, next_hmask, tk, l16, sm.v_u8);
+            else gqa_fp8_load_u4(v_ptr, v_host, sm.row_off[slot_nxt], next_vmask, next_hmask, tk, l16, vr);
         }
         mla_rescale<4u>(acc, sm.corr, g);
-#pragma unroll
-        for (u32 ks = 0u; ks < 2u; ks++) {
-            u32 po = ks << 3u;
+#if defined(GQA256_FP8_MMA)
+        if constexpr (USE_FP8_MMA) {
             u32 ap[4] = {
-                sm.p16[g][po + t], sm.p16[g + 8u][po + t],
-                sm.p16[g][po + t + 4u], sm.p16[g + 8u][po + t + 4u]
+                u32(sm.p8[g][t]) | (u32(sm.p8[g][4u + t]) << 16u),
+                u32(sm.p8[g + 8u][t]) | (u32(sm.p8[g + 8u][4u + t]) << 16u),
+                u32(sm.p8[g][8u + t]) | (u32(sm.p8[g][12u + t]) << 16u),
+                u32(sm.p8[g + 8u][8u + t]) | (u32(sm.p8[g + 8u][12u + t]) << 16u),
             };
-            u32 vr_i = (ks << 4u) + vr_sub;
-            u32 bv0[4], bv2[4];
-            attn_ldm_x4_t(bv0, &sm.sv.v_bf16[vr_i][v_sw0]);
-            attn_ldm_x4_t(bv2, &sm.sv.v_bf16[vr_i][v_sw0 ^ 16u]);
-            u32 b0[2] = {bv0[0], bv0[1]}, b1[2] = {bv0[2], bv0[3]};
-            u32 b2[2] = {bv2[0], bv2[1]}, b3[2] = {bv2[2], bv2[3]};
-            attn_mma<true>(acc[0], ap, b0);
-            attn_mma<true>(acc[1], ap, b1);
-            attn_mma<true>(acc[2], ap, b2);
-            attn_mma<true>(acc[3], ap, b3);
+            u32 r0[4], r1[4], l15 = lane & 15u;
+            attn_ldm_x4_t(r0, &sm.sv.v_u8[lane][((warp << 1u) ^ l15) << 4u]);
+            attn_ldm_x4_t(r1, &sm.sv.v_u8[lane][(((warp << 1u) | 1u) ^ l15) << 4u]);
+            u32 b0[2] = {__byte_perm(r0[0], r0[1], 0x6420u), __byte_perm(r0[2], r0[3], 0x6420u)};
+            u32 b1[2] = {__byte_perm(r0[0], r0[1], 0x7531u), __byte_perm(r0[2], r0[3], 0x7531u)};
+            u32 b2[2] = {__byte_perm(r1[0], r1[1], 0x6420u), __byte_perm(r1[2], r1[3], 0x6420u)};
+            u32 b3[2] = {__byte_perm(r1[0], r1[1], 0x7531u), __byte_perm(r1[2], r1[3], 0x7531u)};
+            gqa_mma_fp8(acc[0], ap, b0); gqa_mma_fp8(acc[1], ap, b1);
+            gqa_mma_fp8(acc[2], ap, b2); gqa_mma_fp8(acc[3], ap, b3);
+        } else
+#endif
+        {
+#pragma unroll
+            for (u32 ks = 0u; ks < 2u; ks++) {
+                u32 po = ks << 3u;
+                u32 ap[4] = {
+                    sm.p16[g][po + t], sm.p16[g + 8u][po + t],
+                    sm.p16[g][po + t + 4u], sm.p16[g + 8u][po + t + 4u]
+                };
+                u32 vr_i = (ks << 4u) + vr_sub, bv0[4], bv2[4];
+                attn_ldm_x4_t(bv0, &sm.sv.v_bf16[vr_i][v_sw0]);
+                attn_ldm_x4_t(bv2, &sm.sv.v_bf16[vr_i][v_sw0 ^ 16u]);
+                u32 b0[2] = {bv0[0], bv0[1]}, b1[2] = {bv0[2], bv0[3]}, b2[2] = {bv2[0], bv2[1]}, b3[2] = {bv2[2], bv2[3]};
+                attn_mma<true>(acc[0], ap, b0); attn_mma<true>(acc[1], ap, b1);
+                attn_mma<true>(acc[2], ap, b2); attn_mma<true>(acc[3], ap, b3);
+            }
         }
         if (!has_nxt) break;
         if constexpr (NVFP4) {
@@ -641,10 +700,31 @@ static __device__ __forceinline__ void gqa256_fp8_body(
         hmask = next_hmask;
     }
     u32 nh_out = sm.nh;
-    gqa_unscale_acc(acc);
     if (splits > 1u && tid < nh_out) sm.m[tid] *= LN2;
-    attn_store_partials<4u, 256u, 260u>(
-        part, acc, sm.m, sm.l, sm.row, heads, sm.h0, nh_out, split, splits, warp << 5u, g, t, tid);
+    if constexpr (USE_FP8_MMA) {
+#pragma unroll
+        for (u32 h = 0u; h < 2u; h++) {
+            u32 gh = g + (h << 3u);
+            if (gh >= nh_out) continue;
+            float sc = ((splits == 1u) ? ((sm.l[gh] > 0.0f) ? (1.0f / sm.l[gh]) : 0.0f) : 1.0f) * (1.0f / 256.0f);
+            mma::y_t* pg = part + ((splits == 1u) ? u64(sm.row * heads + sm.h0 + gh) * 256ull
+                                                  : (u64(sm.row * heads + sm.h0 + gh) * splits + split) * 260ull);
+#pragma unroll
+            for (u32 p = 0u; p < 2u; p++) {
+                u32 d = (warp << 5u) + (p << 4u) + (t << 2u);
+                mma::store_y2(pg + d, acc[p << 1u][h << 1u] * sc, acc[(p << 1u) + 1u][h << 1u] * sc);
+                mma::store_y2(pg + d + 2u, acc[p << 1u][(h << 1u) + 1u] * sc, acc[(p << 1u) + 1u][(h << 1u) + 1u] * sc);
+            }
+        }
+        if (splits > 1u && tid < nh_out) {
+            u64 ob = (u64(sm.row * heads + sm.h0 + tid) * splits + split) * 260ull;
+            mma::store_y(part, ob + 256u, sm.m[tid]); mma::store_y(part, ob + 257u, sm.l[tid]);
+        }
+    } else {
+        gqa_unscale_acc(acc);
+        attn_store_partials<4u, 256u, 260u>(
+            part, acc, sm.m, sm.l, sm.row, heads, sm.h0, nh_out, split, splits, warp << 5u, g, t, tid);
+    }
 }
 
 template <u32 KV_FMT>
@@ -652,40 +732,25 @@ static __device__ __forceinline__ void gqa256_stage(
     const void* dev, const void* host, const u32* pt, u32 slot, u32 kv_head, u32 kv_heads,
     u32 j, u32 ctx, u32 sh, u32 l16, u16* dst) {
     bool is_host = false;
-    u64 row_idx = (j != 0xFFFFFFFFu)
-        ? (kv_row_tier(pt, slot, j, ctx, sh, is_host) * kv_heads + kv_head)
-        : 0ull;
+    u64 row_idx = (j != 0xFFFFFFFFu) ? (kv_row_tier(pt, slot, j, ctx, sh, is_host) * kv_heads + kv_head) : 0ull;
     const void* base = is_host ? host : dev;
     if constexpr (KV_FMT == 1u) {
         const u16* rp = static_cast<const u16*>(base) + row_idx * 256ull;
-        if (is_host) {
+        u32 bytes = (j != 0xFFFFFFFFu) ? 16u : 0u;
 #pragma unroll
-            for (u32 step = 0u; step < 2u; step++) {
-                u32 q8 = l16 + step * 16u;
-                *reinterpret_cast<uint4*>(dst + q8 * 8u) =
-                    *reinterpret_cast<const uint4*>(rp + u64(q8) * 8ull);
-            }
-        } else {
-            u32 bytes = (j != 0xFFFFFFFFu) ? 16u : 0u;
-#pragma unroll
-            for (u32 step = 0u; step < 2u; step++) {
-                u32 q8 = l16 + step * 16u;
-                attn_cp_async16(dst + q8 * 8u, rp + u64(q8) * 8ull, bytes);
-            }
+        for (u32 step = 0u; step < 2u; step++) {
+            u32 q8 = l16 + step * 16u;
+            if (is_host) *reinterpret_cast<uint4*>(dst + q8 * 8u) = *reinterpret_cast<const uint4*>(rp + u64(q8) * 8ull);
+            else attn_cp_async16(dst + q8 * 8u, rp + u64(q8) * 8ull, bytes);
         }
     } else {
-        const float* rp = (j != 0xFFFFFFFFu)
-            ? (static_cast<const float*>(base) + row_idx * 256ull)
-            : nullptr;
+        const float* rp = (j != 0xFFFFFFFFu) ? (static_cast<const float*>(base) + row_idx * 256ull) : nullptr;
         u32* d32 = reinterpret_cast<u32*>(dst);
 #pragma unroll
         for (u32 step = 0u; step < 4u; step++) {
             u32 q4 = l16 + step * 16u;
             uint2 o2 = make_uint2(0u, 0u);
-            if (rp != nullptr) {
-                float4 r = *reinterpret_cast<const float4*>(rp + u64(q4) * 4ull);
-                o2 = make_uint2(attn_pack2<true>(r.x, r.y), attn_pack2<true>(r.z, r.w));
-            }
+            if (rp != nullptr) { float4 r = *reinterpret_cast<const float4*>(rp + u64(q4) * 4ull); o2 = make_uint2(attn_pack2<true>(r.x, r.y), attn_pack2<true>(r.z, r.w)); }
             *reinterpret_cast<uint2*>(d32 + q4 * 2u) = o2;
         }
     }
@@ -783,64 +848,48 @@ static __device__ __forceinline__ void gqa256_attend_body(
         *reinterpret_cast<float2*>(&sm.red[wl][g + 8u][cb + t * 2u]) = make_float2(s0[2], s0[3]);
         prim::block_sync();
         bool ok = ((vmask >> c) & 1u) != 0u;
-        float sc = ok
-            ? (sm.red[0][h][c] + sm.red[1][h][c] + sm.red[2][h][c] + sm.red[3][h][c]) * scale
-            : attn_neg_inf();
+        float sc = ok ? (sm.red[0][h][c] + sm.red[1][h][c] + sm.red[2][h][c] + sm.red[3][h][c]) * scale : attn_neg_inf();
         float tmax = sc;
-        tmax = fmaxf(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, 1u));
-        tmax = fmaxf(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, 2u));
-        tmax = fmaxf(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, 4u));
-        tmax = fmaxf(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, 8u));
+#pragma unroll
+        for (u32 o1 = 1u; o1 <= 8u; o1 <<= 1u) tmax = fmaxf(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, o1));
         float om = sm.m[h], ol = sm.l[h], nm = (om > tmax) ? om : tmax;
-        float cv = (ol > 0.0f) ? __expf(om - nm) : 0.0f;
-        float pv = ok ? __expf(sc - nm) : 0.0f;
+        float cv = (ol > 0.0f) ? __expf(om - nm) : 0.0f, pv = ok ? __expf(sc - nm) : 0.0f;
         float pvn = __shfl_xor_sync(0xFFFFFFFFu, pv, 1u);
         if ((c & 1u) == 0u) sm.p16[h][c >> 1u] = gqa_pack_p(pv, pvn);
         float ps = pv;
-        ps += __shfl_xor_sync(0xFFFFFFFFu, ps, 1u);
-        ps += __shfl_xor_sync(0xFFFFFFFFu, ps, 2u);
-        ps += __shfl_xor_sync(0xFFFFFFFFu, ps, 4u);
-        ps += __shfl_xor_sync(0xFFFFFFFFu, ps, 8u);
+#pragma unroll
+        for (u32 o1 = 1u; o1 <= 8u; o1 <<= 1u) ps += __shfl_xor_sync(0xFFFFFFFFu, ps, o1);
         if (c == 0u) { sm.m[h] = nm; sm.l[h] = ol * cv + ps; sm.corr[h] = cv; }
         u32 p_next = p_cur + 16u;
         if (p_next < p_end && tid < 32u) {
-            bool nok = (tid < 16u) && (gqa256_pick(ids, row, picks, from, to, p_next + tid, p_end) != 0xFFFFFFFFu);
-            u32 nmask = __ballot_sync(0xFFFFFFFFu, nok);
+            u32 nmask = __ballot_sync(0xFFFFFFFFu, (tid < 16u) && (gqa256_pick(ids, row, picks, from, to, p_next + tid, p_end) != 0xFFFFFFFFu));
             if (tid == 0u) sm.valid_mask = nmask;
         }
         if constexpr (KV_FMT == 1u) attn_cp_wait0();
         prim::block_sync();
         u32 next_mask = (p_next < p_end) ? sm.valid_mask : 0u;
-        if (p_next < p_end && next_mask == 0u) {
-            do {
-                p_next += 16u;
-                if (p_next >= p_end) break;
-                prim::block_sync();
-                if (tid < 32u) {
-                    bool nok = (tid < 16u) && (gqa256_pick(ids, row, picks, from, to, p_next + tid, p_end) != 0xFFFFFFFFu);
-                    u32 nmask = __ballot_sync(0xFFFFFFFFu, nok);
-                    if (tid == 0u) sm.valid_mask = nmask;
-                }
-                prim::block_sync();
-                next_mask = sm.valid_mask;
-            } while (next_mask == 0u);
+        while (p_next < p_end && next_mask == 0u) {
+            p_next += 16u;
+            if (p_next >= p_end) break;
+            prim::block_sync();
+            if (tid < 32u) {
+                u32 nmask = __ballot_sync(0xFFFFFFFFu, (tid < 16u) && (gqa256_pick(ids, row, picks, from, to, p_next + tid, p_end) != 0xFFFFFFFFu));
+                if (tid == 0u) sm.valid_mask = nmask;
+            }
+            prim::block_sync();
+            next_mask = sm.valid_mask;
         }
         if (p_next < p_end) {
             j_cur = gqa256_pick(ids, row, picks, from, to, p_next + tk, p_end);
-            if constexpr (KV_FMT == 1u) {
-                gqa256_stage<1u>(k_ptr, k_host, page_table, slot, kv_head, kv_heads, j_cur, context, page_shift, l16, sm.k[tk]);
-                attn_cp_commit();
-            }
+            if constexpr (KV_FMT == 1u) { gqa256_stage<1u>(k_ptr, k_host, page_table, slot, kv_head, kv_heads, j_cur, context, page_shift, l16, sm.k[tk]); attn_cp_commit(); }
         }
         mla_rescale<4u>(o, sm.corr, g);
         u32 ap[4] = {sm.p16[g][t], sm.p16[g + 8u][t], sm.p16[g][t + 4u], sm.p16[g + 8u][t + 4u]};
 #pragma unroll
         for (u32 nt = 0u; nt < 4u; nt += 2u) {
-            u32 bv[4];
-            attn_ldm_x4_t(bv, &sm.v[vrow][d_base + nt * 8u + vcol]);
+            u32 bv[4]; attn_ldm_x4_t(bv, &sm.v[vrow][d_base + nt * 8u + vcol]);
             u32 b0[2] = {bv[0], bv[1]}, b1[2] = {bv[2], bv[3]};
-            attn_mma<USE_BF16>(o[nt], ap, b0);
-            attn_mma<USE_BF16>(o[nt + 1u], ap, b1);
+            attn_mma<USE_BF16>(o[nt], ap, b0); attn_mma<USE_BF16>(o[nt + 1u], ap, b1);
         }
         if (p_next < p_end) prim::block_sync();
         p_cur = p_next;
