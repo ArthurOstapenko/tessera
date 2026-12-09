@@ -695,8 +695,35 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 
     // Ordered mode sums picks in route order when L2 fits.
     let (out_len, out_bf16) = (m.rows * m.out_dim, tree.node(at).form.name() == "bf16");
-    let auto_ord =
-        mx8 && out_bf16 && m.total_rows.saturating_mul(BLOCK * 4) <= (tune.ordered_max_mb() << 20);
+    let ex = global_experts(tree, m.down_reads[1], m.down.count);
+    let has_fast =
+        !mx8_codes(&[(m.gk2, m.gbook)]) || PF_FAST.iter().any(|f| f.0 == (m.gbook, m.gk2));
+    let can_fuse = has_fast && m.gk2 != 0 && m.gk2 <= 8 && m.gk2 == m.uk2 && m.gbook == m.ubook;
+    let ffn_ok = (256..=512).contains(&m.gate.n);
+    let bm_lim = 32 + 16 * usize::from(can_fuse && ffn_ok);
+    let hi = ex.saturating_mul(24);
+    let mx8_f2 =
+        mx8 && can_fuse && ffn_ok && m.total_rows > ex.saturating_mul(8) && m.total_rows <= hi;
+    let bm = match tune.bm() {
+        Some(v) if v <= 16 => 16,
+        Some(v) if v <= 32 => 32,
+        Some(_) => 64,
+        None if (!mx8 && m.total_rows <= ex.saturating_mul(bm_lim)) || mx8_f2 => 32,
+        None => PF_BM_DEFAULT,
+    };
+    let base = |flags, min_blocks| PfBase {
+        rows: m.total_rows,
+        count: m.down.count,
+        first: m.down.first,
+        bm,
+        mx8,
+        flags,
+        min_blocks,
+    };
+    let (_, packed_rows, _) = routed_shape(base(0, None), ex);
+    let down_pre = (if mx8 { 1 } else { 2 }) * packed_rows * m.down.k;
+    let pick_ok = m.total_rows.saturating_mul(BLOCK * 4) <= (tune.ordered_max_mb() << 20);
+    let auto_ord = mx8 && out_bf16 && down_pre < (16 << 20) && pick_ok;
     let order = tune.ordered().map_or(auto_ord, |v| v != 0);
     let mut down_flags = bit(m.down.y_bf16, PF_DOWN_Y_BF16)
         | bit(tree.node(m.w_t).form.name() == "bf16", PF_W_BF16)
@@ -712,65 +739,35 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         down_flags |= PF_HAS_SIGNS_OUT | bit(m.down.o_bf16, PF_SIGNS_OUT_BF16);
         down_step_reads.push(Read::Node(m.down_reads[5]));
     }
-    let total_experts = global_experts(tree, m.down_reads[1], m.down.count);
-    let has_fast =
-        !mx8_codes(&[(m.gk2, m.gbook)]) || PF_FAST.iter().any(|f| f.0 == (m.gbook, m.gk2));
-    let can_fuse =
-        !mx8 && has_fast && m.gk2 != 0 && m.gk2 <= 8 && m.gk2 == m.uk2 && m.gbook == m.ubook;
-    let bm_lim = 32 + 16 * usize::from(can_fuse && (256..=512).contains(&m.gate.n));
-    let bm = match tune.bm() {
-        Some(v) if v <= 16 => 16,
-        Some(v) if v <= 32 => 32,
-        Some(_) => 64,
-        None if !mx8 && m.total_rows <= total_experts.saturating_mul(bm_lim) => 32,
-        None => PF_BM_DEFAULT,
-    };
-    let base = |flags, min_blocks| PfBase {
-        rows: m.total_rows,
-        count: m.down.count,
-        first: m.down.first,
-        bm,
-        mx8,
-        flags,
-        min_blocks,
-    };
     let dual_ob = tune.dual_ob().map_or(!order, |v| v != 0);
-    let down_def = (!mx8 && bm <= 32 && m.dk2 == 3).then_some(3);
-    let down_min_blocks = tune.down_min_blocks().map(|v| v as u32).or(down_def);
-    let (_, packed_rows, _) = routed_shape(base(0, None), total_experts);
+    let d3 = (!mx8 && bm <= 32 && m.dk2 == 3).then_some(3);
+    let down_min_blocks = tune.down_min_blocks().map(|v| v as u32).or(d3);
     let sw_set = tree
         .knobs
         .lookup_at("picked_trellis_moe_prefill", "down_swizzle", &tgt)
         .is_some();
     let mut down_swizzle = if order { 0 } else { tune.down_swizzle() as u32 };
-    if !sw_set && down_swizzle == 1 && !mx8 && 2 * packed_rows * m.down.k > (16 << 20) {
+    if !sw_set && down_swizzle == 1 && down_pre > (16 << 20) {
         down_swizzle = 4;
     }
     let x_bytes = (m.total_rows / m.gate.repeat) * m.gate.k * elem(m.x_bf16);
     let pre_bytes = 2 * pre_len(m.total_rows, m.down.count, m.gate.k, bm, mx8) * 4;
-    let can_dual_c = bm <= 32 && m.gk2 <= 4 && m.gate.n >= 256;
-    let auto_fuse = m.gate.n <= 512 && x_bytes <= (16 << 20) && pre_bytes >= (4 << 20);
+    let can_dual_c = bm <= 32 && m.gate.n >= 256 && (m.gk2 <= 4 || (mx8 && m.gk2 <= 8));
+    let fuse_ok = m.gate.n <= 512 && x_bytes <= (16 << 20) && pre_bytes >= (4 << 20);
     let max_fuse = 1 + u8::from(can_dual_c);
-    let fuse_prep = if !can_fuse {
-        0
-    } else if let Some(v) = tune.fuse_prep() {
-        (v as u8).min(max_fuse)
-    } else if auto_fuse {
-        max_fuse
-    } else {
-        0
-    };
+    let auto_f = u8::from(fuse_ok && (!mx8 || m.total_rows <= hi)) * max_fuse;
+    let fuse_prep =
+        u8::from(can_fuse) * tune.fuse_prep().map_or(auto_f, |v| (v as u8).min(max_fuse));
     let fused = fuse_prep != 0;
-    let k3_same = !mx8 && bm <= 32 && !fused && m.gk2 == 3 && m.uk2 == 3;
-    let fc1_def = (k3_same && m.gbook == m.ubook).then_some(3);
-    let fc1_min_blocks = tune.fc1_min_blocks().map(|v| v as u32).or(fc1_def);
-    let x0 = if fused {
-        Read::Node(m.x_in)
-    } else {
-        Read::Draft(1)
-    };
+    let f3 =
+        (!mx8 && bm <= 32 && !fused && m.gk2 == 3 && m.uk2 == 3 && m.gbook == m.ubook).then_some(3);
+    let fc1_min_blocks = tune.fc1_min_blocks().map(|v| v as u32).or(f3);
     let mut fc1_reads = vec![
-        x0,
+        if fused {
+            Read::Node(m.x_in)
+        } else {
+            Read::Draft(1)
+        },
         Read::Draft(0),
         Read::Node(m.gate_reads[1]),
         Read::Node(m.gate_reads[4]),
@@ -807,7 +804,7 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 prep_flags,
                 hidden: m.gate.k,
                 ffn: m.gate.n,
-                ep_total: total_experts,
+                ep_total: ex,
                 repeat: m.gate.repeat,
                 scale_firsts: [m.gate.sv_first, m.up.sv_first, m.down.su_first],
                 su_firsts: [m.gate.su_first, m.up.su_first],
@@ -825,7 +822,7 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 dual_ob,
                 out_dim: m.out_dim,
                 ffn: m.down.k,
-                ep_total: total_experts,
+                ep_total: ex,
                 k_top: m.k_top,
                 sv_first: m.down.sv_first,
             },

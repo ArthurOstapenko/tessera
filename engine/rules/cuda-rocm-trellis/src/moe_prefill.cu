@@ -354,7 +354,8 @@ static __device__ __forceinline__ void pf_prep_blk(
 #if defined(PF_FC1_DUAL)
     float gsu[4], usu[4]; pf_load_su(gate_su, up_su, signs_in, raw, hidden, col, pflags, has_sg, x_rnd, gsu, usu);
 #endif
-    for (u32 ti = 0u; ti < active_ti; ti++) {
+    u32 tot_ti = (PF_MX8 && PF_NT > 4u) ? ((active_ti + 1u) & ~1u) : active_ti;
+    for (u32 ti = 0u; ti < tot_ti; ti++) {
         u32 lr = (ti << 3u) + j; float xv[4] = {}, v[4] = {};
         if (lr < nr) {
             pf_load_x(x, signs_in, rids[lr], hidden, col, pflags, x_bf16, x_rnd, xv);
