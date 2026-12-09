@@ -151,7 +151,7 @@ impl Build {
             named: None,
         };
         let outputs: Vec<&str> = outputs.iter().map(|o| o.0).collect();
-        name_region(&self.g, &mut region, name, ports, &outputs, values)
+        name_region(&self.g, &mut region, name, ports, &outputs, values, &[])
             .expect("a well formed composite");
         self.g.regions.push(region);
     }

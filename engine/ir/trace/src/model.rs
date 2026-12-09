@@ -20,6 +20,9 @@ pub struct Model {
 /// Rows a model keeps between launches.
 pub struct Kept(pub(crate) u32);
 
+/// Named inside tensors of one composite.
+type Marks<'v> = Vec<(&'v str, Tensor)>;
+
 impl Model {
     pub fn new(dims: Vec<Dim>) -> Self {
         Self {
@@ -440,17 +443,32 @@ impl Model {
         outputs: [&str; N],
         body: impl FnOnce() -> ([Tensor; N], Vec<(&'v str, Tensor)>),
     ) -> [Tensor; N] {
-        let mut values = Vec::new();
+        self.tapped(name, inputs, outputs, || {
+            let (outs, values) = body();
+            (outs, values, Vec::new())
+        })
+    }
+
+    /// `named`, with inside nodes a rule may read as taps.
+    pub fn tapped<'v, const N: usize>(
+        &self,
+        name: &str,
+        inputs: &[(&str, &Tensor)],
+        outputs: [&str; N],
+        body: impl FnOnce() -> ([Tensor; N], Marks<'v>, Marks<'v>),
+    ) -> [Tensor; N] {
+        let mut marks = [Vec::new(), Vec::new()];
         let outs = self.composite(Composite::Named, || {
-            let (outs, named) = body();
-            values = named;
+            let (outs, values, taps) = body();
+            marks = [values, taps];
             outs
         });
         let mut g = self.g.borrow_mut();
         let mut region = g.regions.pop().expect("the region just marked");
         let ports: Vec<_> = inputs.iter().map(|(port, t)| (*port, t.id)).collect();
-        let values: Vec<_> = values.iter().map(|(value, t)| (*value, t.id)).collect();
-        if let Err(why) = name_region(&g, &mut region, name, &ports, &outputs, &values) {
+        let ids = |marks: Marks<'v>| marks.into_iter().map(|(mark, t)| (mark, t.id));
+        let [values, taps] = marks.map(|marks| ids(marks).collect::<Vec<_>>());
+        if let Err(why) = name_region(&g, &mut region, name, &ports, &outputs, &values, &taps) {
             panic!("{why}");
         }
         g.regions.push(region);

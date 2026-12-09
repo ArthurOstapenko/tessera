@@ -51,6 +51,13 @@ fn wants_declared() {
         ),
         (
             Want {
+                taps: &["gone"],
+                ..real
+            },
+            "tap `gone`",
+        ),
+        (
+            Want {
                 name: "hc_gone",
                 ..real
             },

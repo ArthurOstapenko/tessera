@@ -481,7 +481,7 @@ impl Region {
     }
 }
 
-/// A composite's name, port names and values.
+/// A composite's name, port names, values and taps.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Named {
@@ -490,20 +490,23 @@ pub struct Named {
     pub inputs: Vec<String>,
     /// One name per region output, in the same order.
     pub outputs: Vec<String>,
-    pub values: Vec<Value>,
+    pub values: Vec<Place>,
+    /// Inside nodes a rule may read the form of.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub taps: Vec<Place>,
     /// `body_hash` of the region as traced.
     pub body: u64,
 }
 
-/// A named constant, held by one inside node.
+/// A named inside node: an output, then argument steps.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub struct Value {
+pub struct Place {
     pub name: String,
-    /// The output whose first-argument chain holds the node.
+    /// The output the steps start from.
     pub output: u32,
-    /// Steps back from that output.
-    pub back: u32,
+    /// One argument index per step back.
+    pub path: Vec<u32>,
 }
 
 /// Matchers find regions by kind. Inside nodes are the fallback.

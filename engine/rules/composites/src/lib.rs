@@ -20,6 +20,8 @@ pub struct Want {
     pub values: &'static [&'static str],
     /// Integer values, read from an op's count.
     pub counts: &'static [&'static str],
+    /// Inside nodes a rule may read.
+    pub taps: &'static [&'static str],
     /// Each `body_hash` the rule is verified against.
     pub bodies: &'static [u64],
 }
@@ -71,6 +73,7 @@ macro_rules! want {
             outputs: [$($output:literal),* $(,)?],
             values: [$($value:literal),* $(,)?],
             $(counts: [$($count:literal),* $(,)?],)?
+            $(taps: [$($tap:literal),* $(,)?],)?
             bodies: [$($body:literal),* $(,)?] $(,)?
         }
     ) => {
@@ -82,6 +85,7 @@ macro_rules! want {
             outputs: &[$($output),*],
             values: &[$($value),*],
             counts: &[$($($count),*)?],
+            taps: &[$($($tap),*)?],
             bodies: &[$($body),*],
         };
         const _: () = {
@@ -190,7 +194,9 @@ pub fn unmet(want: &Want, graphs: &[&Graph]) -> Option<String> {
             return Some(why);
         }
         let values: Vec<String> = n.values.iter().map(|v| v.name.clone()).collect();
+        let taps: Vec<String> = n.taps.iter().map(|p| p.name.clone()).collect();
         let sides = [
+            ("tap", want.taps, &taps),
             ("input", want.inputs, &n.inputs),
             ("output", want.outputs, &n.outputs),
             ("value", want.values, &values),

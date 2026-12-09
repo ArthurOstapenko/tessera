@@ -106,7 +106,7 @@ fn conv_region(dilation: u32) -> (Graph, Region) {
     let mut r = g.regions.pop().expect("one region");
     let ports = [("h", NodeId(6)), ("up", NodeId(3)), ("down", NodeId(4))];
     let values = [("dilation", NodeId(8))];
-    name_region(&g, &mut r, "probe", &ports, &["y"], &values).expect("a named region");
+    name_region(&g, &mut r, "probe", &ports, &["y"], &values, &[]).expect("a named region");
     (g, r)
 }
 
@@ -121,6 +121,23 @@ fn named_counts_stay_out() {
         body, 0x2b9d_e0fe_8b73_38d5,
         "the hasher or its byte layout changed"
     );
+}
+
+/// A tap behind a second argument is placed and hashed.
+#[test]
+fn taps_place_off_chain() {
+    let tapped = |at: u32| {
+        let mut g = with_regions(&[(7, 11, &[10])]);
+        let mut r = g.regions.pop().expect("one region");
+        let ports = [("h", 6), ("up", 3), ("down", 4), ("x", 5)].map(|(p, n)| (p, NodeId(n)));
+        let taps = [("act", NodeId(at))];
+        name_region(&g, &mut r, "probe", &ports, &["y"], &[], &taps).expect("a named region");
+        let named = r.named.expect("just named");
+        (named.taps[0].path.clone(), named.body)
+    };
+    let (path, body) = tapped(8);
+    assert_eq!(path, [1, 0]);
+    assert_ne!(body, tapped(7).1);
 }
 
 #[test]

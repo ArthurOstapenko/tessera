@@ -4,7 +4,7 @@ use crate::dims::DimExpr;
 use crate::infer::{ErrorKind, TypeError};
 use crate::node::{
     Act, Attend, Composite, Conv, Delta, Entry, EntryKind, Graph, GroupIndex, Hca, Mask, Named,
-    Node, NodeId, Op, Output, Pairs, Port, Qsa, QsaMrope, Region, Role, Row, Select, Ssm, Value,
+    Node, NodeId, Op, Output, Pairs, Place, Port, Qsa, QsaMrope, Region, Role, Row, Select, Ssm,
     View,
 };
 use crate::stages::Stage;
@@ -86,13 +86,56 @@ fn check_named(r: &Region) -> Result<(), String> {
     Ok(())
 }
 
-/// The inside node that `v` points at.
-fn value_node(g: &Graph, r: &Region, v: &Value) -> Option<NodeId> {
-    let mut id = *r.outputs.get(v.output as usize)?;
-    for _ in 0..v.back {
-        id = *g.node(id).args.first()?;
+/// The inside node that `p` points at.
+fn place_node(g: &Graph, r: &Region, p: &Place) -> Option<NodeId> {
+    let mut id = *r.outputs.get(p.output as usize)?;
+    for &arg in &p.path {
+        id = *g.node(id).args.get(arg as usize)?;
     }
     inside(r, id).then_some(id)
+}
+
+/// Extends `path` from `id` to `at` through inside arguments.
+fn steps_to(
+    g: &Graph,
+    r: &Region,
+    id: NodeId,
+    at: NodeId,
+    walk: &mut (Vec<u32>, Vec<bool>),
+) -> bool {
+    if id == at {
+        return true;
+    }
+    let seen = &mut walk.1[(id.0 - r.start.0) as usize];
+    if std::mem::replace(seen, true) {
+        return false;
+    }
+    for (arg, &next) in g.node(id).args.iter().enumerate() {
+        if !inside(r, next) {
+            continue;
+        }
+        walk.0.push(arg as u32);
+        if steps_to(g, r, next, at, walk) {
+            return true;
+        }
+        walk.0.pop();
+    }
+    false
+}
+
+/// The first place of `at`: outputs in order, then arguments.
+fn place_of(g: &Graph, r: &Region, name: &str, at: NodeId) -> Option<Place> {
+    for (output, &start) in r.outputs.iter().enumerate() {
+        let mut walk = (Vec::new(), vec![false; (r.end.0 - r.start.0) as usize]);
+        if steps_to(g, r, start, at, &mut walk) {
+            return Some(Place {
+                name: name.to_string(),
+                output: output as u32,
+                path: walk.0,
+            });
+        }
+    }
+    None
 }
 
 /// A named value, read from its node.
@@ -124,7 +167,7 @@ pub fn value(g: &Graph, r: &Region, name: &str) -> Result<Number, String> {
     let lost = |why: &str| format!("composite `{}`: value `{name}` {why}", named.name);
     let v = named.values.iter().find(|v| v.name == name);
     let v = v.ok_or_else(|| lost("is undeclared"))?;
-    let id = value_node(g, r, v).ok_or_else(|| lost("points outside the composite"))?;
+    let id = place_node(g, r, v).ok_or_else(|| lost("points outside the composite"))?;
     match &g.node(id).op {
         Op::Row(Row(stages)) => match stages[..] {
             [Stage::Scale(by)] => Ok(Number::Float(by)),
@@ -139,7 +182,7 @@ pub fn value(g: &Graph, r: &Region, name: &str) -> Result<Number, String> {
     }
 }
 
-/// Names region `r` of `g`. `ports` and `values` give nodes.
+/// Names region `r` of `g`. Each mark gives a node.
 pub fn name_region(
     g: &Graph,
     r: &mut Region,
@@ -147,6 +190,7 @@ pub fn name_region(
     ports: &[(&str, NodeId)],
     outputs: &[&str],
     values: &[(&str, NodeId)],
+    taps: &[(&str, NodeId)],
 ) -> Result<(), String> {
     if ports.len() != r.inputs.len() {
         return Err(format!("`{name}` must name each value it reads"));
@@ -157,25 +201,15 @@ pub fn name_region(
         let port = port.ok_or_else(|| format!("`{name}` reads node {} unnamed", id.0))?;
         inputs.push(port.0.to_string());
     }
-    let mut found = Vec::with_capacity(values.len());
-    for (value, at) in values {
-        let chain = |output: usize| {
-            let mut id = r.outputs[output];
-            let mut back = 0;
-            while id != *at {
-                id = *g.node(id).args.first().filter(|a| inside(r, **a))?;
-                back += 1;
-            }
-            Some(Value {
-                name: value.to_string(),
-                output: output as u32,
-                back,
-            })
-        };
-        let v = (0..r.outputs.len()).find_map(chain);
-        found
-            .push(v.ok_or_else(|| format!("`{name}`: value `{value}` is off every output chain"))?);
+    let mut placed = [Vec::new(), Vec::new()];
+    for (kind, marks, found) in [("value", values, 0), ("tap", taps, 1)] {
+        for (mark, at) in marks {
+            let place = place_of(g, r, mark, *at);
+            let lost = || format!("`{name}`: {kind} `{mark}` is outside every output's arguments");
+            placed[found].push(place.ok_or_else(lost)?);
+        }
     }
+    let [found, taps] = placed;
     (r.kind, r.named) = (
         Composite::Named,
         Some(Named {
@@ -183,6 +217,7 @@ pub fn name_region(
             inputs,
             outputs: outputs.iter().map(|o| o.to_string()).collect(),
             values: found,
+            taps,
             body: 0,
         }),
     );
@@ -461,10 +496,12 @@ pub fn body_hash(g: &Graph, r: &Region) -> u64 {
                 }
             }
         }
-        for v in &named.values {
-            if value_node(g, r, v) == Some(NodeId(i)) {
-                h.write(&[2]);
-                h.tag(&v.name);
+        for (kind, places) in [(2, &named.values), (3, &named.taps)] {
+            for p in places {
+                if place_node(g, r, p) == Some(NodeId(i)) {
+                    h.write(&[kind]);
+                    h.tag(&p.name);
+                }
             }
         }
         hashes[(i - r.start.0) as usize] = h.0;
