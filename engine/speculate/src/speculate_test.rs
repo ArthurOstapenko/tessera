@@ -1,8 +1,29 @@
-use crate::speculate::SharedSum;
+use crate::speculate::{Drafter, SharedSum};
 use std::cell::RefCell;
 use std::rc::Rc;
-use tessera_graph::DType;
+use tessera_engine::testing::float_weights;
+use tessera_engine::{Recipe, Settings};
+use tessera_graph::{DType, Graph};
+use tessera_lower::Weight;
+use tessera_models::dflash::TargetSpec;
 use tessera_run::{AddNorm, Error as RunError, Sum};
+use tessera_testkit::{Noise, weights};
+
+pub(crate) fn spec(vocab: u64, hidden: u64, layers: u64, tied: bool) -> TargetSpec {
+    TargetSpec {
+        vocab,
+        hidden,
+        layers,
+        tied,
+    }
+}
+
+/// A loaded DFlash drafter with mask token 0.
+pub(crate) fn loaded(g: &Graph, ctx: usize, block: usize, seed: u64, s: &Settings) -> Drafter {
+    let mut dr = Drafter::open(g.clone(), ctx, block, 0, &Recipe::default(), s).unwrap();
+    dr.load(&float_weights(g, seed)).unwrap();
+    dr
+}
 
 struct StubSum;
 
@@ -38,28 +59,18 @@ fn sum_add_norm() {
 
 #[test]
 fn warm_drafter_plans() {
-    use crate::speculate::{Drafter, TapJob};
-    use tessera_engine::{Recipe, Settings};
+    use crate::speculate::TapJob;
     use tessera_engine_hooks::TapsIn;
-    use tessera_lower::Weight;
-    use tessera_models::dflash::{self, TargetSpec};
-    use tessera_testkit::{Noise, weights};
+    use tessera_models::dflash;
 
-    let spec = TargetSpec {
-        vocab: 16,
-        hidden: 16,
-        layers: 2,
-        tied: true,
+    let spec = spec(16, 16, 2, true);
+    let open = |block: usize, seed| {
+        let g = dflash::stepper::<()>(&dflash::Config::toy(&spec, block as u64, 0, 4, 32));
+        let mut dr = loaded(&g, 32, block, seed, &Settings::default());
+        dr.warm(16).unwrap();
+        dr
     };
-    let cfg = dflash::Config::toy(&spec, 4, 0, 4, 32);
-    let g = dflash::stepper::<()>(&cfg);
-    let w: Vec<_> = weights(&g, &mut Noise(31))
-        .into_iter()
-        .map(Weight::Floats)
-        .collect();
-    let mut dr = Drafter::open(g, 32, 4, 0, &Recipe::default(), &Settings::default()).unwrap();
-    dr.load(&w).unwrap();
-    dr.warm(16).unwrap();
+    let mut dr = open(4, 31);
     let warmed = dr.cached_plans();
     let width = dr.tap_width();
     let wants = dr.draft_wants();
@@ -90,15 +101,7 @@ fn warm_drafter_plans() {
     assert_eq!(dr.cached_plans(), warmed);
 
     // Non-power-of-two block size warms runtime next-power-of-two buckets.
-    let cfg6 = dflash::Config::toy(&spec, 6, 0, 4, 32);
-    let g6 = dflash::stepper::<()>(&cfg6);
-    let w6: Vec<_> = weights(&g6, &mut Noise(37))
-        .into_iter()
-        .map(Weight::Floats)
-        .collect();
-    let mut dr6 = Drafter::open(g6, 32, 6, 0, &Recipe::default(), &Settings::default()).unwrap();
-    dr6.load(&w6).unwrap();
-    dr6.warm(16).unwrap();
+    let mut dr6 = open(6, 37);
     let warmed6 = dr6.cached_plans();
     let taps8 = vec![0.1f32; 8 * dr6.tap_width()];
     dr6.run_taps(0, 1, 8, 0, TapsIn::Host(&taps8), dr6.draft_wants())
@@ -108,25 +111,20 @@ fn warm_drafter_plans() {
 
 #[test]
 fn host_embed_drafter_parity() {
-    use crate::speculate::{Drafter, TapJob};
+    use crate::spec_loop::PleRound::{Bf16Cuda, Bf16Hw, Bf16Soft, Fp8Soft};
+    use crate::spec_loop::round_ple;
+    use crate::speculate::TapJob;
     use tessera_engine::form::{BF16_FORM, F32_FORM, FP8_FORM};
-    use tessera_engine::{PleConfig, PleRowFormat, PleStore, Recipe};
+    use tessera_engine::{PleConfig, PleRowFormat, PleRowFormat as Fmt, PleStore};
     use tessera_engine_hooks::{Error, PleShard, PleTable, TapsIn};
     use tessera_graph::Role;
     use tessera_interp::Tensor;
+    use tessera_lower::Pins;
     use tessera_lower::form::Spot;
-    use tessera_lower::{Pins, Weight};
-    use tessera_models::dflash::{self, MarkovConfig, TargetSpec};
-    use tessera_testkit::{Noise, weights};
+    use tessera_models::dflash::{self, MarkovConfig};
     use tessera_trace::Norm;
 
-    let spec = TargetSpec {
-        vocab: 32,
-        hidden: 16,
-        layers: 2,
-        tied: false,
-    };
-    let mut cfg = dflash::Config::toy(&spec, 7, 31, 2, 32);
+    let mut cfg = dflash::Config::toy(&spec(32, 16, 2, false), 7, 31, 2, 32);
     (cfg.causal, cfg.sample_from_anchor, cfg.sliding_window) = (true, true, Some(4));
     cfg.markov = Some(MarkovConfig {
         rank: 8,
@@ -148,39 +146,28 @@ fn host_embed_drafter_parity() {
     }
     emb_f32[6 * 16] = f32::from_bits(0x7fff_ffff);
     emb_f32[6 * 16 + 1] = -f32::NAN;
-    // Software BF16/FP8 rounding matches ROCm and pre-Ada CUDA.
-    let sbf = crate::spec_loop::round_ple(
-        Tensor::f32(vec![1, 2], vec![f32::from_bits(0x7fff_ffff), 1.0]),
-        PleRowFormat::F32,
-        crate::spec_loop::PleRound::Bf16Soft,
-    );
-    assert_eq!(sbf.floats().unwrap()[0].to_bits(), (-0.0f32).to_bits());
-    // BF16 signaling NaN quietens on host/Metal and canonicalizes on CUDA.
-    let snan = Tensor::f32(vec![1, 2], vec![f32::from_bits(0x7f81_0000), -f32::NAN]);
-    let h_bf = crate::spec_loop::round_ple(
-        snan.clone(),
-        PleRowFormat::Bf16,
-        crate::spec_loop::PleRound::Bf16Hw,
-    );
-    let c_bf = crate::spec_loop::round_ple(
-        snan,
-        PleRowFormat::Bf16,
-        crate::spec_loop::PleRound::Bf16Cuda,
-    );
-    assert_eq!(h_bf.floats().unwrap()[0].to_bits(), 0x7fc0_0000);
-    assert_eq!(c_bf.floats().unwrap()[1].to_bits(), 0x7fff_0000);
-    let sfp = crate::spec_loop::round_ple(
-        Tensor::f32(vec![1, 2], vec![f32::NAN, -f32::NAN]),
-        PleRowFormat::F32,
-        crate::spec_loop::PleRound::Fp8Soft,
-    );
-    assert_eq!(sfp.floats().unwrap(), [480.0, -480.0]);
+    // Software rounding matches ROCm and pre-Ada CUDA.
+    let qnan = [f32::from_bits(0x7fff_ffff), 1.0];
+    // Host and CUDA treat a BF16 signaling NaN differently.
+    let snan = [f32::from_bits(0x7f81_0000), -f32::NAN];
+    let nans = [f32::NAN, -f32::NAN];
+    let rounds = [
+        (qnan, Fmt::F32, Bf16Soft, 0, (-0.0f32).to_bits()),
+        (snan, Fmt::Bf16, Bf16Hw, 0, 0x7fc0_0000),
+        (snan, Fmt::Bf16, Bf16Cuda, 1, 0x7fff_0000),
+        (nans, Fmt::F32, Fp8Soft, 0, 480.0f32.to_bits()),
+        (nans, Fmt::F32, Fp8Soft, 1, (-480.0f32).to_bits()),
+    ];
+    for (v, fmt, how, at, want) in rounds {
+        let got = round_ple(Tensor::f32(vec![1, 2], v.to_vec()), fmt, how);
+        assert_eq!(got.floats().unwrap()[at].to_bits(), want);
+    }
     raw[0] = Tensor::f32(raw[0].shape.clone(), emb_f32.clone());
     let emb_bytes: Vec<u8> = emb_f32.iter().flat_map(|v| v.to_le_bytes()).collect();
     let f32_path = tessera_testkit::stage("dflash-ple-f32.bin", &emb_bytes);
     let short_path = tessera_testkit::stage("dflash-ple-short.bin", &emb_bytes[..32]);
     let ple_f32 = PleConfig::direct(f32_path.clone(), 0, PleRowFormat::F32, 32, 16, 16);
-    let wd: Vec<Weight> = raw.into_iter().map(Weight::Floats).collect();
+    let wd: Vec<_> = raw.into_iter().map(Weight::Floats).collect();
     let mut scoped = Pins::all(F32_FORM);
     scoped.spots.push(Spot {
         at: "head".into(),
@@ -273,24 +260,15 @@ fn host_embed_drafter_parity() {
                 _ => assert_eq!(lp_h, lp_d),
             }
             if ri == 0 {
-                let jobs = [
-                    TapJob {
-                        slot: 0,
-                        anchor: 9,
-                        start: 10,
-                        ctx_pos: 8,
-                        taps: TapsIn::Host(&taps[..2 * w]),
-                        gumbel: None,
-                    },
-                    TapJob {
-                        slot: 1,
-                        anchor: 32,
-                        start: 6,
-                        ctx_pos: 0,
-                        taps: TapsIn::Host(&taps[..6 * w]),
-                        gumbel: None,
-                    },
-                ];
+                let job = |slot, anchor, start, ctx_pos, rows: usize| TapJob {
+                    slot,
+                    anchor,
+                    start,
+                    ctx_pos,
+                    taps: TapsIn::Host(&taps[..rows * w]),
+                    gumbel: None,
+                };
+                let jobs = [job(0, 9, 10, 8, 2), job(1, 32, 6, 0, 6)];
                 let bd = d_dev.run_taps_batch(&jobs, wants).unwrap();
                 let bh = d_host.run_taps_batch(&jobs, wants).unwrap();
                 assert_eq!(

@@ -6,71 +6,57 @@ use common::{
     asks, collect_ids, gen_ids, greedy_answers, host_settings, loopback_links, mla_cfg, open_mtp,
     open_ranked_target, open_target, ple_file, req, run_all, spec_events, stored, two_place,
 };
-use tessera_engine::{Event, PleStore, Reason, Recipe, Settings};
+use tessera_engine::comm::Sockets;
+use tessera_engine::testing::float_weights;
+use tessera_engine::{Engine, Event, PleConfig, PleStore, Reason, Recipe};
 use tessera_graph::Graph;
+use tessera_interp::Tensor;
 use tessera_models::{mla, mtp};
 use tessera_speculate::{BatchMtp, Drafter, MtpDrafter, MtpSpeculate};
 use tessera_testkit::{Noise, Scratch, weights};
 
-fn small_mla_cfg() -> mla::Config {
+/// Host-embed MLA graphs, base weights and PLE.
+fn headless(seqs: u64, seed: u64, dir: &Scratch) -> ([Graph; 3], Vec<Tensor>, PleConfig) {
     let mut cfg = mla_cfg(true, 64);
-    (cfg.stack.vocab, cfg.stack.max_seqs) = (128, 2);
-    cfg
+    (cfg.stack.vocab, cfg.stack.max_seqs) = (128, seqs);
+    let base_g = mla::stepper::<mla::Moe>(&cfg);
+    let host_g = mla::stepper_host_embed::<mla::Moe>(&cfg);
+    let mtp_g = mtp::headless_host_embed::<mla::Moe>(&mtp::config(&cfg, true));
+    let base_t = weights(&base_g, &mut Noise(seed));
+    let (vocab, hidden) = (cfg.stack.vocab as usize, cfg.stack.hidden as usize);
+    let ple = ple_file(dir, base_t[0].floats().unwrap(), vocab, hidden);
+    ([base_g, host_g, mtp_g], base_t, ple)
 }
 
-fn ranked_mtp(
-    g: &Graph,
-    seed: u64,
-    ctx: usize,
-    settings: &Settings,
-    sums: Box<dyn tessera_engine::comm::Transport>,
-) -> MtpDrafter {
-    let mut dr = MtpDrafter::open_ranked(
-        g.clone(),
-        ctx,
-        (&Recipe::default(), settings),
-        two_place(true),
-        sums,
-    )
-    .unwrap();
-    let ws = stored(&weights(g, &mut Noise(seed)));
-    for (i, w) in ws.iter().enumerate() {
-        dr.load_weight(i as u32, w).unwrap();
-    }
-    dr
+/// One rank of the TP=2 host-embed pair on `links`.
+fn ranked_pair(
+    [base_g, host_g, mtp_g]: &[Graph; 3],
+    ple: &PleConfig,
+    links: [Sockets; 2],
+) -> (Engine, MtpDrafter) {
+    let ([sums, ctl], s) = (links, host_settings());
+    let [ts, ms] = Drafter::share_transport(Box::new(sums));
+    let bw = stored(&weights(base_g, &mut Noise(97))[1..]);
+    let mut te = open_ranked_target(host_g.clone(), 24, &s, two_place(true), (ts, ctl), &bw);
+    te.set_ple(PleStore::open(ple.clone()).unwrap());
+    let at = (&Recipe::default(), &s);
+    let mut dr = MtpDrafter::open_ranked(mtp_g.clone(), 24, at, two_place(true), ms).unwrap();
+    dr.load(&float_weights(mtp_g, 101)).unwrap();
+    (te, dr)
 }
 
 #[test]
 fn headless_ple_tp_matches() {
-    let cfg = small_mla_cfg();
-    let base_g = mla::stepper::<mla::Moe>(&cfg);
-    let host_g = mla::stepper_host_embed::<mla::Moe>(&cfg);
-    let mtp_g = mtp::headless_host_embed::<mla::Moe>(&mtp::config(&cfg, true));
-    let base_t = weights(&base_g, &mut Noise(97));
-    let (vocab, hidden) = (cfg.stack.vocab as usize, cfg.stack.hidden as usize);
     let dir = Scratch::new("mla-ple-tp");
-    let ple = ple_file(&dir, base_t[0].floats().unwrap(), vocab, hidden);
-    let body_t = base_t[1..].to_vec();
-    let settings = host_settings();
-    let mut baseline = open_target(&base_g, &base_t, 24, &settings);
+    let (graphs, base_t, ple) = headless(2, 97, &dir);
+    let mut baseline = open_target(&graphs[0], &base_t, 24, &host_settings());
     let prompts: &[(&[u32], usize)] = &[(&[2, 6, 1, 9], 7), (&[4, 1, 5, 3], 7), (&[8, 3, 7], 6)];
     let expected = greedy_answers(&mut baseline, prompts);
 
     let [[s0, s1], [c0, c1]] = loopback_links();
-    let (bg_f, hg_f, mg_f, ple_f, s_f) = (
-        base_g.clone(),
-        host_g.clone(),
-        mtp_g.clone(),
-        ple.clone(),
-        settings.clone(),
-    );
+    let (graphs_f, ple_f) = (graphs.clone(), ple.clone());
     let follower = std::thread::spawn(move || {
-        let [ts, ms] = Drafter::share_transport(Box::new(s1));
-        let bt = weights(&bg_f, &mut Noise(97));
-        let bw = stored(&bt[1..]);
-        let mut te = open_ranked_target(hg_f, 24, &s_f, two_place(true), (ts, c1), &bw);
-        te.set_ple(PleStore::open(ple_f).unwrap());
-        let mut dr = ranked_mtp(&mg_f, 101, 24, &s_f, ms);
+        let (mut te, mut dr) = ranked_pair(&graphs_f, &ple_f, [s1, c1]);
         BatchMtp::new(&mut te, &mut dr, 2)
             .unwrap()
             .with_prefill_chunk(3)
@@ -78,12 +64,8 @@ fn headless_ple_tp_matches() {
             .unwrap();
     });
 
-    let [ts, ms] = Drafter::share_transport(Box::new(s0));
-    let bw = stored(&body_t);
-    let mut target = open_ranked_target(host_g, 24, &settings, two_place(true), (ts, c0), &bw);
-    target.set_ple(PleStore::open(ple).unwrap());
+    let (mut target, mut drafter) = ranked_pair(&graphs, &ple, [s0, c0]);
     assert!(!target.stateful(), "direct host embed must stay stateless");
-    let mut drafter = ranked_mtp(&mtp_g, 101, 24, &settings, ms);
     let mut batch = BatchMtp::new(&mut target, &mut drafter, 2)
         .unwrap()
         .with_prefill_chunk(3);
@@ -100,16 +82,9 @@ fn headless_ple_tp_matches() {
 
 #[test]
 fn solo_headless_ple() {
-    let mut cfg = small_mla_cfg();
-    cfg.stack.max_seqs = 1;
-    let base_g = mla::stepper::<mla::Moe>(&cfg);
-    let host_g = mla::stepper_host_embed::<mla::Moe>(&cfg);
-    let mtp_g = mtp::headless_host_embed::<mla::Moe>(&mtp::config(&cfg, true));
-    let base_t = weights(&base_g, &mut Noise(71));
-    let mtp_t = weights(&mtp_g, &mut Noise(73));
-    let (vocab, hidden) = (cfg.stack.vocab as usize, cfg.stack.hidden as usize);
     let dir = Scratch::new("mla-ple-solo");
-    let ple = ple_file(&dir, base_t[0].floats().unwrap(), vocab, hidden);
+    let ([base_g, host_g, mtp_g], base_t, ple) = headless(1, 71, &dir);
+    let mtp_t = weights(&mtp_g, &mut Noise(73));
     let settings = host_settings();
     let mut baseline = open_target(&base_g, &base_t, 24, &settings);
     let mut target = open_target(&host_g, &base_t[1..], 24, &settings);

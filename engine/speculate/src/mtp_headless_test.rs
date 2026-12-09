@@ -5,25 +5,18 @@ use crate::speculate::Drafter;
 use tessera_engine::testing::{
     host_settings, loopback_links, open_ranked_target, open_target, ple_table, two_place,
 };
-use tessera_engine::{PleConfig, PleRowFormat, PleStore, Recipe, Weight};
+use tessera_engine::{Engine, PleConfig, PleStore, Recipe, Settings, Weight};
 use tessera_engine_hooks::{Hooks, TapsBuf, TapsIn};
+use tessera_graph::Graph;
 use tessera_interp::Tensor;
 use tessera_models::{mla, mtp, qwen4_exp};
 use tessera_run_device::testing::runs;
+use tessera_speculate_cases::testing::{mla_cfg, ple_file};
 use tessera_testkit::{Noise, max_abs_diff, weights};
 
 fn cfg_mla() -> mla::Config {
-    let mut c = mla::Config::deepseek_small();
-    c.stack.vocab = 128;
-    (c.stack.max_seqs, c.stack.max_context, c.stack.ffn) = (2, 24, 64);
-    c.index = Some(mla::Index {
-        heads: 2,
-        dim: 16,
-        keep: 8,
-        every: 1,
-        rope_interleave: true,
-    });
-    c.stack.taps = vec![mtp::tap_layer(&c)];
+    let mut c = mla_cfg(true, 64);
+    (c.stack.vocab, c.stack.max_seqs) = (128, 2);
     c
 }
 
@@ -59,17 +52,51 @@ fn ws(ts: &[Tensor]) -> Vec<Weight> {
     ts.iter().cloned().map(Weight::Floats).collect()
 }
 
-fn setup(
-    cfg: &mla::Config,
-    seed: u64,
-    tag: &str,
-) -> (
-    Vec<Tensor>,
-    Vec<Tensor>,
-    Vec<Tensor>,
-    Vec<Tensor>,
-    PleConfig,
-) {
+type Link = Box<dyn tessera_engine::comm::Transport>;
+
+/// Seeded tap values near zero.
+fn noise_taps(seed: u64, n: usize) -> Vec<f32> {
+    let mut rng = Noise(seed);
+    (0..n).map(|_| rng.draw() * 0.2).collect()
+}
+
+/// A loaded MTP drafter. Ranked with `sums`.
+fn open_mtp(g: Graph, ctx: usize, w: &[Tensor], s: &Settings, sums: Option<Link>) -> MtpDrafter {
+    let r = &Recipe::default();
+    let mut d = match sums {
+        Some(sums) => MtpDrafter::open_ranked(g, ctx, (r, s), two_place(true), sums),
+        None => MtpDrafter::open(g, ctx, r, s),
+    }
+    .unwrap();
+    d.load(&ws(w)).unwrap();
+    d
+}
+
+/// One rank of a TP=2 target and MTP pair.
+fn ranked_pair(
+    (tg, mg): (Graph, Graph),
+    (tw, mw): (&[Tensor], &[Tensor]),
+    ctx: usize,
+    (sums, ctl): (Link, Link),
+) -> (Engine, MtpDrafter) {
+    let s = host_settings();
+    let [ts, ms] = Drafter::share_transport(sums);
+    let t = open_ranked_target(tg, ctx, &s, two_place(true), (ts, ctl), &ws(tw));
+    (t, open_mtp(mg, ctx, mw, &s, Some(ms)))
+}
+
+/// Runs `rank` on two ranks. Gives rank 0 output.
+fn on_two<R: Send + 'static>(rank: impl Fn((Link, Link)) -> R + Clone + Send + 'static) -> R {
+    let [[s0, s1], [c0, c1]] = loopback_links();
+    let follow = rank.clone();
+    let f = std::thread::spawn(move || follow((Box::new(s1), Box::new(c1))));
+    let out = rank((Box::new(s0), Box::new(c0)));
+    f.join().unwrap();
+    out
+}
+
+/// Base, body, MTP and headless weights, and PLE.
+fn setup(cfg: &mla::Config, seed: u64, tag: &str) -> ([Vec<Tensor>; 4], PleConfig) {
     let bg = mla::stepper::<mla::Moe>(cfg);
     let hg = mtp::headless_host_embed::<mla::Moe>(&mtp::config(cfg, true));
     let (bt, ht) = (
@@ -81,18 +108,10 @@ fn setup(
     ft.push(bt.last().unwrap().clone());
     let dir = tessera_testkit::scratch(&format!("{}-{tag}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("embed.f32");
-    let bytes: Vec<u8> = bt[0]
-        .floats()
-        .unwrap()
-        .iter()
-        .flat_map(|v| v.to_le_bytes())
-        .collect();
-    std::fs::write(&path, bytes).unwrap();
     let (v, h) = (cfg.stack.vocab as usize, cfg.stack.hidden as usize);
-    let ple = PleConfig::direct(path, 0, PleRowFormat::F32, v, h, 64);
+    let ple = ple_file(&dir, bt[0].floats().unwrap(), v, h);
     let body = bt[1..].to_vec();
-    (bt, body, ft, ht, ple)
+    ([bt, body, ft, ht], ple)
 }
 
 #[test]
@@ -104,22 +123,17 @@ fn mla_draft_parity_tp1() {
         mtp::stepper::<mla::Moe>(&mtp::config(&cfg, true)),
         mtp::headless_host_embed::<mla::Moe>(&mtp::config(&cfg, true)),
     );
-    let (bt, body, ft, ht, ple) = setup(&cfg, 41, "mtp-tp1");
+    let ([bt, body, ft, ht], ple) = setup(&cfg, 41, "mtp-tp1");
     let s = host_settings();
     let (mut t_full, mut t_host) = (
         open_target(&bg, &bt, 24, &s),
         open_target(&hg, &body, 24, &s),
     );
     t_host.set_ple(PleStore::open(ple).unwrap());
-    let mut dr_full = MtpDrafter::open(fg, 24, &Recipe::default(), &s).unwrap();
-    let mut dr_head = MtpDrafter::open(mg, 24, &Recipe::default(), &s).unwrap();
-    dr_full.load(&ws(&ft)).unwrap();
-    dr_head.load(&ws(&ht)).unwrap();
+    let mut dr_full = open_mtp(fg, 24, &ft, &s, None);
+    let mut dr_head = open_mtp(mg, 24, &ht, &s, None);
     let toks = [3u32, 9, 4, 11];
-    let mut rng = Noise(55);
-    let taps: Vec<f32> = (0..toks.len() * cfg.stack.hidden as usize)
-        .map(|_| rng.draw() * 0.2)
-        .collect();
+    let taps = noise_taps(55, toks.len() * cfg.stack.hidden as usize);
     let (wf, wh) = (dr_full.wants(), dr_head.wants());
     let fo = dr_full
         .run_taps(&mut t_full, (0, 0), &toks, TapsIn::Host(&taps), wf, true)
@@ -148,12 +162,8 @@ fn run_tp2_rank(
     headless: bool,
     taps: Vec<f32>,
     tag: &str,
-    links: (
-        Box<dyn tessera_engine::comm::Transport>,
-        Box<dyn tessera_engine::comm::Transport>,
-    ),
+    links: (Link, Link),
 ) -> (Vec<f32>, Vec<Vec<u32>>) {
-    let s = host_settings();
     let (tg, dg) = if headless {
         (
             mla::stepper_host_embed::<mla::Moe>(cfg),
@@ -165,16 +175,12 @@ fn run_tp2_rank(
             mtp::stepper::<mla::Moe>(&mtp::config(cfg, true)),
         )
     };
-    let (bt, body, ft, ht, ple) = setup(cfg, 67, tag);
+    let ([bt, body, ft, ht], ple) = setup(cfg, 67, tag);
     let (tw, dw) = if headless { (body, ht) } else { (bt, ft) };
-    let [ts, ms] = Drafter::share_transport(links.0);
-    let mut t = open_ranked_target(tg, 24, &s, two_place(true), (ts, links.1), &ws(&tw));
+    let (mut t, mut d) = ranked_pair((tg, dg), (&tw, &dw), 24, links);
     if headless {
         t.set_ple(PleStore::open(ple).unwrap());
     }
-    let mut d =
-        MtpDrafter::open_ranked(dg, 24, (&Recipe::default(), &s), two_place(true), ms).unwrap();
-    d.load(&ws(&dw)).unwrap();
     let w = d.wants();
     let o = d
         .run_taps(
@@ -195,25 +201,13 @@ fn run_tp2_rank(
 #[test]
 fn mla_draft_parity_tp2() {
     let cfg = cfg_mla();
-    let mut rng = Noise(83);
-    let taps: Vec<f32> = (0..6 * cfg.stack.hidden as usize)
-        .map(|_| rng.draw() * 0.2)
-        .collect();
+    let taps = noise_taps(83, 6 * cfg.stack.hidden as usize);
     let run_pair = |headless: bool| {
-        let [[s0, s1], [c0, c1]] = loopback_links();
         let (cf, tf) = (cfg.clone(), taps.clone());
-        let f = std::thread::spawn(move || {
-            run_tp2_rank(&cf, headless, tf, "tp2-f", (Box::new(s1), Box::new(c1)))
-        });
-        let out = run_tp2_rank(
-            &cfg,
-            headless,
-            taps.clone(),
-            "tp2-l",
-            (Box::new(s0), Box::new(c0)),
-        );
-        f.join().unwrap();
-        out
+        on_two(move |links: (Link, Link)| {
+            let tag = format!("tp2-{}", links.0.rank());
+            run_tp2_rank(&cf, headless, tf.clone(), &tag, links)
+        })
     };
     let ((fh, fd), (hh, hd)) = (run_pair(false), run_pair(true));
     assert!(max_abs_diff(&hh, &fh) < 1e-4);
@@ -231,15 +225,13 @@ fn check_qwen4_case(
 ) {
     let tw = weights(tg, &mut Noise(101));
     let mw = weights(mg, &mut Noise(103));
-    let mut rng = Noise(107);
-    let taps_data: Vec<f32> = (0..6 * tap_w).map(|_| rng.draw() * 0.2).collect();
+    let taps_data = noise_taps(107, 6 * tap_w);
     for settings in runs() {
         let mut target = open_target(tg, &tw, 16, &settings);
         if use_ple {
             target.set_ple(PleStore::open(ple_table().1).unwrap());
         }
-        let mut drafter = MtpDrafter::open(mg.clone(), 16, &Recipe::default(), &settings).unwrap();
-        drafter.load(&ws(&mw)).unwrap();
+        let mut drafter = open_mtp(mg.clone(), 16, &mw, &settings, None);
         assert_eq!(drafter.tap_width(), tap_w);
         assert_eq!(drafter.hidden(), tap_w);
         assert_eq!(drafter.unembed_width(), hid_w);
@@ -287,18 +279,12 @@ fn check_qwen4_case(
         }
 
         let tb = TapsBuf::Host(taps_data[..3 * tap_w].to_vec());
-        let (d_fix, lp_none) = run_draft(
-            &mut target,
-            &mut drafter,
-            &SpecLen::fixed(3),
-            1,
-            &toks,
-            &tb,
-            3,
-        );
+        let mut draft =
+            |spec: &SpecLen| run_draft(&mut target, &mut drafter, spec, 1, &toks, &tb, 3);
+        let (d_fix, lp_none) = draft(&SpecLen::fixed(3));
         assert!(d_fix.len() == 3 && lp_none.is_none());
         let adapt = SpecLen::adaptive(3, CostModel::mtp());
-        let (d_adp, lp_some) = run_draft(&mut target, &mut drafter, &adapt, 1, &toks, &tb, 3);
+        let (d_adp, lp_some) = draft(&adapt);
         assert!(d_adp.len() <= 3 && lp_some.is_some());
 
         let jobs = [job(0, 3, 6, &[1, 4, 2], 0), job(1, 3, 6, &[3, 2, 1], 3)];
@@ -309,16 +295,20 @@ fn check_qwen4_case(
             (batch_out.len(), batch_out[0].len(), batch_out[1].len()),
             (2, 3, 3)
         );
-        let specs = [adapt.clone(), adapt];
-        let (adp_out, adp_lps, _) = draft_batch_headless(
-            &mut target,
-            &mut drafter,
-            &jobs,
-            (&full_tb, None),
-            (&[3, 3], &specs, None),
-            (None, ProbeHold::None),
-        )
-        .unwrap();
+        let mut headless = |caps: &[usize], specs: &[SpecLen]| {
+            let tb = (&full_tb, None);
+            let hold = (None, ProbeHold::None);
+            draft_batch_headless(
+                &mut target,
+                &mut drafter,
+                &jobs,
+                tb,
+                (caps, specs, None),
+                hold,
+            )
+            .unwrap()
+        };
+        let (adp_out, adp_lps, _) = headless(&[3, 3], &[adapt.clone(), adapt]);
         assert_eq!(
             (adp_out.len(), adp_out[0].len(), adp_out[1].len()),
             (2, adp_lps[0].len(), adp_lps[1].len())
@@ -326,75 +316,34 @@ fn check_qwen4_case(
 
         // Per-slot heterogeneous caps compact active rows before chaining.
         for caps in [[3, 1], [2, 0], [0, 0]] {
-            let (out, _, exec) = draft_batch_headless(
-                &mut target,
-                &mut drafter,
-                &jobs,
-                (&full_tb, None),
-                (&caps, &[], None),
-                (None, ProbeHold::None),
-            )
-            .unwrap();
+            let (out, _, exec) = headless(&caps, &[]);
             assert_eq!(([out[0].len(), out[1].len()], exec), (caps, caps.to_vec()));
         }
     }
 }
 
-fn qwen4_tp2_rank(
-    cfg: &qwen4_exp::Config,
-    taps: Vec<f32>,
-    links: (
-        Box<dyn tessera_engine::comm::Transport>,
-        Box<dyn tessera_engine::comm::Transport>,
-    ),
-) -> Vec<u32> {
-    let s = host_settings();
+/// Fixed draft on dense qwen4. Ranked with `links`.
+fn qwen4_draft(cfg: &qwen4_exp::Config, taps: Vec<f32>, links: Option<(Link, Link)>) -> Vec<u32> {
     let tg = qwen4_exp::stepper::<qwen4_exp::DenseMlp>(cfg);
     let mg = qwen4_exp::mtp_stepper::<qwen4_exp::DenseMlp>(&qwen4_exp::mtp_config(cfg));
     let (tw, mw) = (weights(&tg, &mut Noise(131)), weights(&mg, &mut Noise(137)));
-    let [ts, ms] = Drafter::share_transport(links.0);
-    let mut t = open_ranked_target(tg, 16, &s, two_place(true), (ts, links.1), &ws(&tw));
-    let mut d =
-        MtpDrafter::open_ranked(mg, 16, (&Recipe::default(), &s), two_place(true), ms).unwrap();
-    d.load(&ws(&mw)).unwrap();
-    run_draft(
-        &mut t,
-        &mut d,
-        &SpecLen::fixed(3),
-        0,
-        &[2, 5, 1],
-        &TapsBuf::Host(taps),
-        3,
-    )
-    .0
+    let s = host_settings();
+    let (mut t, mut d) = match links {
+        Some(links) => ranked_pair((tg, mg), (&tw, &mw), 16, links),
+        None => (
+            open_target(&tg, &tw, 16, &s),
+            open_mtp(mg, 16, &mw, &s, None),
+        ),
+    };
+    let (spec, tb) = (SpecLen::fixed(3), TapsBuf::Host(taps));
+    run_draft(&mut t, &mut d, &spec, 0, &[2, 5, 1], &tb, 3).0
 }
 
 fn check_qwen4_tp2(cfg: &qwen4_exp::Config) {
-    let tap_w = (cfg.hc_count * cfg.stack.hidden) as usize;
-    let mut rng = Noise(139);
-    let taps: Vec<f32> = (0..3 * tap_w).map(|_| rng.draw() * 0.2).collect();
-    let s = host_settings();
-    let tg = qwen4_exp::stepper::<qwen4_exp::DenseMlp>(cfg);
-    let mg = qwen4_exp::mtp_stepper::<qwen4_exp::DenseMlp>(&qwen4_exp::mtp_config(cfg));
-    let (tw, mw) = (weights(&tg, &mut Noise(131)), weights(&mg, &mut Noise(137)));
-    let mut t1 = open_target(&tg, &tw, 16, &s);
-    let mut d1 = MtpDrafter::open(mg, 16, &Recipe::default(), &s).unwrap();
-    d1.load(&ws(&mw)).unwrap();
-    let want = run_draft(
-        &mut t1,
-        &mut d1,
-        &SpecLen::fixed(3),
-        0,
-        &[2, 5, 1],
-        &TapsBuf::Host(taps.clone()),
-        3,
-    )
-    .0;
-    let [[s0, s1], [c0, c1]] = loopback_links();
-    let (cf, tf) = (cfg.clone(), taps.clone());
-    let f = std::thread::spawn(move || qwen4_tp2_rank(&cf, tf, (Box::new(s1), Box::new(c1))));
-    let got = qwen4_tp2_rank(cfg, taps, (Box::new(s0), Box::new(c0)));
-    f.join().unwrap();
+    let taps = noise_taps(139, 3 * (cfg.hc_count * cfg.stack.hidden) as usize);
+    let want = qwen4_draft(cfg, taps.clone(), None);
+    let cf = cfg.clone();
+    let got = on_two(move |links: (Link, Link)| qwen4_draft(&cf, taps.clone(), Some(links)));
     assert_eq!(got, want);
 }
 

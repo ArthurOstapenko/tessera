@@ -3,21 +3,22 @@
 mod common;
 
 use common::{
-    asks, collect_ids, greedy_answers, host_settings, kept_count, loopback_links, mla_cfg,
-    open_mtp_pair, open_target, req, run_each, sink, ssd_stores, tight_paged,
+    asks, collect_ids, greedy_answers, host_settings, kept_count, loopback_links, open_mtp_pair,
+    open_target, req, run_each, sink, ssd_stores, tight_paged,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tessera_engine::Engine;
+use tessera_engine::comm::Sockets;
+use tessera_engine::kv::KvConfig;
 use tessera_engine_hooks::lanes::Lanes;
 use tessera_engine_hooks::sample::Sampler;
 use tessera_engine_hooks::{
     Allowed, Edit, Error, Head, Hooks, Kept, Pick, Row, Rules, TapsBuf, VerifyOut, VisualPrompt,
 };
 use tessera_lower::Slot;
-use tessera_models::{mla, mtp};
 use tessera_run::{Profile, Run};
-use tessera_speculate::BatchMtp;
+use tessera_speculate::{BatchMtp, MtpDrafter};
 use tessera_testkit::{Noise, weights};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -44,6 +45,17 @@ macro_rules! fwd_hooks {
         fn $name(&mut self $(, $arg: $ty)*) -> $ret { Hooks::$name(self.inner $(, $arg)*) }
         fwd_hooks!($($rest)*);
     };
+}
+
+impl FaultHooks<'_> {
+    /// Counts a hit if `on` is true while armed.
+    fn trip(&self, on: bool) -> bool {
+        let hit = on && self.armed.load(Ordering::SeqCst);
+        if hit {
+            self.hits.fetch_add(1, Ordering::SeqCst);
+        }
+        hit
+    }
 }
 
 impl Hooks for FaultHooks<'_> {
@@ -95,8 +107,7 @@ impl Hooks for FaultHooks<'_> {
         copies: &[tessera_kv::PageCopy],
         sparse: Option<bool>,
     ) -> Result<(), Error> {
-        if self.fault == Fault::CopyErr && self.armed.load(Ordering::SeqCst) && !copies.is_empty() {
-            self.hits.fetch_add(1, Ordering::SeqCst);
+        if self.trip(self.fault == Fault::CopyErr && !copies.is_empty()) {
             return Err(Error::RowPlace);
         }
         Hooks::copy_kept_pages(self.inner, page, copies, sparse)
@@ -108,40 +119,39 @@ impl Hooks for FaultHooks<'_> {
         vram: usize,
         count: usize,
     ) -> Result<usize, Error> {
-        if self.armed.load(Ordering::SeqCst) && count > 0 {
-            if self.fault == Fault::LoadErr {
-                self.hits.fetch_add(1, Ordering::SeqCst);
-                return Err(Error::RowPlace);
-            }
-            if self.fault == Fault::LoadMiss {
-                self.hits.fetch_add(1, Ordering::SeqCst);
-                return Ok(0);
-            }
+        if self.trip(self.fault == Fault::LoadErr && count > 0) {
+            return Err(Error::RowPlace);
+        }
+        if self.trip(self.fault == Fault::LoadMiss && count > 0) {
+            return Ok(0);
         }
         Hooks::load_kv_pages(self.inner, pages, tokens, vram, count)
     }
 }
 
+/// One rank of the TP pair over SSD stores `kv`.
+fn open_rank(
+    (tk, mk): (&KvConfig, &KvConfig),
+    (sums, ctl): (Sockets, Sockets),
+) -> (Engine, MtpDrafter) {
+    let ((paged, _, ctx), s) = (tight_paged(4, 3), host_settings());
+    let graphs = common::ssd_pair(ctx);
+    let links = (Box::new(sums) as _, Box::new(ctl) as _);
+    open_mtp_pair(
+        (graphs.0, graphs.1, ctx),
+        (&paged, &s),
+        (271, 277),
+        Some((tk, mk)),
+        links,
+    )
+}
+
 fn run_fault_case(fault: Fault, tag: &str) {
-    let ((paged, page, ctx), settings) = (tight_paged(4, 3), host_settings());
-    let mut t_cfg = mla_cfg(true, 512);
-    (
-        t_cfg.stack.vocab,
-        t_cfg.stack.max_seqs,
-        t_cfg.stack.max_context,
-    ) = (128, 2, ctx as u64);
-    let (t_graph, m_graph) = (
-        mla::stepper::<mla::Moe>(&t_cfg),
-        mtp::stepper::<mla::Moe>(&mtp::config(&t_cfg, true)),
-    );
+    let ((_, page, ctx), settings) = (tight_paged(4, 3), host_settings());
+    let (t_graph, _) = common::ssd_pair(ctx);
     let (_tmp, tk, mk) = ssd_stores(tag);
     // Seed SSD with `a`, evict RAM, retain partial `a_short`.
-    let a: Vec<u32> = (0..(page * 2 + 3) as u32)
-        .map(|i| (i * 5 + 1) % 64)
-        .collect();
-    let b: Vec<u32> = (0..(page * 2 + 5) as u32)
-        .map(|i| (i * 11 + 65) % 128)
-        .collect();
+    let (a, b) = common::spill_prompts(page);
     let a_short = a[..page / 2].to_vec();
     let mut a_long = a.clone();
     a_long.extend_from_slice(&[9, 13, 17]);
@@ -155,21 +165,11 @@ fn run_fault_case(fault: Fault, tag: &str) {
         Arc::new(AtomicUsize::new(0)),
     );
     let [[s0, s1], [c0, c1]] = loopback_links();
-    let (tg_f, mg_f, r_f, s_f, tk_f, mk_f) = (
-        t_graph.clone(),
-        m_graph.clone(),
-        paged.clone(),
-        settings.clone(),
-        tk.clone(),
-        mk.clone(),
-    );
+    let (tk_f, mk_f) = (tk.clone(), mk.clone());
     let (armed_f, hits_f) = (Arc::clone(&armed), Arc::clone(&hits));
     let clean = |l: Option<&Lanes>| l.is_some_and(|l| l.pending().is_empty());
     let follower = std::thread::spawn(move || -> (Result<(), Error>, bool, bool) {
-        let kv = Some((&tk_f, &mk_f));
-        let links = (Box::new(s1) as _, Box::new(c1) as _);
-        let (mut te, mut dr) =
-            open_mtp_pair((tg_f, mg_f, ctx), (&r_f, &s_f), (271, 277), kv, links);
+        let (mut te, mut dr) = open_rank((&tk_f, &mk_f), (s1, c1));
         let res = {
             let mut w = FaultHooks {
                 inner: &mut te,
@@ -185,14 +185,7 @@ fn run_fault_case(fault: Fault, tag: &str) {
         };
         (res, clean(te.lanes()), clean(dr.lanes()))
     });
-    let links = (Box::new(s0) as _, Box::new(c0) as _);
-    let (mut target, mut drafter) = open_mtp_pair(
-        (t_graph, m_graph, ctx),
-        (&paged, &settings),
-        (271, 277),
-        Some((&tk, &mk)),
-        links,
-    );
+    let (mut target, mut drafter) = open_rank((&tk, &mk), (s0, c0));
     let mut batch = BatchMtp::new(&mut target, &mut drafter, 2)
         .unwrap()
         .with_prefill_chunk(page + 3);
@@ -201,13 +194,10 @@ fn run_fault_case(fault: Fault, tag: &str) {
     armed.store(true, Ordering::SeqCst);
     let (s, rx) = sink();
     batch.submit(req(&a_long, 6), s);
-    let lead_res = loop {
-        match batch.step() {
-            Ok(true) => continue,
-            Ok(false) => break Ok(()),
-            Err(e) => break Err(e),
-        }
-    };
+    let lead_res = (|| {
+        while batch.step()? {}
+        Ok::<_, Error>(())
+    })();
     drop(batch);
     if lead_res.is_ok() {
         target.dismiss().unwrap();

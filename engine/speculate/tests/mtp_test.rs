@@ -9,9 +9,10 @@ use common::{
 use tessera_engine::qwen4_exp::{Config, Moe, mtp_config, mtp_stepper, mtp_tap_layer, stepper};
 use tessera_engine::{Event, PleStore, Request};
 use tessera_graph::DimName::{Context, Picks, Rows, Segments, Seqs};
-use tessera_graph::{DType, Parts, Role, shard_mode, trim};
+use tessera_graph::{DType, Graph, Parts, Role, shard_mode, trim};
+use tessera_interp::Tensor;
 use tessera_lower::form::{BF16_FORM, named};
-use tessera_lower::{Cache, Cluster, Device, Limits, Pins, Platform, Wants, ZoneKind};
+use tessera_lower::{Cache, Cluster, Device, Limits, Pins, Platform, Settings, Wants, ZoneKind};
 use tessera_models::{mla, mtp};
 use tessera_run_device::testing::runs;
 use tessera_speculate::{BatchMtp, MtpSpeculate};
@@ -22,8 +23,7 @@ use tessera_testkit::{Noise, weights};
 fn chunked_prefill_interleaves() {
     let settings = host_settings();
     let mut t_cfg = mla_cfg(false, 16);
-    t_cfg.stack.max_seqs = 2;
-    t_cfg.stack.max_context = 32;
+    (t_cfg.stack.max_seqs, t_cfg.stack.max_context) = (2, 32);
     let t_graph = mla::stepper::<mla::Moe>(&t_cfg);
     let m_graph = mtp::stepper::<mla::Moe>(&mtp::config(&t_cfg, false));
     let t_weights = weights(&t_graph, &mut Noise(131));
@@ -68,6 +68,23 @@ fn chunked_prefill_interleaves() {
         assert!(kept_count(&got) >= min_kept, "got={got:?}");
         assert_eq!(collect_ids(&got), want);
     }
+}
+
+/// Two-slot MLA and MTP graphs on 80 words.
+fn toy80((ts, ms): (u64, u64)) -> (Graph, Graph, Vec<Tensor>, Vec<Tensor>) {
+    let mut c = mla_cfg(false, 16);
+    (c.stack.vocab, c.stack.max_seqs) = (80, 2);
+    let g = mla::stepper::<mla::Moe>(&c);
+    let m = mtp::stepper::<mla::Moe>(&mtp::config(&c, false));
+    let (tw, mw) = (weights(&g, &mut Noise(ts)), weights(&m, &mut Noise(ms)));
+    (g, m, tw, mw)
+}
+
+/// Host settings that profile every launch.
+fn profiled() -> Settings {
+    let mut ps = host_settings();
+    ps.profile = Some(u64::MAX);
+    ps
 }
 
 /// Head and argmax launches in `prof` on an 80-word vocab.
@@ -149,41 +166,13 @@ fn glm53_tp4_skips_head() {
     let (bs, bh, bg_g) = stats(Wants::roles(&sharded, 0, &[Role::Tokens, Role::Taps]));
     // Proves spec_loop whole-step fallback (taps > both) never triggers.
     assert!(ts < bs && th == 0 && bh >= 1 && !tg_g.contains(&vocab) && bg_g.contains(&vocab));
-    // BatchMtp multi-chunk prefill invokes head once (final chunk only).
-    let mut c1 = mla_cfg(false, 16);
-    (c1.stack.vocab, c1.stack.max_seqs) = (80, 2);
-    let g1 = mla::stepper::<mla::Moe>(&c1);
-    let m1 = mtp::stepper::<mla::Moe>(&mtp::config(&c1, false));
-    let (tw, mw, hs) = (
-        weights(&g1, &mut Noise(181)),
-        weights(&m1, &mut Noise(191)),
-        host_settings(),
-    );
-    let mut ps = host_settings();
-    ps.profile = Some(u64::MAX);
-    let mut base = open_target(&g1, &tw, 24, &hs);
-    let mut target = open_target(&g1, &tw, 24, &ps);
-    let mut drafter = open_mtp(&m1, &mw, 24, &hs);
-    let prompt = vec![1u32, 3, 5, 7, 2, 4, 6, 8];
-    let expected = greedy_answers(&mut base, &[(prompt.clone(), 1)]);
-    let mut batch = BatchMtp::new(&mut target, &mut drafter, 2).unwrap();
-    batch = batch.with_prefill_chunk(2);
-    assert_eq!(ids_of(&run_all(&mut batch, asks(&[(prompt, 1)]))), expected);
-    drop(batch);
-    let prof = target.take_profile().expect("profile active");
-    assert_eq!(prof.spent.get("engine: launch").map_or(0, |v| v.count), 4);
-    assert_eq!(head_counts(&prof), (1, 1));
 }
 
 #[test]
 fn mtp_prefill_skips_head() {
-    let mut c1 = mla_cfg(false, 16);
-    c1.stack.vocab = 80;
-    c1.stack.max_seqs = 2;
-    let g1 = mla::stepper::<mla::Moe>(&c1);
-    let m1 = mtp::stepper::<mla::Moe>(&mtp::config(&c1, false));
+    let ((g1, m1, tw, mw), hs) = (toy80((193, 197)), host_settings());
     // Plan check: Wants::NONE drops the vocab-sized head write.
-    let dev = Device::guess(&host_settings());
+    let dev = Device::guess(&hs);
     let dims = [(Seqs, 1), (Rows, 4), (Context, 4), (Segments, 1)];
     let mut cache = Cache::default();
     let mut has_head = |w| {
@@ -198,53 +187,46 @@ fn mtp_prefill_skips_head() {
     assert!(ns < bs && bv && !nv);
 
     // Non-final prefill chunks run zero head or argmax ops.
-    let (tw, mw, hs) = (
-        weights(&g1, &mut Noise(193)),
-        weights(&m1, &mut Noise(197)),
-        host_settings(),
-    );
-    let mut ps = host_settings();
-    ps.profile = Some(u64::MAX);
-    let prompt = vec![1u32, 3, 5, 7, 2, 4, 6, 8];
-    let prompt2 = vec![8u32, 6, 4, 2, 7, 5, 3, 1];
     let mut base = open_target(&g1, &tw, 24, &hs);
-    let exp1 = greedy_answers(&mut base, &[(prompt.clone(), 1)]);
-    let exp6 = greedy_answers(&mut base, &[(prompt.clone(), 6)]);
-    let exp2_2 = greedy_answers(&mut base, &[(prompt2.clone(), 2)]);
-    let exp2_6 = greedy_answers(&mut base, &[(prompt2.clone(), 6)]);
+    let prompt = [1u32, 3, 5, 7, 2, 4, 6, 8];
+    let (mut target, mut drafter) = (
+        open_target(&g1, &tw, 24, &profiled()),
+        open_mtp(&m1, &mw, 24, &profiled()),
+    );
+    for max in [1, 6] {
+        let want = greedy_answers(&mut base, &[(&prompt, max)]);
+        let mut batch = BatchMtp::new(&mut target, &mut drafter, 2)
+            .unwrap()
+            .with_prefill_chunk(2);
+        assert_eq!(ids_of(&run_all(&mut batch, asks(&[(&prompt, max)]))), want);
+        drop(batch);
+        let (prof, t_prof) = (drafter.take_profile(), target.take_profile());
+        assert!(max > 1 || head_counts(&prof.unwrap()) == (0, 0));
+        if max == 1 {
+            // The target runs its head once, on the final chunk.
+            let t_prof = t_prof.expect("profile active");
+            assert_eq!(t_prof.spent.get("engine: launch").map_or(0, |v| v.count), 4);
+            assert_eq!(head_counts(&t_prof), (1, 1));
+        }
+    }
 
-    let mut target = open_target(&g1, &tw, 24, &hs);
-    let mut drafter = open_mtp(&m1, &mw, 24, &ps);
-    let mut batch = BatchMtp::new(&mut target, &mut drafter, 2)
-        .unwrap()
-        .with_prefill_chunk(2);
-    assert_eq!(ids_of(&run_all(&mut batch, asks(&[(&prompt, 1)]))), exp1);
-    drop(batch);
-    assert_eq!(head_counts(&drafter.take_profile().unwrap()), (0, 0));
-
-    let mut batch = BatchMtp::new(&mut target, &mut drafter, 2)
-        .unwrap()
-        .with_prefill_chunk(2);
-    assert_eq!(ids_of(&run_all(&mut batch, asks(&[(&prompt, 6)]))), exp6);
-    drop(batch);
-    let _ = drafter.take_profile();
-
-    let mut target2 = open_target(&g1, &tw, 24, &hs);
-    let mut drafter2 = open_mtp(&m1, &mw, 24, &ps);
-    let mut sp = MtpSpeculate::new(&mut target2, &mut drafter2, 2)
-        .unwrap()
-        .with_prefill_chunk(2);
-    let (got2, _) = spec_events(|e| sp.generate(req(&prompt2, 2), e));
-    assert_eq!(collect_ids(&got2), exp2_2[0]);
-    drop(sp);
-    // Non-final prefill chunks run KV fill only.
-    assert_eq!(head_counts(&drafter2.take_profile().unwrap()), (0, 0));
-
-    let mut sp = MtpSpeculate::new(&mut target2, &mut drafter2, 2)
-        .unwrap()
-        .with_prefill_chunk(2);
-    let (got6, _) = spec_events(|e| sp.generate(req(&prompt2, 6), e));
-    assert_eq!(collect_ids(&got6), exp2_6[0]);
+    let prompt2 = [8u32, 6, 4, 2, 7, 5, 3, 1];
+    let (mut target2, mut drafter2) = (
+        open_target(&g1, &tw, 24, &hs),
+        open_mtp(&m1, &mw, 24, &profiled()),
+    );
+    for max in [2, 6] {
+        let want = greedy_answers(&mut base, &[(&prompt2, max)]);
+        let mut sp = MtpSpeculate::new(&mut target2, &mut drafter2, 2)
+            .unwrap()
+            .with_prefill_chunk(2);
+        let (got, _) = spec_events(|e| sp.generate(req(&prompt2, max), e));
+        assert_eq!(collect_ids(&got), want[0]);
+        drop(sp);
+        // Non-final prefill chunks run KV fill only.
+        let prof = drafter2.take_profile();
+        assert!(max > 2 || head_counts(&prof.unwrap()) == (0, 0));
+    }
 }
 
 /// Runs one answer. The sink refuses event number `cut`.
@@ -329,15 +311,27 @@ fn verify_rows_mixed() {
     }
 }
 
+/// Qwen4 MoE target and MTP graphs with weights.
+fn qwen4_pair(ctx: u64, (ts, ms): (u64, u64)) -> (Graph, Graph, Vec<Tensor>, Vec<Tensor>) {
+    let mut c = Config::tiny();
+    (c.stack.max_seqs, c.stack.max_context) = (4, ctx);
+    c.stack.taps = vec![mtp_tap_layer(&c)];
+    let (tg, mg) = (stepper::<Moe>(&c), mtp_stepper::<Moe>(&mtp_config(&c)));
+    let (tw, mw) = (weights(&tg, &mut Noise(ts)), weights(&mg, &mut Noise(ms)));
+    (tg, mg, tw, mw)
+}
+
+/// A host target on `g` with the toy PLE table.
+fn ple_target(g: &Graph, w: &[Tensor], ctx: usize) -> tessera_engine::Engine {
+    let mut target = open_target(g, w, ctx, &host_settings());
+    target.set_ple(PleStore::open(ple_table().1).unwrap());
+    target
+}
+
 /// One round prefills several prompts, as each would alone.
 #[test]
 fn qwen4_mtp_packs_prefill() {
-    let mut c = Config::tiny();
-    (c.stack.max_seqs, c.stack.max_context) = (4, 32);
-    c.stack.taps = vec![mtp_tap_layer(&c)];
-    let (tg, mg) = (stepper::<Moe>(&c), mtp_stepper::<Moe>(&mtp_config(&c)));
-    let (tw, mw) = (weights(&tg, &mut Noise(51)), weights(&mg, &mut Noise(53)));
-    let s = host_settings();
+    let (tg, mg, tw, mw) = qwen4_pair(32, (51, 53));
     let prompts: [(&[u32], usize); 4] = [
         (&[1, 3, 5, 2, 7], 6),
         (&[4, 2, 6], 6),
@@ -352,9 +346,8 @@ fn qwen4_mtp_packs_prefill() {
         rs
     };
     let run = |pack: usize, each: bool| {
-        let mut target = open_target(&tg, &tw, 32, &s);
-        target.set_ple(PleStore::open(ple_table().1).unwrap());
-        let mut drafter = open_mtp(&mg, &mw, 32, &s);
+        let mut target = ple_target(&tg, &tw, 32);
+        let mut drafter = open_mtp(&mg, &mw, 32, &host_settings());
         let knob = move |k: &str, n: &str| (k, n) == ("spec", "pack_prefill");
         let batch = BatchMtp::new(&mut target, &mut drafter, 2).unwrap();
         let mut batch = batch.with_knobs(move |k, n| knob(k, n).then_some(pack));
@@ -385,18 +378,9 @@ fn qwen4_mtp_packs_prefill() {
 /// Packed chunks under exact reuse restore as a cold prefill.
 #[test]
 fn qwen4_mtp_packs_reuse() {
-    let mut c = Config::tiny();
-    (c.stack.max_seqs, c.stack.max_context) = (4, 48);
-    c.stack.taps = vec![mtp_tap_layer(&c)];
-    let (tg, mg) = (stepper::<Moe>(&c), mtp_stepper::<Moe>(&mtp_config(&c)));
-    let (tw, mw) = (weights(&tg, &mut Noise(61)), weights(&mg, &mut Noise(67)));
-    let s = host_settings();
-    let open_t = || {
-        let mut target = open_target(&tg, &tw, 48, &s);
-        target.set_ple(PleStore::open(ple_table().1).unwrap());
-        target
-    };
-    let (mut target, mut drafter) = (open_t(), open_mtp(&mg, &mw, 48, &s));
+    let (tg, mg, tw, mw) = qwen4_pair(48, (61, 67));
+    let open_t = || ple_target(&tg, &tw, 48);
+    let (mut target, mut drafter) = (open_t(), open_mtp(&mg, &mw, 48, &host_settings()));
     let mut batch = BatchMtp::new(&mut target, &mut drafter, 2)
         .unwrap()
         .with_prefill_chunk(3);

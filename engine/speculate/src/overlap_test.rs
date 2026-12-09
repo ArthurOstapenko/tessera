@@ -1,41 +1,21 @@
-use crate::speculate::Drafter;
-use tessera_engine::{Recipe, Settings};
+use crate::speculate_test::{loaded, spec};
+use tessera_engine::Settings;
 use tessera_engine_hooks::TapsIn;
 use tessera_graph::DimName::{Context, Picks, Rows, Segments, Seqs};
 use tessera_graph::Role;
 use tessera_interp::Tensor;
-use tessera_lower::{Cache, Device, Wants, Weight};
-use tessera_models::dflash::{self, TargetSpec};
+use tessera_lower::{Cache, Device, Wants};
+use tessera_models::dflash;
 use tessera_models::{decoder, shared::Swiglu};
-use tessera_testkit::{Noise, weights};
 
 #[test]
 fn ctx_pre_matches_entry0() {
-    let spec = TargetSpec {
-        vocab: 24,
-        hidden: 16,
-        layers: 4,
-        tied: false,
-    };
-    let mut cfg = dflash::Config::toy(&spec, 4, 0, 1, 32);
+    let mut cfg = dflash::Config::toy(&spec(24, 16, 4, false), 4, 0, 1, 32);
     (cfg.causal, cfg.target_layers) = (true, vec![1, 2]);
     let g = dflash::stepper::<()>(&cfg);
-    let w: Vec<_> = weights(&g, &mut Noise(77))
-        .into_iter()
-        .map(Weight::Floats)
-        .collect();
     let open = || {
-        let mut d = Drafter::open(
-            g.clone(),
-            32,
-            4,
-            0,
-            &Recipe::default(),
-            &Settings::default(),
-        )
-        .unwrap();
+        let mut d = loaded(&g, 32, 4, 77, &Settings::default());
         d.set_causal(true);
-        d.load(&w).unwrap();
         d
     };
     let (mut r, mut o) = (open(), open());
