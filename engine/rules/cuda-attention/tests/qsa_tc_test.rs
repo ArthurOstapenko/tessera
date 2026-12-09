@@ -7,86 +7,39 @@ mod common;
 
 use tessera_device::Backend;
 use tessera_graph::DimName::{self, Context, Rows, Seqs};
-use tessera_graph::{DType, Dim, DimExpr, EntryKind, Graph, PathSeg, Port, Qsa, Role, TensorType};
+use tessera_graph::{DType, Graph, TensorType};
 use tessera_interp::Tensor;
 use tessera_lower::form::{BF16_FORM, FP8_FORM};
 use tessera_lower::{Compute, Device, Pins, kept, lower};
+use tessera_rule_cases::testing::reverse_pages;
 use tessera_run::{open, overrides::entry};
 use tessera_run_device::testing::runs;
+use tessera_testkit::graphs::{QsaIndex, qsa_index};
 use tessera_testkit::{Noise, fill};
-use tessera_trace::Model;
 
 const H: DimName = DimName::named("IndexHeads");
 const D: DimName = DimName::named("IndexDim");
 
-fn ragged_qsa(seqs: u64, ctx: u64, rows: u64, budget: u32) -> Graph {
-    ragged_qsa_scaled(seqs, ctx, rows, budget, 1)
-}
-
-fn ragged_qsa_scaled(seqs: u64, ctx: u64, rows: u64, budget: u32, scale: u64) -> Graph {
-    let m = Model::new(vec![
-        Dim::fixed(H, 4),
-        Dim::fixed(D, 128),
-        Dim::bounded(Seqs, seqs),
-        Dim::bounded(Context, ctx),
-        Dim::bounded(Rows, rows),
-    ]);
-    let kn = m.weight(
-        &[PathSeg::Field("k_norm".into())],
-        TensorType::new([D], DType::F32),
-    );
-    let r = if scale == 1 {
-        DimExpr::from(Rows)
-    } else {
-        DimExpr::Mul(Box::new(Rows.into()), Box::new(scale.into()))
-    };
-    let pt = |role, dims, dt| Port {
-        role,
-        ty: TensorType::new(dims, dt),
-    };
-    let ins = m.entry_many(
-        EntryKind::Step,
-        &[
-            pt(
-                Role::Tokens,
-                vec![r.clone(), H.into(), D.into()],
-                DType::F32,
-            ),
-            pt(Role::Tokens, vec![r.clone(), D.into()], DType::F32),
-            pt(Role::Slots, vec![r.clone()], DType::U32),
-            pt(Role::Positions, vec![r], DType::U32),
-        ],
-    );
-    let kept_k = m.kept(TensorType::new([Seqs, Context, D], DType::F32));
-    let by = [&ins[2], &ins[3]];
-    let all_k = ins[1].append(&kept_k, by);
-    let cfg = Qsa {
+fn ragged_qsa(seqs: u64, ctx: u64, rows: u64, budget: u32, block_cache: bool) -> Graph {
+    qsa_index(&QsaIndex {
+        seqs,
+        context: ctx,
+        max_rows: Some(rows),
+        row_scale: 1,
+        heads: 4,
+        dim: 128,
         compress: 4,
         budget,
         rotary: 64,
         theta: 10_000.0,
         eps: 1e-6,
-        ragged: true,
         mrope: None,
-        block_cache: None,
-    };
-    let out = m.qsa_rows_mrope(cfg, [&ins[0], &all_k, &kn], by, None);
-    m.finish([(Role::Keys, &out)])
+        block_cache,
+    })
 }
 
 const V2: &str = "tessera_qsa_batch_v2";
 const TC: &str = "tessera_qsa_batch_tc_v2";
-
-fn with_block_cache(mut g: Graph) -> Graph {
-    let dims = vec![Seqs.into(), Context.into(), DimExpr::Const(128 / 4)];
-    g.kept.push(TensorType::new(dims, DType::F32));
-    for n in &mut g.nodes {
-        if let tessera_graph::Op::Qsa(ref mut q) = n.op {
-            q.block_cache = Some(1);
-        }
-    }
-    g
-}
 
 fn qsa_entry(g: &Graph, sz: &[(DimName, u64)], dev: &Device) -> String {
     let p = lower(g, 0, sz, dev).unwrap();
@@ -111,11 +64,11 @@ fn assert_tc_selection(g: &Graph, ctx: u64, rows_list: &[u64]) {
 
 #[test]
 fn qsa_tc_selection() {
-    assert_tc_selection(&ragged_qsa(2, 2048, 2048, 64), 2048, &[1, 64, 2048]);
+    assert_tc_selection(&ragged_qsa(2, 2048, 2048, 64, false), 2048, &[1, 64, 2048]);
     // Beyond L2 cache (512K keys), TC still wins.
-    let uncached = ragged_qsa(2, 524_288, 64, 2048);
+    let uncached = ragged_qsa(2, 524_288, 64, 2048, false);
     assert_tc_selection(&uncached, 524_288, &[1]);
-    let long = with_block_cache(uncached);
+    let long = ragged_qsa(2, 524_288, 64, 2048, true);
     assert_tc_selection(&long, 524_288, &[1, 8, 64]);
     // Shared timing or required favor without fp16_tile behaves cleanly.
     let pins = Pins::all(BF16_FORM).activations(BF16_FORM).kept(FP8_FORM);
@@ -133,7 +86,7 @@ fn qsa_tc_selection() {
 fn qsa_tc_parity() {
     let (sz, g, mut n) = (
         [(Seqs, 2), (Context, 64), (Rows, 32)],
-        ragged_qsa(2, 64, 32, 12),
+        ragged_qsa(2, 64, 32, 12, false),
         Noise(919),
     );
     let w = fill(&g, &TensorType::new([D], DType::F32), &sz, &mut n).unwrap();
@@ -158,15 +111,8 @@ fn qsa_tc_parity() {
         let mut de = Device::guess(&cfg).pinned(pins.clone());
         de.kept = &kept::PAGED16;
         let open_run = |d: &Device| {
-            let pl = lower(&g, 0, &sz, d).unwrap();
-            let mut r = open(pl.clone(), &cfg).unwrap();
-            for slot in [pl.table, pl.index_table].into_iter().flatten() {
-                let ids: Vec<u8> = (0..slot.len as u32)
-                    .rev()
-                    .flat_map(u32::to_le_bytes)
-                    .collect();
-                r.held_mut().upload(slot, &ids).unwrap();
-            }
+            let mut r = open(lower(&g, 0, &sz, d).unwrap(), &cfg).unwrap();
+            reverse_pages(r.as_mut()).unwrap();
             r.load(0, w.view()).unwrap();
             r
         };
@@ -427,7 +373,7 @@ fn gen_topk_cases() -> Vec<TopkCase> {
 #[test]
 fn qsa_topk_compact_parity() {
     let (g, sz) = (
-        ragged_qsa(1, 2048, 8, 64),
+        ragged_qsa(1, 2048, 8, 64, false),
         [(Seqs, 1), (Context, 2048), (Rows, 8)],
     );
     let cases = gen_topk_cases();

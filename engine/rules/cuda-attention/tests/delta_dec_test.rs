@@ -16,7 +16,7 @@ use tessera_lower::{
 use tessera_run::{Run, open};
 use tessera_run_device::testing::runs;
 use tessera_testkit::graphs::ragged_delta;
-use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
+use tessera_testkit::{Noise, cosine_f32, max_abs_diff, x_pair_of};
 use tessera_trace::Model;
 
 fn low(g: &Graph, b: &[(DimName, u64)], d: &Device) -> Plan {
@@ -28,14 +28,6 @@ fn entry_of(plan: &Plan, idx: usize) -> &str {
         Source::Fixed { entry, .. } => entry,
         Source::Made(_) => "",
     }
-}
-
-fn unpack_f32(t: &Tensor) -> Vec<f32> {
-    if t.dtype() != DType::Bf16 {
-        return t.floats().unwrap().to_vec();
-    }
-    let f = |&b: &[u8; 2]| f32::from_bits(u32::from(u16::from_le_bytes(b)) << 16);
-    t.bytes().as_chunks::<2>().0.iter().map(f).collect()
 }
 
 fn bf16_delta_graph(seqs: u64, [h, kh, dk, dv]: [u64; 4], max_rows: u64) -> Graph {
@@ -79,20 +71,8 @@ fn gen_batch(
     let (rows, mut rng) = (slots.len(), Noise(seed));
     let mut mk = |sh: Vec<usize>, f: &mut dyn FnMut(&mut Noise) -> f32| -> (Tensor, Tensor) {
         let raw: Vec<f32> = (0..sh.iter().product()).map(|_| f(&mut rng)).collect();
-        if dt != DType::Bf16 {
-            let t = Tensor::f32(sh, raw);
-            return (t.clone(), t);
-        }
-        let b: Vec<u8> = raw
-            .iter()
-            .flat_map(|&x| {
-                let u = x.to_bits();
-                let h = (u.wrapping_add(0x7fff + ((u >> 16) & 1)) >> 16) as u16;
-                h.to_le_bytes()
-            })
-            .collect();
-        let t = Tensor::from_bytes(sh.clone(), DType::Bf16, &b);
-        (t.clone(), Tensor::f32(sh, unpack_f32(&t)))
+        let (wide, device) = x_pair_of(sh, raw, dt == DType::Bf16);
+        (device, wide)
     };
     let (qt, qr) = mk(vec![rows, kh, dk], &mut |r| r.draw() * 0.1);
     let (kt, kr) = mk(vec![rows, kh, dk], &mut |r| r.draw() * 0.1);
@@ -142,7 +122,12 @@ fn check_slice(got: &[f32], want: &[f32], lim: (f32, f32), label: &str) {
 }
 
 fn check_t(got: &Tensor, want: &Tensor, lim: (f32, f32), label: &str) {
-    check_slice(&unpack_f32(got), want.floats().unwrap(), lim, label);
+    check_slice(
+        &got.view().to_f32().unwrap(),
+        want.floats().unwrap(),
+        lim,
+        label,
+    );
 }
 
 /// Lowering gates, grid compaction, BF16 dispatch, and knobs.

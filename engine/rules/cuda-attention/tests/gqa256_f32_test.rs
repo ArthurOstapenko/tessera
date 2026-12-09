@@ -6,19 +6,21 @@ use tessera_cuda_attention as _;
 mod common;
 
 use tessera_device::Backend;
-use tessera_graph::DimName::{Context, Rows, Seqs};
-use tessera_graph::{Mask, NodeId, Op, Role};
+use tessera_graph::DimName::{self, Context, Rows, Seqs};
+use tessera_graph::{Graph, Mask, NodeId, Op, Role};
 use tessera_interp::{Store, Tensor, run, run_kept};
 use tessera_kv::Move;
 use tessera_lower::{
-    Arg, Cache, Compute, Device, Extent, Pins,
+    Arg, Cache, Compute, Device, Extent, Pins, Settings,
     form::{BF16_FORM, F32_FORM},
     kept, lower,
 };
 use tessera_run::{Backed, HostPool, open};
 use tessera_run_device::testing::runs;
 
-use common::{SKIP, forward_gqa256_graph, make_ids, max_abs_diff, ragged_gqa256_graph};
+use common::{
+    SKIP, assert_close, forward_gqa256_graph, make_ids, max_abs_diff, ragged_gqa256_graph,
+};
 
 const HOST_BIT: u32 = 1 << 30;
 
@@ -44,6 +46,44 @@ fn exact_dev_min1(settings: &tessera_lower::Settings) -> Device {
     dev
 }
 
+/// Lowers `g`, checks the exact kernel pick, and runs `ins`.
+fn run_f32(
+    settings: &Settings,
+    dev: &Device,
+    g: &Graph,
+    sizes: &[(DimName, u64)],
+    ins: &[Tensor],
+) -> Vec<Tensor> {
+    let plan = lower(g, 0, sizes, dev).unwrap();
+    common::step_named(&plan, "fast_gqa256_f32_attend");
+    let views: Vec<_> = ins.iter().map(Tensor::view).collect();
+    open(plan, settings).unwrap().run(&views).unwrap()
+}
+
+/// `run_f32` against the interpreter, within 1e-5.
+fn check_f32(
+    settings: &Settings,
+    dev: &Device,
+    g: &Graph,
+    sizes: &[(DimName, u64)],
+    ins: &[Tensor],
+    label: &str,
+) {
+    let want = run(g, &[], 0, ins).unwrap();
+    let got = run_f32(settings, dev, g, sizes, ins);
+    assert_close(
+        label,
+        got[0].floats().unwrap(),
+        want[0].floats().unwrap(),
+        1.0e-5,
+    );
+}
+
+fn all_max(got: &[Tensor]) -> bool {
+    let near = |v: &f32| v.is_finite() && (v - f32::MAX).abs() <= f32::MAX * 1.0e-5;
+    got[0].floats().unwrap().iter().all(near)
+}
+
 fn check_exact_and_range(settings: &tessera_lower::Settings) {
     let g = forward_gqa256_graph(Mask::Causal, 1, None, 16, 24, 2, 32);
     let z = |h, val| Tensor::f32(vec![1, 16, h, 256], vec![val; 16 * h * 256]);
@@ -57,7 +97,6 @@ fn check_exact_and_range(settings: &tessera_lower::Settings) {
         z(2, 257.0),
         Tensor::u32(vec![1, 16, 32], ids_one),
     ];
-    let views_257: Vec<_> = ins_257.iter().map(Tensor::view).collect();
 
     let mut ids_multi = vec![SKIP; 16 * 32];
     for (r, row) in ids_multi.chunks_mut(32).enumerate() {
@@ -71,7 +110,6 @@ fn check_exact_and_range(settings: &tessera_lower::Settings) {
         z(2, f32::MAX),
         Tensor::u32(vec![1, 16, 32], ids_multi.clone()),
     ];
-    let views_max: Vec<_> = ins_max.iter().map(Tensor::view).collect();
 
     let mut k_ext = vec![0.0f32; 16 * 2 * 256];
     let mut v_ext = vec![0.0f32; 16 * 2 * 256];
@@ -91,41 +129,18 @@ fn check_exact_and_range(settings: &tessera_lower::Settings) {
         Tensor::f32(vec![1, 16, 2, 256], v_ext),
         Tensor::u32(vec![1, 16, 32], ids_multi),
     ];
-    let exp_ext = run(&g, &[], 0, &ins_ext).unwrap();
-    let views_ext: Vec<_> = ins_ext.iter().map(Tensor::view).collect();
-
     let dev = Device::guess(settings)
         .pinned(Pins::all(F32_FORM))
         .with_compute(Compute::Exact);
-    let plan = lower(&g, 0, &[(Seqs, 1), (Context, 16)], &dev).unwrap();
-    assert!(
-        plan.steps
-            .iter()
-            .any(|s| s.kernel.name() == "fast_gqa256_f32_attend")
-    );
-    let got_257 = open(plan.clone(), settings)
-        .unwrap()
-        .run(&views_257)
-        .unwrap();
+    let sizes = [(Seqs, 1), (Context, 16)];
+    let got_257 = run_f32(settings, &dev, &g, &sizes, &ins_257);
     assert!(
         got_257[0].floats().unwrap().iter().all(|&v| v == 257.0),
         "expected exact 257.0"
     );
-    let got_max = open(plan.clone(), settings)
-        .unwrap()
-        .run(&views_max)
-        .unwrap();
-    assert!(
-        got_max[0]
-            .floats()
-            .unwrap()
-            .iter()
-            .all(|&v| v.is_finite() && (v - f32::MAX).abs() <= f32::MAX * 1e-5),
-        "expected finite f32::MAX output"
-    );
-    let got_ext = open(plan, settings).unwrap().run(&views_ext).unwrap();
-    let (de, ae) = max_abs_diff(got_ext[0].floats().unwrap(), exp_ext[0].floats().unwrap());
-    assert!(de <= 1.0e-5, "extreme: diff={de} at {ae}");
+    let got_max = run_f32(settings, &dev, &g, &sizes, &ins_max);
+    assert!(all_max(&got_max), "expected finite f32::MAX output");
+    check_f32(settings, &dev, &g, &sizes, &ins_ext, "extreme");
 }
 
 fn check_holes_and_windows(settings: &tessera_lower::Settings) {
@@ -147,25 +162,13 @@ fn check_holes_and_windows(settings: &tessera_lower::Settings) {
         z(16, 2, 12.5),
         Tensor::u32(vec![1, 16, 32], hole_ids),
     ];
-    let hole_exp = run(&g_hole, &[], 0, &hole_ins).unwrap();
-    let hole_views: Vec<_> = hole_ins.iter().map(Tensor::view).collect();
     for kv in [F32_FORM, BF16_FORM] {
         let dev = Device::guess(settings)
             .pinned(Pins::all(F32_FORM).kept(kv))
             .with_compute(Compute::Exact);
-        let plan = lower(&g_hole, 0, &[(Seqs, 1), (Context, 16)], &dev).unwrap();
-        assert!(
-            plan.steps
-                .iter()
-                .any(|s| s.kernel.name() == "fast_gqa256_f32_attend")
-        );
-        let got = open(plan, settings).unwrap().run(&hole_views).unwrap();
-        let (diff, at) = max_abs_diff(got[0].floats().unwrap(), hole_exp[0].floats().unwrap());
-        assert!(
-            diff <= 1.0e-5,
-            "holes kv={}: diff={diff} at {at}",
-            kv.name()
-        );
+        let sizes = [(Seqs, 1), (Context, 16)];
+        let label = format!("holes kv={}", kv.name());
+        check_f32(settings, &dev, &g_hole, &sizes, &hole_ins, &label);
     }
 
     let g_bi = forward_gqa256_graph(Mask::Bidirectional, 1, Some(4), 2, 24, 2, 1);
@@ -175,19 +178,9 @@ fn check_holes_and_windows(settings: &tessera_lower::Settings) {
         z(2, 2, 3.25),
         Tensor::u32(vec![1, 4, 1], vec![0; 4]),
     ];
-    let bi_exp = run(&g_bi, &[], 0, &bi_ins).unwrap();
-    let bi_views: Vec<_> = bi_ins.iter().map(Tensor::view).collect();
     let dev = exact_dev_min1(settings);
-    let plan_bi = lower(&g_bi, 0, &[(Seqs, 1), (Rows, 4), (Context, 2)], &dev).unwrap();
-    assert!(
-        plan_bi
-            .steps
-            .iter()
-            .any(|s| s.kernel.name() == "fast_gqa256_f32_attend")
-    );
-    let got_bi = open(plan_bi, settings).unwrap().run(&bi_views).unwrap();
-    let (diff_bi, at_bi) = max_abs_diff(got_bi[0].floats().unwrap(), bi_exp[0].floats().unwrap());
-    assert!(diff_bi <= 1.0e-5, "bidir: diff={diff_bi} at {at_bi}");
+    let bi_sizes = [(Seqs, 1), (Rows, 4), (Context, 2)];
+    check_f32(settings, &dev, &g_bi, &bi_sizes, &bi_ins, "bidir");
 
     let mut win_ids = vec![SKIP; 4 * 32];
     for row in win_ids.chunks_mut(32) {
@@ -199,47 +192,34 @@ fn check_holes_and_windows(settings: &tessera_lower::Settings) {
         z(4, 2, 2.0),
         Tensor::u32(vec![1, 4, 32], win_ids),
     ];
-    let win_views: Vec<_> = win_ins.iter().map(Tensor::view).collect();
     for (mask, want_after) in [
         (Mask::Within(1u64 << 32), u32::MAX),
         (Mask::Back(1u64 << 32), 0u32),
     ] {
         let g = forward_gqa256_graph(mask, 1, None, 4, 24, 2, 32);
-        let plan = lower(&g, 0, &[(Seqs, 1), (Context, 4)], &dev).unwrap();
-        let step = plan
-            .steps
-            .iter()
-            .find(|s| s.kernel.name() == "fast_gqa256_f32_attend")
-            .unwrap();
+        let sizes = [(Seqs, 1), (Context, 4)];
+        let plan = lower(&g, 0, &sizes, &dev).unwrap();
+        let step = common::step_named(&plan, "fast_gqa256_f32_attend");
         let args = &step.launches()[0].args;
         assert_eq!(args[17].u32(), Some(u32::MAX));
         assert_eq!(args[18].u32(), Some(want_after));
-        let exp = run(&g, &[], 0, &win_ins).unwrap();
-        let got = open(plan, settings).unwrap().run(&win_views).unwrap();
-        let (d, at) = max_abs_diff(got[0].floats().unwrap(), exp[0].floats().unwrap());
-        assert!(d <= 1.0e-5, "{mask:?}: diff={d} at {at}");
+        check_f32(settings, &dev, &g, &sizes, &win_ins, &format!("{mask:?}"));
     }
 }
 
 fn check_empty_sink(settings: &tessera_lower::Settings) {
     let sink = common::empty_sink_case();
-    let v0: Vec<_> = sink.f0.iter().map(Tensor::view).collect();
-    let v1: Vec<_> = sink.f1.iter().map(Tensor::view).collect();
     let dev = exact_dev_min1(settings);
     let plan = lower(&sink.graph, 0, &[(Seqs, 1), (Context, 64), (Rows, 1)], &dev).unwrap();
-    assert!(
-        plan.steps
-            .iter()
-            .any(|s| s.kernel.name() == "fast_gqa256_f32_attend")
-    );
+    common::step_named(&plan, "fast_gqa256_f32_attend");
     let mut runner = open(plan, settings).unwrap();
     runner.load(0, sink.weight.view()).unwrap();
-    let got0 = runner.run(&v0).unwrap();
-    let got1 = runner.run(&v1).unwrap();
-    let (d0, a0) = max_abs_diff(got0[0].floats().unwrap(), sink.w0[0].floats().unwrap());
-    let (d1, a1) = max_abs_diff(got1[0].floats().unwrap(), sink.w1[0].floats().unwrap());
-    assert!(d0 <= 1.0e-5, "sink call0: diff={d0} at {a0}");
-    assert!(d1 <= 1.0e-5, "sink empty: diff={d1} at {a1}");
+    for (label, feeds, want) in [("call0", &sink.f0, &sink.w0), ("empty", &sink.f1, &sink.w1)] {
+        let views: Vec<_> = feeds.iter().map(Tensor::view).collect();
+        let got = runner.run(&views).unwrap();
+        let (got, want) = (got[0].floats().unwrap(), want[0].floats().unwrap());
+        assert_close(&format!("sink {label}"), got, want, 1.0e-5);
+    }
 }
 
 fn check_small_and_extreme(settings: &tessera_lower::Settings) {
@@ -268,17 +248,8 @@ fn check_small_and_extreme(settings: &tessera_lower::Settings) {
         Tensor::u32(vec![1, 2, 32], ids_sp),
     ];
     let exp_sp = run(&g_sp, &[], 0, &ins_sp).unwrap();
-    let views_sp: Vec<_> = ins_sp.iter().map(Tensor::view).collect();
-    let plan = lower(&g_sp, 0, &[(Seqs, 1), (Context, 2)], &dev).unwrap();
-    assert!(
-        plan.steps
-            .iter()
-            .any(|s| s.kernel.name() == "fast_gqa256_f32_attend")
-    );
-    let got = open(plan.clone(), settings)
-        .unwrap()
-        .run(&views_sp)
-        .unwrap();
+    let sp_sizes = [(Seqs, 1), (Context, 2)];
+    let got = run_f32(settings, &dev, &g_sp, &sp_sizes, &ins_sp);
     let got_r1 = &got[0].floats().unwrap()[24 * 256..];
     let exp_r1 = &exp_sp[0].floats().unwrap()[24 * 256..];
     let (diff, at) = max_abs_diff(got_r1, exp_r1);
@@ -304,8 +275,7 @@ fn check_small_and_extreme(settings: &tessera_lower::Settings) {
         Tensor::f32(vec![1, 2, 2, 256], v_mix),
         Tensor::u32(vec![1, 2, 32], ids_one),
     ];
-    let views_mix: Vec<_> = ins_mix.iter().map(Tensor::view).collect();
-    let got = open(plan, settings).unwrap().run(&views_mix).unwrap();
+    let got = run_f32(settings, &dev, &g_sp, &sp_sizes, &ins_mix);
     for (i, &val) in got[0].floats().unwrap().iter().enumerate() {
         if i % 256 == 0 {
             assert!(
@@ -340,17 +310,14 @@ fn check_small_and_extreme(settings: &tessera_lower::Settings) {
         Tensor::f32(vec![1, 3, 2, 256], vec![f32::MAX; 3 * 2 * 256]),
         Tensor::u32(vec![1, 3, 48], ids_max3),
     ];
-    let views_max3: Vec<_> = ins_max3.iter().map(Tensor::view).collect();
-    let plan3 = lower(&g_max3, 0, &[(Seqs, 1), (Context, 3)], &dev).unwrap();
-    let got3 = open(plan3, settings).unwrap().run(&views_max3).unwrap();
-    assert!(
-        got3[0]
-            .floats()
-            .unwrap()
-            .iter()
-            .all(|&v| v.is_finite() && (v - f32::MAX).abs() <= f32::MAX * 1.0e-5),
-        "max3: expected finite f32::MAX"
+    let got3 = run_f32(
+        settings,
+        &dev,
+        &g_max3,
+        &[(Seqs, 1), (Context, 3)],
+        &ins_max3,
     );
+    assert!(all_max(&got3), "max3: expected finite f32::MAX");
 }
 
 fn check_split_pool(settings: &tessera_lower::Settings) {
@@ -421,11 +388,7 @@ fn check_split_pool(settings: &tessera_lower::Settings) {
     let dense_tbl = plan_pre.index_table.expect("dense index page table");
     assert_ne!(sparse_tbl, dense_tbl);
     for plan in [&plan_pre, &plan_dec] {
-        let step = plan
-            .steps
-            .iter()
-            .find(|s| s.kernel.name() == "fast_gqa256_f32_attend")
-            .unwrap();
+        let step = common::step_named(plan, "fast_gqa256_f32_attend");
         assert_eq!(
             step.launches()[0].args[20],
             Arg::at(plan.table.unwrap(), 0),
@@ -465,10 +428,17 @@ fn check_split_pool(settings: &tessera_lower::Settings) {
     // Distinct sparse [1, 0] vs dense [0, 1] maps.
     upload_u32(&mut *runner, sparse_tbl, &[1, 0]);
     upload_u32(&mut *runner, dense_tbl, &[0, 1]);
-    let pre_views: Vec<_> = pre_in.iter().map(Tensor::view).collect();
-    let got_pre = runner.run(&pre_views).unwrap();
-    let (dp, ap) = max_abs_diff(got_pre[0].floats().unwrap(), want_pre[0].floats().unwrap());
-    assert!(dp <= 1.0e-5, "split-pool prefill: diff={dp} at {ap}");
+    let close = |label, inputs: &[Tensor], want: &[Tensor], runner: &mut dyn tessera_run::Run| {
+        let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
+        let got = runner.run(&views).unwrap();
+        assert_close(
+            label,
+            got[0].floats().unwrap(),
+            want[0].floats().unwrap(),
+            1.0e-5,
+        );
+    };
+    close("split-pool prefill", &pre_in, &want_pre, &mut *runner);
 
     // Demote sparse phys page 1 to host and poison VRAM.
     assert!(runner.move_kv_pages(Move::Demote, &[(1, 2)]).unwrap());
@@ -484,12 +454,11 @@ fn check_split_pool(settings: &tessera_lower::Settings) {
     runner.replan(&plan_dec).unwrap();
     upload_u32(&mut *runner, plan_dec.table.unwrap(), &[HOST_BIT | 2, 0]);
     upload_u32(&mut *runner, plan_dec.index_table.unwrap(), &[0, 1]);
-    let dec_views: Vec<_> = dec_in.iter().map(Tensor::view).collect();
-    let got_dec = runner.run(&dec_views).unwrap();
-    let (dd, ad) = max_abs_diff(got_dec[0].floats().unwrap(), want_dec[0].floats().unwrap());
-    assert!(
-        dd <= 1.0e-5,
-        "split-pool host-tier decode: diff={dd} at {ad}"
+    close(
+        "split-pool host-tier decode",
+        &dec_in,
+        &want_dec,
+        &mut *runner,
     );
 }
 
@@ -527,11 +496,7 @@ fn check_bucketed_rows(settings: &tessera_lower::Settings) {
         .unwrap();
     let bucket = bound[0].1 as usize;
     assert!(bucket >= 16);
-    let attend = plan
-        .steps
-        .iter()
-        .find(|s| s.kernel.name() == "fast_gqa256_f32_attend")
-        .unwrap();
+    let attend = common::step_named(plan, "fast_gqa256_f32_attend");
     assert!(
         matches!(
             attend.launches()[0].args[9],
@@ -588,115 +553,93 @@ fn check_bucketed_rows(settings: &tessera_lower::Settings) {
         let got = runner.run(&views).unwrap();
         let all_out = got[0].floats().unwrap();
         let live_elems = live * 24 * 256;
-        let (d, at) = max_abs_diff(&all_out[..live_elems], want[0].floats().unwrap());
-        assert!(d <= 1.0e-5, "bucketed live={live}: diff={d} at {at}");
+        let label = format!("bucketed live={live}");
+        assert_close(
+            &label,
+            &all_out[..live_elems],
+            want[0].floats().unwrap(),
+            1.0e-5,
+        );
         assert!(
             all_out[live_elems..].iter().all(|&v| v == -777.0),
-            "bucketed live={live}: inactive output rows were overwritten"
+            "{label}: inactive output rows were overwritten"
         );
     }
 }
 
 fn check_same_channel_cancel(settings: &tessera_lower::Settings) {
-    let run_case = |scores: &[f32], vals: &[f32], picks: usize, at: &[usize]| {
-        let n = vals.len();
-        let g = forward_gqa256_graph(Mask::Causal, 1, None, n as u64, 24, 2, picks as u64);
-        let mut q_data = vec![0.0f32; n * 24 * 256];
-        for row in q_data.chunks_mut(256) {
-            row[0] = 16.0;
-        }
-        let mut k_data = vec![0.0f32; n * 2 * 256];
-        let mut v_data = vec![0.0f32; n * 2 * 256];
-        for (k, (&sc, &val)) in scores.iter().zip(vals).enumerate() {
-            for h in 0..2 {
-                k_data[(k * 2 + h) * 256] = sc;
+    let dev = exact_dev_min1(settings);
+    let case =
+        |label: &str, scores: &[f32], vals: &[f32], picks: usize, at: &[usize], want: f32| {
+            let n = vals.len();
+            let g = forward_gqa256_graph(Mask::Causal, 1, None, n as u64, 24, 2, picks as u64);
+            let mut q_data = vec![0.0f32; n * 24 * 256];
+            for row in q_data.chunks_mut(256) {
+                row[0] = 16.0;
             }
-            v_data[k * 2 * 256..(k + 1) * 2 * 256].fill(val);
-        }
-        let mut ids = vec![SKIP; n * picks];
-        for (k, &pos) in at.iter().enumerate() {
-            ids[(n - 1) * picks + pos] = k as u32;
-        }
-        let ins = vec![
-            Tensor::f32(vec![1, n, 24, 256], q_data),
-            Tensor::f32(vec![1, n, 2, 256], k_data),
-            Tensor::f32(vec![1, n, 2, 256], v_data),
-            Tensor::u32(vec![1, n, picks], ids),
-        ];
-        let exp = run(&g, &[], 0, &ins).unwrap();
-        let dev = exact_dev_min1(settings);
-        let plan = lower(&g, 0, &[(Seqs, 1), (Context, n as u64)], &dev).unwrap();
-        assert!(
-            plan.steps
-                .iter()
-                .any(|s| s.kernel.name() == "fast_gqa256_f32_attend")
-        );
-        let views: Vec<_> = ins.iter().map(Tensor::view).collect();
-        let got = open(plan, settings).unwrap().run(&views).unwrap();
-        let off = (n - 1) * 24 * 256;
-        (
-            got[0].floats().unwrap()[off..].to_vec(),
-            exp[0].floats().unwrap()[off..].to_vec(),
-        )
-    };
+            let mut k_data = vec![0.0f32; n * 2 * 256];
+            let mut v_data = vec![0.0f32; n * 2 * 256];
+            for (k, (&sc, &val)) in scores.iter().zip(vals).enumerate() {
+                for h in 0..2 {
+                    k_data[(k * 2 + h) * 256] = sc;
+                }
+                v_data[k * 2 * 256..(k + 1) * 2 * 256].fill(val);
+            }
+            let mut ids = vec![SKIP; n * picks];
+            for (k, &pos) in at.iter().enumerate() {
+                ids[(n - 1) * picks + pos] = k as u32;
+            }
+            let ins = vec![
+                Tensor::f32(vec![1, n, 24, 256], q_data),
+                Tensor::f32(vec![1, n, 2, 256], k_data),
+                Tensor::f32(vec![1, n, 2, 256], v_data),
+                Tensor::u32(vec![1, n, picks], ids),
+            ];
+            let exp = run(&g, &[], 0, &ins).unwrap();
+            let got = run_f32(settings, &dev, &g, &[(Seqs, 1), (Context, n as u64)], &ins);
+            let off = (n - 1) * 24 * 256;
+            let same = |v: &f32| *v == want || (v.is_nan() && want.is_nan());
+            assert!(exp[0].floats().unwrap()[off..].iter().all(same));
+            let got = &got[0].floats().unwrap()[off..];
+            assert!(
+                got.iter().all(same),
+                "{label} picks={picks}: got {}",
+                got[0]
+            );
+        };
+    let (max, z4) = (f32::MAX, [0.0; 4]);
 
     // Four equal scores: MAX, -MAX, from_bits(4), 0 -> bits(1).
-    let z4 = [0.0; 4];
-    let four = [f32::MAX, -f32::MAX, f32::from_bits(4), 0.0];
-    for (picks, at) in [(8, &[0usize, 1, 2, 3][..]), (32, &[0, 8, 16, 24][..])] {
-        let (got, exp) = run_case(&z4, &four, picks, at);
-        assert!(exp.iter().all(|&v| v.to_bits() == 1));
-        assert!(
-            got.iter().all(|&v| v.to_bits() == 1),
-            "cancel4 picks={picks}: got bits {}",
-            got[0].to_bits()
-        );
-    }
+    let four = [max, -max, f32::from_bits(4), 0.0];
+    case("cancel4", &z4, &four, 8, &[0, 1, 2, 3], f32::from_bits(1));
+    case(
+        "cancel4",
+        &z4,
+        &four,
+        32,
+        &[0, 8, 16, 24],
+        f32::from_bits(1),
+    );
 
     // Three equal scores: MAX, -MAX, 0 -> exact 0.0.
-    let z3 = [0.0; 3];
-    let three = [f32::MAX, -f32::MAX, 0.0];
-    for (picks, at) in [(8, &[0usize, 1, 2][..]), (24, &[0, 8, 16][..])] {
-        let (got, exp) = run_case(&z3, &three, picks, at);
-        assert!(exp.iter().all(|&v| v == 0.0));
-        assert!(
-            got.iter().all(|&v| v == 0.0),
-            "cancel3 picks={picks}: got {}",
-            got[0]
-        );
-    }
+    let three = [max, -max, 0.0];
+    case("cancel3", &[0.0; 3], &three, 8, &[0, 1, 2], 0.0);
+    case("cancel3", &[0.0; 3], &three, 24, &[0, 8, 16], 0.0);
 
     // Unequal 3+2 occupancy: MAX, 0, 0, -MAX, 0 -> exact 0.0.
-    let (got5, exp5) = run_case(
-        &[0.0; 5],
-        &[f32::MAX, 0.0, 0.0, -f32::MAX, 0.0],
-        16,
-        &[0, 1, 2, 8, 9],
-    );
-    assert!(exp5.iter().all(|&v| v == 0.0));
-    assert!(got5.iter().all(|&v| v == 0.0), "cancel5: got {}", got5[0]);
+    let five = [max, 0.0, 0.0, -max, 0.0];
+    case("cancel5", &[0.0; 5], &five, 16, &[0, 1, 2, 8, 9], 0.0);
 
     // Finite cancellation residual across tiles: [2^25, 0, -2^25, 1] -> 0.25.
-    let (got_fin, exp_fin) = run_case(&z4, &[33554432.0, 0.0, -33554432.0, 1.0], 16, &[0, 1, 8, 9]);
-    assert!(exp_fin.iter().all(|&v| v == 0.25));
-    assert!(
-        got_fin.iter().all(|&v| v == 0.25),
-        "finite_cancel: got {}",
-        got_fin[0]
-    );
+    let finite = [33554432.0, 0.0, -33554432.0, 1.0];
+    case("finite_cancel", &z4, &finite, 16, &[0, 1, 8, 9], 0.25);
 
     // Underflowing merge weight must propagate valid NaN (both tile orders).
     for (sc, vs) in [
         ([-200.0, -200.0, 0.0, 0.0], [f32::NAN, 0.0, 2.0, 2.0]),
         ([0.0, 0.0, -200.0, -200.0], [2.0, 2.0, f32::NAN, 0.0]),
     ] {
-        let (got_nan, exp_nan) = run_case(&sc, &vs, 16, &[0, 1, 8, 9]);
-        assert!(exp_nan.iter().all(|v| v.is_nan()));
-        assert!(
-            got_nan.iter().all(|v| v.is_nan()),
-            "underflow_nan sc={sc:?}: got {}",
-            got_nan[0]
-        );
+        case("underflow_nan", &sc, &vs, 16, &[0, 1, 8, 9], f32::NAN);
     }
 }
 

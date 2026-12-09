@@ -5,62 +5,31 @@ mod common;
 use tessera_attention as _;
 use tessera_cuda_attention as _;
 
-use common::{SKIP, max_abs_diff, ragged_gqa256_graph, whole_gqa256_graph};
+use common::{SKIP, assert_close, ragged_gqa256_graph, whole_gqa256_graph};
 use tessera_device::Backend;
 use tessera_graph::DType;
 use tessera_graph::DimName::{Context, Rows, Seqs};
 use tessera_interp::{Store, Tensor, run, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM};
-use tessera_lower::{Compute, Device, Pins, Source, lower};
+use tessera_lower::{Compute, Device, Pins, lower};
 use tessera_run::open;
 use tessera_run_device::testing::runs;
 
 /// The q dtype of the case format is f32 only.
 #[test]
 fn gqa256_bf16_query_entries() {
-    let mut entries = Vec::new();
-    let mut keys = Vec::new();
-    for (q_dt, y_form, splits, want_entry) in [
-        (DType::Bf16, F32_FORM, 1, "bf16x_tessera_gqa256_attend_bf16"),
-        (
-            DType::Bf16,
-            BF16_FORM,
-            1,
-            "bf16xy_tessera_gqa256_attend_bf16",
-        ),
-        (
-            DType::Bf16,
-            BF16_FORM,
-            2,
-            "bf16x_tessera_gqa256_attend_bf16",
-        ),
-        (DType::F32, F32_FORM, 1, "tessera_gqa256_attend_bf16"),
-    ] {
-        let mut g_io = ragged_gqa256_graph(1, 64, 4, 24, 2, 32, false);
-        g_io.entries[0].inputs[0].ty.dtype = q_dt;
-        g_io.nodes[0].ty.dtype = q_dt;
-        let pins = Pins::default().kept(BF16_FORM).outputs(y_form);
-        let mut dev = common::cuda_dev("sm_121", Compute::Bf16).pinned(pins);
-        dev.knobs
-            .parse(&format!("fast_gqa256_attend:splits={splits}"))
-            .unwrap();
-        let plan = lower(&g_io, 0, &[(Seqs, 1), (Context, 64), (Rows, 4)], &dev).unwrap();
-        let step = common::step_named(&plan, "fast_gqa256_attend");
-        let Source::Fixed { entry, .. } = step.kernel.source() else {
-            panic!("expected fixed source");
-        };
-        assert_eq!(entry, want_entry);
-        if splits == 1 {
-            entries.push(entry);
-            keys.push(step.kernel.load_key().unwrap());
-        }
-    }
-    entries.sort_unstable();
-    entries.dedup();
-    keys.sort_unstable();
-    keys.dedup();
-    assert_eq!(entries.len(), 3, "each I/O variant needs its own entry");
-    assert_eq!(keys.len(), 3, "each I/O variant needs its own load key");
+    let variants = [
+        (DType::Bf16, F32_FORM, 1, "bf16x_"),
+        (DType::Bf16, BF16_FORM, 1, "bf16xy_"),
+        (DType::Bf16, BF16_FORM, 2, "bf16x_"),
+        (DType::F32, F32_FORM, 1, ""),
+    ];
+    let distinct = common::io_entries(BF16_FORM, 32, &variants);
+    assert_eq!(
+        distinct,
+        (3, 3),
+        "each I/O variant needs its own entry and key"
+    );
 }
 
 /// Live CUDA on crafted holes, exact values, sinks and range.
@@ -125,19 +94,20 @@ fn gqa256_crafted_parity() {
             continue;
         }
         let dev = |pins: Pins, compute| Device::guess(&settings).pinned(pins).with_compute(compute);
-        let has = |p: &tessera_lower::Plan, name| p.steps.iter().any(|s| s.kernel.name() == name);
+        let close = |label: &str, got: &[Tensor], want: &[Tensor]| {
+            assert_close(
+                label,
+                got[0].floats().unwrap(),
+                want[0].floats().unwrap(),
+                1.0e-2,
+            );
+        };
 
-        let plan_h = lower(
-            &g_whole,
-            0,
-            &whole_sz,
-            &dev(Pins::all(F32_FORM), Compute::Bf16),
-        );
-        let plan_h = plan_h.unwrap();
-        assert!(has(&plan_h, "fast_gqa256_attend"));
+        let dev_h = dev(Pins::all(F32_FORM), Compute::Bf16);
+        let plan_h = lower(&g_whole, 0, &whole_sz, &dev_h).unwrap();
+        common::step_named(&plan_h, "fast_gqa256_attend");
         let got_h = open(plan_h, &settings).unwrap().run(&hole_views).unwrap();
-        let (d, at) = max_abs_diff(got_h[0].floats().unwrap(), hole_want[0].floats().unwrap());
-        assert!(d <= 1.0e-2, "holes: max_abs={d:.5} at {at}");
+        close("holes", &got_h, &hole_want);
 
         let plan_e = lower(
             &g_whole,
@@ -157,20 +127,17 @@ fn gqa256_crafted_parity() {
         let mut dev_s = dev(Pins::all(F32_FORM), Compute::Bf16);
         dev_s.knobs.parse("fast_gqa256_attend:splits=2").unwrap();
         let plan_s = lower(&sink.graph, 0, &step_sz, &dev_s).unwrap();
-        assert!(has(&plan_s, "fast_gqa256_reduce"));
+        common::step_named(&plan_s, "fast_gqa256_reduce");
         let mut runner = open(plan_s, &settings).unwrap();
         runner.load(0, sink.weight.view()).unwrap();
         for (i, (v, w)) in [(&v0, &sink.w0), (&v1, &sink.w1)].into_iter().enumerate() {
-            let got = runner.run(v).unwrap();
-            let (d, at) = max_abs_diff(got[0].floats().unwrap(), w[0].floats().unwrap());
-            assert!(d <= 1.0e-2, "sink call {i}: max_abs={d:.5} at {at}");
+            close(&format!("sink call {i}"), &runner.run(v).unwrap(), w);
         }
 
         let pins_f = Pins::all(F32_FORM).kept(FP8_FORM);
         let plan_f = lower(&g_fp8, 0, &step_sz, &dev(pins_f, Compute::Bf16)).unwrap();
-        assert!(has(&plan_f, "fast_gqa256_attend"));
+        common::step_named(&plan_f, "fast_gqa256_attend");
         let got_f = open(plan_f, &settings).unwrap().run(&fp8_views).unwrap();
-        let (d, at) = max_abs_diff(got_f[0].floats().unwrap(), fp8_exp[0].floats().unwrap());
-        assert!(d <= 1.0e-2, "fp8 Q=131072: max_abs={d:.5} at {at}");
+        close("fp8 Q=131072", &got_f, &fp8_exp);
     }
 }

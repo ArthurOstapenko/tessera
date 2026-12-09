@@ -5,12 +5,12 @@ use tessera_cuda_attention as _;
 
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_gpukit::platform::Platform;
-use tessera_graph::DimName::{Context, HeadDim, Heads, KvHeads, Rows, Seqs};
+use tessera_graph::DimName::{self, Context, HeadDim, Heads, KvHeads, Rows, Seqs};
 use tessera_graph::{DType, Dim, EntryKind, Graph, Mask, Port, Role, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, Load as Stored};
 use tessera_lower::{Compute, Device, Pins, Settings, Source, Step, lower};
-use tessera_run::open;
+use tessera_run::{Run, open};
 use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 use tessera_trace::Model;
@@ -83,6 +83,42 @@ fn fixed_entries(steps: &[Step]) -> Vec<&'static str> {
         .collect()
 }
 
+/// Opens `g` live after a check that it picks `want_entry`.
+fn opened(
+    (settings, platform): &(Settings, Platform),
+    g: &Graph,
+    sizes: &[(DimName, u64)],
+    pins: Pins,
+    (splits, want_entry): (usize, &str),
+) -> Box<dyn Run> {
+    let mut dev = Device::guess(settings)
+        .on(platform.clone())
+        .with_compute(Compute::Bf16)
+        .pinned(pins);
+    dev.knobs
+        .parse(&format!("fast_gqa_attend:splits={splits}"))
+        .unwrap();
+    let plan = lower(g, 0, sizes, &dev).unwrap();
+    let entries = fixed_entries(&plan.steps);
+    assert!(
+        entries.contains(&want_entry),
+        "expected {want_entry} in {entries:?} (splits={splits})"
+    );
+    open(plan, settings).unwrap()
+}
+
+/// Runs `inputs` and checks the output against `want`.
+fn check_run(runner: &mut dyn Run, inputs: &[Tensor], want: &[Tensor], label: &str) {
+    let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
+    let got = runner.run(&views).unwrap().remove(0);
+    let (got_f, want_f) = (got.floats().unwrap(), want[0].floats().unwrap());
+    let (cos, diff) = (cosine_f32(got_f, want_f), max_abs_diff(got_f, want_f));
+    assert!(
+        cos > 0.9998 && diff < 6e-3,
+        "{label}: cos={cos} diff={diff}"
+    );
+}
+
 fn draw_quant(shape: Vec<usize>, scale: f32, form: &dyn Stored, rng: &mut Noise) -> Tensor {
     let n: usize = shape.iter().product();
     let raw: Vec<f32> = (0..n).map(|_| rng.draw() * scale).collect();
@@ -95,7 +131,7 @@ fn draw_quant(shape: Vec<usize>, scale: f32, form: &dyn Stored, rng: &mut Noise)
 
 #[test]
 fn gqa_multirow_parity() {
-    let Some((settings, platform)) = cuda_live() else {
+    let Some(live) = cuda_live() else {
         return;
     };
     let (seqs, ctx, rows, heads, kv_heads) = (2usize, 256usize, 8usize, 32usize, 8usize);
@@ -110,11 +146,11 @@ fn gqa_multirow_parity() {
             kv_heads as u64,
             mask,
         );
-        for (kv_form, io_bf16, want_entry, tol) in [
-            (BF16_FORM, false, "tessera_gqa_attend_bf16", 6e-3f32),
-            (BF16_FORM, true, "tessera_gqa_attend_bf16", 6e-3f32),
-            (FP8_FORM, false, "tessera_gqa_attend_fp8", 6e-3f32),
-            (F32_FORM, false, "tessera_gqa_attend_f32", 6e-3f32),
+        for (kv_form, io_bf16, want_entry) in [
+            (BF16_FORM, false, "tessera_gqa_attend_bf16"),
+            (BF16_FORM, true, "tessera_gqa_attend_bf16"),
+            (FP8_FORM, false, "tessera_gqa_attend_fp8"),
+            (F32_FORM, false, "tessera_gqa_attend_f32"),
         ] {
             for splits in [1usize, 4usize, 64usize] {
                 let pins = if io_bf16 {
@@ -122,21 +158,8 @@ fn gqa_multirow_parity() {
                 } else {
                     Pins::default().kept(kv_form)
                 };
-                let mut dev = Device::guess(&settings)
-                    .on(platform.clone())
-                    .with_compute(Compute::Bf16)
-                    .pinned(pins);
-                dev.knobs
-                    .parse(&format!("fast_gqa_attend:splits={splits}"))
-                    .unwrap();
-                let plan =
-                    lower(&g, 0, &[(Context, ctx as u64), (Rows, rows as u64)], &dev).unwrap();
-                let entries = fixed_entries(&plan.steps);
-                assert!(
-                    entries.contains(&want_entry),
-                    "expected {want_entry} in {entries:?} (mask={mask:?} splits={splits})"
-                );
-                let mut runner = open(plan, &settings).unwrap();
+                let sizes = [(Context, ctx as u64), (Rows, rows as u64)];
+                let mut runner = opened(&live, &g, &sizes, pins, (splits, want_entry));
                 let mut store = Store::default();
                 let q_form: &dyn Stored = if io_bf16 { BF16_FORM } else { F32_FORM };
 
@@ -157,15 +180,11 @@ fn gqa_multirow_parity() {
                         Tensor::u32(vec![rows], att_pos),
                     ];
                     let want = run_kept(&g, &[], &mut store, 0, &inputs).unwrap();
-                    let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
-                    let got = runner.run(&views).unwrap().remove(0);
-                    let (got_f, want_f) = (got.floats().unwrap(), want[0].floats().unwrap());
-                    let (cos, diff) = (cosine_f32(got_f, want_f), max_abs_diff(got_f, want_f));
-                    assert!(
-                        cos > 0.9998 && diff < tol,
-                        "parity fail step={step} kv={} io_bf16={io_bf16} splits={splits} mask={mask:?}: cos={cos} diff={diff}",
+                    let label = format!(
+                        "parity step={step} kv={} io_bf16={io_bf16} splits={splits} mask={mask:?}",
                         kv_form.name()
                     );
+                    check_run(runner.as_mut(), &inputs, &want, &label);
                 }
             }
         }
@@ -174,7 +193,7 @@ fn gqa_multirow_parity() {
 
 #[test]
 fn gqa_multirow_mixed_slots() {
-    let Some((settings, platform)) = cuda_live() else {
+    let Some(live) = cuda_live() else {
         return;
     };
     let (seqs, ctx) = (2usize, 256usize);
@@ -198,19 +217,9 @@ fn gqa_multirow_mixed_slots() {
             (FP8_FORM, "tessera_gqa_attend_fp8"),
         ] {
             for splits in [1usize, 4usize, 64usize] {
-                let mut dev = Device::guess(&settings)
-                    .on(platform.clone())
-                    .with_compute(Compute::Bf16)
-                    .pinned(Pins::default().kept(kv_form));
-                dev.knobs
-                    .parse(&format!("fast_gqa_attend:splits={splits}"))
-                    .unwrap();
-                let plan =
-                    lower(&g, 0, &[(Context, ctx as u64), (Rows, rows as u64)], &dev).unwrap();
-                let entries = fixed_entries(&plan.steps);
-                assert!(entries.contains(&want_entry), "got {entries:?}");
-
-                let mut runner = open(plan, &settings).unwrap();
+                let sizes = [(Context, ctx as u64), (Rows, rows as u64)];
+                let pins = Pins::default().kept(kv_form);
+                let mut runner = opened(&live, &g, &sizes, pins, (splits, want_entry));
                 let mut store = Store::default();
                 let mut next_pos = [0u32; 2];
 
@@ -235,15 +244,11 @@ fn gqa_multirow_mixed_slots() {
                         Tensor::u32(vec![rows], att_pos),
                     ];
                     let want = run_kept(&g, &[], &mut store, 0, &inputs).unwrap();
-                    let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
-                    let got = runner.run(&views).unwrap().remove(0);
-                    let (got_f, want_f) = (got.floats().unwrap(), want[0].floats().unwrap());
-                    let (cos, diff) = (cosine_f32(got_f, want_f), max_abs_diff(got_f, want_f));
-                    assert!(
-                        cos > 0.9998 && diff < 6e-3,
-                        "mixed-slot fail step={step} heads={heads} kv_heads={kv_heads} kv={} splits={splits}: cos={cos} diff={diff}",
+                    let label = format!(
+                        "mixed-slot step={step} heads={heads} kv_heads={kv_heads} kv={} splits={splits}",
                         kv_form.name()
                     );
+                    check_run(runner.as_mut(), &inputs, &want, &label);
                 }
             }
         }
@@ -252,7 +257,7 @@ fn gqa_multirow_mixed_slots() {
 
 #[test]
 fn gqa_isolation_disjoint_back() {
-    let Some((settings, platform)) = cuda_live() else {
+    let Some(live) = cuda_live() else {
         return;
     };
 
@@ -262,14 +267,9 @@ fn gqa_isolation_disjoint_back() {
         (F32_FORM, "tessera_gqa_attend_f32"),
         (BF16_FORM, "tessera_gqa_attend_bf16"),
     ] {
-        let mut dev = Device::guess(&settings)
-            .on(platform.clone())
-            .with_compute(Compute::Bf16)
-            .pinned(Pins::default().kept(kv_form));
-        dev.knobs.parse("fast_gqa_attend:splits=1").unwrap();
-        let plan = lower(&g_iso, 0, &[(Context, 16), (Rows, 2)], &dev).unwrap();
-        assert!(fixed_entries(&plan.steps).contains(&want_entry));
-        let mut runner = open(plan, &settings).unwrap();
+        let sizes = [(Context, 16), (Rows, 2)];
+        let pins = Pins::default().kept(kv_form);
+        let mut runner = opened(&live, &g_iso, &sizes, pins, (1, want_entry));
         let mut v_data = vec![1.0f32; 4 * 128];
         v_data.extend(vec![100_000.0f32; 4 * 128]);
         let inputs = [
@@ -299,16 +299,9 @@ fn gqa_isolation_disjoint_back() {
         (FP8_FORM, "tessera_gqa_attend_fp8"),
     ] {
         for splits in [1usize, 4usize] {
-            let mut dev = Device::guess(&settings)
-                .on(platform.clone())
-                .with_compute(Compute::Bf16)
-                .pinned(Pins::default().kept(kv_form));
-            dev.knobs
-                .parse(&format!("fast_gqa_attend:splits={splits}"))
-                .unwrap();
-            let plan = lower(&g_back, 0, &[(Context, 256), (Rows, 2)], &dev).unwrap();
-            assert!(fixed_entries(&plan.steps).contains(&want_entry));
-            let mut runner = open(plan, &settings).unwrap();
+            let sizes = [(Context, 256), (Rows, 2)];
+            let pins = Pins::default().kept(kv_form);
+            let mut runner = opened(&live, &g_back, &sizes, pins, (splits, want_entry));
             let mut store = Store::default();
             for base in (0u32..126).step_by(2) {
                 let inputs = vec![
@@ -333,15 +326,8 @@ fn gqa_isolation_disjoint_back() {
                 Tensor::u32(vec![2], vec![40, 120]),
             ];
             let want = run_kept(&g_back, &[], &mut store, 0, &q_inputs).unwrap();
-            let views: Vec<_> = q_inputs.iter().map(Tensor::view).collect();
-            let got = runner.run(&views).unwrap().remove(0);
-            let (got_f, want_f) = (got.floats().unwrap(), want[0].floats().unwrap());
-            let (cos, diff) = (cosine_f32(got_f, want_f), max_abs_diff(got_f, want_f));
-            assert!(
-                cos > 0.9998 && diff < 6e-3,
-                "disjoint Back fail kv={} splits={splits}: cos={cos} diff={diff}",
-                kv_form.name()
-            );
+            let label = format!("disjoint Back kv={} splits={splits}", kv_form.name());
+            check_run(runner.as_mut(), &q_inputs, &want, &label);
         }
     }
 }

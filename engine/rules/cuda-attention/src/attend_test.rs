@@ -5,7 +5,7 @@ use tessera_graph::{
 };
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, INT4_FORM};
 use tessera_lower::kept;
-use tessera_lower::{Device, Pins, Tree, Wants};
+use tessera_lower::{Device, Pins, Tree};
 
 fn push_node(g: &mut Graph, op: Op, args: Vec<NodeId>, ty: TensorType) -> NodeId {
     let id = NodeId(g.nodes.len() as u32);
@@ -95,21 +95,26 @@ fn ring_graph(heads: u64, kv_heads: u64, width: u64, mla: bool) -> Graph {
 }
 
 fn ring_tree<'a>(g: &'a Graph, dev: &Device, rows: u64) -> Tree<'a> {
-    let mut tree = Tree::upto(
-        g,
-        0,
-        Wants::ALL,
-        &[(Rows, rows), (Seqs, 2), (Context, 4096)],
-        &[],
-        &dev.pins,
-        dev.kept,
-        &dev.division(),
-        0,
-    )
-    .unwrap();
-    tree.knobs = dev.knobs.clone();
+    let mut tree = super::stage_test::paged_tree(g, dev, rows);
     tree.chip.clone_from(&dev.platform.arch);
     tree
+}
+
+/// A GQA step of `draft` over six float reads.
+fn gqa_step(draft: &Draft) -> tessera_lower::Step {
+    tessera_lower::Step {
+        kernel: draft.kernel.clone(),
+        rule: "fast_gqa_attend",
+        site: None,
+        reads: (0..6).map(|i| tessera_lower::Slot::floats(i, 16)).collect(),
+        write: tessera_lower::Slot::floats(6, 16),
+        also: Vec::new(),
+        covers: Vec::new(),
+        zone: 0,
+        lane: 0,
+        table: None,
+        index_table: None,
+    }
 }
 
 fn check_ring(g: &Graph, mla: bool, want: &'static str) {
@@ -125,25 +130,11 @@ fn check_ring(g: &Graph, mla: bool, want: &'static str) {
         let mut drafts = check(&tree, tree.outputs[0].0).unwrap().unwrap();
         assert_eq!(drafts[0].kernel.name(), want);
         if !mla {
-            let reads: Vec<tessera_lower::Slot> =
-                (0..6).map(|i| tessera_lower::Slot::floats(i, 16)).collect();
-            let step = tessera_lower::Step {
-                kernel: drafts[0].kernel.clone(),
-                rule: want,
-                site: None,
-                reads: reads.clone(),
-                write: tessera_lower::Slot::floats(6, 16),
-                also: Vec::new(),
-                covers: Vec::new(),
-                zone: 0,
-                lane: 0,
-                table: None,
-                index_table: None,
-            };
+            let step = gqa_step(&drafts[0]);
             let args = step.launches().remove(0).args;
             assert_eq!(
                 &args[args.len() - 2..],
-                &[Arg::KeptHost(reads[1]), Arg::KeptHost(reads[2])]
+                &[Arg::KeptHost(step.reads[1]), Arg::KeptHost(step.reads[2])]
             );
         }
         offers.push(drafts.remove(0));
@@ -210,22 +201,7 @@ fn gqa_multirow_grid() {
         let g = ring_graph(heads, kv_heads, GQA_WIDTH as u64, false);
         let tree = ring_tree(&g, &dev, rows);
         let drafts = check_gqa(&tree, tree.outputs[0].0).unwrap().unwrap();
-        let reads: Vec<tessera_lower::Slot> =
-            (0..6).map(|i| tessera_lower::Slot::floats(i, 16)).collect();
-        let step = tessera_lower::Step {
-            kernel: drafts[0].kernel.clone(),
-            rule: "fast_gqa_attend",
-            site: None,
-            reads,
-            write: tessera_lower::Slot::floats(6, 16),
-            also: Vec::new(),
-            covers: Vec::new(),
-            zone: 0,
-            lane: 0,
-            table: None,
-            index_table: None,
-        };
-        let Shape::Grid { down, .. } = step.launches()[0].shape else {
+        let Shape::Grid { down, .. } = gqa_step(&drafts[0]).launches()[0].shape else {
             panic!("expected grid launch");
         };
         assert_eq!(
@@ -298,17 +274,14 @@ fn mla_fp8_opt() {
 
     let t_def = ring_tree(&g, &base_dev, 4);
     let d_def = check_mla(&t_def, t_def.outputs[0].0).unwrap().unwrap();
-    let Source::Fixed { entry, .. } = d_def[0].kernel.source() else {
-        panic!("expected fixed source");
-    };
-    assert_eq!(entry, "tessera_mla_attend_512_fp8");
+    assert_eq!(
+        d_def[0].kernel.source().entry(),
+        "tessera_mla_attend_512_fp8"
+    );
 
     let t_opt = ring_tree(&g, &opt_dev, 4);
     let d_opt = check_mla(&t_opt, t_opt.outputs[0].0).unwrap().unwrap();
-    let Source::Fixed { entry, .. } = d_opt[0].kernel.source() else {
-        panic!("expected fixed source");
-    };
-    assert_eq!(entry, MLA_FP8_V512_ENTRY);
+    assert_eq!(d_opt[0].kernel.source().entry(), MLA_FP8_V512_ENTRY);
 
     let mut i4 = Device::default().pinned(Pins::default().kept(INT4_FORM));
     i4.knobs.parse("fast_mla_attend:fp8_q=1").unwrap();
@@ -435,10 +408,7 @@ fn indexer_knobs() {
     ] {
         let t_def = ring_tree(&g, &base_dev, rows);
         let d_def = check_indexer(&t_def, t_def.outputs[0].0).unwrap().unwrap();
-        let Source::Fixed { entry, .. } = d_def[0].kernel.source() else {
-            panic!("expected fixed source");
-        };
-        assert_eq!(entry, def_entry);
+        assert_eq!(d_def[0].kernel.source().entry(), def_entry);
 
         let t_opt = ring_tree(&g, &opt_dev, rows);
         let d_opt = check_indexer(&t_opt, t_opt.outputs[0].0).unwrap().unwrap();
@@ -781,9 +751,7 @@ fn sm121_indexer_qt_plan() {
         let d = dev_for(arch, form);
         let t = ring_tree(&g, &d, 1);
         let drafts = check_indexer(&t, t.outputs[0].0).unwrap().unwrap();
-        let Source::Fixed { entry, .. } = drafts[0].kernel.source() else {
-            panic!("expected fixed source");
-        };
+        let entry = drafts[0].kernel.source().entry().to_string();
         assert_eq!(entry, needle, "{arch} {}", form.name());
     }
     let d121 = dev_for("sm_121", BF16_FORM);

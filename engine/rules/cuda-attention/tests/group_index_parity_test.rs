@@ -16,9 +16,9 @@ use tessera_graph::{
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{BF16_FORM, FP8_FORM, Load, Pins};
 use tessera_lower::{Device, Limits, lower};
-use tessera_run::open;
+use tessera_run::{Run, open};
 use tessera_run_device::testing::runs;
-use tessera_testkit::Noise;
+use tessera_testkit::{Noise, x_pair_of};
 
 const HEADS: u64 = 16;
 const DIM: u64 = 128;
@@ -133,27 +133,22 @@ fn cuda_sm120() -> Device {
 #[test]
 fn group_index_long_context() {
     let g = index_graph(1, 1_048_576, 512, 2048);
-    for rows in [2048, 1] {
+    for (kept, rows) in [(BF16_FORM, 2048), (BF16_FORM, 1), (FP8_FORM, 128)] {
+        let mut dev = cuda_sm120();
+        dev.pins = dev.pins.kept(kept);
         let sz = [(Rows, rows), (Seqs, 1), (Context, 8192)];
-        let plan = lower(&g, 0, &sz, &cuda_sm120()).unwrap();
+        let plan = lower(&g, 0, &sz, &dev).unwrap();
+        assert_eq!(plan.kept[1].1.form.name(), kept.name());
         for name in ["fast_group_pool", "fast_group_index"] {
             common::step_named(&plan, name);
         }
     }
 }
 
-fn bf16_round(v: f32) -> f32 {
-    let bits = v.to_bits();
-    let rounded = bits.wrapping_add(0x7FFF + ((bits >> 16) & 1));
-    f32::from_bits(rounded & 0xFFFF_0000)
-}
-
 fn fill_bf16_exact(shape: Vec<usize>, rng: &mut Noise, scale: f32) -> Tensor {
     let n: usize = shape.iter().product();
-    Tensor::f32(
-        shape,
-        (0..n).map(|_| bf16_round(rng.draw() * scale)).collect(),
-    )
+    let raw = (0..n).map(|_| rng.draw() * scale).collect();
+    x_pair_of(shape, raw, true).0
 }
 
 #[test]
@@ -185,25 +180,6 @@ fn fp8_cuda_parity() {
     check_group_index_parity(HEADS, FP8_FORM, 0.95);
 }
 
-#[test]
-fn fp8_launch() {
-    let g = index_graph(1, 1_048_576, 512, 2048);
-    let mut dev = cuda_sm120();
-    dev.pins = dev.pins.kept(FP8_FORM);
-    let plan = lower(&g, 0, &[(Rows, 128), (Seqs, 1), (Context, 8192)], &dev).unwrap();
-    assert_eq!(plan.kept[1].1.form.name(), "fp8");
-    assert!(
-        plan.steps
-            .iter()
-            .any(|s| s.kernel.name() == "fast_group_pool")
-    );
-    assert!(
-        plan.steps
-            .iter()
-            .any(|s| s.kernel.name() == "fast_group_index")
-    );
-}
-
 fn check_group_index_parity(heads: u64, kept_form: &'static dyn Load, min_overlap: f64) {
     if picked() != Some(Backend::Cuda) {
         return;
@@ -211,25 +187,11 @@ fn check_group_index_parity(heads: u64, kept_form: &'static dyn Load, min_overla
     let Some(settings) = runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)) else {
         return;
     };
-    let seqs = 2usize;
-    let ctx = 256usize;
-    let group_topk = 6usize;
-    let cand_topk = 24usize;
-    let g = index_graph_heads(
-        heads,
-        seqs as u64,
-        ctx as u64,
-        group_topk as u64,
-        cand_topk as u64,
-    );
+    let (seqs, ctx, group_topk, cand_topk) = (2u64, 256u64, 6u64, 24usize);
+    let g = index_graph_heads(heads, seqs, ctx, group_topk, cand_topk as u64);
+    let sizes = |rows: usize| [(Rows, rows as u64), (Seqs, seqs), (Context, ctx)];
 
-    let probe = lower(
-        &g,
-        0,
-        &[(Rows, 1), (Seqs, seqs as u64), (Context, ctx as u64)],
-        &Device::guess(&settings),
-    )
-    .unwrap();
+    let probe = lower(&g, 0, &sizes(1), &Device::guess(&settings)).unwrap();
     let platform = open(probe, &settings).unwrap().platform();
     if platform.fp16_tile().is_none() {
         return;
@@ -241,6 +203,26 @@ fn check_group_index_parity(heads: u64, kept_form: &'static dyn Load, min_overla
     let mut rng = Noise(9001);
     let ape = fill_bf16_exact(vec![RATIO as usize, DIM as usize], &mut rng, 0.25);
     let kn = fill_bf16_exact(vec![DIM as usize], &mut rng, 0.5);
+    let mut feeds = |slots: Vec<u32>, pos: Vec<u32>| {
+        let rows = slots.len();
+        vec![
+            fill_bf16_exact(vec![rows, heads as usize, DIM as usize], &mut rng, 0.4),
+            fill_bf16_exact(vec![rows, heads as usize], &mut rng, 0.5),
+            fill_bf16_exact(vec![rows, DIM as usize], &mut rng, 0.4),
+            fill_bf16_exact(vec![rows, DIM as usize], &mut rng, 0.4),
+            ape.clone(),
+            kn.clone(),
+            Tensor::u32(vec![rows], slots),
+            Tensor::u32(vec![rows], pos),
+        ]
+    };
+    let check = |r: &mut dyn Run, store: &mut Store, inputs: &[Tensor], tag: &str| {
+        let want = run_kept(&g, &[], store, 0, inputs).unwrap();
+        let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
+        let got = r.run(&views).unwrap();
+        let (want, got) = (want[0].indices().unwrap(), got[0].indices().unwrap());
+        check_candidates(&want, &got, inputs[6].len(), cand_topk, tag, min_overlap);
+    };
 
     // Single-slot and mixed-slot prefill parity.
     let cases: Vec<(&str, Vec<u32>, Vec<u32>)> = vec![
@@ -251,87 +233,32 @@ fn check_group_index_parity(heads: u64, kept_form: &'static dyn Load, min_overla
             (0..64).map(|i| (i / 2) as u32).collect(),
         ),
     ];
-
     for (tag, slots_v, pos_v) in cases {
-        let rows = slots_v.len();
-        let q = fill_bf16_exact(vec![rows, heads as usize, DIM as usize], &mut rng, 0.4);
-        let hw = fill_bf16_exact(vec![rows, heads as usize], &mut rng, 0.5);
-        let kv = fill_bf16_exact(vec![rows, DIM as usize], &mut rng, 0.4);
-        let kg = fill_bf16_exact(vec![rows, DIM as usize], &mut rng, 0.4);
-        let slots = Tensor::u32(vec![rows], slots_v);
-        let pos = Tensor::u32(vec![rows], pos_v);
-        let inputs = vec![q, hw, kv, kg, ape.clone(), kn.clone(), slots, pos];
-
-        let mut ref_store = Store::default();
-        let ref_out = run_kept(&g, &[], &mut ref_store, 0, &inputs).unwrap();
-        let ref_ids = ref_out[0].indices().unwrap();
-
-        let plan = lower(
-            &g,
-            0,
-            &[
-                (Rows, rows as u64),
-                (Seqs, seqs as u64),
-                (Context, ctx as u64),
-            ],
-            &dev,
-        )
-        .unwrap();
-        assert!(
-            plan.steps
-                .iter()
-                .any(|s| s.kernel.name() == "fast_group_index")
+        let plan = lower(&g, 0, &sizes(slots_v.len()), &dev).unwrap();
+        common::step_named(&plan, "fast_group_index");
+        common::step_named(&plan, "fast_group_pool");
+        let inputs = feeds(slots_v, pos_v);
+        check(
+            open(plan, &settings).unwrap().as_mut(),
+            &mut Store::default(),
+            &inputs,
+            tag,
         );
-        assert!(
-            plan.steps
-                .iter()
-                .any(|s| s.kernel.name() == "fast_group_pool")
-        );
-
-        let mut r = open(plan, &settings).unwrap();
-        let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
-        let got = r.run(&views).unwrap();
-        let got_ids = got[0].indices().unwrap();
-        check_candidates(&ref_ids, &got_ids, rows, cand_topk, tag, min_overlap);
     }
 
-    // Case 3: multi-step boundary prefill + decode.
-    {
-        let rows = 22usize; // Non-multiple of 4 spans raw_state boundary.
-        let plan = lower(
-            &g,
-            0,
-            &[
-                (Rows, rows as u64),
-                (Seqs, seqs as u64),
-                (Context, ctx as u64),
-            ],
-            &dev,
-        )
-        .unwrap();
-        let mut r = open(plan, &settings).unwrap();
-        let mut ref_store = Store::default();
-        for step_i in 0..3usize {
-            let base = (step_i * rows) as u32;
-            let q = fill_bf16_exact(vec![rows, heads as usize, DIM as usize], &mut rng, 0.4);
-            let hw = fill_bf16_exact(vec![rows, heads as usize], &mut rng, 0.5);
-            let kv = fill_bf16_exact(vec![rows, DIM as usize], &mut rng, 0.4);
-            let kg = fill_bf16_exact(vec![rows, DIM as usize], &mut rng, 0.4);
-            let slots = Tensor::u32(vec![rows], vec![0u32; rows]);
-            let pos = Tensor::u32(vec![rows], (base..base + rows as u32).collect());
-            let inputs = vec![q, hw, kv, kg, ape.clone(), kn.clone(), slots, pos];
-            let ref_out = run_kept(&g, &[], &mut ref_store, 0, &inputs).unwrap();
-            let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
-            let got = r.run(&views).unwrap();
-            check_candidates(
-                &ref_out[0].indices().unwrap(),
-                &got[0].indices().unwrap(),
-                rows,
-                cand_topk,
-                &format!("boundary_step_{step_i}"),
-                min_overlap,
-            );
-        }
+    // Multi-step boundary prefill and decode.
+    let rows = 22usize; // Non-multiple of 4 spans raw_state boundary.
+    let mut r = open(lower(&g, 0, &sizes(rows), &dev).unwrap(), &settings).unwrap();
+    let mut store = Store::default();
+    for step_i in 0..3usize {
+        let base = (step_i * rows) as u32;
+        let inputs = feeds(vec![0u32; rows], (base..base + rows as u32).collect());
+        check(
+            r.as_mut(),
+            &mut store,
+            &inputs,
+            &format!("boundary_step_{step_i}"),
+        );
     }
 }
 
@@ -345,19 +272,14 @@ fn check_candidates(
 ) {
     assert_eq!(ref_ids.len(), got_ids.len());
     let sentinel = u32::MAX as usize;
+    let valid = |ids: &[usize], r: usize| -> BTreeSet<usize> {
+        let row = &ids[r * cand_topk..(r + 1) * cand_topk];
+        row.iter().copied().filter(|&x| x != sentinel).collect()
+    };
     let mut total_valid = 0usize;
     let mut matched = 0usize;
     for r in 0..rows {
-        let rs: BTreeSet<usize> = ref_ids[r * cand_topk..(r + 1) * cand_topk]
-            .iter()
-            .copied()
-            .filter(|&x| x != sentinel)
-            .collect();
-        let gs: BTreeSet<usize> = got_ids[r * cand_topk..(r + 1) * cand_topk]
-            .iter()
-            .copied()
-            .filter(|&x| x != sentinel)
-            .collect();
+        let (rs, gs) = (valid(ref_ids, r), valid(got_ids, r));
         assert_eq!(
             rs.len(),
             gs.len(),

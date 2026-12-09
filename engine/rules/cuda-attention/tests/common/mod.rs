@@ -6,7 +6,8 @@ use tessera_gpukit::platform::{Asked, Platform};
 use tessera_graph::DimName::{Context, HeadDim, Heads, KvHeads, Picks, Rows, Seqs};
 use tessera_graph::{DType, Dim, EntryKind, Graph, Mask, PathSeg, Port, Role, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
-use tessera_lower::{Compute, Device, Limits, Plan};
+use tessera_lower::form::Load;
+use tessera_lower::{Compute, Device, Limits, Pins, Plan, Source, lower};
 
 pub const SKIP: u32 = u32::MAX;
 pub const SCALE: f32 = 1.0 / 16.0;
@@ -193,6 +194,11 @@ pub fn max_abs_diff(a: &[f32], b: &[f32]) -> (f32, usize) {
     (best, at)
 }
 
+pub fn assert_close(label: &str, got: &[f32], want: &[f32], tol: f32) {
+    let (worst, at) = max_abs_diff(got, want);
+    assert!(worst <= tol, "{label}: max_abs={worst:.5} > {tol} at {at}");
+}
+
 pub struct EmptySinkCase {
     pub graph: Graph,
     pub weight: Tensor,
@@ -259,4 +265,48 @@ pub fn cuda_dev(arch: &str, compute: Compute) -> Device {
 
 pub fn step_named<'a>(p: &'a Plan, name: &str) -> &'a tessera_lower::Step {
     p.steps.iter().find(|s| s.kernel.name() == name).unwrap()
+}
+
+/// The fixed entry and load key of step `kernel`.
+pub fn find_entry(plan: &Plan, kernel: &str) -> (&'static str, Option<u64>) {
+    let step = step_named(plan, kernel);
+    let Source::Fixed { entry, .. } = step.kernel.source() else {
+        panic!("expected fixed source for {kernel}");
+    };
+    (entry, step.kernel.load_key())
+}
+
+/// One I/O variant: q dtype, output form, splits, entry prefix.
+pub type IoVariant = (DType, &'static dyn Load, usize, &'static str);
+
+/// Checks each variant's sm_121 entry. Returns distinct entries and keys.
+pub fn io_entries(kv: &'static dyn Load, picks: u64, variants: &[IoVariant]) -> (usize, usize) {
+    let (mut entries, mut keys) = (Vec::new(), Vec::new());
+    for &(q_dt, y_form, splits, prefix) in variants {
+        let mut g = ragged_gqa256_graph(1, 64, 4, 24, 2, picks, false);
+        (g.entries[0].inputs[0].ty.dtype, g.nodes[0].ty.dtype) = (q_dt, q_dt);
+        let pins = Pins::default().kept(kv).outputs(y_form);
+        let mut dev = cuda_dev("sm_121", Compute::Bf16).pinned(pins);
+        dev.knobs
+            .parse(&format!("fast_gqa256_attend:splits={splits}"))
+            .unwrap();
+        let plan = lower(&g, 0, &[(Seqs, 1), (Context, 64), (Rows, 4)], &dev).unwrap();
+        let (entry, key) = find_entry(&plan, "fast_gqa256_attend");
+        assert_eq!(
+            entry,
+            format!("{prefix}tessera_gqa256_attend_{}", kv.name())
+        );
+        if splits == 1 {
+            entries.push(entry);
+            keys.push(key.unwrap());
+        } else {
+            let reduce = find_entry(&plan, "fast_gqa256_reduce").0;
+            assert_eq!(reduce, "bf16_tessera_gqa256_reduce");
+        }
+    }
+    entries.sort_unstable();
+    entries.dedup();
+    keys.sort_unstable();
+    keys.dedup();
+    (entries.len(), keys.len())
 }

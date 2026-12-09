@@ -9,6 +9,7 @@ use tessera_graph::{Graph, QsaMrope};
 use tessera_interp::{Store, Tensor, run, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM};
 use tessera_lower::{Device, Pins, Plan, Settings, kept, lower};
+use tessera_rule_cases::testing::reverse_pages;
 use tessera_run::{Run, open};
 use tessera_run_device::testing::runs;
 use tessera_testkit::graphs::{QsaIndex, qsa_index};
@@ -50,14 +51,8 @@ fn ids(got: &[Tensor]) -> Vec<usize> {
 
 /// Opens `plan` with reversed page tables and `w` loaded.
 fn opened(plan: Plan, settings: &Settings, w: &[Tensor]) -> Box<dyn Run> {
-    let mut runner = open(plan.clone(), settings).unwrap();
-    for slot in [plan.table, plan.index_table].into_iter().flatten() {
-        let pages: Vec<u8> = (0..slot.len as u32)
-            .rev()
-            .flat_map(u32::to_le_bytes)
-            .collect();
-        runner.held_mut().upload(slot, &pages).unwrap();
-    }
+    let mut runner = open(plan, settings).unwrap();
+    reverse_pages(runner.as_mut()).unwrap();
     for (i, t) in w.iter().enumerate() {
         runner.load(i as u32, t.view()).unwrap();
     }
@@ -419,84 +414,5 @@ fn qwen4_mrope_whole() {
         let plan_p = lower(&g, 0, &sizes, &parent).unwrap();
         let want = ids(&opened(plan_p, &settings, &w).run(&views).unwrap());
         assert_eq!(got, want, "fast_qsa against the portable CUDA plan");
-    }
-}
-
-fn check_cached_qsa(
-    spec: QsaIndex,
-    nr: u64,
-    batches: Vec<Vec<u32>>,
-    form: &'static dyn tessera_lower::form::Load,
-    want_batch: bool,
-    seed: u64,
-) {
-    let g = qsa_index(&spec);
-    let sizes = [(Seqs, 1), (Context, spec.context), (Rows, nr)];
-    let mut noise = Noise(seed);
-    let w = weights(&g, &sizes, &mut noise);
-    let mut store = Store::default();
-    let mut steps = Vec::new();
-    for pos_list in batches {
-        let feeds = vec![
-            fill(&g, &g.entries[0].inputs[0].ty, &sizes, &mut noise).unwrap(),
-            fill(&g, &g.entries[0].inputs[1].ty, &sizes, &mut noise).unwrap(),
-            Tensor::u32(vec![nr as usize], vec![0u32; nr as usize]),
-            Tensor::u32(vec![nr as usize], pos_list),
-        ];
-        let want = ids(&run_kept(&g, &w, &mut store, 0, &feeds).unwrap());
-        steps.push((feeds, want));
-    }
-    for settings in runs() {
-        if !matches!(settings.gpu(), Some(Backend::Cuda | Backend::Rocm)) {
-            continue;
-        }
-        let dev = Device::guess(&settings).pinned(Pins::all(form));
-        let plan = lower(&g, 0, &sizes, &dev).unwrap();
-        let names: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
-        assert!(names.contains(&"fast_qsa_keys_inc"), "names={names:?}");
-        assert_eq!(
-            names.contains(&"fast_qsa_batch"),
-            want_batch,
-            "names={names:?}"
-        );
-        let mut rt = opened(plan, &settings, &w);
-        for (ci, (feeds, want)) in steps.iter().enumerate() {
-            let views: Vec<_> = feeds.iter().map(Tensor::view).collect();
-            let got = ids(&rt.run(&views).unwrap());
-            assert_eq!(got, *want, "nr={nr} step {ci}");
-        }
-    }
-}
-
-/// Cached QSA with `max_blocks <= block_topk` folds expand into `fast_qsa_keys_inc`.
-#[test]
-fn qsa_inc_all_blocks() {
-    for (nr, batches) in [
-        (4u64, vec![vec![0u32, 1, 2, 3], vec![4, 5, 6, 7]]),
-        (1u64, (0..6u32).map(|p| vec![p]).collect()),
-    ] {
-        let spec = QsaIndex {
-            block_cache: true,
-            ..qsa(1, 16, Some(nr), [4, 16, 64])
-        };
-        check_cached_qsa(spec, nr, batches, F32_FORM, false, 41 + nr);
-    }
-}
-
-/// Single-row `fast_qsa_batch` parity across vectorized F32 and tail BF16 shapes.
-#[test]
-fn qsa_batch_m1() {
-    for (heads, dim, compress, budget, steps_n, form) in [
-        (4u64, 128u64, 4u32, 16u32, 36u32, F32_FORM),
-        (6, 66, 2, 8, 20, BF16_FORM),
-    ] {
-        let spec = QsaIndex {
-            heads,
-            dim,
-            block_cache: true,
-            ..qsa(1, 64, Some(1), [compress, budget, 64])
-        };
-        let batches = (0..steps_n).map(|p| vec![p]).collect();
-        check_cached_qsa(spec, 1, batches, form, true, 83 + heads);
     }
 }
