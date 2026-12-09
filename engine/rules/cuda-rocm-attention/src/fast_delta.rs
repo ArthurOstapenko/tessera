@@ -53,8 +53,9 @@ impl DecCfg {
         self.warps * 32
     }
 
-    fn smem(self) -> usize {
-        if self.warps > 1 { 3168 } else { 1584 }
+    fn smem(self, commit: bool) -> usize {
+        let base = if commit { 1056 } else { 1584 };
+        if self.warps > 1 { base * 2 } else { base }
     }
 
     fn defs(self) -> Vec<(&'static str, usize)> {
@@ -113,12 +114,13 @@ fn matches_io(bf16: bool, form: &dyn Stored) -> bool {
     order = Order::PerConfig,
     accepts = delta_accepts,
     emits = delta_emits,
-    needs = delta_needs(self.cfg.smem(), self.cfg.threads()),
-    source = delta_source("tessera_fast_delta_rows", self.cfg.defs()),
+    needs = delta_needs(self.cfg.smem(self.keeping == Keeping::Commits), self.cfg.threads()),
+    source = delta_source(if self.keeping == Keeping::Commits { "tessera_fast_delta_commit" } else { "tessera_fast_delta_rows" }, self.cfg.defs()),
     launches = delta_launches,
     commit = delta_commit,
     load = delta_load,
     load_key = rec_load_key(self.site.seqs, &self.site, self.keeping, self.bf16_mask, self.cfg),
+    no_spare,
     pdl,
 )]
 struct FastDeltaRows {
@@ -165,12 +167,19 @@ fn delta_load(k: &FastDeltaRows, _: usize) -> Option<Load> {
         &k.site,
         |i: u32| if ((k.bf16_mask >> i) & 1) != 0 { 2 } else { 4 },
     );
+    let (commit, store) = (k.keeping == Keeping::Commits, k.keeping != Keeping::Peeks);
     let active = d.seqs.min(d.rows.most().max(1));
     let state_bytes = (active * d.heads * d.key_width * d.width * 4) as f64;
     let rows = d.rows.most().max(1) as f64;
     let qkd_bytes = rows
-        * (d.kv_heads * d.key_width * (b(0) + b(1)) + d.heads * d.key_width * b(3)) as f64
+        * (d.kv_heads * d.key_width * (if commit { 0 } else { b(0) } + b(1))
+            + d.heads * d.key_width * b(3)) as f64
         * k.cfg.v_tiles as f64;
+    let out_bytes = if commit {
+        0.0
+    } else {
+        rows * (d.heads * d.width * b(5)) as f64
+    };
     Some(Load {
         threads: d.seqs * d.heads * k.cfg.v_tiles * k.cfg.threads(),
         group: k.cfg.threads(),
@@ -181,7 +190,7 @@ fn delta_load(k: &FastDeltaRows, _: usize) -> Option<Load> {
             ..Ops::default()
         },
         reads: vec![state_bytes + rows * (d.heads * d.width * b(2)) as f64 + qkd_bytes],
-        written: state_bytes + rows * (d.heads * d.width * b(5)) as f64,
+        written: if store { state_bytes } else { 0.0 } + out_bytes,
         flight: 32.0,
         ..Load::default()
     })
@@ -253,8 +262,9 @@ fn rec_args(
 
 fn delta_launches(k: &FastDeltaRows, step: &Step) -> Vec<Launch> {
     let d = &k.site;
+    let mask = k.bf16_mask | (u32::from(k.keeping != Keeping::Peeks) << 6);
     vec![Launch {
-        args: rec_args(d, k.keeping, step, None, 7, k.bf16_mask),
+        args: rec_args(d, k.keeping, step, None, 7, mask),
         shape: Shape::Grid {
             across: (d.seqs * d.heads).max(1),
             down: k.cfg.v_tiles,

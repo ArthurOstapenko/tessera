@@ -11,7 +11,9 @@ use tessera_graph::DimName::{self, HeadDim, Heads, Hidden, KvHeads, Rows, Seqs};
 use tessera_graph::{DType, Dim, DimExpr, EntryKind, Graph, Port, Role, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::BF16_FORM;
-use tessera_lower::{COMMIT, Compute, Device, PEEK, Pick, Pins, Plan, Shape, Step, lower};
+use tessera_lower::{
+    Arg, COMMIT, Compute, Device, PEEK, Pick, Pins, Plan, Shape, Source, Step, lower,
+};
 use tessera_run::open;
 use tessera_run_device::testing::runs;
 use tessera_testkit::graphs::ragged_delta;
@@ -171,21 +173,18 @@ fn fast_delta_wy_knob() {
     let dev = Device::default().on(plat).with_compute(Compute::Bf16);
     let low = |g: &Graph, r: u64, d: &Device| lower(g, 0, &[(Rows, r)], d).unwrap();
     let ovr = with_knob(&dev, "wy_min_blocks=4");
-
-    // WY path emits `FAST_DELTA_WY_BLK` only on override.
     let (p0, p1) = (low(&g, 64, &dev), low(&g, 64, &ovr));
+    let wy = "#define FAST_DELTA_WY_BLK";
     for nm in ["fast_delta_prep", "fast_delta_rec"] {
         let (a, b) = (step_of(&p0, nm), step_of(&p1, nm));
-        assert!(!src_of(a).starts_with("#define FAST_DELTA_WY_BLK"));
-        assert!(src_of(b).starts_with("#define FAST_DELTA_WY_BLK 4\n"));
+        assert!(
+            !src_of(a).starts_with(wy) && src_of(b).starts_with("#define FAST_DELTA_WY_BLK 4\n")
+        );
         assert_ne!(a.kernel.load_key(), b.kernel.load_key());
     }
-
-    // Decode path ignores `wy_min_blocks` and respects `v_split`.
     let d0 = step_of(&low(&g, 4, &dev), "fast_delta_rows").clone();
     let d1 = step_of(&low(&g, 4, &ovr), "fast_delta_rows").clone();
-    assert!(!src_of(&d1).starts_with("#define FAST_DELTA_WY_BLK"));
-    assert_eq!(d0.kernel.load_key(), d1.kernel.load_key());
+    assert!(!src_of(&d1).starts_with(wy) && d0.kernel.load_key() == d1.kernel.load_key());
     assert_eq!(grid_of(&d0), (8, 8, 64));
     for (spec, grid, def) in [
         ("v_split=1", (8, 1, 256), "DEC_WARPS 8\n"),
@@ -196,16 +195,29 @@ fn fast_delta_wy_knob() {
         ("dec_min_blocks=3", (8, 8, 64), "DEC_BLK 3\n"),
         ("v_split=1;dec_min_blocks=8", (8, 1, 256), "DEC_BLK 1\n"),
     ] {
-        let dv = with_knob(&dev, spec);
-        let st = step_of(&low(&g, 4, &dv), "fast_delta_rows").clone();
-        assert_eq!(grid_of(&st), grid);
-        assert!(src_of(&st).contains(def));
+        let st = step_of(&low(&g, 4, &with_knob(&dev, spec)), "fast_delta_rows").clone();
+        assert!(grid_of(&st) == grid && src_of(&st).contains(def));
         assert_ne!(st.kernel.load_key(), d0.kernel.load_key());
     }
     let sm75 = Device::default().on(common::test_platform("cuda", "sm_75", 48 * 1024));
-    let exact = dev.clone().with_compute(Compute::Exact);
     assert!(!common::has_step(&low(&g, 4, &sm75), "fast_delta_rows"));
-    step_of(&low(&g, 64, &exact), "fast_delta_rows");
+    step_of(
+        &low(&g, 64, &dev.clone().with_compute(Compute::Exact)),
+        "fast_delta_rows",
+    );
+    // Peeking skips spare buffers and commits without Q loads.
+    let p_pk = lower(&g, 0, &[(Rows, 4), (PEEK, 1)], &dev).unwrap();
+    let last = |s: &Step| s.kernel.launches(s)[0].args.last().cloned();
+    let pk = step_of(&p_pk, "fast_delta_rows");
+    let cm = &p_pk.steps[p_pk.commit()][0];
+    assert!(pk.kernel.no_spare() && p_pk.promote().is_empty());
+    assert_eq!(last(pk), Some(Arg::count(0)));
+    assert_eq!(
+        (last(&d0), last(cm)),
+        (Some(Arg::count(64)), Some(Arg::count(64)))
+    );
+    let c_ent = "tessera_fast_delta_commit";
+    assert!(matches!(cm.kernel.source(), Source::Fixed { entry, .. } if entry == c_ent));
 
     // Plan Rows=32 drives `rows=` scoping.
     let g2 = delta_graph(2, [4, 2, 128, 128], 2, DType::F32);
