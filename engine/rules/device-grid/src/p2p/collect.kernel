@@ -119,6 +119,124 @@ P2P_NOINLINE bool fanout_sum_cpp(const u64* areas, u32* ci, u64 mine, u64 seq, u
                     hi4, al_src, al_dst, io_bf16);
     return true;
 }
+
+template <Wire W, bool COPY_MY = true>
+TESSERA_FN void gr_send_self(u64 rem, u64 self_slot, u64 src, u64 my_dst, u32 n,
+                             u32 lo4, u32 hi4, bool al_src, bool al_dst, bool io_bf16) {
+    if constexpr (W == WIRE_FP8) {
+        for (u32 b = (lo4 >> 2) + threadIdx.x; b < (hi4 >> 2); b += blockDim.x) {
+            Fp8Blk blk = pack_src_fp8(src, b, al_src, io_bf16);
+            store_fp8_blk(rem, b, blk);
+            store_fp8_local(self_slot, b, blk);
+            if constexpr (COPY_MY) store_fp8_out(blk, my_dst, b, al_dst, io_bf16);
+        }
+    } else if constexpr (W != WIRE_F32) {
+        u32 p0 = (lo4 & 1u) ? (lo4 + 1u) : lo4;
+        u32 p1 = hi4 & ~1u;
+        if (lo4 < hi4 && (lo4 & 1u) != 0u && threadIdx.x == 0u) {
+            uint2 w = pack_wire4<W>(load_io4(src, lo4, al_src, io_bf16));
+            store_u2_at(rem, lo4, w);
+            reinterpret_cast<uint2*>(self_slot)[lo4] = w;
+            if constexpr (COPY_MY) store_io4(my_dst, lo4, unpack_wire4<W>(w), al_dst, io_bf16);
+        }
+        for (u32 q = (p0 >> 1) + threadIdx.x; q < (p1 >> 1); q += blockDim.x) {
+            u32 j = q << 1;
+            uint2 a = pack_wire4<W>(load_io4(src, j, al_src, io_bf16));
+            uint2 b = pack_wire4<W>(load_io4(src, j + 1u, al_src, io_bf16));
+            uint4 pk = make_uint4(a.x, a.y, b.x, b.y);
+            store_u4_at(rem, q, pk);
+            reinterpret_cast<uint4*>(self_slot)[q] = pk;
+            if constexpr (COPY_MY) {
+                store_io4(my_dst, j, unpack_wire4<W>(a), al_dst, io_bf16);
+                store_io4(my_dst, j + 1u, unpack_wire4<W>(b), al_dst, io_bf16);
+            }
+        }
+        if (p1 < hi4 && p1 >= p0 && threadIdx.x == 0u) {
+            uint2 w = pack_wire4<W>(load_io4(src, p1, al_src, io_bf16));
+            store_u2_at(rem, p1, w);
+            reinterpret_cast<uint2*>(self_slot)[p1] = w;
+            if constexpr (COPY_MY) store_io4(my_dst, p1, unpack_wire4<W>(w), al_dst, io_bf16);
+        }
+    } else {
+        for (u32 j = lo4 + threadIdx.x; j < hi4; j += blockDim.x) {
+            float4 v = load_io4(src, j, al_src, io_bf16);
+            store_peer4<W>(rem, j, v);
+            if constexpr (COPY_MY) store_io4(my_dst, j, v, al_dst, io_bf16);
+        }
+    }
+    if (prim::leader_block()) {
+        u32 base = tail_base<W>(n);
+        if (threadIdx.x < n - base) {
+            float v = round_wire<W>(load_io1(src, base + threadIdx.x, io_bf16));
+            tail_floats<W>(rem, base)[threadIdx.x] = v;
+            tail_floats<W>(self_slot, base)[threadIdx.x] = v;
+            if constexpr (COPY_MY) store_io1(my_dst, base + threadIdx.x, v, io_bf16);
+        }
+    }
+}
+
+template <Wire W>
+TESSERA_FN void gr_send_cached(u64 rem, u64 self_slot, u64 src, u32 n, u32 lo4, u32 hi4,
+                               bool al_src, bool io_bf16) {
+    if constexpr (W == WIRE_FP8) {
+        for (u32 b = (lo4 >> 2) + threadIdx.x; b < (hi4 >> 2); b += blockDim.x) {
+            store_fp8_blk(rem, b, load_fp8_local(self_slot, b));
+        }
+    } else if constexpr (W != WIRE_F32) {
+        u32 p0 = (lo4 & 1u) ? (lo4 + 1u) : lo4;
+        u32 p1 = hi4 & ~1u;
+        if (lo4 < hi4 && (lo4 & 1u) != 0u && threadIdx.x == 0u) {
+            store_u2_at(rem, lo4, reinterpret_cast<const uint2*>(self_slot)[lo4]);
+        }
+        for (u32 q = (p0 >> 1) + threadIdx.x; q < (p1 >> 1); q += blockDim.x) {
+            store_u4_at(rem, q, reinterpret_cast<const uint4*>(self_slot)[q]);
+        }
+        if (p1 < hi4 && p1 >= p0 && threadIdx.x == 0u) {
+            store_u2_at(rem, p1, reinterpret_cast<const uint2*>(self_slot)[p1]);
+        }
+    } else {
+        for (u32 j = lo4 + threadIdx.x; j < hi4; j += blockDim.x) {
+            store_peer4<W>(rem, j, load_io4(src, j, al_src, io_bf16));
+        }
+    }
+    if (prim::leader_block()) {
+        u32 base = tail_base<W>(n);
+        if (threadIdx.x < n - base) {
+            tail_floats<W>(rem, base)[threadIdx.x] =
+                tail_floats<W>(self_slot, base)[threadIdx.x];
+        }
+    }
+}
+
+template <Wire W>
+P2P_NOINLINE bool push_sum_cpp(const u64* areas, u32* counters, u32* ci, u64 mine, u64 seq, u32 me,
+                               u32 nr, bool pow2, u64 src, u64 dst_buf, u32 n, u32 lo4, u32 hi4,
+                               bool al_src, bool al_dst, bool io_bf16, u64 deadline, u32* fault,
+                               int* stop, prim::Timing* tm) {
+    if (!spin_all_peers<false>(mine, seq, me, nr, seq - 2ull, deadline, fault, stop)) return false;
+    u64 self_slot = mine + slot_off(seq, me, nr);
+    for (u32 k = nr - 1u; k >= 1u; k--) {
+        u32 dst_r = peer_of(me, k, nr, pow2);
+        u64 rem = areas[dst_r] + slot_off(seq, me, nr);
+        if (k == nr - 1u) {
+            gr_send_self<W, false>(rem, self_slot, src, 0ull, n, lo4, hi4, al_src, false, io_bf16);
+        } else {
+            gr_send_cached<W>(rem, self_slot, src, n, lo4, hi4, al_src, io_bf16);
+        }
+        if (k > 1u) local_grid_barrier(ci + 2u + k, barrier_gen(counters, seq, k), seq);
+    }
+    if (last_cta<true>(ci + 0) && prim::leader_thread()) {
+        for (u32 k = nr - 1u; k >= 1u; k--) {
+            u32 dst_r = peer_of(me, k, nr, pow2);
+            prim::store_release_sys(tail_of(areas[dst_r], seq, me, nr), seq);
+        }
+    }
+    if (!spin_all_peers<true>(mine, seq, me, nr, seq, deadline, fault, stop)) return false;
+    if (prim::leader()) prim::timing_mark(tm);
+    sum_mask_cpp<W>(mine, seq, me, nr, (1u << nr) - 1u, true, W == WIRE_FP8, src, dst_buf, n, lo4,
+                    hi4, al_src, al_dst, io_bf16);
+    return true;
+}
 #endif
 
 P2P_W_TMPL
@@ -192,19 +310,22 @@ P2P_FN void sum_body(
                          lo4, hi4, fin_al, al_dst, false, io_bf16, wire_mid, false);
         } else {
 #ifdef P2P_CPP
-            if (sched == 0u) {
+            if (sched == 0u && !(nr >= 5u && n >= 3072u)) {
                 if (!fanout_sum_cpp<W>(areas, ci, mine, seq, me, nr, src, dst_buf, n, lo4, hi4,
                                        al_src, al_dst, io_bf16, deadline, fault, stop, tm)) return;
-            } else
-#endif
-            {
-                if (!P2P_W_CALL(exchange_all)(areas, ci, mine, seq, me, nr, sched, pow2, src, n,
-                                              lo4, hi4, al_src, (ulong)0 P2P_SYNC_ARGS,
-                                              (ulong)0, io_bf16 P2P_W_ARG)) return;
-                P2P_TIMING_MARK(tm);
-                P2P_W_CALL(sum_slice)(areas, seq, me, nr, src, dst_buf, n, lo4, hi4,
-                                      al_src, al_dst, io_bf16 P2P_W_ARG);
+            } else {
+                if (!push_sum_cpp<W>(areas, counters, ci, mine, seq, me, nr, pow2, src, dst_buf, n,
+                                     lo4, hi4, al_src, al_dst, io_bf16, deadline, fault, stop, tm))
+                    return;
             }
+#else
+            if (!P2P_W_CALL(exchange_all)(areas, ci, mine, seq, me, nr, sched, pow2, src, n,
+                                          lo4, hi4, al_src, (ulong)0 P2P_SYNC_ARGS,
+                                          (ulong)0, io_bf16 P2P_W_ARG)) return;
+            P2P_TIMING_MARK(tm);
+            P2P_W_CALL(sum_slice)(areas, seq, me, nr, src, dst_buf, n, lo4, hi4,
+                                  al_src, al_dst, io_bf16 P2P_W_ARG);
+#endif
         }
         finish_chunk(areas, ci, seq_ptr, seq, me, nr, total - off <= chunk P2P_LAST_ARG);
     }
@@ -390,92 +511,6 @@ TESSERA_FN bool rs_push_chunk(const u64* areas, u32* counters, u32* ci, u64 mine
         init = false;
     }
     return true;
-}
-
-template <Wire W>
-TESSERA_FN void gr_send_self(u64 rem, u64 self_slot, u64 src, u64 my_dst, u32 n,
-                             u32 lo4, u32 hi4, bool al_src, bool al_dst, bool io_bf16) {
-    if constexpr (W == WIRE_FP8) {
-        for (u32 b = (lo4 >> 2) + threadIdx.x; b < (hi4 >> 2); b += blockDim.x) {
-            Fp8Blk blk = pack_src_fp8(src, b, al_src, io_bf16);
-            store_fp8_blk(rem, b, blk);
-            store_fp8_local(self_slot, b, blk);
-            store_fp8_out(blk, my_dst, b, al_dst, io_bf16);
-        }
-    } else if constexpr (W != WIRE_F32) {
-        u32 p0 = (lo4 & 1u) ? (lo4 + 1u) : lo4;
-        u32 p1 = hi4 & ~1u;
-        if (lo4 < hi4 && (lo4 & 1u) != 0u && threadIdx.x == 0u) {
-            uint2 w = pack_wire4<W>(load_io4(src, lo4, al_src, io_bf16));
-            store_u2_at(rem, lo4, w);
-            reinterpret_cast<uint2*>(self_slot)[lo4] = w;
-            store_io4(my_dst, lo4, unpack_wire4<W>(w), al_dst, io_bf16);
-        }
-        for (u32 q = (p0 >> 1) + threadIdx.x; q < (p1 >> 1); q += blockDim.x) {
-            u32 j = q << 1;
-            uint2 a = pack_wire4<W>(load_io4(src, j, al_src, io_bf16));
-            uint2 b = pack_wire4<W>(load_io4(src, j + 1u, al_src, io_bf16));
-            uint4 pk = make_uint4(a.x, a.y, b.x, b.y);
-            store_u4_at(rem, q, pk);
-            reinterpret_cast<uint4*>(self_slot)[q] = pk;
-            store_io4(my_dst, j, unpack_wire4<W>(a), al_dst, io_bf16);
-            store_io4(my_dst, j + 1u, unpack_wire4<W>(b), al_dst, io_bf16);
-        }
-        if (p1 < hi4 && p1 >= p0 && threadIdx.x == 0u) {
-            uint2 w = pack_wire4<W>(load_io4(src, p1, al_src, io_bf16));
-            store_u2_at(rem, p1, w);
-            reinterpret_cast<uint2*>(self_slot)[p1] = w;
-            store_io4(my_dst, p1, unpack_wire4<W>(w), al_dst, io_bf16);
-        }
-    } else {
-        for (u32 j = lo4 + threadIdx.x; j < hi4; j += blockDim.x) {
-            float4 v = load_io4(src, j, al_src, io_bf16);
-            store_peer4<W>(rem, j, v);
-            store_io4(my_dst, j, v, al_dst, io_bf16);
-        }
-    }
-    if (prim::leader_block()) {
-        u32 base = tail_base<W>(n);
-        if (threadIdx.x < n - base) {
-            float v = round_wire<W>(load_io1(src, base + threadIdx.x, io_bf16));
-            tail_floats<W>(rem, base)[threadIdx.x] = v;
-            tail_floats<W>(self_slot, base)[threadIdx.x] = v;
-            store_io1(my_dst, base + threadIdx.x, v, io_bf16);
-        }
-    }
-}
-
-template <Wire W>
-TESSERA_FN void gr_send_cached(u64 rem, u64 self_slot, u64 src, u32 n, u32 lo4, u32 hi4,
-                               bool al_src, bool io_bf16) {
-    if constexpr (W == WIRE_FP8) {
-        for (u32 b = (lo4 >> 2) + threadIdx.x; b < (hi4 >> 2); b += blockDim.x) {
-            store_fp8_blk(rem, b, load_fp8_local(self_slot, b));
-        }
-    } else if constexpr (W != WIRE_F32) {
-        u32 p0 = (lo4 & 1u) ? (lo4 + 1u) : lo4;
-        u32 p1 = hi4 & ~1u;
-        if (lo4 < hi4 && (lo4 & 1u) != 0u && threadIdx.x == 0u) {
-            store_u2_at(rem, lo4, reinterpret_cast<const uint2*>(self_slot)[lo4]);
-        }
-        for (u32 q = (p0 >> 1) + threadIdx.x; q < (p1 >> 1); q += blockDim.x) {
-            store_u4_at(rem, q, reinterpret_cast<const uint4*>(self_slot)[q]);
-        }
-        if (p1 < hi4 && p1 >= p0 && threadIdx.x == 0u) {
-            store_u2_at(rem, p1, reinterpret_cast<const uint2*>(self_slot)[p1]);
-        }
-    } else {
-        for (u32 j = lo4 + threadIdx.x; j < hi4; j += blockDim.x) {
-            store_peer4<W>(rem, j, load_io4(src, j, al_src, io_bf16));
-        }
-    }
-    if (prim::leader_block()) {
-        u32 base = tail_base<W>(n);
-        if (threadIdx.x < n - base) {
-            tail_floats<W>(rem, base)[threadIdx.x] =
-                tail_floats<W>(self_slot, base)[threadIdx.x];
-        }
-    }
 }
 
 template <Wire W>
