@@ -4,8 +4,8 @@ use crate::kernels::{Map, MapStage};
 use crate::{Draft, Propose, Rule, T, Term, Tree, Wants, assign, schedule, select};
 use std::sync::Arc;
 use tessera_graph::{
-    DType, Dim, DimName, Entry, EntryKind, Graph, Node, NodeId, Op, Output, Placement, Port, Role,
-    Row, Shape, Stage, TensorType,
+    DType, Dim, DimName, Entry, EntryKind, Graph, Node, NodeId, Op, Output, Port, Role, Row, Stage,
+    TensorType,
 };
 
 struct TestMap;
@@ -38,11 +38,7 @@ fn test_device() -> Device {
 
 fn chain_graph(layers: usize) -> Graph {
     let mut g = Graph::new(vec![Dim::bounded(DimName::Rows, 16)]);
-    let ty = TensorType {
-        dtype: DType::F32,
-        shape: Shape(vec![DimName::Rows.into(), 8u64.into()]),
-        placement: Placement::Replicated,
-    };
+    let ty = TensorType::new(vec![DimName::Rows.into(), 8u64.into()], DType::F32);
     let mut push = |op: Op, args: Vec<NodeId>| -> NodeId {
         let id = NodeId(g.nodes.len() as u32);
         g.nodes.push(Node {
@@ -57,8 +53,7 @@ fn chain_graph(layers: usize) -> Graph {
     let mut cur = inp;
     for _ in 0..layers {
         let a = push(Op::Row(Row(vec![Stage::Scale(1.0)])), vec![cur]);
-        let b = push(Op::Row(Row(vec![Stage::Add])), vec![a, cur]);
-        cur = b;
+        cur = push(Op::Row(Row(vec![Stage::Add])), vec![a, cur]);
     }
     g.entries.push(Entry {
         kind: EntryKind::Step,
@@ -78,55 +73,36 @@ fn chain_graph(layers: usize) -> Graph {
 fn cache_evicts_by_steps() {
     let g = chain_graph(3);
     let dev = test_device();
-    let (s1, s2, s4) = (
-        [(DimName::Rows, 1)],
-        [(DimName::Rows, 2)],
-        [(DimName::Rows, 4)],
-    );
-    let (p1, _) = Cache::default()
-        .wanting_shared(&g, 0, Wants::ALL, &s1, &[], &dev)
-        .unwrap();
-    let per_plan = p1.steps.len();
+    let rows = |n| [(DimName::Rows, n)];
+    let get = |cache: &mut Cache, n| {
+        let (plan, _) = cache
+            .wanting_shared(&g, 0, Wants::ALL, &rows(n), &[], &dev)
+            .unwrap();
+        plan
+    };
+    let per_plan = get(&mut Cache::default(), 1).steps.len();
     assert!(per_plan > 0);
 
     // Budget holds at most two plans.
     let mut cache = Cache::bounded(8, per_plan * 2);
-    let (a, _) = cache
-        .wanting_shared(&g, 0, Wants::ALL, &s1, &[], &dev)
-        .unwrap();
-    let (a2, _) = cache
-        .wanting_shared(&g, 0, Wants::ALL, &s1, &[], &dev)
-        .unwrap();
-    assert!(Arc::ptr_eq(&a, &a2));
+    let a = get(&mut cache, 1);
+    assert!(Arc::ptr_eq(&a, &get(&mut cache, 1)));
     assert_eq!(cache.hits, 1);
 
-    let (b, _) = cache
-        .wanting_shared(&g, 0, Wants::ALL, &s2, &[], &dev)
-        .unwrap();
+    let b = get(&mut cache, 2);
     assert_eq!(cache.len(), 2);
     assert_eq!(cache.total_steps(), per_plan * 2);
 
-    // Touch `s1` so `s2` evicts on `s4`.
-    let (a3, _) = cache
-        .wanting_shared(&g, 0, Wants::ALL, &s1, &[], &dev)
-        .unwrap();
-    assert!(Arc::ptr_eq(&a, &a3));
-    let (c, _) = cache
-        .wanting_shared(&g, 0, Wants::ALL, &s4, &[], &dev)
-        .unwrap();
+    // Touch rows 1 so rows 2 evicts on rows 4.
+    assert!(Arc::ptr_eq(&a, &get(&mut cache, 1)));
+    let c = get(&mut cache, 4);
     assert_eq!(cache.len(), 2);
     assert_eq!(cache.total_steps(), per_plan * 2);
     assert!(!Arc::ptr_eq(&b, &c));
 
-    // `s1` stays cached while `s2` re-lowers as a fresh Arc.
-    let (a4, _) = cache
-        .wanting_shared(&g, 0, Wants::ALL, &s1, &[], &dev)
-        .unwrap();
-    assert!(Arc::ptr_eq(&a, &a4));
-    let (b2, _) = cache
-        .wanting_shared(&g, 0, Wants::ALL, &s2, &[], &dev)
-        .unwrap();
-    assert!(!Arc::ptr_eq(&b, &b2));
+    // Rows 1 stays cached. Rows 2 lowers again.
+    assert!(Arc::ptr_eq(&a, &get(&mut cache, 1)));
+    assert!(!Arc::ptr_eq(&b, &get(&mut cache, 2)));
 }
 
 #[test]

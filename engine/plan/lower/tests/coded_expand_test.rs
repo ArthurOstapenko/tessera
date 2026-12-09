@@ -2,8 +2,8 @@
 
 use tessera_graph::DimName::Rows;
 use tessera_graph::{
-    Act, DType, Dim, Entry, EntryKind, Graph, Node, NodeId, Op, Output, Placement, Port, Role, Row,
-    Select, Shape, Stage, TensorType, View, Weight,
+    Act, DType, Dim, Entry, EntryKind, Graph, Node, NodeId, Op, Output, Port, Role, Row, Select,
+    Shape, Stage, TensorType, View, Weight,
 };
 use tessera_lower::form::{Load as Stored, Pins, named};
 use tessera_lower::rule::ProposeFn;
@@ -75,15 +75,8 @@ impl Kernel for MockOp {
 fn r(name: &'static str, f: ProposeFn) -> &'static Rule {
     Rule::made(name, "coded_expand_test", f)
 }
-fn ty_of(dtype: DType, shape: Vec<tessera_graph::DimExpr>) -> TensorType {
-    TensorType {
-        dtype,
-        shape: Shape(shape),
-        placement: Placement::Replicated,
-    }
-}
 fn f32t(shape: Vec<tessera_graph::DimExpr>) -> TensorType {
-    ty_of(DType::F32, shape)
+    TensorType::new(shape, DType::F32)
 }
 
 fn push_node(g: &mut Graph, op: Op, args: Vec<NodeId>, ty: TensorType) -> NodeId {
@@ -133,31 +126,25 @@ fn stage(g: &mut Graph, st: Stage, args: &[NodeId], ty: TensorType) -> NodeId {
 }
 
 fn expand(g: &mut Graph, x: NodeId, to: u64, ty: TensorType) -> NodeId {
-    push_node(
-        g,
-        Op::View(View::Expand {
-            axis: 1,
-            to: to.into(),
-        }),
-        vec![x],
-        ty,
-    )
+    let op = Op::View(View::Expand {
+        axis: 1,
+        to: to.into(),
+    });
+    push_node(g, op, vec![x], ty)
+}
+
+fn reshape_one(g: &mut Graph, x: NodeId, k: u64) -> NodeId {
+    let sh = vec![Rows.into(), 1u64.into(), k.into()];
+    let op = Op::View(View::Reshape(Shape(sh.clone())));
+    push_node(g, op, vec![x], f32t(sh))
 }
 
 fn expand_pair(g: &mut Graph, x: NodeId, k: u64, top_k: u64) -> NodeId {
-    let sh = vec![Rows.into(), 1u64.into(), k.into()];
-    let rsh = push_node(
-        g,
-        Op::View(View::Reshape(Shape(sh.clone()))),
-        vec![x],
-        f32t(sh),
-    );
-    expand(
-        g,
-        rsh,
-        top_k,
+    let (rsh, ty) = (
+        reshape_one(g, x, k),
         f32t(vec![Rows.into(), top_k.into(), k.into()]),
-    )
+    );
+    expand(g, rsh, top_k, ty)
 }
 
 fn gather(g: &mut Graph, w: NodeId, ids: NodeId, ty: TensorType) -> NodeId {
@@ -225,7 +212,7 @@ fn build_graph(extra_reader: bool, output_expand: bool) -> Graph {
     let (w_ty, x_ty, ids_ty) = (
         f32t(vec![experts.into(), n.into(), k.into()]),
         f32t(vec![Rows.into(), k.into()]),
-        ty_of(DType::U32, vec![Rows.into(), top_k.into()]),
+        TensorType::new(vec![Rows.into(), top_k.into()], DType::U32),
     );
     let (x, ids) = (inp(&mut g, 0, x_ty.clone()), inp(&mut g, 1, ids_ty.clone()));
     let (w0, w1) = (add_w(&mut g, "w0", w_ty.clone()), add_w(&mut g, "w1", w_ty));
@@ -267,11 +254,7 @@ fn check_plan(extra_reader: bool, output_expand: bool, want_views: usize, want_r
     let g = build_graph(extra_reader, output_expand);
     let plan = lower(&g, 0, &[(Rows, 8)], &mock_device()).unwrap();
     let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
-    assert_eq!(
-        names.iter().filter(|&&n| n == "mock_strided").count(),
-        want_views,
-        "{names:?}"
-    );
+    assert_eq!(count(&plan, "mock_strided"), want_views, "{names:?}");
     let sizes: Vec<Vec<usize>> = plan
         .steps
         .iter()
@@ -281,16 +264,18 @@ fn check_plan(extra_reader: bool, output_expand: bool, want_views: usize, want_r
     assert_eq!(sizes, vec![vec![32, 128, 128, want_repeat]; 2], "{names:?}");
 }
 
+fn count(plan: &tessera_lower::Plan, name: &str) -> usize {
+    plan.steps
+        .iter()
+        .filter(|s| s.kernel.name() == name)
+        .count()
+}
+
 #[test]
 fn peels_shared_expand() {
     check_plan(false, false, 0, 4);
-}
-#[test]
-fn keeps_outside_expand() {
+    // Keeps an expand read elsewhere or used as an output.
     check_plan(true, false, 1, 4);
-}
-#[test]
-fn keeps_output_expand() {
     check_plan(false, true, 1, 1);
 }
 
@@ -301,18 +286,16 @@ fn rejects_smaller_ids_rows() {
     let (w_ty, x_ty, ids_ty) = (
         f32t(vec![experts.into(), n.into(), k.into()]),
         f32t(vec![Rows.into(), k.into()]),
-        ty_of(DType::U32, vec![Rows.into()]),
+        TensorType::new([Rows], DType::U32),
     );
     let (x, ids) = (inp(&mut g, 0, x_ty.clone()), inp(&mut g, 1, ids_ty.clone()));
     let (exp, w0) = (expand_pair(&mut g, x, k, top_k), add_w(&mut g, "w0", w_ty));
     let p_ty = f32t(vec![Rows.into(), 1u64.into(), n.into(), k.into()]);
-    let pick = gather(&mut g, w0, ids, p_ty);
-    let m_out = mm(
-        &mut g,
-        exp,
-        pick,
+    let (pick, o_ty) = (
+        gather(&mut g, w0, ids, p_ty),
         f32t(vec![Rows.into(), top_k.into(), n.into()]),
     );
+    let m_out = mm(&mut g, exp, pick, o_ty);
     push_entry(
         &mut g,
         &[(Role::Tokens, x_ty), (Role::Positions, ids_ty)],
@@ -320,7 +303,7 @@ fn rejects_smaller_ids_rows() {
     );
     let dev = mock_device().adding(r("mock_fallback", propose_mock_fallback));
     let plan = lower(&g, 0, &[(Rows, 8)], &dev).unwrap();
-    assert!(!plan.steps.iter().any(|s| s.kernel.name() == "mock_coded"));
+    assert_eq!(count(&plan, "mock_coded"), 0);
 }
 
 fn check_kept_view_ancestor(non_view_root: bool, want_fused: usize) {
@@ -333,13 +316,7 @@ fn check_kept_view_ancestor(non_view_root: bool, want_fused: usize) {
     } else {
         x
     };
-    let sh = vec![Rows.into(), 1u64.into(), k.into()];
-    let rsh = push_node(
-        &mut g,
-        Op::View(View::Reshape(Shape(sh.clone()))),
-        vec![base],
-        f32t(sh),
-    );
+    let rsh = reshape_one(&mut g, base, k);
     let exp_ty = f32t(vec![Rows.into(), top_k.into(), k.into()]);
     let exp_shared = expand(&mut g, rsh, top_k, exp_ty.clone());
     let exp_inner = expand(&mut g, rsh, top_k, exp_ty.clone());
@@ -351,17 +328,11 @@ fn check_kept_view_ancestor(non_view_root: bool, want_fused: usize) {
         .adding(r("mock_fallback", propose_mock_fallback))
         .adding(r("mock_fuse", propose_mock_fuse_root));
     let plan = lower(&g, 0, &[(Rows, 8)], &dev).unwrap();
-    assert_eq!(
-        plan.steps
-            .iter()
-            .filter(|s| s.kernel.name() == "mock_fuse")
-            .count(),
-        want_fused
-    );
+    assert_eq!(count(&plan, "mock_fuse"), want_fused);
 }
 
 #[test]
-fn keeps_kept_view_roots() {
+fn keeps_view_roots() {
     check_kept_view_ancestor(false, 1);
     check_kept_view_ancestor(true, 0);
 }

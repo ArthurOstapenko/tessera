@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tessera_graph::DimName::Rows;
 use tessera_graph::{
-    Act, DType, Dim, Entry, EntryKind, Graph, Node, NodeId, Op, Output, Placement, Port, Role, Row,
-    Shape, Stage, TensorType, Weight,
+    Act, DType, Dim, Entry, EntryKind, Graph, Node, NodeId, Op, Output, Port, Role, Row, Stage,
+    TensorType, Weight,
 };
 use tessera_lower::kernels::{Map, MapStage};
 use tessera_lower::sites::Chain;
@@ -50,11 +50,22 @@ unsafe impl GlobalAlloc for CountingAlloc {
 static ALLOC: CountingAlloc = CountingAlloc;
 
 fn f32_ty(dims: Vec<tessera_graph::DimExpr>) -> TensorType {
-    TensorType {
-        dtype: DType::F32,
-        shape: Shape(dims),
-        placement: Placement::Replicated,
-    }
+    TensorType::new(dims, DType::F32)
+}
+
+fn push(g: &mut Graph, op: Op, args: Vec<NodeId>, ty: TensorType) -> NodeId {
+    let numerics = None;
+    g.nodes.push(Node {
+        op,
+        args,
+        ty,
+        numerics,
+    });
+    NodeId(g.nodes.len() as u32 - 1)
+}
+
+fn row(stage: Stage) -> Op {
+    Op::Row(Row(vec![stage]))
 }
 
 #[test]
@@ -63,57 +74,31 @@ fn chain_stops_turn() {
     let x_ty = f32_ty(vec![Rows.into(), 128u64.into()]);
     let w_ty = f32_ty(vec![128u64.into(), 128u64.into()]);
     let v_ty = f32_ty(vec![128u64.into()]);
-    for ty in [w_ty.clone(), v_ty.clone(), v_ty.clone()] {
-        g.weights.push(Weight { path: vec![], ty });
+    for ty in [&w_ty, &v_ty, &v_ty] {
+        let (path, ty) = (vec![], ty.clone());
+        g.weights.push(Weight { path, ty });
     }
-    let mut push = |op: Op, args: Vec<NodeId>, ty: TensorType| -> NodeId {
-        let id = NodeId(g.nodes.len() as u32);
-        g.nodes.push(Node {
-            op,
-            args,
-            ty,
-            numerics: None,
-        });
-        id
+    let g = &mut g;
+    let x = push(g, Op::Input { entry: 0, port: 0 }, vec![], x_ty.clone());
+    let up = push(g, Op::Input { entry: 0, port: 1 }, vec![], x_ty.clone());
+    let w = push(g, Op::Weight(0), vec![], w_ty);
+    let suh = push(g, Op::Weight(1), vec![], v_ty.clone());
+    let svh = push(g, Op::Weight(2), vec![], v_ty);
+    let turn = Stage::Hadamard { block: 128 };
+    let s1 = push(g, row(Stage::Mul), vec![x, suh], x_ty.clone());
+    let h1 = push(g, row(turn.clone()), vec![s1], x_ty.clone());
+    let mm = push(g, Op::Matmul, vec![h1, w], x_ty.clone());
+    let h2 = push(g, row(turn), vec![mm], x_ty.clone());
+    let gate = push(g, row(Stage::Mul), vec![h2, svh], x_ty.clone());
+    let act = push(g, row(Stage::Act(Act::Silu)), vec![gate], x_ty.clone());
+    let out = push(g, row(Stage::Mul), vec![act, up], x_ty.clone());
+    let port = || Port {
+        role: Role::Tokens,
+        ty: x_ty.clone(),
     };
-    let x = push(Op::Input { entry: 0, port: 0 }, vec![], x_ty.clone());
-    let up = push(Op::Input { entry: 0, port: 1 }, vec![], x_ty.clone());
-    let (w, suh, svh) = (
-        push(Op::Weight(0), vec![], w_ty),
-        push(Op::Weight(1), vec![], v_ty.clone()),
-        push(Op::Weight(2), vec![], v_ty),
-    );
-    let s1 = push(Op::Row(Row(vec![Stage::Mul])), vec![x, suh], x_ty.clone());
-    let h1 = push(
-        Op::Row(Row(vec![Stage::Hadamard { block: 128 }])),
-        vec![s1],
-        x_ty.clone(),
-    );
-    let mm = push(Op::Matmul, vec![h1, w], x_ty.clone());
-    let h2 = push(
-        Op::Row(Row(vec![Stage::Hadamard { block: 128 }])),
-        vec![mm],
-        x_ty.clone(),
-    );
-    let gate = push(Op::Row(Row(vec![Stage::Mul])), vec![h2, svh], x_ty.clone());
-    let act = push(
-        Op::Row(Row(vec![Stage::Act(Act::Silu)])),
-        vec![gate],
-        x_ty.clone(),
-    );
-    let out = push(Op::Row(Row(vec![Stage::Mul])), vec![act, up], x_ty.clone());
     g.entries.push(Entry {
         kind: EntryKind::Step,
-        inputs: vec![
-            Port {
-                role: Role::Tokens,
-                ty: x_ty.clone(),
-            },
-            Port {
-                role: Role::Tokens,
-                ty: x_ty,
-            },
-        ],
+        inputs: vec![port(), port()],
         outputs: vec![Output {
             role: Role::Logits,
             node: out,
@@ -122,7 +107,7 @@ fn chain_stops_turn() {
     let dev = Device::default();
     let parts = dev.division();
     let r = [(Rows, 1)];
-    let tree = Tree::upto(&g, 0, Wants::ALL, &r, &[], &dev.pins, dev.kept, &parts, 0).unwrap();
+    let tree = Tree::upto(g, 0, Wants::ALL, &r, &[], &dev.pins, dev.kept, &parts, 0).unwrap();
     let root = tree.outputs[0].0;
     let chain: Chain = tree.site(root).expect("chain matches");
     // Chain stops at gate rather than svh.
@@ -268,6 +253,21 @@ struct CountingMade {
     scale: bool,
 }
 
+fn counting(
+    calls: &Arc<AtomicUsize>,
+    loads: Option<&Arc<AtomicUsize>>,
+    key: Option<u64>,
+    scale: bool,
+) -> CountingMade {
+    let (calls, loads) = (Arc::clone(calls), loads.map(Arc::clone));
+    CountingMade {
+        calls,
+        loads,
+        key,
+        scale,
+    }
+}
+
 impl std::fmt::Debug for CountingMade {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "counting_made {} {}", self.scale, self.loads.is_some())
@@ -280,22 +280,12 @@ impl Kernel for CountingMade {
     }
     fn source(&self) -> Source {
         self.calls.fetch_add(1, Ordering::Relaxed);
-        let stage = if self.scale {
-            MapStage::Scale(1.5)
-        } else {
-            MapStage::Add
-        };
-        Map::plain(vec![stage]).source()
+        scaled_map(self.scale).source()
     }
     fn load(&self, len: usize) -> Option<tessera_lower::Load> {
         let loads = self.loads.as_ref()?;
         loads.fetch_add(1, Ordering::Relaxed);
-        let stage = if self.scale {
-            MapStage::Scale(1.5)
-        } else {
-            MapStage::Add
-        };
-        Map::plain(vec![stage]).load(len)
+        scaled_map(self.scale).load(len)
     }
     fn load_key(&self) -> Option<u64> {
         self.key
@@ -325,7 +315,7 @@ fn made_identity_no_leak() {
 
     // KernelRef caches entry and identity without re-rendering source.
     let calls = Arc::new(AtomicUsize::new(0));
-    let step = step_of(mk_counting(&calls, None, None, false), 16);
+    let step = step_of(counting(&calls, None, None, false), 16);
     let plan = Plan::default();
     let id = step.kernel.identity();
     for _ in 0..100 {
@@ -338,7 +328,7 @@ fn made_identity_no_leak() {
     assert_eq!(calls.load(Ordering::Relaxed), 1);
     // Entry-only calls cache without computing identity hash.
     let entry_calls = Arc::new(AtomicUsize::new(0));
-    let k = KernelRef::new(mk_counting(&entry_calls, None, None, false));
+    let k = KernelRef::new(counting(&entry_calls, None, None, false));
     let first = k.entry();
     for _ in 0..100 {
         assert_eq!(k.entry(), first);
@@ -346,32 +336,15 @@ fn made_identity_no_leak() {
     assert_eq!(entry_calls.load(Ordering::Relaxed), 1);
 }
 
-fn mk_counting(
-    calls: &Arc<AtomicUsize>,
-    loads: Option<&Arc<AtomicUsize>>,
-    key: Option<u64>,
-    scale: bool,
-) -> CountingMade {
-    CountingMade {
-        calls: Arc::clone(calls),
-        loads: loads.map(Arc::clone),
-        key,
-        scale,
-    }
-}
-
 #[test]
 fn unmeasured_skips_source() {
-    let (mut dev, calls, plan) = (
-        Device::default(),
-        Arc::new(AtomicUsize::new(0)),
-        Plan::default(),
-    );
-    let (k, step) = (
-        mk_counting(&calls, None, None, false),
-        step_of(mk_counting(&calls, None, None, false), 16),
-    );
-    assert!(dev.seconds(&k, 16) > 0.0 && dev.step_seconds(&plan, &step).unwrap().0 > 0.0);
+    let mut dev = Device::default();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let k = counting(&calls, None, None, false);
+    let step = step_of(counting(&calls, None, None, false), 16);
+    let plan = Plan::default();
+    assert!(dev.seconds(&k, 16) > 0.0);
+    assert!(dev.step_seconds(&plan, &step).unwrap().0 > 0.0);
     assert_eq!(calls.load(Ordering::Relaxed), 0);
     dev.fit([(&step, 2e-3)]);
     assert!((dev.seconds(&k, 16) - 2e-3).abs() < 1e-9 && calls.load(Ordering::Relaxed) > 0);
@@ -390,12 +363,10 @@ fn gb10_device() -> Device {
 
 #[test]
 fn unmeasured_caches_chip_model() {
-    let (dev, calls, loads) = (
-        gb10_device(),
-        Arc::new(AtomicUsize::new(0)),
-        Arc::new(AtomicUsize::new(0)),
-    );
-    let k = mk_counting(&calls, Some(&loads), Some(1), false);
+    let dev = gb10_device();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let loads = Arc::new(AtomicUsize::new(0));
+    let k = counting(&calls, Some(&loads), Some(1), false);
     let first = dev.seconds(&k, 256);
     assert!(first > 0.0);
     for _ in 0..100 {
@@ -407,7 +378,7 @@ fn unmeasured_caches_chip_model() {
     );
     // Distinct load keys never alias on the same device.
     let other_loads = Arc::new(AtomicUsize::new(0));
-    let other = mk_counting(&calls, Some(&other_loads), Some(2), true);
+    let other = counting(&calls, Some(&other_loads), Some(2), true);
     assert_eq!(
         dev.seconds(&other, 16_777_216),
         gb10_device().seconds(&other, 16_777_216)
@@ -422,29 +393,30 @@ fn unmeasured_caches_chip_model() {
 fn unmeasured_key_misses_field() {
     let (dev, c, l) = (gb10_device(), Arc::default(), Arc::default());
     // Without the check, the scaled kernel gets the plain estimate.
-    dev.seconds(&mk_counting(&c, Some(&l), Some(3), false), 16_777_216);
-    dev.seconds(&mk_counting(&c, Some(&l), Some(3), true), 16_777_216);
+    dev.seconds(&counting(&c, Some(&l), Some(3), false), 16_777_216);
+    dev.seconds(&counting(&c, Some(&l), Some(3), true), 16_777_216);
 }
 
 #[test]
 fn unmeasured_map_order_independent() {
-    let (len, add, scale) = (
-        16_777_216,
-        Map::plain(vec![MapStage::Add]),
-        Map::plain(vec![MapStage::Scale(1.5)]),
-    );
-    assert_eq!(
-        (add.sizes(), add.work(len)),
-        (scale.sizes(), scale.work(len))
-    );
-    let (fa, fs) = (
-        gb10_device().seconds(&add, len),
-        gb10_device().seconds(&scale, len),
-    );
-    assert_ne!(fa, fs);
-    let (ab, ba) = (gb10_device(), gb10_device());
-    assert_eq!((ab.seconds(&add, len), ab.seconds(&scale, len)), (fa, fs));
-    assert_eq!((ba.seconds(&scale, len), ba.seconds(&add, len)), (fs, fa));
+    let len = 16_777_216;
+    let add = Map::plain(vec![MapStage::Add]);
+    let scale = Map::plain(vec![MapStage::Scale(1.5)]);
+    assert_eq!(add.sizes(), scale.sizes());
+    assert_eq!(add.work(len), scale.work(len));
+
+    order_free(&add, &scale, len);
+}
+
+/// Fresh estimates differ and hold in either evaluation order.
+fn order_free(a: &dyn Kernel, b: &dyn Kernel, len: usize) -> (f64, f64) {
+    let (fa, fb) = (gb10_device().seconds(a, len), gb10_device().seconds(b, len));
+    assert_ne!(fa, fb);
+    let ab = gb10_device();
+    assert_eq!((ab.seconds(a, len), ab.seconds(b, len)), (fa, fb));
+    let ba = gb10_device();
+    assert_eq!((ba.seconds(b, len), ba.seconds(a, len)), (fb, fa));
+    (fa, fb)
 }
 
 thread_local! {
@@ -466,12 +438,15 @@ struct DerivedKeyed {
 
 fn derived_keyed_load(k: &DerivedKeyed, len: usize) -> Option<tessera_lower::Load> {
     DERIVED_LOADS.with(|n| n.set(n.get() + 1));
-    let s = if k.scale {
+    scaled_map(k.scale).load(len)
+}
+
+fn scaled_map(scale: bool) -> Map {
+    Map::plain(vec![if scale {
         MapStage::Scale(1.5)
     } else {
         MapStage::Add
-    };
-    Map::plain(vec![s]).load(len)
+    }])
 }
 
 struct LoadPolicy(bool);
@@ -494,12 +469,7 @@ struct PolicyKernel(LoadPolicy);
 
 impl PolicyKernel {
     fn map(&self) -> Map {
-        let s = if self.0.0 {
-            MapStage::Add
-        } else {
-            MapStage::Scale(1.5)
-        };
-        Map::plain(vec![s])
+        scaled_map(!self.0.0)
     }
 }
 
@@ -520,16 +490,8 @@ fn derived_load_key_explicit() {
     assert_eq!(DERIVED_LOADS.with(Cell::get), 1);
     let sb = dev.seconds(&b, len);
     assert_eq!(DERIVED_LOADS.with(Cell::get), 2);
-    assert_ne!(sa, sb);
-    assert_eq!(
-        (
-            gb10_device().seconds(&a, len),
-            gb10_device().seconds(&b, len)
-        ),
-        (sa, sb)
-    );
-    let rev = gb10_device();
-    assert_eq!((rev.seconds(&b, len), rev.seconds(&a, len)), (sb, sa));
+    assert_eq!(order_free(&a, &b, len), (sa, sb));
+
     // Missing load_key stays uncached even with equal Debug text.
     let (pa, pb) = (
         PolicyKernel(LoadPolicy(true)),
@@ -539,14 +501,7 @@ fn derived_load_key_explicit() {
         (format!("{pa:?}"), pa.load_key(), pb.load_key()),
         (format!("{pb:?}"), None, None)
     );
-    let (fa, fb) = (
-        gb10_device().seconds(&pa, len),
-        gb10_device().seconds(&pb, len),
-    );
-    assert_ne!(fa, fb);
-    let (ab, ba) = (gb10_device(), gb10_device());
-    assert_eq!((ab.seconds(&pa, len), ab.seconds(&pb, len)), (fa, fb));
-    assert_eq!((ba.seconds(&pb, len), ba.seconds(&pa, len)), (fb, fa));
+    order_free(&pa, &pb, len);
 }
 
 #[test]
@@ -582,18 +537,8 @@ fn gpu_skips_lacked_rules() {
             node: NodeId(1),
         }],
     });
-    g.nodes.push(Node {
-        op: Op::Input { entry: 0, port: 0 },
-        args: vec![],
-        ty: ty.clone(),
-        numerics: None,
-    });
-    g.nodes.push(Node {
-        op: Op::Row(Row(vec![Stage::Act(Act::Silu)])),
-        args: vec![NodeId(0)],
-        ty,
-        numerics: None,
-    });
+    let x = push(&mut g, Op::Input { entry: 0, port: 0 }, vec![], ty.clone());
+    push(&mut g, row(Stage::Act(Act::Silu)), vec![x], ty);
     PROBES.store(0, Ordering::Relaxed);
     let _ = select(&g, 0, &[(Rows, 8)], &gb10_device().adding(&RULE));
     assert_eq!(PROBES.load(Ordering::Relaxed), 0);
