@@ -38,7 +38,7 @@ pub(crate) fn rdna3_platform() -> Platform {
     })
 }
 
-fn with_bias_weight(mut g: Graph, name: &str) -> Graph {
+pub(crate) fn with_bias_weight(mut g: Graph, name: &str) -> Graph {
     let mat = g.entries[0].outputs[0].node;
     let ty = g.nodes[mat.0 as usize].ty.clone();
     let b_ty = TensorType::new(vec![ty.shape.0[1].clone()], DType::F32);

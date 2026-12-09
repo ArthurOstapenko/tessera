@@ -32,23 +32,63 @@ TESSERA_FN float load_mm_bias(u32 mode, const float* other, const u8* bias_p, u3
 }
 
 // Bias and residual add before `v` for EPI_BIAS_ADD.
-TESSERA_FN float mm_act_val(float v, u32 code, float bv, const float* other, u64 idx) {
+TESSERA_FN float mm_act_val(float v, u32 code, float bv, const float* __restrict__ other, u64 idx) {
     float o = bv;
     if (epi::per_out(code)) o = code == EPI_BIAS_ADD ? bv + other[idx] : other[idx];
     return epi::apply(v, code, o);
 }
 
-TESSERA_FN void store_tile_act(v8f a, const float* other, const u8* bias_p, float* y, u32 rm,
-                               u32 col, u32 m, u32 n, u32 mode, u32 half_r) {
+TESSERA_FN void store_tile_act(v8f a, const float* __restrict__ other, const u8* __restrict__ bias_p,
+                               float* __restrict__ y, u32 rm, u32 col, u32 m, u32 n, u32 mode,
+                               u32 half_r) {
     if (col >= n) return;
     u32 code = epi::code(mode);
     float bv = load_mm_bias(mode, other, bias_p, col);
-#pragma unroll
+#pragma clang loop unroll(disable)
     for (u32 e = 0u; e < 8u; e++) {
         u32 row = rm + prim::wmma_row(half_r, e);
         if (row < m) {
             u64 idx = u64(row) * n + col;
             y[idx] = mm_act_val(a[e], code, bv, other, idx);
+        }
+    }
+}
+
+template <u32 WM, u32 WN, bool ADD_OTHER>
+TESSERA_FN void store_wmma_bias(const v8f acc[WM][WN], const float* __restrict__ other,
+                                const u8* __restrict__ bias_p, float* __restrict__ y, u32 r0,
+                                u32 c0, u32 wm_id, u32 wn_id, u32 m, u32 n, u32 mode, u32 half_r,
+                                u32 lane16) {
+    float bv[WN];
+#pragma unroll
+    for (u32 ni = 0u; ni < WN; ni++) {
+        u32 col = c0 + (wn_id * WN + ni) * 16u + lane16;
+        bv[ni] = col < n ? load_mm_bias(mode, other, bias_p, col) : 0.0f;
+    }
+#pragma unroll
+    for (u32 mi = 0u; mi < WM; mi++) {
+        u32 rm = r0 + (wm_id * WM + mi) * 16u;
+#pragma unroll
+        for (u32 ni = 0u; ni < WN; ni++) {
+            u32 col = c0 + (wn_id * WN + ni) * 16u + lane16;
+            if (col >= n) continue;
+            float ov[8];
+            if constexpr (ADD_OTHER) {
+#pragma unroll
+                for (u32 e = 0u; e < 8u; e++) {
+                    u32 row = rm + prim::wmma_row(half_r, e);
+                    ov[e] = row < m ? other[u64(row) * n + col] : 0.0f;
+                }
+            }
+#pragma unroll
+            for (u32 e = 0u; e < 8u; e++) {
+                u32 row = rm + prim::wmma_row(half_r, e);
+                if (row < m) {
+                    float v = acc[mi][ni][e] + bv[ni];
+                    if constexpr (ADD_OTHER) v += ov[e];
+                    y[u64(row) * n + col] = v;
+                }
+            }
         }
     }
 }
@@ -85,9 +125,10 @@ TESSERA_FN void store_wmma_plain(const v8f acc[WM][WN], float* y, u32 r0, u32 c0
 }
 
 template <u32 WM, u32 WN, bool SPLIT, bool ALLOW_NT = false>
-TESSERA_FN void store_wmma_grid(const v8f acc[WM][WN], const float* other, const u8* bias_p,
-                                float* y, u32 r0, u32 c0, u32 wm_id, u32 wn_id, u32 m, u32 n,
-                                u32 mode, u32 split, u32 lane) {
+TESSERA_FN void store_wmma_grid(const v8f acc[WM][WN], const float* __restrict__ other,
+                                const u8* __restrict__ bias_p, float* __restrict__ y, u32 r0,
+                                u32 c0, u32 wm_id, u32 wn_id, u32 m, u32 n, u32 mode, u32 split,
+                                u32 lane) {
     u32 half_r = lane >> 4u;
     u32 lane16 = lane & 15u;
     if (SPLIT || mode == 0u) {
@@ -100,6 +141,17 @@ TESSERA_FN void store_wmma_grid(const v8f acc[WM][WN], const float* other, const
         }
         store_wmma_plain<WM, WN, SPLIT, false>(acc, y, r0, c0, wm_id, wn_id, m, n, split, half_r,
                                                lane16);
+        return;
+    }
+    u32 code = epi::code(mode);
+    if (code == EPI_BIAS) {
+        store_wmma_bias<WM, WN, false>(acc, other, bias_p, y, r0, c0, wm_id, wn_id, m, n, mode,
+                                       half_r, lane16);
+        return;
+    }
+    if (code == EPI_BIAS_ADD || code == EPI_ADD) {
+        store_wmma_bias<WM, WN, true>(acc, other, bias_p, y, r0, c0, wm_id, wn_id, m, n, mode,
+                                      half_r, lane16);
         return;
     }
 #pragma unroll

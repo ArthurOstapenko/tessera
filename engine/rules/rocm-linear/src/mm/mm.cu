@@ -14,8 +14,7 @@ namespace {
 
 // Branchless RNE f32 pair to packed bf16.
 TESSERA_FN u32 pack2_bf16_fast(float a, float b) {
-    u32 ba = __float_as_uint(a);
-    u32 bb = __float_as_uint(b);
+    u32 ba = __float_as_uint(a), bb = __float_as_uint(b);
     ba += 0x7FFFu + ((ba >> 16u) & 1u);
     bb += 0x7FFFu + ((bb >> 16u) & 1u);
     return __builtin_amdgcn_perm(bb, ba, 0x07060302u);
@@ -25,6 +24,15 @@ TESSERA_FN u32 pack2_bf16_fast(float a, float b) {
 TESSERA_FN _Float16 to_f16_safe(float x) {
     return static_cast<_Float16>(fminf(fmaxf(x, -65504.0f), 65504.0f));
 }
+
+// Packs two finite-clamped floats as FP16.
+TESSERA_FN u32 pack2_f16_fast(float a, float b) {
+    typedef _Float16 f16x2 __attribute__((ext_vector_type(2)));
+    return __builtin_bit_cast(u32, f16x2{to_f16_safe(a), to_f16_safe(b)});
+}
+
+template <bool F16> struct HalfFrag { using type = bf16_frag; };
+template <> struct HalfFrag<true> { using type = f16_frag; };
 
 // Loads FP16 activation tile into LDS.
 template <u32 BM, u32 NT>
@@ -58,8 +66,8 @@ TESSERA_FN void fetch_x_bf16(const float* x, float4 rx[BM / (NT / (BK / 4u))], u
     }
 }
 
-// Converts prefetched activations to BF16 in XOR-swizzled LDS.
-template <u32 BM, u32 BK, u32 NT>
+// Converts prefetched activations to BF16 or F16 in swizzled LDS.
+template <u32 BM, u32 BK, u32 NT, bool F16 = false>
 TESSERA_FN void store_x_bf16(const float4 rx[BM / (NT / (BK / 4u))], short s_x[BM][BK], u32 tid) {
     constexpr u32 XTP = BK / 4u;
     constexpr u32 RSTEP = NT / XTP;
@@ -68,8 +76,13 @@ TESSERA_FN void store_x_bf16(const float4 rx[BM / (NT / (BK / 4u))], short s_x[B
     for (u32 s = 0u; s < BM / RSTEP; s++) {
         u32 rl = s * RSTEP + tr;
         u32 sw = bf16_swizzle<BK>(rl);
-        *reinterpret_cast<uint2*>(&s_x[rl][tc ^ sw]) =
-            make_uint2(pack2_bf16_fast(rx[s].x, rx[s].y), pack2_bf16_fast(rx[s].z, rx[s].w));
+        if constexpr (F16) {
+            *reinterpret_cast<uint2*>(&s_x[rl][tc ^ sw]) =
+                make_uint2(pack2_f16_fast(rx[s].x, rx[s].y), pack2_f16_fast(rx[s].z, rx[s].w));
+        } else {
+            *reinterpret_cast<uint2*>(&s_x[rl][tc ^ sw]) =
+                make_uint2(pack2_bf16_fast(rx[s].x, rx[s].y), pack2_bf16_fast(rx[s].z, rx[s].w));
+        }
     }
 }
 
@@ -102,25 +115,27 @@ TESSERA_FN void store_w_bf16(const uint4 rw[BN / (NT / (BK / 8u))], short s_w[BN
     }
 }
 
-template <u32 WM, u32 WN, u32 BM, u32 BN, u32 BK>
+template <u32 WM, u32 WN, u32 BM, u32 BN, u32 BK, bool F16 = false>
 TESSERA_FN void wmma_bf16_k(const short s_x[BM][BK], const short s_w[BN][BK], u32 wm_id, u32 wn_id,
                             u32 lane, u32 sw, v8f (&acc)[WM][WN]) {
+    using frag_t = typename HalfFrag<F16>::type;
     u32 lane16 = lane & 15u;
 #pragma clang loop unroll(disable)
     for (u32 kk = 0u; kk < BK; kk += 16u) {
-        bf16_frag wf[WN];
+        frag_t wf[WN];
 #pragma unroll
         for (u32 ni = 0u; ni < WN; ni++) {
             u32 lc = (wn_id * WN + ni) * 16u + lane16;
-            wf[ni] = load_bf16_frag<BK>(s_w[lc], sw, kk, lane);
+            wf[ni] = load_bf16_frag<BK, frag_t>(s_w[lc], sw, kk, lane);
         }
 #pragma unroll
         for (u32 mi = 0u; mi < WM; mi++) {
             u32 lr = (wm_id * WM + mi) * 16u + lane16;
-            bf16_frag xh = load_bf16_frag<BK>(s_x[lr], sw, kk, lane);
+            frag_t xh = load_bf16_frag<BK, frag_t>(s_x[lr], sw, kk, lane);
 #pragma unroll
             for (u32 ni = 0u; ni < WN; ni++) {
-                acc[mi][ni] = prim::mma_bf16(acc[mi][ni], xh, wf[ni]);
+                if constexpr (F16) acc[mi][ni] = prim::mma_f16(acc[mi][ni], xh, wf[ni]);
+                else acc[mi][ni] = prim::mma_bf16(acc[mi][ni], xh, wf[ni]);
             }
         }
     }
@@ -194,20 +209,14 @@ TESSERA_FN void mm_mxfp8_k64_g11_run(const float* __restrict__ x, const u8* __re
             store_x_bf16<BM, 64u, NT>(rx, s_x, tid);
             float sc = __uint_as_float(u32(rw_sc) << 23u);
             u32 ws[8] = {rw0.x, rw0.y, rw0.z, rw0.w, rw1.x, rw1.y, rw1.z, rw1.w};
+            auto p2 = [&](float u, float v) {
+                return __builtin_amdgcn_perm(__float_as_uint(v * sc), __float_as_uint(u * sc), 0x07060302u);
+            };
 #pragma unroll
             for (u32 q = 0u; q < 4u; q++) {
-                float4 a = prim::from_e4m3x4(ws[q * 2u]);
-                float4 b = prim::from_e4m3x4(ws[q * 2u + 1u]);
-                u32 p0 = __builtin_amdgcn_perm(__float_as_uint(a.y * sc),
-                                               __float_as_uint(a.x * sc), 0x07060302u);
-                u32 p1 = __builtin_amdgcn_perm(__float_as_uint(a.w * sc),
-                                               __float_as_uint(a.z * sc), 0x07060302u);
-                u32 p2 = __builtin_amdgcn_perm(__float_as_uint(b.y * sc),
-                                               __float_as_uint(b.x * sc), 0x07060302u);
-                u32 p3 = __builtin_amdgcn_perm(__float_as_uint(b.w * sc),
-                                               __float_as_uint(b.z * sc), 0x07060302u);
+                float4 a = prim::from_e4m3x4(ws[q * 2u]), b = prim::from_e4m3x4(ws[q * 2u + 1u]);
                 *reinterpret_cast<uint4*>(&s_w[cl][(k0 + q * 8u) ^ rsw]) =
-                    make_uint4(p0, p1, p2, p3);
+                    make_uint4(p2(a.x, a.y), p2(a.z, a.w), p2(b.x, b.y), p2(b.z, b.w));
             }
         };
         fetch(g0);
@@ -228,33 +237,21 @@ TESSERA_FN void mm_mxfp8_k64_g11_run(const float* __restrict__ x, const u8* __re
 }
 #endif
 
-template <u32 BM, u32 BN, u32 BK, u32 NT, bool SPLIT, bool DBUF, u32 GRP>
+template <u32 BM, u32 BN, u32 BK, u32 NT, bool SPLIT, bool DBUF, u32 GRP, bool F16 = false>
 TESSERA_FN void rocm_mm_bf16_run(const float* __restrict__ x, const u16* __restrict__ w,
                                  const float* __restrict__ other, const u8* __restrict__ bias_p,
                                  float* __restrict__ y, u32 m, u32 n, u32 k, u32 mode, u32 ks) {
-    u32 tid = threadIdx.x;
-    u32 warp = tid >> 5u;
-    u32 lane = tid & 31u;
-    u32 bm, bn, split;
+    u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u, bm, bn, split;
     swizzle_cta<BM, SPLIT, GRP, 2u>(ks, bm, bn, split);
-    u32 r0 = bm * BM;
-    u32 c0 = bn * BN;
-    u32 k_chunks = (k + BK - 1u) / BK;
+    u32 r0 = bm * BM, c0 = bn * BN, k_chunks = (k + BK - 1u) / BK;
     u32 step0 = SPLIT ? (split * k_chunks) / ks : 0u;
     u32 step1 = SPLIT ? ((split + 1u) * k_chunks) / ks : k_chunks;
 
     constexpr u32 WARPS = NT / 32u;
     constexpr u32 WN_W = (BN == 256u) ? 8u : ((BM <= 32u || BN == 128u) ? 4u : 2u);
-    constexpr u32 WM_W = WARPS / WN_W;
-    constexpr u32 WM = BM / (WM_W * 16u);
-    constexpr u32 WN = BN / (WN_W * 16u);
-    u32 wm_id = warp / WN_W;
-    u32 wn_id = warp % WN_W;
-
+    constexpr u32 WM = BM / ((WARPS / WN_W) * 16u), WN = BN / (WN_W * 16u);
+    u32 wm_id = warp / WN_W, wn_id = warp % WN_W, sw = bf16_swizzle<BK>(lane & 15u);
     v8f acc[WM][WN] = {};
-
-    u32 lane16 = lane & 15u;
-    u32 sw = bf16_swizzle<BK>(lane16);
     constexpr u32 BUFS = DBUF ? 2u : 1u;
     alignas(16) __shared__ short s_x[BUFS][BM][BK];
     alignas(16) __shared__ short s_w[BUFS][BN][BK];
@@ -265,7 +262,7 @@ TESSERA_FN void rocm_mm_bf16_run(const float* __restrict__ x, const u16* __restr
         u32 kb0 = step0 * BK;
         fetch_x_bf16<BM, BK, NT>(x, rx, r0, kb0, m, k, tid);
         fetch_w_bf16<BN, BK, NT>(w, rw, c0, kb0, n, k, tid);
-        store_x_bf16<BM, BK, NT>(rx, s_x[0], tid);
+        store_x_bf16<BM, BK, NT, F16>(rx, s_x[0], tid);
         store_w_bf16<BN, BK, NT>(rw, s_w[0], tid);
         lds_sync();
         u32 cur = 0u;
@@ -276,10 +273,10 @@ TESSERA_FN void rocm_mm_bf16_run(const float* __restrict__ x, const u16* __restr
                 fetch_x_bf16<BM, BK, NT>(x, rx, r0, kb, m, k, tid);
                 fetch_w_bf16<BN, BK, NT>(w, rw, c0, kb, n, k, tid);
             }
-            wmma_bf16_k<WM, WN, BM, BN, BK>(s_x[cur], s_w[cur], wm_id, wn_id, lane, sw, acc);
+            wmma_bf16_k<WM, WN, BM, BN, BK, F16>(s_x[cur], s_w[cur], wm_id, wn_id, lane, sw, acc);
             if (st + 1u < step1) {
                 if constexpr (!DBUF) lds_sync();
-                store_x_bf16<BM, BK, NT>(rx, s_x[nxt], tid);
+                store_x_bf16<BM, BK, NT, F16>(rx, s_x[nxt], tid);
                 store_w_bf16<BN, BK, NT>(rw, s_w[nxt], tid);
                 lds_sync();
             }
@@ -626,38 +623,26 @@ TESSERA_FN void rocm_mm_f32_run(const float* x, const float* w, const float* oth
         u32 kb = t << 5u;
 #pragma unroll
         for (u32 s = 0u; s < 2u; s++) {
-            u32 rl = ty + s * 16u, row = r0 + rl;
+            u32 rl = ty + s * 16u, row = r0 + rl, col = c0 + rl;
             float4 xv = (row < m && kb + tc < k)
                             ? *reinterpret_cast<const float4*>(x + u64(row) * k + kb + tc)
                             : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            s_x[rl][tc] = xv.x;
-            s_x[rl][tc + 1u] = xv.y;
-            s_x[rl][tc + 2u] = xv.z;
-            s_x[rl][tc + 3u] = xv.w;
-
-            u32 cl = ty + s * 16u, col = c0 + cl;
             float4 wv = (col < n && kb + tc < k)
                             ? *reinterpret_cast<const float4*>(w + u64(col) * k + kb + tc)
                             : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            s_w[cl][tc] = wv.x;
-            s_w[cl][tc + 1u] = wv.y;
-            s_w[cl][tc + 2u] = wv.z;
-            s_w[cl][tc + 3u] = wv.w;
+            s_x[rl][tc] = xv.x; s_x[rl][tc + 1u] = xv.y; s_x[rl][tc + 2u] = xv.z; s_x[rl][tc + 3u] = xv.w;
+            s_w[rl][tc] = wv.x; s_w[rl][tc + 1u] = wv.y; s_w[rl][tc + 2u] = wv.z; s_w[rl][tc + 3u] = wv.w;
         }
         prim::block_sync();
 #pragma unroll 4
         for (u32 kk = 0u; kk < BK; kk++) {
             float x0 = s_x[ty][kk], x1 = s_x[ty + 16u][kk];
-            float w0 = s_w[tc][kk], w1 = s_w[tc + 1u][kk];
-            float w2 = s_w[tc + 2u][kk], w3 = s_w[tc + 3u][kk];
-            acc[0][0] = fmaf(x0, w0, acc[0][0]);
-            acc[0][1] = fmaf(x0, w1, acc[0][1]);
-            acc[0][2] = fmaf(x0, w2, acc[0][2]);
-            acc[0][3] = fmaf(x0, w3, acc[0][3]);
-            acc[1][0] = fmaf(x1, w0, acc[1][0]);
-            acc[1][1] = fmaf(x1, w1, acc[1][1]);
-            acc[1][2] = fmaf(x1, w2, acc[1][2]);
-            acc[1][3] = fmaf(x1, w3, acc[1][3]);
+            float ws[4] = {s_w[tc][kk], s_w[tc + 1u][kk], s_w[tc + 2u][kk], s_w[tc + 3u][kk]};
+#pragma unroll
+            for (u32 j = 0u; j < 4u; j++) {
+                acc[0][j] = fmaf(x0, ws[j], acc[0][j]);
+                acc[1][j] = fmaf(x1, ws[j], acc[1][j]);
+            }
         }
         prim::block_sync();
     }
@@ -737,31 +722,28 @@ extern "C" __global__ ROCM_MM_BOUNDS(256) void rocm_mm_bf16_narrow_n(
     rocm_mm_bf16_narrow_n_run(x, w, other, bias_p, y, m, n, k, mode);
 }
 
-#define ROCM_MM_BF16_DEF(NAME, BM, BN, BK, NT, SPLIT, DBUF, GRP, MINW)                         \
-    extern "C" __global__ ROCM_MM_BF16_BOUNDS(NT, MINW) void NAME(                             \
-        const float* x, const u16* w, const float* other, const u8* bias_p, float* y, u32 m,   \
-        u32 n, u32 k, u32 mode, u32 ks) {                                                      \
-        rocm_mm_bf16_run<BM, BN, BK, NT, SPLIT, DBUF, GRP>(x, w, other, bias_p, y, m, n, k,    \
-                                                           mode, ks);                          \
+#define ROCM_MM_HALF_ONE(NAME, BM, BN, BK, NT, SPLIT, DBUF, GRP, MINW, F16)                   \
+    extern "C" __global__ ROCM_MM_BF16_BOUNDS(NT, MINW) void NAME(                            \
+        const float* x, const u16* w, const float* other, const u8* bias_p, float* y, u32 m,  \
+        u32 n, u32 k, u32 mode, u32 ks) {                                                     \
+        rocm_mm_bf16_run<BM, BN, BK, NT, SPLIT, DBUF, GRP, F16>(x, w, other, bias_p, y, m, n, \
+                                                                k, mode, ks);                 \
     }
+#define ROCM_MM_HALF_TILE(BNAME, FNAME, BM, BN, BK, NT, DBUF, GRP, MINW)                      \
+    ROCM_MM_HALF_ONE(BNAME, BM, BN, BK, NT, false, DBUF, GRP, MINW, false)                    \
+    ROCM_MM_HALF_ONE(BNAME##_sk, BM, BN, BK, NT, true, DBUF, GRP, MINW, false)                \
+    ROCM_MM_HALF_ONE(FNAME, BM, BN, BK, NT, false, DBUF, GRP, MINW, true)
 
-ROCM_MM_BF16_DEF(rocm_mm_bf16_r16, 16u, 64u, 128u, 128u, false, false, 0u, 3)
-ROCM_MM_BF16_DEF(rocm_mm_bf16_r16_sk, 16u, 64u, 128u, 128u, true, false, 0u, 3)
-ROCM_MM_BF16_DEF(rocm_mm_bf16_r32, 32u, 64u, 128u, 128u, false, false, 0u, 2)
-ROCM_MM_BF16_DEF(rocm_mm_bf16_r32_sk, 32u, 64u, 128u, 128u, true, false, 0u, 2)
-ROCM_MM_BF16_DEF(rocm_mm_bf16_r64, 64u, 64u, 64u, 128u, false, false, 3u, 4)
-ROCM_MM_BF16_DEF(rocm_mm_bf16_r64_sk, 64u, 64u, 64u, 128u, true, false, 3u, 4)
-ROCM_MM_BF16_DEF(rocm_mm_bf16_r64x128, 64u, 128u, 64u, 256u, false, false, 3u, 4)
-ROCM_MM_BF16_DEF(rocm_mm_bf16_r64x128_sk, 64u, 128u, 64u, 256u, true, false, 3u, 4)
-ROCM_MM_BF16_DEF(rocm_mm_bf16_r64x128_db, 64u, 128u, 64u, 256u, false, true, 1u, 2)
-ROCM_MM_BF16_DEF(rocm_mm_bf16_r64x128_db_sk, 64u, 128u, 64u, 256u, true, true, 1u, 2)
-ROCM_MM_BF16_DEF(rocm_mm_bf16_r128, 128u, 128u, 64u, 256u, false, false, 3u, 4)
-ROCM_MM_BF16_DEF(rocm_mm_bf16_r128_sk, 128u, 128u, 64u, 256u, true, false, 3u, 4)
-ROCM_MM_BF16_DEF(rocm_mm_bf16_r128_db, 128u, 128u, 64u, 256u, false, true, 3u, 2)
-ROCM_MM_BF16_DEF(rocm_mm_bf16_r128_db_sk, 128u, 128u, 64u, 256u, true, true, 3u, 2)
-ROCM_MM_BF16_DEF(rocm_mm_bf16_r128x256, 128u, 256u, 64u, 512u, false, false, 3u, 4)
-ROCM_MM_BF16_DEF(rocm_mm_bf16_r128x256_sk, 128u, 256u, 64u, 512u, true, false, 3u, 4)
-#undef ROCM_MM_BF16_DEF
+ROCM_MM_HALF_TILE(rocm_mm_bf16_r16, rocm_mm_f16_r16, 16u, 64u, 128u, 128u, false, 0u, 3)
+ROCM_MM_HALF_TILE(rocm_mm_bf16_r32, rocm_mm_f16_r32, 32u, 64u, 128u, 128u, false, 0u, 2)
+ROCM_MM_HALF_TILE(rocm_mm_bf16_r64, rocm_mm_f16_r64, 64u, 64u, 64u, 128u, false, 3u, 4)
+ROCM_MM_HALF_TILE(rocm_mm_bf16_r64x128, rocm_mm_f16_r64x128, 64u, 128u, 64u, 256u, false, 3u, 4)
+ROCM_MM_HALF_TILE(rocm_mm_bf16_r64x128_db, rocm_mm_f16_r64x128_db, 64u, 128u, 64u, 256u, true, 1u, 2)
+ROCM_MM_HALF_TILE(rocm_mm_bf16_r128, rocm_mm_f16_r128, 128u, 128u, 64u, 256u, false, 3u, 4)
+ROCM_MM_HALF_TILE(rocm_mm_bf16_r128_db, rocm_mm_f16_r128_db, 128u, 128u, 64u, 256u, true, 3u, 2)
+ROCM_MM_HALF_TILE(rocm_mm_bf16_r128x256, rocm_mm_f16_r128x256, 128u, 256u, 64u, 512u, false, 3u, 4)
+#undef ROCM_MM_HALF_TILE
+#undef ROCM_MM_HALF_ONE
 
 #define ROCM_MM_BLK_DEF(NAME, MX8, BM, BN, NT, SPLIT, Q4_0, MINW)                         \
     extern "C" __global__ ROCM_MM_BF16_BOUNDS(NT, MINW) void NAME(                        \
@@ -770,53 +752,51 @@ ROCM_MM_BF16_DEF(rocm_mm_bf16_r128x256_sk, 128u, 256u, 64u, 512u, true, false, 3
         rocm_mm_blk_run<MX8, BM, BN, NT, SPLIT, Q4_0>(x, w, other, bias_p, y, m, n, k,    \
                                                       mode, ks);                          \
     }
+#define ROCM_MM_BLK_PAIR(NAME, MX8, BM, BN, NT, Q4_0, MINW)                               \
+    ROCM_MM_BLK_DEF(NAME, MX8, BM, BN, NT, false, Q4_0, MINW)                             \
+    ROCM_MM_BLK_DEF(NAME##_sk, MX8, BM, BN, NT, true, Q4_0, MINW)
 
-#define ROCM_MM_INT4_K128_DEF(NAME, BM, SPLIT, Q4_0)                                         \
+#define ROCM_MM_INT4_K128_PAIR(NAME, BM, Q4_0)                                               \
     extern "C" __global__ ROCM_MM_BOUNDS(ROCM_MM_K128_THREADS) void NAME(                    \
         const float* x, const u8* w, const float* other, const u8* bias_p, float* y, u32 m,  \
         u32 n, u32 k, u32 mode, u32 ks) {                                                    \
-        rocm_mm_int4_k128_run<BM, SPLIT, Q4_0>(x, w, other, bias_p, y, m, n, k, mode, ks);   \
+        rocm_mm_int4_k128_run<BM, false, Q4_0>(x, w, other, bias_p, y, m, n, k, mode, ks);   \
+    }                                                                                        \
+    extern "C" __global__ ROCM_MM_BOUNDS(ROCM_MM_K128_THREADS) void NAME##_sk(               \
+        const float* x, const u8* w, const float* other, const u8* bias_p, float* y, u32 m,  \
+        u32 n, u32 k, u32 mode, u32 ks) {                                                    \
+        rocm_mm_int4_k128_run<BM, true, Q4_0>(x, w, other, bias_p, y, m, n, k, mode, ks);    \
     }
 
 // One nibble form: K=128 tiles, then block tiles.
-#define ROCM_MM_INT4_FORM(PRE, Q4_0)                                              \
-    ROCM_MM_INT4_K128_DEF(PRE##_r16, 16u, false, Q4_0)                            \
-    ROCM_MM_INT4_K128_DEF(PRE##_r16_sk, 16u, true, Q4_0)                          \
-    ROCM_MM_INT4_K128_DEF(PRE##_r32, 32u, false, Q4_0)                            \
-    ROCM_MM_INT4_K128_DEF(PRE##_r32_sk, 32u, true, Q4_0)                          \
-    ROCM_MM_BLK_DEF(PRE##_r64, false, 64u, 64u, 128u, false, Q4_0, 4)             \
-    ROCM_MM_BLK_DEF(PRE##_r64_sk, false, 64u, 64u, 128u, true, Q4_0, 4)           \
-    ROCM_MM_BLK_DEF(PRE##_r64x128, false, 64u, 128u, 256u, false, Q4_0, 4)        \
-    ROCM_MM_BLK_DEF(PRE##_r64x128_sk, false, 64u, 128u, 256u, true, Q4_0, 4)      \
-    ROCM_MM_BLK_DEF(PRE##_r128, false, 128u, 128u, 256u, false, Q4_0, 2)          \
-    ROCM_MM_BLK_DEF(PRE##_r128_sk, false, 128u, 128u, 256u, true, Q4_0, 2)
+#define ROCM_MM_INT4_FORM(PRE, Q4_0)                                       \
+    ROCM_MM_INT4_K128_PAIR(PRE##_r16, 16u, Q4_0)                           \
+    ROCM_MM_INT4_K128_PAIR(PRE##_r32, 32u, Q4_0)                           \
+    ROCM_MM_BLK_PAIR(PRE##_r64, false, 64u, 64u, 128u, Q4_0, 4)            \
+    ROCM_MM_BLK_PAIR(PRE##_r64x128, false, 64u, 128u, 256u, Q4_0, 4)       \
+    ROCM_MM_BLK_PAIR(PRE##_r128, false, 128u, 128u, 256u, Q4_0, 2)
 
 ROCM_MM_INT4_FORM(rocm_mm_int4, false)
 ROCM_MM_INT4_FORM(rocm_mm_q4_0, true)
 #undef ROCM_MM_INT4_FORM
-#undef ROCM_MM_INT4_K128_DEF
+#undef ROCM_MM_INT4_K128_PAIR
 
-ROCM_MM_BLK_DEF(rocm_mm_mxfp8_r16, true, 16u, 64u, 128u, false, false, 4)
-ROCM_MM_BLK_DEF(rocm_mm_mxfp8_r16_sk, true, 16u, 64u, 128u, true, false, 4)
-ROCM_MM_BLK_DEF(rocm_mm_mxfp8_r64, true, 64u, 64u, 128u, false, false, 4)
-ROCM_MM_BLK_DEF(rocm_mm_mxfp8_r64_sk, true, 64u, 64u, 128u, true, false, 4)
-ROCM_MM_BLK_DEF(rocm_mm_mxfp8_r64x128, true, 64u, 128u, 256u, false, false, 4)
-ROCM_MM_BLK_DEF(rocm_mm_mxfp8_r64x128_sk, true, 64u, 128u, 256u, true, false, 4)
-ROCM_MM_BLK_DEF(rocm_mm_mxfp8_r128, true, 128u, 128u, 256u, false, false, 2)
-ROCM_MM_BLK_DEF(rocm_mm_mxfp8_r128_sk, true, 128u, 128u, 256u, true, false, 2)
+ROCM_MM_BLK_PAIR(rocm_mm_mxfp8_r16, true, 16u, 64u, 128u, false, 4)
+ROCM_MM_BLK_PAIR(rocm_mm_mxfp8_r64, true, 64u, 64u, 128u, false, 4)
+ROCM_MM_BLK_PAIR(rocm_mm_mxfp8_r64x128, true, 64u, 128u, 256u, false, 4)
+ROCM_MM_BLK_PAIR(rocm_mm_mxfp8_r128, true, 128u, 128u, 256u, false, 2)
+#undef ROCM_MM_BLK_PAIR
 #undef ROCM_MM_BLK_DEF
 
-extern "C" __global__ ROCM_MM_BOUNDS(ROCM_MM_F32_THREADS) void rocm_mm_f32(
-    const float* x, const float* w, const float* other, const u8* bias_p, float* y, u32 m, u32 n,
-    u32 k, u32 mode, u32 ks) {
-    rocm_mm_f32_run<false>(x, w, other, bias_p, y, m, n, k, mode, ks);
-}
-
-extern "C" __global__ ROCM_MM_BOUNDS(ROCM_MM_F32_THREADS) void rocm_mm_f32_sk(
-    const float* x, const float* w, const float* other, const u8* bias_p, float* y, u32 m, u32 n,
-    u32 k, u32 mode, u32 ks) {
-    rocm_mm_f32_run<true>(x, w, other, bias_p, y, m, n, k, mode, ks);
-}
+#define ROCM_MM_F32_DEF(NAME, SPLIT)                                                            \
+    extern "C" __global__ ROCM_MM_BOUNDS(ROCM_MM_F32_THREADS) void NAME(                        \
+        const float* x, const float* w, const float* other, const u8* bias_p, float* y, u32 m,  \
+        u32 n, u32 k, u32 mode, u32 ks) {                                                       \
+        rocm_mm_f32_run<SPLIT>(x, w, other, bias_p, y, m, n, k, mode, ks);                      \
+    }
+ROCM_MM_F32_DEF(rocm_mm_f32, false)
+ROCM_MM_F32_DEF(rocm_mm_f32_sk, true)
+#undef ROCM_MM_F32_DEF
 
 extern "C" __global__ ROCM_MM_RED_BOUNDS void rocm_mm_reduce(
     const float* part, const float* other, const u8* bias_p, float* y, u32 m, u32 n, u32 ks,

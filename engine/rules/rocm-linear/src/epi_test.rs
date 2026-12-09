@@ -2,12 +2,12 @@
 
 use crate::rocm_test::{
     check_epi_gpu, check_epi_scaled, check_trellis_case, fixed_rocm, gpu_env, rdna3_platform,
-    run_close,
+    run_close, with_bias_weight,
 };
 use tessera_gpukit::Platform;
 use tessera_graph::DimName::Rows;
 use tessera_graph::{Act, DType, Dim, Graph, Op, Stage};
-use tessera_lower::form::{BF16_FORM, named};
+use tessera_lower::form::{BF16_FORM, F16_FORM, named};
 use tessera_lower::{Device, Pins, Settings, Shape, Source, explain, lower};
 use tessera_testkit::graphs::{linear, with_stage};
 
@@ -489,5 +489,60 @@ fn rocm_mul1_trellis_parity() {
         ] {
             check_trellis_case((b, sfx, true, 1), dims, m, &mut env);
         }
+    }
+}
+
+#[test]
+fn rocm_f16_parity() {
+    let dev = Device::guess(&Settings::default())
+        .on(rdna3_platform())
+        .pinned(Pins::default().pin("w", F16_FORM));
+    let rows = [Dim::bounded(Rows, 2048)];
+    for (k, n, m, want) in [
+        (1024, 3072, 1, "rocm_mm_f16_r16"),
+        (96, 96, 4, "rocm_mm_f16_r16"),
+        (192, 192, 32, "rocm_mm_f16_r32"),
+        (96, 96, 64, "rocm_mm_f16_r64"),
+        (384, 2048, 128, "rocm_mm_f16_r64x128"),
+        (1024, 4096, 128, "rocm_mm_f16_r64x128_db"),
+        (1024, 1024, 1024, "rocm_mm_f16_r128"),
+    ] {
+        let plan = lower(&linear(&rows, k, n), 0, &[(Rows, m)], &dev).unwrap();
+        let Source::Fixed { entry, .. } = plan.steps[0].kernel.source() else {
+            panic!("fixed source");
+        };
+        assert_eq!(
+            (plan.steps[0].kernel.name(), entry, plan.steps.len()),
+            ("rocm_mm_f16", want, 1)
+        );
+    }
+    let Some(mut env) = gpu_env(77) else {
+        return;
+    };
+    for (k, n, m, act) in [
+        (1024, 256, 1, None),
+        (1024, 1024, 4, Some(Act::Gelu)),
+        (192, 192, 32, None),
+        (96, 96, 64, None),
+        (384, 384, 128, Some(Act::Silu)),
+        (1024, 256, 128, None),
+    ] {
+        let g = match act {
+            Some(Act::Gelu) => with_stage(
+                with_bias_weight(linear(&rows, k, n), "b"),
+                Stage::Act(Act::Gelu),
+                None,
+            ),
+            Some(a) => with_stage(linear(&rows, k, n), Stage::Act(a), None),
+            None => linear(&rows, k, n),
+        };
+        check_epi_gpu(
+            &g,
+            Pins::default().pin("w", F16_FORM),
+            [m, k, n],
+            false,
+            0.99995,
+            &mut env,
+        );
     }
 }
