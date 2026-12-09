@@ -2,15 +2,15 @@
 
 use super::interleave::{Cooldown, Interleave, Work};
 use super::{
-    admit_dual_queue, alloc_batch_drafts, dual_round_basics, initial_dflash_base, open_dual_core,
-    pack_prefill, run_prefill_taps, set_spec_len, step_verified_seq, taps_slice,
+    ChunkTaps, admit_dual_queue, alloc_batch_drafts, hint_prefill_ple, initial_dflash_base,
+    open_dual_core, pack_prefill, run_dflash_chunks, run_prefill_taps, set_spec_len,
+    step_verified_seq, taps_slice,
 };
 use crate::batch_spec::{
     ActiveSeq, Admitted, BatchCore, RoundHost, batch_methods, notify_kept, retire_finished,
     retire_from, verify_rows,
 };
 use crate::spec_len::{BatchSkip, CostModel, DraftAction, SpecLen, StepTiming};
-use crate::spec_loop::span;
 use crate::speculate::{Drafter, TapJob};
 use crate::suffix::SuffixState;
 use std::collections::VecDeque;
@@ -71,6 +71,67 @@ struct DFlashJob {
     avail: usize,
     use_pending: bool,
     gumbel: Option<GumbelKey>,
+}
+
+/// Moves device-staged taps to the host. True when any moved.
+fn spill_stages(
+    active: &mut [DFlashSeq],
+    drafter: &mut Drafter,
+    tap_w: usize,
+) -> Result<bool, Error> {
+    let mut spilled = false;
+    for item in active {
+        if item.skip.staged.is_device() {
+            item.skip.staged.drain_host(drafter.runner_mut(), tap_w)?;
+            drafter.note_stage(item.skip.take_stats());
+            spilled = true;
+        }
+        item.skip.staged.drop_device(drafter.runner_mut())?;
+    }
+    Ok(spilled)
+}
+
+/// Taps of DFlash draft jobs: staged, host or raw rows.
+struct DFlashTaps<'r> {
+    active: &'r mut [DFlashSeq],
+    host: Option<Vec<f32>>,
+    raw: &'r TapsBuf,
+    tap_w: usize,
+    target: &'r dyn tessera_run::Run,
+}
+
+impl ChunkTaps<DFlashJob> for DFlashTaps<'_> {
+    fn tap_job<'b>(&'b self, j: &DFlashJob) -> TapJob<'b> {
+        let tap_w = self.tap_w;
+        let taps = if j.use_pending {
+            let staged = &self.active[j.active_idx].skip.staged;
+            staged.as_in().expect("staged taps")
+        } else if let Some(buf) = &self.host {
+            let lo = j.tap_row_off * tap_w;
+            TapsIn::Host(&buf[lo..lo + j.commit * tap_w])
+        } else {
+            taps_slice(self.raw, j.tap_row_off, j.commit, tap_w)
+        };
+        TapJob {
+            slot: j.slot,
+            anchor: j.anchor,
+            start: j.d_new,
+            ctx_pos: j.d_old,
+            taps,
+            gumbel: j.gumbel,
+        }
+    }
+
+    fn retry(&mut self, drafter: &mut Drafter, rest: &[DFlashJob], e: Error) -> Result<(), Error> {
+        let over = matches!(e, Error::Run(tessera_run::Error::OverBudget { .. }));
+        if !over || !spill_stages(self.active, drafter, self.tap_w)? {
+            return Err(e);
+        }
+        if self.host.is_none() && rest.iter().any(|j| !j.use_pending) {
+            self.host = BatchSkip::host_taps(true, self.raw, None, self.target)?;
+        }
+        Ok(())
+    }
 }
 
 /// Multi-slot continuous-batching DFlash decoder.
@@ -188,22 +249,6 @@ impl<'a> BatchDFlash<'a> {
         let exact = self.exact_reuse().then_some((snaps, 0, peak));
         self.core
             .retire(slot, if self.reuse { history } else { Vec::new() }, exact);
-    }
-
-    fn spill_stages(&mut self) -> Result<bool, Error> {
-        let mut spilled = false;
-        let tap_w = self.tap_width;
-        for item in &mut self.active {
-            if item.skip.staged.is_device() {
-                item.skip
-                    .staged
-                    .drain_host(self.drafter.runner_mut(), tap_w)?;
-                self.drafter.note_stage(item.skip.take_stats());
-                spilled = true;
-            }
-            item.skip.staged.drop_device(self.drafter.runner_mut())?;
-        }
-        Ok(spilled)
     }
 
     fn trim_suffix_drafts(&mut self) -> bool {
@@ -448,35 +493,6 @@ impl<'a> BatchDFlash<'a> {
         )
     }
 
-    fn make_tap_job<'b>(
-        active: &'b [DFlashSeq],
-        tap_w: usize,
-        j: &DFlashJob,
-        hr: Option<&'b [f32]>,
-        raw_taps: &'b TapsBuf,
-    ) -> TapJob<'b> {
-        let taps = if j.use_pending {
-            active[j.active_idx]
-                .skip
-                .staged
-                .as_in()
-                .expect("staged taps")
-        } else if let Some(buf) = hr {
-            let lo = j.tap_row_off * tap_w;
-            TapsIn::Host(&buf[lo..lo + j.commit * tap_w])
-        } else {
-            taps_slice(raw_taps, j.tap_row_off, j.commit, tap_w)
-        };
-        TapJob {
-            slot: j.slot,
-            anchor: j.anchor,
-            start: j.d_new,
-            ctx_pos: j.d_old,
-            taps,
-            gumbel: j.gumbel,
-        }
-    }
-
     fn run_draft_jobs(
         &mut self,
         jobs: Vec<DFlashJob>,
@@ -509,50 +525,15 @@ impl<'a> BatchDFlash<'a> {
             }
         }
         let need_host = !all_dev && jobs.iter().any(|j| !j.use_pending);
-        let mut host_raw =
-            BatchSkip::host_taps(need_host, raw_taps, cached_host, self.core.target.runner())?;
-        let max_rows = self.draft_ctx.max(self.drafter.slots() * self.block);
-        let (mut raw, mut i) = (Vec::with_capacity(jobs.len()), 0usize);
-        while i < jobs.len() {
-            let (mut end, mut rows) = (i, 0usize);
-            while end < jobs.len() {
-                let n = jobs[end].d_new - jobs[end].d_old;
-                if end > i && rows + n > max_rows {
-                    break;
-                }
-                rows += n;
-                end += 1;
-            }
-            let keys: Vec<_> = jobs[i..end].iter().map(|j| j.gumbel).collect();
-            let wants = self.drafter.draft_wants_for(
-                keys.iter().any(Option::is_some),
-                keys.iter().any(Option::is_none),
-            );
-            let outs = loop {
-                let tap_jobs: Vec<_> = jobs[i..end]
-                    .iter()
-                    .map(|j| {
-                        Self::make_tap_job(&self.active, tap_w, j, host_raw.as_deref(), raw_taps)
-                    })
-                    .collect();
-                match self.drafter.run_taps_batch(&tap_jobs, wants) {
-                    Ok(outs) => break outs,
-                    Err(e @ Error::Run(tessera_run::Error::OverBudget { .. })) => {
-                        drop(tap_jobs);
-                        if !self.spill_stages()? {
-                            return Err(e);
-                        }
-                        if host_raw.is_none() && jobs[i..].iter().any(|j| !j.use_pending) {
-                            let r = self.core.target.runner();
-                            host_raw = BatchSkip::host_taps(true, raw_taps, None, r)?;
-                        }
-                    }
-                    Err(e) => return Err(e),
-                }
-            };
-            raw.extend(self.drafter.read_draft_coupled(&outs, &keys)?);
-            i = end;
-        }
+        let target = self.core.target.runner();
+        let mut taps = DFlashTaps {
+            host: BatchSkip::host_taps(need_host, raw_taps, cached_host, target)?,
+            active: &mut self.active,
+            raw: raw_taps,
+            tap_w,
+            target,
+        };
+        let raw = run_dflash_chunks(self.drafter, (self.draft_ctx, self.block), &jobs, &mut taps)?;
         for job in &jobs {
             self.active[job.active_idx]
                 .skip
@@ -663,22 +644,12 @@ impl<'a> BatchDFlash<'a> {
             |s| &s.request.tokens,
         );
         self.ensure_pages(&rows)?;
-        if self.core.target.has_ple() && packed.len() == 1 && self.prefilling.is_empty() {
-            let s = &packed[0];
-            let end = s.pos0 + s.len;
-            let rem = s.seq.request.tokens.len().saturating_sub(end);
-            if rem > 0 {
-                let take = rem.min(self.core.prefill_chunk);
-                let mut next = Vec::with_capacity(take);
-                span(
-                    &mut next,
-                    s.seq.slot,
-                    end,
-                    s.seq.request.tokens[end..end + take].iter().copied(),
-                );
-                self.core.target.hint_next_ple(next);
-            }
-        }
+        hint_prefill_ple(
+            self.core.target,
+            (&packed, !self.prefilling.is_empty()),
+            self.core.prefill_chunk,
+            |s| (s.slot, &s.request.tokens),
+        );
         let need_taps = packed.iter().any(|s| {
             let end = s.pos0 + s.len;
             end == s.seq.request.tokens.len()
@@ -722,7 +693,11 @@ impl<'a> BatchDFlash<'a> {
                         match r {
                             Ok(()) => break,
                             Err(Error::Run(tessera_run::Error::OverBudget { .. }))
-                                if self.spill_stages()? => {}
+                                if spill_stages(
+                                    &mut self.active,
+                                    self.drafter,
+                                    self.tap_width,
+                                )? => {}
                             Err(e) => return Err(e),
                         }
                     }
@@ -790,10 +765,9 @@ impl<'a> BatchDFlash<'a> {
             Vec::with_capacity(s_count);
         for (i, &(off, k)) in spans.iter().enumerate() {
             let item = &mut self.active[i];
-            let old_anchor = item.seq.anchor;
             let (lp, df_k) = (item.last_lp.as_deref(), item.seq.suffix.draft_k(k));
             let observe_spec = lp.is_some() || item.spec.allow_zero();
-            let (old_start, accepted, fin) = step_verified_seq(
+            let v = step_verified_seq(
                 &mut self.core,
                 &mut self.adaptive,
                 (&mut item.seq, &mut item.rates, &mut item.spec),
@@ -802,11 +776,11 @@ impl<'a> BatchDFlash<'a> {
                 &mut keep,
                 (ranked, observe_spec, lp),
             );
-            item.peak_rows = item.peak_rows.max(old_start + 1 + k);
-            if fin {
+            item.peak_rows = item.peak_rows.max(v.old_start + 1 + k);
+            if v.fin {
                 finished[i] = true;
             } else {
-                verified.push((i, off, old_start, old_anchor, accepted, df_k));
+                verified.push((i, off, v.old_start, v.old_anchor, v.accepted, df_k));
             }
         }
         self.core.target.commit_rows(&keep)?;
@@ -883,7 +857,7 @@ impl<'a> BatchDFlash<'a> {
 batch_methods!(BatchDFlash, reuse);
 
 impl<'a> RoundHost<'a> for BatchDFlash<'a> {
-    dual_round_basics!();
+    crate::dual_round_basics!();
     fn admit_local(&mut self) -> Vec<Admitted> {
         if self.active.iter().any(|s| s.seq.cancelled) {
             return Vec::new();

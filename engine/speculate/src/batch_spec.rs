@@ -4,15 +4,15 @@ use crate::batch_dual::{BatchDfSeq, DualPeer};
 use crate::draft_vocab::DraftVocabState;
 use crate::dual::DualState;
 use crate::mtp_draft::MtpDrafter;
-use crate::spec_len::{CostModel, SpecLen, SpecStats};
+use crate::spec_len::{CostModel, SpecLen};
 use crate::spec_loop::{FNV_SEED, fnv_u32, span};
 use crate::suffix::{SuffixCfg, SuffixState};
 use std::collections::VecDeque;
-use tessera_engine_hooks::sample::{Sampler, Target, accept, commit_tokens};
+use tessera_engine_hooks::sample::{Sampler, commit_tokens};
 use tessera_engine_hooks::{
-    EXACT_TAIL_SPLIT, Error, Event, ExactAdopt, Hooks, Kept, Pick, Reason, Request, Row, Sink,
-    SlicedPrefill, SlotSnaps, TapsBuf, TapsIn, TokenLogprob, VerifyOut, VerifyRows, coalesce_len,
-    replay_mtp_admit, split_len,
+    EXACT_TAIL_SPLIT, Error, ExactAdopt, Hooks, Kept, Pick, Reason, Request, Row, Sink,
+    SlicedPrefill, SlotSnaps, TapsBuf, TapsIn, TokenLogprob, coalesce_len, replay_mtp_admit,
+    split_len,
 };
 use tessera_engine_settings::metrics::LoadGauge;
 use tessera_lower::Wants;
@@ -34,9 +34,11 @@ mod preempt;
 pub(crate) mod tuned;
 #[cfg(test)]
 mod tuned_test;
+mod verified;
 mod wire;
 use preempt::{PausedActive, PausedPrefill, ResumeState};
 pub use tessera_engine_hooks::{notify_kept, queue_request};
+pub use verified::{KeepRule, Verified};
 pub use wire::{RoundHost, drive_follow, drive_step};
 
 /// Boundary checkpoints and peak rows of a kept tail.
@@ -275,59 +277,6 @@ pub struct ActiveSeq {
 }
 
 impl ActiveSeq {
-    /// Applies target verify outputs, emitting tokens and returning finish status.
-    pub fn apply_verify(
-        &mut self,
-        k: usize,
-        off: usize,
-        out: &mut VerifyOut,
-        max_ctx: usize,
-        hash: &mut u32,
-    ) -> (usize, Vec<u32>, Option<Reason>, usize) {
-        let (accepted, bonus, lps) = match out.rows(off, !self.request.fast_greedy()) {
-            VerifyRows::Ids(ids) => {
-                let (a, b) = accept(&self.drafts[..k], Target::Ids(&ids[..1 + k]));
-                (a, b, Vec::new())
-            }
-            VerifyRows::Drawn(drawn) => {
-                // The same uniforms the host verify draws.
-                let units: Vec<f32> = (0..=k).map(|_| self.sampler.unit()).collect();
-                let drawn: Option<Vec<_>> = drawn[..=k].iter().copied().collect();
-                let rows = drawn.expect("each verify row draws");
-                let (a, b) = accept(&self.drafts[..k], Target::Held(&rows, &units));
-                (a, b, Vec::new())
-            }
-            VerifyRows::Logits(logits, vocab) => self.sampler.verify_lps(
-                &self.drafts[..k],
-                &mut logits[..(1 + k) * vocab],
-                vocab,
-                &[],
-                0,
-                self.request.logprobs,
-            ),
-        };
-        self.drafts[..k].iter().for_each(|&d| fnv_u32(hash, d));
-        fnv_u32(hash, accepted as u32);
-        fnv_u32(hash, bonus);
-        let commit = 1 + accepted;
-        let mut committed = Vec::with_capacity(commit);
-        committed.extend_from_slice(&self.drafts[..accepted]);
-        committed.push(bonus);
-        self.start += commit;
-        self.anchor = bonus;
-        self.drafts.clear();
-        if k > 0
-            && !self.cancelled
-            && let Some(cb) = &mut self.sink
-            && !SpecStats::emit(k, accepted, cb)
-        {
-            self.cancelled = true;
-            let _ = cb(Event::Done(Reason::Stop));
-        }
-        let (done, sent) = self.commit_lps(&committed, &lps, max_ctx);
-        (accepted, committed, done, sent)
-    }
-
     /// Sends tokens and logprobs, returning any stop and delivered count.
     pub(crate) fn commit_lps(
         &mut self,
@@ -374,6 +323,33 @@ pub(crate) struct DraftJob {
     pub(crate) committed: Vec<u32>,
     pub(crate) tap_row_off: usize,
     pub(crate) avail: usize,
+}
+
+/// MTP rows to write: index, row offset, start, tokens.
+pub(crate) type MtpEnd = (usize, usize, u32, Vec<u32>);
+
+/// Verified slots of one MTP round, sorted by next step.
+pub(crate) struct MtpRound {
+    pub(crate) jobs: Vec<DraftJob>,
+    pub(crate) finished: Vec<bool>,
+    pub(crate) keep: Vec<bool>,
+    pub(crate) ends: Vec<MtpEnd>,
+    pub(crate) flush: Vec<MtpEnd>,
+    /// Idle slots write MTP rows now, not only on reuse.
+    pub(crate) flush_idle: bool,
+}
+
+impl MtpRound {
+    pub(crate) fn new(slots: usize, rows: usize, flush_idle: bool) -> Self {
+        Self {
+            jobs: Vec::with_capacity(slots),
+            finished: vec![false; slots],
+            keep: vec![false; rows],
+            ends: Vec::new(),
+            flush: Vec::new(),
+            flush_idle,
+        }
+    }
 }
 
 /// Newly admitted session synchronized across ranks.
@@ -806,65 +782,79 @@ impl BatchMtp<'_> {
                 Err(e) => return Err(e),
             }
         };
-        let (s_count, held) = (self.active.len(), self.load_on());
+        let held = self.load_on();
         let drafted = spans.iter().any(|&(_, k)| k > 0);
         let peek = self.exact() || (self.core.target.stateful() && drafted);
         let (mut out, raw_taps) = self.step_verify_batch(&rows, &picks, peek)?;
-        let dual_info = self.dual.as_ref().map(|p| (p.d_width, p.block));
-        let ranked = self.core.target.rank().is_some();
-        let mut jobs: Vec<DraftJob> = Vec::with_capacity(s_count);
-        let mut finished: Vec<bool> = vec![false; s_count];
-        let mut keep = vec![false; rows.len()];
-        let mut ends = Vec::new();
+        let rule = KeepRule::mtp(self.core.target.rank().is_some(), self.exact());
+        let mut round = MtpRound::new(self.active.len(), rows.len(), false);
         for (i, &(off, k)) in spans.iter().enumerate() {
-            let (old_start, prev_emitted) = (self.active[i].start as u32, self.active[i].emitted);
-            let (accepted, mut committed, done, sent) = self.active[i].apply_verify(
-                k,
-                off,
-                &mut out,
-                self.core.max_ctx,
-                &mut self.core.hash,
-            );
             let seq = &mut self.active[i];
+            let ctx = (self.core.max_ctx, &mut self.core.hash);
+            let v = seq.verified((off, k), &mut out, ctx, rule);
             if k > 0 {
-                let (mk, ma) = seq.suffix.observe(k, accepted);
+                let (mk, ma) = seq.suffix.observe(k, v.accepted);
                 let lp = (mk > 0 && !seq.draft_lps.is_empty()).then_some(seq.draft_lps.as_slice());
                 seq.spec.observe_held(mk, ma, lp, held);
                 seq.draft_lps.clear();
             }
-            seq.draft_vocab.observe(&committed);
-            let fin = done.is_some() || (!ranked && seq.cancelled);
-            let floor = usize::from(!peek).max(usize::from(ranked) * (seq.emitted - prev_emitted));
-            let keep_n = if fin { sent.max(floor) } else { 1 + accepted };
-            keep[off..off + keep_n].fill(true);
-            seq.history.extend_from_slice(&committed);
-            if fin {
-                finished[i] = true;
-                seq.history.truncate(old_start as usize + keep_n + 1);
-                committed.truncate(keep_n);
-                ends.push((i, off, old_start, committed));
-                continue;
-            }
-            let avail = self.depth.min(seq.room(self.core.max_ctx));
-            if avail > 0 {
-                jobs.push(DraftJob {
-                    active_idx: i,
-                    slot: seq.slot,
-                    old_start,
-                    new_start: seq.start,
-                    committed,
-                    tap_row_off: off,
-                    avail,
-                });
-            } else {
-                ends.push((i, off, old_start, committed));
-            }
+            self.route_verified(i, v, true, &mut round);
         }
+        self.finish_round(round, (mark, peek), raw_taps, (rows.len(), spans.len()))
+    }
+
+    /// Sorts verified slot `i`: finished, drafting, or MTP rows only.
+    fn route_verified(&mut self, i: usize, mut v: Verified, can_spec: bool, round: &mut MtpRound) {
+        let seq = &mut self.active[i];
+        seq.draft_vocab.observe(&v.committed);
+        v.mark(&mut round.keep);
+        let (off, old_start) = (v.off, v.old_start as u32);
+        let avail = self.depth.min(seq.room(self.core.max_ctx));
+        if v.fin {
+            round.finished[i] = true;
+            v.committed.truncate(v.keep_n);
+            round.ends.push((i, off, old_start, v.committed));
+        } else if can_spec && avail > 0 {
+            round.jobs.push(DraftJob {
+                active_idx: i,
+                slot: seq.slot,
+                old_start,
+                new_start: seq.start,
+                committed: v.committed,
+                tap_row_off: off,
+                avail,
+            });
+        } else if round.flush_idle {
+            round.flush.push((i, off, old_start, v.committed));
+        } else {
+            round.ends.push((i, off, old_start, v.committed));
+        }
+    }
+
+    /// Commits kept rows, writes MTP rows, drafts survivors, and retires.
+    fn finish_round(
+        &mut self,
+        round: MtpRound,
+        (mark, peek): (depth::Mark, bool),
+        raw_taps: TapsBuf,
+        (rows, streams): (usize, usize),
+    ) -> Result<(), Error> {
+        let MtpRound {
+            mut jobs,
+            finished,
+            keep,
+            ends,
+            flush,
+            ..
+        } = round;
         if peek {
             self.core.target.commit_rows(&keep)?;
         }
         let verify_ms = mark.0.elapsed().as_secs_f64() * 1e3;
         self.write_ends(ends, &raw_taps)?;
+        if !flush.is_empty() {
+            self.flush_mtp_active(&flush, &raw_taps)?;
+        }
         let survivors = finished.iter().filter(|&&f| !f).count();
         let flight = mode::Flight {
             active: survivors,
@@ -872,17 +862,17 @@ impl BatchMtp<'_> {
         };
         let (depths, hold) = self.depths_for(&jobs);
         let promote = jobs.len() == 1
-            && dual_info.is_some_and(|(_, block)| {
+            && self.dual.as_ref().is_some_and(|p| {
                 let seq = &self.active[jobs[0].active_idx];
                 let left = seq.request.max_tokens.saturating_sub(seq.emitted);
-                seq.start + block <= self.core.max_ctx && self.mode.promote(flight, left)
+                seq.start + p.block <= self.core.max_ctx && self.mode.promote(flight, left)
             });
         let mut draft_ms = None;
         let mut drafted_depths = depths.clone();
         let mut kept_any = false;
         if promote {
             let job = jobs.remove(0);
-            let (d_all, m_all) = self.split_dual_taps(raw_taps, rows.len())?;
+            let (d_all, m_all) = self.split_dual_taps(raw_taps, rows)?;
             let peer = self.dual.as_ref().expect("dual peer");
             let seq = &mut self.active[job.active_idx];
             peer.push_rows(
@@ -894,14 +884,14 @@ impl BatchMtp<'_> {
             self.promote_solo(job, &m_all)?;
         } else if !jobs.is_empty() {
             let (dms, exec_d, kept) =
-                self.draft_surviving(&jobs, &raw_taps, rows.len(), survivors, &depths, hold)?;
+                self.draft_surviving(&jobs, &raw_taps, rows, survivors, &depths, hold)?;
             draft_ms = Some(dms);
             drafted_depths = exec_d;
             kept_any = kept;
         }
         self.time_split_round(
             mark,
-            (verify_ms, rows.len(), spans.len(), peek),
+            (verify_ms, rows, streams, peek),
             &drafted_depths,
             kept_any,
             draft_ms,

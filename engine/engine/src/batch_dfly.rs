@@ -8,8 +8,8 @@ use tessera_engine_hooks::{Error, Hooks, Request, Row};
 use tessera_lower::Wants;
 use tessera_speculate::dfly_host::{
     ActiveSeq, Admitted, BatchCore, DualCfg, RoundHost, Work, admit_dual_queue, dual_ensure_pages,
-    dual_ensure_slot_pages, notify_kept, pack_prefill, record_round_timing, retire_finished,
-    retire_from, run_prefill_taps, step_verified_seq, taps_slice, verify_rows,
+    dual_ensure_slot_pages, hint_prefill_ple, notify_kept, pack_prefill, record_round_timing,
+    retire_finished, retire_from, run_prefill_taps, step_verified_seq, taps_slice, verify_rows,
 };
 use tessera_speculate::{CostModel, DflyDrafter, SpecLen};
 use tessera_speculate_core::adaptive::{ModeTokens, SlotRates};
@@ -187,22 +187,12 @@ impl<'a> BatchDfly<'a> {
                 self.ensure_slot_pages(s.seq.slot, need)?;
             }
         }
-        if self.core.target.has_ple() && packed.len() == 1 && self.prefilling.is_empty() {
-            let s = &packed[0];
-            let end = s.pos0 + s.len;
-            let rem = s.seq.request.tokens.len().saturating_sub(end);
-            if rem > 0 {
-                let take = rem.min(self.core.prefill_chunk);
-                let next_rows: Vec<Row> = (end..end + take)
-                    .map(|pos| Row {
-                        slot: s.seq.slot,
-                        position: pos as u32,
-                        token: s.seq.request.tokens[pos],
-                    })
-                    .collect();
-                self.core.target.hint_next_ple(next_rows);
-            }
-        }
+        hint_prefill_ple(
+            self.core.target,
+            (&packed, !self.prefilling.is_empty()),
+            self.core.prefill_chunk,
+            |s| (s.slot, &s.request.tokens),
+        );
         let finals = packed
             .iter()
             .filter(|s| s.pos0 + s.len == s.seq.request.tokens.len());
@@ -331,7 +321,7 @@ impl<'a> BatchDfly<'a> {
         let mut keep = vec![false; rows.len()];
         for (i, &(off, k)) in spans.iter().enumerate() {
             let item = &mut self.active[i];
-            let (old_start, accepted, fin) = step_verified_seq(
+            let v = step_verified_seq(
                 &mut self.core,
                 &mut self.cfg.adaptive,
                 (&mut item.seq, &mut item.rates, &mut item.spec),
@@ -340,6 +330,7 @@ impl<'a> BatchDfly<'a> {
                 &mut keep,
                 (ranked, true, None),
             );
+            let (old_start, accepted, fin) = (v.old_start, v.accepted, v.fin);
             DFLY_ROUNDS.add(1);
             DFLY_DRAFTED.add(k as u64);
             DFLY_ACCEPTED.add(accepted as u64);
@@ -407,22 +398,7 @@ impl<'a> BatchDfly<'a> {
 tessera_speculate::batch_methods!(BatchDfly, reuse);
 
 impl<'a> RoundHost<'a> for BatchDfly<'a> {
-    fn core(&mut self) -> &mut BatchCore<'a> {
-        &mut self.core
-    }
-    /// Returns active and waiting request counts.
-    fn counts(&self) -> (usize, usize) {
-        let running = self.active.len() + self.prefilling.len();
-        let waiting = self.core.waiting.len();
-        (running, waiting)
-    }
-    fn collect_cancelled(&self) -> Vec<u32> {
-        self.active
-            .iter()
-            .filter(|s| s.seq.cancelled)
-            .map(|s| s.seq.slot)
-            .collect()
-    }
+    tessera_speculate::dual_round_basics!();
     fn admit_local(&mut self) -> Vec<Admitted> {
         if self.active.iter().any(|s| s.seq.cancelled) {
             return Vec::new();

@@ -1,5 +1,5 @@
 use super::interleave::{Cooldown, Interleave};
-use crate::batch_spec::{ActiveSeq, Admitted, BatchCore};
+use crate::batch_spec::{ActiveSeq, Admitted, BatchCore, KeepRule, Verified};
 use crate::mtp_draft::MtpDrafter;
 use crate::spec_len::{CostModel, SpecLen};
 use tessera_engine_hooks::{
@@ -252,40 +252,52 @@ pub fn admit_dual_queue<T: Default>(
     out
 }
 
+/// Verifies one DFlash or DFly slot and marks kept rows.
 pub fn step_verified_seq(
     core: &mut BatchCore<'_>,
     adaptive: &mut BatchAdaptive,
     (seq, rates, spec): (&mut ActiveSeq, &mut SlotRates, &mut SpecLen),
-    (off, k): (usize, usize),
+    span: (usize, usize),
     out: &mut VerifyOut,
     keep: &mut [bool],
     (ranked, observe_spec, last_lp): (bool, bool, Option<&[f32]>),
-) -> (usize, usize, bool) {
-    let (old_start, old_anchor, prev_emitted) = (seq.start, seq.anchor, seq.emitted);
-    let (accepted, committed, done, _) =
-        seq.apply_verify(k, off, out, core.max_ctx, &mut core.hash);
-    let fin = done.is_some() || (!ranked && seq.cancelled);
-    let keep_n = 1 + if fin {
-        (seq.emitted - prev_emitted).min(accepted)
-    } else {
-        accepted
-    };
-    keep[off..off + keep_n].fill(true);
-    seq.history.push(old_anchor);
-    seq.history.extend_from_slice(&committed[..keep_n - 1]);
-    if k > 0 {
-        let (dk, da) = seq.suffix.observe(k, accepted);
-        if dk > 0 {
-            adaptive.observe(rates, dk, da);
-            if observe_spec {
-                spec.observe(dk, da, last_lp);
-            }
-        }
+) -> Verified {
+    let rule = KeepRule::taken(ranked);
+    let v = seq.verified(span, out, (core.max_ctx, &mut core.hash), rule);
+    v.mark(keep);
+    let tally = (span.1, v.accepted);
+    observe_verified(
+        adaptive,
+        (seq, rates, spec),
+        tally,
+        (observe_spec, last_lp),
+        &v.committed,
+    );
+    v
+}
+
+/// Feeds one verified round to the draft trackers.
+pub(crate) fn observe_verified(
+    adaptive: &mut BatchAdaptive,
+    (seq, rates, spec): (&mut ActiveSeq, &mut SlotRates, &mut SpecLen),
+    (n, acc): (usize, usize),
+    (observe_spec, last_lp): (bool, Option<&[f32]>),
+    committed: &[u32],
+) -> (usize, usize) {
+    let (dk, da) = if n > 0 {
+        seq.suffix.observe(n, acc)
     } else {
         seq.suffix.reset_round();
+        (0, 0)
+    };
+    if dk > 0 {
+        adaptive.observe(rates, dk, da);
+        if observe_spec {
+            spec.observe(dk, da, last_lp);
+        }
     }
-    rates.scan(adaptive.tokens(), &committed);
-    (old_start, accepted, fin)
+    rates.scan(adaptive.tokens(), committed);
+    (dk, da)
 }
 
 pub struct DualCfg {
@@ -346,9 +358,11 @@ pub fn record_round_timing(
     }
 }
 
+/// `RoundHost` basics for hosts with `core`, `active` and `prefilling`.
+#[macro_export]
 macro_rules! dual_round_basics {
     () => {
-        fn core(&mut self) -> &mut crate::batch_spec::BatchCore<'a> {
+        fn core(&mut self) -> &mut $crate::dfly_host::BatchCore<'a> {
             &mut self.core
         }
         fn counts(&self) -> (usize, usize) {
@@ -366,4 +380,3 @@ macro_rules! dual_round_basics {
         }
     };
 }
-pub(crate) use dual_round_basics;

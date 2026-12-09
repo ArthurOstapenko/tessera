@@ -1,10 +1,11 @@
 //! Guided prefill, fast-forwarding verify, and DFlash tap sync.
 
 use super::{BatchDFlash, DFlashJob, DFlashPrefill};
-use crate::batch_spec::ActiveSeq;
+use crate::batch_dual::observe_verified;
 use crate::batch_spec::guided::{
-    emit_guided_verify, guided_slots, long_queue_rows, run_guided_target, settle_guided_anchor,
+    guided_slots, long_queue_rows, run_guided_target, settle_guided_anchor,
 };
+use crate::batch_spec::{ActiveSeq, KeepRule};
 use crate::spec_len::DraftAction;
 use crate::spec_loop::span;
 use std::time::Instant;
@@ -284,55 +285,28 @@ impl BatchDFlash<'_> {
         let mut run = run_guided_target(self.core.target, &batch, all_greedy, peek)?;
         let (ranked, rank) = (self.core.target.rank().is_some(), self.core.target.rank());
         let (mut jobs, mut finished) = (Vec::with_capacity(s_count), vec![false; s_count]);
-        let (mut keep, mut cached_host, mut p_off) = (vec![false; batch.rows.len()], None, 0usize);
-        for (i, ((&(off, k), gv), &p_cnt)) in batch
-            .spans
-            .iter()
-            .zip(&batch.plans)
-            .zip(&batch.pick_counts)
-            .enumerate()
-        {
-            let s = &self.active[i].seq;
-            let (old_start, old_anchor, prev_emitted) = (s.start, s.anchor, s.emitted);
-            let dec = run.decode(&mut self.active[i].seq, gv, (off, k), (p_off, p_cnt));
-            p_off += p_cnt;
-            let (accepted, commit) = (dec.0, 1 + dec.0);
-            let (committed, done, _) = emit_guided_verify(
-                &mut self.active[i].seq,
-                gv,
-                dec,
-                (max_ctx, true),
-                &mut self.core.hash,
+        let (mut keep, mut cached_host) = (vec![false; batch.rows.len()], None);
+        let rule = KeepRule::taken(ranked);
+        for (i, gv) in batch.plans.iter().enumerate() {
+            let item = &mut self.active[i];
+            let ctx = (max_ctx, true, &mut self.core.hash);
+            let v = run.verified((&batch, i), &mut item.seq, ctx, rule);
+            let (off, k, old_start, old_anchor) = (v.off, v.k, v.old_start, v.old_anchor);
+            let (fin, commit, committed) = (v.fin, 1 + v.accepted, &v.committed);
+            v.mark(&mut keep);
+            let tally = (gv.plan.spec_count(), gv.plan.spec_accepted(v.accepted));
+            let lp = item.last_lp.as_deref();
+            let observe = lp.is_some() || item.spec.allow_zero();
+            let trackers = (&mut item.seq, &mut item.rates, &mut item.spec);
+            let (df_k, df_acc) = observe_verified(
+                &mut self.adaptive,
+                trackers,
+                tally,
+                (observe, lp),
+                committed,
             );
-            let (spec_n, spec_acc) = (gv.plan.spec_count(), gv.plan.spec_accepted(accepted));
-            let (fin, slot, df_k, df_acc) = {
-                let item = &mut self.active[i];
-                let (df_k, df_acc) = if spec_n > 0 {
-                    item.seq.suffix.observe(spec_n, spec_acc)
-                } else {
-                    item.seq.suffix.reset_round();
-                    (0, 0)
-                };
-                if df_k > 0 {
-                    let lp = item.last_lp.as_deref();
-                    self.adaptive.observe(&mut item.rates, df_k, df_acc);
-                    if lp.is_some() || item.spec.allow_zero() {
-                        item.spec.observe(df_k, df_acc, lp);
-                    }
-                }
-                item.rates.scan(self.adaptive.tokens(), &committed);
-                let fin = done.is_some() || (!ranked && item.seq.cancelled);
-                let keep_n = 1 + if fin {
-                    (gv.fixed + (item.seq.emitted - prev_emitted)).min(accepted)
-                } else {
-                    accepted
-                };
-                keep[off..off + keep_n].fill(true);
-                item.seq.history.push(old_anchor);
-                item.seq.history.extend_from_slice(&committed[..keep_n - 1]);
-                item.peak_rows = item.peak_rows.max(old_start + 1 + k);
-                (fin, item.seq.slot, df_k, df_acc)
-            };
+            item.peak_rows = item.peak_rows.max(old_start + 1 + k);
+            let slot = item.seq.slot;
             if fin {
                 finished[i] = true;
                 continue;
@@ -341,7 +315,7 @@ impl BatchDFlash<'_> {
                 if df_k > 0 && !gv.plan.forced.iter().any(|&f| f) {
                     self.drafter
                         .ttt
-                        .observe_batch(slot, old_anchor, &committed, df_k, None, rank);
+                        .observe_batch(slot, old_anchor, committed, df_k, None, rank);
                 } else {
                     self.drafter.ttt.clear_cached([slot]);
                 }

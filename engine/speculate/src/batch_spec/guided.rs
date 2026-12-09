@@ -1,19 +1,16 @@
 //! Shared guided verify helpers and guided `BatchMtp` paths.
 
-use super::{ActiveSeq, BatchMtp, DraftJob, PrefillSeq, retire_finished};
+use super::verified::{Decoded, commit_of};
+use super::{ActiveSeq, BatchMtp, KeepRule, MtpEnd, MtpRound, PrefillSeq, Verified};
 use crate::batch_dual::taps_slice;
 use crate::draft_vocab::DraftVocabState;
 use crate::mtp_draft::MtpSpan;
-use crate::spec_len::SpecStats;
 use crate::spec_loop::{fnv_u32, span};
 use tessera_engine_hooks::sample::{Sampler, Target, accept};
-use tessera_engine_hooks::{
-    Error, Event, Hooks, Reason, Request, Row, Sink, TapsBuf, TokenLogprob,
-};
+use tessera_engine_hooks::{Error, Hooks, Reason, Request, Row, Sink, TapsBuf, TokenLogprob};
 use tessera_lower::Wants;
 use tessera_speculate_core::guided::{
-    EmitCtx, GuidedBatch, GuidedSeq, GuidedSlot, GuidedVerify, chunk_ranges, finish_guided_step,
-    pack_guided_batch,
+    EmitCtx, GuidedBatch, GuidedSeq, GuidedSlot, GuidedVerify, chunk_ranges, pack_guided_batch,
 };
 
 pub(crate) use tessera_speculate_core::guided::settle_admitted;
@@ -26,17 +23,35 @@ pub(crate) struct GuidedRun {
     picked_logits: Vec<f32>,
     vocab: usize,
     pub(crate) raw_taps: TapsBuf,
+    p_off: usize,
 }
 
 impl GuidedRun {
+    /// Verifies slot `i` of `batch`. Call in slot order.
+    pub(crate) fn verified(
+        &mut self,
+        (batch, i): (&GuidedBatch, usize),
+        seq: &mut ActiveSeq,
+        (max_ctx, emit_spec, hash): (usize, bool, &mut u32),
+        rule: KeepRule,
+    ) -> Verified {
+        let (span, gv, p_cnt) = (batch.spans[i], &batch.plans[i], batch.pick_counts[i]);
+        let dec = self.decode(seq, gv, span, (self.p_off, p_cnt));
+        self.p_off += p_cnt;
+        let committed = commit_of(&gv.plan.tokens, (dec.0, dec.1), hash);
+        let spec_n = usize::from(emit_spec) * gv.plan.spec_count();
+        let spec = (spec_n, gv.plan.spec_accepted(dec.0));
+        seq.settle(span, (dec, committed), (spec, Some(gv)), (max_ctx, rule))
+    }
+
     /// Decodes accepted count, bonus token, and logprobs for one slot.
-    pub(crate) fn decode(
+    fn decode(
         &mut self,
         seq: &mut ActiveSeq,
         gv: &GuidedVerify,
         (off, k): (usize, usize),
         (p_off, p_cnt): (usize, usize),
-    ) -> (usize, u32, Vec<Option<TokenLogprob>>) {
+    ) -> Decoded {
         if self.full_diag {
             let mut post = self.picked_ids[off..off + k + 1].to_vec();
             gv.plan.apply_forced(&mut post);
@@ -133,55 +148,8 @@ pub(crate) fn run_guided_target(
         picked_logits,
         vocab,
         raw_taps,
+        p_off: 0,
     })
-}
-
-/// Emits one verified guided or unguided slot and updates state.
-pub(crate) fn emit_guided_verify(
-    seq: &mut ActiveSeq,
-    gv: &GuidedVerify,
-    (accepted, bonus, lps): (usize, u32, Vec<Option<TokenLogprob>>),
-    (max_ctx, emit_spec): (usize, bool),
-    hash: &mut u32,
-) -> (Vec<u32>, Option<Reason>, usize) {
-    for &d in &gv.plan.tokens {
-        fnv_u32(hash, d);
-    }
-    fnv_u32(hash, accepted as u32);
-    fnv_u32(hash, bonus);
-    let commit = 1 + accepted;
-    let mut committed = Vec::with_capacity(commit);
-    committed.extend_from_slice(&gv.plan.tokens[..accepted]);
-    committed.push(bonus);
-    (seq.start, seq.anchor) = (seq.start + commit, bonus);
-    seq.drafts.clear();
-    let spec_n = gv.plan.spec_count();
-    if emit_spec
-        && spec_n > 0
-        && !seq.cancelled
-        && let Some(cb) = &mut seq.sink
-        && !SpecStats::emit(spec_n, gv.plan.spec_accepted(accepted), cb)
-    {
-        seq.cancelled = true;
-        let _ = cb(Event::Done(Reason::Stop));
-    }
-    let (done, sent) = if let Some(mut g) = seq.guided.take() {
-        let mut ctx = EmitCtx {
-            request: &seq.request,
-            emitted: &mut seq.emitted,
-            cancelled: &mut seq.cancelled,
-            sink: &mut seq.sink,
-            sampler: &mut seq.sampler,
-        };
-        let res = finish_guided_step(
-            &mut g, gv, accepted, bonus, lps, seq.start, max_ctx, &mut ctx,
-        );
-        seq.guided = Some(g);
-        res
-    } else {
-        seq.commit_lps(&committed, &lps, max_ctx)
-    };
-    (committed, done, sent)
 }
 
 /// Emits prefill anchor through `guided` and settles forced followers.
@@ -315,9 +283,9 @@ impl BatchMtp<'_> {
     }
 
     /// Writes committed MTP KV rows for active non-drafting guided slots.
-    fn flush_mtp_active(
+    pub(super) fn flush_mtp_active(
         &mut self,
-        items: &[(usize, usize, u32, Vec<u32>)],
+        items: &[MtpEnd],
         taps: &TapsBuf,
     ) -> Result<(), Error> {
         let (width, cap) = (self.drafter.hidden(), self.drafter.context());
@@ -413,104 +381,31 @@ impl BatchMtp<'_> {
                 Err(e) => return Err(e),
             }
         };
-        let (s_count, held) = (self.active.len(), self.load_on());
+        let held = self.load_on();
         let any_spec = batch.plans.iter().any(|p| p.plan.has_spec());
         let peek = self.exact() || (self.core.target.stateful() && any_spec);
         let all_greedy = self.active.iter().all(|s| s.request.fast_greedy());
         let mut run = run_guided_target(self.core.target, &batch, all_greedy, peek)?;
-        let ranked = self.core.target.rank().is_some();
-        let mut jobs: Vec<DraftJob> = Vec::with_capacity(s_count);
-        let mut finished = vec![false; s_count];
-        let mut keep = vec![false; batch.rows.len()];
-        let (mut ends, mut mtp_flush, mut p_off) = (Vec::new(), Vec::new(), 0usize);
-        for (i, ((&(off, k), gv), &p_cnt)) in batch
-            .spans
-            .iter()
-            .zip(&batch.plans)
-            .zip(&batch.pick_counts)
-            .enumerate()
-        {
+        let rule = KeepRule::mtp(self.core.target.rank().is_some(), self.exact());
+        let mut round = MtpRound::new(self.active.len(), batch.rows.len(), true);
+        for (i, gv) in batch.plans.iter().enumerate() {
             let seq = &mut self.active[i];
-            let (old_start, prev_emitted) = (seq.start as u32, seq.emitted);
-            let dec = run.decode(seq, gv, (off, k), (p_off, p_cnt));
-            p_off += p_cnt;
-            let accepted = dec.0;
-            let commit = 1 + accepted;
-            let (mut committed, done, sent) =
-                emit_guided_verify(seq, gv, dec, (max_ctx, false), &mut self.core.hash);
+            let ctx = (max_ctx, false, &mut self.core.hash);
+            let v = run.verified((&batch, i), seq, ctx, rule);
             let spec_n = gv.plan.spec_count();
             if spec_n > 0 {
                 let lp = (!seq.draft_lps.is_empty()).then_some(seq.draft_lps.as_slice());
                 seq.spec
-                    .observe_held(spec_n, gv.plan.spec_accepted(accepted), lp, held);
+                    .observe_held(spec_n, gv.plan.spec_accepted(v.accepted), lp, held);
             }
             seq.draft_lps.clear();
-            seq.draft_vocab.observe(&committed);
-            let fin = done.is_some() || (!ranked && seq.cancelled);
-            let floor = usize::from(!peek).max(usize::from(ranked) * (seq.emitted - prev_emitted));
-            let keep_n = if fin {
-                (gv.fixed + sent).min(commit).max(floor)
-            } else {
-                commit
-            };
-            keep[off..off + keep_n].fill(true);
-            seq.history.extend_from_slice(&committed);
-            if fin {
-                finished[i] = true;
-                seq.history.truncate(old_start as usize + keep_n + 1);
-                committed.truncate(keep_n);
-                ends.push((i, off, old_start, committed));
-                continue;
-            }
             let can_spec = seq
                 .guided
                 .as_ref()
                 .is_none_or(|g| g.can_speculate(self.core.target, !seq.request.fast_greedy()));
-            let avail = self.depth.min(seq.room(max_ctx));
-            if can_spec && avail > 0 {
-                jobs.push(DraftJob {
-                    active_idx: i,
-                    slot: seq.slot,
-                    old_start,
-                    new_start: seq.start,
-                    committed,
-                    tap_row_off: off,
-                    avail,
-                });
-            } else {
-                mtp_flush.push((i, off, old_start, committed));
-            }
+            self.route_verified(i, v, can_spec, &mut round);
         }
-        if peek {
-            self.core.target.commit_rows(&keep)?;
-        }
-        let verify_ms = mark.0.elapsed().as_secs_f64() * 1e3;
-        self.write_ends(ends, &run.raw_taps)?;
-        self.flush_mtp_active(&mtp_flush, &run.raw_taps)?;
-        let survivors = finished.iter().filter(|&&f| !f).count();
-        let (depths, hold) = self.depths_for(&jobs);
-        let (mut draft_ms, mut drafted_depths, mut kept_any) = (None, depths.clone(), false);
-        if !jobs.is_empty() {
-            let (dms, exec_d, kept) = self.draft_surviving(
-                &jobs,
-                &run.raw_taps,
-                batch.rows.len(),
-                survivors,
-                &depths,
-                hold,
-            )?;
-            (draft_ms, drafted_depths, kept_any) = (Some(dms), exec_d, kept);
-        }
-        self.time_split_round(
-            mark,
-            (verify_ms, batch.rows.len(), batch.spans.len(), peek),
-            &drafted_depths,
-            kept_any,
-            draft_ms,
-        );
-        for seq in retire_finished(&mut self.active, &finished) {
-            self.retire_slot(seq.slot, seq.history, seq.mtp_valid);
-        }
-        Ok(())
+        let shape = (batch.rows.len(), batch.spans.len());
+        self.finish_round(round, (mark, peek), run.raw_taps, shape)
     }
 }

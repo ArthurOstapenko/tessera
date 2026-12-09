@@ -48,11 +48,9 @@ cases!(
     keep_history: [
         mtp,
         dflash,
-        #[ignore = "S3: MTP keeps the rows it sent on cancel, DFlash keeps the rows it counted"]
         mtp_cancel,
         mtp_apart,
         dual_solo,
-        #[ignore = "S3: dual batch does not write pending MTP rows at finish, so it keeps fewer rows"]
         dual_batch,
     ],
     mtp_matches_greedy: [plain, plain_chunked, indexed, indexed_chunked, zeroed, zeroed_chunked],

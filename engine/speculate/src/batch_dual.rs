@@ -1,7 +1,7 @@
 //! Solo DFlash/MTP promotion and paged KV growth for `BatchMtp`.
 
 use crate::batch_spec::mode::Mode;
-use crate::batch_spec::{ActiveSeq, BatchMtp, DraftJob, prefill_len};
+use crate::batch_spec::{ActiveSeq, BatchMtp, DraftJob, KeepRule, prefill_len};
 use crate::dual::{DualSelector, DualState, DualStep, split_taps};
 use crate::mtp_draft::{MtpDrafter, MtpJob, draft_mtp_batch, flush_mtp, take_cols};
 use crate::mtp_headless::{
@@ -283,19 +283,11 @@ impl<'a> BatchMtp<'a> {
         self.bump_peak(&rows);
         let sampling = !self.active[0].request.fast_greedy();
         let (mut out, taps) = self.core.target.step_verify_local(&rows, sampling)?;
-        let ranked = self.core.target.rank().is_some();
-        let prev_emitted = self.active[0].emitted;
-        let old_anchor = self.active[0].anchor;
-        let (accepted, committed, done, _) =
-            self.active[0].apply_verify(k, 0, &mut out, self.core.max_ctx, &mut self.core.hash);
-        let fin = done.is_some() || (!ranked && self.active[0].cancelled);
-        let keep_n = if fin {
-            1 + (self.active[0].emitted - prev_emitted).min(accepted)
-        } else {
-            1 + accepted
-        };
+        let rule = KeepRule::mtp(self.core.target.rank().is_some(), self.exact());
+        let ctx = (self.core.max_ctx, &mut self.core.hash);
+        let v = self.active[0].verified((0, k), &mut out, ctx, rule);
+        let (accepted, committed, fin, keep_n) = (v.accepted, v.committed, v.fin, v.keep_n);
         self.core.target.commit(keep_n)?;
-        self.active[0].history.extend_from_slice(&committed);
         let commit = committed.len();
         if fin {
             let mut seq = self.active.remove(0);
@@ -337,7 +329,14 @@ impl<'a> BatchMtp<'a> {
             if used_mtp || dk == 0 {
                 ttt.clear_cached([d]);
             } else {
-                ttt.observe_batch(d, old_anchor, &committed, dk, None, self.core.target.rank());
+                ttt.observe_batch(
+                    d,
+                    v.old_anchor,
+                    &committed,
+                    dk,
+                    None,
+                    self.core.target.rank(),
+                );
             }
         }
         self.solo_draft_live(0, Some((taps, commit)))
@@ -828,6 +827,34 @@ pub fn pack_prefill<P>(
     (rows, packed)
 }
 
+/// Hints the next chunk of a lone prompt to PLE.
+pub fn hint_prefill_ple<P>(
+    target: &mut dyn Hooks,
+    (packed, more): (&[PackedSlice<P>], bool),
+    chunk: usize,
+    seq_of: impl Fn(&P) -> (u32, &[u32]),
+) {
+    let [s] = packed else {
+        return;
+    };
+    if more || !target.has_ple() {
+        return;
+    }
+    let (slot, tokens) = seq_of(&s.seq);
+    let end = s.pos0 + s.len;
+    let take = tokens.len().saturating_sub(end).min(chunk);
+    if take > 0 {
+        let mut next = Vec::with_capacity(take);
+        span(
+            &mut next,
+            slot,
+            end,
+            tokens[end..end + take].iter().copied(),
+        );
+        target.hint_next_ple(next);
+    }
+}
+
 /// Runs target prefill with taps, sampling finals when present.
 pub fn run_prefill_taps<P>(
     target: &mut dyn Hooks,
@@ -868,23 +895,25 @@ pub(crate) fn initial_dflash_base(
 
 pub(crate) type DraftBatch = Vec<(Vec<u32>, Option<Vec<f32>>)>;
 
-pub(crate) fn run_dflash_chunks<'a, T>(
-    drafter: &mut Drafter,
-    draft_ctx: usize,
-    block: usize,
-    jobs: &[T],
-    make_job: impl Fn(&T) -> TapJob<'a>,
-) -> Result<DraftBatch, Error> {
-    run_dflash_chunks_with(drafter, draft_ctx, block, jobs, make_job, |_| Ok(()))
+/// Tap rows of drafter chunk jobs, and hooks between chunks.
+pub(crate) trait ChunkTaps<T> {
+    fn tap_job<'b>(&'b self, job: &T) -> TapJob<'b>;
+    /// Runs after each launch, before its read.
+    fn launched(&mut self, _chunk: &[T]) -> Result<(), Error> {
+        Ok(())
+    }
+    /// Frees room after `e`. `Err` stops the loop.
+    fn retry(&mut self, _drafter: &mut Drafter, _rest: &[T], e: Error) -> Result<(), Error> {
+        Err(e)
+    }
 }
 
-pub(crate) fn run_dflash_chunks_with<'a, T>(
+/// Runs `jobs` in chunks that fit the drafter rows.
+pub(crate) fn run_dflash_chunks<T>(
     drafter: &mut Drafter,
-    draft_ctx: usize,
-    block: usize,
+    (draft_ctx, block): (usize, usize),
     jobs: &[T],
-    make_job: impl Fn(&T) -> TapJob<'a>,
-    mut after_launch: impl FnMut(&[T]) -> Result<(), Error>,
+    taps: &mut impl ChunkTaps<T>,
 ) -> Result<DraftBatch, Error> {
     let max_rows = draft_ctx.max(drafter.slots() * block);
     let mut raw = Vec::with_capacity(jobs.len());
@@ -893,7 +922,7 @@ pub(crate) fn run_dflash_chunks_with<'a, T>(
         let mut end = i;
         let mut rows = 0usize;
         while end < jobs.len() {
-            let j = make_job(&jobs[end]);
+            let j = taps.tap_job(&jobs[end]);
             let n = j.start - j.ctx_pos;
             if end > i && rows + n > max_rows {
                 break;
@@ -901,14 +930,22 @@ pub(crate) fn run_dflash_chunks_with<'a, T>(
             rows += n;
             end += 1;
         }
-        let tap_jobs: Vec<TapJob<'_>> = jobs[i..end].iter().map(&make_job).collect();
-        let keys: Vec<_> = tap_jobs.iter().map(|j| j.gumbel).collect();
-        let wants = drafter.draft_wants_for(
-            keys.iter().any(Option::is_some),
-            keys.iter().any(Option::is_none),
-        );
-        let outs = drafter.run_taps_batch(&tap_jobs, wants)?;
-        after_launch(&jobs[i..end])?;
+        let (outs, keys) = loop {
+            let tap_jobs: Vec<TapJob<'_>> = jobs[i..end].iter().map(|j| taps.tap_job(j)).collect();
+            let keys: Vec<_> = tap_jobs.iter().map(|j| j.gumbel).collect();
+            let wants = drafter.draft_wants_for(
+                keys.iter().any(Option::is_some),
+                keys.iter().any(Option::is_none),
+            );
+            match drafter.run_taps_batch(&tap_jobs, wants) {
+                Ok(outs) => break (outs, keys),
+                Err(e) => {
+                    drop(tap_jobs);
+                    taps.retry(drafter, &jobs[i..], e)?;
+                }
+            }
+        };
+        taps.launched(&jobs[i..end])?;
         raw.extend(drafter.read_draft_coupled(&outs, &keys)?);
         i = end;
     }

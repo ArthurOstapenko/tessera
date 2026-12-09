@@ -1,10 +1,10 @@
 //! Batched multi-slot DFlash drafting inside dual-drafter `BatchMtp`.
 
 use super::{
-    DualPeer, alloc_batch_drafts, initial_dflash_base, pack_prefill, run_dflash_chunks,
-    run_dflash_chunks_with, run_prefill_taps,
+    ChunkTaps, DualPeer, alloc_batch_drafts, initial_dflash_base, pack_prefill, run_dflash_chunks,
+    run_prefill_taps,
 };
-use crate::batch_spec::{BatchMtp, PrefillSeq, retire_finished, verify_rows};
+use crate::batch_spec::{BatchMtp, KeepRule, PrefillSeq, retire_finished, verify_rows};
 use crate::dual::{DualSelector, read_dev_cols};
 use crate::mtp_draft::{MtpJob, flush_mtp, take_cols};
 use crate::spec_loop::span;
@@ -161,6 +161,42 @@ fn dual_d_taps<'a>(
             let h = host_buf.expect("host d_taps");
             TapsIn::Host(&h[row_off * d_w..(row_off + rows) * d_w])
         }
+    }
+}
+
+/// DFlash taps of dual jobs. `staged` reads MTP taps.
+struct DualTaps<'r> {
+    raw: &'r TapsBuf,
+    host: Option<&'r [f32]>,
+    widths: (usize, usize),
+    runner: &'r dyn tessera_run::Run,
+    staged: Option<Vec<(usize, Vec<f32>)>>,
+}
+
+impl ChunkTaps<DualDfJob> for DualTaps<'_> {
+    fn tap_job<'b>(&'b self, job: &DualDfJob) -> TapJob<'b> {
+        let (d_w, m_w) = self.widths;
+        let (row_off, rows) = (job.tap_row_off, job.commit);
+        TapJob {
+            slot: job.slot,
+            anchor: job.anchor,
+            start: job.d_new,
+            ctx_pos: job.d_old,
+            taps: dual_d_taps(self.raw, self.host, row_off, rows, d_w, d_w + m_w),
+            gumbel: None,
+        }
+    }
+
+    fn launched(&mut self, chunk: &[DualDfJob]) -> Result<(), Error> {
+        let ((d_w, m_w), Some(staged)) = (self.widths, &mut self.staged) else {
+            return Ok(());
+        };
+        for job in chunk {
+            let (off, rows) = (job.tap_row_off, job.commit);
+            let mt = read_cols_at(self.runner, self.raw, off, rows, d_w + m_w, d_w, m_w)?;
+            staged.push((job.active_idx, mt));
+        }
+        Ok(())
     }
 }
 
@@ -467,17 +503,13 @@ impl BatchMtp<'_> {
         let ranked = self.core.target.rank().is_some();
         let mut jobs: Vec<DualDfJob> = Vec::with_capacity(s_count);
         let mut finished = vec![false; s_count];
-        for (i, &(off, k)) in spans.iter().enumerate() {
-            let (old_start, old_anchor) = (self.active[i].start, self.active[i].anchor);
-            let (accepted, committed, done, _) = self.active[i].apply_verify(
-                k,
-                off,
-                &mut out,
-                self.core.max_ctx,
-                &mut self.core.hash,
-            );
+        let rule = KeepRule::mtp(ranked, self.exact());
+        for (i, &span) in spans.iter().enumerate() {
+            let (off, k) = span;
             let seq = &mut self.active[i];
-            seq.history.extend_from_slice(&committed);
+            let ctx = (self.core.max_ctx, &mut self.core.hash);
+            let v = seq.verified(span, &mut out, ctx, rule);
+            let (old_start, accepted, committed) = (v.old_start, v.accepted, v.committed);
             {
                 let df = seq.batch_df.as_mut().expect("batch_df state");
                 let peer = self.dual.as_mut().expect("dual peer");
@@ -492,9 +524,9 @@ impl BatchMtp<'_> {
                     } else {
                         peer.adaptive.observe(&mut df.rates, dk, da);
                         df.selector.observe_dflash(dk, da, lp, None, committed[0]);
-                        if done.is_none() && (ranked || !seq.cancelled) {
+                        if !v.fin {
                             let rank = self.core.target.rank();
-                            ttt.observe_batch(seq.slot, old_anchor, &committed, dk, None, rank);
+                            ttt.observe_batch(seq.slot, v.old_anchor, &committed, dk, None, rank);
                         }
                     }
                 } else {
@@ -503,7 +535,7 @@ impl BatchMtp<'_> {
                 df.selector.scan_tokens(&committed);
                 df.rates.scan(peer.adaptive.tokens(), &committed);
             }
-            if done.is_some() || (!ranked && seq.cancelled) {
+            if v.fin {
                 finished[i] = true;
                 continue;
             }
@@ -591,49 +623,21 @@ impl BatchMtp<'_> {
             }
         }
         // Consume raw_taps for DFlash before MTP unembed replans target.
-        let mut staged_m: Vec<(usize, Vec<f32>)> = Vec::with_capacity(df_jobs.len());
-        let df_raw = if !df_jobs.is_empty() {
+        let (df_raw, staged_m) = if !df_jobs.is_empty() {
             let host_d = host_d_taps(&raw_taps, rows.len(), d_w, total);
             let runner = self.core.target.runner();
             let p = self.dual.as_mut().expect("dual peer");
-            Some(run_dflash_chunks_with(
-                p.dflash,
-                p.draft_ctx,
-                p.block,
-                &df_jobs,
-                |job| TapJob {
-                    slot: job.slot,
-                    anchor: job.anchor,
-                    start: job.d_new,
-                    ctx_pos: job.d_old,
-                    taps: dual_d_taps(
-                        &raw_taps,
-                        host_d.as_deref(),
-                        job.tap_row_off,
-                        job.commit,
-                        d_w,
-                        total,
-                    ),
-                    gumbel: None,
-                },
-                |chunk| {
-                    for job in chunk {
-                        let mt = read_cols_at(
-                            runner,
-                            &raw_taps,
-                            job.tap_row_off,
-                            job.commit,
-                            total,
-                            d_w,
-                            m_w,
-                        )?;
-                        staged_m.push((job.active_idx, mt));
-                    }
-                    Ok(())
-                },
-            )?)
+            let mut taps = DualTaps {
+                raw: &raw_taps,
+                host: host_d.as_deref(),
+                widths: (d_w, m_w),
+                runner,
+                staged: Some(Vec::with_capacity(df_jobs.len())),
+            };
+            let raw = run_dflash_chunks(p.dflash, (p.draft_ctx, p.block), &df_jobs, &mut taps)?;
+            (Some(raw), taps.staged.expect("staged taps"))
         } else {
-            None
+            (None, Vec::new())
         };
         for idx in flush_to_mtp {
             self.flush_df_mtp(idx)?;
@@ -769,18 +773,16 @@ impl BatchMtp<'_> {
         if jobs.is_empty() {
             return Ok(());
         }
-        let raw = {
-            let p = self.dual.as_mut().expect("dual peer");
-            let (d_w, total) = (p.d_width, p.d_width + p.m_width);
-            run_dflash_chunks(p.dflash, p.draft_ctx, p.block, jobs, |job| TapJob {
-                slot: job.slot,
-                anchor: job.anchor,
-                start: job.d_new,
-                ctx_pos: job.d_old,
-                taps: dual_d_taps(raw_taps, host_d, job.tap_row_off, job.commit, d_w, total),
-                gumbel: None,
-            })?
+        let runner = self.core.target.runner();
+        let p = self.dual.as_mut().expect("dual peer");
+        let mut taps = DualTaps {
+            raw: raw_taps,
+            host: host_d,
+            widths: (p.d_width, p.m_width),
+            runner,
+            staged: None,
         };
+        let raw = run_dflash_chunks(p.dflash, (p.draft_ctx, p.block), jobs, &mut taps)?;
         self.assign_dual_df_drafts(jobs, raw, finished);
         Ok(())
     }
