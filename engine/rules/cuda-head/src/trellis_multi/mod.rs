@@ -1,4 +1,4 @@
-//! Fused multi-output and SwiGLU rotated K=4 CUDA trellis decode rule.
+//! Fused multi-output and SwiGLU rotated CUDA trellis decode rule.
 
 use tessera_device::{cuda_rule, io_defs};
 use tessera_graph::{Act, DimName, Order, Stage};
@@ -15,7 +15,6 @@ use tessera_lower::{
 const SRC: &str = include_str!("multi.cu");
 const MAX_OUTS: usize = 4;
 const DIRECT_SMEM: usize = 2048 * 4;
-const STREAM_SMEM: usize = 4096 * 4;
 
 tessera_device::device_module!(
     tm_source,
@@ -31,7 +30,7 @@ tessera_lower::knob_table! {
     min_blocks, knob 1..=16, unset;
 }
 
-/// Fused sibling or SwiGLU rotated K=4 trellis decode kernel.
+/// Fused sibling or SwiGLU rotated trellis decode kernel.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = self.form.suffixed(if self.swiglu { "cuda_trellis_swiglu" } else { "cuda_trellis_multi" }),
@@ -47,7 +46,7 @@ tessera_lower::knob_table! {
     load = tm_load,
     load_key = load_key((
         (self.swiglu, self.count, self.m, self.ns, self.k, self.ks),
-        (self.tile, self.book, self.x_bf16, self.y_bf16, self.min_blocks),
+        (self.tile, self.k2, self.book, self.x_bf16, self.y_bf16, self.min_blocks),
         self.form.name(),
     )),
     unproven,
@@ -60,6 +59,7 @@ struct TrellisMulti {
     k: usize,
     ks: usize,
     tile: usize,
+    k2: u32,
     book: u32,
     x_bf16: bool,
     y_bf16: bool,
@@ -77,12 +77,16 @@ impl TrellisMulti {
     }
 
     fn direct(self) -> bool {
-        self.k / BLOCK == self.ks
+        self.k2 == 8 && self.k / BLOCK == self.ks
     }
 }
 
 fn tm_needs(k: &TrellisMulti) -> Needs {
-    let base = if k.direct() { DIRECT_SMEM } else { STREAM_SMEM };
+    let base = if k.direct() {
+        DIRECT_SMEM
+    } else {
+        (2048 + 256 * k.k2 as usize) * 4
+    };
     let smem = base + usize::from(k.ks > 1) * 4;
     Needs {
         fp16_tile: true,
@@ -115,12 +119,9 @@ fn tm_emits_at(k: &TrellisMulti, output: usize, form: &dyn Stored) -> bool {
 }
 
 fn tm_kernel_source(k: &TrellisMulti) -> Source {
-    let entry = if k.swiglu {
-        "tm_swiglu_k4"
-    } else {
-        "tm_multi_k4"
-    };
+    let entry = if k.swiglu { "tm_swiglu" } else { "tm_multi" };
     let mut defs = vec![
+        ("TM_K2", k.k2 as usize),
         ("TM_BOOK", k.book as usize),
         ("TM_NT", k.tile / 8),
         ("TM_SPLIT", usize::from(k.ks > 1)),
@@ -242,10 +243,14 @@ fn sole_reader(tree: &Tree, t: T) -> Option<T> {
     found
 }
 
-fn k4_site(tree: &Tree, at: T, max_rows: usize) -> Option<(Dense, [T; 2], T)> {
+fn trellis_site(tree: &Tree, at: T, max_rows: usize) -> Option<(Dense, [T; 2], T)> {
     let d = dense_pick(tree, at)?;
     let turn = d.turn?;
-    if d.k2 != 8 || !matches!(d.book, 0 | 1 | 2 | 4) || d.m == 0 || d.m > max_rows {
+    if !matches!(d.k2, 3 | 4 | 5 | 6 | 8)
+        || !matches!(d.book, 0 | 1 | 2 | 4)
+        || d.m == 0
+        || d.m > max_rows
+    {
         return None;
     }
     let mat = find_matmul(tree, at, None, 8)?;
@@ -290,16 +295,17 @@ fn match_swiglu(tree: &Tree, at: T, tune: MultiTune<'_>, max_rows: usize) -> Opt
         if sole_reader(tree, g_out) != Some(cand) {
             continue;
         }
-        let Some((gd, [sug, svg], gmat)) = k4_site(tree, g_out, max_rows) else {
+        let Some((gd, [sug, svg], gmat)) = trellis_site(tree, g_out, max_rows) else {
             continue;
         };
-        let Some((ud, [suu, svu], umat)) = k4_site(tree, other, max_rows) else {
+        let Some((ud, [suu, svu], umat)) = trellis_site(tree, other, max_rows) else {
             continue;
         };
         if gd.x != ud.x
             || gd.m != ud.m
             || gd.n != ud.n
             || gd.k != ud.k
+            || gd.k2 != ud.k2
             || gd.x_bf16 != ud.x_bf16
             || gd.book != ud.book
             || gd.form.name() != ud.form.name()
@@ -317,6 +323,7 @@ fn match_swiglu(tree: &Tree, at: T, tune: MultiTune<'_>, max_rows: usize) -> Opt
             k: gd.k,
             ks,
             tile,
+            k2: gd.k2,
             book: gd.book,
             x_bf16: gd.x_bf16,
             y_bf16,
@@ -338,19 +345,20 @@ fn match_swiglu(tree: &Tree, at: T, tune: MultiTune<'_>, max_rows: usize) -> Opt
 type Member = (T, Dense, [T; 2], T);
 
 fn find_group(tree: &Tree, at: T, max_rows: usize) -> Option<Vec<Member>> {
-    let (first, fturn, fmat) = k4_site(tree, at, max_rows)?;
+    let (first, fturn, fmat) = trellis_site(tree, at, max_rows)?;
     let want_c = tree.compute_at(fmat);
     let mut group = Vec::with_capacity(MAX_OUTS);
     group.push((at, first, fturn, fmat));
     let floor = (first.x.0 + 1).max(at.0.saturating_sub(256));
     for i in (floor..at.0).rev() {
         let t = T(i);
-        let Some((s, sturn, smat)) = k4_site(tree, t, max_rows) else {
+        let Some((s, sturn, smat)) = trellis_site(tree, t, max_rows) else {
             continue;
         };
         if s.x != first.x
             || s.m != first.m
             || s.k != first.k
+            || s.k2 != first.k2
             || s.x_bf16 != first.x_bf16
             || s.y_bf16 != first.y_bf16
             || s.book != first.book
@@ -405,6 +413,7 @@ fn propose_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         k: first.k,
         ks,
         tile,
+        k2: first.k2,
         book: first.book,
         x_bf16: first.x_bf16,
         y_bf16: first.y_bf16,

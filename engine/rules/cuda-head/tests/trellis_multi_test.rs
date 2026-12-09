@@ -6,7 +6,7 @@ use tessera_graph::DimName::Rows;
 use tessera_graph::{Act, DType::F32, Dim, Graph, PathSeg::Field, TensorType as TT};
 use tessera_interp::Tensor;
 use tessera_lower::form::{BF16_FORM, Weight, named};
-use tessera_lower::{Device, Pins, lower};
+use tessera_lower::{Compute, Device, Pins, lower};
 use tessera_mem::trellis::{INPUT_SIDE, packed};
 use tessera_rules as _;
 use tessera_run::open;
@@ -68,32 +68,34 @@ fn trellis_multi_cuda() {
             .wrapping_add(1442695040888963407);
         (seed >> 56) as u8
     };
+    let (n1, n3, n4): (&[u64], &[u64], &[u64]) = (&[256], &[256, 256, 512], &[256, 256, 512, 512]);
     let cases = [
-        (
-            "trellis_k4",
-            &[256u64, 256, 512, 512][..],
-            false,
-            1,
-            true,
-            1,
-        ),
-        ("trellis_k4", &[256, 256, 512][..], false, 1, false, 1),
-        ("trellis_k4", &[256, 256, 512][..], false, 4, true, 2),
-        ("trellis_k4", &[256, 256, 512][..], false, 12, false, 2),
-        ("trellis_k4_pmcgx", &[256][..], true, 1, true, 4),
-        ("trellis_k4_pmcgx", &[256][..], true, 4, false, 4),
-        ("trellis_k4", &[256][..], true, 12, true, 1),
-        ("trellis_k4", &[256][..], true, 4, false, 2),
+        ("trellis_k4", 8usize, n4, false, 1, true, 1),
+        ("trellis_k4", 8, n3, false, 12, false, 2),
+        ("trellis_k4_pmcgx", 8, n1, true, 1, true, 4),
+        ("trellis_k4_pmcgx", 8, n1, true, 4, false, 4),
+        ("trellis_k4", 8, n1, true, 12, true, 1),
+        ("trellis_k3_mul1", 6, n3, false, 1, true, 2),
+        ("trellis_k3_mul1", 6, n3, false, 12, false, 2),
+        ("trellis_k3_mul1", 6, n1, true, 4, true, 2),
+        ("trellis_k3_pmcgx", 6, n1, true, 1, false, 1),
+        ("trellis_k2_mul1", 4, n3, false, 4, true, 1),
+        ("trellis_k2_mul1", 4, n1, true, 8, false, 2),
+        ("trellis_k2p5_pmcgx", 5, n1, true, 4, true, 2),
+        ("trellis_k1p5_pmcgx", 3, n3, false, 1, true, 2),
     ];
-    for &(fname, ns, swi, rows, bf16, ks) in &cases {
+    for &(fname, k2, ns, swi, rows, bf16, ks) in &cases {
         let ((g, pns), form) = (graph(ns, 512, swi), named(fname).unwrap());
-        let pins = Pins::default().pin("*.w", form);
-        let pins = if bf16 {
-            pins.activations(BF16_FORM)
+        let mut pins = Pins::default().pin("*.w", form);
+        if bf16 {
+            pins = pins.activations(BF16_FORM);
+        }
+        let comp = if k2.is_multiple_of(2) {
+            Compute::Exact
         } else {
-            pins
+            Compute::Bf16
         };
-        let mut dev = Device::guess(&s).pinned(pins);
+        let mut dev = Device::guess(&s).pinned(pins).with_compute(comp);
         dev.knobs
             .parse(&format!("cuda_trellis_multi:splits={ks}"))
             .unwrap();
@@ -106,10 +108,8 @@ fn trellis_multi_cuda() {
                 .iter()
                 .any(|x| x.rule == "cuda_trellis_multi")
         };
-        assert!(!has(rows as u64, &off) && !has(17, &dev));
-        let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
-        assert!(plan.steps.iter().any(|x| x.rule == "cuda_trellis_multi"));
-        let mut r_new = open(plan, &s).unwrap();
+        assert!(!has(rows as u64, &off) && !has(17, &dev) && has(rows as u64, &dev));
+        let mut r_new = open(lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap(), &s).unwrap();
         let mut r_ref = open(lower(&g, 0, &[(Rows, rows as u64)], &base_dev).unwrap(), &s).unwrap();
         for (pi, &nu) in pns.iter().enumerate() {
             let (n, bi) = (nu as usize, (pi * 3) as u32);
@@ -122,7 +122,7 @@ fn trellis_multi_cuda() {
                 r_new.load_weight(bi + sub, &wt).unwrap();
                 r_ref.load_weight(bi + sub, &wt).unwrap();
             }
-            let mut codes = vec![0u8; n * 256];
+            let mut codes = vec![0u8; n * 32 * k2];
             codes.fill_with(&mut byte);
             let wt = Weight::Packed(form, packed(512, n, INPUT_SIDE, &codes));
             r_new.load_weight(bi + 2, &wt).unwrap();

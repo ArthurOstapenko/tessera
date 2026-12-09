@@ -1,4 +1,4 @@
-// Fused multi-output and SwiGLU rotated K=4 CUDA trellis decode kernels.
+// Fused multi-output and SwiGLU rotated CUDA trellis decode kernels.
 #include <tessera/1/core>
 #include <tessera/1/trellis>
 
@@ -8,6 +8,9 @@ using namespace tessera;
 
 constexpr u32 TM_THREADS = 256u;
 
+#ifndef TM_K2
+#define TM_K2 8u
+#endif
 #ifndef TM_BOOK
 #define TM_BOOK 0u
 #endif
@@ -36,16 +39,16 @@ constexpr u32 TM_THREADS = 256u;
 
 namespace {
 
-#if TM_DIRECT
+#if TM_DIRECT && TM_K2 == 8u
 union alignas(16) tm_smem {
     struct { u32 btab[2048]; } k;
     float out[8u * TM_NT][128];
 };
 #else
-using tm_smem = trellis::stage_smem<float[8u * TM_NT][128], 2048u>;
+using tm_smem = trellis::stage_smem<float[8u * TM_NT][128], 256u * TM_K2>;
 #endif
 
-#if TM_SWIGLU && TM_DIRECT
+#if TM_SWIGLU && TM_DIRECT && TM_K2 == 8u
 static __device__ __forceinline__ u64 tm_evict_pol() {
     u64 pol = 0ull;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -64,15 +67,17 @@ static __device__ __forceinline__ void tm_stage_row(
     trellis::store_bfrag(tab, row, lane, v);
 }
 
+template <u32 K2>
 static __device__ __forceinline__ const u8* tm_block_ptr(
     const u8* w, u32 ob, u32 ib0, u32 n, u32 k, u64& sG) {
+    constexpr u32 TB = 16u * K2;
     u32 ek;
-    const u8* mat = trellis::expert_mat(w, n, k, 8u, 0u, ek);
+    const u8* mat = trellis::expert_mat(w, n, k, K2, 0u, ek);
     bool in_side = (trellis::word(w, 8u) & trellis::SIDE_MASK) == trellis::INPUT_SIDE;
     u64 local = in_side ? (u64(ib0) * (n >> 1u) + u64(ob) * 64u)
                         : (u64(ob) * (k >> 1u) + u64(ib0) * 64u);
-    sG = (in_side ? u64(n >> 1u) : 64ull) * 128ull;
-    return mat + local * 128ull;
+    sG = (in_side ? u64(n >> 1u) : 64ull) * u64(TB);
+    return mat + local * u64(TB);
 }
 
 template <u32 NT>
@@ -111,14 +116,14 @@ static __device__ __forceinline__ bool tm_split_arrive(
     return is_last != 0u;
 }
 
-template <u32 BOOK, u32 NT>
+template <u32 K2, u32 BOOK, u32 NT>
 static __device__ __forceinline__ void tm_mma_tile(
     const trellis::x_t* x, const u8* w, const float* su, u32 ib0, u32 blk_per,
     u32 ob, u32 n, u32 k, u32 r0, u32 nr, tm_smem& sm, float acc[NT][4]) {
     u32 tid = threadIdx.x, lane = tid & 31u, j = tid >> 5u;
     u64 sG;
-    const u8* gb = tm_block_ptr(w, ob, ib0, n, k, sG);
-    trellis::word_map wm = trellis::book_map<8u, BOOK>(lane);
+    const u8* gb = tm_block_ptr<K2>(w, ob, ib0, n, k, sG);
+    trellis::word_map wm = trellis::book_map<K2, BOOK>(lane);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
     trellis::Sm70Acc acc_q[NT]; trellis::sm70_zero<NT>(acc_q); auto& dst_acc = acc_q;
 #else
@@ -126,7 +131,7 @@ static __device__ __forceinline__ void tm_mma_tile(
     for (u32 ti = 0u; ti < NT; ti++) acc[ti][0] = acc[ti][1] = acc[ti][2] = acc[ti][3] = 0.0f;
     auto& dst_acc = acc;
 #endif
-#if TM_DIRECT
+#if TM_DIRECT && TM_K2 == 8u
     (void)blk_per;
     trellis::blk_direct_k4<BOOK, NT>(gb, j, lane, wm, sm.k.btab, [&]() {
         if (j < nr) {
@@ -139,7 +144,7 @@ static __device__ __forceinline__ void tm_mma_tile(
 #else
     constexpr u32 CHUNK = 4u / NT;
     bool aligned = (reinterpret_cast<u64>(gb) & 15ull) == 0ull;
-    u32 nw[8]; trellis::blk_load_k2<8u, true>(gb, tid, aligned, nw);
+    u32 nw[trellis::blk_regs<K2>]; trellis::blk_load_k2<K2, true>(gb, tid, aligned, nw);
     for (u32 c0 = 0u; c0 < blk_per; c0 += CHUNK) {
         u32 nb = min(CHUNK, blk_per - c0);
         if (c0 > 0u) prim::block_sync();
@@ -150,7 +155,7 @@ static __device__ __forceinline__ void tm_mma_tile(
             for (u32 r = rb; r < nr; r += wpb)
                 tm_stage_row(x + u64(r0 + r) * k + col, sc, sm.k.btab + ((r >> 3u) * nb + b) * 512u, r & 7u, lane);
         }
-        trellis::blk_stream_k2<8u, BOOK, NT, true>(
+        trellis::blk_stream_k2<K2, BOOK, NT, true>(
             gb, sG, c0, nb, blk_per, tid, j, aligned, wm, nw, sm.k.wtiles, sm.k.btab + (lane << 1u), nb * 512u, dst_acc);
     }
 #endif
@@ -160,15 +165,15 @@ static __device__ __forceinline__ void tm_mma_tile(
     trellis::scale_acc<BOOK, NT>(acc);
 }
 
-#if TM_SWIGLU && TM_DIRECT
+#if TM_SWIGLU && TM_DIRECT && TM_K2 == 8u
 template <u32 BOOK, u32 NT>
 static __device__ __forceinline__ void tm_direct_swiglu(
     const trellis::x_t* x, const u8* wg_w, const float* sug, const u8* wu_w, const float* suu,
     u32 ib0, u32 ob, u32 n, u32 k, u32 r0, u32 nr, tm_smem& sm, float ag[NT][4], float au[NT][4]) {
     u32 tid = threadIdx.x, lane = tid & 31u, j = tid >> 5u;
     u64 sg_s, su_s;
-    const u8* pg = tm_block_ptr(wg_w, ob, ib0, n, k, sg_s) + (j << 7u) + (lane << 2u);
-    const u8* pu = tm_block_ptr(wu_w, ob, ib0, n, k, su_s) + (j << 7u) + (lane << 2u);
+    const u8* pg = tm_block_ptr<8u>(wg_w, ob, ib0, n, k, sg_s) + (j << 7u) + (lane << 2u);
+    const u8* pu = tm_block_ptr<8u>(wu_w, ob, ib0, n, k, su_s) + (j << 7u) + (lane << 2u);
     trellis::word_map wm = trellis::book_map<8u, BOOK>(lane);
     u64 pol = tm_evict_pol();
     u32 rg[4], ru[4];
@@ -243,8 +248,8 @@ TESSERA_SM70_U1
 }  // namespace
 
 #if !TM_SWIGLU
-// Multi-output rotated K=4 trellis decode matmul.
-extern "C" __global__ __launch_bounds__(TM_THREADS, TM_MIN_BLK) void tm_multi_k4(
+// Multi-output rotated trellis decode matmul.
+extern "C" __global__ __launch_bounds__(TM_THREADS, TM_MIN_BLK) void tm_multi(
     const trellis::x_t* x,
     const u8* w0, const float* su0, const float* sv0, trellis::y_t* y0, u32 n0,
     const u8* w1, const float* su1, const float* sv1, trellis::y_t* y1, u32 n1,
@@ -266,7 +271,7 @@ extern "C" __global__ __launch_bounds__(TM_THREADS, TM_MIN_BLK) void tm_multi_k4
     u32 nr = min(8u * TM_NT, m - r0), tid = threadIdx.x, lane = tid & 31u, j = tid >> 5u;
     u32 blk_per = (k >> 7u) / ks, ib0 = p * blk_per;
     float acc[TM_NT][4];
-    tm_mma_tile<TM_BOOK, TM_NT>(x, w, su, ib0, blk_per, ob_loc, n_loc, k, r0, nr, sm, acc);
+    tm_mma_tile<TM_K2, TM_BOOK, TM_NT>(x, w, su, ib0, blk_per, ob_loc, n_loc, k, r0, nr, sm, acc);
     u32 col = (j << 4u) + (lane >> 2u), c = lane & 3u, base = (ob_loc << 7u) + (lane << 2u);
 #if TM_SPLIT
     tm_store_part<TM_NT>(acc, part + (u64(ob) * ks + p) * m * 128u, r0, m, col, c);
@@ -298,8 +303,8 @@ extern "C" __global__ __launch_bounds__(TM_THREADS, TM_MIN_BLK) void tm_multi_k4
 #endif
 }
 #else
-// Fused SwiGLU rotated K=4 trellis decode matmul.
-extern "C" __global__ __launch_bounds__(TM_THREADS, TM_MIN_BLK) void tm_swiglu_k4(
+// Fused SwiGLU rotated trellis decode matmul.
+extern "C" __global__ __launch_bounds__(TM_THREADS, TM_MIN_BLK) void tm_swiglu(
     const trellis::x_t* x,
     const u8* wg, const float* sug, const float* svg,
     const u8* wu, const float* suu, const float* svu,
@@ -313,13 +318,13 @@ extern "C" __global__ __launch_bounds__(TM_THREADS, TM_MIN_BLK) void tm_swiglu_k
     u32 nr = min(8u * TM_NT, m - r0), tid = threadIdx.x, lane = tid & 31u, j = tid >> 5u;
     u32 blk_per = (k >> 7u) / ks, ib0 = p * blk_per;
     float ag[TM_NT][4], au[TM_NT][4];
-#if TM_DIRECT
+#if TM_DIRECT && TM_K2 == 8u
     (void)blk_per;
     tm_direct_swiglu<TM_BOOK, TM_NT>(x, wg, sug, wu, suu, ib0, ob, n, k, r0, nr, sm, ag, au);
 #else
-    tm_mma_tile<TM_BOOK, TM_NT>(x, wg, sug, ib0, blk_per, ob, n, k, r0, nr, sm, ag);
+    tm_mma_tile<TM_K2, TM_BOOK, TM_NT>(x, wg, sug, ib0, blk_per, ob, n, k, r0, nr, sm, ag);
     prim::block_sync();
-    tm_mma_tile<TM_BOOK, TM_NT>(x, wu, suu, ib0, blk_per, ob, n, k, r0, nr, sm, au);
+    tm_mma_tile<TM_K2, TM_BOOK, TM_NT>(x, wu, suu, ib0, blk_per, ob, n, k, r0, nr, sm, au);
 #endif
     u32 col = (j << 4u) + (lane >> 2u), c = lane & 3u, base = (ob << 7u) + (lane << 2u);
 #if TM_SPLIT
