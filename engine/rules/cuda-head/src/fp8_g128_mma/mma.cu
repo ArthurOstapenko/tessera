@@ -1,4 +1,4 @@
-// Warp-cooperative 8-group FP16 MMA kernel for `fp8_g128` (`m = 5..=16`).
+// Warp-cooperative FP16 MMA kernels for `fp8_g128` (`m >= 5`).
 #include <tessera/1/core>
 #include <tessera/1/mma>
 #ifndef FG128_MMA_THREADS
@@ -16,6 +16,13 @@
 #define FG128_MMA16_BLK 1u
 #else
 #define FG128_MMA16_BLK 2u
+#endif
+#endif
+#ifndef FG128_MMA32_BLK
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+#define FG128_MMA32_BLK 1u
+#else
+#define FG128_MMA32_BLK 2u
 #endif
 #endif
 using namespace tessera;
@@ -38,6 +45,14 @@ TESSERA_FN u64 evict_pol() {
     u64 pol = 0ull;
 #if defined(TESSERA_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
+#endif
+    return pol;
+}
+
+TESSERA_FN u64 normal_pol() {
+    u64 pol = 0ull;
+#if defined(TESSERA_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm("createpolicy.fractional.L2::evict_normal.b64 %0, 1.0;" : "=l"(pol));
 #endif
     return pol;
 }
@@ -263,6 +278,161 @@ TESSERA_FN void fp8_mma_run(const u8* x, const u8* w, u8* y, u32 m, u32 n, u32 k
     }
 }
 
+
+TESSERA_FN void fetch_tile64(const u8* w, u32 n0, u32 n, u32 ng, u32 g0, u32 warp, u32 lane,
+                             bool aln, u64 pol, uint4 r4[8], uint4& t4) {
+    u32 lim = (n > n0) ? min(64u, n - n0) : 0u;
+#pragma unroll
+    for (u32 dr = 0u; dr < 8u; dr++) {
+        u32 r = warp * 8u + dr;
+        if (r < lim) {
+            r4[dr] = ld_w4(w + (u64(n0 + r) * ng + g0) * 132u + u64(lane) * 16u, aln, pol);
+        } else {
+            r4[dr] = make_uint4(0u, 0u, 0u, 0u);
+        }
+    }
+    if (lane < 8u) {
+        u32 r = warp * 8u + lane;
+        if (r < lim) t4 = ld_w4(w + (u64(n0 + r) * ng + g0) * 132u + 512u, aln, pol);
+        else t4 = make_uint4(0u, 0u, 0u, 0u);
+    }
+}
+
+TESSERA_FN void store_tile64(const uint4 r4[8], uint4 t4, u32 warp, u32 lane, u32 wsm[64][132]) {
+#pragma unroll
+    for (u32 dr = 0u; dr < 8u; dr++) reinterpret_cast<uint4*>(wsm[warp * 8u + dr])[lane] = r4[dr];
+    if (lane < 8u) reinterpret_cast<uint4*>(wsm[warp * 8u + lane])[32u] = t4;
+}
+
+TESSERA_FN void stage_x_row(const u8* x, u32 r, u32 m, u32 k, u32 g, u32 flags, u32 lane,
+                            u32* xsm, float* sx_sm) {
+    if (r >= m) return;
+    float4 xv = load_x4(x, u64(r) * k + u64(g) * 128u + u64(lane) * 4u, flags);
+    float v[4];
+    float sc = scale_x4(xv, v);
+    store_b(xsm + (r >> 3u) * 512u, r & 7u, lane, v);
+    if (lane == 0u) sx_sm[r] = sc;
+}
+
+TESSERA_FN void mma_tile_wide(const u32 wsm[16][132], const u32* xsm, const float* sx, u32 sub,
+                              u32 lane, u32 m, float acc[2][4]) {
+    u32 gid = lane >> 2u, tid4 = lane & 3u;
+    float gacc[2][4] = {};
+    u32 sh = (tid4 & 1u) << 4u, s2 = tid4 >> 1u, base = sub * 33u;
+    float sc0 = __uint_as_float(wsm[gid][base]);
+    float sc8 = __uint_as_float(wsm[gid + 8u][base]);
+#pragma unroll
+    for (u32 k16 = 0u; k16 < 8u; k16++) {
+        u32 o = base + 1u + k16 * 4u + s2;
+        u32 fa[4] = {
+            mma::e4m3x2_to_f16x2(u16(wsm[gid][o] >> sh)),
+            mma::e4m3x2_to_f16x2(u16(wsm[gid + 8u][o] >> sh)),
+            mma::e4m3x2_to_f16x2(u16(wsm[gid][o + 2u] >> sh)),
+            mma::e4m3x2_to_f16x2(u16(wsm[gid + 8u][o + 2u] >> sh)),
+        };
+#pragma unroll
+        for (u32 ti = 0u; ti < 2u; ti++) {
+            u32 row_b = ti * 8u + (lane >> 2u);
+            uint2 b2 = (row_b < m)
+                           ? *reinterpret_cast<const uint2*>(xsm + ti * 512u + k16 * 64u
+                                                             + (lane << 1u))
+                           : make_uint2(0u, 0u);
+            u32 b[2] = {b2.x, b2.y};
+            mma::mma_m16n8k16(gacc[ti], fa, b);
+        }
+    }
+#pragma unroll
+    for (u32 ti = 0u; ti < 2u; ti++) {
+        u32 r0 = ti * 8u + tid4 * 2u;
+        float sx0 = (r0 < m) ? sx[r0] : 0.0f;
+        float sx1 = (r0 + 1u < m) ? sx[r0 + 1u] : 0.0f;
+        acc[ti][0] = fmaf(sc0 * sx0, gacc[ti][0], acc[ti][0]);
+        acc[ti][1] = fmaf(sc0 * sx1, gacc[ti][1], acc[ti][1]);
+        acc[ti][2] = fmaf(sc8 * sx0, gacc[ti][2], acc[ti][2]);
+        acc[ti][3] = fmaf(sc8 * sx1, gacc[ti][3], acc[ti][3]);
+    }
+}
+
+// 8-warp 64x32 register-prefetched kernel with N-major L2 reuse.
+TESSERA_FN void fp8_mma_wide32(const u8* x, const u8* w, u8* y, u32 m, u32 n, u32 k, u32 flags) {
+    u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
+    u32 wn = warp & 3u, wm = warp >> 2u;
+    u32 gid = lane >> 2u, tid4 = lane & 3u;
+    alignas(16) __shared__ union {
+        struct {
+            u32 w[64u][132u];
+            u32 x[4u * 512u];
+            float sx[32u];
+        } k;
+        float out[8u][16u][16u];
+    } sm;
+
+    u32 m_tiles = (m + 31u) >> 5u;
+    u32 mbase = (blockIdx.x % m_tiles) * 32u;
+    u32 nbase = (blockIdx.x / m_tiles) * 64u;
+    if (mbase >= m || nbase >= n) return;
+    u32 mloc = min(32u, m - mbase);
+    u32 ng = k >> 7u;
+    u32 x_elem = ((flags & 1u) != 0u) ? 2u : 4u;
+    u32 y_elem = ((flags & 2u) != 0u) ? 2u : 4u;
+    const u8* xb = x + u64(mbase) * k * x_elem;
+    u8* yb = y + u64(mbase) * n * y_elem;
+    bool aln = (reinterpret_cast<u64>(w) & 15ull) == 0ull;
+    u64 pol = (m_tiles > 1u) ? normal_pol() : evict_pol();
+
+    float acc[2u][4u] = {};
+    uint4 r4[8u], t4 = make_uint4(0u, 0u, 0u, 0u);
+    fetch_tile64(w, nbase, n, ng, 0u, warp, lane, aln, pol, r4, t4);
+
+    u32 m_off = wm * 16u;
+    u32 m_lim = (mloc > m_off) ? min(16u, mloc - m_off) : 0u;
+    const u32* xwarp = sm.k.x + wm * 1024u;
+    const float* sxwarp = sm.k.sx + m_off;
+
+    for (u32 g0 = 0u; g0 < ng; g0 += 4u) {
+        store_tile64(r4, t4, warp, lane, sm.k.w);
+        for (u32 r = warp; r < 32u; r += 8u) {
+            stage_x_row(xb, r, mloc, k, g0, flags, lane, sm.k.x, sm.k.sx);
+        }
+        prim::block_sync();
+        if (g0 + 4u < ng) {
+            fetch_tile64(w, nbase, n, ng, g0 + 4u, warp, lane, aln, pol, r4, t4);
+        }
+#pragma unroll
+        for (u32 sub = 0u; sub < 4u; sub++) {
+            if (sub > 0u) {
+                prim::block_sync();
+                for (u32 r = warp; r < 32u; r += 8u) {
+                    stage_x_row(xb, r, mloc, k, g0 + sub, flags, lane, sm.k.x, sm.k.sx);
+                }
+                prim::block_sync();
+            }
+            if (m_lim > 0u) {
+                mma_tile_wide(sm.k.w + wn * 16u, xwarp, sxwarp, sub, lane, m_lim, acc);
+            }
+        }
+        if (g0 + 4u < ng) prim::block_sync();
+    }
+
+    prim::block_sync();
+    u32 n0 = nbase + wn * 16u;
+    if (n0 >= n || m_lim == 0u) return;
+    u32 n_lim = min(16u, n - n0);
+#pragma unroll
+    for (u32 ti = 0u; ti < 2u; ti++) {
+        u32 r0 = ti * 8u + tid4 * 2u;
+        sm.out[warp][r0][gid] = acc[ti][0];
+        sm.out[warp][r0 + 1u][gid] = acc[ti][1];
+        sm.out[warp][r0][gid + 8u] = acc[ti][2];
+        sm.out[warp][r0 + 1u][gid + 8u] = acc[ti][3];
+    }
+    __syncwarp();
+    for (u32 idx = lane; idx < m_lim * 16u; idx += 32u) {
+        u32 r = idx >> 4u, c = idx & 15u;
+        if (c < n_lim) store_y(yb, u64(m_off + r) * n + n0 + c, sm.out[warp][r][c], flags);
+    }
+}
+
 }  // namespace
 
 extern "C" __global__ __launch_bounds__(FG128_MMA_THREADS, FG128_MMA8_BLK) void tessera_fp8_g128_mma8(
@@ -273,4 +443,9 @@ extern "C" __global__ __launch_bounds__(FG128_MMA_THREADS, FG128_MMA8_BLK) void 
 extern "C" __global__ __launch_bounds__(FG128_MMA_THREADS, FG128_MMA16_BLK) void tessera_fp8_g128_mma16(
     const u8* x, const u8* w, u8* y, u32 m, u32 n, u32 k, u32 flags) {
     fp8_mma_run<2u>(x, w, y, m, n, k, flags);
+}
+
+extern "C" __global__ __launch_bounds__(FG128_MMA_THREADS, FG128_MMA32_BLK) void tessera_fp8_g128_mma32(
+    const u8* x, const u8* w, u8* y, u32 m, u32 n, u32 k, u32 flags) {
+    fp8_mma_wide32(x, w, y, m, n, k, flags);
 }

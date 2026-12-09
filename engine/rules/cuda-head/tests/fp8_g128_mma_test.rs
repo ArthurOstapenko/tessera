@@ -35,6 +35,9 @@ fn fp8_mma_guards() {
         (9, 67, 512, false, true),
         (5, 17, 1024, true, false),
         (16, 67, 1536, true, false),
+        (24, 67, 1024, true, false),
+        (48, 67, 1024, true, false),
+        (80, 67, 1024, false, true),
     ] {
         let mut x: Vec<f32> = (0..m * k).map(|_| rng.draw() * 0.2).collect();
         if spike {
@@ -46,7 +49,7 @@ fn fp8_mma_guards() {
         let packed = FP8_G128.pack(&w);
         let xt = Tensor::f32(vec![m, k], x);
         let wref = Tensor::f32(vec![n, k], FP8_G128.unpack_all(&packed));
-        let g2 = linear(&[Dim::bounded(Rows, 16)], k as u64, n as u64);
+        let g2 = linear(&[Dim::bounded(Rows, 96)], k as u64, n as u64);
         let want = tessera_interp::run(&g2, from_ref(&wref), 0, from_ref(&xt)).unwrap();
         let p = if bf16 {
             pf.clone().activations(BF16)

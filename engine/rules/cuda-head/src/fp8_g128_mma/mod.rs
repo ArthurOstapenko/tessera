@@ -11,14 +11,17 @@ use tessera_lower::{
 
 const SRC: &str = include_str!("mma.cu");
 const BLOCK_THREADS: usize = 256;
-const TILE_COLS: usize = 16;
+const TILE_COLS_16: usize = 16;
+const TILE_COLS_64: usize = 64;
+const WIDE_TILE_ROWS: usize = 32;
+const MAX_GRID_X: usize = 2_147_483_647;
 
 tessera_device::device_module!(
     cuda_text,
     cuda_source = Cuda("fp8_g128_mma.kernel", SRC, &[])
 );
 
-/// Eight-warp K-split `m16n8k16` Tensor Core kernel for `fp8_g128`.
+/// Eight-warp `m16n8k16` Tensor Core kernel for `fp8_g128`.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = "cuda_fp8_g128_mma",
@@ -48,26 +51,43 @@ struct Fp8G128Mma {
 }
 
 impl Fp8G128Mma {
+    fn tile_cols(&self) -> usize {
+        if self.m <= 16 {
+            TILE_COLS_16
+        } else {
+            TILE_COLS_64
+        }
+    }
+
     fn m_tiles(&self) -> usize {
-        self.m.div_ceil(8)
+        if self.m <= 16 {
+            1
+        } else {
+            self.m.div_ceil(WIDE_TILE_ROWS)
+        }
     }
 
     fn smem_bytes(&self) -> usize {
-        2 * 16 * 264 * 4
+        if self.m <= 16 {
+            2 * 16 * 264 * 4
+        } else {
+            (64 * 132 + 4 * 512 + 32) * 4
+        }
     }
 
     fn grid(&self) -> Shape {
         Shape::Grid {
-            across: self.n.div_ceil(TILE_COLS),
+            across: self.n.div_ceil(self.tile_cols()) * self.m_tiles(),
             down: 1,
             threads: BLOCK_THREADS,
         }
     }
 
     fn source(&self) -> Source {
-        let entry = match self.m_tiles() {
-            1 => "tessera_fp8_g128_mma8",
-            _ => "tessera_fp8_g128_mma16",
+        let entry = match self.m {
+            0..=8 => "tessera_fp8_g128_mma8",
+            9..=16 => "tessera_fp8_g128_mma16",
+            _ => "tessera_fp8_g128_mma32",
         };
         cuda_source(entry, [])
     }
@@ -81,23 +101,33 @@ impl Fp8G128Mma {
 
     fn cost_load(&self, _: usize) -> Option<Load> {
         let elem = |bf16| if bf16 { 2 } else { 4 };
-        let mt = self.m_tiles();
-        let ctas = self.n.div_ceil(TILE_COLS);
+        let ctas = self.n.div_ceil(self.tile_cols()) * self.m_tiles();
         let w_bytes = self.form.bytes(self.n * self.k) as f64;
         let x_bytes = (self.m * self.k * elem(self.x_bf16)) as f64;
         let y_bytes = (self.m * self.n * elem(self.y_bf16)) as f64;
+        let (mt, trips, flops_per_mt, int_ops, held) = match self.m {
+            0..=8 => (1, self.k.div_ceil(1024), 2048, 24.0, 96.0),
+            9..=16 => (2, self.k.div_ceil(1024), 2048, 24.0, 118.0),
+            _ => (
+                self.m.min(WIDE_TILE_ROWS).div_ceil(8),
+                self.k / 512,
+                4096,
+                20.0,
+                125.0,
+            ),
+        };
         Some(Load {
             threads: ctas * BLOCK_THREADS,
             group: BLOCK_THREADS,
-            trips: self.k.div_ceil(1024) as f64,
+            trips: trips as f64,
             trip: Ops {
                 float: (mt * 8) as f64,
-                int: 24.0,
+                int: int_ops,
                 loads: 1.0,
                 width: 16.0,
                 fresh: 1.0,
-                bf16_flops: (mt * 2048) as f64,
-                held: if mt == 1 { 96.0 } else { 118.0 },
+                bf16_flops: (mt * flops_per_mt) as f64,
+                held,
                 ..Ops::default()
             },
             reads: vec![w_bytes, x_bytes],
@@ -110,9 +140,29 @@ impl Fp8G128Mma {
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let site = match_matmul(tree, at, "fp8_g128", 512)?;
-    if !(5..=16).contains(&site.m) {
+    if site.m < 5 {
         return None;
     }
+    let tile_cols = if site.m <= 16 {
+        TILE_COLS_16
+    } else {
+        TILE_COLS_64
+    };
+    let m_tiles = if site.m <= 16 {
+        1
+    } else {
+        site.m.div_ceil(WIDE_TILE_ROWS)
+    };
+    let ctas = site.n.div_ceil(tile_cols).checked_mul(m_tiles)?;
+    if ctas > MAX_GRID_X {
+        return None;
+    }
+    u32::try_from(site.m).ok()?;
+    u32::try_from(site.n).ok()?;
+    u32::try_from(site.k).ok()?;
+    site.m.checked_mul(site.k)?.checked_mul(4)?;
+    site.m.checked_mul(site.n)?.checked_mul(4)?;
+    site.n.checked_mul((site.k / 128).checked_mul(132)?)?;
     Some(vec![Draft::new(
         Fp8G128Mma {
             m: site.m,
