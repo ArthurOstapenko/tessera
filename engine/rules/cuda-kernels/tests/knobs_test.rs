@@ -2,41 +2,23 @@
 
 mod common;
 
-use common::{gb10_host, step_entry, step_text, step_text_for, tuned};
+use common::{gb10_host, sig_gate, smlp, step_entry, step_text, step_text_for, tuned};
 use tessera_cuda_kernels as _;
 use tessera_gpukit::{backend::Backend, platform::Platform};
-use tessera_graph::{DType::F32, Dim, DimExpr, DimName::Rows, Graph, Op, TensorType, View};
+use tessera_graph::{DType::F32, Dim, DimExpr, DimName::Rows, Graph, TensorType};
 use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::module::{MODULES, Target};
 use tessera_lower::{Device, Knobs, Pins, Plan, Settings, explain, lower};
 use tessera_rocm_kernels as _;
-use tessera_testkit::graphs::{MlpPart, NormGate, SharedMlp, norm_gate, shared_mlp};
-use tessera_trace::{Act, EntryKind, Model, Port, Role};
+use tessera_testkit::{freeze_local_rows, graphs::MlpPart};
+use tessera_trace::{EntryKind, Model, Port, Role};
 
-fn freeze(mut g: Graph, r: u64, keep: bool) -> Graph {
-    fn rep(e: &mut DimExpr, r: u64) {
-        match e {
-            DimExpr::Dim(Rows) => *e = DimExpr::Const(r),
-            DimExpr::Mul(a, b) | DimExpr::Add(a, b) => (rep(a, r), rep(b, r)).0,
-            _ => {}
-        }
-    }
+fn freeze(g: Graph, r: u64, keep: bool) -> Graph {
+    let mut g = freeze_local_rows(g, r);
     if !keep {
         g.dims.clear();
-    }
-    let fix = |v: &mut Vec<DimExpr>| v.iter_mut().for_each(|e| rep(e, r));
-    for n in &mut g.nodes {
-        fix(&mut n.ty.shape.0);
-        match &mut n.op {
-            Op::View(View::Reshape(s)) => fix(&mut s.0),
-            Op::View(View::Expand { to, .. }) => rep(to, r),
-            _ => {}
-        }
-    }
-    for p in g.entries.iter_mut().flat_map(|e| &mut e.inputs) {
-        fix(&mut p.ty.shape.0);
     }
     g
 }
@@ -173,19 +155,7 @@ fn mlp_norm_gate_knobs() {
     let st = Settings::default();
     let base = Device::stored(gb10_host(), &st).unwrap();
     let dev = base.clone().pinned(Pins::all(BF16_FORM));
-    let smlp = |part, wp| {
-        let sp = SharedMlp {
-            part,
-            k: 32,
-            n: 64,
-            swap_mul: false,
-            residual: false,
-            swap_add: false,
-            expose: false,
-            max_rows: 64,
-        };
-        freeze(shared_mlp(&sp), 1, wp)
-    };
+    let smlp = |part, wp| freeze(smlp(part, 32, 64, false), 1, wp);
     for i in 0..2 {
         let part = [MlpPart::Swiglu, MlpPart::Down][i];
         let rule = ["shared_swiglu_cuda", "shared_down_scaled_cuda"][i];
@@ -214,18 +184,7 @@ fn mlp_norm_gate_knobs() {
     assert_eq!(m.value(d_mg, &db.knobs, &tgt), Some((14, true)));
     let pins = Pins::default().pin("norm", F32_FORM);
     let ng_dev = base.pinned(pins.clone());
-    let ng = |r, h, wp| {
-        let sp = NormGate {
-            heads: h,
-            width: 128,
-            act: Act::Sigmoid,
-            eps: 1e-6,
-            bf16: false,
-            expose_norm: false,
-            max_rows: 64,
-        };
-        freeze(norm_gate(&sp), r, wp)
-    };
+    let ng = |r, h, wp| freeze(sig_gate(h, 128, 1e-6, 64), r, wp);
     for i in 0..2 {
         let (r, h, d, o) = [(4u64, 4u64, 8, 16), (8, 48, 4, 8)][i];
         let kb = ["norm_gate:w1_min_groups=16", "norm_gate:w4_min_groups=8"][i];

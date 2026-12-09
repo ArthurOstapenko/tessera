@@ -1,7 +1,7 @@
 //! Lowering, knob, and CUDA parity tests for `cuda_delta_tree_wy`.
 
 mod common;
-use common::{diff_cos, gpu_runs, retyped, step_entry, step_text, to_f32, tuned};
+use common::{close, gpu_runs, retyped, step_entry, step_text, to_f32, tuned};
 use tessera_cuda_kernels as _;
 use tessera_gpukit::platform::Platform;
 use tessera_graph::DType::{self, Bf16 as Bf, F16 as Fh, F32};
@@ -67,8 +67,7 @@ fn take(rf: &T7, rs: &[usize]) -> T7 {
     })
 }
 fn ok(g: &[f32], w: &[f32], t: &str) {
-    let ((d, c), f) = (diff_cos(g, w), g.iter().all(|x| x.is_finite()));
-    assert!(d < 8e-3 && c > 0.999 && f, "{t}");
+    close(g, w, 8e-3, 0.999, t);
 }
 fn rok(r: &mut dyn Run, gr: &Graph, st: &mut Store, xy: &(T7, T7), t: &str) {
     let vs: Vec<_> = xy.0.iter().map(Tensor::view).collect();

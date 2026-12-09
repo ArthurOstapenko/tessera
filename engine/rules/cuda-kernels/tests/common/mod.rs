@@ -5,11 +5,12 @@ use std::borrow::Borrow;
 
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_gpukit::platform::Platform;
-use tessera_graph::{Bf16, DType, Graph, Op};
+use tessera_graph::{Act, Bf16, DType, Graph, Op};
 use tessera_interp::Tensor;
 use tessera_lower::{Device, Limits, Plan, Settings, Source, Step};
 use tessera_run::open;
 use tessera_run_device::testing::runs;
+use tessera_testkit::graphs::{MlpPart, NormGate, SharedMlp, norm_gate, shared_mlp};
 use tessera_testkit::{cosine_f32, max_abs_diff};
 
 /// `dev` with each `kernel:knob=value` of `knobs`.
@@ -87,6 +88,45 @@ pub fn gb10_host() -> Platform {
 /// `(max_abs_diff, cosine)` between `got` and `want`.
 pub fn diff_cos(got: &[f32], want: &[f32]) -> (f32, f32) {
     (max_abs_diff(got, want), cosine_f32(got, want))
+}
+
+/// Asserts finite `got` near `want` with cosine above `cos`.
+pub fn close(got: &[f32], want: &[f32], lim: f32, cos: f32, tag: &str) {
+    let (off, c) = diff_cos(got, want);
+    let ok = got.len() == want.len() && got.iter().all(|x| x.is_finite());
+    assert!(ok && off < lim && c > cos, "{tag}: {off:.3e}");
+}
+
+/// The bits of each float.
+pub fn bits(vals: &[f32]) -> Vec<u32> {
+    vals.iter().map(|v| v.to_bits()).collect()
+}
+
+/// A plain shared MLP `part` of 64 rows.
+pub fn smlp(part: MlpPart, k: u64, n: u64, residual: bool) -> Graph {
+    shared_mlp(&SharedMlp {
+        part,
+        k,
+        n,
+        swap_mul: false,
+        residual,
+        swap_add: false,
+        expose: false,
+        max_rows: 64,
+    })
+}
+
+/// A sigmoid F32 norm gate.
+pub fn sig_gate(heads: u64, width: u64, eps: f32, max_rows: u64) -> Graph {
+    norm_gate(&NormGate {
+        heads,
+        width,
+        act: Act::Sigmoid,
+        eps,
+        bf16: false,
+        expose_norm: false,
+        max_rows,
+    })
 }
 
 /// Fixed entry of `step`. Panics on a made source.

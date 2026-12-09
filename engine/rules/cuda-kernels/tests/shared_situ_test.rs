@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{exec, live_runs, step_entry, step_text, to_f32, typed};
+use common::{exec, live_runs, step_entry, step_text, to_f32, tuned, typed};
 use tessera_cuda_kernels::{PLAIN_BODIES, SITU_BODIES};
 use tessera_gpukit::backend::Backend;
 use tessera_graph::DimName::Rows;
@@ -208,8 +208,7 @@ fn situ_parity() {
         for bf16 in [false, true] {
             let (dt, pins) = pins_for(form, bf16);
             let dev = Device::guess(&s).pinned(pins);
-            let mut off = dev.clone();
-            off.knobs.set("shared_situ_cuda:max_rows", 0).unwrap();
+            let off = tuned(&dev, &["shared_situ_cuda:max_rows=0"]);
             for (m, n, k, beta, lb, split) in cases {
                 let g = situ_graph(k, n, beta, lb, split, false, dt);
                 let ws = rt_weights(&g, &mut rng, form, dt);
@@ -233,8 +232,7 @@ fn situ_parity() {
     }
     let mx = named("mxfp8").unwrap();
     let dev = Device::guess(&s).pinned(Pins::all(mx));
-    let mut off = dev.clone();
-    off.knobs.set("shared_situ_cuda:max_rows", 0).unwrap();
+    let off = tuned(&dev, &["shared_situ_cuda:max_rows=0"]);
     // Saturation, Inf, NaN, and aligned large-x/small-scale finite range.
     let g_e = situ_graph(512, 4, 4.0, 0.0, false, false, DType::F32);
     let (mut wg, mut wu, mut xv) = (vec![0.0; 2048], vec![0.0; 2048], vec![0.0; 2048]);

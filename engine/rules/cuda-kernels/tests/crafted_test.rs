@@ -1,10 +1,11 @@
 //! Checks on crafted inputs, outside the JSON case format.
 mod common;
-use common::{exec, gb10_host, live_platform, live_runs, to_f32, typed};
+use common::{bits, exec, gb10_host, live_platform, live_runs};
+use common::{sig_gate, smlp, to_f32, tuned, typed};
 use tessera_cuda_kernels as _;
 use tessera_gpukit::backend::Backend;
 use tessera_graph::DimName::{Context, Rows};
-use tessera_graph::{Act, Bf16, Composite, DType, Graph, NodeId, Op, Region};
+use tessera_graph::{Bf16, Composite, DType, Graph, NodeId, Op, Region};
 use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_linear as _;
@@ -13,9 +14,8 @@ use tessera_lower::{Compute, Device, Pins, Plan, Recipe, Scoped, Settings, Site,
 use tessera_rocm_kernels as _;
 use tessera_testkit::Noise;
 use tessera_testkit::graphs::{Bias, Gates, Route, route};
-use tessera_testkit::graphs::{GateDown, HcMix, HcPart, MlpPart, Narrow, NarrowEpi, NormGate};
-use tessera_testkit::graphs::{SharedMlp, WideTopK, gate_down, hc_mix, narrow, norm_gate};
-use tessera_testkit::graphs::{shared_mlp, wide_top_k};
+use tessera_testkit::graphs::{GateDown, HcMix, HcPart, MlpPart, Narrow, NarrowEpi};
+use tessera_testkit::graphs::{WideTopK, gate_down, hc_mix, narrow, wide_top_k};
 fn spec(width: u64, top_k: u64, bf16: bool, bias: Bias, gates: Gates) -> Route {
     let max_rows = if gates == Gates::None { 64 } else { 2048 };
     Route {
@@ -38,11 +38,8 @@ fn device(settings: &Settings, bf16: bool, compute: Compute) -> Device {
     Device::guess(settings).pinned(pins).with_compute(compute)
 }
 fn tensor(bf16: bool, shape: Vec<usize>, vals: &[f32]) -> Tensor {
-    typed(
-        shape,
-        if bf16 { DType::Bf16 } else { DType::F32 },
-        vals.to_vec(),
-    )
+    let dt = if bf16 { DType::Bf16 } else { DType::F32 };
+    typed(shape, dt, vals.to_vec())
 }
 /// Moves input 0 to `shift` bytes into a new buffer.
 fn shift_input(plan: &mut Plan, shift: usize) {
@@ -242,8 +239,7 @@ mod gate_down {
         plan.steps.iter().any(|s| s.kernel.name() == RULE)
     }
     fn out(plan: Plan, w: &Tensor, ins: &[Tensor], settings: &Settings) -> Vec<f32> {
-        let got = exec(plan, std::slice::from_ref(w), ins, settings);
-        got[0].floats().unwrap().to_vec()
+        to_f32(&exec(plan, std::slice::from_ref(w), ins, settings)[0])
     }
     fn row(rows: usize, width: usize, val: f32) -> Tensor {
         Tensor::f32(vec![rows, width], vec![val; rows * width])
@@ -386,11 +382,7 @@ mod gate_down {
         let lanes: Vec<usize> = (1..18).map(|j| 128 * j).collect();
         let ins = [overflow_rows(1, 2304, &lanes), row(1, 2304, 0.0)];
         let w = sparse([64, 4608], &[(0, 1.0)]);
-        let warps1 = {
-            let mut d = dev.clone();
-            d.knobs.parse("pair_rms_concat:warps=1").unwrap();
-            d
-        };
+        let warps1 = tuned(&dev, &["pair_rms_concat:warps=1"]);
         let barred = dev
             .clone()
             .without("pair_lane_rms")
@@ -485,9 +477,9 @@ mod wide_top_k {
         };
         let mut rng = Noise(4099);
         for (rows, width, k, knob) in [
-            (1usize, 65_536usize, 2048u64, ""),
-            (256, 16_384, 256, ""),
-            (256, 16_384, 256, "fast_top_k:splits=4"),
+            (1usize, 65_536usize, 2048u64, &[][..]),
+            (256, 16_384, 256, &[]),
+            (256, 16_384, 256, &["fast_top_k:splits=4"]),
         ] {
             let spec = WideTopK {
                 max_rows: rows as u64,
@@ -501,17 +493,14 @@ mod wide_top_k {
             (x[0], x[2], x[width - 1]) = (4.0, 4.0, f32::NEG_INFINITY);
             let inputs = [Tensor::f32(vec![rows, width], x)];
             let want = run(&g, &[], 0, &inputs).unwrap();
-            let mut dev = Device::guess(&settings);
-            if !knob.is_empty() {
-                dev.knobs.parse(knob).unwrap();
-            }
+            let dev = tuned(&Device::guess(&settings), knob);
             let sizes = [(Rows, rows as u64), (Context, width as u64)];
             let plan = lower(&g, 0, &sizes, &dev).unwrap();
             let got = exec(plan, &[], &inputs, &settings);
             assert_eq!(
                 got[0].indices().unwrap(),
                 want[0].indices().unwrap(),
-                "rows={rows} {knob}"
+                "rows={rows} {knob:?}"
             );
         }
     }
@@ -561,14 +550,8 @@ mod narrow {
             let (x, w) = (Tensor::f32(vec![rows, 64], x), Tensor::f32(vec![4, 64], w));
             let want = run(&g, std::slice::from_ref(&w), 0, std::slice::from_ref(&x)).unwrap();
             let got = exec(plan(&g, rows, Pins::all(BF16_FORM), &s), &[w], &[x], &s);
-            let bits = |t: &Tensor| {
-                t.floats()
-                    .unwrap()
-                    .iter()
-                    .map(|v| v.to_bits())
-                    .collect::<Vec<_>>()
-            };
-            assert_eq!(bits(&got[0]), bits(&want[0]), "rows={rows}");
+            let [g, w] = [&got[0], &want[0]].map(|t| bits(t.floats().unwrap()));
+            assert_eq!(g, w, "rows={rows}");
         }
         for epi in [
             NarrowEpi::HcInject,
@@ -585,10 +568,7 @@ mod narrow {
             }
             let (ins, ws) = ([Tensor::f32(vec![4, 64], x)], [Tensor::f32(vec![4, 64], w)]);
             let got = exec(plan(&g, 4, Pins::all(BF16_FORM), &s), &ws, &ins, &s);
-            assert!(
-                got[0].floats().unwrap().iter().all(|v| !v.is_nan()),
-                "{epi:?}"
-            );
+            assert!(to_f32(&got[0]).iter().all(|v| !v.is_nan()), "{epi:?}");
         }
     }
     /// Bf16 activations round at each stage boundary.
@@ -646,16 +626,7 @@ mod shared_mlp {
                 (MlpPart::Down, false),
                 (MlpPart::Down, true),
             ] {
-                let g = shared_mlp(&SharedMlp {
-                    part,
-                    k: 32,
-                    n: 2,
-                    swap_mul: false,
-                    residual,
-                    swap_add: false,
-                    expose: false,
-                    max_rows: 64,
-                });
+                let g = smlp(part, 32, 2, residual);
                 let mut x = vec![0.0f32; 32];
                 (x[0], x[1]) = (f32::from_bits(x_bits), 1.0);
                 let mut ins = vec![Tensor::f32(vec![1, 32], x)];
@@ -713,15 +684,7 @@ mod norm_gate {
     fn go(s: &Settings, pins: Pins, eps: f32, ins: [Vec<f32>; 3]) -> Vec<f32> {
         let [w, x, z] = ins;
         let width = w.len();
-        let g = norm_gate(&NormGate {
-            heads: 1,
-            width: width as u64,
-            act: Act::Sigmoid,
-            eps,
-            bf16: false,
-            expose_norm: false,
-            max_rows: 2048,
-        });
+        let g = sig_gate(1, width as u64, eps, 2048);
         let plan = lower(&g, 0, &[(Rows, 1)], &Device::guess(s).pinned(pins)).unwrap();
         assert_eq!(plan.steps.len(), 1);
         let row = |v| Tensor::f32(vec![1, 1, width], v);

@@ -6,7 +6,7 @@ use tessera_attention as _;
 use tessera_cuda_kernels as _;
 use tessera_kernels as _;
 
-use common::{diff_cos, exec, gpu_runs, retyped, step_entry, step_text, tuned};
+use common::{bits, close, diff_cos, exec, gpu_runs, retyped, step_entry, step_text, tuned};
 use tessera_gpukit::platform::Platform;
 use tessera_graph::{DType::Bf16 as Bf, DimExpr, DimName::Rows, Graph, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
@@ -44,11 +44,6 @@ fn make_inputs([h, kh, dk, dv]: [usize; 4], sl: Vec<u32>, pos: Vec<u32>, seed: u
         v(rh, |x| 0.05 + 0.10 * x.abs()),
     ];
     pack([r, h, kh, dk, dv], qkv, gb, [sl, pos])
-}
-fn assert_close(got: &[f32], want: &[f32], lim: f32, min_cos: f32, lbl: &str) {
-    let (off, cos) = diff_cos(got, want);
-    let ok = got.len() == want.len() && got.iter().all(|x| x.is_finite());
-    assert!(ok && off < lim && cos > min_cos, "{lbl}: {off:.3e}");
 }
 type WyEnv<'a> = (&'a Graph, &'a Device, &'a Settings);
 type WyIo<'a> = ([Tensor; 7], Option<&'a [Tensor; 7]>);
@@ -175,7 +170,7 @@ fn cuda_delta_parity() {
         assert_eq!(step_entry(&plan.steps[0]), entry);
         let mut r: Box<dyn Run> = open(plan, &settings).unwrap();
         let chk = |got: &Tensor, w: &Tensor, tag| {
-            assert_close(got.floats().unwrap(), w.floats().unwrap(), tol, cos, tag);
+            close(got.floats().unwrap(), w.floats().unwrap(), tol, cos, tag);
         };
         chk(&r.run(&v_pf).unwrap()[0], &want_pf, t0);
         r.replan(&plan_dec).unwrap();
@@ -266,7 +261,7 @@ fn cuda_delta_parity() {
     let p64 = lower(&g64, 0, &[(Rows, 32)], &dev).unwrap();
     let g = exec(p64, &[], &in64, &settings);
     let (gf, wf) = (g[0].floats().unwrap(), w64[0].floats().unwrap());
-    assert_close(gf, wf, 1e-4, 0.999999, "d64");
+    close(gf, wf, 1e-4, 0.999999, "d64");
 }
 
 fn ssm_nem(seqs: u64, rows: u64) -> Graph {
@@ -308,10 +303,7 @@ fn cuda_delta_one_exact() {
             let vs: Vec<_> = ins.iter().map(Tensor::view).collect();
             let [a, b] = runners.each_mut().map(|r| r.run(&vs).unwrap().remove(0));
             let (af, bf) = (a.floats().unwrap(), b.floats().unwrap());
-            assert!(
-                af.iter().zip(bf).all(|(x, y)| x.to_bits() == y.to_bits()),
-                "{tag} {i}"
-            );
+            assert_eq!(bits(af), bits(bf), "{tag} {i}");
         }
     };
     let gd = ragged_delta(4, [4, 2, 128, 128], 256);
