@@ -401,10 +401,34 @@ pub(crate) fn meminfo(field: &str) -> u64 {
     kib.unwrap_or(0) * 1024
 }
 
-/// Physical memory on this machine, or zero when unknown.
+/// Memory this process may use, or zero when unknown.
 #[cfg(not(target_os = "macos"))]
 pub fn host_memory() -> u64 {
-    meminfo("MemTotal:")
+    let total = meminfo("MemTotal:");
+    match cgroup_num("memory.max") {
+        Some(max) if total == 0 => max,
+        Some(max) => total.min(max),
+        None => total,
+    }
+}
+
+/// This process's cgroup v2 directory, if it has one.
+#[cfg(not(target_os = "macos"))]
+fn cgroup_dir() -> Option<std::path::PathBuf> {
+    let own = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let group = own.lines().find_map(|l| l.strip_prefix("0::"))?;
+    Some(std::path::Path::new("/sys/fs/cgroup").join(group.trim_start_matches('/')))
+}
+
+/// A cgroup v2 file's text. `memory.max` reads `max` when unlimited.
+#[cfg(not(target_os = "macos"))]
+fn cgroup_read(name: &str) -> Option<String> {
+    std::fs::read_to_string(cgroup_dir()?.join(name)).ok()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn cgroup_num(name: &str) -> Option<u64> {
+    cgroup_read(name)?.trim().parse().ok()
 }
 
 /// Host memory free without swapping, or zero when unknown.
@@ -417,18 +441,11 @@ pub fn host_available() -> u64 {
 #[cfg(not(target_os = "macos"))]
 pub fn host_headroom() -> u64 {
     let free = host_available();
-    let own = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
-    let Some(group) = own.lines().find_map(|l| l.strip_prefix("0::")) else {
-        return free;
-    };
-    let dir = std::path::Path::new("/sys/fs/cgroup").join(group.trim_start_matches('/'));
-    let read = |name: &str| std::fs::read_to_string(dir.join(name)).ok();
-    let num = |name: &str| read(name)?.trim().parse::<u64>().ok();
-    let (Some(max), Some(used)) = (num("memory.max"), num("memory.current")) else {
+    let (Some(max), Some(used)) = (cgroup_num("memory.max"), cgroup_num("memory.current")) else {
         return free;
     };
     // Inactive page cache is reclaimable, as in `MemAvailable`.
-    let stat = read("memory.stat").unwrap_or_default();
+    let stat = cgroup_read("memory.stat").unwrap_or_default();
     let cache = stat.lines().find_map(|l| l.strip_prefix("inactive_file "));
     let cache = cache
         .and_then(|v| v.trim().parse::<u64>().ok())
