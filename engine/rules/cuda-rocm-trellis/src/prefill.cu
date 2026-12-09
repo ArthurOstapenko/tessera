@@ -74,7 +74,7 @@ static __device__ __forceinline__ void dtr_run_mma(
     const u32* wtiles, const u32* btab, u32 j, u32 lane, u32 active_ti,
     const trellis::word_map& wm, float acc[NT][4]) {
 #if DTR_MX8
-    if constexpr ((K2 % 2u) == 0u && (trellis::book_scale<BOOK>() == 1.0f || BOOK == trellis::BOOK_PMUL1X_F16)) {
+    if constexpr ((K2 % 2u) == 0u && (trellis::book_scale<BOOK>() == 1.0f || BOOK == trellis::BOOK_PMUL1X_F16 || BOOK == trellis::BOOK_MUL1_F16)) {
         if constexpr (NT >= 2u) {
             if (active_ti < NT) { trellis::blk_mma_mx8<K2 / 2u, BOOK, NT, true>(wtiles, btab, j, lane, wm, acc, active_ti); return; }
         }
@@ -209,7 +209,8 @@ static __device__ __forceinline__ void dtr_kloop(
 #if defined(PTR_PREFILL)
         u32 nw[trellis::blk_regs<K2>]; trellis::blk_load_k2<K2, true>(gb, tid, aligned, nw); load_x(btab[0], 0u);
 #else
-        dtr_load_w<K2>(wtiles[0], gb, 0u, aligned, tid, w_pol);
+        constexpr bool W_DIR = DTR_MX8 && K2 > 8u && NT >= 8u;
+        if constexpr (!W_DIR) dtr_load_w<K2>(wtiles[0], gb, 0u, aligned, tid, w_pol);
         if constexpr (BS == 2u) load_x(btab[0], 0u, 0u);
 #endif
         matmul::cp_commit();
@@ -218,14 +219,14 @@ static __device__ __forceinline__ void dtr_kloop(
 #if defined(PTR_PREFILL)
             trellis::blk_store_k2<K2>(nw, tid, wtiles);
 #else
-            if constexpr (BS == 1u) { load_x(btab[0], c0, 0u); matmul::cp_commit(); }
+            const u8* gb_cur = gb; if constexpr (BS == 1u) { load_x(btab[0], c0, 0u); matmul::cp_commit(); }
 #endif
             if (has_nxt) {
                 gb += sG;
 #if defined(PTR_PREFILL)
                 trellis::blk_load_k2<K2, true>(gb, tid, aligned, nw); load_x(btab[bst ^ 1u], c0 + 1u);
 #else
-                dtr_load_w<K2>(wtiles[st ^ 1u], gb, 0u, aligned, tid, w_pol);
+                if constexpr (!W_DIR) dtr_load_w<K2>(wtiles[st ^ 1u], gb, 0u, aligned, tid, w_pol);
                 if constexpr (BS == 2u) load_x(btab[st ^ 1u], c0 + 1u, 0u);
 #endif
                 matmul::cp_commit(); matmul::cp_wait1();
@@ -234,7 +235,7 @@ static __device__ __forceinline__ void dtr_kloop(
 #if defined(PTR_PREFILL)
             dtr_run_mma<K2, BOOK, NT>(wtiles, btab[bst], j, lane, active_ti, wm, acc);
 #else
-            dtr_run_mma<K2, BOOK, NT>(wtiles[st], btab[bst], j, lane, active_ti, wm, acc);
+            dtr_run_mma<K2, BOOK, NT>(W_DIR ? reinterpret_cast<const u32*>(gb_cur) : wtiles[st], btab[bst], j, lane, active_ti, wm, acc);
 #endif
             if (has_nxt) prim::block_sync();
         }
@@ -450,7 +451,7 @@ DTR_PRE_DEF(dtr_pre_k4_t16r, 16u, false, true, DTR_T16_BLK)
 // Only the `bits` and `book` branch of this launch.
 DTR_PK2_DEF(DTR_PGEN_NAME(PRE_ONLY_NT, PRE_ONLY_K2, PRE_ONLY_BOOK), PRE_ONLY_K2, PRE_ONLY_BOOK,
             PRE_ONLY_NT, DTR_PK2_BLK)
-#elif defined(PRE_ONLY_K2_GEN) && (!DTR_MX8 || PRE_ONLY_BOOK == 3)
+#elif defined(PRE_ONLY_K2_GEN) && (!DTR_MX8 || PRE_ONLY_BOOK == 3 || PRE_ONLY_BOOK == 5)
 #define DTR_PK2_N2(P, NT) P##_##NT
 #define DTR_PK2_N(P, NT) DTR_PK2_N2(P, NT)
 #define DTR_PK2_T(P, K2, BOOK) DTR_PK2_DEF(DTR_PK2_N(P, PRE_ONLY_NT), K2, BOOK, PRE_ONLY_NT, DTR_PK2_BLK)

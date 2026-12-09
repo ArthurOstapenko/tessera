@@ -490,8 +490,11 @@ dtr_mma_kernel! {
         emits: pre_mma_emits,
         rocm_needs: |_: &TrellisPreMma| rocm_needs(ROCM_SMEM_PRE, THREADS, true),
         cuda_smem: |t: &TrellisPreMma| match (t.tile, t.mx8) {
-            (128, _) if t.bits > 8 => 45_056,
+            (128, true) if t.bits > 8 => 34_832,
+            (128, false) if t.bits > 8 => 45_056,
+            (64, true) if t.bits > 8 => 20_736,
             (64, false) if t.bits > 8 => 28_672,
+            (_, true) if t.bits > 8 => 33_280,
             _ if t.bits > 8 => 40_960,
             (128, true) if is_k2_form(t.bits, t.book) && matches!(t.bits, 3 | 4) => {
                 (8704 + 2 * 256 * t.bits as usize) * 4

@@ -754,11 +754,13 @@ fn dense_f16_mx8_knob() {
             "{fname} rows={rows} on={on} smem"
         );
     };
-    // Default (mx8_f16=0): all pmul1x_f16 stay FP16.
+    // Default (mx8_f16=0): pmul1x_f16 and mul1_f16 stay FP16.
     check_form("trellis_k1p5_pmul1x_f16", 32, false, false, 24_576);
     check_form("trellis_k1p5_pmul1x_f16", 64, false, false, 38_912);
     check_form("trellis_k2_pmul1x_f16", 64, false, false, 40_960);
-    // Opt-in (mx8_f16=1): k1p5/k2/k3/k4 use MXFP8 + compact smem, k2p5/k4p5 stay FP16.
+    check_form("trellis_k6_mul1_f16", 64, false, false, 28_672);
+    check_form("trellis_k6_mul1_f16", 128, false, false, 45_056);
+    // Opt-in (mx8_f16=1): k1p5..k4 pmul1x_f16 and k2..k6 mul1_f16 use MXFP8.
     check_form("trellis_k1p5_pmul1x_f16", 32, true, true, 20_736);
     check_form("trellis_k1p5_pmul1x_f16", 64, true, true, 23_552);
     check_form("trellis_k1p5_pmul1x_f16", 128, true, true, 40_960);
@@ -769,6 +771,15 @@ fn dense_f16_mx8_knob() {
     check_form("trellis_k4_pmul1x_f16", 64, true, true, 33_792);
     check_form("trellis_k2p5_pmul1x_f16", 64, true, false, 49_152);
     check_form("trellis_k4p5_pmul1x_f16", 64, true, false, 28_672);
+    check_form("trellis_k2_mul1_f16", 64, true, true, 25_600);
+    check_form("trellis_k3_mul1_f16", 64, true, true, 33_792);
+    check_form("trellis_k4_mul1_f16", 64, true, true, 33_792);
+    check_form("trellis_k5_mul1_f16", 32, true, true, 33_280);
+    check_form("trellis_k5_mul1_f16", 64, true, true, 20_736);
+    check_form("trellis_k5_mul1_f16", 128, true, true, 34_832);
+    check_form("trellis_k6_mul1_f16", 32, true, true, 33_280);
+    check_form("trellis_k6_mul1_f16", 64, true, true, 20_736);
+    check_form("trellis_k6_mul1_f16", 128, true, true, 34_832);
 
     // Fused RmsNorm + paired rotated matmuls also switch to MXFP8 dtr_prep_fused.
     let mut rms_mm = linear(&[Dim::bounded(Rows, 64)], 512, 256);
@@ -816,9 +827,21 @@ fn dense_f16_mx8_knob() {
         return;
     }
     let mut rng = Noise(0x40A8_F160);
-    for k2 in [3u32, 4, 6, 8] {
+    let cases: &[(u32, Codebook, &[usize])] = &[
+        (3, Codebook::Pmul1xF16, &[32, 37]),
+        (4, Codebook::Pmul1xF16, &[32, 37]),
+        (6, Codebook::Pmul1xF16, &[32, 37]),
+        (8, Codebook::Pmul1xF16, &[32, 37]),
+        (4, Codebook::Mul1F16, &[32, 64]),
+        (6, Codebook::Mul1F16, &[32, 64]),
+        (8, Codebook::Mul1F16, &[32, 64]),
+        (10, Codebook::Mul1F16, &[32, 64, 137]),
+        (12, Codebook::Mul1F16, &[32, 64, 128, 137]),
+    ];
+    let wide_plain = linear(&[Dim::bounded(Rows, 256)], 1024, OUT as u64);
+    for &(k2, book, ms) in cases {
         let (load, w_f32, weight) =
-            make_dense_weight([1024, OUT], k2, Codebook::Pmul1xF16, 1, || rng.word() as u8);
+            make_dense_weight([1024, OUT], k2, book, 1, || rng.word() as u8);
         let mut shape = Knobs::default();
         shape.set("trellis_mma:mx8_f16", 1).unwrap();
         let recipe = Recipe {
@@ -828,16 +851,16 @@ fn dense_f16_mx8_knob() {
             ..Recipe::default()
         };
         let dev = Device::default().on(platform.clone()).with(&recipe);
-        for m in [32usize, 37] {
+        for &m in ms {
             let x_data: Vec<f32> = (0..m * 1024).map(|_| rng.draw() * 0.5).collect();
             let want = ref_matmul(&x_data, &w_f32, [m, 1024, OUT]);
             let x = Tensor::f32(vec![m, 1024], x_data);
-            let plan = low(&plain, m as u64, &dev);
+            let plan = low(&wide_plain, m as u64, &dev);
             assert!(
                 cuda_texts(&plan)
                     .iter()
                     .any(|(_, e, t)| *e == "dtr_prep" && !t.contains(FORCE_FP16)),
-                "live k2={k2} m={m} missed MXFP8 dtr_prep"
+                "live k2={k2} {book:?} m={m} missed MXFP8 dtr_prep"
             );
             let mut runner = open(plan, &target).unwrap();
             runner.load_weight(0, &weight).unwrap();
