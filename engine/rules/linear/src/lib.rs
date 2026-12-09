@@ -20,7 +20,6 @@ pub use product::{Product, Variant};
 pub use site::{
     Epi, MatmulBase, MmDims, check_mm_base, check_mm_base_rows, check_mm_base_with, epi_mid_bf16,
     gemv_epilogue, is_io, match_cuda_scaled_site, match_cuda_site, match_epi_site, match_mm_site,
-    peel_near_concat,
 };
 pub use stacked::blocks;
 pub use tiled::{BF16, PARTS, SCHEDULES, Schedule, Tiled};

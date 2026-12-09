@@ -5,6 +5,7 @@ mod attn_res;
 mod fp8_g128;
 mod gate;
 mod lmhead;
+mod near;
 mod qsa;
 mod route;
 mod route_gemv;

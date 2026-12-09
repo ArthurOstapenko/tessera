@@ -3,7 +3,7 @@
 use tessera_device::epilogue::{self, EPI_ROW_SCALE_ADD, has_bias2, has_other};
 use tessera_graph::Order;
 use tessera_linear::io::{THREADS, cuda_needs, epi_accepts, push_epi_reads, x_accepts};
-use tessera_linear::{MmDims, check_mm_base_rows, match_cuda_scaled_site, peel_near_concat};
+use tessera_linear::{MmDims, check_mm_base_rows, match_cuda_scaled_site};
 use tessera_lower::form::{F16_FORM, Load as Stored};
 use tessera_lower::module::Target;
 use tessera_lower::sites::Near;
@@ -181,7 +181,7 @@ fn near_site(tree: &Tree, mat: T) -> Option<NearSite> {
     if m < tune.min_m() || n < tune.min_n() {
         return None;
     }
-    let (src, pre) = match peel_near_concat(&near, tree) {
+    let (src, pre) = match near.peel_concat(tree) {
         Some((p, body, pp)) if u32::try_from(pp).is_ok() => (body, Some((p, pp))),
         _ => (near.src, None),
     };
