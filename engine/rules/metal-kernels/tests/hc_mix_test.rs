@@ -5,7 +5,7 @@ use tessera_linear as _;
 use tessera_metal_kernels as _;
 
 use tessera_graph::DimName::{Hidden, Rows};
-use tessera_graph::{Act, DType, Dim, DimName, EntryKind, Graph, Role, TensorType};
+use tessera_graph::{Act, DType, Dim, DimExpr, DimName, EntryKind, Graph, Role, TensorType};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::{Device, Pins, Source, lower};
@@ -43,7 +43,8 @@ fn fill(shape: Vec<usize>, rng: &mut Noise) -> Tensor {
     Tensor::f32(shape, (0..n).map(|_| rng.draw() * 0.25).collect())
 }
 
-fn up_mix_graph(hidden: u64, k: u64) -> Graph {
+/// The up-mix over `Rows`, or over `Rows` by `pairs`.
+fn up_mix_graph(hidden: u64, k: u64, pairs: Option<u64>) -> Graph {
     let m = Model::new(vec![
         Dim::bounded(Rows, 16),
         Dim::fixed(HC, 4),
@@ -51,13 +52,26 @@ fn up_mix_graph(hidden: u64, k: u64) -> Graph {
         Dim::fixed(RANK, k),
     ]);
     let w: UpW = tessera_trace::declare(&m);
-    let d_ty = TensorType::new([Rows, RANK], DType::F32);
-    let h_ty = TensorType::new(vec![Rows.into(), HC * Hidden], DType::F32);
+    let mut lead: Vec<DimExpr> = vec![Rows.into()];
+    lead.extend(pairs.map(DimExpr::from));
+    let shaped = |tail: &[DimExpr]| [&lead[..], tail].concat();
+    let d_ty = TensorType::new(shaped(&[RANK.into()]), DType::F32);
+    let h_ty = TensorType::new(shaped(&[HC * Hidden]), DType::F32);
     let [down, hn] = m.entry(EntryKind::Forward, [port(d_ty), port(h_ty)]);
-    let mix = hn
-        .mul(&down.matmul(&w.up).act(Act::Sigmoid))
-        .reshape(vec![Rows.into(), HC.into(), Hidden.into()])
-        .mean(1);
+    let ports = [("down", &down), ("up", w.up.stored()), ("x", &hn)];
+    let [mix] = m.tapped("hc_up_mix", &ports, ["mix"], || {
+        let gate = down.matmul(&w.up);
+        let mix_w = gate.act(Act::Sigmoid);
+        let gated = hn.mul(&mix_w);
+        let streams = gated.reshape(shaped(&[HC.into(), Hidden.into()]));
+        let taps = vec![
+            ("gate", gate),
+            ("mix_w", mix_w),
+            ("gated", gated),
+            ("streams", streams.clone()),
+        ];
+        ([streams.mean(lead.len() as u32)], Vec::new(), taps)
+    });
     m.finish([(Role::Logits, &mix)])
 }
 
@@ -130,21 +144,25 @@ fn hc_mix_parity() {
     else {
         return;
     };
-    let dev = Device::guess(&settings).pinned(Pins::all(BF16_FORM));
+    let dev = Device::guess(&settings)
+        .pinned(Pins::all(BF16_FORM))
+        .favoring("metal_hc_up_mix");
     let mut rng = Noise(0x1122_3344);
-    for &(rows, hidden, k, want_entry) in &[
-        (1usize, 2048usize, 256usize, "mhcm_up_mix_m1"),
-        (2, 2048, 256, "mhcm_up_mix_m2"),
-        (4, 2048, 256, "mhcm_up_mix_m4"),
-        (3, 130, 64, "mhcm_up_mix_gen"),
-        (6, 256, 320, "mhcm_up_mix_gen"),
+    for &(rows, hidden, k, pairs, want_entry) in &[
+        (1usize, 2048usize, 256usize, None, "mhcm_up_mix_m1"),
+        (2, 2048, 256, None, "mhcm_up_mix_m2"),
+        (4, 2048, 256, None, "mhcm_up_mix_m4"),
+        (3, 130, 64, None, "mhcm_up_mix_gen"),
+        (6, 256, 320, None, "mhcm_up_mix_gen"),
+        (2, 256, 64, Some(2), "mhcm_up_mix_m4"),
     ] {
-        let g = up_mix_graph(hidden as u64, k as u64);
+        let g = up_mix_graph(hidden as u64, k as u64, pairs);
+        let shaped = |w: usize| [vec![rows], vec![2; pairs.iter().len()], vec![w]].concat();
         let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
         assert_eq!(plan_entries(&plan), [want_entry], "{rows}x{hidden}x{k}");
         let w_rt = bf16_rt(&fill(vec![4 * hidden, k], &mut rng));
-        let down = fill(vec![rows, k], &mut rng);
-        let hn = fill(vec![rows, 4 * hidden], &mut rng);
+        let down = fill(shaped(k), &mut rng);
+        let hn = fill(shaped(4 * hidden), &mut rng);
         let want = run(
             &g,
             std::slice::from_ref(&w_rt),

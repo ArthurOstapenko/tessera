@@ -1,7 +1,7 @@
 //! Fused Metal HyperConn up-mix and down+inject decode kernels.
 
 use crate::form_bf16;
-use tessera_graph::{Act, DimExpr, Op, Order, Stage, View};
+use tessera_graph::{DimExpr, Op, Order, Stage, View};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, writable};
 use tessera_lower::{
     Arg, Backend, Draft, GUESS, Kernel, Launch, Load, Needs, Ops, Shape, Step, T, Term, Tree,
@@ -44,14 +44,6 @@ fn entry_for_rows(prefix: &str, rows: usize) -> &'static str {
     }
 }
 
-struct Bf16Gemv {
-    x: T,
-    w: T,
-    rows: usize,
-    n: usize,
-    k: usize,
-}
-
 /// Rows, width and depth of F32 `x` by BF16 `w`.
 fn gemv_sizes(tree: &Tree, x: T, w: T, out: T) -> Option<[usize; 3]> {
     if !tree.leaf(w) || !is_bf16(tree.node(w).form) || !is_f32(tree.node(x).form) {
@@ -70,16 +62,6 @@ fn gemv_sizes(tree: &Tree, x: T, w: T, out: T) -> Option<[usize; 3]> {
     let rows = x_elems / k;
     let fits = (1..=MAX_ROWS).contains(&rows) && tree.elements(out) == rows * n;
     fits.then_some([rows, n, k])
-}
-
-fn decode_bf16_mm(tree: &Tree, mat_id: T) -> Option<Bf16Gemv> {
-    let mat = tree.node(mat_id);
-    if mat.term != Term::Op(Op::Matmul) {
-        return None;
-    }
-    let [x, w] = mat.args[..] else { return None };
-    let [rows, n, k] = gemv_sizes(tree, x, w, mat_id)?;
-    Some(Bf16Gemv { x, w, rows, n, k })
 }
 
 /// Single-launch Metal 4-stream HyperConn up-projection and stream collapse.
@@ -156,79 +138,37 @@ impl UpMixMetal {
     }
 }
 
-fn up_mix_arm(
-    tree: &Tree,
-    sig_id: T,
-    hn_id: T,
-    rows: usize,
-    hidden: usize,
-) -> Option<(T, T, usize)> {
-    let sig = (!tree.root(sig_id)).then(|| tree.node(sig_id))?;
-    if sig.term != Term::Stage(Stage::Act(Act::Sigmoid))
-        || tree.node(hn_id).shape != sig.shape
-        || !is_f32(tree.node(hn_id).form)
-    {
-        return None;
+tessera_composites::want! {
+    /// The gated mean of HyperConn streams.
+    const UP_MIX = "metal_hc_up_mix" reads "hc_up_mix" {
+        inputs: ["down", "up", "x"],
+        outputs: ["mix"],
+        values: [],
+        bodies: [0x0dc2_72b6_2fbf_eb5a, 0x8425_74fb_4c54_a4d4],
     }
-    let mat_id = sig.args[0];
-    if tree.root(mat_id) {
-        return None;
-    }
-    let g = decode_bf16_mm(tree, mat_id)?;
-    let total_hc = rows * HC_STREAMS * hidden;
-    (g.rows == rows
-        && g.n == HC_STREAMS * hidden
-        && tree.elements(hn_id) == total_hc
-        && u32::try_from(hidden).is_ok()
-        && u32::try_from(g.k).is_ok())
-    .then_some((g.x, g.w, g.k))
 }
 
 fn propose_up_mix(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Draft>> {
-    let Term::Op(Op::Mean(axis)) = tree.node(at).term else {
-        return None;
-    };
-    if !is_f32(tree.node(at).form) {
-        return None;
-    }
-    let res_id = tree.node(at).args[0];
-    let res = (!tree.root(res_id)).then(|| tree.node(res_id))?;
-    if !matches!(res.term, Term::Op(Op::View(View::Reshape(_)))) {
-        return None;
-    }
-    let (&hidden, prefix) = res.shape.split_last()?;
-    let (&hc, _) = prefix.split_last()?;
-    if axis as usize != prefix.len() - 1 || hc != HC_STREAMS || hidden == 0 {
+    let tessera_composites::Named {
+        inputs: [down, w, hn],
+        outputs: [mix],
+        ..
+    } = tessera_composites::Named::<3, 1, 0, 0, 0>::find(tree, at, &UP_MIX)?;
+    let &hidden = tree.node(mix).shape.last()?;
+    let [rows, n, k] = gemv_sizes(tree, down, w, hn)?;
+    let plain = is_f32(tree.node(mix).form) && is_f32(tree.node(hn).form);
+    if !plain || n != HC_STREAMS * hidden || tree.elements(mix) != rows * hidden {
         return None;
     }
-    let mul_id = res.args[0];
-    let mul = (!tree.root(mul_id)).then(|| tree.node(mul_id))?;
-    let [a, b] = mul.args[..] else { return None };
-    if mul.term != Term::Stage(Stage::Mul) {
-        return None;
-    }
-    let total_hc = tree.elements(mul_id);
-    if total_hc == 0 || !total_hc.is_multiple_of(hc * hidden) {
-        return None;
-    }
-    let rows = total_hc / (hc * hidden);
-    if !(1..=MAX_ROWS).contains(&rows) || tree.elements(at) != rows * hidden {
-        return None;
-    }
-    let (down_id, w_id, hn_id, k) = [(a, b), (b, a)]
-        .into_iter()
-        .find_map(|(s, h)| up_mix_arm(tree, s, h, rows, hidden).map(|(d, w, k)| (d, w, h, k)))?;
+    u32::try_from(hidden).ok()?;
+    u32::try_from(k).ok()?;
     let kernel = UpMixMetal {
         rows,
         width: hidden,
         rank: k,
         tune: port.tune(&tree.knobs, &plan_target(tree, rows)),
     };
-    Some(vec![Draft::new(
-        kernel,
-        [down_id, w_id, hn_id],
-        rows * hidden,
-    )])
+    Some(vec![Draft::new(kernel, [down, w, hn], rows * hidden)])
 }
 
 /// Fused HyperConn down (`scale+silu`) and inject (`scale+sigmoid+scale`) GEMV.
