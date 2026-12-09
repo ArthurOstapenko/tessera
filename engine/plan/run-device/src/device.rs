@@ -1,7 +1,7 @@
 //! Replays a plan on any GPU over the device traits.
 
 use crate::cache::{
-    GraphKey, GraphSet, Lru, MAX_GRAPH_STEPS, MAX_GRAPHS, MAX_PREPARED_STEPS, Prepared, store_graph,
+    GraphKey, GraphSet, Lru, MAX_PREPARED_STEPS, Prepared, graph_budget, store_graph,
 };
 use crate::lanes::LaneSync;
 use crate::marks;
@@ -173,6 +173,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         if settings.memory == Memory::Device {
             base.extend_budget(tessera_gpukit::attic::available(settings));
         }
+        let (max_graphs, max_graph_steps) = graph_budget(ctx.platform().memory);
         let mut runner = Self {
             ctx,
             base,
@@ -188,7 +189,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             compiled: Kernels::default(),
             plans: Lru::bounded(usize::MAX, MAX_PREPARED_STEPS),
             ptrs: Vec::new(),
-            graphs: Lru::bounded(MAX_GRAPHS, MAX_GRAPH_STEPS),
+            graphs: Lru::bounded(max_graphs, max_graph_steps),
             evicted: Vec::new(),
             retired: Vec::new(),
             dirty: false,

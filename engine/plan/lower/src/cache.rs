@@ -5,7 +5,38 @@ use crate::cost::Device;
 use crate::{Error, Report, Wants, explain_upto, lower_upto};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use tessera_graph::{DimName, Graph, Size};
+use tessera_graph::{DimName, Graph, Op, Size};
+
+/// Whether `g` has an attention op reading `Segments`.
+fn uses_segments(g: &Graph) -> bool {
+    g.nodes.iter().any(|n| match &n.op {
+        Op::Attend(a) if a.sinks => true,
+        Op::Attend(a) if !a.ragged => false,
+        Op::Attend(a) if !a.picked => true,
+        Op::Attend(_) => {
+            let q_w = n
+                .args
+                .first()
+                .and_then(|id| g.nodes[id.0 as usize].ty.shape.0.last());
+            let v_w = n
+                .args
+                .get(2)
+                .and_then(|id| g.nodes[id.0 as usize].ty.shape.0.last());
+            q_w == v_w
+        }
+        _ => false,
+    })
+}
+
+/// Whether any node in `g` depends on bounded `Context`.
+fn uses_context(g: &Graph) -> bool {
+    g.nodes.iter().any(|n| {
+        n.ty.shape.0.iter().any(|e| {
+            e.value(&g.dims, &|d| (d != DimName::Context).then_some(1))
+                .is_none()
+        })
+    })
+}
 
 /// A plan holds while its graph and device stay unchanged.
 pub type CacheKey = (u64, usize, Wants, Vec<(DimName, u64)>, Vec<DimName>, u64);
@@ -30,8 +61,8 @@ pub struct Cache {
     steps: usize,
     max_plans: usize,
     max_steps: usize,
-    /// Each graph seen, by address, with its hash.
-    graphs: Vec<(*const Graph, u64)>,
+    /// Each graph seen: address, hash, and dim usage flags.
+    graphs: Vec<(*const Graph, u64, bool, bool)>,
     pub hits: usize,
 }
 
@@ -54,15 +85,15 @@ impl Cache {
             hits: 0,
         }
     }
-    /// The graph's hash, computed once per graph it is given.
-    fn graph(&mut self, g: &Graph) -> u64 {
+    /// The graph's hash and lowering dim flags, cached once.
+    fn graph(&mut self, g: &Graph) -> (u64, bool, bool) {
         let at = std::ptr::from_ref(g);
-        match self.graphs.iter().find(|(seen, _)| *seen == at) {
-            Some((_, hash)) => *hash,
+        match self.graphs.iter().find(|(seen, _, _, _)| *seen == at) {
+            Some(&(_, hash, segs, ctx)) => (hash, segs, ctx),
             None => {
-                let hash = g.hash();
-                self.graphs.push((at, hash));
-                hash
+                let (hash, segs, ctx) = (g.hash(), uses_segments(g), uses_context(g));
+                self.graphs.push((at, hash, segs, ctx));
+                (hash, segs, ctx)
             }
         }
     }
@@ -174,12 +205,24 @@ impl Cache {
             true => (*name, capped(*name, n.next_power_of_two().max(LEAST))),
             false => (*name, *n),
         };
-        let rounded: Vec<(DimName, u64)> = sizes.iter().map(bucket).collect();
+        let (hash, seg_used, ctx_used) = self.graph(g);
+        let mut rounded: Vec<(DimName, u64)> = sizes.iter().map(bucket).collect();
         for (name, n) in rounded.iter().filter(|(name, _)| upto.contains(name)) {
             bound.push((*name, *n as u32));
         }
+        // Canonicalize upto dims that lowering never reads.
+        for (name, n) in &mut rounded {
+            if !upto.contains(name) {
+                continue;
+            }
+            if *name == DimName::Segments && !seg_used {
+                *n = 1;
+            } else if *name == DimName::Context && !ctx_used {
+                *n = capped(DimName::Context, LEAST_CONTEXT);
+            }
+        }
         let key = (
-            self.graph(g),
+            hash,
             entry,
             wants,
             rounded,

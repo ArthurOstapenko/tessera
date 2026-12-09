@@ -506,3 +506,19 @@ fn row_bucket_for_ranks() {
         }
     }
 }
+
+#[test]
+fn launch_clamps_prefill_picks() {
+    let rows: Vec<crate::Row> = (0..64)
+        .map(|i| crate::Row {
+            slot: (i / 16) as u32,
+            position: (i % 16) as u32,
+            token: 1,
+        })
+        .collect();
+    let ctx = ((1, 0), usize::MAX);
+    assert_eq!(crate::launch_of(&rows, &[15], 4, 2048, ctx).1[1], 1);
+    assert_eq!(crate::launch_of(&rows, &[15, 31], 4, 2048, ctx).1[1], 4);
+    assert_eq!(crate::launch_of(&rows, &[15, 31, 47], 4, 2048, ctx).1[1], 4);
+    assert_eq!(crate::launch_of(&rows[..2], &[0, 1], 4, 2048, ctx).1[1], 2);
+}

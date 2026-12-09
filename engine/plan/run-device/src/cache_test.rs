@@ -1,5 +1,21 @@
-use crate::cache::{GraphKey, GraphSet, Lru, store_graph};
+use crate::cache::{
+    GraphKey, GraphSet, LARGE_GRAPH_STEPS, LARGE_MAX_GRAPHS, LARGE_MEM_BYTES, Lru, MAX_GRAPH_STEPS,
+    MAX_GRAPHS, graph_budget, store_graph,
+};
 use tessera_graph::DimName;
+
+#[test]
+fn graph_budget_memory() {
+    assert_eq!(graph_budget(0), (MAX_GRAPHS, MAX_GRAPH_STEPS));
+    assert_eq!(
+        graph_budget(LARGE_MEM_BYTES - 1),
+        (MAX_GRAPHS, MAX_GRAPH_STEPS)
+    );
+    assert_eq!(
+        graph_budget(LARGE_MEM_BYTES),
+        (LARGE_MAX_GRAPHS, LARGE_GRAPH_STEPS)
+    );
+}
 
 #[test]
 fn graph_step_eviction() {

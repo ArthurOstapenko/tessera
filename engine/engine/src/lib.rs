@@ -273,7 +273,13 @@ pub(crate) fn launch_of(
     seen.sort_unstable();
     seen.dedup();
     let filled = ranks::row_bucket_capped(rows.len(), align, cap);
-    let wanted = ranks::row_bucket_capped(picks.len(), align, cap);
+    // Collapse prefill tail picks {2, 3} into 4.
+    let raw_picks = if picks.len() < rows.len() && (2..=3).contains(&picks.len()) {
+        4
+    } else {
+        picks.len()
+    };
+    let wanted = ranks::row_bucket_capped(raw_picks, align, cap).min(filled);
     let sizes = vec![
         (Seqs, slots as u64),
         (Rows, filled as u64),

@@ -80,6 +80,33 @@ mod tests {
     }
 
     #[test]
+    fn cache_canonicalizes_unused_upto() {
+        let g = scale_add_chain(2);
+        let dev = scale_add_device();
+        let mut cache = Cache::default();
+        let upto = [DimName::Context, DimName::Segments];
+        let s1 = [
+            (DimName::Rows, 4),
+            (DimName::Context, 256),
+            (DimName::Segments, 1),
+        ];
+        let s2 = [
+            (DimName::Rows, 4),
+            (DimName::Context, 2048),
+            (DimName::Segments, 4),
+        ];
+        let (p1, b1) = cache
+            .wanting_shared(&g, 0, Wants::ALL, &s1, &upto, &dev)
+            .unwrap();
+        let (p2, b2) = cache
+            .wanting_shared(&g, 0, Wants::ALL, &s2, &upto, &dev)
+            .unwrap();
+        assert!(Arc::ptr_eq(&p1, &p2));
+        assert_eq!(b1, vec![(DimName::Context, 256), (DimName::Segments, 1)]);
+        assert_eq!(b2, vec![(DimName::Context, 2048), (DimName::Segments, 4)]);
+    }
+
+    #[test]
     fn assign_skips_multirank_live() {
         let g = scale_add_chain(3);
         let dev = scale_add_device();

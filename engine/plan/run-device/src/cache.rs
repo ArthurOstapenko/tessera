@@ -9,10 +9,25 @@ use tessera_lower::Plan;
 
 /// Most `(plan, bound)` graph sets kept alive at once.
 pub(crate) const MAX_GRAPHS: usize = 256;
+/// Expanded graph cap on devices with >= 64 GiB memory.
+pub(crate) const LARGE_MAX_GRAPHS: usize = 512;
 /// Step budget for live graphs (~512 MiB at ~2 KiB/step).
 pub(crate) const MAX_GRAPH_STEPS: usize = (512 * 1024 * 1024) / 2048;
+/// Expanded live graph step budget (~2 GiB at ~2 KiB/step).
+pub(crate) const LARGE_GRAPH_STEPS: usize = (2 * 1024 * 1024 * 1024) / 2048;
+/// Device memory floor for expanded graph budgets (64 GiB).
+pub(crate) const LARGE_MEM_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 /// Step budget for prepared plans (~512 MiB at ~512 B/step).
 pub(crate) const MAX_PREPARED_STEPS: usize = (512 * 1024 * 1024) / 512;
+
+/// Graph cache `(cap, max_steps)` scaled for device memory.
+pub(crate) fn graph_budget(memory: u64) -> (usize, usize) {
+    if memory >= LARGE_MEM_BYTES {
+        (LARGE_MAX_GRAPHS, LARGE_GRAPH_STEPS)
+    } else {
+        (MAX_GRAPHS, MAX_GRAPH_STEPS)
+    }
+}
 
 /// Plan id and bound dims sharing one graph set.
 pub(crate) type GraphKey = (u64, Vec<(DimName, u32)>);
