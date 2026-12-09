@@ -612,13 +612,14 @@ where
     ) -> Result<(), Error> {
         let elems = n as usize;
         let elem_bytes = if bf16 { 2 } else { 4 };
-        let (sched, grid, mut args) = self.prepare(
-            elems * elem_bytes,
-            wire_bytes(elems, wire),
-            from,
-            to,
-            Some(self.large_grid),
-        )?;
+        let wbytes = wire_bytes(elems, wire);
+        let grid_hint = if self.ranks >= 3 && self.ranks != 4 && wbytes >= COLLECT_GRID_BYTES {
+            self.collect_grid
+        } else {
+            self.large_grid
+        };
+        let (sched, grid, mut args) =
+            self.prepare(elems * elem_bytes, wbytes, from, to, Some(grid_hint))?;
         let sched = if bf16 { sched | SCHED_IO_BF16 } else { sched };
         args.u32(n);
         fused::report_path(&mut self.seen_paths, self.rank, sched, bf16, wire, grid, n);
