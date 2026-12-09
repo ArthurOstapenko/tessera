@@ -4,14 +4,14 @@ use crate::mla::MoeOf;
 use tessera_models_core::keys::{At, Keys};
 use tessera_models_core::shared::{
     CalibTaps, CodedExperts, ExpertSet, HyperWeights, NOPE, PlainExperts, Stack, Steps, Swiglu,
-    TapSink, cat, declare_parts, hc_post, part, rows,
+    TapSink, cat, declare_parts, hc_post, part, push_visual, rows, step_ports_vis,
 };
 use tessera_trace::DimName::*;
 use tessera_trace::hf::{EPS, HEADS, HIDDEN, LAYERS, TIED, TOP_K, VOCAB};
 use tessera_trace::{
     Act, Composite, DType, Dim, DimExpr, DimName, Embed, EntryKind, Graph, GroupIndex, Kept,
     Linear, Mask, Model, Norm, PathSeg, Port, Role, Taps, Tensor, TensorType, Vector, Weights,
-    mask_port, pick,
+    pick,
 };
 
 const Q_LATENT: DimName = DimName::named("QLatent");
@@ -78,6 +78,7 @@ pub struct Config {
     pub kda: KdaConfig,
     pub index: GroupIndexerConfig,
     pub tied: bool,
+    pub multimodal: bool,
 }
 
 impl Config {
@@ -169,6 +170,7 @@ impl Config {
                 candidate_topk,
             },
             tied,
+            multimodal: false,
         }
     }
 
@@ -205,6 +207,7 @@ impl Config {
                 candidate_topk: 2052,
             },
             tied: false,
+            multimodal: false,
         }
     }
 
@@ -658,7 +661,7 @@ fn run<E: ExpertSet>(
     m: &Model,
     c: &Config,
     w: &Glm53f<E>,
-    [tokens, positions]: [&Tensor; 2],
+    ([tokens, positions], visual): ([&Tensor; 2], Option<(&Tensor, &Tensor)>),
     step: Option<&StepState>,
     _calib: &CalibTaps,
 ) -> (Tensor, Option<Tensor>) {
@@ -668,7 +671,11 @@ fn run<E: ExpertSet>(
     };
     let hc_axis = lead.len() as u32;
     let body = || {
-        let emb = m.embed(tokens, &w.embed);
+        let base_emb = m.embed(tokens, &w.embed);
+        let emb = match visual {
+            Some((embeds, mask)) => base_emb.mul(&mask.expand(hc_axis, Hidden)).add(embeds),
+            None => base_emb,
+        };
         let mut hyper = emb
             .reshape(cat(&lead, [DimExpr::Const(1), Hidden.into()]))
             .expand(hc_axis, HC);
@@ -756,18 +763,35 @@ fn port(role: Role, shape: impl Into<tessera_trace::Shape>, dtype: DType) -> Por
 pub fn program<E: ExpertSet>(c: &Config) -> Graph {
     let m = Model::new(c.dims());
     let w = Glm53f::<E>::declare(&m, c);
-    let [tokens, positions] = m.entry(
-        EntryKind::Forward,
-        [
-            port(Role::Tokens, [Seqs, Context], DType::U32),
-            port(Role::Positions, [Seqs, Context], DType::U32),
-        ],
-    );
+    if !c.multimodal {
+        let [tokens, positions] = m.entry(
+            EntryKind::Forward,
+            [
+                port(Role::Tokens, [Seqs, Context], DType::U32),
+                port(Role::Positions, [Seqs, Context], DType::U32),
+            ],
+        );
+        let (logits, _) = run(
+            &m,
+            c,
+            &w,
+            ([&tokens, &positions], None),
+            None,
+            &CalibTaps::default(),
+        );
+        return m.finish([(Role::Logits, &logits)]);
+    }
+    let mut ports = vec![
+        port(Role::Tokens, [Seqs, Context], DType::U32),
+        port(Role::Positions, [Seqs, Context], DType::U32),
+    ];
+    push_visual(&mut ports, &rows([]), false);
+    let ins = m.entry_many(EntryKind::Forward, &ports);
     let (logits, _) = run(
         &m,
         c,
         &w,
-        [&tokens, &positions],
+        ([&ins[0], &ins[1]], Some((&ins[2], &ins[3]))),
         None,
         &CalibTaps::default(),
     );
@@ -804,17 +828,9 @@ pub fn stepper<E: ExpertSet>(c: &Config) -> Graph {
     ]);
     let m = Model::new(dims);
     let w = Glm53f::<E>::declare(&m, c);
-    let mut ports = vec![
-        port(Role::Tokens, [Rows], DType::U32),
-        port(Role::Positions, [Rows], DType::U32),
-        port(Role::Slots, [Rows], DType::U32),
-    ];
-    if masked {
-        ports.push(mask_port());
-    }
-    let ins = m.entry_many(EntryKind::Step, &ports);
-    let [tokens, positions, slots] = [&ins[0], &ins[1], &ins[2]];
-    let allowed = masked.then(|| &ins[3]);
+    let ([tokens, positions, slots], _, vis, allowed) =
+        step_ports_vis(&m, masked, None, c.multimodal, false);
+    let visual = vis.as_ref().map(|(_, e, mk)| (e, mk));
 
     let kda_n = c.kda_count() as usize;
     let dsa_n = c.dsa_count() as usize;
@@ -842,7 +858,7 @@ pub fn stepper<E: ExpertSet>(c: &Config) -> Graph {
     let idx_grp = (0..dsa_n).map(|_| m.kept(grp_ty.clone())).collect();
 
     let state = build_step_state(
-        slots,
+        &slots,
         &c.stack.taps,
         kda_conv,
         kda_state,
@@ -854,11 +870,11 @@ pub fn stepper<E: ExpertSet>(c: &Config) -> Graph {
         &m,
         c,
         &w,
-        [tokens, positions],
+        ([&tokens, &positions], visual),
         Some(&state),
         &CalibTaps::default(),
     );
-    pick(&m, &logits, allowed, taps.as_ref())
+    pick(&m, &logits, allowed.as_ref(), taps.as_ref())
 }
 
 pub type Plain = PlainExperts;

@@ -33,6 +33,15 @@ fn released_weight_inventory() {
     assert_eq!(shape("blocks.23.q_norm"), [64]);
     assert_eq!(shape("downsample"), [4096, 4096]);
     assert_eq!(shape("merger.down"), [6144, 10_240]);
+
+    let gf = vision_program::<Linear>(&Config::glm53f(8000));
+    assert_eq!(gf.weights.len(), 347);
+    let down = gf
+        .weights
+        .iter()
+        .find(|w| PathSeg::dotted(&w.path) == "merger.down")
+        .unwrap();
+    assert_eq!(shape_of(&down.ty, &gf.dims), [4096, 10_240]);
 }
 
 /// Lowered host execution matches interpreter and isolates packed images.

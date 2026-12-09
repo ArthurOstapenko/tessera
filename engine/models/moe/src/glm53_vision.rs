@@ -60,6 +60,14 @@ impl Config {
         }
     }
 
+    /// Released GLM-5.3-Flash 4096-dim vision tower sizes.
+    pub fn glm53f(max_merged: u64) -> Self {
+        Self {
+            out_hidden: 4096,
+            ..Self::glm53(max_merged)
+        }
+    }
+
     /// Small test configuration for interpreter and lowering checks.
     pub fn small() -> Self {
         Self {

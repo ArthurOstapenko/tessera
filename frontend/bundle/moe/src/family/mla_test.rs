@@ -1,5 +1,5 @@
 use super::mla::{
-    config, host_embed, rules, validate_vision_slices, vision_image_token, vision_rules,
+    config, host_embed, rules, validate_vision_slices_for, vision_image_token, vision_rules,
 };
 use tessera_bundle_core::names::resolve;
 use tessera_bundle_core::testing::{St, shape_of, slice};
@@ -55,9 +55,9 @@ fn released_slices(out_hidden: usize) -> Vec<Slice> {
 fn glm53_vision_rules_resolve() {
     let slices = released_slices(6144);
     assert_eq!(slices.len(), 348);
-    validate_vision_slices(&slices).unwrap();
-    assert!(validate_vision_slices(&released_slices(4096)).is_err());
-    assert!(validate_vision_slices(&slices[..347]).is_err());
+    validate_vision_slices_for(&slices, 6144, true).unwrap();
+    assert!(validate_vision_slices_for(&released_slices(4096), 6144, true).is_err());
+    assert!(validate_vision_slices_for(&slices[..347], 6144, true).is_err());
 
     let cfg = VisionConfig::glm53(64);
     let claims = resolve(
@@ -78,6 +78,21 @@ fn glm53_vision_rules_resolve() {
         154_855
     );
     assert!(vision_image_token(r#"{"image_token_id": "bad"}"#).is_err());
+
+    let mut flash_slices = released_slices(4096);
+    flash_slices.retain(|s| s.name != "model.visual.row_break_embed");
+    assert_eq!(flash_slices.len(), 347);
+    validate_vision_slices_for(&flash_slices, 4096, false).unwrap();
+    assert!(validate_vision_slices_for(&released_slices(4096), 4096, false).is_err());
+    assert!(validate_vision_slices_for(&flash_slices, 6144, false).is_err());
+    let fcfg = VisionConfig::glm53f(64);
+    let fclaims = resolve(
+        &vision_program::<Linear>(&fcfg),
+        &flash_slices,
+        &[&vision_rules(fcfg.depth)],
+    )
+    .unwrap();
+    assert_eq!(fclaims.len(), 347);
 }
 
 #[test]
@@ -168,4 +183,21 @@ fn rotated_names_resolve() {
             .iter()
             .any(|s| s.name == format!("{at}shared_experts.up_proj.weight"))
     );
+}
+
+#[test]
+fn glm53f_multimodal_inputs() {
+    let text = tessera_engine::glm53f::Config::glm53f(1, 2048);
+    let mut vis = text.clone();
+    vis.multimodal = true;
+    let g_text = tessera_engine::glm53f::stepper::<tessera_engine::glm53f::Rotated>(&text);
+    let g_vis = tessera_engine::glm53f::stepper::<tessera_engine::glm53f::Rotated>(&vis);
+    assert_eq!(
+        g_vis.entries[0].inputs.len(),
+        g_text.entries[0].inputs.len() + 2
+    );
+    let mut small = tessera_engine::glm53f::Config::glm53f_small();
+    small.multimodal = true;
+    let p = tessera_engine::glm53f::program::<tessera_engine::glm53f::Plain>(&small);
+    assert_eq!(p.entries[0].inputs.len(), 4);
 }

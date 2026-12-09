@@ -1,6 +1,8 @@
 //! GLM-5.3-Flash (`glm5_next_text` / `Glm5NextForConditionalGeneration`) bundle loader.
 
+use super::mla::{Glm53VisionSpec, glm53_vision_desc, glm53_vision_offer};
 use std::error::Error;
+use tessera_bundle_core::DecoderVision;
 use tessera_bundle_core::arch::{Arch, Ask, Built, Spot, parse_keys, push_routed_mlp, streamed};
 use tessera_bundle_core::names::Rule;
 use tessera_bundle_core::parts::{Cut, Part, from_streamed};
@@ -8,6 +10,19 @@ use tessera_checkpoint::Slice;
 use tessera_engine::glm53f::{Config, Plain, Rotated, program, stepper};
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
+
+const GLM53F_VISION_SIDECARS: [&str; 4] = [
+    "dense/vision-bf16.safetensors",
+    "vision-bf16.safetensors",
+    "dense/vision-glm53f-bf16.safetensors",
+    "vision-glm53f-bf16.safetensors",
+];
+
+const GLM53F_VISION: Glm53VisionSpec = Glm53VisionSpec {
+    out_hidden: 4096,
+    expect_row_break: false,
+    sidecars: &GLM53F_VISION_SIDECARS,
+};
 
 tessera_bundle_core::arch!(
     "glm53f",
@@ -20,6 +35,7 @@ tessera_bundle_core::arch!(
     step: step,
     forward: forward,
     part: part,
+    vision: vision,
 );
 
 const MLP: [(&str, &str); 3] = [
@@ -49,8 +65,23 @@ fn detect_prefixes(slices: &[Slice]) -> (&'static str, &'static str) {
     (layer_pfx, vocab_pfx)
 }
 
+fn has_vision(
+    dir: &std::path::Path,
+    manifest: Option<&str>,
+    overrides: &tessera_bundle_core::Overrides,
+) -> Result<bool> {
+    Ok(glm53_vision_offer(dir, manifest, overrides, GLM53F_VISION)?.is_some())
+}
+
+fn vision(ask: &Ask) -> Result<Option<DecoderVision>> {
+    glm53_vision_desc(ask, GLM53F_VISION)
+}
+
 fn build(ask: &Ask, is_step: bool) -> Result<Built> {
-    let cfg = parse_config(ask.json, ask.sizes)?;
+    let mut cfg = parse_config(ask.json, ask.sizes)?;
+    if is_step && has_vision(ask.dir, ask.manifest, ask.overrides)? {
+        cfg.multimodal = true;
+    }
     let offer = tessera_bundle_core::offer(ask.dir, ask.manifest)?;
     let (layer_pfx, vocab_pfx) = detect_prefixes(&offer.slices());
     streamed(
@@ -72,7 +103,10 @@ fn build(ask: &Ask, is_step: bool) -> Result<Built> {
 fn part(_: &Arch, cut: &Cut) -> Result<Part> {
     let slices = tessera_bundle_core::offer(&cut.dir, cut.manifest)?.slices();
     let (layer_pfx, vocab_pfx) = detect_prefixes(&slices);
-    let cfg = parse_config(cut.json, cut.sized(256))?;
+    let mut cfg = parse_config(cut.json, cut.sized(256))?;
+    if has_vision(&cut.dir, cut.manifest, cut.overrides)? {
+        cfg.multimodal = true;
+    }
     from_streamed(
         cut,
         cfg.clone(),
