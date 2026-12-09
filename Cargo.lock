@@ -3265,6 +3265,7 @@ name = "tessera-rocm-kernels"
 version = "0.1.0"
 dependencies = [
  "tessera-attention",
+ "tessera-composites",
  "tessera-device",
  "tessera-gpukit",
  "tessera-graph",

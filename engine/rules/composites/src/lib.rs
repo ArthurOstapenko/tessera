@@ -1,5 +1,7 @@
 //! Named composites: what a rule reads from one.
 
+pub mod gate_norm;
+
 use tessera_graph::{Graph, NodeId, Number, Region, body_hash, value};
 use tessera_lower::rule::{Declines, gather};
 use tessera_lower::{Compute, T, Tree};
@@ -48,9 +50,15 @@ impl Want {
 }
 
 gather! {
-    /// Every want linked into this binary.
+    /// Linked wants and one placeholder. Read `wants`.
+    #[doc(hidden)]
     #[gather]
     pub static WANTS: scattered_collect::ScatteredSlice<Want>;
+}
+
+/// Every want a rule linked into this binary.
+pub fn wants() -> impl Iterator<Item = &'static Want> {
+    WANTS.iter().filter(|w| !w.rule.is_empty())
 }
 
 /// Declares a `Want` constant and registers it.
@@ -83,6 +91,16 @@ macro_rules! want {
             }
         };
     };
+}
+
+want! {
+    /// A link section must hold one entry.
+    const PLACEHOLDER = "" reads "" {
+        inputs: [],
+        outputs: [],
+        values: [],
+        bodies: [],
+    }
 }
 
 const FLOAT: (&str, fn(Number) -> Option<f32>) = ("float", Number::float);
@@ -202,8 +220,7 @@ fn declined(tree: &Tree, runs: &dyn Fn(&str) -> bool) -> Vec<String> {
         let (Some(named), Some(_)) = (&region.named, tree.anchor(region)) else {
             continue;
         };
-        let wants = WANTS.iter();
-        let wants: Vec<_> = wants
+        let wants: Vec<_> = wants()
             .filter(|w| w.name == named.name && runs(w.rule))
             .collect();
         if wants.is_empty() {

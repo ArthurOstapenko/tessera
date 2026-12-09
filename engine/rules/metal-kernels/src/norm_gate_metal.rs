@@ -5,7 +5,7 @@ use tessera_graph::{Act, Op, Order, Stage, View};
 use tessera_lower::form::{F32_FORM, Load as Stored};
 use tessera_lower::{
     Arg, Draft, GUESS, Kernel, Launch, Load, Needs, Shape, Step, T, Term, Tree, load_key,
-    plan_target, sites,
+    plan_target,
 };
 
 const LANES: usize = 32;
@@ -54,7 +54,7 @@ fn peel_view(tree: &Tree, mut id: T, len: usize) -> T {
     load_key = load_key((self.spec.load_key_bits(self.simds), self.tune)),
 )]
 struct MetalGateNorm {
-    spec: sites::PostGateNorm,
+    spec: tessera_composites::gate_norm::PostGateNorm,
     simds: usize,
     tune: base::Tune,
 }
@@ -138,7 +138,7 @@ fn propose(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Draft>> 
 }
 
 fn propose_post(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Draft>> {
-    let spec: sites::PostGateNorm = tree.site(at)?;
+    let spec: tessera_composites::gate_norm::PostGateNorm = tree.site(at)?;
     let simds = if spec.groups_total() <= SMALL_ROWS {
         1
     } else {

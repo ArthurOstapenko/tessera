@@ -6,7 +6,6 @@ use tessera_graph::{Act, Op, Order, Stage, View};
 use tessera_lower::form::{plain, writable};
 use tessera_lower::{
     Arg, Draft, GUESS, Kernel, Launch, Load, Ops, Shape, Source, Step, T, Term, Tree, load_key,
-    sites,
 };
 
 tessera_device::device_module!(
@@ -313,13 +312,13 @@ kernel_file! {
     pdl,
 )]
 struct PostGateNormCuda {
-    spec: sites::PostGateNorm,
+    spec: tessera_composites::gate_norm::PostGateNorm,
     small: bool,
     tune: base::Tune,
 }
 
 fn propose_post(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let spec = sites::PostGateNorm::find_io(tree, at, true)?;
+    let spec = tessera_composites::gate_norm::PostGateNorm::find_io(tree, at, true)?;
     let small = spec.groups_total() <= SMALL_ROW_LIMIT;
     let tune = PORT.tune(&tree.knobs, &plan_target(tree, spec.rows));
     let k = PostGateNormCuda { spec, small, tune };

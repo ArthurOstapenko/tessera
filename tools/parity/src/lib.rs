@@ -170,7 +170,7 @@ pub fn traces(spec: &Spec) {
     for &(kind, n) in spec.regions {
         assert_eq!(marked(kind), n, "{} {kind:?} regions", spec.name);
     }
-    for want in tessera_composites::WANTS.iter() {
+    for want in tessera_composites::wants() {
         let named = g.regions.iter().filter_map(|r| r.named.as_ref());
         if named.clone().any(|n| n.name == want.name) {
             let lost = tessera_composites::unmet(want, &[&g]);

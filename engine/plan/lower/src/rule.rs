@@ -351,6 +351,16 @@ gather! {
     pub static DECLINES: scattered_collect::ScatteredSlice<Declines>;
 }
 
+fn none_declined(_: &Tree, _: &dyn Fn(&str) -> bool) -> Vec<String> {
+    Vec::new()
+}
+
+scatter! {
+    // A link section must hold one entry.
+    #[scatter(DECLINES)]
+    static NO_SCAN: Declines = none_declined;
+}
+
 /// Registers a rule. Selection then asks it at every node.
 #[macro_export]
 macro_rules! rule {

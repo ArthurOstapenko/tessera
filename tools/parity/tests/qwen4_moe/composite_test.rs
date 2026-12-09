@@ -1,5 +1,5 @@
 //! Checks the named composite of `qwen4_exp` against linked rules.
-use tessera_composites::{WANTS, Want, unmet};
+use tessera_composites::{Want, unmet, wants};
 use tessera_graph::DimName::{Context, Picks, Rows, Seqs};
 use tessera_graph::{Act, DimExpr, DimName, Graph, Op, Row, Stage, body_hash, trim};
 use tessera_models::Stack;
@@ -30,7 +30,7 @@ fn traced() -> Graph {
 #[test]
 fn wants_declared() {
     let g = traced();
-    let real = WANTS.iter().find(|w| w.name == HC_DOWN_INJECT);
+    let real = wants().find(|w| w.name == HC_DOWN_INJECT);
     let real = *real.expect("a linked want");
     let (gate, count): (&[&str], &[&str]) = (&["x", "gate"], &["down_scale"]);
     let broken = [

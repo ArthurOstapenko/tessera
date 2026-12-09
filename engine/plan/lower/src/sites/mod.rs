@@ -15,7 +15,7 @@ pub use coded::{Coded, group_launch, group_load};
 pub use gather::Gather;
 pub use matmul::{After, Finished, Matmul, Picked, Rotated, Unscaled};
 pub use near::Near;
-pub use stage::{PostGateNorm, Stage};
+pub use stage::Stage;
 pub use top::Top;
 
 use crate::rule::Read;
