@@ -1,5 +1,60 @@
 [
   {
+    "name": "cuda_r16_n1027_bf16",
+    "graph": {
+      "matmul": {
+        "max_seqs": null,
+        "k": 2048,
+        "n": 1027,
+        "max_rows": 16,
+        "then": "plain"
+      }
+    },
+    "sizes": {
+      "Rows": 16
+    },
+    "platform": {
+      "mock": {
+        "backend": "cuda",
+        "arch": "sm_121",
+        "name": "NVIDIA GB10",
+        "units": 48,
+        "bandwidth": 273000000000.0,
+        "bf16_tile": [
+          16,
+          8,
+          16
+        ]
+      }
+    },
+    "pins": {
+      "weights": "fp8_g128",
+      "activations": "bf16",
+      "outputs": "bf16",
+      "kept": "f32",
+      "named": []
+    },
+    "compute": "exact",
+    "knobs": [],
+    "layout": "dense",
+    "calls": [],
+    "gain": {
+      "inputs": 0.5,
+      "weights": 0.5
+    },
+    "spread": [],
+    "want": {
+      "pick": {
+        "kernel": "cuda_fp8_g128_mma",
+        "entry": "tessera_fp8_g128_mma16"
+      }
+    },
+    "tol": {
+      "abs": 0.05,
+      "peak": 0.01
+    }
+  },
+  {
     "name": "cuda_r16_n1027_f32",
     "graph": {
       "matmul": {
@@ -434,8 +489,8 @@
     "spread": [],
     "want": {
       "pick": {
-        "kernel": "cuda_fp8_g128",
-        "entry": "tessera_fp8_g128_r8"
+        "kernel": "cuda_fp8_g128_mma",
+        "entry": "tessera_fp8_g128_mma8"
       }
     },
     "tol": {

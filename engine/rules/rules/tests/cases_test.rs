@@ -10,6 +10,7 @@ fn cases_match() {
         &[
             "cuda_bf16_multi",
             "cuda_fp8_g128",
+            "cuda_fp8_g128_mma",
             "cuda_gdn_ab",
             "cuda_picked_bf16",
             "fast_mm_near",

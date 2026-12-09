@@ -89,9 +89,17 @@ fn kernel_load(k: &Fp8G128Mv, _: usize) -> Option<Load> {
         trip: Ops {
             float: (k.m * k.rn * 4) as f64,
             int: (k.rn * 2) as f64,
-            loads: 1.0,
+            loads: if k.m > 4 { 2.0 } else { 1.0 },
             width: 16.0,
             fresh: 1.0,
+            e4m3: (k.rn * 4) as f64,
+            held: if k.m > 8 {
+                64.0
+            } else if k.m > 4 {
+                40.0
+            } else {
+                0.0
+            },
             ..Ops::default()
         },
         reads: vec![k.form.bytes(k.n * k.k) as f64, (k.m * k.k * x_w) as f64],
