@@ -458,11 +458,13 @@ fn cuda_kind(tree: &Tree, mat: T, n: usize, k: usize) -> Option<Result<GemvPick,
     let (raw_x, w) = (node.args[0], node.args[1]);
     let bf16_tune = Bf16Tune::at(&tree.knobs, crate::plan_target(tree, 1));
     let narrow_max_n = bf16_tune.narrow_max_n();
-    let (x, rms_eps) = if tree.node(w).form.name() == "f32"
-        && k.is_multiple_of(4)
-        && n <= narrow_max_n
-        && k >= 256
-    {
+    let narrow_min_k = bf16_tune.narrow_min_k();
+    let can_rms = match tree.node(w).form.name() {
+        "f32" => k.is_multiple_of(4) && n <= narrow_max_n && k >= 256,
+        "bf16" => k.is_multiple_of(8) && n <= narrow_max_n && k >= narrow_min_k,
+        _ => false,
+    };
+    let (x, rms_eps) = if can_rms {
         peel_rms(tree, raw_x, k).map_or((raw_x, None), |(xi, eps)| (xi, Some(eps)))
     } else {
         (raw_x, None)
@@ -482,7 +484,6 @@ fn cuda_kind(tree: &Tree, mat: T, n: usize, k: usize) -> Option<Result<GemvPick,
         "bf16" => true,
         _ => return Some(Err(format!("input form {x_name} (requires f32 or bf16)"))),
     };
-    let narrow_min_k = bf16_tune.narrow_min_k();
     let kind = match tree.node(w).form.name() {
         "bf16" if k.is_multiple_of(8) && n <= narrow_max_n && k >= narrow_min_k => {
             GemvKind::Bf16Narrow

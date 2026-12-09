@@ -56,6 +56,17 @@ static __device__ __forceinline__ float fg_warp_sum(float v) {
     return v;
 }
 
+static __device__ __forceinline__ float fg_dot4_bf16(float acc, u32 h0, u32 h1, float4 xv) {
+    return fmaf(__uint_as_float(h0 << 16), xv.x,
+                fmaf(__uint_as_float(h0 & 0xFFFF0000u), xv.y,
+                     fmaf(__uint_as_float(h1 << 16), xv.z,
+                          fmaf(__uint_as_float(h1 & 0xFFFF0000u), xv.w, acc))));
+}
+
+static __device__ __forceinline__ float fg_ss4(float ss, float4 xv) {
+    return fmaf(xv.x, xv.x, fmaf(xv.y, xv.y, fmaf(xv.z, xv.z, fmaf(xv.w, xv.w, ss))));
+}
+
 static __device__ __forceinline__ uint4 fg_ld_nc4(const void* p) {
     u32 d[4];
     mma::ld_nc_v4(static_cast<const u8*>(p), d);

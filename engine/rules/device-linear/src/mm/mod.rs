@@ -72,13 +72,14 @@ pub(super) enum MmKind {
     Int4Tall,
     Int4TallSplit,
     F32Narrow,
+    Bf16Narrow,
 }
 
 impl MmKind {
     fn name(self) -> &'static str {
         use MmKind::*;
         match self {
-            Bf16 | Bf16Split | Bf16Tall | Bf16Wide | Bf16Big => "fast_mm_bf16",
+            Bf16 | Bf16Split | Bf16Tall | Bf16Wide | Bf16Big | Bf16Narrow => "fast_mm_bf16",
             Bf16SplitK | Bf16TallSplit => "fast_mm_bf16_sk",
             Mxint8 | Mxint8Big => "fast_mm_mxint8",
             Mxint8Split => "fast_mm_mxint8_sk",
@@ -122,6 +123,7 @@ impl MmKind {
             Int4Tall => "tessera_mm_int4_r64",
             Int4TallSplit => "tessera_mm_int4_r64_sk",
             F32Narrow => "tessera_mm_f32_narrow",
+            Bf16Narrow => "tessera_mm_bf16_narrow",
         }
     }
 
@@ -202,7 +204,7 @@ impl MmKind {
         match self {
             Bf16Tall | Bf16TallSplit | Bf16Wide | Bf16Big | Mxint8 | Mxint8Split | Mxint8Big
             | Mxfp8Tall | Mxfp8TallSplit | Mxfp8TallDbuf | Mxfp8TallDbufSplit | Int4Tall
-            | Int4TallSplit | F32Narrow => 256,
+            | Int4TallSplit | F32Narrow | Bf16Narrow => 256,
             _ => 128,
         }
     }
@@ -227,6 +229,7 @@ impl MmKind {
             Int4 | Int4Split | Int4Wide | Int4WideSplit => 16 * 76 * 4,
             Int4Tall | Int4TallSplit => (128 * 36 + 2 * 64 * 32) * 4,
             F32Narrow => 8 * 17 * 4,
+            Bf16Narrow => 8 * 2 * 4,
         }
     }
 
@@ -281,6 +284,7 @@ impl MmKind {
                     (m, 1)
                 }
             }
+            Bf16Narrow => (n, m),
         }
     }
 
@@ -291,6 +295,7 @@ impl MmKind {
             Bf16Split | Bf16SplitK => 128.0,
             Bf16Big | Mxint8 | Mxint8Split | Mxint8Big => 32.0,
             F32Narrow => 1024.0,
+            Bf16Narrow => 2048.0,
             _ => 256.0,
         }
     }
@@ -343,6 +348,7 @@ fn mm_blk_def(kind: MmKind) -> Option<&'static str> {
         Mxfp8TallDbuf => "MM_MX_R64_DBUF_BLK",
         Mxfp8TallDbufSplit => "MM_MX_R64_DBUF_SK_BLK",
         F32Narrow => "MM_F32_NARROW_BLK",
+        Bf16Narrow => "MM_BF16_NARROW_BLK",
         _ => return None,
     })
 }
@@ -417,7 +423,7 @@ fn mm_needs(k: &FastMm) -> Needs {
     let w_f16 = is_f16(k.form);
     let mxfp8 = k.kind.needs_mxfp8_tile();
     Needs {
-        fp16_tile: !mxfp8 && k.kind != MmKind::F32Narrow,
+        fp16_tile: !mxfp8 && !matches!(k.kind, MmKind::F32Narrow | MmKind::Bf16Narrow),
         bf16_tile: w_f16,
         mxfp8_tile: mxfp8,
         dynamic_shared: k.kind.dynamic_smem(),
@@ -506,6 +512,9 @@ fn mm_load(k: &FastMm, _: usize) -> Option<Load> {
         F32Narrow => {
             let cols = if k.m <= 32 { 1 } else { k.n };
             (t.loads, t.width, t.float) = ((1 + cols) as f64, 16.0, (4 * cols) as f64);
+        }
+        Bf16Narrow => {
+            (t.loads, t.width, t.float) = (3.0, 16.0, 16.0);
         }
     }
     Some(load)
@@ -673,6 +682,18 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
     let bf16_tune = Bf16Tune::at(&tree.knobs, target);
     let split_groups = bf16_tune.split_groups();
     let (kind, ks) = match form.name() {
+        "bf16"
+            if m <= 32
+                && n <= 64
+                && k.is_multiple_of(8)
+                && k >= 256
+                && let Some((xi, eps)) = crate::gemv::peel_rms(tree, x, k) =>
+        {
+            x = xi;
+            x_bf16 = tree.node(xi).form.name() == "bf16";
+            rms_eps = Some(eps);
+            (MmKind::Bf16Narrow, 1)
+        }
         "bf16"
             if m <= 16
                 && (n.is_multiple_of(16) || (n.is_multiple_of(8) && k.is_multiple_of(256)))

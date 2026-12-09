@@ -84,7 +84,7 @@ impl MmKind {
     pub(super) fn min_blocks(self, knobs: &Knobs, target: Target) -> Option<u32> {
         use MmKind::*;
         match self {
-            Bf16 => Bf16Tune::at(knobs, target).min_blocks(),
+            Bf16 | Bf16Narrow => Bf16Tune::at(knobs, target).min_blocks(),
             Bf16Split => Bf16Tune::at(knobs, target).ks2_min_blocks(),
             Bf16SplitK => Bf16SkTune::at(knobs, target).min_blocks(),
             Bf16Tall => Bf16Tune::at(knobs, target).bf64_min_blocks(),

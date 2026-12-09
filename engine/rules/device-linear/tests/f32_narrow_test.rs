@@ -100,3 +100,70 @@ fn narrow_bad_eps() {
         assert_eq!(plan.unwrap().steps.len(), 2, "eps {eps} fused");
     }
 }
+
+fn bf16_mm_graph(n: u64, k: u64, rms: Option<f32>) -> Graph {
+    let g = linear(&[Dim::bounded(Rows, 2048)], k, n);
+    match rms {
+        Some(eps) => with_rms_x(g, eps),
+        None => g,
+    }
+}
+
+#[test]
+fn bf16_rms_selection() {
+    let dev = Device::default()
+        .on(cuda_plat("sm_120", 188, 1792e9, 0))
+        .pinned(Pins::all(BF16_FORM));
+    let g = bf16_mm_graph(24, 16384, Some(1e-6));
+    for (rows, want) in [
+        (1u64, "fast_gemv_bf16"),
+        (2, "fast_mm_bf16"),
+        (6, "fast_mm_bf16"),
+        (16, "fast_mm_bf16"),
+        (32, "fast_mm_bf16"),
+    ] {
+        let plan = lower(&g, 0, &[(Rows, rows)], &dev).unwrap();
+        assert_eq!(
+            plan.steps.len(),
+            1,
+            "rows={rows} steps={}",
+            plan.steps.len()
+        );
+        assert_eq!(plan.steps[0].kernel.name(), want);
+    }
+    // Prefill rows stay on Tensor-Core path (unfused RMS + BF16 MM).
+    let pre = lower(&g, 0, &[(Rows, 128)], &dev).unwrap();
+    assert!(pre.steps.len() >= 2);
+    for eps in [f32::NAN, f32::INFINITY] {
+        let bad = lower(&bf16_mm_graph(24, 16384, Some(eps)), 0, &[(Rows, 1)], &dev).unwrap();
+        assert_eq!(bad.steps.len(), 2, "bf16 eps {eps} fused");
+    }
+}
+
+#[test]
+fn bf16_rms_cuda_parity() {
+    let Some((cfg, plat)) = cuda_platform() else {
+        return;
+    };
+    let mut rng = Noise(4049);
+    for (rows, n, k, want) in [
+        (1usize, 24usize, 16384usize, "fast_gemv_bf16"),
+        (6, 24, 16384, "fast_mm_bf16"),
+        (16, 24, 1024, "fast_mm_bf16"),
+    ] {
+        let g = bf16_mm_graph(n as u64, k as u64, Some(1e-6));
+        let dev = Device::guess(&cfg)
+            .on(plat.clone())
+            .pinned(Pins::all(BF16_FORM));
+        let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
+        assert_eq!(plan.steps.len(), 1);
+        assert_eq!(plan.steps[0].kernel.name(), want);
+        let w = floats_weight(BF16_FORM, vec![n, k], 0.1, &mut rng);
+        let x = same(vec![rows, k], 0.2, &mut rng);
+        let (_, diff) = parity(&cfg, plan, &g, &[w], &[x], false);
+        assert!(
+            diff < 2e-2,
+            "{want} bf16 rms {rows}x{n}x{k}: diff={diff:.3e}"
+        );
+    }
+}

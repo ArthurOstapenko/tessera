@@ -8,6 +8,9 @@
 #ifndef MM_F32_NARROW_BLK
 #define MM_F32_NARROW_BLK 4
 #endif
+#ifndef MM_BF16_NARROW_BLK
+#define MM_BF16_NARROW_BLK 4
+#endif
 #ifndef MM_BF16_KS2_BLK
 #define MM_BF16_KS2_BLK 4
 #endif
@@ -929,6 +932,54 @@ extern "C" __global__ __launch_bounds__(MM_F32_NARROW_THREADS, MM_F32_NARROW_BLK
         fg_mm_f32_narrow_body<8u>(x, w, other, out, m, n, k, mode);
     } else {
         fg_mm_f32_narrow_body<16u>(x, w, other, out, m, n, k, mode);
+    }
+}
+
+// Streaming 8-BF16 small-M narrow matmul with fused RMS norm.
+extern "C" __global__ __launch_bounds__(MM_F32_NARROW_THREADS, MM_BF16_NARROW_BLK) void tessera_mm_bf16_narrow(
+    const mma::x_t* x, const u16* w, const mma::o_t* other, mma::y_t* out,
+    u32 m, u32 n, u32 k, u32 mode) {
+    TESSERA_PDL();
+    __shared__ float sm[8];
+#ifdef RMS_EPS_BITS
+    __shared__ float sm_ss[8];
+#endif
+    u32 col = blockIdx.x, row = blockIdx.y;
+    if (row >= m || col >= n) return;
+    u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
+    const mma::x_t* xr = x + u64(row) * k;
+    const u16* wr = w + u64(col) * k;
+    float acc = 0.0f;
+#ifdef RMS_EPS_BITS
+    float ss = 0.0f;
+#endif
+    for (u32 i = tid << 3u; i < k; i += 2048u) {
+        uint4 wv = fg_ld_nc4(wr + i);
+        float4 x0 = mma::load_x4(xr + i), x1 = mma::load_x4(xr + i + 4u);
+#ifdef RMS_EPS_BITS
+        ss = fg_ss4(fg_ss4(ss, x0), x1);
+#endif
+        acc = fg_dot4_bf16(fg_dot4_bf16(acc, wv.x, wv.y, x0), wv.z, wv.w, x1);
+    }
+    float ws = fg_warp_sum(acc);
+    if (lane == 0u) sm[warp] = ws;
+#ifdef RMS_EPS_BITS
+    float wss = fg_warp_sum(ss);
+    if (lane == 0u) sm_ss[warp] = wss;
+#endif
+    prim::block_sync();
+    if (tid == 0u) {
+        float s = 0.0f;
+#pragma unroll
+        for (u32 wi = 0u; wi < 8u; wi++) s += sm[wi];
+#ifdef RMS_EPS_BITS
+        float ss_sum = 0.0f;
+#pragma unroll
+        for (u32 wi = 0u; wi < 8u; wi++) ss_sum += sm_ss[wi];
+        s *= rsqrtf(ss_sum / float(k) + __uint_as_float(u32(RMS_EPS_BITS)));
+#endif
+        u64 idx = u64(row) * n + col;
+        mma::store_y(out, idx, matmul::epilogue<false>(s, other, idx, col, mode));
     }
 }
 
