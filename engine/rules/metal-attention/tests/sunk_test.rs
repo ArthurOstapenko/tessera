@@ -46,43 +46,58 @@ fn rel_win() -> DimName {
 
 /// Ragged rows over kept keys, with the case's extras.
 fn graph(c: Case) -> Graph {
+    graph_with(c, 0.125, false)
+}
+
+fn graph_with(c: Case, scale: f32, picked: bool) -> Graph {
     let dim = |name, size| Dim { name, size };
     let bounded = [(Seqs, 4), (Rows, 128), (Context, 1024)];
     let mut dims: Vec<Dim> = bounded.map(|(n, max)| dim(n, Size::Bounded(max))).into();
-    let fixed = [(Heads, c.heads), (KvHeads, c.kv_heads), (HeadDim, c.width)];
+    let fixed = [
+        (Heads, c.heads),
+        (KvHeads, c.kv_heads),
+        (HeadDim, c.width),
+        (rel_win(), c.win.max(1)),
+    ];
     dims.extend(fixed.map(|(n, size)| dim(n, Size::Fixed(size as u64))));
-    dims.push(dim(rel_win(), Size::Fixed(c.win.max(1) as u64)));
+    if picked {
+        dims.push(dim(DimName::Picks, Size::Fixed(1)));
+    }
     let m = Model::new(dims);
     let tokens = |shape: tessera_graph::Shape| Port {
         role: Role::Tokens,
         ty: TensorType::new(shape, DType::F32),
     };
-    let ids = |role| Port {
+    let ids = |role, shape: tessera_graph::Shape| Port {
         role,
-        ty: TensorType::new([Rows], DType::U32),
+        ty: TensorType::new(shape, DType::U32),
     };
     let sink_shape = match c.sinks {
         2 => [Rows, Heads].into(),
         _ => [Heads].into(),
     };
-    let [q, k, v, slots, positions, sinks, rel] = m.entry(
-        EntryKind::Step,
-        [
-            tokens([Rows, Heads, HeadDim].into()),
-            tokens([Rows, KvHeads, HeadDim].into()),
-            tokens([Rows, KvHeads, HeadDim].into()),
-            ids(Role::Slots),
-            ids(Role::Positions),
-            tokens(sink_shape),
-            tokens([Rows, Heads, rel_win()].into()),
-        ],
-    );
+    let mut ports = vec![
+        tokens([Rows, Heads, HeadDim].into()),
+        tokens([Rows, KvHeads, HeadDim].into()),
+        tokens([Rows, KvHeads, HeadDim].into()),
+        ids(Role::Slots, [Rows].into()),
+        ids(Role::Positions, [Rows].into()),
+        tokens(sink_shape),
+        tokens([Rows, Heads, rel_win()].into()),
+    ];
+    if picked {
+        ports.push(ids(Role::Tokens, [Rows, DimName::Picks].into()));
+    }
+    let ins = m.entry_many(EntryKind::Step, &ports);
     let kept = TensorType::new([Seqs, Context, KvHeads, HeadDim], DType::F32);
     let (keys, values) = (m.kept(kept.clone()), m.kept(kept));
-    let by = [&slots, &positions];
-    let (k, v) = (k.append(&keys, by), v.append(&values, by));
-    let extra = [(c.sinks > 0).then_some(&sinks), (c.win > 0).then_some(&rel)];
-    let out = m.attend_rows_biased(c.mask, 0.125, [&q, &k, &v], by, None, extra);
+    let by = [&ins[3], &ins[4]];
+    let (k, v) = (ins[1].append(&keys, by), ins[2].append(&values, by));
+    let extra = [
+        (c.sinks > 0).then_some(&ins[5]),
+        (c.win > 0).then_some(&ins[6]),
+    ];
+    let out = m.attend_rows_biased(c.mask, scale, [&ins[0], &k, &v], by, ins.get(7), extra);
     m.finish([(Role::Logits, &out)])
 }
 
@@ -229,6 +244,15 @@ fn split_matches_interp() {
     }
 }
 
+/// Non-Metal backends do not pick `rule` for `runs`.
+fn other_backends_skip(g: &Graph, runs: Runs, rule: &str) {
+    for (backend, arch) in [("cuda", "sm_121"), ("rocm", "gfx1151")] {
+        let other = Device::guess(&host()).on(platform(backend, arch));
+        let names = kernels(&lower(g, 0, &sizes(runs), &other).unwrap());
+        assert!(!names.contains(&rule), "{rule} on {backend}: {names:?}");
+    }
+}
+
 /// Metal steps split each list. Other backends do not.
 #[test]
 fn metal_takes_split() {
@@ -237,17 +261,12 @@ fn metal_takes_split() {
     for c in SPLIT_CASES.into_iter().filter(|c| c.width >= 64) {
         let g = graph(c);
         let names = kernels(&lower(&g, 0, &sizes(step), &apple).unwrap());
-        assert!(names.contains(&SPLIT), "{c:?}: {names:?}");
-        assert!(names.contains(&"listed_merge"), "{c:?}: {names:?}");
+        assert!(names.contains(&SPLIT) && names.contains(&"listed_merge"));
         assert!(!names.contains(&"listed_attend"), "{c:?}: {names:?}");
         // Few keys stay whole.
         let near = kernels(&lower(&g, 0, &sizes(&[(0, 100, 8)]), &apple).unwrap());
         assert!(!near.contains(&SPLIT), "{c:?}: {near:?}");
-        for (backend, arch) in [("cuda", "sm_121"), ("rocm", "gfx1151")] {
-            let other = Device::guess(&host()).on(platform(backend, arch));
-            let names = kernels(&lower(&g, 0, &sizes(step), &other).unwrap());
-            assert!(!names.contains(&SPLIT), "{c:?} on {backend}: {names:?}");
-        }
+        other_backends_skip(&g, step, SPLIT);
     }
 }
 
@@ -291,11 +310,7 @@ fn metal_takes_sunk() {
         // A decode step of a few rows stays split-K.
         let few = lower(&g, 0, &sizes(&[(0, 64, 4)]), &apple).unwrap();
         assert!(!kernels(&few).contains(&RULE), "{c:?}");
-        for (backend, arch) in [("cuda", "sm_121"), ("rocm", "gfx1151")] {
-            let other = Device::guess(&host()).on(platform(backend, arch));
-            let plan = lower(&g, 0, &sizes(LAUNCHES[0]), &other).unwrap();
-            assert!(!kernels(&plan).contains(&RULE), "{c:?} on {backend}");
-        }
+        other_backends_skip(&g, LAUNCHES[0], RULE);
     }
 }
 
@@ -334,45 +349,30 @@ fn sunk_metal_is_picked() {
         assert!(!kernels(&few).contains(&METAL), "{c:?}");
         let mut old_msl = m4_pro();
         old_msl.limits.msl_bfloat = false;
-        let fallback = lower(
-            &g,
-            0,
-            &sizes(LAUNCHES[0]),
-            &Device::guess(&host()).on(old_msl),
-        )
-        .unwrap();
-        assert!(
-            kernels(&fallback).contains(&RULE) && !kernels(&fallback).contains(&METAL),
-            "{kept}: should fall back to {RULE} without MSL 3.1 bfloat"
-        );
-        for (backend, arch) in [("cuda", "sm_121"), ("rocm", "gfx1151")] {
-            let other = Device::guess(&host()).on(platform(backend, arch));
-            let plan = lower(&g, 0, &sizes(LAUNCHES[0]), &other).unwrap();
-            assert!(!kernels(&plan).contains(&METAL), "{c:?} on {backend}");
-        }
+        let old_dev = Device::guess(&host()).on(old_msl);
+        let fallback = kernels(&lower(&g, 0, &sizes(LAUNCHES[0]), &old_dev).unwrap());
+        assert!(fallback.contains(&RULE) && !fallback.contains(&METAL));
+        other_backends_skip(&g, LAUNCHES[0], METAL);
     }
     // Narrower heads keep the f32 tiles.
-    let narrow = lower(&graph(CASES[0]), 0, &sizes(LAUNCHES[0]), &apple).unwrap();
-    assert!(kernels(&narrow).contains(&RULE) && !kernels(&narrow).contains(&METAL));
+    let narrow = kernels(&lower(&graph(CASES[0]), 0, &sizes(LAUNCHES[0]), &apple).unwrap());
+    assert!(narrow.contains(&RULE) && !narrow.contains(&METAL));
 }
 
 /// Zero queries and keys over `n` rows of one value.
 fn flat(c: Case, n: usize, val: f32, sink: f32, shift: f32) -> Vec<Tensor> {
-    let win = c.win.max(1);
+    let fill = |shape: Vec<usize>, v: f32| {
+        let len = shape.iter().product();
+        Tensor::f32(shape, vec![v; len])
+    };
     vec![
-        Tensor::f32(vec![n, c.heads, c.width], vec![0.0; n * c.heads * c.width]),
-        Tensor::f32(
-            vec![n, c.kv_heads, c.width],
-            vec![0.0; n * c.kv_heads * c.width],
-        ),
-        Tensor::f32(
-            vec![n, c.kv_heads, c.width],
-            vec![val; n * c.kv_heads * c.width],
-        ),
+        fill(vec![n, c.heads, c.width], 0.0),
+        fill(vec![n, c.kv_heads, c.width], 0.0),
+        fill(vec![n, c.kv_heads, c.width], val),
         Tensor::u32(vec![n], vec![0; n]),
         Tensor::u32(vec![n], (0..n as u32).collect()),
-        Tensor::f32(vec![c.heads], vec![sink; c.heads]),
-        Tensor::f32(vec![n, c.heads, win], vec![shift; n * c.heads * win]),
+        fill(vec![c.heads], sink),
+        fill(vec![n, c.heads, c.win.max(1)], shift),
     ]
 }
 
@@ -642,62 +642,19 @@ fn huge_key_stays_finite() {
 /// Large finite logits must not overflow before row-max subtraction.
 #[test]
 fn huge_logit_stays_finite() {
-    let n = 64usize;
-    let width = 128usize;
+    let (n, width) = (64usize, 128usize);
     let c = case(Mask::Causal, [2, 1, width, 0, 0]);
-    let dim = |name, size| Dim { name, size };
-    let dims: Vec<Dim> = [
-        (Seqs, Size::Bounded(4)),
-        (Rows, Size::Bounded(128)),
-        (Context, Size::Bounded(1024)),
-        (Heads, Size::Fixed(2)),
-        (KvHeads, Size::Fixed(1)),
-        (HeadDim, Size::Fixed(width as u64)),
-    ]
-    .into_iter()
-    .map(|(n, s)| dim(n, s))
-    .collect();
-    let m = Model::new(dims);
-    let tokens = |shape: tessera_graph::Shape| Port {
-        role: Role::Tokens,
-        ty: TensorType::new(shape, DType::F32),
-    };
-    let ids = |role, shape: tessera_graph::Shape| Port {
-        role,
-        ty: TensorType::new(shape, DType::U32),
-    };
-    let [q, k, v, slots, positions] = m.entry(
-        EntryKind::Step,
-        [
-            tokens([Rows, Heads, HeadDim].into()),
-            tokens([Rows, KvHeads, HeadDim].into()),
-            tokens([Rows, KvHeads, HeadDim].into()),
-            ids(Role::Slots, [Rows].into()),
-            ids(Role::Positions, [Rows].into()),
-        ],
-    );
-    let kept = TensorType::new([Seqs, Context, KvHeads, HeadDim], DType::F32);
-    let (keys, values) = (m.kept(kept.clone()), m.kept(kept));
-    let by = [&slots, &positions];
-    let (k, v) = (k.append(&keys, by), v.append(&values, by));
-    let out = m.attend_rows_biased(c.mask, 1.0, [&q, &k, &v], by, None, [None, None]);
-    let g = m.finish([(Role::Logits, &out)]);
-
-    let mut q_val = vec![0.0f32; n * 2 * width];
-    let mut k_val = vec![0.0f32; n * width];
+    let g = graph_with(c, 1.0, false);
+    let mut inputs = flat(c, n, 1.0, 0.0, 0.0);
+    let (mut q_val, mut k_val) = (vec![0.0f32; n * 2 * width], vec![0.0f32; n * width]);
     for r in 0..n {
         for h in 0..2 {
             q_val[(r * 2 + h) * width] = 1.5 * 2.0f32.powi(64);
         }
         k_val[r * width] = 2.0f32.powi(63);
     }
-    let inputs = [
-        Tensor::f32(vec![n, 2, width], q_val),
-        Tensor::f32(vec![n, 1, width], k_val),
-        Tensor::f32(vec![n, 1, width], vec![1.0f32; n * width]),
-        Tensor::u32(vec![n], vec![0u32; n]),
-        Tensor::u32(vec![n], (0..n as u32).collect()),
-    ];
+    inputs[0] = Tensor::f32(vec![n, 2, width], q_val);
+    inputs[1] = Tensor::f32(vec![n, 1, width], k_val);
     let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
     let expected = vec![1.0f32; n * 2 * width];
     let run = [(0u32, 0u32, n as u32)];
@@ -816,50 +773,6 @@ fn endpoints_align() {
     }
 }
 
-/// Ragged rows with one explicit key pick.
-fn picked_graph(c: Case) -> Graph {
-    let dim = |name, size| Dim { name, size };
-    let bounded = [(Seqs, 4), (Rows, 128), (Context, 1024)];
-    let mut dims: Vec<Dim> = bounded.map(|(n, max)| dim(n, Size::Bounded(max))).into();
-    let fixed = [
-        (Heads, c.heads),
-        (KvHeads, c.kv_heads),
-        (HeadDim, c.width),
-        (rel_win(), c.win.max(1)),
-        (DimName::Picks, 1),
-    ];
-    dims.extend(fixed.map(|(n, size)| dim(n, Size::Fixed(size as u64))));
-    let m = Model::new(dims);
-    let tokens = |shape: tessera_graph::Shape| Port {
-        role: Role::Tokens,
-        ty: TensorType::new(shape, DType::F32),
-    };
-    let ids = |role, shape: tessera_graph::Shape| Port {
-        role,
-        ty: TensorType::new(shape, DType::U32),
-    };
-    let [q, k, v, slots, positions, sinks, rel, picked] = m.entry(
-        EntryKind::Step,
-        [
-            tokens([Rows, Heads, HeadDim].into()),
-            tokens([Rows, KvHeads, HeadDim].into()),
-            tokens([Rows, KvHeads, HeadDim].into()),
-            ids(Role::Slots, [Rows].into()),
-            ids(Role::Positions, [Rows].into()),
-            tokens([Heads].into()),
-            tokens([Rows, Heads, rel_win()].into()),
-            ids(Role::Tokens, [Rows, DimName::Picks].into()),
-        ],
-    );
-    let kept = TensorType::new([Seqs, Context, KvHeads, HeadDim], DType::F32);
-    let (keys, values) = (m.kept(kept.clone()), m.kept(kept));
-    let by = [&slots, &positions];
-    let (k, v) = (k.append(&keys, by), v.append(&values, by));
-    let extra = [(c.sinks > 0).then_some(&sinks), (c.win > 0).then_some(&rel)];
-    let out = m.attend_rows_biased(c.mask, 0.125, [&q, &k, &v], by, Some(&picked), extra);
-    m.finish([(Role::Logits, &out)])
-}
-
 /// Empty picks yield zero with any sink.
 #[test]
 fn empty_picks_zero() {
@@ -868,7 +781,7 @@ fn empty_picks_zero() {
     let row1 = [f32::NAN, f32::NAN, 0.5, 1.0];
     for width in [64usize, 128] {
         let c = case(Mask::Causal, [4, 1, width, 1, 0]);
-        let g = picked_graph(c);
+        let g = graph_with(c, 0.125, true);
         for pick_row0 in [1u32, u32::MAX] {
             let run = [(0u32, 0u32, 2u32)];
             let mut inputs = flat(c, 2, 1.0, 0.0, 0.0);
