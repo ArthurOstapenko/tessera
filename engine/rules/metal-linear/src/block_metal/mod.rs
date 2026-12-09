@@ -8,6 +8,7 @@ use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Step, 
 const THREADS: usize = 128;
 const TILE_ROWS: usize = 4;
 const SMALL_N: usize = 2048;
+const LUT_SMEM: usize = 256 * 2;
 const MMA_SMEM: usize = (8 * 36 + 64 * 36) * 4;
 const SPLIT_K_MIN_K: usize = 2048;
 const SPLIT_K_MIN_BLOCKS: usize = 8;
@@ -86,17 +87,39 @@ const ENTRIES: &[(&str, [&str; 8], Option<&str>)] = &[
         ],
         Some("bm_q4_0_m1_c2"),
     ),
+    (
+        "fp8_g128",
+        [
+            "bm_fp8_g128_m1",
+            "bm_fp8_g128_m2",
+            "bm_fp8_g128_m3",
+            "bm_fp8_g128_m4",
+            "bm_fp8_g128_m5",
+            "bm_fp8_g128_m6",
+            "bm_fp8_g128_m7",
+            "bm_fp8_g128_m8",
+        ],
+        None,
+    ),
 ];
+
+fn block_elems(form: &str) -> usize {
+    if form == "fp8_g128" { 128 } else { 32 }
+}
+
+fn lut_smem(form: &str) -> usize {
+    if form == "fp8_g128" { LUT_SMEM } else { 0 }
+}
 
 fn uses_mma(m: usize) -> bool {
     (5..=8).contains(&m)
 }
 
-fn split_k(m: usize, n: usize, k: usize, cfg: BlockKnobs<'_>) -> usize {
+fn split_k(form: &str, m: usize, n: usize, k: usize, cfg: BlockKnobs<'_>) -> usize {
     if !(5..=8).contains(&m) {
         return 1;
     }
-    let blocks = (k / 32).max(1);
+    let blocks = (k / block_elems(form)).max(1);
     if let Some(forced) = cfg.splits() {
         return forced.min(blocks).max(1);
     }
@@ -104,7 +127,7 @@ fn split_k(m: usize, n: usize, k: usize, cfg: BlockKnobs<'_>) -> usize {
     if k < cfg.split_min_k() || n_tiles > cfg.max_ntiles() {
         return 1;
     }
-    let max_by_k = (k / 32) / cfg.min_kblocks();
+    let max_by_k = blocks / cfg.min_kblocks();
     cfg.goal_tgs()
         .div_ceil(n_tiles)
         .min(cfg.max_splits())
@@ -151,7 +174,7 @@ fn entry(form: &str, m: usize, n: usize, small_n: usize) -> Option<&'static str>
     guess = if self.m <= 8 { GUESS } else { tessera_lower::GUESS },
     accepts = accepts,
     emits = crate::f32_only,
-    needs = metal_needs(uses_mma(self.m)),
+    needs = metal_needs(uses_mma(self.m), lut_smem(self.form.name())),
     order = Order::PerConfig,
     source = tessera_lower::Source::metal(SOURCE, self.entry),
     launches = launches,
@@ -175,7 +198,7 @@ struct BlockMetal {
     guess = GUESS,
     accepts = reduce_accepts,
     emits = crate::f32_only,
-    needs = metal_needs(false),
+    needs = metal_needs(false, 0),
     order = Order::PerConfig,
     source = tessera_lower::Source::metal(SOURCE, "bm_reduce"),
     launches = reduce_launches,
@@ -228,10 +251,10 @@ fn accepts(k: &BlockMetal, input: usize, form: &dyn Stored) -> bool {
     }
 }
 
-fn metal_needs(mma: bool) -> Needs {
+fn metal_needs(mma: bool, lut: usize) -> Needs {
     Needs {
         lanes: 32,
-        group_bytes: if mma { MMA_SMEM } else { 0 },
+        group_bytes: if mma { MMA_SMEM } else { 0 } + lut,
         group_threads: THREADS,
         tile: mma,
         compiler: true,
@@ -316,7 +339,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             (w, tree.node(w).form, n, k)
         }
     };
-    if n == 0 || k == 0 || !k.is_multiple_of(32) {
+    if n == 0 || k == 0 || !k.is_multiple_of(block_elems(form.name())) {
         return None;
     }
     let m = tree.elements(x) / k;
@@ -324,7 +347,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let small_n = cfg.small_n();
     let ent = entry(form.name(), m, n, small_n)?;
     let cols = cols_per_tg(form.name(), m, n, small_n);
-    let splits = split_k(m, n, k, cfg);
+    let splits = split_k(form.name(), m, n, k, cfg);
     let d0 = Draft::new(
         BlockMetal {
             m,

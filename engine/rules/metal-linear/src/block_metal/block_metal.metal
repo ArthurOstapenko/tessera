@@ -315,6 +315,54 @@ static inline void bm_dec_body(
     }
 }
 
+// Runs four 8x8 FP32 MMA steps across 32 inputs.
+static inline void bm_mma64_step(
+    threadgroup const float xs[8][36],
+    threadgroup const float ws[64][36],
+    uint sg,
+    thread simdgroup_float8x8 &acc0,
+    thread simdgroup_float8x8 &acc1) {
+    #pragma unroll
+    for (uint kk = 0u; kk < 32u; kk += 8u) {
+        simdgroup_float8x8 ta, tb0, tb1;
+        simdgroup_load(ta, &xs[0][kk], 36u);
+        simdgroup_load(tb0, &ws[sg * 16u][kk], 36u, ulong2(0, 0), true);
+        simdgroup_load(tb1, &ws[sg * 16u + 8u][kk], 36u, ulong2(0, 0), true);
+        simdgroup_multiply_accumulate(acc0, ta, tb0, acc0);
+        simdgroup_multiply_accumulate(acc1, ta, tb1, acc1);
+    }
+}
+
+// Scatters two 8x8 MMA accumulators to global output.
+template <uint MT>
+static inline void bm_mma64_store(
+    simdgroup_float8x8 acc0,
+    simdgroup_float8x8 acc1,
+    threadgroup float ws[64][36],
+    device float *out,
+    uint col0_tg,
+    uint sg,
+    uint lane,
+    uint n,
+    uint split_id) {
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    simdgroup_store(acc0, &ws[sg * 16u][0], 36u);
+    simdgroup_store(acc1, &ws[sg * 16u + 8u][0], 36u);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint c_lane = lane & 7u;
+    uint r_base = lane >> 3u;
+    device float *dst = out + ulong(split_id) * ulong(MT) * ulong(n);
+    for (uint t = 0u; t < 2u; t++) {
+        uint c_out = col0_tg + sg * 16u + t * 8u + c_lane;
+        uint wr = sg * 16u + t * 8u;
+        if (c_out < n) {
+            if (r_base < MT) dst[ulong(r_base) * ulong(n) + ulong(c_out)] = ws[wr + r_base][c_lane];
+            if (r_base + 4u < MT) dst[ulong(r_base + 4u) * ulong(n) + ulong(c_out)] = ws[wr + r_base + 4u][c_lane];
+        }
+    }
+}
+
 // FP32 64-column MMA decode for 5..=8 rows.
 template <uint KIND, uint MT>
 static inline void bm_mma64_body(
@@ -395,34 +443,165 @@ static inline void bm_mma64_body(
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        bm_mma64_step(xs, ws, sg, acc0, acc1);
+    }
 
+    bm_mma64_store<MT>(acc0, acc1, ws, out, col0_tg, sg, lane, n, tg.y);
+}
+
+// Builds a 256-entry half E4M3 lookup table.
+static inline void bm_e4m3_lut(threadgroup half lut[256], uint tid) {
+    if (tid < 64u) {
+        uint b = tid << 2u;
+        *(threadgroup half4 *)(&lut[b]) = bm_e4m3_4(uchar4(b, b + 1u, b + 2u, b + 3u));
+    }
+}
+
+// Coalesced 32-lane decode for 128-element fp8 blocks.
+template <uint MT>
+static inline void bm_g128_dec_body(
+    device const float *x,
+    device const uchar *w,
+    device float *out,
+    uint m,
+    uint n,
+    uint k,
+    uint2 tg,
+    uint tid,
+    threadgroup half lut[256]) {
+    bm_e4m3_lut(lut, tid);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint sg = tid >> 5u;
+    uint lane = tid & 31u;
+    uint col0 = (tg.x * 4u + sg) * 4u;
+    uint r0 = tg.y * MT;
+    if (col0 >= n || r0 >= m) return;
+
+    uint nblk = k >> 7u;
+    ulong row_bytes = ulong(nblk) * 132ul;
+    uint xlane = lane << 2u;
+    device const uchar *wp[4];
+    #pragma unroll
+    for (uint c = 0u; c < 4u; c++) {
+        wp[c] = w + ulong(min(col0 + c, n - 1u)) * row_bytes;
+    }
+    device const float *xp[MT];
+    #pragma unroll
+    for (uint r = 0u; r < MT; r++) {
+        xp[r] = x + ulong(min(r0 + r, m - 1u)) * ulong(k) + ulong(xlane);
+    }
+    float acc[4][MT];
+    #pragma unroll
+    for (uint c = 0u; c < 4u; c++) {
         #pragma unroll
-        for (uint kk = 0u; kk < 32u; kk += 8u) {
-            simdgroup_float8x8 ta, tb0, tb1;
-            simdgroup_load(ta, &xs[0][kk], 36u);
-            simdgroup_load(tb0, &ws[sg * 16u][kk], 36u, ulong2(0, 0), true);
-            simdgroup_load(tb1, &ws[sg * 16u + 8u][kk], 36u, ulong2(0, 0), true);
-            simdgroup_multiply_accumulate(acc0, ta, tb0, acc0);
-            simdgroup_multiply_accumulate(acc1, ta, tb1, acc1);
+        for (uint r = 0u; r < MT; r++) acc[c][r] = 0.0f;
+    }
+
+    for (uint blk = 0u; blk < nblk; blk++) {
+        ulong boff = ulong(blk) * 132ul;
+        ulong xoff = ulong(blk) << 7u;
+        float4 xf[MT];
+        #pragma unroll
+        for (uint r = 0u; r < MT; r++) {
+            xf[r] = *(device const float4 *)(xp[r] + xoff);
+        }
+        #pragma unroll
+        for (uint c = 0u; c < 4u; c++) {
+            device const uchar *bp = wp[c] + boff;
+            float sc = *(device const float *)bp;
+            uchar4 q = *(device const uchar4 *)(bp + 4u + xlane);
+            float4 wf = float4(lut[q.x], lut[q.y], lut[q.z], lut[q.w]);
+            #pragma unroll
+            for (uint r = 0u; r < MT; r++) {
+                acc[c][r] = fma(sc, dot(xf[r], wf), acc[c][r]);
+            }
         }
     }
 
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-    simdgroup_store(acc0, &ws[sg * 16u][0], 36u);
-    simdgroup_store(acc1, &ws[sg * 16u + 8u][0], 36u);
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-
-    uint c_lane = lane & 7u;
-    uint r_base = lane >> 3u;
-    device float *dst = out + ulong(tg.y) * ulong(MT) * ulong(n);
-    for (uint t = 0u; t < 2u; t++) {
-        uint c_out = col0_tg + sg * 16u + t * 8u + c_lane;
-        uint wr = sg * 16u + t * 8u;
-        if (c_out < n) {
-            if (r_base < MT) dst[ulong(r_base) * ulong(n) + ulong(c_out)] = ws[wr + r_base][c_lane];
-            if (r_base + 4u < MT) dst[ulong(r_base + 4u) * ulong(n) + ulong(c_out)] = ws[wr + r_base + 4u][c_lane];
+    #pragma unroll
+    for (uint r = 0u; r < MT; r++) {
+        #pragma unroll
+        for (uint c = 0u; c < 4u; c++) {
+            float sum = simd_sum(acc[c][r]);
+            if (lane == 0u && r0 + r < m && col0 + c < n) {
+                out[ulong(r0 + r) * ulong(n) + ulong(col0 + c)] = sum;
+            }
         }
     }
+}
+
+// FP32 64-column MMA decode for fp8_g128 rows.
+template <uint MT>
+static inline void bm_g128_mma64_body(
+    device const float *x,
+    device const uchar *w,
+    device float *out,
+    uint n,
+    uint k,
+    uint ks,
+    uint2 tg,
+    uint tid,
+    threadgroup half lut[256],
+    threadgroup float xs[8][36],
+    threadgroup float ws[64][36]) {
+    uint col0_tg = tg.x * 64u;
+    if (col0_tg >= n) return;
+
+    bm_e4m3_lut(lut, tid);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint sg = tid >> 5u;
+    uint lane = tid & 31u;
+    uint grp = tid >> 3u;
+    uint gl = tid & 7u;
+    uint xr = tid >> 4u;
+    uint xc = (tid & 15u) << 1u;
+    uint nblk = k >> 7u;
+    uint chunk = (nblk + ks - 1u) / ks;
+    uint b0 = tg.y * chunk;
+    uint b1 = min(nblk, b0 + chunk);
+    ulong row_bytes = ulong(nblk) * 132ul;
+
+    device const uchar *wp[4];
+    #pragma unroll
+    for (uint j = 0u; j < 4u; j++) {
+        uint wcol = min(col0_tg + grp * 4u + j, n - 1u);
+        wp[j] = w + ulong(wcol) * row_bytes;
+    }
+
+    simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    for (uint blk = b0; blk < b1; blk++) {
+        ulong boff = ulong(blk) * 132ul;
+        float sc[4];
+        #pragma unroll
+        for (uint j = 0u; j < 4u; j++) {
+            sc[j] = *(device const float *)(wp[j] + boff);
+        }
+        #pragma unroll
+        for (uint sub = 0u; sub < 4u; sub++) {
+            if (blk > b0 || sub > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint k_base = (blk << 7u) + (sub << 5u);
+            float2 xv = (xr < MT)
+                ? *(device const float2 *)(x + ulong(xr) * ulong(k) + ulong(k_base + xc))
+                : float2(0.0f);
+            *(threadgroup float2 *)(&xs[xr][xc]) = xv;
+
+            uint sub_off = 4u + (sub << 5u) + (gl << 2u);
+            #pragma unroll
+            for (uint j = 0u; j < 4u; j++) {
+                uchar4 qc = *(device const uchar4 *)(wp[j] + boff + sub_off);
+                float4 wf = float4(lut[qc.x], lut[qc.y], lut[qc.z], lut[qc.w]) * sc[j];
+                *(threadgroup float4 *)(&ws[grp * 4u + j][gl << 2u]) = wf;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            bm_mma64_step(xs, ws, sg, acc0, acc1);
+        }
+    }
+
+    bm_mma64_store<MT>(acc0, acc1, ws, out, col0_tg, sg, lane, n, tg.y);
 }
 
 // Sums `splits` partial `[m, n]` slices into `out[m, n]`.
@@ -488,3 +667,44 @@ BM_DEF(bm_int4_g32_m1_c2, BM_INT4_G32, 1u, 2u)
 BM_FORM(bm_int4_g32, BM_INT4_G32, 8u)
 BM_DEF(bm_q4_0_m1_c2, BM_Q4_0, 1u, 2u)
 BM_FORM(bm_q4_0, BM_Q4_0, 8u)
+
+#define BM_DEF_G128(NAME, MT) \
+kernel void NAME( \
+    device const float *x [[buffer(0)]], \
+    device const uchar *w [[buffer(1)]], \
+    device float *out [[buffer(2)]], \
+    constant uint &m [[buffer(3)]], \
+    constant uint &n [[buffer(4)]], \
+    constant uint &k [[buffer(5)]], \
+    uint2 tg [[threadgroup_position_in_grid]], \
+    uint tid [[thread_index_in_threadgroup]]) { \
+    threadgroup half lut[256]; \
+    bm_g128_dec_body<MT>(x, w, out, m, n, k, tg, tid, lut); \
+}
+
+#define BM_DEF_G128_MMA(NAME, MT) \
+kernel void NAME( \
+    device const float *x [[buffer(0)]], \
+    device const uchar *w [[buffer(1)]], \
+    device float *out [[buffer(2)]], \
+    constant uint &m [[buffer(3)]], \
+    constant uint &n [[buffer(4)]], \
+    constant uint &k [[buffer(5)]], \
+    constant uint &ks [[buffer(6)]], \
+    uint2 tg [[threadgroup_position_in_grid]], \
+    uint tid [[thread_index_in_threadgroup]]) { \
+    (void)m; \
+    threadgroup half lut[256]; \
+    threadgroup float xs[8][36]; \
+    threadgroup float ws[64][36]; \
+    bm_g128_mma64_body<MT>(x, w, out, n, k, ks, tg, tid, lut, xs, ws); \
+}
+
+BM_DEF_G128(bm_fp8_g128_m1, 1u)
+BM_DEF_G128(bm_fp8_g128_m2, 2u)
+BM_DEF_G128(bm_fp8_g128_m3, 3u)
+BM_DEF_G128(bm_fp8_g128_m4, 4u)
+BM_DEF_G128_MMA(bm_fp8_g128_m5, 5u)
+BM_DEF_G128_MMA(bm_fp8_g128_m6, 6u)
+BM_DEF_G128_MMA(bm_fp8_g128_m7, 7u)
+BM_DEF_G128_MMA(bm_fp8_g128_m8, 8u)

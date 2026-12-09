@@ -1,5 +1,20 @@
 [
   {
+    "name": "block_fp8_g128_decode_m4",
+    "graph": {"narrow": {"k": 256, "n": 128, "epi": "plain", "prep": false, "batch": 0, "keep_product": false, "max_rows": 64}},
+    "sizes": {"Rows": 4},
+    "platform": {"mock": {"backend": "metal", "arch": "applegpu_g16g", "name": "Apple M4", "units": 10, "bandwidth": 120000000000.0, "msl_bfloat": true, "tensor_ops": true}},
+    "pins": {"weights": "fp8_g128", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 0.5, "weights": 0.5},
+    "spread": [],
+    "want": {"kernel": "block_metal_fp8_g128"},
+    "tol": {"abs": 0.5, "peak": 0.01}
+  },
+  {
     "name": "block_int4_g32_decode_m4",
     "graph": {"narrow": {"k": 256, "n": 128, "epi": "plain", "prep": false, "batch": 0, "keep_product": false, "max_rows": 64}},
     "sizes": {"Rows": 1},

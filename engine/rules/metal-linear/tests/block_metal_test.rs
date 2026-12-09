@@ -39,7 +39,14 @@ fn matches_cpu(
     assert!(off < 2e-3 && cos > 0.99999, "{case}: off={off:e} cos={cos}");
 }
 
-fn check_cases(seed: u64, cases: &[(u64, u64)], rows: &[usize], split: bool) {
+fn check_cases(
+    seed: u64,
+    forms: &[&str],
+    cases: &[(u64, u64)],
+    rows: &[usize],
+    split: bool,
+    knobs: &[&str],
+) {
     let Some(settings) = metal() else {
         return;
     };
@@ -47,14 +54,17 @@ fn check_cases(seed: u64, cases: &[(u64, u64)], rows: &[usize], split: bool) {
     for &(k, n) in cases {
         let g = linear(16, k, n);
         let w = noise(vec![n as usize, k as usize], &mut draws);
-        for name in ["mxfp8", "q8_0", "int4_g32", "q4_0"] {
+        for &name in forms {
             let form = named(name).unwrap();
             let weights = [rounded(form, &w)];
             for &m in rows {
                 let x = noise(vec![m, k as usize], &mut draws);
-                let device = Device::guess(&settings)
+                let mut device = Device::guess(&settings)
                     .favoring("block_metal")
                     .pinned(Pins::all(form));
+                for spec in knobs {
+                    device.knobs.parse(spec).unwrap();
+                }
                 let plan = lower(&g, 0, &[(Rows, m as u64)], &device).unwrap();
                 let mut expected = vec![form.suffixed("block_metal")];
                 if split {
@@ -68,20 +78,55 @@ fn check_cases(seed: u64, cases: &[(u64, u64)], rows: &[usize], split: bool) {
     }
 }
 
+const G32: &[&str] = &["mxfp8", "q8_0", "int4_g32", "q4_0"];
+
 #[test]
 fn block_metal_matches() {
     check_cases(
         77,
+        G32,
         &[(32, 7), (96, 17), (512, 96), (64, 2112), (128, 3200)],
         &[1, 2, 3, 4, 5, 7, 8, 9],
         false,
+        &[],
+    );
+    check_cases(
+        313,
+        &["fp8_g128"],
+        &[(128, 7), (256, 17), (512, 96), (128, 3200), (1024, 577)],
+        &[1, 2, 3, 4, 5, 7, 8, 9],
+        false,
+        &[],
     );
 }
 
 #[test]
 fn split_k_matches() {
     // Odd nblk, non-multiple-of-32 N, and drafter split-K geometry.
-    check_cases(131, &[(2080, 577), (2304, 576)], &[5, 6, 7, 8], true);
+    check_cases(
+        131,
+        G32,
+        &[(2080, 577), (2304, 576)],
+        &[5, 6, 7, 8],
+        true,
+        &[],
+    );
+    check_cases(
+        353,
+        &["fp8_g128"],
+        &[(2176, 577), (2560, 576)],
+        &[5, 6, 7, 8],
+        true,
+        &[],
+    );
+    check_cases(
+        389,
+        &["fp8_g128"],
+        &[(512, 577)],
+        &[5, 8],
+        true,
+        &["block_metal:splits=3"],
+    );
 }
 
 #[test]
@@ -259,4 +304,34 @@ fn knobs_tuned_parity() {
         let plan = lower(&g, 0, &[(Rows, m as u64)], &dev).unwrap();
         matches_cpu(&settings, plan, &g, &w, x, spec);
     }
+}
+
+#[test]
+fn fp8_g128_schedule() {
+    let form = named("fp8_g128").unwrap();
+    let dev = |specs: &[&str]| {
+        let mut d = Device::guess(&host())
+            .on(asked("metal", "apple9"))
+            .favoring("block_metal")
+            .pinned(Pins::all(form));
+        for spec in specs {
+            d.knobs.parse(spec).unwrap();
+        }
+        d
+    };
+    assert!(lower(&linear(16, 64, 128), 0, &[(Rows, 4)], &dev(&[])).is_err());
+    let clamp = lower(
+        &linear(16, 128, 576),
+        0,
+        &[(Rows, 8)],
+        &dev(&["block_metal:splits=4"]),
+    )
+    .unwrap();
+    assert_eq!(names(&clamp), ["block_metal_fp8_g128"]);
+    let auto = lower(&linear(16, 2048, 576), 0, &[(Rows, 8)], &dev(&[])).unwrap();
+    assert_eq!(names(&auto), ["block_metal_fp8_g128", "block_metal_reduce"]);
+    assert!(matches!(
+        auto.steps[0].kernel.launches(&auto.steps[0])[0].shape,
+        Shape::Grid { down: 2, .. }
+    ));
 }
