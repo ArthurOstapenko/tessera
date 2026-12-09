@@ -704,3 +704,77 @@ fn sizer_stage_gpu_only() {
     };
     assert_eq!(kept(&gpu), kept(&host()) + 256);
 }
+
+#[test]
+fn unified_state_snaps() {
+    let (_g, ctx) = lock_ctx();
+    ctx.state().unified = true;
+    let plan = stateful_plan(64);
+    let slot = plan.kept[0].1;
+    let mut runner = device::<TinyDevice>(plan, &settings(None)).unwrap();
+    let base = vec![0x3Au8; 256];
+    let alt = vec![0xC5u8; 256];
+    let mut out = vec![0u8; 256];
+    runner.held_mut().upload_at(slot, 0, &base).unwrap();
+    let (a0, f0, dl0, d2d0) = {
+        let s = ctx.state();
+        (s.allocs, s.frees, s.downloads, s.d2d_copies)
+    };
+    // Unified host snaps stay on device without downloads.
+    assert!(runner.copy_state(0, 0, true).unwrap());
+    assert!(runner.copy_state(0, 4, true).unwrap());
+    assert!(runner.copy_state(0, 5, true).unwrap());
+    assert_eq!(ctx.state().downloads, dl0);
+    assert_eq!(ctx.state().allocs, a0 + 3);
+    assert!(ctx.state().d2d_copies >= d2d0 + 3);
+    // Overwriting unified snap 4 reuses its allocation in place.
+    runner.held_mut().upload_at(slot, 0, &alt).unwrap();
+    let a1 = ctx.state().allocs;
+    assert!(runner.copy_state(0, 4, true).unwrap());
+    assert_eq!(ctx.state().allocs, a1);
+    assert_eq!(ctx.state().downloads, dl0);
+    // Restoring snap 5 recovers base via d2d copy.
+    assert!(runner.restore_state(0, 0, 5).unwrap());
+    assert_eq!(ctx.state().downloads, dl0);
+    runner.held().download(slot, 0, &mut out).unwrap();
+    assert_eq!(out, base);
+    // Clearing frees unified host landmarks and keeps device snaps.
+    runner.clear_state_snaps(0, &[5]);
+    assert_eq!(ctx.state().frees, f0 + 1);
+    assert!(runner.restore_state(0, 0, 0).unwrap());
+    assert!(!runner.restore_state(0, 0, 4).unwrap());
+    assert!(runner.restore_state(0, 0, 5).unwrap());
+    // Clearing all snaps on slot 0 frees unified snap 5.
+    runner.clear_state_snaps(0, &[]);
+    assert_eq!(ctx.state().frees, f0 + 2);
+    assert!(!runner.restore_state(0, 0, 5).unwrap());
+}
+
+#[test]
+fn discrete_state_snaps() {
+    let (_g, ctx) = lock_ctx();
+    let plan = stateful_plan(64);
+    let slot = plan.kept[0].1;
+    let mut runner = device::<TinyDevice>(plan, &settings(None)).unwrap();
+    let v1 = vec![0x2Bu8; 256];
+    let v2 = vec![0x94u8; 256];
+    let mut out = vec![0u8; 256];
+    runner.held_mut().upload_at(slot, 0, &v1).unwrap();
+    let f0 = ctx.state().frees;
+    assert!(runner.copy_state(0, 0, true).unwrap());
+    assert!(runner.copy_state(0, 4, true).unwrap());
+    // Overwriting host snap 4 reuses its byte buffer.
+    runner.held_mut().upload_at(slot, 0, &v2).unwrap();
+    assert!(runner.copy_state(0, 4, true).unwrap());
+    assert!(runner.restore_state(0, 0, 0).unwrap());
+    runner.held().download(slot, 0, &mut out).unwrap();
+    assert_eq!(out, v1);
+    assert!(runner.restore_state(0, 0, 4).unwrap());
+    runner.held().download(slot, 0, &mut out).unwrap();
+    assert_eq!(out, v2);
+    // Clearing drops host snap 4 and keeps device snap 0.
+    runner.clear_state_snaps(0, &[]);
+    assert_eq!(ctx.state().frees, f0);
+    assert!(runner.restore_state(0, 0, 0).unwrap());
+    assert!(!runner.restore_state(0, 0, 4).unwrap());
+}

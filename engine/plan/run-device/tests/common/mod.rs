@@ -49,6 +49,9 @@ pub struct MockState {
     pub next_mod: u64,
     pub allocs: usize,
     pub frees: usize,
+    pub downloads: usize,
+    pub d2d_copies: usize,
+    pub unified: bool,
     pub compiles: usize,
     pub captures: usize,
     pub replays: usize,
@@ -459,6 +462,7 @@ impl Device for TinyDevice {
     fn download(&self, ptr: u64, bytes: &mut [u8]) -> Result<(), GpuError> {
         let mut s = self.state();
         assert!(!s.gated, "download while gated");
+        s.downloads += 1;
         if s.use_stamps {
             s.clock_us += 50.0;
         }
@@ -470,9 +474,13 @@ impl Device for TinyDevice {
             return Ok(());
         }
         let mut s = self.state();
+        s.d2d_copies += 1;
         let data = span_ref(&s.mem, src, size).to_vec();
         span_mut(&mut s.mem, dst, size).copy_from_slice(&data);
         Ok(())
+    }
+    fn unified(&self) -> bool {
+        self.state().unified
     }
     fn zero(&self, ptr: u64, len: usize) -> Result<(), GpuError> {
         let mut s = self.state();

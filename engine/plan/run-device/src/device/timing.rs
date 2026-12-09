@@ -102,8 +102,7 @@ impl<D: Device> Drop for Runner<D> {
             || self.stamps.is_some()
             || self.pager.is_some()
             || self.kv.stage.is_some()
-            || self.snaps.stage.is_some()
-            || !self.snaps.device.is_empty()
+            || self.snaps.has_device_bufs()
             || self.tap_stage.alloc_bytes() > 0
             || self.kv.host.is_some()
             || self.grid.get_mut().is_some();

@@ -949,9 +949,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
     }
 
     fn clear_state_snaps(&mut self, slot: u32, keep: &[u32]) {
-        self.snaps
-            .host
-            .retain(|&(s, id), _| s != slot || keep.contains(&id));
+        crate::kv::clear_dev_snaps(self.ctx, slot, keep, &mut self.snaps);
     }
 
     fn tap_stage(&mut self, op: TapStageOp<'_>) -> Result<TapStageOut, Error> {

@@ -134,6 +134,14 @@ impl SnapTrack {
     }
 
     pub(crate) fn next_landmark(&self) -> u32 {
+        let bs = self.snaps.iter().filter(|&&(_, id)| id >= FIRST_BUCKET);
+        if bs.clone().count() >= 4
+            && let Some(&(_, id)) = bs
+                .filter(|&&(_, id)| self.pinned != Some(id))
+                .min_by_key(|&&(p, id)| (p, id))
+        {
+            return id;
+        }
         let next = self
             .snaps
             .iter()

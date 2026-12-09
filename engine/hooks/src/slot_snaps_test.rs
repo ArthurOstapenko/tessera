@@ -38,4 +38,13 @@ fn marks_spare_tails() {
     let gone = kept.take_evicted().map(|(s, t)| (s, t.len()));
     assert_eq!(gone, Some((a, 40)));
     assert_eq!(plain.admit_exact_snap(&short(3), 17).unwrap().slot, p);
+    // Cap bucket landmarks and keep pinned.
+    let (n, mut tr) = (131_072usize, crate::SnapTrack::default());
+    for fed in (2048..=n).step_by(2048) {
+        let id = tr.pick_id(fed, n);
+        tr.record(fed, id);
+        assert!(tr.snaps.iter().filter(|&&(_, s)| s >= 6).count() <= 4);
+    }
+    let s = crate::SnapTrack::adopted(vec![(4096, 6), (8192, 7), (12288, 8), (16384, 9)], Some(6));
+    assert_eq!(s.next_landmark(), 7);
 }
