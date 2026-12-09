@@ -82,6 +82,15 @@ TESSERA_FN float db_maybe_bf16(float x, bool round) {
     return round ? prim::round_bf16(x) : x;
 }
 
+TESSERA_FN float db_dot4_nibbles(float acc, u32 packed, float sc, float4 xv) {
+    float w0 = static_cast<float>(static_cast<int>(packed & 0xfu) - 8);
+    float w1 = static_cast<float>(static_cast<int>((packed >> 4u) & 0xfu) - 8);
+    float w2 = static_cast<float>(static_cast<int>((packed >> 8u) & 0xfu) - 8);
+    float w3 = static_cast<float>(static_cast<int>((packed >> 12u) & 0xfu) - 8);
+    float d = fmaf(w0, xv.x, fmaf(w1, xv.y, fmaf(w2, xv.z, w3 * xv.w)));
+    return fmaf(d, sc, acc);
+}
+
 TESSERA_FN float4 db_mul_add(float4 rv, float4 dv, float s, bool mul_bf16, bool add_bf16) {
     float x0 = db_maybe_bf16(rv.x + db_maybe_bf16(s * dv.x, mul_bf16), add_bf16);
     float x1 = db_maybe_bf16(rv.y + db_maybe_bf16(s * dv.y, mul_bf16), add_bf16);
@@ -447,7 +456,7 @@ extern "C" __global__ __launch_bounds__(DB_THREADS) void cuda_dflash_dot(
     }
 }
 
-// Warp-reduced BF16/F32 batched dot with fused table gather.
+// Warp-reduced BF16/F32/INT4_G32 batched dot with fused table gather.
 extern "C" __global__ __launch_bounds__(DB_THREADS) void cuda_dflash_gather_dot(
     const void* __restrict__ x,
     const void* __restrict__ table,
@@ -484,14 +493,28 @@ extern "C" __global__ __launch_bounds__(DB_THREADS) void cuda_dflash_gather_dot(
     const u32 w_row = id - first;
     const bool x_bf16 = (flags & 1u) != 0u;
     const bool w_bf16 = (flags & 2u) != 0u;
+    const bool w_int4 = (flags & 8u) != 0u;
     const u64 x_base = static_cast<u64>(x_row) * static_cast<u64>(k);
-    const u64 w_base = static_cast<u64>(w_row) * static_cast<u64>(k);
 
     float acc = 0.0f;
-    for (u32 c = lane * 4u; c < k; c += 128u) {
-        float4 xv = db_ld4(x, x_base + c, x_bf16);
-        float4 wv = db_ld4(table, w_base + c, w_bf16);
-        acc = fmaf(xv.x, wv.x, fmaf(xv.y, wv.y, fmaf(xv.z, wv.z, fmaf(xv.w, wv.w, acc))));
+    if (w_int4) {
+        const u64 row_bytes = static_cast<u64>(k >> 5u) * 18ull;
+        const u8* w_ptr = static_cast<const u8*>(table) + static_cast<u64>(w_row) * row_bytes;
+        const u32 nib_off = 2u + ((lane & 7u) << 1u);
+        for (u32 c = lane * 4u; c < k; c += 128u) {
+            float4 xv = db_ld4(x, x_base + c, x_bf16);
+            const u8* gp = w_ptr + static_cast<u64>(c >> 5u) * 18ull;
+            float sc = prim::from_fp16(__ldg(reinterpret_cast<const u16*>(gp)));
+            u32 pk = __ldg(reinterpret_cast<const u16*>(gp + nib_off));
+            acc = db_dot4_nibbles(acc, pk, sc, xv);
+        }
+    } else {
+        const u64 w_base = static_cast<u64>(w_row) * static_cast<u64>(k);
+        for (u32 c = lane * 4u; c < k; c += 128u) {
+            float4 xv = db_ld4(x, x_base + c, x_bf16);
+            float4 wv = db_ld4(table, w_base + c, w_bf16);
+            acc = fmaf(xv.x, wv.x, fmaf(xv.y, wv.y, fmaf(xv.z, wv.z, fmaf(xv.w, wv.w, acc))));
+        }
     }
     acc = db_warp_sum(acc);
     if (lane == 0u) {

@@ -4,7 +4,7 @@ use tessera_cuda_dflash::{ENTRIES as ALL, RULE};
 use tessera_gpukit::{backend::Backend, platform::Platform};
 use tessera_graph::{Act, Bf16, DType, Dim, DimExpr, DimName::*, Graph, PathSeg, TensorType};
 use tessera_interp::{Tensor as IT, run};
-use tessera_lower::form::{BF16_FORM, F32_FORM, Load};
+use tessera_lower::form::{BF16_FORM, F32_FORM, Load, named};
 use tessera_lower::{Compute, Device, Pins, Plan, Settings, lower};
 use tessera_rules as _;
 use tessera_run::open;
@@ -259,4 +259,37 @@ fn dflash_bridge_suite() {
     let f = lo(&g, &dev);
     let u = lo(&g, &ALL.iter().fold(dev, |d, &e| d.without(e)));
     assert!(ALL.iter().all(|&e| has(&f, e)) && (u.steps.len(), f.steps.len()) == (147, 57));
+
+    // Fused `int4_g32` `GatherDot`: selection, guards, and CUDA parity.
+    let (ge, i4) = (ALL[8], named("int4_g32").unwrap());
+    let i4p = |a: &'static dyn Load| pins(a).pin("head", i4);
+    for (dt, act, rt, ut) in [(f3, F32_FORM, 1e-4, 1e-5), (bf, BF16_FORM, 8e-2, 4e-2)] {
+        let (g, (wts, ins)) = (case_graph(8, dt), &case_data(dt)[8]);
+        for a in ["sm_120", "sm_121", "sm_75"] {
+            let d = on("cuda", a).pinned(i4p(act)).with_compute(Compute::Bf16);
+            let p = lo(&g, &d);
+            assert_eq!((p.steps.len(), p.steps[0].kernel.name()), (1, ge));
+        }
+        let rw = wts[0].view().to_f32().unwrap();
+        let w_rt = [IT::f32(wts[0].shape.to_vec(), i4.roundtrip(&rw))];
+        let want = run(&case_graph(8, f3), &w_rt, 0, &fr(ins)).unwrap();
+        for cfg in &cudas {
+            let d = Device::guess(cfg)
+                .pinned(i4p(act))
+                .with_compute(Compute::Bf16);
+            let got = exec(lo(&g, &d), wts, ins, cfg);
+            let base = exec(lo(&g, &d.without(ge)), wts, ins, cfg);
+            assert!(got.iter().all(|v| v.is_finite()));
+            assert!(max_abs_diff(&got, want[0].floats().unwrap()) <= rt);
+            assert!(max_abs_diff(&got, &base) <= ut);
+        }
+    }
+    let g8 = case_graph(8, bf);
+    nr(
+        &g8,
+        &on("cuda", "sm_120")
+            .pinned(i4p(BF16_FORM))
+            .with_compute(Compute::Exact),
+    );
+    nr(&g8, &on("metal", "applegpu_g15s").pinned(i4p(BF16_FORM)));
 }

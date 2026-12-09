@@ -1,17 +1,20 @@
 //! Qwen4 KFly melding parity, fusion, and adapter tests.
 
 use std::collections::HashMap;
-use tessera_graph::DimName::{Context, Rows, Seqs};
-use tessera_graph::{PathSeg, verify};
-use tessera_interp::{Store, Tensor, run_kept};
-use tessera_lower::form::{BF16_FORM, FP8_FORM};
-use tessera_lower::{Device, Limits, Pins, Platform, Settings, lower};
+use tessera_gpukit::backend::Backend;
+use tessera_graph::DimName::{Context, Hidden, Rows, Seqs, Vocab};
+use tessera_graph::{Bf16, DType, Dim, PathSeg, TensorType, verify};
+use tessera_interp::{Store, Tensor, run, run_kept};
+use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, Load, named};
+use tessera_lower::{Compute, Device, Limits, Pins, Platform, Settings, lower};
 use tessera_models_core::Stack;
 use tessera_models_dense::dflash::{self, TargetSpec};
 use tessera_models_dense::qwen4_exp::{Config, KflyMeldConfig, KflyMeldMode, Moe, stepper};
 use tessera_rules as _;
+use tessera_run::open;
+use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, max_abs_diff, weights};
-use tessera_trace::Norm;
+use tessera_trace::{EntryKind, Model, Norm, Port, Role};
 
 fn qwen4_kfly_cfg(with_kfly: bool, next_mix: bool) -> Config {
     let mut c = Config::tiny();
@@ -230,5 +233,161 @@ fn dflash_kfly_adapter() {
                 .iter()
                 .any(|w| PathSeg::dotted(&w.path) == "kfly_ad.tap.0.gate")
         );
+    }
+}
+
+#[test]
+fn dflash_bridge_int4_head() {
+    let int4 = named("int4_g32").unwrap();
+    let spec = TargetSpec {
+        vocab: 248_320,
+        hidden: 2048,
+        layers: 4,
+        tied: false,
+    };
+    let pins = Pins::all(BF16_FORM)
+        .activations(BF16_FORM)
+        .outputs(BF16_FORM)
+        .pin("head", int4);
+    for arch in ["sm_120", "sm_121"] {
+        let dev = Device::default()
+            .on(Platform::preset("cuda", arch).unwrap())
+            .pinned(pins.clone())
+            .with_compute(tessera_lower::Compute::Bf16);
+        for block in [8u64, 12, 16] {
+            for top_k in [4u64, 8, 16] {
+                let mut c = dflash::Config::toy(&spec, block, 0, 1, 64);
+                c.bridge = Some(dflash::BridgeConfig {
+                    code_size: 256,
+                    rank: 256,
+                    top_k,
+                    eps: 1e-6,
+                });
+                let g = dflash::stepper::<Norm>(&c);
+                let plan = lower(
+                    &g,
+                    0,
+                    &[
+                        (tessera_graph::DimName::Picks, 1),
+                        (Rows, block),
+                        (Seqs, 1),
+                        (Context, 64),
+                    ],
+                    &dev,
+                )
+                .unwrap();
+                assert!(
+                    plan.steps
+                        .iter()
+                        .any(|s| s.kernel.name() == "cuda_dflash_gather_dot"),
+                    "{arch} B={block} K={top_k}: missing fused cuda_dflash_gather_dot"
+                );
+                assert!(
+                    plan.steps
+                        .iter()
+                        .all(|s| !s.kernel.name().contains("gather_x4_int4_g32")),
+                    "{arch} B={block} K={top_k}: unexpected int4_g32 gather fallback"
+                );
+            }
+        }
+    }
+
+    // Real CUDA parity across k=32, k=96 (non-128), and k=2048.
+    let cudas: Vec<_> = runs()
+        .into_iter()
+        .filter(|s| s.gpu() == Some(Backend::Cuda))
+        .collect();
+    if cudas.is_empty() {
+        return;
+    }
+    let mut rng = Noise(271828);
+    let gd = |pn: u64, k: u64, h: u64, v: u64, dt: DType| {
+        let de =
+            |d: &[u64]| -> Vec<tessera_graph::DimExpr> { d.iter().map(|&x| x.into()).collect() };
+        let pt = |d: &[u64], t| Port {
+            role: Role::Tokens,
+            ty: TensorType::new(de(d), t),
+        };
+        let m = Model::new(vec![Dim::fixed(Vocab, v), Dim::fixed(Hidden, h)]);
+        let [x, c] = m.entry(
+            EntryKind::Forward,
+            [pt(&[pn, k, h], dt), pt(&[pn * k], DType::U32)],
+        );
+        let head = m.weight(
+            &[PathSeg::Field("head".into())],
+            TensorType::new(de(&[v, h]), dt),
+        );
+        let w = head.gather(&c).reshape(de(&[pn, k, h]));
+        m.finish([(Role::Logits, &x.matmul_rows(&w))])
+    };
+    for (pn, k, h, v) in [(6u64, 4u64, 32u64, 12u64), (4, 8, 96, 16), (2, 4, 2048, 24)] {
+        let mut cv: Vec<u32> = (0..(pn * k) as u32).map(|i| i % v as u32).collect();
+        cv[3] = v as u32 + 55;
+        let cd = Tensor::u32(vec![(pn * k) as usize], cv);
+        let rw: Vec<f32> = (0..(v * h) as usize).map(|_| rng.draw() * 0.5).collect();
+        let rx: Vec<f32> = (0..(pn * k * h) as usize)
+            .map(|_| rng.draw() * 0.5)
+            .collect();
+        let (ws, xs) = (
+            vec![v as usize, h as usize],
+            vec![pn as usize, k as usize, h as usize],
+        );
+        let xf = Tensor::f32(xs.clone(), rx.clone());
+        let want = run(
+            &gd(pn, k, h, v, DType::F32),
+            &[Tensor::f32(ws.clone(), int4.roundtrip(&rw))],
+            0,
+            &[xf.clone(), cd.clone()],
+        )
+        .unwrap()[0]
+            .floats()
+            .unwrap()
+            .to_vec();
+        let w_in = Tensor::f32(ws, rw);
+        let xb: Vec<u8> = rx
+            .iter()
+            .flat_map(|&val| Bf16::from(val).0.to_le_bytes())
+            .collect();
+        let xbf = Tensor::from_bytes(xs, DType::Bf16, &xb);
+        for (dt, act, rt, ut) in [
+            (DType::F32, F32_FORM as &'static dyn Load, 1e-4f32, 1e-5f32),
+            (DType::Bf16, BF16_FORM, 8e-2f32, 4e-2f32),
+        ] {
+            let g = gd(pn, k, h, v, dt);
+            let p_i4 = Pins::all(act)
+                .activations(act)
+                .outputs(act)
+                .pin("head", int4);
+            let x_in = if dt == DType::Bf16 {
+                xbf.clone()
+            } else {
+                xf.clone()
+            };
+            for cfg in &cudas {
+                let d = Device::guess(cfg)
+                    .pinned(p_i4.clone())
+                    .with_compute(Compute::Bf16);
+                let fp = lower(&g, 0, &[], &d).unwrap();
+                let up = lower(&g, 0, &[], &d.clone().without("cuda_dflash_gather_dot")).unwrap();
+                assert_eq!(
+                    (fp.steps.len(), fp.steps[0].kernel.name()),
+                    (1, "cuda_dflash_gather_dot")
+                );
+                let eval = |p| {
+                    let mut r = open(p, cfg).unwrap();
+                    r.load(0, w_in.view()).unwrap();
+                    r.run(&[x_in.view(), cd.view()]).unwrap()[0]
+                        .view()
+                        .to_f32()
+                        .unwrap()
+                };
+                let (got, base) = (eval(fp), eval(up));
+                let (dr, du) = (max_abs_diff(&got, &want), max_abs_diff(&got, &base));
+                assert!(
+                    got.iter().all(|val| val.is_finite()) && dr <= rt && du <= ut,
+                    "int4_g32 gather_dot {dt:?} h={h}: dr={dr} (<= {rt}), du={du} (<= {ut})"
+                );
+            }
+        }
     }
 }

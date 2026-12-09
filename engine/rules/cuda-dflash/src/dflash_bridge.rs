@@ -13,6 +13,11 @@ use tessera_lower::{
 
 const MAX_DOT_M: usize = 32;
 const MAX_DOT_N: usize = 64;
+const W_INT4_BIT: u8 = 3;
+
+fn is_w_int4(flags: u8) -> bool {
+    flag_bf16(flags, W_INT4_BIT)
+}
 
 mod base {
     use tessera_lower::{Draft, T, Tree};
@@ -103,6 +108,7 @@ fn db_needs(k: &DFlashBridge) -> Needs {
 
 fn db_accepts(k: &DFlashBridge, i: usize, f: &dyn Stored) -> bool {
     match (k.kind, i) {
+        (Kind::GatherDot, 1) if is_w_int4(k.flags) => f.name() == "int4_g32",
         (Kind::Codes | Kind::Rms | Kind::Dot | Kind::GatherDot, 0..=1) => {
             form_bf16(f) == Some(flag_bf16(k.flags, i as u8))
         }
@@ -198,7 +204,12 @@ fn db_load(k: &DFlashBridge, _: usize) -> Option<Load> {
             )
         }
         Kind::Dot | Kind::GatherDot => {
-            let mut r = vec![b(0, (d0 * d1) / d4.max(1) * d3), b(1, d0 * d2 * d3)];
+            let w_bytes = if k.kind == Kind::GatherDot && is_w_int4(k.flags) {
+                (d0 * d2 * (d3 / 32) * 18) as f64
+            } else {
+                b(1, d0 * d2 * d3)
+            };
+            let mut r = vec![b(0, (d0 * d1) / d4.max(1) * d3), w_bytes];
             if k.kind == Kind::GatherDot {
                 r.push((d0 * d2 * 4) as f64);
             }
@@ -310,17 +321,20 @@ fn match_tail_k(tree: &Tree, t: T) -> Option<(T, usize, usize, usize, usize)> {
     (k > 0 && exp.shape == [pn, k, width]).then_some((src, picks, block, k, width))
 }
 
-fn match_gather(tree: &Tree, t: T) -> Option<(T, T, usize, usize)> {
+fn match_gather(tree: &Tree, t: T, allow_int4: bool) -> Option<(T, T, usize, usize)> {
     let g_t = peel_reshapes(tree, t);
     let g = tree.node(g_t);
     if g.term != Term::Op(Op::Select(Select::Gather)) || g.args.len() != 2 {
         return None;
     }
     let (tbl, ids) = (g.args[0], g.args[1]);
+    let tbl_form = tree.node(tbl).form.name();
+    let form_ok = tbl_form == g.form.name()
+        || (allow_int4 && tbl_form == "int4_g32" && form_bf16(g.form).is_some());
     if matches!(tree.node(tbl).term, Term::Op(Op::Append(_)))
         || tree.node(ids).form.name() != "u32"
         || tree.node(tbl).shape.len() != 2
-        || tree.node(tbl).form.name() != g.form.name()
+        || !form_ok
     {
         return None;
     }
@@ -398,7 +412,7 @@ fn match_codes(tree: &Tree, at: T) -> Option<Matched> {
         return None;
     }
     let a_r = match_slice(tree, a_node.args[0], 1, 0, 1)?;
-    let (cb, toks, vocab, first) = match_gather(tree, a_r)?;
+    let (cb, toks, vocab, first) = match_gather(tree, a_r, false)?;
     let b_in = match_slice(tree, b, 1, 1, block - 1)?;
     if tree.node(cb).shape[1] != width
         || tree.elements(toks) != pb
@@ -734,14 +748,15 @@ fn match_gather_pred(tree: &Tree, at: T) -> Option<Matched> {
     let pb = picks.checked_mul(block)?;
     let rows = picks.checked_mul(n_steps)?.checked_mul(k)?;
     let out_len = picks.checked_mul(n_steps)?.checked_mul(kw)?;
-    let (tbl_a, block_tokens, vocab, first) = match_gather(tree, a_r)?;
+    let (tbl_a, block_tokens, vocab, first) = match_gather(tree, a_r, false)?;
     if tree.node(tbl_a).shape[1] != width
         || tree.elements(block_tokens) != pb
         || tree.node(join_t).form.name() != tree.node(tbl_a).form.name()
     {
         return None;
     }
-    let (tbl_b, cands_flat, _, _) = match_gather(tree, match_slice(tree, b, 1, 0, n_steps - 1)?)?;
+    let (tbl_b, cands_flat, _, _) =
+        match_gather(tree, match_slice(tree, b, 1, 0, n_steps - 1)?, false)?;
     if tbl_b != tbl_a || tree.elements(cands_flat) != rows {
         return None;
     }
@@ -865,18 +880,24 @@ fn match_batched_dot(tree: &Tree, at: T) -> Option<Matched> {
     let d = [batches, m, n, k, x_div];
     let w_inner = peel_reshapes(tree, w);
     if !tree.root(w_inner)
-        && let Some((table, ids, vocab, first)) = match_gather(tree, w_inner)
+        && let Some((table, ids, vocab, first)) = match_gather(tree, w_inner, true)
         && tree.node(table).shape[1] == k
         && tree.elements(ids) == bn
-        && let Some(tf) = form_bf16(tree.node(table).form)
     {
-        let flags = pack_flags(&[xf, tf, of]);
-        let reads = vec![x, table, ids];
-        return Some(
-            Matched::new(Kind::GatherDot, reads, len, d, flags, k, rows)
-                .with_table(vocab, first)
-                .with_aux(bn),
-        );
+        let t_form = tree.node(table).form;
+        let table_flags = match t_form.name() {
+            "int4_g32" if k.is_multiple_of(32) => Some((false, true)),
+            _ => form_bf16(t_form).map(|tf| (tf, false)),
+        };
+        if let Some((tf, w_int4)) = table_flags {
+            let flags = pack_flags(&[xf, tf, of, w_int4]);
+            let reads = vec![x, table, ids];
+            return Some(
+                Matched::new(Kind::GatherDot, reads, len, d, flags, k, rows)
+                    .with_table(vocab, first)
+                    .with_aux(bn),
+            );
+        }
     }
     if matches!(
         wn.term,
