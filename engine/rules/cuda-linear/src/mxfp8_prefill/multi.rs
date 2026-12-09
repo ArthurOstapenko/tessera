@@ -24,7 +24,7 @@ use tessera_lower::{
     emits_at = if self.ks > 1 { f32_only(self, form) } else { x_accepts(self.y_bf16, form) },
     needs = Needs { mxfp8_tile: true, ..needs(Backend::Cuda, smem_128(self.k), 256) },
     order = Order::PerConfig,
-    source = mm128_source(self.entry(), self.k, self.y_bf16, false, self.min_blocks),
+    source = mm128_source(self.entry(), self.k, false, self.y_bf16, false, self.min_blocks, None),
     launches = multi_launches,
     shape = self.grid_shape(),
     load = multi_load,

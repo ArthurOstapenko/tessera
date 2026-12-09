@@ -176,12 +176,12 @@ fn mxfp8_128_sk_gb10() {
         for &(m, n, k, want_ks) in &cases {
             for &add in adds {
                 let p = low(&mm_graph(n, k, add, dt), m, &dev);
-                assert_eq!(names(&p), vec![KPREP, "cuda_mm_mxfp8_128_sk", KRED]);
+                assert_eq!(names(&p), vec!["cuda_mm_mxfp8_128_sk", KRED]);
                 let Shape::Grid {
                     across,
                     down,
                     threads,
-                } = p.steps[1].kernel.shape().unwrap()
+                } = p.steps[0].kernel.shape().unwrap()
                 else {
                     panic!("expected grid shape");
                 };
@@ -307,7 +307,7 @@ fn assert_unfused(plan: &Plan, (fused, tail): (usize, &str), mid: &dyn Stored, l
 fn mxfp8_bf16_declines_fusion() {
     let cases = [
         (2048u64, 2048u64, 8192u64, K256, K256, 2usize),
-        (2048, 256, 8192, K128, KRED, 3),
+        (2048, 256, 8192, K128, KRED, 2),
     ];
     // BF16 matmul declines fused add for BF16/F32 outputs.
     for out in [BF16_FORM, F32_FORM] {
@@ -359,7 +359,11 @@ fn run_prefill_case(s: &Settings, c: (bool, bool, usize, usize, usize, &str, &st
         .with_compute(Compute::Bf16)
         .favoring(rule);
     let p = low(&mm_graph(n as u64, k as u64, add, dt), m as u64, &dev);
-    assert_eq!(p.steps[0].kernel.name(), KPREP);
+    assert!(
+        p.steps[0].kernel.name() == KPREP || p.steps[0].kernel.name().starts_with(K128),
+        "unexpected first step {:?}",
+        names(&p)
+    );
     assert_eq!(p.steps.last().unwrap().kernel.name(), tail);
     let mut rng = Noise(0x5EED_0000 + (m as u64) * 31 + (n as u64) * 7 + k as u64);
     let w_t = rand_tensor(&mut rng, vec![n, k], 0.25, mx8);
@@ -390,9 +394,14 @@ fn prefill_knobs() {
         low(&mm_graph(n, k, false, DType::Bf16), m, &d)
     };
     let pfx = |s: &tessera_lower::Step| step_text(s).split_once("using ").unwrap().0;
-    let p0 = run(512, 256, 1024, K128, &[]);
+    let p_in = run(512, 256, 1024, K128, &[]);
+    assert!(p_in.steps.len() == 2 && p_in.steps.iter().all(|s| !pfx(s).contains("CMX_")));
+    let p_in_ev = run(512, 256, 1024, K128, &["evict=0"]);
+    assert!(pfx(&p_in_ev.steps[0]).contains("#define CMX_EVICT 0"));
+    let p0 = run(512, 256, 1024, K128, &["inline_max_n=0"]);
     assert!(p0.steps.len() == 3 && p0.steps.iter().all(|s| !pfx(s).contains("CMX_")));
     let ovr = &[
+        "inline_max_n=0",
         "evict=0",
         "prep_min_blocks=8",
         "mm128_min_blocks=2",
@@ -409,7 +418,7 @@ fn prefill_knobs() {
             .zip(&p1.steps)
             .all(|(a, b)| a.kernel.load_key() != b.kernel.load_key())
     );
-    let sk = &["min_groups_128=1", "target_sk_groups=1"];
+    let sk = &["inline_max_n=0", "min_groups_128=1", "target_sk_groups=1"];
     assert_eq!(run(512, 256, 1024, K128, sk).steps.len(), 2);
     let has = |p: Plan, nm| p.steps.iter().any(|s| s.kernel.name() == nm);
     assert!(!has(run(64, 256, 512, K128, &[]), K128));

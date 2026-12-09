@@ -468,6 +468,9 @@ fn propose_prefill(tree: &Tree, at: T, big: bool) -> Option<Vec<Draft>> {
         y_bf16: e.is_some_and(|x| x.y_bf16),
         o_bf16: e.is_some_and(|x| x.o_bf16),
         w_f32: true,
+        inline_x: false,
+        x_bf16: false,
+        evict: None,
         form: mxfp8,
         min_blocks: mm_blk,
     };
