@@ -1,83 +1,10 @@
 //! Orders ops so the fewest temporary elements are live.
 
-use crate::assign::{assign, assign_waves};
+use crate::assign::{assign_waves, scratch_bytes};
 use crate::pack_shape;
 use crate::select::{Home, Op, Selected, Val};
 use std::collections::VecDeque;
-use tessera_steps::{StripOp, StripVal, build_strip_plan};
-
-/// Facts an order needs about each value.
-struct Lives<'a> {
-    s: &'a Selected,
-    /// Per value: ops yet to read it. Outputs stay positive.
-    readers: Vec<usize>,
-    /// Whether a temp base value has already been written.
-    alloc: Vec<bool>,
-}
-
-impl<'a> Lives<'a> {
-    fn new(s: &'a Selected) -> Self {
-        let mut readers = vec![0; s.values.len()];
-        for op in &s.ops {
-            for v in distinct_base(s, &op.reads) {
-                readers[v.0 as usize] += 1;
-            }
-        }
-        for (v, _) in &s.outputs {
-            readers[s.base_val(*v).0 as usize] += 1;
-        }
-        Self {
-            s,
-            readers,
-            alloc: vec![false; s.values.len()],
-        }
-    }
-
-    fn temp(&self, v: Val) -> bool {
-        self.s.values[v.0 as usize].home == Home::Temp
-    }
-
-    /// Temporary elements op `i` writes. Kept rows count zero.
-    fn written(&self, i: usize) -> isize {
-        let op = &self.s.ops[i];
-        let b0 = self.s.base_val(op.write);
-        let add = |b: Val| {
-            let n = self.s.values[b.0 as usize].len as isize;
-            if self.temp(b) && !self.alloc[b.0 as usize] {
-                n
-            } else {
-                0
-            }
-        };
-        add(b0)
-            + distinct_base(self.s, &op.also)
-                .filter(|&b| b != b0)
-                .map(add)
-                .sum::<isize>()
-    }
-
-    /// Elements op `i` allocates, less those it lets go.
-    fn growth(&self, i: usize) -> isize {
-        let len = |v: Val| self.s.values[v.0 as usize].len as isize;
-        let dies = |v: &Val| self.temp(*v) && self.readers[v.0 as usize] == 1;
-        // In place or not, a dying input frees its size.
-        self.written(i)
-            - distinct_base(self.s, &self.s.ops[i].reads)
-                .filter(dies)
-                .map(len)
-                .sum::<isize>()
-    }
-
-    fn run(&mut self, i: usize) {
-        let op = &self.s.ops[i];
-        for &v in std::iter::once(&op.write).chain(&op.also) {
-            self.alloc[self.s.base_val(v).0 as usize] = true;
-        }
-        for v in distinct_base(self.s, &op.reads) {
-            self.readers[v.0 as usize] -= 1;
-        }
-    }
-}
+use tessera_steps::{OpMeta, StripOp, StripVal, build_strip_plan};
 
 fn distinct_base<'a>(s: &'a Selected, reads: &'a [Val]) -> impl Iterator<Item = Val> + 'a {
     reads.iter().enumerate().filter_map(move |(k, &r)| {
@@ -207,7 +134,7 @@ fn packed_scratch(s: &Selected, order: &[usize], waves: bool) -> usize {
     if waves {
         assign_waves(s, order).scratch()
     } else {
-        assign(s, order).scratch()
+        scratch_bytes(s, order)
     }
 }
 
@@ -266,104 +193,36 @@ fn early_ops(s: &Selected, before: &[Vec<usize>], is_comm: &[bool]) -> Vec<bool>
     early
 }
 
-#[allow(clippy::too_many_arguments)]
-fn greedy_order(
-    s: &Selected,
-    waves: bool,
-    after: &[Vec<usize>],
-    init_waiting: &[usize],
-    is_comm: &[bool],
-    early: &[bool],
-    next_strip: &[usize],
-    earliest_comm: Option<&[u32]>,
-) -> Vec<usize> {
-    let mut waiting = init_waiting.to_vec();
-    let weight_only: Vec<bool> =
-        s.ops
-            .iter()
-            .map(|op| {
-                !op.reads.is_empty()
-                    && op.reads.iter().all(|v| {
-                        matches!(s.values[s.base_val(*v).0 as usize].home, Home::Weight(_))
-                    })
-            })
-            .collect();
-    let mut act_waiting = vec![0usize; s.ops.len()];
-    for (u, next) in after.iter().enumerate() {
-        if !weight_only[u] {
-            for &v in next {
-                act_waiting[v] += 1;
+fn op_meta(s: &Selected) -> OpMeta {
+    let val_len = s
+        .values
+        .iter()
+        .map(|v| {
+            if v.home == Home::Temp {
+                v.len as isize
+            } else {
+                0
             }
-        }
-    }
-    let mut comm_seq = vec![0u32; s.values.len()];
-    let (mut next_seq, mut cur_wave, mut prev) = (0u32, 0u32, usize::MAX);
-    let mut min_wave = vec![0u32; s.ops.len()];
-    let mut ready: Vec<usize> = (0..s.ops.len()).filter(|i| waiting[*i] == 0).collect();
-    let mut lives = Lives::new(s);
-    let mut order = Vec::with_capacity(s.ops.len());
-    while !ready.is_empty() {
-        // Issue comm ops first, overlap independent compute, join oldest.
-        let tier = |idx: usize| -> u32 {
-            if is_comm[idx] {
-                return 0;
+        })
+        .collect();
+    OpMeta::build(
+        val_len,
+        s.ops.len(),
+        |i, reads, writes, comm_w| {
+            let op = &s.ops[i];
+            reads.extend(distinct_base(s, &op.reads).map(|v| v.0));
+            let b0 = s.base_val(op.write).0;
+            writes.push(b0);
+            for b in distinct_base(s, &op.also) {
+                if b.0 != b0 {
+                    writes.push(b.0);
+                }
             }
-            // Defer weight-only ops until a consumer's activation inputs finish.
-            if weight_only[idx]
-                && lives.growth(idx) > 0
-                && !after[idx].iter().any(|&c| act_waiting[c] == 0)
-            {
-                return u32::MAX;
-            }
-            let age = |v: &Val| comm_seq[s.base_val(*v).0 as usize];
-            1 + s.ops[idx].reads.iter().map(age).max().unwrap_or(0)
-        };
-        let wave = |i: usize| u8::from(waves && (min_wave[i] == 0 || min_wave[i] > cur_wave));
-        let key = |&at: &usize| {
-            let i = ready[at];
-            let stick = u8::from(next_strip.get(prev).copied() != Some(i));
-            let tap = u8::from(!early[i]);
-            let feeds_next = u8::from(earliest_comm.is_some_and(|ec| ec[i] != next_seq));
-            (stick, tier(i), wave(i), tap, feeds_next, lives.growth(i), i)
-        };
-        let next = ready.swap_remove((0..ready.len()).min_by_key(key).expect("ready"));
-        prev = next;
-        if waves {
-            cur_wave = cur_wave.max(min_wave[next]);
-        }
-        lives.run(next);
-        if is_comm[next] {
-            next_seq += 1;
-            comm_seq[s.base_val(s.ops[next].write).0 as usize] = next_seq;
-            for &v in &s.ops[next].also {
-                comm_seq[s.base_val(v).0 as usize] = next_seq;
-            }
-        } else {
-            for &v in &s.ops[next].reads {
-                comm_seq[s.base_val(v).0 as usize] = 0;
-            }
-        }
-        order.push(next);
-        let done_wave = if waves {
-            cur_wave.max(min_wave[next])
-        } else {
-            0
-        };
-        for &r in &after[next] {
-            if waves {
-                min_wave[r] = min_wave[r].max(done_wave + 1);
-            }
-            if !weight_only[next] {
-                act_waiting[r] -= 1;
-            }
-            waiting[r] -= 1;
-            if waiting[r] == 0 {
-                ready.push(r);
-            }
-        }
-    }
-    assert_eq!(order.len(), s.ops.len(), "traced order is always possible");
-    order
+            comm_w.push(op.write.0);
+            comm_w.extend(op.also.iter().map(|v| v.0));
+        },
+        s.outputs.iter().map(|&(v, _)| s.base_val(v).0),
+    )
 }
 
 fn order(s: &Selected, waves: bool) -> Vec<usize> {
@@ -417,13 +276,24 @@ fn order(s: &Selected, waves: bool) -> Vec<usize> {
     for w in comms.windows(2) {
         link(&mut after, &mut waiting, w[0], w[1]);
     }
-    let base = greedy_order(
-        s,
+    let weight_only: Vec<bool> =
+        s.ops
+            .iter()
+            .map(|op| {
+                !op.reads.is_empty()
+                    && op.reads.iter().all(|v| {
+                        matches!(s.values[s.base_val(*v).0 as usize].home, Home::Weight(_))
+                    })
+            })
+            .collect();
+    let meta = op_meta(s);
+    let base = meta.greedy_order(
         waves,
         &after,
         &waiting,
         &is_comm,
         &early,
+        &weight_only,
         &next_strip,
         None,
     );
@@ -432,13 +302,13 @@ fn order(s: &Selected, waves: bool) -> Vec<usize> {
     }
     let run = |al: &[bool]| {
         let earliest = earliest_allowed(&before, &is_comm, &comms, al);
-        greedy_order(
-            s,
+        meta.greedy_order(
             waves,
             &after,
             &waiting,
             &is_comm,
             &early,
+            &weight_only,
             &next_strip,
             Some(&earliest),
         )
@@ -497,16 +367,7 @@ fn order(s: &Selected, waves: bool) -> Vec<usize> {
 
 /// The most temporary elements alive at once under `order`.
 pub fn peak(s: &Selected, order: &[usize]) -> usize {
-    let mut lives = Lives::new(s);
-    let (mut live, mut most) = (0isize, 0isize);
-    for &i in order {
-        // The write exists before the reads are let go.
-        let growth = lives.growth(i);
-        most = most.max(live + lives.written(i).max(growth));
-        live += growth;
-        lives.run(i);
-    }
-    most as usize
+    op_meta(s).peak(order)
 }
 
 /// Splits L2-spilling row-independent clusters into L2-resident strips.

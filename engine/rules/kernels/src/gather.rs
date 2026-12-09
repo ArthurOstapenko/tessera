@@ -131,6 +131,7 @@ fn kept_gather(
     accepts = self.form.taken(input, 0, form),
     emits = form.name() == self.out_form.name(),
     source = gather_source,
+    source_key = tessera_lower::source_key((self.form.name(), self.out_form.name(), self.vector)),
 )]
 pub struct Gather {
     pub rows: usize,
@@ -164,6 +165,7 @@ fn gather_source(k: &Gather) -> Source {
     accepts = self.form.taken(input, 0, form),
     emits = form.name() == self.out_form.name(),
     source = kept_source,
+    source_key = tessera_lower::source_key((self.kept.name(), self.form.name(), self.out_form.name(), self.vector)),
     launches = kept_launches,
     shape = Shape::Line(self.rows * self.keys * (self.feat / self.vector as usize)),
 )]

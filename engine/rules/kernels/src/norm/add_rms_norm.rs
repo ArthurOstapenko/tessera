@@ -22,18 +22,9 @@ use tessera_lower::{Draft, Kernel, Launch, Load, Source, Step, T, Term, Tree, si
     emits = form.name() == self.out_form.name(),
     emits_at = add_norm_emits_at,
     source = add_norm_source,
+    source_key = add_norm_spec(self).source_key(add_norm_name(self)),
     load = add_norm_load,
-    load_key = tessera_lower::load_key((
-        (
-            self.rows, self.width, self.eps.to_bits(), self.add3,
-            self.weighted, self.plus_one, self.w_groups, self.save_sum,
-        ),
-        (self.block, self.warps, self.cache_trips, self.ahead),
-        (
-            self.a_form.name(), self.b_form.name(), self.c_form.name(),
-            self.w_form.name(), self.out_form.name(), self.sum_form.name(),
-        ),
-    )),
+    load_key = add_norm_spec(self).load_key(add_norm_name(self), self.rows, self.eps),
     unproven,
 )]
 pub(crate) struct AddLaneNorm {
@@ -140,17 +131,12 @@ fn add_norm_spec(k: &AddLaneNorm) -> RowSpec {
     }
 }
 
-fn add_norm_body(k: &AddLaneNorm) -> tessera_codegen::ir::Body {
-    row_body(add_norm_spec(k))
-}
-
 fn add_norm_launches(k: &AddLaneNorm, step: &Step) -> Vec<Launch> {
-    let body = add_norm_body(k);
-    row_launches(&body, step, k.rows, k.width, k.eps, k.block, k.warps)
+    row_launches(k, add_norm_spec(k), step, k.rows, k.eps, (0, 0))
 }
 
 fn add_norm_source(k: &AddLaneNorm) -> Source {
-    let body = add_norm_body(k);
+    let body = row_body(add_norm_spec(k));
     let base = k.name();
     let tag = row_tag(k.width, k.block, k.warps, k.cache_trips, k.ahead, k.lanes);
     let grp = if k.w_groups > 1 {

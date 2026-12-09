@@ -1,3 +1,4 @@
+use crate::assign::scratch_bytes;
 use crate::cache::Cache;
 use crate::cost::Device;
 use crate::kernels::{Map, MapStage};
@@ -124,4 +125,5 @@ fn assign_skips_multirank_live() {
     selected.ranks = 6;
     let ranked = assign(&selected, &order);
     assert!(ranked.layer_live.is_empty());
+    assert_eq!(scratch_bytes(&selected, &order), ranked.scratch());
 }

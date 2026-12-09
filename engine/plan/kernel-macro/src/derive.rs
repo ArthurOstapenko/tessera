@@ -11,7 +11,7 @@ use syn::{
 };
 
 /// Keys that take `= expr`.
-const VALUES: [&str; 25] = [
+const VALUES: [&str; 26] = [
     "name",
     "threads",
     "sizes",
@@ -20,6 +20,7 @@ const VALUES: [&str; 25] = [
     "order",
     "load",
     "load_key",
+    "source_key",
     "accepts",
     "emits",
     "emits_at",
@@ -320,6 +321,21 @@ pub fn derive(input: DeriveInput) -> Result<Tokens, Error> {
         let call = applied(e, &[quote!(self)]);
         quote!(fn load_key(&self) -> Option<u64> { Some(#call) })
     });
+    let source_key = if let Some(e) = line.expr("source_key") {
+        let call = applied(e, &[quote!(self)]);
+        Some(quote!(fn source_key(&self) -> Option<#krate::SourceKey> { Some(#call) }))
+    } else if line.expr("source").is_none()
+        && line.expr("variant").is_none()
+        && kernel.as_ref().is_some_and(|k| k.build.is_empty())
+    {
+        Some(quote! {
+            fn source_key(&self) -> Option<#krate::SourceKey> {
+                Some(#krate::source_key(#krate::Kernel::name(self)))
+            }
+        })
+    } else {
+        None
+    };
     let accepts = line.expr("accepts").map(|e| {
         let call = applied(e, &[quote!(self), quote!(input), quote!(form)]);
         quote!(fn accepts(&self, input: usize, form: &dyn #krate::form::Load) -> bool { #call })
@@ -352,6 +368,7 @@ pub fn derive(input: DeriveInput) -> Result<Tokens, Error> {
             #wire
             #load
             #load_key
+            #source_key
             #accepts
             #emits
             #emits_at
@@ -518,7 +535,6 @@ fn launches(
     let ty_name = ty.to_string();
     Ok(quote! {
         fn launches(&self, #step) -> Vec<#krate::Launch> {
-            let body = #body;
             let scalar = |name: &str| -> #krate::Arg {
                 match name {
                     #(#arms)*
@@ -526,7 +542,15 @@ fn launches(
                 }
             };
             let shape: #krate::Shape = (#threads).into();
-            vec![#krate::Launch::of(&body, step, #overwrites, &scalar, shape)]
+            vec![#krate::Launch::of_cached(
+                ::std::any::TypeId::of::<Self>(),
+                #krate::Kernel::source_key(self),
+                || #body,
+                step,
+                #overwrites,
+                &scalar,
+                shape,
+            )]
         }
     })
 }

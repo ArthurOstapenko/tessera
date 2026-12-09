@@ -23,29 +23,9 @@ use tessera_lower::{Draft, Kernel, Launch, Load, Source, Step, T, Term, Tree};
     emits = form.name() == self.out_form.name(),
     emits_at = ln_emits_at,
     source = ln_source,
+    source_key = ln_spec(self).source_key(ln_name(self)),
     load = ln_load,
-    load_key = tessera_lower::load_key((
-        (
-            self.rows,
-            self.width,
-            self.eps.to_bits(),
-            self.add2,
-            self.add_bias,
-            self.weighted,
-            self.biased,
-            self.save_sum,
-        ),
-        (self.block, self.warps, self.cache_trips, self.ahead),
-        (
-            self.a_form.name(),
-            self.b_form.name(),
-            self.in_bias_form.name(),
-            self.w_form.name(),
-            self.bias_form.name(),
-            self.out_form.name(),
-            self.sum_form.name(),
-        ),
-    )),
+    load_key = ln_spec(self).load_key(ln_name(self), self.rows, self.eps),
     unproven,
 )]
 pub(crate) struct LayerNorm {
@@ -154,17 +134,12 @@ fn ln_spec(k: &LayerNorm) -> RowSpec {
     }
 }
 
-fn ln_body(k: &LayerNorm) -> tessera_codegen::ir::Body {
-    row_body(ln_spec(k))
-}
-
 fn ln_launches(k: &LayerNorm, step: &Step) -> Vec<Launch> {
-    let body = ln_body(k);
-    row_launches(&body, step, k.rows, k.width, k.eps, k.block, k.warps)
+    row_launches(k, ln_spec(k), step, k.rows, k.eps, (0, 0))
 }
 
 fn ln_source(k: &LayerNorm) -> Source {
-    let body = ln_body(k);
+    let body = row_body(ln_spec(k));
     let base = k.name();
     let tag = row_tag(k.width, k.block, k.warps, k.cache_trips, k.ahead, k.lanes);
     let w_tag = if k.weighted { "" } else { "_nw" };

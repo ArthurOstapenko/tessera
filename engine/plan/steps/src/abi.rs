@@ -1,9 +1,11 @@
 //! A kernel's declaration: its arguments, shape and source.
 
 use crate::extent::Extent;
+use crate::kernel::SourceKey;
 use crate::plan::{Slot, Step};
+use std::any::TypeId;
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use tessera_codegen::hash;
 use tessera_codegen::ir::{Body, Param};
 use tessera_engine_settings::{Backend, ByBackend};
@@ -136,6 +138,14 @@ pub struct Launch {
     pub shape: Shape,
 }
 
+enum LaunchParam {
+    Read,
+    Write,
+    Scalar(Arc<str>),
+}
+
+type ParamCache = HashMap<(TypeId, SourceKey), Arc<[LaunchParam]>>;
+
 impl Launch {
     /// `body`'s arguments: buffers from `step`, scalars by name.
     pub fn of(
@@ -156,6 +166,57 @@ impl Launch {
                 Param::Buffer { .. } => step.read(reads.next().expect("reads")),
                 Param::Scalar { name, .. } => scalar(name),
                 _ => continue,
+            });
+        }
+        Launch { args, shape }
+    }
+
+    /// Cached `Launch::of` keyed by kernel type and `source_key`.
+    pub fn of_cached(
+        type_id: TypeId,
+        source_key: Option<SourceKey>,
+        build: impl FnOnce() -> Body,
+        step: &Step,
+        overwrites: bool,
+        scalar: &dyn Fn(&str) -> Arg,
+        shape: Shape,
+    ) -> Launch {
+        let Some(sk) = source_key else {
+            return Self::of(&build(), step, overwrites, scalar, shape);
+        };
+        static PARAMS: OnceLock<RwLock<ParamCache>> = OnceLock::new();
+        let key = (type_id, sk);
+        let cache = PARAMS.get_or_init(RwLock::default);
+        let params = if let Some(hit) = cache.read().expect("launch params").get(&key) {
+            Arc::clone(hit)
+        } else {
+            let body = build();
+            let list: Arc<[LaunchParam]> = body
+                .params
+                .iter()
+                .filter_map(|p| match p {
+                    Param::Buffer { writes: true, .. } => Some(LaunchParam::Write),
+                    Param::Buffer { .. } => Some(LaunchParam::Read),
+                    Param::Scalar { name, .. } => {
+                        Some(LaunchParam::Scalar(Arc::from(name.as_str())))
+                    }
+                    _ => None,
+                })
+                .collect();
+            cache
+                .write()
+                .expect("launch params")
+                .insert(key, Arc::clone(&list));
+            list
+        };
+        let mut reads = 0..;
+        let mut writes = 0..;
+        let mut args = Vec::with_capacity(params.len());
+        for p in params.iter() {
+            args.push(match p {
+                LaunchParam::Write if !overwrites => step.out_at(writes.next().expect("writes")),
+                LaunchParam::Write | LaunchParam::Read => step.read(reads.next().expect("reads")),
+                LaunchParam::Scalar(name) => scalar(name),
             });
         }
         Launch { args, shape }

@@ -3,17 +3,128 @@
 use crate::abi::{Arg, Launch, Shape, Source};
 use crate::extent::Extent;
 use crate::plan::Step;
+use std::any::TypeId;
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::ops::Deref;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use tessera_engine_settings::Backend;
 use tessera_graph::{DType, DimName, Order};
 use tessera_platform::LowerPlatform;
 use tessera_sim::ZoneKind;
 use tessera_work::Load;
+
+/// Canonical `source()` key. Each kernel type encodes a fixed schema.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct SourceKey(Vec<u8>);
+
+impl SourceKey {
+    /// Creates an empty canonical key buffer.
+    pub fn new() -> Self {
+        Self(Vec::with_capacity(64))
+    }
+
+    /// Appends one canonical part to this key.
+    pub fn push(&mut self, part: impl KeyPart) {
+        part.write_key(&mut self.0);
+    }
+}
+
+/// Encodes values losslessly into a `SourceKey`.
+pub trait KeyPart {
+    fn write_key(&self, out: &mut Vec<u8>);
+}
+
+/// Builds a collision-free `SourceKey` from `parts`.
+pub fn source_key(parts: impl KeyPart) -> SourceKey {
+    let mut key = SourceKey::new();
+    parts.write_key(&mut key.0);
+    key
+}
+
+impl KeyPart for bool {
+    fn write_key(&self, out: &mut Vec<u8>) {
+        out.push(u8::from(*self));
+    }
+}
+impl KeyPart for u8 {
+    fn write_key(&self, out: &mut Vec<u8>) {
+        out.push(*self);
+    }
+}
+impl KeyPart for u32 {
+    fn write_key(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.to_le_bytes());
+    }
+}
+impl KeyPart for u64 {
+    fn write_key(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.to_le_bytes());
+    }
+}
+impl KeyPart for usize {
+    fn write_key(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&(*self as u64).to_le_bytes());
+    }
+}
+impl KeyPart for str {
+    fn write_key(&self, out: &mut Vec<u8>) {
+        (self.len() as u32).write_key(out);
+        out.extend_from_slice(self.as_bytes());
+    }
+}
+impl<T: KeyPart + ?Sized> KeyPart for &T {
+    fn write_key(&self, out: &mut Vec<u8>) {
+        (**self).write_key(out);
+    }
+}
+impl<T: KeyPart> KeyPart for Option<T> {
+    fn write_key(&self, out: &mut Vec<u8>) {
+        match self {
+            None => out.push(0),
+            Some(v) => {
+                out.push(1);
+                v.write_key(out);
+            }
+        }
+    }
+}
+impl<T: KeyPart> KeyPart for [T] {
+    fn write_key(&self, out: &mut Vec<u8>) {
+        (self.len() as u32).write_key(out);
+        for item in self {
+            item.write_key(out);
+        }
+    }
+}
+impl<T: KeyPart, const N: usize> KeyPart for [T; N] {
+    fn write_key(&self, out: &mut Vec<u8>) {
+        for item in self {
+            item.write_key(out);
+        }
+    }
+}
+macro_rules! impl_key_tuple {
+    ($($t:ident : $i:tt),+) => {
+        impl<$($t: KeyPart),+> KeyPart for ($($t,)+) {
+            fn write_key(&self, out: &mut Vec<u8>) {
+                $(self.$i.write_key(out);)+
+            }
+        }
+    };
+}
+impl KeyPart for () {
+    fn write_key(&self, _: &mut Vec<u8>) {}
+}
+impl_key_tuple!(A: 0, B: 1);
+impl_key_tuple!(A: 0, B: 1, C: 2);
+impl_key_tuple!(A: 0, B: 1, C: 2, D: 3);
+impl_key_tuple!(A: 0, B: 1, C: 2, D: 3, E: 4);
+impl_key_tuple!(A: 0, B: 1, C: 2, D: 3, E: 4, F: 5);
+impl_key_tuple!(A: 0, B: 1, C: 2, D: 3, E: 4, F: 5, G: 6);
+impl_key_tuple!(A: 0, B: 1, C: 2, D: 3, E: 4, F: 5, G: 6, H: 7);
 
 /// Hashes explicit `load()` inputs into a cache key.
 pub fn load_key(inputs: impl Hash) -> u64 {
@@ -67,6 +178,10 @@ pub trait Kernel: fmt::Debug + Send + Sync {
     }
     /// Key over `load()` inputs, allowing unmeasured estimate caching.
     fn load_key(&self) -> Option<u64> {
+        None
+    }
+    /// Key over `source()` inputs, allowing generated identity caching.
+    fn source_key(&self) -> Option<SourceKey> {
         None
     }
     /// Whether it writes over its first input.
@@ -436,9 +551,10 @@ impl Needs {
 }
 
 struct CachedKernel {
+    type_id: TypeId,
     kernel: Box<dyn Kernel>,
     entry: OnceLock<Arc<str>>,
-    identity: OnceLock<(Arc<str>, u64)>,
+    identity: OnceLock<(Arc<str>, u64, bool)>,
 }
 
 /// A kernel a plan can hold, share and compare.
@@ -446,26 +562,36 @@ struct CachedKernel {
 pub struct KernelRef(Arc<CachedKernel>);
 
 impl KernelRef {
-    pub fn new(kernel: impl Kernel + 'static) -> Self {
+    pub fn new<K: Kernel + 'static>(kernel: K) -> Self {
         Self(Arc::new(CachedKernel {
+            type_id: TypeId::of::<K>(),
             kernel: Box::new(kernel),
             entry: OnceLock::new(),
             identity: OnceLock::new(),
         }))
     }
 
-    /// Cached entry and source hash for this kernel.
-    pub fn identity(&self) -> (Arc<str>, u64) {
+    /// Cached `(entry, source_hash, is_generated)` for this kernel.
+    pub fn identity_info(&self) -> (Arc<str>, u64, bool) {
         self.0
             .identity
-            .get_or_init(|| kernel_identity(&*self.0.kernel))
+            .get_or_init(|| kernel_identity_for(self.0.type_id, &*self.0.kernel))
             .clone()
+    }
+
+    /// Cached entry and source hash for this kernel.
+    pub fn identity(&self) -> (Arc<str>, u64) {
+        let (entry, hash, _) = self.identity_info();
+        (entry, hash)
     }
 
     /// Cached entry symbol name without hashing generated source.
     pub fn entry(&self) -> Arc<str> {
-        if let Some((entry, _)) = self.0.identity.get() {
+        if let Some((entry, _, _)) = self.0.identity.get() {
             return Arc::clone(entry);
+        }
+        if self.0.kernel.source_key().is_some() {
+            return self.identity_info().0;
         }
         self.0
             .entry
@@ -497,10 +623,31 @@ impl PartialEq for KernelRef {
 
 type FixedKey = (usize, usize, [(usize, usize); Backend::ALL.len()]);
 type FixedIds = HashMap<FixedKey, (Arc<str>, u64)>;
+type MadeIds = HashMap<(TypeId, SourceKey), (Arc<str>, u64, bool)>;
 
 /// Cached `(entry, source_hash)` for `k`, distinguishing variants and sources.
 pub fn kernel_identity(k: &dyn Kernel) -> (Arc<str>, u64) {
-    static FIXED_IDS: OnceLock<Mutex<FixedIds>> = OnceLock::new();
+    let (entry, hash, _) = kernel_identity_uncached(k);
+    (entry, hash)
+}
+
+fn kernel_identity_for(type_id: TypeId, k: &dyn Kernel) -> (Arc<str>, u64, bool) {
+    static MADE_IDS: OnceLock<RwLock<MadeIds>> = OnceLock::new();
+    if let Some(sk) = k.source_key() {
+        let key = (type_id, sk);
+        let cache = MADE_IDS.get_or_init(RwLock::default);
+        if let Some(id) = cache.read().expect("made ids").get(&key) {
+            return id.clone();
+        }
+        let id = kernel_identity_uncached(k);
+        cache.write().expect("made ids").insert(key, id.clone());
+        return id;
+    }
+    kernel_identity_uncached(k)
+}
+
+fn kernel_identity_uncached(k: &dyn Kernel) -> (Arc<str>, u64, bool) {
+    static FIXED_IDS: OnceLock<RwLock<FixedIds>> = OnceLock::new();
     let source = k.source();
     match &source {
         Source::Fixed { text, entry } => {
@@ -509,15 +656,15 @@ pub fn kernel_identity(k: &dyn Kernel) -> (Arc<str>, u64) {
                 entry.len(),
                 text.0.map(|s| (s.as_ptr() as usize, s.len())),
             );
-            let cache = FIXED_IDS.get_or_init(Mutex::default);
-            if let Some(id) = cache.lock().expect("kernel ids").get(&fk) {
-                return id.clone();
+            let cache = FIXED_IDS.get_or_init(RwLock::default);
+            if let Some((e, h)) = cache.read().expect("kernel ids").get(&fk) {
+                return (Arc::clone(e), *h, false);
             }
             let id: (Arc<str>, u64) = (Arc::from(*entry), source.hash());
-            cache.lock().expect("kernel ids").insert(fk, id.clone());
-            id
+            cache.write().expect("kernel ids").insert(fk, id.clone());
+            (id.0, id.1, false)
         }
-        Source::Made(body) => (Arc::from(body.entry.as_str()), source.hash()),
+        Source::Made(body) => (Arc::from(body.entry.as_str()), source.hash(), true),
     }
 }
 

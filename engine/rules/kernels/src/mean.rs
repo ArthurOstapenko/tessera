@@ -132,6 +132,7 @@ fn mean<const WEIGHTED: bool>(
     accepts = mean_accepts,
     emits = form.name() == self.out_form.name(),
     source = mean_source,
+    source_key = tessera_lower::source_key((self.weighted, self.joined, self.inner.is_multiple_of(WIDE), self.x_form.name(), self.w_form.name(), self.out_form.name())),
     load = mean_load,
 )]
 pub struct Mean {

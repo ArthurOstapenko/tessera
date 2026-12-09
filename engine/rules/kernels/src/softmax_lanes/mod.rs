@@ -266,15 +266,9 @@ fn softmax_lanes<const WIDE: u32, const AHEAD: u32>(
     accepts = softmax_accepts,
     emits = form.name() == self.out_form.name(),
     source = softmax_source,
+    source_key = softmax_key,
     load = softmax_load,
-    load_key = tessera_lower::load_key((
-        self.rows,
-        self.width,
-        self.block,
-        self.wide,
-        self.x_form.name(),
-        self.out_form.name(),
-    )),
+    load_key = tessera_lower::load_key((softmax_key(self), self.rows, self.width)),
     unproven,
 )]
 pub(crate) struct LaneSoftmax {
@@ -285,6 +279,18 @@ pub(crate) struct LaneSoftmax {
     pub wide: bool,
     pub x_form: &'static dyn Stored,
     pub out_form: &'static dyn Stored,
+}
+
+fn softmax_key(k: &LaneSoftmax) -> tessera_lower::SourceKey {
+    let trips = cache_trips(k.width, k.block, k.wide, k.lanes);
+    tessera_lower::source_key((
+        k.lanes,
+        k.block,
+        k.wide,
+        trips,
+        k.x_form.name(),
+        k.out_form.name(),
+    ))
 }
 
 fn softmax_shape(k: &LaneSoftmax) -> Shape {
@@ -329,13 +335,21 @@ fn softmax_body(k: &LaneSoftmax) -> tessera_codegen::ir::Body {
 }
 
 fn softmax_launches(k: &LaneSoftmax, step: &Step) -> Vec<Launch> {
-    let body = softmax_body(k);
     let scalar = |name: &str| match name {
         "rows" => k.rows.arg(),
         "width" => k.width.arg(),
         other => panic!("LaneSoftmax has no field `{other}`"),
     };
-    vec![Launch::of(&body, step, false, &scalar, softmax_shape(k))]
+    let ty = std::any::TypeId::of::<LaneSoftmax>();
+    vec![Launch::of_cached(
+        ty,
+        k.source_key(),
+        || softmax_body(k),
+        step,
+        false,
+        &scalar,
+        softmax_shape(k),
+    )]
 }
 
 fn softmax_source(k: &LaneSoftmax) -> Source {

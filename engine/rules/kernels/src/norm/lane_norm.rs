@@ -517,13 +517,9 @@ fn rms_norm_lanes<const WIDE: u32>(
     accepts = norm_accepts,
     emits = form.name() == self.out_form.name(),
     source = norm_source,
+    source_key = norm_spec(self).source_key(self.name()),
     load = norm_load,
-    load_key = tessera_lower::load_key((
-        self.rows, self.width, self.eps.to_bits(),
-        (self.weighted, self.plus_one, self.w_groups, self.block, self.strided_in()),
-        self.warps, self.cache_trips, self.ahead,
-        (self.x_form.name(), self.w_form.name(), self.out_form.name()),
-    )),
+    load_key = norm_spec(self).load_key(self.name(), self.rows, self.eps),
     unproven,
 )]
 pub(crate) struct LaneNorm {
@@ -657,6 +653,26 @@ impl RowSpec {
             strided_in: false,
         }
     }
+
+    /// Key over every field affecting `row_body` and entry name.
+    pub(crate) fn source_key(&self, base: &str) -> tessera_lower::SourceKey {
+        let s = self;
+        let cached = cache_trips(s.width, s.block, s.warps, s.cache_trips, s.lanes);
+        let exact = exact_trips(s.width, s.block, s.warps, s.lanes);
+        let f = <dyn Stored>::name;
+        let f1 = (f(s.a_form), f(s.b_form), f(s.c_form), f(s.in_bias_form));
+        let f2 = (f(s.w_form), f(s.bias_form), f(s.out_form), f(s.sum_form));
+        let b1 = (s.add2, s.add3, s.add_bias, s.center, s.weighted, s.plus_one);
+        let b2 = (s.keep_w, s.biased, s.save_sum, s.reload_sum, s.strided_in);
+        let b3 = (exact, s.cache_trips != CACHE_TRIPS, s.block);
+        let k = (base, s.lanes, s.warps, s.ahead, cached, s.w_groups);
+        tessera_lower::source_key((k, f1, f2, b1, b2, b3))
+    }
+
+    /// Key over every field affecting `row_load`.
+    pub(crate) fn load_key(&self, base: &str, rows: usize, eps: f32) -> u64 {
+        tessera_lower::load_key((self.source_key(base), self.width, rows, eps.to_bits()))
+    }
 }
 
 /// Builds the IR body for a row-wise RMS norm kernel.
@@ -697,84 +713,62 @@ pub(crate) fn row_body(s: RowSpec) -> tessera_codegen::ir::Body {
         s.ahead,
         exact,
     );
-    if !s.add2 {
-        body.params.retain(|p| p.name() != "b");
-    }
-    if !s.add3 {
-        body.params.retain(|p| p.name() != "c");
-    }
-    if !s.add_bias {
-        body.params.retain(|p| p.name() != "in_bias");
-    }
-    if !s.keep_w {
-        body.params.retain(|p| p.name() != "w");
-    }
-    if !s.biased {
-        body.params.retain(|p| p.name() != "bias");
-    }
-    if !s.save_sum {
-        body.params.retain(|p| p.name() != "sum_out");
-    }
-    if !s.strided_in {
-        body.params
-            .retain(|p| p.name() != "in_stride" && p.name() != "in_off");
-    }
+    body.params.retain(|p| match p.name() {
+        "b" => s.add2,
+        "c" => s.add3,
+        "in_bias" => s.add_bias,
+        "w" => s.keep_w,
+        "bias" => s.biased,
+        "sum_out" => s.save_sum,
+        "in_stride" | "in_off" => s.strided_in,
+        _ => true,
+    });
     body
 }
 
-fn norm_body(k: &LaneNorm) -> tessera_codegen::ir::Body {
-    row_body(norm_spec(k))
-}
-
 /// Builds the single launch for a row-wise RMS norm kernel.
-pub(crate) fn row_launches(
-    body: &tessera_codegen::ir::Body,
+pub(crate) fn row_launches<K: Kernel + 'static>(
+    k: &K,
+    spec: RowSpec,
     step: &Step,
     rows: usize,
-    width: usize,
     eps: f32,
-    block: bool,
-    warps: u32,
+    (in_stride, in_off): (usize, usize),
 ) -> Vec<Launch> {
     let scalar = |name: &str| match name {
         "rows" => rows.arg(),
-        "width" => width.arg(),
+        "width" => spec.width.arg(),
         "eps" => eps.arg(),
+        "in_stride" => in_stride.arg(),
+        "in_off" => in_off.arg(),
         other => panic!("row norm has no field `{other}`"),
     };
-    vec![Launch::of(
-        body,
+    let shape = row_shape(rows, spec.block, spec.warps, spec.lanes);
+    let ty = std::any::TypeId::of::<K>();
+    vec![Launch::of_cached(
+        ty,
+        k.source_key(),
+        || row_body(spec),
         step,
         false,
         &scalar,
-        row_shape(rows, block, warps, body.lanes),
+        shape,
     )]
 }
 
 fn norm_launches(k: &LaneNorm, step: &Step) -> Vec<Launch> {
-    let body = norm_body(k);
-    if !k.strided_in() {
-        return row_launches(&body, step, k.rows, k.width, k.eps, k.block, k.warps);
-    }
-    let scalar = |name: &str| match name {
-        "rows" => k.rows.arg(),
-        "width" => k.width.arg(),
-        "eps" => k.eps.arg(),
-        "in_stride" => k.in_stride.arg(),
-        "in_off" => k.in_off.arg(),
-        other => panic!("row norm has no field `{other}`"),
-    };
-    vec![Launch::of(
-        &body,
+    row_launches(
+        k,
+        norm_spec(k),
         step,
-        false,
-        &scalar,
-        row_shape(k.rows, k.block, k.warps, k.lanes),
-    )]
+        k.rows,
+        k.eps,
+        (k.in_stride, k.in_off),
+    )
 }
 
 fn norm_source(k: &LaneNorm) -> Source {
-    let body = norm_body(k);
+    let body = row_body(norm_spec(k));
     let base = k.name();
     let tag = row_tag(k.width, k.block, k.warps, k.cache_trips, k.ahead, k.lanes);
     let grp = if k.w_groups > 1 {

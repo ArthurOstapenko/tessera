@@ -21,7 +21,7 @@ pub mod sites;
 mod tree;
 
 pub use assign::{assign, assign_side, assign_waves, router_side};
-pub use cache::Cache;
+pub use cache::{Cache, CacheKey};
 pub use cost::{ASKERS, Ask, Device, UNPROVEN};
 pub use error::{Size, Uncovered, Unsupported};
 pub use form::{Filed, Pins, Site, Weight};
@@ -32,7 +32,7 @@ pub use recipe::{
 pub use rule::{Attn, Draft, Propose, Read, Rule, linked, plan_target, rules};
 pub use schedule::{peak, schedule, schedule_waves};
 pub use select::report_to;
-pub use select::{Home, Op, Rejection, Report, Selected, Val, Value, select};
+pub use select::{Home, Op, Report, Selected, Val, Value, select};
 pub use tessera_codegen::kept;
 pub use tessera_codegen::{Dialect, Terms, hip_tiles, terms};
 pub use tessera_engine_settings::{Backend, ByBackend, Pick, Reads, Settings};
@@ -42,9 +42,10 @@ pub use tessera_platform::{Limits, LowerPlatform, Platform};
 pub use tessera_registry::{kernel_base, knob_table, module};
 pub use tessera_sim::{Cluster, Fit, Link, Tag, Zone, ZoneKind};
 pub use tessera_steps::{
-    Arg, COMMIT, Collective, Extent, GUESS, Keeping, KeptInfo, Kernel, KernelRef, Launch, Loaded,
-    Needs, Output, PEEK, Plan, Resident, RowPlan, Shape, Share, Slot, Source, Step, ToArg,
-    WeightShare, define_prefix, kernel_identity, load_key, prefixed, small, source,
+    Arg, COMMIT, Collective, Extent, GUESS, Keeping, KeptInfo, Kernel, KernelRef, KeyPart, Launch,
+    Loaded, Needs, Output, PEEK, Plan, Resident, RowPlan, Shape, Share, Slot, Source, SourceKey,
+    Step, ToArg, WeightShare, define_prefix, kernel_identity, load_key, prefixed, small, source,
+    source_key,
 };
 pub(crate) use tessera_steps::{Crossing, Ring};
 pub use tessera_work::{Load, Ops};
@@ -136,7 +137,7 @@ knob_table! {
 }
 
 /// The same, with `upto` dimensions read at launch.
-pub(crate) fn lower_upto(
+pub fn lower_upto(
     g: &Graph,
     entry: usize,
     wants: Wants,

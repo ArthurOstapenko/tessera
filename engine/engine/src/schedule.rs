@@ -12,7 +12,6 @@ use crate::{
 use std::collections::VecDeque;
 use tessera_engine_hooks::{CoalesceCfg, CoalesceCuts, CoalesceLeader, pick_waiting};
 use tessera_engine_settings::progress::Progress;
-use tessera_graph::DimName::{Context, Segments};
 use tessera_graph::Role;
 use tessera_lower::{PEEK, Report, Wants};
 
@@ -26,7 +25,7 @@ pub use runtime::Hold;
 pub(crate) use runtime::ring_chunk;
 
 use tessera_engine_settings::metrics::{LoadGauge, MADE, PROMPT, REQUESTS};
-use warm::Visit;
+use warm::{HeadCheck, WarmEntry};
 
 /// An answer in flight, in its slot.
 pub struct Seq {
@@ -314,43 +313,60 @@ impl Engine {
         self.runner.base_mut().building = progress;
     }
 
-    /// Lowers the plans a warm takes up for `visit`.
-    pub(super) fn warm_with(
-        &mut self,
+    /// Collects plan specs warmed for one bucket.
+    fn warm_specs(
+        &self,
         rows: usize,
         prefill: bool,
         context: usize,
-        visit: &mut Visit<'_>,
-    ) -> Result<(), Error> {
+        entries: &mut Vec<WarmEntry>,
+        checks: &mut Vec<HeadCheck>,
+    ) {
+        let b = self.row_bucket_ctx();
+        let mut push = |sample: &[Row], picks: &[u32], wants: Wants, peek: bool| -> usize {
+            let (mut sizes, [filled, _]) = launch_of(sample, picks, self.slots, self.context, b);
+            let peek = self.stateful && peek;
+            if peek {
+                sizes.push((PEEK, 1));
+            }
+            let idx = entries.len();
+            entries.push(WarmEntry {
+                sizes,
+                filled,
+                wants,
+                peek,
+            });
+            idx
+        };
         let (sample, picks) =
             crate::probe::sample_at(rows, prefill, self.slots, self.context, context);
         let wants = self.wants_full();
-        self.replan_for(&sample, &picks, wants, false, visit)?;
+        let wants_idx = push(&sample, &picks, wants, false);
         if !prefill {
             let logits_wants = match self.taps.is_some() {
                 true => Wants::roles(&self.graph, self.full, &[Role::Logits, Role::Taps]),
                 false => Wants::role(&self.graph, self.full, Role::Logits),
             };
-            self.replan_for(&sample, &picks, logits_wants, false, visit)?;
+            push(&sample, &picks, logits_wants, false);
             if self.slots > 1 && rows > 1 && rows <= 9 {
                 let (solo, solo_picks) =
                     crate::probe::sample_at(rows, false, 1, self.context, context);
-                self.replan_for(&solo, &solo_picks, wants, false, visit)?;
-                self.replan_for(&solo, &solo_picks, logits_wants, false, visit)?;
+                push(&solo, &solo_picks, wants, false);
+                push(&solo, &solo_picks, logits_wants, false);
             }
             if self.taps.is_some() && rows > 1 {
                 let peek = self.stateful;
                 if peek {
-                    self.replan_for(&sample, &picks, wants, true, visit)?;
-                    self.replan_for(&sample, &picks, logits_wants, true, visit)?;
+                    push(&sample, &picks, wants, true);
+                    push(&sample, &picks, logits_wants, true);
                 }
                 let mut segs = 1usize;
                 while segs < self.slots {
                     if rows > segs && rows <= segs.saturating_mul(16) {
                         let (seg_rows, seg_picks) =
                             crate::probe::sample_at(rows, false, segs, self.context, context);
-                        self.replan_for(&seg_rows, &seg_picks, wants, peek, visit)?;
-                        self.replan_for(&seg_rows, &seg_picks, logits_wants, peek, visit)?;
+                        push(&seg_rows, &seg_picks, wants, peek);
+                        push(&seg_rows, &seg_picks, logits_wants, peek);
                     }
                     segs = segs.saturating_mul(2);
                 }
@@ -358,42 +374,13 @@ impl Engine {
         }
         if prefill && sample.len() > 1 {
             let headless = self.fill_wants();
-            let pref = self.steps(&sample, &[], headless)? > self.steps(&sample, &picks, wants)?;
-            let key = self.head_pref_key(&sample, &picks, headless, wants);
-            self.head_pref.insert(key, pref);
-            if !pref {
-                self.replan_for(&sample, &[], headless, false, visit)?;
-            }
+            let headless_idx = push(&sample, &[], headless, false);
+            checks.push(HeadCheck {
+                wants_idx,
+                headless_idx,
+                key: self.head_pref_key(&sample, &picks, headless, wants),
+            });
         }
-        Ok(())
-    }
-
-    fn replan_for(
-        &mut self,
-        sample: &[Row],
-        picks: &[u32],
-        wants: Wants,
-        peek: bool,
-        visit: &mut Visit<'_>,
-    ) -> Result<(), Error> {
-        let b = self.row_bucket_ctx();
-        let (mut sizes, [filled, _]) = launch_of(sample, picks, self.slots, self.context, b);
-        let peek = self.stateful && peek;
-        if peek {
-            sizes.push((PEEK, 1));
-        }
-        let upto = &[Context, Segments];
-        let graph = crate::ranks::pick_graph(
-            (&self.graph, &self.owned, &self.split, &self.split_owned),
-            &self.device,
-            !peek,
-            filled,
-            &mut sizes,
-        );
-        let (plan, _) =
-            self.plans
-                .wanting_shared(graph, self.full, wants, &sizes, upto, &self.device)?;
-        visit(&mut *self.runner, plan)
     }
 }
 

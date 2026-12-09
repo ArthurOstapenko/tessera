@@ -1,12 +1,29 @@
 //! Builds the kernels of every warm plan at once.
 
 use crate::{Engine, Error};
+use std::ops::Range;
 use std::sync::Arc;
-use tessera_lower::Plan;
-use tessera_run::Run;
+use tessera_graph::DimName::{self, Context, Segments};
+use tessera_lower::{Plan, Wants};
+use tessera_run::{PlanSpec, wanting_batch};
 
-/// Takes up one lowered plan on the runner.
-pub(super) type Visit<'a> = dyn FnMut(&mut dyn Run, Arc<Plan>) -> Result<(), Error> + 'a;
+/// One plan request collected for parallel warm lowering.
+pub(super) struct WarmEntry {
+    pub sizes: Vec<(DimName, u64)>,
+    pub filled: usize,
+    pub wants: Wants,
+    pub peek: bool,
+}
+
+/// Deferred prefill head-vs-headless step count check.
+pub(super) struct HeadCheck {
+    pub wants_idx: usize,
+    pub headless_idx: usize,
+    pub key: (usize, usize, Wants, Wants, u64),
+}
+
+/// Maximum plans lowered per parallel prebuild chunk.
+const PREBUILD_BATCH: usize = 32;
 
 impl Engine {
     /// Builds the kernels of every `(rows, prefill, context)` at once.
@@ -16,21 +33,56 @@ impl Engine {
     ) -> Result<(), Error> {
         let _trim = tessera_run::TrimGuard;
         let mut jobs = Vec::new();
+        let (mut entries, mut checks, mut buckets) = (Vec::new(), Vec::new(), Vec::new());
+        let mut flush = |this: &mut Self,
+                         entries: &mut Vec<WarmEntry>,
+                         checks: &mut Vec<HeadCheck>,
+                         buckets: &mut Vec<Range<usize>>| {
+            if entries.is_empty() {
+                return;
+            }
+            let results = this.lower_warm_entries(entries);
+            let mut by_headless = vec![None; entries.len()];
+            for (ci, c) in checks.iter().enumerate() {
+                by_headless[c.headless_idx] = Some(ci);
+            }
+            for range in buckets.drain(..) {
+                for i in range {
+                    let Ok(plan) = &results[i] else {
+                        // `warm_at` reports the plans that fail to lower.
+                        break;
+                    };
+                    if let Some(ci) = by_headless[i] {
+                        let c = &checks[ci];
+                        let Ok(wp) = &results[c.wants_idx] else {
+                            break;
+                        };
+                        let pref = plan.steps.len() > wp.steps.len();
+                        this.head_pref.insert(c.key, pref);
+                        if pref {
+                            continue;
+                        }
+                    }
+                    this.runner.gather(plan, &mut jobs);
+                }
+            }
+            entries.clear();
+            checks.clear();
+        };
         for (rows, prefill, context) in warms {
-            let mut gather = |run: &mut dyn Run, plan: Arc<Plan>| {
-                run.gather(&plan, &mut jobs);
-                Ok(())
-            };
-            // `warm_at` reports the plans that fail to lower.
-            let _ = self.warm_with(rows, prefill, context, &mut gather);
+            if !entries.is_empty() && entries.len() >= PREBUILD_BATCH {
+                flush(self, &mut entries, &mut checks, &mut buckets);
+            }
+            let start = entries.len();
+            self.warm_specs(rows, prefill, context, &mut entries, &mut checks);
+            buckets.push(start..entries.len());
         }
+        flush(self, &mut entries, &mut checks, &mut buckets);
         let res = self.runner.build(jobs);
         crate::model::trim_heap();
         Ok(res?)
     }
-}
 
-impl Engine {
     /// Lowers and compiles plans for `rows` rows.
     pub fn warm(&mut self, rows: usize, prefill: bool) -> Result<(), Error> {
         let at = if prefill { rows } else { 1 };
@@ -41,13 +93,34 @@ impl Engine {
     pub fn warm_at(&mut self, rows: usize, prefill: bool, context: usize) -> Result<(), Error> {
         let _trim = tessera_run::TrimGuard;
         let res = (|| {
-            self.warm_once(rows, prefill, context)?;
+            let (mut entries, mut checks) = (Vec::new(), Vec::new());
+            self.warm_specs(rows, prefill, context, &mut entries, &mut checks);
             if context <= 2048 && (!prefill || rows >= 2048) {
                 for deep in [8192usize, 32768] {
                     if deep <= self.context && deep > context {
-                        self.warm_once(rows, prefill, deep)?;
+                        self.warm_specs(rows, prefill, deep, &mut entries, &mut checks);
                     }
                 }
+            }
+            let results = self.lower_warm_entries(&entries);
+            let mut by_headless = vec![None; entries.len()];
+            for (ci, c) in checks.iter().enumerate() {
+                by_headless[c.headless_idx] = Some(ci);
+            }
+            let mut steps_by = vec![0usize; entries.len()];
+            for (i, res) in results.into_iter().enumerate() {
+                let plan = res?;
+                steps_by[i] = plan.steps.len();
+                if let Some(ci) = by_headless[i] {
+                    let c = &checks[ci];
+                    let pref = plan.steps.len() > steps_by[c.wants_idx];
+                    if !pref {
+                        self.runner.replan_shared(plan)?;
+                    }
+                    self.head_pref.insert(c.key, pref);
+                    continue;
+                }
+                self.runner.replan_shared(plan)?;
             }
             Ok(())
         })();
@@ -55,9 +128,27 @@ impl Engine {
         res
     }
 
-    fn warm_once(&mut self, rows: usize, prefill: bool, context: usize) -> Result<(), Error> {
-        self.warm_with(rows, prefill, context, &mut |run, plan| {
-            Ok(run.replan_shared(plan)?)
-        })
+    fn lower_warm_entries(
+        &mut self,
+        entries: &[WarmEntry],
+    ) -> Vec<Result<Arc<Plan>, tessera_lower::Error>> {
+        let upto = &[Context, Segments];
+        let graphs = (&self.graph, &self.owned, &self.split, &self.split_owned);
+        let specs: Vec<PlanSpec<'_>> = entries
+            .iter()
+            .map(|e| {
+                let mut sizes = e.sizes.clone();
+                let graph =
+                    crate::ranks::pick_graph(graphs, &self.device, !e.peek, e.filled, &mut sizes);
+                PlanSpec {
+                    graph,
+                    entry: self.full,
+                    wants: e.wants,
+                    sizes,
+                    upto,
+                }
+            })
+            .collect();
+        wanting_batch(&mut self.plans, &specs, &self.device)
     }
 }

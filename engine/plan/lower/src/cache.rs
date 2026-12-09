@@ -8,7 +8,8 @@ use std::sync::Arc;
 use tessera_graph::{DimName, Graph, Size};
 
 /// A plan holds while its graph and device stay unchanged.
-type Key = (u64, usize, Wants, Vec<(DimName, u64)>, Vec<DimName>, u64);
+pub type CacheKey = (u64, usize, Wants, Vec<(DimName, u64)>, Vec<DimName>, u64);
+type Key = CacheKey;
 
 /// Runtime dimensions are lowered at the next power of two.
 const LEAST: u64 = 16;
@@ -73,8 +74,21 @@ impl Cache {
         self.order.push_back(key.clone());
     }
 
+    fn touch_or_reinsert(&mut self, key: Key, plan: Arc<Plan>) -> Arc<Plan> {
+        if self.plans.contains_key(&key) {
+            self.hits += 1;
+            self.touch(&key);
+            plan
+        } else {
+            self.insert_arc(key, plan)
+        }
+    }
+
     fn insert(&mut self, key: Key, plan: Plan) -> Arc<Plan> {
-        let arc = Arc::new(plan);
+        self.insert_arc(key, Arc::new(plan))
+    }
+
+    fn insert_arc(&mut self, key: Key, arc: Arc<Plan>) -> Arc<Plan> {
         let added = arc.steps.len().max(1);
         if let Some(prev) = self.plans.insert(key.clone(), Arc::clone(&arc)) {
             self.steps = self.steps.saturating_sub(prev.steps.len().max(1));
@@ -215,6 +229,28 @@ impl Cache {
         let plan = lower_upto(g, entry, wants, &key.3, upto, device)?;
         let arc = self.insert(key, plan);
         Ok((arc, bound))
+    }
+
+    /// Computes the canonical cache key for one plan request.
+    pub fn plan_key(
+        &mut self,
+        g: &Graph,
+        entry: usize,
+        wants: Wants,
+        sizes: &[(DimName, u64)],
+        upto: &[DimName],
+        device: &Device,
+    ) -> CacheKey {
+        self.key_for(g, entry, wants, sizes, upto, device).0
+    }
+    pub fn peek_plan(&self, key: &CacheKey) -> Option<Arc<Plan>> {
+        self.plans.get(key).cloned()
+    }
+    pub fn commit_plan(&mut self, key: CacheKey, plan: Plan) -> Arc<Plan> {
+        self.insert(key, plan)
+    }
+    pub fn touch_cached(&mut self, key: CacheKey, plan: Arc<Plan>) -> Arc<Plan> {
+        self.touch_or_reinsert(key, plan)
     }
 
     /// Lowers and caches the plan while returning a fast-path report.

@@ -22,7 +22,7 @@ use tessera_interp::Tensor;
 use tessera_lower::{Cache, Device, Recipe, Settings, Slot, Wants, Weight};
 use tessera_models::dflash_beam::{BeamCfg, BeamState, attach_beam_outputs, has_cached_entry};
 use tessera_models::dflash_ttt::{TttCfg, TttState, attach_outputs, draft_outputs};
-use tessera_run::{Error as RunError, Run, Sum, TapStageOp, open};
+use tessera_run::{Error as RunError, PlanSpec, Run, Sum, TapStageOp, open};
 
 /// Shared runner, plan cache and profile state for drafters.
 pub(crate) struct DraftCore {
@@ -628,19 +628,14 @@ impl Drafter {
         let _ = self.core.runner.tap_stage(TapStageOp::Drop { slot });
     }
 
-    pub(crate) fn tap_bucket(block: usize, total_new: usize, max_rows: usize) -> usize {
-        if total_new <= block {
-            block
-        } else {
-            total_new.next_power_of_two().min(max_rows)
-        }
+    pub(crate) fn tap_bucket(block: usize, n: usize, max_rows: usize) -> usize {
+        [n.next_power_of_two().min(max_rows), block][usize::from(n <= block)]
     }
 
     /// Warms drafter plans across solo and batched row buckets.
     pub fn warm(&mut self, max_prefill: usize) -> Result<(), Error> {
         let _trim = tessera_run::TrimGuard;
-        let wants = self.draft_wants();
-        let (block, slots) = (self.block, self.core.slots);
+        let (wants, block, slots) = (self.draft_wants(), self.block, self.core.slots);
         let max_rows = self.core.context.max(slots * block);
         // Warm largest bucket first to allocate scratch once.
         let buckets_desc = |hi: usize| -> Vec<usize> {
@@ -656,25 +651,31 @@ impl Drafter {
             rows.reverse();
             rows
         };
-        let mut replan = |filled: usize, jobs: usize, end: usize| -> Result<(), Error> {
-            let c = &mut self.core;
-            let s = [
-                (Seqs, c.slots as u64),
-                (Rows, filled as u64),
-                (Context, context_bucket(end, c.context)),
-                (Segments, jobs as u64),
-                (Picks, jobs as u64),
-            ];
-            let (p, _) = c.plans.wanting(&c.graph, 0, wants, &s, &VARY, &c.device)?;
-            Ok(c.runner.replan(p)?)
-        };
         let prefill_buckets = buckets_desc(max_prefill.clamp(block, max_rows));
-        for &filled in &prefill_buckets {
-            replan(filled, 1, filled.saturating_add(block))?;
+        let (graph, mut specs) = (&self.core.graph, Vec::new());
+        for j in 1..=slots {
+            let rows = if j == 1 {
+                prefill_buckets.clone()
+            } else {
+                buckets_desc(j * block)
+            };
+            for f in rows {
+                let end = [block * 2, f.saturating_add(block)][usize::from(j == 1)];
+                let c = context_bucket(end, self.core.context);
+                let (s, f, j) = (slots as u64, f as u64, j as u64);
+                let sz = vec![
+                    (Seqs, s),
+                    (Rows, f),
+                    (Context, c),
+                    (Segments, j),
+                    (Picks, j),
+                ];
+                specs.push(PlanSpec::new(graph, 0, wants, sz, &VARY));
+            }
         }
-        for jobs in 2..=slots {
-            for filled in buckets_desc(jobs * block) {
-                replan(filled, jobs, block * 2)?;
+        for chunk in specs.chunks(8) {
+            for plan in tessera_run::wanting_batch(&mut self.core.plans, chunk, &self.core.device) {
+                self.core.runner.replan_shared(plan?)?;
             }
         }
         self.warm_ctx_pre_buckets(&prefill_buckets)?;

@@ -1,14 +1,15 @@
 //! Compiled kernels, shared by the GPU runners.
 
 use crate::Error;
-use crate::overrides::{self, Overrides};
+use crate::overrides::Overrides;
 use crate::run::{Outcome, Reload};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use tessera_codegen::Dialect;
 use tessera_gpukit::backend::Backend;
 use tessera_gpukit::device::{Device, KernelAttrs};
 use tessera_gpukit::launch::THREADS_PER_BLOCK;
-use tessera_lower::{Launch, Plan, Shape, Source, Step};
+use tessera_lower::{Plan, Shape, Source, Step};
 use tessera_profile::format_attrs;
 
 /// A fixed kernel's text for `backend`, and its entry.
@@ -24,21 +25,32 @@ pub(crate) fn fixed_text(
 
 /// The largest group among the launches of `step`.
 pub fn group(step: &Step) -> usize {
-    let threads = |l: Launch| match l.shape {
+    let threads = |shape: Shape| match shape {
         Shape::Grid { threads, .. } => threads,
         Shape::Line(_) | Shape::Runtime(_) => THREADS_PER_BLOCK as usize,
     };
-    step.launches().into_iter().map(threads).max().unwrap_or(1)
+    if let Some(shape) = step.kernel.shape() {
+        return threads(shape);
+    }
+    step.launches()
+        .into_iter()
+        .map(|l| threads(l.shape))
+        .max()
+        .unwrap_or(1)
 }
 
 /// Block width used when launching `step`.
 fn launch_threads(step: &Step) -> u32 {
-    let threads = |l: Launch| match l.shape {
+    let threads = |shape: Shape| match shape {
         Shape::Grid { threads, .. } => threads as u32,
         Shape::Line(n) => THREADS_PER_BLOCK.min(n.max(1) as u32),
         Shape::Runtime(_) => THREADS_PER_BLOCK,
     };
-    step.launches().into_iter().map(threads).max().unwrap_or(1)
+    step.launches()
+        .into_iter()
+        .map(|l| threads(l.shape))
+        .max()
+        .unwrap_or(1)
 }
 
 /// Resource counts and active CTAs/SM for each step.
@@ -57,7 +69,7 @@ pub fn step_attrs<D: Device>(
         let (threads, shared) = match step.kernel.resident().filter(|_| resident[i]) {
             Some(r) => (r.threads, r.shared),
             None => {
-                let over = files.and_then(|f| f.launch(overrides::entry(&step.kernel.source())));
+                let over = files.and_then(|f| f.launch(&step.kernel.entry()));
                 let threads = over
                     .and_then(|l| l.threads)
                     .unwrap_or_else(|| launch_threads(step));
@@ -84,8 +96,7 @@ pub fn log_spills(plan: &Plan, attrs: &[Option<KernelAttrs>], seen: &mut HashSet
         let Some(a) = attr.filter(|a| a.local_bytes > 0) else {
             continue;
         };
-        let source = step.kernel.source();
-        let entry = overrides::entry(&source);
+        let entry = step.kernel.entry();
         if seen.insert(entry.to_string()) {
             eprintln!("tessera: spill in {entry}: {}", format_attrs(a));
         }
@@ -114,7 +125,8 @@ pub fn log_reload(reload: &Reload, entries: &[(String, usize)], attrs: &[Option<
 pub struct Kernels<T> {
     /// With the id of each build.
     made: HashMap<String, (T, usize)>,
-    known: HashMap<String, Got<T>>,
+    known_fixed: HashMap<(Arc<str>, u64), Got<T>>,
+    known_made: HashMap<(Arc<str>, usize, u64), Got<T>>,
     /// Generated texts that `pending` made, by the key of `made`.
     texts: HashMap<String, String>,
     next_id: usize,
@@ -200,7 +212,8 @@ impl<T> Default for Kernels<T> {
     fn default() -> Self {
         Self {
             made: HashMap::new(),
-            known: HashMap::new(),
+            known_fixed: HashMap::new(),
+            known_made: HashMap::new(),
             texts: HashMap::new(),
             next_id: 0,
         }
@@ -209,7 +222,7 @@ impl<T> Default for Kernels<T> {
 
 impl<T> Kernels<T> {
     pub fn is_empty(&self) -> bool {
-        self.made.is_empty() && self.known.is_empty()
+        self.made.is_empty() && self.known_fixed.is_empty() && self.known_made.is_empty()
     }
 }
 
@@ -225,40 +238,44 @@ impl<T> Kernels<T> {
         let mut seen_made = HashSet::new();
         let mut out = Vec::new();
         for step in steps {
-            let (_, hash) = step.kernel.identity();
-            let key = format!("{:?}@{hash:016x}", step.kernel);
-            if self.known.contains_key(&key) {
-                continue;
-            }
-            let source = step.kernel.source();
-            match source {
-                Source::Fixed { .. } => {
-                    let (text, entry) = fixed_text(&source, backend).unwrap_or_default();
-                    let job = Job::Fixed { text, entry };
-                    if seen.insert((text.as_ptr() as usize, entry)) && !ready(job) {
-                        out.push(Pending::Fixed { text, entry });
-                    }
+            let (entry, hash, is_made) = step.kernel.identity_info();
+            if is_made {
+                let grp = group(step);
+                let mk = (Arc::clone(&entry), grp, hash);
+                if self.known_made.contains_key(&mk) || !seen_made.insert(mk) {
+                    continue;
                 }
-                Source::Made(body) => {
-                    let at = format!("{}/{}/{hash:016x}", body.entry, group(step));
-                    if self.made.contains_key(&at) || !seen_made.insert(at.clone()) {
-                        continue;
-                    }
-                    let text = body.text().bounded(Dialect::of(backend), Some(group(step)));
-                    let job = Job::Made {
-                        text: &text,
-                        entry: &body.entry,
-                    };
-                    if ready(job) {
-                        self.texts.insert(at, text);
-                    } else {
-                        let entry = body.entry.to_string();
-                        out.push(Pending::Made {
-                            at: vec![at],
-                            text,
-                            entry,
-                        });
-                    }
+                let at = format!("{entry}/{grp}/{hash:016x}");
+                if self.made.contains_key(&at) {
+                    continue;
+                }
+                let Source::Made(body) = step.kernel.source() else {
+                    continue;
+                };
+                let text = body.text().bounded(Dialect::of(backend), Some(grp));
+                let job = Job::Made {
+                    text: &text,
+                    entry: &body.entry,
+                };
+                if ready(job) {
+                    self.texts.insert(at, text);
+                } else {
+                    let entry = body.entry.to_string();
+                    out.push(Pending::Made {
+                        at: vec![at],
+                        text,
+                        entry,
+                    });
+                }
+            } else {
+                if self.known_fixed.contains_key(&(entry, hash)) {
+                    continue;
+                }
+                let source = step.kernel.source();
+                let (text, entry) = fixed_text(&source, backend).unwrap_or_default();
+                let job = Job::Fixed { text, entry };
+                if seen.insert((text.as_ptr() as usize, entry)) && !ready(job) {
+                    out.push(Pending::Fixed { text, entry });
                 }
             }
         }
@@ -287,49 +304,58 @@ impl<T: Clone> Kernels<T> {
         fixed: impl FnOnce(&'static str, &'static str, bool) -> Result<T, Error>,
         made: impl FnOnce(&str, &str) -> Result<T, Error>,
     ) -> Result<Got<T>, Error> {
-        // Key compiled and generated entries on source hash.
-        let (_, hash) = step.kernel.identity();
-        let key = format!("{:?}@{hash:016x}", step.kernel);
-        if let Some(found) = self.known.get(&key) {
-            return Ok(found.clone());
+        let (entry, hash, is_made) = step.kernel.identity_info();
+        if is_made {
+            let grp = group(step);
+            let mk = (Arc::clone(&entry), grp, hash);
+            if let Some(found) = self.known_made.get(&mk) {
+                return Ok(found.clone());
+            }
+            let at = format!("{entry}/{grp}/{hash:016x}");
+            let (kernel, id) = match self.made.get(&at) {
+                Some(compiled) => compiled.clone(),
+                None => {
+                    let text = match self.texts.remove(&at) {
+                        Some(text) => text,
+                        None => match step.kernel.source() {
+                            Source::Made(body) => {
+                                body.text().bounded(Dialect::of(backend), Some(grp))
+                            }
+                            Source::Fixed { .. } => unreachable!("identity_info matched Made"),
+                        },
+                    };
+                    let compiled = (made(&text, &entry)?, self.fresh_id());
+                    self.made.insert(at, compiled.clone());
+                    compiled
+                }
+            };
+            let found = Got {
+                kernel,
+                waits: true,
+                id,
+                marked: false,
+            };
+            self.known_made.insert(mk, found.clone());
+            return Ok(found);
+        }
+        let fk = (entry, hash);
+        if let Some(found) = self.known_fixed.get(&fk) {
+            let mut found = found.clone();
+            found.waits = step.kernel.pdl();
+            return Ok(found);
         }
         let source = step.kernel.source();
-        let found = match source {
-            Source::Fixed { .. } => {
-                let (text, entry) = fixed_text(&source, backend).unwrap_or_default();
-                let marked = text.contains("TS_MARK");
-                let kernel = fixed(text, entry, marked)?;
-                let id = self.fresh_id();
-                Got {
-                    kernel,
-                    waits: step.kernel.pdl(),
-                    id,
-                    marked,
-                }
-            }
-            Source::Made(body) => {
-                let group = group(step);
-                let at = format!("{}/{group}/{hash:016x}", body.entry);
-                let (kernel, id) = match self.made.get(&at) {
-                    Some(compiled) => compiled.clone(),
-                    None => {
-                        let text = self.texts.remove(&at).unwrap_or_else(|| {
-                            body.text().bounded(Dialect::of(backend), Some(group))
-                        });
-                        let compiled = (made(&text, &body.entry)?, self.fresh_id());
-                        self.made.insert(at, compiled.clone());
-                        compiled
-                    }
-                };
-                Got {
-                    kernel,
-                    waits: true,
-                    id,
-                    marked: false,
-                }
-            }
+        let (text, entry_s) = fixed_text(&source, backend).unwrap_or_default();
+        let marked = text.contains("TS_MARK");
+        let kernel = fixed(text, entry_s, marked)?;
+        let id = self.fresh_id();
+        let found = Got {
+            kernel,
+            waits: step.kernel.pdl(),
+            id,
+            marked,
         };
-        self.known.insert(key, found.clone());
+        self.known_fixed.insert(fk, found.clone());
         Ok(found)
     }
 }

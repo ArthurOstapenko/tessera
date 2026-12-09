@@ -7,10 +7,10 @@ use tessera_codegen::ir::{BinOp, Body, Expr, Stmt, Ty};
 use tessera_codegen::{Dialect, hash};
 use tessera_graph::{Op, Stage};
 use tessera_lower::form::{F32_FORM, Load as Stored, plain, writable};
-use tessera_lower::kernels::{add_operand_forms, finish, hash_stages};
+use tessera_lower::kernels::{add_operand_forms, finish, hash_stages, write_stages};
 use tessera_lower::sites;
 use tessera_lower::sites::{After, Near, Picked};
-use tessera_lower::{Launch, Ops, Read, Shape, Source, Step, T, Term, Tree};
+use tessera_lower::{KeyPart, Launch, Ops, Read, Shape, Source, SourceKey, Step, T, Term, Tree};
 
 /// Fast non-cryptographic 64-bit FNV-1a hasher for cost keys.
 struct FnvHasher(u64);
@@ -470,6 +470,30 @@ impl Product {
         self.near
             .map(|n| (n.pixels, n.in_pixels, n.cin, n.taps))
             .hash(h);
+    }
+
+    /// Canonical key over every field affecting `source(tree(), kind)`.
+    pub(crate) fn source_key(
+        &self,
+        variant: Variant,
+        kind: &str,
+        extra: impl KeyPart,
+    ) -> SourceKey {
+        let mut key = SourceKey::new();
+        key.push((
+            variant,
+            kind,
+            self.picked.is_some(),
+            self.near.is_some(),
+            self.other_forms.len(),
+        ));
+        for form in &self.other_forms {
+            key.push(form.name());
+        }
+        key.push(self.after.sum);
+        write_stages(&self.after.stages, &mut key);
+        key.push(extra);
+        key
     }
 
     /// Hash of every product field affecting `load()`.

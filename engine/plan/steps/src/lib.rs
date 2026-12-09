@@ -14,6 +14,7 @@ pub mod paging;
 #[cfg(test)]
 mod paging_test;
 mod plan;
+pub mod schedule;
 pub mod strip;
 #[cfg(test)]
 mod strip_test;
@@ -22,10 +23,11 @@ pub use abi::{Arg, Launch, Shape, Source, ToArg, define_prefix, prefixed};
 pub use body::{GUESS, small, source};
 pub use extent::Extent;
 pub use kernel::{
-    COMMIT, Collective, Crossing, Keeping, Kernel, KernelRef, Needs, PEEK, Resident, Ring, RowPlan,
-    kernel_identity, load_key,
+    COMMIT, Collective, Crossing, Keeping, Kernel, KernelRef, KeyPart, Needs, PEEK, Resident, Ring,
+    RowPlan, SourceKey, kernel_identity, load_key, source_key,
 };
 pub use plan::{
     KeptInfo, Loaded, Output, Plan, Scratch, Share, Slot, Step, WeightShare, pack_shape, slot_span,
 };
+pub use schedule::OpMeta;
 pub use strip::{StripOp, StripVal, build_strip_plan};

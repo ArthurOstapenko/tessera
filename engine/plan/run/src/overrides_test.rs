@@ -205,6 +205,33 @@ fn cache_key_hash() {
             .kernel
     };
     assert_eq!((compile("a"), compile("b"), compile("a")), (1, 2, 1));
+    let mut made = crate::kernels::Kernels::<usize>::default();
+    let mut mb = 0usize;
+    let mut mg = |rows| {
+        let k = KernelRef::new(tessera_lower::kernels::Map::plain(vec![]));
+        let st = Step {
+            write: Slot::floats(0, rows),
+            kernel: k,
+            ..step("a")
+        };
+        made.get(
+            &st,
+            Backend::Cuda,
+            |_, _, _| unreachable!(),
+            |_, _| {
+                mb += 1;
+                Ok(mb)
+            },
+        )
+        .unwrap()
+        .kernel
+    };
+    assert_eq!((mg(16), mg(32)), (1, 1));
+    let st = Step {
+        kernel: KernelRef::new(tessera_lower::kernels::Map::plain(vec![])),
+        ..step("a")
+    };
+    assert!(made.pending(&[st], Backend::Cuda, |_| false).is_empty());
 }
 
 #[cfg(target_os = "linux")]

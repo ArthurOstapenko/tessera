@@ -115,6 +115,7 @@ fn strided(
     accepts = form.name() == self.in_form.name(),
     emits = form.name() == self.out_form.name(),
     source = strided_source,
+    source_key = tessera_lower::source_key((self.in_form.name(), self.out_form.name(), self.wide, self.tile)),
 )]
 pub(crate) struct Strided {
     pub len: usize,

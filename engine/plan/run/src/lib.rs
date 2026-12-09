@@ -1,5 +1,6 @@
 //! Runs lowered plans on the host or a GPU.
 
+pub mod batch;
 pub mod check;
 mod cpu;
 pub mod grid;
@@ -25,6 +26,7 @@ pub mod testing;
 mod watch;
 mod weights;
 
+pub use batch::{PlanSpec, wanting_batch};
 pub use grid::{FormMeta, Grid, Item, ItemKind, KeptDesc, Layout};
 pub use held::Held;
 pub use loopback::Loopback;

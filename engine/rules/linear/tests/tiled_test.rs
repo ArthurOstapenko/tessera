@@ -386,6 +386,10 @@ fn linear_selection_knobs() {
         base.steps[0].kernel.identity(),
         tuned.steps[0].kernel.identity()
     );
+    for k in [&base.steps[0].kernel, &tuned.steps[0].kernel] {
+        assert!(k.source_key().is_some());
+        assert_eq!(k.identity(), tessera_lower::kernel_identity(&**k));
+    }
 
     let g_thin = linear(8, 32);
     let mut dev_lanes = Device::guess(&host()).favoring("lanes");

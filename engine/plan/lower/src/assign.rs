@@ -6,7 +6,7 @@ use crate::kernels::Map;
 use crate::module::Target;
 use crate::select::{Home, Selected, Val, Value};
 use crate::{KeptInfo, Loaded, Output, Plan, Share, Slot, Step, pack_shape};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use tessera_graph::DType;
 use tessera_steps::hazard::{COMM_LANE, overlaps};
 use tessera_steps::{Scratch, slot_span as span};
@@ -36,25 +36,35 @@ struct Buffers<'a> {
     wave_start: usize,
     /// Scratch slots freed by steps in the active wave.
     wave_freed: Vec<Slot>,
+    /// Skip step construction and compute only peak scratch bytes.
+    scratch_only: bool,
+    /// `(zone, write_bytes, spare_bytes)` for commits in `scratch_only` mode.
+    commit_sizes: Vec<(u32, usize, Option<usize>)>,
+}
+
+/// Exact `assign(s, order).scratch()` bytes without building steps.
+pub(crate) fn scratch_bytes(s: &Selected, order: &[usize]) -> usize {
+    assign_with(s, order, false, false, true).scratch()
 }
 
 /// Buffers and steps for `s`, its ops in `order`.
 pub fn assign(s: &Selected, order: &[usize]) -> Plan {
-    assign_with(s, order, false, false)
+    assign_with(s, order, false, false, false)
 }
 
 /// Buffers and steps, the MoE router aside when `side`.
 pub fn assign_side(s: &Selected, order: &[usize], side: bool) -> Plan {
-    assign_with(s, order, false, side)
+    assign_with(s, order, false, side, false)
 }
 
 /// Buffers and steps, deferring scratch reuse across wave steps.
 pub fn assign_waves(s: &Selected, order: &[usize]) -> Plan {
-    assign_with(s, order, true, false)
+    assign_with(s, order, true, false, false)
 }
 
-fn assign_with(s: &Selected, order: &[usize], waves: bool, side: bool) -> Plan {
-    let (mut last, mut last_write) = (vec![0; s.values.len()], vec![0; s.values.len()]);
+fn assign_with(s: &Selected, order: &[usize], waves: bool, side: bool, scratch_only: bool) -> Plan {
+    let nvals = s.values.len();
+    let (mut last, mut last_write) = (vec![0usize; nvals], vec![0usize; nvals]);
     for (at, &i) in order.iter().enumerate() {
         let op = &s.ops[i];
         for &v in &op.reads {
@@ -66,7 +76,7 @@ fn assign_with(s: &Selected, order: &[usize], waves: bool, side: bool) -> Plan {
     }
     // Keep overlapped comm inputs live until compute joins.
     let mut lanes = vec![0u8; order.len()];
-    let mut extended = vec![false; s.values.len()];
+    let mut extended = vec![false; nvals];
     for (at, &i) in order.iter().enumerate() {
         let op = &s.ops[i];
         if !op.kernel.crosses() {
@@ -146,7 +156,7 @@ fn assign_with(s: &Selected, order: &[usize], waves: bool, side: bool) -> Plan {
         }
     }
     let plan = Plan {
-        id: Plan::fresh(),
+        id: if scratch_only { 0 } else { Plan::fresh() },
         ranks: s.ranks,
         rank: s.rank,
         ..Plan::default()
@@ -154,7 +164,7 @@ fn assign_with(s: &Selected, order: &[usize], waves: bool, side: bool) -> Plan {
     let mut b = Buffers {
         s,
         plan,
-        slots: vec![None; s.values.len()],
+        slots: vec![None; nvals],
         last,
         last_write,
         lanes,
@@ -164,20 +174,41 @@ fn assign_with(s: &Selected, order: &[usize], waves: bool, side: bool) -> Plan {
         kept_bufs: Vec::new(),
         wave_start: 0,
         wave_freed: Vec::new(),
+        scratch_only,
+        commit_sizes: Vec::new(),
     };
-    b.pack_weights();
-    b.pack_kept();
-    if s.counters > 0 {
-        let buf = b.buffer(s.counters * 4, 0);
-        b.plan.counters = Some(Slot::floats(buf, s.counters));
-    }
-    b.kept_bufs.resize(b.plan.buffers.len(), false);
-    for (_, slot) in &b.plan.kept {
-        b.kept_bufs[slot.buffer as usize] = true;
+    if scratch_only {
+        for (v, val) in s.values.iter().enumerate() {
+            if matches!(
+                val.home,
+                Home::Weight(_) | Home::Part(..) | Home::Kept { .. }
+            ) {
+                let (len, form, dims, shape) = (val.len, val.form, val.dims, val.shape);
+                b.slots[v] = Some(Slot {
+                    buffer: u32::MAX,
+                    offset: 0,
+                    len,
+                    form,
+                    dims,
+                    shape,
+                });
+            }
+        }
+    } else {
+        b.pack_weights();
+        b.pack_kept();
+        if s.counters > 0 {
+            let buf = b.buffer(s.counters * 4, 0);
+            b.plan.counters = Some(Slot::floats(buf, s.counters));
+        }
+        b.kept_bufs.resize(b.plan.buffers.len(), false);
+        for (_, slot) in &b.plan.kept {
+            b.kept_bufs[slot.buffer as usize] = true;
+        }
     }
     b.pack_control();
     // Layer-boundary slicing only runs on single-rank plans.
-    let track_live = s.ranks <= 1;
+    let track_live = !scratch_only && s.ranks <= 1;
     let mut defined = if track_live {
         let mut d = vec![false; s.values.len()];
         for &v in &s.inputs {
@@ -220,9 +251,11 @@ fn assign_with(s: &Selected, order: &[usize], waves: bool, side: bool) -> Plan {
     }
     b.flush_wave();
     b.commits();
-    for (v, shape) in &s.outputs {
-        let (slot, shape) = (b.slot(*v), shape.clone());
-        b.plan.outputs.push(Output { slot, shape });
+    if !scratch_only {
+        for (v, shape) in &s.outputs {
+            let (slot, shape) = (b.slot(*v), shape.clone());
+            b.plan.outputs.push(Output { slot, shape });
+        }
     }
     for arena in b.scratch.values() {
         b.plan.buffers[arena.buffer as usize] = arena.size;
@@ -269,7 +302,7 @@ impl Buffers<'_> {
         items.sort_unstable();
         let mut arenas: BTreeMap<(u32, bool), (u32, usize)> = BTreeMap::new();
         type Key = (u32, u32, Option<u8>, &'static str, usize, Option<Share>);
-        let mut seen: Vec<(Key, Slot)> = Vec::new();
+        let mut seen: HashMap<Key, Slot> = HashMap::with_capacity(items.len());
         for (zone, shared, weight, part, v) in items {
             let value = self.s.values[v];
             let key: Key = (
@@ -280,8 +313,8 @@ impl Buffers<'_> {
                 value.len,
                 value.share,
             );
-            if let Some((_, existing)) = seen.iter().find(|(k, _)| *k == key) {
-                self.slots[v] = Some(*existing);
+            if let Some(&existing) = seen.get(&key) {
+                self.slots[v] = Some(existing);
                 continue;
             }
             let (buffer, cursor) = arenas
@@ -299,7 +332,7 @@ impl Buffers<'_> {
                 shape: value.shape,
             };
             self.slots[v] = Some(slot);
-            seen.push((key, slot));
+            seen.insert(key, slot);
             self.plan.weights.push(Loaded {
                 weight,
                 slot,
@@ -462,6 +495,16 @@ impl Buffers<'_> {
 
     /// Gives each peeking step a spare, commit and promotion.
     fn commits(&mut self) {
+        if self.scratch_only {
+            for &(zone, wb, spare) in &self.commit_sizes {
+                let arena = self.scratch.get_mut(&zone).expect("written in scratch");
+                arena.alloc(wb);
+                if let Some(sb) = spare {
+                    arena.fresh(sb);
+                }
+            }
+            return;
+        }
         let (mut promotes, mut lane_by) = (Vec::new(), BTreeMap::<&'static str, usize>::new());
         for at in 0..self.plan.steps.len() {
             let Some(kernel) = self.plan.steps[at].kernel.commit() else {
@@ -513,6 +556,9 @@ impl Buffers<'_> {
     }
 
     fn free_scratch(&mut self, slot: Slot) {
+        if slot.buffer == u32::MAX {
+            return;
+        }
         let zone = self.plan.zone(slot.buffer);
         if let Some(arena) = self.scratch.get_mut(&zone)
             && arena.buffer == slot.buffer
@@ -643,20 +689,22 @@ impl Buffers<'_> {
                 self.slots[op.write.0 as usize] = Some(reads[0]);
             } else {
                 let copy = self.alloc_scratch(op.write);
-                let covers = op.covers.clone();
-                self.plan.steps.push(Step {
-                    kernel: KernelRef::new(Map::copy(reads[0].form, copy.form)),
-                    rule: op.rule,
-                    site: op.site.clone(),
-                    reads: vec![reads[0]],
-                    write: copy,
-                    also: Vec::new(),
-                    covers,
-                    zone: op.zone,
-                    lane: 0,
-                    table: self.plan.table,
-                    index_table: self.plan.index_table,
-                });
+                if !self.scratch_only {
+                    let covers = op.covers.clone();
+                    self.plan.steps.push(Step {
+                        kernel: KernelRef::new(Map::copy(reads[0].form, copy.form)),
+                        rule: op.rule,
+                        site: op.site.clone(),
+                        reads: vec![reads[0]],
+                        write: copy,
+                        also: Vec::new(),
+                        covers,
+                        zone: op.zone,
+                        lane: 0,
+                        table: self.plan.table,
+                        index_table: self.plan.index_table,
+                    });
+                }
                 if self.waves {
                     self.flush_wave();
                 }
@@ -667,23 +715,32 @@ impl Buffers<'_> {
             self.write_slot(op.write)
         };
         let mut also: Vec<Slot> = op.also.iter().map(|&v| self.write_slot(v)).collect();
-        if op.counters > 0 {
-            let cnt = self.plan.counters.expect("counters buffer");
-            also.push(Slot::floats(cnt.buffer, op.counters));
+        if self.scratch_only {
+            if op.kernel.commit().is_some() {
+                let zone = self.plan.zone(write.buffer);
+                let sp =
+                    (!op.kernel.no_spare()).then(|| reads.last().expect("a kept state").bytes());
+                self.commit_sizes.push((zone, write.bytes(), sp));
+            }
+        } else {
+            if op.counters > 0 {
+                let cnt = self.plan.counters.expect("counters buffer");
+                also.push(Slot::floats(cnt.buffer, op.counters));
+            }
+            self.plan.steps.push(Step {
+                kernel: op.kernel.clone(),
+                rule: op.rule,
+                site: op.site.clone(),
+                reads,
+                write,
+                also,
+                covers: op.covers.clone(),
+                zone: op.zone,
+                lane: self.lanes[at],
+                table: self.plan.table,
+                index_table: self.plan.index_table,
+            });
         }
-        self.plan.steps.push(Step {
-            kernel: op.kernel.clone(),
-            rule: op.rule,
-            site: op.site.clone(),
-            reads,
-            write,
-            also,
-            covers: op.covers.clone(),
-            zone: op.zone,
-            lane: self.lanes[at],
-            table: self.plan.table,
-            index_table: self.plan.index_table,
-        });
         for (k, v) in op.reads.iter().enumerate() {
             let bv = self.s.base_val(*v);
             let repeat = op.reads[..k].iter().any(|p| self.s.base_val(*p) == bv);

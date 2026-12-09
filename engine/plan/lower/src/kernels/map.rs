@@ -9,7 +9,7 @@ use crate::sites::After;
 use crate::tree::{T, Tree};
 use crate::{Arg, Launch, Shape, Source};
 use std::cmp::Ordering;
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::hash::{Hash, Hasher};
 use tessera_codegen::ir::{BinOp, Body, Expr, Intrinsic, Param, Stmt, Ty};
 use tessera_codegen::prelude::*;
 use tessera_codegen::stage::Row;
@@ -94,6 +94,7 @@ pub enum MapStage {
     emits = map_emits,
     load = map_load,
     load_key = map_load_key,
+    source_key = map_source_key,
     source = map_source,
     launches = map_launches,
     row_plan = (self.1.len() < 15 && self.1.iter().all(Option::is_none)).then(|| crate::RowPlan {
@@ -316,36 +317,47 @@ fn map_emits(k: &Map, form: &dyn Stored) -> bool {
     k.3.name() == form.name()
 }
 
-/// Hashes elementwise stages into `h` for unmeasured cost caching.
-pub fn hash_stages(stages: &[MapStage], h: &mut impl Hasher) {
-    stages.len().hash(h);
-    for stage in stages {
-        match *stage {
-            MapStage::Add => 0u8.hash(h),
-            MapStage::Mul => 1u8.hash(h),
-            MapStage::Square => 7u8.hash(h),
-            MapStage::Scale(v) => (2u8, v.to_bits()).hash(h),
-            MapStage::Shift(v) => (3u8, v.to_bits()).hash(h),
-            MapStage::Min(v) => (4u8, v.to_bits()).hash(h),
-            MapStage::Max(v) => (5u8, v.to_bits()).hash(h),
-            MapStage::Act(_) => (6u8, stage.row().0.code()).hash(h),
-            MapStage::Sin => 8u8.hash(h),
-            MapStage::Cos => 9u8.hash(h),
-        }
+fn stage_tag(stage: &MapStage) -> (u8, u32) {
+    match *stage {
+        MapStage::Add => (0, 0),
+        MapStage::Mul => (1, 0),
+        MapStage::Square => (7, 0),
+        MapStage::Scale(v) => (2, v.to_bits()),
+        MapStage::Shift(v) => (3, v.to_bits()),
+        MapStage::Min(v) => (4, v.to_bits()),
+        MapStage::Max(v) => (5, v.to_bits()),
+        MapStage::Act(_) => (6, stage.row().0.code()),
+        MapStage::Sin => (8, 0),
+        MapStage::Cos => (9, 0),
     }
 }
 
-fn map_load_key(k: &Map) -> u64 {
-    let mut h = DefaultHasher::new();
-    hash_stages(&k.0, &mut h);
-    k.1.hash(&mut h);
-    k.2.len().hash(&mut h);
+/// Hashes elementwise stages into `h` for unmeasured cost caching.
+pub fn hash_stages(stages: &[MapStage], h: &mut impl Hasher) {
+    stages.len().hash(h);
+    stages.iter().for_each(|s| stage_tag(s).hash(h));
+}
+
+/// Encodes `stages` canonically into `out` for exact identity caching.
+pub fn write_stages(stages: &[MapStage], out: &mut crate::SourceKey) {
+    out.push(stages.len());
+    stages.iter().for_each(|s| out.push(stage_tag(s)));
+}
+
+fn map_source_key(k: &Map) -> crate::SourceKey {
+    let mut key = crate::SourceKey::new();
+    write_stages(&k.0, &mut key);
+    key.push(k.1.as_slice());
+    key.push(k.2.len());
     for form in &k.2 {
-        form.name().hash(&mut h);
+        key.push(form.name());
     }
-    k.3.name().hash(&mut h);
-    k.4.hash(&mut h);
-    h.finish()
+    key.push((k.3.name(), k.4));
+    key
+}
+
+fn map_load_key(k: &Map) -> u64 {
+    crate::load_key(map_source_key(k))
 }
 
 /// One thread per element, each on its own lines.
