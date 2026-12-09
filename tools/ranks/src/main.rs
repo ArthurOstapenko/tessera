@@ -24,7 +24,7 @@ use tessera_run::{Rank, Run, sum_wire};
 const USAGE: &str = "tessera-ranks --rank N (--addrs HOST:PORT,... | --shm PATH --ranks N)
   [--model NAME] [--fixture DIR] [--listen ADDR] [--backend host|cpu|cuda|rocm|metal] [--parts 3,1]
   [--form q8_0] [--verbs DEV[:GID],... | --ring PREVDEV,.../NEXTDEV,...] [--repeat N]
-  [--stub ROUNDS] [--size FLOATS] [--sched auto|fanout|rounds|butterfly] [--shape KERNEL:KNOB=N]... [--sums host|grid|arx|p2p]
+  [--stub ROUNDS] [--size FLOATS] [--sched auto|fanout|rounds|butterfly|scatter] [--shape KERNEL:KNOB=N]... [--sums host|grid|arx|p2p]
   [--sum-wire f32|bf16|f16|fp8] [--recipe DIR] [--require-favored]
   --verbs and --ring move the sums over RDMA, one lane per device, after the
   ranks meet over the sockets or the file. --sums grid runs them in a
@@ -79,6 +79,7 @@ fn sched_flag(value: &str) -> Option<Schedule> {
         "fanout" => Some(Schedule::Fanout),
         "rounds" => Some(Schedule::Rounds),
         "butterfly" => Some(Schedule::Butterfly),
+        "scatter" => Some(Schedule::Scatter),
         _ => None,
     }
 }

@@ -8,6 +8,7 @@ use super::{
 const KERNEL: &str = include_str!("p2p.kernel");
 const OPS: &str = include_str!("ops.kernel");
 const OPS_U4: &str = include_str!("ops_u4.kernel");
+const SCATTER: &str = include_str!("scatter.kernel");
 const COLLECT: &str = include_str!("collect.kernel");
 const INTEL: &str = include_str!("intel.kernel");
 const ONESHOT: &str = include_str!("oneshot.kernel");
@@ -15,12 +16,12 @@ const NORM: &str = include_str!("norm.kernel");
 
 /// Full P2P kernel source combining sum and collective kernels.
 pub(crate) fn source() -> String {
-    format!("{KERNEL}\n{OPS}\n{COLLECT}")
+    format!("{KERNEL}\n{OPS}\n{SCATTER}\n{COLLECT}")
 }
 
 /// Full Intel OpenCL P2P kernel source.
 pub(crate) fn intel_source() -> String {
-    format!("{INTEL}\n{OPS_U4}\n{OPS}\n{ONESHOT}\n{COLLECT}\n{NORM}")
+    format!("{INTEL}\n{OPS_U4}\n{OPS}\n{ONESHOT}\n{SCATTER}\n{COLLECT}\n{NORM}")
 }
 
 pub(crate) const SUM_NORM_ENTRY: &str = "tessera_p2p_sum_norm";

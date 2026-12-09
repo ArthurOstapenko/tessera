@@ -804,7 +804,8 @@ TESSERA_FN void ag_one(u64 remote, u64 peer, u64 dst, u32 j, bool aligned_dst, b
         if constexpr (WRITE_REMOTE) store_u2_at(remote, j, raw);
         if constexpr (WRITE_DST) store_io4(dst, j, unpack_wire4<W>(raw), aligned_dst, io_bf16);
     } else {
-        float4 v = prim::load_fresh4(reinterpret_cast<const float*>(peer) + j * 4);
+        float4 v = LOCAL_SRC ? reinterpret_cast<const float4*>(peer)[j]
+                             : prim::load_fresh4(reinterpret_cast<const float*>(peer) + j * 4);
         if constexpr (WRITE_REMOTE) store_vec4(reinterpret_cast<float*>(remote) + j * 4, v);
         if constexpr (WRITE_DST) store_io4(dst, j, v, aligned_dst, io_bf16);
     }

@@ -63,7 +63,7 @@ pub(crate) const fn wire_bytes(elems: usize, wire: DType) -> usize {
 pub(crate) const SLOT_BYTES: usize = MAX_BYTES + 4096;
 /// Byte threshold switching from fan-out to pairwise rounds.
 pub(crate) const CROSSOVER: usize = 24 << 10;
-/// Byte threshold switching four-rank sums to reduce-scatter and all-gather.
+/// Byte threshold switching multi-rank sums to reduce-scatter and all-gather.
 const SCATTER_CROSSOVER: usize = 256 << 10;
 
 const BASE: u64 = 3;
@@ -168,7 +168,7 @@ pub enum Schedule {
     Rounds,
     /// Recursive doubling for power-of-two ranks, rounds otherwise.
     Butterfly,
-    /// Reduce-scatter and all-gather for four ranks, butterfly otherwise.
+    /// Reduce-scatter and all-gather for three or more ranks, fan-out otherwise.
     Scatter,
 }
 
@@ -202,18 +202,14 @@ pub(crate) const fn pick(
             }
         }
         Schedule::Scatter => {
-            if ranks == 4 {
+            if ranks >= 3 {
                 3
-            } else if ranks >= 4 && pow2 {
-                2
-            } else if ranks > 2 {
-                1
             } else {
                 0
             }
         }
         Schedule::Auto => {
-            if huge && ranks == 4 {
+            if ranks >= 3 && (huge || (!pow2 && scatter_bytes >= cross[1] / 4)) {
                 3
             } else if large && ranks >= 4 && pow2 {
                 2
@@ -471,7 +467,7 @@ where
         let areas = DeviceBuffer::alloc(ctx, size_of_val(&table))?;
         areas.write_bytes(bytes_of(&table))?;
         let counters_bytes =
-            RING * CNT_STRIDE * size_of::<u32>() + RING * MAX_RANKS * size_of::<u64>();
+            RING * CNT_STRIDE * size_of::<u32>() + RING * 2 * MAX_RANKS * size_of::<u64>();
         let counters = DeviceBuffer::alloc(ctx, counters_bytes)?;
         counters.zero()?;
         let fault = DeviceBuffer::alloc(ctx, size_of::<u32>())?;

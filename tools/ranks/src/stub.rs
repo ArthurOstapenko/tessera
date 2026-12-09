@@ -78,7 +78,7 @@ where
     };
     let wire = args.sum_wire.unwrap_or_else(|| sum.wire());
     let close = |got: f32, want: f32| match wire {
-        DType::Bf16 => (got - want).abs() <= want.abs() * 0.02 + 1e-2,
+        DType::Bf16 | DType::F16 => (got - want).abs() <= want.abs() * 0.02 + 1e-2,
         DType::Fp8 => (got - want).abs() <= want.abs() * 0.12 + 2.0,
         _ => got == want,
     };
@@ -236,7 +236,7 @@ where
         return Ok(0);
     }
     let close = |got: f32, want: f32| match wire {
-        DType::Bf16 => (got - want).abs() <= want.abs() * 0.02 + 1e-2,
+        DType::Bf16 | DType::F16 => (got - want).abs() <= want.abs() * 0.02 + 1e-2,
         DType::Fp8 => (got - want).abs() <= want.abs() * 0.12 + 2.0,
         _ => got == want,
     };

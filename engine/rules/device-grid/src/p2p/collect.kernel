@@ -1,25 +1,4 @@
 #ifdef P2P_CPP
-template <bool TAILS>
-TESSERA_FN bool spin_all_peers(u64 mine, u64 seq, u32 me, u32 nr, u64 want, u64 deadline,
-                               u32* fault, int* stop) {
-    if (prim::leader_thread()) {
-        for (u32 k = 1u; k < nr; k++) {
-            u32 peer = TAILS ? (me + nr - k) % nr : (me + k) % nr;
-            const u64* p = TAILS ? tail_of(mine, seq, peer, nr) : ack_of(mine, nr, peer);
-            for (u32 spin = 1u; prim::load_acquire_sys(p) < want; spin++) {
-                if (*static_cast<volatile u32*>(fault) != 0u) { *stop = 1; break; }
-                if ((spin & 255u) == 0u && deadline != 0ull && prim::clock_ticks() > deadline) {
-                    prim::cas(fault, 0u, TIMEOUT); *stop = 1; break;
-                }
-                if (spin >= 4096u) prim::pause();
-            }
-            if (*stop != 0) break;
-        }
-    }
-    prim::block_sync();
-    return *stop == 0;
-}
-
 template <Wire W>
 TESSERA_FN void sum_mask_cpp(u64 mine, u64 seq, u32 me, u32 nr, u32 mask, bool init,
                              bool self_cached, u64 src, u64 dst, u32 n, u32 lo4, u32 hi4,
@@ -154,10 +133,13 @@ P2P_FN void sum_body(
     sched &= SCHED_MASK;
     ulong mine = areas[me];
     bool pow2 = (nr & (nr - 1u)) == 0u;
-    bool scatter = (sched == 3u && nr == 4u);
+    bool scatter = (sched == 3u && nr >= 3u);
     bool butterfly = ((sched == 2u || sched == 3u) && pow2 && nr >= 4u);
     uint blocks = group_blocks();
     uint chunk = P2P_CHUNK_OF(P2P_W_VAL);
+    uint min_scatter = (nr == 4u)
+        ? (P2P_W_VAL == WIRE_FP8 ? 16u : 8u)
+        : (nr * (P2P_W_VAL == WIRE_FP8 ? 8u : 2u));
 
     for (uint off = 0u; off < total; off += chunk, seq++) {
         uint n = min(chunk, total - off);
@@ -169,10 +151,16 @@ P2P_FN void sum_body(
         P2P_W_CALL(chunk_slice)(n, blocks, &vec4s, &lo4, &hi4 P2P_W_ARG);
         P2P_GLOBAL uint* ci = counters + (uint)(seq & (RING - 1u)) * CNT_STRIDE;
 
-        if (scatter && (n & (P2P_W_VAL == WIRE_FP8 ? 15u : 3u)) == 0u
-            && vec4s >= (P2P_W_VAL == WIRE_FP8 ? 16u : 8u)) {
-            if (!P2P_W_CALL(rs_ag_4)(areas, ci, mine, seq, me, nr, src, dst_buf, n, vec4s, blocks,
-                                     al_src, al_dst, io_bf16 P2P_SYNC_ARGS P2P_TIMING_ARG P2P_W_ARG)) return;
+        if (scatter && (n & (P2P_W_VAL == WIRE_FP8 ? 15u : 3u)) == 0u && vec4s >= min_scatter) {
+            if (nr == 4u) {
+                if (!P2P_W_CALL(rs_ag_4)(areas, ci, mine, seq, me, nr, src, dst_buf, n, vec4s,
+                                         blocks, al_src, al_dst, io_bf16 P2P_SYNC_ARGS
+                                         P2P_TIMING_ARG P2P_W_ARG)) return;
+            } else {
+                if (!P2P_W_CALL(rs_ag_n)(areas, counters, ci, mine, seq, me, nr, pow2, src,
+                                         dst_buf, n, vec4s, blocks, al_src, al_dst, io_bf16
+                                         P2P_SYNC_ARGS P2P_TIMING_ARG P2P_W_ARG)) return;
+            }
         } else if (butterfly) {
             uint peer0 = me ^ 1u;
             if (!P2P_SPIN_GE(ack_of(mine, nr, peer0), seq - (ulong)2)) return;
@@ -368,77 +356,6 @@ P2P_FN bool gather_step(
 }
 
 #ifdef P2P_CPP
-TESSERA_FN u64* barrier_gen(u32* counters, u64 seq, u32 k) {
-    u64* base = reinterpret_cast<u64*>(counters + RING * CNT_STRIDE);
-    return base + u32(seq & (RING - 1u)) * MAX_RANKS + k;
-}
-
-// Local CTA barrier separating XOR peers without draining PCIe.
-TESSERA_FN void local_grid_barrier(u32* bar, u64* gen, u64 seq) {
-    prim::block_sync();
-    if (prim::blocks() <= 1u) return;
-    if (prim::leader_thread()) {
-        u32 prev = prim::fetch_add_gpu(bar, 1u);
-        if (prev + 1u == prim::blocks()) {
-            prim::store_relaxed_gpu(bar, 0u);
-            prim::store_release_gpu64(gen, seq);
-        } else {
-            for (u32 spin = 1u; prim::load_acquire_gpu64(gen) < seq; spin++) {
-                if (spin >= 4096u) prim::pause();
-            }
-        }
-    }
-    prim::block_sync();
-}
-
-TESSERA_FN u32 peer_of(u32 me, u32 k, u32 nr, bool pow2) {
-    return pow2 ? (me ^ k) : (me + k) % nr;
-}
-
-// Waits for unfinished peers and optionally coalesces arrivals.
-TESSERA_FN bool wait_any_peers(u64 mine, u64 seq, u32 nr, u32 done, bool coalesce, u64 deadline,
-                               u32* fault, int* stop, u32& out_mask) {
-    __shared__ u32 batch;
-    u32 full = (1u << nr) - 1u;
-    if (prim::leader_thread()) {
-        u32 m = 0u;
-        for (u32 spin = 1u; m == 0u; spin++) {
-            for (u32 r = 0u; r < nr; r++) {
-                if (!(done & (1u << r)) &&
-                    prim::load_acquire_sys(tail_of(mine, seq, r, nr)) >= seq) {
-                    m |= (1u << r);
-                }
-            }
-            if (m != 0u) break;
-            if (*static_cast<volatile u32*>(fault) != 0) {
-                *stop = 1;
-                break;
-            }
-            if ((spin & 255u) == 0u && deadline != 0ull && prim::clock_ticks() > deadline) {
-                prim::cas(fault, 0u, TIMEOUT);
-                *stop = 1;
-                break;
-            }
-            if (spin >= 4096u) prim::pause();
-        }
-        if (*stop == 0 && coalesce && (done | m) != full) {
-            for (u32 w = 0u; w < 192u && (done | m) != full; w++) {
-                if (w >= 64u) prim::pause();
-                for (u32 r = 0u; r < nr; r++) {
-                    if (!((done | m) & (1u << r)) &&
-                        prim::load_acquire_sys(tail_of(mine, seq, r, nr)) >= seq) {
-                        m |= (1u << r);
-                    }
-                }
-            }
-        }
-        batch = m;
-    }
-    prim::block_sync();
-    out_mask = batch;
-    return *stop == 0;
-}
-
 template <Wire W>
 TESSERA_FN bool rs_push_chunk(const u64* areas, u32* counters, u32* ci, u64 mine, u64 seq, u32 me,
                               u32 nr, bool pow2, u64 base_src, u64 my_src,
