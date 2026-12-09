@@ -14,6 +14,7 @@ namespace {
 // The rule defines GD_WARPS and GD_MIN_GROUPS.
 constexpr u32 GD_THREADS = GD_WARPS * 32u;
 
+#if GD_MX8
 TESSERA_FN void gd_cp16(void* smem, const void* gmem, bool pred) {
     u32 dst = u32(__cvta_generic_to_shared(smem));
     if (pred) asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(dst), "l"(gmem));
@@ -22,8 +23,6 @@ TESSERA_FN void gd_cp16(void* smem, const void* gmem, bool pred) {
 
 TESSERA_FN void gd_cp_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
 TESSERA_FN void gd_cp_wait() { asm volatile("cp.async.wait_group 0;\n" ::: "memory"); }
-
-#if GD_MX8
 template <u32 SH>
 TESSERA_FN void gd_load_b(const u32* sw, u32 w_base, u32 t, u32 b[2]) {
     u32 w0 = w_base + t;

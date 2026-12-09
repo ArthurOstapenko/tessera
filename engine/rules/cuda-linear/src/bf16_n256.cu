@@ -111,7 +111,7 @@ TESSERA_FN void cbf_n256_run(
     auto issue = [&](u32 st, u32 si) {
         matmul::mx8_stage<256u, CBF_THREADS>(raw[st], static_cast<const u8*>(w), 0u, n, u64(k >> 5u) * 33ull, si, steps, tid);
 #if defined(X_BF16)
-        matmul::cp16(&sm.k.sx[st][tr][tsw], xp + (si << 5u) + kx, (okm & 4u) && (si << 5u) + kx < k);
+        matmul::cp16_bf16(&sm.k.sx[st][tr][tsw], xp + (si << 5u) + kx, (okm & 4u) && (si << 5u) + kx < k);
 #endif
         matmul::cp_commit();
     };

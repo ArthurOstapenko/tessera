@@ -95,12 +95,14 @@ fn planned(backend: Backend, keep: impl Fn(&str) -> bool) -> BTreeMap<String, BT
         mxfp8,
         Pins::all(BF16_FORM).activations(BF16_FORM).kept(FP8_FORM),
     ];
-    // bf16 and 8-bit forms need sm_80. Older arches use F32.
+    // sm_80+ tests BF16 activations and 8-bit forms.
     let arch_pins = |arch: &str| {
         // 75 means sm_7.5: the number is major plus minor digits.
         let num = arch.trim_start_matches("sm_").parse::<u32>().unwrap_or(0);
         if num >= 80 {
             pins.to_vec()
+        } else if num >= 70 {
+            vec![Pins::default(), Pins::all(BF16_FORM)]
         } else {
             vec![Pins::default()]
         }

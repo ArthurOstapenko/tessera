@@ -45,8 +45,9 @@ TESSERA_FN void cp8(void* smem, const void* gmem, bool pred) {
 }
 TESSERA_FN void cp16_bf16(void* smem, const void* gmem, bool pred) { cp16(smem, gmem, pred); }
 TESSERA_FN void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
-TESSERA_FN void cp_wait1() { asm volatile("cp.async.wait_group 1;\n" ::); }
-TESSERA_FN void cp_wait0() { asm volatile("cp.async.wait_group 0;\n" ::); }
+template <u32 N> TESSERA_FN void cp_wait() { asm volatile("cp.async.wait_group %0;\n" :: "n"(N)); }
+TESSERA_FN void cp_wait1() { cp_wait<1u>(); }
+TESSERA_FN void cp_wait0() { cp_wait<0u>(); }
 #else
 TESSERA_FN u64 evict_pol() { return 0ull; }
 TESSERA_FN void cp16(void* smem, const void* gmem, bool pred) {
@@ -63,6 +64,7 @@ TESSERA_FN void cp16_bf16(void* smem, const void* gmem, bool pred) {
         mma::bf16x2_to_f16x2(v.z), mma::bf16x2_to_f16x2(v.w));
 }
 TESSERA_FN void cp_commit() {}
+template <u32 N> TESSERA_FN void cp_wait() {}
 TESSERA_FN void cp_wait1() {}
 TESSERA_FN void cp_wait0() {}
 #endif
@@ -113,8 +115,14 @@ TESSERA_FN void apply_epi4(const mma::o_t* other, u64 off,
 // A raw MXINT8 stage row: five aligned 8-byte words.
 constexpr u32 MX8_ROW_W = 10u;
 
-// Eight int8 codes under E8M0 `eb` as exact BF16.
+// Eight int8 codes under E8M0 `eb` as MMA halves.
 TESSERA_FN uint4 mx8_bf16x8(u32 eb, u32 lo, u32 hi) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    float sc = __uint_as_float(eb == 0u ? 0x00400000u : (eb << 23u));
+    float4 a = prim::from_i8x4(lo), b = prim::from_i8x4(hi);
+    return make_uint4(prim::to_fp16x2(a.x * sc, a.y * sc), prim::to_fp16x2(a.z * sc, a.w * sc),
+                      prim::to_fp16x2(b.x * sc, b.y * sc), prim::to_fp16x2(b.z * sc, b.w * sc));
+#else
     if (eb > 231u) {
         float sc = __uint_as_float(eb << 23u);
         float4 a = prim::from_i8x4(lo), b = prim::from_i8x4(hi);
@@ -133,6 +141,7 @@ TESSERA_FN uint4 mx8_bf16x8(u32 eb, u32 lo, u32 hi) {
     };
     return make_uint4(pair(lo, 0x7650u, 0x7651u), pair(lo, 0x7652u, 0x7653u),
                       pair(hi, 0x7650u, 0x7651u), pair(hi, 0x7652u, 0x7653u));
+#endif
 }
 
 // Copies step `si` of `ROWS` 8-byte aligned rows into `raw`.
@@ -331,7 +340,7 @@ TESSERA_FN void mx8_tile(
 #if defined(X_BF16)
         for (u32 h = 0u; h < MH; h++) {
             u32 r = tr + (h << 6u);
-            cp16(&sm.k.sx[st][r][tsw], x + u64(r0 + r) * k + (si << 5u) + (tc << 3u), r0 + r < m);
+            cp16_bf16(&sm.k.sx[st][r][tsw], x + u64(r0 + r) * k + (si << 5u) + (tc << 3u), r0 + r < m);
         }
 #endif
         cp_commit();
@@ -351,10 +360,7 @@ TESSERA_FN void mx8_tile(
     };
     auto x_store = [&](u32 st) {
         for (u32 h = 0u; h < MH; h++) {
-            float4 a = xv[h][0], b = xv[h][1];
-            *reinterpret_cast<uint4*>(&sm.k.sx[st][tr + (h << 6u)][tsw]) =
-                make_uint4(mma::f32x2_to_bf16x2(a.x, a.y), mma::f32x2_to_bf16x2(a.z, a.w),
-                           mma::f32x2_to_bf16x2(b.x, b.y), mma::f32x2_to_bf16x2(b.z, b.w));
+            *reinterpret_cast<uint4*>(&sm.k.sx[st][tr + (h << 6u)][tsw]) = pk8_f32(xv[h][0], xv[h][1]);
         }
     };
 #endif
@@ -376,7 +382,7 @@ TESSERA_FN void mx8_tile(
     for (u32 s = s0; s < s1; s++) {
         u32 nxt = s + S - 1u;
         bool hn = nxt < s1;
-        asm volatile("cp.async.wait_group %0;\n" :: "n"(S - 2u));
+        cp_wait<S - 2u>();
         prim::block_sync();
         mx8_widen(sm.k.raw[st][cr], sm.k.sw[cr], cr, s, ch);
         prim::block_sync();
