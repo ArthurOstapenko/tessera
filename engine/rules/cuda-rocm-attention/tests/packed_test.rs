@@ -179,6 +179,7 @@ fn packed_gpu_parity() {
     for (h, d, lens, c) in [
         (16usize, 64usize, &[129usize, 73][..], false),
         (16, 72, &[196, 68], false),
+        (16, 80, &[196, 68], false),
         (16, 128, &[64, 19, 45], true),
     ] {
         let m: usize = lens.iter().sum();

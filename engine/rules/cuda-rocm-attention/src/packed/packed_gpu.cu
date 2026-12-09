@@ -11,7 +11,13 @@ constexpr float FA2_NEG_INF = -1e30f;
 constexpr float FA2_MASK_CUT = -1e20f;
 constexpr float FA2_LOG2E = 1.4426950408889634f;
 
-TESSERA_FN float fmax_fast(float a, float b) { return a > b ? a : b; }
+TESSERA_FN float fmax_fast(float a, float b) {
+#if defined(TESSERA_CUDA)
+    return fmaxf(a, b);
+#else
+    return a > b ? a : b;
+#endif
+}
 TESSERA_FN u32 umin_u32(u32 a, u32 b) { return a < b ? a : b; }
 TESSERA_FN u32 umax_u32(u32 a, u32 b) { return a > b ? a : b; }
 
@@ -271,27 +277,21 @@ TESSERA_FN Fa2Tile fa2_start(const u32* bounds, u32 s_from[WARPS * QPW * 16u],
 template <u32 HPAD, u32 NT>
 TESSERA_FN void fa2_stage_tile(u16 (&dst)[64][HPAD], const Fa2In* src, u32 k0, u32 kv_end,
                                u32 kv_stride, u32 kv_off, u32 hkv, u32 hd, u32 tid) {
-    constexpr u32 CHUNKS = HPAD / 8u;
-    constexpr u32 TOTAL = 64u * CHUNKS;
-    constexpr u32 ITERS = (TOTAL + NT - 1u) / NT;
+    constexpr u32 CHUNKS = HPAD / 8u, TOTAL = 64u * CHUNKS, ITERS = (TOTAL + NT - 1u) / NT;
     u32 kt = umin_u32(64u, kv_end - k0);
     const Fa2In* base = src + u64(kv_off) + u64(hkv) * hd;
 #pragma unroll
     for (u32 it = 0u; it < ITERS; it++) {
         u32 idx = tid + it * NT;
         if (idx < TOTAL) {
-            u32 kr = idx / CHUNKS;
-            u32 kc = (idx - kr * CHUNKS) * 8u;
-            u32 sc = fa2_swiz<HPAD>(kr, kc);
+            u32 kr = idx / CHUNKS, kc = (idx - kr * CHUNKS) * 8u, sc = fa2_swiz<HPAD>(kr, kc);
 #ifdef FA2_X_BF16
             u32 bytes = (kr < kt && kc < hd) ? 16u : 0u;
-            const u16* ptr = (bytes != 0u) ? (base + u64(k0 + kr) * kv_stride + kc) : src;
-            fa2_cp_async16(&dst[kr][sc], ptr, bytes);
+            fa2_cp_async16(&dst[kr][sc], bytes ? (base + u64(k0 + kr) * kv_stride + kc) : src, bytes);
 #else
             if (kr < kt && kc < hd) {
                 const float* p = base + u64(k0 + kr) * kv_stride + kc;
-                float4 v0 = *reinterpret_cast<const float4*>(p);
-                float4 v1 = *reinterpret_cast<const float4*>(p + 4u);
+                float4 v0 = *reinterpret_cast<const float4*>(p), v1 = *reinterpret_cast<const float4*>(p + 4u);
                 *reinterpret_cast<uint4*>(&dst[kr][sc]) = make_uint4(
                     pack_mma_x2(v0.x, v0.y), pack_mma_x2(v0.z, v0.w),
                     pack_mma_x2(v1.x, v1.y), pack_mma_x2(v1.z, v1.w));
@@ -303,6 +303,37 @@ TESSERA_FN void fa2_stage_tile(u16 (&dst)[64][HPAD], const Fa2In* src, u32 k0, u
     }
 }
 
+template <u32 HPAD, u32 NT>
+TESSERA_FN void fa2_stage_kv(u16 (&dk)[64][HPAD], u16 (&dv)[64][HPAD], const Fa2In* k, const Fa2In* v,
+                             u32 k0, u32 kv_end, u32 k_stride, u32 k_off, u32 v_stride, u32 v_off,
+                             u32 hkv, u32 hd, u32 tid) {
+#ifdef FA2_X_BF16
+    constexpr u32 CHUNKS = HPAD / 8u, TOTAL = 64u * CHUNKS, ITERS = (TOTAL + NT - 1u) / NT;
+    u32 kt = umin_u32(64u, kv_end - k0);
+    const u16* kb = k + u64(k_off) + u64(hkv) * hd + u64(k0) * k_stride;
+    const u16* vb = v + u64(v_off) + u64(hkv) * hd + u64(k0) * v_stride;
+    bool full = (kt == 64u && hd == HPAD && k_stride == v_stride);
+#pragma unroll
+    for (u32 it = 0u; it < ITERS; it++) {
+        u32 idx = tid + it * NT;
+        if (idx < TOTAL) {
+            u32 kr = idx / CHUNKS, kc = (idx - kr * CHUNKS) * 8u, sc = fa2_swiz<HPAD>(kr, kc);
+            if (full) {
+                u64 off = u64(kr) * k_stride + kc;
+                fa2_cp_async16(&dk[kr][sc], kb + off, 16u);
+                fa2_cp_async16(&dv[kr][sc], vb + off, 16u);
+            } else {
+                u32 bytes = (kr < kt && kc < hd) ? 16u : 0u;
+                fa2_cp_async16(&dk[kr][sc], bytes ? (kb + u64(kr) * k_stride + kc) : k, bytes);
+                fa2_cp_async16(&dv[kr][sc], bytes ? (vb + u64(kr) * v_stride + kc) : v, bytes);
+            }
+        }
+    }
+#else
+    (void)dk; (void)dv; (void)k; (void)v; (void)k0; (void)kv_end; (void)k_stride; (void)k_off; (void)v_stride; (void)v_off; (void)hkv; (void)hd; (void)tid;
+#endif
+}
+
 template <u32 HPAD, u32 WARPS>
 TESSERA_FN void fa2_cuda_run(const Fa2In* q, const Fa2In* k, const Fa2In* v, const u32* bounds,
                              Fa2Out* o, float scale, u32 m, u32 heads, u32 kv_heads, u32 hd,
@@ -310,209 +341,193 @@ TESSERA_FN void fa2_cuda_run(const Fa2In* q, const Fa2In* k, const Fa2In* v, con
                              u32 v_stride, u32 v_off) {
     constexpr u32 BQ = WARPS * 16u, NT = WARPS * 32u, KS = HPAD / 16u, DT = HPAD / 8u;
 #ifdef FA2_X_BF16
-    constexpr u32 Q_SK = (HPAD == 80u) ? KS : 0u;
+    constexpr bool DBUF = (HPAD <= 80u);
 #else
-    constexpr u32 Q_SK = 0u;
+    constexpr bool DBUF = false;
 #endif
-    constexpr u32 Q_RK = (KS > Q_SK) ? (KS - Q_SK) : 1u;
-
-    __shared__ __align__(16) u16 s_k[64][HPAD];
-    __shared__ __align__(16) u16 s_v[64][HPAD];
-    __shared__ __align__(16) u32 s_q[Q_SK > 0u ? WARPS : 1u][Q_SK > 0u ? Q_SK : 1u][4][32];
+    __shared__ __align__(16) u16 s_k[DBUF ? 2u : 1u][64][HPAD], s_v[DBUF ? 2u : 1u][64][HPAD];
     __shared__ u32 s_from[BQ], s_to[BQ], s_wmin[WARPS], s_wmax[WARPS], s_wtr[WARPS][4], s_meta[4];
 
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
     TileRange tr[1];
+    Fa2Tile tile = fa2_start<WARPS, 1u>(bounds, s_from, s_to, s_wmin, s_wmax, m, heads, kv_heads,
+                                        scale, causal, tid, warp, lane, tr);
+    if (lane == 0u) {
+        s_wtr[warp][0] = tr[0].w_min_from; s_wtr[warp][1] = tr[0].w_max_from;
+        s_wtr[warp][2] = tr[0].w_min_to;   s_wtr[warp][3] = tr[0].w_max_to;
+    }
+    if (tid == 0u) {
+        s_meta[0] = tile.hq; s_meta[1] = tile.q0; s_meta[2] = tile.hkv; s_meta[3] = tile.kv_end;
+    }
+    u32 kv_start = tile.kv_start, kv_end = tile.kv_end;
+    prim::block_sync();
+
+    u32 q_frag[KS][4];
     {
-        Fa2Tile tile = fa2_start<WARPS, 1u>(bounds, s_from, s_to, s_wmin, s_wmax, m, heads,
-                                            kv_heads, scale, causal, tid, warp, lane, tr);
-        if (lane == 0u) {
-            s_wtr[warp][0] = tr[0].w_min_from; s_wtr[warp][1] = tr[0].w_max_from;
-            s_wtr[warp][2] = tr[0].w_min_to;   s_wtr[warp][3] = tr[0].w_max_to;
+        u32 r = lane >> 2u, c = (lane & 3u) << 1u;
+        u32 q_row0 = tile.q0 + warp * 16u + r, q_row1 = q_row0 + 8u;
+        const Fa2In* qp0 = (q_row0 < m) ? (q + u64(q_row0) * q_stride + q_off + u64(tile.hq) * hd) : nullptr;
+        const Fa2In* qp1 = (q_row1 < m) ? (q + u64(q_row1) * q_stride + q_off + u64(tile.hq) * hd) : nullptr;
+#pragma unroll
+        for (u32 ks = 0u; ks < KS; ks++) {
+            u32 col0 = ks * 16u + c, col1 = col0 + 8u;
+            q_frag[ks][0] = (qp0 != nullptr && col0 < hd) ? load_q_mma(qp0 + col0, tile.sc_l2) : 0u;
+            q_frag[ks][1] = (qp1 != nullptr && col0 < hd) ? load_q_mma(qp1 + col0, tile.sc_l2) : 0u;
+            q_frag[ks][2] = (qp0 != nullptr && col1 < hd) ? load_q_mma(qp0 + col1, tile.sc_l2) : 0u;
+            q_frag[ks][3] = (qp1 != nullptr && col1 < hd) ? load_q_mma(qp1 + col1, tile.sc_l2) : 0u;
         }
-        if (tid == 0u) {
-            s_meta[0] = tile.hq; s_meta[1] = tile.q0; s_meta[2] = tile.hkv; s_meta[3] = tile.kv_end;
+    }
+
+    float o_acc[DT][4] = {};
+    float m_max0 = FA2_NEG_INF, m_max1 = FA2_NEG_INF, l_sum0 = 0.0f, l_sum1 = 0.0f;
+    if (kv_start < kv_end) {
+        if constexpr (DBUF) {
+            fa2_stage_kv<HPAD, NT>(s_k[0], s_v[0], k, v, kv_start, kv_end, k_stride, k_off,
+                                   v_stride, v_off, s_meta[2], hd, tid);
+        } else {
+            fa2_stage_tile<HPAD, NT>(s_k[0], k, kv_start, kv_end, k_stride, k_off, s_meta[2], hd, tid);
         }
-        u32 kv_start = tile.kv_start, kv_end = tile.kv_end;
+        fa2_cp_commit();
+    }
+
+    u32 buf = 0u;
+    for (u32 k0 = kv_start; k0 < kv_end; k0 += 64u) {
+        u32 next_k0 = k0 + 64u, hkv = s_meta[2], bi = DBUF ? buf : 0u;
+        fa2_cp_wait0();
         prim::block_sync();
-
-        u32 q_frag[Q_RK][4];
-        {
-            u32 r = lane >> 2u, c = (lane & 3u) << 1u;
-            u32 q_row0 = tile.q0 + warp * 16u + r, q_row1 = q_row0 + 8u;
-            const Fa2In* qp0 = (q_row0 < m)
-                                   ? (q + u64(q_row0) * q_stride + q_off + u64(tile.hq) * hd)
-                                   : nullptr;
-            const Fa2In* qp1 = (q_row1 < m)
-                                   ? (q + u64(q_row1) * q_stride + q_off + u64(tile.hq) * hd)
-                                   : nullptr;
-#pragma unroll
-            for (u32 ks = 0u; ks < KS; ks++) {
-                u32 col0 = ks * 16u + c, col1 = col0 + 8u;
-                u32 q0 = (qp0 != nullptr && col0 < hd) ? load_q_mma(qp0 + col0, tile.sc_l2) : 0u;
-                u32 q1 = (qp1 != nullptr && col0 < hd) ? load_q_mma(qp1 + col0, tile.sc_l2) : 0u;
-                u32 q2 = (qp0 != nullptr && col1 < hd) ? load_q_mma(qp0 + col1, tile.sc_l2) : 0u;
-                u32 q3 = (qp1 != nullptr && col1 < hd) ? load_q_mma(qp1 + col1, tile.sc_l2) : 0u;
-                if constexpr (Q_SK > 0u) {
-                    s_q[warp][ks][0][lane] = q0; s_q[warp][ks][1][lane] = q1;
-                    s_q[warp][ks][2][lane] = q2; s_q[warp][ks][3][lane] = q3;
-                } else {
-                    q_frag[ks][0] = q0; q_frag[ks][1] = q1; q_frag[ks][2] = q2; q_frag[ks][3] = q3;
-                }
+        if constexpr (DBUF) {
+            if (next_k0 < kv_end) {
+                fa2_stage_kv<HPAD, NT>(s_k[buf ^ 1u], s_v[buf ^ 1u], k, v, next_k0, kv_end,
+                                       k_stride, k_off, v_stride, v_off, hkv, hd, tid);
+                fa2_cp_commit();
             }
-        }
-
-        float o_acc[DT][4];
-#pragma unroll
-        for (u32 dt = 0u; dt < DT; dt++) {
-            o_acc[dt][0] = o_acc[dt][1] = o_acc[dt][2] = o_acc[dt][3] = 0.0f;
-        }
-        float m_max0 = FA2_NEG_INF, m_max1 = FA2_NEG_INF, l_sum0 = 0.0f, l_sum1 = 0.0f;
-
-        if (kv_start < kv_end) {
-            fa2_stage_tile<HPAD, NT>(s_k, k, kv_start, kv_end, k_stride, k_off, s_meta[2], hd, tid);
+        } else {
+            fa2_stage_tile<HPAD, NT>(s_v[0], v, k0, kv_end, v_stride, v_off, hkv, hd, tid);
             fa2_cp_commit();
         }
 
-        for (u32 k0 = kv_start; k0 < kv_end; k0 += 64u) {
-            u32 next_k0 = k0 + 64u, hkv = s_meta[2];
-            fa2_cp_wait0();
-            prim::block_sync();
-            fa2_stage_tile<HPAD, NT>(s_v, v, k0, kv_end, v_stride, v_off, hkv, hd, tid);
-            fa2_cp_commit();
-
-            u32 w_min_f = s_wtr[warp][0], w_max_t = s_wtr[warp][3];
-            bool warp_on = (w_min_f < w_max_t) && (next_k0 > w_min_f) && (k0 < w_max_t);
-            u32 pf[4][4];
-            if (warp_on) {
-                float sc[8][4];
-#pragma unroll
-                for (u32 nt = 0u; nt < 8u; nt++) {
-                    sc[nt][0] = sc[nt][1] = sc[nt][2] = sc[nt][3] = 0.0f;
-                }
-                u32 krow_l = (lane & 7u) + ((lane >> 4u) << 3u), kcol_off = ((lane >> 3u) & 1u) << 3u;
+        u32 w_min_f = s_wtr[warp][0], w_max_t = s_wtr[warp][3];
+        bool warp_on = (w_min_f < w_max_t) && (next_k0 > w_min_f) && (k0 < w_max_t);
+        float sc[8][4] = {};
+        if (warp_on) {
+            u32 krow_l = (lane & 7u) + ((lane >> 4u) << 3u), kcol_off = ((lane >> 3u) & 1u) << 3u;
+            if constexpr (DBUF) {
+                u32 b0[4], b1[4];
+                mma::ldmatrix_x4(b0, &s_k[bi][krow_l][fa2_swiz<HPAD>(krow_l, kcol_off)]);
 #pragma unroll
                 for (u32 ks = 0u; ks < KS; ks++) {
-                    u32 qa[4];
-                    if constexpr (Q_SK > 0u) {
-                        qa[0] = s_q[warp][ks][0][lane]; qa[1] = s_q[warp][ks][1][lane];
-                        qa[2] = s_q[warp][ks][2][lane]; qa[3] = s_q[warp][ks][3][lane];
-                    } else {
-                        qa[0] = q_frag[ks][0]; qa[1] = q_frag[ks][1];
-                        qa[2] = q_frag[ks][2]; qa[3] = q_frag[ks][3];
+#pragma unroll
+                    for (u32 np = 0u; np < 4u; np++) {
+                        u32 step = ks * 4u + np;
+                        if (step + 1u < KS * 4u) {
+                            u32 krn = ((np == 3u) ? 0u : (np + 1u)) * 16u + krow_l;
+                            u32 kcn = ((np == 3u) ? (ks + 1u) : ks) * 16u + kcol_off;
+                            mma::ldmatrix_x4((step & 1u) ? b0 : b1, &s_k[bi][krn][fa2_swiz<HPAD>(krn, kcn)]);
+                        }
+                        u32* bc = (step & 1u) ? b1 : b0;
+                        mma_packed(sc[np * 2u], q_frag[ks], bc);
+                        mma_packed(sc[np * 2u + 1u], q_frag[ks], bc + 2);
                     }
+                }
+            } else {
+#pragma unroll
+                for (u32 ks = 0u; ks < KS; ks++) {
                     u32 kcol = ks * 16u + kcol_off;
 #pragma unroll
                     for (u32 np = 0u; np < 4u; np++) {
                         u32 kr = np * 16u + krow_l, b[4];
-                        mma::ldmatrix_x4(b, &s_k[kr][fa2_swiz<HPAD>(kr, kcol)]);
-                        mma_packed(sc[np * 2u], qa, b);
-                        mma_packed(sc[np * 2u + 1u], qa, b + 2);
-                    }
-                }
-
-                bool all_in = (k0 >= s_wtr[warp][1]) && (next_k0 <= s_wtr[warp][2]);
-                float rmax0 = FA2_NEG_INF, rmax1 = FA2_NEG_INF;
-                if (all_in) {
-#pragma unroll
-                    for (u32 nt = 0u; nt < 8u; nt++) {
-                        rmax0 = fmax_fast(rmax0, fmax_fast(sc[nt][0], sc[nt][1]));
-                        rmax1 = fmax_fast(rmax1, fmax_fast(sc[nt][2], sc[nt][3]));
-                    }
-                } else {
-                    u32 row_base = warp * 16u + (lane >> 2u), c = (lane & 3u) << 1u;
-                    u32 wf0 = s_from[row_base], wt0 = s_to[row_base];
-                    u32 wf1 = s_from[row_base + 8u], wt1 = s_to[row_base + 8u];
-#pragma unroll
-                    for (u32 nt = 0u; nt < 8u; nt++) {
-                        u32 kp0 = k0 + nt * 8u + c, kp1 = kp0 + 1u;
-                        if (kp0 < wf0 || kp0 >= wt0) sc[nt][0] = FA2_NEG_INF;
-                        if (kp1 < wf0 || kp1 >= wt0) sc[nt][1] = FA2_NEG_INF;
-                        if (kp0 < wf1 || kp0 >= wt1) sc[nt][2] = FA2_NEG_INF;
-                        if (kp1 < wf1 || kp1 >= wt1) sc[nt][3] = FA2_NEG_INF;
-                        rmax0 = fmax_fast(rmax0, fmax_fast(sc[nt][0], sc[nt][1]));
-                        rmax1 = fmax_fast(rmax1, fmax_fast(sc[nt][2], sc[nt][3]));
-                    }
-                }
-                rmax0 = fmax_fast(rmax0, __shfl_xor_sync(0xffffffffu, rmax0, 1));
-                rmax0 = fmax_fast(rmax0, __shfl_xor_sync(0xffffffffu, rmax0, 2));
-                rmax1 = fmax_fast(rmax1, __shfl_xor_sync(0xffffffffu, rmax1, 1));
-                rmax1 = fmax_fast(rmax1, __shfl_xor_sync(0xffffffffu, rmax1, 2));
-
-                float m_new0 = fmax_fast(m_max0, rmax0), m_new1 = fmax_fast(m_max1, rmax1);
-                if (__any_sync(0xffffffffu, m_new0 > m_max0)) {
-                    float a0 = (m_max0 > FA2_MASK_CUT) ? exp2_fast(m_max0 - m_new0) : 0.0f;
-#pragma unroll
-                    for (u32 dt = 0u; dt < DT; dt++) { o_acc[dt][0] *= a0; o_acc[dt][1] *= a0; }
-                    l_sum0 *= a0;
-                }
-                if (__any_sync(0xffffffffu, m_new1 > m_max1)) {
-                    float a1 = (m_max1 > FA2_MASK_CUT) ? exp2_fast(m_max1 - m_new1) : 0.0f;
-#pragma unroll
-                    for (u32 dt = 0u; dt < DT; dt++) { o_acc[dt][2] *= a1; o_acc[dt][3] *= a1; }
-                    l_sum1 *= a1;
-                }
-
-                float rsum0 = 0.0f, rsum1 = 0.0f;
-#pragma unroll
-                for (u32 ks = 0u; ks < 4u; ks++) {
-                    u32 n0 = ks * 2u, n1 = n0 + 1u;
-                    float p00 = (all_in || sc[n0][0] > FA2_MASK_CUT) ? exp2_fast(sc[n0][0] - m_new0) : 0.0f;
-                    float p01 = (all_in || sc[n0][1] > FA2_MASK_CUT) ? exp2_fast(sc[n0][1] - m_new0) : 0.0f;
-                    float p02 = (all_in || sc[n0][2] > FA2_MASK_CUT) ? exp2_fast(sc[n0][2] - m_new1) : 0.0f;
-                    float p03 = (all_in || sc[n0][3] > FA2_MASK_CUT) ? exp2_fast(sc[n0][3] - m_new1) : 0.0f;
-                    float p10 = (all_in || sc[n1][0] > FA2_MASK_CUT) ? exp2_fast(sc[n1][0] - m_new0) : 0.0f;
-                    float p11 = (all_in || sc[n1][1] > FA2_MASK_CUT) ? exp2_fast(sc[n1][1] - m_new0) : 0.0f;
-                    float p12 = (all_in || sc[n1][2] > FA2_MASK_CUT) ? exp2_fast(sc[n1][2] - m_new1) : 0.0f;
-                    float p13 = (all_in || sc[n1][3] > FA2_MASK_CUT) ? exp2_fast(sc[n1][3] - m_new1) : 0.0f;
-                    rsum0 += (p00 + p01) + (p10 + p11);
-                    rsum1 += (p02 + p03) + (p12 + p13);
-                    pf[ks][0] = pack_mma_x2(p00, p01); pf[ks][1] = pack_mma_x2(p02, p03);
-                    pf[ks][2] = pack_mma_x2(p10, p11); pf[ks][3] = pack_mma_x2(p12, p13);
-                }
-                rsum0 += __shfl_xor_sync(0xffffffffu, rsum0, 1);
-                rsum0 += __shfl_xor_sync(0xffffffffu, rsum0, 2);
-                rsum1 += __shfl_xor_sync(0xffffffffu, rsum1, 1);
-                rsum1 += __shfl_xor_sync(0xffffffffu, rsum1, 2);
-                l_sum0 += rsum0; l_sum1 += rsum1; m_max0 = m_new0; m_max1 = m_new1;
-            }
-
-            fa2_cp_wait0();
-            prim::block_sync();
-            if (next_k0 < kv_end) {
-                fa2_stage_tile<HPAD, NT>(s_k, k, next_k0, kv_end, k_stride, k_off, hkv, hd, tid);
-                fa2_cp_commit();
-            }
-
-            if (warp_on) {
-                u32 vrow_off = lane & 15u, vcol_off = (lane >> 4u) << 3u;
-#pragma unroll
-                for (u32 ks = 0u; ks < 4u; ks++) {
-                    u32 vr = ks * 16u + vrow_off;
-#pragma unroll
-                    for (u32 dp = 0u; dp < DT / 2u; dp++) {
-                        u32 b[4];
-                        mma::ldmatrix_x4_trans(b, &s_v[vr][fa2_swiz<HPAD>(vr, dp * 16u + vcol_off)]);
-                        mma_packed(o_acc[dp * 2u], pf[ks], b);
-                        mma_packed(o_acc[dp * 2u + 1u], pf[ks], b + 2);
+                        mma::ldmatrix_x4(b, &s_k[0][kr][fa2_swiz<HPAD>(kr, kcol)]);
+                        mma_packed(sc[np * 2u], q_frag[ks], b);
+                        mma_packed(sc[np * 2u + 1u], q_frag[ks], b + 2);
                     }
                 }
             }
         }
-
-        u32 r = lane >> 2u, c = (lane & 3u) << 1u;
-        u32 q_row0 = s_meta[1] + warp * 16u + r, q_row1 = q_row0 + 8u, hq = s_meta[0];
-        float inv0 = (l_sum0 > 0.0f) ? (1.0f / l_sum0) : 0.0f;
-        float inv1 = (l_sum1 > 0.0f) ? (1.0f / l_sum1) : 0.0f;
-        Fa2Out* op0 = (q_row0 < m) ? (o + (u64(q_row0) * heads + hq) * hd) : nullptr;
-        Fa2Out* op1 = (q_row1 < m) ? (o + (u64(q_row1) * heads + hq) * hd) : nullptr;
-#pragma unroll
-        for (u32 dt = 0u; dt < DT; dt++) {
-            u32 dc = dt * 8u + c;
-            if (dc < hd) {
-                if (op0 != nullptr) store_o_pair(op0 + dc, o_acc[dt][0] * inv0, o_acc[dt][1] * inv0);
-                if (op1 != nullptr) store_o_pair(op1 + dc, o_acc[dt][2] * inv1, o_acc[dt][3] * inv1);
+        if constexpr (!DBUF) {
+            fa2_cp_wait0();
+            prim::block_sync();
+            if (next_k0 < kv_end) {
+                fa2_stage_tile<HPAD, NT>(s_k[0], k, next_k0, kv_end, k_stride, k_off, hkv, hd, tid);
+                fa2_cp_commit();
             }
+        }
+        if (warp_on) {
+            bool all_in = (k0 >= s_wtr[warp][1]) && (next_k0 <= s_wtr[warp][2]);
+            float rmax0 = FA2_NEG_INF, rmax1 = FA2_NEG_INF;
+            if (all_in) {
+#pragma unroll
+                for (u32 nt = 0u; nt < 8u; nt++) {
+                    rmax0 = fmax_fast(rmax0, fmax_fast(sc[nt][0], sc[nt][1]));
+                    rmax1 = fmax_fast(rmax1, fmax_fast(sc[nt][2], sc[nt][3]));
+                }
+            } else {
+                u32 row_base = warp * 16u + (lane >> 2u), c = (lane & 3u) << 1u;
+                u32 wf0 = s_from[row_base], wt0 = s_to[row_base], wf1 = s_from[row_base + 8u], wt1 = s_to[row_base + 8u];
+#pragma unroll
+                for (u32 nt = 0u; nt < 8u; nt++) {
+                    u32 kp0 = k0 + nt * 8u + c, kp1 = kp0 + 1u;
+                    if (kp0 < wf0 || kp0 >= wt0) sc[nt][0] = FA2_NEG_INF;
+                    if (kp1 < wf0 || kp1 >= wt0) sc[nt][1] = FA2_NEG_INF;
+                    if (kp0 < wf1 || kp0 >= wt1) sc[nt][2] = FA2_NEG_INF;
+                    if (kp1 < wf1 || kp1 >= wt1) sc[nt][3] = FA2_NEG_INF;
+                    rmax0 = fmax_fast(rmax0, fmax_fast(sc[nt][0], sc[nt][1]));
+                    rmax1 = fmax_fast(rmax1, fmax_fast(sc[nt][2], sc[nt][3]));
+                }
+            }
+            rmax0 = fmax_fast(rmax0, __shfl_xor_sync(0xffffffffu, rmax0, 1)); rmax0 = fmax_fast(rmax0, __shfl_xor_sync(0xffffffffu, rmax0, 2));
+            rmax1 = fmax_fast(rmax1, __shfl_xor_sync(0xffffffffu, rmax1, 1)); rmax1 = fmax_fast(rmax1, __shfl_xor_sync(0xffffffffu, rmax1, 2));
+            float m_new0 = fmax_fast(m_max0, rmax0), m_new1 = fmax_fast(m_max1, rmax1);
+            if (__any_sync(0xffffffffu, m_new0 > m_max0)) {
+                float a0 = (m_max0 > FA2_MASK_CUT) ? exp2_fast(m_max0 - m_new0) : 0.0f;
+#pragma unroll
+                for (u32 dt = 0u; dt < DT; dt++) { o_acc[dt][0] *= a0; o_acc[dt][1] *= a0; }
+                l_sum0 *= a0;
+            }
+            if (__any_sync(0xffffffffu, m_new1 > m_max1)) {
+                float a1 = (m_max1 > FA2_MASK_CUT) ? exp2_fast(m_max1 - m_new1) : 0.0f;
+#pragma unroll
+                for (u32 dt = 0u; dt < DT; dt++) { o_acc[dt][2] *= a1; o_acc[dt][3] *= a1; }
+                l_sum1 *= a1;
+            }
+            float mm0 = (m_new0 > FA2_MASK_CUT) ? m_new0 : 1e30f, mm1 = (m_new1 > FA2_MASK_CUT) ? m_new1 : 1e30f;
+            float rsum0 = 0.0f, rsum1 = 0.0f;
+            u32 vrow_off = lane & 15u, vcol_off = (lane >> 4u) << 3u;
+#pragma unroll
+            for (u32 ks = 0u; ks < 4u; ks++) {
+                u32 pf[4], n0 = ks * 2u, n1 = n0 + 1u;
+                float p00 = exp2_fast(sc[n0][0] - mm0), p01 = exp2_fast(sc[n0][1] - mm0);
+                float p02 = exp2_fast(sc[n0][2] - mm1), p03 = exp2_fast(sc[n0][3] - mm1);
+                float p10 = exp2_fast(sc[n1][0] - mm0), p11 = exp2_fast(sc[n1][1] - mm0);
+                float p12 = exp2_fast(sc[n1][2] - mm1), p13 = exp2_fast(sc[n1][3] - mm1);
+                rsum0 += (p00 + p01) + (p10 + p11); rsum1 += (p02 + p03) + (p12 + p13);
+                pf[0] = pack_mma_x2(p00, p01); pf[1] = pack_mma_x2(p02, p03);
+                pf[2] = pack_mma_x2(p10, p11); pf[3] = pack_mma_x2(p12, p13);
+                u32 vr = ks * 16u + vrow_off;
+#pragma unroll
+                for (u32 dp = 0u; dp < DT / 2u; dp++) {
+                    u32 b[4];
+                    mma::ldmatrix_x4_trans(b, &s_v[bi][vr][fa2_swiz<HPAD>(vr, dp * 16u + vcol_off)]);
+                    mma_packed(o_acc[dp * 2u], pf, b); mma_packed(o_acc[dp * 2u + 1u], pf, b + 2);
+                }
+            }
+            rsum0 += __shfl_xor_sync(0xffffffffu, rsum0, 1); rsum0 += __shfl_xor_sync(0xffffffffu, rsum0, 2);
+            rsum1 += __shfl_xor_sync(0xffffffffu, rsum1, 1); rsum1 += __shfl_xor_sync(0xffffffffu, rsum1, 2);
+            l_sum0 += rsum0; l_sum1 += rsum1; m_max0 = m_new0; m_max1 = m_new1;
+        }
+        if constexpr (DBUF) buf ^= 1u;
+    }
+
+    u32 r = lane >> 2u, c = (lane & 3u) << 1u;
+    u32 q_row0 = s_meta[1] + warp * 16u + r, q_row1 = q_row0 + 8u, hq = s_meta[0];
+    float inv0 = (l_sum0 > 0.0f) ? (1.0f / l_sum0) : 0.0f, inv1 = (l_sum1 > 0.0f) ? (1.0f / l_sum1) : 0.0f;
+    Fa2Out* op0 = (q_row0 < m) ? (o + (u64(q_row0) * heads + hq) * hd) : nullptr;
+    Fa2Out* op1 = (q_row1 < m) ? (o + (u64(q_row1) * heads + hq) * hd) : nullptr;
+#pragma unroll
+    for (u32 dt = 0u; dt < DT; dt++) {
+        u32 dc = dt * 8u + c;
+        if (dc < hd) {
+            if (op0 != nullptr) store_o_pair(op0 + dc, o_acc[dt][0] * inv0, o_acc[dt][1] * inv0);
+            if (op1 != nullptr) store_o_pair(op1 + dc, o_acc[dt][2] * inv1, o_acc[dt][3] * inv1);
         }
     }
 }

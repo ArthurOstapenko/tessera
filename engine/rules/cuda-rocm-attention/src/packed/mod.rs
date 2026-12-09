@@ -121,12 +121,8 @@ fn packed_smem(rocm: bool, width: usize, x_bf16: bool) -> usize {
         let kv = bufs * (bk * (hpad + 8) + hpad * bk) * 2;
         kv.max(bounds)
     } else {
-        let q_smem = if x_bf16 && hpad == 80 {
-            warps * (hpad / 16) * 4 * 32 * 4
-        } else {
-            4 * 32 * 4
-        };
-        2 * FA2_BK * hpad * 2 + q_smem + bounds + (warps * 4 + 4) * 4
+        let bufs = if x_bf16 && hpad <= 80 { 2 } else { 1 };
+        bufs * 2 * FA2_BK * hpad * 2 + bounds + (warps * 4 + 4) * 4
     }
 }
 
