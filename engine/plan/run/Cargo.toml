@@ -35,6 +35,7 @@ toml = "0.8"
 libc = "0.2"
 
 [dev-dependencies]
+tessera-lower = { workspace = true, features = ["testing"] }
 tessera-interp = { workspace = true }
 serde_json = "1"
 tessera-sim = { workspace = true }

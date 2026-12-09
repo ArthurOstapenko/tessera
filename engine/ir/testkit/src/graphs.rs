@@ -726,6 +726,35 @@ pub fn push_node(g: &mut Graph, op: Op, args: Vec<NodeId>, ty: TensorType) -> No
     id
 }
 
+/// `layers` scale-then-residual-add pairs on `Rows x 8`.
+pub fn scale_add_chain(layers: usize) -> Graph {
+    let mut g = Graph::new(vec![Dim::bounded(Rows, 16)]);
+    let ty = TensorType::new(vec![Rows.into(), 8u64.into()], DType::F32);
+    let mut cur = push_node(&mut g, Op::Input { entry: 0, port: 0 }, vec![], ty.clone());
+    for _ in 0..layers {
+        let scale = Op::Row(Row(vec![Stage::Scale(1.0)]));
+        let a = push_node(&mut g, scale, vec![cur], ty.clone());
+        cur = push_node(
+            &mut g,
+            Op::Row(Row(vec![Stage::Add])),
+            vec![a, cur],
+            ty.clone(),
+        );
+    }
+    g.entries.push(Entry {
+        kind: tessera_graph::EntryKind::Step,
+        inputs: vec![Port {
+            role: Role::Tokens,
+            ty,
+        }],
+        outputs: vec![Output {
+            role: Role::Logits,
+            node: cur,
+        }],
+    });
+    g
+}
+
 /// Applies `stage` to the output, with an optional extra input.
 pub fn with_stage(mut g: Graph, stage: Stage, extra_ty: Option<TensorType>) -> Graph {
     let mat = g.entries[0].outputs[0].node;

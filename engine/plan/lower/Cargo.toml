@@ -6,6 +6,10 @@ license.workspace = true
 publish.workspace = true
 description = "Lowers a graph to a plan of kernel launches"
 
+[features]
+# Helpers for the tests of crates that lower graphs.
+testing = []
+
 [dependencies]
 thiserror = "2"
 derive_more = { version = "2.1", features = ["from", "eq", "deref", "debug"] }
@@ -23,3 +27,5 @@ tessera-engine-settings = { workspace = true }
 tessera-mem = { workspace = true }
 tessera-steps = { workspace = true }
 
+[dev-dependencies]
+tessera-testkit = { workspace = true }

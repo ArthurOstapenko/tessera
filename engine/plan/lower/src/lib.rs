@@ -7,8 +7,8 @@
 
 mod assign;
 mod cache;
-#[cfg(test)]
-mod cache_test;
+#[cfg(any(test, feature = "testing"))]
+pub mod cache_test;
 mod cost;
 mod error;
 pub mod form;
