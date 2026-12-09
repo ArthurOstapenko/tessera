@@ -1,4 +1,4 @@
-// Streaming CUDA/ROCm decode matmul for fp8_g128 weights.
+// Streaming CUDA decode matmul for fp8_g128 weights.
 #include <tessera/1/core>
 #include <tessera/1/mma>
 using namespace tessera;
@@ -12,14 +12,9 @@ using namespace tessera;
 
 namespace {
 TESSERA_FN float warp_sum_32(float v) {
-#if defined(TESSERA_HIP)
-    v += __shfl_xor(v, 16, 32); v += __shfl_xor(v, 8, 32); v += __shfl_xor(v, 4, 32);
-    v += __shfl_xor(v, 2, 32); return v + __shfl_xor(v, 1, 32);
-#else
 #pragma unroll
     for (u32 off = 16u; off > 0u; off >>= 1u) v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
     return v;
-#endif
 }
 TESSERA_FN float4 load_x4(const u8* x, u64 idx, u32 flags) {
     if ((flags & 1u) == 0u) return *reinterpret_cast<const float4*>(x + idx * 4u);
@@ -42,7 +37,6 @@ TESSERA_FN uint4 ld_w_u4_cs(const void* p) {
 TESSERA_FN u32 ld_w_u32(const void* p) { return *reinterpret_cast<const u32*>(p); }
 TESSERA_FN uint4 ld_w_u4_cs(const void* p) { return *reinterpret_cast<const uint4*>(p); }
 #endif
-#if !defined(TESSERA_HIP)
 template <u32 M_TILE>
 TESSERA_FN void fp8_acc(const u8* x, u64 k_off, u32 m, u32 k, u32 flags, float sc, u32 qw, float (&acc)[M_TILE]) {
     float2 w01 = mma::e4m3x2_to_f32x2(qw), w23 = mma::e4m3x2_to_f32x2(qw >> 16u);
@@ -55,23 +49,14 @@ TESSERA_FN void fp8_acc(const u8* x, u64 k_off, u32 m, u32 k, u32 flags, float s
         else acc[mi] = fmaf(sc, fmaf(w23.y, xv.w, fmaf(w23.x, xv.z, fmaf(w01.y, xv.y, w01.x * xv.x))), acc[mi]);
     }
 }
-#endif
 template <u32 M_TILE, u32 RN>
 TESSERA_FN void fp8_g128_mv_run(const u8* x, const u8* w, u8* y, u32 m, u32 n, u32 k, u32 flags) {
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
-#if defined(TESSERA_HIP)
-    __shared__ float lut[256];
-#pragma unroll
-    for (u32 i = tid; i < 256u; i += FG128_THREADS) lut[i] = prim::from_e4m3(static_cast<u8>(i));
-    prim::block_sync();
-#else
     alignas(16) __shared__ u32 sm[FG128_WARPS][264];
-#endif
     u32 c0 = (blockIdx.x * FG128_WARPS + warp) * RN;
     if (c0 >= n) return;
     u32 cnt = (n - c0 > RN) ? RN : (n - c0), ng = k >> 7u;
     float acc[RN][M_TILE] = {};
-#if !defined(TESSERA_HIP)
     if (ng >= 8u && (ng & 7u) == 0u && (reinterpret_cast<u64>(w) & 15u) == 0u) {
         u32* wsm = sm[warp];
         uint4* wsm4 = reinterpret_cast<uint4*>(wsm);
@@ -93,28 +78,14 @@ TESSERA_FN void fp8_g128_mv_run(const u8* x, const u8* w, u8* y, u32 m, u32 n, u
             }
         }
     } else
-#endif
     for (u32 g = 0u; g < ng; g++) {
         u64 k_off = u64(g) * 128u + u64(lane) * 4u;
-#if defined(TESSERA_HIP)
-        float4 xv[M_TILE];
-#pragma unroll
-        for (u32 mi = 0u; mi < M_TILE; mi++)
-            xv[mi] = (mi < m) ? load_x4(x, u64(mi) * k + k_off, flags) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-#endif
 #pragma unroll
         for (u32 r = 0u; r < RN; r++) {
             if (r >= cnt) break;
             const u8* bp = w + (u64(c0 + r) * ng + g) * 132u;
             float sc = __uint_as_float(ld_w_u32(bp)); u32 qw = ld_w_u32(bp + 4u + u64(lane) * 4u);
-#if defined(TESSERA_HIP)
-            float w0 = lut[qw & 0xFFu], w1 = lut[(qw >> 8u) & 0xFFu], w2 = lut[(qw >> 16u) & 0xFFu], w3 = lut[qw >> 24u];
-#pragma unroll
-            for (u32 mi = 0u; mi < M_TILE; mi++)
-                acc[r][mi] = fmaf(sc, fmaf(w3, xv[mi].w, fmaf(w2, xv[mi].z, fmaf(w1, xv[mi].y, w0 * xv[mi].x))), acc[r][mi]);
-#else
             fp8_acc<M_TILE>(x, k_off, m, k, flags, sc, qw, acc[r]);
-#endif
         }
     }
 #pragma unroll

@@ -1,7 +1,7 @@
-//! Streaming CUDA and ROCm decode matmul for `fp8_g128` weights.
+//! Streaming CUDA decode matmul for `fp8_g128` weights.
 
 use crate::{flag, match_matmul};
-use tessera_device::{Backend, cuda_rule, needs, rocm_rule};
+use tessera_device::{Backend, cuda_rule, needs};
 use tessera_graph::Order;
 use tessera_linear::io::{weight_x_accepts, x_accepts};
 use tessera_lower::form::Load as Stored;
@@ -18,7 +18,6 @@ tessera_device::device_module!(
     cuda_text,
     cuda_source_with = Cuda("fp8_g128.kernel", SRC, &[])
 );
-tessera_device::device_module!(rocm_text = Rocm("rocm_fp8_g128.kernel", SRC, &[]));
 
 tessera_registry::knob_table! {
     kernel "fp8_g128_mv" as Tune;
@@ -29,26 +28,21 @@ tessera_registry::knob_table! {
 /// Coalesced warp-per-group `fp8_g128` decode matmul kernel.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = if self.rocm { "rocm_fp8_g128" } else { "cuda_fp8_g128" },
+    name = "cuda_fp8_g128",
     sizes = [self.m, self.n, self.k],
     work = self.m * self.n * self.k,
     guess = GUESS * 0.15,
     order = Order::PerConfig,
-    needs = needs(
-        if self.rocm { Backend::Rocm } else { Backend::Cuda },
-        if self.rocm { 256 * 4 } else { self.warps * 264 * 4 },
-        self.warps * 32,
-    ),
+    needs = needs(Backend::Cuda, self.warps * 264 * 4, self.warps * 32),
     accepts = weight_x_accepts(input, self.flags & FLAG_X_BF16 != 0, self.form, form),
     emits = x_accepts(self.flags & FLAG_Y_BF16 != 0, form),
     source = kernel_source(self),
     launches = kernel_launches,
     shape = kernel_shape(self),
     load = kernel_load,
-    load_key = load_key((self.rocm, self.m, self.n, self.k, self.flags, self.warps, self.rn)),
+    load_key = load_key((self.m, self.n, self.k, self.flags, self.warps, self.rn)),
 )]
 struct Fp8G128Mv {
-    rocm: bool,
     m: usize,
     n: usize,
     k: usize,
@@ -67,11 +61,7 @@ fn kernel_source(k: &Fp8G128Mv) -> Source {
         5..=8 => "tessera_fp8_g128_r8",
         _ => "tessera_fp8_g128_r16",
     };
-    if k.rocm {
-        Source::rocm(tessera_device::cuda_prefixed(rocm_text(), defs), entry)
-    } else {
-        cuda_source_with(entry, defs)
-    }
+    cuda_source_with(entry, defs)
 }
 
 fn kernel_shape(k: &Fp8G128Mv) -> Shape {
@@ -111,7 +101,7 @@ fn kernel_load(k: &Fp8G128Mv, _: usize) -> Option<Load> {
     })
 }
 
-fn propose<const ROCM: bool>(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let site = match_matmul(tree, at, "fp8_g128", 128)?;
     if site.m == 0 || site.m > 16 {
         return None;
@@ -126,13 +116,12 @@ fn propose<const ROCM: bool>(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     );
     Some(vec![Draft::new(
         Fp8G128Mv {
-            rocm: ROCM,
             m: site.m,
             n: site.n,
             k: site.k,
             flags,
             warps: tune.warps(),
-            rn: tune.rn(|| if ROCM { 4 } else { 1 }),
+            rn: tune.rn(|| 1),
             form: site.form,
         },
         [site.x_t, site.w_t],
@@ -140,5 +129,4 @@ fn propose<const ROCM: bool>(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     )])
 }
 
-cuda_rule!("cuda_fp8_g128", propose::<false>);
-rocm_rule!("rocm_fp8_g128", propose::<true>);
+cuda_rule!("cuda_fp8_g128", propose);

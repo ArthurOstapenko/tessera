@@ -163,20 +163,14 @@ fn fp8_g128_lowers() {
     let [x] = m.entry(EntryKind::Forward, [p]);
     let y = x.matmul(&w.w);
     let g = m.finish([(Role::Logits, &y)]);
-    for backend in ["cuda", "rocm"] {
-        let plat = Platform {
-            backend: backend.into(),
-            ..Platform::assumed(Limits::assumed())
-        };
-        let dev = Device::default().on(plat).pinned(Pins::all(form));
-        for rows in [1u64, 2, 12, 16] {
-            let r = explain(&g, 0, &[(Rows, rows)], &dev).unwrap();
-            assert!(
-                !r.has_fallbacks(),
-                "{backend} rows={rows}: {}",
-                r.format(10)
-            );
-        }
+    let plat = Platform {
+        backend: "cuda".into(),
+        ..Platform::assumed(Limits::assumed())
+    };
+    let dev = Device::default().on(plat).pinned(Pins::all(form));
+    for rows in [1u64, 2, 12, 16] {
+        let r = explain(&g, 0, &[(Rows, rows)], &dev).unwrap();
+        assert!(!r.has_fallbacks(), "cuda rows={rows}: {}", r.format(10));
     }
 }
 
