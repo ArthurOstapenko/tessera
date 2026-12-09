@@ -68,7 +68,7 @@ tessera_registry::knob_table! {
 fn pf_mx8_codes(codes: &[(u32, u32)], f16: bool) -> bool {
     codes
         .iter()
-        .all(|&(k2, b)| !is_k2_form(k2, b) || (f16 && b == 3 && matches!(k2, 4 | 6 | 8)))
+        .all(|&(k2, b)| !is_k2_form(k2, b) || (f16 && b == 3 && matches!(k2, 3 | 4 | 6 | 8)))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -258,7 +258,7 @@ macro_rules! pf_fast {
 
 type PfFast = ((u32, u32), [[&'static str; 2]; 5], usize);
 
-const PF_FAST: [PfFast; 14] = pf_fast![
+const PF_FAST: [PfFast; 15] = pf_fast![
     (0, 4, "k2_mcg", 1024),
     (0, 6, "k3_mcg", 1536),
     (0, 8, "k4_mcg", 2048),
@@ -267,6 +267,7 @@ const PF_FAST: [PfFast; 14] = pf_fast![
     (1, 8, "k4_mul1", 2048),
     (2, 6, "k3", 1536),
     (2, 8, "k4", 2048),
+    (3, 3, "k1p5_pmul1xf", 768),
     (3, 4, "k2_pmul1xf", 1024),
     (3, 6, "k3_pmul1xf", 1536),
     (3, 8, "k4_pmul1xf", 2048),

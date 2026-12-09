@@ -602,12 +602,28 @@ fn pf_one_slot() {
     let has = |p: &Plan, nm: &str| p.steps.iter().any(|s| s.kernel.name() == nm);
     assert!(has(&off, "picked_trellis_prep2") && !has(&off, "picked_trellis_prep"));
     assert!(has(&on, "picked_trellis_prep") && !has(&on, "picked_trellis_prep2"));
-    let (_, mut d2) = synth_device("trellis_k4_pmul1x_f16", true, Compute::Bf16);
-    assert_entries("f16_off", &low(&g, rows as u64, &d2), &["pf_fc1_k2"]);
     let mk = "picked_trellis_moe_prefill:mx8_f16";
-    d2.knobs.parse(&format!("{mk}=1")).unwrap();
-    let want = ["pf_prep2", "pf_fc1_k4_pmul1xf", "pf_dn2_k4_pmul1xf"];
-    assert_entries("f16_on", &low(&g, rows as u64, &d2), &want);
+    for (form, fc1, dn2) in [
+        (
+            "trellis_k4_pmul1x_f16",
+            "pf_fc1_k4_pmul1xf",
+            "pf_dn2_k4_pmul1xf",
+        ),
+        (
+            "trellis_k1p5_pmul1x_f16",
+            "pf_fc1_k1p5_pmul1xf",
+            "pf_dn2_k1p5_pmul1xf",
+        ),
+    ] {
+        let (_, mut d2) = synth_device(form, true, Compute::Bf16);
+        assert_entries("f16_off", &low(&g, rows as u64, &d2), &["pf_fc1_k2"]);
+        d2.knobs.parse(&format!("{mk}=1")).unwrap();
+        assert_entries(
+            "f16_on",
+            &low(&g, rows as u64, &d2),
+            &["pf_prep2", fc1, dn2],
+        );
+    }
     let ok_mx8 = |c: &GpuCtx| c.1.row.as_ref().is_some_and(|r| r.mxfp8_tile.is_some());
     let Some(ctx) = live_gpu().filter(ok_mx8) else {
         return;
@@ -619,7 +635,8 @@ fn pf_one_slot() {
     let rp = "picked_trellis_prefill";
     let rm = "picked_trellis_moe_prefill";
     let f_one = "trellis_k2_mul1 trellis_k4_pmcgx trellis_k3_pmul1x_f16";
-    let f_f16 = "trellis_k2_pmul1x_f16 trellis_k3_pmul1x_f16 trellis_k4_pmul1x_f16";
+    let f_f16 =
+        "trellis_k1p5_pmul1x_f16 trellis_k2_pmul1x_f16 trellis_k3_pmul1x_f16 trellis_k4_pmul1x_f16";
     for (rule, knob, seed, min_c, fnames) in [
         (rp, "picked_trellis:one_slot", 0x51A7u64, 0.99f32, f_one),
         (rm, mk, 0x6F16, 0.985, f_f16),

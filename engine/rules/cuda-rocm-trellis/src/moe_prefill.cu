@@ -39,6 +39,11 @@ using namespace tessera;
 #define PF_PMUL_SFX _pmul1x
 #define PF_PMUL_BK trellis::BOOK_PMUL1X
 #endif
+#if defined(PF_ONLY_K2) && PF_ONLY_K2 == 3
+#define PF_K_TAG k1p5
+#elif defined(PF_ONLY_K)
+#define PF_K_TAG PF_NAME2(k, PF_ONLY_K)
+#endif
 #if !defined(PF_FORCE_FP16) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 #define PF_MX8 1
 constexpr u32 PF_TILE = trellis::MX8_TILE;
@@ -115,9 +120,15 @@ static __device__ __forceinline__ void pf_run_mma(
     const u32* wtiles, const u32* btab, u32 j, u32 lane, u32 active_ti,
     const trellis::word_map& wm, float acc[PF_NT][4]) {
 #if PF_MX8
-    if constexpr ((K2 % 2u) == 0u) {
-        constexpr u32 K = K2 / 2u;
-        #define PF_MM(N) trellis::blk_mma_mx8<K, BOOK, N, false>(wtiles, btab, j, lane, wm, acc)
+    if constexpr ((K2 % 2u) == 0u || trellis::e4m3_pair(BOOK) || BOOK == trellis::BOOK_PMUL1X_F16) {
+        #define PF_MM(N) \
+            do { \
+                if constexpr ((K2 % 2u) == 0u) { \
+                    trellis::blk_mma_mx8<K2 / 2u, BOOK, N, false>(wtiles, btab, j, lane, wm, acc); \
+                } else { \
+                    trellis::blk_mma_mx8_k2<K2, BOOK, N, false>(wtiles, btab, j, lane, wm, acc); \
+                } \
+            } while (0)
         if constexpr (PF_NT == 2u) { if (active_ti <= 1u) PF_MM(1u); else PF_MM(2u); }
         else if constexpr (PF_NT == 4u) {
             if (active_ti <= 1u) PF_MM(1u); else if (active_ti == 2u) PF_MM(2u);
@@ -605,7 +616,7 @@ PF_FC1_BOOK(pf_fc1_mul1, trellis::BOOK_MUL1)
 #endif
 #undef PF_FC1_BOOK
 #ifdef PF_PMUL_BK
-PF_FC1_FAST(PF_XFN(PF_NAME3(PF_FC1_PFX, PF_NAME2(k, PF_ONLY_K), PF_PMUL_SFX)), PF_ONLY_K2, PF_PMUL_BK, 256u * PF_ONLY_K2)
+PF_FC1_FAST(PF_XFN(PF_NAME3(PF_FC1_PFX, PF_K_TAG, PF_PMUL_SFX)), PF_ONLY_K2, PF_PMUL_BK, 256u * PF_ONLY_K2)
 #endif
 #if !defined(PF_ONLY_BOOK) || (PF_ONLY_BOOK == 0 && !defined(PF_ONLY_K2))
 #if defined(PF_FUSE_PREP)
@@ -835,7 +846,7 @@ PF_DN_EMITX(PF_NAME3(k, PF_ONLY_K, _mul1), PF_ONLY_K2, trellis::BOOK_MUL1, 256u 
 PF_DN_EMIT_M
 #endif
 #ifdef PF_PMUL_BK
-PF_DN_EMITX(PF_NAME3(k, PF_ONLY_K, PF_PMUL_SFX), PF_ONLY_K2, PF_PMUL_BK, 256u * PF_ONLY_K2)
+PF_DN_EMITX(PF_NAME2(PF_K_TAG, PF_PMUL_SFX), PF_ONLY_K2, PF_PMUL_BK, 256u * PF_ONLY_K2)
 #endif
 #if !defined(PF_ONLY_BOOK) || (PF_ONLY_BOOK == 0 && !defined(PF_ONLY_K2))
 PF_DN_EMIT_G
