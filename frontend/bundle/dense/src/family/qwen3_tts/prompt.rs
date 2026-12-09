@@ -1,11 +1,80 @@
 //! Host embedding tables, text projector, and prompt builders for Qwen3-TTS.
 
 pub(crate) use crate::family::host_rows::HostRows;
+use std::collections::HashMap;
 use std::error::Error;
 use tessera_checkpoint::Offer;
 use tessera_engine::qwen3_tts::TalkerConfig;
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
+
+/// Unrolled FP32 dot product enabling SIMD FMA pipelining.
+#[inline]
+fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+    let mut s = [0.0f32; 8];
+    let (ac, ar) = a.as_chunks::<8>();
+    let (bc, br) = b.as_chunks::<8>();
+    for (x, y) in ac.iter().zip(bc) {
+        for i in 0..8 {
+            s[i] += x[i] * y[i];
+        }
+    }
+    let mut sum = ((s[0] + s[1]) + (s[2] + s[3])) + ((s[4] + s[5]) + (s[6] + s[7]));
+    for (&x, &y) in ar.iter().zip(br) {
+        sum += x * y;
+    }
+    sum
+}
+
+/// Computes batched `x @ w^T + bias`, optionally with SiLU.
+fn linear_batch(x: &[f32], n: usize, k: usize, w: &[f32], bias: &[f32], silu: bool) -> Vec<f32> {
+    let out_dim = bias.len();
+    let mut out = vec![0.0f32; n * out_dim];
+    let threads = if out_dim >= 256 && k >= 256 {
+        std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .min(16)
+            .min(out_dim / 64)
+            .max(1)
+    } else {
+        1
+    };
+    let chunk = out_dim.div_ceil(threads);
+    let parts: Vec<(usize, Vec<f32>)> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(threads);
+        for ti in 0..threads {
+            let o0 = ti * chunk;
+            if o0 >= out_dim {
+                break;
+            }
+            let o1 = (o0 + chunk).min(out_dim);
+            let cols = o1 - o0;
+            handles.push(s.spawn(move || {
+                let mut local = vec![0.0f32; n * cols];
+                for o in o0..o1 {
+                    let row = &w[o * k..(o + 1) * k];
+                    let b = bias[o];
+                    let c = o - o0;
+                    for t in 0..n {
+                        let v = b + dot_f32(row, &x[t * k..(t + 1) * k]);
+                        local[t * cols + c] = if silu { v / (1.0 + (-v).exp()) } else { v };
+                    }
+                }
+                (o0, local)
+            }));
+        }
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    for (o0, local) in parts {
+        let cols = local.len() / n;
+        for t in 0..n {
+            out[t * out_dim + o0..t * out_dim + o0 + cols]
+                .copy_from_slice(&local[t * cols..(t + 1) * cols]);
+        }
+    }
+    out
+}
 
 /// Two-layer SiLU text-to-talker projector (`talker.text_projection`).
 pub(crate) struct TextProjector {
@@ -48,39 +117,68 @@ impl TextProjector {
             tts_eos: Vec::new(),
             tts_pad: Vec::new(),
         };
-        p.tts_bos = p.project_one(cfg.special.tts_bos);
-        p.tts_eos = p.project_one(cfg.special.tts_eos);
-        p.tts_pad = p.project_one(cfg.special.tts_pad);
+        let special = p.project_ids(&[
+            cfg.special.tts_bos,
+            cfg.special.tts_eos,
+            cfg.special.tts_pad,
+        ]);
+        p.tts_bos = special[0..out_dim].to_vec();
+        p.tts_eos = special[out_dim..2 * out_dim].to_vec();
+        p.tts_pad = special[2 * out_dim..3 * out_dim].to_vec();
         Ok(p)
     }
 
-    pub(crate) fn project_one(&self, tok: u32) -> Vec<f32> {
-        let x = self.text_emb.unpack_row(tok as usize);
-        let mut mid = vec![0.0f32; self.mid_dim];
-        for (o, dst) in mid.iter_mut().enumerate() {
-            let row = &self.fc1_w[o * self.in_dim..(o + 1) * self.in_dim];
-            let mut acc = self.fc1_b[o];
-            for (&w, &v) in row.iter().zip(&x) {
-                acc += w * v;
-            }
-            *dst = acc / (1.0 + (-acc).exp());
+    pub(crate) fn project_ids(&self, ids: &[u32]) -> Vec<f32> {
+        let n = ids.len();
+        if n == 0 {
+            return Vec::new();
         }
-        let mut out = vec![0.0f32; self.out_dim];
-        for (o, dst) in out.iter_mut().enumerate() {
-            let row = &self.fc2_w[o * self.mid_dim..(o + 1) * self.mid_dim];
-            let mut acc = self.fc2_b[o];
-            for (&w, &v) in row.iter().zip(&mid) {
-                acc += w * v;
-            }
-            *dst = acc;
+        let mut x = Vec::with_capacity(n * self.in_dim);
+        for &id in ids {
+            x.extend_from_slice(&self.text_emb.unpack_row(id as usize));
         }
-        out
+        let mid = linear_batch(&x, n, self.in_dim, &self.fc1_w, &self.fc1_b, true);
+        linear_batch(&mid, n, self.mid_dim, &self.fc2_w, &self.fc2_b, false)
+    }
+}
+
+/// Deduplicated single-pass lookup of projected text embeddings for a prompt.
+struct ProjectedPool {
+    data: Vec<f32>,
+    index: HashMap<u32, usize>,
+    dim: usize,
+}
+
+impl ProjectedPool {
+    fn build(proj: &TextProjector, groups: &[&[u32]]) -> Self {
+        let mut uniq = Vec::new();
+        let mut index = HashMap::new();
+        for &ids in groups {
+            for &id in ids {
+                index.entry(id).or_insert_with(|| {
+                    let pos = uniq.len();
+                    uniq.push(id);
+                    pos
+                });
+            }
+        }
+        let data = proj.project_ids(&uniq);
+        Self {
+            data,
+            index,
+            dim: proj.out_dim,
+        }
     }
 
-    pub(crate) fn project_ids(&self, ids: &[u32]) -> Vec<f32> {
-        let mut out = Vec::with_capacity(ids.len() * self.out_dim);
+    fn get(&self, id: u32) -> &[f32] {
+        let idx = self.index[&id];
+        &self.data[idx * self.dim..(idx + 1) * self.dim]
+    }
+
+    fn gather(&self, ids: &[u32]) -> Vec<f32> {
+        let mut out = Vec::with_capacity(ids.len() * self.dim);
         for &id in ids {
-            out.extend_from_slice(&self.project_one(id));
+            out.extend_from_slice(self.get(id));
         }
         out
     }
@@ -159,7 +257,13 @@ pub(crate) fn build_prompt(
     codec_seq.push(codec_emb.unpack_row(sp.codec_pad as usize));
     codec_seq.push(codec_emb.unpack_row(sp.codec_bos as usize));
 
-    let mut prefill = proj.project_ids(role_prefix_ids);
+    let ref_slice = match (voice.ref_text_ids, voice.ref_codes) {
+        (Some(r), Some(_)) => r,
+        _ => &[],
+    };
+    let pool = ProjectedPool::build(proj, &[role_prefix_ids, ref_slice, text_ids]);
+
+    let mut prefill = pool.gather(role_prefix_ids);
     let pad_count = codec_seq.len() - 2;
     for row in &codec_seq[..pad_count] {
         prefill.extend_from_slice(&add_vec(&proj.tts_pad, row));
@@ -177,8 +281,8 @@ pub(crate) fn build_prompt(
             )
             .into());
         }
-        let mut all_text = proj.project_ids(ref_ids);
-        all_text.extend_from_slice(&proj.project_ids(text_ids));
+        let mut all_text = pool.gather(ref_ids);
+        all_text.extend_from_slice(&pool.gather(text_ids));
         all_text.extend_from_slice(&proj.tts_eos);
         let text_lens = all_text.len() / h;
 
@@ -223,7 +327,7 @@ pub(crate) fn build_prompt(
             proj.tts_pad.clone()
         }
     } else if voice.non_streaming_mode {
-        let text_embs = proj.project_ids(text_ids);
+        let text_embs = pool.gather(text_ids);
         let n_txt = text_ids.len();
         for t in 0..n_txt {
             prefill.extend_from_slice(&add_vec(&text_embs[t * h..(t + 1) * h], &codec_pad_vec));
@@ -233,13 +337,13 @@ pub(crate) fn build_prompt(
         proj.tts_pad.clone()
     } else {
         let first_txt = if let Some(&first) = text_ids.first() {
-            proj.project_one(first)
+            pool.get(first)
         } else {
-            proj.tts_eos.clone()
+            &proj.tts_eos
         };
-        prefill.extend_from_slice(&add_vec(&first_txt, &codec_bos_vec));
+        prefill.extend_from_slice(&add_vec(first_txt, &codec_bos_vec));
         let mut trail = if text_ids.len() > 1 {
-            proj.project_ids(&text_ids[1..])
+            pool.gather(&text_ids[1..])
         } else {
             Vec::new()
         };
