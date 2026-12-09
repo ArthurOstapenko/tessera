@@ -97,16 +97,10 @@ fn make_dev(
         .zoned(Cluster::mesh(ranks, ZoneKind::Gpu))
 }
 
+const K2: &str = "trellis_k2_mul1";
+
 fn k2_dev(plat: &Platform, ranks: usize, rank: u32) -> Device {
-    make_dev(
-        plat,
-        "trellis_k2_mul1",
-        "trellis_k2_mul1",
-        true,
-        Compute::Bf16,
-        ranks,
-        rank,
-    )
+    make_dev(plat, K2, K2, true, Compute::Bf16, ranks, rank)
 }
 
 fn push_wt(g: &mut Graph, path: &[&str], shape: Vec<DimExpr>) -> NodeId {
@@ -132,10 +126,13 @@ fn build_relu2_graph(s: DecSpec) -> Graph {
         DimExpr::Const(h_v),
         DimExpr::Const(f_v),
     );
-    let x_ty = TensorType::new(vec![r.clone(), h.clone()], DType::F32);
+    let f32t = |d: &[&DimExpr]| {
+        TensorType::new(d.iter().map(|&e| e.clone()).collect::<Vec<_>>(), DType::F32)
+    };
+    let x_ty = f32t(&[&r, &h]);
     let ids_ty = TensorType::new(vec![r.clone(), tk.clone()], DType::U32);
-    let ffn_ty = TensorType::new(vec![r.clone(), tk.clone(), f.clone()], DType::F32);
-    let hid_ty = TensorType::new(vec![r.clone(), tk.clone(), h.clone()], DType::F32);
+    let ffn_ty = f32t(&[&r, &tk, &f]);
+    let hid_ty = f32t(&[&r, &tk, &h]);
     let mut inputs = vec![
         Port {
             role: Role::Logits,
@@ -159,15 +156,12 @@ fn build_relu2_graph(s: DecSpec) -> Graph {
         let sg = push_wt(&mut g, &["signs_in"], vec![h.clone()]);
         x = push_stage(&mut g, Stage::Mul, vec![x, sg], x_ty);
     }
+    let one_ty = f32t(&[&r, &DimExpr::Const(1), &h]);
     let x_rsh = push_node(
         &mut g,
-        Op::View(View::Reshape(GShape(vec![
-            r.clone(),
-            DimExpr::Const(1),
-            h.clone(),
-        ]))),
+        Op::View(View::Reshape(GShape(one_ty.shape.0.clone()))),
         vec![x],
-        TensorType::new(vec![r.clone(), DimExpr::Const(1), h.clone()], DType::F32),
+        one_ty,
     );
     let x_exp = push_node(
         &mut g,
@@ -184,17 +178,9 @@ fn build_relu2_graph(s: DecSpec) -> Graph {
             let w = push_wt(g, names[0], vec![ex.clone(), out_d.clone(), in_d.clone()]);
             let su = push_wt(g, names[1], vec![ex.clone(), in_d.clone()]);
             let sv = push_wt(g, names[2], vec![ex.clone(), out_d.clone()]);
-            let in_ty = TensorType::new(vec![r.clone(), tk.clone(), in_d.clone()], DType::F32);
-            let out_ty = TensorType::new(vec![r.clone(), tk.clone(), out_d.clone()], DType::F32);
-            let wp = push_node(
-                g,
-                Op::Select(Select::Gather),
-                vec![w, ids],
-                TensorType::new(
-                    vec![r.clone(), tk.clone(), out_d.clone(), in_d.clone()],
-                    DType::F32,
-                ),
-            );
+            let (in_ty, out_ty) = (f32t(&[&r, &tk, in_d]), f32t(&[&r, &tk, out_d]));
+            let wp_ty = f32t(&[&r, &tk, out_d, in_d]);
+            let wp = push_node(g, Op::Select(Select::Gather), vec![w, ids], wp_ty);
             let sup = push_node(g, Op::Select(Select::Gather), vec![su, ids], in_ty.clone());
             let svp = push_node(g, Op::Select(Select::Gather), vec![sv, ids], out_ty.clone());
             let sc = push_stage(g, Stage::Mul, vec![src, sup], in_ty.clone());
@@ -221,12 +207,8 @@ fn build_relu2_graph(s: DecSpec) -> Graph {
     }
     if s.tail {
         let en_w = push_wt(&mut g, &["expert_norm"], vec![ex, h.clone()]);
-        let en = push_node(
-            &mut g,
-            Op::Select(Select::Gather),
-            vec![en_w, ids],
-            hid_ty.clone(),
-        );
+        let gather = Op::Select(Select::Gather);
+        let en = push_node(&mut g, gather, vec![en_w, ids], hid_ty.clone());
         let rms = push_stage(&mut g, Stage::Rms { eps: 1e-6 }, vec![cur], hid_ty.clone());
         g.nodes[rms.0 as usize].numerics = Some(Numerics::default());
         let normed = push_stage(&mut g, Stage::Mul, vec![rms, en], hid_ty);
@@ -236,29 +218,21 @@ fn build_relu2_graph(s: DecSpec) -> Graph {
             ty: gty.clone(),
         });
         let gates = push_node(&mut g, Op::Input { entry: 0, port: 2 }, vec![], gty);
-        cur = push_node(
-            &mut g,
-            Op::Mix(1),
-            vec![normed, gates],
-            TensorType::new(vec![r, h], DType::F32),
-        );
+        cur = push_node(&mut g, Op::Mix(1), vec![normed, gates], f32t(&[&r, &h]));
         g.nodes[cur.0 as usize].numerics = Some(Numerics::default());
     }
-    let out_nodes: Vec<NodeId> = if s.extra_reader {
-        vec![cur, relu]
-    } else {
-        vec![cur]
-    };
+    let mut outputs = vec![cur];
+    if s.extra_reader {
+        outputs.push(relu);
+    }
+    let outputs = outputs.into_iter().map(|node| Output {
+        node,
+        role: Role::Logits,
+    });
     g.entries.push(Entry {
         kind: EntryKind::Forward,
         inputs,
-        outputs: out_nodes
-            .into_iter()
-            .map(|node| Output {
-                node,
-                role: Role::Logits,
-            })
-            .collect(),
+        outputs: outputs.collect(),
     });
     g
 }
@@ -322,6 +296,13 @@ fn entry_of<'a>(plan: &'a Plan, name: &str) -> &'a str {
     }
 }
 
+/// Up split-k and the k2 entries of both steps.
+fn assert_dec_k2(plan: &Plan, split_k: usize, [up, dn]: [&str; 2], tag: &str) {
+    assert_eq!(step_of(plan, UP).kernel.sizes()[3], split_k, "{tag}");
+    let want = [up, dn].map(|e| format!("r2c_dec_{e}_k2_mul1"));
+    assert_eq!([entry_of(plan, UP), entry_of(plan, DN)], want, "{tag}");
+}
+
 fn assert_dec_picked(plan: &Plan, grouped: Option<bool>, tag: &str) {
     let ns = names_of(plan);
     assert!(ns.contains(&UP) && ns.contains(&DN), "{tag}: {ns:?}");
@@ -349,64 +330,24 @@ fn dec_ergo_shards() {
     for (pname, plat) in plats {
         for (sname, g, rank) in [("ep-r0", &ep, 0u32), ("ep-r1", &ep, 1)] {
             let dev = k2_dev(&plat, 4, rank);
-            for (rows, grouped, want_sk, want_up, want_dn) in [
-                (
-                    1u64,
-                    false,
-                    3usize,
-                    "r2c_dec_up_k2_mul1",
-                    "r2c_dec_dn1_k2_mul1",
-                ),
-                (2, true, 3, "r2c_dec_up_k2_mul1", "r2c_dec_dn1_k2_mul1"),
-                (4, true, 3, "r2c_dec_up_k2_mul1", "r2c_dec_dn1_k2_mul1"),
-                (8, true, 3, "r2c_dec_up_k2_mul1", "r2c_dec_dn1_k2_mul1"),
-                (32, true, 1, "r2c_dec_up2_k2_mul1", "r2c_dec_dn1_k2_mul1"),
-                (72, true, 1, "r2c_dec_up2_k2_mul1", "r2c_dec_dn2_k2_mul1"),
+            for (rows, grouped, want_sk, want) in [
+                (1u64, false, 3usize, ["up", "dn1"]),
+                (2, true, 3, ["up", "dn1"]),
+                (4, true, 3, ["up", "dn1"]),
+                (8, true, 3, ["up", "dn1"]),
+                (32, true, 1, ["up2", "dn1"]),
+                (72, true, 1, ["up2", "dn2"]),
             ] {
                 let tag = format!("{pname}/{sname}/r={rows}");
                 let plan = lower(g, 0, &[(Rows, rows)], &dev).unwrap();
                 assert_dec_picked(&plan, Some(grouped), &tag);
-                assert_eq!(
-                    entry_of(&plan, "picked_trellis_r2_dec_up"),
-                    want_up,
-                    "{tag}"
-                );
-                assert_eq!(
-                    entry_of(&plan, "picked_trellis_r2_dec_down"),
-                    want_dn,
-                    "{tag}"
-                );
-                let step = |n| plan.steps.iter().find(|s| s.kernel.name() == n).unwrap();
-                assert_eq!(
-                    step("picked_trellis_r2_dec_up").kernel.sizes()[3],
-                    want_sk,
-                    "{tag}"
-                );
+                assert_dec_k2(&plan, want_sk, want, &tag);
                 if matches!(rows, 2 | 4) {
-                    assert_eq!(
-                        step("picked_trellis_r2_pf_group").kernel.sizes()[2],
-                        4,
-                        "{tag}"
-                    );
+                    assert_eq!(step_of(&plan, GRP).kernel.sizes()[2], 4, "{tag}");
                 }
             }
-            for rows in [73u64, 74, 191, 192] {
-                let over_names = names_of(&lower(g, 0, &[(Rows, rows)], &dev).unwrap());
-                assert!(
-                    !over_names.contains(&"picked_trellis_r2_dec_up")
-                        && over_names.contains(&"picked_trellis_r2_pf_up"),
-                    "{pname}/{sname}/r={rows}: {over_names:?}"
-                );
-            }
-            let ex_dev = make_dev(
-                &plat,
-                "trellis_k2_mul1",
-                "trellis_k2_mul1",
-                false,
-                Compute::Exact,
-                4,
-                rank,
-            );
+            assert_over_prefill(g, &dev, &format!("{pname}/{sname}"));
+            let ex_dev = make_dev(&plat, K2, K2, false, Compute::Exact, 4, rank);
             for rows in [1u64, 72] {
                 assert!(
                     !names_of(&lower(g, 0, &[(Rows, rows)], &ex_dev).unwrap())
@@ -430,14 +371,16 @@ fn dec_ergo_shards() {
                 &tag,
             );
         }
-        for rows in [73u64, 74, 191, 192] {
-            let over_names = names_of(&lower(&tp, 0, &[(Rows, rows)], &tp_dev).unwrap());
-            assert!(
-                !over_names.contains(&"picked_trellis_r2_dec_up")
-                    && over_names.contains(&"picked_trellis_r2_pf_up"),
-                "{pname}/tp-r0/r={rows}: {over_names:?}"
-            );
-        }
+        assert_over_prefill(&tp, &tp_dev, &format!("{pname}/tp-r0"));
+    }
+}
+
+/// Rows over the decode cap take the prefill path.
+fn assert_over_prefill(g: &Graph, dev: &Device, tag: &str) {
+    for rows in [73u64, 74, 191, 192] {
+        let ns = names_of(&lower(g, 0, &[(Rows, rows)], dev).unwrap());
+        let ok = !ns.contains(&UP) && ns.contains(&"picked_trellis_r2_pf_up");
+        assert!(ok, "{tag}/r={rows}: {ns:?}");
     }
 }
 
@@ -448,9 +391,8 @@ fn dec_dual_up() {
     // Chunks=12 (ffn=1536) enables dual_up when split_k=1.
     let g12 = build_relu2_graph(DecSpec {
         dims: [64, 8, 2048, 1536],
-        signs: [true, true],
         tail: false,
-        extra_reader: false,
+        ..DecSpec::tiny()
     });
     let mut dual_dev = dev.clone();
     dual_dev
@@ -485,27 +427,22 @@ fn dec_ergo_split_k() {
     let ep = shard4(&build_relu2_graph(DecSpec::ergo()), MoeShard::Ep);
     let dev = k2_dev(&gb10(), 4, 0);
     let cases = [
-        (1u64, 3usize, "r2c_dec_up_k2_mul1", "r2c_dec_dn1_k2_mul1"),
-        (5, 3, "r2c_dec_up_k2_mul1", "r2c_dec_dn1_k2_mul1"),
-        (8, 3, "r2c_dec_up_k2_mul1", "r2c_dec_dn1_k2_mul1"),
-        (9, 3, "r2c_dec_up_k2_mul1", "r2c_dec_dn1_k2_mul1"),
-        (16, 3, "r2c_dec_up_k2_mul1", "r2c_dec_dn1_k2_mul1"),
-        (20, 3, "r2c_dec_up_k2_mul1", "r2c_dec_dn1_k2_mul1"),
-        (24, 3, "r2c_dec_up_k2_mul1", "r2c_dec_dn1_k2_mul1"),
-        (32, 1, "r2c_dec_up2_k2_mul1", "r2c_dec_dn1_k2_mul1"),
-        (40, 1, "r2c_dec_up2_k2_mul1", "r2c_dec_dn1_k2_mul1"),
-        (64, 1, "r2c_dec_up2_k2_mul1", "r2c_dec_dn2_k2_mul1"),
+        (1u64, 3usize, ["up", "dn1"]),
+        (5, 3, ["up", "dn1"]),
+        (8, 3, ["up", "dn1"]),
+        (9, 3, ["up", "dn1"]),
+        (16, 3, ["up", "dn1"]),
+        (20, 3, ["up", "dn1"]),
+        (24, 3, ["up", "dn1"]),
+        (32, 1, ["up2", "dn1"]),
+        (40, 1, ["up2", "dn1"]),
+        (64, 1, ["up2", "dn2"]),
     ];
-    for (rows, want_sk, want_up, want_dn) in cases {
+    for (rows, want_sk, want) in cases {
         let p = lower(&ep, 0, &[(Rows, rows)], &dev).unwrap();
         let tag = format!("gb10/ep-r0/r={rows}");
         assert_dec_picked(&p, Some(rows > 1), &tag);
-        assert_eq!(step_of(&p, UP).kernel.sizes()[3], want_sk, "{tag}");
-        assert_eq!(
-            (entry_of(&p, UP), entry_of(&p, DN)),
-            (want_up, want_dn),
-            "{tag}"
-        );
+        assert_dec_k2(&p, want_sk, want, &tag);
     }
     for (label, dims) in [
         ("blk_per_lt_12", [256, 8, 1024, 4096]),
@@ -526,20 +463,15 @@ fn dec_ergo_split_k() {
 
 #[test]
 fn dec_format_guards() {
-    let plats = [
-        ("gb10", gpu_plat("sm_121", "NVIDIA GB10", 48, 273e9, true)),
-        (
-            "sm89",
-            gpu_plat("sm_89", "NVIDIA sm_89", 128, 1008e9, false),
-        ),
-    ];
+    let sm89 = gpu_plat("sm_89", "NVIDIA sm_89", 128, 1008e9, false);
+    let plats = [("gb10", gb10()), ("sm89", sm89)];
     let forms = [
-        ("trellis_k2_mul1", "trellis_k2_mul1"),
+        (K2, K2),
         ("trellis_k3_mul1", "trellis_k3_mul1"),
         ("trellis_k4_mul1", "trellis_k4_mul1"),
         ("trellis_k3_pmcgx", "trellis_k3_pmcgx"),
         ("trellis_k4_pmcgx", "trellis_k4_pmcgx"),
-        ("trellis_k2_mul1", "trellis_k3_pmcgx"),
+        (K2, "trellis_k3_pmcgx"),
         ("trellis_k1p5_pmcgx", "trellis_k1p5_pmcgx"),
     ];
     for signs in [[true, true], [true, false], [false, true], [false, false]] {
@@ -558,7 +490,7 @@ fn dec_format_guards() {
         }
     }
 
-    let plat = gpu_plat("sm_121", "NVIDIA GB10", 48, 273e9, true);
+    let plat = gb10();
     let g_extra = build_relu2_graph(DecSpec {
         extra_reader: true,
         ..DecSpec::tiny()
@@ -573,8 +505,8 @@ fn dec_format_guards() {
 
     let g = build_relu2_graph(DecSpec::tiny());
     for (uf, df, bf16) in [
-        ("trellis_k2_mul1", "trellis_k2_mul1", false),
-        ("trellis_k2_mul1", "trellis_k2_mul1", true),
+        (K2, K2, false),
+        (K2, K2, true),
         ("trellis_k1p5_pmcgx", "trellis_k1p5_pmcgx", true),
     ] {
         let dev_exact = make_dev(&plat, uf, df, bf16, Compute::Exact, 1, 0);
@@ -601,14 +533,8 @@ fn dec_format_guards() {
     kdev.knobs = kn;
     let kp = lower(&g, 0, &[(Rows, 2)], &kdev).unwrap();
     assert_dec_picked(&kp, Some(true), "knobs");
-    assert_eq!(
-        entry_of(&kp, "picked_trellis_r2_dec_up"),
-        "r2c_dec_up2_k2_mul1"
-    );
-    assert_eq!(
-        entry_of(&kp, "picked_trellis_r2_dec_down"),
-        "r2c_dec_dn2_k2_mul1"
-    );
+    assert_eq!(entry_of(&kp, UP), "r2c_dec_up2_k2_mul1");
+    assert_eq!(entry_of(&kp, DN), "r2c_dec_dn2_k2_mul1");
 }
 
 #[test]
@@ -618,37 +544,15 @@ fn dec_flatten_symbols() {
         "moe_relu2.kernel",
         include_str!("../src/trellis_relu2/decode.cu"),
     );
-    for sym in [
-        "r2c_dec_up_k2_mul1",
-        "r2c_dec_up_k3_mul1",
-        "r2c_dec_up_k4_mul1",
-        "r2c_dec_up_k3_pmcgx",
-        "r2c_dec_up_k4_pmcgx",
-        "r2c_dec_up_gen",
-        "r2c_dec_up_k2_gen",
-        "r2c_dec_up2_k2_mul1",
-        "r2c_dec_up2_k3_mul1",
-        "r2c_dec_up2_k4_mul1",
-        "r2c_dec_up2_k3_pmcgx",
-        "r2c_dec_up2_k4_pmcgx",
-        "r2c_dec_up2_gen",
-        "r2c_dec_up2_k2_gen",
-        "r2c_dec_dn1_k2_mul1",
-        "r2c_dec_dn1_k3_mul1",
-        "r2c_dec_dn1_k4_mul1",
-        "r2c_dec_dn1_k3_pmcgx",
-        "r2c_dec_dn1_k4_pmcgx",
-        "r2c_dec_dn1_gen",
-        "r2c_dec_dn1_k2_gen",
-        "r2c_dec_dn2_k2_mul1",
-        "r2c_dec_dn2_k3_mul1",
-        "r2c_dec_dn2_k4_mul1",
-        "r2c_dec_dn2_k3_pmcgx",
-        "r2c_dec_dn2_k4_pmcgx",
-        "r2c_dec_dn2_gen",
-        "r2c_dec_dn2_k2_gen",
-    ] {
-        assert!(dec.contains(sym), "missing {sym}");
+    let kinds = ["up", "up2", "dn1", "dn2"];
+    let forms = [
+        "k2_mul1", "k3_mul1", "k4_mul1", "k3_pmcgx", "k4_pmcgx", "gen", "k2_gen",
+    ];
+    for sym in kinds
+        .map(|k| forms.map(|f| format!("r2c_dec_{k}_{f}")))
+        .concat()
+    {
+        assert!(dec.contains(&sym), "missing {sym}");
         let legacy = sym.replacen("r2c_", "r2_", 1);
         assert!(
             !dec.contains(&legacy),
@@ -671,12 +575,11 @@ fn dec_cuda_parity() {
     let plat = open(probe_plan, &settings).unwrap().platform();
     let spec = DecSpec {
         dims: [4, 2, 256, 256],
-        signs: [true, true],
         tail: false,
-        extra_reader: false,
+        ..DecSpec::tiny()
     };
     let g = build_relu2_graph(spec);
-    let form = named("trellis_k2_mul1").unwrap();
+    let form = named(K2).unwrap();
     let mut rng = Noise(23);
     let pack = |e: usize, k: usize, n: usize, r: &mut Noise| -> Vec<u8> {
         let raw: Vec<u8> = (0..(e * n * k * 4 / 16))
@@ -694,17 +597,10 @@ fn dec_cuda_parity() {
     let (up_su, up_sv) = (rand(vec![e, h], &mut rng), rand(vec![e, f], &mut rng));
     let dn_p = pack(e, f, h, &mut rng);
     let (dn_su, dn_sv) = (rand(vec![e, f], &mut rng), rand(vec![e, h], &mut rng));
+    let up_w = Tensor::f32(vec![e, f, h], form.unpack_all(&up_p));
+    let dn_w = Tensor::f32(vec![e, h, f], form.unpack_all(&dn_p));
     let sg_out = rand(vec![h], &mut rng);
-    let ref_w = vec![
-        sg_in.clone(),
-        Tensor::f32(vec![e, f, h], form.unpack_all(&up_p)),
-        up_su.clone(),
-        up_sv.clone(),
-        Tensor::f32(vec![e, h, f], form.unpack_all(&dn_p)),
-        dn_su.clone(),
-        dn_sv.clone(),
-        sg_out.clone(),
-    ];
+    let ref_w = vec![sg_in, up_w, up_su, up_sv, dn_w, dn_su, dn_sv, sg_out];
 
     type ParityCase = (usize, bool, &'static [(&'static str, u64)]);
     let cases: &[ParityCase] = &[
@@ -728,15 +624,7 @@ fn dec_cuda_parity() {
         (16, true, &[]),
     ];
     for bf16 in [false, true] {
-        let base_dev = make_dev(
-            &plat,
-            "trellis_k2_mul1",
-            "trellis_k2_mul1",
-            bf16,
-            Compute::Bf16,
-            1,
-            0,
-        );
+        let base_dev = make_dev(&plat, K2, K2, bf16, Compute::Bf16, 1, 0);
         for &(rows, grouped, overrides) in cases {
             let mut dev = base_dev.clone();
             for &(k, v) in overrides {
@@ -749,18 +637,14 @@ fn dec_cuda_parity() {
                 &format!("parity/{bf16}/{rows}/{grouped}"),
             );
             let mut runner = open(plan, &settings).unwrap();
-            runner.load(0, sg_in.view()).unwrap();
-            runner
-                .load_weight(1, &Weight::Packed(form, up_p.clone()))
+            for (i, w) in ref_w.iter().enumerate() {
+                match i {
+                    1 => runner.load_weight(1, &Weight::Packed(form, up_p.clone())),
+                    4 => runner.load_weight(4, &Weight::Packed(form, dn_p.clone())),
+                    _ => runner.load(i as u32, w.view()),
+                }
                 .unwrap();
-            runner.load(2, up_su.view()).unwrap();
-            runner.load(3, up_sv.view()).unwrap();
-            runner
-                .load_weight(4, &Weight::Packed(form, dn_p.clone()))
-                .unwrap();
-            runner.load(5, dn_su.view()).unwrap();
-            runner.load(6, dn_sv.view()).unwrap();
-            runner.load(7, sg_out.view()).unwrap();
+            }
             let x = rand(vec![rows, h], &mut rng);
             let ids_v: Vec<u32> = (0..rows * 2).map(|i| (i % e) as u32).collect();
             let ids = Tensor::u32(vec![rows, 2], ids_v);
@@ -780,33 +664,14 @@ fn dec_cuda_parity() {
 
 #[test]
 fn dec_shard_fallback_zeros() {
-    let base = build_relu2_graph(DecSpec::ergo());
-    let ep = drop_all_reduce(
-        shard_mode(&base, &Parts::even(4), &|_, _, _, _| true, MoeShard::Ep)
-            .unwrap()
-            .graph,
-    );
-    let plat = gpu_plat("sm_121", "NVIDIA GB10", 48, 273e9, true);
-    let mut dev = make_dev(
-        &plat,
-        "trellis_k2_mul1",
-        "trellis_k2_mul1",
-        true,
-        Compute::Bf16,
-        4,
-        0,
-    );
+    let ep = shard4(&build_relu2_graph(DecSpec::ergo()), MoeShard::Ep);
+    let mut dev = k2_dev(&gb10(), 4, 0);
     dev.knobs.set("rms_gather_mix:min_rows", 128).unwrap();
     dev.knobs.set("rms_scale_mix:max_rows", 1).unwrap();
     let plan = lower(&ep, 0, &[(Rows, 16)], &dev).unwrap();
     let ns = names_of(&plan);
     assert!(ns.contains(&"block_rms"), "{ns:?}");
-    let dn = plan
-        .steps
-        .iter()
-        .find(|s| s.kernel.name() == "picked_trellis_r2_dec_down")
-        .unwrap();
-    let launches = dn.launches();
+    let launches = step_of(&plan, DN).launches();
     let Some(Arg::Value(raw)) = launches[0].args.last() else {
         panic!("expected flags value arg");
     };

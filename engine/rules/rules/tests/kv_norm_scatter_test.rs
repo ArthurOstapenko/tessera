@@ -7,7 +7,7 @@ use tessera_graph::DimName::{Context, HeadDim, Heads, KvHeads, Rows, Seqs};
 use tessera_graph::{DType, Dim, DimExpr, Graph, Pairs, Role, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, INT4_FORM, Load as Stored, NVFP4_FORM};
-use tessera_lower::{Compute, Device, Pins, View, lower};
+use tessera_lower::{Compute, Device, Limits, Pins, Platform, View, lower};
 use tessera_run::{Run, open};
 use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, max_abs_diff};
@@ -22,6 +22,30 @@ enum Mode {
     ZeroCenteredPartial { rotary: u64 },
     QkvZeroCenteredPartial { rotary: u64, strided_q: bool },
     QkvMropePartial { rotary: u64, sections: [u32; 3] },
+}
+
+impl Mode {
+    /// Norm weight inputs.
+    fn weights(self) -> usize {
+        match self {
+            Mode::QkvWeighted(_)
+            | Mode::QkvZeroCenteredPartial { .. }
+            | Mode::QkvMropePartial { .. } => 2,
+            Mode::WeightedRms(_) | Mode::ZeroCenteredPartial { .. } => 1,
+            Mode::L2Clip | Mode::BareRms => 0,
+        }
+    }
+
+    /// Q rows hold two head widths.
+    fn wide_q(self) -> bool {
+        matches!(
+            self,
+            Mode::QkvZeroCenteredPartial {
+                strided_q: true,
+                ..
+            } | Mode::QkvMropePartial { .. }
+        )
+    }
 }
 
 fn zc_norm(
@@ -62,12 +86,9 @@ fn scatter_graph(q_heads: u64, heads: u64, dim: u64, window: Option<u64>, mode: 
         Dim::fixed(HeadDim, dim),
         Dim::bounded(Rows, 32),
     ]);
-    let q_dim_expr = match mode {
-        Mode::QkvZeroCenteredPartial {
-            strided_q: true, ..
-        }
-        | Mode::QkvMropePartial { .. } => DimExpr::from(HeadDim) * 2u64,
-        _ => DimExpr::from(HeadDim),
+    let q_dim_expr = match mode.wide_q() {
+        true => DimExpr::from(HeadDim) * 2u64,
+        false => DimExpr::from(HeadDim),
     };
     let q_tok = Port {
         role: Role::Tokens,
@@ -88,13 +109,7 @@ fn scatter_graph(q_heads: u64, heads: u64, dim: u64, window: Option<u64>, mode: 
         ty: TensorType::new([HeadDim], DType::F32),
     };
     let mut ports = vec![q_tok, tok.clone(), tok];
-    let w_n = match mode {
-        Mode::QkvWeighted(_)
-        | Mode::QkvZeroCenteredPartial { .. }
-        | Mode::QkvMropePartial { .. } => 2,
-        Mode::WeightedRms(_) | Mode::ZeroCenteredPartial { .. } => 1,
-        Mode::L2Clip | Mode::BareRms => 0,
-    };
+    let w_n = mode.weights();
     for _ in 0..w_n {
         ports.push(w_port.clone());
     }
@@ -171,6 +186,17 @@ fn scatter_graph(q_heads: u64, heads: u64, dim: u64, window: Option<u64>, mode: 
     m.finish([(Role::Logits, &out)])
 }
 
+/// A mock GPU platform on assumed limits.
+fn gpu(backend: &str, arch: &str, units: usize, bandwidth: f64) -> Platform {
+    let mut p = Platform::assumed(Limits::assumed());
+    (p.backend, p.arch, p.units, p.bandwidth) = (backend.into(), arch.into(), units, bandwidth);
+    p
+}
+
+fn sm_120() -> Platform {
+    gpu("cuda", "sm_120", 170, 1792e9)
+}
+
 struct Case<'a> {
     q_heads: usize,
     heads: usize,
@@ -191,21 +217,12 @@ fn verify_case(case: &Case<'_>, draws: &mut Noise) {
         case.window,
         case.mode,
     );
-    let w_count = match case.mode {
-        Mode::QkvWeighted(_)
-        | Mode::QkvZeroCenteredPartial { .. }
-        | Mode::QkvMropePartial { .. } => 2,
-        Mode::WeightedRms(_) | Mode::ZeroCenteredPartial { .. } => 1,
-        Mode::L2Clip | Mode::BareRms => 0,
+    let q_dim = if case.mode.wide_q() {
+        case.dim * 2
+    } else {
+        case.dim
     };
-    let q_dim = match case.mode {
-        Mode::QkvZeroCenteredPartial {
-            strided_q: true, ..
-        }
-        | Mode::QkvMropePartial { .. } => case.dim * 2,
-        _ => case.dim,
-    };
-    let weights: Vec<Tensor> = (0..w_count)
+    let weights: Vec<Tensor> = (0..case.mode.weights())
         .map(|_| {
             Tensor::f32(
                 vec![case.dim],
@@ -431,17 +448,15 @@ fn kv_partial_rope_matches() {
         sections: [11, 11, 10],
     };
     let g = scatter_graph(16, 2, 256, None, mode);
-    for (be, arch, units, bw, kv, want_f) in [
-        ("cuda", "sm_120", 170, 1792e9, BF16_FORM, "bf16"),
-        ("cuda", "sm_120", 170, 1792e9, NVFP4_FORM, "nvfp4_g16"),
-        ("rocm", "gfx1151", 40, 256e9, INT4_FORM, "int4_g32"),
-        ("rocm", "gfx1151", 40, 256e9, NVFP4_FORM, "nvfp4_g16"),
+    let (cuda, rocm) = (sm_120(), gpu("rocm", "gfx1151", 40, 256e9));
+    for (p, kv, want_f) in [
+        (&cuda, BF16_FORM, "bf16"),
+        (&cuda, NVFP4_FORM, "nvfp4_g16"),
+        (&rocm, INT4_FORM, "int4_g32"),
+        (&rocm, NVFP4_FORM, "nvfp4_g16"),
     ] {
-        let mut p = tessera_lower::Platform::assumed(tessera_lower::Limits::assumed());
-        (p.backend, p.arch, p.limits.lanes, p.units, p.bandwidth) =
-            (be.into(), arch.into(), 32, units, bw);
         let dev = Device::default()
-            .on(p)
+            .on(p.clone())
             .pinned(Pins::all(BF16_FORM).activations(F32_FORM).kept(kv));
         let plan = lower(&g, 0, &[(Context, 32), (Rows, 1)], &dev).unwrap();
         assert!(
@@ -562,11 +577,8 @@ fn qsa_indexer_graph() -> Graph {
 #[test]
 fn qsa_qk_scatter_matches() {
     let g = qsa_indexer_graph();
-    let mut plat = tessera_lower::Platform::assumed(tessera_lower::Limits::assumed());
-    (plat.backend, plat.arch, plat.units, plat.bandwidth) =
-        ("cuda".into(), "sm_120".into(), 170, 1792e9);
     let dev = Device::default()
-        .on(plat)
+        .on(sm_120())
         .pinned(Pins::all(BF16_FORM).activations(F32_FORM).kept(BF16_FORM));
     let has_qk = |p: &tessera_lower::Plan| {
         p.steps

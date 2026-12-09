@@ -32,38 +32,16 @@ fn router_pin_graph() -> Graph {
     let sh_a = [DimExpr::Dim(Rows), DimExpr::Dim(Hidden)];
     let sh_b = [DimExpr::Dim(Rows), DimExpr::Const(2), DimExpr::Const(2)];
     let sum = || Op::Row(Row(vec![Stage::AllReduce]));
-    let num = || Some(Numerics::default());
+    let num = Some(Numerics::default());
+    let (part, rep) = (Placement::Partial, Placement::Replicated);
+    let reshape = Op::View(View::Reshape(Shape(sh_a.to_vec())));
     let nodes = vec![
-        node(
-            Op::Input { entry: 0, port: 0 },
-            &[],
-            &sh_a,
-            Placement::Partial,
-            None,
-        ),
-        node(
-            Op::Input { entry: 0, port: 1 },
-            &[],
-            &sh_b,
-            Placement::Partial,
-            None,
-        ),
-        node(sum(), &[0], &sh_a, Placement::Replicated, num()),
-        node(sum(), &[1], &sh_b, Placement::Replicated, num()),
-        node(
-            Op::View(View::Reshape(Shape(sh_a.to_vec()))),
-            &[3],
-            &sh_a,
-            Placement::Replicated,
-            None,
-        ),
-        node(
-            Op::Row(Row(vec![Stage::Add])),
-            &[2, 4],
-            &sh_a,
-            Placement::Replicated,
-            None,
-        ),
+        node(Op::Input { entry: 0, port: 0 }, &[], &sh_a, part, None),
+        node(Op::Input { entry: 0, port: 1 }, &[], &sh_b, part, None),
+        node(sum(), &[0], &sh_a, rep, num),
+        node(sum(), &[1], &sh_b, rep, num),
+        node(reshape, &[3], &sh_a, rep, None),
+        node(Op::Row(Row(vec![Stage::Add])), &[2, 4], &sh_a, rep, None),
     ];
     let inputs = [nodes[0].ty.clone(), nodes[1].ty.clone()]
         .into_iter()

@@ -13,10 +13,8 @@ use tessera_testkit::graphs::{RmsMix, rms_mix};
 use tessera_testkit::{Noise, max_abs_diff};
 use tessera_trace::{EntryKind, Model, Port, Role};
 
-fn draw(shape: Vec<usize>, noise: &mut Noise) -> Tensor {
-    let data = (0..shape.iter().product()).map(|_| noise.draw()).collect();
-    Tensor::f32(shape, data)
-}
+/// A pinned form and its parity bound.
+type Form = (&'static dyn tessera_lower::form::Load, f32);
 
 /// Weight 0 of `g` split along axis 0.
 fn split(g: &Graph) -> Graph {
@@ -49,15 +47,15 @@ fn run_ep_mix(
     seed: u64,
     ids: Vec<u32>,
     knob: Option<&str>,
-    forms: &[(&'static dyn tessera_lower::form::Load, f32)],
+    forms: &[Form],
     check: impl Fn(&tessera_lower::Plan, u32),
 ) {
     let (base, sharded) = mix_graphs(topk, experts, width);
     let mut noise = Noise(seed);
-    let x_t = draw(vec![rows, topk, width], &mut noise);
+    let x_t = noise.tensor(vec![rows, topk, width]);
     let id_t = Tensor::u32(vec![rows, topk], ids);
-    let w_t = draw(vec![rows, topk], &mut noise);
-    let tbl_t = draw(vec![experts, width], &mut noise);
+    let w_t = noise.tensor(vec![rows, topk]);
+    let tbl_t = noise.tensor(vec![experts, width]);
     let want = run(
         &base,
         std::slice::from_ref(&tbl_t),
@@ -104,9 +102,8 @@ fn run_ep_mix(
 fn rms_mix_ep_sharded() {
     // Covers all-unowned row 0 and single-rank row 1.
     let ids = vec![4, 7, 9, 14, 8, 9, 10, 11, 0, 5, 10, 15, 1, 2, 12, 13];
-    let both: &[(&'static dyn tessera_lower::form::Load, f32)] =
-        &[(F32_FORM, 1e-5), (BF16_FORM, 3e-2)];
-    let f32_only: &[(&'static dyn tessera_lower::form::Load, f32)] = &[(F32_FORM, 1e-5)];
+    let both: &[Form] = &[(F32_FORM, 1e-5), (BF16_FORM, 3e-2)];
+    let f32_only: &[Form] = &[(F32_FORM, 1e-5)];
     for (knob, want_step, forms) in [
         (None, "rms_gather_mix", both),
         (
@@ -158,7 +155,7 @@ fn gather_split_matches() {
     let tbl = m.weight(&seg, TensorType::new([Experts, Hidden], DType::F32));
     let base = m.finish([(Role::Logits, &tbl.gather(&ids))]);
     let sharded = split(&base);
-    let w_t = draw(vec![experts, width], &mut noise);
+    let w_t = noise.tensor(vec![experts, width]);
     let id_vals: Vec<u32> = (0..rows)
         .map(|r| if r + 1 == rows { experts + 1 } else { (r * 3 + 2) % experts } as u32)
         .collect();
@@ -195,8 +192,7 @@ fn gather_split_matches() {
 fn rms_scale_fuses_gather() {
     // Row 0 skips rank 0, row 1 hits all ranks.
     let ids = vec![4, 5, 6, 7, 8, 9, 12, 15, 0, 1, 5, 6, 9, 10, 13, 14];
-    let both: &[(&'static dyn tessera_lower::form::Load, f32)] =
-        &[(F32_FORM, 1e-5), (BF16_FORM, 3e-2)];
+    let both: &[Form] = &[(F32_FORM, 1e-5), (BF16_FORM, 3e-2)];
     run_ep_mix([2, 8, 16, 64], 91, ids, None, both, |plan, _| {
         let names: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
         assert!(names.contains(&"rms_mix_scales") && names.contains(&"rms_scale_mix"));
