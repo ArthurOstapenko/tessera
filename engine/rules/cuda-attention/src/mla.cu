@@ -107,9 +107,9 @@ static __device__ __forceinline__ void attn_pv_tile(float o[NT][4], const u32 p1
 }
 
 struct alignas(16) mla_smem {
-    u16 kv[2][16][584];
+    u16 kv[2][16][576];
     float red[4][16][32];
-    u32 p16[16][16];
+    u32 p16[16][20];
     float m[16], l[16], corr[16];
     u32 stop, valid_mask;
 };
@@ -127,12 +127,6 @@ static __device__ __forceinline__ void mla_prefetch_fp8(const u8* kv, const u8* 
     } else {
         p[0] = p[1] = p[2] = make_uint4(0u, 0u, 0u, 0u);
     }
-}
-
-static __device__ __forceinline__ void mla_unpack_fp8_row(const uint4 p[3], u32 l16, u32* dst32) {
-    attn_unpack_fp8(p[0], dst32 + l16 * 8u);
-    attn_unpack_fp8(p[1], dst32 + (l16 + 16u) * 8u);
-    if (l16 < 4u) attn_unpack_fp8(p[2], dst32 + (l16 + 32u) * 8u);
 }
 
 struct mla_pref_state {
@@ -160,24 +154,28 @@ static __device__ __forceinline__ void mla_prefetch_row(const u8* kv, const u8* 
 }
 
 template <u32 KV_FMT>
-static __device__ __forceinline__ void mla_unpack_row(const mla_pref_state& s, u32 l16,
+static __device__ __forceinline__ void mla_unpack_row(const mla_pref_state& s, u32 l16, u32 tk,
                                                       u32* dst32) {
+    u32 r7 = tk & 7u;
     if constexpr (KV_FMT == 0u) {
-        mla_unpack_fp8_row(s.p, l16, dst32);
+        attn_unpack_fp8_swz(s.p[0], dst32, l16 * 2u, r7);
+        attn_unpack_fp8_swz(s.p[1], dst32, (l16 + 16u) * 2u, r7);
+        if (l16 < 4u) attn_unpack_fp8_swz(s.p[2], dst32, (l16 + 32u) * 2u, r7);
     } else {
         float sc = attn_f16_to_f32(s.scale);
-        u32* d = dst32 + l16 * 16u;
-        attn_unpack_int4_word(s.p[0].x, sc, d);
-        attn_unpack_int4_word(s.p[0].y, sc, d + 4u);
-        attn_unpack_int4_word(s.p[0].z, sc, d + 8u);
-        attn_unpack_int4_word(s.p[0].w, sc, d + 12u);
-        if (l16 < 8u) *reinterpret_cast<uint4*>(dst32 + 256u + l16 * 4u) = s.p[1];
+        u32 q0 = l16 * 4u;
+        attn_unpack_int4_word(s.p[0].x, sc, dst32 + ((q0 ^ r7) << 2u));
+        attn_unpack_int4_word(s.p[0].y, sc, dst32 + (((q0 + 1u) ^ r7) << 2u));
+        attn_unpack_int4_word(s.p[0].z, sc, dst32 + (((q0 + 2u) ^ r7) << 2u));
+        attn_unpack_int4_word(s.p[0].w, sc, dst32 + (((q0 + 3u) ^ r7) << 2u));
+        if (l16 < 8u) *reinterpret_cast<uint4*>(dst32 + (((64u + l16) ^ r7) << 2u)) = s.p[1];
     }
 }
 
 static __device__ __forceinline__ void mla_stage_f32(const float* kv, const float* kv_host,
                                                      const void* stage_kv, const u32* pt, u32 slot,
-                                                     u32 j, u32 ctx, u32 sh, u32 l16, u32* dst32) {
+                                                     u32 j, u32 ctx, u32 sh, u32 l16, u32 tk, u32* dst32) {
+    u32 r7 = tk & 7u;
     bool is_host = false;
     const float* rf = (j != 0xFFFFFFFFu)
         ? reinterpret_cast<const float*>(kv_row_ptr(kv, kv_host, stage_kv, pt, slot, j, ctx, sh, 576ull * 4ull, is_host))
@@ -188,18 +186,7 @@ static __device__ __forceinline__ void mla_stage_f32(const float* kv, const floa
             float4 r = *reinterpret_cast<const float4*>(rf + u64(q4) * 4ull);
             o2 = make_uint2(mma::f32x2_to_f16x2(r.x, r.y), mma::f32x2_to_f16x2(r.z, r.w));
         }
-        *reinterpret_cast<uint2*>(dst32 + q4 * 2u) = o2;
-    }
-}
-
-template <bool USE_BF16>
-static __device__ __forceinline__ void mla_qk_half(
-    const u16 (*kv)[584], const u32 q_reg[9][4], u32 krow, u32 kcol, u32 wl, float s0[4]) {
-#pragma unroll
-    for (u32 s = 0u; s < 9u; s++) {
-        u32 b0[2];
-        attn_ldm_x2(b0, &kv[krow][(wl * 9u + s) * 16u + kcol]);
-        attn_mma<USE_BF16>(s0, q_reg[s], b0);
+        *reinterpret_cast<uint2*>(dst32 + (((q4 >> 1u) ^ r7) << 2u) + ((q4 & 1u) << 1u)) = o2;
     }
 }
 
@@ -225,14 +212,14 @@ static __device__ __forceinline__ void mla_attend_body(const mla_args& a, mla_sm
     const float* kv_f32 = static_cast<const float*>(a.kv);
     const float* kv_host_f32 = static_cast<const float*>(a.kv_host);
     u32 tk = tid >> 4u, l16 = tid & 15u, d_base = warp * (NT * 8u);
-    u32 krow = wg * 8u + (lane & 7u), kcol = ((lane >> 3u) & 1u) * 8u;
-    u32 vrow = lane & 15u, vcol = (lane >> 4u) << 3u;
+    u32 krow = wg * 8u + (lane & 7u), kcol8 = (lane >> 3u) & 1u;
+    u32 vrow = lane & 15u, vcol8 = lane >> 4u;
     u32 cb = wg * 8u, h = tid >> 4u, c = tid & 15u;
     constexpr bool USE_PREF = (KV_FMT == 0u || KV_FMT == 3u);
     mla_pref_state pref;
     u32 j0_init = mla_pick_id(a.ids, st.ids, row, a.picks, a.from_list, from, to, p_begin + tk, p_end);
     if constexpr (KV_FMT == 1u) {
-        mla_stage_bf16<16u>(kv_u16, kv_host_u16, st.kv, a.page_table, slot, j0_init, a.context, a.page_shift, l16, sm.kv[0][tk]);
+        mla_stage_bf16<16u, 576u, true>(kv_u16, kv_host_u16, st.kv, a.page_table, slot, j0_init, a.context, a.page_shift, l16, sm.kv[0][tk], tk & 7u);
         attn_cp_commit();
     } else if constexpr (USE_PREF) {
         mla_prefetch_row<KV_FMT>(kv_u8, kv_host_u8, st.kv, a.page_table, slot, j0_init, a.context, a.page_shift, l16, pref);
@@ -240,33 +227,34 @@ static __device__ __forceinline__ void mla_attend_body(const mla_args& a, mla_sm
     for (u32 p0 = p_begin; p0 < p_end; p0 += 32u) {
         bool has_hi = (p0 + 16u < p_end), has_next = (p0 + 32u < p_end);
         u32 j1 = has_hi ? mla_pick_id(a.ids, st.ids, row, a.picks, a.from_list, from, to, p0 + 16u + tk, p_end) : 0xFFFFFFFFu;
-        mla_set_mask(a.ids, st.ids, row, a.picks, a.from_list, from, to, p0, p_end, tid, &sm.valid_mask);
+        if (a.from_list != 0u) mla_set_mask(a.ids, st.ids, row, a.picks, a.from_list, from, to, p0, p_end, tid, &sm.valid_mask);
         float s0[4] = {0.f, 0.f, 0.f, 0.f}, s1[4] = {0.f, 0.f, 0.f, 0.f};
         if constexpr (KV_FMT == 1u) {
             if (has_hi) {
-                mla_stage_bf16<16u>(kv_u16, kv_host_u16, st.kv, a.page_table, slot, j1, a.context, a.page_shift, l16, sm.kv[1][tk]);
+                mla_stage_bf16<16u, 576u, true>(kv_u16, kv_host_u16, st.kv, a.page_table, slot, j1, a.context, a.page_shift, l16, sm.kv[1][tk], tk & 7u);
                 attn_cp_commit();
                 attn_cp_wait1();
             } else {
                 attn_cp_wait0();
             }
         } else if constexpr (USE_PREF) {
-            mla_unpack_row<KV_FMT>(pref, l16, reinterpret_cast<u32*>(sm.kv[0][tk]));
+            mla_unpack_row<KV_FMT>(pref, l16, tk, reinterpret_cast<u32*>(sm.kv[0][tk]));
             if (has_hi) mla_prefetch_row<KV_FMT>(kv_u8, kv_host_u8, st.kv, a.page_table, slot, j1, a.context, a.page_shift, l16, pref);
         } else {
             u32 j0 = mla_pick_id(a.ids, st.ids, row, a.picks, a.from_list, from, to, p0 + tk, p_end);
-            mla_stage_f32(kv_f32, kv_host_f32, st.kv, a.page_table, slot, j0, a.context, a.page_shift, l16, reinterpret_cast<u32*>(sm.kv[0][tk]));
-            if (has_hi) mla_stage_f32(kv_f32, kv_host_f32, st.kv, a.page_table, slot, j1, a.context, a.page_shift, l16, reinterpret_cast<u32*>(sm.kv[1][tk]));
+            mla_stage_f32(kv_f32, kv_host_f32, st.kv, a.page_table, slot, j0, a.context, a.page_shift, l16, tk, reinterpret_cast<u32*>(sm.kv[0][tk]));
+            if (has_hi) mla_stage_f32(kv_f32, kv_host_f32, st.kv, a.page_table, slot, j1, a.context, a.page_shift, l16, tk, reinterpret_cast<u32*>(sm.kv[1][tk]));
         }
         prim::block_sync();
-        u32 vmask = sm.valid_mask;
+        u32 vmask = (a.from_list != 0u) ? sm.valid_mask
+            : ((p0 + 32u <= p_end) ? 0xFFFFFFFFu : ((1u << (p_end - p0)) - 1u));
         if (vmask == 0u) {
             if constexpr (KV_FMT == 1u) { if (has_hi) attn_cp_wait0(); }
             if (has_next) {
                 u32 nj0 = mla_pick_id(a.ids, st.ids, row, a.picks, a.from_list, from, to, p0 + 32u + tk, p_end);
                 if constexpr (KV_FMT == 1u) {
                     prim::block_sync();
-                    mla_stage_bf16<16u>(kv_u16, kv_host_u16, st.kv, a.page_table, slot, nj0, a.context, a.page_shift, l16, sm.kv[0][tk]);
+                    mla_stage_bf16<16u, 576u, true>(kv_u16, kv_host_u16, st.kv, a.page_table, slot, nj0, a.context, a.page_shift, l16, sm.kv[0][tk], tk & 7u);
                     attn_cp_commit();
                 } else {
                     if constexpr (USE_PREF) mla_prefetch_row<KV_FMT>(kv_u8, kv_host_u8, st.kv, a.page_table, slot, nj0, a.context, a.page_shift, l16, pref);
@@ -275,16 +263,16 @@ static __device__ __forceinline__ void mla_attend_body(const mla_args& a, mla_sm
             }
             continue;
         }
-        if ((vmask & 0xFFFFu) != 0u) mla_qk_half<USE_BF16>(sm.kv[0], q_reg, krow, kcol, wl, s0);
+        if ((vmask & 0xFFFFu) != 0u) mla_qk_half_swz<USE_BF16>(sm.kv[0], q_reg, krow, kcol8, wl, s0);
         if (has_hi) {
             if constexpr (KV_FMT == 1u) {
                 attn_cp_wait0();
                 prim::block_sync();
             } else if constexpr (USE_PREF) {
-                mla_unpack_row<KV_FMT>(pref, l16, reinterpret_cast<u32*>(sm.kv[1][tk]));
+                mla_unpack_row<KV_FMT>(pref, l16, tk, reinterpret_cast<u32*>(sm.kv[1][tk]));
                 prim::block_sync();
             }
-            if ((vmask >> 16u) != 0u) mla_qk_half<USE_BF16>(sm.kv[1], q_reg, krow, kcol, wl, s1);
+            if ((vmask >> 16u) != 0u) mla_qk_half_swz<USE_BF16>(sm.kv[1], q_reg, krow, kcol8, wl, s1);
         }
         if constexpr (USE_PREF) {
             if (has_next) {
@@ -292,20 +280,22 @@ static __device__ __forceinline__ void mla_attend_body(const mla_args& a, mla_sm
                 mla_prefetch_row<KV_FMT>(kv_u8, kv_host_u8, st.kv, a.page_table, slot, nj0, a.context, a.page_shift, l16, pref);
             }
         }
-        *reinterpret_cast<float2*>(&sm.red[wl][g][cb + t * 2u]) = make_float2(s0[0], s0[1]);
-        *reinterpret_cast<float2*>(&sm.red[wl][g + 8u][cb + t * 2u]) = make_float2(s0[2], s0[3]);
+        u32 rsw_g = mla_red_swz(g), rc0 = (cb + t * 2u) ^ rsw_g, rc1 = (16u + cb + t * 2u) ^ rsw_g;
+        *reinterpret_cast<float2*>(&sm.red[wl][g][rc0]) = make_float2(s0[0], s0[1]);
+        *reinterpret_cast<float2*>(&sm.red[wl][g + 8u][rc0]) = make_float2(s0[2], s0[3]);
         if (has_hi) {
-            *reinterpret_cast<float2*>(&sm.red[wl][g][16u + cb + t * 2u]) = make_float2(s1[0], s1[1]);
-            *reinterpret_cast<float2*>(&sm.red[wl][g + 8u][16u + cb + t * 2u]) = make_float2(s1[2], s1[3]);
+            *reinterpret_cast<float2*>(&sm.red[wl][g][rc1]) = make_float2(s1[0], s1[1]);
+            *reinterpret_cast<float2*>(&sm.red[wl][g + 8u][rc1]) = make_float2(s1[2], s1[3]);
         }
         prim::block_sync();
         bool ok0 = ((vmask >> c) & 1u) != 0u;
         bool ok1 = ((vmask >> (c + 16u)) & 1u) != 0u;
+        u32 rsw_h = mla_red_swz(h), sc0 = c ^ rsw_h, sc1 = (c + 16u) ^ rsw_h;
         float v0 = ok0
-            ? (sm.red[0][h][c] + sm.red[1][h][c] + sm.red[2][h][c] + sm.red[3][h][c]) * a.scale
+            ? (sm.red[0][h][sc0] + sm.red[1][h][sc0] + sm.red[2][h][sc0] + sm.red[3][h][sc0]) * a.scale
             : attn_neg_inf();
         float v1 = ok1
-            ? (sm.red[0][h][c + 16u] + sm.red[1][h][c + 16u] + sm.red[2][h][c + 16u] + sm.red[3][h][c + 16u]) * a.scale
+            ? (sm.red[0][h][sc1] + sm.red[1][h][sc1] + sm.red[2][h][sc1] + sm.red[3][h][sc1]) * a.scale
             : attn_neg_inf();
         float tmax = fmaxf(v0, v1);
         tmax = fmaxf(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, 1u));
@@ -330,16 +320,16 @@ static __device__ __forceinline__ void mla_attend_body(const mla_args& a, mla_sm
         if (c == 0u) { sm.m[h] = nm; sm.l[h] = ol * cv + ps; sm.corr[h] = cv; }
         prim::block_sync();
         mla_rescale<NT>(o, sm.corr, g);
-        if ((vmask & 0xFFFFu) != 0u) mla_pv_half<USE_BF16, NT>(sm.kv[0], sm.p16, 0u, d_base, vrow, vcol, g, t, o);
+        if ((vmask & 0xFFFFu) != 0u) mla_pv_half<USE_BF16, NT, 576u, 20u, true>(sm.kv[0], sm.p16, 0u, d_base, vrow, vcol8, g, t, o);
         if constexpr (KV_FMT == 1u) {
             if (has_next) {
                 prim::block_sync();
                 u32 nj0 = mla_pick_id(a.ids, st.ids, row, a.picks, a.from_list, from, to, p0 + 32u + tk, p_end);
-                mla_stage_bf16<16u>(kv_u16, kv_host_u16, st.kv, a.page_table, slot, nj0, a.context, a.page_shift, l16, sm.kv[0][tk]);
+                mla_stage_bf16<16u, 576u, true>(kv_u16, kv_host_u16, st.kv, a.page_table, slot, nj0, a.context, a.page_shift, l16, sm.kv[0][tk], tk & 7u);
                 attn_cp_commit();
             }
         }
-        if ((vmask >> 16u) != 0u) mla_pv_half<USE_BF16, NT>(sm.kv[1], sm.p16, 8u, d_base, vrow, vcol, g, t, o);
+        if ((vmask >> 16u) != 0u) mla_pv_half<USE_BF16, NT, 576u, 20u, true>(sm.kv[1], sm.p16, 8u, d_base, vrow, vcol8, g, t, o);
         if (has_next) prim::block_sync();
     }
     u32 nh = (h0 + 16u <= a.heads) ? 16u : (a.heads - h0);

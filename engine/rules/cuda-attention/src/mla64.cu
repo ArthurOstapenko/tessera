@@ -11,13 +11,13 @@
 
 struct alignas(16) mla64_smem {
     u16 kv[2][16][584];
-    float red[4][4][16][36];
-    u32 p16[4][16][16];
+    float red[4][4][16][32];
+    u32 p16[4][16][20];
     float m[64], l[64], corr[64];
     u32 stop, valid_mask, from, to;
 };
 
-static_assert(sizeof(mla64_smem) == 79120u, "mla64_smem size mismatch");
+static_assert(sizeof(mla64_smem) == 76048u, "mla64_smem size mismatch");
 
 static __device__ __forceinline__ void mla64_pack_f32(float4 v, u32* dst) {
     *reinterpret_cast<uint2*>(dst) = make_uint2(
@@ -144,7 +144,7 @@ static __device__ __forceinline__ void mla64_stage_int4(
 
 template <bool USE_BF16, u32 K_DIM = 576u>
 static __device__ __forceinline__ void mla64_qk_half(
-    const u16 (*kv)[584], const u32 q_reg[K_DIM >> 6u][4], float red[16][36], u32 c_off,
+    const u16 (*kv)[584], const u32 q_reg[K_DIM >> 6u][4], float red[16][32], u32 c_off,
     u32 wl, u32 krow, u32 kcol, u32 g, u32 t) {
     constexpr u32 K_STEPS = K_DIM >> 6u;
     float s0[4] = {0.f, 0.f, 0.f, 0.f}, s1[4] = {0.f, 0.f, 0.f, 0.f};
@@ -156,22 +156,24 @@ static __device__ __forceinline__ void mla64_qk_half(
         attn_mma<USE_BF16>(s0, q_reg[s], a0);
         attn_mma<USE_BF16>(s1, q_reg[s], a1);
     }
-    *reinterpret_cast<float2*>(&red[g][c_off + t * 2u]) = make_float2(s0[0], s0[1]);
-    *reinterpret_cast<float2*>(&red[g + 8u][c_off + t * 2u]) = make_float2(s0[2], s0[3]);
-    *reinterpret_cast<float2*>(&red[g][c_off + 8u + t * 2u]) = make_float2(s1[0], s1[1]);
-    *reinterpret_cast<float2*>(&red[g + 8u][c_off + 8u + t * 2u]) = make_float2(s1[2], s1[3]);
+    u32 rsw = mla_red_swz(g), o0 = (c_off + t * 2u) ^ rsw, o1 = (c_off + 8u + t * 2u) ^ rsw;
+    *reinterpret_cast<float2*>(&red[g][o0]) = make_float2(s0[0], s0[1]);
+    *reinterpret_cast<float2*>(&red[g + 8u][o0]) = make_float2(s0[2], s0[3]);
+    *reinterpret_cast<float2*>(&red[g][o1]) = make_float2(s1[0], s1[1]);
+    *reinterpret_cast<float2*>(&red[g + 8u][o1]) = make_float2(s1[2], s1[3]);
 }
 
 template <bool USE_BF16>
 static __device__ __forceinline__ void mla64_softmax(
     mla64_smem& sm, u32 vmask, float scale, u32 tid) {
     u32 sh = tid >> 3u, sc_pair = tid & 7u, shg = sh >> 4u, shl = sh & 15u, c0 = sc_pair << 1u;
-    float2 sum0 = *reinterpret_cast<const float2*>(&sm.red[shg][0][shl][c0]);
-    float2 sum1 = *reinterpret_cast<const float2*>(&sm.red[shg][0][shl][c0 + 16u]);
+    u32 rsw = mla_red_swz(shl), sc0 = c0 ^ rsw, sc1 = (c0 + 16u) ^ rsw;
+    float2 sum0 = *reinterpret_cast<const float2*>(&sm.red[shg][0][shl][sc0]);
+    float2 sum1 = *reinterpret_cast<const float2*>(&sm.red[shg][0][shl][sc1]);
 #pragma unroll
     for (u32 w = 1u; w < 4u; w++) {
-        float2 t0 = *reinterpret_cast<const float2*>(&sm.red[shg][w][shl][c0]);
-        float2 t1 = *reinterpret_cast<const float2*>(&sm.red[shg][w][shl][c0 + 16u]);
+        float2 t0 = *reinterpret_cast<const float2*>(&sm.red[shg][w][shl][sc0]);
+        float2 t1 = *reinterpret_cast<const float2*>(&sm.red[shg][w][shl][sc1]);
         sum0.x += t0.x; sum0.y += t0.y;
         sum1.x += t1.x; sum1.y += t1.y;
     }
@@ -293,7 +295,7 @@ static __device__ __forceinline__ void mla64_attend_body(const mla_args& a, mla6
         prim::block_sync();
         mla_rescale<NT>(o, sm.corr + (hg << 4u), g);
         if ((vmask & 0xFFFFu) != 0u)
-            mla_pv_half<USE_BF16, NT>(sm.kv[0], sm.p16[hg], 0u, d_base, krow, kcol, g, t, o);
+            mla_pv_half<USE_BF16, NT, 584u, 20u, false>(sm.kv[0], sm.p16[hg], 0u, d_base, krow, kcol, g, t, o);
         if constexpr (KV_FMT == 1u) {
             if (has_next) {
                 prim::block_sync();
@@ -304,7 +306,7 @@ static __device__ __forceinline__ void mla64_attend_body(const mla_args& a, mla6
             }
         }
         if ((vmask >> 16u) != 0u)
-            mla_pv_half<USE_BF16, NT>(sm.kv[1], sm.p16[hg], 8u, d_base, krow, kcol, g, t, o);
+            mla_pv_half<USE_BF16, NT, 584u, 20u, false>(sm.kv[1], sm.p16[hg], 8u, d_base, krow, kcol, g, t, o);
         if (has_next) prim::block_sync();
     }
     u32 h0 = (blockIdx.y % (a.heads >> 6u)) << 6u;

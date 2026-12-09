@@ -23,6 +23,20 @@ static __device__ __forceinline__ u32 attn_e4m3_f16x2(u16 q) {
     return mma::e4m3x2_to_f16x2(q);
 }
 
+static __device__ __forceinline__ u32 mla_red_swz(u32 h) {
+    return ((h & 1u) << 4u) | ((h & 2u) << 2u);
+}
+
+static __device__ __forceinline__ void attn_unpack_fp8_swz(
+    uint4 r, u32* row32, u32 q8_even, u32 r7) {
+    *reinterpret_cast<uint4*>(row32 + ((q8_even ^ r7) << 2u)) = make_uint4(
+        attn_e4m3_f16x2(u16(r.x)), attn_e4m3_f16x2(u16(r.x >> 16)),
+        attn_e4m3_f16x2(u16(r.y)), attn_e4m3_f16x2(u16(r.y >> 16)));
+    *reinterpret_cast<uint4*>(row32 + (((q8_even + 1u) ^ r7) << 2u)) = make_uint4(
+        attn_e4m3_f16x2(u16(r.z)), attn_e4m3_f16x2(u16(r.z >> 16)),
+        attn_e4m3_f16x2(u16(r.w)), attn_e4m3_f16x2(u16(r.w >> 16)));
+}
+
 static __device__ __forceinline__ void attn_unpack_fp8(uint4 r, u32* d) {
     *reinterpret_cast<uint4*>(d) = make_uint4(
         attn_e4m3_f16x2(u16(r.x)), attn_e4m3_f16x2(u16(r.x >> 16)),
@@ -129,6 +143,19 @@ static __device__ __forceinline__ void attn_store_empty(
         mma::store_y(part, ob + WIDTH, m);
         mma::store_y(part, ob + WIDTH + 1u, l);
     }
+}
+
+static __device__ __forceinline__ void attn_ldm_x2_s(u32 d[2], u32 addr) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];"
+                 : "=r"(d[0]), "=r"(d[1]) : "r"(addr));
+}
+static __device__ __forceinline__ void attn_ldm_x2_ts(u32 d[2], u32 addr) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];"
+                 : "=r"(d[0]), "=r"(d[1]) : "r"(addr));
+}
+static __device__ __forceinline__ void attn_ldm_x4_ts(u32 d[4], u32 addr) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]) : "r"(addr));
 }
 
 static __device__ __forceinline__ void attn_ldm_x2(u32 d[2], const void* s) {
@@ -246,10 +273,10 @@ static __device__ __forceinline__ mla_stage mla_stage_for(const mla_args& a) {
     return {nullptr, nullptr};
 }
 
-template <u32 STEP, u32 K_DIM = 576u>
+template <u32 STEP, u32 K_DIM = 576u, bool SWZ = false>
 static __device__ __forceinline__ void mla_stage_bf16(
     const u16* kv, const u16* kv_host, const void* stage_kv, const u32* pt, u32 slot, u32 j,
-    u32 ctx, u32 sh, u32 lane, u16* dst) {
+    u32 ctx, u32 sh, u32 lane, u16* dst, u32 r7 = 0u) {
     constexpr u32 Q8 = K_DIM >> 3u;
     bool is_host = false;
     const u16* row_p = (j != 0xFFFFFFFFu)
@@ -257,13 +284,17 @@ static __device__ __forceinline__ void mla_stage_bf16(
         : kv;
     if (is_host) {
 #pragma unroll
-        for (u32 q8 = lane; q8 < Q8; q8 += STEP)
-            *reinterpret_cast<uint4*>(dst + q8 * 8u) = *reinterpret_cast<const uint4*>(row_p + u64(q8) * 8ull);
+        for (u32 q8 = lane; q8 < Q8; q8 += STEP) {
+            u32 col = SWZ ? ((q8 ^ r7) << 3u) : (q8 << 3u);
+            *reinterpret_cast<uint4*>(dst + col) = *reinterpret_cast<const uint4*>(row_p + u64(q8) * 8ull);
+        }
     } else {
         u32 bytes = (j != 0xFFFFFFFFu) ? 16u : 0u;
 #pragma unroll
-        for (u32 q8 = lane; q8 < Q8; q8 += STEP)
-            attn_cp_async16(dst + q8 * 8u, row_p + u64(q8) * 8ull, bytes);
+        for (u32 q8 = lane; q8 < Q8; q8 += STEP) {
+            u32 col = SWZ ? ((q8 ^ r7) << 3u) : (q8 << 3u);
+            attn_cp_async16(dst + col, row_p + u64(q8) * 8ull, bytes);
+        }
     }
 }
 
@@ -353,23 +384,43 @@ static __device__ __forceinline__ void mla_rescale(float o[NT][4], const float* 
     }
 }
 
-template <bool USE_BF16, u32 NT>
+template <bool USE_BF16>
+static __device__ __forceinline__ void mla_qk_half_swz(
+    const u16 (*kv)[576], const u32 q_reg[9][4], u32 krow, u32 kcol8, u32 wl, float s0[4]) {
+    u32 base = u32(__cvta_generic_to_shared(&kv[krow][0])), q0 = wl * 18u + kcol8, r7 = krow & 7u;
+#pragma unroll
+    for (u32 k = 0u; k < 4u; k++) {
+        u32 addr = base + (((q0 + (k << 1u)) ^ r7) << 4u);
+        u32 b0[2], b1[2];
+        attn_ldm_x2_s(b0, addr);
+        attn_mma<USE_BF16>(s0, q_reg[k], b0);
+        attn_ldm_x2_s(b1, addr + 128u);
+        attn_mma<USE_BF16>(s0, q_reg[k + 4u], b1);
+        if (k == 0u) { u32 b2[2]; attn_ldm_x2_s(b2, addr + 256u); attn_mma<USE_BF16>(s0, q_reg[8], b2); }
+    }
+}
+
+template <bool USE_BF16, u32 NT, u32 KV_STRIDE = 584u, u32 P_STRIDE = 20u, bool SWZ = false>
 static __device__ __forceinline__ void mla_pv_half(
-    const u16 (*kv)[584], const u32 (*p16)[16], u32 p_off, u32 d_base, u32 vrow, u32 vcol,
+    const u16 (*kv)[KV_STRIDE], const u32 (*p16)[P_STRIDE], u32 p_off, u32 d_base, u32 vrow, u32 vcol,
     u32 g, u32 t, float o[NT][4]) {
     u32 ap[4] = {p16[g][p_off + t], p16[g + 8u][p_off + t],
                  p16[g][p_off + t + 4u], p16[g + 8u][p_off + t + 4u]};
+    u32 d8 = d_base >> 3u, r7 = vrow & 7u, d8_lo = d8 & 7u;
+    u32 base = SWZ ? u32(__cvta_generic_to_shared(&kv[vrow][(d8 & ~7u) << 3u])) : 0u;
 #pragma unroll
     for (u32 nt = 0u; nt < (NT & ~1u); nt += 2u) {
         u32 bv[4];
-        attn_ldm_x4_t(bv, &kv[vrow][d_base + nt * 8u + vcol]);
+        if constexpr (SWZ) attn_ldm_x4_ts(bv, base + (((d8_lo + nt + vcol) ^ r7) << 4u));
+        else attn_ldm_x4_t(bv, &kv[vrow][d_base + nt * 8u + vcol]);
         u32 b0[2] = {bv[0], bv[1]}, b1[2] = {bv[2], bv[3]};
         attn_mma<USE_BF16>(o[nt], ap, b0);
         attn_mma<USE_BF16>(o[nt + 1u], ap, b1);
     }
     if constexpr ((NT & 1u) != 0u) {
         u32 b8[2];
-        attn_ldm_x2_t(b8, &kv[vrow][d_base + (NT - 1u) * 8u]);
+        if constexpr (SWZ) attn_ldm_x2_ts(b8, base + (((d8_lo + (NT - 1u)) ^ r7) << 4u));
+        else attn_ldm_x2_t(b8, &kv[vrow][d_base + (NT - 1u) * 8u]);
         attn_mma<USE_BF16>(o[NT - 1u], ap, b8);
     }
 }
