@@ -313,13 +313,13 @@ impl BatchMtp<'_> {
         Ok(())
     }
 
-    /// Writes undrafted MTP KV rows for exact tails.
+    /// Writes undrafted MTP KV rows for kept tails.
     pub(super) fn write_ends(
         &mut self,
         ends: Vec<(usize, usize, u32, Vec<u32>)>,
         taps: &TapsBuf,
     ) -> Result<(), Error> {
-        if !self.exact() {
+        if !self.can_reuse() {
             return Ok(());
         }
         let width = self.drafter.hidden();
