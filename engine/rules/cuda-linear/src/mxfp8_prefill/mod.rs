@@ -45,13 +45,13 @@ pub fn pick_split_k(
     m: usize,
     n: usize,
 ) -> usize {
-    if base >= min_base || chunks < 4 {
+    if base == 0 || base >= min_base || chunks < 4 {
         return 1;
     }
     let out_bytes = m.saturating_mul(n).saturating_mul(4).max(1);
     let by_l2 = (8 * 1024 * 1024) / out_bytes;
     let cap = (chunks / min_div).min(max_ks).min(by_l2).max(1);
-    target.div_ceil(base).clamp(1, cap)
+    (target / base).clamp(1, cap)
 }
 
 fn pick_sk(m: usize, n: usize, k: usize, min_groups: usize, target: usize) -> usize {
