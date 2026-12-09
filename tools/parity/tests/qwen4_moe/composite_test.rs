@@ -5,7 +5,7 @@ use tessera_graph::{Act, DimExpr, DimName, Graph, Op, Row, Stage, body_hash, tri
 use tessera_models::Stack;
 use tessera_models::qwen4_exp::{self, HC_DOWN_INJECT, Ple, RotatedMoe};
 use tessera_models::qwen35::Recurrent;
-use tessera_parity::{fused, swapped};
+use tessera_parity::{fused, fused_mxfp8, swapped};
 
 /// A two-layer step graph wide enough for the fused kernels.
 fn traced() -> Graph {
@@ -89,6 +89,8 @@ fn relu(stamp: bool) -> Graph {
 fn composite_lowers() {
     assert_eq!(fused(&traced(), &SIZES, RULE), (4, vec![]));
     assert_eq!(fused(&traced(), &SIZES, "cuda_hc_up_mix"), (5, vec![]));
+    let mx8 = fused_mxfp8(&traced(), &SIZES, "cuda_hc_up_mix_mxfp8");
+    assert_eq!(mx8, (5, vec![]));
     let (steps, lines) = fused(&relu(false), &SIZES, RULE);
     assert_eq!((steps, lines.len()), (0, 4));
     let changed = |line: &String| line.contains("body changed after trace: stored");

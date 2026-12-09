@@ -128,7 +128,7 @@ impl Build {
             ("inject_gain", inj[0]),
         ];
         let outputs = [("down", down[0]), ("inject", inj[0])];
-        self.name(start, "hc_down_inject", &ports, &outputs, &values);
+        self.name(start, "hc_down_inject", &ports, &outputs, &values, &[]);
         [down[0], inj[0]]
     }
 
@@ -140,6 +140,7 @@ impl Build {
         ports: &[(&str, NodeId)],
         outputs: &[(&str, NodeId)],
         values: &[(&str, NodeId)],
+        taps: &[(&str, NodeId)],
     ) {
         let end = NodeId(self.g.nodes.len() as u32);
         let mut region = Region {
@@ -151,7 +152,7 @@ impl Build {
             named: None,
         };
         let outputs: Vec<&str> = outputs.iter().map(|o| o.0).collect();
-        name_region(&self.g, &mut region, name, ports, &outputs, values, &[])
+        name_region(&self.g, &mut region, name, ports, &outputs, values, taps)
             .expect("a well formed composite");
         self.g.regions.push(region);
     }
@@ -171,7 +172,13 @@ impl Build {
         let out = self.with(hidden);
         let mix = self.push(Op::Mean(axis), vec![rsh], out);
         let ports = [("down", down), ("up", w_up), ("x", hn)];
-        self.name(start, "hc_up_mix", &ports, &[("mix", mix)], &[]);
+        let taps = [
+            ("gate", mat),
+            ("mix_w", sig),
+            ("gated", mul),
+            ("streams", rsh),
+        ];
+        self.name(start, "hc_up_mix", &ports, &[("mix", mix)], &[], &taps);
         mix
     }
 }

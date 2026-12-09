@@ -50,13 +50,20 @@ impl FinalMixer {
     fn up_mix(&self, m: &Model, hn: &Tensor, down: &Tensor, lead: &[DimExpr]) -> Tensor {
         let inputs = [("down", down), ("up", self.up.stored()), ("x", hn)];
         let body = || {
-            let mix_w = down.matmul(&self.up).act(Act::Sigmoid);
-            let streams = hn
-                .mul(&mix_w)
-                .reshape(cat(lead, [HC.into(), Hidden.into()]));
-            ([streams.mean(lead.len() as u32)], Vec::new())
+            let gate = down.matmul(&self.up);
+            let mix_w = gate.act(Act::Sigmoid);
+            let gated = hn.mul(&mix_w);
+            let streams = gated.reshape(cat(lead, [HC.into(), Hidden.into()]));
+            let mix = streams.mean(lead.len() as u32);
+            let taps = vec![
+                ("gate", gate),
+                ("mix_w", mix_w),
+                ("gated", gated),
+                ("streams", streams),
+            ];
+            ([mix], Vec::new(), taps)
         };
-        let [mix] = m.named(HC_UP_MIX, &inputs, ["mix"], body);
+        let [mix] = m.tapped(HC_UP_MIX, &inputs, ["mix"], body);
         mix
     }
 

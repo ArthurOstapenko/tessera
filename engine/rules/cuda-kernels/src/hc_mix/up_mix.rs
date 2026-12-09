@@ -241,7 +241,7 @@ macro_rules! up_mix_want {
                 inputs: ["down", "up", "x"],
                 outputs: ["mix"],
                 values: [],
-                bodies: [0xa2e7_ac78_7e48_90e2, 0x2fc5_4fe3_7d75_176e],
+                bodies: [0x0dc2_72b6_2fbf_eb5a, 0x8425_74fb_4c54_a4d4],
             }
         }
     };

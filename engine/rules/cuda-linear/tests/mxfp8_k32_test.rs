@@ -36,14 +36,7 @@ fn f32_port(d: Vec<DimExpr>) -> Port {
     }
 }
 
-fn hc_up_graph_batch(
-    hc: u64,
-    h: u64,
-    k: u64,
-    swap_mul: bool,
-    expose_mix_w: bool,
-    batch: Option<u64>,
-) -> Graph {
+fn hc_up_graph_batch(hc: u64, h: u64, k: u64, expose_mix_w: bool, batch: Option<u64>) -> Graph {
     let m = Model::new(vec![Dim::bounded(Rows, 2048)]);
     let up = Linear::of(m.weight(
         &[PathSeg::Field("up".into())],
@@ -56,24 +49,33 @@ fn hc_up_graph_batch(
             f32_port(row_dims(batch, &[(hc * h).into()])),
         ],
     );
-    let mix_w = down.matmul(&up).act(Act::Sigmoid);
-    let prod = if swap_mul {
-        mix_w.mul(&hn)
-    } else {
-        hn.mul(&mix_w)
+    let mut exposed = None;
+    let mut body = || {
+        let gate = down.matmul(&up);
+        let mix_w = gate.act(Act::Sigmoid);
+        let gated = hn.mul(&mix_w);
+        let streams = gated.reshape(row_dims(batch, &[hc.into(), h.into()]));
+        let out = streams.mean(if batch.is_some() { 2 } else { 1 });
+        exposed = Some(mix_w.clone());
+        let taps = vec![
+            ("gate", gate),
+            ("mix_w", mix_w),
+            ("gated", gated),
+            ("streams", streams),
+        ];
+        ([out], Vec::new(), taps)
     };
-    let out = prod
-        .reshape(row_dims(batch, &[hc.into(), h.into()]))
-        .mean(if batch.is_some() { 2 } else { 1 });
     if expose_mix_w {
-        m.finish([(Role::Logits, &out), (Role::Logits, &mix_w)])
-    } else {
-        m.finish([(Role::Logits, &out)])
+        let ([out], ..) = body();
+        return m.finish([(Role::Logits, &out), (Role::Logits, &exposed.unwrap())]);
     }
+    let ports = [("down", &down), ("up", up.stored()), ("x", &hn)];
+    let [out] = m.tapped("hc_up_mix", &ports, ["mix"], body);
+    m.finish([(Role::Logits, &out)])
 }
 
-fn hc_up_graph(hc: u64, h: u64, k: u64, swap_mul: bool, expose_mix_w: bool) -> Graph {
-    hc_up_graph_batch(hc, h, k, swap_mul, expose_mix_w, None)
+fn hc_up_graph(hc: u64, h: u64, k: u64, expose_mix_w: bool) -> Graph {
+    hc_up_graph_batch(hc, h, k, expose_mix_w, None)
 }
 
 fn mm_graph_batch(n: u64, k: u64, batch: Option<u64>) -> Graph {
@@ -110,9 +112,17 @@ fn check_k32(
         if act_bf16 { BF16_FORM } else { F32_FORM },
     );
     let mut rng = Noise(seed);
+    let lead = g.entries[0].inputs[0].ty.shape.0.len() - 1;
     let ins: Vec<_> = widths
         .iter()
-        .map(|&w| rand_tensor(&mut rng, vec![m, w], 0.5, act))
+        .map(|&w| {
+            rand_tensor(
+                &mut rng,
+                [vec![m], vec![2; lead - 1], vec![w]].concat(),
+                0.5,
+                act,
+            )
+        })
         .collect();
     let w_t = rand_tensor(&mut rng, vec![rows, widths[0]], 0.25, mx8);
     let (tol, cos) = match (m >= 2 && compute == Compute::Bf16, act_bf16) {
@@ -152,7 +162,7 @@ fn mxfp8_k32_guards() {
         (cuda_platform("sm_70", "Tesla V100"), true),
         (cuda_platform("sm_61", "NVIDIA GTX 1080 Ti"), false),
     ];
-    let (g_hc, g_mm) = (hc_up_graph(4, 64, 320, false, false), mm_graph(256, 320));
+    let (g_hc, g_mm) = (hc_up_graph(4, 64, 320, false), mm_graph(256, 320));
     let has_early = |st: &tessera_lower::Step| {
         assert!(st.kernel.pdl());
         let ls = st.kernel.launches(st);
@@ -195,14 +205,14 @@ fn mxfp8_k32_guards() {
         Compute::Bf16,
     );
     // Multi-consumer mix_w must not fuse.
-    let p_exp = lower(&hc_up_graph(4, 64, 320, false, true), 0, &[(Rows, 3)], &dev).unwrap();
+    let p_exp = lower(&hc_up_graph(4, 64, 320, true), 0, &[(Rows, 3)], &dev).unwrap();
     assert!(p_exp.steps.iter().all(|s| s.rule != "cuda_hc_up_mix_mxfp8"));
 
     // K % 256 == 0 skips mm_k32, but fuses hc_up_mix.
     let g_mm256 = mm_graph(2560, 256);
     let (g_hc256, g_hc512) = (
-        hc_up_graph(4, 2048, 256, false, false),
-        hc_up_graph(4, 64, 512, false, false),
+        hc_up_graph(4, 2048, 256, false),
+        hc_up_graph(4, 64, 512, false),
     );
     for m in [1u64, 3, 64] {
         let p_mm = lower(&g_mm256, 0, &[(Rows, m)], &dev).expect("lower mm256");
@@ -285,42 +295,46 @@ fn mxfp8_k32_edges() {
 #[test]
 fn hc_up_mxfp8_parity() {
     let Some(s) = cuda_live() else { return };
-    for &(m, hc, h, k, compute, bf16, swap) in &[
-        (1, 2, 64, 32, Compute::Exact, false, false),
-        (1, 3, 64, 96, Compute::Exact, false, true),
-        (1, 4, 256, 256, Compute::Exact, false, false),
-        (1, 4, 256, 256, Compute::Bf16, true, true),
-        (1, 4, 2048, 256, Compute::Bf16, true, false),
-        (1, 4, 256, 320, Compute::Exact, false, false),
-        (1, 4, 256, 320, Compute::Bf16, true, true),
-        (3, 4, 256, 320, Compute::Bf16, true, false),
-        (4, 4, 48, 96, Compute::Exact, false, true),
-        (8, 4, 64, 160, Compute::Bf16, false, false),
-        (12, 4, 48, 320, Compute::Bf16, true, false),
-        (17, 4, 48, 320, Compute::Bf16, true, false),
-        (64, 4, 64, 320, Compute::Bf16, true, false),
-        (65, 4, 64, 320, Compute::Bf16, true, false),
-        (129, 4, 64, 320, Compute::Bf16, true, false),
-        (129, 4, 16, 384, Compute::Bf16, false, true),
-        (256, 4, 128, 320, Compute::Bf16, true, false),
-        (1, 4, 256, 256, Compute::Bf16, true, false),
-        (1, 4, 64, 512, Compute::Exact, false, false),
-        (65, 4, 128, 256, Compute::Bf16, true, false),
-        (33, 2, 64, 640, Compute::Bf16, true, false),
-        (19, 4, 32, 32, Compute::Exact, false, false),
+    for &(m, hc, h, k, compute, bf16) in &[
+        (1, 2, 64, 32, Compute::Exact, false),
+        (1, 3, 64, 96, Compute::Exact, false),
+        (1, 4, 256, 256, Compute::Exact, false),
+        (1, 4, 256, 256, Compute::Bf16, true),
+        (1, 4, 2048, 256, Compute::Bf16, true),
+        (1, 4, 256, 320, Compute::Exact, false),
+        (1, 4, 256, 320, Compute::Bf16, true),
+        (3, 4, 256, 320, Compute::Bf16, true),
+        (4, 4, 48, 96, Compute::Exact, false),
+        (8, 4, 64, 160, Compute::Bf16, false),
+        (12, 4, 48, 320, Compute::Bf16, true),
+        (17, 4, 48, 320, Compute::Bf16, true),
+        (64, 4, 64, 320, Compute::Bf16, true),
+        (65, 4, 64, 320, Compute::Bf16, true),
+        (129, 4, 64, 320, Compute::Bf16, true),
+        (129, 4, 16, 384, Compute::Bf16, false),
+        (256, 4, 128, 320, Compute::Bf16, true),
+        (1, 4, 256, 256, Compute::Bf16, true),
+        (1, 4, 64, 512, Compute::Exact, false),
+        (65, 4, 128, 256, Compute::Bf16, true),
+        (33, 2, 64, 640, Compute::Bf16, true),
+        (19, 4, 32, 32, Compute::Exact, false),
     ] {
-        let (g, hn) = (hc_up_graph(hc, h, k, swap, false), (hc * h) as usize);
+        let (g, hn) = (hc_up_graph(hc, h, k, false), (hc * h) as usize);
         let c = (compute, bf16, 100 + m as u64 + k);
         let rule = ("up", "cuda_hc_up_mix_mxfp8");
         check_k32(&s, &g, rule, (m, hn, &[k as usize, hn]), c, [0.05, 0.02]);
     }
+    let paired = hc_up_graph_batch(4, 64, 320, false, Some(2));
+    let c = (Compute::Bf16, true, 7);
+    let rule = ("up", "cuda_hc_up_mix_mxfp8");
+    check_k32(&s, &paired, rule, (3, 256, &[320, 256]), c, [0.05, 0.02]);
     check_hc4_tc_rounding(&s);
 }
 
 fn check_hc4_tc_rounding(settings: &Settings) {
     let mx8 = named("mxfp8").expect("mxfp8 form");
     let (hc, h, k) = (4u64, 64u64, 32u64);
-    let g = hc_up_graph(hc, h, k, false, false);
+    let g = hc_up_graph(hc, h, k, false);
     let pins = Pins::all(BF16_FORM).pin("up", mx8);
     let dev = Device::guess(settings)
         .pinned(pins)
@@ -405,7 +419,7 @@ fn mxfp8_k32_knobs_scope() {
         .on(cuda_platform("sm_121", "NVIDIA GB10"))
         .pinned(Pins::all(F32_FORM).pin("up", mx8).pin("w", mx8))
         .with_compute(Compute::Bf16);
-    let (g_hc, g_mm) = (hc_up_graph(4, 64, 320, false, false), mm_graph(256, 320));
+    let (g_hc, g_mm) = (hc_up_graph(4, 64, 320, false), mm_graph(256, 320));
     let step = |g, r, d: &Device| lower(g, 0, &[(Rows, r)], d).unwrap().steps.remove(0);
 
     let tuned = with_knobs(
@@ -444,7 +458,7 @@ fn mxfp8_k32_knobs_scope() {
     }
 
     let (d_hc, d_mm) = (
-        hc_up_graph_batch(4, 64, 320, false, false, Some(2)),
+        hc_up_graph_batch(4, 64, 320, false, Some(2)),
         mm_graph_batch(256, 320, Some(2)),
     );
     let dev_sc = with_knobs(
@@ -505,7 +519,7 @@ fn bench_qwen38_mxfp8_k32() {
             );
         }
     };
-    let (g1, g2) = (hc_up_graph(4, 2560, 320, false, false), mm_graph(2560, 320));
+    let (g1, g2) = (hc_up_graph(4, 2560, 320, false), mm_graph(2560, 320));
     bench(
         "hc_up",
         &g1,

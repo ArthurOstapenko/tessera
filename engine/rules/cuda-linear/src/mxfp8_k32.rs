@@ -2,13 +2,12 @@
 
 use crate::{flag, match_matmul_with, plain_bf16};
 use tessera_device::{Backend, cuda_rule, needs};
-use tessera_graph::{Act, DimName, Op, Order, Stage, View};
+use tessera_graph::{DimName, Order};
 use tessera_linear::io::{mx8_code, mx8_weight, weight_x_accepts, x_accepts};
 use tessera_lower::form::{Load as Stored, writable};
 use tessera_lower::module::Target;
 use tessera_lower::{
-    Arg, Compute, Draft, GUESS, Kernel, Launch, Load, Needs, Ops, Shape, Step, T, Term, Tree,
-    load_key,
+    Arg, Compute, Draft, GUESS, Kernel, Launch, Load, Needs, Ops, Shape, Step, T, Tree, load_key,
 };
 
 #[cfg(test)]
@@ -416,131 +415,74 @@ fn mm_load(k: &MmMx8K32, _: usize) -> Option<Load> {
     )
 }
 
+tessera_composites::want! {
+    /// The gated mean of HyperConn streams, with its inside forms.
+    const UP_MIX = "cuda_hc_up_mix_mxfp8" reads "hc_up_mix" {
+        inputs: ["down", "up", "x"],
+        outputs: ["mix"],
+        values: [],
+        taps: ["gate", "mix_w", "gated", "streams"],
+        bodies: [0x0dc2_72b6_2fbf_eb5a, 0x8425_74fb_4c54_a4d4],
+    }
+}
+
 fn propose_hc_up(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Draft>> {
-    let mean_node = tree.node(at);
-    let Term::Op(Op::Mean(axis)) = mean_node.term else {
+    let tessera_composites::Named {
+        inputs: [down_t, up_t, hn_t],
+        outputs: [_],
+        taps: [gate, mix_w, gated, streams],
+        compute,
+        ..
+    } = tessera_composites::Named::<3, 1, 0, 0, 4>::find(tree, at, &UP_MIX)?;
+    let [.., hc, h] = streams.shape[..] else {
         return None;
     };
-    let [reshaped_t] = mean_node.args[..] else {
+    let up_node = tree.node(up_t);
+    let [n, k] = up_node.shape[..] else {
         return None;
     };
-    if tree.root(reshaped_t) {
+    let m = tree.elements(at).checked_div(h)?;
+    if !tree.leaf(up_t)
+        || !mx8_weight(up_node.form)
+        || !(2..=MAX_HC).contains(&hc)
+        || !k.is_multiple_of(32)
+        || n != hc * h
+        || tree.elements(down_t) != m * k
+        || tree.elements(hn_t) != m * n
+        || tree.elements(at) != m * h
+    {
         return None;
     }
-    let r_node = tree.node(reshaped_t);
-    let Term::Op(Op::View(View::Reshape(_))) = r_node.term else {
-        return None;
+    let y_bf16 = plain_bf16(writable(tree.node(at).form))?;
+    let x_bf16 = plain_bf16(tree.node(down_t).form)?;
+    let hn_bf16 = plain_bf16(tree.node(hn_t).form)?;
+    let (mm_bf16, sig_bf16) = (plain_bf16(gate.form)?, plain_bf16(mix_w.form)?);
+    let (mul_bf16, r_bf16) = (plain_bf16(gated.form)?, plain_bf16(streams.form)?);
+    check_bounds(m, h, k, hc)?;
+    let flags = flag(x_bf16, FLAG_X_BF16)
+        | flag(hn_bf16, FLAG_HN_BF16)
+        | flag(y_bf16, FLAG_Y_BF16)
+        | flag(mm_bf16, FLAG_R_MM)
+        | flag(sig_bf16, FLAG_R_SIG)
+        | flag(mul_bf16 || r_bf16, FLAG_R_MUL)
+        | flag(tree.weighed(up_t), FLAG_EARLY);
+    let allow_tc = compute == Some(Compute::Bf16);
+    let target = plan_target(tree, m);
+    let dispatch = DispatchTune::at(&tree.knobs, target);
+    let mode = ExecMode::pick(m, hc, allow_tc, true, dispatch.m128_min_rows());
+    check_grid(mode.grid(m, h, true))?;
+    let kernel = HcUpMixMx8 {
+        m,
+        hc,
+        h,
+        k,
+        flags,
+        mode,
+        blackwell: crate::sm120(&tree.chip),
+        form: up_node.form,
+        tune: port.tune(&tree.knobs, &target),
     };
-    let rank = r_node.shape.len();
-    let ax = axis as usize;
-    if rank < 2 || ax + 2 != rank {
-        return None;
-    }
-    let m: usize = r_node.shape[..ax].iter().product();
-    let hc = r_node.shape[ax];
-    let h = r_node.shape[ax + 1];
-    if !(2..=MAX_HC).contains(&hc) {
-        return None;
-    }
-    let [mul_t] = r_node.args[..] else {
-        return None;
-    };
-    if tree.root(mul_t) {
-        return None;
-    }
-    let mul_node = tree.node(mul_t);
-    if mul_node.term != Term::Stage(Stage::Mul) {
-        return None;
-    }
-    let [a, b] = mul_node.args[..] else {
-        return None;
-    };
-    if a == b {
-        return None;
-    }
-    let y_bf16 = plain_bf16(writable(mean_node.form))?;
-    let mul_bf16 = plain_bf16(mul_node.form)?;
-    let r_bf16 = plain_bf16(r_node.form)?;
-    for (sig_t, hn_t) in [(a, b), (b, a)] {
-        if tree.root(sig_t) {
-            continue;
-        }
-        let sig_node = tree.node(sig_t);
-        if sig_node.term != Term::Stage(Stage::Act(Act::Sigmoid)) {
-            continue;
-        }
-        let [mm_t] = sig_node.args[..] else {
-            continue;
-        };
-        if tree.root(mm_t) {
-            continue;
-        }
-        let mm_node = tree.node(mm_t);
-        if mm_node.term != Term::Op(Op::Matmul) {
-            continue;
-        }
-        let [down_t, up_t] = mm_node.args[..] else {
-            continue;
-        };
-        if !tree.leaf(up_t) {
-            continue;
-        }
-        let up_node = tree.node(up_t);
-        if !mx8_weight(up_node.form) {
-            continue;
-        }
-        let [n, k] = up_node.shape[..] else {
-            continue;
-        };
-        if !k.is_multiple_of(32) {
-            continue;
-        }
-        if n != hc * h
-            || tree.elements(down_t) != m * k
-            || tree.elements(hn_t) != m * n
-            || tree.elements(at) != m * h
-        {
-            continue;
-        }
-        let Some(x_bf16) = plain_bf16(tree.node(down_t).form) else {
-            continue;
-        };
-        let Some(hn_bf16) = plain_bf16(tree.node(hn_t).form) else {
-            continue;
-        };
-        let Some(mm_bf16) = plain_bf16(mm_node.form) else {
-            continue;
-        };
-        let Some(sig_bf16) = plain_bf16(sig_node.form) else {
-            continue;
-        };
-        check_bounds(m, h, k, hc)?;
-        let flags = flag(x_bf16, FLAG_X_BF16)
-            | flag(hn_bf16, FLAG_HN_BF16)
-            | flag(y_bf16, FLAG_Y_BF16)
-            | flag(mm_bf16, FLAG_R_MM)
-            | flag(sig_bf16, FLAG_R_SIG)
-            | flag(mul_bf16 || r_bf16, FLAG_R_MUL)
-            | flag(tree.weighed(up_t), FLAG_EARLY);
-        let allow_tc = tree.compute_at(mm_t) == Compute::Bf16;
-        let target = plan_target(tree, m);
-        let dispatch = DispatchTune::at(&tree.knobs, target);
-        let mode = ExecMode::pick(m, hc, allow_tc, true, dispatch.m128_min_rows());
-        check_grid(mode.grid(m, h, true))?;
-        let kernel = HcUpMixMx8 {
-            m,
-            hc,
-            h,
-            k,
-            flags,
-            mode,
-            blackwell: crate::sm120(&tree.chip),
-            form: up_node.form,
-            tune: port.tune(&tree.knobs, &target),
-        };
-        return Some(vec![Draft::new(kernel, [down_t, up_t, hn_t], m * h)]);
-    }
-    None
+    Some(vec![Draft::new(kernel, [down_t, up_t, hn_t], m * h)])
 }
 
 fn propose_mm_k32(tree: &Tree, at: T) -> Option<Vec<Draft>> {
