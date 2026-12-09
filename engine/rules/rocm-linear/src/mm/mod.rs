@@ -1,14 +1,17 @@
 //! RDNA 3/3.5/4 ROCm WMMA GEMM rule.
 
 use crate::plan_target;
-use tessera_device::epilogue::{has_bias2, has_other, rocm_o_bf16};
+use tessera_device::epilogue::{
+    EPI_BIAS_BF16, has_bias2, has_other, per_col, per_out, rocm_o_bf16,
+};
 use tessera_device::{cuda_prefixed, f32_only, rocm_rule};
 use tessera_device_linear::{LOCAL, mm_draft};
 use tessera_graph::Order;
 use tessera_linear::io::{
     RocmSource, THREADS, epi_accepts, pick_divisor, push_epi_reads, rocm_needs, weight_x_accepts,
+    x_accepts,
 };
-use tessera_linear::{MatmulBase, MmDims, check_mm_base_rows, match_epi_site};
+use tessera_linear::{Epi, MatmulBase, MmDims, check_mm_base_rows, match_cuda_site};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Read, Shape, Source, Step, T, Tree};
 
@@ -44,11 +47,15 @@ fn mm_text(
     waves: Option<usize>,
     red_waves: Option<usize>,
     nt_min: Option<usize>,
+    io: [bool; 3],
 ) -> &'static str {
     let defs = [
         waves.map(|v| ("ROCM_MM_WAVES", v)),
         red_waves.map(|v| ("ROCM_MM_RED_WAVES", v)),
         nt_min.map(|v| ("ROCM_MM_NT_MIN_ELEMS", v)),
+        io[0].then_some(("ROCM_MM_X_BF16", 1)),
+        io[1].then_some(("ROCM_MM_Y_BF16", 1)),
+        io[2].then_some(("ROCM_MM_O_BF16", 1)),
     ];
     cuda_prefixed(base, defs.into_iter().flatten())
 }
@@ -242,7 +249,7 @@ fn prepend_prep(prep: Draft, mut drafts: Vec<Draft>) -> Vec<Draft> {
     sizes = [self.m, self.n, self.k],
     work = self.m * self.n * self.k,
     accepts = mm_accepts,
-    emits = f32_only,
+    emits = x_accepts(self.ks == 1 && self.y_bf16, form),
     needs = rocm_needs(
         self.smem(),
         self.threads(),
@@ -257,6 +264,11 @@ fn prepend_prep(prep: Draft, mut drafts: Vec<Draft>) -> Vec<Draft> {
             self.min_blocks,
             None,
             (self.nt_min_elems != 0).then_some(self.nt_min_elems),
+            [
+                self.x_bf16,
+                self.ks == 1 && self.y_bf16,
+                self.ks == 1 && per_out(self.mode) && self.o_bf16,
+            ],
         ),
         self.entry(),
     ),
@@ -264,8 +276,9 @@ fn prepend_prep(prep: Draft, mut drafts: Vec<Draft>) -> Vec<Draft> {
     shape = Shape::grid(self.grid(), self.threads()),
     load = mm_load,
     load_key = tessera_lower::load_key((
-        self.m, self.n, self.k, self.ks, self.mode, self.kind, self.form.name(),
+        (self.m, self.n, self.k, self.ks), self.mode, self.kind, self.form.name(),
         self.iu8, self.rdna4, self.mv_cap, self.wide_n_min, self.db_min_k,
+        (self.x_bf16, self.y_bf16, self.o_bf16),
     )),
     unproven,
 )]
@@ -284,6 +297,9 @@ struct RocmMm {
     min_blocks: Option<usize>,
     iu8: bool,
     rdna4: bool,
+    x_bf16: bool,
+    y_bf16: bool,
+    o_bf16: bool,
 }
 
 fn is_bf16_mv(kind: RocmMmForm, m: usize) -> bool {
@@ -478,21 +494,23 @@ fn mv_cap_for(n: usize, k: usize, mv_cap: usize) -> usize {
 
 fn mm_accepts(k: &RocmMm, input: usize, form: &dyn Stored) -> bool {
     if k.ks == 1 && input >= 2 {
-        return epi_accepts(k.mode, input, 2, rocm_o_bf16(k.mode), form);
+        return epi_accepts(k.mode, input, 2, k.o_bf16, form);
     }
-    weight_x_accepts(input, false, k.form, form)
+    weight_x_accepts(input, k.x_bf16, k.form, form)
 }
 
 fn mm_load(k: &RocmMm, _: usize) -> Option<Load> {
     let ((across, down), threads) = (k.grid(), k.threads());
     let x_bytes = if k.iu8 {
         4 * q8_buf_len(k.m, k.k)
+    } else if k.x_bf16 {
+        2 * k.m * k.k
     } else {
         4 * k.m * k.k
     };
     let mut reads = vec![k.form.bytes(k.n * k.k) as f64, x_bytes as f64];
     if k.ks == 1 {
-        push_epi_reads(&mut reads, k.mode, rocm_o_bf16(k.mode), k.m, k.n);
+        push_epi_reads(&mut reads, k.mode, k.o_bf16, k.m, k.n);
     }
     let (step_k, passes) = if is_bf16_narrow_n(k.kind, k.m, k.n, k.k) {
         (2048, k.m.div_ceil(k.m.min(k.mv_cap)))
@@ -519,7 +537,7 @@ fn mm_load(k: &RocmMm, _: usize) -> Option<Load> {
         group: threads,
         trips: (k.k.div_ceil(step_k) as f64 / k.ks as f64).max(1.0) * passes as f64,
         reads,
-        written: (4 * k.ks * k.m * k.n) as f64,
+        written: (if k.ks == 1 && k.y_bf16 { 2 } else { 4 } * k.ks * k.m * k.n) as f64,
         flight: 1024.0,
         group_bytes: k.smem() as f64,
         ..Load::default()
@@ -559,21 +577,34 @@ impl MmDims for RocmSite {
 }
 
 impl RocmSite {
-    fn draft(mut self, mode: u32, other: Option<T>, bias2: Option<T>) -> Vec<Draft> {
-        self.mm.mode = if self.mm.ks > 1 { 0 } else { mode };
-        let (m, n, k, ks, iu8) = (self.mm.m, self.mm.n, self.mm.k, self.mm.ks, self.mm.iu8);
+    fn draft(mut self, epi: Epi) -> Vec<Draft> {
+        let ks = self.mm.ks;
+        let mode = epi.mode
+            | if per_col(epi.mode) && epi.o_bf16 {
+                EPI_BIAS_BF16
+            } else {
+                0
+            };
+        let o_bf16 = epi.o_bf16 || rocm_o_bf16(mode);
+        self.mm.mode = if ks > 1 { 0 } else { mode };
+        self.mm.y_bf16 = ks == 1 && epi.y_bf16;
+        self.mm.o_bf16 = ks == 1 && o_bf16;
+        let (m, n, k, iu8) = (self.mm.m, self.mm.n, self.mm.k, self.mm.iu8);
+        let red_io = [false, epi.y_bf16, per_out(mode) && o_bf16];
         let drafts = mm_draft(
             self.mm,
             [m, n],
             [self.x, self.w],
             ks,
             mode,
-            [other, bias2],
+            [epi.other, epi.bias2],
+            [epi.y_bf16, o_bf16],
             RocmSource(Some(mm_text(
                 rocm_mm_source(),
                 None,
                 self.red_min_blocks,
                 None,
+                red_io,
             ))),
         );
         if iu8 {
@@ -668,13 +699,17 @@ fn check_mm(tree: &Tree, mat: T) -> Option<Result<RocmSite, String>> {
         m,
         n,
         k,
+        x_bf16,
         form,
         ..
-    } = match check_mm_base_rows(tree, mat, false, false, 1)? {
+    } = match check_mm_base_rows(tree, mat, true, false, 1)? {
         Ok(b) => b,
         Err(e) => return Some(Err(e)),
     };
     if m < 2 && form.name() != "f16" {
+        return None;
+    }
+    if x_bf16 && form.name() != "bf16" {
         return None;
     }
     let (kind, k_req) = match form.name() {
@@ -729,6 +764,9 @@ fn check_mm(tree: &Tree, mat: T) -> Option<Result<RocmSite, String>> {
             min_blocks: tune.waves_per_eu(),
             iu8,
             rdna4,
+            x_bf16,
+            y_bf16: false,
+            o_bf16: false,
         },
         red_min_blocks: tune.reduce_waves_per_eu(),
     }))
@@ -739,8 +777,11 @@ fn mm_site(tree: &Tree, mat: T) -> Option<RocmSite> {
 }
 
 fn propose_rocm_mm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let (site, epi) = match_epi_site(tree, at, mm_site)?;
-    Some(site.draft(epi.mode, epi.other, epi.bias2))
+    let (site, epi) = match_cuda_site(tree, at, mm_site)?;
+    if site.mm.kind != RocmMmForm::Bf16 && (epi.y_bf16 || (per_out(epi.mode) && epi.o_bf16)) {
+        return None;
+    }
+    Some(site.draft(epi))
 }
 
 fn why_mm(tree: &Tree, at: T) -> Option<String> {

@@ -106,6 +106,7 @@ fn mm_red_launches(r: &FastMmReduce, step: &Step) -> Vec<Launch> {
 }
 
 /// Drafts a matmul and, when split, its reduction.
+#[allow(clippy::too_many_arguments)]
 pub fn mm_draft<K: Kernel + 'static>(
     mm: K,
     [m, n]: [usize; 2],
@@ -113,6 +114,7 @@ pub fn mm_draft<K: Kernel + 'static>(
     ks: usize,
     mode: u32,
     [other, bias2]: [Option<T>; 2],
+    [y_bf16, o_bf16]: [bool; 2],
     rocm: RocmSource,
 ) -> Vec<Draft> {
     if ks > 1 {
@@ -123,8 +125,8 @@ pub fn mm_draft<K: Kernel + 'static>(
             mode,
             rocm,
             min_blocks: None,
-            y_bf16: false,
-            o_bf16: rocm.is_some() && rocm_o_bf16(mode),
+            y_bf16,
+            o_bf16: o_bf16 || (rocm.is_some() && rocm_o_bf16(mode)),
         };
         let red_reads = [Read::Draft(0)]
             .into_iter()

@@ -527,8 +527,9 @@ pub(crate) fn run_close(
 ) {
     let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
     let got = runner.run(&views).unwrap().remove(0);
-    let (got, want) = (got.floats().unwrap(), want.floats().unwrap());
-    let (cos, diff) = (cosine_f32(got, want), max_abs_diff(got, want));
+    let got = got.view().to_f32().unwrap();
+    let want = want.view().to_f32().unwrap();
+    let (cos, diff) = (cosine_f32(&got, &want), max_abs_diff(&got, &want));
     println!("{tag} cos={cos:.6} max_abs={diff:.3e}");
     assert!(
         cos >= min_cos && diff < max_diff,
@@ -604,13 +605,36 @@ pub(crate) fn check_epi_scaled(
         names.iter().any(|n| n.contains("rocm_")) && !names.contains(&"map"),
         "epi m={m} picked {names:?}"
     );
-    let mut inputs = Vec::new();
+    let (mut inputs, mut ref_in) = (Vec::new(), Vec::new());
     for (i, sh) in in_shapes.iter().enumerate() {
         let len: usize = sh.iter().product();
-        let scale = if i == 0 { 0.5 * x_scale } else { 0.5 };
-        let data = (0..len).map(|_| env.draws.draw() * scale).collect();
-        inputs.push(Tensor::f32(sh.clone(), data));
+        let s = if i == 0 { 0.5 * x_scale } else { 0.5 };
+        let data: Vec<f32> = (0..len).map(|_| env.draws.draw() * s).collect();
+        let bf = g.entries[0].inputs[i].ty.dtype == DType::Bf16;
+        ref_in.push(Tensor::f32(
+            sh.clone(),
+            if bf {
+                BF16_FORM.roundtrip(&data)
+            } else {
+                data.clone()
+            },
+        ));
+        inputs.push(if bf {
+            Tensor::from_bytes(sh.clone(), DType::Bf16, &BF16_FORM.pack(&data))
+        } else {
+            Tensor::f32(sh.clone(), data)
+        });
     }
+    let mut g_ref = g.clone();
+    g_ref.entries[0]
+        .inputs
+        .iter_mut()
+        .for_each(|p| p.ty.dtype = DType::F32);
+    g_ref
+        .nodes
+        .iter_mut()
+        .filter(|n| matches!(n.op, Op::Input { .. }))
+        .for_each(|n| n.ty.dtype = DType::F32);
     let mut weights = Vec::new();
     let mut packed = Vec::new();
     for w in &g.weights {
@@ -632,7 +656,7 @@ pub(crate) fn check_epi_scaled(
         weights.push(Tensor::f32(sh, form.roundtrip(&raw)));
         packed.push(None);
     }
-    let want = run(g, &weights, 0, &inputs).unwrap();
+    let want = run(&g_ref, &weights, 0, &ref_in).unwrap();
     let mut runner = open(plan, &env.settings).unwrap();
     load_all(&mut *runner, &weights, &packed);
     let tag = format!("epi m={m:4} {names:?}");

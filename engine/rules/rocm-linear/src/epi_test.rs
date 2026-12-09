@@ -9,7 +9,7 @@ use tessera_graph::DimName::Rows;
 use tessera_graph::{Act, DType, Dim, Graph, Op, Stage};
 use tessera_lower::form::{BF16_FORM, F16_FORM, named};
 use tessera_lower::{Device, Pins, Settings, Shape, Source, explain, lower};
-use tessera_testkit::graphs::{linear, with_stage};
+use tessera_testkit::graphs::{linear, with_bf16_x, with_stage};
 
 /// `k`, `n`, `m`, activation, gated, and first kernel.
 type Case = (u64, u64, u64, Act, bool, &'static str);
@@ -544,5 +544,53 @@ fn rocm_f16_parity() {
             0.99995,
             &mut env,
         );
+    }
+}
+
+#[test]
+fn rocm_bf16_io_parity() {
+    let pins = Pins::default()
+        .pin("w", BF16_FORM)
+        .pin("b", BF16_FORM)
+        .activations(BF16_FORM)
+        .outputs(BF16_FORM);
+    let dev = Device::guess(&Settings::default())
+        .on(rdna3_platform())
+        .pinned(pins.clone());
+    let rows = [Dim::bounded(Rows, 2048)];
+    let mk = |k: u64, n: u64, mode: u8| {
+        let base = with_bf16_x(linear(&rows, k, n));
+        if mode == 0 {
+            return base;
+        }
+        let b = with_bias_weight(base, "b");
+        let mut ty = b.nodes[b.entries[0].outputs[0].node.0 as usize].ty.clone();
+        ty.dtype = DType::Bf16;
+        match mode {
+            1 => with_stage(b, Stage::Act(Act::Gelu), None),
+            _ => with_stage(b, Stage::Add, Some(ty)),
+        }
+    };
+    let cases = [
+        (128u64, 144u64, 137u64, 1u8),
+        (128, 128, 384, 2),
+        (1024, 256, 70, 0),
+        (128, 64, 3, 2),
+        (1024, 64, 16, 2),
+        (256, 3, 12, 1),
+    ];
+    let mut env = gpu_env(91);
+    for (k, n, m, mode) in cases {
+        let g = mk(k, n, mode);
+        let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
+        let (ms, os) = (
+            fixed_rocm(plan.steps[0].kernel.source()).1,
+            fixed_rocm(plan.steps.last().unwrap().kernel.source()).1,
+        );
+        assert!(ms.contains("#define ROCM_MM_X_BF16 1") && os.contains("#define ROCM_MM_Y_BF16 1"));
+        assert_eq!(os.contains("#define ROCM_MM_O_BF16 1"), mode == 2);
+        if let Some(env) = env.as_mut() {
+            check_epi_gpu(&g, pins.clone(), [m, k, n], mode == 2, 0.999, env);
+        }
     }
 }
