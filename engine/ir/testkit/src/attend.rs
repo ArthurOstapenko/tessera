@@ -515,6 +515,15 @@ mod scores {
 
     /// The graph `spec` names.
     pub fn mla_kv(spec: &MlaKv) -> Graph {
+        mla_kv_with(spec, true)
+    }
+
+    /// NoPE MLA KV prep, then ragged attention.
+    pub fn mla_kv_nope(spec: &MlaKv) -> Graph {
+        mla_kv_with(spec, false)
+    }
+
+    fn mla_kv_with(spec: &MlaKv, rope: bool) -> Graph {
         let m = Model::new(vec![
             Dim::bounded(Seqs, spec.seqs),
             Dim::bounded(Rows, spec.max_rows),
@@ -537,9 +546,12 @@ mod scores {
             DType::F32,
         ));
         let lat = kv.slice(1, 0u64, spec.latent).rms_norm(&w.norm, 1e-5);
-        let shared = kv
-            .slice(1, spec.latent, spec.rope)
-            .rope(&positions, 1e4, spec.pairs);
+        let shared = kv.slice(1, spec.latent, spec.rope);
+        let shared = if rope {
+            shared.rope(&positions, 1e4, spec.pairs)
+        } else {
+            shared
+        };
         let row = lat.concat(&shared).reshape(one(Rows.into()));
         let k = row.append(&kept, [&slots, &positions]);
         let by = [&slots, &positions];
@@ -778,6 +790,6 @@ pub use listed::{Listed, listed};
 pub use qsa::{QsaIndex, qsa_index};
 pub use scores::{
     AbsorbedQ, Attend, Lightning, MlaKv, PartialQ, QsaAttend, absorbed_q, attend, lightning,
-    mla_kv, partial_q, qsa_attend,
+    mla_kv, mla_kv_nope, partial_q, qsa_attend,
 };
 pub use split_mla::{SplitMla, split_mla};

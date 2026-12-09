@@ -56,6 +56,7 @@ fn kv_scatter(
     #[build] lanes: u32,
     #[build] adjacent: bool,
     #[build] mrope: bool,
+    #[build] no_rope: bool,
     #[build] cached: u32,
     #[build] x_form: &'static dyn Stored,
     #[build] w_form: &'static dyn Stored,
@@ -133,32 +134,58 @@ fn kv_scatter(
             out[out_at + i as u64] = x[in_at + i as u64] * inv * w[i as u64];
         }
     }
-    let pairs = rope / 2;
     let rope_in = in_at + latent as u64;
     let rope_out = out_at + latent as u64;
-    let first = if lanes != 0 { lane() } else { 0u32 };
-    let step = if lanes != 0 { lanes } else { 1u32 };
-    for p in (first..pairs).by(step) {
-        let mut rpos = pos;
-        if mrope {
-            let rem = p % 3;
-            let mut axis = 0u32;
-            if rem == 1 && p < s1 * 3 {
-                axis = 1u32;
-            } else if rem == 2 && p < s2 * 3 {
-                axis = 2u32;
+    if no_rope {
+        if lanes != 0 {
+            let l = lane();
+            if rope % WIDE == 0 {
+                let stride = lanes * WIDE;
+                for i in (l * WIDE..rope).by(stride) {
+                    let v = x.load4(rope_in + i as u64);
+                    let mut o = F32x4::zero();
+                    o.x = v.x;
+                    o.y = v.y;
+                    o.z = v.z;
+                    o.w = v.w;
+                    out.store4(rope_out + i as u64, o);
+                }
+            } else {
+                for i in (l..rope).by(lanes) {
+                    out[rope_out + i as u64] = x[rope_in + i as u64];
+                }
             }
-            rpos = mrope_pos[row as u64 * 3 + axis as u64];
+        } else {
+            for i in 0..rope {
+                out[rope_out + i as u64] = x[rope_in + i as u64];
+            }
         }
-        let angle = rope_angle(rpos, p, rope, turned, theta);
-        let c = cos(angle);
-        let sn = sin(angle);
-        let a = if adjacent { 2 * p } else { p };
-        let b = if adjacent { a + 1 } else { pairs + p };
-        let x0 = x[rope_in + a as u64];
-        let x1 = x[rope_in + b as u64];
-        out[rope_out + a as u64] = x0 * c - x1 * sn;
-        out[rope_out + b as u64] = x0 * sn + x1 * c;
+    } else {
+        let pairs = rope / 2;
+        let first = if lanes != 0 { lane() } else { 0u32 };
+        let step = if lanes != 0 { lanes } else { 1u32 };
+        for p in (first..pairs).by(step) {
+            let mut rpos = pos;
+            if mrope {
+                let rem = p % 3;
+                let mut axis = 0u32;
+                if rem == 1 && p < s1 * 3 {
+                    axis = 1u32;
+                } else if rem == 2 && p < s2 * 3 {
+                    axis = 2u32;
+                }
+                rpos = mrope_pos[row as u64 * 3 + axis as u64];
+            }
+            let angle = rope_angle(rpos, p, rope, turned, theta);
+            let c = cos(angle);
+            let sn = sin(angle);
+            let a = if adjacent { 2 * p } else { p };
+            let b = if adjacent { a + 1 } else { pairs + p };
+            let x0 = x[rope_in + a as u64];
+            let x1 = x[rope_in + b as u64];
+            out[rope_out + a as u64] = x0 * c - x1 * sn;
+            out[rope_out + b as u64] = x0 * sn + x1 * c;
+        }
     }
 }
 
@@ -181,6 +208,7 @@ fn kv_scatter_int4(
     #[build] lanes: u32,
     #[build] adjacent: bool,
     #[build] mrope: bool,
+    #[build] no_rope: bool,
     #[build] hadamard: bool,
     #[build] x_form: &'static dyn Stored,
     #[build] w_form: &'static dyn Stored,
@@ -277,42 +305,54 @@ fn kv_scatter_int4(
             out[s_at + 1u64] = (s_bits >> 8u32) & 0xffu32;
         }
     }
-    let mut rpos = pos;
-    if mrope {
-        let rem = l % 3u32;
-        let mut axis = 0u32;
-        if rem == 1u32 && l < s1 * 3u32 {
-            axis = 1u32;
-        } else if rem == 2u32 && l < s2 * 3u32 {
-            axis = 2u32;
-        }
-        rpos = mrope_pos[row as u64 * 3u64 + axis as u64];
-    }
-    let angle = rope_angle(rpos, l, 64u32, turned, theta);
-    let c = cos(angle);
-    let sn = sin(angle);
-    let ia = if adjacent { 2u32 * l } else { l };
-    let ib = if adjacent { ia + 1u32 } else { 32u32 + l };
-    let x0 = x[in_at + 512u64 + ia as u64];
-    let x1 = x[in_at + 512u64 + ib as u64];
-    let y0 = x0 * c - x1 * sn;
-    let y1 = x0 * sn + x1 * c;
-    if adjacent {
-        let p = bf16_pair(y1, y0);
+    if no_rope {
+        let ia = 2u32 * l;
+        let x0 = x[in_at + 512u64 + ia as u64];
+        let x1 = x[in_at + 512u64 + ia as u64 + 1u64];
+        let p = bf16_pair(x1, x0);
         let r_dst = dst_row + 288u64 + ia as u64 * 2u64;
         out[r_dst] = p & 0xffu32;
         out[r_dst + 1u64] = (p >> 8u32) & 0xffu32;
         out[r_dst + 2u64] = (p >> 16u32) & 0xffu32;
         out[r_dst + 3u64] = (p >> 24u32) & 0xffu32;
     } else {
-        let pa = bf16_pair(0.0f32, y0);
-        let pb = bf16_pair(0.0f32, y1);
-        let ra = dst_row + 288u64 + ia as u64 * 2u64;
-        let rb = dst_row + 288u64 + ib as u64 * 2u64;
-        out[ra] = pa & 0xffu32;
-        out[ra + 1u64] = (pa >> 8u32) & 0xffu32;
-        out[rb] = pb & 0xffu32;
-        out[rb + 1u64] = (pb >> 8u32) & 0xffu32;
+        let mut rpos = pos;
+        if mrope {
+            let rem = l % 3u32;
+            let mut axis = 0u32;
+            if rem == 1u32 && l < s1 * 3u32 {
+                axis = 1u32;
+            } else if rem == 2u32 && l < s2 * 3u32 {
+                axis = 2u32;
+            }
+            rpos = mrope_pos[row as u64 * 3u64 + axis as u64];
+        }
+        let angle = rope_angle(rpos, l, 64u32, turned, theta);
+        let c = cos(angle);
+        let sn = sin(angle);
+        let ia = if adjacent { 2u32 * l } else { l };
+        let ib = if adjacent { ia + 1u32 } else { 32u32 + l };
+        let x0 = x[in_at + 512u64 + ia as u64];
+        let x1 = x[in_at + 512u64 + ib as u64];
+        let y0 = x0 * c - x1 * sn;
+        let y1 = x0 * sn + x1 * c;
+        if adjacent {
+            let p = bf16_pair(y1, y0);
+            let r_dst = dst_row + 288u64 + ia as u64 * 2u64;
+            out[r_dst] = p & 0xffu32;
+            out[r_dst + 1u64] = (p >> 8u32) & 0xffu32;
+            out[r_dst + 2u64] = (p >> 16u32) & 0xffu32;
+            out[r_dst + 3u64] = (p >> 24u32) & 0xffu32;
+        } else {
+            let pa = bf16_pair(0.0f32, y0);
+            let pb = bf16_pair(0.0f32, y1);
+            let ra = dst_row + 288u64 + ia as u64 * 2u64;
+            let rb = dst_row + 288u64 + ib as u64 * 2u64;
+            out[ra] = pa & 0xffu32;
+            out[ra + 1u64] = (pa >> 8u32) & 0xffu32;
+            out[rb] = pb & 0xffu32;
+            out[rb + 1u64] = (pb >> 8u32) & 0xffu32;
+        }
     }
 }
 
@@ -345,6 +385,7 @@ pub(crate) struct KvScatter {
     pub group: usize,
     pub adjacent: bool,
     pub mrope: bool,
+    pub no_rope: bool,
     pub hadamard: bool,
     pub s1: usize,
     pub s2: usize,
@@ -364,7 +405,13 @@ fn kv_emits(k: &KvScatter, form: &dyn Stored) -> bool {
 }
 
 fn kv_source(k: &KvScatter) -> Source {
-    let pair = if k.adjacent { "a" } else { "h" };
+    let pair = if k.no_rope {
+        "n"
+    } else if k.adjacent {
+        "a"
+    } else {
+        "h"
+    };
     let mr = if k.mrope { "_m" } else { "" };
     if k.out_form.name() == "int4" {
         let body = kept::attach(
@@ -372,6 +419,7 @@ fn kv_source(k: &KvScatter) -> Source {
                 k.lanes as u32,
                 k.adjacent,
                 k.mrope,
+                k.no_rope,
                 k.hadamard,
                 k.x_form,
                 k.w_form,
@@ -396,6 +444,7 @@ fn kv_source(k: &KvScatter) -> Source {
             k.lanes as u32,
             k.adjacent,
             k.mrope,
+            k.no_rope,
             cached,
             k.x_form,
             k.w_form,
@@ -505,7 +554,7 @@ fn find_site(tree: &Tree, at: T) -> Option<(KvScatter, [T; 5])> {
     };
     let (kv_src, latent) = last_slice(tree, left_slice, 0)?;
     let right = tree.node(right_t);
-    let (theta, pairs, turned, mrope, sections, right_slice, rope_pos) = match right.term {
+    let (no_rope, theta, pairs, turned, mrope, sections, right_slice, rope_pos) = match right.term {
         Term::Stage(Stage::Rope {
             theta,
             pairs,
@@ -518,6 +567,7 @@ fn find_site(tree: &Tree, at: T) -> Option<(KvScatter, [T; 5])> {
                 return None;
             }
             (
+                false,
                 theta,
                 pairs,
                 turned,
@@ -540,12 +590,30 @@ fn find_site(tree: &Tree, at: T) -> Option<(KvScatter, [T; 5])> {
             if pos_node.form.dtype() != DType::U32 || pos_node.shape.last() != Some(&3) {
                 return None;
             }
-            (theta, pairs, None, true, sections, right_slice, rope_pos)
+            (
+                false,
+                theta,
+                pairs,
+                None,
+                true,
+                sections,
+                right_slice,
+                rope_pos,
+            )
         }
-        _ => return None,
+        _ => (
+            true,
+            0.0,
+            Pairs::Adjacent,
+            None,
+            false,
+            [0, 0, 0],
+            right_t,
+            positions,
+        ),
     };
     let (kv_src2, rope) = last_slice(tree, right_slice, latent)?;
-    if kv_src != kv_src2 || latent == 0 || rope == 0 || !rope.is_multiple_of(2) {
+    if kv_src != kv_src2 || latent == 0 || rope == 0 || (!no_rope && !rope.is_multiple_of(2)) {
         return None;
     }
     if is_int4 && (latent != 512 || rope != 64) {
@@ -591,6 +659,7 @@ fn find_site(tree: &Tree, at: T) -> Option<(KvScatter, [T; 5])> {
         group: tree.lanes,
         adjacent: pairs == Pairs::Adjacent,
         mrope,
+        no_rope,
         hadamard,
         s1: sections[1] as usize,
         s2: sections[2] as usize,

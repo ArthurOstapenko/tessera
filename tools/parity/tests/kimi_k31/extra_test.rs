@@ -113,7 +113,7 @@ fn release_ep_rows(rows: u64) {
             "kimi_attn_res_norm_cuda",
             "join",
         ];
-        assert_eq!(ks.map(n), [a * 93, b * 92, a * 69, 69, 186, 55]);
+        assert_eq!(ks.map(n), [a * 93, b * 92, a * 69, 69, 186, 31]);
     }
 }
 

@@ -18,21 +18,26 @@ use tessera_testkit::{Noise, graphs};
 use tessera_trace::Pairs;
 
 /// Single MLA KV-prep + scatter followed by ragged attention readback.
-fn kv_graph(latent: u64, rope: u64, pairs: Pairs) -> Graph {
-    let (seqs, max_rows, context, heads) = (4, 64, 64, 2);
-    graphs::mla_kv(&graphs::MlaKv {
-        seqs,
-        max_rows,
-        context,
-        heads,
+fn kv_graph(latent: u64, rope: u64, pairs: Option<Pairs>) -> Graph {
+    let m = graphs::MlaKv {
+        seqs: 4,
+        max_rows: 64,
+        context: 64,
+        heads: 2,
         latent,
         rope,
-        pairs,
-    })
+        pairs: pairs.unwrap_or(Pairs::Adjacent),
+    };
+    if pairs.is_some() {
+        graphs::mla_kv(&m)
+    } else {
+        graphs::mla_kv_nope(&m)
+    }
 }
 
 #[test]
 fn kv_scatter_matches() {
+    use Pairs::{Adjacent, Halves};
     let mut draws = Noise(71);
     let layouts: [&'static dyn Layout; 4] = [
         kept::DENSE,
@@ -46,14 +51,20 @@ fn kv_scatter_matches() {
         &[(0, 9, 1), (1, 5, 1), (3, 0, 3)],
     ];
     let cases = [
-        (32u64, 16u64, Pairs::Adjacent, F32_FORM, 1e-4f32, false),
-        (32, 16, Pairs::Halves, F32_FORM, 1e-4, true),
-        (16, 6, Pairs::Adjacent, F32_FORM, 1e-4, false),
-        (32, 16, Pairs::Adjacent, BF16_FORM, 2e-2, false),
-        (32, 16, Pairs::Adjacent, FP8_FORM, 0.25, false),
-        (512, 64, Pairs::Adjacent, F32_FORM, 1e-4, false),
-        (512, 64, Pairs::Adjacent, INT4_FORM, 0.45, false),
-        (1152, 16, Pairs::Adjacent, F32_FORM, 1e-4, false),
+        (32u64, 16u64, Some(Adjacent), F32_FORM, 1e-4f32, false),
+        (32, 16, Some(Halves), F32_FORM, 1e-4, true),
+        (16, 6, Some(Adjacent), F32_FORM, 1e-4, false),
+        (32, 16, Some(Adjacent), BF16_FORM, 2e-2, false),
+        (32, 16, Some(Adjacent), FP8_FORM, 0.25, false),
+        (512, 64, Some(Adjacent), F32_FORM, 1e-4, false),
+        (512, 64, Some(Adjacent), INT4_FORM, 0.45, false),
+        (1152, 16, Some(Adjacent), F32_FORM, 1e-4, false),
+        (32, 16, None, F32_FORM, 1e-4, false),
+        (32, 16, None, F32_FORM, 1e-4, true),
+        (16, 6, None, F32_FORM, 1e-4, false),
+        (512, 64, None, BF16_FORM, 2e-2, false),
+        (512, 64, None, FP8_FORM, 0.25, false),
+        (512, 64, None, INT4_FORM, 0.45, false),
     ];
     for (lat, rope, pairs, form, tol, force_plain) in cases {
         let g = kv_graph(lat, rope, pairs);
@@ -63,13 +74,18 @@ fn kv_scatter_matches() {
             _ => Pins::default().activations(BF16_FORM).kept(form),
         };
         for &layout in &layouts {
-            // Odd-rope and wide-latent cases run on dense layouts.
+            let (nm, dp) = (
+                layout.name(),
+                layout.name() != "dense" && layout.name() != "paged",
+            );
             let wide_skip = if form.name() == "int4" {
-                layout.name() != "dense" && layout.name() != "paged"
+                dp
+            } else if pairs.is_none() {
+                (lat > 32 && nm != "dense") || dp
             } else {
-                lat > 32 && layout.name() != "dense"
+                lat > 32 && nm != "dense"
             };
-            if (rope == 6 && layout.name() != "dense" && layout.name() != "paged16") || wide_skip {
+            if (rope == 6 && nm != "dense" && nm != "paged16") || wide_skip {
                 continue;
             }
             for settings in runs() {
@@ -94,13 +110,35 @@ fn kv_scatter_matches() {
                     assert!(names.contains(&expect), "{names:?}");
                     assert!(!names.contains(&"scatter"), "{names:?}");
                     if form.name() != "int4" {
-                        assert!(!names.contains(&"join"), "{names:?}");
-                        assert!(!names.contains(&"strided"), "{names:?}");
+                        assert!(
+                            !names.contains(&"join") && !names.contains(&"strided"),
+                            "{names:?}"
+                        );
+                    }
+                    if pairs.is_none() {
+                        let s = plan
+                            .steps
+                            .iter()
+                            .find(|s| s.kernel.name() == expect)
+                            .unwrap();
+                        let tessera_lower::Source::Made(b) = s.kernel.source() else {
+                            panic!()
+                        };
+                        let tag = if form.name() == "int4" {
+                            "_n_wht_"
+                        } else {
+                            "_n_"
+                        };
+                        assert!(b.entry.contains(tag), "{}", b.entry);
                     }
                     assert!(plan.kept.iter().all(|k| k.1.form == form));
                     let got = run_step_w(&mut runner, plan, &settings, Some(&w), &inputs);
-                    let label = format!("{expect} {} {layout:?} {pairs:?}", form.name());
-                    close(&got, &want[0], tol, &label);
+                    close(
+                        &got,
+                        &want[0],
+                        tol,
+                        &format!("{expect} {} {layout:?} {pairs:?}", form.name()),
+                    );
                 }
             }
         }
