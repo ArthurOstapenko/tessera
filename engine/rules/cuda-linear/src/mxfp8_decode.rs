@@ -1,12 +1,14 @@
 //! High-occupancy direct-FMA MXFP8 thin-decode (M = 1..4) CUDA rules.
 
-use crate::{MatmulSite, match_matmul};
+use crate::{MatmulSite, match_matmul_with};
 use tessera_device::epilogue::{
     self, EPI_BIAS_ADD, EPI_GELU, EPI_GELU_TANH, EPI_ROW_SCALE_ADD, has_bias2, has_other,
 };
 use tessera_device::{Backend, cuda_rule, io_defs, needs};
 use tessera_graph::Order;
-use tessera_linear::io::{epi_accepts, push_epi_reads, weight_x_accepts, x_accepts};
+use tessera_linear::io::{
+    epi_accepts, mx8_code, mx8_weight, push_epi_reads, weight_x_accepts, x_accepts,
+};
 use tessera_linear::{Epi, MmDims, epi_mid_bf16, match_cuda_site};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
@@ -148,6 +150,7 @@ fn dec_source(k: &CudaMxfp8Decode) -> Source {
         .map(|f| (f.1, 1))
         .collect();
     defs.extend(k.evict.map(|v| ("MXD_EVICT", v as usize)));
+    defs.extend(mx8_code(k.form));
     let wide = k.kind == DecKind::Wide && k.wide_warps != WIDE_WARPS;
     defs.extend(wide.then_some(("MXD_WIDE_WARPS", k.wide_warps)));
     if let Some(blk) = k.min_blocks {
@@ -272,7 +275,7 @@ impl MmDims for DecSite {
 }
 
 fn pick_mm_site(tree: &Tree, mat: T) -> Option<DecSite> {
-    let s = match_matmul(tree, mat, "mxfp8", 256)?;
+    let s = match_matmul_with(tree, mat, mx8_weight, 256)?;
     (!has_blocking_knobs(tree, s.m)).then_some(())?;
     check_bounds(s.m, s.n, s.k)?;
     Some(DecSite(s))

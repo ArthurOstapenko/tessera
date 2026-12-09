@@ -48,7 +48,7 @@ TESSERA_FN void cbf_mma_stage(
                 lu_ldm4(a_nxt, &sw[arn][lu_swiz16(arn, (kk << 1u) | lah)]);
             }
 #pragma unroll
-            for (u32 mi = 0u; mi < 4u; mi++) prefill_mma_bf16(acc[ni][mi], a_cur, b[mi]);
+            for (u32 mi = 0u; mi < 4u; mi++) matmul::mma_bf16(acc[ni][mi], a_cur, b[mi]);
             if (ni < 3u) { a_cur[0] = a_nxt[0]; a_cur[1] = a_nxt[1]; a_cur[2] = a_nxt[2]; a_cur[3] = a_nxt[3]; }
         }
     }
@@ -93,7 +93,7 @@ TESSERA_FN void cbf_issue(
 }
 template <u32 OUT_MODE, bool SPLIT>
 TESSERA_FN void cbf_n256_run(
-    const mma::x_t* __restrict__ x, const u16* __restrict__ w, const mma::o_t* __restrict__ other,
+    const mma::x_t* __restrict__ x, const void* __restrict__ w, const mma::o_t* __restrict__ other,
     const u8* __restrict__ bias_p, mma::y_t* __restrict__ out, u32 m, u32 n, u32 k, u32 mode, u32 ks) {
     extern __shared__ u8 raw_smem[];
     cbf_smem& sm = *reinterpret_cast<cbf_smem*>(raw_smem);
@@ -104,8 +104,20 @@ TESSERA_FN void cbf_n256_run(
     u32 s0 = SPLIT ? ((p * steps) / ks) : 0u, s1 = SPLIT ? (((p + 1u) * steps) / ks) : steps;
     u32 tr = tid >> 2u, tc = tid & 3u, tsw = lu_swiz16(tr, tc);
     u32 okm = u32(tr < n) | (u32(tr + 128u < n) << 1u) | (u32(r0 + tr < m) << 2u);
-    const u16 *w0 = w + u64(tr) * k, *w1 = w0 + u64(128u) * k;
     const mma::x_t* xp = x + u64(r0 + tr) * k;
+#if defined(W_I8)  // Raw MXINT8 stages and one BF16 tile share `sw`.
+    auto raw = reinterpret_cast<u32 (*)[256][matmul::MX8_ROW_W]>(&sm.k.sw[0][0][0]); auto wide = reinterpret_cast<u32 (*)[16]>(&raw[3][0][0]);
+    u32 cr = tid >> 1u, ch = tid & 1u, kx = (tc << 3u);
+    auto issue = [&](u32 st, u32 si) {
+        matmul::mx8_stage<256u, CBF_THREADS>(raw[st], static_cast<const u8*>(w), 0u, n, u64(k >> 5u) * 33ull, si, steps, tid);
+#if defined(X_BF16)
+        matmul::cp16(&sm.k.sx[st][tr][tsw], xp + (si << 5u) + kx, (okm & 4u) && (si << 5u) + kx < k);
+#endif
+        matmul::cp_commit();
+    };
+#else
+    const u16 *w0 = static_cast<const u16*>(w) + u64(tr) * k, *w1 = w0 + u64(128u) * k; auto issue = [&](u32 st, u32 si) { cbf_issue(sm, st, si, xp, w0, w1, k, tr, tc, tsw, okm); };
+#endif
     float acc[4][4][4];
 #pragma unroll
     for (u32 ni = 0u; ni < 4u; ni++)
@@ -115,7 +127,7 @@ TESSERA_FN void cbf_n256_run(
     for (u32 pr = 0u; pr < 2u; pr++) {
         u32 si = s0 + pr;
         if (si < s1) {
-            cbf_issue(sm, pr, si, xp, w0, w1, k, tr, tc, tsw, okm);
+            issue(pr, si);
 #if !defined(X_BF16)
             u32 kk = (si << 5u) + (tc << 3u);
             bool xok = ((okm & 4u) != 0u) && (kk < k);
@@ -132,17 +144,23 @@ TESSERA_FN void cbf_n256_run(
         bool hn = nxt < s1;
         matmul::cp_wait1();
         prim::block_sync();
-        if (hn) cbf_issue(sm, ns, nxt, xp, w0, w1, k, tr, tc, tsw, okm);
+#if defined(W_I8)
+        matmul::mx8_widen(raw[st][cr], wide[cr], cr, s, ch); prim::block_sync();
+        const u32 (*sw)[16] = wide;
+#else
+        const u32 (*sw)[16] = sm.k.sw[st];
+#endif
+        if (hn) issue(ns, nxt);
         else matmul::cp_commit();
 #if !defined(X_BF16)
         u32 kn = (nxt << 5u) + (tc << 3u);
         bool xok = hn && ((okm & 4u) != 0u) && (kn < k);
         float4 v0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f), v1 = v0;
         cbf_ld8_cs(x, r0 + tr, k, kn, xok, v0, v1);
-        cbf_mma_stage(sm.k.sx[st], sm.k.sw[st], m_base, n_base, lane, acc);
+        cbf_mma_stage(sm.k.sx[st], sw, m_base, n_base, lane, acc);
         if (hn) *reinterpret_cast<uint4*>(&sm.k.sx[ns][tr][tsw]) = xok ? cbf_pk8(v0, v1) : make_uint4(0u, 0u, 0u, 0u);
 #else
-        cbf_mma_stage(sm.k.sx[st], sm.k.sw[st], m_base, n_base, lane, acc);
+        cbf_mma_stage(sm.k.sx[st], sw, m_base, n_base, lane, acc);
 #endif
         st = (st == 2u) ? 0u : (st + 1u); ns = (ns == 2u) ? 0u : (ns + 1u);
     }
@@ -187,16 +205,16 @@ TESSERA_FN void cbf_reduce_run(
 #define CBF_BODY(LIVE, STUB) STUB
 #endif
 extern "C" __global__ __launch_bounds__(CBF_THREADS, CBF_MIN_BLK)
-void cuda_bf16_n256_plain(const mma::x_t* __restrict__ x, const u16* __restrict__ w, mma::y_t* __restrict__ y, u32 m, u32 n, u32 k) {
+void cuda_bf16_n256_plain(const mma::x_t* __restrict__ x, const void* __restrict__ w, mma::y_t* __restrict__ y, u32 m, u32 n, u32 k) {
     CBF_BODY((cbf_n256_run<0u, false>(x, w, nullptr, nullptr, y, m, n, k, 0u, 1u)), ((void)x, (void)w, (void)y, (void)m, (void)n, (void)k));
 }
 #define CBF_EPI_ENTRY(NAME, OUT_MODE) \
-    extern "C" __global__ __launch_bounds__(CBF_THREADS, CBF_MIN_BLK) void NAME(const mma::x_t* __restrict__ x, const u16* __restrict__ w, const mma::o_t* __restrict__ o, const u8* __restrict__ b, mma::y_t* __restrict__ y, u32 m, u32 n, u32 k, u32 mode) { \
+    extern "C" __global__ __launch_bounds__(CBF_THREADS, CBF_MIN_BLK) void NAME(const mma::x_t* __restrict__ x, const void* __restrict__ w, const mma::o_t* __restrict__ o, const u8* __restrict__ b, mma::y_t* __restrict__ y, u32 m, u32 n, u32 k, u32 mode) { \
         CBF_BODY((cbf_n256_run<OUT_MODE, false>(x, w, o, b, y, m, n, k, mode, 1u)), ((void)x, (void)w, (void)o, (void)b, (void)y, (void)m, (void)n, (void)k, (void)mode)); }
 CBF_EPI_ENTRY(cuda_bf16_n256_sig, 1u)
 CBF_EPI_ENTRY(cuda_bf16_n256_epi, 2u)
 extern "C" __global__ __launch_bounds__(CBF_THREADS, CBF_MIN_BLK)
-void cuda_bf16_n256_sk(const mma::x_t* __restrict__ x, const u16* __restrict__ w, mma::y_t* __restrict__ part, u32 m, u32 n, u32 k, u32 ks) {
+void cuda_bf16_n256_sk(const mma::x_t* __restrict__ x, const void* __restrict__ w, mma::y_t* __restrict__ part, u32 m, u32 n, u32 k, u32 ks) {
     CBF_BODY((cbf_n256_run<0u, true>(x, w, nullptr, nullptr, part, m, n, k, 0u, ks)), ((void)x, (void)w, (void)part, (void)m, (void)n, (void)k, (void)ks));
 }
 #define CBF_RED_ENTRY(NAME, OUT_MODE) \

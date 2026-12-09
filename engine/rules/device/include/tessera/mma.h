@@ -18,6 +18,11 @@ TESSERA_FN void load4(const float* p, float v[4]) {
 
 #if defined(TESSERA_CUDA)
 
+// Native MX Tensor-Core paths take E4M3 weight codes only.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && !defined(W_I8)
+#define TESSERA_MX_NATIVE 1
+#endif
+
 template <bool EVICT = false>
 TESSERA_FN void ld_nc_v4(const u8* p, u32 dst[4]) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -93,6 +98,41 @@ TESSERA_FN float2 e4m3x2_to_f32x2(u32 packed) {
 
 TESSERA_FN float e4m3_to_f32(u32 byte) {
     return e4m3x2_to_f32x2(byte & 0xFFu).x;
+}
+
+// Two signed bytes as f16x2, exact for every byte.
+TESSERA_FN u32 i8x2_to_f16x2(u16 q) {
+    // 0x64XX is 1024 + XX: flipped bytes give 1152 + value.
+    u32 h, out;
+    asm("prmt.b32 %0, %1, %2, 0x5140;" : "=r"(h) : "r"(u32(q) ^ 0x8080u), "r"(0x64646464u));
+    asm("sub.rn.f16x2 %0, %1, %2;" : "=r"(out) : "r"(h), "r"(0x64806480u));
+    return out;
+}
+
+// Two weight codes as f16x2: E4M3, or `W_I8` bytes.
+TESSERA_FN u32 w8x2_to_f16x2(u16 q) {
+#if defined(W_I8)
+    return i8x2_to_f16x2(q);
+#else
+    return e4m3x2_to_f16x2(q);
+#endif
+}
+
+// Two weight codes as floats.
+TESSERA_FN float2 w8x2_to_f32x2(u32 packed) {
+#if defined(W_I8)
+    u32 v = packed ^ 0x8080u;
+    const float bias = 8388736.0f;
+    return make_float2(__uint_as_float(0x4B000000u | (v & 0xFFu)) - bias,
+                       __uint_as_float(0x4B000000u | ((v >> 8u) & 0xFFu)) - bias);
+#else
+    return e4m3x2_to_f32x2(packed);
+#endif
+}
+
+// One weight code as a float.
+TESSERA_FN float w8_to_f32(u32 byte) {
+    return w8x2_to_f32x2(byte & 0xFFu).x;
 }
 
 TESSERA_FN u16 f32_to_bf16(float v) {

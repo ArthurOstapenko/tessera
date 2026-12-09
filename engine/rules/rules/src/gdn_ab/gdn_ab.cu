@@ -78,8 +78,8 @@ TESSERA_FN void gab_load_mx8(const u8* row_p, u32 i, bool safe_word, float4& w0,
         q1 = u32(gab_ldg(q + 4u)) | (u32(gab_ldg(q + 5u)) << 8u) | (u32(gab_ldg(q + 6u)) << 16u) |
              (u32(gab_ldg(q + 7u)) << 24u);
     }
-    w0 = prim::from_e4m3x4(q0);
-    w1 = prim::from_e4m3x4(q1);
+    w0 = prim::from_w8x4(q0);
+    w1 = prim::from_w8x4(q1);
     w0.x *= sc; w0.y *= sc; w0.z *= sc; w0.w *= sc;
     w1.x *= sc; w1.y *= sc; w1.z *= sc; w1.w *= sc;
 }

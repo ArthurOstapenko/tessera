@@ -13,14 +13,8 @@ use tessera_testkit::{run, scratch, toolkit};
 
 /// The tiled kernel's text and entry name.
 fn tiled_text(dialect: Dialect, (schedule, parts): (Schedule, u32)) -> (String, String) {
-    let form = match parts {
-        0 => F32_FORM,
-        _ => BF16_FORM,
-    };
-    let x_form = match parts {
-        1 => BF16_FORM,
-        _ => F32_FORM,
-    };
+    let form = if parts == 0 { F32_FORM } else { BF16_FORM };
+    let x_form = if parts == 1 { BF16_FORM } else { F32_FORM };
     let tiled = Tiled {
         product: Product {
             m: 64,
@@ -68,17 +62,19 @@ fn hip_probe(lanes: usize) -> String {
 fn toolkits_agree() {
     let dir = scratch("platforms");
     std::fs::create_dir_all(&dir).unwrap();
-    let (cuda, _) = tiled_text(Dialect::Cuda, (SCHEDULES[0], 0));
-    let (parts, _) = tiled_text(Dialect::Cuda, (PARTS[1], 3));
-    let (bf16, _) = tiled_text(Dialect::Cuda, (BF16[1], 1));
     let (metal, entry) = tiled_text(Dialect::Metal, (SCHEDULES[0], 0));
-    std::fs::write(dir.join("tiled.cu"), cuda).unwrap();
-    std::fs::write(dir.join("parts.cu"), parts).unwrap();
-    std::fs::write(dir.join("bf16.cu"), bf16).unwrap();
-    std::fs::write(dir.join("probe.cpp"), hip_probe(32)).unwrap();
-    std::fs::write(dir.join("probe64.cpp"), hip_probe(64)).unwrap();
-    std::fs::write(dir.join("tiled.metal"), metal).unwrap();
-    std::fs::write(dir.join("tiled.mtlp-json"), pipeline_script(&entry)).unwrap();
+    let files = [
+        ("tiled.cu", tiled_text(Dialect::Cuda, (SCHEDULES[0], 0)).0),
+        ("parts.cu", tiled_text(Dialect::Cuda, (PARTS[1], 3)).0),
+        ("bf16.cu", tiled_text(Dialect::Cuda, (BF16[1], 1)).0),
+        ("probe.cpp", hip_probe(32)),
+        ("probe64.cpp", hip_probe(64)),
+        ("tiled.metal", metal),
+        ("tiled.mtlp-json", pipeline_script(&entry)),
+    ];
+    for (name, body) in files {
+        std::fs::write(dir.join(name), body).unwrap();
+    }
     for row in rows() {
         let backend = backend_of(&row).to_string();
         if row.check.is_empty() || !toolkit(&backend) {
@@ -123,7 +119,7 @@ fn check_cuda(tile: &Option<[usize; 3]>, pdl: bool, target: &str, dir: &Path) {
         .collect();
     assert!(
         sass.contains("HMMA.1688"),
-        "{target}: no 16x8x8 tf32 tile in the SASS. It has {ops:?}"
+        "{target}: no 16x8x8 tf32 tile. Has {ops:?}"
     );
     let (_, ptx) = run("nvcc", &[&arch, "-ptx", "-o", "-", "tiled.cu"], dir);
     assert_eq!(
@@ -139,8 +135,7 @@ fn check_parts(listed: bool, target: &str, file: &str, dir: &Path) {
         return;
     }
     let arch = format!("-arch={target}");
-    let args = [&arch, "-cubin", "-o", "parts.cubin", file];
-    let (built, log) = run("nvcc", &args, dir);
+    let (built, log) = run("nvcc", &[&arch, "-cubin", "-o", "parts.cubin", file], dir);
     assert!(built, "{target}: {log}");
     let (_, sass) = run("cuobjdump", &["-sass", "parts.cubin"], dir);
     assert!(
@@ -156,25 +151,14 @@ fn check_rocm(tile: &Option<[usize; 3]>, target: &str, dir: &Path) {
         ("probe.cpp", "-mno-wavefrontsize64"),
         ("probe64.cpp", "-mwavefrontsize64"),
     ] {
-        let args = [
-            "-x",
-            "c++",
-            "--target=amdgcn-amd-amdhsa",
-            &cpu,
-            wave,
-            "-nogpulib",
-            "-O2",
-            "-S",
-            "-o",
-            "-",
-            probe,
-        ];
-        let (built, asm) = run("clang++", &args, dir);
+        let base = ["-x", "c++", "--target=amdgcn-amd-amdhsa", &cpu, wave];
+        let tail = ["-nogpulib", "-O2", "-S", "-o", "-", probe];
+        let (built, asm) = run("clang++", &[base.as_slice(), tail.as_slice()].concat(), dir);
         assert_eq!(built, tile.is_some(), "{target} {wave}: {asm}");
         if tile.is_some() {
             assert!(
                 asm.contains("v_wmma_f32_16x16x16_f16"),
-                "{target} {wave}: no wmma in the assembly"
+                "{target} {wave}: no wmma"
             );
         }
     }
@@ -188,7 +172,7 @@ fn check_metal(tile: &Option<[usize; 3]>, target: &str, dir: &Path) {
     let (ok, log) = xcrun(&["metallib", "tiled.ir", "-o", "tiled.metallib"]);
     assert!(ok, "metallib: {log}");
     let (out, script) = ("tiled.binary.metallib", "tiled.mtlp-json");
-    let (built, log) = xcrun(&[
+    let args = [
         "metal-tt",
         "-arch",
         target,
@@ -196,7 +180,8 @@ fn check_metal(tile: &Option<[usize; 3]>, target: &str, dir: &Path) {
         script,
         "-o",
         out,
-    ]);
+    ];
+    let (built, log) = xcrun(&args);
     assert_eq!(built, tile.is_some(), "{target}: {log}");
     if tile.is_none() {
         return;

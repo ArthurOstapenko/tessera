@@ -188,8 +188,8 @@ TESSERA_FN float smlp_dot8_mxfp8(
     bool safe_word) {
     float sc = smlp_e8m0(__ldg(gp));
     uint2 q = smlp_load_u8x8(gp + 1u + (elem_oct << 3u), safe_word);
-    float4 w0 = smlp_scale4(prim::from_e4m3x4(q.x), sc);
-    float4 w1 = smlp_scale4(prim::from_e4m3x4(q.y), sc);
+    float4 w0 = smlp_scale4(prim::from_w8x4(q.x), sc);
+    float4 w1 = smlp_scale4(prim::from_w8x4(q.y), sc);
     acc = smlp_fma4(acc, w0, x0);
     return smlp_fma4(acc, w1, x1);
 }

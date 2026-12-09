@@ -24,6 +24,15 @@
 #ifndef MM_BF128X128_BLK
 #define MM_BF128X128_BLK MM_BF_D128
 #endif
+#ifndef MM_MXI8_BLK
+#define MM_MXI8_BLK 2
+#endif
+#ifndef MM_MXI8_SK_BLK
+#define MM_MXI8_SK_BLK 2
+#endif
+#ifndef MM_MXI8_BIG_BLK
+#define MM_MXI8_BIG_BLK 2
+#endif
 
 static __device__ __forceinline__ void bf_cp16(void* dst, const void* src, bool ok) {
     matmul::cp16_bf16(dst, src, ok);
@@ -222,6 +231,10 @@ extern "C" __global__ __launch_bounds__(MM_BF_THREADS, MM_BF64_BLK) void tessera
 #else
 // 3-stage pipelined native BF16 Tensor-Core matmul, 128x128 per block.
 extern "C" __global__ __launch_bounds__(MM_BF_THREADS, MM_BF128X128_BLK) void tessera_mm_bf128x128(const mma::x_t* x, const u16* w, const mma::o_t* o, const u8* b, mma::y_t* y, u32 m, u32 n, u32 k, u32 md) { __shared__ bf128x128_smem sm; fg_bf16_128x128(x, w, o, b, y, m, n, k, md, sm); }
+// MXINT8 weights on BF16 Tensor Cores, whole and split-K.
+extern "C" __global__ __launch_bounds__(MM_BF_THREADS, MM_MXI8_BLK) void tessera_mm_mxi8(const mma::x_t* x, const u8* w, const mma::o_t* o, const u8* b, mma::y_t* y, u32 m, u32 n, u32 k, u32 md) { __shared__ matmul::mx8_smem<64u> sm; matmul::mx8_tile<64u, false>(x, w, o, b, y, m, n, k, md, 1u, sm); }
+extern "C" __global__ __launch_bounds__(MM_BF_THREADS, MM_MXI8_SK_BLK) void tessera_mm_mxi8_sk(const mma::x_t* x, const u8* w, const mma::o_t* o, const u8* b, mma::y_t* y, u32 m, u32 n, u32 k, u32 md, u32 ks) { __shared__ matmul::mx8_smem<64u> sm; matmul::mx8_tile<64u, true>(x, w, o, b, y, m, n, k, md, ks, sm); }
+extern "C" __global__ __launch_bounds__(MM_BF_THREADS, MM_MXI8_BIG_BLK) void tessera_mm_mxi8_128(const mma::x_t* x, const u8* w, const mma::o_t* o, const u8* b, mma::y_t* y, u32 m, u32 n, u32 k, u32 md) { __shared__ matmul::mx8_smem<128u> sm; matmul::mx8_tile<128u, false>(x, w, o, b, y, m, n, k, md, 1u, sm); }
 // Pipelined native BF16 Tensor-Core matmul, 64x128 per block.
 extern "C" __global__ __launch_bounds__(MM_BF_THREADS, MM_BF128_BLK) void tessera_mm_bf128(const mma::x_t* x, const u16* w, const mma::o_t* o, const u8* b, mma::y_t* y, u32 m, u32 n, u32 k, u32 md) { __shared__ bf_smem<128u> sm; fg_bf16_tile<128u, false>(x, w, o, b, y, m, n, k, md, 1u, sm); }
 // Pipelined native BF16 Tensor-Core matmul, 64x64 per block.

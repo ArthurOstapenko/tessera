@@ -1,6 +1,6 @@
 use crate::block::{
-    INT2_G32, INT4_G32, INT4_G128, INT8_G16, INT8_G64, INT8_G128, MXFP4, MXFP8, NVFP4, NVFP4_G16,
-    Q4_0, Q8_0, join_nvfp4,
+    INT2_G32, INT4_G32, INT4_G128, INT8_G16, INT8_G64, INT8_G128, MXFP4, MXFP8, MXINT8, NVFP4,
+    NVFP4_G16, Q4_0, Q8_0, join_nvfp4,
 };
 use crate::form::Form;
 
@@ -16,6 +16,7 @@ fn blocks_round_trip() {
         (&NVFP4, 0.17),
         (&NVFP4_G16, 0.17),
         (&MXFP8, 0.07),
+        (&MXINT8, 0.01),
         (&MXFP4, 0.17),
         (&INT4_G32, 0.07),
         (&INT4_G128, 0.07),
@@ -51,8 +52,13 @@ fn blocks_round_trip() {
         (68, 36, 40)
     );
     assert_eq!(
-        (MXFP8.bytes(64), MXFP4.bytes(64), INT4_G128.bytes(128)),
-        (66, 34, 66)
+        (
+            MXFP8.bytes(64),
+            MXINT8.bytes(64),
+            MXFP4.bytes(64),
+            INT4_G128.bytes(128)
+        ),
+        (66, 66, 34, 66)
     );
     assert_eq!(
         (Q4_0.elements(36), NVFP4.offset(32), NVFP4.offset(0)),
@@ -128,7 +134,7 @@ fn pack_and_dot_edges() {
 
     let forms: &[&dyn Form] = &[
         &Q8_0, &Q4_0, &NVFP4, &NVFP4_G16, &MXFP8, &MXFP4, &INT4_G32, &INT4_G128, &INT2_G32,
-        &INT2_G128, &FP8_G128, &INT8_G16, &INT8_G64, &INT8_G128,
+        &INT2_G128, &FP8_G128, &INT8_G16, &INT8_G64, &INT8_G128, &MXINT8,
     ];
     // Zero blocks must unpack to zero for every code bias.
     let zeros = vec![0.0f32; 128];
@@ -169,4 +175,13 @@ fn pack_and_dot_edges() {
     use crate::block::Encode;
     assert!(Nibble::scale(&[2.0, -2.0, 0.5]) < 0.0);
     assert!(Nibble::scale(&[-2.0, 2.0, 0.5]) > 0.0);
+    // MXINT8 codes: infinities saturate to +-127, NaN packs zero.
+    let mut edge = vec![0.25f32; 64];
+    edge[..3].copy_from_slice(&[f32::NEG_INFINITY, f32::INFINITY, f32::NAN]);
+    edge[32..].fill(f32::NAN);
+    let packed = MXINT8.pack(&edge);
+    let codes: Vec<u8> = [&packed[1..33], &packed[34..66]].concat();
+    assert!(!codes.contains(&0x80), "mxint8 code -128");
+    assert_eq!(&codes[..3], &[0x81, 0x7F, 0x00]);
+    assert!(codes[32..].iter().all(|&c| c == 0), "mxint8 NaN block");
 }

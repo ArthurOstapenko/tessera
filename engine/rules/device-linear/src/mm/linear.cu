@@ -73,12 +73,12 @@ static __device__ __forceinline__ u16 fg_u16_s(const u32* s, u32 byte_off) {
     return fg_u16_odd(s, byte_off);
 }
 
-static __device__ __forceinline__ u32 fg_e4m3_f16(u16 q) {
-    return mma::e4m3x2_to_f16x2(q);
+static __device__ __forceinline__ u32 fg_w8_f16(u16 q) {
+    return mma::w8x2_to_f16x2(q);
 }
 
-static __device__ __forceinline__ u32 fg_e4m3_bf16(u16 q) {
-    u32 h = mma::e4m3x2_to_f16x2(q);
+static __device__ __forceinline__ u32 fg_w8_bf16(u16 q) {
+    u32 h = mma::w8x2_to_f16x2(q);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     u32 x = (h & 0x80008000u) | ((h >> 3u) & 0x0FFF0FFFu), out;
     u32 nan = ((h & 0x7FFF7FFFu) + 0x04000400u) & 0x80008000u;
@@ -159,7 +159,7 @@ static __device__ __forceinline__ void fg_mx_mma_blk(
     u32 k_col, u32 g, u32 t, u32 lane, float acc[NT][4]) {
     const u8* sb0 = reinterpret_cast<const u8*>(sw0);
     const u8* sb1 = reinterpret_cast<const u8*>(sw1);
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && !defined(MM_MX_W8A16)
+#if defined(TESSERA_MX_NATIVE) && !defined(MM_MX_W8A16)
     u32 e0 = sb0[b_off], e1 = sb1[b_off];
     u32 sa = (lane & 1u) ? e1 : e0;
     u32 q_off = b_off + 1u + (t << 2);
@@ -215,10 +215,10 @@ static __device__ __forceinline__ void fg_mx_mma_blk(
         fg_bf16_load_row(xp + 16u, bh1_0[0], bh1_0[1], bl1_0[0], bl1_0[1]);
     }
     u32 q0 = b_off + 1u + (t << 1), q1 = q0 + 16u;
-    u32 a0[4] = {fg_e4m3_bf16(fg_u16_s(sw0, q0)), fg_e4m3_bf16(fg_u16_s(sw1, q0)),
-                 fg_e4m3_bf16(fg_u16_s(sw0, q0 + 8u)), fg_e4m3_bf16(fg_u16_s(sw1, q0 + 8u))};
-    u32 a1[4] = {fg_e4m3_bf16(fg_u16_s(sw0, q1)), fg_e4m3_bf16(fg_u16_s(sw1, q1)),
-                 fg_e4m3_bf16(fg_u16_s(sw0, q1 + 8u)), fg_e4m3_bf16(fg_u16_s(sw1, q1 + 8u))};
+    u32 a0[4] = {fg_w8_bf16(fg_u16_s(sw0, q0)), fg_w8_bf16(fg_u16_s(sw1, q0)),
+                 fg_w8_bf16(fg_u16_s(sw0, q0 + 8u)), fg_w8_bf16(fg_u16_s(sw1, q0 + 8u))};
+    u32 a1[4] = {fg_w8_bf16(fg_u16_s(sw0, q1)), fg_w8_bf16(fg_u16_s(sw1, q1)),
+                 fg_w8_bf16(fg_u16_s(sw0, q1 + 8u)), fg_w8_bf16(fg_u16_s(sw1, q1 + 8u))};
 #pragma unroll
     for (u32 ti = 0u; ti < NT; ti++) {
         float tmp[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -376,7 +376,7 @@ static __device__ __forceinline__ void fg_mxfp8_mm(const mma::x_t* x, const u8* 
     }
 }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if defined(TESSERA_MX_NATIVE)
 static __device__ __forceinline__ void fg_mx64_mma_sub(
     const u32* sw0, const u32* sw1, const u32 (*sx)[36], const u32* sxs,
     u32 base_off, u32 m_base, u32 g, u32 t, u32 lane, float acc[4][4]) {
@@ -444,7 +444,7 @@ static __device__ __forceinline__ void fg_mx64_accum(
     const mma::x_t* x, const u8* w, u32 m, u32 n, u32 k, u32 r0, u32 n0, u32 ch0, u32 ch1,
     u64 row_bytes, bool k512, u32 tid, u32 warp, u32 lane, u32 g, u32 t, u32 n_base, u32 m_base,
     u32 odd_g, fg_mx64_smem& sm, float acc[4][4]) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if defined(TESSERA_MX_NATIVE)
     if (k512) {
         u64 off = u64(ch0 >> 1u) * 528ull;
         uint4 cur[8], tail;
@@ -540,11 +540,11 @@ static __device__ __forceinline__ void fg_mx64_accum(
                 for (u32 ks_i = 0u; ks_i < 2u; ks_i++) {
                     u32 q_off = b_off + 1u + (ks_i << 4) + (t << 1), a[4];
                     if (blk == 0u) {
-                        a[0] = fg_e4m3_f16(fg_u16_odd(sw0, q_off)); a[1] = fg_e4m3_f16(fg_u16_odd(sw1, q_off));
-                        a[2] = fg_e4m3_f16(fg_u16_odd(sw0, q_off + 8u)); a[3] = fg_e4m3_f16(fg_u16_odd(sw1, q_off + 8u));
+                        a[0] = fg_w8_f16(fg_u16_odd(sw0, q_off)); a[1] = fg_w8_f16(fg_u16_odd(sw1, q_off));
+                        a[2] = fg_w8_f16(fg_u16_odd(sw0, q_off + 8u)); a[3] = fg_w8_f16(fg_u16_odd(sw1, q_off + 8u));
                     } else {
-                        a[0] = fg_e4m3_f16(*reinterpret_cast<const u16*>(sb0 + q_off)); a[1] = fg_e4m3_f16(*reinterpret_cast<const u16*>(sb1 + q_off));
-                        a[2] = fg_e4m3_f16(*reinterpret_cast<const u16*>(sb0 + q_off + 8u)); a[3] = fg_e4m3_f16(*reinterpret_cast<const u16*>(sb1 + q_off + 8u));
+                        a[0] = fg_w8_f16(*reinterpret_cast<const u16*>(sb0 + q_off)); a[1] = fg_w8_f16(*reinterpret_cast<const u16*>(sb1 + q_off));
+                        a[2] = fg_w8_f16(*reinterpret_cast<const u16*>(sb0 + q_off + 8u)); a[3] = fg_w8_f16(*reinterpret_cast<const u16*>(sb1 + q_off + 8u));
                     }
                     u32 xu = (blk << 4) + (ks_i << 3) + t;
 #pragma unroll
@@ -648,7 +648,7 @@ template <bool SPLIT>
 static __device__ __forceinline__ void fg_mxfp8_r64_dbuf_run(
     const mma::x_t* x, const u8* w, const mma::o_t* other, mma::y_t* out, u32 m, u32 n, u32 k,
     u32 mode, u32 ks) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if defined(TESSERA_MX_NATIVE)
     extern __shared__ uint4 raw_smem[];
     fg_mx64_dbuf_smem& sm = *reinterpret_cast<fg_mx64_dbuf_smem*>(raw_smem);
     u32 is_last = 0u;
@@ -682,7 +682,7 @@ static __device__ __forceinline__ void fg_mxfp8_multi_run(
     u32* c_ptr = SPLIT ? (cnt + ob_base) : nullptr;
     u32 bx_l = SPLIT ? (p * (n >> SH) + ob_l) : ob_l;
     if constexpr (DBUF) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if defined(TESSERA_MX_NATIVE)
         extern __shared__ uint4 raw_smem[];
         fg_mx64_dbuf_smem& sm = *reinterpret_cast<fg_mx64_dbuf_smem*>(raw_smem);
         fg_mxfp8_r64<SPLIT, SPLIT>(x, w, nullptr, y, p_ptr, c_ptr, m, n, k, 0u, ks, sm, is_last,

@@ -4,7 +4,7 @@ use crate::epi::{gemv_launch, gemv_load_for};
 use crate::{Backend, WARPS, cuda_rule, needs, rocm_rule, trip};
 use tessera_graph::{Act, Op, Order, Stage};
 use tessera_linear::gemv_epilogue;
-use tessera_linear::io::{THREADS, weight_x_accepts, x_accepts};
+use tessera_linear::io::{THREADS, mx8_code, weight_x_accepts, x_accepts};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{Draft, Kernel, Launch, Load, Needs, Ops, Shape, Source, Step, T, Term, Tree};
 
@@ -384,6 +384,7 @@ fn gemv_source(k: &FastGemv) -> Source {
             defs.push((name, v as usize));
         }
     }
+    defs.extend(mx8_code(k.form));
     gemv_source_with(entry, defs)
 }
 
@@ -490,8 +491,10 @@ fn cuda_kind(tree: &Tree, mat: T, n: usize, k: usize) -> Option<Result<GemvPick,
         // A part trip leaves warp lanes idle: lanes is faster.
         "bf16" if k.is_multiple_of(8) => return None,
         "bf16" => return Some(Err(format!("k={k} is not a multiple of 8 for bf16"))),
-        "mxfp8" if k.is_multiple_of(128) => GemvKind::Mxfp8,
-        "mxfp8" => return Some(Err(format!("k={k} is not a multiple of 128 for mxfp8"))),
+        "mxfp8" | "mxint8" if k.is_multiple_of(128) => GemvKind::Mxfp8,
+        f @ ("mxfp8" | "mxint8") => {
+            return Some(Err(format!("k={k} is not a multiple of 128 for {f}")));
+        }
         "int4_g32" if k.is_multiple_of(256) && n.is_multiple_of(2) => GemvKind::Int4,
         "int4_g32" if !k.is_multiple_of(256) => {
             return Some(Err(format!("k={k} is not a multiple of 256 for int4_g32")));
@@ -501,7 +504,7 @@ fn cuda_kind(tree: &Tree, mat: T, n: usize, k: usize) -> Option<Result<GemvPick,
         "f32" if n <= 128 => return None,
         other => {
             return Some(Err(format!(
-                "weight form {other} (supports bf16, mxfp8, int4_g32)"
+                "weight form {other} (supports bf16, mxfp8, mxint8, int4_g32)"
             )));
         }
     };

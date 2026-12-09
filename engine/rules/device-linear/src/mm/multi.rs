@@ -7,7 +7,7 @@ use super::{linear_source_with, mx8_source_with};
 use crate::{io_defs, needs};
 use tessera_device::Backend;
 use tessera_graph::Order;
-use tessera_linear::io::{pick_divisor, x_accepts};
+use tessera_linear::io::{mx8_code, pick_divisor, x_accepts};
 use tessera_linear::{MatmulBase, find_mxfp8_siblings};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
@@ -173,6 +173,7 @@ fn multi_source(k: &FastMmMulti) -> Source {
             defs.push(("MM_MX_W8A16", 1));
         }
     }
+    defs.extend(mx8_code(k.form));
     linear_source_with(k.entry(), defs)
 }
 
@@ -305,6 +306,30 @@ fn pack_group(x: Read, group: &[(T, T, usize)]) -> ([usize; 3], Vec<Read>) {
     (ns, reads)
 }
 
+fn multi_kernel(
+    first: &MatmulBase,
+    ns: [usize; 3],
+    count: usize,
+    ks: usize,
+    y_bf16: bool,
+) -> FastMmMulti {
+    FastMmMulti {
+        count: count as u8,
+        m: first.m,
+        ns,
+        k: first.k,
+        ks,
+        tier: 4,
+        dbuf: false,
+        w8a16: false,
+        x_bf16: first.x_bf16,
+        y_bf16,
+        min_blocks: None,
+        evict: None,
+        form: first.form,
+    }
+}
+
 fn finish_multi_draft(
     kernel: FastMmMulti,
     reads: Vec<Read>,
@@ -373,19 +398,11 @@ fn propose_mm_multi_for(tree: &Tree, at: T, r64_dbuf: bool) -> Option<Vec<Draft>
         pick_divisor(chunks, d, d)
     };
     let kernel = FastMmMulti {
-        count: group.len() as u8,
-        m: first.m,
-        ns,
-        k: first.k,
-        ks,
         tier,
-        dbuf: tier == 3 && r64_dbuf,
+        dbuf: tier == 3 && r64_dbuf && first.form.name() == "mxfp8",
         w8a16,
-        x_bf16: first.x_bf16,
-        y_bf16,
         min_blocks,
-        evict: None,
-        form: first.form,
+        ..multi_kernel(&first, ns, group.len(), ks, y_bf16)
     };
     Some(vec![finish_multi_draft(kernel, reads, &group, total_nb)])
 }
@@ -400,9 +417,10 @@ pub(super) fn propose_mm_multi_fallback(tree: &Tree, at: T) -> Option<Vec<Draft>
 
 fn draft_multi_mx8(tree: &Tree, at: T, wide: bool) -> Option<Vec<Draft>> {
     let (first, group, total_nb, y_bf16) = find_multi_group(tree, at, 9, 256)?;
-    if !group
-        .iter()
-        .all(|&(t, _, n)| n.is_multiple_of(64) && tree.compute_at(t) == Compute::Bf16)
+    if first.form.name() != "mxfp8"
+        || !group
+            .iter()
+            .all(|&(t, _, n)| n.is_multiple_of(64) && tree.compute_at(t) == Compute::Bf16)
     {
         return None;
     }
@@ -429,19 +447,8 @@ fn draft_multi_mx8(tree: &Tree, at: T, wide: bool) -> Option<Vec<Draft>> {
         x_bf16: first.x_bf16,
     };
     let kernel = FastMmMulti {
-        count: group.len() as u8,
-        m: first.m,
-        ns,
-        k: first.k,
-        ks,
-        tier: 4,
-        dbuf: false,
-        w8a16: false,
-        x_bf16: first.x_bf16,
-        y_bf16,
-        min_blocks: None,
         evict,
-        form: first.form,
+        ..multi_kernel(&first, ns, group.len(), ks, y_bf16)
     };
     Some(vec![
         Draft::new(prep, [Read::Node(first.x)], mxfp8_pre_len(first.m, first.k)),

@@ -376,8 +376,12 @@ impl Module {
         }
     }
 
-    /// The text after one `#define` for each of `values`.
-    fn prefixed(&'static self, values: &[Option<usize>]) -> &'static str {
+    /// The text after a `#define` per value, then per `extra`.
+    fn prefixed(
+        &'static self,
+        values: &[Option<usize>],
+        extra: &[(&'static str, usize)],
+    ) -> &'static str {
         let mut defs = Vec::new();
         if self.uses(LANES_DEFINE) {
             defs.push((LANES_DEFINE, LANES.to_string()));
@@ -387,13 +391,21 @@ impl Module {
                 defs.push((d.define, v.to_string()));
             }
         }
+        for &(name, v) in extra {
+            defs.push((name, v.to_string()));
+        }
         let prefix = define_prefix(defs.iter().map(|(k, v)| (*k, v.as_str())));
         prefixed(&prefix.expect("valid define"), self.text())
     }
 
-    /// The text for `entry`, after one `#define` for each value.
-    pub fn source<const N: usize>(&'static self, tune: Tune<N>, entry: &'static str) -> Source {
-        let text = self.prefixed(&tune.0);
+    /// The text for `entry` after each value and `extra` define.
+    pub fn source<const N: usize>(
+        &'static self,
+        tune: Tune<N>,
+        entry: &'static str,
+        extra: &[(&'static str, usize)],
+    ) -> Source {
+        let text = self.prefixed(&tune.0, extra);
         Source::only(self.backend().expect("a backend crate"), text, entry)
     }
 
@@ -431,7 +443,7 @@ impl Module {
         for (at, d, value) in self.takes() {
             let mut values = fixed.clone();
             values[at] = Some(value);
-            out.push((format!("{}={value}", d.name), self.prefixed(&values)));
+            out.push((format!("{}={value}", d.name), self.prefixed(&values, &[])));
         }
         out
     }
@@ -804,8 +816,22 @@ macro_rules! kernel_base {
             }
 
             /// The file's text for `entry`, after its defines.
-            pub fn source(&self, tune: Tune, entry: &'static str) -> $crate::module::Source {
-                self.module.source(tune.0, entry)
+            pub fn source(
+                &self,
+                tune: impl Into<Tuned>,
+                entry: &'static str,
+            ) -> $crate::module::Source {
+                let (tune, extra) = tune.into();
+                self.module.source(tune.0, entry, extra.as_slice())
+            }
+        }
+
+        /// A tune with a define that no knob sets.
+        pub type Tuned = (Tune, Option<(&'static str, usize)>);
+
+        impl From<Tune> for Tuned {
+            fn from(tune: Tune) -> Self {
+                (tune, None)
             }
         }
     };

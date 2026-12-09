@@ -1,11 +1,11 @@
 //! Warp-split-K narrow and multi-output MXFP8 CUDA decode GEMV.
 
 use crate::mxfp8_decode::check_bounds;
-use crate::{MatmulSite, match_matmul, plain_bf16};
+use crate::{MatmulSite, match_matmul_with, plain_bf16};
 use tessera_device::{Backend, cuda_rule, io_defs, needs};
 use tessera_graph::{Op, Order, Stage};
 use tessera_linear::gemv_epilogue;
-use tessera_linear::io::x_accepts;
+use tessera_linear::io::{mx8_code, mx8_weight, x_accepts};
 use tessera_lower::form::{Load as Stored, writable};
 use tessera_lower::module::Target;
 use tessera_lower::{
@@ -62,7 +62,7 @@ fn load_hint_for(hint: Option<usize>, chip: &str) -> usize {
     launches = kernel_launches,
     shape = kernel_shape(self),
     load = kernel_load,
-    load_key = load_key(((self.count, self.ns, self.k), (self.x_bf16, self.y_bf16, self.epi.0, self.epi.1, self.cfg))),
+    load_key = load_key(((self.count, self.ns, self.k, self.form.name()), (self.x_bf16, self.y_bf16, self.epi.0, self.epi.1, self.cfg))),
     pdl,
 )]
 struct Mxfp8Gemv {
@@ -110,6 +110,7 @@ fn kernel_source(k: &Mxfp8Gemv) -> Source {
         defs.push(("MN_EPI", usize::from(k.epi.0)));
         defs.extend((k.epi.1 != 0).then_some(("MN_MID_BF16", usize::from(k.epi.1))));
     }
+    defs.extend(mx8_code(k.form));
     cuda_source_with(e, defs)
 }
 
@@ -204,7 +205,7 @@ fn narrow_mid_bf16(tree: &Tree, at: T, mat: T, mode: u32) -> Option<u8> {
 fn propose_narrow(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let y_bf16 = plain_bf16(writable(tree.node(at).form))?;
     let (mat, mode, ep_a, ep_b) = gemv_epilogue(tree, at)?;
-    let s = match_matmul(tree, mat, "mxfp8", 256)?;
+    let s = match_matmul_with(tree, mat, mx8_weight, 256)?;
     let tgt = Target {
         rows: 1,
         chip: &tree.chip,
@@ -258,10 +259,11 @@ fn find_multi_group(tree: &Tree, at: T, head: &MatmulSite, w: usize) -> Option<V
         if n.term != Term::Op(Op::Matmul) || n.args.first() != Some(&head.x_t) {
             return None;
         }
-        let s = match_matmul(tree, t, "mxfp8", 256)?;
+        let s = match_matmul_with(tree, t, mx8_weight, 256)?;
         (s.m == 1
             && s.n > 0
             && s.n.is_multiple_of(w)
+            && s.form.name() == head.form.name()
             && (s.k, s.x_bf16, s.y_bf16) == (head.k, head.x_bf16, head.y_bf16)
             && tree.compute_at(t) == cmp)
             .then_some((t, s.w_t, s.n))
@@ -347,7 +349,7 @@ fn propose_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     };
     let (tune, head) = (
         MultiTune::at(&tree.knobs, tgt),
-        match_matmul(tree, at, "mxfp8", 256)?,
+        match_matmul_with(tree, at, mx8_weight, 256)?,
     );
     let w = tune.warps();
     if head.m != 1 || head.n == 0 || !head.n.is_multiple_of(w) || feeds_epilogue(tree, at) {

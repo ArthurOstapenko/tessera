@@ -8,7 +8,7 @@ use tessera_gpukit::device::{Device, DeviceBuffer, cached_context};
 use tessera_gpukit::launch::{KernelArgs, Launch};
 use tessera_graph::{E2M1, E4M3, E8M0, F16};
 use tessera_host::exec::{self, ArgVal, Grid};
-use tessera_mem::block::{Code, Crumb, F32Scale, I8, Nibble, Scale};
+use tessera_mem::block::{Code, Crumb, F32Scale, I8, I8Sym, Nibble, Scale};
 use tessera_mem::trellis::{Codebook, form_for_half, packed};
 
 /// Lanes the tests run with.

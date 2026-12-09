@@ -32,8 +32,12 @@ pub(crate) fn fixed_src(k: &dyn Kernel) -> (&'static str, &'static str) {
     (entry, text[Backend::Cuda])
 }
 fn step_names(g: &Graph, m: u64, d: &Device) -> Vec<&'static str> {
-    let steps = lower(g, 0, &[(Rows, m)], d).unwrap().steps;
-    steps.into_iter().map(|s| s.kernel.name()).collect()
+    lower(g, 0, &[(Rows, m)], d)
+        .unwrap()
+        .steps
+        .into_iter()
+        .map(|s| s.kernel.name())
+        .collect()
 }
 fn mm_entry(g: &Graph, rows: u64, form: &str) -> Option<(&'static str, &'static str, usize)> {
     mm_shaped(g, rows, form, Knobs::default())
@@ -59,8 +63,12 @@ fn mm_draft(g: &Graph, rows: u64, form: &str, knobs: Knobs, mx8: bool) -> Option
         propose_mm(&tree, root)?
     };
     let d = &drafts[usize::from(mx8)];
-    let (n, e, r) = (d.kernel.name(), fixed_src(&*d.kernel).0, d.reads.len());
-    Some((n, e, r, d.kernel.load(0)?))
+    Some((
+        d.kernel.name(),
+        fixed_src(&*d.kernel).0,
+        d.reads.len(),
+        d.kernel.load(0)?,
+    ))
 }
 fn mm_shaped(
     g: &Graph,
@@ -73,16 +81,17 @@ fn mm_shaped(
 fn pair_graph(rows: &[Dim], k: u64, n: u64) -> Graph {
     let mut g = linear(rows, k, n);
     let y1 = g.entries[0].outputs[0].node;
-    let x = g.nodes[y1.0 as usize].args[0];
+    let (x, ty) = (
+        g.nodes[y1.0 as usize].args[0],
+        g.nodes[y1.0 as usize].ty.clone(),
+    );
     let mut w2 = g.weights[0].clone();
     w2.path.push(PathSeg::Field("b".into()));
-    let wid = g.weights.len() as u32;
-    let w2n = push_node(&mut g, Op::Weight(wid), Vec::new(), w2.ty.clone());
+    let (wid, wty) = (g.weights.len() as u32, w2.ty.clone());
+    let w2n = push_node(&mut g, Op::Weight(wid), Vec::new(), wty);
     g.weights.push(w2);
-    let ty = g.nodes[y1.0 as usize].ty.clone();
-    let y2 = push_node(&mut g, Op::Matmul, vec![x, w2n], ty);
     let mut out2 = g.entries[0].outputs[0].clone();
-    out2.node = y2;
+    out2.node = push_node(&mut g, Op::Matmul, vec![x, w2n], ty);
     g.entries[0].outputs.push(out2);
     g
 }
@@ -124,15 +133,16 @@ fn fast_mm_selection() {
         assert_eq!(mm_entry(&linear(&rows, k, n), m, form), Some((wk, we, 2)));
     }
     let sh = |k, n, m, f, sp: &[&str]| mm_shaped(&linear(&rows, k, n), m, f, with_knobs(sp));
-    let sp = "fast_mm_bf16_sk:splits=1";
-    assert_eq!(
-        sh(36864, 1536, 8, "bf16", &[sp]),
-        Some((bf, "tessera_mm_bf16_ks2", 2))
+    let (ks2, dsk, db) = (
+        "tessera_mm_bf16_ks2",
+        "tessera_mm_mxfp8_r64_dbuf_sk",
+        "tessera_mm_mxfp8_r64_dbuf",
     );
-    for (splits, rows_n, kind, entry) in [
-        (2, 256, ms, "tessera_mm_mxfp8_r64_dbuf_sk"),
-        (1, 40, mx, "tessera_mm_mxfp8_r64_dbuf"),
-    ] {
+    assert_eq!(
+        sh(36864, 1536, 8, "bf16", &["fast_mm_bf16_sk:splits=1"]),
+        Some((bf, ks2, 2))
+    );
+    for (splits, rows_n, kind, entry) in [(2, 256, ms, dsk), (1, 40, mx, db)] {
         let s = format!("fast_mm_mxfp8_sk:splits={splits}");
         assert_eq!(
             sh(12288, 6144, rows_n, "mxfp8", &[&s]),
@@ -552,16 +562,24 @@ fn bf16_norm_blk_knobs() {
             ("fast_mm_bf16", tag)
         };
         let sp = format!("{k}:{f}_min_blocks={v}");
-        let want_e = format!("tessera_mm_{tag}");
-        let want_d = format!("#define MM_{}_BLK {v}", tag.to_uppercase());
+        let (want_e, want_d) = (
+            format!("tessera_mm_{tag}"),
+            format!("#define MM_{}_BLK {v}", tag.to_uppercase()),
+        );
         let t0 = pinned_tree(g, m, bf16.clone(), Knobs::default());
         let t1 = pinned_tree(g, m, bf16.clone(), with_knobs(&[&sp]));
-        let d0 = &prop(&t0, t0.outputs[0].0).expect(&sp)[0];
-        let d1 = &prop(&t1, t1.outputs[0].0).expect(&sp)[0];
+        let (d0, d1) = (
+            &prop(&t0, t0.outputs[0].0).expect(&sp)[0],
+            &prop(&t1, t1.outputs[0].0).expect(&sp)[0],
+        );
         let ((e0, s0), (e1, s1)) = (fixed_src(&*d0.kernel), fixed_src(&*d1.kernel));
         assert_eq!((e0, e1), (want_e.as_str(), want_e.as_str()), "{sp}");
-        assert!(!s0.starts_with(&want_d) && s1.starts_with(&want_d), "{sp}");
-        assert_ne!(d0.kernel.load_key(), d1.kernel.load_key(), "{sp}");
+        assert!(
+            !s0.starts_with(&want_d)
+                && s1.starts_with(&want_d)
+                && d0.kernel.load_key() != d1.kernel.load_key(),
+            "{sp}"
+        );
     };
     chk(&g_tall, 128, propose_mm, "bf64", 3);
     chk(&g_sk, 64, propose_mm, "bf64_sk", 3);
@@ -590,11 +608,11 @@ fn bf16_norm_blk_knobs() {
     let scale_rows = |mut g: Graph| -> Graph {
         let r2 = DimExpr::Mul(Box::new(Rows.into()), Box::new(2u64.into()));
         let rw = |ty: &mut TensorType| {
-            ty.shape
-                .0
-                .iter_mut()
-                .filter(|d| **d == Rows.into())
-                .for_each(|d| *d = r2.clone())
+            for d in &mut ty.shape.0 {
+                if *d == Rows.into() {
+                    *d = r2.clone();
+                }
+            }
         };
         g.entries[0].inputs.iter_mut().for_each(|i| rw(&mut i.ty));
         g.nodes.iter_mut().for_each(|n| rw(&mut n.ty));
@@ -625,8 +643,8 @@ fn bf16_norm_blk_knobs() {
     let g_norm_2r = scale_rows(norm_mxfp8_graph(128));
     for (r, want) in [(64, true), (128, false)] {
         let sp = format!("fast_norm_mxfp8:min_blocks=5,rows={r}..{r}");
-        let (ns, _) = norm_src(&g_norm_2r, 64, with_knobs(&[&sp]));
-        assert_eq!(ns.starts_with("#define MM_NORM_BLK 5\n"), want);
+        let got = norm_src(&g_norm_2r, 64, with_knobs(&[&sp])).0;
+        assert_eq!(got.starts_with("#define MM_NORM_BLK 5\n"), want);
     }
 }
 #[test]
@@ -635,15 +653,16 @@ fn mx8_epilogue_reads() {
     let out_ty = base.nodes[base.entries[0].outputs[0].node.0 as usize]
         .ty
         .clone();
-    let gated = |act| {
-        with_stage(
-            with_stage(base.clone(), Stage::Act(act), None),
-            Stage::Mul,
-            Some(out_ty.clone()),
-        )
+    let gated = |a| {
+        let s1 = with_stage(base.clone(), Stage::Act(a), None);
+        with_stage(s1, Stage::Mul, Some(out_ty.clone()))
     };
-    let (add, bias) = (with_epi(base.clone(), 1), with_epi(base.clone(), 2));
-    for g in [add, bias, gated(Act::Sigmoid), gated(Act::Tanh)] {
+    for g in [
+        with_epi(base.clone(), 1),
+        with_epi(base.clone(), 2),
+        gated(Act::Sigmoid),
+        gated(Act::Tanh),
+    ] {
         let (_, entry, _, load) = mm_draft(&g, 256, "mxfp8", Knobs::default(), true).expect("mx8");
         assert_eq!(load.reads.len(), 3, "{entry}");
     }

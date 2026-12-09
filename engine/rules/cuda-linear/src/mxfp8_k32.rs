@@ -1,9 +1,9 @@
 //! Fused MXFP8 HyperConn up-mix and K%32 linear CUDA rules.
 
-use crate::{flag, match_matmul, plain_bf16};
+use crate::{flag, match_matmul_with, plain_bf16};
 use tessera_device::{Backend, cuda_rule, needs};
 use tessera_graph::{Act, DimName, Op, Order, Stage, View};
-use tessera_linear::io::{weight_x_accepts, x_accepts};
+use tessera_linear::io::{mx8_code, mx8_weight, weight_x_accepts, x_accepts};
 use tessera_lower::form::{Load as Stored, writable};
 use tessera_lower::module::Target;
 use tessera_lower::{
@@ -217,11 +217,21 @@ pub(crate) fn check_grid(grid: Shape) -> Option<()> {
     },
     accepts = hc_accepts,
     emits = x_accepts(self.flags & FLAG_Y_BF16 != 0, form),
-    source = PORT.source(self.tune, self.mode.entry(true)),
+    source = PORT.source((self.tune, mx8_code(self.form)), self.mode.entry(true)),
     launches = hc_launches,
     shape = self.mode.grid(self.m, self.h, true),
     load = hc_load,
-    load_key = load_key((self.m, self.hc, self.h, self.k, self.flags, self.mode, self.blackwell, self.tune)),
+    load_key = load_key((
+        self.m,
+        self.hc,
+        self.h,
+        self.k,
+        self.flags,
+        self.mode,
+        self.blackwell,
+        self.tune,
+        self.form.name(),
+    )),
     row_slice = (m, 1, 1, 5, 0, 0),
     pdl,
 )]
@@ -359,11 +369,20 @@ fn hc_load(k: &HcUpMixMx8, _: usize) -> Option<Load> {
     },
     accepts = weight_x_accepts(input, self.flags & FLAG_X_BF16 != 0, self.form, form),
     emits = x_accepts(self.flags & FLAG_Y_BF16 != 0, form),
-    source = PORT.source(self.tune, self.mode.entry(false)),
+    source = PORT.source((self.tune, mx8_code(self.form)), self.mode.entry(false)),
     launches = mm_launches,
     shape = self.mode.grid(self.m, self.n, false),
     load = mm_load,
-    load_key = load_key((self.m, self.n, self.k, self.flags, self.mode, self.blackwell, self.tune)),
+    load_key = load_key((
+        self.m,
+        self.n,
+        self.k,
+        self.flags,
+        self.mode,
+        self.blackwell,
+        self.tune,
+        self.form.name(),
+    )),
     pdl,
 )]
 struct MmMx8K32 {
@@ -467,7 +486,7 @@ fn propose_hc_up(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Dr
             continue;
         }
         let up_node = tree.node(up_t);
-        if up_node.form.name() != "mxfp8" {
+        if !mx8_weight(up_node.form) {
             continue;
         }
         let [n, k] = up_node.shape[..] else {
@@ -525,7 +544,7 @@ fn propose_hc_up(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Dr
 }
 
 fn propose_mm_k32(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let site = match_matmul(tree, at, "mxfp8", 32)?;
+    let site = match_matmul_with(tree, at, mx8_weight, 32)?;
     if site.k.is_multiple_of(256) || (site.m == 1 && site.k >= 640 && site.k.is_multiple_of(128)) {
         return None;
     }

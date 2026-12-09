@@ -89,7 +89,7 @@ TESSERA_FN float mxfp8_dot(float acc, const u32* sm_u32, const u8* sm_u8, float4
     u32 b_off = ((step << 2u) + (lane >> 3u)) * 33u, eb = sm_u8[b_off];
     float sc = lu_e8m0(eb);
     u32 qw = unaligned_u32(sm_u32, b_off + 1u + ((lane & 7u) << 2u));
-    float2 w0 = mma::e4m3x2_to_f32x2(qw), w1 = mma::e4m3x2_to_f32x2(qw >> 16u);
+    float2 w0 = mma::w8x2_to_f32x2(qw), w1 = mma::w8x2_to_f32x2(qw >> 16u);
     float d = fmaf(w0.x, xv.x, fmaf(w0.y, xv.y, fmaf(w1.x, xv.z, w1.y * xv.w)));
     if (!isfinite(d) && eb != 0xFFu) {
         float p = 0x1.0p-12f;

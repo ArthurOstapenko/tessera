@@ -49,10 +49,10 @@ TESSERA_FN float mk_dot4(float a, float2 w0, float2 w1, float4 x) {
     return fmaf(w0.x, x.x, fmaf(w0.y, x.y, fmaf(w1.x, x.z, fmaf(w1.y, x.w, a))));
 }
 TESSERA_FN float mk_dot8(float a, uint2 qw, float sc, float4 xa, float4 xb) {
-    a = mk_dot4(a, mk_scale2(mma::e4m3x2_to_f32x2(qw.x), sc),
-                mk_scale2(mma::e4m3x2_to_f32x2(qw.x >> 16u), sc), xa);
-    return mk_dot4(a, mk_scale2(mma::e4m3x2_to_f32x2(qw.y), sc),
-                   mk_scale2(mma::e4m3x2_to_f32x2(qw.y >> 16u), sc), xb);
+    a = mk_dot4(a, mk_scale2(mma::w8x2_to_f32x2(qw.x), sc),
+                mk_scale2(mma::w8x2_to_f32x2(qw.x >> 16u), sc), xa);
+    return mk_dot4(a, mk_scale2(mma::w8x2_to_f32x2(qw.y), sc),
+                   mk_scale2(mma::w8x2_to_f32x2(qw.y >> 16u), sc), xb);
 }
 TESSERA_FN float4 mk_ld_x4_bf16(const u16* __restrict__ p) {
     uint2 h = *reinterpret_cast<const uint2*>(p);
@@ -85,12 +85,12 @@ TESSERA_FN void mk_accum_one(float acc[RM], const u32* sm_u32, const u8* sm_u8,
         return x_bf16 ? mk_ld_x4_bf16(reinterpret_cast<const u16*>(x_base) + off)
                       : *reinterpret_cast<const float4*>(reinterpret_cast<const float*>(x_base) + off);
     };
-    float2 wa0 = mk_scale2(mma::e4m3x2_to_f32x2(qw.x), sc);
-    float2 wa1 = mk_scale2(mma::e4m3x2_to_f32x2(qw.x >> 16u), sc);
+    float2 wa0 = mk_scale2(mma::w8x2_to_f32x2(qw.x), sc);
+    float2 wa1 = mk_scale2(mma::w8x2_to_f32x2(qw.x >> 16u), sc);
 #pragma unroll R_UNR
     for (u32 r = 0u; r < RM; r++) acc[r] = mk_dot4(acc[r], wa0, wa1, ld4(r, 0u));
-    float2 wb0 = mk_scale2(mma::e4m3x2_to_f32x2(qw.y), sc);
-    float2 wb1 = mk_scale2(mma::e4m3x2_to_f32x2(qw.y >> 16u), sc);
+    float2 wb0 = mk_scale2(mma::w8x2_to_f32x2(qw.y), sc);
+    float2 wb1 = mk_scale2(mma::w8x2_to_f32x2(qw.y >> 16u), sc);
 #pragma unroll R_UNR
     for (u32 r = 0u; r < RM; r++) acc[r] = mk_dot4(acc[r], wb0, wb1, ld4(r, 4u));
 }
@@ -391,12 +391,12 @@ TESSERA_FN void mk_mma_f16(
             const u8* swb = reinterpret_cast<const u8*>(sw[rn]);
             u32 qb = u32(w_ph[rn]) + bk * 33u + 1u + (t << 1u);
             u32 b0[2] = {
-                mma::e4m3x2_to_f16x2(mk_smem_u16(swb, qb)),
-                mma::e4m3x2_to_f16x2(mk_smem_u16(swb, qb + 8u)),
+                mma::w8x2_to_f16x2(mk_smem_u16(swb, qb)),
+                mma::w8x2_to_f16x2(mk_smem_u16(swb, qb + 8u)),
             };
             u32 b1[2] = {
-                mma::e4m3x2_to_f16x2(mk_smem_u16(swb, qb + 16u)),
-                mma::e4m3x2_to_f16x2(mk_smem_u16(swb, qb + 24u)),
+                mma::w8x2_to_f16x2(mk_smem_u16(swb, qb + 16u)),
+                mma::w8x2_to_f16x2(mk_smem_u16(swb, qb + 24u)),
             };
             u32 rn0 = n_base + (ni << 3u) + (t << 1u);
             u32 rn1 = rn0 + 1u;

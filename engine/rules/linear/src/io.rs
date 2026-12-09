@@ -1,6 +1,7 @@
 //! Input forms, epilogue reads and needs for device matmuls.
 
 use tessera_device::epilogue::{bias_bf16, has_bias2, has_other, per_col, per_out, per_row_bias2};
+pub use tessera_device::mx8_code;
 use tessera_device::{Backend, needs};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{Arg, Needs, Step};
@@ -33,6 +34,11 @@ pub fn rocm_needs(group_bytes: usize, group_threads: usize, tile: bool) -> Needs
         tile,
         ..needs(Backend::Rocm, group_bytes, group_threads)
     }
+}
+
+/// An 8-bit MX weight form: `mxfp8` or `mxint8`.
+pub fn mx8_weight(form: &dyn Stored) -> bool {
+    matches!(form.name(), "mxfp8" | "mxint8")
 }
 
 pub fn x_accepts(x_bf16: bool, form: &dyn Stored) -> bool {

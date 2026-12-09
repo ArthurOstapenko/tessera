@@ -78,6 +78,11 @@ pub fn f32_only<K>(_: &K, form: &dyn tessera_lower::form::Load) -> bool {
     form.name() == "f32"
 }
 
+/// The kernel define that selects signed-byte weight codes.
+pub fn mx8_code(form: &dyn tessera_lower::form::Load) -> Option<(&'static str, usize)> {
+    (form.name() == "mxint8").then_some(("W_I8", 1))
+}
+
 /// Appends optional BF16 input, output, and epilogue `#define` flags.
 pub fn io_defs<'a>(
     base: impl IntoIterator<Item = (&'a str, usize)>,

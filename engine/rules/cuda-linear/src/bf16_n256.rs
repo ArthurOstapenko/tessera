@@ -6,7 +6,7 @@ use crate::mxfp8_prefill::{
 use tessera_device::epilogue::EPI_SIGMOID;
 use tessera_device::{Backend, cuda_rule, io_defs, needs};
 use tessera_graph::Order;
-use tessera_linear::io::{epi_accepts, push_epi_reads, weight_x_accepts, x_accepts};
+use tessera_linear::io::{epi_accepts, mx8_code, push_epi_reads, weight_x_accepts, x_accepts};
 use tessera_linear::{MatmulBase, MmDims, check_mm_base_with, match_mm_site};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
@@ -58,16 +58,8 @@ impl MmDims for Bf16N256Site {
 }
 
 pub(crate) fn pick_sk(m: usize, n: usize, k: usize, target_groups: usize) -> usize {
-    pick_split_k(
-        m.div_ceil(128),
-        target_groups,
-        target_groups,
-        k / 32,
-        2,
-        12,
-        m,
-        n,
-    )
+    let tg = target_groups;
+    pick_split_k(m.div_ceil(128), tg, tg, k / 32, 2, 12, m, n)
 }
 
 pub(crate) fn pick_sk_for(m: usize, n: usize, k: usize, target: usize) -> usize {
@@ -137,12 +129,7 @@ pub(crate) fn check_bounds(
                 _ => "cuda_bf16_n256_epi",
             }
         },
-        io_defs(
-            self.evict.map(|v| ("CBF_EVICT", v as usize)),
-            self.x_bf16,
-            self.y_bf16,
-            self.o_bf16,
-        ),
+        io_defs(self.evict.map(|v| ("CBF_EVICT", v as usize)), self.x_bf16, self.y_bf16, self.o_bf16).into_iter().chain(mx8_code(self.form)),
     ),
     launches = bf_launches,
     shape = Shape::grid((self.ks, self.m.div_ceil(128)), 512),
@@ -213,7 +200,9 @@ fn bf_load(k: &CudaBf16N256, _: usize) -> Option<Load> {
 
 fn pick_site_for<const TARGET: usize>(tree: &Tree, mat: T) -> Option<Bf16N256Site> {
     let b = check_mm_base_with(tree, mat, true, false)?.ok()?;
-    if b.x_mx8 || b.form.name() != "bf16" || (!b.x_bf16 && tree.compute_at(mat) != Compute::Bf16) {
+    // MXINT8 rows start 8-byte aligned when K%256 == 0.
+    let weight = b.form.name() == "bf16" || (b.form.name() == "mxint8" && b.k.is_multiple_of(256));
+    if b.x_mx8 || !weight || (!b.x_bf16 && tree.compute_at(mat) != Compute::Bf16) {
         return None;
     }
     let target = Target {

@@ -34,9 +34,9 @@ impl Repack {
         Self::named("mxfp8", [16, 256], 0)
     }
 
-    /// Repack body weights into MXFP8 with 32-element block alignment.
-    pub fn mxfp8_body() -> Option<Self> {
-        Self::named("mxfp8", [16, 32], 256)
+    /// Repack body weights into MX `form` with 32-wide blocks.
+    pub fn body(form: &str) -> Option<Self> {
+        Self::named(form, [16, 32], 256)
     }
 
     /// Repack 2D weights into lossless entropy-coded `ec_mxfp8`.
@@ -223,11 +223,11 @@ fn is_head(path: &[PathSeg]) -> bool {
 
 fn weight_repack(form: &str) -> Result<Repack, Failure> {
     match form {
-        "mxfp8" => Repack::mxfp8_body().ok_or("mxfp8 weight form unavailable".into()),
+        "mxfp8" | "mxint8" => Repack::body(form).ok_or(format!("{form} form unavailable").into()),
         "ec_mxfp8" => Repack::ec_mxfp8().ok_or("ec_mxfp8 weight form unavailable".into()),
         "int4_g32" => Repack::int4_g32().ok_or("int4_g32 weight form unavailable".into()),
         other => Err(format!(
-            "unsupported --weight-dtype `{other}` (use mxfp8, ec_mxfp8, or int4_g32)"
+            "unsupported --weight-dtype `{other}` (use mxfp8, mxint8, ec_mxfp8, or int4_g32)"
         )
         .into()),
     }
@@ -236,7 +236,7 @@ fn weight_repack(form: &str) -> Result<Repack, Failure> {
 fn head_repack(form: &str) -> Result<Repack, Failure> {
     match form {
         "int4_g32" => Repack::int4_g32().ok_or("int4_g32 weight form unavailable".into()),
-        "mxfp8" => Repack::mxfp8_body().ok_or("mxfp8 weight form unavailable".into()),
+        "mxfp8" => Repack::body("mxfp8").ok_or("mxfp8 weight form unavailable".into()),
         "ec_mxfp8" => Repack::ec_mxfp8().ok_or("ec_mxfp8 weight form unavailable".into()),
         other => {
             let form = named(other)
@@ -588,7 +588,7 @@ pub(crate) fn repack_weights(
     let weight = weight.map(weight_repack).transpose()?;
     let fallback = weight
         .filter(|w| w.form.name() == "ec_mxfp8")
-        .and_then(|_| Repack::mxfp8_body());
+        .and_then(|_| Repack::body("mxfp8"));
     let head = head.map(head_repack).transpose()?;
     let matmuls = weight.map(|_| bundle.graph.matmul_weights());
     repack_matching(bundle, parts, moe, |idx, path| {

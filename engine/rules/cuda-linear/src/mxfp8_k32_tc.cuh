@@ -30,7 +30,7 @@ constexpr u32 MK_MM_THREADS = 256u;
 #define MK_M4_MIN ((MK_STR_MIN) > 6 ? 6 : (MK_STR_MIN))
 #define MK_M8_MIN ((MK_STR_MIN) > 4 ? 4 : (MK_STR_MIN))
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if defined(TESSERA_MX_NATIVE)
 #define MK_BLACKWELL 1
 #define MK_128_MIN MK_TC_MIN
 #else
@@ -431,12 +431,12 @@ TESSERA_FN void mk_mma_f16_fast(
             const u8* swb = reinterpret_cast<const u8*>(sw[rn]);
             u32 qb = u32(w_ph[rn]) + bk * 33u + 1u + (t << 1u);
             u32 b0[2] = {
-                mma::e4m3x2_to_f16x2(mk_smem_u16(swb, qb)),
-                mma::e4m3x2_to_f16x2(mk_smem_u16(swb, qb + 8u)),
+                mma::w8x2_to_f16x2(mk_smem_u16(swb, qb)),
+                mma::w8x2_to_f16x2(mk_smem_u16(swb, qb + 8u)),
             };
             u32 b1[2] = {
-                mma::e4m3x2_to_f16x2(mk_smem_u16(swb, qb + 16u)),
-                mma::e4m3x2_to_f16x2(mk_smem_u16(swb, qb + 24u)),
+                mma::w8x2_to_f16x2(mk_smem_u16(swb, qb + 16u)),
+                mma::w8x2_to_f16x2(mk_smem_u16(swb, qb + 24u)),
             };
             u32 rn0 = n_base + (ni << 3u) + (t << 1u);
             u32 rn1 = rn0 + 1u;

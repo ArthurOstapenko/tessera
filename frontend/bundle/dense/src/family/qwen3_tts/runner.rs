@@ -71,7 +71,7 @@ fn parse_repack(weight_dtype: Option<&str>) -> Result<Option<Repack>> {
     match weight_dtype.map(str::trim) {
         None | Some("") => Ok(None),
         Some("mxfp8") => Ok(Some(
-            Repack::mxfp8_body().ok_or("mxfp8 weight form unavailable")?,
+            Repack::body("mxfp8").ok_or("mxfp8 weight form unavailable")?,
         )),
         Some("int4_g32") => Ok(Some(
             Repack::int4_g32().ok_or("int4_g32 weight form unavailable")?,

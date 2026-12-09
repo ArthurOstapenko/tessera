@@ -35,6 +35,9 @@ pub trait Scale: Sync {
 /// A signed byte.
 pub struct I8;
 
+/// A byte in `-127..=127`: infinities saturate, NaN packs zero.
+pub struct I8Sym;
+
 /// Symmetric int4: a nibble 8 below its value.
 pub struct Nibble;
 
@@ -147,7 +150,8 @@ macro_rules! block_reads {
             scales: (F16, u16, 65504.0, f16_scale), (F32Scale, u32, 3.4028235e38, f32_scale),
                 (E4M3, u8, 448.0, e4m3_scale), (E8M0, u8, 1.7014118e38, e8m0_scale);
             codes: (E2M1, 4, 6.0, e2m1_field), (E4M3, 8, 448.0, e4m3_field),
-                (I8, 8, 127.0, i8_field), (Nibble, 4, 8.0, nibble_field),
+                (I8, 8, 127.0, i8_field), (I8Sym, 8, 127.0, i8_field),
+                (Nibble, 4, 8.0, nibble_field),
                 (Crumb, 2, 1.5, crumb_field);
         }
     };
@@ -200,6 +204,15 @@ impl Encode for E4M3 {
 impl Encode for I8 {
     fn encode(scaled: f32) -> u32 {
         (scaled.round_ties_even().clamp(-128.0, 127.0) as i8) as u8 as u32
+    }
+}
+
+impl Encode for I8Sym {
+    fn encode(scaled: f32) -> u32 {
+        match scaled.is_nan() {
+            true => 0,
+            false => (scaled.round_ties_even().clamp(-127.0, 127.0) as i8) as u8 as u32,
+        }
     }
 }
 
@@ -516,6 +529,7 @@ macro_rules! block_forms {
             (INT8_G64, "int8_g64", 50, F16, I8, 64, false, false, "`INT8_G16` with groups of 64."),
             (INT8_G128, "int8_g128", 51, F16, I8, 128, false, false, "`INT8_G16` with groups of 128."),
             (FP8_G128, "fp8_g128", 31, F32Scale, E4M3, 128, false, false, "Block fp8: an f32 scale, then 128 e4m3 codes."),
+            (MXINT8, "mxint8", 40, E8M0, I8Sym, 32, false, false, "MX int8: an e8m0 scale, then 32 signed bytes."),
         }
     };
 }
