@@ -44,25 +44,6 @@ static inline half2 am_fp8_pair(uchar2 raw) {
 }
 
 template <uint FMT>
-static inline half2 am_load2_half(device const uchar *base, ulong off) {
-    if constexpr (FMT == AM_F32) {
-        return half2(*(device const float2 *)(base + (off << 2u)));
-    } else if constexpr (FMT == AM_BF16) {
-        ushort2 bits = *(device const ushort2 *)(base + (off << 1u));
-        return half2(as_type<float2>(uint2(bits) << 16u));
-    } else if constexpr (FMT == AM_F16) {
-        return *(device const half2 *)(base + (off << 1u));
-    } else if constexpr (FMT == AM_NVFP4) {
-        device const uchar *p = base + (off >> 4ul) * 9ul;
-        half sc = am_fp8_pair(uchar2(p[0], 0u)).x;
-        uint b = p[1u + (uint(off & 15ul) >> 1u)];
-        return half2(AM_E2M1_LUT[b & 0xFu], AM_E2M1_LUT[b >> 4u]) * sc;
-    } else {
-        return am_fp8_pair(*(device const uchar2 *)(base + off));
-    }
-}
-
-template <uint FMT>
 static inline half4 am_load4_half(device const uchar *base, ulong off) {
     if constexpr (FMT == AM_NVFP4) {
         device const uchar *p = base + (off >> 4ul) * 9ul;
@@ -84,7 +65,7 @@ static inline half4 am_load4_half(device const uchar *base, ulong off) {
         ushort4 bits = *(device const ushort4 *)(base + (off << 1u));
         return half4(as_type<float4>(uint4(bits) << 16u));
     } else {
-        return half4(am_load2_half<FMT>(base, off), am_load2_half<FMT>(base, off + 2u));
+        return half4(*(device const float4 *)(base + (off << 2u)));
     }
 }
 
@@ -206,101 +187,86 @@ struct AmDecCtx {
     uint k_start, k_end, kept_mode, kept_param, page_shift, page_mask;
 };
 
-// Chunked GQA split-K decode for G heads.
-template <uint D, uint FMT, uint G, typename HV, typename FV, uint N>
-static inline void am_dec_core(
+// Sub-warp coalesced GQA split-K decode for G heads.
+template <uint D, uint FMT, uint G>
+static inline void am_dec_group(
     thread const AmDecCtx &c, uint g0, uint tid, threadgroup float sm_o[AM_WARPS][D],
     threadgroup float sm_m[AM_WARPS], threadgroup float sm_l[AM_WARPS]) {
-    constexpr uint CHUNK = D / N;
-    constexpr uint VW = CHUNK / 32u;
+    constexpr uint SUB = D / 8u;
+    constexpr uint TOKS = 32u / SUB;
     uint simd = tid >> 5u;
     uint lane = tid & 31u;
+    uint sub = lane / SUB;
+    uint sl = lane & (SUB - 1u);
+    uint d0 = sl << 3u;
     float m_g[G], l_g[G];
-    HV qv[G][N];
-    FV av[G][N];
+    half4 q0[G], q1[G];
+    float4 a0[G], a1[G];
     #pragma unroll
     for (uint g = 0u; g < G; g++) {
         uint qh = c.kvh * c.gqa + g0 + g;
-        ulong qb = (ulong(c.row) * c.heads + qh) * ulong(D);
-        #pragma unroll
-        for (uint u = 0u; u < N; u++) {
-            qv[g][u] = HV(*(device const FV *)(c.q + qb + u * CHUNK + lane * VW) * c.qscale);
-            av[g][u] = FV(0.0f);
-        }
+        ulong qb = (ulong(c.row) * c.heads + qh) * ulong(D) + d0;
+        q0[g] = half4(*(device const float4 *)(c.q + qb) * c.qscale);
+        q1[g] = half4(*(device const float4 *)(c.q + qb + 4u) * c.qscale);
+        a0[g] = float4(0.0f);
+        a1[g] = float4(0.0f);
         m_g[g] = -INFINITY;
         l_g[g] = 0.0f;
     }
-    for (uint t = c.k_start + simd; t < c.k_end; t += AM_WARPS) {
+    uint per_w = (c.k_end - c.k_start + AM_WARPS - 1u) / AM_WARPS;
+    uint t_beg = min(c.k_start + simd * per_w + sub, c.k_end);
+    uint t_lim = min(c.k_start + (simd + 1u) * per_w, c.k_end);
+    for (uint t = t_beg; t < t_lim; t += TOKS) {
         uint kv_row = am_kept_row(c.slot, t, c.kept_mode, c.kept_param, c.page_shift, c.page_mask, c.page_table);
-        ulong kv_base = (ulong(kv_row) * c.kv_heads + c.kvh) * ulong(D);
-        HV kv[N];
-        #pragma unroll
-        for (uint u = 0u; u < N; u++) {
-            if constexpr (VW == 4u) {
-                kv[u] = am_load4_half<FMT>(c.k_buf, kv_base + u * CHUNK + lane * VW);
-            } else {
-                kv[u] = am_load2_half<FMT>(c.k_buf, kv_base + lane * VW);
-            }
-        }
+        ulong kb = (ulong(kv_row) * c.kv_heads + c.kvh) * ulong(D) + d0;
+        half4 k0 = am_load4_half<FMT>(c.k_buf, kb);
+        half4 k1 = am_load4_half<FMT>(c.k_buf, kb + 4u);
         float corr_g[G], wt_g[G];
         #pragma unroll
         for (uint g = 0u; g < G; g++) {
-            float d = 0.0f;
+            float d = float(dot(q0[g], k0) + dot(q1[g], k1));
             #pragma unroll
-            for (uint u = 0u; u < N; u++) {
-                d += float(dot(qv[g][u], kv[u]));
-            }
-            float score = simd_sum(d);
-            float next = max(m_g[g], score);
+            for (uint s = 1u; s < SUB; s <<= 1u) d += simd_shuffle_xor(d, ushort(s));
+            float next = max(m_g[g], d);
             float corr = (l_g[g] > 0.0f) ? exp2(m_g[g] - next) : 0.0f;
-            float wt = exp2(score - next);
+            float wt = exp2(d - next);
             m_g[g] = next;
             l_g[g] = l_g[g] * corr + wt;
             corr_g[g] = corr;
             wt_g[g] = wt;
         }
-        FV vv[N];
-        #pragma unroll
-        for (uint u = 0u; u < N; u++) {
-            if constexpr (VW == 4u) {
-                vv[u] = FV(am_load4_half<FMT>(c.v_buf, kv_base + u * CHUNK + lane * VW));
-            } else {
-                vv[u] = FV(am_load2_half<FMT>(c.v_buf, kv_base + lane * VW));
-            }
-        }
+        float4 v0 = float4(am_load4_half<FMT>(c.v_buf, kb));
+        float4 v1 = float4(am_load4_half<FMT>(c.v_buf, kb + 4u));
         #pragma unroll
         for (uint g = 0u; g < G; g++) {
-            #pragma unroll
-            for (uint u = 0u; u < N; u++) {
-                av[g][u] = fma(vv[u], FV(wt_g[g]), av[g][u] * corr_g[g]);
-            }
+            a0[g] = fma(v0, float4(wt_g[g]), a0[g] * corr_g[g]);
+            a1[g] = fma(v1, float4(wt_g[g]), a1[g] * corr_g[g]);
         }
     }
     #pragma unroll
     for (uint g = 0u; g < G; g++) {
-        uint qh = c.kvh * c.gqa + g0 + g;
-        if (lane == 0u) {
-            sm_m[simd] = m_g[g];
-            sm_l[simd] = l_g[g];
-        }
         #pragma unroll
-        for (uint u = 0u; u < N; u++) {
-            *(threadgroup FV *)(&sm_o[simd][u * CHUNK + lane * VW]) = av[g][u];
+        for (uint s = SUB; s < 32u; s <<= 1u) {
+            float mp = simd_shuffle_xor(m_g[g], ushort(s));
+            float lp = simd_shuffle_xor(l_g[g], ushort(s));
+            float best = max(m_g[g], mp);
+            float s0 = (l_g[g] > 0.0f) ? exp2(m_g[g] - best) : 0.0f;
+            float s1 = (lp > 0.0f) ? exp2(mp - best) : 0.0f;
+            m_g[g] = best;
+            l_g[g] = l_g[g] * s0 + lp * s1;
+            a0[g] = a0[g] * s0 + simd_shuffle_xor(a0[g], ushort(s)) * s1;
+            a1[g] = a1[g] * s0 + simd_shuffle_xor(a1[g], ushort(s)) * s1;
+        }
+        uint qh = c.kvh * c.gqa + g0 + g;
+        if (sub == 0u) {
+            if (sl == 0u) {
+                sm_m[simd] = m_g[g];
+                sm_l[simd] = l_g[g];
+            }
+            *(threadgroup float4 *)(&sm_o[simd][d0]) = a0[g];
+            *(threadgroup float4 *)(&sm_o[simd][d0 + 4u]) = a1[g];
         }
         am_dec_finish<D>(c.out, c.row, qh, c.heads, c.splits, c.sp, tid, sm_o, sm_m, sm_l);
-    }
-}
-
-template <uint D, uint FMT, uint G>
-static inline void am_dec_group(
-    thread const AmDecCtx &c, uint g0, uint tid, threadgroup float sm_o[AM_WARPS][D],
-    threadgroup float sm_m[AM_WARPS], threadgroup float sm_l[AM_WARPS]) {
-    if constexpr (D == 64u) {
-        am_dec_core<64u, FMT, G, half2, float2, 1u>(c, g0, tid, sm_o, sm_m, sm_l);
-    } else if constexpr (D == 128u) {
-        am_dec_core<128u, FMT, G, half4, float4, 1u>(c, g0, tid, sm_o, sm_m, sm_l);
-    } else {
-        am_dec_core<256u, FMT, G, half4, float4, 2u>(c, g0, tid, sm_o, sm_m, sm_l);
     }
 }
 
@@ -310,7 +276,7 @@ static inline void am_dec_body(
     device const uint *slots, device const uint *positions, device const uint *page_table,
     device float *out, float scale, uint rows, uint keys, uint heads, uint kv_heads, uint splits,
     uint kept_mode, uint kept_param, uint page_shift, uint page_mask, uint tg_x, uint tid,
-    threadgroup half sm_q[6][D], threadgroup float sm_o[AM_WARPS][D],
+    threadgroup half sm_q[(D == 256u) ? 6u : 1u][(D == 256u) ? D : 1u], threadgroup float sm_o[AM_WARPS][D],
     threadgroup float sm_m[AM_WARPS], threadgroup float sm_l[AM_WARPS]) {
     uint sp = tg_x % splits;
     uint rk = tg_x / splits;
@@ -928,7 +894,7 @@ kernel void am_dec_m256(AM_DEC_ARGS) {
 #define AM_DEC_ENTRY(NAME, D, FMT)                                                           \
     kernel void NAME(AM_DEC_ARGS) {                                                          \
         (void)seqs;                                                                          \
-        threadgroup half sm_q[6][D];                                                         \
+        threadgroup half sm_q[(D == 256u) ? 6u : 1u][(D == 256u) ? D : 1u];                  \
         threadgroup float sm_o[AM_WARPS][D];                                                 \
         threadgroup float sm_m[AM_WARPS];                                                    \
         threadgroup float sm_l[AM_WARPS];                                                    \

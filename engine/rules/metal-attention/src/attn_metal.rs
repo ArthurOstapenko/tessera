@@ -169,7 +169,7 @@ fn dec_smem(width: usize, multi_g6: bool) -> usize {
     if multi_g6 {
         pf_smem(width) + 132
     } else {
-        6 * width * 2 + (8 * width + 16) * 4
+        usize::from(width == 256) * 6 * width * 2 + (8 * width + 16) * 4
     }
 }
 
