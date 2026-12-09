@@ -417,7 +417,11 @@ fn shared_prep_plan(
         let Some(Ok(c)) = found_d else {
             continue;
         };
-        let c_mx8 = want_c == Compute::Bf16 && !is_k2_form(c.k2, c.book);
+        let mx8_f16 =
+            crate::DtrTune::at(&tree.knobs, crate::plan_target(tree, m), "trellis_turned")
+                .mx8_f16()
+                != 0;
+        let c_mx8 = want_c == Compute::Bf16 && crate::dense_mx8_ok(c.k2, c.book, mx8_f16);
         if c.x == h
             && c.m == m
             && c.k == k

@@ -17,7 +17,7 @@ constexpr u32 DTR_STRIDE = 8u * DTR_TILE;
 template <u32 NT, u32 W = 2048u>
 union alignas(16) dtr_pre_smem {
     static constexpr bool HALF = (!DTR_MX8 && ((NT >= 8u && W > 2048u) || (NT == 16u && W == 2048u && __CUDA_ARCH__ >= 1200)));
-    static constexpr u32 BS = HALF ? 2u : ((NT <= 4u || (NT <= 8u && W <= 2048u)) ? 2u : 1u);
+    static constexpr u32 BS = HALF ? 2u : ((NT <= 4u || (NT <= 8u && W <= 2048u) || (DTR_MX8 && NT == 16u && W <= 1024u)) ? 2u : 1u);
     static constexpr u32 WS = HALF ? 2u : ((NT == 16u && W > 2048u) ? 1u : 2u);
     static constexpr u32 BW = NT * (HALF ? (DTR_TILE / 2u) : DTR_TILE), WW = HALF ? (W / 2u) : W;
     static constexpr u32 K_BYTES = (BS * BW + WS * WW) * 4u;

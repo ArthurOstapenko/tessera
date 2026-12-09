@@ -152,6 +152,31 @@ fn dense_pmul1x_cuda_select() {
     check_cuda_select(&tg, &pm, 4, "trellis_mma", "dtr_k4_pmcgx_t1", false);
     check_cuda_select(&tg, &pm, 16, "trellis_mma", "dtr_k4_pmcgx_t2", false);
     let (cuda, rocm) = (cuda_sm120(), rocm_gfx942());
+    let g128 = linear(&[Dim::bounded(Rows, 128)], 1024, 256);
+    for (fname, on, want_prep, want_smem) in [
+        ("trellis_k2_pmul1x_f16", false, "dtr_prep_f16", 40_960),
+        ("trellis_k2_pmul1x_f16", true, "dtr_prep", 43_008),
+        ("trellis_k1p5_pmul1x_f16", true, "dtr_prep_f16", 38_912),
+    ] {
+        let mut dev = pinned(&cuda, Compute::Bf16, fname);
+        if on {
+            dev.knobs.set("trellis_mma:mx8_f16", 1).unwrap();
+        }
+        let p = low(&g128, 128, &dev);
+        let mm = p
+            .steps
+            .iter()
+            .find(|s| s.kernel.source().entry().starts_with("dtr_pre_pm"))
+            .unwrap();
+        assert!(
+            p.steps
+                .iter()
+                .any(|s| s.kernel.source().entry() == want_prep)
+                && mm.kernel.needs().group_bytes == want_smem,
+            "{fname} on={on}: smem={}",
+            mm.kernel.needs().group_bytes
+        );
+    }
     for rows in [4, 32] {
         check_declined(&cuda, &g, &fnames, (rows, &["trellis_mma"], "dtr_"));
     }
