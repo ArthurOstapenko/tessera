@@ -1,18 +1,16 @@
 use crate::rocm_test::{
-    GpuEnv, gpu_env, load_all, mixed_bytes, picked_trellis_graph, rdna3_platform, rocm_gpu_setup,
-    run_close, trellis_bytes,
+    GpuEnv, add_weight, gpu_env, load_all, mixed_bytes, picked_trellis_graph, rdna3_platform,
+    rocm_gpu_setup, row_stage, run_close, trellis_bytes,
 };
 use crate::softcap_test::inkling_moe_graph;
 use tessera_graph::DimName::Rows;
-use tessera_graph::{
-    Act, DType, DimExpr, Graph, Op, Output, PathSeg, Port, Role, Row, Stage, TensorType, View,
-    Weight as GraphWeight,
-};
+use tessera_graph::{Act, DType, DimExpr, Graph, Op, Output, Port, Role, Stage, TensorType, View};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, named};
 use tessera_lower::{Device, Pins, Weight, lower};
 use tessera_mem::trellis;
 use tessera_run::open;
+use tessera_testkit::graphs::push_node as push;
 use tessera_testkit::{Noise, freeze_local_rows};
 
 #[test]
@@ -110,18 +108,9 @@ fn check_picked_trellis(
     let mut runner = open(plan, &env.settings).unwrap();
     load_all(&mut *runner, &weights, &[Some(Weight::Packed(form, bytes))]);
     let tag = format!("{fname} p={post} s={side} m={m} {names:?}");
-    let min_cos = if env.platform.arch.starts_with("gfx12") && want_prefix == "rocm_picked_pf" {
-        0.999
-    } else {
-        0.9999
-    };
-    run_close(
-        &mut *runner,
-        &inputs,
-        &want[0],
-        [min_cos, f32::INFINITY],
-        &tag,
-    );
+    let gfx12_pf = env.platform.arch.starts_with("gfx12") && want_prefix == "rocm_picked_pf";
+    let tol = [if gfx12_pf { 0.999 } else { 0.9999 }, f32::INFINITY];
+    run_close(&mut *runner, &inputs, &want[0], tol, &tag);
 }
 
 /// `g` with `Rows` fixed at `rows` and removed from dims.
@@ -208,8 +197,6 @@ fn rocm_picked_mix_parity() {
             post,
         );
         let down = g.entries[0].outputs[0].node;
-        let push =
-            |g: &mut Graph, op, args, ty| tessera_testkit::graphs::push_node(g, op, args, ty);
         let add_in = |g: &mut Graph, ty: TensorType| {
             let port = g.entries[0].inputs.len() as u32;
             g.entries[0].inputs.push(Port {
@@ -229,44 +216,15 @@ fn rocm_picked_mix_parity() {
         let mixed = push(&mut g, Op::Mix(1), vec![down, w_in], out_ty.clone());
         let final_out = if shared {
             let (x_sh, gate_in) = (add_in(&mut g, ty2(k_sh)), add_in(&mut g, ty2(1)));
-            let w_sh_ty = TensorType::new(
-                vec![DimExpr::Const(out as u64), DimExpr::Const(k_sh as u64)],
-                DType::F32,
-            );
-            let wi = g.weights.len() as u32;
-            g.weights.push(GraphWeight {
-                path: vec![PathSeg::Field("w_sh".into())],
-                ty: w_sh_ty.clone(),
-            });
-            let w_sh = push(&mut g, Op::Weight(wi), vec![], w_sh_ty);
+            let w_sh_shape = vec![DimExpr::Const(out as u64), DimExpr::Const(k_sh as u64)];
+            let w_sh = add_weight(&mut g, "w_sh", w_sh_shape);
             let mm = push(&mut g, Op::Matmul, vec![x_sh, w_sh], out_ty.clone());
-            let sig = push(
-                &mut g,
-                Op::Row(Row(vec![Stage::Act(Act::Sigmoid)])),
-                vec![gate_in],
-                ty2(1),
-            );
-            let exp = push(
-                &mut g,
-                Op::View(View::Expand {
-                    axis: 1,
-                    to: DimExpr::Const(out as u64),
-                }),
-                vec![sig],
-                out_ty.clone(),
-            );
-            let mul = push(
-                &mut g,
-                Op::Row(Row(vec![Stage::Mul])),
-                vec![mm, exp],
-                out_ty.clone(),
-            );
-            push(
-                &mut g,
-                Op::Row(Row(vec![Stage::Add])),
-                vec![mixed, mul],
-                out_ty,
-            )
+            let sig = row_stage(&mut g, Stage::Act(Act::Sigmoid), vec![gate_in], ty2(1));
+            let to = DimExpr::Const(out as u64);
+            let expand = Op::View(View::Expand { axis: 1, to });
+            let exp = push(&mut g, expand, vec![sig], out_ty.clone());
+            let mul = row_stage(&mut g, Stage::Mul, vec![mm, exp], out_ty.clone());
+            row_stage(&mut g, Stage::Add, vec![mixed, mul], out_ty)
         } else {
             mixed
         };

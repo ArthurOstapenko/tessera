@@ -9,7 +9,7 @@ use tessera_gpukit::backend::{Backend, picked};
 use tessera_gpukit::platform::{Asked, Platform};
 use tessera_graph::DimName::{self, Context, HeadDim, Heads, KvHeads, Picks, Rows, Seqs};
 use tessera_graph::{
-    DType, Dim, DimExpr, EntryKind, Graph, Mask, PathSeg, Port, Qsa, Role, TensorType,
+    DType, Dim, DimExpr, EntryKind, Graph, Mask, PathSeg, Port, Qsa, Role, Shape, TensorType,
 };
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{
@@ -41,10 +41,7 @@ fn rdna35_plat() -> Platform {
 
 fn draw_quant(shape: Vec<usize>, rng: &mut Noise, form: &'static dyn Stored) -> Tensor {
     let count: usize = shape.iter().product();
-    let mut vals = Vec::with_capacity(count);
-    for _ in 0..count {
-        vals.push(rng.draw() * 0.4);
-    }
+    let mut vals: Vec<f32> = (0..count).map(|_| rng.draw() * 0.4).collect();
     if form.name() != "f32" {
         vals = form.unpack_all(&form.pack(&vals));
     }
@@ -58,6 +55,11 @@ fn check_out(got: &[f32], want: &[f32], tol: f32, tag: &str) {
         cos > 0.999 && diff < tol,
         "{tag}: cos={cos:.6} diff={diff:.4e} (tol={tol})"
     );
+}
+
+fn port(role: Role, shape: impl Into<Shape>, dtype: DType) -> Port {
+    let ty = TensorType::new(shape, dtype);
+    Port { role, ty }
 }
 
 fn build_listed_graph(seqs: u64, ctx: u64, picks: u64, qsa_budget: Option<u32>) -> Graph {
@@ -75,45 +77,21 @@ fn build_listed_graph(seqs: u64, ctx: u64, picks: u64, qsa_budget: Option<u32>) 
         Dim::fixed(HeadDim, 256),
     ];
     let mut ports = vec![
-        Port {
-            role: Role::Tokens,
-            ty: TensorType::new([Rows, Heads, HeadDim], DType::F32),
-        },
-        Port {
-            role: Role::Tokens,
-            ty: TensorType::new([Rows, KvHeads, HeadDim], DType::F32),
-        },
-        Port {
-            role: Role::Tokens,
-            ty: TensorType::new([Rows, KvHeads, HeadDim], DType::F32),
-        },
-        Port {
-            role: Role::Slots,
-            ty: TensorType::new([Rows], DType::U32),
-        },
-        Port {
-            role: Role::Positions,
-            ty: TensorType::new([Rows], DType::U32),
-        },
+        port(Role::Tokens, [Rows, Heads, HeadDim], DType::F32),
+        port(Role::Tokens, [Rows, KvHeads, HeadDim], DType::F32),
+        port(Role::Tokens, [Rows, KvHeads, HeadDim], DType::F32),
+        port(Role::Slots, [Rows], DType::U32),
+        port(Role::Positions, [Rows], DType::U32),
     ];
     if qsa_budget.is_some() {
         dims.extend([Dim::fixed(ih, 4), Dim::fixed(id, 128), Dim::fixed(bd, 32)]);
         ports.extend([
-            Port {
-                role: Role::Tokens,
-                ty: TensorType::new([Rows, ih, id], DType::F32),
-            },
-            Port {
-                role: Role::Tokens,
-                ty: TensorType::new([Rows, id], DType::F32),
-            },
+            port(Role::Tokens, [Rows, ih, id], DType::F32),
+            port(Role::Tokens, [Rows, id], DType::F32),
         ]);
     } else {
         dims.push(Dim::fixed(Picks, picks));
-        ports.push(Port {
-            role: Role::Picks,
-            ty: TensorType::new([Rows, Picks], DType::U32),
-        });
+        ports.push(port(Role::Picks, [Rows, Picks], DType::U32));
     }
     let m = Model::new(dims);
     let e = m.entry_many(EntryKind::Step, &ports);

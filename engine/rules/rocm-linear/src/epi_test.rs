@@ -2,14 +2,14 @@
 
 use crate::rocm_test::{
     add_weight, check_epi_gpu, check_epi_scaled, check_trellis_case, fixed_rocm, gpu_env,
-    rdna3_platform, row_stage, run_close, with_bias_weight,
+    rdna3_platform, row_stage, run_close,
 };
 use tessera_gpukit::Platform;
 use tessera_graph::DimName::Rows;
 use tessera_graph::{Act, DType, Dim, Graph, Op, Stage};
 use tessera_lower::form::{BF16_FORM, F16_FORM, F32_FORM, named};
 use tessera_lower::{Device, Pins, Settings, Shape, explain, lower};
-use tessera_testkit::graphs::{linear, push_node, with_bf16_x, with_stage};
+use tessera_testkit::graphs::{linear, push_node, with_bf16_x, with_epi, with_stage};
 
 /// `k`, `n`, `m`, activation, gated, and first kernel.
 type Case = (u64, u64, u64, Act, bool, &'static str);
@@ -43,12 +43,8 @@ fn first_kernel(g: &Graph, m: u64, dev: &Device) -> String {
 /// Checks that a fused ROCm kernel comes first.
 fn check_select(dev: &Device, (k, n, m, act, mul, want): Case) -> Graph {
     let g = epi_graph(k, n, act, mul);
-    let names: Vec<&str> = lower(&g, 0, &[(Rows, m)], dev)
-        .unwrap()
-        .steps
-        .iter()
-        .map(|s| s.kernel.name())
-        .collect();
+    let plan = lower(&g, 0, &[(Rows, m)], dev).unwrap();
+    let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
     assert!(
         names[0].starts_with(want),
         "k={k} n={n} m={m}: want {want}, got {names:?}"
@@ -483,13 +479,11 @@ fn rocm_f16_parity() {
         (384, 384, 128, Some(Act::Silu)),
         (1024, 256, 128, None),
     ] {
-        let mut g = linear(&rows, k, n);
-        if let Some(a) = act {
-            if a == Act::Gelu {
-                g = with_bias_weight(g, "b");
-            }
-            g = with_stage(g, Stage::Act(a), None);
-        }
+        let g = match act {
+            Some(Act::Gelu) => with_epi(linear(&rows, k, n), 16 | 7),
+            Some(a) => with_stage(linear(&rows, k, n), Stage::Act(a), None),
+            None => linear(&rows, k, n),
+        };
         check_epi_gpu(&g, f16.clone(), [m, k, n], false, 0.99995, &mut env);
     }
 }
@@ -559,18 +553,15 @@ fn rocm_bf16_io_parity() {
             let r = row_stage(&mut g, rms, vec![c, nw], ty.clone());
             let ln = row_stage(&mut g, Stage::Add, vec![r, nb], ty);
             g.entries[0].outputs[0].node = push_node(&mut g, Op::Matmul, vec![ln, w], mty);
-            g = with_bias_weight(g, "b");
+            g = with_epi(g, 16 | 2);
         } else if mode > 0 {
             if matches!(mode, 1 | 2 | 4 | 5) {
-                g = with_bias_weight(g, "b");
+                g = with_epi(g, 16 | 2);
             }
             if let Some(i) = [1, 4, 7, 8, 9, 11].iter().position(|&v| v == mode) {
                 use Act::{Gelu, GeluTanh, Sigmoid, Silu, Tanh};
-                g = with_stage(
-                    g,
-                    Stage::Act([Gelu, GeluTanh, Silu, Sigmoid, Silu, Tanh][i]),
-                    None,
-                );
+                let act = Stage::Act([Gelu, GeluTanh, Silu, Sigmoid, Silu, Tanh][i]);
+                g = with_stage(g, act, None);
             }
             if other {
                 mty.dtype = if bf_io { DType::Bf16 } else { DType::F32 };
@@ -582,7 +573,7 @@ fn rocm_bf16_io_parity() {
         let b_f = [F32_FORM, BF16_FORM][usize::from(b_bf)];
         let pins = if bf_io { base.clone() } else { Pins::default() }
             .pin("w", wf)
-            .pin("b", b_f);
+            .pin("bias", b_f);
         let dev = Device::guess(&Settings::default())
             .on(rdna.clone())
             .pinned(pins.clone());

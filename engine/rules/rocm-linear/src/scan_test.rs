@@ -52,6 +52,10 @@ fn rocm_delta_selection() {
             peek.steps[0].kernel.commit().is_some(),
             "dk={dk} rows={rows}"
         );
+        // Scalar hand rule declines KDA vector decay.
+        let kda = delta_graph(dk, true, None, false, false);
+        let kp = lower(&kda, 0, &[(Rows, rows)], &dev).unwrap();
+        assert_eq!(kp.steps[0].kernel.name(), "delta_rows");
     }
 
     // Chunkwise WY honors wy_min_rows on RDNA 3/3.5 and RDNA 4.
@@ -116,7 +120,6 @@ fn build_delta(
     let m = Model::new(dims);
     let r = static_rows.map_or_else(|| DimExpr::from(Rows), DimExpr::Const);
     let f = |s: &[u64]| tok(&r, s);
-    let sp = slot_ports(&r);
     let g_dims: &[u64] = if vec_decay { &[heads, dk] } else { &[heads] };
     let kept = m.kept(TensorType::new(
         vec![
@@ -127,43 +130,32 @@ fn build_delta(
         ],
         DType::F32,
     ));
+    let mut ports = vec![
+        f(&[kv, dk]),
+        f(&[kv, dk]),
+        f(&[heads, 128]),
+        f(g_dims),
+        f(&[heads]),
+    ];
+    if ng.is_some() {
+        ports.push(f(&[heads, 128]));
+    }
+    ports.extend(slot_ports(&r));
+    let e = m.entry_many(EntryKind::Step, &ports);
+    let [q, k, v, g, b] = [&e[0], &e[1], &e[2], &e[3], &e[4]];
+    let by = [&e[ports.len() - 2], &e[ports.len() - 1]];
     let out = if let Some((act, fuse_ab)) = ng {
-        let [q, k, v, g, b, z, slots, pos] = m.entry(
-            EntryKind::Step,
-            [
-                f(&[kv, dk]),
-                f(&[kv, dk]),
-                f(&[heads, 128]),
-                f(g_dims),
-                f(&[heads]),
-                f(&[heads, 128]),
-                sp[0].clone(),
-                sp[1].clone(),
-            ],
-        );
         let w = Norm::declare(
             &m,
             &mut vec![PathSeg::Field("norm".into())],
             &[128u64.into()],
         );
-        let (decay, rate) = delta_ab(&m, &g, &b, heads, fuse_ab);
-        m.delta_rows(0.125, &kept, [&q, &k, &v], [&decay, &rate], [&slots, &pos])
+        let (decay, rate) = delta_ab(&m, g, b, heads, fuse_ab);
+        m.delta_rows(0.125, &kept, [q, k, v], [&decay, &rate], by)
             .rms_norm(&w, 1e-6)
-            .mul(&z.act(act))
+            .mul(&e[5].act(act))
     } else {
-        let [q, k, v, g, b, slots, pos] = m.entry(
-            EntryKind::Step,
-            [
-                f(&[kv, dk]),
-                f(&[kv, dk]),
-                f(&[heads, 128]),
-                f(g_dims),
-                f(&[heads]),
-                sp[0].clone(),
-                sp[1].clone(),
-            ],
-        );
-        let d = m.delta_rows(0.125, &kept, [&q, &k, &v], [&g, &b], [&slots, &pos]);
+        let d = m.delta_rows(0.125, &kept, [q, k, v], [g, b], by);
         if tail_silu {
             d.reshape(vec![DimExpr::Const(24576)]).act(Act::Silu)
         } else {
@@ -205,25 +197,6 @@ fn delta_graph(
         tail_silu,
         None,
     )
-}
-
-/// Scalar hand rule declines KDA vector decay.
-#[test]
-fn rocm_delta_declines_kda() {
-    let dev = Device::guess(&Settings::default()).on(rdna3_platform());
-    for (dk, rows) in [(128u64, 8u64), (128, 64), (64, 1)] {
-        let scalar = ragged_delta(8, [48, 16, dk, 128], 2048);
-        let sp = lower(&scalar, 0, &[(Rows, rows)], &dev).unwrap();
-        assert_eq!(sp.steps[0].kernel.name(), "rocm_delta_rows");
-        let vp = lower(
-            &delta_graph(dk, true, None, false, false),
-            0,
-            &[(Rows, rows)],
-            &dev,
-        )
-        .unwrap();
-        assert_eq!(vp.steps[0].kernel.name(), "delta_rows");
-    }
 }
 
 fn check_delta_steps(

@@ -38,18 +38,9 @@ fn inkling_moe_graph_signed(dims: [u64; 4], gcap: f32, ucap: f32, signs_in: bool
     let f32_ty = |sh| TensorType::new(sh, DType::F32);
     let x_ty = f32_ty(vec![row.clone(), h_d.clone()]);
     let ids_ty = TensorType::new(vec![row.clone(), tk.clone()], DType::U32);
-    let x_in = push_node(
-        &mut g,
-        Op::Input { entry: 0, port: 0 },
-        Vec::new(),
-        x_ty.clone(),
-    );
-    let ids_in = push_node(
-        &mut g,
-        Op::Input { entry: 0, port: 1 },
-        Vec::new(),
-        ids_ty.clone(),
-    );
+    let input = |g: &mut Graph, port, ty| push_node(g, Op::Input { entry: 0, port }, vec![], ty);
+    let x_in = input(&mut g, 0, x_ty.clone());
+    let ids_in = input(&mut g, 1, ids_ty.clone());
     let x_src = if signs_in {
         let s_in = add_weight(&mut g, "signs_in", vec![h_d.clone()]);
         row_stage(&mut g, Stage::Mul, vec![x_in, s_in], x_ty.clone())
@@ -173,7 +164,8 @@ fn signs(n: usize, rng: &mut Noise) -> Vec<f32> {
         .collect()
 }
 
-fn check_softcap_parity(cases: &[(u64, f32, f32, bool)]) {
+#[test]
+fn rocm_softcap_parity() {
     let Some(mut env) = gpu_env(0x50F7_CA99) else {
         return;
     };
@@ -184,7 +176,18 @@ fn check_softcap_parity(cases: &[(u64, f32, f32, bool)]) {
     let widths = [2u32, 3, 4, 3, 2, 4, 3, 4];
     let rng = &mut env.draws;
 
-    for &(m, gcap, ucap, signs_in) in cases {
+    for (m, gcap, ucap, signs_in) in [
+        (1u64, 4.0f32, 25.0f32, false),
+        (4, 6.5, 15.0, false),
+        (8, 4.0, 25.0, false),
+        (9, 3.5, 18.0, false),
+        (1, 4.0, 25.0, true),
+        (4, 6.5, 15.0, true),
+        (16, 4.0, 25.0, false),
+        (32, 4.0, 25.0, false),
+        (65, 5.0, 20.0, false),
+        (100, 4.5, 22.0, false),
+    ] {
         let [ex, tk, h, f] = [8usize, 4, 256, 256];
         let g = inkling_moe_graph_signed(
             [ex as u64, tk as u64, h as u64, f as u64],
@@ -232,39 +235,9 @@ fn check_softcap_parity(cases: &[(u64, f32, f32, bool)]) {
         let mut runner = open(plan, &env.settings).unwrap();
         load_all(&mut *runner, &ws, &packed);
         let tag = format!("m={m} gcap={gcap} ucap={ucap}");
-        run_close(
-            &mut *runner,
-            &inputs,
-            &want[0],
-            [0.9999, f32::INFINITY],
-            &tag,
-        );
+        let tol = [0.9999, f32::INFINITY];
+        run_close(&mut *runner, &inputs, &want[0], tol, &tag);
     }
-}
-
-#[test]
-fn rocm_softcap_decode_parity() {
-    check_softcap_parity(&[
-        (1, 4.0, 25.0, false),
-        (4, 6.5, 15.0, false),
-        (8, 4.0, 25.0, false),
-        (9, 3.5, 18.0, false),
-    ]);
-}
-
-#[test]
-fn rocm_signs_in_parity() {
-    check_softcap_parity(&[(1, 4.0, 25.0, true), (4, 6.5, 15.0, true)]);
-}
-
-#[test]
-fn rocm_softcap_prefill_parity() {
-    check_softcap_parity(&[
-        (16, 4.0, 25.0, false),
-        (32, 4.0, 25.0, false),
-        (65, 5.0, 20.0, false),
-        (100, 4.5, 22.0, false),
-    ]);
 }
 
 #[cfg(feature = "rocm")]

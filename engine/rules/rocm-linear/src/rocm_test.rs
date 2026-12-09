@@ -7,7 +7,7 @@ use tessera_gpukit::backend::{Backend, picked};
 use tessera_gpukit::platform::{Asked, Platform};
 use tessera_graph::DimName::Rows;
 use tessera_graph::{
-    Act, DType, Dim, DimExpr, F16, Graph, NodeId, Op, PathSeg, Row, Select, Stage, TensorType,
+    DType, Dim, DimExpr, F16, Graph, NodeId, Op, PathSeg, Row, Select, Stage, TensorType,
 };
 use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
@@ -18,7 +18,7 @@ use tessera_mem::trellis;
 use tessera_registry::module::bare_bounds;
 use tessera_run::{Run, open};
 use tessera_run_device::testing::runs;
-use tessera_testkit::graphs::{linear, push_node, turned, with_stage};
+use tessera_testkit::graphs::{linear, push_node, turned, with_epi};
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 
 pub(crate) fn rdna3_platform() -> Platform {
@@ -38,69 +38,17 @@ pub(crate) fn rdna3_platform() -> Platform {
     })
 }
 
-pub(crate) fn with_bias_weight(mut g: Graph, name: &str) -> Graph {
-    let mat = g.entries[0].outputs[0].node;
-    let ty = g.nodes[mat.0 as usize].ty.clone();
-    let b_ty = TensorType::new(vec![ty.shape.0[1].clone()], DType::F32);
-    let w_id = g.weights.len() as u32;
-    g.weights.push(tessera_graph::Weight {
-        path: vec![PathSeg::Field(name.into())],
-        ty: b_ty.clone(),
-    });
-    let b_node = push_node(&mut g, Op::Weight(w_id), Vec::new(), b_ty);
-    let out = push_node(
-        &mut g,
-        Op::Row(Row(vec![Stage::Add])),
-        vec![mat, b_node],
-        ty,
-    );
-    g.entries[0].outputs[0].node = out;
-    g
-}
-
+/// Bias GELU variants and the residual add, with residual flags.
 fn epi_graphs(base: &Graph, with_bias: bool, with_swiglu: bool) -> Vec<(Graph, bool)> {
-    let out_ty = base.nodes[base.entries[0].outputs[0].node.0 as usize]
-        .ty
-        .clone();
-    let mut out = Vec::new();
+    let mut modes = vec![(16 | 6, false), (16 | 7, false), (16 | 8, true)];
     if with_bias {
-        out.push((with_bias_weight(base.clone(), "b"), false));
+        modes.insert(0, (16 | 2, false));
     }
-    out.push((
-        with_stage(
-            with_bias_weight(base.clone(), "b"),
-            Stage::Act(Act::GeluTanh),
-            None,
-        ),
-        false,
-    ));
-    out.push((
-        with_stage(
-            with_bias_weight(base.clone(), "b"),
-            Stage::Act(Act::Gelu),
-            None,
-        ),
-        false,
-    ));
-    out.push((
-        with_stage(
-            with_bias_weight(base.clone(), "b"),
-            Stage::Add,
-            Some(out_ty.clone()),
-        ),
-        true,
-    ));
     if with_swiglu {
-        out.push((
-            with_stage(
-                with_stage(base.clone(), Stage::Act(Act::Silu), None),
-                Stage::Mul,
-                Some(out_ty),
-            ),
-            true,
-        ));
+        modes.push((3, true));
     }
-    out
+    let epi = |(mode, res)| (with_epi(base.clone(), mode), res);
+    modes.into_iter().map(epi).collect()
 }
 
 #[test]
@@ -314,19 +262,11 @@ fn rocm_rdna3_selection() {
 
     // Fused epilogues on BF16 (f32/bf16 bias, gelu, residual, SwiGLU).
     let base = linear(&rows, 1152, 4304);
-    let out_ty = base.nodes[base.entries[0].outputs[0].node.0 as usize]
-        .ty
-        .clone();
-    let bias_ty = TensorType::new(vec![out_ty.shape.0[1].clone()], DType::F32);
     let dev_bf_all = Device::default()
         .on(rdna.clone())
         .pinned(Pins::all(BF16_FORM));
-    let mut bf_sel = vec![
-        with_stage(base.clone(), Stage::Add, Some(bias_ty)),
-        with_stage(base.clone(), Stage::Add, Some(out_ty)),
-    ];
-    bf_sel.extend(epi_graphs(&base, true, true).into_iter().map(|(g, _)| g));
-    for g in bf_sel {
+    for mode in [1, 2, 16 | 2, 16 | 6, 16 | 7, 16 | 8, 3] {
+        let g = with_epi(base.clone(), mode);
         for m in [4u64, 64] {
             let pm = lower(&g, 0, &[(Rows, m)], &dev_bf_all).unwrap();
             assert!(pm.steps[0].kernel.name().starts_with("rocm_mm_bf16"));
@@ -337,7 +277,7 @@ fn rocm_rdna3_selection() {
     // Fused epilogues on Trellis K4 prefill (ks=1 and split-K).
     let dev_tr_bf = Device::default()
         .on(rdna.clone())
-        .pinned(Pins::default().pin("w", tr_form).pin("b", BF16_FORM));
+        .pinned(Pins::default().pin("w", tr_form).pin("bias", BF16_FORM));
     for (g, _) in epi_graphs(&g_tr, true, true) {
         for m in [64u64, 256] {
             let pm = lower(&g, 0, &[(Rows, m)], &dev_tr_bf).unwrap();
@@ -661,13 +601,8 @@ pub(crate) fn check_epi_scaled(
     let mut runner = open(plan, &env.settings).unwrap();
     load_all(&mut *runner, &weights, &packed);
     let tag = format!("epi m={m:4} {names:?}");
-    run_close(
-        &mut *runner,
-        &inputs,
-        &want[0],
-        [min_cos, f32::INFINITY],
-        &tag,
-    );
+    let tol = [min_cos, f32::INFINITY];
+    run_close(&mut *runner, &inputs, &want[0], tol, &tag);
 }
 
 pub(crate) fn rocm_gpu_setup() -> Option<(Settings, Platform)> {
@@ -759,23 +694,21 @@ fn rocm_gpu_parity() {
             check_trellis_case((4, "", true, side), [512, 512], m, &mut env);
         }
     }
-    // Prefill split-K at M=64 and M=65.
-    check_trellis_case((4, "", true, 1), [1024, 512], 64, &mut env);
-    check_trellis_case((4, "", true, 2), [1024, 512], 64, &mut env);
-    check_trellis_case((4, "", true, 1), [1024, 512], 65, &mut env);
-    // Prefill NT=8 and NT=16 (128x128 and 256x128 tiles).
-    check_trellis_case((4, "", true, 1), [256, 1280], 130, &mut env);
-    check_trellis_case((4, "", true, 1), [256, 2560], 512, &mut env);
-    // Plain Trellis K4, PMCGX, and MUL1 codebooks.
-    for (k_bits, book, rot, m) in [
-        (4u32, "", false, 16u64),
-        (4, "", false, 64),
-        (4, "_pmcgx", true, 16),
-        (4, "_pmcgx", true, 64),
-        (3, "_mul1", true, 16),
-        (3, "_mul1", true, 64),
+    // Prefill split-K and tiles, then plain, PMCGX and MUL1.
+    for (spec, dims, m) in [
+        ((4u32, "", true, 1u32), [1024usize, 512usize], 64u64),
+        ((4, "", true, 2), [1024, 512], 64),
+        ((4, "", true, 1), [1024, 512], 65),
+        ((4, "", true, 1), [256, 1280], 130),
+        ((4, "", true, 1), [256, 2560], 512),
+        ((4, "", false, 1), [512, 512], 16),
+        ((4, "", false, 1), [512, 512], 64),
+        ((4, "_pmcgx", true, 1), [512, 512], 16),
+        ((4, "_pmcgx", true, 1), [512, 512], 64),
+        ((3, "_mul1", true, 1), [512, 512], 16),
+        ((3, "_mul1", true, 1), [512, 512], 64),
     ] {
-        check_trellis_case((k_bits, book, rot, 1), [512, 512], m, &mut env);
+        check_trellis_case(spec, dims, m, &mut env);
     }
     // Rotated K2 and K3 PMCGX small-M, split-K and direct.
     for k_bits in [3u32, 2] {
@@ -797,7 +730,7 @@ fn rocm_gpu_parity() {
 
     // Fused ViT and SwiGLU epilogues on Trellis K4.
     let tr_form = named("trellis_k4_rot").unwrap();
-    let tr_pins = || Pins::default().pin("w", tr_form).pin("b", BF16_FORM);
+    let tr_pins = || Pins::default().pin("w", tr_form).pin("bias", BF16_FORM);
     for (k, n, m) in [(1024u64, 512u64, 65u64), (256, 2560, 256)] {
         let base = linear(&rows, k, n);
         for (g, has_res) in epi_graphs(&base, false, true) {
