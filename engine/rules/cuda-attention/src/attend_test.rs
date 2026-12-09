@@ -832,3 +832,23 @@ fn mla64_multi_row_plan() {
     let ts = super::stage_test::paged_tree(&sg, &ovr, 128);
     assert!(check_mla64(&ts, ts.outputs[0].0).unwrap().is_err());
 }
+
+#[test]
+fn mla64_kv3_plan() {
+    let mut sg = super::stage_test::sparse_mla(64, 2048);
+    let dev_bf16 = Device::default().pinned(Pins::default().kept(BF16_FORM));
+    let t576 = super::stage_test::paged_tree(&sg, &dev_bf16, 4);
+    let d576 = check_mla64(&t576, t576.outputs[0].0).unwrap().unwrap();
+    assert_eq!(d576[0].kernel.needs().dynamic_shared, MLA64_SMEM);
+    assert!(!draft_cuda_text(&d576[0]).contains("#define MLA64_KV3 1\n"));
+    sg.dims[5] = Dim::fixed(HeadDim, MLA_LATENT as u64);
+    let t512 = super::stage_test::paged_tree(&sg, &dev_bf16, 4);
+    let d512 = check_mla64(&t512, t512.outputs[0].0).unwrap().unwrap();
+    assert_eq!(d512[0].kernel.needs().dynamic_shared, MLA64_KV3_SMEM);
+    assert!(draft_cuda_text(&d512[0]).contains("#define MLA64_KV3 1\n"));
+    let dev_fp8 = Device::default().pinned(Pins::default().kept(FP8_FORM));
+    let tfp8 = super::stage_test::paged_tree(&sg, &dev_fp8, 4);
+    let dfp8 = check_mla64(&tfp8, tfp8.outputs[0].0).unwrap().unwrap();
+    assert_eq!(dfp8[0].kernel.needs().dynamic_shared, MLA64_SMEM);
+    assert!(!draft_cuda_text(&dfp8[0]).contains("#define MLA64_KV3 1\n"));
+}

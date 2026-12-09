@@ -29,6 +29,7 @@ const KERNEL64: &str = include_str!("mla64.cu");
 const MLA_WIDTH: usize = 576;
 const MLA_LATENT: usize = 512;
 const MLA64_SMEM: usize = 75_664;
+const MLA64_KV3_SMEM: usize = 94_096;
 const MLA64_MR_SMEM: usize = 100_240;
 const GQA_WIDTH: usize = 128;
 const RING_SHIFT: usize = 32;
@@ -149,6 +150,8 @@ fn attend_source(k: &SplitAttend) -> Source {
     }
     if k.kind.is_wide() && matches!(k.heads, 16 | 32) {
         defs.push(("MLA64_MULTI_ROW", 64 / k.heads));
+    } else if k.is_kv3() {
+        defs.push(("MLA64_KV3", 1));
     }
     attend_entry(
         k.entry,
@@ -197,6 +200,14 @@ struct SplitAttend {
 }
 
 impl SplitAttend {
+    fn is_kv3(&self) -> bool {
+        self.kind.is_wide()
+            && !matches!(self.heads, 16 | 32)
+            && self.from_list
+            && self.out_width == MLA_LATENT
+            && self.kv_form.name() == "bf16"
+    }
+
     fn threads(&self) -> usize {
         if is_i4_32(self.entry) {
             512
@@ -238,6 +249,8 @@ fn attend_emits(k: &SplitAttend, form: &dyn Stored) -> bool {
 fn attend_needs(k: &SplitAttend) -> Needs {
     let dynamic_shared = if k.kind.is_wide() && matches!(k.heads, 16 | 32) {
         MLA64_MR_SMEM
+    } else if k.is_kv3() {
+        MLA64_KV3_SMEM
     } else {
         k.kind.dynamic_smem()
     };
