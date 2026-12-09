@@ -1,5 +1,8 @@
 //! Verifies native Metal half-MMA FlashAttention-2 over packed sequences.
 
+mod common;
+
+use common::{apple, has, metal};
 use tessera_attention as _;
 use tessera_kernels as _;
 use tessera_metal_attention as _;
@@ -7,10 +10,10 @@ use tessera_metal_attention as _;
 use tessera_graph::DimName::{HeadDim, Heads, KvHeads, Rows};
 use tessera_graph::{DType, Dim, Graph, TensorType};
 use tessera_interp::{Tensor, run};
-use tessera_lower::form::{BF16_FORM, Load};
-use tessera_lower::{Backend, Device, Limits, Pick, Pins, Platform, Settings, View, lower};
+use tessera_lower::form::BF16_FORM;
+use tessera_lower::{Device, Pins, Settings, View, lower};
 use tessera_run::open;
-use tessera_run_device::testing::{host, runs};
+use tessera_run_device::testing::host;
 use tessera_testkit::{Noise, max_abs_diff};
 use tessera_trace::{EntryKind, Model, Port, Role};
 
@@ -42,17 +45,6 @@ fn packed_graph(causal: bool, [heads, kv_heads, width]: [u64; 3], max_rows: u64)
     m.finish([(Role::Logits, &out)])
 }
 
-fn metal_settings() -> Option<Settings> {
-    runs()
-        .into_iter()
-        .find(|s| matches!(s.backend, Pick::Gpu(Backend::Metal)))
-}
-
-fn fill(shape: Vec<usize>, draws: &mut Noise) -> Tensor {
-    let len: usize = shape.iter().product();
-    Tensor::f32(shape, (0..len).map(|_| draws.draw()).collect())
-}
-
 fn make_bounds(segs: &[(u32, u32, usize)]) -> Vec<u32> {
     let mut out = Vec::new();
     for &(from, to, count) in segs {
@@ -65,45 +57,62 @@ fn make_bounds(segs: &[(u32, u32, usize)]) -> Vec<u32> {
 }
 
 type Seg = (u32, u32, usize);
-type Case = (u64, u64, u64, &'static [Seg]);
+
+/// Checks one packed launch on Metal against the interpreter.
+fn check(
+    settings: &Settings,
+    causal: bool,
+    dims: [u64; 3],
+    segs: &[Seg],
+    pins: Pins,
+    tol: f32,
+    draws: &mut Noise,
+) {
+    let [heads, kv_heads, width] = dims.map(|d| d as usize);
+    let rows: usize = segs.iter().map(|s| s.2).sum();
+    let g = packed_graph(causal, dims, rows as u64);
+    let inputs = [
+        draws.tensor(vec![rows, heads, width]),
+        draws.tensor(vec![rows, kv_heads, width]),
+        draws.tensor(vec![rows, kv_heads, width]),
+        Tensor::u32(vec![rows, 2], make_bounds(segs)),
+    ];
+    let want = run(&g, &[], 0, &inputs).unwrap().remove(0);
+    let device = Device::guess(settings).pinned(pins.clone());
+    let plan = lower(&g, 0, &[(Rows, rows as u64)], &device).unwrap();
+    assert!(has(&plan, "packed_metal"), "{dims:?} causal={causal}");
+    let views: Vec<View> = inputs.iter().map(Tensor::view).collect();
+    let got = open(plan, settings).unwrap().run(&views).unwrap().remove(0);
+    let diff = max_abs_diff(got.floats().unwrap(), want.floats().unwrap());
+    assert!(
+        diff < tol,
+        "{dims:?} causal={causal} rows={rows} {pins:?}: diff={diff}"
+    );
+}
 
 #[test]
 fn packed_metal_matches() {
-    let Some(settings) = metal_settings() else {
+    let Some(settings) = metal() else {
         return;
     };
     let mut draws = Noise(42);
-    let cases: [Case; 5] = [
-        (4, 4, 64, &[(0, 97, 97)]),
-        (4, 2, 72, &[(0, 35, 35), (35, 110, 75), (110, 141, 31)]),
-        (4, 2, 80, &[(0, 64, 64), (64, 130, 66)]),
-        (6, 2, 96, &[(0, 17, 17), (17, 73, 56)]),
-        (4, 1, 128, &[(0, 70, 70)]),
+    let cases: [([u64; 3], &[Seg]); 5] = [
+        ([4, 4, 64], &[(0, 97, 97)]),
+        ([4, 2, 72], &[(0, 35, 35), (35, 110, 75), (110, 141, 31)]),
+        ([4, 2, 80], &[(0, 64, 64), (64, 130, 66)]),
+        ([6, 2, 96], &[(0, 17, 17), (17, 73, 56)]),
+        ([4, 1, 128], &[(0, 70, 70)]),
     ];
-    for &(heads, kv_heads, width, segs) in &cases {
-        let rows: usize = segs.iter().map(|s| s.2).sum();
+    for (dims, segs) in cases {
         for causal in [false, true] {
-            let g = packed_graph(causal, [heads, kv_heads, width], rows as u64);
-            let inputs = [
-                fill(vec![rows, heads as usize, width as usize], &mut draws),
-                fill(vec![rows, kv_heads as usize, width as usize], &mut draws),
-                fill(vec![rows, kv_heads as usize, width as usize], &mut draws),
-                Tensor::u32(vec![rows, 2], make_bounds(segs)),
-            ];
-            let want = run(&g, &[], 0, &inputs).unwrap().remove(0);
-            let device = Device::guess(&settings);
-            let plan = lower(&g, 0, &[(Rows, rows as u64)], &device).unwrap();
-            assert!(
-                plan.steps.iter().any(|s| s.kernel.name() == "packed_metal"),
-                "expected packed_metal for d={width} causal={causal}"
-            );
-            let mut exec = open(plan, &settings).unwrap();
-            let views: Vec<View> = inputs.iter().map(Tensor::view).collect();
-            let got = exec.run(&views).unwrap().remove(0);
-            let diff = max_abs_diff(got.floats().unwrap(), want.floats().unwrap());
-            assert!(
-                diff < 4e-3,
-                "d={width} causal={causal} rows={rows}: diff={diff}"
+            check(
+                &settings,
+                causal,
+                dims,
+                segs,
+                Pins::default(),
+                4e-3,
+                &mut draws,
             );
         }
     }
@@ -111,77 +120,42 @@ fn packed_metal_matches() {
 
 #[test]
 fn packed_metal_edge_bounds() {
-    let Some(settings) = metal_settings() else {
+    let Some(settings) = metal() else {
         return;
     };
     let mut draws = Noise(99);
     // Degenerate empty, reversed, clamped, and tiny single-row segments.
-    let segs: &[(u32, u32, usize)] = &[
+    let segs: &[Seg] = &[
         (0, 0, 3),
         (10, 5, 2),
         (5, 25, 20),
         (25, 999, 45),
         (70, 70, 5),
     ];
-    let rows: usize = segs.iter().map(|s| s.2).sum();
     for causal in [false, true] {
-        let g = packed_graph(causal, [4, 2, 72], rows as u64);
-        let inputs = [
-            fill(vec![rows, 4, 72], &mut draws),
-            fill(vec![rows, 2, 72], &mut draws),
-            fill(vec![rows, 2, 72], &mut draws),
-            Tensor::u32(vec![rows, 2], make_bounds(segs)),
+        let forms = [
+            (Pins::default(), 4e-3),
+            (Pins::default().kept(BF16_FORM), 2e-2),
         ];
-        let want = run(&g, &[], 0, &inputs).unwrap().remove(0);
-        let forms: [(Option<&'static dyn Load>, f32); 2] = [(None, 4e-3), (Some(BF16_FORM), 2e-2)];
-        for (kv_form, tol) in forms {
-            let pins = kv_form.map_or_else(Pins::default, |f| Pins::default().kept(f));
-            let device = Device::guess(&settings).pinned(pins);
-            let plan = lower(&g, 0, &[(Rows, rows as u64)], &device).unwrap();
-            assert!(plan.steps.iter().any(|s| s.kernel.name() == "packed_metal"));
-            let mut exec = open(plan, &settings).unwrap();
-            let views: Vec<View> = inputs.iter().map(Tensor::view).collect();
-            let got = exec.run(&views).unwrap().remove(0);
-            let diff = max_abs_diff(got.floats().unwrap(), want.floats().unwrap());
-            assert!(
-                diff < tol,
-                "edge causal={causal} form={:?}: diff={diff}",
-                kv_form.map(<dyn Load>::name)
-            );
+        for (pins, tol) in forms {
+            check(&settings, causal, [4, 2, 72], segs, pins, tol, &mut draws);
         }
     }
     // Single-row edge case (`rows = 1`, `D = 72`).
-    let g1 = packed_graph(false, [2, 2, 72], 1);
-    let in1 = [
-        fill(vec![1, 2, 72], &mut draws),
-        fill(vec![1, 2, 72], &mut draws),
-        fill(vec![1, 2, 72], &mut draws),
-        Tensor::u32(vec![1, 2], vec![0, 1]),
-    ];
-    let want1 = run(&g1, &[], 0, &in1).unwrap().remove(0);
-    let plan1 = lower(&g1, 0, &[(Rows, 1)], &Device::guess(&settings)).unwrap();
-    assert!(
-        plan1
-            .steps
-            .iter()
-            .any(|s| s.kernel.name() == "packed_metal")
+    check(
+        &settings,
+        false,
+        [2, 2, 72],
+        &[(0, 1, 1)],
+        Pins::default(),
+        3e-3,
+        &mut draws,
     );
-    let mut exec1 = open(plan1, &settings).unwrap();
-    let views1: Vec<View> = in1.iter().map(Tensor::view).collect();
-    let got1 = exec1.run(&views1).unwrap().remove(0);
-    assert!(max_abs_diff(got1.floats().unwrap(), want1.floats().unwrap()) < 3e-3);
 }
 
 #[test]
 fn packed_metal_routes() {
-    let dev = Device::guess(&host()).on(Platform {
-        backend: "metal".into(),
-        arch: "applegpu_g14s".into(),
-        name: "Apple M2 Max".into(),
-        units: 38,
-        bandwidth: 400e9,
-        ..Platform::assumed(Limits::assumed())
-    });
+    let dev = Device::guess(&host()).on(apple("applegpu_g14s", "Apple M2 Max", 38, 400e9));
     for width in [64u64, 72, 80, 96, 128] {
         for causal in [false, true] {
             let g = packed_graph(causal, [16, 16, width], 256);
@@ -198,10 +172,5 @@ fn packed_metal_routes() {
     // Unsupported head widths fall back cleanly without matching packed_metal.
     let g48 = packed_graph(false, [8, 8, 48], 128);
     let plan48 = lower(&g48, 0, &[(Rows, 64)], &dev).unwrap();
-    assert!(
-        plan48
-            .steps
-            .iter()
-            .all(|s| s.kernel.name() != "packed_metal")
-    );
+    assert!(!has(&plan48, "packed_metal"));
 }

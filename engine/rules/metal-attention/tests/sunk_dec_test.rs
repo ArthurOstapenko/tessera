@@ -1,5 +1,8 @@
 //! Verifies Metal shared-KV split-K multi-row decode attention (`sunk_dec_metal`).
 
+mod common;
+
+use common::{advance, apple, kernels, m4_pro, metal_bf16, rows};
 use tessera_attention as _;
 use tessera_kernels as _;
 use tessera_metal_attention as _;
@@ -8,9 +11,8 @@ use tessera_graph::DimName::{self, Context, HeadDim, Heads, KvHeads, Rows, Segme
 use tessera_graph::{DType, Dim, Graph, PathSeg, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM};
-use tessera_lower::{Device, Knobs, Limits, Pins, Plan, Platform, Settings, Shape, lower};
-use tessera_run::{Run, open};
-use tessera_run_device::testing::{host, runs};
+use tessera_lower::{Device, Knobs, Pins, Plan, Platform, Settings, Shape, lower};
+use tessera_run_device::testing::host;
 use tessera_testkit::{Noise, cosine_f32};
 use tessera_trace::{EntryKind, Mask, Model, Port, Role};
 
@@ -36,28 +38,6 @@ fn case(mask: Mask, heads: usize, kv_heads: usize, sinks: usize, win: usize, pee
         win,
         peel,
     }
-}
-
-fn apple_m4_pro() -> Platform {
-    let mut limits = Limits::assumed();
-    limits.msl_bfloat = true;
-    Platform {
-        backend: "metal".into(),
-        arch: "apple9".into(),
-        name: "Apple M4 Pro".into(),
-        units: 20,
-        bandwidth: 273e9,
-        ..Platform::assumed(limits)
-    }
-}
-
-fn plan_names(plan: &Plan) -> Vec<&'static str> {
-    plan.steps.iter().map(|s| s.kernel.name()).collect()
-}
-
-fn rand_f32(shape: Vec<usize>, draws: &mut Noise) -> Tensor {
-    let count: usize = shape.iter().product();
-    Tensor::f32(shape, (0..count).map(|_| draws.draw()).collect())
 }
 
 fn step_dims(segs: &[(u32, u32, u32)], ctx: u64) -> [(DimName, u64); 3] {
@@ -172,23 +152,18 @@ fn make_inputs_pos(
         vec![n, c.heads, c.win.max(1)]
     };
     vec![
-        rand_f32(vec![n, c.heads, 128], draws),
-        rand_f32(vec![n, c.kv_heads, 128], draws),
-        rand_f32(vec![n, c.kv_heads, 128], draws),
+        draws.tensor(vec![n, c.heads, 128]),
+        draws.tensor(vec![n, c.kv_heads, 128]),
+        draws.tensor(vec![n, c.kv_heads, 128]),
         Tensor::u32(vec![n], slot_ids),
         Tensor::u32(vec![n], pos_ids),
         Tensor::f32(sink_shape, sink_vals),
-        rand_f32(rel_shape, draws),
+        draws.tensor(rel_shape),
     ]
 }
 
 fn make_inputs(c: Case, segs: &[(u32, u32, u32)], draws: &mut Noise) -> Vec<Tensor> {
-    let mut slot_ids = Vec::new();
-    let mut pos_ids = Vec::new();
-    for &(slot, start, len) in segs {
-        slot_ids.extend(std::iter::repeat_n(slot, len as usize));
-        pos_ids.extend(start..start + len);
-    }
+    let (slot_ids, pos_ids) = rows(segs);
     make_inputs_pos(c, slot_ids, pos_ids, draws)
 }
 
@@ -222,17 +197,17 @@ fn sunk_dec_metal_selection() {
         case(Mask::Back(255), 32, 8, 0, 0, false),
     ];
     let apple = Device::guess(&host())
-        .on(apple_m4_pro())
+        .on(m4_pro())
         .pinned(Pins::all(BF16_FORM));
     let apple_kv_bf16 = Device::guess(&host())
-        .on(apple_m4_pro())
+        .on(m4_pro())
         .pinned(Pins::all(BF16_FORM).kept(BF16_FORM));
     for c in cases {
         let g = trace_decode(c, 512);
         for rows in [1u32, 4, 8, 16, 32] {
             for dev in [&apple, &apple_kv_bf16] {
                 let plan = lower(&g, 0, &step_dims(&[(0, 320, rows)], 512), dev).unwrap();
-                let names = plan_names(&plan);
+                let names = kernels(&plan);
                 assert!(names.contains(&KERNEL), "{c:?} m={rows}: {names:?}");
                 assert!(names.contains(&REDUCE), "{c:?} m={rows}: {names:?}");
                 assert!(
@@ -264,10 +239,10 @@ fn sunk_dec_metal_selection() {
             assert!(lower(&g, 0, &step_dims(&[(0, 32, 4)], 128), &apple).is_err());
         } else {
             let short = lower(&g, 0, &step_dims(&[(0, 32, 4)], 128), &apple).unwrap();
-            assert!(!plan_names(&short).contains(&KERNEL), "{c:?} short");
+            assert!(!kernels(&short).contains(&KERNEL), "{c:?} short");
         }
         let wide = lower(&g, 0, &step_dims(&[(0, 0, 33)], 512), &apple).unwrap();
-        assert!(!plan_names(&wide).contains(&KERNEL), "{c:?} wide");
+        assert!(!kernels(&wide).contains(&KERNEL), "{c:?} wide");
     }
     // Single-sequence cache keeps bq=32 at m=16 (no multi-seq split needed).
     let single_seq = trace_decode_seqs(case(Mask::Causal, 24, 8, 2, 64, true), 512, 1);
@@ -281,13 +256,9 @@ fn sunk_dec_metal_selection() {
 }
 
 fn apple_m5_pro() -> Platform {
-    Platform {
-        arch: "applegpu_g17s".into(),
-        name: "Apple M5 Pro".into(),
-        units: 20,
-        bandwidth: 307e9,
-        ..apple_m4_pro()
-    }
+    let mut plat = apple("applegpu_g17s", "Apple M5 Pro", 20, 307e9);
+    plat.limits.msl_bfloat = true;
+    plat
 }
 
 #[test]
@@ -299,12 +270,12 @@ fn sunk_dec_metal_costs() {
     // Plain decode streams keys faster than shared-KV tiles (#1534).
     let plain = trace_decode(case(Mask::Causal, 32, 8, 0, 0, false), 4096);
     let plan = lower(&plain, 0, &step_dims(&[(0, 4095, 1)], 4096), &dev).unwrap();
-    let names = plan_names(&plan);
+    let names = kernels(&plan);
     assert!(names.contains(&"attn_metal_dec"), "plain: {names:?}");
     // attn_metal_dec has no bias input.
     let biased = trace_decode(case(Mask::Causal, 32, 8, 0, 64, false), 4096);
     let plan = lower(&biased, 0, &step_dims(&[(0, 4095, 1)], 4096), &dev).unwrap();
-    let names = plan_names(&plan);
+    let names = kernels(&plan);
     assert!(!names.contains(&"attn_metal_dec"), "biased: {names:?}");
     // Rows of four slots take one block per slot.
     let g = trace_decode_seqs(case(Mask::Causal, 24, 8, 1, 0, false), 4096, 4);
@@ -325,13 +296,9 @@ fn sunk_dec_metal_costs() {
 
 #[test]
 fn sunk_dec_metal_parity() {
-    let Some(settings) = runs().into_iter().find(|s| s.gpu().is_some()) else {
+    let Some(settings) = metal_bf16() else {
         return;
     };
-    let plat = Device::guess(&settings).platform;
-    if plat.backend != "metal" || !plat.limits.msl_bfloat {
-        return;
-    }
     let cases = [
         case(Mask::Causal, 12, 4, 2, 48, true),
         case(Mask::Back(127), 12, 4, 1, 32, true),
@@ -346,7 +313,7 @@ fn sunk_dec_metal_parity() {
         let forms: &[&dyn tessera_lower::form::Load] = &[F32_FORM, BF16_FORM];
         for &form in forms {
             let weights: Vec<Tensor> = if c.peel {
-                let raw_w = rand_f32(vec![c.win, 16], &mut draws);
+                let raw_w = draws.tensor(vec![c.win, 16]);
                 let w_data = if form.name() == BF16_FORM.name() {
                     BF16_FORM.roundtrip(raw_w.floats().unwrap())
                 } else {
@@ -368,7 +335,7 @@ fn sunk_dec_metal_parity() {
             if c.kv_heads >= 40 {
                 device.knobs.set("sunk_dec_metal:splits", 1).unwrap();
             }
-            let (mut store, mut runner): (Store, Option<Box<dyn Run>>) = (Store::default(), None);
+            let (mut store, mut runner) = (Store::default(), None);
             type LaunchSpec = (&'static [(u32, u32, u32)], u64, bool);
             let prefill: &[LaunchSpec] = &[
                 (&[(0, 0, 64), (1, 0, 32)], 96, false),
@@ -388,23 +355,14 @@ fn sunk_dec_metal_parity() {
                 let want = run_kept(&g, &weights, &mut store, 0, &inputs).unwrap();
                 let plan = lower(&g, 0, &step_dims(segs, ctx), &device).unwrap();
                 if expect_dec {
-                    let names = plan_names(&plan);
+                    let names = kernels(&plan);
                     assert!(names.contains(&KERNEL), "{c:?} {segs:?}: {names:?}");
                     if c.kv_heads >= 40 {
                         assert!(!names.contains(&REDUCE), "{c:?} splits=1: {names:?}");
                     }
                 }
-                if let Some(active) = runner.as_mut() {
-                    active.replan(&plan).unwrap();
-                } else {
-                    let mut created = open(plan, &settings).unwrap();
-                    if let Some(w0) = weights.first() {
-                        created.load(0, w0.view()).unwrap();
-                    }
-                    runner = Some(created);
-                }
-                let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
-                let got = runner.as_mut().unwrap().run(&views).unwrap().remove(0);
+                let got = advance(&mut runner, plan, &settings, weights.first(), &inputs);
+                let got = &got[0];
                 let cos = cosine_f32(got.floats().unwrap(), want[0].floats().unwrap());
                 assert!(
                     cos > 0.999,
@@ -418,11 +376,8 @@ fn sunk_dec_metal_parity() {
                 let want = run_kept(&g, &weights, &mut store, 0, &inputs).unwrap();
                 let plan =
                     lower(&g, 0, &[(Context, 272), (Rows, 2), (Segments, 1)], &device).unwrap();
-                assert!(plan_names(&plan).contains(&KERNEL));
-                let active = runner.as_mut().unwrap();
-                active.replan(&plan).unwrap();
-                let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
-                let got = active.run(&views).unwrap().remove(0);
+                assert!(kernels(&plan).contains(&KERNEL));
+                let got = advance(&mut runner, plan, &settings, None, &inputs).remove(0);
                 let cos = cosine_f32(got.floats().unwrap(), want[0].floats().unwrap());
                 assert!(
                     cos > 0.999,
@@ -436,58 +391,13 @@ fn sunk_dec_metal_parity() {
 
 #[test]
 fn sunk_dec_metal_edges() {
-    let Some(settings) = runs().into_iter().find(|s| s.gpu().is_some()) else {
+    let Some(settings) = metal_bf16() else {
         return;
     };
-    let plat = Device::guess(&settings).platform;
-    if plat.backend != "metal" || !plat.limits.msl_bfloat {
-        return;
-    }
     let (ni, pi, na) = (f32::NEG_INFINITY, f32::INFINITY, f32::NAN);
 
-    let run_edge_step = |c: Case,
-                         pf_inputs: &[Tensor],
-                         dec_inputs: &[Tensor],
-                         expect_reduce: bool|
-     -> (Vec<f32>, Vec<f32>) {
-        let g = trace_decode(c, 384);
-        let device = edge_device(&settings, expect_reduce);
-        let pf_plan = lower(
-            &g,
-            0,
-            &[(Context, 260), (Rows, 128), (Segments, 1)],
-            &device,
-        )
-        .unwrap();
-        let dec_plan = lower(&g, 0, &[(Context, 260), (Rows, 4), (Segments, 1)], &device).unwrap();
-        let names = plan_names(&dec_plan);
-        assert!(names.contains(&KERNEL), "edge {c:?}: {names:?}");
-        assert_eq!(
-            names.contains(&REDUCE),
-            expect_reduce,
-            "edge reduce {c:?}: {names:?}"
-        );
-
-        let mut runner = open(pf_plan, &settings).unwrap();
-        let pf_views: Vec<_> = pf_inputs.iter().map(Tensor::view).collect();
-        let _ = runner.run(&pf_views).unwrap();
-        let mut pf2 = pf_inputs.to_vec();
-        pf2[4] = Tensor::u32(vec![128], (128u32..256).collect());
-        let pf2_views: Vec<_> = pf2.iter().map(Tensor::view).collect();
-        let _ = runner.run(&pf2_views).unwrap();
-
-        let mut ref_store = Store::default();
-        let _ = run_kept(&g, &[], &mut ref_store, 0, pf_inputs).unwrap();
-        let _ = run_kept(&g, &[], &mut ref_store, 0, &pf2).unwrap();
-        let want_full = run_kept(&g, &[], &mut ref_store, 0, dec_inputs).unwrap();
-
-        runner.replan(&dec_plan).unwrap();
-        let dec_views: Vec<_> = dec_inputs.iter().map(Tensor::view).collect();
-        let got = runner.run(&dec_views).unwrap().remove(0);
-        (
-            got.floats().unwrap().to_vec(),
-            want_full[0].floats().unwrap().to_vec(),
-        )
+    let run_edge_step = |c: Case, pf: &[Tensor], dec: &[Tensor], reduce: bool| {
+        edge_step(&settings, c, [pf, &shifted(pf)], dec, reduce)
     };
 
     for (heads, kv_heads, expect_reduce) in [(8usize, 2usize, true), (40, 40, false)] {
@@ -609,27 +519,8 @@ fn sunk_dec_metal_edges() {
         }
         dec[6] = Tensor::f32(vec![4, heads, 264], bias);
         // Keep NaN only at pos 0 in split 0.
-        let g = trace_decode(cb, 384);
-        let device = edge_device(&settings, expect_reduce);
-        let pf_plan = lower(
-            &g,
-            0,
-            &[(Context, 260), (Rows, 128), (Segments, 1)],
-            &device,
-        )
-        .unwrap();
-        let dec_plan = lower(&g, 0, &[(Context, 260), (Rows, 4), (Segments, 1)], &device).unwrap();
-        assert_eq!(plan_names(&dec_plan).contains(&REDUCE), expect_reduce);
-        let mut runner = open(pf_plan, &settings).unwrap();
-        let pf1_v: Vec<_> = pf.iter().map(Tensor::view).collect();
-        let _ = runner.run(&pf1_v).unwrap();
         let pf2 = flat_inputs(cb, 128, 128, 1.0, ni, 0.0);
-        let pf2_v: Vec<_> = pf2.iter().map(Tensor::view).collect();
-        let _ = runner.run(&pf2_v).unwrap();
-        runner.replan(&dec_plan).unwrap();
-        let dec_v: Vec<_> = dec.iter().map(Tensor::view).collect();
-        let got = runner.run(&dec_v).unwrap().remove(0);
-        let got = got.floats().unwrap();
+        let (got, _) = edge_step(&settings, cb, [&pf, &pf2], &dec, expect_reduce);
         // Check row 0 across heads 0..5.
         assert!(got[0].is_nan(), "h0 +Inf sink kv={kv_heads}");
         assert!(got[128].is_nan(), "h1 all-barred sinkless kv={kv_heads}");
@@ -652,6 +543,43 @@ fn sunk_dec_metal_edges() {
         );
         assert!(got[4 * 128].is_nan(), "h4 NaN sink kv={kv_heads}");
     }
+}
+
+/// Metal and interpreter outputs of `dec` after prefills `pf`.
+fn edge_step(
+    settings: &Settings,
+    c: Case,
+    pf: [&[Tensor]; 2],
+    dec: &[Tensor],
+    reduce: bool,
+) -> (Vec<f32>, Vec<f32>) {
+    let g = trace_decode(c, 384);
+    let device = edge_device(settings, reduce);
+    let at = |rows| [(Context, 260), (Rows, rows), (Segments, 1)];
+    let mut store = Store::default();
+    let mut runner = None;
+    for inputs in pf {
+        let plan = lower(&g, 0, &at(128), &device).unwrap();
+        advance(&mut runner, plan, settings, None, inputs);
+        run_kept(&g, &[], &mut store, 0, inputs).unwrap();
+    }
+    let plan = lower(&g, 0, &at(4), &device).unwrap();
+    let names = kernels(&plan);
+    assert!(names.contains(&KERNEL), "edge {c:?}: {names:?}");
+    assert_eq!(names.contains(&REDUCE), reduce, "edge {c:?}: {names:?}");
+    let got = advance(&mut runner, plan, settings, None, dec).remove(0);
+    let want = run_kept(&g, &[], &mut store, 0, dec).unwrap().remove(0);
+    (
+        got.floats().unwrap().to_vec(),
+        want.floats().unwrap().to_vec(),
+    )
+}
+
+/// `pf` moved to positions 128 to 255.
+fn shifted(pf: &[Tensor]) -> Vec<Tensor> {
+    let mut next = pf.to_vec();
+    next[4] = Tensor::u32(vec![128], (128u32..256).collect());
+    next
 }
 
 /// The decode kernel, with or without a reduce step.
@@ -679,7 +607,7 @@ fn knobs_override_schedule() {
     let c = case(Mask::Causal, 24, 8, 2, 64, true);
     let g = trace_decode(c, 512);
     let base_dev = Device::guess(&host())
-        .on(apple_m4_pro())
+        .on(m4_pro())
         .pinned(Pins::all(BF16_FORM).kept(BF16_FORM))
         .favoring("flash_sunk_metal");
 
@@ -690,7 +618,7 @@ fn knobs_override_schedule() {
     let mut d1 = base_dev.clone();
     d1.knobs = k1;
     let p1 = lower(&g, 0, &step_dims(&[(0, 320, 1)], 512), &d1).unwrap();
-    let n1 = plan_names(&p1);
+    let n1 = kernels(&p1);
     assert!(n1.contains(&KERNEL));
     assert!(!n1.contains(&REDUCE), "splits=1 must omit reduce: {n1:?}");
     assert_eq!(decode_spec(&p1), (1, "sunk_dec_metal_q32".into()));
@@ -701,7 +629,7 @@ fn knobs_override_schedule() {
     let mut d12 = base_dev.clone();
     d12.knobs = k12;
     let p12 = lower(&g, 0, &step_dims(&[(0, 512, 1)], 512), &d12).unwrap();
-    let n12 = plan_names(&p12);
+    let n12 = kernels(&p12);
     assert!(n12.contains(&KERNEL));
     assert!(n12.contains(&REDUCE));
     assert_eq!(decode_spec(&p12).0, 12);
@@ -712,7 +640,7 @@ fn knobs_override_schedule() {
     let mut dmk = base_dev;
     dmk.knobs = kmk;
     let pmk = lower(&g, 0, &step_dims(&[(0, 128, 1)], 128), &dmk).unwrap();
-    assert!(plan_names(&pmk).contains(&KERNEL));
+    assert!(kernels(&pmk).contains(&KERNEL));
 }
 
 #[test]
@@ -720,7 +648,7 @@ fn knobs_scoped_rows_chip() {
     let c = case(Mask::Causal, 24, 8, 2, 64, true);
     let g = trace_decode(c, 512);
     let run_spec = |graph: &Graph, arch: &str, rows: u32, specs: &[&str]| {
-        let mut p = apple_m4_pro();
+        let mut p = m4_pro();
         p.arch = arch.into();
         let mut dev = Device::guess(&host())
             .on(p)
@@ -757,19 +685,15 @@ fn knobs_scoped_rows_chip() {
 
 #[test]
 fn knobs_tuned_parity() {
-    let Some(settings) = runs().into_iter().find(|s| s.gpu().is_some()) else {
+    let Some(settings) = metal_bf16() else {
         return;
     };
-    let plat = Device::guess(&settings).platform;
-    if plat.backend != "metal" || !plat.limits.msl_bfloat {
-        return;
-    }
     let c = case(Mask::Causal, 12, 4, 2, 48, true);
     let g = trace_decode(c, 448);
     let mut draws = Noise(313);
     let forms: &[&dyn tessera_lower::form::Load] = &[F32_FORM, BF16_FORM];
     for &form in forms {
-        let raw_w = rand_f32(vec![c.win, 16], &mut draws);
+        let raw_w = draws.tensor(vec![c.win, 16]);
         let w_data = if form.name() == BF16_FORM.name() {
             BF16_FORM.roundtrip(raw_w.floats().unwrap())
         } else {
@@ -779,7 +703,7 @@ fn knobs_tuned_parity() {
         let base_dev = Device::guess(&settings)
             .pinned(Pins::all(form).kept(form))
             .favoring("flash_sunk_metal");
-        let (mut store, mut runner): (Store, Option<Box<dyn Run>>) = (Store::default(), None);
+        let (mut store, mut runner) = (Store::default(), None);
 
         // Prefill to 132 keys so min_keys=128 runs at 133.
         let mut step_run = |segs: &[(u32, u32, u32)], ctx: u64, specs: &[&str]| {
@@ -790,15 +714,14 @@ fn knobs_tuned_parity() {
             let inputs = make_inputs(c, segs, &mut draws);
             let want = run_kept(&g, &weights, &mut store, 0, &inputs).unwrap();
             let plan = lower(&g, 0, &step_dims(segs, ctx), &dev).unwrap();
-            if let Some(active) = runner.as_mut() {
-                active.replan(&plan).unwrap();
-            } else {
-                let mut created = open(plan.clone(), &settings).unwrap();
-                created.load(0, weights[0].view()).unwrap();
-                runner = Some(created);
-            }
-            let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
-            let got = runner.as_mut().unwrap().run(&views).unwrap().remove(0);
+            let got = advance(
+                &mut runner,
+                plan.clone(),
+                &settings,
+                Some(&weights[0]),
+                &inputs,
+            );
+            let got = &got[0];
             let got_f = got.floats().unwrap();
             let want_f = want[0].floats().unwrap();
             assert_eq!(got_f.len(), want_f.len());
@@ -818,7 +741,7 @@ fn knobs_tuned_parity() {
 
         // min_keys=128 lowers odd-tail keys=133 with sunk_dec_metal.
         let p_mk = step_run(&[(0, 132, 1)], 133, &["sunk_dec_metal:min_keys=128"]);
-        assert!(plan_names(&p_mk).contains(&KERNEL));
+        assert!(kernels(&p_mk).contains(&KERNEL));
 
         // Prefill to 388 keys for splits=12 and bq32=1 odd-tail tests.
         let _ = step_run(&[(0, 133, 64)], 197, &[]);
@@ -829,7 +752,7 @@ fn knobs_tuned_parity() {
         // splits=12 on odd tail keys=389 exercises split-K reduction.
         let p_s12 = step_run(&[(0, 388, 1)], 389, &["sunk_dec_metal:splits=12"]);
         assert_eq!(decode_spec(&p_s12), (12, "sunk_dec_metal_q16".into()));
-        assert!(plan_names(&p_s12).contains(&REDUCE));
+        assert!(kernels(&p_s12).contains(&REDUCE));
 
         // bq32=1 on m=1 forces sunk_dec_metal_q32.
         let p_q32 = step_run(&[(0, 389, 1)], 390, &["sunk_dec_metal:bq32=1"]);

@@ -1,5 +1,8 @@
 //! Verifies native Metal QSA block scores and top-k selection.
 
+mod common;
+
+use common::{advance, apple, kernels, metal, rows};
 use tessera_attention as _;
 use tessera_kernels as _;
 use tessera_metal_attention as _;
@@ -9,9 +12,9 @@ use tessera_graph::{DType, Dim, EntryKind, Graph, Mask, PathSeg, Port, Qsa, Role
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{BF16_FORM, Load};
 use tessera_lower::kept::{self, Layout};
-use tessera_lower::{Backend, Device, Limits, Pick, Pins, Plan, Platform, Settings, lower};
-use tessera_run::{Run, open};
-use tessera_run_device::testing::{host, runs};
+use tessera_lower::{Device, Pins, Settings, lower};
+use tessera_run::Run;
+use tessera_run_device::testing::host;
 use tessera_testkit::{Noise, fill, max_abs_diff};
 use tessera_trace::Model;
 
@@ -88,20 +91,9 @@ fn graph(cached: bool, budget: u32) -> Graph {
     m.finish([(Role::Logits, &out), (Role::Keys, &picked)])
 }
 
-fn kernels(plan: &Plan) -> Vec<&'static str> {
-    plan.steps.iter().map(|s| s.kernel.name()).collect()
-}
-
 #[test]
 fn qsa_metal_selects() {
-    let dev = Device::guess(&host()).on(Platform {
-        backend: "metal".into(),
-        arch: "apple9".into(),
-        name: "Apple apple9".into(),
-        units: 20,
-        bandwidth: 273e9,
-        ..Platform::assumed(Limits::assumed())
-    });
+    let dev = Device::guess(&host()).on(apple("apple9", "Apple apple9", 20, 273e9));
     for cached in [false, true] {
         let g = graph(cached, 16);
         for rows in [2u64, 40] {
@@ -134,35 +126,13 @@ impl Lane {
         feeds: &[Tensor],
     ) -> Vec<Tensor> {
         let plan = lower(g, 0, sizes, &self.device).unwrap();
-        let exec = match self.runner.as_mut() {
-            Some(exec) => {
-                exec.replan(&plan).unwrap();
-                exec
-            }
-            None => {
-                let mut exec = open(plan.clone(), settings).unwrap();
-                for tbl in [plan.table, plan.index_table].into_iter().flatten() {
-                    let rev: Vec<u8> = (0..tbl.len as u32)
-                        .rev()
-                        .flat_map(u32::to_le_bytes)
-                        .collect();
-                    exec.held_mut().upload(tbl, &rev).unwrap();
-                }
-                exec.load(0, w.view()).unwrap();
-                self.runner.insert(exec)
-            }
-        };
-        let views: Vec<_> = feeds.iter().map(Tensor::view).collect();
-        exec.run(&views).unwrap()
+        advance(&mut self.runner, plan, settings, Some(w), feeds)
     }
 }
 
 #[test]
 fn qsa_metal_matches() {
-    let Some(settings) = runs()
-        .into_iter()
-        .find(|s| matches!(s.backend, Pick::Gpu(Backend::Metal)))
-    else {
+    let Some(settings) = metal() else {
         return;
     };
     // Eight picked blocks, then 300: two gather tiles.
@@ -206,11 +176,7 @@ fn check(settings: &Settings, budget: u32, ctx: u64, chunks: &[&[(u32, u32, u32)
                 let w = fill(&g, &g.weights[0].ty, &sizes, &mut rng).unwrap();
                 let mut store = Store::default();
                 for (ci, segs) in chunks.iter().enumerate() {
-                    let (mut slots, mut positions) = (Vec::new(), Vec::new());
-                    for &(slot, start, count) in segs.iter() {
-                        slots.extend((0..count).map(|_| slot));
-                        positions.extend(start..start + count);
-                    }
+                    let (slots, positions) = rows(segs);
                     let n = slots.len();
                     let row_sizes = [(Seqs, 2), (Rows, n as u64), (Context, ctx)];
                     let plan = lower(&g, 0, &row_sizes, &lanes[0].device).unwrap();
@@ -255,14 +221,7 @@ fn check(settings: &Settings, budget: u32, ctx: u64, chunks: &[&[(u32, u32, u32)
 #[test]
 fn qsa_plan_rows_scope() {
     let g = tessera_testkit::freeze_local_rows(graph(false, 16), 4);
-    let base = Device::default().on(tessera_lower::Platform {
-        backend: "metal".into(),
-        arch: "apple9".into(),
-        name: "Apple M4".into(),
-        units: 20,
-        bandwidth: 273e9,
-        ..tessera_lower::Platform::assumed(tessera_lower::Limits::assumed())
-    });
+    let base = Device::default().on(apple("apple9", "Apple M4", 20, 273e9));
     for (spec, want) in [
         ("qsa_metal:wide_rows=1,rows=16,chip=apple9", "qs_score_t"),
         ("qsa_metal:wide_rows=1,rows=4,chip=apple9", "qs_score_w"),

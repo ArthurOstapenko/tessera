@@ -1,5 +1,8 @@
 //! Verifies fused relative-bias projection in `flash_sunk_metal`.
 
+mod common;
+
+use common::{advance, kernels, m4_pro, metal_bf16, rows};
 use tessera_attention as _;
 use tessera_kernels as _;
 use tessera_metal_attention as _;
@@ -9,9 +12,9 @@ use tessera_graph::DimName::{self, Context, HeadDim, Heads, KvHeads, Rows, Segme
 use tessera_graph::{DType, Dim, Graph, PathSeg, Size, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM};
-use tessera_lower::{Device, Limits, Pins, Plan, Platform, lower};
-use tessera_run::{Run, open};
-use tessera_run_device::testing::{host, runs};
+use tessera_lower::{Device, Pins, Settings, lower};
+use tessera_run::open;
+use tessera_run_device::testing::host;
 use tessera_testkit::{Noise, cosine_f32};
 use tessera_trace::{EntryKind, Mask, Model, Port, Role};
 
@@ -40,26 +43,16 @@ fn dim(name: DimName, size: Size) -> Dim {
     Dim { name, size }
 }
 
-fn m4_pro() -> Platform {
-    let mut plat = Platform {
-        backend: "metal".into(),
-        arch: "apple9".into(),
-        name: "Apple M4 Pro".into(),
-        units: 20,
-        bandwidth: 273e9,
-        ..Platform::assumed(Limits::assumed())
-    };
-    plat.limits.msl_bfloat = true;
-    plat
-}
-
-fn kernels(plan: &Plan) -> Vec<&'static str> {
-    plan.steps.iter().map(|s| s.kernel.name()).collect()
-}
-
-fn noise(shape: Vec<usize>, draws: &mut Noise) -> Tensor {
-    let n = shape.iter().product();
-    Tensor::f32(shape, (0..n).map(|_| draws.draw()).collect())
+/// A width-128 case.
+const fn rel(mask: Mask, heads: usize, kv_heads: usize, sinks: usize, win: usize) -> RelCase {
+    RelCase {
+        mask,
+        heads,
+        kv_heads,
+        width: 128,
+        sinks,
+        win,
+    }
 }
 
 fn sizes(segs: &[(u32, u32, u32)]) -> [(DimName, u64); 3] {
@@ -130,12 +123,7 @@ fn fused_rel_graph(c: RelCase) -> Graph {
 }
 
 fn feeds(c: RelCase, segs: &[(u32, u32, u32)], draws: &mut Noise) -> Vec<Tensor> {
-    let mut slot = Vec::new();
-    let mut pos = Vec::new();
-    for &(s, p, len) in segs {
-        slot.extend(std::iter::repeat_n(s, len as usize));
-        pos.extend(p..p + len);
-    }
+    let (slot, pos) = rows(segs);
     let n = slot.len();
     let sink_shape = if c.sinks == 2 {
         vec![n, c.heads]
@@ -143,35 +131,21 @@ fn feeds(c: RelCase, segs: &[(u32, u32, u32)], draws: &mut Noise) -> Vec<Tensor>
         vec![c.heads]
     };
     vec![
-        noise(vec![n, c.heads, c.width], draws),
-        noise(vec![n, c.kv_heads, c.width], draws),
-        noise(vec![n, c.kv_heads, c.width], draws),
+        draws.tensor(vec![n, c.heads, c.width]),
+        draws.tensor(vec![n, c.kv_heads, c.width]),
+        draws.tensor(vec![n, c.kv_heads, c.width]),
         Tensor::u32(vec![n], slot),
         Tensor::u32(vec![n], pos),
-        noise(sink_shape, draws),
-        noise(vec![n, c.heads, 16], draws),
+        draws.tensor(sink_shape),
+        draws.tensor(vec![n, c.heads, 16]),
     ]
 }
 
 #[test]
 fn sunk_fuses_rel_proj() {
     let cases = [
-        RelCase {
-            mask: Mask::Causal,
-            heads: 4,
-            kv_heads: 2,
-            width: 128,
-            sinks: 1,
-            win: 48,
-        },
-        RelCase {
-            mask: Mask::Back(37),
-            heads: 6,
-            kv_heads: 2,
-            width: 128,
-            sinks: 2,
-            win: 32,
-        },
+        rel(Mask::Causal, 4, 2, 1, 48),
+        rel(Mask::Back(37), 6, 2, 2, 32),
     ];
     for c in cases {
         let g = fused_rel_graph(c);
@@ -200,10 +174,7 @@ fn sunk_fuses_rel_proj() {
         }
     }
 
-    let Some(settings) = runs().into_iter().find(|s| {
-        let plat = Device::guess(s).platform;
-        s.gpu().is_some() && plat.backend == "metal" && plat.limits.msl_bfloat
-    }) else {
+    let Some(settings) = metal_bf16() else {
         return;
     };
     let mut draws = Noise(109);
@@ -211,7 +182,7 @@ fn sunk_fuses_rel_proj() {
         let g = fused_rel_graph(c);
         for form in [F32_FORM, BF16_FORM] {
             for kv_form in [F32_FORM, BF16_FORM] {
-                let raw_w = noise(vec![c.win, 16], &mut draws);
+                let raw_w = draws.tensor(vec![c.win, 16]);
                 let w_data = if form.name() == BF16_FORM.name() {
                     BF16_FORM.roundtrip(raw_w.floats().unwrap())
                 } else {
@@ -219,16 +190,7 @@ fn sunk_fuses_rel_proj() {
                 };
                 let weights = [Tensor::f32(vec![c.win, 16], w_data)];
                 run_rel_launches(
-                    Device::guess(&settings),
-                    &|p| open(p, &settings).unwrap(),
-                    &g,
-                    c,
-                    &weights,
-                    form,
-                    kv_form,
-                    None,
-                    0.9999,
-                    &mut draws,
+                    &settings, &g, c, &weights, form, kv_form, None, 0.9999, &mut draws,
                 );
             }
         }
@@ -237,8 +199,7 @@ fn sunk_fuses_rel_proj() {
 
 #[allow(clippy::too_many_arguments)]
 fn run_rel_launches(
-    mut base_device: Device,
-    open_plan: &dyn Fn(Plan) -> Box<dyn Run>,
+    settings: &Settings,
     g: &Graph,
     c: RelCase,
     weights: &[Tensor],
@@ -248,38 +209,19 @@ fn run_rel_launches(
     min_cos: f32,
     draws: &mut Noise,
 ) {
-    base_device = base_device
+    let mut base_device = Device::guess(settings)
         .favoring(METAL)
         .pinned(Pins::all(form).kept(kv_form));
     if let Some(l) = layout {
         base_device.kept = l;
     }
-    let (mut store, mut runner): (Store, Option<Box<dyn Run>>) = (Store::default(), None);
+    let (mut store, mut runner) = (Store::default(), None);
     for launch in LAUNCHES {
         let inputs = feeds(c, launch, draws);
         let want = run_kept(g, weights, &mut store, 0, &inputs).unwrap();
         let plan = lower(g, 0, &sizes(launch), &base_device).unwrap();
         assert!(kernels(&plan).contains(&METAL), "{c:?}: {launch:?}");
-        let r = match runner.as_mut() {
-            Some(r) => {
-                r.replan(&plan).unwrap();
-                r
-            }
-            None => {
-                let table = plan.table;
-                let mut opened = open_plan(plan);
-                opened.load(0, weights[0].view()).unwrap();
-                if layout.is_some()
-                    && let Some(t) = table
-                {
-                    let ps: Vec<u8> = (0..t.len as u32).rev().flat_map(u32::to_le_bytes).collect();
-                    opened.held_mut().upload(t, &ps).unwrap();
-                }
-                runner.insert(opened)
-            }
-        };
-        let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
-        let got = r.run(&views).unwrap().remove(0);
+        let got = advance(&mut runner, plan, settings, Some(&weights[0]), &inputs).remove(0);
         let cos = cosine_f32(got.floats().unwrap(), want[0].floats().unwrap());
         assert!(
             cos > min_cos,
@@ -292,21 +234,10 @@ fn run_rel_launches(
 /// Odd-V NaN propagates through bf16 KV fallback.
 #[test]
 fn sunk_bf16_odd_nan() {
-    let Some(settings) = runs().into_iter().find(|s| s.gpu().is_some()) else {
+    let Some(settings) = metal_bf16() else {
         return;
     };
-    let plat = Device::guess(&settings).platform;
-    if plat.backend != "metal" || !plat.limits.msl_bfloat {
-        return;
-    }
-    let c = RelCase {
-        mask: Mask::Causal,
-        heads: 2,
-        kv_heads: 1,
-        width: 128,
-        sinks: 1,
-        win: 32,
-    };
+    let c = rel(Mask::Causal, 2, 1, 1, 32);
     let g = fused_rel_graph(c);
     let n = 64usize;
     let weights = [Tensor::f32(vec![c.win, 16], vec![0.0f32; c.win * 16])];
@@ -344,26 +275,15 @@ fn sunk_bf16_odd_nan() {
 /// Paged FP8 KV with reversed page table matches interpreter.
 #[test]
 fn sunk_paged_fp8() {
-    let Some(settings) = runs().into_iter().find(|s| {
-        let plat = Device::guess(s).platform;
-        s.gpu().is_some() && plat.backend == "metal" && plat.limits.msl_bfloat
-    }) else {
+    let Some(settings) = metal_bf16() else {
         return;
     };
     let mut draws = Noise(131);
-    let c = RelCase {
-        mask: Mask::Causal,
-        heads: 4,
-        kv_heads: 2,
-        width: 128,
-        sinks: 1,
-        win: 48,
-    };
+    let c = rel(Mask::Causal, 4, 2, 1, 48);
     let g = fused_rel_graph(c);
-    let weights = [noise(vec![c.win, 16], &mut draws)];
+    let weights = [draws.tensor(vec![c.win, 16])];
     run_rel_launches(
-        Device::guess(&settings),
-        &|p| open(p, &settings).unwrap(),
+        &settings,
         &g,
         c,
         &weights,

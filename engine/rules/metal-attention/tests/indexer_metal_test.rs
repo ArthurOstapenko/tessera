@@ -1,5 +1,8 @@
 //! Parity tests for native Metal simdgroup_matrix Lightning Indexer.
 
+mod common;
+
+use common::{advance, apple, has, metal, rows};
 use tessera_attention as _;
 use tessera_kernels as _;
 use tessera_metal_attention as _;
@@ -13,20 +16,11 @@ use tessera_graph::{
 use tessera_interp::{Store, Tensor, run, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, Load as Stored};
 use tessera_lower::kept::{self, Layout};
-use tessera_lower::{Backend, Device, Knobs, Limits, Pins, Platform, Settings, Shape, View, lower};
-use tessera_run::{Run, open};
-use tessera_run_device::testing::{host, runs};
+use tessera_lower::{Device, Knobs, Pins, Shape, View, lower};
+use tessera_run::open;
+use tessera_run_device::testing::host;
 use tessera_testkit::Noise;
 use tessera_trace::{Act, Mask, Model};
-
-fn metal_settings() -> Option<Settings> {
-    runs().into_iter().find(|s| s.gpu() == Some(Backend::Metal))
-}
-
-fn draw(shape: Vec<usize>, noise: &mut Noise) -> Tensor {
-    let data = (0..shape.iter().product()).map(|_| noise.draw()).collect();
-    Tensor::f32(shape, data)
-}
 
 fn token_port<const N: usize>(dims: [tessera_graph::DimName; N]) -> Port {
     Port {
@@ -89,34 +83,9 @@ fn assert_close_scores(got: &[f32], want: &[f32], tol: f32, tag: &str) {
     assert!(worst < tol, "{tag}: max diff {worst:e} >= {tol:e}");
 }
 
-fn run_indexed(
-    runner: &mut Option<Box<dyn Run>>,
-    plan: tessera_lower::Plan,
-    settings: &Settings,
-    inputs: &[Tensor],
-) -> Tensor {
-    let views: Vec<View> = inputs.iter().map(Tensor::view).collect();
-    if let Some(live) = runner.as_mut() {
-        live.replan(&plan).unwrap();
-        return live.run(&views).unwrap().remove(0);
-    }
-    let table_slot = plan.table;
-    let mut live = open(plan, settings).unwrap();
-    if let Some(slot) = table_slot {
-        let mut raw = Vec::with_capacity(slot.len * 4);
-        for p in (0..slot.len as u32).rev() {
-            raw.extend_from_slice(&p.to_le_bytes());
-        }
-        live.held_mut().upload(slot, &raw).unwrap();
-    }
-    let out = live.run(&views).unwrap().remove(0);
-    *runner = Some(live);
-    out
-}
-
 #[test]
 fn indexer_metal_ragged_matches() {
-    let Some(settings) = metal_settings() else {
+    let Some(settings) = metal() else {
         return;
     };
     let mut draws = Noise(131);
@@ -154,20 +123,13 @@ fn indexer_metal_ragged_matches() {
                 &[(0, 19, 1), (1, 7, 1), (2, 0, 5)],
             ];
             for spec in steps {
-                let slots: Vec<u32> = spec
-                    .iter()
-                    .flat_map(|(s, _, n)| std::iter::repeat_n(*s, *n as usize))
-                    .collect();
-                let pos: Vec<u32> = spec
-                    .iter()
-                    .flat_map(|(_, p, n)| (0..*n).map(move |i| p + i))
-                    .collect();
+                let (slots, pos) = rows(spec);
                 let n = slots.len();
                 let furthest = *pos.iter().max().unwrap() as u64 + 1;
                 let inputs = [
-                    draw(vec![n, heads as usize, dim as usize], &mut draws),
-                    draw(vec![n, dim as usize], &mut draws),
-                    draw(vec![n, 1, heads as usize], &mut draws),
+                    draws.tensor(vec![n, heads as usize, dim as usize]),
+                    draws.tensor(vec![n, dim as usize]),
+                    draws.tensor(vec![n, 1, heads as usize]),
                     Tensor::u32(vec![n], slots),
                     Tensor::u32(vec![n], pos),
                 ];
@@ -178,9 +140,8 @@ fn indexer_metal_ragged_matches() {
                     .pinned(pins.clone());
                 device.kept = layout;
                 let plan = lower(&g, 0, &sizes, &device).unwrap();
-                let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
-                assert!(names.contains(&"indexer_metal"), "{names:?}");
-                let got = run_indexed(&mut runner, plan, &settings, &inputs);
+                assert!(has(&plan, "indexer_metal"));
+                let got = advance(&mut runner, plan, &settings, None, &inputs).remove(0);
                 let tag = format!("h={heads} d={dim} {} {}", kv_form.name(), layout.name());
                 assert_close_scores(got.floats().unwrap(), want[0].floats().unwrap(), tol, &tag);
             }
@@ -190,7 +151,7 @@ fn indexer_metal_ragged_matches() {
 
 #[test]
 fn indexer_metal_whole_matches() {
-    let Some(settings) = metal_settings() else {
+    let Some(settings) = metal() else {
         return;
     };
     let mut draws = Noise(137);
@@ -231,9 +192,9 @@ fn indexer_metal_whole_matches() {
         let g = model.finish([(Role::Logits, &out)]);
         let (seqs, keys) = (2usize, 21usize);
         let inputs = [
-            draw(vec![seqs, keys, heads as usize, dim as usize], &mut draws),
-            draw(vec![seqs, keys, dim as usize], &mut draws),
-            draw(vec![seqs, keys, 1, heads as usize], &mut draws),
+            draws.tensor(vec![seqs, keys, heads as usize, dim as usize]),
+            draws.tensor(vec![seqs, keys, dim as usize]),
+            draws.tensor(vec![seqs, keys, 1, heads as usize]),
         ];
         let want = run(&g, &[], 0, &inputs).unwrap();
         let views: Vec<View> = inputs.iter().map(Tensor::view).collect();
@@ -255,14 +216,7 @@ fn metal_dev(arch: &str, specs: &[&str]) -> Device {
         knobs.parse(spec).unwrap();
     }
     let mut dev = Device::guess(&host())
-        .on(Platform {
-            backend: "metal".into(),
-            arch: arch.into(),
-            name: format!("Apple {arch}"),
-            units: 20,
-            bandwidth: 273e9,
-            ..Platform::assumed(Limits::assumed())
-        })
+        .on(apple(arch, &format!("Apple {arch}"), 20, 273e9))
         .favoring("indexer_metal");
     dev.knobs = knobs;
     dev
@@ -332,7 +286,7 @@ fn knobs_scoped_rows_chip() {
 
 #[test]
 fn knobs_tuned_parity() {
-    let Some(settings) = metal_settings() else {
+    let Some(settings) = metal() else {
         return;
     };
     let mut draws = Noise(277);
@@ -352,9 +306,9 @@ fn knobs_tuned_parity() {
                 let slots = vec![0u32; n];
                 let positions: Vec<u32> = (start..start + cnt).collect();
                 let inputs = [
-                    draw(vec![n, 48, 128], &mut draws),
-                    draw(vec![n, 128], &mut draws),
-                    draw(vec![n, 1, 48], &mut draws),
+                    draws.tensor(vec![n, 48, 128]),
+                    draws.tensor(vec![n, 128]),
+                    draws.tensor(vec![n, 1, 48]),
                     Tensor::u32(vec![n], slots),
                     Tensor::u32(vec![n], positions),
                 ];
@@ -369,7 +323,7 @@ fn knobs_tuned_parity() {
                     .pinned(Pins::default().kept(kv_form));
                 dev.knobs.parse(spec).unwrap();
                 let plan = lower(&g, 0, &sizes, &dev).unwrap();
-                let got = run_indexed(&mut runner, plan, &settings, &inputs);
+                let got = advance(&mut runner, plan, &settings, None, &inputs).remove(0);
                 assert_close_scores(got.floats().unwrap(), want[0].floats().unwrap(), tol, spec);
             }
         }
@@ -462,40 +416,20 @@ fn group_index_graph(heads: u64, dim: u64, seqs: u64, cap: u64, gtopk: u64, ctop
 #[test]
 fn group_index_dispatch() {
     let g = group_index_graph(16, 128, 4, 2048, 8, 32);
-    let mut dev = Device::guess(&host()).on(Platform {
-        backend: "metal".into(),
-        arch: "applegpu_g17d".into(),
-        name: "Apple M5 Ultra".into(),
-        units: 80,
-        bandwidth: 1228e9,
-        ..Platform::assumed(Limits::assumed())
-    });
+    let m5_ultra = apple("applegpu_g17d", "Apple M5 Ultra", 80, 1228e9);
+    let mut dev = Device::guess(&host()).on(m5_ultra);
     dev.knobs.parse("group_index_metal:tile_groups=64").unwrap();
     dev.knobs.parse("group_index_metal:score_batch=4").unwrap();
     for rows in [1u64, 6, 24] {
         let plan = lower(&g, 0, &[(Seqs, 4), (Context, 2048), (Rows, rows)], &dev).unwrap();
-        assert!(
-            plan.steps
-                .iter()
-                .any(|s| s.kernel.name() == "metal_group_pool")
-        );
-        assert!(
-            plan.steps
-                .iter()
-                .any(|s| s.kernel.name() == "metal_group_index")
-        );
-        assert!(
-            !plan
-                .steps
-                .iter()
-                .any(|s| s.kernel.name() == "group_pick_rows")
-        );
+        assert!(has(&plan, "metal_group_pool") && has(&plan, "metal_group_index"));
+        assert!(!has(&plan, "group_pick_rows"));
     }
 }
 
 #[test]
 fn group_index_parity() {
-    let Some(settings) = metal_settings() else {
+    let Some(settings) = metal() else {
         return;
     };
     type Case = (u64, u64, u64, u64, &'static dyn Layout, &'static dyn Stored);
@@ -509,8 +443,8 @@ fn group_index_parity() {
     for &(heads, dim, gtopk, ctopk, layout, gform) in cases {
         let g = group_index_graph(heads, dim, 2, 256, gtopk, ctopk);
         let mut rng = Noise(911 + heads + dim);
-        let ape = draw(vec![4, dim as usize], &mut rng);
-        let kn = draw(vec![dim as usize], &mut rng);
+        let ape = rng.tensor(vec![4, dim as usize]);
+        let kn = rng.tensor(vec![dim as usize]);
         let mut store = Store::default();
         let mut runner = None;
         let step_specs: Vec<(Vec<u32>, Vec<u32>)> = vec![
@@ -525,10 +459,10 @@ fn group_index_parity() {
         for (slots, pos) in step_specs {
             let n = slots.len();
             let inputs = [
-                draw(vec![n, heads as usize, dim as usize], &mut rng),
-                draw(vec![n, heads as usize], &mut rng),
-                draw(vec![n, dim as usize], &mut rng),
-                draw(vec![n, dim as usize], &mut rng),
+                rng.tensor(vec![n, heads as usize, dim as usize]),
+                rng.tensor(vec![n, heads as usize]),
+                rng.tensor(vec![n, dim as usize]),
+                rng.tensor(vec![n, dim as usize]),
                 ape.clone(),
                 kn.clone(),
                 Tensor::u32(vec![n], slots),
@@ -542,27 +476,17 @@ fn group_index_parity() {
                 dev.knobs.parse("group_index_metal:tile_groups=32").unwrap();
             }
             let plan = lower(&g, 0, &[(Seqs, 2), (Context, 256), (Rows, n as u64)], &dev).unwrap();
-            assert!(
-                plan.steps
-                    .iter()
-                    .any(|s| s.kernel.name() == "metal_group_index")
-            );
-            let got = run_indexed(&mut runner, plan, &settings, &inputs);
+            assert!(has(&plan, "metal_group_index"));
+            let got = advance(&mut runner, plan, &settings, None, &inputs).remove(0);
             let got_u = got.indices().unwrap();
             let want_u = want[0].indices().unwrap();
             let k = ctopk as usize;
-            let sentinel = u32::MAX as usize;
+            let picks = |ids: &[usize], r: usize| -> BTreeSet<usize> {
+                let row = ids[r * k..(r + 1) * k].iter().copied();
+                row.filter(|&v| v != u32::MAX as usize).collect()
+            };
             for r in 0..n {
-                let gs: BTreeSet<usize> = got_u[r * k..(r + 1) * k]
-                    .iter()
-                    .copied()
-                    .filter(|&v| v != sentinel)
-                    .collect();
-                let ws: BTreeSet<usize> = want_u[r * k..(r + 1) * k]
-                    .iter()
-                    .copied()
-                    .filter(|&v| v != sentinel)
-                    .collect();
+                let (gs, ws) = (picks(&got_u, r), picks(&want_u, r));
                 let overlap = gs.intersection(&ws).count();
                 let min_need = if gform.name() == "f32" {
                     ws.len()

@@ -1,5 +1,8 @@
 //! Verifies native Metal GQA split-K decode and FlashAttention-2 prefill.
 
+mod common;
+
+use common::{advance, apple, has, kernels, metal, rows};
 use tessera_attention as _;
 use tessera_kernels as _;
 use tessera_metal_attention as _;
@@ -9,62 +12,18 @@ use tessera_graph::{DType, Dim, DimExpr, Graph, Mask, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{BF16_FORM, FP8_FORM, Load, NVFP4_FORM, named};
 use tessera_lower::kept::{self, Layout};
-use tessera_lower::{Backend, Device, Limits, Pick, Pins, Plan, Platform, Settings, View, lower};
-use tessera_run::{Run, open};
-use tessera_run_device::testing::{host, runs};
+use tessera_lower::{Device, Limits, Pins, Plan, Platform, lower};
+
+use tessera_run_device::testing::host;
 use tessera_testkit::{Noise, graphs, max_abs_diff};
 use tessera_trace::{EntryKind, Model, Port, Role};
 
-fn build_rows(segs: &[(u32, u32, u32)]) -> (Vec<u32>, Vec<u32>) {
-    let (mut sl, mut po) = (Vec::new(), Vec::new());
-    for &(slot, start, count) in segs {
-        for i in 0..count {
-            sl.push(slot);
-            po.push(start + i);
-        }
-    }
-    (sl, po)
-}
-
-fn eval_plan(
-    state: &mut Option<Box<dyn Run>>,
-    plan: Plan,
-    settings: &Settings,
-    inputs: &[Tensor],
-) -> Tensor {
-    if let Some(exec) = state.as_mut() {
-        exec.replan(&plan).unwrap();
-    } else {
-        let mut exec = open(plan.clone(), settings).unwrap();
-        if let Some(tbl) = plan.table {
-            let rev: Vec<u8> = (0..tbl.len as u32)
-                .rev()
-                .flat_map(u32::to_le_bytes)
-                .collect();
-            exec.held_mut().upload(tbl, &rev).unwrap();
-        }
-        *state = Some(exec);
-    }
-    let views: Vec<View> = inputs.iter().map(Tensor::view).collect();
-    state.as_mut().unwrap().run(&views).unwrap().remove(0)
-}
-
-fn metal_settings() -> Option<Settings> {
-    runs()
-        .into_iter()
-        .find(|s| matches!(s.backend, Pick::Gpu(Backend::Metal)))
-}
-
 #[test]
 fn attn_metal_matches() {
-    let Some(settings) = metal_settings() else {
+    let Some(settings) = metal() else {
         return;
     };
     let mut draws = Noise(83);
-    let fill = |shape: Vec<usize>, d: &mut Noise| {
-        let len: usize = shape.iter().product();
-        Tensor::f32(shape, (0..len).map(|_| d.draw()).collect())
-    };
     let layouts: [&'static dyn Layout; 2] = [&kept::Dense, &kept::PAGED16];
     let forms: [(Option<&'static dyn Load>, f32); 4] = [
         (None, 5e-3),
@@ -85,13 +44,13 @@ fn attn_metal_matches() {
                     &[(0, 24, 1), (2, 18, 1)][..],
                     &[(0, 25, 4), (2, 19, 3)][..],
                 ] {
-                    let (slots, positions) = build_rows(segs);
+                    let (slots, positions) = rows(segs);
                     let n = slots.len();
                     let ctx = segs.iter().map(|&(_, s, c)| (s + c) as u64).max().unwrap();
                     let inputs = [
-                        fill(vec![n, heads as usize, width as usize], &mut draws),
-                        fill(vec![n, kv_heads as usize, width as usize], &mut draws),
-                        fill(vec![n, kv_heads as usize, width as usize], &mut draws),
+                        draws.tensor(vec![n, heads as usize, width as usize]),
+                        draws.tensor(vec![n, kv_heads as usize, width as usize]),
+                        draws.tensor(vec![n, kv_heads as usize, width as usize]),
                         Tensor::u32(vec![n], slots),
                         Tensor::u32(vec![n], positions),
                     ];
@@ -115,9 +74,9 @@ fn attn_metal_matches() {
                         && width == 128
                         && kv_form.is_none_or(|f| f.name() == "bf16");
                     if !deferred {
-                        assert!(plan.steps.iter().any(|s| s.kernel.name() == want_k));
+                        assert!(has(&plan, want_k));
                     }
-                    let got = eval_plan(&mut runner, plan, &settings, &inputs);
+                    let got = advance(&mut runner, plan, &settings, None, &inputs).remove(0);
                     let off = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
                     assert!(off < tol, "d={width} {} n={n}: off {off:e}", layout.name());
                 }
@@ -130,12 +89,12 @@ fn attn_metal_matches() {
         let mut store = Store::default();
         let mut runner = None;
         for &(start, cnt) in &[(0u32, 550u32), (550u32, count)] {
-            let (slots, positions) = build_rows(&[(0, start, cnt)]);
+            let (slots, positions) = rows(&[(0, start, cnt)]);
             let n = slots.len();
             let inputs = [
-                fill(vec![n, heads as usize, 256], &mut draws),
-                fill(vec![n, 1, 256], &mut draws),
-                fill(vec![n, 1, 256], &mut draws),
+                draws.tensor(vec![n, heads as usize, 256]),
+                draws.tensor(vec![n, 1, 256]),
+                draws.tensor(vec![n, 1, 256]),
                 Tensor::u32(vec![n], slots),
                 Tensor::u32(vec![n], positions),
             ];
@@ -149,24 +108,13 @@ fn attn_metal_matches() {
             let mut device = Device::guess(&settings).pinned(Pins::default().kept(FP8_FORM));
             device.kept = &kept::PAGED16;
             let plan = lower(&g_long, 0, &sizes, &device).unwrap();
-            if cnt <= 16 {
-                let names: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
-                assert!(
-                    names.contains(&"attn_metal_dec"),
-                    "expected attn_metal_dec, got {names:?}"
-                );
-                assert!(
-                    names.contains(&"attn_metal_reduce"),
-                    "expected attn_metal_reduce, got {names:?}"
-                );
+            let want_k: &[&str] = if cnt <= 16 {
+                &["attn_metal_dec", "attn_metal_reduce"]
             } else {
-                assert!(
-                    plan.steps
-                        .iter()
-                        .any(|s| s.kernel.name() == "attn_metal_pf")
-                );
-            }
-            let got = eval_plan(&mut runner, plan, &settings, &inputs);
+                &["attn_metal_pf"]
+            };
+            assert!(want_k.iter().all(|k| has(&plan, k)), "{:?}", kernels(&plan));
+            let got = advance(&mut runner, plan, &settings, None, &inputs).remove(0);
             let off = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
             assert!(off < 5e-2, "split-K h={heads} n={n}: off {off:e}");
         }
@@ -175,14 +123,7 @@ fn attn_metal_matches() {
 
 fn metal_dev(arch: &str, specs: &[&str]) -> Device {
     let mut dev = Device::guess(&host())
-        .on(Platform {
-            backend: "metal".into(),
-            arch: arch.into(),
-            name: format!("Apple {arch}"),
-            units: 20,
-            bandwidth: 273e9,
-            ..Platform::assumed(Limits::assumed())
-        })
+        .on(apple(arch, &format!("Apple {arch}"), 20, 273e9))
         .pinned(Pins::default().kept(BF16_FORM));
     for spec in specs {
         dev.knobs.parse(spec).unwrap();
@@ -225,11 +166,7 @@ fn knobs_override_attn_schedule() {
     }
     assert!(attn_splits(&run_plan(1, 384, &["attn_metal:split_min_keys=256"])) >= 1);
     let p_pf = run_plan(8, 2048, &["attn_metal:prefill_min_rows=8"]);
-    assert!(
-        p_pf.steps
-            .iter()
-            .any(|s| s.kernel.name() == "attn_metal_pf")
-    );
+    assert!(has(&p_pf, "attn_metal_pf"));
 }
 
 #[test]
@@ -299,14 +236,10 @@ fn knobs_scoped_rows_chip() {
 
 #[test]
 fn knobs_tuned_parity() {
-    let Some(settings) = metal_settings() else {
+    let Some(settings) = metal() else {
         return;
     };
     let mut draws = Noise(257);
-    let fill = |shape: Vec<usize>, d: &mut Noise| {
-        let len: usize = shape.iter().product();
-        Tensor::f32(shape, (0..len).map(|_| d.draw()).collect())
-    };
     let g = graphs::gqa_attend_rows(&[Dim::bounded(Rows, 600)], [8, 2, 64], 600, 2);
     let mut store = Store::default();
     let mut runner = None;
@@ -319,12 +252,12 @@ fn knobs_tuned_parity() {
         (552, 8, &["attn_metal:prefill_min_rows=8"], "attn_metal_pf"),
     ];
     for &(start, cnt, specs, expect_k) in steps {
-        let (slots, positions) = build_rows(&[(0, start, cnt)]);
+        let (slots, positions) = rows(&[(0, start, cnt)]);
         let n = slots.len();
         let inputs = [
-            fill(vec![n, 8, 64], &mut draws),
-            fill(vec![n, 2, 64], &mut draws),
-            fill(vec![n, 2, 64], &mut draws),
+            draws.tensor(vec![n, 8, 64]),
+            draws.tensor(vec![n, 2, 64]),
+            draws.tensor(vec![n, 2, 64]),
             Tensor::u32(vec![n], slots),
             Tensor::u32(vec![n], positions),
         ];
@@ -341,7 +274,7 @@ fn knobs_tuned_parity() {
         }
         let plan = lower(&g, 0, &sizes, &dev).unwrap();
         assert!(plan.steps.iter().any(|s| s.kernel.name() == expect_k));
-        let got = eval_plan(&mut runner, plan, &settings, &inputs);
+        let got = advance(&mut runner, plan, &settings, None, &inputs).remove(0);
         let got_f = got.floats().unwrap();
         let want_f = want[0].floats().unwrap();
         assert_eq!(got_f.len(), want_f.len());
@@ -406,16 +339,8 @@ fn mla_swa_sinks_dispatch() {
     for sink_form in [BF16_FORM, f16_form] {
         let mut pins = Pins::default().kept(BF16_FORM);
         pins.weights = sink_form;
-        let dev = Device::guess(&host())
-            .on(Platform {
-                backend: "metal".into(),
-                arch: "applegpu_g17d".into(),
-                name: "Apple M5 Ultra".into(),
-                units: 80,
-                bandwidth: 1228e9,
-                ..Platform::assumed(Limits::assumed())
-            })
-            .pinned(pins);
+        let m5_ultra = apple("applegpu_g17d", "Apple M5 Ultra", 80, 1228e9);
+        let dev = Device::guess(&host()).on(m5_ultra).pinned(pins);
         for rows in [1u64, 6] {
             let sizes = [(Seqs, 4), (Rows, rows), (Context, 131_072), (Segments, 1)];
             let plan = lower(&g, 0, &sizes, &dev).unwrap();
@@ -425,14 +350,8 @@ fn mla_swa_sinks_dispatch() {
                 .find(|s| s.kernel.name() == "mla_metal")
                 .expect("mla_metal must win for SWA with narrow sinks");
             assert_eq!(mla.kernel.sizes()[5], 512, "seen must reflect SWA window");
-            assert!(
-                !plan.steps.iter().any(|s| s.kernel.name() == "listed_split"),
-                "SWA must not fall back to listed_split"
-            );
-            assert!(
-                !plan.steps.iter().any(|s| s.kernel.name() == "widen"),
-                "narrow sinks must not widen"
-            );
+            assert!(!has(&plan, "listed_split"), "SWA must keep mla_metal");
+            assert!(!has(&plan, "widen"), "narrow sinks must stay narrow");
             assert!(mla_splits(&plan) <= 4, "splits must be bounded by window");
         }
     }
@@ -440,7 +359,7 @@ fn mla_swa_sinks_dispatch() {
 
 #[test]
 fn mla_bf16_sinks_parity() {
-    let Some(settings) = metal_settings() else {
+    let Some(settings) = metal() else {
         return;
     };
     for (heads, width, out_width, back) in [
@@ -463,7 +382,7 @@ fn mla_bf16_sinks_parity() {
         let sinks_w = Tensor::f32(vec![heads as usize], sinks_f32);
 
         let mut store = Store::default();
-        let mut runner: Option<Box<dyn Run>> = None;
+        let mut runner = None;
         type StepCase<'a> = (&'a [(u32, u32, u32)], &'a [&'a str]);
         let steps: &[StepCase<'_>] = &[
             (&[(0, 0, 160), (1, 0, 96)], &["mla_metal:splits=1"]),
@@ -471,7 +390,7 @@ fn mla_bf16_sinks_parity() {
             (&[(0, 161, 4), (1, 97, 2)], &["mla_metal:splits=1"]),
         ];
         for &(segs, specs) in steps {
-            let (slots, positions) = build_rows(segs);
+            let (slots, positions) = rows(segs);
             let n = slots.len();
             let inputs = [
                 fill(vec![n, heads as usize, width as usize], &mut draws),
@@ -488,22 +407,8 @@ fn mla_bf16_sinks_parity() {
             }
             let sizes = [(Seqs, 4), (Rows, n as u64), (Context, 512), (Segments, 1)];
             let plan = lower(&g, 0, &sizes, &dev).unwrap();
-            assert!(
-                plan.steps.iter().any(|s| s.kernel.name() == "mla_metal"),
-                "expected mla_metal for h={heads} w={width}"
-            );
-            let got = if let Some(exec) = runner.as_mut() {
-                exec.replan(&plan).unwrap();
-                let views: Vec<View> = inputs.iter().map(Tensor::view).collect();
-                exec.run(&views).unwrap().remove(0)
-            } else {
-                let mut exec = open(plan.clone(), &settings).unwrap();
-                exec.load(0, sinks_w.view()).unwrap();
-                let views: Vec<View> = inputs.iter().map(Tensor::view).collect();
-                let out = exec.run(&views).unwrap().remove(0);
-                runner = Some(exec);
-                out
-            };
+            assert!(has(&plan, "mla_metal"), "h={heads} w={width}");
+            let got = advance(&mut runner, plan, &settings, Some(&sinks_w), &inputs).remove(0);
             let got_f = got.floats().unwrap();
             let want_f = want[0].floats().unwrap();
             let off = max_abs_diff(got_f, want_f);
@@ -548,22 +453,18 @@ fn attn_d128_routing() {
                 .collect::<Vec<_>>()
         );
     }
-    let Some(settings) = metal_settings() else {
+    let Some(settings) = metal() else {
         return;
     };
     let mut draws = Noise(313);
-    let fill = |shape: Vec<usize>, d: &mut Noise| {
-        let len: usize = shape.iter().product();
-        Tensor::f32(shape, (0..len).map(|_| d.draw()).collect())
-    };
     let mut store = Store::default();
     let mut runner = None;
-    let (slots, positions) = build_rows(&[(0, 0, 33), (1, 0, 17)]);
+    let (slots, positions) = rows(&[(0, 0, 33), (1, 0, 17)]);
     let n = slots.len();
     let inputs = [
-        fill(vec![n, 8, 128], &mut draws),
-        fill(vec![n, 2, 128], &mut draws),
-        fill(vec![n, 2, 128], &mut draws),
+        draws.tensor(vec![n, 8, 128]),
+        draws.tensor(vec![n, 2, 128]),
+        draws.tensor(vec![n, 2, 128]),
         Tensor::u32(vec![n], slots),
         Tensor::u32(vec![n], positions),
     ];
@@ -578,63 +479,33 @@ fn attn_d128_routing() {
             .iter()
             .any(|s| s.kernel.name() == "attn_metal_pf")
     );
-    let got = eval_plan(&mut runner, plan, &settings, &inputs);
+    let got = advance(&mut runner, plan, &settings, None, &inputs).remove(0);
     let off = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
     assert!(off < 3e-2, "d=128 multi-slot n={n}: off {off:e}");
 }
 
-struct MlaCase {
-    heads: u64,
-    width: u64,
-    out_width: u64,
-    kv_form: &'static dyn Load,
-    q_pin: Option<&'static dyn Load>,
-    want_tx: bool,
-    want_entry: &'static str,
-    tol: f32,
-}
-
 #[test]
 fn mla_nope512_parity() {
-    let Some(settings) = metal_settings() else {
+    let Some(settings) = metal() else {
         return;
     };
     let f32_form = named("f32").expect("f32 form");
     let int4 = named("int4").expect("int4 form");
-    let c = |heads, width, out_width, kv_form, q_pin, want_tx, want_entry, tol| MlaCase {
-        heads,
-        width,
-        out_width,
-        kv_form,
-        q_pin,
-        want_tx,
-        want_entry,
-        tol,
-    };
-    let cases = [
-        c(
+    // Heads, width, KV form, query pin, tensor ops, entry, tolerance.
+    type Case = (
+        u64,
+        u64,
+        &'static dyn Load,
+        Option<&'static dyn Load>,
+        bool,
+        &'static str,
+        f32,
+    );
+    let cases: [Case; 8] = [
+        (64, 512, f32_form, None, true, "mla_mma_nope_512_f32", 5e-3),
+        (64, 512, BF16_FORM, None, true, "mla_tx_nope_512_bf16", 5e-2),
+        (
             64,
-            512,
-            512,
-            f32_form,
-            None,
-            true,
-            "mla_mma_nope_512_f32",
-            5e-3,
-        ),
-        c(
-            64,
-            512,
-            512,
-            BF16_FORM,
-            None,
-            true,
-            "mla_tx_nope_512_bf16",
-            5e-2,
-        ),
-        c(
-            64,
-            512,
             512,
             BF16_FORM,
             Some(BF16_FORM),
@@ -642,71 +513,44 @@ fn mla_nope512_parity() {
             "mla_tx_nope_512_bf16",
             5e-2,
         ),
-        c(
-            64,
-            512,
-            512,
-            FP8_FORM,
-            None,
-            true,
-            "mla_tx_nope_512_fp8",
-            1e-1,
-        ),
-        c(64, 512, 512, int4, None, true, "mla_tx_nope_512_int4", 2e-1),
-        c(
-            64,
-            512,
-            512,
-            int4,
-            None,
-            false,
-            "mla_mma_nope_512_int4",
-            2e-1,
-        ),
-        c(64, 576, 512, int4, None, true, "mla_tx_512_int4", 2e-1),
-        c(
-            32,
-            512,
-            512,
-            int4,
-            None,
-            true,
-            "mla_tx32_nope_512_int4",
-            2e-1,
-        ),
+        (64, 512, FP8_FORM, None, true, "mla_tx_nope_512_fp8", 1e-1),
+        (64, 512, int4, None, true, "mla_tx_nope_512_int4", 2e-1),
+        (64, 512, int4, None, false, "mla_mma_nope_512_int4", 2e-1),
+        (64, 576, int4, None, true, "mla_tx_512_int4", 2e-1),
+        (32, 512, int4, None, true, "mla_tx32_nope_512_int4", 2e-1),
     ];
     type StepCase<'a> = (&'a [(u32, u32, u32)], &'a [&'a str]);
     let steps: &[StepCase<'_>] = &[
         (&[(0, 0, 128), (1, 0, 64)], &["mla_metal:splits=1"]),
         (&[(0, 128, 1), (1, 64, 1)], &["mla_metal:split_min_keys=64"]),
     ];
-    for tc in &cases {
-        let g = mla_sunk_swa_graph(tc.heads, tc.width, tc.out_width, 512, 511);
-        let mut draws = Noise(701 + tc.heads + tc.width);
+    for (heads, width, kv_form, q_pin, want_tx, want_entry, tol) in cases {
+        let g = mla_sunk_swa_graph(heads, width, 512, 512, 511);
+        let mut draws = Noise(701 + heads + width);
         let fill = |shape: Vec<usize>, d: &mut Noise| {
             let len: usize = shape.iter().product();
             Tensor::f32(shape, (0..len).map(|_| d.draw() * 0.4).collect())
         };
-        let sinks_w = Tensor::f32(vec![tc.heads as usize], vec![-1e9; tc.heads as usize]);
+        let sinks_w = Tensor::f32(vec![heads as usize], vec![-1e9; heads as usize]);
         let mut store = Store::default();
-        let mut runner: Option<Box<dyn Run>> = None;
+        let mut runner = None;
         for &(segs, specs) in steps {
-            let (slots, positions) = build_rows(segs);
+            let (slots, positions) = rows(segs);
             let n = slots.len();
             let inputs = [
-                fill(vec![n, tc.heads as usize, tc.width as usize], &mut draws),
-                fill(vec![n, 1, tc.width as usize], &mut draws),
+                fill(vec![n, heads as usize, width as usize], &mut draws),
+                fill(vec![n, 1, width as usize], &mut draws),
                 Tensor::u32(vec![n], slots),
                 Tensor::u32(vec![n], positions),
             ];
             let want =
                 run_kept(&g, std::slice::from_ref(&sinks_w), &mut store, 0, &inputs).unwrap();
-            let mut pins = Pins::default().kept(tc.kv_form);
-            if let Some(qf) = tc.q_pin {
+            let mut pins = Pins::default().kept(kv_form);
+            if let Some(qf) = q_pin {
                 pins.activations = qf;
             }
             let mut dev = Device::guess(&settings).pinned(pins);
-            if !tc.want_tx {
+            if !want_tx {
                 dev.platform.limits.tensor_ops = false;
             }
             for spec in specs {
@@ -714,44 +558,24 @@ fn mla_nope512_parity() {
             }
             let sizes = [(Seqs, 4), (Rows, n as u64), (Context, 512), (Segments, 1)];
             let plan = lower(&g, 0, &sizes, &dev).unwrap();
-            let step = plan
-                .steps
-                .iter()
-                .find(|s| s.kernel.name() == "mla_metal")
-                .expect("mla_metal must win for NoPE 512 and int4");
+            let step = plan.steps.iter().find(|s| s.kernel.name() == "mla_metal");
+            let step = step.expect("mla_metal must win for NoPE 512 and int4");
             let src = step.kernel.source();
             let entry = src.entry();
-            if (dev.platform.limits.tensor_ops || !tc.want_entry.starts_with("mla_tx"))
-                && (tc.heads > 32 || mla_splits(&plan) <= 2)
+            if (dev.platform.limits.tensor_ops || !want_entry.starts_with("mla_tx"))
+                && (heads > 32 || mla_splits(&plan) <= 2)
             {
-                assert_eq!(
-                    entry,
-                    tc.want_entry,
-                    "w={} kv={}",
-                    tc.width,
-                    tc.kv_form.name()
-                );
+                assert_eq!(entry, want_entry, "w={} kv={}", width, kv_form.name());
             }
-            let got = if let Some(exec) = runner.as_mut() {
-                exec.replan(&plan).unwrap();
-                let views: Vec<View> = inputs.iter().map(Tensor::view).collect();
-                exec.run(&views).unwrap().remove(0)
-            } else {
-                let mut exec = open(plan.clone(), &settings).unwrap();
-                exec.load(0, sinks_w.view()).unwrap();
-                let views: Vec<View> = inputs.iter().map(Tensor::view).collect();
-                let out = exec.run(&views).unwrap().remove(0);
-                runner = Some(exec);
-                out
-            };
+            let got = advance(&mut runner, plan, &settings, Some(&sinks_w), &inputs).remove(0);
             let got_f = got.floats().unwrap();
             assert!(got_f.iter().all(|v| v.is_finite()), "non-finite {entry}");
             let off = max_abs_diff(got_f, want[0].floats().unwrap());
             assert!(
-                off < tc.tol,
+                off < tol,
                 "{entry} h={} w={} n={n}: off={off:e}",
-                tc.heads,
-                tc.width
+                heads,
+                width
             );
         }
     }

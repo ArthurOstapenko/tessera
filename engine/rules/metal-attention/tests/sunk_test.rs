@@ -1,5 +1,8 @@
 //! The tiled and split sink rules against the interpreter.
 
+mod common;
+
+use common::{advance, kernels, m4_pro, metal_bf16, rows};
 use tessera_attention as _;
 use tessera_kernels as _;
 use tessera_metal_attention as _;
@@ -83,11 +86,6 @@ fn graph(c: Case) -> Graph {
     m.finish([(Role::Logits, &out)])
 }
 
-fn noise(shape: Vec<usize>, draws: &mut Noise) -> Tensor {
-    let data = (0..shape.iter().product()).map(|_| draws.draw()).collect();
-    Tensor::f32(shape, data)
-}
-
 /// Sink logits, the last one `-inf`: no sink there.
 fn sink_logits(shape: Vec<usize>, draws: &mut Noise) -> Tensor {
     let mut data: Vec<f32> = (0..shape.iter().product()).map(|_| draws.draw()).collect();
@@ -97,21 +95,20 @@ fn sink_logits(shape: Vec<usize>, draws: &mut Noise) -> Tensor {
 
 /// Feeds for `runs` of (slot, first position, count).
 fn feeds(c: Case, runs: &[(u32, u32, u32)], draws: &mut Noise) -> Vec<Tensor> {
-    let slots: Vec<u32> = runs.iter().flat_map(|r| vec![r.0; r.2 as usize]).collect();
-    let positions: Vec<u32> = runs.iter().flat_map(|r| r.1..r.1 + r.2).collect();
+    let (slots, positions) = rows(runs);
     let n = slots.len();
     let sink_shape = match c.sinks {
         2 => vec![n, c.heads],
         _ => vec![c.heads],
     };
     vec![
-        noise(vec![n, c.heads, c.width], draws),
-        noise(vec![n, c.kv_heads, c.width], draws),
-        noise(vec![n, c.kv_heads, c.width], draws),
+        draws.tensor(vec![n, c.heads, c.width]),
+        draws.tensor(vec![n, c.kv_heads, c.width]),
+        draws.tensor(vec![n, c.kv_heads, c.width]),
         Tensor::u32(vec![n], slots),
         Tensor::u32(vec![n], positions),
         sink_logits(sink_shape, draws),
-        noise(vec![n, c.heads, c.win.max(1)], draws),
+        draws.tensor(vec![n, c.heads, c.win.max(1)]),
     ]
 }
 
@@ -135,10 +132,6 @@ fn platform(backend: &str, arch: &str) -> Platform {
         name: arch.into(),
         ..Platform::assumed(Limits::assumed())
     }
-}
-
-fn kernels(plan: &tessera_lower::Plan) -> Vec<&'static str> {
-    plan.steps.iter().map(|s| s.kernel.name()).collect()
 }
 
 /// A case from mask, heads, key heads, width, sinks, bias.
@@ -171,24 +164,6 @@ const LAUNCHES: [Runs; 5] = [
     &[(0, 193, 61), (2, 66, 19), (1, 69, 30)],
 ];
 
-/// Runs `plan` on the open runner, or opens one.
-fn advance(
-    runner: &mut Option<Box<dyn Run>>,
-    plan: tessera_lower::Plan,
-    opens: impl FnOnce(tessera_lower::Plan) -> Box<dyn Run>,
-    inputs: &[Tensor],
-) -> Tensor {
-    let r = match runner.as_mut() {
-        Some(r) => {
-            r.replan(&plan).unwrap();
-            r
-        }
-        None => runner.insert(opens(plan)),
-    };
-    let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
-    r.run(&views).unwrap().remove(0)
-}
-
 /// Runs `launches` under `rule`. It must take those `takes` names.
 fn parity(c: Case, launches: &[Runs], rule: RulePins, takes: fn(Runs) -> bool, draws: &mut Noise) {
     let ((rule, pins), settings) = (rule, host());
@@ -201,7 +176,7 @@ fn parity(c: Case, launches: &[Runs], rule: RulePins, takes: fn(Runs) -> bool, d
         let plan = lower(&g, 0, &sizes(runs), &device).unwrap();
         let took = kernels(&plan).contains(&rule) && !kernels(&plan).contains(&"widen");
         assert_eq!(took, takes(runs), "{c:?}: {:?}", kernels(&plan));
-        let got = advance(&mut runner, plan, |p| open(p, &settings).unwrap(), &inputs);
+        let got = advance(&mut runner, plan, &settings, None, &inputs).remove(0);
         let off = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
         let finite = got.floats().unwrap().iter().all(|x| x.is_finite());
         assert!(finite && off < tol, "{c:?} {pins:?} {runs:?}: {off:e}");
@@ -322,18 +297,6 @@ fn metal_takes_sunk() {
             assert!(!kernels(&plan).contains(&RULE), "{c:?} on {backend}");
         }
     }
-}
-
-/// The units and bandwidth an M4 Pro reports.
-fn m4_pro() -> Platform {
-    let mut plat = Platform {
-        name: "Apple M4 Pro".into(),
-        units: 20,
-        bandwidth: 273e9,
-        ..platform("metal", "apple9")
-    };
-    plat.limits.msl_bfloat = true;
-    plat
 }
 
 /// Wide Metal prefill takes the bf16 tiles, unfavored.
@@ -594,7 +557,7 @@ fn decoded(
             let want = run_kept(&g, &[], &mut store, 0, &inputs).unwrap();
             let plan = lower(&g, 0, &sizes(&run), &dev).unwrap();
             let took = kernels(&plan).contains(&rule);
-            let got = advance(&mut runner, plan, |p| open(p, &settings).unwrap(), &inputs);
+            let got = advance(&mut runner, plan, &settings, None, &inputs).remove(0);
             if n == 1 {
                 let on = format!("{rule} on {}", dev.platform.backend);
                 assert!(took, "{on}: not taken");
@@ -961,10 +924,7 @@ fn empty_picks_zero() {
 /// Runs on Metal with f32, bf16, fp8, and nvfp4 KV.
 #[test]
 fn sunk_metal_matches() {
-    let Some(settings) = runs().into_iter().find(|s| {
-        let p = Device::guess(s).platform;
-        s.gpu().is_some() && p.backend == "metal" && p.limits.msl_bfloat
-    }) else {
+    let Some(settings) = metal_bf16() else {
         return;
     };
     let mut draws = Noise(73);
@@ -990,7 +950,7 @@ fn sunk_metal_matches() {
                 let want = run_kept(&g, &[], &mut store, 0, &inputs).unwrap();
                 let plan = lower(&g, 0, &sizes(launch), &dev).unwrap();
                 assert!(kernels(&plan).contains(&METAL), "{c:?}: {launch:?}");
-                let got = advance(&mut runner, plan, |p| open(p, &settings).unwrap(), &inputs);
+                let got = advance(&mut runner, plan, &settings, None, &inputs).remove(0);
                 let cos = cosine_f32(got.floats().unwrap(), want[0].floats().unwrap());
                 assert!(cos > min_cos, "{c:?} kv={}: {cos}", kv_form.name());
             }

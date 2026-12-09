@@ -1,0 +1,90 @@
+//! Shared Metal test runs, platforms, rows and plan lookups.
+#![allow(dead_code)]
+
+use tessera_interp::Tensor;
+use tessera_lower::{Backend, Device, Limits, Plan, Platform, Settings};
+use tessera_run::{Run, open};
+use tessera_run_device::testing::runs;
+
+/// The first Metal GPU run, if any.
+pub fn metal() -> Option<Settings> {
+    runs().into_iter().find(|s| s.gpu() == Some(Backend::Metal))
+}
+
+/// The first Metal GPU run with MSL bfloat, if any.
+pub fn metal_bf16() -> Option<Settings> {
+    let bf16 = |s: &Settings| Device::guess(s).platform.limits.msl_bfloat;
+    metal().filter(bf16)
+}
+
+/// A Metal platform with the assumed limits.
+pub fn apple(arch: &str, name: &str, units: usize, bandwidth: f64) -> Platform {
+    Platform {
+        backend: "metal".into(),
+        arch: arch.into(),
+        name: name.into(),
+        units,
+        bandwidth,
+        ..Platform::assumed(Limits::assumed())
+    }
+}
+
+/// An M4 Pro with MSL bfloat.
+pub fn m4_pro() -> Platform {
+    let mut plat = apple("apple9", "Apple M4 Pro", 20, 273e9);
+    plat.limits.msl_bfloat = true;
+    plat
+}
+
+/// The kernel names of `plan`.
+pub fn kernels(plan: &Plan) -> Vec<&'static str> {
+    plan.steps.iter().map(|s| s.kernel.name()).collect()
+}
+
+/// Whether `plan` launches the kernel `name`.
+pub fn has(plan: &Plan, name: &str) -> bool {
+    plan.steps.iter().any(|s| s.kernel.name() == name)
+}
+
+/// Slots and positions for runs of (slot, first position, count).
+pub fn rows(segs: &[(u32, u32, u32)]) -> (Vec<u32>, Vec<u32>) {
+    let (mut slots, mut positions) = (Vec::new(), Vec::new());
+    for &(slot, start, count) in segs {
+        slots.extend(std::iter::repeat_n(slot, count as usize));
+        positions.extend(start..start + count);
+    }
+    (slots, positions)
+}
+
+/// Runs `plan`. New runners load `weight` and reversed tables.
+pub fn advance(
+    runner: &mut Option<Box<dyn Run>>,
+    plan: Plan,
+    settings: &Settings,
+    weight: Option<&Tensor>,
+    inputs: &[Tensor],
+) -> Vec<Tensor> {
+    let r = match runner.as_mut() {
+        Some(r) => {
+            r.replan(&plan).unwrap();
+            r
+        }
+        None => {
+            let tables = [plan.table, plan.index_table];
+            let mut r = open(plan, settings).unwrap();
+            for tbl in tables.into_iter().flatten() {
+                let rev: Vec<u8> = (0..tbl.len as u32)
+                    .rev()
+                    .flat_map(u32::to_le_bytes)
+                    .collect();
+                r.held_mut().upload(tbl, &rev).unwrap();
+            }
+            if let Some(w) = weight {
+                r.load(0, w.view()).unwrap();
+            }
+            runner.insert(r)
+        }
+    };
+    let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
+    r.run(&views).unwrap()
+}
