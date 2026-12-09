@@ -14,6 +14,7 @@ pub(crate) mod embed;
 pub(crate) mod generate;
 pub(crate) mod klein;
 pub(crate) mod mtp;
+pub(crate) mod speech;
 pub(crate) mod sprite;
 pub(crate) mod tune;
 

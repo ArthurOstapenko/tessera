@@ -2,6 +2,8 @@
 
 mod http;
 mod prompt;
+mod runtime;
+mod sched;
 mod voices;
 mod wav;
 
@@ -9,3 +11,4 @@ mod wav;
 mod speech_test;
 
 pub use http::route;
+pub use runtime::{Loaded, open};

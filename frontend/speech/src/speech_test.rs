@@ -3,12 +3,13 @@ use crate::prompt::{
     Drama3History, HistoryTurn, PromptSegment, ReferenceItem, STRUCTURAL_TOKENS, build_rows_with,
     build_segments, split_text, validate_text,
 };
+use crate::sched::{Codec, Runner, Scheduler, max_stride, parse_strides};
 use crate::voices::validate_name;
 use crate::wav::{decode_wav, encode_wav};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, mpsc};
 use tessera_http::{Body, Request, base64};
 use tessera_tasks::Error;
 use tessera_tasks::api::*;
@@ -261,4 +262,126 @@ fn speech_routes() {
         go(&fm, "POST", p_sp, r#"{"input":"hi","stream":true}"#).0,
         503
     );
+}
+
+struct FakeRunner(Vec<usize>, Arc<Mutex<Vec<usize>>>);
+impl Runner for FakeRunner {
+    fn prefill_slot(
+        &mut self,
+        s: usize,
+        r: &[i32],
+        _: usize,
+        _: &SpeechParams,
+        _: u64,
+    ) -> Result<(), String> {
+        self.0[s] = r[0] as usize;
+        Ok(())
+    }
+    fn step_tower(&mut self, slots: &[usize]) -> Result<Vec<[i32; 11]>, String> {
+        self.emit(slots)
+    }
+    fn step_backbone(&mut self, _: &[usize]) -> Result<(), String> {
+        Ok(())
+    }
+    fn step_frames(&mut self, slots: &[usize]) -> Result<Vec<[i32; 11]>, String> {
+        self.emit(slots)
+    }
+    fn deactivate_slot(&mut self, s: usize) {
+        self.1.lock().unwrap().push(s);
+    }
+}
+impl FakeRunner {
+    fn emit(&mut self, slots: &[usize]) -> Result<Vec<[i32; 11]>, String> {
+        Ok(slots
+            .iter()
+            .map(|&s| {
+                let v = self.0[s] as i32;
+                if v == 0 {
+                    return [248_046, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+                }
+                self.0[s] -= 1;
+                [SEM0 + v, v, v, v, v, v, v, v, v, v, v]
+            })
+            .collect())
+    }
+}
+
+struct FakeCodec(Arc<Mutex<Vec<usize>>>);
+impl Codec for FakeCodec {
+    fn reset_slot(&mut self, _: usize) -> Result<(), String> {
+        Ok(())
+    }
+    fn decode_frames(&mut self, slots: &[usize], c: &[i32], st: usize) -> Result<Vec<i16>, String> {
+        assert_eq!(c.len(), slots.len() * st * CB);
+        self.0.lock().unwrap().push(st);
+        Ok(vec![42i16; slots.len() * st * 4])
+    }
+    fn encode_audio(&mut self, pcm: &[f32]) -> Result<Vec<i32>, String> {
+        Ok(vec![pcm.len() as i32; CB])
+    }
+}
+
+#[test]
+fn sched_flow() {
+    assert_eq!(parse_strides(None).unwrap(), vec![1, 1, 2, 4]);
+    assert_eq!(max_stride(&parse_strides(Some("2, 4")).unwrap()), 4);
+    assert!(parse_strides(Some("3")).is_err() && parse_strides(Some("x")).is_err());
+    let (off, dec) = (Arc::new(Mutex::new(vec![])), Arc::new(Mutex::new(vec![])));
+    let mut info = MockSpeech(None).info();
+    info.frame_samples = 4;
+    let (off_c, dec_c) = (off.clone(), dec.clone());
+    let sc = Scheduler::spawn(4, vec![1, 1, 2, 4], move || {
+        Ok((FakeRunner(vec![0; 4], off_c), FakeCodec(dec_c), info))
+    })
+    .unwrap();
+    assert_eq!(sc.encode_audio(&[0.0; 8]).unwrap(), vec![8; CB]);
+    let p = SpeechParams {
+        max_frames: 10,
+        temperature: 1.0,
+        top_p: 0.98,
+        top_k: 30,
+        repetition_penalty: 1.0,
+        seed: Some(1),
+        emit_pcm: true,
+        emit_codes: true,
+    };
+    let (tx, rx) = mpsc::channel();
+    sc.synthesize(vec![7], 1, p, Box::new(move |s| tx.send(s).is_ok()))
+        .unwrap();
+    let (mut chunks, mut fin) = (vec![], None);
+    for step in rx {
+        match step {
+            SpeechStep::Chunk(c) => chunks.push((c.frames, c.pcm.len(), c.codes.len())),
+            SpeechStep::Done { finish, frames } => {
+                fin = Some((finish, frames));
+                break;
+            }
+            SpeechStep::Error { message, .. } => panic!("{message}"),
+        }
+    }
+    assert_eq!(
+        chunks,
+        vec![(1, 8, 10), (1, 8, 10), (2, 16, 20), (3, 24, 30)]
+    );
+    assert_eq!(fin, Some((Finish::Stop, 7)));
+    assert_eq!(*dec.lock().unwrap(), vec![1, 1, 2, 2, 1]);
+    let (tx2, rx2) = mpsc::channel();
+    let p2 = SpeechParams {
+        max_frames: 5,
+        seed: None,
+        ..p
+    };
+    sc.synthesize(
+        vec![9],
+        1,
+        p2,
+        Box::new(move |s| {
+            let _ = tx2.send(s);
+            false
+        }),
+    )
+    .unwrap();
+    assert!(matches!(rx2.recv().unwrap(), SpeechStep::Chunk(c) if c.frames == 1));
+    drop(sc);
+    assert!(off.lock().unwrap().contains(&0));
 }

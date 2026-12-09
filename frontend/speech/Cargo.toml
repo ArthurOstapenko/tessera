@@ -9,10 +9,12 @@ description = "Drama-3 prompt formatting, voices, and speech HTTP routes"
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
+tessera-bundle = { workspace = true }
+tessera-engine = { workspace = true }
 tessera-frontend-settings = { workspace = true }
 tessera-http = { workspace = true }
 tessera-tasks = { workspace = true }
+tessera-tokenize = { workspace = true }
 
 [dev-dependencies]
 tessera-testkit = { workspace = true }
-tessera-tokenize = { workspace = true }

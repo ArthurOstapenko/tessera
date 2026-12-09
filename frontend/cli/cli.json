@@ -182,6 +182,14 @@
           "takes": true
         },
         {
+          "flag": "--voc-strides",
+          "takes": true
+        },
+        {
+          "flag": "--codec-path",
+          "takes": true
+        },
+        {
           "flag": "--max-connections",
           "takes": true
         },
@@ -469,6 +477,14 @@
         },
         {
           "flag": "--clip",
+          "takes": true
+        },
+        {
+          "flag": "--voc-strides",
+          "takes": true
+        },
+        {
+          "flag": "--codec-path",
           "takes": true
         },
         {
@@ -826,6 +842,14 @@
           "takes": true
         },
         {
+          "flag": "--voc-strides",
+          "takes": true
+        },
+        {
+          "flag": "--codec-path",
+          "takes": true
+        },
+        {
           "flag": "--max-connections",
           "takes": true
         },
@@ -1135,6 +1159,14 @@
         },
         {
           "flag": "--clip",
+          "takes": true
+        },
+        {
+          "flag": "--voc-strides",
+          "takes": true
+        },
+        {
+          "flag": "--codec-path",
           "takes": true
         },
         {
@@ -1461,6 +1493,14 @@
         },
         {
           "flag": "--clip",
+          "takes": true
+        },
+        {
+          "flag": "--voc-strides",
+          "takes": true
+        },
+        {
+          "flag": "--codec-path",
           "takes": true
         },
         {
