@@ -503,8 +503,10 @@ pub(crate) struct Site {
     pub(crate) post: u8,
     pub(crate) scale: f32,
     pub(crate) res: Option<T>,
-    /// Intermediate BF16 flags: bit0=conv, bit1=mid, bit2=scale.
+    /// Intermediate BF16 flags: bit0=conv, bit1=mid, bit2=scale/rms.
     pub(crate) mid_flags: u8,
+    pub(crate) rms_dim: usize,
+    pub(crate) eps: f32,
 }
 
 fn site_of(conv: T, post: u8, scale: f32, res: Option<T>, mid_flags: u8) -> Site {
@@ -514,6 +516,8 @@ fn site_of(conv: T, post: u8, scale: f32, res: Option<T>, mid_flags: u8) -> Site
         scale,
         res,
         mid_flags,
+        rms_dim: 0,
+        eps: 0.0,
     }
 }
 
@@ -579,7 +583,52 @@ fn silu_conv(tree: &Tree, at: T, allow_root: bool) -> Option<(T, u8)> {
     Some((cid, mid))
 }
 
-/// Matches conv, skip conv, silu conv, or residual add.
+/// Unpacks `rms(silu(conv)) [* scale]` on a stateful conv.
+fn rms_silu_conv(tree: &Tree, at: T) -> Option<Site> {
+    let node = tree.node(at);
+    if !is_f32_or_bf16(node.form.name()) {
+        return None;
+    }
+    let (scale, rms_t, rms_bf) = match (&node.term, &node.args[..]) {
+        (Term::Stage(Stage::Scale(s)), &[u]) if !tree.root(u) => {
+            (*s, u, tree.node(u).form.name() == "bf16")
+        }
+        (Term::Stage(Stage::Rms { .. }), _) => (1.0, at, false),
+        _ => return None,
+    };
+    let rms = tree.node(rms_t);
+    let Term::Stage(Stage::Rms { eps }) = rms.term else {
+        return None;
+    };
+    let rms_dim = *rms.shape.last()?;
+    if !is_f32_or_bf16(rms.form.name())
+        || !eps.is_finite()
+        || eps < 0.0
+        || !scale.is_finite()
+        || !(4..=128).contains(&rms_dim)
+        || !rms_dim.is_power_of_two()
+    {
+        return None;
+    }
+    let [mid] = rms.args[..] else {
+        return None;
+    };
+    let (conv, silu_mid) = silu_conv(tree, mid, false)?;
+    if tree.elements(at) != tree.elements(conv) {
+        return None;
+    }
+    Some(Site {
+        conv,
+        post: 5,
+        scale,
+        res: None,
+        mid_flags: silu_mid | (u8::from(rms_bf) << 2),
+        rms_dim,
+        eps,
+    })
+}
+
+/// Matches conv, skip, silu, silu+rms, or residual conv sites.
 pub(crate) fn match_site(tree: &Tree, at: T) -> Option<Site> {
     let node = tree.node(at);
     if matches!(node.term, Term::Op(Op::Conv(_))) {
@@ -590,6 +639,9 @@ pub(crate) fn match_site(tree: &Tree, at: T) -> Option<Site> {
         && let Some((conv, mid)) = silu_conv(tree, at, true)
     {
         return Some(site_of(conv, 4, 1.0, None, mid));
+    }
+    if let Some(site) = rms_silu_conv(tree, at) {
+        return Some(site);
     }
     if let Some((conv, scale, mid)) = scaled_conv(tree, at) {
         return Some(site_of(conv, 1, scale, None, mid));

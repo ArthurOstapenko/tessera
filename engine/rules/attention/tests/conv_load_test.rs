@@ -199,7 +199,11 @@ fn static_conv_graph(width: u64, taps: u64, dil: u32, mode: u8) -> Graph {
     let r2 = vec![rows.clone(), Hidden.into()];
     let w2 = vec![Hidden.into(), taps.into()];
     let r1 = vec![rows.clone()];
-    let r3 = vec![rows, 4u64.into(), (width / 4).into()];
+    let r3 = if mode >= 3 {
+        vec![rows, 2u64.into(), (width / 2).into()]
+    } else {
+        vec![rows, 4u64.into(), (width / 4).into()]
+    };
     let [x, w, s, p, res, id] = m.entry(
         EntryKind::Step,
         [
@@ -216,15 +220,20 @@ fn static_conv_graph(width: u64, taps: u64, dil: u32, mode: u8) -> Graph {
         .conv_rows_dynamic(&w, dil, &m.kept(st), [&s, &p])
         .act(Act::Silu);
     // Identity gather keeps output BF16 without fusing Row ops.
-    let out = if mode == 2 {
-        res.scale(1.0).add(&y.reshape(r3)).gather(&id)
-    } else {
-        y.gather(&id)
+    let out = match mode {
+        2 => res.scale(1.0).add(&y.reshape(r3)).gather(&id),
+        3 => y.reshape(r3).rms(1e-6 / (width / 2) as f32).gather(&id),
+        4 => y
+            .reshape(r3)
+            .rms(1e-6 / (width / 2) as f32)
+            .scale(((width / 2) as f32).sqrt().recip())
+            .gather(&id),
+        _ => y.gather(&id),
     };
     m.finish([(Role::Logits, &out)])
 }
 
-fn feeds(at: &[(u32, u32)], width: usize, taps: usize, extra: bool, d: &mut Noise) -> Vec<Tensor> {
+fn feeds(at: &[(u32, u32)], width: usize, taps: usize, mode: u8, d: &mut Noise) -> Vec<Tensor> {
     let n = at.len();
     let mut v = vec![
         noise(vec![n, width], d),
@@ -232,8 +241,13 @@ fn feeds(at: &[(u32, u32)], width: usize, taps: usize, extra: bool, d: &mut Nois
         Tensor::u32(vec![n], at.iter().map(|&(s, _)| s).collect()),
         Tensor::u32(vec![n], at.iter().map(|&(_, p)| p).collect()),
     ];
-    if extra {
-        v.push(noise(vec![n, 4, width / 4], d));
+    if mode > 0 {
+        let (h, hd) = if mode >= 3 {
+            (2, width / 2)
+        } else {
+            (4, width / 4)
+        };
+        v.push(noise(vec![n, h, hd], d));
         v.push(Tensor::u32(vec![n], (0..n as u32).collect()));
     }
     v
@@ -253,6 +267,8 @@ fn conv_knobs_bf16_parity() {
     for (mode, rows, dev, want) in [
         (1, 80u64, &f32_dev, "cc_span64_f32_s_io"),
         (2, 80, &bf16_dev, "cc_span64_f32_s_io"),
+        (3, 80, &f32_dev, "cc_span64_f32_s_rms_io"),
+        (4, 80, &bf16_dev, "cc_span64_f32_s_rms_io"),
         (1, 16, &bf16_dev, "cc_rows32_f32_s_io"),
         (2, 16, &f32_dev, "cc_rows32_f32_s_io"),
     ] {
@@ -271,6 +287,10 @@ fn conv_knobs_bf16_parity() {
         let (e, t) = cuda_src(st.kernel.source());
         assert_eq!(e, want);
         assert!(t.contains("#define CC_IO_ABI 1"));
+        if mode >= 3 {
+            assert!(t.contains("#define CC_POST_RMS 1"));
+            assert!(!plan.steps.iter().any(|s| s.kernel.name() == "lane_norm"));
+        }
     }
     // Commit twin uses cc_commit32_io for BF16 x. Row-1 compacts grid.
     let g_silu = static_conv_graph(256, 4, 1, 1);
@@ -340,6 +360,10 @@ fn conv_knobs_bf16_parity() {
         (&[][..], 1, 1, true, multi(0), multi(32)),
         (&[][..], 1, 1, true, dup, wrap),
         (&[][..], 3, 0, true, run_of(0, 0, 80), run_of(0, 80, 80)),
+        (&[][..], 1, 3, false, interleaved(80), run_of(0, 40, 80)),
+        (&[][..], 1, 4, false, interleaved(80), run_of(0, 40, 80)),
+        (&[][..], 1, 3, true, interleaved(80), run_of(0, 40, 80)),
+        (&[][..], 1, 4, true, run_of(0, 0, 96), run_of(1, 0, 80)),
     ];
     for (specs, dil, mode, bf16, s1, s2) in &cases {
         let g = static_conv_graph(256, 4, *dil, *mode);
@@ -354,14 +378,14 @@ fn conv_knobs_bf16_parity() {
         let mut d = Noise(0xC047_A00B ^ u64::from(*mode));
         let mut store = Store::default();
         let (in1, in2) = (
-            feeds(s1, 256, 4, *mode > 0, &mut d),
-            feeds(s2, 256, 4, *mode > 0, &mut d),
+            feeds(s1, 256, 4, *mode, &mut d),
+            feeds(s2, 256, 4, *mode, &mut d),
         );
         let mut runner = open(lower(&g, 0, &sizes(s1.len()), &dev).unwrap(), &settings).unwrap();
         for (i, (s, inp)) in [(s1, &in1), (s2, &in2)].into_iter().enumerate() {
             if i == 1 {
                 if s1.len() == 1 {
-                    let bad = feeds(&[(9, 0)], 256, 4, *mode > 0, &mut d);
+                    let bad = feeds(&[(9, 0)], 256, 4, *mode, &mut d);
                     let bv: Vec<_> = bad.iter().map(Tensor::view).collect();
                     runner.run(&bv).unwrap();
                 }

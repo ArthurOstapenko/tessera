@@ -75,6 +75,7 @@ fn form_bf16(form: &dyn Stored) -> Option<bool> {
         usize::from(self.dynamic),
         usize::from(self.post),
         usize::from(self.io_flags),
+        self.rms_dim,
     ],
     work = self.rows.most() * self.width * self.taps,
     guess = GUESS * 0.25,
@@ -94,12 +95,13 @@ fn form_bf16(form: &dyn Stored) -> Option<bool> {
         self.taps,
         self.dilation,
         self.dynamic,
-        self.post,
+        (self.post, self.rms_dim, self.eps.to_bits()),
         self.w_form.name(),
         self.io_flags,
         (self.warps, self.rtile, self.min_blocks),
     )),
     commit = conv_commit,
+    pdl,
 )]
 struct CudaConv {
     span: bool,
@@ -110,6 +112,8 @@ struct CudaConv {
     dilation: usize,
     dynamic: bool,
     post: u8,
+    rms_dim: usize,
+    eps: f32,
     scale: f32,
     keeping: Keeping,
     w_form: &'static dyn Stored,
@@ -142,36 +146,49 @@ impl CudaConv {
     }
 }
 
-type SpanEntryMap = Mutex<HashMap<(&'static str, usize, usize, bool), &'static str>>;
+type SpanEntryMap = Mutex<HashMap<(&'static str, usize, usize, bool, bool), &'static str>>;
 
-fn custom_entry(base: &'static str, warps: usize, rtile: usize, io_abi: bool) -> &'static str {
+fn custom_entry(
+    base: &'static str,
+    warps: usize,
+    rtile: usize,
+    rms: bool,
+    io_abi: bool,
+) -> &'static str {
     static NAMES: OnceLock<SpanEntryMap> = OnceLock::new();
     let mut map = NAMES.get_or_init(Default::default).lock().unwrap();
-    map.entry((base, warps, rtile, io_abi)).or_insert_with(|| {
-        let s = match (warps != 0, io_abi) {
-            (true, true) => format!("{base}_w{warps}_r{rtile}_io"),
-            (true, false) => format!("{base}_w{warps}_r{rtile}"),
-            (false, true) => format!("{base}_io"),
-            (false, false) => base.to_string(),
-        };
-        Box::leak(s.into_boxed_str())
-    })
+    map.entry((base, warps, rtile, rms, io_abi))
+        .or_insert_with(|| {
+            let mut s = base.to_string();
+            if warps != 0 {
+                s.push_str(&format!("_w{warps}_r{rtile}"));
+            }
+            if rms {
+                s.push_str("_rms");
+            }
+            if io_abi {
+                s.push_str("_io");
+            }
+            Box::leak(s.into_boxed_str())
+        })
 }
 
 fn conv_source(k: &CudaConv) -> Source {
     let commit = !k.span && k.keeping == Keeping::Commits;
     let base = out_entry(k.span, commit, k.w_form.name() == "bf16", k.dynamic);
     let custom_geom = k.span && (k.warps != DEFAULT_WARPS || k.rtile != RTILE);
+    let rms = k.span && k.post == 5;
     let io_abi = if commit {
         k.bf16(0)
     } else {
         k.io_flags != 0 || k.post >= 3
     };
-    let entry = if custom_geom || io_abi {
+    let entry = if custom_geom || rms || io_abi {
         custom_entry(
             base,
             if custom_geom { k.warps } else { 0 },
             if custom_geom { k.rtile } else { 0 },
+            rms,
             io_abi,
         )
     } else {
@@ -180,6 +197,9 @@ fn conv_source(k: &CudaConv) -> Source {
     let mut defs = Vec::new();
     if io_abi {
         defs.push(("CC_IO_ABI", 1));
+    }
+    if rms {
+        defs.push(("CC_POST_RMS", 1));
     }
     if custom_geom {
         defs.push(("CC_SPAN_CUSTOM", 1));
@@ -280,7 +300,7 @@ fn conv_launches(k: &CudaConv, step: &Step) -> Vec<Launch> {
     } else {
         step.read(0)
     };
-    let post_arg = usize::from(k.post) | (usize::from(k.io_flags) << 8);
+    let post_arg = usize::from(k.post) | (usize::from(k.io_flags) << 8) | (k.rms_dim << 16);
     let mut base = vec![
         step.read(0),
         step.read(1),
@@ -313,6 +333,10 @@ fn conv_launches(k: &CudaConv, step: &Step) -> Vec<Launch> {
     let mut state_args = base.clone();
     base.push(Arg::count(0));
     state_args.push(Arg::count(1));
+    if k.post == 5 {
+        base.push(Arg::value(&k.eps));
+        state_args.push(Arg::value(&k.eps));
+    }
     let out = Launch {
         args: base,
         shape: grid(rows.most().div_ceil(k.rtile) * c_blocks, threads),
@@ -355,6 +379,9 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let target = crate::plan_target(tree, rows.most());
     let span_tune = SpanTune::at(&tree.knobs, target);
     let span = rows.most() >= span_tune.span_rows();
+    if site.post == 5 && (!span || !width.is_multiple_of(128)) {
+        return None;
+    }
     let x_bf16 = form_bf16(tree.node(x).form)?;
     let out_bf16 = form_bf16(tree.node(at).form)?;
     let res_bf16 = site
@@ -409,6 +436,8 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         dilation,
         dynamic,
         post: site.post,
+        rms_dim: site.rms_dim,
+        eps: site.eps,
         scale: site.scale,
         keeping: tree.keeping(),
         w_form,

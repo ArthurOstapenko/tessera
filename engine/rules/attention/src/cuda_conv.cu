@@ -24,6 +24,9 @@ using namespace tessera;
 #ifndef CC_IO_ABI
 #define CC_IO_ABI 0
 #endif
+#ifndef CC_POST_RMS
+#define CC_POST_RMS 0
+#endif
 #define CC_CAT2_INNER(a, b) a##b
 #define CC_CAT2(a, b) CC_CAT2_INNER(a, b)
 #define CC_CAT_INNER(a, b, c) a##_w##b##_r##c
@@ -33,10 +36,15 @@ using namespace tessera;
 #else
 #define CC_IO_NAME(base) base
 #endif
-#if CC_SPAN_CUSTOM
-#define CC_SPAN_NAME(base) CC_IO_NAME(CC_CAT(base, CC_SPAN_WARPS, CC_SPAN_RTILE))
+#if CC_POST_RMS
+#define CC_RMS_NAME(base) CC_CAT2(base, _rms)
 #else
-#define CC_SPAN_NAME(base) CC_IO_NAME(base)
+#define CC_RMS_NAME(base) base
+#endif
+#if CC_SPAN_CUSTOM
+#define CC_SPAN_NAME(base) CC_IO_NAME(CC_RMS_NAME(CC_CAT(base, CC_SPAN_WARPS, CC_SPAN_RTILE)))
+#else
+#define CC_SPAN_NAME(base) CC_IO_NAME(CC_RMS_NAME(base))
 #endif
 namespace {
 constexpr u32 CC_THREADS = u32(CC_SPAN_WARPS) * 32u, CC_ROWS_THREADS = 32u, CC_ROWS_MAX = 64u;
@@ -142,6 +150,23 @@ TESSERA_FN float4 cc_post4(
     float4 xv = (post == 3u || post == 4u) ? cc_f4_zero() : cc_ld4(x, row_off, (io & 1u) != 0u);
     return cc_post4_cur(sum, xv, res, row_off, scale, post, io);
 }
+#if CC_POST_RMS
+TESSERA_FN float4 cc_silu_rms4(float4 sum, float eps, float scale, u32 rms_dim, u32 io) {
+    float4 y = cc_silu4(((io & 8u) != 0u) ? cc_round_bf16_4(sum) : sum);
+    if ((io & 16u) != 0u) y = cc_round_bf16_4(y);
+    float ss = fmaf(y.x, y.x, fmaf(y.y, y.y, fmaf(y.z, y.z, y.w * y.w)));
+    for (u32 off = rms_dim >> 3u; off > 0u; off >>= 1u)
+        ss += __shfl_xor_sync(0xFFFFFFFFu, ss, int(off));
+    float inv = rsqrtf(ss / float(rms_dim) + eps);
+    y = make_float4(__fmul_rn(y.x, inv), __fmul_rn(y.y, inv),
+                    __fmul_rn(y.z, inv), __fmul_rn(y.w, inv));
+    if ((io & 32u) != 0u) y = cc_round_bf16_4(y);
+    if (scale != 1.0f)
+        y = make_float4(__fmul_rn(y.x, scale), __fmul_rn(y.y, scale),
+                        __fmul_rn(y.z, scale), __fmul_rn(y.w, scale));
+    return y;
+}
+#endif
 
 // Advances backwards lag scan by one matching row.
 TESSERA_FN bool cc_step_back(
@@ -250,8 +275,13 @@ TESSERA_FN void cc_span_body(
     const float* __restrict__ x, const u8* __restrict__ w, const u32* __restrict__ slots,
     const u32* __restrict__ positions, const float* __restrict__ res, const float* state,
     float* __restrict__ out, float* keep, float scale, u32 rows, u32 seqs, u32 width,
-    u32 taps, u32 dilation, u32 post, u32 phase) {
-    u32 io_flags = post >> 8u;
+    u32 taps, u32 dilation, u32 post, u32 phase, float eps) {
+    u32 io_flags = (post >> 8u) & 0xffu;
+#if CC_POST_RMS
+    u32 rms_dim = (post >> 16u) & 0xffu;
+#else
+    (void)eps;
+#endif
     post &= 0xffu;
     bool x_bf16 = (io_flags & 1u) != 0u, out_bf16 = (io_flags & 4u) != 0u;
     __shared__ int sm_lag[CC_RTILE][CC_MAX_HIST + 1u];
@@ -310,12 +340,18 @@ TESSERA_FN void cc_span_body(
         h0 = contig ? cc_ld4(x, u64(r0 - 3u) * width + c, x_bf16) : cc_ld_hist(sm_lag[0][3], x, state, st_base, width, c, x_bf16);
         h1 = contig ? cc_ld4(x, u64(r0 - 2u) * width + c, x_bf16) : cc_ld_hist(sm_lag[0][2], x, state, st_base, width, c, x_bf16);
         h2 = contig ? cc_ld4(x, u64(r0 - 1u) * width + c, x_bf16) : cc_ld_hist(sm_lag[0][1], x, state, st_base, width, c, x_bf16);
-        if constexpr (!DYNAMIC) if (x_bf16 && out_bf16 && post == 4u) {
+        if constexpr (!DYNAMIC) if (x_bf16 && out_bf16 && (post == 4u || post == 5u)) {
             bool mid_bf16 = (io_flags & 8u) != 0u;
             for (u32 rt = 0u; rt < rn; rt++) {
                 u64 row_off = u64(r0 + rt) * width + c;
                 float4 cur = cc_ld_bf16_4(x, row_off), sum = cc_tap4(h0, h1, h2, cur, w0, w1, w2, w3);
-                cc_st_bf16_4(out, row_off, cc_silu4(mid_bf16 ? cc_round_bf16_4(sum) : sum));
+#if CC_POST_RMS
+                float4 y = (post == 5u) ? cc_silu_rms4(sum, eps, scale, rms_dim, io_flags)
+                                        : cc_silu4(mid_bf16 ? cc_round_bf16_4(sum) : sum);
+#else
+                float4 y = cc_silu4(mid_bf16 ? cc_round_bf16_4(sum) : sum);
+#endif
+                cc_st_bf16_4(out, row_off, y);
                 h0 = h1; h1 = h2; h2 = cur;
             }
             return;
@@ -324,7 +360,14 @@ TESSERA_FN void cc_span_body(
             u64 row_off = u64(r0 + rt) * width + c;
             float4 cur = cc_ld4(x, row_off, x_bf16);
             if constexpr (DYNAMIC) cc_ld_w4<W_BF16>(w, row_off, w0, w1, w2, w3);
-            cc_st4(out, row_off, cc_post4_cur(cc_tap4(h0, h1, h2, cur, w0, w1, w2, w3), cur, res, row_off, scale, post, io_flags), out_bf16);
+            float4 sum = cc_tap4(h0, h1, h2, cur, w0, w1, w2, w3);
+#if CC_POST_RMS
+            float4 y = (post == 5u) ? cc_silu_rms4(sum, eps, scale, rms_dim, io_flags)
+                                    : cc_post4_cur(sum, cur, res, row_off, scale, post, io_flags);
+#else
+            float4 y = cc_post4_cur(sum, cur, res, row_off, scale, post, io_flags);
+#endif
+            cc_st4(out, row_off, y, out_bf16);
             h0 = h1; h1 = h2; h2 = cur;
         }
         return;
@@ -341,7 +384,13 @@ TESSERA_FN void cc_span_body(
             u64 row_off = u64(r0 + rt) * width + c;
             float4 cur = cc_ld4(x, row_off, x_bf16);
             float4 sum = cc_tap4(ld_at(rt, 3u * dilation), ld_at(rt, 2u * dilation), ld_at(rt, dilation), cur, w0, w1, w2, w3);
-            cc_st4(out, row_off, cc_post4_cur(sum, cur, res, row_off, scale, post, io_flags), out_bf16);
+#if CC_POST_RMS
+            float4 y = (post == 5u) ? cc_silu_rms4(sum, eps, scale, rms_dim, io_flags)
+                                    : cc_post4_cur(sum, cur, res, row_off, scale, post, io_flags);
+#else
+            float4 y = cc_post4_cur(sum, cur, res, row_off, scale, post, io_flags);
+#endif
+            cc_st4(out, row_off, y, out_bf16);
         }
         return;
     }
@@ -362,7 +411,13 @@ TESSERA_FN void cc_span_body(
             }
             sum = cc_fma4(xv, cc_ld_wt<W_BF16>(w, wc_base, taps, j), sum);
         }
-        cc_st4(out, row_off, cc_post4(sum, x, res, row_off, scale, post, io_flags), out_bf16);
+#if CC_POST_RMS
+        float4 y = (post == 5u) ? cc_silu_rms4(sum, eps, scale, rms_dim, io_flags)
+                                : cc_post4(sum, x, res, row_off, scale, post, io_flags);
+#else
+        float4 y = cc_post4(sum, x, res, row_off, scale, post, io_flags);
+#endif
+        cc_st4(out, row_off, y, out_bf16);
     }
 }
 
@@ -572,25 +627,40 @@ TESSERA_FN void cc_rows_body(
 }
 
 }  // namespace
+#if CC_POST_RMS
+#define CUDA_CONV_SPAN_ENTRY(NAME, W_BF16, DYNAMIC) \
+extern "C" __global__ __launch_bounds__(CC_THREADS, CC_SPAN_BLK) void CC_SPAN_NAME(NAME)( \
+    const float* __restrict__ x, const u8* __restrict__ w, const u32* __restrict__ slots, \
+    const u32* __restrict__ positions, const float* __restrict__ res, const float* state, \
+    float* __restrict__ out, float* keep, float scale, u32 rows, u32 seqs, u32 width, \
+    u32 taps, u32 dilation, u32 post, u32 phase, float eps) { \
+    TESSERA_PDL(); \
+    cc_span_body<W_BF16, DYNAMIC>(x, w, slots, positions, res, state, out, keep, scale, rows, seqs, width, taps, dilation, post, phase, eps); \
+}
+#else
 #define CUDA_CONV_SPAN_ENTRY(NAME, W_BF16, DYNAMIC) \
 extern "C" __global__ __launch_bounds__(CC_THREADS, CC_SPAN_BLK) void CC_SPAN_NAME(NAME)( \
     const float* __restrict__ x, const u8* __restrict__ w, const u32* __restrict__ slots, \
     const u32* __restrict__ positions, const float* __restrict__ res, const float* state, \
     float* __restrict__ out, float* keep, float scale, u32 rows, u32 seqs, u32 width, \
     u32 taps, u32 dilation, u32 post, u32 phase) { \
-    cc_span_body<W_BF16, DYNAMIC>(x, w, slots, positions, res, state, out, keep, scale, rows, seqs, width, taps, dilation, post, phase); \
+    TESSERA_PDL(); \
+    cc_span_body<W_BF16, DYNAMIC>(x, w, slots, positions, res, state, out, keep, scale, rows, seqs, width, taps, dilation, post, phase, 0.0f); \
 }
+#endif
 #define CUDA_CONV_ROWS_ENTRY(NAME, W_BF16, DYNAMIC) \
 extern "C" __global__ __launch_bounds__(CC_ROWS_THREADS, CC_ROWS_BLK) void CC_IO_NAME(NAME)( \
     const float* __restrict__ x, const u8* __restrict__ w, const u32* __restrict__ slots, \
     const u32* __restrict__ positions, const float* __restrict__ res, const float* state, \
     float* __restrict__ out, float* keep, float scale, u32 rows, u32 seqs, u32 width, u32 taps, \
     u32 dilation, u32 post, u32 mode) { \
+    TESSERA_PDL(); \
     cc_rows_body<W_BF16, DYNAMIC>(x, w, slots, positions, res, state, out, keep, scale, rows, seqs, width, taps, dilation, post, mode); \
 }
 extern "C" __global__ __launch_bounds__(CC_ROWS_THREADS, CC_ROWS_BLK) void CC_IO_NAME(cc_commit32)(
     const float* __restrict__ x, const u32* __restrict__ slots, const u32* __restrict__ positions,
     const float* state, float* keep, u32 rows, u32 seqs, u32 width, u32 hist_len) {
+    TESSERA_PDL();
     cc_commit_body(x, slots, positions, state, keep, rows, seqs, width, hist_len);
 }
 CUDA_CONV_SPAN_ENTRY(cc_span64_f32_s, false, false)
