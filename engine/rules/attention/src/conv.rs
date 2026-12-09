@@ -111,10 +111,11 @@ slot_scan!(
             }
         }
         let cur = x[at];
-        let mut sum = cur * taps_w[(taps - 1) as usize];
+        let mut sum = 0.0f32;
         for j in 0..(taps - 1) {
             sum += hist[(j * dilation) as usize] * taps_w[j as usize];
         }
+        sum += cur * taps_w[(taps - 1) as usize];
         for k in 0..(hist_len - 1) {
             hist[k as usize] = hist[(k + 1) as usize];
         }

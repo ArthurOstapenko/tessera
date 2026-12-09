@@ -31,6 +31,7 @@ pub(crate) fn f16_decoder_recipe(f32_patterns: &[&str]) -> Recipe {
     }
     let mut barred = barred_attn();
     barred.push("cuda_decode_sunk".to_string());
+    barred.push("rocm_decode_sunk".to_string());
     Recipe {
         pins,
         barred,
