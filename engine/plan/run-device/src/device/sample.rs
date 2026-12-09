@@ -168,10 +168,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> DeviceSampler<D> {
 
     fn alloc_io(ctx: &D, bytes: usize) -> Result<DeviceBuffer<D>, GpuError> {
         let size = bytes.max(4);
-        match ctx.unified() {
-            true => DeviceBuffer::pinned(ctx, size),
-            false => DeviceBuffer::alloc(ctx, size),
-        }
+        DeviceBuffer::pinned(ctx, size).or_else(|_| DeviceBuffer::alloc(ctx, size))
     }
 
     /// Draws with `slot`'s sampler, or `None` for the host.

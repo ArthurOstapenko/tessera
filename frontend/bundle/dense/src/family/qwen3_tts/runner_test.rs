@@ -1,6 +1,6 @@
 //! Synthetic multi-slot integration tests for `Qwen3TtsRunner`.
 
-use super::sample::{Rng, sample_codebook, sample_talker};
+use super::sample::{Rng, codebook_sample_row, sample_codebook, sample_talker};
 use super::{
     PromptInputs, Q3Sampling, Qwen3TtsMeta, Qwen3TtsRunner, VoicePrompt, code_predictor_rules,
     parse_config, talker_rules,
@@ -152,7 +152,7 @@ fn synthetic_offer(cfg: &Config) -> MemOffer {
 fn insert_graph(offer: &mut MemOffer, g: &tessera_engine::Graph, rules: &[(String, String)]) {
     for w in &g.weights {
         let dotted = PathSeg::dotted(&w.path);
-        if dotted == "lm_heads" {
+        if dotted.starts_with("lm_heads.") || dotted.starts_with("cp_embs.") {
             continue;
         }
         let shape: Vec<usize> =
@@ -242,6 +242,10 @@ fn runner_steps() {
     assert_eq!(pick, 1);
     let sub = sample_codebook(&logits, &Q3Sampling::default(), &mut rng);
     assert!((sub as usize) < logits.len());
+    let sr_greedy = codebook_sample_row(&Q3Sampling::greedy(4), &mut rng);
+    assert_eq!(sr_greedy.temp, 0.0);
+    let sr_stoch = codebook_sample_row(&Q3Sampling::default(), &mut rng);
+    assert!(sr_stoch.temp > 0.0 && sr_stoch.top_k == 50);
 
     let _ = (
         Qwen3TtsRunner::open,

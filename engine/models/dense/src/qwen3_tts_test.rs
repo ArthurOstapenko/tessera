@@ -42,28 +42,36 @@ fn code_predictor_steps() {
     let cfg = Config::small();
     let g = code_predictor_stepper(&cfg.code_predictor, 2, 16);
     verify(&g).unwrap();
+    let groups = cfg.code_predictor.groups as usize;
+    assert_eq!(g.entries.len(), 2 + groups);
     let ws = weights(&g, &mut Noise(42));
     let th = cfg.code_predictor.talker_hidden as usize;
+    let h = cfg.code_predictor.hidden as usize;
     let vocab = cfg.code_predictor.vocab as usize;
     let mut store = Store::default();
 
-    // Prefill two tokens (`past_hidden` + `c0`) selecting head 0.
+    // Entry 1: prefill two tokens and gather row 1.
     let ple = Tensor::f32(vec![2, th], vec![0.04; 2 * th]);
-    let heads = Tensor::u32(vec![2, 1], vec![0, 0]);
+    let out_ids = Tensor::u32(vec![2], vec![1, 1]);
     let pos = Tensor::u32(vec![2], vec![0, 1]);
     let slots = Tensor::u32(vec![2], vec![0, 0]);
-    let out0 = run_kept(&g, &ws, &mut store, 0, &[ple, heads, pos, slots]).unwrap();
+    let out0 = run_kept(&g, &ws, &mut store, 1, &[ple, out_ids, pos, slots]).unwrap();
     assert_eq!(out0[0].shape, [2, vocab]);
     assert!(out0[0].floats().unwrap().iter().all(|v| v.is_finite()));
 
-    // Step residual group 1 at position 2.
-    let ple1 = Tensor::f32(vec![1, th], vec![-0.03; th]);
-    let head1 = Tensor::u32(vec![1, 1], vec![1]);
+    // Entry 2: residual group 1 embedded directly from code.
+    let code1 = Tensor::u32(vec![1], vec![3]);
     let pos1 = Tensor::u32(vec![1], vec![2]);
     let slot1 = Tensor::u32(vec![1], vec![0]);
-    let out1 = run_kept(&g, &ws, &mut store, 0, &[ple1, head1, pos1, slot1]).unwrap();
+    let out1 = run_kept(&g, &ws, &mut store, 2, &[code1, pos1, slot1]).unwrap();
     assert_eq!(out1[0].shape, [1, vocab]);
     assert!(out1[0].floats().unwrap().iter().all(|v| v.is_finite()));
+
+    // Final `Forward` entry projects `[Rows, talker_hidden]` -> `[Rows, hidden]`.
+    let raw = Tensor::f32(vec![4, th], vec![0.02; 4 * th]);
+    let proj = run_kept(&g, &ws, &mut store, 1 + groups, &[raw]).unwrap();
+    assert_eq!(proj[0].shape, [4, h]);
+    assert!(proj[0].floats().unwrap().iter().all(|v| v.is_finite()));
 
     // Identity-projection variant (`talker_hidden == hidden`, e.g. 0.6B).
     let no_proj = CodePredictorConfig {
@@ -73,6 +81,7 @@ fn code_predictor_steps() {
     assert!(!no_proj.needs_proj());
     let g2 = code_predictor_stepper(&no_proj, 1, 8);
     verify(&g2).unwrap();
+    assert_eq!(g2.entries.len(), 1 + groups);
 }
 
 #[test]

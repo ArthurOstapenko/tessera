@@ -4,16 +4,16 @@ use crate::decoder::{HeadNorm, Layer, Mlp};
 use serde_json::json;
 use std::collections::BTreeMap;
 use tessera_models_core::keys::{At, Keys};
-use tessera_models_core::shared::{Attend, Dense, Stack, Swiglu, port};
+use tessera_models_core::shared::{Attend, Dense, Stack, Swiglu, part, port};
 use tessera_trace::DimName::*;
 use tessera_trace::hf::*;
 use tessera_trace::{
-    Composite, DType, Dim, DimName, Embed, EntryKind, Graph, Kept, Linear, Linears, Mask, Model,
-    Norm, Pairs, Role, Size, Tensor, TensorType, Vector, Weights, declare,
+    Composite, DType, Dim, DimName, Embed, EntryKind, Graph, Kept, Linear, Mask, Model, Norm,
+    Pairs, PathSeg, Role, Size, Tensor, TensorType, Vector, Weights, declare,
 };
 
-const GROUPS: DimName = DimName::named("Groups");
 const TALKER_HIDDEN: DimName = DimName::named("TalkerHidden");
+const PROJ_CHUNK: u64 = 128;
 
 /// Special text and codec token IDs for Qwen3-TTS generation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -329,14 +329,12 @@ struct TalkerWeights<D: Dense = Linear> {
 }
 
 #[derive(Weights)]
-struct CodePredictorWeights<P: InputProj, D: Dense = Linear> {
+struct CodePredictorCore<P: InputProj, D: Dense = Linear> {
     proj: P,
     #[shape(Layers)]
     layers: Vec<Layer<Norm, Swiglu<D>, D, ()>>,
     #[shape(Hidden)]
     norm: Norm,
-    #[shape(GROUPS, Hidden, Vocab)]
-    lm_heads: Linears,
 }
 
 /// Runs Qwen3 GQA layers with kept KV caches.
@@ -426,7 +424,7 @@ pub fn talker_stepper(c: &TalkerConfig) -> Graph {
     m.finish([(Role::Taps, &hidden), (Role::Logits, &logits)])
 }
 
-/// Code Predictor step graph selecting per-row codebook head via `Role::Picks`.
+/// Multi-entry Code Predictor graph with per-group embeddings and heads.
 pub fn code_predictor_stepper(c: &CodePredictorConfig, max_seqs: u64, max_context: u64) -> Graph {
     if c.needs_proj() {
         code_predictor_inner::<MtpProj>(c, max_seqs, max_context)
@@ -440,7 +438,14 @@ fn code_predictor_inner<P: InputProj>(
     max_seqs: u64,
     max_context: u64,
 ) -> Graph {
+    assert!(c.groups >= 1, "code predictor requires at least one group");
+    let groups = c.groups as usize;
     let ctx = max_context.max(c.max_steps());
+    let max_rows = if c.needs_proj() {
+        ctx.max(PROJ_CHUNK).max(max_seqs * 2)
+    } else {
+        ctx.max(max_seqs * 2)
+    };
     let mut dims = vec![
         Dim::fixed(Vocab, c.vocab),
         Dim::fixed(Hidden, c.hidden),
@@ -449,11 +454,9 @@ fn code_predictor_inner<P: InputProj>(
         Dim::fixed(KvHeads, c.kv_heads),
         Dim::fixed(HeadDim, c.head_dim),
         Dim::fixed(Ffn, c.intermediate),
-        Dim::fixed(GROUPS, c.groups),
-        Dim::fixed(TopK, 1),
         Dim::bounded(Seqs, max_seqs),
         Dim::bounded(Context, ctx),
-        Dim::bounded(Rows, ctx),
+        Dim::bounded(Rows, max_rows),
     ];
     let in_dim = if c.needs_proj() {
         dims.push(Dim::fixed(TALKER_HIDDEN, c.talker_hidden));
@@ -462,26 +465,108 @@ fn code_predictor_inner<P: InputProj>(
         Hidden
     };
     let m = Model::new(dims);
-    let w: CodePredictorWeights<P> = declare(&m);
-    let ports = [
+    let w: CodePredictorCore<P> = declare(&m);
+    let mut cp_embs: Vec<Embed> = Vec::with_capacity(groups.saturating_sub(1));
+    for g in 0..groups.saturating_sub(1) {
+        let mut path = vec![PathSeg::Field("cp_embs".into())];
+        cp_embs.push(part(
+            &m,
+            &mut path,
+            &g.to_string(),
+            &[Vocab.into(), Hidden.into()],
+        ));
+    }
+    let mut lm_heads: Vec<Embed> = Vec::with_capacity(groups);
+    for g in 0..groups {
+        let mut path = vec![PathSeg::Field("lm_heads".into())];
+        lm_heads.push(part(
+            &m,
+            &mut path,
+            &g.to_string(),
+            &[Vocab.into(), Hidden.into()],
+        ));
+    }
+    let kv_ty = TensorType::new([Seqs, Context, KvHeads, HeadDim], DType::F32);
+    let kept: Vec<[Kept; 2]> = w
+        .layers
+        .iter()
+        .map(|_| [m.kept(kv_ty.clone()), m.kept(kv_ty.clone())])
+        .collect();
+    let params = (c.head_dim, c.rope_theta, c.eps);
+
+    // Entry 0: binds all weights and KV caches for `StepRunner::open`.
+    let bind_ports = [
         port(Role::Ple, [Rows, in_dim], DType::F32),
-        port(Role::Picks, [Rows, TopK], DType::U32),
+        port(Role::Tokens, [Rows], DType::U32),
         port(Role::Positions, [Rows], DType::U32),
         port(Role::Slots, [Rows], DType::U32),
     ];
-    let [ple, head_ids, pos, slots] = m.entry(EntryKind::Step, ports);
-    let [logits] = m.composite(Composite::Model, || {
-        let h = run_normed_stack(
+    let [b_ple, b_tok, b_pos, b_sl] = m.entry(EntryKind::Step, bind_ports);
+    let mut b_x = w.proj.apply(b_ple);
+    for emb in &cp_embs {
+        b_x = b_x.add(&m.embed(&b_tok, emb));
+    }
+    let b_h = run_qwen3_layers(&m, &w.layers, &kept, b_x, [&b_sl, &b_pos], params)
+        .rms_norm(&w.norm, c.eps);
+    let b_logits: Vec<Tensor> = lm_heads.iter().map(|head| b_h.unembed(head)).collect();
+    let b_outs: Vec<(Role, &Tensor)> = b_logits.iter().map(|l| (Role::Logits, l)).collect();
+    let _ = m.finish_many(&b_outs);
+
+    // Entry 1: group 0 gathering odd rows for head 0.
+    let step0_ports = [
+        port(Role::Ple, [Rows, in_dim], DType::F32),
+        port(Role::Picks, [Rows], DType::U32),
+        port(Role::Positions, [Rows], DType::U32),
+        port(Role::Slots, [Rows], DType::U32),
+    ];
+    let [s0_ple, s0_out_ids, s0_pos, s0_sl] = m.entry(EntryKind::Step, step0_ports);
+    let [logits0] = m.composite(Composite::Model, || {
+        let h = run_qwen3_layers(
             &m,
             &w.layers,
-            &w.norm,
-            w.proj.apply(ple),
-            [&slots, &pos],
-            (c.head_dim, c.rope_theta, c.eps),
-        );
-        let picked = m.pick(&w.lm_heads, &head_ids);
-        let logits = h.matmul_rows(&picked).reshape([Rows, Vocab]);
-        [logits]
+            &kept,
+            w.proj.apply(s0_ple),
+            [&s0_sl, &s0_pos],
+            params,
+        )
+        .rms_norm(&w.norm, c.eps);
+        [h.gather(&s0_out_ids).unembed(&lm_heads[0])]
     });
-    m.finish([(Role::Logits, &logits)])
+    if groups == 1 && !c.needs_proj() {
+        return m.finish([(Role::Logits, &logits0)]);
+    }
+    let _ = m.finish([(Role::Logits, &logits0)]);
+
+    // Entries `2..=groups`: steps `g = 1..groups` taking device-sampled `code` directly.
+    let mut graph = None;
+    for g in 1..groups {
+        let ports = [
+            port(Role::Tokens, [Rows], DType::U32),
+            port(Role::Positions, [Rows], DType::U32),
+            port(Role::Slots, [Rows], DType::U32),
+        ];
+        let [code, pos, slots] = m.entry(EntryKind::Step, ports);
+        let [logits] = m.composite(Composite::Model, || {
+            let x = m.embed(&code, &cp_embs[g - 1]);
+            let h = run_qwen3_layers(&m, &w.layers, &kept, x, [&slots, &pos], params)
+                .rms_norm(&w.norm, c.eps);
+            [h.unembed(&lm_heads[g])]
+        });
+        if g + 1 < groups || c.needs_proj() {
+            let _ = m.finish([(Role::Logits, &logits)]);
+        } else {
+            graph = Some(m.finish([(Role::Logits, &logits)]));
+        }
+    }
+
+    if c.needs_proj() {
+        // Standalone `Forward` entry to pre-project `cp_embs` once at open time.
+        let [x] = m.entry(
+            EntryKind::Forward,
+            [port(Role::Ple, [Rows, TALKER_HIDDEN], DType::F32)],
+        );
+        let y = w.proj.apply(x);
+        return m.finish([(Role::Taps, &y)]);
+    }
+    graph.expect("finished last group entry")
 }

@@ -17,6 +17,13 @@ pub enum TapStageOp<'a> {
         src_addr: u64,
         bytes: usize,
     },
+    /// Uploads host `src` bytes into `slot` at `dst_off`.
+    Write {
+        slot: u32,
+        epoch: u64,
+        dst_off: usize,
+        src: &'a [u8],
+    },
     /// Downloads staged bytes for `slot` into `dst`.
     Read {
         slot: u32,

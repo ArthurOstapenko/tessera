@@ -88,6 +88,12 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 src_addr,
                 bytes,
             } => self.copy_tap_stage(slot, epoch, dst_off, src_addr, bytes),
+            TapStageOp::Write {
+                slot,
+                epoch,
+                dst_off,
+                src,
+            } => self.write_tap_stage(slot, epoch, dst_off, src),
             TapStageOp::Read { slot, epoch, dst } => self.read_tap_stage(slot, epoch, dst),
             TapStageOp::Release { slot, epoch } => {
                 if let Some(ent) = self.tap_stage.slots.get_mut(&slot)
@@ -191,6 +197,30 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             if at != src_addr {
                 self.fence.mark(self.ctx, self.ctx.note_queued());
             }
+        }
+        ent.live = true;
+        Ok(TapStageOut::Done)
+    }
+
+    fn write_tap_stage(
+        &mut self,
+        slot: u32,
+        epoch: u64,
+        dst_off: usize,
+        src: &[u8],
+    ) -> Result<TapStageOut, Error> {
+        Run::check_ready(self)?;
+        let ent = self.tap_stage.slots.get_mut(&slot).ok_or(Error::Sizing)?;
+        if ent.epoch != epoch
+            || !dst_off
+                .checked_add(src.len())
+                .is_some_and(|e| e <= ent.buf.size())
+        {
+            return Err(Error::Sizing);
+        }
+        if !src.is_empty() {
+            let at = ent.buf.device_ptr() + dst_off as u64;
+            self.ctx.upload(at, src)?;
         }
         ent.live = true;
         Ok(TapStageOut::Done)

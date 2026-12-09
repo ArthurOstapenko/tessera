@@ -612,6 +612,27 @@ impl StepRunner {
         Ok(Some((ptr, epoch)))
     }
 
+    /// Uploads `u32` elements into stage `stage_id`, returning its address.
+    pub fn upload_stage_u32(&mut self, stage_id: u32, data: &[u32]) -> Result<Option<u64>, Error> {
+        if data.is_empty() {
+            return Ok(None);
+        }
+        let Some((ptr, epoch)) = self.alloc_stage(stage_id, data.len() * 4)? else {
+            return Ok(None);
+        };
+        let mut bytes = Vec::with_capacity(data.len() * 4);
+        for &v in data {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        self.runner.tap_stage(TapStageOp::Write {
+            slot: stage_id,
+            epoch,
+            dst_off: 0,
+            src: &bytes,
+        })?;
+        Ok(Some(ptr))
+    }
+
     /// Reads `count` little-endian `u32` values from stage `stage_id`.
     pub fn read_stage_u32(
         &mut self,

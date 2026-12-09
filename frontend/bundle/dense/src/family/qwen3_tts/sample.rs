@@ -1,5 +1,7 @@
 //! Sampling, logit processors, and deterministic PRNG for Qwen3-TTS.
 
+use tessera_engine::SampleRow;
+
 /// Sampling controls for Talker (`c0`) and Code Predictor (`c1..c15`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Q3Sampling {
@@ -119,6 +121,21 @@ pub(crate) fn sample_codebook(logits: &[f32], cfg: &Q3Sampling, rng: &mut Rng) -
         cfg.subtalker_top_p,
         rng,
     )
+}
+
+/// Device sampler row parameters matching `sample_codebook`.
+pub(crate) fn codebook_sample_row(cfg: &Q3Sampling, rng: &mut Rng) -> SampleRow {
+    if !cfg.subtalker_dosample || cfg.subtalker_temperature <= 1e-5 {
+        SampleRow::new(0.0, 1.0, 0.0, 0.0, 0)
+    } else {
+        SampleRow::new(
+            cfg.subtalker_temperature,
+            cfg.subtalker_top_p,
+            0.0,
+            rng.next_f32(),
+            cfg.subtalker_top_k as u32,
+        )
+    }
 }
 
 fn pick_token(

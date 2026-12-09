@@ -1,5 +1,6 @@
 //! Qwen3-TTS 12Hz checkpoint rules and Dual-AR runner.
 
+mod cp_offer;
 mod prompt;
 mod runner;
 #[cfg(test)]
@@ -47,10 +48,19 @@ pub(crate) fn talker_rules(layers: u64) -> Vec<Rule> {
 
 /// Weight-mapping rules for the 5-layer Qwen3-TTS Code Predictor.
 pub(crate) fn code_predictor_rules(cfg: &CodePredictorConfig) -> Vec<Rule> {
-    let mut rules = vec![
-        ("norm".into(), "talker.code_predictor.model.norm".into()),
-        ("lm_heads".into(), "talker.code_predictor.lm_head.{}".into()),
-    ];
+    let mut rules = vec![("norm".into(), "talker.code_predictor.model.norm".into())];
+    for g in 0..cfg.groups {
+        rules.push((
+            format!("lm_heads.{g}"),
+            format!("talker.code_predictor.lm_head.{g}"),
+        ));
+    }
+    for g in 0..cfg.groups.saturating_sub(1) {
+        rules.push((
+            format!("cp_embs.{g}"),
+            format!("talker.code_predictor.model.codec_embedding.{g}"),
+        ));
+    }
     if cfg.needs_proj() {
         rules.push((
             "proj.weight".into(),

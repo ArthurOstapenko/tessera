@@ -1,21 +1,30 @@
 //! Multi-slot Qwen3-TTS Talker and Code Predictor Dual-AR runner.
 
+use super::cp_offer::CpShapeOffer;
 use super::prompt::{HostRows, PromptInputs, TextProjector, VoicePrompt, build_prompt};
-use super::sample::{Q3Sampling, Rng, sample_codebook, sample_talker};
+use super::sample::{Q3Sampling, Rng, codebook_sample_row, sample_codebook, sample_talker};
 use super::{code_predictor_rules, parse_config, talker_rules};
+use std::collections::HashSet;
 use std::error::Error;
 use std::path::Path;
 use tessera_bundle_core::names::Rule;
 use tessera_bundle_core::repack::{self, Repack};
 use tessera_bundle_core::{numbered, pins};
 use tessera_checkpoint::Offer;
-use tessera_engine::qwen3_tts::{Config, code_predictor_stepper, talker_stepper};
-use tessera_engine::{Graph, Recipe, Role, Settings, StepRunner, Tensor, Wants, trim_heap};
+use tessera_engine::form::named as load_named;
+use tessera_engine::qwen3_tts::{
+    CodePredictorConfig, Config, code_predictor_stepper, talker_stepper,
+};
+use tessera_engine::{
+    Graph, PathSeg, Recipe, Role, SampleRow, Settings, StepInput, StepRunner, Tensor, Wants,
+    Weight, trim_heap,
+};
 use tessera_tokenize::hf::Hf;
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
 const PREFILL_CHUNK: usize = 128;
+const PROJ_CHUNK: usize = 128;
 
 /// Static metadata for a loaded Qwen3-TTS model.
 #[derive(Clone, Debug)]
@@ -74,6 +83,7 @@ fn parse_repack(weight_dtype: Option<&str>) -> Result<Option<Repack>> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn open_step_runner(
     graph: Graph,
     offer: &dyn Offer,
@@ -82,9 +92,15 @@ fn open_step_runner(
     repack: Option<Repack>,
     max_model_len: usize,
     settings: &Settings,
+    skip_load: &HashSet<u32>,
 ) -> Result<StepRunner> {
     let p = match repack {
-        Some(target) => repack::pins(&graph, offer, layers, &[rules], |_, _| Some(target))?,
+        Some(target) => repack::pins(&graph, offer, layers, &[rules], |path, _| {
+            match path.first() {
+                Some(PathSeg::Field(f)) if f == "cp_embs" || f == "lm_heads" => None,
+                _ => Some(target),
+            }
+        })?,
         None => pins(&graph, offer, layers, &[rules])?,
     }
     .default_native();
@@ -95,14 +111,102 @@ fn open_step_runner(
     let mut runner = StepRunner::open(graph.clone(), max_model_len, &recipe, settings)?;
     if repack.is_some() {
         repack::stream(&graph, offer, rules, &p, &|_| None, &mut |at, w| {
-            runner.load_one(at, &w)?;
+            if !skip_load.contains(&at) {
+                runner.load_one(at, &w)?;
+            }
             Ok(())
         })?;
     } else {
         numbered(&graph, offer, &[rules], &|_| None, &mut |at, w| {
-            runner.load_one(at, &w)?;
+            if !skip_load.contains(&at) {
+                runner.load_one(at, &w)?;
+            }
             Ok(())
         })?;
+    }
+    trim_heap();
+    Ok(runner)
+}
+
+fn open_code_predictor(
+    cfg: &CodePredictorConfig,
+    offer: &dyn Offer,
+    cp_embs: &[HostRows],
+    repack: Option<Repack>,
+    max_slots: usize,
+    settings: &Settings,
+) -> Result<StepRunner> {
+    let cp_ctx = cfg.max_steps() as usize;
+    let cp_graph = code_predictor_stepper(cfg, max_slots as u64, cp_ctx as u64);
+    let cp_rules = code_predictor_rules(cfg);
+    if !cfg.needs_proj() {
+        return open_step_runner(
+            cp_graph,
+            offer,
+            cfg.layers,
+            &cp_rules,
+            repack,
+            cp_ctx,
+            settings,
+            &HashSet::new(),
+        );
+    }
+
+    let groups = cfg.groups as usize;
+    let hidden = cfg.hidden as usize;
+    let mut cp_emb_ids: Vec<(usize, u32)> = Vec::with_capacity(groups.saturating_sub(1));
+    let mut skip_load = HashSet::new();
+    for (at, w) in cp_graph.weights.iter().enumerate() {
+        if let Some(rest) = PathSeg::dotted(&w.path).strip_prefix("cp_embs.")
+            && let Ok(g) = rest.parse::<usize>()
+        {
+            cp_emb_ids.push((g, at as u32));
+            skip_load.insert(at as u32);
+        }
+    }
+
+    let shaped = CpShapeOffer::new(offer, groups, hidden);
+    let mut runner = open_step_runner(
+        cp_graph, &shaped, cfg.layers, &cp_rules, repack, cp_ctx, settings, &skip_load,
+    )?;
+
+    let proj_entry = 1 + groups;
+    let vocab = cfg.vocab as usize;
+    let th = cfg.talker_hidden as usize;
+    let mut projected_tables: Vec<(u32, Weight)> = Vec::with_capacity(cp_emb_ids.len());
+    for &(g, at) in &cp_emb_ids {
+        let mut projected = Vec::with_capacity(vocab * hidden);
+        let mut start = 0usize;
+        while start < vocab {
+            let end = (start + PROJ_CHUNK).min(vocab);
+            let len = end - start;
+            let mut chunk = Vec::with_capacity(len * th);
+            for r in start..end {
+                chunk.extend_from_slice(&cp_embs[g].unpack_row(r));
+            }
+            let out = runner.run_step(
+                proj_entry,
+                &[Tensor::f32(vec![len, th], chunk)],
+                len,
+                0,
+                1,
+                Wants::ALL,
+            )?;
+            projected.extend_from_slice(out[0].floats()?);
+            start = end;
+        }
+        let load = cp_embs[g].packed_form().and_then(|f| load_named(f.name()));
+        let w = match load {
+            Some(form) => Weight::Packed(form, form.pack(&projected)),
+            None => Weight::Floats(Tensor::f32(vec![vocab, hidden], projected)),
+        };
+        projected_tables.push((at, w));
+    }
+
+    // Restore Entry 0 so `load_one` binds `cp_embs.*` slots.
+    runner.warm_step(0, 1, 1, Wants::ALL)?;
+    for (at, w) in projected_tables {
+        runner.load_one(at, &w)?;
     }
     trim_heap();
     Ok(runner)
@@ -119,6 +223,9 @@ pub struct Qwen3TtsRunner {
     cp_embs: Vec<HostRows>,
     talker: StepRunner,
     code_predictor: StepRunner,
+    cp_pos_stage: Option<(usize, u64)>,
+    cp_slots_stage: Option<(Vec<u32>, u64)>,
+    use_device_sampler: bool,
     slots: Vec<SlotState>,
     max_context: usize,
 }
@@ -200,6 +307,7 @@ impl Qwen3TtsRunner {
 
         let t_graph = talker_stepper(&cfg.talker);
         let t_rules = talker_rules(cfg.talker.stack.layers);
+        let empty = HashSet::new();
         let talker = open_step_runner(
             t_graph,
             offer,
@@ -208,18 +316,15 @@ impl Qwen3TtsRunner {
             repack,
             max_model_len,
             settings,
+            &empty,
         )?;
 
-        let cp_ctx = cfg.code_predictor.max_steps() as usize;
-        let cp_graph = code_predictor_stepper(&cfg.code_predictor, max_slots as u64, cp_ctx as u64);
-        let cp_rules = code_predictor_rules(&cfg.code_predictor);
-        let code_predictor = open_step_runner(
-            cp_graph,
+        let code_predictor = open_code_predictor(
+            &cfg.code_predictor,
             offer,
-            cfg.code_predictor.layers,
-            &cp_rules,
+            &cp_embs,
             repack,
-            cp_ctx,
+            max_slots,
             settings,
         )?;
 
@@ -248,6 +353,9 @@ impl Qwen3TtsRunner {
             cp_embs,
             talker,
             code_predictor,
+            cp_pos_stage: None,
+            cp_slots_stage: None,
+            use_device_sampler: true,
             slots,
             max_context: max_model_len,
         })
@@ -367,32 +475,215 @@ impl Qwen3TtsRunner {
         self.slots.get(slot).map(|s| s.last_logits.as_slice())
     }
 
-    /// Runs one batched Code Predictor step for head `head_id`.
-    fn run_cp_step(
+    /// Caches device `pos` and `slots` buffers for Code Predictor.
+    fn cp_meta_stages(
         &mut self,
-        ple: Vec<f32>,
-        rows: usize,
-        head_id: u32,
-        pos: Vec<u32>,
-        slots: Vec<u32>,
-        segs: usize,
-    ) -> Result<Vec<f32>> {
+        b: usize,
+        groups: usize,
+        slots_u32: &[u32],
+    ) -> Result<Option<(u64, u64)>> {
+        if groups <= 1 {
+            return Ok(Some((0, 0)));
+        }
+        if self.cp_pos_stage.is_none_or(|(nb, _)| nb != b) {
+            let mut pos_flat = Vec::with_capacity((groups - 1) * b);
+            for g in 1..groups {
+                pos_flat.extend(std::iter::repeat_n((g + 1) as u32, b));
+            }
+            self.cp_pos_stage = self
+                .code_predictor
+                .upload_stage_u32(3, &pos_flat)?
+                .map(|ptr| (b, ptr));
+        }
+        if self
+            .cp_slots_stage
+            .as_ref()
+            .is_none_or(|(prev, _)| prev.as_slice() != slots_u32)
+        {
+            self.cp_slots_stage = self
+                .code_predictor
+                .upload_stage_u32(2, slots_u32)?
+                .map(|ptr| (slots_u32.to_vec(), ptr));
+        }
+        Ok(match (self.cp_pos_stage, &self.cp_slots_stage) {
+            (Some((_, pos_ptr)), Some((_, sl_ptr))) => Some((pos_ptr, *sl_ptr)),
+            _ => None,
+        })
+    }
+
+    /// Runs Code Predictor steps `0..groups`, chaining on device.
+    fn run_code_predictor(
+        &mut self,
+        live: &[(usize, u32)],
+        c0_embs: &[Vec<f32>],
+        frames: &mut [Vec<u32>],
+    ) -> Result<()> {
+        let b = live.len();
         let h = self.meta.hidden;
+        let groups = self.cfg.code_predictor.groups as usize;
+        let cp_v = self.cfg.code_predictor.vocab as usize;
         let cp_ctx = self.cfg.code_predictor.max_steps() as usize;
-        let outs = self.code_predictor.run_step(
-            0,
+
+        let mut cp_ple = Vec::with_capacity(2 * b * h);
+        let mut cp_out_ids = Vec::with_capacity(2 * b);
+        let mut cp_pos = Vec::with_capacity(2 * b);
+        let mut cp_slots = Vec::with_capacity(2 * b);
+        let mut slots_u32 = Vec::with_capacity(b);
+        for (i, &(slot, _)) in live.iter().enumerate() {
+            cp_ple.extend_from_slice(&self.slots[slot].last_hidden);
+            cp_ple.extend_from_slice(&c0_embs[i]);
+            cp_out_ids.push((2 * i + 1) as u32);
+            cp_pos.push(0);
+            cp_pos.push(1);
+            cp_slots.push(slot as u32);
+            cp_slots.push(slot as u32);
+            slots_u32.push(slot as u32);
+        }
+        let last_odd = (2 * b - 1) as u32;
+        cp_out_ids.resize(2 * b, last_odd);
+
+        let meta_ptrs = if self.use_device_sampler {
+            self.cp_meta_stages(b, groups, &slots_u32)?
+        } else {
+            None
+        };
+        let codes_stage = if meta_ptrs.is_some() {
+            self.code_predictor.alloc_stage(1, groups * b * 4)?
+        } else {
+            None
+        };
+        let can_async = meta_ptrs.is_some() && codes_stage.is_some();
+
+        let cp_ple_t = Tensor::f32(vec![2 * b, h], cp_ple);
+        let cp_out_ids_t = Tensor::u32(vec![2 * b], cp_out_ids);
+        let cp_pos_t = Tensor::u32(vec![2 * b], cp_pos);
+        let cp_slots_t = Tensor::u32(vec![2 * b], cp_slots);
+
+        let (out0, filled0) = self.code_predictor.launch_step(
+            1,
             &[
-                Tensor::f32(vec![rows, h], ple),
-                Tensor::u32(vec![rows, 1], vec![head_id; rows]),
-                Tensor::u32(vec![rows], pos),
-                Tensor::u32(vec![rows], slots),
+                StepInput::Host(&cp_ple_t),
+                StepInput::Host(&cp_out_ids_t),
+                StepInput::Host(&cp_pos_t),
+                StepInput::Host(&cp_slots_t),
             ],
-            rows,
+            2 * b,
             cp_ctx - 1,
-            segs,
+            b,
             Wants::ALL,
+            !can_async,
         )?;
-        Ok(outs[0].floats()?.to_vec())
+
+        let mut async_codes: Option<(u64, u64)> = None;
+        let mut prev_codes = vec![0u32; b];
+        if let Some((codes_ptr, codes_epoch)) = codes_stage
+            && can_async
+        {
+            let saved: Vec<Rng> = live.iter().map(|&(s, _)| self.slots[s].rng).collect();
+            let p0: Vec<SampleRow> = live
+                .iter()
+                .map(|&(s, _)| {
+                    let st = &mut self.slots[s];
+                    codebook_sample_row(&st.sampling, &mut st.rng)
+                })
+                .collect();
+            if self
+                .code_predictor
+                .sample_rows_into(out0[0], cp_v, &p0, codes_ptr, (0, groups))?
+            {
+                async_codes = Some((codes_ptr, codes_epoch));
+            } else {
+                self.use_device_sampler = false;
+                for (&(s, _), rng) in live.iter().zip(saved) {
+                    self.slots[s].rng = rng;
+                }
+            }
+        }
+        if async_codes.is_none() {
+            let logits0 = self.code_predictor.read_rows(out0[0], b, filled0)?;
+            let ls = logits0.floats()?;
+            for (i, &(slot, _)) in live.iter().enumerate() {
+                let st = &mut self.slots[slot];
+                let c1 = sample_codebook(&ls[i * cp_v..(i + 1) * cp_v], &st.sampling, &mut st.rng);
+                frames[i].push(c1);
+                prev_codes[i] = c1;
+            }
+        }
+
+        if let (Some((codes_ptr, codes_epoch)), Some((pos_base, sl_ptr))) = (async_codes, meta_ptrs)
+        {
+            for g in 1..groups {
+                let code_in = StepInput::DeviceU32 {
+                    addr: codes_ptr + ((g - 1) * b * 4) as u64,
+                };
+                let pos_in = StepInput::DeviceU32 {
+                    addr: pos_base + ((g - 1) * b * 4) as u64,
+                };
+                let sl_in = StepInput::DeviceU32 { addr: sl_ptr };
+                let (out_g, _) = self.code_predictor.launch_step(
+                    1 + g,
+                    &[code_in, pos_in, sl_in],
+                    b,
+                    cp_ctx - 1,
+                    b,
+                    Wants::ALL,
+                    false,
+                )?;
+                let pg: Vec<SampleRow> = live
+                    .iter()
+                    .map(|&(s, _)| {
+                        let st = &mut self.slots[s];
+                        codebook_sample_row(&st.sampling, &mut st.rng)
+                    })
+                    .collect();
+                if !self.code_predictor.sample_rows_into(
+                    out_g[0],
+                    cp_v,
+                    &pg,
+                    codes_ptr + (g * b * 4) as u64,
+                    (g, groups),
+                )? {
+                    return Err("device sampler unavailable mid-code-predictor".into());
+                }
+            }
+            let all = self
+                .code_predictor
+                .read_stage_u32(1, codes_epoch, groups * b)?;
+            for g in 0..groups {
+                for (i, frame) in frames.iter_mut().enumerate().take(b) {
+                    frame.push(all[g * b + i].min(cp_v as u32 - 1));
+                }
+            }
+        } else {
+            let sl_t = Tensor::u32(vec![b], slots_u32);
+            for g in 1..groups {
+                let code_t = Tensor::u32(vec![b], prev_codes.clone());
+                let pos_t = Tensor::u32(vec![b], vec![(g + 1) as u32; b]);
+                let (out_g, filled_g) = self.code_predictor.launch_step(
+                    1 + g,
+                    &[
+                        StepInput::Host(&code_t),
+                        StepInput::Host(&pos_t),
+                        StepInput::Host(&sl_t),
+                    ],
+                    b,
+                    cp_ctx - 1,
+                    b,
+                    Wants::ALL,
+                    true,
+                )?;
+                let logits_g = self.code_predictor.read_rows(out_g[0], b, filled_g)?;
+                let ls = logits_g.floats()?;
+                for (i, &(slot, _)) in live.iter().enumerate() {
+                    let st = &mut self.slots[slot];
+                    let cg =
+                        sample_codebook(&ls[i * cp_v..(i + 1) * cp_v], &st.sampling, &mut st.rng);
+                    frames[i].push(cg);
+                    prev_codes[i] = cg;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Advances all `active_slots` by one 16-codebook frame in batched steps.
@@ -405,7 +696,6 @@ impl Qwen3TtsRunner {
         let groups = self.cfg.code_predictor.groups as usize;
         let h = self.meta.hidden;
         let v = self.meta.talker_vocab;
-        let cp_v = self.cfg.code_predictor.vocab as usize;
 
         let mut results: Vec<(usize, Option<Vec<u32>>)> = Vec::with_capacity(active_slots.len());
         let mut live: Vec<(usize, u32)> = Vec::with_capacity(active_slots.len());
@@ -450,48 +740,12 @@ impl Qwen3TtsRunner {
                 f
             })
             .collect();
+        let c0_embs: Vec<Vec<f32>> = live
+            .iter()
+            .map(|&(_, c0)| self.codec_emb.unpack_row(c0 as usize))
+            .collect();
 
-        // Code Predictor step 0: 2 rows per slot (`[past_hidden, codec_emb[c0]]`).
-        let mut cp_ple = Vec::with_capacity(2 * b * h);
-        let mut cp_pos = Vec::with_capacity(2 * b);
-        let mut cp_slots = Vec::with_capacity(2 * b);
-        let mut c0_embs: Vec<Vec<f32>> = Vec::with_capacity(b);
-        for &(slot, c0) in &live {
-            let c0_vec = self.codec_emb.unpack_row(c0 as usize);
-            cp_ple.extend_from_slice(&self.slots[slot].last_hidden);
-            cp_ple.extend_from_slice(&c0_vec);
-            cp_pos.push(0);
-            cp_pos.push(1);
-            cp_slots.push(slot as u32);
-            cp_slots.push(slot as u32);
-            c0_embs.push(c0_vec);
-        }
-        let logits0 = self.run_cp_step(cp_ple, 2 * b, 0, cp_pos, cp_slots, b)?;
-        for (i, &(slot, _)) in live.iter().enumerate() {
-            let row = 2 * i + 1;
-            let sl = &logits0[row * cp_v..(row + 1) * cp_v];
-            let st = &mut self.slots[slot];
-            let c1 = sample_codebook(sl, &st.sampling, &mut st.rng);
-            frames[i].push(c1);
-        }
-
-        // Code Predictor steps `1..groups`: 1 row per slot.
-        for g in 1..groups {
-            let mut ple = Vec::with_capacity(b * h);
-            let mut slots_u32 = Vec::with_capacity(b);
-            for (i, &(slot, _)) in live.iter().enumerate() {
-                let prev_code = frames[i][g] as usize;
-                ple.extend_from_slice(&self.cp_embs[g - 1].unpack_row(prev_code));
-                slots_u32.push(slot as u32);
-            }
-            let ls = self.run_cp_step(ple, b, g as u32, vec![(g + 1) as u32; b], slots_u32, b)?;
-            for (i, &(slot, _)) in live.iter().enumerate() {
-                let sl = &ls[i * cp_v..(i + 1) * cp_v];
-                let st = &mut self.slots[slot];
-                let cg = sample_codebook(sl, &st.sampling, &mut st.rng);
-                frames[i].push(cg);
-            }
-        }
+        self.run_code_predictor(&live, &c0_embs, &mut frames)?;
 
         // Sum all 16 codebook embeddings plus trailing text or pad.
         let mut t_ple = Vec::with_capacity(b * h);

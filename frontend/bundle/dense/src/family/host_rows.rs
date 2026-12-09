@@ -59,6 +59,14 @@ impl HostRows {
         }
     }
 
+    /// Packed storage form, if row bytes are stored packed.
+    pub(crate) fn packed_form(&self) -> Option<&'static dyn Form> {
+        match self {
+            Self::Packed { form, .. } => Some(*form),
+            Self::Floats { .. } => None,
+        }
+    }
+
     /// Unpacks `row` into a new `f32` vector.
     pub(crate) fn unpack_row(&self, row: usize) -> Vec<f32> {
         match self {
