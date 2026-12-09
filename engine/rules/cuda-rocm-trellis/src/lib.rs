@@ -93,11 +93,13 @@ pub(crate) fn dtr_pre_tile(tree: &Tree, rule: &str, m: usize, n: usize) -> usize
     let wide_cols = tune.prefill_wide_cols();
     let large = tune.prefill_large_rows();
     let groups = tune.prefill_min_groups();
+    let g128 = m.div_ceil(128) * (n / BLOCK);
+    let g64 = m.div_ceil(64) * (n / BLOCK);
+    let tail_lo = tune.prefill_t128_tail_min();
+    let t64_fits = tail_lo > 0 && g128 > tail_lo && g64 <= tune.prefill_t64_wave_max();
     if m <= tile32_max {
         32
-    } else if (m > wide_rows && n >= wide_cols)
-        || (m >= large && m.div_ceil(128) * (n / BLOCK) >= groups)
-    {
+    } else if !t64_fits && ((m > wide_rows && n >= wide_cols) || (m >= large && g128 >= groups)) {
         128
     } else {
         64

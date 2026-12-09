@@ -181,7 +181,7 @@ fn scoped_trellis_knobs() {
     let gm = |t: &Tree| PickedTune::at(&t.knobs, plan_target(t, 512)).group_min_rows();
     for (chip, sm, md, qa, o, rpe, sw, dks, fsk, gmr) in [
         ("sm_120", 128, 128, 6, 2, 8, 0, (8, 16), 0, 32),
-        ("sm_121", 64, 128, 3, 1, 8, 1, (2, 8), 8, 12),
+        ("sm_121", 64, 128, 1, 1, 8, 1, (2, 8), 8, 12),
         ("sm_90", 64, 64, 1, 1, 0, 0, (8, 16), 0, 32),
     ] {
         let t = scoped_tree(&g, 512, chip, &[] as &[&str]);
@@ -232,4 +232,30 @@ fn scoped_trellis_knobs() {
     }
     let lo = scoped_tree(&g, 16, "sm_120", &["picked_trellis:group_min_rows=8"]);
     assert_eq!(gm(&lo), 8);
+    let s121 = scoped_tree(&g, 256, "sm_121", &[] as &[&str]);
+    let s121_off = scoped_tree(
+        &g,
+        256,
+        "sm_121",
+        &["trellis_turned:prefill_t128_tail_min=0"],
+    );
+    for (m, n, k, want_tile, want_sk) in [
+        (192, 4096, 2048, 64, 1),
+        (256, 4096, 2048, 64, 1),
+        (512, 2048, 6144, 64, 1),
+        (192, 6144, 4096, 64, 1),
+        (384, 3072, 6144, 64, 1),
+        (256, 5120, 4096, 128, 1),
+        (128, 6144, 4096, 128, 1),
+        (64, 6144, 4096, 64, 1),
+        (256, 2048, 6144, 128, 3),
+    ] {
+        let tile = resolve_tile(&s121, "trellis_turned", m, n, false).unwrap();
+        let sk = cuda_pre_ks(&s121, "trellis_turned", m, n, k, tile);
+        assert_eq!((tile, sk), (want_tile, want_sk), "m={m} n={n} k={k}");
+    }
+    assert_eq!(
+        resolve_tile(&s121_off, "trellis_turned", 256, 4096, false),
+        Ok(128)
+    );
 }

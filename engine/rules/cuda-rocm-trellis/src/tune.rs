@@ -67,6 +67,8 @@ dtr_knobs! {
     prefill_wide_cols = 2048, knob 128..=65536;
     prefill_large_rows = 128, knob 64..=2048;
     prefill_min_groups = 48, knob 1..=1024;
+    prefill_t128_tail_min = 0, knob 0..=1024;
+    prefill_t64_wave_max = 0, knob 0..=1024;
     min_blocks, knob 1..=16, unset;
     t8_min_blocks, knob 1..=16, unset;
     t16_min_blocks, knob 1..=16, unset;
@@ -76,6 +78,8 @@ dtr_knobs! {
     @chip
     prefill_min_groups = 1, chip "sm_120";
     prefill_min_groups = 16, chip "sm_121";
+    prefill_t128_tail_min = 48, chip "sm_121";
+    prefill_t64_wave_max = 144, chip "sm_121";
     target_small = 96, chip "sm_121";
     target_mid = 96, chip "sm_121";
 }
@@ -94,7 +98,7 @@ tessera_registry::knob_table! {
     mid_base = 64, chip "sm_120";
     target = 384, chip "sm_120";
     cap_t128 = 6, chip "sm_120";
-    max_base = 65, chip "sm_121";
+    max_base = 48, chip "sm_121";
     mid_base = 8, chip "sm_121";
     target = 192, chip "sm_121";
     cap_t128 = 3, chip "sm_121";
