@@ -767,13 +767,15 @@ fn dense_f16_mx8_knob() {
     check_form("trellis_k2_pmul1x_f16", 32, true, true, 20_736);
     check_form("trellis_k2_pmul1x_f16", 64, true, true, 25_600);
     check_form("trellis_k2_pmul1x_f16", 128, true, true, 43_008);
-    check_form("trellis_k3_pmul1x_f16", 64, true, true, 33_792);
-    check_form("trellis_k4_pmul1x_f16", 64, true, true, 33_792);
+    check_form("trellis_k3_pmul1x_f16", 64, true, true, 20_736);
+    check_form("trellis_k4_pmul1x_f16", 64, true, true, 20_736);
+    check_form("trellis_k4_pmul1x_f16", 128, true, true, 34_832);
     check_form("trellis_k2p5_pmul1x_f16", 64, true, false, 49_152);
     check_form("trellis_k4p5_pmul1x_f16", 64, true, false, 28_672);
     check_form("trellis_k2_mul1_f16", 64, true, true, 25_600);
-    check_form("trellis_k3_mul1_f16", 64, true, true, 33_792);
-    check_form("trellis_k4_mul1_f16", 64, true, true, 33_792);
+    check_form("trellis_k3_mul1_f16", 64, true, true, 20_736);
+    check_form("trellis_k4_mul1_f16", 64, true, true, 20_736);
+    check_form("trellis_k4_mul1_f16", 128, true, true, 34_832);
     check_form("trellis_k5_mul1_f16", 32, true, true, 33_280);
     check_form("trellis_k5_mul1_f16", 64, true, true, 20_736);
     check_form("trellis_k5_mul1_f16", 128, true, true, 34_832);
@@ -830,11 +832,11 @@ fn dense_f16_mx8_knob() {
     let cases: &[(u32, Codebook, &[usize])] = &[
         (3, Codebook::Pmul1xF16, &[32, 37]),
         (4, Codebook::Pmul1xF16, &[32, 37]),
-        (6, Codebook::Pmul1xF16, &[32, 37]),
-        (8, Codebook::Pmul1xF16, &[32, 37]),
+        (6, Codebook::Pmul1xF16, &[32, 37, 128]),
+        (8, Codebook::Pmul1xF16, &[32, 37, 128]),
         (4, Codebook::Mul1F16, &[32, 64]),
-        (6, Codebook::Mul1F16, &[32, 64]),
-        (8, Codebook::Mul1F16, &[32, 64]),
+        (6, Codebook::Mul1F16, &[32, 64, 128]),
+        (8, Codebook::Mul1F16, &[32, 64, 128]),
         (10, Codebook::Mul1F16, &[32, 64, 137]),
         (12, Codebook::Mul1F16, &[32, 64, 128, 137]),
     ];

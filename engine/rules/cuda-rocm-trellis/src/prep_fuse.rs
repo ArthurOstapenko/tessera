@@ -1,8 +1,8 @@
 //! Fused CUDA/ROCm trellis prep (norm + multi-output) and direct xpre chains.
 
 use super::{
-    TrellisPreMma, TrellisPrep, TrellisRedEpi, cuda_pre_ks, dense_pick, dtr_needs, dtr_pre_tile,
-    elem, is_k2_form, prefill_defs,
+    DtrTune, TrellisPreMma, TrellisPrep, TrellisRedEpi, cuda_pre_ks, dense_pick, dtr_needs,
+    dtr_pre_tile, elem, is_k2_form, plan_target, prefill_defs,
 };
 use crate::{f32_only, io_defs};
 use tessera_device::cuda_prefixed;
@@ -588,6 +588,7 @@ fn append_trellis_drafts(
     };
     let slot_bits = xslot << EPI_SLOT_SHIFT;
     let mx8 = !cfg.rocm.is_some() && cfg.mx8;
+    let swizzle = DtrTune::at(&tree.knobs, plan_target(tree, m), rule).prefill_swizzle();
     let bits = if cfg.rocm.is_some() { d.bits } else { d.k2 };
     let split = TrellisPreMma {
         m,
@@ -605,6 +606,7 @@ fn append_trellis_drafts(
         mode: slot_bits,
         o_bf16: false,
         rot_out: false,
+        swizzle,
         form: d.form,
     };
     if ks > 1 {

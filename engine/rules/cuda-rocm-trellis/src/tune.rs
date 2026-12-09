@@ -69,6 +69,7 @@ dtr_knobs! {
     prefill_min_groups = 48, knob 1..=1024;
     prefill_t128_tail_min = 0, knob 0..=1024;
     prefill_t64_wave_max = 0, knob 0..=1024;
+    prefill_swizzle = 16, knob 1..=64;
     min_blocks, knob 1..=16, unset;
     t8_min_blocks, knob 1..=16, unset;
     t16_min_blocks, knob 1..=16, unset;
@@ -82,6 +83,7 @@ dtr_knobs! {
     prefill_t64_wave_max = 144, chip "sm_121";
     target_small = 96, chip "sm_121";
     target_mid = 96, chip "sm_121";
+    prefill_swizzle = 8, chip "sm_121";
 }
 
 tessera_registry::knob_table! {

@@ -5,6 +5,9 @@
 using namespace tessera;
 #if defined(TESSERA_CUDA)
 #define DTR_THREADS 256
+#ifndef DTR_PRE_SWIZZLE
+#define DTR_PRE_SWIZZLE 16u
+#endif
 #ifndef DTR_T4_BLK
 #define DTR_T4_BLK 2
 #endif
@@ -209,7 +212,7 @@ static __device__ __forceinline__ void dtr_kloop(
 #if defined(PTR_PREFILL)
         u32 nw[trellis::blk_regs<K2>]; trellis::blk_load_k2<K2, true>(gb, tid, aligned, nw); load_x(btab[0], 0u);
 #else
-        constexpr bool W_DIR = DTR_MX8 && K2 > 8u && NT >= 8u;
+        constexpr bool W_DIR = (WW == 4u);
         if constexpr (!W_DIR) dtr_load_w<K2>(wtiles[0], gb, 0u, aligned, tid, w_pol);
         if constexpr (BS == 2u) load_x(btab[0], 0u, 0u);
 #endif
@@ -256,7 +259,7 @@ static __device__ __forceinline__ void dtr_pre_body(const float* xpre_f, const u
     u32 ob_in = SPLIT ? (blockIdx.x % nblk) : blockIdx.x, p = SPLIT ? (blockIdx.x / nblk) : 0u;
     if (ob_in >= nblk || p >= ks || blockIdx.y >= mb) return;
     u32 ob = ob_in, rblk = blockIdx.y;
-    if constexpr (!SPLIT) matmul::swizzle(nblk, mb, ob_in, blockIdx.y, ob, rblk, 16u);
+    if constexpr (!SPLIT) matmul::swizzle(nblk, mb, ob_in, blockIdx.y, ob, rblk, DTR_PRE_SWIZZLE);
     u32 r0 = rblk * (8u * NT);
     if (r0 >= m) return;
     u32 nr = min(8u * NT, m - r0), active_ti = (nr + 7u) >> 3u;
