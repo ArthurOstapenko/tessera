@@ -9,7 +9,7 @@ use tessera_metal_linear as _;
 
 use common::*;
 use tessera_codegen::trellis::{INPUT_SIDE, alloc_mixed, packed};
-use tessera_gpukit::platform::{Asked, Platform};
+use tessera_gpukit::platform::Platform;
 use tessera_graph::Act;
 use tessera_graph::DimName::{Experts, Ffn, Hidden, Rows, TopK};
 use tessera_interp::{Tensor, run};
@@ -152,24 +152,6 @@ fn apple() -> Platform {
     asked("metal", "apple9")
 }
 
-/// An M5 Max, whose matrix units run tensor ops.
-fn tensor_platform() -> Platform {
-    Platform::new(Asked {
-        backend: "metal",
-        arch: "applegpu_g17s".into(),
-        name: "Apple M5 Max".into(),
-        driver: String::new(),
-        limits: tessera_gpukit::Limits {
-            tensor_ops: true,
-            ..tessera_gpukit::Limits::assumed()
-        },
-        units: 40,
-        bandwidth: 614e9,
-        integrated: true,
-        memory: 0,
-    })
-}
-
 #[test]
 fn mixed_takes_fast_entry() {
     for post in [false, true] {
@@ -217,7 +199,7 @@ fn prefill_takes_mma() {
 fn prefill_takes_tensor_ops() {
     let form = named("trellis_mix_pmcgx").unwrap();
     let pins = Pins::default().pin("codes", form);
-    let device = Device::guess(&host()).on(tensor_platform()).pinned(pins);
+    let device = Device::guess(&host()).on(m5_max()).pinned(pins);
     let classic = device.clone().without(form.suffixed("picked_metal_pf_t"));
     let plan = lower(&picked(true, false), 0, &[(Rows, 256)], &classic).unwrap();
     assert_eq!(entries(&plan), TENSOR);

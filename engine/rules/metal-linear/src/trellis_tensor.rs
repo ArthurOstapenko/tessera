@@ -19,8 +19,22 @@ const SOURCE: &str = concat!(
 /// Rows of one tile, as `TM_TX_ROWS` in the kernel.
 pub(crate) const ROWS: usize = 64;
 const THREADS: usize = 128;
+/// Group memory for dense tensor-op prefill (weights/output union only).
+pub(crate) const DENSE_SMEM: usize = 128 * 72 * 2;
 /// Group memory: shared weights/output union plus row ids.
-const SMEM: usize = 128 * 72 * 2 + ROWS * 4;
+const SMEM: usize = DENSE_SMEM + ROWS * 4;
+
+pub(crate) const TX_THREADS: usize = THREADS;
+
+pub(crate) fn dense_source(book: u32) -> Source {
+    source(match book {
+        0 => "tm_densetx_mcg",
+        1 => "tm_densetx_mul1",
+        3 => "tm_densetx_pmul1xf16",
+        4 => "tm_densetx_pmul1x",
+        _ => "tm_densetx_pmcgx",
+    })
+}
 
 fn source(entry: &'static str) -> Source {
     Source::metal(SOURCE, entry)

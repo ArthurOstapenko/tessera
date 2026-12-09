@@ -531,10 +531,14 @@ kernel void tm_turn_in_pf(
     uint lane = tid & 31u;
     uint row = tg.y * 8u + simd;
     uint blk = tg.x;
-    if (row >= m || blk >= (k >> 7u)) return;
+    if (blk >= (k >> 7u)) return;
     uint col = (blk << 7u) + (lane << 2u);
+    if (row >= m) {
+        if (turned & 2u) out[(ulong(row) * k + col) >> 2u] = half4(0.0h);
+        return;
+    }
     float4 xv = *(device const float4 *)(x + ulong(row) * k + col);
-    if (turned) xv = tm_turn_in(xv, *(device const float4 *)(suh + col), lane);
+    if (turned & 1u) xv = tm_turn_in(xv, *(device const float4 *)(suh + col), lane);
     out[(ulong(row) * k + col) >> 2u] = half4(xv);
 }
 

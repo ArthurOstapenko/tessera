@@ -41,6 +41,24 @@ pub fn m4_pro(msl_bfloat: bool) -> Platform {
     p
 }
 
+/// An Apple M5 Max with Metal 4 tensor ops.
+pub fn m5_max() -> Platform {
+    Platform::new(Asked {
+        backend: "metal",
+        arch: "applegpu_g17s".into(),
+        name: "Apple M5 Max".into(),
+        driver: String::new(),
+        limits: Limits {
+            tensor_ops: true,
+            ..Limits::assumed()
+        },
+        units: 40,
+        bandwidth: 614e9,
+        integrated: true,
+        memory: 0,
+    })
+}
+
 /// A platform named for `arch`, without units or bandwidth.
 pub fn asked(backend: &'static str, arch: &str) -> Platform {
     Platform::new(Asked {
