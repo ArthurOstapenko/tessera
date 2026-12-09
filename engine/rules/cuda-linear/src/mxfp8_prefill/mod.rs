@@ -287,7 +287,7 @@ fn prep_grid(m: usize, k: usize) -> (usize, usize) {
 
 pub fn check_bounds(m: usize, n: usize, k: usize, ks: usize) -> Option<()> {
     let ok = (1..=MAX_M).contains(&m)
-        && (128..=MAX_N).contains(&n)
+        && (16..=MAX_N).contains(&n)
         && (1..=MAX_K).contains(&k)
         && ks > 0
         && ks <= k.div_ceil(128)
@@ -539,7 +539,7 @@ fn pick_site(tree: &Tree, mat: T, big: bool) -> Option<PrefillSite> {
         return None;
     }
     let b = check_mm_base_with(tree, mat, true, false)?.ok()?;
-    if b.x_mx8 || b.form.name() != "mxfp8" || b.n < if big { 256 } else { 128 } {
+    if b.x_mx8 || b.form.name() != "mxfp8" || b.n < if big { 256 } else { 16 } {
         return None;
     }
     let tune = PrefillTune::at(
