@@ -168,6 +168,7 @@ fn propose_pre(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Draf
         counts: [],
         taps: [norm, gate],
         compute: _,
+        body: _,
     } = site;
     let [x, w, z] = reads;
     let f32_form = |form: &dyn Stored| form.name() == F32_FORM.name();

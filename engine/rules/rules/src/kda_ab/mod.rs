@@ -356,6 +356,7 @@ fn match_decay(tree: &Tree, at: T) -> Option<DecayMatch> {
         counts: [],
         taps: [exp],
         compute: _,
+        body: _,
     } = tessera_composites::Named::find(tree, at, &DECAY)?;
     let [x, w_fb, dt_bias, a_log] = reads;
     let out_bf16 = scale
@@ -408,6 +409,7 @@ fn propose_ab(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         counts: [],
         taps: [],
         compute,
+        body: _,
     } = tessera_composites::Named::find(tree, at, &AB)?;
     compute?;
     let rate_bf16 = is_bf16(writable(tree.node(at).form))?;

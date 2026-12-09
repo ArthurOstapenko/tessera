@@ -204,6 +204,7 @@ fn match_site(tree: &Tree, at: T, rocm: bool) -> Option<(NormGateCuda, [T; 3])> 
         counts: [],
         taps: [norm, gate],
         compute: _,
+        body: _,
     } = site;
     let [x, w, z] = reads;
     let len = tree.elements(at);

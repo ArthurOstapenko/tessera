@@ -1,7 +1,8 @@
 //! Pattern matchers for SiTU gate+up and unscaled down+residual sites.
 
 use crate::kit::form_bf16;
-use tessera_graph::{Act, Op, Stage};
+use tessera_composites::{Named, Tap};
+use tessera_graph::{Op, Stage};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{T, Term, Tree};
 
@@ -34,129 +35,70 @@ pub(super) struct DownAddSite {
     pub form: &'static dyn Stored,
 }
 
-/// Matches `cap * tanh(x * inv)` where `cap * inv ~= 1.0`.
-fn match_softcap(tree: &Tree, at: T) -> Option<(T, f32, f32)> {
-    form_bf16(tree.node(at).form)?;
-    let Term::Stage(Stage::Scale(cap)) = tree.node(at).term else {
-        return None;
-    };
-    let tanh_t = *tree.node(at).args.first()?;
-    let &[in_scale] = tree.inner(tanh_t, &Term::Stage(Stage::Act(Act::Tanh)))? else {
-        return None;
-    };
-    form_bf16(tree.node(tanh_t).form)?;
-    form_bf16(tree.node(in_scale).form)?;
-    if tree.root(in_scale) {
-        return None;
+/// `situ` bodies: times half as one scale, then as two.
+pub const SITU_BODIES: [u64; 2] = [0x1bc6_be1c_7e5c_64f4, 0x05d0_5d69_50b7_fe70];
+/// `situ_plain` bodies, in the same order.
+pub const PLAIN_BODIES: [u64; 2] = [0x138c_7df1_0d03_b5b7, 0xdc66_ba9a_cc8b_7a94];
+
+tessera_composites::want! {
+    /// The SiTU gate times a soft-capped up.
+    const SITU = "shared_swiglu_cuda" reads "situ" {
+        inputs: ["x", "gate", "up"],
+        outputs: ["y"],
+        values: ["g_inv", "g_half", "u_inv", "u_cap"],
+        taps: ["gate", "up", "half", "cap"],
+        bodies: [SITU_BODIES[0], SITU_BODIES[1]],
     }
-    let Term::Stage(Stage::Scale(inv)) = tree.node(in_scale).term else {
-        return None;
-    };
-    let ok = cap > 0.0 && cap.is_finite() && inv.is_finite() && (inv * cap - 1.0).abs() <= 1e-5;
-    ok.then(|| (tree.node(in_scale).args[0], inv, cap))
 }
 
-/// Matches `half = (0.5 * beta) * tanh(gate / beta)`.
-fn match_situ_half(tree: &Tree, at: T) -> Option<(T, f32, f32, bool, bool)> {
-    let half_bf16 = form_bf16(tree.node(at).form)?;
-    let Term::Stage(Stage::Scale(s)) = tree.node(at).term else {
-        return None;
-    };
-    let prev = *tree.node(at).args.first()?;
-    if s == 0.5
-        && !tree.root(prev)
-        && let Some((src, inv, cap)) = match_softcap(tree, prev)
-    {
-        return Some((src, inv, cap, true, half_bf16));
+tessera_composites::want! {
+    /// The SiTU gate times an uncapped up.
+    const PLAIN = "shared_swiglu_cuda" reads "situ_plain" {
+        inputs: ["x", "gate", "up"],
+        outputs: ["y"],
+        values: ["g_inv", "g_half"],
+        taps: ["gate", "up", "half"],
+        source: "kimi_k31_plain",
+        bodies: [PLAIN_BODIES[0], PLAIN_BODIES[1]],
     }
-    if !(s > 0.0 && s.is_finite()) {
-        return None;
-    }
-    let &[in_scale] = tree.inner(prev, &Term::Stage(Stage::Act(Act::Tanh)))? else {
-        return None;
-    };
-    form_bf16(tree.node(prev).form)?;
-    form_bf16(tree.node(in_scale).form)?;
-    if tree.root(in_scale) {
-        return None;
-    }
-    let Term::Stage(Stage::Scale(inv)) = tree.node(in_scale).term else {
-        return None;
-    };
-    if !inv.is_finite() || (s * inv - 0.5).abs() > 1e-5 {
-        return None;
-    }
-    Some((tree.node(in_scale).args[0], inv, s, false, half_bf16))
 }
 
-/// Matches `half + half * tanh(0.5 * gate)`.
-fn match_situ_gate(tree: &Tree, at: T) -> Option<(T, f32, f32, bool, bool)> {
-    if tree.root(at) {
-        return None;
-    }
-    let node = tree.node(at);
-    form_bf16(node.form)?;
-    if node.term != Term::Stage(Stage::Add) {
-        return None;
-    }
-    let [a, b] = node.args[..] else {
-        return None;
-    };
-    let mul = Term::Stage(Stage::Mul);
-    let tanh = Term::Stage(Stage::Act(Act::Tanh));
-    for (half, swung) in [(a, b), (b, a)] {
-        let Some(&[m0, m1]) = tree.inner(swung, &mul) else {
-            continue;
-        };
-        if form_bf16(tree.node(swung).form).is_none() {
-            continue;
-        }
-        for (h_arg, t_arg) in [(m0, m1), (m1, m0)] {
-            if h_arg != half {
-                continue;
-            }
-            let Some(&[half_in]) = tree.inner(t_arg, &tanh) else {
-                continue;
-            };
-            if form_bf16(tree.node(t_arg).form).is_none()
-                || form_bf16(tree.node(half_in).form).is_none()
-                || tree.root(half_in)
-            {
-                continue;
-            }
-            let Term::Stage(Stage::Scale(s)) = tree.node(half_in).term else {
-                continue;
-            };
-            if s != 0.5 {
-                continue;
-            }
-            let gate = tree.node(half_in).args[0];
-            if let Some((g2, inv, g_half, split, half_bf16)) = match_situ_half(tree, half)
-                && g2 == gate
-            {
-                return Some((gate, inv, g_half, split, half_bf16));
-            }
-        }
-    }
-    None
+/// One SiTU composite, capped or plain.
+struct Found {
+    ports: [T; 3],
+    /// `g_inv`, `g_half`, `u_inv`, `u_cap`. A plain up has zeros.
+    scales: [f32; 4],
+    /// The `gate`, `up` and `half` taps.
+    taps: [Tap; 3],
+    cap: Option<Tap>,
+    split: bool,
 }
 
-/// Matches softcapped or direct `up` matmul.
-fn match_situ_up(tree: &Tree, at: T) -> Option<(T, f32, f32)> {
-    if tree.root(at) {
-        return None;
+fn find_situ(tree: &Tree, at: T) -> Option<Found> {
+    if let Some(f) = Named::<3, 1, 4, 0, 4>::find(tree, at, &SITU) {
+        let [gate, up, half, cap] = f.taps;
+        return Some(Found {
+            ports: f.inputs,
+            scales: f.values,
+            taps: [gate, up, half],
+            cap: Some(cap),
+            split: f.body == SITU_BODIES[1],
+        });
     }
-    let node = tree.node(at);
-    form_bf16(node.form)?;
-    if node.term == Term::Op(Op::Matmul) {
-        return Some((at, 0.0, 0.0));
-    }
-    let (up_mat, inv, cap) = match_softcap(tree, at)?;
-    if tree.root(up_mat) || tree.node(up_mat).term != Term::Op(Op::Matmul) {
-        return None;
-    }
-    form_bf16(tree.node(up_mat).form)?;
-    Some((up_mat, inv, cap))
+    let f = Named::<3, 1, 2, 0, 3>::find(tree, at, &PLAIN)?;
+    let [g_inv, g_half] = f.values;
+    Some(Found {
+        ports: f.inputs,
+        scales: [g_inv, g_half, 0.0, 0.0],
+        taps: f.taps,
+        cap: None,
+        split: f.body == PLAIN_BODIES[1],
+    })
+}
+
+/// `out * inv` is `want`, with a positive finite `out`.
+fn paired(inv: f32, out: f32, want: f32) -> bool {
+    out > 0.0 && out.is_finite() && inv.is_finite() && (inv * out - want).abs() <= 1e-5
 }
 
 pub(super) struct DualMats {
@@ -167,8 +109,6 @@ pub(super) struct DualMats {
     pub k: usize,
     pub kind: WeightKind,
     pub x_bf16: bool,
-    pub gate_bf16: bool,
-    pub up_bf16: bool,
     pub form: &'static dyn Stored,
 }
 
@@ -179,8 +119,8 @@ pub(super) fn match_dual_mats(tree: &Tree, gate_t: T, up_t: T) -> Option<DualMat
     if g_node.term != Term::Op(Op::Matmul) || u_node.term != Term::Op(Op::Matmul) {
         return None;
     }
-    let gate_bf16 = form_bf16(g_node.form)?;
-    let up_bf16 = form_bf16(u_node.form)?;
+    form_bf16(g_node.form)?;
+    form_bf16(u_node.form)?;
     let [x_g, w_gate] = g_node.args[..] else {
         return None;
     };
@@ -208,78 +148,60 @@ pub(super) fn match_dual_mats(tree: &Tree, gate_t: T, up_t: T) -> Option<DualMat
         k,
         kind,
         x_bf16,
-        gate_bf16,
-        up_bf16,
         form: wg_node.form,
     })
 }
 
-/// Matches fused SiTU `gate` + `up` site at `at`.
+/// The SiTU composite that ends at `at`.
 pub(super) fn match_situ(tree: &Tree, at: T, max_rows: usize) -> Option<SituSite> {
-    let node = tree.node(at);
-    if node.term != Term::Stage(Stage::Mul) {
-        return None;
-    }
-    let y_bf16 = form_bf16(node.form)?;
-    let [a, b] = node.args[..] else {
+    let found = find_situ(tree, at)?;
+    let [x, w_gate, w_up] = found.ports;
+    let [g_inv, g_half, u_inv, u_cap] = found.scales;
+    let y_bf16 = form_bf16(tree.node(at).form)?;
+    let x_bf16 = form_bf16(tree.node(x).form)?;
+    let [gate_bf16, up_bf16, half_bf16] = found.taps.map(|t| form_bf16(t.form));
+    let cap_bf16 = match &found.cap {
+        Some(cap) => paired(u_inv, u_cap, 1.0).then(|| form_bf16(cap.form))??,
+        None => false,
+    };
+    paired(g_inv, g_half, if found.split { 1.0 } else { 0.5 }).then_some(())?;
+    let (wg_node, wu_node) = (tree.node(w_gate), tree.node(w_up));
+    let [n, k] = wg_node.shape[..] else {
         return None;
     };
-    if a == b {
+    let same = wu_node.shape == wg_node.shape && wg_node.form.name() == wu_node.form.name();
+    (same && tree.leaf(w_gate) && tree.leaf(w_up)).then_some(())?;
+    let kind = WeightKind::from_form(wg_node.form)?;
+    let x_elems = tree.elements(x);
+    let shaped = tree.node(x).shape.last() == Some(&k) && tree.node(at).shape.last() == Some(&n);
+    (shaped && k != 0 && x_elems.is_multiple_of(k)).then_some(())?;
+    let m = x_elems / k;
+    if m == 0 || m > max_rows.min(MAX_SITU_M) || tree.elements(at) != m * n {
         return None;
     }
-    let cap_m = max_rows.min(MAX_SITU_M);
-    for (g_branch, u_branch) in [(a, b), (b, a)] {
-        let Some((gate_t, g_inv, g_half, split_half, half_bf16)) = match_situ_gate(tree, g_branch)
-        else {
-            continue;
-        };
-        let Some((up_t, u_inv, u_cap)) = match_situ_up(tree, u_branch) else {
-            continue;
-        };
-        let Some(dm) = match_dual_mats(tree, gate_t, up_t) else {
-            continue;
-        };
-        if tree.node(dm.x).shape.last() != Some(&dm.k) || node.shape.last() != Some(&dm.n) {
-            continue;
-        }
-        let x_elems = tree.elements(dm.x);
-        if dm.k == 0 || !x_elems.is_multiple_of(dm.k) {
-            continue;
-        }
-        let m = x_elems / dm.k;
-        if m == 0 || m > cap_m || tree.elements(at) != m * dm.n {
-            continue;
-        }
-        check_situ_bounds(dm.kind, m, dm.n, dm.k)?;
-        let up_cap_bf16 =
-            u_cap > 0.0 && g_branch == a && form_bf16(tree.node(u_branch).form) == Some(true);
-        let gate_out_bf16 =
-            u_cap > 0.0 && u_branch == a && form_bf16(tree.node(g_branch).form) == Some(true);
-        let io_flags = u32::from(dm.x_bf16)
-            | (u32::from(y_bf16) << 1)
-            | (u32::from(dm.gate_bf16) << 2)
-            | (u32::from(dm.up_bf16) << 3)
-            | (u32::from(half_bf16) << 4)
-            | (u32::from(split_half) << 5)
-            | (u32::from(up_cap_bf16) << 6)
-            | (u32::from(gate_out_bf16) << 7);
-        return Some(SituSite {
-            x: dm.x,
-            w_gate: dm.w_gate,
-            w_up: dm.w_up,
-            m,
-            n: dm.n,
-            k: dm.k,
-            kind: dm.kind,
-            io_flags,
-            g_inv,
-            g_half,
-            u_inv,
-            u_cap,
-            form: dm.form,
-        });
-    }
-    None
+    check_situ_bounds(kind, m, n, k)?;
+    let io_flags = u32::from(x_bf16)
+        | (u32::from(y_bf16) << 1)
+        | (u32::from(gate_bf16?) << 2)
+        | (u32::from(up_bf16?) << 3)
+        | (u32::from(half_bf16?) << 4)
+        | (u32::from(found.split) << 5)
+        | (u32::from(cap_bf16) << 6);
+    Some(SituSite {
+        x,
+        w_gate,
+        w_up,
+        m,
+        n,
+        k,
+        kind,
+        io_flags,
+        g_inv,
+        g_half,
+        u_inv,
+        u_cap,
+        form: wg_node.form,
+    })
 }
 
 /// Matches unscaled single-row SiTU-fed `Add(Matmul, residual)` choices at `at`.

@@ -79,7 +79,7 @@ macro_rules! want {
             $(counts: [$($count:literal),* $(,)?],)?
             $(taps: [$($tap:literal),* $(,)?],)?
             $(source: $source:literal,)?
-            bodies: [$($body:literal),* $(,)?] $(,)?
+            bodies: [$($body:expr),* $(,)?] $(,)?
         }
     ) => {
         $(#[$meta])*
@@ -92,11 +92,7 @@ macro_rules! want {
             counts: &[$($($count),*)?],
             taps: &[$($($tap),*)?],
             bodies: &[$($body),*],
-            source: {
-                let source: Option<&'static str> = None;
-                $(let source = Some($source);)?
-                source
-            },
+            source: [$(Some($source),)? None][0],
         };
         const _: () = {
             $crate::scatter! {
@@ -144,6 +140,8 @@ pub struct Named<const I: usize, const O: usize, const V: usize, const C: usize,
     pub taps: [Tap; P],
     /// The precision all its nodes share, if one.
     pub compute: Option<Compute>,
+    /// The listed body hash it has.
+    pub body: u64,
 }
 
 fn place(want: &Want, kind: &str, declared: &[String], name: &str) -> usize {
@@ -203,6 +201,7 @@ impl<const I: usize, const O: usize, const V: usize, const C: usize, const P: us
             counts: sized(want, "counts", counts),
             taps: sized(want, "taps", taps),
             compute: compute_in(tree, region),
+            body: named.body,
         })
     }
 }

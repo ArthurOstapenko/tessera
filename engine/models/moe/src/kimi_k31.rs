@@ -221,27 +221,66 @@ pub struct GatedMla {
     pub o: Linear,
 }
 
-pub(crate) fn situ_join(gate: Tensor, up: Tensor, beta: f32, linear_beta: f32) -> Tensor {
-    // Rewrite sigmoid via tanh so zero maps to zero.
-    let half = gate.scale(1.0 / beta).act(Act::Tanh).scale(0.5 * beta);
-    let g = half.add(&half.mul(&gate.scale(0.5).act(Act::Tanh)));
-    let u = if linear_beta > 0.0 {
-        up.scale(1.0 / linear_beta)
-            .act(Act::Tanh)
-            .scale(linear_beta)
-    } else {
-        up
-    };
-    g.mul(&u)
+/// The SiTU product and the inside nodes its composite marks.
+struct Situ {
+    y: Tensor,
+    g_inv: Tensor,
+    half: Tensor,
+    cap: Option<[Tensor; 2]>,
 }
 
-pub(crate) fn eval_situ<D: Dense>(
-    mlp: &Swiglu<D>,
+fn situ_parts(gate: &Tensor, up: &Tensor, beta: f32, linear_beta: f32) -> Situ {
+    // Rewrite sigmoid via tanh so zero maps to zero.
+    let g_inv = gate.scale(1.0 / beta);
+    let half = g_inv.act(Act::Tanh).scale(0.5 * beta);
+    let g = half.add(&half.mul(&gate.scale(0.5).act(Act::Tanh)));
+    let cap = (linear_beta > 0.0).then(|| {
+        let u_inv = up.scale(1.0 / linear_beta);
+        let u = u_inv.act(Act::Tanh).scale(linear_beta);
+        [u_inv, u]
+    });
+    let y = g.mul(cap.as_ref().map_or(up, |[_, u]| u));
+    Situ {
+        y,
+        g_inv,
+        half,
+        cap,
+    }
+}
+
+pub(crate) fn situ_join(gate: Tensor, up: Tensor, beta: f32, linear_beta: f32) -> Tensor {
+    situ_parts(&gate, &up, beta, linear_beta).y
+}
+
+/// The SiTU MLP, with gate and up as one composite.
+pub(crate) fn eval_situ(
+    m: &Model,
+    mlp: &Swiglu,
     h: &Tensor,
     beta: f32,
     linear_beta: f32,
 ) -> Tensor {
-    let inner = situ_join(mlp.gate.apply(h), mlp.up.apply(h), beta, linear_beta);
+    let name = if linear_beta > 0.0 {
+        "situ"
+    } else {
+        "situ_plain"
+    };
+    let ports = [
+        ("x", h),
+        ("gate", mlp.gate.stored()),
+        ("up", mlp.up.stored()),
+    ];
+    let [inner] = m.tapped(name, &ports, ["y"], || {
+        let (gate, up) = (h.matmul(&mlp.gate), h.matmul(&mlp.up));
+        let s = situ_parts(&gate, &up, beta, linear_beta);
+        let mut values = vec![("g_inv", s.g_inv), ("g_half", s.half.clone())];
+        let mut taps = vec![("gate", gate), ("up", up), ("half", s.half)];
+        if let Some([u_inv, u]) = s.cap {
+            values.extend([("u_inv", u_inv), ("u_cap", u.clone())]);
+            taps.push(("cap", u));
+        }
+        ([s.y], values, taps)
+    });
     mlp.down.apply(&inner)
 }
 
@@ -286,7 +325,13 @@ impl<E: ExpertSet> Routed for MoeOf<E> {
             .0
             .rms_norm(&self.routed_norm, c.eps)
             .matmul(&self.up_proj);
-        routed.add(&eval_situ(&self.shared, h, c.situ_beta, c.situ_linear_beta))
+        routed.add(&eval_situ(
+            m,
+            &self.shared,
+            h,
+            c.situ_beta,
+            c.situ_linear_beta,
+        ))
     }
 }
 
@@ -650,7 +695,7 @@ impl Pass<'_> {
                     );
                     let [y_ffn] = match &layer.ffn {
                         FfnBlock::Dense(mlp) => m.composite(Composite::Mlp, || {
-                            [eval_situ(mlp, &x_ffn, c.situ_beta, c.situ_linear_beta)]
+                            [eval_situ(m, mlp, &x_ffn, c.situ_beta, c.situ_linear_beta)]
                         }),
                         FfnBlock::Moe(moe) => {
                             m.composite(Composite::Moe, || [moe.apply(m, c, &x_ffn)])

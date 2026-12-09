@@ -3,7 +3,7 @@
 mod common;
 
 use common::{exec, live_runs, step_entry, step_text, to_f32, typed};
-use tessera_cuda_kernels as _;
+use tessera_cuda_kernels::{PLAIN_BODIES, SITU_BODIES};
 use tessera_gpukit::backend::Backend;
 use tessera_graph::DimName::Rows;
 use tessera_graph::{Act, DType, Dim, DimExpr, EntryKind, Graph, PathSeg, TensorType};
@@ -30,32 +30,54 @@ fn situ_inner(
     dims: [u64; 2],
     beta: f32,
     lb: f32,
-    split: bool,
+    [split, named]: [bool; 2],
     dt: DType,
 ) -> (tessera_trace::Tensor, tessera_trace::Tensor) {
     let [k, n] = dims;
     let w_ty = TensorType::new(vec![n.into(), k.into()], dt);
     let wg = Linear::of(m.weight(&[PathSeg::Field("wg".into())], w_ty.clone()));
     let wu = Linear::of(m.weight(&[PathSeg::Field("wu".into())], w_ty));
-    let (gate, up) = (x.matmul(&wg), x.matmul(&wu));
-    let half = if split {
-        gate.scale(1.0 / beta).act(Act::Tanh).scale(beta).scale(0.5)
-    } else {
-        gate.scale(1.0 / beta).act(Act::Tanh).scale(0.5 * beta)
+    let name = if lb > 0.0 { "situ" } else { "situ_plain" };
+    let ports = [("x", x), ("gate", wg.stored()), ("up", wu.stored())];
+    let mut gate_out = None;
+    let mut body = || {
+        let (gate, up) = (x.matmul(&wg), x.matmul(&wu));
+        let g_inv = gate.scale(1.0 / beta);
+        let (g_half, half) = if split {
+            let full = g_inv.act(Act::Tanh).scale(beta);
+            (full.clone(), full.scale(0.5))
+        } else {
+            let half = g_inv.act(Act::Tanh).scale(0.5 * beta);
+            (half.clone(), half)
+        };
+        let g = half.add(&half.mul(&gate.scale(0.5).act(Act::Tanh)));
+        let mut values = vec![("g_inv", g_inv), ("g_half", g_half)];
+        let mut taps = vec![("gate", gate.clone()), ("up", up.clone()), ("half", half)];
+        let u = if lb > 0.0 {
+            let u_inv = up.scale(1.0 / lb);
+            let u = u_inv.act(Act::Tanh).scale(lb);
+            values.extend([("u_inv", u_inv), ("u_cap", u.clone())]);
+            taps.push(("cap", u.clone()));
+            u
+        } else {
+            up
+        };
+        gate_out = Some(gate);
+        ([g.mul(&u)], values, taps)
     };
-    let g = half.add(&half.mul(&gate.scale(0.5).act(Act::Tanh)));
-    let u = if lb > 0.0 {
-        up.scale(1.0 / lb).act(Act::Tanh).scale(lb)
+    // An exposed gate leaves the site unnamed.
+    let [y] = if named {
+        m.tapped(name, &ports, ["y"], body)
     } else {
-        up
+        body().0
     };
-    (g.mul(&u), gate)
+    (y, gate_out.unwrap())
 }
 
 fn situ_graph(k: u64, n: u64, beta: f32, lb: f32, split: bool, expose: bool, dt: DType) -> Graph {
     let m = Model::new(vec![Dim::bounded(Rows, 16)]);
     let [x] = m.entry(EntryKind::Forward, [port(vec![Rows.into(), k.into()], dt)]);
-    let (out, gate) = situ_inner(&m, &x, [k, n], beta, lb, split, dt);
+    let (out, gate) = situ_inner(&m, &x, [k, n], beta, lb, [split, !expose], dt);
     if expose {
         m.finish([(Role::Logits, &out), (Role::Logits, &gate)])
     } else {
@@ -68,7 +90,7 @@ fn down_add_graph(k: u64, n: u64, dt: DType) -> Graph {
     let ph = port(vec![Rows.into(), 32u64.into()], dt);
     let pr = port(vec![Rows.into(), n.into()], dt);
     let [h, res] = m.entry(EntryKind::Forward, [ph, pr]);
-    let (inner, _) = situ_inner(&m, &h, [32, k], 1.0, 0.0, false, dt);
+    let (inner, _) = situ_inner(&m, &h, [32, k], 1.0, 0.0, [false, true], dt);
     let w_ty = TensorType::new(vec![n.into(), k.into()], dt);
     let w = Linear::of(m.weight(&[PathSeg::Field("wd".into())], w_ty));
     m.finish([(Role::Logits, &res.add(&inner.matmul(&w)))])
@@ -178,6 +200,7 @@ fn situ_parity() {
         (2, 64, 512, 1.0, 0.0, false),
         (3, 33, 512, 1.0, 25.0, true),
         (5, 33, 512, 4.0, 0.0, false),
+        (3, 33, 576, 4.0, 0.0, true),
         (8, 33, 512, 4.0, 25.0, false),
     ];
     for name in ["mxfp8", "bf16", "int4_g32"] {
@@ -293,4 +316,16 @@ fn down_add_parity() {
     ];
     let got = exec(lower(&g, 0, &[(Rows, 1)], &dev).unwrap(), &ws, &ins, &s);
     assert_eq!(to_f32(&got[0])[0], 0.0, "down_add bf16 mid round");
+}
+
+/// Each listed body has a graph in this file.
+#[test]
+fn situ_bodies() {
+    for (lb, bodies) in [(25.0, SITU_BODIES), (0.0, PLAIN_BODIES)] {
+        for (split, want) in [false, true].into_iter().zip(bodies) {
+            let g = situ_graph(512, 33, 4.0, lb, split, false, DType::F32);
+            let named = g.regions.iter().find_map(|r| r.named.as_ref()).unwrap();
+            assert_eq!(named.body, want, "linear beta {lb}, split {split}");
+        }
+    }
 }

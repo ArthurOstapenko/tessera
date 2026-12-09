@@ -49,7 +49,7 @@ pub enum FfnBlock<R: Routed> {
 impl<R: Routed> FfnBlock<R> {
     pub(super) fn apply(&self, m: &Model, c: &Config, h: &Tensor) -> Tensor {
         match self {
-            Self::Dense(mlp) => eval_situ(mlp, h, c.situ_beta, c.situ_linear_beta),
+            Self::Dense(mlp) => eval_situ(m, mlp, h, c.situ_beta, c.situ_linear_beta),
             Self::Moe(moe) => moe.apply(m, c, h),
         }
     }
@@ -81,6 +81,12 @@ impl<E: ExpertSet> Routed for MoeOf<E> {
             .0
             .rms_norm(&self.routed_norm, c.eps)
             .matmul(&self.up_proj);
-        routed.add(&eval_situ(&self.shared, h, c.situ_beta, c.situ_linear_beta))
+        routed.add(&eval_situ(
+            m,
+            &self.shared,
+            h,
+            c.situ_beta,
+            c.situ_linear_beta,
+        ))
     }
 }

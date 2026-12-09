@@ -12,6 +12,8 @@ use tessera_lower::{
 
 mod site;
 
+pub use site::{PLAIN_BODIES, SITU_BODIES};
+
 const WARPS: usize = 2;
 const THREADS: usize = WARPS * 32;
 const WIDE_WARPS: usize = 4;

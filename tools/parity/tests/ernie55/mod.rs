@@ -9,7 +9,7 @@ use tessera_models::ernie55::{
 };
 use tessera_parity::{Spec, Stepper, interpreted, suite};
 use tessera_testkit::{cosine_f32, max_abs_diff};
-use tessera_trace::Composite::{Attention, Layer, Mlp, Model, Moe as MoeRegion};
+use tessera_trace::Composite::{Attention, Layer, Mlp, Model, Moe as MoeRegion, Named};
 use tessera_trace::{Graph, PathSeg};
 
 fn small() -> Graph {
@@ -36,6 +36,7 @@ const SPEC: Spec = Spec {
         (MoeRegion, 42),
         (Layer, 43),
         (Model, 1),
+        (Named, 43),
     ],
     stepper: Some(STEPPER),
     small: Some(small),

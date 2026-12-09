@@ -257,6 +257,7 @@ fn check_named(tree: &Tree, at: T, want: &Want, rocm: bool) -> Option<Vec<Draft>
         counts: [],
         taps: [],
         compute,
+        body: _,
     } = Named::find(tree, at, want)?;
     let &hidden = tree.node(mix).shape.last()?;
     if !tree.leaf(w) || tree.node(w).form.name() != BF16_FORM.name() {
