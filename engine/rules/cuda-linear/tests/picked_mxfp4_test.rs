@@ -30,22 +30,25 @@ fn cuda_platform(arch: &str, name: &str, units: usize, bw: f64) -> Platform {
     cuda_sized(arch, name, units, bw, None)
 }
 
-fn mxfp4_dev(plat: &Platform, bf16: bool, compute: Compute) -> Device {
+/// MXFP4 `w`, `up` and `down` with BF16 or F32 activations.
+fn mx4_pins(bf16: bool) -> Pins {
     let mx4 = named("mxfp4").expect("mxfp4 form");
     let form = if bf16 { BF16_FORM } else { F32_FORM };
     let pins = Pins::default()
         .pin("w", mx4)
         .pin("up", mx4)
-        .pin("down", mx4)
-        .activations(form)
-        .outputs(form);
+        .pin("down", mx4);
+    pins.activations(form).outputs(form)
+}
+
+fn mxfp4_dev(plat: &Platform, bf16: bool, compute: Compute) -> Device {
     Device::default()
         .on(plat.clone())
-        .pinned(pins)
+        .pinned(mx4_pins(bf16))
         .with_compute(compute)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct PickSpec {
     experts: u64,
     top_k: u64,
@@ -477,10 +480,7 @@ fn run_cuda_picked(
     ids: &[u32],
     want_entry: &str,
 ) -> Vec<f32> {
-    let mx4 = named("mxfp4").expect("mxfp4 form");
-    let act = if s.bf16 { BF16_FORM } else { F32_FORM };
-    let mut dev =
-        Device::guess(settings).pinned(Pins::default().pin("w", mx4).activations(act).outputs(act));
+    let mut dev = Device::guess(settings).pinned(mx4_pins(s.bf16));
     if let Some((ranks, r)) = rank {
         dev = dev.ranked(vec![0; ranks]).as_rank(r);
     }
@@ -523,42 +523,22 @@ fn picked_mxfp4_cuda_parity() {
     let e4 = |r| Some((4usize, r));
     // Bitmask for .fl(): 1=bf16, 2=relu2, 4=ep, 8=no-repeat.
     let cases = [
-        ("wide_k32", p(8, 4, 67, 32).sl(80, 7), 2, None, 0, WIDE),
-        (
-            "wide_k1056",
-            p(8, 4, 131, 1056).sl(140, 5).fl(3),
-            2,
-            None,
-            0,
-            WIDE,
-        ),
-        ("wide_k1536", p(16, 4, 300, 1536).fl(8), 2, None, 0, WIDE),
-        ("wide_ep_oob", p(32, 4, 512, 2048).fl(7), 2, e4(2), 2, WIDE),
-        ("wide_ep_mix", p(32, 4, 512, 2048).fl(14), 2, e4(1), 1, WIDE),
-        (
-            "nar4_k2080",
-            p(32, 4, 64, 2080).sl(72, 4).fl(6),
-            2,
-            e4(2),
-            1,
-            NAR4,
-        ),
-        ("nar8_k4096", p(8, 4, 64, 4096).fl(1), 2, None, 0, NAR8),
-        (
-            "grp4_k1536",
-            p(12, 4, 131, 1536).sl(144, 5).fl(2),
-            16,
-            None,
-            0,
-            GRP4,
-        ),
-        ("grp4_k1056", p(16, 4, 256, 1056).fl(9), 12, None, 0, GRP4),
-        ("grp4_ep_mix", p(64, 4, 260, 2048).fl(7), 16, e4(1), 1, GRP4),
-        ("grp4_ep_oob", p(64, 4, 256, 2048).fl(12), 8, e4(3), 2, GRP4),
-        ("grp4_1100", p(1100, 4, 32, 64), 8, None, 0, GRP4),
+        (p(8, 4, 67, 32).sl(80, 7), 2, None, 0, WIDE),
+        (p(8, 4, 131, 1056).sl(140, 5).fl(3), 2, None, 0, WIDE),
+        (p(16, 4, 300, 1536).fl(8), 2, None, 0, WIDE),
+        (p(32, 4, 512, 2048).fl(7), 2, e4(2), 2, WIDE),
+        (p(32, 4, 512, 2048).fl(14), 2, e4(1), 1, WIDE),
+        (p(32, 4, 64, 2080).sl(72, 4).fl(6), 2, e4(2), 1, NAR4),
+        (p(8, 4, 64, 4096).fl(1), 2, None, 0, NAR8),
+        (p(12, 4, 131, 1536).sl(144, 5).fl(2), 16, None, 0, GRP4),
+        (p(16, 4, 256, 1056).fl(9), 12, None, 0, GRP4),
+        (p(64, 4, 260, 2048).fl(7), 16, e4(1), 1, GRP4),
+        (p(64, 4, 256, 2048).fl(12), 8, e4(3), 2, GRP4),
+        (p(1100, 4, 32, 64), 8, None, 0, GRP4),
     ];
 
-    for (ci, &(name, s, tok_rows, ep, oob_mode, want_entry)) in cases.iter().enumerate() {
+    for (ci, &(s, tok_rows, ep, oob_mode, want_entry)) in cases.iter().enumerate() {
+        let name = format!("{want_entry} {s:?} tok={tok_rows} ep={ep:?} oob={oob_mode}");
         let rows = tok_rows * s.top_k as usize;
         let x_rows = if s.repeat { tok_rows } else { rows };
         let (first, local_count) = ep.map_or((0, s.experts as usize), |(ranks, r)| {
@@ -646,13 +626,7 @@ fn picked_mxfp4_cuda_parity() {
             &[x_ref, ids_t.clone()],
         );
 
-        let dev = Device::guess(&settings).pinned(
-            Pins::default()
-                .pin("up", mx4)
-                .pin("down", mx4)
-                .activations(act)
-                .outputs(act),
-        );
+        let dev = Device::guess(&settings).pinned(mx4_pins(bf16));
         let plan = lower(&g_dev, 0, &[(Rows, tok_rows as u64)], &dev).expect("lower");
         let x_in = act_in(vec![tok_rows, 512], &x_rt, bf16);
         let got = gpu_out(plan, &settings, &[&w_up, &w_dn], &[x_in, ids_t]);

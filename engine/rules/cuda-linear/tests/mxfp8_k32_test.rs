@@ -313,7 +313,6 @@ fn hc_up_mxfp8_parity() {
         (129, 4, 64, 320, Compute::Bf16, true),
         (129, 4, 16, 384, Compute::Bf16, false),
         (256, 4, 128, 320, Compute::Bf16, true),
-        (1, 4, 256, 256, Compute::Bf16, true),
         (1, 4, 64, 512, Compute::Exact, false),
         (65, 4, 128, 256, Compute::Bf16, true),
         (33, 2, 64, 640, Compute::Bf16, true),

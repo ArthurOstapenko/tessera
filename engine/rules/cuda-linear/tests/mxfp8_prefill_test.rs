@@ -31,18 +31,6 @@ fn gb10() -> Platform {
     cuda_gb10("sm_121")
 }
 
-fn port(dims: Vec<DimExpr>, dtype: DType) -> Port {
-    Port {
-        role: Role::Logits,
-        ty: TensorType::new(dims, dtype),
-    }
-}
-
-fn weight(m: &Model, name: &str, n: u64, k: u64, dtype: DType) -> Linear {
-    let ty = TensorType::new(vec![n.into(), k.into()], dtype);
-    Linear::of(m.weight(&[PathSeg::Field(name.into())], ty))
-}
-
 fn pins_mx8(act: &'static dyn Stored, out: &'static dyn Stored) -> Pins {
     let mx8 = named("mxfp8").expect("mxfp8 form");
     let mut pins = Pins::all(act).pin("w", mx8);
@@ -80,13 +68,8 @@ fn count(ns: &[&str], k: &str) -> usize {
 }
 
 fn mm_graph(n: u64, k: u64, with_add: bool, dtype: DType) -> Graph {
-    lin_graph(
-        8192,
-        n,
-        k,
-        dtype,
-        if with_add { Epi::Add } else { Epi::Plain },
-    )
+    let epi = if with_add { Epi::Add } else { Epi::Plain };
+    lin_graph(8192, n, k, dtype, epi)
 }
 
 fn sigmoid_mul_graph(n: u64, k: u64) -> Graph {
@@ -95,24 +78,25 @@ fn sigmoid_mul_graph(n: u64, k: u64) -> Graph {
 
 fn multi_graph(k: u64, ns: &[(&str, u64)], dtype: DType, reshape: bool) -> Graph {
     let (m, rows): (_, DimExpr) = (Model::new(vec![Dim::bounded(Rows, 4096)]), Rows.into());
-    let ws: Vec<_> = ns
-        .iter()
-        .map(|&(nm, n)| weight(&m, nm, n, k, dtype))
-        .collect();
-    let p = port(vec![rows.clone(), k.into()], dtype);
-    let [x] = m.entry(EntryKind::Forward, [p]);
-    let ys: Vec<_> = ws.iter().map(|w| x.matmul(w)).collect();
-    let outs: Vec<_> = ys
-        .iter()
-        .zip(ns)
-        .map(|(y, &(_, n))| {
-            if reshape {
-                y.reshape(vec![rows.clone(), 1u64.into(), n.into()])
-            } else {
-                y.clone()
-            }
-        })
-        .collect();
+    let mut ws = Vec::new();
+    for &(nm, n) in ns {
+        let ty = TensorType::new(vec![n.into(), k.into()], dtype);
+        ws.push(Linear::of(m.weight(&[PathSeg::Field(nm.into())], ty)));
+    }
+    let ty = TensorType::new(vec![rows.clone(), k.into()], dtype);
+    let [x] = m.entry(
+        EntryKind::Forward,
+        [Port {
+            role: Role::Logits,
+            ty,
+        }],
+    );
+    let mut outs: Vec<_> = ws.iter().map(|w| x.matmul(w)).collect();
+    if reshape {
+        for (y, &(_, n)) in outs.iter_mut().zip(ns) {
+            *y = y.reshape(vec![rows.clone(), 1u64.into(), n.into()]);
+        }
+    }
     match outs.as_slice() {
         [a, b] => m.finish([(Role::Logits, a), (Role::Logits, b)]),
         [a, b, c] => m.finish([(Role::Logits, a), (Role::Logits, b), (Role::Logits, c)]),
@@ -130,25 +114,35 @@ fn multi_dev(ws: &[&str]) -> Device {
 }
 
 #[test]
-fn mxfp8_256x128_gb10() {
-    let shapes = [
-        (2048u64, 2048u64, 8192u64),
-        (1536, 2048, 8192),
-        (2048, 8192, 2048),
-        (1536, 8192, 2048),
-        (2048, 8192, 8192),
-        (1536, 8192, 8192),
-        (2048, 8192, 32768),
+fn mxfp8_prefill_gb10() {
+    // (m, n, k, split-K count). Zero wants the direct kernel.
+    let cases = [
+        (2048u64, 2048u64, 8192u64, 0usize),
+        (1536, 2048, 8192, 0),
+        (2048, 8192, 2048, 0),
+        (1536, 8192, 2048, 0),
+        (2048, 8192, 8192, 0),
+        (1536, 8192, 8192, 0),
+        (2048, 8192, 32768, 0),
+        (2048, 256, 8192, 3),
+        (1536, 256, 8192, 4),
+        (512, 256, 8192, 8),
     ];
     for (act, dt, adds) in [
         (F32_FORM, DType::F32, &[false, true][..]),
         (BF16_FORM, DType::Bf16, &[false][..]),
     ] {
         let dev = gb10_dev(act, act);
-        for &(m, n, k) in &shapes {
+        for &(m, n, k, ks) in &cases {
             for &add in adds {
                 let g = mm_graph(n, k, add, dt);
                 let p = low(&g, m, &dev);
+                if ks > 0 {
+                    assert_eq!(names(&p), vec!["cuda_mm_mxfp8_128_sk", KRED]);
+                    let want = ((n as usize / 128) * ks, (m as usize).div_ceil(128));
+                    assert_eq!(p.steps[0].kernel.shape(), Some(Shape::grid(want, 256)));
+                    continue;
+                }
                 let want = if k >= 32768 { K256 } else { K128 };
                 assert_eq!(
                     names(&p),
@@ -162,64 +156,6 @@ fn mxfp8_256x128_gb10() {
 }
 
 #[test]
-fn mxfp8_128_sk_gb10() {
-    let cases = [
-        (2048u64, 256u64, 8192u64, 3usize),
-        (1536, 256, 8192, 4),
-        (512, 256, 8192, 8),
-    ];
-    for (act, dt, adds) in [
-        (F32_FORM, DType::F32, &[false, true][..]),
-        (BF16_FORM, DType::Bf16, &[false][..]),
-    ] {
-        let dev = gb10_dev(act, act);
-        for &(m, n, k, want_ks) in &cases {
-            for &add in adds {
-                let p = low(&mm_graph(n, k, add, dt), m, &dev);
-                assert_eq!(names(&p), vec!["cuda_mm_mxfp8_128_sk", KRED]);
-                let Shape::Grid {
-                    across,
-                    down,
-                    threads,
-                } = p.steps[0].kernel.shape().unwrap()
-                else {
-                    panic!("expected grid shape");
-                };
-                assert_eq!(
-                    (threads, across, down),
-                    (
-                        256,
-                        (n as usize / 128) * want_ks,
-                        (m as usize).div_ceil(128)
-                    )
-                );
-            }
-        }
-    }
-}
-
-#[test]
-fn mxfp8_qkv_shared_prep() {
-    let dev = multi_dev(&["wq", "wk", "wv"]);
-    let g = multi_graph(
-        8192,
-        &[("wq", 2048), ("wk", 256), ("wv", 256)],
-        DType::F32,
-        false,
-    );
-    for m in [2048u64, 1536] {
-        let ns = names(&low(&g, m, &dev));
-        let got = (
-            count(&ns, KPREP),
-            count(&ns, K128),
-            count(&ns, "cuda_mm_mxfp8_128_sk"),
-            count(&ns, KRED),
-        );
-        assert_eq!(got, (1, 1, 2, 2), "m={m}: {ns:?}");
-    }
-}
-
-#[test]
 fn arch_and_smem_guards() {
     let sm90 = sm90_bf16();
     for &(m, n, k) in &[(2048u64, 2048u64, 8192u64), (2048, 256, 8192)] {
@@ -228,34 +164,16 @@ fn arch_and_smem_guards() {
         }
     }
     // Dynamic and static SMEM caps distinguish aligned-K vs K32 footprints.
-    let cap_dyn = dev_on(
-        cuda_platform("sm_121", "NVIDIA GB10", 88 * 1024),
-        BF16_FORM,
-        BF16_FORM,
-        Compute::Bf16,
-    )
-    .favoring(K256);
-    assert!(
-        names(&low(
-            &mm_graph(2048, 512, false, DType::F32),
-            2048,
-            &cap_dyn
-        ))
-        .contains(&K256)
-    );
-    assert!(
-        !names(&low(
-            &mm_graph(2048, 608, false, DType::F32),
-            2048,
-            &cap_dyn
-        ))
-        .contains(&K256)
-    );
+    let p_dyn = cuda_platform("sm_121", "NVIDIA GB10", 88 * 1024);
     let mut p_st = gb10();
     p_st.limits.group_bytes = 40 * 1024;
-    let cap_st = dev_on(p_st, BF16_FORM, BF16_FORM, Compute::Bf16).favoring(K128);
-    assert!(names(&low(&mm_graph(2048, 512, false, DType::F32), 256, &cap_st)).contains(&K128));
-    assert!(!names(&low(&mm_graph(2048, 608, false, DType::F32), 256, &cap_st)).contains(&K128));
+    for (plat, m, kern) in [(p_dyn, 2048, K256), (p_st, 256, K128)] {
+        let dev = dev_on(plat, BF16_FORM, BF16_FORM, Compute::Bf16).favoring(kern);
+        for (k, fits) in [(512, true), (608, false)] {
+            let ns = names(&low(&mm_graph(2048, k, false, DType::F32), m, &dev));
+            assert_eq!(ns.contains(&kern), fits, "{kern} k={k}: {ns:?}");
+        }
+    }
 }
 
 #[test]
@@ -494,28 +412,32 @@ fn mxfp8_prefill_cuda_parity() {
 
 #[test]
 fn mxfp8_multi_lowering() {
+    let (sk, msk) = ("cuda_mm_mxfp8_128_sk", "cuda_mm_mxfp8_128_multi_sk");
+    // F32 QKV without reshape shares one prep across separate matmuls.
+    let shared = [(KPREP, 1), (K128, 1), (sk, 2), (KRED, 2)];
+    let multi = [
+        (KPREP, 1),
+        ("cuda_mm_mxfp8_128_multi", 1),
+        (sk, 0),
+        (KRED, 0),
+    ];
+    let multi_sk = [(KPREP, 1), (msk, 1), ("cuda_mm_mxfp8_multi_reduce", 1)];
+    let ws = [("w0", 2048), ("w1", 256), ("w2", 256)];
+    let qkv = multi_graph(8192, &ws, DType::F32, false);
+    let fused = multi_graph(8192, &ws, DType::Bf16, true);
     let dev = multi_dev(&["w0", "w1", "w2"]);
-    let g = multi_graph(
-        8192,
-        &[("w0", 2048), ("w1", 256), ("w2", 256)],
-        DType::Bf16,
-        true,
-    );
-    for m in [2048u64, 512] {
-        let ns = names(&low(&g, m, &dev));
-        assert_eq!(
-            (count(&ns, KPREP), count(&ns, "cuda_mm_mxfp8_128_multi")),
-            (1, 1)
-        );
-        assert!(!ns.contains(&"cuda_mm_mxfp8_128_sk") && !ns.contains(&KRED));
+    for (g, m, want) in [
+        (&qkv, 2048u64, &shared[..]),
+        (&qkv, 1536, &shared),
+        (&fused, 2048, &multi),
+        (&fused, 512, &multi),
+        (&fused, 128, &multi_sk),
+    ] {
+        let ns = names(&low(g, m, &dev));
+        for &(kernel, n) in want {
+            assert_eq!(count(&ns, kernel), n, "m={m} {kernel}: {ns:?}");
+        }
     }
-    let n128 = names(&low(&g, 128, &dev));
-    let got = (
-        count(&n128, KPREP),
-        count(&n128, "cuda_mm_mxfp8_128_multi_sk"),
-        count(&n128, "cuda_mm_mxfp8_multi_reduce"),
-    );
-    assert_eq!(got, (1, 1, 1));
 }
 
 fn run_multi_cuda_case(s: &Settings, bf16: bool, m: usize, ns: &[usize], k: usize, sk: bool) {

@@ -48,9 +48,9 @@ fn mxfp8_pins(out_bf16: bool, act_bf16: bool) -> Pins {
 
 #[test]
 fn decode_mxfp8_relu2() {
-    for bf16 in [false, true] {
+    for (bf16, act) in [(false, false), (true, false), (true, true)] {
         let (g, _, _) = relu2_graph(8192, 8192, bf16);
-        let plan = lower(&g, 0, &[(Rows, 1)], &spark_dev(mxfp8_pins(bf16, false))).expect("lowers");
+        let plan = lower(&g, 0, &[(Rows, 1)], &spark_dev(mxfp8_pins(bf16, act))).expect("lowers");
         let s = &plan.steps[0];
         assert_eq!(
             (plan.steps.len(), s.kernel.name()),
@@ -58,19 +58,7 @@ fn decode_mxfp8_relu2() {
         );
         assert_eq!(step_entry(s), "tessera_gemv_mxfp8_relu2");
         assert_eq!(s.kernel.shape(), Some(Shape::grid((8192 / 8, 1), 256)));
-    }
-}
-
-#[test]
-fn decode_mid_bf16() {
-    let (g, _, _) = relu2_graph(8192, 8192, true);
-    for act in [true, false] {
-        let plan = lower(&g, 0, &[(Rows, 1)], &spark_dev(mxfp8_pins(true, act))).unwrap();
-        assert_eq!(plan.steps[0].kernel.name(), "fast_gemv_mxfp8_relu2");
-        assert_eq!(
-            step_text(&plan.steps[0]).contains("#define MID_BF16 1"),
-            act
-        );
+        assert_eq!(step_text(s).contains("#define MID_BF16 1"), act);
     }
 }
 

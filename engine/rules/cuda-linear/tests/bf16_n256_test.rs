@@ -13,8 +13,11 @@ use tessera_graph::DimName::Rows;
 use tessera_graph::{DType, Graph};
 use tessera_interp::Tensor;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
-use tessera_lower::{Compute, Device, Pins, Platform, Settings, Shape, Site, explain, lower};
+use tessera_lower::{Compute, Device, Pins, Plan, Platform, Settings, Shape, Site, explain, lower};
 use tessera_testkit::Noise;
+
+const N256: &str = "cuda_mm_bf16_n256";
+const SK: [&str; 2] = ["cuda_mm_bf16_n256_sk", "cuda_mm_bf16_n256_reduce"];
 
 fn cuda_plat(arch: &str, name: &str, dyn_smem: usize) -> Platform {
     cuda_host(arch, name, dyn_smem, true, None)
@@ -35,9 +38,19 @@ fn pins_bf(act: &'static dyn Stored, out: &'static dyn Stored) -> Pins {
         .outputs(out)
 }
 
+fn bf_dev(plat: Platform, pins: Pins, compute: Compute) -> Device {
+    Device::guess(&Settings::default())
+        .on(plat)
+        .pinned(pins)
+        .with_compute(compute)
+}
+
+/// Lowers `n=256, k=8192` with `epi` at 2048 rows.
+fn low_2048(epi: Epi, dt: DType, dev: &Device) -> Plan {
+    lower(&bf_graph(256, 8192, epi, dt), 0, &[(Rows, 2048)], dev).expect("lower 2048")
+}
+
 fn check_selection() {
-    let settings = Settings::default();
-    let plat = gb10();
     let sk_cases = [
         (2048u64, 256u64, 8192u64, 3usize),
         (1536, 256, 8192, 4),
@@ -49,10 +62,7 @@ fn check_selection() {
         (BF16_FORM, DType::Bf16, Compute::Exact, false),
     ];
     for (act, dt, compute, allow_epi) in configs {
-        let dev = Device::guess(&settings)
-            .on(plat.clone())
-            .pinned(pins_bf(act, act))
-            .with_compute(compute);
+        let dev = bf_dev(gb10(), pins_bf(act, act), compute);
         let epis: &[Epi] = if allow_epi {
             &[Epi::Plain, Epi::Sigmoid, Epi::Add]
         } else {
@@ -64,18 +74,14 @@ fn check_selection() {
                 let plan = lower(&g, 0, &[(Rows, m)], &dev).expect("lower sk");
                 assert_eq!(
                     names(&plan),
-                    vec!["cuda_mm_bf16_n256_sk", "cuda_mm_bf16_n256_reduce"],
+                    SK,
                     "m={m} n={n} k={k} act={} compute={compute:?}: {}",
                     act.name(),
                     explain(&g, 0, &[(Rows, m)], &dev).unwrap().format(10)
                 );
                 assert_eq!(
                     plan.steps[0].kernel.shape(),
-                    Some(Shape::Grid {
-                        across: want_ks,
-                        down: (m as usize).div_ceil(128),
-                        threads: 512,
-                    })
+                    Some(Shape::grid((want_ks, (m as usize).div_ceil(128)), 512))
                 );
             }
         }
@@ -88,7 +94,7 @@ fn check_selection() {
         let plan_big = lower(&g_big, 0, &[(Rows, 6144)], &dev).expect("lower direct");
         assert_eq!(
             names(&plan_big),
-            vec!["cuda_mm_bf16_n256"],
+            vec![N256],
             "m=6144 act={} compute={compute:?}: {}",
             act.name(),
             explain(&g_big, 0, &[(Rows, 6144)], &dev)
@@ -99,23 +105,13 @@ fn check_selection() {
 }
 
 fn check_guards() {
-    let settings = Settings::default();
-    let sm90 = cuda_plat("sm_90", "NVIDIA H100", 227 * 1024);
-    let dev_sm90 = Device::guess(&settings)
-        .on(sm90)
-        .pinned(pins_bf(BF16_FORM, BF16_FORM))
-        .with_compute(Compute::Bf16);
-    let plan_sm90 = lower(
-        &bf_graph(256, 8192, Epi::Plain, DType::Bf16),
-        0,
-        &[(Rows, 2048)],
-        &dev_sm90,
-    )
-    .expect("sm_90 lowers");
-    assert_eq!(
-        names(&plan_sm90),
-        vec!["cuda_mm_bf16_n256_sk", "cuda_mm_bf16_n256_reduce"]
+    let bf = || pins_bf(BF16_FORM, BF16_FORM);
+    let sm90 = bf_dev(
+        cuda_plat("sm_90", "NVIDIA H100", 227 * 1024),
+        bf(),
+        Compute::Bf16,
     );
+    assert_eq!(names(&low_2048(Epi::Plain, DType::Bf16, &sm90)), SK);
 
     let small_smem = cuda_plat("sm_121", "NVIDIA GB10", 48 * 1024);
     let mut no_fp16 = cuda_plat("sm_61", "NVIDIA P40", 99 * 1024);
@@ -123,66 +119,31 @@ fn check_guards() {
         row.fp16_tile = None;
     }
     for unsupported in [small_smem, no_fp16] {
-        let dev_bad = Device::guess(&settings)
-            .on(unsupported)
-            .pinned(pins_bf(BF16_FORM, BF16_FORM))
-            .with_compute(Compute::Bf16)
-            .favoring("cuda_mm_bf16_n256");
-        let plan_bad = lower(
-            &bf_graph(256, 8192, Epi::Plain, DType::Bf16),
-            0,
-            &[(Rows, 2048)],
-            &dev_bad,
-        )
-        .expect("unsupported device lowers via fallback");
-        assert!(avoids(&plan_bad, "cuda_mm_bf16_n256"));
+        let dev_bad = bf_dev(unsupported, bf(), Compute::Bf16).favoring(N256);
+        assert!(avoids(&low_2048(Epi::Plain, DType::Bf16, &dev_bad), N256));
     }
 
     // Compute::Exact rejects F32 activation (device-wide and scoped).
-    let plat = gb10();
-    let dev_exact_f32 = Device::guess(&settings)
-        .on(plat.clone())
-        .pinned(pins_bf(F32_FORM, F32_FORM))
-        .with_compute(Compute::Exact)
-        .favoring("cuda_mm_bf16_n256");
+    let f32_pins = pins_bf(F32_FORM, F32_FORM);
     let g_f32 = with_matmul_layer(bf_graph(256, 8192, Epi::Plain, DType::F32));
-    let p_exact = lower(&g_f32, 0, &[(Rows, 2048)], &dev_exact_f32).expect("exact f32 lowers");
-    assert!(avoids(&p_exact, "cuda_mm_bf16_n256"));
-    let dev_scoped = Device::guess(&settings)
-        .on(plat.clone())
-        .with(&exact_layer0(pins_bf(F32_FORM, F32_FORM)))
-        .favoring("cuda_mm_bf16_n256");
-    let p_scoped = lower(&g_f32, 0, &[(Rows, 2048)], &dev_scoped).expect("scoped exact lowers");
-    assert!(avoids(&p_scoped, "cuda_mm_bf16_n256"));
+    let scoped = Device::guess(&Settings::default())
+        .on(gb10())
+        .with(&exact_layer0(f32_pins.clone()));
+    for dev in [bf_dev(gb10(), f32_pins, Compute::Exact), scoped] {
+        let p = lower(&g_f32, 0, &[(Rows, 2048)], &dev.favoring(N256)).expect("exact lowers");
+        assert!(avoids(&p, N256));
+    }
 
     // Pinned BF16 intermediates must decline epilogue fusion.
-    let dev_bf_mid = Device::guess(&settings)
-        .on(plat.clone())
-        .pinned(pins_bf(BF16_FORM, F32_FORM))
-        .with_compute(Compute::Bf16)
-        .favoring("cuda_mm_bf16_n256");
-    let p_add = lower(
-        &bf_graph(256, 8192, Epi::Add, DType::Bf16),
-        0,
-        &[(Rows, 2048)],
-        &dev_bf_mid,
-    )
-    .expect("bf16 mid add lowers");
-    assert!(p_add.steps.len() > 2, "must not fuse bf16 mid");
-
-    let dev_sig_mid = Device::guess(&settings)
-        .on(plat)
-        .pinned(pins_bf(BF16_FORM, F32_FORM).site(Site::Matmul, F32_FORM))
-        .with_compute(Compute::Bf16)
-        .favoring("cuda_mm_bf16_n256");
-    let p_sig_mul = lower(
-        &bf_graph(256, 8192, Epi::SigMul, DType::F32),
-        0,
-        &[(Rows, 2048)],
-        &dev_sig_mid,
-    )
-    .expect("bf16 mid sig mul lowers");
-    assert!(p_sig_mul.steps.len() > 2, "must not fuse bf16 sigmoid");
+    let mid = pins_bf(BF16_FORM, F32_FORM);
+    for (pins, epi, dt) in [
+        (mid.clone(), Epi::Add, DType::Bf16),
+        (mid.site(Site::Matmul, F32_FORM), Epi::SigMul, DType::F32),
+    ] {
+        let dev = bf_dev(gb10(), pins, Compute::Bf16).favoring(N256);
+        let p = low_2048(epi, dt, &dev);
+        assert!(p.steps.len() > 2, "{epi:?} must not fuse bf16 mid");
+    }
 }
 
 type ParitySpec = (usize, usize, usize, Epi, bool, &'static [&'static str]);
@@ -199,7 +160,7 @@ fn run_parity_case(settings: &Settings, spec: ParitySpec) {
     let dev = Device::guess(settings)
         .pinned(pins_bf(x_form, F32_FORM))
         .with_compute(compute)
-        .favoring("cuda_mm_bf16_n256");
+        .favoring(N256);
     let g = bf_graph(n as u64, k as u64, epi, dt);
     let plan = lower(&g, 0, &[(Rows, m as u64)], &dev).expect("lower parity");
     let got_entries: Vec<_> = plan.steps.iter().map(step_entry).collect();
@@ -228,17 +189,8 @@ fn bf16_n256_lowering() {
     check_guards();
     let mut rtx3090 = cuda_plat("sm_86", "NVIDIA GeForce RTX 3090", 99 * 1024);
     (rtx3090.units, rtx3090.bandwidth) = (82, 936e9);
-    let dev = Device::guess(&Settings::default())
-        .on(rtx3090)
-        .pinned(pins_bf(F32_FORM, F32_FORM))
-        .with_compute(Compute::Bf16);
-    let plan = lower(
-        &bf_graph(256, 8192, Epi::Plain, DType::F32),
-        0,
-        &[(Rows, 2048)],
-        &dev,
-    )
-    .expect("lower 3090 sk");
+    let dev = bf_dev(rtx3090, pins_bf(F32_FORM, F32_FORM), Compute::Bf16);
+    let plan = low_2048(Epi::Plain, DType::F32, &dev);
     assert_eq!(step_entry(&plan.steps[0]), "cuda_bf16_n256_sk");
     assert_eq!(
         plan.steps[0].kernel.shape().expect("grid"),
@@ -254,8 +206,8 @@ fn bf16_knobs() {
                 .on(gb10())
                 .pinned(pins_bf(F32_FORM, F32_FORM))
                 .with_compute(Compute::Bf16)
-                .favoring("cuda_mm_bf16_n256"),
-            "cuda_mm_bf16_n256",
+                .favoring(N256),
+            N256,
             kvs,
         );
         lower(&bf_graph(n, k, Epi::Plain, DType::F32), 0, &[(Rows, m)], &d).unwrap()
@@ -279,7 +231,7 @@ fn bf16_knobs() {
         run(m, n, 96, kvs)
             .steps
             .iter()
-            .any(|s| s.kernel.name() == "cuda_mm_bf16_n256")
+            .any(|s| s.kernel.name() == N256)
     };
     assert!(!has(64, 256, &[]) && has(64, 256, &["min_rows=64"]));
     assert!(has(260, 128, &["min_n=128"]) && !has(260, 256, &["max_n_tile=192"]));
@@ -296,7 +248,7 @@ fn bf16_n256_cuda_parity() {
         let dev = Device::guess(&settings)
             .pinned(pins_bf(F32_FORM, F32_FORM))
             .with_compute(Compute::Bf16)
-            .favoring("cuda_mm_bf16_n256");
+            .favoring(N256);
         let plan = lower(
             &bf_graph(256, 96, Epi::Plain, DType::F32),
             0,

@@ -251,39 +251,33 @@ fn decode_knobs() {
     let p0 = run(1, 2048, 8192, true, &[]);
     assert!(!hdr(&p0).contains("MXD_EVICT") && !hdr(&p0).contains("MXD_WIDE_"));
     let mut keys = Vec::new();
-    let mut chk = |m, n, k, kv: &str, ds: &str| {
-        let kvs: Vec<_> = kv.split(',').collect();
-        let p = run(m, n, k, m == 1, &kvs);
+    let (w1, w2) = ("wide_m1_min_blocks=12", "wide_mn_min_blocks=7");
+    for (m, n, k, kvs, ds) in [
+        (
+            1,
+            2048,
+            8192,
+            &["evict=0", w1][..],
+            "EVICT 0,WIDE_M1_BLK 12",
+        ),
+        (
+            1,
+            2048,
+            8192,
+            &["wide_warps=8", w1],
+            "WIDE_WARPS 8,WIDE_M1_BLK 6",
+        ),
+        (2, 2048, 8192, &[w2], "WIDE_MN_BLK 7"),
+        (2, 2048, 8192, &["wide_warps=8", w2], "WIDE_MN_BLK 3"),
+        (2, 256, 2048, &["nar4_min_blocks=8"], "NAR4_BLK 8"),
+        (2, 256, 8192, &["nar8_min_blocks=4"], "NAR8_BLK 4"),
+    ] {
+        let p = run(m, n, k, m == 1, kvs);
         for d in ds.split(',') {
-            assert!(hdr(&p).contains(&format!("#define {d}")));
+            assert!(hdr(&p).contains(&format!("#define MXD_{d}")));
         }
         keys.push((p.steps[0].kernel.load_key(), p.steps[0].kernel.shape()));
-    };
-    let (w1, w2) = ("wide_m1_min_blocks=12", "wide_mn_min_blocks=7");
-    chk(
-        1,
-        2048,
-        8192,
-        &format!("evict=0,{w1}"),
-        "MXD_EVICT 0,MXD_WIDE_M1_BLK 12",
-    );
-    chk(
-        1,
-        2048,
-        8192,
-        &format!("wide_warps=8,{w1}"),
-        "MXD_WIDE_WARPS 8,MXD_WIDE_M1_BLK 6",
-    );
-    chk(2, 2048, 8192, w2, "MXD_WIDE_MN_BLK 7");
-    chk(
-        2,
-        2048,
-        8192,
-        &format!("wide_warps=8,{w2}"),
-        "MXD_WIDE_MN_BLK 3",
-    );
-    chk(2, 256, 2048, "nar4_min_blocks=8", "MXD_NAR4_BLK 8");
-    chk(2, 256, 8192, "nar8_min_blocks=4", "MXD_NAR8_BLK 4");
+    }
     assert_ne!(p0.steps[0].kernel.load_key(), keys[0].0);
     assert_eq!(keys[1].1, Some(Shape::grid((256, 1), 256)));
     for (k, kv) in [(8192, "narrow_max_n=0"), (2048, "narrow_min_k=8192")] {
@@ -301,22 +295,21 @@ fn mxfp8_decode_scale_finite() {
     // Tiny weight times huge activation stays finite when pre-scaled.
     assert_eq!(mx8.roundtrip(&[wv; 32])[0], wv);
     let Some(s) = cuda_settings() else { return };
-    for (bf16, c) in [false, true].into_iter().flat_map(|b| {
-        [
-            (1, 1024, 2048, "cuda_mxfp8_dec_wide_m1"),
-            (2, 1024, 2048, "cuda_mxfp8_dec_wide_m2"),
-            (2, 256, 2048, "cuda_mxfp8_dec_nar4_m2"),
-            (2, 256, 4096, "cuda_mxfp8_dec_nar8_m2"),
-        ]
-        .map(move |c| (b, c))
-    }) {
+    for c in [
+        (1, 1024, 2048, "cuda_mxfp8_dec_wide_m1"),
+        (2, 1024, 2048, "cuda_mxfp8_dec_wide_m2"),
+        (2, 256, 2048, "cuda_mxfp8_dec_nar4_m2"),
+        (2, 256, 4096, "cuda_mxfp8_dec_nar8_m2"),
+    ] {
         let (rows, n, k, e) = c;
         let (mut wr, mut xr) = (vec![0.0; n * k], vec![0.0; rows * k]);
         wr[0] = wv;
         (0..rows).for_each(|r| xr[r * k] = xv);
         let w_t = Tensor::f32(vec![n, k], mx8.roundtrip(&wr));
-        let got = cuda_run_case(&s, bf16, c, &w_t, &xr, None);
-        (0..rows).for_each(|r| assert_eq!(got[r * n], 2f32.powi(29), "{e} bf16={bf16}"));
+        for bf16 in [false, true] {
+            let got = cuda_run_case(&s, bf16, c, &w_t, &xr, None);
+            (0..rows).for_each(|r| assert_eq!(got[r * n], 2f32.powi(29), "{e} bf16={bf16}"));
+        }
     }
     // BF16 intermediate rounds dot before residual add (exact cancellation).
     let (n, k, eps) = (1024, 512, 2.0f32.powi(-9));
