@@ -4,7 +4,7 @@
 mod nemotron_parse_test;
 
 use crate::Error;
-use crate::vision::{RgbImage, decode_image, resize_bilinear};
+use crate::vision::{RgbImage, decode_image, parallel_chunks, resize_bilinear, workers};
 
 pub(crate) const PATCH: usize = 16;
 pub(crate) const MERGE_W: usize = 4;
@@ -65,36 +65,59 @@ pub(crate) fn prepare_rgb(
         return Err(format!("image needs {merged} merged tokens (max {max_merged})").into());
     }
 
-    let mut canvas = vec![255u8; pad_h * pad_w * 3];
-    for y in 0..content_h {
-        let src = &resized[y * content_w * 3..(y + 1) * content_w * 3];
-        canvas[y * pad_w * 3..y * pad_w * 3 + content_w * 3].copy_from_slice(src);
-    }
-
     let mut lut = [[0.0f32; 256]; 3];
     for c in 0..3 {
         for (v, slot) in lut[c].iter_mut().enumerate() {
             *slot = (v as f32 / 255.0 - CLIP_MEAN[c]) / CLIP_STD[c];
         }
     }
+    let white = [lut[0][255], lut[1][255], lut[2][255]];
 
     let n_patches = rows * cols;
     let mut patches = vec![0.0f32; n_patches * PATCH_DIM];
-    for pr in 0..rows {
+    let patchify_row = |pr: usize, row_dst: &mut [f32]| {
+        let y0 = pr * PATCH;
         for pc in 0..cols {
-            let dst = &mut patches[(pr * cols + pc) * PATCH_DIM..][..PATCH_DIM];
-            for py in 0..PATCH {
-                let row_off = (pr * PATCH + py) * pad_w + pc * PATCH;
-                for px in 0..PATCH {
-                    let pix = &canvas[(row_off + px) * 3..];
-                    let off = py * PATCH + px;
-                    dst[off] = lut[0][pix[0] as usize];
-                    dst[PATCH * PATCH + off] = lut[1][pix[1] as usize];
-                    dst[2 * PATCH * PATCH + off] = lut[2][pix[2] as usize];
+            let x0 = pc * PATCH;
+            let dst = &mut row_dst[pc * PATCH_DIM..(pc + 1) * PATCH_DIM];
+            if y0 + PATCH <= content_h && x0 + PATCH <= content_w {
+                for py in 0..PATCH {
+                    let src = &resized[((y0 + py) * content_w + x0) * 3..][..PATCH * 3];
+                    let off = py * PATCH;
+                    for (px, pix) in src.as_chunks::<3>().0.iter().enumerate() {
+                        dst[off + px] = lut[0][pix[0] as usize];
+                        dst[PATCH * PATCH + off + px] = lut[1][pix[1] as usize];
+                        dst[2 * PATCH * PATCH + off + px] = lut[2][pix[2] as usize];
+                    }
+                }
+            } else {
+                for py in 0..PATCH {
+                    let y = y0 + py;
+                    let off = py * PATCH;
+                    if y < content_h && x0 < content_w {
+                        let valid_x = (content_w - x0).min(PATCH);
+                        let src = &resized[(y * content_w + x0) * 3..][..valid_x * 3];
+                        for (px, pix) in src.as_chunks::<3>().0.iter().enumerate() {
+                            dst[off + px] = lut[0][pix[0] as usize];
+                            dst[PATCH * PATCH + off + px] = lut[1][pix[1] as usize];
+                            dst[2 * PATCH * PATCH + off + px] = lut[2][pix[2] as usize];
+                        }
+                        for px in valid_x..PATCH {
+                            dst[off + px] = white[0];
+                            dst[PATCH * PATCH + off + px] = white[1];
+                            dst[2 * PATCH * PATCH + off + px] = white[2];
+                        }
+                    } else {
+                        dst[off..off + PATCH].fill(white[0]);
+                        dst[PATCH * PATCH + off..PATCH * PATCH + off + PATCH].fill(white[1]);
+                        dst[2 * PATCH * PATCH + off..2 * PATCH * PATCH + off + PATCH]
+                            .fill(white[2]);
+                    }
                 }
             }
         }
-    }
+    };
+    run_row_chunks(&mut patches, cols * PATCH_DIM, patchify_row);
 
     let hidden = pos_table.len() / (grid * grid).max(1);
     let pos_embed = interpolate_pos(pos_table, grid, hidden, rows, cols, content_h, content_w);
@@ -160,6 +183,109 @@ fn grid_axis(count: usize, content: usize, bins: usize) -> Vec<(usize, usize, f3
     out
 }
 
+/// Composes separable resampling weights with bilinear `grid_sample` along one axis.
+fn compose_1d(
+    base: &[(usize, Vec<f32>)],
+    grid: &[(usize, usize, f32, f32)],
+) -> Vec<(usize, Vec<f32>)> {
+    grid.iter()
+        .map(|&(i0, i1, w0, w1)| {
+            let ((s0, ws0), (s1, ws1)) = (&base[i0], &base[i1]);
+            let lo = (*s0).min(*s1);
+            let hi = (s0 + ws0.len()).max(s1 + ws1.len());
+            let mut acc = vec![0.0f64; hi - lo];
+            for (dx, &w) in ws0.iter().enumerate() {
+                acc[s0 - lo + dx] += f64::from(w0) * f64::from(w);
+            }
+            for (dx, &w) in ws1.iter().enumerate() {
+                acc[s1 - lo + dx] += f64::from(w1) * f64::from(w);
+            }
+            let first = acc.iter().position(|&v| v != 0.0).unwrap_or(0);
+            let last = acc.iter().rposition(|&v| v != 0.0).map_or(first, |i| i + 1);
+            let ws = acc[first..last].iter().map(|&v| v as f32).collect();
+            (lo + first, ws)
+        })
+        .collect()
+}
+
+fn is_identity(axis: &[(usize, Vec<f32>)], in_len: usize) -> bool {
+    axis.len() == in_len
+        && axis
+            .iter()
+            .enumerate()
+            .all(|(i, (s, ws))| *s == i && ws.as_slice() == [1.0])
+}
+
+fn run_row_chunks(buf: &mut [f32], row_len: usize, f: impl Fn(usize, &mut [f32]) + Sync) {
+    let n = workers(buf.len(), 262_144);
+    if n <= 1 {
+        for (r, row) in buf.chunks_exact_mut(row_len).enumerate() {
+            f(r, row);
+        }
+    } else {
+        let tile = 4usize;
+        parallel_chunks(buf, tile * row_len, n, |idx, chunk| {
+            for (dr, row) in chunk.chunks_exact_mut(row_len).enumerate() {
+                f(idx * tile + dr, row);
+            }
+        });
+    }
+}
+
+fn combine_taps(out: &mut [f32], base: &[f32], stride: usize, start: usize, ws: &[f32]) {
+    let len = out.len();
+    if ws == [1.0] {
+        out.copy_from_slice(&base[start * stride..][..len]);
+        return;
+    }
+    let mut first = true;
+    for (k, &w) in ws.iter().enumerate() {
+        if w == 0.0 {
+            continue;
+        }
+        let s = &base[(start + k) * stride..][..len];
+        if first {
+            for (d, &v) in out.iter_mut().zip(s) {
+                *d = w * v;
+            }
+            first = false;
+        } else {
+            for (d, &v) in out.iter_mut().zip(s) {
+                *d += w * v;
+            }
+        }
+    }
+}
+
+fn horiz_pos(
+    src: &[f32],
+    dst: &mut [f32],
+    in_cols: usize,
+    hidden: usize,
+    hx: &[(usize, Vec<f32>)],
+) {
+    let (in_row, out_row) = (in_cols * hidden, hx.len() * hidden);
+    run_row_chunks(dst, out_row, |r, dst_row| {
+        let src_row = &src[r * in_row..];
+        for (c, (x0, ws)) in hx.iter().enumerate() {
+            combine_taps(
+                &mut dst_row[c * hidden..(c + 1) * hidden],
+                src_row,
+                hidden,
+                *x0,
+                ws,
+            );
+        }
+    });
+}
+
+fn vert_pos(src: &[f32], dst: &mut [f32], row_len: usize, hy: &[(usize, Vec<f32>)]) {
+    run_row_chunks(dst, row_len, |r, out| {
+        let (y0, ws) = &hy[r];
+        combine_taps(out, src, row_len, *y0, ws);
+    });
+}
+
 /// Content-normalized 2D positional embedding interpolation (`[rows*cols, hidden]`).
 pub(crate) fn interpolate_pos(
     pos_table: &[f32],
@@ -177,61 +303,21 @@ pub(crate) fn interpolate_pos(
     } else {
         (aa_bilinear(grid, c_rows), aa_bilinear(grid, c_cols))
     };
-
-    // Horizontal pass: [grid, grid, hidden] -> [grid, c_cols, hidden].
-    let mut tmp = vec![0.0f32; grid * c_cols * hidden];
-    for r in 0..grid {
-        let src_row = &pos_table[r * grid * hidden..];
-        let dst_row = &mut tmp[r * c_cols * hidden..];
-        for (c, (x0, ws)) in wx.iter().enumerate() {
-            let dst = &mut dst_row[c * hidden..(c + 1) * hidden];
-            for (dx, &w) in ws.iter().enumerate() {
-                if w == 0.0 {
-                    continue;
-                }
-                let src = &src_row[(x0 + dx) * hidden..][..hidden];
-                for (d, &s) in dst.iter_mut().zip(src) {
-                    *d += w * s;
-                }
-            }
-        }
+    let hy = compose_1d(&wy, &grid_axis(rows, content_h, c_rows));
+    let hx = compose_1d(&wx, &grid_axis(cols, content_w, c_cols));
+    let (id_y, id_x) = (is_identity(&hy, grid), is_identity(&hx, grid));
+    if id_y && id_x {
+        return pos_table.to_vec();
     }
-
-    // Vertical pass: [grid, c_cols, hidden] -> [c_rows, c_cols, hidden].
-    let mut content_pos = vec![0.0f32; c_rows * c_cols * hidden];
-    let row_len = c_cols * hidden;
-    for (r, (y0, ws)) in wy.iter().enumerate() {
-        let dst = &mut content_pos[r * row_len..(r + 1) * row_len];
-        for (dy, &w) in ws.iter().enumerate() {
-            if w == 0.0 {
-                continue;
-            }
-            let src = &tmp[(y0 + dy) * row_len..][..row_len];
-            for (d, &s) in dst.iter_mut().zip(src) {
-                *d += w * s;
-            }
-        }
-    }
-
-    // Border-clamped bilinear grid_sample onto [rows, cols, hidden].
-    let gy = grid_axis(rows, content_h, c_rows);
-    let gx = grid_axis(cols, content_w, c_cols);
     let mut out = vec![0.0f32; rows * cols * hidden];
-    let mut row_buf = vec![0.0f32; row_len];
-    for (r, &(y0, y1, wy0, wy1)) in gy.iter().enumerate() {
-        let r0 = &content_pos[y0 * row_len..][..row_len];
-        let r1 = &content_pos[y1 * row_len..][..row_len];
-        for ((d, &a), &b) in row_buf.iter_mut().zip(r0).zip(r1) {
-            *d = wy0 * a + wy1 * b;
-        }
-        for (c, &(x0, x1, wx0, wx1)) in gx.iter().enumerate() {
-            let c0 = &row_buf[x0 * hidden..][..hidden];
-            let c1 = &row_buf[x1 * hidden..][..hidden];
-            let dst = &mut out[(r * cols + c) * hidden..][..hidden];
-            for ((d, &a), &b) in dst.iter_mut().zip(c0).zip(c1) {
-                *d = wx0 * a + wx1 * b;
-            }
-        }
+    if id_y {
+        horiz_pos(pos_table, &mut out, grid, hidden, &hx);
+    } else if id_x {
+        vert_pos(pos_table, &mut out, cols * hidden, &hy);
+    } else {
+        let mut tmp = vec![0.0f32; grid * cols * hidden];
+        horiz_pos(pos_table, &mut tmp, grid, hidden, &hx);
+        vert_pos(&tmp, &mut out, cols * hidden, &hy);
     }
     out
 }

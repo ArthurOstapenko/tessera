@@ -74,7 +74,7 @@ impl ImageSpan {
 }
 
 /// Worker count from host parallelism and minimum work per thread.
-fn workers(work: usize, min_chunk: usize) -> usize {
+pub(super) fn workers(work: usize, min_chunk: usize) -> usize {
     let cpus = std::thread::available_parallelism()
         .map(usize::from)
         .unwrap_or(1);
@@ -82,7 +82,7 @@ fn workers(work: usize, min_chunk: usize) -> usize {
 }
 
 /// Processes mutable chunks with dynamic work stealing across threads.
-fn parallel_chunks<T: Send>(
+pub(super) fn parallel_chunks<T: Send>(
     slice: &mut [T],
     chunk_len: usize,
     threads: usize,
