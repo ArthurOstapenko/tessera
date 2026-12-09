@@ -2,10 +2,14 @@
 
 use crate::Kernel;
 use crate::Step;
-use crate::form::Load as Stored;
+use crate::form::{F32_FORM, Load as Stored};
 use crate::{Arg, Launch, Shape, Source};
 use tessera_codegen::prelude::*;
 use tessera_work::Load;
+
+fn is_wide(len: usize, form: &dyn Stored) -> bool {
+    len.is_multiple_of(4) && matches!(form.name(), "bf16" | "f16" | "f32" | "fp8")
+}
 
 /// One thread per element, widened to f32.
 #[kernel]
@@ -21,50 +25,72 @@ fn widen(
     out[gid() as u64] = x[gid() as u64];
 }
 
-macro_rules! cast_kernel {
-    (
-        $(#[$meta:meta])*
-        $vis:vis struct $ty:ident,
-        kernel = $kernel:ident,
-        ir = $ir:ident,
-        name = $name:literal,
-        $hook:ident = $hook_fn:ident,
-        load = $load_fn:ident,
-        source = $src_fn:ident,
-    ) => {
-        $(#[$meta])*
-        #[derive(Clone, Copy, Debug, Kernel)]
-        #[launch(
-            $kernel(self.form),
-            crate = crate,
-            name = $name,
-            threads = self.len,
-            sizes = [],
-            source = $src_fn,
-            load = $load_fn,
-            load_key = crate::load_key((self.len, self.form.name())),
-            $hook = $hook_fn,
-        )]
-        $vis struct $ty {
-            pub len: usize,
-            pub form: &'static dyn Stored,
-        }
-
-        fn $src_fn(k: &$ty) -> Source {
-            Source::named($ir(k.form), format!("plan_{}_{}", $name, k.form.name()))
-        }
-    };
+/// Four elements per thread, converted between two scalar forms.
+#[kernel]
+fn cast_x4(
+    #[form(in_form)] x: Buf<Dyn>,
+    #[form(out_form)] mut out: BufMut<Dyn>,
+    quads: u32,
+    #[build] in_form: &'static dyn Stored,
+    #[build] out_form: &'static dyn Stored,
+) {
+    if gid() >= quads {
+        return;
+    }
+    let base = gid() as u64 * 4u64;
+    let v = x.load4(base);
+    out.store4(base, F32x4::new(v.x, v.y, v.z, v.w));
 }
 
-cast_kernel! {
-    /// Widens `len` elements of `form` to f32.
-    pub struct Widen,
-    kernel = widen,
-    ir = widen_ir,
+/// Widens `len` elements of `form` to f32.
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    crate = crate,
     name = "widen",
-    accepts = widen_accepts,
-    load = widen_load,
+    sizes = [],
+    work = self.len,
+    launches = widen_launches,
+    shape = widen_shape(self),
     source = widen_source,
+    load = widen_load,
+    load_key = crate::load_key((self.len, self.form.name())),
+    accepts = widen_accepts,
+)]
+pub struct Widen {
+    pub len: usize,
+    pub form: &'static dyn Stored,
+}
+
+fn widen_body(k: &Widen) -> tessera_codegen::ir::Body {
+    if is_wide(k.len, k.form) {
+        cast_x4_ir(k.form, F32_FORM)
+    } else {
+        widen_ir(k.form)
+    }
+}
+
+fn widen_count(k: &Widen) -> usize {
+    if is_wide(k.len, k.form) {
+        k.len / 4
+    } else {
+        k.len
+    }
+}
+
+fn widen_shape(k: &Widen) -> Shape {
+    Shape::Line(widen_count(k))
+}
+
+fn widen_launches(k: &Widen, step: &Step) -> Vec<Launch> {
+    vec![Launch {
+        args: vec![step.read(0), step.out(), Arg::count(widen_count(k))],
+        shape: widen_shape(k),
+    }]
+}
+
+fn widen_source(k: &Widen) -> Source {
+    let tag = if is_wide(k.len, k.form) { "_x4" } else { "" };
+    Source::named(widen_body(k), format!("plan_widen{tag}_{}", k.form.name()))
 }
 
 fn cast_load(len: usize, trip: crate::Ops, read: f64, written: f64) -> Option<Load> {
@@ -82,8 +108,8 @@ fn cast_load(len: usize, trip: crate::Ops, read: f64, written: f64) -> Option<Lo
 
 fn widen_load(k: &Widen, _: usize) -> Option<Load> {
     cast_load(
-        k.len,
-        widen_ir(k.form).trip(),
+        widen_count(k),
+        widen_body(k).trip(),
         k.form.bytes(k.len) as f64,
         4.0 * k.len as f64,
     )
@@ -163,6 +189,7 @@ pub(crate) struct Narrow {
 fn narrow_body(k: &Narrow) -> tessera_codegen::ir::Body {
     match k.form.name() {
         "mxfp8" => narrow_mxfp8_ir(),
+        _ if is_wide(k.len, k.form) => cast_x4_ir(F32_FORM, k.form),
         _ => narrow_ir(k.form),
     }
 }
@@ -170,6 +197,7 @@ fn narrow_body(k: &Narrow) -> tessera_codegen::ir::Body {
 fn narrow_count(k: &Narrow) -> usize {
     match k.form.name() {
         "mxfp8" => k.len.div_ceil(32),
+        _ if is_wide(k.len, k.form) => k.len / 4,
         _ => k.len,
     }
 }
@@ -186,8 +214,11 @@ fn narrow_launches(k: &Narrow, step: &Step) -> Vec<Launch> {
 }
 
 fn narrow_source(k: &Narrow) -> Source {
-    let entry = format!("plan_narrow_{}", k.form.name());
-    Source::named(narrow_body(k), entry)
+    let tag = if is_wide(k.len, k.form) { "_x4" } else { "" };
+    Source::named(
+        narrow_body(k),
+        format!("plan_narrow{tag}_{}", k.form.name()),
+    )
 }
 
 fn narrow_load(k: &Narrow, _: usize) -> Option<Load> {

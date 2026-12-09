@@ -1,17 +1,19 @@
 //! Numeric parity for host-runnable kernels missing coverage, plus OpenCL renders.
 
+use tessera_attention as _;
 use tessera_codegen::Dialect;
 use tessera_graph::DimName::{Rows, Vocab};
-use tessera_graph::{Dim, EntryKind, Graph, Role};
+use tessera_graph::{DType, Dim, DimExpr, EntryKind, Graph, Role, TensorType};
 use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
-use tessera_lower::form::{BF16_FORM, Pins};
+use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, Load as Stored, Pins};
 use tessera_lower::{Device, lower};
 use tessera_rule_cases::testing::{gap, names};
-use tessera_run_device::testing::host;
+use tessera_run::open;
+use tessera_run_device::testing::{host, runs};
 use tessera_testkit::graphs::{Bias, Gate, Gates, Out, Rms, Route, floats, resid_gate, route};
-use tessera_testkit::{Noise, fill, weights};
-use tessera_trace::Model;
+use tessera_testkit::{Noise, fill, max_abs_diff, weights, weights_with};
+use tessera_trace::{Model, PathSeg, Port};
 
 tessera_rule_cases::cases_test!(kernels_cases_match, ["argmax"]);
 
@@ -153,5 +155,60 @@ fn opencl_text_renders() {
                 step.kernel.name()
             );
         }
+    }
+}
+
+fn verify_cast(cols: u64, rows: u64, form: &'static dyn Stored, tag: &str, tol: f32) {
+    let m = Model::new(vec![Dim::bounded(Rows, 1024)]);
+    let ty = TensorType::new(vec![1u64.into(), Rows.into(), cols.into()], DType::F32);
+    let x = m.entry_many(
+        EntryKind::Forward,
+        &[Port {
+            role: Role::Tokens,
+            ty,
+        }],
+    )[0]
+    .clone();
+    let taps = m.weight(
+        &[PathSeg::Field("taps".into())],
+        TensorType::new(vec![DimExpr::Const(cols), 1u64.into()], DType::F32),
+    );
+    let y = x.conv_dynamic(&taps, 1).conv_dynamic(&taps, 1);
+    let g = m.finish([(Role::Logits, &y)]);
+    let mut noise = Noise(0x5749_4445 ^ cols ^ rows);
+    let ws = weights_with(&g, &mut noise, |_| (0.0, 0.5));
+    let inp = fill(&g, &g.entries[0].inputs[0].ty, &[(Rows, rows)], &mut noise).unwrap();
+    let want = run(&g, &ws, 0, std::slice::from_ref(&inp)).unwrap();
+    let pins = Pins::all(F32_FORM).activations(form).outputs(F32_FORM);
+    let narrow = format!("plan_narrow{tag}_{}", form.name());
+    let widen = format!("plan_widen{tag}_{}", form.name());
+    for settings in runs() {
+        let dev = Device::guess(&settings)
+            .pinned(pins.clone())
+            .without("cuda_conv")
+            .without("conv_span_cuda");
+        let plan = lower(&g, 0, &[(Rows, rows)], &dev).unwrap();
+        let entries: Vec<String> = plan
+            .steps
+            .iter()
+            .map(|s| s.kernel.source().entry().to_string())
+            .collect();
+        assert!(entries.contains(&narrow), "missing {narrow} in {entries:?}");
+        assert!(entries.contains(&widen), "missing {widen} in {entries:?}");
+        let mut r = open(plan, &settings).unwrap();
+        for (i, w) in ws.iter().enumerate() {
+            r.load(i as u32, w.view()).unwrap();
+        }
+        let got = r.run(&[inp.view()]).unwrap();
+        let diff = max_abs_diff(got[0].floats().unwrap(), want[0].floats().unwrap());
+        assert!(diff <= tol, "{narrow}/{widen} diff={diff} > {tol}");
+    }
+}
+
+#[test]
+fn cast_x4_parity() {
+    for (form, tol) in [(BF16_FORM, 2e-2), (FP8_FORM, 2.5e-1)] {
+        verify_cast(128, 4, form, "_x4", tol);
+        verify_cast(17, 1, form, "", tol);
     }
 }
