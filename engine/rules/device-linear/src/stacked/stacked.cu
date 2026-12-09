@@ -16,6 +16,9 @@
 #ifndef ST_WIDE64_BLK
 #define ST_WIDE64_BLK (ST_I8G64_BN == 128 ? 3 : 4)
 #endif
+#ifndef ST_WDEC_BLK
+#define ST_WDEC_BLK 2
+#endif
 
 TESSERA_FN u32 st_ld_cs_u32(const void* p) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -516,5 +519,134 @@ extern "C" __global__ __launch_bounds__(ST_64_THREADS, ST_WIDE64_BLK) void tesse
         mat_off, rot, pos, rope_w, rot_stride, rot_off, rope_out_off, turned, adjacent, theta);
 #endif
 }
+
+#if defined(ST_I8G) && ST_I8G == 64
+template <u32 M_TILE>
+TESSERA_FN void st_wide_i8g64_512(
+    const mma::x_t* x, const u8* w, const mma::o_t* rot, const u32* pos, mma::y_t* out,
+    u32 batches, u32 rows, u32 n, u32 k, u32 block, u32 first, u32 step,
+    u32 x_bs, u32 x_rs, u32 o_bs, u32 o_rs, u32 mat_off, u32 rope_w, u32 rot_stride, u32 rot_off,
+    u32 rope_out_off, u32 turned, u32 adjacent, float theta) {
+    (void)n;
+    constexpr bool SPLIT = (M_TILE == 8u);
+    constexpr u32 K_GROUPS = SPLIT ? 4u : 8u, CPL = SPLIT ? 8u : 16u;
+    union alignas(16) sm_t {
+        u8 wbuf[K_GROUPS][544];
+        float red[K_GROUPS][512];
+    };
+    __shared__ sm_t sm;
+    u32 tile = blockIdx.x, rtiles = (rows + M_TILE - 1u) / M_TILE;
+    u32 batch = blockIdx.y / rtiles, r0 = (blockIdx.y - batch * rtiles) * M_TILE;
+    u32 nr = min(rows - r0, M_TILE), n0 = tile << 9u;
+    u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
+    u32 kg = SPLIT ? (warp >> 1u) : warp, half = SPLIT ? (warp & 1u) : 0u;
+    u32 blk = SPLIT ? ((half << 2u) | (lane >> 3u)) : (lane >> 2u);
+    u32 q = SPLIT ? (lane & 7u) : (lane & 3u);
+    u32 col0 = (blk << 6u) + (q * CPL);
+    const mma::x_t* xb = x + u64(batch) * x_bs + u64(r0) * x_rs;
+    const u8* wb = w + u64(batch) * block + first + u64(tile) * 528u;
+    mma::y_t* ob = out + u64(batch) * o_bs;
+    float acc[M_TILE][CPL];
+#pragma unroll
+    for (u32 r = 0u; r < M_TILE; r++)
+#pragma unroll
+        for (u32 j = 0u; j < CPL; j++) acc[r][j] = 0.f;
+    bool full = (nr == M_TILE);
+    u8* buf = sm.wbuf[kg];
+    auto ld_row = [&](u32 kk, uint4& v0, uint4& v1) {
+        const u8* wr = wb + u64(kk) * step;
+        if constexpr (SPLIT) {
+            if (half == 0u) v0 = st_ld_nc4<true>(wr + u64(lane) * 16u);
+            else if (lane == 0u) v0 = st_ld_nc4<true>(wr + 512u);
+        } else {
+            v0 = st_ld_nc4<true>(wr + u64(lane) * 16u);
+            if (lane == 0u) v1 = st_ld_nc4<true>(wr + 512u);
+        }
+    };
+    if (kg < k) {
+        uint4 v0 = make_uint4(0u, 0u, 0u, 0u), v1 = v0;
+        ld_row(kg, v0, v1);
+        for (u32 kk = kg; kk < k; kk += K_GROUPS) {
+            if constexpr (SPLIT) {
+                if (half == 0u) reinterpret_cast<uint4*>(buf)[lane] = v0;
+                else if (lane == 0u) reinterpret_cast<uint4*>(buf)[32u] = v0;
+                prim::block_sync();
+            } else {
+                __syncwarp();
+                reinterpret_cast<uint4*>(buf)[lane] = v0;
+                if (lane == 0u) reinterpret_cast<uint4*>(buf)[32u] = v1;
+                __syncwarp();
+            }
+            if (kk + K_GROUPS < k) ld_row(kk + K_GROUPS, v0, v1);
+            const u8* bp = buf + blk * 66u;
+            const u8* qp = bp + 2u + (q * CPL);
+            float sc = mma::f16_to_f32(*reinterpret_cast<const u16*>(bp));
+            float xv[M_TILE];
+#pragma unroll
+            for (u32 r = 0u; r < M_TILE; r++)
+                xv[r] = (full || r < nr) ? (mma::load_e(xb, u64(r) * x_rs + kk) * sc) : 0.f;
+#pragma unroll
+            for (u32 e = 0u; e < CPL; e += 4u) {
+                u32 lo = *reinterpret_cast<const u16*>(qp + e);
+                u32 hi = *reinterpret_cast<const u16*>(qp + e + 2u);
+                float w0 = static_cast<float>(static_cast<signed char>(lo & 0xFFu));
+                float w1 = static_cast<float>(static_cast<signed char>(lo >> 8u));
+                float w2 = static_cast<float>(static_cast<signed char>(hi & 0xFFu));
+                float w3 = static_cast<float>(static_cast<signed char>(hi >> 8u));
+#pragma unroll
+                for (u32 r = 0u; r < M_TILE; r++) {
+                    if (full || r < nr) {
+                        acc[r][e + 0u] = fmaf(xv[r], w0, acc[r][e + 0u]);
+                        acc[r][e + 1u] = fmaf(xv[r], w1, acc[r][e + 1u]);
+                        acc[r][e + 2u] = fmaf(xv[r], w2, acc[r][e + 2u]);
+                        acc[r][e + 3u] = fmaf(xv[r], w3, acc[r][e + 3u]);
+                    }
+                }
+            }
+            if constexpr (SPLIT) prim::block_sync();
+        }
+    }
+    for (u32 r = 0u; r < nr; r++) {
+        prim::block_sync();
+#pragma unroll
+        for (u32 e = 0u; e < CPL; e += 4u)
+            *reinterpret_cast<float4*>(&sm.red[kg][col0 + e]) =
+                make_float4(acc[r][e], acc[r][e + 1u], acc[r][e + 2u], acc[r][e + 3u]);
+        prim::block_sync();
+        if (tid < 128u) {
+            u32 c = tid << 2u;
+            float4 s = *reinterpret_cast<const float4*>(&sm.red[0][c]);
+#pragma unroll
+            for (u32 wi = 1u; wi < K_GROUPS; wi++) {
+                float4 qv = *reinterpret_cast<const float4*>(&sm.red[wi][c]);
+                s.x += qv.x; s.y += qv.y; s.z += qv.z; s.w += qv.w;
+            }
+            mma::y_t* d = ob + u64(r0 + r) * o_rs + mat_off + n0 + c;
+            if (((o_rs | o_bs | mat_off) & 3u) == 0u) mma::store_y4(d, s);
+            else {
+                mma::store_y(d, 0u, s.x); mma::store_y(d, 1u, s.y);
+                mma::store_y(d, 2u, s.z); mma::store_y(d, 3u, s.w);
+            }
+        }
+    }
+    if (tile == 0u && rope_w > 0u)
+        st_rope_tail(rot, pos, ob, batch, batches, r0, M_TILE, rows, o_rs, rope_w, rot_stride,
+                     rot_off, rope_out_off, turned, adjacent, theta, tid, 256u);
+}
+#define ST_WDEC_DEF(NAME, MT) \
+extern "C" __global__ __launch_bounds__(ST_64_THREADS, ST_WDEC_BLK) void NAME( \
+    const mma::x_t* x, const st_w_t* w, const mma::o_t* rot, const u32* pos, mma::y_t* out, \
+    u32 batches, u32 rows, u32 n, u32 k, u32 block, u32 first, u32 k_step, u32 x_bs, u32 x_rs, \
+    u32 o_bs, u32 o_rs, u32 mat_off, u32 rope_w, u32 rot_stride, u32 rot_off, u32 rope_out_off, \
+    u32 turned, u32 adjacent, float theta) { \
+    st_wide_i8g64_512<MT>(x, w, rot, pos, out, batches, rows, n, k, block, first, k_step, x_bs, \
+        x_rs, o_bs, o_rs, mat_off, rope_w, rot_stride, rot_off, rope_out_off, turned, adjacent, theta); \
+}
+ST_WDEC_DEF(tessera_stacked_wide_i8_r1, 1u)
+ST_WDEC_DEF(tessera_stacked_wide_i8_r2, 2u)
+ST_WDEC_DEF(tessera_stacked_wide_i8_r4, 4u)
+ST_WDEC_DEF(tessera_stacked_wide_i8_r8, 8u)
+#undef ST_WDEC_DEF
+#endif
 
 #endif

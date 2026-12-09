@@ -20,9 +20,11 @@ tessera_registry::knob_table! {
     tiled64_min_rows = 17, knob 1..=4096;
     tiled128_min_rows = 128, knob 64..=4096;
     i8g64_min_rows, knob 1..=4096, unset;
+    wide512_min_groups, knob 1..=1024, unset;
     min_blocks, knob 1..=16, unset;
     w64_min_blocks, knob 1..=16, unset;
     i8g64_min_rows = 12, chip "sm_121";
+    wide512_min_groups = 48, chip "sm_121";
 }
 
 tessera_registry::knob_table! {
@@ -78,6 +80,7 @@ pub(crate) struct RopeTail {
             self.form.name(),
             self.i8g,
             self.i8g64_bn,
+            self.wide512,
             (self.x_bf16, self.y_bf16, self.o_bf16),
         ),
     )),
@@ -97,6 +100,7 @@ pub(crate) struct FastStacked {
     pub wide: bool,
     pub tiled64_min_rows: usize,
     pub lanes16_min_rows: usize,
+    pub wide512: bool,
     pub min_blocks: Option<u32>,
     pub rope: Option<RopeTail>,
     pub x_bf16: bool,
@@ -108,22 +112,16 @@ pub(crate) struct FastStacked {
 }
 
 impl FastStacked {
+    pub(crate) fn tiled_64(&self) -> bool {
+        self.rows >= self.tiled64_min_rows && self.n.is_multiple_of(64) && self.k.is_multiple_of(32)
+    }
+
     pub(crate) fn wide_64(&self) -> bool {
-        self.wide
-            && self.rows >= self.tiled64_min_rows
-            && self.n.is_multiple_of(64)
-            && self.k.is_multiple_of(32)
+        self.wide && self.tiled_64()
     }
 
     pub(crate) fn lanes_64(&self) -> bool {
-        !self.wide
-            && self.rows >= self.tiled64_min_rows
-            && self.n.is_multiple_of(64)
-            && self.k.is_multiple_of(32)
-    }
-
-    pub(crate) fn tiled_64(&self) -> bool {
-        self.wide_64() || self.lanes_64()
+        !self.wide && self.tiled_64()
     }
 
     fn lanes_tc(&self) -> bool {
@@ -167,6 +165,9 @@ pub(crate) fn stacked_needs(k: &FastStacked) -> Needs {
             ..cuda_needs(bytes)
         };
     }
+    if k.wide512 {
+        return cuda_needs(if k.rows > 4 { 4 * 512 * 4 } else { 8 * 512 * 4 });
+    }
     if !(k.wide || k.lanes_tc() || k.lanes_16()) {
         return cuda_needs(if k.i8g == 64 { WARPS * 544 } else { 0 });
     }
@@ -201,6 +202,16 @@ pub(crate) fn stacked_source_for(k: &FastStacked) -> Source {
     let (entry, blk, o_bf16, src) = match (k.wide, k.tiled_64(), k.lanes_tc(), k.lanes_16()) {
         (true, true, _, _) => ("tessera_stacked_wide_64", "ST_WIDE64_BLK", k.o_bf16, true),
         (false, true, _, _) => ("tessera_stacked_lanes_64", "ST_LANES64_BLK", false, true),
+        (true, false, _, _) if k.wide512 => {
+            const W512: [&str; 4] = [
+                "tessera_stacked_wide_i8_r1",
+                "tessera_stacked_wide_i8_r2",
+                "tessera_stacked_wide_i8_r4",
+                "tessera_stacked_wide_i8_r8",
+            ];
+            let i = k.rows.next_power_of_two().trailing_zeros() as usize;
+            (W512[i], "ST_WDEC_BLK", k.o_bf16, true)
+        }
         (true, false, _, _) => ("tessera_stacked_wide", "ST_WIDE_BLK", k.o_bf16, true),
         (false, false, _, true) => ("tessera_stacked_lanes_16", "ST_WIDE_BLK", false, true),
         (false, false, true, false) => ("tessera_stacked_lanes_tc", "ST_TC_BLK", false, false),
@@ -226,6 +237,8 @@ fn stacked_load(k: &FastStacked, _: usize) -> Option<Load> {
     let (tiled, tc, l16) = (k.tiled_64(), k.lanes_tc(), k.lanes_16());
     let rtiles = k.rows.div_ceil(if tiled {
         64
+    } else if k.wide512 {
+        k.rows.next_power_of_two()
     } else if k.wide || tc || l16 {
         16
     } else {
@@ -244,6 +257,15 @@ fn stacked_load(k: &FastStacked, _: usize) -> Option<Load> {
             k.k as f64 / bk,
             Ops::default(),
             1024.0,
+        )
+    } else if k.wide512 {
+        let kg = if k.rows > 4 { 4.0 } else { 8.0 };
+        (
+            (k.n / 512) * k.batches * rtiles,
+            THREADS,
+            k.k as f64 / kg,
+            Ops::default(),
+            512.0,
         )
     } else if tc {
         (
@@ -311,6 +333,12 @@ fn stacked_launches(k: &FastStacked, step: &Step) -> Vec<Launch> {
     if k.wide {
         let (across, down, threads) = if k.wide_64() {
             (k.n / tile_n, k.batches * k.rows.div_ceil(64), THREADS)
+        } else if k.wide512 {
+            (
+                k.n / 512,
+                k.batches * k.rows.div_ceil(k.rows.next_power_of_two()),
+                THREADS,
+            )
         } else {
             (
                 k.n / WIDE_COLS,
@@ -669,6 +697,7 @@ pub(crate) fn check_stacked(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, Str
         wide,
         tiled64_min_rows,
         lanes16_min_rows: l.lanes16_min_rows(),
+        wide512: false,
         min_blocks: None,
         rope,
         x_bf16,
@@ -678,6 +707,14 @@ pub(crate) fn check_stacked(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, Str
         i8g64_bn: 0,
         form,
     };
+    k.wide512 = wide
+        && i8g == 64
+        && !k.wide_64()
+        && rows <= 8
+        && n.is_multiple_of(512)
+        && (step | block | first).is_multiple_of(16)
+        && w.wide512_min_groups()
+            .is_some_and(|mg| batches * (n / 512) >= mg);
     if k.tiled_64() && i8g64_fast {
         k.i8g64_bn = if k.n.is_multiple_of(128) && rows >= tiled128_min_rows {
             128

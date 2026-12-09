@@ -24,6 +24,7 @@ fn stacked_kernel(rows: usize, n: usize, k: usize, wide: bool) -> FastStacked {
         wide,
         tiled64_min_rows: 32,
         lanes16_min_rows: 5,
+        wide512: false,
         min_blocks: None,
         rope: None,
         x_bf16: false,
@@ -150,10 +151,11 @@ fn sm121_i8g64_tiled64_thresholds() {
             .pinned(Pins::all(f).activations(BF16_FORM))
     };
     let mut g_w = tessera_testkit::graphs::blocks(&[Dim::bounded(Rows, 64)], [16, 192, 512]);
+    let mut g_w64 = tessera_testkit::graphs::blocks(&[Dim::bounded(Rows, 64)], [64, 192, 512]);
     let mut g_l = tessera_testkit::graphs::blocks(&[Dim::bounded(Rows, 64)], [16, 256, 256]);
     let m = g_l.entries[0].outputs[0].node.0 as usize;
     g_l.nodes[m].args[1] = g_l.nodes[g_l.nodes[m].args[1].0 as usize].args[0];
-    for g in [&mut g_w, &mut g_l] {
+    for g in [&mut g_w, &mut g_w64, &mut g_l] {
         g.entries[0].inputs[0].ty.dtype = DType::Bf16;
         let x = g.nodes[g.entries[0].outputs[0].node.0 as usize].args[0].0 as usize;
         g.nodes[x].ty.dtype = DType::Bf16;
@@ -172,6 +174,11 @@ fn sm121_i8g64_tiled64_thresholds() {
         (&g_w, &g1, 12, "tessera_stacked_wide_64"),
         (&g_w, &rtx, 12, "tessera_stacked_wide"),
         (&g_w, &gbf, 12, "tessera_stacked_wide"),
+        (&g_w64, &g1, 1, "tessera_stacked_wide_i8_r1"),
+        (&g_w64, &g1, 4, "tessera_stacked_wide_i8_r4"),
+        (&g_w64, &g1, 8, "tessera_stacked_wide_i8_r8"),
+        (&g_w64, &rtx, 1, "tessera_stacked_wide"),
+        (&g_w64, &gbf, 1, "tessera_stacked_wide"),
     ];
     for (g, d, r, want) in cases {
         let p = lower(g, 0, &[(Rows, r)], d).unwrap();
