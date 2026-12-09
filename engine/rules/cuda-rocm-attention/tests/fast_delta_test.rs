@@ -462,17 +462,17 @@ fn fast_delta_wy_parity() {
 
 #[test]
 fn fast_delta_multislot_selection() {
-    let g = delta_graph(8, [64, 64, 128, 128], 1, DType::Bf16);
     let mut plat = common::test_platform("cuda", "sm_121", 96 * 1024);
     plat.bandwidth = 273e9;
     let dev = Device::default().on(plat).with_compute(Compute::Bf16);
-    for rows in [1u64, 4, 8, 16, 32, 64] {
-        let plan = lower(&g, 0, &[(Rows, rows)], &dev).expect("lower");
-        let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
-        let fast = names.contains(&"fast_delta_rows") || names.contains(&"fast_delta_rec");
-        assert!(
-            fast && !names.contains(&"delta_rows"),
-            "rows={rows}: {names:?}"
-        );
+    use DType::{Bf16, F32};
+    for (s, h, dt) in [(8, 64, Bf16), (1, 96, F32), (4, 96, F32)] {
+        let g = delta_graph(s, [h, h, 128, 128], 1, dt);
+        for rows in [1u64, 4, 8, 12, 16, 32, 64] {
+            let p = lower(&g, 0, &[(Rows, rows)], &dev).expect("lower");
+            let ks: Vec<_> = p.steps.iter().map(|x| x.kernel.name()).collect();
+            let ok = ks.iter().any(|n| n.starts_with("fast_delta_")) && !ks.contains(&"delta_rows");
+            assert!(ok, "s={s} h={h} {dt:?} rows={rows}: got {ks:?}");
+        }
     }
 }

@@ -195,6 +195,7 @@ slot_scan!(
         self.site.state.is_some(),
         self.threads,
         self.erase,
+        self.cuda,
     )),
     commit = commit,
 )]
@@ -204,6 +205,7 @@ pub(crate) struct Delta {
     keeping: Keeping,
     threads: usize,
     erase: bool,
+    cuda: bool,
 }
 
 impl Delta {
@@ -296,6 +298,18 @@ fn delta_load(k: &Delta, _: usize) -> Option<Load> {
     let qkd_bytes =
         rows * (d.kv_heads * d.key_width * 8 + d.heads * decay_elems * 4) as f64 * blocks_per_head;
     let vo_bytes = rows * (d.heads * d.width * 4) as f64;
+    // CUDA `col[128]` spills past K=64 (160B lmem at K=128).
+    let (held, spill_bytes) = if k.cuda && d.key_width > 64 {
+        let held = (d.key_width as f64 * 2.0).min(255.0);
+        let bytes = ((d.key_width - 64) * 5 / 2 * k.jobs()) as f64 * rows;
+        (held, bytes)
+    } else {
+        (0.0, 0.0)
+    };
+    let mut reads = vec![state_bytes + vo_bytes + qkd_bytes];
+    if spill_bytes > 0.0 {
+        reads.push(spill_bytes);
+    }
     Some(Load {
         threads: k.jobs(),
         group: k.threads,
@@ -304,10 +318,11 @@ fn delta_load(k: &Delta, _: usize) -> Option<Load> {
             float: (d.key_width * 4) as f64,
             special: d.key_width as f64,
             loads: d.key_width as f64,
+            held,
             ..Ops::default()
         },
-        reads: vec![state_bytes + vo_bytes + qkd_bytes],
-        written: state_bytes + vo_bytes,
+        reads,
+        written: state_bytes + vo_bytes + spill_bytes,
         flight: 4.0,
         ..Load::default()
     })
@@ -351,6 +366,7 @@ fn propose_site(
         keeping,
         threads,
         erase,
+        cuda: tree.chip.starts_with("sm_"),
     };
     Some(vec![Draft::new(kernel, reads, len)])
 }
