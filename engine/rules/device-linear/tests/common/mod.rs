@@ -4,13 +4,13 @@
 
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_graph::DimName::Rows;
-use tessera_graph::{Act, Dim, DimExpr, Graph, Node, NodeId, Op, PathSeg, Row, Stage, TensorType};
+use tessera_graph::{Act, Dim, DimExpr, Graph, Node, NodeId, Op, PathSeg, Row, Stage};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, Load as Stored};
 use tessera_lower::{Device, Limits, Plan, Platform, Settings, Weight, lower};
 use tessera_run::open;
 use tessera_run_device::testing::runs;
-use tessera_testkit::graphs::linear;
+use tessera_testkit::graphs::{linear, push_node};
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 
 /// Returns `(settings, platform)` when CUDA is selected and available.
@@ -48,17 +48,6 @@ pub fn tuned(mut dev: Device, knobs: &[impl AsRef<str>]) -> Device {
     dev
 }
 
-fn push(g: &mut Graph, op: Op, args: Vec<NodeId>, ty: TensorType) -> NodeId {
-    let id = NodeId(g.nodes.len() as u32);
-    g.nodes.push(Node {
-        op,
-        args,
-        ty,
-        numerics: None,
-    });
-    id
-}
-
 /// Sibling projections of widths `ns` sharing one input.
 pub fn multi_graph(rows: &[Dim], k: u64, ns: &[u64], early: Option<usize>, silu: bool) -> Graph {
     let mut g = linear(rows, k, ns[0]);
@@ -74,7 +63,7 @@ pub fn multi_graph(rows: &[Dim], k: u64, ns: &[u64], early: Option<usize>, silu:
         if early == Some(idx - 1) {
             let (prev, prev_ty) = mats[idx - 1].clone();
             let mut out = out_tmpl.clone();
-            out.node = push(&mut g, scale(), vec![prev], prev_ty);
+            out.node = push_node(&mut g, scale(), vec![prev], prev_ty);
             g.entries[0].outputs.push(out);
         }
         let mut w_ty = w0_ty.clone();
@@ -83,10 +72,10 @@ pub fn multi_graph(rows: &[Dim], k: u64, ns: &[u64], early: Option<usize>, silu:
         w_spec.path.push(PathSeg::Index(idx as u32));
         w_spec.ty = w_ty.clone();
         g.weights.push(w_spec);
-        let w_id = push(&mut g, Op::Weight(idx as u32), vec![], w_ty);
+        let w_id = push_node(&mut g, Op::Weight(idx as u32), vec![], w_ty);
         let mut m_ty = mat0.ty.clone();
         m_ty.shape = vec![DimExpr::Dim(Rows), DimExpr::Const(n)].into();
-        let m_id = push(&mut g, Op::Matmul, vec![x_in, w_id], m_ty.clone());
+        let m_id = push_node(&mut g, Op::Matmul, vec![x_in, w_id], m_ty.clone());
         mats.push((m_id, m_ty));
     }
     g.entries[0].outputs.clear();
@@ -100,9 +89,28 @@ pub fn multi_graph(rows: &[Dim], k: u64, ns: &[u64], early: Option<usize>, silu:
             scale()
         };
         let mut out = out_tmpl.clone();
-        out.node = push(&mut g, op, vec![m_id], m_ty);
+        out.node = push_node(&mut g, op, vec![m_id], m_ty);
         g.entries[0].outputs.push(out);
     }
+    g
+}
+
+/// `g` with an RMS norm of the matmul input.
+pub fn with_rms_x(mut g: Graph, eps: f32) -> Graph {
+    let mat_id = g.entries[0].outputs[0].node;
+    let mat = g.nodes[mat_id.0 as usize].clone();
+    let (x, w) = (mat.args[0], mat.args[1]);
+    g.nodes[mat_id.0 as usize] = Node {
+        op: Op::Row(Row(vec![Stage::Rms { eps }])),
+        args: vec![x],
+        ty: g.nodes[x.0 as usize].ty.clone(),
+        numerics: None,
+    };
+    g.entries[0].outputs[0].node = NodeId(g.nodes.len() as u32);
+    g.nodes.push(Node {
+        args: vec![mat_id, w],
+        ..mat
+    });
     g
 }
 
@@ -123,6 +131,13 @@ pub fn cuda_plat(arch: &str, units: usize, bw: f64, dyn_bytes: usize) -> Platfor
         p.row.as_mut().unwrap().mxfp8_tile = Some([16, 8, 32]);
     }
     p
+}
+
+/// The `fast_mm_mxfp8_multi` step of `p`, if any.
+pub fn find_multi(p: &Plan) -> Option<&tessera_lower::Step> {
+    p.steps
+        .iter()
+        .find(|s| s.kernel.name() == "fast_mm_mxfp8_multi")
 }
 
 /// Returns `(entry, preamble)` for a fixed CUDA kernel step.

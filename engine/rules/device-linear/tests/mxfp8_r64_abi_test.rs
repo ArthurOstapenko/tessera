@@ -2,11 +2,11 @@
 
 mod common;
 
-use common::{cuda_plat, multi_graph};
+use common::{cuda_plat, find_multi, multi_graph};
 use tessera_device_linear as _;
 use tessera_gpukit::backend::Backend;
 use tessera_graph::DimName::Rows;
-use tessera_graph::{Dim, Stage};
+use tessera_graph::{Dim, Graph, Stage};
 use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::named;
@@ -21,6 +21,9 @@ fn r64_smem_override_contract() {
     let rows = [Dim::bounded(Rows, 64)];
     let form = named("mxfp8").expect("mxfp8 form");
     let make_plat = |arch: &str, dyn_bytes: usize| cuda_plat(arch, 48, 273e9, dyn_bytes);
+    let plan = |g: &Graph, m: u64, dev: &Device| lower(g, 0, &[(Rows, m)], dev).unwrap();
+    let lin = |k, n| linear(&rows, k, n);
+    let dbuf = "tessera_mm_mxfp8_r64_dbuf";
 
     let check = |s: &tessera_lower::Step, want: &str, grp: usize, dyn_s: usize| {
         assert_eq!(override_entry(&s.kernel.source()), want);
@@ -38,23 +41,16 @@ fn r64_smem_override_contract() {
             (768u64, 10240u64, 48u64, "tessera_mm_mxfp8_r64", MX64_SMEM),
             (4608, 64, 48, "tessera_mm_mxfp8_r64_sk", MX64_SMEM + 16),
         ] {
-            let plan = lower(
-                &linear(&rows, k, n),
-                0,
-                &[(Rows, m)],
-                &dev.clone().favoring("fast_mm_r64_fallback"),
-            )
-            .expect("static fallback lowers");
-            check(&plan.steps[0], want, want_smem, 0);
+            let p = plan(&lin(k, n), m, &dev.clone().favoring("fast_mm_r64_fallback"));
+            check(&p.steps[0], want, want_smem, 0);
             if i == 1 {
-                let (_, smem) = apply_launch(plan.steps[0].kernel.shape().unwrap(), 0, None);
+                let (_, smem) = apply_launch(p.steps[0].kernel.shape().unwrap(), 0, None);
                 assert_eq!(smem, 0);
             }
         }
     }
 
-    let p100_nat = lower(&linear(&rows, 768, 10240), 0, &[(Rows, 48)], &sm100)
-        .expect("unfavored sm_100 lowers");
+    let p100_nat = plan(&lin(768, 10240), 48, &sm100);
     check(&p100_nat.steps[0], "tessera_mm_mxfp8_r64", MX64_SMEM, 0);
 
     // sm_121 99 KB admits k%256 r64_mx8 under Bf16.
@@ -62,8 +58,7 @@ fn r64_smem_override_contract() {
         .on(make_plat("sm_121", 99 * 1024))
         .pinned(Pins::all(form));
     let sm121_bf16 = sm121.clone().with_compute(Compute::Bf16);
-    let p121_nat_k256 = lower(&linear(&rows, 768, 10240), 0, &[(Rows, 48)], &sm121_bf16)
-        .expect("unfavored sm_121 k%256 lowers");
+    let p121_nat_k256 = plan(&lin(768, 10240), 48, &sm121_bf16);
     assert_eq!(
         override_entry(&p121_nat_k256.steps[0].kernel.source()),
         "tessera_mm_mxfp8_prep"
@@ -72,23 +67,13 @@ fn r64_smem_override_contract() {
         p121_nat_k256.steps[0].kernel.shape(),
         Some(Shape::grid((18, 1), 256))
     );
-    let p_bf16 = lower(
-        &with_bf16_x(linear(&rows, 768, 10240)),
-        0,
-        &[(Rows, 49)],
-        &sm121_bf16,
-    )
-    .expect("bf16 prep lowers");
+    let p_bf16 = plan(&with_bf16_x(lin(768, 10240)), 49, &sm121_bf16);
     assert_eq!(
         p_bf16.steps[0].kernel.shape(),
         Some(Shape::grid((10, 1), 256))
     );
-    check(
-        &p121_nat_k256.steps[1],
-        "tessera_mm_mxfp8_r64_mx8_k256",
-        0,
-        50_688,
-    );
+    let k256 = "tessera_mm_mxfp8_r64_mx8_k256";
+    check(&p121_nat_k256.steps[1], k256, 0, 50_688);
 
     // Exact compute rejects lossy prep r64_mx8 lowering.
     for favor in [None, Some("fast_mm_mx8_r64"), Some("fast_mm_mx8_r64_wide")] {
@@ -96,45 +81,29 @@ fn r64_smem_override_contract() {
             Some(r) => sm121.clone().favoring(r),
             None => sm121.clone(),
         };
-        let p_ex = lower(&linear(&rows, 768, 10240), 0, &[(Rows, 48)], &dev_ex)
-            .expect("Exact sm_121 lowers");
+        let p_ex = plan(&lin(768, 10240), 48, &dev_ex);
         assert!(
             p_ex.steps
                 .iter()
                 .all(|s| s.kernel.name() != "fast_mm_mxfp8_prep"),
             "Exact prep {favor:?}"
         );
-        assert_eq!(
-            override_entry(&p_ex.steps[0].kernel.source()),
-            "tessera_mm_mxfp8_r64_dbuf"
-        );
+        assert_eq!(override_entry(&p_ex.steps[0].kernel.source()), dbuf);
     }
 
     // Narrow n<256 retains natural unfavored r64_dbuf lowering.
-    let p121_nat =
-        lower(&linear(&rows, 256, 192), 0, &[(Rows, 48)], &sm121_bf16).expect("narrow-n");
-    check(
-        &p121_nat.steps[0],
-        "tessera_mm_mxfp8_r64_dbuf",
-        0,
-        MX64_DBUF_SMEM,
-    );
+    let p121_nat = plan(&lin(256, 192), 48, &sm121_bf16);
+    check(&p121_nat.steps[0], dbuf, 0, MX64_DBUF_SMEM);
     let g_pf = with_bf16_x(linear(&[Dim::bounded(Rows, 2048)], 8192, 256));
-    let pf = lower(&g_pf, 0, &[(Rows, 2048)], &sm121_bf16).unwrap();
+    let pf = plan(&g_pf, 2048, &sm121_bf16);
     assert!(override_entry(&pf.steps[1].kernel.source()).contains("mxfp8_mx8"));
     let mut dbuf_keys = Vec::new();
     for (k, n, m, want) in [
-        (768u64, 10240u64, 48u64, "tessera_mm_mxfp8_r64_dbuf"),
+        (768u64, 10240u64, 48u64, dbuf),
         (4608, 64, 48, "tessera_mm_mxfp8_r64_dbuf_sk"),
     ] {
-        let plan = lower(
-            &linear(&rows, k, n),
-            0,
-            &[(Rows, m)],
-            &sm121.clone().favoring("fast_mm"),
-        )
-        .expect("sm_121 direct lowers");
-        let step = &plan.steps[0];
+        let p = plan(&lin(k, n), m, &sm121.clone().favoring("fast_mm"));
+        let step = &p.steps[0];
         check(step, want, 0, MX64_DBUF_SMEM);
         let key = want.to_string();
         assert!(step.kernel.needs().mxfp8_tile);
@@ -147,83 +116,36 @@ fn r64_smem_override_contract() {
         dbuf_keys.push(key);
     }
 
-    for (count, n, split_pad, want_dbuf, want_legacy) in [
-        (
-            2u32,
-            2048u64,
-            0usize,
-            "tessera_mm_mxfp8_r64_dbuf_m2",
-            "tessera_mm_mxfp8_r64_m2",
-        ),
-        (
-            3,
-            2048,
-            0,
-            "tessera_mm_mxfp8_r64_dbuf_m3",
-            "tessera_mm_mxfp8_r64_m3",
-        ),
-        (
-            2,
-            1024,
-            16,
-            "tessera_mm_mxfp8_r64_dbuf_m2_sk",
-            "tessera_mm_mxfp8_r64_m2_sk",
-        ),
-        (
-            3,
-            512,
-            16,
-            "tessera_mm_mxfp8_r64_dbuf_m3_sk",
-            "tessera_mm_mxfp8_r64_m3_sk",
-        ),
+    for (count, n, split_pad, sfx) in [
+        (2usize, 2048u64, 0usize, "m2"),
+        (3, 2048, 0, "m3"),
+        (2, 1024, 16, "m2_sk"),
+        (3, 512, 16, "m3_sk"),
     ] {
-        let g = multi_graph(&rows, 2304, &vec![n; count as usize], None, false);
-        let p121 = lower(
-            &g,
-            0,
-            &[(Rows, 48)],
-            &sm121.clone().favoring("fast_mm_multi"),
-        )
-        .expect("sm_121 multi lowers");
-        let s121 = p121
-            .steps
-            .iter()
-            .find(|s| s.kernel.name() == "fast_mm_mxfp8_multi")
-            .expect("expected sm_121 multi");
-        check(s121, want_dbuf, split_pad, MX64_DBUF_SMEM);
-        dbuf_keys.push(want_dbuf.to_string());
+        let (want_dbuf, want_legacy) = (
+            format!("tessera_mm_mxfp8_r64_dbuf_{sfx}"),
+            format!("tessera_mm_mxfp8_r64_{sfx}"),
+        );
+        let g = multi_graph(&rows, 2304, &vec![n; count], None, false);
+        let multi_dev = sm121.clone().favoring("fast_mm_multi");
+        let p121 = plan(&g, 48, &multi_dev);
+        let s121 = find_multi(&p121).expect("expected sm_121 multi");
+        check(s121, &want_dbuf, split_pad, MX64_DBUF_SMEM);
+        dbuf_keys.push(want_dbuf);
         for dev in [&sm100, &small_dev] {
-            let p_fb = lower(
-                &g,
-                0,
-                &[(Rows, 48)],
-                &dev.clone().favoring("fast_mm_multi_fallback"),
-            )
-            .expect("fallback multi lowers");
-            let s_fb = p_fb
-                .steps
-                .iter()
-                .find(|s| s.kernel.name() == "fast_mm_mxfp8_multi")
-                .expect("expected fallback multi");
-            check(s_fb, want_legacy, MX64_SMEM + split_pad, 0);
+            let fb_dev = dev.clone().favoring("fast_mm_multi_fallback");
+            let p_fb = plan(&g, 48, &fb_dev);
+            let s_fb = find_multi(&p_fb).expect("expected fallback multi");
+            check(s_fb, &want_legacy, MX64_SMEM + split_pad, 0);
         }
     }
 
     // Small split multi reserves 16-byte padded static smem.
     for (k, smem) in [(2304u64, 2 * 16 * 72 * 4), (2560u64, 2 * 16 * 140 * 4)] {
         let g_sm = multi_graph(&rows, k, &[512; 3], None, false);
-        let p_sm = lower(
-            &g_sm,
-            0,
-            &[(Rows, 8)],
-            &sm121.clone().favoring("fast_mm_multi"),
-        )
-        .expect("small split multi lowers");
-        let s_sm = p_sm
-            .steps
-            .iter()
-            .find(|s| s.kernel.name() == "fast_mm_mxfp8_multi")
-            .expect("expected small split multi");
+        let multi_dev = sm121.clone().favoring("fast_mm_multi");
+        let p_sm = plan(&g_sm, 8, &multi_dev);
+        let s_sm = find_multi(&p_sm).expect("expected small split multi");
         assert_eq!(
             override_entry(&s_sm.kernel.source()),
             "tessera_mm_mxfp8_r8_m3_sk"
@@ -246,10 +168,9 @@ fn r64_smem_override_contract() {
             "legacy file must not match {key}"
         );
     }
-    let dbuf_key = "tessera_mm_mxfp8_r64_dbuf";
-    std::fs::write(files.path(dbuf_key), "// dynamic override").unwrap();
+    std::fs::write(files.path(dbuf), "// dynamic override").unwrap();
     assert!(matches!(
-        files.scan(dbuf_key, false, || "planned".to_string()),
+        files.scan(dbuf, false, || "planned".to_string()),
         Some(Pending::Compile { .. })
     ));
     let _ = std::fs::remove_dir_all(&dir);
@@ -269,50 +190,26 @@ fn mxfp8_exact_rejects_prep() {
         .clone();
     let g_epi = with_stage(base_epi, Stage::Add, Some(epi_ty));
 
-    // Exact rejects lossy prep r64_mx8 on matmul and epilogue.
-    for rule in ["fast_mm_mx8_r64", "fast_mm_mx8_r64_wide"] {
-        for g in [linear(&rows, 2304, 3072), g_epi.clone()] {
-            let p = lower(&g, 0, &[(Rows, 32)], &dev_exact.clone().favoring(rule))
-                .expect("Exact lowers");
-            assert!(
-                p.steps
-                    .iter()
-                    .all(|s| s.kernel.name() != "fast_mm_mxfp8_prep"),
-                "Exact must not pick prep via {rule}"
-            );
-        }
-    }
-
-    // Exact rejects lossy prep prefill mx8_wide split.
-    let p_pf = lower(
-        &linear(&prefill_rows, 2304, 384),
-        0,
-        &[(Rows, 2048)],
-        &dev_exact.clone().favoring("fast_mm_mx8_wide"),
-    )
-    .expect("Exact prefill lowers");
-    assert!(
-        p_pf.steps
-            .iter()
-            .all(|s| override_entry(&s.kernel.source()) != "tessera_mm_mxfp8_mx8_sk"),
-        "Exact must not pick fast_mm_mx8_wide split"
-    );
-
-    // Exact rejects lossy prep multi_mx8 rules.
+    let g_mx = linear(&rows, 2304, 3072);
+    let g_pf = linear(&prefill_rows, 2304, 384);
     let g_multi = multi_graph(&rows, 2304, &[1024; 3], None, false);
-    for rule in ["fast_mm_multi_mx8", "fast_mm_multi_mx8_wide"] {
-        let pm = lower(
-            &g_multi,
-            0,
-            &[(Rows, 16)],
-            &dev_exact.clone().favoring(rule),
-        )
-        .expect("Exact multi lowers");
+    type Bad = fn(&tessera_lower::Step) -> bool;
+    let prep: Bad = |s| s.kernel.name() == "fast_mm_mxfp8_prep";
+    let mx8_sk: Bad = |s| override_entry(&s.kernel.source()) == "tessera_mm_mxfp8_mx8_sk";
+    // Exact rejects lossy prep r64_mx8, prefill mx8_wide split and multi_mx8.
+    for (g, m, rule, bad) in [
+        (&g_mx, 32, "fast_mm_mx8_r64", prep),
+        (&g_epi, 32, "fast_mm_mx8_r64", prep),
+        (&g_mx, 32, "fast_mm_mx8_r64_wide", prep),
+        (&g_epi, 32, "fast_mm_mx8_r64_wide", prep),
+        (&g_pf, 2048, "fast_mm_mx8_wide", mx8_sk),
+        (&g_multi, 16, "fast_mm_multi_mx8", prep),
+        (&g_multi, 16, "fast_mm_multi_mx8_wide", prep),
+    ] {
+        let p = lower(g, 0, &[(Rows, m)], &dev_exact.clone().favoring(rule)).unwrap();
         assert!(
-            pm.steps
-                .iter()
-                .all(|s| s.kernel.name() != "fast_mm_mxfp8_prep"),
-            "Exact multi must not pick prep via {rule}"
+            !p.steps.iter().any(bad),
+            "Exact must not pick prep via {rule}"
         );
     }
 }

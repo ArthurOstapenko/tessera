@@ -6,9 +6,9 @@ use tessera_device_linear as _;
 use tessera_kernels as _;
 use tessera_linear as _;
 
-use common::{cuda_plat, cuda_platform, floats_weight, parity, same};
+use common::{cuda_plat, cuda_platform, floats_weight, parity, same, with_rms_x};
 use tessera_graph::DimName::Rows;
-use tessera_graph::{DType, Dim, Graph, Node, NodeId, Op, Row, Stage};
+use tessera_graph::{DType, Dim, Graph};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Pins};
 use tessera_lower::{Device, lower};
 use tessera_testkit::Noise;
@@ -21,25 +21,10 @@ fn f32_mm_graph(n: u64, k: u64, rms: Option<f32>) -> Graph {
     }
     g.weights[0].ty.dtype = DType::F32;
     g.entries[0].inputs[0].ty.dtype = DType::F32;
-    if let Some(eps) = rms {
-        let mm = g.nodes.pop().unwrap();
-        let x = mm.args[0];
-        let xty = g.nodes[x.0 as usize].ty.clone();
-        let w = mm.args[1];
-        let rms_id = NodeId(g.nodes.len() as u32);
-        g.nodes.push(Node {
-            op: Op::Row(Row(vec![Stage::Rms { eps }])),
-            args: vec![x],
-            ty: xty,
-            numerics: None,
-        });
-        g.nodes.push(Node {
-            args: vec![rms_id, w],
-            ..mm
-        });
-        g.entries[0].outputs[0].node = NodeId(g.nodes.len() as u32 - 1);
+    match rms {
+        Some(eps) => with_rms_x(g, eps),
+        None => g,
     }
-    g
 }
 
 fn cuda_sm120() -> Device {
@@ -97,27 +82,10 @@ fn run_cuda_cases(rms: Option<f32>, seed: u64, cases: &[(usize, usize, usize, &s
 
 #[test]
 fn f32_narrow_cuda_parity() {
-    run_cuda_cases(
-        None,
-        2026,
-        &[
-            (1, 8, 12288, "fast_gemv_f32"),
-            (64, 8, 12288, "fast_mm_f32"),
-            (16, 12, 1024, "fast_mm_f32"),
-        ],
-    );
-}
-
-#[test]
-fn f32_narrow_rms_parity() {
-    run_cuda_cases(
-        Some(1e-5),
-        3031,
-        &[
-            (1, 8, 12288, "fast_gemv_f32"),
-            (64, 8, 12288, "fast_mm_f32"),
-        ],
-    );
+    let (gemv, mm) = ("fast_gemv_f32", "fast_mm_f32");
+    let plain = [(1, 8, 12288, gemv), (64, 8, 12288, mm), (16, 12, 1024, mm)];
+    run_cuda_cases(None, 2026, &plain);
+    run_cuda_cases(Some(1e-5), 3031, &plain[..2]);
 }
 
 #[test]

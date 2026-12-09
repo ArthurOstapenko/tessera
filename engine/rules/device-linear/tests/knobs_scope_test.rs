@@ -88,25 +88,13 @@ fn gemv_scope() {
             c.check(&h, &m, cs, &sp, &format!("#define {blk} 2"))
         );
     }
-    let ent = |r, a, bw, sp| {
+    let ent = |r, a, bw, sp: &str| {
         let p = lower(&g, 0, &[(Rows, r)], &dev(a, bw, "bf16", "fast_gemv", sp)).unwrap();
         p.steps[0].kernel.source().entry().to_owned()
     };
     let (base, nar) = ("tessera_gemv_bf16", "tessera_gemv_bf16_narrow");
-    for (bw, sp, b, t) in [
-        (
-            273e9,
-            "fast_gemv_bf16:narrow_max_n=256,rows=1..1,chip=sm_120",
-            base,
-            nar,
-        ),
-        (
-            1792e9,
-            "fast_gemv_bf16:narrow_max_n=1,rows=1..1,chip=sm_120",
-            nar,
-            base,
-        ),
-    ] {
+    for (bw, max_n, b, t) in [(273e9, 256, base, nar), (1792e9, 1, nar, base)] {
+        let sp = &format!("fast_gemv_bf16:narrow_max_n={max_n},rows=1..1,chip=sm_120");
         assert_eq!(
             (ent(1, "sm_120", bw, ""), ent(1, "sm_120", bw, sp)),
             (b.into(), t.into())

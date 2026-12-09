@@ -2,13 +2,12 @@ use crate::stacked::{
     FastStacked, lanes_source, stacked_needs, stacked_source, stacked_source_for,
 };
 use tessera_graph::DimName::Rows;
-use tessera_graph::{
-    DType, Dim, Node, NodeId, Op, Pairs, Port, Role, Row, Stage, TensorType, View,
-};
+use tessera_graph::{DType, Dim, Op, Pairs, Port, Role, Row, Stage, TensorType, View};
 use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::BF16_FORM;
 use tessera_lower::{Device, Limits, Pins, Platform, lower};
+use tessera_testkit::graphs::push_node;
 
 fn stacked_kernel(rows: usize, n: usize, k: usize, wide: bool) -> FastStacked {
     FastStacked {
@@ -82,120 +81,86 @@ fn stacked_source_has_64() {
 #[test]
 fn stacked_fuses_join_rope() {
     let mut g = tessera_testkit::graphs::blocks(&[Dim::bounded(Rows, 256)], [16, 128, 512]);
-    let heads = g
-        .dims
-        .iter()
-        .find(|d| d.name.as_str() == "Heads")
-        .unwrap()
-        .name;
-    let latent = g
-        .dims
-        .iter()
-        .find(|d| d.name.as_str() == "Latent")
-        .unwrap()
-        .name;
+    let dim = |name: &str| {
+        g.dims
+            .iter()
+            .find(|d| d.name.as_str() == name)
+            .unwrap()
+            .name
+    };
+    let (heads, latent) = (dim("Heads"), dim("Latent"));
     let rot_ty = TensorType::new(vec![Rows.into(), heads.into(), 64u64.into()], DType::F32);
     let pos_ty = TensorType::new(vec![Rows.into()], DType::U32);
-    let rot_in = NodeId(g.nodes.len() as u32);
-    g.nodes.push(Node {
-        op: Op::Input { entry: 0, port: 2 },
-        args: vec![],
-        ty: rot_ty.clone(),
-        numerics: None,
-    });
-    let pos_in = NodeId(g.nodes.len() as u32);
-    g.nodes.push(Node {
-        op: Op::Input { entry: 0, port: 3 },
-        args: vec![],
-        ty: pos_ty.clone(),
-        numerics: None,
-    });
-    g.entries[0].inputs.push(Port {
-        role: Role::Logits,
-        ty: rot_ty.clone(),
-    });
-    g.entries[0].inputs.push(Port {
-        role: Role::Logits,
-        ty: pos_ty,
-    });
+    let rot_in = push_node(
+        &mut g,
+        Op::Input { entry: 0, port: 2 },
+        vec![],
+        rot_ty.clone(),
+    );
+    let pos_in = push_node(
+        &mut g,
+        Op::Input { entry: 0, port: 3 },
+        vec![],
+        pos_ty.clone(),
+    );
+    for ty in [rot_ty.clone(), pos_ty] {
+        g.entries[0].inputs.push(Port {
+            role: Role::Logits,
+            ty,
+        });
+    }
     let keys = g.entries[0].outputs[0].node;
     let perm_ty = TensorType::new(vec![Rows.into(), heads.into(), latent.into()], DType::F32);
-    let perm = NodeId(g.nodes.len() as u32);
-    g.nodes.push(Node {
-        op: Op::View(View::Permute(vec![1, 0, 2])),
-        args: vec![keys],
-        ty: perm_ty,
-        numerics: None,
-    });
-    let rope = NodeId(g.nodes.len() as u32);
-    g.nodes.push(Node {
-        op: Op::Row(Row(vec![Stage::Rope {
-            theta: 1e4,
-            pairs: Pairs::Adjacent,
-            turned: None,
-        }])),
-        args: vec![rot_in, pos_in],
-        ty: rot_ty,
-        numerics: None,
-    });
+    let perm = push_node(
+        &mut g,
+        Op::View(View::Permute(vec![1, 0, 2])),
+        vec![keys],
+        perm_ty,
+    );
+    let rope = Op::Row(Row(vec![Stage::Rope {
+        theta: 1e4,
+        pairs: Pairs::Adjacent,
+        turned: None,
+    }]));
+    let rope = push_node(&mut g, rope, vec![rot_in, pos_in], rot_ty);
     let out_ty = TensorType::new(
         vec![Rows.into(), heads.into(), (512u64 + 64u64).into()],
         DType::F32,
     );
-    let joined = NodeId(g.nodes.len() as u32);
-    g.nodes.push(Node {
-        op: Op::View(View::Concat),
-        args: vec![perm, rope],
-        ty: out_ty,
-        numerics: None,
-    });
+    let joined = push_node(&mut g, Op::View(View::Concat), vec![perm, rope], out_ty);
     g.entries[0].outputs[0].node = joined;
 
-    let cuda = Platform {
+    let plat = |arch: &str, name: &str, units, bandwidth| Platform {
         backend: "cuda".into(),
-        arch: "sm_90".into(),
-        name: "NVIDIA H100".into(),
-        units: 132,
-        bandwidth: 3350e9,
+        arch: arch.into(),
+        name: name.into(),
+        units,
+        bandwidth,
         ..Platform::host(Limits::assumed())
     };
-    let dev = Device::default().on(cuda).pinned(Pins::all(BF16_FORM));
-    for (rows, want) in [
-        (1u64, "tessera_stacked_wide"),
-        (64u64, "tessera_stacked_wide_64"),
-    ] {
-        let plan = lower(&g, 0, &[(Rows, rows)], &dev).unwrap();
-        let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
-        assert!(!names.contains(&"join_rope"), "rows={rows} names={names:?}");
-        let fused = plan
-            .steps
-            .iter()
-            .find(|s| s.kernel.name() == "fast_stacked_wide")
-            .unwrap();
-        assert_eq!(fused.reads.len(), 4);
-        assert_eq!(fused.kernel.source().entry(), want);
-    }
     let i8 = tessera_lower::form::named("int8_g64").unwrap();
-    let dev_i8 = Device::default()
-        .on(Platform {
-            backend: "cuda".into(),
-            arch: "sm_120".into(),
-            name: "NVIDIA RTX".into(),
-            units: 188,
-            bandwidth: 1792e9,
-            ..Platform::host(Limits::assumed())
-        })
-        .pinned(Pins::all(i8).activations(BF16_FORM));
-    for (rows, want) in [
-        (1u64, "tessera_stacked_wide"),
-        (64u64, "tessera_stacked_wide_64"),
+    let h100 = plat("sm_90", "NVIDIA H100", 132, 3350e9);
+    let rtx = plat("sm_120", "NVIDIA RTX", 188, 1792e9);
+    for dev in [
+        Device::default().on(h100).pinned(Pins::all(BF16_FORM)),
+        Device::default()
+            .on(rtx)
+            .pinned(Pins::all(i8).activations(BF16_FORM)),
     ] {
-        let p = lower(&g, 0, &[(Rows, rows)], &dev_i8).unwrap();
-        let f = p
-            .steps
-            .iter()
-            .find(|s| s.kernel.name() == "fast_stacked_wide")
-            .unwrap();
-        assert_eq!(f.kernel.source().entry(), want);
+        for (rows, want) in [
+            (1u64, "tessera_stacked_wide"),
+            (64, "tessera_stacked_wide_64"),
+        ] {
+            let plan = lower(&g, 0, &[(Rows, rows)], &dev).unwrap();
+            let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+            assert!(!names.contains(&"join_rope"), "rows={rows} names={names:?}");
+            let fused = plan
+                .steps
+                .iter()
+                .find(|s| s.kernel.name() == "fast_stacked_wide")
+                .unwrap();
+            assert_eq!(fused.reads.len(), 4);
+            assert_eq!(fused.kernel.source().entry(), want);
+        }
     }
 }

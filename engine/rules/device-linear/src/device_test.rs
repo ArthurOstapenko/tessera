@@ -25,7 +25,7 @@ pub(crate) fn with_knobs(specs: &[&str]) -> Knobs {
         k
     })
 }
-fn fixed_src(k: &dyn Kernel) -> (&'static str, &'static str) {
+pub(crate) fn fixed_src(k: &dyn Kernel) -> (&'static str, &'static str) {
     let Source::Fixed { text, entry, .. } = k.source() else {
         panic!("expected fixed source");
     };
@@ -246,29 +246,30 @@ fn fast_mm_loads() {
     let (i4, i4s) = ("fast_mm_int4", "fast_mm_int4_sk");
     let (b, x, q) = ("bf16", "mxfp8", "int4_g32");
     let cases = [
-        (4096, 12288, 16, b, bf, "tessera_mm_bf16", false),
-        (12288, 4096, 16, b, bf, "tessera_mm_bf16_ks2", false),
-        (36864, 1536, 8, b, bs, "tessera_mm_bf16_sk", false),
-        (6144, 4096, 8, x, mx, "tessera_mm_mxfp8_r8", true),
-        (6144, 576, 8, x, ms, "tessera_mm_mxfp8_r8_sk", true),
-        (12288, 6144, 16, x, mx, "tessera_mm_mxfp8_r16", true),
-        (6144, 576, 16, x, ms, "tessera_mm_mxfp8_r16_sk", true),
-        (12288, 6144, 24, x, mx, "tessera_mm_mxfp8_r32", true),
-        (6144, 576, 24, x, ms, "tessera_mm_mxfp8_r32_sk", true),
-        (2048, 4096, 256, x, mx, "tessera_mm_mxfp8_r64_dbuf", true),
-        (12288, 6144, 40, x, ms, "tessera_mm_mxfp8_r64_dbuf_sk", true),
-        (4096, 6144, 4, q, i4, "tessera_mm_int4_r8", false),
-        (4096, 512, 8, q, i4s, "tessera_mm_int4_r8_sk", false),
-        (4096, 6144, 12, q, i4, "tessera_mm_int4_r16", false),
-        (4096, 512, 16, q, i4s, "tessera_mm_int4_r16_sk", false),
-        (4096, 6144, 256, q, i4, "tessera_mm_int4_r64", false),
-        (4096, 2048, 32, q, i4s, "tessera_mm_int4_r64_sk", false),
+        (4096, 12288, 16, b, bf, "bf16", false),
+        (12288, 4096, 16, b, bf, "bf16_ks2", false),
+        (36864, 1536, 8, b, bs, "bf16_sk", false),
+        (6144, 4096, 8, x, mx, "mxfp8_r8", true),
+        (6144, 576, 8, x, ms, "mxfp8_r8_sk", true),
+        (12288, 6144, 16, x, mx, "mxfp8_r16", true),
+        (6144, 576, 16, x, ms, "mxfp8_r16_sk", true),
+        (12288, 6144, 24, x, mx, "mxfp8_r32", true),
+        (6144, 576, 24, x, ms, "mxfp8_r32_sk", true),
+        (2048, 4096, 256, x, mx, "mxfp8_r64_dbuf", true),
+        (12288, 6144, 40, x, ms, "mxfp8_r64_dbuf_sk", true),
+        (4096, 6144, 4, q, i4, "int4_r8", false),
+        (4096, 512, 8, q, i4s, "int4_r8_sk", false),
+        (4096, 6144, 12, q, i4, "int4_r16", false),
+        (4096, 512, 16, q, i4s, "int4_r16_sk", false),
+        (4096, 6144, 256, q, i4, "int4_r64", false),
+        (4096, 2048, 32, q, i4s, "int4_r64_sk", false),
     ];
     for (k, n, m, form, want_kind, want_entry, want_e4m3) in cases {
         let (kind, entry, reads, load) =
             mm_draft(&linear(&rows, k, n), m, form, Knobs::default(), false)
                 .expect("matched fast_mm");
-        assert_eq!((kind, entry, reads), (want_kind, want_entry, 2));
+        let want_entry = format!("tessera_mm_{want_entry}");
+        assert_eq!((kind, entry, reads), (want_kind, want_entry.as_str(), 2));
         assert!(load.trip.bf16_flops > 0.0, "{entry}");
         assert!(load.trip.loads > 0.0 && load.trip.width > 0.0, "{entry}");
         assert_eq!(load.trip.e4m3 > 0.0, want_e4m3, "{entry}");

@@ -9,8 +9,8 @@ use tessera_linear as _;
 
 use tessera_graph::DimName::{Context, Rows};
 use tessera_graph::{
-    DType, Dim, DimExpr, Entry, EntryKind, Graph, Node, NodeId, Op, Output, Placement, Port, Role,
-    Shape, TensorType, View, Weight,
+    DType, Dim, DimExpr, Entry, EntryKind, Graph, NodeId, Op, Output, Port, Role, TensorType, View,
+    Weight,
 };
 use tessera_lower::form::BF16_FORM;
 use tessera_lower::{
@@ -18,39 +18,25 @@ use tessera_lower::{
     lower,
 };
 use tessera_testkit::Noise;
+use tessera_testkit::graphs::push_node;
 
 type Spec = (u64, u64, u64, u64, u64, bool, bool, bool, DType);
 const F32: DType = DType::F32;
 
 fn ty(dtype: DType, dims: Vec<DimExpr>) -> TensorType {
-    TensorType {
-        dtype,
-        shape: Shape(dims),
-        placement: Placement::Replicated,
-    }
+    TensorType::new(dims, dtype)
 }
 
 fn d3(a: impl Into<DimExpr>, b: impl Into<DimExpr>, c: impl Into<DimExpr>) -> Vec<DimExpr> {
     vec![a.into(), b.into(), c.into()]
 }
 
-fn push(g: &mut Graph, op: Op, args: Vec<NodeId>, t: TensorType) -> NodeId {
-    let id = NodeId(g.nodes.len() as u32);
-    g.nodes.push(Node {
-        op,
-        args,
-        ty: t,
-        numerics: None,
-    });
-    id
-}
-
 fn perm(g: &mut Graph, x: NodeId, order: Vec<u32>, dt: DType, dims: Vec<DimExpr>) -> NodeId {
-    push(g, Op::View(View::Permute(order)), vec![x], ty(dt, dims))
+    push_node(g, Op::View(View::Permute(order)), vec![x], ty(dt, dims))
 }
 
 fn rsh(g: &mut Graph, x: NodeId, t: TensorType) -> NodeId {
-    push(g, Op::View(View::Reshape(t.shape.clone())), vec![x], t)
+    push_node(g, Op::View(View::Reshape(t.shape.clone())), vec![x], t)
 }
 
 fn add_w(g: &mut Graph, t: TensorType) -> NodeId {
@@ -58,7 +44,7 @@ fn add_w(g: &mut Graph, t: TensorType) -> NodeId {
         path: vec![],
         ty: t.clone(),
     });
-    push(g, Op::Weight(0), vec![], t)
+    push_node(g, Op::Weight(0), vec![], t)
 }
 
 fn finish(g: &mut Graph, ins: Vec<TensorType>, node: NodeId) {
@@ -87,7 +73,7 @@ fn stacked_graph(s: Spec) -> Graph {
     let wl = add_w(&mut g, ty(F32, vec![(b * wr).into(), wc.into()]));
     let xd = |w: u64| if pin { d3(Rows, b, w) } else { d3(b, Rows, w) };
     let in_ty = ty(dt, xd(xw));
-    let mut x = push(
+    let mut x = push_node(
         &mut g,
         Op::Input { entry: 0, port: 0 },
         vec![],
@@ -99,7 +85,7 @@ fn stacked_graph(s: Spec) -> Graph {
             start: xo.into(),
             len: k.into(),
         });
-        x = push(&mut g, sl, vec![x], ty(dt, xd(k)));
+        x = push_node(&mut g, sl, vec![x], ty(dt, xd(k)));
     }
     if pin {
         x = perm(&mut g, x, vec![1, 0, 2], dt, d3(b, Rows, k));
@@ -108,7 +94,7 @@ fn stacked_graph(s: Spec) -> Graph {
     if sw {
         w = perm(&mut g, w, vec![0, 2, 1], F32, d3(b, n, k));
     }
-    let mut out = push(&mut g, Op::Matmul, vec![x, w], ty(F32, d3(b, Rows, n)));
+    let mut out = push_node(&mut g, Op::Matmul, vec![x, w], ty(F32, d3(b, Rows, n)));
     if pout {
         out = perm(&mut g, out, vec![1, 0, 2], F32, d3(Rows, b, n));
     }
@@ -259,7 +245,7 @@ fn stacked_fused_kept_reject() {
         let ids = ty(DType::U32, vec![Rows.into()]);
         let ins = vec![ty(F32, vec![Rows.into(), 64u64.into()]), ids.clone(), ids];
         for (i, t) in ins.iter().enumerate() {
-            push(
+            push_node(
                 &mut g,
                 Op::Input {
                     entry: 0,
@@ -271,7 +257,7 @@ fn stacked_fused_kept_reject() {
         }
         let xt = ty(F32, d3(2u64, Context, 64u64));
         g.kept.push(xt.clone());
-        let mut x = push(
+        let mut x = push_node(
             &mut g,
             Op::Append(0),
             vec![NodeId(0), NodeId(1), NodeId(2)],
@@ -282,7 +268,7 @@ fn stacked_fused_kept_reject() {
         }
         let wl = add_w(&mut g, ty(F32, vec![32u64.into(), 64u64.into()]));
         let w = rsh(&mut g, wl, ty(F32, d3(2u64, 16u64, 64u64)));
-        let m = push(
+        let m = push_node(
             &mut g,
             Op::Matmul,
             vec![x, w],
