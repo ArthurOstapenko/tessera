@@ -696,6 +696,12 @@ impl BatchMtp<'_> {
                 self.flush_df_mtp(job.active_idx)?;
             }
         }
+        // Write pending MTP rows so the kept prefix holds them.
+        if self.core.kept.is_some() {
+            for idx in (0..s_count).filter(|&i| finished[i]) {
+                self.flush_df_mtp(idx)?;
+            }
+        }
         for seq in retire_finished(&mut self.active, &finished) {
             self.retire_slot(seq.slot, seq.history, seq.mtp_valid);
         }
