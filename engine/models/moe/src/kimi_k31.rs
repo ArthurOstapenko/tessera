@@ -420,8 +420,7 @@ impl Pass<'_> {
             LayerCache::Kda { conv, state } => (conv, state, [*slots, self.positions]),
             LayerCache::Mla { .. } => panic!("expected KDA cache at layer {l}"),
         });
-        let filter = |proj: &Linear, taps: &Taps, idx: usize| {
-            let raw = h.matmul(proj);
+        let filter = |raw: Tensor, taps: &Taps, idx: usize| {
             match step_cache {
                 Some((conv, _, ids)) => raw.conv_rows(taps, 1, &conv[idx], ids),
                 None => raw.conv(taps),
@@ -429,9 +428,12 @@ impl Pass<'_> {
             .act(Act::Silu)
             .reshape(self.lead([Heads.into(), HeadDim.into()]))
         };
-        let q = filter(&w.q, &w.conv_q, 0);
-        let k = filter(&w.k, &w.conv_k, 1);
-        let v = filter(&w.v, &w.conv_v, 2);
+        let raw_q = h.matmul(&w.q);
+        let raw_k = h.matmul(&w.k);
+        let raw_v = h.matmul(&w.v);
+        let q = filter(raw_q, &w.conv_q, 0);
+        let k = filter(raw_k, &w.conv_k, 1);
+        let v = filter(raw_v, &w.conv_v, 2);
         let width = c.stack.head_dim as f32;
         let q = q.rms(L2_EPS / width);
         let k = k.rms(L2_EPS / width).scale(width.sqrt().recip());
@@ -465,7 +467,14 @@ impl Pass<'_> {
             .matmul(&w.o)
     }
 
-    fn pick_keys(&self, l: usize, w: &Indexer, qr: &Tensor, h: &Tensor, k_proj: Tensor) -> Tensor {
+    fn pick_keys(
+        &self,
+        l: usize,
+        w: &Indexer,
+        qr: &Tensor,
+        k_proj: Tensor,
+        weights: Tensor,
+    ) -> Tensor {
         let q = qr
             .matmul(&w.wq)
             .reshape(self.lead([INDEX_HEADS.into(), INDEX_DIM.into()]));
@@ -483,9 +492,7 @@ impl Pass<'_> {
                 LayerCache::Kda { .. } => panic!("expected MLA cache at layer {l}"),
             },
         };
-        let by_head = h
-            .matmul(&w.weights)
-            .reshape(self.lead([DimExpr::Const(1), INDEX_HEADS.into()]));
+        let by_head = weights.reshape(self.lead([DimExpr::Const(1), INDEX_HEADS.into()]));
         score_index_keys(
             &q,
             &k,
@@ -501,11 +508,21 @@ impl Pass<'_> {
         let feature = self.lead([]).len() as u32;
         let shape = [Heads.into(), Heads.into(), HeadDim.into()];
         let heads = Attend::new(&w.o, self.lead([]), shape);
+        let raw_g = h.matmul(&w.g);
         let qa = h.matmul(&w.q_a);
-        let kv = h.matmul(&w.kv_a);
         let idx_k = ix.map(|ix| h.matmul(&ix.wk));
+        let kv = h.matmul(&w.kv_a);
+        let idx_w = ix.map(|ix| h.matmul(&ix.weights));
         let qr = qa.rms_norm(&w.q_norm, c.eps);
-        let keys = ix.map(|ix| self.pick_keys(l, ix, &qr, h, idx_k.expect("index k")));
+        let keys = ix.map(|ix| {
+            self.pick_keys(
+                l,
+                ix,
+                &qr,
+                idx_k.expect("index k"),
+                idx_w.expect("index weights"),
+            )
+        });
         let q = heads.split(qr.matmul(&w.q_b), Heads, NOPE + ROPE);
         let head = feature + 1;
         let nope = q.slice(head, 0u64, NOPE);
@@ -537,8 +554,7 @@ impl Pass<'_> {
                 absorbed(m, w, [&nope, &q_pe], &k, (scale, by), keys.as_ref())
             }
         };
-        let gate = h
-            .matmul(&w.g)
+        let gate = raw_g
             .reshape(self.lead([Heads.into(), HeadDim.into()]))
             .act(Act::Sigmoid);
         heads.merge_in(out.mul(&gate)).matmul(&w.o)
