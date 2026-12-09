@@ -398,6 +398,7 @@ TESSERA_FN void cmx_128_inline_loop(CmxSmem<2u, 128u>& sm, const volatile CmxEpi
         __syncwarp(); cmx_quant_x<X_EVICT>(sm.k.sx[1], sm.k.sxs[1], ep, s + 1u); prim::block_sync();
         if (s + 2u < ep->s_end) { cmx_copy_w<256u, FULL>(sm.k.sw[0], mk_src(), cp, threadIdx.x, s + 2u); matmul::cp_wait1(); }
         else matmul::cp_wait0();
+        prim::block_sync();
         cmx_compute_k64<2u, 4u, 1u, 0u, 1u>(sm.k.sw[1], sm.k.sx[1], sm.k.sxs[1], s + 1u, 0u, cmx_make_idx<false>(ep->k), acc);
         if (s + 2u < ep->s_end) { __syncwarp(); cmx_quant_x<X_EVICT>(sm.k.sx[0], sm.k.sxs[0], ep, s + 2u); prim::block_sync(); }
     }
