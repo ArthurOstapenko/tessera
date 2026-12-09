@@ -106,6 +106,7 @@ fn parses_and_runs() {
         score: None,
         diarize: Some(stub.clone()),
         speech: None,
+        stream_asr: None,
         strict: false,
         asks: None,
         tune: None,

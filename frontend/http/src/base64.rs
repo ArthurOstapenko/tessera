@@ -94,3 +94,48 @@ pub fn encode(bytes: &[u8]) -> String {
     // Every byte comes from ASCII `ALPHABET` or `b'='`.
     unsafe { String::from_utf8_unchecked(out) }
 }
+
+fn dec_val(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+/// Decodes standard RFC 4648 base64, ignoring ASCII whitespace.
+pub fn decode(input: &str) -> Result<Vec<u8>, &'static str> {
+    let bytes: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !bytes.len().is_multiple_of(4) {
+        return Err("invalid base64 length");
+    }
+    let chunks = bytes.as_chunks::<4>().0;
+    let mut out = Vec::with_capacity(chunks.len() * 3);
+    for (i, chunk) in chunks.iter().enumerate() {
+        let last = i + 1 == chunks.len();
+        let a = dec_val(chunk[0]).ok_or("invalid base64 character")?;
+        let b = dec_val(chunk[1]).ok_or("invalid base64 character")?;
+        match (chunk[2], chunk[3]) {
+            (b'=', b'=') if last => out.push((a << 2) | (b >> 4)),
+            (c2, b'=') if last => {
+                let c = dec_val(c2).ok_or("invalid base64 character")?;
+                out.push((a << 2) | (b >> 4));
+                out.push((b << 4) | (c >> 2));
+            }
+            (c2, c3) => {
+                let c = dec_val(c2).ok_or("invalid base64 character")?;
+                let d = dec_val(c3).ok_or("invalid base64 character")?;
+                out.push((a << 2) | (b >> 4));
+                out.push((b << 4) | (c >> 2));
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    Ok(out)
+}

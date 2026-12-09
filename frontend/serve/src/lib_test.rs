@@ -25,6 +25,7 @@ fn auth_status(method: &str, path: &str, hdr: Option<(&str, &str)>) -> Option<u1
     let req = crate::http::Request {
         method: method.into(),
         path: path.into(),
+        query: String::new(),
         headers,
         body: Vec::new(),
     };
@@ -60,6 +61,11 @@ fn api_key_auth() {
         auth_status("POST", "/v1/messages", Some(("x-api-key", "k"))),
         None
     );
+    let ws_hdr = Some((
+        "sec-websocket-protocol",
+        "realtime, openai-insecure-api-key.k",
+    ));
+    assert_eq!(auth_status("GET", "/v1/realtime", ws_hdr), None);
 }
 
 #[test]

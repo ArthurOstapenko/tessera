@@ -91,6 +91,7 @@ fn mock_model(speech: Option<Arc<dyn Speech>>) -> Model {
         score: None,
         diarize: None,
         speech,
+        stream_asr: None,
         strict: false,
         asks: None,
         tune: None,
@@ -101,6 +102,7 @@ fn call(model: &Model, dir: &Path, m: &str, p: &str, body: &str) -> (u16, Vec<u8
     let req = Request {
         method: m.into(),
         path: p.into(),
+        query: String::new(),
         headers: Vec::new(),
         body: body.as_bytes().to_vec(),
     };
@@ -108,7 +110,7 @@ fn call(model: &Model, dir: &Path, m: &str, p: &str, body: &str) -> (u16, Vec<u8
     let bytes = match resp.body {
         Body::Full { bytes, .. } => bytes,
         Body::Stream { chunks, .. } => chunks.into_iter().flatten().collect(),
-        Body::Events(_) => Vec::new(),
+        Body::Events(_) | Body::Upgrade { .. } => Vec::new(),
     };
     (resp.status, bytes)
 }

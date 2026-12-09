@@ -5,7 +5,7 @@ pub mod client;
 #[cfg(test)]
 mod lib_test;
 
-pub use base64::encode as base64;
+pub use base64::{decode as base64_decode, encode as base64};
 
 /// Decodes `%XX` escapes in a URL path segment.
 pub fn decode_pct(raw: &str) -> String {
@@ -47,6 +47,7 @@ tessera_engine::metric!(SERVER in HTTP = Counter "tessera:http_server_errors_tot
 pub struct Request {
     pub method: String,
     pub path: String,
+    pub query: String,
     /// Header names in lower case, and values.
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
@@ -57,6 +58,17 @@ impl Request {
     pub fn header(&self, name: &str) -> Option<&str> {
         let mut found = self.headers.iter().filter(|(n, _)| n == name);
         found.next().map(|(_, v)| v.as_str())
+    }
+
+    /// Decoded value of query parameter `name`, if present.
+    pub fn query_param(&self, name: &str) -> Option<String> {
+        for pair in self.query.split('&').filter(|p| !p.is_empty()) {
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            if decode_pct(k) == name {
+                return Some(decode_pct(&v.replace('+', " ")));
+            }
+        }
+        None
     }
 }
 
@@ -71,6 +83,11 @@ pub enum Body {
     Stream {
         content_type: &'static str,
         chunks: Receiver<Vec<u8>>,
+    },
+    /// Upgrades the TCP connection with HTTP 101 response headers.
+    Upgrade {
+        headers: Vec<(String, String)>,
+        run: Box<dyn FnOnce(TcpStream, Vec<u8>) + Send>,
     },
 }
 
@@ -277,6 +294,7 @@ impl From<io::Error> for Fail {
 fn reason(status: u16) -> &'static str {
     match status {
         100 => "Continue",
+        101 => "Switching Protocols",
         200 => "OK",
         204 => "No Content",
         400 => "Bad Request",
@@ -285,6 +303,7 @@ fn reason(status: u16) -> &'static str {
         405 => "Method Not Allowed",
         408 => "Request Timeout",
         413 => "Content Too Large",
+        426 => "Upgrade Required",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
         501 => "Not Implemented",
@@ -392,6 +411,13 @@ fn connection(mut stream: TcpStream, limits: &Limits, route: &dyn Fn(&Request) -
             400..=499 => CLIENT.add(1),
             500..=599 => SERVER.add(1),
             _ => {}
+        }
+        if let Body::Upgrade { headers, run } = response.body {
+            if write_upgrade(&mut stream, &headers).is_ok() {
+                let _ = stream.set_read_timeout(None);
+                run(stream, std::mem::take(&mut buffer));
+            }
+            return;
         }
         if answer(&mut stream, response, close, limits).is_err() || close {
             return;
@@ -520,10 +546,11 @@ fn read(
             return Err(Fail::Status(413));
         }
         let target = parsed.path.unwrap_or("/");
-        let path = target.split_once('?').map_or(target, |(path, _)| path);
+        let (path, query) = target.split_once('?').unwrap_or((target, ""));
         let mut request = Request {
             method: parsed.method.unwrap_or("").to_string(),
             path: path.to_string(),
+            query: query.to_string(),
             headers,
             body: Vec::new(),
         };
@@ -610,6 +637,17 @@ fn read_chunked(
         }
         buffer.drain(..2);
     }
+}
+
+/// Writes HTTP 101 Switching Protocols and upgrade headers.
+fn write_upgrade(stream: &mut TcpStream, headers: &[(String, String)]) -> io::Result<()> {
+    let mut out = String::from("HTTP/1.1 101 Switching Protocols\r\n");
+    for (name, value) in headers {
+        out += &format!("{name}: {value}\r\n");
+    }
+    out += "\r\n";
+    stream.write_all(out.as_bytes())?;
+    stream.flush()
 }
 
 /// Appends CORS origin headers for `origin`.
@@ -712,6 +750,7 @@ fn answer(
             }
             return stream.write_all(b"0\r\n\r\n");
         }
+        Body::Upgrade { .. } => return Ok(()),
     };
     head(
         stream,

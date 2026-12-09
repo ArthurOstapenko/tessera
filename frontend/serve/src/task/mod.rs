@@ -16,6 +16,7 @@ pub(crate) mod klein;
 pub(crate) mod mtp;
 pub(crate) mod speech;
 pub(crate) mod sprite;
+pub(crate) mod transcribe;
 pub(crate) mod tune;
 
 #[cfg(test)]
@@ -239,6 +240,7 @@ impl<'a> Load<'a> {
             score: None,
             diarize: None,
             speech: None,
+            stream_asr: None,
             strict: self.options.strict,
             asks: self.asks.clone(),
             tune: None,

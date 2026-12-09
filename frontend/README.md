@@ -22,6 +22,7 @@ like text and images to tokens for the engine to work with.
 <tr><td><a href="grammar">grammar/</a></td><td>tessera-grammar</td><td>Grammars that limit which tokens a decode step may pick</td></tr>
 <tr><td><a href="http">http/</a></td><td>tessera-http</td><td>HTTP/1.1 server with keep-alive and SSE, and HTTPS client agents</td></tr>
 <tr><td><a href="overlay">overlay/</a></td><td>tessera-overlay</td><td>Weight overlays for LoRA, spectral edits, deltas and replacements</td></tr>
+<tr><td><a href="realtime">realtime/</a></td><td>tessera-realtime</td><td>OpenAI Realtime WebSocket sessions for streaming transcription and speech</td></tr>
 <tr><td><a href="recipe">recipe/</a></td><td>tessera-recipe</td><td>A model, weights, and plan and serve settings, from disk or git</td></tr>
 <tr><td><a href="script">script/</a></td><td>tessera-script</td><td>Operator scripts called with plain data and float arrays</td></tr>
 <tr><td><a href="serve">serve/</a></td><td>tessera-serve</td><td>OpenAI-shaped HTTP routes over generation, chat and embedding</td></tr>
@@ -31,4 +32,5 @@ like text and images to tokens for the engine to work with.
 <tr><td><a href="tasks">tasks/</a></td><td>tessera-tasks</td><td>Text in, answers out: generation and tagging over a loaded model</td></tr>
 <tr><td><a href="tern">tern/</a></td><td>tessera-tern</td><td>Tern views for the tesserax command</td></tr>
 <tr><td><a href="tokenize">tokenize/</a></td><td>tessera-tokenize</td><td>Text to tokens: Hugging Face vocabularies and spaCy's rules</td></tr>
+<tr><td><a href="ws">ws/</a></td><td>tessera-ws</td><td>Sans-I/O RFC 6455 WebSocket framing, handshake, and TCP transport</td></tr>
 </table>

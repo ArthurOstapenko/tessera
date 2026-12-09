@@ -11,6 +11,7 @@ crate::endpoint!("POST", "/v1/audio/speech", "tessera:speech_requests_total", "R
 crate::endpoint!("GET", "/v1/audio/voices" => |ctx| speech(ctx.slot, ctx.request));
 crate::endpoint!("POST", "/v1/audio/voices" => |ctx| speech(ctx.slot, ctx.request));
 crate::endpoint!(prefix "/v1/audio/voices/" => |ctx| Some(speech(ctx.slot, ctx.request)));
+crate::endpoint!("GET", "/v1/realtime", "tessera:realtime_requests_total", "Requests to /v1/realtime." => |ctx| realtime(ctx.slot, ctx.request));
 
 type Run = fn(&crate::Model, Option<&str>, &[u8]) -> Result<AudioBody, TranscribeError>;
 
@@ -29,4 +30,8 @@ fn audio(slot: &Slot, req: &Request, f: Run) -> Response {
 
 fn speech(slot: &Slot, req: &Request) -> Response {
     with_model(slot, |m| Ok(tessera_speech::route(m, req))).unwrap_or_else(Into::into)
+}
+
+fn realtime(slot: &Slot, req: &Request) -> Response {
+    with_model(slot, |m| Ok(tessera_realtime::route(m, req))).unwrap_or_else(Into::into)
 }

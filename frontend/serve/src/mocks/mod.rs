@@ -68,6 +68,7 @@ pub(crate) fn on_chat(chat: Arc<dyn Chat>, generator: Arc<dyn Generator>) -> Mod
         score: None,
         diarize: None,
         speech: None,
+        stream_asr: None,
         strict: true,
         asks: None,
         tune: None,
@@ -98,6 +99,7 @@ pub(crate) fn exchange(
     let request = Request {
         method: method.into(),
         path: path.into(),
+        query: String::new(),
         headers: Vec::new(),
         body: body.map_or_else(Vec::new, |b| b.to_string().into_bytes()),
     };
@@ -115,6 +117,7 @@ pub(crate) fn exchange(
             let bytes: Vec<u8> = chunks.into_iter().flatten().collect();
             String::from_utf8_lossy(&bytes).into_owned()
         }
+        Body::Upgrade { .. } => String::new(),
     };
     (response.status, text)
 }

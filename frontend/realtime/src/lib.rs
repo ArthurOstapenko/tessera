@@ -1,0 +1,101 @@
+//! OpenAI Realtime WebSocket sessions for streaming transcription and speech.
+
+mod audio;
+mod nemotron;
+mod protocol;
+#[cfg(test)]
+mod realtime_test;
+mod session;
+mod vad;
+
+pub use nemotron::{Opened, open};
+
+use protocol::SessionIntent;
+use serde_json::json;
+use session::RealtimeSession;
+use tessera_http::{Body, Request, Response};
+use tessera_tasks::api::{Model, Refused, StreamAsrConfig};
+use tessera_ws::WebSocket;
+
+const MAX_WS_MSG: usize = 32 << 20;
+
+fn error_response(status: u16, kind: &str, message: &str, param: Option<&str>) -> Response {
+    Response::json(
+        status,
+        &json!({
+            "error": {
+                "message": message,
+                "type": kind,
+                "param": param,
+                "code": status,
+            }
+        }),
+    )
+}
+
+/// Routes `GET /v1/realtime` WebSocket upgrade requests for `model`.
+pub fn route(model: &Model, req: &Request) -> Response {
+    let Some(asr) = model.stream_asr.as_ref() else {
+        return error_response(
+            404,
+            "NotFoundError",
+            "the model does not support realtime streaming transcription",
+            None,
+        );
+    };
+    let headers = match tessera_ws::accept(req, &["realtime"]) {
+        Ok(headers) => headers,
+        Err(why) => return error_response(426, "UpgradeRequired", why, None),
+    };
+    let intent = match req.query_param("intent").as_deref() {
+        None | Some("transcription") => SessionIntent::Transcription,
+        Some("conversation") => SessionIntent::Conversation,
+        Some(other) => {
+            return error_response(
+                400,
+                "InvalidRequestError",
+                &format!("unsupported realtime intent `{other}`"),
+                Some("intent"),
+            );
+        }
+    };
+    let lookahead = match req.query_param("lookahead") {
+        None => None,
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(n) => Some(n),
+            Err(_) => {
+                return error_response(
+                    400,
+                    "InvalidRequestError",
+                    "lookahead must be a non-negative integer",
+                    Some("lookahead"),
+                );
+            }
+        },
+    };
+    let config = StreamAsrConfig {
+        language: req.query_param("language").filter(|s| !s.is_empty()),
+        prompt: req.query_param("prompt").filter(|s| !s.is_empty()),
+        lookahead,
+    };
+    let sess = match RealtimeSession::open(asr.clone(), model.info.name.clone(), intent, config) {
+        Ok(s) => s,
+        Err(e) => {
+            if let Some(r) = e.downcast_ref::<Refused>() {
+                return error_response(400, "InvalidRequestError", &r.0, Some(r.1));
+            }
+            return error_response(500, "ServerError", &e.to_string(), None);
+        }
+    };
+    Response {
+        status: 101,
+        body: Body::Upgrade {
+            headers,
+            run: Box::new(move |stream, buf| {
+                if let Ok(socket) = WebSocket::server(stream, buf, MAX_WS_MSG) {
+                    sess.serve(socket);
+                }
+            }),
+        },
+    }
+}

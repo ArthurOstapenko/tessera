@@ -572,6 +572,54 @@ pub trait Speech: Send + Sync {
     }
 }
 
+/// Static streaming geometry for a real-time ASR model.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StreamAsrInfo {
+    pub model: &'static str,
+    pub sample_rate: u32,
+    pub frame_ms: u32,
+    pub default_lookahead: usize,
+    pub supported_lookaheads: Vec<usize>,
+}
+
+/// Session configuration for streaming or offline ASR.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StreamAsrConfig {
+    pub language: Option<String>,
+    pub prompt: Option<String>,
+    pub lookahead: Option<usize>,
+}
+
+/// Incremental text emitted by an active ASR stream.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TranscriptDelta {
+    pub text: String,
+    pub is_final: bool,
+}
+
+/// One stateful per-session streaming transcription handle.
+pub trait AsrStream: Send {
+    fn push_pcm_16k(&mut self, pcm_16k: &[f32]) -> Result<Vec<TranscriptDelta>, Error>;
+    fn flush(&mut self) -> Result<TranscriptDelta, Error>;
+    fn reset(&mut self) -> Result<(), Error>;
+}
+
+/// Streaming and offline automatic speech recognition capability.
+pub trait StreamAsr: Send + Sync {
+    fn info(&self) -> StreamAsrInfo;
+    fn open_stream(&self, config: &StreamAsrConfig) -> Result<Box<dyn AsrStream>, Error>;
+
+    fn transcribe(&self, pcm_16k: &[f32], config: &StreamAsrConfig) -> Result<String, Error> {
+        let mut stream = self.open_stream(config)?;
+        let mut out = String::new();
+        for delta in stream.push_pcm_16k(pcm_16k)? {
+            out.push_str(&delta.text);
+        }
+        out.push_str(&stream.flush()?.text);
+        Ok(out)
+    }
+}
+
 /// Reads and changes a running model's recipe, as JSON.
 pub trait Tune: Send + Sync {
     /// The choices a recipe can make here.
@@ -737,6 +785,7 @@ pub struct Model {
     pub score: Option<Arc<dyn Score>>,
     pub diarize: Option<Arc<dyn Diarize>>,
     pub speech: Option<Arc<dyn Speech>>,
+    pub stream_asr: Option<Arc<dyn StreamAsr>>,
     /// Unknown request fields refuse the request. Else they warn.
     pub strict: bool,
     /// Counts requests that ask for a profile, when enabled.

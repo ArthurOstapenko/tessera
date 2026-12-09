@@ -235,6 +235,7 @@ for offline analysis.
 <tr><td>&emsp;<a href="frontend/grammar">grammar/</a></td><td>tessera-grammar</td><td>Grammars that limit which tokens a decode step may pick</td></tr>
 <tr><td>&emsp;<a href="frontend/http">http/</a></td><td>tessera-http</td><td>HTTP/1.1 server with keep-alive and SSE, and HTTPS client agents</td></tr>
 <tr><td>&emsp;<a href="frontend/overlay">overlay/</a></td><td>tessera-overlay</td><td>Weight overlays for LoRA, spectral edits, deltas and replacements</td></tr>
+<tr><td>&emsp;<a href="frontend/realtime">realtime/</a></td><td>tessera-realtime</td><td>OpenAI Realtime WebSocket sessions for streaming transcription and speech</td></tr>
 <tr><td>&emsp;<a href="frontend/recipe">recipe/</a></td><td>tessera-recipe</td><td>A model, weights, and plan and serve settings, from disk or git</td></tr>
 <tr><td>&emsp;<a href="frontend/script">script/</a></td><td>tessera-script</td><td>Operator scripts called with plain data and float arrays</td></tr>
 <tr><td>&emsp;<a href="frontend/serve">serve/</a></td><td>tessera-serve</td><td>OpenAI-shaped HTTP routes over generation, chat and embedding</td></tr>
@@ -244,6 +245,7 @@ for offline analysis.
 <tr><td>&emsp;<a href="frontend/tasks">tasks/</a></td><td>tessera-tasks</td><td>Text in, answers out: generation and tagging over a loaded model</td></tr>
 <tr><td>&emsp;<a href="frontend/tern">tern/</a></td><td>tessera-tern</td><td>Tern views for the tesserax command</td></tr>
 <tr><td>&emsp;<a href="frontend/tokenize">tokenize/</a></td><td>tessera-tokenize</td><td>Text to tokens: Hugging Face vocabularies and spaCy's rules</td></tr>
+<tr><td>&emsp;<a href="frontend/ws">ws/</a></td><td>tessera-ws</td><td>Sans-I/O RFC 6455 WebSocket framing, handshake, and TCP transport</td></tr>
 <tr><td colspan="3"><a href="tools"><b>tools/</b></a></td></tr>
 <tr><td>&emsp;<a href="tools/calibrate">calibrate/</a></td><td>tessera-calibrate</td><td>Times kernels on this machine and stores what they cost</td></tr>
 <tr><td>&emsp;<a href="tools/hessians">hessians/</a></td><td>tessera-hessians</td><td>Layer-streaming BF16 Hessian calibration generator for exlr8</td></tr>

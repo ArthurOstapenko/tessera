@@ -846,6 +846,33 @@ pub(crate) fn transcribe_audio(
     model: &crate::api::Model,
     form: &AudioForm,
 ) -> Result<Transcription, TranscribeError> {
+    if let Some(asr) = model.stream_asr.as_ref()
+        && model
+            .generator
+            .as_ref()
+            .and_then(|g| g.audio_model())
+            .is_none()
+    {
+        let (pcm, duration) = decode_pcm(&form.file, form.ext.as_deref())
+            .map_err(|e| TranscribeError::bad(e.to_string(), "file"))?;
+        let cfg = crate::api::StreamAsrConfig {
+            language: form.language.clone(),
+            prompt: form.prompt.clone(),
+            lookahead: None,
+        };
+        let text = asr.transcribe(&pcm, &cfg).map_err(|e| {
+            if let Some(r) = e.downcast_ref::<crate::api::Refused>() {
+                TranscribeError::bad(r.0.clone(), r.1)
+            } else {
+                TranscribeError::err(500, e.to_string())
+            }
+        })?;
+        return Ok(Transcription {
+            text,
+            language: form.language.clone(),
+            duration,
+        });
+    }
     let generator = model.generator.as_ref().ok_or_else(|| {
         TranscribeError::err(400, "this model does not support audio transcription")
     })?;

@@ -1,0 +1,236 @@
+//! Streaming audio decoding and resampling into 16 kHz mono PCM.
+
+use std::f64::consts::PI;
+use tessera_http::base64_decode;
+
+pub(crate) const TARGET_RATE: u32 = 16_000;
+
+/// Supported wire audio encodings for Realtime input buffers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AudioFormat {
+    Pcm16 { sample_rate: u32 },
+    G711Ulaw,
+    G711Alaw,
+}
+
+impl Default for AudioFormat {
+    fn default() -> Self {
+        Self::Pcm16 {
+            sample_rate: 24_000,
+        }
+    }
+}
+
+impl AudioFormat {
+    pub fn sample_rate(self) -> u32 {
+        match self {
+            Self::Pcm16 { sample_rate } => sample_rate,
+            Self::G711Ulaw | Self::G711Alaw => 8_000,
+        }
+    }
+
+    pub fn beta_name(self) -> &'static str {
+        match self {
+            Self::Pcm16 { .. } => "pcm16",
+            Self::G711Ulaw => "g711_ulaw",
+            Self::G711Alaw => "g711_alaw",
+        }
+    }
+
+    pub fn mime_type(self) -> &'static str {
+        match self {
+            Self::Pcm16 { .. } => "audio/pcm",
+            Self::G711Ulaw => "audio/pcmu",
+            Self::G711Alaw => "audio/pcma",
+        }
+    }
+
+    /// Parses a beta format string such as `pcm16` or `g711_ulaw`.
+    pub fn parse_str(raw: &str) -> Result<Self, &'static str> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "pcm16" | "audio/pcm" => Ok(Self::Pcm16 {
+                sample_rate: 24_000,
+            }),
+            "pcm16_16k" => Ok(Self::Pcm16 {
+                sample_rate: 16_000,
+            }),
+            "g711_ulaw" | "audio/pcmu" => Ok(Self::G711Ulaw),
+            "g711_alaw" | "audio/pcma" => Ok(Self::G711Alaw),
+            _ => Err("unsupported input audio format"),
+        }
+    }
+
+    /// Parses a GA format object `{ type, rate }`.
+    pub fn parse_mime(kind: &str, rate: Option<u32>) -> Result<Self, &'static str> {
+        match kind.trim().to_ascii_lowercase().as_str() {
+            "audio/pcm" | "pcm16" => {
+                let sample_rate = rate.unwrap_or(24_000);
+                if !(8_000..=48_000).contains(&sample_rate) {
+                    return Err("input audio rate must be in 8000..=48000");
+                }
+                Ok(Self::Pcm16 { sample_rate })
+            }
+            "audio/pcmu" | "g711_ulaw" => Ok(Self::G711Ulaw),
+            "audio/pcma" | "g711_alaw" => Ok(Self::G711Alaw),
+            _ => Err("unsupported input audio format"),
+        }
+    }
+}
+
+/// Decodes one ITU-T G.711 mu-law byte into normalized f32.
+fn ulaw_sample(byte: u8) -> f32 {
+    let u = !byte;
+    let sign = u & 0x80;
+    let exp = (u >> 4) & 0x07;
+    let mant = i32::from(u & 0x0F);
+    let mut mag = ((mant << 3) + 0x84) << exp;
+    mag -= 0x84;
+    let pcm = if sign != 0 { -mag } else { mag };
+    pcm as f32 / 32768.0
+}
+
+/// Decodes one ITU-T G.711 A-law byte into normalized f32.
+fn alaw_sample(byte: u8) -> f32 {
+    let a = byte ^ 0x55;
+    let sign = a & 0x80;
+    let exp = (a >> 4) & 0x07;
+    let mant = i32::from(a & 0x0F);
+    let mag = if exp == 0 {
+        (mant << 4) + 8
+    } else {
+        ((mant << 4) + 0x108) << (exp - 1)
+    };
+    let pcm = if sign != 0 { mag } else { -mag };
+    pcm as f32 / 32768.0
+}
+
+/// Stateful streaming decoder and windowed-sinc resampler to 16 kHz mono.
+pub(crate) struct AudioIn {
+    format: AudioFormat,
+    buf: Vec<f32>,
+    phase: f64,
+    started: bool,
+}
+
+impl AudioIn {
+    pub fn new(format: AudioFormat) -> Self {
+        Self {
+            format,
+            buf: Vec::new(),
+            phase: 0.0,
+            started: false,
+        }
+    }
+
+    pub fn set_format(&mut self, format: AudioFormat) {
+        if self.format != format {
+            self.format = format;
+            self.reset();
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.buf.clear();
+        self.phase = 0.0;
+        self.started = false;
+    }
+
+    /// Decodes base64 wire audio and resamples into 16 kHz mono.
+    pub fn decode_b64(&mut self, encoded: &str) -> Result<Vec<f32>, &'static str> {
+        let raw = base64_decode(encoded)?;
+        self.decode_bytes(&raw)
+    }
+
+    /// Decodes raw wire bytes and resamples into 16 kHz mono.
+    pub fn decode_bytes(&mut self, raw: &[u8]) -> Result<Vec<f32>, &'static str> {
+        if raw.is_empty() {
+            return Ok(Vec::new());
+        }
+        let samples: Vec<f32> = match self.format {
+            AudioFormat::Pcm16 { .. } => {
+                if !raw.len().is_multiple_of(2) {
+                    return Err("pcm16 audio byte length must be even");
+                }
+                raw.as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| i16::from_le_bytes(*c) as f32 / 32768.0)
+                    .collect()
+            }
+            AudioFormat::G711Ulaw => raw.iter().copied().map(ulaw_sample).collect(),
+            AudioFormat::G711Alaw => raw.iter().copied().map(alaw_sample).collect(),
+        };
+        Ok(self.resample(&samples, false))
+    }
+
+    /// Flushes remaining resampler lookahead samples at turn end.
+    pub fn flush(&mut self) -> Vec<f32> {
+        let out = self.resample(&[], true);
+        self.reset();
+        out
+    }
+
+    fn resample(&mut self, input: &[f32], drain: bool) -> Vec<f32> {
+        let in_rate = self.format.sample_rate();
+        if in_rate == TARGET_RATE {
+            return input.to_vec();
+        }
+        if input.is_empty() && (!drain || !self.started) {
+            return Vec::new();
+        }
+        let ratio = f64::from(TARGET_RATE) / f64::from(in_rate);
+        let step = f64::from(in_rate) / f64::from(TARGET_RATE);
+        let cutoff = ratio.min(1.0) * 0.99;
+        let half = (8.0 / cutoff).ceil() as usize;
+        if !self.started {
+            self.buf.resize(half, 0.0);
+            self.phase = half as f64;
+            self.started = true;
+        }
+        self.buf.extend_from_slice(input);
+        let avail = self.buf.len();
+        let limit = if drain {
+            avail as f64
+        } else {
+            avail.saturating_sub(half) as f64
+        };
+        let mut out = Vec::new();
+        let mut pos = self.phase;
+        let half_f = half as f64;
+        while pos < limit {
+            let center = pos.floor() as usize;
+            let lo = center.saturating_sub(half);
+            let hi = (center + half + 1).min(avail);
+            let (mut sum, mut norm) = (0.0f64, 0.0f64);
+            for (idx, &sample) in self.buf[lo..hi].iter().enumerate() {
+                let delta = pos - (lo + idx) as f64;
+                let norm_d = delta / half_f;
+                if norm_d.abs() >= 1.0 {
+                    continue;
+                }
+                let scaled = delta * cutoff;
+                let sinc = if scaled.abs() < 1e-9 {
+                    1.0
+                } else {
+                    (PI * scaled).sin() / (PI * scaled)
+                };
+                let weight = sinc * 0.5 * (1.0 + (PI * norm_d).cos());
+                sum += f64::from(sample) * weight;
+                norm += weight;
+            }
+            out.push(if norm.abs() > 1e-12 {
+                (sum / norm) as f32
+            } else {
+                0.0
+            });
+            pos += step;
+        }
+        let drop_to = (pos.floor() as usize).saturating_sub(half);
+        if drop_to > 0 {
+            self.buf.drain(..drop_to);
+            pos -= drop_to as f64;
+        }
+        self.phase = pos;
+        out
+    }
+}

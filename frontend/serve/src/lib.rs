@@ -67,14 +67,17 @@ struct Named {
 }
 
 impl Models {
-    /// The slot the body's `model` names, else the first.
-    fn pick(&self, body: &[u8]) -> &Slot {
+    /// The slot named by query or body, else the first.
+    fn pick(&self, request: &Request) -> &Slot {
         let first = &self.named[0].1;
         if self.named.len() == 1 {
             return first;
         }
-        let asked = serde_json::from_slice::<Named>(body).ok();
-        let asked = asked.and_then(|n| n.model);
+        let asked = request.query_param("model").or_else(|| {
+            serde_json::from_slice::<Named>(&request.body)
+                .ok()
+                .and_then(|n| n.model)
+        });
         let found = asked.and_then(|m| self.named.iter().find(|(name, _)| *name == m));
         found.map_or(first, |(_, slot)| slot)
     }
@@ -88,7 +91,7 @@ impl Models {
                 health(slots.all(|s| s.get().is_some()), fault, open)
             }
             ("GET", "/version" | "/metrics") => {
-                route_with(self.pick(&request.body), &self.responses, request)
+                route_with(self.pick(request), &self.responses, request)
             }
             ("POST", "/v1/messages") if fault.is_some() => {
                 messages::failed(fault.unwrap_or_default())
@@ -98,7 +101,7 @@ impl Models {
             ("GET", path) if path.starts_with("/v1/models/") => {
                 model_card(slots, &path["/v1/models/".len()..], Some(&self.turns))
             }
-            _ => route_with(self.pick(&request.body), &self.responses, request),
+            _ => route_with(self.pick(request), &self.responses, request),
         }
     }
 }
@@ -316,6 +319,15 @@ fn card(m: &Model, turns: Option<&Turns>) -> Value {
         out["speech_model"] = info.model.into();
         out["sample_rate"] = info.sample_rate.into();
         out["codebooks"] = info.codebooks.into();
+    }
+    if let Some(a) = m.stream_asr.as_deref() {
+        let info = a.info();
+        out["realtime"] = true.into();
+        out["stream_asr_model"] = info.model.into();
+        out["stream_asr_sample_rate"] = info.sample_rate.into();
+        out["stream_asr_frame_ms"] = info.frame_ms.into();
+        out["stream_asr_default_lookahead"] = info.default_lookahead.into();
+        out["stream_asr_lookaheads"] = info.supported_lookaheads.into();
     }
     if let Some(seat) = turns.and_then(|t| t.status(&m.info.name)) {
         out["resident"] = seat.resident.into();

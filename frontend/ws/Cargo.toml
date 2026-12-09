@@ -1,0 +1,13 @@
+[package]
+name = "tessera-ws"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Sans-I/O RFC 6455 WebSocket framing, handshake, and TCP transport"
+
+[dependencies]
+tessera-http = { workspace = true }
+
+[dev-dependencies]
+tessera-testkit = { workspace = true }

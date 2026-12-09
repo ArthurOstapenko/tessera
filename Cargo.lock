@@ -3212,6 +3212,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "tessera-realtime"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tessera-bundle",
+ "tessera-engine",
+ "tessera-http",
+ "tessera-tasks",
+ "tessera-testkit",
+ "tessera-tokenize",
+ "tessera-ws",
+]
+
+[[package]]
 name = "tessera-recipe"
 version = "0.1.0"
 dependencies = [
@@ -3435,6 +3449,7 @@ dependencies = [
  "tessera-frontend-settings",
  "tessera-http",
  "tessera-models",
+ "tessera-realtime",
  "tessera-speech",
  "tessera-tasks",
  "tessera-testkit",
@@ -3678,6 +3693,14 @@ dependencies = [
 [[package]]
 name = "tessera-work"
 version = "0.1.0"
+
+[[package]]
+name = "tessera-ws"
+version = "0.1.0"
+dependencies = [
+ "tessera-http",
+ "tessera-testkit",
+]
 
 [[package]]
 name = "thiserror"

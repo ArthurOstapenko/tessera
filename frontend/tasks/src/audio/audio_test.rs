@@ -277,6 +277,7 @@ fn stub_model(diarize: Option<std::sync::Arc<dyn crate::api::Diarize>>) -> crate
         score: None,
         diarize,
         speech: None,
+        stream_asr: None,
         strict: false,
         asks: None,
         tune: None,

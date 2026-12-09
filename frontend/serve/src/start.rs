@@ -607,7 +607,13 @@ pub(crate) fn check_auth(
         v.strip_prefix("Bearer ")
             .or_else(|| v.strip_prefix("bearer "))
     });
-    let provided = bearer.or_else(|| request.header("x-api-key"));
+    let ws_key = request
+        .headers
+        .iter()
+        .filter(|(k, _)| k == "sec-websocket-protocol")
+        .flat_map(|(_, v)| v.split(','))
+        .find_map(|p| p.trim().strip_prefix("openai-insecure-api-key."));
+    let provided = bearer.or_else(|| request.header("x-api-key")).or(ws_key);
     if provided.is_some_and(|got| ct_eq(got.as_bytes(), expected.as_bytes())) {
         return None;
     }
