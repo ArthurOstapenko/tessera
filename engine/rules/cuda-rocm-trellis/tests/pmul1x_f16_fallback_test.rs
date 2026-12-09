@@ -156,7 +156,8 @@ fn dense_pmul1x_cuda_select() {
     for (fname, on, want_prep, want_smem) in [
         ("trellis_k2_pmul1x_f16", false, "dtr_prep_f16", 40_960),
         ("trellis_k2_pmul1x_f16", true, "dtr_prep", 43_008),
-        ("trellis_k1p5_pmul1x_f16", true, "dtr_prep_f16", 38_912),
+        ("trellis_k1p5_pmul1x_f16", true, "dtr_prep", 40_960),
+        ("trellis_k2p5_pmul1x_f16", true, "dtr_prep_f16", 49_152),
     ] {
         let mut dev = pinned(&cuda, Compute::Bf16, fname);
         if on {
@@ -699,6 +700,149 @@ fn mul1_f16_cuda() {
                 max_abs_diff(&got, &want) / top < 4e-3 && cosine_f32(&got, &want) > 0.99999,
                 "k2={tk2} turned {tbook:?} m={m}"
             );
+        }
+    }
+}
+
+#[test]
+fn dense_f16_mx8_knob() {
+    let cuda = cuda_sm120();
+    let plain = linear(&[Dim::bounded(Rows, 128)], 1024, 256);
+    let plan_with = |g: &tessera_graph::Graph, rows: u64, pins: Pins, on: bool| {
+        let mut shape = Knobs::default();
+        if on {
+            shape.set("trellis_mma:mx8_f16", 1).unwrap();
+            shape.set("trellis_turned:mx8_f16", 1).unwrap();
+        }
+        let recipe = Recipe {
+            pins,
+            compute: Compute::Bf16,
+            shape,
+            ..Recipe::default()
+        };
+        low(g, rows, &Device::default().on(cuda.clone()).with(&recipe))
+    };
+    let check_form = |fname: &str, rows: u64, on: bool, want_mx8: bool, want_smem: usize| {
+        let pins = Pins::default().pin("w", named(fname).unwrap());
+        let p = plan_with(&plain, rows, pins, on);
+        let texts = cuda_texts(&p);
+        let prep = if want_mx8 { "dtr_prep" } else { "dtr_prep_f16" };
+        assert!(
+            texts
+                .iter()
+                .any(|(_, e, t)| *e == prep && t.contains(FORCE_FP16) == !want_mx8),
+            "{fname} rows={rows} on={on} missed {prep}"
+        );
+        let pre = p
+            .steps
+            .iter()
+            .find(|s| {
+                s.rule == "trellis_mma"
+                    && matches!(s.kernel.source(), Source::Fixed { entry, .. } if entry.starts_with("dtr_pre_"))
+            })
+            .unwrap_or_else(|| panic!("{fname} rows={rows} on={on} missed dtr_pre_"));
+        if let Source::Fixed { text, .. } = pre.kernel.source() {
+            assert_eq!(
+                text[Backend::Cuda].contains(FORCE_FP16),
+                !want_mx8,
+                "{fname} rows={rows} on={on} FORCE_FP16"
+            );
+        }
+        assert_eq!(
+            pre.kernel.needs().group_bytes,
+            want_smem,
+            "{fname} rows={rows} on={on} smem"
+        );
+    };
+    // Default (mx8_f16=0): all pmul1x_f16 stay FP16.
+    check_form("trellis_k1p5_pmul1x_f16", 32, false, false, 24_576);
+    check_form("trellis_k1p5_pmul1x_f16", 64, false, false, 38_912);
+    check_form("trellis_k2_pmul1x_f16", 64, false, false, 40_960);
+    // Opt-in (mx8_f16=1): k1p5/k2/k3/k4 use MXFP8 + compact smem, k2p5/k4p5 stay FP16.
+    check_form("trellis_k1p5_pmul1x_f16", 32, true, true, 20_736);
+    check_form("trellis_k1p5_pmul1x_f16", 64, true, true, 23_552);
+    check_form("trellis_k1p5_pmul1x_f16", 128, true, true, 40_960);
+    check_form("trellis_k2_pmul1x_f16", 32, true, true, 20_736);
+    check_form("trellis_k2_pmul1x_f16", 64, true, true, 25_600);
+    check_form("trellis_k2_pmul1x_f16", 128, true, true, 43_008);
+    check_form("trellis_k3_pmul1x_f16", 64, true, true, 33_792);
+    check_form("trellis_k4_pmul1x_f16", 64, true, true, 33_792);
+    check_form("trellis_k2p5_pmul1x_f16", 64, true, false, 49_152);
+    check_form("trellis_k4p5_pmul1x_f16", 64, true, false, 28_672);
+
+    // Fused RmsNorm + paired rotated matmuls also switch to MXFP8 dtr_prep_fused.
+    let mut rms_mm = linear(&[Dim::bounded(Rows, 64)], 512, 256);
+    let old_mm = rms_mm.nodes.pop().unwrap();
+    let [x_id, w_id] = [old_mm.args[0], old_mm.args[1]];
+    let (x_ty, w_ty) = (
+        rms_mm.nodes[x_id.0 as usize].ty.clone(),
+        rms_mm.nodes[w_id.0 as usize].ty.clone(),
+    );
+    let nw = push_weight(
+        &mut rms_mm,
+        "nw",
+        TensorType::new(vec![x_ty.shape.0[1].clone()], DType::F32),
+    );
+    let w2 = push_weight(&mut rms_mm, "w2", w_ty);
+    let mut add_n = |op, args, ty| push_node(&mut rms_mm, op, args, ty);
+    let normed = add_n(
+        Op::Row(Row(vec![Stage::RmsNorm { eps: 1e-6 }])),
+        vec![x_id, nw],
+        x_ty,
+    );
+    let mm1 = add_n(Op::Matmul, vec![normed, w_id], old_mm.ty.clone());
+    let mm2 = add_n(Op::Matmul, vec![normed, w2], old_mm.ty.clone());
+    rms_mm.entries[0].outputs[0].node =
+        add_n(Op::Row(Row(vec![Stage::Add])), vec![mm1, mm2], old_mm.ty);
+    let rot = named("trellis_k1p5_pmul1x_f16_rot").unwrap();
+    let fused_pins = Pins::default().pin("w", rot).pin("w2", rot);
+    let fused_off = cuda_texts(&plan_with(&rms_mm, 48, fused_pins.clone(), false));
+    let fused_on = cuda_texts(&plan_with(&rms_mm, 48, fused_pins, true));
+    assert!(
+        fused_off
+            .iter()
+            .any(|(_, e, t)| *e == "dtr_prep_fused_f16" && t.contains(FORCE_FP16))
+    );
+    assert!(
+        fused_on
+            .iter()
+            .any(|(_, e, t)| *e == "dtr_prep_fused" && !t.contains(FORCE_FP16))
+    );
+
+    let Some((target, platform)) = live_cuda() else {
+        return;
+    };
+    if platform.row.as_ref().and_then(|r| r.mxfp8_tile).is_none() {
+        return;
+    }
+    let mut rng = Noise(0x40A8_F160);
+    for k2 in [3u32, 4, 6, 8] {
+        let (load, w_f32, weight) =
+            make_dense_weight([1024, OUT], k2, Codebook::Pmul1xF16, 1, || rng.word() as u8);
+        let mut shape = Knobs::default();
+        shape.set("trellis_mma:mx8_f16", 1).unwrap();
+        let recipe = Recipe {
+            pins: Pins::default().pin("w", load),
+            compute: Compute::Bf16,
+            shape,
+            ..Recipe::default()
+        };
+        let dev = Device::default().on(platform.clone()).with(&recipe);
+        for m in [32usize, 37] {
+            let x_data: Vec<f32> = (0..m * 1024).map(|_| rng.draw() * 0.5).collect();
+            let want = ref_matmul(&x_data, &w_f32, [m, 1024, OUT]);
+            let x = Tensor::f32(vec![m, 1024], x_data);
+            let plan = low(&plain, m as u64, &dev);
+            assert!(
+                cuda_texts(&plan)
+                    .iter()
+                    .any(|(_, e, t)| *e == "dtr_prep" && !t.contains(FORCE_FP16)),
+                "live k2={k2} m={m} missed MXFP8 dtr_prep"
+            );
+            let mut runner = open(plan, &target).unwrap();
+            runner.load_weight(0, &weight).unwrap();
+            let got = runner.run(&[x.view()]).unwrap();
+            assert_close(load.name(), got[0].floats().unwrap(), &want, (2.0, 0.995));
         }
     }
 }

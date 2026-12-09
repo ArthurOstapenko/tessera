@@ -493,10 +493,16 @@ dtr_mma_kernel! {
             (128, _) if t.bits > 8 => 45_056,
             (64, false) if t.bits > 8 => 28_672,
             _ if t.bits > 8 => 40_960,
-            (128, true) if is_k2_form(t.bits, t.book) && t.bits == 4 => 43_008,
+            (128, true) if is_k2_form(t.bits, t.book) && matches!(t.bits, 3 | 4) => {
+                (8704 + 2 * 256 * t.bits as usize) * 4
+            }
+            (32, true) if is_k2_form(t.bits, t.book) && matches!(t.bits, 3 | 4) => 20_736,
             (32, true) => 25_088,
             (32, false) if is_k2_form(t.bits, t.book) && matches!(t.bits, 3 | 4) => 24_576,
             (32, false) => 32_768,
+            (64, true) if is_k2_form(t.bits, t.book) && matches!(t.bits, 3 | 4) => {
+                (4352 + 2 * 256 * t.bits as usize) * 4
+            }
             (_, true) => 33_792,
             (_, false) if is_k2_form(t.bits, t.book) && matches!(t.bits, 3 | 4) => {
                 32_768 + 2 * 256 * t.bits as usize * 4

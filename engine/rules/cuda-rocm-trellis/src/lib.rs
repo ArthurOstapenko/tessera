@@ -191,7 +191,7 @@ pub(crate) fn is_mul1_f16(book: u32) -> bool {
 
 /// Whether a dense trellis form may use native MXFP8 prefill.
 pub(crate) fn dense_mx8_ok(k2: u32, book: u32, mx8_f16: bool) -> bool {
-    !is_k2_form(k2, book) || (mx8_f16 && book == 3 && matches!(k2, 4 | 6 | 8))
+    !is_k2_form(k2, book) || (mx8_f16 && book == 3 && matches!(k2, 3 | 4 | 6 | 8))
 }
 
 fn trellis_drafts(tree: &Tree, at: T, d: &Dense, epi: Epi) -> Option<Result<Vec<Draft>, String>> {

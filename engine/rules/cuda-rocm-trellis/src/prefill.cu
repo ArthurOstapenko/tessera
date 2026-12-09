@@ -79,6 +79,11 @@ static __device__ __forceinline__ void dtr_run_mma(
             if (active_ti < NT) { trellis::blk_mma_mx8<K2 / 2u, BOOK, NT, true>(wtiles, btab, j, lane, wm, acc, active_ti); return; }
         }
         trellis::blk_mma_mx8<K2 / 2u, BOOK, NT>(wtiles, btab, j, lane, wm, acc);
+    } else if constexpr (BOOK == trellis::BOOK_PMUL1X_F16 || trellis::e4m3_pair(BOOK)) {
+        if constexpr (NT >= 2u) {
+            if (active_ti < NT) { trellis::blk_mma_mx8_k2<K2, BOOK, NT, true>(wtiles, btab, j, lane, wm, acc, active_ti); return; }
+        }
+        trellis::blk_mma_mx8_k2<K2, BOOK, NT>(wtiles, btab, j, lane, wm, acc);
     }
     (void)active_ti;
 #else
@@ -445,7 +450,7 @@ DTR_PRE_DEF(dtr_pre_k4_t16r, 16u, false, true, DTR_T16_BLK)
 // Only the `bits` and `book` branch of this launch.
 DTR_PK2_DEF(DTR_PGEN_NAME(PRE_ONLY_NT, PRE_ONLY_K2, PRE_ONLY_BOOK), PRE_ONLY_K2, PRE_ONLY_BOOK,
             PRE_ONLY_NT, DTR_PK2_BLK)
-#elif defined(PRE_ONLY_K2_GEN) && (!DTR_MX8 || (PRE_ONLY_BOOK == 3 && (PRE_ONLY_K2 % 2 == 0)))
+#elif defined(PRE_ONLY_K2_GEN) && (!DTR_MX8 || PRE_ONLY_BOOK == 3)
 #define DTR_PK2_N2(P, NT) P##_##NT
 #define DTR_PK2_N(P, NT) DTR_PK2_N2(P, NT)
 #define DTR_PK2_T(P, K2, BOOK) DTR_PK2_DEF(DTR_PK2_N(P, PRE_ONLY_NT), K2, BOOK, PRE_ONLY_NT, DTR_PK2_BLK)
