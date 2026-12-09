@@ -28,7 +28,8 @@ const KERNEL: &str = concat!(include_str!("mla.cu"), "\n", include_str!("indexer
 const KERNEL64: &str = include_str!("mla64.cu");
 const MLA_WIDTH: usize = 576;
 const MLA_LATENT: usize = 512;
-const MLA64_SMEM: usize = 76_048;
+const MLA64_SMEM: usize = 75_664;
+const MLA64_MR_SMEM: usize = 100_240;
 const GQA_WIDTH: usize = 128;
 const RING_SHIFT: usize = 32;
 const MLA_I4_32_ENTRY: &str = "tessera_mla_attend_int4_32_v512";
@@ -95,6 +96,7 @@ impl AttendKind {
         let gqa = heads / kv_heads;
         match self {
             Self::Gqa if gqa <= 8 && kv_form.name() != "f32" => rows.div_ceil(16 / gqa),
+            Self::Mla64 | Self::Mla64NoPe if matches!(heads, 16 | 32) => rows.div_ceil(64 / heads),
             _ => rows,
         }
     }
@@ -105,45 +107,6 @@ impl AttendKind {
             Self::Mla | Self::MlaNoPe => ("fast_mla_attend", red.0, red.1),
             Self::Mla64 | Self::Mla64NoPe => ("fast_mla_attend_64", red.0, red.1),
             Self::Gqa => ("fast_gqa_attend", "fast_gqa_reduce", "tessera_gqa_reduce"),
-        }
-    }
-
-    fn kv_entry(self, kv: &str, w: usize, sink: bool, fp8: bool) -> Option<&'static str> {
-        match (self, kv, w, sink, fp8) {
-            (Self::Mla, "fp8", MLA_LATENT, false, true) => Some("tessera_mla_attend_fp8_v512"),
-            (Self::Mla, "fp8", MLA_LATENT, _, _) => Some("tessera_mla_attend_512_fp8"),
-            (Self::Mla, "bf16", MLA_LATENT, _, _) => Some("tessera_mla_attend_512_bf16"),
-            (Self::Mla, "f32", MLA_LATENT, _, _) => Some("tessera_mla_attend_512_f32"),
-            (Self::Mla, "int4", MLA_LATENT, _, _) => Some("tessera_mla_attend_512_int4"),
-            (Self::Mla, "fp8", _, _, _) => Some("tessera_mla_attend_fp8"),
-            (Self::Mla, "bf16", _, _, _) => Some("tessera_mla_attend_bf16"),
-            (Self::Mla, "f32", _, _, _) => Some("tessera_mla_attend_f32"),
-            (Self::Mla, "int4", _, _, _) => Some("tessera_mla_attend_int4"),
-            (Self::MlaNoPe, "fp8", MLA_LATENT, false, true) => {
-                Some("tessera_mla_attend_nope_fp8_v512")
-            }
-            (Self::MlaNoPe, "fp8", MLA_LATENT, _, _) => Some("tessera_mla_attend_nope_fp8"),
-            (Self::MlaNoPe, "bf16", MLA_LATENT, _, _) => Some("tessera_mla_attend_nope_bf16"),
-            (Self::MlaNoPe, "f32", MLA_LATENT, _, _) => Some("tessera_mla_attend_nope_f32"),
-            (Self::MlaNoPe, "int4_512", MLA_LATENT, _, _) => Some("tessera_mla_attend_nope_int4"),
-            (Self::Mla64, "fp8", MLA_LATENT, _, _) => Some("tessera_mla_attend_64_512_fp8"),
-            (Self::Mla64, "bf16", MLA_LATENT, _, _) => Some("tessera_mla_attend_64_512_bf16"),
-            (Self::Mla64, "f32", MLA_LATENT, _, _) => Some("tessera_mla_attend_64_512_f32"),
-            (Self::Mla64, "int4", MLA_LATENT, _, _) => Some("tessera_mla_attend_64_512_int4"),
-            (Self::Mla64, "fp8", _, _, _) => Some("tessera_mla_attend_64_fp8"),
-            (Self::Mla64, "bf16", _, _, _) => Some("tessera_mla_attend_64_bf16"),
-            (Self::Mla64, "f32", _, _, _) => Some("tessera_mla_attend_64_f32"),
-            (Self::Mla64, "int4", _, _, _) => Some("tessera_mla_attend_64_int4"),
-            (Self::Mla64NoPe, "fp8", MLA_LATENT, _, _) => Some("tessera_mla_attend_64_nope_fp8"),
-            (Self::Mla64NoPe, "bf16", MLA_LATENT, _, _) => Some("tessera_mla_attend_64_nope_bf16"),
-            (Self::Mla64NoPe, "f32", MLA_LATENT, _, _) => Some("tessera_mla_attend_64_nope_f32"),
-            (Self::Mla64NoPe, "int4_512", MLA_LATENT, _, _) => {
-                Some("tessera_mla_attend_64_nope_int4")
-            }
-            (Self::Gqa, "fp8", _, _, _) => Some("tessera_gqa_attend_fp8"),
-            (Self::Gqa, "bf16", _, _, _) => Some("tessera_gqa_attend_bf16"),
-            (Self::Gqa, "f32", _, _, _) => Some("tessera_gqa_attend_f32"),
-            _ => None,
         }
     }
 }
@@ -175,18 +138,22 @@ fn io_match(bf16: bool, form: &dyn Stored) -> bool {
 }
 
 fn attend_source(k: &SplitAttend) -> Source {
-    let def = k.min_blocks.map(|v| {
+    let mut defs = Vec::new();
+    if let Some(v) = k.min_blocks {
         let name = match k.kind {
             AttendKind::Mla | AttendKind::MlaNoPe => "MLA_MIN_BLOCKS",
             AttendKind::Mla64 | AttendKind::Mla64NoPe => "MLA64_MIN_BLOCKS",
             AttendKind::Gqa => "GQA_MIN_BLOCKS",
         };
-        (name, v as usize)
-    });
+        defs.push((name, v as usize));
+    }
+    if k.kind.is_wide() && matches!(k.heads, 16 | 32) {
+        defs.push(("MLA64_MULTI_ROW", 64 / k.heads));
+    }
     attend_entry(
         k.entry,
         k.kind.is_wide(),
-        io_defs(def, k.x_bf16, k.y_bf16, false),
+        io_defs(defs, k.x_bf16, k.y_bf16, false),
     )
 }
 
@@ -242,7 +209,7 @@ impl SplitAttend {
         match self.kind {
             AttendKind::Mla | AttendKind::MlaNoPe if is_i4_32(self.entry) => self.heads / 32,
             AttendKind::Mla | AttendKind::MlaNoPe => self.heads.div_ceil(16),
-            AttendKind::Mla64 | AttendKind::Mla64NoPe => self.heads / 64,
+            AttendKind::Mla64 | AttendKind::Mla64NoPe => (self.heads / 64).max(1),
             AttendKind::Gqa => self.kv_heads * (self.heads / self.kv_heads).div_ceil(16),
         }
     }
@@ -269,8 +236,13 @@ fn attend_emits(k: &SplitAttend, form: &dyn Stored) -> bool {
 }
 
 fn attend_needs(k: &SplitAttend) -> Needs {
+    let dynamic_shared = if k.kind.is_wide() && matches!(k.heads, 16 | 32) {
+        MLA64_MR_SMEM
+    } else {
+        k.kind.dynamic_smem()
+    };
     Needs {
-        dynamic_shared: k.kind.dynamic_smem(),
+        dynamic_shared,
         fp16_tile: true,
         mxfp8_tile: is_i4_32(k.entry),
         ..needs(Backend::Cuda, k.kind.smem(), k.threads())
@@ -583,7 +555,13 @@ fn check(tree: &Tree, at: T, kind: AttendKind, fb: bool) -> Option<Result<Vec<Dr
             (_, Some(e)) if is_i4_32(e) => (32, true),
             _ => (16, false),
         };
-        let fits = if exact {
+        let multi_row = kind.is_wide()
+            && !a.picked
+            && matches!(heads, 16 | 32)
+            && rows >= tune.multirow_min_rows();
+        let fits = if multi_row {
+            true
+        } else if exact {
             heads >= group_heads && heads.is_multiple_of(group_heads)
         } else {
             heads > 0

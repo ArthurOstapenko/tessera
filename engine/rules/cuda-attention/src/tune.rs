@@ -1,4 +1,4 @@
-use super::{AttendKind, Tree};
+use super::{AttendKind, MLA_LATENT, Tree};
 use tessera_graph::DimName;
 use tessera_lower::module::Target;
 
@@ -41,6 +41,7 @@ tessera_registry::knob_table! {
     host_stage_min_rows = 16, knob 0..=4096;
     host_stage_mb = 48, knob 1..=512;
     host_stage_min_blocks, knob 1..=6, unset;
+    multirow_min_rows = 128, knob 1..=4096;
 }
 
 tessera_registry::knob_table! {
@@ -179,6 +180,13 @@ impl<'a> AttendTune<'a> {
             Self::Gqa(_) => None,
         }
     }
+
+    pub(super) fn multirow_min_rows(self) -> usize {
+        match self {
+            Self::Mla64(t) => t.multirow_min_rows(),
+            _ => usize::MAX,
+        }
+    }
 }
 
 pub(super) fn indexer<'a>(tree: &'a Tree<'_>, rows: usize) -> IndexerTune<'a> {
@@ -267,4 +275,51 @@ pub(super) fn wave_splits(
         return best;
     }
     1
+}
+
+impl AttendKind {
+    pub(super) fn kv_entry(
+        self,
+        kv: &str,
+        w: usize,
+        sink: bool,
+        fp8: bool,
+    ) -> Option<&'static str> {
+        match (self, kv, w, sink, fp8) {
+            (Self::Mla, "fp8", MLA_LATENT, false, true) => Some("tessera_mla_attend_fp8_v512"),
+            (Self::Mla, "fp8", MLA_LATENT, _, _) => Some("tessera_mla_attend_512_fp8"),
+            (Self::Mla, "bf16", MLA_LATENT, _, _) => Some("tessera_mla_attend_512_bf16"),
+            (Self::Mla, "f32", MLA_LATENT, _, _) => Some("tessera_mla_attend_512_f32"),
+            (Self::Mla, "int4", MLA_LATENT, _, _) => Some("tessera_mla_attend_512_int4"),
+            (Self::Mla, "fp8", _, _, _) => Some("tessera_mla_attend_fp8"),
+            (Self::Mla, "bf16", _, _, _) => Some("tessera_mla_attend_bf16"),
+            (Self::Mla, "f32", _, _, _) => Some("tessera_mla_attend_f32"),
+            (Self::Mla, "int4", _, _, _) => Some("tessera_mla_attend_int4"),
+            (Self::MlaNoPe, "fp8", MLA_LATENT, false, true) => {
+                Some("tessera_mla_attend_nope_fp8_v512")
+            }
+            (Self::MlaNoPe, "fp8", MLA_LATENT, _, _) => Some("tessera_mla_attend_nope_fp8"),
+            (Self::MlaNoPe, "bf16", MLA_LATENT, _, _) => Some("tessera_mla_attend_nope_bf16"),
+            (Self::MlaNoPe, "f32", MLA_LATENT, _, _) => Some("tessera_mla_attend_nope_f32"),
+            (Self::MlaNoPe, "int4_512", MLA_LATENT, _, _) => Some("tessera_mla_attend_nope_int4"),
+            (Self::Mla64, "fp8", MLA_LATENT, _, _) => Some("tessera_mla_attend_64_512_fp8"),
+            (Self::Mla64, "bf16", MLA_LATENT, _, _) => Some("tessera_mla_attend_64_512_bf16"),
+            (Self::Mla64, "f32", MLA_LATENT, _, _) => Some("tessera_mla_attend_64_512_f32"),
+            (Self::Mla64, "int4", MLA_LATENT, _, _) => Some("tessera_mla_attend_64_512_int4"),
+            (Self::Mla64, "fp8", _, _, _) => Some("tessera_mla_attend_64_fp8"),
+            (Self::Mla64, "bf16", _, _, _) => Some("tessera_mla_attend_64_bf16"),
+            (Self::Mla64, "f32", _, _, _) => Some("tessera_mla_attend_64_f32"),
+            (Self::Mla64, "int4", _, _, _) => Some("tessera_mla_attend_64_int4"),
+            (Self::Mla64NoPe, "fp8", MLA_LATENT, _, _) => Some("tessera_mla_attend_64_nope_fp8"),
+            (Self::Mla64NoPe, "bf16", MLA_LATENT, _, _) => Some("tessera_mla_attend_64_nope_bf16"),
+            (Self::Mla64NoPe, "f32", MLA_LATENT, _, _) => Some("tessera_mla_attend_64_nope_f32"),
+            (Self::Mla64NoPe, "int4_512", MLA_LATENT, _, _) => {
+                Some("tessera_mla_attend_64_nope_int4")
+            }
+            (Self::Gqa, "fp8", _, _, _) => Some("tessera_gqa_attend_fp8"),
+            (Self::Gqa, "bf16", _, _, _) => Some("tessera_gqa_attend_bf16"),
+            (Self::Gqa, "f32", _, _, _) => Some("tessera_gqa_attend_f32"),
+            _ => None,
+        }
+    }
 }

@@ -10,6 +10,11 @@
 using namespace tessera;
 
 static __device__ __forceinline__ float attn_neg_inf() { return __int_as_float(0xff800000u); }
+static __device__ __forceinline__ float attn_exp2(float x) {
+    float r;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
+    return r;
+}
 static __device__ __forceinline__ u32 attn_e4m3_f16x2(u16 q) { return mma::e4m3x2_to_f16x2(q); }
 static __device__ __forceinline__ u32 mla_red_swz(u32 h) { return ((h & 1u) << 4u) | ((h & 2u) << 2u); }
 static __device__ __forceinline__ void attn_fma4(float4& s, const float* p, float w) {
@@ -114,6 +119,19 @@ static __device__ __forceinline__ void attn_ldm_x2_s(u32 d[2], u32 addr) {
 }
 static __device__ __forceinline__ void attn_ldm_x2_ts(u32 d[2], u32 addr) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];" : "=r"(d[0]), "=r"(d[1]) : "r"(addr));
+}
+template <u32 OFF = 0u>
+static __device__ __forceinline__ void attn_ldm_x4_s(u32 d[4], u32 addr) {
+    if constexpr (OFF == 0u) {
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                     : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]) : "r"(addr));
+    } else if constexpr (OFF == 128u) {
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4+128];"
+                     : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]) : "r"(addr));
+    } else {
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4+256];"
+                     : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]) : "r"(addr));
+    }
 }
 static __device__ __forceinline__ void attn_ldm_x4_ts(u32 d[4], u32 addr) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]) : "r"(addr));
@@ -220,12 +238,19 @@ static __device__ __forceinline__ void mla_stage_bf16(
     const u16* row_p = (j != 0xFFFFFFFFu)
         ? reinterpret_cast<const u16*>(kv_row_ptr(kv, kv_host, stage_kv, pt, slot, j, ctx, sh, u64(K_DIM) * 2ull, is_host))
         : kv;
-    u32 bytes = (j != 0xFFFFFFFFu) ? 16u : 0u;
+    if (is_host) {
+#pragma unroll 1
+        for (u32 q8 = lane; q8 < Q8; q8 += STEP) {
+            u32 col = SWZ ? ((q8 ^ r7) << 3u) : (q8 << 3u);
+            *reinterpret_cast<uint4*>(dst + col) = *reinterpret_cast<const uint4*>(row_p + u64(q8) * 8ull);
+        }
+    } else {
+        u32 bytes = (j != 0xFFFFFFFFu) ? 16u : 0u;
 #pragma unroll
-    for (u32 q8 = lane; q8 < Q8; q8 += STEP) {
-        u32 col = SWZ ? ((q8 ^ r7) << 3u) : (q8 << 3u);
-        if (is_host) *reinterpret_cast<uint4*>(dst + col) = *reinterpret_cast<const uint4*>(row_p + u64(q8) * 8ull);
-        else attn_cp_async16(dst + col, row_p + u64(q8) * 8ull, bytes);
+        for (u32 q8 = lane; q8 < Q8; q8 += STEP) {
+            u32 col = SWZ ? ((q8 ^ r7) << 3u) : (q8 << 3u);
+            attn_cp_async16(dst + col, row_p + u64(q8) * 8ull, bytes);
+        }
     }
 }
 
@@ -271,6 +296,30 @@ static __device__ __forceinline__ mla_window mla_window_for(const mla_args& a, S
     return {row, h0, slot, from, to, p_begin, p_end};
 }
 
+static __device__ __forceinline__ u32 mla_tile_id(
+    u32 from_list, const u32* tile_ids, u32 idx, u32 p, u32 p_end) {
+    return (from_list != 0u) ? tile_ids[idx] : ((p < p_end) ? p : 0xFFFFFFFFu);
+}
+
+static __device__ __forceinline__ void mla_load_ids(
+    const u32* ids, const u32* stage_ids, u32 row, u32 picks, u32 from, u32 to,
+    u32 p0, u32 p_end, u32 tid, u32* tile_ids, u32* out_mask) {
+    if (tid < 32u) {
+        u32 p = p0 + tid, c = 0xFFFFFFFFu;
+        if (p < p_end) {
+            if (stage_ids != nullptr) {
+                c = __ldg(stage_ids + u64(row) * picks + p);
+            } else {
+                u32 v = __ldg(ids + u64(row) * picks + p);
+                if (v >= from && v < to) c = v;
+            }
+        }
+        tile_ids[tid] = c;
+        u32 m = __ballot_sync(0xFFFFFFFFu, c != 0xFFFFFFFFu);
+        if (tid == 0u) *out_mask = m;
+    }
+}
+
 static __device__ __forceinline__ void mla_set_mask(
     const u32* ids, const u32* stage_ids, u32 row, u32 picks, u32 fl, u32 from, u32 to, u32 p0,
     u32 p_end, u32 tid, u32* out_mask) {
@@ -309,9 +358,11 @@ static __device__ __forceinline__ void mla_load_q(
 template <u32 NT>
 static __device__ __forceinline__ void mla_rescale(float o[NT][4], const float* corr, u32 g) {
     float c0 = corr[g], c1 = corr[g + 8u];
+    if (__any_sync(0xFFFFFFFFu, c0 != 1.0f || c1 != 1.0f)) {
 #pragma unroll
-    for (u32 nt = 0u; nt < NT; nt++) {
-        o[nt][0] *= c0; o[nt][1] *= c0; o[nt][2] *= c1; o[nt][3] *= c1;
+        for (u32 nt = 0u; nt < NT; nt++) {
+            o[nt][0] *= c0; o[nt][1] *= c0; o[nt][2] *= c1; o[nt][3] *= c1;
+        }
     }
 }
 
@@ -334,7 +385,7 @@ static __device__ __forceinline__ void mla_qk_half_swz(
     }
 }
 
-template <bool USE_BF16, u32 NT, u32 KV_STRIDE = 584u, u32 P_STRIDE = 20u, bool SWZ = false>
+template <bool USE_BF16, u32 NT, u32 KV_STRIDE = 584u, u32 P_STRIDE = 20u, bool SWZ = false, u32 KV_OFF = 0xFFFFFFFFu>
 static __device__ __forceinline__ void mla_pv_half(
     const u16 (*kv)[KV_STRIDE], const u32 (*p16)[P_STRIDE], u32 p_off, u32 d_base, u32 vrow, u32 vcol,
     u32 g, u32 t, float o[NT][4]) {
@@ -342,6 +393,7 @@ static __device__ __forceinline__ void mla_pv_half(
                  p16[g][p_off + t + 4u], p16[g + 8u][p_off + t + 4u]};
     u32 d8 = d_base >> 3u, r7 = vrow & 7u, d8_lo = d8 & 7u;
     u32 base = SWZ ? u32(__cvta_generic_to_shared(&kv[vrow][(d8 & ~7u) << 3u])) : 0u;
+    (void)KV_OFF;
 #pragma unroll
     for (u32 nt = 0u; nt < (NT & ~1u); nt += 2u) {
         u32 bv[4];

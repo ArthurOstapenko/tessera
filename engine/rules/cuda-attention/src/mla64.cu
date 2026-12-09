@@ -10,14 +10,29 @@
 #endif
 
 struct alignas(16) mla64_smem {
-    u16 kv[2][16][584];
+    u16 kv[2][16][576];
     float red[4][4][16][32];
     u32 p16[4][16][20];
     float m[64], l[64], corr[64];
+    u32 tile_ids[32];
     u32 stop, valid_mask, from, to;
+#if defined(MLA64_MULTI_ROW)
+    u32 q_hi[3][4][512];
+#endif
 };
 
-static_assert(sizeof(mla64_smem) == 76048u, "mla64_smem size mismatch");
+#if defined(MLA64_MULTI_ROW)
+static_assert(sizeof(mla64_smem) == 100240u, "mla64_smem mr size mismatch");
+#else
+static_assert(sizeof(mla64_smem) == 75664u, "mla64_smem size mismatch");
+#endif
+static_assert(sizeof(mla64_smem::kv) == 36864u, "mla64_smem kv size mismatch");
+
+static __device__ __forceinline__ void mla64_sts_f2_pair(u32 addr, float a, float b, float c, float d) {
+    asm volatile("st.shared.v2.f32 [%0], {%1, %2};\n"
+                 "st.shared.v2.f32 [%0+1024], {%3, %4};\n"
+                 :: "r"(addr), "f"(a), "f"(b), "f"(c), "f"(d) : "memory");
+}
 
 static __device__ __forceinline__ void mla64_pack_f32(float4 v, u32* dst) {
     *reinterpret_cast<uint2*>(dst) = make_uint2(
@@ -34,7 +49,7 @@ static __device__ __forceinline__ float4 mla64_ldg_f4(const float* p, u32 q4) {
 template <u32 K_DIM = 576u>
 static __device__ __forceinline__ void mla64_stage_f32(
     const float* kv, const float* kv_host, const void* stage_kv, const u32* pt, u32 slot, u32 j0,
-    u32 j1, bool has_hi, u32 ctx, u32 sh, u32 l32, u32* d0, u32* d1) {
+    u32 j1, bool has_hi, u32 ctx, u32 sh, u32 l32, u32 r7, u32* d0, u32* d1) {
     constexpr u32 Q4_MAX = K_DIM >> 2u;
     bool h0 = false, h1 = false;
     const float* r0 = (j0 != 0xFFFFFFFFu)
@@ -46,21 +61,24 @@ static __device__ __forceinline__ void mla64_stage_f32(
 #pragma unroll
     for (u32 i = 0u; i < 4u; i += 2u) {
         u32 qa = l32 + i * 32u, qb = qa + 32u;
+        u32 oa = (((qa >> 1u) ^ r7) << 2u) + ((qa & 1u) << 1u);
+        u32 ob = (((qb >> 1u) ^ r7) << 2u) + ((qb & 1u) << 1u);
         float4 a0 = mla64_ldg_f4<Q4_MAX>(r0, qa), b0 = mla64_ldg_f4<Q4_MAX>(r1, qa);
         float4 a1 = mla64_ldg_f4<Q4_MAX>(r0, qb), b1 = mla64_ldg_f4<Q4_MAX>(r1, qb);
-        mla64_pack_f32(a0, d0 + qa * 2u);
-        mla64_pack_f32(a1, d0 + qb * 2u);
+        mla64_pack_f32(a0, d0 + oa);
+        mla64_pack_f32(a1, d0 + ob);
         if (has_hi) {
-            mla64_pack_f32(b0, d1 + qa * 2u);
-            mla64_pack_f32(b1, d1 + qb * 2u);
+            mla64_pack_f32(b0, d1 + oa);
+            mla64_pack_f32(b1, d1 + ob);
         }
     }
     if constexpr (K_DIM > 512u) {
         u32 q4 = l32 + 128u;
         if (q4 < Q4_MAX) {
+            u32 o4 = (((q4 >> 1u) ^ r7) << 2u) + ((q4 & 1u) << 1u);
             float4 a4 = mla64_ldg_f4<Q4_MAX>(r0, q4), b4 = mla64_ldg_f4<Q4_MAX>(r1, q4);
-            mla64_pack_f32(a4, d0 + q4 * 2u);
-            if (has_hi) mla64_pack_f32(b4, d1 + q4 * 2u);
+            mla64_pack_f32(a4, d0 + o4);
+            if (has_hi) mla64_pack_f32(b4, d1 + o4);
         }
     }
 }
@@ -68,62 +86,39 @@ static __device__ __forceinline__ void mla64_stage_f32(
 template <u32 K_DIM = 576u>
 static __device__ __forceinline__ void mla64_stage_fp8_one(
     const u8* kv, const u8* kv_host, const void* stage_kv, const u32* pt, u32 slot, u32 j,
-    u32 ctx, u32 sh, u32 l32, u32* d) {
+    u32 ctx, u32 sh, u32 l32, u32 r7, u32* d) {
     bool h = false;
     const u8* r = (j != 0xFFFFFFFFu)
         ? kv_row_ptr(kv, kv_host, stage_kv, pt, slot, j, ctx, sh, u64(K_DIM), h) : nullptr;
-    if constexpr (K_DIM == 512u) {
-        if (r != nullptr) {
-            const u32* rp = reinterpret_cast<const u32*>(r + u64(l32) * 16ull);
-            u32 x0 = __ldg(rp), x1 = __ldg(rp + 1u);
-            *reinterpret_cast<uint2*>(d + l32 * 8u) = make_uint2(attn_e4m3_f16x2(u16(x0)), attn_e4m3_f16x2(u16(x0 >> 16)));
-            *reinterpret_cast<uint2*>(d + l32 * 8u + 2u) = make_uint2(attn_e4m3_f16x2(u16(x1)), attn_e4m3_f16x2(u16(x1 >> 16)));
-            u32 x2 = __ldg(rp + 2u), x3 = __ldg(rp + 3u);
-            *reinterpret_cast<uint2*>(d + l32 * 8u + 4u) = make_uint2(attn_e4m3_f16x2(u16(x2)), attn_e4m3_f16x2(u16(x2 >> 16)));
-            *reinterpret_cast<uint2*>(d + l32 * 8u + 6u) = make_uint2(attn_e4m3_f16x2(u16(x3)), attn_e4m3_f16x2(u16(x3 >> 16)));
-        } else {
-            *reinterpret_cast<uint4*>(d + l32 * 8u) = make_uint4(0u, 0u, 0u, 0u);
-            *reinterpret_cast<uint4*>(d + l32 * 8u + 4u) = make_uint4(0u, 0u, 0u, 0u);
-        }
-    } else {
-        uint4 pa = (r != nullptr) ? __ldg(reinterpret_cast<const uint4*>(r + u64(l32) * 16ull)) : make_uint4(0u, 0u, 0u, 0u);
-        attn_unpack_fp8(pa, d + l32 * 8u);
-    }
+    uint4 pa = (r != nullptr) ? __ldg(reinterpret_cast<const uint4*>(r + u64(l32) * 16ull)) : make_uint4(0u, 0u, 0u, 0u);
+    attn_unpack_fp8_swz(pa, d, l32 * 2u, r7);
     if constexpr (K_DIM > 512u) {
         if (l32 < 4u) {
-            u64 off = u64(l32 + 32u) * 16ull;
-            uint4 pb = (r != nullptr) ? __ldg(reinterpret_cast<const uint4*>(r + off)) : make_uint4(0u, 0u, 0u, 0u);
-            attn_unpack_fp8(pb, d + (l32 + 32u) * 8u);
+            uint4 pb = (r != nullptr) ? __ldg(reinterpret_cast<const uint4*>(r + u64(l32 + 32u) * 16ull)) : make_uint4(0u, 0u, 0u, 0u);
+            attn_unpack_fp8_swz(pb, d, (l32 + 32u) * 2u, r7);
         }
     }
 }
 
 template <u32 K_DIM = 576u>
-static __device__ __forceinline__ void mla64_stage_fp8(
-    const u8* kv, const u8* kv_host, const void* stage_kv, const u32* pt, u32 slot, u32 j0, u32 j1,
-    bool has_hi, u32 ctx, u32 sh, u32 l32, u32* d0, u32* d1) {
-    mla64_stage_fp8_one<K_DIM>(kv, kv_host, stage_kv, pt, slot, j0, ctx, sh, l32, d0);
-    if (has_hi) mla64_stage_fp8_one<K_DIM>(kv, kv_host, stage_kv, pt, slot, j1, ctx, sh, l32, d1);
-}
-
-template <u32 K_DIM = 576u>
-static __device__ __forceinline__ void mla64_stage_int4_one(const u8* r, u32 l32, u32* d) {
+static __device__ __forceinline__ void mla64_stage_int4_one(const u8* r, u32 l32, u32 r7, u32* d) {
+    u32 o0 = ((l32 * 2u) ^ r7) << 2u, o1 = ((l32 * 2u + 1u) ^ r7) << 2u;
     if (r != nullptr) {
         uint2 cw = __ldg(reinterpret_cast<const uint2*>(r + u64(l32) * 8ull));
         float sc = attn_f16_to_f32(__ldg(reinterpret_cast<const u16*>(r + 256ull + u64(l32 >> 1u) * 2ull)));
-        attn_unpack_int4_word(cw.x, sc, d + l32 * 8u);
-        attn_unpack_int4_word(cw.y, sc, d + l32 * 8u + 4u);
+        attn_unpack_int4_word(cw.x, sc, d + o0);
+        attn_unpack_int4_word(cw.y, sc, d + o1);
         if constexpr (K_DIM > 512u) {
             if (l32 < 8u) {
-                *reinterpret_cast<uint4*>(d + 256u + l32 * 4u) =
+                *reinterpret_cast<uint4*>(d + (((64u + l32) ^ r7) << 2u)) =
                     __ldg(reinterpret_cast<const uint4*>(r + 288ull + u64(l32) * 16ull));
             }
         }
     } else {
-        *reinterpret_cast<uint4*>(d + l32 * 8u) = make_uint4(0u, 0u, 0u, 0u);
-        *reinterpret_cast<uint4*>(d + l32 * 8u + 4u) = make_uint4(0u, 0u, 0u, 0u);
+        *reinterpret_cast<uint4*>(d + o0) = make_uint4(0u, 0u, 0u, 0u);
+        *reinterpret_cast<uint4*>(d + o1) = make_uint4(0u, 0u, 0u, 0u);
         if constexpr (K_DIM > 512u) {
-            if (l32 < 8u) *reinterpret_cast<uint4*>(d + 256u + l32 * 4u) = make_uint4(0u, 0u, 0u, 0u);
+            if (l32 < 8u) *reinterpret_cast<uint4*>(d + (((64u + l32) ^ r7) << 2u)) = make_uint4(0u, 0u, 0u, 0u);
         }
     }
 }
@@ -131,66 +126,118 @@ static __device__ __forceinline__ void mla64_stage_int4_one(const u8* r, u32 l32
 template <u32 K_DIM = 576u>
 static __device__ __forceinline__ void mla64_stage_int4(
     const u8* kv, const u8* kv_host, const void* stage_kv, const u32* pt, u32 slot, u32 j0, u32 j1,
-    bool has_hi, u32 ctx, u32 sh, u32 l32, u32* d0, u32* d1) {
+    bool has_hi, u32 ctx, u32 sh, u32 l32, u32 r7, u32* d0, u32* d1) {
     constexpr u64 ROW_BYTES = (K_DIM == 512u) ? 288ull : 416ull;
     bool h0 = false, h1 = false;
     const u8* r0 = (j0 != 0xFFFFFFFFu)
         ? kv_row_ptr(kv, kv_host, stage_kv, pt, slot, j0, ctx, sh, ROW_BYTES, h0) : nullptr;
     const u8* r1 = (j1 != 0xFFFFFFFFu)
         ? kv_row_ptr(kv, kv_host, stage_kv, pt, slot, j1, ctx, sh, ROW_BYTES, h1) : nullptr;
-    mla64_stage_int4_one<K_DIM>(r0, l32, d0);
-    if (has_hi) mla64_stage_int4_one<K_DIM>(r1, l32, d1);
+    mla64_stage_int4_one<K_DIM>(r0, l32, r7, d0);
+    if (has_hi) mla64_stage_int4_one<K_DIM>(r1, l32, r7, d1);
 }
 
-template <bool USE_BF16, u32 K_DIM = 576u>
+static __device__ __forceinline__ void mla64_lds_qhi(u32 sm_base, u32 off, u32 q[4]) {
+    u32 a = sm_base + off + (threadIdx.x << 2u);
+    asm volatile(
+        "ld.shared.b32 %0, [%4];\n"
+        "ld.shared.b32 %1, [%4+2048];\n"
+        "ld.shared.b32 %2, [%4+4096];\n"
+        "ld.shared.b32 %3, [%4+6144];\n"
+        : "=r"(q[0]), "=r"(q[1]), "=r"(q[2]), "=r"(q[3]) : "r"(a));
+}
+
+template <bool USE_BF16, u32 K_DIM = 576u, u32 KV_OFF = 0u, u32 C_OFF = 0u>
 static __device__ __forceinline__ void mla64_qk_half(
-    const u16 (*kv)[584], const u32 q_reg[K_DIM >> 6u][4], float red[16][32], u32 c_off,
-    u32 wl, u32 krow, u32 kcol, u32 g, u32 t) {
+    const u32 (*q_reg)[4], const mla64_smem& sm, u32 hg, u32 wl, u32 krow, u32 kcol8, u32 g, u32 t) {
     constexpr u32 K_STEPS = K_DIM >> 6u;
+    u32 sm_base = u32(__cvta_generic_to_shared(&sm));
+    u32 base = sm_base + KV_OFF + krow * 1152u;
+    u32 q0 = wl * (K_STEPS << 1u) + kcol8, r7 = krow & 7u;
     float s0[4] = {0.f, 0.f, 0.f, 0.f}, s1[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
-    for (u32 s = 0u; s < K_STEPS; s++) {
+    for (u32 k = 0u; k < 4u; k++) {
+        u32 addr = base + (((q0 + (k << 1u)) ^ r7) << 4u);
         u32 bk[4];
-        attn_ldm_x4(bk, &kv[krow][(wl * K_STEPS + s) * 16u + kcol]);
+        attn_ldm_x4_s<0u>(bk, addr);
         u32 a0[2] = {bk[0], bk[2]}, a1[2] = {bk[1], bk[3]};
-        attn_mma<USE_BF16>(s0, q_reg[s], a0);
-        attn_mma<USE_BF16>(s1, q_reg[s], a1);
+        attn_mma<USE_BF16>(s0, q_reg[k], a0);
+        attn_mma<USE_BF16>(s1, q_reg[k], a1);
+        attn_ldm_x4_s<128u>(bk, addr);
+        u32 b0[2] = {bk[0], bk[2]}, b1[2] = {bk[1], bk[3]};
+#if defined(MLA64_MULTI_ROW)
+        if constexpr (K_STEPS == 9u) {
+            if (k >= 2u) {
+                u32 qh[4];
+                mla64_lds_qhi(sm_base, (k == 2u) ? 75664u : 83856u, qh);
+                attn_mma<USE_BF16>(s0, qh, b0);
+                attn_mma<USE_BF16>(s1, qh, b1);
+            } else {
+                attn_mma<USE_BF16>(s0, q_reg[k + 4u], b0);
+                attn_mma<USE_BF16>(s1, q_reg[k + 4u], b1);
+            }
+        } else
+#endif
+        {
+            attn_mma<USE_BF16>(s0, q_reg[k + 4u], b0);
+            attn_mma<USE_BF16>(s1, q_reg[k + 4u], b1);
+        }
+        if constexpr (K_STEPS == 9u) {
+            if (k == 0u) {
+                attn_ldm_x4_s<256u>(bk, addr);
+                u32 c0[2] = {bk[0], bk[2]}, c1[2] = {bk[1], bk[3]};
+#if defined(MLA64_MULTI_ROW)
+                u32 q8r[4];
+                mla64_lds_qhi(sm_base, 92048u, q8r);
+                attn_mma<USE_BF16>(s0, q8r, c0);
+                attn_mma<USE_BF16>(s1, q8r, c1);
+#else
+                attn_mma<USE_BF16>(s0, q_reg[8], c0);
+                attn_mma<USE_BF16>(s1, q_reg[8], c1);
+#endif
+            }
+        }
     }
-    u32 rsw = mla_red_swz(g), o0 = (c_off + t * 2u) ^ rsw, o1 = (c_off + 8u + t * 2u) ^ rsw;
-    *reinterpret_cast<float2*>(&red[g][o0]) = make_float2(s0[0], s0[1]);
-    *reinterpret_cast<float2*>(&red[g + 8u][o0]) = make_float2(s0[2], s0[3]);
-    *reinterpret_cast<float2*>(&red[g][o1]) = make_float2(s1[0], s1[1]);
-    *reinterpret_cast<float2*>(&red[g + 8u][o1]) = make_float2(s1[2], s1[3]);
+    u32 a0 = sm_base + 36864u + (((hg << 2u) + wl) << 11u) + (g << 7u) + (((t << 1u) ^ mla_red_swz(g)) << 2u);
+    if constexpr (C_OFF != 0u) a0 ^= (C_OFF << 2u);
+    mla64_sts_f2_pair(a0, s0[0], s0[1], s0[2], s0[3]);
+    mla64_sts_f2_pair(a0 ^ 32u, s1[0], s1[1], s1[2], s1[3]);
+}
+
+static __device__ __forceinline__ float2 mla64_lds_f2(u32 addr) {
+    float2 r;
+    asm volatile("ld.shared.v2.f32 {%0, %1}, [%2];" : "=f"(r.x), "=f"(r.y) : "r"(addr));
+    return r;
 }
 
 template <bool USE_BF16>
 static __device__ __forceinline__ void mla64_softmax(
-    mla64_smem& sm, u32 vmask, float scale, u32 tid) {
+    mla64_smem& sm, u32 vmask, float scale2, u32 tid) {
     u32 sh = tid >> 3u, sc_pair = tid & 7u, shg = sh >> 4u, shl = sh & 15u, c0 = sc_pair << 1u;
-    u32 rsw = mla_red_swz(shl), sc0 = c0 ^ rsw, sc1 = (c0 + 16u) ^ rsw;
-    float2 sum0 = *reinterpret_cast<const float2*>(&sm.red[shg][0][shl][sc0]);
-    float2 sum1 = *reinterpret_cast<const float2*>(&sm.red[shg][0][shl][sc1]);
+    u32 rsw = mla_red_swz(shl), sm_base = u32(__cvta_generic_to_shared(&sm));
+    u32 a0 = sm_base + 36864u + (shg << 13u) + (shl << 7u) + ((c0 ^ rsw) << 2u);
+    float2 sum0 = mla64_lds_f2(a0), sum1 = mla64_lds_f2(a0 ^ 64u);
 #pragma unroll
     for (u32 w = 1u; w < 4u; w++) {
-        float2 t0 = *reinterpret_cast<const float2*>(&sm.red[shg][w][shl][sc0]);
-        float2 t1 = *reinterpret_cast<const float2*>(&sm.red[shg][w][shl][sc1]);
+        float2 t0 = mla64_lds_f2(a0 + (w << 11u));
+        float2 t1 = mla64_lds_f2((a0 ^ 64u) + (w << 11u));
         sum0.x += t0.x; sum0.y += t0.y;
         sum1.x += t1.x; sum1.y += t1.y;
     }
     bool ok0 = ((vmask >> c0) & 1u) != 0u, ok1 = ((vmask >> (c0 + 1u)) & 1u) != 0u;
     bool ok2 = ((vmask >> (c0 + 16u)) & 1u) != 0u, ok3 = ((vmask >> (c0 + 17u)) & 1u) != 0u;
-    float v0 = ok0 ? sum0.x * scale : attn_neg_inf();
-    float v1 = ok1 ? sum0.y * scale : attn_neg_inf();
-    float v2 = ok2 ? sum1.x * scale : attn_neg_inf();
-    float v3 = ok3 ? sum1.y * scale : attn_neg_inf();
+    float v0 = ok0 ? sum0.x * scale2 : attn_neg_inf();
+    float v1 = ok1 ? sum0.y * scale2 : attn_neg_inf();
+    float v2 = ok2 ? sum1.x * scale2 : attn_neg_inf();
+    float v3 = ok3 ? sum1.y * scale2 : attn_neg_inf();
     float tmax = fmaxf(fmaxf(v0, v1), fmaxf(v2, v3));
     tmax = fmaxf(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, 1u));
     tmax = fmaxf(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, 2u));
     tmax = fmaxf(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, 4u));
     float om = sm.m[sh], ol = sm.l[sh], nm = fmaxf(om, tmax);
-    float cv = (ol > 0.0f) ? __expf(om - nm) : 0.0f;
-    float pv0 = ok0 ? __expf(v0 - nm) : 0.0f, pv1 = ok1 ? __expf(v1 - nm) : 0.0f;
-    float pv2 = ok2 ? __expf(v2 - nm) : 0.0f, pv3 = ok3 ? __expf(v3 - nm) : 0.0f;
+    float cv = (ol > 0.0f) ? ((nm > om) ? attn_exp2(om - nm) : 1.0f) : 0.0f;
+    float pv0 = ok0 ? attn_exp2(v0 - nm) : 0.0f, pv1 = ok1 ? attn_exp2(v1 - nm) : 0.0f;
+    float pv2 = ok2 ? attn_exp2(v2 - nm) : 0.0f, pv3 = ok3 ? attn_exp2(v3 - nm) : 0.0f;
     sm.p16[shg][shl][sc_pair] = attn_pack2<USE_BF16>(pv0, pv1);
     sm.p16[shg][shl][8u + sc_pair] = attn_pack2<USE_BF16>(pv2, pv3);
     float ps = (pv0 + pv1) + (pv2 + pv3);
@@ -200,17 +247,26 @@ static __device__ __forceinline__ void mla64_softmax(
     if (sc_pair == 0u) { sm.m[sh] = nm; sm.l[sh] = ol * cv + ps; sm.corr[sh] = cv; }
 }
 
+static __device__ __forceinline__ u32 mla64_range_mask(u32 from, u32 to, u32 p0, u32 p_end) {
+    u32 hi = (to < p_end) ? to : p_end;
+    if (hi <= p0 || from >= p0 + 32u || from >= hi) return 0u;
+    u32 lo_k = (from > p0) ? (from - p0) : 0u;
+    u32 hi_k = (hi - p0 < 32u) ? (hi - p0) : 32u;
+    u32 hi_m = (hi_k == 32u) ? 0xFFFFFFFFu : ((1u << hi_k) - 1u);
+    return hi_m & ~((1u << lo_k) - 1u);
+}
+
 template <u32 KV_FMT, u32 K_DIM = 576u>
 static __device__ __forceinline__ void mla64_stage_tile(
-    const mla_args& a, const mla_window& win, const mla_stage& st, u32 p0, bool has_hi, u32 tk,
+    const mla_args& a, u32 slot, u32 p_end, const void* stage_kv, u32 p0, bool has_hi, u32 tk,
     u32 l32, mla64_smem& sm) {
-    u32 from = sm.from, to = sm.to;
-    mla_set_mask(a.ids, st.ids, win.row, a.picks, a.from_list, from, to, p0, win.p_end, threadIdx.x, &sm.valid_mask);
+    u32 r7 = tk & 7u;
     if constexpr (KV_FMT == 1u) {
         if (has_hi) {
-            u32 j1 = mla_pick_id(a.ids, st.ids, win.row, a.picks, a.from_list, from, to, p0 + 16u + tk, win.p_end);
-            mla_stage_bf16<32u, K_DIM>(static_cast<const u16*>(a.kv), static_cast<const u16*>(a.kv_host),
-                             st.kv, a.page_table, win.slot, j1, a.context, a.page_shift, l32, sm.kv[1][tk]);
+            u32 j1 = (a.from_list != 0u) ? sm.tile_ids[16u + tk]
+                : ((p0 + 16u + tk < p_end) ? (p0 + 16u + tk) : 0xFFFFFFFFu);
+            mla_stage_bf16<32u, K_DIM, true>(static_cast<const u16*>(a.kv), static_cast<const u16*>(a.kv_host),
+                             stage_kv, a.page_table, slot, j1, a.context, a.page_shift, l32, sm.kv[1][tk], r7);
             attn_cp_commit();
             attn_cp_wait1();
         } else {
@@ -218,101 +274,259 @@ static __device__ __forceinline__ void mla64_stage_tile(
         }
         return;
     }
+    u32 j0 = (a.from_list != 0u) ? sm.tile_ids[tk]
+        : ((p0 + tk < p_end) ? (p0 + tk) : 0xFFFFFFFFu);
+    u32 j1 = has_hi ? ((a.from_list != 0u) ? sm.tile_ids[16u + tk]
+        : ((p0 + 16u + tk < p_end) ? (p0 + 16u + tk) : 0xFFFFFFFFu)) : 0xFFFFFFFFu;
     u32* d0 = reinterpret_cast<u32*>(sm.kv[0][tk]);
     u32* d1 = reinterpret_cast<u32*>(sm.kv[1][tk]);
     if constexpr (KV_FMT == 0u) {
-        u32 j0 = mla_pick_id(a.ids, st.ids, win.row, a.picks, a.from_list, from, to, p0 + tk, win.p_end);
         mla64_stage_fp8_one<K_DIM>(static_cast<const u8*>(a.kv), static_cast<const u8*>(a.kv_host),
-                        st.kv, a.page_table, win.slot, j0, a.context, a.page_shift, l32, d0);
+                        stage_kv, a.page_table, slot, j0, a.context, a.page_shift, l32, r7, d0);
         if (has_hi) {
-            u32 j1 = mla_pick_id(a.ids, st.ids, win.row, a.picks, a.from_list, from, to, p0 + 16u + tk, win.p_end);
             mla64_stage_fp8_one<K_DIM>(static_cast<const u8*>(a.kv), static_cast<const u8*>(a.kv_host),
-                            st.kv, a.page_table, win.slot, j1, a.context, a.page_shift, l32, d1);
+                            stage_kv, a.page_table, slot, j1, a.context, a.page_shift, l32, r7, d1);
         }
-        return;
-    }
-    u32 j0 = mla_pick_id(a.ids, st.ids, win.row, a.picks, a.from_list, from, to, p0 + tk, win.p_end);
-    u32 j1 = has_hi ? mla_pick_id(a.ids, st.ids, win.row, a.picks, a.from_list, from, to, p0 + 16u + tk, win.p_end) : 0xFFFFFFFFu;
-    if constexpr (KV_FMT == 2u) {
+    } else if constexpr (KV_FMT == 2u) {
         mla64_stage_f32<K_DIM>(static_cast<const float*>(a.kv), static_cast<const float*>(a.kv_host),
-                        st.kv, a.page_table, win.slot, j0, j1, has_hi, a.context, a.page_shift, l32, d0, d1);
+                        stage_kv, a.page_table, slot, j0, j1, has_hi, a.context, a.page_shift, l32, r7, d0, d1);
     } else {
         mla64_stage_int4<K_DIM>(static_cast<const u8*>(a.kv), static_cast<const u8*>(a.kv_host),
-                         st.kv, a.page_table, win.slot, j0, j1, has_hi, a.context, a.page_shift, l32, d0, d1);
+                         stage_kv, a.page_table, slot, j0, j1, has_hi, a.context, a.page_shift, l32, r7, d0, d1);
     }
 }
+
+#if defined(MLA64_MULTI_ROW)
+static __device__ __forceinline__ void mla64_mr_init_meta(
+    const mla_args& a, u32 r_base, u32 tid, mla64_smem& sm) {
+    constexpr u32 RG = MLA64_MULTI_ROW;
+    constexpr u32 HG_PER_ROW = 4u / RG;
+    constexpr float LOG2E = 1.4426950408889634074f;
+    if (tid == 0u) {
+        for (u32 r = 0u; r < RG; r++) {
+            u32 row = r_base + r;
+            if (row < a.rows) {
+                u32 pos = a.positions[row];
+                u32 to = (pos + a.after < a.keys) ? (pos + a.after + 1u) : a.keys;
+                sm.tile_ids[r] = a.slots[row];
+                sm.tile_ids[4u + r] = (pos > a.before) ? (pos - a.before) : 0u;
+                sm.tile_ids[8u + r] = (to > a.picks) ? a.picks : to;
+            } else {
+                sm.tile_ids[r] = 0xFFFFFFFFu;
+                sm.tile_ids[4u + r] = 0u;
+                sm.tile_ids[8u + r] = 0u;
+            }
+        }
+        u32 done = 0u, nr = 0u;
+        for (u32 first = 0u; first < RG; first++) {
+            if (((done >> first) & 1u) != 0u || sm.tile_ids[first] == 0xFFFFFFFFu) continue;
+            u32 sl = sm.tile_ids[first], u_from = 0xFFFFFFFFu, u_to = 0u;
+            for (u32 r = first; r < RG; r++) {
+                if (sm.tile_ids[r] == sl) {
+                    done |= (1u << r);
+                    if (sm.tile_ids[4u + r] < sm.tile_ids[8u + r]) {
+                        if (sm.tile_ids[4u + r] < u_from) u_from = sm.tile_ids[4u + r];
+                        if (sm.tile_ids[8u + r] > u_to) u_to = sm.tile_ids[8u + r];
+                    }
+                }
+            }
+            if (u_from < u_to) {
+                u32 per = (((((u_to - u_from) + 31u) >> 5u) + a.splits - 1u) / a.splits) << 5u;
+                u32 pb = u_from + blockIdx.x * per, pe = pb + per;
+                if (pb > u_to) pb = u_to;
+                if (pe > u_to) pe = u_to;
+                if (pb < pe) {
+                    sm.tile_ids[16u + nr] = sl;
+                    sm.tile_ids[20u + nr] = pb;
+                    sm.tile_ids[24u + nr] = pe;
+                    nr++;
+                }
+            }
+        }
+        sm.tile_ids[12] = nr;
+        sm.tile_ids[15] = 0u;
+        sm.tile_ids[28] = r_base;
+    }
+    if (tid < 64u) {
+        u32 sh_rg = (tid >> 4u) / HG_PER_ROW;
+        u32 sh_h = ((tid >> 4u) % HG_PER_ROW) * 16u + (tid & 15u);
+        if (r_base + sh_rg < a.rows) {
+            attn_init_head_state(sm.m[tid], sm.l[tid], a.sinks, a.has_sinks, blockIdx.x, sh_h);
+            if (a.has_sinks != 0u && blockIdx.x == 0u && sm.m[tid] > attn_neg_inf()) sm.m[tid] *= LOG2E;
+        } else {
+            sm.m[tid] = attn_neg_inf(); sm.l[tid] = 0.0f;
+        }
+    }
+}
+#endif
 
 template <u32 KV_FMT, u32 OUT_W, u32 K_DIM = 576u>
 static __device__ __forceinline__ void mla64_attend_body(const mla_args& a, mla64_smem& sm) {
     constexpr u32 NT = OUT_W >> 5u;
     constexpr u32 OUT_STRIDE = OUT_W + 4u;
     constexpr bool USE_BF16 = (KV_FMT == 1u || KV_FMT == 3u);
+    constexpr float LOG2E = 1.4426950408889634074f;
+    constexpr float LN2 = 0.69314718055994530942f;
+    float o[NT][4];
+#if defined(MLA64_MULTI_ROW)
+    constexpr u32 RG = MLA64_MULTI_ROW;
+    constexpr u32 HG_PER_ROW = 4u / RG;
+    u32 r_groups = (a.rows + RG - 1u) / RG;
+    if (blockIdx.y >= r_groups || blockIdx.x >= a.splits) return;
+    u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u, g = lane >> 2u, t = lane & 3u;
+    u32 hg = warp >> 2u, wl = warp & 3u, krow = lane & 15u, kcol8 = lane >> 4u;
+    constexpr u32 Q_KEEP = ((K_DIM >> 6u) == 9u) ? 6u : 8u;
+    u32 q_reg[Q_KEEP][4];
+    {
+        u32 r_base = (r_groups - 1u - blockIdx.y) * RG;
+        mla64_mr_init_meta(a, r_base, tid, sm);
+        u32 qt[K_DIM >> 6u][4];
+        if (r_base + (hg / HG_PER_ROW) < a.rows)
+            mla_load_q<USE_BF16, K_DIM>(a, r_base + (hg / HG_PER_ROW), (hg % HG_PER_ROW) << 4u, wl, g, t, qt);
+        else {
+#pragma unroll
+            for (u32 s = 0u; s < (K_DIM >> 6u); s++) qt[s][0] = qt[s][1] = qt[s][2] = qt[s][3] = 0u;
+        }
+#pragma unroll
+        for (u32 s = 0u; s < Q_KEEP; s++) { q_reg[s][0] = qt[s][0]; q_reg[s][1] = qt[s][1]; q_reg[s][2] = qt[s][2]; q_reg[s][3] = qt[s][3]; }
+        if constexpr ((K_DIM >> 6u) == 9u) {
+#pragma unroll
+            for (u32 j = 0u; j < 3u; j++) {
+                sm.q_hi[j][0][tid] = qt[6u + j][0]; sm.q_hi[j][1][tid] = qt[6u + j][1];
+                sm.q_hi[j][2][tid] = qt[6u + j][2]; sm.q_hi[j][3][tid] = qt[6u + j][3];
+            }
+        }
+    }
+#pragma unroll
+    for (u32 nt = 0u; nt < NT; nt++) o[nt][0] = o[nt][1] = o[nt][2] = o[nt][3] = 0.0f;
+    prim::block_sync();
+    while (sm.tile_ids[15] < sm.tile_ids[12]) {
+        u32 idx = sm.tile_ids[15], sl = sm.tile_ids[16u + idx], pb = sm.tile_ids[20u + idx], pe = sm.tile_ids[24u + idx];
+        if constexpr (KV_FMT == 1u) {
+            u32 j0 = (pb + warp < pe) ? (pb + warp) : 0xFFFFFFFFu;
+            mla_stage_bf16<32u, K_DIM, true>(static_cast<const u16*>(a.kv), static_cast<const u16*>(a.kv_host),
+                             nullptr, a.page_table, sl, j0, a.context, a.page_shift, lane, sm.kv[0][warp], warp & 7u);
+            attn_cp_commit();
+        }
+        for (u32 p0 = pb; p0 < pe; p0 += 32u) {
+            bool has_hi = (p0 + 16u < pe), has_next = (p0 + 32u < pe);
+            mla64_stage_tile<KV_FMT, K_DIM>(a, sl, pe, nullptr, p0, has_hi, warp, lane, sm);
+            prim::block_sync();
+            mla64_qk_half<USE_BF16, K_DIM, 0u, 0u>(q_reg, sm, hg, wl, krow, kcol8, g, t);
+            if (has_hi) {
+                if constexpr (KV_FMT == 1u) { attn_cp_wait0(); prim::block_sync(); }
+                mla64_qk_half<USE_BF16, K_DIM, 18432u, 16u>(q_reg, sm, hg, wl, krow, kcol8, g, t);
+            }
+            prim::block_sync();
+            u32 sh_rg = (tid >> 7u) / HG_PER_ROW;
+            u32 vm_s = (sm.tile_ids[sh_rg] == sl)
+                ? mla64_range_mask(sm.tile_ids[4u + sh_rg], sm.tile_ids[8u + sh_rg], p0, pe) : 0u;
+            mla64_softmax<USE_BF16>(sm, vm_s, a.scale * LOG2E, tid);
+            prim::block_sync();
+            u32 d_base = wl * (NT * 8u);
+            mla_rescale<NT>(o, sm.corr + (hg << 4u), g);
+            mla_pv_half<USE_BF16, NT, 576u, 20u, true, 0u>(sm.kv[0], sm.p16[hg], 0u, d_base, krow, kcol8, g, t, o);
+            if constexpr (KV_FMT == 1u) {
+                if (has_next) {
+                    prim::block_sync();
+                    u32 nj0 = (p0 + 32u + warp < pe) ? (p0 + 32u + warp) : 0xFFFFFFFFu;
+                    mla_stage_bf16<32u, K_DIM, true>(static_cast<const u16*>(a.kv), static_cast<const u16*>(a.kv_host),
+                                     nullptr, a.page_table, sl, nj0, a.context, a.page_shift, lane, sm.kv[0][warp], warp & 7u);
+                    attn_cp_commit();
+                }
+            }
+            if (has_hi)
+                mla_pv_half<USE_BF16, NT, 576u, 20u, true, 18432u>(sm.kv[1], sm.p16[hg], 8u, d_base, krow, kcol8, g, t, o);
+            if (has_next) prim::block_sync();
+        }
+        prim::block_sync();
+        if (tid == 0u) sm.tile_ids[15] += 1u;
+        prim::block_sync();
+    }
+    if (a.splits > 1u && tid < 64u && sm.m[tid] > attn_neg_inf()) sm.m[tid] *= LN2;
+    if (a.splits > 1u) prim::block_sync();
+    u32 my_row = sm.tile_ids[28] + (hg / HG_PER_ROW);
+    if (my_row < a.rows) {
+        attn_store_partials<NT, OUT_W, OUT_STRIDE>(
+            a.part, o, sm.m + (hg << 4u), sm.l + (hg << 4u), my_row, a.heads, (hg % HG_PER_ROW) << 4u,
+            16u, blockIdx.x, a.splits, wl * (NT * 8u), g, t, tid & 127u);
+    }
+#else
+    u32 q_reg[K_DIM >> 6u][4];
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u, g = lane >> 2u, t = lane & 3u;
     u32 hg = warp >> 2u, wl = warp & 3u;
-    u32 q_reg[K_DIM >> 6u][4];
-    float o[NT][4];
+    u32 tk = warp, l32 = lane, krow = lane & 15u, kcol8 = lane >> 4u;
     mla_window win;
     if (!mla_attend_init<6u, 512u, OUT_W, USE_BF16, NT, K_DIM>(a, sm, hg << 4u, wl, g, t, q_reg, o, win))
         return;
-    if (tid == 0u) { sm.from = win.from; sm.to = win.to; }
-    prim::block_sync();
     mla_stage st = mla_stage_for(a);
-    u32 tk = tid >> 5u, l32 = tid & 31u, d_base = wl * (NT * 8u);
-    u32 krow = lane & 15u, kcol = (lane >> 4u) << 3u;
+    if (tid == 0u) { sm.from = win.from; sm.to = win.to; }
+    if (a.has_sinks != 0u && blockIdx.x == 0u && tid < 64u && sm.m[tid] > attn_neg_inf())
+        sm.m[tid] *= LOG2E;
+    if (a.from_list != 0u)
+        mla_load_ids(a.ids, st.ids, win.row, a.picks, win.from, win.to, win.p_begin, win.p_end, tid, sm.tile_ids, &sm.valid_mask);
+    prim::block_sync();
     if constexpr (KV_FMT == 1u) {
-        u32 j0 = mla_pick_id(a.ids, st.ids, win.row, a.picks, a.from_list, sm.from, sm.to, win.p_begin + tk, win.p_end);
-        mla_stage_bf16<32u, K_DIM>(static_cast<const u16*>(a.kv), static_cast<const u16*>(a.kv_host),
-                         st.kv, a.page_table, win.slot, j0, a.context, a.page_shift, l32, sm.kv[0][tk]);
+        u32 j0 = mla_tile_id(a.from_list, sm.tile_ids, tk, win.p_begin + tk, win.p_end);
+        mla_stage_bf16<32u, K_DIM, true>(static_cast<const u16*>(a.kv), static_cast<const u16*>(a.kv_host),
+                         st.kv, a.page_table, win.slot, j0, a.context, a.page_shift, l32, sm.kv[0][tk], tk & 7u);
         attn_cp_commit();
     }
     for (u32 p0 = win.p_begin; p0 < win.p_end; p0 += 32u) {
-        bool has_hi = (p0 + 16u < win.p_end), has_next = (p0 + 32u < win.p_end);
-        mla64_stage_tile<KV_FMT, K_DIM>(a, win, st, p0, has_hi, tk, l32, sm);
+        bool has_next = (p0 + 32u < win.p_end);
+        u32 vmask = (a.from_list != 0u) ? sm.valid_mask
+            : ((p0 + 32u <= win.p_end) ? 0xFFFFFFFFu : ((1u << (win.p_end - p0)) - 1u));
+        mla64_stage_tile<KV_FMT, K_DIM>(a, win.slot, win.p_end, st.kv, p0, (vmask >> 16u) != 0u, tk, l32, sm);
         prim::block_sync();
-        u32 vmask = sm.valid_mask;
         if (vmask == 0u) {
-            if constexpr (KV_FMT == 1u) { if (has_hi) attn_cp_wait0(); }
             if (has_next) {
-                prim::block_sync();
+                if (a.from_list != 0u) {
+                    mla_load_ids(a.ids, st.ids, win.row, a.picks, sm.from, sm.to, p0 + 32u, win.p_end, tid, sm.tile_ids, &sm.valid_mask);
+                    prim::block_sync();
+                }
                 if constexpr (KV_FMT == 1u) {
-                    u32 nj0 = mla_pick_id(a.ids, st.ids, win.row, a.picks, a.from_list, sm.from, sm.to, p0 + 32u + tk, win.p_end);
-                    mla_stage_bf16<32u, K_DIM>(static_cast<const u16*>(a.kv), static_cast<const u16*>(a.kv_host),
-                                     st.kv, a.page_table, win.slot, nj0, a.context, a.page_shift, l32, sm.kv[0][tk]);
+                    u32 nj0 = mla_tile_id(a.from_list, sm.tile_ids, tk, p0 + 32u + tk, win.p_end);
+                    mla_stage_bf16<32u, K_DIM, true>(static_cast<const u16*>(a.kv), static_cast<const u16*>(a.kv_host),
+                                     st.kv, a.page_table, win.slot, nj0, a.context, a.page_shift, l32, sm.kv[0][tk], tk & 7u);
                     attn_cp_commit();
                 }
             }
             continue;
         }
-        if ((vmask & 0xFFFFu) != 0u)
-            mla64_qk_half<USE_BF16, K_DIM>(sm.kv[0], q_reg, sm.red[hg][wl], 0u, wl, krow, kcol, g, t);
-        if (has_hi) {
+        if ((vmask & 0xFFFFu) != 0u) mla64_qk_half<USE_BF16, K_DIM, 0u, 0u>(q_reg, sm, hg, wl, krow, kcol8, g, t);
+        if ((vmask >> 16u) != 0u) {
             if constexpr (KV_FMT == 1u) { attn_cp_wait0(); prim::block_sync(); }
-            if ((vmask >> 16u) != 0u)
-                mla64_qk_half<USE_BF16, K_DIM>(sm.kv[1], q_reg, sm.red[hg][wl], 16u, wl, krow, kcol, g, t);
+            mla64_qk_half<USE_BF16, K_DIM, 18432u, 16u>(q_reg, sm, hg, wl, krow, kcol8, g, t);
         }
+        if (has_next && a.from_list != 0u)
+            mla_load_ids(a.ids, st.ids, win.row, a.picks, sm.from, sm.to, p0 + 32u, win.p_end, tid, sm.tile_ids, &sm.valid_mask);
         prim::block_sync();
-        mla64_softmax<USE_BF16>(sm, vmask, a.scale, tid);
+        mla64_softmax<USE_BF16>(sm, vmask, a.scale * LOG2E, tid);
         prim::block_sync();
         mla_rescale<NT>(o, sm.corr + (hg << 4u), g);
+        u32 d_base = wl * (NT * 8u);
         if ((vmask & 0xFFFFu) != 0u)
-            mla_pv_half<USE_BF16, NT, 584u, 20u, false>(sm.kv[0], sm.p16[hg], 0u, d_base, krow, kcol, g, t, o);
+            mla_pv_half<USE_BF16, NT, 576u, 20u, true, 0u>(sm.kv[0], sm.p16[hg], 0u, d_base, krow, kcol8, g, t, o);
         if constexpr (KV_FMT == 1u) {
             if (has_next) {
                 prim::block_sync();
-                u32 nj0 = mla_pick_id(a.ids, st.ids, win.row, a.picks, a.from_list, sm.from, sm.to, p0 + 32u + tk, win.p_end);
-                mla_stage_bf16<32u, K_DIM>(static_cast<const u16*>(a.kv), static_cast<const u16*>(a.kv_host),
-                                 st.kv, a.page_table, win.slot, nj0, a.context, a.page_shift, l32, sm.kv[0][tk]);
+                u32 nj0 = mla_tile_id(a.from_list, sm.tile_ids, tk, p0 + 32u + tk, win.p_end);
+                mla_stage_bf16<32u, K_DIM, true>(static_cast<const u16*>(a.kv), static_cast<const u16*>(a.kv_host),
+                                 st.kv, a.page_table, win.slot, nj0, a.context, a.page_shift, l32, sm.kv[0][tk], tk & 7u);
                 attn_cp_commit();
             }
         }
         if ((vmask >> 16u) != 0u)
-            mla_pv_half<USE_BF16, NT, 584u, 20u, false>(sm.kv[1], sm.p16[hg], 8u, d_base, krow, kcol, g, t, o);
+            mla_pv_half<USE_BF16, NT, 576u, 20u, true, 18432u>(sm.kv[1], sm.p16[hg], 8u, d_base, krow, kcol8, g, t, o);
         if (has_next) prim::block_sync();
     }
+    if (a.splits > 1u && tid < 64u && sm.m[tid] > attn_neg_inf()) sm.m[tid] *= LN2;
+    if (a.splits > 1u) prim::block_sync();
     u32 h0 = (blockIdx.y % (a.heads >> 6u)) << 6u;
     attn_store_partials<NT, OUT_W, OUT_STRIDE>(
         a.part, o, sm.m + (hg << 4u), sm.l + (hg << 4u), win.row, a.heads, h0 + (hg << 4u),
-        16u, blockIdx.x, a.splits, d_base, g, t, tid & 127u);
+        16u, blockIdx.x, a.splits, wl * (NT * 8u), g, t, tid & 127u);
+#endif
 }
 
 #define MLA64_DEF(NAME, NAME512, T, FMT) \

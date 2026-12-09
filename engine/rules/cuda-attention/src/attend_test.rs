@@ -805,3 +805,29 @@ fn mla_nope_matches() {
         "tessera_mla_attend_nope_fp8"
     );
 }
+
+#[test]
+fn mla64_multi_row_plan() {
+    let dev = Device::default().pinned(Pins::default().kept(BF16_FORM));
+    for (heads, mr) in [(16u64, 4usize), (32, 2)] {
+        let mut g = ring_graph(heads, 1, MLA_WIDTH as u64, true);
+        g.dims[1] = Dim::bounded(Rows, 256);
+        let t_lo = ring_tree(&g, &dev, 64);
+        assert!(check_mla64(&t_lo, t_lo.outputs[0].0).unwrap().is_err());
+        let t_hi = ring_tree(&g, &dev, 128);
+        let d = check_mla64(&t_hi, t_hi.outputs[0].0).unwrap().unwrap();
+        assert_eq!(d[0].kernel.needs().dynamic_shared, MLA64_MR_SMEM);
+        assert!(draft_cuda_text(&d[0]).contains(&format!("#define MLA64_MULTI_ROW {mr}\n")));
+    }
+    let mut ovr = dev.clone();
+    ovr.knobs
+        .parse("fast_mla_attend_64:multirow_min_rows=16")
+        .unwrap();
+    let mut g16 = ring_graph(16, 1, MLA_WIDTH as u64, true);
+    g16.dims[1] = Dim::bounded(Rows, 64);
+    let t_ovr = ring_tree(&g16, &ovr, 16);
+    assert!(check_mla64(&t_ovr, t_ovr.outputs[0].0).unwrap().is_ok());
+    let sg = super::stage_test::sparse_mla(16, 2048);
+    let ts = super::stage_test::paged_tree(&sg, &ovr, 128);
+    assert!(check_mla64(&ts, ts.outputs[0].0).unwrap().is_err());
+}
