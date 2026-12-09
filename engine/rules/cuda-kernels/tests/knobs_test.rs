@@ -13,7 +13,7 @@ use tessera_lower::module::{MODULES, Target};
 use tessera_lower::{Device, Knobs, Pins, Plan, Settings, explain, lower};
 use tessera_rocm_kernels as _;
 use tessera_testkit::{freeze_local_rows, graphs::MlpPart};
-use tessera_trace::{EntryKind, Model, Port, Role};
+use tessera_trace::{EntryKind, Model, Norm, Port, Role};
 
 fn freeze(g: Graph, r: u64, keep: bool) -> Graph {
     let mut g = freeze_local_rows(g, r);
@@ -76,13 +76,32 @@ fn mhc_g(kind: u8, r: u64, wp: bool) -> Graph {
             let s2: Vec<DimExpr> = [r, 4, 1].map(Into::into).into();
             mix.add(&y.reshape(s1).expand(1, 4).mul(&p.reshape(s2).expand(2, 16)))
         }
-        _ => {
+        2 => {
             let [p, s, b] = m.entry(EntryKind::Forward, [pt(&[r, 24]), pt(&[3]), pt(&[24])]);
             let sl = |i, n| s.slice(0, i, 1).expand(0, n);
             let c = sl(0, 4).concat(&sl(1, 4)).concat(&sl(2, 16));
             let sh: Vec<DimExpr> = [1u64, 24].map(Into::into).into();
             let sb = c.reshape(sh.clone()).expand(0, r);
             p.mul(&sb).add(&b.reshape(sh).expand(0, r))
+        }
+        3 => {
+            let [h, s] = m.entry(EntryKind::Forward, [pt(&[r, 4, 16]), pt(&[r, 24])]);
+            let pre = s
+                .slice(1, 0u64, 4u64)
+                .act(tessera_graph::Act::Sigmoid)
+                .shift(1e-6);
+            h.mix(1, &pre)
+        }
+        _ => {
+            let [h, s, g] = m.entry(
+                EntryKind::Forward,
+                [pt(&[r, 4, 16]), pt(&[r, 24]), pt(&[16])],
+            );
+            let pre = s
+                .slice(1, 0u64, 4u64)
+                .act(tessera_graph::Act::Sigmoid)
+                .shift(1e-6);
+            h.mix(1, &pre).rms_norm(&Norm::of(g), 1e-6)
         }
     };
     m.finish([(Role::Logits, &y)])
@@ -103,6 +122,8 @@ fn mhc_launch_knobs() {
         "cuda_mhc_sinkhorn",
         "cuda_mhc_post_mix",
         "cuda_mhc_scale_bias",
+        "cuda_mhc_pre_mix",
+        "cuda_mhc_pre_norm",
     ];
     for (k, kname) in ks.into_iter().enumerate() {
         let i = usize::from(k > 0);
