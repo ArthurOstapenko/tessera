@@ -10,15 +10,15 @@ use tessera_lower::{
 };
 
 const SRC: &str = include_str!("mma.cu");
-const BLOCK_THREADS: usize = 128;
-const TILE_COLS: usize = 32;
+const BLOCK_THREADS: usize = 256;
+const TILE_COLS: usize = 16;
 
 tessera_device::device_module!(
     cuda_text,
     cuda_source = Cuda("fp8_g128_mma.kernel", SRC, &[])
 );
 
-/// Four-warp K-split `m16n8k16` Tensor Core kernel for `fp8_g128`.
+/// Eight-warp K-split `m16n8k16` Tensor Core kernel for `fp8_g128`.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = "cuda_fp8_g128_mma",
@@ -53,8 +53,7 @@ impl Fp8G128Mma {
     }
 
     fn smem_bytes(&self) -> usize {
-        let mt = self.m_tiles();
-        (16 * 132 + 4 * mt * 512 + 4 * mt * 8) * 4
+        2 * 16 * 264 * 4
     }
 
     fn grid(&self) -> Shape {
@@ -90,7 +89,7 @@ impl Fp8G128Mma {
         Some(Load {
             threads: ctas * BLOCK_THREADS,
             group: BLOCK_THREADS,
-            trips: (self.k / 512) as f64,
+            trips: self.k.div_ceil(1024) as f64,
             trip: Ops {
                 float: (mt * 8) as f64,
                 int: 24.0,
@@ -98,7 +97,7 @@ impl Fp8G128Mma {
                 width: 16.0,
                 fresh: 1.0,
                 bf16_flops: (mt * 2048) as f64,
-                held: if mt == 1 { 109.0 } else { 127.0 },
+                held: if mt == 1 { 96.0 } else { 118.0 },
                 ..Ops::default()
             },
             reads: vec![w_bytes, x_bytes],
