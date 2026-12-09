@@ -1,5 +1,6 @@
 //! Tests for fused CUDA decode ReLU^2 MoE.
 
+use tessera_cuda_relu2 as _;
 use tessera_device::{Backend, flatten_for};
 use tessera_gpukit::backend::Backend as GpuBackend;
 use tessera_gpukit::testing::gpu_required;

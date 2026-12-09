@@ -8,6 +8,7 @@ use tessera_cuda_head as _;
 use tessera_cuda_int8 as _;
 use tessera_cuda_kernels as _;
 use tessera_cuda_linear as _;
+use tessera_cuda_relu2 as _;
 use tessera_cuda_rocm_attention as _;
 use tessera_cuda_rocm_trellis as _;
 use tessera_device_linear as _;
@@ -38,7 +39,6 @@ mod resid_gate_norm;
 mod resid_gate_small;
 mod rms_gather_mix;
 mod rms_scale_mix;
-mod trellis_relu2;
 
 #[cfg(test)]
 mod bounds_test;

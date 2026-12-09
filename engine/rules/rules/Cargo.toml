@@ -21,6 +21,7 @@ tessera-cuda-head = { workspace = true }
 tessera-cuda-int8 = { workspace = true }
 tessera-cuda-kernels = { workspace = true }
 tessera-cuda-linear = { workspace = true }
+tessera-cuda-relu2 = { workspace = true }
 tessera-rocm-kernels = { workspace = true }
 tessera-cuda-rocm-attention = { workspace = true }
 tessera-cuda-rocm-trellis = { workspace = true }
@@ -40,7 +41,6 @@ tessera-tree-kda = { workspace = true }
 [dev-dependencies]
 tessera-gpukit = { workspace = true }
 tessera-interp = { workspace = true }
-tessera-mem = { workspace = true }
 tessera-rule-cases = { workspace = true }
 tessera-run = { workspace = true }
 tessera-run-device = { workspace = true }

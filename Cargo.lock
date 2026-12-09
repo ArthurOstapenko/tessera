@@ -2482,6 +2482,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "tessera-cuda-relu2"
+version = "0.1.0"
+dependencies = [
+ "tessera-cuda-linear",
+ "tessera-cuda-rocm-trellis",
+ "tessera-device",
+ "tessera-gpukit",
+ "tessera-graph",
+ "tessera-interp",
+ "tessera-linear",
+ "tessera-lower",
+ "tessera-mem",
+ "tessera-registry",
+ "tessera-rule-cases",
+ "tessera-rules",
+ "tessera-run",
+ "tessera-run-device",
+ "tessera-testkit",
+]
+
+[[package]]
 name = "tessera-cuda-rocm-attention"
 version = "0.1.0"
 dependencies = [
@@ -3355,6 +3376,7 @@ dependencies = [
  "tessera-cuda-int8",
  "tessera-cuda-kernels",
  "tessera-cuda-linear",
+ "tessera-cuda-relu2",
  "tessera-cuda-rocm-attention",
  "tessera-cuda-rocm-trellis",
  "tessera-device",
@@ -3368,7 +3390,6 @@ dependencies = [
  "tessera-kernels",
  "tessera-linear",
  "tessera-lower",
- "tessera-mem",
  "tessera-metal-attention",
  "tessera-metal-kernels",
  "tessera-metal-linear",
