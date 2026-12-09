@@ -369,7 +369,7 @@ TESSERA_FN void mv_run(const mma::x_t* __restrict__ x, const u8* __restrict__ w,
                 part[p_base + (u64(tr) << 4u) + u64(col)] = v;
             }
         }
-        __threadfence(); prim::block_sync();
+        prim::block_sync();
         if (tid == 0u) {
             u32 done = prim::fetch_add_gpu(cnt + ob, 1u) + 1u;
             is_last = (done == ks) ? 1u : 0u;

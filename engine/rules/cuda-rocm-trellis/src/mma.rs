@@ -125,6 +125,8 @@ fn dtr_source(t: &TrellisMma) -> Source {
         defs.push(("MMA_ONLY_DTR_PMCGX", 1));
     } else if entry.starts_with("dtr_k4_pmul1x_") {
         defs.push(("MMA_ONLY_DTR_PMUL1X", 1));
+    } else if entry.starts_with("dtr_k4_") {
+        defs.push(("MMA_ONLY_DTR_K4", 1));
     } else if is_k2_form(t.bits, t.book) {
         defs.push(("MMA_ONLY_K2_GEN", 1));
         if t.bits == 9 {

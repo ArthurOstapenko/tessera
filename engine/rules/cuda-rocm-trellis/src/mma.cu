@@ -144,7 +144,6 @@ template <bool TURNED>
 static __device__ __forceinline__ void dtr_finish_split(
     const float* part, const float* svh, trellis::y_t* out, u32* cnt, u32& is_last,
     u32 ob, u32 nblk, u32 r0, u32 nr, u32 m, u32 n, u32 ks, u32 tid, u32 j, u32 lane) {
-    __threadfence();
     prim::block_sync();
     u32 cidx = blockIdx.y * nblk + ob;
     if (tid == 0u) {
@@ -348,13 +347,11 @@ DTR_K4_PAIR(dtr_k4_t1, trellis::BOOK_MCG, 1u, DTR_T1_BLK)
 DTR_DEF(dtr_k4_p1s, 8u, trellis::BOOK_MCG, 1u, false, true, DTR_T1_BLK)
 DTR_DEF(dtr_k4_p1, 8u, trellis::BOOK_MCG, 1u, false, false, DTR_T1_BLK)
 DTR_K4_PAIR(dtr_k4_t2, trellis::BOOK_MCG, 2u, DTR_T2_BLK)
-DTR_DEF(dtr_k4_t4s, 8u, trellis::BOOK_MCG, 4u, true, true, DTR_T4_BLK)
-DTR_DEF(dtr_k4_t4, 8u, trellis::BOOK_MCG, 4u, true, false, DTR_T4_BLK)
-DTR_DEF(dtr_k4_mul1_t1s, 8u, trellis::BOOK_MUL1, 1u, true, true, DTR_T1_BLK)
-DTR_DEF(dtr_k4_mul1_t1, 8u, trellis::BOOK_MUL1, 1u, true, false, DTR_T1_BLK)
+DTR_K4_PAIR(dtr_k4_t4, trellis::BOOK_MCG, 4u, DTR_T4_BLK)
+DTR_K4_PAIR(dtr_k4_mul1_t1, trellis::BOOK_MUL1, 1u, DTR_T1_BLK)
 DTR_K4_PAIR(dtr_k4_mul1_t2, trellis::BOOK_MUL1, 2u, DTR_T2_BLK)
-DTR_DEF(dtr_k4_mul1_t4s, 8u, trellis::BOOK_MUL1, 4u, true, true, DTR_T4_BLK)
-DTR_DEF(dtr_k4_mul1_t4, 8u, trellis::BOOK_MUL1, 4u, true, false, DTR_T4_BLK)
+DTR_K4_PAIR(dtr_k4_mul1_t4, trellis::BOOK_MUL1, 4u, DTR_T4_BLK)
+#if !defined(MMA_ONLY_DTR_K4)
 
 #define DTR_GEN_DEF(NAME, NT)                                                                 \
     extern "C" __global__ __launch_bounds__(DTR_THREADS, DTR_GEN_BLK) void NAME(              \
@@ -370,6 +367,7 @@ DTR_DEF(dtr_k4_mul1_t4, 8u, trellis::BOOK_MUL1, 4u, true, false, DTR_T4_BLK)
 DTR_GEN_DEF(dtr_gen1, 1u)
 DTR_GEN_DEF(dtr_gen2, 2u)
 DTR_GEN_DEF(dtr_gen4, 4u)
+#endif
 #else
 #if MMA_K2_SPEC
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750 && MMA_K2_SPLIT != 0

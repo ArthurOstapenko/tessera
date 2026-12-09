@@ -473,7 +473,6 @@ template <u32 SH, u32 TH, bool HAS_BIAS>
 static __device__ __forceinline__ void fg_splitk_reduce_tile(
     const float* part, u32* cnt, const mma::o_t* other, mma::y_t* out, u64 ob_base, u32 ob, u32 nb,
     u32 ks, u32 m, u32 n, u32 n0, u32 r0, u32 max_r, u32 mode, u32& is_last) {
-    __threadfence();
     prim::block_sync();
     u32 cidx = blockIdx.y * nb + ob;
     if (threadIdx.x == 0u) {

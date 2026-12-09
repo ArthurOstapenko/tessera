@@ -346,7 +346,6 @@ TESSERA_FN GdPlan gd_make_plan(
 // Counts finished parts. The last block writes the output.
 #define GD_FINISH()                                                                               \
     prim::block_sync();                                                                           \
-    __threadfence();                                                                              \
     u32 tile_id = blockIdx.y * p.n_tiles + p.tile_x;                                              \
     if (tid == 0u) {                                                                              \
         u32 done = prim::fetch_add_gpu(cnt + tile_id, 1u) + 1u;                                   \

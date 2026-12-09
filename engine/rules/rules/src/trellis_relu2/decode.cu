@@ -479,7 +479,7 @@ static __device__ __forceinline__ void r2_up_body(
             *reinterpret_cast<float4*>(mid_part + mrow * 128u + (lane << 2u)) =
                 make_float4(v[0], v[1], v[2], v[3]);
         }
-        __threadfence(); prim::block_sync();
+        prim::block_sync();
         if (tid == 0u) {
             u32 cidx = slot * (ffn >> 7u) + c;
             u32 last = (prim::fetch_add_gpu(cnt + cidx, 1u) + 1u == sk) ? 1u : 0u;

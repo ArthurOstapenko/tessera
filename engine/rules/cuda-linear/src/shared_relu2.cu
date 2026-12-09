@@ -200,7 +200,7 @@ static __device__ __forceinline__ void sr2_dec_body(const void* x, const u8* w, 
         float* pp = part + (u64(ob) * ks + p) * m * 128u;
         if constexpr (NT == 1u) { if (j < nr) { float v[4]; trellis::load4(&sm.out[j][lane << 2u], v); *reinterpret_cast<float4*>(pp + u64(r0 + j) * 128u + (lane << 2u)) = make_float4(v[0], v[1], v[2], v[3]); } }
         else { for (u32 dr = j; dr < nr; dr += 8u) { float v[4]; trellis::load4(&sm.out[dr][lane << 2u], v); *reinterpret_cast<float4*>(pp + u64(r0 + dr) * 128u + (lane << 2u)) = make_float4(v[0], v[1], v[2], v[3]); } }
-        __threadfence(); prim::block_sync(); u32 cidx = blockIdx.y * nblk + ob;
+        prim::block_sync(); u32 cidx = blockIdx.y * nblk + ob;
         if (tid == 0u) { u32 last = (prim::fetch_add_gpu(cnt + cidx, 1u) + 1u == ks) ? 1u : 0u; if (last) prim::store_relaxed_gpu(cnt + cidx, 0u); sm.k.btab[0] = last; }
         prim::block_sync(); if (!sm.k.btab[0]) return;
         u64 ob_base = u64(ob) * ks * m * 128u + (lane << 2u), p_stride = u64(m) * 128u;
@@ -310,7 +310,7 @@ template <u32 NT, bool SPLIT, bool RELU2, bool ROT_OUT> static __device__ __forc
             prim::block_sync(); u32 n_ti = min(E_STEP, active_ti_e - h);
             for (u32 ti = 0u; ti < n_ti; ti++) { u32 r = ((h + ti) << 3u) + j; if (r < nr_e) { float v[4]; trellis::load4(&sm.e.out[(ti << 3u) + j][lane << 2u], v); *reinterpret_cast<float4*>(pp + u64(r0_e + r) * 128u + (lane << 2u)) = make_float4(v[0], v[1], v[2], v[3]); } }
         }
-        __threadfence(); prim::block_sync(); u32 cidx = rblk_e * nblk_e + ob_e;
+        prim::block_sync(); u32 cidx = rblk_e * nblk_e + ob_e;
         if (tid == 0u) { u32 last = (prim::fetch_add_gpu(cnt + cidx, 1u) + 1u == ks) ? 1u : 0u; if (last) prim::store_relaxed_gpu(cnt + cidx, 0u); reinterpret_cast<u32*>(&sm.e.out[0][0])[0] = last; }
         prim::block_sync(); if (!reinterpret_cast<u32*>(&sm.e.out[0][0])[0]) return;
     }
