@@ -1,4 +1,4 @@
-//! Verifies Metal shared-KV split-K multi-row decode attention (`sunk_dec_metal`).
+//! Verifies Metal shared-KV decode (`sunk_dec_metal`) and fused relative bias.
 
 mod common;
 
@@ -7,10 +7,11 @@ use tessera_attention as _;
 use tessera_kernels as _;
 use tessera_metal_attention as _;
 
+use tessera_codegen::kept;
 use tessera_graph::DimName::{self, Context, HeadDim, Heads, KvHeads, Rows, Segments, Seqs};
 use tessera_graph::{DType, Dim, Graph, PathSeg, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
-use tessera_lower::form::{BF16_FORM, F32_FORM};
+use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, Load};
 use tessera_lower::{Device, Pins, Plan, Platform, Settings, Shape, lower};
 use tessera_run_device::testing::host;
 use tessera_testkit::{Noise, cosine_f32};
@@ -138,7 +139,7 @@ fn extra_shapes(c: Case, n: usize) -> (Vec<usize>, Vec<usize>) {
     (sink, rel)
 }
 
-fn rel_weight(win: usize, form: &dyn tessera_lower::form::Load, draws: &mut Noise) -> Tensor {
+fn rel_weight(win: usize, form: &dyn Load, draws: &mut Noise) -> Tensor {
     let raw = draws.tensor(vec![win, 16]);
     let data = if form.name() == BF16_FORM.name() {
         BF16_FORM.roundtrip(raw.floats().unwrap())
@@ -302,7 +303,7 @@ fn sunk_dec_metal_parity() {
     let mut draws = Noise(211);
     for c in cases {
         let g = trace_decode(c, 384);
-        let forms: &[&dyn tessera_lower::form::Load] = &[F32_FORM, BF16_FORM];
+        let forms: &[&dyn Load] = &[F32_FORM, BF16_FORM];
         for &form in forms {
             let weights: Vec<Tensor> = c
                 .peel
@@ -657,7 +658,7 @@ fn knobs_tuned_parity() {
     let c = case(Mask::Causal, 12, 4, 2, 48, true);
     let g = trace_decode(c, 448);
     let mut draws = Noise(313);
-    let forms: &[&dyn tessera_lower::form::Load] = &[F32_FORM, BF16_FORM];
+    let forms: &[&dyn Load] = &[F32_FORM, BF16_FORM];
     for &form in forms {
         let weights = vec![rel_weight(c.win, form, &mut draws)];
         let base_dev = Device::guess(&settings)
@@ -718,4 +719,118 @@ fn knobs_tuned_parity() {
         let p_q32 = step_run(&[(0, 389, 1)], 390, &["sunk_dec_metal:bq32=1"]);
         assert_eq!(decode_spec(&p_q32).1, "sunk_dec_metal_q32");
     }
+}
+
+const METAL: &str = "flash_sunk_metal";
+const REL_LAUNCHES: [&[(u32, u32, u32)]; 2] = [&[(0, 0, 40)], &[(0, 40, 20), (1, 0, 24)]];
+type Forms = (&'static dyn Load, &'static dyn Load);
+const REL_FORMS: [Forms; 4] = [
+    (F32_FORM, F32_FORM),
+    (F32_FORM, BF16_FORM),
+    (BF16_FORM, F32_FORM),
+    (BF16_FORM, BF16_FORM),
+];
+
+/// Prefill tiles absorb the relative-bias projection.
+#[test]
+fn sunk_fuses_rel_proj() {
+    let cases = [
+        case(Mask::Causal, 4, 2, 1, 48, true),
+        case(Mask::Back(37), 6, 2, 2, 32, true),
+    ];
+    for c in cases {
+        let g = trace_decode(c, 96);
+        for (form, kv_form) in REL_FORMS {
+            let pins = Pins::all(form).kept(kv_form);
+            let apple = Device::guess(&host()).on(m4_pro()).pinned(pins);
+            let names = kernels(&lower(&g, 0, &step_dims(REL_LAUNCHES[0], 96), &apple).unwrap());
+            let tag = format!("{c:?} w={} kv={}", form.name(), kv_form.name());
+            assert!(names.contains(&METAL), "{tag}: {names:?}");
+            let unfused = names
+                .iter()
+                .any(|n| n.contains("tiled") || n.contains("lanes"));
+            assert!(!unfused, "{tag}: {names:?}");
+        }
+    }
+    let Some(settings) = metal_bf16() else {
+        return;
+    };
+    let mut draws = Noise(109);
+    for c in cases {
+        for (form, kv_form) in REL_FORMS {
+            let weights = [rel_weight(c.win, form, &mut draws)];
+            let pins = Pins::all(form).kept(kv_form);
+            rel_launches(&settings, c, &weights, pins, None, 0.9999, &mut draws);
+        }
+    }
+}
+
+fn rel_launches(
+    settings: &Settings,
+    c: Case,
+    weights: &[Tensor],
+    pins: Pins,
+    layout: Option<&'static dyn kept::Layout>,
+    min_cos: f32,
+    draws: &mut Noise,
+) {
+    let g = trace_decode(c, 96);
+    let mut device = Device::guess(settings).favoring(METAL).pinned(pins);
+    if let Some(l) = layout {
+        device.kept = l;
+    }
+    let (mut store, mut runner) = (Store::default(), None);
+    for launch in REL_LAUNCHES {
+        let inputs = make_inputs(c, launch, draws);
+        let want = run_kept(&g, weights, &mut store, 0, &inputs).unwrap();
+        let plan = lower(&g, 0, &step_dims(launch, 96), &device).unwrap();
+        assert!(kernels(&plan).contains(&METAL), "{c:?}: {launch:?}");
+        let got = advance(&mut runner, plan, settings, Some(&weights[0]), &inputs).remove(0);
+        let cos = cosine_f32(got.floats().unwrap(), want[0].floats().unwrap());
+        assert!(cos > min_cos, "{c:?} {launch:?}: cos {cos}");
+    }
+}
+
+/// Odd-V NaN propagates through bf16 KV fallback.
+#[test]
+fn sunk_bf16_odd_nan() {
+    let Some(settings) = metal_bf16() else {
+        return;
+    };
+    let c = case(Mask::Causal, 2, 1, 1, 32, true);
+    let g = trace_decode(c, 96);
+    let n = 64usize;
+    let weights = [Tensor::f32(vec![c.win, 16], vec![0.0f32; c.win * 16])];
+    let mut inputs = flat_inputs(c, 0, n, 1.0, f32::NEG_INFINITY, 0.0);
+    let mut v = vec![1.0f32; n * 128];
+    v[0] = f32::NAN;
+    inputs[2] = Tensor::f32(vec![n, 1, 128], v);
+    let want = run_kept(&g, &weights, &mut Store::default(), 0, &inputs).unwrap();
+    let device = Device::guess(&settings)
+        .favoring(METAL)
+        .pinned(Pins::all(F32_FORM).kept(BF16_FORM));
+    let plan = lower(&g, 0, &step_dims(&[(0, 0, n as u32)], 96), &device).unwrap();
+    assert!(kernels(&plan).contains(&METAL));
+    let got = advance(&mut None, plan, &settings, Some(&weights[0]), &inputs).remove(0);
+    let at = (n - 1) * c.heads * 128;
+    let got_last = &got.floats().unwrap()[at..];
+    let want_last = &want[0].floats().unwrap()[at..];
+    assert!(got_last[0].is_nan() && want_last[0].is_nan());
+    for i in 1..128 {
+        assert!((got_last[i] - want_last[i]).abs() < 2e-2, "col {i}");
+    }
+}
+
+/// Paged FP8 KV with reversed page table matches interpreter.
+#[test]
+fn sunk_paged_fp8() {
+    let Some(settings) = metal_bf16() else {
+        return;
+    };
+    let mut draws = Noise(131);
+    let c = case(Mask::Causal, 4, 2, 1, 48, true);
+    let weights = [rel_weight(c.win, F32_FORM, &mut draws)];
+    let pins = Pins::all(F32_FORM).kept(FP8_FORM);
+    let paged = kept::named("paged");
+    rel_launches(&settings, c, &weights, pins, paged, 0.995, &mut draws);
 }
