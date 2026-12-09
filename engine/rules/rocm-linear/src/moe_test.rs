@@ -1,4 +1,7 @@
-use crate::rocm_test::{GpuEnv, picked_trellis_graph, rdna3_platform, rocm_gpu_setup};
+use crate::rocm_test::{
+    GpuEnv, gpu_env, load_all, mixed_bytes, picked_trellis_graph, rdna3_platform, rocm_gpu_setup,
+    run_close, trellis_bytes,
+};
 use crate::softcap_test::inkling_moe_graph;
 use tessera_graph::DimName::Rows;
 use tessera_graph::{
@@ -10,17 +13,12 @@ use tessera_lower::form::{BF16_FORM, named};
 use tessera_lower::{Device, Pins, Weight, lower};
 use tessera_mem::trellis;
 use tessera_run::open;
-use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
+use tessera_testkit::{Noise, freeze_local_rows};
 
 #[test]
 fn rocm_picked_parity() {
-    let Some((settings, platform)) = rocm_gpu_setup() else {
+    let Some(mut env) = gpu_env(42) else {
         return;
-    };
-    let mut env = GpuEnv {
-        settings: &settings,
-        platform: &platform,
-        draws: Noise(42),
     };
     let mix_w = [2u32, 3, 4, 3, 2, 4, 3, 4];
     let mix = Some(&mix_w[..]);
@@ -50,26 +48,17 @@ fn check_picked_trellis(
     dims: [usize; 4],
     opts: (bool, bool, u32, u32),
     m: u64,
-    env: &mut GpuEnv<'_>,
+    env: &mut GpuEnv,
 ) {
     let [experts, top_k, inp, out] = dims;
     let (turned, repeat, post, side) = opts;
     let g = picked_trellis_graph(dims.map(|d| d as u64), turned, repeat, post);
     let form = named(fname).unwrap();
     let bytes = if let Some(ws) = widths {
-        let (mut buf, offsets) = trellis::alloc_mixed(inp, out, side, ws);
-        for (&off, &k) in offsets.iter().zip(ws) {
-            for b in &mut buf[off..off + inp * out * k as usize / 8] {
-                *b = (env.draws.word() & 0xFF) as u8;
-            }
-        }
-        buf
+        mixed_bytes([inp, out], side, ws, &mut env.draws)
     } else {
         let (k, _) = trellis::parse_form(fname).unwrap();
-        let entries: Vec<u8> = (0..experts * out * inp * k as usize / 8)
-            .map(|_| (env.draws.word() & 0xFF) as u8)
-            .collect();
-        trellis::packed(inp, out, side, &entries)
+        trellis_bytes(k as usize, experts, [inp, out], side, false, &mut env.draws)
     };
     let mut weights = vec![Tensor::f32(
         vec![experts, out, inp],
@@ -118,53 +107,22 @@ fn check_picked_trellis(
         names.iter().any(|n| n.starts_with(want_prefix)),
         "{fname} m={m} picked {names:?}"
     );
-    let mut runner = open(plan, env.settings).unwrap();
-    runner.load_weight(0, &Weight::Packed(form, bytes)).unwrap();
-    for (i, w) in weights.iter().enumerate().skip(1) {
-        runner.load(i as u32, w.view()).unwrap();
-    }
-    let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
-    let got = runner.run(&views).unwrap().remove(0);
-    let cos = cosine_f32(got.floats().unwrap(), want[0].floats().unwrap());
-    let diff = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
-    println!("{fname:18} p={post} s={side} m={m:2} {names:?} cos={cos:.6} max_abs={diff:.3e}");
-    assert!(cos >= 0.9999, "{fname} m={m}: cos={cos} (max_abs={diff})");
+    let mut runner = open(plan, &env.settings).unwrap();
+    load_all(&mut *runner, &weights, &[Some(Weight::Packed(form, bytes))]);
+    let tag = format!("{fname} p={post} s={side} m={m} {names:?}");
+    run_close(
+        &mut *runner,
+        &inputs,
+        &want[0],
+        [0.9999, f32::INFINITY],
+        &tag,
+    );
 }
 
-fn subst_rows(expr: &mut DimExpr, rows: u64) {
-    match expr {
-        DimExpr::Dim(d) if *d == Rows => *expr = DimExpr::Const(rows),
-        DimExpr::Mul(a, b) | DimExpr::Add(a, b) => {
-            subst_rows(a, rows);
-            subst_rows(b, rows);
-        }
-        _ => {}
-    }
-}
-
-fn freeze_rows(mut g: Graph, rows: u64) -> Graph {
+/// `g` with `Rows` fixed at `rows` and removed from dims.
+fn freeze_rows(g: Graph, rows: u64) -> Graph {
+    let mut g = freeze_local_rows(g, rows);
     g.dims.retain(|d| d.name != Rows);
-    for node in &mut g.nodes {
-        for e in &mut node.ty.shape.0 {
-            subst_rows(e, rows);
-        }
-        match &mut node.op {
-            Op::View(View::Reshape(sh)) => {
-                for e in &mut sh.0 {
-                    subst_rows(e, rows);
-                }
-            }
-            Op::View(View::Expand { to, .. }) => subst_rows(to, rows),
-            _ => {}
-        }
-    }
-    for entry in &mut g.entries {
-        for p in &mut entry.inputs {
-            for e in &mut p.ty.shape.0 {
-                subst_rows(e, rows);
-            }
-        }
-    }
     g
 }
 
@@ -173,12 +131,10 @@ fn rocm_picked_ks_scoped() {
     let rdna = rdna3_platform();
     let form = named("trellis_k3_pmcgx").unwrap();
     let g_moe = picked_trellis_graph([8, 4, 256, 256], true, true, 0);
-    let g_moe_fixed = freeze_rows(g_moe.clone(), 1);
     let dev_moe = Device::default()
         .on(rdna.clone())
         .pinned(Pins::default().pin("w", form));
     let g_glu = inkling_moe_graph([8, 4, 256, 256], 4.0, 25.0);
-    let g_glu_fixed = freeze_rows(g_glu.clone(), 1);
     let dev_glu = Device::default().on(rdna).pinned(
         Pins::default()
             .pin("gate_w", form)
@@ -207,67 +163,26 @@ fn rocm_picked_ks_scoped() {
         );
         plan.steps.iter().any(|s| s.kernel.name().contains("_sk_"))
     };
-    let named_rows = &[(Rows, 1)][..];
-    let no_rows = &[][..];
-    for (g, sizes, dev, prefix, hit_r, miss_r, tag) in [
-        (
-            &g_moe,
-            named_rows,
-            &dev_moe,
-            "rocm_picked_trellis",
-            1,
-            4,
-            "moe/named",
-        ),
-        (
-            &g_moe_fixed,
-            no_rows,
-            &dev_moe,
-            "rocm_picked_trellis",
-            4,
-            1,
-            "moe/fallback",
-        ),
-        (
-            &g_glu,
-            named_rows,
-            &dev_glu,
-            "rocm_picked_glu",
-            1,
-            4,
-            "glu/named",
-        ),
-        (
-            &g_glu_fixed,
-            no_rows,
-            &dev_glu,
-            "rocm_picked_glu",
-            4,
-            1,
-            "glu/fallback",
-        ),
+    let spec = |r, chip| format!("rocm_picked_trellis:split_goal=1,rows={r}..{r},chip={chip}");
+    for (g, dev, prefix, kind) in [
+        (&g_moe, &dev_moe, "rocm_picked_trellis", "moe"),
+        (&g_glu, &dev_glu, "rocm_picked_glu", "glu"),
     ] {
-        assert!(
-            has_reduce(g, sizes, dev, prefix, None),
-            "{tag} base splits K"
-        );
-        let hit = format!("rocm_picked_trellis:split_goal=1,rows={hit_r}..{hit_r},chip=gfx1151");
-        let bad_rows =
-            format!("rocm_picked_trellis:split_goal=1,rows={miss_r}..{miss_r},chip=gfx1151");
-        let bad_chip =
-            format!("rocm_picked_trellis:split_goal=1,rows={hit_r}..{hit_r},chip=gfx1100");
-        assert!(
-            !has_reduce(g, sizes, dev, prefix, Some(&hit)),
-            "{tag} scoped hit disables K split"
-        );
-        assert!(
-            has_reduce(g, sizes, dev, prefix, Some(&bad_rows)),
-            "{tag} wrong rows misses"
-        );
-        assert!(
-            has_reduce(g, sizes, dev, prefix, Some(&bad_chip)),
-            "{tag} wrong chip misses"
-        );
+        let fixed = freeze_rows(g.clone(), 1);
+        for (g, sizes, hit_r, miss_r, how) in [
+            (g, &[(Rows, 1)][..], 1, 4, "named"),
+            (&fixed, &[][..], 4, 1, "fallback"),
+        ] {
+            let tag = format!("{kind}/{how}");
+            let reduces = |s: Option<String>| has_reduce(g, sizes, dev, prefix, s.as_deref());
+            assert!(reduces(None), "{tag} base splits K");
+            let hit = Some(spec(hit_r, "gfx1151"));
+            assert!(!reduces(hit), "{tag} scoped hit disables K split");
+            let bad_rows = Some(spec(miss_r, "gfx1151"));
+            assert!(reduces(bad_rows), "{tag} wrong rows misses");
+            let bad_chip = Some(spec(hit_r, "gfx1100"));
+            assert!(reduces(bad_chip), "{tag} wrong chip misses");
+        }
     }
 }
 
@@ -365,10 +280,7 @@ fn rocm_picked_mix_parity() {
         let Some((settings, platform)) = gpu.as_ref() else {
             continue;
         };
-        let entries: Vec<u8> = (0..experts * out * inp * 4 / 8)
-            .map(|_| (rng.word() & 0xFF) as u8)
-            .collect();
-        let bytes = trellis::packed(inp, out, 1, &entries);
+        let bytes = trellis_bytes(4, experts, [inp, out], 1, false, &mut rng);
         let mut draw = |n: usize| -> Vec<f32> { (0..n).map(|_| rng.draw() * 0.5).collect() };
         let mut weights = vec![
             Tensor::f32(vec![experts, out, inp], form.unpack_all(&bytes)),
@@ -378,16 +290,16 @@ fn rocm_picked_mix_parity() {
         if post == 1 {
             weights.push(Tensor::f32(vec![out], draw(out)));
         }
-        let sh_bf16 = if shared {
+        let mut packed = vec![Some(Weight::Packed(form, bytes))];
+        packed.resize_with(weights.len(), || None);
+        if shared {
             let raw: Vec<f32> = draw(out * k_sh)
                 .into_iter()
                 .map(|v| f32::from_bits(v.to_bits() & 0xFFFF_0000))
                 .collect();
             weights.push(Tensor::f32(vec![out, k_sh], raw.clone()));
-            Some(BF16_FORM.pack(&raw))
-        } else {
-            None
-        };
+            packed.push(Some(Weight::Packed(BF16_FORM, BF16_FORM.pack(&raw))));
+        }
         let mut inputs = vec![
             Tensor::f32(vec![1, top_k, inp], draw(top_k * inp)),
             Tensor::u32(vec![1, top_k], (0..top_k as u32).collect()),
@@ -402,23 +314,8 @@ fn rocm_picked_mix_parity() {
         let live_plan = lower(&g, 0, &[(Rows, 1)], &live_dev).unwrap();
         assert_eq!(live_plan.steps.len(), 1);
         let mut runner = open(live_plan, settings).unwrap();
-        runner.load_weight(0, &Weight::Packed(form, bytes)).unwrap();
-        let last_w = weights.len() - usize::from(shared);
-        for (i, w) in weights.iter().enumerate().take(last_w).skip(1) {
-            runner.load(i as u32, w.view()).unwrap();
-        }
-        if let Some(packed) = sh_bf16 {
-            runner
-                .load_weight(last_w as u32, &Weight::Packed(BF16_FORM, packed))
-                .unwrap();
-        }
-        let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
-        let got = runner.run(&views).unwrap().remove(0);
-        let cos = cosine_f32(got.floats().unwrap(), want[0].floats().unwrap());
-        let diff = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
-        assert!(
-            cos >= 0.9999 && diff < 1e-2,
-            "post={post} shared={shared} cos={cos} diff={diff}"
-        );
+        load_all(&mut *runner, &weights, &packed);
+        let tag = format!("post={post} shared={shared}");
+        run_close(&mut *runner, &inputs, &want[0], [0.9999, 1e-2], &tag);
     }
 }

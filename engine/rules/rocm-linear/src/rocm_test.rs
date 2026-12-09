@@ -12,11 +12,11 @@ use tessera_graph::{
 use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_linear as _;
-use tessera_lower::form::{BF16_FORM, named};
-use tessera_lower::{Device, Knobs, Limits, Pins, Settings, Source, Weight, explain, lower};
+use tessera_lower::form::{BF16_FORM, Load as Stored, named};
+use tessera_lower::{Device, Knobs, Limits, Pins, Plan, Settings, Source, Weight, explain, lower};
 use tessera_mem::trellis;
 use tessera_registry::module::bare_bounds;
-use tessera_run::open;
+use tessera_run::{Run, open};
 use tessera_run_device::testing::runs;
 use tessera_testkit::graphs::{linear, push_node, turned, with_stage};
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
@@ -355,43 +355,30 @@ fn rocm_rdna3_selection() {
     }
 
     // INT4_G32, Q4_0 and MXFP8 selection for GEMV and GEMM.
-    for (fname, gemv_name, mm_prefix, k, n) in [
-        (
-            "int4_g32",
-            "rocm_gemv_int4_g32",
-            "rocm_mm_int4_g32",
-            6144,
-            2048,
-        ),
-        (
-            "int4_g32",
-            "rocm_gemv_int4_g32",
-            "rocm_mm_int4_g32",
-            4096,
-            12288,
-        ),
-        ("q4_0", "rocm_gemv_q4_0", "rocm_mm_q4_0", 2560, 2560),
-        ("mxfp8", "rocm_gemv_mxfp8", "rocm_mm_mxfp8", 2048, 2048),
+    for (fname, k, n) in [
+        ("int4_g32", 6144u64, 2048u64),
+        ("int4_g32", 4096, 12288),
+        ("q4_0", 2560, 2560),
+        ("mxfp8", 2048, 2048),
     ] {
         let dev = Device::default()
             .on(rdna.clone())
             .pinned(Pins::all(named(fname).unwrap()));
         let g = linear(&rows, k, n);
         let p1 = lower(&g, 0, &[(Rows, 1)], &dev).unwrap();
-        assert_eq!(p1.steps[0].kernel.name(), gemv_name);
+        assert_eq!(p1.steps[0].kernel.name(), format!("rocm_gemv_{fname}"));
         let p64 = lower(&g, 0, &[(Rows, 64)], &dev).unwrap();
-        assert!(p64.steps[0].kernel.name().starts_with(mm_prefix));
+        assert!(
+            p64.steps[0]
+                .kernel
+                .name()
+                .starts_with(&format!("rocm_mm_{fname}"))
+        );
     }
 
     // Picked trellis MoE decode and grouped WMMA prefill selection.
     for (fname, dims, turned, repeat, post) in [
-        (
-            "trellis_mix_pmcgx",
-            [128u64, 8, 2304, 1152],
-            true,
-            true,
-            0u32,
-        ),
+        ("trellis_mix_pmcgx", [128, 8, 2304, 1152], true, true, 0),
         ("trellis_mix_pmcgx", [128, 8, 1152, 2304], true, false, 1),
         ("trellis_mix_pmul1x", [128, 8, 2304, 1152], true, true, 0),
         ("trellis_k3_pmul1x", [16, 4, 256, 256], true, true, 0),
@@ -456,144 +443,160 @@ fn rocm_rdna3_selection() {
     );
 }
 
-pub(crate) struct GpuEnv<'a> {
-    pub(crate) settings: &'a Settings,
-    pub(crate) platform: &'a Platform,
+pub(crate) struct GpuEnv {
+    pub(crate) settings: Settings,
+    pub(crate) platform: Platform,
     pub(crate) draws: Noise,
 }
 
-fn check_gpu_case(
-    g: &Graph,
-    form_name: &str,
-    m: u64,
-    x_shape: Vec<usize>,
-    min_cos: f32,
-    env: &mut GpuEnv<'_>,
-) {
-    let form = named(form_name).unwrap();
-    let pins = if g.weights.len() > 1 {
-        Pins::default().pin("w", form)
-    } else {
-        Pins::all(form)
-    };
-    let dev = Device::default().on(env.platform.clone()).pinned(pins);
-    let plan = lower(g, 0, &[(Rows, m)], &dev).unwrap();
-    let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
-    if !names.iter().any(|n| n.contains("rocm_")) {
-        let sel = tessera_lower::select(g, 0, &[(Rows, m)], &dev).unwrap();
-        println!("picked={names:?} ways={:?}", sel.ways);
+/// The live ROCm device and seeded draws, if any.
+pub(crate) fn gpu_env(seed: u64) -> Option<GpuEnv> {
+    let (settings, platform) = rocm_gpu_setup()?;
+    Some(GpuEnv {
+        settings,
+        platform,
+        draws: Noise(seed),
+    })
+}
+
+pub(crate) fn rand_bytes(n: usize, rng: &mut Noise) -> Vec<u8> {
+    (0..n).map(|_| (rng.word() & 0xFF) as u8).collect()
+}
+
+/// Random trellis codes for `count` matrices, plus scales when `rot`.
+pub(crate) fn trellis_bytes(
+    bits: usize,
+    count: usize,
+    [inp, out]: [usize; 2],
+    side: u32,
+    rot: bool,
+    rng: &mut Noise,
+) -> Vec<u8> {
+    let codes = rand_bytes(count * inp * out * bits / 8, rng);
+    let mut bytes = trellis::packed(inp, out, side, &codes);
+    if rot {
+        let scales =
+            (0..inp + out).flat_map(|i| F16::from(1.0 + (i % 7) as f32 / 8.0).0.to_le_bytes());
+        bytes.extend(scales);
     }
-    assert!(
-        names.iter().any(|n| n.contains("rocm_")),
-        "{form_name} m={m} did not pick rocm kernel: {names:?}"
-    );
-    let x_len: usize = x_shape.iter().product();
-    let x = Tensor::f32(x_shape, (0..x_len).map(|_| env.draws.draw()).collect());
-    let mut weights = Vec::new();
-    for w in &g.weights {
-        let sh: Vec<usize> =
-            w.ty.shape
-                .0
-                .iter()
-                .map(|d| d.value(&g.dims, &|_| None).unwrap() as usize)
-                .collect();
-        let n_el: usize = sh.iter().product();
-        let raw: Vec<f32> = (0..n_el).map(|_| env.draws.draw() * 0.5).collect();
-        let data = if sh.len() == 2 {
-            form.roundtrip(&raw)
-        } else {
-            raw
-        };
-        weights.push(Tensor::f32(sh, data));
+    bytes
+}
+
+/// Random mixed-width trellis codes, one width per expert.
+pub(crate) fn mixed_bytes(
+    [inp, out]: [usize; 2],
+    side: u32,
+    widths: &[u32],
+    rng: &mut Noise,
+) -> Vec<u8> {
+    let (mut bytes, offsets) = trellis::alloc_mixed(inp, out, side, widths);
+    for (&off, &bits) in offsets.iter().zip(widths) {
+        bytes[off..off + inp * out * bits as usize / 8].fill_with(|| (rng.word() & 0xFF) as u8);
     }
-    let want = run(g, &weights, 0, std::slice::from_ref(&x)).unwrap();
-    let mut runner = open(plan, env.settings).unwrap();
+    bytes
+}
+
+/// The unpacked reference and upload of `vals` packed in `form`.
+pub(crate) fn packed_ref(
+    form: &'static dyn Stored,
+    shape: Vec<usize>,
+    vals: &[f32],
+) -> (Tensor, Option<Weight>) {
+    let bytes = form.pack(vals);
+    let reference = Tensor::f32(shape, form.unpack_all(&bytes));
+    (reference, Some(Weight::Packed(form, bytes)))
+}
+
+/// Uploads `weights`, packed where `packed` holds an entry.
+pub(crate) fn load_all(runner: &mut dyn Run, weights: &[Tensor], packed: &[Option<Weight>]) {
     for (i, w) in weights.iter().enumerate() {
-        runner.load(i as u32, w.view()).unwrap();
+        match packed.get(i).and_then(Option::as_ref) {
+            Some(p) => runner.load_weight(i as u32, p).unwrap(),
+            None => runner.load(i as u32, w.view()).unwrap(),
+        }
     }
-    let got = runner.run(&[x.view()]).unwrap().remove(0);
-    let cos = cosine_f32(got.floats().unwrap(), want[0].floats().unwrap());
-    let diff = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
-    println!("{form_name:14} m={m:4} {names:?} cos={cos:.6} max_abs={diff:.3e}");
+}
+
+/// Runs `inputs` and checks the first output against `want`.
+pub(crate) fn run_close(
+    runner: &mut dyn Run,
+    inputs: &[Tensor],
+    want: &Tensor,
+    [min_cos, max_diff]: [f32; 2],
+    tag: &str,
+) {
+    let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
+    let got = runner.run(&views).unwrap().remove(0);
+    let (got, want) = (got.floats().unwrap(), want.floats().unwrap());
+    let (cos, diff) = (cosine_f32(got, want), max_abs_diff(got, want));
+    println!("{tag} cos={cos:.6} max_abs={diff:.3e}");
     assert!(
-        cos >= min_cos,
-        "{form_name} m={m}: cos={cos} < {min_cos} (max_abs={diff})"
+        cos >= min_cos && diff < max_diff,
+        "{tag}: cos={cos:.6} < {min_cos} or max_abs={diff:.3e} >= {max_diff}"
     );
+}
+
+/// Checks a plain `[k] -> [n]` linear layer at `m` rows.
+fn check_gpu_case(form_name: &str, [m, k, n]: [u64; 3], min_cos: f32, env: &mut GpuEnv) {
+    let g = linear(&[Dim::bounded(Rows, 2048)], k, n);
+    let pins = Pins::all(named(form_name).unwrap());
+    check_epi_scaled(&g, pins, [m, k, n], false, 2.0, min_cos, env);
 }
 
 pub(crate) fn check_trellis_case(
     spec: (u32, &str, bool, u32),
     [inp, out]: [usize; 2],
     m: u64,
-    env: &mut GpuEnv<'_>,
+    env: &mut GpuEnv,
 ) {
     let (k_bits, book, rot, side) = spec;
     let rows = [Dim::bounded(Rows, 2048)];
     let g = linear(&rows, inp as u64, out as u64);
-    let base_name = format!("trellis_k{k_bits}{book}");
-    let form_name = if rot {
-        format!("{base_name}_rot")
-    } else {
-        base_name
-    };
+    let rot_sfx = if rot { "_rot" } else { "" };
+    let form_name = format!("trellis_k{k_bits}{book}{rot_sfx}");
     let form = named(&form_name).unwrap();
-    let entries: Vec<u8> = (0..out * inp * k_bits as usize / 8)
-        .map(|_| (env.draws.word() & 0xFF) as u8)
-        .collect();
-    let mut bytes = trellis::packed(inp, out, side, &entries);
-    if rot {
-        let scales =
-            (0..inp + out).flat_map(|i| F16::from(1.0 + (i % 7) as f32 / 8.0).0.to_le_bytes());
-        bytes.extend(scales);
-    }
+    let bytes = trellis_bytes(k_bits as usize, 1, [inp, out], side, rot, &mut env.draws);
     let w = Tensor::f32(vec![out, inp], form.unpack_all(&bytes));
-    let x = Tensor::f32(
-        vec![m as usize, inp],
-        (0..m as usize * inp).map(|_| env.draws.draw()).collect(),
-    );
+    let x = env.draws.tensor(vec![m as usize, inp]);
     let want = run(&g, &[w], 0, std::slice::from_ref(&x)).unwrap();
     let dev = Device::default()
         .on(env.platform.clone())
         .pinned(Pins::all(form));
     let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
     let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
-    assert!(
-        names.iter().any(|n| n.contains("rocm_trellis")),
-        "{form_name} side={side} m={m} picked {names:?}"
-    );
-    let mut runner = open(plan, env.settings).unwrap();
+    let tag = format!("{form_name} side={side} m={m} {names:?}");
+    assert!(names.iter().any(|n| n.contains("rocm_trellis")), "{tag}");
+    let mut runner = open(plan, &env.settings).unwrap();
     runner.load_weight(0, &Weight::Packed(form, bytes)).unwrap();
-    let got = runner.run(&[x.view()]).unwrap().remove(0);
-    let cos = cosine_f32(got.floats().unwrap(), want[0].floats().unwrap());
-    let diff = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
-    println!("{form_name:18} s={side} m={m:4} {names:?} cos={cos:.6} max_abs={diff:.3e}");
-    assert!(
-        cos >= 0.9999,
-        "{form_name} side={side} m={m}: cos={cos} (max_abs={diff})"
-    );
+    run_close(&mut *runner, &[x], &want[0], [0.9999, f32::INFINITY], &tag);
 }
 
+/// Checks `g` on `[m, k]`, plus `[m, n]` when `gated`.
 pub(crate) fn check_epi_gpu(
     g: &Graph,
     pins: Pins,
-    m: u64,
-    in_shapes: &[Vec<usize>],
+    mkn: [u64; 3],
+    gated: bool,
     min_cos: f32,
-    env: &mut GpuEnv<'_>,
+    env: &mut GpuEnv,
 ) {
-    check_epi_scaled(g, pins, m, in_shapes, 1.0, min_cos, env);
+    check_epi_scaled(g, pins, mkn, gated, 1.0, min_cos, env);
 }
 
 /// Like `check_epi_gpu`, with the first input scaled by `x_scale`.
 pub(crate) fn check_epi_scaled(
     g: &Graph,
     pins: Pins,
-    m: u64,
-    in_shapes: &[Vec<usize>],
+    [m, k, n]: [u64; 3],
+    gated: bool,
     x_scale: f32,
     min_cos: f32,
-    env: &mut GpuEnv<'_>,
+    env: &mut GpuEnv,
 ) {
+    let mut in_shapes = vec![vec![m as usize, k as usize]];
+    if gated {
+        in_shapes.push(vec![m as usize, n as usize]);
+    }
     let dev = Device::default().on(env.platform.clone()).pinned(pins);
     let plan = lower(g, 0, &[(Rows, m)], &dev).unwrap();
     let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
@@ -609,48 +612,37 @@ pub(crate) fn check_epi_scaled(
         inputs.push(Tensor::f32(sh.clone(), data));
     }
     let mut weights = Vec::new();
-    let mut packed: Vec<(u32, Weight)> = Vec::new();
-    for (i, w) in g.weights.iter().enumerate() {
+    let mut packed = Vec::new();
+    for w in &g.weights {
         let sh: Vec<usize> =
             w.ty.shape
                 .0
                 .iter()
                 .map(|d| d.value(&g.dims, &|_| None).unwrap() as usize)
                 .collect();
-        let n_el: usize = sh.iter().product();
         let form = dev.pins.form(&w.path);
         if form.name().starts_with("trellis_") {
-            let (out, inp) = (sh[0], sh[1]);
-            let entries: Vec<u8> = (0..out * inp / 2)
-                .map(|_| (env.draws.word() & 0xFF) as u8)
-                .collect();
-            let mut bytes = trellis::packed(inp, out, 1, &entries);
-            let scales =
-                (0..inp + out).flat_map(|j| F16::from(1.0 + (j % 7) as f32 / 8.0).0.to_le_bytes());
-            bytes.extend(scales);
+            let bytes = trellis_bytes(4, 1, [sh[1], sh[0]], 1, true, &mut env.draws);
             weights.push(Tensor::f32(sh, form.unpack_all(&bytes)));
-            packed.push((i as u32, Weight::Packed(form, bytes)));
+            packed.push(Some(Weight::Packed(form, bytes)));
             continue;
         }
+        let n_el: usize = sh.iter().product();
         let raw: Vec<f32> = (0..n_el).map(|_| env.draws.draw() * 0.5).collect();
-        let data = form.roundtrip(&raw);
-        weights.push(Tensor::f32(sh, data));
+        weights.push(Tensor::f32(sh, form.roundtrip(&raw)));
+        packed.push(None);
     }
     let want = run(g, &weights, 0, &inputs).unwrap();
-    let mut runner = open(plan, env.settings).unwrap();
-    for (i, w) in weights.iter().enumerate() {
-        if let Some((_, pw)) = packed.iter().find(|(idx, _)| *idx == i as u32) {
-            runner.load_weight(i as u32, pw).unwrap();
-        } else {
-            runner.load(i as u32, w.view()).unwrap();
-        }
-    }
-    let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
-    let got = runner.run(&views).unwrap().remove(0);
-    let cos = cosine_f32(got.floats().unwrap(), want[0].floats().unwrap());
-    let diff = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
-    println!("epi m={m:4} {names:?} cos={cos:.6} max_abs={diff:.3e}");
-    assert!(cos >= min_cos, "epi m={m} {names:?}: cos={cos} < {min_cos}");
+    let mut runner = open(plan, &env.settings).unwrap();
+    load_all(&mut *runner, &weights, &packed);
+    let tag = format!("epi m={m:4} {names:?}");
+    run_close(
+        &mut *runner,
+        &inputs,
+        &want[0],
+        [min_cos, f32::INFINITY],
+        &tag,
+    );
 }
 
 pub(crate) fn rocm_gpu_setup() -> Option<(Settings, Platform)> {
@@ -674,15 +666,10 @@ pub(crate) fn rocm_gpu_setup() -> Option<(Settings, Platform)> {
 
 #[test]
 fn rocm_mv_parity() {
-    let Some((settings, platform)) = rocm_gpu_setup() else {
+    let Some(mut env) = gpu_env(77) else {
         return;
     };
     let rows = [Dim::bounded(Rows, 2048)];
-    let mut env = GpuEnv {
-        settings: &settings,
-        platform: &platform,
-        draws: Noise(77),
-    };
     for (k, n, m) in [
         (1152u64, 4304u64, 2u64),
         (1152, 4304, 4),
@@ -704,49 +691,26 @@ fn rocm_mv_parity() {
         (64, 2304, 4),
         (40, 19, 3),
     ] {
-        check_gpu_case(
-            &linear(&rows, k, n),
-            "bf16",
-            m,
-            vec![m as usize, k as usize],
-            0.99995,
-            &mut env,
-        );
+        check_gpu_case("bf16", [m, k, n], 0.99995, &mut env);
     }
     let bf_base = linear(&rows, 1024, 512);
     for (g, has_res) in epi_graphs(&bf_base, true, false) {
-        let mut sh = vec![vec![4usize, 1024]];
-        if has_res {
-            sh.push(vec![4, 512]);
-        }
-        check_epi_gpu(&g, Pins::all(BF16_FORM), 4, &sh, 0.9999, &mut env);
+        let bf = Pins::all(BF16_FORM);
+        check_epi_gpu(&g, bf, [4, 1024, 512], has_res, 0.9999, &mut env);
     }
 }
 
 #[test]
 fn rocm_gpu_parity() {
-    let Some((settings, platform)) = rocm_gpu_setup() else {
+    let Some(mut env) = gpu_env(42) else {
         return;
     };
     let rows = [Dim::bounded(Rows, 2048)];
-    let mut env = GpuEnv {
-        settings: &settings,
-        platform: &platform,
-        draws: Noise(42),
-    };
 
     // BF16 ViT MLP shapes (GEMV + WMMA).
     for (k, n) in [(1152u64, 4304u64), (4304, 1152)] {
-        let g = linear(&rows, k, n);
         for m in [1u64, 16, 64, 256] {
-            check_gpu_case(
-                &g,
-                "bf16",
-                m,
-                vec![m as usize, k as usize],
-                0.99995,
-                &mut env,
-            );
+            check_gpu_case("bf16", [m, k, n], 0.99995, &mut env);
         }
     }
 
@@ -759,9 +723,8 @@ fn rocm_gpu_parity() {
         ("q4_0", 512, 256),
         ("mxfp8", 1024, 512),
     ] {
-        let g = linear(&rows, k, n);
         for m in [1u64, 16, 64, 256] {
-            check_gpu_case(&g, fname, m, vec![m as usize, k as usize], 0.9995, &mut env);
+            check_gpu_case(fname, [m, k, n], 0.9995, &mut env);
         }
     }
 
@@ -802,11 +765,8 @@ fn rocm_gpu_parity() {
     let bf_base = linear(&rows, 1024, 512);
     for (g, has_res) in epi_graphs(&bf_base, true, false) {
         for m in [16u64, 64] {
-            let mut sh = vec![vec![m as usize, 1024]];
-            if has_res {
-                sh.push(vec![m as usize, 512]);
-            }
-            check_epi_gpu(&g, Pins::all(BF16_FORM), m, &sh, 0.9999, &mut env);
+            let bf = Pins::all(BF16_FORM);
+            check_epi_gpu(&g, bf, [m, 1024, 512], has_res, 0.9999, &mut env);
         }
     }
 
@@ -816,25 +776,33 @@ fn rocm_gpu_parity() {
     for (k, n, m) in [(1024u64, 512u64, 65u64), (256, 2560, 256)] {
         let base = linear(&rows, k, n);
         for (g, has_res) in epi_graphs(&base, false, true) {
-            let mut sh = vec![vec![m as usize, k as usize]];
-            if has_res {
-                sh.push(vec![m as usize, n as usize]);
-            }
-            check_epi_gpu(&g, tr_pins(), m, &sh, 0.9999, &mut env);
+            check_epi_gpu(&g, tr_pins(), [m, k, n], has_res, 0.9999, &mut env);
         }
     }
 }
 
-fn fixed_text(src: Source) -> Option<&'static str> {
+/// Entry and ROCm text of a fixed source.
+pub(crate) fn fixed_rocm(src: Source) -> (&'static str, &'static str) {
     match src {
-        Source::Fixed { text, .. } => Some(text[Backend::Rocm]),
-        Source::Made(_) => None,
+        Source::Fixed { entry, text } => (entry, text[Backend::Rocm]),
+        Source::Made(_) => panic!("expected fixed ROCm source"),
     }
 }
 
-fn with_knobs(mut dev: Device, knobs: Knobs) -> Device {
-    dev.knobs = knobs;
+/// `dev` with each knob spec parsed.
+pub(crate) fn knobbed(mut dev: Device, specs: &[&str]) -> Device {
+    for spec in specs {
+        dev.knobs.parse(spec).unwrap();
+    }
     dev
+}
+
+/// Whether some fixed ROCm text in `plan` starts with `define`.
+fn has_define(plan: &Plan, define: &str) -> bool {
+    plan.steps.iter().any(|s| match s.kernel.source() {
+        Source::Fixed { text, .. } => text[Backend::Rocm].starts_with(define),
+        Source::Made(_) => false,
+    })
 }
 
 #[test]
@@ -877,29 +845,19 @@ fn rocm_launch_bounds_knobs() {
         .pinned(Pins::all(BF16_FORM));
     let plan_mm_base = lower(&g_mm, 0, &[(Rows, 8)], &dev_mm_base).unwrap();
     assert!(plan_mm_base.steps.len() >= 2);
-    for s in &plan_mm_base.steps {
-        if let Some(txt) = fixed_text(s.kernel.source()) {
-            assert!(!txt.starts_with("#define ROCM_MM_"));
-        }
-    }
-    let mut k_mm = Knobs::default();
-    k_mm.parse("rocm_mm:waves_per_eu=8,rows=1..8,chip=gfx1151")
-        .unwrap();
-    k_mm.parse("rocm_mm:reduce_waves_per_eu=4,rows=1..8,chip=gfx1151")
-        .unwrap();
-    let dev_mm = with_knobs(dev_mm_base, k_mm);
+    assert!(!has_define(&plan_mm_base, "#define ROCM_MM_"));
+    let dev_mm = knobbed(
+        dev_mm_base,
+        &[
+            "rocm_mm:waves_per_eu=8,rows=1..8,chip=gfx1151",
+            "rocm_mm:reduce_waves_per_eu=4,rows=1..8,chip=gfx1151",
+        ],
+    );
     let plan_mm = lower(&g_mm, 0, &[(Rows, 8)], &dev_mm).unwrap();
-    assert!(plan_mm.steps.iter().any(|s| {
-        fixed_text(s.kernel.source()).is_some_and(|t| t.starts_with("#define ROCM_MM_WAVES 8\n"))
-    }));
-    assert!(plan_mm.steps.iter().any(|s| {
-        fixed_text(s.kernel.source())
-            .is_some_and(|t| t.starts_with("#define ROCM_MM_RED_WAVES 4\n"))
-    }));
+    assert!(has_define(&plan_mm, "#define ROCM_MM_WAVES 8\n"));
+    assert!(has_define(&plan_mm, "#define ROCM_MM_RED_WAVES 4\n"));
     let plan_mm_miss = lower(&g_mm, 0, &[(Rows, 64)], &dev_mm).unwrap();
-    assert!(plan_mm_miss.steps.iter().all(|s| {
-        fixed_text(s.kernel.source()).is_none_or(|t| !t.starts_with("#define ROCM_MM_"))
-    }));
+    assert!(!has_define(&plan_mm_miss, "#define ROCM_MM_"));
 
     // rocm_trellis_mma compute, prep, and reduce defines.
     let g_tr = turned(&rows);
@@ -907,73 +865,60 @@ fn rocm_launch_bounds_knobs() {
         .on(rdna.clone())
         .pinned(Pins::default().pin("w", named("trellis_k4_rot").unwrap()));
     let plan_tr_base = lower(&g_tr, 0, &[(Rows, 64)], &dev_tr_base).unwrap();
-    assert!(plan_tr_base.steps.iter().all(|s| {
-        fixed_text(s.kernel.source()).is_none_or(|t| !t.starts_with("#define ROCM_DTR_"))
-    }));
-    let mut k_tr = Knobs::default();
-    k_tr.parse("rocm_trellis_mma:waves_per_eu=8,rows=33..128,chip=gfx1151")
-        .unwrap();
-    k_tr.parse("rocm_trellis_mma:prep_waves_per_eu=4,rows=33..128")
-        .unwrap();
-    k_tr.parse("rocm_trellis_mma:reduce_waves_per_eu=4")
-        .unwrap();
-    let plan_tr = lower(&g_tr, 0, &[(Rows, 64)], &with_knobs(dev_tr_base, k_tr)).unwrap();
-    assert!(plan_tr.steps.iter().any(|s| {
-        fixed_text(s.kernel.source()).is_some_and(|t| {
+    assert!(!has_define(&plan_tr_base, "#define ROCM_DTR_"));
+    let dev_tr = knobbed(
+        dev_tr_base,
+        &[
+            "rocm_trellis_mma:waves_per_eu=8,rows=33..128,chip=gfx1151",
+            "rocm_trellis_mma:prep_waves_per_eu=4,rows=33..128",
+            "rocm_trellis_mma:reduce_waves_per_eu=4",
+        ],
+    );
+    let plan_tr = lower(&g_tr, 0, &[(Rows, 64)], &dev_tr).unwrap();
+    assert!(plan_tr.steps.iter().any(|s| match s.kernel.source() {
+        Source::Fixed { text, .. } => {
+            let t = text[Backend::Rocm];
             t.contains("#define ROCM_DTR_WAVES 8\n")
                 && t.contains("#define ROCM_DTR_PREP_WAVES 4\n")
                 && t.contains("#define ROCM_DTR_RED_WAVES 4\n")
-        })
+        }
+        Source::Made(_) => false,
     }));
 
     // rocm_picked_trellis decode split-K and prefill prep defines.
     let g_moe = picked_trellis_graph([8, 4, 256, 256], true, true, 0);
-    let dev_moe_base = Device::default()
-        .on(rdna.clone())
-        .pinned(Pins::default().pin("w", named("trellis_k3_pmcgx").unwrap()));
-    let mut k_moe = Knobs::default();
-    k_moe.parse("rocm_picked_trellis:waves_per_eu=8").unwrap();
-    k_moe
-        .parse("rocm_picked_trellis:prep_waves_per_eu=4")
-        .unwrap();
-    k_moe
-        .parse("rocm_picked_trellis:reduce_waves_per_eu=4")
-        .unwrap();
-    let dev_moe = with_knobs(dev_moe_base, k_moe);
+    let dev_moe = knobbed(
+        Device::default()
+            .on(rdna.clone())
+            .pinned(Pins::default().pin("w", named("trellis_k3_pmcgx").unwrap())),
+        &[
+            "rocm_picked_trellis:waves_per_eu=8",
+            "rocm_picked_trellis:prep_waves_per_eu=4",
+            "rocm_picked_trellis:reduce_waves_per_eu=4",
+        ],
+    );
     let plan_moe_dec = lower(&g_moe, 0, &[(Rows, 1)], &dev_moe).unwrap();
-    assert!(plan_moe_dec.steps.iter().any(|s| {
-        fixed_text(s.kernel.source()).is_some_and(|t| t.starts_with("#define ROCM_MOE_WAVES 8\n"))
-    }));
-    assert!(plan_moe_dec.steps.iter().any(|s| {
-        fixed_text(s.kernel.source())
-            .is_some_and(|t| t.starts_with("#define ROCM_MOE_RED_WAVES 4\n"))
-    }));
+    assert!(has_define(&plan_moe_dec, "#define ROCM_MOE_WAVES 8\n"));
+    assert!(has_define(&plan_moe_dec, "#define ROCM_MOE_RED_WAVES 4\n"));
     let plan_moe_pf = lower(&g_moe, 0, &[(Rows, 64)], &dev_moe).unwrap();
-    assert!(plan_moe_pf.steps.iter().any(|s| {
-        fixed_text(s.kernel.source())
-            .is_some_and(|t| t.starts_with("#define ROCM_MOE_PREP_WAVES 4\n"))
-    }));
+    assert!(has_define(&plan_moe_pf, "#define ROCM_MOE_PREP_WAVES 4\n"));
 
     // rocm_picked_glu compute and split-K reduce defines.
     let g_glu = inkling_moe_graph([8, 4, 256, 256], 4.0, 25.0);
     let glu_form = named("trellis_k3_pmcgx").unwrap();
-    let dev_glu_base = Device::default().on(rdna).pinned(
-        Pins::default()
-            .pin("gate_w", glu_form)
-            .pin("up_w", glu_form)
-            .pin("down_w", glu_form),
+    let dev_glu = knobbed(
+        Device::default().on(rdna).pinned(
+            Pins::default()
+                .pin("gate_w", glu_form)
+                .pin("up_w", glu_form)
+                .pin("down_w", glu_form),
+        ),
+        &[
+            "rocm_picked_glu:waves_per_eu=8",
+            "rocm_picked_glu:reduce_waves_per_eu=4",
+        ],
     );
-    let mut k_glu = Knobs::default();
-    k_glu.parse("rocm_picked_glu:waves_per_eu=8").unwrap();
-    k_glu
-        .parse("rocm_picked_glu:reduce_waves_per_eu=4")
-        .unwrap();
-    let plan_glu = lower(&g_glu, 0, &[(Rows, 4)], &with_knobs(dev_glu_base, k_glu)).unwrap();
-    assert!(plan_glu.steps.iter().any(|s| {
-        fixed_text(s.kernel.source()).is_some_and(|t| t.starts_with("#define ROCM_GLU_WAVES 8\n"))
-    }));
-    assert!(plan_glu.steps.iter().any(|s| {
-        fixed_text(s.kernel.source())
-            .is_some_and(|t| t.starts_with("#define ROCM_GLU_RED_WAVES 4\n"))
-    }));
+    let plan_glu = lower(&g_glu, 0, &[(Rows, 4)], &dev_glu).unwrap();
+    assert!(has_define(&plan_glu, "#define ROCM_GLU_WAVES 8\n"));
+    assert!(has_define(&plan_glu, "#define ROCM_GLU_RED_WAVES 4\n"));
 }

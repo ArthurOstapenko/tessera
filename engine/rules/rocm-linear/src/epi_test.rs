@@ -1,14 +1,14 @@
 //! ROCm epilogue and BF16 WMMA selection and parity tests.
 
 use crate::rocm_test::{
-    GpuEnv, check_epi_gpu, check_epi_scaled, check_trellis_case, rdna3_platform, rocm_gpu_setup,
+    check_epi_gpu, check_epi_scaled, check_trellis_case, fixed_rocm, gpu_env, rdna3_platform,
+    run_close,
 };
 use tessera_gpukit::Platform;
 use tessera_graph::DimName::Rows;
 use tessera_graph::{Act, DType, Dim, Graph, Op, Stage};
 use tessera_lower::form::{BF16_FORM, named};
 use tessera_lower::{Device, Pins, Settings, Shape, Source, explain, lower};
-use tessera_testkit::Noise;
 use tessera_testkit::graphs::{linear, with_stage};
 
 /// `k`, `n`, `m`, activation, gated, and first kernel.
@@ -129,15 +129,11 @@ fn rocm_bf16_decode_grid() {
 
 #[test]
 fn rocm_epi_gpu_parity() {
-    let Some((settings, platform)) = rocm_gpu_setup() else {
+    let Some(mut env) = gpu_env(0xE110_516A) else {
         return;
     };
+    let platform = env.platform.clone();
     let dev = Device::default().on(platform.clone()).pinned(bf16_pins());
-    let mut env = GpuEnv {
-        settings: &settings,
-        platform: &platform,
-        draws: Noise(0xE110_516A),
-    };
     for case in [
         (2304, 3072, 1, Act::Sigmoid, true, "rocm_gemv_bf16"),
         (1024, 128, 1, Act::Sigmoid, true, "rocm_gemv_bf16"),
@@ -159,11 +155,7 @@ fn rocm_epi_gpu_parity() {
     ] {
         let g = check_select(&dev, case);
         let (k, n, m, _, mul, _) = case;
-        let mut shapes = vec![vec![m as usize, k as usize]];
-        if mul {
-            shapes.push(vec![m as usize, n as usize]);
-        }
-        check_epi_gpu(&g, bf16_pins(), m, &shapes, 0.99999, &mut env);
+        check_epi_gpu(&g, bf16_pins(), [m, k, n], mul, 0.99999, &mut env);
     }
     if platform.arch.starts_with("gfx11") || platform.arch.starts_with("gfx12") {
         let mxfp8 = Pins::all(named("mxfp8").unwrap());
@@ -175,11 +167,7 @@ fn rocm_epi_gpu_parity() {
             (1024, 4096, true),
         ] {
             let g = check_select(&dev_mx, (k, n, 1, Act::Sigmoid, mul, "rocm_gemv_mxfp8"));
-            let mut shapes = vec![vec![1, k as usize]];
-            if mul {
-                shapes.push(vec![1, n as usize]);
-            }
-            check_epi_gpu(&g, mxfp8.clone(), 1, &shapes, 0.999, &mut env);
+            check_epi_gpu(&g, mxfp8.clone(), [1, k, n], mul, 0.999, &mut env);
         }
     }
 }
@@ -215,24 +203,19 @@ fn rocm_bf16_wmma_selection() {
             _ => linear(&rows, k, n),
         };
         let plan = lower(&g, 0, &[(Rows, m)], &int4_dev).unwrap();
-        let Source::Fixed { entry, .. } = plan.steps[0].kernel.source() else {
-            panic!("expected fixed source for int4 {k}x{n} m={m}");
-        };
+        let entry = fixed_rocm(plan.steps[0].kernel.source()).0;
         assert_eq!(entry, want_entry, "int4 k={k} n={n} m={m}");
     }
 }
 
 #[test]
 fn rocm_bf16_wmma_parity() {
-    let Some((settings, platform)) = rocm_gpu_setup() else {
+    let Some(mut env) = gpu_env(0xBF16_77AA) else {
         return;
     };
-    let dev = Device::default().on(platform.clone()).pinned(bf16_pins());
-    let mut env = GpuEnv {
-        settings: &settings,
-        platform: &platform,
-        draws: Noise(0xBF16_77AA),
-    };
+    let dev = Device::default()
+        .on(env.platform.clone())
+        .pinned(bf16_pins());
     let rows = [Dim::bounded(Rows, 2048)];
     for (k, n, m, scale, gated) in [
         (40u64, 100u64, 8u64, 1.0f32, false),
@@ -259,38 +242,23 @@ fn rocm_bf16_wmma_parity() {
         };
         let got = first_kernel(&g, m, &dev);
         assert!(got.starts_with("rocm_mm_bf16"), "k={k} n={n} m={m}: {got}");
-        let mut shapes = vec![vec![m as usize, k as usize]];
-        if gated {
-            shapes.push(vec![m as usize, n as usize]);
-        }
-        check_epi_scaled(&g, bf16_pins(), m, &shapes, scale, 0.99995, &mut env);
+        check_epi_scaled(&g, bf16_pins(), [m, k, n], gated, scale, 0.99995, &mut env);
     }
     let wide = linear(&rows, 512, 512);
-    let mut knobs = tessera_lower::Knobs::default();
-    knobs.set("rocm_mm:wide_n_min", 512).unwrap();
-    knobs.set("rocm_mm:nt_min_elems", 1024).unwrap();
-    let mut wide_dev = Device::default().on(platform.clone()).pinned(bf16_pins());
-    wide_dev.knobs = knobs;
+    let mut wide_dev = dev;
+    wide_dev.knobs.set("rocm_mm:wide_n_min", 512).unwrap();
+    wide_dev.knobs.set("rocm_mm:nt_min_elems", 1024).unwrap();
     let plan = lower(&wide, 0, &[(Rows, 1024)], &wide_dev).unwrap();
-    let Source::Fixed { entry, .. } = plan.steps[0].kernel.source() else {
-        panic!("wide_n_min: not fixed");
-    };
+    let entry = fixed_rocm(plan.steps[0].kernel.source()).0;
     assert_eq!(entry, "rocm_mm_bf16_r128x256");
-    let x = tessera_interp::Tensor::f32(
-        vec![1024, 512],
-        (0..1024 * 512).map(|_| env.draws.draw()).collect(),
-    );
-    let w = tessera_interp::Tensor::f32(
-        vec![512, 512],
-        (0..512 * 512).map(|_| env.draws.draw() * 0.5).collect(),
-    );
+    let x = env.draws.tensor(vec![1024, 512]);
+    let w = (0..512 * 512).map(|_| env.draws.draw() * 0.5).collect();
+    let w = tessera_interp::Tensor::f32(vec![512, 512], w);
     let want =
         tessera_interp::run(&wide, std::slice::from_ref(&w), 0, std::slice::from_ref(&x)).unwrap();
-    let mut run = tessera_run::open(plan, env.settings).unwrap();
+    let mut run = tessera_run::open(plan, &env.settings).unwrap();
     run.load(0, w.view()).unwrap();
-    let got = run.run(&[x.view()]).unwrap().remove(0);
-    let cos = tessera_testkit::cosine_f32(got.floats().unwrap(), want[0].floats().unwrap());
-    assert!(cos > 0.99995, "rocm_mm_bf16_r128x256 nt cos={cos}");
+    run_close(&mut *run, &[x], &want[0], [0.99995, f32::INFINITY], entry);
 }
 
 pub(crate) fn rdna4_platform() -> Platform {
@@ -349,10 +317,7 @@ fn rocm_rdna4_selection() {
                 .pinned(Pins::all(named(fname).unwrap()));
             let plan = lower(&linear(&rows, k, n), 0, &[(Rows, 1)], &dev).unwrap();
             let kernel = &plan.steps[0].kernel;
-            let Source::Fixed { entry, .. } = kernel.source() else {
-                panic!("{fname} {k}x{n}: not fixed");
-            };
-            assert_eq!(entry, want, "{fname} {k}x{n}");
+            assert_eq!(fixed_rocm(kernel.source()).0, want, "{fname} {k}x{n}");
             let load = kernel.load(0).expect("gemv load");
             assert_eq!(load.trip.special, 0.0, "{fname} {k}x{n} special ops");
             assert_eq!(load.trip.loads, 1.0, "{fname} {k}x{n} load ops");
@@ -391,9 +356,7 @@ fn rocm_rdna4_selection() {
         .pinned(Pins::all(named("int4_g32").unwrap()));
     let p_iu8 = lower(&linear(&rows, 512, 2048), 0, &[(Rows, 256)], &dev_i4).unwrap();
     assert_eq!(p_iu8.steps[0].kernel.name(), "rocm_quant_q8");
-    let Source::Fixed { entry, .. } = p_iu8.steps[1].kernel.source() else {
-        panic!("not fixed");
-    };
+    let entry = fixed_rocm(p_iu8.steps[1].kernel.source()).0;
     assert!(entry.starts_with("rocm_mm_int4_iu8_"), "got {entry}");
     let dev_r3 = Device::default()
         .on(rdna3_platform())
@@ -502,13 +465,8 @@ fn rocm_mul1_trellis_selection() {
 
 #[test]
 fn rocm_mul1_trellis_parity() {
-    let Some((settings, platform)) = rocm_gpu_setup() else {
+    let Some(mut env) = gpu_env(99) else {
         return;
-    };
-    let mut env = GpuEnv {
-        settings: &settings,
-        platform: &platform,
-        draws: Noise(99),
     };
     for sfx in ["_mul1", "_pmcgx"] {
         for (b, dims, m) in [

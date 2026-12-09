@@ -1,6 +1,9 @@
 //! Selection and parity tests for ROCm softcapped SwiGLU MoE fusion.
 
-use crate::rocm_test::{add_weight, rdna3_platform, rocm_gpu_setup, rotated_matmul, row_stage};
+use crate::rocm_test::{
+    add_weight, gpu_env, load_all, mixed_bytes, rdna3_platform, rotated_matmul, row_stage,
+    run_close,
+};
 use tessera_graph::DimName::Rows;
 use tessera_graph::{
     Act, DType, Dim, DimExpr, Entry, EntryKind, Graph, NodeId, Op, Output, PathSeg, Port, Role,
@@ -9,10 +12,9 @@ use tessera_graph::{
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::named;
 use tessera_lower::{Device, Pins, Settings, Weight, lower};
-use tessera_mem::trellis;
 use tessera_run::open;
+use tessera_testkit::Noise;
 use tessera_testkit::graphs::push_node;
-use tessera_testkit::{Noise, cosine_f32};
 
 fn softcap_node(g: &mut Graph, x: NodeId, cap: f32, ty: &TensorType) -> NodeId {
     let s1 = row_stage(g, Stage::Scale(cap.recip()), vec![x], ty.clone());
@@ -165,32 +167,22 @@ fn rocm_softcap_selection() {
     }
 }
 
-fn pack_mix(
-    experts: usize,
-    k: usize,
-    n: usize,
-    widths: &[u32],
-    rng: &mut Noise,
-) -> (Vec<u8>, Tensor) {
-    let form = named("trellis_mix_pmcgx").unwrap();
-    let (mut bytes, offsets) = trellis::alloc_mixed(k, n, 2, widths);
-    for (&off, &bits) in offsets.iter().zip(widths) {
-        for b in &mut bytes[off..off + k * n * bits as usize / 8] {
-            *b = (rng.word() & 0xFF) as u8;
-        }
-    }
-    let w = Tensor::f32(vec![experts, n, k], form.unpack_all(&bytes));
-    (bytes, w)
+fn signs(n: usize, rng: &mut Noise) -> Vec<f32> {
+    (0..n)
+        .map(|_| if rng.word() & 1 == 0 { 1.0 } else { -1.0 })
+        .collect()
 }
 
 fn check_softcap_parity(cases: &[(u64, f32, f32, bool)]) {
-    let Some((settings, platform)) = rocm_gpu_setup() else {
+    let Some(mut env) = gpu_env(0x50F7_CA99) else {
         return;
     };
-    let dev = Device::default().on(platform).pinned(mix_pins());
+    let dev = Device::default()
+        .on(env.platform.clone())
+        .pinned(mix_pins());
     let mix_form = named("trellis_mix_pmcgx").unwrap();
     let widths = [2u32, 3, 4, 3, 2, 4, 3, 4];
-    let mut rng = Noise(0x50F7_CA99);
+    let rng = &mut env.draws;
 
     for &(m, gcap, ucap, signs_in) in cases {
         let [ex, tk, h, f] = [8usize, 4, 256, 256];
@@ -208,8 +200,8 @@ fn check_softcap_parity(cases: &[(u64, f32, f32, bool)]) {
         );
 
         let mut ws = Vec::new();
-        let mut packed: Vec<(u32, Option<Weight>)> = Vec::new();
-        for (i, w) in g.weights.iter().enumerate() {
+        let mut packed = Vec::new();
+        for w in &g.weights {
             let name = match &w.path[0] {
                 PathSeg::Field(s) => s.as_str(),
                 _ => "",
@@ -220,18 +212,14 @@ fn check_softcap_parity(cases: &[(u64, f32, f32, bool)]) {
                 } else {
                     (h, f)
                 };
-                let (bytes, wt) = pack_mix(ex, k_d, n_d, &widths, &mut rng);
-                ws.push(wt);
-                packed.push((i as u32, Some(Weight::Packed(mix_form, bytes))));
+                let bytes = mixed_bytes([k_d, n_d], 2, &widths, rng);
+                ws.push(Tensor::f32(vec![ex, n_d, k_d], mix_form.unpack_all(&bytes)));
+                packed.push(Some(Weight::Packed(mix_form, bytes)));
             } else {
                 let is_sign = matches!(name, "signs_out" | "signs_in");
-                let len = if is_sign { h } else { ex * h };
-                let vals: Vec<f32> = (0..len)
-                    .map(|_| if rng.word() & 1 == 0 { 1.0 } else { -1.0 })
-                    .collect();
                 let sh = if is_sign { vec![h] } else { vec![ex, h] };
-                ws.push(Tensor::f32(sh, vals));
-                packed.push((i as u32, None));
+                ws.push(Tensor::f32(sh.clone(), signs(sh.iter().product(), rng)));
+                packed.push(None);
             }
         }
         let ms = m as usize;
@@ -241,18 +229,16 @@ fn check_softcap_parity(cases: &[(u64, f32, f32, bool)]) {
             .collect();
         let inputs = vec![Tensor::f32(vec![ms, h], xv), Tensor::u32(vec![ms, tk], ids)];
         let want = run(&g, &ws, 0, &inputs).unwrap();
-        let mut runner = open(plan, &settings).unwrap();
-        for (i, pw) in &packed {
-            if let Some(p) = pw {
-                runner.load_weight(*i, p).unwrap();
-            } else {
-                runner.load(*i, ws[*i as usize].view()).unwrap();
-            }
-        }
-        let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
-        let got = runner.run(&views).unwrap().remove(0);
-        let cos = cosine_f32(got.floats().unwrap(), want[0].floats().unwrap());
-        assert!(cos >= 0.9999, "m={m} gcap={gcap} ucap={ucap}: cos={cos}");
+        let mut runner = open(plan, &env.settings).unwrap();
+        load_all(&mut *runner, &ws, &packed);
+        let tag = format!("m={m} gcap={gcap} ucap={ucap}");
+        run_close(
+            &mut *runner,
+            &inputs,
+            &want[0],
+            [0.9999, f32::INFINITY],
+            &tag,
+        );
     }
 }
 
@@ -284,6 +270,7 @@ fn rocm_softcap_prefill_parity() {
 #[cfg(feature = "rocm")]
 #[test]
 fn rocm_e4m3_pf_parity() {
+    use crate::rocm_test::trellis_bytes;
     use tessera_gpukit::backend::{Backend, picked};
     use tessera_gpukit::device::Device as _;
     use tessera_gpukit::launch::{KernelArgs, launch_grid};
@@ -319,15 +306,10 @@ fn rocm_e4m3_pf_parity() {
     let widths = [2u32, 3, 4, 3, 2, 4, 3, 4];
     let f32_bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
     let u32_bytes = |v: &[u32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
-    let make_uni = |bits: usize, r: &mut Noise| {
-        let raw: Vec<u8> = (0..ex * k * n * bits / 8)
-            .map(|_| (r.word() & 0xFF) as u8)
-            .collect();
-        trellis::packed(k, n, 2, &raw)
-    };
+    let make_uni = |bits, r: &mut Noise| trellis_bytes(bits, ex, [k, n], 2, false, r);
 
     for (bits, bytes) in [
-        (0u32, pack_mix(ex, k, n, &widths, &mut rng).0),
+        (0u32, mixed_bytes([k, n], 2, &widths, &mut rng)),
         (2, make_uni(2, &mut rng)),
         (3, make_uni(3, &mut rng)),
         (4, make_uni(4, &mut rng)),
@@ -335,12 +317,7 @@ fn rocm_e4m3_pf_parity() {
         let dw = ctx.alloc(bytes.len()).unwrap();
         let adj = ctx.alloc(4096).unwrap();
         ctx.upload(dw, &bytes).unwrap();
-        let su: Vec<f32> = (0..ex * k)
-            .map(|_| if rng.word() & 1 == 0 { 1.0 } else { -1.0 })
-            .collect();
-        let sv: Vec<f32> = (0..ex * n)
-            .map(|_| if rng.word() & 1 == 0 { 1.0 } else { -1.0 })
-            .collect();
+        let (su, sv) = (signs(ex * k, &mut rng), signs(ex * n, &mut rng));
         let dsu = ctx.alloc(su.len() * 4).unwrap();
         let dsv = ctx.alloc(sv.len() * 4).unwrap();
         ctx.upload(dsu, &f32_bytes(&su)).unwrap();

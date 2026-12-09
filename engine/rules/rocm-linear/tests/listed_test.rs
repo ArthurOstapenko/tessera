@@ -8,7 +8,9 @@ use tessera_rocm_linear as _;
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_gpukit::platform::{Asked, Platform};
 use tessera_graph::DimName::{self, Context, HeadDim, Heads, KvHeads, Picks, Rows, Seqs};
-use tessera_graph::{DType, Dim, EntryKind, Graph, Mask, PathSeg, Port, Qsa, Role, TensorType};
+use tessera_graph::{
+    DType, Dim, DimExpr, EntryKind, Graph, Mask, PathSeg, Port, Qsa, Role, TensorType,
+};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{
     BF16_FORM, F32_FORM, FP8_FORM, INT4_FORM, INT4_G32_FORM, Load as Stored, NVFP4_FORM,
@@ -211,10 +213,14 @@ const PARITY_CASES: [(&dyn Stored, &dyn Stored, &dyn Stored, f32); 5] = [
     (NVFP4_FORM, NVFP4_G16_FORM, FP8_FORM, 2e-1),
 ];
 
-fn rocm_live(g: &Graph, rows: u64) -> Option<(tessera_lower::Settings, Platform)> {
-    let settings = (picked() == Some(Backend::Rocm))
+fn rocm_settings() -> Option<tessera_lower::Settings> {
+    (picked() == Some(Backend::Rocm))
         .then(|| runs().into_iter().find(|s| s.gpu() == Some(Backend::Rocm)))
-        .flatten()?;
+        .flatten()
+}
+
+fn rocm_live(g: &Graph, rows: u64) -> Option<(tessera_lower::Settings, Platform)> {
+    let settings = rocm_settings()?;
     let probe = lower(
         g,
         0,
@@ -334,9 +340,7 @@ fn rocm_route_gemv_parity() {
     let dev = Device::default()
         .on(rdna35_plat())
         .pinned(Pins::all(BF16_FORM));
-    let gpu = (picked() == Some(Backend::Rocm))
-        .then(|| runs().into_iter().find(|s| s.gpu() == Some(Backend::Rocm)))
-        .flatten();
+    let gpu = rocm_settings();
     let mut rng = Noise(91);
     for (rows, experts, hidden, top_k, swi_n) in [
         (1usize, 256usize, 2048usize, 8usize, 128usize),
@@ -357,30 +361,18 @@ fn rocm_route_gemv_parity() {
                 ty: TensorType::new([Rows, Hidden], DType::F32),
             }],
         );
-        let router = Linear::declare(
-            &m,
-            &mut vec![PathSeg::Field("router".into())],
-            &[Hidden.into(), Experts.into()],
-        );
-        let scale = scaled.then(|| {
+        let decl = |name: &str, out: DimExpr| {
             Linear::declare(
                 &m,
-                &mut vec![PathSeg::Field("scale".into())],
-                &[Hidden.into(), 1u64.into()],
+                &mut vec![PathSeg::Field(name.into())],
+                &[Hidden.into(), out],
             )
-        });
+        };
+        let router = decl("router", Experts.into());
+        let scale = scaled.then(|| decl("scale", 1u64.into()));
         let swi_w = scaled.then(|| {
-            let sg = Linear::declare(
-                &m,
-                &mut vec![PathSeg::Field("sg".into())],
-                &[Hidden.into(), (swi_n as u64).into()],
-            );
-            let su = Linear::declare(
-                &m,
-                &mut vec![PathSeg::Field("su".into())],
-                &[Hidden.into(), (swi_n as u64).into()],
-            );
-            (sg, su)
+            let n = DimExpr::Const(swi_n as u64);
+            (decl("sg", n.clone()), decl("su", n))
         });
         let (scores, sr) = (h.matmul(&router), scale.as_ref().map(|s| h.matmul(s)));
         let swi = swi_w
