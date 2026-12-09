@@ -51,9 +51,9 @@ fn shift_input(plan: &mut Plan, shift: usize) {
         (loc.buffer, loc.offset) = (buf, shift);
     }
 }
-/// Runs `spec` on `scores` and the interpreter. NaN matches NaN.
-fn check(settings: &Settings, spec: &Route, dev: &Device, scores: &[f32], shift: usize) {
-    let g = route(spec);
+/// Runs `spec` on `scores` under `compute`. NaN matches NaN.
+fn check(settings: &Settings, spec: &Route, compute: Compute, scores: &[f32], shift: usize) {
+    let (g, dev) = (route(spec), device(settings, spec.bf16, compute));
     let rows = scores.len() / spec.width as usize;
     let input = tensor(spec.bf16, vec![rows, spec.width as usize], scores);
     let wide = Tensor::f32(input.shape.to_vec(), to_f32(&input));
@@ -62,7 +62,7 @@ fn check(settings: &Settings, spec: &Route, dev: &Device, scores: &[f32], shift:
         ..spec.clone()
     };
     let want = run(&route(&f32_spec), &[], 0, &[wide]).unwrap();
-    let mut plan = lower(&g, 0, &[(Rows, rows as u64)], dev).unwrap();
+    let mut plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
     assert_eq!(plan.steps.len(), 1, "{spec:?}");
     if shift > 0 {
         shift_input(&mut plan, shift);
@@ -125,13 +125,7 @@ fn negative_zero_gate() {
         let mut sc = vec![-33_554_432.0f32; 896];
         (sc[0], sc[1], sc[2]) = (16_777_216.0, 1.0, -16_777_214.0);
         let s = spec(896, 3, false, Bias::None, Gates::Sum);
-        check(
-            &settings,
-            &s,
-            &device(&settings, false, Compute::Exact),
-            &sc,
-            0,
-        );
+        check(&settings, &s, Compute::Exact, &sc, 0);
     }
 }
 /// A bf16 bias add rounds a near tie down.
@@ -174,13 +168,7 @@ fn special_rows() {
             (sc[4 * w], sc[4 * w + 6]) = (0.0, f32::INFINITY);
             sc[5 * w..6 * w].fill(f32::NEG_INFINITY);
             let picked = spec(w as u64, 2, bf16, Bias::None, Gates::Picked);
-            check(
-                &settings,
-                &picked,
-                &device(&settings, bf16, Compute::Exact),
-                &sc,
-                0,
-            );
+            check(&settings, &picked, Compute::Exact, &sc, 0);
             let mut sc: Vec<f32> = (0..4 * w)
                 .map(|i| ((i * 37 % 101) as f32) / 25.0 - 2.0)
                 .collect();
@@ -189,13 +177,7 @@ fn special_rows() {
             (sc[w + 2], sc[w + 9], sc[w + 17]) = (-0.0, 0.0, -2.0);
             sc[3 * w..4 * w].fill(f32::NEG_INFINITY);
             let soft = spec(w as u64, 8, bf16, Bias::None, Gates::Softmax);
-            check(
-                &settings,
-                &soft,
-                &device(&settings, bf16, Compute::Bf16),
-                &sc,
-                0,
-            );
+            check(&settings, &soft, Compute::Bf16, &sc, 0);
         }
     }
 }
@@ -206,15 +188,9 @@ fn misaligned_bf16() {
         let sc: Vec<f32> = (0..4 * 512)
             .map(|i| ((i * 37 % 101) as f32) / 50.0 - 1.0)
             .collect();
-        let dev = device(&settings, true, Compute::Exact);
         for gates in [Gates::None, Gates::Sum] {
-            check(
-                &settings,
-                &spec(512, 10, true, Bias::None, gates),
-                &dev,
-                &sc,
-                2,
-            );
+            let s = spec(512, 10, true, Bias::None, gates);
+            check(&settings, &s, Compute::Exact, &sc, 2);
         }
     }
 }
@@ -326,29 +302,19 @@ mod gate_down {
             assert!(fused(&plan));
             let mut a = vec![1.0f32; rows * 256];
             a[1] = 1.0 + 1.0 / 32.0;
-            let ord = Tensor::f32(vec![rows, 256], a.clone());
             let zero = row(rows, 256, 0.0);
+            let oz = [Tensor::f32(vec![rows, 256], a.clone()), zero.clone()];
             a[256..512].fill(2.0f32.powi(44));
             let mixed = Tensor::f32(vec![rows, 256], a);
-            let base = out(
-                plan.clone(),
-                &w_row,
-                &[ord.clone(), zero.clone()],
-                &settings,
-            );
+            let base = out(plan.clone(), &w_row, &oz, &settings);
             let got = out(plan.clone(), &w_row, &[mixed, zero.clone()], &settings);
             for c in 0..64 {
                 assert_eq!(base[c].to_bits(), got[c].to_bits(), "rows={rows} col={c}");
                 assert_eq!(got[64 + c], 0.0, "rows={rows} col={c}");
             }
             if rows <= 8 {
-                let want = run(
-                    &g,
-                    std::slice::from_ref(&w_row),
-                    0,
-                    &[ord.clone(), zero.clone()],
-                );
-                assert!(rel(base[0], want.unwrap()[0].floats().unwrap()[0]) < 1e-4);
+                let want = run(&g, std::slice::from_ref(&w_row), 0, &oz).unwrap();
+                assert!(rel(base[0], want[0].floats().unwrap()[0]) < 1e-4);
             }
             let mut tree = vec![2.0f32.powi(50); rows * 256];
             for r in 0..rows {
@@ -356,16 +322,11 @@ mod gate_down {
             }
             let tree = Tensor::f32(vec![rows, 256], tree);
             let w_one = sparse([64, 512], &[(0, 1.0)]);
-            let got = out(plan.clone(), &w_one, &[tree, zero.clone()], &settings);
+            let got = out(plan.clone(), &w_one, &[tree, zero], &settings);
             assert!((0..rows).all(|r| got[r * 64] == 0.0), "rows={rows}");
-            let base = out(
-                plan.clone(),
-                &w_ord,
-                &[ord.clone(), zero.clone()],
-                &settings,
-            );
-            let got = out(plan, &w_mix, &[ord.clone(), zero.clone()], &settings);
-            let want = run(&g, std::slice::from_ref(&w_mix), 0, &[ord, zero]).unwrap();
+            let base = out(plan.clone(), &w_ord, &oz, &settings);
+            let got = out(plan, &w_mix, &oz, &settings);
+            let want = run(&g, std::slice::from_ref(&w_mix), 0, &oz).unwrap();
             let want = want[0].floats().unwrap();
             for r in 0..rows {
                 let at = r * 64;
@@ -643,13 +604,8 @@ mod narrow {
                 x[i * 64] = if i % 2 == 0 { 1.0e38 } else { -1.0e38 };
                 w[i * 64] = 1.0;
             }
-            let ins = [Tensor::f32(vec![4, 64], x)];
-            let got = exec(
-                plan(&g, 4, Pins::all(BF16_FORM), &s),
-                &[Tensor::f32(vec![4, 64], w)],
-                &ins,
-                &s,
-            );
+            let (ins, ws) = ([Tensor::f32(vec![4, 64], x)], [Tensor::f32(vec![4, 64], w)]);
+            let got = exec(plan(&g, 4, Pins::all(BF16_FORM), &s), &ws, &ins, &s);
             assert!(
                 got[0].floats().unwrap().iter().all(|v| !v.is_nan()),
                 "{epi:?}"
@@ -683,12 +639,8 @@ mod narrow {
                 }
             }
             let ins = [Tensor::f32(vec![rows, 64], x)];
-            let got = exec(
-                plan(&g, rows, pins.clone(), &s),
-                &[Tensor::f32(vec![4, 64], w)],
-                &ins,
-                &s,
-            );
+            let ws = [Tensor::f32(vec![4, 64], w)];
+            let got = exec(plan(&g, rows, pins.clone(), &s), &ws, &ins, &s);
             let got = got[0].floats().unwrap();
             let off = tessera_testkit::max_abs_diff(got, &want);
             assert!(off <= 1e-6, "rows={rows} off={off:e}");
@@ -760,12 +712,8 @@ mod shared_mlp {
                 let plan = lower(&g, 0, &[(Rows, 1)], &dev).unwrap();
                 assert_eq!(plan.steps.len(), 1, "{part:?}");
                 let got = exec(plan, &ws, &ins, &s);
-                for (a, b) in got[0]
-                    .floats()
-                    .unwrap()
-                    .iter()
-                    .zip(want[0].floats().unwrap())
-                {
+                let (gf, wf) = (got[0].floats().unwrap(), want[0].floats().unwrap());
+                for (a, b) in gf.iter().zip(wf) {
                     assert!(
                         a.is_finite() && (a - b).abs() / b.abs().max(1.0) <= 1e-5,
                         "{part:?} {a} vs {b}"

@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{exec, live_runs, to_f32, typed};
+use common::{exec, live_runs, step_entry, step_text, to_f32, typed};
 use tessera_cuda_kernels as _;
 use tessera_gpukit::backend::Backend;
 use tessera_graph::DimName::Rows;
@@ -11,7 +11,7 @@ use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, Load, named};
-use tessera_lower::{Device, Pins, Platform, Source, lower};
+use tessera_lower::{Device, Pins, Platform, lower};
 use tessera_registry::Knobs;
 use tessera_testkit::{Noise, weights_with};
 use tessera_trace::{Linear, Model, Port, Role};
@@ -90,13 +90,6 @@ fn rt_weights(g: &Graph, rng: &mut Noise, form: &dyn Load, dt: DType) -> Vec<Ten
         .collect()
 }
 
-fn entry_name(src: Source) -> &'static str {
-    match src {
-        Source::Fixed { entry, .. } => entry,
-        Source::Made(_) => panic!("expected fixed source"),
-    }
-}
-
 fn assert_close(got: &[f32], want: &[f32], tol: f32, tag: &str) {
     assert_eq!(got.len(), want.len(), "{tag}");
     for (i, (&a, &b)) in got.iter().zip(want).enumerate() {
@@ -138,11 +131,8 @@ fn situ_selection() {
                     (1, want.as_str())
                 );
                 if name == "mxfp8" && k % 512 == 0 {
-                    let Source::Fixed { text, entry } = p.steps[0].kernel.source() else {
-                        panic!("expected fixed source");
-                    };
-                    assert_eq!(entry.contains("_b_m"), bf16);
-                    assert!(text[Backend::Cuda].starts_with("#define SMLP_EVICT 1\n"));
+                    assert_eq!(step_entry(&p.steps[0]).contains("_b_m"), bf16);
+                    assert!(step_text(&p.steps[0]).starts_with("#define SMLP_EVICT 1\n"));
                 }
             }
             let g_exp = situ_graph(512, 64, 4.0, 25.0, false, true, dt);
@@ -156,7 +146,7 @@ fn situ_selection() {
                     (p_dn.steps.len(), s.kernel.name()),
                     (2, "shared_down_add_cuda_mxfp8")
                 );
-                assert_eq!(entry_name(s.kernel.source()).ends_with("_b"), bf16);
+                assert_eq!(step_entry(s).ends_with("_b"), bf16);
             }
         }
     }
@@ -277,7 +267,7 @@ fn down_add_parity() {
                 (2, "shared_down_add_cuda_mxfp8")
             );
             if k % 512 == 0 {
-                assert_eq!(entry_name(step.kernel.source()).ends_with("_b"), bf16);
+                assert_eq!(step_entry(step).ends_with("_b"), bf16);
             }
             let got = exec(plan, &ws, &ins, &s);
             let tol = if bf16 { 5e-2 } else { 2e-4 };
