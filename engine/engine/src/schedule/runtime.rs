@@ -4,8 +4,12 @@ use super::{Batch, Policy, Seq};
 use crate::kept::Kept;
 use crate::ranks::{bucket_ranks, graph_row_cap, row_bucket_capped};
 use crate::{Engine, Error, Event, Reason, Row};
-use tessera_engine_hooks::{EXACT_SPLIT_MIN_PROMPT, EXACT_TAIL_SPLIT, Hooks, prompt_tail_split};
+use tessera_engine_hooks::{
+    EXACT_SPLIT_MIN_PROMPT, EXACT_TAIL_SPLIT, Hooks, prompt_tail_split, snap_need,
+};
 use tessera_lower::module::Target;
+use tessera_run::run::stage_bytes;
+use tessera_run::sizer;
 
 tessera_registry::knob_table! {
     kernel "batch" as BatchKnobs;
@@ -34,6 +38,8 @@ tessera_registry::knob_table! {
     // Pool growth, then idle pool size, as percents.
     grow_percent = 200, knob 101..=1_000;
     keep_percent = 200, knob 100..=1_000;
+    // Host MiB snapshots keep free. Unset: min(8 GiB, total/4).
+    snap_floor_mib, knob 0..=usize::MAX as u64, dynamic;
 }
 
 impl Engine {
@@ -341,7 +347,30 @@ impl Engine {
             return Ok(false);
         }
         self.ensure_kept_plan()?;
+        // Host snapshots wait for room above the memory floor.
+        let need = snap_need(snap, self.slots);
+        if save && need > 0 && !self.snap_room(need) {
+            return Ok(false);
+        }
         Ok(self.runner.copy_state(slot, snap, save)?)
+    }
+
+    /// Whether `n` more host state snapshots fit above the floor.
+    pub fn snap_room(&self, n: usize) -> bool {
+        let plan = self.runner.plan();
+        let kept = self.kept_plan.as_ref().filter(|_| plan.kept.is_empty());
+        let snap = stage_bytes(kept.unwrap_or(plan)) as u64;
+        // Ranks judge memory apart and could diverge: no floor there.
+        let ranked = self.control.as_ref().is_some_and(|c| c.ranks() > 1);
+        if snap == 0 || ranked || self.device.ranks() > 1 {
+            return true;
+        }
+        // Host-wide available memory, device buffers too on unified memory.
+        let [total, free] = sizer::host();
+        let quarter = || (8 << 30).min(total / 4) as usize >> 20;
+        let floor = KvKnobs::at(&self.device.knobs, self.target(0)).snap_floor_mib(quarter);
+        let need = (floor as u64).saturating_mul(1 << 20);
+        total == 0 || free >= need.saturating_add((n as u64).saturating_mul(snap))
     }
 
     /// Restores `src_slot`'s `snap` recurrent kept state into `dst_slot`.

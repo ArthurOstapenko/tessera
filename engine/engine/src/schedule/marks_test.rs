@@ -173,3 +173,32 @@ fn fresh(open: &impl Fn() -> Engine, tokens: Vec<u32>) -> Vec<u32> {
 fn talk(k: u32) -> Vec<u32> {
     (0..8).map(|i| (i * 5 + k * 11) % 50 + 1).collect()
 }
+
+/// Host state snapshots wait for room above the memory floor.
+#[test]
+fn snap_floor_waits() {
+    use tessera_models::qwen4_exp::{Config as Q4, Moe, stepper as q4};
+    let open = |g: &crate::Graph, w: &[crate::Tensor], floor: u32| {
+        let mut shape = tessera_lower::Knobs::default();
+        shape.parse(&format!("kv:snap_floor_mib={floor}")).unwrap();
+        let recipe = Recipe {
+            shape,
+            ..Recipe::default()
+        };
+        crate::testing::open_engine(g, w, 16, &recipe, &host_settings())
+    };
+    let g = q4::<Moe>(&Q4::tiny());
+    let w = tessera_testkit::weights(&g, &mut tessera_testkit::Noise(3));
+    for (floor, saved) in [(0, true), (u32::MAX, false)] {
+        let mut e = open(&g, &w, floor);
+        let got = [
+            e.copy_state(0, 4, true),
+            e.copy_state(0, 4, false),
+            e.copy_state(0, 2, true),
+        ];
+        assert_eq!(got.map(Result::unwrap), [saved, saved, true]);
+    }
+    // Zero-byte snapshots pass under any floor.
+    let (g, w) = crate::testing::toy_decoder(4, 64, 5);
+    assert!(open(&g, &w, u32::MAX).copy_state(0, 4, true).unwrap());
+}

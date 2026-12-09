@@ -214,6 +214,7 @@ pub(crate) struct ExactSlot {
     pub(crate) run: RunId,
     tail: Vec<u128>,
     pub(crate) snaps: Vec<(usize, u32)>,
+    pub(crate) kept_at: u64,
 }
 
 /// Longest prefix within `limit` plus `drop` tokens. Tail wins ties.
@@ -983,17 +984,16 @@ impl Kept {
         snaps: Vec<(usize, u32)>,
         (drop, written): (usize, usize),
     ) {
-        let rows = history.len().saturating_sub(drop);
+        let (rows, mut snaps) = (history.len().saturating_sub(drop), snaps);
         let peak = written.max(rows);
-        let snaps = snaps
-            .into_iter()
-            .filter(|&(p, _)| p > 0 && p < rows && peak.saturating_sub(p) <= self.ring_slack)
-            .collect();
+        snaps.retain(|&(p, _)| p > 0 && p < rows && peak.saturating_sub(p) <= self.ring_slack);
         if let Some(run) = self.retain_slot(slot, rows) {
+            let kept_at = self.next_stamp();
             self.exact[slot as usize] = Some(ExactSlot {
                 run,
                 tail: history,
                 snaps,
+                kept_at,
             });
         }
     }

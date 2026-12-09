@@ -310,6 +310,8 @@ impl<'a> BatchDFlash<'a> {
     }
 
     fn exec_round_inner(&mut self, admitted: Vec<Admitted>, follower: bool) -> Result<(), Error> {
+        // Early answers retire after every restore reads its source.
+        let mut done = Vec::new();
         for Admitted {
             slot,
             mut request,
@@ -345,7 +347,7 @@ impl<'a> BatchDFlash<'a> {
             let (guided, sampler, emitted, cancelled, early) =
                 guided::settle_admitted(&mut request, &mut sink, self.core.max_ctx);
             if early.is_some() || (self.core.target.rank().is_none() && cancelled) {
-                self.free_slot(slot, Vec::new(), 0);
+                done.push(slot);
                 continue;
             }
             let sampler = sampler.with_gumbel(self.core.gumbel_coupled);
@@ -362,6 +364,9 @@ impl<'a> BatchDFlash<'a> {
                 emitted,
                 cancelled,
             });
+        }
+        for slot in done {
+            self.free_slot(slot, Vec::new(), 0);
         }
         if self.interleave.prefill(self.work()) {
             let rows = self.prefill_step()?;

@@ -528,6 +528,8 @@ impl BatchMtp<'_> {
                 && self.mode.solo(self.flight(), admitted.len());
             let (can_reuse, exact) = (self.can_reuse(), self.exact());
             let mut pending = admitted.into_iter();
+            // Early answers retire after every restore reads its source.
+            let mut done = Vec::new();
             while let Some(mut item) = pending.next() {
                 let reuse = can_reuse && !self.core.target.has_slot_visual(item.slot);
                 let mut owned = !follower;
@@ -569,7 +571,7 @@ impl BatchMtp<'_> {
                 let (guided, sampler, emitted, cancelled, early) =
                     guided::settle_admitted(&mut item.request, &mut item.sink, self.core.max_ctx);
                 if early.is_some() || (self.core.target.rank().is_none() && cancelled) {
-                    self.retire_slot(item.slot, Vec::new(), 0);
+                    done.push(item.slot);
                     continue;
                 }
                 let n = item.request.tokens.len();
@@ -596,6 +598,9 @@ impl BatchMtp<'_> {
                 seq.emitted = emitted;
                 seq.cancelled = cancelled;
                 self.prefilling.push_back(seq);
+            }
+            for slot in done {
+                self.retire_slot(slot, Vec::new(), 0);
             }
         }
         self.resume_paused()?;

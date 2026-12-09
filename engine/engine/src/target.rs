@@ -543,6 +543,10 @@ impl Hooks for Engine {
         Engine::clear_state_snaps(self, slot, keep);
     }
 
+    fn snap_room(&self, n: usize) -> bool {
+        Engine::snap_room(self, n)
+    }
+
     fn seed_ple(&mut self, slot: u32, prefix: &[u32]) {
         Engine::seed_ple(self, slot, prefix);
     }

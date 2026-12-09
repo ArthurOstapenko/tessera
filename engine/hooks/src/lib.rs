@@ -41,7 +41,7 @@ pub use lanes::Lanes;
 pub use place::{Place, open_rank, resolve_activations, resolve_engine, stored_device};
 pub use ple::{PleConfig, PleRowFormat, PleShard, PleStore, PleTable};
 pub use sample::{PhaseState, Sampler, ThinkLimit, ThinkPhase, Thought, TokenSeq};
-pub use slot_snaps::{SlotSnaps, release_snaps};
+pub use slot_snaps::{SlotSnaps, release_snaps, snap_need};
 pub use taps::{Pick, TapsBuf, TapsIn, VerifyOut, VerifyRows, read_dev_cols, split_taps};
 pub use visual::match_key;
 
@@ -512,6 +512,10 @@ pub trait Hooks {
     }
     /// Drops `slot`'s host-backed landmark snapshots but `keep`.
     fn clear_state_snaps(&mut self, _slot: u32, _keep: &[u32]) {}
+    /// Whether host memory has room for `n` more state snapshots.
+    fn snap_room(&self, _n: usize) -> bool {
+        true
+    }
     /// Seeds `slot`'s PLE token history after prefix adoption.
     fn seed_ple(&mut self, _slot: u32, _prefix: &[u32]) {}
     /// Floats per tapped row, if the full entry emits taps.
