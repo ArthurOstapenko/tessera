@@ -34,9 +34,9 @@ tessera_registry::knob_table! {
     min_groups = 128, knob 1..=2048;
     target_groups = 192, knob 1..=2048;
     m8_min_blocks, knob 1..=6, unset;
-    m16_min_blocks, knob 1..=4, unset;
+    m16_min_blocks, knob 1..=5, unset;
     sk_m8_min_blocks, knob 1..=6, unset;
-    sk_m16_min_blocks, knob 1..=4, unset;
+    sk_m16_min_blocks, knob 1..=5, unset;
 }
 
 fn plain_bf16(form: &dyn Stored) -> Option<bool> {
@@ -49,9 +49,9 @@ fn plain_bf16(form: &dyn Stored) -> Option<bool> {
 
 fn smem_bytes(k: usize, split: bool) -> usize {
     let base = if k.is_multiple_of(512) {
-        16 * 132 * 4
+        2 * 16 * 140 * 4
     } else {
-        34 * 64 * 4 + 16
+        2 * 16 * 140 * 4 + 32
     };
     base + if split { 16 } else { 0 }
 }
@@ -387,9 +387,12 @@ fn propose_verify(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let tune = VerifyTune::at(&tree.knobs, plan_target(tree, site.m));
     let ks = pick_ks(site.n, site.k, &tune);
     check_bounds(site.m, site.n, site.k, ks)?;
+    let w_bytes = site.form.bytes(site.n * site.k);
     let min_blocks = match (site.m <= 8, ks > 1) {
         (true, false) => tune.m8_min_blocks(),
-        (false, false) => tune.m16_min_blocks(),
+        (false, false) => tune
+            .m16_min_blocks()
+            .or_else(|| (!site.k.is_multiple_of(512) || w_bytes <= 20 * 1024 * 1024).then_some(5)),
         (true, true) => tune.sk_m8_min_blocks(),
         (false, true) => tune.sk_m16_min_blocks(),
     }
