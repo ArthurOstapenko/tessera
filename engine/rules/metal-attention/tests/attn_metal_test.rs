@@ -119,6 +119,32 @@ fn attn_metal_matches() {
             assert!(off < 5e-2, "split-K h={heads} n={n}: off {off:e}");
         }
     }
+    // Multi-block BQ=64 causal prefill spanning ragged slots.
+    let mut pf_draws = Noise(101);
+    for &(heads, kv_heads, width) in &[(4u64, 2u64, 64u64), (8, 2, 128)] {
+        let g =
+            graphs::gqa_attend_rows(&[Dim::bounded(Rows, 96)], [heads, kv_heads, width], 128, 4);
+        let (slots, positions) = rows(&[(0, 0, 44), (2, 0, 38)]);
+        let n = slots.len();
+        let inputs = [
+            pf_draws.tensor(vec![n, heads as usize, width as usize]),
+            pf_draws.tensor(vec![n, kv_heads as usize, width as usize]),
+            pf_draws.tensor(vec![n, kv_heads as usize, width as usize]),
+            Tensor::u32(vec![n], slots),
+            Tensor::u32(vec![n], positions),
+        ];
+        let mut store = Store::default();
+        let want = run_kept(&g, &[], &mut store, 0, &inputs).unwrap();
+        let mut dev = Device::guess(&settings).pinned(Pins::default().kept(BF16_FORM));
+        dev.kept = &kept::PAGED16;
+        let sizes = [(Seqs, 4), (Rows, n as u64), (Context, 44), (Segments, 2)];
+        let plan = lower(&g, 0, &sizes, &dev).unwrap();
+        assert!(has(&plan, "attn_metal_pf"));
+        let mut runner = None;
+        let got = advance(&mut runner, plan, &settings, None, &inputs).remove(0);
+        let off = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
+        assert!(off < 3e-2, "pf64 d={width} n={n}: off {off:e}");
+    }
 }
 
 fn metal_dev(arch: &str, specs: &[&str]) -> Device {

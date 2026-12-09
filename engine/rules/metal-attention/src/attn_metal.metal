@@ -577,74 +577,83 @@ static inline void am_pf_body(
     }
 }
 
-template <uint D, uint FMT>
-static inline void am_stage_kv32(
-    device const uchar *src, device const uint *page_table, uint slot, uint k0, uint last,
-    uint kvh, uint kv_heads, uint kept_mode, uint kept_param, uint page_shift, uint page_mask,
-    uint r_base, uint d0, threadgroup half *kvs) {
-    constexpr uint STRIDE = D + 8u;
-    constexpr uint ROWS_PER_STEP = AM_THREADS / (D / 4u);
+struct AmPfCtx {
+    device const float *q;
+    device const uchar *k_buf;
+    device const uchar *v_buf;
+    device const uint *slots;
+    device const uint *positions;
+    device const uint *page_table;
+    device float *out;
+    float qscale;
+    uint rows, keys, heads, kv_heads, kept_mode, kept_param, page_shift, page_mask;
+};
+
+template <uint DTILES, uint STRIDE>
+static inline void am_pf64_pv(
+    float alpha, threadgroup const float *my_diag, threadgroup const half *p_warp,
+    threadgroup const half *vs, thread simdgroup_float8x8 (&o)[DTILES]) {
+    if (simd_any(alpha != 1.0f)) {
+        simdgroup_float8x8 da;
+        simdgroup_load(da, my_diag, 8u);
+        #pragma unroll
+        for (uint j = 0u; j < DTILES; j++) simdgroup_multiply(o[j], da, o[j]);
+    }
+    simdgroup_half8x8 pa[4];
     #pragma unroll
-    for (uint kr = r_base; kr < AM_BK; kr += ROWS_PER_STEP) {
-        uint kp = k0 + kr;
-        half4 v = half4(0.0h);
-        if (kp < last) {
-            uint kv_row = am_kept_row(
-                slot, kp, kept_mode, kept_param, page_shift, page_mask, page_table);
-            v = am_load4_half<FMT>(src, (ulong(kv_row) * kv_heads + kvh) * D + d0);
+    for (uint k8 = 0u; k8 < 4u; k8++) simdgroup_load(pa[k8], p_warp + k8 * 8u, 36u);
+    #pragma unroll
+    for (uint j = 0u; j < DTILES; j++) {
+        #pragma unroll
+        for (uint k8 = 0u; k8 < 4u; k8++) {
+            simdgroup_half8x8 vb;
+            simdgroup_load(vb, vs + (k8 * 8u) * STRIDE + j * 8u, STRIDE);
+            simdgroup_multiply_accumulate(o[j], pa[k8], vb, o[j]);
         }
-        *(threadgroup half4 *)(kvs + kr * STRIDE + d0) = v;
     }
 }
 
-// BQ=32 register-Q prefill with diagonal matrix rescale.
+// BQ=64 8-warp register-Q prefill with combined K/V staging.
 template <uint D, uint FMT>
-static inline void am_pf32_body(
-    device const float *q, device const uchar *k_buf, device const uchar *v_buf,
-    device const uint *slots, device const uint *positions, device const uint *page_table,
-    device float *out, float scale, uint rows, uint keys, uint heads, uint kv_heads,
-    uint kept_mode, uint kept_param, uint page_shift, uint page_mask, uint tg_x, uint tid,
-    threadgroup half *kvs, threadgroup half *ps, threadgroup float *m_half,
-    threadgroup float *l_half, threadgroup float *diag_s, threadgroup uint *to_s,
-    threadgroup uint *slot_s) {
-    constexpr uint BQ32 = 32u, STRIDE = D + 8u, QTILES = D / 8u, DTILES = D / 16u;
-    constexpr uint VECS_PER_ROW = D / 4u, ROWS_PER_STEP = AM_THREADS / VECS_PER_ROW;
+static inline void am_pf64_body(
+    thread const AmPfCtx &c, uint tg_x, uint tid, threadgroup half *kv, threadgroup half *ps,
+    threadgroup float *diag_s, threadgroup uint *to_s, threadgroup uint *slot_s) {
+    constexpr uint BQ64 = 64u, STRIDE = D + 8u, DTILES = D / 8u;
+    constexpr uint VECS = D / 4u, ROWS_STEP = AM_THREADS / VECS;
 
-    // Group GQA sibling heads and run longest causal blocks first.
-    uint n_qblk = (rows + BQ32 - 1u) / BQ32;
-    uint gqa = heads / kv_heads;
-    uint kvh = tg_x / (n_qblk * gqa);
-    uint rem = tg_x % (n_qblk * gqa);
-    uint qb = (n_qblk - 1u) - (rem / gqa);
-    uint head = kvh * gqa + (rem % gqa);
-    uint q0 = qb * BQ32;
-    if (q0 >= rows) return;
+    // Dispatch slot-boundary block 0 first, then longest causal blocks first.
+    uint n_qblk = (c.rows + BQ64 - 1u) / BQ64;
+    uint q_ord = tg_x / c.heads;
+    uint qb = (q_ord == 0u) ? 0u : (n_qblk - q_ord);
+    uint head = tg_x % c.heads;
+    uint kvh = head / (c.heads / c.kv_heads);
+    uint q0 = qb * BQ64;
+    if (q0 >= c.rows) return;
 
     uint simd = tid >> 5u, lane = tid & 31u;
-    uint qg = simd >> 1u, dg = simd & 1u;
     uint lr = ((lane >> 2u) & 4u) + ((lane >> 1u) & 3u);
     uint lc = (((lane >> 2u) & 2u) << 1u) + ((lane & 1u) << 1u);
-    float qscale = scale * AM_LOG2E;
-
-    uint d0 = (tid & (VECS_PER_ROW - 1u)) << 2u;
-    uint r_base = tid / VECS_PER_ROW;
+    uint my_row = simd * 8u + lr;
+    uint d0 = (tid & (VECS - 1u)) << 2u;
+    uint r_base = tid / VECS;
     #pragma unroll
-    for (uint r = r_base; r < BQ32; r += ROWS_PER_STEP) {
+    for (uint r = r_base; r < BQ64; r += ROWS_STEP) {
         half4 qh = half4(0.0h);
-        if (q0 + r < rows) {
-            qh = half4(*(device const float4 *)(q + (ulong(q0 + r) * heads + head) * D + d0) * qscale);
+        if (q0 + r < c.rows) {
+            qh = half4(*(device const float4 *)(c.q + (ulong(q0 + r) * c.heads + head) * D + d0) * c.qscale);
         }
-        *(threadgroup half4 *)(kvs + r * STRIDE + d0) = qh;
+        *(threadgroup half4 *)(kv + r * STRIDE + d0) = qh;
     }
     diag_s[tid] = 0.0f;
-    uint live_q = min(BQ32, rows - q0);
-    if (tid < BQ32) slot_s[tid] = (tid < live_q) ? slots[q0 + tid] : 0xFFFFFFFFu;
+    diag_s[tid + AM_THREADS] = 0.0f;
+    uint live_q = min(BQ64, c.rows - q0);
+    if (tid < BQ64) slot_s[tid] = (tid < live_q) ? c.slots[q0 + tid] : 0xFFFFFFFFu;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    simdgroup_half8x8 q_reg[QTILES];
+    simdgroup_half8x8 q_reg[DTILES];
     #pragma unroll
-    for (uint d = 0u; d < QTILES; d++) {
-        simdgroup_load(q_reg[d], kvs + (qg * 8u) * STRIDE + d * 8u, STRIDE);
+    for (uint d = 0u; d < DTILES; d++) {
+        simdgroup_load(q_reg[d], kv + (simd * 8u) * STRIDE + d * 8u, STRIDE);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -653,9 +662,10 @@ static inline void am_pf32_body(
         if (slot_s[j] != slot_s[0]) same_slot = false;
     }
     uint max_passes = same_slot ? 1u : live_q;
-    uint my_row = qg * 8u + lr;
-    uint col0 = dg * (D / 2u);
-    threadgroup float *my_diag = diag_s + qg * 64u;
+    threadgroup half *ks = kv;
+    threadgroup half *vs = kv + AM_BK * STRIDE;
+    threadgroup float *my_diag = diag_s + simd * 64u;
+    threadgroup half *p_warp = ps + (simd * 8u) * 36u;
 
     for (uint pass = 0u; pass < max_passes; pass++) {
         uint slot = slot_s[pass];
@@ -665,95 +675,95 @@ static inline void am_pf32_body(
             }
         }
         if (slot == 0xFFFFFFFFu) continue;
-        if (tid < BQ32) {
-            to_s[tid] = (tid < live_q && slot_s[tid] == slot) ? min(positions[q0 + tid] + 1u, keys) : 0u;
+        if (tid < BQ64) {
+            to_s[tid] = (tid < live_q && slot_s[tid] == slot) ? min(c.positions[q0 + tid] + 1u, c.keys) : 0u;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         uint min_live;
-        uint last = am_live_span(to_s, BQ32, min_live);
-        uint my_lim = to_s[my_row];
+        uint last = am_live_span(to_s, BQ64, min_live);
+        bool all_live = (to_s[my_row] > 0u);
+        bool warp_live = simd_any(all_live);
         float m_cur = -INFINITY, l_cur = 0.0f;
         simdgroup_float8x8 o[DTILES];
         #pragma unroll
         for (uint j = 0u; j < DTILES; j++) o[j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
         for (uint k0 = 0u; k0 < last; k0 += AM_BK) {
-            am_stage_kv32<D, FMT>(
-                k_buf, page_table, slot, k0, last, kvh, kv_heads, kept_mode, kept_param,
-                page_shift, page_mask, r_base, d0, kvs);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            simdgroup_float8x8 s0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-            simdgroup_float8x8 s1 = s0;
             #pragma unroll
-            for (uint d = 0u; d < QTILES; d++) {
-                simdgroup_half8x8 kb0, kb1;
-                simdgroup_load(kb0, kvs + (dg * 16u + 0u) * STRIDE + d * 8u, STRIDE, ulong2(0, 0), true);
-                simdgroup_load(kb1, kvs + (dg * 16u + 8u) * STRIDE + d * 8u, STRIDE, ulong2(0, 0), true);
-                simdgroup_multiply_accumulate(s0, q_reg[d], kb0, s0);
-                simdgroup_multiply_accumulate(s1, q_reg[d], kb1, s1);
-            }
-
-            uint c0 = k0 + dg * 16u + lc;
-            float v00 = (c0 + 0u < my_lim) ? s0.thread_elements()[0] : -INFINITY;
-            float v01 = (c0 + 1u < my_lim) ? s0.thread_elements()[1] : -INFINITY;
-            float v10 = (c0 + 8u < my_lim) ? s1.thread_elements()[0] : -INFINITY;
-            float v11 = (c0 + 9u < my_lim) ? s1.thread_elements()[1] : -INFINITY;
-            float rmax = max(max(v00, v01), max(v10, v11));
-            rmax = max(rmax, simd_shuffle_xor(rmax, 1u));
-            rmax = max(rmax, simd_shuffle_xor(rmax, 8u));
-            if (lc == 0u) m_half[my_row * 2u + dg] = rmax;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            float m_new = max(m_cur, max(m_half[my_row * 2u + 0u], m_half[my_row * 2u + 1u]));
-            float safe = (m_new == -INFINITY) ? 0.0f : m_new;
-            float alpha = (m_cur == -INFINITY) ? 0.0f : exp2(m_cur - safe);
-            float p00 = (c0 + 0u < my_lim) ? exp2(v00 - safe) : 0.0f;
-            float p01 = (c0 + 1u < my_lim) ? exp2(v01 - safe) : 0.0f;
-            float p10 = (c0 + 8u < my_lim) ? exp2(v10 - safe) : 0.0f;
-            float p11 = (c0 + 9u < my_lim) ? exp2(v11 - safe) : 0.0f;
-            float psum = (p00 + p01) + (p10 + p11);
-            psum += simd_shuffle_xor(psum, 1u);
-            psum += simd_shuffle_xor(psum, 8u);
-            if (lc == 0u) {
-                l_half[my_row * 2u + dg] = psum;
-                if (dg == 0u) my_diag[lr * 9u] = alpha;
-            }
-            ps[my_row * 36u + dg * 16u + lc + 0u] = half(p00);
-            ps[my_row * 36u + dg * 16u + lc + 1u] = half(p01);
-            ps[my_row * 36u + dg * 16u + lc + 8u] = half(p10);
-            ps[my_row * 36u + dg * 16u + lc + 9u] = half(p11);
-            m_cur = m_new;
-
-            am_stage_kv32<D, FMT>(
-                v_buf, page_table, slot, k0, last, kvh, kv_heads, kept_mode, kept_param,
-                page_shift, page_mask, r_base, d0, kvs);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            l_cur = l_cur * alpha + l_half[my_row * 2u + 0u] + l_half[my_row * 2u + 1u];
-
-            if (simd_any(alpha != 1.0f)) {
-                simdgroup_float8x8 da;
-                simdgroup_load(da, my_diag, 8u);
-                #pragma unroll
-                for (uint j = 0u; j < DTILES; j++) simdgroup_multiply(o[j], da, o[j]);
-            }
-            #pragma unroll
-            for (uint k8 = 0u; k8 < AM_BK; k8 += 8u) {
-                simdgroup_half8x8 pa;
-                simdgroup_load(pa, ps + (qg * 8u) * 36u + k8, 36u);
-                #pragma unroll
-                for (uint j = 0u; j < DTILES; j++) {
-                    simdgroup_half8x8 vb;
-                    simdgroup_load(vb, kvs + k8 * STRIDE + col0 + j * 8u, STRIDE);
-                    simdgroup_multiply_accumulate(o[j], pa, vb, o[j]);
+            for (uint kr = r_base; kr < AM_BK; kr += ROWS_STEP) {
+                uint kp = k0 + kr;
+                half4 kh = half4(0.0h), vh = half4(0.0h);
+                if (kp < last) {
+                    uint kv_row = am_kept_row(
+                        slot, kp, c.kept_mode, c.kept_param, c.page_shift, c.page_mask, c.page_table);
+                    ulong off = (ulong(kv_row) * c.kv_heads + kvh) * D + d0;
+                    kh = am_load4_half<FMT>(c.k_buf, off);
+                    vh = am_load4_half<FMT>(c.v_buf, off);
                 }
+                *(threadgroup half4 *)(ks + kr * STRIDE + d0) = kh;
+                *(threadgroup half4 *)(vs + kr * STRIDE + d0) = vh;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (warp_live) {
+                simdgroup_float8x8 s0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                simdgroup_float8x8 s1 = s0, s2 = s0, s3 = s0;
+                #pragma unroll
+                for (uint d = 0u; d < DTILES; d++) {
+                    simdgroup_half8x8 kt;
+                    simdgroup_load(kt, ks + 0u * STRIDE + d * 8u, STRIDE, ulong2(0, 0), true);
+                    simdgroup_multiply_accumulate(s0, q_reg[d], kt, s0);
+                    simdgroup_load(kt, ks + 8u * STRIDE + d * 8u, STRIDE, ulong2(0, 0), true);
+                    simdgroup_multiply_accumulate(s1, q_reg[d], kt, s1);
+                    simdgroup_load(kt, ks + 16u * STRIDE + d * 8u, STRIDE, ulong2(0, 0), true);
+                    simdgroup_multiply_accumulate(s2, q_reg[d], kt, s2);
+                    simdgroup_load(kt, ks + 24u * STRIDE + d * 8u, STRIDE, ulong2(0, 0), true);
+                    simdgroup_multiply_accumulate(s3, q_reg[d], kt, s3);
+                }
+
+                float2 q0 = float2(s0.thread_elements()[0], s0.thread_elements()[1]);
+                float2 q1 = float2(s1.thread_elements()[0], s1.thread_elements()[1]);
+                float2 q2 = float2(s2.thread_elements()[0], s2.thread_elements()[1]);
+                float2 q3 = float2(s3.thread_elements()[0], s3.thread_elements()[1]);
+                if (!all_live || k0 + AM_BK > min_live) {
+                    uint2 lim = uint2(to_s[my_row]);
+                    uint2 col = uint2(k0 + lc, k0 + lc + 1u);
+                    q0 = select(float2(-INFINITY), q0, col < lim);
+                    q1 = select(float2(-INFINITY), q1, col + 8u < lim);
+                    q2 = select(float2(-INFINITY), q2, col + 16u < lim);
+                    q3 = select(float2(-INFINITY), q3, col + 24u < lim);
+                }
+                float2 rm2 = max(max(q0, q1), max(q2, q3));
+                float rmax = max(rm2.x, rm2.y);
+                rmax = max(rmax, simd_shuffle_xor(rmax, 1u));
+                rmax = max(rmax, simd_shuffle_xor(rmax, 8u));
+                float m_new = max(m_cur, rmax);
+                float safe = (m_new == -INFINITY) ? 0.0f : m_new;
+                float alpha = (m_cur == -INFINITY) ? 0.0f : exp2(m_cur - safe);
+                float2 w0 = exp2(q0 - safe), w1 = exp2(q1 - safe);
+                float2 w2 = exp2(q2 - safe), w3 = exp2(q3 - safe);
+                float2 ws2 = (w0 + w1) + (w2 + w3);
+                float psum = ws2.x + ws2.y;
+                psum += simd_shuffle_xor(psum, 1u);
+                psum += simd_shuffle_xor(psum, 8u);
+                l_cur = l_cur * alpha + psum;
+                m_cur = m_new;
+
+                if (lc == 0u) my_diag[lr * 9u] = alpha;
+                threadgroup half *prow = p_warp + lr * 36u + lc;
+                *(threadgroup half2 *)(prow + 0u) = half2(w0);
+                *(threadgroup half2 *)(prow + 8u) = half2(w1);
+                *(threadgroup half2 *)(prow + 16u) = half2(w2);
+                *(threadgroup half2 *)(prow + 24u) = half2(w3);
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                am_pf64_pv<DTILES, STRIDE>(alpha, my_diag, p_warp, vs, o);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        if (my_lim > 0u) {
+        if (to_s[my_row] > 0u) {
             float inv = (l_cur > 0.0f) ? (1.0f / l_cur) : 0.0f;
-            am_store_o<DTILES>(out + (ulong(q0 + my_row) * heads + head) * D, col0 + lc, o, inv);
+            am_store_o<DTILES>(c.out + (ulong(q0 + my_row) * c.heads + head) * D, lc, o, inv);
         }
         if (pass + 1u < max_passes) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -924,16 +934,17 @@ AM_DEC_MULTI_ENTRY(am_dec_m256_f16, AM_F16)
 AM_DEC_MULTI_ENTRY(am_dec_m256_fp8, AM_FP8)
 AM_DEC_MULTI_ENTRY(am_dec_m256_nvfp4, AM_NVFP4)
 
-#define AM_PF32_ENTRY(NAME, D, FMT)                                                          \
+#define AM_PF64_ENTRY(NAME, D, FMT)                                                          \
     kernel void NAME(AM_DEC_ARGS) {                                                          \
         (void)splits; (void)seqs;                                                            \
-        threadgroup half kvs[AM_BK * (D + 8u)], ps[32u * 36u];                               \
-        threadgroup float m_half[64u], l_half[64u], diag_s[256u];                            \
-        threadgroup uint to_s[32u], slot_s[32u];                                             \
-        am_pf32_body<D, FMT>(                                                                \
-            q, k_buf, v_buf, slots, positions, page_table, out, scale, rows, keys, heads,    \
-            kv_heads, kept_mode, kept_param, page_shift, page_mask, tg.x, tid, kvs, ps,      \
-            m_half, l_half, diag_s, to_s, slot_s);                                           \
+        threadgroup half kv[2u * AM_BK * (D + 8u)], ps[64u * 36u];                           \
+        threadgroup float diag_s[AM_WARPS * 64u];                                            \
+        threadgroup uint to_s[64u], slot_s[64u];                                             \
+        AmPfCtx ctx = {                                                                      \
+            q, k_buf, v_buf, slots, positions, page_table, out, scale * AM_LOG2E,            \
+            rows, keys, heads, kv_heads, kept_mode, kept_param, page_shift, page_mask        \
+        };                                                                                   \
+        am_pf64_body<D, FMT>(ctx, tg.x, tid, kv, ps, diag_s, to_s, slot_s);                  \
     }
 
 #define AM_PF_ENTRY(NAME, D, FMT)                                                            \
@@ -953,6 +964,6 @@ AM_DEC_MULTI_ENTRY(am_dec_m256_nvfp4, AM_NVFP4)
     MACRO(am_pf_##D##_fp8, D##u, AM_FP8) \
     MACRO(am_pf_##D##_nvfp4, D##u, AM_NVFP4)
 
-AM_PF_DIM(AM_PF32_ENTRY, 64)
-AM_PF_DIM(AM_PF32_ENTRY, 128)
+AM_PF_DIM(AM_PF64_ENTRY, 64)
+AM_PF_DIM(AM_PF64_ENTRY, 128)
 AM_PF_DIM(AM_PF_ENTRY, 256)

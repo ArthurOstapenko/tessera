@@ -18,7 +18,7 @@ tessera_registry::knob_table! {
 
 const THREADS: usize = 256;
 const BQ: usize = 16;
-const BQ32: usize = 32;
+const BQ64: usize = 64;
 const BK: usize = 32;
 const LACKS: &[Backend] = Backend::Metal.others();
 const SOURCE: &str = include_str!("attn_metal.metal");
@@ -34,7 +34,7 @@ pub(crate) fn native_bf16(arch: &str) -> bool {
 }
 
 fn pf_bq(width: usize) -> usize {
-    if width <= 128 { BQ32 } else { BQ }
+    if width <= 128 { BQ64 } else { BQ }
 }
 
 const KV_FORMS: [&str; 5] = ["f32", "bf16", "f16", "fp8", "nvfp4_g16"];
@@ -159,7 +159,7 @@ pub(crate) fn kept_params(
 fn pf_smem(width: usize) -> usize {
     let stride = width + 8;
     if width <= 128 {
-        (BK * stride + BQ32 * 36) * 2 + (64 + 64 + 256 + BQ32 * 2) * 4
+        (2 * BK * stride + BQ64 * 36) * 2 + (8 * 64 + BQ64 * 2) * 4
     } else {
         (BQ * stride + BK * stride) * 2 + BQ * 36 * 6 + BQ * 16 + 128 * 4
     }
