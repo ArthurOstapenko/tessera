@@ -100,9 +100,10 @@ jobs:
     # and stickler lint plus style checks in one pass.
     needs: changes
     if: needs.changes.outputs.reuse != 'true'
-    # The org's build-pool runners for this org's branches (small tier: stickler peaks
-    # at ~1.5 GiB, under 1 CPU). A fork's code runs on a hosted runner instead.
-    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && fromJSON('["cpu","x64","sm"]') || 'ubuntu-slim' }}
+    # The org's build-pool runners for this org's branches (medium tier: stickler
+    # occasionally exceeds the sm pod memory limit and gets OOM-killed). A fork's
+    # code runs on a hosted runner instead.
+    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && fromJSON('["cpu","x64","md"]') || 'ubuntu-latest' }}
     permissions:
       contents: read
       actions: write
