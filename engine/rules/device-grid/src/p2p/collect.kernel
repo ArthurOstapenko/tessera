@@ -668,10 +668,138 @@ P2P_FN void gather_rows_body(
     }
 }
 
+P2P_FN void gather_copy(
+    ulong src_addr, ulong dst_addr, uint rk_w, uint cols, uint r_cnt,
+    bool is_me, bool io_bf16, uint first, uint stride) {
+    if (io_bf16) {
+        if ((rk_w & 7u) == 0u && (cols & 7u) == 0u
+            && (dst_addr & (ulong)15) == (ulong)0 && (src_addr & (ulong)15) == (ulong)0) {
+            uint q_w = rk_w >> 3;
+            uint q_tot = r_cnt * q_w;
+            for (uint q = first; q < q_tot; q += stride) {
+                uint row = q / q_w;
+                uint c8 = q % q_w;
+                uint idx = row * q_w + c8;
+                uint4 v = is_me
+                    ? P2P_CAST(P2P_GLOBAL const uint4*, src_addr)[idx]
+                    : load_u4_at(src_addr, idx);
+                P2P_CAST(P2P_GLOBAL uint4*, dst_addr)[(ulong)row * (cols >> 3) + c8] = v;
+            }
+            return;
+        }
+        bool vec4 = (rk_w & 3u) == 0u && (cols & 3u) == 0u
+                    && io_aligned(dst_addr, true) && io_aligned(src_addr, true);
+        if (vec4) {
+            uint q_w = rk_w >> 2;
+            uint q_tot = r_cnt * q_w;
+            for (uint q = first; q < q_tot; q += stride) {
+                uint row = q / q_w;
+                uint c4 = q % q_w;
+                uint idx = row * q_w + c4;
+                uint2 v = is_me
+                    ? P2P_CAST(P2P_GLOBAL const uint2*, src_addr)[idx]
+                    : load_fresh_u2_at(src_addr, idx);
+                P2P_CAST(P2P_GLOBAL uint2*, dst_addr)[(ulong)row * (cols >> 2) + c4] = v;
+            }
+            return;
+        }
+        uint e_tot = r_cnt * rk_w;
+        uint base = e_tot & ~3u;
+        P2P_GLOBAL ushort* dst_u16 = P2P_CAST(P2P_GLOBAL ushort*, dst_addr);
+        P2P_GLOBAL const ushort* src_u16 = P2P_CAST(P2P_GLOBAL const ushort*, src_addr);
+        P2P_GLOBAL const float* tail_p = P2P_CAST(P2P_GLOBAL const float*, src_addr + (ulong)base * 2ul);
+        for (uint e = first; e < e_tot; e += stride) {
+            uint row = e / rk_w;
+            uint c = e % rk_w;
+            ushort h = is_me
+                ? src_u16[e]
+                : (e < base ? load_fresh_u16(src_u16 + e)
+                            : to_bf16_u16(load_fresh_f32(tail_p + (e - base))));
+            dst_u16[(ulong)row * cols + c] = h;
+        }
+        return;
+    }
+    P2P_GLOBAL const float* src = P2P_CAST(P2P_GLOBAL const float*, src_addr);
+    P2P_GLOBAL float* dst_base = P2P_CAST(P2P_GLOBAL float*, dst_addr);
+    bool vec4 = (rk_w & 3u) == 0u && (cols & 3u) == 0u
+                && (dst_addr & (ulong)15) == (ulong)0
+                && (src_addr & (ulong)15) == (ulong)0;
+    if (vec4) {
+        uint q_w = rk_w >> 2;
+        uint q_tot = r_cnt * q_w;
+        for (uint q = first; q < q_tot; q += stride) {
+            uint row = q / q_w;
+            uint c4 = (q % q_w) << 2;
+            P2P_GLOBAL const float* sp = src + (ulong)row * rk_w + c4;
+            float4 v = is_me ? *P2P_CAST(P2P_GLOBAL const float4*, sp) : load_fresh_f4(sp);
+            *P2P_CAST(P2P_GLOBAL float4*, dst_base + (ulong)row * cols + c4) = v;
+        }
+    } else {
+        uint e_tot = r_cnt * rk_w;
+        for (uint e = first; e < e_tot; e += stride) {
+            uint row = e / rk_w;
+            uint c = e % rk_w;
+            dst_base[(ulong)row * cols + c] = is_me ? src[e] : load_fresh_f32(src + e);
+        }
+    }
+}
+
+#ifdef P2P_CPP
+template <Wire W>
+TESSERA_FN bool gather_push(const u64* areas, u32* counters, u32* ci, u64 mine, u64 seq, u32 me,
+                            u32 nr, bool pow2, u64 src_chunk, u64 to_ptr, u32 r0, u32 r_cnt,
+                            u32 local_w, u32 cols, u32 my_off, u32 blocks, bool io_bf16,
+                            u32 first, u32 stride, u64 deadline, u32* fault, int* stop,
+                            prim::Timing* tm) {
+    u32 n = r_cnt * local_w;
+    bool al_src = io_aligned(src_chunk, io_bf16);
+    u32 vec4s, lo4, hi4;
+    chunk_slice<W>(n, blocks, &vec4s, &lo4, &hi4);
+    u64 my_meta = u64(local_w) | (u64(my_off) << 32);
+    if (!spin_all_peers<false>(mine, seq, me, nr, seq - 2ull, deadline, fault, stop)) return false;
+    for (u32 k = nr - 1u; k >= 1u; k--) {
+        u32 dst_r = peer_of(me, k, nr, pow2);
+        write_slice<W>(areas[dst_r], seq, me, nr, src_chunk, n, lo4, hi4, al_src, io_bf16);
+        if (k > 1u) local_grid_barrier(ci + 2u + k, barrier_gen(counters, seq, k), seq);
+    }
+    if (last_cta<true>(ci + 0) && prim::leader_thread()) {
+        for (u32 k = nr - 1u; k >= 1u; k--) {
+            u32 dst_r = peer_of(me, k, nr, pow2);
+            prim::store_release_sys(size_of(areas[dst_r], seq, me, nr), my_meta);
+            prim::store_release_sys(tail_of(areas[dst_r], seq, me, nr), seq);
+        }
+    }
+    gather_copy(src_chunk, io_off(to_ptr, u64(r0) * cols + my_off, io_bf16), local_w, cols, r_cnt,
+                true, io_bf16, first, stride);
+    u32 done = 1u << me;
+    u32 full = (1u << nr) - 1u;
+    bool first_rx = true;
+    while (done != full) {
+        u32 mask = 0u;
+        if (!wait_any_peers<false>(mine, seq, nr, done, false, deadline, fault, stop, mask))
+            return false;
+        if (first_rx && prim::leader()) prim::timing_mark(tm);
+        first_rx = false;
+        done |= mask;
+        for (u32 r = 0u; r < nr; r++) {
+            if (mask & (1u << r)) {
+                u64 pmeta = prim::load_acquire_sys(size_of(mine, seq, r, nr));
+                u32 rk_w = u32(pmeta);
+                u32 roff = u32(pmeta >> 32);
+                gather_copy(mine + slot_off(seq, r, nr),
+                            io_off(to_ptr, u64(r0) * cols + roff, io_bf16), rk_w, cols, r_cnt,
+                            false, io_bf16, first, stride);
+            }
+        }
+    }
+    return true;
+}
+#endif
+
 P2P_FN void gather_body(
     P2P_GLOBAL const ulong* areas, P2P_GLOBAL uint* counters, P2P_GLOBAL uint* fault,
     P2P_GLOBAL ulong* seq_ptr, ulong from_ptr, ulong to_ptr, uint part, uint total,
-    uint rows, uint nr, uint me, uint sched, ulong timeout_ticks P2P_BODY_PARAMS) {
+    uint rows, uint my_off, uint nr, uint me, uint sched, ulong timeout_ticks P2P_BODY_PARAMS) {
     ulong seq = (ulong)0;
     P2P_BEGIN(fault, seq_ptr, timeout_ticks, seq)
 
@@ -691,85 +819,33 @@ P2P_FN void gather_body(
 
     for (uint r0 = 0u; r0 < rows; r0 += step_rows, seq++) {
         uint r_cnt = min(step_rows, rows - r0);
-        uint n = r_cnt * local_w;
         ulong src_chunk = io_off(from_ptr, (ulong)r0 * local_w, io_bf16);
         P2P_GLOBAL uint* ci = counters + (uint)(seq & (RING - 1u)) * CNT_STRIDE;
 #ifdef P2P_CPP
         bool ok = io_bf16
-            ? gather_step<WIRE_BF16>(areas, ci, mine, seq, me, nr, sched, pow2, src_chunk, n,
-                                     blocks, (ulong)local_w, true, deadline, fault, stop, tm)
-            : gather_step<WIRE_F32>(areas, ci, mine, seq, me, nr, sched, pow2, src_chunk, n,
-                                    blocks, (ulong)local_w, false, deadline, fault, stop, tm);
+            ? gather_push<WIRE_BF16>(areas, counters, ci, mine, seq, me, nr, pow2, src_chunk,
+                                     to_ptr, r0, r_cnt, local_w, cols, my_off, blocks, true, first,
+                                     stride, deadline, fault, stop, tm)
+            : gather_push<WIRE_F32>(areas, counters, ci, mine, seq, me, nr, pow2, src_chunk,
+                                    to_ptr, r0, r_cnt, local_w, cols, my_off, blocks, false, first,
+                                    stride, deadline, fault, stop, tm);
+        if (!ok) return;
 #else
+        (void)my_off;
+        uint n = r_cnt * local_w;
         bool ok = gather_step(areas, ci, mine, seq, me, nr, sched, pow2, src_chunk, n, blocks,
                               (ulong)local_w, io_bf16, max_spins, fault, stop, sh_last,
                               io_bf16 ? WIRE_BF16 : WIRE_F32);
-#endif
         if (!ok) return;
-
         uint off = 0u;
         for (uint r = 0u; r < nr; r++) {
             uint rk_w = (r == me) ? local_w : (uint)load_acq_sys(size_of(mine, seq, r, nr));
             ulong src_addr = (r == me) ? src_chunk : (mine + slot_off(seq, r, nr));
             ulong dst_addr = io_off(to_ptr, (ulong)r0 * cols + off, io_bf16);
-            if (io_bf16) {
-                bool vec4 = (rk_w & 3u) == 0u && (cols & 3u) == 0u
-                            && io_aligned(dst_addr, true) && io_aligned(src_addr, true);
-                if (vec4) {
-                    uint q_w = rk_w >> 2;
-                    uint q_tot = r_cnt * q_w;
-                    for (uint q = first; q < q_tot; q += stride) {
-                        uint row = q / q_w;
-                        uint c4 = q % q_w;
-                        uint idx = row * q_w + c4;
-                        uint2 v = (r == me)
-                            ? P2P_CAST(P2P_GLOBAL const uint2*, src_addr)[idx]
-                            : load_fresh_u2_at(src_addr, idx);
-                        P2P_CAST(P2P_GLOBAL uint2*, dst_addr)[(ulong)row * (cols >> 2) + c4] = v;
-                    }
-                } else {
-                    uint e_tot = r_cnt * rk_w;
-                    uint base = e_tot & ~3u;
-                    P2P_GLOBAL ushort* dst_u16 = P2P_CAST(P2P_GLOBAL ushort*, dst_addr);
-                    P2P_GLOBAL const ushort* src_u16 = P2P_CAST(P2P_GLOBAL const ushort*, src_addr);
-                    P2P_GLOBAL const float* tail_p = P2P_CAST(P2P_GLOBAL const float*, src_addr + (ulong)base * 2ul);
-                    for (uint e = first; e < e_tot; e += stride) {
-                        uint row = e / rk_w;
-                        uint c = e % rk_w;
-                        ushort h = (r == me)
-                            ? src_u16[e]
-                            : (e < base ? load_fresh_u16(src_u16 + e)
-                                        : to_bf16_u16(load_fresh_f32(tail_p + (e - base))));
-                        dst_u16[(ulong)row * cols + c] = h;
-                    }
-                }
-            } else {
-                P2P_GLOBAL const float* src = P2P_CAST(P2P_GLOBAL const float*, src_addr);
-                P2P_GLOBAL float* dst_base = P2P_CAST(P2P_GLOBAL float*, dst_addr);
-                bool vec4 = (rk_w & 3u) == 0u && (cols & 3u) == 0u
-                            && (dst_addr & (ulong)15) == (ulong)0
-                            && (src_addr & (ulong)15) == (ulong)0;
-                if (vec4) {
-                    uint q_w = rk_w >> 2;
-                    uint q_tot = r_cnt * q_w;
-                    for (uint q = first; q < q_tot; q += stride) {
-                        uint row = q / q_w;
-                        uint c4 = (q % q_w) << 2;
-                        P2P_GLOBAL const float* sp = src + (ulong)row * rk_w + c4;
-                        float4 v = (r == me) ? *P2P_CAST(P2P_GLOBAL const float4*, sp) : load_fresh_f4(sp);
-                        *P2P_CAST(P2P_GLOBAL float4*, dst_base + (ulong)row * cols + c4) = v;
-                    }
-                } else {
-                    uint e_tot = r_cnt * rk_w;
-                    for (uint e = first; e < e_tot; e += stride) {
-                        uint row = e / rk_w;
-                        uint c = e % rk_w;
-                        dst_base[(ulong)row * cols + c] = (r == me) ? src[e] : load_fresh_f32(src + e);
-                    }
-                }
-            }
+            gather_copy(src_addr, dst_addr, rk_w, cols, r_cnt, r == me, io_bf16, first, stride);
             off += rk_w;
         }
+#endif
         finish_chunk(areas, ci, seq_ptr, seq, me, nr, r0 + step_rows >= rows P2P_LAST_ARG);
     }
 }
@@ -802,10 +878,10 @@ P2P_FN void gather_body(
 
 extern "C" __global__ P2P_BOUNDS void tessera_p2p_gather(
     const u64* areas, u32* counters, u32* fault, u64* seq_ptr, u64 from_ptr, u64 to_ptr, u32 part,
-    u32 total, u32 rows, u32 nr, u32 me, u32 sched, u64 timeout_ticks) {
+    u32 total, u32 rows, u32 my_off, u32 nr, u32 me, u32 sched, u64 timeout_ticks) {
     TESSERA_PDL_WAIT();
-    p2p::gather_body(areas, counters, fault, seq_ptr, from_ptr, to_ptr, part, total, rows, nr, me,
-                     sched, timeout_ticks);
+    p2p::gather_body(areas, counters, fault, seq_ptr, from_ptr, to_ptr, part, total, rows, my_off,
+                     nr, me, sched, timeout_ticks);
 }
 #else
 #define P2P_SUM_ENTRY(NAME, WIRE)                                                                 \
@@ -835,12 +911,12 @@ extern "C" __global__ P2P_BOUNDS void tessera_p2p_gather(
 __kernel void tessera_p2p_gather(
     __global const ulong* areas, __global uint* counters, __global uint* fault,
     __global ulong* seq_ptr, ulong from_ptr, ulong to_ptr, uint part, uint total, uint rows,
-    uint nr, uint me, uint sched, ulong timeout_ticks) {
+    uint my_off, uint nr, uint me, uint sched, ulong timeout_ticks) {
     __local int stop;
     __local int sh_last;
     __local ulong sh_seq;
-    gather_body(areas, counters, fault, seq_ptr, from_ptr, to_ptr, part, total, rows, nr, me,
-                sched, timeout_ticks, &stop, &sh_last, &sh_seq);
+    gather_body(areas, counters, fault, seq_ptr, from_ptr, to_ptr, part, total, rows, my_off, nr,
+                me, sched, timeout_ticks, &stop, &sh_last, &sh_seq);
 }
 #endif
 

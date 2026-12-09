@@ -635,15 +635,22 @@ where
         &mut self,
         from: u64,
         to: u64,
-        part: u32,
-        total: u32,
-        rows: u32,
+        shape: (u32, u32, u32, u32),
         bf16: bool,
     ) -> Result<(), Error> {
-        let bytes = total as usize * if bf16 { 2 } else { 4 };
-        let (sched, grid, mut args) = self.prepare(bytes, bytes, from, to, None)?;
+        let (part, total, rows, my_off) = shape;
+        let elem_bytes = if bf16 { 2 } else { 4 };
+        let part_bytes = part as usize * elem_bytes;
+        let total_bytes = total as usize * elem_bytes;
+        let grid_hint = if total_bytes >= COLLECT_GRID_BYTES {
+            self.collect_grid
+        } else {
+            self.large_grid
+        };
+        let (sched, grid, mut args) =
+            self.prepare(part_bytes, part_bytes, from, to, Some(grid_hint))?;
         let sched = if bf16 { sched | SCHED_IO_BF16 } else { sched };
-        args.u32(part).u32(total).u32(rows);
+        args.u32(part).u32(total).u32(rows).u32(my_off);
         self.finish_launch(&self.gather_kernel, sched, grid, args)
     }
 
@@ -709,11 +716,10 @@ where
         &mut self,
         from: u64,
         to: u64,
-        part: usize,
-        total: usize,
-        rows: usize,
+        shape: (usize, usize, usize, usize),
         bf16: bool,
     ) -> Result<bool, tessera_run::Error> {
+        let (part, total, rows, my_off) = shape;
         self.check_alive()?;
         let max_cols = if bf16 { H16_MAX_FLOATS } else { MAX_FLOATS };
         let fits = rows > 0
@@ -721,18 +727,20 @@ where
             && total > 0
             && part.is_multiple_of(rows)
             && total.is_multiple_of(rows)
-            && total / rows <= max_cols;
+            && total / rows <= max_cols
+            && my_off <= total / rows - part / rows;
         if !fits {
             return Ok(false);
         }
-        let (Ok(part), Ok(total), Ok(rows)) = (
+        let (Ok(part), Ok(total), Ok(rows), Ok(my_off)) = (
             u32::try_from(part),
             u32::try_from(total),
             u32::try_from(rows),
+            u32::try_from(my_off),
         ) else {
             return Ok(false);
         };
-        self.launch_gather(from, to, part, total, rows, bf16)
+        self.launch_gather(from, to, (part, total, rows, my_off), bf16)
             .map_err(|e| tessera_run::Error::Sums(Box::new(e)))?;
         Ok(true)
     }
@@ -847,11 +855,25 @@ where
         total: usize,
         rows: usize,
     ) -> Result<bool, tessera_run::Error> {
-        self.gather_typed(from, to, part, total, rows, false)
+        if rows == 0 || !part.is_multiple_of(rows) || part * self.ranks as usize != total {
+            return Ok(false);
+        }
+        let my_off = self.rank as usize * (part / rows);
+        self.gather_typed(from, to, (part, total, rows, my_off), false)
     }
 
     fn gather_parts(&mut self, op: tessera_run::GatherOp<'_>) -> Result<bool, tessera_run::Error> {
-        self.gather_typed(op.from, op.to, op.part, op.total, op.rows, op.bf16)
+        let rank = self.rank as usize;
+        if op.widths.len() != self.ranks as usize || op.widths[rank] * op.rows != op.part {
+            return Ok(false);
+        }
+        let my_off: usize = op.widths[..rank].iter().sum();
+        self.gather_typed(
+            op.from,
+            op.to,
+            (op.part, op.total, op.rows, my_off),
+            op.bf16,
+        )
     }
 
     fn gather_bf16(
@@ -862,7 +884,11 @@ where
         total: usize,
         rows: usize,
     ) -> Result<bool, tessera_run::Error> {
-        self.gather_typed(from, to, part, total, rows, true)
+        if rows == 0 || !part.is_multiple_of(rows) || part * self.ranks as usize != total {
+            return Ok(false);
+        }
+        let my_off = self.rank as usize * (part / rows);
+        self.gather_typed(from, to, (part, total, rows, my_off), true)
     }
 
     fn reduce_scatter(&mut self, op: tessera_run::SliceOp) -> Result<bool, tessera_run::Error> {

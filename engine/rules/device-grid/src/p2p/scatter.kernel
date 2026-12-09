@@ -51,6 +51,7 @@ TESSERA_FN bool wait_any_peers(u64 mine, u64 seq, u32 nr, u32 done, bool coalesc
                                u32* fault, int* stop, u32& out_mask) {
     __shared__ u32 batch;
     u32 full = (1u << nr) - 1u;
+    prim::block_sync();
     if (prim::leader_thread()) {
         u32 m = 0u;
         for (u32 spin = 1u; m == 0u; spin++) {
