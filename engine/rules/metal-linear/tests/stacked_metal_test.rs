@@ -1,16 +1,17 @@
 //! Parity tests for native Metal stacked block matmul kernels.
 
+mod common;
+
 use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_metal_linear as _;
 
+use common::*;
 use tessera_graph::DimName::{Heads, Hidden, Rows};
 use tessera_graph::{DType, Dim, DimExpr, Graph, PathSeg, TensorType};
-use tessera_interp::{Tensor, run};
+use tessera_interp::run;
 use tessera_lower::form::{BF16_FORM as B, F32_FORM as F, FP8_FORM as P, Load as Stored};
-use tessera_lower::{Backend, Compute, Device, Pins, Settings, lower};
-use tessera_run::open;
-use tessera_run_device::testing::runs;
+use tessera_lower::{Compute, Device, Pins, lower};
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 use tessera_trace::{EntryKind, Model, Port, Role};
 
@@ -27,15 +28,6 @@ type Case = (
     &'static dyn Stored,
     f32,
 );
-
-fn metal_settings() -> Option<Settings> {
-    runs().into_iter().find(|s| s.gpu() == Some(Backend::Metal))
-}
-
-fn draw(shape: Vec<usize>, noise: &mut Noise) -> Tensor {
-    let data = (0..shape.iter().product()).map(|_| noise.draw()).collect();
-    Tensor::f32(shape, data)
-}
 
 fn stacked_graph(d: [u64; 6], mode: u8) -> Graph {
     let [batches, block_rows, width, start, len, extra_k] = d;
@@ -107,7 +99,7 @@ fn stacked_graph(d: [u64; 6], mode: u8) -> Graph {
 }
 
 fn check_cases(cases: &[Case], seed: u64, exact_single: bool, bf16_compute: bool) {
-    let Some(settings) = metal_settings() else {
+    let Some(settings) = metal() else {
         return;
     };
     let mut draws = Noise(seed);
@@ -116,31 +108,15 @@ fn check_cases(cases: &[Case], seed: u64, exact_single: bool, bf16_compute: bool
         let (swapped, in_swap) = (mode & 1 != 0, mode & 2 != 0);
         let g = stacked_graph(d, mode);
         let k = if swapped { len } else { width };
-        let w_raw = draw(
-            vec![(batches * block_rows) as usize, width as usize],
-            &mut draws,
-        );
-        let w_ref = Tensor::f32(
-            w_raw.shape.clone(),
-            w_form.roundtrip(w_raw.floats().unwrap()),
-        );
+        let w_shape = vec![(batches * block_rows) as usize, width as usize];
+        let w_ref = [rounded(w_form, &noise(w_shape, &mut draws))];
         let x_shape = if in_swap {
             vec![rows, batches as usize, (k + extra_k) as usize]
         } else {
             vec![batches as usize, rows, (k + extra_k) as usize]
         };
-        let x_raw = draw(x_shape, &mut draws);
-        let x_ref = Tensor::f32(
-            x_raw.shape.clone(),
-            act_form.roundtrip(x_raw.floats().unwrap()),
-        );
-        let want = run(
-            &g,
-            std::slice::from_ref(&w_ref),
-            0,
-            std::slice::from_ref(&x_ref),
-        )
-        .unwrap();
+        let x_ref = [rounded(act_form, &noise(x_shape, &mut draws))];
+        let want = run(&g, &w_ref, 0, &x_ref).unwrap();
 
         let mut pins = Pins::all(w_form);
         if act_form.name() != "f32" {
@@ -151,7 +127,7 @@ fn check_cases(cases: &[Case], seed: u64, exact_single: bool, bf16_compute: bool
             device = device.with_compute(Compute::Bf16);
         }
         let plan = lower(&g, 0, &[(Rows, rows as u64)], &device).unwrap();
-        let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+        let names = names(&plan);
         let expected = w_form.suffixed(if swapped {
             "stacked_metal_t"
         } else {
@@ -163,9 +139,7 @@ fn check_cases(cases: &[Case], seed: u64, exact_single: bool, bf16_compute: bool
             assert!(names.contains(&expected), "want {expected} in {names:?}");
         }
 
-        let mut runner = open(plan, &settings).unwrap();
-        runner.load(0, w_ref.view()).unwrap();
-        let got = runner.run(&[x_ref.view()]).unwrap().remove(0);
+        let got = run_floats(plan, &settings, &w_ref, &x_ref);
         let (got_f, want_f) = (got.floats().unwrap(), want[0].floats().unwrap());
         let scale = want_f.iter().fold(1.0f32, |m, v| m.max(v.abs()));
         let rel = max_abs_diff(got_f, want_f) / scale;

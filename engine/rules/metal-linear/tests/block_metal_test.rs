@@ -1,62 +1,68 @@
 //! Verifies native Metal block-quantized decode against CPU reference.
 
+mod common;
+
 use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_metal_linear as _;
 
-use tessera_gpukit::platform::{Asked, Platform};
-use tessera_graph::Dim;
+use common::*;
 use tessera_graph::DimName::Rows;
+use tessera_graph::{Dim, Graph};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::named;
-use tessera_lower::{Backend, Device, Knobs, Pick, Pins, Shape, Source, lower};
-use tessera_run::open;
-use tessera_run_device::testing::{host, runs};
+use tessera_lower::{Device, Pins, Plan, Settings, Shape, Source, lower};
+use tessera_run_device::testing::host;
 use tessera_testkit::{Noise, cosine_f32, graphs, max_abs_diff};
 
+/// `k` inputs to `n` outputs, at most `max_rows` rows.
+fn linear(max_rows: u64, k: u64, n: u64) -> Graph {
+    graphs::linear(&[Dim::bounded(Rows, max_rows)], k, n)
+}
+
+/// Runs `plan` against the CPU on `form`-rounded weights.
+fn matches_cpu(
+    settings: &Settings,
+    plan: Plan,
+    g: &Graph,
+    weights: &[Tensor],
+    x: Tensor,
+    case: &str,
+) {
+    let want = run(g, weights, 0, std::slice::from_ref(&x)).unwrap();
+    let got = run_floats(plan, settings, weights, &[x]);
+    let (got, want) = (got.floats().unwrap(), want[0].floats().unwrap());
+    assert!(got.iter().all(|v| v.is_finite()), "non-finite {case}");
+    assert!(want.iter().all(|v| v.is_finite()));
+    let off = max_abs_diff(got, want);
+    let cos = cosine_f32(got, want);
+    assert!(off < 2e-3 && cos > 0.99999, "{case}: off={off:e} cos={cos}");
+}
+
 fn check_cases(seed: u64, cases: &[(u64, u64)], rows: &[usize], split: bool) {
-    let Some(settings) = runs()
-        .into_iter()
-        .find(|s| matches!(s.backend, Pick::Gpu(Backend::Metal)))
-    else {
+    let Some(settings) = metal() else {
         return;
     };
     let mut draws = Noise(seed);
-    let fill = |shape: Vec<usize>, d: &mut Noise| {
-        let len: usize = shape.iter().product();
-        Tensor::f32(shape, (0..len).map(|_| d.draw()).collect())
-    };
     for &(k, n) in cases {
-        let g = graphs::linear(&[Dim::bounded(Rows, 16)], k, n);
-        let w = fill(vec![n as usize, k as usize], &mut draws);
+        let g = linear(16, k, n);
+        let w = noise(vec![n as usize, k as usize], &mut draws);
         for name in ["mxfp8", "q8_0", "int4_g32", "q4_0"] {
             let form = named(name).unwrap();
-            let rounded = form.roundtrip(w.floats().unwrap());
-            let weights = [Tensor::f32(w.shape.clone(), rounded)];
+            let weights = [rounded(form, &w)];
             for &m in rows {
-                let x = fill(vec![m, k as usize], &mut draws);
-                let want = run(&g, &weights, 0, std::slice::from_ref(&x)).unwrap();
+                let x = noise(vec![m, k as usize], &mut draws);
                 let device = Device::guess(&settings)
                     .favoring("block_metal")
                     .pinned(Pins::all(form));
                 let plan = lower(&g, 0, &[(Rows, m as u64)], &device).unwrap();
-                let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
-                let expected: Vec<&str> = if split {
-                    vec![form.suffixed("block_metal"), "block_metal_reduce"]
-                } else {
-                    vec![form.suffixed("block_metal")]
-                };
-                assert_eq!(names, expected, "m={m} {name} {k}x{n}");
-                let mut runner = open(plan, &settings).unwrap();
-                runner.load(0, weights[0].view()).unwrap();
-                let got = runner.run(&[x.view()]).unwrap().remove(0);
-                let (got, want) = (got.floats().unwrap(), want[0].floats().unwrap());
-                let off = max_abs_diff(got, want);
-                let cos = cosine_f32(got, want);
-                assert!(
-                    off < 2e-3 && cos > 0.99999,
-                    "{name} {m}x{k}->{n}: off={off:e} cos={cos}"
-                );
+                let mut expected = vec![form.suffixed("block_metal")];
+                if split {
+                    expected.push("block_metal_reduce");
+                }
+                assert_eq!(names(&plan), expected, "m={m} {name} {k}x{n}");
+                let case = format!("{name} {m}x{k}->{n}");
+                matches_cpu(&settings, plan, &g, &weights, x, &case);
             }
         }
     }
@@ -80,18 +86,6 @@ fn split_k_matches() {
 
 #[test]
 fn split_k_select() {
-    let apple = Platform::new(Asked {
-        backend: "metal",
-        arch: "apple9".into(),
-        name: "apple9".into(),
-        driver: String::new(),
-        limits: tessera_gpukit::Limits::assumed(),
-        units: 0,
-        bandwidth: 0.0,
-        integrated: true,
-        memory: 0,
-    });
-    let form = named("int4_g32").unwrap();
     let cases = [
         (1u64, 576u64, 2304u64, 1usize),
         (4, 576, 2304, 1),
@@ -106,13 +100,14 @@ fn split_k_select() {
         (8, 6912, 2304, 1),
     ];
     for (m, n, k, want_splits) in cases {
-        let g = graphs::linear(&[Dim::bounded(Rows, 16)], k, n);
-        let dev = Device::guess(&host())
-            .on(apple.clone())
-            .favoring("block_metal")
-            .pinned(Pins::all(form));
-        let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
-        let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+        let plan = lower(
+            &linear(16, k, n),
+            0,
+            &[(Rows, m)],
+            &metal_dev("apple9", &[]),
+        )
+        .unwrap();
+        let names = names(&plan);
         if want_splits > 1 {
             assert_eq!(
                 names,
@@ -132,26 +127,13 @@ fn split_k_select() {
 }
 
 fn metal_dev(arch: &str, specs: &[&str]) -> Device {
-    let apple = Platform::new(Asked {
-        backend: "metal",
-        arch: arch.into(),
-        name: arch.into(),
-        driver: String::new(),
-        limits: tessera_gpukit::Limits::assumed(),
-        units: 0,
-        bandwidth: 0.0,
-        integrated: true,
-        memory: 0,
-    });
-    let mut knobs = Knobs::default();
-    for spec in specs {
-        knobs.parse(spec).unwrap();
-    }
     let mut dev = Device::guess(&host())
-        .on(apple)
+        .on(asked("metal", arch))
         .favoring("block_metal")
         .pinned(Pins::all(named("int4_g32").unwrap()));
-    dev.knobs = knobs;
+    for spec in specs {
+        dev.knobs.parse(spec).unwrap();
+    }
     dev
 }
 
@@ -162,8 +144,7 @@ fn first_launch(
     arch: &str,
     specs: &[&str],
 ) -> (&'static str, usize, usize) {
-    let g = graphs::linear(&[Dim::bounded(Rows, 16)], k, n);
-    let plan = lower(&g, 0, &[(Rows, m)], &metal_dev(arch, specs)).unwrap();
+    let plan = lower(&linear(16, k, n), 0, &[(Rows, m)], &metal_dev(arch, specs)).unwrap();
     let step = &plan.steps[0];
     let entry = match step.kernel.source() {
         Source::Fixed { entry, .. } => entry,
@@ -238,8 +219,7 @@ fn knobs_scoped_rows_chip() {
         first_launch(1, 1024, 256, "apple8", specs).0,
         "bm_int4_g32_m1_c2"
     );
-    let g =
-        tessera_testkit::freeze_local_rows(graphs::linear(&[Dim::bounded(Rows, 32)], 2304, 576), 8);
+    let g = tessera_testkit::freeze_local_rows(linear(32, 2304, 576), 8);
     for (spec, want) in [
         ("block_metal:splits=3,rows=16,chip=apple9", 3),
         ("block_metal:splits=3,rows=8,chip=apple9", 8),
@@ -255,10 +235,7 @@ fn knobs_scoped_rows_chip() {
 
 #[test]
 fn knobs_tuned_parity() {
-    let Some(settings) = runs()
-        .into_iter()
-        .find(|s| matches!(s.backend, Pick::Gpu(Backend::Metal)))
-    else {
+    let Some(settings) = metal() else {
         return;
     };
     let form = named("int4_g32").unwrap();
@@ -269,30 +246,17 @@ fn knobs_tuned_parity() {
         (5, 2080, 577, "block_metal:splits=4"),
     ];
     for &(m, k, n, spec) in cases {
-        let g = graphs::linear(&[Dim::bounded(Rows, 16)], k, n);
-        let w_raw: Vec<f32> = (0..(n * k) as usize).map(|_| draws.draw()).collect();
-        let w = [Tensor::f32(
-            vec![n as usize, k as usize],
-            form.roundtrip(&w_raw),
+        let g = linear(16, k, n);
+        let w = [rounded(
+            form,
+            &noise(vec![n as usize, k as usize], &mut draws),
         )];
-        let x = Tensor::f32(
-            vec![m, k as usize],
-            (0..m * k as usize).map(|_| draws.draw()).collect(),
-        );
-        let want = run(&g, &w, 0, std::slice::from_ref(&x)).unwrap();
+        let x = noise(vec![m, k as usize], &mut draws);
         let mut dev = Device::guess(&settings)
             .favoring("block_metal")
             .pinned(Pins::all(form));
         dev.knobs.parse(spec).unwrap();
         let plan = lower(&g, 0, &[(Rows, m as u64)], &dev).unwrap();
-        let mut runner = open(plan, &settings).unwrap();
-        runner.load(0, w[0].view()).unwrap();
-        let got = runner.run(&[x.view()]).unwrap().remove(0);
-        let (got_f, want_f) = (got.floats().unwrap(), want[0].floats().unwrap());
-        assert!(got_f.iter().all(|v| v.is_finite()), "non-finite {spec}");
-        assert!(want_f.iter().all(|v| v.is_finite()));
-        let off = max_abs_diff(got_f, want_f);
-        let cos = cosine_f32(got_f, want_f);
-        assert!(off < 2e-3 && cos > 0.99999, "{spec}: off={off:e} cos={cos}");
+        matches_cpu(&settings, plan, &g, &w, x, spec);
     }
 }

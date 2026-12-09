@@ -93,7 +93,7 @@ crate_test_limits = [
     { path = "engine/rules/linear/", max = 25, reason = "Measured 25. Target 10." },
     { path = "engine/rules/metal-attention/", max = 34, reason = "Measured 34. Target 10." },
     { path = "engine/rules/metal-kernels/", max = 32, reason = "Measured 32. Target 10." },
-    { path = "engine/rules/metal-linear/", max = 30, reason = "Measured 30. Target 10." },
+    { path = "engine/rules/metal-linear/", max = 26, reason = "Measured 26. Target 10." },
     { path = "engine/rules/rocm-kernels/", max = 23, reason = "Measured 23. Target 10." },
     { path = "engine/rules/rocm-linear/", max = 24, reason = "Measured 24. Target 10." },
     { path = "engine/rules/rules/", max = 23, reason = "Measured 23. Target 10." },

@@ -1,24 +1,51 @@
 //! Verifies native Metal simdgroup_matrix prefill matmul across supported forms.
 
+mod common;
+
 use tessera_linear as _;
 use tessera_metal_linear as _;
 
+use common::*;
 use tessera_graph::DimName::{Hidden, Rows, Vocab};
-use tessera_graph::{DType, Dim, PathSeg, Port, Role, TensorType};
+use tessera_graph::{DType, Dim, Graph, PathSeg, Port, Role, TensorType};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::named;
-use tessera_lower::{Backend, Device, Limits, Pick, Pins, Platform, Shape, Source, View, lower};
-use tessera_run::open;
-use tessera_run_device::testing::{host, runs};
+use tessera_lower::{Device, Limits, Pins, Platform, Shape, lower};
+use tessera_run_device::testing::host;
 use tessera_testkit::{Noise, max_abs_diff};
 use tessera_trace::{EntryKind, Linear, Model, Weights};
 
+/// One step-entry matmul of `k` inputs to `n` vocab outputs.
+fn vocab(max_rows: u64, k: u64, n: u64) -> Graph {
+    let model = Model::new(vec![
+        Dim::bounded(Rows, max_rows),
+        Dim::fixed(Hidden, k),
+        Dim::fixed(Vocab, n),
+    ]);
+    let [x] = model.entry(
+        EntryKind::Step,
+        [Port {
+            role: Role::Tokens,
+            ty: TensorType::new([Rows, Hidden], DType::F32),
+        }],
+    );
+    let mut path = vec![PathSeg::Field("w".into())];
+    let w_sym = Linear::declare(&model, &mut path, &[Hidden.into(), Vocab.into()]);
+    let out = x.matmul(&w_sym);
+    model.finish([(Role::Logits, &out)])
+}
+
+/// Weights pinned to the form named `name`.
+fn pins(name: &str) -> Pins {
+    Pins {
+        weights: named(name).unwrap(),
+        ..Default::default()
+    }
+}
+
 #[test]
 fn mm_metal_matches() {
-    let Some(settings) = runs()
-        .into_iter()
-        .find(|s| matches!(s.backend, Pick::Gpu(Backend::Metal)))
-    else {
+    let Some(settings) = metal() else {
         return;
     };
     let mut draws = Noise(97);
@@ -39,59 +66,36 @@ fn mm_metal_matches() {
         (71, 73, 37),
     ];
     for &(m, n, k) in &shapes {
-        let model = Model::new(vec![
-            Dim::bounded(Rows, m as u64),
-            Dim::fixed(Hidden, k as u64),
-            Dim::fixed(Vocab, n as u64),
-        ]);
-        let [x] = model.entry(
-            EntryKind::Step,
-            [Port {
-                role: Role::Tokens,
-                ty: TensorType::new([Rows, Hidden], DType::F32),
-            }],
-        );
-        let mut path = vec![PathSeg::Field("w".into())];
-        let w_sym = Linear::declare(&model, &mut path, &[Hidden.into(), Vocab.into()]);
-        let out = x.matmul(&w_sym);
-        let g = model.finish([(Role::Logits, &out)]);
-        let x_t = Tensor::f32(vec![m, k], (0..m * k).map(|_| draws.draw() * 0.5).collect());
-        let w_t = Tensor::f32(vec![n, k], (0..n * k).map(|_| draws.draw() * 0.5).collect());
-        let want = run(
-            &g,
-            std::slice::from_ref(&w_t),
-            0,
-            std::slice::from_ref(&x_t),
-        )
-        .unwrap();
-        let views: Vec<View> = vec![x_t.view()];
+        let g = vocab(m as u64, k as u64, n as u64);
+        let x_t = [Tensor::f32(
+            vec![m, k],
+            (0..m * k).map(|_| draws.draw() * 0.5).collect(),
+        )];
+        let w_t = [Tensor::f32(
+            vec![n, k],
+            (0..n * k).map(|_| draws.draw() * 0.5).collect(),
+        )];
+        let want = run(&g, &w_t, 0, &x_t).unwrap();
         for &(fname, block, min_m, tol) in &forms {
             if m < min_m || (block && !k.is_multiple_of(32)) {
                 continue;
             }
-            let form = named(fname).unwrap();
-            let pins = Pins {
-                weights: form,
-                ..Default::default()
-            };
             let dev_new = Device::guess(&settings)
                 .favoring("mm_metal")
-                .pinned(pins.clone());
+                .pinned(pins(fname));
             let plan_new = lower(&g, 0, &[(Rows, m as u64)], &dev_new).unwrap();
             assert!(
-                plan_new.steps.iter().any(|s| s.kernel.name() == "mm_metal"),
+                names(&plan_new).contains(&"mm_metal"),
                 "expected mm_metal for {fname} {m}x{n}x{k}"
             );
-            let mut r_new = open(plan_new, &settings).unwrap();
-            r_new.load(0, w_t.view()).unwrap();
-            let got = r_new.run(&views).unwrap().remove(0);
+            let got = run_floats(plan_new, &settings, &w_t, &x_t);
 
             // Check exact F32 parity against baseline Metal kernel.
-            let dev_base = Device::guess(&settings).without("mm_metal").pinned(pins);
+            let dev_base = Device::guess(&settings)
+                .without("mm_metal")
+                .pinned(pins(fname));
             let plan_base = lower(&g, 0, &[(Rows, m as u64)], &dev_base).unwrap();
-            let mut r_base = open(plan_base, &settings).unwrap();
-            r_base.load(0, w_t.view()).unwrap();
-            let base = r_base.run(&views).unwrap().remove(0);
+            let base = run_floats(plan_base, &settings, &w_t, &x_t);
 
             let off_base = max_abs_diff(got.floats().unwrap(), base.floats().unwrap());
             assert!(
@@ -109,30 +113,8 @@ fn mm_metal_matches() {
 
 #[test]
 fn small_tile_select() {
-    let model = Model::new(vec![
-        Dim::bounded(Rows, 64),
-        Dim::fixed(Hidden, 2304),
-        Dim::fixed(Vocab, 1024),
-    ]);
-    let [x] = model.entry(
-        EntryKind::Step,
-        [Port {
-            role: Role::Tokens,
-            ty: TensorType::new([Rows, Hidden], DType::F32),
-        }],
-    );
-    let mut path = vec![PathSeg::Field("w".into())];
-    let w_sym = Linear::declare(&model, &mut path, &[Hidden.into(), Vocab.into()]);
-    let out = x.matmul(&w_sym);
-    let g = model.finish([(Role::Logits, &out)]);
-    let m4 = Platform {
-        backend: "metal".into(),
-        arch: "apple9".into(),
-        name: "Apple M4 Pro".into(),
-        units: 20,
-        bandwidth: 273e9,
-        ..Platform::assumed(Limits::assumed())
-    };
+    let g = vocab(64, 2304, 1024);
+    let m4 = m4_pro(false);
     let cases = [
         ("int4_g32", 9u64, "mm16_int4_g32", 32usize, 6_912usize),
         ("int4_g32", 16, "mm16_int4_g32", 32, 6_912),
@@ -148,17 +130,11 @@ fn small_tile_select() {
         let dev = Device::guess(&host())
             .on(m4.clone())
             .favoring("mm_metal")
-            .pinned(Pins {
-                weights: named(fname).unwrap(),
-                ..Default::default()
-            });
+            .pinned(pins(fname));
         let p = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
         let step = &p.steps[0];
         assert_eq!(step.rule, "mm_metal", "{fname} m={m}");
-        let Source::Fixed { entry, .. } = step.kernel.source() else {
-            panic!("fixed metal source");
-        };
-        assert_eq!(entry, want_entry, "{fname} m={m}");
+        assert_eq!(step.kernel.source().entry(), want_entry, "{fname} m={m}");
         assert_eq!(step.kernel.needs().group_bytes, want_smem, "{fname} m={m}");
         let launch = step.kernel.launches(step).remove(0);
         let Shape::Grid { across, .. } = launch.shape else {
@@ -167,13 +143,7 @@ fn small_tile_select() {
         assert_eq!(across, want_across, "{fname} m={m}");
     }
     // BF16 wins exact mode and yields under Bf16 compute.
-    let bf16_pins = Pins {
-        weights: named("bf16").unwrap(),
-        ..Default::default()
-    };
-    let dev_f32 = Device::guess(&host())
-        .on(m4.clone())
-        .pinned(bf16_pins.clone());
+    let dev_f32 = Device::guess(&host()).on(m4.clone()).pinned(pins("bf16"));
     assert_eq!(
         lower(&g, 0, &[(Rows, 64)], &dev_f32).unwrap().steps[0].rule,
         "mm_metal"
@@ -186,7 +156,7 @@ fn small_tile_select() {
             },
             ..m4
         })
-        .pinned(bf16_pins)
+        .pinned(pins("bf16"))
         .with_compute(tessera_lower::Compute::Bf16);
     assert_eq!(
         lower(&g, 0, &[(Rows, 64)], &dev_bf16).unwrap().steps[0].rule,
