@@ -582,3 +582,177 @@ fn attn_d128_routing() {
     let off = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
     assert!(off < 3e-2, "d=128 multi-slot n={n}: off {off:e}");
 }
+
+struct MlaCase {
+    heads: u64,
+    width: u64,
+    out_width: u64,
+    kv_form: &'static dyn Load,
+    q_pin: Option<&'static dyn Load>,
+    want_tx: bool,
+    want_entry: &'static str,
+    tol: f32,
+}
+
+#[test]
+fn mla_nope512_parity() {
+    let Some(settings) = metal_settings() else {
+        return;
+    };
+    let f32_form = named("f32").expect("f32 form");
+    let int4 = named("int4").expect("int4 form");
+    let c = |heads, width, out_width, kv_form, q_pin, want_tx, want_entry, tol| MlaCase {
+        heads,
+        width,
+        out_width,
+        kv_form,
+        q_pin,
+        want_tx,
+        want_entry,
+        tol,
+    };
+    let cases = [
+        c(
+            64,
+            512,
+            512,
+            f32_form,
+            None,
+            true,
+            "mla_mma_nope_512_f32",
+            5e-3,
+        ),
+        c(
+            64,
+            512,
+            512,
+            BF16_FORM,
+            None,
+            true,
+            "mla_tx_nope_512_bf16",
+            5e-2,
+        ),
+        c(
+            64,
+            512,
+            512,
+            BF16_FORM,
+            Some(BF16_FORM),
+            true,
+            "mla_tx_nope_512_bf16",
+            5e-2,
+        ),
+        c(
+            64,
+            512,
+            512,
+            FP8_FORM,
+            None,
+            true,
+            "mla_tx_nope_512_fp8",
+            1e-1,
+        ),
+        c(64, 512, 512, int4, None, true, "mla_tx_nope_512_int4", 2e-1),
+        c(
+            64,
+            512,
+            512,
+            int4,
+            None,
+            false,
+            "mla_mma_nope_512_int4",
+            2e-1,
+        ),
+        c(64, 576, 512, int4, None, true, "mla_tx_512_int4", 2e-1),
+        c(
+            32,
+            512,
+            512,
+            int4,
+            None,
+            true,
+            "mla_tx32_nope_512_int4",
+            2e-1,
+        ),
+    ];
+    type StepCase<'a> = (&'a [(u32, u32, u32)], &'a [&'a str]);
+    let steps: &[StepCase<'_>] = &[
+        (&[(0, 0, 128), (1, 0, 64)], &["mla_metal:splits=1"]),
+        (&[(0, 128, 1), (1, 64, 1)], &["mla_metal:split_min_keys=64"]),
+    ];
+    for tc in &cases {
+        let g = mla_sunk_swa_graph(tc.heads, tc.width, tc.out_width, 512, 511);
+        let mut draws = Noise(701 + tc.heads + tc.width);
+        let fill = |shape: Vec<usize>, d: &mut Noise| {
+            let len: usize = shape.iter().product();
+            Tensor::f32(shape, (0..len).map(|_| d.draw() * 0.4).collect())
+        };
+        let sinks_w = Tensor::f32(vec![tc.heads as usize], vec![-1e9; tc.heads as usize]);
+        let mut store = Store::default();
+        let mut runner: Option<Box<dyn Run>> = None;
+        for &(segs, specs) in steps {
+            let (slots, positions) = build_rows(segs);
+            let n = slots.len();
+            let inputs = [
+                fill(vec![n, tc.heads as usize, tc.width as usize], &mut draws),
+                fill(vec![n, 1, tc.width as usize], &mut draws),
+                Tensor::u32(vec![n], slots),
+                Tensor::u32(vec![n], positions),
+            ];
+            let want =
+                run_kept(&g, std::slice::from_ref(&sinks_w), &mut store, 0, &inputs).unwrap();
+            let mut pins = Pins::default().kept(tc.kv_form);
+            if let Some(qf) = tc.q_pin {
+                pins.activations = qf;
+            }
+            let mut dev = Device::guess(&settings).pinned(pins);
+            if !tc.want_tx {
+                dev.platform.limits.tensor_ops = false;
+            }
+            for spec in specs {
+                dev.knobs.parse(spec).unwrap();
+            }
+            let sizes = [(Seqs, 4), (Rows, n as u64), (Context, 512), (Segments, 1)];
+            let plan = lower(&g, 0, &sizes, &dev).unwrap();
+            let step = plan
+                .steps
+                .iter()
+                .find(|s| s.kernel.name() == "mla_metal")
+                .expect("mla_metal must win for NoPE 512 and int4");
+            let src = step.kernel.source();
+            let entry = src.entry();
+            if (dev.platform.limits.tensor_ops || !tc.want_entry.starts_with("mla_tx"))
+                && (tc.heads > 32 || mla_splits(&plan) <= 2)
+            {
+                assert_eq!(
+                    entry,
+                    tc.want_entry,
+                    "w={} kv={}",
+                    tc.width,
+                    tc.kv_form.name()
+                );
+            }
+            let got = if let Some(exec) = runner.as_mut() {
+                exec.replan(&plan).unwrap();
+                let views: Vec<View> = inputs.iter().map(Tensor::view).collect();
+                exec.run(&views).unwrap().remove(0)
+            } else {
+                let mut exec = open(plan.clone(), &settings).unwrap();
+                exec.load(0, sinks_w.view()).unwrap();
+                let views: Vec<View> = inputs.iter().map(Tensor::view).collect();
+                let out = exec.run(&views).unwrap().remove(0);
+                runner = Some(exec);
+                out
+            };
+            let got_f = got.floats().unwrap();
+            assert!(got_f.iter().all(|v| v.is_finite()), "non-finite {entry}");
+            let off = max_abs_diff(got_f, want[0].floats().unwrap());
+            assert!(
+                off < tc.tol,
+                "{entry} h={} w={} n={n}: off={off:e}",
+                tc.heads,
+                tc.width
+            );
+        }
+    }
+}

@@ -41,6 +41,14 @@ fn select_entry(
             _ => None,
         };
     }
+    if kv_form.name() == "int4_512" {
+        return (width == MLA_LATENT && out_width == MLA_LATENT).then_some((
+            "mla_mma_nope_512_int4",
+            16,
+            MMA_THREADS,
+            26_624,
+        ));
+    }
     let fi = k_fmt_idx(kv_form)?;
     if width == MLA_WIDTH && out_width == MLA_LATENT {
         const NAMES: [&str; 4] = [
@@ -60,6 +68,16 @@ fn select_entry(
             "mla_mma_576_fp8",
         ];
         let smem = if fi == 0 { 24_576 } else { 28_672 };
+        return Some((NAMES[fi], 16, MMA_THREADS, smem));
+    }
+    if width == MLA_LATENT && out_width == MLA_LATENT {
+        const NAMES: [&str; 4] = [
+            "mla_mma_nope_512_f32",
+            "mla_mma_nope_512_bf16",
+            "mla_mma_nope_512_f16",
+            "mla_mma_nope_512_fp8",
+        ];
+        let smem = if fi == 0 { 22_528 } else { 26_624 };
         return Some((NAMES[fi], 16, MMA_THREADS, smem));
     }
     if width <= 256 {
@@ -208,9 +226,14 @@ fn mla_load(k: &MetalMla, _: usize) -> Option<Load> {
         flight: 512.0,
         ..Load::default()
     };
-    if s.tensor {
-        let flops = 2 * s.group_heads * s.tile_keys() * (s.width + s.out_width);
-        load.trip.tensor_flops = (flops / s.threads) as f64;
+    if s.group_heads >= 16 {
+        let flops =
+            (2 * s.group_heads * s.tile_keys() * (s.width + s.out_width) / s.threads) as f64;
+        if s.tensor {
+            load.trip.tensor_flops = flops;
+        } else {
+            load.trip.tile_flops = flops;
+        }
     }
     Some(load)
 }
@@ -452,27 +475,31 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         }
     };
     emit(spec, 0);
-    let (tx_gh, tx_threads, tx_smem, tx_entry) = if heads <= 32 {
-        let e = match kv_form.name() {
-            "bf16" => Some("mla_tx32_512_bf16"),
-            "f16" => Some("mla_tx32_512_f16"),
-            "fp8" => Some("mla_tx32_512_fp8"),
-            _ => None,
-        };
-        (32, 256, 22_528, e)
-    } else {
-        let e = match kv_form.name() {
-            "bf16" => Some("mla_tx_512_bf16"),
-            "f16" => Some("mla_tx_512_f16"),
-            "fp8" => Some("mla_tx_512_fp8"),
-            _ => None,
-        };
-        (64, 512, 26_624, e)
+    let tx_entry = match (width, out_width, heads <= 32, kv_form.name()) {
+        (MLA_WIDTH, MLA_LATENT, true, "bf16") => Some((32, 256, 22_528, "mla_tx32_512_bf16")),
+        (MLA_WIDTH, MLA_LATENT, true, "f16") => Some((32, 256, 22_528, "mla_tx32_512_f16")),
+        (MLA_WIDTH, MLA_LATENT, true, "fp8") => Some((32, 256, 22_528, "mla_tx32_512_fp8")),
+        (MLA_WIDTH, MLA_LATENT, true, "int4") => Some((32, 256, 22_528, "mla_tx32_512_int4")),
+        (MLA_WIDTH, MLA_LATENT, false, "bf16") => Some((64, 512, 26_624, "mla_tx_512_bf16")),
+        (MLA_WIDTH, MLA_LATENT, false, "f16") => Some((64, 512, 26_624, "mla_tx_512_f16")),
+        (MLA_WIDTH, MLA_LATENT, false, "fp8") => Some((64, 512, 26_624, "mla_tx_512_fp8")),
+        (MLA_WIDTH, MLA_LATENT, false, "int4") => Some((64, 512, 26_624, "mla_tx_512_int4")),
+        (MLA_LATENT, MLA_LATENT, true, "bf16") => Some((32, 256, 20_480, "mla_tx32_nope_512_bf16")),
+        (MLA_LATENT, MLA_LATENT, true, "f16") => Some((32, 256, 20_480, "mla_tx32_nope_512_f16")),
+        (MLA_LATENT, MLA_LATENT, true, "fp8") => Some((32, 256, 20_480, "mla_tx32_nope_512_fp8")),
+        (MLA_LATENT, MLA_LATENT, true, "int4_512") => {
+            Some((32, 256, 20_480, "mla_tx32_nope_512_int4"))
+        }
+        (MLA_LATENT, MLA_LATENT, false, "bf16") => Some((64, 512, 24_576, "mla_tx_nope_512_bf16")),
+        (MLA_LATENT, MLA_LATENT, false, "f16") => Some((64, 512, 24_576, "mla_tx_nope_512_f16")),
+        (MLA_LATENT, MLA_LATENT, false, "fp8") => Some((64, 512, 24_576, "mla_tx_nope_512_fp8")),
+        (MLA_LATENT, MLA_LATENT, false, "int4_512") => {
+            Some((64, 512, 24_576, "mla_tx_nope_512_int4"))
+        }
+        _ => None,
     };
-    if let Some(te) = tx_entry
-        && width == MLA_WIDTH
-        && out_width == MLA_LATENT
-        && q_form.name() == F32_FORM.name()
+    if let Some((tx_gh, tx_threads, tx_smem, te)) = tx_entry
+        && matches!(q_form.name(), "f32" | "bf16")
     {
         let tx_splits = split_kv(
             Tune::at(&tree.knobs, tessera_lower::plan_target(tree, rows)),
