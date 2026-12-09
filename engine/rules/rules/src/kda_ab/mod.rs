@@ -10,7 +10,7 @@ use tessera_lower::{
 
 const SRC: &str = include_str!("kda_ab.cu");
 /// Tuning cap for unrolled `KDA_BFA_ROWS`.
-const MAX_AB_ROWS: usize = 8;
+const MAX_AB_ROWS: usize = 16;
 
 tessera_device::device_module!(kda_text, kda_source_with = Cuda("kda_ab.kernel", SRC, &[]));
 
@@ -24,7 +24,7 @@ tessera_registry::knob_table! {
 
 tessera_registry::knob_table! {
     kernel "cuda_kda_ab" as AbTune;
-    max_rows = MAX_AB_ROWS, knob 0..=8;
+    max_rows = MAX_AB_ROWS, knob 0..=16;
     warps, knob 1..=8, dynamic;
     min_blocks, knob 1..=16, dynamic;
 }
@@ -126,7 +126,7 @@ fn dec_launches(k: &KdaDecay, s: &Step) -> Vec<Launch> {
     }]
 }
 
-fn kda_ops(w_mxfp8: bool, x_bf16: bool, w_unit: f64, x_ld: f64, share: f64, c: [f64; 6]) -> Ops {
+fn kda_ops(w_mxfp8: bool, x_bf16: bool, w_unit: f64, x_ld: f64, c: [f64; 6]) -> Ops {
     let (e4m3, w_ld, w_b) = if w_mxfp8 {
         (8.0 * w_unit, 1.03125 * w_unit, 8.25 * w_unit)
     } else {
@@ -140,8 +140,8 @@ fn kda_ops(w_mxfp8: bool, x_bf16: bool, w_unit: f64, x_ld: f64, share: f64, c: [
         e4m3,
         loads,
         stores: c[3],
-        width: (w_b + (x_ld * x_b) / share) / loads,
-        fresh: w_ld / loads,
+        width: (w_b + x_ld * x_b) / loads,
+        fresh: 1.0,
         shared: c[4],
         held: c[5],
         ..Ops::default()
@@ -176,7 +176,7 @@ fn dec_load(k: &KdaDecay, _: usize) -> Option<Load> {
         threads: gx * gy * threads,
         group: threads,
         trips,
-        trip: kda_ops(k.w_mxfp8, x_bf, 4.0, x_ld, gx as f64, counts),
+        trip: kda_ops(k.w_mxfp8, x_bf, 4.0, x_ld, counts),
         reads,
         written: (k.m * k.n * eb(KD_OUT_BF16)) as f64,
         flight: 256.0,
@@ -254,11 +254,19 @@ fn bfa_load(k: &KdaBfa, _: usize) -> Option<Load> {
     let trips = (k.k as f64 / (k.warps * 256) as f64).max(0.25);
     let w_stride = if k.w_mxfp8 { (k.k / 32) * 33 } else { 2 * k.k };
     let rate_w = if (k.flags & KB_RATE_BF16) != 0 { 2 } else { 4 };
-    let held = match (k.w_mxfp8, k.rows) {
-        (true, 1) => 48.0,
-        (true, 2..=4) => 72.0,
-        (false, 1) => 64.0,
-        _ => 96.0,
+    let held = match (k.x_bf16, k.w_mxfp8, k.rows) {
+        (true, true, 1) => 40.0,
+        (true, false, 1) => 48.0,
+        (true, _, 2..=4) => 64.0,
+        (true, _, 5..=8) => 80.0,
+        (true, _, _) => 106.0,
+        (false, true, 1) => 44.0,
+        (false, false, 1) => 63.0,
+        (false, true, 2..=4) => 72.0,
+        (false, false, 2..=4) => 96.0,
+        (false, _, 5..=8) => 112.0,
+        (false, _, 9..=12) => 150.0,
+        (false, _, _) => 168.0,
     };
     let reads = vec![
         (k.n_fa * w_stride) as f64,
@@ -278,7 +286,7 @@ fn bfa_load(k: &KdaBfa, _: usize) -> Option<Load> {
         threads: cols * group,
         group,
         trips,
-        trip: kda_ops(k.w_mxfp8, k.x_bf16, 1.0, 0.25 * r, cols as f64, counts),
+        trip: kda_ops(k.w_mxfp8, k.x_bf16, 1.0, 0.03125 * r, counts),
         reads,
         written: (k.rows * (k.n_fa * 4 + k.n_b * rate_w)) as f64,
         flight: 512.0,
@@ -556,7 +564,15 @@ fn propose_ab(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     );
     let tune = AbTune::at(&tree.knobs, plan_target(tree, rows));
     let warps = tune.warps(|| if rows <= 4 { 8 } else { 4 });
-    let min_blocks = tune.min_blocks(|| if rows <= 4 { 2 } else { 4 });
+    let min_blocks = tune.min_blocks(|| {
+        if rows <= 4 {
+            2
+        } else if rows > 8 && !x_bf16 {
+            3
+        } else {
+            4
+        }
+    });
     let ok = rows > 0
         && rows <= tune.max_rows().min(MAX_AB_ROWS)
         && warps * 32 * min_blocks <= sm_threads(&tree.chip)
@@ -566,7 +582,7 @@ fn propose_ab(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let want_c = tree.compute_at(*mat_b);
     let (decay_out, mut d, w_fa, n_fa, fa_bf16) = ((h.0 + 1)..at.0).rev().map(T).find_map(|t| {
         let d = match_decay(tree, t)?;
-        let m_ok = d.kernel.m == rows && d.kernel.w_mxfp8 == w_mxfp8;
+        let m_ok = d.kernel.m == rows;
         (m_ok && tree.compute_at(d.mat) == want_c).then_some(())?;
         let fa_t = d.reads[0];
         let (fa_x, w_fa, fa_bf16) = matmul_of(tree, fa_t, at)?;

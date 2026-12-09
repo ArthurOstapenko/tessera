@@ -146,11 +146,16 @@ fn kda_ab_parity() {
         .outputs(F32_FORM);
     // n_fa=160 covers both full and partial K tiles.
     let g_mx = kda_graph(256, 160, 5, 32, Variant::Normal);
-    for (rows, bfa) in [(1, true), (4, true), (8, true), (12, false)] {
+    for (rows, bfa) in [(1, true), (4, true), (8, true), (12, true), (20, false)] {
         let mx_exact = if rows <= 4 { 1e-5 } else { 2e-3 };
         check_parity(&g_mx, mx_pins.clone(), rows, 8e-2, mx_exact, bfa);
         check_parity(&g_mx, bf_pins.clone(), rows, 8e-2, 2e-2, bfa);
     }
+    let mixed = mx_pins
+        .clone()
+        .pin("*w_fb*", BF16_FORM)
+        .activations(BF16_FORM);
+    check_parity(&g_mx, mixed, 12, 8e-2, 2e-2, true);
     let mx_bf = mx_pins.clone().activations(BF16_FORM).outputs(F32_FORM);
     check_parity(&g_mx, mx_bf, 4, 8e-2, 2e-2, true);
     let sm = |v| kda_graph(128, 16, 3, 16, v);
