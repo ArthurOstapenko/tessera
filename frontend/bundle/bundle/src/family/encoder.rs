@@ -41,9 +41,28 @@ pub fn open(dir: &Path, padded: bool, overrides: &Overrides) -> Result<(Shape, E
     let (_, arch) = read(dir, overrides)?;
     let embeds = arch.embed.as_ref();
     let embeds = embeds.ok_or_else(|| format!("{} is not an embedding model", arch.name))?;
-    let shape = embeds.shape;
+    let shape = match overrides.embed_shape() {
+        Some(s) => checked(s)?,
+        None => embeds.shape,
+    };
     let at = [shape.seqs as u64, shape.max_tokens as u64];
     Ok((shape, (embeds.open)(dir, at, padded, overrides)?))
+}
+
+/// `shape`, if one launch holds a text of `max_tokens`.
+fn checked(shape: Shape) -> Result<Shape> {
+    let Shape {
+        max_tokens,
+        seqs,
+        rows,
+    } = shape;
+    if max_tokens < 2 || seqs == 0 || rows < max_tokens {
+        return Err(format!(
+            "embed shape: {max_tokens} tokens, {seqs} texts, {rows} rows does not fit one text"
+        )
+        .into());
+    }
+    Ok(shape)
 }
 
 /// The text tower in `dir`, plain or padded.

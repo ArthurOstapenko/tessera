@@ -316,6 +316,7 @@ pub struct Overrides {
     trust_template: bool,
     device_embed: bool,
     vision_path: Option<PathBuf>,
+    embed_shape: Option<arch::Shape>,
 }
 
 impl Overrides {
@@ -339,6 +340,15 @@ impl Overrides {
     /// Sets an explicit sidecar vision checkpoint path override.
     pub fn set_vision_path(&mut self, path: PathBuf) {
         self.vision_path = Some(path);
+    }
+
+    /// Launch sizes for an embedding model, over the arch's own.
+    pub fn set_embed_shape(&mut self, shape: arch::Shape) {
+        self.embed_shape = Some(shape);
+    }
+
+    pub fn embed_shape(&self) -> Option<arch::Shape> {
+        self.embed_shape
     }
 
     /// Explicit sidecar vision checkpoint path, when set.
@@ -382,6 +392,7 @@ impl Overrides {
             trust_template: self.trust_template,
             device_embed: self.device_embed,
             vision_path: self.vision_path.clone(),
+            embed_shape: self.embed_shape,
         }
     }
 
