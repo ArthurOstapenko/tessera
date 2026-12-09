@@ -319,9 +319,12 @@ fn indexer_graph() -> Graph {
         vec![relu],
         rch,
     );
-    let scored = push(&mut g, Op::Matmul, vec![perm, ins[2]], rc.clone());
+    let rck = f32_ty(&[Rows, Context, KvHeads]);
+    let scored = push(&mut g, Op::Matmul, vec![perm, ins[2]], rck);
+    let rs = Op::View(View::Reshape(rc.shape.clone()));
+    let flat = push(&mut g, rs, vec![scored], rc.clone());
     let cop = Op::Row(tessera_graph::Row(vec![Stage::Causal]));
-    let out = push(&mut g, cop, vec![scored, ins[4]], rc);
+    let out = push(&mut g, cop, vec![flat, ins[4]], rc);
     set_out(&mut g, out);
     g
 }
@@ -694,4 +697,96 @@ fn mla_wht128_fused() {
     chk(MLA_LATENT, 4, 1, false);
     chk(MLA_LATENT, 4, 2, false);
     chk(MLA_LATENT, 16, 1, true);
+}
+
+#[test]
+fn indexer_slot_group_parity() {
+    use tessera_attention as _;
+    use tessera_gpukit::backend::{Backend, picked};
+    use tessera_interp::{Store, Tensor, run_kept};
+    use tessera_run::open;
+    let mut runs = tessera_run_device::testing::runs().into_iter();
+    let s = runs.find(|s| s.gpu() == Some(Backend::Cuda));
+    let Some(s) = s.filter(|_| picked() == Some(Backend::Cuda)) else {
+        return;
+    };
+    let (mut g, seqs, ctx) = (indexer_graph(), 4u64, 512u64);
+    let b = Dim::bounded;
+    (g.dims[0], g.dims[1], g.dims[2]) = (b(Seqs, seqs), b(Rows, 16), b(Context, ctx));
+    let low = |r, d: &Device| {
+        tessera_lower::lower(&g, 0, &[(Rows, r), (Seqs, seqs), (Context, ctx)], d).unwrap()
+    };
+    let plat = open(low(1, &Device::guess(&s)), &s).unwrap().platform();
+    if plat.fp16_tile().is_none() {
+        return;
+    }
+    let s1: &[u32] = &[0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3];
+    let p1: &[u32] = &[96, 97, 98, 48, 49, 50, 160, 161, 162, 32, 33, 34];
+    let s2: &[u32] = &[0, 1, 0, 2, 1, 2, 0, 3];
+    let p2: &[u32] = &[99, 51, 100, 163, 52, 164, 101, 35];
+    let p3: &[u32] = &[165, 166, 167, 168, 169, 170, 171, 172];
+    let cases = [
+        ("c4_12", s1, p1),
+        ("inter_8", s2, p2),
+        ("same_8", &[2; 8][..], p3),
+    ];
+    let forms = [
+        (FP8_FORM, "tessera_indexer_qt_mx8", 0.35f32),
+        (BF16_FORM, "tessera_indexer_qt_bf16", 0.08),
+        (F32_FORM, "tessera_indexer_qt_f32", 0.08),
+    ];
+    for (kv, want, tol) in forms {
+        let mut pins = Pins::default().kept(kv);
+        pins.activations = BF16_FORM;
+        let d0 = Device::guess(&s).on(plat.clone()).pinned(pins);
+        let dev = with_knob(d0, "fast_indexer:qt_tile_keys=64");
+        let (mut rng, mut store) = (tessera_testkit::Noise(4242), Store::default());
+        let mk = |n, sl: Vec<u32>, pos: Vec<u32>, r: &mut tessera_testkit::Noise| {
+            let mut f = |sh: &[usize], sc: f32| {
+                let k = sh.iter().product();
+                Tensor::f32(sh.to_vec(), (0..k).map(|_| r.draw() * sc).collect())
+            };
+            vec![
+                f(&[n, 32, 128], 0.25),
+                f(&[n, 128], 0.25),
+                f(&[n, 1, 32], 0.5),
+                Tensor::u32(vec![n], sl),
+                Tensor::u32(vec![n], pos),
+            ]
+        };
+        let mut run = open(low(8, &dev), &s).unwrap();
+        for (sl, lim) in [96u32, 48, 160, 32].into_iter().enumerate() {
+            for b0 in (0..lim).step_by(8) {
+                let inp = mk(8, vec![sl as u32; 8], (b0..b0 + 8).collect(), &mut rng);
+                let _ = run_kept(&g, &[], &mut store, 0, &inp).unwrap();
+                let v: Vec<_> = inp.iter().map(Tensor::view).collect();
+                let _ = run.run(&v).unwrap();
+            }
+        }
+        for &(tag, sl, pos) in &cases {
+            let (rows, plan) = (sl.len(), low(sl.len() as u64, &dev));
+            let mut it = plan.steps.iter();
+            let st = it.find(|x| x.kernel.name() == "fast_indexer").unwrap();
+            let src = st.kernel.source();
+            assert!(src.entry().contains(want), "{tag}: {}", src.entry());
+            run.replan(&plan).unwrap();
+            let inp = mk(rows, sl.to_vec(), pos.to_vec(), &mut rng);
+            let w = run_kept(&g, &[], &mut store, 0, &inp).unwrap();
+            let v: Vec<_> = inp.iter().map(Tensor::view).collect();
+            let g_out = run.run(&v).unwrap();
+            let (wv, gv) = (w[0].floats().unwrap(), g_out[0].floats().unwrap());
+            let (wc, mut diff) = (wv.len() / rows, 0.0f32);
+            for (r, &p) in pos.iter().enumerate() {
+                for j in 0..ctx as usize {
+                    let gv0 = gv[r * ctx as usize + j];
+                    if j > p as usize {
+                        assert_eq!(gv0, f32::NEG_INFINITY, "{tag} r={r} j={j}");
+                    } else {
+                        diff = diff.max((wv[r * wc + j] - gv0).abs());
+                    }
+                }
+            }
+            assert!(diff <= tol, "{tag} ({want}): diff={diff} > {tol}");
+        }
+    }
 }

@@ -717,7 +717,7 @@ cuda_rule!("fast_gqa_attend", check = check_gqa);
 
 const IDX_SM_WORDS: usize = 4608;
 const IDX_SMEM: usize = IDX_SM_WORDS * 8 + 128 * 4;
-const IDX_QT_SMEM: usize = 2 * 64 * 128 * 2 + 256 * 4 * 4 + 32;
+const IDX_QT_SMEM: usize = 2 * 64 * 128 * 2 + 256 * 4 * 4 + 112;
 const IDX_MAX_HEADS: usize = 128;
 
 fn idx_kv_entry(kv: &str, qt: bool, fp8_q: bool, heads: usize, dim: usize) -> Option<&'static str> {
