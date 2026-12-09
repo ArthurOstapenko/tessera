@@ -646,7 +646,8 @@ pub(crate) fn check_epi_scaled(
                 .collect();
         let form = dev.pins.form(&w.path);
         if form.name().starts_with("trellis_") {
-            let bytes = trellis_bytes(4, 1, [sh[1], sh[0]], 1, true, &mut env.draws);
+            let rot = form.name().ends_with("_rot");
+            let bytes = trellis_bytes(4, 1, [sh[1], sh[0]], 1, rot, &mut env.draws);
             weights.push(Tensor::f32(sh, form.unpack_all(&bytes)));
             packed.push(Some(Weight::Packed(form, bytes)));
             continue;

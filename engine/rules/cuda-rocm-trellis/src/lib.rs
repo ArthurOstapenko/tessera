@@ -239,7 +239,8 @@ fn trellis_drafts(tree: &Tree, at: T, d: &Dense, epi: Epi) -> Option<Result<Vec<
     Some(Ok(vec![trellis_mma_epi_draft(d, epi, mma)]))
 }
 
-fn trellis_mma_epi_draft(d: &Dense, epi: Epi, mma: TrellisMma) -> Draft {
+/// Builds a fused split-K draft for `TrellisMma`.
+pub fn trellis_mma_epi_draft(d: &Dense, epi: Epi, mma: TrellisMma) -> Draft {
     let (m, n, ks, tile) = (mma.m, mma.n, mma.ks, mma.tile);
     let reads = [d.x, d.w]
         .into_iter()
@@ -253,11 +254,6 @@ fn trellis_mma_epi_draft(d: &Dense, epi: Epi, mma: TrellisMma) -> Draft {
             .counters((n / BLOCK) * m.div_ceil(tile));
     }
     draft
-}
-
-/// Builds a fused split-K draft for `TrellisMma`.
-pub fn trellis_mma_draft(d: &Dense, mma: TrellisMma) -> Draft {
-    trellis_mma_epi_draft(d, Epi::default(), mma)
 }
 
 /// Rotated or plain dense trellis matmul.

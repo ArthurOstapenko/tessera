@@ -8,6 +8,9 @@
 using namespace tessera;
 
 #if defined(TESSERA_HIP)
+#ifndef DTR_EPI
+#define DTR_EPI 0
+#endif
 
 namespace {
 
@@ -41,20 +44,33 @@ TESSERA_FN void load_bias4(const u8* p, u32 col, bool bf16, float b[4]) {
     }
 }
 
-// Bias and residual add before `v` for EPI_BIAS_ADD.
-__device__ __attribute__((noinline)) float4 apply_epi4(const trellis::o_t* other, u64 off,
-                                                       float4 b, float4 v, u32 mode) {
-    u32 code = epi::code(mode);
+TESSERA_FN void load_epi_bias(const trellis::o_t* other, const u8* bias_p, u32 col, u32 eb,
+                              u32 mode, bool allow_ba, float b[4]) {
+    if (epi::per_col(eb)) trellis::load_o4(other + col, b);
+    else if (allow_ba && eb == EPI_BIAS_ADD) load_bias4(bias_p, col, epi::bias_bf16(mode), b);
+}
+
+TESSERA_FN float4 apply_epi4_at(const trellis::o_t* other, u64 off, float4 b, float4 v, u32 code) {
     float4 o = b;
     if (epi::per_out(code)) {
         o = trellis::load_e4(other + off);
         if (code == EPI_BIAS_ADD) o = make_float4(b.x + o.x, b.y + o.y, b.z + o.z, b.w + o.w);
     }
-    v.x = epi::apply(v.x, code, o.x);
-    v.y = epi::apply(v.y, code, o.y);
-    v.z = epi::apply(v.z, code, o.z);
-    v.w = epi::apply(v.w, code, o.w);
-    return v;
+    return make_float4(epi::apply(v.x, code, o.x), epi::apply(v.y, code, o.y),
+                       epi::apply(v.z, code, o.z), epi::apply(v.w, code, o.w));
+}
+
+// Bias and residual add before `v` for EPI_BIAS_ADD.
+__device__ __attribute__((noinline)) float4 apply_epi4(const trellis::o_t* other, u64 off,
+                                                       float4 b, float4 v, u32 mode) {
+    return apply_epi4_at(other, off, b, v, epi::code(mode));
+}
+
+TESSERA_FN float4 finish_epi4(const trellis::o_t* other, u64 off, const float b[4],
+                              const float v[4], u32 mode) {
+    float4 fv = make_float4(v[0], v[1], v[2], v[3]), bv = make_float4(b[0], b[1], b[2], b[3]);
+    if constexpr (DTR_EPI != 0) return apply_epi4_at(other, off, bv, fv, u32(DTR_EPI));
+    return apply_epi4(other, off, bv, fv, mode);
 }
 
 // Writes rows via LDS with WHT128, epilogue, or fused split-K.
@@ -96,8 +112,9 @@ TESSERA_FN void store_out_block(const v8f* acc, float out[ROWS][128], const floa
         if (out[0][0] == 0.0f) return;
         __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
         u32 c_base = ob * 128u + lane * 4u;
-        float sv[4];
+        float sv[4], bias[4] = {};
         if constexpr (TURNED) trellis::load4(svh + c_base, sv);
+        if constexpr (DTR_EPI != 0) load_epi_bias(other, bias_p, c_base, u32(DTR_EPI), mode, true, bias);
         for (u32 r = j; r < ROWS; r += 8u) {
             u32 row = r0 + r;
             if (row >= m) continue;
@@ -114,21 +131,17 @@ TESSERA_FN void store_out_block(const v8f* acc, float out[ROWS][128], const floa
 #pragma unroll
                 for (u32 i = 0u; i < 4u; i++) v[i] *= sv[i];
             }
-            trellis::store_y4(y + u64(row) * n + c_base, make_float4(v[0], v[1], v[2], v[3]));
+            u64 off = u64(row) * n + c_base;
+            float4 fv = make_float4(v[0], v[1], v[2], v[3]);
+            if constexpr (DTR_EPI != 0) fv = finish_epi4(other, off, bias, v, mode);
+            trellis::store_y4(y + off, fv);
         }
         return;
     }
-    u32 c_base = ob * 128u + lane * 4u;
-    float sv[4];
-    float bias[4] = {};
+    u32 c_base = ob * 128u + lane * 4u, eb = DTR_EPI != 0 ? u32(DTR_EPI) : epi::code(mode);
+    float sv[4], bias[4] = {};
     if constexpr (TURNED && !SPLIT) trellis::load4(svh + c_base, sv);
-    u32 eb = epi::code(mode);
-    if constexpr (!SPLIT) {
-        if (epi::per_col(eb)) trellis::load_o4(other + c_base, bias);
-        else if constexpr (!ROT_OUT) {
-            if (eb == EPI_BIAS_ADD) load_bias4(bias_p, c_base, epi::bias_bf16(mode), bias);
-        }
-    }
+    if constexpr (!SPLIT) load_epi_bias(other, bias_p, c_base, eb, mode, !ROT_OUT, bias);
     if constexpr (ROT_OUT) {
         typedef _Float16 f16x4 __attribute__((ext_vector_type(4)));
         float suh_n[4];
@@ -145,9 +158,7 @@ TESSERA_FN void store_out_block(const v8f* acc, float out[ROWS][128], const floa
 #pragma unroll
                 for (u32 i = 0u; i < 4u; i++) v[i] *= sv[i];
                 if (eb != 0u) {
-                    float4 ev = apply_epi4(other, u64(row) * n + c_base,
-                                           make_float4(bias[0], bias[1], bias[2], bias[3]),
-                                           make_float4(v[0], v[1], v[2], v[3]), mode);
+                    float4 ev = finish_epi4(other, u64(row) * n + c_base, bias, v, mode);
                     v[0] = ev.x; v[1] = ev.y; v[2] = ev.z; v[3] = ev.w;
                 }
 #pragma unroll
@@ -198,9 +209,7 @@ TESSERA_FN void store_out_block(const v8f* acc, float out[ROWS][128], const floa
             trellis::store_y4(y + u64(row) * n + c_base, make_float4(v[0], v[1], v[2], v[3]));
         } else {
             trellis::store_y4(y + u64(row) * n + c_base,
-                              apply_epi4(other, u64(row) * n + c_base,
-                                         make_float4(bias[0], bias[1], bias[2], bias[3]),
-                                         make_float4(v[0], v[1], v[2], v[3]), mode));
+                              finish_epi4(other, u64(row) * n + c_base, bias, v, mode));
         }
     }
 }
@@ -369,7 +378,8 @@ TESSERA_FN void run_dtr_wmma(dtr_smem<NT, W, R>& sm, dtr_cta& c, const trellis::
 template <u32 K, u32 BOOK, bool TURNED, bool SPLIT, u32 NT, u32 W, u32 R>
 TESSERA_FN void rocm_dtr_run(dtr_smem<NT, W, R>& sm, const trellis::x_t* x, const u8* w,
                              const float* suh, const float* svh, trellis::y_t* y, u32 m, u32 n,
-                             u32 k, u32 ks, float* part, u32* cnt) {
+                             u32 k, u32 ks, float* part, u32* cnt, const trellis::o_t* other,
+                             const u8* bias_p, u32 mode) {
     dtr_cta c = init_dtr_cta<K, SPLIT, NT>(w, n, k, ks, K);
     v8f acc[NT];
 #pragma unroll
@@ -455,7 +465,8 @@ TESSERA_FN void rocm_dtr_run(dtr_smem<NT, W, R>& sm, const trellis::x_t* x, cons
     }
     prim::lds_barrier();
     store_out_block<X_DOT<R> ? R : 16u * NT, TURNED, false, false, SPLIT>(
-        acc, sm.out, svh, nullptr, nullptr, y, c.r0, m, n, c.ob, c.split, 0u, c.j, c.lane, part, cnt, ks);
+        acc, sm.out, svh, other, bias_p, y, c.r0, m, n, c.ob, c.split, DTR_EPI ? mode : 0u, c.j,
+        c.lane, part, cnt, ks);
 }
 
 template <u32 STRIDE>
@@ -524,7 +535,7 @@ template <u32 NT>
 TESSERA_FN void rocm_dtr_gen_run(dtr_smem<NT>& sm, const trellis::x_t* x, const u8* w,
                                  const float* suh, const float* svh, trellis::y_t* y, u32 m, u32 n,
                                  u32 k, u32 ks, u32 bits, u32 book, u32 turned, float* part,
-                                 u32* cnt) {
+                                 u32* cnt, const trellis::o_t* other, const u8* bias_p, u32 mode) {
     dtr_cta c = init_dtr_cta<0u, false, NT>(w, n, k, ks, bits);
     bool split_on = ks > 1u;
     bool rot = turned != 0u;
@@ -539,10 +550,11 @@ TESSERA_FN void rocm_dtr_gen_run(dtr_smem<NT>& sm, const trellis::x_t* x, const 
         [&](const u32* tile, u32* wb) { return decode_tile_dyn<12u>(tile, c.lane, bits, book, wb); });
 
     prim::lds_barrier();
-    if (rot && split_on) store_out_block<16u * NT, true, false, false, true>(acc, sm.out, svh, nullptr, nullptr, y, c.r0, m, n, c.ob, c.split, 0u, c.j, c.lane, part, cnt, ks);
-    else if (split_on) store_out_block<16u * NT, false, false, false, true>(acc, sm.out, svh, nullptr, nullptr, y, c.r0, m, n, c.ob, c.split, 0u, c.j, c.lane, part, cnt, ks);
-    else if (rot) store_out_block<16u * NT, true, false>(acc, sm.out, svh, nullptr, nullptr, y, c.r0, m, n, c.ob, 0u, 0u, c.j, c.lane);
-    else store_out_block<16u * NT, false, false>(acc, sm.out, svh, nullptr, nullptr, y, c.r0, m, n, c.ob, 0u, 0u, c.j, c.lane);
+    u32 em = DTR_EPI ? mode : 0u;
+    if (rot && split_on) store_out_block<16u * NT, true, false, false, true>(acc, sm.out, svh, other, bias_p, y, c.r0, m, n, c.ob, c.split, em, c.j, c.lane, part, cnt, ks);
+    else if (split_on) store_out_block<16u * NT, false, false, false, true>(acc, sm.out, svh, other, bias_p, y, c.r0, m, n, c.ob, c.split, em, c.j, c.lane, part, cnt, ks);
+    else if (rot) store_out_block<16u * NT, true, false>(acc, sm.out, svh, other, bias_p, y, c.r0, m, n, c.ob, 0u, em, c.j, c.lane);
+    else store_out_block<16u * NT, false, false>(acc, sm.out, svh, other, bias_p, y, c.r0, m, n, c.ob, 0u, em, c.j, c.lane);
 }
 
 // Decodes staged tile `tw` into a prefill WMMA fragment.
@@ -756,9 +768,11 @@ TESSERA_FN void rocm_dtr_pre_gen_run(pre_smem& sm, const u16* pre, const u8* w, 
 #define ROCM_DTR_ROWS(NAME, K, B, T, S, NT, R)                                                \
     extern "C" __global__ ROCM_DTR_BOUNDS void NAME(                                          \
         const trellis::x_t* x, const u8* w, const float* suh, const float* svh,               \
-        trellis::y_t* y, u32 m, u32 n, u32 k, u32 ks, u32, u32, u32, float* part, u32* cnt) { \
+        trellis::y_t* y, u32 m, u32 n, u32 k, u32 ks, u32, u32, u32, float* part, u32* cnt,   \
+        const trellis::o_t* other, const u8* bias_p, u32 mode) {                              \
         __shared__ dtr_smem<NT, 512u * K, R> sm;                                              \
-        rocm_dtr_run<K, B, T, S, NT>(sm, x, w, suh, svh, y, m, n, k, ks, part, cnt);          \
+        rocm_dtr_run<K, B, T, S, NT>(sm, x, w, suh, svh, y, m, n, k, ks, part, cnt, other,    \
+                                     bias_p, mode);                                           \
     }
 #define ROCM_DTR_PAIR(A, B, K, BKS, T, NT, R)          \
     ROCM_DTR_ROWS(A, K, BKS, T, false, NT, R)          \
@@ -813,9 +827,10 @@ ROCM_DTR_SET(rocm_dtr_k2_mul1_, 2u, trellis::BOOK_MUL1)
     extern "C" __global__ ROCM_DTR_BOUNDS void NAME(                                          \
         const trellis::x_t* x, const u8* w, const float* suh, const float* svh,               \
         trellis::y_t* y, u32 m, u32 n, u32 k, u32 ks, u32 bits, u32 book, u32 turned,         \
-        float* part, u32* cnt) {                                                              \
+        float* part, u32* cnt, const trellis::o_t* other, const u8* bias_p, u32 mode) {       \
         __shared__ dtr_smem<NT> sm;                                                           \
-        rocm_dtr_gen_run<NT>(sm, x, w, suh, svh, y, m, n, k, ks, bits, book, turned, part, cnt); \
+        rocm_dtr_gen_run<NT>(sm, x, w, suh, svh, y, m, n, k, ks, bits, book, turned, part,    \
+                             cnt, other, bias_p, mode);                                       \
     }
 #if ROCM_DTR_DEC(99, 0)
 ROCM_DTR_GEN(rocm_dtr_gen1, 1u)
@@ -833,16 +848,12 @@ extern "C" __global__ ROCM_DTR_RED_BOUNDS void rocm_dtr_reduce_epi(
     bool rot_out = epi::rot_out(mode);
     if (!rot_out && r >= m) return;
     u32 c_base = ob * 128u + lane * 4u;
-    u32 eb = epi::code(mode);
+    u32 eb = DTR_EPI != 0 ? u32(DTR_EPI) : epi::code(mode);
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     if (r < m) {
-        float sv[4];
-        float bias[4] = {};
+        float sv[4], bias[4] = {};
         if (turned != 0u) trellis::load4(svh + c_base, sv);
-        if (epi::per_col(eb)) trellis::load_o4(other + c_base, bias);
-        else if (!rot_out && eb == EPI_BIAS_ADD) {
-            load_bias4(bias_p, c_base, epi::bias_bf16(mode), bias);
-        }
+        load_epi_bias(other, bias_p, c_base, eb, mode, !rot_out, bias);
         u64 stride = u64(m) * n;
         for (u32 s = 0u; s < ks; s++) {
             float p[4];
@@ -856,9 +867,7 @@ extern "C" __global__ ROCM_DTR_RED_BOUNDS void rocm_dtr_reduce_epi(
             for (u32 i = 0u; i < 4u; i++) acc[i] *= sv[i];
         }
         if (eb != 0u) {
-            float4 ev = apply_epi4(other, u64(r) * n + c_base,
-                                   make_float4(bias[0], bias[1], bias[2], bias[3]),
-                                   make_float4(acc[0], acc[1], acc[2], acc[3]), mode);
+            float4 ev = finish_epi4(other, u64(r) * n + c_base, bias, acc, mode);
             acc[0] = ev.x; acc[1] = ev.y; acc[2] = ev.z; acc[3] = ev.w;
         }
         if (rot_out) {

@@ -261,12 +261,8 @@ fn rocm_bf16_wmma_parity() {
 
 pub(crate) fn rdna4_platform() -> Platform {
     let mut p = rdna3_platform();
-    p.arch = "gfx1201".into();
-    p.name = "AMD Radeon AI PRO R9700".into();
-    p.units = 64;
-    p.bandwidth = 644.1e9;
-    p.integrated = false;
-    p.memory = 32 << 30;
+    (p.arch, p.name) = ("gfx1201".into(), "AMD Radeon AI PRO R9700".into());
+    (p.units, p.bandwidth, p.integrated, p.memory) = (64, 644.1e9, false, 32 << 30);
     p
 }
 
@@ -500,96 +496,112 @@ fn rocm_f16_parity() {
 
 #[test]
 fn rocm_bf16_io_parity() {
-    let (rows, rdna, tr) = (
-        [Dim::bounded(Rows, 2048)],
+    let rows = [Dim::bounded(Rows, 2048)];
+    let (rdna, tr, tr_p) = (
         rdna3_platform(),
         named("trellis_k4_rot").unwrap(),
+        named("trellis_k4").unwrap(),
     );
     let base = Pins::all(BF16_FORM)
         .activations(BF16_FORM)
         .outputs(BF16_FORM);
     let mut env = gpu_env(91);
-    for (tr_on, k, n, m, mode, b_bf) in [
-        (false, 128u64, 144u64, 137u64, 1u8, true),
-        (false, 128, 128, 384, 2, true),
-        (false, 1024, 256, 70, 0, true),
-        (false, 128, 64, 3, 2, true),
-        (false, 1024, 64, 16, 2, true),
-        (false, 256, 3, 12, 1, true),
-        (true, 512, 512, 1, 0, true),
-        (true, 1024, 256, 4, 0, true),
-        (true, 512, 512, 8, 0, true),
-        (true, 512, 512, 16, 0, true),
-        (true, 512, 512, 24, 0, true),
-        (true, 1024, 256, 64, 0, true),
-        (true, 1024, 256, 64, 4, true),
-        (true, 1024, 256, 64, 4, false),
-        (true, 1024, 256, 64, 2, true),
-        (true, 1024, 256, 64, 2, false),
-        (true, 256, 512, 130, 4, true),
-        (true, 256, 512, 512, 2, true),
-        (true, 2048, 256, 768, 3, true),
+    for (kind, k, n, m, mode, b_bf) in [
+        (0u8, 128u64, 144u64, 137u64, 1u8, true),
+        (0, 128, 128, 384, 2, true),
+        (0, 1024, 256, 70, 0, true),
+        (0, 128, 64, 3, 2, true),
+        (0, 1024, 64, 16, 2, true),
+        (0, 256, 3, 12, 1, true),
+        (1, 512, 512, 1, 0, true),
+        (1, 1024, 256, 4, 0, true),
+        (1, 512, 512, 8, 0, true),
+        (1, 512, 512, 16, 0, true),
+        (1, 512, 512, 24, 0, true),
+        (1, 1024, 256, 64, 0, true),
+        (1, 1024, 256, 64, 4, true),
+        (1, 1024, 256, 64, 4, false),
+        (1, 1024, 256, 64, 2, true),
+        (1, 1024, 256, 64, 2, false),
+        (1, 256, 512, 130, 4, true),
+        (1, 256, 512, 512, 2, true),
+        (1, 2048, 256, 768, 3, true),
+        // Decode epilogues: ks=1/split, rot/plain, bf16/f32.
+        (1, 128, 256, 1, 5, true),
+        (1, 1024, 256, 1, 4, true),
+        (1, 1024, 256, 1, 2, true),
+        (1, 1024, 256, 1, 2, false),
+        (1, 1024, 256, 4, 6, true),
+        (1, 512, 512, 8, 7, true),
+        (1, 512, 512, 16, 8, true),
+        (1, 512, 512, 24, 9, true),
+        (2, 1024, 256, 1, 2, false),
+        (2, 128, 256, 4, 10, false),
+        (2, 512, 512, 8, 11, false),
+        (3, 1024, 256, 1, 5, false),
     ] {
-        let mut g = with_bf16_x(linear(&rows, k, n));
+        let (tr_on, bf_io, other) = (kind > 0, kind <= 1, matches!(mode, 2 | 6..=8 | 10 | 11));
+        let mut g = linear(&rows, k, n);
+        if bf_io {
+            g = with_bf16_x(g);
+        }
+        let mut mty = g.nodes[g.entries[0].outputs[0].node.0 as usize].ty.clone();
         if mode == 3 {
-            let (out, x, w) = (
-                g.entries[0].outputs[0].node,
-                g.nodes[2].args[0],
-                g.nodes[2].args[1],
-            );
+            let (x, w) = (g.nodes[2].args[0], g.nodes[2].args[1]);
             let mut ty = g.nodes[x.0 as usize].ty.clone();
             ty.dtype = DType::F32;
-            let oty = g.nodes[out.0 as usize].ty.clone();
             g.nodes.truncate(2);
             let kd = vec![ty.shape.0[1].clone()];
-            let (nw, nb) = (
-                add_weight(&mut g, "nw", kd.clone()),
-                add_weight(&mut g, "nb", kd),
-            );
+            let nw = add_weight(&mut g, "nw", kd.clone());
+            let nb = add_weight(&mut g, "nb", kd);
             let c = row_stage(&mut g, Stage::Center, vec![x], ty.clone());
-            let r = row_stage(
-                &mut g,
-                Stage::RmsNorm { eps: 1e-6 },
-                vec![c, nw],
-                ty.clone(),
-            );
+            let rms = Stage::RmsNorm { eps: 1e-6 };
+            let r = row_stage(&mut g, rms, vec![c, nw], ty.clone());
             let ln = row_stage(&mut g, Stage::Add, vec![r, nb], ty);
-            g.entries[0].outputs[0].node = push_node(&mut g, Op::Matmul, vec![ln, w], oty);
+            g.entries[0].outputs[0].node = push_node(&mut g, Op::Matmul, vec![ln, w], mty);
             g = with_bias_weight(g, "b");
         } else if mode > 0 {
-            let b = with_bias_weight(g, "b");
-            let mut ty = b.nodes[b.entries[0].outputs[0].node.0 as usize].ty.clone();
-            ty.dtype = DType::Bf16;
-            g = match mode {
-                1 => with_stage(b, Stage::Act(Act::Gelu), None),
-                4 => with_stage(b, Stage::Act(Act::GeluTanh), None),
-                _ => with_stage(b, Stage::Add, Some(ty)),
-            };
+            if matches!(mode, 1 | 2 | 4 | 5) {
+                g = with_bias_weight(g, "b");
+            }
+            if let Some(i) = [1, 4, 7, 8, 9, 11].iter().position(|&v| v == mode) {
+                use Act::{Gelu, GeluTanh, Sigmoid, Silu, Tanh};
+                g = with_stage(
+                    g,
+                    Stage::Act([Gelu, GeluTanh, Silu, Sigmoid, Silu, Tanh][i]),
+                    None,
+                );
+            }
+            if other {
+                mty.dtype = if bf_io { DType::Bf16 } else { DType::F32 };
+                let st = [Stage::Mul, Stage::Add][usize::from(matches!(mode, 2 | 6))].clone();
+                g = with_stage(g, st, Some(mty));
+            }
         }
-        let pins = base
-            .clone()
-            .pin("w", if tr_on { tr } else { BF16_FORM })
-            .pin("b", if b_bf { BF16_FORM } else { F32_FORM });
+        let wf = [BF16_FORM, tr, tr, tr_p][kind as usize];
+        let b_f = [F32_FORM, BF16_FORM][usize::from(b_bf)];
+        let pins = if bf_io { base.clone() } else { Pins::default() }
+            .pin("w", wf)
+            .pin("b", b_f);
         let dev = Device::guess(&Settings::default())
             .on(rdna.clone())
             .pinned(pins.clone());
         let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
-        let (ms, os) = (
-            fixed_rocm(plan.steps[0].kernel.source()).1,
-            fixed_rocm(plan.steps.last().unwrap().kernel.source()).1,
-        );
+        let ms = fixed_rocm(plan.steps[0].kernel.source()).1;
+        let os = fixed_rocm(plan.steps.last().unwrap().kernel.source()).1;
         let p = if tr_on { "" } else { "ROCM_MM_" };
-        assert!(
-            ms.contains(&format!("#define {p}X_BF16 1"))
-                && os.contains(&format!("#define {p}Y_BF16 1"))
-        );
-        assert_eq!(
-            os.contains(&format!("#define {p}O_BF16 1")),
-            mode == 2 || (tr_on && matches!(mode, 3 | 4) && b_bf)
-        );
+        let want_o = bf_io && (other || (tr_on && matches!(mode, 3..=5) && b_bf));
+        assert_eq!(ms.contains(&format!("#define {p}X_BF16 1")), bf_io);
+        assert_eq!(os.contains(&format!("#define {p}Y_BF16 1")), bf_io);
+        assert_eq!(os.contains(&format!("#define {p}O_BF16 1")), want_o);
         assert!(mode != 3 || plan.steps[0].kernel.name() == "rocm_trellis_prep_ln");
+        let dtr = os
+            .lines()
+            .take(10)
+            .any(|l| l.starts_with("#define DTR_EPI "));
+        assert!(!(tr_on && m < 33) || (plan.steps.len() == 1 && dtr == (mode > 0)));
         if let Some(env) = env.as_mut() {
-            check_epi_gpu(&g, pins, [m, k, n], mode == 2, 0.999, env);
+            check_epi_gpu(&g, pins, [m, k, n], other, 0.999, env);
         }
     }
 }
