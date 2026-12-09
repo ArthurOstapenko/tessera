@@ -36,6 +36,7 @@ pub fn available() -> Option<Backend> {
         (true, true) if !cuda_ready() && rocm_ready() => Some(Backend::Rocm),
         (true, _) => Some(Backend::Cuda),
         (false, true) => Some(Backend::Rocm),
+        (false, false) if cfg!(feature = "intel") => Some(Backend::Intel),
         (false, false) => None,
     }
 }

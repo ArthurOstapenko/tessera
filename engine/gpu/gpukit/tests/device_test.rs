@@ -213,3 +213,15 @@ kernel void add(global uint *out, uint value) {
         Ok(())
     }
 }
+
+/// An Intel-only build offers Intel, not None.
+#[test]
+#[cfg(all(
+    not(target_os = "macos"),
+    feature = "intel",
+    not(feature = "cuda"),
+    not(feature = "rocm")
+))]
+fn intel_build_offers_intel() {
+    assert_eq!(tessera_gpukit::backend::available(), Some(Backend::Intel));
+}
