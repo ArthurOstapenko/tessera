@@ -781,8 +781,36 @@ fn pf_fuse_and_swizzle() {
     assert_entries("auto_kimi", &p_auto, &["pf_fc1f2_k2", "pf_dn2_k2"]);
     assert!(!entries(&p_auto, |_| true).contains(&"pf_prep2_f16"));
     let huge = mk(1024, 3072, 1024);
-    let sw = |ks, n| has_def(&pk(&gb10, &huge, k1p5, 512, ks), "pf_dn2_k2", n);
-    let sw_ok = sw(&[], "#define PF_DOWN_SWIZZLE 4")
-        && sw(&["down_swizzle=1"], "#define PF_DOWN_SWIZZLE 1");
-    assert!(sw_ok);
+    let sw = |gr, f, ent, r, ks, n| has_def(&pk(&gb10, gr, f, r, ks), ent, n);
+    assert!(sw(
+        &huge,
+        k1p5,
+        "pf_dn2_k2",
+        512,
+        &[],
+        "#define PF_DOWN_SWIZZLE 7"
+    ));
+    assert!(sw(
+        &huge,
+        k1p5,
+        "pf_dn2_k2",
+        512,
+        &["down_swizzle=1"],
+        "#define PF_DOWN_SWIZZLE 1",
+    ));
+    let huge_mx8 = moe_graph(spec_dims(64, 8, 1024, 3072, 1024), None);
+    assert!(sw(
+        &huge_mx8,
+        "trellis_k4_pmul1x",
+        "pf_dn2_k4_pmul1x",
+        1024,
+        &[],
+        "#define PF_DOWN_SWIZZLE 4",
+    ));
+    // Non-MX8 lowers at 2 rows/expert on sm_121.
+    let g128 = moe_graph(spec_dims(128, 8, 512, 512, 512), None);
+    let has_pf = |f, r, ks| has_rule(&pk(&gb10, &g128, f, r, ks), "picked_trellis_moe_prefill");
+    assert!(has_pf(k1p5, 32, &[]) && !has_pf(k1p5, 24, &[]));
+    assert!(!has_pf(k1p5, 32, &["min_rows_per_expert=8"]));
+    assert!(!has_pf("trellis_k4_pmul1x", 32, &[]) && has_pf("trellis_k4_pmul1x", 128, &[]));
 }

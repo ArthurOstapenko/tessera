@@ -671,18 +671,26 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
     let tgt = crate::plan_target(tree, m.rows);
     let tune = PrefillMoeTune::at(&tree.knobs, tgt);
-    let (rpe, mut pre_min) = (tune.min_rows_per_expert(), m.pre_min);
+    let fp8_cost = sm120(&tree.chip);
+    let allow_f16 = tune.mx8_f16() != 0
+        && (m.gbook != 3 && m.ubook != 3 || (m.gk2, m.gbook) == (m.uk2, m.ubook));
+    let codes = [(m.gk2, m.gbook), (m.uk2, m.ubook), (m.dk2, m.dbook)];
+    let mx8 = fp8_cost && pf_mx8_codes(&codes, allow_f16);
+    let rpe_set = tree
+        .knobs
+        .lookup_at("picked_trellis_moe_prefill", "min_rows_per_expert", &tgt)
+        .is_some();
+    let mut rpe = tune.min_rows_per_expert();
+    if !rpe_set && !mx8 && rpe == 8 {
+        rpe = 2;
+    }
+    let mut pre_min = m.pre_min;
     if rpe > 0 && pre_min == m.down.count * 24 {
         pre_min = m.down.count * rpe;
     }
     if m.total_rows < pre_min || m.gate.rows <= m.gate.repeat {
         return None;
     }
-    let fp8_cost = sm120(&tree.chip);
-    let allow_f16 = tune.mx8_f16() != 0
-        && (m.gbook != 3 && m.ubook != 3 || (m.gk2, m.gbook) == (m.uk2, m.ubook));
-    let codes = [(m.gk2, m.gbook), (m.uk2, m.ubook), (m.dk2, m.dbook)];
-    let mx8 = fp8_cost && pf_mx8_codes(&codes, allow_f16);
 
     let mut prep_flags = bit(m.x_bf16, PF_X_BF16);
     let mut prep_reads = vec![
@@ -762,7 +770,7 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         .is_some();
     let mut down_swizzle = if order { 0 } else { tune.down_swizzle() as u32 };
     if !sw_set && down_swizzle == 1 && down_pre > (16 << 20) {
-        down_swizzle = 4;
+        down_swizzle = if !mx8 { 7 } else { 4 };
     }
     let x_bytes = (m.total_rows / m.gate.repeat) * m.gate.k * elem(m.x_bf16);
     let pre_bytes = 2 * pre_len(m.total_rows, m.down.count, m.gate.k, bm, mx8) * 4;
