@@ -806,3 +806,75 @@ fn pf_fuse_and_swizzle() {
     assert_entries("tp4_256_b32f2", &p_256, &["pf_fc1f2_k4_mul1"]);
     assert!(has_def(&p_256, "pf_fc1f2_k4_mul1", "#define PF_BM 32"));
 }
+
+#[test]
+fn pf_cuda_fcast_sync() {
+    let Some(ctx) = live_gpu() else { return };
+    // High-CTA fused_cast stress across both single-OB and dual-OB launches.
+    let (mut spec, rows) = (spec_dims(128, 8, 256, 256, 512), 96usize);
+    spec.signs_in = false;
+    spec.signs_out = false;
+    let g = moe_graph(spec, None);
+    let fname = "trellis_k4_pmul1x";
+    let f = named(fname).unwrap();
+    let mut rng = Noise(0xFCA5_7001);
+    let picks: Vec<u32> = (0..rows * spec.top_k)
+        .map(|i| ((i * 17 + i / spec.top_k * 5) % spec.experts) as u32)
+        .collect();
+    let wts = vec![0.125f32; rows * spec.top_k];
+    let x_t = fill_f32(vec![rows, spec.hidden], 0.5, &mut rng);
+    let p_t = Tensor::u32(vec![rows, spec.top_k], picks);
+    let w_t = Tensor::f32(vec![rows, spec.top_k], wts);
+    let dims = [(256, 256), (256, 256), (256, 512)];
+    let mut weights = Vec::new();
+    let mut ref_w = Vec::new();
+    for (in_d, out_d) in dims {
+        let packed = pack_cycled([spec.experts, in_d, out_d], fname, 1, &mut rng);
+        let su = fill_f32(vec![spec.experts, in_d], 1.0, &mut rng);
+        let sv = fill_f32(vec![spec.experts, out_d], 0.25, &mut rng);
+        let raw = Tensor::f32(vec![spec.experts, out_d, in_d], f.unpack_all(&packed));
+        ref_w.extend([raw, su.clone(), sv.clone()]);
+        weights.push((packed, su, sv));
+    }
+    let want = run(&g, &ref_w, 0, &[x_t.clone(), p_t.clone(), w_t.clone()])
+        .unwrap()
+        .remove(0)
+        .floats()
+        .unwrap()
+        .to_vec();
+    for dual in [0u8, 1] {
+        let mut dev = moe_dev(&ctx.1, Compute::Bf16, fname, true);
+        for ks in [
+            "ordered=0",
+            "fused_cast=1",
+            "bm=16",
+            "down_swizzle=2",
+            &format!("dual_ob={dual}"),
+        ] {
+            dev.knobs
+                .parse(&format!("picked_trellis_moe_prefill:{ks}"))
+                .unwrap();
+        }
+        let plan = low(&g, rows as u64, &dev);
+        assert!(has_rule(&plan, "picked_trellis_moe_prefill"));
+        let mut runner = open(plan, &ctx.0).unwrap();
+        for (idx, (packed, su, sv)) in weights.iter().enumerate() {
+            let base = (idx * 3) as u32;
+            runner
+                .load_weight(base, &Weight::Packed(f, packed.clone()))
+                .unwrap();
+            runner.load(base + 1, su.view()).unwrap();
+            runner.load(base + 2, sv.view()).unwrap();
+        }
+        for iter in 0..40 {
+            let got = runner
+                .run(&[x_t.view(), p_t.view(), w_t.view()])
+                .unwrap()
+                .remove(0)
+                .floats()
+                .unwrap()
+                .to_vec();
+            assert_parity(&format!("fcast_dual{dual}_it{iter}"), &got, &want, 0.99);
+        }
+    }
+}
