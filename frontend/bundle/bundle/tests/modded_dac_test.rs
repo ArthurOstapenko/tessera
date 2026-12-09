@@ -48,8 +48,13 @@ fn gate_e2() {
         codec.reset_slot(s).unwrap();
     }
     let slice = &codes[..4 * NUM_CODEBOOKS];
-    let b = codec
-        .decode_frames(&[0, 1], &[slice, slice].concat(), 4)
-        .unwrap();
+    let batch = [slice, slice].concat();
+    let b = codec.decode_frames(&[0, 1], &batch, 4).unwrap();
     assert!(max_lsb(&b[..4 * FRAME_SAMPLES], &stream) <= 1);
+    for s in 0..2 {
+        codec.reset_slot(s).unwrap();
+    }
+    codec.launch_decode_frames(&[0, 1], &batch, 4).unwrap();
+    let async_b = codec.finish_decode_frames().unwrap();
+    assert_eq!(async_b, b);
 }

@@ -207,6 +207,31 @@ impl ModdedDac {
         )?))
     }
 
+    /// Whether the decoder runner supports side-lane GPU overlap.
+    pub fn supports_overlap(&self) -> bool {
+        self.0.stream.supports_overlap()
+    }
+
+    /// Queues frame-major `[M, stride, 10]` decode asynchronously on `OVERLAP_LANE`.
+    pub fn launch_decode_frames(
+        &mut self,
+        slots: &[usize],
+        codes_frame_major: &[i32],
+        stride: usize,
+    ) -> Result<(), Error> {
+        let nq = self.num_codebooks();
+        self.0
+            .stream
+            .launch_decode_frames(slots, codes_frame_major, stride, nq)
+    }
+
+    /// Waits for the queued decode and returns mono 16-bit PCM.
+    pub fn finish_decode_frames(&mut self) -> Result<Vec<i16>, Error> {
+        Ok(tessera_engine::modded_dac::f32_to_s16(
+            &self.0.stream.finish_decode_frames_f32()?,
+        ))
+    }
+
     /// Encodes 44.1 kHz f32 PCM into frame-major `[F * 10]` codes.
     pub fn encode_audio(&mut self, pcm_44k: &[f32]) -> Result<Vec<i32>, Error> {
         let hop = self.frame_samples();

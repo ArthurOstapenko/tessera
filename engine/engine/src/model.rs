@@ -3,10 +3,12 @@
 use crate::progress::{Progress, Unit};
 use crate::{Error, Reads};
 use std::borrow::Cow;
+use std::sync::Arc;
 use tessera_engine_hooks::{resolve_activations, stored_device};
 use tessera_graph::{DimExpr, DimName, Graph, Shape, Size};
 use tessera_interp::Tensor;
-use tessera_lower::{Cache, Device, Recipe, Settings, Weight};
+use tessera_lower::{Cache, Device, Plan, Recipe, Settings, Weight};
+use tessera_run::slice::{OVERLAP_EV_DONE, OVERLAP_EV_TAPS, OVERLAP_LANE};
 use tessera_run::{Run, open};
 
 /// Plans on a runner, lowered once per launch sizes.
@@ -25,6 +27,20 @@ enum Executor {
 
 pub(crate) use tessera_run::trim_heap;
 
+/// Planned shape metadata shared between feed and readback.
+struct Layout {
+    plan: Arc<Plan>,
+    sizes: Vec<(DimName, u64)>,
+    planned: Vec<(DimName, u64)>,
+    bucketed: bool,
+}
+
+/// In-flight overlapped forward pass queued on `OVERLAP_LANE`.
+enum PendingRun {
+    Queued(Layout),
+    Ready(Vec<Tensor>),
+}
+
 pub struct Model {
     graph: Graph,
     executor: Executor,
@@ -34,6 +50,16 @@ pub struct Model {
     bounded: Vec<DimName>,
     /// Dimensions planned at power-of-two buckets.
     buckets: Vec<DimName>,
+    /// Active overlapped forward pass awaiting `finish_overlap`.
+    pending: Option<PendingRun>,
+}
+
+impl Drop for Model {
+    fn drop(&mut self) {
+        if self.pending.is_some() {
+            let _ = self.finish_overlap();
+        }
+    }
 }
 
 /// Whether `name` appears bare on entry 0 inputs.
@@ -50,7 +76,7 @@ fn ported(g: &Graph, name: DimName) -> bool {
 fn sizes_of(
     g: &Graph,
     bounded: &[DimName],
-    inputs: &[Tensor],
+    inputs: &[&Tensor],
 ) -> Result<Vec<(DimName, u64)>, Error> {
     let mut sizes: Vec<(DimName, u64)> = Vec::new();
     for (port, t) in g.entries[0].inputs.iter().zip(inputs) {
@@ -189,6 +215,7 @@ impl Model {
             reads: settings.reads,
             bounded,
             buckets: Vec::new(),
+            pending: None,
         })
     }
 
@@ -259,13 +286,22 @@ impl Model {
         }
     }
 
+    /// Whether the underlying runner supports side-lane overlap.
+    pub fn supports_overlap(&self) -> bool {
+        matches!(&self.executor, Executor::Planned(p) if p.runner.supports_overlap())
+    }
+
     /// Plans a launch on `inputs` without running it.
     pub fn plan_for(&mut self, inputs: &[Tensor]) -> Result<(), Error> {
+        if self.pending.is_some() {
+            let _ = self.finish_overlap()?;
+        }
         let Executor::Planned(p) = &mut self.executor else {
             return Ok(());
         };
         let g = &self.graph;
-        let sizes = sizes_of(g, &self.bounded, inputs)?;
+        let refs: Vec<&Tensor> = inputs.iter().collect();
+        let sizes = sizes_of(g, &self.bounded, &refs)?;
         let (plan, _) = p
             .plans
             .upto_shared(g, 0, &sizes, &self.buckets, &p.device)?;
@@ -275,62 +311,153 @@ impl Model {
 
     /// One launch of the forward entry: every output, in order.
     pub fn run(&mut self, inputs: &[Tensor]) -> Result<Vec<Tensor>, Error> {
+        let refs: Vec<&Tensor> = inputs.iter().collect();
+        self.run_refs(&refs)
+    }
+
+    /// One launch of the forward entry from borrowed input tensors.
+    pub fn run_refs(&mut self, inputs: &[&Tensor]) -> Result<Vec<Tensor>, Error> {
+        if self.pending.is_some() {
+            let _ = self.finish_overlap()?;
+        }
         let g = &self.graph;
         let sizes = sizes_of(g, &self.bounded, inputs)?;
         match &mut self.executor {
             Executor::Interpreted(weights, store) => {
-                tessera_interp::run_kept(g, weights, store, 0, inputs).map_err(Error::from)
+                let owned: Vec<Tensor> = inputs.iter().map(|t| (*t).clone()).collect();
+                tessera_interp::run_kept(g, weights, store, 0, &owned).map_err(Error::from)
             }
             Executor::Planned(p) => {
-                let (plan, bound) = p
-                    .plans
-                    .upto_shared(g, 0, &sizes, &self.buckets, &p.device)?;
-                p.runner.replan_shared(plan.clone())?;
-                p.runner.bind_all(&bound);
-                if bound.is_empty() {
-                    let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
-                    p.runner.feed(&views)?;
-                    p.runner.submit(0..plan.steps.len())?;
-                    let read = |o: &tessera_lower::Output| Ok(p.runner.read(o.slot)?);
-                    return plan.outputs.iter().map(read).collect();
-                }
-                let mut planned = sizes.clone();
-                for (name, n) in &bound {
-                    let at = planned.iter_mut().find(|(d, _)| d == name);
-                    at.expect("a bounded dimension").1 = u64::from(*n);
-                }
-                // Inputs pad with zeros to the bucket.
-                let entry = &g.entries[0];
-                let mut fed = Vec::with_capacity(inputs.len());
-                for (at, (t, port)) in inputs.iter().zip(&entry.inputs).enumerate() {
-                    let axes = &port.ty.shape;
-                    if !t.filled() || t.shape != extents(g, axes, &sizes) {
-                        return Err(tessera_run::Error::InputShape(at).into());
-                    }
-                    let want = extents(g, axes, &planned);
-                    fed.push(match t.shape == want {
-                        true => Cow::Borrowed(t),
-                        false => Cow::Owned(fitted(t, axes, &want, &self.buckets)?),
-                    });
-                }
-                let views: Vec<_> = fed.iter().map(|t| t.view()).collect();
-                p.runner.feed(&views)?;
-                p.runner.submit(0..plan.steps.len())?;
-                let mut out = Vec::with_capacity(plan.outputs.len());
-                for (o, at) in plan.outputs.iter().zip(&entry.outputs) {
-                    let axes = &g.nodes[at.node.0 as usize].ty.shape;
-                    let view = p.runner.held().view(o.slot);
-                    let view = view.reshape(extents(g, axes, &planned));
-                    let full = view.and_then(|v| v.to_tensor());
-                    let full = full.map_err(tessera_run::Error::from)?;
-                    let want = extents(g, axes, &sizes);
-                    out.push(match full.shape == want {
-                        true => full,
-                        false => fitted(&full, axes, &want, &self.buckets)?,
-                    });
-                }
-                Ok(out)
+                let layout = prepare_and_feed(p, g, &self.buckets, sizes, inputs)?;
+                p.runner.submit(0..layout.plan.steps.len())?;
+                read_outputs(p, g, &self.buckets, &layout)
             }
         }
     }
+
+    /// Queues a forward launch on `OVERLAP_LANE` without blocking the host.
+    pub fn launch_overlap(&mut self, inputs: &[&Tensor]) -> Result<(), Error> {
+        if self.pending.is_some() {
+            let _ = self.finish_overlap()?;
+        }
+        if !self.supports_overlap() {
+            let outs = self.run_refs(inputs)?;
+            self.pending = Some(PendingRun::Ready(outs));
+            return Ok(());
+        }
+        let g = &self.graph;
+        let sizes = sizes_of(g, &self.bounded, inputs)?;
+        let Executor::Planned(p) = &mut self.executor else {
+            unreachable!("supports_overlap requires a planned runner");
+        };
+        let layout = prepare_and_feed(p, g, &self.buckets, sizes, inputs)?;
+        p.runner.record_lane(0, OVERLAP_EV_TAPS)?;
+        p.runner.set_lane(OVERLAP_LANE);
+        let res = (|| -> Result<(), Error> {
+            p.runner.wait_lane(OVERLAP_LANE, OVERLAP_EV_TAPS)?;
+            p.runner.queue(0..layout.plan.steps.len())?;
+            p.runner.record_lane(OVERLAP_LANE, OVERLAP_EV_DONE)?;
+            Ok(())
+        })();
+        p.runner.set_lane(0);
+        res?;
+        self.pending = Some(PendingRun::Queued(layout));
+        Ok(())
+    }
+
+    /// Waits for and reads outputs from the active overlapped launch.
+    pub fn finish_overlap(&mut self) -> Result<Option<Vec<Tensor>>, Error> {
+        let Some(pending) = self.pending.take() else {
+            return Ok(None);
+        };
+        match pending {
+            PendingRun::Ready(outs) => Ok(Some(outs)),
+            PendingRun::Queued(layout) => {
+                let Executor::Planned(p) = &mut self.executor else {
+                    unreachable!("queued overlap requires a planned runner");
+                };
+                p.runner.wait_lane(0, OVERLAP_EV_DONE)?;
+                let outs = read_outputs(p, &self.graph, &self.buckets, &layout)?;
+                Ok(Some(outs))
+            }
+        }
+    }
+}
+
+/// Lowers, binds, pads if bucketed, and feeds inputs into `p.runner`.
+fn prepare_and_feed(
+    p: &mut Planned,
+    g: &Graph,
+    buckets: &[DimName],
+    sizes: Vec<(DimName, u64)>,
+    inputs: &[&Tensor],
+) -> Result<Layout, Error> {
+    let (plan, bound) = p.plans.upto_shared(g, 0, &sizes, buckets, &p.device)?;
+    p.runner.replan_shared(plan.clone())?;
+    p.runner.bind_all(&bound);
+    if bound.is_empty() {
+        let views: Vec<_> = inputs.iter().map(|t| t.view()).collect();
+        p.runner.feed(&views)?;
+        return Ok(Layout {
+            plan,
+            sizes,
+            planned: Vec::new(),
+            bucketed: false,
+        });
+    }
+    let mut planned = sizes.clone();
+    for (name, n) in &bound {
+        let at = planned.iter_mut().find(|(d, _)| d == name);
+        at.expect("a bounded dimension").1 = u64::from(*n);
+    }
+    // Inputs pad with zeros to the bucket.
+    let entry = &g.entries[0];
+    let mut fed = Vec::with_capacity(inputs.len());
+    for (at, (t, port)) in inputs.iter().zip(&entry.inputs).enumerate() {
+        let axes = &port.ty.shape;
+        if !t.filled() || t.shape != extents(g, axes, &sizes) {
+            return Err(tessera_run::Error::InputShape(at).into());
+        }
+        let want = extents(g, axes, &planned);
+        fed.push(match t.shape == want {
+            true => Cow::Borrowed(*t),
+            false => Cow::Owned(fitted(t, axes, &want, buckets)?),
+        });
+    }
+    let views: Vec<_> = fed.iter().map(|t| t.view()).collect();
+    p.runner.feed(&views)?;
+    Ok(Layout {
+        plan,
+        sizes,
+        planned,
+        bucketed: true,
+    })
+}
+
+/// Reads and unpads outputs from `p.runner` after execution completes.
+fn read_outputs(
+    p: &Planned,
+    g: &Graph,
+    buckets: &[DimName],
+    layout: &Layout,
+) -> Result<Vec<Tensor>, Error> {
+    if !layout.bucketed {
+        let read = |o: &tessera_lower::Output| Ok(p.runner.read(o.slot)?);
+        return layout.plan.outputs.iter().map(read).collect();
+    }
+    let entry = &g.entries[0];
+    let mut out = Vec::with_capacity(layout.plan.outputs.len());
+    for (o, at) in layout.plan.outputs.iter().zip(&entry.outputs) {
+        let axes = &g.nodes[at.node.0 as usize].ty.shape;
+        let view = p.runner.held().view(o.slot);
+        let view = view.reshape(extents(g, axes, &layout.planned));
+        let full = view.and_then(|v| v.to_tensor());
+        let full = full.map_err(tessera_run::Error::from)?;
+        let want = extents(g, axes, &layout.sizes);
+        out.push(match full.shape == want {
+            true => full,
+            false => fitted(&full, axes, &want, buckets)?,
+        });
+    }
+    Ok(out)
 }

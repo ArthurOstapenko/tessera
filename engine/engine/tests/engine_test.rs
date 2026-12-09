@@ -700,10 +700,15 @@ fn model_honors_reads() {
     model.load(&[spy]).unwrap();
     assert_eq!(*seen.lock().unwrap(), vec![Reads::Direct]);
     let inp = Tensor::f32(vec![2, 2, 2], vec![0.0; 8]);
-    let out = model.run(&[inp]).unwrap();
+    let want = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+    let out = model.run(std::slice::from_ref(&inp)).unwrap();
     assert_eq!(out[0].shape, vec![2, 2, 2]);
-    assert_eq!(
-        out[0].floats().unwrap(),
-        &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
-    );
+    assert_eq!(out[0].floats().unwrap(), &want);
+    let out_ref = model.run_refs(&[&inp]).unwrap();
+    assert_eq!(out_ref[0].floats().unwrap(), &want);
+    assert!(!model.supports_overlap());
+    model.launch_overlap(&[&inp]).unwrap();
+    let out_ov = model.finish_overlap().unwrap().unwrap();
+    assert_eq!(out_ov[0].floats().unwrap(), &want);
+    assert!(model.finish_overlap().unwrap().is_none());
 }

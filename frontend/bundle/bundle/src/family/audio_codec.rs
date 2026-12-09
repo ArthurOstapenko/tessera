@@ -371,21 +371,42 @@ pub(crate) struct StreamDecoderSpec {
 type OffsetFn = Box<dyn Fn(&[i32]) -> Vec<u32> + Send + Sync>;
 type TailFn = Box<dyn Fn(usize, usize) -> Vec<u32> + Send + Sync>;
 
+/// In-flight overlapped decode batch awaiting `finish_decode_frames`.
+struct PendingDecode {
+    slots: Vec<usize>,
+    stride: usize,
+}
+
+fn decode_refs<'a>(
+    dyn_in: &'a [Tensor; 9],
+    k3: Option<&'a Tensor>,
+    ids: &'a [Tensor; 3],
+    ids_k2: &'a Tensor,
+) -> Vec<&'a Tensor> {
+    let mut refs = Vec::with_capacity(14);
+    refs.extend(dyn_in[..8].iter());
+    if let Some(t) = k3 {
+        refs.push(t);
+    }
+    refs.extend([&ids[0], &ids[1], &ids[2], ids_k2, &dyn_in[8]]);
+    refs
+}
+
 /// Shared streaming audio codec decoder runtime across DAC/BigVGAN families.
 pub(crate) struct StreamDecoder {
     slots: StreamSlots,
     model: Model,
-    dec_k3: Option<Vec<Vec<u32>>>,
-    dec_ids: Vec<[Vec<u32>; 3]>,
-    dec_ids_k2: Vec<Vec<u32>>,
+    dec_k3: Option<Vec<Tensor>>,
+    dec_ids: Vec<[Tensor; 3]>,
+    dec_ids_k2: Vec<Tensor>,
     hop: usize,
-    max_up_in: usize,
     up0: usize,
     up1: usize,
     codebooks: usize,
     tail_per_b: usize,
     offset_fn: OffsetFn,
     tail_fn: TailFn,
+    pending: Option<PendingDecode>,
 }
 
 impl StreamDecoder {
@@ -410,18 +431,25 @@ impl StreamDecoder {
         let max_up_in = spec.hop / spec.last_stride;
         let dec_k3 = spec.with_k3.then(|| {
             (1..=spec.max_stride)
-                .map(|s| causal_conv_ids(s, 3, 1))
+                .map(|s| Tensor::u32(vec![s, 3], causal_conv_ids(s, 3, 1)))
                 .collect()
         });
         let dec_ids = (1..=spec.max_stride)
             .map(|s| {
+                let id_len = s * spec.hop;
                 std::array::from_fn(|r| {
-                    causal_conv_ids(s * spec.hop, 7, spec.dilations[r] as usize)
+                    Tensor::u32(
+                        vec![id_len, 7],
+                        causal_conv_ids(id_len, 7, spec.dilations[r] as usize),
+                    )
                 })
             })
             .collect();
         let dec_ids_k2 = (1..=spec.max_stride)
-            .map(|s| causal_conv_ids(s * max_up_in, 2, 1))
+            .map(|s| {
+                let up_len = s * max_up_in;
+                Tensor::u32(vec![up_len, 2], causal_conv_ids(up_len, 2, 1))
+            })
             .collect();
         Ok(Self {
             slots,
@@ -430,13 +458,13 @@ impl StreamDecoder {
             dec_ids,
             dec_ids_k2,
             hop: spec.hop,
-            max_up_in,
             up0: spec.up0,
             up1: spec.up1,
             codebooks: spec.codebooks,
             tail_per_b: spec.tail_per_b,
             offset_fn: Box::new(offset_fn),
             tail_fn: Box::new(tail_fn),
+            pending: None,
         })
     }
 
@@ -460,8 +488,51 @@ impl StreamDecoder {
         self.model.device()
     }
 
+    pub(crate) fn supports_overlap(&self) -> bool {
+        self.model.supports_overlap()
+    }
+
+    pub(crate) fn drain_pending(&mut self) -> Result<(), Error> {
+        if self.pending.is_some() {
+            let _ = self.finish_decode_frames_f32()?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn reset_slot(&mut self, slot: usize) -> Result<(), Error> {
+        self.drain_pending()?;
         self.slots.reset_slot(slot)
+    }
+
+    fn build_decode_inputs(
+        &self,
+        slots: &[usize],
+        codes_frame_major: &[i32],
+        stride: usize,
+        nq: usize,
+    ) -> Result<[Tensor; 9], Error> {
+        let m = slots.len();
+        self.slots
+            .validate_batch(slots, codes_frame_major.len(), nq, stride)?;
+        let codes = Tensor::u32(vec![m, stride, nq], (self.offset_fn)(codes_frame_major));
+        let (slots_t, pos_t) = axis_tensors(slots, &self.slots.pos, stride, 1);
+        let (slots_u0, pos_u0) = axis_tensors(slots, &self.slots.pos, stride, self.up0);
+        let (slots_u1, pos_u1) = axis_tensors(slots, &self.slots.pos, stride, self.up1);
+        let state = self.slots.pack_state(slots);
+        let tail_ids = Tensor::u32(vec![m * self.tail_per_b], (self.tail_fn)(m, stride));
+        Ok([
+            codes, slots_t, pos_t, slots_u0, pos_u0, slots_u1, pos_u1, state, tail_ids,
+        ])
+    }
+
+    fn apply_decode_outputs(
+        &mut self,
+        slots: &[usize],
+        stride: usize,
+        outs: &[Tensor],
+    ) -> Result<Vec<f32>, Error> {
+        self.slots.commit(slots, outs[1].floats()?, stride);
+        Ok(outs[0].floats()?.to_vec())
     }
 
     pub(crate) fn decode_frames_f32(
@@ -471,34 +542,52 @@ impl StreamDecoder {
         stride: usize,
         nq: usize,
     ) -> Result<Vec<f32>, Error> {
-        let m = slots.len();
-        self.slots
-            .validate_batch(slots, codes_frame_major.len(), nq, stride)?;
-        let codes = Tensor::u32(vec![m, stride, nq], (self.offset_fn)(codes_frame_major));
-        let (slots_t, pos_t) = axis_tensors(slots, &self.slots.pos, stride, 1);
-        let (slots_u0, pos_u0) = axis_tensors(slots, &self.slots.pos, stride, self.up0);
-        let (slots_u1, pos_u1) = axis_tensors(slots, &self.slots.pos, stride, self.up1);
-        let state = self.slots.pack_state(slots);
-        let id_len = stride * self.hop;
-        let ids = &self.dec_ids[stride - 1];
-        let [ids0, ids1, ids2] =
-            std::array::from_fn(|r| Tensor::u32(vec![id_len, 7], ids[r].clone()));
-        let ids_k2 = Tensor::u32(
-            vec![stride * self.max_up_in, 2],
-            self.dec_ids_k2[stride - 1].clone(),
+        self.drain_pending()?;
+        let dyn_in = self.build_decode_inputs(slots, codes_frame_major, stride, nq)?;
+        let k3 = self.dec_k3.as_ref().map(|v| &v[stride - 1]);
+        let refs = decode_refs(
+            &dyn_in,
+            k3,
+            &self.dec_ids[stride - 1],
+            &self.dec_ids_k2[stride - 1],
         );
-        let tail_ids = Tensor::u32(vec![m * self.tail_per_b], (self.tail_fn)(m, stride));
-        let mut inputs = Vec::with_capacity(14);
-        inputs.extend([
-            codes, slots_t, pos_t, slots_u0, pos_u0, slots_u1, pos_u1, state,
-        ]);
-        if let Some(k3) = &self.dec_k3 {
-            inputs.push(Tensor::u32(vec![stride, 3], k3[stride - 1].clone()));
-        }
-        inputs.extend([ids0, ids1, ids2, ids_k2, tail_ids]);
-        let outs = self.model.run(&inputs)?;
-        self.slots.commit(slots, outs[1].floats()?, stride);
-        Ok(outs[0].floats()?.to_vec())
+        let outs = self.model.run_refs(&refs)?;
+        self.apply_decode_outputs(slots, stride, &outs)
+    }
+
+    pub(crate) fn launch_decode_frames(
+        &mut self,
+        slots: &[usize],
+        codes_frame_major: &[i32],
+        stride: usize,
+        nq: usize,
+    ) -> Result<(), Error> {
+        self.drain_pending()?;
+        let dyn_in = self.build_decode_inputs(slots, codes_frame_major, stride, nq)?;
+        let k3 = self.dec_k3.as_ref().map(|v| &v[stride - 1]);
+        let refs = decode_refs(
+            &dyn_in,
+            k3,
+            &self.dec_ids[stride - 1],
+            &self.dec_ids_k2[stride - 1],
+        );
+        self.model.launch_overlap(&refs)?;
+        self.pending = Some(PendingDecode {
+            slots: slots.to_vec(),
+            stride,
+        });
+        Ok(())
+    }
+
+    pub(crate) fn finish_decode_frames_f32(&mut self) -> Result<Vec<f32>, Error> {
+        let Some(p) = self.pending.take() else {
+            return Err(format!("{}: no pending decode to finish", self.slots.tag).into());
+        };
+        let outs = self
+            .model
+            .finish_overlap()?
+            .ok_or_else(|| format!("{}: decoder had no pending overlap", self.slots.tag))?;
+        self.apply_decode_outputs(&p.slots, p.stride, &outs)
     }
 
     pub(crate) fn decode_streamed(
@@ -650,6 +739,7 @@ impl<F: CodecFamily> CodecRunner<F> {
 
     /// Lazily opens the FP32 encoder and encodes mono PCM.
     pub(crate) fn encode_audio(&mut self, pcm: &[f32], hop: usize) -> Result<Vec<i32>, Error> {
+        self.stream.drain_pending()?;
         if pcm.is_empty() {
             return Ok(Vec::new());
         }

@@ -53,10 +53,6 @@ impl Runner for Drama3Backend {
         self.0.step_backbone(slots).map_err(|e| e.to_string())
     }
 
-    fn step_frames(&mut self, slots: &[usize]) -> Result<Vec<[i32; 11]>, String> {
-        self.0.step_frames(slots).map_err(|e| e.to_string())
-    }
-
     fn deactivate_slot(&mut self, slot: usize) {
         self.0.deactivate_slot(slot);
     }
@@ -78,6 +74,25 @@ impl Codec for DacBackend {
         self.0
             .decode_frames(slots, codes, stride)
             .map_err(|e| e.to_string())
+    }
+
+    fn supports_overlap(&self) -> bool {
+        self.0.supports_overlap()
+    }
+
+    fn launch_decode_frames(
+        &mut self,
+        slots: &[usize],
+        codes: &[i32],
+        stride: usize,
+    ) -> Result<(), String> {
+        self.0
+            .launch_decode_frames(slots, codes, stride)
+            .map_err(|e| e.to_string())
+    }
+
+    fn finish_decode_frames(&mut self) -> Result<Vec<i16>, String> {
+        self.0.finish_decode_frames().map_err(|e| e.to_string())
     }
 
     fn encode_audio(&mut self, pcm_44k: &[f32]) -> Result<Vec<i32>, String> {

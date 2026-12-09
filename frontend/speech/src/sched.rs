@@ -30,8 +30,6 @@ pub(crate) trait Runner {
 
     fn step_backbone(&mut self, slots: &[usize]) -> Result<(), String>;
 
-    fn step_frames(&mut self, slots: &[usize]) -> Result<Vec<[i32; 11]>, String>;
-
     fn deactivate_slot(&mut self, slot: usize);
 }
 
@@ -45,6 +43,24 @@ pub(crate) trait Codec {
         codes: &[i32],
         stride: usize,
     ) -> Result<Vec<i16>, String>;
+
+    fn supports_overlap(&self) -> bool {
+        false
+    }
+
+    fn launch_decode_frames(
+        &mut self,
+        slots: &[usize],
+        codes: &[i32],
+        stride: usize,
+    ) -> Result<(), String> {
+        let _ = (slots, codes, stride);
+        Err("codec does not support async overlap".into())
+    }
+
+    fn finish_decode_frames(&mut self) -> Result<Vec<i16>, String> {
+        Err("codec does not support async overlap".into())
+    }
 
     fn encode_audio(&mut self, pcm_44k: &[f32]) -> Result<Vec<i32>, String>;
 }
@@ -207,20 +223,30 @@ impl<R: Runner, C: Codec> Engine<R, C> {
     fn run(mut self, queue: Arc<Queue>) {
         loop {
             self.service_encodes(&queue);
-            self.admit_slots(&queue);
             let active: Vec<usize> = self
                 .slots
                 .iter()
                 .enumerate()
                 .filter_map(|(i, s)| s.is_some().then_some(i))
                 .collect();
-            if active.is_empty() {
-                if !queue.wait_work() {
-                    break;
-                }
-                continue;
+            let (ready, mut need_bb, length_done) = if active.is_empty() {
+                ([Vec::new(), Vec::new(), Vec::new()], Vec::new(), Vec::new())
+            } else {
+                self.step_tower_active(&active)
+            };
+            self.admit_slots(&queue, &mut need_bb);
+            if !need_bb.is_empty() {
+                need_bb.sort_unstable();
             }
-            self.step_active(&active);
+            self.flush_and_backbone(&ready, &need_bb);
+            for s in length_done {
+                if self.slots[s].is_some() {
+                    self.finish_slot(s, Finish::Length);
+                }
+            }
+            if !self.slots.iter().any(Option::is_some) && !queue.wait_work() {
+                break;
+            }
         }
         for s in 0..self.slots.len() {
             if let Some(mut st) = self.slots[s].take() {
@@ -240,10 +266,9 @@ impl<R: Runner, C: Codec> Engine<R, C> {
         }
     }
 
-    fn admit_slots(&mut self, queue: &Queue) {
+    fn admit_slots(&mut self, queue: &Queue, need_bb: &mut Vec<usize>) {
         let had_active = self.slots.iter().any(Option::is_some);
         let immediate = self.strides.first() == Some(&1);
-        let mut need_bb = Vec::new();
         for s in 0..self.slots.len() {
             if self.slots[s].is_some() {
                 continue;
@@ -291,11 +316,6 @@ impl<R: Runner, C: Codec> Engine<R, C> {
             if had_active {
                 break;
             }
-        }
-        if !need_bb.is_empty()
-            && let Err(message) = self.runner.step_backbone(&need_bb)
-        {
-            self.fail_slots(&need_bb, &message);
         }
     }
 
@@ -378,26 +398,27 @@ impl<R: Runner, C: Codec> Engine<R, C> {
         true
     }
 
-    fn step_active(&mut self, active: &[usize]) {
-        let rows = match self.runner.step_frames(active) {
+    fn step_tower_active(&mut self, active: &[usize]) -> ([Vec<usize>; 3], Vec<usize>, Vec<usize>) {
+        let mut ready: [Vec<usize>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+        let mut need_bb = Vec::new();
+        let mut length_done = Vec::new();
+        let rows = match self.runner.step_tower(active) {
             Ok(r) if r.len() == active.len() => r,
             Ok(r) => {
                 let msg = format!(
-                    "step_frames returned {} rows for {} slots",
+                    "step_tower returned {} rows for {} slots",
                     r.len(),
                     active.len()
                 );
                 self.fail_slots(active, &msg);
-                return;
+                return (ready, need_bb, length_done);
             }
             Err(message) => {
                 self.fail_slots(active, &message);
-                return;
+                return (ready, need_bb, length_done);
             }
         };
         let cb = self.info.codebooks;
-        let mut ready: [Vec<usize>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-        let mut length_done = Vec::new();
         for (m, &s) in active.iter().enumerate() {
             let row = rows[m];
             if row[0] as u32 == self.info.eos_token {
@@ -412,9 +433,11 @@ impl<R: Runner, C: Codec> Engine<R, C> {
             let target = self.strides[st.stride_idx.min(self.strides.len() - 1)];
             let unflushed = st.pending.len() / cb;
             let mut alive = true;
+            let mut queued_pcm = false;
             if unflushed >= target {
                 if st.params.emit_pcm {
                     ready[stride_bucket(target)].push(s);
+                    queued_pcm = true;
                 } else {
                     let take = target * cb;
                     let codes = if st.params.emit_codes {
@@ -437,37 +460,81 @@ impl<R: Runner, C: Codec> Engine<R, C> {
                 self.slots[s] = None;
                 self.runner.deactivate_slot(s);
             } else if st.frames_done >= st.params.max_frames {
-                length_done.push(s);
+                if queued_pcm {
+                    length_done.push(s);
+                } else {
+                    self.finish_slot(s, Finish::Length);
+                }
+            } else {
+                need_bb.push(s);
             }
         }
+        (ready, need_bb, length_done)
+    }
+
+    /// Runs codec flushes and `step_backbone`, overlapping the heaviest bucket.
+    fn flush_and_backbone(&mut self, ready: &[Vec<usize>; 3], need_bb: &[usize]) {
+        let overlap_bucket = if !need_bb.is_empty() && self.codec.supports_overlap() {
+            (0..BUCKET_STRIDES.len())
+                .rev()
+                .find(|&bi| !ready[bi].is_empty())
+        } else {
+            None
+        };
         for (bi, &stride) in BUCKET_STRIDES.iter().enumerate() {
-            if !ready[bi].is_empty() {
+            if !ready[bi].is_empty() && Some(bi) != overlap_bucket {
                 self.decode_batch(&ready[bi], stride);
             }
         }
-        for s in length_done {
-            if self.slots[s].is_some() {
-                self.finish_slot(s, Finish::Length);
+        let Some(bi) = overlap_bucket else {
+            if !need_bb.is_empty()
+                && let Err(message) = self.runner.step_backbone(need_bb)
+            {
+                self.fail_slots(need_bb, &message);
             }
+            return;
+        };
+        let batch = &ready[bi];
+        let stride = BUCKET_STRIDES[bi];
+        let codes = self.collect_codes(batch, stride);
+        if let Err(message) = self.codec.launch_decode_frames(batch, &codes, stride) {
+            self.fail_slots(batch, &message);
+            let live_bb: Vec<usize> = need_bb
+                .iter()
+                .copied()
+                .filter(|&s| self.slots[s].is_some())
+                .collect();
+            if !live_bb.is_empty()
+                && let Err(bb_err) = self.runner.step_backbone(&live_bb)
+            {
+                self.fail_slots(&live_bb, &bb_err);
+            }
+            return;
+        }
+        let bb_res = self.runner.step_backbone(need_bb);
+        let dec_res = self.codec.finish_decode_frames();
+        if let Err(message) = bb_res {
+            self.fail_slots(need_bb, &message);
+        }
+        match dec_res {
+            Ok(samples) => self.deliver_decoded(batch, stride, &samples),
+            Err(message) => self.fail_slots(batch, &message),
         }
     }
 
-    fn decode_batch(&mut self, batch: &[usize], stride: usize) {
-        let cb = self.info.codebooks;
-        let take = stride * cb;
+    fn collect_codes(&self, batch: &[usize], stride: usize) -> Vec<i32> {
+        let take = stride * self.info.codebooks;
         let mut codes = Vec::with_capacity(batch.len() * take);
         for &s in batch {
             if let Some(st) = self.slots[s].as_ref() {
                 codes.extend_from_slice(&st.pending[..take]);
             }
         }
-        let samples = match self.codec.decode_frames(batch, &codes, stride) {
-            Ok(p) => p,
-            Err(message) => {
-                self.fail_slots(batch, &message);
-                return;
-            }
-        };
+        codes
+    }
+
+    fn deliver_decoded(&mut self, batch: &[usize], stride: usize, samples: &[i16]) {
+        let take = stride * self.info.codebooks;
         let chunk_samples = stride * self.info.frame_samples;
         if samples.len() != batch.len() * chunk_samples {
             self.fail_slots(
@@ -503,6 +570,14 @@ impl<R: Runner, C: Codec> Engine<R, C> {
                 self.slots[s] = None;
                 self.runner.deactivate_slot(s);
             }
+        }
+    }
+
+    fn decode_batch(&mut self, batch: &[usize], stride: usize) {
+        let codes = self.collect_codes(batch, stride);
+        match self.codec.decode_frames(batch, &codes, stride) {
+            Ok(samples) => self.deliver_decoded(batch, stride, &samples),
+            Err(message) => self.fail_slots(batch, &message),
         }
     }
 

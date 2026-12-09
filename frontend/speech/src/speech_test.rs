@@ -271,7 +271,14 @@ fn speech_routes() {
     );
 }
 
-struct FakeRunner(Vec<usize>, Arc<Mutex<Vec<usize>>>);
+#[derive(Default)]
+struct Trace {
+    off: Vec<usize>,
+    dec: Vec<usize>,
+    log: Vec<String>,
+}
+
+struct FakeRunner(Vec<usize>, Arc<Mutex<Trace>>, Option<usize>, usize);
 impl Runner for FakeRunner {
     fn prefill_slot(
         &mut self,
@@ -285,47 +292,79 @@ impl Runner for FakeRunner {
         Ok(())
     }
     fn step_tower(&mut self, slots: &[usize]) -> Result<Vec<[i32; 11]>, String> {
-        self.emit(slots)
-    }
-    fn step_backbone(&mut self, _: &[usize]) -> Result<(), String> {
-        Ok(())
-    }
-    fn step_frames(&mut self, slots: &[usize]) -> Result<Vec<[i32; 11]>, String> {
-        self.emit(slots)
-    }
-    fn deactivate_slot(&mut self, s: usize) {
-        self.1.lock().unwrap().push(s);
-    }
-}
-impl FakeRunner {
-    fn emit(&mut self, slots: &[usize]) -> Result<Vec<[i32; 11]>, String> {
         Ok(slots
             .iter()
-            .map(|&s| {
-                let v = self.0[s] as i32;
-                if v == 0 {
-                    return [248_046, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            .map(|&s| match self.0[s] as i32 {
+                0 => [248_046, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                v => {
+                    self.0[s] -= 1;
+                    [SEM0 + v, v, v, v, v, v, v, v, v, v, v]
                 }
-                self.0[s] -= 1;
-                [SEM0 + v, v, v, v, v, v, v, v, v, v, v]
             })
             .collect())
     }
+    fn step_backbone(&mut self, slots: &[usize]) -> Result<(), String> {
+        self.3 += 1;
+        self.1.lock().unwrap().log.push(format!("bb:{slots:?}"));
+        if self.2 == Some(self.3) {
+            return Err("backbone fault".into());
+        }
+        Ok(())
+    }
+    fn deactivate_slot(&mut self, s: usize) {
+        self.1.lock().unwrap().off.push(s);
+    }
 }
 
-struct FakeCodec(Arc<Mutex<Vec<usize>>>);
+struct FakeCodec(Arc<Mutex<Trace>>, Option<Vec<i16>>);
 impl Codec for FakeCodec {
     fn reset_slot(&mut self, _: usize) -> Result<(), String> {
         Ok(())
     }
     fn decode_frames(&mut self, slots: &[usize], c: &[i32], st: usize) -> Result<Vec<i16>, String> {
         assert_eq!(c.len(), slots.len() * st * CB);
-        self.0.lock().unwrap().push(st);
+        self.0.lock().unwrap().dec.push(st);
         Ok(vec![42i16; slots.len() * st * 4])
+    }
+    fn supports_overlap(&self) -> bool {
+        true
+    }
+    fn launch_decode_frames(
+        &mut self,
+        slots: &[usize],
+        c: &[i32],
+        st: usize,
+    ) -> Result<(), String> {
+        assert!(c.len() == slots.len() * st * CB && self.1.is_none());
+        let mut t = self.0.lock().unwrap();
+        t.dec.push(st);
+        t.log.push(format!("launch:{slots:?}:{st}"));
+        self.1 = Some(vec![42i16; slots.len() * st * 4]);
+        Ok(())
+    }
+    fn finish_decode_frames(&mut self) -> Result<Vec<i16>, String> {
+        self.0.lock().unwrap().log.push("finish".into());
+        self.1.take().ok_or_else(|| "no pending".into())
     }
     fn encode_audio(&mut self, pcm: &[f32]) -> Result<Vec<i32>, String> {
         Ok(vec![pcm.len() as i32; CB])
     }
+}
+
+fn spawn_fake(fail_bb: Option<usize>) -> (Scheduler, Arc<Mutex<Trace>>) {
+    let tr = Arc::new(Mutex::new(Trace::default()));
+    let mut info = MockSpeech(None).info();
+    info.frame_samples = 4;
+    let tc = tr.clone();
+    let sc = Scheduler::spawn(4, vec![1, 1, 2, 4], move || {
+        Ok((
+            FakeRunner(vec![0; 4], tc.clone(), fail_bb, 0),
+            FakeCodec(tc, None),
+            info,
+        ))
+    })
+    .unwrap();
+    (sc, tr)
 }
 
 #[test]
@@ -333,14 +372,7 @@ fn sched_flow() {
     assert_eq!(parse_strides(None).unwrap(), vec![1, 1, 2, 4]);
     assert_eq!(max_stride(&parse_strides(Some("2, 4")).unwrap()), 4);
     assert!(parse_strides(Some("3")).is_err() && parse_strides(Some("x")).is_err());
-    let (off, dec) = (Arc::new(Mutex::new(vec![])), Arc::new(Mutex::new(vec![])));
-    let mut info = MockSpeech(None).info();
-    info.frame_samples = 4;
-    let (off_c, dec_c) = (off.clone(), dec.clone());
-    let sc = Scheduler::spawn(4, vec![1, 1, 2, 4], move || {
-        Ok((FakeRunner(vec![0; 4], off_c), FakeCodec(dec_c), info))
-    })
-    .unwrap();
+    let (sc, tr) = spawn_fake(None);
     assert_eq!(sc.encode_audio(&[0.0; 8]).unwrap(), vec![8; CB]);
     let p = SpeechParams {
         max_frames: 10,
@@ -371,7 +403,6 @@ fn sched_flow() {
         vec![(1, 8, 10), (1, 8, 10), (2, 16, 20), (3, 24, 30)]
     );
     assert_eq!(fin, Some((Finish::Stop, 7)));
-    assert_eq!(*dec.lock().unwrap(), vec![1, 1, 2, 2, 1]);
     let (tx2, rx2) = mpsc::channel();
     let p2 = SpeechParams {
         max_frames: 5,
@@ -390,7 +421,22 @@ fn sched_flow() {
     .unwrap();
     assert!(matches!(rx2.recv().unwrap(), SpeechStep::Chunk(c) if c.frames == 1));
     drop(sc);
-    assert!(off.lock().unwrap().contains(&0));
+    let g = tr.lock().unwrap();
+    let li = g.log.iter().position(|e| e == "launch:[0]:1").unwrap();
+    assert_eq!(&g.dec[..5], &[1, 1, 2, 2, 1]);
+    assert_eq!(&g.log[li..li + 3], ["launch:[0]:1", "bb:[0]", "finish"]);
+    assert!(g.off.contains(&0));
+    let (sc2, tr2) = spawn_fake(Some(2));
+    let (tx3, rx3) = mpsc::channel();
+    sc2.synthesize(vec![5], 1, p, Box::new(move |s| tx3.send(s).is_ok()))
+        .unwrap();
+    assert!(
+        rx3.into_iter()
+            .any(|s| matches!(s, SpeechStep::Error { .. }))
+    );
+    let g2 = tr2.lock().unwrap();
+    let ei = g2.log.iter().position(|e| e == "launch:[0]:1").unwrap();
+    assert_eq!(&g2.log[ei..ei + 3], ["launch:[0]:1", "bb:[0]", "finish"]);
 }
 
 const Q3_CB: usize = 16;
