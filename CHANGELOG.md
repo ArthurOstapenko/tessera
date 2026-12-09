@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.6.8](https://github.com/kindlingai/tessera/compare/v0.6.7...v0.6.8) (2026-12-09)
+
+
+### Bug Fixes
+
+* **ci:** fall back to hosted runners when RUNNERS_* vars are empty on fork PRs ([c504a2b](https://github.com/kindlingai/tessera/commit/c504a2b4b7bdf41626c37bc3a07e97d2ea71b78e))
+* **ci:** pin fork fallback for platforms and docker jobs to ubuntu-24.04 ([0fbce26](https://github.com/kindlingai/tessera/commit/0fbce26f2a7b7fdc19692bc21020e4c6c26b0f64))
+* **cuda:** guard cp.async wait in mx8_tile for sm_75 ([#2721](https://github.com/kindlingai/tessera/issues/2721)) ([edb435c](https://github.com/kindlingai/tessera/commit/edb435c058435064cd66506a3b6aec4c761d215d))
+* **engine,hooks,speculate:** keep host state snapshots above a memory floor ([#2236](https://github.com/kindlingai/tessera/issues/2236)) ([0804ebe](https://github.com/kindlingai/tessera/commit/0804ebeadf397a6d000f640bab65e4680ca953d9))
+
+
+### Performance
+
+* **cuda-attention,device:** fuse WHT-128 Q/out rotations into MLA int4 attend & reduce ([#2714](https://github.com/kindlingai/tessera/issues/2714)) ([8eab045](https://github.com/kindlingai/tessera/commit/8eab045091c744672d1ead4096f71fff3cae34a8))
+* **cuda-rocm-trellis:** extend dense MXFP8 prefill to k1p5, tighten smem, add live parity test ([#2717](https://github.com/kindlingai/tessera/issues/2717)) ([40166e8](https://github.com/kindlingai/tessera/commit/40166e8b89e00df839d53dce1669cd84155c661a))
+* **cuda-trellis:** avoid sm_121 prefill wave tails and over-split-K ([#2715](https://github.com/kindlingai/tessera/issues/2715)) ([11204d4](https://github.com/kindlingai/tessera/commit/11204d4957df7aa4daee62d78f565594127a81fb))
+* **cuda-trellis:** extend MXFP8 dense prefill to mul1_f16 weights ([#2723](https://github.com/kindlingai/tessera/issues/2723)) ([c99d55a](https://github.com/kindlingai/tessera/commit/c99d55af40b027184306aeddbaf71c58719cd249))
+* **cuda-trellis:** extend sm_121 fused MoE decode and low-rpe prefill ([#2722](https://github.com/kindlingai/tessera/issues/2722)) ([ec87fe3](https://github.com/kindlingai/tessera/commit/ec87fe339e4356757731672f5474c6c56916fa50))
+* **cuda-trellis:** zero fused-cast MoE down slices in L2 and tune sm_121 narrow FFN ([#2718](https://github.com/kindlingai/tessera/issues/2718)) ([a0d422e](https://github.com/kindlingai/tessera/commit/a0d422ebb9b9b31bb6d08cc90823bff1b29d1f08))
+* **device-linear,cuda-linear:** tune sm_121 MXFP8 r64 and mid-batch split-K ([#2712](https://github.com/kindlingai/tessera/issues/2712)) ([51473ee](https://github.com/kindlingai/tessera/commit/51473ee118b94921160b619f925a95cca364446c))
+* **speculate:** prefill several prompts in one BatchMtp launch ([#2253](https://github.com/kindlingai/tessera/issues/2253)) ([1a5449d](https://github.com/kindlingai/tessera/commit/1a5449d292c6290431a9336eb731fbebd2d0e798))
+
 ## [0.6.7](https://github.com/kindlingai/tessera/compare/v0.6.6...v0.6.7) (2026-12-09)
 
 
