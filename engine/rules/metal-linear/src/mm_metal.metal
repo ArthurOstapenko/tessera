@@ -349,3 +349,58 @@ MM_BLOCK(mxfp8, MM_MXFP8)
 MM_BLOCK(q8_0, MM_Q8_0)
 MM_BLOCK(int4_g32, MM_INT4_G32)
 MM_BLOCK(q4_0, MM_Q4_0)
+
+#if __METAL_VERSION__ >= 400
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace mpp::tensor_ops;
+constant uint MM_TX_STRIDE = 40u;
+using MmTxDevF = tensor<device float, dextents<int32_t, 2>, tensor_inline>;
+using MmTxGrpB = tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline>;
+
+// Metal 4 matmul2d prefill with bfloat weight SMEM.
+template <uint KIND, uint BM, uint BN>
+static inline void mm_tx_body(
+    device const float *x, device const uchar *w, device float *out,
+    uint m, uint n, uint k, uint tg_id, uint tid, threadgroup bfloat sb[BN][MM_TX_STRIDE]) {
+    uint tiles_m = (m + BM - 1u) / BM, tiles_n = (n + BN - 1u) / BN, band = min(16u, tiles_m);
+    uint group = tg_id / (band * tiles_n), rem = tg_id - group * (band * tiles_n);
+    uint first_m = group * band, rows_in = min(band, tiles_m - first_m);
+    uint row0 = (first_m + rem % rows_in) * BM, col0 = (rem / rows_in) * BN;
+    if (row0 >= m || col0 >= n) return;
+    uint rem_m = min(BM, m - row0), rem_n = min(BN, n - col0);
+    constexpr auto desc = matmul2d_descriptor(
+        BM, BN, MM_BK, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    auto acc = op.template get_destination_cooperative_tensor<MmTxDevF, MmTxGrpB, float>();
+    #pragma unroll
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i) if (acc.is_valid_element(i)) acc[i] = 0.0f;
+    MmTxGrpB tb(&sb[0][0], dextents<int32_t, 2>(int(MM_BK), int(rem_n)), array<int32_t, 2>({1, int(MM_TX_STRIDE)}));
+    uint sub = tid & 3u, c = sub * 8u, r0 = tid >> 2u;
+    for (uint k0 = 0u; k0 < k; k0 += MM_BK) {
+        #pragma unroll
+        for (uint r = r0; r < BN; r += 32u) {
+            float4 b0 = 0.0f, b1 = 0.0f;
+            if (col0 + r < n) mm_load_w8<KIND>(w, col0 + r, k0, sub, k, b0, b1);
+            *(threadgroup bfloat4 *)(&sb[r][c]) = bfloat4(b0);
+            *(threadgroup bfloat4 *)(&sb[r][c + 4u]) = bfloat4(b1);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        MmTxDevF ta((device float *)(x + ulong(row0) * k + k0), dextents<int32_t, 2>(int(MM_BK), int(rem_m)), array<int32_t, 2>({1, int(k)}));
+        op.run(ta, tb, acc);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    acc.store(MmTxDevF(out + ulong(row0) * n + col0, dextents<int32_t, 2>(int(rem_n), int(rem_m)), array<int32_t, 2>({1, int(n)})));
+}
+
+#define MM_TX_PAIR(S, K) \
+kernel void mm_tx32_##S(MM_ARGS) { threadgroup bfloat sb[64u][MM_TX_STRIDE]; mm_tx_body<K, 32u, 64u>(x, w, out, m, n, k, tg_id, tid, sb); } \
+kernel void mm_tx64_##S(MM_ARGS) { threadgroup bfloat sb[128u][MM_TX_STRIDE]; mm_tx_body<K, 64u, 128u>(x, w, out, m, n, k, tg_id, tid, sb); }
+
+MM_TX_PAIR(f16, MM_F16)
+MM_TX_PAIR(fp8, MM_FP8)
+MM_TX_PAIR(mxfp8, MM_MXFP8)
+MM_TX_PAIR(q8_0, MM_Q8_0)
+MM_TX_PAIR(int4_g32, MM_INT4_G32)
+MM_TX_PAIR(q4_0, MM_Q4_0)
+#endif

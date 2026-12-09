@@ -79,6 +79,7 @@ fn mm_metal_matches() {
         (32, 64, 64),
         (37, 131, 96),
         (71, 73, 37),
+        (131, 1409, 96),
     ];
     let fill = |s: Vec<usize>, d: &mut Noise| {
         Tensor::f32(
@@ -123,6 +124,24 @@ fn mm_metal_matches() {
             }
             let got = check(&g, m, pins(fname), &w_t, &x_t);
             assert!(max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap()) < tol);
+            if Device::guess(&settings).platform.limits.tensor_ops
+                && fname != "bf16"
+                && m >= 17
+                && k.is_multiple_of(32)
+            {
+                let d_tx = Device::guess(&settings)
+                    .pinned(pins(fname))
+                    .with_compute(tessera_lower::Compute::Bf16);
+                let p_tx = lower(&g, 0, &[(Rows, m as u64)], &d_tx).unwrap();
+                let pref = if m >= 64 && n >= 128 {
+                    "mm_tx64_"
+                } else {
+                    "mm_tx32_"
+                };
+                assert!(p_tx.steps[0].kernel.source().entry().starts_with(pref));
+                let tx = run_floats(p_tx, &settings, &w_t, &x_t);
+                assert!(max_abs_diff(tx.floats().unwrap(), got.floats().unwrap()) < 5e-2);
+            }
         }
     }
     let w_pin = |f: &str| Pins::default().pin("w", named(f).unwrap());
@@ -196,5 +215,25 @@ fn small_tile_select() {
     assert_eq!(
         lower(&g, 0, &[(Rows, 64)], &dev_bf16).unwrap().steps[0].rule,
         "tiled_metal"
+    );
+    // Metal 4 tensor_ops selection under Compute::Bf16, fallback under Exact.
+    let mut tx_p = m4_pro(false);
+    (tx_p.limits.msl_bfloat, tx_p.limits.tensor_ops) = (true, true);
+    let g2 = vocab(256, 2048, 2048, 0);
+    for (m, want) in [(24u64, "mm_tx32_mxfp8"), (256, "mm_tx64_mxfp8")] {
+        let d = Device::guess(&host())
+            .on(tx_p.clone())
+            .pinned(pins("mxfp8"))
+            .with_compute(tessera_lower::Compute::Bf16);
+        let s = &lower(&g2, 0, &[(Rows, m)], &d).unwrap().steps[0];
+        assert!(s.kernel.source().entry() == want && s.kernel.needs().tensor_ops);
+    }
+    let d_ex = Device::guess(&host()).on(tx_p).pinned(pins("mxfp8"));
+    assert_eq!(
+        lower(&g2, 0, &[(Rows, 256)], &d_ex).unwrap().steps[0]
+            .kernel
+            .source()
+            .entry(),
+        "mm64_mxfp8"
     );
 }

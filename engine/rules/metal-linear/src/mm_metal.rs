@@ -9,6 +9,10 @@ use tessera_lower::{
 
 const LACKS: &[Backend] = Backend::Metal.others();
 const SOURCE: &str = include_str!("mm_metal.metal");
+const TX_SOURCE: &str = concat!(
+    "// tessera:safe_math\n// tessera:metal4\n",
+    include_str!("mm_metal.metal")
+);
 /// Low default guess so Metal prefers native prefill matmul.
 const GUESS: f64 = 1.0e-12;
 const EPI_BIAS: u32 = 1;
@@ -52,6 +56,24 @@ const ENTRIES: &[Entry] = &[
     ("q4_0", 32, 9, Some("mm16_q4_0"), "mm32_q4_0", "mm64_q4_0"),
 ];
 
+fn tx_entry(form: &str, m64: bool) -> Option<&'static str> {
+    Some(match (form, m64) {
+        ("f16", false) => "mm_tx32_f16",
+        ("f16", true) => "mm_tx64_f16",
+        ("fp8", false) => "mm_tx32_fp8",
+        ("fp8", true) => "mm_tx64_fp8",
+        ("mxfp8", false) => "mm_tx32_mxfp8",
+        ("mxfp8", true) => "mm_tx64_mxfp8",
+        ("q8_0", false) => "mm_tx32_q8_0",
+        ("q8_0", true) => "mm_tx64_q8_0",
+        ("int4_g32", false) => "mm_tx32_int4_g32",
+        ("int4_g32", true) => "mm_tx64_int4_g32",
+        ("q4_0", false) => "mm_tx32_q4_0",
+        ("q4_0", true) => "mm_tx64_q4_0",
+        _ => return None,
+    })
+}
+
 fn tail_entry(form: &str, m32: bool) -> &'static str {
     match (form, m32) {
         ("f16", true) => "mm32_f16_tail",
@@ -66,9 +88,9 @@ fn tail_entry(form: &str, m32: bool) -> &'static str {
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = "mm_metal",
-    source = tessera_lower::Source::metal(SOURCE, self.entry),
+    source = mm_source(self),
     order = Order::PerConfig,
-    sizes = [self.m, self.n, self.k],
+    sizes = [self.m, self.n, self.k, usize::from(self.tensor) + 1],
     work = self.m * self.n * self.k,
     guess = GUESS,
     emits = crate::f32_only,
@@ -86,8 +108,14 @@ struct MetalMm {
     bn: usize,
     bk: usize,
     epi: u32,
+    tensor: bool,
     form: &'static dyn Stored,
     entry: &'static str,
+}
+
+fn mm_source(k: &MetalMm) -> tessera_lower::Source {
+    let src = if k.tensor { TX_SOURCE } else { SOURCE };
+    tessera_lower::Source::metal(src, k.entry)
 }
 
 fn mm_accepts(k: &MetalMm, input: usize, form: &dyn Stored) -> bool {
@@ -100,20 +128,26 @@ fn mm_accepts(k: &MetalMm, input: usize, form: &dyn Stored) -> bool {
     }
 }
 
-fn mm_threads(bm: usize) -> usize {
-    if bm <= 32 { 128 } else { 256 }
+fn mm_threads(k: &MetalMm) -> usize {
+    if k.tensor || k.bm <= 32 { 128 } else { 256 }
 }
 
 fn mm_smem(k: &MetalMm) -> usize {
-    (k.bm + k.bn) * (k.bk + 4) * 4
+    if k.tensor {
+        k.bn * (k.bk + 8) * 2
+    } else {
+        (k.bm + k.bn) * (k.bk + 4) * 4
+    }
 }
 
 fn mm_needs(k: &MetalMm) -> Needs {
     Needs {
         lanes: 32,
         group_bytes: mm_smem(k),
-        group_threads: mm_threads(k.bm),
-        tile: true,
+        group_threads: mm_threads(k),
+        tile: !k.tensor,
+        msl_bfloat: k.tensor,
+        tensor_ops: k.tensor,
         compiler: true,
         lacks: LACKS,
         ..Needs::default()
@@ -122,7 +156,7 @@ fn mm_needs(k: &MetalMm) -> Needs {
 
 fn mm_load(k: &MetalMm, _: usize) -> Option<Load> {
     let (gm, gn) = (k.m.div_ceil(k.bm), k.n.div_ceil(k.bn));
-    let threads = mm_threads(k.bm);
+    let threads = mm_threads(k);
     let mut reads = vec![
         (4 * k.m * k.k) as f64,
         (gm.div_ceil(16) * k.form.bytes(k.n * k.k)) as f64,
@@ -138,7 +172,7 @@ fn mm_load(k: &MetalMm, _: usize) -> Option<Load> {
         trips: k.k.div_ceil(k.bk) as f64,
         reads,
         written: (4 * k.m * k.n) as f64,
-        flight: 64.0,
+        flight: if k.tensor { 512.0 } else { 64.0 },
         group_bytes: mm_smem(k) as f64,
         ..Load::default()
     })
@@ -148,7 +182,7 @@ fn mm_launches(k: &MetalMm, step: &Step) -> Vec<Launch> {
     let shape = Shape::Grid {
         across: k.m.div_ceil(k.bm) * k.n.div_ceil(k.bn),
         down: 1,
-        threads: mm_threads(k.bm),
+        threads: mm_threads(k),
     };
     let other = step.read(if (k.epi & (EPI_BIAS | EPI_ADD)) != 0 {
         2
@@ -168,6 +202,29 @@ fn mm_launches(k: &MetalMm, step: &Step) -> Vec<Launch> {
     vec![Launch { args, shape }]
 }
 
+fn tx_kernel(site: &sites::Matmul, bk: usize) -> Option<MetalMm> {
+    let m64 = site.m >= 64 && site.n >= 128 && site.m.div_ceil(64) * site.n.div_ceil(128) >= 32;
+    let entry = tx_entry(site.form.name(), m64)?;
+    let (bm, bn) = if m64 { (64usize, 128) } else { (32, 64) };
+    if i32::try_from(bm.saturating_mul(site.k)).is_err()
+        || i32::try_from(site.m.min(bm).saturating_mul(site.n)).is_err()
+    {
+        return None;
+    }
+    Some(MetalMm {
+        m: site.m,
+        n: site.n,
+        k: site.k,
+        bm,
+        bn,
+        bk,
+        epi: 0,
+        tensor: true,
+        form: site.form,
+        entry,
+    })
+}
+
 fn base_site(tree: &Tree, at: T, epi: u32, other: Option<T>) -> Option<Vec<Draft>> {
     let site: sites::Matmul = tree.site(at)?;
     if site.picked.is_some()
@@ -181,7 +238,8 @@ fn base_site(tree: &Tree, at: T, epi: u32, other: Option<T>) -> Option<Vec<Draft
     }
     let &(fname, bk, min_m, e16, e32, e64) = ENTRIES.iter().find(|e| e.0 == site.form.name())?;
     let aligned = site.k.is_multiple_of(bk);
-    if (fname == "bf16" && tree.compute_at(at) == Compute::Bf16)
+    let compute = tree.compute_at(at);
+    if (fname == "bf16" && compute == Compute::Bf16)
         || site.m < min_m
         || (e16.is_some() && !aligned)
     {
@@ -209,14 +267,27 @@ fn base_site(tree: &Tree, at: T, epi: u32, other: Option<T>) -> Option<Vec<Draft
         bn,
         bk,
         epi,
+        tensor: false,
         form,
         entry,
     };
-    let reads = [Some(site.x), Some(site.w), other]
+    let reads: Vec<Read> = [Some(site.x), Some(site.w), other]
         .into_iter()
         .flatten()
-        .map(Read::Node);
-    Some(vec![Draft::new(kernel, reads, m * n)])
+        .map(Read::Node)
+        .collect();
+    let mut drafts = Vec::with_capacity(2);
+    if epi == 0
+        && compute == Compute::Bf16
+        && aligned
+        && m >= 17
+        && let Some(tx_k) = tx_kernel(&site, bk)
+    {
+        drafts.push(Draft::new(tx_k, reads.clone(), m * n).choice(0));
+    }
+    let idx = drafts.len();
+    drafts.push(Draft::new(kernel, reads, m * n).choice(idx));
+    Some(drafts)
 }
 
 fn match_add(tree: &Tree, add: T, act: u32) -> Option<Vec<Draft>> {
