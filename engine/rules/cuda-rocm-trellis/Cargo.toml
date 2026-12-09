@@ -9,7 +9,6 @@ description = "CUDA and ROCm trellis matmul kernels, registered as lowering rule
 [dependencies]
 tessera-device = { workspace = true }
 tessera-graph = { workspace = true }
-tessera-kernels = { workspace = true }
 tessera-linear = { workspace = true }
 tessera-lower = { workspace = true }
 tessera-registry = { workspace = true }
@@ -17,6 +16,7 @@ tessera-mem = { workspace = true }
 
 [dev-dependencies]
 tessera-device-linear = { workspace = true }
+tessera-kernels = { workspace = true }
 tessera-run-device = { workspace = true }
 tessera-gpukit = { workspace = true }
 tessera-interp = { workspace = true }

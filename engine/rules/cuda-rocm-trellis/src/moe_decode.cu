@@ -19,7 +19,8 @@ constexpr u32 DEC_UP_CLAMP = 1u << 10u, DEC_GATE_CLAMP = 1u << 11u, DEC_COMPACT_
 #if !defined(DEC_ONLY_KIND) || DEC_ONLY_KIND == 2 || DEC_ONLY_KIND == 3
 constexpr u32 DEC_HAS_SIGNS_OUT = 1u << 3u, DEC_SIGNS_OUT_BF16 = 1u << 4u;
 constexpr u32 DEC_DOWN_Y_BF16 = 1u << 5u, DEC_W_BF16 = 1u << 6u, DEC_NO_MIX = 1u << 7u;
-constexpr u32 DEC_OUT_BF16 = 1u << 8u, DEC_DOWN_COMPACT_ONE = 1u << 9u, DEC_ZERO_PHASE = 1u << 24u;
+constexpr u32 DEC_OUT_BF16 = 1u << 8u, DEC_DOWN_COMPACT_ONE = 1u << 9u;
+constexpr u32 DEC_FIXED_MIX = 1u << 10u, DEC_ZERO_PHASE = 1u << 24u;
 #endif
 }  // namespace
 
@@ -479,12 +480,63 @@ static __device__ __forceinline__ bool dec_maybe_zero(
     return true;
 }
 
+static __device__ __forceinline__ void dec_store4(void* dst, u64 off, const float v[4], bool bf16) {
+    if (bf16) *reinterpret_cast<uint2*>(reinterpret_cast<u16*>(dst) + off) =
+        make_uint2(prim::to_bf16x2(v[0], v[1]), prim::to_bf16x2(v[2], v[3]));
+    else *reinterpret_cast<float4*>(reinterpret_cast<float*>(dst) + off) = make_float4(v[0], v[1], v[2], v[3]);
+}
+
+static __device__ __noinline__ void dec_fixed_mix_reduce(
+    const void* pick_buf, const void* wts, float* out, u32 out_dim, u32 k_top, u32 flags,
+    u32 ob, u32 tok, u32 lane) {
+    asm volatile("fence.acquire.gpu;" ::: "memory");
+    u32 base = (ob << 7u) + (lane << 2u), base_rid = tok * k_top;
+    bool w_bf16 = (flags & DEC_W_BF16) != 0u, y_bf16 = (flags & DEC_DOWN_Y_BF16) != 0u;
+    float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (u32 ki = 0u; ki < k_top; ki++) {
+        u32 r_i = base_rid + ki;
+        float wt = w_bf16 ? prim::from_bf16(reinterpret_cast<const u16*>(wts)[r_i])
+                          : reinterpret_cast<const float*>(wts)[r_i];
+        u64 off = u64(r_i) * out_dim + base;
+        float4 p;
+        if (y_bf16) {
+            uint2 b2;
+            asm volatile("ld.global.cg.v2.u32 {%0,%1}, [%2];" : "=r"(b2.x), "=r"(b2.y)
+                         : "l"(reinterpret_cast<const u16*>(pick_buf) + off));
+            p = make_float4(prim::from_bf16(u16(b2.x)), prim::from_bf16(u16(b2.x >> 16u)),
+                            prim::from_bf16(u16(b2.y)), prim::from_bf16(u16(b2.y >> 16u)));
+        } else {
+            p = trellis::ld_cg_f4(reinterpret_cast<const float*>(pick_buf) + off);
+        }
+        s[0] = fmaf(p.x, wt, s[0]); s[1] = fmaf(p.y, wt, s[1]);
+        s[2] = fmaf(p.z, wt, s[2]); s[3] = fmaf(p.w, wt, s[3]);
+    }
+    dec_store4(out, u64(tok) * out_dim + base, s, (flags & DEC_OUT_BF16) != 0u);
+}
+
+static __device__ __forceinline__ void dec_fixed_mix_arrive(
+    const void* pick_buf, const void* wts, float* out, u32* cnt, u32 out_dim, u32 k_top,
+    u32 flags, u32 ob, u32 rid, u32 lane) {
+    __syncwarp();
+    u32 tok = rid / k_top, last = 0u;
+    if (lane == 0u) {
+        u32 cidx = tok * (out_dim >> 7u) + ob, old;
+        asm volatile("atom.release.gpu.global.add.u32 %0, [%1], 1;"
+                     : "=r"(old) : "l"(cnt + cidx) : "memory");
+        last = (old + 1u == k_top) ? 1u : 0u;
+        if (last) prim::store_relaxed_gpu(cnt + cidx, 0u);
+    }
+    if (__shfl_sync(0xFFFFFFFFu, last, 0) != 0u)
+        dec_fixed_mix_reduce(pick_buf, wts, out, out_dim, k_top, flags, ob, tok, lane);
+}
+
 // Off-rank picks get zero rows, so the sum skips them.
 template <bool DUAL>
 static __device__ __forceinline__ void dec_zero_off(
-    const u32* meta, float* out, u32 total_rows, u32 out_dim, u32 count, u32 first, u32 flags) {
+    const u32* meta, const void* wts, float* out, void* pick_buf, u32* cnt, u32 total_rows,
+    u32 out_dim, u32 count, u32 k_top, u32 first, u32 flags) {
     u32 ob0 = DUAL ? (blockIdx.x << 1u) : blockIdx.x, slot = blockIdx.y, n_ob = out_dim >> 7u;
-    if ((flags & DEC_NO_MIX) == 0u || ob0 >= n_ob) return;
+    if ((flags & (DEC_NO_MIX | DEC_FIXED_MIX)) == 0u || ob0 >= n_ob) return;
     u32 nr = 1u;
     const u32* rids = nullptr;
     if ((flags & DEC_GROUPED) != 0u) {
@@ -498,6 +550,20 @@ static __device__ __forceinline__ void dec_zero_off(
         if (slot >= total_rows) return;
         u32 raw = meta[slot];
         if (raw >= first && raw - first < count) return;
+    }
+    if ((flags & DEC_FIXED_MIX) != 0u) {
+        u32 j = threadIdx.x >> 5u, lane = threadIdx.x & 31u;
+        if (j < nr) {
+            u32 rid = rids != nullptr ? rids[j] : slot, n_pass = (DUAL && ob0 + 1u < n_ob) ? 2u : 1u;
+            bool y_bf16 = (flags & DEC_DOWN_Y_BF16) != 0u;
+            float z[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            for (u32 p = 0u; p < n_pass; p++) {
+                u32 ob = ob0 + p;
+                dec_store4(pick_buf, u64(rid) * out_dim + (ob << 7u) + (lane << 2u), z, y_bf16);
+                dec_fixed_mix_arrive(pick_buf, wts, out, cnt, out_dim, k_top, flags, ob, rid, lane);
+            }
+        }
+        return;
     }
     u32 cols = (DUAL && ob0 + 1u < n_ob) ? 256u : 128u;
     bool bf16 = (flags & DEC_OUT_BF16) != 0u;
@@ -530,8 +596,8 @@ static __device__ __forceinline__ void dec_down_mma(
 
 static __device__ __forceinline__ void dec_down_epilogue(
     const float acc[1][4], const float* down_sv, const void* signs_out, const void* wts,
-    float* out, u32 out_dim, u32 k_top, u32 flags, u32 slot, u32 ob, u32 raw, u32 nr,
-    const u32 sm_rids[8], u32 j, u32 lane, float sm_out[8][128]) {
+    float* out, void* pick_buf, u32* cnt, u32 out_dim, u32 k_top, u32 flags, u32 slot, u32 ob,
+    u32 raw, u32 nr, const u32 sm_rids[8], u32 j, u32 lane, float sm_out[8][128]) {
     dec_stage_acc(acc, nr, j, lane, sm_out);
     if (j >= nr) return;
     u32 base = (ob << 7u) + (lane << 2u);
@@ -550,14 +616,12 @@ static __device__ __forceinline__ void dec_down_epilogue(
     bool grouped = (flags & DEC_GROUPED) != 0u;
     u32 rid = grouped ? sm_rids[j] : slot;
     if ((flags & DEC_NO_MIX) != 0u) {
-        u64 off = u64(rid) * out_dim + base;
-        if ((flags & DEC_OUT_BF16) != 0u) {
-            u16* dst16 = reinterpret_cast<u16*>(out) + off;
-            *reinterpret_cast<uint2*>(dst16) =
-                make_uint2(prim::to_bf16x2(v[0], v[1]), prim::to_bf16x2(v[2], v[3]));
-        } else {
-            *reinterpret_cast<float4*>(out + off) = make_float4(v[0], v[1], v[2], v[3]);
-        }
+        dec_store4(out, u64(rid) * out_dim + base, v, (flags & DEC_OUT_BF16) != 0u);
+        return;
+    }
+    if ((flags & DEC_FIXED_MIX) != 0u) {
+        dec_store4(pick_buf, u64(rid) * out_dim + base, v, (flags & DEC_DOWN_Y_BF16) != 0u);
+        dec_fixed_mix_arrive(pick_buf, wts, out, cnt, out_dim, k_top, flags, ob, rid, lane);
         return;
     }
     if ((flags & DEC_DOWN_Y_BF16) != 0u) {
@@ -584,8 +648,9 @@ static __device__ __forceinline__ void dec_down_epilogue(
 template <u32 K2, u32 BOOK, bool DUAL, u32 WT_WORDS>
 static __device__ __forceinline__ void dec_down_body(
     const u32* down_btab, const u8* down_w, const u8* mat, const float* down_sv, const void* wts,
-    const void* signs_out, float* out, u32 out_dim, u32 ffn, u32 k_top, u32 flags, u32 ob0,
-    bool has1, u32 slot, u32 raw, u32 nr, const u32 sm_rids[8], dec_down_smem<WT_WORDS>& sm) {
+    const void* signs_out, float* out, void* pick_buf, u32* cnt, u32 out_dim, u32 ffn, u32 k_top,
+    u32 flags, u32 ob0, bool has1, u32 slot, u32 raw, u32 nr, const u32 sm_rids[8],
+    dec_down_smem<WT_WORDS>& sm) {
     constexpr u32 TB = 16u * K2;
     u32 tid = threadIdx.x, lane = tid & 31u, j = tid >> 5u;
     u32 chunks = ffn >> 7u;
@@ -646,13 +711,13 @@ static __device__ __forceinline__ void dec_down_body(
         bbuf ^= 1u;
     }
     trellis::scale_acc<BOOK, 1u>(acc0);
-    dec_down_epilogue(acc0, down_sv, signs_out, wts, out, out_dim, k_top, flags, slot, ob0,
-                      raw, nr, sm_rids, j, lane, sm.out);
+    dec_down_epilogue(acc0, down_sv, signs_out, wts, out, pick_buf, cnt, out_dim, k_top, flags,
+                      slot, ob0, raw, nr, sm_rids, j, lane, sm.out);
     if constexpr (DUAL) {
         if (has1) {
             trellis::scale_acc<BOOK, 1u>(acc1);
-            dec_down_epilogue(acc1, down_sv, signs_out, wts, out, out_dim, k_top, flags, slot, ob1,
-                              raw, nr, sm_rids, j, lane, sm.out);
+            dec_down_epilogue(acc1, down_sv, signs_out, wts, out, pick_buf, cnt, out_dim, k_top,
+                              flags, slot, ob1, raw, nr, sm_rids, j, lane, sm.out);
         }
     }
 }
@@ -663,20 +728,21 @@ struct dec_down_run {
     struct at {
         static __device__ __noinline__ void run(
             const u32* down_btab, const u8* down_w, const u8* mat, const float* down_sv,
-            const void* wts, const void* signs_out, float* out, u32 out_dim, u32 ffn, u32 k_top,
-            u32 flags, u32 ob0, bool has1, u32 slot, u32 raw, u32 nr, const u32 sm_rids[8],
-            dec_down_smem<2048u>& sm) {
+            const void* wts, const void* signs_out, float* out, void* pick_buf, u32* cnt,
+            u32 out_dim, u32 ffn, u32 k_top, u32 flags, u32 ob0, bool has1, u32 slot, u32 raw,
+            u32 nr, const u32 sm_rids[8], dec_down_smem<2048u>& sm) {
             dec_down_body<K2, BOOK, DUAL, 2048u>(down_btab, down_w, mat, down_sv, wts, signs_out,
-                                                 out, out_dim, ffn, k_top, flags, ob0, has1, slot,
-                                                 raw, nr, sm_rids, sm);
+                                                 out, pick_buf, cnt, out_dim, ffn, k_top, flags,
+                                                 ob0, has1, slot, raw, nr, sm_rids, sm);
         }
     };
 };
 
 #define DEC_DOWN_ARGS                                                                            \
     const u32* down_btab, const u32* meta, const u8* down_w, const float* down_sv,               \
-    const void* wts, const void* signs_out, float* out, u32 total_rows, u32 out_dim, u32 ffn,    \
-    u32 count, u32 k_top, u32 first, u32 k2, u32 book, u32 flags
+    const void* wts, const void* signs_out, float* out, void* pick_buf, u32* cnt,                \
+    u32 total_rows, u32 out_dim, u32 ffn, u32 count, u32 k_top, u32 first, u32 k2, u32 book,     \
+    u32 flags
 
 template <bool DUAL>
 static __device__ __forceinline__ bool dec_down_setup(
@@ -697,7 +763,8 @@ static __device__ __forceinline__ bool dec_down_setup(
     u32 ob0, slot; bool has1; dec_slot ds;                                                       \
     if (!dec_down_setup<DUAL>(meta, down_w, total_rows, out_dim, ffn, count, first, K2ARG,       \
                               flags, ob0, has1, slot, sm_rids, ds)) {                            \
-        dec_zero_off<DUAL>(meta, out, total_rows, out_dim, count, first, flags);                 \
+        dec_zero_off<DUAL>(meta, wts, out, pick_buf, cnt, total_rows, out_dim, count, k_top,     \
+                           first, flags);                                                        \
         return;                                                                                  \
     }
 
@@ -706,13 +773,13 @@ static __device__ __forceinline__ bool dec_down_setup(
         TESSERA_PDL(); (void)k2; (void)book;                                                     \
         DEC_DOWN_PROLOGUE(DUAL, K2, WT_WORDS)                                                    \
         dec_down_body<K2, BOOK, DUAL, WT_WORDS>(                                                 \
-            down_btab, down_w, ds.mat, down_sv, wts, signs_out, out, out_dim, ffn, k_top, flags, \
-            ob0, has1, slot, ds.raw, ds.nr, sm_rids, sm);                                        \
+            down_btab, down_w, ds.mat, down_sv, wts, signs_out, out, pick_buf, cnt, out_dim,     \
+            ffn, k_top, flags, ob0, has1, slot, ds.raw, ds.nr, sm_rids, sm);                     \
     }
 
 #define DEC_DOWN_CALL_ARGS                                                                       \
-    down_btab, down_w, ds.mat, down_sv, wts, signs_out, out, out_dim, ffn, k_top, flags, ob0,    \
-    has1, slot, ds.raw, ds.nr, sm_rids, sm
+    down_btab, down_w, ds.mat, down_sv, wts, signs_out, out, pick_buf, cnt, out_dim, ffn, k_top, \
+    flags, ob0, has1, slot, ds.raw, ds.nr, sm_rids, sm
 #define DEC_DOWN_WRAP(NAME, DUAL, BLK, CALL)                                                     \
     extern "C" __global__ __launch_bounds__(DEC_THREADS, BLK) void NAME(DEC_DOWN_ARGS) {         \
         TESSERA_PDL(); (void)book;                                                               \

@@ -3,16 +3,14 @@
 use super::cast_kernel;
 use super::moe::{BLOCK, coded_compute, group_draft, parse_trellis, prefill_min_rows};
 use super::moe_decode::{
-    DEC_BM, DEC_COMPACT_ONE, DEC_DOWN_COMPACT_ONE, DEC_DOWN_Y_BF16, DEC_GATE_CLAMP,
+    DEC_BM, DEC_COMPACT_ONE, DEC_DOWN_COMPACT_ONE, DEC_DOWN_Y_BF16, DEC_FIXED_MIX, DEC_GATE_CLAMP,
     DEC_GATE_SOFTCAP, DEC_GROUPED, DEC_HAS_SIGNS_IN, DEC_HAS_SIGNS_OUT, DEC_INNER_BF16, DEC_NO_MIX,
     DEC_OUT_BF16, DEC_PLAIN_RELU2, DEC_SIGNS_IN_BF16, DEC_SIGNS_OUT_BF16, DEC_UP_CLAMP,
     DEC_UP_SOFTCAP, DEC_UP_Y_BF16, DEC_W_BF16, DEC_X_BF16, DEC_X_ROUND_BF16, DecDown, DecFc1,
     DecKnobs, DecodeMoeTune, MoeChain, btab_chunk_words, decode_slots, match_signs_in,
 };
-use tessera_kernels::mean::Mean;
-use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::sites::Coded;
-use tessera_lower::{Compute, Draft, Extent, Read, T, Tree};
+use tessera_lower::{Compute, Draft, Read, T, Tree};
 
 pub(crate) struct DecodeChain {
     pub(crate) chain: MoeChain,
@@ -54,34 +52,31 @@ pub(crate) fn emit_decode_drafts(tree: &Tree, dc: DecodeChain, tune: &DecodeMoeT
     fc1_flags |= bit(c.down.x_bf16, DEC_INNER_BF16) | bit(compact_one, DEC_COMPACT_ONE);
 
     let atomic = !plain && tune.atomic_mix() != 0;
-    let down_flags = bit(!atomic, DEC_NO_MIX)
+    let fixed_mix = !plain && !atomic;
+    let out_bf16 = matches!(dc.mix, Some((_, true)));
+    let down_flags = bit(plain, DEC_NO_MIX)
+        | bit(fixed_mix, DEC_FIXED_MIX)
         | bit(compact_one, DEC_DOWN_COMPACT_ONE)
         | bit(dc.grouped, DEC_GROUPED)
         | bit(c.down.post == 1, DEC_HAS_SIGNS_OUT)
         | bit(c.down.post == 1 && c.down.o_bf16, DEC_SIGNS_OUT_BF16)
         | bit(c.down.y_bf16, DEC_DOWN_Y_BF16)
-        | bit(c.down.y_bf16 && !atomic, DEC_OUT_BF16)
+        | bit(
+            (plain && c.down.y_bf16) || (fixed_mix && out_bf16),
+            DEC_OUT_BF16,
+        )
         | bit(matches!(dc.mix, Some((true, _))), DEC_W_BF16);
-    let form = |bf16: bool| if bf16 { BF16_FORM } else { F32_FORM };
-    // Write rows once, then sum over k in order.
-    let mix = dc.mix.filter(|_| !atomic).map(|(w_bf16, out_bf16)| Mean {
-        outer: Extent::Fixed(c.rows),
-        count: Extent::Fixed(c.k_top),
-        count_b: 0,
-        inner: c.out_dim,
-        weighted: true,
-        joined: false,
-        x_form: form(c.down.y_bf16),
-        w_form: form(w_bf16),
-        out_form: form(out_bf16),
-    });
-    // BF16 pick rows fill half the f32 words.
-    let out_len = match (atomic, mix.is_some() && c.down.y_bf16) {
-        (true, _) => c.rows * c.out_dim,
-        (false, true) => (c.total_rows * c.out_dim).div_ceil(2),
-        (false, false) => c.total_rows * c.out_dim,
+    let out_len = if plain {
+        c.total_rows * c.out_dim
+    } else {
+        c.rows * c.out_dim
     };
-    let cast_bf16 = atomic && matches!(dc.mix, Some((_, true)));
+    let pick_len = if c.down.y_bf16 {
+        (c.total_rows * c.out_dim).div_ceil(2)
+    } else {
+        c.total_rows * c.out_dim
+    };
+    let cast_bf16 = atomic && out_bf16;
 
     let mut base_fc1_reads = vec![
         Read::Node(c.x_in),
@@ -179,14 +174,14 @@ pub(crate) fn emit_decode_drafts(tree: &Tree, dc: DecodeChain, tune: &DecodeMoeT
         let mut down_reads = base_down_reads.clone();
         down_reads[0] = Read::Draft(fc1_idx);
         down_reads[1] = ids_read;
-        drafts.push(Draft::new(down_k, down_reads, out_len).choice(way));
-
-        if let Some(mean) = mix {
-            let rows = [down_idx, down_idx].map(Read::Draft);
-            let reads = [rows[0], rows[1], Read::Node(c.w_t)];
-            let mixed = Draft::new(mean, reads, c.rows * c.out_dim);
-            drafts.push(mixed.choice(way));
+        let mut down_draft = Draft::new(down_k, down_reads, out_len);
+        if fixed_mix {
+            down_draft = down_draft
+                .scratch(pick_len)
+                .counters(c.rows * (c.out_dim / BLOCK));
         }
+        drafts.push(down_draft.choice(way));
+
         if cast_bf16 {
             let cast = cast_kernel(tree, out_len, c.rows);
             let draft = Draft::new(cast, [Read::Draft(down_idx)], out_len);

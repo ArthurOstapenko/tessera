@@ -40,6 +40,7 @@ pub(crate) const DEC_W_BF16: u32 = 1 << 6;
 pub(crate) const DEC_NO_MIX: u32 = 1 << 7;
 pub(crate) const DEC_OUT_BF16: u32 = 1 << 8;
 pub(crate) const DEC_DOWN_COMPACT_ONE: u32 = 1 << 9;
+pub(crate) const DEC_FIXED_MIX: u32 = 1 << 10;
 const DEC_ZERO_PHASE: u32 = 1 << 24;
 
 tessera_device::device_module!(
@@ -470,7 +471,7 @@ fn down_source(k: &DecDown) -> Source {
 #[launch(
     name = "picked_trellis_dec_down",
     source = down_source(self),
-    order = if (self.flags & DEC_NO_MIX) != 0 { Order::PerConfig } else { Order::Any },
+    order = if (self.flags & (DEC_NO_MIX | DEC_FIXED_MIX)) != 0 { Order::PerConfig } else { Order::Any },
     launches = down_launches,
     load = down_load,
     needs = dtr_needs(down_smem(self)),
@@ -564,6 +565,7 @@ pub(crate) fn down_two_phase(
 
 fn down_launches(k: &DecDown, step: &Step) -> Vec<Launch> {
     let has_sg = (k.flags & DEC_HAS_SIGNS_OUT) != 0;
+    let fixed_mix = (k.flags & DEC_FIXED_MIX) != 0;
     let make_args = |flags: u32| {
         vec![
             step.read(0),
@@ -573,6 +575,8 @@ fn down_launches(k: &DecDown, step: &Step) -> Vec<Launch> {
             step.read(4),
             step.read(if has_sg { 5 } else { 0 }),
             step.out(),
+            step.out_at(if fixed_mix { 1 } else { 0 }),
+            step.out_at(if fixed_mix { 2 } else { 0 }),
             Arg::count(k.total_rows),
             Arg::count(k.out_dim),
             Arg::count(k.ffn),
@@ -584,7 +588,7 @@ fn down_launches(k: &DecDown, step: &Step) -> Vec<Launch> {
             Arg::value(&flags),
         ]
     };
-    if (k.flags & DEC_NO_MIX) != 0 {
+    if (k.flags & (DEC_NO_MIX | DEC_FIXED_MIX)) != 0 {
         let n_ob = k.out_dim / BLOCK;
         let across = if k.dual_ob { n_ob.div_ceil(2) } else { n_ob };
         return vec![Launch {
