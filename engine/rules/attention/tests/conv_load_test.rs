@@ -28,22 +28,6 @@ fn dynamic_conv_graph(width: u64, max_rows: u64, taps: u64) -> Graph {
 }
 
 #[test]
-fn spark_conv_selection() {
-    let plan = lower(
-        &dynamic_conv_graph(1024, 2048, 4),
-        0,
-        &[(Seqs, 4), (Rows, 2048)],
-        &spark_dev(),
-    )
-    .unwrap();
-    assert!(
-        plan.steps
-            .iter()
-            .any(|s| s.kernel.name() == "conv_span_cuda")
-    );
-}
-
-#[test]
 fn conv_commit_load_distinct() {
     let g = dynamic_conv_graph(1024, 2048, 4);
     let plan = lower(

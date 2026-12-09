@@ -229,5 +229,645 @@
     "spread": [],
     "want": {"kernel": "flash_rows"},
     "tol": {"abs": 0.001, "peak": 0.0}
+  },
+  {
+    "name": "narrow_bf16_attend_dense",
+    "graph": {"listed": {"queries": {"step": 128}, "seqs": 4, "context": 256, "heads": 4, "kv_heads": 2, "head_dim": 32, "picks": 0, "sinks": false, "scale": 0.125, "mask": "Causal"}},
+    "sizes": {"Seqs": 4, "Rows": 1, "Context": 7, "Segments": 1},
+    "platform": "host",
+    "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "kept": "bf16", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "favor": "attend",
+    "live": true,
+    "layout": "dense",
+    "calls": [
+      {"slots": [0, 0, 0, 0, 0, 0], "positions": [0, 1, 2, 3, 4, 5], "sizes": {"Context": 6, "Segments": 1}},
+      {"slots": [0], "positions": [6], "sizes": {"Context": 7, "Segments": 1}}
+    ],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"all": [{"kernel": "attend_rows"}, {"decline": "widen"}, {"decline": "narrow"}]},
+    "tol": {"abs": 0.02, "peak": 0.0}
+  },
+  {
+    "name": "narrow_bf16_attend_interleaved",
+    "graph": {"listed": {"queries": {"step": 128}, "seqs": 4, "context": 256, "heads": 4, "kv_heads": 2, "head_dim": 32, "picks": 0, "sinks": false, "scale": 0.125, "mask": "Causal"}},
+    "sizes": {"Seqs": 4, "Rows": 1, "Context": 7, "Segments": 1},
+    "platform": "host",
+    "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "kept": "bf16", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "favor": "attend",
+    "live": true,
+    "layout": "interleaved",
+    "calls": [
+      {"slots": [0, 0, 0, 0, 0, 0], "positions": [0, 1, 2, 3, 4, 5], "sizes": {"Context": 6, "Segments": 1}},
+      {"slots": [0], "positions": [6], "sizes": {"Context": 7, "Segments": 1}}
+    ],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"all": [{"kernel": "attend_rows"}, {"decline": "widen"}, {"decline": "narrow"}]},
+    "tol": {"abs": 0.02, "peak": 0.0}
+  },
+  {
+    "name": "narrow_bf16_attend_paged",
+    "graph": {"listed": {"queries": {"step": 128}, "seqs": 4, "context": 256, "heads": 4, "kv_heads": 2, "head_dim": 32, "picks": 0, "sinks": false, "scale": 0.125, "mask": "Causal"}},
+    "sizes": {"Seqs": 4, "Rows": 1, "Context": 7, "Segments": 1},
+    "platform": "host",
+    "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "kept": "bf16", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "favor": "attend",
+    "live": true,
+    "layout": "paged",
+    "calls": [
+      {"slots": [0, 0, 0, 0, 0, 0], "positions": [0, 1, 2, 3, 4, 5], "sizes": {"Context": 6, "Segments": 1}},
+      {"slots": [0], "positions": [6], "sizes": {"Context": 7, "Segments": 1}}
+    ],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"all": [{"kernel": "attend_rows"}, {"decline": "widen"}, {"decline": "narrow"}]},
+    "tol": {"abs": 0.02, "peak": 0.0}
+  },
+  {
+    "name": "narrow_bf16_attend_paged16",
+    "graph": {"listed": {"queries": {"step": 128}, "seqs": 4, "context": 256, "heads": 4, "kv_heads": 2, "head_dim": 32, "picks": 0, "sinks": false, "scale": 0.125, "mask": "Causal"}},
+    "sizes": {"Seqs": 4, "Rows": 1, "Context": 7, "Segments": 1},
+    "platform": "host",
+    "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "kept": "bf16", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "favor": "attend",
+    "live": true,
+    "layout": "paged16",
+    "calls": [
+      {"slots": [0, 0, 0, 0, 0, 0], "positions": [0, 1, 2, 3, 4, 5], "sizes": {"Context": 6, "Segments": 1}},
+      {"slots": [0], "positions": [6], "sizes": {"Context": 7, "Segments": 1}}
+    ],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"all": [{"kernel": "attend_rows"}, {"decline": "widen"}, {"decline": "narrow"}]},
+    "tol": {"abs": 0.02, "peak": 0.0}
+  },
+  {
+    "name": "narrow_bf16_flash_dense",
+    "graph": {"listed": {"queries": {"step": 128}, "seqs": 4, "context": 256, "heads": 4, "kv_heads": 2, "head_dim": 32, "picks": 0, "sinks": false, "scale": 0.125, "mask": "Causal"}},
+    "sizes": {"Seqs": 4, "Rows": 1, "Context": 7, "Segments": 1},
+    "platform": "host",
+    "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "kept": "bf16", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "favor": "flash",
+    "live": true,
+    "layout": "dense",
+    "calls": [
+      {"slots": [0, 0, 0, 0, 0, 0], "positions": [0, 1, 2, 3, 4, 5], "sizes": {"Context": 6, "Segments": 1}},
+      {"slots": [0], "positions": [6], "sizes": {"Context": 7, "Segments": 1}}
+    ],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"all": [{"kernel": "flash_rows"}, {"decline": "widen"}, {"decline": "narrow"}]},
+    "tol": {"abs": 0.02, "peak": 0.0}
+  },
+  {
+    "name": "narrow_bf16_flash_interleaved",
+    "graph": {"listed": {"queries": {"step": 128}, "seqs": 4, "context": 256, "heads": 4, "kv_heads": 2, "head_dim": 32, "picks": 0, "sinks": false, "scale": 0.125, "mask": "Causal"}},
+    "sizes": {"Seqs": 4, "Rows": 1, "Context": 7, "Segments": 1},
+    "platform": "host",
+    "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "kept": "bf16", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "favor": "flash",
+    "live": true,
+    "layout": "interleaved",
+    "calls": [
+      {"slots": [0, 0, 0, 0, 0, 0], "positions": [0, 1, 2, 3, 4, 5], "sizes": {"Context": 6, "Segments": 1}},
+      {"slots": [0], "positions": [6], "sizes": {"Context": 7, "Segments": 1}}
+    ],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"all": [{"kernel": "listed_attend"}, {"decline": "widen"}, {"decline": "narrow"}]},
+    "tol": {"abs": 0.02, "peak": 0.0}
+  },
+  {
+    "name": "narrow_bf16_flash_paged",
+    "graph": {"listed": {"queries": {"step": 128}, "seqs": 4, "context": 256, "heads": 4, "kv_heads": 2, "head_dim": 32, "picks": 0, "sinks": false, "scale": 0.125, "mask": "Causal"}},
+    "sizes": {"Seqs": 4, "Rows": 1, "Context": 7, "Segments": 1},
+    "platform": "host",
+    "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "kept": "bf16", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "favor": "flash",
+    "live": true,
+    "layout": "paged",
+    "calls": [
+      {"slots": [0, 0, 0, 0, 0, 0], "positions": [0, 1, 2, 3, 4, 5], "sizes": {"Context": 6, "Segments": 1}},
+      {"slots": [0], "positions": [6], "sizes": {"Context": 7, "Segments": 1}}
+    ],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"all": [{"kernel": "flash_rows"}, {"decline": "widen"}, {"decline": "narrow"}]},
+    "tol": {"abs": 0.02, "peak": 0.0}
+  },
+  {
+    "name": "narrow_bf16_flash_paged16",
+    "graph": {"listed": {"queries": {"step": 128}, "seqs": 4, "context": 256, "heads": 4, "kv_heads": 2, "head_dim": 32, "picks": 0, "sinks": false, "scale": 0.125, "mask": "Causal"}},
+    "sizes": {"Seqs": 4, "Rows": 1, "Context": 7, "Segments": 1},
+    "platform": "host",
+    "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "kept": "bf16", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "favor": "flash",
+    "live": true,
+    "layout": "paged16",
+    "calls": [
+      {"slots": [0, 0, 0, 0, 0, 0], "positions": [0, 1, 2, 3, 4, 5], "sizes": {"Context": 6, "Segments": 1}},
+      {"slots": [0], "positions": [6], "sizes": {"Context": 7, "Segments": 1}}
+    ],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"all": [{"kernel": "flash_rows"}, {"decline": "widen"}, {"decline": "narrow"}]},
+    "tol": {"abs": 0.02, "peak": 0.0}
+  },
+  {
+    "name": "narrow_bf16_listed_dense",
+    "graph": {"listed": {"queries": {"step": 128}, "seqs": 4, "context": 256, "heads": 4, "kv_heads": 2, "head_dim": 32, "picks": 0, "sinks": false, "scale": 0.125, "mask": "Causal"}},
+    "sizes": {"Seqs": 4, "Rows": 1, "Context": 7, "Segments": 1},
+    "platform": "host",
+    "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "kept": "bf16", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "favor": "listed",
+    "live": true,
+    "layout": "dense",
+    "calls": [
+      {"slots": [0, 0, 0, 0, 0, 0], "positions": [0, 1, 2, 3, 4, 5], "sizes": {"Context": 6, "Segments": 1}},
+      {"slots": [0], "positions": [6], "sizes": {"Context": 7, "Segments": 1}}
+    ],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"all": [{"kernel": "listed_mix"}, {"decline": "widen"}, {"decline": "narrow"}]},
+    "tol": {"abs": 0.02, "peak": 0.0}
+  },
+  {
+    "name": "narrow_bf16_listed_fused_dense",
+    "graph": {"listed": {"queries": {"step": 128}, "seqs": 4, "context": 256, "heads": 4, "kv_heads": 2, "head_dim": 32, "picks": 0, "sinks": false, "scale": 0.125, "mask": "Causal"}},
+    "sizes": {"Seqs": 4, "Rows": 1, "Context": 7, "Segments": 1},
+    "platform": "host",
+    "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "kept": "bf16", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "favor": "listed_fused",
+    "live": true,
+    "layout": "dense",
+    "calls": [
+      {"slots": [0, 0, 0, 0, 0, 0], "positions": [0, 1, 2, 3, 4, 5], "sizes": {"Context": 6, "Segments": 1}},
+      {"slots": [0], "positions": [6], "sizes": {"Context": 7, "Segments": 1}}
+    ],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"all": [{"kernel": "listed_attend"}, {"decline": "widen"}, {"decline": "narrow"}]},
+    "tol": {"abs": 0.02, "peak": 0.0}
+  },
+  {
+    "name": "narrow_bf16_listed_fused_interleaved",
+    "graph": {"listed": {"queries": {"step": 128}, "seqs": 4, "context": 256, "heads": 4, "kv_heads": 2, "head_dim": 32, "picks": 0, "sinks": false, "scale": 0.125, "mask": "Causal"}},
+    "sizes": {"Seqs": 4, "Rows": 1, "Context": 7, "Segments": 1},
+    "platform": "host",
+    "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "kept": "bf16", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "favor": "listed_fused",
+    "live": true,
+    "layout": "interleaved",
+    "calls": [
+      {"slots": [0, 0, 0, 0, 0, 0], "positions": [0, 1, 2, 3, 4, 5], "sizes": {"Context": 6, "Segments": 1}},
+      {"slots": [0], "positions": [6], "sizes": {"Context": 7, "Segments": 1}}
+    ],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"all": [{"kernel": "listed_attend"}, {"decline": "widen"}, {"decline": "narrow"}]},
+    "tol": {"abs": 0.02, "peak": 0.0}
+  },
+  {
+    "name": "narrow_bf16_listed_fused_paged",
+    "graph": {"listed": {"queries": {"step": 128}, "seqs": 4, "context": 256, "heads": 4, "kv_heads": 2, "head_dim": 32, "picks": 0, "sinks": false, "scale": 0.125, "mask": "Causal"}},
+    "sizes": {"Seqs": 4, "Rows": 1, "Context": 7, "Segments": 1},
+    "platform": "host",
+    "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "kept": "bf16", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "favor": "listed_fused",
+    "live": true,
+    "layout": "paged",
+    "calls": [
+      {"slots": [0, 0, 0, 0, 0, 0], "positions": [0, 1, 2, 3, 4, 5], "sizes": {"Context": 6, "Segments": 1}},
+      {"slots": [0], "positions": [6], "sizes": {"Context": 7, "Segments": 1}}
+    ],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"all": [{"kernel": "listed_attend"}, {"decline": "widen"}, {"decline": "narrow"}]},
+    "tol": {"abs": 0.02, "peak": 0.0}
+  },
+  {
+    "name": "narrow_bf16_listed_fused_paged16",
+    "graph": {"listed": {"queries": {"step": 128}, "seqs": 4, "context": 256, "heads": 4, "kv_heads": 2, "head_dim": 32, "picks": 0, "sinks": false, "scale": 0.125, "mask": "Causal"}},
+    "sizes": {"Seqs": 4, "Rows": 1, "Context": 7, "Segments": 1},
+    "platform": "host",
+    "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "kept": "bf16", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "favor": "listed_fused",
+    "live": true,
+    "layout": "paged16",
+    "calls": [
+      {"slots": [0, 0, 0, 0, 0, 0], "positions": [0, 1, 2, 3, 4, 5], "sizes": {"Context": 6, "Segments": 1}},
+      {"slots": [0], "positions": [6], "sizes": {"Context": 7, "Segments": 1}}
+    ],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"all": [{"kernel": "listed_attend"}, {"decline": "widen"}, {"decline": "narrow"}]},
+    "tol": {"abs": 0.02, "peak": 0.0}
+  },
+  {
+    "name": "narrow_bf16_listed_interleaved",
+    "graph": {"listed": {"queries": {"step": 128}, "seqs": 4, "context": 256, "heads": 4, "kv_heads": 2, "head_dim": 32, "picks": 0, "sinks": false, "scale": 0.125, "mask": "Causal"}},
+    "sizes": {"Seqs": 4, "Rows": 1, "Context": 7, "Segments": 1},
+    "platform": "host",
+    "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "kept": "bf16", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "favor": "listed",
+    "live": true,
+    "layout": "interleaved",
+    "calls": [
+      {"slots": [0, 0, 0, 0, 0, 0], "positions": [0, 1, 2, 3, 4, 5], "sizes": {"Context": 6, "Segments": 1}},
+      {"slots": [0], "positions": [6], "sizes": {"Context": 7, "Segments": 1}}
+    ],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"all": [{"kernel": "listed_mix"}, {"decline": "widen"}, {"decline": "narrow"}]},
+    "tol": {"abs": 0.02, "peak": 0.0}
+  },
+  {
+    "name": "narrow_bf16_listed_paged",
+    "graph": {"listed": {"queries": {"step": 128}, "seqs": 4, "context": 256, "heads": 4, "kv_heads": 2, "head_dim": 32, "picks": 0, "sinks": false, "scale": 0.125, "mask": "Causal"}},
+    "sizes": {"Seqs": 4, "Rows": 1, "Context": 7, "Segments": 1},
+    "platform": "host",
+    "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "kept": "bf16", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "favor": "listed",
+    "live": true,
+    "layout": "paged",
+    "calls": [
+      {"slots": [0, 0, 0, 0, 0, 0], "positions": [0, 1, 2, 3, 4, 5], "sizes": {"Context": 6, "Segments": 1}},
+      {"slots": [0], "positions": [6], "sizes": {"Context": 7, "Segments": 1}}
+    ],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"all": [{"kernel": "listed_mix"}, {"decline": "widen"}, {"decline": "narrow"}]},
+    "tol": {"abs": 0.02, "peak": 0.0}
+  },
+  {
+    "name": "narrow_bf16_listed_paged16",
+    "graph": {"listed": {"queries": {"step": 128}, "seqs": 4, "context": 256, "heads": 4, "kv_heads": 2, "head_dim": 32, "picks": 0, "sinks": false, "scale": 0.125, "mask": "Causal"}},
+    "sizes": {"Seqs": 4, "Rows": 1, "Context": 7, "Segments": 1},
+    "platform": "host",
+    "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "kept": "bf16", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "favor": "listed",
+    "live": true,
+    "layout": "paged16",
+    "calls": [
+      {"slots": [0, 0, 0, 0, 0, 0], "positions": [0, 1, 2, 3, 4, 5], "sizes": {"Context": 6, "Segments": 1}},
+      {"slots": [0], "positions": [6], "sizes": {"Context": 7, "Segments": 1}}
+    ],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"all": [{"kernel": "listed_mix"}, {"decline": "widen"}, {"decline": "narrow"}]},
+    "tol": {"abs": 0.02, "peak": 0.0}
+  },
+  {
+    "name": "narrow_fp8_attend_dense",
+    "graph": {"listed": {"queries": {"step": 128}, "seqs": 4, "context": 256, "heads": 4, "kv_heads": 2, "head_dim": 32, "picks": 0, "sinks": false, "scale": 0.125, "mask": "Causal"}},
+    "sizes": {"Seqs": 4, "Rows": 1, "Context": 7, "Segments": 1},
+    "platform": "host",
+    "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "kept": "fp8", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "favor": "attend",
+    "live": true,
+    "layout": "dense",
+    "calls": [
+      {"slots": [0, 0, 0, 0, 0, 0], "positions": [0, 1, 2, 3, 4, 5], "sizes": {"Context": 6, "Segments": 1}},
+      {"slots": [0], "positions": [6], "sizes": {"Context": 7, "Segments": 1}}
+    ],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"all": [{"kernel": "attend_rows"}, {"decline": "widen"}, {"decline": "narrow"}]},
+    "tol": {"abs": 0.25, "peak": 0.0}
+  },
+  {
+    "name": "narrow_fp8_attend_interleaved",
+    "graph": {"listed": {"queries": {"step": 128}, "seqs": 4, "context": 256, "heads": 4, "kv_heads": 2, "head_dim": 32, "picks": 0, "sinks": false, "scale": 0.125, "mask": "Causal"}},
+    "sizes": {"Seqs": 4, "Rows": 1, "Context": 7, "Segments": 1},
+    "platform": "host",
+    "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "kept": "fp8", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "favor": "attend",
+    "live": true,
+    "layout": "interleaved",
+    "calls": [
+      {"slots": [0, 0, 0, 0, 0, 0], "positions": [0, 1, 2, 3, 4, 5], "sizes": {"Context": 6, "Segments": 1}},
+      {"slots": [0], "positions": [6], "sizes": {"Context": 7, "Segments": 1}}
+    ],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"all": [{"kernel": "attend_rows"}, {"decline": "widen"}, {"decline": "narrow"}]},
+    "tol": {"abs": 0.25, "peak": 0.0}
+  },
+  {
+    "name": "narrow_fp8_attend_paged",
+    "graph": {"listed": {"queries": {"step": 128}, "seqs": 4, "context": 256, "heads": 4, "kv_heads": 2, "head_dim": 32, "picks": 0, "sinks": false, "scale": 0.125, "mask": "Causal"}},
+    "sizes": {"Seqs": 4, "Rows": 1, "Context": 7, "Segments": 1},
+    "platform": "host",
+    "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "kept": "fp8", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "favor": "attend",
+    "live": true,
+    "layout": "paged",
+    "calls": [
+      {"slots": [0, 0, 0, 0, 0, 0], "positions": [0, 1, 2, 3, 4, 5], "sizes": {"Context": 6, "Segments": 1}},
+      {"slots": [0], "positions": [6], "sizes": {"Context": 7, "Segments": 1}}
+    ],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"all": [{"kernel": "attend_rows"}, {"decline": "widen"}, {"decline": "narrow"}]},
+    "tol": {"abs": 0.25, "peak": 0.0}
+  },
+  {
+    "name": "narrow_fp8_attend_paged16",
+    "graph": {"listed": {"queries": {"step": 128}, "seqs": 4, "context": 256, "heads": 4, "kv_heads": 2, "head_dim": 32, "picks": 0, "sinks": false, "scale": 0.125, "mask": "Causal"}},
+    "sizes": {"Seqs": 4, "Rows": 1, "Context": 7, "Segments": 1},
+    "platform": "host",
+    "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "kept": "fp8", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "favor": "attend",
+    "live": true,
+    "layout": "paged16",
+    "calls": [
+      {"slots": [0, 0, 0, 0, 0, 0], "positions": [0, 1, 2, 3, 4, 5], "sizes": {"Context": 6, "Segments": 1}},
+      {"slots": [0], "positions": [6], "sizes": {"Context": 7, "Segments": 1}}
+    ],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"all": [{"kernel": "attend_rows"}, {"decline": "widen"}, {"decline": "narrow"}]},
+    "tol": {"abs": 0.25, "peak": 0.0}
+  },
+  {
+    "name": "narrow_fp8_flash_dense",
+    "graph": {"listed": {"queries": {"step": 128}, "seqs": 4, "context": 256, "heads": 4, "kv_heads": 2, "head_dim": 32, "picks": 0, "sinks": false, "scale": 0.125, "mask": "Causal"}},
+    "sizes": {"Seqs": 4, "Rows": 1, "Context": 7, "Segments": 1},
+    "platform": "host",
+    "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "kept": "fp8", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "favor": "flash",
+    "live": true,
+    "layout": "dense",
+    "calls": [
+      {"slots": [0, 0, 0, 0, 0, 0], "positions": [0, 1, 2, 3, 4, 5], "sizes": {"Context": 6, "Segments": 1}},
+      {"slots": [0], "positions": [6], "sizes": {"Context": 7, "Segments": 1}}
+    ],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"all": [{"kernel": "flash_rows"}, {"decline": "widen"}, {"decline": "narrow"}]},
+    "tol": {"abs": 0.25, "peak": 0.0}
+  },
+  {
+    "name": "narrow_fp8_flash_interleaved",
+    "graph": {"listed": {"queries": {"step": 128}, "seqs": 4, "context": 256, "heads": 4, "kv_heads": 2, "head_dim": 32, "picks": 0, "sinks": false, "scale": 0.125, "mask": "Causal"}},
+    "sizes": {"Seqs": 4, "Rows": 1, "Context": 7, "Segments": 1},
+    "platform": "host",
+    "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "kept": "fp8", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "favor": "flash",
+    "live": true,
+    "layout": "interleaved",
+    "calls": [
+      {"slots": [0, 0, 0, 0, 0, 0], "positions": [0, 1, 2, 3, 4, 5], "sizes": {"Context": 6, "Segments": 1}},
+      {"slots": [0], "positions": [6], "sizes": {"Context": 7, "Segments": 1}}
+    ],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"all": [{"kernel": "listed_attend"}, {"decline": "widen"}, {"decline": "narrow"}]},
+    "tol": {"abs": 0.25, "peak": 0.0}
+  },
+  {
+    "name": "narrow_fp8_flash_paged",
+    "graph": {"listed": {"queries": {"step": 128}, "seqs": 4, "context": 256, "heads": 4, "kv_heads": 2, "head_dim": 32, "picks": 0, "sinks": false, "scale": 0.125, "mask": "Causal"}},
+    "sizes": {"Seqs": 4, "Rows": 1, "Context": 7, "Segments": 1},
+    "platform": "host",
+    "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "kept": "fp8", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "favor": "flash",
+    "live": true,
+    "layout": "paged",
+    "calls": [
+      {"slots": [0, 0, 0, 0, 0, 0], "positions": [0, 1, 2, 3, 4, 5], "sizes": {"Context": 6, "Segments": 1}},
+      {"slots": [0], "positions": [6], "sizes": {"Context": 7, "Segments": 1}}
+    ],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"all": [{"kernel": "flash_rows"}, {"decline": "widen"}, {"decline": "narrow"}]},
+    "tol": {"abs": 0.25, "peak": 0.0}
+  },
+  {
+    "name": "narrow_fp8_flash_paged16",
+    "graph": {"listed": {"queries": {"step": 128}, "seqs": 4, "context": 256, "heads": 4, "kv_heads": 2, "head_dim": 32, "picks": 0, "sinks": false, "scale": 0.125, "mask": "Causal"}},
+    "sizes": {"Seqs": 4, "Rows": 1, "Context": 7, "Segments": 1},
+    "platform": "host",
+    "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "kept": "fp8", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "favor": "flash",
+    "live": true,
+    "layout": "paged16",
+    "calls": [
+      {"slots": [0, 0, 0, 0, 0, 0], "positions": [0, 1, 2, 3, 4, 5], "sizes": {"Context": 6, "Segments": 1}},
+      {"slots": [0], "positions": [6], "sizes": {"Context": 7, "Segments": 1}}
+    ],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"all": [{"kernel": "flash_rows"}, {"decline": "widen"}, {"decline": "narrow"}]},
+    "tol": {"abs": 0.25, "peak": 0.0}
+  },
+  {
+    "name": "narrow_fp8_listed_dense",
+    "graph": {"listed": {"queries": {"step": 128}, "seqs": 4, "context": 256, "heads": 4, "kv_heads": 2, "head_dim": 32, "picks": 0, "sinks": false, "scale": 0.125, "mask": "Causal"}},
+    "sizes": {"Seqs": 4, "Rows": 1, "Context": 7, "Segments": 1},
+    "platform": "host",
+    "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "kept": "fp8", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "favor": "listed",
+    "live": true,
+    "layout": "dense",
+    "calls": [
+      {"slots": [0, 0, 0, 0, 0, 0], "positions": [0, 1, 2, 3, 4, 5], "sizes": {"Context": 6, "Segments": 1}},
+      {"slots": [0], "positions": [6], "sizes": {"Context": 7, "Segments": 1}}
+    ],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"all": [{"kernel": "listed_mix"}, {"decline": "widen"}, {"decline": "narrow"}]},
+    "tol": {"abs": 0.25, "peak": 0.0}
+  },
+  {
+    "name": "narrow_fp8_listed_fused_dense",
+    "graph": {"listed": {"queries": {"step": 128}, "seqs": 4, "context": 256, "heads": 4, "kv_heads": 2, "head_dim": 32, "picks": 0, "sinks": false, "scale": 0.125, "mask": "Causal"}},
+    "sizes": {"Seqs": 4, "Rows": 1, "Context": 7, "Segments": 1},
+    "platform": "host",
+    "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "kept": "fp8", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "favor": "listed_fused",
+    "live": true,
+    "layout": "dense",
+    "calls": [
+      {"slots": [0, 0, 0, 0, 0, 0], "positions": [0, 1, 2, 3, 4, 5], "sizes": {"Context": 6, "Segments": 1}},
+      {"slots": [0], "positions": [6], "sizes": {"Context": 7, "Segments": 1}}
+    ],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"all": [{"kernel": "listed_attend"}, {"decline": "widen"}, {"decline": "narrow"}]},
+    "tol": {"abs": 0.25, "peak": 0.0}
+  },
+  {
+    "name": "narrow_fp8_listed_fused_interleaved",
+    "graph": {"listed": {"queries": {"step": 128}, "seqs": 4, "context": 256, "heads": 4, "kv_heads": 2, "head_dim": 32, "picks": 0, "sinks": false, "scale": 0.125, "mask": "Causal"}},
+    "sizes": {"Seqs": 4, "Rows": 1, "Context": 7, "Segments": 1},
+    "platform": "host",
+    "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "kept": "fp8", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "favor": "listed_fused",
+    "live": true,
+    "layout": "interleaved",
+    "calls": [
+      {"slots": [0, 0, 0, 0, 0, 0], "positions": [0, 1, 2, 3, 4, 5], "sizes": {"Context": 6, "Segments": 1}},
+      {"slots": [0], "positions": [6], "sizes": {"Context": 7, "Segments": 1}}
+    ],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"all": [{"kernel": "listed_attend"}, {"decline": "widen"}, {"decline": "narrow"}]},
+    "tol": {"abs": 0.25, "peak": 0.0}
+  },
+  {
+    "name": "narrow_fp8_listed_fused_paged",
+    "graph": {"listed": {"queries": {"step": 128}, "seqs": 4, "context": 256, "heads": 4, "kv_heads": 2, "head_dim": 32, "picks": 0, "sinks": false, "scale": 0.125, "mask": "Causal"}},
+    "sizes": {"Seqs": 4, "Rows": 1, "Context": 7, "Segments": 1},
+    "platform": "host",
+    "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "kept": "fp8", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "favor": "listed_fused",
+    "live": true,
+    "layout": "paged",
+    "calls": [
+      {"slots": [0, 0, 0, 0, 0, 0], "positions": [0, 1, 2, 3, 4, 5], "sizes": {"Context": 6, "Segments": 1}},
+      {"slots": [0], "positions": [6], "sizes": {"Context": 7, "Segments": 1}}
+    ],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"all": [{"kernel": "listed_attend"}, {"decline": "widen"}, {"decline": "narrow"}]},
+    "tol": {"abs": 0.25, "peak": 0.0}
+  },
+  {
+    "name": "narrow_fp8_listed_fused_paged16",
+    "graph": {"listed": {"queries": {"step": 128}, "seqs": 4, "context": 256, "heads": 4, "kv_heads": 2, "head_dim": 32, "picks": 0, "sinks": false, "scale": 0.125, "mask": "Causal"}},
+    "sizes": {"Seqs": 4, "Rows": 1, "Context": 7, "Segments": 1},
+    "platform": "host",
+    "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "kept": "fp8", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "favor": "listed_fused",
+    "live": true,
+    "layout": "paged16",
+    "calls": [
+      {"slots": [0, 0, 0, 0, 0, 0], "positions": [0, 1, 2, 3, 4, 5], "sizes": {"Context": 6, "Segments": 1}},
+      {"slots": [0], "positions": [6], "sizes": {"Context": 7, "Segments": 1}}
+    ],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"all": [{"kernel": "listed_attend"}, {"decline": "widen"}, {"decline": "narrow"}]},
+    "tol": {"abs": 0.25, "peak": 0.0}
+  },
+  {
+    "name": "narrow_fp8_listed_interleaved",
+    "graph": {"listed": {"queries": {"step": 128}, "seqs": 4, "context": 256, "heads": 4, "kv_heads": 2, "head_dim": 32, "picks": 0, "sinks": false, "scale": 0.125, "mask": "Causal"}},
+    "sizes": {"Seqs": 4, "Rows": 1, "Context": 7, "Segments": 1},
+    "platform": "host",
+    "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "kept": "fp8", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "favor": "listed",
+    "live": true,
+    "layout": "interleaved",
+    "calls": [
+      {"slots": [0, 0, 0, 0, 0, 0], "positions": [0, 1, 2, 3, 4, 5], "sizes": {"Context": 6, "Segments": 1}},
+      {"slots": [0], "positions": [6], "sizes": {"Context": 7, "Segments": 1}}
+    ],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"all": [{"kernel": "listed_mix"}, {"decline": "widen"}, {"decline": "narrow"}]},
+    "tol": {"abs": 0.25, "peak": 0.0}
+  },
+  {
+    "name": "narrow_fp8_listed_paged",
+    "graph": {"listed": {"queries": {"step": 128}, "seqs": 4, "context": 256, "heads": 4, "kv_heads": 2, "head_dim": 32, "picks": 0, "sinks": false, "scale": 0.125, "mask": "Causal"}},
+    "sizes": {"Seqs": 4, "Rows": 1, "Context": 7, "Segments": 1},
+    "platform": "host",
+    "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "kept": "fp8", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "favor": "listed",
+    "live": true,
+    "layout": "paged",
+    "calls": [
+      {"slots": [0, 0, 0, 0, 0, 0], "positions": [0, 1, 2, 3, 4, 5], "sizes": {"Context": 6, "Segments": 1}},
+      {"slots": [0], "positions": [6], "sizes": {"Context": 7, "Segments": 1}}
+    ],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"all": [{"kernel": "listed_mix"}, {"decline": "widen"}, {"decline": "narrow"}]},
+    "tol": {"abs": 0.25, "peak": 0.0}
+  },
+  {
+    "name": "narrow_fp8_listed_paged16",
+    "graph": {"listed": {"queries": {"step": 128}, "seqs": 4, "context": 256, "heads": 4, "kv_heads": 2, "head_dim": 32, "picks": 0, "sinks": false, "scale": 0.125, "mask": "Causal"}},
+    "sizes": {"Seqs": 4, "Rows": 1, "Context": 7, "Segments": 1},
+    "platform": "host",
+    "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "kept": "fp8", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "favor": "listed",
+    "live": true,
+    "layout": "paged16",
+    "calls": [
+      {"slots": [0, 0, 0, 0, 0, 0], "positions": [0, 1, 2, 3, 4, 5], "sizes": {"Context": 6, "Segments": 1}},
+      {"slots": [0], "positions": [6], "sizes": {"Context": 7, "Segments": 1}}
+    ],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"all": [{"kernel": "listed_mix"}, {"decline": "widen"}, {"decline": "narrow"}]},
+    "tol": {"abs": 0.25, "peak": 0.0}
   }
 ]

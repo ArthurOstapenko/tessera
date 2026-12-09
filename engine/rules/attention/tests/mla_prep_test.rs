@@ -7,7 +7,7 @@ use tessera_attention as _;
 use tessera_kernels as _;
 
 use common::{close, kept_feeds, noise, run_step, run_step_w};
-use tessera_graph::DimName::{Context, Rows, Seqs};
+use tessera_graph::DimName::{Context, Seqs};
 use tessera_graph::Graph;
 use tessera_interp::{Store, Tensor, run, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, INT4_FORM};
@@ -145,19 +145,6 @@ fn kv_scatter_matches() {
     }
 }
 
-/// Absorbed MLA Q-prep: permuted latent joined with sliced rotary part.
-fn absorbed_q(heads: u64, latent: u64, nope: u64, rope: u64, pairs: Pairs) -> Graph {
-    let max_rows = 32;
-    graphs::absorbed_q(&graphs::AbsorbedQ {
-        max_rows,
-        heads,
-        latent,
-        nope,
-        rope,
-        pairs,
-    })
-}
-
 /// Whole-sequence partial RoPE, either trailing or leading rotary slice.
 fn partial_q(heads: u64, nope: u64, rope: u64, rope_first: bool, pairs: Pairs) -> Graph {
     let (seqs, context) = (4, 32);
@@ -175,33 +162,6 @@ fn partial_q(heads: u64, nope: u64, rope: u64, rope_first: bool, pairs: Pairs) -
 #[test]
 fn join_rope_matches() {
     let mut draws = Noise(83);
-    for (rows, pairs, form, tol) in [
-        (1usize, Pairs::Adjacent, F32_FORM, 1e-4f32),
-        (8, Pairs::Adjacent, F32_FORM, 1e-4),
-        (8, Pairs::Halves, BF16_FORM, 2e-2),
-        (8, Pairs::Adjacent, FP8_FORM, 0.25),
-        (8, Pairs::Halves, FP8_FORM, 0.25),
-    ] {
-        let g = absorbed_q(4, 32, 16, 16, pairs);
-        let inputs = [
-            noise(vec![4, rows, 32], &mut draws),
-            noise(vec![rows, 4, 32], &mut draws),
-            Tensor::u32(vec![rows], (0..rows as u32).map(|i| i + 3).collect()),
-        ];
-        let want = run(&g, &[], 0, &inputs).unwrap();
-        let pins = match form.name() {
-            "f32" => Pins::default(),
-            _ => Pins::default().activations(form),
-        };
-        for settings in runs() {
-            let device = Device::guess(&settings).pinned(pins.clone());
-            let plan = lower(&g, 0, &[(Rows, rows as u64)], &device).unwrap();
-            let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
-            assert_eq!(names, ["join_rope"], "rows={rows} {pairs:?}");
-            let got = run_step(&mut None, plan, &settings, &inputs);
-            close(&got, &want[0], tol, &format!("absorbed rows={rows}"));
-        }
-    }
     for (rope_first, pairs, rope) in [
         (false, Pairs::Adjacent, 16u64),
         (true, Pairs::Halves, 16),

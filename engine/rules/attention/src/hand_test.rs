@@ -78,7 +78,6 @@ fn hand_conv_decode_load() {
     let stores = make_conv(1, Keeping::Stores).load(len).unwrap();
     assert_eq!(peeks.written, 512.0);
     assert_eq!(stores.written, 5120.0);
-    assert!(stores.written > peeks.written);
     let mut b_f32 = make_conv(1, Keeping::Peeks);
     b_f32.post_mode = 4;
     let mut b_bf16 = make_conv(1, Keeping::Peeks);

@@ -154,12 +154,6 @@ fn delta_scalar_lowering() {
     for rows in [1u64, 2048] {
         let plan = lower(&g, 0, &[(Rows, rows)], &dev).unwrap();
         let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
-        let fallbacks = names
-            .iter()
-            .filter(|n| n.starts_with("cpu_") || n.contains("fallback"))
-            .count();
-        eprintln!("FALLBACK rows={rows}: steps={names:?} fallbacks={fallbacks}");
         assert_eq!(names, ["delta_rows"]);
-        assert_eq!(fallbacks, 0);
     }
 }

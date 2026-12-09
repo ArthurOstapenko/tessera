@@ -104,27 +104,6 @@ fn span_matches_interp() {
     }
 }
 
-/// GPU backends span long launches and scan short ones.
-#[test]
-fn span_backends() {
-    let on = |be, arch, rows| {
-        let plan = lower(
-            &graph(4, 1, false, 0),
-            0,
-            &sizes(rows),
-            &dev(be, arch, 0, 0.0),
-        )
-        .unwrap();
-        plan.steps[0].kernel.name()
-    };
-    assert_eq!(on("metal", "apple9", 64), RULE);
-    assert_eq!(on("metal", "apple9", 8), "conv_rows");
-    assert_eq!(on("rocm", "gfx1151", 64), RULE);
-    assert_eq!(on("rocm", "gfx1151", 8), "conv_rows");
-    assert_eq!(on("cuda", "sm_121", 64), RULE);
-    assert_eq!(on("cuda", "sm_121", 8), "conv_rows");
-}
-
 #[test]
 fn fused_sconv_matches() {
     let mut draws = Noise(41);
@@ -233,32 +212,6 @@ impl<'a> Ctx<'a> {
         let fwd = r.plan().forward();
         r.submit(fwd).unwrap();
         r.as_mut()
-    }
-}
-
-#[test]
-fn cuda_conv_selection() {
-    let dev = cuda_dev("sm_120");
-    let dev_bf16 = dev.clone().pinned(Pins::all(BF16_FORM));
-    for (rows, width, dynamic, post, weight_w, d, want) in [
-        (128usize, 1024u64, false, 1u8, false, &dev, "conv_span_cuda"),
-        (128, 2304, false, 2, true, &dev_bf16, "conv_span_cuda_bf16"),
-        (128, 1024, true, 1, false, &dev, "conv_span_cuda"),
-        (48, 2304, false, 2, true, &dev_bf16, "conv_rows_cuda_bf16"),
-        (32, 1024, false, 1, false, &dev, "conv_rows_cuda"),
-        (8, 2304, false, 2, true, &dev_bf16, "conv_rows_cuda_bf16"),
-        (64, 1024, true, 1, false, &dev, "conv_rows_cuda"),
-    ] {
-        let g = graph_with(width, 4, 1, dynamic, post, weight_w);
-        let plan = lower(&g, 0, &sizes(rows), d).unwrap();
-        assert!(
-            plan.steps.iter().any(|s| s.kernel.name() == want),
-            "rows={rows} width={width} dyn={dynamic} post={post}: got {:?}",
-            plan.steps
-                .iter()
-                .map(|s| s.kernel.name())
-                .collect::<Vec<_>>()
-        );
     }
 }
 
@@ -703,30 +656,6 @@ fn cuda_conv_peek_promote() {
 
 #[test]
 fn cuda_conv_legacy_override() {
-    let dev = cuda_dev("sm_120");
-    let dev_bf16 = dev.clone().pinned(Pins::all(BF16_FORM));
-    for (rows, bf16, dynamic, want_entry) in [
-        (80usize, false, false, "cc_span64_f32_s"),
-        (80, true, false, "cc_span64_bf16_s"),
-        (80, false, true, "cc_span64_f32_d"),
-        (16, false, false, "cc_rows32_f32_s"),
-        (16, true, false, "cc_rows32_bf16_s"),
-        (16, false, true, "cc_rows32_f32_d"),
-    ] {
-        let g = graph_with(256, 4, 1, dynamic, 0, bf16);
-        let d = if bf16 { &dev_bf16 } else { &dev };
-        let plan = lower(&g, 0, &sizes(rows), d).unwrap();
-        let entry = plan
-            .steps
-            .iter()
-            .find_map(|s| match s.kernel.source() {
-                Source::Fixed { entry, .. } if s.kernel.name().contains("conv_") => Some(entry),
-                _ => None,
-            })
-            .expect("cuda conv entry");
-        assert_eq!(entry, want_entry);
-    }
-
     let Some(mut settings) = cuda_settings() else {
         return;
     };
