@@ -282,3 +282,13 @@ fn p2p_grid_and_packer() {
     let bits = (598.5_f32 / 448.0_f32).to_bits();
     assert_eq!(((bits + 0xFFFF) >> 16) as u16, 0x3FAB);
 }
+
+#[test]
+fn intel_one_shot_dispatch() {
+    let intel = intel_source();
+    assert!(intel.contains("else if (sched == 4u && blocks == 1u"));
+    assert_eq!(intel.matches("spin_peers(areas, mine").count(), 2);
+    let c = crate::p2p::ONE_SHOT_MAX;
+    assert_eq!(crate::p2p::intel_sched(true, 0, 1, 4, 5120, c), 4);
+    assert_eq!(crate::p2p::intel_sched(true, 0, 1, 4, 8192, c), 4);
+}

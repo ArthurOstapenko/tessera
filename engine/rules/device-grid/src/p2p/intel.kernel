@@ -403,6 +403,8 @@ static inline bool spin_ge(
 static inline bool last_cta(__global uint* cnt, __local int* is_last, bool sys) {
     fence_rel(sys);
     work_group_barrier(CLK_GLOBAL_MEM_FENCE);
+    // Skip the block counter for a single CTA.
+    if (get_num_groups(0) == 1u) return true;
     if (get_local_id(0) == 0u) {
         uint prev = atomic_fetch_add_explicit(
             (__global atomic_uint*)cnt, 1u, memory_order_acq_rel, memory_scope_device);

@@ -12,6 +12,57 @@ P2P_FN void one_shot_gate(bool sys) {
 #endif
 }
 
+// Element count one one-shot slot holds for `wire`.
+P2P_FN uint slot_elems(uint wire) {
+    return (wire == WIRE_F32 || wire == WIRE_FP8) ? MAX_FLOATS : (MAX_FLOATS * 2u);
+}
+
+// True once every peer flag reaches `want`.
+P2P_FN bool peers_at(
+    P2P_GLOBAL const ulong* areas, ulong mine, ulong seq, uint me, uint nr,
+    ulong want, bool acks) {
+    for (uint k = 1u; k < nr; k++) {
+        uint peer = (me + k) % nr;
+        ulong seen = acks
+            ? load_acq_sys(ack_of(mine, nr, peer))
+            : load_acq_sys(tail_of(mine, seq, peer, nr));
+        if (seen < want) return false;
+    }
+    return true;
+}
+
+// Leader polls all peer flags, then one barrier and fence.
+P2P_FN bool spin_peers(
+    P2P_GLOBAL const ulong* areas, ulong mine, ulong seq, uint me, uint nr,
+    ulong want, bool acks P2P_SYNC_PARAMS) {
+    if (is_leader_thread()) {
+        ulong spin = 1ul;
+        uint steps = 1u;
+        ulong next_check = 256ul;
+        while (!peers_at(areas, mine, seq, me, nr, want, acks)) {
+            if (load_fault(fault) != 0u) {
+                *stop = 1;
+                break;
+            }
+            if (spin >= next_check) {
+                next_check += 256ul;
+                if (max_spins != 0ul && spin > max_spins) {
+                    cas_fault(fault, STATUS_TIMEOUT);
+                    *stop = 1;
+                    break;
+                }
+            }
+            spin += spin_delay(spin, steps);
+            steps = steps < P2P_SPIN_BACKOFF_MAX ? (steps << 1u) : P2P_SPIN_BACKOFF_MAX;
+            spin++;
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (*stop != 0) return false;
+    fence_acq();
+    return true;
+}
+
 P2P_W_TMPL
 P2P_FN bool one_shot(
     P2P_GLOBAL const ulong* areas, P2P_GLOBAL ulong* seq_ptr, ulong mine, ulong seq,
@@ -19,6 +70,8 @@ P2P_FN bool one_shot(
     uint n, uint lo4, uint hi4,
     bool aligned_src, bool aligned_dst, bool io_bf16, bool last P2P_SYNC_PARAMS
     P2P_TIMING_PARAM P2P_W_PARAM) {
+    // Acks from every peer precede the slot write.
+    if (!spin_peers(areas, mine, seq, me, nr, seq - (ulong)2, true P2P_SYNC_ARGS)) return false;
     for (uint k = 1u; k < nr; k++) {
         uint peer = (me + k) % nr;
         P2P_W_CALL(write_slice)(
@@ -31,10 +84,8 @@ P2P_FN bool one_shot(
             store_rel_sys(tail_of(areas[peer], seq, me, nr), seq);
         }
     }
-    for (uint k = 1u; k < nr; k++) {
-        uint peer = (me + nr - k) % nr;
-        if (!P2P_SPIN_GE(tail_of(mine, seq, peer, nr), seq)) return false;
-    }
+    // Every peer tail published before the sum reads.
+    if (!spin_peers(areas, mine, seq, me, nr, seq, false P2P_SYNC_ARGS)) return false;
     P2P_TIMING_MARK(tm);
     P2P_W_CALL(sum_slice)(
         areas, seq, me, nr, src, dst, n, lo4, hi4, aligned_src, aligned_dst, io_bf16 P2P_W_ARG);
