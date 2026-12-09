@@ -381,16 +381,18 @@ TESSERA_FN void rocm_pf_e4m3_body(rocm_pf_e4m3_smem& sm, const u32* row_ids, con
 #endif
 #define ROCM_MOE_AUX_BOUNDS __launch_bounds__(ROCM_MOE_THREADS)
 
-// Rotated PMCGX picked experts, uniform or mixed width.
-extern "C" __global__ ROCM_MOE_BOUNDS void rocm_pick_pmcgx_t(
-    const float* x, const u8* w, const u32* ids, const float* su, const float* sv,
-    const float* extra, float* out, u32 rows, u32 n, u32 k, u32 count, u32 repeat, u32 first,
-    u32 bits, u32, u32, u32 post, float cap, u32 ks) {
-    __shared__ rocm_ptr_smem<1u> sm;
-    u32 ob, split, r, e, ek; const u8* mat;
-    if (!rocm_pick_start(w, ids, out, rows, n, k, count, first, bits, ks, ob, split, r, e, ek, mat)) return;
-    ROCM_BY_WIDTH(ek, rocm_ptr_body, trellis::BOOK_PMCGX, true, sm, nullptr, x, w, mat, su, sv, extra, out, rows, n, k, repeat, post, cap, e, ob, 1u, ks, split)
-}
+#define ROCM_PTR_DEF(NAME, BOOK)                                                               \
+    extern "C" __global__ ROCM_MOE_BOUNDS void NAME(                                           \
+        const float* x, const u8* w, const u32* ids, const float* su, const float* sv,         \
+        const float* extra, float* out, u32 rows, u32 n, u32 k, u32 count, u32 repeat,         \
+        u32 first, u32 bits, u32, u32, u32 post, float cap, u32 ks) {                          \
+        __shared__ rocm_ptr_smem<1u> sm; u32 ob, split, r, e, ek; const u8* mat;               \
+        if (!rocm_pick_start(w, ids, out, rows, n, k, count, first, bits, ks, ob, split, r, e, ek, mat)) return; \
+        ROCM_BY_WIDTH(ek, rocm_ptr_body, BOOK, true, sm, nullptr, x, w, mat, su, sv, extra, out, rows, n, k, repeat, post, cap, e, ob, 1u, ks, split) \
+    }
+ROCM_PTR_DEF(rocm_pick_pmcgx_t, trellis::BOOK_PMCGX)
+ROCM_PTR_DEF(rocm_pick_mul1_t, trellis::BOOK_MUL1)
+#undef ROCM_PTR_DEF
 
 // Computes one shared-expert BF16 slice into the shared partial slot.
 TESSERA_FN void rocm_mix_shared_strip(
@@ -401,7 +403,7 @@ TESSERA_FN void rocm_mix_shared_strip(
     const float* xp = xs;
     if (k_sh <= 2048u) {
         for (u32 idx = tid; idx < k_sh; idx += 256u) x_lds[idx] = xs[idx];
-        prim::block_sync();
+        prim::lds_barrier();
         xp = x_lds;
     }
     float gv = 1.0f;
@@ -528,54 +530,32 @@ TESSERA_FN void rocm_pick_mix_body(
     }
 }
 
-extern "C" __global__ ROCM_MOE_BOUNDS void rocm_pick_mix_pmcgxt(
-    const float* x, const u8* w, const u32* ids, const float* su, const float* sv,
-    const float* mix_w, const float* extra, float* out, float* part, u32* cnt, u32 rows, u32 n,
-    u32 k, u32 count, u32 repeat, u32 first, u32 bits, u32 k_top, u32 post) {
-    rocm_pick_mix_body<trellis::BOOK_PMCGX, false>(
-        x, w, ids, su, sv, mix_w, extra, nullptr, nullptr, nullptr, out, part, cnt, rows, n, k,
-        count, repeat, first, bits, k_top, post, 0u, 0u, 0u);
-}
-
-extern "C" __global__ ROCM_MOE_BOUNDS void rocm_pick_mix_mul1t(
-    const float* x, const u8* w, const u32* ids, const float* su, const float* sv,
-    const float* mix_w, const float* extra, float* out, float* part, u32* cnt, u32 rows, u32 n,
-    u32 k, u32 count, u32 repeat, u32 first, u32 bits, u32 k_top, u32 post) {
-    rocm_pick_mix_body<trellis::BOOK_MUL1, false>(
-        x, w, ids, su, sv, mix_w, extra, nullptr, nullptr, nullptr, out, part, cnt, rows, n, k,
-        count, repeat, first, bits, k_top, post, 0u, 0u, 0u);
-}
-
-extern "C" __global__ ROCM_MOE_BOUNDS void rocm_mix_sh_pmcgxt(
-    const float* x, const u8* w, const u32* ids, const float* su, const float* sv,
-    const float* mix_w, const float* extra, const float* x_sh, const u16* w_sh,
-    const float* gate_raw, float* out, float* part, u32* cnt, u32 rows, u32 n, u32 k, u32 count,
-    u32 repeat, u32 first, u32 bits, u32 k_top, u32 post, u32 k_sh, u32 sh_splits, u32 gate_mode) {
-    rocm_pick_mix_body<trellis::BOOK_PMCGX, true>(
-        x, w, ids, su, sv, mix_w, extra, x_sh, w_sh, gate_raw, out, part, cnt, rows, n, k, count,
-        repeat, first, bits, k_top, post, k_sh, sh_splits, gate_mode);
-}
-
-extern "C" __global__ ROCM_MOE_BOUNDS void rocm_mix_sh_mul1t(
-    const float* x, const u8* w, const u32* ids, const float* su, const float* sv,
-    const float* mix_w, const float* extra, const float* x_sh, const u16* w_sh,
-    const float* gate_raw, float* out, float* part, u32* cnt, u32 rows, u32 n, u32 k, u32 count,
-    u32 repeat, u32 first, u32 bits, u32 k_top, u32 post, u32 k_sh, u32 sh_splits, u32 gate_mode) {
-    rocm_pick_mix_body<trellis::BOOK_MUL1, true>(
-        x, w, ids, su, sv, mix_w, extra, x_sh, w_sh, gate_raw, out, part, cnt, rows, n, k, count,
-        repeat, first, bits, k_top, post, k_sh, sh_splits, gate_mode);
-}
-
-// Rotated MUL1 picked experts, uniform or mixed width.
-extern "C" __global__ ROCM_MOE_BOUNDS void rocm_pick_mul1_t(
-    const float* x, const u8* w, const u32* ids, const float* su, const float* sv,
-    const float* extra, float* out, u32 rows, u32 n, u32 k, u32 count, u32 repeat, u32 first,
-    u32 bits, u32, u32, u32 post, float cap, u32 ks) {
-    __shared__ rocm_ptr_smem<1u> sm;
-    u32 ob, split, r, e, ek; const u8* mat;
-    if (!rocm_pick_start(w, ids, out, rows, n, k, count, first, bits, ks, ob, split, r, e, ek, mat)) return;
-    ROCM_BY_WIDTH(ek, rocm_ptr_body, trellis::BOOK_MUL1, true, sm, nullptr, x, w, mat, su, sv, extra, out, rows, n, k, repeat, post, cap, e, ob, 1u, ks, split)
-}
+#define ROCM_MIX_DEF(NAME, BOOK)                                                               \
+    extern "C" __global__ ROCM_MOE_BOUNDS void NAME(                                           \
+        const float* x, const u8* w, const u32* ids, const float* su, const float* sv,         \
+        const float* mix_w, const float* extra, float* out, float* part, u32* cnt, u32 rows,   \
+        u32 n, u32 k, u32 count, u32 repeat, u32 first, u32 bits, u32 k_top, u32 post) {       \
+        rocm_pick_mix_body<BOOK, false>(x, w, ids, su, sv, mix_w, extra, nullptr, nullptr,     \
+            nullptr, out, part, cnt, rows, n, k, count, repeat, first, bits, k_top, post,      \
+            0u, 0u, 0u);                                                                       \
+    }
+#define ROCM_MIX_SH_DEF(NAME, BOOK)                                                            \
+    extern "C" __global__ ROCM_MOE_BOUNDS void NAME(                                           \
+        const float* x, const u8* w, const u32* ids, const float* su, const float* sv,         \
+        const float* mix_w, const float* extra, const float* x_sh, const u16* w_sh,            \
+        const float* gate_raw, float* out, float* part, u32* cnt, u32 rows, u32 n, u32 k,      \
+        u32 count, u32 repeat, u32 first, u32 bits, u32 k_top, u32 post, u32 k_sh,             \
+        u32 sh_splits, u32 gate_mode) {                                                        \
+        rocm_pick_mix_body<BOOK, true>(x, w, ids, su, sv, mix_w, extra, x_sh, w_sh, gate_raw,  \
+            out, part, cnt, rows, n, k, count, repeat, first, bits, k_top, post, k_sh,         \
+            sh_splits, gate_mode);                                                             \
+    }
+ROCM_MIX_DEF(rocm_pick_mix_pmcgxt, trellis::BOOK_PMCGX)
+ROCM_MIX_DEF(rocm_pick_mix_mul1t, trellis::BOOK_MUL1)
+ROCM_MIX_SH_DEF(rocm_mix_sh_pmcgxt, trellis::BOOK_PMCGX)
+ROCM_MIX_SH_DEF(rocm_mix_sh_mul1t, trellis::BOOK_MUL1)
+#undef ROCM_MIX_DEF
+#undef ROCM_MIX_SH_DEF
 
 // Generic picked trellis experts for any width, book, rotation.
 extern "C" __global__ ROCM_MOE_BOUNDS void rocm_pick_gen(
@@ -590,27 +570,19 @@ extern "C" __global__ ROCM_MOE_BOUNDS void rocm_pick_gen(
 #undef CALL_PTR
 }
 
-// Grouped rotated PMCGX decode across up to eight rows.
-extern "C" __global__ ROCM_MOE_BOUNDS void rocm_pick_grp_pmcgxt(
-    const float* x, const u8* w, const u32* meta, const float* su, const float* sv,
-    const float* extra, float* out, u32 rows, u32 n, u32 k, u32 count, u32 repeat, u32,
-    u32 bits, u32, u32, u32 post, float cap, u32 ks) {
-    __shared__ rocm_ptr_smem<8u> sm; __shared__ u32 row_ids[8];
-    u32 ob, split, e, ek, nr, st; const u8* mat;
-    if (!rocm_pf_start<8u>(w, meta, out, rows, n, k, count, bits, ks, row_ids, ob, split, e, ek, nr, st, mat)) return;
-    ROCM_BY_WIDTH(ek, rocm_ptr_body, trellis::BOOK_PMCGX, true, sm, row_ids, x, w, mat, su, sv, extra, out, rows, n, k, repeat, post, cap, e, ob, nr, ks, split)
-}
-
-// Grouped rotated MUL1 decode across up to eight rows.
-extern "C" __global__ ROCM_MOE_BOUNDS void rocm_pick_grp_mul1t(
-    const float* x, const u8* w, const u32* meta, const float* su, const float* sv,
-    const float* extra, float* out, u32 rows, u32 n, u32 k, u32 count, u32 repeat, u32,
-    u32 bits, u32, u32, u32 post, float cap, u32 ks) {
-    __shared__ rocm_ptr_smem<8u> sm; __shared__ u32 row_ids[8];
-    u32 ob, split, e, ek, nr, st; const u8* mat;
-    if (!rocm_pf_start<8u>(w, meta, out, rows, n, k, count, bits, ks, row_ids, ob, split, e, ek, nr, st, mat)) return;
-    ROCM_BY_WIDTH(ek, rocm_ptr_body, trellis::BOOK_MUL1, true, sm, row_ids, x, w, mat, su, sv, extra, out, rows, n, k, repeat, post, cap, e, ob, nr, ks, split)
-}
+#define ROCM_GRP_DEF(NAME, BOOK)                                                               \
+    extern "C" __global__ ROCM_MOE_BOUNDS void NAME(                                           \
+        const float* x, const u8* w, const u32* meta, const float* su, const float* sv,        \
+        const float* extra, float* out, u32 rows, u32 n, u32 k, u32 count, u32 repeat, u32,    \
+        u32 bits, u32, u32, u32 post, float cap, u32 ks) {                                     \
+        __shared__ rocm_ptr_smem<8u> sm; __shared__ u32 row_ids[8];                            \
+        u32 ob, split, e, ek, nr, st; const u8* mat;                                           \
+        if (!rocm_pf_start<8u>(w, meta, out, rows, n, k, count, bits, ks, row_ids, ob, split, e, ek, nr, st, mat)) return; \
+        ROCM_BY_WIDTH(ek, rocm_ptr_body, BOOK, true, sm, row_ids, x, w, mat, su, sv, extra, out, rows, n, k, repeat, post, cap, e, ob, nr, ks, split) \
+    }
+ROCM_GRP_DEF(rocm_pick_grp_pmcgxt, trellis::BOOK_PMCGX)
+ROCM_GRP_DEF(rocm_pick_grp_mul1t, trellis::BOOK_MUL1)
+#undef ROCM_GRP_DEF
 
 // Generic grouped decode sharing weights across up to eight rows.
 extern "C" __global__ ROCM_MOE_BOUNDS void rocm_pick_grp_gen(
@@ -658,41 +630,56 @@ extern "C" __global__ ROCM_MOE_RED_BOUNDS void rocm_pick_reduce(
 // Groups routed rows by expert into work tiles.
 extern "C" __global__ ROCM_MOE_AUX_BOUNDS void rocm_pick_group(
     const u32* ids, u32* meta, u32 rows, u32 count, u32 first, u32 bm) {
-    __shared__ u32 tg_counts[ROCM_GROUP_BUCKETS];
-    __shared__ u32 tg_cursor[ROCM_GROUP_BUCKETS];
-    u32 tid = threadIdx.x, buckets = count + 1u;
+    __shared__ u32 tg_counts[ROCM_GROUP_BUCKETS], tg_cursor[ROCM_GROUP_BUCKETS], wsum[3][8];
+    u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u, buckets = count + 1u;
     for (u32 e = tid; e < buckets; e += 256u) tg_counts[e] = 0u;
-    prim::block_sync();
+    prim::lds_barrier();
     for (u32 r = tid; r < rows; r += 256u) {
-        u32 raw = ids[r];
-        u32 b = (raw >= first && raw - first < count) ? (raw - first) : count;
+        u32 raw = ids[r], b = (raw >= first && raw - first < count) ? (raw - first) : count;
         __hip_atomic_fetch_add(&tg_counts[b], 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP);
     }
-    prim::block_sync();
-    u32 max_tiles = rocm_max_tiles(rows, count, bm);
+    prim::lds_barrier();
     u32* tiles = meta + 2u;
-    u32* order = meta + 2u + 4u * max_tiles;
-    if (tid == 0u) {
-        u32 sum = 0u, nt = 0u, st = 0u;
-        for (u32 b = 0u; b < buckets; b++) {
-            u32 c = tg_counts[b];
-            tg_cursor[b] = sum;
-            for (u32 off = 0u; off < c; off += bm) {
-                u32 nr = (c - off < bm) ? (c - off) : bm;
-                tiles[4u * nt] = b; tiles[4u * nt + 1u] = sum + off;
-                tiles[4u * nt + 2u] = nr; tiles[4u * nt + 3u] = st;
-                if (b < count) st += (nr + 15u) >> 4u;
-                nt++;
-            }
-            sum += c;
+    u32* order = tiles + 4u * rocm_max_tiles(rows, count, bm);
+    auto wscan = [&](u32 v) {
+#pragma unroll
+        for (u32 d = 1u; d < 32u; d <<= 1u) { u32 p = __shfl_up(v, d); if (lane >= d) v += p; }
+        return v;
+    };
+    auto emit = [&](u32 b, u32 oc, u32 ot, u32 st, u32 c, bool adv) -> u32 {
+        tg_cursor[b] = oc;
+        u32 k = 0u;
+        for (u32 off = 0u; off < c; off += bm, k++) {
+            u32 nr = (c - off < bm) ? (c - off) : bm;
+            tiles[4u * (ot + k)] = b; tiles[4u * (ot + k) + 1u] = oc + off;
+            tiles[4u * (ot + k) + 2u] = nr; tiles[4u * (ot + k) + 3u] = st;
+            if (adv) st += (nr + 15u) >> 4u;
         }
-        meta[0] = nt;
-        meta[1] = st;
+        return ot + k;
+    };
+    u32 tot[3] = {0u, 0u, 0u}, sub_full = (bm + 15u) >> 4u;
+    for (u32 base = 0u; base < count; base += 256u) {
+        u32 b = base + tid, c = (b < count) ? tg_counts[b] : 0u;
+        u32 t = c ? (c + bm - 1u) / bm : 0u;
+        u32 v[3] = {c, t, c ? ((t - 1u) * sub_full + ((c - (t - 1u) * bm + 15u) >> 4u)) : 0u}, iv[3];
+#pragma unroll
+        for (u32 i = 0u; i < 3u; i++) { iv[i] = wscan(v[i]); if (lane == 31u) wsum[i][warp] = iv[i]; }
+        prim::lds_barrier();
+        if (warp == 0u) {
+#pragma unroll
+            for (u32 i = 0u; i < 3u; i++) { u32 w = wscan(lane < 8u ? wsum[i][lane] : 0u); if (lane < 8u) wsum[i][lane] = w; }
+        }
+        prim::lds_barrier();
+        u32 o[3];
+#pragma unroll
+        for (u32 i = 0u; i < 3u; i++) { o[i] = tot[i] + (iv[i] - v[i]) + (warp ? wsum[i][warp - 1u] : 0u); tot[i] += wsum[i][7]; }
+        if (b < count) emit(b, o[0], o[1], o[2], c, true);
+        if (base + 256u < count) prim::lds_barrier();
     }
-    prim::block_sync();
+    if (tid == 0u) { meta[0] = emit(count, tot[0], tot[1], tot[2], tg_counts[count], false); meta[1] = tot[2]; }
+    prim::lds_barrier();
     for (u32 r = tid; r < rows; r += 256u) {
-        u32 raw = ids[r];
-        u32 b = (raw >= first && raw - first < count) ? (raw - first) : count;
+        u32 raw = ids[r], b = (raw >= first && raw - first < count) ? (raw - first) : count;
         order[__hip_atomic_fetch_add(&tg_cursor[b], 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP)] = r;
     }
 }
@@ -733,10 +720,10 @@ extern "C" __global__ ROCM_MOE_PREP_BOUNDS void rocm_pick_prep(
                 (f16x4){static_cast<_Float16>(v[0]), static_cast<_Float16>(v[1]),
                         static_cast<_Float16>(v[2]), static_cast<_Float16>(v[3])};
         }
-        prim::block_sync();
+        prim::lds_barrier();
         uint4* dst = reinterpret_cast<uint4*>(out + (u64(ib) * total_sub + st + ti) * 2048u);
         dst[tid] = *reinterpret_cast<const uint4*>(&sh[su_i][sr ^ su_i][half]);
-        if (ti + 1u < rem_t) prim::block_sync();
+        if (ti + 1u < rem_t) prim::lds_barrier();
     }
 }
 

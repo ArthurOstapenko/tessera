@@ -141,7 +141,7 @@ TESSERA_FN void rocm_glu_dec(rocm_ptr_smem<R>& sm, const u32* row_ids, const flo
                              out, n, rocm_ptr_row<R>(row_ids, j), base);
             }
         }
-        if (pass == 0u) prim::block_sync();
+        if (pass == 0u) prim::lds_barrier();
     }
     if constexpr (R == 1u) {
         if (ks > 1u && cnt != nullptr) {
@@ -209,7 +209,7 @@ TESSERA_FN void rocm_glu_pf(const u16* pre_g, const u16* pre_u, const u8* wg, co
                              ucap, out, n, row_ids[r], base);
             }
         }
-        prim::block_sync();
+        prim::lds_barrier();
     }
 }
 

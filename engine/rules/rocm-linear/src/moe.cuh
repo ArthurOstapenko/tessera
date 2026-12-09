@@ -139,7 +139,7 @@ TESSERA_FN void rocm_ptr_acc(rocm_ptr_smem<R>& sm, const u32* row_ids, const flo
             if constexpr (TURNED) trellis::load4(sur + col, sc);
             rocm_stage_x<TURNED>(xv, sc, sg, has_sg, &sm.k.xs[0][j][put]);
         }
-        prim::block_sync();
+        prim::lds_barrier();
     }
 #pragma unroll
     for (u32 ri = 0u; ri < R; ri++) {
@@ -174,7 +174,7 @@ TESSERA_FN void rocm_ptr_acc(rocm_ptr_smem<R>& sm, const u32* row_ids, const flo
         if (ib + 1u < b1) {
             trellis::blk_store<K>(nw, tid, sm.k.wtiles[nxt]);
             if (j < nr) rocm_stage_x<TURNED>(xv, sc, sg, has_sg, &sm.k.xs[nxt][j][put]);
-            prim::block_sync();
+            prim::lds_barrier();
         }
     }
 #pragma unroll
@@ -209,7 +209,7 @@ template <u32 R>
 TESSERA_FN void rocm_ptr_stage(rocm_ptr_smem<R>& sm, u32 nr, const float (&acc0)[R],
                                const float (&acc1)[R]) {
     u32 lane = threadIdx.x & 31u, lcol = ((threadIdx.x >> 5u) << 4u) + (lane >> 2u);
-    prim::block_sync();
+    prim::lds_barrier();
     if ((lane & 3u) == 0u) {
 #pragma unroll
         for (u32 ri = 0u; ri < R; ri++) {
@@ -219,7 +219,7 @@ TESSERA_FN void rocm_ptr_stage(rocm_ptr_smem<R>& sm, u32 nr, const float (&acc0)
             }
         }
     }
-    prim::block_sync();
+    prim::lds_barrier();
 }
 
 // Loads one XOR-swizzled 16x16 f16 WMMA fragment from LDS.
@@ -265,7 +265,7 @@ TESSERA_FN void rocm_pf_acc(rocm_pf_smem<NT>& sm, const u16* pre, const u8* w, c
     if (wk.blk_per > 0u) {
         trellis::blk_load<K>(wk.gb, tid, wk.aligned, nw);
         trellis::blk_store<K>(nw, tid, sm.k.wtiles[0]);
-        prim::block_sync();
+        prim::lds_barrier();
     }
     trellis::word_map wm = trellis::map_word<K>(lane);
     u32 rem_t = (nr + 15u) >> 4u;
@@ -314,7 +314,7 @@ TESSERA_FN void rocm_pf_acc(rocm_pf_smem<NT>& sm, const u16* pre, const u8* w, c
         pre_p += ib_stride;
         if (ib + 1u < wk.blk_per) {
             trellis::blk_store<K>(nw, tid, sm.k.wtiles[cur ^ 1u]);
-            prim::block_sync();
+            prim::lds_barrier();
         }
     }
 }
@@ -324,7 +324,7 @@ template <u32 NT>
 TESSERA_FN void rocm_pf_stage(rocm_pf_smem<NT>& sm, const trellis::v8f (&acc)[NT], u32 q) {
     constexpr u32 PT = (NT > 1u) ? 2u : 1u;
     u32 j = threadIdx.x >> 5u, lane = threadIdx.x & 31u;
-    prim::block_sync();
+    prim::lds_barrier();
 #pragma unroll
     for (u32 ti = 0u; ti < PT; ti++) {
         const trellis::v8f a = acc[q * PT + ti];
@@ -333,7 +333,7 @@ TESSERA_FN void rocm_pf_stage(rocm_pf_smem<NT>& sm, const trellis::v8f (&acc)[NT
             sm.out[ti * 16u + prim::wmma_row(lane >> 4u, el)][j * 16u + (lane & 15u)] = a[el];
         }
     }
-    prim::block_sync();
+    prim::lds_barrier();
 }
 
 // Calls FN for trellis width EK.
@@ -384,7 +384,7 @@ TESSERA_FN bool rocm_pf_tile_init(const u32* meta, float* out, u32 rows, u32 n, 
         return false;
     }
     if (tid < nr) row_ids[tid] = order[start + tid];
-    prim::block_sync();
+    prim::lds_barrier();
     e = b;
     return true;
 }

@@ -14,7 +14,7 @@ use tessera_mem::trellis::{parse_form, parse_mix_form};
 
 pub(crate) const MAX_GROUP_EXPERTS: usize = 2047;
 pub(crate) const GROUPED_BM: usize = 8;
-const GROUP_SMEM: usize = (MAX_GROUP_EXPERTS + 1) * 2 * 4;
+const GROUP_SMEM: usize = (MAX_GROUP_EXPERTS + 1) * 2 * 4 + 3 * 8 * 4;
 pub(crate) const DECODE_SMEM: usize = 16 * 1024 + 512;
 const ROCM_MOE: &str = include_str!("moe.cu");
 
