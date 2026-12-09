@@ -267,7 +267,12 @@ fn decode_moe_selection() {
             .find(|s| s.kernel.name() == "picked_trellis_dec_fc1")
             .unwrap();
         let blk = dims[2] / 128;
-        let sk = blk.div_ceil(blk.div_ceil(8));
+        let max_slots = (m as usize * dims[1]).min(dims[0]);
+        let sk = blk.div_ceil(blk.div_ceil(if (dims[3] / 128) * 2 * max_slots > 800 {
+            2
+        } else {
+            8
+        }));
         assert!(
             matches!(fc1.kernel.launches(fc1)[0].shape, Shape::Grid { across, .. } if across == (dims[3] / 128) * 2 * sk)
         );

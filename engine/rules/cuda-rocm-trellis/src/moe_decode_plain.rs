@@ -243,7 +243,8 @@ pub(crate) fn propose_plain_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let k_top = up.repeat;
     let rows = total_rows / k_top;
     let pre_min = prefill_min_rows(tree, rows, down.count);
-    let tune = DecodeMoeTune::at(&tree.knobs, crate::plan_target(tree, rows));
+    let tgt = crate::plan_target(tree, rows);
+    let tune = DecodeMoeTune::at(&tree.knobs, tgt);
     if rows == 0 || rows > tune.max_rows() || down.rows >= pre_min {
         return None;
     }
@@ -258,7 +259,8 @@ pub(crate) fn propose_plain_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         None => (up_reads[0], up.x_bf16, None),
     };
     let (grouped, max_slots) = decode_slots(&tune, rows, total_rows, down.count);
-    let split_k = pick_plain_split_k(up.k, up.n, max_slots, tune.fc1_split_k());
+    let knob_sk = super::moe_decode::eff_split_k(tree, tgt, &tune, (up.n / BLOCK) * max_slots);
+    let split_k = pick_plain_split_k(up.k, up.n, max_slots, knob_sk);
     let chain = MoeChain {
         w_t: down_reads[4],
         rows,

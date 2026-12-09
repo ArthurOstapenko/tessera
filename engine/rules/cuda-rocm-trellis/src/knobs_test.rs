@@ -243,10 +243,34 @@ fn scoped_trellis_knobs() {
                 dtr_ks(1, 6144, 4096, &t, "trellis_turned"),
                 dtr_ks(4, 1536, 6144, &t, "trellis_turned"),
                 dm.fc1_split_k(),
+                dm.fc1_split_k_wide(),
                 gm(&t),
             ),
-            (rpe, sw, dks.0, dks.1, fsk, gmr)
+            (
+                rpe,
+                sw,
+                dks.0,
+                dks.1,
+                fsk,
+                usize::from(chip == "sm_121") * 2,
+                gmr
+            )
         );
+    }
+    for (ovr, want) in [
+        (&[] as &[&str], [8, 7, 2]),
+        (&["picked_trellis_decode:fc1_split_k=4"], [4, 4, 4]),
+    ] {
+        let t = scoped_tree(&g, 4, "sm_121", ovr);
+        let (tgt, dm) = (
+            plan_target(&t, 4),
+            super::moe_decode::DecodeMoeTune::at(&t.knobs, plan_target(&t, 4)),
+        );
+        let got = [(6144, 512, 64), (3584, 512, 16), (3584, 512, 128)].map(|(h, f, s)| {
+            let sk = super::moe_decode::eff_split_k(&t, tgt, &dm, (f / 128) * 2 * s);
+            super::moe_decode::pick_split_k(h, f, s, sk)
+        });
+        assert_eq!(got, want);
     }
     let lo = scoped_tree(&g, 16, "sm_120", &["picked_trellis:group_min_rows=8"]);
     assert_eq!(gm(&lo), 8);
