@@ -68,7 +68,6 @@ tessera_lower::kernel_module! {
         self.k,
         self.flags,
         self.rn,
-        self.r1_one,
         self.wmma,
         self.tune,
     )),
@@ -79,7 +78,6 @@ struct RocmFp8G128 {
     k: usize,
     flags: u32,
     rn: usize,
-    r1_one: bool,
     wmma: bool,
     tune: base::Tune,
     form: &'static dyn Stored,
@@ -139,8 +137,6 @@ fn kernel_needs(k: &RocmFp8G128) -> Needs {
 fn kernel_source(k: &RocmFp8G128) -> Source {
     let entry = if k.wmma {
         "rocm_fp8_g128_wmma"
-    } else if k.r1_one {
-        "rocm_fp8_g128_r1_1"
     } else {
         match k.m {
             1 => "rocm_fp8_g128_r1",
@@ -198,7 +194,7 @@ fn kernel_load(k: &RocmFp8G128, _: usize) -> Option<Load> {
         },
         reads: vec![k.form.bytes(k.n * k.k) as f64, (k.m * k.k * x_w) as f64],
         written: (k.m * k.n * y_w) as f64,
-        flight: 512.0,
+        flight: 1024.0,
         group_bytes: kernel_smem(k) as f64,
     })
 }
@@ -245,15 +241,9 @@ fn propose(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Draft>> 
     };
     let tune = port.tune(&tree.knobs, &target);
     let fp8_tune = Fp8Tune::at(&tree.knobs, target);
-    let nt_min_mib = tune.nt_min_mib();
     let wmma = m >= fp8_tune.wmma_min_m() && k.is_multiple_of(512) && is_rdna_wmma(&tree.chip);
-    let w_bytes = (n as u64)
-        .saturating_mul((k / 128) as u64)
-        .saturating_mul(132);
-    let large_nt = nt_min_mib > 0 && w_bytes >= ((nt_min_mib as u64) << 20);
     let rn_override = tune.rn().filter(|&v| v > 0);
-    let r1_one = !wmma && m == 1 && rn_override.is_none() && large_nt && k.is_multiple_of(1024);
-    let rn = if wmma || m >= 5 || r1_one {
+    let rn = if wmma || m >= 5 {
         1
     } else {
         rn_override.unwrap_or(4)
@@ -265,7 +255,6 @@ fn propose(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Draft>> 
             k,
             flags,
             rn,
-            r1_one,
             wmma,
             tune,
             form: w_node.form,

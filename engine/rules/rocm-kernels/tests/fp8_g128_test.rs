@@ -95,6 +95,16 @@ fn fp8_g128_rocm_selection() {
             assert_eq!(plan.steps[0].kernel.name(), "rocm_fp8_g128");
             assert_eq!(entry_of(&plan), want_entry, "{arch} rows={rows}");
         }
+        for (k, n) in [(1024u64, 72_512u64), (2048, 252_288)] {
+            let g_lm = fp8_graph(1, k, n);
+            let plan = lower(&g_lm, 0, &[(Rows, 1)], &dev).unwrap();
+            assert_eq!(
+                plan.steps[0].kernel.name(),
+                "rocm_fp8_g128",
+                "{arch} {n}x{k}"
+            );
+            assert_eq!(entry_of(&plan), "rocm_fp8_g128_r1", "{arch} {n}x{k}");
+        }
     }
 
     // Unaligned k=256 and assumed ROCm pick scalar entries.
@@ -164,6 +174,14 @@ fn fp8_g128_rocm_parity() {
             1,
             1024,
             2048,
+            false,
+            &["fp8_g128:nt_min_mib=1"],
+        ),
+        (
+            "m1_k1024_nt_tail",
+            1,
+            1027,
+            1024,
             false,
             &["fp8_g128:nt_min_mib=1"],
         ),

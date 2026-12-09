@@ -105,15 +105,24 @@ TESSERA_FN void rocm_fp8_g128_mv_run(const u8* __restrict__ x, const u8* __restr
         if (nt && ng >= 8u && (ng & 7u) == 0u && (reinterpret_cast<u64>(w) & 15u) == 0u) {
             u32* wsm = sm[warp];
             uint4* wsm4 = reinterpret_cast<uint4*>(wsm);
+            auto fetch_row = [&](u32 r, u32 g0, uint4& v0, uint4& v1, uint4& v2) {
+                const u8* cp = w + (u64(c0 + r) * ng + g0) * 132u;
+                v0 = ld_w4<true>(cp + u64(lane) * 16u);
+                v1 = ld_w4<true>(cp + 512u + u64(lane) * 16u);
+                if (lane < 2u) v2 = ld_w4<true>(cp + 1024u + u64(lane) * 16u);
+            };
             for (u32 g0 = 0u; g0 < ng; g0 += 8u) {
+                uint4 v0, v1, v2;
+                fetch_row(0u, g0, v0, v1, v2);
 #pragma unroll
                 for (u32 r = 0u; r < RN; r++) {
                     if (r >= cnt) break;
-                    const u8* cp = w + (u64(c0 + r) * ng + g0) * 132u;
-                    wsm4[lane] = ld_w4<true>(cp + u64(lane) * 16u);
-                    wsm4[32u + lane] = ld_w4<true>(cp + 512u + u64(lane) * 16u);
-                    if (lane < 2u) wsm4[64u + lane] = ld_w4<true>(cp + 1024u + u64(lane) * 16u);
+                    wsm4[lane] = v0;
+                    wsm4[32u + lane] = v1;
+                    if (lane < 2u) wsm4[64u + lane] = v2;
                     prim::lds_wait();
+                    uint4 n0, n1, n2;
+                    if (r + 1u < cnt) fetch_row(r + 1u, g0, n0, n1, n2);
 #pragma clang loop unroll(disable)
                     for (u32 j = 0u; j < 8u; j++) {
                         float sc = __uint_as_float(wsm[j * 33u]);
@@ -121,7 +130,12 @@ TESSERA_FN void rocm_fp8_g128_mv_run(const u8* __restrict__ x, const u8* __restr
                         u64 k_off = u64(g0 + j) * 128u + u64(lane) * 4u;
                         acc[r][0] = dot4_acc(acc[r][0], sc, wv, load_x4(x, k_off, flags));
                     }
-                    prim::lds_wait();
+                    if (r + 1u < cnt) {
+                        v0 = n0;
+                        v1 = n1;
+                        v2 = n2;
+                        prim::lds_wait();
+                    }
                 }
             }
             goto reduce;
@@ -312,7 +326,6 @@ TESSERA_FN void rocm_fp8_g128_wmma_run(const u8* __restrict__ x, const u8* __res
         rocm_fp8_g128_mv_run<M_TILE, RN>(x, w, y, m, n, k, flags);                             \
     }
 ROCM_FG128_DEF(rocm_fp8_g128_r1, 1u, FG128_RN)
-ROCM_FG128_DEF(rocm_fp8_g128_r1_1, 1u, 1u)
 ROCM_FG128_DEF(rocm_fp8_g128_r2, 2u, FG128_RN)
 ROCM_FG128_DEF(rocm_fp8_g128_r4, 4u, FG128_RN)
 ROCM_FG128_DEF(rocm_fp8_g128_r8, 8u, 1u)
