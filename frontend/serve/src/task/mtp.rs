@@ -491,13 +491,16 @@ fn open_dual(load: &Load, settings: Settings) -> Result<(), String> {
     let b = begin(load, &settings, (o.slots > 1, false))?;
     let (target_links, dflash_links, mtp_links) = split_dual(b.links);
     let at_batch = [o.slots as u64, o.max_model_len as u64];
-    let config = config_with_vision(o, &settings);
+    let mut config = config_with_vision(o, &settings);
     let (mut drafter, dflash_block, mut taps) = {
         let p = [&o.model, draft_dir];
         let pair = phase(&o.progress, "read dflash", |_| {
             tessera_bundle::dflash::load(p, (at_batch, b.steps), &b.rules, &config, b.manifest)
                 .map_err(|e| e.to_string())
         })?;
+        if let Some(vocab) = pair.target_vocab.clone() {
+            config.set_target_vocab(vocab);
+        }
         let d = open_drafter(o, dflash_links, &pair, &settings)?;
         (d, pair.block, pair.taps)
     };

@@ -5,7 +5,7 @@ use std::path::Path;
 use tessera_bundle_core::arch::{push_rules, spot};
 use tessera_bundle_core::names::Rule;
 use tessera_bundle_core::repack::{self, Repack, Streamed};
-use tessera_bundle_core::{Bundle, Overrides, Weights, load_tapped, offer};
+use tessera_bundle_core::{Bundle, Overrides, Weights, load_tapped, offer_for};
 use tessera_bundle_dense::family::{qwen4_exp, qwen35};
 use tessera_bundle_moe::family::mla::{self, attn_rules, moe_rules};
 use tessera_checkpoint::{Offer, Slice};
@@ -165,7 +165,7 @@ pub fn load(
     let cfg = mla::config(&json, shape[0], shape[1])
         .map_err(|e| format!("--mtp requires an MLA, Qwen3.5, or Qwen4 checkpoint: {e}"))?;
     let layer = cfg.stack.layers;
-    let off = offer(dir, manifest)?;
+    let off = offer_for(dir, manifest, overrides)?;
     let slices = off.slices();
     let eh = format!("model.layers.{layer}.eh_proj.weight");
     let label = format!("MTP layer {layer}");
@@ -176,8 +176,8 @@ pub fn load(
     let indexed = cfg.index.is_some() && slices.iter().any(|s| s.name.starts_with(&idx_pre));
     let signs = format!("model.layers.{layer}.mlp.experts.signs_in");
     let rotated = slices.iter().any(|s| s.name == signs);
-    let host_emb =
-        !overrides.uses_device_embed() && mla::host_embed(dir, manifest, user, &cfg)?.is_some();
+    let host_emb = !overrides.uses_device_embed()
+        && mla::host_embed(dir, manifest, overrides.target_vocab(), user, &cfg)?.is_some();
     let mc = mtp_model::config(&cfg, indexed);
     let g = match (rotated, host_emb) {
         (true, true) => mtp_model::headless_host_embed::<RotatedMoe>(&mc),
@@ -198,7 +198,7 @@ pub fn load(
 fn load_qwen35(args: &LoadArgs<'_>) -> Result<Mtp> {
     let cfg = qwen35::config(args.dir, args.shape, args.overrides)?;
     let layer = cfg.stack.layers;
-    let off = offer(args.dir, args.manifest)?;
+    let off = offer_for(args.dir, args.manifest, args.overrides)?;
     let slices = off.slices();
     if !slices.iter().any(|s| s.name == "mtp.fc.weight") {
         return Err("checkpoint lacks Qwen3.5 MTP layer (missing mtp.fc.weight)".into());
@@ -237,7 +237,7 @@ pub(crate) fn qwen4_mtp_pins(graph: &Graph, offer: &dyn Offer, rules: &[&[Rule]]
 fn load_qwen4(args: &LoadArgs<'_>, json: &str) -> Result<Mtp> {
     let cfg = qwen4_exp::parse_config(json, args.shape)?;
     let layer = cfg.stack.layers;
-    let off = offer(args.dir, args.manifest)?;
+    let off = offer_for(args.dir, args.manifest, args.overrides)?;
     let slices = off.slices();
     let has = |n: &str| slices.iter().any(|s| s.name == n);
     if !has("mtp.fc_hidden.weight") {

@@ -188,6 +188,17 @@ pub fn host_embed_named(
     stems: &[&str],
     want: Option<[usize; 2]>,
 ) -> Result<Option<PleConfig>, Box<dyn Error + Send + Sync>> {
+    host_embed_named_vocab(dir, manifest, None, user, stems, want)
+}
+
+pub fn host_embed_named_vocab(
+    dir: &Path,
+    manifest: Option<&str>,
+    vocab: Option<&Path>,
+    user: &[Rule],
+    stems: &[&str],
+    want: Option<[usize; 2]>,
+) -> Result<Option<PleConfig>, Box<dyn Error + Send + Sync>> {
     if !user.is_empty() || dir.is_file() {
         return Ok(None);
     }
@@ -212,7 +223,7 @@ pub fn host_embed_named(
         cfg
     };
     if exlr8::is_release(dir) {
-        let release = exlr8::open_manifest(dir, manifest)?;
+        let release = exlr8::open_manifest_vocab(dir, manifest, vocab)?;
         for stem in stems {
             if let Some(sp) = release.raw_location(&format!("{stem}.weight"))?
                 && let Some((fmt, elem)) = direct_format(&sp.dtype)

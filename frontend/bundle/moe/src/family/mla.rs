@@ -95,13 +95,15 @@ const MLA_EMBED_STEM: &str = "model.embed_tokens";
 pub fn host_embed(
     dir: &Path,
     manifest: Option<&str>,
+    vocab: Option<&Path>,
     user: &[Rule],
     cfg: &Config,
 ) -> Result<Option<PleConfig>, Box<dyn Error + Send + Sync>> {
     let want = [cfg.stack.vocab as usize, cfg.stack.hidden as usize];
-    tessera_bundle_core::family::host_embed_named(
+    tessera_bundle_core::family::host_embed_named_vocab(
         dir,
         manifest,
+        vocab,
         user,
         &[MLA_EMBED_STEM],
         Some(want),
@@ -113,7 +115,13 @@ fn ple(ask: &Ask, _: &Weights) -> Result<Option<PleConfig>, Box<dyn Error + Send
         return Ok(None);
     }
     let cfg = config(ask.json, ask.sizes[0], ask.sizes[1])?;
-    host_embed(ask.dir, ask.manifest, ask.user, &cfg)
+    host_embed(
+        ask.dir,
+        ask.manifest,
+        ask.overrides.target_vocab(),
+        ask.user,
+        &cfg,
+    )
 }
 
 tessera_bundle_core::arch!(
@@ -599,11 +607,16 @@ fn open(
     {
         config.multimodal = true;
     }
+    let target_vocab = overrides.and_then(Overrides::target_vocab);
     let offer: Box<dyn Offer> = match width {
         Some(w) if tessera_checkpoint::exlr8::is_release(dir) => {
-            Box::new(tessera_checkpoint::exlr8::open_manifest(dir, manifest)?.width(w))
+            let mut rel = tessera_checkpoint::exlr8::open_manifest(dir, manifest)?.width(w);
+            if let Some(vocab) = target_vocab {
+                rel = rel.with_vocab_override(vocab)?;
+            }
+            Box::new(rel)
         }
-        _ => tessera_bundle_core::offer(dir, manifest)?,
+        _ => tessera_checkpoint::open_with_vocab(dir, manifest, target_vocab)?,
     };
     let rotated = has_rotated_experts(&offer.slices());
     let mut rules = rules(&config, rotated);
@@ -614,7 +627,7 @@ fn open(
     }
     let host_embed = match step {
         Some((user, _, _)) if !overrides.is_some_and(Overrides::uses_device_embed) => {
-            host_embed(dir, manifest, user, &config)?.is_some()
+            host_embed(dir, manifest, target_vocab, user, &config)?.is_some()
         }
         _ => false,
     };

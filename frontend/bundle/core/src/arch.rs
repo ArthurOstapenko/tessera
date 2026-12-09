@@ -306,7 +306,7 @@ pub fn open_streamed<C>(
     make_rules: impl FnOnce(&C, bool) -> Vec<Rule>,
     traces: [fn(&C) -> Graph; 4],
 ) -> Result<Built> {
-    let offer = crate::offer(ask.dir, ask.manifest)?;
+    let offer = crate::offer_for(ask.dir, ask.manifest, ask.overrides)?;
     streamed(offer, ask, is_step, cfg, stack, make_rules, traces)
 }
 

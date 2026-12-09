@@ -77,7 +77,7 @@ fn build(ask: &Ask, is_step: bool) -> Result<Built> {
             mode,
             tap_layers: sc.tap_layers,
         });
-        let base = tessera_bundle_core::offer(ask.dir, ask.manifest)?;
+        let base = tessera_bundle_core::offer_for(ask.dir, ask.manifest, ask.overrides)?;
         let merged: Box<dyn tessera_checkpoint::Offer> =
             Box::new(OfferOverlay::new(sc.offer, base));
         return streamed(merged, ask, is_step, cfg, |c| &mut c.stack, rules, fns);

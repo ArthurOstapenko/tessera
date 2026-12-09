@@ -53,7 +53,7 @@ fn step(_: &Arch, ask: &Ask) -> Result<Built> {
         Some(_) => stepper_host_embed(&c),
         None => stepper(&c),
     };
-    let offer = tessera_bundle_core::offer(ask.dir, ask.manifest)?;
+    let offer = tessera_bundle_core::offer_for(ask.dir, ask.manifest, ask.overrides)?;
     let mut rules = rules();
     rules.extend_from_slice(ask.user);
     let pins = pins(&graph, &*offer, c.stack.layers, &[&rules])?;

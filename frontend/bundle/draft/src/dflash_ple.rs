@@ -133,3 +133,26 @@ pub(crate) fn is_embed(name: &str) -> bool {
         && (name.contains("embed") || name.contains("embd") || name.contains("wte"))
         && !has_index(name)
 }
+
+/// Verifies a drafter's `target_vocab` override against `target_dir` and `draft_dir`.
+pub(crate) fn resolve_target_vocab(
+    target_dir: &std::path::Path,
+    draft_dir: &std::path::Path,
+    tv: &tessera_engine::dflash::TargetVocab,
+) -> Result<std::path::PathBuf> {
+    let hint = "refusing to load drafter against mismatched target vocab (drop --draft to serve the target model alone)";
+    let Some((rel, base_path)) = tessera_checkpoint::exlr8::vocab_file(target_dir) else {
+        return Err(format!(
+            "target_vocab: target {} has no exlr8 vocabulary shard ({hint})",
+            target_dir.display()
+        )
+        .into());
+    };
+    let sidecar = target_dir.join("hashes").join(format!("{rel}.sha256"));
+    tessera_checkpoint::exlr8::verify_sha256(&base_path, &tv.base_sha256, Some(&sidecar))
+        .map_err(|e| format!("target_vocab base check failed: {e} ({hint})"))?;
+    let override_path = draft_dir.join(&tv.file);
+    tessera_checkpoint::exlr8::verify_sha256(&override_path, &tv.sha256, None)
+        .map_err(|e| format!("target_vocab override check failed: {e} ({hint})"))?;
+    Ok(override_path)
+}

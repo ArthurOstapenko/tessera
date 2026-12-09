@@ -316,6 +316,7 @@ pub struct Overrides {
     trust_template: bool,
     device_embed: bool,
     vision_path: Option<PathBuf>,
+    target_vocab: Option<PathBuf>,
     embed_shape: Option<arch::Shape>,
 }
 
@@ -356,6 +357,16 @@ impl Overrides {
         self.vision_path.as_deref()
     }
 
+    /// Sets an explicit target vocabulary shard override path.
+    pub fn set_target_vocab(&mut self, path: PathBuf) {
+        self.target_vocab = Some(path);
+    }
+
+    /// Explicit target vocabulary shard override path, when set.
+    pub fn target_vocab(&self) -> Option<&Path> {
+        self.target_vocab.as_deref()
+    }
+
     pub fn trusts_template(&self) -> bool {
         self.trust_template
     }
@@ -392,6 +403,7 @@ impl Overrides {
             trust_template: self.trust_template,
             device_embed: self.device_embed,
             vision_path: self.vision_path.clone(),
+            target_vocab: self.target_vocab.clone(),
             embed_shape: self.embed_shape,
         }
     }
@@ -744,6 +756,19 @@ pub fn offer(
     Ok(tessera_checkpoint::open(dir, manifest)?)
 }
 
+/// As `offer`, honoring `overrides.target_vocab()` when set.
+pub fn offer_for(
+    dir: &Path,
+    manifest: Option<&str>,
+    overrides: &Overrides,
+) -> Result<Box<dyn Offer>, Box<dyn Error + Send + Sync>> {
+    Ok(tessera_checkpoint::open_with_vocab(
+        dir,
+        manifest,
+        overrides.target_vocab(),
+    )?)
+}
+
 /// Reads a model directory: `slots` sequences of `context` rows.
 pub fn load(dir: &Path, slots: u64, context: u64) -> Result<Bundle, Box<dyn Error + Send + Sync>> {
     load_named(
@@ -849,7 +874,7 @@ pub fn held(
     layers: u64,
     rules: &[Rule],
 ) -> Result<arch::Built, Box<dyn Error + Send + Sync>> {
-    let offer = offer(ask.dir, ask.manifest)?;
+    let offer = offer_for(ask.dir, ask.manifest, ask.overrides)?;
     let mut combined = rules.to_vec();
     combined.extend_from_slice(ask.user);
     streamed(graph, offer, layers, combined)

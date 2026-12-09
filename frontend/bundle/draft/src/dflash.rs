@@ -4,12 +4,12 @@ use crate::dflash_ple::DraftWeights;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tessera_bundle_core::arch::spot;
 use tessera_bundle_core::family::read_kfly_sidecar;
 use tessera_bundle_core::names::Rule;
 use tessera_bundle_core::repack::{self, Repack};
-use tessera_bundle_core::{Bundle, Overrides, Weights, load_tapped, offer};
+use tessera_bundle_core::{Bundle, Overrides, Weights, load_tapped, offer, offer_for};
 use tessera_bundle_dense::family::qwen4_exp;
 use tessera_checkpoint::{File, Offer, RawSpan, Slice, Stored, exlr8};
 use tessera_engine::Bf16;
@@ -76,6 +76,8 @@ pub struct DFlash {
     pub causal: bool,
     /// 1-based target tap ids the drafter reads.
     pub taps: Vec<u64>,
+    /// Verified target vocabulary shard override, if any.
+    pub target_vocab: Option<PathBuf>,
 }
 
 use crate::dflash_ple::{is_embed, is_embed_norm, is_head, is_stacked_bridge, take_part};
@@ -850,10 +852,11 @@ fn melded_config(
     crate::df2p::read_synth_config(MELDED_FILE, json, target, at)
 }
 
-/// Resolves `<target>/drafter` when `--draft auto` passes `target_dir`.
+/// Resolves a nested `drafter/` subdirectory.
 pub(crate) fn resolve_baked_dir<'a>(target: &Path, draft: &'a Path) -> Cow<'a, Path> {
-    let b = target.join("drafter");
-    match draft == target && (exlr8::is_release(&b) || b.join("config.json").is_file()) {
+    let b = draft.join("drafter");
+    let has_sub = exlr8::is_release(&b) || b.join("config.json").is_file();
+    match has_sub && (draft == target || !draft.join("config.json").is_file()) {
         true => Cow::Owned(b),
         false => Cow::Borrowed(draft),
     }
@@ -875,7 +878,7 @@ pub fn load(
     };
     let baked = resolve_baked_dir(target_dir, draft_dir);
     let draft_dir = baked.as_ref();
-    let target_offer = offer(target_dir, manifest)?;
+    let mut target_offer = offer_for(target_dir, manifest, overrides)?;
     let has_en = target_offer.slices().iter().any(|s| is_embed_norm(&s.name));
     let draft_over = overrides.under("draft");
     let mut config = match (&df2p, &melded) {
@@ -889,6 +892,16 @@ pub fn load(
             }
             cfg
         }
+    };
+    let mut target_overrides = overrides.clone();
+    let target_vocab = match &config.target_vocab {
+        Some(tv) => {
+            let path = crate::dflash_ple::resolve_target_vocab(target_dir, draft_dir, tv)?;
+            target_overrides.set_target_vocab(path.clone());
+            target_offer = offer_for(target_dir, manifest, &target_overrides)?;
+            Some(path)
+        }
+        None => None,
     };
     let draft_ctx = draft_context(context, config.sliding_window);
     config.stack.max_context = draft_ctx;
@@ -915,7 +928,7 @@ pub fn load(
         [slots, context],
         user,
         steps,
-        overrides,
+        &target_overrides,
         manifest,
         &tap_layers,
     )
@@ -971,6 +984,7 @@ pub fn load(
         mask_token: config.mask_token,
         causal: config.causal,
         taps: tap_layers,
+        target_vocab,
     })
 }
 

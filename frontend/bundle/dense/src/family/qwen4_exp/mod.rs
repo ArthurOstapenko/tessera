@@ -112,7 +112,10 @@ fn read_kfly_meld_sidecar(dir: &Path) -> Result<Option<(KflyMeldConfig, Box<dyn 
 fn build(ask: &Ask, is_step: bool) -> Result<Built> {
     let mut cfg = parse_config(ask.json, ask.sizes)?;
     cfg.multimodal = is_step && tessera_bundle_core::family::vision(ask)?.is_some();
-    let base_offer = SplitQkvOffer::wrap(tessera_bundle_core::offer(ask.dir, ask.manifest)?, &cfg);
+    let base_offer = SplitQkvOffer::wrap(
+        tessera_bundle_core::offer_for(ask.dir, ask.manifest, ask.overrides)?,
+        &cfg,
+    );
     let offer: Box<dyn Offer> = if let Some((kcfg, koffer)) = read_kfly_meld_sidecar(ask.dir)? {
         cfg.kfly_meld = Some(kcfg);
         Box::new(OfferOverlay::new(koffer, base_offer))

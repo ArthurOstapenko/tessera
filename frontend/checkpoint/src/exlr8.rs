@@ -67,9 +67,34 @@ pub fn is_release(dir: &Path) -> bool {
     file(VOCAB) || file("exlr8-vocab") || (file(WHOLE) && file(&experts::index_file(0)))
 }
 
+pub use overlay::{verify_sha256, vocab_file};
+
 /// Opens an exlr8 release, picking `name` or its sole manifest.
 pub fn open_manifest(dir: &Path, name: Option<&str>) -> Result<Release, Error> {
     open_with(dir, name, tessera_frontend_settings::current_reads())
+}
+
+/// As `open_manifest`, replacing the vocabulary shard when `vocab` is set.
+pub fn open_manifest_vocab(
+    dir: &Path,
+    name: Option<&str>,
+    vocab: Option<&Path>,
+) -> Result<Release, Error> {
+    open_with_vocab(dir, name, vocab, tessera_frontend_settings::current_reads())
+}
+
+/// As `open_with`, replacing the vocabulary shard when `vocab` is set.
+pub fn open_with_vocab(
+    dir: &Path,
+    name: Option<&str>,
+    vocab: Option<&Path>,
+    reads: Reads,
+) -> Result<Release, Error> {
+    let rel = open_with(dir, name, reads)?;
+    match vocab {
+        Some(p) => rel.with_vocab_override(p),
+        None => Ok(rel),
+    }
 }
 
 /// As `open_manifest`, using `reads` for local shard reads.
@@ -323,6 +348,30 @@ impl Release {
             }
             self.overlay = Some(built.overlay);
         }
+        *self.slices.lock().expect("exlr8 slices") = None;
+        Ok(self)
+    }
+
+    fn vocab_stem(&self) -> String {
+        match &self.layout {
+            Layout::Dense(_) => VOCAB.to_string(),
+            Layout::Groups(g) => g.vocab_file(),
+        }
+    }
+
+    /// Replaces the vocabulary shard with `path`, refusing manifest conflicts.
+    pub fn with_vocab_override(self, path: &Path) -> Result<Self, Error> {
+        let stem = self.vocab_stem();
+        let replacement = Arc::new(File::open_with(path, self.reads)?);
+        if let Some(overlay) = &self.overlay {
+            self.with(&stem, |base| {
+                overlay.check_vocab_conflict(&stem, base, &replacement, path)
+            })?;
+        }
+        self.files
+            .lock()
+            .expect("exlr8 files")
+            .insert(stem, replacement);
         *self.slices.lock().expect("exlr8 slices") = None;
         Ok(self)
     }

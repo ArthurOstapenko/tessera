@@ -552,7 +552,69 @@ fn overlay_manifest() {
     check_corrupt_base(&dir.join("corrupt"));
     check_malformed_record(&dir.join("malformed"));
     check_int8(&dir.join("int8"));
+    check_vocab_override(&dir.join("vocab-ov"));
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn check_vocab_override(dir: &Path) {
+    make_overlay_release(dir);
+    let make_ov = |name: &str, t: Tensor| {
+        let m_json = format!(
+            r#"{{"format":"exlr8-v4-manifest","name":"{name}","dense":{{"0":{{"q":3}}}}}}"#
+        );
+        write_overlay(
+            dir,
+            name,
+            &[
+                ("format", "exlr8-v4-manifest"),
+                ("manifest", &m_json),
+                ("name", name),
+                ("slices", "{}"),
+            ],
+            &[t],
+        );
+    };
+    make_ov("layer0", bf16t("dense.L000.norm.weight", &[2.0; 4]));
+    make_ov("vnorm", bf16t("vocab.norm.weight", &[3.0; 4]));
+    let ov_path = dir.join("alt-vocab.safetensors");
+    write(
+        &ov_path,
+        &[
+            ("lm_head.record", "I64", vec![8], record(6, 2, 2, 0)),
+            ("lm_head.bf16", "BF16", vec![2, 2], bf16_bytes(&[-1.0; 4])),
+            bf16t("norm.weight", &[-1.0; 4]),
+        ],
+    );
+    // Non-conflicting manifest layers cleanly with vocab override.
+    let layered = exlr8::open_manifest_vocab(dir, Some("layer0"), Some(&ov_path)).unwrap();
+    assert_eq!(layered.floats("model.norm.weight").unwrap(), [-1.0; 4]);
+    assert_eq!(layered.floats("lm_head.weight").unwrap(), [-1.0; 4]);
+    assert_eq!(
+        layered.floats("model.layers.0.norm.weight").unwrap(),
+        [2.0; 4]
+    );
+    // Manifest modifying a changed vocab tensor fails.
+    let err = exlr8::open_manifest_vocab(dir, Some("vnorm"), Some(&ov_path))
+        .err()
+        .expect("conflicting vocab manifest must fail");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("conflict") && msg.contains("norm.weight"),
+        "{msg}"
+    );
+    // SHA-256 verification and sidecar fast-fail.
+    use sha2::Digest as _;
+    let got: String = sha2::Sha256::digest(std::fs::read(&ov_path).unwrap())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let sc = dir.join("alt.sha256");
+    std::fs::write(&sc, format!("{got}  alt-vocab.safetensors\n")).unwrap();
+    exlr8::verify_sha256(&ov_path, &got, Some(&sc)).unwrap();
+    let bad = "0".repeat(64);
+    assert!(exlr8::verify_sha256(&ov_path, &bad, Some(&sc)).is_err());
+    assert!(exlr8::verify_sha256(&ov_path, &bad, None).is_err());
+    assert!(exlr8::verify_sha256(&dir.join("missing.safetensors"), &got, None).is_err());
 }
 
 /// Tests `matrices` metadata and `int8 gG` dense matrices.

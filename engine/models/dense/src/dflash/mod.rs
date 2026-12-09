@@ -11,7 +11,7 @@ mod markov_test;
 
 pub use config::{
     BridgeConfig, Config, ConvConfig, DraftQuant, MarkovConfig, MixAsk, SelectorConfig, TargetSpec,
-    TieredHeadConfig, default_layers,
+    TargetVocab, TieredHeadConfig, default_layers,
 };
 use config::{KFLY_TAP_FFN, VALID_VOCAB};
 use markov::MarkovWeights;

@@ -154,6 +154,63 @@ impl MarkovConfig {
     }
 }
 
+/// Target vocabulary file override paired with a drafter.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TargetVocab {
+    pub file: String,
+    pub sha256: String,
+    pub base_sha256: String,
+}
+
+fn valid_hex_sha256(s: &str) -> Option<String> {
+    (s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())).then(|| s.to_ascii_lowercase())
+}
+
+fn safe_rel_path(p: &str) -> bool {
+    !p.is_empty()
+        && !p.starts_with('/')
+        && !p.contains('\\')
+        && !p.split('/').any(|s| s.is_empty() || s == "." || s == "..")
+}
+
+impl TargetVocab {
+    fn read(k: &mut Keys) -> Option<Self> {
+        let raw: serde_json::Value =
+            k.prefer(&["target_vocab", "dflash_config.target_vocab"], None)?;
+        let Some(obj) = raw.as_object() else {
+            k.misfit("target_vocab", "target_vocab must be a JSON object");
+            return None;
+        };
+        let get = |name: &str| obj.get(name).and_then(serde_json::Value::as_str);
+        let Some(file) = get("file").filter(|p| safe_rel_path(p)) else {
+            k.misfit(
+                "target_vocab.file",
+                "target_vocab.file must be a safe relative path",
+            );
+            return None;
+        };
+        let Some(sha256) = get("sha256").and_then(valid_hex_sha256) else {
+            k.misfit(
+                "target_vocab.sha256",
+                "target_vocab.sha256 must be 64 hex digits",
+            );
+            return None;
+        };
+        let Some(base_sha256) = get("base_sha256").and_then(valid_hex_sha256) else {
+            k.misfit(
+                "target_vocab.base_sha256",
+                "target_vocab.base_sha256 must be 64 hex digits",
+            );
+            return None;
+        };
+        Some(Self {
+            file: file.to_string(),
+            sha256,
+            base_sha256,
+        })
+    }
+}
+
 /// Target model dimensions a drafter inherits when omitted.
 #[derive(Clone, Copy, Debug)]
 pub struct TargetSpec {
@@ -229,6 +286,8 @@ pub struct Config {
     pub kfly_tap_ffn: Option<u64>,
     /// Feed `rms_norm(x)` to adapter `up` for fused gate+up.
     pub kfly_ad_norm_up: bool,
+    /// Optional target vocabulary file override paired with this drafter.
+    pub target_vocab: Option<TargetVocab>,
 }
 
 /// Evenly spaced 0-based target layer indices for `draft_layers`.
@@ -469,6 +528,7 @@ impl Config {
             });
         let embed_norm: bool = k.or(&["dflash_config.embed_norm"], false);
         let kfly_ad_norm_up: bool = k.or(&["dflash_config.kfly_adapter_norm_up"], false);
+        let target_vocab = TargetVocab::read(k);
         let quant = match k
             .or::<Option<String>>(&["dflash_config.quant"], None)
             .as_deref()
@@ -514,6 +574,7 @@ impl Config {
             quant,
             kfly_tap_ffn: None,
             kfly_ad_norm_up,
+            target_vocab,
         }
     }
 
