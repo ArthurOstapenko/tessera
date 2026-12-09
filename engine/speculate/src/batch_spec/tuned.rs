@@ -21,6 +21,7 @@ tessera_registry::knob_table! {
     depth_probe = LoadDepth::DEFAULT_PROBE, knob 0..=u64::MAX;
     suffix_min = SuffixCfg::DEFAULT_MIN, knob 0..=64;
     suffix_max = SuffixCfg::DEFAULT_MAX, knob 0..=u64::MAX;
+    suffix_bypass = SuffixCfg::DEFAULT_BYPASS, knob 0..=64;
     prefill_slices = DEFAULT_SLICES, knob 1..=64;
     gumbel_coupled = 0, knob 0..=1;
     dflash_overlap = 1, knob 0..=1;
@@ -127,36 +128,25 @@ impl Policy {
 
     pub(crate) fn encode(&self, w: &mut Writer) {
         let [grow, keep] = self.pool;
-        let mut words = vec![
-            self.chunk as u64,
-            grow as u64,
-            keep as u64,
-            self.lone.least as u64,
-            self.lone.near as u64,
-            self.probe as u64,
-            self.suffix.min_len as u64,
-            self.suffix.max_k as u64,
+        let head = [
+            self.chunk,
+            grow,
+            keep,
+            self.lone.least,
+            self.lone.near,
+            self.probe,
         ];
-        if self.gumbel {
-            words.push(1);
-        }
-        w.u64s(&words);
+        self.suffix.encode_batch(w, head, self.gumbel);
     }
 
     pub(crate) fn decode(r: &mut Reader) -> Option<Self> {
-        let raw = r.u64s()?;
-        let (base, gumbel) = match raw.as_slice() {
-            [a, b, c, d, e, f, g, h] => ([*a, *b, *c, *d, *e, *f, *g, *h], false),
-            [a, b, c, d, e, f, g, h, x] => ([*a, *b, *c, *d, *e, *f, *g, *h], *x != 0),
-            _ => return None,
-        };
-        let [chunk, grow, keep, least, near, probe, min_len, max_k] = base.map(|v| v as usize);
+        let ([chunk, grow, keep, least, near, probe], suffix, gumbel) = SuffixCfg::decode_batch(r)?;
         Some(Self {
             chunk,
             pool: [grow, keep],
             lone: Lone { least, near },
             probe,
-            suffix: SuffixCfg { min_len, max_k },
+            suffix,
             gumbel,
         })
     }

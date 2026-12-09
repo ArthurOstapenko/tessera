@@ -98,19 +98,22 @@ impl BatchSkip {
         }
     }
 
-    /// Updates cooldown and stages taps, returning `Some((d_old, use_pending))`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn stage_next(
+    /// Stages verified target taps during a skipped draft.
+    pub fn buffer_taps(
         &mut self,
-        spec: &SpecLen,
-        (avail, k, accepted): (usize, usize, usize),
-        (old_d_pos, fits): (usize, bool),
-        raw_taps: &TapsBuf,
-        cached_host: &mut Option<Vec<f32>>,
         stage: &mut dyn Run,
         target: &dyn Run,
-        (off, commit, width): (usize, usize, usize),
-    ) -> Result<Option<(usize, bool)>, Error> {
+        raw_taps: &TapsBuf,
+        cached_host: &mut Option<Vec<f32>>,
+        span: (usize, usize, usize),
+    ) -> Result<(), Error> {
+        self.staged
+            .push_slice(stage, target, raw_taps, cached_host, span)
+            .map_err(Error::from)
+    }
+
+    /// Records the previous round's drafter outcome in skip cooldown.
+    pub fn on_step(&mut self, spec: &SpecLen, avail: usize, k: usize, accepted: usize) {
         let throttled = std::mem::take(&mut self.batch_throttled);
         if throttled && k == 0 && self.last_action == DraftAction::Run {
             self.cooldown.clear_zero_streak();
@@ -118,6 +121,21 @@ impl BatchSkip {
             self.cooldown
                 .on_step_result(spec, avail, self.last_action, k, accepted);
         }
+    }
+
+    /// Stages taps for next draft, returning `Some((d_old, use_pending))`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stage_next(
+        &mut self,
+        spec: &SpecLen,
+        avail: usize,
+        (old_d_pos, fits): (usize, bool),
+        raw_taps: &TapsBuf,
+        cached_host: &mut Option<Vec<f32>>,
+        stage: &mut dyn Run,
+        target: &dyn Run,
+        span: (usize, usize, usize),
+    ) -> Result<Option<(usize, bool)>, Error> {
         if !fits || avail == 0 {
             self.staged.release(stage);
             return Ok(None);
@@ -125,14 +143,12 @@ impl BatchSkip {
         let action = self.cooldown.decide(spec, avail);
         self.last_action = action;
         if action == DraftAction::Skip {
-            self.staged
-                .push_slice(stage, target, raw_taps, cached_host, (off, commit, width))?;
+            self.buffer_taps(stage, target, raw_taps, cached_host, span)?;
             return Ok(None);
         }
         let use_pending = !self.staged.is_empty();
         if use_pending {
-            self.staged
-                .push_slice(stage, target, raw_taps, cached_host, (off, commit, width))?;
+            self.buffer_taps(stage, target, raw_taps, cached_host, span)?;
         }
         let d_old = if use_pending {
             self.d_ctx_pos

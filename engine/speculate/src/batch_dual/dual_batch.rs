@@ -388,6 +388,7 @@ impl BatchMtp<'_> {
             self.retire_slot(act.slot, act.history, act.mtp_valid);
             return None;
         }
+        act.suffix = crate::suffix::SuffixState::new(self.core.suffix, &act.history);
         let n = act.start;
         let avail = act.room(self.core.max_ctx);
         let (block, draft_ctx, mut selector, mut rates) = {
@@ -447,7 +448,9 @@ impl BatchMtp<'_> {
             let (rows, spans, picks) = verify_rows(&self.active, self.core.max_ctx, |s| s);
             match self.ensure_pages(&rows) {
                 Ok(()) => break (rows, spans, picks),
-                Err(Error::Kept(tessera_kv::Error::NoRoom(_))) if self.preempt_other(false) => {
+                Err(Error::Kept(tessera_kv::Error::NoRoom(_) | tessera_kv::Error::TierFull))
+                    if self.trim_suffix_drafts() || self.preempt_other(false) =>
+                {
                     continue;
                 }
                 Err(e) => return Err(e),
@@ -479,30 +482,23 @@ impl BatchMtp<'_> {
                 let df = seq.batch_df.as_mut().expect("batch_df state");
                 let peer = self.dual.as_mut().expect("dual peer");
                 if k > 0 {
-                    if df.selector.use_mtp() {
-                        df.selector
-                            .observe_mtp(k, accepted, df.last_lp.as_deref(), &committed);
-                        peer.dflash.ttt.clear_cached([seq.slot]);
+                    let (dk, da) = seq.suffix.observe(k, accepted);
+                    let (ttt, lp) = (&mut peer.dflash.ttt, df.last_lp.as_deref());
+                    if dk == 0 {
+                        ttt.clear_cached([seq.slot]);
+                    } else if df.selector.use_mtp() {
+                        df.selector.observe_mtp(dk, da, lp, &committed);
+                        ttt.clear_cached([seq.slot]);
                     } else {
-                        peer.adaptive.observe(&mut df.rates, k, accepted);
-                        df.selector.observe_dflash(
-                            k,
-                            accepted,
-                            df.last_lp.as_deref(),
-                            None,
-                            committed[0],
-                        );
+                        peer.adaptive.observe(&mut df.rates, dk, da);
+                        df.selector.observe_dflash(dk, da, lp, None, committed[0]);
                         if done.is_none() && (ranked || !seq.cancelled) {
-                            peer.dflash.ttt.observe_batch(
-                                seq.slot,
-                                old_anchor,
-                                &committed,
-                                k,
-                                None,
-                                self.core.target.rank(),
-                            );
+                            let rank = self.core.target.rank();
+                            ttt.observe_batch(seq.slot, old_anchor, &committed, dk, None, rank);
                         }
                     }
+                } else {
+                    seq.suffix.reset_round();
                 }
                 df.selector.scan_tokens(&committed);
                 df.rates.scan(peer.adaptive.tokens(), &committed);
@@ -663,6 +659,26 @@ impl BatchMtp<'_> {
         if steady && self.core.target.rank().is_none_or(|r| r == 0) {
             let ms = t0.elapsed().as_secs_f64() * 1e3;
             self.dual.as_mut().expect("dual peer").pending_timing = Some((rows.len() as u32, ms));
+        }
+        let live = finished.iter().filter(|&&f| !f).count();
+        for (i, &fin) in finished.iter().enumerate() {
+            if fin || self.active[i].drafts.is_empty() {
+                continue;
+            }
+            let slim = self.core.suffix_room(&self.active[i], live);
+            let seq = &mut self.active[i];
+            if let Some(df) = seq.batch_df.as_ref() {
+                let sp = if df.selector.use_mtp() {
+                    &df.selector.mtp
+                } else {
+                    &df.selector.dflash
+                };
+                seq.suffix.stitch(
+                    (&seq.history, &[]),
+                    &mut seq.drafts,
+                    (sp, df.last_lp.as_deref(), slim),
+                );
+            }
         }
         for (job, (_, m_taps)) in df_jobs.iter().zip(staged_m) {
             let need_flush = {

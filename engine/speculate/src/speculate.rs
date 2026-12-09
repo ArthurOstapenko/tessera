@@ -4,9 +4,10 @@ pub use crate::spec_len::SpecStats;
 use crate::spec_len::{CostModel, SpecLen};
 pub(crate) use crate::spec_loop::SharedSum;
 use crate::spec_loop::{
-    D2dCopy, PleState, SharedTransport, agree_ple_mode, fill_d2d, spec_entry, ttt_note_launch,
-    ttt_read_batch,
+    D2dCopy, PleState, SharedTransport, agree_ple_mode, fill_d2d, run_dflash_req, spec_entry,
+    ttt_note_launch, ttt_read_batch,
 };
+use crate::suffix::{MtpPolicy, SuffixCfg};
 use std::cell::RefCell;
 use std::rc::Rc;
 use tessera_engine_comm::Transport;
@@ -90,11 +91,7 @@ impl DraftCore {
             Self::init_sizes(&graph, slots, first_rows),
         );
         let mut probe = first.clone();
-        for (d, n) in &mut probe {
-            if *d == Context {
-                *n = context_bucket(first_rows as usize, context);
-            }
-        }
+        probe[2].1 = context_bucket(first_rows as usize, context);
         let device = resolve_engine(&device, &graph, 0, &probe)?;
         let (plan, _) = plans.wanting(&graph, 0, wants, &first, &VARY, &device)?;
         let pool = plan.pool_pages;
@@ -944,12 +941,12 @@ impl Drafter {
 
 /// DFlash speculative decoding over a target and drafter pair.
 pub struct Speculate<'a> {
+    target: &'a mut dyn Hooks,
+    drafter: &'a mut Drafter,
+    policy: MtpPolicy,
+    prefill_chunk: Option<usize>,
     gumbel_coupled: bool,
     dflash_overlap: bool,
-    prefill_chunk: Option<usize>,
-    spec_len: SpecLen,
-    drafter: &'a mut Drafter,
-    target: &'a mut dyn Hooks,
 }
 
 impl<'a> Speculate<'a> {
@@ -958,20 +955,31 @@ impl<'a> Speculate<'a> {
         if target.tap_width().ok_or(Error::Taps)? != drafter.tap_width() {
             return Err(Error::Rows);
         }
+        let spec = SpecLen::fixed(drafter.max_draft_k(false))
+            .with_cost(CostModel::dflash())
+            .with_block_draft();
         Ok(Self {
+            target,
+            drafter,
+            policy: MtpPolicy {
+                spec,
+                suffix: SuffixCfg::default(),
+            },
+            prefill_chunk: None,
             gumbel_coupled: false,
             dflash_overlap: true,
-            prefill_chunk: None,
-            spec_len: SpecLen::fixed(drafter.max_draft_k(false))
-                .with_cost(CostModel::dflash())
-                .with_block_draft(),
-            drafter,
-            target,
         })
+    }
+
+    /// Configures adaptive or truncated draft length selection.
+    pub fn with_spec_len(mut self, spec_len: SpecLen) -> Self {
+        self.policy.spec = spec_len;
+        self
     }
 
     /// Takes runtime speculation knobs.
     pub fn with_knobs(mut self, knob: impl Fn(&str, &str) -> Option<usize>) -> Self {
+        self.policy.suffix = SuffixCfg::from_knob(&knob);
         self.gumbel_coupled = knob("spec", "gumbel_coupled").unwrap_or(0) != 0;
         self.dflash_overlap = knob("spec", "dflash_overlap").unwrap_or(1) != 0;
         self
@@ -980,18 +988,11 @@ impl<'a> Speculate<'a> {
 
 spec_entry!(
     Speculate<'a>,
-    SpecLen,
-    spec_len => with_spec_len,
+    MtpPolicy,
+    policy,
     gumbel = gumbel_coupled,
-    |s, target, req, spec, emit| {
-        crate::spec_loop::run_dflash_req(
-            target,
-            s.drafter,
-            &mut s.spec_len,
-            req,
-            spec,
-            s.dflash_overlap,
-            emit,
-        )
+    |s, t, req, pol, emit| {
+        let (sp, ov) = (&mut s.policy.spec, s.dflash_overlap);
+        run_dflash_req(t, s.drafter, sp, req, (pol, ov), emit)
     }
 );

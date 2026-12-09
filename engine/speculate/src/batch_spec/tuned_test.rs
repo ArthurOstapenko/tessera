@@ -58,6 +58,7 @@ fn policy_sends_depth_probe() {
         suffix: SuffixCfg {
             min_len: 5,
             max_k: 12,
+            bypass_min: 7,
         },
         gumbel: false,
     };

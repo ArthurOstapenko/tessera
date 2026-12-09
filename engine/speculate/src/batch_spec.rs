@@ -177,6 +177,22 @@ impl<'a> BatchCore<'a> {
         (act, ended)
     }
 
+    /// Max suffix draft tokens allowed for `seq` across `streams`.
+    pub(crate) fn suffix_room(&self, seq: &ActiveSeq, streams: usize) -> usize {
+        let per = (self.prefill_chunk.min(self.max_ctx) / streams.max(1)).saturating_sub(1);
+        let tier_cap = self
+            .target
+            .lanes()
+            .filter(|l| l.tiered())
+            .map_or(usize::MAX, |l| {
+                ((seq.start / l.page) + 1) * l.page - (seq.start + 1)
+            });
+        seq.room(self.max_ctx)
+            .min(self.target.exact_tail_slack())
+            .min(per)
+            .min(tier_cap)
+    }
+
     /// Runs the final prefill chunk and builds `ActiveSeq`.
     pub(crate) fn finish_prefill(
         &mut self,
@@ -748,7 +764,7 @@ impl BatchMtp<'_> {
         }
         act.spec = self.spec_len.fresh();
         act.draft_vocab = DraftVocabState::new(&act.history, self.core.target.draft_vocab_cap());
-        act.suffix = SuffixState::new(self.core.suffix.when(self.dual.is_none()), &act.history);
+        act.suffix = SuffixState::new(self.core.suffix, &act.history);
         if seq.solo_mode {
             let (dt, mt) = self.split_dual_taps(taps, len)?;
             let skip = seq.drop_before.saturating_sub(pos0);

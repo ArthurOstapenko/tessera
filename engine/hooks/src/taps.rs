@@ -1,10 +1,10 @@
 //! Tapped states on device or host.
 
 use crate::sample::Sampler;
-use crate::{Allowed, Request};
+use crate::{Allowed, Error, Request};
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
-use tessera_run::{Drawn, NO_DRAFT, VerifyRow};
+use tessera_run::{Drawn, NO_DRAFT, Run, VerifyRow};
 
 pub use tessera_run::{TapsBuf, TapsIn};
 
@@ -214,4 +214,59 @@ impl ThinkLimit {
             false => base.ban(&[self.open], words),
         })
     }
+}
+
+/// Splits interleaved dual-drafter tap rows into DFlash and MTP slices.
+pub fn split_taps(
+    taps: &[f32],
+    rows: usize,
+    d_width: usize,
+    m_width: usize,
+) -> (Vec<f32>, Vec<f32>) {
+    let total = d_width + m_width;
+    let mut d_out = Vec::with_capacity(rows * d_width);
+    let mut m_out = Vec::with_capacity(rows * m_width);
+    for r in 0..rows {
+        let base = r * total;
+        d_out.extend_from_slice(&taps[base..base + d_width]);
+        m_out.extend_from_slice(&taps[base + d_width..base + total]);
+    }
+    (d_out, m_out)
+}
+
+/// Reads column slice `[col_off..col_off + width)` from each device row.
+pub fn read_dev_cols(
+    runner: &dyn Run,
+    slot: tessera_lower::Slot,
+    rows: usize,
+    stride: usize,
+    col_off: usize,
+    width: usize,
+) -> Result<Vec<f32>, Error> {
+    if rows == 0 {
+        return Ok(Vec::new());
+    }
+    let slice = |off: usize, len: usize| tessera_lower::Slot {
+        offset: slot.offset + off * 4,
+        len,
+        dims: 1,
+        shape: [len as u32, 0, 0, 0],
+        ..slot
+    };
+    if rows == 1 || width * 2 >= stride {
+        let t = runner.read(slice(col_off, (rows - 1) * stride + width))?;
+        let raw = t.floats().map_err(tessera_run::Error::from)?;
+        if rows == 1 {
+            return Ok(raw[..width].to_vec());
+        }
+        return Ok((0..rows)
+            .flat_map(|r| raw[r * stride..r * stride + width].iter().copied())
+            .collect());
+    }
+    let mut out = Vec::with_capacity(rows * width);
+    for r in 0..rows {
+        let t = runner.read(slice(r * stride + col_off, width))?;
+        out.extend_from_slice(t.floats().map_err(tessera_run::Error::from)?);
+    }
+    Ok(out)
 }

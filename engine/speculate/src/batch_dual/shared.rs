@@ -274,10 +274,15 @@ pub fn step_verified_seq(
     seq.history.push(old_anchor);
     seq.history.extend_from_slice(&committed[..keep_n - 1]);
     if k > 0 {
-        adaptive.observe(rates, k, accepted);
-        if observe_spec {
-            spec.observe(k, accepted, last_lp);
+        let (dk, da) = seq.suffix.observe(k, accepted);
+        if dk > 0 {
+            adaptive.observe(rates, dk, da);
+            if observe_spec {
+                spec.observe(dk, da, last_lp);
+            }
         }
+    } else {
+        seq.suffix.reset_round();
     }
     rates.scan(adaptive.tokens(), &committed);
     (old_start, accepted, fin)

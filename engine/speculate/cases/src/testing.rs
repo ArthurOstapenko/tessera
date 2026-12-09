@@ -12,6 +12,7 @@ mod helpers;
 pub mod ple;
 pub mod sampling;
 mod spec_len;
+mod suffix;
 mod ttt;
 pub mod vision;
 
@@ -24,6 +25,7 @@ pub use helpers::{
     open_tp_dflash, open_tp_pair, ple_file, ssd_stores, tight_paged,
 };
 pub use spec_len::run_spec_len_checks;
+pub use suffix::run_suffix_checks;
 pub use ttt::run_ttt_checks;
 
 use build::{Built, build, open_drafters, open_ranked, open_target};

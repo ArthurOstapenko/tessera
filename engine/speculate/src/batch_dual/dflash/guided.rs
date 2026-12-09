@@ -87,7 +87,14 @@ impl BatchDFlash<'_> {
                     (&raw_taps, &mut cached_host),
                 )?
             } else {
-                self.accept_dflash_prefill(seq, tap_start, sampler, anchor, i, commit)?
+                self.accept_dflash_prefill(
+                    seq,
+                    (tap_start, i, commit),
+                    sampler,
+                    anchor,
+                    &raw_taps,
+                    &mut cached_host,
+                )?
             };
             jobs.extend(job);
         }
@@ -130,7 +137,7 @@ impl BatchDFlash<'_> {
             self.free_slot(act.slot, act.history, len);
             return Ok(None);
         }
-        self.activate_prefill(act, seq.d_base, taps_at, Some((raw_taps, cached_host)))
+        self.activate_prefill(act, seq.d_base, taps_at, raw_taps, cached_host)
     }
 
     fn sync_d_base(&mut self, idx: usize, old_start: usize) -> (usize, bool) {
@@ -154,12 +161,20 @@ impl BatchDFlash<'_> {
         raw_taps: &TapsBuf,
         cached_host: &mut Option<Vec<f32>>,
     ) -> Result<Option<DFlashJob>, Error> {
-        let (d_new, fits) = self.sync_d_base(idx, old_start);
+        let avail = self.active[idx].seq.room(self.core.max_ctx);
         let item = &mut self.active[idx];
-        let avail = item.seq.room(self.core.max_ctx);
+        item.skip.on_step(&item.spec, avail, spec_n, spec_acc);
+        let (d_new, fits) = self.sync_d_base(idx, old_start);
+        let slim = self
+            .core
+            .suffix_room(&self.active[idx].seq, self.active.len());
+        if self.try_bypass(idx, (slim, fits), raw_taps, cached_host, (off, commit))? {
+            return Ok(None);
+        }
+        let item = &mut self.active[idx];
         let staged = item.skip.stage_next(
             &item.spec,
-            (avail, spec_n, spec_acc),
+            avail,
             (old_start - item.d_base, fits),
             raw_taps,
             cached_host,
@@ -290,13 +305,19 @@ impl BatchDFlash<'_> {
                 &mut self.core.hash,
             );
             let (spec_n, spec_acc) = (gv.plan.spec_count(), gv.plan.spec_accepted(accepted));
-            let (fin, slot) = {
+            let (fin, slot, df_k, df_acc) = {
                 let item = &mut self.active[i];
-                if spec_n > 0 {
+                let (df_k, df_acc) = if spec_n > 0 {
+                    item.seq.suffix.observe(spec_n, spec_acc)
+                } else {
+                    item.seq.suffix.reset_round();
+                    (0, 0)
+                };
+                if df_k > 0 {
                     let lp = item.last_lp.as_deref();
-                    self.adaptive.observe(&mut item.rates, spec_n, spec_acc);
+                    self.adaptive.observe(&mut item.rates, df_k, df_acc);
                     if lp.is_some() || item.spec.allow_zero() {
-                        item.spec.observe(spec_n, spec_acc, lp);
+                        item.spec.observe(df_k, df_acc, lp);
                     }
                 }
                 item.rates.scan(self.adaptive.tokens(), &committed);
@@ -310,17 +331,17 @@ impl BatchDFlash<'_> {
                 item.seq.history.push(old_anchor);
                 item.seq.history.extend_from_slice(&committed[..keep_n - 1]);
                 item.peak_rows = item.peak_rows.max(old_start + 1 + k);
-                (fin, item.seq.slot)
+                (fin, item.seq.slot, df_k, df_acc)
             };
             if fin {
                 finished[i] = true;
                 continue;
             }
             if self.drafter.ttt.active() {
-                if spec_n > 0 && !gv.plan.forced.iter().any(|&f| f) {
+                if df_k > 0 && !gv.plan.forced.iter().any(|&f| f) {
                     self.drafter
                         .ttt
-                        .observe_batch(slot, old_anchor, &committed, spec_n, None, rank);
+                        .observe_batch(slot, old_anchor, &committed, df_k, None, rank);
                 } else {
                     self.drafter.ttt.clear_cached([slot]);
                 }
@@ -342,7 +363,7 @@ impl BatchDFlash<'_> {
                 jobs.extend(self.queue_draft_job(
                     i,
                     (old_start, off, commit),
-                    (spec_n, spec_acc),
+                    (df_k, df_acc),
                     &run.raw_taps,
                     &mut cached_host,
                 )?);

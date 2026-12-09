@@ -326,68 +326,7 @@ impl DualSelector {
     }
 }
 
-pub(crate) fn split_taps(
-    taps: &[f32],
-    rows: usize,
-    d_width: usize,
-    m_width: usize,
-) -> (Vec<f32>, Vec<f32>) {
-    let total = d_width + m_width;
-    let mut d_out = Vec::with_capacity(rows * d_width);
-    let mut m_out = Vec::with_capacity(rows * m_width);
-    for r in 0..rows {
-        let base = r * total;
-        d_out.extend_from_slice(&taps[base..base + d_width]);
-        m_out.extend_from_slice(&taps[base + d_width..base + total]);
-    }
-    (d_out, m_out)
-}
-
-pub(crate) fn read_dev_cols(
-    runner: &dyn tessera_run::Run,
-    slot: tessera_lower::Slot,
-    rows: usize,
-    stride: usize,
-    col_off: usize,
-    width: usize,
-) -> Result<Vec<f32>, Error> {
-    if rows == 0 {
-        return Ok(Vec::new());
-    }
-    if rows == 1 || width * 2 >= stride {
-        let len = (rows - 1) * stride + width;
-        let sub = tessera_lower::Slot {
-            offset: slot.offset + col_off * 4,
-            len,
-            dims: 1,
-            shape: [len as u32, 0, 0, 0],
-            ..slot
-        };
-        let t = runner.read(sub)?;
-        let raw = t.floats().map_err(tessera_run::Error::from)?;
-        if rows == 1 {
-            return Ok(raw[..width].to_vec());
-        }
-        let mut out = Vec::with_capacity(rows * width);
-        for r in 0..rows {
-            out.extend_from_slice(&raw[r * stride..r * stride + width]);
-        }
-        return Ok(out);
-    }
-    let mut out = Vec::with_capacity(rows * width);
-    for r in 0..rows {
-        let sub = tessera_lower::Slot {
-            offset: slot.offset + (r * stride + col_off) * 4,
-            len: width,
-            dims: 1,
-            shape: [width as u32, 0, 0, 0],
-            ..slot
-        };
-        let t = runner.read(sub)?;
-        out.extend_from_slice(t.floats().map_err(tessera_run::Error::from)?);
-    }
-    Ok(out)
-}
+pub(crate) use tessera_engine_hooks::{read_dev_cols, split_taps};
 
 pub(crate) fn run_dflash(
     dflash: &mut Drafter,
@@ -677,6 +616,8 @@ impl DualState {
                     committed[0],
                 );
             }
+        } else {
+            self.selector.feed_probe(committed);
         }
         self.selector.scan_tokens(committed);
         self.m_tokens.extend_from_slice(committed);

@@ -268,11 +268,18 @@ impl<'a> BatchMtp<'a> {
 
     /// Verifies and re-drafts one solo sequence using DFlash or MTP.
     pub(crate) fn verify_solo(&mut self) -> Result<(), Error> {
-        let seq = &self.active[0];
-        let k = seq.drafts.len().min(seq.room(self.core.max_ctx));
-        let mut rows = Vec::with_capacity(1 + k);
-        seq.verify(&mut rows, k);
-        self.ensure_pages(&rows)?;
+        let (k, rows) = loop {
+            let seq = &self.active[0];
+            let k = seq.drafts.len().min(seq.room(self.core.max_ctx));
+            let mut rows = Vec::with_capacity(1 + k);
+            seq.verify(&mut rows, k);
+            match self.ensure_pages(&rows) {
+                Ok(()) => break (k, rows),
+                Err(Error::Kept(tessera_kv::Error::NoRoom(_) | tessera_kv::Error::TierFull))
+                    if self.trim_suffix_drafts() => {}
+                Err(e) => return Err(e),
+            }
+        };
         self.bump_peak(&rows);
         let sampling = !self.active[0].request.fast_greedy();
         let (mut out, taps) = self.core.target.step_verify_local(&rows, sampling)?;
@@ -313,22 +320,24 @@ impl<'a> BatchMtp<'a> {
             seq.drafts.clear();
             return Ok(());
         }
+        let (dk, da) = if k > 0 {
+            seq.suffix.observe(k, accepted)
+        } else {
+            seq.suffix.reset_round();
+            (0, 0)
+        };
         let solo = seq.solo.as_mut().expect("solo state");
         let used_mtp = solo.selector.use_mtp();
-        solo.observe_tokens(k, accepted, &committed, None);
+        solo.observe_tokens(dk, da, &committed, None);
         if let Some(peer) = &mut self.dual {
-            let d = if peer.dflash.slots() > 1 { seq.slot } else { 0 };
-            if used_mtp {
-                peer.dflash.ttt.clear_cached([d]);
+            let (d, ttt) = (
+                if peer.dflash.slots() > 1 { seq.slot } else { 0 },
+                &mut peer.dflash.ttt,
+            );
+            if used_mtp || dk == 0 {
+                ttt.clear_cached([d]);
             } else {
-                peer.dflash.ttt.observe_batch(
-                    d,
-                    old_anchor,
-                    &committed,
-                    k,
-                    None,
-                    self.core.target.rank(),
-                );
+                ttt.observe_batch(d, old_anchor, &committed, dk, None, self.core.target.rank());
             }
         }
         self.solo_draft_live(0, Some((taps, commit)))
@@ -349,9 +358,30 @@ impl<'a> BatchMtp<'a> {
             let (slot, need) = (self.active[idx].slot, self.active[idx].start + self.depth);
             self.ensure_slot_pages(slot, need)?;
         }
+        let slim = self.core.suffix_room(&self.active[idx], 1);
         let seq = &mut self.active[idx];
-        let solo = seq.solo.as_mut().expect("solo");
-        let peer = self.dual.as_mut().expect("dual peer");
+        let (solo, peer) = (
+            seq.solo.as_mut().expect("solo"),
+            self.dual.as_mut().expect("dual peer"),
+        );
+        if let Some(d) = seq
+            .suffix
+            .peek_bypass(&seq.history, &[], &solo.selector.dflash, slim)
+        {
+            if let Some((taps, commit)) = live {
+                let raw = taps.into_host(self.core.target.runner(), peer.d_width + peer.m_width)?;
+                let (dt, mt) = split_taps(&raw, commit, peer.d_width, peer.m_width);
+                solo.d_pending.extend_from_slice(&dt);
+                solo.m_taps.extend_from_slice(&mt);
+            }
+            seq.suffix.set_direct(d.len());
+            peer.dflash
+                .ttt
+                .clear_cached([if peer.dflash.slots() > 1 { seq.slot } else { 0 }]);
+            solo.last_lp = None;
+            seq.drafts = d;
+            return Ok(());
+        }
         let step = DualStep {
             slot: seq.slot,
             start: seq.start,
@@ -361,8 +391,20 @@ impl<'a> BatchMtp<'a> {
             max_ctx: self.core.max_ctx,
             chunk: self.core.prefill_chunk,
         };
-        let (drafts, mtp_valid) =
+        let (mut drafts, mtp_valid) =
             solo.draft_live(self.core.target, peer.dflash, self.drafter, step, live)?;
+        if !drafts.is_empty() {
+            let sp = if solo.round_mtp {
+                &solo.selector.mtp
+            } else {
+                &solo.selector.dflash
+            };
+            seq.suffix.stitch(
+                (&seq.history, &[]),
+                &mut drafts,
+                (sp, solo.last_lp.as_deref(), slim),
+            );
+        }
         seq.drafts = drafts;
         if let Some(valid) = mtp_valid {
             seq.mtp_valid = valid;
@@ -423,11 +465,7 @@ impl<'a> BatchMtp<'a> {
     }
 
     pub(crate) fn suffix_room(&self, seq: &ActiveSeq, streams: usize) -> usize {
-        let per =
-            (self.core.prefill_chunk.min(self.core.max_ctx) / streams.max(1)).saturating_sub(1);
-        seq.room(self.core.max_ctx)
-            .min(self.core.target.exact_tail_slack())
-            .min(per)
+        self.core.suffix_room(seq, streams)
     }
 
     pub(crate) fn trim_suffix_drafts(&mut self) -> bool {

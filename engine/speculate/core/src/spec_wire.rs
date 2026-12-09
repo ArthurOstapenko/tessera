@@ -4,7 +4,7 @@ use crate::dfly::DflyCopy;
 use crate::guided::{GuidedSeq, MAX_FF_BLOCK};
 use crate::spec_len::SpecStats;
 use std::time::Instant;
-use tessera_engine_comm::{Reader, Writer};
+use tessera_engine_comm::{Reader, Transport, Writer};
 use tessera_engine_hooks::gumbel::GumbelKey;
 use tessera_engine_hooks::lanes::{Lanes, decode_patches, encode_patches};
 use tessera_engine_hooks::sample::plan::WalkPlan;
@@ -18,7 +18,7 @@ use tessera_graph::{Bf16, E4M3, Graph, Role};
 use tessera_interp::Tensor;
 use tessera_lower::form::writable;
 use tessera_lower::{Device, Slot};
-use tessera_run::Run;
+use tessera_run::{Error as RunError, Run};
 
 /// Copies `rows` at `dst_row` and pads tail to `pad_to`.
 pub fn fill_d2d(runner: &mut dyn Run, dst: Slot, copy: DflyCopy) -> Result<(), Error> {
@@ -60,6 +60,15 @@ pub struct SpecReq {
     pub request: Request,
     pub chunk: Option<usize>,
     pub gumbel: bool,
+}
+
+/// Mapped context limit for slot zero on fixed-pool paged targets.
+pub fn solo_max_ctx(target: &dyn Hooks) -> usize {
+    let ctx = target.context();
+    target
+        .lanes()
+        .filter(|l| (target.slots() > 1 && l.shared()) || l.split() || l.tiered())
+        .map_or(ctx, |l| ctx.min(l.kv_pages() * l.page))
 }
 
 /// Maps slot zero for a shared paged pool.
@@ -329,16 +338,17 @@ where
         let mut state = init(target, drafter, pos, &prompt, anchor, taps)?;
         let mut start = n;
         let mut round = 0usize;
+        let max_ctx = solo_max_ctx(target);
         let q_cap = spec_req
             .chunk
             .unwrap_or(tessera_engine_settings::FAST_MAX_ROWS)
             .min(tessera_lower::RING_CHUNK)
-            .min(target.context())
+            .min(max_ctx)
             .saturating_sub(1)
             .max(1);
         while st.sim_emitted < request.max_tokens {
             let fixed = guided.as_ref().map_or(0, |g| g.queue().len());
-            if start + fixed >= target.context() {
+            if start + fixed >= max_ctx {
                 break 'run Some(Reason::Context);
             }
             let remaining = request.max_tokens - st.sim_emitted;
@@ -398,10 +408,10 @@ where
                 (start, anchor, draft_rem),
                 gkey,
             )?;
-            let max_block = remaining
+            let unguided_cap = remaining
                 .saturating_sub(1)
-                .min(target.context().saturating_sub(start + 1))
-                .min(MAX_FF_BLOCK);
+                .min(max_ctx.saturating_sub(start + 1));
+            let max_block = unguided_cap.min(MAX_FF_BLOCK);
             let min_left = request.min_tokens.saturating_sub(st.sim_emitted);
             let ban_stop = request.think.is_none();
             let plan = match &guided {
@@ -414,7 +424,11 @@ where
                     ban_stop,
                     sampling,
                 ),
-                None => WalkPlan::unguided(drafts.unwrap_or_default()),
+                None => {
+                    let mut d = drafts.unwrap_or_default();
+                    d.truncate(unguided_cap);
+                    WalkPlan::unguided(d)
+                }
             };
             let block = &plan.tokens;
             let has_spec = plan.has_spec();
@@ -569,58 +583,6 @@ fn take_one(
     })
 }
 
-/// Expected `(vocab, hidden)` for a graph with a `Role::Ple` input.
-pub fn ple_shape(graph: &Graph) -> Result<Option<(usize, usize)>, Error> {
-    let Some(port) = graph.entries[0].inputs.iter().find(|p| p.role == Role::Ple) else {
-        return Ok(None);
-    };
-    let hidden = port
-        .ty
-        .shape
-        .0
-        .last()
-        .and_then(|d| d.value(&graph.dims, &|_| None))
-        .ok_or(Error::Taps)? as usize;
-    let vocab = graph
-        .dims
-        .iter()
-        .find(|d| d.name == Vocab)
-        .ok_or(Error::Taps)?
-        .size
-        .max() as usize;
-    Ok(Some((vocab, hidden)))
-}
-
-/// Validates a direct `PleStore` against `want = (vocab, hidden)`.
-pub fn validate_ple(
-    want: Option<(usize, usize)>,
-    tp_attached: bool,
-    store: &mut PleStore,
-) -> Result<(), Error> {
-    let bad = |msg: String| Error::Ple(std::io::Error::new(std::io::ErrorKind::InvalidInput, msg));
-    if tp_attached {
-        return Err(bad("dflash TP PLE store cannot be replaced".into()));
-    }
-    let Some((want_vocab, want_hidden)) = want else {
-        return Err(Error::Port {
-            entry: 0,
-            role: Role::Ple,
-        });
-    };
-    let Some((vocab, hidden, _)) = store.direct_spec() else {
-        return Err(bad(
-            "dflash requires an unmapped single direct PLE table".into()
-        ));
-    };
-    if vocab != want_vocab || hidden != want_hidden {
-        return Err(bad(format!(
-            "dflash PLE shape [{vocab}, {hidden}] does not match [{want_vocab}, {want_hidden}]"
-        )));
-    }
-    store.check_extent()?;
-    Ok(())
-}
-
 /// Host `Role::Ple` activation rounding mode matching device `Gather`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PleRound {
@@ -632,8 +594,58 @@ pub enum PleRound {
     Fp8Soft,
 }
 
+fn ple_shape(graph: &Graph) -> Result<Option<(usize, usize)>, Error> {
+    let Some(port) = graph.entries[0].inputs.iter().find(|p| p.role == Role::Ple) else {
+        return Ok(None);
+    };
+    let hidden = port
+        .ty
+        .shape
+        .0
+        .last()
+        .and_then(|d| d.value(&graph.dims, &|_| None));
+    let vocab = graph
+        .dims
+        .iter()
+        .find(|d| d.name == Vocab)
+        .map(|d| d.size.max());
+    Ok(Some((
+        vocab.ok_or(Error::Taps)? as usize,
+        hidden.ok_or(Error::Taps)? as usize,
+    )))
+}
+
+fn validate_ple(
+    want: Option<(usize, usize)>,
+    tp_attached: bool,
+    store: &mut PleStore,
+) -> Result<(), Error> {
+    let bad = |msg: String| Error::Ple(std::io::Error::new(std::io::ErrorKind::InvalidInput, msg));
+    if tp_attached {
+        return Err(bad("dflash TP PLE store cannot be replaced".into()));
+    }
+    let Some((wv, wh)) = want else {
+        return Err(Error::Port {
+            entry: 0,
+            role: Role::Ple,
+        });
+    };
+    let Some((v, h, _)) = store.direct_spec() else {
+        return Err(bad(
+            "dflash requires an unmapped single direct PLE table".into()
+        ));
+    };
+    if v != wv || h != wh {
+        return Err(bad(format!(
+            "dflash PLE shape [{v}, {h}] does not match [{wv}, {wh}]"
+        )));
+    }
+    store.check_extent()?;
+    Ok(())
+}
+
 /// Resolves the `head`-scope gather output rounding mode once on open.
-pub fn ple_round(device: &Device) -> PleRound {
+fn ple_round(device: &Device) -> PleRound {
     let act = writable(device.pins.at("head").activations).name();
     let backend = device.platform.backend.as_str();
     let sm = device
@@ -662,9 +674,7 @@ pub fn round_ple(ple: Tensor, fmt: PleRowFormat, mode: PleRound) -> Tensor {
     if mode == PleRound::None || (mode == PleRound::Bf16Soft && fmt == PleRowFormat::Bf16) {
         return ple;
     }
-    let Ok(src) = ple.floats() else {
-        return ple;
-    };
+    let Ok(src) = ple.floats() else { return ple };
     if fmt == PleRowFormat::Bf16
         && matches!(mode, PleRound::Bf16Hw | PleRound::Bf16Cuda)
         && !src.iter().any(|v| v.is_nan())
@@ -710,25 +720,17 @@ fn ple_slot(row: u64, mask: usize) -> usize {
     (row.wrapping_mul(PLE_HASH) as usize) & mask
 }
 
-/// Whether every in-vocab token in `tokens` is cached in `tags`.
-pub fn ple_all_cached(tags: &[u64], vocab: usize, tokens: &[u32]) -> bool {
-    if tags.is_empty() {
-        return false;
-    }
-    let mask = tags.len() - 1;
-    tokens.iter().all(|&t| {
-        let id = u64::from(t);
-        id >= vocab as u64 || tags[ple_slot(id, mask)] == id
-    })
+fn ple_all_cached(tags: &[u64], vocab: usize, tokens: &[u32]) -> bool {
+    !tags.is_empty()
+        && tokens.iter().all(|&t| {
+            let id = u64::from(t);
+            id >= vocab as u64 || tags[ple_slot(id, tags.len() - 1)] == id
+        })
 }
 
-/// Records `tokens` into the direct-mapped PLE cache tag table.
-pub fn ple_mark_cached(
-    tags: &mut Vec<u64>,
-    seen: &mut Vec<u32>,
-    epoch: &mut u32,
-    cache_len: usize,
-    vocab: usize,
+fn ple_mark_cached(
+    (tags, seen, epoch): (&mut Vec<u64>, &mut Vec<u32>, &mut u32),
+    (cache_len, vocab): (usize, usize),
     tokens: &[u32],
 ) {
     if tags.len() != cache_len {
@@ -749,10 +751,130 @@ pub fn ple_mark_cached(
         }
         let slot = ple_slot(id, mask);
         if seen[slot] != *epoch {
-            seen[slot] = *epoch;
-            tags[slot] = id;
+            (seen[slot], tags[slot]) = (*epoch, id);
         } else if tags[slot] != id {
             tags[slot] = u64::MAX;
         }
+    }
+}
+
+/// Verifies TP ranks agree on PLE, TTT, and beam modes.
+pub fn agree_ple_mode(
+    comm: Option<&mut Box<dyn Transport>>,
+    has_ple: bool,
+    ttt_tag: [u8; 8],
+    beam_tag: [u8; 8],
+) -> Result<(), Error> {
+    let Some(comm) = comm else { return Ok(()) };
+    let mut mine = [0u8; 17];
+    mine[0] = u8::from(has_ple);
+    mine[1..9].copy_from_slice(&ttt_tag);
+    mine[9..17].copy_from_slice(&beam_tag);
+    let votes = comm.exchange(&mine).map_err(RunError::from)?;
+    votes
+        .iter()
+        .all(|v| v.as_slice() == mine)
+        .then_some(())
+        .ok_or_else(|| RunError::OutputsDisagree.into())
+}
+
+fn agree_ple(
+    comm: Option<&mut Box<dyn Transport>>,
+    cache_len: usize,
+    res: Result<Tensor, Error>,
+) -> Result<Tensor, Error> {
+    let Some(comm) = comm else { return res };
+    let mut msg = [0u8; 9];
+    msg[0] = u8::from(res.is_ok());
+    msg[1..].copy_from_slice(&(cache_len as u64).to_le_bytes());
+    let votes = comm.exchange(&msg).map_err(RunError::from)?;
+    if votes
+        .iter()
+        .all(|v| v.len() == 9 && v[0] == 1 && v[1..] == msg[1..])
+        && cache_len > 0
+    {
+        res
+    } else {
+        Err(res
+            .err()
+            .unwrap_or_else(|| RunError::OutputsDisagree.into()))
+    }
+}
+
+/// Host `Role::Ple` state attached to a `Drafter`.
+pub struct PleState {
+    shape: Option<(usize, usize)>,
+    round: PleRound,
+    store: Option<PleStore>,
+    tags: Vec<u64>,
+    seen: Vec<u32>,
+    epoch: u32,
+}
+
+impl PleState {
+    pub fn new(graph: &Graph, device: &Device) -> Result<Self, Error> {
+        Ok(Self {
+            shape: ple_shape(graph)?,
+            round: ple_round(device),
+            store: None,
+            tags: Vec::new(),
+            seen: Vec::new(),
+            epoch: 0,
+        })
+    }
+
+    pub fn active(&self) -> bool {
+        self.shape.is_some()
+    }
+
+    pub fn attach(&mut self, mut store: PleStore, ranked: bool) -> Result<(), Error> {
+        validate_ple(self.shape, ranked && self.store.is_some(), &mut store)?;
+        self.tags.clear();
+        self.seen.clear();
+        self.epoch = 0;
+        self.store = Some(store);
+        Ok(())
+    }
+
+    pub fn fill(
+        &mut self,
+        comm: Option<&mut Box<dyn Transport>>,
+        tokens: &[u32],
+        filled: usize,
+    ) -> Result<Option<Tensor>, Error> {
+        let Some((vocab, _)) = self.shape else {
+            return Ok(None);
+        };
+        let warm = comm.is_some() && ple_all_cached(&self.tags, vocab, tokens);
+        let (cache_len, res) = match self.store.as_mut() {
+            Some(store) => {
+                let fmt = store.direct_spec().map_or(PleRowFormat::F32, |(_, _, f)| f);
+                let out = store
+                    .fill_tokens(tokens, filled)
+                    .map(|t| round_ple(t, fmt, self.round))
+                    .map_err(Error::from);
+                (store.cache_len(), out)
+            }
+            None => (
+                0,
+                Err(Error::Port {
+                    entry: 0,
+                    role: Role::Ple,
+                }),
+            ),
+        };
+        if warm {
+            return res.map(Some);
+        }
+        let has_comm = comm.is_some();
+        let out = agree_ple(comm, cache_len, res).inspect_err(|_| self.tags.clear())?;
+        if has_comm {
+            ple_mark_cached(
+                (&mut self.tags, &mut self.seen, &mut self.epoch),
+                (cache_len, vocab),
+                tokens,
+            );
+        }
+        Ok(Some(out))
     }
 }

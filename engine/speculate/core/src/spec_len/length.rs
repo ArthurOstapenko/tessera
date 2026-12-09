@@ -828,7 +828,7 @@ impl DFlashState {
         stage: &mut dyn Run,
         timing: &DFlashTiming,
         width: usize,
-        (spec_n, spec_acc): (usize, usize),
+        (spec_n, spec_acc, verify_rows): (usize, usize, usize),
         commit: usize,
         verify_ms: f64,
         next_avail: usize,
@@ -841,7 +841,7 @@ impl DFlashState {
             self.spec.observe(spec_n, spec_acc, self.last_lp.as_deref());
             stats.dflash_steps += 1;
         }
-        timing.observe_verify(&mut self.spec, 1 + spec_n, verify_ms);
+        timing.observe_verify(&mut self.spec, verify_rows, verify_ms);
         timing.sync_rank(target, &mut self.spec, self.rounds)?;
         self.cooldown
             .on_step_result(&self.spec, next_avail, self.last_action, spec_n, spec_acc);

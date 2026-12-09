@@ -1,4 +1,5 @@
 use super::{SuffixCfg, SuffixState};
+use crate::spec_len::{CostModel, SpecLen};
 
 #[test]
 fn suffix_promotes_direct() {
@@ -57,4 +58,61 @@ fn suffix_self_stricter() {
     assert_eq!(long, vec![5, 6]);
     st.reset_round();
     assert!(!st.is_hot());
+}
+
+#[test]
+fn suffix_l3_cap() {
+    let prompt: Vec<u32> = (1..=60).collect();
+    let mut hist = prompt.clone();
+    let mut st = SuffixState::new(SuffixCfg::default(), &hist).with_cap(64);
+    for t in 100..400u32 {
+        hist.push(t);
+    }
+    let _ = st.peek_direct(&hist, 8);
+    assert!(st.table_len() <= 64, "len={}", st.table_len());
+    // Prompt prefix remains matchable after deterministic compaction.
+    hist.extend_from_slice(&[1, 2, 3, 4, 5, 6]);
+    let spec = SpecLen::fixed(6).with_cost(CostModel::dflash());
+    let bypass = st
+        .peek_bypass(&hist, &[], &spec, 12)
+        .expect("prompt match survives compaction");
+    assert_eq!(&bypass[..4], &[7, 8, 9, 10]);
+}
+
+#[test]
+fn suffix_dflash_modes() {
+    let mut hist: Vec<u32> = (10..30).collect();
+    hist.extend_from_slice(&[10, 11, 12, 13, 14, 15]);
+    let mut st = SuffixState::new(SuffixCfg::default(), &hist);
+    let flat_cost = CostModel {
+        base_ms: 40.0,
+        per_row_ms: 0.5,
+        draft_round_ms: 6.0,
+        draft_each_ms: 0.0,
+    };
+    let spec_flat = SpecLen::fixed(6).with_cost(flat_cost);
+    let bypass = st
+        .peek_bypass(&hist, &[], &spec_flat, 15)
+        .expect("cold strong match bypasses GPU draft");
+    assert!(bypass.len() >= 6);
+    assert_eq!(&bypass[..4], &[16, 17, 18, 19]);
+    st.set_direct(bypass.len());
+    assert_eq!(st.observe(bypass.len(), bypass.len()), (0, 0));
+    assert!(st.is_hot());
+    // Steep MoE verify slope prevents wasteful over-stitching.
+    let steep = CostModel {
+        base_ms: 10.0,
+        per_row_ms: 25.0,
+        draft_round_ms: 6.0,
+        draft_each_ms: 0.0,
+    };
+    let spec_steep = SpecLen::fixed(6).with_cost(steep);
+    let mut drafts = vec![16, 17, 18, 19, 20, 21];
+    assert!(!st.stitch((&hist, &[]), &mut drafts, (&spec_steep, None, 15)));
+    assert_eq!(drafts.len(), 6);
+    // Flat verify curve stitches past DSpark block_size=7.
+    assert!(st.stitch((&hist, &[]), &mut drafts, (&spec_flat, None, 15)));
+    assert!(drafts.len() > 6, "stitched len={}", drafts.len());
+    assert_eq!(&drafts[6..9], &[22, 23, 24]);
+    assert_eq!(st.observe(drafts.len(), drafts.len()), (6, 6));
 }

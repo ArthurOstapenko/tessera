@@ -424,3 +424,8 @@ fn host_embed_tp_dual() {
 fn host_embed_gpu_variants() {
     tessera_speculate_cases::testing::ple::host_embed_gpu_variants();
 }
+
+#[test]
+fn dflash_suffix_stitch() {
+    tessera_speculate_cases::testing::run_suffix_checks();
+}
