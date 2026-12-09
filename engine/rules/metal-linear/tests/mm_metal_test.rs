@@ -7,31 +7,48 @@ use tessera_metal_linear as _;
 
 use common::*;
 use tessera_graph::DimName::{Hidden, Rows, Vocab};
-use tessera_graph::{DType, Dim, Graph, PathSeg, Port, Role, TensorType};
+use tessera_graph::{Act, DType, Dim, Graph, PathSeg, Port, Role, TensorType};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::named;
 use tessera_lower::{Device, Limits, Pins, Platform, Shape, lower};
 use tessera_run_device::testing::host;
 use tessera_testkit::{Noise, max_abs_diff};
-use tessera_trace::{EntryKind, Linear, Model, Weights};
+use tessera_trace::{EntryKind, Linear, Model, Vector, Weights};
 
-/// One step-entry matmul of `k` inputs to `n` vocab outputs.
-fn vocab(max_rows: u64, k: u64, n: u64) -> Graph {
+/// Step-entry matmul with optional epilogue mode 0..=5.
+fn vocab(max_rows: u64, k: u64, n: u64, epi: u8) -> Graph {
     let model = Model::new(vec![
         Dim::bounded(Rows, max_rows),
         Dim::fixed(Hidden, k),
         Dim::fixed(Vocab, n),
     ]);
-    let [x] = model.entry(
-        EntryKind::Step,
-        [Port {
-            role: Role::Tokens,
-            ty: TensorType::new([Rows, Hidden], DType::F32),
-        }],
-    );
-    let mut path = vec![PathSeg::Field("w".into())];
-    let w_sym = Linear::declare(&model, &mut path, &[Hidden.into(), Vocab.into()]);
-    let out = x.matmul(&w_sym);
+    let port = |d| Port {
+        role: Role::Tokens,
+        ty: TensorType::new([Rows, d], DType::F32),
+    };
+    let (x, r) = if epi == 4 {
+        let [x, r] = model.entry(EntryKind::Step, [port(Hidden), port(Vocab)]);
+        (x, Some(r))
+    } else {
+        (
+            model.entry(EntryKind::Step, [port(Hidden)])[0].clone(),
+            None,
+        )
+    };
+    let mut pw = vec![PathSeg::Field("w".into())];
+    let w = Linear::declare(&model, &mut pw, &[Hidden.into(), Vocab.into()]);
+    let mut out = x.matmul(&w);
+    if matches!(epi, 1..=3) {
+        let mut pb = vec![PathSeg::Field("b".into())];
+        out = out.add_vector(&Vector::declare(&model, &mut pb, &[Vocab.into()]));
+    }
+    out = match epi {
+        2 => out.act(Act::Gelu),
+        3 => out.act(Act::GeluTanh),
+        4 => out.add(r.as_ref().unwrap()),
+        5 => out.act(Act::Silu),
+        _ => out,
+    };
     model.finish([(Role::Logits, &out)])
 }
 
@@ -45,9 +62,7 @@ fn pins(name: &str) -> Pins {
 
 #[test]
 fn mm_metal_matches() {
-    let Some(settings) = metal() else {
-        return;
-    };
+    let Some(settings) = metal() else { return };
     let mut draws = Noise(97);
     let forms = [
         ("f16", false, 64usize, 5e-2f32),
@@ -65,55 +80,75 @@ fn mm_metal_matches() {
         (37, 131, 96),
         (71, 73, 37),
     ];
+    let fill = |s: Vec<usize>, d: &mut Noise| {
+        Tensor::f32(
+            s.clone(),
+            (0..s.iter().product()).map(|_| d.draw() * 0.5).collect(),
+        )
+    };
+    let check = |g: &Graph, m: usize, p: Pins, ws: &[Tensor], xs: &[Tensor]| {
+        let d1 = Device::guess(&settings)
+            .favoring("mm_metal")
+            .pinned(p.clone());
+        let p1 = lower(g, 0, &[(Rows, m as u64)], &d1).unwrap();
+        assert!(
+            names(&p1).contains(&"mm_metal") && p1.steps.iter().all(|s| s.rule != "map"),
+            "m={m} steps={:?}",
+            p1.steps.iter().map(|s| s.rule).collect::<Vec<_>>()
+        );
+        let got = run_floats(p1, &settings, ws, xs);
+        let d0 = Device::guess(&settings).without("mm_metal").pinned(p);
+        let base = run_floats(
+            lower(g, 0, &[(Rows, m as u64)], &d0).unwrap(),
+            &settings,
+            ws,
+            xs,
+        );
+        assert!(
+            max_abs_diff(got.floats().unwrap(), base.floats().unwrap()) < 5e-4,
+            "m={m}"
+        );
+        got
+    };
     for &(m, n, k) in &shapes {
-        let g = vocab(m as u64, k as u64, n as u64);
-        let x_t = [Tensor::f32(
-            vec![m, k],
-            (0..m * k).map(|_| draws.draw() * 0.5).collect(),
-        )];
-        let w_t = [Tensor::f32(
-            vec![n, k],
-            (0..n * k).map(|_| draws.draw() * 0.5).collect(),
-        )];
+        let g = vocab(m as u64, k as u64, n as u64, 0);
+        let (x_t, w_t) = (
+            [fill(vec![m, k], &mut draws)],
+            [fill(vec![n, k], &mut draws)],
+        );
         let want = run(&g, &w_t, 0, &x_t).unwrap();
         for &(fname, block, min_m, tol) in &forms {
             if m < min_m || (block && !k.is_multiple_of(32)) {
                 continue;
             }
-            let dev_new = Device::guess(&settings)
-                .favoring("mm_metal")
-                .pinned(pins(fname));
-            let plan_new = lower(&g, 0, &[(Rows, m as u64)], &dev_new).unwrap();
-            assert!(
-                names(&plan_new).contains(&"mm_metal"),
-                "expected mm_metal for {fname} {m}x{n}x{k}"
-            );
-            let got = run_floats(plan_new, &settings, &w_t, &x_t);
-
-            // Check exact F32 parity against baseline Metal kernel.
-            let dev_base = Device::guess(&settings)
-                .without("mm_metal")
-                .pinned(pins(fname));
-            let plan_base = lower(&g, 0, &[(Rows, m as u64)], &dev_base).unwrap();
-            let base = run_floats(plan_base, &settings, &w_t, &x_t);
-
-            let off_base = max_abs_diff(got.floats().unwrap(), base.floats().unwrap());
-            assert!(
-                off_base < 5e-4,
-                "{fname} {m}x{n}x{k}: off vs baseline {off_base:e}"
-            );
-            let off_ref = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
-            assert!(
-                off_ref < tol,
-                "{fname} {m}x{n}x{k}: off vs interp {off_ref:e}"
-            );
+            let got = check(&g, m, pins(fname), &w_t, &x_t);
+            assert!(max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap()) < tol);
+        }
+    }
+    let w_pin = |f: &str| Pins::default().pin("w", named(f).unwrap());
+    for (m, n, k, p) in [
+        (64, 64, 64, pins("bf16")),
+        (37, 73, 37, w_pin("bf16")),
+        (16, 64, 64, w_pin("int4_g32")),
+    ] {
+        for epi in 1u8..=5 {
+            let g = vocab(m as u64, k as u64, n as u64, epi);
+            let mut xs = vec![fill(vec![m, k], &mut draws)];
+            if epi == 4 {
+                xs.push(fill(vec![m, n], &mut draws));
+            }
+            let mut ws = vec![fill(vec![n, k], &mut draws)];
+            if matches!(epi, 1..=3) {
+                ws.push(fill(vec![n], &mut draws));
+            }
+            check(&g, m, p.clone(), &ws, &xs);
         }
     }
 }
 
 #[test]
 fn small_tile_select() {
-    let g = vocab(64, 2304, 1024);
+    let g = vocab(64, 2304, 1024, 0);
     let m4 = m4_pro(false);
     let cases = [
         ("int4_g32", 9u64, "mm16_int4_g32", 32usize, 6_912usize),

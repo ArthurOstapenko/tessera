@@ -125,22 +125,60 @@ static inline void mm_store_full(
             simdgroup_store(acc[i][j], out + ulong(row0 + wm + i * 8u) * n + col0 + wn + j * 8u, n);
 }
 
-template <uint TM, uint TN>
-static inline void mm_store_edge(
-    device float *out, uint m, uint n, uint row0, uint col0, uint wm, uint wn, uint lane,
+static inline float mm_epi_act(float v, uint epi) {
+    if (epi & 4u) {
+        float z = v * 0.7071067811865475f;
+        float a = fabs(z);
+        float t = 1.0f / (1.0f + 0.3275911f * a);
+        float p = ((((1.061405429f * t - 1.453152027f) * t + 1.421413741f) * t - 0.284496736f) * t
+            + 0.254829592f) * t;
+        float m = 1.0f - p * exp(-(a * a));
+        return 0.5f * v * (1.0f + (z < 0.0f ? -m : m));
+    }
+    if (epi & 8u) {
+        float u = clamp(0.7978846f * (v + 0.044715f * v * v * v), -8.0f, 8.0f);
+        return 0.5f * v * (1.0f + tanh(u));
+    }
+    if (epi & 16u) return v / (1.0f + exp(clamp(-v, -80.0f, 80.0f)));
+    return v;
+}
+
+// Stages acc through sa/sb to keep matrix registers hot.
+template <uint TM, uint TN, uint BN, uint WM_WARPS, uint WN_WARPS>
+static inline void mm_store_tg(
+    device float *out, device const float *other, threadgroup float *buf,
+    uint m, uint n, uint row0, uint col0, uint sg, uint wn, uint tid, uint epi,
     thread simdgroup_float8x8 (&acc)[TM][TN]) {
-    uint lr = ((lane >> 2u) & 4u) + ((lane >> 1u) & 3u);
-    uint lc = (((lane >> 2u) & 2u) << 1u) + ((lane & 1u) << 1u);
-    #pragma unroll
-    for (uint i = 0u; i < TM; i++) {
-        uint gr = row0 + wm + i * 8u + lr;
-        if (gr >= m) continue;
-        #pragma unroll
-        for (uint j = 0u; j < TN; j++) {
-            uint gc = col0 + wn + j * 8u + lc;
-            float v0 = acc[i][j].thread_elements()[0], v1 = acc[i][j].thread_elements()[1];
-            if (gc + 1u < n) { out[ulong(gr) * n + gc] = v0; out[ulong(gr) * n + gc + 1u] = v1; }
-            else if (gc < n) { out[ulong(gr) * n + gc] = v0; }
+    constexpr uint THREADS = WM_WARPS * WN_WARPS * 32u;
+    constexpr uint H = TM * 8u;
+    uint sg_m = sg / WN_WARPS;
+    device const ushort *bh = (device const ushort *)other;
+    uint c = tid & (BN - 1u), r0 = tid / BN, rstep = THREADS / BN;
+    uint gc = col0 + c;
+    float bv = 0.0f;
+    if ((epi & 1u) && gc < n) {
+        bv = (epi & 32u) ? as_type<float>(uint(bh[gc]) << 16u) : other[gc];
+    }
+    for (uint hw = 0u; hw < WM_WARPS; hw++) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg_m == hw) {
+            #pragma unroll
+            for (uint i = 0u; i < TM; i++)
+                #pragma unroll
+                for (uint j = 0u; j < TN; j++)
+                    simdgroup_store(acc[i][j], buf + (i * 8u) * BN + wn + j * 8u, BN);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (gc < n) {
+            for (uint r = r0; r < H; r += rstep) {
+                uint gr = row0 + hw * H + r;
+                if (gr >= m) break;
+                float v = buf[r * BN + c];
+                if (epi & 1u) v += bv;
+                else if (epi & 2u) v += other[ulong(gr) * n + gc];
+                if (epi & 28u) v = mm_epi_act(v, epi);
+                out[ulong(gr) * n + gc] = v;
+            }
         }
     }
 }
@@ -149,8 +187,10 @@ static inline void mm_store_edge(
 template <uint KIND, uint BM, uint BN, uint BK, uint STRIDE, uint WM_WARPS, uint WN_WARPS, bool K_ALIGNED>
 static inline void mm_body(
     device const float *x, device const uchar *w, device float *out,
-    uint m, uint n, uint k, uint tg_id, uint tid,
-    threadgroup float sa[BM][STRIDE], threadgroup float sb[BN][STRIDE]) {
+    uint m, uint n, uint k, uint epi, device const float *other, uint tg_id, uint tid,
+    threadgroup float *raw) {
+    threadgroup float (*sa)[STRIDE] = (threadgroup float (*)[STRIDE])raw;
+    threadgroup float (*sb)[STRIDE] = (threadgroup float (*)[STRIDE])(raw + BM * STRIDE);
     constexpr uint THREADS = WM_WARPS * WN_WARPS * 32u;
     constexpr uint TM = (BM / WM_WARPS) / 8u, TN = (BN / WN_WARPS) / 8u;
     constexpr uint SUB_SHIFT = (BK == 16u) ? 1u : 2u;
@@ -163,7 +203,7 @@ static inline void mm_body(
     uint row0 = tile_m * BM, col0 = tile_n * BN;
     if (row0 >= m || col0 >= n) return;
 
-    uint sg = tid >> 5u, lane = tid & 31u;
+    uint sg = tid >> 5u;
     uint wm = (sg / WN_WARPS) * (TM * 8u), wn = (sg % WN_WARPS) * (TN * 8u);
     simdgroup_float8x8 acc[TM][TN];
     #pragma unroll
@@ -175,7 +215,8 @@ static inline void mm_body(
     if constexpr (K_ALIGNED && KIND == MM_BF16 && BK == 16u) {
         constexpr uint RSTEP4 = THREADS >> 2u;
         uint r0 = tid >> 2u, c4 = (tid & 3u) * 4u;
-        if (row0 + BM <= m && col0 + BN <= n) {
+        bool full = row0 + BM <= m && col0 + BN <= n;
+        if (full) {
             if constexpr (BM == 64u && BN == 64u) {
                 device const float *xp = x + ulong(row0 + r0) * k + c4;
                 device const ushort *wp = (device const ushort *)w + ulong(col0 + r0) * k + c4;
@@ -202,7 +243,6 @@ static inline void mm_body(
                     threadgroup_barrier(mem_flags::mem_threadgroup);
                 }
             }
-            mm_store_full(out, n, row0, col0, wm, wn, acc);
         } else {
             for (uint k0 = 0u; k0 < k; k0 += 16u) {
                 #pragma unroll
@@ -217,8 +257,9 @@ static inline void mm_body(
                 mm_mma_step<TM, TN, BK, STRIDE>(sa, sb, wm, wn, acc);
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
-            mm_store_edge(out, m, n, row0, col0, wm, wn, lane, acc);
         }
+        if (epi == 0u && full) mm_store_full(out, n, row0, col0, wm, wn, acc);
+        else mm_store_tg<TM, TN, BN, WM_WARPS, WN_WARPS>(out, other, raw, m, n, row0, col0, sg, wn, tid, epi, acc);
         return;
     }
 
@@ -264,8 +305,8 @@ static inline void mm_body(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    if (row0 + BM <= m && col0 + BN <= n) mm_store_full(out, n, row0, col0, wm, wn, acc);
-    else mm_store_edge(out, m, n, row0, col0, wm, wn, lane, acc);
+    if (epi == 0u && row0 + BM <= m && col0 + BN <= n) mm_store_full(out, n, row0, col0, wm, wn, acc);
+    else mm_store_tg<TM, TN, BN, WM_WARPS, WN_WARPS>(out, other, raw, m, n, row0, col0, sg, wn, tid, epi, acc);
 }
 
 #define MM_ARGS                                             \
@@ -275,19 +316,19 @@ static inline void mm_body(
     constant uint &m [[buffer(3)]],                         \
     constant uint &n [[buffer(4)]],                         \
     constant uint &k [[buffer(5)]],                         \
+    constant uint &epi [[buffer(6)]],                       \
+    device const float *other [[buffer(7)]],                \
     uint tg_id [[threadgroup_position_in_grid]],            \
     uint tid [[thread_index_in_threadgroup]]
 
 #define MM_PAIR_BK(SUFFIX, KIND, BK, ST, AL)                \
 kernel void mm32_##SUFFIX(MM_ARGS) {                        \
-    threadgroup float sa[32u][ST];                          \
-    threadgroup float sb[MM_BN][ST];                        \
-    mm_body<KIND, 32u, MM_BN, BK, ST, 2u, 2u, AL>(x, w, out, m, n, k, tg_id, tid, sa, sb); \
+    threadgroup float raw[(32u + MM_BN) * ST];              \
+    mm_body<KIND, 32u, MM_BN, BK, ST, 2u, 2u, AL>(x, w, out, m, n, k, epi, other, tg_id, tid, raw); \
 }                                                           \
 kernel void mm64_##SUFFIX(MM_ARGS) {                        \
-    threadgroup float sa[64u][ST];                          \
-    threadgroup float sb[MM_BN][ST];                        \
-    mm_body<KIND, 64u, MM_BN, BK, ST, 2u, 4u, AL>(x, w, out, m, n, k, tg_id, tid, sa, sb); \
+    threadgroup float raw[(64u + MM_BN) * ST];              \
+    mm_body<KIND, 64u, MM_BN, BK, ST, 2u, 4u, AL>(x, w, out, m, n, k, epi, other, tg_id, tid, raw); \
 }
 
 #define MM_DENSE(SUFFIX, KIND, BK, ST)                      \
@@ -296,9 +337,8 @@ MM_PAIR_BK(SUFFIX##_tail, KIND, BK, ST, false)
 
 #define MM_BLOCK(SUFFIX, KIND)                              \
 kernel void mm16_##SUFFIX(MM_ARGS) {                        \
-    threadgroup float sa[16u][MM_STRIDE];                   \
-    threadgroup float sb[32u][MM_STRIDE];                   \
-    mm_body<KIND, 16u, 32u, MM_BK, MM_STRIDE, 1u, 4u, true>(x, w, out, m, n, k, tg_id, tid, sa, sb); \
+    threadgroup float raw[(16u + 32u) * MM_STRIDE];         \
+    mm_body<KIND, 16u, 32u, MM_BK, MM_STRIDE, 1u, 4u, true>(x, w, out, m, n, k, epi, other, tg_id, tid, raw); \
 }                                                           \
 MM_PAIR_BK(SUFFIX, KIND, MM_BK, MM_STRIDE, true)
 
