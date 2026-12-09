@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use tessera_engine_comm::{Reader, Writer};
 
 mod batch;
+#[cfg(test)]
+mod batch_test;
 mod depth;
 #[cfg(test)]
 mod depth_test;

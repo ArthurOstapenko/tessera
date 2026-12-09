@@ -137,6 +137,7 @@ impl BatchSkip {
         span: (usize, usize, usize),
     ) -> Result<Option<(usize, bool)>, Error> {
         if !fits || avail == 0 {
+            self.last_action = DraftAction::Skip;
             self.staged.release(stage);
             return Ok(None);
         }
