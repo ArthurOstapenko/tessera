@@ -62,6 +62,7 @@ tessera_registry::knob_table! {
     qt_mid_tile = 1024, knob 32..=4096;
     qt_long_tile = 2048, knob 32..=4096;
     qt_wave, knob 1..=512, unset;
+    qt_wave_min_x = 4, knob 1..=64;
     min_blocks, knob 1..=16, unset;
     qt_min_rows = 2, knob 1..=65_536;
     qt_bf16_min_rows, knob 1..=65_536, unset;
@@ -194,20 +195,34 @@ pub(super) fn indexer<'a>(tree: &'a Tree<'_>, rows: usize) -> IndexerTune<'a> {
 }
 
 pub(super) fn indexer_qt_tile(rows: usize, out_keys: usize, tune: IndexerTune<'_>) -> usize {
+    let blocks_y = rows.div_ceil(8).max(1);
+    let ceil64 = |n: usize| out_keys.div_ceil(n).div_ceil(64).max(1) * 64;
     if rows <= tune.qt_small_rows() {
-        if let Some(wave) = tune.qt_wave() {
-            let blocks_y = rows.div_ceil(8).max(1);
-            let active_scale = if rows > 4 { 2 } else { 1 };
-            let target_x = (wave / (blocks_y * active_scale)).max(1);
-            (out_keys.div_ceil(target_x).div_ceil(64).max(1) * 64).min(4096)
-        } else {
-            tune.qt_short_tile()
-        }
-    } else if out_keys > tune.qt_long_keys() {
+        let Some(wave) = tune.qt_wave() else {
+            return tune.qt_short_tile();
+        };
+        let target_x = (wave / (blocks_y * if rows > 4 { 2 } else { 1 })).max(1);
+        return ceil64(target_x).min(4096);
+    }
+    let wave = tune.qt_wave();
+    let long =
+        out_keys > tune.qt_long_keys() || (wave.is_some() && out_keys >= tune.qt_long_keys());
+    let base = if long {
         tune.qt_long_tile()
     } else {
         tune.qt_mid_tile()
-    }
+    };
+    let Some(wave) = wave else {
+        return base;
+    };
+    let min_x = out_keys.div_ceil(base).max(1);
+    let target_x = if blocks_y < wave && wave.is_multiple_of(blocks_y) {
+        let xw = wave / blocks_y;
+        min_x.div_ceil(xw) * xw
+    } else {
+        (wave / blocks_y).max(min_x)
+    };
+    ceil64(target_x.max(tune.qt_wave_min_x())).min(base)
 }
 
 pub(super) fn split_count(
