@@ -50,15 +50,15 @@ impl Want {
 }
 
 gather! {
-    /// Linked wants and one placeholder. Read `wants`.
+    /// Linked wants and one placeholder. Only `want!` names this.
     #[doc(hidden)]
     #[gather]
-    pub static WANTS: scattered_collect::ScatteredSlice<Want>;
+    pub static RAW_WANTS: scattered_collect::ScatteredSlice<Want>;
 }
 
 /// Every want a rule linked into this binary.
 pub fn wants() -> impl Iterator<Item = &'static Want> {
-    WANTS.iter().filter(|w| !w.rule.is_empty())
+    RAW_WANTS.iter().filter(|w| !w.rule.is_empty())
 }
 
 /// Declares a `Want` constant and registers it.
@@ -86,7 +86,7 @@ macro_rules! want {
         };
         const _: () = {
             $crate::scatter! {
-                #[scatter($crate::WANTS)]
+                #[scatter($crate::RAW_WANTS)]
                 static WANT: $crate::Want = $id;
             }
         };
