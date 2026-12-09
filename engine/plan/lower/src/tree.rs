@@ -730,6 +730,24 @@ impl<'a> Tree<'a> {
         &self.nodes[t.0 as usize]
     }
 
+    /// Nodes that read `t`, in order.
+    pub fn readers_of(&self, t: T) -> Vec<T> {
+        let i = t.0 as usize;
+        let mut left = self.readers[i] - u32::from(self.is_output[i]);
+        let mut found = Vec::new();
+        for u in (t.0 + 1)..self.len() as u32 {
+            if left == 0 {
+                break;
+            }
+            let reads = self.node(T(u)).args.iter().filter(|&&a| a == t).count();
+            if reads > 0 {
+                found.push(T(u));
+                left -= reads as u32;
+            }
+        }
+        found
+    }
+
     pub fn elements(&self, t: T) -> usize {
         self.elements[t.0 as usize]
     }

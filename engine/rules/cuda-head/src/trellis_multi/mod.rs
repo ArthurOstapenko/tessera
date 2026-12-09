@@ -230,17 +230,10 @@ fn sole_reader(tree: &Tree, t: T) -> Option<T> {
     if tree.outputs.iter().any(|(o, _)| *o == t) {
         return None;
     }
-    let mut found = None;
-    for i in (t.0 + 1)..tree.len() as u32 {
-        let u = T(i);
-        if tree.node(u).args.contains(&t) {
-            if found.is_some() {
-                return None;
-            }
-            found = Some(u);
-        }
+    match tree.readers_of(t)[..] {
+        [u] => Some(u),
+        _ => None,
     }
-    found
 }
 
 fn trellis_site(tree: &Tree, at: T, max_rows: usize) -> Option<(Dense, [T; 2], T)> {

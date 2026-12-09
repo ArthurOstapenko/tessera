@@ -401,10 +401,7 @@ fn match_norm_head(tree: &Tree, at: T) -> Option<(T, Option<T>, f32, bool, usize
                 };
                 if let Some(gain) = w
                     && !tree.outputs.iter().any(|(o, _)| *o == r)
-                    && ((r.0 + 1)..tree.len() as u32).all(|i| {
-                        let id = T(i);
-                        id == at || id == m || !tree.node(id).args.contains(&r)
-                    })
+                    && tree.readers_of(r).into_iter().all(|id| id == at || id == m)
                 {
                     return Some((*sum, Some(gain), eps, true, len / width, width));
                 }
@@ -532,10 +529,10 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
     let rows = len / width;
     // Let cuda_gated_add_norm fuse when RMS consumes at.
-    let feeds_rms = ((at.0 + 1)..tree.len() as u32).any(|i| {
-        let u = tree.node(T(i));
-        matches!(u.term, Term::Stage(Stage::Rms { .. })) && u.args.contains(&at)
-    });
+    let feeds_rms = tree
+        .readers_of(at)
+        .into_iter()
+        .any(|u| matches!(tree.node(u).term, Term::Stage(Stage::Rms { .. })));
     if feeds_rms {
         return None;
     }
