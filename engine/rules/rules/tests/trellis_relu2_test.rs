@@ -715,12 +715,12 @@ fn dec_ergo_knobs() {
     assert!(ev0[1].0.contains("#define R2_DEC_EVICT 0") && ev0[1].1 != def_k2[1].1);
     assert!(bm4[0].2 & (1 << 8) != 0 && bm8[0].2 & (1 << 8) == 0 && bm4[0].1 != bm8[0].1);
 
-    // Block overrides and k2_gen cap to 2.
+    // Block overrides (specialized k2_gen lifts the legacy cap of 2).
     for (form, spec, want, both) in [
         ("trellis_k2_mul1", "k2_min_blocks=4", "K2_BLK 4", true),
         ("trellis_k3_mul1", "k3_min_blocks=4", "K3_BLK 4", false),
         ("trellis_k4_mul1", "gen_min_blocks=3", "GEN_BLK 3", false),
-        ("trellis_k1p5_pmcgx", "gen_min_blocks=3", "GEN_BLK 2", true),
+        ("trellis_k1p5_pmcgx", "gen_min_blocks=3", "GEN_BLK 3", true),
     ] {
         let (def, got) = (inspect(form, ""), inspect(form, spec));
         let tag = format!("#define R2_DEC_{want}");

@@ -1,8 +1,6 @@
 #include <tessera/1/core>
 #include <tessera/1/trellis>
-
 #if defined(TESSERA_CUDA)
-
 using namespace tessera;
 
 #ifndef R2_THREADS
@@ -21,7 +19,7 @@ using namespace tessera;
 #ifndef R2_DEC_GEN_BLK
 #define R2_DEC_GEN_BLK 2
 #endif
-#if R2_DEC_GEN_BLK > 2
+#if R2_DEC_GEN_BLK > 2 && !defined(R2_ONLY_K2)
 #define R2_DEC_K2_GEN_BLK 2
 #else
 #define R2_DEC_K2_GEN_BLK R2_DEC_GEN_BLK
@@ -36,7 +34,11 @@ using namespace tessera;
 #endif
 #endif
 #ifndef R2_DEC_EVICT
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1210 && defined(R2_ONLY_K2)
+#define R2_DEC_EVICT 0
+#else
 #define R2_DEC_EVICT 1
+#endif
 #endif
 #ifndef R2_UP_BTAB
 #define R2_UP_BTAB 2048u
@@ -121,6 +123,14 @@ static __device__ void r2_dispatch(u32 k2, u32 book, A&&... a) {
     }
 }
 
+#if defined(R2_ONLY_K2) && defined(R2_ONLY_BOOK)
+constexpr u32 R2_K2_WT = 256u * R2_ONLY_K2;
+#define R2_RUN_ATTR __forceinline__
+template <template <u32, u32> class Run, class... A>
+static __device__ __forceinline__ void r2_k2_dispatch(u32, u32, A&&... a) { Run<R2_ONLY_K2, R2_ONLY_BOOK>::run(static_cast<A&&>(a)...); }
+#else
+constexpr u32 R2_K2_WT = 2048u;
+#define R2_RUN_ATTR __noinline__
 template <template <u32, u32> class Run, class... A>
 static __device__ void r2_k2_dispatch(u32 k2, u32 book, A&&... a) {
     if (book != trellis::BOOK_PMUL1X_F16 && !trellis::e4m3_pair(book)) {
@@ -145,6 +155,7 @@ static __device__ void r2_k2_dispatch(u32 k2, u32 book, A&&... a) {
         default: __trap();
     }
 }
+#endif
 
 static __device__ __forceinline__ u32 r2_bm(u32 flags) {
     return ((flags & R2_GROUPED) == 0u) ? 1u : (((flags & R2_BM4) != 0u) ? 4u : 8u);
@@ -598,8 +609,8 @@ struct r2_dec_up_run {
     template <u32 K2, u32 BOOK>
     struct at {
         template <class... A>
-        static __device__ __noinline__ void run(A&&... a) {
-            r2_up_body<K2, BOOK, DUAL, 2048u, 1024u>(static_cast<A&&>(a)...);
+        static __device__ R2_RUN_ATTR void run(A&&... a) {
+            r2_up_body<K2, BOOK, DUAL, R2_K2_WT, 1024u>(static_cast<A&&>(a)...);
         }
     };
 };
@@ -625,7 +636,7 @@ struct r2_dec_up_run {
 
 #define R2_DEC_UP_DISP(NAME, DUAL, DISP, BLK)                                                      \
     extern "C" __global__ __launch_bounds__(R2_THREADS, BLK) void NAME(R2_DEC_UP_ARGS) {           \
-        TESSERA_PDL(); __shared__ r2_dec_smem<2048u, 1024u> sm;                                    \
+        TESSERA_PDL(); __shared__ r2_dec_smem<R2_K2_WT, 1024u> sm;                                 \
         u32 c, sk_idx, slot, rid_lane; bool has1; r2_dec_slot ds;                                  \
         if (!r2_up_setup<DUAL>(meta, up_w, total_rows, hidden, ffn, count, repeat, first, sk, uk2, \
                                flags, c, has1, sk_idx, slot, rid_lane, ds)) return;                \
@@ -922,8 +933,8 @@ struct r2_dec_dn_run {
     template <u32 K2, u32 BOOK>
     struct at {
         template <class... A>
-        static __device__ __noinline__ void run(A&&... a) {
-            r2_dn_body<K2, BOOK, DUAL, 2048u, 1024u>(static_cast<A&&>(a)...);
+        static __device__ R2_RUN_ATTR void run(A&&... a) {
+            r2_dn_body<K2, BOOK, DUAL, R2_K2_WT, 1024u>(static_cast<A&&>(a)...);
         }
     };
 };
@@ -947,7 +958,7 @@ struct r2_dec_dn_run {
 
 #define R2_DEC_DN_DISP(NAME, DUAL, DISP, BLK)                                                      \
     extern "C" __global__ __launch_bounds__(R2_THREADS, BLK) void NAME(R2_DEC_DN_ARGS) {           \
-        TESSERA_PDL(); __shared__ r2_dec_smem<2048u, 1024u> sm;                                    \
+        TESSERA_PDL(); __shared__ r2_dec_smem<R2_K2_WT, 1024u> sm;                                 \
         u32 ob0, slot; bool has1; r2_dec_slot ds;                                                  \
         if (!r2_dn_setup<DUAL>(meta, down_w, out, total_rows, out_dim, ffn, count, first, dk2,     \
                                flags, ob0, has1, slot, ds)) return;                                \

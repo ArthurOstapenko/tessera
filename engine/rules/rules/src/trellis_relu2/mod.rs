@@ -152,11 +152,18 @@ struct DecOpts {
 }
 
 fn push_tune_defs(defs: &mut Vec<(&'static str, usize)>, opts: DecOpts) {
+    let spec_k2 = is_k2_form(opts.k2, opts.book) && matches!(opts.k2, 3 | 4 | 5 | 6 | 8);
+    if spec_k2 {
+        defs.extend([
+            ("R2_ONLY_K2", opts.k2 as usize),
+            ("R2_ONLY_BOOK", opts.book as usize),
+        ]);
+    }
     if let Some(v) = opts.evict {
         defs.push(("R2_DEC_EVICT", v));
     }
     if let Some(v) = opts.min_blocks {
-        let val = if is_k2_form(opts.k2, opts.book) {
+        let val = if is_k2_form(opts.k2, opts.book) && !spec_k2 {
             v.min(2)
         } else {
             v
