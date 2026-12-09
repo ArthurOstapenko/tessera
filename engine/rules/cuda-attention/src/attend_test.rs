@@ -3,70 +3,123 @@ use tessera_graph::DimName::{Context, HeadDim, Heads, KvHeads, Rows, Seqs};
 use tessera_graph::{
     Attend, Dim, Entry, EntryKind, Graph, Mask, Node, NodeId, Op, Output, Port, Role, TensorType,
 };
-use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, INT4_FORM};
-use tessera_lower::kept;
-use tessera_lower::{Device, Pins, Tree};
+use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, INT4_FORM, Load};
+use tessera_lower::{Device, Pins, Tree, kept};
 
-fn push_node(g: &mut Graph, op: Op, args: Vec<NodeId>, ty: TensorType) -> NodeId {
+type Check = fn(&Tree, T) -> Option<Result<Vec<Draft>, String>>;
+
+fn push(g: &mut Graph, op: Op, args: Vec<NodeId>, ty: TensorType) -> NodeId {
     let id = NodeId(g.nodes.len() as u32);
+    let numerics = None;
     g.nodes.push(Node {
         op,
         args,
         ty,
-        numerics: None,
+        numerics,
     });
     id
 }
 
+fn f32_ty(s: &[tessera_graph::DimName]) -> TensorType {
+    let dims: Vec<_> = s.iter().copied().map(Into::into).collect();
+    TensorType::new(dims, DType::F32)
+}
+
+fn kept_dev(f: &'static dyn Load) -> Device {
+    Device::default().pinned(Pins::default().kept(f))
+}
+
+fn with_knob(mut dev: Device, spec: &str) -> Device {
+    dev.knobs.parse(spec).unwrap();
+    dev
+}
+
+fn draft_out(t: &Tree, f: Check) -> Vec<Draft> {
+    f(t, t.outputs[0].0).unwrap().unwrap()
+}
+
+fn draft_cuda_text(d: &Draft) -> &'static str {
+    match d.kernel.source() {
+        Source::Fixed { text, .. } => text[Backend::Cuda],
+        Source::Made(_) => "",
+    }
+}
+
+fn entry_of(t: &Tree, f: Check) -> String {
+    draft_out(t, f)[0].kernel.source().entry().to_owned()
+}
+
+fn base_graph(rows: u64, h: u64, kvh: u64, d: u64) -> Graph {
+    let (b, f) = (Dim::bounded, Dim::fixed);
+    Graph::new(vec![
+        b(Seqs, 2),
+        b(Rows, rows),
+        b(Context, 4096),
+        f(Heads, h),
+        f(KvHeads, kvh),
+        f(HeadDim, d),
+    ])
+}
+
+fn add_inputs(g: &mut Graph, specs: &[(Role, TensorType)]) -> Vec<NodeId> {
+    let (mut ids, mut inputs) = (vec![], vec![]);
+    for (p, (role, ty)) in specs.iter().enumerate() {
+        let op = Op::Input {
+            entry: 0,
+            port: p as u32,
+        };
+        ids.push(push(g, op, vec![], ty.clone()));
+        inputs.push(Port {
+            role: *role,
+            ty: ty.clone(),
+        });
+    }
+    g.entries.push(Entry {
+        kind: EntryKind::Step,
+        inputs,
+        outputs: vec![],
+    });
+    ids
+}
+
+fn set_out(g: &mut Graph, node: NodeId) {
+    g.entries[0].outputs.push(Output {
+        role: Role::Logits,
+        node,
+    });
+}
+
 fn ring_graph(heads: u64, kv_heads: u64, width: u64, mla: bool) -> Graph {
-    let mut g = Graph::new(vec![
-        Dim::bounded(Seqs, 2),
-        Dim::bounded(Rows, 4),
-        Dim::bounded(Context, 4096),
-        Dim::fixed(Heads, heads),
-        Dim::fixed(KvHeads, kv_heads),
-        Dim::fixed(HeadDim, width),
-    ]);
-    let (q_ty, kv_ty) = (
-        TensorType::new([Rows, Heads, HeadDim], DType::F32),
-        TensorType::new([Rows, KvHeads, HeadDim], DType::F32),
-    );
-    let kept_ty = TensorType::new([Seqs, Context, KvHeads, HeadDim], DType::F32);
-    let ids_ty = TensorType::new([Rows], DType::U32);
-    let inp = |port| Op::Input { entry: 0, port };
-    let pt = |role, ty| Port { role, ty };
-    let q = push_node(&mut g, inp(0), vec![], q_ty.clone());
-    let k_in = push_node(&mut g, inp(1), vec![], kv_ty.clone());
-    let mut ports = vec![
-        pt(Role::Tokens, q_ty.clone()),
-        pt(Role::Tokens, kv_ty.clone()),
-    ];
-    let (v_in, s_i, p_i) = if mla {
-        (k_in, 2, 3)
+    let mut g = base_graph(4, heads, kv_heads, width);
+    let q_ty = f32_ty(&[Rows, Heads, HeadDim]);
+    let kv_ty = f32_ty(&[Rows, KvHeads, HeadDim]);
+    let kept_ty = f32_ty(&[Seqs, Context, KvHeads, HeadDim]);
+    let ids = TensorType::new([Rows], DType::U32);
+    let mut specs = vec![(Role::Tokens, q_ty.clone()), (Role::Tokens, kv_ty.clone())];
+    if !mla {
+        specs.push((Role::Tokens, kv_ty));
+    }
+    specs.extend([(Role::Slots, ids.clone()), (Role::Positions, ids)]);
+    let ins = add_inputs(&mut g, &specs);
+    let (v_in, sl, pos) = if mla {
+        (ins[1], ins[2], ins[3])
     } else {
-        ports.push(pt(Role::Tokens, kv_ty.clone()));
-        (push_node(&mut g, inp(2), vec![], kv_ty), 3, 4)
+        (ins[2], ins[3], ins[4])
     };
-    ports.extend([
-        pt(Role::Slots, ids_ty.clone()),
-        pt(Role::Positions, ids_ty.clone()),
-    ]);
-    let slots = push_node(&mut g, inp(s_i), vec![], ids_ty.clone());
-    let pos = push_node(&mut g, inp(p_i), vec![], ids_ty);
     g.kept.push(kept_ty.clone());
-    let k = push_node(
+    let k = push(
         &mut g,
         Op::Append(0),
-        vec![k_in, slots, pos],
+        vec![ins[1], sl, pos],
         kept_ty.clone(),
     );
     let v = if mla {
         k
     } else {
         g.kept.push(kept_ty.clone());
-        push_node(&mut g, Op::Append(1), vec![v_in, slots, pos], kept_ty)
+        push(&mut g, Op::Append(1), vec![v_in, sl, pos], kept_ty)
     };
-    let op = Op::Attend(Attend {
+    let att = Attend {
         mask: Mask::Back(511),
         scale: 0.125,
         picked: false,
@@ -74,16 +127,9 @@ fn ring_graph(heads: u64, kv_heads: u64, width: u64, mla: bool) -> Graph {
         sinks: false,
         rel_bias: false,
         tree: false,
-    });
-    let out = push_node(&mut g, op, vec![q, k, v, slots, pos], q_ty);
-    g.entries.push(Entry {
-        kind: EntryKind::Step,
-        inputs: ports,
-        outputs: vec![Output {
-            role: Role::Logits,
-            node: out,
-        }],
-    });
+    };
+    let out = push(&mut g, Op::Attend(att), vec![ins[0], k, v, sl, pos], q_ty);
+    set_out(&mut g, out);
     g
 }
 
@@ -93,16 +139,30 @@ fn ring_tree<'a>(g: &'a Graph, dev: &Device, rows: u64) -> Tree<'a> {
     tree
 }
 
+fn slice_latent(g: &mut Graph) {
+    use tessera_graph::DimName::Ffn;
+    g.dims.push(Dim::fixed(Ffn, MLA_LATENT as u64));
+    let att = g.entries[0].outputs[0].node;
+    let sl = View::Slice {
+        axis: 2,
+        start: 0.into(),
+        len: (MLA_LATENT as u64).into(),
+    };
+    let node = push(g, Op::View(sl), vec![att], f32_ty(&[Rows, Heads, Ffn]));
+    g.entries[0].outputs[0].node = node;
+}
+
 /// A GQA step of `draft` over six float reads.
 fn gqa_step(draft: &Draft) -> tessera_lower::Step {
+    let reads = (0..6).map(|i| tessera_lower::Slot::floats(i, 16)).collect();
     tessera_lower::Step {
         kernel: draft.kernel.clone(),
         rule: "fast_gqa_attend",
         site: None,
-        reads: (0..6).map(|i| tessera_lower::Slot::floats(i, 16)).collect(),
+        reads,
         write: tessera_lower::Slot::floats(6, 16),
-        also: Vec::new(),
-        covers: Vec::new(),
+        also: vec![],
+        covers: vec![],
         zone: 0,
         lane: 0,
         table: None,
@@ -111,324 +171,200 @@ fn gqa_step(draft: &Draft) -> tessera_lower::Step {
 }
 
 fn check_ring(g: &Graph, mla: bool, want: &'static str) {
-    let mut offers = Vec::new();
-    let rows = if mla { 4 } else { 16 };
+    let (mut offers, rows) = (Vec::new(), if mla { 4 } else { 16 });
     for kv_form in [FP8_FORM, BF16_FORM, F32_FORM] {
-        let dev = Device::default().pinned(Pins::default().kept(kv_form));
-        let tree = ring_tree(g, &dev, rows);
+        let tree = ring_tree(g, &kept_dev(kv_form), rows);
         let (_, layout, ring) = tree.kept_layout(0).unwrap();
-        assert_eq!(layout.name(), "ring");
-        assert!(ring < 4096);
-        let check = if mla { check_mla } else { check_gqa };
-        let mut drafts = check(&tree, tree.outputs[0].0).unwrap().unwrap();
+        assert!(layout.name() == "ring" && ring < 4096);
+        let mut drafts = draft_out(&tree, if mla { check_mla } else { check_gqa });
         assert_eq!(drafts[0].kernel.name(), want);
         if !mla {
             let step = gqa_step(&drafts[0]);
             let args = step.launches().remove(0).args;
-            assert_eq!(
-                &args[args.len() - 2..],
-                &[Arg::KeptHost(step.reads[1]), Arg::KeptHost(step.reads[2])]
-            );
+            let tail = [Arg::KeptHost(step.reads[1]), Arg::KeptHost(step.reads[2])];
+            assert_eq!(&args[args.len() - 2..], &tail);
         }
         offers.push(drafts.remove(0));
     }
     let gpu = || {
-        Device::default().on(tessera_lower::Platform {
-            name: "NVIDIA GB10".into(),
-            backend: "cuda".into(),
-            units: 48,
-            bandwidth: 273e9,
-            limits: tessera_lower::Limits::assumed(),
-            ..Default::default()
-        })
+        let mut p = tessera_lower::Platform::default();
+        (p.name, p.backend) = ("NVIDIA GB10".into(), "cuda".into());
+        (p.units, p.bandwidth, p.limits) = (48, 273e9, tessera_lower::Limits::assumed());
+        Device::default().on(p)
     };
     let (a, b) = (&offers[0], &offers[2]);
-    let (x, y) = (
-        gpu().seconds(&*a.kernel, a.len),
-        gpu().seconds(&*b.kernel, b.len),
-    );
-    let (ab, ba) = (gpu(), gpu());
+    let sec = |d: &Device, o: &Draft| d.seconds(&*o.kernel, o.len);
+    let ((x, y), (ab, ba)) = ((sec(&gpu(), a), sec(&gpu(), b)), (gpu(), gpu()));
     assert_ne!(x, y);
-    assert_eq!(
-        (
-            ab.seconds(&*a.kernel, a.len),
-            ab.seconds(&*b.kernel, b.len),
-            ba.seconds(&*b.kernel, b.len),
-            ba.seconds(&*a.kernel, a.len)
-        ),
-        (x, y, y, x),
-    );
+    let got = (sec(&ab, a), sec(&ab, b), sec(&ba, b), sec(&ba, a));
+    assert_eq!(got, (x, y, y, x));
 }
 
 #[test]
 fn ring_layout_shift() {
+    let p16: &dyn Layout = &kept::PAGED16;
     assert_eq!(kept_stride(kept::DENSE, 512), Some((512, kept::DENSE)));
     assert_eq!(kept_stride(kept::RING, 512), Some((512, kept::RING)));
-    let p16: &dyn Layout = &kept::PAGED16;
     assert_eq!(kept_stride(p16, 512), Some((32, p16)));
     assert_eq!(page_shift(kept::DENSE), 0);
-    assert_eq!(page_shift(kept::RING), RING_SHIFT);
-    assert_eq!(page_shift(p16), 4);
+    assert_eq!((page_shift(kept::RING), page_shift(p16)), (RING_SHIFT, 4));
 }
 
 #[test]
 fn ring_attend_matches() {
-    let mla = ring_graph(32, 1, MLA_WIDTH as u64, true);
-    check_ring(&mla, true, "fast_mla_attend");
-    let gqa = ring_graph(16, 4, GQA_WIDTH as u64, false);
-    check_ring(&gqa, false, "fast_gqa_attend");
+    let g_m = ring_graph(32, 1, MLA_WIDTH as u64, true);
+    check_ring(&g_m, true, "fast_mla_attend");
+    let g_g = ring_graph(16, 4, GQA_WIDTH as u64, false);
+    check_ring(&g_g, false, "fast_gqa_attend");
 }
 
 #[test]
 fn gqa_multirow_grid() {
-    for (kv_form, heads, kv_heads, rows, want_down) in [
-        (BF16_FORM, 32u64, 8u64, 8u64, 2 * 8usize),
-        (BF16_FORM, 32, 8, 7, 2 * 8),
-        (BF16_FORM, 32, 8, 1, 8),
-        (BF16_FORM, 32, 4, 8, 4 * 4),
-        (BF16_FORM, 32, 2, 8, 8 * 2),
-        (FP8_FORM, 32, 8, 8, 2 * 8),
-        (F32_FORM, 32, 8, 8, 8 * 8),
-    ] {
-        let dev = Device::default().pinned(Pins::default().kept(kv_form));
-        let g = ring_graph(heads, kv_heads, GQA_WIDTH as u64, false);
-        let tree = ring_tree(&g, &dev, rows);
-        let drafts = check_gqa(&tree, tree.outputs[0].0).unwrap().unwrap();
-        let Shape::Grid { down, .. } = gqa_step(&drafts[0]).launches()[0].shape else {
-            panic!("expected grid launch");
+    let chk = |kv: &'static dyn Load, kvh: u64, r: u64, want: usize| {
+        let g = ring_graph(32, kvh, GQA_WIDTH as u64, false);
+        let d = draft_out(&ring_tree(&g, &kept_dev(kv), r), check_gqa);
+        let Shape::Grid { down, .. } = gqa_step(&d[0]).launches()[0].shape else {
+            panic!()
         };
-        assert_eq!(
-            down,
-            want_down,
-            "kv={} heads={heads} kv_h={kv_heads} rows={rows}",
-            kv_form.name()
-        );
-    }
+        assert_eq!(down, want, "kv={} kvh={kvh} r={r}", kv.name());
+    };
+    chk(BF16_FORM, 8, 8, 16);
+    chk(BF16_FORM, 8, 7, 16);
+    chk(BF16_FORM, 8, 1, 8);
+    chk(BF16_FORM, 4, 8, 16);
+    chk(BF16_FORM, 2, 8, 16);
+    chk(FP8_FORM, 8, 8, 16);
+    chk(F32_FORM, 8, 8, 64);
 }
 
 #[test]
 fn mla_attend_knobs() {
     let g = ring_graph(32, 1, MLA_WIDTH as u64, true);
-    let mut base_dev = Device::default().pinned(Pins::default().kept(BF16_FORM));
-    base_dev.platform.arch = "sm_120".into();
-    let mut tuned_dev = base_dev.clone();
-    for setting in [
-        "split_goal=4,rows=1,chip=sm_120",
-        "splits=1,rows=2",
-        "splits=1,chip=sm_80",
-        "min_blocks=4",
-        "reduce_threads=128",
-    ] {
-        tuned_dev
-            .knobs
-            .parse(&format!("fast_mla_attend:{setting}"))
-            .unwrap();
+    let mut base = kept_dev(BF16_FORM);
+    base.platform.arch = "sm_120".into();
+    let mut tuned = base.clone();
+    let ks = "split_goal=4,rows=1,chip=sm_120;splits=1,rows=2;splits=1,chip=sm_80;min_blocks=4;reduce_threads=128";
+    for s in ks.split(';') {
+        tuned = with_knob(tuned, &format!("fast_mla_attend:{s}"));
     }
-    let (t_base, t_tuned) = (ring_tree(&g, &base_dev, 1), ring_tree(&g, &tuned_dev, 1));
-    let d_base = check_mla(&t_base, t_base.outputs[0].0).unwrap().unwrap();
-    let d_tuned = check_mla(&t_tuned, t_tuned.outputs[0].0).unwrap().unwrap();
-    assert_eq!(d_base.len(), 2);
-    assert_eq!(d_tuned.len(), 2);
-    assert_eq!(d_tuned[0].kernel.sizes().last(), Some(&2));
-    assert_ne!(d_base[0].kernel.identity(), d_tuned[0].kernel.identity());
-    assert!(draft_cuda_text(&d_tuned[0]).contains("#define MLA_MIN_BLOCKS 4"));
-    assert_eq!(d_tuned[1].kernel.needs().group_threads, 128);
-    assert_eq!(d_base[1].kernel.source().entry(), "tessera_mla_reduce");
+    let db = draft_out(&ring_tree(&g, &base, 1), check_mla);
+    let dt = draft_out(&ring_tree(&g, &tuned, 1), check_mla);
     assert_eq!(
-        d_tuned[1].kernel.source().entry(),
-        "t128_tessera_mla_reduce"
+        (db.len(), dt.len(), dt[0].kernel.sizes().last()),
+        (2, 2, Some(&2))
     );
+    assert_ne!(db[0].kernel.identity(), dt[0].kernel.identity());
+    assert!(draft_cuda_text(&dt[0]).contains("#define MLA_MIN_BLOCKS 4"));
+    assert_eq!(dt[1].kernel.needs().group_threads, 128);
+    assert_eq!(db[1].kernel.source().entry(), "tessera_mla_reduce");
+    assert_eq!(dt[1].kernel.source().entry(), "t128_tessera_mla_reduce");
 }
 
 #[test]
 fn mla_fp8_opt() {
-    use tessera_graph::DimName::Ffn;
     let mut g = ring_graph(32, 1, MLA_WIDTH as u64, true);
-    g.dims.push(Dim::fixed(Ffn, MLA_LATENT as u64));
-    let attend = g.entries[0].outputs[0].node;
-    let slice = Op::View(View::Slice {
-        axis: 2,
-        start: 0.into(),
-        len: (MLA_LATENT as u64).into(),
-    });
-    g.entries[0].outputs[0].node = push_node(
-        &mut g,
-        slice,
-        vec![attend],
-        TensorType::new([Rows, Heads, Ffn], DType::F32),
-    );
-    let base_dev = Device::default().pinned(Pins::default().kept(FP8_FORM));
-    let mut opt_dev = base_dev.clone();
-    opt_dev.knobs.parse("fast_mla_attend:fp8_q=1").unwrap();
-    let t_def = ring_tree(&g, &base_dev, 4);
-    let d_def = check_mla(&t_def, t_def.outputs[0].0).unwrap().unwrap();
+    slice_latent(&mut g);
+    let base = kept_dev(FP8_FORM);
+    let opt = with_knob(base.clone(), "fast_mla_attend:fp8_q=1");
+    let e0 = entry_of(&ring_tree(&g, &base, 4), check_mla);
+    let e1 = entry_of(&ring_tree(&g, &opt, 4), check_mla);
     assert_eq!(
-        d_def[0].kernel.source().entry(),
-        "tessera_mla_attend_512_fp8"
+        (e0.as_str(), e1.as_str()),
+        ("tessera_mla_attend_512_fp8", "tessera_mla_attend_fp8_v512")
     );
-
-    let t_opt = ring_tree(&g, &opt_dev, 4);
-    let d_opt = check_mla(&t_opt, t_opt.outputs[0].0).unwrap().unwrap();
-    assert_eq!(
-        d_opt[0].kernel.source().entry(),
-        "tessera_mla_attend_fp8_v512"
-    );
-    let mut i4 = Device::default().pinned(Pins::default().kept(INT4_FORM));
-    i4.knobs.parse("fast_mla_attend:fp8_q=1").unwrap();
+    let i4 = with_knob(kept_dev(INT4_FORM), "fast_mla_attend:fp8_q=1");
     let ti = ring_tree(&g, &i4, 16);
     let oi = ti.node(ti.outputs[0].0).args[0];
     let d32 = check_mla(&ti, oi).unwrap().unwrap();
     let d16 = check_mla_fallback(&ti, oi).unwrap().unwrap();
     assert!(d32[0].kernel.needs().mxfp8_tile && !d16[0].kernel.needs().mxfp8_tile);
-    // Nonuniform Q (+8.25/-8.0) needs default F16 Q precision.
-    let (mut dot_ref, mut dot_f16) = (0.0f32, 0.0f32);
+    let (mut dr, mut df) = (0.0f32, 0.0f32);
     for i in 0..64 {
         let q = if i % 2 == 1 { -8.0f32 } else { 8.25f32 };
-        dot_ref += q * 8.0;
-        dot_f16 += f32::from_bits(q.to_bits() & !0x1FFF) * 8.0;
+        dr += q * 8.0;
+        df += f32::from_bits(q.to_bits() & !0x1FFF) * 8.0;
     }
-    let (p_ref, p_f16) = ((-dot_ref / 24.0).exp(), (-dot_f16 / 24.0).exp());
-    let (out_ref, out_f16) = ((1.0 - p_ref) / (1.0 + p_ref), (1.0 - p_f16) / (1.0 + p_f16));
-    assert!((out_ref - out_f16).abs() < 1e-4 && out_f16 > 0.85);
+    let (pr, pf) = ((-dr / 24.0).exp(), (-df / 24.0).exp());
+    let (or, of) = ((1.0 - pr) / (1.0 + pr), (1.0 - pf) / (1.0 + pf));
+    assert!((or - of).abs() < 1e-4 && of > 0.85);
 }
 
 fn indexer_graph() -> Graph {
-    let mut g = Graph::new(vec![
-        Dim::bounded(Seqs, 2),
-        Dim::bounded(Rows, 8),
-        Dim::bounded(Context, 4096),
-        Dim::fixed(Heads, 32),
-        Dim::fixed(KvHeads, 1),
-        Dim::fixed(HeadDim, 128),
-    ]);
-    let ty = |s: &[tessera_graph::DimName], d| {
-        TensorType::new(
-            s.iter()
-                .copied()
-                .map(Into::into)
-                .collect::<Vec<tessera_graph::DimExpr>>(),
-            d,
-        )
-    };
-    let (q_ty, k_in_ty) = (
-        ty(&[Rows, Heads, HeadDim], DType::F32),
-        ty(&[Rows, HeadDim], DType::F32),
-    );
-    let (kept_ty, w_ty) = (
-        ty(&[Seqs, Context, HeadDim], DType::F32),
-        ty(&[Rows, KvHeads, Heads], DType::F32),
-    );
-    let (ids_ty, hc, rc) = (
-        ty(&[Rows], DType::U32),
-        ty(&[Rows, Heads, Context], DType::F32),
-        ty(&[Rows, Context], DType::F32),
-    );
-    let inp = |port| Op::Input { entry: 0, port };
-    let pt = |role, ty| Port { role, ty };
-    let q = push_node(&mut g, inp(0), vec![], q_ty.clone());
-    let k_in = push_node(&mut g, inp(1), vec![], k_in_ty.clone());
-    let w = push_node(&mut g, inp(2), vec![], w_ty.clone());
-    let slots = push_node(&mut g, inp(3), vec![], ids_ty.clone());
-    let pos = push_node(&mut g, inp(4), vec![], ids_ty.clone());
+    let mut g = base_graph(8, 32, 1, 128);
+    let kept_ty = f32_ty(&[Seqs, Context, HeadDim]);
+    let ids = TensorType::new([Rows], DType::U32);
+    let (hc, rc) = (f32_ty(&[Rows, Heads, Context]), f32_ty(&[Rows, Context]));
+    let rhd = f32_ty(&[Rows, Heads, HeadDim]);
+    let rd = f32_ty(&[Rows, HeadDim]);
+    let rkh = f32_ty(&[Rows, KvHeads, Heads]);
+    let specs = [
+        (Role::Tokens, rhd),
+        (Role::Tokens, rd),
+        (Role::Tokens, rkh),
+        (Role::Slots, ids.clone()),
+        (Role::Positions, ids),
+    ];
+    let ins = add_inputs(&mut g, &specs);
     g.kept.push(kept_ty.clone());
-    let k_app = push_node(&mut g, Op::Append(0), vec![k_in, slots, pos], kept_ty);
-    let k_gath = push_node(
-        &mut g,
-        Op::Select(Select::Gather),
-        vec![k_app, slots],
-        ty(&[Rows, Context, HeadDim], DType::F32),
-    );
-    let hits = push_node(&mut g, Op::Matmul, vec![q, k_gath], hc.clone());
-    let relu = push_node(
-        &mut g,
-        Op::Row(tessera_graph::Row(vec![Stage::Act(Act::Relu)])),
-        vec![hits],
-        hc,
-    );
-    let perm = push_node(
+    let k_app = push(&mut g, Op::Append(0), vec![ins[1], ins[3], ins[4]], kept_ty);
+    let rcd = f32_ty(&[Rows, Context, HeadDim]);
+    let k_gath = push(&mut g, Op::Select(Select::Gather), vec![k_app, ins[3]], rcd);
+    let hits = push(&mut g, Op::Matmul, vec![ins[0], k_gath], hc.clone());
+    let rop = Op::Row(tessera_graph::Row(vec![Stage::Act(Act::Relu)]));
+    let relu = push(&mut g, rop, vec![hits], hc);
+    let rch = f32_ty(&[Rows, Context, Heads]);
+    let perm = push(
         &mut g,
         Op::View(View::Permute(vec![0, 2, 1])),
         vec![relu],
-        ty(&[Rows, Context, Heads], DType::F32),
+        rch,
     );
-    let scored = push_node(&mut g, Op::Matmul, vec![perm, w], rc.clone());
-    let out = push_node(
-        &mut g,
-        Op::Row(tessera_graph::Row(vec![Stage::Causal])),
-        vec![scored, pos],
-        rc,
-    );
-    g.entries.push(Entry {
-        kind: EntryKind::Step,
-        inputs: vec![
-            pt(Role::Tokens, q_ty),
-            pt(Role::Tokens, k_in_ty),
-            pt(Role::Tokens, w_ty),
-            pt(Role::Slots, ids_ty.clone()),
-            pt(Role::Positions, ids_ty),
-        ],
-        outputs: vec![Output {
-            role: Role::Logits,
-            node: out,
-        }],
-    });
+    let scored = push(&mut g, Op::Matmul, vec![perm, ins[2]], rc.clone());
+    let cop = Op::Row(tessera_graph::Row(vec![Stage::Causal]));
+    let out = push(&mut g, cop, vec![scored, ins[4]], rc);
+    set_out(&mut g, out);
     g
 }
 
 #[test]
 fn indexer_knobs() {
-    let g = indexer_graph();
-    let base_dev = Device::default().pinned(Pins::default().kept(FP8_FORM));
-    let mut opt_dev = base_dev.clone();
-    opt_dev.knobs.parse("fast_indexer:fp8_q=0").unwrap();
-    opt_dev.knobs.parse("fast_indexer:min_blocks=2").unwrap();
-    opt_dev.knobs.parse("fast_indexer:qt_min_blocks=3").unwrap();
-    for (rows, def_entry, opt_entry, macro_def) in [
-        (
-            1,
-            "tessera_indexer_mx8",
-            "tessera_indexer_fp8",
-            "#define IDX_MIN_BLOCKS 2",
-        ),
-        (
-            8,
-            "tessera_indexer_qt_mx8",
-            "tessera_indexer_qt_fp8",
-            "#define IDX_QT_MIN_BLOCKS 3",
-        ),
-    ] {
-        let t_def = ring_tree(&g, &base_dev, rows);
-        let d_def = check_indexer(&t_def, t_def.outputs[0].0).unwrap().unwrap();
-        assert_eq!(d_def[0].kernel.source().entry(), def_entry);
-
-        let t_opt = ring_tree(&g, &opt_dev, rows);
-        let d_opt = check_indexer(&t_opt, t_opt.outputs[0].0).unwrap().unwrap();
-        assert_eq!(d_opt[0].kernel.source().entry(), opt_entry);
-        assert!(draft_cuda_text(&d_opt[0]).contains(macro_def));
+    let (g, base) = (indexer_graph(), kept_dev(FP8_FORM));
+    let mut opt = base.clone();
+    for s in ["fp8_q=0", "min_blocks=2", "qt_min_blocks=3"] {
+        opt = with_knob(opt, &format!("fast_indexer:{s}"));
     }
+    let chk = |r: u64, de: &str, oe: &str, mac: &str| {
+        let e0 = entry_of(&ring_tree(&g, &base, r), check_indexer);
+        let d = draft_out(&ring_tree(&g, &opt, r), check_indexer);
+        assert_eq!((e0.as_str(), d[0].kernel.source().entry()), (de, oe));
+        assert!(draft_cuda_text(&d[0]).contains(&format!("#define {mac}")));
+    };
+    chk(
+        1,
+        "tessera_indexer_mx8",
+        "tessera_indexer_fp8",
+        "IDX_MIN_BLOCKS 2",
+    );
+    chk(
+        8,
+        "tessera_indexer_qt_mx8",
+        "tessera_indexer_qt_fp8",
+        "IDX_QT_MIN_BLOCKS 3",
+    );
 }
 
 #[test]
 fn mla64_wins() {
     let g = ring_graph(64, 1, MLA_WIDTH as u64, true);
-    let dev = Device::default().pinned(Pins::default().kept(F32_FORM));
-    let tree = ring_tree(&g, &dev, 4);
-    let d16 = check_mla(&tree, tree.outputs[0].0).unwrap().unwrap();
-    let d64 = check_mla64(&tree, tree.outputs[0].0).unwrap().unwrap();
+    let tree = ring_tree(&g, &kept_dev(F32_FORM), 4);
+    let (d16, d64) = (draft_out(&tree, check_mla), draft_out(&tree, check_mla64));
     assert_eq!(d64[0].kernel.name(), "fast_mla_attend_64");
     assert_eq!(d64[0].kernel.needs().dynamic_shared, MLA64_SMEM);
-    let mut plat = tessera_lower::LowerPlatform::host(tessera_lower::Limits {
-        lanes: 32,
-        group_bytes: 48 * 1024,
-        group_threads: 1024,
-        compiler: true,
-        ..tessera_lower::Limits::assumed()
-    });
-    plat.name = "NVIDIA GB10".into();
-    plat.backend = "cuda".into();
-    plat.arch = "sm_121".into();
-    plat.units = 48;
-    plat.bandwidth = 273e9;
+    let mut lim = tessera_lower::Limits::assumed();
+    (lim.lanes, lim.group_bytes, lim.group_threads, lim.compiler) = (32, 48 * 1024, 1024, true);
+    let mut plat = tessera_lower::LowerPlatform::host(lim);
+    (plat.name, plat.backend, plat.arch) = ("NVIDIA GB10".into(), "cuda".into(), "sm_121".into());
+    (plat.units, plat.bandwidth) = (48, 273e9);
     assert!(!d64[0].kernel.needs().fits(&plat));
     plat.limits.dynamic_group_bytes = 99 * 1024;
     assert!(d64[0].kernel.needs().fits(&plat));
@@ -439,99 +375,83 @@ fn mla64_wins() {
 #[test]
 fn kernel_flattens() {
     let flat = super::mla_source();
-    for entry in [
-        "GQA_DEF(tessera_gqa_attend_fp8,",
-        "GQA_DEF(tessera_gqa_attend_bf16,",
-        "GQA_DEF(tessera_gqa_attend_f32,",
-        "MLA_DEF(tessera_mla_attend_int4,",
-        "tessera_mla_attend_nope_int4,",
-        "const T* k_host, const T* v_host",
-        "kv_row_tier(",
-        "void REDUCE_FORM(GQA_REDUCE_NAME)(",
-        "void REDUCE_FORM(MLA_REDUCE_NAME)(",
-        "MLA_FP8_MX8_DEF(tessera_mla_attend_fp8_v512,",
-        "MLA_FP8_MX8_DEF(tessera_mla_attend_nope_fp8_v512,",
-        "MLA_I4_MX8_DEF(tessera_mla_attend_nope_int4_32_v512,",
-        "tessera_indexer_fp8",
-        "tessera_indexer_mx8(",
-        "tessera_indexer_qt_mx8(",
-        "tessera_indexer_bf16",
-        "tessera_indexer_f32",
-    ] {
-        assert!(flat.contains(entry), "missing {entry}");
+    let entries = "\
+GQA_DEF(tessera_gqa_attend_fp8,|GQA_DEF(tessera_gqa_attend_bf16,|GQA_DEF(tessera_gqa_attend_f32,\
+|MLA_DEF(tessera_mla_attend_int4,|tessera_mla_attend_nope_int4,|const T* k_host, const T* v_host\
+|kv_row_tier(|void REDUCE_FORM(GQA_REDUCE_NAME)(|void REDUCE_FORM(MLA_REDUCE_NAME)(\
+|MLA_FP8_MX8_DEF(tessera_mla_attend_fp8_v512,|MLA_FP8_MX8_DEF(tessera_mla_attend_nope_fp8_v512,\
+|MLA_I4_MX8_DEF(tessera_mla_attend_nope_int4_32_v512,|tessera_indexer_fp8|tessera_indexer_mx8(\
+|tessera_indexer_qt_mx8(|tessera_indexer_bf16|tessera_indexer_f32";
+    for e in entries.split('|') {
+        assert!(flat.contains(e), "missing {e}");
     }
     let flat64 = super::mla64_source();
-    for entry in [
-        "MLA64_DEF(tessera_mla_attend_64_fp8,",
-        "MLA64_DEF(tessera_mla_attend_64_bf16,",
-        "MLA64_DEF(tessera_mla_attend_64_f32,",
-        "MLA64_DEF(tessera_mla_attend_64_int4,",
-    ] {
-        assert!(flat64.contains(entry), "missing {entry}");
+    for e in ["fp8,", "bf16,", "f32,", "int4,"] {
+        assert!(
+            flat64.contains(&format!("MLA64_DEF(tessera_mla_attend_64_{e}")),
+            "missing {e}"
+        );
     }
     assert!(super::stage::stage_text().contains("tessera_mla_stage("));
 }
 
 #[test]
 fn attend_bf16_io_defines() {
-    for (mla, heads, kv_heads, width) in [
-        (true, 32, 1, MLA_WIDTH as u64),
-        (false, 16, 4, GQA_WIDTH as u64),
-    ] {
-        let mut g = ring_graph(heads, kv_heads, width, mla);
-        g.entries[0].inputs[0].ty.dtype = DType::Bf16;
-        g.nodes[0].ty.dtype = DType::Bf16;
+    let chk = |mla: bool, h: u64, kvh: u64, w: usize| {
+        let mut g = ring_graph(h, kvh, w as u64, mla);
+        (g.entries[0].inputs[0].ty.dtype, g.nodes[0].ty.dtype) = (DType::Bf16, DType::Bf16);
         let dev = Device::default().pinned(Pins::default().kept(BF16_FORM).outputs(BF16_FORM));
-        let tree = ring_tree(&g, &dev, 1);
-        let check = if mla { check_mla } else { check_gqa };
-        let drafts = check(&tree, tree.outputs[0].0).unwrap().unwrap();
-        assert_eq!(drafts.len(), 2);
-        let (cuda_a, cuda_r) = (draft_cuda_text(&drafts[0]), draft_cuda_text(&drafts[1]));
-        assert!(drafts[0].kernel.accepts(0, BF16_FORM));
-        assert!(drafts[0].kernel.accepts(5, BF16_FORM));
-        assert!(cuda_a.contains("#define X_BF16 1"));
-        assert!(!cuda_a.contains("#define Y_BF16 1"));
-        assert!(cuda_r.contains("#define Y_BF16 1"));
-    }
+        let d = draft_out(
+            &ring_tree(&g, &dev, 1),
+            if mla { check_mla } else { check_gqa },
+        );
+        let (ca, cr) = (draft_cuda_text(&d[0]), draft_cuda_text(&d[1]));
+        assert_eq!(d.len(), 2);
+        assert!(d[0].kernel.accepts(0, BF16_FORM) && d[0].kernel.accepts(5, BF16_FORM));
+        assert!(ca.contains("#define X_BF16 1") && !ca.contains("#define Y_BF16 1"));
+        assert!(cr.contains("#define Y_BF16 1"));
+    };
+    chk(true, 32, 1, MLA_WIDTH);
+    chk(false, 16, 4, GQA_WIDTH);
 }
 
 #[test]
 fn reducer_override_storage() {
     use tessera_run::overrides::{Overrides, Pending};
-
     let dir = tessera_testkit::scratch(&format!("attend-reduce-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let files = Overrides::<()>::new(dir.clone(), Backend::Cuda);
     for mla in [true, false] {
-        let (rule, width) = if mla {
+        let (rule, w) = if mla {
             ("fast_mla_attend", MLA_WIDTH)
         } else {
             ("fast_gqa_attend", GQA_WIDTH)
         };
-        let g = ring_graph(16, 1, width as u64, mla);
+        let g = ring_graph(16, 1, w as u64, mla);
         let key = |form| {
-            let mut dev = Device::default().pinned(Pins::default().kept(BF16_FORM).outputs(form));
-            dev.knobs
-                .parse(&format!("{rule}:reduce_threads=256"))
-                .unwrap();
-            let tree = ring_tree(&g, &dev, 1);
-            let check = if mla { check_mla } else { check_gqa };
-            let drafts = check(&tree, tree.outputs[0].0).unwrap().unwrap();
-            let Source::Fixed { text, entry } = drafts[1].kernel.source() else {
-                panic!("expected fixed reducer");
+            let pins = Pins::default().kept(BF16_FORM).outputs(form);
+            let dev = with_knob(
+                Device::default().pinned(pins),
+                &format!("{rule}:reduce_threads=256"),
+            );
+            let d = draft_out(
+                &ring_tree(&g, &dev, 1),
+                if mla { check_mla } else { check_gqa },
+            );
+            let Source::Fixed { text, entry } = d[1].kernel.source() else {
+                panic!()
             };
             (entry, text[Backend::Cuda])
         };
-        let (f32_key, source) = key(F32_FORM);
-        let (bf16_key, _) = key(BF16_FORM);
-        assert_eq!(bf16_key, format!("bf16_{f32_key}"));
-        std::fs::write(files.path(f32_key), source).unwrap();
+        let ((f32_k, src), (bf16_k, _)) = (key(F32_FORM), key(BF16_FORM));
+        assert_eq!(bf16_k, format!("bf16_{f32_k}"));
+        std::fs::write(files.path(f32_k), src).unwrap();
         assert!(matches!(
-            files.scan(f32_key, false, String::new),
+            files.scan(f32_k, false, String::new),
             Some(Pending::Compile { .. })
         ));
-        assert!(files.scan(bf16_key, false, String::new).is_none());
-        std::fs::remove_file(files.path(f32_key)).unwrap();
+        assert!(files.scan(bf16_k, false, String::new).is_none());
+        std::fs::remove_file(files.path(f32_k)).unwrap();
     }
     std::fs::remove_dir(dir).unwrap();
 }
@@ -539,83 +459,55 @@ fn reducer_override_storage() {
 fn double_rows_in(g: &mut Graph) {
     use tessera_graph::DimExpr;
     let two = DimExpr::Mul(Box::new(Rows.into()), Box::new(2.into()));
-    let it = g.entries[0]
-        .inputs
-        .iter_mut()
-        .map(|p| &mut p.ty.shape.0)
-        .chain(g.nodes.iter_mut().map(|n| &mut n.ty.shape.0));
-    for s in it {
-        for d in s {
-            if *d == DimExpr::Dim(Rows) {
-                *d = two.clone();
-            }
+    let it = g.entries[0].inputs.iter_mut().map(|p| &mut p.ty.shape.0);
+    for d in it
+        .chain(g.nodes.iter_mut().map(|n| &mut n.ty.shape.0))
+        .flatten()
+    {
+        if *d == DimExpr::Dim(Rows) {
+            *d = two.clone();
         }
     }
 }
 
-fn draft_cuda_text(d: &Draft) -> &'static str {
-    match d.kernel.source() {
-        Source::Fixed { text, .. } => text[Backend::Cuda],
-        Source::Made(_) => "",
-    }
-}
-
 fn check_stage_knobs() {
-    use super::stage::STAGE_KERNEL;
     use super::stage_test::{cuda_dev, paged_tree, sparse_mla};
-    type Check = fn(&Tree, T) -> Option<Result<Vec<Draft>, String>>;
-
     assert!(tessera_lower::knob_faults().is_empty());
     assert_eq!(
-        tessera_registry::module::bare_bounds(STAGE_KERNEL, Backend::Cuda),
+        tessera_registry::module::bare_bounds(super::stage::STAGE_KERNEL, Backend::Cuda),
         0
     );
     let (sg, sdev) = (sparse_mla(64, 2048), cuda_dev());
+    let has6 = |d: &[Draft]| draft_cuda_text(&d[0]).starts_with("#define MLA_STAGE_MIN_BLOCKS 6\n");
     for (rule, check) in [
         ("fast_mla_attend", check_mla as Check),
         ("fast_mla_attend_64", check_mla64 as Check),
     ] {
         for bad in [0, 7] {
-            assert!(
-                sdev.clone()
-                    .knobs
-                    .parse(&format!("{rule}:host_stage_min_blocks={bad}"))
-                    .is_err()
-            );
+            let s = format!("{rule}:host_stage_min_blocks={bad}");
+            assert!(sdev.clone().knobs.parse(&s).is_err());
         }
-        let t_def = paged_tree(&sg, &sdev, 64);
-        let d_def = check(&t_def, t_def.outputs[0].0).unwrap().unwrap();
-        let mut ovr = sdev.clone();
-        ovr.knobs
-            .parse(&format!("{rule}:host_stage_min_blocks=6"))
-            .unwrap();
-        let t_ovr = paged_tree(&sg, &ovr, 64);
-        let d_ovr = check(&t_ovr, t_ovr.outputs[0].0).unwrap().unwrap();
+        let d_def = draft_out(&paged_tree(&sg, &sdev, 64), check);
+        let ovr = with_knob(sdev.clone(), &format!("{rule}:host_stage_min_blocks=6"));
+        let d_ovr = draft_out(&paged_tree(&sg, &ovr, 64), check);
         assert!(!draft_cuda_text(&d_def[0]).starts_with("#define MLA_STAGE_MIN_BLOCKS"));
-        assert!(draft_cuda_text(&d_ovr[0]).starts_with("#define MLA_STAGE_MIN_BLOCKS 6\n"));
+        assert!(has6(&d_ovr));
         assert_ne!(d_def[0].kernel.load_key(), d_ovr[0].kernel.load_key());
     }
     let mut sg2 = sparse_mla(64, 2048);
     double_rows_in(&mut sg2);
-    for (scope, hit) in [(16, true), (32, false)] {
-        let mut d = sdev.clone();
-        d.knobs
-            .parse(&format!(
-                "fast_mla_attend_64:host_stage_min_blocks=6,rows={scope}..{scope}"
-            ))
-            .unwrap();
-        let t = paged_tree(&sg2, &d, 16);
-        let drafts = check_mla64(&t, t.outputs[0].0).unwrap().unwrap();
+    for (sc, hit) in [(16, true), (32, false)] {
+        let s = format!("fast_mla_attend_64:host_stage_min_blocks=6,rows={sc}..{sc}");
+        let d = with_knob(sdev.clone(), &s);
         assert_eq!(
-            draft_cuda_text(&drafts[0]).starts_with("#define MLA_STAGE_MIN_BLOCKS 6\n"),
+            has6(&draft_out(&paged_tree(&sg2, &d, 16), check_mla64)),
             hit
         );
     }
 }
 
 fn check_attend_scoping() {
-    type Check = fn(&Tree, T) -> Option<Result<Vec<Draft>, String>>;
-    let base = Device::default().pinned(Pins::default().kept(FP8_FORM));
+    let base = kept_dev(FP8_FORM);
     let mut g_mla = ring_graph(64, 1, MLA_WIDTH as u64, true);
     let mut g_gqa = ring_graph(16, 4, GQA_WIDTH as u64, false);
     let mut g_idx = indexer_graph();
@@ -623,44 +515,21 @@ fn check_attend_scoping() {
         g.dims[1] = Dim::bounded(Rows, 64);
         double_rows_in(g);
     }
-    for (g, check, spec, needle) in [
-        (
-            &g_mla,
-            check_mla as Check,
-            "fast_mla_attend:min_blocks=3",
-            "#define MLA_MIN_BLOCKS 3\n",
-        ),
-        (
-            &g_mla,
-            check_mla64 as Check,
-            "fast_mla_attend_64:min_blocks=2",
-            "#define MLA64_MIN_BLOCKS 2\n",
-        ),
-        (
-            &g_gqa,
-            check_gqa as Check,
-            "fast_gqa_attend:min_blocks=3",
-            "#define GQA_MIN_BLOCKS 3\n",
-        ),
-        (
-            &g_idx,
-            check_indexer as Check,
-            "fast_indexer:qt_min_blocks=3",
-            "#define IDX_QT_MIN_BLOCKS 3\n",
-        ),
-    ] {
-        for (scope, hit) in [(2, true), (4, false)] {
-            let mut d = base.clone();
-            d.knobs
-                .parse(&format!("{spec},rows={scope}..{scope}"))
-                .unwrap();
-            let t = ring_tree(g, &d, 2);
-            let drafts = check(&t, t.outputs[0].0).unwrap().unwrap();
-            assert_eq!(
-                draft_cuda_text(&drafts[0]).starts_with(needle),
-                hit,
-                "{spec} scope={scope}"
-            );
+    let gs = [&g_mla, &g_mla, &g_gqa, &g_idx];
+    let cs: [Check; 4] = [check_mla, check_mla64, check_gqa, check_indexer];
+    let sp = [
+        "mla_attend:min_blocks=3",
+        "mla_attend_64:min_blocks=2",
+        "gqa_attend:min_blocks=3",
+        "indexer:qt_min_blocks=3",
+    ];
+    let (mc, mv) = (["MLA", "MLA64", "GQA", "IDX_QT"], [3, 2, 3, 3]);
+    for i in 0..4 {
+        let needle = format!("#define {}_MIN_BLOCKS {}\n", mc[i], mv[i]);
+        for (sc, hit) in [(2, true), (4, false)] {
+            let d = with_knob(base.clone(), &format!("fast_{},rows={sc}..{sc}", sp[i]));
+            let txt = draft_cuda_text(&draft_out(&ring_tree(gs[i], &d, 2), cs[i])[0]);
+            assert_eq!(txt.starts_with(&needle), hit, "{} s={sc}", sp[i]);
         }
     }
 }
@@ -675,50 +544,30 @@ fn plan_rows_scoping() {
 fn sm121_mla_wave_splits() {
     let mut g = ring_graph(16, 1, MLA_WIDTH as u64, true);
     g.dims[1] = Dim::bounded(Rows, 256);
-    let mut sm121 = Device::default().pinned(Pins::default().kept(BF16_FORM));
-    sm121.platform.arch = "sm_121".into();
-    let mut sm120 = sm121.clone();
-    sm120.platform.arch = "sm_120".into();
-    // ring_graph has Mask::Back(511) (window = 512).
-    for (rows, want_121, want_120) in [
-        (1, 24, 16),
-        (2, 12, 16),
-        (4, 6, 16),
-        (8, 4, 16),
-        (16, 3, 8),
-        (64, 3, 4),
-        (256, 1, 1),
-    ] {
-        let t1 = ring_tree(&g, &sm121, rows);
-        let d1 = check_mla(&t1, t1.outputs[0].0).unwrap().unwrap();
-        assert_eq!(
-            d1[0].kernel.sizes().last(),
-            Some(&want_121),
-            "sm_121 rows={rows}"
-        );
-        let t0 = ring_tree(&g, &sm120, rows);
-        let d0 = check_mla(&t0, t0.outputs[0].0).unwrap().unwrap();
-        assert_eq!(
-            d0[0].kernel.sizes().last(),
-            Some(&want_120),
-            "sm_120 rows={rows}"
-        );
+    let (mut sm121, mut sm120) = (kept_dev(BF16_FORM), kept_dev(BF16_FORM));
+    (sm121.platform.arch, sm120.platform.arch) = ("sm_121".into(), "sm_120".into());
+    let sp = |d, r| {
+        *draft_out(&ring_tree(&g, d, r), check_mla)[0]
+            .kernel
+            .sizes()
+            .last()
+            .unwrap()
+    };
+    let (rs, w1, w0) = (
+        [1, 2, 4, 8, 16, 64, 256],
+        [24, 12, 6, 4, 3, 3, 1],
+        [16, 16, 16, 16, 8, 4, 1],
+    );
+    for i in 0..rs.len() {
+        assert_eq!((sp(&sm121, rs[i]), sp(&sm120, rs[i])), (w1[i], w0[i]));
     }
-    for (groups, seen, want) in [
-        (1, 2048, 24),
-        (2, 2048, 16),
-        (4, 2048, 12),
-        (8, 2048, 12),
-        (16, 2048, 6),
-        (32, 2048, 3),
-        (48, 2048, 2),
-        (64, 2048, 3),
-        (128, 2048, 3),
-        (256, 2048, 1),
-        (2, 8192, 24),
-        (4, 8192, 24),
-    ] {
-        assert_eq!(tune::wave_splits(groups, seen, 96, 24, 128), want);
+    let gs = [1, 2, 4, 8, 16, 32, 48, 64, 128, 256, 2, 4];
+    let ws = [24, 16, 12, 12, 6, 3, 2, 3, 3, 1, 24, 24];
+    for i in 0..gs.len() {
+        assert_eq!(
+            tune::wave_splits(gs[i], if i < 10 { 2048 } else { 8192 }, 96, 24, 128),
+            ws[i]
+        );
     }
 }
 
@@ -726,38 +575,29 @@ fn sm121_mla_wave_splits() {
 fn sm121_indexer_qt_plan() {
     let g = indexer_graph();
     let dev_for = |arch: &str, form| {
-        let mut d = Device::default().pinned(Pins::default().kept(form));
+        let mut d = kept_dev(form);
         d.platform.arch = arch.into();
         d
     };
-    for (arch, form, needle) in [
-        ("sm_121", BF16_FORM, "tessera_indexer_qt_bf16"),
-        ("sm_121", FP8_FORM, "tessera_indexer_mx8"),
-        ("sm_120", BF16_FORM, "tessera_indexer_bf16"),
-    ] {
-        let d = dev_for(arch, form);
-        let t = ring_tree(&g, &d, 1);
-        let drafts = check_indexer(&t, t.outputs[0].0).unwrap().unwrap();
-        let entry = drafts[0].kernel.source().entry().to_string();
-        assert_eq!(entry, needle, "{arch} {}", form.name());
-    }
-    let d121 = dev_for("sm_121", BF16_FORM);
-    let t = ring_tree(&g, &d121, 1);
-    let tune = tune::indexer(&t, 1);
-    for (rows, ctx, want) in [
-        (1, 2048, 64),
-        (1, 8192, 128),
-        (1, 32768, 384),
-        (8, 8192, 192),
-        (8, 32768, 704),
-        (16, 8192, 192),
-        (64, 8192, 704),
-        (128, 8192, 704),
-        (512, 2048, 512),
-        (2048, 8192, 1024),
-        (2048, 32768, 2048),
-    ] {
-        assert_eq!(tune::indexer_qt_tile(rows, ctx, tune), want);
+    let chk = |a: &str, f: &'static dyn Load, want: &str| {
+        assert_eq!(
+            draft_out(&ring_tree(&g, &dev_for(a, f), 1), check_indexer)[0]
+                .kernel
+                .source()
+                .entry(),
+            want
+        );
+    };
+    chk("sm_121", BF16_FORM, "tessera_indexer_qt_bf16");
+    chk("sm_121", FP8_FORM, "tessera_indexer_mx8");
+    chk("sm_120", BF16_FORM, "tessera_indexer_bf16");
+    let t_sm = ring_tree(&g, &dev_for("sm_121", BF16_FORM), 1);
+    let tune = tune::indexer(&t_sm, 1);
+    let rs = [1, 1, 1, 8, 8, 16, 64, 128, 512, 2048, 2048];
+    let cs = [2, 8, 32, 8, 32, 8, 8, 8, 2, 8, 32];
+    let ws = [64, 128, 384, 192, 704, 192, 704, 704, 512, 1024, 2048];
+    for i in 0..rs.len() {
+        assert_eq!(tune::indexer_qt_tile(rs[i], cs[i] * 1024, tune), ws[i]);
     }
 }
 
@@ -765,20 +605,14 @@ fn sm121_indexer_qt_plan() {
 fn mla_nope_matches() {
     let mut g = ring_graph(32, 1, MLA_LATENT as u64, true);
     g.dims[1] = Dim::bounded(Rows, 64);
-    for (form, fp8_q, rows, want) in [
-        (FP8_FORM, false, 4, "tessera_mla_attend_nope_fp8"),
-        (FP8_FORM, true, 4, "tessera_mla_attend_nope_fp8_v512"),
-        (BF16_FORM, false, 4, "tessera_mla_attend_nope_bf16"),
-        (F32_FORM, false, 4, "tessera_mla_attend_nope_f32"),
-        (INT4_FORM, false, 4, "tessera_mla_attend_nope_int4"),
-        (INT4_FORM, true, 16, MLA_NOPE_I4_32_ENTRY),
-    ] {
-        let mut dev = Device::default().pinned(Pins::default().kept(form));
-        if fp8_q {
-            dev.knobs.parse("fast_mla_attend:fp8_q=1").unwrap();
-        }
-        let t = ring_tree(&g, &dev, rows);
-        let at = if form.name() == "int4" {
+    let chk = |f: &'static dyn Load, q: bool, r: u64, w: &str| {
+        let dev = if q {
+            with_knob(kept_dev(f), "fast_mla_attend:fp8_q=1")
+        } else {
+            kept_dev(f)
+        };
+        let t = ring_tree(&g, &dev, r);
+        let at = if f.name() == "int4" {
             t.node(t.outputs[0].0).args[0]
         } else {
             t.outputs[0].0
@@ -786,9 +620,9 @@ fn mla_nope_matches() {
         let d = check_mla(&t, at).unwrap().unwrap();
         assert_eq!(
             (d[0].kernel.name(), d[0].kernel.source().entry()),
-            ("fast_mla_attend", want)
+            ("fast_mla_attend", w)
         );
-        if want == MLA_NOPE_I4_32_ENTRY {
+        if w == MLA_NOPE_I4_32_ENTRY {
             let fb = check_mla_fallback(&t, at).unwrap().unwrap();
             assert_eq!(
                 fb[0].kernel.source().entry(),
@@ -796,43 +630,37 @@ fn mla_nope_matches() {
             );
             assert!(d[0].kernel.needs().mxfp8_tile && !fb[0].kernel.needs().mxfp8_tile);
         }
-    }
+    };
+    chk(FP8_FORM, false, 4, "tessera_mla_attend_nope_fp8");
+    chk(FP8_FORM, true, 4, "tessera_mla_attend_nope_fp8_v512");
+    chk(BF16_FORM, false, 4, "tessera_mla_attend_nope_bf16");
+    chk(F32_FORM, false, 4, "tessera_mla_attend_nope_f32");
+    chk(INT4_FORM, false, 4, "tessera_mla_attend_nope_int4");
+    chk(INT4_FORM, true, 16, MLA_NOPE_I4_32_ENTRY);
     let g16 = ring_graph(16, 1, MLA_LATENT as u64, true);
-    let t16 = ring_tree(
-        &g16,
-        &Device::default().pinned(Pins::default().kept(FP8_FORM)),
-        4,
-    );
     assert_eq!(
-        check_mla(&t16, t16.outputs[0].0).unwrap().unwrap()[0]
-            .kernel
-            .source()
-            .entry(),
+        entry_of(&ring_tree(&g16, &kept_dev(FP8_FORM), 4), check_mla),
         "tessera_mla_attend_nope_fp8"
     );
 }
 
 #[test]
 fn mla64_multi_row_plan() {
-    let dev = Device::default().pinned(Pins::default().kept(BF16_FORM));
-    for (heads, mr) in [(16u64, 4usize), (32, 2)] {
-        let mut g = ring_graph(heads, 1, MLA_WIDTH as u64, true);
+    let dev = kept_dev(BF16_FORM);
+    for (h, mr) in [(16u64, 4usize), (32, 2)] {
+        let mut g = ring_graph(h, 1, MLA_WIDTH as u64, true);
         g.dims[1] = Dim::bounded(Rows, 256);
-        let t_lo = ring_tree(&g, &dev, 64);
-        assert!(check_mla64(&t_lo, t_lo.outputs[0].0).unwrap().is_err());
-        let t_hi = ring_tree(&g, &dev, 128);
-        let d = check_mla64(&t_hi, t_hi.outputs[0].0).unwrap().unwrap();
+        let lo = ring_tree(&g, &dev, 64);
+        assert!(check_mla64(&lo, lo.outputs[0].0).unwrap().is_err());
+        let d = draft_out(&ring_tree(&g, &dev, 128), check_mla64);
         assert_eq!(d[0].kernel.needs().dynamic_shared, MLA64_MR_SMEM);
         assert!(draft_cuda_text(&d[0]).contains(&format!("#define MLA64_MULTI_ROW {mr}\n")));
     }
-    let mut ovr = dev.clone();
-    ovr.knobs
-        .parse("fast_mla_attend_64:multirow_min_rows=16")
-        .unwrap();
+    let ovr = with_knob(dev, "fast_mla_attend_64:multirow_min_rows=16");
     let mut g16 = ring_graph(16, 1, MLA_WIDTH as u64, true);
     g16.dims[1] = Dim::bounded(Rows, 64);
-    let t_ovr = ring_tree(&g16, &ovr, 16);
-    assert!(check_mla64(&t_ovr, t_ovr.outputs[0].0).unwrap().is_ok());
+    let t = ring_tree(&g16, &ovr, 16);
+    assert!(check_mla64(&t, t.outputs[0].0).unwrap().is_ok());
     let sg = super::stage_test::sparse_mla(16, 2048);
     let ts = super::stage_test::paged_tree(&sg, &ovr, 128);
     assert!(check_mla64(&ts, ts.outputs[0].0).unwrap().is_err());
@@ -840,20 +668,47 @@ fn mla64_multi_row_plan() {
 
 #[test]
 fn mla64_kv3_plan() {
-    let mut sg = super::stage_test::sparse_mla(64, 2048);
-    let dev_bf16 = Device::default().pinned(Pins::default().kept(BF16_FORM));
-    let t576 = super::stage_test::paged_tree(&sg, &dev_bf16, 4);
-    let d576 = check_mla64(&t576, t576.outputs[0].0).unwrap().unwrap();
-    assert_eq!(d576[0].kernel.needs().dynamic_shared, MLA64_SMEM);
-    assert!(!draft_cuda_text(&d576[0]).contains("#define MLA64_KV3 1\n"));
+    use super::stage_test::{paged_tree, sparse_mla};
+    let mut sg = sparse_mla(64, 2048);
+    let chk = |sg: &Graph, f: &'static dyn Load, smem: usize, kv3: bool| {
+        let d = draft_out(&paged_tree(sg, &kept_dev(f), 4), check_mla64);
+        assert_eq!(d[0].kernel.needs().dynamic_shared, smem);
+        assert_eq!(
+            draft_cuda_text(&d[0]).contains("#define MLA64_KV3 1\n"),
+            kv3
+        );
+    };
+    chk(&sg, BF16_FORM, MLA64_SMEM, false);
     sg.dims[5] = Dim::fixed(HeadDim, MLA_LATENT as u64);
-    let t512 = super::stage_test::paged_tree(&sg, &dev_bf16, 4);
-    let d512 = check_mla64(&t512, t512.outputs[0].0).unwrap().unwrap();
-    assert_eq!(d512[0].kernel.needs().dynamic_shared, MLA64_KV3_SMEM);
-    assert!(draft_cuda_text(&d512[0]).contains("#define MLA64_KV3 1\n"));
-    let dev_fp8 = Device::default().pinned(Pins::default().kept(FP8_FORM));
-    let tfp8 = super::stage_test::paged_tree(&sg, &dev_fp8, 4);
-    let dfp8 = check_mla64(&tfp8, tfp8.outputs[0].0).unwrap().unwrap();
-    assert_eq!(dfp8[0].kernel.needs().dynamic_shared, MLA64_SMEM);
-    assert!(!draft_cuda_text(&dfp8[0]).contains("#define MLA64_KV3 1\n"));
+    chk(&sg, BF16_FORM, MLA64_KV3_SMEM, true);
+    chk(&sg, FP8_FORM, MLA64_SMEM, false);
+}
+
+#[test]
+fn mla_wht128_fused() {
+    let chk = |w: usize, r: u64, sp: usize, fq: bool| {
+        let mut g = ring_graph(32, 1, w as u64, true);
+        g.dims[1] = Dim::bounded(Rows, 64);
+        if w == MLA_WIDTH {
+            slice_latent(&mut g);
+        }
+        let mut dev = with_knob(kept_dev(INT4_FORM), &format!("fast_mla_attend:splits={sp}"));
+        if fq {
+            dev = with_knob(dev, "fast_mla_attend:fp8_q=1");
+        }
+        let d = draft_out(&ring_tree(&g, &dev, r), check_mla);
+        assert_eq!(d.len(), if sp == 1 { 1 } else { 2 });
+        let ta = draft_cuda_text(&d[0]);
+        assert!(ta.contains("#define MLA_ROT_Q 1"));
+        assert_eq!(ta.contains("#define MLA_ROT_OUT 1"), sp == 1);
+        if sp > 1 {
+            assert!(draft_cuda_text(&d[1]).contains("#define MLA_ROT_OUT 1"));
+        }
+    };
+    chk(MLA_WIDTH, 4, 1, false);
+    chk(MLA_WIDTH, 4, 2, false);
+    chk(MLA_WIDTH, 16, 1, true);
+    chk(MLA_LATENT, 4, 1, false);
+    chk(MLA_LATENT, 4, 2, false);
+    chk(MLA_LATENT, 16, 1, true);
 }

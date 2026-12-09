@@ -325,8 +325,14 @@ static __device__ __forceinline__ void mla_attend_body(const mla_args& a, mla_sm
     if (a.splits > 1u && tid < 16u && sm.m[tid] > attn_neg_inf()) sm.m[tid] *= LN2;
     if (a.splits > 1u) prim::block_sync();
     u32 nh = (h0 + 16u <= a.heads) ? 16u : (a.heads - h0);
-    attn_store_partials<NT, OUT_W, OUT_STRIDE>(a.part, o, sm.m, sm.l, row, a.heads, h0, nh, split, a.splits,
-                                               d_base, g, t, tid);
+#if defined(MLA_ROT_OUT)
+    static_assert(OUT_W == 512u, "MLA_ROT_OUT requires OUT_W == 512");
+    if (a.splits == 1u) {
+        mma::wht_o2_store(reinterpret_cast<float*>(sm.kv), a.part, o, sm.l, row, a.heads, h0, nh, d_base, g, t, tid);
+        return;
+    }
+#endif
+    attn_store_partials<NT, OUT_W, OUT_STRIDE>(a.part, o, sm.m, sm.l, row, a.heads, h0, nh, split, a.splits, d_base, g, t, tid);
 }
 
 #define MLA_PARAMS(T) \
@@ -336,16 +342,16 @@ static __device__ __forceinline__ void mla_attend_body(const mla_args& a, mla_sm
     u32 page_shift, u32 has_sinks, const T* kv_host, const u32* stage, u32 stage_ids_off, \
     u32 stage_kv_off MLA_EXTRA_PARAMS
 
-#define MLA_DEF(NAME, NAME512, NOPE, T, FMT) \
+#define MLA_ENTRY(NAME, T, FMT, ...) \
     extern "C" __global__ __launch_bounds__(MLA_THREADS, MLA_MIN_BLOCKS) void NAME(MLA_PARAMS(T)) { \
-        __shared__ mla_smem sm; mla_attend_body<FMT, 576u>(MLA_PACK_ARGS, sm); \
-    } \
-    extern "C" __global__ __launch_bounds__(MLA_THREADS, MLA_MIN_BLOCKS) void NAME512(MLA_PARAMS(T)) { \
-        __shared__ mla_smem sm; mla_attend_body<FMT, 512u>(MLA_PACK_ARGS, sm); \
-    } \
-    extern "C" __global__ __launch_bounds__(MLA_THREADS, MLA_MIN_BLOCKS) void NOPE(MLA_PARAMS(T)) { \
-        __shared__ mla_smem sm; mla_attend_body<FMT, 512u, 512u>(MLA_PACK_ARGS, sm); \
-    }
+        __shared__ mla_smem sm; mla_attend_body<FMT, __VA_ARGS__>(MLA_PACK_ARGS, sm); }
+#if defined(MLA_ROT_OUT)
+#define MLA_DEF576(NAME, T, FMT)
+#else
+#define MLA_DEF576(NAME, T, FMT) MLA_ENTRY(NAME, T, FMT, 576u)
+#endif
+#define MLA_DEF(NAME, NAME512, NOPE, T, FMT) \
+    MLA_DEF576(NAME, T, FMT) MLA_ENTRY(NAME512, T, FMT, 512u) MLA_ENTRY(NOPE, T, FMT, 512u, 512u)
 
 MLA_DEF(tessera_mla_attend_fp8, tessera_mla_attend_512_fp8, tessera_mla_attend_nope_fp8, u8, 0u)
 MLA_DEF(tessera_mla_attend_bf16, tessera_mla_attend_512_bf16, tessera_mla_attend_nope_bf16, u16, 1u)
@@ -509,6 +515,28 @@ static __device__ __forceinline__ void mla_mx8_body(const mla_args& a, mla_mx8_s
     u64 r_off = u64(row) * a.q_rope_rs + u64(h0 + g) * a.q_rope_hs + a.q_rope_off;
     const mma::x_t* qr0 = ok0 ? (a.q_rope + r_off) : nullptr;
     const mma::x_t* qr8 = ok8 ? (a.q_rope + r_off + u64(8u) * a.q_rope_hs) : nullptr;
+#if defined(MLA_ROT_Q)
+    auto pack_mx = [&](u32 s, float4 a0, float4 b0, u32 c0, u32 c1, bool pick) {
+        float inv; u32 sc = mla_max4_scale(a0, b0, inv);
+        if (pick) q_sa[s] = sc;
+        qa[s][c0] = mla_pack4_fp8(a0, inv); qa[s][c1] = mla_pack4_fp8(b0, inv);
+    };
+    auto load_mx = [&](bool ok, const mma::x_t* qp, u32 c0, u32 c1, bool pick) {
+        float v[8][4]; mma::wht_q4_load(ok, qp, wl, t, v);
+#pragma unroll
+        for (u32 s = 0u; s < 4u; s++) {
+            pack_mx(s, make_float4(v[s * 2u][0], v[s * 2u][1], v[s * 2u][2], v[s * 2u][3]),
+                    make_float4(v[s * 2u + 1u][0], v[s * 2u + 1u][1], v[s * 2u + 1u][2], v[s * 2u + 1u][3]), c0, c1, pick);
+        }
+    };
+    load_mx(ok0, q0, 0u, 2u, (lane & 1u) == 0u); load_mx(ok8, q8, 1u, 3u, (lane & 1u) != 0u);
+    if constexpr (K_DIM > 512u) {
+        float4 z = make_float4(0.f, 0.f, 0.f, 0.f), a0 = z, b0 = z, a1 = z, b1 = z; u32 off = wl * 32u + (t << 2);
+        if (wl < 2u && ok0) { a0 = mma::load_x4(qr0 + off); b0 = mma::load_x4(qr0 + off + 16u); }
+        if (wl < 2u && ok8) { a1 = mma::load_x4(qr8 + off); b1 = mma::load_x4(qr8 + off + 16u); }
+        pack_mx(4u, a0, b0, 0u, 2u, (lane & 1u) == 0u); pack_mx(4u, a1, b1, 1u, 3u, (lane & 1u) != 0u);
+    }
+#else
 #pragma unroll
     for (u32 s = 0u; s < Q_STEPS; s++) {
         u32 step = wl * Q_STEPS + s, k0 = step * 32u + (t << 2u);
@@ -525,6 +553,7 @@ static __device__ __forceinline__ void mla_mx8_body(const mla_args& a, mla_mx8_s
         qa[s][0] = mla_pack4_fp8(a0, inv0); qa[s][1] = mla_pack4_fp8(a1, inv1);
         qa[s][2] = mla_pack4_fp8(b0, inv0); qa[s][3] = mla_pack4_fp8(b1, inv1);
     }
+#endif
     float o[8][4] = {};
     u32 tk = tid >> 3u, r16 = tid >> 4u, l16 = tid & 15u, vrow = lane;
     u32 krow = wg * 16u + ((lane >> 4u) << 3u) + (lane & 7u), kcol = ((lane >> 3u) & 1u) << 4u;
@@ -575,8 +604,13 @@ static __device__ __forceinline__ void mla_mx8_body(const mla_args& a, mla_mx8_s
             float s0[4] = {}, s1[4] = {};
 #pragma unroll
             for (u32 s = 0u; s < Q_STEPS; s++) {
+#if defined(MLA_ROT_Q)
+                if constexpr (K_DIM > 512u) if (s == 4u && wl >= 2u) continue;
+                u32 k0 = (s < 4u) ? ((wl * 4u + s) << 5u) : (512u + (wl << 5u));
+#else
                 u32 k0 = (wl * Q_STEPS + s) << 5u;
-                if constexpr (K_DIM > 512u) { if (k0 >= K_DIM) continue; }
+                if constexpr (K_DIM > 512u) if (k0 >= K_DIM) continue;
+#endif
                 u32 kb[4];
                 const u8* kp = (K_DIM == 512u || k0 < 512u) ? mla_nope_at(sm, b, krow, k0 + kcol)
                                                             : &sm.rope[b][krow][k0 - 512u + kcol];
@@ -656,6 +690,9 @@ static __device__ __forceinline__ void mla_mx8_body(const mla_args& a, mla_mx8_s
         if (next) prim::block_sync();
         if constexpr (NBUF == 2u) b ^= 1u;
     }
+#if defined(MLA_ROT_OUT)
+    if (a.splits == 1u) { mma::wht_o4_store<HG, NTH>(reinterpret_cast<float*>(sm.nope), a.part, o, sm.l, row, a.heads, win.h0, hg, d_base, g, t, tid); return; }
+#endif
 #pragma unroll
     for (u32 hi = 0u; hi < 2u; hi++) {
         u32 head = g + (hi << 3u);
@@ -736,7 +773,11 @@ extern "C" __global__ __launch_bounds__(MLA_REDUCE_THREADS, MLA_REDUCE_MIN_BLOCK
         u32 d4 = t4 << 2;
         MLA_SPLIT_LOOP
         for (u32 s = 0u; s < splits; s++) if (s_w[s] > 0.0f) attn_fma4(sum, base + u64(s) * stride + d4, s_w[s]);
-        mma::store_y4(out + u64(list) * out_w + d4, make_float4(sum.x * inv, sum.y * inv, sum.z * inv, sum.w * inv));
+        float v[4] = {sum.x * inv, sum.y * inv, sum.z * inv, sum.w * inv};
+#if defined(MLA_ROT_OUT)
+        mma::wht128_red(v);
+#endif
+        mma::store_y4(out + u64(list) * out_w + d4, make_float4(v[0], v[1], v[2], v[3]));
     }
 }
 

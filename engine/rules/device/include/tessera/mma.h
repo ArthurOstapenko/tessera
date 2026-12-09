@@ -742,6 +742,198 @@ TESSERA_FN void store_y(y_t* p, u64 idx, float v) { store_e(p, idx, v); }
 TESSERA_FN void store_y2(y_t* p, float v0, float v1) { store_e2(p, v0, v1); }
 TESSERA_FN void store_y4(y_t* p, float4 v) { store_e4(p, v); }
 
+#if defined(TESSERA_CUDA)
+TESSERA_FN float wht_shfl4(float x, u32 t) {
+    float s1 = (t & 1u) ? -1.0f : 1.0f, s2 = (t & 2u) ? -1.0f : 1.0f;
+    x = __shfl_xor_sync(0xFFFFFFFFu, x, 1u) + s1 * x;
+    return __shfl_xor_sync(0xFFFFFFFFu, x, 2u) + s2 * x;
+}
+
+template <u32 STEP, u32 N, u32 P>
+TESSERA_FN void wht_pass(float v[N][P]) {
+#pragma unroll
+    for (u32 i = 0u; i < N; i += (STEP << 1u)) {
+#pragma unroll
+        for (u32 j = 0u; j < STEP; j++) {
+#pragma unroll
+            for (u32 p = 0u; p < P; p++) {
+                float a = v[i + j][p], b = v[i + j + STEP][p];
+                v[i + j][p] = a + b;
+                v[i + j + STEP][p] = a - b;
+            }
+        }
+    }
+}
+
+template <u32 N, u32 P>
+TESSERA_FN void wht_radix(float v[N][P], float sc) {
+    static_assert(N <= 16u && (N & (N - 1u)) == 0u, "wht_radix requires power-of-two N <= 16");
+    if constexpr (N >= 2u) wht_pass<1u, N, P>(v);
+    if constexpr (N >= 4u) wht_pass<2u, N, P>(v);
+    if constexpr (N >= 8u) wht_pass<4u, N, P>(v);
+    if constexpr (N >= 16u) wht_pass<8u, N, P>(v);
+#pragma unroll
+    for (u32 u = 0u; u < N; u++) {
+#pragma unroll
+        for (u32 p = 0u; p < P; p++) v[u][p] *= sc;
+    }
+}
+
+// 128-point WHT across four lanes, 16 pairs each.
+TESSERA_FN void wht128_q2(float v[16][2], u32 t) {
+#pragma unroll
+    for (u32 u = 0u; u < 16u; u++) {
+        float a = v[u][0], b = v[u][1];
+        v[u][0] = wht_shfl4(a + b, t);
+        v[u][1] = wht_shfl4(a - b, t);
+    }
+    wht_radix<16u, 2u>(v, 0.08838834764831845f);
+}
+
+TESSERA_FN void wht_q2_load(bool ok, const x_t* qp, u32 wl, u32 t, float v[16][2]) {
+#pragma unroll
+    for (u32 u = 0u; u < 16u; u++) {
+        float2 f = ok ? load_x2(qp + wl * 128u + u * 8u + (t << 1)) : make_float2(0.f, 0.f);
+        v[u][0] = f.x; v[u][1] = f.y;
+    }
+    wht128_q2(v, t);
+}
+
+// 128-point WHT across four lanes, eight quads each.
+TESSERA_FN void wht128_q4(float v[8][4], u32 t) {
+#pragma unroll
+    for (u32 u = 0u; u < 8u; u++) {
+        float a0 = v[u][0] + v[u][1], a1 = v[u][0] - v[u][1];
+        float a2 = v[u][2] + v[u][3], a3 = v[u][2] - v[u][3];
+        v[u][0] = wht_shfl4(a0 + a2, t); v[u][1] = wht_shfl4(a1 + a3, t);
+        v[u][2] = wht_shfl4(a0 - a2, t); v[u][3] = wht_shfl4(a1 - a3, t);
+    }
+    wht_radix<8u, 4u>(v, 0.08838834764831845f);
+}
+
+TESSERA_FN void wht_q4_load(bool ok, const x_t* qp, u32 wl, u32 t, float v[8][4]) {
+#pragma unroll
+    for (u32 u = 0u; u < 8u; u++) {
+        float4 f = ok ? load_x4(qp + wl * 128u + u * 16u + (t << 2)) : make_float4(0.f, 0.f, 0.f, 0.f);
+        v[u][0] = f.x; v[u][1] = f.y; v[u][2] = f.z; v[u][3] = f.w;
+    }
+    wht128_q4(v, t);
+}
+
+// 64-point WHT across four lanes, eight pairs each.
+TESSERA_FN void wht64_o2(float v[8][2], u32 t, float sc) {
+#pragma unroll
+    for (u32 u = 0u; u < 8u; u++) {
+        float a = v[u][0], b = v[u][1];
+        v[u][0] = wht_shfl4(a + b, t);
+        v[u][1] = wht_shfl4(a - b, t);
+    }
+    wht_radix<8u, 2u>(v, sc * 0.08838834764831845f);
+}
+
+// 64-point WHT across four lanes, four quads each.
+TESSERA_FN void wht64_o4(float v[4][4], u32 t, float sc) {
+#pragma unroll
+    for (u32 u = 0u; u < 4u; u++) {
+        float a0 = v[u][0] + v[u][1], a1 = v[u][0] - v[u][1];
+        float a2 = v[u][2] + v[u][3], a3 = v[u][2] - v[u][3];
+        v[u][0] = wht_shfl4(a0 + a2, t); v[u][1] = wht_shfl4(a1 + a3, t);
+        v[u][2] = wht_shfl4(a0 - a2, t); v[u][3] = wht_shfl4(a1 - a3, t);
+    }
+    wht_radix<4u, 4u>(v, sc * 0.08838834764831845f);
+}
+
+// 128-point WHT across one warp, four floats per lane.
+TESSERA_FN void wht128_red(float v[4]) {
+    u32 lane = threadIdx.x & 31u;
+    float a0 = v[0] + v[1], a1 = v[0] - v[1], a2 = v[2] + v[3], a3 = v[2] - v[3];
+    v[0] = a0 + a2; v[1] = a1 + a3; v[2] = a0 - a2; v[3] = a1 - a3;
+#pragma unroll
+    for (u32 mask = 1u; mask < 32u; mask <<= 1u) {
+        float sign = (lane & mask) ? -1.0f : 1.0f;
+#pragma unroll
+        for (u32 i = 0u; i < 4u; i++) v[i] = __shfl_xor_sync(0xFFFFFFFFu, v[i], mask) + sign * v[i];
+    }
+#pragma unroll
+    for (u32 i = 0u; i < 4u; i++) v[i] *= 0.08838834764831845f;
+}
+
+// Final 64-stride butterfly from shared scratch to global output.
+TESSERA_FN void wht128_emit(
+    const float* s_out, y_t* part, u32 row, u32 heads, u32 h0, u32 nh, u32 tid, u32 nth) {
+    for (u32 idx = tid; idx < nh * 64u; idx += nth) {
+        u32 gh = idx >> 6u, blk = (idx >> 4u) & 3u, q4 = idx & 15u;
+        u32 off = blk * 128u + (q4 << 2u);
+        float4 lo = load_e4(s_out + gh * 512u + off);
+        float4 hi = load_e4(s_out + gh * 512u + off + 64u);
+        y_t* pg = part + u64(row * heads + h0 + gh) * 512ull;
+        store_y4(pg + off, make_float4(lo.x + hi.x, lo.y + hi.y, lo.z + hi.z, lo.w + hi.w));
+        store_y4(pg + off + 64u, make_float4(lo.x - hi.x, lo.y - hi.y, lo.z - hi.z, lo.w - hi.w));
+    }
+}
+
+// Fused WHT-128 epilogue for 16-head MLA accumulators.
+TESSERA_FN void wht_o2_store(
+    float* s_out, y_t* part, const float o[8][4], const float* l,
+    u32 row, u32 heads, u32 h0, u32 nh, u32 d_base, u32 g, u32 t, u32 tid) {
+    prim::block_sync();
+#pragma unroll
+    for (u32 h = 0u; h < 2u; h++) {
+        u32 gh = g + (h << 3u);
+        float sc = (gh < nh && l[gh] > 0.0f) ? (1.0f / l[gh]) : 0.0f;
+        float v[8][2];
+#pragma unroll
+        for (u32 nt = 0u; nt < 8u; nt++) { v[nt][0] = o[nt][h * 2u]; v[nt][1] = o[nt][h * 2u + 1u]; }
+        wht64_o2(v, t, sc);
+        if (gh < nh) {
+            float* dst = s_out + gh * 512u + d_base;
+#pragma unroll
+            for (u32 nt = 0u; nt < 8u; nt++)
+                *reinterpret_cast<float2*>(dst + nt * 8u + (t << 1)) = make_float2(v[nt][0], v[nt][1]);
+        }
+    }
+    prim::block_sync();
+    wht128_emit(s_out, part, row, heads, h0, nh, tid, 256u);
+}
+
+// Fused WHT-128 epilogue for MXFP8 MLA accumulators.
+template <u32 HG, u32 NTH>
+TESSERA_FN void wht_o4_store(
+    float* s_out, y_t* part, const float o[8][4], const float* l, u32 row, u32 heads,
+    u32 win_h0, u32 hg, u32 d_base, u32 g, u32 t, u32 tid) {
+#pragma unroll
+    for (u32 gp = 0u; gp < HG; gp++) {
+#pragma unroll
+        for (u32 hi = 0u; hi < 2u; hi++) {
+            prim::block_sync();
+            u32 ph0 = win_h0 + (gp << 4u) + (hi << 3u);
+            if (hg == gp) {
+                u32 gh = ph0 + g, li = (gp << 4u) + (hi << 3u) + g;
+                float sc = (gh < heads && l[li] > 0.0f) ? (1.0f / l[li]) : 0.0f;
+                float v[4][4];
+#pragma unroll
+                for (u32 k = 0u; k < 4u; k++) {
+                    u32 nt = k << 1u;
+                    v[k][0] = o[nt][hi * 2u]; v[k][1] = o[nt + 1u][hi * 2u];
+                    v[k][2] = o[nt][hi * 2u + 1u]; v[k][3] = o[nt + 1u][hi * 2u + 1u];
+                }
+                wht64_o4(v, t, sc);
+                if (gh < heads) {
+                    float* dst = s_out + g * 512u + d_base;
+#pragma unroll
+                    for (u32 k = 0u; k < 4u; k++)
+                        *reinterpret_cast<float4*>(dst + k * 16u + (t << 2)) =
+                            make_float4(v[k][0], v[k][1], v[k][2], v[k][3]);
+                }
+            }
+            prim::block_sync();
+            u32 pnh = (ph0 < heads) ? ((heads - ph0 < 8u) ? (heads - ph0) : 8u) : 0u;
+            wht128_emit(s_out, part, row, heads, ph0, pnh, tid, NTH);
+        }
+    }
+}
+#endif
+
 #endif
 
 }  // namespace mma

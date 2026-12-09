@@ -153,6 +153,12 @@ fn attend_source(k: &SplitAttend) -> Source {
     } else if k.is_kv3() {
         defs.push(("MLA64_KV3", 1));
     }
+    if k.rot_q {
+        defs.push(("MLA_ROT_Q", 1));
+    }
+    if k.rot_out {
+        defs.push(("MLA_ROT_OUT", 1));
+    }
     attend_entry(
         k.entry,
         k.kind.is_wide(),
@@ -172,7 +178,7 @@ fn attend_source(k: &SplitAttend) -> Source {
     order = Order::PerConfig,
     source = attend_source(self),
     launches = attend_launches,
-    load = attend_load, load_key = tessera_lower::load_key(((self.kind, self.rows, self.heads, self.kv_heads, self.out_width, self.keys), (self.context, self.kept.name(), self.picks, self.from_list, self.has_sinks), (self.scale.to_bits(), self.window, self.splits, self.min_blocks, self.kv_form.name(), self.entry, self.stage.is_some(), self.q_split), (self.x_bf16, self.y_bf16))),
+    load = attend_load, load_key = tessera_lower::load_key(((self.kind, self.rows, self.heads, self.kv_heads, self.out_width, self.keys), (self.context, self.kept.name(), self.picks, self.from_list, self.has_sinks), (self.scale.to_bits(), self.window, self.splits, self.min_blocks, self.kv_form.name(), self.entry, self.stage.is_some(), self.q_split), (self.x_bf16, self.y_bf16, self.rot_q, self.rot_out))),
     unproven,
 )]
 struct SplitAttend {
@@ -193,6 +199,8 @@ struct SplitAttend {
     min_blocks: Option<u32>,
     x_bf16: bool,
     y_bf16: bool,
+    rot_q: bool,
+    rot_out: bool,
     kv_form: &'static dyn Stored,
     entry: &'static str,
     stage: Option<(usize, usize)>,
@@ -366,7 +374,7 @@ fn attend_launches(k: &SplitAttend, step: &Step) -> Vec<Launch> {
     order = Order::PerConfig,
     source = reduce_source(self),
     launches = red_launches,
-    load = red_load, load_key = tessera_lower::load_key((self.kind, self.lists, self.splits, self.out_width, self.threads, self.min_blocks, self.y_bf16)),
+    load = red_load, load_key = tessera_lower::load_key((self.kind, self.lists, self.splits, self.out_width, self.threads, self.min_blocks, self.y_bf16, self.rot_out)),
     unproven,
 )]
 struct SplitReduce {
@@ -377,6 +385,7 @@ struct SplitReduce {
     threads: usize,
     min_blocks: Option<u32>,
     y_bf16: bool,
+    rot_out: bool,
 }
 
 fn reduce_source(r: &SplitReduce) -> Source {
@@ -388,6 +397,9 @@ fn reduce_source(r: &SplitReduce) -> Source {
     let mut defs = Vec::new();
     if let Some(mb) = r.min_blocks {
         defs.push((mb_key, mb as usize));
+    }
+    if r.rot_out {
+        defs.push(("MLA_ROT_OUT", 1));
     }
     let mut entry = r.kind.names().2;
     if r.threads != width {
@@ -476,7 +488,9 @@ macro_rules! require {
 }
 
 fn check(tree: &Tree, at: T, kind: AttendKind, fb: bool) -> Option<Result<Vec<Draft>, String>> {
-    let (attend_t, out_width) = split_q::out_width(tree, at, kind.is_mla(), kind.width());
+    let allow_rot = matches!(kind, AttendKind::Mla | AttendKind::MlaNoPe);
+    let (attend_t, out_width, rot_out) =
+        split_q::out_width(tree, at, kind.is_mla(), allow_rot, kind.width());
     let node = tree.node(attend_t);
     let Term::Op(Op::Attend(a)) = &node.term else {
         return None;
@@ -492,10 +506,10 @@ fn check(tree: &Tree, at: T, kind: AttendKind, fb: bool) -> Option<Result<Vec<Dr
     if !a.ragged || a.tree || !own {
         return None;
     }
-    let (q, q_split) = if matches!(kind, AttendKind::Mla | AttendKind::Mla64) {
-        split_q::peel(tree, q_raw, rows, heads)
+    let (q, q_split, rot_q) = if kind.is_mla() {
+        split_q::peel(tree, q_raw, rows, heads, allow_rot)
     } else {
-        (q_raw, None)
+        (q_raw, None, false)
     };
     require!(io tree, "output" at, "attend" attend_t, "query" q);
     let x_bf16 = tree.node(q).form.name() == "bf16";
@@ -644,6 +658,8 @@ fn check(tree: &Tree, at: T, kind: AttendKind, fb: bool) -> Option<Result<Vec<Dr
         min_blocks,
         x_bf16,
         y_bf16: splits == 1 && y_bf16,
+        rot_q,
+        rot_out: splits == 1 && rot_out,
         kv_form,
         entry,
         stage: stage.map(|(s, _)| (s.ids_off, s.kv_off)),
@@ -673,6 +689,7 @@ fn check(tree: &Tree, at: T, kind: AttendKind, fb: bool) -> Option<Result<Vec<Dr
         threads: red_threads,
         min_blocks: reduce_min_blocks,
         y_bf16,
+        rot_out,
     };
     let p_len = lists * splits * attend.stride();
     drafts.push(Draft::new(attend, attend_reads, p_len));
@@ -680,24 +697,14 @@ fn check(tree: &Tree, at: T, kind: AttendKind, fb: bool) -> Option<Result<Vec<Dr
     Some(Ok(drafts))
 }
 
-fn mla_kind(tree: &Tree, at: T, wide: bool) -> AttendKind {
-    let nope = matches!(&tree.node(at).term, Term::Op(Op::Attend(_)))
-        && tree.node(tree.node(at).args[0]).shape.last() == Some(&MLA_LATENT);
-    match (wide, nope) {
-        (false, false) => AttendKind::Mla,
-        (false, true) => AttendKind::MlaNoPe,
-        (true, false) => AttendKind::Mla64,
-        (true, true) => AttendKind::Mla64NoPe,
-    }
-}
 fn check_mla(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
-    check(tree, at, mla_kind(tree, at, false), false)
+    check(tree, at, split_q::mla_kind(tree, at, false), false)
 }
 fn check_mla_fallback(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
-    check(tree, at, mla_kind(tree, at, false), true)
+    check(tree, at, split_q::mla_kind(tree, at, false), true)
 }
 fn check_mla64(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
-    check(tree, at, mla_kind(tree, at, true), false)
+    check(tree, at, split_q::mla_kind(tree, at, true), false)
 }
 fn check_gqa(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     check(tree, at, AttendKind::Gqa, false)

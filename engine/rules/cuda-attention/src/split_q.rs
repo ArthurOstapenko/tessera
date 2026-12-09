@@ -1,36 +1,97 @@
-//! Split nope/rope MLA query view peeling.
+//! Split nope/rope MLA query and WHT view peeling.
 
-use super::{MLA_LATENT, MLA_WIDTH};
-use tessera_graph::{Op, View};
+use super::{AttendKind, MLA_LATENT, MLA_WIDTH};
+use tessera_graph::{Op, Stage, View};
 use tessera_lower::{Arg, Read, Step, T, Term, Tree};
 
 const NOPE: usize = 512;
 const ROPE: usize = MLA_WIDTH - NOPE;
+const WHT128: Term = Term::Stage(Stage::Hadamard { block: 128 });
 
-fn peel_swap(tree: &Tree, t: T) -> (T, bool) {
-    let swap = Term::Op(Op::View(View::Permute(vec![1, 0, 2])));
-    match tree.inner(t, &swap) {
+fn peel_term(tree: &Tree, t: T, term: &Term) -> (T, bool) {
+    match tree.inner(t, term) {
         Some(&[src]) if tree.node(src).form == tree.node(t).form => (src, true),
         _ => (t, false),
     }
 }
 
-/// Unwraps `Concat(nope, rope)` and `[1, 0, 2]` permutes.
-pub(super) fn peel(tree: &Tree, q: T, rows: usize, heads: usize) -> (T, Option<(T, bool, bool)>) {
-    let Some(&[nope, rope]) = tree.inner(q, &Term::Op(Op::View(View::Concat))) else {
-        return (q, None);
-    };
-    let form = tree.node(q).form;
-    if tree.node(nope).shape[..] != [rows, heads, NOPE]
-        || tree.node(rope).shape[..] != [rows, heads, ROPE]
-        || tree.node(nope).form != form
-        || tree.node(rope).form != form
-    {
-        return (q, None);
+fn peel_had(tree: &Tree, t: T, on: bool) -> (T, bool) {
+    if on {
+        peel_term(tree, t, &WHT128)
+    } else {
+        (t, false)
     }
-    let (nq, n_swap) = peel_swap(tree, nope);
-    let (rq, r_swap) = peel_swap(tree, rope);
-    (nq, Some((rq, n_swap, r_swap)))
+}
+
+fn slice_src(tree: &Tree, t: T, want_start: u64, want_len: usize) -> Option<T> {
+    if tree.node(t).shape.last() != Some(&want_len) {
+        return None;
+    }
+    let Term::Op(Op::View(View::Slice { axis: 2, start, .. })) = &tree.node(t).term else {
+        return None;
+    };
+    (start.value(&tree.g.dims, &|d| tree.size(d)) == Some(want_start)).then(|| tree.node(t).args[0])
+}
+
+/// Picks the MLA variant, looking past optional output WHT-128.
+pub(super) fn mla_kind(tree: &Tree, at: T, wide: bool) -> AttendKind {
+    let at = if !wide && tree.node(at).term == WHT128 {
+        tree.node(at).args[0]
+    } else {
+        at
+    };
+    let nope = matches!(&tree.node(at).term, Term::Op(Op::Attend(_)))
+        && tree.node(tree.node(at).args[0]).shape.last() == Some(&MLA_LATENT);
+    match (wide, nope) {
+        (false, false) => AttendKind::Mla,
+        (false, true) => AttendKind::MlaNoPe,
+        (true, false) => AttendKind::Mla64,
+        (true, true) => AttendKind::Mla64NoPe,
+    }
+}
+
+/// Unwraps `Concat(nope, rope)`, `[1, 0, 2]` permutes, and WHT-128.
+pub(super) fn peel(
+    tree: &Tree,
+    q: T,
+    rows: usize,
+    heads: usize,
+    allow_rot: bool,
+) -> (T, Option<(T, bool, bool)>, bool) {
+    let swap = Term::Op(Op::View(View::Permute(vec![1, 0, 2])));
+    if let Some(&[nope, rope]) = tree.inner(q, &Term::Op(Op::View(View::Concat))) {
+        let form = tree.node(q).form;
+        if tree.node(nope).shape[..] == [rows, heads, NOPE]
+            && tree.node(rope).shape[..] == [rows, heads, ROPE]
+            && tree.node(nope).form == form
+            && tree.node(rope).form == form
+        {
+            let (n0, h0) = peel_had(tree, nope, allow_rot);
+            let (n1, n_swap) = peel_term(tree, n0, &swap);
+            let (n2, h1) = peel_had(tree, n1, allow_rot);
+            let rot = h0 ^ h1;
+            if rot
+                && !n_swap
+                && !tree.root(n2)
+                && !tree.root(rope)
+                && let (Some(a), Some(b)) = (
+                    slice_src(tree, n2, 0, NOPE),
+                    slice_src(tree, rope, NOPE as u64, ROPE),
+                )
+                && a == b
+                && tree.node(a).form == form
+            {
+                return (a, None, true);
+            }
+            let (rq, r_swap) = peel_term(tree, rope, &swap);
+            return (n2, Some((rq, n_swap, r_swap)), rot);
+        }
+    }
+    if allow_rot && tree.node(q).shape.last() == Some(&NOPE) {
+        let (nq, rot) = peel_had(tree, q, true);
+        return (nq, None, rot);
+    }
+    (q, None, false)
 }
 
 /// Appends optional split `q_rope` read after stage buffer.
@@ -50,46 +111,47 @@ pub(super) fn push_args(
     has_stage: bool,
     step: &Step,
 ) {
-    let (q_rope, n_rs, n_hs, r_rs, r_hs, r_off) = match split {
+    let (q_rope, counts) = match split {
         None => (
             step.read(0),
-            heads * q_width,
-            q_width,
-            heads * q_width,
-            q_width,
-            NOPE,
+            [heads * q_width, q_width, heads * q_width, q_width, NOPE],
         ),
-        Some((n_swap, r_swap)) => (
+        Some((ns, rs)) => (
             step.read(if has_stage { 7 } else { 6 }),
-            if n_swap { NOPE } else { heads * NOPE },
-            if n_swap { rows * NOPE } else { NOPE },
-            if r_swap { ROPE } else { heads * ROPE },
-            if r_swap { rows * ROPE } else { ROPE },
-            0,
+            [
+                if ns { NOPE } else { heads * NOPE },
+                if ns { rows * NOPE } else { NOPE },
+                if rs { ROPE } else { heads * ROPE },
+                if rs { rows * ROPE } else { ROPE },
+                0,
+            ],
         ),
     };
-    args.extend([
-        q_rope,
-        Arg::count(n_rs),
-        Arg::count(n_hs),
-        Arg::count(r_rs),
-        Arg::count(r_hs),
-        Arg::count(r_off),
-    ]);
+    args.push(q_rope);
+    args.extend(counts.map(Arg::count));
 }
 
-/// Peels optional `..512` latent output slice on MLA attend.
-pub(super) fn out_width(tree: &Tree, at: T, mla: bool, full: usize) -> (T, usize) {
-    let outer = tree.node(at);
-    if mla
-        && let Term::Op(Op::View(View::Slice { axis: 2, start, .. })) = &outer.term
-        && outer.shape.last() == Some(&MLA_LATENT)
-        && start.value(&tree.g.dims, &|d| tree.size(d)) == Some(0)
-        && !tree.root(outer.args[0])
-        && matches!(tree.node(outer.args[0]).term, Term::Op(Op::Attend(_)))
-    {
-        (outer.args[0], MLA_LATENT)
-    } else {
-        (at, full)
+fn slice512(tree: &Tree, t: T) -> Option<T> {
+    let inner = slice_src(tree, t, 0, MLA_LATENT)?;
+    (!tree.root(inner) && matches!(tree.node(inner).term, Term::Op(Op::Attend(_)))).then_some(inner)
+}
+
+/// Peels optional WHT-128 and `..512` latent slice on MLA attend.
+pub(super) fn out_width(tree: &Tree, at: T, mla: bool, rot: bool, full: usize) -> (T, usize, bool) {
+    if mla && rot && tree.node(at).term == WHT128 {
+        let inner = tree.node(at).args[0];
+        if !tree.root(inner) {
+            if let Some(att) = slice512(tree, inner) {
+                return (att, MLA_LATENT, true);
+            }
+            if tree.node(inner).shape.last() == Some(&MLA_LATENT)
+                && matches!(tree.node(inner).term, Term::Op(Op::Attend(_)))
+            {
+                return (inner, MLA_LATENT, true);
+            }
+        }
     }
+    slice512(tree, at)
+        .filter(|_| mla)
+        .map_or((at, full, false), |a| (a, MLA_LATENT, false))
 }

@@ -341,6 +341,24 @@ static __device__ __forceinline__ void mla_load_q(
     u64 r_off = u64(row) * a.q_rope_rs + u64(h0 + g) * a.q_rope_hs + a.q_rope_off;
     const mma::x_t* qr0 = ok0 ? (a.q_rope + r_off) : nullptr;
     const mma::x_t* qr8 = ok8 ? (a.q_rope + r_off + u64(8u) * a.q_rope_hs) : nullptr;
+#if defined(MLA_ROT_Q)
+    auto load_rot = [&](bool ok, const mma::x_t* qp, u32 c0, u32 c1) {
+        float v[16][2]; mma::wht_q2_load(ok, qp, wl, t, v);
+#pragma unroll
+        for (u32 s = 0u; s < 8u; s++) {
+            q_reg[s][c0] = ok ? attn_pack2<USE_BF16>(v[s * 2u][0], v[s * 2u][1]) : 0u;
+            q_reg[s][c1] = ok ? attn_pack2<USE_BF16>(v[s * 2u + 1u][0], v[s * 2u + 1u][1]) : 0u;
+        }
+    };
+    load_rot(ok0, q0, 0u, 2u); load_rot(ok8, q8, 1u, 3u);
+    if constexpr (K_DIM > 512u) {
+        u32 roff = wl * 16u + (t << 1);
+        q_reg[8][0] = ok0 ? attn_load_pack2<USE_BF16>(qr0 + roff) : 0u;
+        q_reg[8][1] = ok8 ? attn_load_pack2<USE_BF16>(qr8 + roff) : 0u;
+        q_reg[8][2] = ok0 ? attn_load_pack2<USE_BF16>(qr0 + roff + 8u) : 0u;
+        q_reg[8][3] = ok8 ? attn_load_pack2<USE_BF16>(qr8 + roff + 8u) : 0u;
+    }
+#else
 #pragma unroll
     for (u32 s = 0u; s < K_STEPS; s++) {
         u32 step = wl * K_STEPS + s;
@@ -353,6 +371,7 @@ static __device__ __forceinline__ void mla_load_q(
         q_reg[s][2] = ok0 ? attn_load_pack2<USE_BF16>(p0 + 8u) : 0u;
         q_reg[s][3] = ok8 ? attn_load_pack2<USE_BF16>(p8 + 8u) : 0u;
     }
+#endif
 }
 
 template <u32 NT>
@@ -370,17 +389,27 @@ template <bool USE_BF16, u32 K_DIM = 576u>
 static __device__ __forceinline__ void mla_qk_half_swz(
     const u16 (*kv)[576], const u32 q_reg[K_DIM >> 6u][4], u32 krow, u32 kcol8, u32 wl, float s0[4]) {
     constexpr u32 K_STEPS = K_DIM >> 6u;
-    u32 base = u32(__cvta_generic_to_shared(&kv[krow][0])), q0 = wl * (K_STEPS * 2u) + kcol8, r7 = krow & 7u;
+#if defined(MLA_ROT_Q)
+    u32 q0 = wl * 16u + kcol8;
+#else
+    u32 q0 = wl * (K_STEPS * 2u) + kcol8;
+#endif
+    u32 base = u32(__cvta_generic_to_shared(&kv[krow][0])), r7 = krow & 7u;
 #pragma unroll
     for (u32 k = 0u; k < 4u; k++) {
-        u32 addr = base + (((q0 + (k << 1u)) ^ r7) << 4u);
-        u32 b0[2], b1[2];
-        attn_ldm_x2_s(b0, addr);
-        attn_mma<USE_BF16>(s0, q_reg[k], b0);
-        attn_ldm_x2_s(b1, addr + 128u);
-        attn_mma<USE_BF16>(s0, q_reg[k + 4u], b1);
+        u32 addr = base + (((q0 + (k << 1u)) ^ r7) << 4u), b0[2], b1[2];
+        attn_ldm_x2_s(b0, addr); attn_mma<USE_BF16>(s0, q_reg[k], b0);
+        attn_ldm_x2_s(b1, addr + 128u); attn_mma<USE_BF16>(s0, q_reg[k + 4u], b1);
         if constexpr (K_STEPS > 8u) {
-            if (k == 0u) { u32 b2[2]; attn_ldm_x2_s(b2, addr + 256u); attn_mma<USE_BF16>(s0, q_reg[8], b2); }
+            if (k == 0u) {
+                u32 b2[2];
+#if defined(MLA_ROT_Q)
+                attn_ldm_x2_s(b2, base + (((64u + (wl << 1u) + kcol8) ^ r7) << 4u));
+#else
+                attn_ldm_x2_s(b2, addr + 256u);
+#endif
+                attn_mma<USE_BF16>(s0, q_reg[8], b2);
+            }
         }
     }
 }
