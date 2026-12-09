@@ -3,16 +3,14 @@
 use tessera_cuda_rocm_trellis as _;
 use tessera_device_linear as _;
 use tessera_graph::DimName::Rows;
-use tessera_graph::{
-    Act, DType, DimExpr, Graph, NodeId, Op, PathSeg, Row, Select, Stage, TensorType,
-};
+use tessera_graph::{Act, DType, DimExpr, Graph, NodeId, Op, Row, Select, Stage, TensorType};
 use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, Load, named};
 use tessera_lower::{Compute, Device, Pins, Weight};
 use tessera_rule_cases::testing::trellis::{
-    entry_of, fill_f32, gpu_platform, live_cuda, low, pack_form, push_weight, sm120,
+    entry_of, fill_f32, gpu_platform, live_cuda, low, pack_form, push_weight, sm120, wrap_x,
 };
 use tessera_run::open;
 use tessera_testkit::graphs::{picked_trellis, push_node};
@@ -71,61 +69,19 @@ fn plain_pins(act: &'static dyn Load, fname: &str) -> Pins {
 }
 
 fn plain_relu2_graph(dims: [u64; 4]) -> Graph {
-    let [experts, top_k, hidden, ffn] = dims;
-    let mut g = picked_trellis([experts, top_k, hidden, ffn], true, true, 0);
+    let mut g = picked_trellis(dims, true, true, 0);
+    wrap_x(&mut g, true);
     let up_out = g.entries[0].outputs[0].node;
     let ffn_ty = g.nodes[up_out.0 as usize].ty.clone();
-    let (r, h) = (DimExpr::from(Rows), DimExpr::Const(hidden));
-    let x_in = NodeId(0);
-    let ids = NodeId(1);
-    let x_ty = TensorType::new(vec![r, h.clone()], DType::F32);
-    let sg_ty = TensorType::new(vec![h], DType::F32);
-    let sg_id = g.weights.len() as u32;
-    g.weights.push(tessera_graph::Weight {
-        path: vec![PathSeg::Field("signs_in".into())],
-        ty: sg_ty.clone(),
-    });
-    g.nodes.insert(
-        2,
-        tessera_graph::Node {
-            op: Op::Weight(sg_id),
-            args: Vec::new(),
-            ty: sg_ty,
-            numerics: None,
-        },
-    );
-    g.nodes.insert(
-        3,
-        tessera_graph::Node {
-            op: Op::Row(Row(vec![Stage::Mul])),
-            args: vec![x_in, NodeId(2)],
-            ty: x_ty,
-            numerics: None,
-        },
-    );
-    for n in &mut g.nodes[4..] {
-        for a in &mut n.args {
-            a.0 = match a.0 {
-                0 => 3,
-                k if k >= 2 => k + 2,
-                k => k,
-            };
-        }
-    }
-    let up_out = NodeId(up_out.0 + 2);
-    let relu = push_node(
-        &mut g,
-        Op::Row(Row(vec![Stage::Act(Act::Relu)])),
-        vec![up_out],
-        ffn_ty.clone(),
-    );
+    let relu = Op::Row(Row(vec![Stage::Act(Act::Relu)]));
+    let relu = push_node(&mut g, relu, vec![up_out], ffn_ty.clone());
     let inner = push_node(
         &mut g,
         Op::Row(Row(vec![Stage::Mul])),
         vec![relu, relu],
         ffn_ty,
     );
-    g.entries[0].outputs[0].node = append_turned_down(&mut g, inner, ids, dims);
+    g.entries[0].outputs[0].node = append_turned_down(&mut g, inner, NodeId(1), dims);
     g
 }
 

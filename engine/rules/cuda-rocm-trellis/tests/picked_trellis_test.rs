@@ -8,10 +8,10 @@ use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, named};
-use tessera_lower::{Compute, Device, Pins, Plan, Platform, Recipe, Weight, explain};
+use tessera_lower::{Compute, Device, Pins, Plan, Platform, Weight, explain};
 use tessera_rule_cases::testing::trellis::{
     MoeSpec, PickedCase, PickedFix, entries, entry_of, first_out, gpu_platform, live_cuda, low,
-    moe_graph, moe_pins, pack_form, pinned, scope_node, scoped_recipe, sm120,
+    moe_dev, moe_graph, pack_form, pinned, scope_node, scoped_recipe, sm120,
 };
 use tessera_run::open;
 use tessera_testkit::graphs::{picked_trellis, push_node};
@@ -156,7 +156,7 @@ fn cuda_picked_softcap_selection() {
 
 #[test]
 fn cuda_picked_prefill_selection() {
-    let cuda = cuda_platform();
+    let (cuda, k4p) = (cuda_platform(), "trellis_k4_pmul1x");
     let cases = [
         ("trellis_mix_pmcgx", true, 512u64, true, "ptr_pre8_pmcgx_t"),
         ("trellis_mix_pmcgx", true, 2048, true, "ptr_pre16_pmcgx_t"),
@@ -165,13 +165,7 @@ fn cuda_picked_prefill_selection() {
         ("trellis_k4_pmcgx", true, 2048, true, "ptr_pre16_k4_t"),
         ("trellis_mix_pmcgx", false, 512, true, "ptr_pre8_gen"),
         ("trellis_mix", true, 2048, true, "ptr_pre16_gen"),
-        (
-            "trellis_k4_pmul1x",
-            true,
-            2048,
-            true,
-            "ptr_pre16_k4_pmul1x_t",
-        ),
+        (k4p, true, 2048, true, "ptr_pre16_k4_pmul1x_t"),
         ("trellis_k2", true, 512, true, "ptr_pre8_k2_mcg_t"),
         ("trellis_k3", true, 512, true, "ptr_pre8_k3_mcg_t"),
         ("trellis_k4", true, 2048, true, "ptr_pre16_k4_mcg_t"),
@@ -179,7 +173,7 @@ fn cuda_picked_prefill_selection() {
         ("trellis_k2", true, 2048, false, "ptr_pf4_k2_mcg"),
         ("trellis_k3", true, 2048, false, "ptr_pf4_k3_mcg"),
         ("trellis_k4", true, 2048, false, "ptr_pf4_k4_mcg"),
-        ("trellis_k4_pmul1x", true, 2048, false, "ptr_pf4_k4_pmul1x"),
+        (k4p, true, 2048, false, "ptr_pf4_k4_pmul1x"),
     ];
     for (fname, turned, m, bf16, last) in cases {
         let compute = if bf16 { Compute::Bf16 } else { Compute::Exact };
@@ -248,22 +242,13 @@ fn moe_mix_graph(experts: usize, top_k: usize, mix_axis: u32, bf16_x: bool, bf16
 #[test]
 fn cuda_prefill_mix_axis0() {
     let cuda = cuda_platform();
-    let pins = moe_pins("trellis_mix_pmcgx", false);
-    let dev = Device::default()
-        .on(cuda.clone())
-        .with_compute(Compute::Bf16)
-        .pinned(pins.clone());
+    let dev = moe_dev(&cuda, Compute::Bf16, "trellis_mix_pmcgx", false);
     let plan = low(&moe_mix_graph(8, 4, 0, false, false), 512, &dev);
     let last_rule = plan.steps.last().unwrap().rule;
     assert_ne!(last_rule, "picked_trellis_prefill");
     assert_ne!(last_rule, "picked_trellis_moe_prefill");
 
-    let dev_pf = Device::default().on(cuda).with(&Recipe {
-        pins,
-        compute: Compute::Bf16,
-        favor: Some("picked_trellis_prefill".into()),
-        ..Recipe::default()
-    });
+    let dev_pf = dev.favoring("picked_trellis_prefill");
     // Positive Mix(1) fuses down+Mix and reports Order::Any.
     let plan1 = low(&moe_mix_graph(8, 4, 1, false, false), 512, &dev_pf);
     assert_eq!(plan1.steps.last().unwrap().rule, "picked_trellis_prefill");
@@ -280,12 +265,8 @@ fn cuda_prefill_mix_axis0() {
         .collect();
     assert_eq!(orders, vec![PerConfig, PerConfig, Any]);
 
-    let dev_bf = Device::default().on(cuda_platform()).with(&Recipe {
-        pins: moe_pins("trellis_mix_pmcgx", true),
-        compute: Compute::Bf16,
-        favor: Some("picked_trellis_prefill".into()),
-        ..Recipe::default()
-    });
+    let dev_bf = moe_dev(&cuda, Compute::Bf16, "trellis_mix_pmcgx", true);
+    let dev_bf = dev_bf.favoring("picked_trellis_prefill");
     for bf_w in [false, true] {
         let g = moe_mix_graph(8, 4, 1, true, bf_w);
         let p = low(&g, 512, &dev_bf);
@@ -339,12 +320,8 @@ fn cuda_prefill_mix_axis0() {
         .map(|i| 0.5 + 0.005 * (i % 128) as f32)
         .collect();
     let x_in = Tensor::f32(vec![m, 128], x_vals);
-    let dev_gpu = Device::default().on(platform).with(&Recipe {
-        pins: moe_pins("trellis_k3_pmcgx", true),
-        compute: Compute::Bf16,
-        favor: Some("picked_trellis_prefill".into()),
-        ..Recipe::default()
-    });
+    let dev_gpu = moe_dev(&platform, Compute::Bf16, "trellis_k3_pmcgx", true);
+    let dev_gpu = dev_gpu.favoring("picked_trellis_prefill");
     let run_mix = |top_k: usize| -> Vec<f32> {
         let plan = low(
             &moe_mix_graph(experts, top_k, 1, true, true),

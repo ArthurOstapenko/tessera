@@ -32,6 +32,19 @@ fn rocm_gfx942() -> Platform {
     gpu_platform(ids, 304, 5300e9, [64 * 1024, 64 * 1024], false)
 }
 
+const FORCE_FP16: &str = "#define DTR_FORCE_FP16 1";
+
+/// Rule, entry and CUDA text of each fixed step.
+fn cuda_texts(plan: &Plan) -> Vec<(&'static str, &'static str, String)> {
+    let mut out = Vec::new();
+    for step in &plan.steps {
+        if let Source::Fixed { entry, text } = step.kernel.source() {
+            out.push((step.rule, entry, text[Backend::Cuda].to_string()));
+        }
+    }
+    out
+}
+
 fn check_cuda_select(
     g: &tessera_graph::Graph,
     fnames: &[&str],
@@ -46,24 +59,17 @@ fn check_cuda_select(
             ("trellis_k4p5_pmul1x_f16", "dtr_k2_gen") => "dtr_k4p5_gen",
             _ => prefix,
         };
-        let dev = pinned(&cuda_sm120(), Compute::Bf16, fname);
-        let plan = low(g, rows, &dev);
-        let step = plan
-            .steps
+        let texts = cuda_texts(&low(g, rows, &pinned(&cuda_sm120(), Compute::Bf16, fname)));
+        let hit = texts
             .iter()
-            .find(|s| {
-                s.rule == rule
-                    && matches!(
-                        s.kernel.source(),
-                        Source::Fixed { entry, .. } if entry.starts_with(prefix)
-                    )
-            })
-            .unwrap_or_else(|| panic!("{fname} rows={rows} missed {rule} {prefix}"));
-        let Source::Fixed { text, .. } = step.kernel.source() else {
-            panic!("{fname}: expected fixed kernel");
-        };
-        let fp16 = text[Backend::Cuda].contains("#define DTR_FORCE_FP16 1");
-        assert_eq!(fp16, need_fp16, "{fname} rows={rows} DTR_FORCE_FP16");
+            .find(|(r, e, _)| *r == rule && e.starts_with(prefix));
+        let (_, _, text) =
+            hit.unwrap_or_else(|| panic!("{fname} rows={rows} missed {rule} {prefix}"));
+        assert_eq!(
+            text.contains(FORCE_FP16),
+            need_fp16,
+            "{fname} rows={rows} DTR_FORCE_FP16"
+        );
     }
 }
 fn assert_declined(tag: &str, plan: &Plan, rules: &[&str], prefix: &str) {
@@ -75,14 +81,15 @@ fn assert_declined(tag: &str, plan: &Plan, rules: &[&str], prefix: &str) {
     }
 }
 
+/// Exact `fnames` plans decline `rules` and `prefix` entries.
 fn check_declined(
     plat: &Platform,
     g: &tessera_graph::Graph,
     fnames: &[&str],
-    (rows, compute, rules, prefix): (u64, Compute, &[&str], &str),
+    (rows, rules, prefix): (u64, &[&str], &str),
 ) {
     for fname in fnames {
-        let plan = low(g, rows, &pinned(plat, compute, fname));
+        let plan = low(g, rows, &pinned(plat, Compute::Exact, fname));
         assert_declined(&format!("{fname} rows={rows}"), &plan, rules, prefix);
     }
 }
@@ -146,24 +153,10 @@ fn dense_pmul1x_cuda_select() {
     check_cuda_select(&tg, &pm, 16, "trellis_mma", "dtr_k4_pmcgx_t2", false);
     let (cuda, rocm) = (cuda_sm120(), rocm_gfx942());
     for rows in [4, 32] {
-        check_declined(
-            &cuda,
-            &g,
-            &fnames,
-            (rows, Compute::Exact, &["trellis_mma"], "dtr_"),
-        );
+        check_declined(&cuda, &g, &fnames, (rows, &["trellis_mma"], "dtr_"));
     }
-    check_declined(
-        &rocm,
-        &g,
-        &fnames,
-        (
-            1,
-            Compute::Exact,
-            &["trellis_mma", "trellis_turned"],
-            "rocm_",
-        ),
-    );
+    let rules = ["trellis_mma", "trellis_turned"];
+    check_declined(&rocm, &g, &fnames, (1, &rules, "rocm_"));
 }
 
 #[test]
@@ -184,20 +177,10 @@ fn picked_pmul1x_cuda_select() {
     check_cuda_select(&g, &fnames, 128, "picked_trellis", "ptr_pf", false);
     check_cuda_select(&g, &fnames, 512, "picked_trellis_prefill", "ptr_pre", true);
     let rules = ["picked_trellis", "picked_trellis_prefill"];
-    check_declined(
-        &rocm_gfx942(),
-        &g,
-        &fnames,
-        (1, Compute::Exact, &rules, "rocm_"),
-    );
-    let cuda = cuda_sm120();
+    check_declined(&rocm_gfx942(), &g, &fnames, (1, &rules, "rocm_"));
     for m in [1u64, 37, 512] {
-        check_declined(
-            &cuda,
-            &g,
-            &["trellis_k2p5_pmul1x_f16"],
-            (m, Compute::Exact, &rules, "ptr_"),
-        );
+        let k2p5 = ["trellis_k2p5_pmul1x_f16"];
+        check_declined(&cuda_sm120(), &g, &k2p5, (m, &rules, "ptr_"));
     }
 }
 
@@ -487,15 +470,11 @@ fn picked_prepack_abi_separation() {
     let f16_form = named("trellis_k2p5_pmul1x_f16").unwrap();
     let single = picked_trellis([8, 4, 128, 128], true, true, 0);
     let entries_of = |g: &tessera_graph::Graph, pins: Pins| {
-        let recipe = Recipe {
-            pins,
-            compute: Compute::Bf16,
-            favor: Some("picked_trellis_prefill".into()),
-            require_favored: true,
-            ..Recipe::default()
-        };
-        let dev = Device::default().on(cuda.clone()).with(&recipe);
-        entries(&low(g, 512, &dev), |_| true)
+        let dev = Device::default()
+            .on(cuda.clone())
+            .with_compute(Compute::Bf16);
+        let dev = dev.pinned(pins).favoring("picked_trellis_prefill");
+        entries(&low(g, 512, &dev.requiring_favored(true)), |_| true)
     };
     let e_mx8 = entries_of(&single, Pins::default().pin("w", mx8_form));
     let e_f16 = entries_of(&single, Pins::default().pin("w", f16_form));
@@ -568,16 +547,10 @@ fn dense_prepack_abi_separation() {
             .on(cuda.clone())
             .with_compute(Compute::Bf16)
             .pinned(pins);
-        low(g, 48, &dev)
-            .steps
+        let texts = cuda_texts(&low(g, 48, &dev));
+        texts
             .into_iter()
-            .filter_map(|s| match s.kernel.source() {
-                Source::Fixed { text, entry } => Some((
-                    entry,
-                    text[Backend::Cuda].contains("#define DTR_FORCE_FP16 1"),
-                )),
-                _ => None,
-            })
+            .map(|(_, e, t)| (e, t.contains(FORCE_FP16)))
             .collect()
     };
     for (base, graph, mx, half, fused) in [
@@ -616,38 +589,25 @@ fn mul1_f16_cuda() {
     for fname in forms {
         let (k2, _) = parse_form_half(fname).unwrap();
         let dev = pinned(&plat, Compute::Bf16, fname);
-        let fixed = |g, rows| {
-            low(g, rows, &dev)
-                .steps
-                .into_iter()
-                .filter_map(|s| match s.kernel.source() {
-                    Source::Fixed { text, entry } => {
-                        Some((entry.to_string(), text[Backend::Cuda].to_string()))
-                    }
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-        };
+        let fixed = |g, rows| cuda_texts(&low(g, rows, &dev));
         for (rows, want) in [(1, "dtr_m1f1"), (8, "dtr_m1f1"), (16, "dtr_m1f2")] {
             let got = fixed(&g_big, rows);
             assert!(
-                got.iter().any(|(e, _)| e == want),
+                got.iter().any(|(_, e, _)| *e == want),
                 "{fname} {rows}: {got:?}"
             );
         }
         let got = fixed(&g_big, 2048);
-        let (_, text) = got.iter().find(|(e, _)| e == "dtr_pre_m1f_16").unwrap();
+        let (_, _, text) = got.iter().find(|(_, e, _)| *e == "dtr_pre_m1f_16").unwrap();
+        let k2_def = format!("#define PRE_ONLY_K2 {k2}");
         assert!(
-            text.contains("#define DTR_FORCE_FP16 1")
-                && text.contains(&format!("#define PRE_ONLY_K2 {k2}")),
+            text.contains(FORCE_FP16) && text.contains(&k2_def),
             "{fname}"
         );
-        assert!(
-            fixed(&picked, 4)
-                .iter()
-                .all(|(e, _)| !e.starts_with("ptr_")),
-            "{fname}"
-        );
+        let ptr = fixed(&picked, 4)
+            .iter()
+            .any(|(_, e, _)| e.starts_with("ptr_"));
+        assert!(!ptr, "{fname}");
     }
     let Some((target, _)) = live_cuda() else {
         return;

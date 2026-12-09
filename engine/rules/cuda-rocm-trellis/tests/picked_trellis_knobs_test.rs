@@ -7,7 +7,7 @@ use tessera_graph::Graph;
 use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, named};
-use tessera_lower::{Compute, Device, Knobs, Pins, Platform, Settings, Source, lower};
+use tessera_lower::{Compute, Device, Knobs, Pins, Plan, Platform, Settings, Source, lower};
 use tessera_rule_cases::testing::trellis::{
     PickedCase, entries, entry_of, live_cuda, low, moe_dev, moe_graph, moe_spec, pre_step, sm120,
 };
@@ -195,66 +195,29 @@ fn picked_splitk_parity() {
     let mut rng = Noise(0x5B17_91C3);
     const W: Option<&[u32]> = Some(&[2, 3, 4, 3, 2, 4, 3, 4]);
     let (k3, mx) = ("trellis_k3_pmcgx", "trellis_mix_pmcgx");
-    let (e3, eg) = ("ptr_k3_pmcgx_sk_t", "ptr_gen_sk");
+    let (k4, k2p) = ("trellis_k4_pmcgx", "trellis_k2_pmul1x");
+    let (e3, e4) = ("ptr_k3_pmcgx_sk_t", "ptr_k4_pmcgx_sk_t");
+    let (e2p, emx, eg) = ("ptr_k2_pmul1x_sk", "ptr_pmcgx_sk_t", "ptr_gen_sk");
+    let (t, f) = (true, false);
+    let sk5 = "split_k=5,evict=0,min_blocks=8,reduce_min_blocks=4";
+    let (sk3, sk2) = ("split_k=3,evict=0", "split_k=2,gen_min_blocks=8");
     let cases: [Spec; 9] = [
-        (k3, None, [true, true, false], [0, 1, 1], e3, "split_k=2"),
-        (k3, None, [true, false, false], [1, 2, 2], e3, "split_k=3"),
-        (
-            k3,
-            None,
-            [true, true, true],
-            [0, 1, 1],
-            e3,
-            "split_k=5,evict=0,min_blocks=8,reduce_min_blocks=4",
-        ),
-        (
-            "trellis_k4_pmcgx",
-            None,
-            [true, true, false],
-            [2, 1, 1],
-            "ptr_k4_pmcgx_sk_t",
-            "split_k=4",
-        ),
+        (k3, None, [t, t, f], [0, 1, 1], e3, "split_k=2"),
+        (k3, None, [t, f, f], [1, 2, 2], e3, "split_k=3"),
+        (k3, None, [t, t, t], [0, 1, 1], e3, sk5),
+        (k4, None, [t, t, f], [2, 1, 1], e4, "split_k=4"),
         (
             "trellis_k4",
             None,
-            [true, true, false],
+            [t, t, f],
             [0, 1, 1],
             "ptr_k4_mcg_sk",
             "split_k=2",
         ),
-        (
-            "trellis_k2_pmul1x",
-            None,
-            [true, true, false],
-            [0, 1, 1],
-            "ptr_k2_pmul1x_sk",
-            "split_k=2",
-        ),
-        (
-            mx,
-            W,
-            [true, true, true],
-            [0, 1, 1],
-            "ptr_pmcgx_sk_t",
-            "split_k=3,evict=0",
-        ),
-        (
-            mx,
-            W,
-            [false, true, false],
-            [0, 1, 2],
-            eg,
-            "split_k=2,gen_min_blocks=8",
-        ),
-        (
-            "trellis_mix",
-            W,
-            [true, true, false],
-            [0, 2, 1],
-            eg,
-            "split_k=3",
-        ),
+        (k2p, None, [t, t, f], [0, 1, 1], e2p, "split_k=2"),
+        (mx, W, [t, t, t], [0, 1, 1], emx, sk3),
+        (mx, W, [f, t, f], [0, 1, 2], eg, sk2),
+        ("trellis_mix", W, [t, t, f], [0, 2, 1], eg, "split_k=3"),
     ];
     for spec in cases {
         check_one(&plat, &settings, spec, &mut rng);
@@ -310,27 +273,14 @@ fn picked_k2_smem_lower() {
         (entry_of(step), step.kernel.needs().group_bytes)
     };
     let (k2, k3) = ("trellis_k2_mul1", "trellis_k3_mul1");
+    let (b4, b3) = ("pre_min_blocks=4", "pre_min_blocks=3");
     for (g, f, rows, sp, want, smem) in [
         (&g_t, k2, 48, "", "ptr_pre8_k2_mul1_t", 21_248),
         (&g_t, k2, 256, "", "ptr_pre16_k2_mul1_t", 34_816),
         (&g_t, k3, 48, "", "ptr_pre8_k3_mul1_t", 25_600),
         (&g_t, k3, 256, "", "ptr_pre16_k3_mul1_t", 40_960),
-        (
-            &g_t,
-            k2,
-            48,
-            "pre_min_blocks=4",
-            "ptr_pre8_k2_mul1_t",
-            25_600,
-        ),
-        (
-            &g_t,
-            k2,
-            256,
-            "pre_min_blocks=3",
-            "ptr_pre16_k2_mul1_t",
-            40_960,
-        ),
+        (&g_t, k2, 48, b4, "ptr_pre8_k2_mul1_t", 25_600),
+        (&g_t, k2, 256, b3, "ptr_pre16_k2_mul1_t", 40_960),
         (&g_u, k2, 48, "", "ptr_pre8_gen", 25_600),
     ] {
         assert_eq!(pre(g, f, rows, sp), (want, smem));
@@ -413,90 +363,59 @@ fn check_prefill(
     );
 }
 
+/// `key` at plan rows `rows` hits on `sm_120` alone.
+fn check_scope(
+    g: &Graph,
+    b: &Device,
+    [rows, miss]: [u64; 2],
+    key: &str,
+    f: &dyn Fn(&Plan) -> bool,
+) {
+    for (r, chip, hit) in [
+        (rows, "sm_120", true),
+        (miss, "sm_120", false),
+        (rows, "sm_121", false),
+    ] {
+        let mut dev = b.clone();
+        let spec = format!("{key},rows={r}..{r},chip={chip}");
+        dev.knobs.parse(&spec).unwrap();
+        assert_eq!(f(&low(g, rows, &dev)), hit, "{spec}");
+    }
+}
+
 #[test]
 fn picked_scoped_knobs() {
-    let plat = cuda_platform();
-    let base = dev_with(plat, "trellis_k3_pmcgx", false, "");
-    let check_scope = |g: &Graph,
-                       b: &Device,
-                       rows: u64,
-                       key: &str,
-                       cases: &[(u64, &str, bool)],
-                       f: &dyn Fn(&tessera_lower::Plan) -> bool| {
-        for &(r, chip, hit) in cases {
-            let mut dev = b.clone();
-            let spec = format!("{key},rows={r}..{r},chip={chip}");
-            dev.knobs.parse(&spec).unwrap();
-            assert_eq!(f(&low(g, rows, &dev)), hit, "{spec}");
-        }
-    };
+    let base = dev_with(cuda_platform(), "trellis_k3_pmcgx", false, "");
     let g = picked_trellis([128, 8, 2304, 1152], true, true, 0);
-    check_scope(
-        &g,
-        &base,
-        1,
-        "picked_trellis:evict=0",
-        &[
-            (1, "sm_120", true),
-            (8, "sm_120", false),
-            (1, "sm_121", false),
-        ],
-        &|p| {
-            preamble(p.steps.iter().find(|s| s.rule == "picked_trellis").unwrap())
-                .contains("#define PTR_EVICT 0")
-        },
-    );
+    let evict = |p: &Plan| {
+        let step = p.steps.iter().find(|s| s.rule == "picked_trellis");
+        preamble(step.unwrap()).contains("#define PTR_EVICT 0")
+    };
+    check_scope(&g, &base, [1, 8], "picked_trellis:evict=0", &evict);
     let g_pf = picked_trellis([8, 8, 256, 256], true, true, 0);
-    let pf_base = base
-        .with_compute(Compute::Bf16)
-        .favoring("picked_trellis_prefill");
-    check_scope(
-        &g_pf,
-        &pf_base,
-        64,
-        "picked_trellis:pre_min_blocks=3",
-        &[
-            (64, "sm_120", true),
-            (512, "sm_120", false),
-            (64, "sm_121", false),
-        ],
-        &|p| preamble(pre_step(p)).contains("#define DTR_T8_BLK 3"),
-    );
-    let g_dec = moe_graph(
-        moe_spec([512, 10, 2560, 512], [true, true], None, false),
-        None,
-    );
+    let pf_base = base.with_compute(Compute::Bf16);
+    let pf_base = pf_base.favoring("picked_trellis_prefill");
+    let blk = |p: &Plan| preamble(pre_step(p)).contains("#define DTR_T8_BLK 3");
+    let key = "picked_trellis:pre_min_blocks=3";
+    check_scope(&g_pf, &pf_base, [64, 512], key, &blk);
+    let spec = moe_spec([512, 10, 2560, 512], [true, true], None, false);
+    let g_dec = moe_graph(spec, None);
     let dec_plat = sm120("NVIDIA sm_120", 170, 1792e9);
     let dec_base = moe_dev(&dec_plat, Compute::Bf16, "trellis_k3_pmcgx", false);
-    check_scope(
-        &g_dec,
-        &dec_base,
-        1,
-        "picked_trellis_decode:dual_ob_min_rows=1",
-        &[
-            (1, "sm_120", true),
-            (10, "sm_120", false),
-            (1, "sm_121", false),
-        ],
-        &|p| {
-            entries(p, |r| r == "picked_trellis_decode")
-                .iter()
-                .any(|e| e.starts_with("dec_down_d_"))
-        },
-    );
+    let dual = |p: &Plan| {
+        let es = entries(p, |r| r == "picked_trellis_decode");
+        es.iter().any(|e| e.starts_with("dec_down_d_"))
+    };
+    let key = "picked_trellis_decode:dual_ob_min_rows=1";
+    check_scope(&g_dec, &dec_base, [1, 10], key, &dual);
 }
 
 #[test]
 fn picked_mix_no_rows() {
     let plat = cuda_platform();
     // Fixed 64 mix rows (down.rows=256), no named Rows.
-    let mut g = freeze_local_rows(
-        moe_graph(
-            moe_spec([8, 4, 256, 256], [false, false], None, false),
-            None,
-        ),
-        64,
-    );
+    let spec = moe_spec([8, 4, 256, 256], [false, false], None, false);
+    let mut g = freeze_local_rows(moe_graph(spec, None), 64);
     g.dims.retain(|d| d.name != Rows);
     let lower_mix = |specs: &[&str]| {
         let mut dev = moe_dev(&plat, Compute::Bf16, "trellis_k3_pmcgx", false)

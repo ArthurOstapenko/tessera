@@ -9,8 +9,8 @@ use tessera_graph::{
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, Load, named};
 use tessera_lower::{
-    Compute, Device, Limits, Pins, Plan, Platform, Recipe, Scoped, Settings, Source, Step, Weight,
-    lower,
+    Compute, Device, Limits, Pins, Plan, Platform, Recipe, Scoped, Settings, Shape, Source, Step,
+    Weight, lower,
 };
 use tessera_mem::trellis;
 use tessera_run::{Run, open};
@@ -134,6 +134,16 @@ pub fn entries(plan: &Plan, keep: impl Fn(&str) -> bool) -> Vec<&'static str> {
 /// Lowers `g` at `rows` rows.
 pub fn low(g: &Graph, rows: u64, dev: &Device) -> Plan {
     lower(g, 0, &[(Rows, rows)], dev).unwrap()
+}
+
+/// Argument count and `across` of the first `name` launch.
+pub fn grid(plan: &Plan, name: &str) -> (usize, usize) {
+    let step = plan.steps.iter().find(|s| s.kernel.name() == name);
+    let launch = &step.unwrap().kernel.launches(step.unwrap())[0];
+    let Shape::Grid { across, .. } = launch.shape else {
+        panic!("{name}: expected a grid launch");
+    };
+    (launch.args.len(), across)
 }
 
 /// Whether the text of fixed entry `want` contains `needle`.
@@ -316,40 +326,55 @@ fn add_row(g: &mut Graph, stages: Vec<Stage>, args: Vec<NodeId>, ty: TensorType)
     push_node(g, Op::Row(Row(stages)), args, ty)
 }
 
+/// Replaces input 0 by `x * signs_in`, else by `x * 1`.
+pub fn wrap_x(g: &mut Graph, signs: bool) {
+    let (x_ty, first) = (g.nodes[0].ty.clone(), g.nodes.len());
+    let (stage, args) = if signs {
+        let ty = TensorType::new(vec![x_ty.shape.0[1].clone()], DType::F32);
+        push_weight(g, "signs_in", ty);
+        (Stage::Mul, vec![NodeId(0), NodeId(2)])
+    } else {
+        (Stage::Scale(1.0), vec![NodeId(0)])
+    };
+    add_row(g, vec![stage], args, x_ty);
+    let extra: Vec<Node> = g.nodes.drain(first..).collect();
+    let delta = extra.len() as u32;
+    for (off, nd) in extra.into_iter().enumerate() {
+        g.nodes.insert(2 + off, nd);
+    }
+    let shift = |v: u32| if v >= 2 { v + delta } else { v };
+    for nd in &mut g.nodes[(2 + delta as usize)..] {
+        for arg in &mut nd.args {
+            arg.0 = if arg.0 == 0 { 1 + delta } else { shift(arg.0) };
+        }
+    }
+    for reg in &mut g.regions {
+        reg.start.0 += delta;
+        reg.end.0 += delta;
+        for a in reg.inputs.iter_mut().chain(reg.outputs.iter_mut()) {
+            a.0 = shift(a.0);
+        }
+    }
+    for out in &mut g.entries[0].outputs {
+        out.node.0 = shift(out.node.0);
+    }
+}
+
 /// A gated MoE. `scope_proj` puts one matmul in a layer.
 pub fn moe_graph(spec: MoeSpec, scope_proj: Option<&str>) -> Graph {
-    let (e, k, h, f, o) = (
-        spec.experts as u64,
-        spec.top_k as u64,
-        spec.hidden as u64,
-        spec.ffn as u64,
-        spec.out_dim as u64,
-    );
+    let s = spec;
+    let [e, k, h, f, o] = [s.experts, s.top_k, s.hidden, s.ffn, s.out_dim].map(|d| d as u64);
     let mut g = picked_trellis([e, k, h, f], true, true, 0);
     let up_node = g.entries[0].outputs[0].node;
     let r_dim = DimExpr::from(Rows);
-    let (k_dim, h_dim, f_dim, o_dim) = (
-        DimExpr::Const(k),
-        DimExpr::Const(h),
-        DimExpr::Const(f),
-        DimExpr::Const(o),
-    );
-    let ffn_ty = TensorType::new(
-        vec![r_dim.clone(), k_dim.clone(), f_dim.clone()],
-        DType::F32,
-    );
-    let out3_ty = TensorType::new(
-        vec![r_dim.clone(), k_dim.clone(), o_dim.clone()],
-        DType::F32,
-    );
+    let [k_dim, h_dim, f_dim, o_dim] = [k, h, f, o].map(DimExpr::Const);
+    let f32_ty = |dims: Vec<DimExpr>| TensorType::new(dims, DType::F32);
+    let rk = |d: &DimExpr| f32_ty(vec![r_dim.clone(), k_dim.clone(), d.clone()]);
+    let (ffn_ty, out3_ty) = (rk(&f_dim), rk(&o_dim));
 
     if scope_proj == Some("up") {
-        let mm_i = g
-            .nodes
-            .iter()
-            .position(|n| matches!(n.op, Op::Matmul))
-            .unwrap();
-        scope_node(&mut g, NodeId(mm_i as u32));
+        let mm_i = g.nodes.iter().position(|n| matches!(n.op, Op::Matmul));
+        scope_node(&mut g, NodeId(mm_i.unwrap() as u32));
     }
 
     let gate_base = g.weights.len() as u32;
@@ -360,212 +385,101 @@ pub fn moe_graph(spec: MoeSpec, scope_proj: Option<&str>) -> Graph {
     }
     let dn_base = g.weights.len() as u32;
     let dn_shapes = [
-        vec![DimExpr::Const(e), o_dim.clone(), f_dim.clone()],
-        vec![DimExpr::Const(e), f_dim.clone()],
-        vec![DimExpr::Const(e), o_dim.clone()],
+        vec![o_dim.clone(), f_dim.clone()],
+        vec![f_dim.clone()],
+        vec![o_dim.clone()],
     ];
     for (idx, sh) in dn_shapes.into_iter().enumerate() {
         let mut wt = g.weights[idx].clone();
         wt.path.push(PathSeg::Field("down".into()));
-        wt.ty = TensorType::new(sh, DType::F32);
+        wt.ty = f32_ty([vec![DimExpr::Const(e)], sh].concat());
         g.weights.push(wt);
     }
 
-    let add_proj = |g: &mut Graph,
-                    tag: &str,
-                    src: NodeId,
-                    w_off: u32,
-                    in_d: &DimExpr,
-                    out_d: &DimExpr|
-     -> NodeId {
-        let mut gather = |slot: u32, dims: Vec<DimExpr>| {
+    let add_proj = |g: &mut Graph, tag: &str, src: NodeId, w_off: u32, io: [&DimExpr; 2]| {
+        let mut gather = |slot: u32, ty: TensorType| {
             let wt_ty = g.weights[(w_off + slot) as usize].ty.clone();
             let wn = push_node(g, Op::Weight(w_off + slot), vec![], wt_ty);
-            push_node(
-                g,
-                Op::Select(Select::Gather),
-                vec![wn, NodeId(1)],
-                TensorType::new(dims, DType::F32),
-            )
+            push_node(g, Op::Select(Select::Gather), vec![wn, NodeId(1)], ty)
         };
-        let gw = gather(
-            0,
-            vec![r_dim.clone(), k_dim.clone(), out_d.clone(), in_d.clone()],
-        );
-        let gsu = gather(1, vec![r_dim.clone(), k_dim.clone(), in_d.clone()]);
-        let gsv = gather(2, vec![r_dim.clone(), k_dim.clone(), out_d.clone()]);
-        let in_ty = TensorType::new(vec![r_dim.clone(), k_dim.clone(), in_d.clone()], DType::F32);
-        let y_ty = TensorType::new(
-            vec![r_dim.clone(), k_dim.clone(), out_d.clone()],
-            DType::F32,
-        );
+        let [in_d, out_d] = io;
+        let (in_ty, y_ty) = (rk(in_d), rk(out_d));
+        let w_dims = [&r_dim, &k_dim, out_d, in_d].map(|d| d.clone());
+        let gw = gather(0, f32_ty(w_dims.to_vec()));
+        let gsu = gather(1, in_ty.clone());
+        let gsv = gather(2, y_ty.clone());
+        let had = vec![Stage::Hadamard { block: 128 }];
         let sc = add_row(g, vec![Stage::Mul], vec![src, gsu], in_ty.clone());
-        let rot = add_row(g, vec![Stage::Hadamard { block: 128 }], vec![sc], in_ty);
+        let rot = add_row(g, had.clone(), vec![sc], in_ty);
         let mm = push_node(g, Op::Matmul, vec![rot, gw], y_ty.clone());
         if scope_proj == Some(tag) {
             scope_node(g, mm);
         }
-        let yt = add_row(
-            g,
-            vec![Stage::Hadamard { block: 128 }],
-            vec![mm],
-            y_ty.clone(),
-        );
+        let yt = add_row(g, had, vec![mm], y_ty.clone());
         add_row(g, vec![Stage::Mul], vec![yt, gsv], y_ty)
     };
 
-    let x_bcast = g
-        .nodes
-        .iter()
-        .find(|n| matches!(&n.op, Op::Row(rw) if rw.0 == [Stage::Mul]))
-        .unwrap()
-        .args[0];
-    let gate_node = add_proj(&mut g, "gate", x_bcast, gate_base, &h_dim, &f_dim);
+    let x_mul = |n: &&Node| matches!(&n.op, Op::Row(rw) if rw.0 == [Stage::Mul]);
+    let x_bcast = g.nodes.iter().find(x_mul).unwrap().args[0];
+    let gate_node = add_proj(&mut g, "gate", x_bcast, gate_base, [&h_dim, &f_dim]);
 
+    let row = |g: &mut Graph, st: Stage, x: NodeId| add_row(g, vec![st], vec![x], ffn_ty.clone());
+    let mul = |g: &mut Graph, st: Stage, a: NodeId, b: NodeId| {
+        add_row(g, vec![st], vec![a, b], ffn_ty.clone())
+    };
     let (up_act, gate_act) = if let Some(cap) = spec.softcap {
         let cap_it = |g: &mut Graph, x: NodeId| {
-            let a = add_row(g, vec![Stage::Scale(cap.recip())], vec![x], ffn_ty.clone());
-            let b = add_row(g, vec![Stage::Act(Act::Tanh)], vec![a], ffn_ty.clone());
-            add_row(g, vec![Stage::Scale(cap)], vec![b], ffn_ty.clone())
+            let a = row(g, Stage::Scale(cap.recip()), x);
+            let b = row(g, Stage::Act(Act::Tanh), a);
+            row(g, Stage::Scale(cap), b)
         };
         let u_c = cap_it(&mut g, up_node);
         let g_c = cap_it(&mut g, gate_node);
-        let half = add_row(&mut g, vec![Stage::Scale(0.5)], vec![g_c], ffn_ty.clone());
-        let gh = add_row(
-            &mut g,
-            vec![Stage::Scale(0.5)],
-            vec![gate_node],
-            ffn_ty.clone(),
-        );
-        let th = add_row(
-            &mut g,
-            vec![Stage::Act(Act::Tanh)],
-            vec![gh],
-            ffn_ty.clone(),
-        );
-        let mul = add_row(&mut g, vec![Stage::Mul], vec![half, th], ffn_ty.clone());
-        (
-            u_c,
-            add_row(&mut g, vec![Stage::Add], vec![half, mul], ffn_ty.clone()),
-        )
+        let half = row(&mut g, Stage::Scale(0.5), g_c);
+        let gh = row(&mut g, Stage::Scale(0.5), gate_node);
+        let th = row(&mut g, Stage::Act(Act::Tanh), gh);
+        let swung = mul(&mut g, Stage::Mul, half, th);
+        (u_c, mul(&mut g, Stage::Add, half, swung))
     } else if let Some(cap) = spec.clamp {
-        let u_min = add_row(&mut g, vec![Stage::Min(cap)], vec![up_node], ffn_ty.clone());
-        let u_c = add_row(&mut g, vec![Stage::Max(-cap)], vec![u_min], ffn_ty.clone());
-        let g_c = add_row(
-            &mut g,
-            vec![Stage::Min(cap)],
-            vec![gate_node],
-            ffn_ty.clone(),
-        );
-        let si = add_row(
-            &mut g,
-            vec![Stage::Act(Act::Silu)],
-            vec![g_c],
-            ffn_ty.clone(),
-        );
-        (u_c, si)
+        let u_min = row(&mut g, Stage::Min(cap), up_node);
+        let u_c = row(&mut g, Stage::Max(-cap), u_min);
+        let g_c = row(&mut g, Stage::Min(cap), gate_node);
+        (u_c, row(&mut g, Stage::Act(Act::Silu), g_c))
     } else {
-        let si = add_row(
-            &mut g,
-            vec![Stage::Act(Act::Silu)],
-            vec![gate_node],
-            ffn_ty.clone(),
-        );
-        (up_node, si)
+        (up_node, row(&mut g, Stage::Act(Act::Silu), gate_node))
     };
-    let mid = add_row(&mut g, vec![Stage::Mul], vec![gate_act, up_act], ffn_ty);
-    let mut out = add_proj(&mut g, "down", mid, dn_base, &f_dim, &o_dim);
+    let mid = mul(&mut g, Stage::Mul, gate_act, up_act);
+    let mut out = add_proj(&mut g, "down", mid, dn_base, [&f_dim, &o_dim]);
 
     if spec.signs_out {
-        let idx = g.weights.len() as u32;
-        let mut wt = g.weights[2].clone();
-        wt.path = vec![PathSeg::Field("signs_out".into())];
-        wt.ty = TensorType::new(vec![o_dim.clone()], DType::F32);
-        g.weights.push(wt);
-        let sg = push_node(
-            &mut g,
-            Op::Weight(idx),
-            vec![],
-            TensorType::new(vec![o_dim.clone()], DType::F32),
-        );
+        let sg = push_weight(&mut g, "signs_out", f32_ty(vec![o_dim.clone()]));
         out = add_row(&mut g, vec![Stage::Mul], vec![out, sg], out3_ty);
     }
 
     if let Some(axis) = spec.mix_axis {
         let (w_shape, out_shape) = if axis == 0 && spec.axis_shapes {
-            (vec![r_dim], vec![k_dim, o_dim])
+            (vec![r_dim.clone()], vec![k_dim.clone(), o_dim])
         } else {
-            (vec![r_dim.clone(), k_dim], vec![r_dim, o_dim])
+            (
+                vec![r_dim.clone(), k_dim.clone()],
+                vec![r_dim.clone(), o_dim],
+            )
         };
-        let wt_ty = TensorType::new(w_shape, DType::F32);
+        let wt_ty = f32_ty(w_shape);
         let port = g.entries[0].inputs.len() as u32;
-        g.entries[0].inputs.push(Port {
-            role: Role::Logits,
-            ty: wt_ty.clone(),
-        });
+        let (role, ty) = (Role::Logits, wt_ty.clone());
+        g.entries[0].inputs.push(Port { role, ty });
         let w_in = push_node(&mut g, Op::Input { entry: 0, port }, vec![], wt_ty.clone());
         let mix_w = if spec.bf16_w {
             add_row(&mut g, vec![Stage::Scale(1.0)], vec![w_in], wt_ty)
         } else {
             w_in
         };
-        let mix_ty = TensorType::new(out_shape, DType::F32);
-        out = push_node(&mut g, Op::Mix(axis), vec![out, mix_w], mix_ty);
+        out = push_node(&mut g, Op::Mix(axis), vec![out, mix_w], f32_ty(out_shape));
     }
     g.entries[0].outputs[0].node = out;
-
-    let mut extra = Vec::new();
-    if spec.signs_in {
-        let idx = g.weights.len() as u32;
-        let mut wt = g.weights[1].clone();
-        wt.path = vec![PathSeg::Field("signs_in".into())];
-        wt.ty = TensorType::new(vec![h_dim.clone()], DType::F32);
-        g.weights.push(wt);
-        extra.push(Node {
-            op: Op::Weight(idx),
-            args: vec![],
-            ty: TensorType::new(vec![h_dim], DType::F32),
-            numerics: None,
-        });
-        extra.push(Node {
-            op: Op::Row(Row(vec![Stage::Mul])),
-            args: vec![NodeId(0), NodeId(2)],
-            ty: g.nodes[0].ty.clone(),
-            numerics: None,
-        });
-    } else if spec.bf16_io {
-        extra.push(Node {
-            op: Op::Row(Row(vec![Stage::Scale(1.0)])),
-            args: vec![NodeId(0)],
-            ty: g.nodes[0].ty.clone(),
-            numerics: None,
-        });
-    }
-    if !extra.is_empty() {
-        let delta = extra.len() as u32;
-        let repl = 1 + delta;
-        for (off, nd) in extra.into_iter().enumerate() {
-            g.nodes.insert(2 + off, nd);
-        }
-        for nd in &mut g.nodes[(2 + delta as usize)..] {
-            for arg in &mut nd.args {
-                arg.0 = match arg.0 {
-                    0 => repl,
-                    v if v >= 2 => v + delta,
-                    v => v,
-                };
-            }
-        }
-        for reg in &mut g.regions {
-            reg.start.0 += delta;
-            reg.end.0 += delta;
-            for a in reg.inputs.iter_mut().chain(reg.outputs.iter_mut()) {
-                if a.0 >= 2 {
-                    a.0 += delta;
-                }
-            }
-        }
-        g.entries[0].outputs[0].node = NodeId(out.0 + delta);
+    if spec.signs_in || spec.bf16_io {
+        wrap_x(&mut g, spec.signs_in);
     }
     g
 }

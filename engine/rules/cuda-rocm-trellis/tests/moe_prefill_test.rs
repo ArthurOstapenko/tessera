@@ -3,20 +3,19 @@
 use tessera_cuda_rocm_trellis as _;
 use tessera_device_linear as _;
 use tessera_gpukit::backend::Backend;
-use tessera_graph::DimName::Rows;
 use tessera_graph::{Graph, Order};
 use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::named;
-use tessera_lower::{Compute, Device, Plan, Platform, Settings, Shape, Source, Weight, lower};
+use tessera_lower::{Compute, Device, Plan, Platform, Settings, Weight};
 use tessera_rule_cases::testing::trellis::{
-    MoeSpec, entries, fill_f32, gpu_platform, layer_scope, live_cuda, moe_dev, moe_graph,
-    pack_cycled, sm120,
+    MoeSpec, entries, fill_f32, gpu_platform, grid, has_def, layer_scope, live_cuda, low, moe_dev,
+    moe_graph, pack_cycled, sm120,
 };
 use tessera_run::open;
 use tessera_run::overrides::{Overrides, Pending};
-use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
+use tessera_testkit::{Noise, Scratch, cosine_f32, max_abs_diff};
 
 type GpuCtx = (Settings, Platform);
 
@@ -55,10 +54,6 @@ fn spec_dims(experts: usize, top_k: usize, hidden: usize, ffn: usize, out_dim: u
     }
 }
 
-fn low(g: &Graph, rows: u64, dev: &Device) -> Plan {
-    lower(g, 0, &[(Rows, rows)], dev).unwrap()
-}
-
 fn has_rule(p: &Plan, rule: &str) -> bool {
     p.steps.iter().any(|s| s.rule == rule)
 }
@@ -66,15 +61,6 @@ fn has_rule(p: &Plan, rule: &str) -> bool {
 fn live_gpu() -> Option<GpuCtx> {
     let ctx = live_cuda()?;
     ctx.1.row.as_ref()?.fp16_tile.map(|_| ctx)
-}
-
-fn has_def(plan: &Plan, want: &str, needle: &str) -> bool {
-    plan.steps.iter().any(|s| match s.kernel.source() {
-        Source::Fixed { entry, text, .. } if entry == want => {
-            text.0.iter().any(|t| t.contains(needle))
-        }
-        _ => false,
-    })
 }
 
 fn assert_entries(tag: &str, plan: &Plan, wants: &[&str]) {
@@ -227,59 +213,33 @@ fn pf_select_rules() {
         low(g, r, &moe_dev(p, c, f, bf))
     };
     let plan = low(&g, 128, &dev);
-    assert_entries(
-        "k3_default",
-        &plan,
-        &["pf_prep2", "pf_fc1_k3", "pf_dn2_k3", "ptr_cast_bf16"],
-    );
-    let g_now = moe_graph(
-        MoeSpec {
-            bf16_w: false,
-            ..spec
-        },
-        None,
-    );
-    assert!(!has_rule(&low(&g_now, 128, &dev), "map"));
+    let want = ["pf_prep2", "pf_fc1_k3", "pf_dn2_k3", "ptr_cast_bf16"];
+    assert_entries("k3_default", &plan, &want);
+    let (mut s_now, mut s_f32, mut s_ax0) = (spec, spec, spec);
+    s_now.bf16_w = false;
+    (s_f32.bf16_io, s_f32.softcap, s_ax0.mix_axis) = (false, Some(25.0), Some(0));
+    assert!(!has_rule(&low(&moe_graph(s_now, None), 128, &dev), "map"));
     let dn_any = |s: &tessera_lower::Step| {
         s.kernel.name() == "picked_trellis_pf_down" && s.kernel.order() == Order::Any
     };
     assert!(plan.steps.iter().any(dn_any));
     let p_ex = pfor(&plat, &g, "trellis_k3_pmcgx", 128, true, Compute::Exact);
-    assert!(
-        !p_ex
-            .steps
-            .iter()
-            .any(|s| s.rule.starts_with("picked_trellis_"))
-    );
-    let g_f32 = moe_graph(
-        MoeSpec {
-            bf16_io: false,
-            softcap: Some(25.0),
-            ..spec
-        },
-        None,
-    );
+    let fused = p_ex
+        .steps
+        .iter()
+        .any(|s| s.rule.starts_with("picked_trellis_"));
+    assert!(!fused);
+    let g_f32 = moe_graph(s_f32, None);
     let mut d_f32 = moe_dev(&plat, Compute::Exact, "trellis_mix_pmcgx", false);
     let p_f16 = low(&g_f32, 128, &d_f32);
     assert_entries("exact_f16", &p_f16, &["ptr_prep2_f16", "ptr_pre8_pmcgx_k2"]);
-    let p_pm = pfor(
-        &plat,
-        &g_f32,
-        "trellis_k3_pmul1x",
-        128,
-        false,
-        Compute::Exact,
-    );
-    assert_entries(
-        "exact_pmul1x",
-        &p_pm,
-        &["ptr_prep2_f16", "ptr_pre8_pmul1x_k2"],
-    );
+    let k3p = "trellis_k3_pmul1x";
+    let p_pm = pfor(&plat, &g_f32, k3p, 128, false, Compute::Exact);
+    let want = ["ptr_prep2_f16", "ptr_pre8_pmul1x_k2"];
+    assert_entries("exact_pmul1x", &p_pm, &want);
     assert!(!p_f16.steps.iter().any(|s| s.kernel.order() == Order::Any));
-    d_f32
-        .knobs
-        .parse("picked_trellis:group_min_rows=512")
-        .unwrap();
+    let gmr = "picked_trellis:group_min_rows=512";
+    d_f32.knobs.parse(gmr).unwrap();
     assert!(!entries(&low(&g_f32, 100, &d_f32), |_| true).contains(&"ptr_prep2_f16"));
 
     for proj in ["up", "gate", "down"] {
@@ -289,24 +249,14 @@ fn pf_select_rules() {
             rec.scoped.push(layer_scope(Compute::Exact));
             let ps = low(&gs, 128, &Device::default().on(plat.clone()).with(&rec));
             let es = entries(&ps, |_| true);
-            assert!(
-                !es.iter()
-                    .any(|e| e.starts_with("ptr_prep2") || e.starts_with("pf_prep2"))
-            );
+            let prep = |e: &&str| e.starts_with("ptr_prep2") || e.starts_with("pf_prep2");
+            assert!(!es.iter().any(prep));
         }
     }
-    let g_ax0 = moe_graph(
-        MoeSpec {
-            mix_axis: Some(0),
-            ..spec
-        },
-        None,
-    );
+    let g_ax0 = moe_graph(s_ax0, None);
     for (gr, rows) in [(&g_ax0, 128u64), (&g, 1)] {
-        assert!(!has_rule(
-            &low(gr, rows, &dev),
-            "picked_trellis_moe_prefill"
-        ));
+        let plan = low(gr, rows, &dev);
+        assert!(!has_rule(&plan, "picked_trellis_moe_prefill"));
     }
 
     let pbf = |p: &Platform, f: &str, r: u64| pfor(p, &g, f, r, true, Compute::Bf16);
@@ -714,18 +664,7 @@ fn pf_fuse_and_swizzle() {
         }
         low(gr, r, &d)
     };
-    let fc1_shape = |p: &Plan| {
-        let s = p
-            .steps
-            .iter()
-            .find(|s| s.kernel.name() == "picked_trellis_pf_fc1")
-            .unwrap();
-        let l = &s.kernel.launches(s)[0];
-        let Shape::Grid { across, .. } = l.shape else {
-            panic!("grid")
-        };
-        (l.args.len(), across)
-    };
+    let fc1_shape = |p: &Plan| grid(p, "picked_trellis_pf_fc1");
     // Verify fuse_prep=0/1/2 plan shape, args, and versioned entries.
     for (fp, ent, prep, argc, across) in [
         ("fuse_prep=0", "pf_fc1_k2", true, 20usize, 4usize),
@@ -758,10 +697,8 @@ fn pf_fuse_and_swizzle() {
         assert!(!has_def(&p, ent, "#define PF_FUSE_PREP"), "{f}");
     }
     // Versioned entry keys isolate unfused and fused override files.
-    let dir = tessera_testkit::scratch(&format!("moe-pf-abi-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let ov = Overrides::<()>::new(dir.clone(), Backend::Cuda);
+    let dir = Scratch::new("moe-pf-abi");
+    let ov = Overrides::<()>::new(dir.to_path_buf(), Backend::Cuda);
     let sc = |k| ov.scan(k, false, String::new);
     let keys = ["pf_fc1_k2", "pf_fc1f1_k2", "pf_fc1f2_k2"];
     for &k in &keys {
@@ -773,7 +710,6 @@ fn pf_fuse_and_swizzle() {
             std::fs::remove_file(&path).unwrap();
         }
     }
-    let _ = std::fs::remove_dir_all(&dir);
     // Check Kimi auto-fuse and down_swizzle auto-bump versus explicit knob.
     let p_auto = pk(&gb10, &mk(7168, 512, 7168), k1p5, 64, &[]);
     assert_entries("auto_kimi", &p_auto, &["pf_fc1f2_k2", "pf_dn2_k2"]);

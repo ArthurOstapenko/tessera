@@ -40,27 +40,13 @@ fn split_reduce_load_stages() {
             pf_min_blocks: None,
         },
     };
-    let lu = split_load(&sk_u, 0).unwrap();
+    let split = |site| split_load(&PickedTrellisSplit { site, ..sk_u }, 0).unwrap();
+    let lu = split(sk_u.site);
     assert_eq!((lu.reads.len(), lu.written), (3, (4 * 8 * 1024 * 2) as f64));
 
     let turned_post0 = sample_site(true, 0, true, false, false);
     let turned_post2 = sample_site(true, 2, true, true, true);
-    let lt0 = split_load(
-        &PickedTrellisSplit {
-            site: turned_post0,
-            ..sk_u
-        },
-        0,
-    )
-    .unwrap();
-    let lt2 = split_load(
-        &PickedTrellisSplit {
-            site: turned_post2,
-            ..sk_u
-        },
-        0,
-    )
-    .unwrap();
+    let (lt0, lt2) = (split(turned_post0), split(turned_post2));
     // Producer reads X, W, IDs, and SU only.
     assert_eq!(
         (lt0.reads.len(), &lt0.reads, lt0.written),
@@ -68,17 +54,12 @@ fn split_reduce_load_stages() {
     );
 
     // Reduce reads partials, IDs, SV, and post extra.
-    let red = |site| {
-        reduce_load(
-            &PickedTrellisReduce {
-                site,
-                ks: 2,
-                min_blocks: None,
-            },
-            0,
-        )
-        .unwrap()
+    let base = PickedTrellisReduce {
+        site: sk_u.site,
+        ks: 2,
+        min_blocks: None,
     };
+    let red = |site| reduce_load(&PickedTrellisReduce { site, ..base }, 0).unwrap();
     let (r0, r2, r7) = (
         red(turned_post0),
         red(turned_post2),
