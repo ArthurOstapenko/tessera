@@ -108,7 +108,7 @@ fn metal_trellis_matches_cpu() {
         ("trellis_k4_pmul1x", 4, 0, &[1, 12, 40]),
         ("trellis_k3", 3, 0, &[1, 6, 12, 40]),
         ("trellis_k2_mul1", 2, 1, &[1, 4, 24]),
-        ("trellis_k3_mul1", 3, 1, &[1, 4, 24, 40]),
+        ("trellis_k3_mul1", 3, 1, &[1, 4, 8, 24, 40]),
         ("trellis_k2_pmul1x_f16", 2, 1, &[1, 3, 24]),
         ("trellis_k3_pmul1x_f16", 3, 2, &[2, 12]),
         ("trellis_k4_pmul1x_f16", 4, 0, &[1, 8, 40]),

@@ -170,9 +170,9 @@ fn entry(t: &TrellisMetal) -> &'static str {
     }
 }
 
-fn smem_bytes(m: usize, mid_rows: usize, pf32_max_rows: usize) -> usize {
+fn smem_bytes(m: usize, book: u32, mid_rows: usize, pf32_max_rows: usize) -> usize {
     if m <= 8 {
-        m.min(4) * 128 * 4
+        m.min(4) * 128 * 4 + usize::from(book == 1 && m == 8) * 2048
     } else if m <= mid_rows {
         PF16_SMEM
     } else if m <= pf32_max_rows {
@@ -186,7 +186,7 @@ fn metal_needs(t: &TrellisMetal) -> Needs {
     let m = t.shape[0];
     Needs {
         lanes: 32,
-        group_bytes: smem_bytes(m, t.mid_rows, t.pf32_max_rows),
+        group_bytes: smem_bytes(m, t.book, t.mid_rows, t.pf32_max_rows),
         group_threads: THREADS,
         tile: m > 8,
         compiler: true,
@@ -267,7 +267,7 @@ fn load(t: &TrellisMetal, _: usize) -> Option<Load> {
         reads,
         written: (4 * t.splits * m * n) as f64,
         flight: 1024.0,
-        group_bytes: smem_bytes(m, t.mid_rows, t.pf32_max_rows) as f64,
+        group_bytes: smem_bytes(m, t.book, t.mid_rows, t.pf32_max_rows) as f64,
         ..Load::default()
     })
 }
