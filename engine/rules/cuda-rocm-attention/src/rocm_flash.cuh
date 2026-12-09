@@ -32,15 +32,34 @@ TESSERA_FN float flash_exp2(float x) {
 }
 
 TESSERA_FN u32 flash_pack_f16(float a, float b) {
-#if defined(__GFX12__)
     float ca = __builtin_amdgcn_fmed3f(a, -65504.0f, 65504.0f);
     float cb = __builtin_amdgcn_fmed3f(b, -65504.0f, 65504.0f);
-#else
-    float ca = fminf(fmaxf(a, -65504.0f), 65504.0f);
-    float cb = fminf(fmaxf(b, -65504.0f), 65504.0f);
-#endif
     auto h = __builtin_amdgcn_cvt_pkrtz(ca, cb);
     return __builtin_bit_cast(u32, h);
+}
+
+TESSERA_FN float flash_max2(float a, float b) {
+    float r;
+    asm("v_max_f32 %0, %1, %2" : "=v"(r) : "v"(a), "v"(b));
+    return r;
+}
+
+TESSERA_FN float flash_max3(float a, float b, float c) {
+    float r;
+    asm("v_max3_f32 %0, %1, %2, %3" : "=v"(r) : "v"(a), "v"(b), "v"(c));
+    return r;
+}
+
+TESSERA_FN u32 flash_xor16_u32(u32 x) {
+#if defined(__GFX11__) || defined(__GFX12__)
+    return __builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false);
+#else
+    return prim::wave_xor_u32(x, 16u);
+#endif
+}
+
+TESSERA_FN float flash_xor16_f32(float x) {
+    return __uint_as_float(flash_xor16_u32(__float_as_uint(x)));
 }
 
 // Expands two finite OCP E4M3 bytes directly to packed FP16x2.
@@ -387,10 +406,10 @@ TESSERA_FN flash_frag flash_prob_frag(flash_f32x8 sv, float m_safe, u32 sel0, u3
     flash_u32x4 pw = {u0, u1, u2, u3};
     return __builtin_bit_cast(flash_frag, pw);
 #else
-    u32 q0p = __shfl_xor(u0, 16);
-    u32 q1p = __shfl_xor(u1, 16);
-    u32 q2p = __shfl_xor(u2, 16);
-    u32 q3p = __shfl_xor(u3, 16);
+    u32 q0p = flash_xor16_u32(u0);
+    u32 q1p = flash_xor16_u32(u1);
+    u32 q2p = flash_xor16_u32(u2);
+    u32 q3p = flash_xor16_u32(u3);
     flash_u32x8 pw = {
         __builtin_amdgcn_perm(q0p, u0, sel0), __builtin_amdgcn_perm(q0p, u0, sel1),
         __builtin_amdgcn_perm(q1p, u1, sel0), __builtin_amdgcn_perm(q1p, u1, sel1),
@@ -408,14 +427,27 @@ TESSERA_FN void rocm_flash_pv(const flash_f32x8 sc[NT_K], flash_f32x8 o_acc[DT],
     float rm = Soft::FLOOR;
 #pragma unroll
     for (u32 nt = 0u; nt < NT_K; nt++) {
-        float a0 = Soft::max2(Soft::max2(sc[nt][0], sc[nt][1]), Soft::max2(sc[nt][2], sc[nt][3]));
-        float a1 = Soft::max2(Soft::max2(sc[nt][4], sc[nt][5]), Soft::max2(sc[nt][6], sc[nt][7]));
-        rm = Soft::max2(rm, Soft::max2(a0, a1));
+        float a0 = flash_max3(sc[nt][0], sc[nt][1], sc[nt][2]);
+        float a1 = flash_max3(sc[nt][3], sc[nt][4], sc[nt][5]);
+        float a2 = flash_max3(sc[nt][6], sc[nt][7], a0);
+        rm = flash_max3(rm, a1, a2);
     }
-    rm = Soft::max2(rm, prim::wave_xor_f32(rm, 16u));
+    rm = Soft::max2(rm, flash_xor16_f32(rm));
     float m_new = Soft::max2(m_max, rm);
     float m_safe = (m_new > Soft::CUT) ? m_new : 0.0f;
-    float alpha = Soft::alpha(m_max, m_safe);
+    float alpha = 1.0f;
+    if constexpr (Soft::V_PREFETCH) {
+        if (__builtin_amdgcn_ballot_w32(m_new > m_max) != 0u) {
+            float a = Soft::alpha(m_max, m_safe);
+            l_sum *= a;
+#pragma unroll
+            for (u32 dt = 0u; dt < DT; dt++)
+#pragma unroll
+                for (u32 e = 0u; e < 8u; e++) o_acc[dt][e] *= a;
+        }
+    } else {
+        alpha = Soft::alpha(m_max, m_safe);
+    }
     float rsum = 0.0f;
 #if defined(__GFX12__)
     if constexpr (DT >= 16u && NT_K == 2u) {
@@ -444,13 +476,6 @@ TESSERA_FN void rocm_flash_pv(const flash_f32x8 sc[NT_K], flash_f32x8 o_acc[DT],
         for (u32 nt = 0u; nt < NT_K; nt++) {
             flash_frag pf = flash_prob_frag<Soft>(sc[nt], m_safe, sel0, sel1, rsum);
             if constexpr (Soft::V_PREFETCH) {
-                if (nt == 0u) {
-#pragma unroll
-                    for (u32 dt = 0u; dt < DT; dt++) {
-#pragma unroll
-                        for (u32 e = 0u; e < 8u; e++) o_acc[dt][e] *= alpha;
-                    }
-                }
                 flash_frag vf0 = Soft::load_v(src, 0u, nt, lane);
 #pragma unroll
                 for (u32 dt = 0u; dt < DT; dt++) {
@@ -475,8 +500,8 @@ TESSERA_FN void rocm_flash_pv(const flash_f32x8 sc[NT_K], flash_f32x8 o_acc[DT],
             }
         }
     }
-    rsum += prim::wave_xor_f32(rsum, 16u);
-    l_sum = Soft::lsum(l_sum, alpha, rsum);
+    rsum += flash_xor16_f32(rsum);
+    l_sum = Soft::V_PREFETCH ? (l_sum + rsum) : Soft::lsum(l_sum, alpha, rsum);
     m_max = m_new;
 }
 

@@ -56,20 +56,24 @@ fn packed_source(
     x_bf16: bool,
     y_bf16: bool,
 ) -> Source {
+    let mut defs = Vec::new();
+    if let Some(v) = bound {
+        let key = if rocm {
+            "FA2_PACKED_WAVES"
+        } else {
+            "FA2_PACKED_MIN_BLOCKS"
+        };
+        defs.push((key, v));
+    }
+    if x_bf16 {
+        defs.push(("FA2_X_BF16", 1));
+    }
+    if y_bf16 {
+        defs.push(("FA2_Y_BF16", 1));
+    }
     if rocm {
-        let defs = bound.map(|v| ("FA2_PACKED_WAVES", v));
         Source::rocm(cuda_prefixed(packed_rocm_source(), defs), entry)
     } else {
-        let mut defs = Vec::new();
-        if let Some(v) = bound {
-            defs.push(("FA2_PACKED_MIN_BLOCKS", v));
-        }
-        if x_bf16 {
-            defs.push(("FA2_X_BF16", 1));
-        }
-        if y_bf16 {
-            defs.push(("FA2_Y_BF16", 1));
-        }
         packed_cuda_source_with(entry, defs)
     }
 }
@@ -88,8 +92,8 @@ fn packed_cuda_cap(width: usize, arch: &str) -> usize {
 
 fn packed_bq(rocm: bool, width: usize) -> usize {
     match (rocm, packed_hpad(width)) {
-        (true, 64 | 80) => 256,
-        (true, 128) | (false, 64 | 80 | 128) => 128,
+        (true, 64 | 80 | 128) => 256,
+        (false, 64 | 80 | 128) => 128,
         _ => FA2_BQ,
     }
 }
@@ -104,8 +108,8 @@ fn packed_bk(rocm: bool, width: usize) -> usize {
 
 fn packed_threads(rocm: bool, width: usize) -> usize {
     match (rocm, packed_hpad(width)) {
-        (true, 64 | 80) => 512,
-        (true, 128) | (false, 64 | 80 | 128) => 256,
+        (true, 64 | 80 | 128) => 512,
+        (false, 64 | 80 | 128) => 256,
         _ => FA2_THREADS,
     }
 }
@@ -117,9 +121,8 @@ fn packed_smem(rocm: bool, width: usize, x_bf16: bool) -> usize {
     let bounds = (bq * 2 + warps * 2) * 4;
     if rocm {
         let bk = packed_bk(true, width);
-        let bufs = if hpad >= 80 { 2 } else { 1 };
-        let kv = bufs * (bk * (hpad + 8) + hpad * bk) * 2;
-        kv.max(bounds)
+        let bufs = if hpad >= 64 { 2 } else { 1 };
+        (bufs * bk * (2 * hpad + 8) * 2).max(bounds)
     } else {
         let bufs = if x_bf16 && hpad <= 80 { 2 } else { 1 };
         bufs * 2 * FA2_BK * hpad * 2 + bounds + (warps * 4 + 4) * 4
@@ -229,11 +232,9 @@ fn packed_launches(k: &PackedAttend, step: &Step) -> Vec<Launch> {
         Arg::count(a.width),
         Arg::count(usize::from(a.mask.causal())),
     ];
-    if !k.rocm {
-        for i in 0..3 {
-            args.push(Arg::count(k.strides[i]));
-            args.push(Arg::count(k.offs[i]));
-        }
+    for i in 0..3 {
+        args.push(Arg::count(k.strides[i]));
+        args.push(Arg::count(k.offs[i]));
     }
     vec![Launch { args, shape }]
 }
@@ -271,15 +272,14 @@ fn check_packed(tree: &Tree, at: T, rocm: bool) -> Option<Result<Vec<Draft>, Str
     let bounds = site.packed?;
     let a = site.sizes;
     let q_name = site.q_form.name();
-    let x_bf16 = match (rocm, q_name, a.k_form.name(), a.v_form.name()) {
-        (_, "f32", "f32", "f32") => false,
-        (false, "bf16", "bf16", "bf16") => true,
-        (true, ..) => return Some(Err("packed fa2 requires f32 io".into())),
+    let x_bf16 = match (q_name, a.k_form.name(), a.v_form.name()) {
+        ("f32", "f32", "f32") => false,
+        ("bf16", "bf16", "bf16") => true,
         _ => return Some(Err("packed fa2 requires matching f32 or bf16 qkv".into())),
     };
-    let y_bf16 = match (rocm, a.out_form.name()) {
-        (_, "f32") => false,
-        (false, "bf16") => true,
+    let y_bf16 = match a.out_form.name() {
+        "f32" => false,
+        "bf16" => true,
         _ => return Some(Err("packed fa2 requires f32 or bf16 out".into())),
     };
     if a.width == 0 || a.width > FA2_MAX_DIM || !a.width.is_multiple_of(8) {
@@ -305,15 +305,9 @@ fn check_packed(tree: &Tree, at: T, rocm: bool) -> Option<Result<Vec<Draft>, Str
     };
     let qw = a.heads * a.width;
     let kvw = a.kv_heads * a.width;
-    let ((q, qs, qo), (k, ks, ko), (v, vs, vo)) = if rocm {
-        ((site.q, qw, 0), (site.k, kvw, 0), (site.v, kvw, 0))
-    } else {
-        (
-            peel_row_slice(tree, site.q, a.queries, qw),
-            peel_row_slice(tree, site.k, a.queries, kvw),
-            peel_row_slice(tree, site.v, a.queries, kvw),
-        )
-    };
+    let (q, qs, qo) = peel_row_slice(tree, site.q, a.queries, qw);
+    let (k, ks, ko) = peel_row_slice(tree, site.k, a.queries, kvw);
+    let (v, vs, vo) = peel_row_slice(tree, site.v, a.queries, kvw);
     let kernel = PackedAttend {
         attn: a,
         scale: site.scale,

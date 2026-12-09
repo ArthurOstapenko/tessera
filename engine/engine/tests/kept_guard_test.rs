@@ -88,33 +88,39 @@ fn vision_native_exact() {
     recipe.settle();
     let probe = [(MERGED, vcfg.max_merged)];
 
-    let sm121 = Device::default()
-        .on(Platform::preset("cuda", "sm_121").unwrap())
-        .with(&recipe);
-    let resolved = resolve_activations(&sm121, &g, 0, &probe).unwrap();
-    assert_eq!(resolved.pins.activations.name(), BF16_FORM.name());
-    assert_eq!(resolved.compute, Compute::Exact);
-    assert_eq!(
-        resolved.pins.site_form(Site::Residual).map(|f| f.name()),
-        Some(BF16_FORM.name())
-    );
-    let plan = lower(&g, 0, &probe, &resolved).unwrap();
-    let packed: Vec<_> = plan
-        .steps
-        .iter()
-        .filter(|s| s.kernel.name() == "flash_packed_cuda")
-        .collect();
-    assert_eq!(packed.len(), vcfg.depth as usize);
-    for s in packed {
-        assert_eq!(s.reads[0], s.reads[1]);
-        assert_eq!(s.reads[1], s.reads[2]);
+    for (be, arch, kernel) in [
+        ("cuda", "sm_121", "flash_packed_cuda"),
+        ("rocm", "gfx1151", "flash_packed_rocm"),
+    ] {
+        let dev = Device::default()
+            .on(Platform::preset(be, arch).unwrap())
+            .with(&recipe);
+        let resolved = resolve_activations(&dev, &g, 0, &probe).unwrap();
+        assert_eq!(
+            resolved.pins.activations.name(),
+            BF16_FORM.name(),
+            "{be} {arch}"
+        );
+        assert_eq!(resolved.compute, Compute::Exact, "{be} {arch}");
+        assert_eq!(
+            resolved.pins.site_form(Site::Residual).map(|f| f.name()),
+            Some(BF16_FORM.name()),
+            "{be} {arch}"
+        );
+        let plan = lower(&g, 0, &probe, &resolved).unwrap();
+        let packed: Vec<_> = plan
+            .steps
+            .iter()
+            .filter(|s| s.kernel.name() == kernel)
+            .collect();
+        assert_eq!(packed.len(), vcfg.depth as usize, "{be} {arch}");
+        for s in packed {
+            assert_eq!(s.reads[0], s.reads[1], "{be} {arch}");
+            assert_eq!(s.reads[1], s.reads[2], "{be} {arch}");
+        }
     }
 
-    for (be, arch) in [
-        ("cuda", "sm_75"),
-        ("rocm", "gfx1151"),
-        ("metal", "applegpu_g15s"),
-    ] {
+    for (be, arch) in [("cuda", "sm_75"), ("metal", "applegpu_g15s")] {
         let dev = Device::default()
             .on(Platform::preset(be, arch).unwrap())
             .with(&recipe);

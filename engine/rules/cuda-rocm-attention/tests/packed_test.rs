@@ -132,13 +132,18 @@ fn packed_gpu_selection() {
             check_single(&packed_graph(h, hk, d, c), 128, &dev, want);
         }
     }
-    let dev120 = Device::default().on(mock_gpu("cuda", "sm_120"));
-    for (dt, pins) in [(DType::F32, Pins::default()), (DType::Bf16, bf16_pins())] {
-        let g = fused_qkv_graph(16, 72, false, dt);
-        let plan = check_single(&g, 128, &dev120.clone().pinned(pins), "flash_packed_cuda");
-        let src = common::fixed_src(plan.steps[0].kernel.source(), Backend::Cuda);
-        assert_eq!(src.contains("#define FA2_X_BF16"), dt == DType::Bf16);
-        assert_eq!(src.contains("#define FA2_Y_BF16"), dt == DType::Bf16);
+    for (be, arch, want, backend) in [
+        ("cuda", "sm_120", "flash_packed_cuda", Backend::Cuda),
+        ("rocm", "gfx1151", "flash_packed_rocm", Backend::Rocm),
+    ] {
+        let dev = Device::default().on(mock_gpu(be, arch));
+        for (dt, pins) in [(DType::F32, Pins::default()), (DType::Bf16, bf16_pins())] {
+            let g = fused_qkv_graph(16, 72, false, dt);
+            let plan = check_single(&g, 128, &dev.clone().pinned(pins), want);
+            let src = common::fixed_src(plan.steps[0].kernel.source(), backend);
+            assert_eq!(src.contains("#define FA2_X_BF16"), dt == DType::Bf16);
+            assert_eq!(src.contains("#define FA2_Y_BF16"), dt == DType::Bf16);
+        }
     }
 }
 
@@ -173,11 +178,9 @@ fn packed_gpu_parity() {
         let cos = cosine_f32(got.floats().unwrap(), want[0].floats().unwrap());
         assert!(cos >= 0.99999, "{want_name} h={h} d={d} cos={cos}");
     }
-    if !matches!(be, Backend::Cuda) {
-        return;
-    }
     for (h, d, lens, c) in [
-        (16usize, 64usize, &[129usize, 73][..], false),
+        (4usize, 16usize, &[13usize, 21][..], true),
+        (16, 64, &[129, 73], false),
         (16, 72, &[196, 68], false),
         (16, 80, &[196, 68], false),
         (16, 128, &[64, 19, 45], true),

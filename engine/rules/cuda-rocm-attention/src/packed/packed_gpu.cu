@@ -21,8 +21,6 @@ TESSERA_FN float fmax_fast(float a, float b) {
 TESSERA_FN u32 umin_u32(u32 a, u32 b) { return a < b ? a : b; }
 TESSERA_FN u32 umax_u32(u32 a, u32 b) { return a > b ? a : b; }
 
-#if defined(TESSERA_CUDA)
-
 #ifdef FA2_X_BF16
 using Fa2In = u16;
 #else
@@ -33,6 +31,8 @@ using Fa2Out = u16;
 #else
 using Fa2Out = float;
 #endif
+
+#if defined(TESSERA_CUDA)
 
 TESSERA_FN float exp2_fast(float x) {
     float r;
@@ -108,42 +108,35 @@ TESSERA_FN u32 fa2_swiz(u32 row, u32 col) {
 
 #else
 
-using v8f = prim::wmma_f32;
-typedef _Float16 f16x2 __attribute__((ext_vector_type(2)));
-using f16_frag = prim::wmma_f16;
-typedef u32 u32x4 __attribute__((ext_vector_type(4)));
-typedef u32 u32x8 __attribute__((ext_vector_type(8)));
+using v8f = flash_f32x8;
+using f16_frag = flash_frag;
 
-TESSERA_FN void lds_barrier() {
-    prim::lds_barrier();
+TESSERA_FN u32 shfl_xor_u32(u32 v, int mask) { return prim::wave_xor_u32(v, static_cast<u32>(mask)); }
+
+#ifdef FA2_X_BF16
+using Fa2Vec = uint4;
+constexpr bool FA2_BF16_X = true;
+#else
+using Fa2Vec = float4;
+constexpr bool FA2_BF16_X = false;
+#endif
+
+TESSERA_FN u32 bf16x2_to_f16x2(u32 b) {
+    return flash_pack_f16(__uint_as_float(b << 16u), __uint_as_float(b & 0xffff0000u));
 }
 
-TESSERA_FN float exp2_fast(float x) {
-    float r;
-    asm("v_exp_f32 %0, %1" : "=v"(r) : "v"(x));
-    return r;
-}
-
-TESSERA_FN u32 shfl_xor_u32(u32 v, int mask) {
-    return prim::wave_xor_u32(v, static_cast<u32>(mask));
-}
-
-TESSERA_FN float clamp_fast(float x) {
-    return fminf(fmaxf(x, -65504.0f), 65504.0f);
-}
-
-TESSERA_FN u32 pack_f16_raw(float a, float b) {
-    auto h = __builtin_amdgcn_cvt_pkrtz(a, b);
-    return __builtin_bit_cast(u32, h);
-}
-
-TESSERA_FN u32 pack_clamped(float a, float b) {
-    return pack_f16_raw(clamp_fast(a), clamp_fast(b));
-}
-
-template <u32 BK>
-TESSERA_FN u32 vt_sw(u32 d) {
-    return ((d ^ (d >> 2u)) & ((BK == 64u) ? 7u : 3u)) << 3u;
+// Loads one WMMA f16 fragment from two 8-element LDS slices.
+TESSERA_FN f16_frag rocm_lds_frag(const _Float16* p0, const _Float16* p1, u32 lane) {
+#if defined(__GFX12__)
+    return __builtin_bit_cast(
+        f16_frag, *reinterpret_cast<const flash_u32x4*>((lane < 16u) ? p0 : p1));
+#else
+    (void)lane;
+    flash_u32x4 lo = *reinterpret_cast<const flash_u32x4*>(p0),
+                hi = *reinterpret_cast<const flash_u32x4*>(p1);
+    return __builtin_bit_cast(
+        f16_frag, flash_u32x8{lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]});
+#endif
 }
 
 template <u32 HPAD, u32 BK>
@@ -157,10 +150,7 @@ struct rocm_smem {
     union {
         rocm_kv_buf<HPAD, BK> kv[DBUF ? 2u : 1u];
         struct {
-            u32 s_from[WARPS * 16u];
-            u32 s_to[WARPS * 16u];
-            u32 s_wmin[WARPS];
-            u32 s_wmax[WARPS];
+            u32 s_from[WARPS * 16u], s_to[WARPS * 16u], s_wmin[WARPS], s_wmax[WARPS];
         } bnd;
     };
 };
@@ -536,251 +526,253 @@ TESSERA_FN void fa2_cuda_run(const Fa2In* q, const Fa2In* k, const Fa2In* v, con
 
 // Prefetches one K and V tile into registers.
 template <u32 HPAD, u32 WARPS, u32 BK, u32 LP>
-TESSERA_FN void rocm_fetch_kv(const float* k, const float* v, u32 k0, u32 kv_end, u32 kv_heads,
-                              u32 hkv, u32 hd, u32 tid, float4 rk[LP], float4 rv[LP]) {
-    constexpr u32 NT = WARPS * 32u;
-    constexpr u32 VECS = HPAD / 4u;
-    constexpr u32 TOT = BK * VECS;
+TESSERA_FN void rocm_fetch_kv(const Fa2In* k, const Fa2In* v, u32 k0, u32 kv_end, u32 k_stride,
+                              u32 k_off, u32 v_stride, u32 v_off, u32 hkv, u32 hd, u32 tid,
+                              Fa2Vec rk[LP], Fa2Vec rv[LP]) {
+    constexpr u32 NT = WARPS * 32u, VEC_SHIFT = FA2_BF16_X ? 3u : 2u;
+    constexpr u32 VECS = HPAD >> VEC_SHIFT, TOT = BK * VECS;
     u32 kt = (k0 < kv_end) ? umin_u32(BK, kv_end - k0) : 0u;
+    const Fa2In* kb = k + u64(k_off) + u64(hkv) * hd;
+    const Fa2In* vb = v + u64(v_off) + u64(hkv) * hd;
 #pragma unroll
     for (u32 p = 0u; p < LP; p++) {
         u32 idx = tid + p * NT;
         if (idx < TOT) {
             u32 kr = idx / VECS;
-            u32 kc = (idx % VECS) * 4u;
+            u32 kc = (idx - kr * VECS) << VEC_SHIFT;
             if (kr < kt && kc < hd) {
-                u64 off = (u64(k0 + kr) * kv_heads + hkv) * hd + kc;
-                rk[p] = *reinterpret_cast<const float4*>(k + off);
-                rv[p] = *reinterpret_cast<const float4*>(v + off);
+                rk[p] = *reinterpret_cast<const Fa2Vec*>(kb + u64(k0 + kr) * k_stride + kc);
+                rv[p] = *reinterpret_cast<const Fa2Vec*>(vb + u64(k0 + kr) * v_stride + kc);
             } else {
-                rk[p] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-                rv[p] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                rk[p] = Fa2Vec{};
+                rv[p] = Fa2Vec{};
             }
         }
     }
 }
 
-// Converts and writes one K and transposed V tile.
+// Writes one padded K and swizzled V^T tile to LDS.
 template <u32 HPAD, u32 WARPS, u32 BK, u32 LP>
-TESSERA_FN void rocm_store_kv(rocm_kv_buf<HPAD, BK>& dst, u32 tid, const float4 rk[LP],
-                              const float4 rv[LP]) {
-    constexpr u32 NT = WARPS * 32u;
-    constexpr u32 VECS = HPAD / 4u;
-    constexpr u32 TOT = BK * VECS;
+TESSERA_FN void rocm_store_kv(rocm_kv_buf<HPAD, BK>& dst, u32 tid, const Fa2Vec rk[LP],
+                              const Fa2Vec rv[LP]) {
+    constexpr u32 NT = WARPS * 32u, VEC_SHIFT = FA2_BF16_X ? 3u : 2u;
+    constexpr u32 VECS = HPAD >> VEC_SHIFT, TOT = BK * VECS;
 #pragma unroll
     for (u32 p = 0u; p < LP; p++) {
         u32 idx = tid + p * NT;
         if (idx < TOT) {
             u32 kr = idx / VECS;
-            u32 kc = (idx % VECS) * 4u;
-            u32 k01 = pack_clamped(rk[p].x, rk[p].y);
-            u32 k23 = pack_clamped(rk[p].z, rk[p].w);
-            *reinterpret_cast<uint2*>(&dst.s_k[kr][kc]) = make_uint2(k01, k23);
-            f16x2 v01 = __builtin_bit_cast(f16x2, pack_clamped(rv[p].x, rv[p].y));
-            f16x2 v23 = __builtin_bit_cast(f16x2, pack_clamped(rv[p].z, rv[p].w));
-            dst.s_vt[kc][kr ^ vt_sw<BK>(kc)] = v01[0];
-            dst.s_vt[kc + 1u][kr ^ vt_sw<BK>(kc + 1u)] = v01[1];
-            dst.s_vt[kc + 2u][kr ^ vt_sw<BK>(kc + 2u)] = v23[0];
-            dst.s_vt[kc + 3u][kr ^ vt_sw<BK>(kc + 3u)] = v23[1];
+            u32 kc = (idx - kr * VECS) << VEC_SHIFT;
+#ifdef FA2_X_BF16
+            *reinterpret_cast<uint4*>(&dst.s_k[kr][kc]) = make_uint4(
+                bf16x2_to_f16x2(rk[p].x), bf16x2_to_f16x2(rk[p].y), bf16x2_to_f16x2(rk[p].z),
+                bf16x2_to_f16x2(rk[p].w));
+            flash_store_vt(dst.s_vt, kr, kc, bf16x2_to_f16x2(rv[p].x), bf16x2_to_f16x2(rv[p].y));
+            flash_store_vt(dst.s_vt, kr, kc + 4u, bf16x2_to_f16x2(rv[p].z),
+                           bf16x2_to_f16x2(rv[p].w));
+#else
+            *reinterpret_cast<uint2*>(&dst.s_k[kr][kc]) =
+                make_uint2(flash_pack_f16(rk[p].x, rk[p].y), flash_pack_f16(rk[p].z, rk[p].w));
+            flash_store_vt(dst.s_vt, kr, kc, flash_pack_f16(rv[p].x, rv[p].y),
+                           flash_pack_f16(rv[p].z, rv[p].w));
+#endif
         }
     }
+}
+
+template <u32 HPAD, u32 BK>
+TESSERA_FN f16_frag rocm_load_kf(const rocm_kv_buf<HPAD, BK>& src, u32 nt, u32 ks, u32 lane) {
+    u32 r = nt * 16u + (lane & 15u);
+    return rocm_lds_frag(&src.s_k[r][ks * 16u], &src.s_k[r][ks * 16u + 8u], lane);
 }
 
 template <u32 HPAD, u32 BK>
 TESSERA_FN f16_frag rocm_load_vf(const rocm_kv_buf<HPAD, BK>& src, u32 dt_idx, u32 nt_idx,
                                  u32 lane) {
-    u32 d = dt_idx * 16u + (lane & 15u);
-    u32 sw = vt_sw<BK>(d);
-#if defined(__GFX12__)
-    u32x4 v = *reinterpret_cast<const u32x4*>(
-        &src.s_vt[d][(nt_idx * 16u + prim::wmma_koff(lane)) ^ sw]);
-    return __builtin_bit_cast(f16_frag, v);
-#else
-    u32x4 lo = *reinterpret_cast<const u32x4*>(&src.s_vt[d][(nt_idx * 16u) ^ sw]);
-    u32x4 hi = *reinterpret_cast<const u32x4*>(&src.s_vt[d][(nt_idx * 16u + 8u) ^ sw]);
-    u32x8 vw = {lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]};
-    return __builtin_bit_cast(f16_frag, vw);
-#endif
+    u32 d0 = lane & 15u;
+    u32 sw = flash_swiz<BK>(d0) ^ ((BK == 64u) ? ((dt_idx & 1u) << 5u) : 0u);
+    const _Float16* b0 = &src.s_vt[d0][(nt_idx * 16u) ^ sw];
+    const _Float16* b1 = &src.s_vt[d0][(nt_idx * 16u + 8u) ^ sw];
+    return rocm_lds_frag(b0 + dt_idx * (16u * BK), b1 + dt_idx * (16u * BK), lane);
 }
 
 template <u32 HPAD, u32 BK>
 struct Fa2Soft {
-    static constexpr float FLOOR = FA2_NEG_INF;
-    static constexpr float CUT = FA2_MASK_CUT;
+    static constexpr float FLOOR = FA2_NEG_INF, CUT = FA2_MASK_CUT;
     static constexpr bool V_PREFETCH = true;
-    static TESSERA_FN float max2(float a, float b) { return fmax_fast(a, b); }
-    static TESSERA_FN float alpha(float m_max, float m_safe) { return exp2_fast(m_max - m_safe); }
-    static TESSERA_FN float prob(float s, float m_safe) { return exp2_fast(s - m_safe); }
+    static TESSERA_FN float max2(float a, float b) { return flash_max2(a, b); }
+    static TESSERA_FN float alpha(float m_max, float m_safe) { return flash_exp2(m_max - m_safe); }
+    static TESSERA_FN float prob(float s, float m_safe) { return flash_exp2(s - m_safe); }
     static TESSERA_FN float lsum(float l, float alpha, float rsum) { return l * alpha + rsum; }
-    static TESSERA_FN f16_frag load_v(const rocm_kv_buf<HPAD, BK>& src, u32 dt, u32 nt, u32 lane) {
-        return rocm_load_vf<HPAD, BK>(src, dt, nt, lane);
+    static TESSERA_FN f16_frag load_v(const rocm_kv_buf<HPAD, BK>& s, u32 dt, u32 nt, u32 lane) {
+        return rocm_load_vf<HPAD, BK>(s, dt, nt, lane);
     }
 };
 
+template <bool HALF_Q, u32 N>
+TESSERA_FN f16_frag rocm_get_qf(const u32 (&q)[N], u32 half) {
+#if !defined(__GFX12__)
+    if constexpr (HALF_Q) {
+        u32 p0 = flash_xor16_u32(q[0]), p1 = flash_xor16_u32(q[1]), p2 = flash_xor16_u32(q[2]),
+            p3 = flash_xor16_u32(q[3]);
+        bool lo = (half == 0u);
+        return __builtin_bit_cast(
+            f16_frag, flash_u32x8{lo ? q[0] : p0, lo ? q[1] : p1, lo ? q[2] : p2, lo ? q[3] : p3,
+                                  lo ? p0 : q[0], lo ? p1 : q[1], lo ? p2 : q[2], lo ? p3 : q[3]});
+    }
+#endif
+    (void)half;
+    return *reinterpret_cast<const f16_frag*>(q);
+}
+
 // Runs dual-transpose QK, register-only softmax, and PV WMMA.
-template <u32 HPAD, u32 BK>
-TESSERA_FN void rocm_tile_step(const f16_frag q_frag[HPAD / 16u], const rocm_kv_buf<HPAD, BK>& src,
+template <u32 HPAD, u32 BK, bool HALF_Q, u32 QN>
+TESSERA_FN void rocm_tile_step(const u32 q_reg[HPAD / 16u][QN], const rocm_kv_buf<HPAD, BK>& src,
                                v8f o_acc[HPAD / 16u], float& m_max, float& l_sum,
                                const TileRange& tr, u32 k0, u32 my_from, u32 my_to, u32 lane,
                                u32 sel0, u32 sel1) {
-    constexpr u32 KS = HPAD / 16u;
-    constexpr u32 DT = HPAD / 16u;
-    constexpr u32 NT_K = BK / 16u;
-    bool warp_on = tr.w_min_from < tr.w_max_to && (k0 + BK) > tr.w_min_from && k0 < tr.w_max_to;
-    if (!warp_on) return;
-
-    u32 col16 = lane & 15u;
+    constexpr u32 KS = HPAD / 16u, DT = HPAD / 16u, NT_K = BK / 16u;
+    u32 w_min_f = __builtin_amdgcn_readfirstlane(tr.w_min_from);
+    u32 w_max_f = __builtin_amdgcn_readfirstlane(tr.w_max_from);
+    u32 w_min_t = __builtin_amdgcn_readfirstlane(tr.w_min_to);
+    u32 w_max_t = __builtin_amdgcn_readfirstlane(tr.w_max_to);
+    if (!(w_min_f < w_max_t && (k0 + BK) > w_min_f && k0 < w_max_t)) return;
     u32 half = lane >> 4u;
-    u32 koff = prim::wmma_koff(lane);
-
     v8f sc[NT_K];
 #pragma unroll
     for (u32 nt = 0u; nt < NT_K; nt++) sc[nt] = (v8f){0, 0, 0, 0, 0, 0, 0, 0};
-
-    f16_frag kf0 = *reinterpret_cast<const f16_frag*>(&src.s_k[col16][koff]);
+    f16_frag kf0;
+    if constexpr (HPAD < 128u) kf0 = rocm_load_kf<HPAD, BK>(src, 0u, 0u, lane);
 #pragma unroll
     for (u32 ks = 0u; ks < KS; ks++) {
+        f16_frag qf = rocm_get_qf<HALF_Q>(q_reg[ks], half);
 #pragma unroll
         for (u32 nt = 0u; nt < NT_K; nt++) {
-            u32 next_nt = nt + 1u;
-            u32 next_ks = ks;
-            if (next_nt == NT_K) {
-                next_nt = 0u;
-                next_ks = ks + 1u;
+            if constexpr (HPAD < 128u) {
+                u32 nnt = (nt + 1u == NT_K) ? 0u : (nt + 1u), nks = ks + u32(nt + 1u == NT_K);
+                f16_frag kfn;
+                if (nks < KS) kfn = rocm_load_kf<HPAD, BK>(src, nnt, nks, lane);
+                sc[nt] = prim::mma_f16(sc[nt], kf0, qf);
+                kf0 = kfn;
+            } else {
+                sc[nt] = prim::mma_f16(sc[nt], rocm_load_kf<HPAD, BK>(src, nt, ks, lane), qf);
+                asm volatile("" ::: "memory");
             }
-            f16_frag kf_next;
-            if (next_ks < KS) {
-                kf_next = *reinterpret_cast<const f16_frag*>(
-                    &src.s_k[next_nt * 16u + col16][next_ks * 16u + koff]);
-            }
-            sc[nt] = prim::mma_f16(sc[nt], kf0, q_frag[ks]);
-            kf0 = kf_next;
         }
     }
-
-    bool all_in = (k0 >= tr.w_max_from) && (k0 + BK <= tr.w_min_to);
-    if (__builtin_expect(!all_in, 0)) {
+    if (__builtin_expect(!(k0 >= w_max_f && k0 + BK <= w_min_t), 0)) {
 #pragma unroll
-        for (u32 nt = 0u; nt < NT_K; nt++) {
+        for (u32 nt = 0u; nt < NT_K; nt++)
 #pragma unroll
             for (u32 e = 0u; e < 8u; e++) {
                 u32 kp = k0 + nt * 16u + prim::wmma_row(half, e);
                 if (kp < my_from || kp >= my_to) sc[nt][e] = FA2_NEG_INF;
             }
-        }
     }
-
     rocm_flash_pv<NT_K, DT, Fa2Soft<HPAD, BK>>(sc, o_acc, m_max, l_sum, sel0, sel1, src, lane);
 }
 
 template <u32 HPAD, u32 WARPS, u32 BK, bool DBUF>
-TESSERA_FN void fa2_rocm_run(const float* q, const float* k, const float* v, const u32* bounds,
-                             float* o, float scale, u32 m, u32 heads, u32 kv_heads, u32 hd,
-                             u32 causal) {
-    constexpr u32 BQ = WARPS * 16u;
-    constexpr u32 NT = WARPS * 32u;
-    constexpr u32 KS = HPAD / 16u;
-    constexpr u32 DT = HPAD / 16u;
-    constexpr u32 LP = (BK * (HPAD / 4u) + NT - 1u) / NT;
-
+TESSERA_FN void fa2_rocm_run(const Fa2In* q, const Fa2In* k, const Fa2In* v, const u32* bounds,
+                             Fa2Out* o, float scale, u32 m, u32 heads, u32 kv_heads, u32 hd,
+                             u32 causal, u32 q_stride, u32 q_off, u32 k_stride, u32 k_off,
+                             u32 v_stride, u32 v_off) {
+    constexpr u32 NT = WARPS * 32u, KS = HPAD / 16u, DT = HPAD / 16u;
+    constexpr u32 VEC_SHIFT = FA2_BF16_X ? 3u : 2u;
+    constexpr u32 LP = (BK * (HPAD >> VEC_SHIFT) + NT - 1u) / NT;
     __shared__ alignas(16) rocm_smem<HPAD, WARPS, BK, DBUF> sm;
-
-    u32 tid = threadIdx.x;
-    u32 warp = tid >> 5u;
-    u32 lane = tid & 31u;
-    u32 col16 = lane & 15u;
-    u32 half = lane >> 4u;
-
+    u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u, col16 = lane & 15u, half = lane >> 4u;
     TileRange tr[1];
     Fa2Tile tile = fa2_start<WARPS, 1u>(bounds, sm.bnd.s_from, sm.bnd.s_to, sm.bnd.s_wmin,
                                         sm.bnd.s_wmax, m, heads, kv_heads, scale, causal, tid, warp,
                                         lane, tr);
-
-    u32 q_local = warp * 16u + col16;
-    u32 my_from = sm.bnd.s_from[q_local];
-    u32 my_to = sm.bnd.s_to[q_local];
-    lds_barrier();
-
-    u32 qa_row = tile.q0 + q_local;
-    const float* qp = (qa_row < m) ? (q + (u64(qa_row) * heads + tile.hq) * hd) : nullptr;
-    u32 koff = prim::wmma_koff(lane);
-
-    constexpr u32 Q_VECS = sizeof(f16_frag) / 8u;
-    f16_frag q_frag[KS];
+    u32 q_local = warp * 16u + col16, my_from = sm.bnd.s_from[q_local], my_to = sm.bnd.s_to[q_local];
+    flash_sync();
+    constexpr bool HALF_Q = (HPAD >= 128u) && (sizeof(f16_frag) == 32u);
+    constexpr u32 Q_VECS = HALF_Q ? 2u : (sizeof(f16_frag) / 8u);
+    u32 qa_row = tile.q0 + q_local, koff = HALF_Q ? (half * 8u) : prim::wmma_koff(lane);
+    const Fa2In* qp =
+        (qa_row < m) ? (q + u64(qa_row) * q_stride + q_off + u64(tile.hq) * hd) : nullptr;
+    u32 q_reg[KS][Q_VECS * 2u];
 #pragma unroll
     for (u32 ks = 0u; ks < KS; ks++) {
-        u32 qw_bits[Q_VECS * 2u] = {};
+#pragma unroll
+        for (u32 j = 0u; j < Q_VECS * 2u; j++) q_reg[ks][j] = 0u;
 #pragma unroll
         for (u32 i = 0u; i < Q_VECS; i++) {
             u32 col = ks * 16u + koff + i * 4u;
             if (qp != nullptr && col < hd) {
+#ifdef FA2_X_BF16
+                uint2 r = *reinterpret_cast<const uint2*>(qp + col);
+                float4 fv = make_float4(
+                    __uint_as_float(r.x << 16u), __uint_as_float(r.x & 0xffff0000u),
+                    __uint_as_float(r.y << 16u), __uint_as_float(r.y & 0xffff0000u));
+#else
                 float4 fv = *reinterpret_cast<const float4*>(qp + col);
-                qw_bits[i * 2u] = pack_clamped(fv.x * tile.sc_l2, fv.y * tile.sc_l2);
-                qw_bits[i * 2u + 1u] = pack_clamped(fv.z * tile.sc_l2, fv.w * tile.sc_l2);
+#endif
+                q_reg[ks][i * 2u] = flash_pack_f16(fv.x * tile.sc_l2, fv.y * tile.sc_l2);
+                q_reg[ks][i * 2u + 1u] = flash_pack_f16(fv.z * tile.sc_l2, fv.w * tile.sc_l2);
             }
         }
-        q_frag[ks] = __builtin_bit_cast(f16_frag, qw_bits);
     }
-
     v8f o_acc[DT];
 #pragma unroll
     for (u32 dt = 0u; dt < DT; dt++) o_acc[dt] = (v8f){0, 0, 0, 0, 0, 0, 0, 0};
-    float m_max = FA2_NEG_INF;
-    float l_sum = 0.0f;
-    u32 sel0 = (half == 0u) ? 0x05040100u : 0x01000504u;
-    u32 sel1 = (half == 0u) ? 0x07060302u : 0x03020706u;
-
+    float m_max = FA2_NEG_INF, l_sum = 0.0f;
     if (tile.kv_start < tile.kv_end) {
-        float4 rk[LP];
-        float4 rv[LP];
-        rocm_fetch_kv<HPAD, WARPS, BK, LP>(k, v, tile.kv_start, tile.kv_end, kv_heads, tile.hkv, hd,
-                                           tid, rk, rv);
+        u32 sel0 = (half == 0u) ? 0x05040100u : 0x01000504u;
+        u32 sel1 = (half == 0u) ? 0x07060302u : 0x03020706u;
+        Fa2Vec rk[LP], rv[LP];
+        rocm_fetch_kv<HPAD, WARPS, BK, LP>(k, v, tile.kv_start, tile.kv_end, k_stride, k_off,
+                                           v_stride, v_off, tile.hkv, hd, tid, rk, rv);
         if constexpr (DBUF) {
             rocm_store_kv<HPAD, WARPS, BK, LP>(sm.kv[0], tid, rk, rv);
-            lds_barrier();
+            flash_sync();
             u32 buf = 0u;
             for (u32 k0 = tile.kv_start; k0 < tile.kv_end; k0 += BK) {
-                u32 next_k0 = k0 + BK;
-                if (next_k0 < tile.kv_end) {
-                    rocm_fetch_kv<HPAD, WARPS, BK, LP>(k, v, next_k0, tile.kv_end, kv_heads,
-                                                       tile.hkv, hd, tid, rk, rv);
-                }
-                rocm_tile_step<HPAD, BK>(q_frag, sm.kv[buf], o_acc, m_max, l_sum, tr[0], k0,
-                                         my_from, my_to, lane, sel0, sel1);
-                if (next_k0 < tile.kv_end) {
+                u32 nk = k0 + BK;
+                if (nk < tile.kv_end)
+                    rocm_fetch_kv<HPAD, WARPS, BK, LP>(k, v, nk, tile.kv_end, k_stride, k_off,
+                                                       v_stride, v_off, tile.hkv, hd, tid, rk, rv);
+                rocm_tile_step<HPAD, BK, HALF_Q>(q_reg, sm.kv[buf], o_acc, m_max, l_sum, tr[0], k0,
+                                                 my_from, my_to, lane, sel0, sel1);
+                if (nk < tile.kv_end) {
                     rocm_store_kv<HPAD, WARPS, BK, LP>(sm.kv[buf ^ 1u], tid, rk, rv);
-                    lds_barrier();
+                    flash_sync();
                     buf ^= 1u;
                 }
             }
         } else {
             for (u32 k0 = tile.kv_start; k0 < tile.kv_end; k0 += BK) {
                 rocm_store_kv<HPAD, WARPS, BK, LP>(sm.kv[0], tid, rk, rv);
-                lds_barrier();
-                u32 next_k0 = k0 + BK;
-                if (next_k0 < tile.kv_end) {
-                    rocm_fetch_kv<HPAD, WARPS, BK, LP>(k, v, next_k0, tile.kv_end, kv_heads,
-                                                       tile.hkv, hd, tid, rk, rv);
-                }
-                rocm_tile_step<HPAD, BK>(q_frag, sm.kv[0], o_acc, m_max, l_sum, tr[0], k0, my_from,
-                                         my_to, lane, sel0, sel1);
-                if (next_k0 < tile.kv_end) lds_barrier();
+                flash_sync();
+                u32 nk = k0 + BK;
+                if (nk < tile.kv_end)
+                    rocm_fetch_kv<HPAD, WARPS, BK, LP>(k, v, nk, tile.kv_end, k_stride, k_off,
+                                                       v_stride, v_off, tile.hkv, hd, tid, rk, rv);
+                rocm_tile_step<HPAD, BK, HALF_Q>(q_reg, sm.kv[0], o_acc, m_max, l_sum, tr[0], k0,
+                                                 my_from, my_to, lane, sel0, sel1);
+                if (nk < tile.kv_end) flash_sync();
             }
         }
     }
-
-    u32 row = tile.q0 + warp * 16u + col16;
+    u32 row = tile.q0 + q_local;
     if (row < m) {
         float inv = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
-        float* op = o + (u64(row) * heads + tile.hq) * hd;
+        Fa2Out* op = o + (u64(row) * heads + tile.hq) * hd;
 #pragma unroll
-        for (u32 dt = 0u; dt < DT; dt++) {
+        for (u32 dt = 0u; dt < DT; dt++)
 #pragma unroll
             for (u32 e = 0u; e < 8u; e++) {
                 u32 dc = dt * 16u + prim::wmma_row(half, e);
-                if (dc < hd) op[dc] = o_acc[dt][e] * inv;
+                if (dc < hd) {
+#ifdef FA2_Y_BF16
+                    op[dc] = prim::to_bf16(o_acc[dt][e] * inv);
+#else
+                    op[dc] = o_acc[dt][e] * inv;
+#endif
+                }
             }
-        }
     }
 }
 
@@ -794,7 +786,7 @@ TESSERA_FN void fa2_rocm_run(const float* q, const float* k, const float* v, con
 #else
 #define FA2_PACKED_CUDA_MIN_BLOCKS(CW, HPAD) ((CW) == 4u ? 2 : ((HPAD) <= 80u ? 2 : 1))
 #endif
-#define FA2_PACKED_DEF(NAME, HPAD, CW, CQ, RW, RBK, RDB)                                          \
+#define FA2_PACKED_DEF(NAME, HPAD, CW, CQ, RW, RBK, RDB, RDW)                                     \
     extern "C" __global__ __launch_bounds__(CW * 32, FA2_PACKED_CUDA_MIN_BLOCKS(CW, HPAD)) void   \
         NAME(const Fa2In* q, const Fa2In* k, const Fa2In* v, const u32* bounds, Fa2Out* o,        \
              float scale, u32 m, u32 heads, u32 kv_heads, u32 hd, u32 causal, u32 q_stride,       \
@@ -804,24 +796,27 @@ TESSERA_FN void fa2_rocm_run(const float* q, const float* k, const float* v, con
     }
 #else
 #ifdef FA2_PACKED_WAVES
-#define FA2_ROCM_BOUNDS(RW) \
+#define FA2_ROCM_BOUNDS(RW, DW) \
     __launch_bounds__(RW * 32) __attribute__((amdgpu_waves_per_eu(FA2_PACKED_WAVES, 16)))
 #else
-#define FA2_ROCM_BOUNDS(RW) __launch_bounds__(RW * 32)
+#define FA2_ROCM_BOUNDS(RW, DW) \
+    __launch_bounds__(RW * 32) __attribute__((amdgpu_waves_per_eu(DW, 16)))
 #endif
-#define FA2_PACKED_DEF(NAME, HPAD, CW, CQ, RW, RBK, RDB)                                     \
-    extern "C" __global__ FA2_ROCM_BOUNDS(RW) void NAME(                                     \
-        const float* q, const float* k, const float* v, const u32* bounds, float* o,         \
-        float scale, u32 m, u32 heads, u32 kv_heads, u32 hd, u32 causal) {                   \
-        fa2_rocm_run<HPAD, RW, RBK, RDB>(q, k, v, bounds, o, scale, m, heads, kv_heads, hd,  \
-                                         causal);                                            \
+#define FA2_PACKED_DEF(NAME, HPAD, CW, CQ, RW, RBK, RDB, RDW)                                     \
+    extern "C" __global__ FA2_ROCM_BOUNDS(RW, RDW) void NAME(                                     \
+        const Fa2In* q, const Fa2In* k, const Fa2In* v, const u32* bounds, Fa2Out* o,             \
+        float scale, u32 m, u32 heads, u32 kv_heads, u32 hd, u32 causal, u32 q_stride, u32 q_off, \
+        u32 k_stride, u32 k_off, u32 v_stride, u32 v_off) {                                       \
+        fa2_rocm_run<HPAD, RW, RBK, RDB>(q, k, v, bounds, o, scale, m, heads, kv_heads, hd,       \
+                                         causal, q_stride, q_off, k_stride, k_off, v_stride,      \
+                                         v_off);                                                  \
     }
 #endif
 
-FA2_PACKED_DEF(fa2_packed_d16, 16u, 4u, 1u, 4u, 64u, false)
-FA2_PACKED_DEF(fa2_packed_d64, 64u, 8u, 2u, 16u, 64u, false)
-FA2_PACKED_DEF(fa2_packed_d80, 80u, 8u, 2u, 16u, 32u, true)
-FA2_PACKED_DEF(fa2_packed_d128, 128u, 8u, 1u, 8u, 32u, true)
+FA2_PACKED_DEF(fa2_packed_d16, 16u, 4u, 1u, 4u, 64u, false, 4)
+FA2_PACKED_DEF(fa2_packed_d64, 64u, 8u, 2u, 16u, 64u, true, 8)
+FA2_PACKED_DEF(fa2_packed_d80, 80u, 8u, 2u, 16u, 32u, true, 8)
+FA2_PACKED_DEF(fa2_packed_d128, 128u, 8u, 1u, 16u, 32u, true, 8)
 
 #undef FA2_PACKED_DEF
 #ifdef FA2_PACKED_CUDA_MIN_BLOCKS
