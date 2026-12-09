@@ -1,7 +1,7 @@
 //! FP32 offline and incremental streaming NeMo log-mel frontend.
 
 use crate::nemotron_transcribe::dsp::{
-    HOP_LEN, N_FFT, N_MELS, SAMPLE_RATE, hann_window, mel_filterbank, mel_range, mel_spans,
+    HOP_LEN, N_FFT, N_MELS, SAMPLE_RATE, hann_window, mel_filterbank, mel_parallel, mel_spans,
 };
 
 const WIN_LEN: usize = 400;
@@ -64,12 +64,12 @@ impl MelExtractor {
         }
         let mut out = vec![0.0f32; total * self.n_mels];
         if valid > 0 {
-            mel_range(
+            mel_parallel(
                 &sig,
                 &self.window,
                 &self.mel_fb,
                 &self.spans,
-                (0, valid),
+                valid,
                 &mut out[..valid * self.n_mels],
             );
         }
@@ -174,14 +174,7 @@ impl StreamMel {
         let first_off = self.emitted_frames * HOP_LEN - self.base_sample;
         let view = &self.preemph[first_off..];
         let mut out = vec![0.0f32; ready * ext.n_mels];
-        mel_range(
-            view,
-            &ext.window,
-            &ext.mel_fb,
-            &ext.spans,
-            (0, ready),
-            &mut out,
-        );
+        mel_parallel(view, &ext.window, &ext.mel_fb, &ext.spans, ready, &mut out);
         self.emitted_frames += ready;
         self.compact();
         out

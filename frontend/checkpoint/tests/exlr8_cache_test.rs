@@ -145,8 +145,16 @@ fn dense_layer_full_names() {
     let d = tessera_testkit::Scratch::new("exlr8-dense-full-names");
     let m = r#""tensor_prefix":"model.layers.""#;
     let (l0, l1) = ("model.layers.0.norm.weight", "model.layers.1.norm.weight");
+    let b0 = "model.layers.0.mlp.fc1.bias";
     wf(&d, "dense/exlr8-vocab", m, "model.norm.weight", &[1.0, 2.0]);
-    wf(&d, "dense/exlr8-dense-000", m, l0, &[3.0, 4.0]);
+    write_st(
+        &d.join("dense/exlr8-dense-000.safetensors"),
+        m,
+        &[
+            (l0, "F32", "2", &le_f32(&[3.0, 4.0])),
+            (b0, "F32", "2", &le_f32(&[9.0, 10.0])),
+        ],
+    );
     wf(&d, "dense/exlr8-dense-001", m, l1, &[5.0, 6.0]);
     let r = Release::open(&d);
     let ns: Vec<String> = r.slices().into_iter().map(|s| s.name).collect();
@@ -158,8 +166,8 @@ fn dense_layer_full_names() {
     assert_eq!(r.floats(l1).unwrap(), [5.0, 6.0]);
     assert!(r.raw_span(l0).unwrap().is_some());
 
-    // Override dense.L000.* targets full name in exlr8-dense-000.
-    let qm = r#""format":"exlr8-v4-manifest","manifest":"{}""#;
+    // Override targets full name and keeps `.bias` un-suffixed.
+    let qm = r#""format":"exlr8-v4-manifest","manifest":"{\"dense\":{\"0\":{\"mlp.fc1\":4}}}""#;
     let ov = "manifests/exlr8-manifest-ov";
     wf(
         &d,
@@ -171,4 +179,5 @@ fn dense_layer_full_names() {
     let h = Release::open(&d).manifest("ov").unwrap();
     assert_eq!(h.floats(l0).unwrap(), [7.0, 8.0]);
     assert_eq!(h.floats(l1).unwrap(), [5.0, 6.0]);
+    assert_eq!(h.floats(b0).unwrap(), [9.0, 10.0]);
 }

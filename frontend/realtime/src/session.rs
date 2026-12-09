@@ -13,7 +13,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tessera_http::Drain;
-use tessera_tasks::api::{AsrStream, Refused, StreamAsr, StreamAsrConfig};
+use tessera_tasks::api::{
+    AsrStream, DiarFrameChunk, DiarStream, Refused, StreamAsr, StreamAsrConfig, WordTimestamp,
+};
 use tessera_ws::{Message, WebSocket, WsSender};
 
 static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
@@ -31,6 +33,7 @@ impl ResponseHook for NoopResponse {}
 pub(crate) struct RealtimeSession {
     asr: Arc<dyn StreamAsr>,
     stream: Box<dyn AsrStream>,
+    diar: Option<Box<dyn DiarStream>>,
     audio: AudioIn,
     turns: TurnManager,
     state: SessionState,
@@ -41,6 +44,42 @@ pub(crate) struct RealtimeSession {
     previous_item: Option<String>,
     turn_text: String,
     turn_audio: bool,
+    turn_samples: usize,
+    turn_diar: Vec<DiarFrameChunk>,
+    current_speaker: Option<String>,
+}
+
+fn dominant_speaker(chunks: &[DiarFrameChunk], range_ms: Option<(f64, f64)>) -> Option<String> {
+    let ns = chunks.first()?.num_speakers;
+    if ns == 0 {
+        return None;
+    }
+    let mut totals = vec![0.0f64; ns];
+    let mut count = 0usize;
+    let mut rel_frame = 0usize;
+    for c in chunks {
+        let fms = c.frame_ms as f64;
+        for f in 0..c.frames {
+            let t_ms = (rel_frame + f) as f64 * fms;
+            let in_range = range_ms.is_none_or(|(a, b)| t_ms + fms >= a && t_ms <= b);
+            if in_range {
+                for (s, tot) in totals.iter_mut().enumerate() {
+                    *tot += c.probs[f * ns + s] as f64;
+                }
+                count += 1;
+            }
+        }
+        rel_frame += c.frames;
+    }
+    if count == 0 {
+        return None;
+    }
+    let (best_s, best_sum) = totals
+        .into_iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.0.cmp(&a.0)))?;
+    let mean = best_sum / count as f64;
+    (mean >= 0.15).then(|| format!("SPEAKER_{best_s:02}"))
 }
 
 impl RealtimeSession {
@@ -50,8 +89,19 @@ impl RealtimeSession {
         model: String,
         intent: SessionIntent,
         config: StreamAsrConfig,
+        speaker_diarization: bool,
     ) -> Result<Self, tessera_tasks::Error> {
         let stream = asr.open_stream(&config)?;
+        let diar = if speaker_diarization {
+            Some(asr.open_diarizer().ok_or_else(|| {
+                Box::new(Refused(
+                    "speaker diarization requires --diarizer".into(),
+                    "speaker_diarization",
+                )) as tessera_tasks::Error
+            })?)
+        } else {
+            None
+        };
         let sid = NEXT_SESSION.fetch_add(1, Ordering::Relaxed);
         let format = AudioFormat::default();
         let vad = Some(ServerVad::default());
@@ -62,11 +112,13 @@ impl RealtimeSession {
             format,
             asr: config,
             vad,
+            speaker_diarization,
         };
         let detector = asr.open_vad().unwrap_or_else(|| Box::new(EnergyVad));
         Ok(Self {
             asr,
             stream,
+            diar,
             audio: AudioIn::new(format),
             turns: TurnManager::new(vad, detector),
             state,
@@ -77,6 +129,9 @@ impl RealtimeSession {
             previous_item: None,
             turn_text: String::new(),
             turn_audio: false,
+            turn_samples: 0,
+            turn_diar: Vec::new(),
+            current_speaker: None,
         })
     }
 
@@ -225,6 +280,27 @@ impl RealtimeSession {
                 }
             }
         }
+        if let Some(sd) = patch.speaker_diarization
+            && sd != self.state.speaker_diarization
+        {
+            if sd {
+                let Some(diar) = self.asr.open_diarizer() else {
+                    let err = ProtoError::invalid(
+                        "diarizer_unavailable",
+                        "speaker diarization requires --diarizer",
+                        Some("session.speaker_diarization"),
+                        event_id,
+                    );
+                    return self.send_err(tx, err);
+                };
+                self.diar = Some(diar);
+            } else {
+                self.diar = None;
+                self.turn_diar.clear();
+                self.current_speaker = None;
+            }
+            self.state.speaker_diarization = sd;
+        }
         if let Some(fmt) = patch.format {
             self.audio.set_format(fmt);
             self.state.format = fmt;
@@ -247,6 +323,21 @@ impl RealtimeSession {
             return Ok(());
         }
         self.turn_audio = true;
+        self.turn_samples += pcm.len();
+        if let Some(diar) = self.diar.as_mut() {
+            match diar.push_pcm_16k(pcm) {
+                Ok(chunks) if !chunks.is_empty() => {
+                    if let Some(spk) = dominant_speaker(&chunks, None) {
+                        self.current_speaker = Some(spk);
+                    }
+                    self.turn_diar.extend(chunks);
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    return self.send_err(tx, ProtoError::server(e.to_string(), event_id.clone()));
+                }
+            }
+        }
         let deltas = match self.stream.push_pcm_16k(pcm) {
             Ok(d) => d,
             Err(e) => {
@@ -258,7 +349,11 @@ impl RealtimeSession {
                 self.turn_text.push_str(&delta.text);
                 let eid = self.next_event();
                 let item = self.current_item.clone();
-                self.send(tx, transcript_delta(&eid, &item, &delta.text))?;
+                let spk = self.current_speaker.clone();
+                self.send(
+                    tx,
+                    transcript_delta(&eid, &item, &delta.text, spk.as_deref()),
+                )?;
             }
         }
         Ok(())
@@ -329,6 +424,23 @@ impl RealtimeSession {
             );
             return self.send_err(tx, err);
         }
+        if let Some(diar) = self.diar.as_mut() {
+            match diar.flush_turn() {
+                Ok(chunks) if !chunks.is_empty() => {
+                    if let Some(spk) = dominant_speaker(&chunks, None) {
+                        self.current_speaker = Some(spk);
+                    }
+                    self.turn_diar.extend(chunks);
+                }
+                Ok(_) => {}
+                Err(e) => return self.send_err(tx, ProtoError::server(e.to_string(), event_id)),
+            }
+        }
+        let turn_speaker = if self.state.speaker_diarization {
+            dominant_speaker(&self.turn_diar, None).or_else(|| self.current_speaker.clone())
+        } else {
+            None
+        };
         let tail = match self.stream.flush() {
             Ok(d) => d,
             Err(e) => return self.send_err(tx, ProtoError::server(e.to_string(), event_id)),
@@ -337,11 +449,25 @@ impl RealtimeSession {
             self.turn_text.push_str(&tail.text);
             let eid = self.next_event();
             let item = self.current_item.clone();
-            self.send(tx, transcript_delta(&eid, &item, &tail.text))?;
+            self.send(
+                tx,
+                transcript_delta(&eid, &item, &tail.text, turn_speaker.as_deref()),
+            )?;
         }
         debug_assert!(tail.is_final);
+        let turn_dur = self.turn_samples as f64 / 16_000.0;
+        let mut words: Vec<WordTimestamp> = self.stream.turn_words(turn_dur);
+        if self.state.speaker_diarization {
+            for w in &mut words {
+                w.speaker =
+                    dominant_speaker(&self.turn_diar, Some((w.start * 1000.0, w.end * 1000.0)))
+                        .or_else(|| turn_speaker.clone());
+            }
+        }
         let transcript = std::mem::take(&mut self.turn_text);
         self.turn_audio = false;
+        self.turn_samples = 0;
+        self.turn_diar.clear();
         let _ = self.stream.reset();
         if require_audio {
             self.turns.reset_state();
@@ -350,7 +476,10 @@ impl RealtimeSession {
         let eid = self.next_event();
         self.send(tx, buffer_committed(&eid, prev.as_deref(), &item))?;
         let eid = self.next_event();
-        self.send(tx, transcript_done(&eid, &item, &transcript))?;
+        self.send(
+            tx,
+            transcript_done(&eid, &item, &transcript, turn_speaker.as_deref(), &words),
+        )?;
         self.hook.on_transcript(&item, &transcript, tx);
         Ok(())
     }
@@ -360,7 +489,13 @@ impl RealtimeSession {
         self.turns.reset_all();
         self.turn_text.clear();
         self.turn_audio = false;
+        self.turn_samples = 0;
+        self.turn_diar.clear();
+        self.current_speaker = None;
         let _ = self.stream.reset();
+        if let Some(diar) = self.diar.as_mut() {
+            let _ = diar.reset();
+        }
         let eid = self.next_event();
         self.send(tx, buffer_cleared(&eid))
     }

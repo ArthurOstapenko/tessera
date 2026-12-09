@@ -62,12 +62,18 @@ pub fn diarization_segments(
     frame_sec: f64,
     audio_dur: f64,
 ) -> Vec<DiarSpan> {
+    let logit_thr = if threshold <= 0.0 {
+        f32::NEG_INFINITY
+    } else if threshold >= 1.0 {
+        f32::INFINITY
+    } else {
+        (threshold / (1.0 - threshold)).ln()
+    };
     let mut out = Vec::new();
     for s in 0..num_speakers {
         let mut active_from: Option<usize> = None;
         for f in 0..=valid_frames {
-            let on = f < valid_frames
-                && (1.0 / (1.0 + (-logits[f * num_speakers + s]).exp())) > threshold;
+            let on = f < valid_frames && logits[f * num_speakers + s] > logit_thr;
             match (active_from, on) {
                 (None, true) => active_from = Some(f),
                 (Some(st), false) => {

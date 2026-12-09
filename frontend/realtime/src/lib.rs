@@ -8,7 +8,7 @@ mod realtime_test;
 mod session;
 mod vad;
 
-pub use nemotron::{Opened, open};
+pub use nemotron::{Extras, Opened, OpenedDiarize, open, open_diarize};
 
 use protocol::SessionIntent;
 use serde_json::json;
@@ -78,7 +78,25 @@ pub fn route(model: &Model, req: &Request) -> Response {
         prompt: req.query_param("prompt").filter(|s| !s.is_empty()),
         lookahead,
     };
-    let sess = match RealtimeSession::open(asr.clone(), model.info.name.clone(), intent, config) {
+    let speaker_diarization = match req.query_param("speaker_diarization").as_deref() {
+        None | Some("false") | Some("0") => false,
+        Some("true") | Some("1") => true,
+        Some(_) => {
+            return error_response(
+                400,
+                "InvalidRequestError",
+                "speaker_diarization must be true or false",
+                Some("speaker_diarization"),
+            );
+        }
+    };
+    let sess = match RealtimeSession::open(
+        asr.clone(),
+        model.info.name.clone(),
+        intent,
+        config,
+        speaker_diarization,
+    ) {
         Ok(s) => s,
         Err(e) => {
             if let Some(r) = e.downcast_ref::<Refused>() {

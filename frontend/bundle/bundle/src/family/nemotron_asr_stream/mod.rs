@@ -4,11 +4,12 @@ mod offer;
 mod runner;
 #[cfg(test)]
 mod runner_test;
+mod words;
 
 pub use runner::{
-    AsrDelta, AsrRunnerInfo, AsrSessionConfig, AsrStreamError, NemotronAsrSession,
-    NemotronAsrStreamRunner, OfflineOutput,
+    AsrRunnerInfo, AsrSessionConfig, AsrStreamError, NemotronAsrSession, NemotronAsrStreamRunner,
 };
+pub use words::{AsrDelta, OfflineOutput, TimedWord};
 
 use offer::{AsrStreamOffer, enc_rules};
 use std::error::Error;

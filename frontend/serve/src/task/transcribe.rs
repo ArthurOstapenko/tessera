@@ -6,6 +6,8 @@ use tessera_engine::Settings;
 const FLAGS: &[Flag] = &[
     Flag::text("--manifest", "<name>"),
     Flag::text("--vad", "<path-or-hf-id>"),
+    Flag::text("--diarizer", "<path-or-hf-id>"),
+    Flag::text("--diarizer-manifest", "<name>"),
 ];
 
 super::entry!(Entry {
@@ -17,15 +19,20 @@ super::entry!(Entry {
 
 fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let o = load.options;
-    let tessera_realtime::Opened { tokens, asr } = tessera_realtime::open(
-        &o.model,
-        load.given("--manifest"),
-        load.given("--vad"),
-        &o.config,
-        &settings,
-        &o.progress,
-        1024,
-    )?;
-    load.fill(tokens, |m| m.stream_asr = Some(asr));
+    let extras = tessera_realtime::Extras {
+        manifest: load.given("--manifest"),
+        vad: load.given("--vad"),
+        diarizer: load.given("--diarizer"),
+        diarizer_manifest: load.given("--diarizer-manifest"),
+    };
+    let tessera_realtime::Opened {
+        tokens,
+        asr,
+        diarize,
+    } = tessera_realtime::open(&o.model, extras, &o.config, &settings, &o.progress, 1024)?;
+    load.fill(tokens, |m| {
+        m.stream_asr = Some(asr);
+        m.diarize = diarize;
+    });
     Ok(())
 }

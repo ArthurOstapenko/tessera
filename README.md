@@ -100,6 +100,7 @@ Other weights can be automatically loaded with `tessera --model hf:<owner>/<name
 | `kimi_k31` | `kimi_k31`, `kimi_linear` | `KimiK31ForConditionalGeneration`, `KimiLinearForCausalLM` |
 | `llama` | `llama` |  |
 | `mla` | DeepSeek-V3 config keys |  |
+| `nemotron3_diarization` | `nemotron3_diarization` | `Nemotron3DiarizationForAudioFrameClassification` |
 | `nemotron_asr_stream` | `nemotron3_5_asr` | `Nemotron3_5AsrForRNNT` |
 | `nemotron_h` | `nemotron_h`, `nemo_speechlm` | `NemotronHForCausalLM`, `Nemotron3_5TranscribeForConditionalGeneration` |
 | `nemotron_parse` | `nemotron_parse` | `RadioMBartPrefixForCausalLM` |

@@ -668,7 +668,7 @@ TESSERA_FN void rocm_dtr_pre_run(pre_smem& sm, const u16* pre, const u8* w, cons
                         if (h + 1u < 4u) x[s] = nx[s];
                     }
                 }
-            } else if constexpr (NT == 8u && SPLIT) {
+            } else {
                 wmma_frag x_cur = *reinterpret_cast<const wmma_frag*>(pre_p[0] + u_off);
                 wmma_frag wf = decode_pre_tile<K, BOOK>(tw, wm, c.lane, w_buf);
 #pragma unroll
@@ -684,9 +684,6 @@ TESSERA_FN void rocm_dtr_pre_run(pre_smem& sm, const u16* pre, const u8* w, cons
                         x_cur = x_nxt;
                     }
                 }
-            } else {
-                wmma_frag wf = decode_pre_tile<K, BOOK>(tw, wm, c.lane, w_buf);
-                wmma_pre_tiles<NT>(pre_p, u_off, wf, acc, rem_t, full_m);
             }
         }
 #pragma unroll

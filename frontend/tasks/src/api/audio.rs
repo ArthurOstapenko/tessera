@@ -172,6 +172,32 @@ pub trait AsrStream: Send {
     fn push_pcm_16k(&mut self, pcm_16k: &[f32]) -> Result<Vec<TranscriptDelta>, Error>;
     fn flush(&mut self) -> Result<TranscriptDelta, Error>;
     fn reset(&mut self) -> Result<(), Error>;
+
+    /// Per-word timestamps for the current turn, when available.
+    fn turn_words(&self, _duration: f64) -> Vec<WordTimestamp> {
+        Vec::new()
+    }
+}
+
+/// One streaming diarization probability chunk.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DiarFrameChunk {
+    pub start_frame: usize,
+    pub frames: usize,
+    pub num_speakers: usize,
+    pub frame_ms: u32,
+    pub probs: Vec<f32>,
+}
+
+/// Stateful per-session streaming speaker diarizer.
+pub trait DiarStream: Send {
+    fn push_pcm_16k(&mut self, pcm_16k: &[f32]) -> Result<Vec<DiarFrameChunk>, Error>;
+    fn flush(&mut self) -> Result<Vec<DiarFrameChunk>, Error>;
+    /// Flushes the current turn while preserving speaker identities.
+    fn flush_turn(&mut self) -> Result<Vec<DiarFrameChunk>, Error> {
+        self.flush()
+    }
+    fn reset(&mut self) -> Result<(), Error>;
 }
 
 /// Stateful per-session voice activity detector producing speech probability.
@@ -191,6 +217,11 @@ pub trait StreamAsr: Send + Sync {
         None
     }
 
+    /// Opens an optional streaming speaker diarizer for one session.
+    fn open_diarizer(&self) -> Option<Box<dyn DiarStream>> {
+        None
+    }
+
     fn transcribe(&self, pcm_16k: &[f32], config: &StreamAsrConfig) -> Result<String, Error> {
         let mut stream = self.open_stream(config)?;
         let mut out = String::new();
@@ -199,5 +230,14 @@ pub trait StreamAsr: Send + Sync {
         }
         out.push_str(&stream.flush()?.text);
         Ok(out)
+    }
+
+    /// Transcribes offline audio, also returning per-word timestamps when supported.
+    fn transcribe_words(
+        &self,
+        pcm_16k: &[f32],
+        config: &StreamAsrConfig,
+    ) -> Result<(String, Vec<WordTimestamp>), Error> {
+        Ok((self.transcribe(pcm_16k, config)?, Vec::new()))
     }
 }

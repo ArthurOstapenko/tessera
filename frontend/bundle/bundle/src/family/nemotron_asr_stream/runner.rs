@@ -1,6 +1,7 @@
 //! Multi-session streaming and offline runner for `Nemotron3_5AsrForRNNT`.
 
 use super::offer::{AsrStreamOffer, dec_rules, enc_rules, joint_rules, sub_rules};
+use super::words::{AsrDelta, OfflineOutput, TimedWord, words_from_tokens};
 use std::fmt;
 use std::path::Path;
 use std::sync::{Arc, Mutex, mpsc};
@@ -58,26 +59,6 @@ pub struct AsrSessionConfig {
     pub lookahead: Option<usize>,
 }
 
-/// Incremental text and token output from one step or flush.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct AsrDelta {
-    pub text: String,
-    pub token_ids: Vec<u32>,
-    pub is_final: bool,
-}
-
-/// Full offline inference outputs for parity verification and transcription.
-#[derive(Clone, Debug)]
-pub struct OfflineOutput {
-    pub mel: Vec<f32>,
-    pub mel_frames: usize,
-    pub enc_hidden: Vec<f32>,
-    pub enc_proj: Vec<f32>,
-    pub enc_frames: usize,
-    pub token_ids: Vec<u32>,
-    pub text: String,
-}
-
 /// One streaming chunk's intermediate outputs and updated states.
 struct ChunkReply {
     enc_hidden: Vec<f32>,
@@ -91,6 +72,8 @@ struct ChunkReply {
     h_state: Vec<f32>,
     c_state: Vec<f32>,
     tokens: Vec<u32>,
+    token_frames: Vec<usize>,
+    valid_frames: usize,
 }
 
 struct ChunkReq {
@@ -262,7 +245,7 @@ impl WorkerState {
         valid_frames: usize,
         dec_ready: bool,
         mut st: DecState,
-    ) -> Result<(Vec<u32>, DecState), String> {
+    ) -> Result<(Vec<u32>, Vec<usize>, DecState), String> {
         let dh = self.cfg.decoder_hidden as usize;
         let blank = self.cfg.blank_token_id;
         let max_sym = self.cfg.max_symbols_per_step;
@@ -270,6 +253,7 @@ impl WorkerState {
             st = self.step_decoder(blank, st)?;
         }
         let mut emitted = Vec::new();
+        let mut frames = Vec::new();
         for t in 0..valid_frames {
             let frame = &enc_proj[t * dh..(t + 1) * dh];
             let mut syms = 0usize;
@@ -286,11 +270,12 @@ impl WorkerState {
                     break;
                 }
                 emitted.push(tok);
+                frames.push(t);
                 st = self.step_decoder(tok, st)?;
                 syms += 1;
             }
         }
-        Ok((emitted, st))
+        Ok((emitted, frames, st))
     }
 
     fn run_chunk(&mut self, req: ChunkReq) -> Result<ChunkReply, String> {
@@ -341,7 +326,7 @@ impl WorkerState {
         let v_cache = eout[3].floats().map_err(|e| e.to_string())?.to_vec();
         let conv_cache = eout[4].floats().map_err(|e| e.to_string())?.to_vec();
 
-        let (tokens, st) = self.greedy_decode(
+        let (tokens, token_frames, st) = self.greedy_decode(
             &enc_proj,
             req.sub.valid_frames,
             req.dec_ready,
@@ -363,6 +348,8 @@ impl WorkerState {
             h_state: st.h,
             c_state: st.c,
             tokens,
+            token_frames,
+            valid_frames: req.sub.valid_frames,
         })
     }
 
@@ -415,7 +402,7 @@ impl WorkerState {
 
         let dl = self.cfg.decoder_layers as usize;
         let dh = self.cfg.decoder_hidden as usize;
-        let (token_ids, _) = self.greedy_decode(
+        let (token_ids, token_frames, _) = self.greedy_decode(
             &enc_proj,
             valid_frames,
             false,
@@ -432,6 +419,8 @@ impl WorkerState {
             enc_proj,
             enc_frames: frames,
             token_ids,
+            token_frames,
+            words: Vec::new(),
             text: String::new(),
         })
     }
@@ -591,6 +580,8 @@ impl NemotronAsrStreamRunner {
     ) -> Result<OfflineOutput, AsrStreamError> {
         let (prompt_id, lookahead) = self.resolve_session(cfg)?;
         let (mel, valid_mel, total_mel) = self.mel.offline_mel(pcm_16k);
+        let audio_dur = pcm_16k.len() as f64 / self.mel.sample_rate() as f64;
+        let frame_sec = (self.cfg.encoder.subsampling_factor * 160) as f64 / 16_000.0;
         if valid_mel == 0 {
             return Ok(OfflineOutput {
                 mel: Vec::new(),
@@ -599,6 +590,8 @@ impl NemotronAsrStreamRunner {
                 enc_proj: Vec::new(),
                 enc_frames: 0,
                 token_ids: Vec::new(),
+                token_frames: Vec::new(),
+                words: Vec::new(),
                 text: String::new(),
             });
         }
@@ -612,6 +605,7 @@ impl NemotronAsrStreamRunner {
             }
             let tail = session.flush()?;
             text.push_str(&tail.text);
+            let words = session.words(audio_dur);
             return Ok(OfflineOutput {
                 mel,
                 mel_frames: total_mel,
@@ -619,6 +613,8 @@ impl NemotronAsrStreamRunner {
                 enc_proj: Vec::new(),
                 enc_frames: 0,
                 token_ids: session.tokens().to_vec(),
+                token_frames: session.token_frames().to_vec(),
+                words,
                 text,
             });
         }
@@ -640,6 +636,13 @@ impl NemotronAsrStreamRunner {
             .map_err(|_| AsrStreamError::Runtime("asr worker dropped reply".into()))?
             .map_err(AsrStreamError::Runtime)?;
         out.text = self.tokenizer.decode(&out.token_ids);
+        out.words = words_from_tokens(
+            &self.tokenizer,
+            &out.token_ids,
+            &out.token_frames,
+            frame_sec,
+            audio_dur,
+        );
         Ok(out)
     }
 
@@ -692,6 +695,8 @@ pub struct NemotronAsrSession {
     h_state: Vec<f32>,
     c_state: Vec<f32>,
     tokens: Vec<u32>,
+    token_frames: Vec<usize>,
+    total_enc_frames: usize,
     emitted_bytes: usize,
     last_enc_hidden: Vec<f32>,
     last_enc_proj: Vec<f32>,
@@ -728,6 +733,8 @@ impl NemotronAsrSession {
             h_state: Vec::new(),
             c_state: Vec::new(),
             tokens: Vec::new(),
+            token_frames: Vec::new(),
+            total_enc_frames: 0,
             emitted_bytes: 0,
             last_enc_hidden: Vec::new(),
             last_enc_proj: Vec::new(),
@@ -772,6 +779,8 @@ impl NemotronAsrSession {
         self.c_state.clear();
         self.c_state.resize(dl * dh, 0.0);
         self.tokens.clear();
+        self.token_frames.clear();
+        self.total_enc_frames = 0;
         self.emitted_bytes = 0;
         self.last_enc_hidden.clear();
         self.last_enc_proj.clear();
@@ -786,6 +795,23 @@ impl NemotronAsrSession {
     /// All non-blank token ids emitted in the current turn.
     pub fn tokens(&self) -> &[u32] {
         &self.tokens
+    }
+
+    /// Absolute encoder frame index for each emitted token.
+    pub fn token_frames(&self) -> &[usize] {
+        &self.token_frames
+    }
+
+    /// Assembled per-word timestamps for the current turn.
+    pub fn words(&self, audio_dur: f64) -> Vec<TimedWord> {
+        let frame_sec = (self.cfg.encoder.subsampling_factor * 160) as f64 / 16_000.0;
+        words_from_tokens(
+            &self.tokenizer,
+            &self.tokens,
+            &self.token_frames,
+            frame_sec,
+            audio_dur,
+        )
     }
 
     /// Last chunk's encoder hidden output (for parity checks).
@@ -825,7 +851,11 @@ impl NemotronAsrSession {
         }
     }
 
-    fn run_mel_chunk(&mut self, mels: &[f32], t_mel: usize) -> Result<Vec<u32>, AsrStreamError> {
+    fn run_mel_chunk(
+        &mut self,
+        mels: &[f32],
+        t_mel: usize,
+    ) -> Result<(Vec<u32>, Vec<usize>), AsrStreamError> {
         let e = &self.cfg.encoder;
         let sub = pack_stream(
             e,
@@ -862,6 +892,9 @@ impl NemotronAsrSession {
             .map_err(|_| AsrStreamError::Runtime("asr worker dropped reply".into()))?
             .map_err(AsrStreamError::Runtime)?;
 
+        let frame_base = self.total_enc_frames;
+        let abs_frames: Vec<usize> = out.token_frames.iter().map(|&f| frame_base + f).collect();
+        self.total_enc_frames += out.valid_frames;
         self.is_first = false;
         self.mel_cache = next_mel_cache;
         self.sub_c1 = out.sub_c1;
@@ -877,7 +910,8 @@ impl NemotronAsrSession {
         self.last_enc_hidden = out.enc_hidden;
         self.last_enc_proj = out.enc_proj;
         self.tokens.extend_from_slice(&out.tokens);
-        Ok(out.tokens)
+        self.token_frames.extend_from_slice(&abs_frames);
+        Ok((out.tokens, abs_frames))
     }
 
     fn take_text_delta(&mut self, flush_all: bool) -> String {
@@ -923,12 +957,13 @@ impl NemotronAsrSession {
         self.mel_queue.extend_from_slice(&new_mels);
         let mut deltas = Vec::new();
         while let Some((chunk, t_mel)) = self.pop_mel_chunk(false) {
-            let token_ids = self.run_mel_chunk(&chunk, t_mel)?;
+            let (token_ids, token_frames) = self.run_mel_chunk(&chunk, t_mel)?;
             let text = self.take_text_delta(false);
             if !text.is_empty() || !token_ids.is_empty() {
                 deltas.push(AsrDelta {
                     text,
                     token_ids,
+                    token_frames,
                     is_final: false,
                 });
             }
@@ -941,13 +976,17 @@ impl NemotronAsrSession {
         let tail_mels = self.stream_mel.flush(&self.mel_ext);
         self.mel_queue.extend_from_slice(&tail_mels);
         let mut token_ids = Vec::new();
+        let mut token_frames = Vec::new();
         while let Some((chunk, t_mel)) = self.pop_mel_chunk(true) {
-            token_ids.extend(self.run_mel_chunk(&chunk, t_mel)?);
+            let (ids, frms) = self.run_mel_chunk(&chunk, t_mel)?;
+            token_ids.extend(ids);
+            token_frames.extend(frms);
         }
         let text = self.take_text_delta(true);
         Ok(AsrDelta {
             text,
             token_ids,
+            token_frames,
             is_final: true,
         })
     }

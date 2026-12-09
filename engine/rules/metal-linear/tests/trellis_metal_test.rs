@@ -256,38 +256,24 @@ fn knobs_override_picked_schedule() {
         rule_entries(&plan, PICKED_RULE)
     };
 
-    // rows=4 (8 routed rows) stays ungrouped by default.
-    assert_eq!(pick(4, &[]), ["tm_pickmix_pmcgx_t"]);
-
-    // group_min_rows=4 enables grouped decode at 8 routed rows.
-    assert_eq!(
-        pick(4, &["picked_trellis_metal:group_min_rows=4"]),
-        ["tm_pick_group", "tm_pickgrp_pmcgx_t"]
-    );
-
-    // pf_min_rows=8 and pf_density=1 enable pf16 at 8 routed rows.
     let turned = |k| ["tm_pick_group", "tm_pick_turn_x", k];
-    assert_eq!(
-        pick(
-            4,
-            &[
-                "picked_trellis_metal:group_min_rows=4",
-                "picked_trellis_metal:pf_min_rows=8",
-                "picked_trellis_metal:pf_density=1",
-            ]
-        ),
-        turned("tm_pickmix_pf16_pmcgx_t")
-    );
-
-    // pf_bm32_per_expert=32 switches 200 routed rows from pf32 to pf16.
+    let p = "picked_trellis_metal";
+    assert_eq!(pick(4, &[]), ["tm_pickmix_pmcgx_t"]);
+    let g4 = format!("{p}:group_min_rows=4");
+    assert_eq!(pick(4, &[&g4]), ["tm_pick_group", "tm_pickgrp_pmcgx_t"]);
+    let pf16 = [
+        g4.as_str(),
+        "picked_trellis_metal:pf_min_rows=8",
+        "picked_trellis_metal:pf_density=1",
+    ];
+    assert_eq!(pick(4, &pf16), turned("tm_pickmix_pf16_pmcgx_t"));
     assert_eq!(pick(100, &[]), turned("tm_pickmix_pf32_pmcgx_t"));
     assert_eq!(
-        pick(100, &["picked_trellis_metal:pf_bm32_per_expert=32"]),
+        pick(100, &[&format!("{p}:pf_bm32_per_expert=32")]),
         turned("tm_pickmix_pf16_pmcgx_t")
     );
-    // pf_bm64_per_expert=20 switches 200 routed rows to pf64.
     assert_eq!(
-        pick(100, &["picked_trellis_metal:pf_bm64_per_expert=20"]),
+        pick(100, &[&format!("{p}:pf_bm64_per_expert=20")]),
         turned("tm_pickmix_pf64_pmcgx_t")
     );
 }
@@ -315,14 +301,11 @@ fn knobs_scoped_rows_chip() {
 
     let g_pick = picked_trellis([8, 2, INP as u64, OUT as u64], true, false, 0);
     let pick_at = |arch: &str, rows: u64, spec: &str| {
-        let p = lower(
-            &g_pick,
-            0,
-            &[(Rows, rows)],
-            &metal_dev(arch, PICKED_RULE, &[spec]),
+        let dev = metal_dev(arch, PICKED_RULE, &[spec]);
+        rule_entries(
+            &lower(&g_pick, 0, &[(Rows, rows)], &dev).unwrap(),
+            PICKED_RULE,
         )
-        .unwrap();
-        rule_entries(&p, PICKED_RULE)
     };
     let k_pick = "picked_trellis_metal:group_min_rows=4,rows=4,chip=apple9";
     assert_eq!(
@@ -331,21 +314,15 @@ fn knobs_scoped_rows_chip() {
     );
     assert_eq!(pick_at("apple8", 4, k_pick), ["tm_pickmix_pmcgx_t"]);
     assert_eq!(pick_at("apple9", 5, k_pick), ["tm_pickmix_pmcgx_t"]);
-
     // Expert-row count (8) must not match plan Rows (4).
     let k_local = "picked_trellis_metal:group_min_rows=4,rows=8,chip=apple9";
     assert_eq!(pick_at("apple9", 4, k_local), ["tm_pickmix_pmcgx_t"]);
-
     // Both dense paths scope by plan Rows (48 vs 24).
+    let s48 = "trellis_metal:mid_rows=24,rows=48,chip=apple9";
+    let s24 = "trellis_metal:mid_rows=24,rows=24,chip=apple9";
     for (label, mode) in [("rotated", 1), ("unscaled", 3)] {
         let g = tessera_testkit::freeze_local_rows(dense_graph(mode), 24);
-        for (spec, want) in [
-            (
-                "trellis_metal:mid_rows=24,rows=48,chip=apple9",
-                &["tm_pmcgx_k3_pf16"][..],
-            ),
-            ("trellis_metal:mid_rows=24,rows=24,chip=apple9", &pf32[..]),
-        ] {
+        for (spec, want) in [(s48, &["tm_pmcgx_k3_pf16"][..]), (s24, &pf32[..])] {
             let plan = lower(&g, 0, &[(Rows, 48)], &metal_dev("apple9", RULE, &[spec])).unwrap();
             assert!(
                 plan.steps.iter().all(|s| s.rule != "hadamard"),

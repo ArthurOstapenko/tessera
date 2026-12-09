@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{f32_only, io_defs};
 use tessera_device::cuda_prefixed;
-use tessera_device::epilogue::{self, EPI_ROT_OUT, EPI_SILU_MUL, EPI_SLOT_SHIFT};
+use tessera_device::epilogue::{self, EPI_RELU2, EPI_ROT_OUT, EPI_SILU_MUL, EPI_SLOT_SHIFT};
 use tessera_graph::{Order, Stage};
 use tessera_linear::Dense;
 use tessera_linear::io::{BLOCK, RocmSource, THREADS, pick_divisor, rocm_needs, x_accepts};
@@ -469,11 +469,12 @@ fn plain_prep_draft(d: &Dense, cfg: PrepCfg) -> Draft {
     Draft::new(prep, reads, pre_len(d.m, d.k))
 }
 
-fn rocm_pre_tile(m: usize, n: usize) -> usize {
+fn rocm_pre_tile(m: usize, n: usize, k: usize) -> usize {
     let tail_ok = m >= 512 || m.is_multiple_of(256) || (m % 256) >= 192;
-    if m >= 256 && tail_ok && m.div_ceil(256) * (n / BLOCK) >= 40 {
+    let nblk = n / BLOCK;
+    if m >= 256 && tail_ok && m.div_ceil(256) * nblk >= 40 {
         256
-    } else if m > 64 {
+    } else if m > 64 && (k / BLOCK >= 8 || m.div_ceil(128) * nblk >= 32) {
         128
     } else {
         64
@@ -482,9 +483,9 @@ fn rocm_pre_tile(m: usize, n: usize) -> usize {
 
 fn rocm_pre_ks(m: usize, n: usize, k: usize) -> usize {
     let ibs = k / BLOCK;
-    let tile = rocm_pre_tile(m, n);
+    let tile = rocm_pre_tile(m, n, k);
     let base = (n / BLOCK) * m.div_ceil(tile);
-    if tile == 256 || ibs < 8 || base >= 64 {
+    if tile == 256 || ibs < 4 || base >= 64 || (ibs < 8 && base > 32) {
         return 1;
     }
     let cap = if base <= 8 { 8 } else { 4 }.min(ibs / 2);
@@ -505,7 +506,7 @@ pub fn resolve_tile(
     rocm: bool,
 ) -> Result<usize, String> {
     if rocm {
-        return Ok(rocm_pre_tile(m, n));
+        return Ok(rocm_pre_tile(m, n, 1024));
     }
     match crate::tune::DtrTune::at(&tree.knobs, crate::plan_target(tree, m), rule).prefill_tile() {
         Some(32) => Ok(32),
@@ -549,7 +550,26 @@ fn append_trellis_drafts(
     } else {
         "trellis_mma"
     };
-    let tile = resolve_tile(tree, rule, m, n, cfg.rocm.is_some())?;
+    let mut tile = if cfg.rocm.is_some() {
+        rocm_pre_tile(m, n, k)
+    } else {
+        resolve_tile(tree, rule, m, n, false)?
+    };
+    // Downshift tile on small-K narrow-N CUDA sites.
+    if !cfg.rocm.is_some() && k / BLOCK < 8 {
+        let nblk = n / BLOCK;
+        let forced = crate::tune::DtrTune::at(&tree.knobs, crate::plan_target(tree, m), rule)
+            .prefill_tile()
+            .is_some();
+        if !forced {
+            if tile == 128 && m.div_ceil(128) * nblk <= 64 {
+                tile = 64;
+            }
+            if tile == 64 && m.div_ceil(64) * nblk < 32 {
+                tile = 32;
+            }
+        }
+    }
     let ks = if !cfg.rocm.is_some() {
         cuda_pre_ks(tree, rule, m, n, k, tile)
     } else if turned
@@ -647,11 +667,20 @@ fn try_fuse_chain(
     let pick = if rocm { rocm_dense_pick } else { dense_pick };
     let (p, p_epi) = match_cuda_site(tree, d.x, pick)?;
     let same = (p.bits, p.book) == (d.bits, d.book);
-    let mul1 = rocm && same && matches!(p.book, 1 | 2) && matches!(p.bits, 2..=4);
+    let mul1 = matches!(p.book, 1 | 2) && matches!(p.bits, 2..=4) && (!rocm || same);
     let ok = mul1 || (p.bits == 4 && p.book == 0 && (!rocm || same));
+    let sr2_owned = !rocm
+        && p.book == 1
+        && p.bits == 4
+        && d.book == 1
+        && d.bits == 4
+        && epilogue::code(p_epi.mode) == EPI_RELU2
+        && d_epi.mode == 0
+        && matches!(tree.compute_at(at), Compute::Bf16);
     if p_epi.bias2.is_some()
         || !p.turned()
         || !ok
+        || sr2_owned
         || is_k2_form(d.k2, d.book)
         || (p.m, p.n) != (d.m, d.k)
     {

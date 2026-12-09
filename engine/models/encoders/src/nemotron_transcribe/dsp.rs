@@ -131,7 +131,7 @@ fn fft512() -> &'static Fft512 {
 fn workers(units: usize, min_per_thread: usize) -> usize {
     let avail = std::thread::available_parallelism()
         .map_or(1, usize::from)
-        .min(8);
+        .min(16);
     (units / min_per_thread.max(1)).clamp(1, avail)
 }
 
@@ -260,6 +260,57 @@ pub(crate) fn mel_range(
     }
 }
 
+#[inline(always)]
+fn fmadd(a: f32, b: f32, c: f32) -> f32 {
+    if cfg!(any(target_arch = "aarch64", target_feature = "fma")) {
+        a.mul_add(b, c)
+    } else {
+        a * b + c
+    }
+}
+
+/// Computes log-mel frames `0..valid_frames` into `out`, parallelizing large inputs.
+pub(crate) fn mel_parallel(
+    sig: &[f32],
+    window: &[f32],
+    mel_fb: &[f32],
+    spans: &[(usize, usize)],
+    valid_frames: usize,
+    out: &mut [f32],
+) {
+    let n_mels = spans.len();
+    let _ = fft512();
+    let nt = workers(valid_frames / 2, 64);
+    if nt == 1 {
+        mel_range(sig, window, mel_fb, spans, (0, valid_frames), out);
+        return;
+    }
+    let grain = 64usize;
+    let queue = std::sync::Mutex::new((0usize, &mut out[..valid_frames * n_mels]));
+    std::thread::scope(|s| {
+        for _ in 0..nt {
+            s.spawn(|| {
+                loop {
+                    let (f0, take, dst) = {
+                        let mut g = queue.lock().unwrap();
+                        if g.0 >= valid_frames {
+                            break;
+                        }
+                        let f0 = g.0;
+                        let take = grain.min(valid_frames - f0);
+                        g.0 += take;
+                        let rem = std::mem::take(&mut g.1);
+                        let (dst, rest) = rem.split_at_mut(take * n_mels);
+                        g.1 = rest;
+                        (f0, take, dst)
+                    };
+                    mel_range(sig, window, mel_fb, spans, (f0, f0 + take), dst);
+                }
+            });
+        }
+    });
+}
+
 /// Computes unnormalized log-mel features padded to `subsampling`.
 pub fn nemo_log_mel(
     pcm: &[f32],
@@ -280,29 +331,8 @@ pub fn nemo_log_mel(
         sig[half + i] = pcm[i] - PREEMPH * pcm[i - 1];
     }
     let spans = mel_spans(mel_fb, n_mels);
-    let _ = fft512();
     let mut out = vec![0.0f32; padded_frames * n_mels];
-    let nt = workers(valid_frames / 2, 64);
-    if nt == 1 {
-        mel_range(&sig, window, mel_fb, &spans, (0, valid_frames), &mut out);
-    } else {
-        let pairs = valid_frames.div_ceil(2);
-        let chunk_frames = pairs.div_ceil(nt) * 2;
-        std::thread::scope(|s| {
-            let mut rem = &mut out[..valid_frames * n_mels];
-            let mut f0 = 0usize;
-            while f0 < valid_frames {
-                let take = chunk_frames.min(valid_frames - f0);
-                let (dst, rest) = rem.split_at_mut(take * n_mels);
-                rem = rest;
-                let (sig_ref, spans_ref) = (&sig, &spans);
-                s.spawn(move || {
-                    mel_range(sig_ref, window, mel_fb, spans_ref, (f0, f0 + take), dst);
-                });
-                f0 += take;
-            }
-        });
-    }
+    mel_parallel(&sig, window, mel_fb, &spans, valid_frames, &mut out);
     (out, valid_frames, padded_frames)
 }
 
@@ -362,6 +392,7 @@ fn gemm_chunk(
     let panel_stride = in_dim * 8;
     for p in 0..n_panels {
         let bp = &b_pack[p * panel_stride..(p + 1) * panel_stride];
+        let b_rows = bp.as_chunks::<8>().0;
         let r0 = p * 8;
         let cols = (out_dim - r0).min(8);
         let mut f = 0usize;
@@ -372,15 +403,15 @@ fn gemm_chunk(
             let a3 = &stacked[(f + 3) * in_dim..(f + 4) * in_dim];
             let (mut c0, mut c1, mut c2, mut c3) =
                 ([0.0f32; 8], [0.0f32; 8], [0.0f32; 8], [0.0f32; 8]);
-            for k in 0..in_dim {
-                let bv = &bp[k * 8..k * 8 + 8];
-                let (v0, v1, v2, v3) = (a0[k], a1[k], a2[k], a3[k]);
+            for ((bv, &v0), ((&v1, &v2), &v3)) in
+                b_rows.iter().zip(a0).zip(a1.iter().zip(a2).zip(a3))
+            {
                 for j in 0..8 {
                     let b = bv[j];
-                    c0[j] += v0 * b;
-                    c1[j] += v1 * b;
-                    c2[j] += v2 * b;
-                    c3[j] += v3 * b;
+                    c0[j] = fmadd(v0, b, c0[j]);
+                    c1[j] = fmadd(v1, b, c1[j]);
+                    c2[j] = fmadd(v2, b, c2[j]);
+                    c3[j] = fmadd(v3, b, c3[j]);
                 }
             }
             for (df, c) in [c0, c1, c2, c3].into_iter().enumerate() {
@@ -392,11 +423,9 @@ fn gemm_chunk(
         while f < frames {
             let a0 = &stacked[f * in_dim..(f + 1) * in_dim];
             let mut c0 = [0.0f32; 8];
-            for k in 0..in_dim {
-                let bv = &bp[k * 8..k * 8 + 8];
-                let v0 = a0[k];
+            for (bv, &v0) in b_rows.iter().zip(a0) {
                 for j in 0..8 {
-                    c0[j] += v0 * bv[j];
+                    c0[j] = fmadd(v0, bv[j], c0[j]);
                 }
             }
             let dst = &mut out[f * out_dim + r0..f * out_dim + r0 + cols];
@@ -443,17 +472,29 @@ pub fn project_packed(
     if nt == 1 {
         gemm_chunk(stacked, packed, &mut out, frames, out_dim, in_dim);
     } else {
-        let chunk = frames.div_ceil(nt).div_ceil(4) * 4;
+        let grain = 16usize;
+        let queue = std::sync::Mutex::new((0usize, out.as_mut_slice()));
         std::thread::scope(|s| {
-            let mut rem = out.as_mut_slice();
-            let mut f0 = 0usize;
-            while f0 < frames {
-                let take = chunk.min(frames - f0);
-                let (dst, rest) = rem.split_at_mut(take * out_dim);
-                rem = rest;
-                let src = &stacked[f0 * in_dim..(f0 + take) * in_dim];
-                s.spawn(move || gemm_chunk(src, packed, dst, take, out_dim, in_dim));
-                f0 += take;
+            for _ in 0..nt {
+                s.spawn(|| {
+                    loop {
+                        let (f0, take, dst) = {
+                            let mut g = queue.lock().unwrap();
+                            if g.0 >= frames {
+                                break;
+                            }
+                            let f0 = g.0;
+                            let take = grain.min(frames - f0);
+                            g.0 += take;
+                            let rem = std::mem::take(&mut g.1);
+                            let (dst, rest) = rem.split_at_mut(take * out_dim);
+                            g.1 = rest;
+                            (f0, take, dst)
+                        };
+                        let src = &stacked[f0 * in_dim..(f0 + take) * in_dim];
+                        gemm_chunk(src, packed, dst, take, out_dim, in_dim);
+                    }
+                });
             }
         });
     }

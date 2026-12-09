@@ -195,6 +195,11 @@ impl Hf {
         self.0.token_to_id(token)
     }
 
+    /// The raw vocabulary piece for `id`, if present.
+    pub fn piece(&self, id: u32) -> Option<String> {
+        self.0.id_to_token(id)
+    }
+
     /// The text of `ids`, minus special tokens. Empty if unknown.
     pub fn decode(&self, ids: &[u32]) -> String {
         self.0.decode(ids, true).unwrap_or_default()

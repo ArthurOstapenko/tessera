@@ -14,6 +14,7 @@ mod hy4;
 mod inkling2;
 mod kimi_k31;
 mod nanogpt;
+mod nemotron3_diarization;
 mod nemotron_asr_stream;
 mod nemotron_h;
 mod nemotron_parse;

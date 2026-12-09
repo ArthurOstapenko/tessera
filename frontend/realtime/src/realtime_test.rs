@@ -11,7 +11,7 @@ use tessera_tasks::{Error, api::*};
 use tessera_testkit::{tcp_bind, tcp_connect};
 use tessera_ws::{WebSocket, WsSender, accept};
 
-struct Mock;
+struct Mock(bool);
 impl Tokens for Mock {
     fn encode(&self, _: &str) -> Result<Vec<u32>, Error> {
         Ok(Vec::new())
@@ -41,7 +41,7 @@ impl VadDetector for StubVad {
 fn delta(text: String, is_final: bool) -> TranscriptDelta {
     TranscriptDelta { text, is_final }
 }
-struct MockStream(String, usize, usize);
+struct MockStream(String, usize, usize, bool);
 impl AsrStream for MockStream {
     fn push_pcm_16k(&mut self, pcm: &[f32]) -> Result<Vec<TranscriptDelta>, Error> {
         self.2 += pcm.len();
@@ -62,6 +62,17 @@ impl AsrStream for MockStream {
         (self.1, self.2) = (0, 0);
         Ok(())
     }
+    fn turn_words(&self, _: f64) -> Vec<WordTimestamp> {
+        if !self.3 {
+            return Vec::new();
+        }
+        vec![WordTimestamp {
+            word: "hello".into(),
+            start: 0.0,
+            end: 0.1,
+            speaker: None,
+        }]
+    }
 }
 impl StreamAsr for Mock {
     fn info(&self) -> StreamAsrInfo {
@@ -81,7 +92,10 @@ impl StreamAsr for Mock {
         if !cfg.lookahead.is_none_or(|la| matches!(la, 0 | 3 | 6 | 13)) {
             return Err(Box::new(Refused("bad lookahead".into(), "lookahead")));
         }
-        Ok(Box::new(MockStream(lang, 0, 0)))
+        Ok(Box::new(MockStream(lang, 0, 0, self.0)))
+    }
+    fn open_diarizer(&self) -> Option<Box<dyn DiarStream>> {
+        self.0.then(|| Box::new(StubDiar(0)) as Box<dyn DiarStream>)
     }
 }
 fn read_json(s: &mut TcpStream) -> Value {
@@ -100,8 +114,8 @@ fn read_json(s: &mut TcpStream) -> Value {
     serde_json::from_slice(&buf).unwrap()
 }
 fn send_frame(s: &mut TcpStream, op: u8, body: &[u8]) {
-    let mut h = vec![0x80 | op];
     let n = body.len();
+    let mut h = vec![0x80 | op];
     if n < 126 {
         h.push(0x80 | n as u8);
     } else {
@@ -120,9 +134,40 @@ fn ask(s: &mut TcpStream, raw: &str) -> Value {
     read_json(s)
 }
 fn append(s: &mut TcpStream, raw: &[u8]) {
-    let a = base64(raw);
-    let m = format!(r#"{{"type":"input_audio_buffer.append","audio":"{a}"}}"#);
+    let m = format!(
+        r#"{{"type":"input_audio_buffer.append","audio":"{}"}}"#,
+        base64(raw)
+    );
     send_frame(s, 0x1, m.as_bytes());
+}
+fn start_ws(stub: Arc<dyn StreamAsr>, spy: Option<Arc<Mutex<Vec<String>>>>) -> TcpStream {
+    let listener = tcp_bind().unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        run(listener, Limits::default(), move |r| {
+            let headers = accept(r, &["realtime"]).unwrap();
+            let i = SessionIntent::Transcription;
+            let o = RealtimeSession::open(stub.clone(), "m".into(), i, Default::default(), false);
+            let sess = match &spy {
+                Some(s) => o.unwrap().with_hook(Box::new(Spy(s.clone()))),
+                None => o.unwrap(),
+            };
+            let run = Box::new(|st, buf| sess.serve(WebSocket::server(st, buf, 1 << 20).unwrap()));
+            Response {
+                status: 101,
+                body: Body::Upgrade { headers, run },
+            }
+        })
+    });
+    let mut s = tcp_connect(addr).unwrap();
+    s.write_all(b"GET /v1/realtime?intent=transcription HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: realtime\r\n\r\n").unwrap();
+    let (mut head, mut b) = (Vec::new(), [0u8; 1]);
+    while !head.ends_with(b"\r\n\r\n") {
+        s.read_exact(&mut b).unwrap();
+        head.push(b[0]);
+    }
+    assert!(head.starts_with(b"HTTP/1.1 101 "));
+    s
 }
 #[test]
 fn realtime_pipeline() {
@@ -130,12 +175,10 @@ fn realtime_pipeline() {
     let sine = |n: usize| -> Vec<u8> { (0..n).flat_map(sample).collect() };
     let mut a = AudioIn::new(AudioFormat::default());
     let tone = sine(2400);
-    let p1 = a.decode_b64(&base64(&tone[..2400])).unwrap();
-    let p2 = a.decode_b64(&base64(&tone[2400..])).unwrap();
-    let p3 = a.flush();
-    assert!(
-        (p1.len() + p2.len() + p3.len()).abs_diff(1600) <= 2 && a.decode_bytes(&[0u8; 3]).is_err()
-    );
+    let n = a.decode_b64(&base64(&tone[..2400])).unwrap().len()
+        + a.decode_b64(&base64(&tone[2400..])).unwrap().len()
+        + a.flush().len();
+    assert!(n.abs_diff(1600) <= 2 && a.decode_bytes(&[0u8; 3]).is_err());
     for (fmt, byte) in [(AudioFormat::G711Ulaw, 0xFF), (AudioFormat::G711Alaw, 0xD5)] {
         a.set_format(fmt);
         let pcm = a.decode_bytes(&[byte; 800]).unwrap();
@@ -159,9 +202,9 @@ fn realtime_pipeline() {
     assert!(matches!(nacts[0], VadAction::SpeechStarted { .. }) && nacts.iter().any(stopped));
     assert_eq!(*resets.lock().unwrap(), 1);
     let c = StreamAsrConfig::default();
-    let got = Mock.transcribe(&vec![0.0; 1700], &c).unwrap();
+    let got = Mock(false).transcribe(&vec![0.0; 1700], &c).unwrap();
     assert_eq!(got, "auto:w1 tail");
-    let stub = Arc::new(Mock);
+    let stub = Arc::new(Mock(false));
     let mut m = Model {
         info: Info {
             name: "m".into(),
@@ -194,30 +237,7 @@ fn realtime_pipeline() {
     m.stream_asr = Some(stub.clone());
     assert_eq!(route(&m, &req).status, 426);
     let seen: Arc<Mutex<Vec<String>>> = Arc::default();
-    let spy = seen.clone();
-    let listener = tcp_bind().unwrap();
-    let addr = listener.local_addr().unwrap();
-    std::thread::spawn(move || {
-        run(listener, Limits::default(), move |r| {
-            let headers = accept(r, &["realtime"]).unwrap();
-            let i = SessionIntent::Transcription;
-            let o = RealtimeSession::open(stub.clone(), "m".into(), i, Default::default());
-            let sess = o.unwrap().with_hook(Box::new(Spy(spy.clone())));
-            let run = Box::new(|st, buf| sess.serve(WebSocket::server(st, buf, 1 << 20).unwrap()));
-            Response {
-                status: 101,
-                body: Body::Upgrade { headers, run },
-            }
-        })
-    });
-    let mut s = tcp_connect(addr).unwrap();
-    s.write_all(b"GET /v1/realtime?intent=transcription HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: realtime\r\n\r\n").unwrap();
-    let (mut head, mut b) = (Vec::new(), [0u8; 1]);
-    while !head.ends_with(b"\r\n\r\n") {
-        s.read_exact(&mut b).unwrap();
-        head.push(b[0]);
-    }
-    assert!(head.starts_with(b"HTTP/1.1 101 "));
+    let mut s = start_ws(stub.clone(), Some(seen.clone()));
     assert_eq!(read_json(&mut s)["type"], "transcription_session.created");
     let u1 = r#"{"type":"transcription_session.update","session":{"input_audio_format":"g711_ulaw","input_audio_transcription":{"language":"en","lookahead":3},"turn_detection":null}}"#;
     assert_eq!(ask(&mut s, u1)["type"], "transcription_session.updated");
@@ -243,4 +263,116 @@ fn realtime_pipeline() {
     send_frame(&mut s, 0x8, &1000u16.to_be_bytes());
     let _ = s.read_to_end(&mut Vec::new());
     assert_eq!(seen.lock().unwrap().len(), 2);
+}
+
+struct StubDiar(usize);
+impl DiarStream for StubDiar {
+    fn push_pcm_16k(&mut self, pcm: &[f32]) -> Result<Vec<DiarFrameChunk>, Error> {
+        let frames = (pcm.len() / 160).max(1);
+        let probs = [0.0f32, 0.92, 0.0, 0.0].repeat(frames);
+        let start_frame = self.0;
+        self.0 += frames;
+        Ok(vec![DiarFrameChunk {
+            start_frame,
+            frames,
+            num_speakers: 4,
+            frame_ms: 10,
+            probs,
+        }])
+    }
+    fn flush(&mut self) -> Result<Vec<DiarFrameChunk>, Error> {
+        Ok(Vec::new())
+    }
+    fn reset(&mut self) -> Result<(), Error> {
+        self.0 = 0;
+        Ok(())
+    }
+}
+
+#[test]
+fn realtime_live_speaker_tags() {
+    let mut s = start_ws(Arc::new(Mock(true)), None);
+    assert_eq!(read_json(&mut s)["session"]["speaker_diarization"], false);
+    let upd = r#"{"type":"session.update","session":{"input_audio_format":"g711_ulaw","speaker_diarization":true,"turn_detection":null}}"#;
+    assert_eq!(ask(&mut s, upd)["session"]["speaker_diarization"], true);
+    append(&mut s, &[0xFF; 1000]);
+    assert_eq!(read_json(&mut s)["speaker"], "SPEAKER_01");
+    assert_eq!(
+        ask(&mut s, r#"{"type":"input_audio_buffer.commit"}"#)["speaker"],
+        "SPEAKER_01"
+    );
+    assert_eq!(read_json(&mut s)["type"], "input_audio_buffer.committed");
+    let done = read_json(&mut s);
+    assert_eq!(
+        (
+            &done["speaker"],
+            &done["words"][0]["word"],
+            &done["words"][0]["speaker"]
+        ),
+        (&"SPEAKER_01".into(), &"hello".into(), &"SPEAKER_01".into())
+    );
+    send_frame(&mut s, 0x8, &1000u16.to_be_bytes());
+    let _ = s.read_to_end(&mut Vec::new());
+
+    use crate::nemotron::{allowed_speakers, assemble_diarization, spans_to_diarization};
+    use tessera_bundle::family::{nemotron_asr_stream::TimedWord, nemotron_diar::DiarOutput};
+    use tessera_engine::nemotron_transcribe::align::DiarSpan;
+    let p = [
+        0.9, 0.1, 0., 0., 0.9, 0.1, 0., 0., 0.1, 0.9, 0., 0., 0., 0., 0.8, 0.,
+    ];
+    let sp = |speaker, start, end| DiarSpan {
+        speaker,
+        start,
+        end,
+    };
+    let tw = |w: &str, start, end| TimedWord {
+        word: w.into(),
+        start,
+        end,
+    };
+    let spans = [sp(0, 0.0, 0.2), sp(1, 0.2, 0.3), sp(2, 0.3, 0.4)];
+    let keep = allowed_speakers(&p, 4, 4, Some(2));
+    assert_eq!(keep, [true, true, false, false]);
+    let solo = spans_to_diarization(&spans, &keep, 0.4, Some("en".into()));
+    assert_eq!((solo.speakers.len(), solo.segments.len()), (2, 2));
+    let diar = DiarOutput {
+        probs: p.to_vec(),
+        frames: 4,
+        num_speakers: 4,
+        frame_sec: 0.1,
+        segments: spans.to_vec(),
+    };
+    let mut req = DiarizeRequest {
+        pcm_16k: vec![],
+        duration: 0.4,
+        language: Some("en".into()),
+        prompt: None,
+        min_speakers: None,
+        max_speakers: Some(2),
+        response_format: String::new(),
+        temperature: 0.0,
+        timestamps: false,
+    };
+    let ws = vec![
+        tw("hi", 0.0, 0.1),
+        tw("there", 0.1, 0.2),
+        tw("bob", 0.2, 0.3),
+    ];
+    let o = assemble_diarization(&diar, "hi there bob".into(), ws, &req);
+    let (s0, s1) = (&o.segments[0], &o.segments[1]);
+    assert_eq!(
+        (o.segments.len(), s0.speaker.as_str(), s0.text.as_deref()),
+        (2, "SPEAKER_00", Some("hi there"))
+    );
+    assert_eq!(
+        (
+            s0.words.as_ref().unwrap().len(),
+            s1.speaker.as_str(),
+            s1.text.as_deref()
+        ),
+        (2, "SPEAKER_01", Some("bob"))
+    );
+    (req.max_speakers, req.language) = (Some(1), None);
+    let e = assemble_diarization(&diar, String::new(), vec![], &req);
+    assert_eq!((e.text, e.segments.len()), (None, 1));
 }

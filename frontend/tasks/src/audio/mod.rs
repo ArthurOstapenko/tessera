@@ -805,6 +805,7 @@ pub struct Transcription {
     pub text: String,
     pub language: Option<String>,
     pub duration: f64,
+    pub words: Option<Vec<crate::api::WordTimestamp>>,
 }
 
 /// Transcription failure mapped to HTTP status, message, and optional field.
@@ -860,7 +861,7 @@ pub(crate) fn transcribe_audio(
             prompt: form.prompt.clone(),
             lookahead: None,
         };
-        let text = asr.transcribe(&pcm, &cfg).map_err(|e| {
+        let (text, words) = asr.transcribe_words(&pcm, &cfg).map_err(|e| {
             if let Some(r) = e.downcast_ref::<crate::api::Refused>() {
                 TranscribeError::bad(r.0.clone(), r.1)
             } else {
@@ -871,6 +872,7 @@ pub(crate) fn transcribe_audio(
             text,
             language: form.language.clone(),
             duration,
+            words: (!words.is_empty()).then_some(words),
         });
     }
     let generator = model.generator.as_ref().ok_or_else(|| {
@@ -953,6 +955,7 @@ pub(crate) fn transcribe_audio(
         text: parts.join(" "),
         language: detected_lang,
         duration,
+        words: None,
     })
 }
 

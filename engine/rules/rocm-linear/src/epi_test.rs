@@ -396,9 +396,9 @@ fn rocm_mul1_trellis_selection() {
             (3, 512, 512, 1, "k3{s}_v1s"),
             (2, 512, 512, 4, "k2{s}_n1s"),
             (3, 512, 512, 24, "gen2"),
-            (4, 512, 512, 64, "pre_k4{s}_t4"),
-            (4, 1024, 512, 64, "pre_k4{s}_t4s"),
-            (4, 256, 1280, 130, "pre_k4{s}_t8"),
+            (4, 256, 512, 64, "pre_k4{s}_t4"),
+            (4, 512, 512, 64, "pre_k4{s}_t4s"),
+            (4, 256, 2048, 130, "pre_k4{s}_t8"),
             (4, 256, 2560, 512, "pre_k4{s}_t16"),
             (3, 256, 2560, 512, "pre_k3{s}_t16"),
             (2, 256, 2560, 512, "pre_k2{s}_t16"),
@@ -407,13 +407,13 @@ fn rocm_mul1_trellis_selection() {
             let got = plan_entries(&linear(&rows, k, n), m, &dev_of(b, sfx));
             assert!(got.contains(&want.as_str()), "k{b}{sfx} m={m} {got:?}");
         }
-        let mut g_ch = with_stage(linear(&rows, 512, 512), Stage::Act(Act::Relu), None);
+        let mut g_ch = with_stage(linear(&rows, 256, 512), Stage::Act(Act::Relu), None);
         let r = g_ch.entries[0].outputs[0].node;
         let ty = g_ch.nodes[r.0 as usize].ty.clone();
         let sq = row_stage(&mut g_ch, Stage::Mul, vec![r, r], ty.clone());
         let w2 = add_weight(&mut g_ch, "w2", vec![512.into(), 512.into()]);
         g_ch.entries[0].outputs[0].node = push_node(&mut g_ch, Op::Matmul, vec![sq, w2], ty);
-        let want = format!("rocm_dtr_pre_k4{sfx}_t8r");
+        let want = format!("rocm_dtr_pre_k4{sfx}_t4r");
         assert!(plan_entries(&g_ch, 256, &dev_of(4, sfx)).contains(&want.as_str()));
     }
 }

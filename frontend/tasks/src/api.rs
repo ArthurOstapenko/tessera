@@ -455,9 +455,9 @@ pub trait GenerateImage: Send + Sync {
 
 mod audio;
 pub use audio::{
-    AsrStream, Diarization, Diarize, DiarizeRequest, SpeakerSegment, Speech, SpeechChunk,
-    SpeechInfo, SpeechParams, SpeechSink, SpeechStep, StreamAsr, StreamAsrConfig, StreamAsrInfo,
-    TextSpeechReq, TranscriptDelta, VadDetector, WordTimestamp,
+    AsrStream, DiarFrameChunk, DiarStream, Diarization, Diarize, DiarizeRequest, SpeakerSegment,
+    Speech, SpeechChunk, SpeechInfo, SpeechParams, SpeechSink, SpeechStep, StreamAsr,
+    StreamAsrConfig, StreamAsrInfo, TextSpeechReq, TranscriptDelta, VadDetector, WordTimestamp,
 };
 
 /// Reads and changes a running model's recipe, as JSON.

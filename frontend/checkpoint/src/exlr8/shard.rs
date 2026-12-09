@@ -110,6 +110,9 @@ fn stored_width(widths: &HashMap<(usize, String), u32>, layer: usize, local: &st
     let Some((matrix, part)) = local.rsplit_once('.') else {
         return local.into();
     };
+    if part == "bias" {
+        return local.into();
+    }
     match widths.get(&(layer, matrix.to_string())) {
         Some(k) => format!("{matrix}.k{k}.{part}"),
         None => local.into(),

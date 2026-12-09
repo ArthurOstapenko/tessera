@@ -413,6 +413,10 @@ DTR_PRE_DEF(dtr_pre_k4_t16r, 16u, false, true, DTR_T16_BLK)
 #define DTR_PK2_SPLIT true
 #define DTR_SFX2(A, B) A##B
 #define DTR_PK2_SFX(NAME) DTR_SFX2(NAME, s)
+#elif defined(PRE_ONLY_ROT)
+#define DTR_PK2_SPLIT false
+#define DTR_SFX2(A, B) A##B
+#define DTR_PK2_SFX(NAME) DTR_SFX2(NAME, r)
 #else
 #define DTR_PK2_SPLIT false
 #define DTR_PK2_SFX(NAME) NAME
@@ -433,7 +437,9 @@ DTR_PRE_DEF(dtr_pre_k4_t16r, 16u, false, true, DTR_T16_BLK)
 #else
 #define DTR_PK2_BLK DTR_GEN4_BLK
 #endif
-#if defined(PRE_ONLY_TURNED)
+#if defined(PRE_ONLY_ROT)
+#define DTR_PK2_BODY(K2, BOOK, NT) dtr_pre_body<K2, BOOK, NT, true, false, true>(DTR_PRE_A, mode, ks, sm)
+#elif defined(PRE_ONLY_TURNED)
 #define DTR_PK2_BODY(K2, BOOK, NT) dtr_pre_body<K2, BOOK, NT, !DTR_PK2_SPLIT && (PRE_ONLY_TURNED != 0), DTR_PK2_SPLIT>(DTR_PRE_A, mode, ks, sm)
 #else
 #define DTR_PK2_BODY(K2, BOOK, NT) dtr_pre_k<K2, BOOK, NT, DTR_PK2_SPLIT>(DTR_PRE_A, turned, mode, ks, sm)

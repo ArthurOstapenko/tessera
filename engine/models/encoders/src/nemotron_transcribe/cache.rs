@@ -64,9 +64,14 @@ impl SpeakerCache {
     /// Concatenated `[cache; fifo]` embeddings shaped `[cached_len, hidden]`.
     pub fn get_embeds(&self) -> Vec<f32> {
         let mut out = Vec::with_capacity((self.num_cache + self.num_fifo) * self.hidden);
+        self.append_embeds(&mut out);
+        out
+    }
+
+    /// Appends concatenated `[cache; fifo]` embeddings to `out`.
+    pub fn append_embeds(&self, out: &mut Vec<f32>) {
         out.extend_from_slice(&self.embeds[..self.num_cache * self.hidden]);
         out.extend_from_slice(&self.fifo[..self.num_fifo * self.hidden]);
-        out
     }
 
     /// Updates FIFO and Arrival-Order Speaker Cache after one chunk forward.
@@ -79,11 +84,30 @@ impl SpeakerCache {
         valid_mask: &[bool],
         num_lookback: usize,
     ) {
-        let total_in = chunk_input_embeds.len() / self.hidden;
-        let probs = self.pool_probs(chunk_logits, total_in, valid_mask);
         let chunk_start = self.num_cache + self.num_fifo + num_lookback;
         let chunk_e = &chunk_input_embeds
             [chunk_start * self.hidden..(chunk_start + num_chunk_frames) * self.hidden];
+        self.update_chunk(
+            chunk_e,
+            chunk_logits,
+            silence_embeds,
+            num_chunk_frames,
+            valid_mask,
+            num_lookback,
+        );
+    }
+
+    /// Updates cache using only the new chunk embeddings `[num_chunk_frames, hidden]`.
+    pub fn update_chunk(
+        &mut self,
+        chunk_e: &[f32],
+        chunk_logits: &[f32],
+        silence_embeds: &[f32],
+        num_chunk_frames: usize,
+        valid_mask: &[bool],
+        num_lookback: usize,
+    ) {
+        let chunk_start = self.num_cache + self.num_fifo + num_lookback;
         let mut fifo_e = Vec::with_capacity((self.num_fifo + num_chunk_frames) * self.hidden);
         fifo_e.extend_from_slice(&self.fifo[..self.num_fifo * self.hidden]);
         fifo_e.extend_from_slice(chunk_e);
@@ -93,21 +117,27 @@ impl SpeakerCache {
         if popped > 0 {
             let ns = self.num_speakers;
             let mut fifo_p = Vec::with_capacity(fifo_frames * ns);
-            fifo_p.extend_from_slice(
-                &probs[self.num_cache * ns..(self.num_cache + self.num_fifo) * ns],
+            self.pool_probs_into(
+                chunk_logits,
+                self.num_cache..self.num_cache + self.num_fifo,
+                valid_mask,
+                &mut fifo_p,
             );
-            fifo_p
-                .extend_from_slice(&probs[chunk_start * ns..(chunk_start + num_chunk_frames) * ns]);
-            let stored_p = if self.compressed {
-                &self.probs[..self.num_cache * ns]
-            } else {
-                &probs[..self.num_cache * ns]
-            };
+            self.pool_probs_into(
+                chunk_logits,
+                chunk_start..chunk_start + num_chunk_frames,
+                valid_mask,
+                &mut fifo_p,
+            );
             let mut c_e = Vec::with_capacity((self.num_cache + popped) * self.hidden);
             c_e.extend_from_slice(&self.embeds[..self.num_cache * self.hidden]);
             c_e.extend_from_slice(&fifo_e[..popped * self.hidden]);
             let mut c_p = Vec::with_capacity((self.num_cache + popped) * ns);
-            c_p.extend_from_slice(stored_p);
+            if self.compressed {
+                c_p.extend_from_slice(&self.probs[..self.num_cache * ns]);
+            } else {
+                self.pool_probs_into(chunk_logits, 0..self.num_cache, valid_mask, &mut c_p);
+            }
             c_p.extend_from_slice(&fifo_p[..popped * ns]);
             fifo_e = fifo_e[popped * self.hidden..].to_vec();
 
@@ -127,22 +157,29 @@ impl SpeakerCache {
         self.fifo = fifo_e;
     }
 
-    fn pool_probs(&self, logits: &[f32], frames: usize, mask: &[bool]) -> Vec<f32> {
+    fn pool_probs_into(
+        &self,
+        logits: &[f32],
+        range: std::ops::Range<usize>,
+        mask: &[bool],
+        out: &mut Vec<f32>,
+    ) {
         let (ns, sub) = (self.num_speakers, self.subsampling);
         let inv = 1.0 / sub as f32;
-        let mut out = vec![0.0f32; frames * ns];
-        for f in 0..frames {
+        let base = out.len();
+        out.resize(base + range.len() * ns, 0.0);
+        for (i, f) in range.enumerate() {
             if !mask.get(f).copied().unwrap_or(true) {
                 continue;
             }
+            let dst = &mut out[base + i * ns..base + (i + 1) * ns];
             for k in 0..sub {
                 let row = &logits[(f * sub + k) * ns..(f * sub + k + 1) * ns];
                 for s in 0..ns {
-                    out[f * ns + s] += sigmoid(row[s]) * inv;
+                    dst[s] += sigmoid(row[s]) * inv;
                 }
             }
         }
-        out
     }
 
     fn num_popped(&self, fifo_frames: usize) -> usize {

@@ -132,4 +132,19 @@ fn runner_parity() {
     s1.reset().unwrap();
     let _ = (s1.push_pcm_16k(&pcm).unwrap(), s1.flush().unwrap());
     assert_eq!(s1.tokens(), off.token_ids.as_slice());
+
+    let tok_json = r#"{"model":{"type":"WordLevel","vocab":{"\u2581hel":0,"lo":1,"\u2581world":2,"\u2581a b":3},"unk_token":"lo"},"decoder":{"type":"Metaspace","replacement":"\u2581","prepend_scheme":"always"}}"#;
+    fs::write(dir.join("words_tok.json"), tok_json).unwrap();
+    let hf = tessera_tokenize::hf::Hf::open(&dir.join("words_tok.json")).unwrap();
+    let ws = super::words::words_from_tokens(&hf, &[0, 1, 2, 3], &[1, 2, 5, 8], 0.08, 0.70);
+    assert_eq!(ws.len(), 4);
+    assert_eq!(
+        (ws[0].word.as_str(), ws[1].word.as_str()),
+        ("hello", "world")
+    );
+    assert!((ws[0].start - 0.08).abs() < 1e-9 && (ws[0].end - 0.24).abs() < 1e-9);
+    assert!((ws[1].start - 0.40).abs() < 1e-9 && (ws[1].end - 0.48).abs() < 1e-9);
+    assert_eq!((ws[2].word.as_str(), ws[3].word.as_str()), ("a", "b"));
+    assert!(ws[3].end <= 0.70);
+    assert!(super::words::words_from_tokens(&hf, &[0], &[], 0.08, 1.0).is_empty());
 }

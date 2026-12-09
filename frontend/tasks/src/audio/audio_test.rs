@@ -151,26 +151,18 @@ fn diarize_forms() {
             },
         ],
     };
-    let j: serde_json::Value =
-        serde_json::from_slice(&format_diarize(&out, "json", "m", None).unwrap().bytes).unwrap();
+    let parse = |fmt: &str| -> serde_json::Value {
+        serde_json::from_slice(&format_diarize(&out, fmt, "m", None).unwrap().bytes).unwrap()
+    };
+    let j = parse("json");
     assert!(j["segments"][1].get("text").is_none() && j["segments"][1].get("words").is_none());
     assert_eq!(j["segments"][0]["words"][0]["word"], "hello");
-    let v: serde_json::Value = serde_json::from_slice(
-        &format_diarize(&out, "verbose_json", "m", None)
-            .unwrap()
-            .bytes,
-    )
-    .unwrap();
+    let v = parse("verbose_json");
     assert_eq!(
         (&v["task"], &v["model"]),
         (&serde_json::json!("diarize"), &serde_json::json!("m"))
     );
-    let oai: serde_json::Value = serde_json::from_slice(
-        &format_diarize(&out, "diarized_json", "m", None)
-            .unwrap()
-            .bytes,
-    )
-    .unwrap();
+    let oai = parse("diarized_json");
     assert_eq!(
         (&oai["task"], &oai["text"], &oai["duration"]),
         (
@@ -185,6 +177,8 @@ fn diarize_forms() {
             &oai["segments"][0]["id"],
             &oai["segments"][0]["speaker"],
             &oai["segments"][0]["text"],
+            &oai["segments"][0]["words"][0]["word"],
+            &oai["words"][0]["speaker"],
             &oai["segments"][1]["id"],
             &oai["segments"][1]["text"],
         ),
@@ -193,10 +187,26 @@ fn diarize_forms() {
             &serde_json::json!("seg_001"),
             &serde_json::json!("SPEAKER_00"),
             &serde_json::json!("hello"),
+            &serde_json::json!("hello"),
+            &serde_json::json!("SPEAKER_00"),
             &serde_json::json!("seg_002"),
             &serde_json::json!(""),
         )
     );
+    let plain_tr = Transcription {
+        text: "hello world".into(),
+        language: Some("en".into()),
+        duration: 1.0,
+        words: Some(vec![crate::api::WordTimestamp {
+            word: "hello".into(),
+            start: 0.0,
+            end: 0.4,
+            speaker: None,
+        }]),
+    };
+    let pv: serde_json::Value =
+        serde_json::from_slice(&format_plain(&plain_tr, "verbose_json").unwrap().bytes).unwrap();
+    assert_eq!(pv["words"][0]["word"], "hello");
     let txt = String::from_utf8(format_diarize(&out, "text", "m", None).unwrap().bytes).unwrap();
     assert_eq!(
         txt,
@@ -301,9 +311,9 @@ fn diarize_dispatch() {
             .status,
         400
     );
-    let (no_file_ct, no_file_body) = multipart(&[("language", None, b"en")]);
+    let (nf_ct, nf_body) = multipart(&[("language", None, b"en")]);
     assert_eq!(
-        handle_diarize(&ok, Some(&no_file_ct), &no_file_body)
+        handle_diarize(&ok, Some(&nf_ct), &nf_body)
             .unwrap_err()
             .field,
         Some("file")
@@ -318,7 +328,6 @@ fn diarize_dispatch() {
             .status,
         400
     );
-    // OpenAI `/v1/audio/transcriptions` with `response_format=diarized_json` and `diarize=true`.
     let (dj_ct, dj_body) = multipart(&[
         ("file", Some("a.wav"), &wav),
         ("response_format", None, b"diarized_json"),
@@ -330,14 +339,14 @@ fn diarize_dispatch() {
             .status,
         404
     );
-    let oai = handle_transcribe(&ok, Some(&dj_ct), &dj_body).unwrap();
-    let oai_v: serde_json::Value = serde_json::from_slice(&oai.bytes).unwrap();
+    let oai: serde_json::Value = serde_json::from_slice(
+        &handle_transcribe(&ok, Some(&dj_ct), &dj_body)
+            .unwrap()
+            .bytes,
+    )
+    .unwrap();
     assert_eq!(
-        (
-            &oai_v["task"],
-            &oai_v["text"],
-            &oai_v["segments"][0]["type"]
-        ),
+        (&oai["task"], &oai["text"], &oai["segments"][0]["type"]),
         (
             &serde_json::json!("transcribe"),
             &serde_json::json!("hi"),
@@ -345,10 +354,10 @@ fn diarize_dispatch() {
         )
     );
     let (d_ct, d_body) = multipart(&[("file", Some("a.wav"), &wav), ("diarize", None, b"true")]);
-    let dt = handle_transcribe(&ok, Some(&d_ct), &d_body).unwrap();
-    let dt_v: serde_json::Value = serde_json::from_slice(&dt.bytes).unwrap();
-    assert_eq!(dt_v["segments"][0]["id"], "seg_001");
-
+    let dt: serde_json::Value =
+        serde_json::from_slice(&handle_transcribe(&ok, Some(&d_ct), &d_body).unwrap().bytes)
+            .unwrap();
+    assert_eq!(dt["segments"][0]["id"], "seg_001");
     let (bad_ct, bad_body) = multipart(&[("file", Some("a.wav"), b"not-wav")]);
     let bad = handle_diarize(&ok, Some(&bad_ct), &bad_body).unwrap_err();
     assert_eq!((bad.status, bad.field), (400, Some("file")));

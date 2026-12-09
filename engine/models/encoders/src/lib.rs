@@ -4,6 +4,7 @@ mod audio_codec;
 pub mod inkling2_vision;
 pub mod modded_dac;
 pub mod nemotron_asr_stream;
+pub mod nemotron_diar;
 pub mod nemotron_parse;
 pub mod nemotron_transcribe;
 pub mod qwen3_tts_codec;

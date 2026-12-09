@@ -194,6 +194,14 @@
           "takes": true
         },
         {
+          "flag": "--diarizer",
+          "takes": true
+        },
+        {
+          "flag": "--diarizer-manifest",
+          "takes": true
+        },
+        {
           "flag": "--max-connections",
           "takes": true
         },
@@ -493,6 +501,14 @@
         },
         {
           "flag": "--vad",
+          "takes": true
+        },
+        {
+          "flag": "--diarizer",
+          "takes": true
+        },
+        {
+          "flag": "--diarizer-manifest",
           "takes": true
         },
         {
@@ -862,6 +878,14 @@
           "takes": true
         },
         {
+          "flag": "--diarizer",
+          "takes": true
+        },
+        {
+          "flag": "--diarizer-manifest",
+          "takes": true
+        },
+        {
           "flag": "--max-connections",
           "takes": true
         },
@@ -1183,6 +1207,14 @@
         },
         {
           "flag": "--vad",
+          "takes": true
+        },
+        {
+          "flag": "--diarizer",
+          "takes": true
+        },
+        {
+          "flag": "--diarizer-manifest",
           "takes": true
         },
         {
@@ -1521,6 +1553,14 @@
         },
         {
           "flag": "--vad",
+          "takes": true
+        },
+        {
+          "flag": "--diarizer",
+          "takes": true
+        },
+        {
+          "flag": "--diarizer-manifest",
           "takes": true
         },
         {

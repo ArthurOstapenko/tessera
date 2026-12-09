@@ -335,7 +335,7 @@ fn reduce_load(r: &MetalReduce, _: usize) -> Option<Load> {
         reads.push((4 * n) as f64);
     }
     Some(Load {
-        threads: (n / BLOCK) * THREADS,
+        threads: (n / BLOCK) * m.div_ceil(64) * THREADS,
         group: THREADS,
         trips: r.splits as f64,
         reads,
@@ -366,7 +366,7 @@ fn reduce_launches(r: &MetalReduce, step: &Step) -> Vec<Launch> {
     ];
     let shape = Shape::Grid {
         across: n / BLOCK,
-        down: 1,
+        down: m.div_ceil(64),
         threads: THREADS,
     };
     vec![Launch { args, shape }]

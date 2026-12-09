@@ -19,10 +19,10 @@ pub const FRAMES: DimName = DimName::named("Frames");
 
 const SUB_IN: DimName = DimName::named("SubIn");
 const QKV_DIM: DimName = DimName::named("QkvDim");
-const HEAD_HID: DimName = DimName::named("HeadHid");
-const SUBPIXEL_IN: DimName = DimName::named("SubpixelIn");
-const SUBPIXEL_OUT: DimName = DimName::named("SubpixelOut");
-const SPEAKERS: DimName = DimName::named("Speakers");
+pub(crate) const HEAD_HID: DimName = DimName::named("HeadHid");
+pub(crate) const SUBPIXEL_IN: DimName = DimName::named("SubpixelIn");
+pub(crate) const SUBPIXEL_OUT: DimName = DimName::named("SubpixelOut");
+pub(crate) const SPEAKERS: DimName = DimName::named("Speakers");
 const OUT_DIM: DimName = DimName::named("OutDim");
 const UP_DIM: DimName = DimName::named("UpDim");
 const CTC_VOCAB: DimName = DimName::named("CtcVocab");
@@ -34,7 +34,7 @@ fn read_rope(k: &mut Keys, at: &At, default_frac: f32) -> (f32, f32) {
     (theta, frac)
 }
 
-fn rotary_dims(head_dim: u64, frac: f32) -> Option<(u64, u64)> {
+pub(crate) fn rotary_dims(head_dim: u64, frac: f32) -> Option<(u64, u64)> {
     let rot = ((head_dim as f32) * frac).round() as u64;
     assert!(rot > 0 && rot <= head_dim && rot.is_multiple_of(2));
     (rot < head_dim).then_some((rot, head_dim - rot))
@@ -62,7 +62,7 @@ impl AsrConfig {
         Self::read_at(k, &at, 0.5, max_frames)
     }
 
-    fn read_at(k: &mut Keys, at: &At, default_frac: f32, max_frames: u64) -> Self {
+    pub(crate) fn read_at(k: &mut Keys, at: &At, default_frac: f32, max_frames: u64) -> Self {
         k.fix(at, HIDDEN_ACT.name, json!("gelu"));
         let (rope_theta, rotary_fraction) = read_rope(k, at, default_frac);
         Self {
@@ -172,14 +172,19 @@ pub struct CacheConfig {
 impl CacheConfig {
     /// Parses offline and streaming Sortformer chunking parameters.
     pub fn read(k: &mut Keys, diar: &At) -> Self {
+        Self::read_with(k, diar, [500, 50, 50, 40, 300, 188])
+    }
+
+    pub(crate) fn read_with(k: &mut Keys, diar: &At, defs: [u64; 6]) -> Self {
         let st = diar.child("streaming_config");
+        let [clen, left, right, fifo, period, cache_len] = defs;
         Self {
-            chunk_length: k.read_or(diar, "chunk_length", 500),
-            chunk_left: k.read_or(diar, "chunk_left_context", 50),
-            chunk_right: k.read_or(diar, "chunk_right_context", 50),
-            fifo_length: k.read_or(diar, "fifo_length", 40),
-            update_period: k.read_or(diar, "speaker_cache_update_period", 300),
-            cache_length: k.read_or(&st, "speaker_cache_length", 188),
+            chunk_length: k.read_or(diar, "chunk_length", clen),
+            chunk_left: k.read_or(diar, "chunk_left_context", left),
+            chunk_right: k.read_or(diar, "chunk_right_context", right),
+            fifo_length: k.read_or(diar, "fifo_length", fifo),
+            update_period: k.read_or(diar, "speaker_cache_update_period", period),
+            cache_length: k.read_or(&st, "speaker_cache_length", cache_len),
             silence_frames: k.read_or(&st, "speaker_cache_silence_frames_per_speaker", 1),
             score_threshold: k.read_or(&st, "prediction_score_threshold", 0.25),
             latest_boost: k.read_or(&st, "latest_frames_score_boost", 0.05),
@@ -535,7 +540,7 @@ struct BlockCtx<'a> {
     partial: bool,
 }
 
-fn rotate(t: Tensor, pos: &Tensor, theta: f32, partial: bool) -> Tensor {
+pub(crate) fn rotate(t: Tensor, pos: &Tensor, theta: f32, partial: bool) -> Tensor {
     if !partial {
         return t.rope(pos, theta, Pairs::Halves);
     }
@@ -635,39 +640,90 @@ pub fn asr_program<D: Dense>(c: &AsrConfig) -> Graph {
 }
 
 #[derive(Weights)]
-struct DiarModel<D: Dense = Linear> {
+pub(crate) struct DiarModel<B: Weights, D: Dense = Linear> {
     #[shape(Hidden)]
-    embed_norm: Norm,
+    pub embed_norm: Norm,
     #[shape(Hidden)]
-    embed_norm_bias: Vector,
+    pub embed_norm_bias: Vector,
     #[shape(Layers)]
-    layers: Vec<PlainBlock<D>>,
+    pub layers: Vec<B>,
     #[shape(Hidden)]
-    final_norm: Norm,
+    pub final_norm: Norm,
     #[shape(Hidden)]
-    final_norm_bias: Vector,
+    pub final_norm_bias: Vector,
     #[shape(Hidden, HEAD_HID)]
-    encoder_proj: D,
+    pub encoder_proj: D,
     #[shape(HEAD_HID)]
-    encoder_proj_bias: Vector,
+    pub encoder_proj_bias: Vector,
     #[shape(SUBPIXEL_IN, SUBPIXEL_OUT)]
-    subpixel: D,
+    pub subpixel: D,
     #[shape(SUBPIXEL_OUT)]
-    subpixel_bias: Vector,
+    pub subpixel_bias: Vector,
     #[shape(HEAD_HID, HEAD_HID)]
-    head_fc1: D,
+    pub head_fc1: D,
     #[shape(HEAD_HID)]
-    head_fc1_bias: Vector,
+    pub head_fc1_bias: Vector,
     #[shape(HEAD_HID, SPEAKERS)]
-    head_out: D,
+    pub head_out: D,
     #[shape(SPEAKERS)]
-    head_out_bias: Vector,
+    pub head_out_bias: Vector,
+}
+
+impl<B: Weights, D: Dense> DiarModel<B, D> {
+    pub(crate) fn head(&self) -> DiarHead<'_, D> {
+        DiarHead {
+            final_norm: &self.final_norm,
+            final_norm_bias: &self.final_norm_bias,
+            encoder_proj: &self.encoder_proj,
+            encoder_proj_bias: &self.encoder_proj_bias,
+            subpixel: &self.subpixel,
+            subpixel_bias: &self.subpixel_bias,
+            head_fc1: &self.head_fc1,
+            head_fc1_bias: &self.head_fc1_bias,
+            head_out: &self.head_out,
+            head_out_bias: &self.head_out_bias,
+        }
+    }
+}
+
+pub(crate) struct DiarHead<'a, D: Dense> {
+    pub final_norm: &'a Norm,
+    pub final_norm_bias: &'a Vector,
+    pub encoder_proj: &'a D,
+    pub encoder_proj_bias: &'a Vector,
+    pub subpixel: &'a D,
+    pub subpixel_bias: &'a Vector,
+    pub head_fc1: &'a D,
+    pub head_fc1_bias: &'a Vector,
+    pub head_out: &'a D,
+    pub head_out_bias: &'a Vector,
+}
+
+pub(crate) fn diar_head<D: Dense>(
+    x: &Tensor,
+    conv_ids: &Tensor,
+    conv_mask: &Tensor,
+    eps: f32,
+    subsampling: u64,
+    w: DiarHead<'_, D>,
+) -> Tensor {
+    let out = layer_norm(x, w.final_norm, w.final_norm_bias, eps);
+    let h = affine(&out, w.encoder_proj, w.encoder_proj_bias);
+    let g = h
+        .gather(conv_ids)
+        .mul(&conv_mask.expand(2, HEAD_HID))
+        .permute(&[0, 2, 1])
+        .reshape([FRAMES, SUBPIXEL_IN]);
+    let up_frames: DimExpr = DimExpr::from(FRAMES) * subsampling;
+    let up = affine(&g, w.subpixel, w.subpixel_bias).reshape(vec![up_frames, HEAD_HID.into()]);
+    let c1 = affine(&up.act(Act::Relu), w.head_fc1, w.head_fc1_bias).act(Act::Relu);
+    affine(&c1, w.head_out, w.head_out_bias)
 }
 
 /// Forward graph for the Sortformer diarization encoder and head.
 pub fn diar_program<D: Dense>(c: &DiarConfig) -> Graph {
     let m = Model::new(c.dims());
-    let w: DiarModel<D> = declare(&m);
+    let w: DiarModel<PlainBlock<D>, D> = declare(&m);
     let [fr, c1, c2, c3]: [DimExpr; 4] = [FRAMES.into(), 1u64.into(), 2u64.into(), 3u64.into()];
     let [embeds, pos, bounds, conv_ids, conv_mask] = m.entry(
         EntryKind::Forward,
@@ -694,17 +750,14 @@ pub fn diar_program<D: Dense>(c: &DiarConfig) -> Graph {
     for b in &w.layers {
         x = run_block(&ctx, &x, b, None);
     }
-    let out = layer_norm(&x, &w.final_norm, &w.final_norm_bias, enc.eps);
-    let h = affine(&out, &w.encoder_proj, &w.encoder_proj_bias);
-    let g = h
-        .gather(&conv_ids)
-        .mul(&conv_mask.expand(2, HEAD_HID))
-        .permute(&[0, 2, 1])
-        .reshape([FRAMES, SUBPIXEL_IN]);
-    let up_frames: DimExpr = DimExpr::from(FRAMES) * enc.subsampling;
-    let up = affine(&g, &w.subpixel, &w.subpixel_bias).reshape(vec![up_frames, HEAD_HID.into()]);
-    let c1 = affine(&up.act(Act::Relu), &w.head_fc1, &w.head_fc1_bias).act(Act::Relu);
-    let logits = affine(&c1, &w.head_out, &w.head_out_bias);
+    let logits = diar_head(
+        &x,
+        &conv_ids,
+        &conv_mask,
+        enc.eps,
+        enc.subsampling,
+        w.head(),
+    );
     m.finish([(Role::Logits, &logits)])
 }
 

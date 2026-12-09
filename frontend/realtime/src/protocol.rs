@@ -3,7 +3,7 @@
 use crate::audio::AudioFormat;
 use crate::vad::ServerVad;
 use serde_json::{Value, json};
-use tessera_tasks::api::StreamAsrConfig;
+use tessera_tasks::api::{StreamAsrConfig, WordTimestamp};
 
 /// Operating mode of a Realtime WebSocket session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,6 +23,7 @@ pub(crate) struct SessionState {
     pub format: AudioFormat,
     pub asr: StreamAsrConfig,
     pub vad: Option<ServerVad>,
+    pub speaker_diarization: bool,
 }
 
 /// Optional field updates from `session.update` or `transcription_session.update`.
@@ -33,6 +34,7 @@ pub(crate) struct SessionPatch {
     pub prompt: Option<Option<String>>,
     pub lookahead: Option<Option<usize>>,
     pub vad: Option<Option<ServerVad>>,
+    pub speaker_diarization: Option<bool>,
 }
 
 /// Parsed Realtime client event.
@@ -212,7 +214,29 @@ fn parse_transcription(
         };
         patch.lookahead = Some(parsed);
     }
+    if let Some(sd) = obj.get("speaker_diarization") {
+        patch.speaker_diarization = Some(parse_bool_field(
+            sd,
+            "session.input_audio_transcription.speaker_diarization",
+            eid,
+        )?);
+    }
     Ok(())
+}
+
+fn parse_bool_field(
+    v: &Value,
+    param: &'static str,
+    eid: &Option<String>,
+) -> Result<bool, ProtoError> {
+    v.as_bool().ok_or_else(|| {
+        ProtoError::invalid(
+            "invalid_value",
+            "expected a boolean",
+            Some(param),
+            eid.clone(),
+        )
+    })
 }
 
 fn parse_input_fields(
@@ -272,6 +296,10 @@ fn parse_update(
         &eid,
         &mut patch,
     )?;
+    if let Some(sd) = session.get("speaker_diarization") {
+        patch.speaker_diarization =
+            Some(parse_bool_field(sd, "session.speaker_diarization", &eid)?);
+    }
     // Also accept GA `session.audio.input.{format,transcription,turn_detection}`.
     if let Some(input) = session
         .get("audio")
@@ -375,6 +403,7 @@ pub(crate) fn session_event(event_id: &str, created: bool, state: &SessionState)
         "language": state.asr.language,
         "prompt": state.asr.prompt,
         "lookahead": state.asr.lookahead,
+        "speaker_diarization": state.speaker_diarization,
     });
     let session = json!({
         "id": state.id,
@@ -385,6 +414,7 @@ pub(crate) fn session_event(event_id: &str, created: bool, state: &SessionState)
         "input_audio_format": state.format.beta_name(),
         "input_audio_transcription": transcription,
         "turn_detection": td,
+        "speaker_diarization": state.speaker_diarization,
         "audio": {
             "input": {
                 "format": {
@@ -437,24 +467,46 @@ pub(crate) fn buffer_cleared(event_id: &str) -> Value {
     })
 }
 
-pub(crate) fn transcript_delta(event_id: &str, item_id: &str, delta: &str) -> Value {
-    json!({
+pub(crate) fn transcript_delta(
+    event_id: &str,
+    item_id: &str,
+    delta: &str,
+    speaker: Option<&str>,
+) -> Value {
+    let mut v = json!({
         "event_id": event_id,
         "type": "conversation.item.input_audio_transcription.delta",
         "item_id": item_id,
         "content_index": 0,
         "delta": delta,
-    })
+    });
+    if let Some(spk) = speaker {
+        v["speaker"] = json!(spk);
+    }
+    v
 }
 
-pub(crate) fn transcript_done(event_id: &str, item_id: &str, transcript: &str) -> Value {
-    json!({
+pub(crate) fn transcript_done(
+    event_id: &str,
+    item_id: &str,
+    transcript: &str,
+    speaker: Option<&str>,
+    words: &[WordTimestamp],
+) -> Value {
+    let mut v = json!({
         "event_id": event_id,
         "type": "conversation.item.input_audio_transcription.completed",
         "item_id": item_id,
         "content_index": 0,
         "transcript": transcript,
-    })
+    });
+    if let Some(spk) = speaker {
+        v["speaker"] = json!(spk);
+    }
+    if !words.is_empty() {
+        v["words"] = json!(words);
+    }
+    v
 }
 
 pub(crate) fn error_event(event_id: &str, err: &ProtoError) -> Value {

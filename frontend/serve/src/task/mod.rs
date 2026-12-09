@@ -9,6 +9,7 @@ use tessera_engine::progress::{Progress, Step, Unit};
 use tessera_engine::turns::{Seated, Turns};
 use tessera_tasks::api::{GenerateImage, Info, SamplingDefaults, Tokens};
 
+pub(crate) mod diarize;
 pub(crate) mod draft;
 pub(crate) mod embed;
 pub(crate) mod generate;

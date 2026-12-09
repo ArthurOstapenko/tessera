@@ -4,7 +4,7 @@ use super::{
     TranscribeError, Transcription, decode_pcm, file_ext, multipart_parts, transcribe_audio,
     trim_field,
 };
-use crate::api::{Diarization, DiarizeRequest, Model, Refused};
+use crate::api::{Diarization, DiarizeRequest, Model, Refused, WordTimestamp};
 use serde::Serialize;
 
 /// Parsed audio transcription or diarization request fields.
@@ -297,6 +297,8 @@ struct DiarizedSeg<'a> {
     end: f64,
     text: &'a str,
     speaker: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    words: Option<&'a [WordTimestamp]>,
 }
 
 #[derive(Serialize)]
@@ -305,6 +307,8 @@ struct DiarizedJson<'a> {
     duration: f64,
     text: String,
     segments: Vec<DiarizedSeg<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    words: Option<Vec<&'a WordTimestamp>>,
 }
 
 fn rttm_token(raw: &str, fallback: &str) -> String {
@@ -373,7 +377,12 @@ fn format_openai(out: &Diarization) -> Result<Vec<u8>, TranscribeError> {
         }
     };
     let mut segments = Vec::with_capacity(out.segments.len());
+    let mut all_words: Vec<&WordTimestamp> = Vec::new();
     for (i, seg) in out.segments.iter().enumerate() {
+        let seg_words = seg.words.as_deref();
+        if let Some(ws) = seg_words {
+            all_words.extend(ws.iter());
+        }
         segments.push(DiarizedSeg {
             kind: "transcript.text.segment",
             id: format!("seg_{:03}", i + 1),
@@ -381,6 +390,7 @@ fn format_openai(out: &Diarization) -> Result<Vec<u8>, TranscribeError> {
             end: seg.end,
             text: seg.text.as_deref().unwrap_or(""),
             speaker: &seg.speaker,
+            words: seg_words,
         });
     }
     let body = DiarizedJson {
@@ -388,6 +398,7 @@ fn format_openai(out: &Diarization) -> Result<Vec<u8>, TranscribeError> {
         duration: out.duration,
         text,
         segments,
+        words: (!all_words.is_empty()).then_some(all_words),
     };
     serde_json::to_vec(&body)
         .map_err(|e| TranscribeError::err(500, format!("encode diarization: {e}")))
@@ -402,12 +413,16 @@ pub fn format_plain(out: &Transcription, format: &str) -> Result<AudioBody, Tran
             bytes: out.text.as_bytes().to_vec(),
         }),
         "verbose_json" => {
-            let v = serde_json::json!({
+            let mut v = serde_json::json!({
                 "task": "transcribe",
                 "language": lang,
                 "duration": out.duration,
                 "text": out.text,
             });
+            if let Some(words) = &out.words {
+                v["words"] = serde_json::to_value(words)
+                    .map_err(|e| TranscribeError::err(500, format!("encode words: {e}")))?;
+            }
             Ok(AudioBody {
                 content_type: "application/json",
                 bytes: v.to_string().into_bytes(),
