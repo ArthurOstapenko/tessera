@@ -5,7 +5,7 @@ mod common;
 use tessera_attention as _;
 use tessera_cuda_attention as _;
 
-use common::{SKIP, assert_close, ragged_gqa256_graph, whole_gqa256_graph};
+use common::{SKIP, assert_out, ragged_gqa256_graph, whole_gqa256_graph};
 use tessera_device::Backend;
 use tessera_graph::DType;
 use tessera_graph::DimName::{Context, Rows, Seqs};
@@ -94,20 +94,12 @@ fn gqa256_crafted_parity() {
             continue;
         }
         let dev = |pins: Pins, compute| Device::guess(&settings).pinned(pins).with_compute(compute);
-        let close = |label: &str, got: &[Tensor], want: &[Tensor]| {
-            assert_close(
-                label,
-                got[0].floats().unwrap(),
-                want[0].floats().unwrap(),
-                1.0e-2,
-            );
-        };
 
         let dev_h = dev(Pins::all(F32_FORM), Compute::Bf16);
         let plan_h = lower(&g_whole, 0, &whole_sz, &dev_h).unwrap();
         common::step_named(&plan_h, "fast_gqa256_attend");
         let got_h = open(plan_h, &settings).unwrap().run(&hole_views).unwrap();
-        close("holes", &got_h, &hole_want);
+        assert_out("holes", &got_h, &hole_want, 1.0e-2);
 
         let plan_e = lower(
             &g_whole,
@@ -131,13 +123,18 @@ fn gqa256_crafted_parity() {
         let mut runner = open(plan_s, &settings).unwrap();
         runner.load(0, sink.weight.view()).unwrap();
         for (i, (v, w)) in [(&v0, &sink.w0), (&v1, &sink.w1)].into_iter().enumerate() {
-            close(&format!("sink call {i}"), &runner.run(v).unwrap(), w);
+            assert_out(
+                &format!("sink call {i}"),
+                &runner.run(v).unwrap(),
+                w,
+                1.0e-2,
+            );
         }
 
         let pins_f = Pins::all(F32_FORM).kept(FP8_FORM);
         let plan_f = lower(&g_fp8, 0, &step_sz, &dev(pins_f, Compute::Bf16)).unwrap();
         common::step_named(&plan_f, "fast_gqa256_attend");
         let got_f = open(plan_f, &settings).unwrap().run(&fp8_views).unwrap();
-        close("fp8 Q=131072", &got_f, &fp8_exp);
+        assert_out("fp8 Q=131072", &got_f, &fp8_exp, 1.0e-2);
     }
 }

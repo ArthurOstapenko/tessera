@@ -156,28 +156,20 @@ fn tc_heads32_launch() {
     let g = index_graph_heads(32, 1, 1_048_576, 512, 2048);
     let dev = cuda_sm120();
     let plan = lower(&g, 0, &[(Rows, 128), (Seqs, 1), (Context, 8192)], &dev).unwrap();
-    let batch = plan
-        .steps
-        .iter()
-        .find(|s| s.kernel.name() == "fast_group_index")
-        .expect("fast_group_index");
+    let batch = common::step_named(&plan, "fast_group_index");
     assert_eq!(batch.kernel.sizes(), &[128, 2048, 32, 128]);
     assert!(batch.kernel.needs().fp16_tile);
 }
 
 #[test]
 fn group_index_cuda_parity() {
-    check_group_index_parity(HEADS, BF16_FORM, 0.99);
-}
-
-#[test]
-fn tc_heads32_parity() {
-    check_group_index_parity(32, BF16_FORM, 0.99);
-}
-
-#[test]
-fn fp8_cuda_parity() {
-    check_group_index_parity(HEADS, FP8_FORM, 0.95);
+    for (heads, kept_form, min_overlap) in [
+        (HEADS, BF16_FORM, 0.99),
+        (32, BF16_FORM, 0.99),
+        (HEADS, FP8_FORM, 0.95),
+    ] {
+        check_group_index_parity(heads, kept_form, min_overlap);
+    }
 }
 
 fn check_group_index_parity(heads: u64, kept_form: &'static dyn Load, min_overlap: f64) {

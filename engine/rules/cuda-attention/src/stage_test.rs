@@ -130,16 +130,8 @@ fn host_stage_plan() {
 
     let plan =
         tessera_lower::lower(&g, 0, &[(Rows, 256), (Seqs, 2), (Context, 4096)], &dev).unwrap();
-    let st = plan
-        .steps
-        .iter()
-        .find(|s| s.kernel.name() == "fast_mla_stage")
-        .unwrap();
-    let at = plan
-        .steps
-        .iter()
-        .find(|s| s.kernel.name() == "fast_mla_attend_64")
-        .unwrap();
+    let named = |n| plan.steps.iter().find(|s| s.kernel.name() == n).unwrap();
+    let (st, at) = (named("fast_mla_stage"), named("fast_mla_attend_64"));
     assert_eq!(st.launches().len(), 3);
     assert!(matches!(st.launches()[0].args[0], Arg::KeptHost(_)));
     assert_eq!(at.reads[6], st.write);

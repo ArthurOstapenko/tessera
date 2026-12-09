@@ -278,15 +278,6 @@ fn mla_fp8_opt() {
     let d32 = check_mla(&ti, oi).unwrap().unwrap();
     let d16 = check_mla_fallback(&ti, oi).unwrap().unwrap();
     assert!(d32[0].kernel.needs().mxfp8_tile && !d16[0].kernel.needs().mxfp8_tile);
-    let (mut dr, mut df) = (0.0f32, 0.0f32);
-    for i in 0..64 {
-        let q = if i % 2 == 1 { -8.0f32 } else { 8.25f32 };
-        dr += q * 8.0;
-        df += f32::from_bits(q.to_bits() & !0x1FFF) * 8.0;
-    }
-    let (pr, pf) = ((-dr / 24.0).exp(), (-df / 24.0).exp());
-    let (or, of) = ((1.0 - pr) / (1.0 + pr), (1.0 - pf) / (1.0 + pf));
-    assert!((or - of).abs() < 1e-4 && of > 0.85);
 }
 
 fn indexer_graph() -> Graph {

@@ -19,10 +19,9 @@ use tessera_run::{Backed, HostPool, open};
 use tessera_run_device::testing::runs;
 
 use common::{
-    SKIP, assert_close, forward_gqa256_graph, make_ids, max_abs_diff, ragged_gqa256_graph,
+    HOST_BIT, SKIP, assert_close, assert_out, forward_gqa256_graph, make_ids, max_abs_diff,
+    ragged_gqa256_graph,
 };
-
-const HOST_BIT: u32 = 1 << 30;
 
 fn draw_f32(len: usize, state: &mut u64) -> Vec<f32> {
     (0..len)
@@ -71,12 +70,7 @@ fn check_f32(
 ) {
     let want = run(g, &[], 0, ins).unwrap();
     let got = run_f32(settings, dev, g, sizes, ins);
-    assert_close(
-        label,
-        got[0].floats().unwrap(),
-        want[0].floats().unwrap(),
-        1.0e-5,
-    );
+    assert_out(label, &got, &want, 1.0e-5);
 }
 
 fn all_max(got: &[Tensor]) -> bool {
@@ -216,9 +210,12 @@ fn check_empty_sink(settings: &tessera_lower::Settings) {
     runner.load(0, sink.weight.view()).unwrap();
     for (label, feeds, want) in [("call0", &sink.f0, &sink.w0), ("empty", &sink.f1, &sink.w1)] {
         let views: Vec<_> = feeds.iter().map(Tensor::view).collect();
-        let got = runner.run(&views).unwrap();
-        let (got, want) = (got[0].floats().unwrap(), want[0].floats().unwrap());
-        assert_close(&format!("sink {label}"), got, want, 1.0e-5);
+        assert_out(
+            &format!("sink {label}"),
+            &runner.run(&views).unwrap(),
+            want,
+            1.0e-5,
+        );
     }
 }
 
@@ -431,12 +428,7 @@ fn check_split_pool(settings: &tessera_lower::Settings) {
     let close = |label, inputs: &[Tensor], want: &[Tensor], runner: &mut dyn tessera_run::Run| {
         let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
         let got = runner.run(&views).unwrap();
-        assert_close(
-            label,
-            got[0].floats().unwrap(),
-            want[0].floats().unwrap(),
-            1.0e-5,
-        );
+        assert_out(label, &got, want, 1.0e-5);
     };
     close("split-pool prefill", &pre_in, &want_pre, &mut *runner);
 

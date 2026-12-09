@@ -11,6 +11,8 @@ use tessera_lower::{Compute, Device, Limits, Pins, Plan, Source, lower};
 
 pub const SKIP: u32 = u32::MAX;
 pub const SCALE: f32 = 1.0 / 16.0;
+/// The host-tier bit of a page table entry.
+pub const HOST_BIT: u32 = 1 << 30;
 
 pub fn gqa_model(
     seqs: u64,
@@ -197,6 +199,16 @@ pub fn max_abs_diff(a: &[f32], b: &[f32]) -> (f32, usize) {
 pub fn assert_close(label: &str, got: &[f32], want: &[f32], tol: f32) {
     let (worst, at) = max_abs_diff(got, want);
     assert!(worst <= tol, "{label}: max_abs={worst:.5} > {tol} at {at}");
+}
+
+/// `assert_close` on the first output of `got` and `want`.
+pub fn assert_out(label: &str, got: &[Tensor], want: &[Tensor], tol: f32) {
+    assert_close(
+        label,
+        got[0].floats().unwrap(),
+        want[0].floats().unwrap(),
+        tol,
+    );
 }
 
 pub struct EmptySinkCase {

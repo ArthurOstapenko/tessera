@@ -129,6 +129,22 @@ fn draw_quant(shape: Vec<usize>, scale: f32, form: &dyn Stored, rng: &mut Noise)
     Tensor::f32(shape, form.unpack_all(&packed))
 }
 
+/// Drawn q, k and v, then three id rows.
+fn feeds(
+    [rows, heads, kv_heads]: [usize; 3],
+    (q_form, kv_form): (&dyn Stored, &dyn Stored),
+    ids: [Vec<u32>; 3],
+    rng: &mut Noise,
+) -> Vec<Tensor> {
+    let mut out = vec![
+        draw_quant(vec![rows, heads, 128], 1.2, q_form, rng),
+        draw_quant(vec![rows, kv_heads, 128], 1.2, kv_form, rng),
+        draw_quant(vec![rows, kv_heads, 128], 1.2, kv_form, rng),
+    ];
+    out.extend(ids.map(|v| Tensor::u32(vec![rows], v)));
+    out
+}
+
 #[test]
 fn gqa_multirow_parity() {
     let Some(live) = cuda_live() else {
@@ -171,14 +187,9 @@ fn gqa_multirow_parity() {
                     } else {
                         kv_pos.clone()
                     };
-                    let inputs = vec![
-                        draw_quant(vec![rows, heads, 128], 1.2, q_form, &mut rng),
-                        draw_quant(vec![rows, kv_heads, 128], 1.2, kv_form, &mut rng),
-                        draw_quant(vec![rows, kv_heads, 128], 1.2, kv_form, &mut rng),
-                        Tensor::u32(vec![rows], vec![0u32; rows]),
-                        Tensor::u32(vec![rows], kv_pos),
-                        Tensor::u32(vec![rows], att_pos),
-                    ];
+                    let ids = [vec![0u32; rows], kv_pos, att_pos];
+                    let shape = [rows, heads, kv_heads];
+                    let inputs = feeds(shape, (q_form, kv_form), ids, &mut rng);
                     let want = run_kept(&g, &[], &mut store, 0, &inputs).unwrap();
                     let label = format!(
                         "parity step={step} kv={} io_bf16={io_bf16} splits={splits} mask={mask:?}",
@@ -235,14 +246,9 @@ fn gqa_multirow_mixed_slots() {
                     if step >= 6 {
                         att_pos[1] = 2;
                     }
-                    let inputs = vec![
-                        draw_quant(vec![rows, heads, 128], 1.2, F32_FORM, &mut rng),
-                        draw_quant(vec![rows, kv_heads, 128], 1.2, kv_form, &mut rng),
-                        draw_quant(vec![rows, kv_heads, 128], 1.2, kv_form, &mut rng),
-                        Tensor::u32(vec![rows], slots.clone()),
-                        Tensor::u32(vec![rows], kv_pos),
-                        Tensor::u32(vec![rows], att_pos),
-                    ];
+                    let ids = [slots.clone(), kv_pos, att_pos];
+                    let shape = [rows, heads, kv_heads];
+                    let inputs = feeds(shape, (F32_FORM, kv_form), ids, &mut rng);
                     let want = run_kept(&g, &[], &mut store, 0, &inputs).unwrap();
                     let label = format!(
                         "mixed-slot step={step} heads={heads} kv_heads={kv_heads} kv={} splits={splits}",
@@ -304,27 +310,15 @@ fn gqa_isolation_disjoint_back() {
             let mut runner = opened(&live, &g_back, &sizes, pins, (splits, want_entry));
             let mut store = Store::default();
             for base in (0u32..126).step_by(2) {
-                let inputs = vec![
-                    draw_quant(vec![2, 32, 128], 1.2, F32_FORM, &mut rng),
-                    draw_quant(vec![2, 8, 128], 1.2, kv_form, &mut rng),
-                    draw_quant(vec![2, 8, 128], 1.2, kv_form, &mut rng),
-                    Tensor::u32(vec![2], vec![0, 0]),
-                    Tensor::u32(vec![2], vec![base, base + 1]),
-                    Tensor::u32(vec![2], vec![base, base + 1]),
-                ];
+                let ids = [vec![0, 0], vec![base, base + 1], vec![base, base + 1]];
+                let inputs = feeds([2, 32, 8], (F32_FORM, kv_form), ids, &mut rng);
                 let _ = run_kept(&g_back, &[], &mut store, 0, &inputs).unwrap();
                 let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
                 let _ = runner.run(&views).unwrap();
             }
             // Query disjoint windows [9..=40] and [89..=120] on slot 0.
-            let q_inputs = vec![
-                draw_quant(vec![2, 32, 128], 1.2, F32_FORM, &mut rng),
-                draw_quant(vec![2, 8, 128], 1.2, kv_form, &mut rng),
-                draw_quant(vec![2, 8, 128], 1.2, kv_form, &mut rng),
-                Tensor::u32(vec![2], vec![0, 0]),
-                Tensor::u32(vec![2], vec![126, 127]),
-                Tensor::u32(vec![2], vec![40, 120]),
-            ];
+            let ids = [vec![0, 0], vec![126, 127], vec![40, 120]];
+            let q_inputs = feeds([2, 32, 8], (F32_FORM, kv_form), ids, &mut rng);
             let want = run_kept(&g_back, &[], &mut store, 0, &q_inputs).unwrap();
             let label = format!("disjoint Back kv={} splits={splits}", kv_form.name());
             check_run(runner.as_mut(), &q_inputs, &want, &label);

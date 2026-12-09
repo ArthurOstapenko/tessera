@@ -59,6 +59,27 @@ fn opened(plan: Plan, settings: &Settings, w: &[Tensor]) -> Box<dyn Run> {
     runner
 }
 
+/// Fast and portable-parent ids for `feeds`, and the fast plan.
+fn fast_and_parent(
+    settings: &Settings,
+    g: &Graph,
+    sizes: &[(DimName, u64)],
+    w: &[Tensor],
+    feeds: &[Tensor],
+) -> (Plan, Vec<usize>, Vec<usize>) {
+    let fast = Device::guess(settings).pinned(Pins::all(F32_FORM));
+    let parent = fast
+        .clone()
+        .without("fast_qsa_keys")
+        .without("fast_qsa_batch");
+    let views: Vec<_> = feeds.iter().map(Tensor::view).collect();
+    let plan = lower(g, 0, sizes, &fast).unwrap();
+    let got = ids(&opened(plan.clone(), settings, w).run(&views).unwrap());
+    let plan_p = lower(g, 0, sizes, &parent).unwrap();
+    let got_p = ids(&opened(plan_p, settings, w).run(&views).unwrap());
+    (plan, got, got_p)
+}
+
 fn weights(g: &Graph, sizes: &[(DimName, u64)], noise: &mut Noise) -> Vec<Tensor> {
     let fill_w = |w: &tessera_graph::Weight| fill(g, &w.ty, sizes, noise).unwrap();
     g.weights.iter().map(fill_w).collect()
@@ -351,22 +372,13 @@ fn fast_qsa_whole_edges() {
         for c in &cases {
             let g = qsa_index(&c.spec);
             let sizes = [(Seqs, c.spec.seqs), (Context, c.spec.context)];
-            let fast = Device::guess(&settings).pinned(Pins::all(F32_FORM));
-            let parent = fast
-                .clone()
-                .without("fast_qsa_keys")
-                .without("fast_qsa_batch");
-            let plan = lower(&g, 0, &sizes, &fast).unwrap();
+            let w = std::slice::from_ref(&c.k_norm);
+            let (plan, got, got_p) = fast_and_parent(&settings, &g, &sizes, w, &c.feeds);
             let picked = plan
                 .steps
                 .iter()
                 .any(|s| s.kernel.name() == "fast_qsa_keys");
             assert_eq!(picked, c.fast, "{}: fast_qsa pick", c.label);
-            let w = std::slice::from_ref(&c.k_norm);
-            let views: Vec<_> = c.feeds.iter().map(Tensor::view).collect();
-            let got = ids(&opened(plan, &settings, w).run(&views).unwrap());
-            let plan_p = lower(&g, 0, &sizes, &parent).unwrap();
-            let got_p = ids(&opened(plan_p, &settings, w).run(&views).unwrap());
             assert_eq!(got, got_p, "{}: parent CUDA", c.label);
             match &c.want {
                 Some(want) => assert_eq!(&got, want, "{}: ids", c.label),
@@ -396,23 +408,14 @@ fn qwen4_mrope_whole() {
     let w = weights(&g, &sizes, &mut noise);
     let fill_in = |p: &tessera_graph::Port| fill(&g, &p.ty, &sizes, &mut noise).unwrap();
     let feeds: Vec<Tensor> = g.entries[0].inputs.iter().map(fill_in).collect();
-    let views: Vec<_> = feeds.iter().map(Tensor::view).collect();
     for settings in cuda_runs() {
-        let fast = Device::guess(&settings).pinned(Pins::all(F32_FORM));
-        let parent = fast
-            .clone()
-            .without("fast_qsa_keys")
-            .without("fast_qsa_batch");
-        let plan = lower(&g, 0, &sizes, &fast).unwrap();
+        let (plan, got, want) = fast_and_parent(&settings, &g, &sizes, &w, &feeds);
         let keys = plan
             .steps
             .iter()
             .find(|s| s.kernel.name() == "fast_qsa_keys");
         let source = keys.expect("fast_qsa_keys").kernel.source();
         assert_eq!(source.entry(), "tessera_qsa_keys");
-        let got = ids(&opened(plan, &settings, &w).run(&views).unwrap());
-        let plan_p = lower(&g, 0, &sizes, &parent).unwrap();
-        let want = ids(&opened(plan_p, &settings, &w).run(&views).unwrap());
         assert_eq!(got, want, "fast_qsa against the portable CUDA plan");
     }
 }

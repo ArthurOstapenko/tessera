@@ -174,42 +174,39 @@ impl Kernel for QsaTopkProbe {
         }
     }
     fn launches(&self, step: &Step) -> Vec<Launch> {
-        let ([r, mb, pk, tk], sc, pos) = (self.2, step.read(0), step.read(1));
+        let ([r, mb, pk, tk], sc) = (self.2, step.read(0));
         let mut args: Vec<Arg> = [0, 0, 0, 1, 1]
             .map(|i| step.read(i))
             .into_iter()
             .chain([step.out(), sc.clone(), sc])
             .collect();
-        args.extend(
-            [
-                1,
-                0,
-                r,
-                r,
-                1,
-                r,
-                mb,
-                4,
-                128,
-                pk,
-                tk,
-                4,
-                1,
-                0,
-                0,
-                0,
-                mb * 4,
-                0,
-            ]
-            .map(Arg::count),
-        );
+        let counts = [
+            1,
+            0,
+            r,
+            r,
+            1,
+            r,
+            mb,
+            4,
+            128,
+            pk,
+            tk,
+            4,
+            1,
+            0,
+            0,
+            0,
+            mb * 4,
+            0,
+        ];
+        args.extend(counts.map(Arg::count));
         args.push(Arg::value(&0u64));
         let shape = Shape::Grid {
             across: r,
             down: 1,
             threads: 256,
         };
-        let _ = pos;
         vec![Launch { args, shape }]
     }
 }

@@ -5,19 +5,19 @@ use tessera_cuda_attention as _;
 
 mod common;
 
-use common::{SKIP, assert_close, find_entry, ragged_gqa256_graph as ragged_graph};
+use common::{
+    HOST_BIT, SKIP, assert_close, assert_out, find_entry, ragged_gqa256_graph as ragged_graph,
+};
 use tessera_device::Backend;
 use tessera_graph::DimName::{self, Context, Rows, Seqs};
 use tessera_graph::{DType, Graph, Op};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, Load, NVFP4_FORM};
-use tessera_lower::{Compute, Device, Pins, kept, lower};
+use tessera_lower::{Compute, Device, Pins, Settings, kept, lower};
 use tessera_rule_cases::testing::reverse_pages;
 use tessera_run::{Backed, HostPool, open};
 use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, fill, x_pair_of};
-
-const TIER_HOST_BIT: u32 = 1 << 30;
 
 fn with_scale(mut g: Graph, scale: f32) -> Graph {
     for n in &mut g.nodes {
@@ -36,8 +36,10 @@ macro_rules! cuda_runs {
     };
 }
 
-fn fp8_dev(dev: Device, pins: Pins, splits: Option<usize>) -> Device {
-    let mut dev = dev.pinned(pins).with_compute(Compute::Bf16);
+fn fp8_dev(settings: &Settings, pins: Pins, splits: Option<usize>) -> Device {
+    let mut dev = Device::guess(settings)
+        .pinned(pins)
+        .with_compute(Compute::Bf16);
     if let Some(sp) = splits {
         dev.knobs
             .parse(&format!("fast_gqa256_attend:splits={sp}"))
@@ -130,22 +132,13 @@ fn gqa256_fp8_io_variants() {
         views_bf16[0] = q_bf16.view();
 
         for settings in cuda_runs!() {
-            for (q_form, y_form, splits, prefix) in [
-                (F32_FORM, F32_FORM, 1, ""),
-                (BF16_FORM, F32_FORM, 1, "bf16x_"),
-                (F32_FORM, BF16_FORM, 1, "bf16y_"),
-                (BF16_FORM, BF16_FORM, 1, "bf16xy_"),
-                (BF16_FORM, BF16_FORM, 2, "bf16x_"),
-            ] {
+            for &(q_dt, y_form, splits, prefix) in &variants {
                 let want_entry = format!("{prefix}tessera_gqa256_attend_{suffix}");
                 let mut g = g_ref.clone();
-                let bf16_q = q_form.name() == "bf16";
-                if bf16_q {
-                    (g.entries[0].inputs[0].ty.dtype, g.nodes[0].ty.dtype) =
-                        (DType::Bf16, DType::Bf16);
-                }
+                (g.entries[0].inputs[0].ty.dtype, g.nodes[0].ty.dtype) = (q_dt, q_dt);
+                let bf16_q = q_dt == DType::Bf16;
                 let dev = fp8_dev(
-                    Device::guess(&settings),
+                    &settings,
                     Pins::default().kept(kv_form).outputs(y_form),
                     Some(splits),
                 );
@@ -257,11 +250,7 @@ fn gqa256_fp8_picks_holes() {
             let views: Vec<_> = feeds.iter().map(Tensor::view).collect();
 
             for settings in cuda_runs!() {
-                let dev = fp8_dev(
-                    Device::guess(&settings),
-                    Pins::all(BF16_FORM).kept(kv_form),
-                    Some(splits),
-                );
+                let dev = fp8_dev(&settings, Pins::all(BF16_FORM).kept(kv_form), Some(splits));
                 let plan = lower(&g, 0, &sizes, &dev).unwrap();
                 common::step_named(&plan, "fast_gqa256_attend");
                 let got = open(plan, &settings).unwrap().run(&views).unwrap();
@@ -323,11 +312,7 @@ fn gqa256_fp8_sinks_splitk() {
 
         for settings in cuda_runs!() {
             for (kv_form, tol) in [(FP8_FORM, 3.0e-2f32), (NVFP4_FORM, 5.0e-2)] {
-                let dev = fp8_dev(
-                    Device::guess(&settings),
-                    Pins::all(F32_FORM).kept(kv_form),
-                    Some(splits),
-                );
+                let dev = fp8_dev(&settings, Pins::all(F32_FORM).kept(kv_form), Some(splits));
                 let plan = lower(&g, 0, &sizes, &dev).unwrap();
                 if splits > 1 {
                     common::step_named(&plan, "fast_gqa256_reduce");
@@ -337,13 +322,13 @@ fn gqa256_fp8_sinks_splitk() {
                 for (ci, (feeds, want)) in feed_sets.iter().zip(&ref_outs).enumerate() {
                     let views: Vec<_> = feeds.iter().map(Tensor::view).collect();
                     let got = runner.run(&views).unwrap();
-                    assert_close(
+                    assert_out(
                         &format!(
                             "{} sinks picks={picks} splits={splits} call={ci}",
                             kv_form.name()
                         ),
-                        got[0].floats().unwrap(),
-                        want[0].floats().unwrap(),
+                        &got,
+                        want,
                         tol,
                     );
                 }
@@ -394,20 +379,16 @@ fn gqa256_fp8_range_nan() {
 
     for settings in cuda_runs!() {
         for kv_form in [FP8_FORM, NVFP4_FORM] {
-            let dev = fp8_dev(
-                Device::guess(&settings),
-                Pins::all(F32_FORM).kept(kv_form),
-                None,
-            );
+            let dev = fp8_dev(&settings, Pins::all(F32_FORM).kept(kv_form), None);
             let plan = lower(&g, 0, &sizes, &dev).unwrap();
             let got_r = open(plan.clone(), &settings)
                 .unwrap()
                 .run(&views_range)
                 .unwrap();
-            assert_close(
+            assert_out(
                 &format!("{} extreme range", kv_form.name()),
-                got_r[0].floats().unwrap(),
-                exp_range[0].floats().unwrap(),
+                &got_r,
+                &exp_range,
                 1.0e-2,
             );
             let got_n = open(plan, &settings).unwrap().run(&views_nan).unwrap();
@@ -454,11 +435,7 @@ fn gqa256_fp8_layouts_host() {
                 ("ring", kept::RING),
                 ("paged16", &kept::PAGED16),
             ] {
-                let mut dev = fp8_dev(
-                    Device::guess(&settings),
-                    Pins::all(BF16_FORM).kept(kv_form),
-                    None,
-                );
+                let mut dev = fp8_dev(&settings, Pins::all(BF16_FORM).kept(kv_form), None);
                 dev.kept = layout;
                 let mut runner = open(lower(&g, 0, &sizes, &dev).unwrap(), &settings).unwrap();
                 if label == "paged16" {
@@ -476,11 +453,7 @@ fn gqa256_fp8_layouts_host() {
             // Mixed TIER_HOST (page 0 zeroed, VRAM poisoned) + VRAM (page 1).
             let g_host = ragged_graph(1, 32, 1, 24, 2, 32, false);
             let h_sizes = [(Seqs, 1), (Context, 32), (Rows, 1)];
-            let mut dev = fp8_dev(
-                Device::guess(&settings),
-                Pins::all(F32_FORM).kept(kv_form),
-                None,
-            );
+            let mut dev = fp8_dev(&settings, Pins::all(F32_FORM).kept(kv_form), None);
             dev.kept = &kept::PAGED16;
             let plan = lower(&g_host, 0, &h_sizes, &dev).unwrap();
             let mut runner = open(plan.clone(), &settings).unwrap();
@@ -500,7 +473,7 @@ fn gqa256_fp8_layouts_host() {
             runner.run(&v_p).unwrap();
 
             // Remap page 0 to zeroed host tier.
-            upload_pages(runner.as_mut(), &plan, &[TIER_HOST_BIT, 1]);
+            upload_pages(runner.as_mut(), &plan, &[HOST_BIT, 1]);
             let mut ids_m = vec![SKIP; 32];
             (ids_m[0], ids_m[1]) = (0, 16);
             let f_m = one_step(0.0, 2.0, ids_m, 16);
@@ -597,29 +570,15 @@ fn gqa256_fp8_accum() {
     let vt: Vec<_> = feeds_t.iter().map(Tensor::view).collect();
 
     for settings in cuda_runs!() {
-        let mut dev = fp8_dev(
-            Device::guess(&settings),
-            Pins::all(F32_FORM).kept(FP8_FORM),
-            None,
-        );
+        let mut dev = fp8_dev(&settings, Pins::all(F32_FORM).kept(FP8_FORM), None);
         let run1 = |g: &Graph, d: &Device, v: &[_]| {
             open(lower(g, 0, &sizes, d).unwrap(), &settings)
                 .unwrap()
                 .run(v)
                 .unwrap()
         };
-        assert_close(
-            "cancel",
-            run1(&g_cancel, &dev, &vc)[0].floats().unwrap(),
-            want_c[0].floats().unwrap(),
-            1.0e-2,
-        );
-        assert_close(
-            "small q",
-            run1(&g_small, &dev, &vs)[0].floats().unwrap(),
-            want_s[0].floats().unwrap(),
-            2.0e-2,
-        );
+        assert_out("cancel", &run1(&g_cancel, &dev, &vc), &want_c, 1.0e-2);
+        assert_out("small q", &run1(&g_small, &dev, &vs), &want_s, 2.0e-2);
         dev.knobs.parse("fast_gqa256_attend:splits=1").unwrap();
         let got_t = run1(&g_tail, &dev, &vt);
         let out_t = got_t[0].floats().unwrap();
@@ -656,11 +615,7 @@ fn gqa256_fp8_ring_wrap() {
         let views: Vec<_> = feeds.iter().map(Tensor::view).collect();
         for settings in cuda_runs!() {
             for splits in [1usize, 2] {
-                let base = fp8_dev(
-                    Device::guess(&settings),
-                    Pins::all(BF16_FORM).kept(kv_form),
-                    Some(splits),
-                );
+                let base = fp8_dev(&settings, Pins::all(BF16_FORM).kept(kv_form), Some(splits));
                 let has_mma = kv_form.name() == "fp8"
                     && base
                         .platform
@@ -679,13 +634,13 @@ fn gqa256_fp8_ring_wrap() {
                     let t = if fp8_mma { tol.max(3.0e-2) } else { tol };
                     for rep in 0..8 {
                         let got = runner.run(&views).unwrap();
-                        assert_close(
+                        assert_out(
                             &format!(
                                 "{} ring mma={fp8_mma} splits={splits} rep={rep}",
                                 kv_form.name()
                             ),
-                            got[0].floats().unwrap(),
-                            want[0].floats().unwrap(),
+                            &got,
+                            &want,
                             t,
                         );
                     }
