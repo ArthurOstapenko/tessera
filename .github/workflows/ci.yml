@@ -443,7 +443,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.build == 'true' && needs.changes.outputs.platforms == 'true' && github.event_name != 'merge_group'
     # CUDA 13.0 packages target 24.04. Newer glibc breaks nvcc.
-    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && (fromJSON(vars.RUNNERS_X64)['ci-platforms'] || fromJSON(vars.RUNNERS_X64).default) || fromJSON(vars.RUNNERS_X64 || '{}').fork || 'ubuntu-latest' }}
+    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && (fromJSON(vars.RUNNERS_X64)['ci-platforms'] || fromJSON(vars.RUNNERS_X64).default) || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.99.1

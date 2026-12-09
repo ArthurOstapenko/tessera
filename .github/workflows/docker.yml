@@ -139,7 +139,7 @@ jobs:
         include:
           - arch: amd64
             runners: X64
-            fork: ubuntu-latest
+            fork: ubuntu-24.04
             platform: linux/amd64
             features: cuda,rocm
             target: prebuilt
@@ -153,7 +153,7 @@ jobs:
             libs: libnvrtc.so.13 libibverbs.so.1
           - arch: intel
             runners: X64
-            fork: ubuntu-latest
+            fork: ubuntu-24.04
             platform: linux/amd64
             # Level Zero and ocloc load at run time. No build-time deps.
             features: intel
@@ -290,7 +290,7 @@ jobs:
           - backend: cuda
             arch: amd64
             runners: X64
-            fork: ubuntu-latest
+            fork: ubuntu-24.04
             platform: linux/amd64
           - backend: cuda
             arch: arm64
@@ -300,12 +300,12 @@ jobs:
           - backend: rocm
             arch: amd64
             runners: X64
-            fork: ubuntu-latest
+            fork: ubuntu-24.04
             platform: linux/amd64
           - backend: intel
             arch: amd64
             runners: X64
-            fork: ubuntu-latest
+            fork: ubuntu-24.04
             platform: linux/amd64
     runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && (fromJSON(vars[format('RUNNERS_{0}', matrix.runners)])['docker-hwtest'] || fromJSON(vars[format('RUNNERS_{0}', matrix.runners)]).default) || fromJSON(vars[format('RUNNERS_{0}', matrix.runners)] || '{}').fork || matrix.fork }}
     permissions:
