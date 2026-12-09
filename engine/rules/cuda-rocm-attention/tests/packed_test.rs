@@ -4,14 +4,29 @@ use tessera_cuda_rocm_attention::{packed_cuda_source, packed_rocm_source};
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_gpukit::platform::Platform;
 use tessera_graph::DimName::{HeadDim, Heads, KvHeads, Rows};
-use tessera_graph::{DType, Dim, EntryKind, Graph, Port, Role, Shape, TensorType};
+use tessera_graph::{DType, Dim, DimExpr, EntryKind, Graph, Port, Role, Shape, TensorType};
 use tessera_interp::{Tensor, run};
-use tessera_lower::{Device, Settings, lower};
+use tessera_lower::form::BF16_FORM;
+use tessera_lower::{Device, Pins, Plan, Settings, lower};
 use tessera_registry::module::bare_bounds;
 use tessera_run::open;
 use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 use tessera_trace::Model;
+
+fn bport() -> Port {
+    let shape = Shape(vec![Rows.into(), 2u64.into()]);
+    Port {
+        role: Role::Positions,
+        ty: TensorType::new(shape, DType::U32),
+    }
+}
+
+fn bf16_pins() -> Pins {
+    Pins::all(BF16_FORM)
+        .activations(BF16_FORM)
+        .outputs(BF16_FORM)
+}
 
 fn packed_graph(heads: u64, kv_heads: u64, width: u64, causal: bool) -> Graph {
     let dims = vec![
@@ -21,20 +36,34 @@ fn packed_graph(heads: u64, kv_heads: u64, width: u64, causal: bool) -> Graph {
         Dim::fixed(HeadDim, width),
     ];
     let m = Model::new(dims);
-    let port = |h| Port {
+    let p = |h| Port {
         role: Role::Tokens,
         ty: TensorType::new([Rows, h, HeadDim], DType::F32),
     };
-    let bport = Port {
-        role: Role::Positions,
-        ty: TensorType::new(Shape(vec![Rows.into(), 2u64.into()]), DType::U32),
-    };
     let [q, k, v, b] = m.entry(
         EntryKind::Forward,
-        [port(Heads), port(KvHeads), port(KvHeads), bport],
+        [p(Heads), p(KvHeads), p(KvHeads), bport()],
     );
-    let scale = (width as f32).powf(-0.5);
-    let out = m.attend_packed(causal, scale, [&q, &k, &v], &b);
+    let out = m.attend_packed(causal, (width as f32).powf(-0.5), [&q, &k, &v], &b);
+    m.finish([(Role::Logits, &out)])
+}
+
+fn fused_qkv_graph(heads: u64, width: u64, causal: bool, dt: DType) -> Graph {
+    let hd = heads * width;
+    let dims = vec![
+        Dim::bounded(Rows, 2048),
+        Dim::fixed(Heads, heads),
+        Dim::fixed(HeadDim, width),
+    ];
+    let m = Model::new(dims);
+    let qkv_p = Port {
+        role: Role::Tokens,
+        ty: TensorType::new(Shape(vec![Rows.into(), (3 * hd).into()]), dt),
+    };
+    let [qkv, b] = m.entry(EntryKind::Forward, [qkv_p, bport()]);
+    let hs: Vec<DimExpr> = vec![Rows.into(), Heads.into(), HeadDim.into()];
+    let [q, k, v] = [0, hd, 2 * hd].map(|s| qkv.slice(1, s, hd).reshape(hs.clone()));
+    let out = m.attend_packed(causal, (width as f32).powf(-0.5), [&q, &k, &v], &b);
     m.finish([(Role::Logits, &out)])
 }
 
@@ -46,11 +75,8 @@ fn probe_platform(settings: &Settings) -> Platform {
     common::live_platform(settings, &packed_graph(4, 2, 16, true), &[(Rows, 16)])
 }
 
-/// Q, K, V and row bounds of packed sequences `lens`.
-fn packed_inputs([h, hk, d]: [usize; 3], lens: &[usize], rng: &mut Noise) -> [Tensor; 4] {
-    let m: usize = lens.iter().sum();
-    let mut bounds = Vec::with_capacity(m * 2);
-    let mut pos = 0u32;
+fn row_bounds(lens: &[usize]) -> Tensor {
+    let (mut bounds, mut pos) = (Vec::new(), 0u32);
     for &len in lens {
         let end = pos + len as u32;
         for _ in 0..len {
@@ -58,30 +84,38 @@ fn packed_inputs([h, hk, d]: [usize; 3], lens: &[usize], rng: &mut Noise) -> [Te
         }
         pos = end;
     }
+    Tensor::u32(vec![lens.iter().sum(), 2], bounds)
+}
+
+fn packed_inputs([h, hk, d]: [usize; 3], lens: &[usize], rng: &mut Noise) -> [Tensor; 4] {
+    let m: usize = lens.iter().sum();
     [
         common::draw_scaled(vec![m, h, d], 0.5, rng),
         common::draw_scaled(vec![m, hk, d], 0.5, rng),
         common::draw_scaled(vec![m, hk, d], 0.5, rng),
-        Tensor::u32(vec![m, 2], bounds),
+        row_bounds(lens),
     ]
 }
 
-#[test]
-fn packed_gpu_entries() {
-    for src in [packed_cuda_source(), packed_rocm_source()] {
-        for entry in [
-            "fa2_packed_d16",
-            "fa2_packed_d64",
-            "fa2_packed_d80",
-            "fa2_packed_d128",
-        ] {
-            assert!(src.contains(entry), "missing {entry}");
-        }
-    }
+fn check_single(g: &Graph, rows: u64, dev: &Device, want: &str) -> Plan {
+    let plan = lower(g, 0, &[(Rows, rows)], dev).unwrap();
+    let names: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+    assert_eq!(names, [want], "rows={rows}");
+    plan
+}
+
+fn to_bf16(t: &Tensor) -> Tensor {
+    let raw = BF16_FORM.pack(t.floats().unwrap());
+    Tensor::from_bytes(t.shape.clone(), DType::Bf16, &raw)
 }
 
 #[test]
 fn packed_gpu_selection() {
+    for src in [packed_cuda_source(), packed_rocm_source()] {
+        for e in ["d16", "d64", "d80", "d128"] {
+            assert!(src.contains(&format!("fa2_packed_{e}")), "missing {e}");
+        }
+    }
     let cases = [
         (16u64, 8u64, 128u64, true),
         (32, 8, 128, true),
@@ -89,35 +123,38 @@ fn packed_gpu_selection() {
         (16, 16, 72, false),
         (4, 2, 16, true),
     ];
-    for (backend, arch, want) in [
+    for (be, arch, want) in [
         ("cuda", "sm_120", "flash_packed_cuda"),
         ("rocm", "gfx1151", "flash_packed_rocm"),
     ] {
-        let dev = Device::default().on(mock_gpu(backend, arch));
-        for &(h, hk, d, causal) in &cases {
-            let g = packed_graph(h, hk, d, causal);
-            let plan = lower(&g, 0, &[(Rows, 128)], &dev).unwrap();
-            assert_eq!(plan.steps.len(), 1, "{backend} h={h} d={d}");
-            assert_eq!(plan.steps[0].kernel.name(), want);
+        let dev = Device::default().on(mock_gpu(be, arch));
+        for &(h, hk, d, c) in &cases {
+            check_single(&packed_graph(h, hk, d, c), 128, &dev, want);
         }
+    }
+    let dev120 = Device::default().on(mock_gpu("cuda", "sm_120"));
+    for (dt, pins) in [(DType::F32, Pins::default()), (DType::Bf16, bf16_pins())] {
+        let g = fused_qkv_graph(16, 72, false, dt);
+        let plan = check_single(&g, 128, &dev120.clone().pinned(pins), "flash_packed_cuda");
+        let src = common::fixed_src(plan.steps[0].kernel.source(), Backend::Cuda);
+        assert_eq!(src.contains("#define FA2_X_BF16"), dt == DType::Bf16);
+        assert_eq!(src.contains("#define FA2_Y_BF16"), dt == DType::Bf16);
     }
 }
 
 #[test]
 fn packed_gpu_parity() {
-    let Some(backend) = picked().filter(|b| matches!(b, Backend::Cuda | Backend::Rocm)) else {
+    let Some(be) = picked().filter(|b| matches!(b, Backend::Cuda | Backend::Rocm)) else {
         return;
     };
-    let Some(settings) = common::live(backend) else {
+    let Some(settings) = common::live(be) else {
         return;
     };
-    let want_name = match backend {
+    let want_name = match be {
         Backend::Cuda => "flash_packed_cuda",
-        Backend::Rocm => "flash_packed_rocm",
-        _ => return,
+        _ => "flash_packed_rocm",
     };
-    let platform = probe_platform(&settings);
-    let dev = Device::guess(&settings).on(platform);
+    let dev = Device::guess(&settings).on(probe_platform(&settings));
     let mut rng = Noise(12345);
     let cases: &[([usize; 3], &[usize], bool)] = &[
         ([16, 8, 128], &[64, 19, 130, 5], true),
@@ -129,59 +166,71 @@ fn packed_gpu_parity() {
     for &([h, hk, d], lens, causal) in cases {
         let m: usize = lens.iter().sum();
         let g = packed_graph(h as u64, hk as u64, d as u64, causal);
-        let plan = lower(&g, 0, &[(Rows, m as u64)], &dev).unwrap();
-        assert_eq!(plan.steps.len(), 1);
-        assert_eq!(plan.steps[0].kernel.name(), want_name);
+        let plan = check_single(&g, m as u64, &dev, want_name);
         let inputs = packed_inputs([h, hk, d], lens, &mut rng);
         let want = run(&g, &[], 0, &inputs).unwrap();
-        let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
-        let mut runner = open(plan, &settings).unwrap();
-        let got = runner.run(&views).unwrap();
-        let (got_f32, want_f32) = (got[0].floats().unwrap(), want[0].floats().unwrap());
-        let (cos, diff) = (
-            cosine_f32(got_f32, want_f32),
-            max_abs_diff(got_f32, want_f32),
-        );
-        println!("{want_name} h={h}/{hk} d={d:3} m={m:3} c={causal} cos={cos:.6} max={diff:.3e}");
-        assert!(
-            cos >= 0.99999,
-            "{want_name} h={h} d={d} cos={cos} max={diff}"
-        );
+        let got = common::run_step(&mut *open(plan, &settings).unwrap(), &inputs);
+        let cos = cosine_f32(got.floats().unwrap(), want[0].floats().unwrap());
+        assert!(cos >= 0.99999, "{want_name} h={h} d={d} cos={cos}");
+    }
+    if !matches!(be, Backend::Cuda) {
+        return;
+    }
+    for (h, d, lens, c) in [
+        (16usize, 64usize, &[129usize, 73][..], false),
+        (16, 72, &[196, 68], false),
+        (16, 128, &[64, 19, 45], true),
+    ] {
+        let m: usize = lens.iter().sum();
+        let bounds = row_bounds(lens);
+        let qkv = common::draw_scaled(vec![m, 3 * h * d], 0.5, &mut rng);
+        let g_ref = fused_qkv_graph(h as u64, d as u64, c, DType::F32);
+        let want = run(&g_ref, &[], 0, &[qkv.clone(), bounds.clone()]).unwrap();
+        for (dt, pins, min_cos) in [
+            (DType::F32, Pins::default(), 0.99999),
+            (DType::Bf16, bf16_pins(), 0.9999),
+        ] {
+            let g = fused_qkv_graph(h as u64, d as u64, c, dt);
+            let plan = check_single(&g, m as u64, &dev.clone().pinned(pins), want_name);
+            let x = if dt == DType::Bf16 {
+                to_bf16(&qkv)
+            } else {
+                qkv.clone()
+            };
+            let got = common::run_step(&mut *open(plan, &settings).unwrap(), &[x, bounds.clone()]);
+            let cos = cosine_f32(&common::as_f32(&got), want[0].floats().unwrap());
+            assert!(cos >= min_cos, "strided d={d} {dt:?} c={c} cos={cos}");
+        }
     }
 }
 
-/// Packed causal and bidirectional attention across portable rules.
 #[test]
 fn packed_matches_cpu() {
     let mut draws = Noise(83);
-    let cases = [
+    for (c, h, hk, d, lens) in [
         (false, 4u64, 4u64, 72u64, [19usize, 18]),
-        (true, 4u64, 2u64, 128u64, [13, 28]),
-    ];
-    for (causal, heads, kv_heads, width, lens) in cases {
+        (true, 4, 2, 128, [13, 28]),
+    ] {
         let rows: usize = lens.iter().sum();
-        let g = packed_graph(heads, kv_heads, width, causal);
-        let hkd = [heads, kv_heads, width].map(|v| v as usize);
-        let inputs = packed_inputs(hkd, &lens, &mut draws);
+        let g = packed_graph(h, hk, d, c);
+        let inputs = packed_inputs([h, hk, d].map(|v| v as usize), &lens, &mut draws);
         let want = run(&g, &[], 0, &inputs).unwrap();
-        let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
         for settings in runs() {
             for rule in ["flash_packed", "attend", "cpu_attend"] {
                 if rule == "cpu_attend" && settings.gpu().is_some() {
                     continue;
                 }
-                let device = Device::guess(&settings)
+                let dev = Device::guess(&settings)
                     .favoring(rule)
                     .requiring_favored(true);
-                let Ok(plan) = lower(&g, 0, &[(Rows, rows as u64)], &device) else {
+                let Ok(plan) = lower(&g, 0, &[(Rows, rows as u64)], &dev) else {
                     continue;
                 };
-                let mut runner = open(plan, &settings).unwrap();
-                let got = runner.run(&views).unwrap();
-                let off = max_abs_diff(got[0].floats().unwrap(), want[0].floats().unwrap());
+                let got = common::run_step(&mut *open(plan, &settings).unwrap(), &inputs);
+                let off = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
                 assert!(
                     off < 1e-4,
-                    "causal={causal} w={width} {rule} {:?}: {off:e}",
+                    "c={c} d={d} {rule} {:?}: {off:e}",
                     settings.backend
                 );
             }
@@ -236,7 +285,7 @@ fn packed_bounds_parity() {
     let Some(settings) = common::live(Backend::Cuda) else {
         return;
     };
-    let platform = probe_platform(&settings);
+    let dev_base = Device::guess(&settings).on(probe_platform(&settings));
     let mut rng = Noise(98765);
     type BoundsCase<'a> = ([usize; 3], &'a [usize], bool, [usize; 2]);
     let cases: &[BoundsCase<'_>] = &[
@@ -250,27 +299,25 @@ fn packed_bounds_parity() {
         let m: usize = lens.iter().sum();
         let g = packed_graph(h as u64, hk as u64, d as u64, causal);
         let inputs = packed_inputs([h, hk, d], lens, &mut rng);
-        let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
-        let dev_base = Device::guess(&settings).on(platform.clone());
         let plan_base = lower(&g, 0, &[(Rows, m as u64)], &dev_base).unwrap();
         let dev_tuned =
             common::with_knobs(&dev_base, &[&format!("flash_packed_cuda:min_blocks={ask}")]);
         let plan_tuned = lower(&g, 0, &[(Rows, m as u64)], &dev_tuned).unwrap();
         let tuned_src = common::fixed_src(plan_tuned.steps[0].kernel.source(), Backend::Cuda);
         assert!(tuned_src.starts_with(&format!("#define FA2_PACKED_MIN_BLOCKS {want}\n")));
-        let got_base = open(plan_base, &settings).unwrap().run(&views).unwrap();
-        let got_tuned = open(plan_tuned, &settings).unwrap().run(&views).unwrap();
-        let (a, b) = (
-            got_base[0].floats().unwrap(),
-            got_tuned[0].floats().unwrap(),
-        );
-        let diff = max_abs_diff(a, b);
-        let bit_diffs = a
+        let got_base = common::run_step(&mut *open(plan_base, &settings).unwrap(), &inputs);
+        let got_tuned = common::run_step(&mut *open(plan_tuned, &settings).unwrap(), &inputs);
+        let (a, b) = (got_base.floats().unwrap(), got_tuned.floats().unwrap());
+        let diffs = a
             .iter()
             .zip(b)
             .filter(|(x, y)| x.to_bits() != y.to_bits())
             .count();
-        println!("packed d={d} ask={ask} emit={want} max_diff={diff:.3e} bit_diffs={bit_diffs}");
-        assert_eq!(bit_diffs, 0, "d={d} ask={ask} emit={want} diff={diff}");
+        assert_eq!(
+            diffs,
+            0,
+            "d={d} ask={ask} emit={want} diff={}",
+            max_abs_diff(a, b)
+        );
     }
 }

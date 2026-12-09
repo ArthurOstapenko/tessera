@@ -5,8 +5,9 @@ use tessera_bundle_core::family::{pull_vision, vision_offer};
 use tessera_bundle_core::names::rules;
 use tessera_bundle_core::parts::{Cut, Part, from_offer};
 use tessera_bundle_core::{DecoderVision, LoadedVision};
-use tessera_engine::Linear;
+use tessera_engine::form::BF16_FORM;
 use tessera_engine::nemotron_parse::{Config, VisionConfig, program, stepper, vision_program};
+use tessera_engine::{Linear, Site};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 const VISION_SENTINEL: &str = "encoder.conv1.weight";
@@ -76,6 +77,10 @@ pub(crate) fn load_vision(vis: &DecoderVision) -> Result<LoadedVision> {
     if pos_embed.len() != want {
         return Err(format!("pos_embed length {} != {want}", pos_embed.len()).into());
     }
+    loaded.pins = loaded
+        .pins
+        .native_activations()
+        .site(Site::Residual, BF16_FORM);
     loaded.pos_embed = Some(pos_embed);
     Ok(loaded)
 }

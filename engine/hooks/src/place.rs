@@ -160,9 +160,9 @@ pub fn stored_device(
 
 /// Candidate devices `(f32, bf16)` when native activations apply.
 fn native_candidates(device: &Device) -> (Device, Option<Device>) {
-    let f32_dev = device
-        .clone()
-        .pinned(device.pins.clone().activations(F32_FORM));
+    let mut f32_pins = device.pins.clone().activations(F32_FORM);
+    f32_pins.sites.retain(|_, f| f.name() != BF16_FORM.name());
+    let f32_dev = device.clone().pinned(f32_pins);
     if !device.platform.native_bf16() {
         return (f32_dev, None);
     }

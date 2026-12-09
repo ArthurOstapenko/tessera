@@ -146,8 +146,16 @@ impl Model {
                 Size::Fixed(_) => None,
             })
             .collect();
+        let probe: Vec<(DimName, u64)> = graph
+            .dims
+            .iter()
+            .filter_map(|d| match d.size {
+                Size::Bounded(max) => Some((d.name, max)),
+                Size::Fixed(_) => None,
+            })
+            .collect();
         let mut plans = Cache::default();
-        let planned = match resolve_activations(&device, &graph, 0, &least) {
+        let planned = match resolve_activations(&device, &graph, 0, &probe) {
             Ok(dev) => plans.lower(&graph, 0, &least, &dev).map_err(Error::from),
             Err(e) => Err(e),
         };
@@ -158,7 +166,16 @@ impl Model {
             planned => {
                 let mut runner = open(planned?, settings)?;
                 let device = stored_device(runner.as_mut(), recipe, settings, None, false)?;
-                let device = resolve_activations(&device, &graph, 0, &least)?;
+                let device = resolve_activations(&device, &graph, 0, &probe)?;
+                if recipe.pins.needs_resolve() {
+                    plans = Cache::default();
+                    let plan = plans.lower(&graph, 0, &least, &device)?;
+                    runner.replan(&plan)?;
+                    if tessera_run::check::active() && probe != least {
+                        let full = plans.lower(&graph, 0, &probe, &device)?;
+                        runner.replan(&full)?;
+                    }
+                }
                 Executor::Planned(Box::new(Planned {
                     runner,
                     device,

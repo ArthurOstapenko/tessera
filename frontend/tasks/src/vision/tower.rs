@@ -6,7 +6,7 @@ pub(crate) use scattered_collect::declarative::{gather, scatter};
 use std::sync::{Mutex, mpsc};
 use tessera_bundle::DecoderVision;
 use tessera_engine::progress::Progress;
-use tessera_engine::{Model, Recipe, Settings, Tensor, VisualPrompt, VisualSpan};
+use tessera_engine::{Dtype, Model, Recipe, Settings, Tensor, VisualPrompt, VisualSpan};
 
 const HY4_PATCH_DIM: usize = 3 * PATCH * PATCH;
 
@@ -73,10 +73,14 @@ where
     // Sizing counts the tower: load in the caller's scopes.
     let open = crate::worker::scoped(move || {
         let (graph, weights, pins, meta) = load()?;
-        let recipe = Recipe {
+        let mut recipe = Recipe {
             pins,
             ..Recipe::default()
         };
+        if recipe.pins.is_native() {
+            recipe.dtype.push(Dtype::new(":operand", "f32")?);
+            recipe.settle();
+        }
         let opened = Model::open_loaded(graph, &recipe, &settings, &weights, &Progress::default());
         let mut model = opened.map_err(|e| e.to_string())?;
         if let Some(make) = largest {

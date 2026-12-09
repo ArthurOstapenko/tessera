@@ -64,3 +64,66 @@ fn split_kept_multi_step() {
         assert!(plan.kept.iter().all(|(_, s)| s.offset == 0));
     }
 }
+
+#[test]
+fn vision_native_exact() {
+    use tessera_engine::nemotron_parse::{Config, MERGED, VisionConfig, vision_program};
+    use tessera_engine::{Compute, Linear, Site};
+    use tessera_engine_hooks::resolve_activations;
+    use tessera_gpukit::Platform;
+    use tessera_lower::{Device, lower};
+
+    let vcfg = VisionConfig {
+        depth: 2,
+        ..Config::nemotron_parse_vision(3200)
+    };
+    let g = vision_program::<Linear>(&vcfg);
+    let mut recipe = Recipe {
+        pins: Pins::all(BF16_FORM)
+            .native_activations()
+            .site(Site::Residual, BF16_FORM),
+        dtype: vec![Dtype::new(":operand", "f32").unwrap()],
+        ..Recipe::default()
+    };
+    recipe.settle();
+    let probe = [(MERGED, vcfg.max_merged)];
+
+    let sm121 = Device::default()
+        .on(Platform::preset("cuda", "sm_121").unwrap())
+        .with(&recipe);
+    let resolved = resolve_activations(&sm121, &g, 0, &probe).unwrap();
+    assert_eq!(resolved.pins.activations.name(), BF16_FORM.name());
+    assert_eq!(resolved.compute, Compute::Exact);
+    assert_eq!(
+        resolved.pins.site_form(Site::Residual).map(|f| f.name()),
+        Some(BF16_FORM.name())
+    );
+    let plan = lower(&g, 0, &probe, &resolved).unwrap();
+    let packed: Vec<_> = plan
+        .steps
+        .iter()
+        .filter(|s| s.kernel.name() == "flash_packed_cuda")
+        .collect();
+    assert_eq!(packed.len(), vcfg.depth as usize);
+    for s in packed {
+        assert_eq!(s.reads[0], s.reads[1]);
+        assert_eq!(s.reads[1], s.reads[2]);
+    }
+
+    for (be, arch) in [
+        ("cuda", "sm_75"),
+        ("rocm", "gfx1151"),
+        ("metal", "applegpu_g15s"),
+    ] {
+        let dev = Device::default()
+            .on(Platform::preset(be, arch).unwrap())
+            .with(&recipe);
+        let got = resolve_activations(&dev, &g, 0, &probe).unwrap();
+        assert_eq!(got.pins.activations.name(), F32_FORM.name(), "{be} {arch}");
+        assert!(got.pins.site_form(Site::Residual).is_none(), "{be} {arch}");
+    }
+    let host = Device::default().with(&recipe);
+    let got_host = resolve_activations(&host, &g, 0, &probe).unwrap();
+    assert_eq!(got_host.pins.activations.name(), F32_FORM.name());
+    assert!(got_host.pins.site_form(Site::Residual).is_none());
+}
