@@ -55,7 +55,6 @@ fn rms_gather_mix(
     #[build] o_form: &'static dyn Stored,
     #[build] use_cache: bool,
     #[build] trips: u32,
-    #[build] trip_cap: u32,
     #[build] cache_slots: usize,
     #[build] exact: bool,
 ) {
@@ -69,7 +68,7 @@ fn rms_gather_mix(
     if use_cache {
         let mut acc = local::<f32>(cache_slots);
         let mut vals = local::<f32>(cache_slots);
-        for t in (0..trips).unroll(trip_cap) {
+        for t in (0..trips).unroll(trips) {
             let idx = (t * WIDE) as usize;
             acc[idx] = 0.0f32;
             acc[idx + 1] = 0.0f32;
@@ -83,7 +82,7 @@ fn rms_gather_mix(
                 let local_id = id - first;
                 let row_off = pick * inner as u64;
                 let mut sq = 0.0f32;
-                for t in (0..trips).unroll(trip_cap) {
+                for t in (0..trips).unroll(trips) {
                     let col = tid * WIDE + t * (group_w * WIDE);
                     if exact || col < inner {
                         let v = x.load4(row_off + col as u64);
@@ -103,7 +102,7 @@ fn rms_gather_mix(
                 };
                 let scale = rsqrt(tot / inner as f32 + eps) * w[pick];
                 let tbl_off = local_id as u64 * inner as u64;
-                for t in (0..trips).unroll(trip_cap) {
+                for t in (0..trips).unroll(trips) {
                     let col = tid * WIDE + t * (group_w * WIDE);
                     if exact || col < inner {
                         let g = table.load4(tbl_off + col as u64);
@@ -116,7 +115,7 @@ fn rms_gather_mix(
                 }
             }
         }
-        for t in (0..trips).unroll(trip_cap) {
+        for t in (0..trips).unroll(trips) {
             let col = tid * WIDE + t * (group_w * WIDE);
             if exact || col < inner {
                 let idx = (t * WIDE) as usize;
@@ -254,7 +253,6 @@ impl RmsGatherMix {
             self.w_form,
             self.o_form,
             use_cache,
-            trips,
             trips,
             cache_slots,
             self.exact(),

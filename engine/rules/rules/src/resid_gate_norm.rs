@@ -10,7 +10,7 @@ use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{Draft, Kernel, Launch, Load, Shape, Source, Step, T, Tree, load_key};
 
-pub(crate) const RGN_PF_SRC: &str = include_str!("resid_gate_norm.cu");
+const RGN_PF_SRC: &str = include_str!("resid_gate_norm.cu");
 const RGN_PF_THREADS: usize = 512;
 const RGN_PF_ELEMS: usize = RGN_PF_THREADS * 8;
 const RGN_PF_SMEM: usize = 128;
@@ -86,7 +86,6 @@ fn cuda_rgn_name(k: &CudaResidGateNorm) -> &'static str {
         flags_has(k.flags, F_HAS_POST),
         flags_has(k.flags, F_HAS_NEXT),
         flags_has(k.flags, F_SAVE_X),
-        true,
     )
 }
 

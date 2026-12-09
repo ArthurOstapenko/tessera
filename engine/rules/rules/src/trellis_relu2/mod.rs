@@ -9,7 +9,7 @@ use tessera_lower::{
     Arg, Draft, Kernel, Launch, Load, Read, Shape, Source, Step, T, Tree, form::Load as Stored,
 };
 
-pub(crate) const MOE_RELU2: &str = include_str!("decode.cu");
+const MOE_RELU2: &str = include_str!("decode.cu");
 const DEC_BM: usize = 8;
 
 const DEC_UP_K2_SMEM_12K: usize = (1024 + 2 * 1024) * 4;

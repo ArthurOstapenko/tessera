@@ -8,7 +8,7 @@ use tessera_lower::{
     Arg, Draft, Kernel, Launch, Load, Ops, Shape, Source, Step, T, Term, Tree, load_key,
 };
 
-pub(crate) const SRC: &str = include_str!("decode.cu");
+const SRC: &str = include_str!("decode.cu");
 
 tessera_device::device_module!(
     picked_bf16_source,

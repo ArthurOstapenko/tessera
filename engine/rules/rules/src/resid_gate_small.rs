@@ -12,7 +12,7 @@ pub(crate) const RGN_LOCAL: &[(&str, &str)] = &[(
     "resid_gate_common.cuh",
     include_str!("resid_gate_common.cuh"),
 )];
-pub(crate) const SRC: &str = include_str!("resid_gate_small.cu");
+const SRC: &str = include_str!("resid_gate_small.cu");
 const THREADS: usize = 1024;
 const BLOCK_ELEMS: usize = THREADS * 8;
 const SMEM_BYTES: usize = 256;
@@ -239,48 +239,20 @@ pub(crate) fn chain_name(
     has_post: bool,
     has_next: bool,
     save_x: bool,
-    cuda: bool,
 ) -> &'static str {
-    const NAMES: [(&str, &str); 11] = [
-        (
-            "norm_add_post_resid_gate_norm_save",
-            "cuda_norm_add_post_resid_gate_norm_save",
-        ),
-        (
-            "norm_add_post_resid_gate_norm",
-            "cuda_norm_add_post_resid_gate_norm",
-        ),
-        (
-            "add_post_resid_gate_norm_save",
-            "cuda_add_post_resid_gate_norm_save",
-        ),
-        ("add_post_resid_gate_norm", "cuda_add_post_resid_gate_norm"),
-        (
-            "post_resid_gate_norm_save",
-            "cuda_post_resid_gate_norm_save",
-        ),
-        ("post_resid_gate_norm", "cuda_post_resid_gate_norm"),
-        ("resid_gate_norm_save", "cuda_resid_gate_norm_save"),
-        ("resid_gate_norm", "cuda_resid_gate_norm"),
-        ("norm_add_post_resid_gate", "cuda_norm_add_post_resid_gate"),
-        ("add_post_resid_gate", "cuda_add_post_resid_gate"),
-        ("post_resid_gate", "cuda_post_resid_gate"),
-    ];
-    let idx = match (has_inner, has_add, has_post, has_next, save_x) {
-        (true, true, true, true, true) => 0,
-        (true, true, true, true, false) => 1,
-        (false, true, true, true, true) => 2,
-        (false, true, true, true, false) => 3,
-        (false, false, true, true, true) => 4,
-        (false, false, true, true, false) => 5,
-        (false, false, false, true, true) => 6,
-        (false, false, false, true, false) => 7,
-        (true, true, true, false, _) => 8,
-        (false, true, true, false, _) => 9,
-        _ => 10,
-    };
-    let (plain_name, cuda_name) = NAMES[idx];
-    if cuda { cuda_name } else { plain_name }
+    match (has_inner, has_add, has_post, has_next, save_x) {
+        (true, true, true, true, true) => "cuda_norm_add_post_resid_gate_norm_save",
+        (true, true, true, true, false) => "cuda_norm_add_post_resid_gate_norm",
+        (false, true, true, true, true) => "cuda_add_post_resid_gate_norm_save",
+        (false, true, true, true, false) => "cuda_add_post_resid_gate_norm",
+        (false, false, true, true, true) => "cuda_post_resid_gate_norm_save",
+        (false, false, true, true, false) => "cuda_post_resid_gate_norm",
+        (false, false, false, true, true) => "cuda_resid_gate_norm_save",
+        (false, false, false, true, false) => "cuda_resid_gate_norm",
+        (true, true, true, false, _) => "cuda_norm_add_post_resid_gate",
+        (false, true, true, false, _) => "cuda_add_post_resid_gate",
+        _ => "cuda_post_resid_gate",
+    }
 }
 
 /// Returns whether `(rows, width)` fits the single-CTA kernel.
@@ -501,7 +473,6 @@ fn rgn_name(k: &CudaResidGateSmall) -> &'static str {
         k.has(F_HAS_POST),
         k.has(F_HAS_NEXT),
         k.has(F_SAVE_X),
-        true,
     )
 }
 

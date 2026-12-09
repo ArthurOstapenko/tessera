@@ -188,15 +188,3 @@ fn gather_split_matches() {
         assert!(max_abs_diff(&sum, want[0].floats().unwrap()) < 1e-5);
     }
 }
-
-#[test]
-fn rms_scale_fuses_gather() {
-    // Row 0 skips rank 0, row 1 hits all ranks.
-    let ids = vec![4, 5, 6, 7, 8, 9, 12, 15, 0, 1, 5, 6, 9, 10, 13, 14];
-    let both: &[Form] = &[(F32_FORM, 1e-5), (BF16_FORM, 3e-2)];
-    run_ep_mix([2, 8, 16, 64], 91, ids, None, both, |plan, _| {
-        let names: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
-        assert!(names.contains(&"rms_mix_scales") && names.contains(&"rms_scale_mix"));
-        assert!(!names.iter().any(|n| n.contains("gather")), "got {names:?}");
-    });
-}

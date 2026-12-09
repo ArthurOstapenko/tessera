@@ -8,7 +8,7 @@ use tessera_lower::{
     Arg, Draft, GUESS, Kernel, Launch, Load, Ops, Read, Shape, Step, T, Term, Tree, load_key,
 };
 
-pub(crate) const SRC: &str = include_str!("kda_ab.cu");
+const SRC: &str = include_str!("kda_ab.cu");
 /// Tuning cap for unrolled `KDA_BFA_ROWS`.
 const MAX_AB_ROWS: usize = 8;
 

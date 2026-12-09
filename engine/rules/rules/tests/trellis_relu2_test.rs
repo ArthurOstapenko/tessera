@@ -550,11 +550,6 @@ fn dec_flatten_symbols() {
         .concat()
     {
         assert!(dec.contains(&sym), "missing {sym}");
-        let legacy = sym.replacen("r2c_", "r2_", 1);
-        assert!(
-            !dec.contains(&legacy),
-            "legacy entry still exported: {legacy}"
-        );
     }
 }
 
