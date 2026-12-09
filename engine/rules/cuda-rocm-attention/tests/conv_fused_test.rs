@@ -110,10 +110,7 @@ fn grid_xy(step: &tessera_lower::Step) -> (usize, usize) {
 }
 
 fn conv_step(p: &tessera_lower::Plan) -> &tessera_lower::Step {
-    p.steps
-        .iter()
-        .find(|s| s.rule == "conv_silu_rms_cuda")
-        .expect("conv_silu_rms_cuda step")
+    common::find_step(p, "conv_silu_rms_cuda", None)
 }
 
 fn synthetic_cuda_device() -> Device {
@@ -686,11 +683,7 @@ fn row1_knobs() {
     );
     let d_nt = common::with_knobs(&dev, &["conv_silu_rms_cuda:tri=0"]);
     let p_nt = lower(&g_tri, 0, &sz_tri, &d_nt).unwrap();
-    assert!(
-        p_nt.steps
-            .iter()
-            .all(|s| !s.kernel.name().contains("_tri_"))
-    );
+    assert!(!p_nt.steps.iter().any(|s| s.kernel.name().contains("_tri_")));
     assert_eq!(p_nt.steps.iter().filter(|s| s.rule == rule).count(), 3);
 
     // Plan Rows=4 drives rows= and chip= scoping.

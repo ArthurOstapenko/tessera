@@ -79,10 +79,7 @@ fn cuda_mixed_spread() {
 /// One step's Q, K, V, slots and positions.
 fn rows_in(rng: &mut Noise, dim: usize, slots: Vec<u32>, positions: Vec<u32>) -> Vec<Tensor> {
     let n = slots.len();
-    let mut fill = |shape: Vec<usize>| {
-        let len = shape.iter().product();
-        Tensor::f32(shape, (0..len).map(|_| rng.draw() * 0.35).collect())
-    };
+    let mut fill = |shape| common::draw_scaled(shape, 0.35, rng);
     vec![
         fill(vec![n, 24, dim]),
         fill(vec![n, 8, dim]),
@@ -110,25 +107,17 @@ fn spread_parity(
             .iter()
             .any(|s| s.rule.starts_with("flash_sunk_cuda"))
     };
-    assert!(
-        flash(&p_spread) && flash(&p_serial),
-        "flash_sunk_cuda takes the launch"
-    );
+    assert!(flash(&p_spread) && flash(&p_serial));
     let mut spread = open(p_spread, settings).unwrap();
     let mut walk = open(p_serial, settings).unwrap();
     let mut store = Store::default();
     for (i, inputs) in steps.iter().enumerate() {
-        let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
         let want = run_kept(g, &[], &mut store, 0, inputs).unwrap();
-        let a = spread.run(&views).unwrap().remove(0);
-        let b = walk.run(&views).unwrap().remove(0);
+        let a = common::run_step(spread.as_mut(), inputs);
+        let b = common::run_step(walk.as_mut(), inputs);
         let (a, b) = (a.floats().unwrap(), b.floats().unwrap());
         let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
-        assert_eq!(
-            bits(a),
-            bits(b),
-            "step {i}: spread differs from serial passes"
-        );
+        assert_eq!(bits(a), bits(b), "step {i}: spread and serial differ");
         let w = want[0].floats().unwrap();
         let (cos, diff) = (cosine_f32(a, w), max_abs_diff(a, w));
         assert!(
@@ -221,7 +210,7 @@ fn cuda_mixed_spread_parity() {
         (128, Mask::Back(31), "cuda_flash_sunk_128_bf16_xbf16_ybf16"),
         (256, Mask::Causal, "cuda_flash_sunk_256_bf16_xbf16_ybf16"),
     ] {
-        let g = common::kept_graph_sunk_dim(m, 128, 72, d, false);
+        let g = common::kept_graph_seqs(2, m, 128, 72, d, false);
         let p = lower(&with_bf16_x(g.clone()), 0, &sz_bf, &dev_bf).unwrap();
         let got_e = step(&p, "flash_sunk_cuda").map(|s| s.kernel.entry());
         assert_eq!(got_e.as_deref(), Some(e));

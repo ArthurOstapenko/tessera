@@ -15,23 +15,19 @@ use tessera_lower::form::FP8_FORM;
 use tessera_lower::{Compute, Device, Pins, Settings, Source, Step, lower};
 use tessera_run::open;
 
-fn dec_entries() -> Vec<String> {
-    let mut out = Vec::with_capacity(19);
+#[test]
+fn decode_entries() {
+    let (cu, rc) = (cuda_decode_source(), rocm_decode_source());
     for kind in ["sunk", "verify"] {
         for dim in [64, 128, 256] {
             for fmt in ["f32", "bf16", "fp8"] {
-                out.push(format!("rocm_dec_{kind}_{dim}_{fmt}"));
+                let e = format!("rocm_dec_{kind}_{dim}_{fmt}");
+                assert!(cu.contains(&e) && rc.contains(&e), "missing {e}");
             }
         }
     }
-    out.push("rocm_dec_merge".into());
-    out
-}
-
-#[test]
-fn rocm_decode_entries() {
-    let src = rocm_decode_source();
-    let grp = [
+    let rocm_only = [
+        "rocm_dec_merge",
         "rocm_dec_grp_64_f32",
         "rocm_dec_grp_128_bf16",
         "rocm_dec_grp_256_bf16",
@@ -42,18 +38,10 @@ fn rocm_decode_entries() {
         "rocm_dec_sunk_256_nvfp4",
         "rocm_dec_verify_256_nvfp4",
     ];
-    for entry in dec_entries().iter().map(String::as_str).chain(grp) {
-        assert!(src.contains(entry), "missing {entry}");
+    for entry in rocm_only {
+        assert!(rc.contains(entry), "missing {entry}");
     }
-}
-
-#[test]
-fn cuda_decode_entries() {
-    let src = cuda_decode_source();
-    for entry in dec_entries() {
-        assert!(src.contains(&entry), "missing {entry}");
-    }
-    assert!(src.contains("cuda_dec_verify_tc_128_fp8"), "missing tc");
+    assert!(cu.contains("rocm_dec_merge") && cu.contains("cuda_dec_verify_tc_128_fp8"));
 }
 
 fn gpu_live(backend: Backend) -> Option<(Settings, Platform)> {

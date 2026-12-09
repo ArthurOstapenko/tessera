@@ -37,7 +37,7 @@ fn cuda_dev(plat: Platform, c: Compute, kv: &'static dyn Load) -> Device {
 #[test]
 fn cuda_sunk_selection() {
     assert!(!rocm_sunk_source().is_empty() && !cuda_sunk_source().is_empty());
-    let g256 = common::kept_graph_sunk_dim(Mask::Causal, 256, 256, 256, true);
+    let g256 = common::kept_graph_seqs(2, Mask::Causal, 256, 256, 256, true);
     let bf = Compute::Bf16;
     let (r_cu, r_fb) = ("flash_sunk_cuda", "flash_sunk_cuda_fallback");
     // Modeled BK and load_key match native FP8 vs fallback arch.
@@ -75,7 +75,7 @@ fn cuda_sunk_selection() {
         (256u64, BF16_FORM, "cuda_flash_sunk_256_bf16"),
         (256u64, FP8_FORM, "cuda_flash_sunk_256_fp8"),
     ] {
-        let g_base = common::kept_graph_sunk_dim(Mask::Causal, 256, 256, dim, true);
+        let g_base = common::kept_graph_seqs(2, Mask::Causal, 256, 256, dim, true);
         let g_xbf16 = with_bf16_x(g_base.clone());
         let (mut seen_ovr, mut seen_keys) = (HashSet::new(), HashSet::new());
         for (x_bf16, y_bf16, suffix) in [
@@ -115,17 +115,11 @@ fn cuda_sunk_selection() {
         (256u64, "sm_89", &[FP8_FORM][..]),
         (256u64, "sm_90", &[FP8_FORM][..]),
     ] {
-        let g_other = common::kept_graph_sunk_dim(Mask::Causal, 256, 256, dim, true);
+        let g_other = common::kept_graph_seqs(2, Mask::Causal, 256, 256, dim, true);
         let g_other = with_bf16_x(g_other);
         for &kv in kv_forms {
-            let pins = Pins::default()
-                .kept(kv)
-                .site(Site::Attention, BF16_FORM)
-                .outputs(BF16_FORM);
-            let dev = Device::guess(&Settings::default())
-                .on(cuda_gpu(arch))
-                .with_compute(bf)
-                .pinned(pins);
+            let pins = Pins::default().kept(kv).site(Site::Attention, BF16_FORM);
+            let dev = cuda_dev(cuda_gpu(arch), bf, kv).pinned(pins.outputs(BF16_FORM));
             for step in &lower(&g_other, 0, &sizes128, &dev).unwrap().steps {
                 if step.rule == r_cu || step.rule == r_fb {
                     assert!(
@@ -139,13 +133,8 @@ fn cuda_sunk_selection() {
     }
 
     // Decode rows=1 must stay off flash_sunk_cuda.
-    let plan_dec = lower(
-        &g256,
-        0,
-        &[(Context, 128), (Rows, 1)],
-        &cuda_dev(gb10, bf, FP8_FORM),
-    )
-    .unwrap();
+    let dec = cuda_dev(gb10, bf, FP8_FORM);
+    let plan_dec = lower(&g256, 0, &[(Context, 128), (Rows, 1)], &dec).unwrap();
     assert!(plan_dec.steps.iter().all(|s| s.rule != r_cu));
 }
 
@@ -154,30 +143,27 @@ fn rocm_rdna4_bk_smem() {
     let r3 = rocm_rdna3();
     let r4 = common::test_platform("rocm", "gfx1201", 64 << 10);
     let g256 = sunk_graph(1024, 16, 4, 256, Mask::Causal, 0, false);
+    let low = |g: &Graph, rows, plat| {
+        lower(
+            g,
+            0,
+            &[(Context, 1024), (Rows, rows)],
+            &Device::default().on(plat),
+        )
+        .unwrap()
+    };
     for (plat, want) in [
         (r3.clone(), (49_152.0, 64.0)),
         (r4.clone(), (65_536.0, 32.0)),
     ] {
-        let p = lower(
-            &g256,
-            0,
-            &[(Context, 1024), (Rows, 64)],
-            &Device::default().on(plat),
-        )
-        .unwrap();
+        let p = low(&g256, 64, plat);
         let load = p.steps[0].kernel.load(0).unwrap();
         assert_eq!((load.group_bytes, load.trips), want);
         assert_eq!(p.steps[0].kernel.needs().group_bytes, want.0 as usize);
     }
-    let gk256 = common::kept_graph_sunk_dim(Mask::Causal, 1024, 64, 256, false);
+    let gk256 = common::kept_graph_seqs(2, Mask::Causal, 1024, 64, 256, false);
     for (plat, want_smem) in [(r3, 42_240), (r4, 50_688)] {
-        let p = lower(
-            &gk256,
-            0,
-            &[(Context, 1024), (Rows, 8)],
-            &Device::default().on(plat),
-        )
-        .unwrap();
+        let p = low(&gk256, 8, plat);
         let step = p
             .steps
             .iter()
@@ -190,9 +176,9 @@ fn rocm_rdna4_bk_smem() {
 #[test]
 fn cuda_sunk_fp8_knobs() {
     assert!(tessera_lower::knob_faults().is_empty());
-    let g128 = common::kept_graph_sunk_dim(Mask::Causal, 256, 256, 128, false);
-    let g64 = common::kept_graph_sunk_dim(Mask::Causal, 256, 256, 64, false);
-    let g256 = common::kept_graph_sunk_dim(Mask::Causal, 256, 256, 256, false);
+    let g128 = common::kept_graph_seqs(2, Mask::Causal, 256, 256, 128, false);
+    let g64 = common::kept_graph_seqs(2, Mask::Causal, 256, 256, 64, false);
+    let g256 = common::kept_graph_seqs(2, Mask::Causal, 256, 256, 256, false);
     let sizes = [(Context, 128), (Rows, 128)];
     let lower_flash = |g: &Graph, sz: &[(DimName, u64)], d: &Device| {
         let p = lower(g, 0, sz, d).unwrap();
@@ -243,8 +229,8 @@ fn sunk_bounds_knobs() {
     let rc_src = include_str!("../src/sunk_rocm.cu");
     assert_eq!(bare_bounds(cu_src, Backend::Cuda), 0);
     assert_eq!(bare_bounds(rc_src, Backend::Rocm), 0);
-    let g128 = common::kept_graph_sunk_dim(Mask::Causal, 256, 256, 128, false);
-    let g256 = common::kept_graph_sunk_dim(Mask::Causal, 256, 256, 256, false);
+    let g128 = common::kept_graph_seqs(2, Mask::Causal, 256, 256, 128, false);
+    let g256 = common::kept_graph_seqs(2, Mask::Causal, 256, 256, 256, false);
     let sz = [(Context, 128), (Rows, 128)];
     let cu = |arch, kv| cuda_dev(cuda_gpu(arch), Compute::Bf16, kv);
     let (cu_bf, cu_fp8, cu_80) = (

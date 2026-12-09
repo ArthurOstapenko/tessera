@@ -4,16 +4,18 @@ use tessera_attention as _;
 use tessera_cuda_attention as _;
 use tessera_kernels as _;
 mod common;
-use common::{draw_scaled, f32_port, has_step, qsa_cfg, u32_port, upload_reversed_tables};
+use common::{draw_scaled, f32_port, has_step, qsa_cfg, u32_port, upload_tables};
 use tessera_cuda_rocm_attention::cuda_qsa_dense_source;
 use tessera_gpukit::backend::Backend;
 use tessera_gpukit::platform::Platform;
 use tessera_graph::DimName::{self, Context, HeadDim, Heads, KvHeads, Picks, Rows, Seqs};
-use tessera_graph::{DType, Dim, EntryKind, Graph, Mask, PathSeg, Qsa, Role, TensorType};
+use tessera_graph::{
+    DType, Dim, DimExpr, EntryKind, Graph, Mask, PathSeg, Port, Qsa, Role, TensorType,
+};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, INT4_FORM, Load as Stored, NVFP4_FORM};
 use tessera_lower::kept::{self, Layout};
-use tessera_lower::{Compute, Device, Pins, Settings, lower};
+use tessera_lower::{Compute, Device, Pins, Settings, Step, lower};
 use tessera_run::open;
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 use tessera_trace::Model;
@@ -42,20 +44,13 @@ fn cuda_device(layout: &'static dyn Layout, pins: Pins, compute: Compute) -> Dev
     kept_device(base, layout, pins, compute)
 }
 
-fn live_cuda_device(
-    settings: &Settings,
-    layout: &'static dyn Layout,
-    pins: Pins,
-    compute: Compute,
-) -> Device {
-    kept_device(Device::guess(settings), layout, pins, compute)
-}
-
 #[derive(Clone, Copy)]
 struct RaggedSpec {
     seqs: u64,
     ctx: u64,
     rows: u64,
+    /// Token rows per `Rows`.
+    row_scale: u64,
     heads: u64,
     kv_heads: u64,
     dim: u64,
@@ -74,6 +69,7 @@ impl Default for RaggedSpec {
             seqs: 2,
             ctx: 2048,
             rows: 2048,
+            row_scale: 1,
             heads: 24,
             kv_heads: 2,
             dim: 256,
@@ -110,12 +106,26 @@ fn ragged_qsa_graph(s: RaggedSpec) -> Graph {
         &[PathSeg::Field("k_norm".into())],
         TensorType::new([INDEX_DIM], DType::F32),
     );
-    let qi_p = f32_port(&[Rows, INDEX_HEADS, INDEX_DIM]);
-    let kr_p = f32_port(&[Rows, INDEX_DIM]);
-    let q_p = f32_port(&[Rows, Heads, HeadDim]);
-    let kv_p = f32_port(&[Rows, KvHeads, HeadDim]);
-    let sl_p = u32_port(Role::Slots, &[Rows]);
-    let po_p = u32_port(Role::Positions, &[Rows]);
+    let r = match s.row_scale {
+        1 => DimExpr::from(Rows),
+        n => DimExpr::Mul(Box::new(Rows.into()), Box::new(n.into())),
+    };
+    let port = |role, tail: &[DimName], dt| {
+        let mut sh = vec![r.clone()];
+        sh.extend(tail.iter().map(|&d| DimExpr::from(d)));
+        Port {
+            role,
+            ty: TensorType::new(sh, dt),
+        }
+    };
+    let tok = |tail: &[DimName]| port(Role::Tokens, tail, DType::F32);
+    let kv_p = tok(&[KvHeads, HeadDim]);
+    let (sl_p, po_p) = (
+        port(Role::Slots, &[], DType::U32),
+        port(Role::Positions, &[], DType::U32),
+    );
+    let (qi_p, kr_p) = (tok(&[INDEX_HEADS, INDEX_DIM]), tok(&[INDEX_DIM]));
+    let q_p = tok(&[Heads, HeadDim]);
     let kr_kept = m.kept(TensorType::new([Seqs, Context, INDEX_DIM], DType::F32));
     let kv_ty = TensorType::new([Seqs, Context, KvHeads, HeadDim], DType::F32);
     let (k_kept, v_kept) = (m.kept(kv_ty.clone()), m.kept(kv_ty));
@@ -130,7 +140,7 @@ fn ragged_qsa_graph(s: RaggedSpec) -> Graph {
     if s.sink_mode == 1 {
         ports.push(f32_port(&[Heads]));
     } else if s.sink_mode > 1 {
-        ports.push(f32_port(&[Rows, Heads]));
+        ports.push(tok(&[Heads]));
     }
     let ins = m.entry_many(EntryKind::Step, &ports);
     let by = [&ins[5], &ins[6]];
@@ -240,19 +250,10 @@ fn pins_with(io: &'static dyn Stored, kv: &'static dyn Stored) -> Pins {
 }
 
 #[test]
-fn qsa_dense_entries() {
-    let src = cuda_qsa_dense_source();
-    for entry in [
-        "tessera_qsa_dense_256_fp8",
-        "tessera_qsa_dense_256_bf16",
-        "tessera_qsa_dense_256_f32",
-    ] {
-        assert!(src.contains(entry), "missing {entry}");
-    }
-}
-
-#[test]
 fn qsa_dense_selection() {
+    for e in ["fp8", "bf16", "f32"] {
+        assert!(cuda_qsa_dense_source().contains(&format!("tessera_qsa_dense_256_{e}")));
+    }
     for &(heads, kv_heads) in &[(24u64, 2u64), (12, 1), (8, 1), (3, 1)] {
         let sizes = [(Seqs, 1), (Context, 2048), (Rows, 2048)];
         for &(layout, mask) in &[
@@ -270,13 +271,8 @@ fn qsa_dense_selection() {
                 for &io in &[F32_FORM, BF16_FORM] {
                     let dev = cuda_device(layout, pins_with(io, kv), Compute::Bf16);
                     let plan = lower(&g_case, 0, &sizes, &dev).unwrap();
-                    assert!(
-                        has_step(&plan, "fast_qsa_dense_attend"),
-                        "expected fast_qsa_dense_attend for h={heads}/{kv_heads} layout={} kv={} io={}",
-                        layout.name(),
-                        kv.name(),
-                        io.name(),
-                    );
+                    let tag = (heads, kv_heads, layout.name(), kv.name(), io.name());
+                    assert!(has_step(&plan, "fast_qsa_dense_attend"), "{tag:?}");
                 }
             }
         }
@@ -285,37 +281,21 @@ fn qsa_dense_selection() {
 
 #[test]
 fn qsa_dense_absorption() {
-    let g_private = ragged_qsa_graph(RaggedSpec {
-        emit_picked: false,
-        ..Default::default()
-    });
+    let g_private = ragged_qsa_graph(RaggedSpec::default());
     let sizes = [(Seqs, 1), (Context, 2048), (Rows, 2048)];
-    let dev = cuda_device(
-        &kept::PAGED16,
-        pins_with(BF16_FORM, FP8_FORM),
-        Compute::Bf16,
-    );
+    let pins = pins_with(BF16_FORM, FP8_FORM);
+    let dev = cuda_device(&kept::PAGED16, pins, Compute::Bf16);
     let plan = lower(&g_private, 0, &sizes, &dev).unwrap();
     let names: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
-    assert!(
-        has_step(&plan, "fast_qsa_dense_attend"),
-        "expected fast_qsa_dense_attend in {names:?}"
-    );
+    assert!(has_step(&plan, "fast_qsa_dense_attend"), "{names:?}");
     // Private QSA is absorbed while kept scatters remain live.
     let qsa_live = |p: &tessera_lower::Plan| {
         let other = |n: &str| n.contains("qsa") && n != "fast_qsa_dense_attend";
         p.steps.iter().any(|s| other(s.kernel.name()))
     };
-    assert!(
-        !qsa_live(&plan),
-        "Op::Qsa should be absorbed when picked has no outside reader: {names:?}"
-    );
-    let scatters = plan
-        .steps
-        .iter()
-        .filter(|s| s.kernel.name().contains("scatter"))
-        .count();
-    assert_eq!(scatters, 3, "expected 3 kept appends: {names:?}");
+    assert!(!qsa_live(&plan), "{names:?}");
+    let scatters = names.iter().filter(|n| n.contains("scatter")).count();
+    assert_eq!(scatters, 3, "{names:?}");
 
     // Public `picked` keeps QSA live alongside dense attention.
     let g_public = ragged_qsa_graph(RaggedSpec {
@@ -323,11 +303,7 @@ fn qsa_dense_absorption() {
         ..Default::default()
     });
     let plan_pub = lower(&g_public, 0, &sizes, &dev).unwrap();
-    assert!(has_step(&plan_pub, "fast_qsa_dense_attend"));
-    assert!(
-        qsa_live(&plan_pub),
-        "expected Op::Qsa preserved when picked is an output"
-    );
+    assert!(has_step(&plan_pub, "fast_qsa_dense_attend") && qsa_live(&plan_pub));
 
     // Keep cached block_cache live across short/long and wide dims.
     let kept_sig = |p: &tessera_lower::Plan| {
@@ -415,6 +391,71 @@ fn qsa_dense_declines() {
     }
 }
 
+#[test]
+fn qsa_dense_rows_scoping() {
+    let g = ragged_qsa_graph(RaggedSpec {
+        seqs: 1,
+        ctx: 64,
+        rows: 32,
+        row_scale: 2,
+        heads: 16,
+        kv_heads: 1,
+        cfg: Qsa {
+            ragged: true,
+            ..qsa_cfg(4, 64, 0)
+        },
+        ..Default::default()
+    });
+    let base = Device::default()
+        .on(common::test_platform("cuda", "sm_121", 96 * 1024))
+        .with_compute(Compute::Bf16)
+        .pinned(pins_with(F32_FORM, BF16_FORM));
+    let sizes = [(Seqs, 1), (Context, 64), (Rows, 16)];
+    let pack = |specs: &[&str]| {
+        let p = lower(&g, 0, &sizes, &common::with_knobs(&base, specs)).unwrap();
+        let qsa = |s: &&Step| s.kernel.name() == "fast_qsa_dense_attend";
+        p.steps.iter().find(qsa).map(|s| s.kernel.sizes()[4])
+    };
+    // Plan Rows=16 (not 32) drives g_pack and min_rows scoping.
+    assert_eq!(pack(&[]), Some(16));
+    for (spec, want) in [
+        ("g_pack=4,rows=16..16,chip=sm_121", Some(4)),
+        ("g_pack=4,rows=32..32,chip=sm_121", Some(16)),
+        ("g_pack=4,rows=16..16,chip=sm_89", Some(16)),
+        ("min_rows=64,rows=16..16,chip=sm_121", None),
+        ("min_rows=64,rows=32..32,chip=sm_121", Some(16)),
+    ] {
+        let full = format!("fast_qsa_dense_attend:{spec}");
+        assert_eq!(pack(&[&full]), want, "{spec}");
+    }
+}
+
+/// QSA step inputs with scaled Q, K and V.
+fn qsa_inputs(
+    [h, kh, d]: [usize; 3],
+    slots: &[u32],
+    pos: &[u32],
+    scales: [f32; 3],
+    rng: &mut Noise,
+) -> Vec<Tensor> {
+    let len = slots.len();
+    vec![
+        draw_scaled(vec![len, 2, 16], 0.5, rng),
+        draw_scaled(vec![len, 16], 0.5, rng),
+        draw_scaled(vec![len, h, d], scales[0], rng),
+        draw_scaled(vec![len, kh, d], scales[1], rng),
+        draw_scaled(vec![len, kh, d], scales[2], rng),
+        Tensor::u32(vec![len], slots.to_vec()),
+        Tensor::u32(vec![len], pos.to_vec()),
+    ]
+}
+
+/// Slot 0 inputs at 12/1/256 from position `start`.
+fn qsa_step_inputs(len: usize, start: u32, scales: [f32; 3], rng: &mut Noise) -> Vec<Tensor> {
+    let pos: Vec<u32> = (start..start + len as u32).collect();
+    qsa_inputs([12, 1, 256], &vec![0; len], &pos, scales, rng)
+}
+
 /// Live `fast_qsa_dense_attend` output and interpreter output.
 fn dense_pair(
     settings: &Settings,
@@ -427,7 +468,7 @@ fn dense_pair(
     let plan = lower(g, 0, sizes, dev).unwrap();
     assert!(has_step(&plan, "fast_qsa_dense_attend"));
     let mut runner = open(plan.clone(), settings).unwrap();
-    upload_reversed_tables(runner.as_mut(), &plan);
+    upload_tables(runner.as_mut(), &plan, true);
     runner.load(0, kn.view()).unwrap();
     (common::run_step(runner.as_mut(), ins), want[0].clone())
 }
@@ -448,20 +489,9 @@ fn run_ragged_parity(
     let sizes = [(Seqs, spec.seqs), (Context, spec.ctx), (Rows, rows as u64)];
     let mut rng = Noise(seed);
     let kn = draw_scaled(vec![16], 0.5, &mut rng);
-    let (h, kh, d) = (
-        spec.heads as usize,
-        spec.kv_heads as usize,
-        spec.dim as usize,
-    );
-    let mut ins = vec![
-        draw_scaled(vec![rows, 2, 16], 0.5, &mut rng),
-        draw_scaled(vec![rows, 16], 0.5, &mut rng),
-        draw_scaled(vec![rows, h, d], 0.4, &mut rng),
-        draw_scaled(vec![rows, kh, d], 0.4, &mut rng),
-        draw_scaled(vec![rows, kh, d], 0.4, &mut rng),
-        Tensor::u32(vec![rows], slot_ids.to_vec()),
-        Tensor::u32(vec![rows], pos_ids.to_vec()),
-    ];
+    let h = spec.heads as usize;
+    let dims = [h, spec.kv_heads as usize, spec.dim as usize];
+    let mut ins = qsa_inputs(dims, slot_ids, pos_ids, [0.4; 3], &mut rng);
     if spec.sink_mode > 0 {
         let sh = if spec.sink_mode == 1 {
             vec![h]
@@ -475,18 +505,15 @@ fn run_ragged_parity(
         }
         ins.push(Tensor::f32(sh, s_data));
     }
-    let dev = live_cuda_device(settings, layout, pins, Compute::Bf16);
+    let dev = kept_device(Device::guess(settings), layout, pins, Compute::Bf16);
     let (got, want) = dense_pair(settings, (&g, &sizes), &dev, &kn, &ins);
     let (g_out, w_out) = (got.floats().unwrap(), want.floats().unwrap());
     assert!(g_out.iter().all(|x| x.is_finite()));
     let (diff, cos) = (max_abs_diff(g_out, w_out), cosine_f32(g_out, w_out));
+    let tag = (layout.name(), spec.heads, spec.kv_heads, spec.sink_mode);
     assert!(
         diff < tol && cos > 0.995,
-        "layout={} h={}/{} rows={rows} sink={}: diff={diff} cos={cos}",
-        layout.name(),
-        spec.heads,
-        spec.kv_heads,
-        spec.sink_mode,
+        "{tag:?} rows={rows}: {diff} {cos}"
     );
 }
 
@@ -611,18 +638,6 @@ fn qsa_dense_multislot() {
     assert!(diff < 2.5e-2, "whole-sequence parity diff={diff}");
 }
 
-fn qsa_step_inputs(len: usize, start: u32, scales: [f32; 3], rng: &mut Noise) -> Vec<Tensor> {
-    vec![
-        draw_scaled(vec![len, 2, 16], 0.5, rng),
-        draw_scaled(vec![len, 16], 0.5, rng),
-        draw_scaled(vec![len, 12, 256], scales[0], rng),
-        draw_scaled(vec![len, 1, 256], scales[1], rng),
-        draw_scaled(vec![len, 1, 256], scales[2], rng),
-        Tensor::u32(vec![len], vec![0u32; len]),
-        Tensor::u32(vec![len], (start..start + len as u32).collect()),
-    ]
-}
-
 #[test]
 fn qsa_dense_prescale() {
     let Some(settings) = cuda_settings() else {
@@ -648,19 +663,12 @@ fn qsa_dense_prescale() {
     // Check mixed F32/BF16 and fully pinned BF16 parity.
     for io in [F32_FORM, BF16_FORM] {
         let pins = pins_with(io, BF16_FORM);
-        let dev = live_cuda_device(&settings, kept::DENSE, pins, Compute::Bf16);
+        let dev = kept_device(Device::guess(&settings), kept::DENSE, pins, Compute::Bf16);
         let (got, want) = dense_pair(&settings, (&g, &sizes), &dev, &kn, &ins);
         let g_out = got.floats().unwrap();
         assert!(g_out.iter().all(|x| x.is_finite()));
         let diff = max_abs_diff(g_out, want.floats().unwrap());
         assert!(diff < 2.5e-2, "prescale io={} diff={diff}", io.name());
-    }
-}
-
-fn upload_identity_tables(runner: &mut dyn tessera_run::Run, plan: &tessera_lower::Plan) {
-    for slot in [plan.table, plan.index_table].into_iter().flatten() {
-        let pages: Vec<u8> = (0..slot.len as u32).flat_map(u32::to_le_bytes).collect();
-        runner.held_mut().upload(slot, &pages).unwrap();
     }
 }
 
@@ -692,45 +700,31 @@ fn qsa_dense_incremental() {
         .collect();
 
     for layout in [kept::DENSE, &kept::PAGED16 as &'static dyn Layout] {
-        let dev = live_cuda_device(
-            &settings,
-            layout,
-            pins_with(BF16_FORM, BF16_FORM),
-            Compute::Bf16,
-        );
+        let pins = pins_with(BF16_FORM, BF16_FORM);
+        let dev = kept_device(Device::guess(&settings), layout, pins, Compute::Bf16);
         let plan_dense = lower(&g, 0, &[(Seqs, 1), (Context, 64), (Rows, 32)], &dev).unwrap();
         let plan_sparse = lower(&g, 0, &[(Seqs, 1), (Context, 96), (Rows, 32)], &dev).unwrap();
         assert!(has_step(&plan_dense, "fast_qsa_dense_attend"));
-        assert!(!has_step(&plan_sparse, "fast_qsa_dense_attend"));
-        assert!(
-            plan_sparse
-                .steps
-                .iter()
-                .any(|s| s.kernel.name().contains("qsa"))
-        );
+        let sparse_qsa = plan_sparse
+            .steps
+            .iter()
+            .any(|s| s.kernel.name().contains("qsa"));
+        assert!(sparse_qsa && !has_step(&plan_sparse, "fast_qsa_dense_attend"));
         let mut runner = open(plan_dense.clone(), &settings).unwrap();
-        upload_identity_tables(runner.as_mut(), &plan_dense);
+        upload_tables(runner.as_mut(), &plan_dense, false);
         runner.load(0, kn.view()).unwrap();
         for (i, (step, want)) in steps[..2].iter().zip(&wants).enumerate() {
             let ga = common::run_step(runner.as_mut(), step);
             let d = max_abs_diff(ga.floats().unwrap(), want[0].floats().unwrap());
-            assert!(
-                d < 2.5e-2,
-                "layout={} step {} diff={d}",
-                layout.name(),
-                i + 1
-            );
+            assert!(d < 2.5e-2, "{} step {i} diff={d}", layout.name());
         }
         // Switch to sparse QSA sharing kept idx/K/V caches.
         runner.replan(&plan_sparse).unwrap();
-        upload_identity_tables(runner.as_mut(), &plan_sparse);
+        upload_tables(runner.as_mut(), &plan_sparse, false);
         let ga3 = common::run_step(runner.as_mut(), &steps[2]);
-        let d3 = max_abs_diff(ga3.floats().unwrap(), wants[2][0].floats().unwrap());
-        let cos3 = cosine_f32(ga3.floats().unwrap(), wants[2][0].floats().unwrap());
-        assert!(
-            d3 < 3.5e-2 && cos3 > 0.995,
-            "layout={} sparse handoff diff={d3} cos={cos3}",
-            layout.name()
-        );
+        let (g3, w3) = (ga3.floats().unwrap(), wants[2][0].floats().unwrap());
+        let (d3, cos3) = (max_abs_diff(g3, w3), cosine_f32(g3, w3));
+        let tag = layout.name();
+        assert!(d3 < 3.5e-2 && cos3 > 0.995, "{tag} sparse: {d3} {cos3}");
     }
 }

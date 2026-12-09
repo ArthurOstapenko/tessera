@@ -5,16 +5,14 @@ use tessera_cuda_attention as _;
 use tessera_cuda_rocm_attention as _;
 
 mod common;
-use common::upload_reversed_tables;
+use common::{f32_port, u32_port, upload_tables};
 
 use tessera_device::Backend;
-use tessera_graph::DimName::{self, Context, HeadDim, Heads, KvHeads, Rows, Seqs};
-use tessera_graph::{
-    DType, Dim, DimExpr, EntryKind, Mask, PathSeg, Port, Qsa, QsaMrope, Role, TensorType,
-};
+use tessera_graph::DimName::{self, Context, Rows, Seqs};
+use tessera_graph::{DType, Dim, EntryKind, PathSeg, Port, Qsa, QsaMrope, Role, TensorType};
 use tessera_interp::{Store, Tensor, run, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM};
-use tessera_lower::{Compute, Device, Pins, kept, lower};
+use tessera_lower::{Compute, Device, Pins, Settings, kept, lower};
 use tessera_run::open;
 use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, fill};
@@ -22,6 +20,12 @@ use tessera_trace::Model;
 
 const H: DimName = DimName::named("IndexHeads");
 const D: DimName = DimName::named("IndexDim");
+
+fn cuda_runs() -> impl Iterator<Item = Settings> {
+    runs()
+        .into_iter()
+        .filter(|s| s.gpu() == Some(Backend::Cuda))
+}
 
 #[test]
 fn fast_qsa_cached_parity() {
@@ -31,17 +35,10 @@ fn fast_qsa_cached_parity() {
         interleaved: true,
     });
     for (mrope, tc_bf16) in [(None, false), (inter, false), (inter, true)] {
-        let mut cfg = Qsa {
-            compress: 4,
-            budget: 16,
-            rotary: 64,
-            theta: 1e4,
-            eps: 1e-6,
-            ragged: false,
-            mrope: None,
-            block_cache: None,
+        let cfg = Qsa {
+            mrope,
+            ..common::qsa_cfg(4, 16, 64)
         };
-        cfg.mrope = mrope;
         let (seqs, ctx, rows, heads, dim) = (2u64, 48u64, 4u64, 4u64, 128u64);
         let dims = vec![
             Dim::fixed(Seqs, seqs),
@@ -52,12 +49,11 @@ fn fast_qsa_cached_parity() {
             Dim::bounded(Rows, rows),
         ];
         let m = Model::new(dims);
-        let mk = |role, ty| Port { role, ty };
         let mut ports = vec![
-            mk(Role::Tokens, TensorType::new([Rows, H, D], DType::F32)),
-            mk(Role::Tokens, TensorType::new([Rows, D], DType::F32)),
-            mk(Role::Slots, TensorType::new([Rows], DType::U32)),
-            mk(Role::Positions, TensorType::new([Rows], DType::U32)),
+            f32_port(&[Rows, H, D]),
+            f32_port(&[Rows, D]),
+            u32_port(Role::Slots, &[Rows]),
+            u32_port(Role::Positions, &[Rows]),
         ];
         if mrope.is_some() {
             ports.push(Port {
@@ -111,43 +107,24 @@ fn fast_qsa_cached_parity() {
                 .unwrap();
             steps.push((feeds, want));
         }
-        for settings in runs() {
-            if settings.gpu() != Some(Backend::Cuda) {
-                continue;
-            }
+        let (kv, compute) =
+            [(F32_FORM, Compute::Exact), (BF16_FORM, Compute::Bf16)][usize::from(tc_bf16)];
+        for settings in cuda_runs() {
             for paged in [false, true] {
                 let mut dev = Device::guess(&settings)
-                    .pinned(Pins::all(F32_FORM).kept(if tc_bf16 { BF16_FORM } else { F32_FORM }))
-                    .with_compute(if tc_bf16 {
-                        Compute::Bf16
-                    } else {
-                        Compute::Exact
-                    });
+                    .pinned(Pins::all(F32_FORM).kept(kv))
+                    .with_compute(compute);
                 dev.kept = if paged { &kept::PAGED16 } else { kept::DENSE };
                 let plan = lower(&g, 0, &sz, &dev).unwrap();
-                assert!(
-                    plan.steps
-                        .iter()
-                        .any(|s| s.kernel.name() == "fast_qsa_keys_inc"),
-                    "expected fast_qsa_keys_inc for mrope={} tc={tc_bf16} paged={paged}",
-                    mrope.is_some()
-                );
+                let tag = (mrope.is_some(), tc_bf16, paged);
+                assert!(common::has_step(&plan, "fast_qsa_keys_inc"), "{tag:?}");
                 let mut rt = open(plan.clone(), &settings).unwrap();
-                upload_reversed_tables(rt.as_mut(), &plan);
+                upload_tables(rt.as_mut(), &plan, true);
                 rt.load(0, w[0].view()).unwrap();
                 for (ci, (feeds, want)) in steps.iter().enumerate() {
-                    let vs: Vec<_> = feeds.iter().map(Tensor::view).collect();
-                    let got = rt.run(&vs).unwrap()[0].indices().unwrap();
-                    if !tc_bf16 {
-                        assert_eq!(
-                            got,
-                            *want,
-                            "mrope={} paged={paged} step={ci}",
-                            mrope.is_some()
-                        );
-                    } else {
-                        assert_eq!(got.len(), want.len());
-                    }
+                    let got = common::run_step(rt.as_mut(), feeds).indices().unwrap();
+                    assert_eq!(got.len(), want.len());
+                    assert!(tc_bf16 || got == *want, "{tag:?} step={ci}");
                 }
             }
         }
@@ -171,8 +148,8 @@ fn fast_qsa_rms_cutoff() {
     let [qm, km] = m.entry(
         EntryKind::Step,
         [
-            common::f32_port(&[Seqs, Context, H, D]),
-            common::f32_port(&[Seqs, Context, D]),
+            f32_port(&[Seqs, Context, H, D]),
+            f32_port(&[Seqs, Context, D]),
         ],
     );
     let out = m.qsa(common::qsa_cfg(1, 1, 0), [&qm, &km, &w]);
@@ -198,113 +175,14 @@ fn fast_qsa_rms_cutoff() {
     let want_ids = want[0].indices().unwrap();
     assert_eq!(want_ids, &[0, 1, 1, 1]);
     let views: Vec<_> = ins.iter().map(Tensor::view).collect();
-    for settings in runs() {
-        if settings.gpu() != Some(Backend::Cuda) {
-            continue;
-        }
+    for settings in cuda_runs() {
         let dev = Device::guess(&settings).pinned(Pins::all(F32_FORM));
         let plan = lower(&g, 0, &sizes, &dev).unwrap();
-        let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
-        assert!(
-            names.contains(&"fast_qsa_keys") && names.contains(&"fast_qsa_batch"),
-            "expected fast_qsa kernels, got {names:?}"
-        );
+        assert!(common::has_step(&plan, "fast_qsa_keys"));
+        assert!(common::has_step(&plan, "fast_qsa_batch"));
         let mut runner = open(plan, &settings).unwrap();
         runner.load(0, norm.view()).unwrap();
         let got = runner.run(&views).unwrap();
-        assert_eq!(
-            got[0].indices().unwrap(),
-            want_ids,
-            "RMS sum order changed top-k cutoff membership"
-        );
-    }
-}
-
-#[test]
-fn qsa_dense_rows_scoping() {
-    let m = Model::new(vec![
-        Dim::fixed(Seqs, 1),
-        Dim::bounded(Context, 64),
-        Dim::bounded(Rows, 32),
-        Dim::fixed(Heads, 16),
-        Dim::fixed(KvHeads, 1),
-        Dim::fixed(HeadDim, 256),
-        Dim::fixed(H, 2),
-        Dim::fixed(D, 16),
-    ]);
-    let r = DimExpr::Mul(Box::new(Rows.into()), Box::new(2u64.into()));
-    let tok = |shape| Port {
-        role: Role::Tokens,
-        ty: TensorType::new(shape, DType::F32),
-    };
-    let idx = |role| Port {
-        role,
-        ty: TensorType::new(vec![r.clone()], DType::U32),
-    };
-    let kn = m.weight(
-        &[PathSeg::Field("k_norm".into())],
-        TensorType::new([D], DType::F32),
-    );
-    let kr_kept = m.kept(TensorType::new([Seqs, Context, D], DType::F32));
-    let kv_ty = TensorType::new([Seqs, Context, KvHeads, HeadDim], DType::F32);
-    let (k_kept, v_kept) = (m.kept(kv_ty.clone()), m.kept(kv_ty));
-    let [qi, kr, q, k, v, sl, po] = m.entry(
-        EntryKind::Step,
-        [
-            tok(vec![r.clone(), H.into(), D.into()]),
-            tok(vec![r.clone(), D.into()]),
-            tok(vec![r.clone(), Heads.into(), HeadDim.into()]),
-            tok(vec![r.clone(), KvHeads.into(), HeadDim.into()]),
-            tok(vec![r.clone(), KvHeads.into(), HeadDim.into()]),
-            idx(Role::Slots),
-            idx(Role::Positions),
-        ],
-    );
-    let by = [&sl, &po];
-    let kr_all = kr.append(&kr_kept, by);
-    let k_all = k.append(&k_kept, by);
-    let v_all = v.append(&v_kept, by);
-    let cfg = Qsa {
-        ragged: true,
-        ..common::qsa_cfg(4, 64, 0)
-    };
-    let picked = m.qsa_rows(cfg, [&qi, &kr_all, &kn], by);
-    let out = m.attend_rows(
-        Mask::Causal,
-        1.0 / 16.0,
-        [&q, &k_all, &v_all],
-        by,
-        Some(&picked),
-    );
-    let g = m.finish([(Role::Logits, &out)]);
-
-    let base = Device::default()
-        .on(common::test_platform("cuda", "sm_121", 96 * 1024))
-        .with_compute(Compute::Bf16)
-        .pinned(Pins::all(F32_FORM).kept(BF16_FORM));
-    let sizes = [(Seqs, 1), (Context, 64), (Rows, 16)];
-    fn find_qsa(p: &tessera_lower::Plan) -> Option<&tessera_lower::Step> {
-        p.steps
-            .iter()
-            .find(|s| s.kernel.name() == "fast_qsa_dense_attend")
-    }
-
-    // Plan Rows=16 (not 32) drives g_pack and min_rows scoping.
-    let p_def = lower(&g, 0, &sizes, &base).unwrap();
-    assert_eq!(find_qsa(&p_def).unwrap().kernel.sizes()[4], 16);
-
-    for (spec, want_pack) in [
-        ("fast_qsa_dense_attend:g_pack=4,rows=16..16,chip=sm_121", 4),
-        ("fast_qsa_dense_attend:g_pack=4,rows=32..32,chip=sm_121", 16),
-        ("fast_qsa_dense_attend:g_pack=4,rows=16..16,chip=sm_89", 16),
-    ] {
-        let p = lower(&g, 0, &sizes, &common::with_knobs(&base, &[spec])).unwrap();
-        assert_eq!(find_qsa(&p).unwrap().kernel.sizes()[4], want_pack, "{spec}");
-    }
-
-    for (rows, want_hit) in [(16, false), (32, true)] {
-        let spec = format!("fast_qsa_dense_attend:min_rows=64,rows={rows}..{rows},chip=sm_121");
-        let p = lower(&g, 0, &sizes, &common::with_knobs(&base, &[&spec])).unwrap();
-        assert_eq!(find_qsa(&p).is_some(), want_hit, "{spec}");
+        assert_eq!(got[0].indices().unwrap(), want_ids);
     }
 }

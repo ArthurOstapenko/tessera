@@ -89,12 +89,14 @@ pub fn run_step(r: &mut dyn tessera_run::Run, ins: &[Tensor]) -> Tensor {
     r.run(&views).unwrap().remove(0)
 }
 
-pub fn upload_reversed_tables(runner: &mut dyn tessera_run::Run, plan: &Plan) {
+/// Uploads page tables of `plan`, in reverse order if `rev`.
+pub fn upload_tables(runner: &mut dyn tessera_run::Run, plan: &Plan, rev: bool) {
     for slot in [plan.table, plan.index_table].into_iter().flatten() {
-        let pages: Vec<u8> = (0..slot.len as u32)
-            .rev()
-            .flat_map(u32::to_le_bytes)
-            .collect();
+        let mut ids: Vec<u32> = (0..slot.len as u32).collect();
+        if rev {
+            ids.reverse();
+        }
+        let pages: Vec<u8> = ids.into_iter().flat_map(u32::to_le_bytes).collect();
         runner.held_mut().upload(slot, &pages).unwrap();
     }
 }
@@ -155,21 +157,19 @@ pub fn ragged_graph(c: RaggedCase, kept: bool, rows_cap: u64) -> Graph {
         None => (ins[1].clone(), ins[2].clone()),
     };
     let scale = (width as f32).sqrt().recip();
-    let out = if rel_win > 0 {
-        let rb = match &proj {
+    let out = if sink_mode > 0 || rel_win > 0 {
+        let rb = (rel_win > 0).then(|| match &proj {
             Some(p) => ins[6].matmul(p),
             None => ins[6].clone(),
-        };
+        });
         let sink = (sink_mode > 0).then_some(&ins[5]);
-        m.attend_rows_biased(mask, scale, [&ins[0], &k, &v], by, None, [sink, Some(&rb)])
-    } else if sink_mode > 0 {
         m.attend_rows_biased(
             mask,
             scale,
             [&ins[0], &k, &v],
             by,
             None,
-            [Some(&ins[5]), None],
+            [sink, rb.as_ref()],
         )
     } else {
         m.attend_rows(mask, scale, [&ins[0], &k, &v], by, None)
@@ -218,11 +218,6 @@ pub fn live(backend: Backend) -> Option<Settings> {
 pub fn live_platform(settings: &Settings, g: &Graph, sizes: &[(DimName, u64)]) -> Platform {
     let probe = lower(g, 0, sizes, &Device::guess(settings)).unwrap();
     open(probe, settings).unwrap().platform()
-}
-
-/// Kept-KV attention with configurable head dimension and optional sinks.
-pub fn kept_graph_sunk_dim(mask: Mask, context: u64, rows: u64, dim: u64, sunk: bool) -> Graph {
-    kept_graph_seqs(2, mask, context, rows, dim, sunk)
 }
 
 fn kept_graph_scaled(

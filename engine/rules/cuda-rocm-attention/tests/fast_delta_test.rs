@@ -227,11 +227,7 @@ fn fast_delta_wy_knob() {
         let cdev = Device::guess(&s).with_compute(Compute::Bf16);
         let d = [16usize, 16, 128, 128];
         let gk = delta_graph(2, [16, 16, 128, 128], 1, DType::F32);
-        if !low(&gk, 1, &cdev)
-            .steps
-            .iter()
-            .any(|x| x.kernel.name() == "fast_delta_rows")
-        {
+        if !common::has_step(&low(&gk, 1, &cdev), "fast_delta_rows") {
             continue;
         }
         let s8 = &[0, 0, 0, 0, 1, 1, 1, u32::MAX][..];
@@ -414,11 +410,7 @@ fn fast_delta_wy_parity() {
         let g_rf = delta_graph(1, d_bf.map(|v| v as u64), 1, DType::F32);
         let cdev_bf = cdev.clone().pinned(p_bf.clone());
         let probe = lower(&g_bf, 0, &[(Rows, 65)], &cdev_bf).unwrap();
-        if !probe
-            .steps
-            .iter()
-            .any(|x| x.kernel.name() == "fast_delta_prep")
-        {
+        if !common::has_step(&probe, "fast_delta_prep") {
             continue;
         }
         // Tail lengths 1, 9, and 17 plus kept-state decode follow-up.
@@ -477,13 +469,10 @@ fn fast_delta_multislot_selection() {
     for rows in [1u64, 4, 8, 16, 32, 64] {
         let plan = lower(&g, 0, &[(Rows, rows)], &dev).expect("lower");
         let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+        let fast = names.contains(&"fast_delta_rows") || names.contains(&"fast_delta_rec");
         assert!(
-            names.contains(&"fast_delta_rows") || names.contains(&"fast_delta_rec"),
-            "rows={rows}: expected fast_delta kernel on GB10 8-slot, got {names:?}"
-        );
-        assert!(
-            !names.contains(&"delta_rows"),
-            "rows={rows}: unexpected delta_rows fallback on GB10 8-slot: {names:?}"
+            fast && !names.contains(&"delta_rows"),
+            "rows={rows}: {names:?}"
         );
     }
 }
