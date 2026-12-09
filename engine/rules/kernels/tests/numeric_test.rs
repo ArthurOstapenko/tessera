@@ -2,26 +2,22 @@
 
 use tessera_codegen::Dialect;
 use tessera_graph::DimName::{Rows, Vocab};
-use tessera_graph::{DType, Dim, EntryKind, Graph, Port, Role, TensorType};
+use tessera_graph::{Dim, EntryKind, Graph, Role};
 use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_lower::form::{BF16_FORM, Pins};
 use tessera_lower::{Device, lower};
 use tessera_rule_cases::testing::{gap, names};
 use tessera_run_device::testing::host;
-use tessera_testkit::graphs::{Bias, Gate, Gates, Out, Rms, Route, resid_gate, route};
+use tessera_testkit::graphs::{Bias, Gate, Gates, Out, Rms, Route, floats, resid_gate, route};
 use tessera_testkit::{Noise, fill, weights};
 use tessera_trace::Model;
 
-fn rows_width_graph(dtype: DType, width: u64, reduce: bool) -> Graph {
+tessera_rule_cases::cases_test!(kernels_cases_match, ["argmax"]);
+
+fn rows_width_graph(width: u64, reduce: bool) -> Graph {
     let m = Model::new(vec![Dim::bounded(Rows, 16), Dim::fixed(Vocab, width)]);
-    let [x] = m.entry(
-        EntryKind::Step,
-        [Port {
-            role: Role::Logits,
-            ty: TensorType::new([Rows, Vocab], dtype),
-        }],
-    );
+    let [x] = m.entry(EntryKind::Step, [floats([Rows, Vocab])]);
     let out = if reduce { x.unit_sum() } else { x.softmax() };
     m.finish([(Role::Logits, &out)])
 }
@@ -42,7 +38,7 @@ fn stress_rows(rows: usize, width: usize) -> Vec<f32> {
 #[test]
 fn unit_sum_edges() {
     for width in [7u64, 64, 601] {
-        let g = rows_width_graph(DType::F32, width, true);
+        let g = rows_width_graph(width, true);
         let rows = 4usize;
         let inp = Tensor::f32(
             vec![rows, width as usize],
@@ -60,7 +56,7 @@ fn unit_sum_edges() {
 #[test]
 fn softmax_edges() {
     for width in [37u64, 512] {
-        let g = rows_width_graph(DType::F32, width, false);
+        let g = rows_width_graph(width, false);
         let rows = 9usize;
         let mut data = stress_rows(rows - 1, width as usize);
         data.extend((0..width as usize).map(|c| if c == 0 { 88.0 } else { -88.0 }));
@@ -116,69 +112,25 @@ fn gate_chain_parity() {
 }
 
 #[test]
-fn router_parity() {
-    let specs = [
-        Route {
-            width: 37,
-            top_k: 5,
-            max_rows: 16,
-            bf16: false,
-            bias: Bias::Weight,
-            gates: Gates::Sum,
-            scale: 1.0,
-        },
-        Route {
-            width: 64,
-            top_k: 8,
-            max_rows: 16,
-            bf16: false,
-            bias: Bias::None,
-            gates: Gates::Softmax,
-            scale: 2.5,
-        },
-        Route {
-            width: 128,
-            top_k: 4,
-            max_rows: 16,
-            bf16: false,
-            bias: Bias::Input,
-            gates: Gates::Picked,
-            scale: 1.0,
-        },
-    ];
-    for spec in specs {
-        let g = route(&spec);
-        let mut noise = Noise(3);
-        let wts = weights(&g, &mut noise);
-        let sizes = [(Rows, 6u64)];
-        let ins: Vec<Tensor> = g.entries[0]
-            .inputs
-            .iter()
-            .map(|p| fill(&g, &p.ty, &sizes, &mut noise).unwrap())
-            .collect();
-        let want = run(&g, &wts, 0, &ins).unwrap();
-        let plan = lower(&g, 0, &sizes, &Device::guess(&host())).unwrap();
-        assert!(names(&plan).contains(&"top_k"), "router lost top_k");
-        let tol = if spec.bf16 { 5e-2 } else { 1e-4 };
-        let diff = gap(plan, &host(), &wts, &ins, &want);
-        assert!(diff < tol, "router {spec:?} off by {diff:e}");
-    }
-}
-
-#[test]
 fn opencl_text_renders() {
-    let gate = resid_gate(&gate_spec(1000));
-    let mut noise = Noise(9);
-    let _ = weights(&gate, &mut noise);
+    let spec = Route {
+        width: 256,
+        top_k: 8,
+        max_rows: 16,
+        bf16: false,
+        bias: Bias::Weight,
+        gates: Gates::Sum,
+        scale: 1.0,
+    };
     let graphs = [
-        (rows_width_graph(DType::F32, 601, true), vec![(Rows, 4u64)]),
-        (rows_width_graph(DType::F32, 512, false), vec![(Rows, 4u64)]),
-        (route(&specs_all()[0]), vec![(Rows, 4u64)]),
-        (gate, vec![(Rows, 4u64)]),
+        rows_width_graph(601, true),
+        rows_width_graph(512, false),
+        route(&spec),
+        resid_gate(&gate_spec(1000)),
     ];
     let dev = Device::guess(&host()).pinned(Pins::all(BF16_FORM));
-    for (g, sizes) in graphs {
-        let plan = lower(&g, 0, &sizes, &dev).unwrap();
+    for g in graphs {
+        let plan = lower(&g, 0, &[(Rows, 4)], &dev).unwrap();
         for step in &plan.steps {
             let tessera_lower::Source::Made(body) = step.kernel.source() else {
                 continue;
@@ -202,16 +154,4 @@ fn opencl_text_renders() {
             );
         }
     }
-}
-
-fn specs_all() -> [Route; 1] {
-    [Route {
-        width: 256,
-        top_k: 8,
-        max_rows: 16,
-        bf16: false,
-        bias: Bias::Weight,
-        gates: Gates::Sum,
-        scale: 1.0,
-    }]
 }

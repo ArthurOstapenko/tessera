@@ -51,6 +51,10 @@ fn gap(g: &Graph, inputs: &[Tensor], device: &Device, settings: &Settings) -> f3
     worst
 }
 
+fn port(role: Role, ty: tessera_graph::TensorType) -> tessera_trace::Port {
+    tessera_trace::Port { role, ty }
+}
+
 /// The rules this crate registers.
 fn ours() -> Vec<&'static tessera_lower::Rule> {
     let ours = rules().into_iter();
@@ -255,20 +259,12 @@ fn limits_bar_kernels() {
 #[test]
 fn cast_wide_narrow_match() {
     use tessera_graph::DimName::Hidden;
-    use tessera_graph::TensorType;
     use tessera_lower::form::{FP8_FORM, Load};
-    use tessera_trace::{Act, Port};
     let forms: [(&'static dyn Load, f32); 3] =
         [(F32_FORM, 1e-5), (BF16_FORM, 2.0), (FP8_FORM, 4.0)];
     for width in [8u64, 5u64] {
         let m = Model::new(vec![Dim::bounded(Rows, 4), Dim::fixed(Hidden, width)]);
-        let [x] = m.entry(
-            EntryKind::Forward,
-            [Port {
-                role: Role::Logits,
-                ty: TensorType::new([Rows, Hidden], DType::F32),
-            }],
-        );
+        let [x] = m.entry(EntryKind::Forward, [floats([Rows, Hidden])]);
         let g_u32 = m.finish([(Role::Tokens, &x.act(Act::Relu).cast(DType::U32))]);
         let vals: Vec<f32> = (0..3 * width as usize)
             .map(|i| match i % 4 {
@@ -279,13 +275,7 @@ fn cast_wide_narrow_match() {
         let inp_f = Tensor::f32(vec![3, width as usize], vals);
         let want_u = run(&g_u32, &[], 0, std::slice::from_ref(&inp_f)).unwrap();
         let m2 = Model::new(vec![Dim::bounded(Rows, 4), Dim::fixed(Hidden, width)]);
-        let [u] = m2.entry(
-            EntryKind::Forward,
-            [Port {
-                role: Role::Tokens,
-                ty: TensorType::new([Rows, Hidden], DType::U32),
-            }],
-        );
+        let [u] = m2.entry(EntryKind::Forward, [ids([Rows, Hidden])]);
         let g_f32 = m2.finish([(Role::Logits, &u.cast(DType::F32))]);
         let inp_u = Tensor::u32(
             vec![3, width as usize],
@@ -334,7 +324,6 @@ fn wide_kept_join_matches() {
     use tessera_interp::{Store, run_kept};
     use tessera_lower::form::{FP8_FORM, Load};
     use tessera_lower::kept::{self, Layout};
-    use tessera_trace::Port;
     let right_dim = tessera_graph::DimName::named("Right");
     let build = |left: u64, right: u64, both: bool| {
         let m = Model::new(vec![
@@ -355,22 +344,10 @@ fn wide_kept_join_matches() {
         let [a_in, b_in, slots, pos] = m.entry(
             EntryKind::Step,
             [
-                Port {
-                    role: Role::Tokens,
-                    ty: TensorType::new([Rows, HeadDim], DType::F32),
-                },
-                Port {
-                    role: Role::Tokens,
-                    ty: b_ty,
-                },
-                Port {
-                    role: Role::Slots,
-                    ty: TensorType::new([Rows], DType::U32),
-                },
-                Port {
-                    role: Role::Positions,
-                    ty: TensorType::new([Rows], DType::U32),
-                },
+                port(Role::Tokens, TensorType::new([Rows, HeadDim], DType::F32)),
+                port(Role::Tokens, b_ty),
+                port(Role::Slots, TensorType::new([Rows], DType::U32)),
+                port(Role::Positions, TensorType::new([Rows], DType::U32)),
             ],
         );
         let ka = m.kept(TensorType::new([Seqs, Context, HeadDim], DType::F32));
@@ -451,65 +428,40 @@ fn stage_rules() {
 #[test]
 fn wide_strided_narrow_forms() {
     use tessera_graph::DimName::Hidden;
-    use tessera_graph::TensorType;
-    use tessera_lower::Pins;
-    use tessera_lower::form::{BF16_FORM, F32_FORM};
-    use tessera_trace::{Act, Port};
     let m = Model::new(vec![Dim::bounded(Rows, 8), Dim::fixed(Hidden, 16)]);
-    let port = Port {
-        role: Role::Logits,
-        ty: TensorType::new([Rows, Hidden], DType::F32),
-    };
-    let [x] = m.entry(EntryKind::Forward, [port]);
+    let [x] = m.entry(EntryKind::Forward, [floats([Rows, Hidden])]);
     let sliced = x.act(Act::Silu).slice(1, 4, 8);
     let g = m.finish([(Role::Logits, &sliced)]);
-    let dev = Device::default().pinned(
-        Pins::all(BF16_FORM)
-            .activations(BF16_FORM)
-            .outputs(F32_FORM),
-    );
-    let plan = lower(&g, 0, &[(Rows, 4)], &dev).unwrap();
-    let strided = plan.steps.iter().find(|s| s.rule == "view").unwrap();
-    let tessera_lower::Source::Made(body) = strided.kernel.source() else {
-        panic!("expected Made source")
-    };
-    assert_eq!(body.entry, "plan_strided_x4_bf16_f32");
-    // Same-form narrow bf16->bf16 also uses vectorized x4.
-    let dev_same = Device::default().pinned(
-        Pins::all(BF16_FORM)
-            .activations(BF16_FORM)
-            .outputs(BF16_FORM),
-    );
-    let plan_same = lower(&g, 0, &[(Rows, 4)], &dev_same).unwrap();
-    let strided_same = plan_same.steps.iter().find(|s| s.rule == "view").unwrap();
-    let tessera_lower::Source::Made(body_same) = strided_same.kernel.source() else {
-        panic!("expected Made source")
-    };
-    assert_eq!(body_same.entry, "plan_strided_x4_bf16_bf16");
     let mut noise = Noise(7);
     let inp = fill(&g, &g.entries[0].inputs[0].ty, &[(Rows, 4)], &mut noise).unwrap();
     let want = run(&g, &[], 0, std::slice::from_ref(&inp)).unwrap();
-    for settings in runs() {
-        let diff = testing::gap(plan.clone(), &settings, &[], from_ref(&inp), &want);
-        assert!(diff < 2e-2, "diff={diff:e}");
+    // Bf16 reads take the x4 copy for each output form.
+    for (out, entry) in [
+        (F32_FORM, "plan_strided_x4_bf16_f32"),
+        (BF16_FORM, "plan_strided_x4_bf16_bf16"),
+    ] {
+        let pins = Pins::all(BF16_FORM).activations(BF16_FORM).outputs(out);
+        let plan = lower(&g, 0, &[(Rows, 4)], &Device::default().pinned(pins)).unwrap();
+        let strided = plan.steps.iter().find(|s| s.rule == "view").unwrap();
+        let tessera_lower::Source::Made(body) = strided.kernel.source() else {
+            panic!("expected Made source")
+        };
+        assert_eq!(body.entry, entry);
+        if out.name() == "f32" {
+            for settings in runs() {
+                let diff = testing::gap(plan.clone(), &settings, &[], from_ref(&inp), &want);
+                assert!(diff < 2e-2, "diff={diff:e}");
+            }
+        }
     }
 }
 
 #[test]
 fn tiled_strided_unaligned() {
     use tessera_graph::DimName::Hidden;
-    use tessera_graph::TensorType;
-    use tessera_trace::Port;
     let slice_entry = |full: u64, start: u64, width: u64, rows: u64| {
         let m = Model::new(vec![Dim::bounded(Rows, 16), Dim::fixed(Hidden, full)]);
-        let ty = TensorType::new([Rows, Hidden], DType::F32);
-        let [x] = m.entry(
-            EntryKind::Forward,
-            [Port {
-                role: Role::Logits,
-                ty,
-            }],
-        );
+        let [x] = m.entry(EntryKind::Forward, [floats([Rows, Hidden])]);
         let y = x.slice(1, start, width);
         let g = m.finish([(Role::Logits, &y)]);
         let plan = lower(&g, 0, &[(Rows, rows)], &Device::default()).unwrap();
@@ -582,7 +534,6 @@ fn kernel_launch_knobs() {
 #[test]
 fn gelu_and_mrope() {
     use tessera_graph::{Shape, TensorType};
-    use tessera_trace::Port;
     let mut noise = Noise(19);
     let cases = [
         (72u64, 2u64, 10_000.0f32, [18u32, 18, 0], false),
@@ -601,14 +552,12 @@ fn gelu_and_mrope() {
             Dim::fixed(HeadDim, width),
         ]);
         let qw: QkW = declare(&m);
-        let xport = Port {
-            role: Role::Tokens,
-            ty: TensorType::new([Rows, Heads, HeadDim], DType::F32),
-        };
-        let cport = Port {
-            role: Role::Positions,
-            ty: TensorType::new(Shape(vec![Rows.into(), axes.into()]), DType::U32),
-        };
+        let xport = port(
+            Role::Tokens,
+            TensorType::new([Rows, Heads, HeadDim], DType::F32),
+        );
+        let cport_ty = TensorType::new(Shape(vec![Rows.into(), axes.into()]), DType::U32);
+        let cport = port(Role::Positions, cport_ty);
         let [x, coords] = m.entry(EntryKind::Forward, [xport, cport]);
         let out =
             x.act(Act::Gelu)
@@ -628,25 +577,19 @@ fn gelu_and_mrope() {
             (0..width as usize).map(|_| 0.5 + noise.draw()).collect(),
         );
         let weights = [w_val];
-        let want = run(&g, &weights, 0, &[x_val.clone(), c_val.clone()]).unwrap();
-        let views = [x_val.view(), c_val.view()];
+        let inputs = [x_val, c_val];
+        let want = run(&g, &weights, 0, &inputs).unwrap();
+        let want_norm = if width == 128 {
+            "norm_rope4"
+        } else {
+            "norm_rope"
+        };
         for settings in runs() {
             let device = Device::guess(&settings);
             let plan = lower(&g, 0, &[(Rows, rows as u64)], &device).unwrap();
-            let want_norm = if width == 128 {
-                "norm_rope4"
-            } else {
-                "norm_rope"
-            };
-            assert!(
-                names(&plan).contains(&want_norm),
-                "expected fused {want_norm} in {:?}",
-                names(&plan)
-            );
-            let mut runner = open(plan, &settings).unwrap();
-            runner.load(0, weights[0].view()).unwrap();
-            let got = runner.run(&views).unwrap();
-            let off = max_abs_diff(got[0].floats().unwrap(), want[0].floats().unwrap());
+            let ns = names(&plan);
+            assert!(ns.contains(&want_norm), "expected {want_norm} in {ns:?}");
+            let off = testing::gap(plan, &settings, &weights, &inputs, &want);
             assert!(
                 off < 1e-4,
                 "w={width} interleaved={interleaved} {:?}: {off:e}",
@@ -706,7 +649,7 @@ fn fused_layer_norm() {
 #[test]
 fn fused_slice_ln() {
     use tessera_graph::DimName::Hidden;
-    use tessera_trace::{DType, DimExpr, Norm, Port, Shape, TensorType, Vector, Weights, declare};
+    use tessera_trace::{DType, DimExpr, Norm, Shape, TensorType, Vector, Weights, declare};
     #[derive(Weights)]
     struct W {
         #[shape(Hidden)]
@@ -728,14 +671,11 @@ fn fused_slice_ln() {
     let [qkv, rot, res, raw] = m.entry(
         EntryKind::Forward,
         [
-            Port {
-                role: Role::Tokens,
-                ty: TensorType::new([Rows, qkv_dim], DType::F32),
-            },
-            Port {
-                role: Role::Positions,
-                ty: TensorType::new(Shape(vec![Rows.into(), 2u64.into()]), DType::U32),
-            },
+            port(Role::Tokens, TensorType::new([Rows, qkv_dim], DType::F32)),
+            port(
+                Role::Positions,
+                TensorType::new(Shape(vec![Rows.into(), 2u64.into()]), DType::U32),
+            ),
             floats([Rows, Hidden]),
             floats([Rows, Hidden]),
         ],
@@ -766,14 +706,8 @@ fn fused_slice_ln() {
         Tensor::f32(vec![144], (0..144).map(|_| 0.5 + noise.draw()).collect()),
         noise.tensor(vec![144]),
     ];
-    let want = run(
-        &g,
-        &ws,
-        0,
-        &[qkv_v.clone(), rot_v.clone(), res_v.clone(), raw_v.clone()],
-    )
-    .unwrap();
-    let views = [qkv_v.view(), rot_v.view(), res_v.view(), raw_v.view()];
+    let inputs = [qkv_v, rot_v, res_v, raw_v];
+    let want = run(&g, &ws, 0, &inputs).unwrap();
     for settings in runs() {
         let device = Device::guess(&settings);
         let plan = lower(&g, 0, &[(Rows, rows as u64)], &device).unwrap();
@@ -790,15 +724,8 @@ fn fused_slice_ln() {
             !ns.contains(&"strided_x4"),
             "strided_x4 should be fused in {ns:?}"
         );
-        let mut runner = open(plan, &settings).unwrap();
-        for (i, t) in ws.iter().enumerate() {
-            runner.load(i as u32, t.view()).unwrap();
-        }
-        let got = runner.run(&views).unwrap();
-        for idx in 0..3 {
-            let off = max_abs_diff(got[idx].floats().unwrap(), want[idx].floats().unwrap());
-            assert!(off < 1e-4, "out {idx} {:?}: {off:e}", settings.backend);
-        }
+        let off = testing::gap(plan, &settings, &ws, &inputs, &want);
+        assert!(off < 1e-4, "{:?}: {off:e}", settings.backend);
     }
 }
 
@@ -809,16 +736,21 @@ fn clip_rows(width: u64) -> Graph {
     m.finish([(Role::Logits, &x.l2_clip(1.0, 1e-3))])
 }
 
-#[test]
-fn lane_clip_is_picked() {
-    // The chip table prices both kernels.
+/// The host, on an apple9 chip called `name`.
+fn apple9(name: &str) -> Device {
     let metal = Platform {
         backend: "metal".into(),
         arch: "apple9".into(),
-        name: "Apple M3 Pro".into(),
+        name: name.into(),
         ..Platform::assumed(Limits::assumed())
     };
-    let device = Device::guess(&host()).on(metal);
+    Device::guess(&host()).on(metal)
+}
+
+#[test]
+fn lane_clip_is_picked() {
+    // The chip table prices both kernels.
+    let device = apple9("Apple M3 Pro");
     let shapes = [
         (8, 128),
         (24, 128),
@@ -861,22 +793,11 @@ fn lane_clip_matches() {
 #[test]
 fn join_bounds() {
     use tessera_graph::DimName::Hidden;
-    use tessera_graph::TensorType;
     use tessera_lower::Shape;
-    use tessera_trace::Port;
-    let metal = Platform {
-        backend: "metal".into(),
-        arch: "apple9".into(),
-        name: "Apple M4 Pro".into(),
-        ..Platform::assumed(Limits::assumed())
-    };
-    let dev = Device::guess(&host()).on(metal);
+    let dev = apple9("Apple M4 Pro");
     let build = |rows: u64, width: u64| {
         let m = Model::new(vec![Dim::bounded(Rows, rows), Dim::fixed(Hidden, width)]);
-        let port = || Port {
-            role: Role::Logits,
-            ty: TensorType::new([Rows, Hidden], DType::F32),
-        };
+        let port = || floats([Rows, Hidden]);
         let [x, y] = m.entry(EntryKind::Forward, [port(), port()]);
         m.finish([(Role::Logits, &x.concat(&y))])
     };

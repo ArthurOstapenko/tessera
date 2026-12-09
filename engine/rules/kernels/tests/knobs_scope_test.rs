@@ -161,23 +161,18 @@ fn stage_knobs_scoped() {
         let [x] = m.entry(EntryKind::Forward, [floats([Seqs, Rows, Hidden])]);
         m.finish([(Role::Logits, &x.center())])
     };
-    let key = |spec: Option<&str>| {
-        let plan = lower(&sum_g, 0, &SIZES, &gpu_dev(Some("lane_sum"), spec)).unwrap();
-        plan.steps
-            .iter()
-            .find(|s| s.rule == "lane_sum")
-            .unwrap()
-            .kernel
-            .load_key()
-            .unwrap()
-    };
-    let base = key(None);
-    assert_ne!(key(Some("lane_sum:ahead=2,rows=3..3,chip=sm_120")), base);
-    assert_eq!(key(Some("lane_sum:ahead=2,rows=6..6,chip=sm_120")), base);
-    assert_eq!(key(Some("lane_sum:ahead=2,rows=3..3,chip=sm_90")), base);
-    // A 64-wide row is one partial trip.
     let plan = lower(&sum_g, 0, &SIZES, &gpu_dev(Some("lane_sum"), None)).unwrap();
     let step = plan.steps.iter().find(|s| s.rule == "lane_sum").unwrap();
+    let key = |p: &Plan| {
+        let step = p.steps.iter().find(|s| s.rule == "lane_sum").unwrap();
+        step.kernel.load_key().unwrap()
+    };
+    let base = key(&plan);
+    let ahead = "lane_sum:ahead=2";
+    check_scope(&sum_g, Some("lane_sum"), ahead, false, true, |p| {
+        key(p) != base
+    });
+    // A 64-wide row is one partial trip.
     assert_eq!(step.kernel.load(32).unwrap().trips, 1.0);
 }
 

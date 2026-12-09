@@ -25,10 +25,7 @@ fn embed_graph(vocab: u64, width: u64, rows: Dim) -> Graph {
         Dim::fixed(Hidden, width),
         rows,
     ]);
-    let [ids] = m.entry(
-        EntryKind::Forward,
-        [port(Role::Tokens, TensorType::new([Rows], DType::U32))],
-    );
+    let [ids] = m.entry(EntryKind::Forward, [tessera_testkit::graphs::ids([Rows])]);
     let seg = [tessera_graph::PathSeg::Field("embed".into())];
     let table = m.weight(&seg, TensorType::new([Vocab, Hidden], DType::F32));
     m.finish([(Role::Logits, &table.gather(&ids))])

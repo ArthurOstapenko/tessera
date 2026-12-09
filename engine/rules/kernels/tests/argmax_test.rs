@@ -39,12 +39,10 @@ fn check_parity(rows: usize, width: usize, k: usize, data: Vec<f32>, want_kernel
         let plan = lower(&g, 0, &sizes, &device).unwrap();
         assert_eq!(plan.steps.len(), 1);
         assert_eq!(plan.steps[0].kernel.name(), want_kernel);
-        let mut runner = open(plan, &settings).unwrap();
-        let got = runner.run(&[input.view()]).unwrap().remove(0);
+        let diff = gap(plan, &settings, &[], std::slice::from_ref(&input), &want);
         assert_eq!(
-            got.indices().unwrap(),
-            want[0].indices().unwrap(),
-            "rows={rows} width={width} k={k} backend={:?}",
+            diff, 0.0,
+            "rows={rows} width={width} k={k} {:?}",
             settings.backend
         );
     }
@@ -169,15 +167,10 @@ fn radix_plan_and_split() {
     let work = plan.steps[0].kernel.work(2048);
     assert!(work < 2_000_000.0, "expected O(N) work, got {work}");
     // All backends including WGSL render cleanly.
+    let wide = [(Rows, 1), (Context, 16_384)];
     for k in [2048u64, 4096, 8192] {
         let g = top_k_graph(1, 16_384, k, false);
-        let plan = lower(
-            &g,
-            0,
-            &[(Rows, 1), (Context, 16_384)],
-            &Device::guess(&host()),
-        )
-        .unwrap();
+        let plan = lower(&g, 0, &wide, &Device::guess(&host())).unwrap();
         let Source::Made(body) = plan.steps[0].kernel.source() else {
             panic!("expected codegen body");
         };
@@ -193,13 +186,7 @@ fn radix_plan_and_split() {
         ..Limits::assumed()
     });
     let g8 = top_k_graph(1, 16_384, 8192, false);
-    let p8 = lower(
-        &g8,
-        0,
-        &[(Rows, 1), (Context, 16_384)],
-        &Device::default().on(small),
-    )
-    .unwrap();
+    let p8 = lower(&g8, 0, &wide, &Device::default().on(small)).unwrap();
     assert_eq!(p8.steps[0].kernel.name(), "top_k");
     // Split rank exercises nonzero `first` and `whole > width`.
     let gs = top_k_graph(2, 256, 128, true);
@@ -252,11 +239,11 @@ fn radix_indexed_attention() {
 
 #[test]
 fn take_narrow_parity() {
+    use tessera_graph::Act;
     use tessera_graph::DimName::Hidden;
-    use tessera_graph::{Act, DType, TensorType};
     use tessera_lower::Pins;
     use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, Load as Stored};
-    use tessera_trace::Port;
+    use tessera_testkit::graphs::ids;
 
     let cases: [(usize, usize, &'static dyn Stored, &'static dyn Stored, f32); 6] = [
         (64, 8, F32_FORM, F32_FORM, 1e-5),
@@ -272,15 +259,8 @@ fn take_narrow_parity() {
             Dim::fixed(Hidden, width as u64),
             Dim::fixed(TopK, picks as u64),
         ]);
-        let p_x = Port {
-            role: Role::Logits,
-            ty: TensorType::new([Rows, Hidden], DType::F32),
-        };
-        let p_ids = Port {
-            role: Role::Tokens,
-            ty: TensorType::new([Rows, TopK], DType::U32),
-        };
-        let [x_in, ids_in] = m.entry(EntryKind::Forward, [p_x, p_ids]);
+        let ports = [floats([Rows, Hidden]), ids([Rows, TopK])];
+        let [x_in, ids_in] = m.entry(EntryKind::Forward, ports);
         let g = m.finish([(Role::Logits, &x_in.act(Act::Silu).take(&ids_in))]);
         let rows = 4usize;
         let sizes = [(Rows, rows as u64)];
@@ -343,14 +323,8 @@ fn peaks_chunk_parity() {
             let _ = body.text().render(Dialect::Cuda);
             let _ = body.text().render(Dialect::Metal);
             body.wgsl().expect("peaks_chunk wgsl renders");
-            let mut runner = open(plan, &settings).unwrap();
-            let got = runner.run(&[input.view()]).unwrap().remove(0);
-            assert_eq!(
-                got.indices().unwrap(),
-                want[0].indices().unwrap(),
-                "width={width} k={k} backend={:?}",
-                settings.backend
-            );
+            let diff = gap(plan, &settings, &[], std::slice::from_ref(&input), &want);
+            assert_eq!(diff, 0.0, "width={width} k={k} {:?}", settings.backend);
         }
     }
 }

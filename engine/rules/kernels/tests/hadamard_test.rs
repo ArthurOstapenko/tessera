@@ -49,24 +49,3 @@ fn hadamard_narrow_matches_cpu() {
         }
     }
 }
-
-#[test]
-fn hadamard_fp8_input_lowers() {
-    let m = Model::new(vec![Dim::bounded(Rows, 8), Dim::fixed(Hidden, 256)]);
-    let [x] = m.entry(
-        EntryKind::Forward,
-        [Port {
-            role: Role::Tokens,
-            ty: TensorType::new([Rows, Hidden], DType::F32),
-        }],
-    );
-    // Pin internal tensor to fp8 so hadamard reads fp8.
-    let mid = x.scale(1.0);
-    let out = mid.hadamard(128);
-    let g = m.finish([(Role::Logits, &out)]);
-    let pins = Pins::default().activations(FP8_FORM);
-    let dev = Device::default().pinned(pins);
-    let plan = lower(&g, 0, &[(Rows, 2)], &dev).unwrap();
-    let names = names(&plan);
-    assert!(names.contains(&"hadamard"), "{names:?}");
-}

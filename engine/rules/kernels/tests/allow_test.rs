@@ -40,13 +40,33 @@ fn allow_graph(vocab: u64, words: u64, edit_words: u64) -> Graph {
     m.finish([(Role::Logits, &out)])
 }
 
-fn check_logits(got: &[f32], want: &[f32], tol: f32, label: &str) {
-    assert_eq!(got.len(), want.len());
-    for (i, (&g, &w)) in got.iter().zip(want).enumerate() {
-        if w.is_infinite() {
-            assert_eq!(g, w, "{label} [{i}]: got={g} want={w}");
-        } else {
-            assert!((g - w).abs() < tol, "{label} [{i}]: got={g} want={w}");
+/// Each form picks `kernel` and matches. GPU plans skip `widen`.
+fn check_forms(g: &Graph, rows: u64, kernel: &str, inputs: &[Tensor], label: &str) {
+    let want = run(g, &[], 0, inputs).unwrap();
+    let want = want[0].floats().unwrap();
+    let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
+    let forms: [(&'static dyn Stored, f32); 2] = [(F32_FORM, 1e-5), (BF16_FORM, 2e-2)];
+    for settings in runs() {
+        for (form, tol) in forms {
+            let dev = Device::guess(&settings).pinned(Pins::default().activations(form));
+            let plan = lower(g, 0, &[(Rows, rows)], &dev).unwrap();
+            let names = names(&plan);
+            assert!(names.contains(&kernel), "{names:?}");
+            if settings.gpu().is_some() {
+                assert!(!names.contains(&"widen"), "{form:?}: {names:?}");
+            }
+            let mut runner = open(plan, &settings).unwrap();
+            let got = runner.run(&views).unwrap();
+            let got = got[0].floats().unwrap();
+            assert_eq!(got.len(), want.len());
+            let label = format!("{label} {} {:?}", form.name(), settings.backend);
+            for (i, (&g, &w)) in got.iter().zip(want).enumerate() {
+                if w.is_infinite() {
+                    assert_eq!(g, w, "{label} [{i}]: got={g} want={w}");
+                } else {
+                    assert!((g - w).abs() < tol, "{label} [{i}]: got={g} want={w}");
+                }
+            }
         }
     }
 }
@@ -54,7 +74,6 @@ fn check_logits(got: &[f32], want: &[f32], tol: f32, label: &str) {
 #[test]
 fn allow_mask_parity() {
     let mut noise = Noise(149);
-    let forms: [(&'static dyn Stored, f32); 2] = [(F32_FORM, 1e-5), (BF16_FORM, 2e-2)];
     for &(vocab, with_edits) in &[(64u64, false), (67u64, false), (64u64, true)] {
         let words = (vocab as usize).div_ceil(32);
         let edit_words = if with_edits { 6 } else { 0 };
@@ -79,23 +98,8 @@ fn allow_mask_parity() {
             }
         }
         let bits = Tensor::u32(vec![rows, stride], mask);
-        let want = run(&g, &[], 0, &[x.clone(), bits.clone()]).unwrap();
-        let want = want[0].floats().unwrap();
-        for settings in runs() {
-            for (form, tol) in forms {
-                let dev = Device::guess(&settings).pinned(Pins::default().activations(form));
-                let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
-                let names = names(&plan);
-                assert!(names.contains(&"allow"), "{names:?}");
-                if settings.gpu().is_some() {
-                    assert!(!names.contains(&"widen"), "{form:?}: {names:?}");
-                }
-                let mut runner = open(plan, &settings).unwrap();
-                let got = runner.run(&[x.view(), bits.view()]).unwrap();
-                let label = format!("v={vocab} ed={with_edits} {}", form.name());
-                check_logits(got[0].floats().unwrap(), want, tol, &label);
-            }
-        }
+        let label = format!("v={vocab} ed={with_edits}");
+        check_forms(&g, rows as u64, "allow", &[x, bits], &label);
     }
 }
 
@@ -134,34 +138,11 @@ fn causal_graph(heads: u64, rows: u64, width: u64) -> Graph {
 #[test]
 fn mask_wide_narrow_parity() {
     let mut noise = Noise(91);
-    let kinds = [Mask::Causal, Mask::Back(5), Mask::Within(3)];
-    let forms: [(&'static dyn Stored, f32); 2] = [(F32_FORM, 1e-5), (BF16_FORM, 2e-2)];
     for &keys in &[16u64, 19u64] {
-        for kind in kinds {
+        for kind in [Mask::Causal, Mask::Back(5), Mask::Within(3)] {
             let g = mask_graph(2, 6, keys, kind);
             let x = noise.tensor(vec![2, 6, keys as usize]);
-            let want = run(&g, &[], 0, std::slice::from_ref(&x)).unwrap();
-            let want = want[0].floats().unwrap();
-            for settings in runs() {
-                for (form, tol) in forms {
-                    let pins = Pins::default().activations(form);
-                    let dev = Device::guess(&settings).pinned(pins);
-                    let plan = lower(&g, 0, &[(Rows, 6)], &dev).unwrap();
-                    let names = names(&plan);
-                    assert!(names.contains(&"mask"), "{names:?}");
-                    if settings.gpu().is_some() {
-                        assert!(!names.contains(&"widen"), "{form:?}: {names:?}");
-                    }
-                    let mut runner = open(plan, &settings).unwrap();
-                    let got = runner.run(&[x.view()]).unwrap();
-                    let label = format!(
-                        "mask keys={keys} {kind:?} {} {:?}",
-                        form.name(),
-                        settings.backend
-                    );
-                    check_logits(got[0].floats().unwrap(), want, tol, &label);
-                }
-            }
+            check_forms(&g, 6, "mask", &[x], &format!("mask keys={keys} {kind:?}"));
         }
     }
 }
@@ -169,32 +150,10 @@ fn mask_wide_narrow_parity() {
 #[test]
 fn causal_wide_narrow_parity() {
     let mut noise = Noise(103);
-    let forms: [(&'static dyn Stored, f32); 2] = [(F32_FORM, 1e-5), (BF16_FORM, 2e-2)];
     for &width in &[24u64, 21u64] {
         let g = causal_graph(3, 5, width);
         let x = noise.tensor(vec![5, 3, width as usize]);
         let pos = Tensor::u32(vec![5], vec![0, 3, 7, 15, width as u32]);
-        let want = run(&g, &[], 0, &[x.clone(), pos.clone()]).unwrap();
-        let want = want[0].floats().unwrap();
-        for settings in runs() {
-            for (form, tol) in forms {
-                let pins = Pins::default().activations(form);
-                let dev = Device::guess(&settings).pinned(pins);
-                let plan = lower(&g, 0, &[(Rows, 5)], &dev).unwrap();
-                let names = names(&plan);
-                assert!(names.contains(&"causal"), "{names:?}");
-                if settings.gpu().is_some() {
-                    assert!(!names.contains(&"widen"), "{form:?}: {names:?}");
-                }
-                let mut runner = open(plan, &settings).unwrap();
-                let got = runner.run(&[x.view(), pos.view()]).unwrap();
-                let label = format!(
-                    "causal width={width} {} {:?}",
-                    form.name(),
-                    settings.backend
-                );
-                check_logits(got[0].floats().unwrap(), want, tol, &label);
-            }
-        }
+        check_forms(&g, 5, "causal", &[x, pos], &format!("causal width={width}"));
     }
 }

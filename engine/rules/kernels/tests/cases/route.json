@@ -1,0 +1,47 @@
+[
+  {
+    "name": "host_route_input_picked",
+    "graph": {"route": {"width": 128, "top_k": 4, "max_rows": 16, "bf16": false, "bias": "input", "gates": "picked", "scale": 1.0}},
+    "sizes": {"Rows": 6},
+    "platform": "host",
+    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"kernel": "top_k"},
+    "tol": {"abs": 0.0001, "peak": 0.0}
+  },
+  {
+    "name": "host_route_none_softmax",
+    "graph": {"route": {"width": 64, "top_k": 8, "max_rows": 16, "bf16": false, "bias": "none", "gates": "softmax", "scale": 2.5}},
+    "sizes": {"Rows": 6},
+    "platform": "host",
+    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"kernel": "top_k"},
+    "tol": {"abs": 0.0001, "peak": 0.0}
+  },
+  {
+    "name": "host_route_weight_sum",
+    "graph": {"route": {"width": 37, "top_k": 5, "max_rows": 16, "bf16": false, "bias": "weight", "gates": "sum", "scale": 1.0}},
+    "sizes": {"Rows": 6},
+    "platform": "host",
+    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"kernel": "top_k"},
+    "tol": {"abs": 0.0001, "peak": 0.0}
+  }
+]
