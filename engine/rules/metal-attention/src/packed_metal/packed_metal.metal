@@ -40,6 +40,12 @@ static inline void pm_body(
     uint rows,
     uint heads,
     uint kv_heads,
+    uint q_stride,
+    uint q_col,
+    uint k_stride,
+    uint k_col,
+    uint v_stride,
+    uint v_col,
     uint tg_x,
     uint tid,
     threadgroup half *kv,
@@ -53,6 +59,7 @@ static inline void pm_body(
     constexpr uint Q_VECS = PM_BQ * VECS;
     constexpr uint KV_VECS = PM_BK * VECS;
     constexpr uint KV_STEPS = (KV_VECS + PM_THREADS - 1u) / PM_THREADS;
+    constexpr uint KV_SHIFT = (FMT == PM_F32) ? 2u : 1u;
 
     // Keep Q blocks inner to share K/V in cache.
     uint n_qblk = (rows + PM_BQ - 1u) / PM_BQ;
@@ -86,13 +93,13 @@ static inline void pm_body(
     }
 
     // Stage Q into kv before the K/V loop reuses it.
+    device const float *q_ptr = q + ulong(q_col) + ulong(head) * D;
     for (uint idx = tid; idx < Q_VECS; idx += PM_THREADS) {
         uint r = idx / VECS;
         uint d = (idx - r * VECS) << 2u;
         half4 qh = half4(0.0h);
         if (q0 + r < rows) {
-            ulong q_off = (ulong(q0 + r) * heads + head) * D + d;
-            qh = half4(*(device const float4 *)(q + q_off) * qscale);
+            qh = half4(*(device const float4 *)(q_ptr + ulong(q0 + r) * q_stride + d) * qscale);
         }
         *(threadgroup half4 *)(kv + r * STRIDE + d) = qh;
     }
@@ -127,18 +134,10 @@ static inline void pm_body(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    uint my_from = from_s[my_row];
-    uint my_to = to_s[my_row];
-    bool uniform = !CAUSAL && (blk_from == max_from) && (min_to == blk_to) && (my_from < my_to);
-
-    uint lr_k[KV_STEPS], ld_k[KV_STEPS];
-    #pragma unroll
-    for (uint s = 0u; s < KV_STEPS; s++) {
-        uint idx = tid + s * PM_THREADS;
-        uint r = idx / VECS;
-        lr_k[s] = r;
-        ld_k[s] = (idx - r * VECS) << 2u;
-    }
+    bool uniform = !CAUSAL && (blk_from == max_from) && (min_to == blk_to)
+        && (from_s[my_row] < to_s[my_row]);
+    device const uchar *k_ptr = k_buf + ((ulong(k_col) + ulong(kvh) * D) << KV_SHIFT);
+    device const uchar *v_ptr = v_buf + ((ulong(v_col) + ulong(kvh) * D) << KV_SHIFT);
 
     threadgroup half *ks = kv;
     threadgroup half *vs = kv + PM_BK * STRIDE;
@@ -155,14 +154,13 @@ static inline void pm_body(
         for (uint s = 0u; s < KV_STEPS; s++) {
             uint idx = tid + s * PM_THREADS;
             if (idx < KV_VECS) {
-                uint kr = lr_k[s];
-                uint d = ld_k[s];
+                uint kr = idx / VECS;
+                uint d = (idx - kr * VECS) << 2u;
                 uint kp = k0 + kr;
                 half4 kh = half4(0.0h), vh = half4(0.0h);
                 if (kp < blk_to) {
-                    ulong off = (ulong(kp) * kv_heads + kvh) * D + d;
-                    kh = pm_load4_half<FMT>(k_buf, off);
-                    vh = pm_load4_half<FMT>(v_buf, off);
+                    kh = pm_load4_half<FMT>(k_ptr, ulong(kp) * k_stride + d);
+                    vh = pm_load4_half<FMT>(v_ptr, ulong(kp) * v_stride + d);
                 }
                 *(threadgroup half4 *)(ks + kr * STRIDE + d) = kh;
                 *(threadgroup half4 *)(vs + kr * STRIDE + d) = vh;
@@ -190,6 +188,8 @@ static inline void pm_body(
         float v20 = s2.thread_elements()[0], v21 = s2.thread_elements()[1];
         float v30 = s3.thread_elements()[0], v31 = s3.thread_elements()[1];
         if (!uniform || k0 + PM_BK > blk_to) {
+            uint my_from = from_s[my_row];
+            uint my_to = to_s[my_row];
             uint c0 = k0 + lc;
             v00 = (c0 + 0u >= my_from && c0 + 0u < my_to) ? v00 : -INFINITY;
             v01 = (c0 + 1u >= my_from && c0 + 1u < my_to) ? v01 : -INFINITY;
@@ -273,6 +273,12 @@ static inline void pm_body(
     constant uint &rows [[buffer(6)]],                                                       \
     constant uint &heads [[buffer(7)]],                                                      \
     constant uint &kv_heads [[buffer(8)]],                                                   \
+    constant uint &q_stride [[buffer(9)]],                                                   \
+    constant uint &q_col [[buffer(10)]],                                                     \
+    constant uint &k_stride [[buffer(11)]],                                                  \
+    constant uint &k_col [[buffer(12)]],                                                     \
+    constant uint &v_stride [[buffer(13)]],                                                  \
+    constant uint &v_col [[buffer(14)]],                                                     \
     uint3 tg [[threadgroup_position_in_grid]],                                               \
     uint tid [[thread_index_in_threadgroup]]
 
@@ -284,7 +290,8 @@ static inline void pm_body(
         threadgroup uint from_s[PM_BQ];                                                      \
         threadgroup uint to_s[PM_BQ];                                                        \
         pm_body<D, FMT, CAUSAL>(                                                             \
-            q, k_buf, v_buf, bounds, out, scale, rows, heads, kv_heads, tg.x, tid,           \
+            q, k_buf, v_buf, bounds, out, scale, rows, heads, kv_heads,                      \
+            q_stride, q_col, k_stride, k_col, v_stride, v_col, tg.x, tid,                    \
             kv, ps, diag_s, from_s, to_s);                                                   \
     }
 

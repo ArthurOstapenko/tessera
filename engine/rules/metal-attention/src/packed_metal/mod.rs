@@ -1,9 +1,11 @@
 //! Native Metal half-MMA FlashAttention-2 over packed variable-length sequences.
 
-use tessera_graph::Order;
+use tessera_graph::{Op, Order, View};
 use tessera_lower::Backend;
 use tessera_lower::form::Load as Stored;
-use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Tree, sites};
+use tessera_lower::{
+    Arg, Draft, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Term, Tree, sites,
+};
 
 const THREADS: usize = 256;
 const WARPS: usize = 8;
@@ -15,43 +17,23 @@ const SOURCE: &str = include_str!("packed_metal.metal");
 /// Low default guess so Metal prefers native packed attention.
 const GUESS: f64 = 1.0e-12;
 
+macro_rules! pm_entries {
+    ($($w:literal => $k:ident),* $(,)?) => {
+        &[$(($w, [
+            concat!("pm_", stringify!($k), "_f32"),
+            concat!("pm_", stringify!($k), "_bf16"),
+            concat!("pm_", stringify!($k), "_f16"),
+        ])),*]
+    };
+}
+
 const KV_FORMS: [&str; 3] = ["f32", "bf16", "f16"];
-const FULL_ENTRIES: [(usize, [&str; 3]); 5] = [
-    (64, ["pm_full_64_f32", "pm_full_64_bf16", "pm_full_64_f16"]),
-    (72, ["pm_full_72_f32", "pm_full_72_bf16", "pm_full_72_f16"]),
-    (80, ["pm_full_80_f32", "pm_full_80_bf16", "pm_full_80_f16"]),
-    (96, ["pm_full_96_f32", "pm_full_96_bf16", "pm_full_96_f16"]),
-    (
-        128,
-        ["pm_full_128_f32", "pm_full_128_bf16", "pm_full_128_f16"],
-    ),
-];
-const CAUSAL_ENTRIES: [(usize, [&str; 3]); 5] = [
-    (
-        64,
-        ["pm_causal_64_f32", "pm_causal_64_bf16", "pm_causal_64_f16"],
-    ),
-    (
-        72,
-        ["pm_causal_72_f32", "pm_causal_72_bf16", "pm_causal_72_f16"],
-    ),
-    (
-        80,
-        ["pm_causal_80_f32", "pm_causal_80_bf16", "pm_causal_80_f16"],
-    ),
-    (
-        96,
-        ["pm_causal_96_f32", "pm_causal_96_bf16", "pm_causal_96_f16"],
-    ),
-    (
-        128,
-        [
-            "pm_causal_128_f32",
-            "pm_causal_128_bf16",
-            "pm_causal_128_f16",
-        ],
-    ),
-];
+const FULL_ENTRIES: &[(usize, [&str; 3])] = pm_entries!(
+    64 => full_64, 72 => full_72, 80 => full_80, 96 => full_96, 128 => full_128,
+);
+const CAUSAL_ENTRIES: &[(usize, [&str; 3])] = pm_entries!(
+    64 => causal_64, 72 => causal_72, 80 => causal_80, 96 => causal_96, 128 => causal_128,
+);
 
 fn find_entry(width: usize, causal: bool, form: &str) -> Option<&'static str> {
     let fi = KV_FORMS.iter().position(|f| *f == form)?;
@@ -75,6 +57,8 @@ struct Spec {
     kv_heads: usize,
     width: usize,
     scale: f32,
+    strides: [usize; 3],
+    cols: [usize; 3],
     kv_form: &'static dyn Stored,
     entry: &'static str,
 }
@@ -142,7 +126,7 @@ fn load(k: &PackedMetal, _: usize) -> Option<Load> {
 fn launches(k: &PackedMetal, step: &Step) -> Vec<Launch> {
     let s = &k.0;
     let across = s.rows.div_ceil(BQ) * s.heads;
-    let args = vec![
+    let mut args = vec![
         step.read(0),
         step.read(1),
         step.read(2),
@@ -153,6 +137,10 @@ fn launches(k: &PackedMetal, step: &Step) -> Vec<Launch> {
         Arg::count(s.heads),
         Arg::count(s.kv_heads),
     ];
+    for i in 0..3 {
+        args.push(Arg::count(s.strides[i]));
+        args.push(Arg::count(s.cols[i]));
+    }
     vec![Launch {
         args,
         shape: Shape::Grid {
@@ -161,6 +149,37 @@ fn launches(k: &PackedMetal, step: &Step) -> Vec<Launch> {
             threads: THREADS,
         },
     }]
+}
+
+fn peel_slice(tree: &Tree, at: T, rows: usize, width: usize) -> (T, usize, usize) {
+    let mut node = at;
+    while !tree.root(node) && matches!(tree.node(node).term, Term::Op(Op::View(View::Reshape(_)))) {
+        node = tree.node(node).args[0];
+    }
+    let Term::Op(Op::View(View::Slice { axis, start, len })) = &tree.node(node).term else {
+        return (at, width, 0);
+    };
+    if tree.root(node) {
+        return (at, width, 0);
+    }
+    let src = tree.node(node).args[0];
+    let shape = &tree.node(src).shape;
+    let stride = shape.last().copied().unwrap_or(0);
+    let ok = (*axis as usize) + 1 == shape.len()
+        && tree.node(src).form.name() == tree.node(at).form.name()
+        && tree.elements(src) == rows * stride
+        && stride.is_multiple_of(4);
+    let Some(col) = tree.eval(start).and_then(|v| usize::try_from(v).ok()) else {
+        return (at, width, 0);
+    };
+    let Some(got) = tree.eval(len).and_then(|v| usize::try_from(v).ok()) else {
+        return (at, width, 0);
+    };
+    if ok && got == width && col.is_multiple_of(4) && col + width <= stride {
+        (src, stride, col)
+    } else {
+        (at, width, 0)
+    }
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
@@ -181,18 +200,23 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
     let causal = a.mask.causal();
     let entry = find_entry(a.width, causal, a.k_form.name())?;
+    let (q, qs, qc) = peel_slice(tree, site.q, a.queries, a.heads * a.width);
+    let (k, ks, kc) = peel_slice(tree, site.k, a.queries, a.kv_heads * a.width);
+    let (v, vs, vc) = peel_slice(tree, site.v, a.queries, a.kv_heads * a.width);
     let spec = Spec {
         rows: a.queries,
         heads: a.heads,
         kv_heads: a.kv_heads,
         width: a.width,
         scale: site.scale,
+        strides: [qs, ks, vs],
+        cols: [qc, kc, vc],
         kv_form: a.k_form,
         entry,
     };
     Some(vec![Draft::new(
         PackedMetal(spec),
-        [site.q, site.k, site.v, bounds],
+        [q, k, v, bounds],
         site.out(),
     )])
 }
