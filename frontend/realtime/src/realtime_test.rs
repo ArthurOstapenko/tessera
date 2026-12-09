@@ -1,6 +1,6 @@
 use crate::audio::{AudioFormat, AudioIn};
 use crate::session::{RealtimeSession, ResponseHook};
-use crate::vad::{ServerVad, TurnManager, VadAction};
+use crate::vad::{EnergyVad, ServerVad, TurnManager, VadAction};
 use crate::{protocol::SessionIntent, route};
 use serde_json::Value;
 use std::io::{Read, Write};
@@ -24,6 +24,18 @@ struct Spy(Arc<Mutex<Vec<String>>>);
 impl ResponseHook for Spy {
     fn on_transcript(&mut self, _: &str, t: &str, _: &WsSender) {
         self.0.lock().unwrap().push(t.into());
+    }
+}
+struct StubVad(Arc<Mutex<usize>>);
+impl VadDetector for StubVad {
+    fn frame_samples(&self) -> usize {
+        512
+    }
+    fn step(&mut self, pcm: &[f32]) -> Result<f32, Error> {
+        Ok(if pcm[0] > 0.1 { 0.9 } else { 0.05 })
+    }
+    fn reset(&mut self) {
+        *self.0.lock().unwrap() += 1;
     }
 }
 fn delta(text: String, is_final: bool) -> TranscriptDelta {
@@ -131,14 +143,21 @@ fn realtime_pipeline() {
     }
     let mut vad = ServerVad::default();
     (vad.prefix_padding_ms, vad.silence_duration_ms) = (40, 60);
-    let mut tm = TurnManager::new(Some(vad.validate().unwrap()));
-    assert!(tm.push(&vec![0.0; 640]).is_empty());
+    let mut tm = TurnManager::new(Some(vad.validate().unwrap()), Box::new(EnergyVad));
+    assert!(tm.push(&vec![0.0; 640]).unwrap().is_empty());
     let loud: Vec<f32> = (0..640).map(|i| 0.3 * (i as f32 * 0.2).sin()).collect();
-    let mut acts = tm.push(&loud);
-    acts.extend(tm.push(&vec![0.0; 960]));
+    let mut acts = tm.push(&loud).unwrap();
+    acts.extend(tm.push(&vec![0.0; 960]).unwrap());
     assert!(matches!(acts[0], VadAction::SpeechStarted { .. }));
     let stopped = |x: &VadAction| matches!(x, VadAction::SpeechStopped { .. });
     assert!(acts.iter().any(stopped));
+    let resets = Arc::new(Mutex::new(0usize));
+    let mut ntm = TurnManager::new(Some(vad), Box::new(StubVad(resets.clone())));
+    assert!(ntm.push(&vec![0.0; 512]).unwrap().is_empty());
+    let mut nacts = ntm.push(&vec![0.5; 512]).unwrap();
+    nacts.extend(ntm.push(&vec![0.0; 1024]).unwrap());
+    assert!(matches!(nacts[0], VadAction::SpeechStarted { .. }) && nacts.iter().any(stopped));
+    assert_eq!(*resets.lock().unwrap(), 1);
     let c = StreamAsrConfig::default();
     let got = Mock.transcribe(&vec![0.0; 1700], &c).unwrap();
     assert_eq!(got, "auto:w1 tail");

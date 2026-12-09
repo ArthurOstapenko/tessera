@@ -190,6 +190,10 @@
           "takes": true
         },
         {
+          "flag": "--vad",
+          "takes": true
+        },
+        {
           "flag": "--max-connections",
           "takes": true
         },
@@ -485,6 +489,10 @@
         },
         {
           "flag": "--codec-path",
+          "takes": true
+        },
+        {
+          "flag": "--vad",
           "takes": true
         },
         {
@@ -850,6 +858,10 @@
           "takes": true
         },
         {
+          "flag": "--vad",
+          "takes": true
+        },
+        {
           "flag": "--max-connections",
           "takes": true
         },
@@ -1167,6 +1179,10 @@
         },
         {
           "flag": "--codec-path",
+          "takes": true
+        },
+        {
+          "flag": "--vad",
           "takes": true
         },
         {
@@ -1501,6 +1517,10 @@
         },
         {
           "flag": "--codec-path",
+          "takes": true
+        },
+        {
+          "flag": "--vad",
           "takes": true
         },
         {

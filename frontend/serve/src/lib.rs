@@ -328,6 +328,9 @@ fn card(m: &Model, turns: Option<&Turns>) -> Value {
         out["stream_asr_frame_ms"] = info.frame_ms.into();
         out["stream_asr_default_lookahead"] = info.default_lookahead.into();
         out["stream_asr_lookaheads"] = info.supported_lookaheads.into();
+        if a.open_vad().is_some() {
+            out["vad"] = "silero_vad".into();
+        }
     }
     if let Some(seat) = turns.and_then(|t| t.status(&m.info.name)) {
         out["resident"] = seat.resident.into();

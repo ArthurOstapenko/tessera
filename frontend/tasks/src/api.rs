@@ -624,10 +624,22 @@ pub trait AsrStream: Send {
     fn reset(&mut self) -> Result<(), Error>;
 }
 
+/// Stateful per-session voice activity detector producing speech probability.
+pub trait VadDetector: Send {
+    fn frame_samples(&self) -> usize;
+    fn step(&mut self, pcm_16k: &[f32]) -> Result<f32, Error>;
+    fn reset(&mut self);
+}
+
 /// Streaming and offline automatic speech recognition capability.
 pub trait StreamAsr: Send + Sync {
     fn info(&self) -> StreamAsrInfo;
     fn open_stream(&self, config: &StreamAsrConfig) -> Result<Box<dyn AsrStream>, Error>;
+
+    /// Opens an optional neural voice activity detector for one session.
+    fn open_vad(&self) -> Option<Box<dyn VadDetector>> {
+        None
+    }
 
     fn transcribe(&self, pcm_16k: &[f32], config: &StreamAsrConfig) -> Result<String, Error> {
         let mut stream = self.open_stream(config)?;

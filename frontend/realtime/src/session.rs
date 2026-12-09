@@ -6,7 +6,7 @@ use crate::protocol::{
     buffer_committed, error_event, parse_client, session_event, speech_started, speech_stopped,
     transcript_delta, transcript_done,
 };
-use crate::vad::{ServerVad, TurnManager, VadAction};
+use crate::vad::{EnergyVad, ServerVad, TurnManager, VadAction};
 use serde_json::Value;
 use std::io::ErrorKind;
 use std::sync::Arc;
@@ -63,11 +63,12 @@ impl RealtimeSession {
             asr: config,
             vad,
         };
+        let detector = asr.open_vad().unwrap_or_else(|| Box::new(EnergyVad));
         Ok(Self {
             asr,
             stream,
             audio: AudioIn::new(format),
-            turns: TurnManager::new(vad),
+            turns: TurnManager::new(vad, detector),
             state,
             hook: Box::new(NoopResponse),
             event_seq: 0,
@@ -278,7 +279,10 @@ impl RealtimeSession {
                 );
             }
         };
-        let actions = self.turns.push(&pcm);
+        let actions = match self.turns.push(&pcm) {
+            Ok(actions) => actions,
+            Err(e) => return self.send_err(tx, ProtoError::server(e.to_string(), event_id)),
+        };
         for action in actions {
             match action {
                 VadAction::SpeechStarted {
@@ -339,7 +343,9 @@ impl RealtimeSession {
         let transcript = std::mem::take(&mut self.turn_text);
         self.turn_audio = false;
         let _ = self.stream.reset();
-        self.turns.reset_state();
+        if require_audio {
+            self.turns.reset_state();
+        }
         let (prev, item) = self.advance_item();
         let eid = self.next_event();
         self.send(tx, buffer_committed(&eid, prev.as_deref(), &item))?;
