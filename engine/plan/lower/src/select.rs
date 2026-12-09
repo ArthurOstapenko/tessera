@@ -258,7 +258,7 @@ fn select_with(
             .collect(),
         wanted: vec![Vec::new(); tree.len()],
         bare: Vec::new(),
-        streams: device.streams(tree.weight_bytes()),
+        streams: device.streams(tree.weight_bytes(&device.pins)),
         labels,
         priced: explain.then(HashMap::new),
         trace: trace::sink().map(|_| trace::Trace::default()),

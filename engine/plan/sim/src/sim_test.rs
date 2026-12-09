@@ -1,5 +1,5 @@
 use crate::known::{arc_b70, generic, known, m3_pro, m4, strix_halo};
-use crate::nvidia::gb10;
+use crate::nvidia::{gb10, scaled};
 use crate::{Chip, Const, Fit, Limit, Pool, Tag};
 use tessera_work::{Load, Ops};
 
@@ -59,6 +59,25 @@ fn gb10_streams_and_stalls() {
     assert!(thin.seconds > 4.0 * wide.seconds);
     // A buffer that fits the cache never waits on memory.
     assert_eq!(chip.estimate(&stream(8e6, 48 * 1536)).limit, Limit::Cache);
+    // Streamed in, the same weights wait on the bus.
+    let streamed = chip.estimate_streamed(&stream(8e6, 48 * 1536), &[8e6]);
+    assert_eq!(streamed.limit, Limit::Read);
+    let bus = 8e6 / 255e9;
+    assert!((streamed.seconds - bus).abs() < 1e-5, "{streamed:?}");
+    // Serial loads wait on the cache after the bus.
+    let mut serial = stream(8e6, 48 * 1536);
+    serial.trip.serial = true;
+    let turns = chip.estimate_streamed(&serial, &[8e6]);
+    let cached = 8e6 / constant(&chip, "cached").value;
+    assert!(turns.seconds >= streamed.seconds + cached, "{turns:?}");
+    // Chips scaled from the GB10 keep their warm estimates.
+    let rtx = scaled("cuda NVIDIA GeForce RTX 5090", 120, 170, 1792e9, 0);
+    for load in [stream(8e6, 170 * 1536), serial] {
+        assert_eq!(rtx.estimate_streamed(&load, &[8e6]), rtx.estimate(&load));
+        let mut plain = load.clone();
+        plain.trip.serial = false;
+        assert_eq!(rtx.estimate(&load), rtx.estimate(&plain));
+    }
     let constants = chip.constants();
     let measured = constants.iter().filter(|(_, c)| c.tag == Tag::Measured);
     assert!(measured.count() > constants.len() / 2);

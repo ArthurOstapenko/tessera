@@ -244,72 +244,25 @@ fn fast_mm_loads() {
     let (bf, bs) = ("fast_mm_bf16", "fast_mm_bf16_sk");
     let (mx, ms) = ("fast_mm_mxfp8", "fast_mm_mxfp8_sk");
     let (i4, i4s) = ("fast_mm_int4", "fast_mm_int4_sk");
+    let (b, x, q) = ("bf16", "mxfp8", "int4_g32");
     let cases = [
-        (4096, 12288, 16, "bf16", bf, "tessera_mm_bf16", false),
-        (12288, 4096, 16, "bf16", bf, "tessera_mm_bf16_ks2", false),
-        (36864, 1536, 8, "bf16", bs, "tessera_mm_bf16_sk", false),
-        (6144, 4096, 8, "mxfp8", mx, "tessera_mm_mxfp8_r8", true),
-        (6144, 576, 8, "mxfp8", ms, "tessera_mm_mxfp8_r8_sk", true),
-        (12288, 6144, 16, "mxfp8", mx, "tessera_mm_mxfp8_r16", true),
-        (6144, 576, 16, "mxfp8", ms, "tessera_mm_mxfp8_r16_sk", true),
-        (12288, 6144, 24, "mxfp8", mx, "tessera_mm_mxfp8_r32", true),
-        (6144, 576, 24, "mxfp8", ms, "tessera_mm_mxfp8_r32_sk", true),
-        (
-            2048,
-            4096,
-            256,
-            "mxfp8",
-            mx,
-            "tessera_mm_mxfp8_r64_dbuf",
-            true,
-        ),
-        (
-            12288,
-            6144,
-            40,
-            "mxfp8",
-            ms,
-            "tessera_mm_mxfp8_r64_dbuf_sk",
-            true,
-        ),
-        (4096, 6144, 4, "int4_g32", i4, "tessera_mm_int4_r8", false),
-        (
-            4096,
-            512,
-            8,
-            "int4_g32",
-            i4s,
-            "tessera_mm_int4_r8_sk",
-            false,
-        ),
-        (4096, 6144, 12, "int4_g32", i4, "tessera_mm_int4_r16", false),
-        (
-            4096,
-            512,
-            16,
-            "int4_g32",
-            i4s,
-            "tessera_mm_int4_r16_sk",
-            false,
-        ),
-        (
-            4096,
-            6144,
-            256,
-            "int4_g32",
-            i4,
-            "tessera_mm_int4_r64",
-            false,
-        ),
-        (
-            4096,
-            2048,
-            32,
-            "int4_g32",
-            i4s,
-            "tessera_mm_int4_r64_sk",
-            false,
-        ),
+        (4096, 12288, 16, b, bf, "tessera_mm_bf16", false),
+        (12288, 4096, 16, b, bf, "tessera_mm_bf16_ks2", false),
+        (36864, 1536, 8, b, bs, "tessera_mm_bf16_sk", false),
+        (6144, 4096, 8, x, mx, "tessera_mm_mxfp8_r8", true),
+        (6144, 576, 8, x, ms, "tessera_mm_mxfp8_r8_sk", true),
+        (12288, 6144, 16, x, mx, "tessera_mm_mxfp8_r16", true),
+        (6144, 576, 16, x, ms, "tessera_mm_mxfp8_r16_sk", true),
+        (12288, 6144, 24, x, mx, "tessera_mm_mxfp8_r32", true),
+        (6144, 576, 24, x, ms, "tessera_mm_mxfp8_r32_sk", true),
+        (2048, 4096, 256, x, mx, "tessera_mm_mxfp8_r64_dbuf", true),
+        (12288, 6144, 40, x, ms, "tessera_mm_mxfp8_r64_dbuf_sk", true),
+        (4096, 6144, 4, q, i4, "tessera_mm_int4_r8", false),
+        (4096, 512, 8, q, i4s, "tessera_mm_int4_r8_sk", false),
+        (4096, 6144, 12, q, i4, "tessera_mm_int4_r16", false),
+        (4096, 512, 16, q, i4s, "tessera_mm_int4_r16_sk", false),
+        (4096, 6144, 256, q, i4, "tessera_mm_int4_r64", false),
+        (4096, 2048, 32, q, i4s, "tessera_mm_int4_r64_sk", false),
     ];
     for (k, n, m, form, want_kind, want_entry, want_e4m3) in cases {
         let (kind, entry, reads, load) =
@@ -567,15 +520,11 @@ fn norm_mxfp8_device(knobs: Knobs) -> Device {
 }
 #[test]
 fn mxfp8_edges_skip_prep() {
-    let g = norm_mxfp8_graph(128);
-    let ns = step_names(&g, 128, &norm_mxfp8_device(Knobs::default()));
-    let no_cast = !ns
-        .iter()
-        .any(|n| n.contains("widen") || n.contains("narrow"));
-    assert!(
-        ns.contains(&"fast_norm_mxfp8") && !ns.contains(&"fast_mm_mxfp8_prep") && no_cast,
-        "{ns:?}"
-    );
+    let dev = norm_mxfp8_device(Knobs::default());
+    let ns = step_names(&norm_mxfp8_graph(128), 64, &dev);
+    let cast = |n: &&str| n.contains("widen") || n.contains("narrow");
+    let prep = ns.contains(&"fast_mm_mxfp8_prep") || !ns.contains(&"fast_norm_mxfp8");
+    assert!(!ns.iter().any(cast) && !prep, "{ns:?}");
 }
 #[test]
 fn bf16_norm_blk_knobs() {
@@ -697,4 +646,47 @@ fn mx8_epilogue_reads() {
         let (_, entry, _, load) = mm_draft(&g, 256, "mxfp8", Knobs::default(), true).expect("mx8");
         assert_eq!(load.reads.len(), 3, "{entry}");
     }
+}
+
+/// Six 4 MB sibling weights stream on GB10, like serving.
+#[test]
+fn gb10_sibling_rows() {
+    let pins = Pins::all(named("mxfp8").expect("mxfp8"));
+    let dev = Device::guess(&tessera_lower::Settings::default())
+        .on(sm121_platform())
+        .pinned(pins)
+        .with_compute(Compute::Bf16);
+    let mut g = linear(&[Dim::bounded(Rows, 8)], 2048, 2048);
+    let y0 = g.entries[0].outputs[0].node;
+    let (x, ty) = (
+        g.nodes[y0.0 as usize].args[0],
+        g.nodes[y0.0 as usize].ty.clone(),
+    );
+    for i in 1..6 {
+        let mut w = g.weights[0].clone();
+        w.path.push(PathSeg::Field(format!("p{i}")));
+        let (wid, wty) = (g.weights.len() as u32, w.ty.clone());
+        let wn = push_node(&mut g, Op::Weight(wid), Vec::new(), wty);
+        g.weights.push(w);
+        let mm = push_node(&mut g, Op::Matmul, vec![x, wn], ty.clone());
+        let mut out = g.entries[0].outputs[0].clone();
+        out.node = push_node(
+            &mut g,
+            Op::Row(Row(vec![Stage::Scale(1.0)])),
+            vec![mm],
+            ty.clone(),
+        );
+        g.entries[0].outputs.push(out);
+    }
+    let scale0 = push_node(&mut g, Op::Row(Row(vec![Stage::Scale(1.0)])), vec![y0], ty);
+    g.entries[0].outputs[0].node = scale0;
+    let fused = |s: &tessera_lower::Step| matches!(s.kernel.source(), Source::Fixed { entry, .. } if entry.contains("_r8_m"));
+    let any = |r| {
+        lower(&g, 0, &[(Rows, r)], &dev)
+            .unwrap()
+            .steps
+            .iter()
+            .any(fused)
+    };
+    assert_eq!((any(2), any(4), any(8)), (false, false, true));
 }

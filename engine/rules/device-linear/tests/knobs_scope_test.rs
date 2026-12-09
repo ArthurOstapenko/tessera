@@ -121,9 +121,9 @@ fn gemv_scope() {
 #[test]
 fn mm_multi_mx8_scope() {
     let mg = multi_graph(&[Dim::bounded(Rows, 64)], 2304, &[512; 3], None, false);
-    let sp = "fast_mm_mxfp8:min_blocks=2,rows=4..4,chip=sm_120";
+    let sp = "fast_mm_mxfp8:min_blocks=2,rows=6..6,chip=sm_120";
     Case(&mg, "mxfp8", "fast_mm_multi", "fast_mm_mxfp8_multi").check(
-        &[(Rows, 4)],
+        &[(Rows, 6)],
         &[(Rows, 8)],
         ["sm_120", "sm_121"],
         sp,

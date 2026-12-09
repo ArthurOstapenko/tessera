@@ -449,10 +449,16 @@ impl Plan {
         self.weights.iter().map(Loaded::bytes).sum()
     }
 
-    /// Whether `step` reads a weight.
-    pub fn reads_weight(&self, step: &Step) -> bool {
-        let weight = |r: &Slot| self.weights.iter().any(|w| w.slot.buffer == r.buffer);
-        step.reads.iter().any(weight)
+    /// The exact bytes of each weight `step` reads.
+    pub fn weight_reads(&self, step: &Step) -> Vec<usize> {
+        let span = |r: &Slot| {
+            let mut weights = self.weights.iter().filter(|w| w.slot.buffer == r.buffer);
+            let exact = weights.clone().find(|w| w.slot.offset == r.offset);
+            exact
+                .map(Loaded::bytes)
+                .or(weights.next().map(|_| r.bytes()))
+        };
+        step.reads.iter().filter_map(span).collect()
     }
 
     /// Whether any buffer lies outside zone 0.

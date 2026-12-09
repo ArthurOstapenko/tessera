@@ -76,6 +76,8 @@ const SPLIT: f64 = 6.0;
 pub(crate) struct Nvidia {
     pub name: String,
     pub sm: Sm,
+    /// Whether streamed and serial loads were measured on this chip.
+    pub measured: bool,
 }
 
 /// The GB10, as in a DGX Spark.
@@ -129,6 +131,7 @@ pub(crate) fn gb10() -> Nvidia {
     Nvidia {
         name: "cuda NVIDIA GB10".into(),
         sm,
+        measured: true,
     }
 }
 
@@ -187,6 +190,7 @@ pub(crate) fn ga10x(name: &str, sms: usize, bandwidth: f64, l2: f64, group_bytes
     let mut n = Nvidia {
         name: name.into(),
         sm,
+        measured: false,
     };
     if group_bytes > 0 {
         n.sm.group_memory = i(group_bytes as f64, "reported by the driver");
@@ -205,7 +209,7 @@ pub(crate) fn scaled(
     let mut n = gb10();
     let scale = sms as f64 / n.sm.sms.value;
     let (i, a) = (Const::inferred, Const::assumed);
-    n.name = name.into();
+    (n.name, n.measured) = (name.into(), false);
     n.sm.sms = i(sms as f64, "reported by the driver");
     n.sm.read = i(bandwidth * 0.85, "scaled from bus bandwidth");
     n.sm.scan = i(bandwidth * 0.50, "scaled from bus bandwidth");
@@ -229,12 +233,9 @@ pub(crate) fn scaled(
     n
 }
 
-impl Chip for Nvidia {
-    fn name(&self) -> &str {
-        &self.name
-    }
-
-    fn estimate(&self, l: &Load) -> Estimate {
+impl Nvidia {
+    /// The estimate with `streamed` more bytes from memory.
+    fn estimate_past(&self, l: &Load, streamed: f64) -> Estimate {
         let s = &self.sm;
         let group = l.group.max(1) as f64;
         let warps = (group / 32.0).ceil();
@@ -282,7 +283,7 @@ impl Chip for Nvidia {
         let waits = t.steps() * s.chain.value + t.loads * stall + tiles;
         let chain = rounds * l.trips * waits;
         let cold = |bytes: &&f64| **bytes > s.cache.value;
-        let far: f64 = l.reads.iter().filter(cold).sum();
+        let far: f64 = l.reads.iter().filter(cold).sum::<f64>() + streamed;
         let peak = if t.fresh < 1.0 { s.scan } else { s.read };
         let stream = through(peak.value, s.wait.value);
         let mut moved = far / stream + l.written / s.write.value;
@@ -291,6 +292,9 @@ impl Chip for Nvidia {
             moved *= 1.0 + (s.mixed.value - 1.0) * share;
         }
         let cached = l.loaded() / through(s.cached.value, s.near.value);
+        if t.serial && self.measured {
+            moved += cached;
+        }
         let seconds = |cycles: f64| rounds * cycles / s.clock.value;
         // Busiest SM executes `per_sm` of `grid` groups.
         let share = per_sm * s.sms.value / grid;
@@ -321,6 +325,25 @@ impl Chip for Nvidia {
             slowest.limit = Limit::Write;
         }
         slowest
+    }
+}
+
+impl Chip for Nvidia {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn estimate(&self, l: &Load) -> Estimate {
+        self.estimate_past(l, 0.0)
+    }
+
+    /// Fewer bytes than one fill moves hide in the launch.
+    fn estimate_streamed(&self, l: &Load, weights: &[f64]) -> Estimate {
+        let s = &self.sm;
+        let fits = weights.iter().filter(|&&w| w <= s.cache.value);
+        let streamed: f64 = fits.sum();
+        let waits = self.measured && streamed > s.read.value * s.fill.value;
+        self.estimate_past(l, if waits { streamed } else { 0.0 })
     }
 
     /// Float ops at the float32 peak, bytes at stream rates.

@@ -366,15 +366,20 @@ fn plan_secs(selected: &Selected, device: &Device, streams: bool) -> f64 {
     let mut total = 0.0;
     for op in &selected.ops {
         let out = &selected.values[op.write.0 as usize];
-        let reads_weight = op.reads.iter().any(|r| {
-            matches!(
-                selected.values[r.0 as usize].home,
-                Home::Weight(_) | Home::Part(..)
-            )
-        });
-        let cold = streams && reads_weight;
+        let weights: Vec<usize> = if streams {
+            op.reads
+                .iter()
+                .filter_map(|r| {
+                    let v = &selected.values[r.0 as usize];
+                    matches!(v.home, Home::Weight(_) | Home::Part(..))
+                        .then(|| v.bytes.unwrap_or_else(|| v.form.bytes(v.len)))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let stored = |len| out.form.bytes(len);
-        let secs = device.launch_secs(op.zone, &op.kernel, out.len, stored, cold);
+        let secs = device.launch_secs(op.zone, &op.kernel, out.len, stored, &weights);
         total += secs.map_or(f64::INFINITY, |s| s.0);
     }
     total

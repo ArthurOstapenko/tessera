@@ -619,7 +619,61 @@ impl<'a> Cover<'a> {
         for r in absorbed {
             own += self.solve(r, zone).ok_or(Why::Unsolved(r.0))?;
         }
+        // Restore credit a read took for a recomputed non-root.
+        cost += self.recomputed(t, zone, read_buf, write_buf);
         Ok(cost - own)
+    }
+
+    /// Credit a read took for an `also` recomputed inside `t`.
+    fn recomputed(&mut self, t: T, zone: u32, read_buf: &[T], write_buf: &[T]) -> f64 {
+        let tree = self.tree;
+        if tree
+            .node(t)
+            .args
+            .iter()
+            .all(|a| tree.leaf(*a) || read_buf.contains(a))
+        {
+            return 0.0;
+        }
+        let inside = tree.inside_with(t, read_buf, write_buf);
+        let absorbed = |n: &T| *n != t && !write_buf.contains(n) && !tree.root(*n);
+        let Some(min_in) = inside.iter().copied().filter(absorbed).map(|n| n.0).min() else {
+            return 0.0;
+        };
+        let (mut extra, mut seen, mut done, mut stack) = (0.0, Vec::new(), Vec::new(), Vec::new());
+        for &r in read_buf {
+            if !tree.leaf(r) && r.0 > min_in {
+                let z = if tree.root(r) {
+                    zone
+                } else {
+                    self.place(r, zone).map_or(zone, |(z, _)| z)
+                };
+                stack.push((r, z));
+            }
+        }
+        while let Some((cur, cz)) = stack.pop() {
+            if seen.contains(&(cur, cz)) {
+                continue;
+            }
+            seen.push((cur, cz));
+            let (ws, rs) = match self.get_best(cur, cz) {
+                Some(c) if c.drafts.is_empty() => (Vec::new(), vec![tree.node(cur).args[0]]),
+                Some(c) => (writes(&c.drafts), reads(&c.drafts)),
+                None => continue,
+            };
+            for w in ws {
+                if absorbed(&w) && inside.contains(&w) && !done.contains(&w) {
+                    done.push(w);
+                    extra += self.solve(w, cz).unwrap_or(0.0);
+                }
+            }
+            for sub in rs {
+                if !tree.leaf(sub) && !tree.root(sub) && sub.0 > min_in {
+                    stack.push((sub, self.place(sub, cz).map_or(cz, |(z, _)| z)));
+                }
+            }
+        }
+        extra
     }
 
     /// Whether any zone found a cover for `t`.
@@ -674,14 +728,21 @@ impl<'a> Cover<'a> {
     /// Seconds for one draft. A module's sum costs the engine's.
     pub(crate) fn seconds(&self, zone: u32, d: &Draft) -> Option<f64> {
         let form = d.writes.map_or(F32_FORM, |w| self.tree.node(w).form);
-        let weight = |r: &Read| matches!(r, Read::Node(t) if self.tree.weighed(*t));
-        let cold = self.streams && d.reads.iter().any(weight);
-        let stored = |len| form.bytes(len);
-        Some(
-            self.device
-                .launch_secs(zone, &d.kernel, d.len, stored, cold)?
-                .0,
-        )
+        let span = |r: &Read| match r {
+            Read::Node(t) if self.tree.weighed(*t) => {
+                Some(self.tree.weight_span(*t, &self.device.pins))
+            }
+            _ => None,
+        };
+        let ws: Vec<usize> = if self.streams {
+            d.reads.iter().filter_map(span).collect()
+        } else {
+            Vec::new()
+        };
+        let secs = self
+            .device
+            .launch_secs(zone, &d.kernel, d.len, |n| form.bytes(n), &ws)?;
+        Some(secs.0)
     }
 
     /// Seconds to widen reads the drafts cannot take as stored.

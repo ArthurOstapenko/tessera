@@ -123,11 +123,12 @@ fn sample(step: &Step, seconds: f64) -> Sample {
     Sample::new(kernel, source, sizes, work, seconds)
 }
 
-/// Seconds by zone, name, entry, source, sizes, work, coldness.
-type Memo = HashMap<(ZoneKind, &'static str, Arc<str>, u64, Vec<usize>, u64, bool), f64>;
+/// Seconds by zone, kernel, sizes, work, and coldness.
+type MemoKey = (ZoneKind, &'static str, Arc<str>, u64, Vec<usize>, u64, bool);
+type Memo = HashMap<MemoKey, f64>;
 
 /// Unmeasured chip-model estimates and kernel print hashes, by key.
-type ModelMemo = HashMap<(ZoneKind, &'static str, u64, usize), (Option<f64>, u64)>;
+type ModelMemo = HashMap<(ZoneKind, &'static str, u64, usize, u64), (Option<f64>, u64)>;
 
 /// The kernel's debug print hash, zero in release builds.
 fn printed(k: &dyn Kernel) -> u64 {
@@ -471,11 +472,14 @@ impl Device {
         k: &KernelRef,
         len: usize,
         stored: impl FnOnce(usize) -> usize,
-        cold: bool,
+        streamed: &[usize],
     ) -> Option<Secs> {
         match k.crossing() {
             Some(c) => self.crossing(&**k, c, stored),
-            None => Some(Secs(self.seconds_ref(zone, k, len, cold))),
+            None if !streamed.is_empty() => {
+                Some(Secs(self.seconds_streaming(zone, k, len, streamed)))
+            }
+            None => Some(Secs(self.seconds_ref(zone, k, len, false))),
         }
     }
 
@@ -550,7 +554,7 @@ impl Device {
     pub fn seconds_in(&self, zone: u32, k: &dyn Kernel, len: usize, cold: bool) -> f64 {
         let kind = self.cluster.kind(zone as usize);
         if kind == self.cluster.kind(0) || kind == ZoneKind::Cpu {
-            self.estimate_with(kind, k, || kernel_identity(k), len, cold)
+            self.estimate_with(kind, k, || kernel_identity(k), len, (cold, &[]))
         } else {
             FIXED + k.guess() * k.work(len)
         }
@@ -558,9 +562,19 @@ impl Device {
 
     /// Seconds for one launch using a kernel's cached identity.
     pub(crate) fn seconds_ref(&self, zone: u32, k: &KernelRef, len: usize, cold: bool) -> f64 {
+        self.seconds_read(zone, k, len, (cold, &[]))
+    }
+
+    /// Seconds for one cold launch that reads `weights` from memory.
+    pub(crate) fn seconds_streaming(&self, z: u32, k: &KernelRef, len: usize, w: &[usize]) -> f64 {
+        let w: Vec<f64> = w.iter().map(|&b| b as f64).collect();
+        self.seconds_read(z, k, len, (true, &w))
+    }
+
+    fn seconds_read(&self, zone: u32, k: &KernelRef, len: usize, read: (bool, &[f64])) -> f64 {
         let kind = self.cluster.kind(zone as usize);
         if kind == self.cluster.kind(0) || kind == ZoneKind::Cpu {
-            self.estimate_with(kind, &**k, || k.identity(), len, cold)
+            self.estimate_with(kind, &**k, || k.identity(), len, read)
         } else {
             FIXED + k.guess() * k.work(len)
         }
@@ -573,9 +587,8 @@ impl Device {
 
     /// Bytes the last cache holds between launches, if known.
     pub fn cache(&self) -> Option<f64> {
-        let constants = self.model.as_ref()?.constants();
-        let cache = constants.iter().find(|(name, _)| *name == "cache");
-        cache.map(|(_, c)| c.value)
+        let c = self.model.as_ref()?.constants();
+        c.iter().find(|(n, _)| *n == "cache").map(|(_, c)| c.value)
     }
 
     /// Whether `weights` bytes are too many for the cache.
@@ -590,7 +603,7 @@ impl Device {
         k: &dyn Kernel,
         identity: impl FnOnce() -> (Arc<str>, u64),
         len: usize,
-        cold: bool,
+        (cold, streamed): (bool, &[f64]),
     ) -> f64 {
         if !self.barred.is_empty() && self.barred.iter().any(|b| b == k.name()) {
             return f64::INFINITY;
@@ -601,8 +614,7 @@ impl Device {
         let chip = self.model.as_ref().filter(|_| own);
         // Only a matching sample prices under the timed key.
         if timed.has(k.name()) {
-            let work = k.work(len);
-            let (entry, source) = identity();
+            let (work, (entry, source)) = (k.work(len), identity());
             let key = (
                 kind,
                 k.name(),
@@ -624,16 +636,33 @@ impl Device {
         let Some(chip) = chip else {
             return FIXED + k.guess() * k.work(len);
         };
+        let priced = |l: &tessera_work::Load| {
+            if streamed.is_empty() {
+                chip.estimate(l)
+            } else {
+                chip.estimate_streamed(l, streamed)
+            }
+            .seconds
+        };
+        let sh = streamed
+            .iter()
+            .fold(0, |h: u64, w| h.rotate_left(7) ^ w.to_bits());
         let est = if let Some(load_key) = k.load_key() {
-            let key = (kind, k.name(), load_key, len);
-            let fresh = || k.load(len).map(|l| chip.estimate(&l).seconds);
-            let print = printed(k);
+            let (key, fresh, print) = (
+                (kind, k.name(), load_key, len, sh),
+                || k.load(len).map(|l| priced(&l)),
+                printed(k),
+            );
             let hit = self.model_memo.borrow().get(&key).copied();
             if let Some((est, seen)) = hit {
                 // Another kernel under this key must load alike.
                 if cfg!(debug_assertions) && seen != print {
-                    let (a, b) = (est.map(f64::to_bits), fresh().map(f64::to_bits));
-                    assert_eq!(a, b, "{}: load_key misses a field", k.name());
+                    assert_eq!(
+                        est.map(f64::to_bits),
+                        fresh().map(f64::to_bits),
+                        "{}: load_key misses a field",
+                        k.name()
+                    );
                     self.model_memo.borrow_mut().insert(key, (est, print));
                 }
                 est
@@ -643,7 +672,7 @@ impl Device {
                 est
             }
         } else {
-            k.load(len).map(|l| chip.estimate(&l).seconds)
+            k.load(len).map(|l| priced(&l))
         };
         est.unwrap_or_else(|| FIXED + k.guess() * k.work(len))
     }
@@ -660,9 +689,18 @@ impl Device {
         if let Some(from) = from.filter(|z| *z != step.zone) {
             return self.transfer(from, step.zone, step.write.bytes()).map(Secs);
         }
-        let cold = plan.reads_weight(step) && self.streams(plan.weight_bytes());
-        let stored = |n| step.write.form.bytes(n);
-        self.launch_secs(step.zone, &step.kernel, step.write.len, stored, cold)
+        let ws = if self.streams(plan.weight_bytes()) {
+            plan.weight_reads(step)
+        } else {
+            Vec::new()
+        };
+        self.launch_secs(
+            step.zone,
+            &step.kernel,
+            step.write.len,
+            |n| step.write.form.bytes(n),
+            &ws,
+        )
     }
 
     /// The plan's estimated use of each resource.

@@ -199,14 +199,11 @@ fn deep_chain_stack() {
     let cpu = Device::default()
         .zoned(Cluster::cpu("cpu"))
         .adding(mk_rule("mixed_ways", propose_mixed));
-    let handle = std::thread::Builder::new()
+    let h = std::thread::Builder::new()
         .stack_size(2 << 20)
         .spawn(move || lower(&g, 0, &[(Rows, 4)], &cpu).unwrap())
         .unwrap();
-    assert_eq!(
-        handle.join().expect("deep chain overflow").steps.len(),
-        depth
-    );
+    assert_eq!(h.join().expect("deep chain overflow").steps.len(), depth);
 }
 
 fn uncovered(stages: &[Stage], device: &Device) -> Box<Uncovered> {
@@ -219,17 +216,18 @@ fn uncovered(stages: &[Stage], device: &Device) -> Box<Uncovered> {
 
 #[test]
 fn uncovered_skips_covered() {
-    let stages = [Stage::Center, Stage::UnitSum, Stage::Softmax];
     let cpu = Device::default()
         .zoned(Cluster::cpu("cpu"))
         .adding(mk_rule("fused_center", propose_fused));
-    assert_eq!(uncovered(&stages, &cpu).term, Term::Stage(Stage::Softmax));
+    assert_eq!(
+        uncovered(&[Stage::Center, Stage::UnitSum, Stage::Softmax], &cpu).term,
+        Term::Stage(Stage::Softmax)
+    );
 }
 
 /// Names the refused node under an absorbed one.
 #[test]
 fn uncovered_names_refusal() {
-    let stages = [Stage::Softmax, Stage::Center, Stage::UnitSum];
     let mut plat = gb10_platform();
     plat.limits.compiler = false;
     let gpu = Device::default()
@@ -237,10 +235,15 @@ fn uncovered_names_refusal() {
         .zoned(Cluster::one("gpu"))
         .adding(mk_rule("heavy_gpu", propose_heavy))
         .adding(mk_rule("fused_center", propose_fused));
-    let u = uncovered(&stages, &gpu);
-    assert_eq!(u.term, Term::Stage(Stage::Softmax));
-    assert_eq!(u.under, Some(Term::Stage(Stage::UnitSum)));
-    assert_eq!(u.refused.len(), 1);
+    let u = uncovered(&[Stage::Softmax, Stage::Center, Stage::UnitSum], &gpu);
+    assert_eq!(
+        (u.term, u.under, u.refused.len()),
+        (
+            Term::Stage(Stage::Softmax),
+            Some(Term::Stage(Stage::UnitSum)),
+            1
+        )
+    );
     assert_eq!(
         (u.refused[0].rule, &*u.refused[0].reason),
         ("heavy_gpu", "requires kernel compiler")
@@ -397,8 +400,11 @@ fn masked_topk_f32() {
         });
         let mut a = vec![add_in(&mut g, Role::Tokens, ft.clone())];
         if c {
-            let pt = TensorType::new([Rows], DType::U32);
-            a.push(add_in(&mut g, Role::Positions, pt));
+            a.push(add_in(
+                &mut g,
+                Role::Positions,
+                TensorType::new([Rows], DType::U32),
+            ));
         }
         let mop = if c {
             row(&[Causal])
@@ -407,14 +413,17 @@ fn masked_topk_f32() {
         };
         let mut cur = push(&mut g, mop, a, ft.clone());
         if r {
-            let rop = Op::View(View::Reshape(ft.shape.clone()));
-            cur = push(&mut g, rop, vec![cur], ft.clone());
+            cur = push(
+                &mut g,
+                Op::View(View::Reshape(ft.shape.clone())),
+                vec![cur],
+                ft.clone(),
+            );
         }
-        let s1 = row(&[Scale(1.0)]);
         let (op, ot, role) = if t {
             (tk(), u2(4), Role::Keys)
         } else {
-            (s1, ft, Role::Tokens)
+            (row(&[Scale(1.0)]), ft, Role::Tokens)
         };
         let out = push(&mut g, op, vec![cur], ot);
         add_out(&mut g, role, out);
@@ -561,15 +570,29 @@ fn weight_only(dims: &[u64], path: Vec<tessera_graph::PathSeg>) -> Graph {
 
 #[test]
 fn router_lane_default() {
-    let mut knobs = tessera_lower::Knobs::default();
-    // Unset, the lane serves one-row plans on sm_121 only.
-    assert!(
-        tessera_lower::router_side(&knobs, "sm_121", 1)
-            && !tessera_lower::router_side(&knobs, "sm_121", 2)
+    use tessera_lower::router_side as rs;
+    let mut k = tessera_lower::Knobs::default();
+    assert!(rs(&k, "sm_121", 1) && !rs(&k, "sm_121", 2) && !rs(&k, "sm_120", 1));
+    k.set("lanes:router", 0).unwrap();
+    assert!(!rs(&k, "sm_121", 1));
+    k.set("lanes:router", 1).unwrap();
+    assert!(rs(&k, "sm_120", 4));
+}
+
+/// Streaming follows a mixed weight's exact span, not its bound.
+#[test]
+fn mixed_span_streams() {
+    let g = weight_only(
+        &[32, 1024, 2048],
+        vec![tessera_graph::PathSeg::Field("w".into())],
     );
-    assert!(!tessera_lower::router_side(&knobs, "sm_120", 1));
-    knobs.set("lanes:router", 0).unwrap();
-    assert!(!tessera_lower::router_side(&knobs, "sm_121", 1));
-    knobs.set("lanes:router", 1).unwrap();
-    assert!(tessera_lower::router_side(&knobs, "sm_120", 4));
+    let mut pins = Pins::default().pin("w", named("trellis_mix_pmcgx").expect("mixed form"));
+    pins.mixed.insert("w".into(), vec![2; 32]);
+    let dev = Device::guess(&tessera_lower::Settings::default())
+        .on(gb10_platform())
+        .pinned(pins);
+    let parts = dev.division();
+    let tree = Tree::upto(&g, 0, Wants::ALL, &[], &[], &dev.pins, dev.kept, &parts, 0).unwrap();
+    let (exact, bound) = (tree.weight_bytes(&dev.pins), tree.bytes(T(0)));
+    assert!(!dev.streams(exact) && dev.streams(bound), "{exact} {bound}");
 }

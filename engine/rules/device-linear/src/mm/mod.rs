@@ -462,7 +462,7 @@ fn mm_load(k: &FastMm, _: usize) -> Option<Load> {
                 (320.0, 256.0, 48.0)
             };
             load.group_bytes = k.kind.smem(k.x_bf16, k.k.is_multiple_of(512)) as f64;
-            t.fresh = 0.0;
+            (t.fresh, t.serial) = (0.0, xt > 0);
             (
                 t.held,
                 t.bf16_flops,

@@ -33,6 +33,8 @@ pub struct Ops {
     pub f16: f64,
     pub e4m3: f64,
     pub e2m1: f64,
+    /// Whether cache loads wait for memory loads to finish.
+    pub serial: bool,
 }
 
 /// Decode instructions one probed trip costs, fitted on trellis kernels.

@@ -759,13 +759,23 @@ impl<'a> Tree<'a> {
         }
     }
     /// Bytes of every weight the tree reads.
-    pub fn weight_bytes(&self) -> usize {
-        let weight = |t: &T| self.leaf(*t) && self.weighed(*t);
+    pub fn weight_bytes(&self, pins: &Pins) -> usize {
         (0..self.len() as u32)
             .map(T)
-            .filter(weight)
-            .map(|t| self.bytes(t))
+            .filter(|t| self.leaf(*t) && self.weighed(*t))
+            .map(|t| self.weight_span(t, pins))
             .sum()
+    }
+    /// A weight's bytes, at its exact span when mixed.
+    pub fn weight_span(&self, t: T, pins: &Pins) -> usize {
+        let n = self.node(t);
+        if let Term::Leaf(Home::Weight(w)) = n.term {
+            let p = tessera_graph::PathSeg::dotted(&self.g.weights[w as usize].path);
+            if let Some(b) = pins.mixed_bytes(&p, self.share(t), &n.shape) {
+                return b;
+            }
+        }
+        self.bytes(t)
     }
     /// Whether `t` mutates kept rows or fixed state.
     pub fn appends(&self, t: T) -> bool {
@@ -869,7 +879,15 @@ impl<'a> Tree<'a> {
                 let early = (n.0 + 1..t.0).map(T).any(|u| {
                     (!inside.contains(&u) || kept.contains(&u)) && self.node(u).args.contains(&n)
                 });
-                if early {
+                // Map chains swallow joined stages, stranding `also`.
+                let chained = self.joins(n)
+                    && (t.0 + 1..self.len() as u32).map(T).any(|u| {
+                        let node = self.node(u);
+                        node.args.contains(&n)
+                            && node.args.contains(&t)
+                            && matches!(&node.term, Term::Stage(s) if map_stage(s).is_some())
+                    });
+                if early || chained {
                     return None;
                 }
                 absorbed.push(n);

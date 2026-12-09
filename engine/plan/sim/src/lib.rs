@@ -106,6 +106,11 @@ impl Estimate {
 pub trait Chip: std::fmt::Debug + Send + Sync {
     fn name(&self) -> &str;
     fn estimate(&self, load: &Load) -> Estimate;
+    /// The estimate when the `weights` it reads come from memory.
+    fn estimate_streamed(&self, load: &Load, weights: &[f64]) -> Estimate {
+        let _ = weights;
+        self.estimate(load)
+    }
     /// The least seconds any kernel needs for the same work.
     fn bound(&self, load: &Load) -> f64;
     /// Every constant the model reads, by name.
