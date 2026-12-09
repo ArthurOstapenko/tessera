@@ -118,7 +118,38 @@ tessera_lower::rule::gather! {
     pub static SPECS: scattered_collect::ScatteredSlice<&'static Spec>;
 }
 
-/// Checks every linked want against all release traces.
+/// A trace of a config outside the releases.
+pub struct Source {
+    pub name: &'static str,
+    pub graph: fn() -> Graph,
+}
+
+tessera_lower::rule::gather! {
+    /// Every source a `source!` links into this binary.
+    #[gather]
+    pub static SOURCES: scattered_collect::ScatteredSlice<Source>;
+}
+
+/// Registers the trace a want's `source` names: `source!("name", graph_fn)`.
+#[macro_export]
+macro_rules! source {
+    ($name:literal, $graph:expr) => {
+        const _: () = {
+            $crate::scatter! {
+                #[scatter($crate::SOURCES)]
+                static LISTED: $crate::Source = $crate::Source {
+                    name: $name,
+                    graph: $graph,
+                };
+            }
+        };
+    };
+}
+
+// A link section must hold one entry.
+crate::source!("", || unreachable!("the placeholder has no trace"));
+
+/// Checks every linked want against releases, or its source.
 pub fn wants_met() {
     let mut graphs = Vec::new();
     for spec in SPECS.iter() {
@@ -128,8 +159,15 @@ pub fn wants_met() {
         }
     }
     let graphs: Vec<&Graph> = graphs.iter().collect();
+    let listed = SOURCES.iter().filter(|s| !s.name.is_empty());
+    let sources: Vec<(&str, Graph)> = listed.map(|s| (s.name, (s.graph)())).collect();
+    let sources: Vec<(&str, &Graph)> = sources.iter().map(|(n, g)| (*n, g)).collect();
+    for (at, (name, _)) in sources.iter().enumerate() {
+        let twin = sources[..at].iter().any(|(known, _)| known == name);
+        assert!(!twin, "two sources share the name `{name}`");
+    }
     for want in tessera_composites::wants() {
-        let lost = tessera_composites::unmet(want, &graphs);
+        let lost = tessera_composites::undeclared(want, &graphs, &sources);
         assert_eq!(lost, None, "rule `{}`", want.rule);
     }
 }

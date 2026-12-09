@@ -26,6 +26,8 @@ pub struct Want {
     pub taps: &'static [&'static str],
     /// Each `body_hash` the rule is verified against.
     pub bodies: &'static [u64],
+    /// The registered trace of a composite outside the releases.
+    pub source: Option<&'static str>,
 }
 
 impl Want {
@@ -76,6 +78,7 @@ macro_rules! want {
             values: [$($value:literal),* $(,)?],
             $(counts: [$($count:literal),* $(,)?],)?
             $(taps: [$($tap:literal),* $(,)?],)?
+            $(source: $source:literal,)?
             bodies: [$($body:literal),* $(,)?] $(,)?
         }
     ) => {
@@ -89,6 +92,11 @@ macro_rules! want {
             counts: &[$($($count),*)?],
             taps: &[$($($tap),*)?],
             bodies: &[$($body),*],
+            source: {
+                let source: Option<&'static str> = None;
+                $(let source = Some($source);)?
+                source
+            },
         };
         const _: () = {
             $crate::scatter! {
@@ -211,6 +219,26 @@ pub fn nested(tree: &Tree, at: T, outer: &Want, want: &Want) -> Option<T> {
         return None;
     };
     tree.anchor(one)
+}
+
+/// Why no release or named source declares `want`.
+pub fn undeclared(want: &Want, release: &[&Graph], sources: &[(&str, &Graph)]) -> Option<String> {
+    let lost = unmet(want, release);
+    let Some(source) = want.source else {
+        return lost;
+    };
+    let (rule, name) = (want.rule, want.name);
+    if lost.is_none() {
+        return Some(format!(
+            "rule `{rule}`: a release declares `{name}`; remove source `{source}`"
+        ));
+    }
+    let Some((_, graph)) = sources.iter().find(|(known, _)| *known == source) else {
+        return Some(format!(
+            "rule `{rule}` names source `{source}`, which no model registers"
+        ));
+    };
+    unmet(want, &[graph])
 }
 
 /// Why no region of `graphs` meets `want`, if none does.

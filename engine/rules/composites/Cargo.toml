@@ -10,3 +10,6 @@ description = "Named composites: the ports and values a rule reads, checked agai
 scattered-collect = "0.22"
 tessera-graph = { workspace = true }
 tessera-lower = { workspace = true }
+
+[dev-dependencies]
+tessera-trace = { workspace = true }

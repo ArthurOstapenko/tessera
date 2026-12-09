@@ -2346,6 +2346,7 @@ dependencies = [
  "scattered-collect",
  "tessera-graph",
  "tessera-lower",
+ "tessera-trace",
 ]
 
 [[package]]
