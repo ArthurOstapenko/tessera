@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 use tessera_graph::{DimExpr, DimName, DimName::Rows, Graph, Op, View};
 use tessera_lower::{Device, Plan, Step, lower};
 fn sub(e: &mut DimExpr, v: u64) {

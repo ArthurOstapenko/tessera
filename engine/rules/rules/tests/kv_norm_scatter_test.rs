@@ -1,6 +1,6 @@
 //! Verifies fused per-head norm, RoPE, and kept-cache scatter.
 
-mod scope;
+use tessera_rule_cases::testing::scope;
 use tessera_rules as _;
 
 use tessera_graph::DimName::{Context, HeadDim, Heads, KvHeads, Rows, Seqs};

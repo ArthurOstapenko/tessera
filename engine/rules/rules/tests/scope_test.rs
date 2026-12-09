@@ -1,6 +1,6 @@
 //! Plan-row knob scoping for `bf16_multi` SwiGLU and `gdn_ab`.
 
-mod scope;
+use tessera_rule_cases::testing::scope;
 use tessera_rules as _;
 
 use tessera_lower::form::{BF16_FORM, F32_FORM};
