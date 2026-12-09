@@ -37,46 +37,19 @@ fn stacked_kernel(rows: usize, n: usize, k: usize, wide: bool) -> FastStacked {
 
 #[test]
 fn stacked_64_picks_prefill() {
-    let lanes = stacked_kernel(2048, 256, 512, false);
-    assert!(lanes.lanes_64());
-    assert!(lanes.tiled_64());
-    assert_eq!(
-        stacked_source_for(&lanes).entry(),
-        "tessera_stacked_lanes_64"
-    );
-    assert_eq!(
-        stacked_needs(&lanes).group_bytes,
-        64 * 18 * 4 * 2 + 64 * 40 * 2
-    );
-
-    let wide = stacked_kernel(2048, 512, 192, true);
-    assert!(wide.wide_64());
-    assert!(wide.tiled_64());
-    assert_eq!(stacked_source_for(&wide).entry(), "tessera_stacked_wide_64");
-
-    let decode_lanes = stacked_kernel(1, 256, 512, false);
-    assert!(!decode_lanes.tiled_64());
-    assert_eq!(
-        stacked_source_for(&decode_lanes).entry(),
-        "tessera_stacked_lanes_tc"
-    );
-
-    let decode_wide = stacked_kernel(1, 512, 192, true);
-    assert!(!decode_wide.tiled_64());
-    assert_eq!(
-        stacked_source_for(&decode_wide).entry(),
-        "tessera_stacked_wide"
-    );
-}
-
-#[test]
-fn stacked_source_has_64() {
     assert!(lanes_source().contains("tessera_stacked_lanes_tc("));
-    let src = stacked_source();
-    assert!(src.contains("tessera_stacked_wide"));
-    assert!(src.contains("tessera_stacked_lanes_64"));
-    assert!(src.contains("tessera_stacked_wide_64"));
-    assert!(src.contains("st_rope_tail"));
+    assert!(stacked_source().contains("st_rope_tail"));
+    for (rows, n, k, wide, want) in [
+        (2048, 256, 512, false, "tessera_stacked_lanes_64"),
+        (2048, 512, 192, true, "tessera_stacked_wide_64"),
+        (1, 256, 512, false, "tessera_stacked_lanes_tc"),
+        (1, 512, 192, true, "tessera_stacked_wide"),
+    ] {
+        let s = stacked_kernel(rows, n, k, wide);
+        assert_eq!(stacked_source_for(&s).entry(), want);
+    }
+    let lanes = stacked_kernel(2048, 256, 512, false);
+    assert_eq!(stacked_needs(&lanes).group_bytes, 64 * 18 * 8 + 64 * 80);
 }
 
 #[test]
@@ -163,5 +136,50 @@ fn stacked_fuses_join_rope() {
             assert_eq!(fused.reads.len(), 4);
             assert_eq!(fused.kernel.source().entry(), want);
         }
+    }
+}
+
+#[test]
+fn sm121_i8g64_tiled64_thresholds() {
+    let i8 = tessera_lower::form::named("int8_g64").unwrap();
+    let dev = |arch: &str, f| {
+        let mut p = Platform::host(Limits::assumed());
+        (p.backend, p.arch, p.units, p.bandwidth) = ("cuda".into(), arch.into(), 48, 273e9);
+        Device::default()
+            .on(p)
+            .pinned(Pins::all(f).activations(BF16_FORM))
+    };
+    let mut g_w = tessera_testkit::graphs::blocks(&[Dim::bounded(Rows, 64)], [16, 192, 512]);
+    let mut g_l = tessera_testkit::graphs::blocks(&[Dim::bounded(Rows, 64)], [16, 256, 256]);
+    let m = g_l.entries[0].outputs[0].node.0 as usize;
+    g_l.nodes[m].args[1] = g_l.nodes[g_l.nodes[m].args[1].0 as usize].args[0];
+    for g in [&mut g_w, &mut g_l] {
+        g.entries[0].inputs[0].ty.dtype = DType::Bf16;
+        let x = g.nodes[g.entries[0].outputs[0].node.0 as usize].args[0].0 as usize;
+        g.nodes[x].ty.dtype = DType::Bf16;
+    }
+    let (g1, gbf, rtx) = (
+        dev("sm_121", i8),
+        dev("sm_121", BF16_FORM),
+        dev("sm_120", i8),
+    );
+    let cases = [
+        (&g_l, &g1, 4, "tessera_stacked_lanes_r4"),
+        (&g_l, &g1, 5, "tessera_stacked_lanes_64"),
+        (&g_l, &rtx, 8, "tessera_stacked_lanes_16"),
+        (&g_l, &gbf, 8, "tessera_stacked_lanes_tc"),
+        (&g_w, &g1, 8, "tessera_stacked_wide"),
+        (&g_w, &g1, 12, "tessera_stacked_wide_64"),
+        (&g_w, &rtx, 12, "tessera_stacked_wide"),
+        (&g_w, &gbf, 12, "tessera_stacked_wide"),
+    ];
+    for (g, d, r, want) in cases {
+        let p = lower(g, 0, &[(Rows, r)], d).unwrap();
+        let s = p
+            .steps
+            .iter()
+            .find(|s| s.kernel.name().starts_with("fast_stacked"))
+            .unwrap();
+        assert_eq!(s.kernel.source().entry(), want, "rows={r}");
     }
 }

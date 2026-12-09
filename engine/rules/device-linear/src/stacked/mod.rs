@@ -19,8 +19,10 @@ tessera_registry::knob_table! {
     kernel "fast_stacked_wide" as WideTune;
     tiled64_min_rows = 17, knob 1..=4096;
     tiled128_min_rows = 128, knob 64..=4096;
+    i8g64_min_rows, knob 1..=4096, unset;
     min_blocks, knob 1..=16, unset;
     w64_min_blocks, knob 1..=16, unset;
+    i8g64_min_rows = 12, chip "sm_121";
 }
 
 tessera_registry::knob_table! {
@@ -28,9 +30,11 @@ tessera_registry::knob_table! {
     tiled64_min_rows = 32, knob 1..=4096;
     tiled128_min_rows = 128, knob 64..=4096;
     lanes16_min_rows = 5, knob 1..=64;
+    i8g64_min_rows, knob 1..=4096, unset;
     min_blocks, knob 1..=16, unset;
     tc_min_blocks, knob 1..=16, unset;
     l64_min_blocks, knob 1..=16, unset;
+    i8g64_min_rows = 5, chip "sm_121";
 }
 
 tessera_device::device_module!(pub(crate) stacked_source, stacked_source_with = Cuda("stacked.kernel", STACKED, crate::LOCAL));
@@ -628,11 +632,6 @@ pub(crate) fn check_stacked(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, Str
         WideTune::at(&tree.knobs, target),
         LanesTune::at(&tree.knobs, target),
     );
-    let (tiled64_min_rows, tiled128_min_rows) = if wide {
-        (w.tiled64_min_rows(), w.tiled128_min_rows())
-    } else {
-        (l.tiled64_min_rows(), l.tiled128_min_rows())
-    };
     let sm80 = tree
         .chip
         .strip_prefix("sm_")
@@ -642,6 +641,20 @@ pub(crate) fn check_stacked(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, Str
                 .ok()
         })
         .is_some_and(|v| v >= 80);
+    let i8g64_fast = i8g == 64 && x_bf16 && k.is_multiple_of(64) && n.is_multiple_of(64) && sm80;
+    let (tiled64_min_rows, tiled128_min_rows) = if wide {
+        let t64 = i8g64_fast
+            .then(|| w.i8g64_min_rows())
+            .flatten()
+            .unwrap_or_else(|| w.tiled64_min_rows());
+        (t64, w.tiled128_min_rows())
+    } else {
+        let t64 = i8g64_fast
+            .then(|| l.i8g64_min_rows())
+            .flatten()
+            .unwrap_or_else(|| l.tiled64_min_rows());
+        (t64, l.tiled128_min_rows())
+    };
     let mut k = FastStacked {
         len,
         batches,
@@ -665,7 +678,7 @@ pub(crate) fn check_stacked(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, Str
         i8g64_bn: 0,
         form,
     };
-    if k.tiled_64() && i8g == 64 && x_bf16 && k.k.is_multiple_of(64) && sm80 {
+    if k.tiled_64() && i8g64_fast {
         k.i8g64_bn = if k.n.is_multiple_of(128) && rows >= tiled128_min_rows {
             128
         } else {
