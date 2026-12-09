@@ -193,8 +193,8 @@ fn min_tokens_eos_guide() {
         min_tokens: 2,
         max_tokens: 4,
         think: Some(tessera_engine_hooks::ThinkLimit {
-            open: 1,
-            close: 2,
+            open: tessera_engine_hooks::TokenSeq::one(1),
+            close: tessera_engine_hooks::TokenSeq::one(2),
             budget: 0,
             inside: true,
         }),

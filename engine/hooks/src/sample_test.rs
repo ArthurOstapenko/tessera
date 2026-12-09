@@ -1,10 +1,10 @@
 use crate::sample::{Sampling, check_top, exp_f32};
-use crate::{Request, ThinkLimit, ThinkPhase};
+use crate::{Request, ThinkLimit, ThinkPhase, TokenSeq};
 use tessera_engine_comm::{Reader, Writer};
 
 const LIMIT: ThinkLimit = ThinkLimit {
-    open: 1,
-    close: 2,
+    open: TokenSeq::one(1),
+    close: TokenSeq::one(2),
     budget: 3,
     inside: false,
 };
@@ -41,12 +41,26 @@ fn top_logprobs_sorted() {
 #[test]
 fn think_crosses_ranks() {
     let phase = Some(ThinkPhase {
-        open: 1,
-        close: 2,
+        open: TokenSeq::one(1),
+        close: TokenSeq::one(2),
+        inside: true,
+    });
+    let multi_open = TokenSeq::from_slice(&[10, 11, 12]).unwrap();
+    let multi_close = TokenSeq::from_slice(&[20, 11, 12]).unwrap();
+    let multi_limit = Some(ThinkLimit {
+        open: multi_open,
+        close: multi_close,
+        budget: 64,
+        inside: true,
+    });
+    let multi_phase = Some(ThinkPhase {
+        open: multi_open,
+        close: multi_close,
         inside: true,
     });
     for (think, think_phase, think_temperature, logprobs) in [
         (Some(LIMIT), phase, Some(0.9), Some(0)),
+        (multi_limit, multi_phase, Some(0.6), Some(2)),
         (None, None, None, None),
         (None, phase, Some(0.0), Some(5)),
     ] {

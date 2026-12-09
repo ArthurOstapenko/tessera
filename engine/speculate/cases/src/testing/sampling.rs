@@ -2,11 +2,11 @@
 
 use tessera_engine_hooks::gumbel::{GumbelKey, decode_lattice, decode_logits};
 use tessera_engine_hooks::sample::{Sampler, Sampling, Target, accept};
-use tessera_engine_hooks::{Allowed, Pick, Request, ThinkLimit, ThinkPhase, Thought};
+use tessera_engine_hooks::{Allowed, Pick, Request, ThinkLimit, ThinkPhase, TokenSeq};
 
 const LIMIT: ThinkLimit = ThinkLimit {
-    open: 1,
-    close: 2,
+    open: TokenSeq::one(1),
+    close: TokenSeq::one(2),
     budget: 3,
     inside: false,
 };
@@ -176,15 +176,11 @@ fn think_limit_holds() {
 }
 
 fn think_limit_bounds() {
-    let at = |inside, spent| Thought {
-        inside,
-        spent,
-        cut: false,
-    };
-    assert_eq!(LIMIT.of(&[0, 2, 1, 0, 2, 0, 1, 1]), at(true, 2));
+    let at = |t: tessera_engine_hooks::Thought| (t.inside, t.spent, t.cut);
+    assert_eq!(at(LIMIT.of(&[0, 2, 1, 0, 2, 0, 1, 1])), (true, 2, false));
     let (mut open, mut zero) = (LIMIT, LIMIT);
     (open.inside, zero.budget) = (true, 0);
-    assert_eq!(open.of(&[0, 2, 0]), at(false, 1));
+    assert_eq!(at(open.of(&[0, 2, 0])), (false, 1, false));
     let (close, no_open) = (Some(Allowed::One(2)), Some(Allowed::Except(vec![1])));
     let cut = Some(Allowed::Except(vec![1, 9]));
     let few = Allowed::Few(vec![0, 3]);
@@ -206,12 +202,51 @@ fn think_limit_bounds() {
             "{reply:?}"
         );
     }
+    // Multi-token markers force close sequentially and ban final open.
+    let xtml = ThinkLimit {
+        open: TokenSeq::from_slice(&[10, 11, 12]).unwrap(),
+        close: TokenSeq::from_slice(&[20, 11, 12]).unwrap(),
+        budget: 2,
+        inside: true,
+    };
+    assert_eq!(xtml.narrow(xtml.of(&[5]), None, None, &[9]), None);
+    assert_eq!(
+        xtml.narrow(xtml.of(&[5, 6]), None, None, &[9]),
+        Some(Allowed::One(20))
+    );
+    assert_eq!(
+        xtml.narrow(xtml.of(&[5, 6, 20]), None, None, &[9]),
+        Some(Allowed::One(11))
+    );
+    assert_eq!(
+        xtml.narrow(xtml.of(&[5, 6, 20, 11]), None, None, &[9]),
+        Some(Allowed::One(12))
+    );
+    // Partial natural close finishes without duplicating the first token.
+    assert_eq!(
+        xtml.narrow(xtml.of(&[5, 20]), None, None, &[9]),
+        Some(Allowed::One(11))
+    );
+    // After close, ban stop but keep the first open token.
+    assert_eq!(
+        xtml.narrow(xtml.of(&[5, 6, 20, 11, 12]), None, None, &[9]),
+        Some(Allowed::Except(vec![9]))
+    );
+    // First open token stays allowed until its prefix matches.
+    assert_eq!(
+        xtml.narrow(xtml.of(&[5, 6, 20, 11, 12, 10]), None, None, &[9]),
+        None
+    );
+    assert_eq!(
+        xtml.narrow(xtml.of(&[5, 6, 20, 11, 12, 10, 11]), None, None, &[9]),
+        Some(Allowed::Except(vec![12]))
+    );
 }
 
 fn think_phase_sampling() {
     let phase = ThinkPhase {
-        open: 1,
-        close: 2,
+        open: TokenSeq::one(1),
+        close: TokenSeq::one(2),
         inside: true,
     };
     let sampling = Sampling {
@@ -302,7 +337,7 @@ fn think_phase_sampling() {
     };
     let gk = GumbelKey {
         sampling: gs,
-        think_phase: Some((phase, true)),
+        think_phase: Some((phase, phase.start())),
         seed: 77,
         pos: 0,
     };

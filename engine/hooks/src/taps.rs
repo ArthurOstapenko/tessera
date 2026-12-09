@@ -36,12 +36,12 @@ impl Pick {
         let mut phase = sampler.think_phase;
         let mut picks = Vec::with_capacity(n);
         for r in 0..n {
-            let inside = phase.is_some_and(|(_, inside)| inside);
+            let inside = phase.is_some_and(|(_, s)| s.inside);
             let sample = sampler.ahead_row_temp(drafts.len(), request.sampling.temp_for(inside));
             let draft = drafts.get(r).copied().unwrap_or(NO_DRAFT);
             picks.push(Pick::Draw(VerifyRow::new(sample, draft, (at + r) as u32)));
-            if let (Some((p, inside)), Some(&d)) = (&mut phase, drafts.get(r)) {
-                *inside = p.after(*inside, d);
+            if let (Some((p, state)), Some(&d)) = (&mut phase, drafts.get(r)) {
+                *state = p.after(*state, d);
             }
         }
         picks
@@ -125,30 +125,127 @@ impl VerifyOut {
     }
 }
 
+/// Up to four token ids forming a think-block marker.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenSeq {
+    pub ids: [u32; 4],
+    pub len: u8,
+}
+
+impl TokenSeq {
+    /// A single-token marker.
+    pub const fn one(id: u32) -> Self {
+        Self {
+            ids: [id, 0, 0, 0],
+            len: 1,
+        }
+    }
+
+    /// A marker from `1..=4` token ids.
+    pub fn from_slice(ids: &[u32]) -> Option<Self> {
+        if ids.is_empty() || ids.len() > 4 {
+            return None;
+        }
+        let mut buf = [0u32; 4];
+        buf[..ids.len()].copy_from_slice(ids);
+        Some(Self {
+            ids: buf,
+            len: ids.len() as u8,
+        })
+    }
+
+    /// The marker's token ids.
+    pub fn as_slice(&self) -> &[u32] {
+        &self.ids[..usize::from(self.len)]
+    }
+
+    /// Longest marker prefix matching the end of `tail[..tail_len]`.
+    pub fn prefix_in(&self, tail: &[u32; 4], tail_len: u8) -> usize {
+        let want = self.as_slice();
+        let have = &tail[..usize::from(tail_len)];
+        let hi = want.len().min(have.len());
+        for k in (1..=hi).rev() {
+            if have[have.len() - k..] == want[..k] {
+                return k;
+            }
+        }
+        0
+    }
+
+    /// Whether `tail[..tail_len]` ends with this marker.
+    pub fn matched(&self, tail: &[u32; 4], tail_len: u8) -> bool {
+        let n = usize::from(self.len);
+        n > 0 && self.prefix_in(tail, tail_len) == n
+    }
+}
+
+fn push_tail(mut tail: [u32; 4], len: u8, id: u32) -> ([u32; 4], u8) {
+    let n = usize::from(len);
+    if n < 4 {
+        tail[n] = id;
+        (tail, len + 1)
+    } else {
+        tail.copy_within(1..4, 0);
+        tail[3] = id;
+        (tail, 4)
+    }
+}
+
+/// Running state of a `ThinkPhase` tracker across multi-token markers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PhaseState {
+    pub inside: bool,
+    pub tail: [u32; 4],
+    pub tail_len: u8,
+}
+
 /// Think block markers and initial state for phase-aware sampling.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThinkPhase {
-    pub open: u32,
-    pub close: u32,
+    pub open: TokenSeq,
+    pub close: TokenSeq,
     /// Whether the answer starts inside a think block.
     pub inside: bool,
 }
 
 impl ThinkPhase {
-    /// Whether the answer is inside a think block after `id`.
-    pub fn after(&self, inside: bool, id: u32) -> bool {
-        match inside {
-            false => id == self.open,
-            true => id != self.close,
+    /// The state before the first answer token.
+    pub fn start(&self) -> PhaseState {
+        PhaseState {
+            inside: self.inside,
+            tail: [0; 4],
+            tail_len: 0,
+        }
+    }
+
+    /// The phase state after `id`.
+    pub fn after(&self, s: PhaseState, id: u32) -> PhaseState {
+        let (tail, tail_len) = push_tail(s.tail, s.tail_len, id);
+        let hit = match s.inside {
+            false => self.open.matched(&tail, tail_len),
+            true => self.close.matched(&tail, tail_len),
+        };
+        if hit {
+            PhaseState {
+                inside: !s.inside,
+                tail: [0; 4],
+                tail_len: 0,
+            }
+        } else {
+            PhaseState {
+                inside: s.inside,
+                tail,
+                tail_len,
+            }
         }
     }
 }
 
-/// At most `budget` tokens between `open` and `close` ids.
+/// At most `budget` tokens between `open` and `close` markers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThinkLimit {
-    pub open: u32,
-    pub close: u32,
+    pub open: TokenSeq,
+    pub close: TokenSeq,
     pub budget: u32,
     /// Whether the answer starts inside a block.
     pub inside: bool,
@@ -162,6 +259,9 @@ pub struct Thought {
     pub spent: u32,
     /// Whether the last id closed a block past the budget.
     pub cut: bool,
+    /// Recent token ids for multi-token marker matching.
+    pub tail: [u32; 4],
+    pub tail_len: u8,
 }
 
 impl ThinkLimit {
@@ -171,17 +271,44 @@ impl ThinkLimit {
             inside: self.inside,
             spent: 0,
             cut: false,
+            tail: [0; 4],
+            tail_len: 0,
         }
     }
 
     /// The place after `id`.
     pub fn after(&self, t: Thought, id: u32) -> Thought {
-        let (inside, spent, cut) = match t.inside {
-            false => (id == self.open, t.spent, false),
-            true if id == self.close => (false, t.spent, t.spent >= self.budget),
-            true => (true, t.spent + 1, false),
-        };
-        Thought { inside, spent, cut }
+        let (tail, tail_len) = push_tail(t.tail, t.tail_len, id);
+        match t.inside {
+            false if self.open.matched(&tail, tail_len) => Thought {
+                inside: true,
+                spent: t.spent,
+                cut: false,
+                tail: [0; 4],
+                tail_len: 0,
+            },
+            false => Thought {
+                inside: false,
+                spent: t.spent,
+                cut: false,
+                tail,
+                tail_len,
+            },
+            true if self.close.matched(&tail, tail_len) => Thought {
+                inside: false,
+                spent: t.spent,
+                cut: t.spent >= self.budget,
+                tail: [0; 4],
+                tail_len: 0,
+            },
+            true => Thought {
+                inside: true,
+                spent: t.spent + 1,
+                cut: false,
+                tail,
+                tail_len,
+            },
+        }
     }
 
     /// The place after `reply`.
@@ -194,7 +321,7 @@ impl ThinkLimit {
         t.spent >= self.budget
     }
 
-    /// Bound: `close` inside, else no `open`, nor `stop` after cuts.
+    /// Bound: next `close` inside, else final `open` and `stop`.
     pub fn narrow(
         &self,
         t: Thought,
@@ -206,13 +333,27 @@ impl ThinkLimit {
             return None;
         }
         let base = allowed.unwrap_or(&Allowed::Any);
-        // A guide that forbids `close` keeps its set.
-        Some(match t.inside {
-            true if base.allows(self.close) => Allowed::One(self.close),
-            true => base.clone(),
-            false if t.cut => base.ban(&[self.open], words).ban(stop, words),
-            false => base.ban(&[self.open], words),
-        })
+        if t.inside {
+            let p = self.close.prefix_in(&t.tail, t.tail_len);
+            let next = self.close.ids[p.min(usize::from(self.close.len).saturating_sub(1))];
+            // A guide that forbids `next` keeps its set.
+            return Some(if base.allows(next) {
+                Allowed::One(next)
+            } else {
+                base.clone()
+            });
+        }
+        let open_len = usize::from(self.open.len);
+        let ban_open = open_len > 0 && self.open.prefix_in(&t.tail, t.tail_len) == open_len - 1;
+        match (ban_open, t.cut) {
+            (true, true) => Some(
+                base.ban(&[self.open.ids[open_len - 1]], words)
+                    .ban(stop, words),
+            ),
+            (true, false) => Some(base.ban(&[self.open.ids[open_len - 1]], words)),
+            (false, true) => Some(base.ban(stop, words)),
+            (false, false) => None,
+        }
     }
 }
 

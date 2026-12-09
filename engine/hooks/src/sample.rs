@@ -97,7 +97,7 @@ impl Sampling {
     }
 }
 
-pub use crate::taps::{ThinkLimit, ThinkPhase, Thought};
+pub use crate::taps::{PhaseState, ThinkLimit, ThinkPhase, Thought, TokenSeq};
 mod emit;
 pub mod plan;
 pub use emit::{commit_tokens, emit_token, send_done};
@@ -111,7 +111,7 @@ pub struct Sampler {
     /// The thinking limit, and where the answer stands.
     pub think: Option<(ThinkLimit, Thought)>,
     /// Think block phase tracker for phase-aware temperature.
-    pub think_phase: Option<(ThinkPhase, bool)>,
+    pub think_phase: Option<(ThinkPhase, PhaseState)>,
     /// Stop ids, banned right after a forced close.
     pub stop: Vec<u32>,
 }
@@ -141,7 +141,7 @@ impl Sampler {
 
     /// Whether the sampler is inside a think block.
     pub fn in_think(&self) -> bool {
-        self.think_phase.is_some_and(|(_, inside)| inside)
+        self.think_phase.is_some_and(|(_, s)| s.inside)
     }
 
     /// Active temperature for the next pick.
@@ -183,7 +183,7 @@ impl Sampler {
         });
         Self {
             think: request.think.map(|l| (l, l.start())),
-            think_phase: phase.map(|p| (p, p.inside)),
+            think_phase: phase.map(|p| (p, p.start())),
             stop: request
                 .think
                 .map_or_else(Vec::new, |_| request.stop.clone()),
@@ -196,8 +196,8 @@ impl Sampler {
         if let Some((limit, at)) = &mut self.think {
             *at = ids.iter().fold(*at, |t, &id| limit.after(t, id));
         }
-        if let Some((p, inside)) = &mut self.think_phase {
-            *inside = ids.iter().fold(*inside, |x, &id| p.after(x, id));
+        if let Some((p, state)) = &mut self.think_phase {
+            *state = ids.iter().fold(*state, |x, &id| p.after(x, id));
         }
     }
 
@@ -349,7 +349,7 @@ impl Sampler {
     ) -> (usize, u32) {
         let (n, mut ahead, mut phase) = (drafts.len(), self.think, self.think_phase);
         let build = |ah: &mut Option<(ThinkLimit, Thought)>,
-                     ph: &mut Option<(ThinkPhase, bool)>,
+                     ph: &mut Option<(ThinkPhase, PhaseState)>,
                      i: usize,
                      row: &mut [f32]| {
             if i < fixed {
@@ -359,13 +359,13 @@ impl Sampler {
                 .get(i)
                 .map_or((None, &[][..]), |(a, e)| (Some(a), &e[..]));
             let nar = ah.and_then(|(l, t)| l.narrow(t, al, None, &self.stop));
-            let temp = self.cfg.temp_for(ph.is_some_and(|(_, inside)| inside));
+            let temp = self.cfg.temp_for(ph.is_some_and(|(_, s)| s.inside));
             let w = self.weights_with_temp(temp, row, nar.as_ref().or(al), ed);
             if let (Some((l, t)), Some(&d)) = (ah, drafts.get(i)) {
                 *t = l.after(*t, d);
             }
-            if let (Some((p, inside)), Some(&d)) = (ph, drafts.get(i)) {
-                *inside = p.after(*inside, d);
+            if let (Some((p, state)), Some(&d)) = (ph, drafts.get(i)) {
+                *state = p.after(*state, d);
             }
             w
         };

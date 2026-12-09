@@ -87,8 +87,8 @@ fn dflash_holds_think_limit() {
     let plain = gen_ids(&mut base, ask(None, &[]));
     let close = u32::from(plain[2] == 0);
     let think = Some(ThinkLimit {
-        open: plain[0],
-        close,
+        open: tessera_engine::TokenSeq::one(plain[0]),
+        close: tessera_engine::TokenSeq::one(close),
         budget: 2,
         inside: true,
     });

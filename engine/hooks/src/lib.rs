@@ -40,7 +40,7 @@ pub use kept::{EXACT_SPLIT_MIN_PROMPT, EXACT_TAIL_SPLIT, ExactAdopt, Kept, SnapT
 pub use lanes::Lanes;
 pub use place::{Place, open_rank, resolve_activations, resolve_engine, stored_device};
 pub use ple::{PleConfig, PleRowFormat, PleShard, PleStore, PleTable};
-pub use sample::{Sampler, ThinkLimit, ThinkPhase, Thought};
+pub use sample::{PhaseState, Sampler, ThinkLimit, ThinkPhase, Thought, TokenSeq};
 pub use slot_snaps::{SlotSnaps, release_snaps};
 pub use taps::{Pick, TapsBuf, TapsIn, VerifyOut, VerifyRows, read_dev_cols, split_taps};
 pub use visual::match_key;
@@ -214,6 +214,18 @@ pub fn retire_finished<T>(items: &mut Vec<T>, finished: &[bool]) -> Vec<T> {
         .collect()
 }
 
+fn encode_seq(out: &mut Vec<u32>, seq: TokenSeq) {
+    out.push(u32::from(seq.len));
+    out.extend_from_slice(seq.as_slice());
+}
+
+fn decode_seq(s: &[u32]) -> Option<(TokenSeq, &[u32])> {
+    let (&len, rest) = s.split_first()?;
+    let n = usize::try_from(len).ok()?;
+    let (ids, tail) = rest.split_at_checked(n)?;
+    Some((TokenSeq::from_slice(ids)?, tail))
+}
+
 impl Request {
     /// True when fast argmax without logits satisfies the request.
     pub fn fast_greedy(&self) -> bool {
@@ -222,12 +234,18 @@ impl Request {
 
     /// Writes the fields follower ranks decode with.
     pub fn encode(&self, w: &mut Writer) {
-        let think = self.think.map_or_else(Vec::new, |t| {
-            vec![t.open, t.close, t.budget, u32::from(t.inside)]
-        });
-        let think_phase = self
-            .think_phase
-            .map_or_else(Vec::new, |p| vec![p.open, p.close, u32::from(p.inside)]);
+        let mut think = Vec::new();
+        if let Some(t) = self.think {
+            encode_seq(&mut think, t.open);
+            encode_seq(&mut think, t.close);
+            think.extend_from_slice(&[t.budget, u32::from(t.inside)]);
+        }
+        let mut think_phase = Vec::new();
+        if let Some(p) = self.think_phase {
+            encode_seq(&mut think_phase, p.open);
+            encode_seq(&mut think_phase, p.close);
+            think_phase.push(u32::from(p.inside));
+        }
         w.u32(self.max_tokens as u32)
             .u32s(&self.tokens)
             .u32s(&self.stop)
@@ -242,24 +260,36 @@ impl Request {
     /// A request that `encode` wrote.
     pub fn decode(r: &mut Reader) -> Option<Self> {
         let (max_tokens, tokens, stop) = (r.u32()? as usize, r.u32s()?, r.u32s()?);
-        let think = match r.u32s()?[..] {
-            [] => None,
-            [open, close, budget, inside] => Some(ThinkLimit {
+        let raw_think = r.u32s()?;
+        let think = if raw_think.is_empty() {
+            None
+        } else {
+            let (open, rest) = decode_seq(&raw_think)?;
+            let (close, rest) = decode_seq(rest)?;
+            let &[budget, inside] = rest else {
+                return None;
+            };
+            Some(ThinkLimit {
                 open,
                 close,
                 budget,
                 inside: inside != 0,
-            }),
-            _ => return None,
+            })
         };
-        let think_phase = match r.u32s()?[..] {
-            [] => None,
-            [open, close, inside] => Some(ThinkPhase {
+        let raw_phase = r.u32s()?;
+        let think_phase = if raw_phase.is_empty() {
+            None
+        } else {
+            let (open, rest) = decode_seq(&raw_phase)?;
+            let (close, rest) = decode_seq(rest)?;
+            let &[inside] = rest else {
+                return None;
+            };
+            Some(ThinkPhase {
                 open,
                 close,
                 inside: inside != 0,
-            }),
-            _ => return None,
+            })
         };
         let logprobs = match r.u32s()?[..] {
             [] => None,

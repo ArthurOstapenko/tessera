@@ -238,8 +238,8 @@ fn gumbel_exact_parity() {
 fn rules_fixed_prefix() {
     let tr = SpecTree::linear(0, &[1, 2]).unwrap();
     let think = Some(ThinkLimit {
-        open: 4,
-        close: 5,
+        open: tessera_engine_hooks::TokenSeq::one(4),
+        close: tessera_engine_hooks::TokenSeq::one(5),
         budget: 2,
         inside: true,
     });

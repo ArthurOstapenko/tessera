@@ -205,8 +205,8 @@ fn dfly_batch_matches_single() {
     let [want0, want1] = [p0.as_slice(), p1.as_slice()].map(|p| gen_ids(&mut base, req(p, 8)));
     // A zero budget bans the first greedy id.
     let think = Some(ThinkLimit {
-        open: want0[0],
-        close: want0[1],
+        open: tessera_engine::TokenSeq::one(want0[0]),
+        close: tessera_engine::TokenSeq::one(want0[1]),
         budget: 0,
         inside: false,
     });

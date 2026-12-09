@@ -49,8 +49,8 @@ pub use sample::Sampling;
 pub use schedule::{Batch, Fair, Parked};
 pub use step_graph::{StepInput, StepRunner};
 pub use tessera_engine_hooks::{
-    Error, Event, Place, Read, Reason, Request, Row, Sink, ThinkLimit, ThinkPhase, VisualPrompt,
-    VisualSpan, row_bucket,
+    Error, Event, PhaseState, Place, Read, Reason, Request, Row, Sink, ThinkLimit, ThinkPhase,
+    TokenSeq, VisualPrompt, VisualSpan, row_bucket,
 };
 pub(crate) use tessera_engine_hooks::{Hooks, TokenLogprob};
 pub use tessera_engine_hooks::{PleConfig, PleRowFormat, PleShard, PleStore, PleTable};

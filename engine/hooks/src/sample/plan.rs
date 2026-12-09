@@ -162,8 +162,8 @@ impl Sampler {
                     if let Some((l, t)) = &mut ahead {
                         *t = l.after(*t, plan.tokens[i]);
                     }
-                    if let Some((p, inside)) = &mut phase {
-                        *inside = p.after(*inside, plan.tokens[i]);
+                    if let Some((p, state)) = &mut phase {
+                        *state = p.after(*state, plan.tokens[i]);
                     }
                 }
                 continue;
@@ -173,7 +173,7 @@ impl Sampler {
             let (allowed, edits) = (&plan.rules[i].0, plan.rules[i].1.as_slice());
             let left = hold.1.saturating_sub(i.saturating_sub(fixed));
             let limited = self.narrow_then_ban(ahead, Some(allowed), hold.0, left, words);
-            let temp = self.cfg.temp_for(phase.is_some_and(|(_, inside)| inside));
+            let temp = self.cfg.temp_for(phase.is_some_and(|(_, s)| s.inside));
             let weights = self.weights_with_temp(temp, row, limited.as_ref(), edits);
             let id = match self.gumbel {
                 Some((seed, base)) => weights.draw_gumbel(seed, base + drawn),
@@ -191,8 +191,8 @@ impl Sampler {
                 if let Some((l, t)) = &mut ahead {
                     *t = l.after(*t, id);
                 }
-                if let Some((p, inside)) = &mut phase {
-                    *inside = p.after(*inside, id);
+                if let Some((p, state)) = &mut phase {
+                    *state = p.after(*state, id);
                 }
                 continue;
             }

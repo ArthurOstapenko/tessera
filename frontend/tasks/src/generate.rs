@@ -15,7 +15,10 @@ use std::sync::{Arc, Mutex, mpsc};
 use tessera_chat::{
     EDGE_MARK, Message, MessagePart, PLAIN_MARK, RenderOptions, ResponseParser, Template,
 };
-use tessera_engine::{Event, Read, Reason, Request, SpecStats, Stacked, ThinkLimit, VisualPrompt};
+use tessera_engine::{
+    Event, PhaseState, Read, Reason, Request, SpecStats, Stacked, ThinkLimit, ThinkPhase, TokenSeq,
+    VisualPrompt,
+};
 use tessera_tokenize::hf::Hf;
 
 /// A queued request, its sink, and its waiting guard.
@@ -410,7 +413,7 @@ impl Generate {
                     }
                 });
                 if let Some(p) = think_phase.as_mut() {
-                    p.inside = reply.iter().fold(p.inside, |i, &id| p.after(i, id));
+                    p.inside = reply.iter().fold(p.start(), |s, &id| p.after(s, id)).inside;
                 }
                 [prompt, reply.to_vec()].concat()
             }
@@ -454,11 +457,17 @@ impl Queued {
             if params.loop_guard == Ask::Server {
                 return Ok(None);
             }
-            let why = "loop_guard needs think markers that are one token each";
+            let why = "loop_guard needs think markers of 4 tokens or fewer";
             return Err(Box::new(Refused(why.into(), "loop_guard")));
         };
         let phrase = generate.tokenizer.encode(&spec.text)?;
         let limit = scopes::think_limit(response, &generate.tokenizer, params)?;
+        let phase = ThinkPhase {
+            open,
+            close,
+            inside: params.starts_thinking,
+        };
+        let phase_state = phase.start();
         let jobs = self.jobs.lock().map_err(|_| "the engine stopped")?;
         Ok(Some(Box::new(Watch {
             guard: LoopGuard::new(spec, phrase, ids),
@@ -466,9 +475,8 @@ impl Queued {
             visual: visual.clone(),
             params: params.clone(),
             reply: Vec::new(),
-            open,
-            close,
-            inside: params.starts_thinking,
+            phase,
+            phase_state,
             closed: false,
             limit,
             queue: jobs.clone(),
@@ -478,21 +486,22 @@ impl Queued {
     }
 }
 
-/// Single-token think markers, and the close the guard puts in.
+/// Think markers up to four tokens, plus guard close ids.
 fn loopguard_marks(
     response: Option<&ResponseParser>,
     tokenizer: &Hf,
-) -> Option<(u32, u32, Vec<u32>)> {
+) -> Option<(TokenSeq, TokenSeq, Vec<u32>)> {
     let (open, close) = scopes::think_markers(response, tokenizer)?;
+    let close_ids = close.as_slice();
     let text = response?
         .markers()
         .think_close
         .into_iter()
-        .find(|m| tokenizer.encode(m.trim()).ok().as_deref() == Some(&[close]))?;
+        .find(|m| tokenizer.encode(m.trim()).ok().as_deref() == Some(close_ids))?;
     let ids = tokenizer.encode(&format!("\n{}\n\n", text.trim())).ok();
     let ids = ids
-        .filter(|ids| ids.contains(&close))
-        .unwrap_or(vec![close]);
+        .filter(|ids| ids.windows(close_ids.len()).any(|w| w == close_ids))
+        .unwrap_or_else(|| close_ids.to_vec());
     Some((open, close, ids))
 }
 
@@ -504,10 +513,8 @@ struct Watch {
     params: Params,
     /// The answer so far, each token once.
     reply: Vec<u32>,
-    open: u32,
-    close: u32,
-    /// Whether the answer is inside a think block.
-    inside: bool,
+    phase: ThinkPhase,
+    phase_state: PhaseState,
     /// Whether a think block closed. The guard then stops.
     closed: bool,
     /// The request's thinking budget, over the whole answer.
@@ -522,12 +529,13 @@ impl Watch {
     /// Tracks the think block. Returns the guard's action.
     fn saw(&mut self, id: u32, made: usize) -> Option<Action> {
         self.reply.push(id);
-        if !self.inside {
-            self.inside = id == self.open;
+        let was = self.phase_state.inside;
+        self.phase_state = self.phase.after(self.phase_state, id);
+        if !was {
             return None;
         }
-        if id == self.close {
-            (self.inside, self.closed) = (false, true);
+        if !self.phase_state.inside {
+            self.closed = true;
         }
         if self.closed {
             return None;
@@ -571,11 +579,9 @@ impl Watch {
         self.guard.inserted(tokens, &self.prompt);
         for &id in tokens {
             self.reply.push(id);
-            self.closed |= self.inside && id == self.close;
-            self.inside = match self.inside {
-                true => id != self.close,
-                false => id == self.open,
-            };
+            let was = self.phase_state.inside;
+            self.phase_state = self.phase.after(self.phase_state, id);
+            self.closed |= was && !self.phase_state.inside;
         }
     }
 }

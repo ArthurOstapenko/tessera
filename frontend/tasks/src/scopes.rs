@@ -3,7 +3,7 @@
 use crate::api::{Params, Refused, ToolChoice};
 use tessera_chat::{Markers, ResponseParser};
 use tessera_engine::{
-    Allowed, Guide, Move, Penalties, Program, Scoped, Term, ThinkLimit, ThinkPhase,
+    Allowed, Guide, Move, Penalties, Program, Scoped, Term, ThinkLimit, ThinkPhase, TokenSeq,
 };
 use tessera_tokenize::hf::Hf;
 
@@ -227,14 +227,14 @@ fn marks(parser: &ResponseParser, tokenizer: &Hf) -> Marks {
     }
 }
 
-/// Single-token `(think_open, think_close)` markers, if both exist.
-pub(crate) fn think_markers(parser: Option<&ResponseParser>, tokenizer: &Hf) -> Option<(u32, u32)> {
-    let one = |ids: Option<Vec<u32>>| match ids.as_deref() {
-        Some(&[id]) => Some(id),
-        _ => None,
-    };
+/// Think markers up to four tokens each, if both exist.
+pub(crate) fn think_markers(
+    parser: Option<&ResponseParser>,
+    tokenizer: &Hf,
+) -> Option<(TokenSeq, TokenSeq)> {
+    let seq = |ids: Option<Vec<u32>>| TokenSeq::from_slice(ids.as_deref()?);
     let m = marks(parser?, tokenizer);
-    Some((one(m.think_open)?, one(m.think_close)?))
+    Some((seq(m.think_open)?, seq(m.think_close)?))
 }
 
 /// The engine's limit for `params.thinking_budget`, if set.
@@ -254,7 +254,7 @@ pub(crate) fn think_limit(
             inside: params.starts_thinking,
         })),
         None => Err(Refused(
-            "thinking_budget needs think markers that are one token each".into(),
+            format!("thinking_budget needs think markers of {LONGEST} tokens or fewer"),
             "thinking_budget",
         )),
     }
@@ -276,7 +276,7 @@ pub(crate) fn think_phase(
             inside: params.starts_thinking,
         })),
         None => Err(Refused(
-            "think_temperature needs think markers that are one token each".into(),
+            format!("think_temperature needs think markers of {LONGEST} tokens or fewer"),
             "think_temperature",
         )),
     }

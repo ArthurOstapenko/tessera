@@ -4,7 +4,8 @@
 mod gumbel_test;
 
 use crate::sample::{
-    Sampler, Sampling, ThinkPhase, Weights, argmax, filter_top, fixed, fixed_scale, weight,
+    PhaseState, Sampler, Sampling, ThinkPhase, Weights, argmax, filter_top, fixed, fixed_scale,
+    weight,
 };
 
 impl Weights {
@@ -58,7 +59,7 @@ pub fn noise(seed: u64, pos: u64, id: u32) -> f64 {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GumbelKey {
     pub sampling: Sampling,
-    pub think_phase: Option<(ThinkPhase, bool)>,
+    pub think_phase: Option<(ThinkPhase, PhaseState)>,
     pub seed: u64,
     pub pos: u64,
 }
@@ -72,7 +73,7 @@ impl GumbelKey {
     /// Active temperature at the start of this draft.
     pub fn active_temp(&self) -> f32 {
         self.sampling
-            .temp_for(self.think_phase.is_some_and(|(_, inside)| inside))
+            .temp_for(self.think_phase.is_some_and(|(_, s)| s.inside))
     }
 }
 
@@ -238,7 +239,7 @@ fn walk_lattice(
             if !max_v.is_finite() {
                 break;
             }
-            let temp = gk.temp_for(phase.is_some_and(|(_, inside)| inside));
+            let temp = gk.temp_for(phase.is_some_and(|(_, s)| s.inside));
             if temp > 0.0 {
                 best = pick_lattice_slot(ids, row, max_v, gk, temp, slot);
             }
@@ -260,8 +261,8 @@ fn walk_lattice(
         };
         lp.push(logp);
         let id = ids[best];
-        if let Some((p, inside)) = &mut phase {
-            *inside = p.after(*inside, id);
+        if let Some((p, state)) = &mut phase {
+            *state = p.after(*state, id);
         }
         out.push(id);
         pred = best;

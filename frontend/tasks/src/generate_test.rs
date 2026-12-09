@@ -5,7 +5,7 @@ use crate::guided::Guides;
 use crate::scopes::{think_limit, think_phase};
 use std::sync::{Arc, Mutex, mpsc};
 use tessera_chat::ResponseParser;
-use tessera_engine::{Event, Guide, Prefix, Reason, ThinkLimit, ThinkPhase};
+use tessera_engine::{Event, Guide, Prefix, Reason, ThinkLimit, ThinkPhase, TokenSeq};
 use tessera_tokenize::hf::Hf;
 
 struct Open;
@@ -128,10 +128,10 @@ fn check_stop_token_identity() {
     );
 }
 
-/// A thinking budget needs think markers of one token each.
+/// Thinking limits and phases accept up to four-token markers.
 #[test]
 fn think_limit_markers() {
-    let vocab = r#"{"model":{"type":"WordLevel","unk_token":"a","vocab":{"a":0,"<think>":1,"</think>":2}},"pre_tokenizer":{"type":"WhitespaceSplit"}}"#;
+    let vocab = r#"{"model":{"type":"WordLevel","unk_token":"a","vocab":{"a":0,"<think>":1,"</think>":2,"<|open|>":3,"<|close|>":4,"think":5,"<|sep|>":6}},"pre_tokenizer":{"type":"WhitespaceSplit"}}"#;
     let cfg =
         r#"{"response_template":{"fields":{"thinking":{"open":"<think>","close":"</think>"}}}}"#;
     let tok = Hf::from_json(vocab.as_bytes()).unwrap();
@@ -142,15 +142,30 @@ fn think_limit_markers() {
         ..Params::default()
     };
     let limit = ThinkLimit {
-        open: 1,
-        close: 2,
+        open: TokenSeq::one(1),
+        close: TokenSeq::one(2),
         budget: 0,
         inside: true,
     };
     assert_eq!(think_limit(p.as_ref(), &tok, &params).unwrap(), Some(limit));
     let free = think_limit(p.as_ref(), &tok, &Params::default());
     assert_eq!(free.unwrap(), None);
-    let long = ResponseParser::from_config(&cfg.replace("</think>", "</think> a")).unwrap();
+    // 3-token XTML-style markers are accepted (up to 4 tokens).
+    let xtml_cfg = r#"{"response_template":{"fields":{"thinking":{"open":"<|open|> think <|sep|>","close":"<|close|> think <|sep|>"}}}}"#;
+    let xtml_p = ResponseParser::from_config(xtml_cfg).unwrap();
+    let xtml_open = TokenSeq::from_slice(&[3, 5, 6]).unwrap();
+    let xtml_close = TokenSeq::from_slice(&[4, 5, 6]).unwrap();
+    assert_eq!(
+        think_limit(xtml_p.as_ref(), &tok, &params).unwrap(),
+        Some(ThinkLimit {
+            open: xtml_open,
+            close: xtml_close,
+            budget: 0,
+            inside: true,
+        })
+    );
+    // Markers exceeding 4 tokens are still refused.
+    let long = ResponseParser::from_config(&cfg.replace("</think>", "</think> a a a a")).unwrap();
     for parser in [None, long.as_ref()] {
         let refused = think_limit(parser, &tok, &params).unwrap_err();
         assert_eq!(refused.1, "thinking_budget");
@@ -161,13 +176,21 @@ fn think_limit_markers() {
     };
     phase_params.sampling.think_temperature = Some(0.9);
     let phase = ThinkPhase {
-        open: 1,
-        close: 2,
+        open: TokenSeq::one(1),
+        close: TokenSeq::one(2),
         inside: true,
     };
     assert_eq!(
         think_phase(p.as_ref(), &tok, &phase_params).unwrap(),
         Some(phase)
+    );
+    assert_eq!(
+        think_phase(xtml_p.as_ref(), &tok, &phase_params).unwrap(),
+        Some(ThinkPhase {
+            open: xtml_open,
+            close: xtml_close,
+            inside: true,
+        })
     );
     assert_eq!(
         think_phase(p.as_ref(), &tok, &Params::default()).unwrap(),

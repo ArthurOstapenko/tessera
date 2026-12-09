@@ -219,7 +219,11 @@ fn walk_sampled(
     let (mut think, stop_owned) = (sampler.think, sampler.stop.clone());
     let mut phase = sampler.think_phase;
     if let Some((lim, _)) = think
-        && (lim.close as usize) >= vocab
+        && lim
+            .close
+            .as_slice()
+            .iter()
+            .any(|&id| (id as usize) >= vocab)
     {
         return Err(TreeError::Geometry);
     }
@@ -254,9 +258,7 @@ fn walk_sampled(
         {
             return Err(TreeError::Geometry);
         }
-        let temp = sampler
-            .cfg
-            .temp_for(phase.is_some_and(|(_, inside)| inside));
+        let temp = sampler.cfg.temp_for(phase.is_some_and(|(_, s)| s.inside));
         let w = sampler.weights_with_temp(temp, row, eff, ed);
         let tok = match gumbel {
             Some(key) => {
@@ -273,8 +275,8 @@ fn walk_sampled(
             if let Some((lim, t)) = &mut think {
                 *t = lim.after(*t, tok);
             }
-            if let Some((p, inside)) = &mut phase {
-                *inside = p.after(*inside, tok);
+            if let Some((p, state)) = &mut phase {
+                *state = p.after(*state, tok);
             }
             accepted_indices.push(child);
             accepted_tokens.push(tok);
