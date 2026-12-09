@@ -29,9 +29,11 @@ tessera_device::device_module!(rocm_mm_iu8 = Rocm("rocm_mm_iu8.kernel", ROCM_MM_
 tessera_registry::knob_table! {
     kernel "rocm_mm";
     splits = 0, knob 0..=16;
+    splits = 1, rows 5..=8, chip "gfx1201";
     mv_max_groups = 160, knob 40..=65535;
     nt_min_elems = 0, knob 0..=67_108_864;
     wide_n_min = 8192, knob 512..=32_768;
+    wide_n_min = 512, chip "gfx1201";
     db_min_k = 0, knob 0..=16_384;
     waves_per_eu, knob 1..=16, unset;
     reduce_waves_per_eu, knob 1..=16, unset;
