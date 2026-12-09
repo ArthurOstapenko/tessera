@@ -90,11 +90,9 @@ fn cuda_epi_gpu_parity() {
         return;
     };
     let mut rng = Noise(0xC0DA_E110);
-    let (sig, tan, big) = (
-        Some(Act::Sigmoid),
-        Some(Act::Tanh),
-        Some("tessera_mm_bf128x128"),
-    );
+    let (sig, tan) = (Some(Act::Sigmoid), Some(Act::Tanh));
+    let bf128 = "tessera_mm_bf128x128";
+    let big = Some(bf128);
     let mut check = |k, n, m, act, gated, (xb, yb), we: Option<&str>| {
         let base = gated_graph(k, n, act, gated);
         let g = match xb {
@@ -154,7 +152,7 @@ fn cuda_epi_gpu_parity() {
     for (k, n, m) in [(6144usize, 1152usize, 1157usize), (6144, 1168, 1152)] {
         let g = with_bf16_x(gated_graph(k as u64, n as u64, None, false));
         let plan = lower(&g, 0, &[(Rows, m as u64)], &sdev).unwrap();
-        assert_eq!(plan.steps[0].kernel.source().entry(), big.unwrap());
+        assert_eq!(plan.steps[0].kernel.source().entry(), bf128);
         let (wu, w) = packed_weight(BF16_FORM, vec![n, k], &mut rng);
         let (xr, xg) = x_pair(m, k, true, &mut rng);
         let got = device_run(&set, plan, &[&w], &[&xg]);

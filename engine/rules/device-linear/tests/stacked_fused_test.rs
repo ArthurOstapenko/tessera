@@ -12,7 +12,7 @@ use tessera_graph::{
     DType, Dim, DimExpr, Entry, EntryKind, Graph, NodeId, Op, Output, Port, Role, TensorType, View,
     Weight,
 };
-use tessera_lower::form::BF16_FORM;
+use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::{
     Backend, Compute, Device, Limits, Pins, Plan, Platform, Shape as GridShape, Site, Source, kept,
     lower,
@@ -73,12 +73,8 @@ fn stacked_graph(s: Spec) -> Graph {
     let wl = add_w(&mut g, ty(F32, vec![(b * wr).into(), wc.into()]));
     let xd = |w: u64| if pin { d3(Rows, b, w) } else { d3(b, Rows, w) };
     let in_ty = ty(dt, xd(xw));
-    let mut x = push_node(
-        &mut g,
-        Op::Input { entry: 0, port: 0 },
-        vec![],
-        in_ty.clone(),
-    );
+    let inp = Op::Input { entry: 0, port: 0 };
+    let mut x = push_node(&mut g, inp, vec![], in_ty.clone());
     if xw != k || xo != 0 {
         let sl = Op::View(View::Slice {
             axis: 2,
@@ -137,6 +133,14 @@ fn plan_at(g: &Graph, rows: u64, dev: &Device) -> Plan {
     lower(g, 0, &[(Rows, rows)], dev).unwrap()
 }
 
+/// Asserts `p` is one `stacked_fused_{sfx}` step.
+fn only(p: &Plan, sfx: &str) {
+    assert_eq!(
+        (p.steps.len(), p.steps[0].kernel.name()),
+        (1, sf(sfx).as_str())
+    );
+}
+
 fn has_fused(p: &Plan) -> bool {
     p.steps
         .iter()
@@ -163,7 +167,7 @@ fn stacked_fused_variants() {
         let g = stacked_graph((16, 128, 512, 576, 64, sw, !sw, sw, F32));
         let p = plan_at(&g, rows, &dev);
         let st = &p.steps[0];
-        assert_eq!((p.steps.len(), st.kernel.name()), (1, sf(sfx).as_str()));
+        only(&p, sfx);
         assert_eq!(cuda_src(&p).0, format!("tessera_sf_{sfx}"));
         let ls = st.kernel.launches(st);
         let GridShape::Grid { threads, .. } = ls[0].shape else {
@@ -185,11 +189,8 @@ fn stacked_fused_guards() {
         ("rocm", 64),
     ] {
         plat.backend = b.into();
-        assert!(!has_fused(&plan_at(
-            &g_p,
-            rows,
-            &dev_on(plat.clone(), false)
-        )));
+        let dev = dev_on(plat.clone(), false);
+        assert!(!has_fused(&plan_at(&g_p, rows, &dev)));
     }
     // Plain stacked matmul and unaligned slice stay off stacked_fused.
     let dev = dev_on(cuda_plat("sm_121"), false);
@@ -212,11 +213,7 @@ fn stacked_fused_precision() {
         (false, 64, DType::Bf16, "mma"),
     ] {
         let g = stacked_graph((2, 128, 64, 64, 0, sw, !sw, sw, dt));
-        let p = plan_at(&g, rows, &base);
-        assert_eq!(
-            (p.steps.len(), p.steps[0].kernel.name()),
-            (1, sf(want).as_str())
-        );
+        only(&plan_at(&g, rows, &base), want);
     }
     // Peeling preserves BF16 activation and matmul rounding.
     let d_act = base
@@ -229,11 +226,8 @@ fn stacked_fused_precision() {
         (128, false, false, &d_act),
         (64, false, true, &d_mat),
     ] {
-        let p = plan_at(
-            &stacked_graph((2, 128, 64, xw, 0, false, pin, pout, F32)),
-            1,
-            dev,
-        );
+        let g = stacked_graph((2, 128, 64, xw, 0, false, pin, pout, F32));
+        let p = plan_at(&g, 1, dev);
         assert!(!has_fused(&p) && p.steps.iter().any(|s| s.write.form.name() == "bf16"));
     }
 }
@@ -245,42 +239,26 @@ fn stacked_fused_kept_reject() {
         let ids = ty(DType::U32, vec![Rows.into()]);
         let ins = vec![ty(F32, vec![Rows.into(), 64u64.into()]), ids.clone(), ids];
         for (i, t) in ins.iter().enumerate() {
-            push_node(
-                &mut g,
-                Op::Input {
-                    entry: 0,
-                    port: i as u32,
-                },
-                vec![],
-                t.clone(),
-            );
+            let port = i as u32;
+            push_node(&mut g, Op::Input { entry: 0, port }, vec![], t.clone());
         }
         let xt = ty(F32, d3(2u64, Context, 64u64));
         g.kept.push(xt.clone());
-        let mut x = push_node(
-            &mut g,
-            Op::Append(0),
-            vec![NodeId(0), NodeId(1), NodeId(2)],
-            xt.clone(),
-        );
+        let ids = vec![NodeId(0), NodeId(1), NodeId(2)];
+        let mut x = push_node(&mut g, Op::Append(0), ids, xt.clone());
         if alias {
             x = rsh(&mut g, x, xt);
         }
         let wl = add_w(&mut g, ty(F32, vec![32u64.into(), 64u64.into()]));
         let w = rsh(&mut g, wl, ty(F32, d3(2u64, 16u64, 64u64)));
-        let m = push_node(
-            &mut g,
-            Op::Matmul,
-            vec![x, w],
-            ty(F32, d3(2u64, Context, 16u64)),
-        );
+        let mty = ty(F32, d3(2u64, Context, 16u64));
+        let m = push_node(&mut g, Op::Matmul, vec![x, w], mty);
         let o = perm(&mut g, m, vec![1, 0, 2], F32, d3(Context, 2u64, 16u64));
         finish(&mut g, ins, o);
         let mut dev = dev_on(cuda_plat("sm_121"), true);
         dev.kept = kept::INTERLEAVED;
-        assert!(!has_fused(
-            &lower(&g, 0, &[(Rows, 1), (Context, 8)], &dev).unwrap()
-        ));
+        let p = lower(&g, 0, &[(Rows, 1), (Context, 8)], &dev).unwrap();
+        assert!(!has_fused(&p));
     }
 }
 
@@ -381,10 +359,7 @@ fn stacked_fused_parity() {
             dev = dev.without(sf(b));
         }
         let p = plan_at(&g, rows, &dev);
-        assert_eq!(
-            (p.steps.len(), p.steps[0].kernel.name()),
-            (1, sf(want).as_str())
-        );
+        only(&p, want);
         let (b, n, k, xw, _, sw, pin, _, _) = s;
         let (wr, wc) = if sw { (k, n) } else { (n, k) };
         let w = packed_weight(BF16_FORM, vec![(b * wr) as usize, wc as usize], r);
@@ -450,11 +425,7 @@ fn fast_stacked_int8_parity() {
             };
             let (n, k) = if sw { (512, 192) } else { (256, 512) };
             let g = stacked_graph((b, n, k, k, 0, sw, false, !sw, F32));
-            let io = if bf16 {
-                BF16_FORM
-            } else {
-                tessera_lower::form::F32_FORM
-            };
+            let io = if bf16 { BF16_FORM } else { F32_FORM };
             let dev = Device::guess(&set).pinned(Pins::all(form).activations(io));
             let p = lower(&g, 0, &[(Rows, rows)], &dev).unwrap();
             let rules: Vec<&str> = p.steps.iter().map(|s| s.rule).collect();

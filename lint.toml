@@ -86,7 +86,7 @@ crate_test_limits = [
     { path = "engine/rules/cuda-rocm-attention/", max = 33, reason = "Measured 33. Target 10." },
     { path = "engine/rules/cuda-rocm-trellis/", max = 35, reason = "Measured 31. Target 10." },
     { path = "engine/rules/device-grid/", max = 18, reason = "Measured 18. Target 10." },
-    { path = "engine/rules/device-linear/", max = 25, reason = "Measured 25. Target 10." },
+    { path = "engine/rules/device-linear/", max = 24, reason = "Measured 24. Target 10." },
     { path = "engine/rules/device/", max = 12, reason = "Measured 12. Target 10." },
     { path = "engine/rules/guest/", max = 12, reason = "Measured 12. Target 10." },
     { path = "engine/rules/intel-linear/", max = 5, reason = "Frozen at measured 5. Target 10." },

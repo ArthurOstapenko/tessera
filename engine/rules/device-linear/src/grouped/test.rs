@@ -135,42 +135,33 @@ fn picked_bf16_knobs() {
     let plain = moe_graph(false);
     let fused = moe_graph(true);
     // Scope `rows=` resolves against plan rows (16).
-    let miss = build_tree(
-        &plain,
-        16,
-        "sm_120",
-        &["picked_bf16:min_rows_per_expert=1,rows=65..256"],
-    );
-    assert!(propose_picked_bf16(&miss, miss.outputs[0].0).is_some());
-    let gated = build_tree(
-        &plain,
-        16,
-        "sm_120",
-        &["picked_bf16:min_rows_per_expert=1,rows=1..64,chip=sm_120"],
-    );
-    assert!(propose_picked_bf16(&gated, gated.outputs[0].0).is_none());
+    for (rows, hit) in [("65..256", true), ("1..64,chip=sm_120", false)] {
+        let sp = format!("picked_bf16:min_rows_per_expert=1,rows={rows}");
+        let t = build_tree(&plain, 16, "sm_120", &[&sp]);
+        assert_eq!(
+            propose_picked_bf16(&t, t.outputs[0].0).is_some(),
+            hit,
+            "{sp}"
+        );
+    }
 
     // Density BM threshold and explicit BM with scoped qualifiers.
-    for (g, spec, want_entry, want_smem) in [
-        (&plain, "", "pbf16_gemm_bf16_bf16", 41_472),
+    for (g, spec, want, want_smem) in [
+        (&plain, "", "gemm", 41_472),
         (
             &plain,
             "bm128_rows_per_expert=1,rows=16..16,chip=sm_120",
-            "pbf16_gemm_bm64_bf16_bf16",
+            "gemm_bm64",
             30_976,
         ),
-        (
-            &fused,
-            "bm=64,chip=sm_120",
-            "pbf16_gu_bm64_bf16_bf16",
-            30_976,
-        ),
-        (&fused, "bm=64,chip=sm_90", "pbf16_gu_bf16_bf16", 41_472),
+        (&fused, "bm=64,chip=sm_120", "gu_bm64", 30_976),
+        (&fused, "bm=64,chip=sm_90", "gu", 41_472),
     ] {
         let full = (!spec.is_empty()).then(|| format!("picked_bf16:{spec}"));
         let specs: Vec<&str> = full.as_deref().into_iter().collect();
         let tree = build_tree(g, 16, "sm_120", &specs);
         let drafts = propose_picked_bf16(&tree, tree.outputs[0].0).expect("matches");
+        let want_entry = format!("pbf16_{want}_bf16_bf16");
         assert_eq!(drafts[3].kernel.source().entry(), want_entry);
         assert_eq!(drafts[3].kernel.needs().group_bytes, want_smem);
     }
@@ -185,23 +176,15 @@ fn picked_bf16_knobs() {
     ];
     let hit = build_tree(&plain, 16, "sm_120", &defs);
     let h = propose_picked_bf16(&hit, hit.outputs[0].0).expect("hit");
-    assert!(
-        fixed_src(&*h[0].kernel)
-            .1
-            .contains("PBF16_HIST_MIN_BLOCKS 3")
-    );
-    assert!(
-        fixed_src(&*h[1].kernel)
-            .1
-            .contains("PBF16_PREFIX_MIN_BLOCKS 2")
-    );
-    assert!(
-        fixed_src(&*h[2].kernel)
-            .1
-            .contains("PBF16_SCATTER_MIN_BLOCKS 6")
-    );
-    assert!(fixed_src(&*h[3].kernel).1.contains("PBF16_MIN_BLOCKS 3"));
-    assert!(fixed_src(&*h[3].kernel).1.contains("PBF16_GM 4"));
+    for (i, def) in [
+        (0, "PBF16_HIST_MIN_BLOCKS 3"),
+        (1, "PBF16_PREFIX_MIN_BLOCKS 2"),
+        (2, "PBF16_SCATTER_MIN_BLOCKS 6"),
+        (3, "PBF16_MIN_BLOCKS 3"),
+        (3, "PBF16_GM 4"),
+    ] {
+        assert!(fixed_src(&*h[i].kernel).1.contains(def), "{def}");
+    }
 
     let other = build_tree(&plain, 16, "sm_90", &defs);
     let o = propose_picked_bf16(&other, other.outputs[0].0).expect("other");

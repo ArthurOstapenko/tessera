@@ -6,13 +6,13 @@ use common::{cuda_plat, find_multi, multi_graph};
 use tessera_device_linear as _;
 use tessera_gpukit::backend::Backend;
 use tessera_graph::DimName::Rows;
-use tessera_graph::{Dim, Graph, Stage};
+use tessera_graph::{Dim, Graph};
 use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::named;
 use tessera_lower::{Compute, Device, Pins, Shape, lower};
 use tessera_run::overrides::{Overrides, Pending, apply_launch, entry as override_entry};
-use tessera_testkit::graphs::{linear, with_bf16_x, with_stage};
+use tessera_testkit::graphs::{linear, with_bf16_x, with_epi};
 
 #[test]
 fn r64_smem_override_contract() {
@@ -184,12 +184,7 @@ fn mxfp8_exact_rejects_prep() {
     let rtx5090 = cuda_plat("sm_120", 170, 1792e9, 99 * 1024);
     let dev_exact = Device::default().on(rtx5090).pinned(Pins::all(form));
 
-    let base_epi = linear(&rows, 2304, 2048);
-    let epi_ty = base_epi.nodes[base_epi.entries[0].outputs[0].node.0 as usize]
-        .ty
-        .clone();
-    let g_epi = with_stage(base_epi, Stage::Add, Some(epi_ty));
-
+    let g_epi = with_epi(linear(&rows, 2304, 2048), 1);
     let g_mx = linear(&rows, 2304, 3072);
     let g_pf = linear(&prefill_rows, 2304, 384);
     let g_multi = multi_graph(&rows, 2304, &[1024; 3], None, false);

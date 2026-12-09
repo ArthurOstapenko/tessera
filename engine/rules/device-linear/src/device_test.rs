@@ -78,21 +78,24 @@ fn mm_shaped(
 ) -> Option<(&'static str, &'static str, usize)> {
     mm_draft(g, rows, form, knobs, false).map(|(n, e, r, _)| (n, e, r))
 }
-fn pair_graph(rows: &[Dim], k: u64, n: u64) -> Graph {
+/// `count` sibling projections of one input.
+fn sib_graph(rows: &[Dim], k: u64, n: u64, count: usize) -> Graph {
     let mut g = linear(rows, k, n);
     let y1 = g.entries[0].outputs[0].node;
     let (x, ty) = (
         g.nodes[y1.0 as usize].args[0],
         g.nodes[y1.0 as usize].ty.clone(),
     );
-    let mut w2 = g.weights[0].clone();
-    w2.path.push(PathSeg::Field("b".into()));
-    let (wid, wty) = (g.weights.len() as u32, w2.ty.clone());
-    let w2n = push_node(&mut g, Op::Weight(wid), Vec::new(), wty);
-    g.weights.push(w2);
-    let mut out2 = g.entries[0].outputs[0].clone();
-    out2.node = push_node(&mut g, Op::Matmul, vec![x, w2n], ty);
-    g.entries[0].outputs.push(out2);
+    for i in 1..count {
+        let mut w = g.weights[0].clone();
+        w.path.push(PathSeg::Field(format!("p{i}")));
+        let (wid, wty) = (g.weights.len() as u32, w.ty.clone());
+        let wn = push_node(&mut g, Op::Weight(wid), Vec::new(), wty);
+        g.weights.push(w);
+        let mut out = g.entries[0].outputs[0].clone();
+        out.node = push_node(&mut g, Op::Matmul, vec![x, wn], ty.clone());
+        g.entries[0].outputs.push(out);
+    }
     g
 }
 #[test]
@@ -157,16 +160,13 @@ fn fast_mm_selection() {
     let out_ty = base.nodes[base.entries[0].outputs[0].node.0 as usize]
         .ty
         .clone();
-    let bias_ty = TensorType::new(vec![out_ty.shape.0[1].clone()], DType::F32);
-    let silu = with_stage(base.clone(), Stage::Act(Act::Silu), None);
-    let st = |g: &Graph, s, ty| with_stage(g.clone(), s, ty);
     let (eb, em) = ("tessera_mm_bf16", "tessera_mm_mxfp8_r8");
     for (g, reads) in [
-        (st(&base, Stage::Add, Some(out_ty.clone())), 3),
-        (st(&base, Stage::Add, Some(bias_ty)), 3),
-        (st(&silu, Stage::Mul, Some(out_ty.clone())), 3),
-        (st(&base, Stage::Mul, Some(out_ty)), 3),
-        (silu, 2),
+        (with_epi(base.clone(), 1), 3),
+        (with_epi(base.clone(), 2), 3),
+        (with_epi(base.clone(), 3), 3),
+        (with_stage(base.clone(), Stage::Mul, Some(out_ty)), 3),
+        (with_stage(base.clone(), Stage::Act(Act::Silu), None), 2),
     ] {
         assert_eq!(mm_entry(&g, 16, "bf16"), Some((bf, eb, reads)));
         assert_eq!(mm_entry(&g, 8, "mxfp8"), Some((mx, em, reads)));
@@ -210,11 +210,9 @@ fn lowering_report_diagnostics() {
         "{msg}"
     );
     let warn = r.warning("--explain-lowering").expect("warning");
-    assert!(
-        warn.contains("warning: lowering fell off fast path"),
-        "{warn}"
-    );
-    assert!(warn.contains("--explain-lowering"), "{warn}");
+    for want in ["warning: lowering fell off fast path", "--explain-lowering"] {
+        assert!(warn.contains(want), "{warn}");
+    }
     assert!(!exp(&g_ok, 4096, &dev).has_fallbacks());
     let msg = exp(&g_ok, 1 << 23, &dev).format(9);
     assert!(msg.contains("exceeds 65535"), "{msg}");
@@ -228,25 +226,16 @@ fn lowering_report_diagnostics() {
     assert!(!exp(&g_unaligned, 1, &dev_of(metal, mxfp8)).has_fallbacks());
     let g_mx = linear(&rows, 6144, 6144);
     let sm121 = sm121_platform();
-    let sm90 = Platform {
-        backend: "cuda".into(),
-        arch: "sm_90".into(),
-        name: "NVIDIA H100".into(),
-        units: 132,
-        bandwidth: 3350e9,
-        ..Platform::host(sm121.limits)
-    };
+    let sm90 = cuda_chip("sm_90", "NVIDIA H100", 132, 3350e9, sm121.limits);
     let d121 = dev_of(sm121, mxfp8);
     let want = ["fast_mm_mxfp8_prep", "fast_mm_mxfp8_mx8"];
     assert_eq!(step_names(&g_mx, 256, &d121), want);
     assert_eq!(step_names(&linear(&rows, 6144, 576), 2048, &d121), want);
-    let pnames = step_names(&pair_graph(&rows, 6144, 2048), 2048, &d121);
+    let pnames = step_names(&sib_graph(&rows, 6144, 2048, 2), 2048, &d121);
     let cnt = |k| pnames.iter().filter(|&&n| n == k).count();
     assert_eq!((cnt(want[0]), cnt(want[1])), (1, 2));
-    assert_eq!(
-        step_names(&g_mx, 256, &dev_of(sm90, mxfp8)),
-        ["fast_mm_mxfp8"]
-    );
+    let d90 = dev_of(sm90, mxfp8);
+    assert_eq!(step_names(&g_mx, 256, &d90), ["fast_mm_mxfp8"]);
 }
 #[test]
 fn fast_mm_loads() {
@@ -285,15 +274,13 @@ fn fast_mm_loads() {
         assert_eq!(load.trip.e4m3 > 0.0, want_e4m3, "{entry}");
     }
     let sh_bf = |k, n, sp: &[&str]| mm_shaped(&linear(&rows, k, n), 16, "bf16", with_knobs(sp));
-    let (sp0, sp1) = (
-        "fast_mm_bf16:split_groups=0",
-        "fast_mm_bf16:split_groups=2048",
-    );
-    assert_eq!(sh_bf(12288, 4096, &[sp0]), Some((bf, "tessera_mm_bf16", 2)));
-    assert_eq!(
-        sh_bf(4096, 12288, &[sp1]),
-        Some((bf, "tessera_mm_bf16_ks2", 2))
-    );
+    for (k, n, groups, e) in [(12288, 4096, 0, ""), (4096, 12288, 2048, "_ks2")] {
+        let (sp, e) = (
+            format!("fast_mm_bf16:split_groups={groups}"),
+            format!("tessera_mm_bf16{e}"),
+        );
+        assert_eq!(sh_bf(k, n, &[&sp]), Some((bf, e.as_str(), 2)));
+    }
     let g_mx = linear(&rows, 6144, 6144);
     let mx = |r, sp| mm_draft(&g_mx, r, "mxfp8", with_knobs(sp), true).map(|(n, e, _, _)| (n, e));
     let (mn, ms) = ("fast_mm_mxfp8_mx8", "fast_mm_mxfp8_mx8_sk");
@@ -301,13 +288,8 @@ fn fast_mm_loads() {
     assert!(mx(32, &[]).is_none());
     assert_eq!(mx(32, &["fast_mm_mxfp8_mx8:min_rows=32"]), Some((mn, en)));
     assert!(mx(128, &["fast_mm_mxfp8_mx8:min_rows=256"]).is_none());
-    assert_eq!(
-        mx(
-            256,
-            &["fast_mm_mxfp8_sk:splits=4", "fast_mm_mxfp8_mx8_sk:splits=1"]
-        ),
-        Some((mn, en))
-    );
+    let sk41 = ["fast_mm_mxfp8_sk:splits=4", "fast_mm_mxfp8_mx8_sk:splits=1"];
+    assert_eq!(mx(256, &sk41), Some((mn, en)));
     assert_eq!(mx(256, &["fast_mm_mxfp8_mx8_sk:splits=2"]), Some((ms, es)));
     let k_blk = with_knobs(&["fast_mm_bf16:min_blocks=3"]);
     let g_blk = linear(&rows, 4096, 12288);
@@ -316,11 +298,8 @@ fn fast_mm_loads() {
     assert_eq!(e_base, e_blk);
     let tree = mm_tree(&g_blk, 16, "bf16", k_blk);
     let d_blk = &propose_mm(&tree, tree.outputs[0].0).unwrap()[0];
-    assert!(
-        fixed_src(&*d_blk.kernel)
-            .1
-            .contains("#define MM_BF16_BLK 3")
-    );
+    let src = fixed_src(&*d_blk.kernel).1;
+    assert!(src.contains("#define MM_BF16_BLK 3"));
 }
 #[test]
 fn mx8_evict_knob() {
@@ -370,7 +349,7 @@ fn mx8_evict_knob() {
     let d1 = propose_r64_mx8(&r1, r1.outputs[0].0).unwrap();
     check_pair(&d0, &d1, true);
     // Multi-output r64 mx8 prep + matmul.
-    let mut gm = pair_graph(&rows, 2048, 1024);
+    let mut gm = sib_graph(&rows, 2048, 1024, 2);
     let (y1, y2) = (gm.entries[0].outputs[0].node, gm.entries[0].outputs[1].node);
     let ty = gm.nodes[y1.0 as usize].ty.clone();
     let add = Op::Row(Row(vec![Stage::Add]));
@@ -383,20 +362,24 @@ fn mx8_evict_knob() {
     let d1 = propose_mm_multi_mx8(&m1, m1.node(m1.outputs[0].0).args[1]).unwrap();
     check_pair(&d0, &d1, true);
 }
+/// A CUDA platform whose `name` picks a chip cost model.
+pub(crate) fn cuda_chip(arch: &str, name: &str, units: usize, bw: f64, limits: Limits) -> Platform {
+    Platform {
+        backend: "cuda".into(),
+        arch: arch.into(),
+        name: name.into(),
+        units,
+        bandwidth: bw,
+        ..Platform::host(limits)
+    }
+}
 fn sm121_platform() -> Platform {
     let limits = Limits {
         group_bytes: 48 * 1024,
         dynamic_group_bytes: 99 * 1024,
         ..Limits::assumed()
     };
-    let mut sm121 = Platform {
-        backend: "cuda".into(),
-        arch: "sm_121".into(),
-        name: "NVIDIA GB10".into(),
-        units: 48,
-        bandwidth: 273e9,
-        ..Platform::host(limits)
-    };
+    let mut sm121 = cuda_chip("sm_121", "NVIDIA GB10", 48, 273e9, limits);
     sm121.row.as_mut().unwrap().mxfp8_tile = Some([16, 8, 32]);
     sm121
 }
@@ -452,18 +435,11 @@ fn cuda_trellis_selection() {
     let tr_rot = named("trellis_k4_rot").unwrap();
     let dev_rot = Device::default().on(cuda.clone()).pinned(Pins::all(tr_rot));
     let g2k = linear(&rows, 2048, 2048);
-    let red = [
-        "trellis_prep_f16",
-        "trellis_turned_f16_trellis_k4",
-        "trellis_reduce_epi",
-    ];
+    let red = [prep[0], prep[1], "trellis_reduce_epi"];
     assert_eq!(step_names(&g2k, 52, &dev_rot), red);
     assert_eq!(step_names(&with_epi(g2k.clone(), 6), 64, &dev_rot), red);
     let g4k = linear(&rows, 4096, 4096);
-    assert_eq!(
-        step_names(&with_epi(g4k, 8), 257, &dev_rot),
-        ["trellis_prep_f16", "trellis_turned_f16_trellis_k4"]
-    );
+    assert_eq!(step_names(&with_epi(g4k, 8), 257, &dev_rot), prep);
     let mut dev_k = Device::default().on(cuda).pinned(Pins::all(tr_rot));
     dev_k.knobs = with_knobs(&[
         "trellis_turned:t8_min_blocks=3",
@@ -653,15 +629,12 @@ fn mx8_epilogue_reads() {
     let out_ty = base.nodes[base.entries[0].outputs[0].node.0 as usize]
         .ty
         .clone();
-    let gated = |a| {
-        let s1 = with_stage(base.clone(), Stage::Act(a), None);
-        with_stage(s1, Stage::Mul, Some(out_ty.clone()))
-    };
+    let tanh = with_stage(base.clone(), Stage::Act(Act::Tanh), None);
     for g in [
         with_epi(base.clone(), 1),
         with_epi(base.clone(), 2),
-        gated(Act::Sigmoid),
-        gated(Act::Tanh),
+        with_epi(base.clone(), 9),
+        with_stage(tanh, Stage::Mul, Some(out_ty)),
     ] {
         let (_, entry, _, load) = mm_draft(&g, 256, "mxfp8", Knobs::default(), true).expect("mx8");
         assert_eq!(load.reads.len(), 3, "{entry}");
@@ -676,30 +649,15 @@ fn gb10_sibling_rows() {
         .on(sm121_platform())
         .pinned(pins)
         .with_compute(Compute::Bf16);
-    let mut g = linear(&[Dim::bounded(Rows, 8)], 2048, 2048);
-    let y0 = g.entries[0].outputs[0].node;
-    let (x, ty) = (
-        g.nodes[y0.0 as usize].args[0],
-        g.nodes[y0.0 as usize].ty.clone(),
-    );
-    for i in 1..6 {
-        let mut w = g.weights[0].clone();
-        w.path.push(PathSeg::Field(format!("p{i}")));
-        let (wid, wty) = (g.weights.len() as u32, w.ty.clone());
-        let wn = push_node(&mut g, Op::Weight(wid), Vec::new(), wty);
-        g.weights.push(w);
-        let mm = push_node(&mut g, Op::Matmul, vec![x, wn], ty.clone());
-        let mut out = g.entries[0].outputs[0].clone();
-        out.node = push_node(
-            &mut g,
+    let mut g = sib_graph(&[Dim::bounded(Rows, 8)], 2048, 2048, 6);
+    for i in 0..6 {
+        let y = g.entries[0].outputs[i].node;
+        let (op, ty) = (
             Op::Row(Row(vec![Stage::Scale(1.0)])),
-            vec![mm],
-            ty.clone(),
+            g.nodes[y.0 as usize].ty.clone(),
         );
-        g.entries[0].outputs.push(out);
+        g.entries[0].outputs[i].node = push_node(&mut g, op, vec![y], ty);
     }
-    let scale0 = push_node(&mut g, Op::Row(Row(vec![Stage::Scale(1.0)])), vec![y0], ty);
-    g.entries[0].outputs[0].node = scale0;
     let fused = |s: &tessera_lower::Step| matches!(s.kernel.source(), Source::Fixed { entry, .. } if entry.contains("_r8_m"));
     let any = |r| {
         lower(&g, 0, &[(Rows, r)], &dev)

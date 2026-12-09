@@ -1,3 +1,4 @@
+use crate::device_test::cuda_chip;
 use crate::stacked::{
     FastStacked, lanes_source, stacked_needs, stacked_source, stacked_source_for,
 };
@@ -66,19 +67,14 @@ fn stacked_fuses_join_rope() {
     let (heads, latent) = (dim("Heads"), dim("Latent"));
     let rot_ty = TensorType::new(vec![Rows.into(), heads.into(), 64u64.into()], DType::F32);
     let pos_ty = TensorType::new(vec![Rows.into()], DType::U32);
-    let rot_in = push_node(
-        &mut g,
-        Op::Input { entry: 0, port: 2 },
-        vec![],
-        rot_ty.clone(),
-    );
-    let pos_in = push_node(
-        &mut g,
-        Op::Input { entry: 0, port: 3 },
-        vec![],
-        pos_ty.clone(),
-    );
-    for ty in [rot_ty.clone(), pos_ty] {
+    let mut ins = Vec::new();
+    for (port, ty) in [(2, rot_ty.clone()), (3, pos_ty)] {
+        ins.push(push_node(
+            &mut g,
+            Op::Input { entry: 0, port },
+            vec![],
+            ty.clone(),
+        ));
         g.entries[0].inputs.push(Port {
             role: Role::Logits,
             ty,
@@ -86,18 +82,14 @@ fn stacked_fuses_join_rope() {
     }
     let keys = g.entries[0].outputs[0].node;
     let perm_ty = TensorType::new(vec![Rows.into(), heads.into(), latent.into()], DType::F32);
-    let perm = push_node(
-        &mut g,
-        Op::View(View::Permute(vec![1, 0, 2])),
-        vec![keys],
-        perm_ty,
-    );
+    let pv = Op::View(View::Permute(vec![1, 0, 2]));
+    let perm = push_node(&mut g, pv, vec![keys], perm_ty);
     let rope = Op::Row(Row(vec![Stage::Rope {
         theta: 1e4,
         pairs: Pairs::Adjacent,
         turned: None,
     }]));
-    let rope = push_node(&mut g, rope, vec![rot_in, pos_in], rot_ty);
+    let rope = push_node(&mut g, rope, ins, rot_ty);
     let out_ty = TensorType::new(
         vec![Rows.into(), heads.into(), (512u64 + 64u64).into()],
         DType::F32,
@@ -105,17 +97,9 @@ fn stacked_fuses_join_rope() {
     let joined = push_node(&mut g, Op::View(View::Concat), vec![perm, rope], out_ty);
     g.entries[0].outputs[0].node = joined;
 
-    let plat = |arch: &str, name: &str, units, bandwidth| Platform {
-        backend: "cuda".into(),
-        arch: arch.into(),
-        name: name.into(),
-        units,
-        bandwidth,
-        ..Platform::host(Limits::assumed())
-    };
     let i8 = tessera_lower::form::named("int8_g64").unwrap();
-    let h100 = plat("sm_90", "NVIDIA H100", 132, 3350e9);
-    let rtx = plat("sm_120", "NVIDIA RTX", 188, 1792e9);
+    let h100 = cuda_chip("sm_90", "NVIDIA H100", 132, 3350e9, Limits::assumed());
+    let rtx = cuda_chip("sm_120", "NVIDIA RTX", 188, 1792e9, Limits::assumed());
     for dev in [
         Device::default().on(h100).pinned(Pins::all(BF16_FORM)),
         Device::default()
@@ -160,11 +144,8 @@ fn sm121_i8g64_tiled64_thresholds() {
         let x = g.nodes[g.entries[0].outputs[0].node.0 as usize].args[0].0 as usize;
         g.nodes[x].ty.dtype = DType::Bf16;
     }
-    let (g1, gbf, rtx) = (
-        dev("sm_121", i8),
-        dev("sm_121", BF16_FORM),
-        dev("sm_120", i8),
-    );
+    let (g1, rtx) = (dev("sm_121", i8), dev("sm_120", i8));
+    let gbf = dev("sm_121", BF16_FORM);
     let cases = [
         (&g_l, &g1, 4, "tessera_stacked_lanes_r4"),
         (&g_l, &g1, 5, "tessera_stacked_lanes_64"),

@@ -109,38 +109,18 @@ fn gemv_scope() {
 #[test]
 fn mm_multi_mx8_scope() {
     let mg = multi_graph(&[Dim::bounded(Rows, 64)], 2304, &[512; 3], None, false);
-    let sp = "fast_mm_mxfp8:min_blocks=2,rows=6..6,chip=sm_120";
-    Case(&mg, "mxfp8", "fast_mm_multi", "fast_mm_mxfp8_multi").check(
-        &[(Rows, 6)],
-        &[(Rows, 8)],
-        ["sm_120", "sm_121"],
-        sp,
-        "#define MM_MX_R8_SK_BLK 2",
-    );
     let wm = Case(&mg, "mxfp8", "fast_mm_multi", "fast_mm_mxfp8_multi");
-    assert!(
-        wm.info(&[(Rows, 8)], "sm_121", "")
-            .2
-            .contains("MM_MX_W8A16")
-    );
-    assert!(
-        !wm.info(&[(Rows, 8)], "sm_120", "")
-            .2
-            .contains("MM_MX_W8A16")
-    );
-    wm.check(
-        &[(Rows, 8)],
-        &[(Rows, 16)],
-        ["sm_120", "sm_121"],
-        "fast_mm_mxfp8:w8a16_rows=16,rows=8..8,chip=sm_120",
-        "#define MM_MX_W8A16 1",
-    );
-    let off = wm.info(
-        &[(Rows, 8)],
+    let (r6, r8, r16, cs) = ([(Rows, 6)], [(Rows, 8)], [(Rows, 16)], ["sm_120", "sm_121"]);
+    let sp = "fast_mm_mxfp8:min_blocks=2,rows=6..6,chip=sm_120";
+    wm.check(&r6, &r8, cs, sp, "#define MM_MX_R8_SK_BLK 2");
+    let w8a16 = |chip, sp| wm.info(&r8, chip, sp).2.contains("MM_MX_W8A16");
+    assert!(w8a16("sm_121", "") && !w8a16("sm_120", ""));
+    let sp = "fast_mm_mxfp8:w8a16_rows=16,rows=8..8,chip=sm_120";
+    wm.check(&r8, &r16, cs, sp, "#define MM_MX_W8A16 1");
+    assert!(!w8a16(
         "sm_121",
-        "fast_mm_mxfp8:w8a16_rows=0,rows=8..8,chip=sm_121",
-    );
-    assert!(!off.2.contains("MM_MX_W8A16"));
+        "fast_mm_mxfp8:w8a16_rows=0,rows=8..8,chip=sm_121"
+    ));
     // Plan Rows wins over local m in mx8.
     let g = graphs::linear(&[Dim::bounded(Seqs, 4), Dim::bounded(Rows, 128)], 512, 1024);
     let mx = "fast_mm_mxfp8_mx8:prep_min_blocks=2,rows=32..32,chip=sm_120a";
@@ -163,13 +143,8 @@ fn fast_stacked_scope() {
     ] {
         let c = Case(&g, "bf16", "fast_stacked", nm);
         let sp = format!("{nm}:min_blocks=2,rows=8..8,chip=sm_120");
-        c.check(
-            &[(Rows, 8)],
-            &[(Rows, 4)],
-            cs,
-            &sp,
-            &format!("#define {blk} 2"),
-        );
+        let (r8, r4) = ([(Rows, 8)], [(Rows, 4)]);
+        c.check(&r8, &r4, cs, &sp, &format!("#define {blk} 2"));
         let t64 = format!("{nm}:tiled64_min_rows=8,rows=16..16,chip=sm_120");
         c.check(&[(Rows, 16)], &[(Rows, 12)], cs, &t64, "");
     }

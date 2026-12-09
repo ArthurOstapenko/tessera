@@ -6,13 +6,13 @@ use common::{
 };
 use tessera_device_linear as _;
 use tessera_graph::DimName::Rows;
-use tessera_graph::{Act, Dim, DimExpr, Graph, Op, Port, Role, Row, Stage};
+use tessera_graph::{Act, Dim, Graph, Op, Port, Role, Row, Stage};
 use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, named};
 use tessera_lower::{Arg, Compute, Device, Pins, Site, Source, lower};
-use tessera_testkit::graphs::{linear, push_node, with_bf16_x, with_epi, with_stage};
+use tessera_testkit::graphs::{linear, push_node, with_bf16_x, with_epi};
 use tessera_testkit::{Noise, cosine_f32, x_pair, x_pair_of};
 fn mxfp8_graph(rows: &[Dim], k: u64, n: u64, mode: u8, x_bf16: bool) -> Graph {
     let g = linear(rows, k, n);
@@ -225,20 +225,13 @@ fn cuda_w8a16_bf16_range() {
         let (cos, _) = parity(&settings, plan, &bg, &[w], &ins, false);
         assert!(cos >= 0.9999);
     }
-    let (mg, mn, mk) = (
-        multi_graph(&rows, 768, &[768, 768], None, false),
-        768u64,
-        768u64,
-    );
+    let mg = multi_graph(&rows, 768, &[768, 768], None, false);
     let mplan = lower(&mg, 0, &[(Rows, 8)], &mk_dev("fast_mm_multi")).unwrap();
     let ms = find_multi(&mplan).unwrap();
     assert_eq!(ms.kernel.source().entry(), "tessera_mm_mxfp8_r8_m2_sk");
     assert!(fixed_meta(ms).1.contains("MM_MX_W8A16"));
-    let ws = [
-        floats_weight(form, vec![mn as usize, mk as usize], 0.5, &mut rng),
-        floats_weight(form, vec![mn as usize, mk as usize], 0.5, &mut rng),
-    ];
-    let ins = [same(vec![8, mk as usize], 0.5, &mut rng)];
+    let ws = [(); 2].map(|_| floats_weight(form, vec![768, 768], 0.5, &mut rng));
+    let ins = [same(vec![8, 768], 0.5, &mut rng)];
     let (cos, _) = parity(&settings, mplan, &mg, &ws, &ins, false);
     assert!(cos >= 0.9999);
 }
@@ -299,14 +292,9 @@ fn cuda_mxfp8_mx8_k2304() {
                 .pinned(pins)
                 .favoring("fast_mm_mx8");
             let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
-            let entries: Vec<String> = (plan.steps.iter())
-                .map(|s| s.kernel.source().entry().to_string())
-                .collect();
             let epi_step = (plan.steps.iter())
                 .find(|s| s.kernel.source().entry() == want_epi)
-                .unwrap_or_else(|| {
-                    panic!("expected {want_epi} for {m}x{n}x{k} mode={mode} o_mx8={o_mx8}, got {entries:?}");
-                });
+                .expect(want_epi);
             if o_mx8 {
                 let Source::Fixed { text, .. } = epi_step.kernel.source() else {
                     unreachable!();
@@ -492,15 +480,7 @@ fn mxfp8_wide_sm_split() {
         let (entry, _) = pick(&spark_bf16, &with_bf16_x(linear(&rows, k, n)), m);
         assert_eq!(entry, want, "spark bf16 m={m} n={n}");
     }
-    let g = linear(&rows, 256, 16_384);
-    let mat_ty = g.nodes[g.entries[0].outputs[0].node.0 as usize].ty.clone();
-    let mut bias_ty = mat_ty.clone();
-    bias_ty.shape = vec![DimExpr::Const(16_384)].into();
-    let g = with_stage(
-        with_stage(g, Stage::Add, Some(bias_ty)),
-        Stage::Add,
-        Some(mat_ty),
-    );
+    let g = with_epi(linear(&rows, 256, 16_384), 8);
     let dev = Device::default().on(rtx5090).pinned(Pins::all(form));
     let plan = lower(&g, 0, &[(Rows, 48)], &dev.favoring("fast_mm")).unwrap();
     let mm = plan.steps.iter().find(|s| s.kernel.source().entry() == R64);
@@ -530,12 +510,8 @@ fn mxfp8_multi_siblings() {
     // Pre-quantized mx8 multi picks the two closest siblings.
     let g4_mx8 = build(2560, &[256, 512, 640, 1024], None, false);
     let p4_mx8 = lower(&g4_mx8, 0, &[(Rows, 16)], &dev_mx8).expect("lowers mx8 4 siblings");
-    assert!(
-        p4_mx8
-            .steps
-            .iter()
-            .any(|s| s.kernel.name() == "fast_mm_mxfp8_prep")
-    );
+    let names: Vec<_> = p4_mx8.steps.iter().map(|s| s.kernel.name()).collect();
+    assert!(names.contains(&"fast_mm_mxfp8_prep"), "{names:?}");
     let s4_mx8 = find_multi(&p4_mx8).expect("mx8-4");
     assert_eq!(s4_mx8.kernel.sizes(), vec![16, 512 + 640 + 1024, 2560]);
     assert_eq!(

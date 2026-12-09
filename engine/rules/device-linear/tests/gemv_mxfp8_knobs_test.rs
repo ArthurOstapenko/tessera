@@ -65,15 +65,9 @@ fn mxfp8_knobs_lower() {
     }
     let w4 = "tessera_gemv_mxfp8_w4_f32_f32";
     let pw = gemv(&g_wide, &dev, w4, grid(3072 / 4, 128));
-    for (k, v) in [
-        ("WARPS", 4),
-        ("PREFETCH", 0),
-        ("LOAD", 1),
-        ("UNROLL", 4),
-        ("BLK", 4),
-    ] {
+    for kv in ["WARPS 4", "PREFETCH 0", "LOAD 1", "UNROLL 4", "BLK 4"] {
         assert!(
-            pw.contains(&format!("#define GEMV_MXFP8_{k} {v}")),
+            pw.contains(&format!("#define GEMV_MXFP8_{kv}")),
             "got: {pw}"
         );
     }
@@ -87,34 +81,25 @@ fn mxfp8_knobs_lower() {
     let pre8 = gemv(&g_wide, &dev8, "tessera_gemv_mxfp8", grid(3072 / 8, 256));
     assert!(!pre8.contains("GEMV_MXFP8_WARPS"));
 
+    let names = |g: &Graph, rows, d: &Device| -> Vec<&'static str> {
+        let p = lower(g, 0, &[(Rows, rows)], d).unwrap();
+        p.steps.iter().map(|s| s.kernel.name()).collect()
+    };
     let g_kv = linear(&[Dim::bounded(Rows, 64)], 8192, 256);
-    assert_eq!(
-        lower(&g_kv, 0, &[(Rows, 1)], &dev8).unwrap().steps[0]
-            .kernel
-            .name(),
-        "fast_gemv_mxfp8"
-    );
+    assert_eq!(names(&g_kv, 1, &dev8)[0], "fast_gemv_mxfp8");
     let g_pre = linear(&[Dim::bounded(Rows, 2048)], 2304, 3072);
-    assert!(
-        lower(&g_pre, 0, &[(Rows, 2048)], &dev)
-            .unwrap()
-            .steps
-            .iter()
-            .all(|s| s.kernel.name() != "fast_gemv_mxfp8")
-    );
+    assert!(!names(&g_pre, 2048, &dev).contains(&"fast_gemv_mxfp8"));
 
     let mut sm120 = cuda_plat("sm_120", 188, 1792e9, 99 * 1024);
     sm120.row.as_mut().unwrap().mxfp8_tile = None;
     let mut bdev = Device::default().on(sm120).pinned(Pins::all(BF16_FORM));
-    assert_eq!(
-        fixed_meta(&lower(&g_kv, 0, &[(Rows, 1)], &bdev).unwrap().steps[0]).0,
-        "tessera_gemv_bf16_narrow"
-    );
+    let entry = |d: &Device| {
+        let p = lower(&g_kv, 0, &[(Rows, 1)], d).unwrap();
+        fixed_meta(&p.steps[0]).0.to_owned()
+    };
+    assert_eq!(entry(&bdev), "tessera_gemv_bf16_narrow");
     bdev.knobs.parse("fast_gemv_bf16:narrow_max_n=64").unwrap();
-    assert_eq!(
-        fixed_meta(&lower(&g_kv, 0, &[(Rows, 1)], &bdev).unwrap().steps[0]).0,
-        "tessera_gemv_bf16"
-    );
+    assert_eq!(entry(&bdev), "tessera_gemv_bf16");
 }
 
 fn gemv_plan(
