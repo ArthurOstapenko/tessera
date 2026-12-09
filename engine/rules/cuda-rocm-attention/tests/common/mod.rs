@@ -4,8 +4,11 @@
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_gpukit::platform::{Asked, Platform};
 use tessera_graph::DimName::{self, Context, HeadDim, Heads, KvHeads, Rows, Seqs};
-use tessera_graph::{DType, Dim, DimExpr, EntryKind, Graph, Mask, PathSeg, Port, Role, TensorType};
+use tessera_graph::{
+    DType, Dim, DimExpr, EntryKind, Graph, Mask, PathSeg, Port, Qsa, Role, TensorType,
+};
 use tessera_interp::{Tensor, run};
+use tessera_lower::form::BF16_FORM;
 use tessera_lower::{Device, Limits, Plan, Settings, Source, Step, lower};
 use tessera_run::open;
 use tessera_run_device::testing::runs;
@@ -51,6 +54,34 @@ pub fn u32_port(role: Role, dims: &[DimName]) -> Port {
             DType::U32,
         ),
     }
+}
+
+/// QSA settings with no M-RoPE or block cache.
+pub fn qsa_cfg(compress: u32, budget: u32, rotary: u32) -> Qsa {
+    Qsa {
+        compress,
+        budget,
+        rotary,
+        theta: 1e4,
+        eps: 1e-6,
+        ragged: false,
+        mrope: None,
+        block_cache: None,
+    }
+}
+
+/// Values of `t`, widened from BF16 if needed.
+pub fn as_f32(t: &Tensor) -> Vec<f32> {
+    if t.dtype() == DType::Bf16 {
+        BF16_FORM.unpack_all(t.bytes())
+    } else {
+        t.floats().unwrap().to_vec()
+    }
+}
+
+/// Some step of `plan` runs the kernel `name`.
+pub fn has_step(plan: &Plan, name: &str) -> bool {
+    plan.steps.iter().any(|s| s.kernel.name() == name)
 }
 
 pub fn run_step(r: &mut dyn tessera_run::Run, ins: &[Tensor]) -> Tensor {

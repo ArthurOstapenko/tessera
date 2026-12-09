@@ -3,9 +3,9 @@
 use tessera_attention as _;
 use tessera_cuda_attention as _;
 mod common;
-use common::{draw_scaled, f32_port, u32_port, upload_reversed_tables};
+use common::{draw_scaled, f32_port, has_step, qsa_cfg, u32_port, upload_reversed_tables};
 use tessera_cuda_rocm_attention::cuda_qsa_dense_source;
-use tessera_gpukit::backend::{Backend, picked};
+use tessera_gpukit::backend::Backend;
 use tessera_gpukit::platform::Platform;
 use tessera_graph::DimName::{self, Context, HeadDim, Heads, KvHeads, Picks, Rows, Seqs};
 use tessera_graph::{DType, Dim, EntryKind, Graph, Mask, PathSeg, Qsa, Role, TensorType};
@@ -14,7 +14,6 @@ use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, INT4_FORM, Load as Stor
 use tessera_lower::kept::{self, Layout};
 use tessera_lower::{Compute, Device, Pins, Settings, lower};
 use tessera_run::open;
-use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 use tessera_trace::Model;
 
@@ -30,13 +29,16 @@ fn cuda_platform_arch(arch: &str) -> Platform {
     }
 }
 
-fn cuda_device(layout: &'static dyn Layout, pins: Pins, compute: Compute) -> Device {
-    let mut dev = Device::default()
-        .on(cuda_platform_arch("sm_120"))
-        .pinned(pins)
-        .with_compute(compute);
+/// `base` with `pins`, `compute` and the kept `layout`.
+fn kept_device(base: Device, layout: &'static dyn Layout, pins: Pins, compute: Compute) -> Device {
+    let mut dev = base.pinned(pins).with_compute(compute);
     dev.kept = layout;
     dev
+}
+
+fn cuda_device(layout: &'static dyn Layout, pins: Pins, compute: Compute) -> Device {
+    let base = Device::default().on(cuda_platform_arch("sm_120"));
+    kept_device(base, layout, pins, compute)
 }
 
 fn live_cuda_device(
@@ -45,22 +47,7 @@ fn live_cuda_device(
     pins: Pins,
     compute: Compute,
 ) -> Device {
-    let mut dev = Device::guess(settings).pinned(pins).with_compute(compute);
-    dev.kept = layout;
-    dev
-}
-
-fn qsa_cfg(compress: u32, budget: u32) -> Qsa {
-    Qsa {
-        compress,
-        budget,
-        rotary: 8,
-        theta: 1e4,
-        eps: 1e-6,
-        ragged: false,
-        mrope: None,
-        block_cache: None,
-    }
+    kept_device(Device::guess(settings), layout, pins, compute)
 }
 
 #[derive(Clone, Copy)]
@@ -91,7 +78,7 @@ impl Default for RaggedSpec {
             dim: 256,
             mask: Mask::Causal,
             scale: 1.0 / 16.0,
-            cfg: qsa_cfg(4, 2048),
+            cfg: qsa_cfg(4, 2048, 8),
             sink_mode: 0,
             emit_picked: false,
             block_cache: false,
@@ -129,14 +116,8 @@ fn ragged_qsa_graph(s: RaggedSpec) -> Graph {
     let sl_p = u32_port(Role::Slots, &[Rows]);
     let po_p = u32_port(Role::Positions, &[Rows]);
     let kr_kept = m.kept(TensorType::new([Seqs, Context, INDEX_DIM], DType::F32));
-    let k_kept = m.kept(TensorType::new(
-        [Seqs, Context, KvHeads, HeadDim],
-        DType::F32,
-    ));
-    let v_kept = m.kept(TensorType::new(
-        [Seqs, Context, KvHeads, HeadDim],
-        DType::F32,
-    ));
+    let kv_ty = TensorType::new([Seqs, Context, KvHeads, HeadDim], DType::F32);
+    let (k_kept, v_kept) = (m.kept(kv_ty.clone()), m.kept(kv_ty));
     let bk_kept = s.block_cache.then(|| {
         m.kept(TensorType::new(
             [Seqs, Context, INDEX_BLOCK_DIM],
@@ -245,26 +226,11 @@ fn non_qsa_listed_graph(ctx: u64, rows: u64, picks: u64) -> Graph {
     m.finish([(Role::Logits, &out)])
 }
 
-fn has_step(plan: &tessera_lower::Plan, name: &str) -> bool {
-    plan.steps.iter().any(|s| s.kernel.name() == name)
-}
-
 fn cuda_settings() -> Option<Settings> {
-    if picked() != Some(Backend::Cuda) {
-        return None;
-    }
-    let settings = runs()
-        .into_iter()
-        .find(|s| s.gpu() == Some(Backend::Cuda))?;
-    let g = whole_qsa_graph(1, 32, 4, 1, Mask::Causal, qsa_cfg(4, 64), false);
-    let probe = lower(
-        &g,
-        0,
-        &[(Seqs, 1), (Context, 32)],
-        &Device::guess(&settings),
-    )
-    .unwrap();
-    open(probe, &settings).unwrap().platform().fp16_tile()?;
+    let settings = common::live(Backend::Cuda)?;
+    let g = whole_qsa_graph(1, 32, 4, 1, Mask::Causal, qsa_cfg(4, 64, 8), false);
+    let platform = common::live_platform(&settings, &g, &[(Seqs, 1), (Context, 32)]);
+    platform.fp16_tile()?;
     Some(settings)
 }
 
@@ -287,27 +253,18 @@ fn qsa_dense_entries() {
 #[test]
 fn qsa_dense_selection() {
     for &(heads, kv_heads) in &[(24u64, 2u64), (12, 1), (8, 1), (3, 1)] {
-        let g = ragged_qsa_graph(RaggedSpec {
-            heads,
-            kv_heads,
-            ..Default::default()
-        });
         let sizes = [(Seqs, 1), (Context, 2048), (Rows, 2048)];
         for &(layout, mask) in &[
             (kept::DENSE, Mask::Causal),
             (&kept::PAGED16 as &'static dyn Layout, Mask::Causal),
             (kept::RING, Mask::Back(512)),
         ] {
-            let g_case = if mask == Mask::Causal {
-                g.clone()
-            } else {
-                ragged_qsa_graph(RaggedSpec {
-                    heads,
-                    kv_heads,
-                    mask,
-                    ..Default::default()
-                })
-            };
+            let g_case = ragged_qsa_graph(RaggedSpec {
+                heads,
+                kv_heads,
+                mask,
+                ..Default::default()
+            });
             for &kv in &[FP8_FORM, BF16_FORM, F32_FORM, NVFP4_FORM] {
                 for &io in &[F32_FORM, BF16_FORM] {
                     let dev = cuda_device(layout, pins_with(io, kv), Compute::Bf16);
@@ -344,14 +301,12 @@ fn qsa_dense_absorption() {
         "expected fast_qsa_dense_attend in {names:?}"
     );
     // Private QSA is absorbed while kept scatters remain live.
-    assert_eq!(
-        plan.steps
-            .iter()
-            .filter(
-                |s| s.kernel.name().contains("qsa") && s.kernel.name() != "fast_qsa_dense_attend"
-            )
-            .count(),
-        0,
+    let qsa_live = |p: &tessera_lower::Plan| {
+        let other = |n: &str| n.contains("qsa") && n != "fast_qsa_dense_attend";
+        p.steps.iter().any(|s| other(s.kernel.name()))
+    };
+    assert!(
+        !qsa_live(&plan),
         "Op::Qsa should be absorbed when picked has no outside reader: {names:?}"
     );
     let scatters = plan
@@ -369,10 +324,7 @@ fn qsa_dense_absorption() {
     let plan_pub = lower(&g_public, 0, &sizes, &dev).unwrap();
     assert!(has_step(&plan_pub, "fast_qsa_dense_attend"));
     assert!(
-        plan_pub
-            .steps
-            .iter()
-            .any(|s| s.kernel.name().contains("qsa") && s.kernel.name() != "fast_qsa_dense_attend"),
+        qsa_live(&plan_pub),
         "expected Op::Qsa preserved when picked is an output"
     );
 
@@ -407,84 +359,58 @@ fn qsa_dense_absorption() {
 fn qsa_dense_declines() {
     let dev_bf16 = cuda_device(kept::DENSE, pins_with(BF16_FORM, FP8_FORM), Compute::Bf16);
     let dev_exact = cuda_device(kept::DENSE, pins_with(F32_FORM, F32_FORM), Compute::Exact);
-    let dense = |g: &Graph, sz: &[(DimName, u64)], d: &Device| {
-        has_step(&lower(g, 0, sz, d).unwrap(), "fast_qsa_dense_attend")
-    };
-    // Boundary: `ctx=2051` selects dense, `ctx=2052` declines.
-    let g_2051 = ragged_qsa_graph(RaggedSpec {
-        ctx: 2051,
-        rows: 2051,
-        ..Default::default()
-    });
-    assert!(dense(
-        &g_2051,
-        &[(Seqs, 1), (Context, 2051), (Rows, 2051)],
-        &dev_bf16
-    ));
-    let g_2052 = ragged_qsa_graph(RaggedSpec {
-        ctx: 2052,
-        rows: 2052,
-        ..Default::default()
-    });
-    assert!(!dense(
-        &g_2052,
-        &[(Seqs, 1), (Context, 2052), (Rows, 2052)],
-        &dev_bf16
-    ));
-
-    // Compute::Exact, paged int4, and rows < 16 must decline.
-    let g_ok = ragged_qsa_graph(RaggedSpec::default());
-    let sz2048 = [(Seqs, 1), (Context, 2048), (Rows, 2048)];
-    assert!(!dense(&g_ok, &sz2048, &dev_exact));
     let dev_i4 = cuda_device(
         &kept::PAGED16,
         pins_with(F32_FORM, INT4_FORM),
         Compute::Bf16,
     );
-    assert!(!dense(&g_ok, &sz2048, &dev_i4));
-    for rows in [1u64, 8] {
-        assert!(!dense(
-            &g_ok,
-            &[(Seqs, 1), (Context, 2048), (Rows, rows)],
-            &dev_bf16
-        ));
+    let dense = |g: &Graph, sz: &[(DimName, u64)], d: &Device| {
+        has_step(&lower(g, 0, sz, d).unwrap(), "fast_qsa_dense_attend")
+    };
+    let rag = |ctx, rows, dim| {
+        let spec = RaggedSpec {
+            ctx,
+            rows,
+            dim,
+            ..Default::default()
+        };
+        ragged_qsa_graph(spec)
+    };
+    let whole = |ctx, mask| whole_qsa_graph(1, ctx, 24, 2, mask, qsa_cfg(4, 128, 8), false);
+    let rows = |ctx, rows| vec![(Seqs, 1), (Context, ctx), (Rows, rows)];
+    let keys = |ctx| vec![(Seqs, 1), (Context, ctx)];
+    let (g_ok, g_eq) = (rag(2048, 2048, 256), whole(64, Mask::Causal));
+    let cases = [
+        // Boundary: `ctx=2051` selects dense, `ctx=2052` declines.
+        (rag(2051, 2051, 256), rows(2051, 2051), &dev_bf16, true),
+        (rag(2052, 2052, 256), rows(2052, 2052), &dev_bf16, false),
+        // Compute::Exact, paged int4, and rows < 16 must decline.
+        (g_ok.clone(), rows(2048, 2048), &dev_exact, false),
+        (g_ok.clone(), rows(2048, 2048), &dev_i4, false),
+        (g_ok.clone(), rows(2048, 1), &dev_bf16, false),
+        (g_ok, rows(2048, 8), &dev_bf16, false),
+        // D != 256, Mask::Bidirectional, and non-QSA listed ids must decline.
+        (rag(2048, 2048, 128), rows(256, 64), &dev_bf16, false),
+        (whole(64, Mask::Bidirectional), keys(64), &dev_bf16, false),
+        (
+            non_qsa_listed_graph(256, 64, 256),
+            rows(256, 64),
+            &dev_bf16,
+            false,
+        ),
+        // Non-ragged whole-sequence selects within `picks`, declines above.
+        (g_eq.clone(), keys(64), &dev_bf16, true),
+        (whole(132, Mask::Causal), keys(132), &dev_bf16, false),
+    ];
+    for (i, (g, sz, d, want)) in cases.iter().enumerate() {
+        assert_eq!(dense(g, sz, d), *want, "case {i}");
     }
-
-    // D != 256, Mask::Bidirectional, and non-QSA listed ids must decline.
-    let g_128 = ragged_qsa_graph(RaggedSpec {
-        dim: 128,
-        ..Default::default()
-    });
-    assert!(!dense(
-        &g_128,
-        &[(Seqs, 1), (Context, 256), (Rows, 64)],
-        &dev_bf16
-    ));
-    let g_bi = whole_qsa_graph(1, 64, 24, 2, Mask::Bidirectional, qsa_cfg(4, 128), false);
-    assert!(!dense(&g_bi, &[(Seqs, 1), (Context, 64)], &dev_bf16));
-    let g_port = non_qsa_listed_graph(256, 64, 256);
-    assert!(!dense(
-        &g_port,
-        &[(Seqs, 1), (Context, 256), (Rows, 64)],
-        &dev_bf16
-    ));
-
-    // Non-ragged whole-sequence selects within `picks`, declines above or on sm_61.
-    let g_eq = whole_qsa_graph(1, 64, 24, 2, Mask::Causal, qsa_cfg(4, 128), false);
-    assert!(dense(&g_eq, &[(Seqs, 1), (Context, 64)], &dev_bf16));
-    let g_over = whole_qsa_graph(1, 132, 24, 2, Mask::Causal, qsa_cfg(4, 128), false);
-    assert!(!dense(&g_over, &[(Seqs, 1), (Context, 132)], &dev_bf16));
+    // sm_61 declines, sm_70 and sm_75 select.
     for (arch, want) in [("sm_61", false), ("sm_70", true), ("sm_75", true)] {
-        let mut dev = Device::default()
-            .on(cuda_platform_arch(arch))
-            .pinned(pins_with(BF16_FORM, FP8_FORM))
-            .with_compute(Compute::Bf16);
-        dev.kept = kept::DENSE;
-        assert_eq!(
-            dense(&g_eq, &[(Seqs, 1), (Context, 64)], &dev),
-            want,
-            "{arch}"
-        );
+        let base = Device::default().on(cuda_platform_arch(arch));
+        let pins = pins_with(BF16_FORM, FP8_FORM);
+        let dev = kept_device(base, kept::DENSE, pins, Compute::Bf16);
+        assert_eq!(dense(&g_eq, &keys(64), &dev), want, "{arch}");
     }
 }
 
@@ -583,7 +509,7 @@ fn qsa_dense_ragged() {
             heads: 24,
             kv_heads: 2,
             mask,
-            cfg: qsa_cfg(4, 128),
+            cfg: qsa_cfg(4, 128, 8),
             ..Default::default()
         };
         for &(kv, tol) in &[
@@ -616,7 +542,7 @@ fn qsa_dense_ragged() {
             rows: 131,
             heads,
             kv_heads,
-            cfg: qsa_cfg(4, 128),
+            cfg: qsa_cfg(4, 128, 8),
             ..Default::default()
         };
         run_ragged_parity(
@@ -648,7 +574,7 @@ fn qsa_dense_multislot() {
             rows: 64,
             heads: 24,
             kv_heads: 2,
-            cfg: qsa_cfg(4, 128),
+            cfg: qsa_cfg(4, 128, 8),
             sink_mode,
             ..Default::default()
         };
@@ -665,7 +591,7 @@ fn qsa_dense_multislot() {
     }
 
     // Non-ragged whole-sequence parity (seqs=2, ctx=40).
-    let g = whole_qsa_graph(2, 40, 24, 2, Mask::Causal, qsa_cfg(4, 128), false);
+    let g = whole_qsa_graph(2, 40, 24, 2, Mask::Causal, qsa_cfg(4, 128, 8), false);
     let mut rng = Noise(404);
     let kn = draw_scaled(vec![16], 0.5, &mut rng);
     let ins = vec![
@@ -709,7 +635,7 @@ fn qsa_dense_prescale() {
         heads: 12,
         kv_heads: 1,
         scale: 64.0,
-        cfg: qsa_cfg(4, 64),
+        cfg: qsa_cfg(4, 64, 8),
         ..Default::default()
     };
     let g = ragged_qsa_graph(spec);
@@ -748,7 +674,7 @@ fn qsa_dense_incremental() {
         rows: 32,
         heads: 12,
         kv_heads: 1,
-        cfg: qsa_cfg(4, 64),
+        cfg: qsa_cfg(4, 64, 8),
         ..Default::default()
     });
     let mut rng = Noise(808);
@@ -784,18 +710,22 @@ fn qsa_dense_incremental() {
         let mut runner = open(plan_dense.clone(), &settings).unwrap();
         upload_identity_tables(runner.as_mut(), &plan_dense);
         runner.load(0, kn.view()).unwrap();
-        let ga1 = common::run_step(runner.as_mut(), &steps[0]);
-        let ga2 = common::run_step(runner.as_mut(), &steps[1]);
+        for (i, (step, want)) in steps[..2].iter().zip(&wants).enumerate() {
+            let ga = common::run_step(runner.as_mut(), step);
+            let d = max_abs_diff(ga.floats().unwrap(), want[0].floats().unwrap());
+            assert!(
+                d < 2.5e-2,
+                "layout={} step {} diff={d}",
+                layout.name(),
+                i + 1
+            );
+        }
         // Switch to sparse QSA sharing kept idx/K/V caches.
         runner.replan(&plan_sparse).unwrap();
         upload_identity_tables(runner.as_mut(), &plan_sparse);
         let ga3 = common::run_step(runner.as_mut(), &steps[2]);
-        let d1 = max_abs_diff(ga1.floats().unwrap(), wants[0][0].floats().unwrap());
-        let d2 = max_abs_diff(ga2.floats().unwrap(), wants[1][0].floats().unwrap());
         let d3 = max_abs_diff(ga3.floats().unwrap(), wants[2][0].floats().unwrap());
         let cos3 = cosine_f32(ga3.floats().unwrap(), wants[2][0].floats().unwrap());
-        assert!(d1 < 2.5e-2, "layout={} step 1 diff={d1}", layout.name());
-        assert!(d2 < 2.5e-2, "layout={} step 2 diff={d2}", layout.name());
         assert!(
             d3 < 3.5e-2 && cos3 > 0.995,
             "layout={} sparse handoff diff={d3} cos={cos3}",

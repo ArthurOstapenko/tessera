@@ -11,6 +11,7 @@ use tessera_graph::DimName::{self, Context, Rows, Segments};
 use tessera_graph::{Graph, Mask};
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, Load, Pins, Site};
 use tessera_lower::{Compute, Device, Settings, lower};
+use tessera_registry::module::bare_bounds;
 use tessera_run::overrides;
 use tessera_testkit::graphs::with_bf16_x;
 
@@ -114,13 +115,8 @@ fn cuda_sunk_selection() {
         (256u64, "sm_89", &[FP8_FORM][..]),
         (256u64, "sm_90", &[FP8_FORM][..]),
     ] {
-        let g_other = with_bf16_x(common::kept_graph_sunk_dim(
-            Mask::Causal,
-            256,
-            256,
-            dim,
-            true,
-        ));
+        let g_other = common::kept_graph_sunk_dim(Mask::Causal, 256, 256, dim, true);
+        let g_other = with_bf16_x(g_other);
         for &kv in kv_forms {
             let pins = Pins::default()
                 .kept(kv)
@@ -224,16 +220,10 @@ fn cuda_sunk_fp8_knobs() {
     // sm_80 and sm_90 cap fp8_min_blocks=3 to 2 to avoid spills.
     for arch in ["sm_80", "sm_90"] {
         let base = cuda_dev(cuda_gpu(arch), Compute::Bf16, FP8_FORM);
-        let s2 = lower_flash(
-            &g128,
-            &sizes,
-            &common::with_knobs(&base, &["flash_sunk_cuda:fp8_min_blocks=2"]),
-        );
-        let s3 = lower_flash(
-            &g128,
-            &sizes,
-            &common::with_knobs(&base, &["flash_sunk_cuda:fp8_min_blocks=3"]),
-        );
+        let [s2, s3] = [2, 3].map(|mb| {
+            let d = common::with_knobs(&base, &[&format!("flash_sunk_cuda:fp8_min_blocks={mb}")]);
+            lower_flash(&g128, &sizes, &d)
+        });
         assert!(csrc(&s3).starts_with("#define CS_FP8_MIN_BLOCKS 2\n"));
         assert_eq!(s2.kernel.load_key(), s3.kernel.load_key());
     }
@@ -251,14 +241,8 @@ fn cuda_sunk_fp8_knobs() {
 fn sunk_bounds_knobs() {
     let cu_src = include_str!("../src/sunk_cuda.cu");
     let rc_src = include_str!("../src/sunk_rocm.cu");
-    assert_eq!(
-        tessera_registry::module::bare_bounds(cu_src, Backend::Cuda),
-        0
-    );
-    assert_eq!(
-        tessera_registry::module::bare_bounds(rc_src, Backend::Rocm),
-        0
-    );
+    assert_eq!(bare_bounds(cu_src, Backend::Cuda), 0);
+    assert_eq!(bare_bounds(rc_src, Backend::Rocm), 0);
     let g128 = common::kept_graph_sunk_dim(Mask::Causal, 256, 256, 128, false);
     let g256 = common::kept_graph_sunk_dim(Mask::Causal, 256, 256, 256, false);
     let sz = [(Context, 128), (Rows, 128)];

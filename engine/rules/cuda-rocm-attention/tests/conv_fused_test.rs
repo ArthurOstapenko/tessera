@@ -4,6 +4,7 @@ use tessera_attention as _;
 use tessera_cuda_rocm_attention as _;
 
 mod common;
+use common::as_f32;
 
 use tessera_gpukit::backend::Backend;
 use tessera_graph::DimName::{Hidden, Rows, Seqs};
@@ -78,14 +79,6 @@ fn build_graph_io(c: &Case, fixed_rows: Option<u64>, scale_in: bool) -> Graph {
         None => act,
     };
     m.finish([(Role::Logits, &out)])
-}
-
-fn as_f32(t: &Tensor) -> Vec<f32> {
-    if t.dtype() == DType::Bf16 {
-        BF16_FORM.unpack_all(t.bytes())
-    } else {
-        t.floats().unwrap().to_vec()
-    }
 }
 
 fn make_inputs(at: &[(u32, u32)], c: &Case, rng: &mut Noise) -> Vec<Tensor> {

@@ -46,8 +46,24 @@ fn probe_platform(settings: &Settings) -> Platform {
     common::live_platform(settings, &packed_graph(4, 2, 16, true), &[(Rows, 16)])
 }
 
-fn draw_tensor(shape: Vec<usize>, rng: &mut Noise) -> Tensor {
-    common::draw_scaled(shape, 0.5, rng)
+/// Q, K, V and row bounds of packed sequences `lens`.
+fn packed_inputs([h, hk, d]: [usize; 3], lens: &[usize], rng: &mut Noise) -> [Tensor; 4] {
+    let m: usize = lens.iter().sum();
+    let mut bounds = Vec::with_capacity(m * 2);
+    let mut pos = 0u32;
+    for &len in lens {
+        let end = pos + len as u32;
+        for _ in 0..len {
+            bounds.extend_from_slice(&[pos, end]);
+        }
+        pos = end;
+    }
+    [
+        common::draw_scaled(vec![m, h, d], 0.5, rng),
+        common::draw_scaled(vec![m, hk, d], 0.5, rng),
+        common::draw_scaled(vec![m, hk, d], 0.5, rng),
+        Tensor::u32(vec![m, 2], bounds),
+    ]
 }
 
 #[test]
@@ -116,30 +132,16 @@ fn packed_gpu_parity() {
         let plan = lower(&g, 0, &[(Rows, m as u64)], &dev).unwrap();
         assert_eq!(plan.steps.len(), 1);
         assert_eq!(plan.steps[0].kernel.name(), want_name);
-        let mut bounds = Vec::with_capacity(m * 2);
-        let mut pos = 0u32;
-        for &len in lens {
-            let end = pos + len as u32;
-            for _ in 0..len {
-                bounds.push(pos);
-                bounds.push(end);
-            }
-            pos = end;
-        }
-        let inputs = [
-            draw_tensor(vec![m, h, d], &mut rng),
-            draw_tensor(vec![m, hk, d], &mut rng),
-            draw_tensor(vec![m, hk, d], &mut rng),
-            Tensor::u32(vec![m, 2], bounds),
-        ];
+        let inputs = packed_inputs([h, hk, d], lens, &mut rng);
         let want = run(&g, &[], 0, &inputs).unwrap();
         let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
         let mut runner = open(plan, &settings).unwrap();
         let got = runner.run(&views).unwrap();
-        let got_f32 = got[0].floats().unwrap();
-        let want_f32 = want[0].floats().unwrap();
-        let cos = cosine_f32(got_f32, want_f32);
-        let diff = max_abs_diff(got_f32, want_f32);
+        let (got_f32, want_f32) = (got[0].floats().unwrap(), want[0].floats().unwrap());
+        let (cos, diff) = (
+            cosine_f32(got_f32, want_f32),
+            max_abs_diff(got_f32, want_f32),
+        );
         println!("{want_name} h={h}/{hk} d={d:3} m={m:3} c={causal} cos={cos:.6} max={diff:.3e}");
         assert!(
             cos >= 0.99999,
@@ -159,21 +161,8 @@ fn packed_matches_cpu() {
     for (causal, heads, kv_heads, width, lens) in cases {
         let rows: usize = lens.iter().sum();
         let g = packed_graph(heads, kv_heads, width, causal);
-        let mut bounds = Vec::with_capacity(rows * 2);
-        let mut pos = 0u32;
-        for len in lens {
-            let end = pos + len as u32;
-            for _ in 0..len {
-                bounds.extend_from_slice(&[pos, end]);
-            }
-            pos = end;
-        }
-        let inputs = [
-            draw_tensor(vec![rows, heads as usize, width as usize], &mut draws),
-            draw_tensor(vec![rows, kv_heads as usize, width as usize], &mut draws),
-            draw_tensor(vec![rows, kv_heads as usize, width as usize], &mut draws),
-            Tensor::u32(vec![rows, 2], bounds),
-        ];
+        let hkd = [heads, kv_heads, width].map(|v| v as usize);
+        let inputs = packed_inputs(hkd, &lens, &mut draws);
         let want = run(&g, &[], 0, &inputs).unwrap();
         let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
         for settings in runs() {
@@ -260,21 +249,7 @@ fn packed_bounds_parity() {
     for &([h, hk, d], lens, causal, [ask, want]) in cases {
         let m: usize = lens.iter().sum();
         let g = packed_graph(h as u64, hk as u64, d as u64, causal);
-        let mut bounds = Vec::with_capacity(m * 2);
-        let mut pos = 0u32;
-        for &len in lens {
-            let end = pos + len as u32;
-            for _ in 0..len {
-                bounds.extend_from_slice(&[pos, end]);
-            }
-            pos = end;
-        }
-        let inputs = [
-            draw_tensor(vec![m, h, d], &mut rng),
-            draw_tensor(vec![m, hk, d], &mut rng),
-            draw_tensor(vec![m, hk, d], &mut rng),
-            Tensor::u32(vec![m, 2], bounds),
-        ];
+        let inputs = packed_inputs([h, hk, d], lens, &mut rng);
         let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
         let dev_base = Device::guess(&settings).on(platform.clone());
         let plan_base = lower(&g, 0, &[(Rows, m as u64)], &dev_base).unwrap();
@@ -285,16 +260,15 @@ fn packed_bounds_parity() {
         assert!(tuned_src.starts_with(&format!("#define FA2_PACKED_MIN_BLOCKS {want}\n")));
         let got_base = open(plan_base, &settings).unwrap().run(&views).unwrap();
         let got_tuned = open(plan_tuned, &settings).unwrap().run(&views).unwrap();
-        let diff = max_abs_diff(
+        let (a, b) = (
             got_base[0].floats().unwrap(),
             got_tuned[0].floats().unwrap(),
         );
-        let bit_diffs = got_base[0]
-            .floats()
-            .unwrap()
+        let diff = max_abs_diff(a, b);
+        let bit_diffs = a
             .iter()
-            .zip(got_tuned[0].floats().unwrap())
-            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .zip(b)
+            .filter(|(x, y)| x.to_bits() != y.to_bits())
             .count();
         println!("packed d={d} ask={ask} emit={want} max_diff={diff:.3e} bit_diffs={bit_diffs}");
         assert_eq!(bit_diffs, 0, "d={d} ask={ask} emit={want} diff={diff}");

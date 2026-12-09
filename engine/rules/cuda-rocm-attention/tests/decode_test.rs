@@ -9,15 +9,11 @@ use tessera_cuda_rocm_attention::{cuda_decode_source, rocm_decode_source};
 use tessera_gpukit::backend::Backend;
 use tessera_gpukit::platform::Platform;
 use tessera_graph::DimName::{Context, Rows};
-use tessera_graph::{Graph, Mask};
+use tessera_graph::Mask;
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::FP8_FORM;
 use tessera_lower::{Compute, Device, Pins, Settings, Source, Step, lower};
 use tessera_run::open;
-
-fn decode_graph(c: Case, kept: bool) -> Graph {
-    ragged_graph(c, kept, if kept { 16 } else { 128 })
-}
 
 fn dec_entries() -> Vec<String> {
     let mut out = Vec::with_capacity(19);
@@ -62,7 +58,7 @@ fn cuda_decode_entries() {
 
 fn gpu_live(backend: Backend) -> Option<(Settings, Platform)> {
     let settings = common::live(backend)?;
-    let g = decode_graph(Case(1, 64, 4, 2, 64, Mask::Causal, 0, 0, false), false);
+    let g = ragged_graph(Case(1, 64, 4, 2, 64, Mask::Causal, 0, 0, false), false, 128);
     let platform = common::live_platform(&settings, &g, &[(Context, 64), (Rows, 1)]);
     Some((settings, platform))
 }
@@ -79,6 +75,12 @@ fn fixed_entries(steps: &[Step]) -> Vec<&str> {
             _ => None,
         })
         .collect()
+}
+
+/// Zero Q, K and V: 24 heads, 8 KV heads.
+fn zeros(rows: usize) -> [Vec<f32>; 3] {
+    let kv = vec![0.0f32; rows * 8 * 128];
+    [vec![0.0f32; rows * 24 * 128], kv.clone(), kv]
 }
 
 fn kv_inputs(
@@ -113,11 +115,7 @@ fn cuda_decode_cancel_exact() {
     let mut store = Store::default();
 
     let (rows, heads, kv_heads, dim) = (2usize, 24usize, 8usize, 128usize);
-    let (mut q, mut k, mut v) = (
-        vec![0.0f32; rows * heads * dim],
-        vec![0.0f32; rows * kv_heads * dim],
-        vec![0.0f32; rows * kv_heads * dim],
-    );
+    let [mut q, mut k, mut v] = zeros(rows);
     for i in 0..(rows * heads) {
         for p in 0..(dim / 2) {
             q[i * dim + 2 * p] = 1.0 + 2.0f32.powi(-12);
@@ -161,11 +159,7 @@ fn cuda_decode_bf16_range() {
     let (rows, heads, kv_heads, dim) = (8usize, 24usize, 8usize, 128usize);
     let slots = vec![0u32, 0, 1, 1, 1, 1, 1, 1];
     let pos = vec![0u32, 1, 0, 1, 2, 3, 4, 5];
-    let (mut q, mut k, mut v) = (
-        vec![0.0f32; rows * heads * dim],
-        vec![0.0f32; rows * kv_heads * dim],
-        vec![0.0f32; rows * kv_heads * dim],
-    );
+    let [mut q, mut k, mut v] = zeros(rows);
     for i in 0..(rows * heads) {
         q[i * dim] = 65_536.0;
     }
@@ -181,11 +175,7 @@ fn cuda_decode_bf16_range() {
     );
 
     // Mixed magnitudes in one half-row: Q=(2^26, 1), K0=(0, 16).
-    let (mut qm, mut km, mut vm) = (
-        vec![0.0f32; rows * heads * dim],
-        vec![0.0f32; rows * kv_heads * dim],
-        vec![0.0f32; rows * kv_heads * dim],
-    );
+    let [mut qm, mut km, mut vm] = zeros(rows);
     for i in 0..(rows * heads) {
         qm[i * dim] = 67_108_864.0;
         qm[i * dim + 1] = 1.0;
@@ -235,17 +225,14 @@ fn cuda_decode_bf16_tail() {
     runner.held_mut().upload(k_slot, &k_bytes).unwrap();
     runner.held_mut().upload(v_slot, &v_bytes).unwrap();
 
-    let (mut q, mut k) = (
-        vec![0.0f32; rows * heads * dim],
-        vec![0.0f32; rows * kv_heads * dim],
-    );
+    let [mut q, mut k, mut v] = zeros(rows);
     for i in 0..(rows * heads) {
         q[i * dim] = 1.25;
     }
     for i in 0..(rows * kv_heads) {
         k[i * dim] = -160.0;
     }
-    let v = vec![448.0f32; rows * kv_heads * dim];
+    v.fill(448.0);
     let pos: Vec<u32> = ((ctx - rows)..ctx).map(|p| p as u32).collect();
     let inputs = kv_inputs(rows, q, k, v, vec![0u32; rows], pos);
     let got = run_step(runner.as_mut(), &inputs);

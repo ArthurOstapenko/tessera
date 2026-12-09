@@ -33,14 +33,8 @@ fn splits(p: &Plan, rule: &str) -> usize {
 #[test]
 fn cuda_slot_io() {
     // One row per slot past 4096 keys keeps BF16-I/O flash.
-    let g = with_bf16_x(common::kept_graph_seqs(
-        64,
-        Mask::Causal,
-        8192,
-        64,
-        256,
-        true,
-    ));
+    let g = common::kept_graph_seqs(64, Mask::Causal, 8192, 64, 256, true);
+    let g = with_bf16_x(g);
     let pins = Pins::default().kept(FP8_FORM);
     let pins = pins.site(Site::Attention, BF16_FORM).outputs(BF16_FORM);
     let dev = Device::guess(&Settings::default())
